@@ -1,0 +1,1007 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.session
+
+pub const PROTOCOL_VERSION: u32 = 1u32
+priv const MAX_SIDE: i64 = 65536i64
+priv const MAX_SAMPLES: i64 = 16777216i64
+priv const MAX_FPS: i64 = 32767i64
+
+pub struct BinarySessionInfo {
+    pub session_id: str
+    pub pid: u32
+    pub producer_generation: u64
+    pub scene: str
+    pub filepath: str
+    pub dirty: bool
+    pub sequence_digest: Option<str>
+}
+
+priv fn jput(mut obj: std.json.Value, key: str, val: std.json.Value) {
+    let copy = val.clone()
+    ba_commands.jv.set(mut obj, key, move copy)
+}
+
+priv fn jpush(mut arr: std.json.Value, item: std.json.Value) {
+    let copy = item.clone()
+    ba_commands.jv.push(mut arr, move copy)
+}
+
+priv fn str_vec_json(xs: Vec<str>) -> std.json.Value {
+    let arr = ba_commands.jv.arr()
+    for i in 0..xs.len() {
+        jpush(mut arr, ba_commands.jv.str_v(xs[i]))
+    }
+    arr
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, s: str) {
+    if !ba_commands.jv.contains_str(xs.view_of(), s) {
+        xs.push(s.clone())
+    }
+}
+
+priv fn contains_ascii(s: str, needle: str) -> bool {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0u64 {
+        return true
+    }
+    if m > n {
+        return false
+    }
+    let limit = n - m
+    let i: u64 = 0u64
+    while i <= limit {
+        let j: u64 = 0u64
+        let ok = true
+        while j < m {
+            if s.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+            j = j + 1u64
+        }
+        if ok {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn starts_with_at(s: str, at: u64, needle: str) -> bool {
+    let n = s.len()
+    if at > n {
+        return false
+    }
+    let m = needle.len()
+    if m > n - at {
+        return false
+    }
+    let j: u64 = 0u64
+    while j < m {
+        if s.byte(at + j) != needle.byte(j) {
+            return false
+        }
+        j = j + 1u64
+    }
+    true
+}
+
+priv fn body_has_python_line(body: str) -> bool {
+    let n = body.len()
+    let start: u64 = 0u64
+    while start <= n {
+        let i: u64 = start
+        while i < n && (body.byte(i) == ' ' || body.byte(i) == '\t') {
+            i = i + 1u64
+        }
+        if i < n {
+            if starts_with_at(body, i, "def ") || starts_with_at(body, i, "import ") || starts_with_at(body, i, "from ") {
+                return true
+            }
+        }
+        while i < n && body.byte(i) != '\n' {
+            i = i + 1u64
+        }
+        if i >= n {
+            break
+        }
+        start = i + 1u64
+    }
+    false
+}
+
+priv fn looks_like_python_text(name: str, body: str) -> bool {
+    match ba_commands.jv.strip_suffix(name, ".py") {
+        .Some(_) => return true,
+        .None => ()
+    }
+    if contains_ascii(body, "bpy.app.handlers") || contains_ascii(body, "import bpy") || contains_ascii(body, "from bpy ") {
+        return true
+    }
+    body_has_python_line(body)
+}
+
+priv fn scene_python_script_warnings(engine: ba_commands.dom.NativeEngine) -> Vec<str> {
+    let out = Vec.new<str>()
+    let handles = engine.items(ba_commands.dom.Kind.Text)
+    for h in handles {
+        let name = match engine.name_of(h) {
+            .Ok(n) => n,
+            .Err(_) => ""
+        }
+        let body = match engine.text_string(h) {
+            .Ok(b) => b,
+            .Err(_) => ""
+        }
+        if contains_ascii(body, "bpy.app.handlers") {
+            let msg = "Text datablock '${name}' references bpy.app.handlers: Baku has no CPython interpreter and does not execute Python frame/render handlers; scripted animation will not update across frames."
+            push_unique_str(mut out, msg)
+        } else if looks_like_python_text(name, body) {
+            let msg = "Text datablock '${name}' contains Python source: Baku has no CPython interpreter and will not auto-execute Python scripts."
+            push_unique_str(mut out, msg)
+        }
+    }
+    out
+}
+
+priv fn scene_open_warnings(engine: ba_commands.dom.NativeEngine) -> Vec<str> {
+    let warnings = Vec.new<str>()
+    let raw = engine.warnings()
+    for w in raw {
+        if contains_ascii(w, "MESH_SEQUENCE_CACHE") || contains_ascii(w, "MESH_CACHE") || contains_ascii(w, "unresolved saved cache") {
+            push_unique_str(mut warnings, w)
+        }
+    }
+    let py = scene_python_script_warnings(engine)
+    for w in py {
+        push_unique_str(mut warnings, w)
+    }
+    warnings
+}
+
+pub fn saved_file_state(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    if path.len() == 0u64 {
+        return .None
+    }
+    let st = match ba_commands.path.stat_follow(path) {
+        .Ok(s) => s,
+        .Err(_) => return .None
+    }
+    let secs = st.modified.ns.to_f64() / 1000000000.0
+    let o = ba_commands.jv.obj()
+    jput(mut o, "size", ba_commands.jv.u64_v(st.len))
+    jput(mut o, "mtime", ba_commands.jv.f64_v(ba_commands.jv.round6(secs)))
+    .Some(o)
+}
+
+priv fn build_info_json(ctx: ba_commands.state.CommandContext) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    jput(mut o, "version", ba_commands.jv.str_v(ctx.state.build_info.version))
+    jput(mut o, "commit", ba_commands.jv.str_v(ctx.state.build_info.commit))
+    jput(mut o, "date", ba_commands.jv.str_v(ctx.state.build_info.date))
+    jput(mut o, "lib", ba_commands.jv.str_v(""))
+    jput(mut o, "lib_patch", ba_commands.jv.null_v())
+    o
+}
+
+priv fn cycles_device_resolved(ctx: ba_commands.state.CommandContext) -> str {
+    if ctx.engine.cycles_device_active.len() > 0u64 {
+        return ctx.engine.cycles_device_active.clone()
+    }
+    match ctx.engine.gpu_info_json() {
+        .Ok(text) => {
+            match ba_commands.jv.parse(text) {
+                .Ok(v) => {
+                    match ba_commands.jv.str_at(v, "device") {
+                        .Some(dev) => return dev,
+                        .None => ()
+                    }
+                }
+                .Err(_) => ()
+            }
+        }
+        .Err(_) => ()
+    }
+    ctx.config.cycles_device.clone()
+}
+
+priv fn gpu_state_for(ctx: ba_commands.state.CommandContext) -> std.json.Value needs { ba_commands.svc.host.CmdEnv } {
+    let g = ba_commands.handlers.gpu.gpu_state(ctx.state, ctx.config, ctx.engine.gpu_enabled(), false)
+    if ctx.engine.gpu_enabled() && !ba_commands.jv.has(g, "worker_pid") && !ba_commands.jv.has(g, "cycles_device") {
+        let dev = cycles_device_resolved(ctx)
+        jput(mut g, "cycles_device", ba_commands.jv.str_v(dev))
+    }
+    g
+}
+
+priv fn uptime_s(ctx: ba_commands.state.CommandContext) -> f64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let ns = ba_commands.jv.elapsed_ns(ctx.state.started_at_ns, now)
+    ba_commands.jv.round3(ns.to_f64() / 1000000000.0)
+}
+
+priv fn hex16(n: u64) -> str {
+    let s = ""
+    let sh: u64 = 60u64
+    loop {
+        let nibble: u64 = (n >> sh) & 15u64
+        let d = std.enc.hex_digit_lower(nibble)
+        if d < 128u8 {
+            std.text.push_byte(mut s, d)
+        }
+        if sh == 0u64 {
+            break
+        }
+        sh = sh - 4u64
+    }
+    s
+}
+
+priv fn snapshot_rows(state: ba_commands.state.SessionState) -> std.json.Value {
+    let arr = ba_commands.jv.arr()
+    for i in 0..state.snapshot_order.len() {
+        let name = state.snapshot_order[i]
+        match state.snapshots.get_view(name) {
+            .Some(meta) => {
+                let row = ba_commands.jv.obj()
+                jput(mut row, "name", ba_commands.jv.str_v(meta.name))
+                jput(mut row, "path", ba_commands.jv.str_v(meta.path))
+                jput(mut row, "parent", ba_commands.jv.opt_str_v(meta.parent.clone()))
+                jput(mut row, "note", ba_commands.jv.str_v(meta.note))
+                jput(mut row, "created_at", ba_commands.jv.f64_v(meta.created_at))
+                jput(mut row, "bytes", ba_commands.jv.u64_v(meta.bytes))
+                jput(mut row, "objects", ba_commands.jv.u64_v(meta.objects))
+                jpush(mut arr, row)
+            }
+            .None => ()
+        }
+    }
+    arr
+}
+
+priv fn scene_digest(mut ctx: ba_commands.state.CommandContext) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    match ctx.state.cached_scene_digest(ctx.engine) {
+        .Ok(d) => {
+            let o = ba_commands.jv.obj()
+            let scene_hex = hex16(d.global)
+            jput(mut o, "scene", ba_commands.jv.str_v(scene_hex))
+            let cams = ba_commands.jv.obj()
+            jput(mut o, "cameras", cams)
+            .Ok(o)
+        }
+        .Err(msg) => .Err(ba_commands.jv.err(ba_protocol.ErrorCode.BlenderError, msg))
+    }
+}
+
+priv fn producer_gpu_value(ctx: ba_commands.state.CommandContext) -> std.json.Value {
+    match ctx.state.gpu_renderer_state.clone() {
+        .Some(v) => v,
+        .None => {
+            if ctx.engine.gpu_enabled() {
+                ba_commands.jv.str_v("gpu session, nothing rendered on a GPU yet")
+            } else {
+                ba_commands.jv.str_v("cpu session")
+            }
+        }
+    }
+}
+
+pub fn capture_producer(mut ctx: ba_commands.state.CommandContext) -> Option<std.json.Value> needs { ba_commands.svc.host.CmdEnv } {
+    let digest = match ctx.state.cached_producer_digest(ctx.engine) {
+        .Ok(d) => d,
+        .Err(_) => return .None
+    }
+    let raw_paths = match ctx.engine.external_paths_json() {
+        .Ok(r) => r,
+        .Err(_) => return .None
+    }
+    let parsed = match ba_commands.jv.parse(raw_paths) {
+        .Ok(v) => v,
+        .Err(_) => return .None
+    }
+    let path_items = ba_commands.jv.items(parsed)
+    let paths = Vec.new<str>()
+    for i in 0..path_items.len() {
+        match path_items[i] {
+            .Str { value } => paths.push(value.clone()),
+            _ => return .None
+        }
+    }
+    let context = ba_commands.jv.arr()
+    let dv = ba_commands.jv.u64_v(digest)
+    jpush(mut context, dv)
+    let bi = build_info_json(ctx)
+    jpush(mut context, bi)
+    jpush(mut context, ba_commands.jv.null_v())
+    let version_text = ctx.engine.version()
+    jpush(mut context, ba_commands.jv.str_v(version_text))
+    let filepath_text = ctx.engine.file_path()
+    jpush(mut context, ba_commands.jv.str_v(filepath_text))
+    let cfg_v = ba_commands.jv.obj()
+    jpush(mut context, cfg_v)
+    let gpu = producer_gpu_value(ctx)
+    let captured = ba_supervisor.tasks_producer_capture(context, gpu, ctx.state.producer_generation, paths)
+    match captured {
+        .Ok(prod) => {
+            let p = prod
+            jput(mut p, "renderer", gpu)
+            .Some(p)
+        }
+        .Err(_) => .None
+    }
+}
+
+pub fn session_info_binary(mut ctx: ba_commands.state.CommandContext) -> BinarySessionInfo needs { ba_commands.svc.host.CmdEnv } {
+    let seq_opt: Option<str> = match ctx.state.cached_sequence_digest(ctx.engine) {
+        .Ok(d) => .Some(ba_commands.jv.hex_32(d)),
+        .Err(_) => .None
+    }
+    let scene_opt = ba_commands.handlers.session.active_scene_name(ctx.engine)
+    let scene = match scene_opt {
+        .Some(s) => s,
+        .None => ""
+    }
+    let pid = std.os.current_pid()
+    BinarySessionInfo {
+        session_id: ctx.state.session_id.clone(),
+        pid: pid,
+        producer_generation: ctx.state.producer_generation,
+        scene: scene,
+        filepath: ctx.engine.file_path(),
+        dirty: ctx.state.dirty,
+        sequence_digest: seq_opt,
+    }
+}
+
+pub fn encode_session_info_binary(info: BinarySessionInfo) -> Vec<u8> {
+    let w = ba_commands.jv.BinWriter.new()
+    w.lp_str(info.session_id)
+    w.put_u32_le(info.pid)
+    w.put_u64_le(info.producer_generation)
+    w.lp_str(info.scene)
+    w.lp_str(info.filepath)
+    w.put_bool(info.dirty)
+    w.opt_str(info.sequence_digest)
+    w.into_vec()
+}
+
+pub fn handle_ping(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let init_gpu = ba_commands.jv.flag(params, "init_gpu", false)?
+    if init_gpu {
+        if ctx.engine.gpu_enabled() {
+            match ctx.engine.gpu_info_json() {
+                .Ok(_) => (),
+                .Err(e) => return .Err(ba_commands.handlers.session.map_shim_err(e))
+            }
+        } else {
+            return .Err(ba_commands.jv.err_state_hint("init_gpu needs the GPU, but this daemon was started without GPU init (gpu = false)", "Start the daemon with GPU init enabled and retry."))
+        }
+    }
+    let pid = std.os.current_pid()
+    let gpu = gpu_state_for(ctx)
+    let info = ba_commands.jv.obj()
+    jput(mut info, "pong", ba_commands.jv.bool_v(true))
+    jput(mut info, "session_id", ba_commands.jv.str_v(ctx.state.session_id))
+    let version_text = ctx.engine.version()
+    jput(mut info, "blender_version", ba_commands.jv.str_v(version_text))
+    jput(mut info, "uptime_s", ba_commands.jv.f64_v(uptime_s(ctx)))
+    jput(mut info, "idle_seconds", ba_commands.jv.f64_v(ba_commands.handlers.session.idle_seconds(ctx.state)))
+    jput(mut info, "gpu", gpu)
+    jput(mut info, "stopping", ba_commands.jv.bool_v(ctx.state.shutdown_requested))
+    jput(mut info, "protocol", ba_commands.jv.u32_v(PROTOCOL_VERSION))
+    jput(mut info, "pid", ba_commands.jv.u32_v(pid))
+    .Ok(info)
+}
+
+pub fn handle_info(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let want_digest = ba_commands.jv.flag(params, "digest", false)?
+    let want_producer = ba_commands.jv.flag(params, "producer", false)?
+
+    let gpu_v = gpu_state_for(ctx)
+    let cache_opt = ba_commands.handlers.session.cache_fallback(ctx.state)
+    match cache_opt {
+        .Some(cache) => jput(mut gpu_v, "cache_fallback", ba_commands.jv.str_v(cache)),
+        .None => ()
+    }
+
+    let fpath = ctx.engine.file_path()
+    let pid = std.os.current_pid()
+    let version_text = ctx.engine.version()
+    let scene_opt = ba_commands.handlers.session.active_scene_name(ctx.engine)
+    let scene_text = match scene_opt {
+        .Some(s) => s,
+        .None => ""
+    }
+    let cs = ctx.state.current_snapshot.clone()
+    let commands_v = str_vec_json(ctx.registered_commands)
+    let snaps_v = snapshot_rows(ctx.state)
+    let build_v = build_info_json(ctx)
+
+    let info = ba_commands.jv.obj()
+    jput(mut info, "session_id", ba_commands.jv.str_v(ctx.state.session_id))
+    jput(mut info, "pid", ba_commands.jv.u32_v(pid))
+    jput(mut info, "blender_version", ba_commands.jv.str_v(version_text))
+    jput(mut info, "libbaku_loaded", ba_commands.jv.bool_v(false))
+    jput(mut info, "uptime_s", ba_commands.jv.f64_v(uptime_s(ctx)))
+    jput(mut info, "idle_seconds", ba_commands.jv.f64_v(ba_commands.handlers.session.idle_seconds(ctx.state)))
+    jput(mut info, "gpu", gpu_v)
+    jput(mut info, "command_count", ba_commands.jv.u64_v(ctx.state.command_count))
+    jput(mut info, "producer_generation", ba_commands.jv.u64_v(ctx.state.producer_generation))
+    jput(mut info, "scene", ba_commands.jv.str_v(scene_text))
+    jput(mut info, "registered_commands", ba_commands.jv.u64_v(ctx.registered_commands.len()))
+    jput(mut info, "commands", commands_v)
+    jput(mut info, "dirty", ba_commands.jv.bool_v(ctx.state.dirty))
+    jput(mut info, "filepath", ba_commands.jv.str_v(fpath))
+    jput(mut info, "current_snapshot", ba_commands.jv.opt_str_v(cs))
+    jput(mut info, "snapshots_count", ba_commands.jv.u64_v(ctx.state.snapshots.len()))
+    jput(mut info, "snapshots", snaps_v)
+    jput(mut info, "build", build_v)
+
+    if ctx.state.access.read_only {
+        jput(mut info, "read_only", ba_commands.jv.bool_v(true))
+    }
+    match saved_file_state(fpath) {
+        .Some(file_state) => jput(mut info, "file", file_state),
+        .None => ()
+    }
+    let rfs_opt = ba_commands.handlers.session.runtime_fs(ctx.state)
+    match rfs_opt {
+        .Some(rfs) => jput(mut info, "runtime_fs", ba_commands.jv.str_v(rfs)),
+        .None => ()
+    }
+    if want_digest {
+        let digest_v = scene_digest(mut ctx)?
+        jput(mut info, "digest", digest_v)
+    }
+    if want_producer {
+        let prod_opt = capture_producer(mut ctx)
+        let producer_v = match prod_opt {
+            .Some(p) => p,
+            .None => {
+                let o = ba_commands.jv.obj()
+                jput(mut o, "content", ba_commands.jv.str_v(""))
+                jput(mut o, "gpu", ba_commands.jv.str_v(""))
+                jput(mut o, "fence", ba_commands.jv.str_v(""))
+                o
+            }
+        }
+        jput(mut info, "producer", producer_v)
+    }
+    .Ok(info)
+}
+
+priv fn reset_integer(params: std.json.Value, key: str, default: i32, min: i64, max: i64) -> Result<i32, ba_protocol.CommandError> {
+    let val_opt: Option<i64> = ba_commands.jv.i64_at(params, key)
+    if val_opt is .None {
+        let f_opt = ba_commands.jv.f64_at(params, key)
+        match f_opt {
+            .Some(x) => {
+                if !std.f64.is_finite(x) || std.f64.floor(x) != x {
+                    return .Err(ba_commands.jv.err_val("${key} must be an integer between ${min} and ${max}"))
+                }
+                val_opt = .Some(x.to_i64())
+            }
+            .None => ()
+        }
+    }
+    if val_opt is .None {
+        if ba_commands.jv.has_non_null(params, key) {
+            return .Err(ba_commands.jv.err_val("${key} must be an integer between ${min} and ${max}"))
+        }
+        return .Ok(default)
+    }
+    match val_opt {
+        .Some(v) => {
+            if v < min || v > max {
+                return .Err(ba_commands.jv.err_val("${key} must be an integer between ${min} and ${max}"))
+            }
+            .Ok(v.to_i32())
+        }
+        .None => .Ok(default)
+    }
+}
+
+pub fn handle_reset(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let defaults = ba_commands.spec_abi.ResetSpec.default_spec()
+    let width = reset_integer(params, "width", defaults.width, 4i64, MAX_SIDE)?
+    let height = reset_integer(params, "height", defaults.height, 4i64, MAX_SIDE)?
+    let samples = reset_integer(params, "samples", defaults.samples, 1i64, MAX_SAMPLES)?
+    let fps = reset_integer(params, "fps", defaults.fps, 1i64, MAX_FPS)?
+    let clear_snapshots = ba_commands.jv.flag(params, "clear_snapshots", defaults.clear_snapshots)?
+    let reset = ba_commands.spec_abi.ResetSpec {
+        width: width,
+        height: height,
+        samples: samples,
+        fps: fps,
+        clear_snapshots: clear_snapshots,
+    }
+    match ctx.engine.file_reset(reset.width, reset.height, reset.samples, reset.fps) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(ba_commands.handlers.session.map_shim_err(e))
+    }
+    ctx.engine.stop_renderer()
+    ba_commands.svc.host.RenderExecSvc.cancel(true)
+    ba_commands.svc.core.CoreSvc.release_preview_idle()
+    let old_lease = ctx.state.access.lease.clone()
+    match old_lease {
+        .Some(l) => ba_commands.svc.media.EditSvc.release_lease(l),
+        .None => ()
+    }
+    ctx.state.metal_tile_cap = .None
+    ctx.state.digest_cache = ba_commands.state.DigestCache.new()
+    ctx.state.replica_sync = .None
+    ctx.state.blood_scene = .None
+    ctx.state.loaded_source = .None
+    ctx.state.access = ba_commands.state.SceneAccess.default_access()
+    ctx.state.clear_remote_scene()
+    if reset.clear_snapshots {
+        ctx.state.clear_snapshots()
+    }
+    ctx.state.dirty = false
+    ctx.set_dirty_override(.Some(false))
+    .Ok(ba_commands.spec_abi.ResetSpec.result(reset))
+}
+
+pub fn handle_open(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let path_param = ba_commands.jv.str_or(params, "path", "")
+    if path_param.len() == 0u64 {
+        return .Err(ba_commands.jv.err_val_hint("missing path", "Pass the .blend file path as 'path'."))
+    }
+    let read_only = ba_commands.jv.flag(params, "read_only", false)?
+    let file = ba_commands.core.session.source.absolute(path_param)?
+    if !ba_commands.path.is_file(file) {
+        return .Err(ba_commands.jv.err_not_found("Blend file not found: ${file}"))
+    }
+    let prev_access = ctx.state.access.clone()
+    let prev_loaded = ctx.state.loaded_source.clone()
+    let prev_dirty = ctx.state.dirty
+    let prev_cp = ctx.engine.checkpoint()
+
+    let lineage = ba_commands.svc.media.EditSvc.check_lineage(file)?
+    let managed = lineage.managed
+    let want_ro = read_only || lineage.read_only
+    let stale = lineage.stale_path.clone()
+    let source_path_opt = lineage.source_path.clone()
+    let source_hash = lineage.source_hash.clone()
+    let stale_report = stale.clone()
+    let source_path_report = source_path_opt.clone()
+
+    let reuse_prev = match prev_access.lease.clone() {
+        .Some(l) => (ctx.engine.file_path() == file) && (l.owner == ctx.state.session_id),
+        .None => false
+    }
+    let lease: Option<ba_commands.svc.types.EditLease> = if reuse_prev {
+        prev_access.lease.clone()
+    } else {
+        ba_commands.svc.media.EditSvc.acquire_lease(file, ctx.state.session_id, want_ro)?
+    }
+
+    let opened_r = ctx.engine.file_open(file)
+    match opened_r {
+        .Ok(object_count) => {
+            match prev_access.lease.clone() {
+                .Some(l) => {
+                    if !reuse_prev {
+                        ba_commands.svc.media.EditSvc.release_lease(l)
+                    }
+                }
+                .None => ()
+            }
+            ctx.state.dirty = false
+            let result = ba_commands.jv.obj()
+            jput(mut result, "path", ba_commands.jv.str_v(file))
+            jput(mut result, "object_count", ba_commands.jv.i32_v(object_count))
+            jput(mut result, "dirty", ba_commands.jv.bool_v(false))
+            let warnings = scene_open_warnings(ctx.engine)
+            if warnings.len() > 0u64 {
+                let wv = str_vec_json(warnings)
+                jput(mut result, "warnings", wv)
+            }
+            jput(mut result, "managed", ba_commands.jv.bool_v(managed))
+            jput(mut result, "read_only", ba_commands.jv.bool_v(want_ro))
+            jput(mut result, "stale_path", ba_commands.jv.opt_str_v(stale_report))
+            jput(mut result, "source_path", ba_commands.jv.opt_str_v(source_path_report))
+            jput(mut result, "source_hash", ba_commands.jv.str_v(source_hash))
+
+            ctx.state.access = ba_commands.state.SceneAccess {
+                lease: lease,
+                read_only: want_ro,
+                stale: stale,
+            }
+            if managed {
+                let src_path = match source_path_opt {
+                    .Some(p) => p,
+                    .None => file.clone()
+                }
+                ctx.state.loaded_source = .Some(ba_commands.state.LoadedSource {
+                    file: file.clone(),
+                    source: src_path,
+                    hash: source_hash,
+                })
+            } else {
+                ctx.state.loaded_source = .None
+            }
+            ctx.state.metal_tile_cap = .None
+            ctx.state.replica_sync = .None
+            ctx.state.blood_scene = .None
+            ctx.state.clear_remote_scene()
+            ctx.set_dirty_override(.Some(false))
+            .Ok(result)
+        }
+        .Err(err) => {
+            match lease {
+                .Some(l) => {
+                    if !reuse_prev {
+                        ba_commands.svc.media.EditSvc.release_lease(l)
+                    }
+                }
+                .None => ()
+            }
+            let _ = ctx.engine.restore(prev_cp)
+            ctx.state.access = prev_access
+            ctx.state.loaded_source = prev_loaded
+            ctx.set_dirty_override(.Some(prev_dirty))
+            let ce = ba_commands.handlers.session.map_shim_err(err)
+            .Err(ce.with_hint("Verify that the .blend file and any linked library files exist and are intact, then retry."))
+        }
+    }
+}
+
+priv fn parent_dir_of(p: str) -> Option<str> {
+    if p.len() == 0u64 {
+        return .None
+    }
+    match ba_commands.path.parent(p) {
+        .Some(d) => if d.len() == 0u64 { .None } else { .Some(d) },
+        .None => .None
+    }
+}
+
+priv fn encode_scene_bytes(engine: ba_commands.dom.NativeEngine, compress: bool, keep_unused: bool) -> Result<Vec<u8>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    if engine.has_raw_blend() && engine.raw_blend_unmodified() {
+        let raw = engine.exact_save()
+        if compress && !ba_commands.dom.is_zstd_bytes(raw.view_of()) {
+            let compressed = ba_commands.svc.core.BlendSvc.compress_zstd(raw.view_of())
+            return .Ok(compressed)
+        }
+        return .Ok(raw)
+    }
+    let out = if keep_unused {
+        engine.exact_save()
+    } else {
+        let tmp = engine.clone()
+        let _removed = ba_commands.core.session.unused.strip_unused(mut tmp.doc)
+        tmp.touch()
+        tmp.exact_save()
+    }
+    if compress {
+        let compressed = ba_commands.svc.core.BlendSvc.compress_zstd(out.view_of())
+        return .Ok(compressed)
+    }
+    .Ok(out)
+}
+
+priv fn write_scene_file(mut ctx: ba_commands.state.CommandContext, dest: str, bytes: Vec<u8>) -> Result<u64, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    ba_commands.path.ensure_parent(dest)?
+    let key_opt = ctx.state.before_file_write(dest, ctx.config.file_rollback_max_bytes)?
+    match ba_commands.path.write_atomic(dest, bytes.view_of(), "blend") {
+        .Ok(_) => (),
+        .Err(e) => return .Err(ba_commands.jv.err_io("save", dest, e))
+    }
+    match key_opt {
+        .Some(k) => ctx.state.after_file_write(k),
+        .None => ()
+    }
+    .Ok(bytes.len())
+}
+
+priv fn restore_checkpoint_opt(mut ctx: ba_commands.state.CommandContext, backup: Option<ba_commands.dom.Checkpoint>) {
+    match backup {
+        .Some(cp) => {
+            let _ = ctx.engine.restore(cp)
+        }
+        .None => ()
+    }
+}
+
+priv fn read_persisted_sim_sources(ctx: ba_commands.state.CommandContext) -> Option<Vec<u8>> {
+    match ctx.engine.active_scene() {
+        .Ok(h) => {
+            match ctx.engine.idprop_get_bytes(h, ba_commands.state.SIM_SOURCES_PROP) {
+                .Ok(b) => .Some(b),
+                .Err(_) => .None
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn restore_persisted_sim_sources(mut ctx: ba_commands.state.CommandContext, prev: Option<Vec<u8>>) {
+    let scene = match ctx.engine.active_scene() {
+        .Ok(h) => h,
+        .Err(_) => return
+    }
+    match prev {
+        .Some(bytes) => {
+            let _ = ctx.engine.idprop_set_bytes(scene, ba_commands.state.SIM_SOURCES_PROP, bytes.view_of())
+        }
+        .None => {
+            let _ = ctx.engine.idprop_remove(scene, ba_commands.state.SIM_SOURCES_PROP)
+        }
+    }
+}
+
+priv fn copy_dir_recursive(src: str, dst: str) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    if !ba_commands.path.is_dir(dst) {
+        ba_commands.path.ensure_parent(ba_commands.path.join(dst, "x"))?
+    }
+    let entries = match ba_commands.path.list_dir(src) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_commands.jv.err_io("list cache", src, e))
+    }
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        let child = ba_commands.path.join(src, name)
+        let target = ba_commands.path.join(dst, name)
+        if !ba_commands.path.is_symlink(child) {
+            if ba_commands.path.is_dir(child) {
+                copy_dir_recursive(child, target)?
+            } else if ba_commands.path.is_file(child) {
+                match ba_commands.path.copy_file(child, target) {
+                    .Ok(_) => (),
+                    .Err(e) => return .Err(ba_commands.jv.err_io("copy cache", child, e))
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn sync_auto_cache(mut ctx: ba_commands.state.CommandContext, dest: str, copy: bool) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let src_opt = ctx.state.auto_sim_cache_dir.clone()
+    let src = match src_opt {
+        .Some(s) => s,
+        .None => return .Ok(())
+    }
+    if src.len() == 0u64 {
+        return .Ok(())
+    }
+    let parent = match ba_commands.path.parent(dest) {
+        .Some(p) => p,
+        .None => "."
+    }
+    let stem = match ba_commands.path.file_stem(dest) {
+        .Some(s) => s,
+        .None => "scene"
+    }
+    let cache_name = "blendcache_${stem}"
+    let root = ba_commands.path.join(parent, cache_name)
+    let base_name = match ba_commands.path.file_name(src) {
+        .Some(n) => n,
+        .None => ""
+    }
+    let dest_dir = if base_name == "snow" { ba_commands.path.join(root, "snow") } else { root }
+    if ba_commands.path.normalize(src) == ba_commands.path.normalize(dest_dir) {
+        return .Ok(())
+    }
+    if ba_commands.path.is_dir(src) {
+        copy_dir_recursive(src, dest_dir)?
+        if !copy {
+            ba_commands.path.remove_tree_quiet(src)
+            ctx.state.auto_sim_cache_dir = .Some(dest_dir.clone())
+            let bs_opt = ctx.state.blood_scene.clone()
+            match bs_opt {
+                .Some(bs) => {
+                    for i in 0..bs.overlay.snow.len() {
+                        if bs.overlay.snow[i].cache_dir == src {
+                            bs.overlay.snow[i].cache_dir = dest_dir.clone()
+                        }
+                    }
+                    for i in 0..bs.overlay.liquids.len() {
+                        if bs.overlay.liquids[i].cache_dir == src {
+                            bs.overlay.liquids[i].cache_dir = dest_dir.clone()
+                        }
+                    }
+                    ctx.state.blood_scene = .Some(bs)
+                }
+                .None => ()
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn persist_sim_sources_for_save(mut ctx: ba_commands.state.CommandContext, dest: str, copy: bool) -> Result<bool, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let bs_opt = ctx.state.blood_scene.clone()
+    let bs = match bs_opt {
+        .Some(b) => b,
+        .None => return .Ok(false)
+    }
+    if !(bs.overlay.has_snow() || bs.overlay.has_liquids()) {
+        return .Ok(false)
+    }
+    sync_auto_cache(mut ctx, dest, copy)?
+    let bs2_opt = ctx.state.blood_scene.clone()
+    let bs2 = match bs2_opt {
+        .Some(b) => b,
+        .None => return .Ok(false)
+    }
+    let bytes = ba_commands.state.EngineOverlay.encode_basimsrc(bs2.overlay)
+    let scene = match ctx.engine.active_scene() {
+        .Ok(h) => h,
+        .Err(e) => return .Err(ba_commands.handlers.session.map_shim_err(e))
+    }
+    match ctx.engine.idprop_set_bytes(scene, ba_commands.state.SIM_SOURCES_PROP, bytes.view_of()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(ba_commands.handlers.session.map_shim_err(e))
+    }
+    .Ok(true)
+}
+
+pub fn handle_save(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let path_param = ba_commands.jv.str_or(params, "path", "")
+    if path_param.len() == 0u64 {
+        return .Err(ba_commands.jv.err_val_hint("missing path", "Pass the .blend file path as 'path'."))
+    }
+    let copy = ba_commands.jv.flag(params, "copy", false)?
+    let compress = ba_commands.jv.flag(params, "compress", false)?
+    let relative_remap = ba_commands.jv.flag(params, "relative_remap", true)?
+    let check_existing = ba_commands.jv.flag(params, "check_existing", false)?
+    let keep_unused = ba_commands.jv.flag(params, "keep_unused", false)?
+
+    if ctx.state.access.read_only {
+        return .Err(ba_commands.jv.err_state("session is read-only; cannot save"))
+    }
+    let stale_opt = ctx.state.access.stale.clone()
+    match stale_opt {
+        .Some(msg) => return .Err(ba_commands.jv.err_state("scene is stale relative to its source: ${msg}")),
+        .None => ()
+    }
+    match ctx.engine.check_blend_save_allowed() {
+        .Ok(_) => (),
+        .Err(se) => return .Err(ba_commands.jv.err_state_hint(
+            se.message,
+            "Wire the ba_blend SDNA writer layer to save edits to a stock .blend file, or export via asset.export.",
+        ))
+    }
+
+    let dest = ba_commands.core.session.source.absolute(path_param)?
+    if check_existing && ba_commands.path.exists(dest) {
+        return .Err(ba_commands.jv.err_state("file already exists: ${dest}"))
+    }
+
+    let prev_sim_sources: Option<Vec<u8>> = if copy { read_persisted_sim_sources(ctx) } else { .None }
+    let persisted = match persist_sim_sources_for_save(mut ctx, dest, copy) {
+        .Ok(v) => v,
+        .Err(e) => {
+            if copy {
+                restore_persisted_sim_sources(mut ctx, prev_sim_sources)
+            }
+            return .Err(e)
+        }
+    }
+    let persisted_for_copy = copy && persisted
+
+    match ctx.engine.synthesize_override_operations() {
+        .Ok(_) => (),
+        .Err(err) => {
+            if persisted_for_copy {
+                restore_persisted_sim_sources(mut ctx, prev_sim_sources)
+            }
+            return .Err(ba_commands.handlers.session.map_shim_err(err))
+        }
+    }
+    if ctx.engine.use_autopack() {
+        match ctx.engine.pack_all_external() {
+            .Ok(_) => (),
+            .Err(err) => {
+                if persisted_for_copy {
+                    restore_persisted_sim_sources(mut ctx, prev_sim_sources)
+                }
+                return .Err(ba_commands.handlers.session.map_shim_err(err))
+            }
+        }
+    }
+
+    let old_path = ctx.engine.file_path()
+    let old_dir_opt = parent_dir_of(old_path)
+    let new_dir_opt = parent_dir_of(dest)
+    let remap_pair: Option<(str, str)> = if relative_remap {
+        match old_dir_opt {
+            .Some(from) => match new_dir_opt {
+                .Some(to) => if from != to { .Some((from, to)) } else { .None },
+                .None => .None
+            },
+            .None => .None
+        }
+    } else {
+        .None
+    }
+
+    let backup_opt: Option<ba_commands.dom.Checkpoint> = .None
+    match remap_pair {
+        .Some((from, to)) => {
+            let backup = ctx.engine.checkpoint()
+            match ctx.engine.remap_relative_paths(from, to) {
+                .Ok(_) => {
+                    backup_opt = .Some(backup)
+                }
+                .Err(err) => {
+                    let _ = ctx.engine.restore(backup)
+                    if persisted_for_copy {
+                        restore_persisted_sim_sources(mut ctx, prev_sim_sources)
+                    }
+                    return .Err(ba_commands.handlers.session.map_shim_err(err))
+                }
+            }
+        }
+        .None => ()
+    }
+
+    let encoded = encode_scene_bytes(ctx.engine, compress, keep_unused)
+    let bytes = match encoded {
+        .Ok(b) => b,
+        .Err(e) => {
+            restore_checkpoint_opt(mut ctx, backup_opt)
+            if persisted_for_copy {
+                restore_persisted_sim_sources(mut ctx, prev_sim_sources)
+            }
+            return .Err(e)
+        }
+    }
+
+    let written_len = match write_scene_file(mut ctx, dest, bytes) {
+        .Ok(n) => n,
+        .Err(e) => {
+            restore_checkpoint_opt(mut ctx, backup_opt)
+            if persisted_for_copy {
+                restore_persisted_sim_sources(mut ctx, prev_sim_sources)
+            }
+            return .Err(e)
+        }
+    }
+
+    if copy {
+        restore_checkpoint_opt(mut ctx, backup_opt)
+        if persisted_for_copy {
+            restore_persisted_sim_sources(mut ctx, prev_sim_sources)
+        }
+    } else {
+        match ctx.engine.file_set_filepath(.Some(dest.clone())) {
+            .Ok(_) => (),
+            .Err(err) => return .Err(ba_commands.handlers.session.map_shim_err(err))
+        }
+    }
+    ctx.state.dirty = copy && ctx.state.dirty
+
+    let result = ba_commands.jv.obj()
+    jput(mut result, "path", ba_commands.jv.str_v(path_param))
+    jput(mut result, "bytes", ba_commands.jv.u64_v(written_len))
+    jput(mut result, "dest", ba_commands.jv.str_v(dest))
+    jput(mut result, "copy", ba_commands.jv.bool_v(copy))
+    jput(mut result, "compressed", ba_commands.jv.bool_v(compress))
+    let problems = ba_commands.core.session.unused.reopen_loss_problems(ctx.engine.doc)
+    if problems.len() > 0u64 {
+        let pv = str_vec_json(problems)
+        jput(mut result, "problems", pv)
+    }
+    .Ok(result)
+}
+
+pub fn handle_shutdown(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let old_lease = ctx.state.access.lease.clone()
+    match old_lease {
+        .Some(l) => ba_commands.svc.media.EditSvc.release_lease(l),
+        .None => ()
+    }
+    ctx.state.shutdown_requested = true
+    ctx.state.access.lease = .None
+    let pid = std.os.current_pid()
+    let out = ba_commands.jv.obj()
+    jput(mut out, "bye", ba_commands.jv.bool_v(true))
+    jput(mut out, "session_id", ba_commands.jv.str_v(ctx.state.session_id))
+    jput(mut out, "pid", ba_commands.jv.u32_v(pid))
+    .Ok(out)
+}

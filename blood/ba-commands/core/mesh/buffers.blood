@@ -1,0 +1,1731 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.mesh.buffers
+
+pub fn handle_from_buffers(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let started: u64 = std.sys.Clock.now()
+
+    let pending_opt: Option<ba_commands.dom.MeshColumns> = ctx.state.pending_mesh_columns.clone()
+    ctx.state.pending_mesh_columns = .None
+
+    let shm_path: Option<str> = match ba_commands.jv.str_at(params, "shm_path") {
+        .Some(s) => .Some(s),
+        .None => ba_commands.jv.str_at(params, "shm"),
+    }
+
+    let columns: ColumnStore = match pending_opt {
+        .Some(mc) => store_from_mesh_columns(move mc),
+        .None => match shm_path {
+            .Some(path) => load_shm_store(path)?,
+            .None => ColumnStore.new(),
+        },
+    }
+
+    let name: str = match ba_commands.jv.str_at(params, "name") {
+        .Some(s) => s,
+        .None => return .Err(invalid("missing name")),
+    }
+    check_name(name)?
+
+    let axis: str = "Z"
+    match ba_commands.jv.get(params, "up_axis") {
+        .None => ()
+        .Some(v) => {
+            match json_string_value(v) {
+                .Some(s) => {
+                    if s != "Z" && s != "Y" {
+                        return .Err(invalid("up_axis must be Z or Y"))
+                    }
+                    axis = s
+                }
+                .None => return .Err(invalid("up_axis must be Z or Y")),
+            }
+        }
+    }
+    let y_up: bool = axis == "Y"
+
+    let pos_val: std.json.Value = match ba_commands.jv.get(params, "positions") {
+        .Some(v) => v,
+        .None => match ba_commands.jv.get(params, "vertices") {
+            .Some(v) => v,
+            .None => ba_commands.jv.arr(),
+        },
+    }
+    let positions: Vec<[f32; 3]> = read_triples(mut columns, pos_val, "positions", y_up)?
+    let n: u64 = positions.len()
+    if n == 0u64 {
+        return .Err(invalid("positions must contain XYZ triples"))
+    }
+
+    let lo: [f32; 3] = positions[0]
+    let hi: [f32; 3] = positions[0]
+    for i in 0..n {
+        let v: [f32; 3] = positions[i]
+        if v[0] < lo[0] { lo[0] = v[0] }
+        if v[1] < lo[1] { lo[1] = v[1] }
+        if v[2] < lo[2] { lo[2] = v[2] }
+        if v[0] > hi[0] { hi[0] = v[0] }
+        if v[1] > hi[1] { hi[1] = v[1] }
+        if v[2] > hi[2] { hi[2] = v[2] }
+    }
+
+    let has_indices: bool = columns.has("indices") || ba_commands.jv.has(params, "indices")
+    let has_offsets_col: bool = columns.has("face_offsets") || columns.has("corner_verts")
+    let has_faces: bool = ba_commands.jv.has(params, "faces")
+    let has_offsets_param: bool = ba_commands.jv.has(params, "face_offsets") || ba_commands.jv.has(params, "corner_verts")
+    let has_face_verts: bool = columns.has("face_verts") || columns.has("face_sizes") || ba_commands.jv.has(params, "face_verts") || ba_commands.jv.has(params, "face_sizes")
+
+    let topo: Topology = if has_indices {
+        topology_from_indices(mut columns, params, n)?
+    } else if has_offsets_col {
+        topology_from_offsets(mut columns, params, n)?
+    } else if has_faces {
+        topology_from_faces(mut columns, params, n)?
+    } else if has_offsets_param {
+        topology_from_offsets(mut columns, params, n)?
+    } else if has_face_verts {
+        topology_from_face_verts(mut columns, params, n)?
+    } else {
+        topology_default(n)?
+    }
+
+    let faces: u64 = topo.faces
+    let corners: u64 = topo.corners
+    let triangles: u64 = topo.triangles
+
+    let fields: Vec<Field> = Vec.new<Field>()
+
+    let has_normals: bool = ba_commands.jv.has(params, "normals") || columns.has("normals")
+    if has_normals {
+        let nval: std.json.Value = ba_commands.jv.get_or_null(params, "normals")
+        let normals: Vec<[f32; 3]> = read_triples(mut columns, nval, "normals", y_up)?
+        if normals.len() != n {
+            return .Err(invalid("expected one nonzero normal per vertex"))
+        }
+        let flat: Vec<f32> = Vec.with_capacity<f32>(n * 3u64)
+        for i in 0..n {
+            let v: [f32; 3] = normals[i]
+            if v[0] == 0.0f32 && v[1] == 0.0f32 && v[2] == 0.0f32 {
+                return .Err(invalid("expected one nonzero normal per vertex"))
+            }
+            flat.push(v[0])
+            flat.push(v[1])
+            flat.push(v[2])
+        }
+        let f: Field = Field {
+            name: "custom_normal",
+            domain: ba_commands.dom.MeshAttributeDomain.Point,
+            ty: ba_commands.dom.MeshAttributeType.FloatVector,
+            data: .Floats { data: flat },
+        }
+        fields.push(move f)
+    }
+
+    let uvs: Vec<str> = Vec.new<str>()
+    let has_uvs: bool = ba_commands.jv.has(params, "uvs") || columns.has("uvs")
+    if has_uvs {
+        let uv_val: std.json.Value = ba_commands.jv.get_or_null(params, "uvs")
+        if is_json_object(uv_val) {
+            let entries: Vec<(str, std.json.Value)> = match json_object_entries(uv_val) {
+                .Some(es) => es,
+                .None => Vec.new<(str, std.json.Value)>(),
+            }
+            for (k, v) in entries {
+                let sk: str = uv_store_key(k)
+                add_uv(mut columns, mut fields, mut uvs, k, sk, v, n, corners, topo.corner_verts)?
+            }
+        } else {
+            add_uv(mut columns, mut fields, mut uvs, "UVMap", "uvs", uv_val, n, corners, topo.corner_verts)?
+        }
+    }
+
+    let color_layers: Vec<str> = Vec.new<str>()
+    let has_colors: bool = ba_commands.jv.has(params, "colors") || columns.has("colors")
+    if has_colors {
+        let cval: std.json.Value = ba_commands.jv.get_or_null(params, "colors")
+        let cdata: Data = columns.read_key("colors", cval, false)?
+        let rgbaf: Vec<f32> = data_floats(move cdata)?
+        let len3: u64 = n * 3u64
+        let len4: u64 = n * 4u64
+        let rgba: Vec<f32> = Vec.new<f32>()
+        if rgbaf.len() == len3 {
+            rgba = Vec.with_capacity<f32>(len4)
+            for i in 0..n {
+                let base: u64 = 3u64 * i
+                rgba.push(rgbaf[base])
+                rgba.push(rgbaf[base + 1u64])
+                rgba.push(rgbaf[base + 2u64])
+                rgba.push(1.0f32)
+            }
+        } else if rgbaf.len() == len4 {
+            rgba = rgbaf
+        } else {
+            return .Err(invalid("expected RGB or RGBA per point"))
+        }
+        let f: Field = Field {
+            name: "Color",
+            domain: ba_commands.dom.MeshAttributeDomain.Point,
+            ty: ba_commands.dom.MeshAttributeType.FloatColor,
+            data: .Floats { data: rgba },
+        }
+        fields.push(move f)
+        let cname: str = "Color"
+        color_layers.push(move cname)
+    }
+
+    let attrs: Vec<str> = Vec.new<str>()
+    match ba_commands.jv.get(params, "attributes") {
+        .Some(av) => {
+            match json_object_entries(av) {
+                .Some(entries) => {
+                    attribute_fields(mut columns, move entries, n, corners, faces, mut fields, mut attrs)?
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+
+    let edges_opt: Option<Vec<[i32; 2]>> = read_edges_opt(mut columns, params, n)?
+    let mat_indices_opt: Option<Vec<i32>> = read_material_indices_opt(mut columns, params, faces)?
+    let sharp_faces: Vec<bool> = read_sharp_faces(mut columns, params, faces)?
+
+    let seen_names: Vec<str> = Vec.new<str>()
+    let field_count: u64 = fields.len()
+    for i in 0..field_count {
+        let k: str = fields[i].name.clone()
+        check_name(k)?
+        if has_prefix(k, ".")
+            || k == "position"
+            || k == "material_index"
+            || k == "sharp_face"
+            || k == "sharp_edge"
+            || (k == "custom_normal" && !has_normals)
+        {
+            return .Err(invalid("duplicate or reserved attribute $k"))
+        }
+        let seen_count: u64 = seen_names.len()
+        for j in 0..seen_count {
+            if seen_names[j] == k {
+                return .Err(invalid("duplicate or reserved attribute $k"))
+            }
+        }
+        seen_names.push(move k)
+    }
+
+    let target: Target = resolve_target(ctx.engine, params, name)?
+
+    let geometry: ba_commands.dom.MeshGeometry = ba_commands.dom.MeshGeometry.empty()
+    geometry.positions = positions
+    geometry.face_offsets = topo.face_offsets
+    geometry.corner_verts = topo.corner_verts
+    geometry.sharp_face = sharp_faces
+    match edges_opt {
+        .Some(es) => {
+            geometry.edges = es
+        }
+        .None => ()
+    }
+    match mat_indices_opt {
+        .Some(mi) => {
+            geometry.material_indices = mi
+        }
+        .None => ()
+    }
+
+    let cp: ba_commands.dom.Checkpoint = ctx.engine.checkpoint()
+    let pub_res: Result<str, ba_commands.dom.ShimError> = publish(mut ctx.engine, name, target, geometry, move fields)
+    let mesh_name: str = match pub_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            match ctx.engine.restore(cp) {
+                .Ok(_) => {
+                    let ce: ba_protocol.CommandError = ba_commands.core.support.shim(e)
+                    return .Err(ce)
+                }
+                .Err(re) => {
+                    let ce: ba_protocol.CommandError = ba_commands.core.support.shim(re)
+                    return .Err(ce)
+                }
+            }
+        }
+    }
+
+    let out: std.json.Value = ba_commands.jv.obj()
+    let v_object: std.json.Value = ba_commands.jv.str_v(name)
+    ba_commands.jv.set(mut out, "object", move v_object)
+    let v_mesh: std.json.Value = ba_commands.jv.str_v(mesh_name)
+    ba_commands.jv.set(mut out, "mesh", move v_mesh)
+    let v_vertices: std.json.Value = ba_commands.jv.u64_v(n)
+    ba_commands.jv.set(mut out, "vertices", move v_vertices)
+    let v_triangles: std.json.Value = ba_commands.jv.u64_v(triangles)
+    ba_commands.jv.set(mut out, "triangles", move v_triangles)
+    let v_axis: std.json.Value = ba_commands.jv.str_v(axis)
+    ba_commands.jv.set(mut out, "up_axis", move v_axis)
+    let v_has_normals: std.json.Value = ba_commands.jv.bool_v(has_normals)
+    ba_commands.jv.set(mut out, "has_normals", move v_has_normals)
+
+    let uv_slice = uvs.view_of()
+    let v_uvs: std.json.Value = ba_commands.jv.str_list_v(uv_slice)
+    ba_commands.jv.set(mut out, "uv_layers", move v_uvs)
+    let color_slice = color_layers.view_of()
+    let v_colors: std.json.Value = ba_commands.jv.str_list_v(color_slice)
+    ba_commands.jv.set(mut out, "color_layers", move v_colors)
+    let attr_slice = attrs.view_of()
+    let v_attrs: std.json.Value = ba_commands.jv.str_list_v(attr_slice)
+    ba_commands.jv.set(mut out, "attributes", move v_attrs)
+
+    let v_lo: std.json.Value = ba_commands.jv.f32_3_v(lo)
+    ba_commands.jv.set(mut out, "bounds_min", move v_lo)
+    let v_hi: std.json.Value = ba_commands.jv.f32_3_v(hi)
+    ba_commands.jv.set(mut out, "bounds_max", move v_hi)
+    let elapsed: f64 = ba_commands.core.support.elapsed_ms(started)
+    let v_elapsed: std.json.Value = ba_commands.jv.f64_v(elapsed)
+    ba_commands.jv.set(mut out, "elapsed_ms", move v_elapsed)
+    .Ok(out)
+}
+
+priv fn invalid(message: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_val_hint("mesh.from_buffers: $message", "Check ba describe mesh.from_buffers --full for column types and counts.")
+}
+
+priv enum Column {
+    F32 { data: Vec<f32> },
+    I32 { data: Vec<i32> },
+    U32 { data: Vec<u32> },
+    U16 { data: Vec<u16> },
+    U8 { data: Vec<u8> },
+}
+
+priv enum Data {
+    Floats { data: Vec<f32> },
+    Ints { data: Vec<i32> },
+}
+
+@derive(Copy, Eq)
+priv struct Target {
+    priv replaced: Option<ba_commands.dom.Handle>,
+    priv collection: Option<ba_commands.dom.Handle>,
+    priv material: Option<ba_commands.dom.Handle>,
+}
+
+priv struct Field {
+    priv name: str,
+    priv domain: ba_commands.dom.MeshAttributeDomain,
+    priv ty: ba_commands.dom.MeshAttributeType,
+    priv data: Data,
+}
+
+priv struct ColEntry {
+    priv key: str,
+    priv col: Column,
+}
+
+priv struct ColumnStore {
+    priv entries: Vec<ColEntry>,
+}
+
+priv struct Topology {
+    priv face_offsets: Vec<i32>,
+    priv corner_verts: Vec<i32>,
+    priv faces: u64,
+    priv corners: u64,
+    priv triangles: u64,
+}
+
+@derive(Copy, Eq)
+priv enum BinKind {
+    F32,
+    F64,
+    I32,
+    U32,
+    U16,
+    U8,
+}
+
+priv fn ColumnStore.new() -> ColumnStore {
+    ColumnStore { entries: Vec.new<ColEntry>() }
+}
+
+priv fn ColumnStore.has(s: ColumnStore, key: str) -> bool {
+    let n: u64 = s.entries.len()
+    for i in 0..n {
+        if s.entries[i].key == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ColumnStore.take(mut s: ColumnStore, key: str) -> Option<Column> {
+    let n: u64 = s.entries.len()
+    for i in 0..n {
+        if s.entries[i].key == key {
+            let rem: Result<ColEntry, std.NotFound> = try s.entries.remove(i)
+            let entry: ColEntry = match rem {
+                .Ok(v) => v,
+                .Err(_) => return .None,
+            }
+            let col: Column = entry.col
+            return .Some(col)
+        }
+    }
+    .None
+}
+
+priv fn ColumnStore.insert_col(mut s: ColumnStore, key: str, move col: Column) {
+    let k: str = key.clone()
+    let e: ColEntry = ColEntry {
+        key: k,
+        col: col,
+    }
+    s.entries.push(move e)
+}
+
+priv fn ColumnStore.read_key(mut s: ColumnStore, key: str, value: std.json.Value, int: bool) -> Result<Data, ba_protocol.CommandError> {
+    if s.has(key) {
+        let copt: Option<Column> = s.take(key)
+        let col: Column = match copt {
+            .Some(c) => c,
+            .None => return .Err(invalid("invalid $key buffer")),
+        }
+        return decode_column(move col, key, int)
+    }
+    if is_json_array(value) {
+        return read_json_array(value, int, key)
+    }
+    let so: Option<str> = json_string_value(value)
+    match so {
+        .Some(b64) => {
+            let bres: Result<Vec<u8>, str> = ba_commands.jv.base64_decode(b64)
+            let bytes: Vec<u8> = match bres {
+                .Ok(bs) => bs,
+                .Err(_) => return .Err(invalid("invalid $key buffer")),
+            }
+            return decode_base64_bytes(move bytes, key, int, .None)
+        }
+        .None => ()
+    }
+    if is_json_object(value) && ba_commands.jv.has(value, "base64") {
+        let b64opt: Option<str> = ba_commands.jv.str_at(value, "base64")
+        let b64: str = match b64opt {
+            .Some(s) => s,
+            .None => return .Err(invalid("invalid $key buffer")),
+        }
+        let tag: Option<str> = .None
+        if ba_commands.jv.has(value, "type") {
+            tag = opt_string_field(value, "type")?
+        } else if ba_commands.jv.has(value, "dtype") {
+            tag = opt_string_field(value, "dtype")?
+        }
+        let bres: Result<Vec<u8>, str> = ba_commands.jv.base64_decode(b64)
+        let bytes: Vec<u8> = match bres {
+            .Ok(bs) => bs,
+            .Err(_) => return .Err(invalid("invalid $key buffer")),
+        }
+        return decode_base64_bytes(move bytes, key, int, tag)
+    }
+    .Err(invalid("invalid $key buffer"))
+}
+
+priv fn data_len(d: Data) -> u64 {
+    match d {
+        .Floats { data } => data.len(),
+        .Ints { data } => data.len(),
+    }
+}
+
+priv fn data_is_int(d: Data) -> bool {
+    match d {
+        .Floats { data: _ } => false,
+        .Ints { data: _ } => true,
+    }
+}
+
+priv fn data_floats(move d: Data) -> Result<Vec<f32>, ba_protocol.CommandError> {
+    match d {
+        .Floats { data } => .Ok(data),
+        .Ints { data: _ } => .Err(invalid("expected Float32Array")),
+    }
+}
+
+priv fn data_ints(move d: Data) -> Result<Vec<i32>, ba_protocol.CommandError> {
+    match d {
+        .Ints { data } => .Ok(data),
+        .Floats { data: _ } => .Err(invalid("expected integer buffer")),
+    }
+}
+
+priv fn decode_column(move col: Column, key: str, int: bool) -> Result<Data, ba_protocol.CommandError> {
+    let is_indices: bool = key == "indices"
+    let is_colors: bool = key == "colors"
+    let is_attr: bool = is_attr_key(key)
+    let bad: ba_protocol.CommandError = invalid("invalid $key buffer")
+    match col {
+        .F32 { data } => {
+            let n: u64 = data.len()
+            if n == 0u64 {
+                return .Err(invalid("invalid $key buffer"))
+            }
+            for i in 0..n {
+                if !std.f32.is_finite(data[i]) {
+                    return .Err(invalid("invalid $key buffer"))
+                }
+            }
+            .Ok(.Floats { data: data })
+        }
+        .I32 { data } => {
+            if data.len() == 0u64 || is_indices {
+                return .Err(invalid("invalid $key buffer"))
+            }
+            .Ok(.Ints { data: data })
+        }
+        .U32 { data } => {
+            let n: u64 = data.len()
+            if n == 0u64 {
+                return .Err(invalid("invalid $key buffer"))
+            }
+            let out: Vec<i32> = Vec.with_capacity<i32>(n)
+            for i in 0..n {
+                let x: u32 = data[i]
+                if x > 2147483647u32 {
+                    return .Err(invalid("invalid $key buffer"))
+                }
+                out.push(x.to_i32())
+            }
+            .Ok(.Ints { data: out })
+        }
+        .U16 { data } => {
+            let n: u64 = data.len()
+            if n == 0u64 {
+                return .Err(invalid("invalid $key buffer"))
+            }
+            let out: Vec<i32> = Vec.with_capacity<i32>(n)
+            for i in 0..n {
+                out.push(data[i].to_i32())
+            }
+            .Ok(.Ints { data: out })
+        }
+        .U8 { data } => {
+            let n: u64 = data.len()
+            if n == 0u64 {
+                return .Err(invalid("invalid $key buffer"))
+            }
+            if is_colors {
+                let out: Vec<f32> = Vec.with_capacity<f32>(n)
+                for i in 0..n {
+                    out.push(data[i].to_f32() / 255.0f32)
+                }
+                .Ok(.Floats { data: out })
+            } else if is_attr || key == "sharp_face" {
+                let out: Vec<i32> = Vec.with_capacity<i32>(n)
+                for i in 0..n {
+                    out.push(data[i].to_i32())
+                }
+                .Ok(.Ints { data: out })
+            } else {
+                .Err(bad)
+            }
+        }
+    }
+}
+
+priv fn read_json_array(value: std.json.Value, int: bool, key: str) -> Result<Data, ba_protocol.CommandError> {
+    let items_opt: Option<Vec<std.json.Value>> = json_list_items(value)
+    let items: Vec<std.json.Value> = match items_opt {
+        .Some(xs) => xs,
+        .None => return .Err(invalid("invalid $key buffer")),
+    }
+    if int {
+        let out: Vec<i32> = Vec.with_capacity<i32>(items.len())
+        for x in items {
+            let text: str = ba_commands.jv.encode(x)
+            if key == "sharp_face" && text == "true" {
+                out.push(1i32)
+            } else if key == "sharp_face" && text == "false" {
+                out.push(0i32)
+            } else {
+                let fopt: Option<f64> = ba_commands.jv.parse_f64_opt(text)
+                let f: f64 = match fopt {
+                    .Some(v) => v,
+                    .None => return .Err(invalid("invalid $key buffer")),
+                }
+                if !std.f64.is_finite(f) || std.f64.trunc(f) != f || f < -2147483648.0f64 || f > 2147483647.0f64 {
+                    return .Err(invalid("invalid $key buffer"))
+                }
+                out.push(f.to_i32())
+            }
+        }
+        .Ok(.Ints { data: out })
+    } else {
+        let out: Vec<f32> = Vec.with_capacity<f32>(items.len())
+        for x in items {
+            let text: str = ba_commands.jv.encode(x)
+            let fopt: Option<f64> = ba_commands.jv.parse_f64_opt(text)
+            let f: f64 = match fopt {
+                .Some(v) => v,
+                .None => return .Err(invalid("invalid $key buffer")),
+            }
+            let g: f32 = f.to_f32()
+            if !std.f32.is_finite(g) {
+                return .Err(invalid("invalid $key buffer"))
+            }
+            out.push(g)
+        }
+        .Ok(.Floats { data: out })
+    }
+}
+
+priv fn default_bin_kind(key: str, int: bool) -> BinKind {
+    let kind: BinKind = BinKind.F32
+    if key == "sharp_face" {
+        kind = BinKind.U8
+    } else if key == "colors" {
+        kind = BinKind.F32
+    } else if key == "indices" || key == "corner_verts" || key == "face_verts" || key == "faces" {
+        kind = BinKind.U32
+    } else if key == "face_offsets" || key == "face_sizes" || key == "edges" || key == "material_indices" {
+        kind = BinKind.I32
+    } else if is_attr_key(key) {
+        if int {
+            kind = BinKind.I32
+        } else {
+            kind = BinKind.F32
+        }
+    } else if key == "positions" || key == "vertices" || key == "normals" || key == "uvs" || has_prefix(key, "uvs/") {
+        kind = BinKind.F32
+    } else if int {
+        kind = BinKind.I32
+    } else {
+        kind = BinKind.F32
+    }
+    kind
+}
+
+priv fn decode_base64_bytes(move bytes: Vec<u8>, key: str, int: bool, kind_tag: Option<str>) -> Result<Data, ba_protocol.CommandError> {
+    let kind: BinKind = BinKind.F32
+    match kind_tag {
+        .Some(t) => {
+            if t == "f32" || t == "float32" {
+                kind = BinKind.F32
+            } else if t == "f64" || t == "float64" {
+                kind = BinKind.F64
+            } else if t == "i32" || t == "int32" {
+                kind = BinKind.I32
+            } else if t == "u32" || t == "uint32" {
+                kind = BinKind.U32
+            } else if t == "u16" || t == "uint16" {
+                kind = BinKind.U16
+            } else if t == "u8" || t == "uint8" || t == "byte" || t == "bytes" {
+                kind = BinKind.U8
+            } else {
+                return .Err(invalid("invalid $key buffer"))
+            }
+        }
+        .None => {
+            kind = default_bin_kind(key, int)
+        }
+    }
+    decode_bytes_by_kind(move bytes, key, kind)
+}
+
+priv fn decode_bytes_by_kind(move bytes: Vec<u8>, key: str, kind: BinKind) -> Result<Data, ba_protocol.CommandError> {
+    let total: u64 = bytes.len()
+    let bytes_slice = bytes.view_of()
+    let c: ba_commands.jv.BinCursor = ba_commands.jv.BinCursor.new()
+    match kind {
+        BinKind.F32 => {
+            if total % 4u64 != 0u64 {
+                return .Err(invalid("invalid $key buffer"))
+            }
+            let count: u64 = total / 4u64
+            let out: Vec<f32> = Vec.with_capacity<f32>(count)
+            for _i in 0..count {
+                let r: Result<f32, str> = c.read_f32_le(bytes_slice)
+                let x: f32 = match r {
+                    .Ok(v) => v,
+                    .Err(_) => return .Err(invalid("invalid $key buffer")),
+                }
+                if !std.f32.is_finite(x) {
+                    return .Err(invalid("invalid $key buffer"))
+                }
+                out.push(x)
+            }
+            .Ok(.Floats { data: out })
+        }
+        BinKind.F64 => {
+            if total % 8u64 != 0u64 {
+                return .Err(invalid("invalid $key buffer"))
+            }
+            let count: u64 = total / 8u64
+            let out: Vec<f32> = Vec.with_capacity<f32>(count)
+            for _i in 0..count {
+                let r: Result<f64, str> = c.read_f64_le(bytes_slice)
+                let x: f64 = match r {
+                    .Ok(v) => v,
+                    .Err(_) => return .Err(invalid("invalid $key buffer")),
+                }
+                let g: f32 = x.to_f32()
+                if !std.f32.is_finite(g) {
+                    return .Err(invalid("invalid $key buffer"))
+                }
+                out.push(g)
+            }
+            .Ok(.Floats { data: out })
+        }
+        BinKind.I32 => {
+            if total % 4u64 != 0u64 {
+                return .Err(invalid("invalid $key buffer"))
+            }
+            let count: u64 = total / 4u64
+            let out: Vec<i32> = Vec.with_capacity<i32>(count)
+            for _i in 0..count {
+                let r: Result<i32, str> = c.read_i32_le(bytes_slice)
+                let x: i32 = match r {
+                    .Ok(v) => v,
+                    .Err(_) => return .Err(invalid("invalid $key buffer")),
+                }
+                out.push(x)
+            }
+            .Ok(.Ints { data: out })
+        }
+        BinKind.U32 => {
+            if total % 4u64 != 0u64 {
+                return .Err(invalid("invalid $key buffer"))
+            }
+            let count: u64 = total / 4u64
+            let out: Vec<i32> = Vec.with_capacity<i32>(count)
+            for _i in 0..count {
+                let r: Result<u32, str> = c.read_u32_le(bytes_slice)
+                let x: u32 = match r {
+                    .Ok(v) => v,
+                    .Err(_) => return .Err(invalid("invalid $key buffer")),
+                }
+                if x > 2147483647u32 {
+                    return .Err(invalid("invalid $key buffer"))
+                }
+                out.push(x.to_i32())
+            }
+            .Ok(.Ints { data: out })
+        }
+        BinKind.U16 => {
+            if total % 2u64 != 0u64 {
+                return .Err(invalid("invalid $key buffer"))
+            }
+            let count: u64 = total / 2u64
+            let out: Vec<i32> = Vec.with_capacity<i32>(count)
+            for _i in 0..count {
+                let r: Result<u16, str> = c.read_u16_le(bytes_slice)
+                let x: u16 = match r {
+                    .Ok(v) => v,
+                    .Err(_) => return .Err(invalid("invalid $key buffer")),
+                }
+                out.push(x.to_i32())
+            }
+            .Ok(.Ints { data: out })
+        }
+        BinKind.U8 => {
+            if key == "colors" {
+                let out: Vec<f32> = Vec.with_capacity<f32>(total)
+                for i in 0..total {
+                    out.push(bytes[i].to_f32() / 255.0f32)
+                }
+                .Ok(.Floats { data: out })
+            } else if is_attr_key(key) || key == "sharp_face" {
+                let out: Vec<i32> = Vec.with_capacity<i32>(total)
+                for i in 0..total {
+                    out.push(bytes[i].to_i32())
+                }
+                .Ok(.Ints { data: out })
+            } else {
+                .Err(invalid("invalid $key buffer"))
+            }
+        }
+    }
+}
+
+priv fn is_json_array(v: std.json.Value) -> bool {
+    let enc: str = ba_commands.jv.encode(v)
+    enc.len > 0u64 && enc.byte(0) == 91u8
+}
+
+priv fn is_json_object(v: std.json.Value) -> bool {
+    let enc: str = ba_commands.jv.encode(v)
+    enc.len > 0u64 && enc.byte(0) == 123u8
+}
+
+priv fn json_string_value(v: std.json.Value) -> Option<str> {
+    let enc: str = ba_commands.jv.encode(v)
+    let len: u64 = enc.len
+    if len >= 2u64 && enc.byte(0) == 34u8 && enc.byte(len - 1u64) == 34u8 {
+        let inner: str = enc[1u64..(len - 1u64)].clone()
+        .Some(inner)
+    } else {
+        .None
+    }
+}
+
+priv fn json_list_items(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    if !is_json_array(v) {
+        return .None
+    }
+    .Some(ba_commands.jv.items(v))
+}
+
+priv fn json_object_entries(v: std.json.Value) -> Option<Vec<(str, std.json.Value)>> {
+    if !is_json_object(v) {
+        return .None
+    }
+    .Some(ba_commands.jv.entries(v))
+}
+
+priv fn has_prefix(s: str, p: str) -> bool {
+    match ba_commands.jv.strip_prefix(s, p) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn is_attr_key(key: str) -> bool {
+    has_prefix(key, "attributes/")
+}
+
+priv fn attr_store_key(name: str) -> str {
+    let out: str = "attributes/"
+    out.push(name)
+    out
+}
+
+priv fn attr_data_store_key(name: str) -> str {
+    let out: str = "attributes/"
+    out.push(name)
+    out.push("/data")
+    out
+}
+
+priv fn uv_store_key(name: str) -> str {
+    let out: str = "uvs/"
+    out.push(name)
+    out
+}
+
+priv fn opt_string_field(obj: std.json.Value, key: str) -> Result<Option<str>, ba_protocol.CommandError> {
+    if !ba_commands.jv.has(obj, key) {
+        return .Ok(.None)
+    }
+    match ba_commands.jv.str_at(obj, key) {
+        .Some(s) => .Ok(.Some(s)),
+        .None => .Err(invalid("expected a string")),
+    }
+}
+
+priv fn opt_str_is_none(o: Option<str>) -> bool {
+    match o {
+        .Some(_) => false,
+        .None => true,
+    }
+}
+
+priv fn opt_str_is_some(o: Option<str>) -> bool {
+    !opt_str_is_none(o)
+}
+
+priv fn opt_str_eq(o: Option<str>, want: str) -> bool {
+    match o {
+        .Some(s) => s == want,
+        .None => false,
+    }
+}
+
+priv fn json_value_to_i32(v: std.json.Value) -> Option<i32> {
+    let text: str = ba_commands.jv.encode(v)
+    let fopt: Option<f64> = ba_commands.jv.parse_f64_opt(text)
+    let f: f64 = match fopt {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if !std.f64.is_finite(f) || std.f64.trunc(f) != f || f < -2147483648.0f64 || f > 2147483647.0f64 {
+        return .None
+    }
+    .Some(f.to_i32())
+}
+
+priv fn json_value_to_f32(v: std.json.Value) -> Option<f32> {
+    let text: str = ba_commands.jv.encode(v)
+    let fopt: Option<f64> = ba_commands.jv.parse_f64_opt(text)
+    let f: f64 = match fopt {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let g: f32 = f.to_f32()
+    if !std.f32.is_finite(g) {
+        return .None
+    }
+    .Some(g)
+}
+
+priv fn check_name(s: str) -> Result<(), ba_protocol.CommandError> {
+    if s.len == 0u64 || s.len > 63u64 {
+        return .Err(invalid("expected a name of 1..63 bytes without NUL"))
+    }
+    let ws: Vec<str> = ba_commands.jv.split_ws(s)
+    if ws.len() == 0u64 {
+        return .Err(invalid("expected a name of 1..63 bytes without NUL"))
+    }
+    for i in 0..s.len {
+        if s.byte(i) == 0u8 {
+            return .Err(invalid("expected a name of 1..63 bytes without NUL"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn all_tri_offsets(offsets: Vec<i32>, corners_len: u64) -> bool {
+    let n: u64 = offsets.len()
+    if n < 2u64 {
+        return false
+    }
+    if offsets[0] != 0i32 {
+        return false
+    }
+    let last: i32 = offsets[n - 1u64]
+    if last < 0i32 || last.to_u64() != corners_len {
+        return false
+    }
+    for i in 0..(n - 1u64) {
+        let a: i32 = offsets[i]
+        let b: i32 = offsets[i + 1u64]
+        if a < 0i32 || b < a || (b - a) != 3i32 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn store_from_mesh_columns(move mc: ba_commands.dom.MeshColumns) -> ColumnStore {
+    let ba_commands.dom.MeshColumns {
+        positions,
+        edges,
+        face_offsets,
+        corner_verts,
+        uvs,
+        normals,
+        material_indices,
+        sharp_face,
+        colors,
+    } = mc
+    store_from_parts(move positions, move edges, move face_offsets, move corner_verts, move uvs, move normals, move material_indices, move sharp_face, move colors)
+}
+
+priv fn store_from_parts(move positions: Vec<f32>, move edges: Vec<i32>, move face_offsets: Vec<i32>, move corner_verts: Vec<i32>, move uvs: Vec<f32>, move normals: Vec<f32>, move material_indices: Vec<i32>, move sharp_face: Vec<u8>, move colors: Vec<f32>) -> ColumnStore {
+    let s: ColumnStore = ColumnStore.new()
+    let tri_shape: bool = if corner_verts.is_empty() {
+        false
+    } else if face_offsets.is_empty() {
+        true
+    } else {
+        all_tri_offsets(face_offsets, corner_verts.len())
+    }
+    if !positions.is_empty() {
+        let col: Column = .F32 { data: positions }
+        s.insert_col("positions", move col)
+    }
+    if !edges.is_empty() {
+        let col: Column = .I32 { data: edges }
+        s.insert_col("edges", move col)
+    }
+    if tri_shape {
+        let col: Column = .I32 { data: corner_verts }
+        s.insert_col("indices", move col)
+    } else {
+        if !face_offsets.is_empty() {
+            let col: Column = .I32 { data: face_offsets }
+            s.insert_col("face_offsets", move col)
+        }
+        if !corner_verts.is_empty() {
+            let col: Column = .I32 { data: corner_verts }
+            s.insert_col("corner_verts", move col)
+        }
+    }
+    if !uvs.is_empty() {
+        let col: Column = .F32 { data: uvs }
+        s.insert_col("uvs", move col)
+    }
+    if !normals.is_empty() {
+        let col: Column = .F32 { data: normals }
+        s.insert_col("normals", move col)
+    }
+    if !material_indices.is_empty() {
+        let col: Column = .I32 { data: material_indices }
+        s.insert_col("material_indices", move col)
+    }
+    if !sharp_face.is_empty() {
+        let col: Column = .U8 { data: sharp_face }
+        s.insert_col("sharp_face", move col)
+    }
+    if !colors.is_empty() {
+        let col: Column = .F32 { data: colors }
+        s.insert_col("colors", move col)
+    }
+    s
+}
+
+priv fn load_shm_store(path: str) -> Result<ColumnStore, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let r: Result<ba_protocol.MeshBuffers, ba_protocol.ShmError> = ba_protocol.read_mesh_shm(path)
+    let mb: ba_protocol.MeshBuffers = match r {
+        .Ok(v) => v,
+        .Err(_) => return .Err(invalid("invalid mesh shm")),
+    }
+    let verts: Vec<f32> = mb.verts
+    let face_verts: Vec<i32> = mb.face_verts
+    let face_sizes: Vec<i32> = mb.face_sizes
+    let s: ColumnStore = ColumnStore.new()
+    if !verts.is_empty() {
+        let vc: Column = .F32 { data: verts }
+        s.insert_col("verts", move vc)
+    }
+    if !face_verts.is_empty() {
+        let fvc: Column = .I32 { data: face_verts }
+        s.insert_col("face_verts", move fvc)
+    }
+    if !face_sizes.is_empty() {
+        let fsc: Column = .I32 { data: face_sizes }
+        s.insert_col("face_sizes", move fsc)
+    }
+    .Ok(s)
+}
+
+priv fn shm_stride(i: u64) -> u64 {
+    if i == 7u64 {
+        1u64
+    } else {
+        4u64
+    }
+}
+
+priv fn read_shm_f32(mut c: ba_commands.jv.BinCursor, data: [u8], count: u64) -> Result<Vec<f32>, ba_protocol.CommandError> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(count)
+    for _i in 0..count {
+        let r: Result<f32, str> = c.read_f32_le(data)
+        let x: f32 = match r {
+            .Ok(v) => v,
+            .Err(_) => return .Err(invalid("invalid mesh shm")),
+        }
+        if !std.f32.is_finite(x) {
+            return .Err(invalid("invalid mesh shm"))
+        }
+        out.push(x)
+    }
+    .Ok(out)
+}
+
+priv fn read_shm_i32(mut c: ba_commands.jv.BinCursor, data: [u8], count: u64) -> Result<Vec<i32>, ba_protocol.CommandError> {
+    let out: Vec<i32> = Vec.with_capacity<i32>(count)
+    for _i in 0..count {
+        let r: Result<i32, str> = c.read_i32_le(data)
+        let x: i32 = match r {
+            .Ok(v) => v,
+            .Err(_) => return .Err(invalid("invalid mesh shm")),
+        }
+        out.push(x)
+    }
+    .Ok(out)
+}
+
+priv fn read_shm_u8(mut c: ba_commands.jv.BinCursor, data: [u8], count: u64) -> Result<Vec<u8>, ba_protocol.CommandError> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(count)
+    for _i in 0..count {
+        let r: Result<u8, str> = c.read_u8(data)
+        let x: u8 = match r {
+            .Ok(v) => v,
+            .Err(_) => return .Err(invalid("invalid mesh shm")),
+        }
+        out.push(x)
+    }
+    .Ok(out)
+}
+
+priv fn decode_shm_columns(data: Vec<u8>) -> Result<ColumnStore, ba_protocol.CommandError> {
+    let total: u64 = data.len()
+    if total < 72u64 {
+        return .Err(invalid("invalid mesh shm"))
+    }
+    let bytes_slice = data.view_of()
+    let c: ba_commands.jv.BinCursor = ba_commands.jv.BinCursor.new()
+    let counts: Vec<u64> = Vec.with_capacity<u64>(9u64)
+    for _i in 0..9u64 {
+        let r: Result<u64, str> = c.read_u64_le(bytes_slice)
+        let x: u64 = match r {
+            .Ok(v) => v,
+            .Err(_) => return .Err(invalid("invalid mesh shm")),
+        }
+        counts.push(x)
+    }
+    let expected: u64 = 72u64
+    for i in 0..9u64 {
+        let stride: u64 = shm_stride(i)
+        let part_opt: Option<u64> = ba_commands.jv.mul_u64(counts[i], stride)
+        let part: u64 = match part_opt {
+            .Some(v) => v,
+            .None => return .Err(invalid("invalid mesh shm")),
+        }
+        let sum_opt: Option<u64> = ba_commands.jv.add_u64(expected, part)
+        expected = match sum_opt {
+            .Some(v) => v,
+            .None => return .Err(invalid("invalid mesh shm")),
+        }
+    }
+    if expected != total {
+        return .Err(invalid("invalid mesh shm"))
+    }
+    let positions: Vec<f32> = read_shm_f32(mut c, bytes_slice, counts[0])?
+    let edges: Vec<i32> = read_shm_i32(mut c, bytes_slice, counts[1])?
+    let face_offsets: Vec<i32> = read_shm_i32(mut c, bytes_slice, counts[2])?
+    let corner_verts: Vec<i32> = read_shm_i32(mut c, bytes_slice, counts[3])?
+    let uvs: Vec<f32> = read_shm_f32(mut c, bytes_slice, counts[4])?
+    let normals: Vec<f32> = read_shm_f32(mut c, bytes_slice, counts[5])?
+    let material_indices: Vec<i32> = read_shm_i32(mut c, bytes_slice, counts[6])?
+    let sharp_face: Vec<u8> = read_shm_u8(mut c, bytes_slice, counts[7])?
+    let colors: Vec<f32> = read_shm_f32(mut c, bytes_slice, counts[8])?
+    .Ok(store_from_parts(move positions, move edges, move face_offsets, move corner_verts, move uvs, move normals, move material_indices, move sharp_face, move colors))
+}
+
+priv fn read_triples(mut cols: ColumnStore, value: std.json.Value, key: str, y_up: bool) -> Result<Vec<[f32; 3]>, ba_protocol.CommandError> {
+    if !cols.has(key) && is_json_array(value) {
+        let items_opt: Option<Vec<std.json.Value>> = json_list_items(value)
+        let items: Vec<std.json.Value> = match items_opt {
+            .Some(xs) => xs,
+            .None => Vec.new<std.json.Value>(),
+        }
+        if !items.is_empty() {
+            let first: std.json.Value = items[0].clone()
+            if is_json_array(first) {
+                let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(items.len())
+                for item in items {
+                    let dims_opt: Option<Vec<std.json.Value>> = json_list_items(item)
+                    let dims: Vec<std.json.Value> = match dims_opt {
+                        .Some(xs) => xs,
+                        .None => return .Err(invalid("$key must contain XYZ triples")),
+                    }
+                    if dims.len() != 3u64 {
+                        return .Err(invalid("$key must contain XYZ triples"))
+                    }
+                    let xv: std.json.Value = dims[0].clone()
+                    let yv: std.json.Value = dims[1].clone()
+                    let zv: std.json.Value = dims[2].clone()
+                    let xopt: Option<f32> = json_value_to_f32(xv)
+                    let yopt: Option<f32> = json_value_to_f32(yv)
+                    let zopt: Option<f32> = json_value_to_f32(zv)
+                    let x: f32 = match xopt {
+                        .Some(v) => v,
+                        .None => return .Err(invalid("$key must contain XYZ triples")),
+                    }
+                    let y: f32 = match yopt {
+                        .Some(v) => v,
+                        .None => return .Err(invalid("$key must contain XYZ triples")),
+                    }
+                    let z: f32 = match zopt {
+                        .Some(v) => v,
+                        .None => return .Err(invalid("$key must contain XYZ triples")),
+                    }
+                    if y_up {
+                        out.push([x, -z, y])
+                    } else {
+                        out.push([x, y, z])
+                    }
+                }
+                return .Ok(out)
+            }
+        }
+    }
+    let data: Data = cols.read_key(key, value, false)?
+    let floats: Vec<f32> = data_floats(move data)?
+    let flen: u64 = floats.len()
+    if flen == 0u64 || flen % 3u64 != 0u64 || flen > 2147483647u64 {
+        return .Err(invalid("$key must contain XYZ triples"))
+    }
+    let count: u64 = flen / 3u64
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(count)
+    for i in 0..count {
+        let base: u64 = 3u64 * i
+        let x: f32 = floats[base]
+        let y: f32 = floats[base + 1u64]
+        let z: f32 = floats[base + 2u64]
+        if y_up {
+            out.push([x, -z, y])
+        } else {
+            out.push([x, y, z])
+        }
+    }
+    .Ok(out)
+}
+
+priv fn valid_index(x: i32, n: u64) -> bool {
+    if x < 0i32 {
+        false
+    } else {
+        x.to_u64() < n
+    }
+}
+
+priv fn make_tri_topology(move indices: Vec<i32>, n: u64) -> Result<Topology, ba_protocol.CommandError> {
+    let len: u64 = indices.len()
+    if len == 0u64 || len > 2147483647u64 || len % 3u64 != 0u64 {
+        return .Err(invalid("expected nonempty distinct in-range triples of indices"))
+    }
+    let faces: u64 = len / 3u64
+    for f in 0..faces {
+        let base: u64 = 3u64 * f
+        let a: i32 = indices[base]
+        let b: i32 = indices[base + 1u64]
+        let c: i32 = indices[base + 2u64]
+        if !valid_index(a, n) || !valid_index(b, n) || !valid_index(c, n) || a == b || b == c || c == a {
+            return .Err(invalid("expected nonempty distinct in-range triples of indices"))
+        }
+    }
+    let fo: Vec<i32> = Vec.with_capacity<i32>(faces + 1u64)
+    for f in 0..(faces + 1u64) {
+        fo.push((3u64 * f).to_i32())
+    }
+    .Ok(Topology {
+        face_offsets: fo,
+        corner_verts: indices,
+        faces: faces,
+        corners: len,
+        triangles: faces,
+    })
+}
+
+priv fn make_complex_topology(move face_offsets: Vec<i32>, move corner_verts: Vec<i32>, n: u64) -> Result<Topology, ba_protocol.CommandError> {
+    let corners: u64 = corner_verts.len()
+    if corners > 2147483647u64 {
+        return .Err(invalid("too many corners"))
+    }
+    let off_len: u64 = face_offsets.len()
+    if off_len < 2u64 {
+        return .Err(invalid("expected nonempty faces"))
+    }
+    if face_offsets[0] != 0i32 {
+        return .Err(invalid("face offsets must start at 0"))
+    }
+    let last: i32 = face_offsets[off_len - 1u64]
+    if last < 0i32 || last.to_u64() != corners {
+        return .Err(invalid("face offsets must end at corner count"))
+    }
+    let faces: u64 = off_len - 1u64
+    let triangles: u64 = 0u64
+    for f in 0..faces {
+        let start_i: i32 = face_offsets[f]
+        let end_i: i32 = face_offsets[f + 1u64]
+        if start_i < 0i32 || end_i < start_i {
+            return .Err(invalid("invalid face offsets"))
+        }
+        let size: u64 = (end_i - start_i).to_u64()
+        if size < 3u64 {
+            return .Err(invalid("face size must be at least 3"))
+        }
+        if end_i.to_u64() > corners {
+            return .Err(invalid("invalid face offsets"))
+        }
+        triangles = triangles + (size - 2u64)
+        let start_u: u64 = start_i.to_u64()
+        let end_u: u64 = end_i.to_u64()
+        for c in start_u..end_u {
+            let vi: i32 = corner_verts[c]
+            if !valid_index(vi, n) {
+                return .Err(invalid("index out of range"))
+            }
+        }
+        if size == 3u64 {
+            let a: i32 = corner_verts[start_u]
+            let b: i32 = corner_verts[start_u + 1u64]
+            let c: i32 = corner_verts[start_u + 2u64]
+            if a == b || b == c || c == a {
+                return .Err(invalid("expected nonempty distinct in-range triples of indices"))
+            }
+        }
+    }
+    .Ok(Topology {
+        face_offsets: face_offsets,
+        corner_verts: corner_verts,
+        faces: faces,
+        corners: corners,
+        triangles: triangles,
+    })
+}
+
+priv fn topology_from_indices(mut columns: ColumnStore, params: std.json.Value, n: u64) -> Result<Topology, ba_protocol.CommandError> {
+    let v: std.json.Value = ba_commands.jv.get_or_null(params, "indices")
+    let data: Data = columns.read_key("indices", v, true)?
+    let xs: Vec<i32> = data_ints(move data)?
+    make_tri_topology(move xs, n)
+}
+
+priv fn topology_from_offsets(mut columns: ColumnStore, params: std.json.Value, n: u64) -> Result<Topology, ba_protocol.CommandError> {
+    let fo_val: std.json.Value = ba_commands.jv.get_or_null(params, "face_offsets")
+    let cv_val: std.json.Value = ba_commands.jv.get_or_null(params, "corner_verts")
+    let fo_data: Data = columns.read_key("face_offsets", fo_val, true)?
+    let cv_data: Data = columns.read_key("corner_verts", cv_val, true)?
+    let fos: Vec<i32> = data_ints(move fo_data)?
+    let cvs: Vec<i32> = data_ints(move cv_data)?
+    make_complex_topology(move fos, move cvs, n)
+}
+
+priv fn build_nested_faces(items: Vec<std.json.Value>, n: u64) -> Result<Topology, ba_protocol.CommandError> {
+    if items.is_empty() {
+        return .Err(invalid("expected nonempty faces"))
+    }
+    let fo: Vec<i32> = Vec.new<i32>()
+    fo.push(0i32)
+    let cv: Vec<i32> = Vec.new<i32>()
+    let total: u64 = 0u64
+    for item in items {
+        let dims_opt: Option<Vec<std.json.Value>> = json_list_items(item)
+        let dims: Vec<std.json.Value> = match dims_opt {
+            .Some(xs) => xs,
+            .None => return .Err(invalid("faces must be index lists")),
+        }
+        let sz: u64 = dims.len()
+        if sz < 3u64 {
+            return .Err(invalid("face size must be at least 3"))
+        }
+        let face_start: u64 = cv.len()
+        for j in 0..sz {
+            let vv: std.json.Value = dims[j].clone()
+            let iopt: Option<i32> = json_value_to_i32(vv)
+            let vi: i32 = match iopt {
+                .Some(x) => x,
+                .None => return .Err(invalid("invalid face index")),
+            }
+            if !valid_index(vi, n) {
+                return .Err(invalid("index out of range"))
+            }
+            cv.push(vi)
+        }
+        if sz == 3u64 {
+            let a: i32 = cv[face_start]
+            let b: i32 = cv[face_start + 1u64]
+            let c: i32 = cv[face_start + 2u64]
+            if a == b || b == c || c == a {
+                return .Err(invalid("expected nonempty distinct in-range triples of indices"))
+            }
+        }
+        let sum_opt: Option<u64> = ba_commands.jv.add_u64(total, sz)
+        total = match sum_opt {
+            .Some(v) => v,
+            .None => return .Err(invalid("face sizes overflow")),
+        }
+        if total > 2147483647u64 {
+            return .Err(invalid("too many corners"))
+        }
+        fo.push(total.to_i32())
+    }
+    make_complex_topology(move fo, move cv, n)
+}
+
+priv fn topology_from_faces(mut columns: ColumnStore, params: std.json.Value, n: u64) -> Result<Topology, ba_protocol.CommandError> {
+    let fval: std.json.Value = ba_commands.jv.get_or_null(params, "faces")
+    if is_json_array(fval) {
+        let items_opt: Option<Vec<std.json.Value>> = json_list_items(fval)
+        match items_opt {
+            .Some(items) => {
+                if !items.is_empty() {
+                    let first: std.json.Value = items[0].clone()
+                    if is_json_array(first) {
+                        return build_nested_faces(items, n)
+                    }
+                }
+            }
+            .None => ()
+        }
+    }
+    let data: Data = columns.read_key("faces", fval, true)?
+    let xs: Vec<i32> = data_ints(move data)?
+    make_tri_topology(move xs, n)
+}
+
+priv fn topology_from_face_verts(mut columns: ColumnStore, params: std.json.Value, n: u64) -> Result<Topology, ba_protocol.CommandError> {
+    let fv_val: std.json.Value = ba_commands.jv.get_or_null(params, "face_verts")
+    let fs_val: std.json.Value = ba_commands.jv.get_or_null(params, "face_sizes")
+    let fv_data: Data = columns.read_key("face_verts", fv_val, true)?
+    let fs_data: Data = columns.read_key("face_sizes", fs_val, true)?
+    let verts: Vec<i32> = data_ints(move fv_data)?
+    let sizes: Vec<i32> = data_ints(move fs_data)?
+    if sizes.is_empty() {
+        return .Err(invalid("expected nonempty face sizes"))
+    }
+    if verts.len() > 2147483647u64 {
+        return .Err(invalid("too many corners"))
+    }
+    let fo: Vec<i32> = Vec.with_capacity<i32>(sizes.len() + 1u64)
+    fo.push(0i32)
+    let total: u64 = 0u64
+    for i in 0..sizes.len() {
+        let s: i32 = sizes[i]
+        if s < 3i32 {
+            return .Err(invalid("face size must be at least 3"))
+        }
+        let su: u64 = s.to_u64()
+        let sum_opt: Option<u64> = ba_commands.jv.add_u64(total, su)
+        total = match sum_opt {
+            .Some(v) => v,
+            .None => return .Err(invalid("face sizes overflow")),
+        }
+        if total > 2147483647u64 {
+            return .Err(invalid("too many corners"))
+        }
+        fo.push(total.to_i32())
+    }
+    if total != verts.len() {
+        return .Err(invalid("face_sizes must sum to face_verts length"))
+    }
+    make_complex_topology(move fo, move verts, n)
+}
+
+priv fn topology_default(n: u64) -> Result<Topology, ba_protocol.CommandError> {
+    if n == 0u64 || n > 2147483647u64 {
+        return .Err(invalid("expected nonempty distinct in-range triples of indices"))
+    }
+    let xs: Vec<i32> = Vec.with_capacity<i32>(n)
+    for i in 0..n {
+        xs.push(i.to_i32())
+    }
+    make_tri_topology(move xs, n)
+}
+
+priv struct UvAddArgs {
+    priv key: str,
+    priv store_key: str,
+    priv value: std.json.Value,
+}
+
+priv fn add_uv(mut columns: ColumnStore, mut fields: Vec<Field>, mut uvs: Vec<str>, key: str, store_key: str, value: std.json.Value, n: u64, corners: u64, corner_verts: Vec<i32>) -> Result<(), ba_protocol.CommandError> {
+    let data: Data = columns.read_key(store_key, value, false)?
+    let values: Vec<f32> = data_floats(move data)?
+    let vlen: u64 = values.len()
+    let n2: u64 = n * 2u64
+    let c2: u64 = corners * 2u64
+    let flat: Vec<f32> = Vec.new<f32>()
+    if vlen == n2 {
+        flat = Vec.with_capacity<f32>(c2)
+        for ci in 0..corners {
+            let vi: i32 = corner_verts[ci]
+            if vi < 0i32 {
+                return .Err(invalid("expected UV pairs per point"))
+            }
+            let ui: u64 = vi.to_u64()
+            flat.push(values[2u64 * ui])
+            flat.push(values[2u64 * ui + 1u64])
+        }
+    } else if vlen == c2 {
+        flat = Vec.with_capacity<f32>(vlen)
+        for i in 0..vlen {
+            flat.push(values[i])
+        }
+    } else {
+        return .Err(invalid("expected UV pairs per point"))
+    }
+    let f: Field = Field {
+        name: key.clone(),
+        domain: ba_commands.dom.MeshAttributeDomain.Corner,
+        ty: ba_commands.dom.MeshAttributeType.Float2,
+        data: .Floats { data: flat },
+    }
+    fields.push(move f)
+    let nm: str = key.clone()
+    uvs.push(move nm)
+    .Ok(())
+}
+
+priv fn attribute_fields(mut columns: ColumnStore, move entries: Vec<(str, std.json.Value)>, points: u64, corners: u64, faces: u64, mut fields: Vec<Field>, mut attrs: Vec<str>) -> Result<(), ba_protocol.CommandError> {
+    for (key, v) in entries {
+        let data_key: str = attr_store_key(key)
+        let data_val: std.json.Value = ba_commands.jv.null_v().clone()
+        let domain_str: Option<str> = .None
+        let type_str: Option<str> = .None
+        if is_json_object(v) {
+            let ents: Vec<(str, std.json.Value)> = ba_commands.jv.entries(v)
+            for (k, _) in ents {
+                if k != "domain" && k != "type" && k != "data" {
+                    return .Err(invalid("unknown field for $key"))
+                }
+            }
+            domain_str = opt_string_field(v, "domain")?
+            type_str = opt_string_field(v, "type")?
+            data_key = attr_data_store_key(key)
+            match ba_commands.jv.get(v, "data") {
+                .Some(d) => {
+                    data_val = d.clone()
+                }
+                .None => ()
+            }
+        } else {
+            data_val = v.clone()
+        }
+        let dom_text: str = match domain_str {
+            .Some(s) => s,
+            .None => "POINT",
+        }
+        let domain: ba_commands.dom.MeshAttributeDomain = ba_commands.dom.MeshAttributeDomain.Point
+        let count: u64 = points
+        if dom_text == "POINT" {
+            domain = ba_commands.dom.MeshAttributeDomain.Point
+            count = points
+        } else if dom_text == "CORNER" {
+            domain = ba_commands.dom.MeshAttributeDomain.Corner
+            count = corners
+        } else if dom_text == "FACE" {
+            domain = ba_commands.dom.MeshAttributeDomain.Face
+            count = faces
+        } else {
+            return .Err(invalid("unknown attribute domain"))
+        }
+        let type_none: bool = opt_str_is_none(type_str)
+        let int_hint: bool = opt_str_eq(type_str, "INT")
+        let data: Data = columns.read_key(data_key, data_val, int_hint)?
+        let len: u64 = data_len(data)
+        let is_int: bool = data_is_int(data)
+        if count == 0u64 || len % count != 0u64 {
+            return .Err(invalid("wrong $key length"))
+        }
+        let width: u64 = len / count
+        if is_int && type_none && width >= 2u64 && width <= 4u64 {
+            let values: Vec<i32> = data_ints(move data)?
+            for i in 0..width {
+                let nm: str = "${key}_${i}"
+                let anm: str = nm.clone()
+                let vals: Vec<i32> = Vec.with_capacity<i32>(count)
+                for j in 0..count {
+                    vals.push(values[j * width + i])
+                }
+                let f: Field = Field {
+                    name: nm,
+                    domain: domain,
+                    ty: ba_commands.dom.MeshAttributeType.Int,
+                    data: .Ints { data: vals },
+                }
+                fields.push(move f)
+                attrs.push(move anm)
+            }
+        } else {
+            let kind_str: str = ""
+            match type_str {
+                .Some(t) => {
+                    kind_str = t
+                }
+                .None => {
+                    if is_int && width == 1u64 {
+                        kind_str = "INT"
+                    } else if !is_int && width == 1u64 {
+                        kind_str = "FLOAT"
+                    } else if !is_int && width == 2u64 {
+                        kind_str = "FLOAT2"
+                    } else if !is_int && width == 3u64 {
+                        kind_str = "FLOAT_VECTOR"
+                    } else if !is_int && width == 4u64 {
+                        kind_str = "FLOAT_COLOR"
+                    } else {
+                        kind_str = ""
+                    }
+                }
+            }
+            let ty: ba_commands.dom.MeshAttributeType = ba_commands.dom.MeshAttributeType.Int
+            if is_int && width == 1u64 && kind_str == "INT" {
+                ty = ba_commands.dom.MeshAttributeType.Int
+            } else if !is_int && width == 1u64 && kind_str == "FLOAT" {
+                ty = ba_commands.dom.MeshAttributeType.Float
+            } else if !is_int && width == 2u64 && kind_str == "FLOAT2" {
+                ty = ba_commands.dom.MeshAttributeType.Float2
+            } else if !is_int && width == 3u64 && kind_str == "FLOAT_VECTOR" {
+                ty = ba_commands.dom.MeshAttributeType.FloatVector
+            } else if !is_int && width == 4u64 && kind_str == "FLOAT_COLOR" {
+                ty = ba_commands.dom.MeshAttributeType.FloatColor
+            } else if !is_int && width == 4u64 && kind_str == "QUATERNION" {
+                ty = ba_commands.dom.MeshAttributeType.Quaternion
+            } else {
+                return .Err(invalid("invalid $key type or stride"))
+            }
+            let anm: str = key.clone()
+            let f: Field = Field {
+                name: key.clone(),
+                domain: domain,
+                ty: ty,
+                data: data,
+            }
+            fields.push(move f)
+            attrs.push(move anm)
+        }
+    }
+    .Ok(())
+}
+
+priv fn read_edges_opt(mut columns: ColumnStore, params: std.json.Value, n: u64) -> Result<Option<Vec<[i32; 2]>>, ba_protocol.CommandError> {
+    let has: bool = ba_commands.jv.has(params, "edges") || columns.has("edges")
+    if !has {
+        return .Ok(.None)
+    }
+    let v: std.json.Value = ba_commands.jv.get_or_null(params, "edges")
+    let data: Data = columns.read_key("edges", v, true)?
+    let xs: Vec<i32> = data_ints(move data)?
+    if xs.len() % 2u64 != 0u64 {
+        return .Err(invalid("expected edge pairs"))
+    }
+    let count: u64 = xs.len() / 2u64
+    let es: Vec<[i32; 2]> = Vec.with_capacity<[i32; 2]>(count)
+    for i in 0..count {
+        let a: i32 = xs[2u64 * i]
+        let b: i32 = xs[2u64 * i + 1u64]
+        if !valid_index(a, n) || !valid_index(b, n) || a == b {
+            return .Err(invalid("edge index out of range"))
+        }
+        es.push([a, b])
+    }
+    .Ok(.Some(es))
+}
+
+priv fn read_material_indices_opt(mut columns: ColumnStore, params: std.json.Value, faces: u64) -> Result<Option<Vec<i32>>, ba_protocol.CommandError> {
+    let has: bool = ba_commands.jv.has(params, "material_indices") || columns.has("material_indices")
+    if !has {
+        return .Ok(.None)
+    }
+    let v: std.json.Value = ba_commands.jv.get_or_null(params, "material_indices")
+    let data: Data = columns.read_key("material_indices", v, true)?
+    let xs: Vec<i32> = data_ints(move data)?
+    if xs.len() != faces {
+        return .Err(invalid("expected one material index per face"))
+    }
+    for i in 0..xs.len() {
+        if xs[i] < 0i32 {
+            return .Err(invalid("material index must be nonnegative"))
+        }
+    }
+    .Ok(.Some(xs))
+}
+
+priv fn read_sharp_faces(mut columns: ColumnStore, params: std.json.Value, faces: u64) -> Result<Vec<bool>, ba_protocol.CommandError> {
+    let default_sharp: bool = match ba_commands.jv.bool_at(params, "smooth") {
+        .Some(s) => !s,
+        .None => false,
+    }
+    let has: bool = ba_commands.jv.has(params, "sharp_face") || columns.has("sharp_face")
+    if !has {
+        return .Ok(Vec.filled<bool>(faces, default_sharp))
+    }
+    let v: std.json.Value = ba_commands.jv.get_or_null(params, "sharp_face")
+    let data: Data = columns.read_key("sharp_face", v, true)?
+    let xs: Vec<i32> = data_ints(move data)?
+    if xs.len() != faces {
+        return .Err(invalid("expected one sharp flag per face"))
+    }
+    let out: Vec<bool> = Vec.with_capacity<bool>(faces)
+    for i in 0..faces {
+        out.push(xs[i] != 0i32)
+    }
+    .Ok(out)
+}
+
+priv fn lookup_named(e: ba_commands.dom.NativeEngine, kind: ba_commands.dom.Kind, params: std.json.Value, key: str) -> Result<Option<ba_commands.dom.Handle>, ba_protocol.CommandError> {
+    match ba_commands.jv.str_at(params, key) {
+        .Some(nm) => {
+            match e.find(kind, nm) {
+                .Ok(h) => .Ok(.Some(h)),
+                .Err(_) => .Err(invalid("missing $key")),
+            }
+        }
+        .None => .Ok(.None),
+    }
+}
+
+priv fn resolve_target(e: ba_commands.dom.NativeEngine, params: std.json.Value, name: str) -> Result<Target, ba_protocol.CommandError> {
+    let replaced: Option<ba_commands.dom.Handle> = match e.find(ba_commands.dom.Kind.Object, name) {
+        .Ok(h) => .Some(h),
+        .Err(_) => .None,
+    }
+    match replaced {
+        .Some(_) => {
+            let obj_dat: ba_commands.dom.ObjectData = match e.object_data(name) {
+                .Some(d) => d,
+                .None => return .Err(invalid("name occupied: replace requires a local mesh in object mode")),
+            }
+            let mode: u32 = obj_dat.mode
+            let is_override: bool = obj_dat.is_override
+            let has_lib: bool = opt_str_is_some(obj_dat.library)
+            let replace_flag: bool = ba_commands.core.support.bool_param(params, "replace", false)
+            let mesh_ok: bool = match ba_commands.core.geom.author.mesh_handle(e, name) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+            if !replace_flag || !mesh_ok || mode != 0u32 || has_lib || is_override {
+                return .Err(invalid("name occupied: replace requires a local mesh in object mode"))
+            }
+        }
+        .None => ()
+    }
+    let collection: Option<ba_commands.dom.Handle> = lookup_named(e, ba_commands.dom.Kind.Collection, params, "collection")?
+    let material: Option<ba_commands.dom.Handle> = lookup_named(e, ba_commands.dom.Kind.Material, params, "material")?
+    .Ok(Target {
+        replaced: replaced,
+        collection: collection,
+        material: material,
+    })
+}
+
+priv fn handles_contains(xs: Vec<ba_commands.dom.Handle>, needle: ba_commands.dom.Handle) -> bool {
+    let n: u64 = xs.len()
+    for i in 0..n {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn publish(mut staged: ba_commands.dom.NativeEngine, name: str, target: Target, geometry: ba_commands.dom.MeshGeometry, move fields: Vec<Field>) -> Result<str, ba_commands.dom.ShimError> {
+    let mesh: ba_commands.dom.Handle = staged.create(ba_commands.dom.Kind.Mesh, name)?
+    staged.mesh_replace(mesh, geometry)?
+    for field in fields {
+        let Field { name: fname, domain, ty, data } = field
+        let values: ba_commands.dom.MeshAttributeValues = match data {
+            .Floats { data } => .Floats { data: data.clone() },
+            .Ints { data } => .Ints { data: data.clone() },
+        }
+        staged.mesh_attribute_set(mesh, fname, domain, ty, move values)?
+    }
+    let object: ba_commands.dom.Handle = match target.replaced {
+        .Some(object) => {
+            staged.set_ptr(object, "data", .Some(mesh))?
+            object
+        }
+        .None => {
+            let object: ba_commands.dom.Handle = staged.create_object(name, .Some(mesh))?
+            let obj_name: str = staged.name_of(object)?
+            if obj_name != name {
+                return .Err(ba_commands.dom.ShimError.value("object name unavailable"))
+            }
+            object
+        }
+    }
+    match target.material {
+        .Some(material) => {
+            staged.append_material(mesh, material)?
+        }
+        .None => ()
+    }
+    match target.collection {
+        .Some(collection) => {
+            let items: Vec<ba_commands.dom.Handle> = staged.collection_items(collection, "objects")?
+            if !handles_contains(items, object) {
+                staged.link_object(collection, object)?
+                match target.replaced {
+                    .None => {
+                        let scene: ba_commands.dom.Handle = staged.active_scene()?
+                        staged.unlink_object(scene, object)?
+                    }
+                    .Some(_) => ()
+                }
+            }
+        }
+        .None => ()
+    }
+    let mesh_name: str = staged.name_of(mesh)?
+    .Ok(mesh_name)
+}

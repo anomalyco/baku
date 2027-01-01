@@ -1,0 +1,3265 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render.sheet
+
+pub const SHEET_WIDTH: u32 = 1024u32
+pub const LOOK_MAX_WIDTH: u32 = 1536u32
+pub const LOOK_MAX_HEIGHT: u32 = 1300u32
+pub const AUTO_SHEET_FRAMES: i32 = 8i32
+
+@derive(Copy, Eq)
+pub enum SheetLabelPos {
+    Above,
+    Over,
+    Hidden,
+}
+
+@derive(Copy)
+pub struct SheetCellInfo {
+    pub rect: [u32; 4],
+    pub mean_luma: f64,
+    pub clipped: f64,
+    pub near_black: f64,
+    pub blank: bool,
+}
+
+@derive(Copy)
+pub struct TileLumaStats {
+    pub mean_luma: f64,
+    pub clipped: f64,
+    pub near_black: f64,
+    pub blank: bool,
+}
+
+pub struct SheetImage {
+    pub path: str,
+    pub frame: Option<i32>,
+    pub label: Option<str>,
+}
+
+pub struct SheetTileSpec {
+    pub frame: i32,
+    pub label: Option<str>,
+    pub shot_idx: Option<u64>,
+    pub camera: Option<str>,
+}
+
+pub struct ShotTilePlan {
+    pub shots: Vec<ba_commands.shots.Shot>,
+    pub tiles: Vec<SheetTileSpec>,
+    pub per_shot: u64,
+}
+
+pub struct CellRecord {
+    pub frame: Option<i32>,
+    pub label: str,
+    pub shot: Option<str>,
+    pub camera: Option<str>,
+    pub metadata: Option<std.json.Value>,
+}
+
+pub struct ComposedSheetInfo {
+    pub image: ba_commands.codec.img.Rgba8,
+    pub width: u32,
+    pub height: u32,
+    pub cells: Vec<SheetCellInfo>,
+    pub bytes: u64,
+}
+
+pub fn handle_contact_sheet(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let started = std.sys.Clock.now()
+    let has_images = match ba_commands.jv.get(params, "images") {
+        .Some(v) => !is_null_value(v),
+        .None => false,
+    }
+    if has_images {
+        return contact_sheet_from_images(mut ctx, params, started)
+    }
+    let explicit_farm = ba_commands.jv.flag(params, "farm", false)?
+    let worker_opt = ba_commands.jv.text_opt(params, "worker")?
+    let explicit_remote = match worker_opt {
+        .Some(w) => !ba_commands.farm_abi.is_home(w),
+        .None => false,
+    }
+    if (explicit_farm || explicit_remote) && (!ba_commands.svc.host.FarmSvc.enabled() || ctx.state.farm_runtime_root.is_none()) {
+        return .Err(ba_commands.jv.err_state_hint(
+            "Farm rendering was explicitly requested for render.contact_sheet, but no farm broker is available (refusing local fallback).",
+            "Start the farm broker or omit worker/farm to render locally.",
+        ))
+    }
+    let checkpoint = ctx.engine.checkpoint()
+    let result = handle_scene_sheet(mut ctx, params, started)
+    ctx.engine.restore(checkpoint)
+    result
+}
+
+pub fn requested_sheet_frames(
+    e: ba_commands.dom.NativeEngine,
+    params: std.json.Value,
+) -> Result<Vec<i32>, ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, "images") {
+        .Some(v) => {
+            if !is_null_value(v) {
+                return .Ok(Vec.new<i32>())
+            }
+        }
+        .None => {}
+    }
+    let scene_start = scene_i32(e, "scene.frame_start", 1)
+    let scene_end = scene_i32(e, "scene.frame_end", 250)
+    let (chosen, _source, _cameras) = sheet_source(e, params, scene_start, scene_end)?
+    let p = match chosen {
+        .Some(v) => v,
+        .None => params.clone(),
+    }
+    let shot_plan = plan_shot_tiles(e, p, scene_start, scene_end)?
+    match shot_plan {
+        .Some(plan) => .Ok(plan_frames(plan)),
+        .None => resolve_scene_frames_basic(p, scene_start, scene_end),
+    }
+}
+
+priv fn is_null_value(v: std.json.Value) -> bool {
+    match v {
+        .Null => true,
+        _ => false,
+    }
+}
+
+priv fn scene_i32(e: ba_commands.dom.NativeEngine, path: str, fallback: i32) -> i32 {
+    match e.rna_get_value(path) {
+        .Ok(v) => match ba_commands.jv.parse_i64_opt(ba_commands.jv.encode(v)) {
+            .Some(n) => n.to_i32(),
+            .None => fallback,
+        },
+        .Err(_) => fallback,
+    }
+}
+
+priv fn scene_f64(e: ba_commands.dom.NativeEngine, path: str, fallback: f64) -> f64 {
+    match e.rna_get_value(path) {
+        .Ok(v) => match v {
+            .Number { value } => match ba_commands.jv.parse_f64_opt(value.text) {
+                .Some(n) => n,
+                .None => fallback,
+            },
+            _ => fallback,
+        },
+        .Err(_) => fallback,
+    }
+}
+
+priv fn scene_str(e: ba_commands.dom.NativeEngine, path: str) -> Option<str> {
+    match e.rna_get_value(path) {
+        .Ok(v) => match v {
+            .Str { value } => .Some(value.clone()),
+            _ => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn value_to_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn with_param(params: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = params.clone()
+    let v = value.clone()
+    ba_commands.jv.set(mut out, key, move v)
+    out
+}
+
+priv fn plan_frames(plan: ShotTilePlan) -> Vec<i32> {
+    let out = Vec.with_capacity<i32>(plan.tiles.len())
+    let i: u64 = 0
+    while i < plan.tiles.len() {
+        out.push(plan.tiles[i].frame)
+        i += 1
+    }
+    out
+}
+
+priv fn plan_labels(plan: ShotTilePlan) -> Vec<Option<str>> {
+    let out = Vec.with_capacity<Option<str>>(plan.tiles.len())
+    let i: u64 = 0
+    while i < plan.tiles.len() {
+        out.push(plan.tiles[i].label.clone())
+        i += 1
+    }
+    out
+}
+
+priv fn preset_count(name: str) -> u64 {
+    match name {
+        "four_angles" => 4u64,
+        "six_angles" => 6u64,
+        "turntable" => 12u64,
+        "orbit" => 8u64,
+        "ortho3" => 3u64,
+        _ => 0u64,
+    }
+}
+
+priv fn explicit_sheet(params: std.json.Value) -> bool {
+    ba_commands.jv.has_non_null(params, "views")
+        || ba_commands.jv.has_non_null(params, "targets")
+        || ba_commands.jv.has_non_null(params, "shots")
+        || ba_commands.jv.has_non_null(params, "per_shot")
+        || ba_commands.jv.has_non_null(params, "frames")
+        || ba_commands.jv.has_non_null(params, "count")
+        || ba_commands.jv.has_non_null(params, "labels_from_markers")
+}
+
+priv fn auto_isolate(params: std.json.Value) -> bool {
+    ba_commands.jv.has_non_null(params, "isolate")
+        && !explicit_sheet(params)
+        && !ba_commands.jv.has_non_null(params, "frame_start")
+        && !ba_commands.jv.has_non_null(params, "frame_end")
+}
+
+priv fn list_camera_names(e: ba_commands.dom.NativeEngine) -> Vec<str> {
+    let out = Vec.new<str>()
+    let objs = e.items(ba_commands.dom.Kind.Object)
+    let i: u64 = 0
+    while i < objs.len() {
+        match ba_commands.physics.scene.object_type(e, objs[i]) {
+            .Ok(tp) => {
+                if tp == "CAMERA" {
+                    match ba_commands.physics.scene.name(e, objs[i]) {
+                        .Ok(nm) => {
+                            out.push(nm)
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn sheet_source(
+    e: ba_commands.dom.NativeEngine,
+    params: std.json.Value,
+    scene_start: i32,
+    scene_end: i32,
+) -> Result<(Option<std.json.Value>, str, Vec<str>), ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, "targets") {
+        .Some(tv) => {
+            if !is_null_value(tv) {
+                match tv {
+                    .List { items: _items } => {
+                        let items = ba_commands.jv.items(tv)
+                        let names = Vec.with_capacity<str>(items.len())
+                        let labels = Vec.with_capacity<str>(items.len())
+                        let i: u64 = 0
+                        while i < items.len() {
+                            match value_to_str(items[i]) {
+                                .Some(s) => {
+                                    names.push(s.clone())
+                                    labels.push(s)
+                                }
+                                .None => {
+                                    return .Err(ba_commands.jv.err_val_hint(
+                                        "targets must be an array of object names",
+                                        "Pass object names as strings.",
+                                    ))
+                                }
+                            }
+                            i += 1
+                        }
+                        let current = scene_i32(e, "scene.frame_current", scene_start)
+                        let frames_v = json_i32_repeat(current, names.len())
+                        let labels_v = json_str_list_value(labels)
+                        let chosen = params.clone()
+                        let fv = frames_v.clone()
+                        let lv = labels_v.clone()
+                        ba_commands.jv.set(mut chosen, "frames", move fv)
+                        ba_commands.jv.set(mut chosen, "labels", move lv)
+                        return .Ok((.Some(chosen), "views", Vec.new<str>()))
+                    }
+                    _ => {
+                        return .Err(ba_commands.jv.err_val_hint(
+                            "targets must be an array of object names",
+                            "Pass object names as strings.",
+                        ))
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    match ba_commands.jv.get(params, "views") {
+        .Some(vv) => {
+            if !is_null_value(vv) {
+                let current = scene_i32(e, "scene.frame_current", scene_start)
+                match vv {
+                    .List { items: _items } => {
+                        let items = ba_commands.jv.items(vv)
+                        let frames_vec = Vec.with_capacity<i32>(items.len())
+                        let labels_vec = Vec.with_capacity<str>(items.len())
+                        let i: u64 = 0
+                        while i < items.len() {
+                            let frame = match ba_commands.jv.i32_at(items[i], "frame") {
+                                .Some(f) => f,
+                                .None => current,
+                            }
+                            let label = match ba_commands.jv.str_at(items[i], "label") {
+                                .Some(s) => s,
+                                .None => "View ${i + 1u64}",
+                            }
+                            frames_vec.push(frame)
+                            labels_vec.push(label)
+                            i += 1
+                        }
+                        let frames_v = json_i32_list_value(frames_vec)
+                        let labels_v = json_str_list_value(labels_vec)
+                        let chosen = params.clone()
+                        let fv = frames_v.clone()
+                        let lv = labels_v.clone()
+                        ba_commands.jv.set(mut chosen, "frames", move fv)
+                        ba_commands.jv.set(mut chosen, "labels", move lv)
+                        return .Ok((.Some(chosen), "views", Vec.new<str>()))
+                    }
+                    .Str { value } => {
+                        let preset = value.clone()
+                        let count = preset_count(preset)
+                        if count == 0u64 {
+                            return .Err(ba_commands.jv.err_val_hint(
+                                "Unknown views preset '${preset}'",
+                                "Use a views array or a preset such as four_angles, six_angles, turntable, orbit, ortho3.",
+                            ))
+                        }
+                        let frames_v = json_i32_repeat(current, count)
+                        let labels_vec = Vec.with_capacity<str>(count)
+                        let k: u64 = 0
+                        while k < count {
+                            labels_vec.push("View ${k + 1u64}")
+                            k += 1
+                        }
+                        let labels_v = json_str_list_value(labels_vec)
+                        let chosen = params.clone()
+                        let fv = frames_v.clone()
+                        let lv = labels_v.clone()
+                        ba_commands.jv.set(mut chosen, "frames", move fv)
+                        ba_commands.jv.set(mut chosen, "labels", move lv)
+                        return .Ok((.Some(chosen), "views", Vec.new<str>()))
+                    }
+                    _ => {
+                        return .Err(ba_commands.jv.err_val_hint(
+                            "views must be an array or a preset name",
+                            "Pass view rows or a preset such as four_angles.",
+                        ))
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    if ba_commands.jv.flag(params, "shots", false)? {
+        return .Ok((.None, "shots", Vec.new<str>()))
+    }
+    if explicit_sheet(params) {
+        return .Ok((.None, "frames", Vec.new<str>()))
+    }
+    match ba_commands.jv.get(params, "cameras") {
+        .Some(cv) => {
+            if !is_null_value(cv) {
+                match cv {
+                    .List { items: _items } => {
+                        let items = ba_commands.jv.items(cv)
+                        let names = Vec.with_capacity<str>(items.len())
+                        let i: u64 = 0
+                        while i < items.len() {
+                            match value_to_str(items[i]) {
+                                .Some(s) => names.push(s),
+                                .None => {
+                                    return .Err(ba_commands.jv.err_val_hint(
+                                        "cameras must be an array of camera names",
+                                        "Pass camera names as strings.",
+                                    ))
+                                }
+                            }
+                            i += 1
+                        }
+                        if names.len() > 0u64 {
+                            let current = scene_i32(e, "scene.frame_current", scene_start)
+                            let frames_v = json_i32_repeat(current, names.len())
+                            let chosen = params.clone()
+                            let fv = frames_v.clone()
+                            ba_commands.jv.set(mut chosen, "frames", move fv)
+                            if !ba_commands.jv.has_non_null(params, "labels") {
+                                let labels_v = json_str_list_value(names.clone())
+                                let lv = labels_v.clone()
+                                ba_commands.jv.set(mut chosen, "labels", move lv)
+                            }
+                            return .Ok((.Some(chosen), "cameras", names))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    let start = match ba_commands.jv.opt_i32(params, "frame_start")? {
+        .Some(v) => v,
+        .None => scene_start,
+    }
+    let end = match ba_commands.jv.opt_i32(params, "frame_end")? {
+        .Some(v) => v,
+        .None => scene_end,
+    }
+    if end >= start {
+        let (shot_list, _skipped) = ba_commands.shots.shots(e, start, end)
+        if shot_list.len() > 0u64 {
+            let chosen = with_param(params, "shots", ba_commands.jv.bool_v(true))
+            return .Ok((.Some(chosen), "shots", Vec.new<str>()))
+        }
+    }
+    let cameras = list_camera_names(e)
+    ba_commands.jv.sort_strs(mut cameras)
+    let current = scene_i32(e, "scene.frame_current", start)
+    if cameras.len() > 1u64 {
+        let frames_v = json_i32_repeat(current, cameras.len())
+        let chosen = with_param(params, "frames", frames_v)
+        if !ba_commands.jv.has_non_null(params, "labels") {
+            let labels_v = json_str_list_value(cameras.clone())
+            let lv = labels_v.clone()
+            ba_commands.jv.set(mut chosen, "labels", move lv)
+        }
+        return .Ok((.Some(chosen), "cameras", cameras))
+    }
+    let acts = e.items(ba_commands.dom.Kind.Action)
+    let animated = end > start && acts.len() > 0u64
+    if animated {
+        let chosen = with_param(params, "count", ba_commands.jv.i32_v(AUTO_SHEET_FRAMES))
+        return .Ok((.Some(chosen), "frames", Vec.new<str>()))
+    }
+    let one = json_i32_list_value(one_i32_vec(current))
+    let chosen = with_param(params, "frames", one)
+    .Ok((.Some(chosen), "still", Vec.new<str>()))
+}
+
+priv fn one_i32_vec(v: i32) -> Vec<i32> {
+    let out = Vec.new<i32>()
+    out.push(v)
+    out
+}
+
+priv fn plan_shot_tiles(
+    e: ba_commands.dom.NativeEngine,
+    params: std.json.Value,
+    scene_start: i32,
+    scene_end: i32,
+) -> Result<Option<ShotTilePlan>, ba_protocol.CommandError> {
+    if !ba_commands.jv.flag(params, "shots", false)? {
+        return .Ok(.None)
+    }
+    let (shot_list, _skipped) = ba_commands.shots.shots(e, scene_start, scene_end)
+    if shot_list.len() == 0u64 {
+        return .Ok(.None)
+    }
+    let per_shot = match ba_commands.jv.opt_i32(params, "per_shot")? {
+        .Some(n) => {
+            if n < 1 {
+                1u64
+            } else {
+                n.to_u64()
+            }
+        }
+        .None => 1u64,
+    }
+    let tiles = Vec.new<SheetTileSpec>()
+    let si: u64 = 0
+    while si < shot_list.len() {
+        let shot = shot_list[si]
+        let cam_opt: Option<str> = if shot.camera.len() > 0u64 {
+            Option.Some(shot.camera.clone())
+        } else {
+            Option.None
+        }
+        if per_shot <= 1u64 {
+            let f64v = shot.start.to_i64() + (shot.end.to_i64() - shot.start.to_i64()) / 2i64
+            let frame = f64v.to_i32()
+            tiles.push(SheetTileSpec {
+                frame: frame,
+                label: .Some(shot.name.clone()),
+                shot_idx: .Some(si),
+                camera: cam_opt,
+            })
+        } else {
+            let k: u64 = 0
+            while k < per_shot {
+                let denom = (per_shot - 1u64).to_i64()
+                let span = shot.end.to_i64() - shot.start.to_i64()
+                let off = (span * k.to_i64()) / denom
+                let frame = (shot.start.to_i64() + off).to_i32()
+                tiles.push(SheetTileSpec {
+                    frame: frame,
+                    label: .Some("${shot.name} ${frame}"),
+                    shot_idx: .Some(si),
+                    camera: cam_opt.clone(),
+                })
+                k += 1
+            }
+        }
+        si += 1
+    }
+    .Ok(.Some(ShotTilePlan {
+        shots: shot_list,
+        tiles: tiles,
+        per_shot: per_shot,
+    }))
+}
+
+priv fn resolve_scene_frames_basic(
+    params: std.json.Value,
+    scene_start: i32,
+    scene_end: i32,
+) -> Result<Vec<i32>, ba_protocol.CommandError> {
+    match parse_i32_list_param(params, "frames")? {
+        .Some(frames) => {
+            let i: u64 = 0
+            while i < frames.len() {
+                check_frame_value(frames[i])?
+                i += 1
+            }
+            return .Ok(frames)
+        }
+        .None => {}
+    }
+    let start = match ba_commands.jv.opt_i32(params, "frame_start")? {
+        .Some(v) => v,
+        .None => scene_start,
+    }
+    let end = match ba_commands.jv.opt_i32(params, "frame_end")? {
+        .Some(v) => v,
+        .None => scene_end,
+    }
+    match ba_commands.jv.opt_i32(params, "count")? {
+        .Some(count_i32) => {
+            let count = check_range_i32("count", count_i32, 1, 2147483647)?.to_u64()
+            let out = Vec.with_capacity<i32>(count)
+            if count == 1u64 {
+                check_frame_value(start)?
+                out.push(start)
+                return .Ok(out)
+            }
+            let s64 = start.to_i64()
+            let e64 = end.to_i64()
+            let denom = (count - 1u64).to_i64()
+            let i: u64 = 0
+            while i < count {
+                let num = (e64 - s64) * i.to_i64()
+                let val = s64 + (num / denom)
+                let f = val.to_i32()
+                check_frame_value(f)?
+                out.push(f)
+                i += 1
+            }
+            return .Ok(out)
+        }
+        .None => {}
+    }
+    let step = match ba_commands.jv.opt_i32(params, "frame_step")? {
+        .Some(v) => v,
+        .None => match ba_commands.jv.opt_i32(params, "step")? {
+            .Some(v) => v,
+            .None => 1i32,
+        },
+    }
+    if step == 0 {
+        return .Err(ba_commands.jv.err_val_hint(
+            "frame_step must not be 0",
+            "Pass a non-zero positive step.",
+        ))
+    }
+    let out = Vec.new<i32>()
+    let s64 = start.to_i64()
+    let e64 = end.to_i64()
+    let st64 = step.to_i64()
+    if st64 > 0i64 && s64 <= e64 {
+        let f = s64
+        while f <= e64 {
+            let fi = f.to_i32()
+            check_frame_value(fi)?
+            out.push(fi)
+            f += st64
+        }
+    } else if st64 < 0i64 && s64 >= e64 {
+        let f = s64
+        while f >= e64 {
+            let fi = f.to_i32()
+            check_frame_value(fi)?
+            out.push(fi)
+            f += st64
+        }
+    }
+    if out.len() == 0u64 {
+        return .Err(ba_commands.jv.err_val_hint(
+            "No frames selected for contact sheet",
+            "Check frame_start, frame_end and frame_step.",
+        ))
+    }
+    .Ok(out)
+}
+
+priv fn check_frame_value(f: i32) -> Result<i32, ba_protocol.CommandError> {
+    let maxf = ba_commands.render.core.MAX_FRAME
+    let minf = -maxf
+    if f < minf || f > maxf {
+        return .Err(ba_commands.jv.err_val_hint(
+            "frame ${f} is outside the allowed range",
+            "Use frames between -${maxf} and ${maxf}.",
+        ))
+    }
+    .Ok(f)
+}
+
+priv fn check_range_i32(
+    name: str,
+    value: i32,
+    lo: i32,
+    hi: i32,
+) -> Result<i32, ba_protocol.CommandError> {
+    if value < lo || value > hi {
+        return .Err(ba_commands.jv.err_val_hint(
+            "${name} must be between ${lo} and ${hi} (got ${value})",
+            "Pass a value in the allowed range.",
+        ))
+    }
+    .Ok(value)
+}
+
+priv fn parse_i32_list_param(
+    params: std.json.Value,
+    key: str,
+) -> Result<Option<Vec<i32>>, ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, key) {
+        .Some(v) => {
+            if is_null_value(v) {
+                return .Ok(.None)
+            }
+            match v {
+                .List { items: _items } => {
+                    let items = ba_commands.jv.items(v)
+                    let out = Vec.with_capacity<i32>(items.len())
+                    let i: u64 = 0
+                    while i < items.len() {
+                        let text = ba_commands.jv.encode(items[i])
+                        match ba_commands.jv.parse_i64_opt(text) {
+                            .Some(n) => {
+                                if n < -2147483648i64 || n > 2147483647i64 {
+                                    return .Err(ba_commands.jv.err_val_hint(
+                                        "${key}[${i}] is out of 32-bit integer range",
+                                        "Pass frame numbers within range.",
+                                    ))
+                                }
+                                out.push(n.to_i32())
+                            }
+                            .None => {
+                                return .Err(ba_commands.jv.err_val_hint(
+                                    "${key}[${i}] is not an integer",
+                                    "Pass a list of frame numbers.",
+                                ))
+                            }
+                        }
+                        i += 1
+                    }
+                    .Ok(.Some(out))
+                }
+                _ => .Err(ba_commands.jv.err_val_hint(
+                    "'${key}' must be an array of integers",
+                    "Pass a list of frame numbers.",
+                )),
+            }
+        }
+        .None => .Ok(.None),
+    }
+}
+
+priv fn json_i32_list_value(xs: Vec<i32>) -> std.json.Value {
+    let arr = ba_commands.jv.arr()
+    let i: u64 = 0
+    while i < xs.len() {
+        let x = xs[i]
+        let v = ba_commands.jv.i32_v(x)
+        ba_commands.jv.push(mut arr, move v)
+        i += 1
+    }
+    arr
+}
+
+priv fn json_i32_repeat(v: i32, count: u64) -> std.json.Value {
+    let arr = ba_commands.jv.arr()
+    let i: u64 = 0
+    while i < count {
+        let x = ba_commands.jv.i32_v(v)
+        ba_commands.jv.push(mut arr, move x)
+        i += 1
+    }
+    arr
+}
+
+priv fn json_str_list_value(xs: Vec<str>) -> std.json.Value {
+    let arr = ba_commands.jv.arr()
+    let i: u64 = 0
+    while i < xs.len() {
+        let v = ba_commands.jv.str_v(xs[i])
+        ba_commands.jv.push(mut arr, move v)
+        i += 1
+    }
+    arr
+}
+
+priv fn json_opt_i32_list_value(xs: Vec<Option<i32>>) -> std.json.Value {
+    let arr = ba_commands.jv.arr()
+    let i: u64 = 0
+    while i < xs.len() {
+        let v = match xs[i] {
+            .Some(f) => ba_commands.jv.i32_v(f),
+            .None => ba_commands.jv.null_v(),
+        }
+        ba_commands.jv.push(mut arr, move v)
+        i += 1
+    }
+    arr
+}
+
+priv fn json_f64_list_value_rounded(xs: Vec<f64>) -> std.json.Value {
+    let arr = ba_commands.jv.arr()
+    let i: u64 = 0
+    while i < xs.len() {
+        let x = ba_commands.jv.round2(xs[i])
+        let v = ba_commands.jv.f64_v(x)
+        ba_commands.jv.push(mut arr, move v)
+        i += 1
+    }
+    arr
+}
+
+priv fn put_value(mut o: std.json.Value, key: str, value: std.json.Value) {
+    let v = value.clone()
+    ba_commands.jv.set(mut o, key, move v)
+}
+
+priv fn put_str(mut o: std.json.Value, key: str, s: str) {
+    let v = ba_commands.jv.str_v(s)
+    ba_commands.jv.set(mut o, key, move v)
+}
+
+priv fn put_opt_str(mut o: std.json.Value, key: str, s: Option<str>) {
+    let v = ba_commands.jv.opt_str_v(s)
+    ba_commands.jv.set(mut o, key, move v)
+}
+
+priv fn put_i32(mut o: std.json.Value, key: str, n: i32) {
+    let v = ba_commands.jv.i32_v(n)
+    ba_commands.jv.set(mut o, key, move v)
+}
+
+priv fn put_u32(mut o: std.json.Value, key: str, n: u32) {
+    let v = ba_commands.jv.u32_v(n)
+    ba_commands.jv.set(mut o, key, move v)
+}
+
+priv fn put_u64(mut o: std.json.Value, key: str, n: u64) {
+    let v = ba_commands.jv.u64_v(n)
+    ba_commands.jv.set(mut o, key, move v)
+}
+
+priv fn put_f64(mut o: std.json.Value, key: str, x: f64) {
+    let v = ba_commands.jv.f64_v(x)
+    ba_commands.jv.set(mut o, key, move v)
+}
+
+priv fn put_opt_f64(mut o: std.json.Value, key: str, x: Option<f64>) {
+    let v = ba_commands.jv.opt_f64_v(x)
+    ba_commands.jv.set(mut o, key, move v)
+}
+
+priv fn put_bool(mut o: std.json.Value, key: str, b: bool) {
+    let v = ba_commands.jv.bool_v(b)
+    ba_commands.jv.set(mut o, key, move v)
+}
+
+priv fn put_null(mut o: std.json.Value, key: str) {
+    let v = ba_commands.jv.null_v()
+    ba_commands.jv.set(mut o, key, move v)
+}
+
+priv fn put_frames(mut o: std.json.Value, key: str, frames: Vec<i32>) {
+    let v = json_i32_list_value(frames)
+    put_value(mut o, key, v)
+}
+
+priv fn put_frames_opt(mut o: std.json.Value, key: str, frames: Vec<Option<i32>>) {
+    let v = json_opt_i32_list_value(frames)
+    put_value(mut o, key, v)
+}
+
+priv fn put_strs(mut o: std.json.Value, key: str, xs: Vec<str>) {
+    let v = json_str_list_value(xs)
+    put_value(mut o, key, v)
+}
+
+priv fn put_rect(mut o: std.json.Value, key: str, r: [u32; 4]) {
+    let v = rect_json(r)
+    put_value(mut o, key, v)
+}
+
+priv fn rect_json(r: [u32; 4]) -> std.json.Value {
+    let arr = ba_commands.jv.arr()
+    let v0 = ba_commands.jv.u32_v(r[0])
+    ba_commands.jv.push(mut arr, move v0)
+    let v1 = ba_commands.jv.u32_v(r[1])
+    ba_commands.jv.push(mut arr, move v1)
+    let v2 = ba_commands.jv.u32_v(r[2])
+    ba_commands.jv.push(mut arr, move v2)
+    let v3 = ba_commands.jv.u32_v(r[3])
+    ba_commands.jv.push(mut arr, move v3)
+    arr
+}
+
+priv fn opt_str_is_some(o: Option<str>) -> bool {
+    match o {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn opt_i32_is_some(o: Option<i32>) -> bool {
+    match o {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn sat_sub_u32(a: u32, b: u32) -> u32 {
+    if a > b {
+        a - b
+    } else {
+        0u32
+    }
+}
+
+priv fn max_u32(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+priv fn min_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+priv fn max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+priv fn div_ceil_u32(n: u32, d: u32) -> u32 {
+    if d == 0u32 {
+        return 0u32
+    }
+    if n == 0u32 {
+        return 0u32
+    }
+    let n64 = n.to_u64()
+    let d64 = d.to_u64()
+    ((n64 + d64 - 1u64) / d64).to_u32()
+}
+
+priv fn auto_cols_for(n: u64) -> i32 {
+    let f = n.to_f64()
+    let c = std.f64.ceil(std.f64.sqrt(f)).to_i32()
+    if c < 1i32 {
+        1i32
+    } else {
+        c
+    }
+}
+
+priv fn auto_label_scale(w: u32, h: u32) -> u32 {
+    let m = if w < h { w } else { h }
+    if m >= 512u32 {
+        2u32
+    } else {
+        1u32
+    }
+}
+
+priv fn label_scale_for(
+    params: std.json.Value,
+    tw: u32,
+    th: u32,
+) -> Result<u32, ba_protocol.CommandError> {
+    let raw = match ba_commands.jv.opt_i32(params, "label_scale")? {
+        .Some(v) => v,
+        .None => 0i32,
+    }
+    let override_scale = check_range_i32("label_scale", raw, 0, 16)?.to_u32()
+    .Ok(if override_scale > 0u32 {
+        override_scale
+    } else {
+        auto_label_scale(tw, th)
+    })
+}
+
+priv fn label_band_height(pos: SheetLabelPos, label_scale: u32) -> u32 {
+    match pos {
+        .Above => {
+            let s = if label_scale > 0u32 { label_scale } else { 1u32 }
+            s * 8u32 + 4u32
+        }
+        _ => 0u32,
+    }
+}
+
+priv fn title_strip_height(title: Option<str>, label_scale: u32) -> u32 {
+    match title {
+        .Some(t) => {
+            if t.len() > 0u64 {
+                let s = if label_scale > 0u32 { label_scale } else { 1u32 }
+                s * 12u32 + 8u32
+            } else {
+                0u32
+            }
+        }
+        .None => 0u32,
+    }
+}
+
+priv fn parse_label_position(params: std.json.Value) -> Result<SheetLabelPos, ba_protocol.CommandError> {
+    match ba_commands.jv.text_opt(params, "label_position")? {
+        .None => .Ok(.Above),
+        .Some(raw) => {
+            let low = ba_commands.jv.lower(raw)
+            match low {
+                "above" => .Ok(.Above),
+                "over" => .Ok(.Over),
+                "none" => .Ok(.Hidden),
+                _ => .Err(ba_commands.jv.err_val_hint(
+                    "Unknown label_position '${raw}'",
+                    "Use \"above\" (default), \"over\" (labels on the tile) or \"none\".",
+                )),
+            }
+        }
+    }
+}
+
+priv fn label_position_str(pos: SheetLabelPos) -> str {
+    match pos {
+        .Above => "above",
+        .Over => "over",
+        .Hidden => "none",
+    }
+}
+
+priv fn sheet_title(params: std.json.Value) -> Result<Option<str>, ba_protocol.CommandError> {
+    match ba_commands.jv.text_opt(params, "title")? {
+        .Some(raw) => {
+            let t = ba_commands.render.console.trim_ws(raw).clone()
+            if t.len() == 0u64 {
+                .Ok(.None)
+            } else {
+                .Ok(.Some(t))
+            }
+        }
+        .None => .Ok(.None),
+    }
+}
+
+priv fn asked_for_tile_size(params: std.json.Value) -> bool {
+    ba_commands.jv.has_non_null(params, "tile_width")
+        || ba_commands.jv.has_non_null(params, "tile_height")
+}
+
+priv fn fit_sheet_tiles(
+    cols: u32,
+    rows: u32,
+    tile_width: u32,
+    tile_height: u32,
+    gutter: u32,
+    title: Option<str>,
+    label_scale: u32,
+    label_pos: SheetLabelPos,
+) -> (u32, u32) {
+    let fixed_height = title_strip_height(title, label_scale).to_u64()
+        + rows.to_u64() * label_band_height(label_pos, label_scale).to_u64()
+        + (rows.to_u64() + 1u64) * gutter.to_u64()
+    let used_w = (cols.to_u64() + 1u64) * gutter.to_u64()
+    let avail_w = if used_w >= LOOK_MAX_WIDTH.to_u64() {
+        0u64
+    } else {
+        LOOK_MAX_WIDTH.to_u64() - used_w
+    }
+    let avail_h = if fixed_height >= LOOK_MAX_HEIGHT.to_u64() {
+        0u64
+    } else {
+        LOOK_MAX_HEIGHT.to_u64() - fixed_height
+    }
+    let max_tile_w = avail_w / max_u64(cols.to_u64(), 1u64)
+    let max_tile_h = avail_h / max_u64(rows.to_u64(), 1u64)
+    let twf = max_u32(tile_width, 1u32).to_f64()
+    let thf = max_u32(tile_height, 1u32).to_f64()
+    let s1 = max_tile_w.to_f64() / twf
+    let s2 = max_tile_h.to_f64() / thf
+    let sm = if s1 < s2 { s1 } else { s2 }
+    let scale = if sm < 1.0 { sm } else { 1.0 }
+    if scale >= 1.0 {
+        return (tile_width, tile_height)
+    }
+    let fw = std.f64.round(tile_width.to_f64() * scale).to_i32()
+    let fh = std.f64.round(tile_height.to_f64() * scale).to_i32()
+    let nw = if fw < 16i32 { 16i32 } else { fw }
+    let nh = if fh < 16i32 { 16i32 } else { fh }
+    (nw.to_u32(), nh.to_u32())
+}
+
+priv fn absolutize_or_norm(raw: str) -> str needs { std.sys.Fs } {
+    match ba_commands.path.absolutize(raw) {
+        .Ok(p) => p,
+        .Err(_) => ba_commands.path.normalize(raw),
+    }
+}
+
+priv fn sheet_out_path(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let out_raw = ba_commands.jv.text_opt(params, "path")?
+    let out = match out_raw {
+        .None => {
+            let seq = ctx.next_temp_seq()
+            let name = "contact_${seq}.png"
+            ba_commands.path.join(ctx.state.scratch_dir, name)
+        }
+        .Some(raw) => {
+            let len = raw.len()
+            let trailing = len > 0u64
+                && (raw.byte(len - 1u64) == 47u8 || raw.byte(len - 1u64) == 92u8)
+            if trailing {
+                let abs = absolutize_or_norm(raw)
+                ba_commands.path.join(abs, "contact_sheet.png")
+            } else {
+                let abs = absolutize_or_norm(raw)
+                if ba_commands.path.is_dir(abs) {
+                    ba_commands.path.join(abs, "contact_sheet.png")
+                } else {
+                    match ba_commands.path.extension(abs) {
+                        .None => match ba_commands.path.with_extension(abs, "png") {
+                            .Some(p) => p,
+                            .None => abs,
+                        },
+                        .Some(_) => abs,
+                    }
+                }
+            }
+        }
+    }
+    ba_commands.path.ensure_parent(out)?
+    .Ok(out)
+}
+
+priv fn frame_label(frame: i32) -> str {
+    "Frame ${frame}"
+}
+
+priv fn image_default_label(im: SheetImage) -> str {
+    match im.frame {
+        .Some(f) => frame_label(f),
+        .None => match ba_commands.path.file_name(im.path) {
+            .Some(n) => n,
+            .None => "",
+        },
+    }
+}
+
+priv fn str_contains_byte(s: str, b: u8) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == b {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn wildcard_match(pattern: str, name: str) -> bool {
+    let plen = pattern.len()
+    let nlen = name.len()
+    let pi: u64 = 0u64
+    let ni: u64 = 0u64
+    let star: Option<u64> = .None
+    let match_i: u64 = 0u64
+    while ni < nlen {
+        if pi < plen {
+            let pc = pattern.byte(pi)
+            let nc = name.byte(ni)
+            if pc == 63u8 || pc == nc {
+                pi += 1u64
+                ni += 1u64
+                continue
+            }
+            if pc == 42u8 {
+                star = .Some(pi)
+                match_i = ni
+                pi += 1u64
+                continue
+            }
+        }
+        match star {
+            .Some(s) => {
+                pi = s + 1u64
+                match_i += 1u64
+                ni = match_i
+            }
+            .None => return false,
+        }
+    }
+    while pi < plen && pattern.byte(pi) == 42u8 {
+        pi += 1u64
+    }
+    pi == plen
+}
+
+priv fn frame_from_file_name(path: str) -> Option<i32> {
+    let name = match ba_commands.path.file_stem(path) {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let len = name.len()
+    if len == 0u64 {
+        return .None
+    }
+    let i: u64 = len
+    while i > 0u64 {
+        let b = name.byte(i - 1u64)
+        if b >= 48u8 && b <= 57u8 {
+            i -= 1u64
+        } else {
+            break
+        }
+    }
+    let start = i
+    if start == len {
+        return .None
+    }
+    let digits = name[start..len]
+    match ba_commands.jv.parse_i64_opt(digits) {
+        .Some(n) => {
+            if n < 0i64 || n > 2147483647i64 {
+                .None
+            } else {
+                .Some(n.to_i32())
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn sheet_image_less(a: SheetImage, b: SheetImage) -> bool {
+    let ac = match a.frame {
+        .Some(_) => 1i32,
+        .None => 0i32,
+    }
+    let bc = match b.frame {
+        .Some(_) => 1i32,
+        .None => 0i32,
+    }
+    if ac != bc {
+        return ac < bc
+    }
+    if ac == 1i32 {
+        let af = match a.frame {
+            .Some(x) => x,
+            .None => 0i32,
+        }
+        let bf = match b.frame {
+            .Some(x) => x,
+            .None => 0i32,
+        }
+        if af != bf {
+            return af < bf
+        }
+    }
+    match ba_commands.jv.cmp_str(a.path, b.path) {
+        .Less => true,
+        _ => false,
+    }
+}
+
+priv fn sort_sheet_images_by_frame(images: Vec<SheetImage>) -> Vec<SheetImage> {
+    let n = images.len()
+    let used = Vec.filled<bool>(n, false)
+    let out = Vec.with_capacity<SheetImage>(n)
+    let step: u64 = 0u64
+    while step < n {
+        let best: u64 = 0u64
+        let found: bool = false
+        let i: u64 = 0u64
+        while i < n {
+            if !used[i] {
+                let better = if !found {
+                    true
+                } else {
+                    sheet_image_less(images[i], images[best])
+                }
+                if better {
+                    best = i
+                    found = true
+                }
+            }
+            i += 1u64
+        }
+        used[best] = true
+        out.push(images[best].clone())
+        step += 1u64
+    }
+    out
+}
+
+priv fn resolve_sheet_images(
+    value: std.json.Value,
+) -> Result<Vec<SheetImage>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let usage = "Pass a directory, a pattern such as \"/renders/frame_*.png\", or a list of paths or {\"path\", \"frame\"} rows (render.sequence frames rows work as-is)."
+    match value {
+        .Str { value: raw0 } => {
+            let raw = raw0.clone()
+            let path = absolutize_or_norm(raw)
+            let fname = match ba_commands.path.file_name(path) {
+                .Some(n) => n,
+                .None => "",
+            }
+            let is_pattern = str_contains_byte(fname, 42u8) || str_contains_byte(fname, 63u8)
+            if !is_pattern && ba_commands.path.is_file(path) {
+                let frame = frame_from_file_name(path)
+                let one = Vec.new<SheetImage>()
+                one.push(SheetImage {
+                    path: path,
+                    frame: frame,
+                    label: .None,
+                })
+                return .Ok(one)
+            }
+            let dir = if is_pattern {
+                ba_commands.path.parent_or_empty(path)
+            } else {
+                path
+            }
+            let pattern_opt: Option<str> = if is_pattern { .Some(fname) } else { .None }
+            let entries = match ba_commands.path.list_dir(dir) {
+                .Ok(v) => v,
+                .Err(_) => {
+                    return .Err(ba_commands.jv.err_not_found_hint(
+                        "Could not read image directory ${dir}",
+                        usage,
+                    ))
+                }
+            }
+            let images = Vec.new<SheetImage>()
+            let ei: u64 = 0
+            while ei < entries.len() {
+                let entry = entries[ei]
+                let full = ba_commands.path.join(dir, entry.name)
+                if ba_commands.path.is_file(full) {
+                    let pass = false
+                    match pattern_opt {
+                        .Some(pat) => {
+                            pass = wildcard_match(pat, entry.name)
+                        }
+                        .None => {
+                            let ext = ba_commands.path.extension_lower(full)
+                            pass = ext == "png" || ext == "jpg" || ext == "jpeg"
+                        }
+                    }
+                    if pass {
+                        match frame_from_file_name(full) {
+                            .Some(fr) => {
+                                images.push(SheetImage {
+                                    path: full,
+                                    frame: .Some(fr),
+                                    label: .None,
+                                })
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                ei += 1u64
+            }
+            let sorted = sort_sheet_images_by_frame(images)
+            if sorted.len() == 0u64 {
+                let shown = match pattern_opt {
+                    .Some(p) => ba_commands.path.join(dir, p),
+                    .None => dir,
+                }
+                return .Err(ba_commands.jv.err_val_hint(
+                    "No numbered PNG/JPEG files match '${shown}'",
+                    "Frame numbers come from the last digits in each file name (frame_0012.png); pass a list of {\"path\", \"frame\"} rows for other names.",
+                ))
+            }
+            .Ok(sorted)
+        }
+        .List { items: _items } => {
+            let items = ba_commands.jv.items(value)
+            if items.len() == 0u64 {
+                return .Err(ba_commands.jv.err_val_hint("'images' must list at least one image", usage))
+            }
+            let images = Vec.with_capacity<SheetImage>(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                let item = items[i]
+                let raw_opt = value_to_str(item)
+                let (raw, row_label, row_frame): (str, Option<str>, Option<i32>) = match raw_opt {
+                    .Some(s) => (s, Option.None, Option.None),
+                    .None => {
+                        let p = match ba_commands.jv.str_at(item, "path") {
+                            .Some(s) => s,
+                            .None => {
+                                return .Err(ba_commands.jv.err_val_hint(
+                                    "images[${i}] has no string 'path'",
+                                    usage,
+                                ))
+                            }
+                        }
+                        let lab = ba_commands.jv.text_opt(item, "label")?
+                        let fr = ba_commands.jv.opt_i32(item, "frame")?
+                        (p, lab, fr)
+                    }
+                }
+                let path = absolutize_or_norm(raw)
+                if !ba_commands.path.is_file(path) {
+                    return .Err(ba_commands.jv.err_not_found_hint(
+                        "images[${i}]: no file at ${path}",
+                        "Check the path; render.sequence frames rows name the files it wrote.",
+                    ))
+                }
+                let frame: Option<i32> = match row_frame {
+                    .Some(f) => .Some(f),
+                    .None => frame_from_file_name(path),
+                }
+                images.push(SheetImage {
+                    path: path,
+                    frame: frame,
+                    label: row_label,
+                })
+                i += 1u64
+            }
+            .Ok(images)
+        }
+        _ => .Err(ba_commands.jv.err_val_hint("'images' must be a string or an array", usage)),
+    }
+}
+
+priv fn ensure_image_frames(
+    images: Vec<SheetImage>,
+    by: str,
+) -> Result<(), ba_protocol.CommandError> {
+    let i: u64 = 0u64
+    while i < images.len() {
+        match images[i].frame {
+            .Some(_) => {}
+            .None => {
+                return .Err(ba_commands.jv.err_val_hint(
+                    "'${by}' works by frame number and images[${i}] (${images[i].path}) has none",
+                    "Pass {\"path\", \"frame\"} for it, or drop '${by}'.",
+                ))
+            }
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn join_i32_vec(xs: Vec<i32>) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i == 0u64 {
+            out = "${xs[i]}"
+        } else {
+            out = "${out}, ${xs[i]}"
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn select_sheet_images(
+    params: std.json.Value,
+    images: Vec<SheetImage>,
+) -> Result<Vec<SheetImage>, ba_protocol.CommandError> {
+    let start_opt = ba_commands.jv.opt_i32(params, "frame_start")?
+    let end_opt = ba_commands.jv.opt_i32(params, "frame_end")?
+    let has_range = opt_i32_is_some(start_opt) || opt_i32_is_some(end_opt)
+    if has_range {
+        ensure_image_frames(images, "frame_start")?
+    }
+    let filtered = Vec.new<SheetImage>()
+    let i: u64 = 0u64
+    while i < images.len() {
+        let keep = match images[i].frame {
+            .Some(f) => {
+                let ok_start = match start_opt {
+                    .Some(s) => f >= s,
+                    .None => true,
+                }
+                let ok_end = match end_opt {
+                    .Some(e) => f <= e,
+                    .None => true,
+                }
+                ok_start && ok_end
+            }
+            .None => true,
+        }
+        if keep {
+            filtered.push(images[i].clone())
+        }
+        i += 1u64
+    }
+    if filtered.len() == 0u64 {
+        return .Err(ba_commands.jv.err_val_hint(
+            "No image falls in frame_start..frame_end",
+            "Widen the range or leave it unset.",
+        ))
+    }
+    match parse_i32_list_param(params, "frames")? {
+        .Some(frames_req) => {
+            ensure_image_frames(filtered, "frames")?
+            let missing = Vec.new<i32>()
+            let fi: u64 = 0u64
+            while fi < frames_req.len() {
+                let f = frames_req[fi]
+                let found: bool = false
+                let j: u64 = 0u64
+                while j < filtered.len() {
+                    match filtered[j].frame {
+                        .Some(x) => {
+                            if x == f {
+                                found = true
+                                break
+                            }
+                        }
+                        .None => {}
+                    }
+                    j += 1u64
+                }
+                if !found {
+                    missing.push(f)
+                }
+                fi += 1u64
+            }
+            if missing.len() > 0u64 {
+                let miss_str = join_i32_vec(missing)
+                return .Err(ba_commands.jv.err_val_hint(
+                    "No image for frames ${miss_str}",
+                    "Pick frames the images have, or use count to sample them evenly.",
+                ))
+            }
+            let picked = Vec.with_capacity<SheetImage>(frames_req.len())
+            let k: u64 = 0u64
+            while k < frames_req.len() {
+                let f = frames_req[k]
+                let j: u64 = 0u64
+                while j < filtered.len() {
+                    match filtered[j].frame {
+                        .Some(x) => {
+                            if x == f {
+                                picked.push(filtered[j].clone())
+                                break
+                            }
+                        }
+                        .None => {}
+                    }
+                    j += 1u64
+                }
+                k += 1u64
+            }
+            return .Ok(picked)
+        }
+        .None => {}
+    }
+    match ba_commands.jv.opt_i32(params, "count")? {
+        .Some(count_i32) => {
+            let count = check_range_i32("count", count_i32, 1, 2147483647)?.to_u64()
+            let nlen = filtered.len()
+            if count >= nlen {
+                return .Ok(filtered)
+            }
+            let picked_idx = Vec.new<u64>()
+            let ci: u64 = 0u64
+            while ci < count {
+                let index = if count == 1u64 {
+                    0u64
+                } else {
+                    (ci * (nlen - 1u64) + (count - 1u64) / 2u64) / (count - 1u64)
+                }
+                if picked_idx.len() == 0u64 || picked_idx[picked_idx.len() - 1u64] != index {
+                    picked_idx.push(index)
+                }
+                ci += 1u64
+            }
+            let out = Vec.with_capacity<SheetImage>(picked_idx.len())
+            let k: u64 = 0u64
+            while k < picked_idx.len() {
+                out.push(filtered[picked_idx[k]].clone())
+                k += 1u64
+            }
+            return .Ok(out)
+        }
+        .None => {}
+    }
+    .Ok(filtered)
+}
+
+priv fn round_min16(f: f64) -> i32 {
+    let r = std.f64.round(f).to_i32()
+    if r < 16i32 {
+        16i32
+    } else {
+        r
+    }
+}
+
+priv fn sheet_image_tile_size(
+    params: std.json.Value,
+    first_path: str,
+) -> Result<(u32, u32), ba_protocol.CommandError> needs { std.sys.Fs, ba_commands.svc.media.ImagingSvc } {
+    let bytes = match ba_commands.path.read_bytes(first_path) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(ba_commands.jv.err_io("read image", first_path, e)),
+    }
+    let img = match ba_commands.svc.media.ImagingSvc.decode_rgba8(bytes.view_of()) {
+        .Ok(v) => v,
+        .Err(msg) => {
+            return .Err(ba_commands.jv.err_val_hint(
+                "Could not read an image: ${msg}",
+                "Pass PNG or JPEG files.",
+            ))
+        }
+    }
+    let iw = max_u32(img.width, 1u32)
+    let ih = max_u32(img.height, 1u32)
+    let aspect = iw.to_f64() / ih.to_f64()
+    let w_opt = ba_commands.jv.opt_i32(params, "tile_width")?
+    let h_opt = ba_commands.jv.opt_i32(params, "tile_height")?
+    let w: i32 = 0i32
+    let h: i32 = 0i32
+    match w_opt {
+        .Some(wv) => match h_opt {
+            .Some(hv) => {
+                w = wv
+                h = hv
+            }
+            .None => {
+                w = wv
+                h = round_min16(wv.to_f64() / aspect)
+            }
+        },
+        .None => match h_opt {
+            .Some(hv) => {
+                h = hv
+                w = round_min16(hv.to_f64() * aspect)
+            }
+            .None => {
+                w = 320i32
+                h = round_min16(320.0f64 / aspect)
+            }
+        },
+    }
+    let cw = check_range_i32("tile_width", w, 16, 2147483647)?.to_u32()
+    let ch = check_range_i32("tile_height", h, 16, 2147483647)?.to_u32()
+    .Ok((cw, ch))
+}
+
+priv fn resize_rgba8_nearest(
+    img: ba_commands.codec.img.Rgba8,
+    dw: u32,
+    dh: u32,
+) -> ba_commands.codec.img.Rgba8 {
+    if img.width == dw && img.height == dh {
+        return img.clone()
+    }
+    let out = ba_commands.codec.img.Rgba8.new(dw, dh)
+    let sw = img.width
+    let sh = img.height
+    if sw == 0u32 || sh == 0u32 || dw == 0u32 || dh == 0u32 {
+        return out
+    }
+    let dy: u32 = 0u32
+    while dy < dh {
+        let sy = (dy.to_u64() * sh.to_u64() / dh.to_u64()).to_u32()
+        let dx: u32 = 0u32
+        while dx < dw {
+            let sx = (dx.to_u64() * sw.to_u64() / dw.to_u64()).to_u32()
+            let px = img.get_px(sx, sy)
+            out.set_px(dx, dy, px)
+            dx += 1u32
+        }
+        dy += 1u32
+    }
+    out
+}
+
+priv fn fit_image_to_tile(
+    img: ba_commands.codec.img.Rgba8,
+    tile_width: u32,
+    tile_height: u32,
+    alpha: bool,
+) -> ba_commands.codec.img.Rgba8 {
+    let (dw, dh) = ba_commands.codec.img.fit_dims(img.width, img.height, tile_width, tile_height)
+    let resized = resize_rgba8_nearest(img, dw, dh)
+    let bg: [u8; 4] = if alpha {
+        [0u8, 0u8, 0u8, 0u8]
+    } else {
+        [0u8, 0u8, 0u8, 255u8]
+    }
+    let canvas = ba_commands.codec.img.Rgba8.filled(tile_width, tile_height, bg)
+    let ox = sat_sub_u32(tile_width, dw) / 2u32
+    let oy = sat_sub_u32(tile_height, dh) / 2u32
+    let dy: u32 = 0u32
+    while dy < dh {
+        let dx: u32 = 0u32
+        while dx < dw {
+            let px = resized.get_px(dx, dy)
+            if alpha {
+                canvas.set_px(ox + dx, oy + dy, px)
+            } else {
+                let p = [px[0], px[1], px[2], 255u8]
+                canvas.set_px(ox + dx, oy + dy, p)
+            }
+            dx += 1u32
+        }
+        dy += 1u32
+    }
+    canvas
+}
+
+priv fn tile_luma_stats(img: ba_commands.codec.img.Rgba8) -> TileLumaStats {
+    let w = img.width
+    let h = img.height
+    let total = w.to_u64() * h.to_u64()
+    if total == 0u64 {
+        return TileLumaStats {
+            mean_luma: 0.0,
+            clipped: 0.0,
+            near_black: 0.0,
+            blank: true,
+        }
+    }
+    let sum: f64 = 0.0
+    let max_luma: f64 = 0.0
+    let clipped_count: u64 = 0u64
+    let near_black_count: u64 = 0u64
+    let any_alpha: bool = false
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let px = img.get_px(x, y)
+            let rf = px[0].to_f64() / 255.0
+            let gf = px[1].to_f64() / 255.0
+            let bf = px[2].to_f64() / 255.0
+            let luma = 0.2126f64 * rf + 0.7152f64 * gf + 0.0722f64 * bf
+            sum += luma
+            if luma > max_luma {
+                max_luma = luma
+            }
+            if luma >= (250.0f64 / 255.0f64) {
+                clipped_count += 1u64
+            }
+            if luma <= (5.0f64 / 255.0f64) {
+                near_black_count += 1u64
+            }
+            if px[3] != 0u8 {
+                any_alpha = true
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let tf = total.to_f64()
+    let blank = max_luma == 0.0 || !any_alpha
+    TileLumaStats {
+        mean_luma: sum / tf,
+        clipped: clipped_count.to_f64() / tf,
+        near_black: near_black_count.to_f64() / tf,
+        blank: blank,
+    }
+}
+
+priv fn text_width(s: str, scale: u32) -> u32 {
+    let sc = if scale > 0u32 { scale } else { 1u32 }
+    let w = s.len() * 6u64 * sc.to_u64()
+    if w > 4294967295u64 {
+        4294967295u32
+    } else {
+        w.to_u32()
+    }
+}
+
+priv fn compose_sheet_tiles(
+    tiles: Vec<ba_commands.codec.img.Rgba8>,
+    labels: Vec<str>,
+    cols: u32,
+    gutter: u32,
+    label_scale: u32,
+    label_pos: SheetLabelPos,
+    title: Option<str>,
+    alpha: bool,
+) -> Result<ComposedSheetInfo, ba_protocol.CommandError> {
+    let n = tiles.len()
+    if n == 0u64 {
+        return .Err(ba_commands.jv.err_val_hint(
+            "Contact sheet has no tiles",
+            "Select at least one frame or image.",
+        ))
+    }
+    if labels.len() != n {
+        return .Err(ba_commands.jv.err_internal("Contact sheet label count does not match tiles"))
+    }
+    let c = max_u32(cols, 1u32)
+    let c64 = c.to_u64()
+    let n64 = n
+    let rows = ((n64 + c64 - 1u64) / c64).to_u32()
+    let tw = tiles[0].width
+    let th = tiles[0].height
+    let band = label_band_height(label_pos, label_scale)
+    let title_h = title_strip_height(title, label_scale)
+    let sheet_w64 = gutter.to_u64() + c64 * (tw.to_u64() + gutter.to_u64())
+    let sheet_h64 = title_h.to_u64()
+        + gutter.to_u64()
+        + max_u32(rows, 1u32).to_u64() * (th.to_u64() + band.to_u64() + gutter.to_u64())
+    if sheet_w64 > 4294967295u64 || sheet_h64 > 4294967295u64 {
+        return .Err(ba_commands.jv.err_val_hint(
+            "Contact sheet dimensions are too large",
+            "Reduce cols, tile_width or tile_height.",
+        ))
+    }
+    let sheet_w = sheet_w64.to_u32()
+    let sheet_h = sheet_h64.to_u32()
+    let bg: [u8; 4] = if alpha {
+        [0u8, 0u8, 0u8, 0u8]
+    } else {
+        [0u8, 0u8, 0u8, 255u8]
+    }
+    let sheet_img = ba_commands.codec.img.Rgba8.filled(sheet_w, sheet_h, bg)
+    match title {
+        .Some(t) => {
+            if t.len() > 0u64 {
+                let sc = if label_scale > 0u32 { label_scale } else { 1u32 }
+                let tx = gutter.to_i32()
+                let ty = (gutter / 2u32).to_i32()
+                ba_commands.codec.img.draw_text(
+                    mut sheet_img,
+                    tx,
+                    ty,
+                    t,
+                    sc,
+                    [255u8, 255u8, 255u8, 255u8],
+                )
+            }
+        }
+        .None => {}
+    }
+    let cells = Vec.with_capacity<SheetCellInfo>(n)
+    let idx: u64 = 0u64
+    while idx < n {
+        let row = (idx / c64).to_u32()
+        let col = (idx % c64).to_u32()
+        let x64 = gutter.to_u64() + col.to_u64() * (tw.to_u64() + gutter.to_u64())
+        let y_cell64 = title_h.to_u64()
+            + gutter.to_u64()
+            + row.to_u64() * (th.to_u64() + band.to_u64() + gutter.to_u64())
+        let x = x64.to_u32()
+        let y_cell = y_cell64.to_u32()
+        let label = labels[idx]
+        let st = tile_luma_stats(tiles[idx])
+        if label_pos == .Above {
+            let lw = text_width(label, label_scale)
+            let lx = x + sat_sub_u32(tw, lw) / 2u32
+            let ly = y_cell + 2u32
+            let sc = if label_scale > 0u32 { label_scale } else { 1u32 }
+            ba_commands.codec.img.draw_text(
+                mut sheet_img,
+                lx.to_i32(),
+                ly.to_i32(),
+                label,
+                sc,
+                [255u8, 255u8, 255u8, 255u8],
+            )
+        }
+        let tile_y = if label_pos == .Above { y_cell + band } else { y_cell }
+        let tile = tiles[idx]
+        let dy: u32 = 0u32
+        while dy < th {
+            let dx: u32 = 0u32
+            while dx < tw {
+                if dx < tile.width && dy < tile.height {
+                    let px = tile.get_px(dx, dy)
+                    if alpha {
+                        sheet_img.blend_px(x + dx, tile_y + dy, px)
+                    } else {
+                        let p = [px[0], px[1], px[2], 255u8]
+                        sheet_img.set_px(x + dx, tile_y + dy, p)
+                    }
+                }
+                dx += 1u32
+            }
+            dy += 1u32
+        }
+        if label_pos == .Over {
+            let sc = if label_scale > 0u32 { label_scale } else { 1u32 }
+            let lw = text_width(label, sc)
+            let lh = sc * 8u32 + 4u32
+            let lx = x + 4u32
+            let ly = tile_y + 4u32
+            ba_commands.codec.img.draw_rect_fill(
+                mut sheet_img,
+                lx.to_i32(),
+                ly.to_i32(),
+                lw,
+                lh,
+                [0u8, 0u8, 0u8, 180u8],
+            )
+            ba_commands.codec.img.draw_text(
+                mut sheet_img,
+                lx.to_i32(),
+                (ly + 2u32).to_i32(),
+                label,
+                sc,
+                [255u8, 255u8, 255u8, 255u8],
+            )
+        }
+        cells.push(SheetCellInfo {
+            rect: [x, tile_y, tw, th],
+            mean_luma: st.mean_luma,
+            clipped: st.clipped,
+            near_black: st.near_black,
+            blank: st.blank,
+        })
+        idx += 1u64
+    }
+    .Ok(ComposedSheetInfo {
+        image: sheet_img,
+        width: sheet_w,
+        height: sheet_h,
+        cells: cells,
+        bytes: 0u64,
+    })
+}
+
+priv fn journaled_write_bytes(
+    mut ctx: ba_commands.state.CommandContext,
+    path: str,
+    data: Vec<u8>,
+) -> Result<(), ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    ba_commands.path.ensure_parent(path)?
+    let cap = ctx.config.file_rollback_max_bytes
+    let key = ctx.state.before_file_write(path, cap)?
+    match ba_commands.path.write_atomic(path, data.view_of(), "sheet") {
+        .Ok(_) => {}
+        .Err(e) => {
+            return .Err(ba_commands.jv.err_io("write contact sheet", path, e))
+        }
+    }
+    match key {
+        .Some(k) => {
+            ctx.state.after_file_write(k)
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+priv fn journaled_write_text(
+    mut ctx: ba_commands.state.CommandContext,
+    path: str,
+    text: str,
+) -> Result<(), ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    ba_commands.path.ensure_parent(path)?
+    let cap = ctx.config.file_rollback_max_bytes
+    let key = ctx.state.before_file_write(path, cap)?
+    match ba_commands.path.write_text(path, text) {
+        .Ok(_) => {}
+        .Err(e) => {
+            return .Err(ba_commands.jv.err_io("write contact sheet cells", path, e))
+        }
+    }
+    match key {
+        .Some(k) => {
+            ctx.state.after_file_write(k)
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+priv fn write_cells_json(
+    mut ctx: ba_commands.state.CommandContext,
+    out_path: str,
+    cells: Vec<CellRecord>,
+    infos: Vec<SheetCellInfo>,
+    cols: u32,
+) -> Result<str, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let fps_raw = scene_f64(ctx.engine, "scene.render.fps", 0.0f64)
+    let fps_base = scene_f64(ctx.engine, "scene.render.fps_base", 1.0f64)
+    let fps = if fps_raw > 0.0f64 && fps_base > 0.0f64 {
+        fps_raw / fps_base
+    } else {
+        0.0f64
+    }
+    let start = scene_i32(ctx.engine, "scene.frame_start", 1)
+    let rows_arr = ba_commands.jv.arr()
+    let c64 = max_u32(cols, 1u32).to_u64()
+    let index: u64 = 0u64
+    while index < cells.len() {
+        let cell = cells[index]
+        let info = if index < infos.len() {
+            infos[index]
+        } else {
+            SheetCellInfo {
+                rect: [0u32, 0u32, 0u32, 0u32],
+                mean_luma: 0.0f64,
+                clipped: 0.0f64,
+                near_black: 0.0f64,
+                blank: true,
+            }
+        }
+        let row = ba_commands.jv.obj()
+        put_u64(mut row, "index", index)
+        put_u32(mut row, "row", (index / c64).to_u32())
+        put_u32(mut row, "col", (index % c64).to_u32())
+        put_rect(mut row, "rect", info.rect)
+        let fo = cell.frame
+        put_value(mut row, "frame", match fo {
+            .Some(f) => ba_commands.jv.i32_v(f),
+            .None => ba_commands.jv.null_v(),
+        })
+        put_str(mut row, "label", cell.label)
+        put_f64(mut row, "mean_luma", info.mean_luma)
+        put_f64(mut row, "clipped", info.clipped)
+        put_f64(mut row, "near_black", info.near_black)
+        put_bool(mut row, "blank", info.blank)
+        match fo {
+            .Some(f) => {
+                if fps > 0.0f64 {
+                    let t = (f.to_i64() - start.to_i64()).to_f64() / fps
+                    put_f64(mut row, "time", ba_commands.jv.round2(t))
+                }
+            }
+            .None => {}
+        }
+        match cell.shot.clone() {
+            .Some(s) => put_str(mut row, "shot", s),
+            .None => {}
+        }
+        match cell.camera.clone() {
+            .Some(c) => put_str(mut row, "camera", c),
+            .None => {}
+        }
+        match cell.metadata.clone() {
+            .Some(m) => {
+                if opt_str_is_some(cell.camera) {
+                    put_value(mut row, "camera_metadata", m)
+                } else {
+                    put_value(mut row, "camera", m)
+                }
+            }
+            .None => {}
+        }
+        ba_commands.jv.push(mut rows_arr, move row)
+        index += 1u64
+    }
+    let body = ba_commands.jv.obj()
+    put_str(mut body, "sheet", out_path)
+    put_value(mut body, "cells", rows_arr)
+    let text = ba_commands.jv.encode_pretty(body)
+    let cells_path = match ba_commands.path.with_extension(out_path, "cells.json") {
+        .Some(p) => p,
+        .None => {
+            return .Err(ba_commands.jv.err_internal(
+                "contact sheet output path has no file name for cells.json",
+            ))
+        }
+    }
+    journaled_write_text(mut ctx, cells_path, text)?
+    .Ok(cells_path)
+}
+
+priv fn preview_json(
+    sheet: ba_commands.codec.img.Rgba8,
+) -> std.json.Value needs { ba_commands.svc.media.ImagingSvc } {
+    let (pw, ph) = ba_commands.codec.img.fit_dims(sheet.width, sheet.height, 512u32, 512u32)
+    let img = if pw == sheet.width && ph == sheet.height {
+        sheet.clone()
+    } else {
+        resize_rgba8_nearest(sheet, pw, ph)
+    }
+    match ba_commands.svc.media.ImagingSvc.encode_png(img, 6u8) {
+        .Ok(bytes) => {
+            let b64 = ba_commands.jv.base64_encode(bytes.view_of())
+            let o = ba_commands.jv.obj()
+            put_str(mut o, "mime", "image/png")
+            put_u32(mut o, "width", pw)
+            put_u32(mut o, "height", ph)
+            put_u64(mut o, "bytes", bytes.len())
+            put_str(mut o, "data", b64)
+            o
+        }
+        .Err(_) => ba_commands.jv.null_v(),
+    }
+}
+
+priv fn resolve_labels_from_params(
+    e: ba_commands.dom.NativeEngine,
+    params: std.json.Value,
+    frames: Vec<Option<i32>>,
+) -> Result<Vec<Option<str>>, ba_protocol.CommandError> {
+    if ba_commands.jv.has_non_null(params, "labels") {
+        let lv = match ba_commands.jv.get(params, "labels") {
+            .Some(v) => v,
+            .None => ba_commands.jv.null_v(),
+        }
+        match lv {
+            .List { items: _items } => {
+                let items = ba_commands.jv.items(lv)
+                if items.len() != frames.len() {
+                    return .Err(ba_commands.jv.err_val_hint(
+                        "'labels' must have one entry per tile",
+                        "Pass one label per tile in order.",
+                    ))
+                }
+                let out = Vec.with_capacity<Option<str>>(items.len())
+                let i: u64 = 0u64
+                while i < items.len() {
+                    match value_to_str(items[i]) {
+                        .Some(s) => out.push(.Some(s)),
+                        .None => {
+                            return .Err(ba_commands.jv.err_val_hint(
+                                "labels[${i}] is not a string",
+                                "Pass strings.",
+                            ))
+                        }
+                    }
+                    i += 1u64
+                }
+                return .Ok(out)
+            }
+            _ => {
+                return .Err(ba_commands.jv.err_val_hint(
+                    "'labels' must be an array of strings",
+                    "Pass one label per tile.",
+                ))
+            }
+        }
+    }
+    let from_markers = ba_commands.jv.flag(params, "labels_from_markers", false)?
+        || ba_commands.jv.flag(params, "markers", false)?
+    let out = Vec.with_capacity<Option<str>>(frames.len())
+    let i: u64 = 0u64
+    while i < frames.len() {
+        let lab: Option<str> = if from_markers {
+            match frames[i] {
+                .Some(f) => ba_commands.render.image.marker_label_for_frame(e, f),
+                .None => Option.None,
+            }
+        } else {
+            .None
+        }
+        out.push(lab)
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn build_preset_views(
+    e: ba_commands.dom.NativeEngine,
+    preset: str,
+    aspect: f64,
+    simplify: i32,
+) -> Result<Vec<ba_commands.render.views.View>, ba_protocol.CommandError> {
+    let pnames = ba_commands.render.views.preset_names()
+    if !ba_commands.jv.contains_str(pnames.view_of(), preset) {
+        return .Err(ba_commands.jv.err_val_hint(
+            "Unknown views preset '${preset}'",
+            "Use a views array or a preset such as four_angles, six_angles, turntable, orbit, ortho3.",
+        ))
+    }
+    let bounds = match ba_commands.render.views.Bounds.measure(e, "", simplify) {
+        .Ok(b) => b,
+        .Err(msg) => return .Err(ba_commands.jv.err_blender(msg)),
+    }
+    let pairs = ba_commands.render.views.preset_views_for_bounds(
+        preset,
+        bounds.min,
+        bounds.max,
+        aspect,
+        Option.None,
+    )?
+    let out = Vec.with_capacity<ba_commands.render.views.View>(pairs.len())
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        out.push(pairs[i].1.clone())
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn render_scene_tile_raw(
+    mut ctx: ba_commands.state.CommandContext,
+    frame: i32,
+    width: u32,
+    height: u32,
+    samples: i32,
+    engine: Option<str>,
+    simplify: i32,
+    camera: Option<str>,
+) -> Result<ba_commands.codec.img.Rgba8, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let ov = ba_commands.render.abi.RenderOverrides {
+        preset: "CYCLES",
+        engine: match engine {
+            .Some(e) => e.clone(),
+            .None => "CYCLES",
+        },
+        device: "CPU",
+        width: width,
+        height: height,
+        percentage: 100i32,
+        samples: if samples > 0i32 {
+            samples.to_u32()
+        } else {
+            0u32
+        },
+        frame: frame,
+        subframe: 0.0f32,
+        camera: camera.clone(),
+        file_format: "PNG",
+        film_transparent: Option.None,
+        denoise: Option.None,
+        denoiser: Option.None,
+        passes: Vec.new<str>(),
+        border: Option.None,
+        crop_to_border: false,
+        bloom: Option.None,
+        tile_size: Option.None,
+        view_matrix: Option.None,
+        proj_matrix: Option.None,
+    }
+    let out_dir = ctx.state.scratch_dir.clone()
+    let rf = ba_commands.render.abi.native_render_one(mut ctx, ov, out_dir)?
+    .Ok(ba_commands.codec.img.Rgba8 {
+        width: width,
+        height: height,
+        data: rf.output.rgba,
+    })
+}
+
+priv fn render_one_sheet_tile(
+    mut ctx: ba_commands.state.CommandContext,
+    frame: i32,
+    width: u32,
+    height: u32,
+    samples: i32,
+    engine: Option<str>,
+    simplify: i32,
+    camera: Option<str>,
+    view: Option<ba_commands.render.views.View>,
+) -> Result<(ba_commands.codec.img.Rgba8, Option<std.json.Value>), ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let has_view = match view {
+        .Some(_) => true,
+        .None => false,
+    }
+    if has_view {
+        let vc = match ba_commands.render.views.ViewCamera.new(mut ctx.engine) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        match view {
+            .Some(v) => {
+                let origin = match ba_commands.render.views.TileOrigin.apply(mut ctx.engine, vc, v) {
+                    .Ok(o) => o,
+                    .Err(e) => {
+                        vc.restore(mut ctx.engine)
+                        return .Err(e)
+                    }
+                }
+                match vc.aim(mut ctx.engine, v) {
+                    .Ok(_) => {}
+                    .Err(e) => {
+                        ba_commands.render.views.TileOrigin.restore(origin, mut ctx.engine)
+                        vc.restore(mut ctx.engine)
+                        return .Err(e)
+                    }
+                }
+                let img_res = render_scene_tile_raw(
+                    mut ctx,
+                    frame,
+                    width,
+                    height,
+                    samples,
+                    engine.clone(),
+                    simplify,
+                    camera.clone(),
+                )
+                let img = match img_res {
+                    .Ok(i) => i,
+                    .Err(e) => {
+                        ba_commands.render.views.TileOrigin.restore(origin, mut ctx.engine)
+                        vc.restore(mut ctx.engine)
+                        return .Err(e)
+                    }
+                }
+                let vopt: Option<ba_commands.render.views.View> = .Some(v.clone())
+                let meta: Option<std.json.Value> = match ba_commands.render.views.capture(
+                    mut ctx.engine,
+                    frame,
+                    camera.clone(),
+                    vopt,
+                    [width, height],
+                ) {
+                    .Ok(val) => .Some(val),
+                    .Err(_) => .None,
+                }
+                ba_commands.render.views.TileOrigin.restore(origin, mut ctx.engine)
+                vc.restore(mut ctx.engine)
+                return .Ok((img, meta))
+            }
+            .None => {}
+        }
+    }
+    let img = render_scene_tile_raw(
+        mut ctx,
+        frame,
+        width,
+        height,
+        samples,
+        engine,
+        simplify,
+        camera.clone(),
+    )?
+    let meta: Option<std.json.Value> = match ba_commands.render.views.capture(
+        mut ctx.engine,
+        frame,
+        camera,
+        .None,
+        [width, height],
+    ) {
+        .Ok(val) => Option.Some(val),
+        .Err(_) => Option.None,
+    }
+    .Ok((img, meta))
+}
+
+priv fn shot_cache_key(
+    e: ba_commands.dom.NativeEngine,
+    frame: i32,
+    shot_idx: Option<u64>,
+    camera: Option<str>,
+    width: u32,
+    height: u32,
+    samples: i32,
+    engine: Option<str>,
+    simplify: i32,
+    mode: str,
+) -> u64 needs { std.sys.Fs } {
+    let stamp = ba_commands.shots.external_stamp(e)
+    let h0 = ba_commands.jv.fnv1a64_u64(14695981039346656037u64, stamp)
+    let h1 = ba_commands.jv.fnv1a64_u64(h0, frame.to_i64().to_u64())
+    let h2 = match shot_idx {
+        .Some(si) => ba_commands.jv.fnv1a64_u64(h1, si),
+        .None => ba_commands.jv.fnv1a64_u64(h1, 0u64),
+    }
+    let h3 = match camera {
+        .Some(c) => ba_commands.jv.fnv1a64_str(h2, c),
+        .None => ba_commands.jv.fnv1a64_str(h2, ""),
+    }
+    let h4 = ba_commands.jv.fnv1a64_u64(h3, width.to_u64())
+    let h5 = ba_commands.jv.fnv1a64_u64(h4, height.to_u64())
+    let h6 = ba_commands.jv.fnv1a64_u64(h5, samples.to_i64().to_u64())
+    let h7 = match engine {
+        .Some(en) => ba_commands.jv.fnv1a64_str(h6, en),
+        .None => ba_commands.jv.fnv1a64_str(h6, "scene"),
+    }
+    let h8 = ba_commands.jv.fnv1a64_u64(h7, simplify.to_i64().to_u64())
+    ba_commands.jv.fnv1a64_str(h8, mode)
+}
+
+priv fn isolate_requested(params: std.json.Value) -> bool {
+    match ba_commands.jv.get(params, "isolate") {
+        .Some(v) => {
+            if is_null_value(v) {
+                false
+            } else {
+                match v {
+                    .Bool { value } => value,
+                    _ => true,
+                }
+            }
+        }
+        .None => false,
+    }
+}
+
+priv fn isolate_target_list(params: std.json.Value) -> Vec<str> {
+    match ba_commands.jv.get(params, "targets") {
+        .Some(tv) => {
+            if !is_null_value(tv) {
+                match tv {
+                    .List { items: _items } => {
+                        let items = ba_commands.jv.items(tv)
+                        let out = Vec.with_capacity<str>(items.len())
+                        let i: u64 = 0u64
+                        while i < items.len() {
+                            match value_to_str(items[i]) {
+                                .Some(s) => out.push(s),
+                                .None => {}
+                            }
+                            i += 1u64
+                        }
+                        return out
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    match ba_commands.jv.get(params, "isolate") {
+        .Some(iv) => {
+            if is_null_value(iv) {
+                return Vec.new<str>()
+            }
+            match iv {
+                .List { items: _items } => {
+                    let items = ba_commands.jv.items(iv)
+                    let out = Vec.with_capacity<str>(items.len())
+                    let i: u64 = 0u64
+                    while i < items.len() {
+                        match value_to_str(items[i]) {
+                            .Some(s) => out.push(s),
+                            .None => {}
+                        }
+                        i += 1u64
+                    }
+                    out
+                }
+                .Str { value } => {
+                    let out = Vec.new<str>()
+                    if value.len() > 0u64 {
+                        out.push(value.clone())
+                    }
+                    out
+                }
+                _ => Vec.new<str>(),
+            }
+        }
+        .None => Vec.new<str>(),
+    }
+}
+
+priv fn handle_scene_sheet(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+    started: u64,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let isolate_on = isolate_requested(params)
+    let guard_opt: Option<ba_commands.render.isolate.IsolateGuard> = .None
+    let targets = isolate_target_list(params)
+    if isolate_on {
+        let keep_lights = ba_commands.jv.flag(params, "keep_lights", true)?
+        let keep_cameras = ba_commands.jv.flag(params, "keep_cameras", true)?
+        match ba_commands.render.isolate.apply(
+            mut ctx.engine,
+            targets.view_of(),
+            keep_lights,
+            keep_cameras,
+        ) {
+            .Ok(g) => {
+                guard_opt = .Some(g)
+            }
+            .Err(e) => return .Err(e),
+        }
+    }
+    let eff_params = params.clone()
+    if isolate_on && auto_isolate(params) && targets.len() > 0u64 {
+        let tval = json_str_list_value(targets.clone())
+        put_value(mut eff_params, "targets", tval)
+    }
+    let res = scene_sheet_go(mut ctx, eff_params, started, isolate_on)
+    match guard_opt {
+        .Some(g) => {
+            ba_commands.render.isolate.restore(mut ctx.engine, g)
+        }
+        .None => {}
+    }
+    res
+}
+
+priv fn scene_sheet_go(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+    started: u64,
+    isolation_active: bool,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let scene_start = scene_i32(ctx.engine, "scene.frame_start", 1)
+    let scene_end = scene_i32(ctx.engine, "scene.frame_end", 250)
+    let (chosen, source, cameras) = sheet_source(ctx.engine, params, scene_start, scene_end)?
+    let p = match chosen {
+        .Some(v) => v,
+        .None => params.clone(),
+    }
+    let shot_plan_opt = plan_shot_tiles(ctx.engine, p, scene_start, scene_end)?
+    match ctx.state.blood_scene {
+        .Some(bs) => {
+            if bs.overlay.has_snow() || bs.overlay.has_liquids() {
+                ctx.state.shot_tiles.clear()
+            }
+        }
+        .None => {}
+    }
+    let frames: Vec<i32> = match shot_plan_opt {
+        .Some(plan) => plan_frames(plan),
+        .None => resolve_scene_frames_basic(p, scene_start, scene_end)?,
+    }
+    let frames_opt = Vec.with_capacity<Option<i32>>(frames.len())
+    let fi: u64 = 0u64
+    while fi < frames.len() {
+        frames_opt.push(.Some(frames[fi]))
+        fi += 1u64
+    }
+    let explicit_labels = ba_commands.jv.has_non_null(p, "labels")
+    let labels_opt = match shot_plan_opt {
+        .Some(plan) => {
+            if !explicit_labels {
+                plan_labels(plan)
+            } else {
+                resolve_labels_from_params(ctx.engine, p, frames_opt)?
+            }
+        }
+        .None => resolve_labels_from_params(ctx.engine, p, frames_opt)?,
+    }
+    let final_labels = Vec.with_capacity<str>(frames.len())
+    let li: u64 = 0u64
+    while li < frames.len() {
+        let lab = match labels_opt[li].clone() {
+            .Some(s) => s,
+            .None => frame_label(frames[li]),
+        }
+        final_labels.push(lab)
+        li += 1u64
+    }
+    let title = sheet_title(p)?
+    let default_mode = match shot_plan_opt {
+        .Some(_) => "eevee_fast",
+        .None => "scene",
+    }
+    let mode: str = match ba_commands.jv.text_opt(p, "preset")? {
+        .Some(s) => s,
+        .None => default_mode.clone(),
+    }
+    let scene_engine_raw = match scene_str(ctx.engine, "scene.render.engine") {
+        .Some(s) => s,
+        .None => "BLENDER_EEVEE",
+    }
+    let scene_engine = ba_commands.render.core.normalize_engine(scene_engine_raw)?
+    let engine_opt: Option<str> = .None
+    let simplify: i32 = -1i32
+    if mode == "scene" {
+        engine_opt = .None
+        simplify = -1i32
+    } else {
+        if !ba_commands.render.core.is_preview_preset(mode) {
+            return .Err(ba_commands.jv.err_val_hint(
+                "Unknown preset '${mode}'",
+                "Use scene or a preview preset such as eevee_fast.",
+            ))
+        }
+        let mapped = ba_commands.render.core.mode_engine(mode, scene_engine.clone())
+        let norm = ba_commands.render.core.normalize_engine(mapped)?
+        engine_opt = .Some(norm)
+        simplify = 1i32
+    }
+    let samples_i32 = match ba_commands.jv.opt_i32(p, "samples")? {
+        .Some(n) => check_range_i32("samples", n, 1, ba_commands.render.core.SAMPLES_MAX)?,
+        .None => {
+            if mode == "scene" {
+                0i32
+            } else {
+                4i32
+            }
+        }
+    }
+    let gutter = check_range_i32(
+        "gutter",
+        match ba_commands.jv.opt_i32(p, "gutter")? {
+            .Some(v) => v,
+            .None => 2i32,
+        },
+        0,
+        32,
+    )?.to_u32()
+    let auto_cols: i32 = match shot_plan_opt {
+        .Some(plan) => {
+            if plan.per_shot > 1u64 {
+                plan.per_shot.to_i32()
+            } else {
+                auto_cols_for(frames.len())
+            }
+        }
+        .None => auto_cols_for(frames.len()),
+    }
+    let req_cols = match ba_commands.jv.opt_i32(p, "cols")? {
+        .Some(v) => v,
+        .None => 0i32,
+    }
+    let cols_i32 = if req_cols > 0i32 { req_cols } else { auto_cols }
+    let cols_u = check_range_i32("cols", cols_i32, 1, 2147483647)?.to_u32()
+    let cols = max_u32(min_u32(cols_u, frames.len().to_u32()), 1u32)
+    let rows = max_u32(div_ceil_u32(frames.len().to_u32(), cols), 1u32)
+    let tile_w_raw = ba_commands.jv.opt_i32(p, "tile_width")?
+    let tile_h_raw = ba_commands.jv.opt_i32(p, "tile_height")?
+    let tw_initial = match tile_w_raw {
+        .Some(w) => check_range_i32("tile_width", w, 16, 2147483647)?.to_u32(),
+        .None => {
+            let used = gutter * (cols + 1u32)
+            let avail = sat_sub_u32(SHEET_WIDTH, used)
+            max_u32(avail / cols, 16u32)
+        }
+    }
+    let th_initial = match tile_h_raw {
+        .Some(h) => check_range_i32("tile_height", h, 16, 2147483647)?.to_u32(),
+        .None => {
+            let rx = max_i32(scene_i32(ctx.engine, "scene.render.resolution_x", 16), 1)
+            let ry = max_i32(scene_i32(ctx.engine, "scene.render.resolution_y", 9), 1)
+            let f = tw_initial.to_f64() * ry.to_f64() / rx.to_f64()
+            round_min16(f).to_u32()
+        }
+    }
+    let label_pos = parse_label_position(p)?
+    let asked = asked_for_tile_size(p)
+    let fit_enabled = ba_commands.jv.flag(p, "fit", true)?
+    let tw = tw_initial
+    let th = th_initial
+    if !asked && fit_enabled {
+        let ls0 = label_scale_for(p, tw, th)?
+        let fitted = fit_sheet_tiles(cols, rows, tw, th, gutter, title, ls0, label_pos)
+        tw = fitted.0
+        th = fitted.1
+    }
+    let label_scale = label_scale_for(p, tw, th)?
+    let out_path = sheet_out_path(mut ctx, p)?
+    let alpha = ba_commands.jv.flag(p, "alpha", false)?
+    let aspect = tw.to_f64()
+        * scene_f64(ctx.engine, "scene.render.pixel_aspect_x", 1.0f64)
+        / (th.to_f64() * scene_f64(ctx.engine, "scene.render.pixel_aspect_y", 1.0f64))
+    let views_vec = Vec.new<ba_commands.render.views.View>()
+    match ba_commands.jv.get(p, "targets") {
+        .Some(tv) => {
+            if !is_null_value(tv) {
+                match tv {
+                    .List { items: _items } => {
+                        let items = ba_commands.jv.items(tv)
+                        let names = Vec.with_capacity<str>(items.len())
+                        let i: u64 = 0u64
+                        while i < items.len() {
+                            match value_to_str(items[i]) {
+                                .Some(s) => names.push(s),
+                                .None => {
+                                    return .Err(ba_commands.jv.err_val_hint(
+                                        "targets must be an array of object names",
+                                        "Pass object names as strings.",
+                                    ))
+                                }
+                            }
+                            i += 1u64
+                        }
+                        let dummy_labels = labels_opt.clone()
+                        let stats_overlay = ba_commands.jv.flag(p, "stats_overlay", false)?
+                        let vs = ba_commands.render.views.targets(
+                            ctx.engine,
+                            names.view_of(),
+                            mut dummy_labels,
+                            stats_overlay,
+                            aspect,
+                            simplify,
+                        )?
+                        let k: u64 = 0u64
+                        while k < vs.len() {
+                            views_vec.push(vs[k].clone())
+                            k += 1u64
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    if views_vec.len() == 0u64 {
+        match ba_commands.jv.get(p, "views") {
+            .Some(vv) => {
+                if !is_null_value(vv) {
+                    match vv {
+                        .List { items: _items } => {
+                            let items = ba_commands.jv.items(vv)
+                            let i: u64 = 0u64
+                            while i < items.len() {
+                                let path_label = "views[${i}]"
+                                let v = ba_commands.render.views.View.parse(items[i], path_label)?
+                                views_vec.push(v)
+                                i += 1u64
+                            }
+                        }
+                        .Str { value } => {
+                            let preset = value.clone()
+                            let vs = build_preset_views(ctx.engine, preset, aspect, simplify)?
+                            let k: u64 = 0u64
+                            while k < vs.len() {
+                                views_vec.push(vs[k].clone())
+                                k += 1u64
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    let has_views = views_vec.len() > 0u64
+    let engine_name = match engine_opt {
+        .Some(s) => s.clone(),
+        .None => scene_engine.clone(),
+    }
+    let cache_enabled = match shot_plan_opt {
+        .Some(_) => !isolation_active && ba_commands.jv.flag(p, "cache", true)?,
+        .None => false,
+    }
+    let warmup_enabled = ba_commands.jv.flag(p, "warmup", false)?
+    let rendered = Vec.with_capacity<ba_commands.codec.img.Rgba8>(frames.len())
+    let metadata = Vec.with_capacity<Option<std.json.Value>>(frames.len())
+    let per_frame_times = Vec.with_capacity<f64>(frames.len())
+    let warnings = Vec.new<str>()
+    let cache_hits: u64 = 0u64
+    let cache_misses: u64 = 0u64
+    let warmup_render_ms: Option<f64> = .None
+    let index: u64 = 0u64
+    while index < frames.len() {
+        if ctx.is_cancelled() {
+            return .Err(ba_commands.jv.err_cancelled("contact sheet cancelled"))
+        }
+        let frame = frames[index]
+        let camera_opt = cameras.get_cloned(index)
+        let has_view = has_views && index < views_vec.len()
+        let view_opt: Option<ba_commands.render.views.View> = if has_view {
+            .Some(views_vec[index].clone())
+        } else {
+            .None
+        }
+        let cache_key_opt: Option<u64> = if cache_enabled {
+            let shot_idx: Option<u64> = match shot_plan_opt {
+                .Some(plan) => {
+                    if index < plan.tiles.len() {
+                        plan.tiles[index].shot_idx
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None,
+            }
+            .Some(shot_cache_key(
+                ctx.engine,
+                frame,
+                shot_idx,
+                camera_opt.clone(),
+                tw,
+                th,
+                samples_i32,
+                engine_opt.clone(),
+                simplify,
+                mode,
+            ))
+        } else {
+            .None
+        }
+        let cache_used: bool = false
+        match cache_key_opt {
+            .Some(key) => {
+                match ctx.state.shot_tiles.get(key) {
+                    .Some(ct) => {
+                        rendered.push(ba_commands.codec.img.Rgba8 {
+                            width: ct.width,
+                            height: ct.height,
+                            data: ct.rgba.clone(),
+                        })
+                        metadata.push(.None)
+                        cache_hits += 1u64
+                        cache_used = true
+                    }
+                    .None => {
+                        cache_misses += 1u64
+                    }
+                }
+            }
+            .None => {}
+        }
+        if !cache_used {
+            if warmup_enabled && index == 0u64 {
+                let t0 = std.sys.Clock.now()
+                let _w = render_one_sheet_tile(
+                    mut ctx,
+                    frame,
+                    tw,
+                    th,
+                    samples_i32,
+                    engine_opt.clone(),
+                    simplify,
+                    camera_opt.clone(),
+                    view_opt.clone(),
+                )?
+                let t1 = std.sys.Clock.now()
+                warmup_render_ms = .Some(ba_commands.jv.round2(ba_commands.jv.ns_to_ms(
+                    ba_commands.jv.elapsed_ns(t0, t1),
+                )))
+            }
+            let t0 = std.sys.Clock.now()
+            let res = render_one_sheet_tile(
+                mut ctx,
+                frame,
+                tw,
+                th,
+                samples_i32,
+                engine_opt.clone(),
+                simplify,
+                camera_opt.clone(),
+                view_opt,
+            )?
+            let t1 = std.sys.Clock.now()
+            per_frame_times.push(ba_commands.jv.ns_to_ms(ba_commands.jv.elapsed_ns(t0, t1)))
+            let img = res.0
+            let meta = res.1
+            match cache_key_opt {
+                .Some(key) => {
+                    let bytes = tw.to_u64() * th.to_u64() * 4u64
+                    let ct = ba_commands.shots.CachedTile {
+                        width: img.width,
+                        height: img.height,
+                        rgba: img.data.clone(),
+                        bytes: bytes,
+                        label: "${frame}",
+                        frame: frame,
+                        camera: match camera_opt {
+                            .Some(c) => c.clone(),
+                            .None => "",
+                        },
+                        key: key,
+                    }
+                    ctx.state.shot_tiles.insert(key, move ct)
+                }
+                .None => {}
+            }
+            rendered.push(img)
+            metadata.push(meta)
+        }
+        index += 1u64
+    }
+    let compose_start = std.sys.Clock.now()
+    let composed = compose_sheet_tiles(
+        rendered,
+        final_labels,
+        cols,
+        gutter,
+        label_scale,
+        label_pos,
+        title,
+        alpha,
+    )?
+    let compose_ms = ba_commands.jv.ns_to_ms(ba_commands.jv.elapsed_ns(
+        compose_start,
+        std.sys.Clock.now(),
+    ))
+    let st = ba_commands.svc.media.ImagingSvc.stats_rgba8(composed.image)
+    let stats_val = ba_commands.render.image.image_stats_from_struct(st)
+    let preview = preview_json(composed.image)
+    let png_bytes = match ba_commands.svc.media.ImagingSvc.encode_png(composed.image, 6u8) {
+        .Ok(b) => b,
+        .Err(msg) => return .Err(ba_commands.jv.err_internal("Could not encode PNG: ${msg}")),
+    }
+    let png_len = png_bytes.len()
+    journaled_write_bytes(mut ctx, out_path, png_bytes)?
+    let cell_records = Vec.with_capacity<CellRecord>(frames.len())
+    let ci: u64 = 0u64
+    while ci < frames.len() {
+        let shot_opt: Option<str> = .None
+        let cam_opt: Option<str> = cameras.get_cloned(ci)
+        match shot_plan_opt {
+            .Some(plan) => {
+                if ci < plan.tiles.len() {
+                    match plan.tiles[ci].shot_idx {
+                        .Some(si) => {
+                            if si < plan.shots.len() {
+                                shot_opt = .Some(plan.shots[si].name.clone())
+                            }
+                        }
+                        .None => {}
+                    }
+                    match plan.tiles[ci].camera.clone() {
+                        .Some(c) => cam_opt = .Some(c),
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+        let meta_opt = metadata[ci].clone()
+        cell_records.push(CellRecord {
+            frame: .Some(frames[ci]),
+            label: final_labels[ci].clone(),
+            shot: shot_opt,
+            camera: cam_opt,
+            metadata: meta_opt,
+        })
+        ci += 1u64
+    }
+    let cells_path = write_cells_json(mut ctx, out_path, cell_records, composed.cells, cols)?
+    let now = std.sys.Clock.now()
+    let elapsed_ms = ba_commands.jv.round2(ba_commands.jv.ns_to_ms(
+        ba_commands.jv.elapsed_ns(started, now),
+    ))
+    let total_ms = sum_f64(per_frame_times)
+    let frame_ms = if per_frame_times.len() > 0u64 {
+        total_ms / per_frame_times.len().to_f64()
+    } else {
+        0.0f64
+    }
+    let first_ms = if per_frame_times.len() > 0u64 {
+        per_frame_times[0]
+    } else {
+        0.0f64
+    }
+    let steady_ms = if per_frame_times.len() > 1u64 {
+        let s: f64 = 0.0f64
+        let k: u64 = 1u64
+        while k < per_frame_times.len() {
+            s += per_frame_times[k]
+            k += 1u64
+        }
+        s / (per_frame_times.len() - 1u64).to_f64()
+    } else {
+        frame_ms
+    }
+    let result = ba_commands.jv.obj()
+    put_str(mut result, "path", out_path)
+    put_str(mut result, "cells", cells_path)
+    put_str(mut result, "source", source)
+    put_u32(mut result, "width", composed.width)
+    put_u32(mut result, "height", composed.height)
+    put_u32(mut result, "cols", cols)
+    put_u32(mut result, "rows", rows)
+    put_frames(mut result, "frames", frames)
+    put_f64(mut result, "frame_ms", round2_f64(frame_ms))
+    put_value(mut result, "frame_times_ms", json_f64_list_value_rounded(per_frame_times.clone()))
+    put_f64(mut result, "first_frame_ms", round2_f64(first_ms))
+    put_f64(mut result, "steady_frame_ms", round2_f64(steady_ms))
+    put_null(mut result, "warmup_ms")
+    put_opt_f64(mut result, "warmup_render_ms", warmup_render_ms)
+    put_bool(mut result, "first_render_in_session", false)
+    put_f64(mut result, "elapsed_ms", elapsed_ms)
+    put_f64(mut result, "compose_ms", round2_f64(compose_ms))
+    put_u64(mut result, "bytes", png_len)
+    put_u32(mut result, "tile_width", tw)
+    put_u32(mut result, "tile_height", th)
+    put_u32(mut result, "label_scale", label_scale)
+    put_str(mut result, "label_position", label_position_str(label_pos))
+    put_strs(mut result, "labels", final_labels)
+    put_opt_str(mut result, "title", title)
+    put_str(mut result, "render_mode", "anim_per_frame")
+    put_u64(mut result, "anim_frames_rendered", frames.len())
+    put_u64(mut result, "planned_frames", frames.len())
+    put_str(mut result, "engine", engine_name)
+    put_str(mut result, "preset", mode)
+    put_value(mut result, "stats", stats_val)
+    put_f64(mut result, "requested_frames", frames.len().to_f64())
+    put_value(mut result, "preview", preview)
+    if warnings.len() > 0u64 {
+        put_strs(mut result, "warnings", warnings)
+    }
+    match shot_plan_opt {
+        .Some(plan) => {
+            let shots_arr = ba_commands.jv.arr()
+            let si: u64 = 0u64
+            while si < plan.shots.len() {
+                let shot = plan.shots[si]
+                let o = ba_commands.jv.obj()
+                put_str(mut o, "name", shot.name)
+                put_str(mut o, "camera", shot.camera)
+                put_i32(mut o, "start", shot.start)
+                put_i32(mut o, "end", shot.end)
+                ba_commands.jv.push(mut shots_arr, move o)
+                si += 1u64
+            }
+            put_value(mut result, "shots", shots_arr)
+            let cache_obj = ba_commands.jv.obj()
+            put_u64(mut cache_obj, "hits", cache_hits)
+            put_u64(mut cache_obj, "misses", cache_misses)
+            put_u64(mut cache_obj, "entries", ctx.state.shot_tiles.len())
+            put_u64(mut cache_obj, "bytes", ctx.state.shot_tiles.bytes())
+            put_value(mut result, "cache", cache_obj)
+        }
+        .None => {}
+    }
+    .Ok(result)
+}
+
+priv fn sum_f64(xs: Vec<f64>) -> f64 {
+    let s: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < xs.len() {
+        s += xs[i]
+        i += 1u64
+    }
+    s
+}
+
+priv fn round2_f64(x: f64) -> f64 {
+    ba_commands.jv.round2(x)
+}
+
+priv fn contact_sheet_from_images(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+    started: u64,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    if ba_commands.jv.has_non_null(params, "preset") {
+        return .Err(ba_commands.jv.err_val_hint(
+            "'preset' only applies when the sheet renders; it has no effect with 'images'",
+            "Drop 'preset', or drop 'images' to render the frames.",
+        ))
+    }
+    if ba_commands.jv.has_non_null(params, "samples") {
+        return .Err(ba_commands.jv.err_val_hint(
+            "'samples' only applies when the sheet renders; it has no effect with 'images'",
+            "Drop 'samples', or drop 'images' to render the frames.",
+        ))
+    }
+    if ba_commands.jv.has_non_null(params, "warmup") {
+        return .Err(ba_commands.jv.err_val_hint(
+            "'warmup' only applies when the sheet renders; it has no effect with 'images'",
+            "Drop 'warmup', or drop 'images' to render the frames.",
+        ))
+    }
+    if ba_commands.jv.has_non_null(params, "cache") {
+        return .Err(ba_commands.jv.err_val_hint(
+            "'cache' only applies when the sheet renders; it has no effect with 'images'",
+            "Drop 'cache', or drop 'images' to render the frames.",
+        ))
+    }
+    let imgs_val = match ba_commands.jv.get(params, "images") {
+        .Some(v) => v,
+        .None => return .Err(ba_commands.jv.err_val_hint("'images' is required", "Pass image paths or rows.")),
+    }
+    if is_null_value(imgs_val) {
+        return .Err(ba_commands.jv.err_val_hint("'images' must not be null", "Pass image paths or rows."))
+    }
+    let all = resolve_sheet_images(imgs_val)?
+    let scene_start = scene_i32(ctx.engine, "scene.frame_start", 1)
+    let scene_end = scene_i32(ctx.engine, "scene.frame_end", 250)
+    let warnings = Vec.new<str>()
+    let plan_opt = plan_shot_tiles(ctx.engine, params, scene_start, scene_end)?
+    let images = Vec.new<SheetImage>()
+    let shot_labels: Option<Vec<str>> = .None
+    let shot_meta: Option<Vec<(Option<str>, Option<str>)>> = .None
+    match plan_opt {
+        .Some(plan) => {
+            ensure_image_frames(all, "shots")?
+            let picked = Vec.new<SheetImage>()
+            let labels_vec = Vec.new<str>()
+            let meta_vec = Vec.new<(Option<str>, Option<str>)>()
+            let ti: u64 = 0u64
+            while ti < plan.tiles.len() {
+                let tile = plan.tiles[ti]
+                let si = match tile.shot_idx {
+                    .Some(x) => x,
+                    .None => 0u64,
+                }
+                let shot = plan.shots[si]
+                let best_idx: Option<u64> = .None
+                let best_diff: i32 = 0i32
+                let k: u64 = 0u64
+                while k < all.len() {
+                    match all[k].frame {
+                        .Some(f) => {
+                            if f >= shot.start && f <= shot.end {
+                                let d = if f >= tile.frame { f - tile.frame } else { tile.frame - f }
+                                let better = match best_idx {
+                                    .None => true,
+                                    .Some(_) => d < best_diff,
+                                }
+                                if better {
+                                    best_idx = .Some(k)
+                                    best_diff = d
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                    k += 1u64
+                }
+                match best_idx {
+                    .Some(bi) => {
+                        let duplicate = if picked.len() > 0u64 {
+                            picked[picked.len() - 1u64].path == all[bi].path
+                        } else {
+                            false
+                        }
+                        if !duplicate {
+                            picked.push(all[bi].clone())
+                            let lab = match tile.label {
+                                .Some(s) => s.clone(),
+                                .None => shot.name.clone(),
+                            }
+                            labels_vec.push(lab)
+                            let cam: Option<str> = if shot.camera.len() > 0u64 {
+                                Option.Some(shot.camera.clone())
+                            } else {
+                                Option.None
+                            }
+                            meta_vec.push((.Some(shot.name.clone()), cam))
+                        }
+                    }
+                    .None => warnings.push(
+                        "No image in shot '${shot.name}' (frames ${shot.start}..${shot.end}); it has no tile.",
+                    ),
+                }
+                ti += 1u64
+            }
+            if picked.len() == 0u64 {
+                return .Err(ba_commands.jv.err_val_hint(
+                    "No image falls in any shot",
+                    "Check the shots (scene.inspect) and the frame numbers of the images.",
+                ))
+            }
+            images = picked
+            shot_labels = .Some(labels_vec)
+            shot_meta = .Some(meta_vec)
+        }
+        .None => {
+            let picked = select_sheet_images(params, all)?
+            let k: u64 = 0u64
+            while k < picked.len() {
+                images.push(picked[k].clone())
+                k += 1u64
+            }
+        }
+    }
+    let n = images.len()
+    let frames_opt = Vec.with_capacity<Option<i32>>(n)
+    let row_labels = Vec.with_capacity<Option<str>>(n)
+    let i: u64 = 0u64
+    while i < n {
+        frames_opt.push(images[i].frame)
+        row_labels.push(images[i].label.clone())
+        i += 1u64
+    }
+    let labels_opt = match shot_labels {
+        .Some(ls) => {
+            if !ba_commands.jv.has_non_null(params, "labels") {
+                let out = Vec.with_capacity<Option<str>>(ls.len())
+                let k: u64 = 0u64
+                while k < ls.len() {
+                    out.push(.Some(ls[k].clone()))
+                    k += 1u64
+                }
+                out
+            } else {
+                let from_params = resolve_labels_from_params(ctx.engine, params, frames_opt)?
+                let out = Vec.with_capacity<Option<str>>(n)
+                let k: u64 = 0u64
+                while k < n {
+                    match from_params[k].clone() {
+                        .Some(s) => out.push(.Some(s)),
+                        .None => out.push(row_labels[k].clone()),
+                    }
+                    k += 1u64
+                }
+                out
+            }
+        }
+        .None => {
+            let from_params = resolve_labels_from_params(ctx.engine, params, frames_opt)?
+            let out = Vec.with_capacity<Option<str>>(n)
+            let k: u64 = 0u64
+            while k < n {
+                match from_params[k].clone() {
+                    .Some(s) => out.push(.Some(s)),
+                    .None => out.push(row_labels[k].clone()),
+                }
+                k += 1u64
+            }
+            out
+        }
+    }
+    let final_labels = Vec.with_capacity<str>(n)
+    let li: u64 = 0u64
+    while li < n {
+        let lab = match labels_opt[li].clone() {
+            .Some(s) => s,
+            .None => image_default_label(images[li]),
+        }
+        final_labels.push(lab)
+        li += 1u64
+    }
+    let title = sheet_title(params)?
+    let first_path = images[0].path.clone()
+    let tile_size = sheet_image_tile_size(params, first_path)?
+    let gutter = check_range_i32(
+        "gutter",
+        match ba_commands.jv.opt_i32(params, "gutter")? {
+            .Some(v) => v,
+            .None => 2i32,
+        },
+        0,
+        32,
+    )?.to_u32()
+    let auto_cols = auto_cols_for(n)
+    let req_cols = match ba_commands.jv.opt_i32(params, "cols")? {
+        .Some(v) => v,
+        .None => 0i32,
+    }
+    let cols_i32 = if req_cols > 0i32 { req_cols } else { auto_cols }
+    let cols_u = check_range_i32("cols", cols_i32, 1, 2147483647)?.to_u32()
+    let cols = max_u32(min_u32(cols_u, n.to_u32()), 1u32)
+    let rows = max_u32(div_ceil_u32(n.to_u32(), cols), 1u32)
+    let label_pos = parse_label_position(params)?
+    let tw = tile_size.0
+    let th = tile_size.1
+    if !asked_for_tile_size(params) && ba_commands.jv.flag(params, "fit", true)? {
+        let ls0 = label_scale_for(params, tw, th)?
+        let fitted = fit_sheet_tiles(cols, rows, tw, th, gutter, title, ls0, label_pos)
+        tw = fitted.0
+        th = fitted.1
+    }
+    let label_scale = label_scale_for(params, tw, th)?
+    let out_path = sheet_out_path(mut ctx, params)?
+    let alpha = ba_commands.jv.flag(params, "alpha", false)?
+    let compose_start = std.sys.Clock.now()
+    let tiles = Vec.with_capacity<ba_commands.codec.img.Rgba8>(n)
+    let di: u64 = 0u64
+    while di < n {
+        let bytes = match ba_commands.path.read_bytes(images[di].path) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(ba_commands.jv.err_io("read image", images[di].path, e)),
+        }
+        let img = match ba_commands.svc.media.ImagingSvc.decode_rgba8(bytes.view_of()) {
+            .Ok(v) => v,
+            .Err(msg) => {
+                return .Err(ba_commands.jv.err_val_hint(
+                    "Could not read an image: ${msg}",
+                    "Pass PNG or JPEG files.",
+                ))
+            }
+        }
+        tiles.push(fit_image_to_tile(img, tw, th, alpha))
+        di += 1u64
+    }
+    let composed = compose_sheet_tiles(
+        tiles,
+        final_labels,
+        cols,
+        gutter,
+        label_scale,
+        label_pos,
+        title,
+        alpha,
+    )?
+    let compose_ms = ba_commands.jv.ns_to_ms(ba_commands.jv.elapsed_ns(
+        compose_start,
+        std.sys.Clock.now(),
+    ))
+    let st = ba_commands.svc.media.ImagingSvc.stats_rgba8(composed.image)
+    let stats_val = ba_commands.render.image.image_stats_from_struct(st)
+    let preview = preview_json(composed.image)
+    let png_bytes = match ba_commands.svc.media.ImagingSvc.encode_png(composed.image, 6u8) {
+        .Ok(b) => b,
+        .Err(msg) => return .Err(ba_commands.jv.err_internal("Could not encode PNG: ${msg}")),
+    }
+    let png_len = png_bytes.len()
+    journaled_write_bytes(mut ctx, out_path, png_bytes)?
+    let cell_records = Vec.with_capacity<CellRecord>(n)
+    let ci: u64 = 0u64
+    while ci < n {
+        let shot_opt: Option<str> = .None
+        let cam_opt: Option<str> = .None
+        match shot_meta {
+            .Some(meta) => {
+                if ci < meta.len() {
+                    shot_opt = meta[ci].0.clone()
+                    cam_opt = meta[ci].1.clone()
+                }
+            }
+            .None => {}
+        }
+        cell_records.push(CellRecord {
+            frame: images[ci].frame,
+            label: final_labels[ci].clone(),
+            shot: shot_opt,
+            camera: cam_opt,
+            metadata: .None,
+        })
+        ci += 1u64
+    }
+    let cells_path = write_cells_json(mut ctx, out_path, cell_records, composed.cells, cols)?
+    let now = std.sys.Clock.now()
+    let elapsed_ms = ba_commands.jv.round2(ba_commands.jv.ns_to_ms(
+        ba_commands.jv.elapsed_ns(started, now),
+    ))
+    let image_paths = Vec.with_capacity<str>(n)
+    let pi: u64 = 0u64
+    while pi < n {
+        image_paths.push(images[pi].path.clone())
+        pi += 1u64
+    }
+    let result = ba_commands.jv.obj()
+    put_str(mut result, "path", out_path)
+    put_str(mut result, "cells", cells_path)
+    put_u32(mut result, "width", composed.width)
+    put_u32(mut result, "height", composed.height)
+    put_u32(mut result, "cols", cols)
+    put_u32(mut result, "rows", rows)
+    put_frames_opt(mut result, "frames", frames_opt)
+    put_strs(mut result, "images", image_paths)
+    put_f64(mut result, "elapsed_ms", elapsed_ms)
+    put_f64(mut result, "compose_ms", round2_f64(compose_ms))
+    put_u64(mut result, "bytes", png_len)
+    put_u32(mut result, "tile_width", tw)
+    put_u32(mut result, "tile_height", th)
+    put_u32(mut result, "label_scale", label_scale)
+    put_str(mut result, "label_position", label_position_str(label_pos))
+    put_strs(mut result, "labels", final_labels)
+    put_opt_str(mut result, "title", title)
+    put_f64(mut result, "requested_frames", n.to_f64())
+    put_value(mut result, "stats", stats_val)
+    put_value(mut result, "preview", preview)
+    if warnings.len() > 0u64 {
+        put_strs(mut result, "warnings", warnings)
+    }
+    .Ok(result)
+}

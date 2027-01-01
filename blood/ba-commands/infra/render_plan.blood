@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render_plan
+
+/// Closed set of reasons the farm deliberately leaves a render unit on the local lane.
+pub const SKIP_REASONS: [str; 11] = [
+    "preview",
+    "warmup",
+    "cameras",
+    "not_cycles",
+    "png_settings",
+    "multiview",
+    "border",
+    "single_frame",
+    "small",
+    "settings",
+    "unknown_device",
+]
+
+/// Closed set of reasons a scene cannot be sealed for farm workers.
+pub const EXPORT_REASONS: [str; 4] = [
+    "asset_outside_root",
+    "library_override",
+    "missing_data",
+    "sim_unsupported",
+]
+
+pub fn is_skip_reason(reason: str) -> bool {
+    for i in 0..11u64 {
+        if reason == SKIP_REASONS[i] {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_export_reason(reason: str) -> bool {
+    for i in 0..4u64 {
+        if reason == EXPORT_REASONS[i] {
+            return true
+        }
+    }
+    false
+}
+
+/// Normalize effective render settings into a farm recipe, or `.None` when they cannot be
+/// described (a size, percentage or sample count Blender would not render); the caller then
+/// renders locally.
+pub fn recipe(
+    product: ba_farm.Product,
+    device: ba_farm.Device,
+    width: i32,
+    height: i32,
+    percentage: i32,
+    samples: i32,
+) -> Option<ba_farm.Recipe> {
+    if width <= 0i32 || height <= 0i32 {
+        return .None
+    }
+    if percentage <= 0i32 || samples <= 0i32 {
+        return .None
+    }
+    let w: u32 = width.to_u32()
+    let h: u32 = height.to_u32()
+    let p: u32 = percentage.to_u32()
+    let s: u32 = samples.to_u32()
+    // Effective dimensions Blender would actually render (percentage applied).
+    let ew: u64 = (w.to_u64() * p.to_u64()) / 100u64
+    let eh: u64 = (h.to_u64() * p.to_u64()) / 100u64
+    if ew == 0u64 || eh == 0u64 {
+        return .None
+    }
+    if ew > 4294967295u64 || eh > 4294967295u64 {
+        return .None
+    }
+    .Some(ba_farm.Recipe {
+        product: product,
+        device: device,
+        width: w,
+        height: h,
+        percentage: p,
+        samples: s,
+    })
+}
+
+/// Check that `png` decodes and has exactly the pixels `dims` names.
+pub fn checked_png(png: [u8], dims: [u32; 2]) -> Result<(), str> {
+    let (gw, gh) = ba_commands.codec.img.png_dims(png)?
+    let ew: u32 = dims[0]
+    let eh: u32 = dims[1]
+    if gw != ew || gh != eh {
+        return .Err("the farm returned a ${gw}x${gh} image, expected ${ew}x${eh}")
+    }
+    .Ok(())
+}
+
+/// Check that `exr` validates, fully decodes and matches `dims`.
+pub fn checked_exr(exr: [u8], dims: [u32; 2], multilayer: bool) -> Result<(), str> {
+    let (gw, gh) = ba_commands.codec.img.exr_dims(exr)?
+    let ew: u32 = dims[0]
+    let eh: u32 = dims[1]
+    if gw != ew || gh != eh {
+        return .Err("the farm returned a ${gw}x${gh} EXR, expected ${ew}x${eh}")
+    }
+    if multilayer {
+        match ba_commands.codec.img.decode_exr(exr) {
+            .Ok(img) => {
+                let n: u64 = img.channels.len()
+                if n <= 4u64 {
+                    return .Err("the farm returned an unnamed single-layer EXR for OPEN_EXR_MULTILAYER")
+                }
+            }
+            .Err(e) => {
+                return .Err("the farm returned an invalid EXR: $e")
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Actionable warning for a farm-eligible render that the farm declined or could not take.
+pub fn local_warning(reason: str) -> str {
+    "Rendered locally: the farm did not take this run (${reason}). These frames are the ordinary local render; `ba status` shows the farm's workers and why they yielded."
+}
+
+/// Actionable warning for a render class the farm deliberately leaves local.
+pub fn skip_warning(reason: str) -> str {
+    if reason == "preview" {
+        return "Rendered locally: preview presets stay local; pass preset scene to distribute the full-quality tiles. `ba status` shows the farm's workers and why they yielded."
+    }
+    if reason == "warmup" {
+        return "Rendered locally: a warm-up render stays local; drop warmup to distribute the tiles. `ba status` shows the farm's workers and why they yielded."
+    }
+    if reason == "cameras" {
+        return "Rendered locally: a per-camera sheet stays local, because each cell renders through its own camera. `ba status` shows the farm's workers and why they yielded."
+    }
+    if reason == "not_cycles" {
+        return "Rendered locally: only Cycles renders are distributed; render with engine CYCLES for the farm. `ba status` shows the farm's workers and why they yielded."
+    }
+    if reason == "png_settings" {
+        return "Rendered locally: farm sequences require 8- or 16-bit RGB or RGBA PNG output. `ba status` shows the farm's workers and why they yielded."
+    }
+    if reason == "multiview" {
+        return "Rendered locally: multiview renders stay local; render one view at a time. `ba status` shows the farm's workers and why they yielded."
+    }
+    if reason == "border" {
+        return "Rendered locally: a partial border stays local; use the full frame to distribute the render. `ba status` shows the farm's workers and why they yielded."
+    }
+    if reason == "single_frame" {
+        return "Rendered locally: a one-frame sequence is one unit, so it renders here. `ba status` shows the farm's workers and why they yielded."
+    }
+    if reason == "small" {
+        return "Rendered locally: small renders stay local, where transferring them costs more than the render. `ba status` shows the farm's workers and why they yielded."
+    }
+    if reason == "settings" {
+        return "Rendered locally: the effective render settings cannot be described as a farm recipe. `ba status` shows the farm's workers and why they yielded."
+    }
+    if reason == "unknown_device" {
+        return "Rendered locally: the Cycles compute backend could not be identified. `ba status` shows the farm's workers and why they yielded."
+    }
+    local_warning(reason)
+}
+
+/// Actionable warning for a scene that cannot be sealed exactly for a worker.
+pub fn export_warning(reason: str) -> str {
+    export_warning_detail(reason, .None)
+}
+
+/// Like `export_warning`, optionally including a local-only diagnostic detail.
+pub fn export_warning_detail(reason: str, detail: Option<str>) -> str {
+    let next: str = if reason == "asset_outside_root" {
+        "Sensitive credential, Baku state, or system paths cannot be shared with farm workers."
+    } else if reason == "library_override" {
+        "Linked library overrides require a bundled export; check the linked .blend paths."
+    } else if reason == "missing_data" {
+        "Restore missing libraries and assets, then reopen the shot."
+    } else if reason == "sim_unsupported" || reason == "simulation" || reason == "cache" {
+        "Convert simulations to self-contained geometry or render locally."
+    } else if reason == "dirty_image" {
+        "Save and pack edited images."
+    } else if reason == "scene_action" {
+        "Scene-level animation is not portable; render locally."
+    } else if reason == "fluid_staging_limit" {
+        "A fluid file or frame exceeds worker scratch capacity. Reduce the sample size or simultaneous volume tracks."
+    } else if reason == "too_large" {
+        "The exact copy exceeds the 64 GiB wire envelope."
+    } else if reason == "exact_save_failed" || reason == "export_open_failed" || reason == "export_map_failed" {
+        "Check the session scratch directory and free space."
+    } else {
+        "Check scene.validate and the farm eligibility rules."
+    }
+    match detail {
+        .Some(d) => {
+            if d.len() > 0u64 {
+                "Rendered locally: scene export refused (${reason}: ${d}). ${next}"
+            } else {
+                "Rendered locally: scene export refused (${reason}). ${next}"
+            }
+        }
+        .None => {
+            "Rendered locally: scene export refused (${reason}). ${next}"
+        }
+    }
+}
+
+/// Start `spec` for the sealed `scene` on the farm client of the current process.
+pub fn run_scene(
+    root: str,
+    session: str,
+    scope: [u8; 32],
+    spec: ba_farm.RunSpec,
+    scene_bytes: [u8],
+    scene_label: Option<str>,
+) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError> needs { ba_commands.svc.host.FarmSvc } {
+    ba_commands.svc.host.FarmSvc.run_scene(root, session, scope, spec, scene_bytes, scene_label)
+}
+
+/// Execute a packed `BRRB0001` Blood program bundle on a remote farm worker and return its
+/// pinned in-DC CAS manifest.
+pub fn run_remote_program(
+    root: str,
+    session: str,
+    worker: Option<str>,
+    spec_bytes: [u8],
+    bundle_path: str,
+) -> Result<ba_commands.svc.types.FarmRemoteRunOutcome, ba_protocol.CommandError> needs { ba_commands.svc.host.FarmSvc } {
+    ba_commands.svc.host.FarmSvc.run_remote_program(root, session, worker, spec_bytes, bundle_path)
+}
+
+/// Dispatch a render run against an already-pinned remote CAS manifest.
+pub fn start_remote_render(
+    root: str,
+    session: str,
+    pin_bytes: [u8],
+    spec: ba_farm.RunSpec,
+) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError> needs { ba_commands.svc.host.FarmSvc } {
+    ba_commands.svc.host.FarmSvc.start_remote_render(root, session, pin_bytes, spec)
+}
+
+/// Explicitly stream a pinned remote scene back to Home.
+pub fn pull_remote_scene(
+    root: str,
+    session: str,
+    pin_bytes: [u8],
+    dest_path: str,
+) -> Result<(u64, [u8; 32]), ba_protocol.CommandError> needs { ba_commands.svc.host.FarmSvc } {
+    ba_commands.svc.host.FarmSvc.pull_remote_scene(root, session, pin_bytes, dest_path)
+}
+
+/// Acknowledge that the invocation's frame stage was published durably.
+pub fn published(
+    root: str,
+    session: str,
+) -> Result<Option<std.json.Value>, ba_protocol.CommandError> needs { ba_commands.svc.host.FarmSvc } {
+    ba_commands.svc.host.FarmSvc.publish_ack(root, session, true)
+}
+
+/// Withdraw the pending farm publication acknowledgement (fail closed).
+pub fn cancel_publication(
+    root: str,
+    session: str,
+) -> Result<Option<std.json.Value>, ba_protocol.CommandError> needs { ba_commands.svc.host.FarmSvc } {
+    ba_commands.svc.host.FarmSvc.publish_ack(root, session, false)
+}
+
+/// Record that a unit of `session` stayed on the ordinary local path for `reason`.
+pub fn local_only(
+    root: str,
+    session: str,
+    reason: str,
+) needs { ba_commands.svc.host.FarmSvc } {
+    ba_commands.svc.host.FarmSvc.local_only(root, session, reason)
+}
+
+/// Build a JSON summary of a farm plan decision (whether a unit went to the farm or stayed
+/// local, and the reasons involved).
+pub fn plan_summary_json(
+    label: str,
+    active: bool,
+    skip_reason: Option<str>,
+    export_reason: Option<str>,
+    recipe_opt: Option<ba_farm.Recipe>,
+) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "label", ba_commands.jv.str_v(label))
+    ba_commands.jv.set(mut o, "active", ba_commands.jv.bool_v(active))
+    ba_commands.jv.set(mut o, "skip_reason", ba_commands.jv.opt_str_v(skip_reason))
+    ba_commands.jv.set(mut o, "export_reason", ba_commands.jv.opt_str_v(export_reason))
+    match recipe_opt {
+        .Some(r) => {
+            let rec = ba_commands.jv.obj()
+            ba_commands.jv.set(mut rec, "width", ba_commands.jv.u32_v(r.width))
+            ba_commands.jv.set(mut rec, "height", ba_commands.jv.u32_v(r.height))
+            ba_commands.jv.set(mut rec, "percentage", ba_commands.jv.u32_v(r.percentage))
+            ba_commands.jv.set(mut rec, "samples", ba_commands.jv.u32_v(r.samples))
+            ba_commands.jv.set(mut o, "recipe", move rec)
+        }
+        .None => {
+            ba_commands.jv.set(mut o, "recipe", ba_commands.jv.null_v())
+        }
+    }
+    o
+}

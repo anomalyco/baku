@@ -1,0 +1,870 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.farm_abi.sim_bundle
+
+// Packed, versioned, little-endian binary trailer (BASIM001) for sealed farm
+// bundles carrying fluid/VDB, .bsnow (BSNOW001 / BSNOW002 + deduplicated
+// chunks/*.bchk), and coupled BFLUID01 simulation caches.
+//
+// Layout of a sealed scene slice (before any optional linked footer):
+// [0..blend_len) exact uncompressed .blend,
+// [blend_len..payload_end) contiguous, non-overlapping, deduplicated extents,
+// [payload_end..end) encoded SimIndex,
+// [end..end+4) index_len: u32 (LE),
+// [end+4..end+12) MAGIC (b"BASIM001").
+
+pub const MAGIC: [u8; 8] = b"BASIM001"
+pub const VERSION: u32 = 1u32
+pub const VERSION_WITH_ACTORS: u32 = 2u32
+pub const FOOTER_LEN: u64 = 12u64
+pub const SNOW_FLAG_SHOW_POWDER_MESH: u32 = 1u32
+
+@derive(Copy, Eq)
+pub enum FluidLayer {
+    Liquid,
+    Spray,
+    Wetting,
+    ThinFilm,
+    ShallowWater,
+    Vdb,
+}
+
+pub fn FluidLayer.from_u8(tag: u8) -> Result<FluidLayer, str> {
+    match tag {
+        0u8 => .Ok(.Liquid),
+        1u8 => .Ok(.Spray),
+        2u8 => .Ok(.Wetting),
+        3u8 => .Ok(.ThinFilm),
+        4u8 => .Ok(.ShallowWater),
+        5u8 => .Ok(.Vdb),
+        _ => .Err("unknown BASIM001 fluid layer tag ${tag}"),
+    }
+}
+
+pub fn FluidLayer.to_u8(layer: FluidLayer) -> u8 {
+    match layer {
+        .Liquid => 0u8,
+        .Spray => 1u8,
+        .Wetting => 2u8,
+        .ThinFilm => 3u8,
+        .ShallowWater => 4u8,
+        .Vdb => 5u8,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct FluidSample {
+    pub number: u32,
+    pub data: Option<(u64, u64)>,
+    pub scalars: Option<(u64, u64)>,
+}
+
+pub struct FluidTrack {
+    pub name: str,
+    pub layer: FluidLayer,
+    pub index: Option<(u64, u64)>,
+    pub frames: std.BTreeMap<i32, FluidSample>,
+}
+
+@derive(Copy, Eq)
+pub struct SnowChunk {
+    pub hash: [u8; 32],
+    pub span: (u64, u64),
+}
+
+pub struct SnowSample {
+    pub number: u32,
+    pub data: Option<(u64, u64)>,
+    pub chunk_refs: Vec<u32>,
+}
+
+pub struct SnowTrack {
+    pub index: u32,
+    pub target_object: str,
+    pub fps: f32,
+    pub show_powder_mesh: bool,
+    pub mist_density: f32,
+    pub mist_cell: f32,
+    pub snow_material: str,
+    pub flake_material: str,
+    pub powder_material: str,
+    pub frames: std.BTreeMap<i32, SnowSample>,
+}
+
+@derive(Copy, Eq)
+pub struct Liquid01Sample {
+    pub number: u32,
+    pub data: Option<(u64, u64)>,
+}
+
+pub struct Liquid01Track {
+    pub index: u32,
+    pub fps: f32,
+    pub body_material: str,
+    pub spray_material: str,
+    pub pool_material: str,
+    pub frames: std.BTreeMap<i32, Liquid01Sample>,
+}
+
+pub struct ActorTrack {
+    pub entity: str,
+    pub frames: std.BTreeMap<i32, Option<(u64, u64)>>,
+}
+
+pub struct SimIndex {
+    pub blend: u64,
+    pub fluid_tracks: Vec<FluidTrack>,
+    pub snow_chunks: Vec<SnowChunk>,
+    pub snow_tracks: Vec<SnowTrack>,
+    pub liquid01_tracks: Vec<Liquid01Track>,
+    pub actor_tracks: Vec<ActorTrack>,
+}
+
+@derive(Copy)
+priv struct SimReader {
+    pub pos: u64,
+}
+
+priv fn sim_reader_new() -> SimReader {
+    SimReader { pos: 0u64 }
+}
+
+priv fn sim_reader_take(mut r: SimReader, bytes: [u8], n: u64) -> Result<u64, str> {
+    let pos = r.pos
+    if pos > std.u64.MAX - n {
+        return .Err("BASIM001 offset overflow")
+    }
+    let end = pos + n
+    if end > bytes.len() {
+        return .Err("truncated BASIM001 index")
+    }
+    r.pos = end
+    .Ok(pos)
+}
+
+priv fn sim_reader_u8(mut r: SimReader, bytes: [u8]) -> Result<u8, str> {
+    let at = sim_reader_take(mut r, bytes, 1u64)?
+    .Ok(bytes[at])
+}
+
+priv fn sim_reader_u32(mut r: SimReader, bytes: [u8]) -> Result<u32, str> {
+    let at = sim_reader_take(mut r, bytes, 4u64)?
+    .Ok(std.bytes.load_u32_le(bytes, at))
+}
+
+priv fn sim_reader_i32(mut r: SimReader, bytes: [u8]) -> Result<i32, str> {
+    let at = sim_reader_take(mut r, bytes, 4u64)?
+    .Ok(std.bytes.load_i32_le(bytes, at))
+}
+
+priv fn sim_reader_u64(mut r: SimReader, bytes: [u8]) -> Result<u64, str> {
+    let at = sim_reader_take(mut r, bytes, 8u64)?
+    .Ok(std.bytes.load_u64_le(bytes, at))
+}
+
+priv fn sim_reader_f32(mut r: SimReader, bytes: [u8]) -> Result<f32, str> {
+    let at = sim_reader_take(mut r, bytes, 4u64)?
+    .Ok(std.f32.from_bits(std.bytes.load_u32_le(bytes, at)))
+}
+
+priv fn sim_reader_count(mut r: SimReader, bytes: [u8], min_elem_bytes: u64, label: str) -> Result<u64, str> {
+    let n = sim_reader_u32(mut r, bytes)?.to_u64()
+    let remaining = if r.pos >= bytes.len() { 0u64 } else { bytes.len() - r.pos }
+    let need = if min_elem_bytes != 0u64 && n > std.u64.MAX / min_elem_bytes {
+        return .Err("BASIM001 ${label} overflow")
+    } else {
+        n * min_elem_bytes
+    }
+    if need > remaining {
+        return .Err("truncated BASIM001 ${label} table")
+    }
+    .Ok(n)
+}
+
+priv fn sim_reader_str(mut r: SimReader, bytes: [u8], label: str) -> Result<str, str> {
+    let len = sim_reader_count(mut r, bytes, 1u64, label)?
+    let at = sim_reader_take(mut r, bytes, len)?
+    let raw = bytes[at..at + len]
+    let parsed: Result<str, std.Malformed> = try std.text.from_utf8_slice(raw)
+    match parsed {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err("invalid UTF-8 in BASIM001 string"),
+    }
+}
+
+priv fn sim_reader_span(mut r: SimReader, bytes: [u8]) -> Result<(u64, u64), str> {
+    let start = sim_reader_u64(mut r, bytes)?
+    let end = sim_reader_u64(mut r, bytes)?
+    if start >= end {
+        return .Err("BASIM001 empty or inverted span")
+    }
+    .Ok((start, end))
+}
+
+priv fn sim_reader_opt_span(mut r: SimReader, bytes: [u8]) -> Result<Option<(u64, u64)>, str> {
+    let tag = sim_reader_u8(mut r, bytes)?
+    if tag == 0u8 {
+        return .Ok(.None)
+    }
+    if tag == 1u8 {
+        let span = sim_reader_span(mut r, bytes)?
+        return .Ok(.Some(span))
+    }
+    .Err("invalid BASIM001 optional span tag ${tag}")
+}
+
+priv fn sim_reader_arr32(mut r: SimReader, bytes: [u8]) -> Result<[u8; 32], str> {
+    let at = sim_reader_take(mut r, bytes, 32u64)?
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = bytes[at + i]
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn sim_hash32_cmp(a: [u8; 32], b: [u8; 32]) -> Ordering {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] < b[i] {
+            return .Less
+        }
+        if a[i] > b[i] {
+            return .Greater
+        }
+        i += 1u64
+    }
+    .Equal
+}
+
+priv fn sim_put_len(mut out: Vec<u8>, len: u64, label: str) -> Result<(), str> {
+    if len > 4294967295u64 {
+        return .Err("BASIM001 ${label} overflow")
+    }
+    out.push_u32_le(len.to_u32())
+    .Ok(())
+}
+
+priv fn sim_put_str(mut out: Vec<u8>, s: str) -> Result<(), str> {
+    sim_put_len(mut out, s.len(), "string length")?
+    out.push_str(s)
+    .Ok(())
+}
+
+priv fn sim_put_span(mut out: Vec<u8>, span: (u64, u64)) -> Result<(), str> {
+    if span.0 >= span.1 {
+        return .Err("BASIM001 empty or inverted span")
+    }
+    out.push_u64_le(span.0)
+    out.push_u64_le(span.1)
+    .Ok(())
+}
+
+priv fn sim_put_opt_span(mut out: Vec<u8>, span: Option<(u64, u64)>) -> Result<(), str> {
+    match span {
+        .Some(sp) => {
+            out.push_byte(1u8)
+            sim_put_span(mut out, sp)?
+        },
+        .None => {
+            out.push_byte(0u8)
+        },
+    }
+    .Ok(())
+}
+
+priv fn sim_validate_span(span: (u64, u64), blend: u64, payload_end: u64, exact_partition: bool, mut spans: std.BTreeMap<u64, u64>) -> Result<(), str> {
+    if !(span.0 >= blend && span.0 < span.1 && span.1 <= payload_end) {
+        return .Err("invalid BASIM001 extent")
+    }
+    if exact_partition {
+        match spans.replace(span.0, span.1) {
+            .Some(old) => {
+                if old != span.1 {
+                    return .Err("aliased BASIM001 extent")
+                }
+            },
+            .None => {},
+        }
+    }
+    .Ok(())
+}
+
+pub fn SimIndex.is_empty(s: SimIndex) -> bool {
+    s.fluid_tracks.len() == 0u64 && s.snow_tracks.len() == 0u64 && s.liquid01_tracks.len() == 0u64 && s.actor_tracks.len() == 0u64
+}
+
+pub fn SimIndex.encode(s: SimIndex) -> Result<Vec<u8>, str> {
+    let out = Vec.new<u8>()
+    let version = if s.actor_tracks.len() == 0u64 { VERSION } else { VERSION_WITH_ACTORS }
+    out.push_u32_le(version)
+    out.push_u64_le(s.blend)
+
+    sim_put_len(mut out, s.fluid_tracks.len(), "fluid track count")?
+    for track in s.fluid_tracks {
+        sim_put_str(mut out, track.name)?
+        out.push_byte(FluidLayer.to_u8(track.layer))
+        sim_put_opt_span(mut out, track.index)?
+        sim_put_len(mut out, track.frames.len(), "fluid frame count")?
+        for pair in track.frames.entries_cloned() {
+            out.push_u32_le(pair.0.to_u32())
+            out.push_u32_le(pair.1.number)
+            sim_put_opt_span(mut out, pair.1.data)?
+            sim_put_opt_span(mut out, pair.1.scalars)?
+        }
+    }
+
+    sim_put_len(mut out, s.snow_chunks.len(), "snow chunk count")?
+    let prev_hash: Option<[u8; 32]> = .None
+    for chunk in s.snow_chunks {
+        if prev_hash is .Some(p) {
+            if sim_hash32_cmp(p, chunk.hash) != .Less {
+                return .Err("BASIM001 snow chunks must be strictly sorted by hash")
+            }
+        }
+        prev_hash = .Some(chunk.hash)
+        out.push_bytes(chunk.hash[0u64..32u64])
+        sim_put_span(mut out, chunk.span)?
+    }
+
+    sim_put_len(mut out, s.snow_tracks.len(), "snow track count")?
+    for track in s.snow_tracks {
+        if !std.f32.is_finite(track.fps) || track.fps < 0.0f32 {
+            return .Err("BASIM001 invalid snow fps")
+        }
+        if !std.f32.is_finite(track.mist_density) || track.mist_density < 0.0f32 || !std.f32.is_finite(track.mist_cell) || track.mist_cell < 0.0f32 {
+            return .Err("BASIM001 invalid snow mist parameters")
+        }
+        out.push_u32_le(track.index)
+        sim_put_str(mut out, track.target_object)?
+        out.push_u32_le(std.f32.to_bits(track.fps))
+        let flags = if track.show_powder_mesh { SNOW_FLAG_SHOW_POWDER_MESH } else { 0u32 }
+        out.push_u32_le(flags)
+        out.push_u32_le(std.f32.to_bits(track.mist_density))
+        out.push_u32_le(std.f32.to_bits(track.mist_cell))
+        sim_put_str(mut out, track.snow_material)?
+        sim_put_str(mut out, track.flake_material)?
+        sim_put_str(mut out, track.powder_material)?
+        sim_put_len(mut out, track.frames.len(), "snow frame count")?
+        for pair in track.frames.entries_cloned() {
+            out.push_u32_le(pair.0.to_u32())
+            out.push_u32_le(pair.1.number)
+            sim_put_opt_span(mut out, pair.1.data)?
+            sim_put_len(mut out, pair.1.chunk_refs.len(), "snow chunk ref count")?
+            let prev_ref: Option<u32> = .None
+            for idx in pair.1.chunk_refs {
+                if prev_ref is .Some(p) {
+                    if p >= idx {
+                        return .Err("BASIM001 snow chunk refs must be strictly sorted")
+                    }
+                }
+                if idx.to_u64() >= s.snow_chunks.len() {
+                    return .Err("BASIM001 snow chunk ref out of bounds")
+                }
+                prev_ref = .Some(idx)
+                out.push_u32_le(idx)
+            }
+        }
+    }
+
+    sim_put_len(mut out, s.liquid01_tracks.len(), "liquid01 track count")?
+    for track in s.liquid01_tracks {
+        if !std.f32.is_finite(track.fps) || track.fps < 0.0f32 {
+            return .Err("BASIM001 invalid liquid01 fps")
+        }
+        out.push_u32_le(track.index)
+        out.push_u32_le(std.f32.to_bits(track.fps))
+        sim_put_str(mut out, track.body_material)?
+        sim_put_str(mut out, track.spray_material)?
+        sim_put_str(mut out, track.pool_material)?
+        sim_put_len(mut out, track.frames.len(), "liquid01 frame count")?
+        for pair in track.frames.entries_cloned() {
+            out.push_u32_le(pair.0.to_u32())
+            out.push_u32_le(pair.1.number)
+            sim_put_opt_span(mut out, pair.1.data)?
+        }
+    }
+
+    if s.actor_tracks.len() > 0u64 {
+        sim_put_len(mut out, s.actor_tracks.len(), "actor track count")?
+        for track in s.actor_tracks {
+            sim_put_str(mut out, track.entity)?
+            sim_put_len(mut out, track.frames.len(), "actor frame count")?
+            for pair in track.frames.entries_cloned() {
+                out.push_u32_le(pair.0.to_u32())
+                sim_put_opt_span(mut out, pair.1)?
+            }
+        }
+    }
+
+    .Ok(out)
+}
+
+pub fn SimIndex.encode_trailer(s: SimIndex) -> Result<Vec<u8>, str> {
+    let out = SimIndex.encode(s)?
+    if out.len() > 4294967295u64 {
+        return .Err("BASIM001 index exceeds u32")
+    }
+    out.push_u32_le(out.len().to_u32())
+    out.push_bytes(MAGIC[0u64..8u64])
+    .Ok(out)
+}
+
+pub fn SimIndex.parse_from_scene(scene: [u8]) -> Result<Option<(SimIndex, u64)>, str> {
+    if scene.len() < 8u64 {
+        return .Ok(.None)
+    }
+    if !std.bytes.ends_with(scene, MAGIC[0u64..8u64]) {
+        return .Ok(.None)
+    }
+    let body_len = scene.len() - 8u64
+    if body_len < 4u64 {
+        return .Err("short BASIM001 footer")
+    }
+    let end = body_len - 4u64
+    let len = std.bytes.load_u32_le(scene, end).to_u64()
+    if len > end {
+        return .Err("invalid BASIM001 index length")
+    }
+    let payload_end = end - len
+    let index = SimIndex.decode(scene[payload_end..end])?
+    if index.blend > payload_end || SimIndex.is_empty(index) {
+        return .Err("invalid BASIM001 blend prefix")
+    }
+    SimIndex.validate_extents(index, payload_end, false)?
+    .Ok(.Some((index, payload_end)))
+}
+
+pub fn SimIndex.decode(bytes: [u8]) -> Result<SimIndex, str> {
+    let r = sim_reader_new()
+    let version = sim_reader_u32(mut r, bytes)?
+    if version != VERSION && version != VERSION_WITH_ACTORS {
+        return .Err("unsupported BASIM001 version ${version}")
+    }
+    let blend = sim_reader_u64(mut r, bytes)?
+
+    let fluid_count = sim_reader_count(mut r, bytes, 10u64, "fluid track")?
+    let fluid_tracks = Vec.with_capacity<FluidTrack>(fluid_count)
+    let ti: u64 = 0u64
+    while ti < fluid_count {
+        let name = sim_reader_str(mut r, bytes, "string")?
+        let layer = FluidLayer.from_u8(sim_reader_u8(mut r, bytes)?)?
+        let index = sim_reader_opt_span(mut r, bytes)?
+        let frame_count = sim_reader_count(mut r, bytes, 10u64, "fluid frame")?
+        let frames = std.BTreeMap.new<i32, FluidSample>()
+        let prev_frame: i32 = 0i32
+        let have_prev = false
+        let fi: u64 = 0u64
+        while fi < frame_count {
+            let frame = sim_reader_i32(mut r, bytes)?
+            if have_prev && prev_frame >= frame {
+                return .Err("BASIM001 fluid frames not strictly ascending")
+            }
+            prev_frame = frame
+            have_prev = true
+            let number = sim_reader_u32(mut r, bytes)?
+            let data = sim_reader_opt_span(mut r, bytes)?
+            let scalars = sim_reader_opt_span(mut r, bytes)?
+            frames.insert(frame, FluidSample { number: number, data: data, scalars: scalars })
+            fi += 1u64
+        }
+        fluid_tracks.push(FluidTrack { name: name, layer: layer, index: index, frames: frames })
+        ti += 1u64
+    }
+
+    let chunk_count = sim_reader_count(mut r, bytes, 48u64, "snow chunk")?
+    let snow_chunks = Vec.with_capacity<SnowChunk>(chunk_count)
+    let prev_hash: Option<[u8; 32]> = .None
+    let ci: u64 = 0u64
+    while ci < chunk_count {
+        let hash = sim_reader_arr32(mut r, bytes)?
+        if prev_hash is .Some(p) {
+            if sim_hash32_cmp(p, hash) != .Less {
+                return .Err("BASIM001 snow chunks not strictly sorted by hash")
+            }
+        }
+        prev_hash = .Some(hash)
+        let span = sim_reader_span(mut r, bytes)?
+        snow_chunks.push(SnowChunk { hash: hash, span: span })
+        ci += 1u64
+    }
+
+    let snow_count = sim_reader_count(mut r, bytes, 40u64, "snow track")?
+    let snow_tracks = Vec.with_capacity<SnowTrack>(snow_count)
+    let si: u64 = 0u64
+    while si < snow_count {
+        let index = sim_reader_u32(mut r, bytes)?
+        let target_object = sim_reader_str(mut r, bytes, "string")?
+        let fps = sim_reader_f32(mut r, bytes)?
+        if !std.f32.is_finite(fps) || fps < 0.0f32 {
+            return .Err("BASIM001 invalid snow fps")
+        }
+        let flags = sim_reader_u32(mut r, bytes)?
+        if (flags & 4294967294u32) != 0u32 {
+            return .Err("unknown BASIM001 snow flags ${flags}")
+        }
+        let mist_density = sim_reader_f32(mut r, bytes)?
+        let mist_cell = sim_reader_f32(mut r, bytes)?
+        if !std.f32.is_finite(mist_density) || mist_density < 0.0f32 || !std.f32.is_finite(mist_cell) || mist_cell < 0.0f32 {
+            return .Err("BASIM001 invalid snow mist parameters")
+        }
+        let snow_material = sim_reader_str(mut r, bytes, "string")?
+        let flake_material = sim_reader_str(mut r, bytes, "string")?
+        let powder_material = sim_reader_str(mut r, bytes, "string")?
+        let frame_count = sim_reader_count(mut r, bytes, 13u64, "snow frame")?
+        let frames = std.BTreeMap.new<i32, SnowSample>()
+        let prev_frame: i32 = 0i32
+        let have_prev = false
+        let fi: u64 = 0u64
+        while fi < frame_count {
+            let frame = sim_reader_i32(mut r, bytes)?
+            if have_prev && prev_frame >= frame {
+                return .Err("BASIM001 snow frames not strictly ascending")
+            }
+            prev_frame = frame
+            have_prev = true
+            let number = sim_reader_u32(mut r, bytes)?
+            let data = sim_reader_opt_span(mut r, bytes)?
+            let ref_count = sim_reader_count(mut r, bytes, 4u64, "snow chunk ref")?
+            let chunk_refs = Vec.with_capacity<u32>(ref_count)
+            let prev_ref: Option<u32> = .None
+            let ri: u64 = 0u64
+            while ri < ref_count {
+                let idx = sim_reader_u32(mut r, bytes)?
+                if prev_ref is .Some(p) {
+                    if p >= idx {
+                        return .Err("BASIM001 snow chunk refs not strictly sorted")
+                    }
+                }
+                if idx.to_u64() >= snow_chunks.len() {
+                    return .Err("BASIM001 snow chunk ref out of bounds")
+                }
+                prev_ref = .Some(idx)
+                chunk_refs.push(idx)
+                ri += 1u64
+            }
+            frames.insert(frame, SnowSample { number: number, data: data, chunk_refs: chunk_refs })
+            fi += 1u64
+        }
+        snow_tracks.push(SnowTrack {
+            index: index,
+            target_object: target_object,
+            fps: fps,
+            show_powder_mesh: (flags & SNOW_FLAG_SHOW_POWDER_MESH) != 0u32,
+            mist_density: mist_density,
+            mist_cell: mist_cell,
+            snow_material: snow_material,
+            flake_material: flake_material,
+            powder_material: powder_material,
+            frames: frames,
+        })
+        si += 1u64
+    }
+
+    let liq_count = sim_reader_count(mut r, bytes, 24u64, "liquid01 track")?
+    let liquid01_tracks = Vec.with_capacity<Liquid01Track>(liq_count)
+    let li: u64 = 0u64
+    while li < liq_count {
+        let index = sim_reader_u32(mut r, bytes)?
+        let fps = sim_reader_f32(mut r, bytes)?
+        if !std.f32.is_finite(fps) || fps < 0.0f32 {
+            return .Err("BASIM001 invalid liquid01 fps")
+        }
+        let body_material = sim_reader_str(mut r, bytes, "string")?
+        let spray_material = sim_reader_str(mut r, bytes, "string")?
+        let pool_material = sim_reader_str(mut r, bytes, "string")?
+        let frame_count = sim_reader_count(mut r, bytes, 9u64, "liquid01 frame")?
+        let frames = std.BTreeMap.new<i32, Liquid01Sample>()
+        let prev_frame: i32 = 0i32
+        let have_prev = false
+        let fi: u64 = 0u64
+        while fi < frame_count {
+            let frame = sim_reader_i32(mut r, bytes)?
+            if have_prev && prev_frame >= frame {
+                return .Err("BASIM001 liquid01 frames not strictly ascending")
+            }
+            prev_frame = frame
+            have_prev = true
+            let number = sim_reader_u32(mut r, bytes)?
+            let data = sim_reader_opt_span(mut r, bytes)?
+            frames.insert(frame, Liquid01Sample { number: number, data: data })
+            fi += 1u64
+        }
+        liquid01_tracks.push(Liquid01Track {
+            index: index,
+            fps: fps,
+            body_material: body_material,
+            spray_material: spray_material,
+            pool_material: pool_material,
+            frames: frames,
+        })
+        li += 1u64
+    }
+
+    let actor_tracks: Vec<ActorTrack> = if version == VERSION_WITH_ACTORS {
+        let actor_count = sim_reader_count(mut r, bytes, 8u64, "actor track")?
+        let tracks = Vec.with_capacity<ActorTrack>(actor_count)
+        let ai: u64 = 0u64
+        while ai < actor_count {
+            let entity = sim_reader_str(mut r, bytes, "string")?
+            let frame_count = sim_reader_count(mut r, bytes, 5u64, "actor frame")?
+            let frames = std.BTreeMap.new<i32, Option<(u64, u64)>>()
+            let prev_frame: i32 = 0i32
+            let have_prev = false
+            let fi: u64 = 0u64
+            while fi < frame_count {
+                let frame = sim_reader_i32(mut r, bytes)?
+                if have_prev && prev_frame >= frame {
+                    return .Err("BASIM001 actor frames not strictly ascending")
+                }
+                prev_frame = frame
+                have_prev = true
+                let span = sim_reader_opt_span(mut r, bytes)?
+                frames.insert(frame, span)
+                fi += 1u64
+            }
+            tracks.push(ActorTrack { entity: entity, frames: frames })
+            ai += 1u64
+        }
+        tracks
+    } else {
+        Vec.new<ActorTrack>()
+    }
+
+    if r.pos != bytes.len() {
+        return .Err("trailing bytes in BASIM001 index")
+    }
+    .Ok(SimIndex {
+        blend: blend,
+        fluid_tracks: fluid_tracks,
+        snow_chunks: snow_chunks,
+        snow_tracks: snow_tracks,
+        liquid01_tracks: liquid01_tracks,
+        actor_tracks: actor_tracks,
+    })
+}
+
+pub fn SimIndex.validate_extents(s: SimIndex, payload_end: u64, exact_partition: bool) -> Result<(), str> {
+    let spans = std.BTreeMap.new<u64, u64>()
+    for track in s.fluid_tracks {
+        if track.index is .Some(sp) {
+            sim_validate_span(sp, s.blend, payload_end, exact_partition, mut spans)?
+        }
+        for pair in track.frames.entries_cloned() {
+            if pair.1.data is .Some(sp) {
+                sim_validate_span(sp, s.blend, payload_end, exact_partition, mut spans)?
+            }
+            if pair.1.scalars is .Some(sp) {
+                sim_validate_span(sp, s.blend, payload_end, exact_partition, mut spans)?
+            }
+        }
+    }
+    for chunk in s.snow_chunks {
+        sim_validate_span(chunk.span, s.blend, payload_end, exact_partition, mut spans)?
+    }
+    for track in s.snow_tracks {
+        for pair in track.frames.entries_cloned() {
+            if pair.1.data is .Some(sp) {
+                sim_validate_span(sp, s.blend, payload_end, exact_partition, mut spans)?
+            }
+        }
+    }
+    for track in s.liquid01_tracks {
+        for pair in track.frames.entries_cloned() {
+            if pair.1.data is .Some(sp) {
+                sim_validate_span(sp, s.blend, payload_end, exact_partition, mut spans)?
+            }
+        }
+    }
+    for track in s.actor_tracks {
+        for pair in track.frames.entries_cloned() {
+            if pair.1 is .Some(sp) {
+                sim_validate_span(sp, s.blend, payload_end, exact_partition, mut spans)?
+            }
+        }
+    }
+    if exact_partition {
+        let next: u64 = s.blend
+        for pair in spans.entries_cloned() {
+            if pair.0 != next {
+                return .Err("overlap or gap in BASIM001 extents")
+            }
+            next = pair.1
+        }
+        if next != payload_end {
+            return .Err("unindexed BASIM001 payload")
+        }
+    }
+    .Ok(())
+}
+
+pub fn SimIndex.find_snow_chunk(s: SimIndex, hash: [u8; 32]) -> Option<(u64, u64)> {
+    let lo: u64 = 0u64
+    let hi = s.snow_chunks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let chunk = s.snow_chunks[mid]
+        match sim_hash32_cmp(chunk.hash, hash) {
+            .Less => lo = mid + 1u64,
+            .Equal => return .Some(chunk.span),
+            .Greater => hi = mid,
+        }
+    }
+    .None
+}
+
+pub fn SimIndex.to_ba_farm(s: SimIndex) -> ba_farm.ManSimIndex {
+    let fluid_tracks = Vec.with_capacity<ba_farm.ManSimFluidTrack>(s.fluid_tracks.len())
+    for track in s.fluid_tracks {
+        let frames = Vec.with_capacity<(i32, ba_farm.ManSimFluidSample)>(track.frames.len())
+        for pair in track.frames.entries_cloned() {
+            let sample = pair.1
+            frames.push((pair.0, ba_farm.ManSimFluidSample { number: sample.number, data: sample.data, scalars: sample.scalars }))
+        }
+        fluid_tracks.push(ba_farm.ManSimFluidTrack {
+            name: track.name.clone(),
+            layer: FluidLayer.to_u8(track.layer),
+            index: track.index,
+            frames: frames,
+        })
+    }
+
+    let snow_chunks = Vec.with_capacity<ba_farm.ManSimSnowChunk>(s.snow_chunks.len())
+    for chunk in s.snow_chunks {
+        snow_chunks.push(ba_farm.ManSimSnowChunk { hash: chunk.hash, span: chunk.span })
+    }
+
+    let snow_tracks = Vec.with_capacity<ba_farm.ManSimSnowTrack>(s.snow_tracks.len())
+    for track in s.snow_tracks {
+        let frames = Vec.with_capacity<(i32, ba_farm.ManSimSnowSample)>(track.frames.len())
+        for pair in track.frames.entries_cloned() {
+            let sample = pair.1
+            frames.push((pair.0, ba_farm.ManSimSnowSample { number: sample.number, data: sample.data, chunk_refs: sample.chunk_refs.clone() }))
+        }
+        snow_tracks.push(ba_farm.ManSimSnowTrack {
+            index: track.index,
+            target_object: track.target_object.clone(),
+            fps: track.fps,
+            show_powder_mesh: track.show_powder_mesh,
+            mist_density: track.mist_density,
+            mist_cell: track.mist_cell,
+            snow_material: track.snow_material.clone(),
+            flake_material: track.flake_material.clone(),
+            powder_material: track.powder_material.clone(),
+            frames: frames,
+        })
+    }
+
+    let liquid01_tracks = Vec.with_capacity<ba_farm.ManSimLiquid01Track>(s.liquid01_tracks.len())
+    for track in s.liquid01_tracks {
+        let frames = Vec.with_capacity<(i32, ba_farm.ManSimLiquid01Sample)>(track.frames.len())
+        for pair in track.frames.entries_cloned() {
+            let sample = pair.1
+            frames.push((pair.0, ba_farm.ManSimLiquid01Sample { number: sample.number, data: sample.data }))
+        }
+        liquid01_tracks.push(ba_farm.ManSimLiquid01Track {
+            index: track.index,
+            fps: track.fps,
+            body_material: track.body_material.clone(),
+            spray_material: track.spray_material.clone(),
+            pool_material: track.pool_material.clone(),
+            frames: frames,
+        })
+    }
+
+    let actor_tracks = Vec.with_capacity<ba_farm.ManSimActorTrack>(s.actor_tracks.len())
+    for track in s.actor_tracks {
+        actor_tracks.push(ba_farm.ManSimActorTrack {
+            entity: track.entity.clone(),
+            frames: track.frames.entries_cloned(),
+        })
+    }
+
+    ba_farm.ManSimIndex {
+        blend: s.blend,
+        fluid_tracks: fluid_tracks,
+        snow_chunks: snow_chunks,
+        snow_tracks: snow_tracks,
+        liquid01_tracks: liquid01_tracks,
+        actor_tracks: actor_tracks,
+    }
+}
+
+pub fn SimIndex.from_ba_farm(m: ba_farm.ManSimIndex) -> Result<SimIndex, str> {
+    let fluid_tracks = Vec.with_capacity<FluidTrack>(m.fluid_tracks.len())
+    for track in m.fluid_tracks {
+        let frames = std.BTreeMap.new<i32, FluidSample>()
+        for pair in track.frames {
+            frames.insert(pair.0, FluidSample { number: pair.1.number, data: pair.1.data, scalars: pair.1.scalars })
+        }
+        fluid_tracks.push(FluidTrack {
+            name: track.name.clone(),
+            layer: FluidLayer.from_u8(track.layer)?,
+            index: track.index,
+            frames: frames,
+        })
+    }
+
+    let snow_chunks = Vec.with_capacity<SnowChunk>(m.snow_chunks.len())
+    for chunk in m.snow_chunks {
+        snow_chunks.push(SnowChunk { hash: chunk.hash, span: chunk.span })
+    }
+
+    let snow_tracks = Vec.with_capacity<SnowTrack>(m.snow_tracks.len())
+    for track in m.snow_tracks {
+        let frames = std.BTreeMap.new<i32, SnowSample>()
+        for pair in track.frames {
+            let refs = pair.1.chunk_refs.clone()
+            frames.insert(pair.0, SnowSample { number: pair.1.number, data: pair.1.data, chunk_refs: refs })
+        }
+        snow_tracks.push(SnowTrack {
+            index: track.index,
+            target_object: track.target_object.clone(),
+            fps: track.fps,
+            show_powder_mesh: track.show_powder_mesh,
+            mist_density: track.mist_density,
+            mist_cell: track.mist_cell,
+            snow_material: track.snow_material.clone(),
+            flake_material: track.flake_material.clone(),
+            powder_material: track.powder_material.clone(),
+            frames: frames,
+        })
+    }
+
+    let liquid01_tracks = Vec.with_capacity<Liquid01Track>(m.liquid01_tracks.len())
+    for track in m.liquid01_tracks {
+        let frames = std.BTreeMap.new<i32, Liquid01Sample>()
+        for pair in track.frames {
+            frames.insert(pair.0, Liquid01Sample { number: pair.1.number, data: pair.1.data })
+        }
+        liquid01_tracks.push(Liquid01Track {
+            index: track.index,
+            fps: track.fps,
+            body_material: track.body_material.clone(),
+            spray_material: track.spray_material.clone(),
+            pool_material: track.pool_material.clone(),
+            frames: frames,
+        })
+    }
+
+    let actor_tracks = Vec.with_capacity<ActorTrack>(m.actor_tracks.len())
+    for track in m.actor_tracks {
+        let frames = std.BTreeMap.new<i32, Option<(u64, u64)>>()
+        for pair in track.frames {
+            frames.insert(pair.0, pair.1)
+        }
+        actor_tracks.push(ActorTrack {
+            entity: track.entity.clone(),
+            frames: frames,
+        })
+    }
+
+    .Ok(SimIndex {
+        blend: m.blend,
+        fluid_tracks: fluid_tracks,
+        snow_chunks: snow_chunks,
+        snow_tracks: snow_tracks,
+        liquid01_tracks: liquid01_tracks,
+        actor_tracks: actor_tracks,
+    })
+}

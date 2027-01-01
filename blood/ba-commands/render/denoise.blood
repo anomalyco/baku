@@ -1,0 +1,1018 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render.denoise
+
+pub const ENGINE_CYCLES: str = "CYCLES"
+pub const DENOISER_OIDN: str = "OPENIMAGEDENOISE"
+pub const DENOISER_OPTIX: str = "OPTIX"
+pub const DEVICE_GPU: str = "GPU"
+
+@derive(Copy, Eq)
+pub enum ComputeBackend {
+    Optix
+    Cuda
+    Hip
+    Metal
+    Other
+    Unavailable
+}
+
+pub fn ComputeBackend.as_str(b: ComputeBackend) -> str {
+    match b {
+        .Optix => "OPTIX",
+        .Cuda => "CUDA",
+        .Hip => "HIP",
+        .Metal => "METAL",
+        .Other => "OTHER",
+        .Unavailable => "",
+    }
+}
+
+pub fn ComputeBackend.is_supported(b: ComputeBackend) -> bool {
+    match b {
+        .Optix => true,
+        .Cuda => true,
+        .Hip => true,
+        .Metal => true,
+        .Other => false,
+        .Unavailable => false,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum DenoiseChoice {
+    Keep
+    Gpu
+    Cpu
+}
+
+pub fn DenoiseChoice.as_str(c: DenoiseChoice) -> str {
+    match c {
+        .Keep => "keep",
+        .Gpu => "gpu",
+        .Cpu => "cpu",
+    }
+}
+
+pub fn DenoiseChoice.is_override(c: DenoiseChoice) -> bool {
+    match c {
+        .Keep => false,
+        .Gpu => true,
+        .Cpu => true,
+    }
+}
+
+pub struct DenoisePolicy {
+    pub gpu_enabled: bool
+    pub engine_is_cycles: bool
+    pub compute_type: str
+    pub scene_device: str
+    pub devices_enabled: i64
+    pub denoising: bool
+    pub denoiser: str
+    pub explicitly_set: bool
+}
+
+pub fn DenoisePolicy.empty() -> DenoisePolicy {
+    DenoisePolicy {
+        gpu_enabled: false,
+        engine_is_cycles: false,
+        compute_type: "",
+        scene_device: "",
+        devices_enabled: 0i64,
+        denoising: false,
+        denoiser: "",
+        explicitly_set: false,
+    }
+}
+
+pub fn DenoisePolicy.decide(p: DenoisePolicy) -> DenoiseChoice {
+    resolve_parts(
+        p.gpu_enabled,
+        p.engine_is_cycles,
+        p.compute_type,
+        p.scene_device,
+        p.devices_enabled,
+        p.denoising,
+        p.denoiser,
+        p.explicitly_set,
+    )
+}
+
+pub fn DenoisePolicy.from_engine(
+    eng: ba_commands.dom.NativeEngine,
+    engine: Option<str>,
+) -> Option<DenoisePolicy> {
+    if !eng.gpu_on {
+        return .None
+    }
+    let idx = match active_scene_index(eng) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let scenes = eng.doc.scenes.view_of()
+    if idx >= scenes.len {
+        return .None
+    }
+    let scene = scenes[idx]
+    let engine_is_cycles = match engine {
+        .Some(name) => name == ENGINE_CYCLES,
+        .None => scene.render.engine == ENGINE_CYCLES,
+    }
+    if !engine_is_cycles {
+        return .None
+    }
+    let backend = compute_backend(eng, idx)
+    let explicit = false
+    if scene.render.cycles_extra.contains("denoising_use_gpu") {
+        explicit = true
+    }
+    if scene.props.contains("cycles.denoising_use_gpu") {
+        explicit = true
+    }
+    if scene.idprops.contains("cycles.denoising_use_gpu") {
+        explicit = true
+    }
+    if scene.props.contains("denoising_use_gpu") {
+        explicit = true
+    }
+    if scene.idprops.contains("denoising_use_gpu") {
+        explicit = true
+    }
+    .Some(DenoisePolicy {
+        gpu_enabled: true,
+        engine_is_cycles: true,
+        compute_type: backend.as_str().clone(),
+        scene_device: scene.render.cycles_device.clone(),
+        devices_enabled: devices_enabled(eng),
+        denoising: scene.render.cycles_use_denoising,
+        denoiser: scene.render.cycles_denoiser.clone(),
+        explicitly_set: explicit,
+    })
+}
+
+pub fn supported(backend: str, scene_device: str, devices_enabled: i64) -> bool {
+    if scene_device != DEVICE_GPU {
+        return false
+    }
+    if devices_enabled <= 0i64 {
+        return false
+    }
+    match backend {
+        "OPTIX" | "CUDA" | "HIP" | "METAL" => true,
+        _ => false,
+    }
+}
+
+pub fn prefer_gpu(denoising: bool, denoiser: str, explicitly_set: bool) -> bool {
+    denoising && denoiser == DENOISER_OIDN && !explicitly_set
+}
+
+pub fn resolve_parts(
+    gpu_enabled: bool,
+    engine_is_cycles: bool,
+    compute_type: str,
+    scene_device: str,
+    devices_enabled: i64,
+    denoising: bool,
+    denoiser: str,
+    explicitly_set: bool,
+) -> DenoiseChoice {
+    if !gpu_enabled || !engine_is_cycles {
+        return .Keep
+    }
+    if !supported(compute_type, scene_device, devices_enabled) {
+        return .Keep
+    }
+    if !prefer_gpu(denoising, denoiser, explicitly_set) {
+        return .Keep
+    }
+    .Gpu
+}
+
+pub fn resolve(p: DenoisePolicy) -> DenoiseChoice {
+    p.decide()
+}
+
+pub fn resolve_for_engine(
+    eng: ba_commands.dom.NativeEngine,
+    engine: Option<str>,
+) -> DenoiseChoice {
+    match DenoisePolicy.from_engine(eng, engine) {
+        .Some(p) => resolve(p),
+        .None => .Keep,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct DenoiseApply {
+    pub choice: DenoiseChoice
+    pub prev_override: Option<Option<bool>>
+    pub changed: bool
+}
+
+pub fn DenoiseApply.restore(
+    a: DenoiseApply,
+    mut eng: ba_commands.dom.NativeEngine,
+) -> Result<(), ba_protocol.CommandError> {
+    restore(mut eng, a)
+}
+
+pub fn apply_to_scene(
+    mut eng: ba_commands.dom.NativeEngine,
+    engine: Option<str>,
+) -> Result<DenoiseApply, ba_protocol.CommandError> {
+    let choice = resolve_for_engine(eng, engine)
+    match choice {
+        .Gpu => {
+            let prev = eng.denoise_use_gpu_override
+            eng.denoise_use_gpu_override = .Some(true)
+            .Ok(DenoiseApply {
+                choice: .Gpu,
+                prev_override: .Some(prev),
+                changed: true,
+            })
+        }
+        .Cpu => {
+            let prev = eng.denoise_use_gpu_override
+            eng.denoise_use_gpu_override = .Some(false)
+            .Ok(DenoiseApply {
+                choice: .Cpu,
+                prev_override: .Some(prev),
+                changed: true,
+            })
+        }
+        .Keep => .Ok(DenoiseApply {
+            choice: .Keep,
+            prev_override: .None,
+            changed: false,
+        }),
+    }
+}
+
+pub fn restore(
+    mut eng: ba_commands.dom.NativeEngine,
+    apply: DenoiseApply,
+) -> Result<(), ba_protocol.CommandError> {
+    if apply.changed {
+        match apply.prev_override {
+            .Some(prev) => { eng.denoise_use_gpu_override = prev }
+            .None => { eng.denoise_use_gpu_override = .None }
+        }
+    }
+    .Ok(())
+}
+
+@derive(Copy, Eq)
+pub struct DenoiseGuard {
+    pub prev_override: Option<Option<bool>>
+    pub active: bool
+}
+
+pub fn DenoiseGuard.install(
+    mut eng: ba_commands.dom.NativeEngine,
+    engine: Option<str>,
+) -> DenoiseGuard {
+    match apply_to_scene(mut eng, engine) {
+        .Ok(a) => {
+            if a.changed {
+                DenoiseGuard {
+                    prev_override: a.prev_override,
+                    active: true,
+                }
+            } else {
+                DenoiseGuard {
+                    prev_override: .None,
+                    active: false,
+                }
+            }
+        }
+        .Err(_) => DenoiseGuard {
+            prev_override: .None,
+            active: false,
+        },
+    }
+}
+
+pub fn DenoiseGuard.restore(
+    mut g: DenoiseGuard,
+    mut eng: ba_commands.dom.NativeEngine,
+) -> Result<(), ba_protocol.CommandError> {
+    restore_guard_into(mut eng, g)?
+    g.active = false
+    .Ok(())
+}
+
+priv fn restore_guard_into(
+    mut eng: ba_commands.dom.NativeEngine,
+    g: DenoiseGuard,
+) -> Result<(), ba_protocol.CommandError> {
+    if g.active {
+        match g.prev_override {
+            .Some(prev) => { eng.denoise_use_gpu_override = prev }
+            .None => { eng.denoise_use_gpu_override = .None }
+        }
+    }
+    .Ok(())
+}
+
+@derive(Copy, Eq)
+pub struct CpuRetryGuard {
+    pub prev: Option<bool>
+    pub active: bool
+}
+
+pub fn cpu_retry_checkpoint(
+    mut eng: ba_commands.dom.NativeEngine,
+) -> Result<CpuRetryGuard, ba_protocol.CommandError> {
+    let prev = eng.denoise_use_gpu_override
+    eng.denoise_use_gpu_override = .Some(false)
+    .Ok(CpuRetryGuard { prev: prev, active: true })
+}
+
+pub fn CpuRetryGuard.restore(
+    g: CpuRetryGuard,
+    mut eng: ba_commands.dom.NativeEngine,
+) {
+    if g.active {
+        eng.denoise_use_gpu_override = g.prev
+    }
+}
+
+pub fn gpu_release(
+    mut eng: ba_commands.dom.NativeEngine,
+) -> Result<(), ba_protocol.CommandError> {
+    eng.external_surfaces = Vec.new<ba_commands.dom.ExternalSurface>()
+    eng.cached_snap = .None
+    .Ok(())
+}
+
+pub fn map_gpu_error(e: ba_protocol.CommandError) -> ba_protocol.CommandError {
+    e.clone()
+}
+
+pub fn cancelled_render() -> ba_protocol.CommandError {
+    ba_commands.jv.err_cancelled("Render cancelled")
+}
+
+pub fn active_scene_index(eng: ba_commands.dom.NativeEngine) -> Option<u64> {
+    let scenes = eng.doc.scenes.view_of()
+    let n = scenes.len
+    if n == 0u64 {
+        return .None
+    }
+    let target = eng.doc.active_scene_name
+    let i: u64 = 0u64
+    while i < n {
+        if scenes[i].name == target {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .Some(0u64)
+}
+
+pub fn devices_enabled(eng: ba_commands.dom.NativeEngine) -> i64 {
+    let avail = eng.cycles_devices_available.view_of()
+    let n = avail.len
+    if n > 0u64 {
+        return n.to_i64()
+    }
+    if eng.cycles_device_active != "" {
+        return 1i64
+    }
+    0i64
+}
+
+pub fn backend_from_str(s: str) -> Option<ComputeBackend> {
+    if s == "" {
+        return .None
+    }
+    if ba_commands.jv.eq_ci(s, "OPTIX") {
+        return .Some(.Optix)
+    }
+    if ba_commands.jv.eq_ci(s, "CUDA") {
+        return .Some(.Cuda)
+    }
+    if ba_commands.jv.eq_ci(s, "HIP") {
+        return .Some(.Hip)
+    }
+    if ba_commands.jv.eq_ci(s, "METAL") {
+        return .Some(.Metal)
+    }
+    if contains_ascii_ci(s, "optix") {
+        return .Some(.Optix)
+    }
+    if contains_ascii_ci(s, "cuda") {
+        return .Some(.Cuda)
+    }
+    if contains_ascii_ci(s, "metal") {
+        return .Some(.Metal)
+    }
+    if contains_ascii_ci(s, "radeon") || contains_ascii_ci(s, "rocm") || contains_ascii_ci(s, "hip") {
+        return .Some(.Hip)
+    }
+    .Some(.Other)
+}
+
+pub fn compute_backend(
+    eng: ba_commands.dom.NativeEngine,
+    scene_idx: u64,
+) -> ComputeBackend {
+    match backend_from_str(eng.cycles_device_active) {
+        .Some(b) => return b,
+        .None => {}
+    }
+    let scenes = eng.doc.scenes.view_of()
+    if scene_idx < scenes.len {
+        let scene = scenes[scene_idx]
+        match backend_from_str(scene.render.cycles_device) {
+            .Some(b) => {
+                match b {
+                    .Other | .Unavailable => {}
+                    _ => return b,
+                }
+            }
+            .None => {}
+        }
+    }
+    let avail = eng.cycles_devices_available.view_of()
+    let n = avail.len
+    let i: u64 = 0u64
+    while i < n {
+        match backend_from_str(avail[i]) {
+            .Some(b) => return b,
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    .Unavailable
+}
+
+pub fn local_metal(
+    eng: ba_commands.dom.NativeEngine,
+    engine: Option<str>,
+) -> bool {
+    let idx = match active_scene_index(eng) {
+        .Some(i) => i,
+        .None => 0u64,
+    }
+    let has_scene = match active_scene_index(eng) {
+        .Some(_) => true,
+        .None => false,
+    }
+    let backend = compute_backend(eng, idx)
+    if backend != .Metal {
+        return false
+    }
+    match engine {
+        .Some(name) => name == ENGINE_CYCLES,
+        .None => {
+            if has_scene {
+                let scenes = eng.doc.scenes.view_of()
+                if idx < scenes.len {
+                    return scenes[idx].render.engine == ENGINE_CYCLES
+                }
+            }
+            false
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub struct TileCapGuard {
+    pub applied: bool
+    pub prev_tile_size: i32
+    pub metal: bool
+}
+
+pub fn TileCapGuard.apply(
+    eng: ba_commands.dom.NativeEngine,
+    engine: Option<str>,
+) -> TileCapGuard {
+    TileCapGuard {
+        applied: false,
+        prev_tile_size: 0i32,
+        metal: local_metal(eng, engine),
+    }
+}
+
+pub fn TileCapGuard.restore(
+    g: TileCapGuard,
+    eng: ba_commands.dom.NativeEngine,
+) -> Result<(), ba_protocol.CommandError> {
+    if g.applied && g.metal && !eng.gpu_on {
+        return .Err(ba_commands.jv.err_state("Metal tile cap guard out of sync"))
+    }
+    .Ok(())
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn contains_ascii_ci(haystack: str, needle: str) -> bool {
+    let hn = haystack.len
+    let nn = needle.len
+    if nn == 0u64 {
+        return true
+    }
+    if nn > hn {
+        return false
+    }
+    let limit = hn - nn
+    let i: u64 = 0u64
+    while i <= limit {
+        let j: u64 = 0u64
+        let ok = true
+        while j < nn {
+            if ascii_lower(haystack.byte(i + j)) != ascii_lower(needle.byte(j)) {
+                ok = false
+                break
+            }
+            j = j + 1u64
+        }
+        if ok {
+            return true
+        }
+        if i == limit {
+            return false
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn contains_ascii_ci_bytes(haystack: [u8], needle: str) -> bool {
+    let hn = haystack.len
+    let nn = needle.len
+    if nn == 0u64 {
+        return true
+    }
+    if nn > hn {
+        return false
+    }
+    let limit = hn - nn
+    let i: u64 = 0u64
+    while i <= limit {
+        let j: u64 = 0u64
+        let ok = true
+        while j < nn {
+            if ascii_lower(haystack[i + j]) != ascii_lower(needle.byte(j)) {
+                ok = false
+                break
+            }
+            j = j + 1u64
+        }
+        if ok {
+            return true
+        }
+        if i == limit {
+            return false
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn is_out_of_memory_text(s: str) -> bool {
+    if contains_ascii_ci(s, "out of memory") {
+        return true
+    }
+    if contains_ascii_ci(s, "outofmemory") {
+        return true
+    }
+    if contains_ascii_ci(s, "bad_alloc") {
+        return true
+    }
+    if contains_ascii_ci(s, "memoryerror") {
+        return true
+    }
+    if contains_ascii_ci(s, "cannot allocate") {
+        return true
+    }
+    if contains_ascii_ci(s, "failed to allocate") {
+        return true
+    }
+    false
+}
+
+pub fn is_out_of_memory_bytes(data: [u8]) -> bool {
+    if contains_ascii_ci_bytes(data, "out of memory") {
+        return true
+    }
+    if contains_ascii_ci_bytes(data, "outofmemory") {
+        return true
+    }
+    if contains_ascii_ci_bytes(data, "bad_alloc") {
+        return true
+    }
+    if contains_ascii_ci_bytes(data, "memoryerror") {
+        return true
+    }
+    if contains_ascii_ci_bytes(data, "cannot allocate") {
+        return true
+    }
+    if contains_ascii_ci_bytes(data, "failed to allocate") {
+        return true
+    }
+    false
+}
+
+pub struct RenderLog {
+    pub bytes: Vec<u8>
+    pub copied: bool
+}
+
+pub fn RenderLog.new() -> RenderLog {
+    RenderLog { bytes: Vec.new<u8>(), copied: false }
+}
+
+pub fn RenderLog.from_text(s: str) -> RenderLog {
+    let l = RenderLog.new()
+    l.push_str(s)
+    l
+}
+
+pub fn RenderLog.push_str(mut l: RenderLog, s: str) {
+    let n = s.len
+    let i: u64 = 0u64
+    while i < n {
+        l.bytes.push(s.byte(i))
+        i = i + 1u64
+    }
+}
+
+pub fn RenderLog.push_error(mut l: RenderLog, e: ba_protocol.CommandError) {
+    l.push_str(e.message)
+}
+
+pub fn RenderLog.is_out_of_memory(l: RenderLog) -> bool {
+    let v = l.bytes.view_of()
+    is_out_of_memory_bytes(v)
+}
+
+pub fn RenderLog.copy_to_console(mut l: RenderLog) {
+    l.copied = true
+}
+
+pub fn RenderLog.mentions_metal_error(l: RenderLog) -> bool {
+    let v = l.bytes.view_of()
+    let metal = contains_ascii_ci_bytes(v, "metal") || contains_ascii_ci_bytes(v, "gpu")
+    if !metal {
+        return false
+    }
+    contains_ascii_ci_bytes(v, "error") ||
+        contains_ascii_ci_bytes(v, "failed") ||
+        contains_ascii_ci_bytes(v, "timeout") ||
+        contains_ascii_ci_bytes(v, "abort") ||
+        contains_ascii_ci_bytes(v, "invalid")
+}
+
+pub fn annotate_error_from_log(
+    move e: ba_protocol.CommandError,
+    log: RenderLog,
+) -> ba_protocol.CommandError {
+    let needs = RenderLog.mentions_metal_error(log) && e.code == ba_protocol.ErrorCode.BlenderError
+    let out = e
+    if needs {
+        out = out.with_hint("Metal GPU reported an error in the render log")
+    }
+    out
+}
+
+pub fn retry_decision(
+    is_err: bool,
+    code: ba_protocol.ErrorCode,
+    message: str,
+    has_details: bool,
+    log: RenderLog,
+    cancelled: bool,
+) -> bool {
+    if cancelled {
+        return false
+    }
+    if is_err {
+        if code != ba_protocol.ErrorCode.BlenderError || has_details {
+            return false
+        }
+        if is_out_of_memory_text(message) {
+            return true
+        }
+    }
+    RenderLog.is_out_of_memory(log)
+}
+
+pub struct RenderSession {
+    pub fallbacks: u64
+    pub emitted: i32
+    pub replay_prefix: i32
+    pub log: RenderLog
+}
+
+pub fn RenderSession.new() -> RenderSession {
+    RenderSession {
+        fallbacks: 0u64,
+        emitted: 0i32,
+        replay_prefix: 0i32,
+        log: RenderLog.new(),
+    }
+}
+
+pub fn RenderSession.fallbacks(s: RenderSession) -> u64 {
+    s.fallbacks
+}
+
+pub fn RenderSession.replayed(mut s: RenderSession, done: i32) -> bool {
+    if done > s.emitted {
+        s.emitted = done
+    }
+    done <= s.replay_prefix
+}
+
+pub fn RenderSession.note_emitted(mut s: RenderSession, done: i32) {
+    if done > s.emitted {
+        s.emitted = done
+    }
+}
+
+pub fn fallbacks(s: RenderSession) -> u64 {
+    s.fallbacks
+}
+
+pub fn replayed(mut s: RenderSession, done: i32) -> bool {
+    s.replayed(done)
+}
+
+@derive(Copy, Eq)
+pub struct ReplayGuard {
+    pub prev: i32
+    pub active: bool
+}
+
+pub fn ReplayGuard.begin(mut s: RenderSession, done: i32) -> ReplayGuard {
+    let prev = s.replay_prefix
+    s.replay_prefix = done
+    ReplayGuard { prev: prev, active: true }
+}
+
+pub fn ReplayGuard.end(mut g: ReplayGuard, mut s: RenderSession) {
+    if g.active {
+        s.replay_prefix = g.prev
+        g.active = false
+    }
+}
+
+pub enum DrawOutcome {
+    Ok { log: RenderLog }
+    Err { error: ba_protocol.CommandError, log: RenderLog }
+}
+
+pub fn DrawOutcome.from_ok(log: RenderLog) -> DrawOutcome {
+    .Ok { log: log.clone() }
+}
+
+pub fn DrawOutcome.from_err(error: ba_protocol.CommandError, log: RenderLog) -> DrawOutcome {
+    .Err { error: error.clone(), log: log.clone() }
+}
+
+pub enum RenderTransition {
+    Done { outcome: DrawOutcome }
+    RetryCpu
+    Failed { error: ba_protocol.CommandError }
+}
+
+pub struct RenderController {
+    pub guard: DenoiseGuard
+    pub session: RenderSession
+    pub metal: bool
+    pub tile_cap: TileCapGuard
+    pub cpu_guard: CpuRetryGuard
+    pub first_log: RenderLog
+    pub replay_prev: i32
+    pub cpu_active: bool
+    pub replay_active: bool
+}
+
+pub fn RenderController.begin(
+    mut eng: ba_commands.dom.NativeEngine,
+    engine: Option<str>,
+) -> RenderController {
+    let tile = TileCapGuard.apply(eng, engine)
+    let metal = local_metal(eng, engine)
+    let guard = DenoiseGuard.install(mut eng, engine)
+    let active = guard.active
+    let session = RenderSession.new()
+    if active {
+        session.emitted = 0i32
+    }
+    RenderController {
+        guard: guard,
+        session: session,
+        metal: metal,
+        tile_cap: tile,
+        cpu_guard: CpuRetryGuard { prev: .None, active: false },
+        first_log: RenderLog.new(),
+        replay_prev: 0i32,
+        cpu_active: false,
+        replay_active: false,
+    }
+}
+
+pub fn RenderController.note_emitted(mut c: RenderController, done: i32) {
+    if done > c.session.emitted {
+        c.session.emitted = done
+    }
+}
+
+pub fn RenderController.replayed(c: RenderController, done: i32) -> bool {
+    done <= c.session.replay_prefix
+}
+
+pub fn RenderController.finish_done(
+    mut c: RenderController,
+    move outcome: DrawOutcome,
+) -> RenderTransition {
+    match outcome {
+        .Ok { log } => {
+            let l = log
+            l.copy_to_console()
+            c.tile_cap.applied = false
+            let final_outcome = DrawOutcome.Ok { log: l }
+            .Done { outcome: final_outcome }
+        }
+        .Err { error, log } => {
+            let l = log
+            l.copy_to_console()
+            let final_error = annotate_error_from_log(move error, l)
+            c.tile_cap.applied = false
+            let final_outcome = DrawOutcome.Err { error: final_error, log: l }
+            .Done { outcome: final_outcome }
+        }
+    }
+}
+
+pub fn RenderController.finish_without_guard(
+    mut c: RenderController,
+    move outcome: DrawOutcome,
+) -> RenderTransition {
+    match outcome {
+        .Ok { log } => {
+            let l = log
+            if c.metal {
+                l.copy_to_console()
+            }
+            c.tile_cap.applied = false
+            let final_outcome = DrawOutcome.Ok { log: l }
+            .Done { outcome: final_outcome }
+        }
+        .Err { error, log } => {
+            let l = log
+            let final_error = error.clone()
+            if c.metal {
+                l.copy_to_console()
+                final_error = annotate_error_from_log(move error, l)
+            }
+            c.tile_cap.applied = false
+            let final_outcome = DrawOutcome.Err { error: final_error, log: l.clone() }
+            .Done { outcome: final_outcome }
+        }
+    }
+}
+
+pub fn RenderController.begin_cpu_retry(
+    mut c: RenderController,
+    mut eng: ba_commands.dom.NativeEngine,
+) -> RenderTransition {
+    c.session.fallbacks = std.u64.wrapping_add(c.session.fallbacks, 1u64)
+    match gpu_release(mut eng) {
+        .Ok(_) => {}
+        .Err(e) => {
+            c.first_log.copy_to_console()
+            c.tile_cap.applied = false
+            return .Failed { error: map_gpu_error(e) }
+        }
+    }
+    if eng.cancel_flag {
+        c.tile_cap.applied = false
+        return .Failed { error: cancelled_render() }
+    }
+    let done = c.session.emitted
+    let prev_prefix = c.session.replay_prefix
+    c.session.replay_prefix = done
+    c.replay_prev = prev_prefix
+    c.replay_active = true
+    c.first_log.push_str("[baku] GPU denoising unavailable; retrying on CPU\n")
+    match cpu_retry_checkpoint(mut eng) {
+        .Ok(g) => {
+            c.cpu_guard = g
+            c.cpu_active = true
+            .RetryCpu
+        }
+        .Err(e) => {
+            c.first_log.copy_to_console()
+            c.tile_cap.applied = false
+            .Failed { error: e }
+        }
+    }
+}
+
+pub fn RenderController.after_first(
+    mut c: RenderController,
+    mut eng: ba_commands.dom.NativeEngine,
+    move first: DrawOutcome,
+) -> RenderTransition {
+    if !c.guard.active {
+        return RenderController.finish_without_guard(mut c, move first)
+    }
+    let g = c.guard
+    match restore_guard_into(mut eng, g) {
+        .Ok(_) => {
+            c.guard.active = false
+        }
+        .Err(e) => {
+            c.tile_cap.applied = false
+            return .Failed { error: e }
+        }
+    }
+    let cancelled = eng.cancel_flag
+    match first {
+        .Ok { log } => {
+            if retry_decision(
+                false,
+                ba_protocol.ErrorCode.BlenderError,
+                "",
+                false,
+                log,
+                cancelled,
+            ) {
+                c.first_log = log
+                return RenderController.begin_cpu_retry(mut c, mut eng)
+            }
+            let outcome = DrawOutcome.Ok { log: log }
+            RenderController.finish_done(mut c, move outcome)
+        }
+        .Err { error, log } => {
+            let has_details = false
+            if error.details is .Some(_) {
+                has_details = true
+            }
+            let should_retry = retry_decision(
+                true,
+                error.code,
+                error.message,
+                has_details,
+                log,
+                cancelled,
+            )
+            if should_retry {
+                c.first_log = log
+                return RenderController.begin_cpu_retry(mut c, mut eng)
+            }
+            let outcome = DrawOutcome.Err { error: error, log: log }
+            RenderController.finish_done(mut c, move outcome)
+        }
+    }
+}
+
+pub fn RenderController.after_cpu_retry(
+    mut c: RenderController,
+    mut eng: ba_commands.dom.NativeEngine,
+    move second: DrawOutcome,
+) -> RenderTransition {
+    if c.cpu_active {
+        let cg = c.cpu_guard
+        CpuRetryGuard.restore(cg, mut eng)
+        c.cpu_active = false
+    }
+    if c.replay_active {
+        c.session.replay_prefix = c.replay_prev
+        c.replay_active = false
+    }
+    match second {
+        .Ok { log } => {
+            let l = log
+            if RenderLog.is_out_of_memory(l) {
+                c.first_log.copy_to_console()
+                l.copy_to_console()
+                c.tile_cap.applied = false
+                return .Failed {
+                    error: ba_commands.jv.err_blender("Out of memory after CPU denoising retry"),
+                }
+            }
+            l.copy_to_console()
+            c.tile_cap.applied = false
+            .Done { outcome: DrawOutcome.Ok { log: l } }
+        }
+        .Err { error, log } => {
+            let l = log
+            c.first_log.copy_to_console()
+            l.copy_to_console()
+            c.tile_cap.applied = false
+            .Failed { error: error }
+        }
+    }
+}

@@ -1,0 +1,601 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.shots
+
+pub const MAX_FRAME: i32 = 1048574i32
+pub const TILE_CACHE_MAX_BYTES: u64 = 268435456u64
+
+/// One timeline marker of the live scene, in scene.timeline_markers order.
+pub struct Marker {
+    pub index: u64
+    pub name: str
+    pub frame: i32
+    pub camera: Option<str>
+}
+
+pub fn Marker.to_json(m: Marker) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    let iv = ba_commands.jv.u64_v(m.index)
+    ba_commands.jv.set(mut o, "index", move iv)
+    let nv = ba_commands.jv.str_v(m.name)
+    ba_commands.jv.set(mut o, "name", move nv)
+    let fv = ba_commands.jv.i32_v(m.frame)
+    ba_commands.jv.set(mut o, "frame", move fv)
+    let cv = ba_commands.jv.opt_str_v(m.camera)
+    ba_commands.jv.set(mut o, "camera", move cv)
+    o
+}
+
+/// A contiguous run of frames assigned to the same camera by Blender's
+/// marker camera switching.
+pub struct Shot {
+    pub index: u64
+    pub name: str
+    pub marker_frame: i32
+    pub start: i32
+    pub end: i32
+    pub camera: str
+}
+
+pub fn Shot.to_json(s: Shot) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    let nv = ba_commands.jv.str_v(s.name)
+    ba_commands.jv.set(mut o, "name", move nv)
+    let iv = ba_commands.jv.u64_v(s.index)
+    ba_commands.jv.set(mut o, "index", move iv)
+    let mfv = ba_commands.jv.i32_v(s.marker_frame)
+    ba_commands.jv.set(mut o, "marker_frame", move mfv)
+    let fsv = ba_commands.jv.i32_v(s.start)
+    ba_commands.jv.set(mut o, "frame_start", move fsv)
+    let fev = ba_commands.jv.i32_v(s.end)
+    ba_commands.jv.set(mut o, "frame_end", move fev)
+    let fc: i32 = (s.end.to_i64() - s.start.to_i64() + 1i64).to_i32()
+    let fcv = ba_commands.jv.i32_v(fc)
+    ba_commands.jv.set(mut o, "frame_count", move fcv)
+    let cv = ba_commands.jv.str_v(s.camera)
+    ba_commands.jv.set(mut o, "camera", move cv)
+    o
+}
+
+/// A marker that does not contribute an active shot, with why.
+pub struct Skipped {
+    pub marker: Marker
+    pub reason: str
+}
+
+/// RNA path of a datablock collection item by name (quoted and escaped).
+pub fn data_item(collection: str, name: str) -> str {
+    let qv = ba_commands.jv.str_v(name)
+    let q = ba_commands.jv.encode(qv)
+    "data.${collection}[${q}]"
+}
+
+/// One cached tile: top-down RGBA8 plus the key facts that produced it.
+pub struct CachedTile {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+    pub bytes: u64
+    pub label: str
+    pub frame: i32
+    pub camera: str
+    pub key: u64
+}
+
+/// Session-scoped LRU of rendered shot tiles, bounded by `cap_bytes`
+/// (default `TILE_CACHE_MAX_BYTES`).
+pub struct TileCache {
+    items: Vec<(u64, CachedTile)>
+    total_bytes: u64
+    cap_bytes: u64
+}
+
+priv fn tile_cache_evict(mut c: TileCache) {
+    while c.total_bytes > c.cap_bytes {
+        if c.items.len() == 0u64 {
+            break
+        }
+        let osz = c.items[0u64].1.rgba.len()
+        let _: Result<(u64, CachedTile), std.NotFound> = try c.items.remove(0u64)
+        c.total_bytes = std.u64.saturating_sub(c.total_bytes, osz)
+    }
+}
+
+pub fn TileCache.new() -> TileCache {
+    TileCache {
+        items: Vec.new<(u64, CachedTile)>(),
+        total_bytes: 0u64,
+        cap_bytes: TILE_CACHE_MAX_BYTES,
+    }
+}
+
+pub fn TileCache.with_max_bytes(cap: u64) -> TileCache {
+    TileCache {
+        items: Vec.new<(u64, CachedTile)>(),
+        total_bytes: 0u64,
+        cap_bytes: cap,
+    }
+}
+
+pub fn TileCache.max_bytes(c: TileCache) -> u64 {
+    c.cap_bytes
+}
+
+pub fn TileCache.set_max_bytes(mut c: TileCache, cap: u64) {
+    c.cap_bytes = cap
+    tile_cache_evict(mut c)
+}
+
+pub fn TileCache.get(mut c: TileCache, key: u64) -> Option<CachedTile> {
+    let at: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < c.items.len() {
+        if c.items[i].0 == key {
+            at = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    if at is .Some(idx) {
+        let entry: (u64, CachedTile) = match (try c.items.remove(idx)) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        let tile = entry.1.clone()
+        c.items.push(move entry)
+        return .Some(tile)
+    }
+    .None
+}
+
+pub fn TileCache.insert(mut c: TileCache, key: u64, move tile: CachedTile) {
+    let at: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < c.items.len() {
+        if c.items[i].0 == key {
+            at = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    if at is .Some(idx) {
+        let osz = c.items[idx].1.rgba.len()
+        let _: Result<(u64, CachedTile), std.NotFound> = try c.items.remove(idx)
+        c.total_bytes = std.u64.saturating_sub(c.total_bytes, osz)
+    }
+    let sz = tile.rgba.len()
+    c.total_bytes = std.u64.saturating_add(c.total_bytes, sz)
+    let pair: (u64, CachedTile) = (key, tile)
+    c.items.push(move pair)
+    tile_cache_evict(mut c)
+}
+
+pub fn TileCache.clear(mut c: TileCache) {
+    c.items.clear()
+    c.total_bytes = 0u64
+}
+
+pub fn TileCache.len(c: TileCache) -> u64 {
+    c.items.len()
+}
+
+pub fn TileCache.is_empty(c: TileCache) -> bool {
+    c.items.len() == 0u64
+}
+
+pub fn TileCache.bytes(c: TileCache) -> u64 {
+    c.total_bytes
+}
+
+priv fn active_scene_index(e: ba_commands.dom.NativeEngine) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < e.doc.scenes.len() {
+        if e.doc.scenes[i].name == e.doc.active_scene_name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn camera_hidden(e: ba_commands.dom.NativeEngine, cam: str) -> bool {
+    let i: u64 = 0u64
+    while i < e.doc.objects.len() {
+        if e.doc.objects[i].name == cam {
+            return e.doc.objects[i].hide_render
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Every timeline marker of the active scene, in scene.timeline_markers order.
+pub fn markers(e: ba_commands.dom.NativeEngine) -> Vec<Marker> {
+    let out = Vec.new<Marker>()
+    let si_opt = active_scene_index(e)
+    if si_opt is .Some(si) {
+        let n = e.doc.scenes[si].markers.len()
+        let i: u64 = 0u64
+        while i < n {
+            let name = e.doc.scenes[si].markers[i].name.clone()
+            let frame = e.doc.scenes[si].markers[i].frame
+            let cam = e.doc.scenes[si].markers[i].camera.clone()
+            let m = Marker { index: i, name: name, frame: frame, camera: cam }
+            out.push(move m)
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Blender's scene-time factor (frame_map_new / frame_map_old).
+pub fn frame_len(e: ba_commands.dom.NativeEngine) -> f32 {
+    let si_opt = active_scene_index(e)
+    if si_opt is .Some(si) {
+        let nv = e.doc.scenes[si].render.frame_map_new
+        let ov = e.doc.scenes[si].render.frame_map_old
+        if ov > 0i32 {
+            return nv.to_f32() / ov.to_f32()
+        }
+    }
+    1.0f32
+}
+
+/// Resolve shots over `start..=end` following Blender's marker camera switching.
+/// `hidden_for_render` tells whether a camera object is hidden for render (or missing).
+pub fn resolve_shots(
+    all_markers: [Marker],
+    hidden_for_render: str -> bool,
+    start: i32,
+    end: i32,
+    time_scale: f32,
+) -> (Vec<Shot>, Vec<Skipped>) {
+    let skipped = Vec.new<Skipped>()
+    let eligible = Vec.new<u64>()
+
+    let i: u64 = 0u64
+    while i < all_markers.len() {
+        let cam_opt = all_markers[i].camera.clone()
+        match cam_opt {
+            .None => {
+                let sk = Skipped { marker: all_markers[i].clone(), reason: "no camera bound" }
+                skipped.push(move sk)
+            }
+            .Some(cam) => {
+                if hidden_for_render(cam) {
+                    let sk = Skipped { marker: all_markers[i].clone(), reason: "camera hidden for render" }
+                    skipped.push(move sk)
+                } else {
+                    eligible.push(i)
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    // Insertion sort eligible marker indices by (frame, index).
+    let p: u64 = 1u64
+    while p < eligible.len() {
+        let cur = eligible[p]
+        let cf = all_markers[cur].frame
+        let ci = all_markers[cur].index
+        let q: u64 = p
+        while q > 0u64 {
+            let prev = eligible[q - 1u64]
+            let pf = all_markers[prev].frame
+            let pi = all_markers[prev].index
+            if pf < cf {
+                break
+            }
+            if pf == cf && pi <= ci {
+                break
+            }
+            eligible[q] = prev
+            q -= 1u64
+        }
+        eligible[q] = cur
+        p += 1u64
+    }
+
+    // Keep only the first marker per frame in timeline_markers order.
+    let active = Vec.new<u64>()
+    let a: u64 = 0u64
+    while a < eligible.len() {
+        let idx = eligible[a]
+        let dup: bool = false
+        if active.len() > 0u64 {
+            let prev = active[active.len() - 1u64]
+            if all_markers[prev].frame == all_markers[idx].frame {
+                dup = true
+            }
+        }
+        if dup {
+            let sk = Skipped {
+                marker: all_markers[idx].clone(),
+                reason: "an earlier marker in timeline_markers order has the same frame",
+            }
+            skipped.push(move sk)
+        } else {
+            active.push(idx)
+        }
+        a += 1u64
+    }
+
+    let out_shots = Vec.new<Shot>()
+    if active.len() > 0u64 && start <= end {
+        let frame: i32 = start
+        loop {
+            let time: i32 = (frame.to_f32() * time_scale).to_i32()
+            let lo: u64 = 0u64
+            let hi: u64 = active.len()
+            while lo < hi {
+                let mid: u64 = lo + (hi - lo) / 2u64
+                let mid_idx = active[mid]
+                if all_markers[mid_idx].frame <= time {
+                    lo = mid + 1u64
+                } else {
+                    hi = mid
+                }
+            }
+            let wpos: u64 = if lo == 0u64 { 0u64 } else { lo - 1u64 }
+            let winner = active[wpos]
+
+            let merged: bool = false
+            if out_shots.len() > 0u64 {
+                let last = out_shots.len() - 1u64
+                if out_shots[last].index == all_markers[winner].index {
+                    out_shots[last].end = frame
+                    merged = true
+                }
+            }
+            if !merged {
+                let cam_owned = match all_markers[winner].camera.clone() {
+                    .Some(c) => c,
+                    .None => "",
+                }
+                let sh = Shot {
+                    index: all_markers[winner].index,
+                    name: all_markers[winner].name.clone(),
+                    marker_frame: all_markers[winner].frame,
+                    start: frame,
+                    end: frame,
+                    camera: cam_owned,
+                }
+                out_shots.push(move sh)
+            }
+
+            if frame >= end {
+                break
+            }
+            frame += 1i32
+        }
+    }
+
+    // Mark active markers that never won inside the frame range.
+    let u: u64 = 0u64
+    while u < active.len() {
+        let idx = active[u]
+        let used: bool = false
+        let s: u64 = 0u64
+        while s < out_shots.len() {
+            if out_shots[s].index == all_markers[idx].index {
+                used = true
+                break
+            }
+            s += 1u64
+        }
+        if !used {
+            let sk = Skipped {
+                marker: all_markers[idx].clone(),
+                reason: "never active inside the frame range",
+            }
+            skipped.push(move sk)
+        }
+        u += 1u64
+    }
+
+    // Sort skipped by marker.index.
+    let order = Vec.new<u64>()
+    let oi: u64 = 0u64
+    while oi < skipped.len() {
+        order.push(oi)
+        oi += 1u64
+    }
+    let sp: u64 = 1u64
+    while sp < order.len() {
+        let cur = order[sp]
+        let ck = skipped[cur].marker.index
+        let sq: u64 = sp
+        while sq > 0u64 {
+            let prev = order[sq - 1u64]
+            if skipped[prev].marker.index <= ck {
+                break
+            }
+            order[sq] = prev
+            sq -= 1u64
+        }
+        order[sq] = cur
+        sp += 1u64
+    }
+    let sorted = Vec.new<Skipped>()
+    let si: u64 = 0u64
+    while si < order.len() {
+        let eidx = order[si]
+        let sk = Skipped {
+            marker: skipped[eidx].marker.clone(),
+            reason: skipped[eidx].reason.clone(),
+        }
+        sorted.push(move sk)
+        si += 1u64
+    }
+
+    (out_shots, sorted)
+}
+
+/// Shots of the live scene over `start..=end`.
+pub fn shots(e: ba_commands.dom.NativeEngine, start: i32, end: i32) -> (Vec<Shot>, Vec<Skipped>) {
+    let fl = frame_len(e)
+    let ms = markers(e)
+    resolve_shots(ms.view_of(), { cam => camera_hidden(e, cam) }, start, end, fl)
+}
+
+/// Frames sampled per shot: the centres of `n` equal parts of the shot
+/// (the middle frame for n = 1), without duplicates on short shots.
+pub fn sample_frame(shot: Shot, n: u64) -> Vec<i32> {
+    let len: i64 = shot.end.to_i64() - shot.start.to_i64() + 1i64
+    let nn: i64 = if n < 1u64 { 1i64 } else { n.to_i64() }
+    let out = Vec.new<i32>()
+    let k: i64 = 0i64
+    while k < nn {
+        let numer: i64 = (2i64 * k + 1i64) * len
+        let denom: i64 = 2i64 * nn
+        let off: i64 = numer / denom
+        let frame: i32 = (shot.start.to_i64() + off).to_i32()
+        let dup: bool = false
+        if out.len() > 0u64 {
+            if out[out.len() - 1u64] == frame {
+                dup = true
+            }
+        }
+        if !dup {
+            out.push(frame)
+        }
+        k += 1i64
+    }
+    out
+}
+
+pub fn shot_frames(shot: Shot, n: u64) -> Vec<i32> {
+    sample_frame(shot, n)
+}
+
+priv fn contains_byte(s: str, b: u8) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == b {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn stamp_file(seed: u64, path: str) -> u64 needs { std.sys.Fs } {
+    let h: u64 = seed
+    h = ba_commands.jv.fnv1a64_str(h, path)
+    match ba_commands.path.stat_follow(path) {
+        .Ok(st) => {
+            h = ba_commands.jv.fnv1a64_u64(h, st.len)
+            h = ba_commands.jv.fnv1a64_u64(h, st.modified.ns.to_u64())
+        }
+        .Err(_) => {
+            h = ba_commands.jv.fnv1a64_str(h, "missing")
+        }
+    }
+    h
+}
+
+priv fn engine_filepaths(e: ba_commands.dom.NativeEngine) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < e.doc.images.len() {
+        let p = e.doc.images[i].filepath
+        if p.len() > 0u64 {
+            let owned = p.clone()
+            out.push(move owned)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < e.doc.libraries.len() {
+        let p = e.doc.libraries[i].filepath
+        if p.len() > 0u64 {
+            let owned = p.clone()
+            out.push(move owned)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < e.doc.volumes.len() {
+        let p = e.doc.volumes[i].filepath
+        if p.len() > 0u64 {
+            let owned = p.clone()
+            out.push(move owned)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Hash of the size and modification time of every file the scene's images,
+/// libraries and volumes point at. Paths with frame or UDIM tokens stamp every
+/// file in their directory.
+pub fn external_stamp(e: ba_commands.dom.NativeEngine) -> u64 needs { std.sys.Fs } {
+    let blend_dir: Option<str> = .None
+    if e.file_path_val.len() > 0u64 {
+        blend_dir = ba_commands.path.parent(e.file_path_val)
+    }
+    let paths = engine_filepaths(e)
+    let h: u64 = 0xcbf29ce484222325u64
+    let pi: u64 = 0u64
+    while pi < paths.len() {
+        let raw = paths[pi]
+        let resolved = match ba_commands.jv.strip_prefix(raw, "//") {
+            .Some(rel) => match blend_dir.clone() {
+                .Some(dir) => ba_commands.path.join(dir, rel),
+                .None => raw.clone(),
+            },
+            .None => raw.clone(),
+        }
+        if contains_byte(raw, '#') || contains_byte(raw, '<') {
+            let dir: str = match ba_commands.path.parent(resolved) {
+                .Some(d) => d,
+                .None => ".",
+            }
+            let entries = match ba_commands.path.list_dir(dir) {
+                .Ok(es) => es,
+                .Err(_) => Vec.new<std.sys.DirEntry>(),
+            }
+            let fulls = Vec.new<str>()
+            let ei: u64 = 0u64
+            while ei < entries.len() {
+                let nm = entries[ei].name.clone()
+                let full = ba_commands.path.join(dir, nm)
+                fulls.push(move full)
+                ei += 1u64
+            }
+            ba_commands.jv.sort_strs(mut fulls)
+            h = ba_commands.jv.fnv1a64_str(h, dir)
+            let fi: u64 = 0u64
+            while fi < fulls.len() {
+                h = stamp_file(h, fulls[fi])
+                fi += 1u64
+            }
+        } else {
+            h = stamp_file(h, resolved)
+        }
+        pi += 1u64
+    }
+    h
+}
+
+/// Hash the tile identity parts plus the scene digest into a cache key.
+pub fn tile_key(
+    scene_digest: u64,
+    width: u32,
+    height: u32,
+    label: str,
+    frame: i32,
+    camera: str,
+) -> u64 {
+    let h: u64 = scene_digest
+    h = ba_commands.jv.fnv1a64_u64(h, width.to_u64())
+    h = ba_commands.jv.fnv1a64_u64(h, height.to_u64())
+    h = ba_commands.jv.fnv1a64_str(h, label)
+    h = ba_commands.jv.fnv1a64_u64(h, frame.to_i64().to_u64())
+    h = ba_commands.jv.fnv1a64_str(h, camera)
+    h
+}
+
+pub fn not_found(what: str, hint: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_not_found_hint(what, hint)
+}

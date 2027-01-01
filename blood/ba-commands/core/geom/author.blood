@@ -1,0 +1,545 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.geom.author
+
+pub fn from_polygons(positions: [[f32; 3]], faces: [Vec<u32>]) -> ba_commands.dom.MeshGeometry {
+    let face_offsets = Vec.with_capacity<i32>(std.u64.saturating_add(faces.len(), 1u64))
+    let corner_count: u64 = 0u64
+    let k: u64 = 0u64
+    while k < faces.len() {
+        corner_count = std.u64.saturating_add(corner_count, faces[k].len())
+        k = k + 1u64
+    }
+    let corner_verts = Vec.with_capacity<i32>(corner_count)
+    if faces.len() > 0u64 {
+        face_offsets.push(0i32)
+    }
+    let fi: u64 = 0u64
+    while fi < faces.len() {
+        let face = faces[fi]
+        let ci: u64 = 0u64
+        while ci < face.len() {
+            let v = face[ci]
+            if v <= 2147483647u32 {
+                corner_verts.push(v.to_i32())
+            } else {
+                corner_verts.push(-1i32)
+            }
+            ci = ci + 1u64
+        }
+        let clen = corner_verts.len()
+        if clen <= 2147483647u64 {
+            face_offsets.push(clen.to_i32())
+        } else {
+            face_offsets.push(-1i32)
+        }
+        fi = fi + 1u64
+    }
+    let pos_v = Vec.with_capacity<[f32; 3]>(positions.len())
+    let pi: u64 = 0u64
+    while pi < positions.len() {
+        pos_v.push(positions[pi])
+        pi = pi + 1u64
+    }
+    let g = ba_commands.dom.MeshGeometry.empty()
+    g.positions = pos_v
+    g.face_offsets = face_offsets
+    g.corner_verts = corner_verts
+    g.sharp_face = Vec.filled<bool>(faces.len(), true)
+    g
+}
+
+pub fn from_triangles(positions: [[f32; 3]], triangles: [[u32; 3]]) -> ba_commands.dom.MeshGeometry {
+    let faces = Vec.with_capacity<Vec<u32>>(triangles.len())
+    let i: u64 = 0u64
+    while i < triangles.len() {
+        let t = triangles[i]
+        let f = Vec.with_capacity<u32>(3u64)
+        f.push(t[0])
+        f.push(t[1])
+        f.push(t[2])
+        faces.push(move f)
+        i = i + 1u64
+    }
+    from_polygons(positions, faces.view_of())
+}
+
+pub fn polygons(geometry: ba_commands.dom.MeshGeometry) -> Vec<Vec<u32>> {
+    let out = Vec.new<Vec<u32>>()
+    let count = geometry.face_offsets.len()
+    if count < 2u64 {
+        return out
+    }
+    let i: u64 = 0u64
+    while i + 1u64 < count {
+        let start_raw = geometry.face_offsets[i]
+        let end_raw = geometry.face_offsets[i + 1u64]
+        let start = if start_raw > 0i32 { start_raw.to_u64() } else { 0u64 }
+        let end = if end_raw > 0i32 { end_raw.to_u64() } else { 0u64 }
+        let face = Vec.new<u32>()
+        if start < end && end <= geometry.corner_verts.len() {
+            let j: u64 = start
+            while j < end {
+                let v = geometry.corner_verts[j]
+                if v > 0i32 {
+                    face.push(v.to_u32())
+                } else {
+                    face.push(0u32)
+                }
+                j = j + 1u64
+            }
+        }
+        out.push(move face)
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn cube(half: f32) -> ba_commands.dom.MeshGeometry {
+    let h = half
+    let nh: f32 = -h
+    let positions = Vec.with_capacity<[f32; 3]>(8u64)
+    positions.push([nh, nh, nh])
+    positions.push([nh, nh, h])
+    positions.push([nh, h, nh])
+    positions.push([nh, h, h])
+    positions.push([h, nh, nh])
+    positions.push([h, nh, h])
+    positions.push([h, h, nh])
+    positions.push([h, h, h])
+    let faces = Vec.with_capacity<Vec<u32>>(6u64)
+    faces.push(quad(0u32, 1u32, 3u32, 2u32))
+    faces.push(quad(2u32, 3u32, 7u32, 6u32))
+    faces.push(quad(6u32, 7u32, 5u32, 4u32))
+    faces.push(quad(4u32, 5u32, 1u32, 0u32))
+    faces.push(quad(2u32, 6u32, 4u32, 0u32))
+    faces.push(quad(7u32, 3u32, 1u32, 5u32))
+    from_polygons(positions.view_of(), faces.view_of())
+}
+
+pub fn uv_sphere(radius: f32, segments: u32, rings: u32) -> ba_commands.dom.MeshGeometry {
+    let seg = if segments < 3u32 { 3u32 } else { segments }
+    let rng = if rings < 2u32 { 2u32 } else { rings }
+    let r: f64 = radius.to_f64()
+    let cap = std.u64.saturating_add(
+        std.u64.saturating_mul(seg.to_u64(), std.u64.saturating_sub(rng.to_u64(), 1u64)),
+        2u64,
+    )
+    let positions = Vec.with_capacity<[f32; 3]>(cap)
+    let ring: u32 = 1u32
+    while ring < rng {
+        let polar = std.f64.PI * ring.to_f64() / rng.to_f64()
+        let sp = std.f64.sin(polar)
+        let cp = std.f64.cos(polar)
+        let segment: u32 = 0u32
+        while segment < seg {
+            let azimuth = std.f64.TAU * segment.to_f64() / seg.to_f64()
+            positions.push([
+                (r * sp * std.f64.cos(azimuth)).to_f32(),
+                (r * sp * std.f64.sin(azimuth)).to_f32(),
+                (r * cp).to_f32(),
+            ])
+            segment = segment + 1u32
+        }
+        ring = ring + 1u32
+    }
+    let top = positions.len().to_u32()
+    positions.push([0.0f32, 0.0f32, r.to_f32()])
+    let bottom = top + 1u32
+    let neg_r: f64 = -r
+    positions.push([0.0f32, 0.0f32, neg_r.to_f32()])
+    let faces = Vec.new<Vec<u32>>()
+    let segment2: u32 = 0u32
+    while segment2 < seg {
+        faces.push(tri(
+            top,
+            uv_at(1u32, segment2, seg),
+            uv_at(1u32, segment2 + 1u32, seg),
+        ))
+        let ring2: u32 = 1u32
+        while ring2 < rng - 1u32 {
+            faces.push(quad(
+                uv_at(ring2, segment2, seg),
+                uv_at(ring2 + 1u32, segment2, seg),
+                uv_at(ring2 + 1u32, segment2 + 1u32, seg),
+                uv_at(ring2, segment2 + 1u32, seg),
+            ))
+            ring2 = ring2 + 1u32
+        }
+        faces.push(tri(
+            bottom,
+            uv_at(rng - 1u32, segment2 + 1u32, seg),
+            uv_at(rng - 1u32, segment2, seg),
+        ))
+        segment2 = segment2 + 1u32
+    }
+    from_polygons(positions.view_of(), faces.view_of())
+}
+
+pub fn object_handle(e: ba_commands.dom.NativeEngine, name: str) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let idx_opt = object_index(e, name)
+    let .Some(idx) = idx_opt else {
+        return .Err(object_not_found(name))
+    }
+    let id = e.doc.objects[idx].id
+    .Ok(ba_commands.dom.Handle {
+        id: id,
+        kind: ba_commands.dom.Kind.Object,
+        generation: 0u64,
+        owner_id: 0u64,
+    })
+}
+
+pub fn mesh_handle(e: ba_commands.dom.NativeEngine, object_name: str) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let idx_opt = object_index(e, object_name)
+    let .Some(idx) = idx_opt else {
+        return .Err(object_not_found(object_name))
+    }
+    let obj = e.doc.objects[idx]
+    let kind: str = obj.obj_type
+    let mesh_ok: bool = false
+    let mesh_id: u64 = 0u64
+    if kind == "MESH" && obj.data_kind == ba_commands.dom.Kind.Mesh {
+        let m_opt = mesh_index_by_id(e, obj.data_id)
+        if m_opt is .Some(_) {
+            mesh_ok = true
+            mesh_id = obj.data_id
+        }
+    }
+    if mesh_ok {
+        return .Ok(ba_commands.dom.Handle {
+            id: mesh_id,
+            kind: ba_commands.dom.Kind.Mesh,
+            generation: 0u64,
+            owner_id: 0u64,
+        })
+    }
+    let msg = "Object '${object_name}' is a ${kind} object, not a mesh"
+    let details = ba_commands.jv.obj()
+    ba_commands.jv.set(mut details, "object", ba_commands.jv.str_v(object_name))
+    ba_commands.jv.set(mut details, "type", ba_commands.jv.str_v(kind))
+    let cerr = ba_commands.jv.err_state_hint(msg, "Use a mesh object, or build geometry from ba run / program.run.")
+    .Err(cerr.with_details(details))
+}
+
+pub fn read_mesh(e: ba_commands.dom.NativeEngine, object_name: str) -> Result<ba_commands.dom.MeshGeometry, ba_protocol.CommandError> {
+    let mesh = mesh_handle(e, object_name)?
+    let result = ba_commands.dom.mesh_geometry(e, mesh)
+    match result {
+        .Ok(g) => .Ok(g),
+        .Err(err) => .Err(ba_commands.dom.ShimError.to_command_error(err, "mesh_geometry")),
+    }
+}
+
+pub fn replace_mesh(mut e: ba_commands.dom.NativeEngine, object_name: str, geometry: ba_commands.dom.MeshGeometry) -> Result<(), ba_protocol.CommandError> {
+    let mesh = mesh_handle(e, object_name)?
+    let result = ba_commands.dom.mesh_replace(mut e, mesh, geometry)
+    match result {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(ba_commands.dom.ShimError.to_command_error(err, "mesh_replace")),
+    }
+}
+
+pub fn create_mesh_object(
+    mut e: ba_commands.dom.NativeEngine,
+    name: str,
+    geometry: ba_commands.dom.MeshGeometry,
+    location: Option<[f32; 3]>,
+) -> Result<str, ba_protocol.CommandError> {
+    let val = geometry.validate()
+    if val is .Err(msg) {
+        return .Err(ba_commands.jv.err_val(msg))
+    }
+    let g = geometry.clone()
+    g.rebuild_edges()
+    let mnames = existing_mesh_names(e)
+    let mesh_name = unique_name(mnames.view_of(), name)
+    let onames = existing_object_names(e)
+    let object_name = unique_name(onames.view_of(), name)
+    let mesh_id = alloc_id(mut e)
+    let object_id = alloc_id(mut e)
+    let md = ba_commands.dom.MeshData.new(mesh_id, mesh_name)
+    md.geom = g
+    md.users = 1u32
+    e.doc.meshes.push(move md)
+    let obj = ba_commands.dom.ObjectData.new(object_id, object_name, "MESH")
+    obj.data_id = mesh_id
+    obj.data_kind = ba_commands.dom.Kind.Mesh
+    if location is .Some(loc) {
+        obj.location = loc
+    }
+    e.doc.objects.push(move obj)
+    let coll_opt = active_master_collection_idx(e)
+    if coll_opt is .Some(ci) {
+        e.doc.collections[ci].objects.push(object_name.clone())
+    }
+    mark_document_changed(mut e)
+    .Ok(object_name)
+}
+
+pub fn set_location(mut e: ba_commands.dom.NativeEngine, object_name: str, location: [f32; 3]) -> Result<(), ba_protocol.CommandError> {
+    set_transform(mut e, object_name, .Some(location), .None, .None)
+}
+
+pub fn set_transform(
+    mut e: ba_commands.dom.NativeEngine,
+    object_name: str,
+    location: Option<[f32; 3]>,
+    rotation_euler: Option<[f32; 3]>,
+    scale: Option<[f32; 3]>,
+) -> Result<(), ba_protocol.CommandError> {
+    let idx_opt = object_index(e, object_name)
+    let .Some(idx) = idx_opt else {
+        return .Err(object_not_found(object_name))
+    }
+    let changed: bool = false
+    if rotation_euler is .Some(rot) {
+        e.doc.objects[idx].rotation_mode = "XYZ"
+        e.doc.objects[idx].rotation_euler = rot
+        changed = true
+    }
+    if location is .Some(loc) {
+        e.doc.objects[idx].location = loc
+        changed = true
+    }
+    if scale is .Some(s) {
+        e.doc.objects[idx].scale = s
+        changed = true
+    }
+    if changed {
+        mark_document_changed(mut e)
+    }
+    .Ok(())
+}
+
+priv fn uv_at(ring: u32, segment: u32, segments: u32) -> u32 {
+    (ring - 1u32) * segments + (segment % segments)
+}
+
+priv fn tri(a: u32, b: u32, c: u32) -> Vec<u32> {
+    let v = Vec.with_capacity<u32>(3u64)
+    v.push(a)
+    v.push(b)
+    v.push(c)
+    v
+}
+
+priv fn quad(a: u32, b: u32, c: u32, d: u32) -> Vec<u32> {
+    let v = Vec.with_capacity<u32>(4u64)
+    v.push(a)
+    v.push(b)
+    v.push(c)
+    v.push(d)
+    v
+}
+
+priv fn object_not_found(name: str) -> ba_protocol.CommandError {
+    let msg = "Object '${name}' not found"
+    ba_commands.jv.err_not_found_hint(msg, "Run scene.inspect to list object names.")
+}
+
+priv fn first_object_idx_by_name(e: ba_commands.dom.NativeEngine, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < e.doc.objects.len() {
+        if e.doc.objects[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn mesh_index_by_id(e: ba_commands.dom.NativeEngine, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < e.doc.meshes.len() {
+        if e.doc.meshes[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn collection_idx_by_name(e: ba_commands.dom.NativeEngine, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < e.doc.collections.len() {
+        if e.doc.collections[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn active_scene_idx(e: ba_commands.dom.NativeEngine) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < e.doc.scenes.len() {
+        if e.doc.scenes[i].name == e.doc.active_scene_name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    if e.doc.scenes.len() > 0u64 {
+        return .Some(0u64)
+    }
+    .None
+}
+
+priv fn active_master_collection_idx(e: ba_commands.dom.NativeEngine) -> Option<u64> {
+    let scene_opt = active_scene_idx(e)
+    if scene_opt is .Some(si) {
+        let master = e.doc.scenes[si].master_collection
+        return collection_idx_by_name(e, master)
+    }
+    .None
+}
+
+priv fn collection_object_index(e: ba_commands.dom.NativeEngine, coll_name: str, want: str) -> Option<u64> {
+    if coll_name.len() == 0u64 {
+        return .None
+    }
+    let stack = Vec.new<str>()
+    let visited = Vec.new<str>()
+    stack.push(coll_name.clone())
+    while stack.len() > 0u64 {
+        let cname = stack[stack.len() - 1u64].clone()
+        stack.truncate(stack.len() - 1u64)
+        if !ba_commands.jv.contains_str(visited.view_of(), cname) {
+                visited.push(cname.clone())
+                let ci_opt = collection_idx_by_name(e, cname)
+                if ci_opt is .Some(ci) {
+                    let coll = e.doc.collections[ci]
+                    if !coll.exclude {
+                        let oi: u64 = 0u64
+                        while oi < coll.objects.len() {
+                            if coll.objects[oi] == want {
+                                let found_opt = first_object_idx_by_name(e, want)
+                                if found_opt is .Some(obj_idx) {
+                                    return .Some(obj_idx)
+                                }
+                            }
+                            oi = oi + 1u64
+                        }
+                        let cj: u64 = coll.children.len()
+                        while cj > 0u64 {
+                            cj = cj - 1u64
+                            let child = coll.children[cj]
+                            if !ba_commands.jv.contains_str(visited.view_of(), child) {
+                                stack.push(child.clone())
+                            }
+                        }
+                    }
+                }
+            }
+    }
+    .None
+}
+
+priv fn object_index(e: ba_commands.dom.NativeEngine, name: str) -> Option<u64> {
+    let scene_opt = active_scene_idx(e)
+    if scene_opt is .Some(si) {
+        let master = e.doc.scenes[si].master_collection
+        let active_hit = collection_object_index(e, master, name)
+        if active_hit is .Some(obj_idx) {
+            return .Some(obj_idx)
+        }
+    }
+    let i: u64 = 0u64
+    while i < e.doc.objects.len() {
+        let obj = e.doc.objects[i]
+        if obj.name == name {
+            if obj.library is .None {
+                return .Some(i)
+            }
+        }
+        i = i + 1u64
+    }
+    first_object_idx_by_name(e, name)
+}
+
+priv fn name_taken(names: [str], candidate: str) -> bool {
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == candidate {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn unique_name(names: [str], base: str) -> str {
+    if !name_taken(names, base) {
+        return base.clone()
+    }
+    let blen = base.len()
+    let pos: u64 = blen
+    let digit_start: u64 = blen
+    while pos > 0u64 {
+        pos = pos - 1u64
+        let c = base.byte(pos)
+        if c >= '0' && c <= '9' {
+            digit_start = pos
+        } else {
+            break
+        }
+    }
+    let start_num: u64 = 1u64
+    let stem_end: u64 = blen
+    if digit_start < blen && digit_start > 0u64 {
+        let dot_pos = digit_start - 1u64
+        if base.byte(dot_pos) == '.' {
+            let digits = base[digit_start..blen]
+            let digits_opt = ba_commands.jv.parse_u64_opt(digits)
+            if digits_opt is .Some(n) {
+                start_num = std.u64.saturating_add(n, 1u64)
+                stem_end = dot_pos
+            }
+        }
+    }
+    let stem = base[0..stem_end]
+    let num: u64 = start_num
+    loop {
+        let suffix = ba_commands.jv.fmt_u64_pad(num, 3u64)
+        let candidate = "${stem}.${suffix}"
+        if !name_taken(names, candidate) {
+            return candidate
+        }
+        num = num + 1u64
+    }
+}
+
+priv fn existing_object_names(e: ba_commands.dom.NativeEngine) -> Vec<str> {
+    let v = Vec.with_capacity<str>(e.doc.objects.len())
+    let i: u64 = 0u64
+    while i < e.doc.objects.len() {
+        v.push(e.doc.objects[i].name.clone())
+        i = i + 1u64
+    }
+    v
+}
+
+priv fn existing_mesh_names(e: ba_commands.dom.NativeEngine) -> Vec<str> {
+    let v = Vec.with_capacity<str>(e.doc.meshes.len())
+    let i: u64 = 0u64
+    while i < e.doc.meshes.len() {
+        v.push(e.doc.meshes[i].name.clone())
+        i = i + 1u64
+    }
+    v
+}
+
+priv fn alloc_id(mut e: ba_commands.dom.NativeEngine) -> u64 {
+    let raw = e.doc.next_id
+    let id = if raw == 0u64 { 1u64 } else { raw }
+    e.doc.next_id = std.u64.wrapping_add(id, 1u64)
+    id
+}
+
+priv fn mark_document_changed(mut e: ba_commands.dom.NativeEngine) {
+    let next_gen = std.u64.wrapping_add(e.doc.generation, 1u64)
+    e.doc.generation = next_gen
+    e.doc_gen = next_gen
+    e.authored_rev_val = std.u64.wrapping_add(e.authored_rev_val, 1u64)
+    e.eval_dirty = true
+    e.cached_snap = .None
+}

@@ -1,0 +1,1144 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.handlers.watch
+
+@derive(Copy, Eq)
+pub struct RigidStamp {
+    pub epoch: u64,
+    pub geometry: [u8; 16],
+    pub vertices: u64,
+    pub triangles: u64,
+}
+
+pub struct Snapshot {
+    pub scene: std.json.Value,
+    pub objects: std.BTreeMap<str, std.json.Value>,
+    pub meshes: std.BTreeMap<str, Vec<u8>>,
+    pub outliner: Vec<std.json.Value>,
+    pub rigid: std.BTreeMap<str, RigidStamp>,
+    pub local_animation: bool,
+}
+
+pub struct Playback {
+    pub previous: Option<Snapshot>,
+    pub geometry_epoch: u64,
+    pub frame_changed: bool,
+}
+
+pub struct Cursor {
+    pub revision: u64,
+    pub previous: Option<Snapshot>,
+    pub seen: std.BTreeMap<str, bool>,
+}
+
+pub fn Playback.new() -> Playback {
+    Playback {
+        previous: .None,
+        geometry_epoch: 0u64,
+        frame_changed: false,
+    }
+}
+
+pub fn Playback.invalidate(mut p: Playback) {
+    p.geometry_epoch = std.u64.wrapping_add(p.geometry_epoch, 1u64)
+    p.previous = .None
+}
+
+pub fn Playback.frame_changed(mut p: Playback) {
+    p.frame_changed = true
+}
+
+pub fn Playback.sample(mut p: Playback, engine: ba_commands.dom.NativeEngine) -> Result<Snapshot, str> {
+    if !p.frame_changed {
+        if p.previous is .Some(prev) {
+            return .Ok(prev.clone())
+        }
+    }
+    let prev_clone = p.previous.clone()
+    let scene = match capture_after(engine, prev_clone, p.geometry_epoch) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    p.previous = .Some(scene.clone())
+    p.frame_changed = false
+    .Ok(scene)
+}
+
+pub fn Cursor.new() -> Cursor {
+    Cursor {
+        revision: 0u64,
+        previous: .None,
+        seen: std.BTreeMap.new<str, bool>(),
+    }
+}
+
+pub fn Cursor.advance(mut c: Cursor, next: Snapshot) -> Result<Option<std.json.Value>, str> {
+    c.advance_after(next, false)
+}
+
+pub fn Cursor.advance_after(mut c: Cursor, next: Snapshot, committed: bool) -> Result<Option<std.json.Value>, str> {
+    let prev_opt = c.previous.clone()
+    let changed = Vec.new<std.json.Value>()
+    let removed = Vec.new<str>()
+
+    let obj_entries = next.objects.entries_cloned()
+    let oi = 0u64
+    while oi < obj_entries.len() {
+        let name = obj_entries[oi].0.clone()
+        let obj = obj_entries[oi].1.clone()
+        let old_opt = prev_object(prev_opt, name)
+        match old_opt {
+            .Some(old) => {
+                if !ba_commands.jv.eq_val(obj, old) {
+                    let patch = ba_commands.jv.obj()
+                    let name_v = ba_commands.jv.str_v(name)
+                    ba_commands.jv.set(mut patch, "name", move name_v)
+                    let fields = ba_commands.jv.entries(obj)
+                    let fi = 0u64
+                    while fi < fields.len() {
+                        let key = fields[fi].0.clone()
+                        let val = fields[fi].1
+                        let old_val = ba_commands.jv.get_or_null(old, key)
+                        if !ba_commands.jv.eq_val(val, old_val) {
+                            let moved = val.clone()
+                            ba_commands.jv.set(mut patch, key, move moved)
+                        }
+                        fi = fi + 1
+                    }
+                    changed.push(patch)
+                }
+            }
+            .None => changed.push(obj),
+        }
+        oi = oi + 1
+    }
+
+    match prev_opt {
+        .Some(p) => {
+            let keys = p.objects.keys_cloned()
+            let ki = 0u64
+            while ki < keys.len() {
+                let key = keys[ki].clone()
+                if !next.objects.contains(key) {
+                    removed.push(key)
+                }
+                ki = ki + 1
+            }
+        }
+        .None => {}
+    }
+
+    let layout_changed = match prev_opt {
+        .Some(p) => !json_vec_eq(p.outliner, next.outliner),
+        .None => true,
+    }
+
+    if !committed && !layout_changed && changed.len() == 0u64 && removed.len() == 0u64 {
+        let same_scene = match prev_opt {
+            .Some(p) => ba_commands.jv.eq_val(p.scene, next.scene),
+            .None => false,
+        }
+        if same_scene {
+            c.previous = .Some(next.clone())
+            return .Ok(.None)
+        }
+    }
+
+    let meshes = Vec.new<std.json.Value>()
+    let mesh_entries = next.meshes.entries_cloned()
+    let mi = 0u64
+    while mi < mesh_entries.len() {
+        let hash = mesh_entries[mi].0.clone()
+        let data = mesh_entries[mi].1
+        if !c.seen.contains(hash) {
+            let seen_key = hash.clone()
+            c.seen.insert(move seen_key, true)
+            let row = ba_commands.jv.obj()
+            let hash_v = ba_commands.jv.str_v(hash)
+            ba_commands.jv.set(mut row, "mesh_hash", move hash_v)
+            let bytes_v = ba_commands.jv.u64_v(data.len())
+            ba_commands.jv.set(mut row, "bytes", move bytes_v)
+            meshes.push(row)
+        }
+        mi = mi + 1
+    }
+
+    c.revision = std.u64.wrapping_add(c.revision, 1u64)
+
+    let header = ba_commands.jv.obj()
+    let schema_v = ba_commands.jv.str_v(ba_protocol.SCHEMA)
+    ba_commands.jv.set(mut header, "schema", move schema_v)
+    let rev_v = ba_commands.jv.u64_v(c.revision)
+    ba_commands.jv.set(mut header, "revision", move rev_v)
+    let objects_v = ba_commands.jv.list_v(move changed)
+    ba_commands.jv.set(mut header, "objects", move objects_v)
+    let removed_v = ba_commands.jv.str_list_v(removed.view_of())
+    ba_commands.jv.set(mut header, "removed", move removed_v)
+    let meshes_v = ba_commands.jv.list_v(move meshes)
+    ba_commands.jv.set(mut header, "meshes", move meshes_v)
+
+    if layout_changed {
+        let outliner_v = ba_commands.jv.list_v(next.outliner.clone())
+        ba_commands.jv.set(mut header, "outliner", move outliner_v)
+    }
+
+    let fields = ba_commands.jv.entries(next.scene)
+    let fi = 0u64
+    while fi < fields.len() {
+        let key = fields[fi].0.clone()
+        let val = fields[fi].1
+        let include = match prev_opt {
+            .Some(p) => !ba_commands.jv.eq_val(val, ba_commands.jv.get_or_null(p.scene, key)),
+            .None => true,
+        }
+        if include {
+            let moved = val.clone()
+            ba_commands.jv.set(mut header, key, move moved)
+        }
+        fi = fi + 1
+    }
+
+    c.previous = .Some(next.clone())
+    .Ok(.Some(header))
+}
+
+pub fn set_frame(mut ctx: ba_commands.state.CommandContext, frame: i32, subframe: f32) -> Result<std.json.Value, ba_protocol.CommandError> {
+    match ctx.engine.frame_set_subframe(frame, subframe) {
+        .Ok(_) => mark_scene_write(mut ctx.state),
+        .Err(e) => return .Err(ba_commands.dom.ShimError.to_command_error(e, "set_frame")),
+    }
+    let out = ba_commands.jv.obj()
+    let fv = ba_commands.jv.i32_v(frame)
+    ba_commands.jv.set(mut out, "frame", move fv)
+    let sv = ba_commands.jv.f32_v(subframe)
+    ba_commands.jv.set(mut out, "subframe", move sv)
+    .Ok(out)
+}
+
+pub fn mark_scene_write(mut state: ba_commands.state.SessionState) {
+    state.producer_generation = std.u64.wrapping_add(state.producer_generation, 1u64)
+    state.dirty = true
+    state.command_count = std.u64.wrapping_add(state.command_count, 1u64)
+}
+
+pub fn decode_entity_name(bytes: [u8]) -> Option<str> {
+    if bytes.len() < 8u64 {
+        return .None
+    }
+    let count = read_u32_le_bytes(bytes, 0u64)
+    let len = read_u32_le_bytes(bytes, 4u64).to_u64()
+    if count != 1u32 || len != bytes.len() - 8u64 {
+        return .None
+    }
+    let buf = std.bytes.Bytes.new()
+    let i = 8u64
+    let end = bytes.len()
+    while i < end {
+        buf.push_byte(bytes[i])
+        i = i + 1
+    }
+    let decoded: Result<str, std.Malformed> = try std.bytes.Bytes.into_str(move buf)
+    match decoded {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+pub fn affine_to_mat4(a: [f32; 12]) -> ba_commands.math.Mat4 {
+    let c0 = ba_commands.math.Vec4.new(a[0].to_f64(), a[4].to_f64(), a[8].to_f64(), 0.0)
+    let c1 = ba_commands.math.Vec4.new(a[1].to_f64(), a[5].to_f64(), a[9].to_f64(), 0.0)
+    let c2 = ba_commands.math.Vec4.new(a[2].to_f64(), a[6].to_f64(), a[10].to_f64(), 0.0)
+    let c3 = ba_commands.math.Vec4.new(a[3].to_f64(), a[7].to_f64(), a[11].to_f64(), 1.0)
+    ba_commands.math.Mat4.from_cols(c0, c1, c2, c3)
+}
+
+pub fn collection_memberships(e: ba_commands.dom.NativeEngine) -> std.BTreeMap<str, Vec<str>> {
+    let by_object = std.BTreeMap.new<str, Vec<str>>()
+    let seen = std.BTreeMap.new<str, bool>()
+    let stack = Vec.new<str>()
+    let root = match e.active_scene_data() {
+        .Ok(sc) => sc.master_collection.clone(),
+        .Err(_) => "",
+    }
+    if root.len() > 0u64 {
+        stack.push(root.clone())
+    }
+    while stack.len() > 0u64 {
+        let col_name = stack[stack.len() - 1u64].clone()
+        stack.truncate(stack.len() - 1u64)
+        if seen.contains(col_name) {
+            continue
+        }
+        let seen_key = col_name.clone()
+        seen.insert(move seen_key, true)
+        let ci = match e.collection_idx(col_name) {
+            .Some(i) => i,
+            .None => continue,
+        }
+        let col = e.doc.collections[ci].clone()
+        let oi = 0u64
+        while oi < col.objects.len() {
+            let obj_name = col.objects[oi].clone()
+            let existing = by_object.get_cloned(obj_name)
+            let list = match existing {
+                .Some(v) => v,
+                .None => Vec.new<str>(),
+            }
+            list.push(col.name.clone())
+            let key = obj_name.clone()
+            by_object.insert(move key, move list)
+            oi = oi + 1
+        }
+        let chi = 0u64
+        while chi < col.children.len() {
+            let child = col.children[chi].clone()
+            if child.len() > 0u64 {
+                stack.push(child)
+            }
+            chi = chi + 1
+        }
+    }
+    by_object
+}
+
+pub fn evaluated_cameras(e: ba_commands.dom.NativeEngine) -> std.BTreeMap<str, ba_commands.dom.CameraData> {
+    let out = std.BTreeMap.new<str, ba_commands.dom.CameraData>()
+    let n = e.doc.objects.len()
+    let i = 0u64
+    while i < n {
+        let obj = e.doc.objects[i].clone()
+        let is_cam = ba_commands.jv.eq_ci(obj.obj_type, "CAMERA") || obj.data_kind == ba_commands.dom.Kind.Camera
+        if is_cam && obj.name.len() > 0u64 {
+            match e.camera_idx_by_id(obj.data_id) {
+                .Some(ci) => {
+                    let cam = e.doc.cameras[ci].clone()
+                    let key = obj.name.clone()
+                    out.insert(move key, move cam)
+                }
+                .None => {}
+            }
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fn encode_scene_delta(header: std.json.Value, buffers: Vec<Vec<u8>>) -> Result<Vec<u8>, ba_protocol.CommandError> {
+    let frame = ba_protocol.Frame { header: header.clone(), buffers: buffers.clone() }
+    match ba_protocol.Frame.encode(frame) {
+        .Ok(bytes) => .Ok(bytes),
+        .Err(msg) => .Err(ba_commands.jv.err_state(msg)),
+    }
+}
+
+pub fn capture(e: ba_commands.dom.NativeEngine) -> Result<Snapshot, str> {
+    capture_after(e, .None, 0u64)
+}
+
+pub fn triangle_edge_masks(mesh: ba_commands.dom.EvaluatedMesh, authored: Option<ba_commands.dom.MeshGeometry>) -> Vec<u8> {
+    let t = mesh.triangles.len()
+    let auth = match authored {
+        .Some(a) => a,
+        .None => return Vec.filled<u8>(t, 0b111u8),
+    }
+    let n_faces = if auth.face_offsets.len() > 0u64 {
+        auth.face_offsets.len() - 1u64
+    } else {
+        0u64
+    }
+    if n_faces == 0u64 || auth.positions.len() == 0u64 {
+        return Vec.filled<u8>(t, 0b111u8)
+    }
+
+    let v_map = Vec.new<u64>()
+    if auth.positions.len() == mesh.positions.len() {
+        let i = 0u64
+        while i < mesh.positions.len() {
+            v_map.push(i)
+            i = i + 1
+        }
+    } else {
+        let by_pos = std.BTreeMap.new<str, u64>()
+        let unique = true
+        let ai = 0u64
+        while ai < auth.positions.len() {
+            let p = auth.positions[ai]
+            let key = f32x3_key(p)
+            if by_pos.contains(key) {
+                unique = false
+                break
+            }
+            let k = key.clone()
+            by_pos.insert(move k, ai)
+            ai = ai + 1
+        }
+        if !unique {
+            return Vec.filled<u8>(t, 0b111u8)
+        }
+        let mi = 0u64
+        while mi < mesh.positions.len() {
+            let p = mesh.positions[mi]
+            let key = f32x3_key(p)
+            match by_pos.get_cloned(key) {
+                .Some(vi) => v_map.push(vi),
+                .None => return Vec.filled<u8>(t, 0b111u8),
+            }
+            mi = mi + 1
+        }
+    }
+
+    let vert_faces = Vec.new<Vec<u64>>()
+    let vf_i = 0u64
+    while vf_i < auth.positions.len() {
+        vert_faces.push(Vec.new<u64>())
+        vf_i = vf_i + 1
+    }
+    let fi = 0u64
+    while fi < n_faces {
+        let start = face_start(auth, fi)
+        let end = face_end(auth, fi)
+        let k = start
+        while k < end {
+            let cv = auth.corner_verts[k]
+            if cv >= 0 {
+                let vi = cv.to_u64()
+                if vi < vert_faces.len() {
+                    vert_faces[vi].push(fi)
+                }
+            }
+            k = k + 1
+        }
+        fi = fi + 1
+    }
+
+    let masks = Vec.new<u8>()
+    let ti = 0u64
+    while ti < t {
+        let tri = mesh.triangles[ti]
+        let a = tri[0].to_u64()
+        let b = tri[1].to_u64()
+        let c = tri[2].to_u64()
+        if a >= v_map.len() || b >= v_map.len() || c >= v_map.len() {
+            masks.push(0b111u8)
+            ti = ti + 1
+            continue
+        }
+        let ua = v_map[a]
+        let ub = v_map[b]
+        let uc = v_map[c]
+        if ua >= vert_faces.len() {
+            masks.push(0b111u8)
+            ti = ti + 1
+            continue
+        }
+
+        let found: Option<u64> = .None
+        let j = 0u64
+        while j < vert_faces[ua].len() {
+            let f = vert_faces[ua][j]
+            if ring_contains(auth, f, ub.to_i32()) && ring_contains(auth, f, uc.to_i32()) {
+                found = .Some(f)
+                break
+            }
+            j = j + 1
+        }
+
+        match found {
+            .Some(f) => {
+                let start = face_start(auth, f)
+                let end = face_end(auth, f)
+                let len = if end > start { end - start } else { 0u64 }
+                let tri_i = [ua.to_i32(), ub.to_i32(), uc.to_i32()]
+                let mask = 0u8
+                let e = 0u64
+                while e < 3u64 && len > 0u64 {
+                    let x = tri_i[e]
+                    let y = tri_i[(e + 1u64) % 3u64]
+                    let real = false
+                    let rk = 0u64
+                    while rk < len {
+                        let r0 = auth.corner_verts[start + rk]
+                        let next_k = (rk + 1u64) % len
+                        let r1 = auth.corner_verts[start + next_k]
+                        if (r0 == x && r1 == y) || (r0 == y && r1 == x) {
+                            real = true
+                            break
+                        }
+                        rk = rk + 1
+                    }
+                    if real {
+                        mask = mask | (1u8 << e.to_u8())
+                    }
+                    e = e + 1
+                }
+                masks.push(mask)
+            }
+            .None => masks.push(0b111u8),
+        }
+        ti = ti + 1
+    }
+    masks
+}
+
+pub fn encode_geometry(mesh: ba_commands.dom.EvaluatedMesh, authored: Option<ba_commands.dom.MeshGeometry>) -> Result<Vec<u8>, str> {
+    let v = mesh.positions.len()
+    let t = mesh.triangles.len()
+    if v > ba_protocol.CHUNK / 24u64 {
+        return .Err("mesh too large")
+    }
+    if t > ba_protocol.CHUNK / 13u64 {
+        return .Err("mesh too large")
+    }
+    let need = 8u64 + 24u64 * v + 13u64 * t
+    if need > ba_protocol.CHUNK {
+        return .Err("mesh too large")
+    }
+
+    let normals = Vec.new<[f32; 3]>()
+    if mesh.normals.len() == v {
+        let i = 0u64
+        while i < v {
+            normals.push(mesh.normals[i])
+            i = i + 1
+        }
+    } else {
+        let i = 0u64
+        while i < v {
+            normals.push([0.0f32, 0.0f32, 0.0f32])
+            i = i + 1
+        }
+        let ti = 0u64
+        while ti < t {
+            let tri = mesh.triangles[ti]
+            let ia = tri[0].to_u64()
+            let ib = tri[1].to_u64()
+            let ic = tri[2].to_u64()
+            if ia >= v || ib >= v || ic >= v {
+                return .Err("invalid index")
+            }
+            let pa = ba_commands.math.Vec3.from_f32(mesh.positions[ia])
+            let pb = ba_commands.math.Vec3.from_f32(mesh.positions[ib])
+            let pc = ba_commands.math.Vec3.from_f32(mesh.positions[ic])
+            let n = ba_commands.math.Vec3.cross(
+                ba_commands.math.Vec3.sub(pb, pa),
+                ba_commands.math.Vec3.sub(pc, pa),
+            )
+            let nx = n.x.to_f32()
+            let ny = n.y.to_f32()
+            let nz = n.z.to_f32()
+
+            let pa_n = normals[ia]
+            normals[ia] = [pa_n[0] + nx, pa_n[1] + ny, pa_n[2] + nz]
+            let pb_n = normals[ib]
+            normals[ib] = [pb_n[0] + nx, pb_n[1] + ny, pb_n[2] + nz]
+            let pc_n = normals[ic]
+            normals[ic] = [pc_n[0] + nx, pc_n[1] + ny, pc_n[2] + nz]
+            ti = ti + 1
+        }
+        let ni = 0u64
+        while ni < v {
+            let cur = normals[ni]
+            let u = ba_commands.math.Vec3.norm_or(
+                ba_commands.math.Vec3.from_f32(cur),
+                ba_commands.math.Vec3.zero(),
+            )
+            if ba_commands.math.Vec3.len_sq(u) > 0.0 {
+                normals[ni] = [u.x.to_f32(), u.y.to_f32(), u.z.to_f32()]
+            } else {
+                normals[ni] = [0.0f32, 0.0f32, 1.0f32]
+            }
+            ni = ni + 1
+        }
+    }
+
+    let w = ba_commands.jv.BinWriter.with_capacity(need)
+    w.put_u32_le(v.to_u32())
+    w.put_u32_le(t.to_u32())
+
+    let pi = 0u64
+    while pi < v {
+        let p = mesh.positions[pi]
+        w.put_f32_le(p[0])
+        w.put_f32_le(p[1])
+        w.put_f32_le(p[2])
+        pi = pi + 1
+    }
+    let ni = 0u64
+    while ni < v {
+        let n = normals[ni]
+        w.put_f32_le(n[0])
+        w.put_f32_le(n[1])
+        w.put_f32_le(n[2])
+        ni = ni + 1
+    }
+    let ti = 0u64
+    while ti < t {
+        let tri = mesh.triangles[ti]
+        let a = tri[0]
+        let b = tri[1]
+        let c = tri[2]
+        if a.to_u64() >= v || b.to_u64() >= v || c.to_u64() >= v {
+            return .Err("invalid index")
+        }
+        w.put_u32_le(a)
+        w.put_u32_le(b)
+        w.put_u32_le(c)
+        ti = ti + 1
+    }
+    let masks = triangle_edge_masks(mesh, authored)
+    w.put_raw(masks.view_of())
+    .Ok(ba_commands.jv.BinWriter.into_vec(move w))
+}
+
+priv fn read_u32_le_bytes(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1u64].to_u32() << 8u32)
+        | (bytes[at + 2u64].to_u32() << 16u32)
+        | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn f32x3_key(p: [f32; 3]) -> str {
+    let b0 = std.f32.to_bits(p[0])
+    let b1 = std.f32.to_bits(p[1])
+    let b2 = std.f32.to_bits(p[2])
+    "${b0},${b1},${b2}"
+}
+
+priv fn hex16_of(b: [u8; 16]) -> str {
+    let s = ""
+    let i = 0u64
+    while i < 16u64 {
+        let byte = b[i]
+        let hi = byte >> 4u8
+        let lo = byte & 0x0fu8
+        let hc = std.enc.hex_digit_lower(hi.to_u64())
+        let lc = std.enc.hex_digit_lower(lo.to_u64())
+        if hc < 128u8 {
+            std.text.push_byte(mut s, hc)
+        }
+        if lc < 128u8 {
+            std.text.push_byte(mut s, lc)
+        }
+        i = i + 1
+    }
+    s
+}
+
+priv fn json_f32_16(a: [f32; 16]) -> std.json.Value {
+    let items = Vec.new<std.json.Value>()
+    let i = 0u64
+    while i < 16u64 {
+        items.push(ba_commands.jv.f32_v(a[i]))
+        i = i + 1
+    }
+    ba_commands.jv.list_v(move items)
+}
+
+priv fn mat4_json(m: ba_commands.math.Mat4) -> std.json.Value {
+    let arr = ba_commands.math.Mat4.to_cols_f32(m)
+    json_f32_16(arr)
+}
+
+priv fn json_vec_eq(a: Vec<std.json.Value>, b: Vec<std.json.Value>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if !ba_commands.jv.eq_val(a[i], b[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn face_start(auth: ba_commands.dom.MeshGeometry, fi: u64) -> u64 {
+    let fo = auth.face_offsets[fi]
+    if fo < 0i32 { 0u64 } else { fo.to_u64() }
+}
+
+priv fn face_end(auth: ba_commands.dom.MeshGeometry, fi: u64) -> u64 {
+    let fo = auth.face_offsets[fi + 1u64]
+    let raw = if fo < 0i32 { 0u64 } else { fo.to_u64() }
+    let clen = auth.corner_verts.len()
+    if raw < clen { raw } else { clen }
+}
+
+priv fn ring_contains(auth: ba_commands.dom.MeshGeometry, fi: u64, v: i32) -> bool {
+    let start = face_start(auth, fi)
+    let end = face_end(auth, fi)
+    let k = start
+    while k < end {
+        if auth.corner_verts[k] == v {
+            return true
+        }
+        k = k + 1
+    }
+    false
+}
+
+priv fn outliner_matches(old: Snapshot, entries: Vec<(u64, str, str)>) -> bool {
+    if old.outliner.len() != entries.len() {
+        return false
+    }
+    let i = 0u64
+    while i < entries.len() {
+        let row = old.outliner[i]
+        let name = entries[i].2.clone()
+        let kind = entries[i].1.clone()
+        match ba_commands.jv.str_at(row, "name") {
+            .Some(n) => {
+                if n != name {
+                    return false
+                }
+            }
+            .None => return false,
+        }
+        match ba_commands.jv.str_at(row, "object_type") {
+            .Some(k) => {
+                if k != kind {
+                    return false
+                }
+            }
+            .None => return false,
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn prev_object(previous: Option<Snapshot>, name: str) -> Option<std.json.Value> {
+    match previous {
+        .Some(old) => old.objects.get_cloned(name),
+        .None => .None,
+    }
+}
+
+priv fn prior_mesh_info(previous: Option<Snapshot>, name: str) -> (Option<str>, Option<Vec<u8>>, Option<RigidStamp>) {
+    match previous {
+        .Some(old) => match old.objects.get_cloned(name) {
+            .Some(obj) => match ba_commands.jv.str_at(obj, "mesh_hash") {
+                .Some(hash) => {
+                    let bytes = old.meshes.get_cloned(hash)
+                    let rigid = old.rigid.get_cloned(name)
+                    (.Some(hash), bytes, rigid)
+                }
+                .None => (.None, .None, .None),
+            },
+            .None => (.None, .None, .None),
+        },
+        .None => (.None, .None, .None),
+    }
+}
+
+priv fn has_animation(e: ba_commands.dom.NativeEngine, id: u64) -> bool {
+    let i = 0u64
+    while i < e.doc.drivers.len() {
+        if e.doc.drivers[i].owner_id == id {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn rigid_mesh(e: ba_commands.dom.NativeEngine, ob: ba_commands.dom.ObjectData) -> bool {
+    if ob.data_id == 0u64 {
+        return false
+    }
+    match e.mesh_idx_by_id(ob.data_id) {
+        .Some(mi) => {
+            if e.doc.meshes[mi].shape_keys.len() > 0u64 {
+                return false
+            }
+        }
+        .None => return false,
+    }
+    if has_animation(e, ob.data_id) {
+        return false
+    }
+    let i = 0u64
+    while i < ob.modifiers.len() {
+        if ob.modifiers[i].show_viewport {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn camera_is_ortho(data: ba_commands.dom.CameraData) -> bool {
+    if ba_commands.jv.eq_ci(data.cam_type, "ORTHO") {
+        return true
+    }
+    if ba_commands.jv.eq_ci(data.cam_type, "ORTHOGRAPHIC") {
+        return true
+    }
+    data.cam_type == "1"
+}
+
+priv fn world_for(engine: ba_commands.dom.NativeEngine, entity_transforms: std.BTreeMap<str, ba_commands.math.Mat4>, obj_name: str) -> ba_commands.math.Mat4 {
+    match entity_transforms.get_cloned(obj_name) {
+        .Some(m) => m,
+        .None => engine.world_matrix_of(obj_name),
+    }
+}
+
+priv fn hash_mesh(
+    engine: ba_commands.dom.NativeEngine,
+    previous: Option<Snapshot>,
+    name: str,
+    mesh: ba_commands.dom.EvaluatedMesh,
+    ob: ba_commands.dom.ObjectData,
+    stamp: Option<RigidStamp>,
+    epoch: u64,
+) -> Result<(str, Vec<u8>), str> {
+    let prior = prior_mesh_info(previous, name)
+    let prior_hash = prior.0
+    let prior_bytes = prior.1
+    let prior_rigid = prior.2
+
+    if stamp is .Some(st) {
+        if prior_rigid is .Some(old_st) && st == old_st {
+            if prior_hash is .Some(h) && prior_bytes is .Some(b) {
+                return .Ok((h.clone(), b.clone()))
+            }
+        }
+    }
+
+    let authored: Option<ba_commands.dom.MeshGeometry> = if ob.modifiers.len() == 0u64 && ob.data_id != 0u64 {
+        match engine.mesh_idx_by_id(ob.data_id) {
+            .Some(mi) => .Some(engine.doc.meshes[mi].geom.clone()),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let bytes = match encode_geometry(mesh, authored) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+
+    if prior_hash is .Some(h) && prior_bytes is .Some(b) {
+        if ba_commands.jv.bytes_eq(b.view_of(), bytes.view_of()) {
+            return .Ok((h.clone(), b.clone()))
+        }
+    }
+    let hash = ba_commands.jv.blake3_hex(bytes.view_of())
+    .Ok((hash, bytes))
+}
+
+priv fn capture_after(engine: ba_commands.dom.NativeEngine, previous: Option<Snapshot>, epoch: u64) -> Result<Snapshot, str> {
+    let snap = engine.snapshot()
+    let scene_data = match engine.active_scene_data() {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e.to_str()),
+    }
+
+    let frame = scene_data.frame_current
+    let frame_start = scene_data.frame_start
+    let frame_end = scene_data.frame_end
+    let rs = scene_data.render
+    let fps_i = if rs.fps < 1i32 { 1i32 } else { rs.fps }
+    let fps_num = fps_i.to_f64()
+    let fb = rs.fps_base.to_f64()
+    let fps_base = if fb.is_finite() && fb > 0.0 { fb } else { 1.0 }
+    let fps = fps_num / fps_base
+    let rx_i = if rs.resolution_x < 1i32 { 1i32 } else { rs.resolution_x }
+    let ry_i = if rs.resolution_y < 1i32 { 1i32 } else { rs.resolution_y }
+    let res_x = rx_i.to_f64()
+    let res_y = ry_i.to_f64()
+    let ax_raw = rs.pixel_aspect_x.to_f64()
+    let asp_x = if ax_raw.is_finite() && ax_raw > 0.0 { ax_raw } else { 1.0 }
+    let ay_raw = rs.pixel_aspect_y.to_f64()
+    let asp_y = if ay_raw.is_finite() && ay_raw > 0.0 { ay_raw } else { 1.0 }
+    let aspect = (res_x * asp_x) / (res_y * asp_y)
+
+    let active_camera_name: Option<str> = match scene_data.camera {
+        .Some(c) => {
+            if c.len() > 0u64 { .Some(c.clone()) } else { .None }
+        }
+        .None => .None,
+    }
+
+    let entity_transforms = std.BTreeMap.new<str, ba_commands.math.Mat4>()
+    let ei = 0u64
+    while ei < snap.entities.len() {
+        let entity = snap.entities[ei]
+        let ename = entity.name.clone()
+        if ename.len() > 0u64 {
+            let m = affine_to_mat4(entity.transform)
+            let key = ename.clone()
+            entity_transforms.insert(move key, move m)
+        }
+        ei = ei + 1
+    }
+
+    let membership = collection_memberships(engine)
+    let entries = Vec.new<(u64, str, str)>()
+    let oi = 0u64
+    while oi < engine.doc.objects.len() {
+        let name = engine.doc.objects[oi].name.clone()
+        if membership.contains(name) {
+            let kind = engine.doc.objects[oi].obj_type.clone()
+            entries.push((oi, kind, name))
+        }
+        oi = oi + 1
+    }
+
+    let prev_outliner_ok = match previous {
+        .Some(old) => outliner_matches(old, entries),
+        .None => false,
+    }
+
+    let out = Snapshot {
+        scene: ba_commands.jv.null_v(),
+        objects: std.BTreeMap.new<str, std.json.Value>(),
+        meshes: std.BTreeMap.new<str, Vec<u8>>(),
+        outliner: Vec.new<std.json.Value>(),
+        rigid: std.BTreeMap.new<str, RigidStamp>(),
+        local_animation: true,
+    }
+
+    if prev_outliner_ok {
+        match previous {
+            .Some(old) => out.outliner = old.outliner.clone(),
+            .None => out.outliner = Vec.new<std.json.Value>(),
+        }
+    } else {
+        let rows = Vec.new<std.json.Value>()
+        let i = 0u64
+        while i < entries.len() {
+            let idx = entries[i].0
+            let name = entries[i].2.clone()
+            let kind = entries[i].1.clone()
+            let parent_opt = engine.doc.objects[idx].parent.clone()
+            let cols = match membership.get_cloned(name) {
+                .Some(v) => v,
+                .None => Vec.new<str>(),
+            }
+            let row = ba_commands.jv.obj()
+            let name_v = ba_commands.jv.str_v(name)
+            ba_commands.jv.set(mut row, "name", move name_v)
+            let kind_v = ba_commands.jv.str_v(kind)
+            ba_commands.jv.set(mut row, "object_type", move kind_v)
+            let parent_v = ba_commands.jv.opt_str_v(parent_opt)
+            ba_commands.jv.set(mut row, "parent", move parent_v)
+            let cols_v = ba_commands.jv.str_list_v(cols.view_of())
+            ba_commands.jv.set(mut row, "collections", move cols_v)
+            rows.push(row)
+            i = i + 1
+        }
+        out.outliner = rows
+    }
+
+    let eval_cameras = evaluated_cameras(engine)
+    let active_camera = ba_commands.jv.null_v()
+    let cameras = Vec.new<std.json.Value>()
+    let ci = 0u64
+    while ci < entries.len() {
+        let idx = entries[ci].0
+        let kind = entries[ci].1.clone()
+        let name = entries[ci].2.clone()
+        if !ba_commands.jv.eq_ci(kind, "CAMERA") {
+            ci = ci + 1
+            continue
+        }
+        let data_id = engine.doc.objects[idx].data_id
+        let cam_idx = match engine.camera_idx_by_id(data_id) {
+            .Some(k) => k,
+            .None => {
+                ci = ci + 1
+                continue
+            }
+        }
+        let data = engine.doc.cameras[cam_idx].clone()
+        let eval = match eval_cameras.get_cloned(name) {
+            .Some(c) => c,
+            .None => data,
+        }
+        let world = world_for(engine, entity_transforms, name)
+        let lens = std.f64.max(eval.lens.to_f64(), 1.0)
+        let sensor_w = std.f64.max(eval.sensor_width.to_f64(), 1.0)
+        let ortho_scale = std.f64.max(eval.ortho_scale.to_f64(), 1e-6)
+        let is_ortho = camera_is_ortho(eval)
+        let clip_start = std.f64.max(eval.clip_start.to_f64(), 1e-6)
+        let clip_end = std.f64.max(eval.clip_end.to_f64(), clip_start + 1.0)
+        let is_active = match active_camera_name {
+            .Some(an) => an == name,
+            .None => false,
+        }
+
+        if is_active {
+            let cam_obj = ba_commands.jv.obj()
+            let cam_name_v = ba_commands.jv.str_v(name)
+            ba_commands.jv.set(mut cam_obj, "name", move cam_name_v)
+            let lens_v = ba_commands.jv.f64_v(lens)
+            ba_commands.jv.set(mut cam_obj, "lens_mm", move lens_v)
+            let aspect_v = ba_commands.jv.f64_v(aspect)
+            ba_commands.jv.set(mut cam_obj, "aspect", move aspect_v)
+            let loc = ba_commands.math.Mat4.translation(world)
+            let loc_v = ba_commands.jv.f64_3_v([loc.x, loc.y, loc.z])
+            ba_commands.jv.set(mut cam_obj, "location", move loc_v)
+            let mw_v = mat4_json(world)
+            ba_commands.jv.set(mut cam_obj, "matrix_world", move mw_v)
+            active_camera = cam_obj
+        }
+
+        let row = ba_commands.jv.obj()
+        let row_name_v = ba_commands.jv.str_v(name)
+        ba_commands.jv.set(mut row, "name", move row_name_v)
+        let active_v = ba_commands.jv.bool_v(is_active)
+        ba_commands.jv.set(mut row, "is_active", move active_v)
+        let mw_v = mat4_json(world)
+        ba_commands.jv.set(mut row, "matrix_world", move mw_v)
+        let lens_v = ba_commands.jv.f64_v(lens)
+        ba_commands.jv.set(mut row, "lens_mm", move lens_v)
+        let sensor_v = ba_commands.jv.f64_v(sensor_w)
+        ba_commands.jv.set(mut row, "sensor_width_mm", move sensor_v)
+        let ortho_v = ba_commands.jv.f64_v(ortho_scale)
+        ba_commands.jv.set(mut row, "ortho_scale", move ortho_v)
+        let is_ortho_v = ba_commands.jv.bool_v(is_ortho)
+        ba_commands.jv.set(mut row, "is_ortho", move is_ortho_v)
+        let clip_s_v = ba_commands.jv.f64_v(clip_start)
+        ba_commands.jv.set(mut row, "clip_start", move clip_s_v)
+        let clip_e_v = ba_commands.jv.f64_v(clip_end)
+        ba_commands.jv.set(mut row, "clip_end", move clip_e_v)
+        cameras.push(row)
+        ci = ci + 1
+    }
+
+    let scene_obj = ba_commands.jv.obj()
+    ba_commands.jv.set(mut scene_obj, "camera", move active_camera)
+    let cameras_v = ba_commands.jv.list_v(move cameras)
+    ba_commands.jv.set(mut scene_obj, "cameras", move cameras_v)
+    let frame_v = ba_commands.jv.i32_v(frame)
+    ba_commands.jv.set(mut scene_obj, "frame", move frame_v)
+    let fs_v = ba_commands.jv.i32_v(frame_start)
+    ba_commands.jv.set(mut scene_obj, "frame_start", move fs_v)
+    let fe_v = ba_commands.jv.i32_v(frame_end)
+    ba_commands.jv.set(mut scene_obj, "frame_end", move fe_v)
+    let fps_v = ba_commands.jv.f64_v(fps)
+    ba_commands.jv.set(mut scene_obj, "fps", move fps_v)
+    let path_v = ba_commands.jv.str_v(engine.file_path())
+    ba_commands.jv.set(mut scene_obj, "blend_path", move path_v)
+    out.scene = scene_obj
+
+    let evaluated = match engine.evaluated_meshes() {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.to_str()),
+    }
+    let eval_by_name = std.BTreeMap.new<str, u64>()
+    let emi = 0u64
+    while emi < evaluated.len() {
+        let nm = evaluated[emi].name.clone()
+        let key = nm
+        eval_by_name.insert(move key, emi)
+        emi = emi + 1
+    }
+
+    let by_geometry = std.BTreeMap.new<str, str>()
+    let total = 0u64
+
+    let mi = 0u64
+    while mi < entries.len() {
+        let idx = entries[mi].0
+        let kind = entries[mi].1.clone()
+        let name = entries[mi].2.clone()
+        if !ba_commands.jv.eq_ci(kind, "MESH") {
+            mi = mi + 1
+            continue
+        }
+        let ob = engine.doc.objects[idx].clone()
+        if ob.hide_viewport || ob.hide_render {
+            mi = mi + 1
+            continue
+        }
+        let mesh_idx = match eval_by_name.get_cloned(name) {
+            .Some(mi2) => mi2,
+            .None => {
+                mi = mi + 1
+                continue
+            }
+        }
+        let mesh = evaluated[mesh_idx].clone()
+        if mesh.visibility == 0u32 || mesh.positions.len() == 0u64 || mesh.triangles.len() == 0u64 {
+            mi = mi + 1
+            continue
+        }
+
+        let stamp: Option<RigidStamp> = if rigid_mesh(engine, ob) {
+            .Some(RigidStamp {
+                epoch: epoch,
+                geometry: mesh.geometry,
+                vertices: mesh.positions.len(),
+                triangles: mesh.triangles.len(),
+            })
+        } else {
+            .None
+        }
+
+        let geom_key = hex16_of(mesh.geometry)
+        let hash = match by_geometry.get_cloned(geom_key) {
+            .Some(h) => h,
+            .None => {
+                let res = hash_mesh(engine, previous, name, mesh, ob, stamp, epoch)
+                let (h, bytes) = match res {
+                    .Ok(pair) => pair,
+                    .Err(e) => return .Err(e),
+                }
+                if !out.meshes.contains(h) {
+                    let new_total = match ba_commands.jv.add_u64(total, bytes.len()) {
+                        .Some(n) => n,
+                        .None => return .Err("scene too large"),
+                    }
+                    if new_total > ba_protocol.TOTAL {
+                        return .Err("scene too large")
+                    }
+                    total = new_total
+                    let mk = h.clone()
+                    out.meshes.insert(move mk, move bytes)
+                }
+                let gk = geom_key.clone()
+                let hv = h.clone()
+                by_geometry.insert(move gk, move hv)
+                h
+            }
+        }
+
+        let poly_count = mesh.triangles.len()
+        if stamp is .Some(st) {
+            let rk = name.clone()
+            out.rigid.insert(move rk, move st)
+        }
+
+        let world = affine_to_mat4(mesh.transform)
+        let row = out.outliner[mi]
+        let parent_v = ba_commands.jv.get_or_null(row, "parent")
+        let cols_v = ba_commands.jv.get_or_null(row, "collections")
+
+        let obj = ba_commands.jv.obj()
+        let name_v = ba_commands.jv.str_v(name)
+        ba_commands.jv.set(mut obj, "name", move name_v)
+        let visible_v = ba_commands.jv.bool_v(true)
+        ba_commands.jv.set(mut obj, "visible", move visible_v)
+        let kind_v = ba_commands.jv.str_v(kind)
+        ba_commands.jv.set(mut obj, "object_type", move kind_v)
+        ba_commands.jv.set(mut obj, "parent", move parent_v)
+        ba_commands.jv.set(mut obj, "collections", move cols_v)
+        let mw_v = mat4_json(world)
+        ba_commands.jv.set(mut obj, "matrix_world", move mw_v)
+        let hash_v = ba_commands.jv.str_v(hash)
+        ba_commands.jv.set(mut obj, "mesh_hash", move hash_v)
+        let rgba_v = ba_commands.jv.f32_4_v(ob.color)
+        ba_commands.jv.set(mut obj, "material_rgba", move rgba_v)
+        let pc_v = ba_commands.jv.u64_v(poly_count)
+        ba_commands.jv.set(mut obj, "poly_count", move pc_v)
+
+        let obj_key = name.clone()
+        out.objects.insert(move obj_key, move obj)
+        mi = mi + 1
+    }
+
+    .Ok(out)
+}

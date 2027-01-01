@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.physics.registry
+
+/// Scene custom property that holds the records as one JSON document.
+pub const PROPERTY: str = "ba_native_bakes"
+
+/// A modifier a bake switched off, with the visibility it had.
+pub struct Disabled {
+    pub object: str
+    pub modifier: str
+    pub show_viewport: bool
+    pub show_render: bool
+}
+
+/// The scene's record of one native bake.
+pub struct BakeRecord {
+    /// The spec's kind: CLOTH, SOFT_BODY or PARTICLE.
+    pub kind: str
+    /// The simulated object.
+    pub object: str
+    pub frame_start: i64
+    pub frame_end: i64
+    /// Cache files the bake wrote, as file names inside the cache's folder.
+    pub files: Vec<str>
+    pub disabled: Vec<Disabled>
+}
+
+priv fn active_scene_index(e: ba_commands.dom.NativeEngine) -> Option<u64> {
+    for i in 0..e.doc.scenes.len() {
+        if e.doc.scenes[i].name == e.doc.active_scene_name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Every record on the active scene; an unreadable property reads as none.
+pub fn records(e: ba_commands.dom.NativeEngine) -> Vec<BakeRecord> {
+    let idx: u64 = match active_scene_index(e) {
+        .Some(i) => i,
+        .None => return Vec.new<BakeRecord>(),
+    }
+    let prop_opt: Option<std.json.Value> = e.doc.scenes[idx].idprops.get_cloned(PROPERTY)
+    let prop: std.json.Value = match prop_opt {
+        .Some(v) => v,
+        .None => return Vec.new<BakeRecord>(),
+    }
+    let text: str = match prop {
+        .Str { value } => value,
+        _ => return Vec.new<BakeRecord>(),
+    }
+    let parsed: Result<std.json.Value, str> = ba_commands.jv.parse(text)
+    match parsed {
+        .Ok(v) => match decode_records(v) {
+            .Some(list) => list,
+            .None => Vec.new<BakeRecord>(),
+        },
+        .Err(_) => Vec.new<BakeRecord>(),
+    }
+}
+
+/// Replace the scene's records; an empty list removes the property.
+pub fn store(mut e: ba_commands.dom.NativeEngine, recs: [BakeRecord]) -> Result<(), ba_protocol.CommandError> {
+    let idx: u64 = match active_scene_index(e) {
+        .Some(i) => i,
+        .None => return .Err(ba_commands.jv.err_state("reading the active scene: no active scene")),
+    }
+    if recs.len() == 0 {
+        // By key, so a property that no longer reads as records is removed as well.
+        let has_prop: bool = e.doc.scenes[idx].idprops.contains(PROPERTY)
+        if has_prop {
+            e.doc.scenes[idx].idprops.remove(PROPERTY)
+        }
+        return .Ok(())
+    }
+    let root: std.json.Value = encode_records(recs)
+    let text: str = ba_commands.jv.encode(root)
+    let prop_val: std.json.Value = ba_commands.jv.str_v(text)
+    let key: str = PROPERTY.clone()
+    e.doc.scenes[idx].idprops.insert(move key, move prop_val)
+    .Ok(())
+}
+
+/// Add `rec`, replacing an earlier record of the same kind and object.
+pub fn record(mut e: ba_commands.dom.NativeEngine, move rec: BakeRecord) -> Result<(), ba_protocol.CommandError> {
+    let all: Vec<BakeRecord> = records(e)
+    let kept: Vec<BakeRecord> = Vec.new<BakeRecord>()
+    for i in 0..all.len() {
+        let other: BakeRecord = all[i].clone()
+        if other.kind != rec.kind || other.object != rec.object {
+            kept.push(other)
+        }
+    }
+    kept.push(rec)
+    store(mut e, kept.view_of())
+}
+
+/// Remove every record matching `kind` and `object`.
+pub fn remove_matching(mut e: ba_commands.dom.NativeEngine, kind: str, object: str) -> Result<(), ba_protocol.CommandError> {
+    let current: Vec<BakeRecord> = records(e)
+    let kept: Vec<BakeRecord> = Vec.new<BakeRecord>()
+    let changed: bool = false
+    for i in 0..current.len() {
+        let rec: BakeRecord = current[i].clone()
+        if rec.kind == kind && rec.object == object {
+            changed = true
+        } else {
+            kept.push(rec)
+        }
+    }
+    if changed {
+        store(mut e, kept.view_of())
+    } else {
+        .Ok(())
+    }
+}
+
+priv fn decode_records(value: std.json.Value) -> Option<Vec<BakeRecord>> {
+    match value {
+        .List { items } => {
+            let out: Vec<BakeRecord> = Vec.new<BakeRecord>()
+            for i in 0..items.len() {
+                let item: std.json.Value = items[i].clone()
+                match decode_record(item) {
+                    .Some(rec) => out.push(rec),
+                    .None => return .None,
+                }
+            }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+priv fn decode_record(v: std.json.Value) -> Option<BakeRecord> {
+    let kind: str = match ba_commands.jv.str_at(v, "kind") {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let object: str = match ba_commands.jv.str_at(v, "object") {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let frame_start: i64 = match ba_commands.jv.i64_at(v, "frame_start") {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let frame_end: i64 = match ba_commands.jv.i64_at(v, "frame_end") {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let files: Vec<str> = match ba_commands.jv.get(v, "files") {
+        .Some(fv) => match decode_file_list(fv) {
+            .Some(list) => list,
+            .None => return .None,
+        },
+        .None => Vec.new<str>(),
+    }
+    let disabled: Vec<Disabled> = match ba_commands.jv.get(v, "disabled") {
+        .Some(dv) => match decode_disabled_list(dv) {
+            .Some(list) => list,
+            .None => return .None,
+        },
+        .None => Vec.new<Disabled>(),
+    }
+    .Some(BakeRecord {
+        kind: kind
+        object: object
+        frame_start: frame_start
+        frame_end: frame_end
+        files: files
+        disabled: disabled
+    })
+}
+
+priv fn decode_file_list(fv: std.json.Value) -> Option<Vec<str>> {
+    match fv {
+        .List { items } => {
+            let out: Vec<str> = Vec.new<str>()
+            for i in 0..items.len() {
+                let item: std.json.Value = items[i].clone()
+                match item {
+                    .Str { value } => {
+                        if ba_commands.path.plain_file_name(value) {
+                            out.push(value.clone())
+                        }
+                    }
+                    _ => return .None,
+                }
+            }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+priv fn decode_disabled_list(dv: std.json.Value) -> Option<Vec<Disabled>> {
+    match dv {
+        .List { items } => {
+            let out: Vec<Disabled> = Vec.new<Disabled>()
+            for i in 0..items.len() {
+                let item: std.json.Value = items[i].clone()
+                match decode_disabled(item) {
+                    .Some(d) => out.push(d),
+                    .None => return .None,
+                }
+            }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+priv fn decode_disabled(v: std.json.Value) -> Option<Disabled> {
+    let object: str = match ba_commands.jv.str_at(v, "object") {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let modifier: str = match ba_commands.jv.str_at(v, "modifier") {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let show_viewport: bool = match ba_commands.jv.bool_at(v, "show_viewport") {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    let show_render: bool = match ba_commands.jv.bool_at(v, "show_render") {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    .Some(Disabled {
+        object: object
+        modifier: modifier
+        show_viewport: show_viewport
+        show_render: show_render
+    })
+}
+
+priv fn encode_records(recs: [BakeRecord]) -> std.json.Value {
+    let root: std.json.Value = ba_commands.jv.arr()
+    for i in 0..recs.len() {
+        let rec = recs[i]
+        let obj: std.json.Value = ba_commands.jv.obj()
+        let v_kind: std.json.Value = ba_commands.jv.str_v(rec.kind)
+        ba_commands.jv.set(mut obj, "kind", move v_kind)
+        let v_object: std.json.Value = ba_commands.jv.str_v(rec.object)
+        ba_commands.jv.set(mut obj, "object", move v_object)
+        let v_fs: std.json.Value = ba_commands.jv.i64_v(rec.frame_start)
+        ba_commands.jv.set(mut obj, "frame_start", move v_fs)
+        let v_fe: std.json.Value = ba_commands.jv.i64_v(rec.frame_end)
+        ba_commands.jv.set(mut obj, "frame_end", move v_fe)
+        let files_arr: std.json.Value = ba_commands.jv.arr()
+        for j in 0..rec.files.len() {
+            let f = rec.files[j]
+            let v_f: std.json.Value = ba_commands.jv.str_v(f)
+            ba_commands.jv.push(mut files_arr, move v_f)
+        }
+        ba_commands.jv.set(mut obj, "files", move files_arr)
+        let disabled_arr: std.json.Value = ba_commands.jv.arr()
+        for j in 0..rec.disabled.len() {
+            let d = rec.disabled[j]
+            let dobj: std.json.Value = ba_commands.jv.obj()
+            let v_do: std.json.Value = ba_commands.jv.str_v(d.object)
+            ba_commands.jv.set(mut dobj, "object", move v_do)
+            let v_dm: std.json.Value = ba_commands.jv.str_v(d.modifier)
+            ba_commands.jv.set(mut dobj, "modifier", move v_dm)
+            let v_dv: std.json.Value = ba_commands.jv.bool_v(d.show_viewport)
+            ba_commands.jv.set(mut dobj, "show_viewport", move v_dv)
+            let v_dr: std.json.Value = ba_commands.jv.bool_v(d.show_render)
+            ba_commands.jv.set(mut dobj, "show_render", move v_dr)
+            ba_commands.jv.push(mut disabled_arr, move dobj)
+        }
+        ba_commands.jv.set(mut obj, "disabled", move disabled_arr)
+        ba_commands.jv.push(mut root, move obj)
+    }
+    root
+}

@@ -1,0 +1,4166 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.dom
+
+// Core document lifecycle, scene/selection state, datablock CRUD, ID properties,
+// field edits, transforms and camera projection for the in-memory DOM engine.
+
+// ---------------------------------------------------------------------------
+// Internal helpers (all prefixed dd_)
+// ---------------------------------------------------------------------------
+
+priv fn dd_has_nul(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn dd_alloc_id(mut e: NativeEngine) -> u64 {
+    let id: u64 = if e.doc.next_id == 0u64 { 1u64 } else { e.doc.next_id }
+    e.doc.next_id = std.u64.saturating_add(id, 1u64)
+    id
+}
+
+priv fn dd_make_handle(e: NativeEngine, id: u64, kind: Kind) -> Handle {
+    Handle { id: id, kind: kind, generation: e.doc.generation, owner_id: id }
+}
+
+priv fn dd_owned_handle(e: NativeEngine, owner_id: u64, id: u64, kind: Kind) -> Handle {
+    Handle { id: id, kind: kind, generation: e.doc.generation, owner_id: owner_id }
+}
+
+priv fn dd_touch(mut e: NativeEngine) {
+    e.doc.generation = std.u64.saturating_add(e.doc.generation, 1u64)
+    e.doc_gen = std.u64.saturating_add(e.doc_gen, 1u64)
+    e.authored_rev_val = std.u64.saturating_add(e.authored_rev_val, 1u64)
+    e.snap_rev = std.u64.saturating_add(e.snap_rev, 1u64)
+    e.eval_dirty = true
+    e.cached_snap = .None
+    e.cached_save_rev = 0u64
+}
+
+priv fn dd_touch_frame(mut e: NativeEngine) {
+    e.snap_rev = std.u64.saturating_add(e.snap_rev, 1u64)
+    e.eval_dirty = true
+    e.cached_snap = .None
+    e.cached_save_rev = 0u64
+}
+
+priv fn dd_obj_idx_by_id(doc: MemDoc, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.objects.len() {
+        if doc.objects[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_obj_idx_by_name(doc: MemDoc, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.objects.len() {
+        if doc.objects[i].name == name { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_mesh_idx_by_id(doc: MemDoc, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.meshes.len() {
+        if doc.meshes[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_mesh_idx_by_name(doc: MemDoc, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.meshes.len() {
+        if doc.meshes[i].name == name { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_material_idx_by_id(doc: MemDoc, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.materials.len() {
+        if doc.materials[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_material_idx_by_name(doc: MemDoc, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.materials.len() {
+        if doc.materials[i].name == name { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_camera_idx_by_id(doc: MemDoc, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.cameras.len() {
+        if doc.cameras[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_light_idx_by_id(doc: MemDoc, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.lights.len() {
+        if doc.lights[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_world_idx_by_id(doc: MemDoc, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.worlds.len() {
+        if doc.worlds[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_armature_idx_by_id(doc: MemDoc, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.armatures.len() {
+        if doc.armatures[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_action_idx_by_id(doc: MemDoc, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.actions.len() {
+        if doc.actions[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_action_idx_by_name(doc: MemDoc, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.actions.len() {
+        if doc.actions[i].name == name { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_collection_idx_by_id(doc: MemDoc, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.collections.len() {
+        if doc.collections[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_collection_idx_by_name(doc: MemDoc, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.collections.len() {
+        if doc.collections[i].name == name { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_image_idx_by_id(doc: MemDoc, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.images.len() {
+        if doc.images[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_image_idx_by_name(doc: MemDoc, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.images.len() {
+        if doc.images[i].name == name { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_pointcloud_idx_by_id(doc: MemDoc, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.pointclouds.len() {
+        if doc.pointclouds[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_curves_idx_by_id(doc: MemDoc, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.curves.len() {
+        if doc.curves[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_volume_idx_by_id(doc: MemDoc, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.volumes.len() {
+        if doc.volumes[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_text_idx_by_id(doc: MemDoc, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.texts.len() {
+        if doc.texts[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_library_idx_by_id(doc: MemDoc, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.libraries.len() {
+        if doc.libraries[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_scene_idx_by_id(doc: MemDoc, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.scenes.len() {
+        if doc.scenes[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_node_group_idx_by_id(doc: MemDoc, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.node_groups.len() {
+        if doc.node_groups[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_node_group_idx_by_name(doc: MemDoc, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.node_groups.len() {
+        if doc.node_groups[i].name == name { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_active_scene_idx_opt(doc: MemDoc) -> Option<u64> {
+    if doc.active_scene_name.len() > 0u64 {
+        let i: u64 = 0u64
+        while i < doc.scenes.len() {
+            if doc.scenes[i].name == doc.active_scene_name { return .Some(i) }
+            i = i + 1u64
+        }
+    }
+    if doc.scenes.len() > 0u64 { return .Some(0u64) }
+    .None
+}
+
+priv fn dd_handle_exists(e: NativeEngine, h: Handle) -> bool {
+    if h.id == 0u64 { return false }
+    if h.kind == Kind.Scene { return dd_scene_idx_by_id(e.doc, h.id) is .Some(_) }
+    if h.kind == Kind.Object { return dd_obj_idx_by_id(e.doc, h.id) is .Some(_) }
+    if h.kind == Kind.Mesh { return dd_mesh_idx_by_id(e.doc, h.id) is .Some(_) }
+    if h.kind == Kind.Material { return dd_material_idx_by_id(e.doc, h.id) is .Some(_) }
+    if h.kind == Kind.ShaderNodeTree || h.kind == Kind.NodeGroup {
+        return dd_node_group_idx_by_id(e.doc, h.id) is .Some(_)
+    }
+    if h.kind == Kind.Camera { return dd_camera_idx_by_id(e.doc, h.id) is .Some(_) }
+    if h.kind == Kind.Light { return dd_light_idx_by_id(e.doc, h.id) is .Some(_) }
+    if h.kind == Kind.Collection { return dd_collection_idx_by_id(e.doc, h.id) is .Some(_) }
+    if h.kind == Kind.Armature { return dd_armature_idx_by_id(e.doc, h.id) is .Some(_) }
+    if h.kind == Kind.Action { return dd_action_idx_by_id(e.doc, h.id) is .Some(_) }
+    if h.kind == Kind.Image { return dd_image_idx_by_id(e.doc, h.id) is .Some(_) }
+    if h.kind == Kind.World { return dd_world_idx_by_id(e.doc, h.id) is .Some(_) }
+    if h.kind == Kind.Text { return dd_text_idx_by_id(e.doc, h.id) is .Some(_) }
+    if h.kind == Kind.Volume { return dd_volume_idx_by_id(e.doc, h.id) is .Some(_) }
+    if h.kind == Kind.PointCloud { return dd_pointcloud_idx_by_id(e.doc, h.id) is .Some(_) }
+    if h.kind == Kind.Curves || h.kind == Kind.Curve {
+        return dd_curves_idx_by_id(e.doc, h.id) is .Some(_)
+    }
+    if h.kind == Kind.Library { return dd_library_idx_by_id(e.doc, h.id) is .Some(_) }
+    if h.kind == Kind.Modifier {
+        let oi: Option<u64> = dd_obj_idx_by_id(e.doc, h.owner_id)
+        match oi {
+            .Some(i) => {
+                let k: u64 = 0u64
+                while k < e.doc.objects[i].modifiers.len() {
+                    if e.doc.objects[i].modifiers[k].id == h.id { return true }
+                    k = k + 1u64
+                }
+    return false
+            },
+            .None => return false
+        }
+    }
+    if h.kind == Kind.Constraint {
+        let oi: Option<u64> = dd_obj_idx_by_id(e.doc, h.owner_id)
+        match oi {
+            .Some(i) => {
+                let k: u64 = 0u64
+                while k < e.doc.objects[i].constraints.len() {
+                    if e.doc.objects[i].constraints[k].id == h.id { return true }
+                    k = k + 1u64
+                }
+    return false
+            },
+            .None => return false
+        }
+    }
+    if h.kind == Kind.PoseBone {
+        let oi: Option<u64> = dd_obj_idx_by_id(e.doc, h.owner_id)
+        match oi {
+            .Some(i) => return h.id >= 1u64 && h.id - 1u64 < e.doc.objects[i].pose_bones.len(),
+            .None => return false
+        }
+    }
+    if h.kind == Kind.VertexGroup {
+        let oi: Option<u64> = dd_obj_idx_by_id(e.doc, h.owner_id)
+        match oi {
+            .Some(i) => return h.id >= 1u64 && h.id - 1u64 < e.doc.objects[i].vertex_groups.len(),
+            .None => return false
+        }
+    }
+    if h.kind == Kind.ShapeKey {
+        let mi: Option<u64> = dd_mesh_idx_by_id(e.doc, h.owner_id)
+        match mi {
+            .Some(i) => return h.id >= 1u64 && h.id - 1u64 < e.doc.meshes[i].shape_keys.len(),
+            .None => return false
+        }
+    }
+    if h.kind == Kind.TimeMarker {
+        let si: Option<u64> = dd_scene_idx_by_id(e.doc, h.owner_id)
+        match si {
+            .Some(i) => return h.id >= 1u64 && h.id - 1u64 < e.doc.scenes[i].markers.len(),
+            .None => return false
+        }
+    }
+    if h.kind == Kind.Node {
+        let i: u64 = 0u64
+        while i < e.doc.node_groups.len() {
+            let k: u64 = 0u64
+            while k < e.doc.node_groups[i].nodes.len() {
+                if e.doc.node_groups[i].nodes[k].id == h.id { return true }
+                k = k + 1u64
+            }
+            i = i + 1u64
+        }
+    return false
+    }
+    if h.kind == Kind.ViewLayer {
+        return dd_active_scene_idx_opt(e.doc) is .Some(_)
+    }
+    false
+}
+
+priv fn dd_require_handle(e: NativeEngine, h: Handle) -> Result<(), ShimError> {
+    if dd_handle_exists(e, h) { return .Ok(()) }
+    .Err(ShimError.removed("${h.kind.as_str()} handle no longer exists"))
+}
+
+priv fn dd_library_for_handle(e: NativeEngine, h: Handle) -> Option<str> {
+    if h.kind == Kind.Object { match dd_obj_idx_by_id(e.doc, h.id) { .Some(i) => return e.doc.objects[i].library.clone(), .None => return .None } }
+    if h.kind == Kind.Mesh { match dd_mesh_idx_by_id(e.doc, h.id) { .Some(i) => return e.doc.meshes[i].library.clone(), .None => return .None } }
+    if h.kind == Kind.Material { match dd_material_idx_by_id(e.doc, h.id) { .Some(i) => return e.doc.materials[i].library.clone(), .None => return .None } }
+    if h.kind == Kind.Camera { match dd_camera_idx_by_id(e.doc, h.id) { .Some(i) => return e.doc.cameras[i].library.clone(), .None => return .None } }
+    if h.kind == Kind.Light { match dd_light_idx_by_id(e.doc, h.id) { .Some(i) => return e.doc.lights[i].library.clone(), .None => return .None } }
+    if h.kind == Kind.World { match dd_world_idx_by_id(e.doc, h.id) { .Some(i) => return e.doc.worlds[i].library.clone(), .None => return .None } }
+    if h.kind == Kind.Armature { match dd_armature_idx_by_id(e.doc, h.id) { .Some(i) => return e.doc.armatures[i].library.clone(), .None => return .None } }
+    if h.kind == Kind.Action { match dd_action_idx_by_id(e.doc, h.id) { .Some(i) => return e.doc.actions[i].library.clone(), .None => return .None } }
+    if h.kind == Kind.Collection { match dd_collection_idx_by_id(e.doc, h.id) { .Some(i) => return e.doc.collections[i].library.clone(), .None => return .None } }
+    if h.kind == Kind.Image { match dd_image_idx_by_id(e.doc, h.id) { .Some(i) => return e.doc.images[i].library.clone(), .None => return .None } }
+    if h.kind == Kind.Text { match dd_text_idx_by_id(e.doc, h.id) { .Some(i) => return e.doc.texts[i].library.clone(), .None => return .None } }
+    if h.kind == Kind.Volume { match dd_volume_idx_by_id(e.doc, h.id) { .Some(i) => return e.doc.volumes[i].library.clone(), .None => return .None } }
+    if h.kind == Kind.PointCloud { match dd_pointcloud_idx_by_id(e.doc, h.id) { .Some(i) => return e.doc.pointclouds[i].library.clone(), .None => return .None } }
+    if h.kind == Kind.Curves || h.kind == Kind.Curve { match dd_curves_idx_by_id(e.doc, h.id) { .Some(i) => return e.doc.curves[i].library.clone(), .None => return .None } }
+    .None
+}
+
+priv fn dd_is_override_handle(e: NativeEngine, h: Handle) -> bool {
+    if h.kind == Kind.Object { match dd_obj_idx_by_id(e.doc, h.id) { .Some(i) => return e.doc.objects[i].is_override, .None => return false } }
+    if h.kind == Kind.Collection { match dd_collection_idx_by_id(e.doc, h.id) { .Some(i) => return e.doc.collections[i].is_override, .None => return false } }
+    false
+}
+
+priv fn dd_require_writable(e: NativeEngine, h: Handle) -> Result<(), ShimError> {
+    match dd_library_for_handle(e, h) {
+        .Some(_) => {
+            if !dd_is_override_handle(e, h) {
+                return .Err(ShimError.linked("linked datablock: create a local override first"))
+            }
+        },
+        .None => {}
+    }
+    .Ok(())
+}
+
+priv fn dd_name_of_handle(e: NativeEngine, h: Handle) -> Result<str, ShimError> {
+    if h.kind == Kind.Scene { match dd_scene_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.scenes[i].name.clone()), .None => return .Err(ShimError.removed("Scene handle no longer exists")) } }
+    if h.kind == Kind.Object { match dd_obj_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.objects[i].name.clone()), .None => return .Err(ShimError.removed("Object handle no longer exists")) } }
+    if h.kind == Kind.Mesh { match dd_mesh_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.meshes[i].name.clone()), .None => return .Err(ShimError.removed("Mesh handle no longer exists")) } }
+    if h.kind == Kind.Material { match dd_material_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.materials[i].name.clone()), .None => return .Err(ShimError.removed("Material handle no longer exists")) } }
+    if h.kind == Kind.ShaderNodeTree || h.kind == Kind.NodeGroup { match dd_node_group_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.node_groups[i].name.clone()), .None => return .Err(ShimError.removed("NodeTree handle no longer exists")) } }
+    if h.kind == Kind.Camera { match dd_camera_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.cameras[i].name.clone()), .None => return .Err(ShimError.removed("Camera handle no longer exists")) } }
+    if h.kind == Kind.Light { match dd_light_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.lights[i].name.clone()), .None => return .Err(ShimError.removed("Light handle no longer exists")) } }
+    if h.kind == Kind.Collection { match dd_collection_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.collections[i].name.clone()), .None => return .Err(ShimError.removed("Collection handle no longer exists")) } }
+    if h.kind == Kind.Armature { match dd_armature_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.armatures[i].name.clone()), .None => return .Err(ShimError.removed("Armature handle no longer exists")) } }
+    if h.kind == Kind.Action { match dd_action_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.actions[i].name.clone()), .None => return .Err(ShimError.removed("Action handle no longer exists")) } }
+    if h.kind == Kind.Image { match dd_image_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.images[i].name.clone()), .None => return .Err(ShimError.removed("Image handle no longer exists")) } }
+    if h.kind == Kind.World { match dd_world_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.worlds[i].name.clone()), .None => return .Err(ShimError.removed("World handle no longer exists")) } }
+    if h.kind == Kind.Text { match dd_text_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.texts[i].name.clone()), .None => return .Err(ShimError.removed("Text handle no longer exists")) } }
+    if h.kind == Kind.Volume { match dd_volume_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.volumes[i].name.clone()), .None => return .Err(ShimError.removed("Volume handle no longer exists")) } }
+    if h.kind == Kind.PointCloud { match dd_pointcloud_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.pointclouds[i].name.clone()), .None => return .Err(ShimError.removed("PointCloud handle no longer exists")) } }
+    if h.kind == Kind.Curves || h.kind == Kind.Curve { match dd_curves_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.curves[i].name.clone()), .None => return .Err(ShimError.removed("Curves handle no longer exists")) } }
+    if h.kind == Kind.Library { match dd_library_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.libraries[i].name.clone()), .None => return .Err(ShimError.removed("Library handle no longer exists")) } }
+    if h.kind == Kind.ViewLayer {
+        if dd_active_scene_idx_opt(e.doc) is .Some(_) { return .Ok(e.active_view_layer.clone()) }
+    return .Err(ShimError.missing("no view layer"))
+    }
+    if h.kind == Kind.Modifier {
+        match dd_obj_idx_by_id(e.doc, h.owner_id) {
+            .Some(oi) => {
+                let k: u64 = 0u64
+                while k < e.doc.objects[oi].modifiers.len() {
+                    if e.doc.objects[oi].modifiers[k].id == h.id { return .Ok(e.doc.objects[oi].modifiers[k].name.clone()) }
+                    k = k + 1u64
+                }
+            },
+            .None => {}
+        }
+    return .Err(ShimError.removed("Modifier handle no longer exists"))
+    }
+    if h.kind == Kind.Constraint {
+        match dd_obj_idx_by_id(e.doc, h.owner_id) {
+            .Some(oi) => {
+                let k: u64 = 0u64
+                while k < e.doc.objects[oi].constraints.len() {
+                    if e.doc.objects[oi].constraints[k].id == h.id { return .Ok(e.doc.objects[oi].constraints[k].name.clone()) }
+                    k = k + 1u64
+                }
+            },
+            .None => {}
+        }
+    return .Err(ShimError.removed("Constraint handle no longer exists"))
+    }
+    if h.kind == Kind.PoseBone {
+        match dd_obj_idx_by_id(e.doc, h.owner_id) {
+            .Some(oi) => {
+                if h.id >= 1u64 && h.id - 1u64 < e.doc.objects[oi].pose_bones.len() { return .Ok(e.doc.objects[oi].pose_bones[h.id - 1u64].name.clone()) }
+            },
+            .None => {}
+        }
+    return .Err(ShimError.removed("PoseBone handle no longer exists"))
+    }
+    if h.kind == Kind.VertexGroup {
+        match dd_obj_idx_by_id(e.doc, h.owner_id) {
+            .Some(oi) => {
+                if h.id >= 1u64 && h.id - 1u64 < e.doc.objects[oi].vertex_groups.len() { return .Ok(e.doc.objects[oi].vertex_groups[h.id - 1u64].name.clone()) }
+            },
+            .None => {}
+        }
+    return .Err(ShimError.removed("VertexGroup handle no longer exists"))
+    }
+    if h.kind == Kind.ShapeKey {
+        match dd_mesh_idx_by_id(e.doc, h.owner_id) {
+            .Some(mi) => {
+                if h.id >= 1u64 && h.id - 1u64 < e.doc.meshes[mi].shape_keys.len() { return .Ok(e.doc.meshes[mi].shape_keys[h.id - 1u64].name.clone()) }
+            },
+            .None => {}
+        }
+    return .Err(ShimError.removed("ShapeKey handle no longer exists"))
+    }
+    if h.kind == Kind.TimeMarker {
+        match dd_scene_idx_by_id(e.doc, h.owner_id) {
+            .Some(si) => {
+                if h.id >= 1u64 && h.id - 1u64 < e.doc.scenes[si].markers.len() { return .Ok(e.doc.scenes[si].markers[h.id - 1u64].name.clone()) }
+            },
+            .None => {}
+        }
+    return .Err(ShimError.removed("TimeMarker handle no longer exists"))
+    }
+    if h.kind == Kind.Node {
+        let i: u64 = 0u64
+        while i < e.doc.node_groups.len() {
+            let k: u64 = 0u64
+            while k < e.doc.node_groups[i].nodes.len() {
+                if e.doc.node_groups[i].nodes[k].id == h.id { return .Ok(e.doc.node_groups[i].nodes[k].name.clone()) }
+                k = k + 1u64
+            }
+            i = i + 1u64
+        }
+    return .Err(ShimError.removed("Node handle no longer exists"))
+    }
+    .Err(ShimError.removed("${h.kind.as_str()} handle no longer exists"))
+}
+
+priv fn dd_default_name(kind: Kind) -> str {
+    if kind == Kind.Scene { return "Scene" }
+    if kind == Kind.Object { return "Object" }
+    if kind == Kind.Mesh { return "Mesh" }
+    if kind == Kind.Material { return "Material" }
+    if kind == Kind.ShaderNodeTree { return "NodeTree" }
+    if kind == Kind.NodeGroup { return "NodeGroup" }
+    if kind == Kind.Camera { return "Camera" }
+    if kind == Kind.Light { return "Light" }
+    if kind == Kind.Collection { return "Collection" }
+    if kind == Kind.Armature { return "Armature" }
+    if kind == Kind.Action { return "Action" }
+    if kind == Kind.Image { return "Image" }
+    if kind == Kind.World { return "World" }
+    if kind == Kind.Text { return "Text" }
+    if kind == Kind.Font { return "Font" }
+    if kind == Kind.Volume { return "Volume" }
+    if kind == Kind.PointCloud { return "PointCloud" }
+    if kind == Kind.Curves { return "Curves" }
+    if kind == Kind.Curve { return "Curve" }
+    if kind == Kind.Library { return "Library" }
+    "ID"
+}
+
+priv fn dd_truncate_utf8(s: str, max_len: u64) -> str {
+    if s.len() <= max_len { return s.clone() }
+    let end: u64 = max_len
+    while end > 0u64 && !s.is_char_boundary(end) {
+        end = end - 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn dd_pad3(n: u64) -> str {
+    if n < 10u64 { return "00${n}" }
+    if n < 100u64 { return "0${n}" }
+    "${n}"
+}
+
+priv fn dd_kind_names(doc: MemDoc, kind: Kind) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    if kind == Kind.Scene {
+        while i < doc.scenes.len() {
+            out.push(doc.scenes[i].name.clone())
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Object {
+        while i < doc.objects.len() {
+            out.push(doc.objects[i].name.clone())
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Mesh {
+        while i < doc.meshes.len() {
+            out.push(doc.meshes[i].name.clone())
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Material {
+        while i < doc.materials.len() {
+            out.push(doc.materials[i].name.clone())
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.ShaderNodeTree || kind == Kind.NodeGroup {
+        while i < doc.node_groups.len() {
+            out.push(doc.node_groups[i].name.clone())
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Camera {
+        while i < doc.cameras.len() {
+            out.push(doc.cameras[i].name.clone())
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Light {
+        while i < doc.lights.len() {
+            out.push(doc.lights[i].name.clone())
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Collection {
+        while i < doc.collections.len() {
+            out.push(doc.collections[i].name.clone())
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Armature {
+        while i < doc.armatures.len() {
+            out.push(doc.armatures[i].name.clone())
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Action {
+        while i < doc.actions.len() {
+            out.push(doc.actions[i].name.clone())
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Image {
+        while i < doc.images.len() {
+            out.push(doc.images[i].name.clone())
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.World {
+        while i < doc.worlds.len() {
+            out.push(doc.worlds[i].name.clone())
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Text {
+        while i < doc.texts.len() {
+            out.push(doc.texts[i].name.clone())
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Volume {
+        while i < doc.volumes.len() {
+            out.push(doc.volumes[i].name.clone())
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.PointCloud {
+        while i < doc.pointclouds.len() {
+            out.push(doc.pointclouds[i].name.clone())
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Curves || kind == Kind.Curve {
+        while i < doc.curves.len() {
+            out.push(doc.curves[i].name.clone())
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Library {
+        while i < doc.libraries.len() {
+            out.push(doc.libraries[i].name.clone())
+            i = i + 1u64
+        }
+    return out
+    }
+    out
+}
+
+priv fn dd_name_in_list(xs: Vec<str>, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == name { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn dd_json_f32_3(v: std.json.Value) -> Result<[f32; 3], ShimError> {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 { return .Err(ShimError.value("expected 3 numbers")) }
+            let a: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            let i: u64 = 0u64
+            while i < 3u64 {
+                match items[i].as_f64() {
+                    .Some(x) => {
+                        let xf: f32 = x.to_f32()
+                        if !std.f32.is_finite(xf) { return .Err(ShimError.value("non-finite number")) }
+                        a[i] = xf
+                    },
+                    .None => return .Err(ShimError.value("expected a number"))
+                }
+                i = i + 1u64
+            }
+    return .Ok(a)
+        },
+        _ => return .Err(ShimError.value("expected an array of 3 numbers"))
+    }
+}
+
+priv fn dd_json_f32_4(v: std.json.Value) -> Result<[f32; 4], ShimError> {
+    match v {
+        .List { items } => {
+            if items.len() != 4u64 { return .Err(ShimError.value("expected 4 numbers")) }
+            let a: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            let i: u64 = 0u64
+            while i < 4u64 {
+                match items[i].as_f64() {
+                    .Some(x) => {
+                        let xf: f32 = x.to_f32()
+                        if !std.f32.is_finite(xf) { return .Err(ShimError.value("non-finite number")) }
+                        a[i] = xf
+                    },
+                    .None => return .Err(ShimError.value("expected a number"))
+                }
+                i = i + 1u64
+            }
+    return .Ok(a)
+        },
+        _ => return .Err(ShimError.value("expected an array of 4 numbers"))
+    }
+}
+
+priv fn dd_json_bool(v: std.json.Value) -> Result<bool, ShimError> {
+    match v.as_bool() {
+        .Some(b) => .Ok(b),
+        .None => .Err(ShimError.value("expected a boolean"))
+    }
+}
+
+priv fn dd_json_str(v: std.json.Value) -> Result<str, ShimError> {
+    match v.as_str() {
+        .Some(s) => .Ok(s),
+        .None => .Err(ShimError.value("expected a string"))
+    }
+}
+
+priv fn dd_json_f32(v: std.json.Value) -> Result<f32, ShimError> {
+    match v.as_f64() {
+        .Some(x) => {
+            let xf: f32 = x.to_f32()
+            if !std.f32.is_finite(xf) { return .Err(ShimError.value("expected a finite number")) }
+            .Ok(xf)
+        },
+        .None => .Err(ShimError.value("expected a number"))
+    }
+}
+
+priv fn dd_json_i32(v: std.json.Value) -> Result<i32, ShimError> {
+    match v.as_i64() {
+        .Some(n) => {
+            if n < -2147483648i64 || n > 2147483647i64 { return .Err(ShimError.range("integer out of 32-bit range")) }
+            .Ok(n.to_i32())
+        },
+        .None => .Err(ShimError.value("expected an integer"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transform helpers
+// ---------------------------------------------------------------------------
+
+priv fn dd_quat_of_object(obj: ObjectData) -> ba_commands.math.Quat {
+    if obj.rotation_mode == "QUATERNION" {
+        return ba_commands.math.Quat.from_wxyz_f32(obj.rotation_quaternion)
+    }
+    if obj.rotation_mode == "AXIS_ANGLE" {
+        let angle: f64 = obj.rotation_axis_angle[0].to_f64()
+        let axis = ba_commands.math.Vec3.new(
+            obj.rotation_axis_angle[1].to_f64(),
+            obj.rotation_axis_angle[2].to_f64(),
+            obj.rotation_axis_angle[3].to_f64(),
+        )
+        return ba_commands.math.Quat.from_axis_angle(axis, angle)
+    }
+    let e = ba_commands.math.Vec3.new(
+        obj.rotation_euler[0].to_f64(),
+        obj.rotation_euler[1].to_f64(),
+        obj.rotation_euler[2].to_f64(),
+    )
+    let mode: str = if obj.rotation_mode.len() > 0u64 { obj.rotation_mode.clone() } else { "XYZ" }
+    ba_commands.math.Quat.from_euler(e, mode)
+}
+
+priv fn dd_local_matrix_obj(obj: ObjectData) -> ba_commands.math.Mat4 {
+    let t = ba_commands.math.Vec3.from_f32(obj.location)
+    let s = ba_commands.math.Vec3.from_f32(obj.scale)
+    let q = dd_quat_of_object(obj)
+    ba_commands.math.Mat4.from_trs(t, q, s)
+}
+
+priv fn dd_parent_inverse_matrix(obj: ObjectData) -> ba_commands.math.Mat4 {
+    let vals: [f32; 16] = obj.matrix_parent_inverse
+    let all_zero: bool = true
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if vals[i] != 0.0f32 { all_zero = false }
+        i = i + 1u64
+    }
+    if all_zero { return ba_commands.math.Mat4.identity() }
+    ba_commands.math.Mat4.from_rows_f32(vals)
+}
+
+priv fn dd_vec_has_u64(xs: Vec<u64>, needle: u64) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn dd_world_matrix_guarded(doc: MemDoc, oi: u64, visited: Vec<u64>) -> ba_commands.math.Mat4 {
+    if dd_vec_has_u64(visited.clone(), oi) {
+        return dd_local_matrix_obj(doc.objects[oi].clone())
+    }
+    let obj = doc.objects[oi].clone()
+    match obj.matrix_world_override {
+        .Some(m) => return ba_commands.math.Mat4.from_rows_f32(m),
+        .None => {}
+    }
+    let local = dd_local_matrix_obj(obj.clone())
+    match obj.parent {
+        .Some(pname) => {
+            match dd_obj_idx_by_name(doc, pname.clone()) {
+                .Some(pi) => {
+                    if pi == oi { return local }
+                    let now: Vec<u64> = visited.clone()
+                    now.push(oi)
+                    let pw = dd_world_matrix_guarded(doc, pi, now)
+                    let pinv = dd_parent_inverse_matrix(obj.clone())
+                    ba_commands.math.Mat4.mul(pw, ba_commands.math.Mat4.mul(pinv, local))
+                },
+                .None => local
+            }
+        },
+        .None => local
+    }
+}
+
+priv fn dd_world_matrix_of_obj(doc: MemDoc, oi: u64) -> ba_commands.math.Mat4 {
+    dd_world_matrix_guarded(doc, oi, Vec.new<u64>())
+}
+
+priv fn dd_scene_object_names(doc: MemDoc) -> Vec<str> {
+    let out = Vec.new<str>()
+    let si_opt: Option<u64> = dd_active_scene_idx_opt(doc)
+    match si_opt {
+        .Some(si) => {
+            let master: str = doc.scenes[si].master_collection.clone()
+            let seen_coll = Vec.new<str>()
+            let seen_obj = Vec.new<str>()
+            dd_collect_scene_objects(doc, master, mut seen_coll, mut seen_obj, mut out)
+        },
+        .None => {}
+    }
+    out
+}
+
+priv fn dd_collect_scene_objects(doc: MemDoc, cname: str, mut seen_coll: Vec<str>, mut seen_obj: Vec<str>, mut out: Vec<str>) {
+    if dd_name_in_list(seen_coll.clone(), cname.clone()) { return }
+    seen_coll.push(cname.clone())
+    match dd_collection_idx_by_name(doc, cname.clone()) {
+        .Some(ci) => {
+            let c = doc.collections[ci].clone()
+            let i: u64 = 0u64
+            while i < c.objects.len() {
+                let nm: str = c.objects[i].clone()
+                if !dd_name_in_list(seen_obj.clone(), nm.clone()) {
+                    if dd_obj_idx_by_name(doc, nm.clone()) is .Some(_) {
+                        seen_obj.push(nm.clone())
+                        out.push(nm)
+                    }
+                }
+                i = i + 1u64
+            }
+            let k: u64 = 0u64
+            while k < c.children.len() {
+                let child: str = c.children[k].clone()
+                dd_collect_scene_objects(doc, child, mut seen_coll, mut seen_obj, mut out)
+                k = k + 1u64
+            }
+        },
+        .None => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ID property helpers
+// ---------------------------------------------------------------------------
+
+priv fn dd_validate_idprop_key(key: str) -> Result<(), ShimError> {
+    if key.len() == 0u64 { return .Err(ShimError.invalid("ID property name must not be empty")) }
+    if key.len() >= 64u64 { return .Err(ShimError.invalid("ID property names are at most 63 bytes")) }
+    if dd_has_nul(key) { return .Err(ShimError.invalid("ID property name contains a NUL byte")) }
+    .Ok(())
+}
+
+priv fn dd_idprop_get_map(e: NativeEngine, h: Handle, key: str) -> Result<Option<std.json.Value>, ShimError> {
+    if h.kind == Kind.Object { match dd_obj_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.objects[i].idprops.get_cloned(key)), .None => return .Err(ShimError.removed("Object handle no longer exists")) } }
+    if h.kind == Kind.Mesh { match dd_mesh_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.meshes[i].idprops.get_cloned(key)), .None => return .Err(ShimError.removed("Mesh handle no longer exists")) } }
+    if h.kind == Kind.Material { match dd_material_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.materials[i].idprops.get_cloned(key)), .None => return .Err(ShimError.removed("Material handle no longer exists")) } }
+    if h.kind == Kind.Camera { match dd_camera_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.cameras[i].idprops.get_cloned(key)), .None => return .Err(ShimError.removed("Camera handle no longer exists")) } }
+    if h.kind == Kind.Light { match dd_light_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.lights[i].idprops.get_cloned(key)), .None => return .Err(ShimError.removed("Light handle no longer exists")) } }
+    if h.kind == Kind.World { match dd_world_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.worlds[i].idprops.get_cloned(key)), .None => return .Err(ShimError.removed("World handle no longer exists")) } }
+    if h.kind == Kind.Armature { match dd_armature_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.armatures[i].idprops.get_cloned(key)), .None => return .Err(ShimError.removed("Armature handle no longer exists")) } }
+    if h.kind == Kind.Action { match dd_action_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.actions[i].idprops.get_cloned(key)), .None => return .Err(ShimError.removed("Action handle no longer exists")) } }
+    if h.kind == Kind.Collection { match dd_collection_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.collections[i].idprops.get_cloned(key)), .None => return .Err(ShimError.removed("Collection handle no longer exists")) } }
+    if h.kind == Kind.Scene { match dd_scene_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.scenes[i].idprops.get_cloned(key)), .None => return .Err(ShimError.removed("Scene handle no longer exists")) } }
+    if h.kind == Kind.Image { match dd_image_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.images[i].idprops.get_cloned(key)), .None => return .Err(ShimError.removed("Image handle no longer exists")) } }
+    if h.kind == Kind.Volume { match dd_volume_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.volumes[i].idprops.get_cloned(key)), .None => return .Err(ShimError.removed("Volume handle no longer exists")) } }
+    if h.kind == Kind.PointCloud { match dd_pointcloud_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.pointclouds[i].idprops.get_cloned(key)), .None => return .Err(ShimError.removed("PointCloud handle no longer exists")) } }
+    if h.kind == Kind.Curves || h.kind == Kind.Curve { match dd_curves_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.curves[i].idprops.get_cloned(key)), .None => return .Err(ShimError.removed("Curves handle no longer exists")) } }
+    if h.kind == Kind.Modifier {
+        match dd_obj_idx_by_id(e.doc, h.owner_id) {
+            .Some(oi) => {
+                let k: u64 = 0u64
+                while k < e.doc.objects[oi].modifiers.len() {
+                    if e.doc.objects[oi].modifiers[k].id == h.id { return .Ok(e.doc.objects[oi].modifiers[k].idprops.get_cloned(key)) }
+                    k = k + 1u64
+                }
+            },
+            .None => {}
+        }
+    return .Err(ShimError.removed("Modifier handle no longer exists"))
+    }
+    if h.kind == Kind.PoseBone {
+        match dd_obj_idx_by_id(e.doc, h.owner_id) {
+            .Some(oi) => {
+                if h.id >= 1u64 && h.id - 1u64 < e.doc.objects[oi].pose_bones.len() { return .Ok(e.doc.objects[oi].pose_bones[h.id - 1u64].idprops.get_cloned(key)) }
+            },
+            .None => {}
+        }
+    return .Err(ShimError.removed("PoseBone handle no longer exists"))
+    }
+    if h.kind == Kind.ShaderNodeTree || h.kind == Kind.NodeGroup {
+        match dd_node_group_idx_by_id(e.doc, h.id) {
+            .Some(i) => return .Ok(e.doc.node_groups[i].idprops.get_cloned(key)),
+            .None => return .Err(ShimError.removed("NodeTree handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Node {
+        let i: u64 = 0u64
+        while i < e.doc.node_groups.len() {
+            let k: u64 = 0u64
+            while k < e.doc.node_groups[i].nodes.len() {
+                if e.doc.node_groups[i].nodes[k].id == h.id { return .Ok(e.doc.node_groups[i].nodes[k].props.get_cloned(key)) }
+                k = k + 1u64
+            }
+            i = i + 1u64
+        }
+    return .Err(ShimError.removed("Node handle no longer exists"))
+    }
+    .Err(ShimError.invalid("${h.kind.as_str()} does not support ID properties"))
+}
+
+priv fn dd_idprop_set_map(mut e: NativeEngine, h: Handle, key: str, val: std.json.Value) -> Result<(), ShimError> {
+    if h.kind == Kind.Object {
+        match dd_obj_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.objects[i].idprops.insert(key.clone(), val.clone())
+e.doc.objects[i].idprop_bytes.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Object handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Mesh {
+        match dd_mesh_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.meshes[i].idprops.insert(key.clone(), val.clone())
+e.doc.meshes[i].idprop_bytes.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Mesh handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Material {
+        match dd_material_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.materials[i].idprops.insert(key.clone(), val.clone())
+e.doc.materials[i].idprop_bytes.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Material handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Camera {
+        match dd_camera_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.cameras[i].idprops.insert(key.clone(), val.clone())
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Camera handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Light {
+        match dd_light_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.lights[i].idprops.insert(key.clone(), val.clone())
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Light handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.World {
+        match dd_world_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.worlds[i].idprops.insert(key.clone(), val.clone())
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("World handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Armature {
+        match dd_armature_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.armatures[i].idprops.insert(key.clone(), val.clone())
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Armature handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Action {
+        match dd_action_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.actions[i].idprops.insert(key.clone(), val.clone())
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Action handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Collection {
+        match dd_collection_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.collections[i].idprops.insert(key.clone(), val.clone())
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Collection handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Scene {
+        match dd_scene_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.scenes[i].idprops.insert(key.clone(), val.clone())
+e.doc.scenes[i].idprop_bytes.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Scene handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Image {
+        match dd_image_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.images[i].idprops.insert(key.clone(), val.clone())
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Image handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Volume {
+        match dd_volume_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.volumes[i].idprops.insert(key.clone(), val.clone())
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Volume handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.PointCloud {
+        match dd_pointcloud_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.pointclouds[i].idprops.insert(key.clone(), val.clone())
+e.doc.pointclouds[i].idprop_bytes.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("PointCloud handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Curves || h.kind == Kind.Curve {
+        match dd_curves_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.curves[i].idprops.insert(key.clone(), val.clone())
+e.doc.curves[i].idprop_bytes.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Curves handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Modifier {
+        match dd_obj_idx_by_id(e.doc, h.owner_id) {
+            .Some(oi) => {
+                let k: u64 = 0u64
+                while k < e.doc.objects[oi].modifiers.len() {
+                    if e.doc.objects[oi].modifiers[k].id == h.id {
+                        e.doc.objects[oi].modifiers[k].idprops.insert(key.clone(), val.clone())
+                        return .Ok(())
+                    }
+                    k = k + 1u64
+                }
+            },
+            .None => {}
+        }
+    return .Err(ShimError.removed("Modifier handle no longer exists"))
+    }
+    if h.kind == Kind.PoseBone {
+        match dd_obj_idx_by_id(e.doc, h.owner_id) {
+            .Some(oi) => {
+                if h.id >= 1u64 && h.id - 1u64 < e.doc.objects[oi].pose_bones.len() {
+                    e.doc.objects[oi].pose_bones[h.id - 1u64].idprops.insert(key.clone(), val.clone())
+                    return .Ok(())
+                }
+            },
+            .None => {}
+        }
+    return .Err(ShimError.removed("PoseBone handle no longer exists"))
+    }
+    if h.kind == Kind.ShaderNodeTree || h.kind == Kind.NodeGroup {
+        match dd_node_group_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.node_groups[i].idprops.insert(key.clone(), val.clone())
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("NodeTree handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Node {
+        let i: u64 = 0u64
+        while i < e.doc.node_groups.len() {
+            let k: u64 = 0u64
+            while k < e.doc.node_groups[i].nodes.len() {
+                if e.doc.node_groups[i].nodes[k].id == h.id {
+                    e.doc.node_groups[i].nodes[k].props.insert(key.clone(), val.clone())
+                    return .Ok(())
+                }
+                k = k + 1u64
+            }
+            i = i + 1u64
+        }
+    return .Err(ShimError.removed("Node handle no longer exists"))
+    }
+    .Err(ShimError.invalid("${h.kind.as_str()} does not support ID properties"))
+}
+
+priv fn dd_idprop_get_bytes_map(e: NativeEngine, h: Handle, key: str) -> Result<Option<Vec<u8>>, ShimError> {
+    if h.kind == Kind.Object { match dd_obj_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.objects[i].idprop_bytes.get_cloned(key)), .None => return .Err(ShimError.removed("Object handle no longer exists")) } }
+    if h.kind == Kind.Mesh { match dd_mesh_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.meshes[i].idprop_bytes.get_cloned(key)), .None => return .Err(ShimError.removed("Mesh handle no longer exists")) } }
+    if h.kind == Kind.Material { match dd_material_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.materials[i].idprop_bytes.get_cloned(key)), .None => return .Err(ShimError.removed("Material handle no longer exists")) } }
+    if h.kind == Kind.Scene { match dd_scene_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.scenes[i].idprop_bytes.get_cloned(key)), .None => return .Err(ShimError.removed("Scene handle no longer exists")) } }
+    if h.kind == Kind.PointCloud { match dd_pointcloud_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.pointclouds[i].idprop_bytes.get_cloned(key)), .None => return .Err(ShimError.removed("PointCloud handle no longer exists")) } }
+    if h.kind == Kind.Curves || h.kind == Kind.Curve { match dd_curves_idx_by_id(e.doc, h.id) { .Some(i) => return .Ok(e.doc.curves[i].idprop_bytes.get_cloned(key)), .None => return .Err(ShimError.removed("Curves handle no longer exists")) } }
+    .Err(ShimError.invalid("${h.kind.as_str()} does not support binary ID properties"))
+}
+
+priv fn dd_idprop_set_bytes_map(mut e: NativeEngine, h: Handle, key: str, data: Vec<u8>) -> Result<(), ShimError> {
+    if h.kind == Kind.Object {
+        match dd_obj_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.objects[i].idprop_bytes.insert(key.clone(), data.clone())
+e.doc.objects[i].idprops.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Object handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Mesh {
+        match dd_mesh_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.meshes[i].idprop_bytes.insert(key.clone(), data.clone())
+e.doc.meshes[i].idprops.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Mesh handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Material {
+        match dd_material_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.materials[i].idprop_bytes.insert(key.clone(), data.clone())
+e.doc.materials[i].idprops.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Material handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Scene {
+        match dd_scene_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.scenes[i].idprop_bytes.insert(key.clone(), data.clone())
+e.doc.scenes[i].idprops.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Scene handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.PointCloud {
+        match dd_pointcloud_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.pointclouds[i].idprop_bytes.insert(key.clone(), data.clone())
+e.doc.pointclouds[i].idprops.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("PointCloud handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Curves || h.kind == Kind.Curve {
+        match dd_curves_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.curves[i].idprop_bytes.insert(key.clone(), data.clone())
+e.doc.curves[i].idprops.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Curves handle no longer exists"))
+        }
+    }
+    .Err(ShimError.invalid("${h.kind.as_str()} does not support binary ID properties"))
+}
+
+priv fn dd_idprop_keys_map(e: NativeEngine, h: Handle) -> Result<Vec<str>, ShimError> {
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    if h.kind == Kind.Object {
+        match dd_obj_idx_by_id(e.doc, h.id) {
+            .Some(ii) => {
+                let ks: Vec<str> = e.doc.objects[ii].idprops.keys_cloned()
+                while i < ks.len() { out.push(ks[i].clone())
+i = i + 1u64 }
+                let bs: Vec<str> = e.doc.objects[ii].idprop_bytes.keys_cloned()
+                i = 0u64
+                while i < bs.len() { if !dd_name_in_list(out.clone(), bs[i].clone()) { out.push(bs[i].clone()) }
+i = i + 1u64 }
+    return .Ok(out)
+            },
+            .None => return .Err(ShimError.removed("Object handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Mesh {
+        match dd_mesh_idx_by_id(e.doc, h.id) {
+            .Some(ii) => {
+                let ks: Vec<str> = e.doc.meshes[ii].idprops.keys_cloned()
+                while i < ks.len() { out.push(ks[i].clone())
+i = i + 1u64 }
+                let bs: Vec<str> = e.doc.meshes[ii].idprop_bytes.keys_cloned()
+                i = 0u64
+                while i < bs.len() { if !dd_name_in_list(out.clone(), bs[i].clone()) { out.push(bs[i].clone()) }
+i = i + 1u64 }
+    return .Ok(out)
+            },
+            .None => return .Err(ShimError.removed("Mesh handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Material {
+        match dd_material_idx_by_id(e.doc, h.id) {
+            .Some(ii) => {
+                let ks: Vec<str> = e.doc.materials[ii].idprops.keys_cloned()
+                while i < ks.len() { out.push(ks[i].clone())
+i = i + 1u64 }
+                let bs: Vec<str> = e.doc.materials[ii].idprop_bytes.keys_cloned()
+                i = 0u64
+                while i < bs.len() { if !dd_name_in_list(out.clone(), bs[i].clone()) { out.push(bs[i].clone()) }
+i = i + 1u64 }
+    return .Ok(out)
+            },
+            .None => return .Err(ShimError.removed("Material handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Camera { match dd_camera_idx_by_id(e.doc, h.id) { .Some(ii) => return .Ok(e.doc.cameras[ii].idprops.keys_cloned()), .None => return .Err(ShimError.removed("Camera handle no longer exists")) } }
+    if h.kind == Kind.Light { match dd_light_idx_by_id(e.doc, h.id) { .Some(ii) => return .Ok(e.doc.lights[ii].idprops.keys_cloned()), .None => return .Err(ShimError.removed("Light handle no longer exists")) } }
+    if h.kind == Kind.World { match dd_world_idx_by_id(e.doc, h.id) { .Some(ii) => return .Ok(e.doc.worlds[ii].idprops.keys_cloned()), .None => return .Err(ShimError.removed("World handle no longer exists")) } }
+    if h.kind == Kind.Armature { match dd_armature_idx_by_id(e.doc, h.id) { .Some(ii) => return .Ok(e.doc.armatures[ii].idprops.keys_cloned()), .None => return .Err(ShimError.removed("Armature handle no longer exists")) } }
+    if h.kind == Kind.Action { match dd_action_idx_by_id(e.doc, h.id) { .Some(ii) => return .Ok(e.doc.actions[ii].idprops.keys_cloned()), .None => return .Err(ShimError.removed("Action handle no longer exists")) } }
+    if h.kind == Kind.Collection { match dd_collection_idx_by_id(e.doc, h.id) { .Some(ii) => return .Ok(e.doc.collections[ii].idprops.keys_cloned()), .None => return .Err(ShimError.removed("Collection handle no longer exists")) } }
+    if h.kind == Kind.Scene {
+        match dd_scene_idx_by_id(e.doc, h.id) {
+            .Some(ii) => {
+                let ks: Vec<str> = e.doc.scenes[ii].idprops.keys_cloned()
+                while i < ks.len() { out.push(ks[i].clone())
+i = i + 1u64 }
+                let bs: Vec<str> = e.doc.scenes[ii].idprop_bytes.keys_cloned()
+                i = 0u64
+                while i < bs.len() { if !dd_name_in_list(out.clone(), bs[i].clone()) { out.push(bs[i].clone()) }
+i = i + 1u64 }
+    return .Ok(out)
+            },
+            .None => return .Err(ShimError.removed("Scene handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Image { match dd_image_idx_by_id(e.doc, h.id) { .Some(ii) => return .Ok(e.doc.images[ii].idprops.keys_cloned()), .None => return .Err(ShimError.removed("Image handle no longer exists")) } }
+    if h.kind == Kind.Volume { match dd_volume_idx_by_id(e.doc, h.id) { .Some(ii) => return .Ok(e.doc.volumes[ii].idprops.keys_cloned()), .None => return .Err(ShimError.removed("Volume handle no longer exists")) } }
+    if h.kind == Kind.PointCloud {
+        match dd_pointcloud_idx_by_id(e.doc, h.id) {
+            .Some(ii) => {
+                let ks: Vec<str> = e.doc.pointclouds[ii].idprops.keys_cloned()
+                while i < ks.len() { out.push(ks[i].clone())
+i = i + 1u64 }
+                let bs: Vec<str> = e.doc.pointclouds[ii].idprop_bytes.keys_cloned()
+                i = 0u64
+                while i < bs.len() { if !dd_name_in_list(out.clone(), bs[i].clone()) { out.push(bs[i].clone()) }
+i = i + 1u64 }
+    return .Ok(out)
+            },
+            .None => return .Err(ShimError.removed("PointCloud handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Curves || h.kind == Kind.Curve {
+        match dd_curves_idx_by_id(e.doc, h.id) {
+            .Some(ii) => {
+                let ks: Vec<str> = e.doc.curves[ii].idprops.keys_cloned()
+                while i < ks.len() { out.push(ks[i].clone())
+i = i + 1u64 }
+                let bs: Vec<str> = e.doc.curves[ii].idprop_bytes.keys_cloned()
+                i = 0u64
+                while i < bs.len() { if !dd_name_in_list(out.clone(), bs[i].clone()) { out.push(bs[i].clone()) }
+i = i + 1u64 }
+    return .Ok(out)
+            },
+            .None => return .Err(ShimError.removed("Curves handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Modifier {
+        match dd_obj_idx_by_id(e.doc, h.owner_id) {
+            .Some(oi) => {
+                let k: u64 = 0u64
+                while k < e.doc.objects[oi].modifiers.len() {
+                    if e.doc.objects[oi].modifiers[k].id == h.id { return .Ok(e.doc.objects[oi].modifiers[k].idprops.keys_cloned()) }
+                    k = k + 1u64
+                }
+            },
+            .None => {}
+        }
+    return .Err(ShimError.removed("Modifier handle no longer exists"))
+    }
+    if h.kind == Kind.PoseBone {
+        match dd_obj_idx_by_id(e.doc, h.owner_id) {
+            .Some(oi) => {
+                if h.id >= 1u64 && h.id - 1u64 < e.doc.objects[oi].pose_bones.len() { return .Ok(e.doc.objects[oi].pose_bones[h.id - 1u64].idprops.keys_cloned()) }
+            },
+            .None => {}
+        }
+    return .Err(ShimError.removed("PoseBone handle no longer exists"))
+    }
+    if h.kind == Kind.ShaderNodeTree || h.kind == Kind.NodeGroup {
+        match dd_node_group_idx_by_id(e.doc, h.id) {
+            .Some(ii) => return .Ok(e.doc.node_groups[ii].idprops.keys_cloned()),
+            .None => return .Err(ShimError.removed("NodeTree handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Node {
+        let i2: u64 = 0u64
+        while i2 < e.doc.node_groups.len() {
+            let k: u64 = 0u64
+            while k < e.doc.node_groups[i2].nodes.len() {
+                if e.doc.node_groups[i2].nodes[k].id == h.id { return .Ok(e.doc.node_groups[i2].nodes[k].props.keys_cloned()) }
+                k = k + 1u64
+            }
+            i2 = i2 + 1u64
+        }
+    return .Err(ShimError.removed("Node handle no longer exists"))
+    }
+    .Err(ShimError.invalid("${h.kind.as_str()} does not support ID properties"))
+}
+
+priv fn dd_idprop_remove_map(mut e: NativeEngine, h: Handle, key: str) -> Result<(), ShimError> {
+    let _ = dd_idprop_get_map(e, h, key)?
+    let keys_check = dd_idprop_keys_map(e, h)?
+    let found_any = dd_name_in_list(keys_check, key.clone())
+    if !found_any { return .Err(ShimError.missing("ID property '${key}' not found")) }
+    if h.kind == Kind.Object {
+        match dd_obj_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.objects[i].idprops.remove(key)
+e.doc.objects[i].idprop_bytes.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Object handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Mesh {
+        match dd_mesh_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.meshes[i].idprops.remove(key)
+e.doc.meshes[i].idprop_bytes.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Mesh handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Material {
+        match dd_material_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.materials[i].idprops.remove(key)
+e.doc.materials[i].idprop_bytes.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Material handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Camera {
+        match dd_camera_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.cameras[i].idprops.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Camera handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Light {
+        match dd_light_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.lights[i].idprops.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Light handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.World {
+        match dd_world_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.worlds[i].idprops.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("World handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Armature {
+        match dd_armature_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.armatures[i].idprops.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Armature handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Action {
+        match dd_action_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.actions[i].idprops.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Action handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Collection {
+        match dd_collection_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.collections[i].idprops.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Collection handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Scene {
+        match dd_scene_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.scenes[i].idprops.remove(key)
+e.doc.scenes[i].idprop_bytes.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Scene handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Image {
+        match dd_image_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.images[i].idprops.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Image handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Volume {
+        match dd_volume_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.volumes[i].idprops.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Volume handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.PointCloud {
+        match dd_pointcloud_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.pointclouds[i].idprops.remove(key)
+e.doc.pointclouds[i].idprop_bytes.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("PointCloud handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Curves || h.kind == Kind.Curve {
+        match dd_curves_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.curves[i].idprops.remove(key)
+e.doc.curves[i].idprop_bytes.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("Curves handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Modifier {
+        match dd_obj_idx_by_id(e.doc, h.owner_id) {
+            .Some(oi) => {
+                let k: u64 = 0u64
+                while k < e.doc.objects[oi].modifiers.len() {
+                    if e.doc.objects[oi].modifiers[k].id == h.id {
+                        e.doc.objects[oi].modifiers[k].idprops.remove(key)
+                        return .Ok(())
+                    }
+                    k = k + 1u64
+                }
+            },
+            .None => {}
+        }
+    return .Err(ShimError.removed("Modifier handle no longer exists"))
+    }
+    if h.kind == Kind.PoseBone {
+        match dd_obj_idx_by_id(e.doc, h.owner_id) {
+            .Some(oi) => {
+                if h.id >= 1u64 && h.id - 1u64 < e.doc.objects[oi].pose_bones.len() {
+                    e.doc.objects[oi].pose_bones[h.id - 1u64].idprops.remove(key)
+                    return .Ok(())
+                }
+            },
+            .None => {}
+        }
+    return .Err(ShimError.removed("PoseBone handle no longer exists"))
+    }
+    if h.kind == Kind.ShaderNodeTree || h.kind == Kind.NodeGroup {
+        match dd_node_group_idx_by_id(e.doc, h.id) {
+            .Some(i) => { e.doc.node_groups[i].idprops.remove(key)
+return .Ok(()) },
+            .None => return .Err(ShimError.removed("NodeTree handle no longer exists"))
+        }
+    }
+    if h.kind == Kind.Node {
+        let i: u64 = 0u64
+        while i < e.doc.node_groups.len() {
+            let k: u64 = 0u64
+            while k < e.doc.node_groups[i].nodes.len() {
+                if e.doc.node_groups[i].nodes[k].id == h.id {
+                    e.doc.node_groups[i].nodes[k].props.remove(key)
+                    return .Ok(())
+                }
+                k = k + 1u64
+            }
+            i = i + 1u64
+        }
+    return .Err(ShimError.removed("Node handle no longer exists"))
+    }
+    .Err(ShimError.invalid("${h.kind.as_str()} does not support ID properties"))
+}
+
+// ---------------------------------------------------------------------------
+// Path helpers for remapping and external paths
+// ---------------------------------------------------------------------------
+
+priv fn dd_path_parts(p: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let norm: str = ba_commands.path.normalize(p)
+    let n: u64 = norm.len()
+    let i: u64 = 0u64
+    if n > 0u64 && ba_commands.path.is_sep(norm.byte(0u64)) {
+        out.push("/")
+        i = 1u64
+    }
+    while i < n {
+        while i < n && ba_commands.path.is_sep(norm.byte(i)) {
+            i = i + 1u64
+        }
+        let start: u64 = i
+        while i < n && !ba_commands.path.is_sep(norm.byte(i)) {
+            i = i + 1u64
+        }
+        if start < i {
+            let tok: str = norm[start..i].clone()
+            if tok == "." {
+                let _ = tok
+            } else if tok == ".." {
+                if out.len() > 0u64 {
+                    let last: str = out[out.len() - 1u64].clone()
+                    if last == ".." || last == "/" {
+                        out.push(tok)
+                    } else {
+                        out.truncate(out.len() - 1u64)
+                    }
+                } else {
+                    out.push(tok)
+                }
+            } else {
+                out.push(tok)
+            }
+        }
+    }
+    out
+}
+
+priv fn dd_parts_join_relative(dst: Vec<str>, abs: Vec<str>) -> str {
+    let common: u64 = 0u64
+    while common < dst.len() && common < abs.len() && dst[common] == abs[common] {
+        common = common + 1u64
+    }
+    if common == 0u64 && dst.len() > 0u64 && abs.len() > 0u64 {
+        let mut_abs: str = ""
+        let j: u64 = 0u64
+        while j < abs.len() {
+            if j > 0u64 && abs[j] != "/" && !mut_abs.ends_with("/") { mut_abs.push("/") }
+            mut_abs.push(abs[j].clone())
+            j = j + 1u64
+        }
+    return mut_abs
+    }
+    let parts = Vec.new<str>()
+    let i: u64 = common
+    while i < dst.len() {
+        parts.push("..")
+        i = i + 1u64
+    }
+    let k: u64 = common
+    while k < abs.len() {
+        parts.push(abs[k].clone())
+        k = k + 1u64
+    }
+    if parts.len() == 0u64 { return "//" }
+    let out: str = "//"
+    let m: u64 = 0u64
+    while m < parts.len() {
+        if m > 0u64 { out.push("/") }
+        out.push(parts[m].clone())
+        m = m + 1u64
+    }
+    out
+}
+
+priv fn dd_remap_one(stored: str, src_parts: Vec<str>, src_norm: str, dst_parts: Vec<str>) -> str {
+    let _ = src_parts
+    if !std.text.starts_with(stored.clone(), "//") { return stored.clone() }
+    let rel: str = stored[2u64..stored.len()].clone()
+    let joined: str = ba_commands.path.join(src_norm.clone(), rel)
+    let abs_norm: str = ba_commands.path.normalize(joined)
+    let abs_parts: Vec<str> = dd_path_parts(abs_norm.clone())
+    dd_parts_join_relative(dst_parts, abs_parts)
+}
+
+priv fn dd_expand_external(raw: str, file_path: str) -> str {
+    if raw.len() == 0u64 { return "" }
+    if std.text.starts_with(raw.clone(), "//") {
+        let rel: str = raw[2u64..raw.len()].clone()
+        let base: str = ba_commands.path.parent_or_empty(file_path)
+        if base.len() > 0u64 { return ba_commands.path.join(base, rel) }
+    return rel
+    }
+    raw.clone()
+}
+
+priv fn dd_opt_str_eq(o: Option<str>, val: str) -> bool {
+    match o {
+        .Some(s) => s == val,
+        .None => false
+    }
+}
+
+priv fn dd_entity_id16(domain: str, name: str) -> [u8; 16] {
+    let seed: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    let h1: u64 = ba_commands.jv.fnv1a64_str(seed, domain.clone())
+    let h2: u64 = ba_commands.jv.fnv1a64_str(h1, name.clone())
+    let h3: u64 = ba_commands.jv.fnv1a64_str(prime, name.clone())
+    let h4: u64 = ba_commands.jv.fnv1a64_str(h3, domain.clone())
+    let out: [u8; 16] = [0u8; 16]
+    if h2 == 0u64 && h4 == 0u64 {
+        out[0] = 1u8
+        return out
+    }
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let a = ((h2 >> (i * 8u64)) & 255u64).to_u8()
+        let b = ((h4 >> (i * 8u64)) & 255u64).to_u8()
+        out[i] = a
+        out[8u64 + i] = b
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn dd_tree_image_refs(tree: NodeTreeData, name: str) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < tree.nodes.len() {
+        match tree.nodes[i].image {
+            .Some(nm) => { if nm == name { count = count + 1u64 } },
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+priv fn dd_tree_group_refs(tree: NodeTreeData, name: str) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < tree.nodes.len() {
+        match tree.nodes[i].node_tree {
+            .Some(nm) => { if nm == name { count = count + 1u64 } },
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+priv fn dd_user_count(doc: MemDoc, kind: Kind, id: u64) -> u64 {
+    let count: u64 = 0u64
+    if kind == Kind.Object {
+        match dd_obj_idx_by_id(doc, id) {
+            .Some(oi) => {
+                let name: str = doc.objects[oi].name.clone()
+                let ci: u64 = 0u64
+                while ci < doc.collections.len() {
+                    let k: u64 = 0u64
+                    while k < doc.collections[ci].objects.len() {
+                        if doc.collections[ci].objects[k] == name { count = count + 1u64 }
+                        k = k + 1u64
+                    }
+                    ci = ci + 1u64
+                }
+            },
+            .None => {}
+        }
+    return count
+    }
+    if kind == Kind.Mesh {
+        match dd_mesh_idx_by_id(doc, id) {
+            .Some(mi) => {
+                let mid: u64 = doc.meshes[mi].id
+                let oi: u64 = 0u64
+                while oi < doc.objects.len() {
+                    let o = doc.objects[oi]
+                    if o.data_id == mid && (o.data_kind == Kind.Mesh || o.obj_type == "MESH") { count = count + 1u64 }
+                    oi = oi + 1u64
+                }
+            },
+            .None => {}
+        }
+    return count
+    }
+    if kind == Kind.Material {
+        match dd_material_idx_by_id(doc, id) {
+            .Some(mi) => {
+                let name: str = doc.materials[mi].name.clone()
+                let oi: u64 = 0u64
+                while oi < doc.objects.len() {
+                    let k: u64 = 0u64
+                    while k < doc.objects[oi].material_slots.len() {
+                        if doc.objects[oi].material_slots[k] == name { count = count + 1u64 }
+                        k = k + 1u64
+                    }
+                    oi = oi + 1u64
+                }
+                let xi: u64 = 0u64
+                while xi < doc.meshes.len() {
+                    let k: u64 = 0u64
+                    while k < doc.meshes[xi].materials.len() {
+                        if doc.meshes[xi].materials[k] == name { count = count + 1u64 }
+                        k = k + 1u64
+                    }
+                    xi = xi + 1u64
+                }
+                let vi: u64 = 0u64
+                while vi < doc.volumes.len() {
+                    let k: u64 = 0u64
+                    while k < doc.volumes[vi].materials.len() {
+                        if doc.volumes[vi].materials[k] == name { count = count + 1u64 }
+                        k = k + 1u64
+                    }
+                    vi = vi + 1u64
+                }
+                let pi: u64 = 0u64
+                while pi < doc.pointclouds.len() {
+                    let k: u64 = 0u64
+                    while k < doc.pointclouds[pi].materials.len() {
+                        if doc.pointclouds[pi].materials[k] == name { count = count + 1u64 }
+                        k = k + 1u64
+                    }
+                    pi = pi + 1u64
+                }
+                let ci: u64 = 0u64
+                while ci < doc.curves.len() {
+                    let k: u64 = 0u64
+                    while k < doc.curves[ci].materials.len() {
+                        if doc.curves[ci].materials[k] == name { count = count + 1u64 }
+                        k = k + 1u64
+                    }
+                    ci = ci + 1u64
+                }
+            },
+            .None => {}
+        }
+    return count
+    }
+    if kind == Kind.Camera || kind == Kind.Light || kind == Kind.Armature || kind == Kind.PointCloud || kind == Kind.Curves || kind == Kind.Volume || kind == Kind.Text {
+        let oi: u64 = 0u64
+        while oi < doc.objects.len() {
+            let o = doc.objects[oi]
+            if o.data_id == id {
+                if kind == Kind.Camera && (o.data_kind == Kind.Camera || o.obj_type == "CAMERA") { count = count + 1u64 }
+                else if kind == Kind.Light && (o.data_kind == Kind.Light || o.obj_type == "LIGHT") { count = count + 1u64 }
+                else if kind == Kind.Armature && (o.data_kind == Kind.Armature || o.obj_type == "ARMATURE") { count = count + 1u64 }
+                else if kind == Kind.PointCloud && (o.data_kind == Kind.PointCloud || o.obj_type == "POINTCLOUD") { count = count + 1u64 }
+                else if kind == Kind.Curves && (o.data_kind == Kind.Curves || o.obj_type == "CURVES") { count = count + 1u64 }
+                else if kind == Kind.Volume && (o.data_kind == Kind.Volume || o.obj_type == "VOLUME") { count = count + 1u64 }
+                else if kind == Kind.Text && (o.data_kind == Kind.Text || o.obj_type == "FONT") { count = count + 1u64 }
+            }
+            oi = oi + 1u64
+        }
+    return count
+    }
+    if kind == Kind.World {
+        match dd_world_idx_by_id(doc, id) {
+            .Some(wi) => {
+                let name: str = doc.worlds[wi].name.clone()
+                let si: u64 = 0u64
+                while si < doc.scenes.len() {
+                    match doc.scenes[si].world {
+                        .Some(wn) => { if wn == name { count = count + 1u64 } },
+                        .None => {}
+                    }
+                    si = si + 1u64
+                }
+            },
+            .None => {}
+        }
+    return count
+    }
+    if kind == Kind.Action {
+        match dd_action_idx_by_id(doc, id) {
+            .Some(ai) => {
+                let aname: str = doc.actions[ai].name.clone()
+                let oi: u64 = 0u64
+                while oi < doc.objects.len() {
+                    match doc.objects[oi].action {
+                        .Some(ba) => { if ba.action.id == id { count = count + 1u64 } },
+                        .None => {}
+                    }
+                    let ti: u64 = 0u64
+                    while ti < doc.objects[oi].nla_tracks.len() {
+                        let si: u64 = 0u64
+                        while si < doc.objects[oi].nla_tracks[ti].strips.len() {
+                            if doc.objects[oi].nla_tracks[ti].strips[si].action == aname { count = count + 1u64 }
+                            si = si + 1u64
+                        }
+                        ti = ti + 1u64
+                    }
+                    oi = oi + 1u64
+                }
+                let sci: u64 = 0u64
+                while sci < doc.scenes.len() {
+                    match doc.scenes[sci].action {
+                        .Some(ba) => { if ba.action.id == id { count = count + 1u64 } },
+                        .None => {}
+                    }
+                    sci = sci + 1u64
+                }
+            },
+            .None => {}
+        }
+    return count
+    }
+    if kind == Kind.Collection {
+        match dd_collection_idx_by_id(doc, id) {
+            .Some(ci) => {
+                let name: str = doc.collections[ci].name.clone()
+                let si: u64 = 0u64
+                while si < doc.scenes.len() {
+                    if doc.scenes[si].master_collection == name { count = count + 1u64 }
+                    si = si + 1u64
+                }
+                let cj: u64 = 0u64
+                while cj < doc.collections.len() {
+                    if cj != ci {
+                        let k: u64 = 0u64
+                        while k < doc.collections[cj].children.len() {
+                            if doc.collections[cj].children[k] == name { count = count + 1u64 }
+                            k = k + 1u64
+                        }
+                    }
+                    cj = cj + 1u64
+                }
+                let oi: u64 = 0u64
+                while oi < doc.objects.len() {
+                    match doc.objects[oi].instance_collection {
+                        .Some(cn) => { if cn == name { count = count + 1u64 } },
+                        .None => {}
+                    }
+                    oi = oi + 1u64
+                }
+            },
+            .None => {}
+        }
+    return count
+    }
+    if kind == Kind.Image {
+        match dd_image_idx_by_id(doc, id) {
+            .Some(ii) => {
+                let name: str = doc.images[ii].name.clone()
+                let mi: u64 = 0u64
+                while mi < doc.materials.len() {
+                    count = count + dd_tree_image_refs(doc.materials[mi].node_tree.clone(), name)
+                    mi = mi + 1u64
+                }
+                let wi: u64 = 0u64
+                while wi < doc.worlds.len() {
+                    count = count + dd_tree_image_refs(doc.worlds[wi].node_tree.clone(), name)
+                    wi = wi + 1u64
+                }
+                let li: u64 = 0u64
+                while li < doc.lights.len() {
+                    match doc.lights[li].node_tree {
+                        .Some(t) => { count = count + dd_tree_image_refs(t, name) },
+                        .None => {}
+                    }
+                    li = li + 1u64
+                }
+                let ni: u64 = 0u64
+                while ni < doc.node_groups.len() {
+                    count = count + dd_tree_image_refs(doc.node_groups[ni].clone(), name)
+                    ni = ni + 1u64
+                }
+                let si: u64 = 0u64
+                while si < doc.scenes.len() {
+                    match doc.scenes[si].compositor_tree {
+                        .Some(t) => { count = count + dd_tree_image_refs(t, name) },
+                        .None => {}
+                    }
+                    si = si + 1u64
+                }
+            },
+            .None => {}
+        }
+    return count
+    }
+    if kind == Kind.NodeGroup || kind == Kind.ShaderNodeTree {
+        match dd_node_group_idx_by_id(doc, id) {
+            .Some(ni) => {
+                let name: str = doc.node_groups[ni].name.clone()
+                let mi: u64 = 0u64
+                while mi < doc.materials.len() {
+                    count = count + dd_tree_group_refs(doc.materials[mi].node_tree.clone(), name)
+                    mi = mi + 1u64
+                }
+                let wi: u64 = 0u64
+                while wi < doc.worlds.len() {
+                    count = count + dd_tree_group_refs(doc.worlds[wi].node_tree.clone(), name)
+                    wi = wi + 1u64
+                }
+                let li: u64 = 0u64
+                while li < doc.lights.len() {
+                    match doc.lights[li].node_tree {
+                        .Some(t) => { count = count + dd_tree_group_refs(t, name) },
+                        .None => {}
+                    }
+                    li = li + 1u64
+                }
+                let nj: u64 = 0u64
+                while nj < doc.node_groups.len() {
+                    if nj != ni { count = count + dd_tree_group_refs(doc.node_groups[nj].clone(), name) }
+                    nj = nj + 1u64
+                }
+                let si_ng: u64 = 0u64
+                while si_ng < doc.scenes.len() {
+                    match doc.scenes[si_ng].compositor_tree {
+                        .Some(t) => { count = count + dd_tree_group_refs(t, name) },
+                        .None => {}
+                    }
+                    si_ng = si_ng + 1u64
+                }
+            },
+            .None => {}
+        }
+    return count
+    }
+    if kind == Kind.Library {
+        match dd_library_idx_by_id(doc, id) {
+            .Some(li) => {
+                let lname: str = doc.libraries[li].name.clone()
+                let i: u64 = 0u64
+                while i < doc.objects.len() {
+                    if dd_opt_str_eq(doc.objects[i].library.clone(), lname) { count = count + 1u64 }
+                    i = i + 1u64
+                }
+                i = 0u64
+                while i < doc.meshes.len() {
+                    if dd_opt_str_eq(doc.meshes[i].library.clone(), lname) { count = count + 1u64 }
+                    i = i + 1u64
+                }
+                i = 0u64
+                while i < doc.materials.len() {
+                    if dd_opt_str_eq(doc.materials[i].library.clone(), lname) { count = count + 1u64 }
+                    i = i + 1u64
+                }
+                i = 0u64
+                while i < doc.cameras.len() {
+                    if dd_opt_str_eq(doc.cameras[i].library.clone(), lname) { count = count + 1u64 }
+                    i = i + 1u64
+                }
+                i = 0u64
+                while i < doc.lights.len() {
+                    if dd_opt_str_eq(doc.lights[i].library.clone(), lname) { count = count + 1u64 }
+                    i = i + 1u64
+                }
+                i = 0u64
+                while i < doc.worlds.len() {
+                    if dd_opt_str_eq(doc.worlds[i].library.clone(), lname) { count = count + 1u64 }
+                    i = i + 1u64
+                }
+                i = 0u64
+                while i < doc.armatures.len() {
+                    if dd_opt_str_eq(doc.armatures[i].library.clone(), lname) { count = count + 1u64 }
+                    i = i + 1u64
+                }
+                i = 0u64
+                while i < doc.actions.len() {
+                    if dd_opt_str_eq(doc.actions[i].library.clone(), lname) { count = count + 1u64 }
+                    i = i + 1u64
+                }
+                i = 0u64
+                while i < doc.collections.len() {
+                    if dd_opt_str_eq(doc.collections[i].library.clone(), lname) { count = count + 1u64 }
+                    i = i + 1u64
+                }
+                i = 0u64
+                while i < doc.images.len() {
+                    if dd_opt_str_eq(doc.images[i].library.clone(), lname) { count = count + 1u64 }
+                    i = i + 1u64
+                }
+                i = 0u64
+                while i < doc.texts.len() {
+                    if dd_opt_str_eq(doc.texts[i].library.clone(), lname) { count = count + 1u64 }
+                    i = i + 1u64
+                }
+                i = 0u64
+                while i < doc.volumes.len() {
+                    if dd_opt_str_eq(doc.volumes[i].library.clone(), lname) { count = count + 1u64 }
+                    i = i + 1u64
+                }
+                i = 0u64
+                while i < doc.pointclouds.len() {
+                    if dd_opt_str_eq(doc.pointclouds[i].library.clone(), lname) { count = count + 1u64 }
+                    i = i + 1u64
+                }
+                i = 0u64
+                while i < doc.curves.len() {
+                    if dd_opt_str_eq(doc.curves[i].library.clone(), lname) { count = count + 1u64 }
+                    i = i + 1u64
+                }
+                i = 0u64
+                while i < doc.libraries.len() {
+                    if doc.libraries[i].id != id {
+                        match doc.libraries[i].parent {
+                            .Some(p) => { if p == lname { count = count + 1u64 } },
+                            .None => {}
+                        }
+                    }
+                    i = i + 1u64
+                }
+            },
+            .None => {}
+        }
+    return count
+    }
+    count
+}
+
+priv fn dd_fake_user(kind: Kind, doc: MemDoc, id: u64) -> bool {
+    if kind == Kind.Mesh { match dd_mesh_idx_by_id(doc, id) { .Some(i) => return doc.meshes[i].use_fake_user, .None => return false } }
+    if kind == Kind.Material { match dd_material_idx_by_id(doc, id) { .Some(i) => return doc.materials[i].use_fake_user, .None => return false } }
+    if kind == Kind.Camera { match dd_camera_idx_by_id(doc, id) { .Some(i) => return doc.cameras[i].use_fake_user, .None => return false } }
+    if kind == Kind.Light { match dd_light_idx_by_id(doc, id) { .Some(i) => return doc.lights[i].use_fake_user, .None => return false } }
+    if kind == Kind.World { match dd_world_idx_by_id(doc, id) { .Some(i) => return doc.worlds[i].use_fake_user, .None => return false } }
+    if kind == Kind.Armature { match dd_armature_idx_by_id(doc, id) { .Some(i) => return doc.armatures[i].use_fake_user, .None => return false } }
+    if kind == Kind.Action { match dd_action_idx_by_id(doc, id) { .Some(i) => return doc.actions[i].use_fake_user, .None => return false } }
+    if kind == Kind.Collection { match dd_collection_idx_by_id(doc, id) { .Some(i) => return doc.collections[i].use_fake_user, .None => return false } }
+    if kind == Kind.Image { match dd_image_idx_by_id(doc, id) { .Some(i) => return doc.images[i].use_fake_user, .None => return false } }
+    if kind == Kind.PointCloud { match dd_pointcloud_idx_by_id(doc, id) { .Some(i) => return doc.pointclouds[i].use_fake_user, .None => return false } }
+    if kind == Kind.Curves || kind == Kind.Curve { match dd_curves_idx_by_id(doc, id) { .Some(i) => return doc.curves[i].use_fake_user, .None => return false } }
+    if kind == Kind.Object { match dd_obj_idx_by_id(doc, id) { .Some(i) => return doc.objects[i].use_fake_user, .None => return false } }
+    false
+}
+
+priv fn dd_library_for_kind_id(doc: MemDoc, kind: Kind, id: u64) -> Option<str> {
+    if kind == Kind.Object { match dd_obj_idx_by_id(doc, id) { .Some(i) => return doc.objects[i].library.clone(), .None => return .None } }
+    if kind == Kind.Mesh { match dd_mesh_idx_by_id(doc, id) { .Some(i) => return doc.meshes[i].library.clone(), .None => return .None } }
+    if kind == Kind.Material { match dd_material_idx_by_id(doc, id) { .Some(i) => return doc.materials[i].library.clone(), .None => return .None } }
+    if kind == Kind.Camera { match dd_camera_idx_by_id(doc, id) { .Some(i) => return doc.cameras[i].library.clone(), .None => return .None } }
+    if kind == Kind.Light { match dd_light_idx_by_id(doc, id) { .Some(i) => return doc.lights[i].library.clone(), .None => return .None } }
+    if kind == Kind.World { match dd_world_idx_by_id(doc, id) { .Some(i) => return doc.worlds[i].library.clone(), .None => return .None } }
+    if kind == Kind.Armature { match dd_armature_idx_by_id(doc, id) { .Some(i) => return doc.armatures[i].library.clone(), .None => return .None } }
+    if kind == Kind.Action { match dd_action_idx_by_id(doc, id) { .Some(i) => return doc.actions[i].library.clone(), .None => return .None } }
+    if kind == Kind.Collection { match dd_collection_idx_by_id(doc, id) { .Some(i) => return doc.collections[i].library.clone(), .None => return .None } }
+    if kind == Kind.Image { match dd_image_idx_by_id(doc, id) { .Some(i) => return doc.images[i].library.clone(), .None => return .None } }
+    if kind == Kind.Text { match dd_text_idx_by_id(doc, id) { .Some(i) => return doc.texts[i].library.clone(), .None => return .None } }
+    if kind == Kind.Volume { match dd_volume_idx_by_id(doc, id) { .Some(i) => return doc.volumes[i].library.clone(), .None => return .None } }
+    if kind == Kind.PointCloud { match dd_pointcloud_idx_by_id(doc, id) { .Some(i) => return doc.pointclouds[i].library.clone(), .None => return .None } }
+    if kind == Kind.Curves || kind == Kind.Curve { match dd_curves_idx_by_id(doc, id) { .Some(i) => return doc.curves[i].library.clone(), .None => return .None } }
+    .None
+}
+
+priv fn dd_delete_kind_id(mut e: NativeEngine, kind: Kind, id: u64) {
+    if kind == Kind.Object { dd_remove_obj_id(mut e, id) }
+    else if kind == Kind.Mesh { dd_remove_mesh_id(mut e, id) }
+    else if kind == Kind.Material { dd_remove_material_id(mut e, id) }
+    else if kind == Kind.ShaderNodeTree || kind == Kind.NodeGroup { dd_remove_node_group_id(mut e, id) }
+    else if kind == Kind.Camera { dd_remove_camera_id(mut e, id) }
+    else if kind == Kind.Light { dd_remove_light_id(mut e, id) }
+    else if kind == Kind.World { dd_remove_world_id(mut e, id) }
+    else if kind == Kind.Armature { dd_remove_armature_id(mut e, id) }
+    else if kind == Kind.Action { dd_remove_action_id(mut e, id) }
+    else if kind == Kind.Collection { dd_remove_collection_id(mut e, id) }
+    else if kind == Kind.Image { dd_remove_image_id(mut e, id) }
+    else if kind == Kind.Text { dd_remove_text_id(mut e, id) }
+    else if kind == Kind.Volume { dd_remove_volume_id(mut e, id) }
+    else if kind == Kind.PointCloud { dd_remove_pointcloud_id(mut e, id) }
+    else if kind == Kind.Curves || kind == Kind.Curve { dd_remove_curves_id(mut e, id) }
+    else if kind == Kind.Library { dd_remove_library_id(mut e, id) }
+}
+
+priv fn dd_remove_obj_id(mut e: NativeEngine, id: u64) {
+    let out = Vec.new<ObjectData>()
+    let i: u64 = 0u64
+    while i < e.doc.objects.len() {
+        if e.doc.objects[i].id != id { out.push(e.doc.objects[i].clone()) }
+        i = i + 1u64
+    }
+    e.doc.objects = out
+}
+
+priv fn dd_remove_mesh_id(mut e: NativeEngine, id: u64) {
+    let out = Vec.new<MeshData>()
+    let i: u64 = 0u64
+    while i < e.doc.meshes.len() {
+        if e.doc.meshes[i].id != id { out.push(e.doc.meshes[i].clone()) }
+        i = i + 1u64
+    }
+    e.doc.meshes = out
+}
+
+priv fn dd_remove_material_id(mut e: NativeEngine, id: u64) {
+    let out = Vec.new<MaterialData>()
+    let i: u64 = 0u64
+    while i < e.doc.materials.len() {
+        if e.doc.materials[i].id != id { out.push(e.doc.materials[i].clone()) }
+        i = i + 1u64
+    }
+    e.doc.materials = out
+}
+
+priv fn dd_remove_node_group_id(mut e: NativeEngine, id: u64) {
+    let out = Vec.new<NodeTreeData>()
+    let i: u64 = 0u64
+    while i < e.doc.node_groups.len() {
+        if e.doc.node_groups[i].id != id { out.push(e.doc.node_groups[i].clone()) }
+        i = i + 1u64
+    }
+    e.doc.node_groups = out
+}
+
+priv fn dd_remove_camera_id(mut e: NativeEngine, id: u64) {
+    let out = Vec.new<CameraData>()
+    let i: u64 = 0u64
+    while i < e.doc.cameras.len() {
+        if e.doc.cameras[i].id != id { out.push(e.doc.cameras[i].clone()) }
+        i = i + 1u64
+    }
+    e.doc.cameras = out
+}
+
+priv fn dd_remove_light_id(mut e: NativeEngine, id: u64) {
+    let out = Vec.new<LightData>()
+    let i: u64 = 0u64
+    while i < e.doc.lights.len() {
+        if e.doc.lights[i].id != id { out.push(e.doc.lights[i].clone()) }
+        i = i + 1u64
+    }
+    e.doc.lights = out
+}
+
+priv fn dd_remove_world_id(mut e: NativeEngine, id: u64) {
+    let out = Vec.new<WorldData>()
+    let i: u64 = 0u64
+    while i < e.doc.worlds.len() {
+        if e.doc.worlds[i].id != id { out.push(e.doc.worlds[i].clone()) }
+        i = i + 1u64
+    }
+    e.doc.worlds = out
+}
+
+priv fn dd_remove_armature_id(mut e: NativeEngine, id: u64) {
+    let out = Vec.new<ArmatureData>()
+    let i: u64 = 0u64
+    while i < e.doc.armatures.len() {
+        if e.doc.armatures[i].id != id { out.push(e.doc.armatures[i].clone()) }
+        i = i + 1u64
+    }
+    e.doc.armatures = out
+}
+
+priv fn dd_remove_action_id(mut e: NativeEngine, id: u64) {
+    let out = Vec.new<ActionData>()
+    let i: u64 = 0u64
+    while i < e.doc.actions.len() {
+        if e.doc.actions[i].id != id { out.push(e.doc.actions[i].clone()) }
+        i = i + 1u64
+    }
+    e.doc.actions = out
+}
+
+priv fn dd_remove_collection_id(mut e: NativeEngine, id: u64) {
+    let out = Vec.new<CollectionData>()
+    let i: u64 = 0u64
+    while i < e.doc.collections.len() {
+        if e.doc.collections[i].id != id { out.push(e.doc.collections[i].clone()) }
+        i = i + 1u64
+    }
+    e.doc.collections = out
+}
+
+priv fn dd_remove_image_id(mut e: NativeEngine, id: u64) {
+    let out = Vec.new<ImageData>()
+    let i: u64 = 0u64
+    while i < e.doc.images.len() {
+        if e.doc.images[i].id != id { out.push(e.doc.images[i].clone()) }
+        i = i + 1u64
+    }
+    e.doc.images = out
+}
+
+priv fn dd_remove_text_id(mut e: NativeEngine, id: u64) {
+    let out = Vec.new<TextData>()
+    let i: u64 = 0u64
+    while i < e.doc.texts.len() {
+        if e.doc.texts[i].id != id { out.push(e.doc.texts[i].clone()) }
+        i = i + 1u64
+    }
+    e.doc.texts = out
+}
+
+priv fn dd_remove_volume_id(mut e: NativeEngine, id: u64) {
+    let out = Vec.new<VolumeData>()
+    let i: u64 = 0u64
+    while i < e.doc.volumes.len() {
+        if e.doc.volumes[i].id != id { out.push(e.doc.volumes[i].clone()) }
+        i = i + 1u64
+    }
+    e.doc.volumes = out
+}
+
+priv fn dd_remove_pointcloud_id(mut e: NativeEngine, id: u64) {
+    let out = Vec.new<PointCloudData>()
+    let i: u64 = 0u64
+    while i < e.doc.pointclouds.len() {
+        if e.doc.pointclouds[i].id != id { out.push(e.doc.pointclouds[i].clone()) }
+        i = i + 1u64
+    }
+    e.doc.pointclouds = out
+}
+
+priv fn dd_remove_curves_id(mut e: NativeEngine, id: u64) {
+    let out = Vec.new<CurvesData>()
+    let i: u64 = 0u64
+    while i < e.doc.curves.len() {
+        if e.doc.curves[i].id != id { out.push(e.doc.curves[i].clone()) }
+        i = i + 1u64
+    }
+    e.doc.curves = out
+}
+
+priv fn dd_remove_library_id(mut e: NativeEngine, id: u64) {
+    let out = Vec.new<LibraryData>()
+    let i: u64 = 0u64
+    while i < e.doc.libraries.len() {
+        if e.doc.libraries[i].id != id { out.push(e.doc.libraries[i].clone()) }
+        i = i + 1u64
+    }
+    e.doc.libraries = out
+}
+
+priv fn dd_read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let r: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    r
+}
+
+priv fn dd_str_list_contains(xs: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn dd_kind_ids(doc: MemDoc, kind: Kind) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i: u64 = 0u64
+    if kind == Kind.Object {
+        while i < doc.objects.len() {
+            out.push(doc.objects[i].id)
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Mesh {
+        while i < doc.meshes.len() {
+            out.push(doc.meshes[i].id)
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Material {
+        while i < doc.materials.len() {
+            out.push(doc.materials[i].id)
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.ShaderNodeTree || kind == Kind.NodeGroup {
+        while i < doc.node_groups.len() {
+            out.push(doc.node_groups[i].id)
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Camera {
+        while i < doc.cameras.len() {
+            out.push(doc.cameras[i].id)
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Light {
+        while i < doc.lights.len() {
+            out.push(doc.lights[i].id)
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Collection {
+        while i < doc.collections.len() {
+            out.push(doc.collections[i].id)
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Armature {
+        while i < doc.armatures.len() {
+            out.push(doc.armatures[i].id)
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Action {
+        while i < doc.actions.len() {
+            out.push(doc.actions[i].id)
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Image {
+        while i < doc.images.len() {
+            out.push(doc.images[i].id)
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.World {
+        while i < doc.worlds.len() {
+            out.push(doc.worlds[i].id)
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Text {
+        while i < doc.texts.len() {
+            out.push(doc.texts[i].id)
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Volume {
+        while i < doc.volumes.len() {
+            out.push(doc.volumes[i].id)
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.PointCloud {
+        while i < doc.pointclouds.len() {
+            out.push(doc.pointclouds[i].id)
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Curves || kind == Kind.Curve {
+        while i < doc.curves.len() {
+            out.push(doc.curves[i].id)
+            i = i + 1u64
+        }
+    return out
+    }
+    if kind == Kind.Library {
+        while i < doc.libraries.len() {
+            out.push(doc.libraries[i].id)
+            i = i + 1u64
+        }
+    return out
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Constructors and lifecycle
+// ---------------------------------------------------------------------------
+
+pub fn NativeEngine.new() -> Result<NativeEngine, ShimError> {
+    let e = NativeEngine.empty()
+    NativeEngine.reset(mut e, ResetSpec.default_spec())?
+    .Ok(e)
+}
+
+pub fn NativeEngine.init_default(gpu: bool) -> Result<NativeEngine, ShimError> {
+    let e: NativeEngine = NativeEngine.new()?
+    e.gpu_on = gpu
+    .Ok(e)
+}
+
+pub fn NativeEngine.reset(mut e: NativeEngine, spec: ResetSpec) -> Result<(), ShimError> {
+    if spec.width < 4i32 || spec.width > 65536i32 { return .Err(ShimError.range("width must be between 4 and 65536")) }
+    if spec.height < 4i32 || spec.height > 65536i32 { return .Err(ShimError.range("height must be between 4 and 65536")) }
+    if spec.samples < 1i32 || spec.samples > 16777216i32 { return .Err(ShimError.range("samples must be between 1 and 16777216")) }
+    if spec.fps < 1i32 || spec.fps > 32767i32 { return .Err(ShimError.range("fps must be between 1 and 32767")) }
+    let doc: MemDoc = make_factory_doc(spec)
+    let new_file_gen: u64 = std.u64.saturating_add(e.file_gen, 1u64)
+    let new_doc_gen: u64 = if new_file_gen > 0u64 { new_file_gen } else { 1u64 }
+    doc.generation = new_doc_gen
+    e.doc = doc
+    e.file_path_val = ""
+    e.file_gen = new_file_gen
+    e.doc_gen = new_doc_gen
+    e.authored_rev_val = std.u64.saturating_add(e.authored_rev_val, 1u64)
+    e.snap_rev = std.u64.saturating_add(e.snap_rev, 1u64)
+    e.eval_dirty = false
+    e.defer_depth = 0u32
+    e.pending_animated_writes = Vec.new<std.json.Value>()
+    e.warnings_list = Vec.new<str>()
+    e.gpu_stacks.clear()
+    e.external_surfaces = Vec.new<ExternalSurface>()
+    e.cached_snap = .None
+    e.cached_save_rev = 0u64
+    e.cached_save_bytes = Vec.new<u8>()
+    e.subscriptions = Vec.new<str>()
+    e.active_view_layer = "ViewLayer"
+    .Ok(())
+}
+
+pub fn NativeEngine.file_reset(mut e: NativeEngine, width: i32, height: i32, samples: i32, fps: i32) -> Result<(), ShimError> {
+    let spec = ResetSpec { width: width, height: height, samples: samples, fps: fps, factory: false }
+    NativeEngine.reset(mut e, spec)
+}
+
+pub fn NativeEngine.file_path(e: NativeEngine) -> str {
+    e.file_path_val.clone()
+}
+
+pub fn NativeEngine.file_set_filepath(mut e: NativeEngine, path: Option<str>) -> Result<(), ShimError> {
+    let next: str = match path {
+        .Some(p) => {
+            if dd_has_nul(p) { return .Err(ShimError.value("NUL in file path")) }
+            p.clone()
+        },
+        .None => ""
+    }
+    let old_parent: Option<str> = ba_commands.path.parent(e.file_path_val.clone())
+    let new_parent: Option<str> = ba_commands.path.parent(next.clone())
+    let moved: bool = old_parent != new_parent
+    e.file_path_val = next
+    if moved {
+        e.eval_dirty = true
+        e.cached_snap = .None
+    }
+    .Ok(())
+}
+
+pub fn NativeEngine.file_generation(e: NativeEngine) -> u64 {
+    e.file_gen
+}
+
+pub fn NativeEngine.version(e: NativeEngine) -> str {
+    ENGINE_VERSION.clone()
+}
+
+pub fn NativeEngine.checkpoint(e: NativeEngine) -> Checkpoint {
+    Checkpoint {
+        doc: e.doc.clone(),
+        file_path: e.file_path_val.clone(),
+        file_generation: e.file_gen,
+        doc_generation: e.doc_gen,
+        authored_rev: e.authored_rev_val,
+        snapshot_rev: e.snap_rev,
+        animated_writes: e.pending_animated_writes.clone(),
+        gpu_stacks: e.gpu_stacks.clone(),
+        warnings: e.warnings_list.clone(),
+        backend_ckpt_id: e.backend_handle
+    }
+}
+
+pub fn NativeEngine.restore(mut e: NativeEngine, cp: Checkpoint) -> Result<(), ShimError> {
+    e.doc = cp.doc.clone()
+    e.file_path_val = cp.file_path.clone()
+    e.file_gen = cp.file_generation
+    e.doc_gen = cp.doc_generation
+    e.authored_rev_val = cp.authored_rev
+    e.snap_rev = cp.snapshot_rev
+    e.pending_animated_writes = cp.animated_writes.clone()
+    e.gpu_stacks = cp.gpu_stacks.clone()
+    e.warnings_list = cp.warnings.clone()
+    e.backend_handle = cp.backend_ckpt_id
+    e.eval_dirty = false
+    e.cached_snap = .None
+    e.cached_save_rev = 0u64
+    e.cached_save_bytes = Vec.new<u8>()
+    .Ok(())
+}
+
+pub fn NativeEngine.doc_generation(e: NativeEngine) -> u64 {
+    e.doc_gen
+}
+
+pub fn NativeEngine.authored_rev(e: NativeEngine) -> u64 {
+    e.authored_rev_val
+}
+
+pub fn NativeEngine.snapshot_rev(e: NativeEngine) -> u64 {
+    e.snap_rev
+}
+
+pub fn NativeEngine.is_dirty(e: NativeEngine) -> bool {
+    e.eval_dirty
+}
+
+pub fn NativeEngine.warnings(e: NativeEngine) -> Vec<str> {
+    e.warnings_list.clone()
+}
+
+pub fn NativeEngine.push_warning(mut e: NativeEngine, msg: str) {
+    e.warnings_list.push(msg.clone())
+}
+
+pub fn NativeEngine.touch(mut e: NativeEngine) {
+    dd_touch(mut e)
+}
+
+pub fn NativeEngine.touch_frame(mut e: NativeEngine) {
+    dd_touch_frame(mut e)
+}
+
+pub fn NativeEngine.begin_defer(mut e: NativeEngine) {
+    e.defer_depth = std.u32.saturating_add(e.defer_depth, 1u32)
+}
+
+pub fn NativeEngine.end_defer(mut e: NativeEngine, flush: bool) -> Result<(), ShimError> {
+    if e.defer_depth > 0u32 { e.defer_depth = e.defer_depth - 1u32 }
+    if flush && e.defer_depth == 0u32 {
+        NativeEngine.flush_deferred(mut e)?
+    }
+    .Ok(())
+}
+
+pub fn NativeEngine.flush_deferred(mut e: NativeEngine) -> Result<(), ShimError> {
+    if e.defer_depth > 0u32 { return .Ok(()) }
+    if e.eval_dirty {
+        let _ = NativeEngine.rebuild_snapshot(mut e)
+        e.eval_dirty = false
+    }
+    .Ok(())
+}
+
+pub fn NativeEngine.flush_deferred_eval(mut e: NativeEngine) -> Result<(), ShimError> {
+    NativeEngine.flush_deferred(mut e)
+}
+
+pub fn NativeEngine.subscribe(mut e: NativeEngine, name: str) -> u64 {
+    e.subscriptions.push(name.clone())
+    e.subscriptions.len()
+}
+
+pub fn NativeEngine.animated_writes(e: NativeEngine) -> Vec<std.json.Value> {
+    e.pending_animated_writes.clone()
+}
+
+pub fn NativeEngine.record_animated_write(mut e: NativeEngine, id_name: str, data_path: str, index: i32, action: str) {
+    let o = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "id", ba_commands.jv.str_v(id_name))
+    ba_commands.jv.set(mut o, "data_path", ba_commands.jv.str_v(data_path))
+    ba_commands.jv.set(mut o, "index", ba_commands.jv.i32_v(index))
+    ba_commands.jv.set(mut o, "action", ba_commands.jv.str_v(action))
+    let i: u64 = 0u64
+    while i < e.pending_animated_writes.len() {
+        let cur: std.json.Value = e.pending_animated_writes[i].clone()
+        let same_id: bool = ba_commands.jv.str_or(cur.clone(), "id", "") == id_name
+        let same_path: bool = ba_commands.jv.str_or(cur.clone(), "data_path", "") == data_path
+        let same_idx: bool = ba_commands.jv.i32_or(cur.clone(), "index", -999999i32) == index
+        if same_id && same_path && same_idx {
+            e.pending_animated_writes[i] = o
+            return
+        }
+        i = i + 1u64
+    }
+    e.pending_animated_writes.push(o)
+}
+
+pub fn NativeEngine.alloc_id(mut e: NativeEngine) -> u64 {
+    dd_alloc_id(mut e)
+}
+
+pub fn NativeEngine.unique_name(e: NativeEngine, kind: Kind, base: str) -> str {
+    let mut_base: str = if base.len() == 0u64 { dd_default_name(kind) } else { base.clone() }
+    let nul_pos: Option<u64> = try { .Some(std.text.find(mut_base.clone(), "\0")?) } catch {
+        std.NotFound { .. } => .None
+    }
+    match nul_pos {
+        .Some(p) => { mut_base = mut_base[0u64..p].clone() },
+        .None => {}
+    }
+    let max_len: u64 = 63u64
+    let stem0: str = dd_truncate_utf8(mut_base.clone(), max_len)
+    let xs: Vec<str> = dd_kind_names(e.doc, kind)
+    if !dd_str_list_contains(xs.clone(), stem0.clone()) { return stem0 }
+    let mut_stem: str = stem0.clone()
+    let mut_dot_opt: Option<u64> = .None
+    let bi: u64 = 0u64
+    while bi < mut_stem.len() {
+        if mut_stem.byte(bi) == 46u8 { mut_dot_opt = .Some(bi) }
+        bi = bi + 1u64
+    }
+    match mut_dot_opt {
+        .Some(d) => {
+            if d + 1u64 < mut_stem.len() {
+                let mut_all_digits: bool = true
+                let k: u64 = d + 1u64
+                while k < mut_stem.len() {
+                    let b: u8 = mut_stem.byte(k)
+                    if b < 48u8 || b > 57u8 { mut_all_digits = false }
+                    k = k + 1u64
+                }
+                if mut_all_digits { mut_stem = mut_stem[0u64..d].clone() }
+            }
+        },
+        .None => {}
+    }
+    let idx: u64 = 1u64
+    loop {
+        let suffix: str = ".${dd_pad3(idx)}"
+        let avail: u64 = if max_len > suffix.len() { max_len - suffix.len() } else { 0u64 }
+        let head: str = dd_truncate_utf8(mut_stem.clone(), avail)
+        let cand: str = "${head}${suffix}"
+        if !dd_str_list_contains(xs, cand.clone()) { return cand }
+        idx = std.u64.saturating_add(idx, 1u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scene, selection and settings
+// ---------------------------------------------------------------------------
+
+pub fn NativeEngine.active_scene(e: NativeEngine) -> Result<Handle, ShimError> {
+    match dd_active_scene_idx_opt(e.doc) {
+        .Some(i) => .Ok(dd_make_handle(e, e.doc.scenes[i].id, Kind.Scene)),
+        .None => .Err(ShimError.missing("no scene"))
+    }
+}
+
+pub fn NativeEngine.active_scene_idx(e: NativeEngine) -> Result<u64, ShimError> {
+    match dd_active_scene_idx_opt(e.doc) {
+        .Some(i) => .Ok(i),
+        .None => .Err(ShimError.missing("no scene"))
+    }
+}
+
+pub fn NativeEngine.active_scene_data(e: NativeEngine) -> Result<SceneData, ShimError> {
+    match dd_active_scene_idx_opt(e.doc) {
+        .Some(i) => .Ok(e.doc.scenes[i].clone()),
+        .None => .Err(ShimError.missing("no scene"))
+    }
+}
+
+pub fn NativeEngine.set_active_scene_data(mut e: NativeEngine, move sc: SceneData) -> Result<(), ShimError> {
+    let mut_si_opt: Option<u64> = dd_scene_idx_by_id(e.doc, sc.id)
+    match mut_si_opt {
+        .Some(si) => {
+            e.doc.scenes[si] = sc
+            e.doc.active_scene_name = e.doc.scenes[si].name.clone()
+            dd_touch(mut e)
+            return .Ok(())
+        },
+        .None => {}
+    }
+    match dd_active_scene_idx_opt(e.doc) {
+        .Some(si) => { e.doc.scenes[si] = sc
+e.doc.active_scene_name = e.doc.scenes[si].name.clone() },
+        .None => { e.doc.active_scene_name = sc.name.clone()
+e.doc.scenes.push(sc) }
+    }
+    dd_touch(mut e)
+    .Ok(())
+}
+
+pub fn NativeEngine.view_layer(e: NativeEngine) -> Result<Handle, ShimError> {
+    match dd_active_scene_idx_opt(e.doc) {
+        .Some(si) => .Ok(Handle { id: e.doc.scenes[si].id, kind: Kind.ViewLayer, generation: e.doc.generation, owner_id: e.doc.scenes[si].id }),
+        .None => .Err(ShimError.missing("no scene"))
+    }
+}
+
+pub fn NativeEngine.frame(e: NativeEngine) -> i32 {
+    match dd_active_scene_idx_opt(e.doc) {
+        .Some(si) => e.doc.scenes[si].frame_current,
+        .None => 0i32
+    }
+}
+
+pub fn NativeEngine.subframe(e: NativeEngine) -> f32 {
+    match dd_active_scene_idx_opt(e.doc) {
+        .Some(si) => e.doc.scenes[si].frame_subframe,
+        .None => 0.0f32
+    }
+}
+
+pub fn NativeEngine.frame_set(mut e: NativeEngine, frame: i32) -> Result<(), ShimError> {
+    NativeEngine.frame_set_subframe(mut e, frame, 0.0f32)
+}
+
+pub fn NativeEngine.frame_set_subframe(mut e: NativeEngine, frame: i32, subframe: f32) -> Result<(), ShimError> {
+    if !std.f32.is_finite(subframe) { return .Err(ShimError.value("non-finite subframe")) }
+    if subframe < 0.0f32 || subframe > 1.0f32 { return .Err(ShimError.range("subframe outside 0..1")) }
+    if frame < -1048574i32 || frame > 1048574i32 { return .Err(ShimError.range("frame outside scene limits")) }
+    let si: u64 = match dd_active_scene_idx_opt(e.doc) {
+        .Some(i) => i,
+        .None => return .Err(ShimError.missing("no scene"))
+    }
+    let moved: bool = e.doc.scenes[si].frame_current != frame || e.doc.scenes[si].frame_subframe != subframe
+    if !moved { return .Ok(()) }
+    e.doc.scenes[si].frame_current = frame
+    e.doc.scenes[si].frame_subframe = subframe
+    apply_animation_at_frame(mut e, frame, subframe)
+    dd_touch_frame(mut e)
+    .Ok(())
+}
+
+pub fn NativeEngine.scene_set_frame(mut e: NativeEngine, frame: i32) -> Result<(), ShimError> {
+    NativeEngine.frame_set(mut e, frame)
+}
+
+pub fn NativeEngine.depsgraph_update(mut e: NativeEngine) -> Result<(), ShimError> {
+    if e.defer_depth > 0u32 { return .Ok(()) }
+    let _ = NativeEngine.rebuild_snapshot(mut e)
+    e.eval_dirty = false
+    .Ok(())
+}
+
+pub fn NativeEngine.select(mut e: NativeEngine, selected: [Handle], active: Option<Handle>) -> Result<(), ShimError> {
+    if dd_active_scene_idx_opt(e.doc) is .None { return .Err(ShimError.missing("no scene")) }
+    let scene_names: Vec<str> = dd_scene_object_names(e.doc)
+    let wanted = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < selected.len() {
+        let h: Handle = selected[i]
+        if h.kind != Kind.Object { return .Err(ShimError.value("expected an object")) }
+        dd_require_handle(e, h)?
+        let nm: str = dd_name_of_handle(e, h)?
+        if !dd_str_list_contains(scene_names, nm.clone()) { return .Err(ShimError.missing("object outside view layer")) }
+        if !dd_str_list_contains(wanted.clone(), nm.clone()) { wanted.push(nm) }
+        i = i + 1u64
+    }
+    let mut_active_name: Option<str> = .None
+    match active {
+        .Some(h) => {
+            if h.kind != Kind.Object { return .Err(ShimError.value("expected an object")) }
+            dd_require_handle(e, h)?
+            let nm: str = dd_name_of_handle(e, h)?
+            if !dd_str_list_contains(scene_names.clone(), nm.clone()) { return .Err(ShimError.missing("object outside view layer")) }
+            mut_active_name = .Some(nm)
+        },
+        .None => {}
+    }
+    e.doc.selected = wanted
+    e.doc.active_object = mut_active_name
+    dd_touch(mut e)
+    .Ok(())
+}
+
+pub fn NativeEngine.active_object(e: NativeEngine) -> Option<Handle> {
+    match e.doc.active_object {
+        .Some(nm) => {
+            match dd_obj_idx_by_name(e.doc, nm.clone()) {
+                .Some(oi) => .Some(dd_make_handle(e, e.doc.objects[oi].id, Kind.Object)),
+                .None => .None
+            }
+        },
+        .None => .None
+    }
+}
+
+pub fn NativeEngine.selected_objects(e: NativeEngine) -> Result<Vec<Handle>, ShimError> {
+    let out = Vec.new<Handle>()
+    let i: u64 = 0u64
+    while i < e.doc.selected.len() {
+        let nm: str = e.doc.selected[i].clone()
+        match dd_obj_idx_by_name(e.doc, nm) {
+            .Some(oi) => out.push(dd_make_handle(e, e.doc.objects[oi].id, Kind.Object)),
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn NativeEngine.object_entity_id(e: NativeEngine, name: str) -> Option<[u8; 16]> {
+    let scene_names: Vec<str> = dd_scene_object_names(e.doc)
+    if !dd_str_list_contains(scene_names, name.clone()) { return .None }
+    match dd_obj_idx_by_name(e.doc, name.clone()) {
+        .Some(_) => .Some(dd_entity_id16("object", name.clone())),
+        .None => .None
+    }
+}
+
+pub fn NativeEngine.scene_color_settings(e: NativeEngine) -> SceneColorSettings {
+    match dd_active_scene_idx_opt(e.doc) {
+        .Some(si) => e.doc.scenes[si].color.clone(),
+        .None => SceneColorSettings.default_settings()
+    }
+}
+
+pub fn NativeEngine.scene_cycles_setting(e: NativeEngine, scene: Handle, key: str) -> Result<Option<std.json.Value>, ShimError> {
+    if scene.kind != Kind.Scene { return .Err(ShimError.value("expected a scene")) }
+    let si: u64 = match dd_scene_idx_by_id(e.doc, scene.id) {
+        .Some(i) => i,
+        .None => return .Err(ShimError.removed("Scene handle no longer exists"))
+    }
+    let idp_opt: Option<std.json.Value> = e.doc.scenes[si].idprops.get_cloned("cycles")
+    match idp_opt {
+        .Some(g) => {
+            match ba_commands.jv.get(g, key.clone()) {
+                .Some(v) => return .Ok(.Some(v)),
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    let prop_opt: Option<std.json.Value> = e.doc.scenes[si].props.get_cloned("cycles")
+    match prop_opt {
+        .Some(g) => {
+            match ba_commands.jv.get(g, key.clone()) {
+                .Some(v) => return .Ok(.Some(v)),
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    match e.doc.scenes[si].render.cycles_extra.get_cloned(key) {
+        .Some(v) => .Ok(.Some(v)),
+        .None => .Ok(.None)
+    }
+}
+
+pub fn NativeEngine.use_autopack(e: NativeEngine) -> bool {
+    let v_opt: Option<std.json.Value> = e.doc.extra_props.get_cloned("use_autopack")
+    match v_opt {
+        .Some(v) => match v.as_bool() { .Some(b) => b, .None => false },
+        .None => false
+    }
+}
+
+pub fn NativeEngine.set_use_autopack(mut e: NativeEngine, enabled: bool) -> Result<(), ShimError> {
+    e.doc.extra_props.insert("use_autopack", ba_commands.jv.bool_v(enabled))
+    dd_touch(mut e)
+    .Ok(())
+}
+
+pub fn NativeEngine.orphans_purge(mut e: NativeEngine, do_local_ids: bool, do_linked_ids: bool, do_recursive: bool) -> Result<u64, ShimError> {
+    let total: u64 = 0u64
+    let again: bool = true
+    while again {
+        let dead_kind = Vec.new<Kind>()
+        let dead_id = Vec.new<u64>()
+        let kinds: [Kind; 16] = [
+            .Object, .Mesh, .Material, .ShaderNodeTree, .Camera, .Light, .Collection,
+            .Armature, .Action, .Image, .World, .Text, .Volume, .PointCloud, .Curves, .Library
+        ]
+        let ki: u64 = 0u64
+        while ki < 16u64 {
+            let kind: Kind = kinds[ki]
+            let ids: Vec<u64> = dd_kind_ids(e.doc, kind)
+            let ii: u64 = 0u64
+            while ii < ids.len() {
+                let id: u64 = ids[ii]
+                if !dd_fake_user(kind, e.doc, id) {
+                    let linked: bool = if kind == Kind.Library { true } else { match dd_library_for_kind_id(e.doc, kind, id) { .Some(_) => true, .None => false } }
+                    let allowed: bool = if kind == Kind.Library { do_linked_ids } else if linked { do_linked_ids } else { do_local_ids }
+                    if allowed && dd_user_count(e.doc, kind, id) == 0u64 {
+                        dead_kind.push(kind)
+                        dead_id.push(id)
+                    }
+                }
+                ii = ii + 1u64
+            }
+            ki = ki + 1u64
+        }
+        if dead_id.len() == 0u64 { break }
+        let di: u64 = 0u64
+        while di < dead_id.len() {
+            dd_delete_kind_id(mut e, dead_kind[di], dead_id[di])
+            di = di + 1u64
+        }
+        total = total + dead_id.len()
+        if !do_recursive { break }
+    }
+    if total > 0u64 { dd_touch(mut e) }
+    .Ok(total)
+}
+
+pub fn NativeEngine.remap_relative_paths(mut e: NativeEngine, src_dir: str, dst_dir: str) -> Result<u64, ShimError> {
+    let src_norm: str = ba_commands.path.normalize(src_dir.clone())
+    let dst_norm: str = ba_commands.path.normalize(dst_dir.clone())
+    if src_norm.len() == 0u64 || dst_norm.len() == 0u64 || src_norm == dst_norm { return .Ok(0u64) }
+    let src_parts: Vec<str> = dd_path_parts(src_norm.clone())
+    let dst_parts: Vec<str> = dd_path_parts(dst_norm.clone())
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < e.doc.images.len() {
+        if e.doc.images[i].library is .None && std.text.starts_with(e.doc.images[i].filepath.clone(), "//") {
+            let rem: str = dd_remap_one(e.doc.images[i].filepath.clone(), src_parts, src_norm, dst_parts)
+            if rem != e.doc.images[i].filepath { e.doc.images[i].filepath = rem
+count = count + 1u64 }
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < e.doc.volumes.len() {
+        if e.doc.volumes[i].library is .None && std.text.starts_with(e.doc.volumes[i].filepath.clone(), "//") {
+            let rem: str = dd_remap_one(e.doc.volumes[i].filepath.clone(), src_parts, src_norm, dst_parts)
+            if rem != e.doc.volumes[i].filepath { e.doc.volumes[i].filepath = rem
+count = count + 1u64 }
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < e.doc.texts.len() {
+        if e.doc.texts[i].library is .None && std.text.starts_with(e.doc.texts[i].filepath.clone(), "//") {
+            let rem: str = dd_remap_one(e.doc.texts[i].filepath.clone(), src_parts, src_norm, dst_parts)
+            if rem != e.doc.texts[i].filepath { e.doc.texts[i].filepath = rem
+count = count + 1u64 }
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < e.doc.libraries.len() {
+        if std.text.starts_with(e.doc.libraries[i].filepath.clone(), "//") {
+            let rem: str = dd_remap_one(e.doc.libraries[i].filepath.clone(), src_parts, src_norm, dst_parts)
+            if rem != e.doc.libraries[i].filepath { e.doc.libraries[i].filepath = rem
+count = count + 1u64 }
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < e.doc.scenes.len() {
+        if std.text.starts_with(e.doc.scenes[i].render.filepath.clone(), "//") {
+            let rem: str = dd_remap_one(e.doc.scenes[i].render.filepath.clone(), src_parts, src_norm, dst_parts)
+            if rem != e.doc.scenes[i].render.filepath { e.doc.scenes[i].render.filepath = rem
+count = count + 1u64 }
+        }
+        i = i + 1u64
+    }
+    if count > 0u64 { dd_touch(mut e) }
+    .Ok(count)
+}
+
+pub fn NativeEngine.pack_all_external(mut e: NativeEngine) -> Result<u64, ShimError> needs { std.sys.Fs } {
+    let packed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < e.doc.images.len() {
+        let img = e.doc.images[i].clone()
+        if !img.packed && img.library is .None && img.source != "GENERATED" && img.filepath.len() > 0u64 && !std.text.starts_with(img.filepath.clone(), "<") && img.filepath != ".Bfont" {
+            let disk_path: str = dd_expand_external(img.filepath.clone(), e.file_path_val.clone())
+            if disk_path.len() > 0u64 {
+                match dd_read_file(disk_path) {
+                    .Some(bytes) => {
+                        e.doc.images[i].packed = true
+                        e.doc.images[i].packed_bytes = bytes
+                        e.doc.images[i].pixels = .None
+                        packed = packed + 1u64
+                    },
+                    .None => {}
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if packed > 0u64 { dd_touch(mut e) }
+    .Ok(packed)
+}
+
+pub fn NativeEngine.external_paths_json(e: NativeEngine) -> Result<str, ShimError> {
+    let out = Vec.new<str>()
+    let fp: str = e.file_path_val.clone()
+    let i: u64 = 0u64
+    while i < e.doc.libraries.len() {
+        let p: str = e.doc.libraries[i].filepath.clone()
+        if p.len() > 0u64 && !std.text.starts_with(p.clone(), "<") && !e.doc.libraries[i].packed { out.push(dd_expand_external(p, fp)) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < e.doc.images.len() {
+        let p: str = e.doc.images[i].filepath.clone()
+        if p.len() > 0u64 && !e.doc.images[i].packed && !std.text.starts_with(p.clone(), "<") && p != ".Bfont" && e.doc.images[i].source != "GENERATED" { out.push(dd_expand_external(p, fp)) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < e.doc.volumes.len() {
+        let p: str = e.doc.volumes[i].filepath.clone()
+        if p.len() > 0u64 && !std.text.starts_with(p.clone(), "<") { out.push(dd_expand_external(p, fp)) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < e.doc.texts.len() {
+        let p: str = e.doc.texts[i].filepath.clone()
+        if p.len() > 0u64 && !std.text.starts_with(p.clone(), "<") { out.push(dd_expand_external(p, fp)) }
+        i = i + 1u64
+    }
+    let arr: std.json.Value = ba_commands.jv.str_list_v(out.view_of())
+    .Ok(ba_commands.jv.encode(arr))
+}
+
+pub fn NativeEngine.synthesize_override_operations(mut e: NativeEngine) -> Result<u64, ShimError> {
+    if e.doc.libraries.len() == 0u64 { return .Ok(0u64) }
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < e.doc.objects.len() {
+        if e.doc.objects[i].library is .None && e.doc.objects[i].is_override && e.doc.objects[i].override_ref is .Some(_) {
+            let key: str = "dd_override_op_ob_${e.doc.objects[i].id}"
+            if !e.doc.extra_props.contains(key.clone()) {
+                e.doc.extra_props.insert(key, ba_commands.jv.u64_v(e.doc.objects[i].id))
+                total = total + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < e.doc.collections.len() {
+        if e.doc.collections[i].library is .None && e.doc.collections[i].is_override {
+            let key: str = "dd_override_op_gr_${e.doc.collections[i].id}"
+            if !e.doc.extra_props.contains(key.clone()) {
+                e.doc.extra_props.insert(key, ba_commands.jv.u64_v(e.doc.collections[i].id))
+                total = total + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    if total > 0u64 { dd_touch(mut e) }
+    .Ok(total)
+}
+
+pub fn NativeEngine.recompute_users(mut e: NativeEngine) {
+    let i: u64 = 0u64
+    while i < e.doc.meshes.len() {
+        let id: u64 = e.doc.meshes[i].id
+        let n: u64 = dd_user_count(e.doc, Kind.Mesh, id)
+        let fake: u64 = if e.doc.meshes[i].use_fake_user { 1u64 } else { 0u64 }
+        let total: u64 = std.u64.saturating_add(n, fake)
+        e.doc.meshes[i].users = if total > 4294967295u64 { 4294967295u32 } else { total.to_u32() }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < e.doc.materials.len() {
+        let id: u64 = e.doc.materials[i].id
+        let n: u64 = dd_user_count(e.doc, Kind.Material, id)
+        let fake: u64 = if e.doc.materials[i].use_fake_user { 1u64 } else { 0u64 }
+        let total: u64 = std.u64.saturating_add(n, fake)
+        e.doc.materials[i].users = if total > 4294967295u64 { 4294967295u32 } else { total.to_u32() }
+        i = i + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Index lookups and object data
+// ---------------------------------------------------------------------------
+
+pub fn NativeEngine.object_idx(e: NativeEngine, name: str) -> Option<u64> { dd_obj_idx_by_name(e.doc, name) }
+pub fn NativeEngine.object_idx_by_id(e: NativeEngine, id: u64) -> Option<u64> { dd_obj_idx_by_id(e.doc, id) }
+pub fn NativeEngine.mesh_idx(e: NativeEngine, name: str) -> Option<u64> { dd_mesh_idx_by_name(e.doc, name) }
+pub fn NativeEngine.mesh_idx_by_id(e: NativeEngine, id: u64) -> Option<u64> { dd_mesh_idx_by_id(e.doc, id) }
+pub fn NativeEngine.material_idx(e: NativeEngine, name: str) -> Option<u64> { dd_material_idx_by_name(e.doc, name) }
+pub fn NativeEngine.material_idx_by_id(e: NativeEngine, id: u64) -> Option<u64> { dd_material_idx_by_id(e.doc, id) }
+pub fn NativeEngine.camera_idx_by_id(e: NativeEngine, id: u64) -> Option<u64> { dd_camera_idx_by_id(e.doc, id) }
+pub fn NativeEngine.light_idx_by_id(e: NativeEngine, id: u64) -> Option<u64> { dd_light_idx_by_id(e.doc, id) }
+pub fn NativeEngine.world_idx_by_id(e: NativeEngine, id: u64) -> Option<u64> { dd_world_idx_by_id(e.doc, id) }
+pub fn NativeEngine.armature_idx_by_id(e: NativeEngine, id: u64) -> Option<u64> { dd_armature_idx_by_id(e.doc, id) }
+pub fn NativeEngine.action_idx_by_id(e: NativeEngine, id: u64) -> Option<u64> { dd_action_idx_by_id(e.doc, id) }
+pub fn NativeEngine.action_idx(e: NativeEngine, name: str) -> Option<u64> { dd_action_idx_by_name(e.doc, name) }
+pub fn NativeEngine.collection_idx(e: NativeEngine, name: str) -> Option<u64> { dd_collection_idx_by_name(e.doc, name) }
+pub fn NativeEngine.collection_idx_by_id(e: NativeEngine, id: u64) -> Option<u64> { dd_collection_idx_by_id(e.doc, id) }
+pub fn NativeEngine.image_idx(e: NativeEngine, name: str) -> Option<u64> { dd_image_idx_by_name(e.doc, name) }
+pub fn NativeEngine.image_idx_by_id(e: NativeEngine, id: u64) -> Option<u64> { dd_image_idx_by_id(e.doc, id) }
+pub fn NativeEngine.pointcloud_idx_by_id(e: NativeEngine, id: u64) -> Option<u64> { dd_pointcloud_idx_by_id(e.doc, id) }
+pub fn NativeEngine.curves_idx_by_id(e: NativeEngine, id: u64) -> Option<u64> { dd_curves_idx_by_id(e.doc, id) }
+pub fn NativeEngine.volume_idx_by_id(e: NativeEngine, id: u64) -> Option<u64> { dd_volume_idx_by_id(e.doc, id) }
+pub fn NativeEngine.text_idx_by_id(e: NativeEngine, id: u64) -> Option<u64> { dd_text_idx_by_id(e.doc, id) }
+pub fn NativeEngine.library_idx_by_id(e: NativeEngine, id: u64) -> Option<u64> { dd_library_idx_by_id(e.doc, id) }
+pub fn NativeEngine.scene_idx_by_id(e: NativeEngine, id: u64) -> Option<u64> { dd_scene_idx_by_id(e.doc, id) }
+pub fn NativeEngine.node_group_idx_by_id(e: NativeEngine, id: u64) -> Option<u64> { dd_node_group_idx_by_id(e.doc, id) }
+
+pub fn NativeEngine.handle_of_object(e: NativeEngine, idx: u64) -> Handle {
+    if idx >= e.doc.objects.len() { return Handle.null() }
+    dd_make_handle(e, e.doc.objects[idx].id, Kind.Object)
+}
+
+pub fn NativeEngine.object_data(e: NativeEngine, name: str) -> Option<ObjectData> {
+    match dd_obj_idx_by_name(e.doc, name) {
+        .Some(i) => .Some(e.doc.objects[i].clone()),
+        .None => .None
+    }
+}
+
+pub fn NativeEngine.object_data_by_handle(e: NativeEngine, h: Handle) -> Result<ObjectData, ShimError> {
+    if h.kind != Kind.Object { return .Err(ShimError.value("expected an object")) }
+    match dd_obj_idx_by_id(e.doc, h.id) {
+        .Some(i) => .Ok(e.doc.objects[i].clone()),
+        .None => .Err(ShimError.removed("Object handle no longer exists"))
+    }
+}
+
+pub fn NativeEngine.set_object_data(mut e: NativeEngine, move obj: ObjectData) -> Result<(), ShimError> {
+    match dd_obj_idx_by_id(e.doc, obj.id) {
+        .Some(i) => { e.doc.objects[i] = obj
+dd_touch(mut e)
+return .Ok(()) },
+        .None => {
+            match dd_obj_idx_by_name(e.doc, obj.name.clone()) {
+                .Some(i) => { e.doc.objects[i] = obj
+dd_touch(mut e)
+return .Ok(()) },
+                .None => return .Err(ShimError.missing("object not found"))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ID CRUD and collections
+// ---------------------------------------------------------------------------
+
+pub fn NativeEngine.create(mut e: NativeEngine, kind: Kind, name: str) -> Result<Handle, ShimError> {
+    let creatable: bool = kind == Kind.Scene || kind == Kind.Object || kind == Kind.Mesh || kind == Kind.Material || kind == Kind.ShaderNodeTree || kind == Kind.NodeGroup || kind == Kind.Camera || kind == Kind.Light || kind == Kind.Collection || kind == Kind.Armature || kind == Kind.Action || kind == Kind.Image || kind == Kind.World || kind == Kind.Text || kind == Kind.Volume || kind == Kind.PointCloud || kind == Kind.Curves || kind == Kind.Curve || kind == Kind.Library
+    if !creatable { return .Err(ShimError.unsupported("cannot create ${kind.as_str()}")) }
+    let unique: str = NativeEngine.unique_name(e, kind, name)
+    let id: u64 = dd_alloc_id(mut e)
+    if kind == Kind.Scene {
+        let sc = SceneData.new(id, unique.clone())
+        if e.doc.active_scene_name.len() == 0u64 { e.doc.active_scene_name = unique.clone() }
+        e.doc.scenes.push(sc)
+        if dd_collection_idx_by_name(e.doc, "Scene Collection") is .None {
+            let cid: u64 = dd_alloc_id(mut e)
+            e.doc.collections.push(CollectionData.new(cid, "Scene Collection"))
+        }
+        dd_touch(mut e)
+        return .Ok(dd_make_handle(e, id, kind))
+    }
+    if kind == Kind.Object { e.doc.objects.push(ObjectData.new(id, unique.clone(), "EMPTY"))
+dd_touch(mut e)
+return .Ok(dd_make_handle(e, id, kind)) }
+    if kind == Kind.Mesh { e.doc.meshes.push(MeshData.new(id, unique.clone()))
+dd_touch(mut e)
+return .Ok(dd_make_handle(e, id, kind)) }
+    if kind == Kind.Material { e.doc.materials.push(MaterialData.new(id, unique.clone()))
+dd_touch(mut e)
+return .Ok(dd_make_handle(e, id, kind)) }
+    if kind == Kind.ShaderNodeTree || kind == Kind.NodeGroup {
+        let tree_type: str = if kind == Kind.NodeGroup { "GeometryNodeTree" } else { "ShaderNodeTree" }
+        e.doc.node_groups.push(NodeTreeData.new(id, unique.clone(), tree_type))
+        dd_touch(mut e)
+        return .Ok(dd_make_handle(e, id, kind))
+    }
+    if kind == Kind.Camera { e.doc.cameras.push(CameraData.new(id, unique.clone()))
+dd_touch(mut e)
+return .Ok(dd_make_handle(e, id, kind)) }
+    if kind == Kind.Light { e.doc.lights.push(LightData.new(id, unique.clone(), "POINT"))
+dd_touch(mut e)
+return .Ok(dd_make_handle(e, id, kind)) }
+    if kind == Kind.Collection { e.doc.collections.push(CollectionData.new(id, unique.clone()))
+dd_touch(mut e)
+return .Ok(dd_make_handle(e, id, kind)) }
+    if kind == Kind.Armature { e.doc.armatures.push(ArmatureData.new(id, unique.clone()))
+dd_touch(mut e)
+return .Ok(dd_make_handle(e, id, kind)) }
+    if kind == Kind.Action { e.doc.actions.push(ActionData.new(id, unique.clone()))
+dd_touch(mut e)
+return .Ok(dd_make_handle(e, id, kind)) }
+    if kind == Kind.Image { e.doc.images.push(ImageData.new(id, unique.clone(), ""))
+dd_touch(mut e)
+return .Ok(dd_make_handle(e, id, kind)) }
+    if kind == Kind.World { e.doc.worlds.push(WorldData.new(id, unique.clone()))
+dd_touch(mut e)
+return .Ok(dd_make_handle(e, id, kind)) }
+    if kind == Kind.Text { e.doc.texts.push(TextData.new(id, unique.clone(), ""))
+dd_touch(mut e)
+return .Ok(dd_make_handle(e, id, kind)) }
+    if kind == Kind.Volume { e.doc.volumes.push(VolumeData.new(id, unique.clone(), ""))
+dd_touch(mut e)
+return .Ok(dd_make_handle(e, id, kind)) }
+    if kind == Kind.PointCloud { e.doc.pointclouds.push(PointCloudData.new(id, unique.clone()))
+dd_touch(mut e)
+return .Ok(dd_make_handle(e, id, kind)) }
+    if kind == Kind.Curves || kind == Kind.Curve { e.doc.curves.push(CurvesData.new(id, unique.clone()))
+dd_touch(mut e)
+return .Ok(dd_make_handle(e, id, kind)) }
+    if kind == Kind.Library { e.doc.libraries.push(LibraryData.new(id, unique.clone(), ""))
+dd_touch(mut e)
+return .Ok(dd_make_handle(e, id, kind)) }
+    .Err(ShimError.unsupported("cannot create ${kind.as_str()}"))
+}
+
+pub fn NativeEngine.create_unlinked_object(mut e: NativeEngine, name: str, data: Option<Handle>) -> Result<Handle, ShimError> {
+    let id: u64 = dd_alloc_id(mut e)
+    let unique: str = NativeEngine.unique_name(e, Kind.Object, name)
+    let mut_obj_type: str = "EMPTY"
+    let mut_data_id: u64 = 0u64
+    let mut_data_kind: Kind = Kind.Unknown
+    let mut_slots: Vec<str> = Vec.new<str>()
+    match data {
+        .Some(dh) => {
+            dd_require_handle(e, dh)?
+            if dh.kind == Kind.Mesh {
+                mut_obj_type = "MESH"
+                match dd_mesh_idx_by_id(e.doc, dh.id) { .Some(mi) => { mut_slots = e.doc.meshes[mi].materials.clone() }, .None => {} }
+            } else if dh.kind == Kind.Camera { mut_obj_type = "CAMERA" }
+            else if dh.kind == Kind.Light { mut_obj_type = "LIGHT" }
+            else if dh.kind == Kind.Armature { mut_obj_type = "ARMATURE" }
+            else if dh.kind == Kind.Curves || dh.kind == Kind.Curve { mut_obj_type = "CURVES" }
+            else if dh.kind == Kind.PointCloud { mut_obj_type = "POINTCLOUD" }
+            else if dh.kind == Kind.Volume { mut_obj_type = "VOLUME" }
+            else if dh.kind == Kind.Text { mut_obj_type = "FONT" }
+            else { return .Err(ShimError.value("invalid object data kind ${dh.kind.as_str()}")) }
+            mut_data_id = dh.id
+            mut_data_kind = dh.kind
+        },
+        .None => {}
+    }
+    let obj = ObjectData.new(id, unique, mut_obj_type)
+    obj.data_id = mut_data_id
+    obj.data_kind = mut_data_kind
+    obj.material_slots = mut_slots
+    e.doc.objects.push(obj)
+    dd_touch(mut e)
+    .Ok(dd_make_handle(e, id, Kind.Object))
+}
+
+pub fn NativeEngine.create_object(mut e: NativeEngine, name: str, data: Option<Handle>) -> Result<Handle, ShimError> {
+    let si: u64 = match dd_active_scene_idx_opt(e.doc) {
+        .Some(i) => i,
+        .None => return .Err(ShimError.missing("no scene"))
+    }
+    let h: Handle = NativeEngine.create_unlinked_object(mut e, name, data)?
+    let master: str = e.doc.scenes[si].master_collection.clone()
+    let oi: u64 = match dd_obj_idx_by_id(e.doc, h.id) { .Some(x) => x, .None => return .Err(ShimError.removed("Object handle no longer exists")) }
+    let oname: str = e.doc.objects[oi].name.clone()
+    match dd_collection_idx_by_name(e.doc, master.clone()) {
+        .Some(ci) => { if !dd_str_list_contains(e.doc.collections[ci].objects.clone(), oname.clone()) { e.doc.collections[ci].objects.push(oname) } },
+        .None => {
+            let cid: u64 = dd_alloc_id(mut e)
+            let c = CollectionData.new(cid, master.clone())
+            c.objects.push(oname)
+            e.doc.collections.push(c)
+        }
+    }
+    dd_touch(mut e)
+    .Ok(h)
+}
+
+pub fn NativeEngine.remove(mut e: NativeEngine, h: Handle) -> Result<(), ShimError> {
+    dd_require_handle(e, h)?
+    dd_require_writable(e, h)?
+    if h.kind == Kind.Scene {
+        if e.doc.scenes.len() <= 1u64 { return .Err(ShimError.invalid("cannot remove the last scene")) }
+    }
+    if h.kind == Kind.Collection {
+        let nm: str = dd_name_of_handle(e, h)?
+        let si: u64 = 0u64
+        while si < e.doc.scenes.len() {
+            if e.doc.scenes[si].master_collection == nm { return .Err(ShimError.unsupported("cannot remove a scene master collection")) }
+            si = si + 1u64
+        }
+    }
+    if h.kind == Kind.Material {
+        let nm: str = dd_name_of_handle(e, h)?
+        let oi: u64 = 0u64
+        while oi < e.doc.objects.len() {
+            let k: u64 = 0u64
+            while k < e.doc.objects[oi].material_slots.len() {
+                if e.doc.objects[oi].material_slots[k] == nm { return .Err(ShimError.value("cannot remove material: still used by ${e.doc.objects[oi].name}")) }
+                k = k + 1u64
+            }
+            oi = oi + 1u64
+        }
+        let mi: u64 = 0u64
+        while mi < e.doc.meshes.len() {
+            let k: u64 = 0u64
+            while k < e.doc.meshes[mi].materials.len() {
+                if e.doc.meshes[mi].materials[k] == nm { return .Err(ShimError.value("cannot remove material: still used by mesh")) }
+                k = k + 1u64
+            }
+            mi = mi + 1u64
+        }
+    }
+    if h.kind == Kind.Object {
+        let nm: str = dd_name_of_handle(e, h)?
+        let oi: u64 = 0u64
+        while oi < e.doc.objects.len() {
+            if e.doc.objects[oi].id != h.id {
+                match e.doc.objects[oi].parent {
+                    .Some(p) => { if p == nm { return .Err(ShimError.value("cannot remove object: still referenced by ${e.doc.objects[oi].name}")) } },
+                    .None => {}
+                }
+                let k: u64 = 0u64
+                while k < e.doc.objects[oi].constraints.len() {
+                    match e.doc.objects[oi].constraints[k].target {
+                        .Some(t) => { if t == nm { return .Err(ShimError.value("cannot remove object: still referenced by constraint")) } },
+                        .None => {}
+                    }
+                    k = k + 1u64
+                }
+                let m: u64 = 0u64
+                while m < e.doc.objects[oi].modifiers.len() {
+                    match e.doc.objects[oi].modifiers[m].object {
+                        .Some(t) => { if t == nm { return .Err(ShimError.value("cannot remove object: still referenced by modifier")) } },
+                        .None => {}
+                    }
+                    m = m + 1u64
+                }
+            }
+            oi = oi + 1u64
+        }
+        let si: u64 = 0u64
+        while si < e.doc.scenes.len() {
+            match e.doc.scenes[si].camera {
+                .Some(c) => { if c == nm { return .Err(ShimError.value("cannot remove object: still referenced by scene camera")) } },
+                .None => {}
+            }
+            si = si + 1u64
+        }
+        let ci: u64 = 0u64
+        while ci < e.doc.collections.len() {
+            let out = Vec.new<str>()
+            let k: u64 = 0u64
+            while k < e.doc.collections[ci].objects.len() {
+                if e.doc.collections[ci].objects[k] != nm { out.push(e.doc.collections[ci].objects[k].clone()) }
+                k = k + 1u64
+            }
+            e.doc.collections[ci].objects = out
+            ci = ci + 1u64
+        }
+        if e.doc.active_object is .Some(an) { if an == nm { e.doc.active_object = .None } }
+        let sel = Vec.new<str>()
+        let sl: u64 = 0u64
+        while sl < e.doc.selected.len() {
+            if e.doc.selected[sl] != nm { sel.push(e.doc.selected[sl].clone()) }
+            sl = sl + 1u64
+        }
+        e.doc.selected = sel
+    }
+    if h.kind == Kind.Mesh || h.kind == Kind.Camera || h.kind == Kind.Light || h.kind == Kind.Armature || h.kind == Kind.Curves || h.kind == Kind.PointCloud || h.kind == Kind.Volume || h.kind == Kind.Text {
+        let oi: u64 = 0u64
+        while oi < e.doc.objects.len() {
+            if e.doc.objects[oi].data_id == h.id { return .Err(ShimError.value("cannot remove ${h.kind.as_str()}: still referenced by ${e.doc.objects[oi].name}")) }
+            oi = oi + 1u64
+        }
+    }
+    if h.kind == Kind.Collection {
+        let nm: str = dd_name_of_handle(e, h)?
+        let ci: u64 = 0u64
+        while ci < e.doc.collections.len() {
+            let out = Vec.new<str>()
+            let k: u64 = 0u64
+            while k < e.doc.collections[ci].children.len() {
+                if e.doc.collections[ci].children[k] != nm { out.push(e.doc.collections[ci].children[k].clone()) }
+                k = k + 1u64
+            }
+            e.doc.collections[ci].children = out
+            ci = ci + 1u64
+        }
+    }
+    if h.kind == Kind.Action {
+        let ai: u64 = 0u64
+        while ai < e.doc.scenes.len() {
+            if e.doc.scenes[ai].action is .Some(ba) { if ba.action.id == h.id { e.doc.scenes[ai].action = .None } }
+            ai = ai + 1u64
+        }
+    }
+    dd_delete_kind_id(mut e, h.kind, h.id)
+    dd_touch(mut e)
+    .Ok(())
+}
+
+pub fn NativeEngine.remove_object_unlinking(mut e: NativeEngine, h: Handle) -> Result<u64, ShimError> {
+    if h.kind != Kind.Object { return .Err(ShimError.value("expected an object")) }
+    dd_require_handle(e, h)?
+    dd_require_writable(e, h)?
+    let nm: str = dd_name_of_handle(e, h)?
+    let cleared: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < e.doc.collections.len() {
+        let out = Vec.new<str>()
+        let k: u64 = 0u64
+        while k < e.doc.collections[ci].objects.len() {
+            if e.doc.collections[ci].objects[k] != nm { out.push(e.doc.collections[ci].objects[k].clone()) }
+            k = k + 1u64
+        }
+        e.doc.collections[ci].objects = out
+        ci = ci + 1u64
+    }
+    let si: u64 = 0u64
+    while si < e.doc.scenes.len() {
+        match e.doc.scenes[si].camera {
+            .Some(c) => { if c == nm { e.doc.scenes[si].camera = .None
+cleared = cleared + 1u64 } },
+            .None => {}
+        }
+        si = si + 1u64
+    }
+    let oi: u64 = 0u64
+    while oi < e.doc.objects.len() {
+        if e.doc.objects[oi].id != h.id {
+            match e.doc.objects[oi].parent {
+                .Some(p) => { if p == nm { e.doc.objects[oi].parent = .None
+cleared = cleared + 1u64 } },
+                .None => {}
+            }
+            let c: u64 = 0u64
+            while c < e.doc.objects[oi].constraints.len() {
+                match e.doc.objects[oi].constraints[c].target {
+                    .Some(t) => { if t == nm { e.doc.objects[oi].constraints[c].target = .None
+cleared = cleared + 1u64 } },
+                    .None => {}
+                }
+                c = c + 1u64
+            }
+            let m: u64 = 0u64
+            while m < e.doc.objects[oi].modifiers.len() {
+                match e.doc.objects[oi].modifiers[m].object {
+                    .Some(t) => { if t == nm { e.doc.objects[oi].modifiers[m].object = .None
+cleared = cleared + 1u64 } },
+                    .None => {}
+                }
+                m = m + 1u64
+            }
+        }
+        oi = oi + 1u64
+    }
+    if e.doc.active_object is .Some(an) {
+        if an == nm { e.doc.active_object = .None }
+    }
+    let sel = Vec.new<str>()
+    let sl: u64 = 0u64
+    while sl < e.doc.selected.len() {
+        if e.doc.selected[sl] != nm { sel.push(e.doc.selected[sl].clone()) }
+        sl = sl + 1u64
+    }
+    e.doc.selected = sel
+    dd_delete_kind_id(mut e, Kind.Object, h.id)
+    dd_touch(mut e)
+    .Ok(cleared)
+}
+
+pub fn NativeEngine.find(e: NativeEngine, kind: Kind, name: str) -> Result<Handle, ShimError> {
+    if kind == Kind.Scene {
+        let i: u64 = 0u64
+        while i < e.doc.scenes.len() {
+            if e.doc.scenes[i].name == name { return .Ok(dd_make_handle(e, e.doc.scenes[i].id, kind)) }
+            i = i + 1u64
+        }
+    } else if kind == Kind.Object {
+        let local: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < e.doc.objects.len() {
+            if e.doc.objects[i].name == name {
+                if e.doc.objects[i].library is .None { return .Ok(dd_make_handle(e, e.doc.objects[i].id, kind)) }
+                if local is .None { local = .Some(e.doc.objects[i].id) }
+            }
+            i = i + 1u64
+        }
+        match local { .Some(id) => return .Ok(dd_make_handle(e, id, kind)), .None => {} }
+    } else if kind == Kind.Mesh {
+        let local: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < e.doc.meshes.len() {
+            if e.doc.meshes[i].name == name {
+                if e.doc.meshes[i].library is .None { return .Ok(dd_make_handle(e, e.doc.meshes[i].id, kind)) }
+                if local is .None { local = .Some(e.doc.meshes[i].id) }
+            }
+            i = i + 1u64
+        }
+        match local { .Some(id) => return .Ok(dd_make_handle(e, id, kind)), .None => {} }
+    } else if kind == Kind.Material {
+        let local: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < e.doc.materials.len() {
+            if e.doc.materials[i].name == name {
+                if e.doc.materials[i].library is .None { return .Ok(dd_make_handle(e, e.doc.materials[i].id, kind)) }
+                if local is .None { local = .Some(e.doc.materials[i].id) }
+            }
+            i = i + 1u64
+        }
+        match local { .Some(id) => return .Ok(dd_make_handle(e, id, kind)), .None => {} }
+    } else if kind == Kind.ShaderNodeTree || kind == Kind.NodeGroup {
+        match dd_node_group_idx_by_name(e.doc, name) { .Some(i) => return .Ok(dd_make_handle(e, e.doc.node_groups[i].id, kind)), .None => {} }
+    } else if kind == Kind.Camera {
+        let i: u64 = 0u64
+        while i < e.doc.cameras.len() {
+            if e.doc.cameras[i].name == name { return .Ok(dd_make_handle(e, e.doc.cameras[i].id, kind)) }
+            i = i + 1u64
+        }
+    } else if kind == Kind.Light {
+        let i: u64 = 0u64
+        while i < e.doc.lights.len() {
+            if e.doc.lights[i].name == name { return .Ok(dd_make_handle(e, e.doc.lights[i].id, kind)) }
+            i = i + 1u64
+        }
+    } else if kind == Kind.Collection {
+        let i: u64 = 0u64
+        while i < e.doc.collections.len() {
+            if e.doc.collections[i].name == name { return .Ok(dd_make_handle(e, e.doc.collections[i].id, kind)) }
+            i = i + 1u64
+        }
+    } else if kind == Kind.Armature {
+        let i: u64 = 0u64
+        while i < e.doc.armatures.len() {
+            if e.doc.armatures[i].name == name { return .Ok(dd_make_handle(e, e.doc.armatures[i].id, kind)) }
+            i = i + 1u64
+        }
+    } else if kind == Kind.Action {
+        match dd_action_idx_by_name(e.doc, name) { .Some(i) => return .Ok(dd_make_handle(e, e.doc.actions[i].id, kind)), .None => {} }
+    } else if kind == Kind.Image {
+        match dd_image_idx_by_name(e.doc, name) { .Some(i) => return .Ok(dd_make_handle(e, e.doc.images[i].id, kind)), .None => {} }
+    } else if kind == Kind.World {
+        let i: u64 = 0u64
+        while i < e.doc.worlds.len() {
+            if e.doc.worlds[i].name == name { return .Ok(dd_make_handle(e, e.doc.worlds[i].id, kind)) }
+            i = i + 1u64
+        }
+    } else if kind == Kind.Text {
+        let i: u64 = 0u64
+        while i < e.doc.texts.len() {
+            if e.doc.texts[i].name == name { return .Ok(dd_make_handle(e, e.doc.texts[i].id, kind)) }
+            i = i + 1u64
+        }
+    } else if kind == Kind.Volume {
+        let i: u64 = 0u64
+        while i < e.doc.volumes.len() {
+            if e.doc.volumes[i].name == name { return .Ok(dd_make_handle(e, e.doc.volumes[i].id, kind)) }
+            i = i + 1u64
+        }
+    } else if kind == Kind.PointCloud {
+        let i: u64 = 0u64
+        while i < e.doc.pointclouds.len() {
+            if e.doc.pointclouds[i].name == name { return .Ok(dd_make_handle(e, e.doc.pointclouds[i].id, kind)) }
+            i = i + 1u64
+        }
+    } else if kind == Kind.Curves || kind == Kind.Curve {
+        let i: u64 = 0u64
+        while i < e.doc.curves.len() {
+            if e.doc.curves[i].name == name { return .Ok(dd_make_handle(e, e.doc.curves[i].id, kind)) }
+            i = i + 1u64
+        }
+    } else if kind == Kind.Library {
+        let i: u64 = 0u64
+        while i < e.doc.libraries.len() {
+            if e.doc.libraries[i].name == name { return .Ok(dd_make_handle(e, e.doc.libraries[i].id, kind)) }
+            i = i + 1u64
+        }
+    }
+    .Err(ShimError.missing("${kind.as_str()} '${name}'"))
+}
+
+pub fn NativeEngine.items(e: NativeEngine, kind: Kind) -> Vec<Handle> {
+    let out = Vec.new<Handle>()
+    let i: u64 = 0u64
+    if kind == Kind.Scene {
+        while i < e.doc.scenes.len() { out.push(dd_make_handle(e, e.doc.scenes[i].id, kind))
+i = i + 1u64 }
+    return out }
+    if kind == Kind.Object {
+        while i < e.doc.objects.len() { out.push(dd_make_handle(e, e.doc.objects[i].id, kind))
+i = i + 1u64 }
+    return out }
+    if kind == Kind.Mesh {
+        while i < e.doc.meshes.len() { out.push(dd_make_handle(e, e.doc.meshes[i].id, kind))
+i = i + 1u64 }
+    return out }
+    if kind == Kind.Material {
+        while i < e.doc.materials.len() { out.push(dd_make_handle(e, e.doc.materials[i].id, kind))
+i = i + 1u64 }
+    return out }
+    if kind == Kind.ShaderNodeTree || kind == Kind.NodeGroup {
+        while i < e.doc.node_groups.len() { out.push(dd_make_handle(e, e.doc.node_groups[i].id, kind))
+i = i + 1u64 }
+    return out }
+    if kind == Kind.Camera {
+        while i < e.doc.cameras.len() { out.push(dd_make_handle(e, e.doc.cameras[i].id, kind))
+i = i + 1u64 }
+    return out }
+    if kind == Kind.Light {
+        while i < e.doc.lights.len() { out.push(dd_make_handle(e, e.doc.lights[i].id, kind))
+i = i + 1u64 }
+    return out }
+    if kind == Kind.Collection {
+        while i < e.doc.collections.len() { out.push(dd_make_handle(e, e.doc.collections[i].id, kind))
+i = i + 1u64 }
+    return out }
+    if kind == Kind.Armature {
+        while i < e.doc.armatures.len() { out.push(dd_make_handle(e, e.doc.armatures[i].id, kind))
+i = i + 1u64 }
+    return out }
+    if kind == Kind.Action {
+        while i < e.doc.actions.len() { out.push(dd_make_handle(e, e.doc.actions[i].id, kind))
+i = i + 1u64 }
+    return out }
+    if kind == Kind.Image {
+        while i < e.doc.images.len() { out.push(dd_make_handle(e, e.doc.images[i].id, kind))
+i = i + 1u64 }
+    return out }
+    if kind == Kind.World {
+        while i < e.doc.worlds.len() { out.push(dd_make_handle(e, e.doc.worlds[i].id, kind))
+i = i + 1u64 }
+    return out }
+    if kind == Kind.Text {
+        while i < e.doc.texts.len() { out.push(dd_make_handle(e, e.doc.texts[i].id, kind))
+i = i + 1u64 }
+    return out }
+    if kind == Kind.Volume {
+        while i < e.doc.volumes.len() { out.push(dd_make_handle(e, e.doc.volumes[i].id, kind))
+i = i + 1u64 }
+    return out }
+    if kind == Kind.PointCloud {
+        while i < e.doc.pointclouds.len() { out.push(dd_make_handle(e, e.doc.pointclouds[i].id, kind))
+i = i + 1u64 }
+    return out }
+    if kind == Kind.Curves || kind == Kind.Curve {
+        while i < e.doc.curves.len() { out.push(dd_make_handle(e, e.doc.curves[i].id, kind))
+i = i + 1u64 }
+    return out }
+    if kind == Kind.Library {
+        while i < e.doc.libraries.len() { out.push(dd_make_handle(e, e.doc.libraries[i].id, kind))
+i = i + 1u64 }
+    return out }
+    if kind == Kind.ViewLayer { match NativeEngine.view_layer(e) { .Ok(h) => out.push(h), .Err(_) => {} } }
+    out
+}
+
+pub fn NativeEngine.kind_of(e: NativeEngine, h: Handle) -> Result<Kind, ShimError> {
+    dd_require_handle(e, h)?
+    .Ok(h.kind)
+}
+
+pub fn NativeEngine.name_of(e: NativeEngine, h: Handle) -> Result<str, ShimError> {
+    dd_require_handle(e, h)?
+    dd_name_of_handle(e, h)
+}
+
+pub fn NativeEngine.is_linked(e: NativeEngine, h: Handle) -> bool {
+    match dd_library_for_handle(e, h) { .Some(_) => true, .None => false }
+}
+
+pub fn NativeEngine.library_of(e: NativeEngine, h: Handle) -> Option<str> {
+    dd_library_for_handle(e, h)
+}
+
+pub fn NativeEngine.link_object(mut e: NativeEngine, collection: Handle, object: Handle) -> Result<(), ShimError> {
+    if collection.kind != Kind.Collection { return .Err(ShimError.value("expected a collection")) }
+    if object.kind != Kind.Object { return .Err(ShimError.value("expected an object")) }
+    dd_require_handle(e, collection)?
+    dd_require_handle(e, object)?
+    dd_require_writable(e, collection)?
+    let ci: u64 = match dd_collection_idx_by_id(e.doc, collection.id) { .Some(i) => i, .None => return .Err(ShimError.removed("Collection handle no longer exists")) }
+    let nm: str = dd_name_of_handle(e, object)?
+    if dd_str_list_contains(e.doc.collections[ci].objects.clone(), nm.clone()) { return .Err(ShimError.value("object is already linked to the collection")) }
+    e.doc.collections[ci].objects.push(nm)
+    dd_touch(mut e)
+    .Ok(())
+}
+
+pub fn NativeEngine.unlink_object(mut e: NativeEngine, collection: Handle, object: Handle) -> Result<(), ShimError> {
+    if collection.kind != Kind.Collection { return .Err(ShimError.value("expected a collection")) }
+    if object.kind != Kind.Object { return .Err(ShimError.value("expected an object")) }
+    dd_require_handle(e, collection)?
+    dd_require_handle(e, object)?
+    dd_require_writable(e, collection)?
+    let ci: u64 = match dd_collection_idx_by_id(e.doc, collection.id) { .Some(i) => i, .None => return .Err(ShimError.removed("Collection handle no longer exists")) }
+    let nm: str = dd_name_of_handle(e, object)?
+    let out = Vec.new<str>()
+    let found: bool = false
+    let k: u64 = 0u64
+    while k < e.doc.collections[ci].objects.len() {
+        if e.doc.collections[ci].objects[k] == nm { found = true }
+        else { out.push(e.doc.collections[ci].objects[k].clone()) }
+        k = k + 1u64
+    }
+    if !found { return .Err(ShimError.missing("object is not linked to the collection")) }
+    e.doc.collections[ci].objects = out
+    dd_touch(mut e)
+    .Ok(())
+}
+
+pub fn NativeEngine.link_child(mut e: NativeEngine, parent: Handle, child: Handle) -> Result<(), ShimError> {
+    if parent.kind != Kind.Collection || child.kind != Kind.Collection { return .Err(ShimError.value("expected a collection")) }
+    dd_require_handle(e, parent)?
+    dd_require_handle(e, child)?
+    dd_require_writable(e, parent)?
+    if parent.id == child.id { return .Err(ShimError.value("a collection cannot be its own child")) }
+    let pi: u64 = match dd_collection_idx_by_id(e.doc, parent.id) { .Some(i) => i, .None => return .Err(ShimError.removed("Collection handle no longer exists")) }
+    let ci: u64 = match dd_collection_idx_by_id(e.doc, child.id) { .Some(i) => i, .None => return .Err(ShimError.removed("Collection handle no longer exists")) }
+    let cname: str = e.doc.collections[ci].name.clone()
+    let pname: str = e.doc.collections[pi].name.clone()
+    if dd_str_list_contains(e.doc.collections[pi].children.clone(), cname.clone()) { return .Err(ShimError.value("collection is already a child of parent")) }
+    if dd_collection_reaches(e.doc, cname.clone(), pname, Vec.new<str>()) { return .Err(ShimError.value("collection link would create a cycle")) }
+    e.doc.collections[pi].children.push(cname)
+    dd_touch(mut e)
+    .Ok(())
+}
+
+priv fn dd_collection_reaches(doc: MemDoc, start_name: str, target: str, visited: Vec<str>) -> bool {
+    if start_name == target { return true }
+    if dd_name_in_list(visited.clone(), start_name.clone()) { return false }
+    let seen: Vec<str> = visited.clone()
+    seen.push(start_name.clone())
+    match dd_collection_idx_by_name(doc, start_name) {
+        .Some(ci) => {
+            let c = doc.collections[ci].clone()
+            let i: u64 = 0u64
+            while i < c.children.len() {
+                if dd_collection_reaches(doc, c.children[i].clone(), target, seen) { return true }
+                i = i + 1u64
+            }
+        },
+        .None => {}
+    }
+    false
+}
+
+pub fn NativeEngine.collection_items(e: NativeEngine, h: Handle, key: str) -> Result<Vec<Handle>, ShimError> {
+    dd_require_handle(e, h)?
+    let out = Vec.new<Handle>()
+    if h.kind == Kind.Scene {
+        if key == "objects" { return .Ok(NativeEngine.scene_objects(e)) }
+        if key == "collections" {
+            let i: u64 = 0u64
+            while i < e.doc.collections.len() {
+                out.push(dd_make_handle(e, e.doc.collections[i].id, Kind.Collection))
+                i = i + 1u64
+            }
+    return .Ok(out)
+        }
+    return .Err(ShimError.missing("Scene has no collection property '${key}'"))
+    }
+    if h.kind == Kind.Collection {
+        let ci: u64 = match dd_collection_idx_by_id(e.doc, h.id) { .Some(i) => i, .None => return .Err(ShimError.removed("Collection handle no longer exists")) }
+        if key == "objects" {
+            let c = e.doc.collections[ci].clone()
+            let i: u64 = 0u64
+            while i < c.objects.len() {
+                if dd_obj_idx_by_name(e.doc, c.objects[i].clone()) is .Some(oi) {
+                    out.push(dd_make_handle(e, e.doc.objects[oi].id, Kind.Object))
+                }
+                i = i + 1u64
+            }
+    return .Ok(out)
+        }
+        if key == "children" {
+            let c = e.doc.collections[ci].clone()
+            let i: u64 = 0u64
+            while i < c.children.len() {
+                if dd_collection_idx_by_name(e.doc, c.children[i].clone()) is .Some(k) {
+                    out.push(dd_make_handle(e, e.doc.collections[k].id, Kind.Collection))
+                }
+                i = i + 1u64
+            }
+    return .Ok(out)
+        }
+    return .Err(ShimError.missing("Collection has no collection property '${key}'"))
+    }
+    let nm: str = dd_name_of_handle(e, h)?
+    if key == "children" {
+        let i: u64 = 0u64
+        while i < e.doc.objects.len() {
+            match e.doc.objects[i].parent {
+                .Some(p) => { if p == nm { out.push(dd_make_handle(e, e.doc.objects[i].id, Kind.Object)) } },
+                .None => {}
+            }
+            i = i + 1u64
+        }
+    return .Ok(out)
+    }
+    if h.kind == Kind.Mesh && key == "materials" {
+        let mi: u64 = match dd_mesh_idx_by_id(e.doc, h.id) { .Some(i) => i, .None => return .Err(ShimError.removed("Mesh handle no longer exists")) }
+        let mats = e.doc.meshes[mi].materials.clone()
+        let i: u64 = 0u64
+        while i < mats.len() {
+            if dd_material_idx_by_name(e.doc, mats[i].clone()) is .Some(k) {
+                out.push(dd_make_handle(e, e.doc.materials[k].id, Kind.Material))
+            }
+            i = i + 1u64
+        }
+    return .Ok(out)
+    }
+    if h.kind == Kind.Object && key == "vertex_groups" {
+        let oi: u64 = match dd_obj_idx_by_id(e.doc, h.id) { .Some(i) => i, .None => return .Err(ShimError.removed("Object handle no longer exists")) }
+        let n: u64 = e.doc.objects[oi].vertex_groups.len()
+        let i: u64 = 0u64
+        while i < n { out.push(dd_owned_handle(e, e.doc.objects[oi].id, i + 1u64, Kind.VertexGroup))
+i = i + 1u64 }
+    return .Ok(out)
+    }
+    if h.kind == Kind.Object && key == "modifiers" {
+        let oi: u64 = match dd_obj_idx_by_id(e.doc, h.id) { .Some(i) => i, .None => return .Err(ShimError.removed("Object handle no longer exists")) }
+        let n: u64 = e.doc.objects[oi].modifiers.len()
+        let i: u64 = 0u64
+        while i < n { out.push(dd_owned_handle(e, e.doc.objects[oi].id, e.doc.objects[oi].modifiers[i].id, Kind.Modifier))
+i = i + 1u64 }
+    return .Ok(out)
+    }
+    if h.kind == Kind.Object && key == "constraints" {
+        let oi: u64 = match dd_obj_idx_by_id(e.doc, h.id) { .Some(i) => i, .None => return .Err(ShimError.removed("Object handle no longer exists")) }
+        let n: u64 = e.doc.objects[oi].constraints.len()
+        let i: u64 = 0u64
+        while i < n { out.push(dd_owned_handle(e, e.doc.objects[oi].id, e.doc.objects[oi].constraints[i].id, Kind.Constraint))
+i = i + 1u64 }
+    return .Ok(out)
+    }
+    if h.kind == Kind.Object && key == "pose_bones" {
+        let oi: u64 = match dd_obj_idx_by_id(e.doc, h.id) { .Some(i) => i, .None => return .Err(ShimError.removed("Object handle no longer exists")) }
+        let n: u64 = e.doc.objects[oi].pose_bones.len()
+        let i: u64 = 0u64
+        while i < n { out.push(dd_owned_handle(e, e.doc.objects[oi].id, i + 1u64, Kind.PoseBone))
+i = i + 1u64 }
+    return .Ok(out)
+    }
+    .Err(ShimError.missing("${h.kind.as_str()} has no collection property '${key}'"))
+}
+
+pub fn NativeEngine.object_collections(e: NativeEngine, obj_name: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let ci: u64 = 0u64
+    while ci < e.doc.collections.len() {
+        if dd_str_list_contains(e.doc.collections[ci].objects.clone(), obj_name) { out.push(e.doc.collections[ci].name.clone()) }
+        ci = ci + 1u64
+    }
+    out
+}
+
+pub fn NativeEngine.scene_objects(e: NativeEngine) -> Vec<Handle> {
+    let names: Vec<str> = dd_scene_object_names(e.doc)
+    let out = Vec.new<Handle>()
+    let i: u64 = 0u64
+    while i < names.len() {
+        match dd_obj_idx_by_name(e.doc, names[i].clone()) {
+            .Some(oi) => out.push(dd_make_handle(e, e.doc.objects[oi].id, Kind.Object)),
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn dd_coll_has_obj_visible(doc: MemDoc, cname: str, obj_name: str, viewport: bool, seen: Vec<str>) -> bool {
+    if dd_name_in_list(seen.clone(), cname.clone()) { return false }
+    let seen2: Vec<str> = seen.clone()
+    seen2.push(cname.clone())
+    match dd_collection_idx_by_name(doc, cname.clone()) {
+        .Some(ci) => {
+            let c = doc.collections[ci].clone()
+            let visible: bool = if viewport { !c.hide_viewport && !c.exclude } else { !c.hide_render && !c.exclude }
+            if !visible { return false }
+            if dd_str_list_contains(c.objects.clone(), obj_name.clone()) { return true }
+            let k: u64 = 0u64
+            while k < c.children.len() {
+                if dd_coll_has_obj_visible(doc, c.children[k].clone(), obj_name, viewport, seen2) { return true }
+                k = k + 1u64
+            }
+        },
+        .None => {}
+    }
+    false
+}
+
+priv fn dd_object_has_visible_collection(doc: MemDoc, obj_name: str, viewport: bool) -> bool {
+    match dd_active_scene_idx_opt(doc) {
+        .Some(si) => {
+            let master: str = doc.scenes[si].master_collection.clone()
+            dd_coll_has_obj_visible(doc, master, obj_name, viewport, Vec.new<str>())
+        },
+        .None => false
+    }
+}
+
+pub fn NativeEngine.is_object_visible_viewport(e: NativeEngine, obj_name: str) -> bool {
+    match dd_obj_idx_by_name(e.doc, obj_name.clone()) {
+        .Some(oi) => {
+            let o = e.doc.objects[oi]
+            if o.hide_viewport || o.hide_set { return false }
+    return dd_object_has_visible_collection(e.doc, obj_name, true)
+        },
+        .None => false
+    }
+}
+
+pub fn NativeEngine.is_object_visible_render(e: NativeEngine, obj_name: str) -> bool {
+    match dd_obj_idx_by_name(e.doc, obj_name.clone()) {
+        .Some(oi) => {
+            let o = e.doc.objects[oi]
+            if o.hide_render { return false }
+    return dd_object_has_visible_collection(e.doc, obj_name, false)
+        },
+        .None => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ID properties and field edits public API
+// ---------------------------------------------------------------------------
+
+pub fn NativeEngine.idprop_get(e: NativeEngine, h: Handle, key: str) -> Result<std.json.Value, ShimError> {
+    match dd_idprop_get_map(e, h, key)? {
+        .Some(v) => .Ok(v),
+        .None => .Err(ShimError.missing("ID property '${key}' not found"))
+    }
+}
+
+pub fn NativeEngine.idprop_set(mut e: NativeEngine, h: Handle, key: str, move val: std.json.Value) -> Result<(), ShimError> {
+    dd_require_handle(e, h)?
+    dd_require_writable(e, h)?
+    dd_validate_idprop_key(key)?
+    dd_idprop_set_map(mut e, h, key, val)?
+    dd_touch(mut e)
+    .Ok(())
+}
+
+pub fn NativeEngine.idprop_get_bytes(e: NativeEngine, h: Handle, key: str) -> Result<Vec<u8>, ShimError> {
+    match dd_idprop_get_bytes_map(e, h, key)? {
+        .Some(v) => .Ok(v),
+        .None => .Err(ShimError.missing("ID property '${key}' not found"))
+    }
+}
+
+pub fn NativeEngine.idprop_set_bytes(mut e: NativeEngine, h: Handle, key: str, data: [u8]) -> Result<(), ShimError> {
+    dd_require_handle(e, h)?
+    dd_require_writable(e, h)?
+    dd_validate_idprop_key(key)?
+    let bytes: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < data.len() { bytes.push(data[i])
+i = i + 1u64 }
+    dd_idprop_set_bytes_map(mut e, h, key, bytes)?
+    dd_touch(mut e)
+    .Ok(())
+}
+
+pub fn NativeEngine.idprop_keys(e: NativeEngine, h: Handle) -> Result<Vec<str>, ShimError> {
+    dd_idprop_keys_map(e, h)
+}
+
+pub fn NativeEngine.idprop_remove(mut e: NativeEngine, h: Handle, key: str) -> Result<(), ShimError> {
+    dd_require_handle(e, h)?
+    dd_require_writable(e, h)?
+    dd_idprop_remove_map(mut e, h, key)?
+    dd_touch(mut e)
+    .Ok(())
+}
+
+pub fn NativeEngine.field_edits(e: NativeEngine) -> FieldEdits {
+    FieldEdits.new(e.doc_gen)
+}
+
+priv fn dd_find_modifier_idx(doc: MemDoc, oi: u64, id: u64) -> Option<u64> {
+    let k: u64 = 0u64
+    while k < doc.objects[oi].modifiers.len() {
+        if doc.objects[oi].modifiers[k].id == id { return .Some(k) }
+        k = k + 1u64
+    }
+    .None
+}
+
+priv fn dd_apply_field_value(mut e: NativeEngine, h: Handle, field: str, val: std.json.Value, detach: bool) -> Result<(), ShimError> {
+    if h.kind == Kind.Object {
+        let oi: u64 = match dd_obj_idx_by_id(e.doc, h.id) { .Some(i) => i, .None => return .Err(ShimError.removed("Object handle no longer exists")) }
+        if detach {
+            if field == "rigid_body" { e.doc.objects[oi].rigid_body = .None
+return .Ok(()) }
+            if field == "matrix_world_override" { e.doc.objects[oi].matrix_world_override = .None
+return .Ok(()) }
+            if field == "action" { e.doc.objects[oi].action = .None
+return .Ok(()) }
+    return .Err(ShimError.read_only("unsupported field edit on Object"))
+        }
+        if field == "location" { e.doc.objects[oi].location = dd_json_f32_3(val)?
+e.doc.objects[oi].matrix_world_override = .None
+return .Ok(()) }
+        if field == "rotation_euler" { e.doc.objects[oi].rotation_euler = dd_json_f32_3(val)?
+e.doc.objects[oi].matrix_world_override = .None
+return .Ok(()) }
+        if field == "rotation_quaternion" { e.doc.objects[oi].rotation_quaternion = dd_json_f32_4(val)?
+e.doc.objects[oi].matrix_world_override = .None
+return .Ok(()) }
+        if field == "rotation_axis_angle" { e.doc.objects[oi].rotation_axis_angle = dd_json_f32_4(val)?
+e.doc.objects[oi].matrix_world_override = .None
+return .Ok(()) }
+        if field == "scale" || field == "size" { e.doc.objects[oi].scale = dd_json_f32_3(val)?
+e.doc.objects[oi].matrix_world_override = .None
+return .Ok(()) }
+        if field == "hide_viewport" { e.doc.objects[oi].hide_viewport = dd_json_bool(val)?
+return .Ok(()) }
+        if field == "hide_render" { e.doc.objects[oi].hide_render = dd_json_bool(val)?
+return .Ok(()) }
+        if field == "hide_set" { e.doc.objects[oi].hide_set = dd_json_bool(val)?
+return .Ok(()) }
+        if field == "hide_select" { e.doc.objects[oi].hide_select = dd_json_bool(val)?
+return .Ok(()) }
+        if field == "pass_index" { e.doc.objects[oi].pass_index = dd_json_i32(val)?
+return .Ok(()) }
+        if field == "rotation_mode" { e.doc.objects[oi].rotation_mode = dd_json_str(val)?
+return .Ok(()) }
+        if field == "parent" {
+            match val {
+                .Null => { e.doc.objects[oi].parent = .None
+return .Ok(()) },
+                _ => { e.doc.objects[oi].parent = .Some(dd_json_str(val)?)
+return .Ok(()) }
+            }
+        }
+    return .Err(ShimError.read_only("unsupported field edit on Object"))
+    }
+    if h.kind == Kind.Modifier {
+        let oi: u64 = match dd_obj_idx_by_id(e.doc, h.owner_id) { .Some(i) => i, .None => return .Err(ShimError.removed("Modifier handle no longer exists")) }
+        let mi: u64 = match dd_find_modifier_idx(e.doc, oi, h.id) { .Some(i) => i, .None => return .Err(ShimError.removed("Modifier handle no longer exists")) }
+        if detach {
+            if field == "object" { e.doc.objects[oi].modifiers[mi].object = .None }
+            else { let _ = e.doc.objects[oi].modifiers[mi].props.remove(field) }
+            return .Ok(())
+        }
+        if field == "show_viewport" { e.doc.objects[oi].modifiers[mi].show_viewport = dd_json_bool(val)?
+return .Ok(()) }
+        if field == "show_render" { e.doc.objects[oi].modifiers[mi].show_render = dd_json_bool(val)?
+return .Ok(()) }
+        if field == "show_in_editmode" { e.doc.objects[oi].modifiers[mi].show_in_editmode = dd_json_bool(val)?
+return .Ok(()) }
+        if field == "vertex_group" { e.doc.objects[oi].modifiers[mi].vertex_group = dd_json_str(val)?
+return .Ok(()) }
+        if field == "name" { e.doc.objects[oi].modifiers[mi].name = dd_json_str(val)?
+return .Ok(()) }
+        if field == "kind" { e.doc.objects[oi].modifiers[mi].kind = dd_json_str(val)?
+return .Ok(()) }
+        if field == "object" { e.doc.objects[oi].modifiers[mi].object = .Some(dd_json_str(val)?)
+return .Ok(()) }
+        e.doc.objects[oi].modifiers[mi].props.insert(field.clone(), val.clone())
+        return .Ok(())
+    }
+    if h.kind == Kind.Scene {
+        let si: u64 = match dd_scene_idx_by_id(e.doc, h.id) { .Some(i) => i, .None => return .Err(ShimError.removed("Scene handle no longer exists")) }
+        if detach { return .Err(ShimError.read_only("unsupported field edit on Scene")) }
+        if field == "frame_current" { e.doc.scenes[si].frame_current = dd_json_i32(val)?
+return .Ok(()) }
+        if field == "frame_start" { e.doc.scenes[si].frame_start = dd_json_i32(val)?
+return .Ok(()) }
+        if field == "frame_end" { e.doc.scenes[si].frame_end = dd_json_i32(val)?
+return .Ok(()) }
+        if field == "frame_step" { e.doc.scenes[si].frame_step = dd_json_i32(val)?
+return .Ok(()) }
+        if field == "frame_subframe" { e.doc.scenes[si].frame_subframe = dd_json_f32(val)?
+return .Ok(()) }
+        if field == "render.resolution_x" { e.doc.scenes[si].render.resolution_x = dd_json_i32(val)?
+return .Ok(()) }
+        if field == "render.resolution_y" { e.doc.scenes[si].render.resolution_y = dd_json_i32(val)?
+return .Ok(()) }
+        if field == "render.resolution_percentage" { e.doc.scenes[si].render.resolution_percentage = dd_json_i32(val)?
+return .Ok(()) }
+    return .Err(ShimError.read_only("unsupported field edit on Scene"))
+    }
+    .Err(ShimError.read_only("unsupported field edit on ${h.kind.as_str()}"))
+}
+
+pub fn NativeEngine.apply_fields(mut e: NativeEngine, edits: FieldEdits) -> Result<(), ShimError> {
+    if edits.base_generation != e.doc_gen {
+        return .Err(ShimError.removed("field edits belong to another document revision"))
+    }
+    if edits.edits.len() == 0u64 { return .Ok(()) }
+    let i: u64 = 0u64
+    while i < edits.edits.len() {
+        let ed = edits.edits[i].clone()
+        dd_require_handle(e, ed.handle)?
+        dd_require_writable(e, ed.handle)?
+        dd_apply_field_value(mut e, ed.handle, ed.field.clone(), ed.value.clone(), ed.detach)?
+        i = i + 1u64
+    }
+    dd_touch(mut e)
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Transforms and camera projection
+// ---------------------------------------------------------------------------
+
+pub fn NativeEngine.local_matrix_of(e: NativeEngine, obj: ObjectData) -> ba_commands.math.Mat4 {
+    dd_local_matrix_obj(obj)
+}
+
+pub fn NativeEngine.world_matrix_of(e: NativeEngine, obj_name: str) -> ba_commands.math.Mat4 {
+    match dd_obj_idx_by_name(e.doc, obj_name.clone()) {
+        .Some(oi) => dd_world_matrix_of_obj(e.doc, oi),
+        .None => ba_commands.math.Mat4.identity()
+    }
+}
+
+pub fn NativeEngine.set_world_matrix_of(mut e: NativeEngine, obj_name: str, m: ba_commands.math.Mat4) -> Result<(), ShimError> {
+    let oi: u64 = match dd_obj_idx_by_name(e.doc, obj_name.clone()) {
+        .Some(i) => i,
+        .None => return .Err(ShimError.missing("object '${obj_name}' not found"))
+    }
+    let o: ObjectData = e.doc.objects[oi].clone()
+    let local: ba_commands.math.Mat4 = match o.parent {
+        .Some(pname) => {
+            match dd_obj_idx_by_name(e.doc, pname.clone()) {
+                .Some(pi) => {
+                    let p_world: ba_commands.math.Mat4 = dd_world_matrix_of_obj(e.doc, pi)
+                    let pinv: ba_commands.math.Mat4 = dd_parent_inverse_matrix(o.clone())
+                    let basis: ba_commands.math.Mat4 = ba_commands.math.Mat4.mul(p_world, pinv)
+                    match ba_commands.math.Mat4.inv(basis) {
+                        .Some(inv) => ba_commands.math.Mat4.mul(inv, m),
+                        .None => return .Err(ShimError.value("matrix_world parent transform is not invertible"))
+                    }
+                },
+                .None => m
+            }
+        },
+        .None => m
+    }
+    let dec = ba_commands.math.Mat4.decompose(local)
+    let t = dec.0
+    let q = dec.1
+    let s = dec.2
+    e.doc.objects[oi].location = [t.x.to_f32(), t.y.to_f32(), t.z.to_f32()]
+    e.doc.objects[oi].scale = [s.x.to_f32(), s.y.to_f32(), s.z.to_f32()]
+    let mode: str = e.doc.objects[oi].rotation_mode.clone()
+    if mode == "QUATERNION" {
+        let wxyz: [f32; 4] = ba_commands.math.Quat.to_wxyz_f32(q)
+        e.doc.objects[oi].rotation_quaternion = wxyz
+    } else if mode == "AXIS_ANGLE" {
+        let aa = ba_commands.math.Quat.to_axis_angle(q)
+        let axis = aa.0
+        let angle = aa.1
+        e.doc.objects[oi].rotation_axis_angle = [axis.x.to_f32(), axis.y.to_f32(), axis.z.to_f32(), angle.to_f32()]
+    } else {
+        let eul = ba_commands.math.Quat.to_euler(q, mode.clone())
+        e.doc.objects[oi].rotation_euler = [eul.x.to_f32(), eul.y.to_f32(), eul.z.to_f32()]
+    }
+    e.doc.objects[oi].matrix_world_override = .None
+    dd_touch(mut e)
+    .Ok(())
+}
+
+pub fn NativeEngine.camera_projection(e: NativeEngine, object: Handle, size: [u32; 2], aspect: [f32; 2]) -> Result<ba_commands.math.Mat4, ShimError> {
+    if object.kind != Kind.Object { return .Err(ShimError.value("expected a camera object")) }
+    if size[0] == 0u32 || size[1] == 0u32 { return .Err(ShimError.range("invalid camera viewport")) }
+    if !std.f32.is_finite(aspect[0]) || !std.f32.is_finite(aspect[1]) || aspect[0] <= 0.0f32 || aspect[1] <= 0.0f32 {
+        return .Err(ShimError.range("invalid camera viewport"))
+    }
+    dd_require_handle(e, object)?
+    let oi: u64 = match dd_obj_idx_by_id(e.doc, object.id) { .Some(i) => i, .None => return .Err(ShimError.removed("Object handle no longer exists")) }
+    let obj: ObjectData = e.doc.objects[oi].clone()
+    let ci: u64 = match dd_camera_idx_by_id(e.doc, obj.data_id) {
+        .Some(i) => i,
+        .None => return .Err(ShimError.missing("object has no evaluated camera"))
+    }
+    let c: CameraData = e.doc.cameras[ci].clone()
+    let ratio: f32 = (size[0].to_f32() * aspect[0]) / (size[1].to_f32() * aspect[1])
+    let horizontal: bool = c.sensor_fit == "HORIZONTAL" || (c.sensor_fit == "AUTO" && ratio >= 1.0f32)
+    let near: f32 = c.clip_start
+    let far: f32 = c.clip_end
+    let proj_type: str = c.cam_type.clone()
+    let span: f32 = if proj_type == "ORTHO" {
+        c.ortho_scale
+    } else if proj_type == "PERSP" || proj_type == "" {
+        let sensor: f32 = if c.sensor_fit == "VERTICAL" { c.sensor_height } else { c.sensor_width }
+        near * sensor / c.lens
+    } else {
+        return .Err(ShimError.unsupported("nonlinear projection"))
+    }
+    let width: f32 = if horizontal { span } else { span * ratio }
+    let height: f32 = if horizontal { span / ratio } else { span }
+    let x: f32 = 2.0f32 * c.shift_x * span / width
+    let y: f32 = 2.0f32 * c.shift_y * span / height
+    let depth: f32 = far - near
+    let m: ba_commands.math.Mat4 = if proj_type == "PERSP" || proj_type == "" {
+        ba_commands.math.Mat4.from_cols(
+            ba_commands.math.Vec4.new((2.0f64 * near.to_f64()) / width.to_f64(), 0.0f64, 0.0f64, 0.0f64),
+            ba_commands.math.Vec4.new(0.0f64, (2.0f64 * near.to_f64()) / height.to_f64(), 0.0f64, 0.0f64),
+            ba_commands.math.Vec4.new(x.to_f64(), y.to_f64(), -((far.to_f64() + near.to_f64()) / depth.to_f64()), -1.0f64),
+            ba_commands.math.Vec4.new(0.0f64, 0.0f64, -(2.0f64 * far.to_f64() * near.to_f64() / depth.to_f64()), 0.0f64),
+        )
+    } else {
+        ba_commands.math.Mat4.from_cols(
+            ba_commands.math.Vec4.new(2.0f64 / width.to_f64(), 0.0f64, 0.0f64, 0.0f64),
+            ba_commands.math.Vec4.new(0.0f64, 2.0f64 / height.to_f64(), 0.0f64, 0.0f64),
+            ba_commands.math.Vec4.new(0.0f64, 0.0f64, -2.0f64 / depth.to_f64(), 0.0f64),
+            ba_commands.math.Vec4.new(-x.to_f64(), -y.to_f64(), -((far.to_f64() + near.to_f64()) / depth.to_f64()), 1.0f64),
+        )
+    }
+    if !ba_commands.math.Mat4.is_finite(m) { return .Err(ShimError.value("invalid camera optics")) }
+    .Ok(m)
+}

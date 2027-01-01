@@ -1,0 +1,650 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.mesh.evaluate
+
+const MAX_FRAME_F: f64 = 1048574.0
+const NAME_LIMIT: u64 = 63u64
+const SNAPSHOT_SUFFIX: str = ".Evaluated"
+
+const KEEPS_FACES: [str; 29] = [
+    "ARMATURE",
+    "CAST",
+    "CLOTH",
+    "COLLISION",
+    "CORRECTIVE_SMOOTH",
+    "CURVE",
+    "DATA_TRANSFER",
+    "DISPLACE",
+    "HOOK",
+    "LAPLACIAN_DEFORM",
+    "LAPLACIAN_SMOOTH",
+    "LATTICE",
+    "MESH_CACHE",
+    "MESH_DEFORM",
+    "NORMAL_EDIT",
+    "SHAPE_KEY",
+    "SHRINKWRAP",
+    "SIMPLE_DEFORM",
+    "SMOOTH",
+    "SOFT_BODY",
+    "SURFACE_DEFORM",
+    "UV_PROJECT",
+    "UV_WARP",
+    "WARP",
+    "WAVE",
+    "WEIGHTED_NORMAL",
+    "WEIGHT_VG_EDIT",
+    "WEIGHT_VG_MIX",
+    "WEIGHT_VG_PROXIMITY",
+]
+
+/// One evaluated object at one frame.
+struct Row {
+    object: str
+    frame: i32
+    gpu: bool
+    positions: Vec<[f32; 3]>
+    normals: Vec<[f32; 3]>
+    faces: Vec<Vec<u32>>
+    corner_normals: Option<Vec<[f32; 3]>>
+    fallback: Option<str>
+}
+
+fn is_keeps_faces(kind: str) -> bool {
+    for i in 0..KEEPS_FACES.len() {
+        if KEEPS_FACES[i] == kind {
+            return true
+        }
+    }
+    false
+}
+
+fn row_elements(r: Row) -> u64 {
+    let total: u64 = r.positions.len() * 2u64
+    let with_cn: u64 = match r.corner_normals {
+        .Some(cn) => total + cn.len(),
+        .None => total,
+    }
+    let sum: u64 = with_cn
+    for i in 0..r.faces.len() {
+        sum = sum + r.faces[i].len()
+    }
+    sum
+}
+
+fn flatten_vec3(v: Vec<[f32; 3]>) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new<f32>()
+    for i in 0..v.len() {
+        let p: [f32; 3] = v[i]
+        out.push(p[0])
+        out.push(p[1])
+        out.push(p[2])
+    }
+    out
+}
+
+fn all_finite_vec3(v: Vec<[f32; 3]>) -> bool {
+    for i in 0..v.len() {
+        let p: [f32; 3] = v[i]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return false
+        }
+    }
+    true
+}
+
+fn vec3_list_v(v: Vec<[f32; 3]>) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..v.len() {
+        let p: [f32; 3] = v[i]
+        out.push(ba_commands.jv.f32_3_v(p))
+    }
+    ba_commands.jv.list_v(move out)
+}
+
+fn faces_v(faces: Vec<Vec<u32>>) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..faces.len() {
+        let face = faces[i]
+        let row: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        for j in 0..face.len() {
+            let v: u32 = face[j]
+            row.push(ba_commands.jv.u32_v(v))
+        }
+        out.push(ba_commands.jv.list_v(move row))
+    }
+    ba_commands.jv.list_v(move out)
+}
+
+fn row_json(r: Row, created: Option<str>) -> std.json.Value {
+    let obj = ba_commands.jv.obj()
+    ba_commands.jv.set(mut obj, "object", ba_commands.jv.str_v(r.object))
+    ba_commands.jv.set(mut obj, "frame", ba_commands.jv.i32_v(r.frame))
+    let solver_str: str = if r.gpu { "GPU" } else { "BLENDER" }
+    ba_commands.jv.set(mut obj, "solver", ba_commands.jv.str_v(solver_str))
+    ba_commands.jv.set(mut obj, "positions", vec3_list_v(r.positions))
+    ba_commands.jv.set(mut obj, "normals", vec3_list_v(r.normals))
+    ba_commands.jv.set(mut obj, "faces", faces_v(r.faces))
+    match r.corner_normals {
+        .Some(cn) => { ba_commands.jv.set(mut obj, "corner_normals", vec3_list_v(cn)) }
+        .None => {}
+    }
+    match r.fallback {
+        .Some(s) => { ba_commands.jv.set(mut obj, "fallback", ba_commands.jv.str_v(s)) }
+        .None => {}
+    }
+    match created {
+        .Some(s) => { ba_commands.jv.set(mut obj, "created", ba_commands.jv.str_v(s)) }
+        .None => {}
+    }
+    obj
+}
+
+fn triangles_to_faces(tris: Vec<[u32; 3]>) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = Vec.new<Vec<u32>>()
+    for i in 0..tris.len() {
+        let t: [u32; 3] = tris[i]
+        let f: Vec<u32> = Vec.new<u32>()
+        f.push(t[0])
+        f.push(t[1])
+        f.push(t[2])
+        out.push(move f)
+    }
+    out
+}
+
+fn has_custom_normals(g: ba_commands.dom.MeshGeometry) -> bool {
+    if g.corner_normals.is_empty() {
+        return false
+    }
+    for i in 0..g.corner_normals.len() {
+        let n: [f32; 3] = g.corner_normals[i]
+        if n[0] != 0.0f32 || n[1] != 0.0f32 || n[2] != 0.0f32 {
+            return true
+        }
+    }
+    false
+}
+
+fn mesh_object(
+    engine: ba_commands.dom.NativeEngine,
+    name: str,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let handle = ba_commands.core.geom.author.object_handle(engine, name)?
+    let data = match engine.object_data_by_handle(handle) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(ba_commands.dom.ShimError.to_command_error(e, "mesh.evaluate")),
+    }
+    if data.obj_type != "MESH" {
+        return .Err(ba_commands.jv.err_hint(
+            ba_protocol.ErrorCode.ValidationError,
+            "${name} is not a mesh",
+            "Name a mesh object of the scene."))
+    }
+    .Ok(handle)
+}
+
+fn scene_meshes(
+    engine: ba_commands.dom.NativeEngine,
+    names: Vec<str>,
+) -> Result<(), ba_protocol.CommandError> {
+    for i in 0..names.len() {
+        let name: str = names[i]
+        let _handle = mesh_object(engine, name)?
+        if engine.object_collections(name).is_empty() {
+            return .Err(ba_commands.jv.err_not_found_hint(
+                "Object '${name}' is not in the active scene",
+                "Link the object to a collection of the scene first."))
+        }
+    }
+    .Ok(())
+}
+
+fn viewport_stack(
+    engine: ba_commands.dom.NativeEngine,
+    object: ba_commands.dom.Handle,
+    base_opt: Option<ba_commands.dom.MeshGeometry>,
+) -> Result<(bool, bool), ba_protocol.CommandError> {
+    let keeps_faces: bool = true
+    let custom_normals: bool = match base_opt {
+        .Some(g) => has_custom_normals(g),
+        .None => false,
+    }
+    let data = match engine.object_data_by_handle(object) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(ba_commands.dom.ShimError.to_command_error(e, "object_data")),
+    }
+    for i in 0..data.modifiers.len() {
+        let m = data.modifiers[i]
+        if !m.show_viewport {
+            continue
+        }
+        let kind: str = m.kind
+        if kind == "PARTICLE_SYSTEM" {
+            continue
+        }
+        if !is_keeps_faces(kind) {
+            keeps_faces = false
+        }
+        if kind == "SUBSURF" || kind == "MULTIRES" {
+            custom_normals = false
+        } else if kind == "WEIGHTED_NORMAL" {
+            custom_normals = true
+        }
+    }
+    .Ok((keeps_faces, custom_normals))
+}
+
+fn compute_vertex_normals(positions: [[f32; 3]], faces: [Vec<u32>]) -> Vec<[f32; 3]> {
+    let n: u64 = positions.len()
+    let sums: Vec<ba_commands.math.Vec3> =
+        Vec.filled<ba_commands.math.Vec3>(n, ba_commands.math.Vec3.zero())
+    for fi in 0..faces.len() {
+        let face = faces[fi]
+        let flen: u64 = face.len()
+        if flen < 3u64 {
+            continue
+        }
+        let bad: bool = false
+        for vi in 0..flen {
+            if face[vi].to_u64() >= n {
+                bad = true
+                break
+            }
+        }
+        if bad {
+            continue
+        }
+        let p0_arr: [f32; 3] = positions[face[0].to_u64()]
+        let p0: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(p0_arr)
+        let area: ba_commands.math.Vec3 = ba_commands.math.Vec3.zero()
+        for i in 1..flen - 1 {
+            let pi_arr: [f32; 3] = positions[face[i].to_u64()]
+            let pj_arr: [f32; 3] = positions[face[i + 1u64].to_u64()]
+            let pi: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(pi_arr)
+            let pj: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(pj_arr)
+            let a: ba_commands.math.Vec3 = ba_commands.math.Vec3.sub(pi, p0)
+            let b: ba_commands.math.Vec3 = ba_commands.math.Vec3.sub(pj, p0)
+            let c: ba_commands.math.Vec3 = ba_commands.math.Vec3.cross(a, b)
+            area = ba_commands.math.Vec3.add(area, c)
+        }
+        let normal: ba_commands.math.Vec3 = ba_commands.math.Vec3.norm(area)
+        for vi in 0..flen {
+            let here_arr: [f32; 3] = positions[face[vi].to_u64()]
+            let prev_i: u64 = (vi + flen - 1u64) % flen
+            let next_i: u64 = (vi + 1u64) % flen
+            let before_arr: [f32; 3] = positions[face[prev_i].to_u64()]
+            let after_arr: [f32; 3] = positions[face[next_i].to_u64()]
+            let here: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(here_arr)
+            let bf: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(before_arr)
+            let af: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(after_arr)
+            let before: ba_commands.math.Vec3 =
+                ba_commands.math.Vec3.norm(ba_commands.math.Vec3.sub(bf, here))
+            let after: ba_commands.math.Vec3 =
+                ba_commands.math.Vec3.norm(ba_commands.math.Vec3.sub(af, here))
+            let d: f64 = ba_commands.math.Vec3.dot(before, after)
+            let dc: f64 = std.f64.clamp(d, -1.0, 1.0)
+            let angle: f64 = std.f64.acos(dc)
+            let weighted: ba_commands.math.Vec3 = ba_commands.math.Vec3.scale(normal, angle)
+            let idx: u64 = face[vi].to_u64()
+            sums[idx] = ba_commands.math.Vec3.add(sums[idx], weighted)
+        }
+    }
+    let out: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    for i in 0..n {
+        let s: ba_commands.math.Vec3 = sums[i]
+        let nrm: ba_commands.math.Vec3 = if ba_commands.math.Vec3.len(s) > 0.0 {
+            ba_commands.math.Vec3.norm(s)
+        } else {
+            let pi_arr: [f32; 3] = positions[i]
+            let pi: ba_commands.math.Vec3 = ba_commands.math.Vec3.from_f32(pi_arr)
+            ba_commands.math.Vec3.norm(pi)
+        }
+        out.push(ba_commands.math.Vec3.to_f32(nrm))
+    }
+    out
+}
+
+fn reference(
+    engine: ba_commands.dom.NativeEngine,
+    name: str,
+) -> Result<Row, ba_protocol.CommandError> {
+    let object = mesh_object(engine, name)?
+    let decline_opt: Option<ba_commands.dom.StackDecline> =
+        match engine.mesh_stack_decline(object) {
+            .Ok(d) => d,
+            .Err(e) => return .Err(ba_commands.dom.ShimError.to_command_error(e, "mesh.evaluate")),
+        }
+    match decline_opt {
+        .Some(.Modifier { name: modname, kind: mkind, index: _idx }) => {
+            let msg = "${name}: the modifier stack cannot be evaluated: the BLENDER solver stops at ${mkind} modifier '${modname}'"
+            let hint = "The evaluator supports the modifiers before this one and not this one as it is set, and it evaluates a stack whole or not at all. Apply or remove the modifier or change its settings, or pass solver GPU where the GPU evaluates the stack."
+            return .Err(ba_commands.jv.err_state_hint(msg, hint))
+        }
+        _ => {}
+    }
+    let base_opt: Option<ba_commands.dom.MeshGeometry> =
+        match ba_commands.core.geom.author.read_mesh(engine, name) {
+            .Ok(g) => .Some(g),
+            .Err(_) => .None,
+        }
+    let (keeps_faces, custom_normals) = viewport_stack(engine, object, base_opt)?
+    let eval = match engine.evaluated_mesh_named(name) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(ba_commands.dom.ShimError.to_command_error(e, "mesh.evaluate")),
+    }
+    let positions: Vec<[f32; 3]> = eval.positions
+    let eval_normals: Vec<[f32; 3]> = eval.normals
+    let eval_triangles: Vec<[u32; 3]> = eval.triangles
+    let positions_len: u64 = positions.len()
+    let authored_faces: Option<Vec<Vec<u32>>> = if keeps_faces {
+        match base_opt {
+            .Some(b) => .Some(ba_commands.core.geom.author.polygons(b)),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let faces: Vec<Vec<u32>> = match authored_faces {
+        .Some(f) => f,
+        .None => match engine.evaluated_polygon_mesh(object) {
+            .Ok(.Some(poly)) => {
+                if poly.positions.len() == positions_len && poly.face_offsets.len() > 1u64 {
+                    ba_commands.core.geom.author.polygons(poly)
+                } else {
+                    triangles_to_faces(eval_triangles)
+                }
+            }
+            _ => triangles_to_faces(eval_triangles),
+        },
+    }
+    let normals: Vec<[f32; 3]> = if eval_normals.len() == positions_len && positions_len > 0u64 {
+        eval_normals
+    } else {
+        compute_vertex_normals(positions.view_of(), faces.view_of())
+    }
+    let corner_count: u64 = 0u64
+    for i in 0..faces.len() {
+        corner_count = corner_count + faces[i].len()
+    }
+    let corner_normals: Option<Vec<[f32; 3]>> = if custom_normals && corner_count > 0u64 {
+        match engine.evaluated_polygon_mesh(object) {
+            .Ok(.Some(poly)) => {
+                if poly.positions.len() == positions_len
+                    && poly.corner_normals.len() == corner_count
+                    && !poly.corner_normals.is_empty()
+                {
+                    .Some(poly.corner_normals)
+                } else {
+                    .None
+                }
+            }
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+    if !all_finite_vec3(positions) || !all_finite_vec3(normals) {
+        return .Err(ba_commands.jv.err_hint(
+            ba_protocol.ErrorCode.ValidationError,
+            "${name}: the evaluated mesh has non-finite coordinates",
+            "Fix the modifiers or the mesh so the evaluated result is finite."))
+    }
+    match corner_normals {
+        .Some(cn) => {
+            if !all_finite_vec3(cn) {
+                return .Err(ba_commands.jv.err_hint(
+                    ba_protocol.ErrorCode.ValidationError,
+                    "${name}: the evaluated mesh has non-finite coordinates",
+                    "Fix the modifiers or the mesh so the evaluated result is finite."))
+            }
+        }
+        .None => {}
+    }
+    .Ok(Row {
+        object: name.clone(),
+        frame: engine.frame(),
+        gpu: false,
+        positions: positions,
+        normals: normals,
+        faces: faces,
+        corner_normals: corner_normals,
+        fallback: .None,
+    })
+}
+
+fn snapshot_name(name: str) -> str {
+    let suffix_len: u64 = SNAPSHOT_SUFFIX.len()
+    let room: u64 = std.u64.saturating_sub(NAME_LIMIT, suffix_len)
+    let cut: u64 = room
+    let end: u64 = cut
+    if end > name.len() {
+        end = name.len()
+    }
+    while end > 0u64 && !name.is_char_boundary(end) {
+        end = end - 1u64
+    }
+    "${name[0..end]}${SNAPSHOT_SUFFIX}"
+}
+
+fn frame_from_f64(x: f64) -> Result<i32, ba_protocol.CommandError> {
+    if x != std.f64.trunc(x) {
+        return .Err(ba_commands.jv.err_hint(
+            ba_protocol.ErrorCode.ValidationError,
+            "invalid frame",
+            "Pass whole frame numbers between -1048574 and 1048574."))
+    }
+    if x < -MAX_FRAME_F || x > MAX_FRAME_F {
+        return .Err(ba_commands.jv.err_hint(
+            ba_protocol.ErrorCode.ValidationError,
+            "invalid frame",
+            "Pass whole frame numbers between -1048574 and 1048574."))
+    }
+    .Ok(x.to_i32())
+}
+
+fn create_snapshot(
+    mut engine: ba_commands.dom.NativeEngine,
+    name: str,
+    row: Row,
+) -> Result<str, ba_protocol.CommandError> {
+    let matrix = engine.world_matrix_of(name)
+    let (loc, rot, scale) = ba_commands.math.Mat4.decompose(matrix)
+    let rot_euler = ba_commands.math.Quat.to_euler(rot, "XYZ")
+    let loc_arr: [f32; 3] = [loc.x.to_f32(), loc.y.to_f32(), loc.z.to_f32()]
+    let rot_arr: [f32; 3] = [rot_euler.x.to_f32(), rot_euler.y.to_f32(), rot_euler.z.to_f32()]
+    let scale_arr: [f32; 3] = [scale.x.to_f32(), scale.y.to_f32(), scale.z.to_f32()]
+    let geometry = ba_commands.core.geom.author.from_polygons(
+        row.positions.view_of(),
+        row.faces.view_of())
+    let snap_name = snapshot_name(name)
+    let created = ba_commands.core.geom.author.create_mesh_object(
+        mut engine, snap_name, geometry, .None)?
+    match engine.mesh_set_smooth(created, true) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(ba_commands.dom.ShimError.to_command_error(e, "mesh_set_smooth")),
+    }
+    let mesh = ba_commands.core.geom.author.mesh_handle(engine, created)?
+    let total_corners: u64 = 0u64
+    for i in 0..row.faces.len() {
+        total_corners = total_corners + row.faces[i].len()
+    }
+    let wrote_corner: bool = match row.corner_normals {
+        .Some(split) => {
+            if split.len() == total_corners && total_corners > 0u64 {
+                let flat = flatten_vec3(split)
+                let slice: [f32] = flat.view_of()
+                match engine.foreach_set_floats(mesh, "loops", "normal", slice) {
+                    .Ok(_) => true,
+                    .Err(e) => {
+                        return .Err(ba_commands.dom.ShimError.to_command_error(e, "foreach_set_floats"))
+                    }
+                }
+            } else {
+                false
+            }
+        }
+        .None => false,
+    }
+    if !wrote_corner {
+        if row.normals.len() == row.positions.len() && row.normals.len() > 0u64 {
+            let flat = flatten_vec3(row.normals)
+            let slice: [f32] = flat.view_of()
+            match engine.foreach_set_floats(mesh, "vertices", "normal", slice) {
+                .Ok(_) => {}
+                .Err(e) => {
+                    return .Err(ba_commands.dom.ShimError.to_command_error(e, "foreach_set_floats"))
+                }
+            }
+        }
+    }
+    match ba_commands.core.geom.author.set_transform(
+        mut engine, created, .Some(loc_arr), .Some(rot_arr), .Some(scale_arr))
+    {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    .Ok(created)
+}
+
+fn evaluate(
+    mut engine: ba_commands.dom.NativeEngine,
+    names: Vec<str>,
+    frames: Vec<i32>,
+    explicit: bool,
+    solver: str,
+) -> Result<Vec<Row>, ba_protocol.CommandError> {
+    if solver != "BLENDER" && solver != "AUTO" {
+        return .Err(ba_commands.jv.err_state_hint(
+            "mesh.evaluate: GPU stack evaluation is not available in this build",
+            "Pass solver AUTO or BLENDER to evaluate the stack with the engine's evaluator."))
+    }
+    let rows: Vec<Row> = Vec.new<Row>()
+    let elements: u64 = 0u64
+    let saved_frame: i32 = engine.frame()
+    let failed: Option<ba_protocol.CommandError> = .None
+    for ni in 0..names.len() {
+        let name: str = names[ni]
+        for fi in 0..frames.len() {
+            let frame: i32 = frames[fi]
+            if explicit {
+                match engine.frame_set(frame) {
+                    .Ok(_) => {}
+                    .Err(e) => {
+                        failed = .Some(ba_commands.dom.ShimError.to_command_error(e, "frame_set"))
+                        break
+                    }
+                }
+            }
+            match reference(engine, name) {
+                .Ok(row) => {
+                    let add: u64 = row_elements(row)
+                    if elements > std.u64.MAX - add {
+                        failed = .Some(ba_commands.jv.err_hint(
+                            ba_protocol.ErrorCode.ValidationError,
+                            "mesh.evaluate result element count overflows",
+                            "Reduce the number of objects, frames or mesh size."))
+                        break
+                    }
+                    elements = elements + add
+                    rows.push(move row)
+                }
+                .Err(e) => {
+                    failed = .Some(e)
+                    break
+                }
+            }
+        }
+        match failed {
+            .Some(_) => break,
+            .None => {}
+        }
+    }
+    let _ = engine.frame_set(saved_frame)
+    match failed {
+        .Some(e) => return .Err(e),
+        .None => {}
+    }
+    .Ok(rows)
+}
+
+pub fn handle(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let names_opt = ba_commands.jv.opt_str_list(params, "objects")?
+    let names: Vec<str> = match names_opt {
+        .Some(ns) => {
+            if ns.is_empty() {
+                return .Err(ba_commands.jv.err_hint(
+                    ba_protocol.ErrorCode.ValidationError,
+                    "objects required",
+                    "Pass a non-empty list of mesh object names."))
+            }
+            ns
+        }
+        .None => {
+            return .Err(ba_commands.jv.err_hint(
+                ba_protocol.ErrorCode.ValidationError,
+                "objects required",
+                "Pass a non-empty list of mesh object names."))
+        }
+    }
+    let solver: str = match ba_commands.jv.str_at(params, "solver") {
+        .Some(s) => s,
+        .None => "AUTO",
+    }
+    let apply: bool = ba_commands.jv.bool_or(params, "apply", false)
+    let current: i32 = ctx.engine.frame()
+    let frames_opt = ba_commands.jv.opt_f64_list(params, "frames")?
+    let explicit: bool = match frames_opt {
+        .Some(_) => true,
+        .None => false,
+    }
+    let frames: Vec<i32> = match frames_opt {
+        .Some(xs) => {
+            let out: Vec<i32> = Vec.new<i32>()
+            for i in 0..xs.len() {
+                let x: f64 = xs[i]
+                out.push(frame_from_f64(x)?)
+            }
+            out
+        }
+        .None => {
+            let out: Vec<i32> = Vec.new<i32>()
+            out.push(current)
+            out
+        }
+    }
+    if frames.len() < 1u64 {
+        return .Err(ba_commands.jv.err_hint(
+            ba_protocol.ErrorCode.ValidationError,
+            "expected at least 1 frame; apply requires one object at the current frame",
+            "Pass one or more frames in the frames list."))
+    }
+    if apply {
+        let first_frame: i32 = frames[0]
+        if frames.len() != 1u64 || first_frame != current || names.len() != 1u64 {
+            return .Err(ba_commands.jv.err_hint(
+                ba_protocol.ErrorCode.ValidationError,
+                "expected 1-256 frames; apply requires one object at the current frame",
+                "Pass one object at the current frame when apply is true."))
+        }
+    }
+    scene_meshes(ctx.engine, names)?
+    let rows = evaluate(mut ctx.engine, names, frames, explicit, solver)?
+    let created: Option<str> = if apply {
+        match rows.get_cloned(0) {
+            .Some(row) => .Some(create_snapshot(mut ctx.engine, names[0], row)?),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let results: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..rows.len() {
+        results.push(row_json(rows[i], created))
+    }
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "results", ba_commands.jv.list_v(move results))
+    .Ok(out)
+}

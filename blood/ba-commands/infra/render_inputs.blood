@@ -1,0 +1,935 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render_inputs
+
+// Library receipt binary format:
+//   [b"BLRC"][ver u32 = 1][count u32] then per library [path lp][hash lp]
+// where `lp` is a u32 little-endian length followed by UTF-8 bytes.
+
+pub const LIBRARIES_MAGIC_B0: u8 = 66u8
+pub const LIBRARIES_MAGIC_B1: u8 = 76u8
+pub const LIBRARIES_MAGIC_B2: u8 = 82u8
+pub const LIBRARIES_MAGIC_B3: u8 = 67u8
+pub const LIBRARIES_VERSION: u32 = 1u32
+
+@derive(Copy, Eq)
+pub struct Stamp {
+    pub len: u64
+    pub mtime_ns: i64
+}
+
+pub enum State {
+    Loaded { stamp: Stamp }
+    Absent
+    Unverified
+    Dir { entries: Vec<(str, Stamp)> }
+}
+
+@derive(Copy, Eq)
+priv enum Boundary {
+    Import
+    Refresh
+}
+
+priv struct Found {
+    libraries: std.BTreeMap<str, bool>
+    files: Vec<(str, str)>
+    unverified: std.BTreeMap<str, bool>
+    has_cache: bool
+    live_cache: Option<str>
+}
+
+priv fn Found.new() -> Found {
+    Found {
+        libraries: std.BTreeMap.new<str, bool>(),
+        files: Vec.new<(str, str)>(),
+        unverified: std.BTreeMap.new<str, bool>(),
+        has_cache: false,
+        live_cache: .None,
+    }
+}
+
+pub struct Inputs {
+    /// Resolved linked-library path -> receipt hash (empty when unverified).
+    libraries: std.BTreeMap<str, Option<str>>
+    /// Ordinary inputs by resolved path: image sharing one file cost one stamp.
+    files: std.BTreeMap<str, State>
+    /// The id that names each path, so an error points at the scene.
+    labels: std.BTreeMap<str, str>
+    /// External kinds that exist but name no inspectable file (fail closed).
+    unverified: std.BTreeMap<str, bool>
+    has_cache: bool
+    live_cache: Option<str>
+    /// The .blend relative paths resolve against, when the session has one.
+    blend: Option<str>
+    inspection_error: Option<str>
+}
+
+pub fn Inputs.new() -> Inputs {
+    Inputs {
+        libraries: std.BTreeMap.new<str, Option<str>>(),
+        files: std.BTreeMap.new<str, State>(),
+        labels: std.BTreeMap.new<str, str>(),
+        unverified: std.BTreeMap.new<str, bool>(),
+        has_cache: false,
+        live_cache: .None,
+        blend: .None,
+        inspection_error: .None,
+    }
+}
+
+pub fn inspection_error(i: Inputs) -> Option<str> {
+    if i.inspection_error is .Some(s) {
+        return .Some(s.clone())
+    }
+    if i.live_cache is .Some(s) {
+        return .Some(s.clone())
+    }
+    .None
+}
+
+pub fn has_cache(i: Inputs) -> bool {
+    i.has_cache
+}
+
+pub fn live_cache(i: Inputs) -> Option<str> {
+    i.live_cache.clone()
+}
+
+pub fn paths(i: Inputs) -> Vec<str> {
+    i.files.keys_cloned()
+}
+
+priv fn invalid(reason: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_state_hint(reason, "Reload the changed input or reopen the scene before rendering.")
+}
+
+priv fn input_error(label: str, path: str, reason: str) -> ba_protocol.CommandError {
+    let name: str = if label.len() == 0 {
+        path.clone()
+    } else {
+        "${label}: ${path}"
+    }
+    let item = ba_commands.jv.obj()
+    ba_commands.jv.set(mut item, "path", ba_commands.jv.str_v(path))
+    ba_commands.jv.set(mut item, "reason", ba_commands.jv.str_v(reason))
+    ba_commands.jv.set(mut item, "id", ba_commands.jv.str_v(label))
+    let arr = ba_commands.jv.arr()
+    ba_commands.jv.push(mut arr, item)
+    let det = ba_commands.jv.obj()
+    ba_commands.jv.set(mut det, "inputs", arr)
+    let e = ba_commands.jv.err_state("${name}: ${reason}")
+    e.with_details(det)
+}
+
+priv fn label_for(i: Inputs, path: str) -> str {
+    match i.labels.get_cloned(path) {
+        .Some(s) => s
+        .None => ""
+    }
+}
+
+/// Resolve a dependency path against its owning file, without touching the
+/// filesystem. A `//`-relative path resolves against `base`'s folder.
+pub fn resolve_export_path(raw: str, base_dir: str) -> Option<str> {
+    resolve_path(raw, base_dir)
+}
+
+priv fn resolve_path(raw: str, base: str) -> Option<str> {
+    if raw.len() == 0 {
+        return .None
+    }
+    match ba_commands.jv.strip_prefix(raw, "//") {
+        .Some(rest) => {
+            let parent = ba_commands.path.parent_or_empty(base)
+            .Some(ba_commands.path.normalize(ba_commands.path.join(parent, rest)))
+        }
+        .None => .Some(ba_commands.path.normalize(raw))
+    }
+}
+
+priv fn library_hash(path: str) -> Option<str> needs { std.sys.Fs } {
+    match ba_commands.path.read_bytes(path) {
+        .Ok(bytes) => .Some(ba_commands.jv.blake3_hex(bytes.view_of()))
+        .Err(_) => .None
+    }
+}
+
+priv fn load_state(path: str) -> State needs { std.sys.Fs } {
+    match ba_commands.path.stat_follow(path) {
+        .Ok(stat) => match stat.kind {
+            .Dir => dir_stamp(path)
+            .File => State.Loaded { stamp: Stamp { len: stat.len, mtime_ns: stat.modified.ns } }
+            _ => State.Unverified
+        }
+        .Err(e) => match e.kind {
+            .NotFound => State.Absent
+            _ => State.Unverified
+        }
+    }
+}
+
+priv fn dir_stamp(path: str) -> State needs { std.sys.Fs } {
+    let out: std.BTreeMap<str, Stamp> = std.BTreeMap.new<str, Stamp>()
+    let visited: Set<str> = Set.new<str>()
+    let ok = dir_walk(path, "", mut out, mut visited)
+    if !ok {
+        return State.Unverified
+    }
+    State.Dir { entries: out.entries_cloned() }
+}
+
+/// Walk a cache directory, rejecting symlinks and unreadable entries. Cycles
+/// are caught via visited (dev, inode) pairs with no depth cap.
+priv fn dir_walk(dir: str, rel: str, mut out: std.BTreeMap<str, Stamp>, mut visited: Set<str>) -> bool needs { std.sys.Fs } {
+    match ba_commands.path.stat_nofollow(dir) {
+        .Ok(st) => {
+            let key = "${st.dev}_${st.inode}"
+            if visited.contains(key) {
+                return true
+            }
+            visited.insert(key)
+        }
+        .Err(_) => { return false }
+    }
+    match ba_commands.path.list_dir(dir) {
+        .Ok(entries) => {
+            for idx in 0..entries.len() {
+                let name = entries[idx].name.clone()
+                let child = ba_commands.path.join(dir, name)
+                let relchild: str = if rel.len() == 0 {
+                    name.clone()
+                } else {
+                    "${rel}/${name}"
+                }
+                match ba_commands.path.stat_nofollow(child) {
+                    .Ok(st) => match st.kind {
+                        .Symlink => { return false }
+                        .Dir => {
+                            out.insert(relchild.clone(), Stamp { len: st.len, mtime_ns: st.modified.ns })
+                            if !dir_walk(child.clone(), relchild.clone(), mut out, mut visited) {
+                                return false
+                            }
+                        }
+                        _ => {
+                            out.insert(relchild.clone(), Stamp { len: st.len, mtime_ns: st.modified.ns })
+                        }
+                    }
+                    .Err(_) => { return false }
+                }
+            }
+            true
+        }
+        .Err(_) => { return false }
+    }
+}
+
+priv fn dir_entries_eq(a: Vec<(str, Stamp)>, b: Vec<(str, Stamp)>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for idx in 0..a.len() {
+        if a[idx].0 != b[idx].0 {
+            return false
+        }
+        if a[idx].1.len != b[idx].1.len {
+            return false
+        }
+        if a[idx].1.mtime_ns != b[idx].1.mtime_ns {
+            return false
+        }
+    }
+    true
+}
+
+/// The raw filepath chain from the root .blend down to `lib_name` (outermost
+/// parent first). Cycle detection via a visited set, no arbitrary depth cap.
+pub fn library_chain(e: ba_commands.dom.NativeEngine, lib_name: str) -> Vec<str> {
+    let chain: Vec<str> = Vec.new<str>()
+    let visited: Set<str> = Set.new<str>()
+    let cur: Option<str> = .Some(lib_name.clone())
+    loop {
+        match cur.clone() {
+            .Some(name) => {
+                if visited.contains(name) {
+                    break
+                }
+                visited.insert(name.clone())
+                match find_library(e, name) {
+                    .Some(lib_idx) => {
+                        let lib = e.doc.libraries[lib_idx]
+                        chain.push(lib.filepath.clone())
+                        let par = lib.parent.clone()
+                        match par {
+                            .Some(p) => { cur = .Some(p) }
+                            .None => { break }
+                        }
+                    }
+                    .None => { break }
+                }
+            }
+            .None => { break }
+        }
+    }
+    chain.reverse()
+    chain
+}
+
+priv fn find_library(e: ba_commands.dom.NativeEngine, name: str) -> Option<u64> {
+    for idx in 0..e.doc.libraries.len() {
+        if e.doc.libraries[idx].name == name {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+priv fn library_base(e: ba_commands.dom.NativeEngine, lib_name: str, blend: str) -> Option<str> {
+    let chain = library_chain(e, lib_name)
+    let cur: str = blend.clone()
+    for idx in 0..chain.len() {
+        let raw = chain[idx]
+        match resolve_path(raw, cur) {
+            .Some(next) => { cur = next }
+            .None => { return .None }
+        }
+    }
+    .Some(cur)
+}
+
+priv fn id_base(e: ba_commands.dom.NativeEngine, lib_opt: Option<str>, blend: str) -> str {
+    match lib_opt {
+        .Some(lib_name) => match library_base(e, lib_name, blend) {
+            .Some(b) => b
+            .None => blend.clone()
+        }
+        .None => blend.clone()
+    }
+}
+
+priv fn json_as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+priv fn modifier_cache_path(md: ba_commands.dom.ModifierData) -> Option<str> {
+    match md.props.get_cloned("cache_file") {
+        .Some(v) => match json_as_str(v) {
+            .Some(s) => { return .Some(s) }
+            .None => {}
+        }
+        .None => {}
+    }
+    match md.props.get_cloned("filepath") {
+        .Some(v) => match json_as_str(v) {
+            .Some(s) => { return .Some(s) }
+            .None => {}
+        }
+        .None => {}
+    }
+    .None
+}
+
+priv fn is_sim_modifier(kind: str) -> bool {
+    match kind {
+        "SOFT_BODY" | "PARTICLE_SYSTEM" | "PARTICLE_INSTANCE" | "EXPLODE" | "CLOTH" | "FLUID_SIM" | "OCEAN" | "DYNAMIC_PAINT" | "MESH_CACHE" | "MESH_SEQUENCE_CACHE" | "FLUID" => true
+        _ => false
+    }
+}
+
+priv fn is_cache_ext(p: str) -> bool {
+    let lp = ba_commands.jv.lower(p)
+    match ba_commands.jv.strip_suffix(lp, ".vdb") {
+        .Some(_) => { return true }
+        .None => {}
+    }
+    match ba_commands.jv.strip_suffix(lp, ".bphys") {
+        .Some(_) => { return true }
+        .None => {}
+    }
+    match ba_commands.jv.strip_suffix(lp, ".abc") {
+        .Some(_) => { return true }
+        .None => {}
+    }
+    false
+}
+
+/// Native dependency scan: reads external libraries, images, volumes, texts and
+/// modifier cache paths straight from the document. Only load boundaries stamp
+/// newly discovered files; refresh leaves unseen paths unverified.
+priv fn scan_inputs(e: ba_commands.dom.NativeEngine, blend: str) -> Result<Found, str> {
+    let found = Found.new()
+    for idx in 0..e.doc.libraries.len() {
+        let lib = e.doc.libraries[idx]
+        if lib.packed {
+            continue
+        }
+        let name = lib.name.clone()
+        match library_base(e, name, blend) {
+            .Some(lp) => { found.libraries.insert(lp, true) }
+            .None => { return .Err("empty library filepath") }
+        }
+    }
+    for idx in 0..e.doc.images.len() {
+        let img = e.doc.images[idx]
+        if img.packed {
+            continue
+        }
+        let src = img.source
+        if src.len() == 0 {
+            continue
+        }
+        if src == "GENERATED" || src == "VIEWER" {
+            continue
+        }
+        let raw = img.filepath
+        if raw.len() == 0 {
+            continue
+        }
+        let lib_opt: Option<str> = img.library.clone()
+        let base = id_base(e, lib_opt, blend)
+        match resolve_path(raw, base) {
+            .Some(p) => {
+                let label: str = "image:${img.name}"
+                found.files.push((label, p))
+            }
+            .None => {}
+        }
+    }
+    for idx in 0..e.doc.objects.len() {
+        let ob = e.doc.objects[idx]
+        for midx in 0..ob.modifiers.len() {
+            let md = ob.modifiers[midx]
+            if is_sim_modifier(md.kind) {
+                found.has_cache = true
+            }
+            match modifier_cache_path(md) {
+                .Some(raw) => {
+                    found.has_cache = true
+                    match resolve_path(raw, blend) {
+                        .Some(p) => {
+                            let label: str = "modifier:${ob.name}:${md.name}"
+                            found.files.push((label, p))
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    for idx in 0..e.doc.volumes.len() {
+        let vol = e.doc.volumes[idx]
+        let raw = vol.filepath
+        if raw.len() == 0 {
+            continue
+        }
+        found.has_cache = true
+        let lib_opt: Option<str> = vol.library.clone()
+        let base = id_base(e, lib_opt, blend)
+        match resolve_path(raw, base) {
+            .Some(p) => {
+                let label: str = "volume:${vol.name}"
+                found.files.push((label, p))
+            }
+            .None => {}
+        }
+    }
+    for idx in 0..e.doc.texts.len() {
+        let txt = e.doc.texts[idx]
+        let raw = txt.filepath
+        if raw.len() == 0 {
+            continue
+        }
+        let lib_opt: Option<str> = txt.library.clone()
+        let base = id_base(e, lib_opt, blend)
+        match resolve_path(raw, base) {
+            .Some(p) => {
+                let label: str = "text:${txt.name}"
+                found.files.push((label, p))
+            }
+            .None => {}
+        }
+    }
+    for idx in 0..found.files.len() {
+        let fp = found.files[idx].1
+        if is_cache_ext(fp) {
+            found.has_cache = true
+        }
+    }
+    .Ok(found)
+}
+
+pub fn rebase(mut i: Inputs, e: ba_commands.dom.NativeEngine) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    i.libraries.clear()
+    i.files.clear()
+    imported(mut i, e)
+}
+
+pub fn imported(mut i: Inputs, e: ba_commands.dom.NativeEngine) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    rescan(mut i, e, Boundary.Import)
+}
+
+pub fn refresh(mut i: Inputs, e: ba_commands.dom.NativeEngine) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    rescan(mut i, e, Boundary.Refresh)
+}
+
+priv fn rescan(mut i: Inputs, e: ba_commands.dom.NativeEngine, boundary: Boundary) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let blend = e.file_path_val.clone()
+    i.inspection_error = .Some("Could not resolve external render inputs")
+    let sr = scan_inputs(e, blend)
+    match sr {
+        .Ok(found) => {
+            adopt(mut i, blend, move found, boundary)
+            i.inspection_error = .None
+            .Ok(())
+        }
+        .Err(msg) => {
+            i.inspection_error = .Some(msg.clone())
+            .Err(invalid(msg))
+        }
+    }
+}
+
+priv fn adopt_libraries(mut i: Inputs, paths: std.BTreeMap<str, bool>, boundary: Boundary) needs { std.sys.Fs } {
+    let kept: std.BTreeMap<str, Option<str>> = std.BTreeMap.new<str, Option<str>>()
+    let old = i.libraries.entries_cloned()
+    for idx in 0..old.len() {
+        let k = old[idx].0.clone()
+        let v = old[idx].1.clone()
+        if paths.contains(k) {
+            kept.insert(k, v)
+        }
+    }
+    i.libraries = kept
+    let path_keys = paths.keys_cloned()
+    for idx in 0..path_keys.len() {
+        let p = path_keys[idx]
+        if !i.libraries.contains(p) {
+            let h: Option<str> = match boundary {
+                .Import => library_hash(p.clone())
+                .Refresh => .None
+            }
+            i.libraries.insert(p.clone(), h)
+        }
+    }
+}
+
+priv fn adopt(mut i: Inputs, blend: str, move found: Found, boundary: Boundary) needs { std.sys.Fs } {
+    adopt_libraries(mut i, found.libraries, boundary)
+    i.blend = if blend.len() == 0 { .None } else { .Some(blend.clone()) }
+    let new_files: std.BTreeMap<str, State> = std.BTreeMap.new<str, State>()
+    let new_labels: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    for idx in 0..found.files.len() {
+        let label = found.files[idx].0
+        let path = found.files[idx].1
+        if new_files.contains(path) {
+            continue
+        }
+        let existing: Option<State> = i.files.get_cloned(path)
+        let state: State = match existing {
+            .Some(ex) => {
+                i.files.remove(path)
+                ex
+            }
+            .None => match boundary {
+                .Import => load_state(path.clone())
+                .Refresh => State.Unverified
+            }
+        }
+        new_files.insert(path.clone(), state)
+        new_labels.insert(path.clone(), label.clone())
+    }
+    i.files = new_files
+    i.labels = new_labels
+    i.has_cache = found.has_cache
+    i.unverified = found.unverified
+    i.live_cache = found.live_cache
+}
+
+priv fn check_file_state(path: str, st: State) -> Result<(), str> needs { std.sys.Fs } {
+    match st {
+        .Loaded { stamp: before } => match ba_commands.path.stat_follow(path) {
+            .Ok(stat) => match stat.kind {
+                .File => {
+                    let now = Stamp { len: stat.len, mtime_ns: stat.modified.ns }
+                    if now.len != before.len {
+                        return .Err("changed size")
+                    }
+                    if now.mtime_ns != before.mtime_ns {
+                        return .Err("changed modification time")
+                    }
+                    .Ok(())
+                }
+                _ => .Err("missing or unreadable")
+            }
+            .Err(_) => .Err("missing or unreadable")
+        }
+        .Absent => match ba_commands.path.stat_follow(path) {
+            .Ok(_) => .Err("appeared after the session read its inputs")
+            .Err(e) => match e.kind {
+                .NotFound => .Ok(())
+                _ => .Err("appeared after the session read its inputs")
+            }
+        }
+        .Unverified => .Err("unverified file or path change")
+        .Dir { entries: before } => match dir_stamp(path) {
+            .Dir { entries: now } => {
+                if dir_entries_eq(before, now) {
+                    .Ok(())
+                } else {
+                    .Err("cache changed")
+                }
+            }
+            .Absent => .Err("cache was removed")
+            _ => .Err("cache is unreadable")
+        }
+    }
+}
+
+pub fn verify(i: Inputs, e: ba_commands.dom.NativeEngine) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    if i.inspection_error is .Some(err_s) {
+        return .Err(invalid(err_s.clone()))
+    }
+    let uv = i.unverified.keys_cloned()
+    if uv.len() > 0 {
+        return .Err(invalid("${uv[0]}: cannot verify an external input"))
+    }
+    let fkeys = i.files.keys_cloned()
+    for idx in 0..fkeys.len() {
+        let path = fkeys[idx]
+        match i.files.get_cloned(path) {
+            .Some(state) => match check_file_state(path, state) {
+                .Ok(_) => {}
+                .Err(reason) => {
+                    let label = label_for(i, path)
+                    return .Err(input_error(label, path, reason))
+                }
+            }
+            .None => {}
+        }
+    }
+    let lkeys = i.libraries.keys_cloned()
+    for idx in 0..lkeys.len() {
+        let path = lkeys[idx]
+        let before = i.libraries.get_cloned(path)
+        let label = label_for(i, path)
+        match before {
+            .Some(.Some(hash)) => match library_hash(path.clone()) {
+                .Some(current) => {
+                    if current != hash {
+                        return .Err(input_error(label, path, "linked library changed or missing; reopen the shot"))
+                    }
+                }
+                .None => {
+                    return .Err(input_error(label, path, "linked library changed or missing; reopen the shot"))
+                }
+            }
+            _ => {
+                return .Err(input_error(label, path, "missing or unverified linked library"))
+            }
+        }
+    }
+    let blend = e.file_path_val
+    for idx in 0..e.doc.libraries.len() {
+        let lib = e.doc.libraries[idx]
+        if lib.packed {
+            continue
+        }
+        let name = lib.name.clone()
+        match library_base(e, name, blend) {
+            .Some(lp) => {
+                if !i.libraries.contains(lp) {
+                    return .Err(input_error("linked library", lp, "missing or unverified linked library"))
+                }
+            }
+            .None => {
+                return .Err(invalid("cannot resolve linked library"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn note_written(mut i: Inputs, path: str) needs { std.sys.Fs } {
+    let base: str = match i.blend {
+        .Some(b) => b.clone()
+        .None => ""
+    }
+    let resolved = match resolve_path(path, base) {
+        .Some(p) => p
+        .None => { return }
+    }
+    let st = load_state(resolved)
+    i.files.insert(resolved.clone(), st)
+}
+
+pub fn library_receipts_encode(i: Inputs) -> Vec<u8> {
+    let w = ba_commands.jv.BinWriter.new()
+    w.put_u8(LIBRARIES_MAGIC_B0)
+    w.put_u8(LIBRARIES_MAGIC_B1)
+    w.put_u8(LIBRARIES_MAGIC_B2)
+    w.put_u8(LIBRARIES_MAGIC_B3)
+    w.put_u32_le(LIBRARIES_VERSION)
+    let libs = i.libraries.entries_cloned()
+    w.put_u32_le(libs.len().to_u32())
+    for idx in 0..libs.len() {
+        w.lp_str(libs[idx].0)
+        match libs[idx].1 {
+            .Some(h) => { w.lp_str(h) }
+            .None => { w.lp_str("") }
+        }
+    }
+    w.into_vec()
+}
+
+pub fn library_receipts_decode(data: [u8]) -> Result<Vec<(str, Option<str>)>, str> {
+    let c = ba_commands.jv.BinCursor.new()
+    let magic: Vec<u8> = Vec.new<u8>()
+    magic.push(LIBRARIES_MAGIC_B0)
+    magic.push(LIBRARIES_MAGIC_B1)
+    magic.push(LIBRARIES_MAGIC_B2)
+    magic.push(LIBRARIES_MAGIC_B3)
+    c.expect_magic(data, magic.view_of())?
+    let ver = c.read_u32_le(data)?
+    if ver != LIBRARIES_VERSION {
+        return .Err("unsupported library receipts")
+    }
+    let count = c.read_u32_le(data)?
+    let out: Vec<(str, Option<str>)> = Vec.new<(str, Option<str>)>()
+    for _ in 0..count {
+        let path = c.lp_str(data)?
+        let hash = c.lp_str(data)?
+        let hopt: Option<str> = if hash.len() == 0 {
+            .None
+        } else {
+            .Some(hash.clone())
+        }
+        out.push((path.clone(), hopt))
+    }
+    if !c.at_end(data) {
+        return .Err("trailing bytes in library receipts")
+    }
+    .Ok(out)
+}
+
+pub fn restore_library_receipts(mut i: Inputs, receipts: [(str, Option<str>)]) {
+    i.libraries.clear()
+    for idx in 0..receipts.len() {
+        let path = receipts[idx].0
+        let hash = receipts[idx].1
+        i.libraries.insert(path.clone(), hash.clone())
+    }
+}
+
+priv fn set_state_json(mut o: std.json.Value, state: State) {
+    match state {
+        .Loaded { stamp } => {
+            ba_commands.jv.set(mut o, "kind", ba_commands.jv.str_v("loaded"))
+            ba_commands.jv.set(mut o, "len", ba_commands.jv.u64_v(stamp.len))
+            ba_commands.jv.set(mut o, "mtime", ba_commands.jv.i64_v(stamp.mtime_ns))
+        }
+        .Absent => {
+            ba_commands.jv.set(mut o, "kind", ba_commands.jv.str_v("absent"))
+        }
+        .Unverified => {
+            ba_commands.jv.set(mut o, "kind", ba_commands.jv.str_v("unverified"))
+        }
+        .Dir { entries } => {
+            ba_commands.jv.set(mut o, "kind", ba_commands.jv.str_v("dir"))
+            let arr = ba_commands.jv.arr()
+            for idx in 0..entries.len() {
+                let eobj = ba_commands.jv.obj()
+                ba_commands.jv.set(mut eobj, "name", ba_commands.jv.str_v(entries[idx].0.clone()))
+                ba_commands.jv.set(mut eobj, "len", ba_commands.jv.u64_v(entries[idx].1.len))
+                ba_commands.jv.set(mut eobj, "mtime", ba_commands.jv.i64_v(entries[idx].1.mtime_ns))
+                ba_commands.jv.push(mut arr, eobj)
+            }
+            ba_commands.jv.set(mut o, "entries", arr)
+        }
+    }
+}
+
+priv fn state_from_json(v: std.json.Value) -> State {
+    let kind = ba_commands.jv.str_or(v, "kind", "")
+    if kind == "loaded" {
+        let len = ba_commands.jv.u64_or(v, "len", 0u64)
+        let mtime = ba_commands.jv.i64_or(v, "mtime", 0i64)
+        return State.Loaded { stamp: Stamp { len: len, mtime_ns: mtime } }
+    }
+    if kind == "absent" {
+        return State.Absent
+    }
+    if kind == "unverified" {
+        return State.Unverified
+    }
+    if kind == "dir" {
+        let entries: Vec<(str, Stamp)> = Vec.new<(str, Stamp)>()
+        match ba_commands.jv.get(v, "entries") {
+            .Some(ev) => {
+                let items = ba_commands.jv.items(ev)
+                for idx in 0..items.len() {
+                    let it = items[idx]
+                    let name = ba_commands.jv.str_or(it, "name", "")
+                    let elen = ba_commands.jv.u64_or(it, "len", 0u64)
+                    let emtime = ba_commands.jv.i64_or(it, "mtime", 0i64)
+                    entries.push((name.clone(), Stamp { len: elen, mtime_ns: emtime }))
+                }
+            }
+            .None => {}
+        }
+        return State.Dir { entries: entries }
+    }
+    State.Unverified
+}
+
+pub fn to_json(i: Inputs) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    match i.inspection_error.clone() {
+        .Some(s) => { ba_commands.jv.set(mut o, "inspection_error", ba_commands.jv.str_v(s)) }
+        .None => {}
+    }
+    ba_commands.jv.set(mut o, "has_cache", ba_commands.jv.bool_v(i.has_cache))
+    match i.blend.clone() {
+        .Some(b) => { ba_commands.jv.set(mut o, "blend", ba_commands.jv.str_v(b)) }
+        .None => {}
+    }
+    let fobj = ba_commands.jv.obj()
+    let fkeys = i.files.keys_cloned()
+    for idx in 0..fkeys.len() {
+        let path = fkeys[idx]
+        let so = ba_commands.jv.obj()
+        match i.files.get_cloned(path) {
+            .Some(state) => { set_state_json(mut so, state) }
+            .None => {}
+        }
+        match i.labels.get_cloned(path) {
+            .Some(lbl) => { ba_commands.jv.set(mut so, "label", ba_commands.jv.str_v(lbl)) }
+            .None => {}
+        }
+        ba_commands.jv.set(mut fobj, path.clone(), so)
+    }
+    ba_commands.jv.set(mut o, "files", fobj)
+    let larr = ba_commands.jv.arr()
+    let lkeys = i.libraries.keys_cloned()
+    for idx in 0..lkeys.len() {
+        let p = lkeys[idx]
+        let entry = ba_commands.jv.obj()
+        ba_commands.jv.set(mut entry, "path", ba_commands.jv.str_v(p))
+        match i.libraries.get_cloned(p) {
+            .Some(.Some(hash)) => { ba_commands.jv.set(mut entry, "hash", ba_commands.jv.str_v(hash)) }
+            _ => {}
+        }
+        ba_commands.jv.push(mut larr, entry)
+    }
+    ba_commands.jv.set(mut o, "libraries", larr)
+    o
+}
+
+pub fn from_json(v: std.json.Value) -> Inputs {
+    let i = Inputs.new()
+    match ba_commands.jv.str_at(v, "inspection_error") {
+        .Some(s) => { i.inspection_error = .Some(s.clone()) }
+        .None => {}
+    }
+    i.has_cache = ba_commands.jv.bool_or(v, "has_cache", false)
+    match ba_commands.jv.str_at(v, "blend") {
+        .Some(s) => { i.blend = .Some(s.clone()) }
+        .None => {}
+    }
+    match ba_commands.jv.get(v, "files") {
+        .Some(files_val) => {
+            let ks = ba_commands.jv.keys(files_val)
+            for idx in 0..ks.len() {
+                let path = ks[idx]
+                match ba_commands.jv.get(files_val, path) {
+                    .Some(sv) => {
+                        let st = state_from_json(sv)
+                        i.files.insert(path.clone(), st)
+                        match ba_commands.jv.str_at(sv, "label") {
+                            .Some(lbl) => { i.labels.insert(path.clone(), lbl.clone()) }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    match ba_commands.jv.get(v, "libraries") {
+        .Some(lv) => {
+            let items = ba_commands.jv.items(lv)
+            for idx in 0..items.len() {
+                let entry = items[idx]
+                match ba_commands.jv.str_at(entry, "path") {
+                    .Some(p) => {
+                        let h: Option<str> = match ba_commands.jv.str_at(entry, "hash") {
+                            .Some(hs) => .Some(hs.clone())
+                            .None => .None
+                        }
+                        i.libraries.insert(p.clone(), h)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    i
+}
+
+// Companion method forwarders
+
+pub fn Inputs.inspection_error(i: Inputs) -> Option<str> {
+    inspection_error(i)
+}
+
+pub fn Inputs.has_cache(i: Inputs) -> bool {
+    has_cache(i)
+}
+
+pub fn Inputs.live_cache(i: Inputs) -> Option<str> {
+    live_cache(i)
+}
+
+pub fn Inputs.paths(i: Inputs) -> Vec<str> {
+    paths(i)
+}
+
+pub fn Inputs.rebase(mut i: Inputs, e: ba_commands.dom.NativeEngine) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    rebase(mut i, e)
+}
+
+pub fn Inputs.imported(mut i: Inputs, e: ba_commands.dom.NativeEngine) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    imported(mut i, e)
+}
+
+pub fn Inputs.refresh(mut i: Inputs, e: ba_commands.dom.NativeEngine) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    refresh(mut i, e)
+}
+
+pub fn Inputs.verify(i: Inputs, e: ba_commands.dom.NativeEngine) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    verify(i, e)
+}
+
+pub fn Inputs.note_written(mut i: Inputs, path: str) needs { std.sys.Fs } {
+    note_written(mut i, path)
+}
+
+pub fn Inputs.library_receipts_encode(i: Inputs) -> Vec<u8> {
+    library_receipts_encode(i)
+}
+
+pub fn Inputs.restore_library_receipts(mut i: Inputs, receipts: [(str, Option<str>)]) {
+    restore_library_receipts(mut i, receipts)
+}
+
+pub fn Inputs.to_json(i: Inputs) -> std.json.Value {
+    to_json(i)
+}
+
+pub fn Inputs.default_inputs() -> Inputs {
+    Inputs.new()
+}

@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.texture_ops
+
+pub fn handle_project(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.media.ImagingSvc, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    run(mut ctx, params, "project")
+}
+
+pub fn handle_delight(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.media.ImagingSvc, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    run(mut ctx, params, "delight")
+}
+
+pub fn handle_extract(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.media.ImagingSvc, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    run(mut ctx, params, "extract")
+}
+
+fn invalid(msg: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_val_hint(msg, "Check ba describe texture.project, texture.extract or texture.delight. In a script, set root and keep output paths inside it.")
+}
+
+fn raw_path(params: std.json.Value, key: str) -> Result<str, ba_protocol.CommandError> {
+    match ba_commands.jv.str_at(params, key) {
+        .Some(s) => .Ok(s),
+        .None => .Err(invalid("missing ${key}")),
+    }
+}
+
+fn copy_meta_field(mut dst: std.json.Value, meta: std.json.Value, key: str) {
+    if ba_commands.jv.has_non_null(meta, key) {
+        match ba_commands.jv.get(meta, key) {
+            .Some(v) => ba_commands.jv.set(mut dst, key, move v),
+            .None => (),
+        }
+    }
+}
+
+fn build_project_inputs(files: ba_commands.assets.files.FileAccess, params: std.json.Value, input: str) -> Result<(Vec<u8>, Vec<(str, Vec<u8>)>), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let views_raw: str = raw_path(params, "views")?
+    let views_path: str = files.source(views_raw)?
+
+    let mask_raw_opt: Option<str> = if ba_commands.jv.has(params, "mask") {
+        let mask_raw: str = raw_path(params, "mask")?
+        .Some(mask_raw)
+    } else {
+        .None
+    }
+    let mask_path_opt: Option<str> = match mask_raw_opt {
+        .Some(mask_path) => .Some(files.source(mask_path)?),
+        .None => .None,
+    }
+
+    let mesh_bytes: Vec<u8> = files.read(input)?
+    let extras: Vec<(str, Vec<u8>)> = Vec.new<(str, Vec<u8>)>()
+    let views_bytes: Vec<u8> = files.read(views_path)?
+    extras.push(("views", views_bytes))
+
+    match mask_path_opt {
+        .Some(mask_path) => {
+            let mask_bytes: Vec<u8> = files.read(mask_path)?
+            extras.push(("mask", mask_bytes))
+        }
+        .None => (),
+    }
+
+    let ext: str = ba_commands.path.extension_lower(input)
+    let is_gltf: bool = ext == "glb" || ext == "gltf" || ext == ".glb" || ext == ".gltf"
+    if is_gltf {
+        let uris: Vec<str> = ba_commands.assets.gltf.referenced_uris(mesh_bytes.view_of())?
+        let mesh_dir: str = ba_commands.path.parent_or_empty(input)
+        loop {
+            let popped_uris = try uris.pop()
+            match popped_uris {
+                .Ok(uri) => {
+                    let data_uri: bool = match ba_commands.jv.strip_prefix(uri, "data:") {
+                        .Some(_) => true,
+                        .None => false,
+                    }
+                    if !data_uri {
+                        let decoded: str = match ba_commands.assets.gltf.percent_decode(uri) {
+                            .Ok(s) => s,
+                            .Err(msg) => return .Err(invalid(msg)),
+                        }
+                        let resolved_raw: str = if ba_commands.path.is_abs(decoded) {
+                            decoded
+                        } else {
+                            ba_commands.path.join(mesh_dir, decoded)
+                        }
+                        let src_path: str = files.source(resolved_raw)?
+                        let data_bytes: Vec<u8> = files.read(src_path)?
+                        extras.push((uri, data_bytes))
+                    }
+                }
+                .Err(_) => break,
+            }
+        }
+    }
+
+    .Ok((mesh_bytes, extras))
+}
+
+fn run(mut ctx: ba_commands.state.CommandContext, params: std.json.Value, op: str) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.media.ImagingSvc, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let started: u64 = std.sys.Clock.now()
+    let files: ba_commands.assets.files.FileAccess = match ctx.state.runtime_fs.clone() {
+        .Some(root) => ba_commands.assets.files.FileAccess.rooted(root),
+        .None => ba_commands.assets.files.FileAccess.direct(),
+    }
+
+    let out_raw: str = raw_path(params, "out")?
+    let out: str = files.locate(out_raw)?
+    if ba_commands.path.exists(out) && !ba_commands.path.is_dir(out) {
+        return .Err(invalid("'${out}' is not a directory"))
+    }
+
+    let input_key: str = if op == "project" { "mesh" } else { "image" }
+    let input_raw: str = raw_path(params, input_key)?
+    let input_path: str = files.source(input_raw)?
+
+    let inputs: (Vec<u8>, Vec<(str, Vec<u8>)>) = if op == "project" {
+        build_project_inputs(files, params, input_path)?
+    } else {
+        let bytes: Vec<u8> = files.read(input_path)?
+        let extras: Vec<(str, Vec<u8>)> = Vec.new<(str, Vec<u8>)>()
+        (bytes, extras)
+    }
+    let (primary_bytes, extra_inputs) = inputs
+
+    let kind: ba_commands.svc.types.TextureOpKind = if op == "project" {
+        ba_commands.svc.types.TextureOpKind.Project
+    } else if op == "delight" {
+        ba_commands.svc.types.TextureOpKind.Delight
+    } else {
+        ba_commands.svc.types.TextureOpKind.Extract
+    }
+
+    let req: ba_commands.svc.types.TextureOpReq = ba_commands.svc.types.TextureOpReq {
+        kind: kind,
+        params: params.clone(),
+        primary_bytes: primary_bytes,
+        extra_inputs: extra_inputs,
+    }
+    let resp: ba_commands.svc.types.TextureOpResp = ba_commands.svc.media.ImagingSvc.texture_op(req)?
+
+    let pairs: Vec<(str, Vec<u8>)> = Vec.new<(str, Vec<u8>)>()
+    loop {
+        let popped_maps = try resp.maps.pop()
+        match popped_maps {
+            .Ok(pair) => pairs.push(move pair),
+            .Err(_) => break,
+        }
+    }
+
+    let names: Vec<str> = Vec.new<str>()
+    let written: Vec<str> = Vec.new<str>()
+    let outputs: Vec<ba_commands.assets.files.Output> = Vec.new<ba_commands.assets.files.Output>()
+    let seen: Vec<str> = Vec.new<str>()
+    loop {
+        let popped_pairs = try pairs.pop()
+        match popped_pairs {
+            .Ok(pair) => {
+                let (name, bytes) = pair
+                let dest_raw: str = ba_commands.path.join(out, name)
+                let dest: str = files.destination(dest_raw)?
+                let key: str = ba_commands.jv.lower(dest)
+                if ba_commands.jv.contains_str(seen.view_of(), key) {
+                    return .Err(invalid("aliased texture outputs"))
+                }
+                seen.push(move key)
+                names.push(move name)
+                outputs.push(ba_commands.assets.files.Output.bytes(dest, move bytes))
+                written.push(move dest)
+            }
+            .Err(_) => break,
+        }
+    }
+
+    ctx.publish_outputs(outputs)?
+
+    let now: u64 = std.sys.Clock.now()
+    let elapsed_ms: f64 = ba_commands.jv.ns_to_ms(ba_commands.jv.elapsed_ns(started, now))
+
+    let result: std.json.Value = ba_commands.jv.obj()
+    copy_meta_field(mut result, resp.meta, "coverage_pct")
+
+    let elapsed_val: std.json.Value = ba_commands.jv.f64_v(elapsed_ms)
+    ba_commands.jv.set(mut result, "elapsed_ms", move elapsed_val)
+
+    copy_meta_field(mut result, resp.meta, "exif_orientation")
+
+    let files_val: std.json.Value = ba_commands.jv.str_list_v(written.view_of())
+    ba_commands.jv.set(mut result, "files", move files_val)
+
+    let maps_val: std.json.Value = ba_commands.jv.str_list_v(names.view_of())
+    ba_commands.jv.set(mut result, "maps", move maps_val)
+
+    copy_meta_field(mut result, resp.meta, "mean_srgb")
+
+    let op_val: std.json.Value = ba_commands.jv.str_v(op)
+    ba_commands.jv.set(mut result, "operation", move op_val)
+
+    let out_val: std.json.Value = ba_commands.jv.str_v(out)
+    ba_commands.jv.set(mut result, "output", move out_val)
+
+    copy_meta_field(mut result, resp.meta, "seam_mae")
+    copy_meta_field(mut result, resp.meta, "size")
+    copy_meta_field(mut result, resp.meta, "source_px_per_texel")
+    copy_meta_field(mut result, resp.meta, "source_size")
+    copy_meta_field(mut result, resp.meta, "tile_size_m")
+
+    .Ok(result)
+}

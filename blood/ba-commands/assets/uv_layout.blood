@@ -1,0 +1,539 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.uv_layout
+
+@derive(Copy, Eq)
+pub enum Tiles {
+    None
+    Udim
+    Uv
+}
+
+@derive(Copy, Eq)
+pub enum Mode {
+    Png
+    Svg
+    Eps
+}
+
+pub fn Mode.extension(m: Mode) -> str {
+    match m {
+        .Svg => "svg",
+        .Eps => "eps",
+        .Png => "png",
+    }
+}
+
+pub struct Face {
+    pub uvs: Vec<[f64; 2]>
+    pub color: [f32; 4]
+}
+
+pub fn Face.new(move uvs: Vec<[f64; 2]>, color: [f32; 4]) -> Face {
+    Face { uvs: uvs, color: color }
+}
+
+pub struct Params {
+    pub filepath: str
+    pub export_all: bool
+    pub export_tiles: Tiles
+    pub modified: bool
+    pub mode: Mode
+    pub width: u32
+    pub height: u32
+    pub opacity: f64
+}
+
+priv fn num_i64(v: std.json.Value, fallback: i64) -> i64 {
+    let probe = ba_commands.jv.obj()
+    let vc = v.clone()
+    ba_commands.jv.set(mut probe, "x", move vc)
+    ba_commands.jv.i64_or(probe, "x", fallback)
+}
+
+priv fn clamp_dim(n: i64) -> u32 {
+    let lo: i64 = 8i64
+    let hi: i64 = 4294967295i64
+    let v: i64 = if n < lo {
+        lo
+    } else if n > hi {
+        hi
+    } else {
+        n
+    }
+    v.to_u32()
+}
+
+pub fn Params.parse(params: std.json.Value) -> Result<Params, ba_protocol.CommandError> {
+    let filepath = ba_commands.jv.text_req(params, "filepath", "provide an output filepath")?
+    if filepath.len() == 0 {
+        return .Err(ba_commands.jv.err_val("uv.export_layout requires 'filepath'"))
+    }
+    let export_all = ba_commands.jv.bool_or(params, "export_all", false)
+    let tiles_s = ba_commands.jv.str_or(params, "export_tiles", "NONE")
+    let export_tiles: Tiles = match tiles_s {
+        "NONE" => .None,
+        "UDIM" => .Udim,
+        "UV" => .Uv,
+        other => return .Err(ba_commands.jv.err_val("invalid export_tiles '${other}'")),
+    }
+    let modified = ba_commands.jv.bool_or(params, "modified", false)
+    let mode_s = ba_commands.jv.str_or(params, "mode", "PNG")
+    let mode: Mode = match mode_s {
+        "PNG" => .Png,
+        "SVG" => .Svg,
+        "EPS" => .Eps,
+        other => return .Err(ba_commands.jv.err_val("invalid mode '${other}'")),
+    }
+    let width: u32 = 1024u32
+    let height: u32 = 1024u32
+    let size_opt = ba_commands.jv.get(params, "size")
+    if size_opt is .Some(size_v) {
+        let arr = ba_commands.jv.items(size_v)
+        if arr.len() >= 2 {
+            width = clamp_dim(num_i64(arr[0], 1024i64))
+            height = clamp_dim(num_i64(arr[1], 1024i64))
+        }
+    }
+    let op_raw = ba_commands.jv.f64_or(params, "opacity", 0.25f64)
+    let opacity: f64 = if op_raw < 0.0 {
+        0.0
+    } else if op_raw > 1.0 {
+        1.0
+    } else {
+        op_raw
+    }
+    .Ok(Params {
+        filepath: filepath,
+        export_all: export_all,
+        export_tiles: export_tiles,
+        modified: modified,
+        mode: mode,
+        width: width,
+        height: height,
+        opacity: opacity,
+    })
+}
+
+pub fn Params.from_params(params: std.json.Value) -> Result<Params, ba_protocol.CommandError> {
+    Params.parse(params)
+}
+
+priv fn write_atomically(path: str, data: [u8], tag: str) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    ba_commands.path.ensure_parent(path)?
+    let r: Result<(), std.sys.IoError> = ba_commands.path.write_atomic(path, data, tag)
+    match r {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(ba_commands.jv.err_io("write", path, e)),
+    }
+}
+
+priv fn default_color() -> [f32; 4] {
+    [0.8f32, 0.8f32, 0.8f32, 1.0f32]
+}
+
+priv fn find_mesh_idx(e: ba_commands.dom.NativeEngine, id: u64) -> Option<u64> {
+    for i in 0..e.doc.meshes.len() {
+        if e.doc.meshes[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_material_color(e: ba_commands.dom.NativeEngine, name: str) -> Option<[f32; 4]> {
+    for i in 0..e.doc.materials.len() {
+        if e.doc.materials[i].name == name {
+            return .Some(e.doc.materials[i].diffuse_color)
+        }
+    }
+    .None
+}
+
+priv fn object_exists_by_name(e: ba_commands.dom.NativeEngine, name: str) -> bool {
+    for i in 0..e.doc.objects.len() {
+        if e.doc.objects[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn name_in_selected(e: ba_commands.dom.NativeEngine, name: str) -> bool {
+    for i in 0..e.doc.selected.len() {
+        if e.doc.selected[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn active_name(e: ba_commands.dom.NativeEngine) -> str {
+    if e.doc.active_object is .Some(n) {
+        return n.clone()
+    }
+    ""
+}
+
+priv fn uv_at(mesh: ba_commands.dom.MeshData, use_geom: bool, i: u64) -> [f32; 2] {
+    if use_geom {
+        mesh.geom.uvs[i]
+    } else {
+        mesh.uv_layers[0].uvs[i]
+    }
+}
+
+pub fn collect_faces(e: ba_commands.dom.NativeEngine, params: Params) -> Result<Vec<(str, Vec<Face>)>, ba_protocol.CommandError> {
+    let groups: Vec<(str, Vec<Face>)> = Vec.new<(str, Vec<Face>)>()
+    let active: str = active_name(e)
+    let selected_any: bool = false
+    if !params.export_all {
+        for si in 0..e.doc.selected.len() {
+            if object_exists_by_name(e, e.doc.selected[si]) {
+                selected_any = true
+            }
+        }
+        if active.len() > 0 && object_exists_by_name(e, active) {
+            selected_any = true
+        }
+    }
+    let all_fallback: bool = !params.export_all && !selected_any
+
+    for oi in 0..e.doc.objects.len() {
+        if !params.export_all && !all_fallback {
+            let sel = name_in_selected(e, e.doc.objects[oi].name)
+            let act = active.len() > 0 && e.doc.objects[oi].name == active
+            if !sel && !act {
+                continue
+            }
+        }
+        if e.doc.objects[oi].data_kind != ba_commands.dom.Kind.Mesh {
+            continue
+        }
+        let mesh_idx: u64 = match find_mesh_idx(e, e.doc.objects[oi].data_id) {
+            .Some(i) => i,
+            .None => continue,
+        }
+        let slot_colors: Vec<[f32; 4]> = Vec.new<[f32; 4]>()
+        for si in 0..e.doc.objects[oi].material_slots.len() {
+            let col: [f32; 4] = match find_material_color(e, e.doc.objects[oi].material_slots[si]) {
+                .Some(c) => c,
+                .None => default_color(),
+            }
+            slot_colors.push(col)
+        }
+        if slot_colors.len() == 0 {
+            for si in 0..e.doc.meshes[mesh_idx].materials.len() {
+                let col: [f32; 4] = match find_material_color(e, e.doc.meshes[mesh_idx].materials[si]) {
+                    .Some(c) => c,
+                    .None => default_color(),
+                }
+                slot_colors.push(col)
+            }
+        }
+        let use_geom_uv: bool = e.doc.meshes[mesh_idx].geom.uvs.len() > 0
+        let uv_len: u64 = if use_geom_uv {
+            e.doc.meshes[mesh_idx].geom.uvs.len()
+        } else if e.doc.meshes[mesh_idx].uv_layers.len() > 0 {
+            e.doc.meshes[mesh_idx].uv_layers[0].uvs.len()
+        } else {
+            0u64
+        }
+        let corner_len: u64 = e.doc.meshes[mesh_idx].geom.corner_verts.len()
+        if uv_len == 0 || uv_len != corner_len {
+            continue
+        }
+        let face_count: u64 = if e.doc.meshes[mesh_idx].geom.face_offsets.len() > 0 {
+            e.doc.meshes[mesh_idx].geom.face_offsets.len() - 1
+        } else {
+            0u64
+        }
+        let obj_faces: Vec<Face> = Vec.new<Face>()
+        for fi in 0..face_count {
+            let start_i: i32 = e.doc.meshes[mesh_idx].geom.face_offsets[fi]
+            let end_i: i32 = e.doc.meshes[mesh_idx].geom.face_offsets[fi + 1]
+            if start_i < 0 || end_i < 0 {
+                continue
+            }
+            let start: u64 = start_i.to_u64()
+            let end: u64 = end_i.to_u64()
+            if end < start + 3 || end > uv_len {
+                continue
+            }
+            let uvs: Vec<[f64; 2]> = Vec.with_capacity<[f64; 2]>(end - start)
+            let bad: bool = false
+            for ci in start..end {
+                let uv_f = uv_at(e.doc.meshes[mesh_idx], use_geom_uv, ci)
+                let u: f64 = uv_f[0].to_f64()
+                let v: f64 = uv_f[1].to_f64()
+                if !std.f64.is_finite(u) || !std.f64.is_finite(v) {
+                    bad = true
+                    break
+                }
+                uvs.push([u, v])
+            }
+            if bad {
+                return .Err(ba_commands.jv.err_val("non-finite UV coordinate"))
+            }
+            let mat_i: i32 = if fi < e.doc.meshes[mesh_idx].geom.material_indices.len() {
+                e.doc.meshes[mesh_idx].geom.material_indices[fi]
+            } else {
+                0i32
+            }
+            let mat: u64 = if mat_i < 0 { 0u64 } else { mat_i.to_u64() }
+            let color: [f32; 4] = if mat < slot_colors.len() {
+                slot_colors[mat]
+            } else {
+                default_color()
+            }
+            let face = Face.new(move uvs, color)
+            obj_faces.push(move face)
+        }
+        if obj_faces.len() > 0 {
+            let obj_name = e.doc.objects[oi].name.clone()
+            let grp = (obj_name, obj_faces)
+            groups.push(move grp)
+        }
+    }
+    .Ok(groups)
+}
+
+pub struct TileBucket {
+    pub tile: [i32; 2]
+    pub indices: Vec<u64>
+}
+
+priv fn bucket_push(mut buckets: Vec<TileBucket>, tile: [i32; 2], fi: u64) {
+    for i in 0..buckets.len() {
+        if buckets[i].tile[0] == tile[0] && buckets[i].tile[1] == tile[1] {
+            buckets[i].indices.push(fi)
+            return
+        }
+    }
+    let v: Vec<u64> = Vec.new<u64>()
+    v.push(fi)
+    let tb = TileBucket { tile: tile, indices: v }
+    buckets.push(move tb)
+}
+
+priv fn tile_less(a: [i32; 2], b: [i32; 2]) -> bool {
+    if a[0] != b[0] {
+        a[0] < b[0]
+    } else {
+        a[1] < b[1]
+    }
+}
+
+priv fn sort_buckets(buckets: Vec<TileBucket>) -> Vec<TileBucket> {
+    let n: u64 = buckets.len()
+    let ordered: Vec<TileBucket> = Vec.with_capacity<TileBucket>(n)
+    if n == 0 {
+        return ordered
+    }
+    let used: Vec<bool> = Vec.filled<bool>(n, false)
+    while ordered.len() < n {
+        let best: u64 = n
+        for i in 0..n {
+            if used[i] {
+                continue
+            }
+            if best == n {
+                best = i
+            } else if tile_less(buckets[i].tile, buckets[best].tile) {
+                best = i
+            }
+        }
+        if best == n {
+            break
+        }
+        used[best] = true
+        let b = buckets[best].clone()
+        ordered.push(move b)
+    }
+    ordered
+}
+
+priv fn floor_i32(x: f64) -> i32 {
+    if !std.f64.is_finite(x) {
+        return 0i32
+    }
+    let f = std.f64.floor(x)
+    if f <= -2147483648.0 {
+        -2147483648i32
+    } else if f >= 2147483647.0 {
+        2147483647i32
+    } else {
+        f.to_i32()
+    }
+}
+
+priv fn tile_path(base: str, mode: Mode, tiles: Tiles, tile: [i32; 2]) -> str {
+    let ext = Mode.extension(mode)
+    if tiles == .None {
+        let has_ext = match ba_commands.path.extension(base) {
+            .Some(e) => ba_commands.jv.eq_ci(e, ext),
+            .None => false,
+        }
+        if has_ext {
+            return base.clone()
+        }
+    }
+    let stem: str = match ba_commands.path.file_stem(base) {
+        .Some(s) => s,
+        .None => "uv",
+    }
+    let dir: str = match ba_commands.path.parent(base) {
+        .Some(p) => p,
+        .None => "",
+    }
+    let fname: str = match tiles {
+        .None => "${stem}.${ext}",
+        .Udim => {
+            let udim: i64 = 1001i64 + tile[0].to_i64() + tile[1].to_i64() * 10i64
+            "${stem}.${udim}.${ext}"
+        },
+        .Uv => {
+            let uu: i64 = tile[0].to_i64() + 1i64
+            let vv: i64 = tile[1].to_i64() + 1i64
+            "${stem}_u${uu}_v${vv}.${ext}"
+        },
+    }
+    if dir.len() == 0 {
+        fname
+    } else {
+        ba_commands.path.join(dir, fname)
+    }
+}
+
+priv fn render_png_tile(faces: [Face], tile: [i32; 2], width: u32, height: u32, opacity: f64) -> Result<Vec<u8>, ba_protocol.CommandError> {
+    let pairs: Vec<(Vec<[f64; 2]>, [f32; 4])> = Vec.with_capacity<(Vec<[f64; 2]>, [f32; 4])>(faces.len())
+    let dx: f64 = tile[0].to_f64()
+    let dy: f64 = tile[1].to_f64()
+    for i in 0..faces.len() {
+        let src = faces[i].uvs.view_of()
+        let uvs: Vec<[f64; 2]> = Vec.with_capacity<[f64; 2]>(src.len())
+        for k in 0..src.len() {
+            uvs.push([src[k][0] - dx, src[k][1] - dy])
+        }
+        let pair = (uvs, faces[i].color)
+        pairs.push(move pair)
+    }
+    let pairs_slice = pairs.view_of()
+    let r: Result<Vec<u8>, str> = ba_commands.assets.uv_layout.png.render_png(pairs_slice, width, height, opacity)
+    match r {
+        .Ok(b) => .Ok(b),
+        .Err(msg) => .Err(ba_commands.jv.err_val(msg)),
+    }
+}
+
+priv fn render_eps_tile(tile: [i32; 2], faces: [Face], tiled: bool, width: u32, height: u32, opacity: f64) -> Vec<u8> {
+    let uvf: Vec<ba_commands.assets.uv_layout.eps.UvFace> = Vec.with_capacity<ba_commands.assets.uv_layout.eps.UvFace>(faces.len())
+    for i in 0..faces.len() {
+        let u = ba_commands.assets.uv_layout.eps.UvFace.new(faces[i].uvs, faces[i].color)
+        uvf.push(move u)
+    }
+    let slice = uvf.view_of()
+    if tiled {
+        ba_commands.assets.uv_layout.eps.write_tiled(tile, slice, width, height, opacity)
+    } else {
+        ba_commands.assets.uv_layout.eps.write(slice, width, height, opacity)
+    }
+}
+
+pub fn export_layout_bytes(e: ba_commands.dom.NativeEngine, params: Params) -> Result<Vec<(str, Vec<u8>)>, ba_protocol.CommandError> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let groups = collect_faces(e, params)?
+    let faces: Vec<Face> = Vec.new<Face>()
+    for gi in 0..groups.len() {
+        for fi in 0..groups[gi].1.len() {
+            let uvs_copy = groups[gi].1[fi].uvs.clone()
+            let face = Face.new(move uvs_copy, groups[gi].1[fi].color)
+            faces.push(move face)
+        }
+    }
+    let buckets: Vec<TileBucket> = Vec.new<TileBucket>()
+    if params.export_tiles == .None {
+        let idxs: Vec<u64> = Vec.with_capacity<u64>(faces.len())
+        for i in 0..faces.len() {
+            idxs.push(i)
+        }
+        let tb = TileBucket { tile: [0i32, 0i32], indices: idxs }
+        buckets.push(move tb)
+    } else {
+        for fi in 0..faces.len() {
+            let seen: Vec<[i32; 2]> = Vec.new<[i32; 2]>()
+            let f_uvs = faces[fi].uvs.view_of()
+            for ui in 0..f_uvs.len() {
+                let tx = floor_i32(f_uvs[ui][0])
+                let ty = floor_i32(f_uvs[ui][1])
+                if params.export_tiles == .Udim {
+                    if tx < 0 || tx >= 10 {
+                        continue
+                    }
+                }
+                if tx >= 0 && ty >= 0 {
+                    let key: [i32; 2] = [tx, ty]
+                    let already: bool = false
+                    for si in 0..seen.len() {
+                        if seen[si][0] == tx && seen[si][1] == ty {
+                            already = true
+                            break
+                        }
+                    }
+                    if !already {
+                        seen.push(key)
+                        bucket_push(mut buckets, key, fi)
+                    }
+                }
+            }
+        }
+        if buckets.len() == 0 {
+            let tb = TileBucket { tile: [0i32, 0i32], indices: Vec.new<u64>() }
+            buckets.push(move tb)
+        }
+    }
+    let ordered: Vec<TileBucket> = sort_buckets(buckets)
+    let out: Vec<(str, Vec<u8>)> = Vec.with_capacity<(str, Vec<u8>)>(ordered.len())
+    let tiled: bool = params.export_tiles != .None
+    for bi in 0..ordered.len() {
+        let tile: [i32; 2] = ordered[bi].tile
+        let indices = ordered[bi].indices.view_of()
+        let tile_faces: Vec<Face> = Vec.with_capacity<Face>(indices.len())
+        for k in 0..indices.len() {
+            let fi = indices[k]
+            let uvs_copy = faces[fi].uvs.clone()
+            let face = Face.new(move uvs_copy, faces[fi].color)
+            tile_faces.push(move face)
+        }
+        let out_path = tile_path(params.filepath, params.mode, params.export_tiles, tile)
+        let tf_slice = tile_faces.view_of()
+        let bytes: Vec<u8> = match params.mode {
+            .Png => render_png_tile(tf_slice, tile, params.width, params.height, params.opacity)?,
+            .Svg => {
+                let pairs: Vec<(Vec<[f64; 2]>, [f32; 4])> = Vec.with_capacity<(Vec<[f64; 2]>, [f32; 4])>(tf_slice.len())
+                for i in 0..tf_slice.len() {
+                    let pair = (tf_slice[i].uvs.clone(), tf_slice[i].color)
+                    pairs.push(move pair)
+                }
+                ba_commands.assets.uv_layout.svg.write(out_path, tile, pairs.view_of(), params.width, params.height, params.opacity, e.file_path_val)?
+                Vec.new<u8>()
+            },
+            .Eps => render_eps_tile(tile, tf_slice, tiled, params.width, params.height, params.opacity),
+        }
+        let entry = (out_path, bytes)
+        out.push(move entry)
+    }
+    .Ok(out)
+}
+
+pub fn export_layout(e: ba_commands.dom.NativeEngine, params: Params) -> Result<Vec<str>, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let files = export_layout_bytes(e, params)?
+    let written: Vec<str> = Vec.with_capacity<str>(files.len())
+    for i in 0..files.len() {
+        let p = files[i].0.clone()
+        if files[i].1.len() > 0 {
+            let dv = files[i].1.view_of()
+            write_atomically(p, dv, "uv_layout")?
+        }
+        written.push(move p)
+    }
+    .Ok(written)
+}

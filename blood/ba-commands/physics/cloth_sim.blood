@@ -1,0 +1,1492 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.physics.cloth.sim
+
+@derive(Copy, Eq)
+pub enum Family {
+    Cloth,
+    SoftBody,
+}
+
+pub const CLOTH: Family = Family.Cloth
+pub const SOFT_BODY: Family = Family.SoftBody
+
+pub fn Family.kind(f: Family) -> str {
+    match f {
+        .Cloth => "CLOTH",
+        .SoftBody => "SOFT_BODY",
+    }
+}
+
+pub fn Family.label(f: Family) -> str {
+    match f {
+        .Cloth => "Cloth",
+        .SoftBody => "Soft body",
+    }
+}
+
+pub fn Family.noun(f: Family) -> str {
+    match f {
+        .Cloth => "cloth",
+        .SoftBody => "soft body",
+    }
+}
+
+pub fn Family.ty(f: Family) -> str {
+    match f {
+        .Cloth => "cloth",
+        .SoftBody => "softbody",
+    }
+}
+
+pub fn Family.diagnostics(f: Family) -> str {
+    match f {
+        .Cloth => "gpu_cloth",
+        .SoftBody => "gpu_softbody",
+    }
+}
+
+pub fn Family.cache_name(f: Family) -> str {
+    match f {
+        .Cloth => "cloth",
+        .SoftBody => "softbody",
+    }
+}
+
+pub fn failed(message: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_state(message)
+}
+
+priv fn dom_res<T: Clone>(what: str, r: Result<T, ba_commands.dom.ShimError>) -> Result<T, ba_protocol.CommandError> {
+    match r {
+        .Ok(v) => .Ok(v.clone()),
+        .Err(e) => .Err(ba_commands.physics.scene.shim(what, e)),
+    }
+}
+
+priv fn opt_none<T>(o: Option<T>) -> bool {
+    match o {
+        .None => true,
+        .Some(_) => false,
+    }
+}
+
+priv fn str_in(xs: [str], needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_blank(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sat_add_positive(a: i64, b: i64) -> i64 {
+    if b <= 0i64 {
+        return a + b
+    }
+    if a > std.i64.MAX - b {
+        return std.i64.MAX
+    }
+    a + b
+}
+
+priv fn elapsed_ms_since(start_ns: u64) -> f64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    ba_commands.jv.ns_to_ms(std.u64.saturating_sub(now, start_ns))
+}
+
+priv fn dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0].to_f64() - b[0].to_f64()
+    let dy = a[1].to_f64() - b[1].to_f64()
+    let dz = a[2].to_f64() - b[2].to_f64()
+    let d2 = dx * dx + dy * dy + dz * dz
+    std.f64.sqrt(d2).to_f32()
+}
+
+priv fn mat4_finite(m: [[f64; 4]; 4]) -> bool {
+    for i in 0..4 {
+        let row = m[i]
+        for j in 0..4 {
+            if !std.f64.is_finite(row[j]) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn modifier(engine: ba_commands.dom.NativeEngine, object: str, modifier_name: str) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let handle = ba_commands.physics.scene.object(engine, object)?
+    let what = "finding modifier '${modifier_name}' of '${object}'"
+    dom_res(what, engine.find_modifier(handle, modifier_name))
+}
+
+pub fn read_vertex_group(engine: ba_commands.dom.NativeEngine, object: ba_commands.dom.Handle, index: i64) -> Result<str, ba_protocol.CommandError> {
+    if index < 1i64 {
+        return .Ok("")
+    }
+    let names = dom_res("reading vertex group names", engine.mesh_vertex_group_names(object))?
+    let slot = (index - 1i64).to_u64()
+    match names.get_cloned(slot) {
+        .Some(name) => .Ok(name),
+        .None => .Ok(""),
+    }
+}
+
+pub fn vertex_group(engine: ba_commands.dom.NativeEngine, object: ba_commands.dom.Handle, index: i64) -> Result<str, ba_protocol.CommandError> {
+    read_vertex_group(engine, object, index)
+}
+
+pub fn cage_vertices(engine: ba_commands.dom.NativeEngine, object: ba_commands.dom.Handle) -> Result<u64, ba_protocol.CommandError> {
+    let data_opt = dom_res("reading an object", engine.ptr(object, "data"))?
+    match data_opt {
+        .Some(data_h) => {
+            let geom = dom_res("reading mesh", engine.mesh_geometry(data_h))?
+            .Ok(geom.positions.len())
+        },
+        .None => .Ok(0u64),
+    }
+}
+
+pub fn prop_i64(engine: ba_commands.dom.NativeEngine, h: ba_commands.dom.Handle, key: str) -> Result<i64, ba_protocol.CommandError> {
+    let value = dom_res("reading a modifier", engine.get_json(h, key))?
+    let wrapper = ba_commands.jv.obj()
+    ba_commands.jv.set(mut wrapper, "v", move value)
+    match ba_commands.jv.i64_at(wrapper, "v") {
+        .Some(n) => .Ok(n),
+        .None => .Ok(0i64),
+    }
+}
+
+pub fn prop_str(engine: ba_commands.dom.NativeEngine, h: ba_commands.dom.Handle, key: str) -> Result<str, ba_protocol.CommandError> {
+    let value = dom_res("reading a modifier", engine.get_json(h, key))?
+    let wrapper = ba_commands.jv.obj()
+    ba_commands.jv.set(mut wrapper, "v", move value)
+    match ba_commands.jv.str_at(wrapper, "v") {
+        .Some(s) => .Ok(s),
+        .None => .Ok(""),
+    }
+}
+
+pub fn prop_bool(engine: ba_commands.dom.NativeEngine, h: ba_commands.dom.Handle, key: str) -> Result<bool, ba_protocol.CommandError> {
+    let value = dom_res("reading a modifier", engine.get_json(h, key))?
+    let wrapper = ba_commands.jv.obj()
+    ba_commands.jv.set(mut wrapper, "v", move value)
+    match ba_commands.jv.bool_at(wrapper, "v") {
+        .Some(b) => .Ok(b),
+        .None => .Ok(false),
+    }
+}
+
+pub struct Slot {
+    pub name: str,
+    pub show_viewport: bool,
+    pub show_render: bool,
+}
+
+pub fn Slot.new(name: str, show_viewport: bool, show_render: bool) -> Slot {
+    Slot { name: name.clone(), show_viewport: show_viewport, show_render: show_render }
+}
+
+pub struct Subject {
+    pub name: str,
+    pub stack: Vec<Slot>,
+    pub index: u64,
+}
+
+pub fn Subject.new(name: str, stack: Vec<Slot>, index: u64) -> Subject {
+    Subject { name: name.clone(), stack: stack.clone(), index: index }
+}
+
+pub fn Subject.modifier(s: Subject) -> str {
+    s.stack[s.index].name.clone()
+}
+
+pub fn Subject.upstream(s: Subject) -> Vec<Slot> {
+    let out = Vec.new<Slot>()
+    for i in 0..s.index {
+        out.push(s.stack[i].clone())
+    }
+    out
+}
+
+pub struct Kept {
+    pub name: str,
+    pub at: u64,
+}
+
+pub fn Kept.new(name: str, at: u64) -> Kept {
+    Kept { name: name.clone(), at: at }
+}
+
+pub struct Selection {
+    pub subjects: Vec<Subject>,
+    pub colliders: Vec<str>,
+    pub skipped: Vec<str>,
+    pub kept: Vec<Kept>,
+}
+
+pub fn Selection.new() -> Selection {
+    Selection {
+        subjects: Vec.new<Subject>(),
+        colliders: Vec.new<str>(),
+        skipped: Vec.new<str>(),
+        kept: Vec.new<Kept>(),
+    }
+}
+
+pub fn Selection.empty() -> Selection {
+    Selection.new()
+}
+
+pub struct Replay {
+    pub mesh: ba_commands.physics.cloth.sim.Mesh,
+    pub at: u64,
+}
+
+pub fn Selection.replay_before(
+    sel: Selection,
+    engine: ba_commands.dom.NativeEngine,
+    position: u64,
+    mut positions: Vec<[f32; 3]>,
+    mut faces: Vec<[u32; 3]>,
+    mut replays: Vec<Replay>,
+) -> Result<(), ba_protocol.CommandError> {
+    for i in 0..sel.kept.len() {
+        if sel.kept[i].at == position {
+            let name = sel.kept[i].name.clone()
+            let at = sel.kept[i].at
+            let mesh = ba_commands.physics.cloth.sim.Mesh.read(engine, name)?
+            let first = positions.len()
+            let world = ba_commands.physics.cloth.sim.Mesh.sample(mesh, engine, mut positions)?
+            let det = ba_commands.math.Mat4.det(ba_commands.physics.xform.mat4_to_math(world))
+            let mirrored = det < 0.0
+            ba_commands.physics.cloth.sim.Mesh.append(mesh, mut faces, first, mirrored)
+            replays.push(Replay { mesh: mesh, at: at })
+        }
+    }
+    .Ok(())
+}
+
+priv fn rank_of(ranks: Vec<(str, u64)>, name: str) -> u64 {
+    for i in 0..ranks.len() {
+        if ranks[i].0 == name {
+            return ranks[i].1
+        }
+    }
+    0u64
+}
+
+priv fn sort_subjects_by_rank(xs: Vec<Subject>, ranks: Vec<(str, u64)>) -> Vec<Subject> {
+    let out = Vec.new<Subject>()
+    let used = Vec.filled<bool>(xs.len(), false)
+    let done = 0u64
+    while done < xs.len() {
+        let has_best = false
+        let best_rank = 0u64
+        let best_idx = 0u64
+        for i in 0..xs.len() {
+            if !used[i] {
+                let r = rank_of(ranks, xs[i].name)
+                if !has_best || r < best_rank {
+                    best_rank = r
+                    best_idx = i
+                    has_best = true
+                }
+            }
+        }
+        if has_best {
+            used[best_idx] = true
+            out.push(xs[best_idx].clone())
+        }
+        done = done + 1u64
+    }
+    out
+}
+
+priv fn sort_names_by_rank(xs: Vec<str>, ranks: Vec<(str, u64)>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let used = Vec.filled<bool>(xs.len(), false)
+    let done = 0u64
+    while done < xs.len() {
+        let has_best = false
+        let best_rank = 0u64
+        let best_idx = 0u64
+        for i in 0..xs.len() {
+            if !used[i] {
+                let r = rank_of(ranks, xs[i])
+                if !has_best || r < best_rank {
+                    best_rank = r
+                    best_idx = i
+                    has_best = true
+                }
+            }
+        }
+        if has_best {
+            used[best_idx] = true
+            out.push(xs[best_idx].clone())
+        }
+        done = done + 1u64
+    }
+    out
+}
+
+priv fn sort_kept_by_rank(xs: Vec<Kept>, ranks: Vec<(str, u64)>) -> Vec<Kept> {
+    let out = Vec.new<Kept>()
+    let used = Vec.filled<bool>(xs.len(), false)
+    let done = 0u64
+    while done < xs.len() {
+        let has_best = false
+        let best_rank = 0u64
+        let best_idx = 0u64
+        for i in 0..xs.len() {
+            if !used[i] {
+                let r = rank_of(ranks, xs[i].name)
+                if !has_best || r < best_rank {
+                    best_rank = r
+                    best_idx = i
+                    has_best = true
+                }
+            }
+        }
+        if has_best {
+            used[best_idx] = true
+            out.push(xs[best_idx].clone())
+        }
+        done = done + 1u64
+    }
+    out
+}
+
+pub fn select_subjects(
+    engine: ba_commands.dom.NativeEngine,
+    names: [str],
+    family: Family,
+    keep_baked: bool,
+    frames: u64,
+) -> Result<Selection, ba_protocol.CommandError> {
+    let selection = Selection.new()
+    let found = Vec.new<str>()
+    let ranks = Vec.new<(str, u64)>()
+    let total: u64 = 0u64
+    let f_kind = Family.kind(family)
+    let f_label = Family.label(family)
+    let objects = ba_commands.physics.scene.scene_objects(engine)?
+    for position in 0..objects.len() {
+        let name = objects[position].0.clone()
+        let handle = objects[position].1
+        if ba_commands.physics.scene.object_type(engine, handle)? != "MESH" {
+            continue
+        }
+        let stack = ba_commands.physics.scene.modifiers(engine, handle)?
+        let adt = dom_res("reading an object", engine.ptr(handle, "adt"))?
+        let animated = !opt_none(adt)
+        let simulated: Option<u64> = .None
+        let body = false
+        for index in 0..stack.len() {
+            let m_kind = stack[index].kind
+            if m_kind == f_kind {
+                let selected = names.len() == 0u64 || str_in(names, name)
+                if selected {
+                    match simulated {
+                        .Some(_) => {
+                            let msg = "$name: multiple ${f_kind} modifiers are unsupported"
+                            return .Err(failed(msg))
+                        },
+                        .None => {
+                            simulated = .Some(index)
+                        },
+                    }
+                }
+            } else if m_kind == "COLLISION" && (stack[index].show_viewport || animated) {
+                body = true
+            }
+        }
+        let rank = position
+        for i in 0..names.len() {
+            if names[i] == name {
+                rank = i
+                break
+            }
+        }
+        ranks.push((name.clone(), rank))
+        let index_opt = simulated
+        match index_opt {
+            .None => {
+                if body {
+                    selection.colliders.push(name.clone())
+                }
+                continue
+            },
+            .Some(index) => {
+                let override_ptr = dom_res("reading an object", engine.ptr(handle, "id.override_library"))?
+                let lib_ptr = dom_res("reading an object", engine.ptr(handle, "id.lib"))?
+                let mod_flag = prop_i64(engine, stack[index].handle, "modifier.flag")?
+                let inherited = !opt_none(override_ptr) && (mod_flag & 1i64) == 0i64
+                if !opt_none(lib_ptr) || inherited {
+                    let msg = "$name: add a shot ${f_kind} modifier on an editable object override"
+                    return .Err(failed(msg))
+                }
+                found.push(name.clone())
+                let baked = false
+                if keep_baked {
+                    let cache_opt = ba_commands.physics.cloth.cache.find(engine, cache_family(family), handle, stack[index].handle)?
+                    baked = match cache_opt {
+                        .Some(cache) => ba_commands.physics.cloth.cache.is_baked(cache),
+                        .None => false,
+                    }
+                }
+                if keep_baked && baked {
+                    if body {
+                        selection.colliders.push(name.clone())
+                    } else {
+                        selection.kept.push(Kept { name: name.clone(), at: 0u64 })
+                    }
+                    selection.skipped.push(name.clone())
+                    continue
+                }
+                let cverts = cage_vertices(engine, handle)?
+                match ba_commands.jv.add_u64(total, cverts) {
+                    .Some(v) => {
+                        total = v
+                    },
+                    .None => {
+                        let msg = "${f_label} playback vertex samples overflow"
+                        return .Err(failed(msg))
+                    },
+                }
+                match ba_commands.jv.mul_u64(total, frames) {
+                    .Some(_) => {
+                    },
+                    .None => {
+                        let msg = "${f_label} playback vertex samples overflow"
+                        return .Err(failed(msg))
+                    },
+                }
+                let slots = Vec.new<Slot>()
+                for si in 0..stack.len() {
+                    slots.push(Slot {
+                        name: stack[si].name.clone(),
+                        show_viewport: stack[si].show_viewport,
+                        show_render: stack[si].show_render,
+                    })
+                }
+                selection.subjects.push(Subject {
+                    name: name.clone(),
+                    stack: slots,
+                    index: index,
+                })
+            },
+        }
+    }
+    let bad_count = found.len() == 0u64 || (names.len() != 0u64 && names.len() != found.len())
+    let bad_name = false
+    for i in 0..names.len() {
+        if !str_in(found.view_of(), names[i]) {
+            bad_name = true
+        }
+    }
+    if bad_count || bad_name {
+        let msg = "Select distinct mesh objects with ${f_kind} modifiers"
+        return .Err(failed(msg))
+    }
+    selection.subjects = sort_subjects_by_rank(selection.subjects, ranks)
+    selection.skipped = sort_names_by_rank(selection.skipped, ranks)
+    selection.kept = sort_kept_by_rank(selection.kept, ranks)
+    for i in 0..selection.kept.len() {
+        let kept_rank = rank_of(ranks, selection.kept[i].name)
+        let count = 0u64
+        for j in 0..selection.subjects.len() {
+            if rank_of(ranks, selection.subjects[j].name) < kept_rank {
+                count = count + 1u64
+            }
+        }
+        selection.kept[i].at = count
+    }
+    let layers = selection.subjects.len()
+    let kept2 = Vec.new<Kept>()
+    for i in 0..selection.kept.len() {
+        if selection.kept[i].at < layers {
+            kept2.push(selection.kept[i].clone())
+        }
+    }
+    selection.kept = kept2
+    .Ok(selection)
+}
+
+pub fn select(
+    engine: ba_commands.dom.NativeEngine,
+    names: [str],
+    family: Family,
+    keep_baked: bool,
+    frames: u64,
+) -> Result<Selection, ba_protocol.CommandError> {
+    select_subjects(engine, names, family, keep_baked, frames)
+}
+
+pub fn set_modifier_visibility(
+    mut engine: ba_commands.dom.NativeEngine,
+    object: str,
+    name: str,
+    show_viewport: bool,
+    show_render: bool,
+) -> Result<(), ba_protocol.CommandError> {
+    let paths = ["show_viewport", "show_render"]
+    let values = [show_viewport, show_render]
+    for i in 0..2 {
+        let path = paths[i]
+        let on = values[i]
+        let handle = modifier(engine, object, name)?
+        let cur = prop_bool(engine, handle, path)?
+        if cur != on {
+            let what = "setting ${path} of '${name}' on '${object}'"
+            dom_res(what, engine.set_bool(handle, path, on))?
+        }
+    }
+    .Ok(())
+}
+
+pub fn set_visibility(
+    mut engine: ba_commands.dom.NativeEngine,
+    object: str,
+    name: str,
+    show_viewport: bool,
+    show_render: bool,
+) -> Result<(), ba_protocol.CommandError> {
+    set_modifier_visibility(mut engine, object, name, show_viewport, show_render)
+}
+
+pub fn input_supported(
+    engine: ba_commands.dom.NativeEngine,
+    m: ba_commands.physics.scene.ModifierRef,
+    index: u64,
+) -> Result<bool, ba_protocol.CommandError> {
+    match m.kind {
+        "COLLISION" => .Ok(true),
+        "DISPLACE" => {
+            let texmapping = prop_i64(engine, m.handle, "texmapping")?
+            let space = prop_i64(engine, m.handle, "space")?
+            let defgrp = prop_str(engine, m.handle, "defgrp_name")?
+            let texture = dom_res("reading a modifier", engine.ptr(m.handle, "texture"))?
+            let direction = prop_i64(engine, m.handle, "direction")?
+            .Ok(texmapping == 0i64
+                && space == 0i64
+                && defgrp.len() == 0u64
+                && opt_none(texture)
+                && direction >= 0i64
+                && direction <= 3i64)
+        },
+        "ARMATURE" => {
+            let deformflag = prop_i64(engine, m.handle, "deformflag")?
+            let object_ptr = dom_res("reading a modifier", engine.ptr(m.handle, "object"))?
+            .Ok(index == 0u64 && (deformflag & 3i64) == 1i64 && !opt_none(object_ptr))
+        },
+        "SIMPLE_DEFORM" => {
+            let origin = dom_res("reading a modifier", engine.ptr(m.handle, "origin"))?
+            let vgroup = prop_str(engine, m.handle, "vgroup_name")?
+            let flag = prop_i64(engine, m.handle, "flag")?
+            let mode = prop_i64(engine, m.handle, "mode")?
+            let axis = prop_i64(engine, m.handle, "axis")?
+            .Ok(opt_none(origin)
+                && vgroup.len() == 0u64
+                && flag == 0i64
+                && mode >= 1i64
+                && mode <= 4i64
+                && axis >= 0i64
+                && axis <= 7i64)
+        },
+        "CORRECTIVE_SMOOTH" => {
+            let flag = prop_i64(engine, m.handle, "flag")?
+            let defgrp = prop_str(engine, m.handle, "defgrp_name")?
+            let smooth_type = prop_i64(engine, m.handle, "smooth_type")?
+            let repeat = prop_i64(engine, m.handle, "repeat")?
+            .Ok(flag == 2i64
+                && defgrp.len() == 0u64
+                && (smooth_type == 0i64 || smooth_type == 1i64)
+                && repeat >= 0i64
+                && repeat <= 1000i64)
+        },
+        _ => .Ok(false),
+    }
+}
+
+pub fn expose_inputs(
+    mut engine: ba_commands.dom.NativeEngine,
+    family: Family,
+    subjects: [Subject],
+) -> Result<(), ba_protocol.CommandError> {
+    let records = ba_commands.physics.registry.records(engine)
+    let f_kind = Family.kind(family)
+    for si in 0..subjects.len() {
+        let subject = subjects[si]
+        let object = ba_commands.physics.scene.object(engine, subject.name)?
+        dom_res("clearing the GPU stack", engine.set_gpu_stack(object, .None))?
+        for slot_i in subject.index..subject.stack.len() {
+            set_modifier_visibility(
+                mut engine,
+                subject.name,
+                subject.stack[slot_i].name,
+                false,
+                false,
+            )?
+        }
+        let earlier_idx: Option<u64> = .None
+        let search = 0u64
+        while search < records.len() {
+            if records[search].kind == f_kind && records[search].object == subject.name {
+                earlier_idx = .Some(search)
+                search = records.len()
+            } else {
+                search = search + 1u64
+            }
+        }
+        match earlier_idx {
+            .Some(ridx) => {
+                for di in 0..records[ridx].disabled.len() {
+                    let disabled = records[ridx].disabled[di]
+                    let matches = disabled.object == subject.name
+                        && {
+                            let any_upstream = false
+                            for us in 0..subject.index {
+                                let slot = subject.stack[us]
+                                if slot.name == disabled.modifier && !slot.show_viewport && !slot.show_render {
+                                    any_upstream = true
+                                }
+                            }
+                            any_upstream
+                        }
+                    if matches {
+                        set_modifier_visibility(
+                            mut engine,
+                            subject.name,
+                            disabled.modifier,
+                            disabled.show_viewport,
+                            disabled.show_render,
+                        )?
+                    }
+                }
+            },
+            .None => {
+            },
+        }
+    }
+    for si in 0..subjects.len() {
+        let subject = subjects[si]
+        let object = ba_commands.physics.scene.object(engine, subject.name)?
+        let stack = ba_commands.physics.scene.modifiers(engine, object)?
+        let limit = if stack.len() < subject.index {
+            stack.len()
+        } else {
+            subject.index
+        }
+        let visible_index = 0u64
+        for i in 0..limit {
+            if stack[i].show_render {
+                if !input_supported(engine, stack[i], visible_index)? {
+                    let msg = "${subject.name}: ${stack[i].kind} before ${f_kind} requires Blender"
+                    return .Err(failed(msg))
+                }
+                visible_index = visible_index + 1u64
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn seek(mut engine: ba_commands.dom.NativeEngine, frame: i32) -> Result<(), ba_protocol.CommandError> {
+    dom_res("seeking the scene", engine.frame_set(frame))
+}
+
+pub struct Mesh {
+    pub name: str,
+    pub n: u64,
+    pub triangles: Vec<[u32; 3]>,
+    pub sides: Vec<[u32; 2]>,
+}
+
+pub fn Mesh.new(name: str, n: u64, triangles: Vec<[u32; 3]>, sides: Vec<[u32; 2]>) -> Mesh {
+    Mesh { name: name.clone(), n: n, triangles: triangles.clone(), sides: sides.clone() }
+}
+
+pub fn Mesh.read(engine: ba_commands.dom.NativeEngine, name: str) -> Result<Mesh, ba_protocol.CommandError> {
+    let mesh = ba_commands.physics.scene.evaluated_mesh(engine, name)?
+    let n = mesh.positions.len()
+    .Ok(Mesh {
+        name: name.clone(),
+        n: n,
+        triangles: mesh.triangles.clone(),
+        sides: Vec.new<[u32; 2]>(),
+    })
+}
+
+pub fn Mesh.simulated(engine: ba_commands.dom.NativeEngine, name: str, family: Family) -> Result<Mesh, ba_protocol.CommandError> {
+    let mesh = Mesh.read(engine, name)?
+    let object = ba_commands.physics.scene.object(engine, name)?
+    let data_opt = dom_res("reading an object's mesh", engine.ptr(object, "data"))?
+    let data_h = match data_opt {
+        .Some(h) => h,
+        .None => {
+            let msg = "${name}: the object has no mesh data"
+            return .Err(failed(msg))
+        },
+    }
+    let cage = dom_res("reading mesh", engine.mesh_geometry(data_h))?
+    if mesh.n != cage.positions.len() {
+        let msg = "${name}: modifiers before ${Family.kind(family)} change vertex count"
+        return .Err(failed(msg))
+    }
+    let sides = Vec.new<[u32; 2]>()
+    for i in 0..cage.edges.len() {
+        let a = cage.edges[i][0]
+        let b = cage.edges[i][1]
+        if a >= 0i32 && b >= 0i32 {
+            let ua = a.to_u64()
+            let ub = b.to_u64()
+            if ua < mesh.n && ub < mesh.n {
+                sides.push([ua.to_u32(), ub.to_u32()])
+            }
+        }
+    }
+    let out = Mesh {
+        name: mesh.name.clone(),
+        n: mesh.n,
+        triangles: mesh.triangles.clone(),
+        sides: sides,
+    }
+    .Ok(out)
+}
+
+pub fn Mesh.sample_local(m: Mesh, engine: ba_commands.dom.NativeEngine) -> Result<(Vec<[f32; 3]>, [[f64; 4]; 4]), ba_protocol.CommandError> {
+    let eval = ba_commands.physics.scene.evaluated_mesh(engine, m.name)?
+    let object = ba_commands.physics.scene.object(engine, m.name)?
+    let world = ba_commands.physics.scene.world_matrix(engine, object)?
+    let inv_ok = match ba_commands.physics.xform.mat4_inv(world) {
+        .Some(_) => true,
+        .None => false,
+    }
+    let finite = mat4_finite(world)
+    let hidden = eval.visibility == 0u32 && (eval.flags & ba_commands.dom.AUTHORED_HIDDEN_VIEWPORT) == 0u32
+    if eval.positions.len() != m.n || !inv_ok || !finite || hidden {
+        return .Err(failed("Changing topology or singular transform"))
+    }
+    .Ok((eval.positions.clone(), world))
+}
+
+pub fn Mesh.sample(m: Mesh, engine: ba_commands.dom.NativeEngine, mut points: Vec<[f32; 3]>) -> Result<[[f64; 4]; 4], ba_protocol.CommandError> {
+    let sampled = Mesh.sample_local(m, engine)?
+    let local = sampled.0
+    let world = sampled.1
+    for i in 0..local.len() {
+        let p = local[i]
+        let fp = [p[0].to_f64(), p[1].to_f64(), p[2].to_f64()]
+        let wp = ba_commands.physics.xform.transform_point(world, fp)
+        points.push([wp[0].to_f32(), wp[1].to_f32(), wp[2].to_f32()])
+    }
+    .Ok(world)
+}
+
+pub fn Mesh.append(m: Mesh, mut faces: Vec<[u32; 3]>, offset: u64, mirrored: bool) {
+    let off = offset.to_u32()
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        let a = t[0] + off
+        let b0 = if mirrored {
+            t[2] + off
+        } else {
+            t[1] + off
+        }
+        let c0 = if mirrored {
+            t[1] + off
+        } else {
+            t[2] + off
+        }
+        faces.push([a, b0, c0])
+    }
+}
+
+pub trait Stepper {
+    fn fit(mut s: Self, mesh: ba_commands.physics.cloth.sim.Mesh, rest: [[f32; 3]], pins: [f32], targets: [[f32; 3]]) -> () {
+    }
+    fn enqueue(mut s: Self, targets: [[f32; 3]], body: [[f32; 3]]) -> Result<(), str> {
+        .Ok(())
+    }
+    fn drain(mut s: Self) -> Result<Vec<Vec<[f32; 3]>>, str> {
+        let out = Vec.new<Vec<[f32; 3]>>()
+        .Ok(out)
+    }
+    fn capacity(s: Self) -> u64 {
+        0u64
+    }
+}
+
+pub struct Layer {
+    pub subject: Subject,
+    pub mesh: Mesh,
+    pub contact: bool,
+    pub rest: Vec<[f32; 3]>,
+    pub pins: Vec<f32>,
+    pub max_pin_delta: f32,
+    pub stretch: f32,
+    priv previous: Vec<[f32; 3]>,
+    pub samples: Vec<Vec<[f32; 3]>>,
+    pub goals: Vec<Vec<[f32; 3]>>,
+    priv keep_goals: bool,
+    pub ms: f64,
+}
+
+pub fn Layer.new(
+    family: Family,
+    subject: Subject,
+    mesh: Mesh,
+    contact: bool,
+    rest: Vec<[f32; 3]>,
+    pins: Vec<f32>,
+) -> Layer {
+    let keep_goals = match family {
+        .Cloth => true,
+        .SoftBody => false,
+    }
+    let layer = Layer {
+        subject: subject.clone(),
+        mesh: mesh.clone(),
+        contact: contact,
+        rest: rest.clone(),
+        pins: pins.clone(),
+        max_pin_delta: 0.0f32,
+        stretch: 0.0f32,
+        previous: Vec.new<[f32; 3]>(),
+        samples: Vec.new<Vec<[f32; 3]>>(),
+        goals: Vec.new<Vec<[f32; 3]>>(),
+        keep_goals: keep_goals,
+        ms: 0.0f64,
+    }
+    layer.store(rest.clone(), rest)
+    layer
+}
+
+pub fn Layer.store(mut l: Layer, points: Vec<[f32; 3]>, targets: Vec<[f32; 3]>) {
+    for i in 0..l.pins.len() {
+        if i < points.len() && i < targets.len() && l.pins[i] >= 1.0 {
+            let d = dist3(points[i], targets[i])
+            if d > l.max_pin_delta {
+                l.max_pin_delta = d
+            }
+        }
+    }
+    for i in 0..l.mesh.sides.len() {
+        let a = l.mesh.sides[i][0].to_u64()
+        let b = l.mesh.sides[i][1].to_u64()
+        let lp = dist3(points[a], points[b])
+        let lr = dist3(l.rest[a], l.rest[b])
+        let s = lp / lr - 1.0f32
+        if s > l.stretch {
+            l.stretch = s
+        }
+    }
+    l.previous = points.clone()
+    l.samples.push(points.clone())
+    if l.keep_goals {
+        l.goals.push(targets.clone())
+    }
+}
+
+pub fn Layer.metrics(l: Layer) -> std.json.Value {
+    let row = ba_commands.jv.obj()
+    let v_object = ba_commands.jv.str_v(l.subject.name)
+    ba_commands.jv.set(mut row, "object", move v_object)
+    let v_vertices = ba_commands.jv.u64_v(l.mesh.n)
+    ba_commands.jv.set(mut row, "vertices", move v_vertices)
+    let v_tris = ba_commands.jv.u64_v(l.mesh.triangles.len())
+    ba_commands.jv.set(mut row, "triangles", move v_tris)
+    let v_damped = ba_commands.jv.i64_v(0i64)
+    ba_commands.jv.set(mut row, "damped_samples", move v_damped)
+    let v_disp = ba_commands.jv.f64_v(l.max_pin_delta.to_f64())
+    ba_commands.jv.set(mut row, "max_pin_displacement_m", move v_disp)
+    let v_ext = ba_commands.jv.f64_v(100.0f64 * l.stretch.to_f64())
+    ba_commands.jv.set(mut row, "max_extension_percent", move v_ext)
+    let v_ms = ba_commands.jv.f64_v(l.ms)
+    ba_commands.jv.set(mut row, "solver_ms", move v_ms)
+    row
+}
+
+@derive(Copy)
+pub struct Timings {
+    pub evaluate_ms: f64,
+    pub inputs_ms: f64,
+}
+
+pub fn Timings.new() -> Timings {
+    Timings { evaluate_ms: 0.0f64, inputs_ms: 0.0f64 }
+}
+
+pub struct Outcome {
+    pub layers: Vec<Layer>,
+    pub bodies: ba_commands.physics.cloth.cache.Colliders,
+    pub timings: Timings,
+    pub bytes: u64,
+    pub adapter: str,
+}
+
+pub fn Outcome.new(
+    layers: Vec<Layer>,
+    bodies: ba_commands.physics.cloth.cache.Colliders,
+    timings: Timings,
+    bytes: u64,
+    adapter: str,
+) -> Outcome {
+    Outcome {
+        layers: layers.clone(),
+        bodies: bodies.clone(),
+        timings: timings,
+        bytes: bytes,
+        adapter: adapter.clone(),
+    }
+}
+
+pub fn advance<S: Stepper>(
+    mut engine: ba_commands.dom.NativeEngine,
+    family: Family,
+    mut layers: Vec<Layer>,
+    replays: Vec<Replay>,
+    mut bodies: ba_commands.physics.cloth.cache.Colliders,
+    mut solvers: Vec<S>,
+    start: i32,
+    end: i32,
+) -> Result<Timings, ba_protocol.CommandError> needs { std.sys.Clock } {
+    let timings = Timings.new()
+    let queued = Vec.new<Vec<[f32; 3]>>()
+    let empty_body = Vec.new<[f32; 3]>()
+    let last = std.u64.saturating_sub(layers.len(), 1u64)
+    let frame = start + 1i32
+    while frame <= end {
+        if engine.cancel_flag {
+            let msg = "${Family.label(family)} bake cancelled"
+            return .Err(ba_commands.jv.err(ba_protocol.ErrorCode.JobCancelled, msg))
+        }
+        let before = std.sys.Clock.now()
+        seek(mut engine, frame)?
+        let after_seek = std.sys.Clock.now()
+        timings.evaluate_ms = timings.evaluate_ms + ba_commands.jv.ns_to_ms(std.u64.saturating_sub(after_seek, before))
+        let positions = Vec.new<[f32; 3]>()
+        bodies.sample(engine)?
+        let input_start = after_seek
+        for index in 0..layers.len() {
+            for r in 0..replays.len() {
+                if replays[r].at == index {
+                    ba_commands.physics.cloth.sim.Mesh.sample(replays[r].mesh, engine, mut positions)?
+                }
+            }
+            let targets = Vec.with_capacity<[f32; 3]>(layers[index].mesh.n)
+            ba_commands.physics.cloth.sim.Mesh.sample(layers[index].mesh, engine, mut targets)?
+            let after_sample = std.sys.Clock.now()
+            timings.inputs_ms = timings.inputs_ms + ba_commands.jv.ns_to_ms(std.u64.saturating_sub(after_sample, input_start))
+            solvers[index].fit(
+                layers[index].mesh,
+                layers[index].rest.view_of(),
+                layers[index].pins.view_of(),
+                targets.view_of(),
+            )
+            let solver_start = std.sys.Clock.now()
+            let enqueued = if layers[index].contact {
+                solvers[index].enqueue(targets.view_of(), positions.view_of())
+            } else {
+                solvers[index].enqueue(targets.view_of(), empty_body.view_of())
+            }
+            match enqueued {
+                .Ok(_) => {
+                },
+                .Err(e) => {
+                    return .Err(failed(e))
+                },
+            }
+            if index < last {
+                let drained = solvers[index].drain()
+                let solved = match drained {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        return .Err(failed(e))
+                    },
+                }
+                if solved.len() != 1u64 {
+                    return .Err(ba_commands.physics.scene.internal("A solver returned no frame for its target"))
+                }
+                let solved_frame = solved[0].clone()
+                layers[index].store(solved_frame, targets)
+                for k in 0..layers[index].previous.len() {
+                    positions.push(layers[index].previous[k])
+                }
+            } else {
+                queued.push(targets.clone())
+                let cap = solvers[index].capacity()
+                if queued.len() == cap || frame == end {
+                    let drained = solvers[index].drain()
+                    let solved = match drained {
+                        .Ok(v) => v,
+                        .Err(e) => {
+                            return .Err(failed(e))
+                        },
+                    }
+                    if solved.len() != queued.len() {
+                        return .Err(ba_commands.physics.scene.internal("A solver lost queued frames"))
+                    }
+                    for k in 0..queued.len() {
+                        let goals = queued[k].clone()
+                        let points = solved[k].clone()
+                        layers[index].store(points, goals)
+                    }
+                    queued = Vec.new<Vec<[f32; 3]>>()
+                }
+            }
+            let solver_end = std.sys.Clock.now()
+            layers[index].ms = layers[index].ms + ba_commands.jv.ns_to_ms(std.u64.saturating_sub(solver_end, solver_start))
+            input_start = solver_end
+        }
+        frame = frame + 1i32
+    }
+    .Ok(timings)
+}
+
+pub fn apply_frame_positions(
+    mut engine: ba_commands.dom.NativeEngine,
+    object: str,
+    positions: Vec<[f32; 3]>,
+) -> Result<(), ba_protocol.CommandError> {
+    let obj = ba_commands.physics.scene.object(engine, object)?
+    let data_opt = dom_res("reading an object's mesh", engine.ptr(obj, "data"))?
+    let data_h = match data_opt {
+        .Some(h) => h,
+        .None => {
+            let msg = "${object}: the object has no mesh data"
+            return .Err(failed(msg))
+        },
+    }
+    let md = dom_res("reading mesh", engine.mesh_data(data_h))?
+    md.geom.positions = positions.clone()
+    dom_res("writing mesh", engine.set_mesh_data(data_h, move md))?;
+    .Ok(())
+}
+
+priv fn cache_subject(s: Subject) -> ba_commands.physics.cloth.cache.Subject {
+    let slots = Vec.new<ba_commands.physics.cloth.cache.ModifierSlot>()
+    for i in 0..s.index {
+        slots.push(ba_commands.physics.cloth.cache.ModifierSlot {
+            name: s.stack[i].name.clone(),
+            kind: "",
+            show_viewport: s.stack[i].show_viewport,
+            show_render: s.stack[i].show_render,
+        })
+    }
+    ba_commands.physics.cloth.cache.Subject {
+        name: s.name.clone(),
+        modifier_name: Subject.modifier(s),
+        stack: slots,
+        index: s.index,
+    }
+}
+
+pub fn apply_shape_keys_or_cache(
+    mut engine: ba_commands.dom.NativeEngine,
+    family: Family,
+    folder: ba_commands.physics.cloth.cache.Folder,
+    outcome: Outcome,
+    start: i32,
+    mut batch: Vec<ba_commands.physics.cloth.cache.Swap>,
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let takes = Vec.new<ba_commands.physics.cloth.cache.Take>()
+    for i in 0..outcome.layers.len() {
+        takes.push(ba_commands.physics.cloth.cache.Take {
+            subject: cache_subject(outcome.layers[i].subject),
+            positions: outcome.layers[i].samples.clone(),
+            goals: outcome.layers[i].goals.clone(),
+        })
+    }
+    let host = ba_commands.physics.cloth.cache.Host.new()
+    ba_commands.physics.cloth.cache.publish_frames(
+        mut engine,
+        cache_family(family),
+        folder,
+        takes.view_of(),
+        start,
+        mut host,
+        mut batch,
+    )
+}
+
+priv fn cache_family(f: Family) -> ba_commands.physics.cloth.cache.Family {
+    match f {
+        .Cloth => ba_commands.physics.cloth.cache.Family {
+            kind: Family.kind(f),
+            ty: Family.ty(f),
+            cache: ba_commands.physics.cloth.cache.PointCacheKind.Cloth,
+        },
+        .SoftBody => ba_commands.physics.cloth.cache.Family {
+            kind: Family.kind(f),
+            ty: Family.ty(f),
+            cache: ba_commands.physics.cloth.cache.PointCacheKind.SoftBody,
+        },
+    }
+}
+
+pub fn run_family(
+    mut engine: ba_commands.dom.NativeEngine,
+    family: Family,
+    request: ba_commands.physics.bake.PhysicsRequest,
+    mut batch: Vec<ba_commands.physics.cloth.cache.Swap>,
+    solve: (ba_commands.dom.NativeEngine, Selection) -> Result<Outcome, ba_protocol.CommandError>,
+    metrics: Layer -> std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    check_range(family, request)?
+    let begin = std.sys.Clock.now()
+    let frame_start = request.frame_start.to_i32()
+    let frame_end = request.frame_end.to_i32()
+    let frames = (request.frame_end - request.frame_start + 1i64).to_u64()
+    let selection = select_subjects(
+        engine,
+        request.objects.view_of(),
+        family,
+        !request.overwrite,
+        frames,
+    )?
+    let skipped = ba_commands.jv.arr()
+    for i in 0..selection.skipped.len() {
+        let row = ba_commands.jv.obj()
+        let v_object = ba_commands.jv.str_v(selection.skipped[i])
+        ba_commands.jv.set(mut row, "object", move v_object)
+        let v_kind = ba_commands.jv.str_v(Family.kind(family))
+        ba_commands.jv.set(mut row, "kind", move v_kind)
+        let v_reason = ba_commands.jv.str_v("already_baked")
+        ba_commands.jv.set(mut row, "reason", move v_reason)
+        ba_commands.jv.push(mut skipped, move row)
+    }
+    let baked = ba_commands.jv.arr()
+    let count: u64 = 0u64
+    let total_frames: u64 = 0u64
+    let diag_opt: Option<std.json.Value> = .None
+    if selection.subjects.len() != 0u64 {
+        let folder = ba_commands.physics.cloth.cache.Folder.beside(engine)?
+        let cache_subs = Vec.new<ba_commands.physics.cloth.cache.Subject>()
+        for i in 0..selection.subjects.len() {
+            cache_subs.push(cache_subject(selection.subjects[i]))
+        }
+        ba_commands.physics.cloth.cache.check(
+            engine,
+            cache_family(family),
+            folder,
+            cache_subs.view_of(),
+            frame_start,
+            frames,
+        )?
+        let checkpoint = engine.checkpoint()
+        let outcome_res = solve(engine, selection)
+        dom_res("restoring the scene after sampling", engine.restore(checkpoint))?
+        let outcome = outcome_res?
+        let write_start = std.sys.Clock.now()
+        apply_shape_keys_or_cache(
+            mut engine,
+            family,
+            folder,
+            outcome,
+            frame_start,
+            mut batch,
+        )?
+        let write_end = std.sys.Clock.now()
+        let writeback_ms = ba_commands.jv.ns_to_ms(std.u64.saturating_sub(write_end, write_start))
+        for i in 0..outcome.layers.len() {
+            let row = ba_commands.jv.obj()
+            let v_object = ba_commands.jv.str_v(outcome.layers[i].subject.name)
+            ba_commands.jv.set(mut row, "object", move v_object)
+            let objects_arr = ba_commands.jv.arr()
+            let v_name = ba_commands.jv.str_v(outcome.layers[i].subject.name)
+            ba_commands.jv.push(mut objects_arr, move v_name)
+            ba_commands.jv.set(mut row, "objects", move objects_arr)
+            let v_kind = ba_commands.jv.str_v(Family.kind(family))
+            ba_commands.jv.set(mut row, "kind", move v_kind)
+            let v_start = ba_commands.jv.i64_v(frame_start.to_i64())
+            ba_commands.jv.set(mut row, "frame_start", move v_start)
+            let v_end = ba_commands.jv.i64_v(frame_end.to_i64())
+            ba_commands.jv.set(mut row, "frame_end", move v_end)
+            let v_count = ba_commands.jv.u64_v(frames)
+            ba_commands.jv.set(mut row, "frame_count", move v_count)
+            let v_elapsed = ba_commands.jv.f64_v(outcome.layers[i].ms)
+            ba_commands.jv.set(mut row, "elapsed_ms", move v_elapsed)
+            ba_commands.jv.push(mut baked, move row)
+        }
+        count = outcome.layers.len()
+        total_frames = match ba_commands.jv.mul_u64(frames, count) {
+            .Some(v) => v,
+            .None => {
+                return .Err(ba_commands.physics.scene.internal("bake frame sample total overflow"))
+            },
+        }
+        let diag = ba_commands.jv.obj()
+        let colliders_arr = ba_commands.jv.arr()
+        for i in 0..outcome.bodies.receipt.len() {
+            let collider_row = outcome.bodies.receipt[i].clone()
+            ba_commands.jv.push(mut colliders_arr, move collider_row)
+        }
+        ba_commands.jv.set(mut diag, "colliders", move colliders_arr)
+        let collider_eval = ba_commands.jv.obj()
+        let v_collider_sources = ba_commands.jv.u64_v(outcome.bodies.sources.len())
+        ba_commands.jv.set(mut collider_eval, "sources", move v_collider_sources)
+        let v_collider_bytes = ba_commands.jv.u64_v(outcome.bodies.bytes)
+        ba_commands.jv.set(mut collider_eval, "bytes", move v_collider_bytes)
+        ba_commands.jv.set(mut diag, "collider_eval", move collider_eval)
+        let v_eval = ba_commands.jv.f64_v(outcome.timings.evaluate_ms)
+        ba_commands.jv.set(mut diag, "evaluate_ms", move v_eval)
+        let v_bulk = ba_commands.jv.f64_v(outcome.timings.inputs_ms)
+        ba_commands.jv.set(mut diag, "bulk_read_ms", move v_bulk)
+        let v_write = ba_commands.jv.f64_v(writeback_ms)
+        ba_commands.jv.set(mut diag, "writeback_ms", move v_write)
+        let layer_rows = ba_commands.jv.arr()
+        for i in 0..outcome.layers.len() {
+            let row = metrics(outcome.layers[i])
+            ba_commands.jv.push(mut layer_rows, move row)
+        }
+        ba_commands.jv.set(mut diag, "layers", move layer_rows)
+        let v_adapter = ba_commands.jv.str_v(outcome.adapter)
+        ba_commands.jv.set(mut diag, "adapter", move v_adapter)
+        let v_alloc = ba_commands.jv.u64_v(outcome.bytes)
+        ba_commands.jv.set(mut diag, "allocated_bytes", move v_alloc)
+        let v_playback = ba_commands.jv.str_v("point_cache")
+        ba_commands.jv.set(mut diag, "playback", move v_playback)
+        let rel_dir = ba_commands.physics.cloth.cache.Folder.relative(folder)
+        let v_dir = ba_commands.jv.str_v(rel_dir)
+        ba_commands.jv.set(mut diag, "cache_dir", move v_dir)
+        diag_opt = .Some(diag)
+    }
+    let result = ba_commands.jv.obj()
+    ba_commands.jv.set(mut result, "baked", move baked)
+    ba_commands.jv.set(mut result, "skipped", move skipped)
+    let errors = ba_commands.jv.arr()
+    ba_commands.jv.set(mut result, "errors", move errors)
+    let v_count = ba_commands.jv.u64_v(count)
+    ba_commands.jv.set(mut result, "count", move v_count)
+    let v_start = ba_commands.jv.i64_v(frame_start.to_i64())
+    ba_commands.jv.set(mut result, "frame_start", move v_start)
+    let v_end = ba_commands.jv.i64_v(frame_end.to_i64())
+    ba_commands.jv.set(mut result, "frame_end", move v_end)
+    let v_step = ba_commands.jv.i64_v(1i64)
+    ba_commands.jv.set(mut result, "frame_step", move v_step)
+    let v_total = ba_commands.jv.u64_v(total_frames)
+    ba_commands.jv.set(mut result, "total_frames", move v_total)
+    let types = ba_commands.jv.arr()
+    let v_ty = ba_commands.jv.str_v(Family.ty(family))
+    ba_commands.jv.push(mut types, move v_ty)
+    ba_commands.jv.set(mut result, "types", move types)
+    let requested = ba_commands.jv.str_list_v(request.objects.view_of())
+    ba_commands.jv.set(mut result, "requested_objects", move requested)
+    let v_solver = ba_commands.jv.str_v("GPU")
+    ba_commands.jv.set(mut result, "solver", move v_solver)
+    let v_solver_used = ba_commands.jv.str_v("GPU")
+    ba_commands.jv.set(mut result, "solver_used", move v_solver_used)
+    match diag_opt {
+        .Some(diag) => {
+            ba_commands.jv.set(mut result, Family.diagnostics(family), move diag)
+        },
+        .None => {
+        },
+    }
+    let elapsed = ba_commands.jv.round2(elapsed_ms_since(begin))
+    let v_elapsed = ba_commands.jv.f64_v(elapsed)
+    ba_commands.jv.set(mut result, "elapsed_ms", move v_elapsed)
+    .Ok(result)
+}
+
+pub fn check_range(family: Family, request: ba_commands.physics.bake.PhysicsRequest) -> Result<(), ba_protocol.CommandError> {
+    let start = request.frame_start
+    let end = request.frame_end
+    if start < -1048574i64 || end > 1048574i64 || end < start {
+        let msg = "Invalid GPU ${Family.noun(family)} range (expected -1048574..=1048574 with frame_end >= frame_start)"
+        return .Err(ba_commands.jv.err(ba_protocol.ErrorCode.ValidationError, msg))
+    }
+    if request.frame_step != 1i64 {
+        let msg = "GPU ${Family.noun(family)} requires frame_step: 1"
+        let hint = "Bake every frame: pass frame_step: 1 or leave it out."
+        return .Err(ba_commands.jv.err_state_hint(msg, hint))
+    }
+    .Ok(())
+}
+
+priv fn string_list(params: std.json.Value, key: str) -> Result<Vec<str>, ba_protocol.CommandError> {
+    let opt = ba_commands.jv.get(params, key)
+    let value = match opt {
+        .None => return .Ok(Vec.new<str>()),
+        .Some(v) => v,
+    }
+    match value {
+        .Null => .Ok(Vec.new<str>()),
+        .List { items } => {
+            let out = Vec.new<str>()
+            for i in 0..items.len() {
+                let item = items[i].clone()
+                match item {
+                    .Str { value: name } => {
+                        if is_blank(name) {
+                            let msg = "'${key}' contains an empty object name"
+                            let hint = "Use exact non-empty object names, or omit the filter."
+                            return .Err(ba_commands.physics.scene.invalid(msg, hint))
+                        }
+                        out.push(name.clone())
+                    },
+                    _ => {
+                        let msg = "'${key}' must contain only strings"
+                        let hint = "Object names are exact Blender object names, e.g. \"Cube\"."
+                        return .Err(ba_commands.physics.scene.invalid(msg, hint))
+                    },
+                }
+            }
+            .Ok(out)
+        },
+        _ => {
+            let msg = "'${key}' must be an array of object names"
+            let hint = "Pass '${key}': [\"Cloth\", \"Flag\"] or omit it to target every object."
+            return .Err(ba_commands.physics.scene.invalid(msg, hint))
+        },
+    }
+}
+
+priv fn int_param(params: std.json.Value, key: str) -> Result<Option<i64>, ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, key) {
+        .None => .Ok(.None),
+        .Some(value) => match value {
+            .Null => .Ok(.None),
+            _ => match ba_commands.jv.i64_at(params, key) {
+                .Some(n) => .Ok(.Some(n)),
+                .None => {
+                    let msg = "'${key}' must be an integer"
+                    let hint = "Frames and steps are whole numbers (e.g. frame_start: 1)."
+                    return .Err(ba_commands.physics.scene.invalid(msg, hint))
+                },
+            },
+        },
+    }
+}
+
+priv fn bool_param(params: std.json.Value, key: str, fallback: bool) -> Result<bool, ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, key) {
+        .None => .Ok(fallback),
+        .Some(value) => match value {
+            .Null => .Ok(fallback),
+            .Bool { value: b } => .Ok(b),
+            _ => {
+                let msg = "'${key}' must be a boolean"
+                let hint = "Pass true or false."
+                return .Err(ba_commands.physics.scene.invalid(msg, hint))
+            },
+        },
+    }
+}
+
+pub fn build_solve_req(
+    engine: ba_commands.dom.NativeEngine,
+    params: std.json.Value,
+    reserved: [str],
+) -> Result<(ba_commands.physics.bake.PhysicsRequest, std.json.Value), ba_protocol.CommandError> {
+    let options = ba_commands.jv.obj()
+    match params {
+        .Null => {
+        },
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                if !str_in(reserved, key) {
+                    let val = values[i].clone()
+                    ba_commands.jv.set(mut options, key, move val)
+                }
+            }
+        },
+        _ => {
+            let msg = "The request must be an object"
+            let hint = "Pass named parameters, e.g. {\"objects\": [\"Coat\"], \"frames\": 48}."
+            return .Err(ba_commands.physics.scene.invalid(msg, hint))
+        },
+    }
+    let objects = string_list(params, "objects")?
+    let range = ba_commands.physics.scene.frame_range(engine)
+    let scene_start = range.0
+    let scene_end = range.1
+    let start_opt = int_param(params, "frame_start")?
+    let end_opt = int_param(params, "frame_end")?
+    let final_end = end_opt
+    let frames_opt = ba_commands.jv.get(params, "frames")
+    match frames_opt {
+        .None => {
+        },
+        .Some(frames_v) => match frames_v {
+            .Null => {
+            },
+            _ => {
+                let count_opt: Option<i64> = match ba_commands.jv.i64_at(params, "frames") {
+                    .Some(c) => {
+                        if c >= 1i64 && c <= 10000i64 {
+                            .Some(c)
+                        } else {
+                            .None
+                        }
+                    },
+                    .None => .None,
+                }
+                match count_opt {
+                    .Some(count) => match end_opt {
+                        .Some(_) => {
+                            let msg = "Use frames: 1..10000 or frame_end, not both"
+                            let hint = "Pass frames to bake that many frames from frame_start, or frame_end for an explicit last frame."
+                            return .Err(ba_commands.physics.scene.invalid(msg, hint))
+                        },
+                        .None => {
+                            let base = match start_opt {
+                                .Some(v) => v,
+                                .None => scene_start,
+                            }
+                            final_end = .Some(sat_add_positive(base, count - 1i64))
+                        },
+                    },
+                    .None => {
+                        let msg = "Use frames: 1..10000 or frame_end, not both"
+                        let hint = "Pass frames to bake that many frames from frame_start, or frame_end for an explicit last frame."
+                        return .Err(ba_commands.physics.scene.invalid(msg, hint))
+                    },
+                }
+            },
+        },
+    }
+    let frame_start = match start_opt {
+        .Some(v) => v,
+        .None => scene_start,
+    }
+    let frame_end = match final_end {
+        .Some(v) => v,
+        .None => scene_end,
+    }
+    if frame_end < frame_start {
+        let msg = "frame_end (${frame_end}) must be greater than or equal to frame_start (${frame_start})"
+        let hint = "For a single-frame bake pass frame_start: 12, frame_end: 12."
+        return .Err(ba_commands.physics.scene.invalid(msg, hint))
+    }
+    let overwrite = bool_param(params, "overwrite", true)?
+    let request = ba_commands.physics.bake.PhysicsRequest {
+        objects: objects,
+        frame_start: frame_start,
+        frame_end: frame_end,
+        frame_step: 1i64,
+        overwrite: overwrite,
+    }
+    .Ok((request, options))
+}
+
+pub fn solve_request(
+    engine: ba_commands.dom.NativeEngine,
+    params: std.json.Value,
+    reserved: [str],
+) -> Result<(ba_commands.physics.bake.PhysicsRequest, std.json.Value), ba_protocol.CommandError> {
+    build_solve_req(engine, params, reserved)
+}

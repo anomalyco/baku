@@ -1,0 +1,1527 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.svc.media
+
+pub service ImagingSvc default ImagingSvc.Ref {
+    fn decode_rgba8(bytes: [u8]) -> Result<ba_commands.codec.img.Rgba8, str>;
+    fn decode_f32(bytes: [u8]) -> Result<ba_commands.codec.img.RgbaF32, str>;
+    fn encode_png(img: ba_commands.codec.img.Rgba8, level: u8) -> Result<Vec<u8>, str>;
+    fn encode_exr(img: ba_commands.codec.img.RgbaF32, half: bool, zip: bool) -> Result<Vec<u8>, str>;
+    fn encode_exr_multilayer(exr: ba_commands.codec.img.ExrImage, zip: bool) -> Result<Vec<u8>, str>;
+    fn encode_format(img: ba_commands.codec.img.Rgba8, fmt: str) -> Result<Vec<u8>, str>;
+    fn resize_rgba8(img: ba_commands.codec.img.Rgba8, w: u32, h: u32, filter: ba_commands.codec.img.Filter) -> Result<ba_commands.codec.img.Rgba8, str>;
+    fn resize_bytes(bytes: [u8], w: u32, h: u32, filter: ba_commands.codec.img.Filter, fmt: str) -> Result<Vec<u8>, str>;
+    fn stats_rgba8(img: ba_commands.codec.img.Rgba8) -> ba_commands.codec.img.ImageStats;
+    fn stats_f32(img: ba_commands.codec.img.RgbaF32) -> ba_commands.codec.img.ImageStats;
+    fn diff_rgba8(a: ba_commands.codec.img.Rgba8, b: ba_commands.codec.img.Rgba8, threshold: f64) -> Result<ba_commands.codec.img.DiffStats, str>;
+    fn diff_heatmap(a: ba_commands.codec.img.Rgba8, b: ba_commands.codec.img.Rgba8, gain: f64) -> Result<ba_commands.codec.img.Rgba8, str>;
+    fn compose_sheet(tiles: [ba_commands.codec.img.TileInput], layout: ba_commands.codec.img.SheetLayout) -> Result<ba_commands.codec.img.ComposedSheet, str>;
+    fn apply_display_view(img: ba_commands.codec.img.RgbaF32, dv: ba_commands.svc.types.DisplayView) -> ba_commands.codec.img.Rgba8;
+    fn align_images(a: ba_commands.codec.img.Rgba8, b: ba_commands.codec.img.Rgba8) -> ba_commands.svc.types.AlignResult;
+    fn texture_op(req: ba_commands.svc.types.TextureOpReq) -> Result<ba_commands.svc.types.TextureOpResp, ba_protocol.CommandError>;
+}
+
+pub service EditSvc default EditSvc.Ref {
+    fn check_lineage(path: str) -> Result<ba_commands.svc.types.LineageStatus, ba_protocol.CommandError>;
+    fn acquire_lease(path: str, owner: str, read_only: bool) -> Result<Option<ba_commands.svc.types.EditLease>, ba_protocol.CommandError>;
+    fn release_lease(lease: ba_commands.svc.types.EditLease) -> ();
+    fn record_save(path: str, source_hash: str) -> Result<(), ba_protocol.CommandError>;
+    fn encode_mp4(req: ba_commands.svc.types.EncodeMp4Req) -> Result<ba_commands.svc.types.EncodeMp4Resp, ba_protocol.CommandError>;
+    fn probe_audio(path: str) -> Result<(f64, u32, u32), ba_protocol.CommandError>;
+}
+
+pub service AssetCodecSvc default AssetCodecSvc.Ref {
+    fn draco_available() -> bool;
+    fn draco_encode(mesh: ba_commands.svc.types.DracoMesh, opts: ba_commands.svc.types.DracoOptions) -> Result<Vec<u8>, ba_protocol.CommandError>;
+    fn draco_decode(bytes: [u8]) -> Result<ba_commands.svc.types.DracoMesh, ba_protocol.CommandError>;
+    fn fbx_read(bytes: [u8], name: str, fps: f64) -> Result<ba_commands.assets.model.Model, ba_protocol.CommandError>;
+    fn fbx_write(model: ba_commands.assets.model.Model, path: str, fps: f64) -> Result<Vec<u8>, ba_protocol.CommandError>;
+}
+
+pub fn decode_rgba8_standalone(bytes: [u8]) -> Result<(u32, u32, Vec<u8>), str> {
+    match ba_commands.codec.img.decode_any_rgba8(bytes) {
+        .Ok(img) => {
+            let w = img.width;
+            let h = img.height;
+            let w64 = w.to_u64();
+            let h64 = h.to_u64();
+            let n = w64 * h64;
+            let out = Vec.filled<u8>(std.u64.saturating_mul(n, 4u64), 0u8);
+            for y in 0..h64 {
+                let row = y * w64;
+                for x in 0..w64 {
+                    let p = img.get_px(x.to_u32(), y.to_u32());
+                    let base = std.u64.saturating_mul(row + x, 4u64);
+                    out[base] = p[0];
+                    out[base + 1u64] = p[1];
+                    out[base + 2u64] = p[2];
+                    out[base + 3u64] = p[3];
+                }
+            }
+            .Ok((w, h, out))
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn umin(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn umax(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn unit_to_u8(v: f64) -> u8 {
+    let c = std.f64.clamp(v, 0.0f64, 1.0f64);
+    let r = std.f64.round(c * 255.0f64);
+    let n = r.to_i64();
+    if n < 0i64 { return 0u8; }
+    if n > 255i64 { return 255u8; }
+    n.to_u64().to_u8()
+}
+
+priv fn linear_to_u8(v: f64) -> u8 {
+    if !std.f64.is_finite(v) { return 0u8; }
+    let c = std.f64.clamp(v, 0.0f64, 1.0f64).to_f32();
+    ba_commands.math.linear_to_srgb_u8(c)
+}
+
+priv fn png_or_err(r: Result<Vec<u8>, str>, what: str) -> Result<Vec<u8>, ba_protocol.CommandError> {
+    match r {
+        .Ok(b) => .Ok(b.clone()),
+        .Err(e) => .Err(ba_commands.jv.err_internal("failed to encode ${what}: ${e}")),
+    }
+}
+
+priv fn decode_rgba8_req(bytes: [u8]) -> Result<ba_commands.codec.img.Rgba8, ba_protocol.CommandError> {
+    match ba_commands.codec.img.decode_any_rgba8(bytes) {
+        .Ok(img) => .Ok(img),
+        .Err(e) => .Err(ba_commands.jv.err_val("failed to decode image: ${e}")),
+    }
+}
+
+priv fn box_blur_f32(src: [f32], w: u64, h: u64, radius: u64) -> Vec<f32> {
+    let n = w * h;
+    if n == 0u64 {
+        return Vec.new<f32>();
+    }
+    let tmp = Vec.filled<f32>(n, 0.0f32);
+    let dst = Vec.filled<f32>(n, 0.0f32);
+    let pref = Vec.filled<f64>(w + 1u64, 0.0f64);
+    for y in 0..h {
+        let row = y * w;
+        pref[0] = 0.0f64;
+        for x in 0..w {
+            pref[x + 1u64] = pref[x] + src[row + x].to_f64();
+        }
+        for x in 0..w {
+            let lo = std.u64.saturating_sub(x, radius);
+            let hi0 = std.u64.saturating_add(x, radius);
+            let hi_excl = umin(w, std.u64.saturating_add(hi0, 1u64));
+            let sum = pref[hi_excl] - pref[lo];
+            let cnt = (hi_excl - lo).to_f64();
+            tmp[row + x] = (sum / cnt).to_f32();
+        }
+    }
+    let pref_y = Vec.filled<f64>(h + 1u64, 0.0f64);
+    for x in 0..w {
+        pref_y[0] = 0.0f64;
+        for y in 0..h {
+            pref_y[y + 1u64] = pref_y[y] + tmp[y * w + x].to_f64();
+        }
+        for y in 0..h {
+            let lo = std.u64.saturating_sub(y, radius);
+            let hi0 = std.u64.saturating_add(y, radius);
+            let hi_excl = umin(h, std.u64.saturating_add(hi0, 1u64));
+            let sum = pref_y[hi_excl] - pref_y[lo];
+            let cnt = (hi_excl - lo).to_f64();
+            dst[y * w + x] = (sum / cnt).to_f32();
+        }
+    }
+    dst
+}
+
+priv fn median_f32(xs: [f32]) -> f32 {
+    let n = xs.len();
+    if n == 0u64 {
+        return 0.0f32;
+    }
+    let v = Vec.filled<f32>(n, 0.0f32);
+    for i in 0..n {
+        v[i] = xs[i];
+    }
+    let want = (n / 2u64).to_i64();
+    let lo = 0i64;
+    let hi = (n - 1u64).to_i64();
+    loop {
+        if lo >= hi {
+            return v[want.to_u64()];
+        }
+        let mid_idx = (lo + hi) / 2i64;
+        let pivot = v[mid_idx.to_u64()];
+        let i = lo;
+        let j = hi;
+        while i <= j {
+            while i < hi && v[i.to_u64()] < pivot {
+                i += 1i64;
+            }
+            while j > lo && v[j.to_u64()] > pivot {
+                j -= 1i64;
+            }
+            if i <= j {
+                let tmp = v[i.to_u64()];
+                v[i.to_u64()] = v[j.to_u64()];
+                v[j.to_u64()] = tmp;
+                i += 1i64;
+                j -= 1i64;
+            } else {
+                break;
+            }
+        }
+        if want <= j {
+            hi = j;
+        } else if want >= i {
+            lo = i;
+        } else {
+            return v[want.to_u64()];
+        }
+    }
+}
+
+priv fn flatten_clamp(c: f64, target: f64, hi_strength: f64, lo_strength: f64) -> f64 {
+    let v0 = if std.f64.is_finite(c) { c } else { 0.0f64 };
+    let v1 = if hi_strength > 0.0f64 && v0 > target {
+        target + (v0 - target) * (1.0f64 - hi_strength)
+    } else {
+        v0
+    };
+    let v2 = if lo_strength > 0.0f64 && v1 < target && v1 > 0.0f64 {
+        v1 + (target - v1) * lo_strength
+    } else {
+        v1
+    };
+    std.f64.clamp(v2, 0.0f64, 1.0f64)
+}
+
+priv fn delight_core(img: ba_commands.codec.img.Rgba8, params: std.json.Value, want_shading: bool) -> Result<(Vec<u8>, Option<Vec<u8>>, f64, [u64; 3]), ba_protocol.CommandError> {
+    let w = img.width;
+    let h = img.height;
+    if w == 0u32 || h == 0u32 {
+        return .Err(ba_commands.jv.err_val("image has zero dimensions"));
+    }
+    let w64 = w.to_u64();
+    let h64 = h.to_u64();
+    let n = w64 * h64;
+    let rgb = Vec.filled<f32>(std.u64.saturating_mul(n, 3u64), 0.0f32);
+    let luma = Vec.filled<f32>(n, 0.0f32);
+    for y in 0..h64 {
+        let row = y * w64;
+        for x in 0..w64 {
+            let p = img.get_px(x.to_u32(), y.to_u32());
+            let r = ba_commands.math.srgb_u8_to_linear(p[0]);
+            let g = ba_commands.math.srgb_u8_to_linear(p[1]);
+            let b = ba_commands.math.srgb_u8_to_linear(p[2]);
+            let idx = row + x;
+            let b3 = std.u64.saturating_mul(idx, 3u64);
+            rgb[b3] = r;
+            rgb[b3 + 1u64] = g;
+            rgb[b3 + 2u64] = b;
+            luma[idx] = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b;
+        }
+    }
+    let m = umin(w64, h64);
+    let r1 = umax(1u64, m / 64u64);
+    let r2 = umax(1u64, m / 16u64);
+    let r3 = umax(1u64, m / 4u64);
+    let luma_s = luma.view_of();
+    let med = median_f32(luma_s);
+    let b1 = box_blur_f32(luma_s, w64, h64, r1);
+    let b2 = box_blur_f32(luma_s, w64, h64, r2);
+    let b3v = box_blur_f32(luma_s, w64, h64, r3);
+    let illum = Vec.filled<f32>(n, 0.0f32);
+    for i in 0..n {
+        illum[i] = 0.2f32 * b1[i] + 0.3f32 * b2[i] + 0.5f32 * b3v[i];
+    }
+    let med64 = med.to_f64();
+    let target = if med64 > 0.00001f64 { med64 } else { 0.0001f64 };
+    let hi0 = ba_commands.jv.f64_or(params, "highlight_strength", 0.0f64);
+    let hi = std.f64.clamp(ba_commands.jv.f64_or(params, "highlights", hi0), 0.0f64, 1.0f64);
+    let lo0 = ba_commands.jv.f64_or(params, "shadow_strength", 0.0f64);
+    let lo = std.f64.clamp(ba_commands.jv.f64_or(params, "shadows", lo0), 0.0f64, 1.0f64);
+    let out = ba_commands.codec.img.Rgba8.new(w, h);
+    for y in 0..h64 {
+        let row = y * w64;
+        for x in 0..w64 {
+            let idx = row + x;
+            let base = std.f64.max(illum[idx].to_f64(), 0.000001f64);
+            let scale = target / base;
+            let b3 = std.u64.saturating_mul(idx, 3u64);
+            let rr = flatten_clamp(rgb[b3].to_f64() * scale, target, hi, lo);
+            let gg = flatten_clamp(rgb[b3 + 1u64].to_f64() * scale, target, hi, lo);
+            let bb = flatten_clamp(rgb[b3 + 2u64].to_f64() * scale, target, hi, lo);
+            let p = img.get_px(x.to_u32(), y.to_u32());
+            out.set_px(x.to_u32(), y.to_u32(), [linear_to_u8(rr), linear_to_u8(gg), linear_to_u8(bb), p[3]]);
+        }
+    }
+    let albedo_png = png_or_err(ba_commands.codec.img.encode_png_rgba8(out), "albedo")?;
+    let shading_opt: Option<Vec<u8>> = if want_shading {
+        let maxi = 0.0f64;
+        for i in 0..n {
+            let v = illum[i].to_f64();
+            if v > maxi {
+                maxi = v;
+            }
+        }
+        let denom = if maxi > 0.000001f64 { maxi } else { 1.0f64 };
+        let gray = Vec.filled<u8>(n, 0u8);
+        for i in 0..n {
+            gray[i] = unit_to_u8(illum[i].to_f64() / denom);
+        }
+        let gs = gray.view_of();
+        let sg_png = png_or_err(ba_commands.codec.img.encode_png_gray8(w, h, gs), "shading")?;
+        .Some(sg_png)
+    } else {
+        .None
+    };
+    .Ok((albedo_png, shading_opt, target, [r1, r2, r3]))
+}
+
+priv fn sample_grid_clamped(grid: [f32], w: u64, h: u64, x: i64, y: i64) -> f32 {
+    if w == 0u64 || h == 0u64 {
+        return 0.0f32;
+    }
+    let wi = w.to_i64();
+    let hi = h.to_i64();
+    let xc = if x < 0i64 { 0i64 } else if x >= wi { wi - 1i64 } else { x };
+    let yc = if y < 0i64 { 0i64 } else if y >= hi { hi - 1i64 } else { y };
+    grid[yc.to_u64() * w + xc.to_u64()]
+}
+
+priv fn get_px_f32(img: ba_commands.codec.img.Rgba8, x: u64, y: u64) -> [f32; 4] {
+    let p = img.get_px(x.to_u32(), y.to_u32());
+    let inv = 1.0f32 / 255.0f32;
+    [
+        p[0].to_u64().to_f64().to_f32() * inv,
+        p[1].to_u64().to_f64().to_f32() * inv,
+        p[2].to_u64().to_f64().to_f32() * inv,
+        p[3].to_u64().to_f64().to_f32() * inv,
+    ]
+}
+
+priv fn sample_bilinear_uv(img: ba_commands.codec.img.Rgba8, u: f64, v: f64) -> [f32; 4] {
+    let w = img.width.to_u64();
+    let h = img.height.to_u64();
+    if w == 0u64 || h == 0u64 {
+        return [0.0f32; 4];
+    }
+    let xmax = (w - 1u64).to_f64();
+    let ymax = (h - 1u64).to_f64();
+    let px = std.f64.clamp(u * w.to_f64() - 0.5f64, 0.0f64, xmax);
+    let py = std.f64.clamp(v * h.to_f64() - 0.5f64, 0.0f64, ymax);
+    let xf = std.f64.floor(px);
+    let yf = std.f64.floor(py);
+    let x0 = xf.to_u64();
+    let y0 = yf.to_u64();
+    let x1 = if x0 + 1u64 < w { x0 + 1u64 } else { w - 1u64 };
+    let y1 = if y0 + 1u64 < h { y0 + 1u64 } else { h - 1u64 };
+    let tx = (px - xf).to_f32();
+    let ty = (py - yf).to_f32();
+    let p00 = get_px_f32(img, x0, y0);
+    let p10 = get_px_f32(img, x1, y0);
+    let p01 = get_px_f32(img, x0, y1);
+    let p11 = get_px_f32(img, x1, y1);
+    let w00 = (1.0f32 - tx) * (1.0f32 - ty);
+    let w10 = tx * (1.0f32 - ty);
+    let w01 = (1.0f32 - tx) * ty;
+    let w11 = tx * ty;
+    let rr = p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11;
+    let gg = p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11;
+    let bb = p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11;
+    let aa = p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11;
+    [rr, gg, bb, aa]
+}
+
+priv fn str_contains_ci(hay: str, needle: str) -> bool {
+    let hl = hay.len();
+    let nl = needle.len();
+    if nl == 0u64 {
+        return true;
+    }
+    if nl > hl {
+        return false;
+    }
+    let i = 0u64;
+    while i + nl <= hl {
+        let j = 0u64;
+        let ok = true;
+        while j < nl {
+            if hay.byte(i + j) != needle.byte(j) {
+                ok = false;
+                break;
+            }
+            j += 1u64;
+        }
+        if ok {
+            return true;
+        }
+        i += 1u64;
+    }
+    false
+}
+
+priv fn is_mask_name(lname: str) -> bool {
+    str_contains_ci(lname, "mask")
+}
+
+priv fn is_uv_name(lname: str) -> bool {
+    str_contains_ci(lname, "uv")
+}
+
+priv fn is_camera_name(lname: str) -> bool {
+    if str_contains_ci(lname, "camera") {
+        return true;
+    }
+    str_contains_ci(lname, "depth")
+}
+
+priv fn cam_f64(p: std.json.Value, cam: std.json.Value, key: str, fallback: f64) -> f64 {
+    let base = ba_commands.jv.f64_or(p, key, fallback);
+    ba_commands.jv.f64_or(cam, key, base)
+}
+
+priv fn cam_bool(p: std.json.Value, cam: std.json.Value, key: str, fallback: bool) -> bool {
+    let base = ba_commands.jv.bool_or(p, key, fallback);
+    ba_commands.jv.bool_or(cam, key, base)
+}
+
+priv fn texture_delight_op(req: ba_commands.svc.types.TextureOpReq) -> Result<ba_commands.svc.types.TextureOpResp, ba_protocol.CommandError> {
+    let pview = req.primary_bytes.view_of();
+    let img = decode_rgba8_req(pview)?;
+    let w = img.width;
+    let h = img.height;
+    let want_shading = ba_commands.jv.bool_or(req.params, "shading", ba_commands.jv.bool_or(req.params, "emit_shading", false));
+    let dres = delight_core(img, req.params, want_shading)?;
+    let albedo_png = dres.0;
+    let shading_opt = dres.1;
+    let median = dres.2;
+    let maps = Vec.new<(str, Vec<u8>)>();
+    let e0 = ("albedo.png", albedo_png);
+    maps.push(move e0);
+    match shading_opt {
+        .Some(sb) => {
+            let e1 = ("shading.png", sb);
+            maps.push(move e1);
+        }
+        .None => {}
+    }
+    let meta = ba_commands.jv.obj();
+    let vk = ba_commands.jv.str_v("delight");
+    ba_commands.jv.set(mut meta, "kind", move vk);
+    let vw = ba_commands.jv.u32_v(w);
+    ba_commands.jv.set(mut meta, "width", move vw);
+    let vh = ba_commands.jv.u32_v(h);
+    ba_commands.jv.set(mut meta, "height", move vh);
+    let vm = ba_commands.jv.f64_v(median);
+    ba_commands.jv.set(mut meta, "median_luma", move vm);
+    let resp = ba_commands.svc.types.TextureOpResp { maps: maps, meta: meta };
+    .Ok(resp)
+}
+
+priv fn texture_extract_op(req: ba_commands.svc.types.TextureOpReq) -> Result<ba_commands.svc.types.TextureOpResp, ba_protocol.CommandError> {
+    let pview = req.primary_bytes.view_of();
+    let img = decode_rgba8_req(pview)?;
+    let w = img.width;
+    let h = img.height;
+    if w == 0u32 || h == 0u32 {
+        return .Err(ba_commands.jv.err_val("image has zero dimensions"));
+    }
+    let w64 = w.to_u64();
+    let h64 = h.to_u64();
+    let n = w64 * h64;
+    let m = umin(w64, h64);
+    let albedo_png = match delight_core(img, req.params, false) {
+        .Ok(t) => t.0,
+        .Err(e) => { return .Err(e); }
+    };
+    let luma = Vec.filled<f32>(n, 0.0f32);
+    let lmin = 0.0f32;
+    let lmax = 0.0f32;
+    for y in 0..h64 {
+        let row = y * w64;
+        for x in 0..w64 {
+            let p = img.get_px(x.to_u32(), y.to_u32());
+            let r = ba_commands.math.srgb_u8_to_linear(p[0]);
+            let g = ba_commands.math.srgb_u8_to_linear(p[1]);
+            let b = ba_commands.math.srgb_u8_to_linear(p[2]);
+            let lv = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b;
+            let idx = row + x;
+            luma[idx] = lv;
+            if idx == 0u64 {
+                lmin = lv;
+                lmax = lv;
+            } else {
+                if lv < lmin { lmin = lv; }
+                if lv > lmax { lmax = lv; }
+            }
+        }
+    }
+    let span = if lmax > lmin { lmax - lmin } else { 1.0f32 };
+    let hn = Vec.filled<f32>(n, 0.0f32);
+    let height_gray = Vec.filled<u8>(n, 0u8);
+    for i in 0..n {
+        let v = (luma[i] - lmin) / span;
+        hn[i] = v;
+        height_gray[i] = unit_to_u8(v.to_f64());
+    }
+    let height_png = png_or_err(ba_commands.codec.img.encode_png_gray8(w, h, height_gray.view_of()), "height")?;
+    let strength = ba_commands.jv.f64_or(req.params, "strength", 1.0f64);
+    let directx = ba_commands.jv.bool_or(req.params, "directx", ba_commands.jv.bool_or(req.params, "flip_green", ba_commands.jv.bool_or(req.params, "y_flip", false)));
+    let hn_s = hn.view_of();
+    let normal_rgb = Vec.filled<u8>(std.u64.saturating_mul(n, 3u64), 0u8);
+    for y in 0..h64 {
+        let xi = y * 0u64 + 0u64;
+        let yi = y.to_i64();
+        for x in 0..w64 {
+            let xi64 = x.to_i64();
+            let xl = xi64 - 1i64;
+            let xr = xi64 + 1i64;
+            let yu = yi - 1i64;
+            let yd = yi + 1i64;
+            let v_ul = sample_grid_clamped(hn_s, w64, h64, xl, yu).to_f64();
+            let v_uc = sample_grid_clamped(hn_s, w64, h64, xi64, yu).to_f64();
+            let v_ur = sample_grid_clamped(hn_s, w64, h64, xr, yu).to_f64();
+            let v_ml = sample_grid_clamped(hn_s, w64, h64, xl, yi).to_f64();
+            let v_mr = sample_grid_clamped(hn_s, w64, h64, xr, yi).to_f64();
+            let v_dl = sample_grid_clamped(hn_s, w64, h64, xl, yd).to_f64();
+            let v_dc = sample_grid_clamped(hn_s, w64, h64, xi64, yd).to_f64();
+            let v_dr = sample_grid_clamped(hn_s, w64, h64, xr, yd).to_f64();
+            let gx = (v_ur + 2.0f64 * v_mr + v_dr) - (v_ul + 2.0f64 * v_ml + v_dl);
+            let gy = (v_dl + 2.0f64 * v_dc + v_dr) - (v_ul + 2.0f64 * v_uc + v_ur);
+            let nx0 = -gx * strength;
+            let ny1 = gy * strength;
+            let ny = if directx { -ny1 } else { ny1 };
+            let nz = 1.0f64;
+            let len = std.f64.sqrt(nx0 * nx0 + ny * ny + nz * nz);
+            let d = if len > 0.000001f64 { len } else { 1.0f64 };
+            let nx = nx0 / d;
+            let ny_n = ny / d;
+            let nz_n = nz / d;
+            let idx = y * w64 + x;
+            let b3 = std.u64.saturating_mul(idx, 3u64);
+            normal_rgb[b3] = unit_to_u8(nx * 0.5f64 + 0.5f64);
+            normal_rgb[b3 + 1u64] = unit_to_u8(ny_n * 0.5f64 + 0.5f64);
+            normal_rgb[b3 + 2u64] = unit_to_u8(nz_n * 0.5f64 + 0.5f64);
+            let _unused = xi;
+        }
+    }
+    let normal_png = png_or_err(ba_commands.codec.img.encode_png_rgb8(w, h, normal_rgb.view_of()), "normal")?;
+    let luma_s = luma.view_of();
+    let luma2 = Vec.filled<f32>(n, 0.0f32);
+    for i in 0..n {
+        let lv = luma[i];
+        luma2[i] = lv * lv;
+    }
+    let luma2_s = luma2.view_of();
+    let rr = umax(1u64, m / 32u64);
+    let blur_l = box_blur_f32(luma_s, w64, h64, rr);
+    let blur_l2 = box_blur_f32(luma2_s, w64, h64, rr);
+    let std_arr = Vec.filled<f32>(n, 0.0f32);
+    let rough_gray = Vec.filled<u8>(n, 0u8);
+    for i in 0..n {
+        let mean = blur_l[i].to_f64();
+        let mean2 = blur_l2[i].to_f64();
+        let var0 = mean2 - mean * mean;
+        let var = if var0 > 0.0f64 { var0 } else { 0.0f64 };
+        let sd = std.f64.sqrt(var);
+        std_arr[i] = sd.to_f32();
+        let rough = 0.35f64 + 0.5f64 * sd + 0.15f64 * (1.0f64 - hn[i].to_f64());
+        rough_gray[i] = unit_to_u8(std.f64.clamp(rough, 0.0f64, 1.0f64));
+    }
+    let rough_png = png_or_err(ba_commands.codec.img.encode_png_gray8(w, h, rough_gray.view_of()), "roughness")?;
+    let r_small = umax(1u64, m / 32u64);
+    let r_large = umax(1u64, m / 8u64);
+    let ao_bs = box_blur_f32(luma_s, w64, h64, r_small);
+    let ao_bl = box_blur_f32(luma_s, w64, h64, r_large);
+    let ao_gray = Vec.filled<u8>(n, 0u8);
+    for i in 0..n {
+        let lv = luma[i].to_f64();
+        let bs = ao_bs[i].to_f64();
+        let bl = ao_bl[i].to_f64();
+        let o1 = if bs > lv && bs > 0.000001f64 { (bs - lv) / bs } else { 0.0f64 };
+        let o2 = if bl > lv && bl > 0.000001f64 { (bl - lv) / bl } else { 0.0f64 };
+        let occ = std.f64.clamp(o1 * 0.6f64 + o2 * 0.6f64, 0.0f64, 1.0f64);
+        ao_gray[i] = unit_to_u8(1.0f64 - occ);
+    }
+    let ao_png = png_or_err(ba_commands.codec.img.encode_png_gray8(w, h, ao_gray.view_of()), "ao")?;
+    let use_metal = ba_commands.jv.bool_or(req.params, "metallic_heuristic", true);
+    let metal_gray = Vec.filled<u8>(n, 0u8);
+    if use_metal {
+        for y in 0..h64 {
+            let row = y * w64;
+            for x in 0..w64 {
+                let p = img.get_px(x.to_u32(), y.to_u32());
+                let r = ba_commands.math.srgb_u8_to_linear(p[0]).to_f64();
+                let g = ba_commands.math.srgb_u8_to_linear(p[1]).to_f64();
+                let b = ba_commands.math.srgb_u8_to_linear(p[2]).to_f64();
+                let maxc = std.f64.max(r, std.f64.max(g, b));
+                let minc = std.f64.min(r, std.f64.min(g, b));
+                let sat = if maxc > 0.000001f64 { (maxc - minc) / maxc } else { 0.0f64 };
+                let idx = row + x;
+                let lum_n = hn[idx].to_f64();
+                let contrast = std_arr[idx].to_f64();
+                let mv = if sat < 0.22f64 && lum_n > 0.6f64 {
+                    std.f64.clamp((lum_n - 0.6f64) * 2.5f64 * (1.0f64 - sat * 4.0f64) * (0.5f64 + contrast), 0.0f64, 1.0f64)
+                } else {
+                    0.0f64
+                };
+                metal_gray[idx] = unit_to_u8(mv);
+            }
+        }
+    }
+    let metal_png = png_or_err(ba_commands.codec.img.encode_png_gray8(w, h, metal_gray.view_of()), "metallic")?;
+    let maps = Vec.new<(str, Vec<u8>)>();
+    let e0 = ("albedo.png", albedo_png);
+    maps.push(move e0);
+    let e1 = ("height.png", height_png);
+    maps.push(move e1);
+    let e2 = ("normal.png", normal_png);
+    maps.push(move e2);
+    let e3 = ("roughness.png", rough_png);
+    maps.push(move e3);
+    let e4 = ("ao.png", ao_png);
+    maps.push(move e4);
+    let e5 = ("metallic.png", metal_png);
+    maps.push(move e5);
+    let meta = ba_commands.jv.obj();
+    let vk = ba_commands.jv.str_v("extract");
+    ba_commands.jv.set(mut meta, "kind", move vk);
+    let vw = ba_commands.jv.u32_v(w);
+    ba_commands.jv.set(mut meta, "width", move vw);
+    let vh = ba_commands.jv.u32_v(h);
+    ba_commands.jv.set(mut meta, "height", move vh);
+    let vs = ba_commands.jv.f64_v(strength);
+    ba_commands.jv.set(mut meta, "normal_strength", move vs);
+    let resp = ba_commands.svc.types.TextureOpResp { maps: maps, meta: meta };
+    .Ok(resp)
+}
+
+priv fn texture_project_op(req: ba_commands.svc.types.TextureOpReq) -> Result<ba_commands.svc.types.TextureOpResp, ba_protocol.CommandError> {
+    let pview = req.primary_bytes.view_of();
+    let primary = decode_rgba8_req(pview)?;
+    let pw = primary.width;
+    let ph = primary.height;
+    let tw = ba_commands.jv.u32_or(req.params, "width", pw);
+    let th = ba_commands.jv.u32_or(req.params, "height", ph);
+    if tw == 0u32 || th == 0u32 {
+        return .Err(ba_commands.jv.err_val("project target width and height must be positive"));
+    }
+    let view_imgs = Vec.new<ba_commands.codec.img.Rgba8>();
+    let mask_imgs = Vec.new<ba_commands.codec.img.Rgba8>();
+    let has_mask = Vec.new<bool>();
+    view_imgs.push(move primary);
+    let m0 = ba_commands.codec.img.Rgba8.new(0u32, 0u32);
+    mask_imgs.push(move m0);
+    has_mask.push(false);
+    let uv_img = ba_commands.codec.img.Rgba8.new(0u32, 0u32);
+    let has_uv = false;
+    let has_camera = false;
+    let ne = req.extra_inputs.len();
+    for i in 0..ne {
+        let ename = req.extra_inputs[i].0;
+        let lname = ba_commands.jv.lower(ename);
+        if is_camera_name(lname) {
+            has_camera = true;
+        } else {
+            let eb = req.extra_inputs[i].1.view_of();
+            let dec = ba_commands.codec.img.decode_any_rgba8(eb);
+            match dec {
+                .Ok(eimg) => {
+                    if is_mask_name(lname) {
+                        if view_imgs.len() > 0u64 {
+                            let last = view_imgs.len() - 1u64;
+                            mask_imgs[last] = eimg;
+                            has_mask[last] = true;
+                        }
+                    } else if is_uv_name(lname) {
+                        uv_img = eimg;
+                        has_uv = true;
+                    } else {
+                        view_imgs.push(move eimg);
+                        let mkc = ba_commands.codec.img.Rgba8.new(0u32, 0u32);
+                        mask_imgs.push(move mkc);
+                        has_mask.push(false);
+                    }
+                }
+                .Err(e) => {
+                    return .Err(ba_commands.jv.err_val("failed to decode input image ${ename}: ${e}"));
+                }
+            }
+        }
+    }
+    let tw64 = tw.to_u64();
+    let th64 = th.to_u64();
+    let n = tw64 * th64;
+    let acc = Vec.filled<f32>(std.u64.saturating_mul(n, 3u64), 0.0f32);
+    let wsum = Vec.filled<f32>(n, 0.0f32);
+    let covmax = Vec.filled<f32>(n, 0.0f32);
+    let cam = ba_commands.jv.get_or_null(req.params, "camera");
+    let scale_x = cam_f64(req.params, cam, "scale_x", cam_f64(req.params, cam, "scale", 1.0f64));
+    let scale_y = cam_f64(req.params, cam, "scale_y", cam_f64(req.params, cam, "scale", 1.0f64));
+    let offset_x = cam_f64(req.params, cam, "offset_x", 0.0f64);
+    let offset_y = cam_f64(req.params, cam, "offset_y", 0.0f64);
+    let rot_deg = cam_f64(req.params, cam, "rotation", 0.0f64);
+    let flip_x = cam_bool(req.params, cam, "flip_x", false);
+    let flip_y = cam_bool(req.params, cam, "flip_y", false);
+    let inv_sx = if std.f64.abs(scale_x) > 0.000000001f64 { 1.0f64 / scale_x } else { 1.0f64 };
+    let inv_sy = if std.f64.abs(scale_y) > 0.000000001f64 { 1.0f64 / scale_y } else { 1.0f64 };
+    let rad = rot_deg * std.f64.PI / 180.0f64;
+    let cos_r = std.f64.cos(rad);
+    let sin_r = std.f64.sin(rad);
+    let nv = view_imgs.len();
+    for vi in 0..nv {
+        for ty in 0..th64 {
+            let v_norm = (ty.to_f64() + 0.5f64) / th64.to_f64();
+            for tx in 0..tw64 {
+                let u_norm = (tx.to_f64() + 0.5f64) / tw64.to_f64();
+                let base_u = u_norm;
+                let base_v = v_norm;
+                let uv_cov = 1.0f64;
+                let uv_ok = true;
+                if has_uv {
+                    let uvpx = sample_bilinear_uv(uv_img, u_norm, v_norm);
+                    base_u = uvpx[0].to_f64();
+                    base_v = uvpx[1].to_f64();
+                    uv_cov = uvpx[3].to_f64();
+                    uv_ok = uv_cov > 0.0001f64;
+                }
+                if uv_ok {
+                    let dx = base_u - 0.5f64;
+                    let dy = base_v - 0.5f64;
+                    let rx = dx * cos_r + dy * sin_r;
+                    let ry = -dx * sin_r + dy * cos_r;
+                    let su0 = rx * inv_sx + 0.5f64 + offset_x;
+                    let sv0 = ry * inv_sy + 0.5f64 + offset_y;
+                    let su = if flip_x { 1.0f64 - su0 } else { su0 };
+                    let sv = if flip_y { 1.0f64 - sv0 } else { sv0 };
+                    if su >= 0.0f64 && su <= 1.0f64 && sv >= 0.0f64 && sv <= 1.0f64 {
+                        let vpx = sample_bilinear_uv(view_imgs[vi], su, sv);
+                        let mc = if has_mask[vi] {
+                            let mpx = sample_bilinear_uv(mask_imgs[vi], su, sv);
+                            (0.2126f32 * mpx[0] + 0.7152f32 * mpx[1] + 0.0722f32 * mpx[2]).to_f64() * mpx[3].to_f64()
+                        } else {
+                            1.0f64
+                        };
+                        let cov = vpx[3].to_f64() * mc * uv_cov;
+                        if cov > 0.0f64 {
+                            let idx = ty * tw64 + tx;
+                            let b3 = std.u64.saturating_mul(idx, 3u64);
+                            let wf = cov.to_f32();
+                            acc[b3] = acc[b3] + vpx[0] * wf;
+                            acc[b3 + 1u64] = acc[b3 + 1u64] + vpx[1] * wf;
+                            acc[b3 + 2u64] = acc[b3 + 2u64] + vpx[2] * wf;
+                            wsum[idx] = wsum[idx] + wf;
+                            if wf > covmax[idx] {
+                                covmax[idx] = wf;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let out_rgb = Vec.filled<f32>(std.u64.saturating_mul(n, 3u64), 0.0f32);
+    let state = Vec.filled<u8>(n, 0u8);
+    let queue = Vec.new<u64>();
+    for i in 0..n {
+        let ws = wsum[i];
+        if ws > 0.0000001f32 {
+            let b3 = std.u64.saturating_mul(i, 3u64);
+            out_rgb[b3] = acc[b3] / ws;
+            out_rgb[b3 + 1u64] = acc[b3 + 1u64] / ws;
+            out_rgb[b3 + 2u64] = acc[b3 + 2u64] / ws;
+            state[i] = 1u8;
+            queue.push(i);
+        }
+    }
+    let head = 0u64;
+    while head < queue.len() {
+        let cur = queue[head];
+        head += 1u64;
+        let cx = cur % tw64;
+        let cy = cur / tw64;
+        let b3 = std.u64.saturating_mul(cur, 3u64);
+        if cx > 0u64 {
+            let nb = cur - 1u64;
+            if state[nb] == 0u8 {
+                let nb3 = std.u64.saturating_mul(nb, 3u64);
+                out_rgb[nb3] = out_rgb[b3];
+                out_rgb[nb3 + 1u64] = out_rgb[b3 + 1u64];
+                out_rgb[nb3 + 2u64] = out_rgb[b3 + 2u64];
+                state[nb] = 1u8;
+                queue.push(nb);
+            }
+        }
+        if cx + 1u64 < tw64 {
+            let nb = cur + 1u64;
+            if state[nb] == 0u8 {
+                let nb3 = std.u64.saturating_mul(nb, 3u64);
+                out_rgb[nb3] = out_rgb[b3];
+                out_rgb[nb3 + 1u64] = out_rgb[b3 + 1u64];
+                out_rgb[nb3 + 2u64] = out_rgb[b3 + 2u64];
+                state[nb] = 1u8;
+                queue.push(nb);
+            }
+        }
+        if cy > 0u64 {
+            let nb = cur - tw64;
+            if state[nb] == 0u8 {
+                let nb3 = std.u64.saturating_mul(nb, 3u64);
+                out_rgb[nb3] = out_rgb[b3];
+                out_rgb[nb3 + 1u64] = out_rgb[b3 + 1u64];
+                out_rgb[nb3 + 2u64] = out_rgb[b3 + 2u64];
+                state[nb] = 1u8;
+                queue.push(nb);
+            }
+        }
+        if cy + 1u64 < th64 {
+            let nb = cur + tw64;
+            if state[nb] == 0u8 {
+                let nb3 = std.u64.saturating_mul(nb, 3u64);
+                out_rgb[nb3] = out_rgb[b3];
+                out_rgb[nb3 + 1u64] = out_rgb[b3 + 1u64];
+                out_rgb[nb3 + 2u64] = out_rgb[b3 + 2u64];
+                state[nb] = 1u8;
+                queue.push(nb);
+            }
+        }
+    }
+    let out_img = ba_commands.codec.img.Rgba8.new(tw, th);
+    let mask_gray = Vec.filled<u8>(n, 0u8);
+    for y in 0..th64 {
+        let row = y * tw64;
+        for x in 0..tw64 {
+            let idx = row + x;
+            let b3 = std.u64.saturating_mul(idx, 3u64);
+            let rr = unit_to_u8(out_rgb[b3].to_f64());
+            let gg = unit_to_u8(out_rgb[b3 + 1u64].to_f64());
+            let bb = unit_to_u8(out_rgb[b3 + 2u64].to_f64());
+            let aa = if state[idx] == 1u8 { 255u8 } else { 0u8 };
+            out_img.set_px(x.to_u32(), y.to_u32(), [rr, gg, bb, aa]);
+            mask_gray[idx] = unit_to_u8(covmax[idx].to_f64());
+        }
+    }
+    let albedo_png = png_or_err(ba_commands.codec.img.encode_png_rgba8(out_img), "project albedo")?;
+    let mask_png = png_or_err(ba_commands.codec.img.encode_png_gray8(tw, th, mask_gray.view_of()), "project mask")?;
+    let maps = Vec.new<(str, Vec<u8>)>();
+    let e0 = ("albedo.png", albedo_png);
+    maps.push(move e0);
+    let e1 = ("mask.png", mask_png);
+    maps.push(move e1);
+    let meta = ba_commands.jv.obj();
+    let vk = ba_commands.jv.str_v("project");
+    ba_commands.jv.set(mut meta, "kind", move vk);
+    let vw = ba_commands.jv.u32_v(tw);
+    ba_commands.jv.set(mut meta, "width", move vw);
+    let vh = ba_commands.jv.u32_v(th);
+    ba_commands.jv.set(mut meta, "height", move vh);
+    let vv = ba_commands.jv.u64_v(nv);
+    ba_commands.jv.set(mut meta, "views", move vv);
+    let vu = ba_commands.jv.bool_v(has_uv);
+    ba_commands.jv.set(mut meta, "has_uv", move vu);
+    let vc = ba_commands.jv.bool_v(has_camera);
+    ba_commands.jv.set(mut meta, "has_camera", move vc);
+    let resp = ba_commands.svc.types.TextureOpResp { maps: maps, meta: meta };
+    .Ok(resp)
+}
+
+priv fn luma_grid_f64(img: ba_commands.codec.img.Rgba8) -> Vec<f64> {
+    let w = img.width.to_u64();
+    let h = img.height.to_u64();
+    let n = w * h;
+    let out = Vec.filled<f64>(n, 0.0f64);
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let p = img.get_px(x.to_u32(), y.to_u32());
+            let r = p[0].to_u64().to_f64();
+            let g = p[1].to_u64().to_f64();
+            let b = p[2].to_u64().to_f64();
+            out[row + x] = 0.2126f64 * r + 0.7152f64 * g + 0.0722f64 * b;
+        }
+    }
+    out
+}
+
+priv fn downsample2(src: [f64], w: u64, h: u64) -> (Vec<f64>, u64, u64) {
+    let nw = umax(1u64, w / 2u64);
+    let nh = umax(1u64, h / 2u64);
+    let out = Vec.filled<f64>(nw * nh, 0.0f64);
+    for y in 0..nh {
+        let sy0 = umin(h - 1u64, y * 2u64);
+        let sy1 = umin(h - 1u64, sy0 + 1u64);
+        let row0 = sy0 * w;
+        let row1 = sy1 * w;
+        for x in 0..nw {
+            let sx0 = umin(w - 1u64, x * 2u64);
+            let sx1 = umin(w - 1u64, sx0 + 1u64);
+            let v = (src[row0 + sx0] + src[row0 + sx1] + src[row1 + sx0] + src[row1 + sx1]) * 0.25f64;
+            out[y * nw + x] = v;
+        }
+    }
+    (out, nw, nh)
+}
+
+priv fn ncc_shift(la: [f64], aw: u64, ah: u64, lb: [f64], bw: u64, bh: u64, dx: i64, dy: i64) -> (f64, u64) {
+    let xs = if dx < 0i64 { -dx } else { 0i64 };
+    let xe0 = aw.to_i64();
+    let bx_end = bw.to_i64() - dx;
+    let xe = if bx_end < xe0 { bx_end } else { xe0 };
+    let ys = if dy < 0i64 { -dy } else { 0i64 };
+    let ye0 = ah.to_i64();
+    let by_end = bh.to_i64() - dy;
+    let ye = if by_end < ye0 { by_end } else { ye0 };
+    if xe <= xs || ye <= ys {
+        return (0.0f64, 0u64);
+    }
+    let count = (xe - xs).to_u64() * (ye - ys).to_u64();
+    if count == 0u64 {
+        return (0.0f64, 0u64);
+    }
+    let sum_a = 0.0f64;
+    let sum_b = 0.0f64;
+    let sum_aa = 0.0f64;
+    let sum_bb = 0.0f64;
+    let sum_ab = 0.0f64;
+    let y = ys;
+    while y < ye {
+        let x = xs;
+        let row_a = y.to_u64() * aw;
+        let row_b = (y + dy).to_u64() * bw;
+        while x < xe {
+            let va = la[row_a + x.to_u64()];
+            let vb = lb[row_b + (x + dx).to_u64()];
+            sum_a = sum_a + va;
+            sum_b = sum_b + vb;
+            sum_aa = sum_aa + va * va;
+            sum_bb = sum_bb + vb * vb;
+            sum_ab = sum_ab + va * vb;
+            x += 1i64;
+        }
+        y += 1i64;
+    }
+    let nf = count.to_f64();
+    let num = nf * sum_ab - sum_a * sum_b;
+    let da = nf * sum_aa - sum_a * sum_a;
+    let db = nf * sum_bb - sum_b * sum_b;
+    if da <= 0.000000000001f64 || db <= 0.000000000001f64 {
+        return (0.0f64, count);
+    }
+    let den = std.f64.sqrt(da * db);
+    if den <= 0.000000000001f64 {
+        return (0.0f64, count);
+    }
+    let score = num / den;
+    (std.f64.clamp(score, -1.0f64, 1.0f64), count)
+}
+
+priv fn align_images_impl(a: ba_commands.codec.img.Rgba8, b: ba_commands.codec.img.Rgba8) -> ba_commands.svc.types.AlignResult {
+    let aw = a.width.to_u64();
+    let ah = a.height.to_u64();
+    let bw = b.width.to_u64();
+    let bh = b.height.to_u64();
+    if aw == 0u64 || ah == 0u64 || bw == 0u64 || bh == 0u64 {
+        return ba_commands.svc.types.AlignResult { dx: 0.0f64, dy: 0.0f64, scale: 1.0f64, rotation_deg: 0.0f64, score: 0.0f64 };
+    }
+    let cur_a = luma_grid_f64(a);
+    let cur_b = luma_grid_f64(b);
+    let levels_a = Vec.new<(Vec<f64>, u64, u64)>();
+    let levels_b = Vec.new<(Vec<f64>, u64, u64)>();
+    let cw = aw;
+    let ch = ah;
+    let dw = bw;
+    let dh = bh;
+    loop {
+        let ta = (cur_a.clone(), cw, ch);
+        levels_a.push(move ta);
+        let tb = (cur_b.clone(), dw, dh);
+        levels_b.push(move tb);
+        if cw <= 16u64 && ch <= 16u64 && dw <= 16u64 && dh <= 16u64 {
+            break;
+        }
+        if cw < 2u64 && ch < 2u64 && dw < 2u64 && dh < 2u64 {
+            break;
+        }
+        let ra = downsample2(cur_a.view_of(), cw, ch);
+        let rb = downsample2(cur_b.view_of(), dw, dh);
+        let (na, nwa, nha) = ra;
+        let (nb, nwb, nhb) = rb;
+        cur_a = na;
+        cw = nwa;
+        ch = nha;
+        cur_b = nb;
+        dw = nwb;
+        dh = nhb;
+    }
+    let nlev = umin(levels_a.len(), levels_b.len());
+    let coarse = nlev - 1u64;
+    let caw = levels_a[coarse].1;
+    let cah = levels_a[coarse].2;
+    let cbw = levels_b[coarse].1;
+    let cbh = levels_b[coarse].2;
+    let ca_vec = levels_a[coarse].0.clone();
+    let cb_vec = levels_b[coarse].0.clone();
+    let ca_s = ca_vec.view_of();
+    let cb_s = cb_vec.view_of();
+    let min_w = umin(caw, cbw);
+    let min_h = umin(cah, cbh);
+    let min_ov = umax(1u64, (min_w * min_h) / 16u64);
+    let best_dx = 0i64;
+    let best_dy = 0i64;
+    let best_score = -2.0f64;
+    let range_y = cbh.to_i64();
+    let range_x = cbw.to_i64();
+    let dy = -range_y;
+    while dy <= range_y {
+        let dx = -range_x;
+        while dx <= range_x {
+            let res = ncc_shift(ca_s, caw, cah, cb_s, cbw, cbh, dx, dy);
+            if res.1 >= min_ov && res.0 > best_score {
+                best_score = res.0;
+                best_dx = dx;
+                best_dy = dy;
+            }
+            dx += 1i64;
+        }
+        dy += 1i64;
+    }
+    let li = coarse;
+    while li > 0u64 {
+        li -= 1u64;
+        let faw = levels_a[li].1;
+        let fah = levels_a[li].2;
+        let fbw = levels_b[li].1;
+        let fbh = levels_b[li].2;
+        let fa_vec = levels_a[li].0.clone();
+        let fb_vec = levels_b[li].0.clone();
+        let fa_s = fa_vec.view_of();
+        let fb_s = fb_vec.view_of();
+        let mw = umin(faw, fbw);
+        let mh = umin(fah, fbh);
+        let mov = umax(1u64, (mw * mh) / 16u64);
+        let pred_dx = best_dx * 2i64;
+        let pred_dy = best_dy * 2i64;
+        let cand_dx = pred_dx;
+        let cand_dy = pred_dy;
+        let cand_score = -2.0f64;
+        let found = false;
+        let oy = -2i64;
+        while oy <= 2i64 {
+            let ox = -2i64;
+            while ox <= 2i64 {
+                let sx = pred_dx + ox;
+                let sy = pred_dy + oy;
+                let res = ncc_shift(fa_s, faw, fah, fb_s, fbw, fbh, sx, sy);
+                if res.1 >= mov && (!found || res.0 > cand_score) {
+                    found = true;
+                    cand_score = res.0;
+                    cand_dx = sx;
+                    cand_dy = sy;
+                }
+                ox += 1i64;
+            }
+            oy += 1i64;
+        }
+        if found {
+            best_dx = cand_dx;
+            best_dy = cand_dy;
+            best_score = cand_score;
+        } else {
+            best_dx = pred_dx;
+            best_dy = pred_dy;
+        }
+    }
+    ba_commands.svc.types.AlignResult {
+        dx: best_dx.to_f64(),
+        dy: best_dy.to_f64(),
+        scale: 1.0f64,
+        rotation_deg: 0.0f64,
+        score: best_score,
+    }
+}
+
+pub layer ImagingSvc.Ref: ImagingSvc {
+    fn decode_rgba8(bytes: [u8]) -> Result<ba_commands.codec.img.Rgba8, str> {
+        ba_commands.codec.img.decode_any_rgba8(bytes)
+    }
+
+    fn decode_f32(bytes: [u8]) -> Result<ba_commands.codec.img.RgbaF32, str> {
+        ba_commands.codec.img.decode_any_f32(bytes)
+    }
+
+    fn encode_png(img: ba_commands.codec.img.Rgba8, level: u8) -> Result<Vec<u8>, str> {
+        ba_commands.codec.img.encode_png_rgba8_level(img, level)
+    }
+
+    fn encode_exr(img: ba_commands.codec.img.RgbaF32, half: bool, zip: bool) -> Result<Vec<u8>, str> {
+        ba_commands.codec.img.encode_exr_rgba(img, half, zip)
+    }
+
+    fn encode_exr_multilayer(exr: ba_commands.codec.img.ExrImage, zip: bool) -> Result<Vec<u8>, str> {
+        ba_commands.codec.img.encode_exr_channels(exr, zip)
+    }
+
+    fn encode_format(img: ba_commands.codec.img.Rgba8, fmt: str) -> Result<Vec<u8>, str> {
+        let up = ba_commands.jv.upper(fmt);
+        match up {
+            "PNG" => ba_commands.codec.img.encode_png_rgba8(img),
+            "OPEN_EXR" | "EXR" => {
+                let f = img.to_f32_linear();
+                ba_commands.codec.img.encode_exr_rgba(f, true, false)
+            }
+            "TIFF" | "TIF" => .Ok(ba_commands.codec.img.encode_tiff_rgba8(img)),
+            "TGA" => .Ok(ba_commands.codec.img.encode_tga_rgba8(img)),
+            "JPEG" | "JPG" | "WEBP" => .Err("image format ${fmt} requires the ba_imaging layer (not wired in ImagingSvc.Ref)"),
+            _ => .Err("unsupported image format: ${fmt}"),
+        }
+    }
+
+    fn resize_rgba8(img: ba_commands.codec.img.Rgba8, w: u32, h: u32, filter: ba_commands.codec.img.Filter) -> Result<ba_commands.codec.img.Rgba8, str> {
+        ba_commands.codec.img.resize_rgba8(img, w, h, filter)
+    }
+
+    fn resize_bytes(bytes: [u8], w: u32, h: u32, filter: ba_commands.codec.img.Filter, fmt: str) -> Result<Vec<u8>, str> {
+        match ba_commands.codec.img.decode_any_rgba8(bytes) {
+            .Ok(img) => {
+                match ba_commands.codec.img.resize_rgba8(img, w, h, filter) {
+                    .Ok(resized) => match up_or_encode(resized, fmt) {
+                        .Ok(b) => .Ok(b),
+                        .Err(e) => .Err(e),
+                    },
+                    .Err(e) => .Err(e),
+                }
+            }
+            .Err(e) => .Err(e),
+        }
+    }
+
+    fn stats_rgba8(img: ba_commands.codec.img.Rgba8) -> ba_commands.codec.img.ImageStats {
+        ba_commands.codec.img.stats_rgba8(img)
+    }
+
+    fn stats_f32(img: ba_commands.codec.img.RgbaF32) -> ba_commands.codec.img.ImageStats {
+        ba_commands.codec.img.stats_f32(img)
+    }
+
+    fn diff_rgba8(a: ba_commands.codec.img.Rgba8, b: ba_commands.codec.img.Rgba8, threshold: f64) -> Result<ba_commands.codec.img.DiffStats, str> {
+        ba_commands.codec.img.diff_rgba8(a, b, threshold)
+    }
+
+    fn diff_heatmap(a: ba_commands.codec.img.Rgba8, b: ba_commands.codec.img.Rgba8, gain: f64) -> Result<ba_commands.codec.img.Rgba8, str> {
+        ba_commands.codec.img.diff_heatmap_rgba8(a, b, gain)
+    }
+
+    fn compose_sheet(tiles: [ba_commands.codec.img.TileInput], layout: ba_commands.codec.img.SheetLayout) -> Result<ba_commands.codec.img.ComposedSheet, str> {
+        ba_commands.codec.img.compose_sheet(tiles, layout)
+    }
+
+    fn apply_display_view(img: ba_commands.codec.img.RgbaF32, dv: ba_commands.svc.types.DisplayView) -> ba_commands.codec.img.Rgba8 {
+        let w = img.width;
+        let h = img.height;
+        match ba_commands.codec.img.RgbaF32.to_rgba8_tonemapped(img, dv.exposure, dv.gamma, dv.view_transform) {
+            .Ok(out) => out,
+            .Err(_) => ba_commands.codec.img.Rgba8.new(w, h),
+        }
+    }
+
+    fn align_images(a: ba_commands.codec.img.Rgba8, b: ba_commands.codec.img.Rgba8) -> ba_commands.svc.types.AlignResult {
+        align_images_impl(a, b)
+    }
+
+    fn texture_op(req: ba_commands.svc.types.TextureOpReq) -> Result<ba_commands.svc.types.TextureOpResp, ba_protocol.CommandError> {
+        match req.kind {
+            .Delight => texture_delight_op(req),
+            .Extract => texture_extract_op(req),
+            .Project => texture_project_op(req),
+        }
+    }
+}
+
+priv fn up_or_encode(img: ba_commands.codec.img.Rgba8, fmt: str) -> Result<Vec<u8>, str> {
+    let up = ba_commands.jv.upper(fmt);
+    match up {
+        "PNG" => ba_commands.codec.img.encode_png_rgba8(img),
+        "OPEN_EXR" | "EXR" => {
+            let f = img.to_f32_linear();
+            ba_commands.codec.img.encode_exr_rgba(f, true, false)
+        }
+        "TIFF" | "TIF" => .Ok(ba_commands.codec.img.encode_tiff_rgba8(img)),
+        "TGA" => .Ok(ba_commands.codec.img.encode_tga_rgba8(img)),
+        "JPEG" | "JPG" | "WEBP" => .Err("image format ${fmt} requires the ba_imaging layer (not wired in ImagingSvc.Ref)"),
+        _ => .Err("unsupported image format: ${fmt}"),
+    }
+}
+
+priv fn kv_line_matches(line: str, key: str) -> Option<str> {
+    let trimmed = if ba_commands.jv.strip_suffix(line, "\r") is .Some(ls) { ls } else { line };
+    if ba_commands.jv.split_once(trimmed, "=") is .Some(kv) {
+        if kv.0 == key {
+            return .Some(kv.1.clone());
+        }
+    }
+    .None
+}
+
+priv fn kv_get(text: str, key: str) -> Option<str> {
+    let rest = text.clone();
+    loop {
+        if rest == "" {
+            break;
+        }
+        if ba_commands.jv.split_once(rest, "\n") is .Some(pr) {
+            let line = pr.0.clone();
+            let next = pr.1.clone();
+            rest = next;
+            if kv_line_matches(line, key) is .Some(v) {
+                return .Some(v);
+            }
+        } else {
+            if kv_line_matches(rest, key) is .Some(v) {
+                return .Some(v);
+            }
+            rest = "";
+        }
+    }
+    .None
+}
+
+priv fn edit_lock_path(path: str) -> str {
+    "${path}.baku-edit"
+}
+
+priv fn lineage_meta_path(path: str) -> str {
+    let par = ba_commands.path.parent_or_empty(path);
+    if par == "" {
+        ba_commands.path.join(".baku", "lineage")
+    } else {
+        ba_commands.path.join3(par, ".baku", "lineage")
+    }
+}
+
+priv fn parse_bool01(s: str) -> bool {
+    s == "1" || s == "true" || s == "TRUE"
+}
+
+priv fn lease_from_lock_text(text: str, file_path: str) -> ba_commands.svc.types.EditLease {
+    let id = match kv_get(text, "id") { .Some(s) => s, .None => "" };
+    let owner = match kv_get(text, "owner") { .Some(s) => s, .None => "" };
+    let acq0 = match kv_get(text, "acquired_at") { .Some(s) => match ba_commands.jv.parse_u64_opt(s) { .Some(v) => v, .None => 0u64 }, .None => 0u64 };
+    let ro = match kv_get(text, "read_only") { .Some(s) => parse_bool01(s), .None => false };
+    ba_commands.svc.types.EditLease {
+        id: id,
+        path: file_path.clone(),
+        owner: owner,
+        acquired_at: acq0,
+        read_only: ro,
+    }
+}
+
+priv fn read_text_if_file(p: str) -> Result<Option<str>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    if !ba_commands.path.is_file(p) {
+        return .Ok(.None);
+    }
+    match ba_commands.path.read_text(p) {
+        .Ok(t) => .Ok(.Some(t)),
+        .Err(e) => .Err(ba_commands.jv.err_internal("failed to read sidecar ${p}: ${e}")),
+    }
+}
+
+priv fn write_text_req(p: str, text: str) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    match ba_commands.path.write_text(p, text) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(ba_commands.jv.err_io("write", p, e)),
+    }
+}
+
+priv fn now_ms_local() -> u64 needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall();
+    let ns = t.ns;
+    if ns <= 0i64 {
+        return 0u64;
+    }
+    (ns / 1000000i64).to_u64()
+}
+
+priv fn read_u32_le(b: [u8], at: u64) -> u32 {
+    let b0 = b[at].to_u64();
+    let b1 = b[at + 1u64].to_u64();
+    let b2 = b[at + 2u64].to_u64();
+    let b3 = b[at + 3u64].to_u64();
+    let v = b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64);
+    v.to_u32()
+}
+
+priv fn read_u16_le(b: [u8], at: u64) -> u16 {
+    let b0 = b[at].to_u64();
+    let b1 = b[at + 1u64].to_u64();
+    let v = b0 | (b1 << 8u64);
+    v.to_u16()
+}
+
+priv fn parse_wav_info(bytes: [u8]) -> Result<(f64, u32, u32), str> {
+    let n = bytes.len();
+    if n < 12u64 {
+        return .Err("WAV file too short");
+    }
+    if bytes[0] != 82u8 || bytes[1] != 73u8 || bytes[2] != 70u8 || bytes[3] != 70u8 {
+        return .Err("missing RIFF header");
+    }
+    if bytes[8] != 87u8 || bytes[9] != 65u8 || bytes[10] != 86u8 || bytes[11] != 69u8 {
+        return .Err("missing WAVE signature");
+    }
+    let fmt_found = false;
+    let data_found = false;
+    let channels = 0u16;
+    let sample_rate = 0u32;
+    let byte_rate = 0u32;
+    let block_align = 0u16;
+    let data_size = 0u64;
+    let pos = 12u64;
+    while pos < n && n - pos >= 8u64 {
+        let id0 = bytes[pos];
+        let id1 = bytes[pos + 1u64];
+        let id2 = bytes[pos + 2u64];
+        let id3 = bytes[pos + 3u64];
+        let csize = read_u32_le(bytes, pos + 4u64).to_u64();
+        let payload = pos + 8u64;
+        if payload > n {
+            break;
+        }
+        let avail = n - payload;
+        let actual = if csize > avail { avail } else { csize };
+        if id0 == 102u8 && id1 == 109u8 && id2 == 116u8 && id3 == 32u8 {
+            if actual < 16u64 {
+                return .Err("fmt chunk too short");
+            }
+            channels = read_u16_le(bytes, payload + 2u64);
+            sample_rate = read_u32_le(bytes, payload + 4u64);
+            byte_rate = read_u32_le(bytes, payload + 8u64);
+            block_align = read_u16_le(bytes, payload + 12u64);
+            fmt_found = true;
+        } else if id0 == 100u8 && id1 == 97u8 && id2 == 116u8 && id3 == 97u8 {
+            data_size = actual;
+            data_found = true;
+        }
+        let pad = if (csize & 1u64) != 0u64 { 1u64 } else { 0u64 };
+        let step = std.u64.saturating_add(csize, pad);
+        if step > avail {
+            break;
+        }
+        pos = payload + step;
+    }
+    if !fmt_found {
+        return .Err("WAV missing fmt chunk");
+    }
+    if !data_found {
+        return .Err("WAV missing data chunk");
+    }
+    if channels == 0u16 {
+        return .Err("WAV has zero channels");
+    }
+    if sample_rate == 0u32 {
+        return .Err("WAV has zero sample rate");
+    }
+    let ch32 = channels.to_u64().to_u32();
+    if byte_rate > 0u32 {
+        let dur = data_size.to_f64() / byte_rate.to_f64();
+        return .Ok((dur, sample_rate, ch32));
+    }
+    if block_align == 0u16 {
+        return .Err("WAV has zero block alignment");
+    }
+    let frames = data_size / block_align.to_u64();
+    let dur = frames.to_f64() / sample_rate.to_f64();
+    .Ok((dur, sample_rate, ch32))
+}
+
+pub layer EditSvc.Ref: EditSvc needs { std.sys.Fs, std.sys.Clock } {
+    fn check_lineage(path: str) -> Result<ba_commands.svc.types.LineageStatus, ba_protocol.CommandError> {
+        let lp = edit_lock_path(path);
+        let mp = lineage_meta_path(path);
+        let lock_txt = read_text_if_file(lp)?;
+        let meta_txt = read_text_if_file(mp)?;
+        let managed = false;
+        let read_only = false;
+        let lease_opt: Option<ba_commands.svc.types.EditLease> = .None;
+        let source_path_opt: Option<str> = .None;
+        let stale_opt: Option<str> = .None;
+        let source_hash: str = "";
+        if lock_txt is .Some(lt) {
+            let lease = lease_from_lock_text(lt, path);
+            read_only = lease.read_only;
+            managed = true;
+            lease_opt = .Some(lease);
+        }
+        if meta_txt is .Some(mt) {
+            managed = true;
+            let sp = kv_get(mt, "source_path");
+            let sh = kv_get(mt, "source_hash");
+            if sp is .Some(s) {
+                if s != path {
+                    stale_opt = .Some(s.clone());
+                }
+                source_path_opt = .Some(s);
+            }
+            if sh is .Some(h) {
+                source_hash = h;
+            }
+        }
+        .Ok(ba_commands.svc.types.LineageStatus {
+            managed: managed,
+            read_only: read_only,
+            stale_path: stale_opt,
+            source_path: source_path_opt,
+            source_hash: source_hash,
+            lease: lease_opt,
+        })
+    }
+
+    fn acquire_lease(path: str, owner: str, read_only: bool) -> Result<Option<ba_commands.svc.types.EditLease>, ba_protocol.CommandError> {
+        let lp = edit_lock_path(path);
+        let mp = lineage_meta_path(path);
+        let txt_opt = read_text_if_file(lp)?;
+        let meta_opt = read_text_if_file(mp)?;
+        if txt_opt.is_none() && meta_opt.is_none() {
+            return .Ok(.None);
+        }
+        let existing_owner: str = "";
+        let existing_lease_opt: Option<ba_commands.svc.types.EditLease> = .None;
+        if txt_opt is .Some(t) {
+            let l = lease_from_lock_text(t, path);
+            existing_owner = l.owner.clone();
+            existing_lease_opt = .Some(l);
+        }
+        if existing_owner != "" {
+            if existing_owner != owner {
+                return .Err(ba_commands.jv.err_state_hint(
+                    "file is already leased by ${existing_owner}",
+                    "Release the existing lease or acquire with its owner identity.",
+                ));
+            }
+            match existing_lease_opt {
+                .Some(l) => { return .Ok(.Some(l)); }
+                .None => {}
+            }
+        }
+        let ms = now_ms_local();
+        let seed = ba_commands.jv.fnv1a64_str(0u64, "${path}:${owner}:${ms}");
+        let id = "lease-${ba_commands.jv.fmt_u64_pad(seed, 16u64)}";
+        let ro = if read_only { "1" } else { "0" };
+        let text = "kind=edit-lease\nid=${id}\npath=${path}\nowner=${owner}\nacquired_at=${ms}\nread_only=${ro}\n";
+        if !read_only {
+            ba_commands.path.ensure_parent(lp)?;
+            write_text_req(lp, text)?;
+        }
+        let lease = ba_commands.svc.types.EditLease {
+            id: id,
+            path: path.clone(),
+            owner: owner.clone(),
+            acquired_at: ms,
+            read_only: read_only,
+        };
+        .Ok(.Some(lease))
+    }
+
+    fn release_lease(lease: ba_commands.svc.types.EditLease) -> () {
+        let lp = edit_lock_path(lease.path);
+        ba_commands.path.remove_quiet(lp);
+    }
+
+    fn record_save(path: str, source_hash: str) -> Result<(), ba_protocol.CommandError> {
+        let mp = lineage_meta_path(path);
+        ba_commands.path.ensure_parent(mp)?;
+        let text = "source_path=${path}\nsource_hash=${source_hash}\n";
+        write_text_req(mp, text)
+    }
+
+    fn encode_mp4(req: ba_commands.svc.types.EncodeMp4Req) -> Result<ba_commands.svc.types.EncodeMp4Resp, ba_protocol.CommandError> {
+        if req.frame_paths.len() == 0u64 {
+            return .Err(ba_commands.jv.err_val("frames must not be empty"));
+        }
+        if !std.f64.is_finite(req.fps) || req.fps <= 0.0f64 {
+            return .Err(ba_commands.jv.err_val("fps must be positive and finite"));
+        }
+        if req.width == 0u32 || req.height == 0u32 {
+            return .Err(ba_commands.jv.err_val("output width and height must be positive"));
+        }
+        if req.codec == "" {
+            return .Err(ba_commands.jv.err_val("codec must not be empty"));
+        }
+        let nf = req.frame_paths.len();
+        for i in 0..nf {
+            let fp = req.frame_paths[i];
+            if !ba_commands.path.is_file(fp) {
+                return .Err(ba_commands.jv.err_not_found("frame file not found: ${fp}"));
+            }
+        }
+        if req.audio_path is .Some(ap) {
+            if !ba_commands.path.is_file(ap) {
+                return .Err(ba_commands.jv.err_not_found("audio file not found: ${ap}"));
+            }
+        }
+        .Err(ba_commands.jv.err_state_hint(
+            "MP4 encoding requires the ba_edit encoder layer (H.264/MP4) which is not wired in EditSvc.Ref",
+            "Provide an EditSvc layer backed by an MP4 encoder, or encode the PNG frame sequence with an external tool; no synthetic MP4 was written.",
+        ))
+    }
+
+    fn probe_audio(path: str) -> Result<(f64, u32, u32), ba_protocol.CommandError> {
+        match ba_commands.path.read_bytes(path) {
+            .Ok(b) => {
+                let bs = b.view_of();
+                match parse_wav_info(bs) {
+                    .Ok(info) => .Ok(info),
+                    .Err(e) => .Err(ba_commands.jv.err_val("invalid WAV file: ${e}")),
+                }
+            }
+            .Err(e) => .Err(ba_commands.jv.err_io("read", path, e)),
+        }
+    }
+}
+
+pub layer AssetCodecSvc.Ref: AssetCodecSvc needs { std.sys.Fs } {
+    fn draco_available() -> bool {
+        false
+    }
+
+    fn draco_encode(mesh: ba_commands.svc.types.DracoMesh, opts: ba_commands.svc.types.DracoOptions) -> Result<Vec<u8>, ba_protocol.CommandError> {
+        let vc = mesh.positions.len();
+        .Err(ba_commands.jv.err_val_hint(
+            "Draco encoding is not available in AssetCodecSvc.Ref (vertices=${vc}, pos_bits=${opts.pos_bits})",
+            "Use the meshopt codec for compressed mesh transport, or provide an AssetCodecSvc layer backed by a Draco encoder.",
+        ))
+    }
+
+    fn draco_decode(bytes: [u8]) -> Result<ba_commands.svc.types.DracoMesh, ba_protocol.CommandError> {
+        let bc = bytes.len();
+        .Err(ba_commands.jv.err_val_hint(
+            "Draco decoding is not available in AssetCodecSvc.Ref (bytes=${bc})",
+            "Use the meshopt codec for compressed mesh transport, or provide an AssetCodecSvc layer backed by a Draco decoder.",
+        ))
+    }
+
+    fn fbx_read(bytes: [u8], name: str, fps: f64) -> Result<ba_commands.assets.model.Model, ba_protocol.CommandError> {
+        let r: Result<ba_commands.assets.model.Model, ba_protocol.CommandError> = ba_commands.assets.fbx.read_at(bytes, name, fps);
+        match r {
+            .Ok(m) => .Ok(m),
+            .Err(e) => .Err(e),
+        }
+    }
+
+    fn fbx_write(model: ba_commands.assets.model.Model, path: str, fps: f64) -> Result<Vec<u8>, ba_protocol.CommandError> {
+        let r: Result<Vec<u8>, ba_protocol.CommandError> = ba_commands.assets.fbx.write_at(model, path, fps);
+        match r {
+            .Ok(b) => .Ok(b),
+            .Err(e) => .Err(e),
+        }
+    }
+}

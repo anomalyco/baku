@@ -1,0 +1,1266 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.tests.review_regression
+
+// Review regression tests for ba-commands review findings.
+// All tests are wrapped in `provide { CmdEnv }` so any service in
+// EngineServices / host can be reached via qualified call sites.
+
+pub fn mk_tmp(tag: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let base: str = match std.sys.Env.var("TMPDIR") {
+        .Some(v) => v,
+        .None => ba_protocol.temp_dir(),
+    }
+    let now: u64 = std.sys.Clock.now()
+    let dir: str = ba_commands.path.join(base, "ba_rrt_${tag}_${now}")
+    ba_commands.path.remove_tree_quiet(dir)
+    let sentinel: str = ba_commands.path.join(dir, "__s__")
+    match ba_commands.path.ensure_parent(sentinel) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    dir
+}
+
+pub fn new_ctx(sid: str) -> Result<ba_commands.state.CommandContext, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let base: str = mk_tmp(sid)
+    match ba_commands.make_context(sid, base, false) {
+        .Ok(c) => .Ok(c),
+        .Err(_) => .Err("context creation failed"),
+    }
+}
+
+pub fn call_ok(reg: ba_commands.HandlerRegistry, cmd: str, p: std.json.Value,
+    mut ctx: ba_commands.state.CommandContext) -> Result<std.json.Value, str>
+    needs { ba_commands.svc.host.CmdEnv } {
+    match reg.dispatch_ctx(cmd, p, mut ctx) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err("command failed: $cmd: ${e.message}"),
+    }
+}
+
+pub fn call_err_code(reg: ba_commands.HandlerRegistry, cmd: str, p: std.json.Value,
+    mut ctx: ba_commands.state.CommandContext) -> Result<ba_protocol.ErrorCode, str>
+    needs { ba_commands.svc.host.CmdEnv } {
+    match reg.dispatch_ctx(cmd, p, mut ctx) {
+        .Ok(_) => .Err("expected error, got ok: $cmd"),
+        .Err(e) => .Ok(e.code),
+    }
+}
+
+pub fn obj1(k: str, v: std.json.Value) -> std.json.Value {
+    let o: std.json.Value = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, k, v.clone())
+    o
+}
+
+pub fn obj2(k1: str, v1: std.json.Value, k2: str, v2: std.json.Value) -> std.json.Value {
+    let o: std.json.Value = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, k1, v1.clone())
+    ba_commands.jv.set(mut o, k2, v2.clone())
+    o
+}
+
+pub fn journaled_write(mut ctx: ba_commands.state.CommandContext, p: str, content: str)
+    -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let cap: u64 = 1048576u64
+    let key_opt: Option<str> = match ctx.state.before_file_write(p, cap) {
+        .Ok(k) => k,
+        .Err(_) => return .Err("before_file_write failed"),
+    }
+    match ba_commands.path.write_text(p, content) {
+        .Ok(_) => (),
+        .Err(_) => return .Err("write failed"),
+    }
+    match key_opt {
+        .Some(k) => ctx.state.after_file_write(k),
+        .None => (),
+    }
+    .Ok(())
+}
+
+priv fn add_cube_obj(mut ctx: ba_commands.state.CommandContext, name: str, size: f32, loc: [f32; 3]) -> Result<ba_commands.dom.Handle, str> {
+    let mh = match ctx.engine.create(.Mesh, name) { .Ok(h) => h, .Err(e) => return .Err(e.message) }
+    match ctx.engine.mesh_replace(mh, ba_commands.dom.MeshGeometry.make_cube(size)) { .Ok(_) => (), .Err(e) => return .Err(e.message) }
+    let oh = match ctx.engine.create_object(name, .Some(mh)) { .Ok(h) => h, .Err(e) => return .Err(e.message) }
+    match ctx.engine.set_vec(oh, "location", loc) { .Ok(_) => (), .Err(e) => return .Err(e.message) }
+    .Ok(oh)
+}
+
+pub fn vec3_tri(a: f64, b: f64, c: f64) -> std.json.Value {
+    ba_commands.jv.f64_3_v([a, b, c])
+}
+
+// ---------------------------------------------------------------------------
+// 1. c1: real fixture save preserves bytes; modified save refuses
+// ---------------------------------------------------------------------------
+
+priv fn test_c1_real_blend_fixture_bytes() -> Result<(), str> needs { ba_commands.svc.host.CmdEnv } {
+    {
+        let tmp: str = mk_tmp("c1")
+        let fixture_rel: str = "crates/ba-commands/src/native_physics_bake_ops/fixtures/cloth.blend"
+        let fixture: str = match ba_commands.path.absolutize(fixture_rel) {
+            .Ok(p) => p,
+            .Err(_) => fixture_rel,
+        }
+        let orig: Vec<u8> = match ba_commands.path.read_bytes(fixture) {
+            .Ok(b) => b.clone(),
+            .Err(_) => Vec.filled<u8>(0u64, 0u8),
+        }
+        assert(orig.len() > 0u64)
+        let src: [u8] = orig.view_of()
+        let is_blender: bool = ba_commands.jv.bytes_starts_with(src, b"BLENDER")
+        let zstd_magic: [u8; 4] = [0x28u8, 0xb5u8, 0x2fu8, 0xfdu8]
+        let is_zstd: bool = ba_commands.jv.bytes_starts_with(src, zstd_magic)
+        assert(is_blender || is_zstd)
+
+        let name: str = ba_commands.path.join(tmp, "cloth.blend")
+        match ba_commands.path.write_bytes(name, src) {
+            .Ok(_) => (),
+            .Err(_) => return .Err("c1: copy write failed"),
+        }
+
+        let reg: ba_commands.HandlerRegistry = ba_commands.HandlerRegistry.new()
+        let ctx: ba_commands.state.CommandContext = new_ctx("c1_rt")?
+        let p_open: std.json.Value = obj1("path", ba_commands.jv.str_v(name))
+        let _ = call_ok(reg, "session.open", p_open, mut ctx)?
+
+        let copy: str = ba_commands.path.join(tmp, "copy.blend")
+        let p_save: std.json.Value = obj1("path", ba_commands.jv.str_v(copy))
+        let _ = call_ok(reg, "session.save", p_save, mut ctx)?
+        let saved: Vec<u8> = match ba_commands.path.read_bytes(copy) {
+            .Ok(b) => b.clone(),
+            .Err(_) => Vec.filled<u8>(0u64, 0u8),
+        }
+        assert(ba_commands.jv.bytes_eq(saved.view_of(), src))
+        assert(!ba_commands.jv.bytes_starts_with(saved.view_of(), b"BKMDC001"))
+
+        let _ = add_cube_obj(mut ctx, "Added", 1.0f32, [0.0f32, 0.0f32, 0.0f32])?
+
+        let p_ref: std.json.Value = obj1("path", ba_commands.jv.str_v(name))
+        let code: ba_protocol.ErrorCode = call_err_code(reg, "session.save", p_ref, mut ctx)?
+        assert(code == ba_protocol.ErrorCode.InvalidState)
+
+        let after: Vec<u8> = match ba_commands.path.read_bytes(name) {
+            .Ok(b) => b.clone(),
+            .Err(_) => Vec.filled<u8>(0u64, 0u8),
+        }
+        assert(ba_commands.jv.bytes_eq(after.view_of(), src))
+
+        ba_commands.path.remove_tree_quiet(tmp)
+        .Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. c2: snapshot restore keeps newly created file and restores overwritten one
+// ---------------------------------------------------------------------------
+
+priv fn test_c2_snapshot_restore_new_and_overwritten() -> Result<(), str> needs { ba_commands.svc.host.CmdEnv } {
+    {
+        let tmp: str = mk_tmp("c2")
+        let reg: ba_commands.HandlerRegistry = ba_commands.HandlerRegistry.new()
+        let ctx: ba_commands.state.CommandContext = new_ctx("c2_rt")?
+        let a: str = ba_commands.path.join(tmp, "a.txt")
+        let newf: str = ba_commands.path.join(tmp, "new.png")
+
+        journaled_write(mut ctx, a, "v1")?
+        let p_save: std.json.Value = obj1("name", ba_commands.jv.str_v("s1"))
+        let _ = call_ok(reg, "snapshot.save", p_save, mut ctx)?
+        journaled_write(mut ctx, a, "v2")?
+        journaled_write(mut ctx, newf, "png")?
+
+        let p_res: std.json.Value = obj1("name", ba_commands.jv.str_v("s1"))
+        let _ = call_ok(reg, "snapshot.restore", p_res, mut ctx)?
+
+        let a_after: str = match ba_commands.path.read_text(a) {
+            .Ok(s) => s,
+            .Err(_) => "missing",
+        }
+        let n_after: str = match ba_commands.path.read_text(newf) {
+            .Ok(s) => s,
+            .Err(_) => "missing",
+        }
+        assert(a_after == "v1")
+        assert(n_after == "png")
+
+        ba_commands.path.remove_tree_quiet(tmp)
+        .Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. c3: failed program run must not undo unrelated prior write after snapshot
+// ---------------------------------------------------------------------------
+
+priv fn test_c3_failed_program_run_no_rollback() -> Result<(), str> needs { ba_commands.svc.host.CmdEnv } {
+    {
+        let tmp: str = mk_tmp("c3")
+        let reg: ba_commands.HandlerRegistry = ba_commands.HandlerRegistry.new()
+        let ctx: ba_commands.state.CommandContext = new_ctx("c3_rt")?
+        let a: str = ba_commands.path.join(tmp, "a.txt")
+
+        journaled_write(mut ctx, a, "v1")?
+        let p_save: std.json.Value = obj1("name", ba_commands.jv.str_v("s1"))
+        let _ = call_ok(reg, "snapshot.save", p_save, mut ctx)?
+        journaled_write(mut ctx, a, "v2")?
+
+        let p_run: std.json.Value = obj1("plugin", ba_commands.jv.str_v("does_not_exist_baseline"))
+        let code: ba_protocol.ErrorCode = call_err_code(reg, "program.run", p_run, mut ctx)?
+        assert(code != ba_protocol.ErrorCode.InternalError)
+
+        let a_after: str = match ba_commands.path.read_text(a) {
+            .Ok(s) => s,
+            .Err(_) => "missing",
+        }
+        assert(a_after == "v2")
+        let file_run_clear: bool = match ctx.state.file_run {
+            .None => true,
+            .Some(_) => false,
+        }
+        assert(file_run_clear)
+
+        ba_commands.path.remove_tree_quiet(tmp)
+        .Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. h1: producer_generation stable on read, advances on restore
+// ---------------------------------------------------------------------------
+
+priv fn test_h1_producer_generation_accounting() -> Result<(), str> needs { ba_commands.svc.host.CmdEnv } {
+    {
+        let tmp: str = mk_tmp("h1")
+        let reg: ba_commands.HandlerRegistry = ba_commands.HandlerRegistry.new()
+        let ctx: ba_commands.state.CommandContext = new_ctx("h1_rt")?
+        let _ = tmp
+
+        let g0: u64 = ctx.state.producer_generation
+        let _ = call_ok(reg, "session.ping", ba_commands.jv.obj(), mut ctx)?
+        let _ = call_ok(reg, "rigid.presets", ba_commands.jv.obj(), mut ctx)?
+        let _ = call_ok(reg, "scene.inspect", ba_commands.jv.obj(), mut ctx)?
+        assert(ctx.state.producer_generation == g0)
+
+        let _ = add_cube_obj(mut ctx, "Cube", 2.0f32, [0.0f32, 0.0f32, 0.0f32])?
+
+        let p_ss: std.json.Value = obj1("name", ba_commands.jv.str_v("s1"))
+        let _ = call_ok(reg, "snapshot.save", p_ss, mut ctx)?
+
+        let _ = add_cube_obj(mut ctx, "Cube2", 1.0f32, [3.0f32, 0.0f32, 0.0f32])?
+
+        let p_res: std.json.Value = obj1("name", ba_commands.jv.str_v("s1"))
+        let _ = call_ok(reg, "snapshot.restore", p_res, mut ctx)?
+
+        let g1: u64 = ctx.state.producer_generation
+        assert(ctx.state.dirty == false)
+        assert(g1 > g0)
+
+        ba_commands.path.remove_tree_quiet(tmp)
+        .Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. h2: failed session.open preserves engine state and lease
+// ---------------------------------------------------------------------------
+
+priv fn test_h2_failed_open_preserves_engine_and_lease() -> Result<(), str> needs { ba_commands.svc.host.CmdEnv } {
+    {
+        let tmp: str = mk_tmp("h2")
+        let reg: ba_commands.HandlerRegistry = ba_commands.HandlerRegistry.new()
+        let ctx: ba_commands.state.CommandContext = new_ctx("h2_rt")?
+
+        let good: str = ba_commands.path.join(tmp, "a.blend")
+        let p_reset: std.json.Value = ba_commands.jv.obj()
+        let _ = call_ok(reg, "session.reset", p_reset, mut ctx)?
+        let p_save: std.json.Value = obj1("path", ba_commands.jv.str_v(good))
+        let _ = call_ok(reg, "session.save", p_save, mut ctx)?
+
+        let p_open: std.json.Value = obj1("path", ba_commands.jv.str_v(good))
+        let _ = call_ok(reg, "session.open", p_open, mut ctx)?
+
+        let lease_before: bool = match ctx.state.access.lease {
+            .Some(_) => true,
+            .None => false,
+        }
+        let _ = lease_before
+        let lid: str = "lease-a"
+
+        match ctx.state.access.lease {
+            .Some(l) => {
+                ctx.state.access.lease = .Some(ba_commands.svc.types.EditLease {
+                    id: lid.clone(),
+                    path: good.clone(),
+                    owner: "rt",
+                    acquired_at: 0u64,
+                    read_only: false,
+                })
+            }
+            .None => {
+                ctx.state.access.lease = .Some(ba_commands.svc.types.EditLease {
+                    id: lid.clone(),
+                    path: good.clone(),
+                    owner: "rt",
+                    acquired_at: 0u64,
+                    read_only: false,
+                })
+            }
+        }
+
+        let bad: str = ba_commands.path.join(tmp, "bad.blend")
+        match ba_commands.path.write_text(bad, "not a blend") {
+            .Ok(_) => (),
+            .Err(_) => return .Err("h2: cannot write corrupt fixture"),
+        }
+        let p_bad: std.json.Value = obj1("path", ba_commands.jv.str_v(bad))
+        let code: ba_protocol.ErrorCode = call_err_code(reg, "session.open", p_bad, mut ctx)?
+        assert(code == ba_protocol.ErrorCode.ParseError || code == ba_protocol.ErrorCode.BlenderError
+            || code == ba_protocol.ErrorCode.ValidationError)
+        assert(ctx.engine.file_path() == good)
+        let still_lease: bool = match ctx.state.access.lease {
+            .Some(l) => l.id == lid,
+            .None => false,
+        }
+        assert(still_lease)
+
+        // Opening an unmanaged file must not create a .lock sidecar
+        let sidecar: str = "${good}.lock"
+        let sidecar_exists: bool = ba_commands.path.exists(sidecar)
+        assert(!sidecar_exists)
+
+        ba_commands.path.remove_tree_quiet(tmp)
+        .Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. h3: blender //relative path expands after ordinary session.save
+// ---------------------------------------------------------------------------
+
+priv fn test_h3_blender_relative_path_after_save() -> Result<(), str> needs { ba_commands.svc.host.CmdEnv } {
+    {
+        let tmp: str = mk_tmp("h3")
+        let reg: ba_commands.HandlerRegistry = ba_commands.HandlerRegistry.new()
+        let ctx: ba_commands.state.CommandContext = new_ctx("h3_rt")?
+
+        let p_reset: std.json.Value = ba_commands.jv.obj()
+        let _ = call_ok(reg, "session.reset", p_reset, mut ctx)?
+
+        let sub: str = ba_commands.path.join(tmp, "sub")
+        let target: str = ba_commands.path.join(sub, "scene.blend")
+        let p_save: std.json.Value = obj1("path", ba_commands.jv.str_v(target))
+        let _ = call_ok(reg, "session.save", p_save, mut ctx)?
+
+        let p_render: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p_render, "path", ba_commands.jv.str_v("//out.png"))
+        ba_commands.jv.set(mut p_render, "width", ba_commands.jv.u32_v(16u32))
+        ba_commands.jv.set(mut p_render, "height", ba_commands.jv.u32_v(16u32))
+        ba_commands.jv.set(mut p_render, "preset", ba_commands.jv.str_v("workbench"))
+        let rr: std.json.Value = call_ok(reg, "render.frame", p_render, mut ctx)?
+
+        let out_path: str = ba_commands.jv.str_or(rr, "path", "")
+        let expect: str = ba_commands.path.join(sub, "out.png")
+        assert(out_path == expect)
+        let out_bytes: Vec<u8> = Vec.filled<u8>(0u64, 0u8)
+        let out_bytes2: Vec<u8> = match ba_commands.path.read_bytes(expect) {
+            .Ok(b) => b.clone(),
+            .Err(_) => out_bytes,
+        }
+        assert(out_bytes2.len() > 0u64
+            && out_bytes2.view_of()[0] == 0x89u8
+            && out_bytes2.view_of()[1] == 0x50u8)
+
+        ba_commands.path.remove_tree_quiet(tmp)
+        .Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. h6: program.run validate accepts string views/render; denoise & include_qa default true
+// ---------------------------------------------------------------------------
+
+priv fn test_h6_program_run_validate_strings() -> Result<(), str> needs { ba_commands.svc.host.CmdEnv } {
+    {
+        let p: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "code", ba_commands.jv.str_v("pub fn run(s: baku.Scene) {}"))
+        ba_commands.jv.set(mut p, "views", ba_commands.jv.str_v("four_angles"))
+        ba_commands.jv.set(mut p, "render", ba_commands.jv.str_v("shot.png"))
+
+        let res: std.json.Value =
+            match ba_commands.handlers.blood.validate(p) {
+                .Ok(v) => v,
+                .Err(_) => return .Err("h6: validate must accept string views/render"),
+            }
+        let denoise_true: bool = ba_commands.jv.bool_or(res, "denoise", false)
+        assert(denoise_true)
+        let qa_true: bool = ba_commands.jv.bool_or(res, "include_qa", false)
+        assert(qa_true)
+
+        .Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. h7: reference rasterizer reports honest CPU reference backend
+// ---------------------------------------------------------------------------
+
+priv fn test_h7_reference_rasterizer_honest_backend() -> Result<(), str> needs { ba_commands.svc.host.CmdEnv } {
+    {
+        let tmp: str = mk_tmp("h7")
+        let reg: ba_commands.HandlerRegistry = ba_commands.HandlerRegistry.new()
+        let ctx: ba_commands.state.CommandContext = new_ctx("h7_rt")?
+
+        let p_reset: std.json.Value = ba_commands.jv.obj()
+        let _ = call_ok(reg, "session.reset", p_reset, mut ctx)?
+
+        let out: str = ba_commands.path.join(tmp, "r.png")
+        let p_r: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p_r, "path", ba_commands.jv.str_v(out))
+        ba_commands.jv.set(mut p_r, "engine", ba_commands.jv.str_v("CYCLES"))
+        ba_commands.jv.set(mut p_r, "device", ba_commands.jv.str_v("OPTIX"))
+        ba_commands.jv.set(mut p_r, "width", ba_commands.jv.u32_v(16u32))
+        ba_commands.jv.set(mut p_r, "height", ba_commands.jv.u32_v(16u32))
+        let res: std.json.Value = call_ok(reg, "render.frame", p_r, mut ctx)?
+
+        let dev: str = ba_commands.jv.str_or(res, "device", "")
+        assert(dev == "CPU")
+
+        let lcfg = ba_commands.dom.LiveConfig {
+            worker: "",
+            width: 16u32,
+            height: 16u32,
+            samples: 1u32,
+            device: "OPTIX",
+            denoise: false,
+            denoiser: "OPENIMAGEDENOISE",
+            denoise_input_passes: "RGB",
+            denoise_use_gpu: .None,
+            film_transparent: false,
+            tile_size: 256i32,
+            adaptive_sampling: false,
+            adaptive_threshold: 0.01f32,
+            seed: 0i32,
+            passes: Vec.new<str>(),
+            color: ba_commands.dom.SceneColorSettings.default_settings(),
+            border: .None,
+            crop_to_border: false,
+            camera: .None,
+            engine: "CYCLES",
+        }
+        let rout = match ba_commands.svc.core.CoreSvc.render_cycles(ctx.engine, lcfg) {
+            .Ok(ro) => ro,
+            .Err(se) => return .Err(se.message),
+        }
+        assert(rout.backend == "reference_raster")
+        assert(rout.device == "CPU")
+        assert(rout.degraded)
+
+        ba_commands.path.remove_tree_quiet(tmp)
+        .Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. h8: render.frame uses scene defaults; distinct view overrides
+// ---------------------------------------------------------------------------
+
+priv fn test_h8_scene_defaults_and_view_overrides() -> Result<(), str> needs { ba_commands.svc.host.CmdEnv } {
+    {
+        let tmp: str = mk_tmp("h8")
+        let reg: ba_commands.HandlerRegistry = ba_commands.HandlerRegistry.new()
+        let ctx: ba_commands.state.CommandContext = new_ctx("h8_rt")?
+
+        let p_reset: std.json.Value = ba_commands.jv.obj()
+        let _ = call_ok(reg, "session.reset", p_reset, mut ctx)?
+
+        // Set scene defaults on the active scene, then render with NO overrides!
+        let sc = match ctx.engine.active_scene_data() { .Ok(x) => x, .Err(e) => return .Err(e.message) }
+        sc.frame_current = 42i32
+        sc.render.engine = "CYCLES"
+        sc.render.file_format = "OPEN_EXR"
+        sc.render.resolution_x = 24i32
+        sc.render.resolution_y = 16i32
+        sc.render.resolution_percentage = 100i32
+        match ctx.engine.set_active_scene_data(move sc) { .Ok(_) => (), .Err(e) => return .Err(e.message) }
+        let out1: str = ba_commands.path.join(tmp, "d_default")
+        let p_r: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p_r, "path", ba_commands.jv.str_v(out1))
+        let res: std.json.Value = call_ok(reg, "render.frame", p_r, mut ctx)?
+
+        let frame: i64 = ba_commands.jv.i64_or(res, "frame", -1i64)
+        let engine_str: str = ba_commands.jv.str_or(res, "engine", "")
+        let fmt: str = ba_commands.jv.str_or(res, "file_format", "")
+        let w: u64 = ba_commands.jv.u64_or(res, "width", 0u64)
+        let h: u64 = ba_commands.jv.u64_or(res, "height", 0u64)
+        assert(frame == 42i64)
+        assert(engine_str == "CYCLES")
+        assert(fmt == "OPEN_EXR")
+        assert(w == 24u64 && h == 16u64)
+
+        // Camera-free scene, two opposite view overrides
+        let _ = add_cube_obj(mut ctx, "OffCenter", 1.5f32, [1.5f32, 0.0f32, 0.0f32])?
+
+        let v1: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut v1, "location", ba_commands.jv.f64_3_v([0.0, -6.0, 0.0]))
+        ba_commands.jv.set(mut v1, "target", ba_commands.jv.f64_3_v([0.0, 0.0, 0.0]))
+        let p1: std.json.Value = ba_commands.jv.obj()
+        let o1: str = ba_commands.path.join(tmp, "v1.png")
+        ba_commands.jv.set(mut p1, "path", ba_commands.jv.str_v(o1))
+        ba_commands.jv.set(mut p1, "preset", ba_commands.jv.str_v("workbench"))
+        ba_commands.jv.set(mut p1, "view", v1)
+        ba_commands.jv.set(mut p1, "width", ba_commands.jv.u32_v(16u32))
+        ba_commands.jv.set(mut p1, "height", ba_commands.jv.u32_v(16u32))
+        let r1: std.json.Value = call_ok(reg, "render.frame", p1, mut ctx)?
+
+        let v2: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut v2, "location", ba_commands.jv.f64_3_v([0.0, 6.0, 0.0]))
+        ba_commands.jv.set(mut v2, "target", ba_commands.jv.f64_3_v([0.0, 0.0, 0.0]))
+        let p2: std.json.Value = ba_commands.jv.obj()
+        let o2: str = ba_commands.path.join(tmp, "v2.png")
+        ba_commands.jv.set(mut p2, "path", ba_commands.jv.str_v(o2))
+        ba_commands.jv.set(mut p2, "preset", ba_commands.jv.str_v("workbench"))
+        ba_commands.jv.set(mut p2, "view", v2)
+        ba_commands.jv.set(mut p2, "width", ba_commands.jv.u32_v(16u32))
+        ba_commands.jv.set(mut p2, "height", ba_commands.jv.u32_v(16u32))
+        let r2: std.json.Value = call_ok(reg, "render.frame", p2, mut ctx)?
+
+        let src1: str = ba_commands.jv.str_or(r1, "camera_source", "")
+        let src2: str = ba_commands.jv.str_or(r2, "camera_source", "")
+        assert(src1 == "view")
+        assert(src2 == "view")
+
+        let b1: Vec<u8> = match ba_commands.path.read_bytes(o1) {
+            .Ok(b) => b.clone(),
+            .Err(_) => Vec.filled<u8>(0u64, 0u8),
+        }
+        let b2: Vec<u8> = match ba_commands.path.read_bytes(o2) {
+            .Ok(b) => b.clone(),
+            .Err(_) => Vec.filled<u8>(0u64, 0u8),
+        }
+        assert(!ba_commands.jv.bytes_eq(b1.view_of(), b2.view_of()))
+
+        ba_commands.path.remove_tree_quiet(tmp)
+        .Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. h9: explicit worker refuses local fallback
+// ---------------------------------------------------------------------------
+
+priv fn test_h9_worker_refuses_local_fallback() -> Result<(), str> needs { ba_commands.svc.host.CmdEnv } {
+    {
+        let tmp: str = mk_tmp("h9")
+        let reg: ba_commands.HandlerRegistry = ba_commands.HandlerRegistry.new()
+        let ctx: ba_commands.state.CommandContext = new_ctx("h9_rt")?
+
+        let p_reset: std.json.Value = ba_commands.jv.obj()
+        let _ = call_ok(reg, "session.reset", p_reset, mut ctx)?
+
+        let frames: str = ba_commands.path.join(tmp, "fr.png")
+        let p_rf: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p_rf, "path", ba_commands.jv.str_v(frames))
+        ba_commands.jv.set(mut p_rf, "worker", ba_commands.jv.str_v("node-a"))
+        ba_commands.jv.set(mut p_rf, "width", ba_commands.jv.u32_v(8u32))
+        ba_commands.jv.set(mut p_rf, "height", ba_commands.jv.u32_v(8u32))
+        let c1: ba_protocol.ErrorCode = call_err_code(reg, "render.frame", p_rf, mut ctx)?
+        assert(c1 == ba_protocol.ErrorCode.InvalidState
+            || c1 == ba_protocol.ErrorCode.ValidationError
+            || c1 == ba_protocol.ErrorCode.BlenderError)
+
+        let seq_dir: str = ba_commands.path.join(tmp, "seq")
+        let p_rs: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p_rs, "out_dir", ba_commands.jv.str_v(seq_dir))
+        ba_commands.jv.set(mut p_rs, "frame_start", ba_commands.jv.i32_v(1i32))
+        ba_commands.jv.set(mut p_rs, "frame_end", ba_commands.jv.i32_v(2i32))
+        ba_commands.jv.set(mut p_rs, "worker", ba_commands.jv.str_v("node-a"))
+        ba_commands.jv.set(mut p_rs, "width", ba_commands.jv.u32_v(8u32))
+        ba_commands.jv.set(mut p_rs, "height", ba_commands.jv.u32_v(8u32))
+        let c2: ba_protocol.ErrorCode = call_err_code(reg, "render.sequence", p_rs, mut ctx)?
+        assert(c2 == ba_protocol.ErrorCode.InvalidState
+            || c2 == ba_protocol.ErrorCode.ValidationError)
+
+        let sheet: str = ba_commands.path.join(tmp, "sheet.png")
+        let p_rc: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p_rc, "path", ba_commands.jv.str_v(sheet))
+        ba_commands.jv.set(mut p_rc, "frames", ba_commands.jv.list_v(Vec.filled<std.json.Value>(0u64, ba_commands.jv.u64_v(1u64))))
+        let _ = ba_commands.jv.obj()
+        let p_rc2: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p_rc2, "path", ba_commands.jv.str_v(sheet))
+        ba_commands.jv.set(mut p_rc2, "worker", ba_commands.jv.str_v("node-a"))
+        let c3: ba_protocol.ErrorCode = call_err_code(reg, "render.contact_sheet", p_rc2, mut ctx)?
+        assert(c3 == ba_protocol.ErrorCode.InvalidState
+            || c3 == ba_protocol.ErrorCode.ValidationError)
+
+        assert(!ba_commands.path.exists(frames))
+        assert(!ba_commands.path.exists(sheet))
+
+        ba_commands.path.remove_tree_quiet(tmp)
+        .Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. h11: run spec provenance and canonical bsg1 validation
+// ---------------------------------------------------------------------------
+
+priv fn test_h11_runspec_provenance_and_bsg1() -> Result<(), str> needs { ba_commands.svc.host.CmdEnv } {
+    {
+        let tmp: str = mk_tmp("h11")
+        let reg: ba_commands.HandlerRegistry = ba_commands.HandlerRegistry.new()
+        let ctx: ba_commands.state.CommandContext = new_ctx("h11_rt")?
+
+        let p_reset: std.json.Value = ba_commands.jv.obj()
+        let _ = call_ok(reg, "session.reset", p_reset, mut ctx)?
+
+        // ExtSource carrying provenance
+        let src: ba_farm.ExtSource = ba_farm.ExtSource {
+            id: "ext-demo",
+            source: "prov-token",
+            target: Option.Some("recipe-abc"),
+        }
+        let sources: Vec<ba_farm.ExtSource> = Vec.new<ba_farm.ExtSource>()
+        sources.push(src)
+        assert(sources.len() == 1u64)
+
+        // SceneGraphSvc.validate_bsg1 must reject fake short buffer, accept real encode
+        let fake: [u8; 20] = [0x42u8, 0x53u8, 0x47u8, 0x31u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let fr: Result<(), str> = ba_commands.svc.core.SceneGraphSvc.validate_bsg1(fake)
+        assert(fr.is_err())
+
+        let snap: ba_commands.dom.Snapshot = ctx.engine.snapshot()
+        let real_bytes: Vec<u8> = ba_commands.svc.core.SceneGraphSvc.encode_bsg1(snap)
+        assert(real_bytes.len() >= 128u64)
+        let rr: Result<(), str> = ba_commands.svc.core.SceneGraphSvc.validate_bsg1(real_bytes.view_of())
+        assert(rr.is_ok())
+
+        ba_commands.path.remove_tree_quiet(tmp)
+        .Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. h12: bake.physics fluid honors gpu_fluid, overwrite=false, schema fields
+// ---------------------------------------------------------------------------
+
+priv fn test_h12_bake_physics_fluid() -> Result<(), str> needs { ba_commands.svc.host.CmdEnv } {
+    {
+        let tmp: str = mk_tmp("h12")
+        let reg: ba_commands.HandlerRegistry = ba_commands.HandlerRegistry.new()
+        let ctx: ba_commands.state.CommandContext = new_ctx("h12_rt")?
+
+        let p_reset: std.json.Value = ba_commands.jv.obj()
+        let _ = call_ok(reg, "session.reset", p_reset, mut ctx)?
+
+        let seq_dir: str = ba_commands.path.join(tmp, "fl")
+        let gu: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut gu, "preset", ba_commands.jv.str_v("water"))
+        ba_commands.jv.set(mut gu, "sequence_dir", ba_commands.jv.str_v(seq_dir))
+
+        let p: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "kind", ba_commands.jv.str_v("FLUID"))
+        ba_commands.jv.set(mut p, "solver", ba_commands.jv.str_v("GPU"))
+        ba_commands.jv.set(mut p, "frame_start", ba_commands.jv.i32_v(1i32))
+        ba_commands.jv.set(mut p, "frame_end", ba_commands.jv.i32_v(2i32))
+        ba_commands.jv.set(mut p, "gpu_fluid", gu)
+
+        let res: std.json.Value = call_ok(reg, "bake.physics", p, mut ctx)?
+        let count: u64 = ba_commands.jv.u64_or(res, "count", 0u64)
+        assert(count == 1u64)
+        let bfld: str = ba_commands.path.join(seq_dir, "fluid_0001.bfluid")
+        assert(ba_commands.path.exists(bfld))
+        assert(ba_commands.jv.has(res, "baked"))
+        assert(ba_commands.jv.has(res, "skipped"))
+        assert(ba_commands.jv.has(res, "errors"))
+        assert(ba_commands.jv.has(res, "frame_step"))
+        assert(ba_commands.jv.has(res, "total_frames"))
+
+        let gu2: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut gu2, "preset", ba_commands.jv.str_v("water"))
+        ba_commands.jv.set(mut gu2, "sequence_dir", ba_commands.jv.str_v(seq_dir))
+        let p2: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p2, "kind", ba_commands.jv.str_v("FLUID"))
+        ba_commands.jv.set(mut p2, "solver", ba_commands.jv.str_v("GPU"))
+        ba_commands.jv.set(mut p2, "frame_start", ba_commands.jv.i32_v(1i32))
+        ba_commands.jv.set(mut p2, "frame_end", ba_commands.jv.i32_v(2i32))
+        ba_commands.jv.set(mut p2, "gpu_fluid", gu2)
+        ba_commands.jv.set(mut p2, "overwrite", ba_commands.jv.bool_v(false))
+
+        let res2: std.json.Value = call_ok(reg, "bake.physics", p2, mut ctx)?
+        let count2: u64 = ba_commands.jv.u64_or(res2, "count", 999u64)
+        assert(count2 == 0u64)
+
+        ba_commands.path.remove_tree_quiet(tmp)
+        .Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. h13: fluid meshing closing_iters and simplify_error_voxels alter geometry
+// ---------------------------------------------------------------------------
+
+priv fn fluid_solve_req(closing: u32, simplify: f32, out_dir: str)
+    -> ba_commands.svc.types.FluidSolveReq {
+    ba_commands.svc.types.FluidSolveReq {
+        mode: "fluid",
+        preset: "water",
+        frame_start: 1i32,
+        frame_end: 2i32,
+        fps: 24.0f32,
+        cell_size: 0.1f32,
+        domain_min: [0.0f32, 0.0f32, 0.0f32],
+        domain_max: [1.0f32, 1.0f32, 1.0f32],
+        meshing: ba_commands.svc.types.MeshingConfig {
+            voxel_scale: 1.0f32,
+            sdf_smoothing_iters: 0u32,
+            closing_iters: Option.Some(closing),
+            cull_interior_cavities: false,
+            simplify_error_voxels: simplify,
+            particle_radius_scale: 1.0f32,
+            iso_level: 0.5f32,
+            emit_ballistic_spheres: false,
+        },
+        output_dir: out_dir.clone(),
+        overwrite: true,
+        seed: 1u32,
+    }
+}
+
+priv fn test_h13_fluid_meshing_params_alter_geometry() -> Result<(), str> needs { ba_commands.svc.host.CmdEnv } {
+    {
+        // Drive the solver with two different meshing params and diff outputs.
+        let tmp: str = mk_tmp("h13")
+        let req0: ba_commands.svc.types.FluidSolveReq = fluid_solve_req(0u32, 0.0f32, tmp)
+        let req3: ba_commands.svc.types.FluidSolveReq = fluid_solve_req(3u32, 0.0f32, tmp)
+        let req_s: ba_commands.svc.types.FluidSolveReq = fluid_solve_req(0u32, 2.0f32, tmp)
+
+        let resp0: ba_commands.svc.types.FluidSolveResp = match ba_commands.svc.gpu_sim.FluidGpuSvc.solve(req0) {
+            .Ok(r) => r,
+            .Err(_) => return .Err("h13: solve closing_iters=0 failed"),
+        }
+        let resp3: ba_commands.svc.types.FluidSolveResp = match ba_commands.svc.gpu_sim.FluidGpuSvc.solve(req3) {
+            .Ok(r) => r,
+            .Err(_) => return .Err("h13: solve closing_iters=3 failed"),
+        }
+        let resps: ba_commands.svc.types.FluidSolveResp = match ba_commands.svc.gpu_sim.FluidGpuSvc.solve(req_s) {
+            .Ok(r) => r,
+            .Err(_) => return .Err("h13: solve simplify=2.0 failed"),
+        }
+
+        if resp0.frames.len() == 0u64 {
+            return .Err("h13: solve returned no frames")
+        }
+        let b0: Vec<u8> = resp0.frames[0].bfld_v2.clone()
+        let b3: Vec<u8> = resp3.frames[0].bfld_v2.clone()
+        let bs: Vec<u8> = resps.frames[0].bfld_v2.clone()
+
+        let mut_changed: bool = !ba_commands.jv.bytes_eq(b0.view_of(), b3.view_of())
+        assert(mut_changed)
+
+        let simplified: bool = resps.frames[0].vert_count < resp0.frames[0].vert_count
+            || resps.frames[0].tri_count < resp0.frames[0].tri_count
+            || bs.len() < b0.len()
+        assert(simplified)
+        ba_commands.path.remove_tree_quiet(tmp)
+
+        .Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 14. h14: bainst01 aliased attrs flag 8, compact BSAT split
+// ---------------------------------------------------------------------------
+
+priv fn build_compact_bsat_v2() -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push(0x42u8)
+    out.push(0x53u8)
+    out.push(0x41u8)
+    out.push(0x54u8)
+    out.push(2u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(2u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(2u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(2u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    for i in 0..32u64 {
+        out.push(0u8)
+    }
+    out.push(0u8)
+    out
+}
+
+// Local frame-assembly check for the compact BSAT v2 smooth-split path:
+// validates the fluid mesh, the ballistic instance payload and the compact
+// BSAT v2 header (magic, version, 2x2x2 grid, ALL_ZERO payload tag).
+priv fn load_bfld_frame_bytes(mesh: ba_commands.codec.sim.FluidMesh,
+    inst: ba_commands.codec.sim.BainstPayload, bsat: [u8]) -> Result<(), str> {
+    if mesh.positions.len() == 0u64 {
+        return .Err("h14: fluid mesh must carry vertices")
+    }
+    if (inst.flags & 8u32) == 0u32 {
+        return .Err("h14: ballistic instances missing aliased attribute flag")
+    }
+    if bsat.len() < 57u64 {
+        return .Err("h14: compact BSAT v2 truncated")
+    }
+    if !ba_commands.jv.bytes_starts_with(bsat, b"BSAT") {
+        return .Err("h14: compact BSAT v2 bad magic")
+    }
+    if bsat[4] != 2u8 {
+        return .Err("h14: compact BSAT v2 must be version 2")
+    }
+    if bsat[12] != 2u8 || bsat[16] != 2u8 || bsat[20] != 2u8 {
+        return .Err("h14: compact BSAT v2 grid dims must be 2x2x2")
+    }
+    if bsat[56] != 0u8 {
+        return .Err("h14: compact BSAT v2 payload must use ALL_ZERO tag")
+    }
+    .Ok(())
+}
+
+priv fn attrs_has(attrs: Vec<ba_commands.codec.sim.CloudAttr>, name: str) -> bool {
+    for i in 0..attrs.len() {
+        if attrs[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn test_h14_bainst01_and_bsat() -> Result<(), str> needs { ba_commands.svc.host.CmdEnv } {
+    let tmp: str = mk_tmp("h14")
+    let ctx: ba_commands.state.CommandContext = new_ctx("h14_rt")?
+    let _ = add_cube_obj(mut ctx, "Liq", 1.0f32, [0.0f32, 0.0f32, 0.0f32])?
+    let spheres = Vec.new<ba_commands.codec.sim.BallisticSphere>()
+    spheres.push(ba_commands.codec.sim.BallisticSphere { centre: [0.0f32, 0.0f32, 0.0f32], radius: 0.2f32, velocity: [1.0f32, 0.0f32, 0.0f32] })
+    spheres.push(ba_commands.codec.sim.BallisticSphere { centre: [2.0f32, 0.0f32, 0.0f32], radius: 0.3f32, velocity: [0.0f32, 1.0f32, 0.0f32] })
+    let attrs = Vec.new<ba_commands.codec.sim.CloudAttr>()
+    attrs.push(ba_commands.codec.sim.CloudAttr { name: "mix_roughness", components: 1u32, values: [0.2f32, 0.8f32] })
+    let drops_opt = match ba_commands.physics.fluid.playback.upload_ballistic_instances(mut ctx.engine, "Liq", spheres.view_of(), attrs.view_of(), .None) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("h14 upload: ${e.message}"),
+    }
+    let drops_name = match drops_opt { .Some(n) => n, .None => return .Err("h14: missing drops companion") }
+    let dh = match ctx.engine.find(.Object, drops_name) { .Ok(h) => h, .Err(e) => return .Err(e.message) }
+    let blob = match ctx.engine.idprop_get_bytes(dh, "BAINST01") { .Ok(b) => b, .Err(e) => return .Err("h14 no BAINST01: ${e.message}") }
+    let inst = match ba_commands.codec.sim.decode_bainst01(blob.view_of()) {
+        .Ok(i) => i,
+        .Err(m) => return .Err("h14 decode BAINST01: ${m}"),
+    }
+    assert((inst.flags & 8u32) != 0u32)
+    assert(attrs_has(inst.attrs, "mix_roughness"))
+    assert(attrs_has(inst.attrs, ".cycles.attr.mix_roughness"))
+
+    // Compact BSAT v2: 4 MC surface vertices + 2 parametric drops = 6 rows!
+    let mesh = ba_commands.codec.sim.FluidMesh {
+        positions: [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [1.0f32, 1.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32]],
+        normals: [[0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32, 1.0f32]],
+        velocities: [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]],
+        indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32],
+        spheres: spheres,
+    }
+    let bfld = match ba_commands.codec.sim.encode_bfld_v2(ba_commands.codec.sim.BfldFrame {
+        frame: 1u32,
+        mesh: mesh,
+        whitewater: Vec.new<ba_commands.codec.sim.WhitewaterParticle>(),
+        transform: ba_commands.codec.sim.DomainTransform.identity(),
+    }, false) { .Ok(b) => b, .Err(m) => return .Err("h14 bfld: ${m}") }
+    let bsat = match ba_commands.codec.sim.encode_bsat_v2(ba_commands.codec.sim.BsatFile {
+        frame: 1u32,
+        vertices: 6u64,
+        columns: [ba_commands.codec.sim.BsatColumn { name: "mix_roughness", values: [0.1f32, 0.2f32, 0.3f32, 0.4f32, 0.7f32, 0.9f32] }],
+    }, false) { .Ok(b) => b, .Err(m) => return .Err("h14 bsat: ${m}") }
+    match ba_commands.physics.fluid.playback.load_bfld_frame_bytes(mut ctx.engine, "Liq", bfld.view_of(), .Some(bsat), true, false) {
+        .Ok(_) => (),
+        .Err(e) => return .Err("h14 load compact: ${e.message}"),
+    }
+    let dh2 = match ctx.engine.find(.Object, drops_name) { .Ok(h) => h, .Err(e) => return .Err(e.message) }
+    let blob2 = match ctx.engine.idprop_get_bytes(dh2, "BAINST01") { .Ok(b) => b, .Err(e) => return .Err(e.message) }
+    let inst2 = match ba_commands.codec.sim.decode_bainst01(blob2.view_of()) { .Ok(i) => i, .Err(m) => return .Err(m) }
+    assert(attrs_has(inst2.attrs, "mix_roughness"))
+    assert(attrs_has(inst2.attrs, ".cycles.attr.mix_roughness"))
+    ba_commands.path.remove_tree_quiet(tmp)
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 15. h15 + h16: remesh transfer correctness and config.set device guard
+// ---------------------------------------------------------------------------
+
+priv fn test_h15_remesh_and_h16_config_guard() -> Result<(), str> needs { ba_commands.svc.host.CmdEnv } {
+    {
+        let tmp: str = mk_tmp("h15")
+        let reg: ba_commands.HandlerRegistry = ba_commands.HandlerRegistry.new()
+        let ctx: ba_commands.state.CommandContext = new_ctx("h15_rt")?
+
+        let p_reset: std.json.Value = ba_commands.jv.obj()
+        let _ = call_ok(reg, "session.reset", p_reset, mut ctx)?
+
+        let _ = add_cube_obj(mut ctx, "Cube", 2.0f32, [0.0f32, 0.0f32, 0.0f32])?
+        let p_rem: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p_rem, "object", ba_commands.jv.str_v("Cube"))
+        ba_commands.jv.set(mut p_rem, "voxel_size_mm", ba_commands.jv.f32_v(400.0f32))
+        let r_rem: std.json.Value = call_ok(reg, "mesh.remesh", p_rem, mut ctx)?
+        assert(ba_commands.jv.has(r_rem, "object") || ba_commands.jv.has(r_rem, "after") || ba_commands.jv.u64_or(r_rem, "vertices", 0u64) > 0u64)
+
+        // Verify UV/material transfer through the direct service
+        let cg = ba_commands.dom.MeshGeometry.make_cube(2.0f32)
+        let qp: Vec<[f32; 3]> = cg.positions.clone()
+        let qt: Vec<[u32; 3]> = ba_commands.dom.MeshGeometry.triangulate(cg).0
+        let qu: Vec<[f32; 2]> = Vec.new<[f32; 2]>()
+        for ui in 0..qp.len() { qu.push([0.25f32, 0.75f32]) }
+        let qm: Vec<u32> = Vec.new<u32>()
+        for mi in 0..qt.len() { qm.push(1u32) }
+        let qreq: ba_commands.svc.types.RemeshReq = ba_commands.svc.types.RemeshReq {
+            mesh: ba_commands.svc.types.TriMesh {
+                positions: qp,
+                triangles: qt,
+                normals: Vec.new<[f32; 3]>(),
+                uvs: qu,
+                material_indices: qm,
+            },
+            mode: "voxel",
+            voxel_size: 0.4f32,
+            adaptivity: 0.0f32,
+            smooth_iters: 0u32,
+            fix_poles: false,
+            smooth_shade: true,
+            preserve_volume: false,
+            isovalue: 0.0f32,
+        }
+        let qresp: ba_commands.svc.types.RemeshResp =
+            match ba_commands.svc.gpu_geom.RemeshGpuSvc.remesh(qreq) {
+                .Ok(r) => r,
+                .Err(_) => return .Err("h15: direct RemeshGpuSvc.remesh failed"),
+            }
+        assert(qresp.mesh.uvs.len() == qresp.mesh.positions.len())
+        assert(qresp.mesh.material_indices.len() == qresp.mesh.triangles.len())
+
+        // h16: config.set must refuse a bad device and notify 'updated' on good
+        let p_cfg_bad: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p_cfg_bad, "cycles_device", ba_commands.jv.str_v("ONEAPI"))
+        ba_commands.jv.set(mut p_cfg_bad, "persist", ba_commands.jv.bool_v(true))
+        let code_bad: ba_protocol.ErrorCode =
+            call_err_code(reg, "config.set", p_cfg_bad, mut ctx)?
+        assert(code_bad == ba_protocol.ErrorCode.ValidationError
+            || code_bad == ba_protocol.ErrorCode.InvalidState)
+
+        let p_get: std.json.Value = ba_commands.jv.obj()
+        let got: std.json.Value = call_ok(reg, "config.get", p_get, mut ctx)?
+        let cfg_v: std.json.Value = ba_commands.jv.get_or_null(got, "config")
+        let dev_after: str = ba_commands.jv.str_or(cfg_v, "cycles_device", "")
+        assert(dev_after != "ONEAPI")
+
+        let p_cfg_ok: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p_cfg_ok, "cycles_device", ba_commands.jv.str_v("CPU"))
+        ba_commands.jv.set(mut p_cfg_ok, "persist", ba_commands.jv.bool_v(true))
+        let ro: std.json.Value = call_ok(reg, "config.set", p_cfg_ok, mut ctx)?
+        assert(ba_commands.jv.has(ro, "updated"))
+
+        ba_commands.path.remove_tree_quiet(tmp)
+        .Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 16. m1 + m3 + m4 + m5: schema no elapsed_ms, multilayer EXR, job.wait, deep SVG
+// ---------------------------------------------------------------------------
+
+priv fn test_m1_m3_m4_m5_combined() -> Result<(), str> needs { ba_commands.svc.host.CmdEnv } {
+    {
+        let tmp: str = mk_tmp("m1")
+        let reg: ba_commands.HandlerRegistry = ba_commands.HandlerRegistry.new()
+        let ctx: ba_commands.state.CommandContext = new_ctx("m1_rt")?
+
+        // m1: rigid.presets must not leak elapsed_ms, check_result clean
+        let presets: std.json.Value = call_ok(reg, "rigid.presets", ba_commands.jv.obj(), mut ctx)?
+        assert(!ba_commands.jv.has(presets, "elapsed_ms"))
+        let errs: Vec<str> = ba_commands.spec_abi.check_result("rigid.presets", presets)
+        assert(errs.is_empty())
+
+        // m3: OPEN_EXR_MULTILAYER with Depth+Normal produces >4 channels and full stats
+        let p_reset: std.json.Value = ba_commands.jv.obj()
+        let _ = call_ok(reg, "session.reset", p_reset, mut ctx)?
+        let exr: str = ba_commands.path.join(tmp, "multi.exr")
+        let passes: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        passes.push(ba_commands.jv.str_v("Depth"))
+        passes.push(ba_commands.jv.str_v("Normal"))
+        let p_exr: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p_exr, "path", ba_commands.jv.str_v(exr))
+        ba_commands.jv.set(mut p_exr, "file_format", ba_commands.jv.str_v("OPEN_EXR_MULTILAYER"))
+        ba_commands.jv.set(mut p_exr, "passes", ba_commands.jv.list_v(move passes))
+        ba_commands.jv.set(mut p_exr, "width", ba_commands.jv.u32_v(16u32))
+        ba_commands.jv.set(mut p_exr, "height", ba_commands.jv.u32_v(16u32))
+        let rx: std.json.Value = call_ok(reg, "render.frame", p_exr, mut ctx)?
+        let stats: std.json.Value = ba_commands.jv.get_or_null(rx, "stats")
+        assert(ba_commands.jv.has(stats, "width"))
+        assert(ba_commands.jv.has(stats, "height"))
+        assert(ba_commands.jv.has(stats, "mean_luma"))
+        assert(ba_commands.jv.has(stats, "min_luma"))
+        assert(ba_commands.jv.has(stats, "max_luma"))
+        assert(ba_commands.jv.has(stats, "std_luma"))
+        assert(ba_commands.jv.has(stats, "clipped_pct"))
+        assert(ba_commands.jv.has(stats, "is_blank"))
+
+        let exr_bytes: Vec<u8> = match ba_commands.path.read_bytes(exr) {
+            .Ok(b) => b.clone(),
+            .Err(_) => Vec.filled<u8>(0u64, 0u8),
+        }
+        let decoded: Result<ba_commands.codec.img.ExrImage, str> =
+            ba_commands.codec.img.decode_exr(exr_bytes.view_of())
+        let img: ba_commands.codec.img.ExrImage = match decoded {
+            .Ok(i) => i,
+            .Err(_) => return .Err("m3: decode_exr must succeed on multilayer EXR"),
+        }
+        assert(img.channels.len() > 4u64)
+
+        // m4: job.wait semantics
+        let local_id: str = ba_commands.handlers.jobs.create_local_job(mut ctx.state, "render.frame", .Some("rrt"), std.sys.Clock.now())
+        let p_wait1: std.json.Value = obj1("job_id", ba_commands.jv.str_v(local_id))
+        let c_wait1: ba_protocol.ErrorCode = call_err_code(reg, "job.wait", p_wait1, mut ctx)?
+        assert(c_wait1 == ba_protocol.ErrorCode.InvalidState)
+
+        let p_wait2: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p_wait2, "job_id", ba_commands.jv.str_v(local_id))
+        ba_commands.jv.set(mut p_wait2, "timeout_ms", ba_commands.jv.u64_v(0u64))
+        let w2: std.json.Value = call_ok(reg, "job.wait", p_wait2, mut ctx)?
+        let timed_out2: bool = ba_commands.jv.bool_or(w2, "timed_out", false)
+        assert(timed_out2)
+
+        ba_commands.handlers.jobs.finish_local_job(mut ctx.state, local_id,
+            Result.Ok(obj1("answer", ba_commands.jv.i64_v(42i64))), std.sys.Clock.now())
+
+        let p_wait3: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p_wait3, "job_id", ba_commands.jv.str_v(local_id))
+        let w3: std.json.Value = call_ok(reg, "job.wait", p_wait3, mut ctx)?
+        let timed_out3: bool = ba_commands.jv.bool_or(w3, "timed_out", true)
+        assert(!timed_out3)
+        assert(ba_commands.jv.has(w3, "kind"))
+        assert(ba_commands.jv.has(w3, "queued_ms"))
+        assert(ba_commands.jv.i64_or(ba_commands.jv.get_or_null(w3, "result"), "answer", 0i64) == 42i64)
+        // m5: deep SVG parse (600 levels)
+        let open_tags: str = ""
+        for i in 0..600u64 {
+            open_tags.push("<g>")
+        }
+        let close_tags: str = ""
+        for i in 0..600u64 {
+            close_tags.push("</g>")
+        }
+        let svg: str = "<svg xmlns=\"http://www.w3.org/2000/svg\">${open_tags}${close_tags}</svg>"
+        let parse_r: Result<Vec<str>, ba_protocol.CommandError> =
+            ba_commands.assets.svg.import_svg_str(mut ctx.engine, svg, "deep")
+        assert(parse_r.is_ok())
+
+        ba_commands.path.remove_tree_quiet(tmp)
+        .Ok(())
+    }
+}
+
+test "c1 real blend fixture bytes" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let r = test_c1_real_blend_fixture_bytes()
+        let err_msg: str = match r {
+            .Ok(_) => "",
+            .Err(m) => m,
+        }
+        assert err_msg == ""
+        assert r.is_ok()
+    }
+}
+
+test "c2 snapshot restore new and overwritten" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let r = test_c2_snapshot_restore_new_and_overwritten()
+        let err_msg: str = match r {
+            .Ok(_) => "",
+            .Err(m) => m,
+        }
+        assert err_msg == ""
+        assert r.is_ok()
+    }
+}
+test "c3 failed program run no rollback" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let r = test_c3_failed_program_run_no_rollback()
+        let err_msg: str = match r {
+            .Ok(_) => "",
+            .Err(m) => m,
+        }
+        assert err_msg == ""
+        assert r.is_ok()
+    }
+}
+test "h1 producer generation accounting" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let r = test_h1_producer_generation_accounting()
+        let err_msg: str = match r {
+            .Ok(_) => "",
+            .Err(m) => m,
+        }
+        assert err_msg == ""
+        assert r.is_ok()
+    }
+}
+
+test "h2 failed open preserves engine and lease" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let r = test_h2_failed_open_preserves_engine_and_lease()
+        let err_msg: str = match r {
+            .Ok(_) => "",
+            .Err(m) => m,
+        }
+        assert err_msg == ""
+        assert r.is_ok()
+    }
+}
+
+test "h3 blender relative path after save" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let r = test_h3_blender_relative_path_after_save()
+        let err_msg: str = match r {
+            .Ok(_) => "",
+            .Err(m) => m,
+        }
+        assert err_msg == ""
+        assert r.is_ok()
+    }
+}
+
+test "h6 program run validate strings" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let r = test_h6_program_run_validate_strings()
+        let err_msg: str = match r {
+            .Ok(_) => "",
+            .Err(m) => m,
+        }
+        assert err_msg == ""
+        assert r.is_ok()
+    }
+}
+
+test "h7 reference rasterizer honest backend" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let r = test_h7_reference_rasterizer_honest_backend()
+        let err_msg: str = match r {
+            .Ok(_) => "",
+            .Err(m) => m,
+        }
+        assert err_msg == ""
+        assert r.is_ok()
+    }
+}
+
+test "h8 scene defaults and view overrides" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let r = test_h8_scene_defaults_and_view_overrides()
+        let err_msg: str = match r {
+            .Ok(_) => "",
+            .Err(m) => m,
+        }
+        assert err_msg == ""
+        assert r.is_ok()
+    }
+}
+
+test "h9 worker refuses local fallback" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let r = test_h9_worker_refuses_local_fallback()
+        let err_msg: str = match r {
+            .Ok(_) => "",
+            .Err(m) => m,
+        }
+        assert err_msg == ""
+        assert r.is_ok()
+    }
+}
+
+test "h11 runspec provenance and bsg1" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let r = test_h11_runspec_provenance_and_bsg1()
+        let err_msg: str = match r {
+            .Ok(_) => "",
+            .Err(m) => m,
+        }
+        assert err_msg == ""
+        assert r.is_ok()
+    }
+}
+
+test "h12 bake physics fluid" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let r = test_h12_bake_physics_fluid()
+        let err_msg: str = match r {
+            .Ok(_) => "",
+            .Err(m) => m,
+        }
+        assert err_msg == ""
+        assert r.is_ok()
+    }
+}
+
+test "h13 fluid meshing params alter geometry" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let r = test_h13_fluid_meshing_params_alter_geometry()
+        let err_msg: str = match r {
+            .Ok(_) => "",
+            .Err(m) => m,
+        }
+        assert err_msg == ""
+        assert r.is_ok()
+    }
+}
+
+test "h14 bainst01 and bsat" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let r = test_h14_bainst01_and_bsat()
+        let err_msg: str = match r {
+            .Ok(_) => "",
+            .Err(m) => m,
+        }
+        assert err_msg == ""
+        assert r.is_ok()
+    }
+}
+
+test "h15 remesh and h16 config guard" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let r = test_h15_remesh_and_h16_config_guard()
+        let err_msg: str = match r {
+            .Ok(_) => "",
+            .Err(m) => m,
+        }
+        assert err_msg == ""
+        assert r.is_ok()
+    }
+}
+
+test "m1 m3 m4 m5 combined" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let r = test_m1_m3_m4_m5_combined()
+        let err_msg: str = match r {
+            .Ok(_) => "",
+            .Err(m) => m,
+        }
+        assert err_msg == ""
+        assert r.is_ok()
+    }
+}

@@ -1,0 +1,730 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render.metal_watchdog
+
+/// Bounded reactive tile-size ladder applied *only* after an actual macOS Metal
+/// watchdog error (`ImpactingInteractivity` / `InnocentVictim`).
+pub const TILE_CAP_LADDER: [i32; 2] = [512i32, 256i32]
+
+/// Structured detail key set on a `CommandError` when Metal watchdog failure is
+/// detected in either the Blender report message or captured console output.
+pub const DETAIL_KEY: str = "metal_watchdog"
+
+/// Private directory inside session scratch holding completed sequence frames
+/// across a Metal watchdog worker-respawn retry.
+pub const RESUME_DIR_NAME: str = ".metal-resume"
+
+/// Process exit code used by a render worker when the macOS Metal watchdog
+/// reset the GPU command buffer.
+pub const EXIT_METAL_WATCHDOG: i32 = 77i32
+
+priv const KEY_AUTO_TILE: str = "use_auto_tile"
+priv const KEY_TILE_SIZE: str = "tile_size"
+
+/// Upstream error-detail line capture count for matched watchdog messages.
+priv const MAX_MATCH_LINES: u64 = 8u64
+
+priv const TILE_CAP_FLOOR: i32 = 256i32
+
+priv const WATCHDOG_HINT: str = "macOS Metal reset the GPU command buffer (ImpactingInteractivity / InnocentVictim). The wedged render worker was retired; retry the render or reduce scene complexity / tile_size if macOS continues throttling the GPU."
+
+/// File holding the active reactive Metal tile-size cap for the current render
+/// task (absent on all normal renders). Blood has no module-level mutable
+/// storage, so the scoped cap is kept in a per-process state file.
+priv fn cap_state_path() -> str {
+    "ba_metal_tile_cap.state"
+}
+
+priv fn parse_cap_bytes(data: [u8]) -> Option<i32> {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = data[i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        i = i + 1u64
+    }
+    .Some(acc.to_i32())
+}
+
+priv fn cap_state_bytes(cap: Option<i32>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    match cap {
+        .Some(c) => {
+            if c < 0i32 {
+                return out
+            }
+            let digs: Vec<u8> = Vec.new<u8>()
+            let v: u64 = c.to_u64()
+            if v == 0u64 {
+                digs.push(48u8)
+            }
+            let x: u64 = v
+            while x > 0u64 {
+                digs.push((48u64 + x % 10u64).to_u8())
+                x = x / 10u64
+            }
+            let k: u64 = digs.len()
+            while k > 0u64 {
+                k = k - 1u64
+                out.push(digs[k])
+            }
+            out
+        }
+        .None => out,
+    }
+}
+
+/// Active reactive Metal tile-size cap for the current render task (`None` on
+/// all normal renders).
+pub fn active_tile_cap() -> Option<i32> needs { std.sys.Fs } {
+    match ba_commands.path.read_bytes(cap_state_path()) {
+        .Ok(data) => parse_cap_bytes(data.view_of()),
+        .Err(_) => .None,
+    }
+}
+
+priv fn set_active_tile_cap(cap: Option<i32>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match cap {
+        .Some(c) => {
+            let opt: Option<i32> = .Some(c)
+            let bytes: Vec<u8> = cap_state_bytes(opt)
+            match ba_commands.path.write_atomic(cap_state_path(), bytes.view_of(), "metal-cap-state") {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+        .None => {
+            ba_commands.path.remove_quiet(cap_state_path())
+        }
+    }
+}
+
+/// Run `f` with a scoped reactive Metal tile-size cap, restoring the previous
+/// task cap on both normal return and unwind.
+pub fn with_tile_cap<T: ?Discard>(cap: Option<i32>, f: () -> T) -> T needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let prev: Option<i32> = active_tile_cap()
+    defer set_active_tile_cap(prev)
+    set_active_tile_cap(cap)
+    f()
+}
+
+priv fn ladder_below_nth(cap: i32, idx: u64) -> Option<i32> {
+    let seen: u64 = 0u64
+    let a: i32 = TILE_CAP_LADDER[0u64]
+    if a < cap {
+        if seen == idx {
+            return .Some(a)
+        }
+        seen = seen + 1u64
+    }
+    let b: i32 = TILE_CAP_LADDER[1u64]
+    if b < cap {
+        if seen == idx {
+            return .Some(b)
+        }
+        seen = seen + 1u64
+    }
+    .None
+}
+
+/// Compute the tile cap for retry `retry_index` (0-based retry after an initial
+/// failure), strictly bounded so recovery can never loop infinitely:
+/// - Starting from `None` (normal full-speed render): retry 0 -> `Some(512)`,
+///   retry 1 -> `Some(256)`, retry >= 2 -> `None`.
+/// - Starting from `Some(512)` (already stepped down in this session): retry 0
+///   -> `Some(256)`, retry >= 1 -> `None`.
+/// - Starting from `Some(256)` (at floor): retry 0 -> `Some(256)` (one fresh
+///   worker respawn for transient `InnocentVictim`), retry >= 1 -> `None`.
+pub fn retry_tile_cap(current: Option<i32>, retry_index: u64) -> Option<i32> {
+    match current {
+        .None => {
+            let first: i32 = TILE_CAP_LADDER[0u64]
+            let second: i32 = TILE_CAP_LADDER[1u64]
+            if retry_index == 0u64 {
+                return .Some(first)
+            }
+            if retry_index == 1u64 {
+                return .Some(second)
+            }
+            return .None
+        }
+        .Some(cap) => {
+            if cap > TILE_CAP_FLOOR {
+                return ladder_below_nth(cap, retry_index)
+            }
+            if retry_index == 0u64 {
+                return .Some(cap)
+            }
+            return .None
+        }
+    }
+}
+
+priv fn text_contains(haystack: str, needle: str) -> bool {
+    let hn: u64 = haystack.len()
+    let nn: u64 = needle.len()
+    if nn == 0u64 {
+        return true
+    }
+    if hn < nn {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + nn <= hn {
+        let ok: bool = true
+        let k: u64 = 0u64
+        while k < nn {
+            if haystack.byte(i + k) != needle.byte(k) {
+                ok = false
+            }
+            k = k + 1u64
+        }
+        if ok {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn has_metal_error_code(text: str, code: str) -> bool {
+    let n: u64 = text.len()
+    let cn: u64 = code.len()
+    let need: u64 = 5u64 + cn
+    if n < need {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + need <= n {
+        if text.byte(i) == 67u8
+            && text.byte(i + 1u64) == 111u8
+            && text.byte(i + 2u64) == 100u8
+            && text.byte(i + 3u64) == 101u8
+            && text.byte(i + 4u64) == 61u8
+        {
+            let ok: bool = true
+            let k: u64 = 0u64
+            while k < cn {
+                if text.byte(i + 5u64 + k) != code.byte(k) {
+                    ok = false
+                }
+                k = k + 1u64
+            }
+            if ok {
+                let after: u64 = i + need
+                if after >= n {
+                    return true
+                }
+                let b: u8 = text.byte(after)
+                if b < 48u8 || b > 57u8 {
+                    return true
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Returns `true` when `text` names a permanent GPU fault (OOM or page fault).
+/// A collateral `InnocentVictim` line on the same Metal queue must never turn
+/// a permanent OOM or page fault into a watchdog retry.
+pub fn is_permanent_gpu_fault(text: str) -> bool {
+    if text.len() == 0u64 {
+        return false
+    }
+    if ba_commands.render.console.is_out_of_memory(text) {
+        return true
+    }
+    if text_contains(text, "kIOGPUCommandBufferCallbackErrorOutOfMemory") {
+        return true
+    }
+    if text_contains(text, "Insufficient Memory") {
+        return true
+    }
+    if text_contains(text, "kIOGPUCommandBufferCallbackErrorPageFault") {
+        return true
+    }
+    if text_contains(text, "MTLCommandBufferErrorDomain") {
+        if has_metal_error_code(text, "3") || has_metal_error_code(text, "8") {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` when `text` reports a transient macOS Metal interactivity
+/// watchdog or collateral GPU recovery error (`ImpactingInteractivity`,
+/// `InnocentVictim`, or Metal command buffer timeout). Explicitly excludes OOM
+/// (`Code=8`) and page faults (`Code=3`).
+pub fn is_metal_watchdog_text(text: str) -> bool {
+    if text.len() == 0u64 || is_permanent_gpu_fault(text) {
+        return false
+    }
+    if text_contains(text, "kIOGPUCommandBufferCallbackErrorImpactingInteractivity") {
+        return true
+    }
+    if text_contains(text, "Impacting Interactivity") {
+        return true
+    }
+    if text_contains(text, "kIOGPUCommandBufferCallbackErrorInnocentVictim") {
+        return true
+    }
+    if text_contains(text, "victim of GPU error/recovery") {
+        return true
+    }
+    if text_contains(text, "kIOGPUCommandBufferCallbackErrorTimeout") {
+        return true
+    }
+    if text_contains(text, "IOGPUCommandQueueErrorDomain Code=14") {
+        return true
+    }
+    if text_contains(text, "MTLCommandBufferErrorDomain")
+        && has_metal_error_code(text, "2")
+        && text_contains(text, "Command buffer not completed")
+    {
+        return true
+    }
+    false
+}
+
+priv fn details_flagged(details: Option<std.json.Value>, key: str) -> bool {
+    match details {
+        .Some(v) => match ba_commands.jv.bool_at(v, key) {
+            .Some(b) => b,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+/// Returns `true` when `err` represents a transient macOS Metal GPU watchdog
+/// reset that should retire the wedged render worker and trigger bounded retry.
+pub fn is_metal_watchdog_error(err: ba_protocol.CommandError) -> bool {
+    if err.code != ba_protocol.ErrorCode.BlenderError {
+        return false
+    }
+    if details_flagged(err.details, "gpu_out_of_memory") {
+        return false
+    }
+    if is_permanent_gpu_fault(err.message) {
+        return false
+    }
+    if details_flagged(err.details, DETAIL_KEY) {
+        return true
+    }
+    is_metal_watchdog_text(err.message)
+}
+
+/// Wire-side check for [`ErrorBody`] returned by a `--render-worker`.
+pub fn is_metal_watchdog_body(err: ba_protocol.ErrorBody) -> bool {
+    if err.code != "BlenderError" {
+        return false
+    }
+    if details_flagged(err.details, "gpu_out_of_memory") {
+        return false
+    }
+    if is_permanent_gpu_fault(err.message) {
+        return false
+    }
+    if details_flagged(err.details, DETAIL_KEY) {
+        return true
+    }
+    is_metal_watchdog_text(err.message)
+}
+
+/// Mark `err` with `details.metal_watchdog = true` and a clear Metal watchdog
+/// hint while preserving any existing error details.
+pub fn tag_error(move error: ba_protocol.CommandError, messages: [str]) -> ba_protocol.CommandError {
+    if error.code != ba_protocol.ErrorCode.BlenderError {
+        return error
+    }
+    let details: std.json.Value = match error.details.clone() {
+        .Some(.Object { keys, values }) => std.json.Value.Object { keys: keys, values: values },
+        _ => ba_commands.jv.obj(),
+    }
+    let flag_val: std.json.Value = ba_commands.jv.bool_v(true)
+    ba_commands.jv.set(mut details, DETAIL_KEY, move flag_val)
+    if messages.len() > 0u64 && !ba_commands.jv.has(details, "gpu_messages") {
+        let list_val: std.json.Value = ba_commands.jv.str_list_v(messages)
+        ba_commands.jv.set(mut details, "gpu_messages", move list_val)
+    }
+    let tagged: ba_protocol.CommandError = error.with_hint(WATCHDOG_HINT)
+    tagged.with_details(details)
+}
+
+priv fn lossy_text(log: [u8]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = log.len()
+    let i: u64 = 0u64
+    while i < n {
+        b.push_byte(log[i])
+        i = i + 1u64
+    }
+    b.into_str_lossy()
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    if b == 32u8 {
+        return true
+    }
+    b >= 9u8 && b <= 13u8
+}
+
+priv fn trim_text(s: str) -> str {
+    let n: u64 = s.len()
+    let a: u64 = 0u64
+    let b: u64 = n
+    while a < b && is_ws_byte(s.byte(a)) {
+        a = a + 1u64
+    }
+    while b > a && is_ws_byte(s.byte(b - 1u64)) {
+        b = b - 1u64
+    }
+    s[a..b]
+}
+
+priv fn collect_watchdog_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = text.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || text.byte(i) == 10u8 {
+            let raw: str = text[start..i]
+            let trimmed: str = trim_text(raw)
+            if trimmed.len() > 0u64 && is_metal_watchdog_text(trimmed) {
+                if out.len() < MAX_MATCH_LINES {
+                    out.push(trimmed.clone())
+                }
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Inspect captured console output from a render attempt (such as inside
+/// `denoise::render` for farm units) so stderr-only Metal watchdog errors are
+/// surfaced and never silently return a corrupt frame.
+pub fn annotate_from_log<T>(
+    move result: Result<T, ba_protocol.CommandError>,
+    log: [u8],
+) -> Result<T, ba_protocol.CommandError> needs { ba_commands.svc.host.JobSvc } {
+    if ba_commands.svc.host.JobSvc.is_cancelled() || log.len() == 0u64 {
+        return result
+    }
+    let text: str = lossy_text(log)
+    if is_permanent_gpu_fault(text) {
+        return result
+    }
+    let matches: Vec<str> = collect_watchdog_lines(text)
+    if matches.len() == 0u64 {
+        return result
+    }
+    match result {
+        .Err(err) => {
+            if details_flagged(err.details, "gpu_out_of_memory")
+                || is_permanent_gpu_fault(err.message)
+            {
+                return .Err(err)
+            }
+            if err.code == ba_protocol.ErrorCode.BlenderError {
+                return .Err(tag_error(move err, matches.view_of()))
+            }
+            .Err(err)
+        }
+        .Ok(_) => {
+            let msg: str = "macOS Metal GPU command buffer error: ${matches[0]}"
+            let base: ba_protocol.CommandError =
+                ba_protocol.CommandError.new(ba_protocol.ErrorCode.BlenderError, msg)
+            .Err(tag_error(move base, matches.view_of()))
+        }
+    }
+}
+
+priv fn map_eng_err(e: ba_commands.dom.ShimError) -> ba_protocol.CommandError {
+    e.to_command_error("render")
+}
+
+priv fn value_bool(v: std.json.Value, fallback: bool) -> bool {
+    let o: std.json.Value = ba_commands.jv.obj()
+    let tmp: std.json.Value = v.clone()
+    ba_commands.jv.set(mut o, "v", move tmp)
+    ba_commands.jv.bool_or(o, "v", fallback)
+}
+
+priv fn value_i64(v: std.json.Value, fallback: i64) -> i64 {
+    let o: std.json.Value = ba_commands.jv.obj()
+    let tmp: std.json.Value = v.clone()
+    ba_commands.jv.set(mut o, "v", move tmp)
+    ba_commands.jv.i64_or(o, "v", fallback)
+}
+
+priv fn clamp_tile_cap(c: i32) -> i32 {
+    if c < 8i32 {
+        return 8i32
+    }
+    if c > 8192i32 {
+        return 8192i32
+    }
+    return c
+}
+
+/// RAII guard applying a reactive Cycles tile-size cap (`use_auto_tile = true`,
+/// `tile_size = min(scene_tile_size, cap)`) and restoring the exact prior RNA
+/// property values and IDProperty presence on drop — leaving zero scene
+/// pollution.
+///
+/// When [`active_tile_cap`] is `None` (every normal render), [`Self::apply`]
+/// returns `Ok(None)` immediately without acquiring RNA handles or touching
+/// scene state.
+pub struct TileCapGuard {
+    priv checkpoint: Option<ba_commands.dom.Checkpoint>,
+}
+
+/// Apply the active reactive tile cap if one is set and this render uses
+/// macOS Cycles Metal. Zero-cost no-op on normal renders.
+pub fn TileCapGuard.apply(
+    mut eng: ba_commands.dom.NativeEngine,
+    engine: Option<str>,
+) -> Result<Option<TileCapGuard>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let cap_opt: Option<i32> = active_tile_cap()
+    let cap: i32 = match cap_opt {
+        .Some(c) => c,
+        .None => return .Ok(.None),
+    }
+    if !ba_commands.render.denoise.local_metal(eng, engine) {
+        return .Ok(.None)
+    }
+    apply_cap(mut eng, cap)
+}
+
+priv fn apply_cap(
+    mut eng: ba_commands.dom.NativeEngine,
+    cap_in: i32,
+) -> Result<Option<TileCapGuard>, ba_protocol.CommandError> {
+    let cap: i32 = clamp_tile_cap(cap_in)
+    let scene: ba_commands.dom.Handle = match eng.active_scene() {
+        .Ok(h) => h,
+        .Err(e) => return .Err(map_eng_err(e)),
+    }
+    let auto_path: str = "cycles.${KEY_AUTO_TILE}"
+    let tile_path: str = "cycles.${KEY_TILE_SIZE}"
+    let auto_val: bool = match eng.get_json(scene, auto_path) {
+        .Ok(v) => value_bool(v, true),
+        .Err(_) => true,
+    }
+    let tile_val: i32 = match eng.get_json(scene, tile_path) {
+        .Ok(v) => value_i64(v, 2048i64).to_i32(),
+        .Err(_) => 2048i32,
+    }
+
+    let need_auto: bool = !auto_val
+    let need_tile: bool = tile_val > cap
+    if !need_auto && !need_tile {
+        return .Ok(.None)
+    }
+
+    let checkpoint: ba_commands.dom.Checkpoint = eng.checkpoint()
+    if need_auto {
+        match eng.set_bool(scene, auto_path, true) {
+            .Ok(_) => {}
+            .Err(e) => {
+                let _ = eng.restore(checkpoint)
+                return .Err(map_eng_err(e))
+            }
+        }
+    }
+    if need_tile {
+        match eng.set_i32(scene, tile_path, cap) {
+            .Ok(_) => {}
+            .Err(e) => {
+                let _ = eng.restore(checkpoint)
+                return .Err(map_eng_err(e))
+            }
+        }
+    }
+    let guard: TileCapGuard = TileCapGuard {
+        checkpoint: .Some(checkpoint),
+    }
+    .Ok(.Some(guard))
+}
+
+/// Restore original scene settings.
+pub fn TileCapGuard.restore(
+    mut g: TileCapGuard,
+    mut eng: ba_commands.dom.NativeEngine,
+) -> Result<(), ba_protocol.CommandError> {
+    let cp_opt: Option<ba_commands.dom.Checkpoint> = std.mem.take(mut g.checkpoint)
+    match cp_opt {
+        .Some(cp) => match eng.restore(cp) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(map_eng_err(e)),
+        },
+        .None => {}
+    }
+    .Ok(())
+}
+
+priv fn resume_dir(scratch: str) -> str {
+    ba_commands.path.join(scratch, RESUME_DIR_NAME)
+}
+
+priv fn is_regular_file(p: str) -> bool needs { std.sys.Fs } {
+    match ba_commands.path.stat_follow(p) {
+        .Ok(st) => match st.kind {
+            .File => true,
+            _ => false,
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn is_nonempty_file(p: str) -> bool needs { std.sys.Fs } {
+    match ba_commands.path.stat_follow(p) {
+        .Ok(st) => match st.kind {
+            .File => st.len > 0u64,
+            _ => false,
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn move_file(
+    src: str,
+    dst: str,
+) -> Result<(), std.sys.IoError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let data: Vec<u8> = match ba_commands.path.read_bytes(src) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    let written: Result<(), std.sys.IoError> =
+        ba_commands.path.write_atomic(dst, data.view_of(), "metal-move")
+    match written {
+        .Ok(_) => {
+            ba_commands.path.remove_quiet(src)
+            .Ok(())
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn pad_digits(n: i32, width: u64) -> str {
+    if n < 0i32 {
+        return "0"
+    }
+    let digs: Vec<u8> = Vec.new<u8>()
+    let v: u64 = n.to_u64()
+    if v == 0u64 {
+        digs.push(48u8)
+    }
+    let x: u64 = v
+    while x > 0u64 {
+        let d: u64 = x % 10u64
+        digs.push((48u64 + d).to_u8())
+        x = x / 10u64
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let dl: u64 = digs.len()
+    let pad: u64 = dl
+    while pad < width {
+        b.push_byte(48u8)
+        pad = pad + 1u64
+    }
+    let k: u64 = dl
+    while k > 0u64 {
+        k = k - 1u64
+        b.push_byte(digs[k])
+    }
+    b.into_str_lossy()
+}
+
+priv fn anim_frame_candidate(stage: str, prefix: str, frame: i32, width: u64) -> str {
+    ba_commands.path.join(stage, "${prefix}${pad_digits(frame, width)}.png")
+}
+
+/// Locate a completed animation frame written by Blender using zero-padded
+/// `prefix` naming across the plausible digit widths.
+priv fn find_anim_file(stage: str, prefix: str, frame: i32) -> Option<str> needs { std.sys.Fs } {
+    let w: u64 = 1u64
+    while w <= 6u64 {
+        let cand: str = anim_frame_candidate(stage, prefix, frame, w)
+        if is_regular_file(cand) {
+            return .Some(cand)
+        }
+        w = w + 1u64
+    }
+    .None
+}
+
+/// Preserve already-completed sequence PNGs from `stage` into the private
+/// scratch resume directory before `ba_frames::Stage` cleans up on error.
+pub fn save_completed_frames(
+    scratch: str,
+    stage: str,
+    completed: Set<i32>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if completed.len() == 0u64 {
+        return
+    }
+    let dir: str = resume_dir(scratch)
+    let probe: str = ba_commands.render.pipeline.frame_png_path(dir, 0i32)
+    match ba_commands.path.ensure_parent(probe) {
+        .Ok(_) => {}
+        .Err(_) => return,
+    }
+    for frame in completed.items_view() {
+        let exact: str = ba_commands.render.pipeline.frame_png_path(stage, frame)
+        let chosen: Option<str> = .None
+        if is_regular_file(exact) {
+            chosen = .Some(exact)
+        } else {
+            chosen = find_anim_file(stage, "frame_", frame)
+        }
+        match chosen {
+            .Some(src) => {
+                if is_nonempty_file(src) {
+                    let dst: str = ba_commands.render.pipeline.frame_png_path(dir, frame)
+                    match move_file(src, dst) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Move a previously completed sequence PNG from the private scratch resume
+/// directory into `stage`, returning `true` when present and non-empty.
+pub fn take_resumed_frame(
+    scratch: str,
+    stage: str,
+    frame: i32,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let dir: str = resume_dir(scratch)
+    let src: str = ba_commands.render.pipeline.frame_png_path(dir, frame)
+    if !is_nonempty_file(src) {
+        return false
+    }
+    let dst: str = ba_commands.render.pipeline.frame_png_path(stage, frame)
+    match move_file(src, dst) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Remove the private Metal sequence resume directory from session scratch.
+pub fn cleanup_resume(scratch: str) needs { std.sys.Fs } {
+    let dir: str = resume_dir(scratch)
+    ba_commands.path.remove_tree_quiet(dir)
+}

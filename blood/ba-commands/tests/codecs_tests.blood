@@ -1,0 +1,2164 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.tests.codecs
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn mk_tmp_dir(tag: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let tmp_env = std.sys.Env.var("TMPDIR")
+    let base = match tmp_env {
+        .Some(v) => v,
+        .None => ba_protocol.temp_dir(),
+    }
+    let pid = std.sys.Process.pid()
+    let ns = std.sys.Clock.now()
+    let dir = ba_commands.path.join(base, "bacmd-${tag}-${pid}-${ns}")
+    let _: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+priv fn f32_bits_eq(a: f32, b: f32) -> bool {
+    std.f32.to_bits(a) == std.f32.to_bits(b)
+}
+
+priv fn f32_close(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn f64_close(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn vec3_bits_eq(a: [f32; 3], b: [f32; 3]) -> bool {
+    f32_bits_eq(a[0], b[0]) && f32_bits_eq(a[1], b[1]) && f32_bits_eq(a[2], b[2])
+}
+
+priv fn vec3_close(a: [f32; 3], b: [f32; 3], tol: f32) -> bool {
+    f32_close(a[0], b[0], tol) && f32_close(a[1], b[1], tol) && f32_close(a[2], b[2], tol)
+}
+
+priv fn rgba_eq(a: [u8; 4], b: [u8; 4]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+priv fn u8_diff_le(a: u8, b: u8, tol: u8) -> bool {
+    if a >= b {
+        a - b <= tol
+    } else {
+        b - a <= tol
+    }
+}
+
+priv fn tris_cyclic_eq(a: [u32; 3], b: [u32; 3]) -> bool {
+    (a[0] == b[0] && a[1] == b[1] && a[2] == b[2]) ||
+        (a[0] == b[1] && a[1] == b[2] && a[2] == b[0]) ||
+        (a[0] == b[2] && a[1] == b[0] && a[2] == b[1])
+}
+
+priv fn cube_geom(offset: [f32; 3], size: f32, invert: bool) -> (Vec<[f32; 3]>, Vec<u32>) {
+    let x0 = offset[0]
+    let y0 = offset[1]
+    let z0 = offset[2]
+    let x1 = offset[0] + size
+    let y1 = offset[1] + size
+    let z1 = offset[2] + size
+    let pts = Vec.new<[f32; 3]>()
+    pts.push([x0, y0, z0])
+    pts.push([x1, y0, z0])
+    pts.push([x1, y1, z0])
+    pts.push([x0, y1, z0])
+    pts.push([x0, y0, z1])
+    pts.push([x1, y0, z1])
+    pts.push([x1, y1, z1])
+    pts.push([x0, y1, z1])
+    let outer = Vec.new<[u32; 3]>()
+    outer.push([0u32, 3u32, 2u32])
+    outer.push([0u32, 2u32, 1u32])
+    outer.push([4u32, 5u32, 6u32])
+    outer.push([4u32, 6u32, 7u32])
+    outer.push([0u32, 1u32, 5u32])
+    outer.push([0u32, 5u32, 4u32])
+    outer.push([3u32, 7u32, 6u32])
+    outer.push([3u32, 6u32, 2u32])
+    outer.push([0u32, 4u32, 7u32])
+    outer.push([0u32, 7u32, 3u32])
+    outer.push([1u32, 2u32, 6u32])
+    outer.push([1u32, 6u32, 5u32])
+    let tris = Vec.new<u32>()
+    for i in 0..outer.len() {
+        let t = outer[i]
+        if invert {
+            tris.push(t[0])
+            tris.push(t[2])
+            tris.push(t[1])
+        } else {
+            tris.push(t[0])
+            tris.push(t[1])
+            tris.push(t[2])
+        }
+    }
+    (pts, tris)
+}
+
+priv fn append_geom(mut positions: Vec<[f32; 3]>, mut indices: Vec<u32>, pts: Vec<[f32; 3]>, tris: Vec<u32>) {
+    let base = positions.len()
+    for i in 0..pts.len() {
+        let p = pts[i]
+        positions.push(p)
+    }
+    let base32 = base.to_u32()
+    for i in 0..tris.len() {
+        let t = tris[i]
+        indices.push(t + base32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Meshopt index codecs
+// ---------------------------------------------------------------------------
+
+test "meshopt index buffer v0 v1 rotations and sequence roundtrip" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let idx = Vec.new<u32>()
+        idx.push(0u32)
+        idx.push(1u32)
+        idx.push(2u32)
+        idx.push(2u32)
+        idx.push(1u32)
+        idx.push(3u32)
+        idx.push(1u32)
+        idx.push(3u32)
+        idx.push(2u32)
+        idx.push(0u32)
+        idx.push(3u32)
+        idx.push(2u32)
+        let n = idx.len()
+
+        let r0 = ba_commands.codec.meshopt.encode_index_buffer(idx.view_of(), 0u8)
+        let .Ok(b0) = r0 else { assert false; return }
+        let r0d = ba_commands.codec.meshopt.decode_index_buffer(b0.view_of(), n)
+        let .Ok(d0) = r0d else { assert false; return }
+        assert d0.len() == n
+        for t in 0..(n / 3u64) {
+            let base = t * 3u64
+            let across = [d0[base], d0[base + 1u64], d0[base + 2u64]]
+            let bcross = [idx[base], idx[base + 1u64], idx[base + 2u64]]
+            assert tris_cyclic_eq(across, bcross)
+        }
+
+        let r1 = ba_commands.codec.meshopt.encode_index_buffer(idx.view_of(), 1u8)
+        let .Ok(b1) = r1 else { assert false; return }
+        let r1d = ba_commands.codec.meshopt.decode_index_buffer(b1.view_of(), n)
+        let .Ok(d1) = r1d else { assert false; return }
+        assert d1.len() == n
+        for t in 0..(n / 3u64) {
+            let base = t * 3u64
+            let across = [d1[base], d1[base + 1u64], d1[base + 2u64]]
+            let bcross = [idx[base], idx[base + 1u64], idx[base + 2u64]]
+            assert tris_cyclic_eq(across, bcross)
+        }
+
+        let rwr = ba_commands.codec.meshopt.encode_index_buffer_with_rotations(idx.view_of())
+        let .Ok(pair) = rwr else { assert false; return }
+        let (bwr, rots) = pair
+        let rwrd = ba_commands.codec.meshopt.decode_index_buffer(bwr.view_of(), n)
+        let .Ok(dwr) = rwrd else { assert false; return }
+        assert dwr.len() == n
+        assert rots.len() == (n / 3u64 + 3u64) / 4u64
+        for t in 0..(n / 3u64) {
+            let base = t * 3u64
+            let d0v = dwr[base]
+            let d1v = dwr[base + 1u64]
+            let d2v = dwr[base + 2u64]
+            let rv = (rots[t >> 2u64] >> ((t & 3u64) * 2u64).to_u8()) & 3u8
+            assert rv <= 2u8
+            let ra: u32 = if rv == 0u8 { d0v } else if rv == 1u8 { d1v } else { d2v }
+            let rb: u32 = if rv == 0u8 { d1v } else if rv == 1u8 { d2v } else { d0v }
+            let rc: u32 = if rv == 0u8 { d2v } else if rv == 1u8 { d0v } else { d1v }
+            assert ra == idx[base]
+            assert rb == idx[base + 1u64]
+            assert rc == idx[base + 2u64]
+        }
+        assert rots.len() > 0u64
+
+        let rseq = ba_commands.codec.meshopt.encode_index_sequence(idx.view_of())
+        let .Ok(seq) = rseq else { assert false; return }
+        let rseqd = ba_commands.codec.meshopt.decode_index_sequence(seq.view_of(), n)
+        let .Ok(dseq) = rseqd else { assert false; return }
+        assert dseq.len() == n
+        for i in 0..n {
+            let a = dseq[i]
+            let b = idx[i]
+            assert a == b
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Meshopt vertex buffer codec
+// ---------------------------------------------------------------------------
+
+test "meshopt vertex buffer roundtrip stride 12 and 16 with more than 256 verts" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let count = 300u64
+        let stride = 16u64
+        let vb = Vec.new<u8>()
+        for i in 0..count {
+            for j in 0..stride {
+                let v = ((i * 17u64 + j * 29u64 + (i / 3u64) * 5u64) % 251u64).to_u8()
+                vb.push(v)
+            }
+        }
+        let rv = ba_commands.codec.meshopt.encode_vertex_buffer(vb.view_of(), count, stride)
+        let .Ok(enc) = rv else { assert false; return }
+        let rvd = ba_commands.codec.meshopt.decode_vertex_buffer(enc.view_of(), count, stride)
+        let .Ok(dec) = rvd else { assert false; return }
+        assert dec.len() == vb.len()
+        for i in 0..vb.len() {
+            let a = dec[i]
+            let b = vb[i]
+            assert a == b
+        }
+
+        let small_count = 5u64
+        let small_stride = 12u64
+        let sb = Vec.new<u8>()
+        for i in 0..(small_count * small_stride) {
+            sb.push(((i * 13u64) % 256u64).to_u8())
+        }
+        let rsv = ba_commands.codec.meshopt.encode_vertex_buffer(sb.view_of(), small_count, small_stride)
+        let .Ok(senc) = rsv else { assert false; return }
+        let rsvd = ba_commands.codec.meshopt.decode_vertex_buffer(senc.view_of(), small_count, small_stride)
+        let .Ok(sdec) = rsvd else { assert false; return }
+        assert sdec.len() == sb.len()
+        for i in 0..sb.len() {
+            let a = sdec[i]
+            let b = sb[i]
+            assert a == b
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Meshopt vertex filters
+// ---------------------------------------------------------------------------
+
+test "meshopt oct quat and exp filter decoders produce valid values" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let oct_count = 2u64
+        let oct_stride = 4u64
+        let oct_buf = Vec.filled<u8>(oct_count * oct_stride, 0u8)
+        oct_buf[0] = 0u8
+        oct_buf[1] = 0u8
+        oct_buf[2] = 127u8
+        oct_buf[3] = 42u8
+        oct_buf[4] = 64u8
+        oct_buf[5] = 32u8
+        oct_buf[6] = 127u8
+        oct_buf[7] = 7u8
+        ba_commands.codec.meshopt.decode_filter_oct(mut oct_buf, oct_count, oct_stride)
+        assert oct_buf.len() == oct_count * oct_stride
+        assert oct_buf[0] == 0u8
+        assert oct_buf[1] == 0u8
+        assert oct_buf[2] == 127u8
+        assert oct_buf[3] == 42u8
+        assert oct_buf[7] == 7u8
+        for i in 0..oct_count {
+            let base = i * oct_stride
+            let x = oct_buf[base].to_i8().to_i32().to_f32() / 127.0f32
+            let y = oct_buf[base + 1u64].to_i8().to_i32().to_f32() / 127.0f32
+            let z = oct_buf[base + 2u64].to_i8().to_i32().to_f32() / 127.0f32
+            let len = std.f32.sqrt(x * x + y * y + z * z)
+            assert std.f32.is_finite(len)
+            assert std.f32.abs(len - 1.0f32) < 0.05f32
+        }
+
+        let oct8_buf = Vec.filled<u8>(16u64, 0u8)
+        oct8_buf[4] = 255u8
+        oct8_buf[5] = 127u8
+        oct8_buf[6] = 52u8
+        oct8_buf[7] = 18u8
+        ba_commands.codec.meshopt.decode_filter_oct(mut oct8_buf, 2u64, 8u64)
+        let o8x = (oct8_buf[0].to_u16() | (oct8_buf[1].to_u16() << 8u16)).to_i16().to_i32()
+        let o8y = (oct8_buf[2].to_u16() | (oct8_buf[3].to_u16() << 8u16)).to_i16().to_i32()
+        let o8z = (oct8_buf[4].to_u16() | (oct8_buf[5].to_u16() << 8u16)).to_i16().to_i32()
+        let o8w = oct8_buf[6].to_u16() | (oct8_buf[7].to_u16() << 8u16)
+        assert o8x == 0i32
+        assert o8y == 0i32
+        assert o8z == 32767i32
+        assert o8w == 0x1234u16
+
+        let quat_count = 2u64
+        let quat_stride = 8u64
+        let quat_buf = Vec.filled<u8>(quat_count * quat_stride, 0u8)
+        quat_buf[7] = 1u8
+        ba_commands.codec.meshopt.decode_filter_quat(mut quat_buf, quat_count, quat_stride)
+        assert quat_buf.len() == quat_count * quat_stride
+        for i in 0..quat_count {
+            let base = i * quat_stride
+            let c0 = (quat_buf[base].to_u16() | (quat_buf[base + 1u64].to_u16() << 8u16)).to_i16().to_i32().to_f32()
+            let c1 = (quat_buf[base + 2u64].to_u16() | (quat_buf[base + 3u64].to_u16() << 8u16)).to_i16().to_i32().to_f32()
+            let c2 = (quat_buf[base + 4u64].to_u16() | (quat_buf[base + 5u64].to_u16() << 8u16)).to_i16().to_i32().to_f32()
+            let c3 = (quat_buf[base + 6u64].to_u16() | (quat_buf[base + 7u64].to_u16() << 8u16)).to_i16().to_i32().to_f32()
+            let n2 = (c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3) / (32767.0f32 * 32767.0f32)
+            assert std.f32.is_finite(n2)
+            assert std.f32.abs(n2 - 1.0f32) < 0.1f32
+        }
+        let q0w = (quat_buf[0].to_u16() | (quat_buf[1].to_u16() << 8u16)).to_i16().to_i32()
+        let q1w = (quat_buf[8].to_u16() | (quat_buf[9].to_u16() << 8u16)).to_i16().to_i32()
+        assert q0w == 32767i32
+        assert q1w == 32767i32
+
+        let exp_count = 2u64
+        let exp_stride = 4u64
+        let exp_buf = Vec.filled<u8>(exp_count * exp_stride, 0u8)
+        exp_buf[4] = 1u8
+        ba_commands.codec.meshopt.decode_filter_exp(mut exp_buf, exp_count, exp_stride)
+        assert exp_buf.len() == exp_count * exp_stride
+        let e0 = ba_commands.jv.load_f32_le(exp_buf.view_of(), 0u64)
+        let e1 = ba_commands.jv.load_f32_le(exp_buf.view_of(), 4u64)
+        assert std.f32.to_bits(e0) == 0u32
+        assert f32_bits_eq(e1, 1.0f32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Fluid column codecs
+// ---------------------------------------------------------------------------
+
+test "fluid column codecs f32 f16 and integer delta shuffle roundtrip" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let fv = Vec.new<f32>()
+        fv.push(0.0f32)
+        fv.push(1.0f32)
+        fv.push(-2.5f32)
+        fv.push(3.25f32)
+        fv.push(100.0f32)
+        fv.push(-0.001f32)
+        fv.push(0.5f32)
+        fv.push(1024.0f32)
+        let fn32 = fv.len()
+        let ef = ba_commands.codec.meshopt.encode_f32_xor_shuf(fv.view_of())
+        let .Ok(raw_f) = ef else { assert false; return }
+        let df = ba_commands.codec.meshopt.decode_f32_xor_shuf(raw_f.view_of(), fn32)
+        let .Ok(dec_f) = df else { assert false; return }
+        assert dec_f.len() == fn32
+        for i in 0..fn32 {
+            let a = dec_f[i]
+            let b = fv[i]
+            assert f32_bits_eq(a, b)
+        }
+
+        let hf = Vec.new<f32>()
+        hf.push(0.0f32)
+        hf.push(1.0f32)
+        hf.push(-2.0f32)
+        hf.push(0.5f32)
+        hf.push(0.125f32)
+        hf.push(3.5f32)
+        hf.push(-0.0625f32)
+        let hn = hf.len()
+        let eh = ba_commands.codec.meshopt.encode_f16_xor_shuf(hf.view_of())
+        let .Ok(raw_h) = eh else { assert false; return }
+        let dh = ba_commands.codec.meshopt.decode_f16_xor_shuf(raw_h.view_of(), hn)
+        let .Ok(dec_h) = dh else { assert false; return }
+        assert dec_h.len() == hn
+        for i in 0..hn {
+            let a = dec_h[i]
+            let b = hf[i]
+            assert f32_bits_eq(a, b)
+        }
+
+        let bad_nan = Vec.new<f32>()
+        bad_nan.push(std.f32.NAN)
+        let r_nan = ba_commands.codec.meshopt.encode_f32_xor_shuf(bad_nan.view_of())
+        let nan_rejected = match r_nan {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert nan_rejected
+        let r_nan_f16 = ba_commands.codec.meshopt.encode_f16_xor_shuf(bad_nan.view_of())
+        let nan16_rejected = match r_nan_f16 {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert nan16_rejected
+
+        let bad_inf = Vec.new<f32>()
+        bad_inf.push(std.f32.INFINITY)
+        let r_inf = ba_commands.codec.meshopt.encode_f32_xor_shuf(bad_inf.view_of())
+        let inf_rejected = match r_inf {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert inf_rejected
+
+        let i16v = Vec.new<i16>()
+        i16v.push(-30000i16)
+        i16v.push(-1i16)
+        i16v.push(0i16)
+        i16v.push(1i16)
+        i16v.push(12345i16)
+        i16v.push(30000i16)
+        let n16 = i16v.len()
+        let r16 = ba_commands.codec.meshopt.encode_i16_delta_shuf(i16v.view_of())
+        let d16 = ba_commands.codec.meshopt.decode_i16_delta_shuf(r16.view_of(), n16)
+        let .Ok(dd16) = d16 else { assert false; return }
+        assert dd16.len() == n16
+        for i in 0..n16 {
+            let a = dd16[i]
+            let b = i16v[i]
+            assert a == b
+        }
+
+        let i32v = Vec.new<i32>()
+        i32v.push(-1000000i32)
+        i32v.push(-1i32)
+        i32v.push(0i32)
+        i32v.push(1i32)
+        i32v.push(123456789i32)
+        i32v.push(-987654321i32)
+        let n32 = i32v.len()
+        let r32 = ba_commands.codec.meshopt.encode_i32_delta_shuf(i32v.view_of())
+        let d32 = ba_commands.codec.meshopt.decode_i32_delta_shuf(r32.view_of(), n32)
+        let .Ok(dd32) = d32 else { assert false; return }
+        assert dd32.len() == n32
+        for i in 0..n32 {
+            let a = dd32[i]
+            let b = i32v[i]
+            assert a == b
+        }
+
+        let u32v = Vec.new<u32>()
+        u32v.push(0u32)
+        u32v.push(1u32)
+        u32v.push(255u32)
+        u32v.push(256u32)
+        u32v.push(65535u32)
+        u32v.push(1000000u32)
+        u32v.push(3000000000u32)
+        let nu32 = u32v.len()
+        let ru32 = ba_commands.codec.meshopt.encode_u32_delta_shuf(u32v.view_of())
+        let du32 = ba_commands.codec.meshopt.decode_u32_delta_shuf(ru32.view_of(), nu32)
+        let .Ok(ddu32) = du32 else { assert false; return }
+        assert ddu32.len() == nu32
+        for i in 0..nu32 {
+            let a = ddu32[i]
+            let b = u32v[i]
+            assert a == b
+        }
+
+        let u64v = Vec.new<u64>()
+        u64v.push(0u64)
+        u64v.push(1u64)
+        u64v.push(255u64)
+        u64v.push(65535u64)
+        u64v.push(1000000000000u64)
+        u64v.push(9000000000000000000u64)
+        let nu64 = u64v.len()
+        let eu64 = ba_commands.codec.meshopt.encode_u64_delta_shuf(u64v.view_of())
+        let du64 = ba_commands.codec.meshopt.decode_u64_delta_shuf(eu64.view_of(), nu64)
+        let .Ok(ddu64) = du64 else { assert false; return }
+        assert ddu64.len() == nu64
+        for i in 0..nu64 {
+            let a = ddu64[i]
+            let b = u64v[i]
+            assert a == b
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. scaled f16, oct16, quantize, zigzag
+// ---------------------------------------------------------------------------
+
+test "scaled f16 oct16 quantize vec3 and zigzag helpers" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        assert ba_commands.codec.meshopt.zigzag_i16(-1i16) == 1u16
+        assert ba_commands.codec.meshopt.zigzag_i16(0i16) == 0u16
+        assert ba_commands.codec.meshopt.zigzag_i16(1i16) == 2u16
+        assert ba_commands.codec.meshopt.unzigzag_u16(1u16) == -1i16
+        assert ba_commands.codec.meshopt.zigzag_i32(-2i32) == 3u32
+        assert ba_commands.codec.meshopt.unzigzag_u32(3u32) == -2i32
+        assert ba_commands.codec.meshopt.zigzag_i64(-3i64) == 5u64
+        assert ba_commands.codec.meshopt.unzigzag_u64(5u64) == -3i64
+
+        let sf = Vec.new<f32>()
+        sf.push(0.5f32)
+        sf.push(-1.0f32)
+        sf.push(0.25f32)
+        let scale_opt = ba_commands.codec.meshopt.scaled_f16_scale(sf.view_of())
+        let .Some(scale) = scale_opt else { assert false; return }
+        assert scale > 0.0f32
+        let enc = ba_commands.codec.meshopt.encode_scaled_f16(sf.view_of(), scale)
+        let .Ok(codes) = enc else { assert false; return }
+        assert codes.len() == sf.len()
+        let dec = ba_commands.codec.meshopt.decode_scaled_f16(codes.view_of(), scale)
+        let .Ok(sdec) = dec else { assert false; return }
+        assert sdec.len() == sf.len()
+        for i in 0..sf.len() {
+            let a = sdec[i]
+            let b = sf[i]
+            assert f32_close(a, b, 0.02f32)
+        }
+        let enc2 = ba_commands.codec.meshopt.encode_scaled_f16_toward_zero(sf.view_of(), scale, true)
+        let .Ok(codes2) = enc2 else { assert false; return }
+        let dec2 = ba_commands.codec.meshopt.decode_scaled_f16(codes2.view_of(), scale)
+        let .Ok(sdec2) = dec2 else { assert false; return }
+        assert sdec2.len() == sf.len()
+        for i in 0..sf.len() {
+            let a = sdec2[i]
+            let b = sf[i]
+            assert f32_close(a, b, 0.02f32)
+        }
+
+        let dirs: [[f32; 3]; 6] = [
+            [1.0f32, 0.0f32, 0.0f32],
+            [-1.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 1.0f32, 0.0f32],
+            [0.0f32, -1.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 1.0f32],
+            [0.0f32, 0.0f32, -1.0f32],
+        ]
+        for i in 0..6u64 {
+            let d = dirs[i]
+            let e = ba_commands.codec.meshopt.oct16_encode(d)
+            let back = ba_commands.codec.meshopt.oct16_decode(e[0], e[1])
+            let dot = d[0] * back[0] + d[1] * back[1] + d[2] * back[2]
+            assert dot > 0.999f32
+        }
+
+        let qp = Vec.new<[f32; 3]>()
+        qp.push([0.0f32, 0.0f32, 0.0f32])
+        qp.push([1.0f32, -0.5f32, 0.25f32])
+        qp.push([0.3333f32, 0.6666f32, -0.1111f32])
+        let step = 0.01f32
+        let qr = ba_commands.codec.meshopt.quantize_vec3(qp.view_of(), step)
+        let .Ok(qres) = qr else { assert false; return }
+        let (origin, qx, qy, qz) = qres
+        let dqr = ba_commands.codec.meshopt.dequantize_vec3(origin, step, qx.view_of(), qy.view_of(), qz.view_of())
+        let .Ok(dq) = dqr else { assert false; return }
+        assert dq.len() == qp.len()
+        for i in 0..qp.len() {
+            let a = dq[i]
+            let b = qp[i]
+            assert f32_close(a[0], b[0], 0.03f32)
+            assert f32_close(a[1], b[1], 0.03f32)
+            assert f32_close(a[2], b[2], 0.03f32)
+        }
+        let auto_step = ba_commands.codec.meshopt.auto_pos_step(qp.view_of())
+        let .Some(st) = auto_step else { assert false; return }
+        assert st > 0.0f32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Chunk framing
+// ---------------------------------------------------------------------------
+
+test "meshopt chunk framing raw and zstd with truncation and corruption rejection" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let mut_small = Vec.new<u8>()
+        for i in 0..32u64 {
+            mut_small.push(((i * 7u64) % 256u64).to_u8())
+        }
+        let small = mut_small
+        let out_s = std.bytes.Bytes.new()
+        ba_commands.codec.meshopt.write_chunk(mut out_s, small.view_of())
+        let framed_s = out_s.into_vec()
+        assert framed_s.len() > small.len()
+        let pos_s = 0u64
+        let rs = ba_commands.codec.meshopt.read_chunk(framed_s.view_of(), mut pos_s, small.len())
+        let .Ok(got_s) = rs else { assert false; return }
+        assert ba_commands.jv.bytes_eq(got_s.view_of(), small.view_of())
+        assert pos_s > 0u64
+
+        let big = Vec.filled<u8>(2048u64, 0u8)
+        let out_b = std.bytes.Bytes.new()
+        ba_commands.codec.meshopt.write_chunk(mut out_b, big.view_of())
+        let framed_b = out_b.into_vec()
+        assert framed_b.len() < big.len() / 2u64
+        let pos_b = 0u64
+        let rb = ba_commands.codec.meshopt.read_chunk(framed_b.view_of(), mut pos_b, big.len())
+        let .Ok(got_b) = rb else { assert false; return }
+        assert ba_commands.jv.bytes_eq(got_b.view_of(), big.view_of())
+        assert pos_b > 0u64
+
+        let fb = framed_b.view_of()
+        let cut = framed_b.len() - 3u64
+        let part = fb[0..cut]
+        let pos_t = 0u64
+        let rt = ba_commands.codec.meshopt.read_chunk(part, mut pos_t, big.len())
+        let trunc_rejected = match rt {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert trunc_rejected
+
+        let bad = framed_b.clone()
+        bad[0] = 255u8
+        let pos_c = 0u64
+        let rc = ba_commands.codec.meshopt.read_chunk(bad.view_of(), mut pos_c, big.len())
+        let corrupt_rejected = match rc {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert corrupt_rejected
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. BFLD v2
+// ---------------------------------------------------------------------------
+
+test "bfld v2 roundtrip unquantized quantized tamper and v1 rejection" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let pos = Vec.new<[f32; 3]>()
+        pos.push([0.0f32, 0.0f32, 0.0f32])
+        pos.push([1.0f32, 0.0f32, 0.0f32])
+        pos.push([0.0f32, 1.0f32, 0.0f32])
+        pos.push([0.0f32, 0.0f32, 1.0f32])
+        let ind = Vec.new<u32>()
+        ind.push(0u32)
+        ind.push(2u32)
+        ind.push(1u32)
+        ind.push(0u32)
+        ind.push(1u32)
+        ind.push(3u32)
+        ind.push(1u32)
+        ind.push(2u32)
+        ind.push(3u32)
+        ind.push(2u32)
+        ind.push(0u32)
+        ind.push(3u32)
+        let nrm = ba_commands.codec.sim.compute_normals_fallback(pos.view_of(), ind.view_of(), [0.0f32, 0.0f32, 1.0f32])
+        let vel = Vec.new<[f32; 3]>()
+        vel.push([0.5f32, -0.25f32, 0.0f32])
+        vel.push([1.0f32, 0.0f32, -0.5f32])
+        vel.push([0.0f32, 0.5f32, 0.25f32])
+        vel.push([-0.25f32, 0.0f32, 1.0f32])
+
+        let sph = Vec.new<ba_commands.codec.sim.BallisticSphere>()
+        sph.push(ba_commands.codec.sim.BallisticSphere { centre: [0.25f32, 0.5f32, 0.75f32], radius: 0.1f32, velocity: [0.5f32, 1.0f32, -0.5f32] })
+        sph.push(ba_commands.codec.sim.BallisticSphere { centre: [0.5f32, 0.25f32, 0.125f32], radius: 0.2f32, velocity: [-0.5f32, 0.25f32, 1.0f32] })
+
+        let ww = Vec.new<ba_commands.codec.sim.WhitewaterParticle>()
+        ww.push(ba_commands.codec.sim.WhitewaterParticle { pos_life: [0.1f32, 0.2f32, 0.3f32, 1.0f32], vel_kind: [0.5f32, 0.25f32, -0.5f32, 0.0f32], meta: [0.01f32, 0.02f32, 0.03f32, 0.04f32] })
+        ww.push(ba_commands.codec.sim.WhitewaterParticle { pos_life: [0.4f32, 0.5f32, 0.6f32, 0.5f32], vel_kind: [0.0f32, -0.25f32, 0.5f32, 0.0f32], meta: [0.02f32, 0.03f32, 0.04f32, 0.05f32] })
+
+        let mesh = ba_commands.codec.sim.FluidMesh {
+            positions: pos,
+            normals: nrm,
+            velocities: vel,
+            indices: ind,
+            spheres: sph,
+        }
+        let frame = ba_commands.codec.sim.BfldFrame {
+            frame: 7u32,
+            mesh: mesh,
+            whitewater: ww,
+            transform: ba_commands.codec.sim.DomainTransform.identity(),
+        }
+
+        let re0 = ba_commands.codec.sim.encode_bfld_v2(frame, false)
+        let .Ok(blob0) = re0 else { assert false; return }
+        let rd0 = ba_commands.codec.sim.decode_bfld_v2(blob0.view_of())
+        let .Ok(dec0) = rd0 else { assert false; return }
+        assert dec0.frame == 7u32
+        assert dec0.mesh.positions.len() == 4u64
+        assert dec0.mesh.indices.len() == 12u64
+        assert dec0.mesh.spheres.len() == 2u64
+        assert dec0.whitewater.len() == 2u64
+        for i in 0..4u64 {
+            let a = dec0.mesh.positions[i]
+            let b = frame.mesh.positions[i]
+            assert vec3_bits_eq(a, b)
+        }
+        for i in 0..12u64 {
+            let a = dec0.mesh.indices[i]
+            let b = frame.mesh.indices[i]
+            assert a == b
+        }
+        for i in 0..4u64 {
+            let a = dec0.mesh.normals[i]
+            let b = frame.mesh.normals[i]
+            assert vec3_close(a, b, 0.05f32)
+            let va = dec0.mesh.velocities[i]
+            let vb = frame.mesh.velocities[i]
+            assert vec3_close(va, vb, 0.01f32)
+        }
+
+        let re1 = ba_commands.codec.sim.encode_bfld_v2(frame, true)
+        let .Ok(blob1) = re1 else { assert false; return }
+        let rd1 = ba_commands.codec.sim.decode_bfld_v2(blob1.view_of())
+        let .Ok(dec1) = rd1 else { assert false; return }
+        assert dec1.mesh.positions.len() == 4u64
+        assert dec1.mesh.spheres.len() == 2u64
+        assert dec1.whitewater.len() == 2u64
+        for i in 0..4u64 {
+            let a = dec1.mesh.positions[i]
+            let b = frame.mesh.positions[i]
+            assert vec3_close(a, b, 0.02f32)
+        }
+        for i in 0..2u64 {
+            let sa = dec1.mesh.spheres[i]
+            let sb = frame.mesh.spheres[i]
+            assert vec3_close(sa.centre, sb.centre, 0.02f32)
+            assert f32_close(sa.radius, sb.radius, 0.02f32)
+            let wa = dec1.whitewater[i]
+            let wb = frame.whitewater[i]
+            assert f32_close(wa.pos_life[0], wb.pos_life[0], 0.02f32)
+            assert f32_close(wa.pos_life[1], wb.pos_life[1], 0.02f32)
+            assert f32_close(wa.pos_life[2], wb.pos_life[2], 0.02f32)
+        }
+
+        let tampered = blob0.clone()
+        let mid = tampered.len() / 2u64
+        tampered[mid] = tampered[mid] ^ 85u8
+        let rtam = ba_commands.codec.sim.decode_bfld_v2(tampered.view_of())
+        let tamper_rejected = match rtam {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert tamper_rejected
+
+        let v1 = blob0.clone()
+        v1[4] = 1u8
+        v1[5] = 0u8
+        v1[6] = 0u8
+        v1[7] = 0u8
+        let rv1 = ba_commands.codec.sim.decode_bfld_v2(v1.view_of())
+        let v1_rejected = match rv1 {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert v1_rejected
+        let rpeek = ba_commands.codec.sim.peek_bfld_v2_header(v1.view_of())
+        let peek_rejected = match rpeek {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert peek_rejected
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. BSAT v2 and BNST v2
+// ---------------------------------------------------------------------------
+
+test "bsat v2 roundtrip tamper and v1 rejection" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let xs = Vec.new<f32>()
+        xs.push(0.0f32)
+        xs.push(1.0f32)
+        xs.push(2.0f32)
+        xs.push(3.0f32)
+        let ys = Vec.new<f32>()
+        ys.push(-1.0f32)
+        ys.push(0.5f32)
+        ys.push(0.25f32)
+        ys.push(0.125f32)
+        let cols = Vec.new<ba_commands.codec.sim.BsatColumn>()
+        cols.push(ba_commands.codec.sim.BsatColumn { name: "mix_roughness", values: xs })
+        cols.push(ba_commands.codec.sim.BsatColumn { name: "foam_density", values: ys })
+        let file = ba_commands.codec.sim.BsatFile {
+            frame: 5u32,
+            vertices: 4u64,
+            columns: cols,
+        }
+        let re = ba_commands.codec.sim.encode_bsat_v2(file, false)
+        let .Ok(blob) = re else { assert false; return }
+        let rd = ba_commands.codec.sim.decode_bsat_v2(blob.view_of())
+        let .Ok(dec) = rd else { assert false; return }
+        assert dec.frame == 5u32
+        assert dec.vertices == 4u64
+        assert dec.columns.len() == 2u64
+        assert dec.columns[0].name == "mix_roughness"
+        assert dec.columns[1].name == "foam_density"
+        for i in 0..4u64 {
+            let a = dec.columns[0].values[i]
+            let b = file.columns[0].values[i]
+            assert f32_bits_eq(a, b)
+            let c = dec.columns[1].values[i]
+            let d = file.columns[1].values[i]
+            assert f32_bits_eq(c, d)
+        }
+
+        let re_q = ba_commands.codec.sim.encode_bsat_v2(file, true)
+        let .Ok(blob_q) = re_q else { assert false; return }
+        let rd_q = ba_commands.codec.sim.decode_bsat_v2(blob_q.view_of())
+        let .Ok(dec_q) = rd_q else { assert false; return }
+        assert dec_q.columns.len() == 2u64
+        for i in 0..4u64 {
+            let a = dec_q.columns[0].values[i]
+            let b = file.columns[0].values[i]
+            assert f32_close(a, b, 0.02f32)
+        }
+
+        let tampered = blob.clone()
+        let mid = tampered.len() / 2u64
+        tampered[mid] = tampered[mid] ^ 90u8
+        let rt = ba_commands.codec.sim.decode_bsat_v2(tampered.view_of())
+        let tamper_rejected = match rt {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert tamper_rejected
+    }
+}
+
+test "bnst v2 roundtrip tamper and v1 rejection" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let cells = Vec.new<ba_commands.codec.sim.BnstCell>()
+        cells.push(ba_commands.codec.sim.BnstCell { ijk: [0u32, 0u32, 0u32], vel_world: [0.5f32, -0.25f32, 0.0f32], occupancy: 1.0f32 })
+        cells.push(ba_commands.codec.sim.BnstCell { ijk: [1u32, 0u32, 0u32], vel_world: [0.0f32, 0.5f32, -0.5f32], occupancy: 0.5f32 })
+        cells.push(ba_commands.codec.sim.BnstCell { ijk: [0u32, 1u32, 0u32], vel_world: [-0.25f32, 0.0f32, 1.0f32], occupancy: 0.25f32 })
+        let frame = ba_commands.codec.sim.BnstFrame {
+            frame: 2u32,
+            time_s: 0.5f64,
+            dt: 0.1f32,
+            dx: 0.25f32,
+            dims: [2u32, 2u32, 1u32],
+            local_min: [-0.5f32, -0.5f32, 0.0f32],
+            transform: ba_commands.codec.sim.DomainTransform.identity(),
+            cells: cells,
+        }
+        let re = ba_commands.codec.sim.encode_bnst_v2(frame, false)
+        let .Ok(blob) = re else { assert false; return }
+        let rd = ba_commands.codec.sim.decode_bnst_v2(blob.view_of())
+        let .Ok(dec) = rd else { assert false; return }
+        assert dec.frame == 2u32
+        assert dec.dims[0] == 2u32
+        assert dec.dims[1] == 2u32
+        assert dec.dims[2] == 1u32
+        assert dec.cells.len() == 3u64
+        for i in 0..3u64 {
+            let a = dec.cells[i]
+            let b = frame.cells[i]
+            assert a.ijk[0] == b.ijk[0]
+            assert a.ijk[1] == b.ijk[1]
+            assert a.ijk[2] == b.ijk[2]
+            assert vec3_close(a.vel_world, b.vel_world, 0.02f32)
+            assert f32_close(a.occupancy, b.occupancy, 0.02f32)
+        }
+
+        let re_c = ba_commands.codec.sim.encode_bnst_v2(frame, true)
+        let .Ok(blob_c) = re_c else { assert false; return }
+        let rd_c = ba_commands.codec.sim.decode_bnst_v2(blob_c.view_of())
+        let .Ok(dec_c) = rd_c else { assert false; return }
+        assert dec_c.cells.len() == 3u64
+        for i in 0..3u64 {
+            let a = dec_c.cells[i]
+            let b = frame.cells[i]
+            assert f32_close(a.vel_world[0], b.vel_world[0], 0.03f32)
+            assert f32_close(a.occupancy, b.occupancy, 0.03f32)
+        }
+
+        let tampered = blob.clone()
+        let mid = tampered.len() / 2u64
+        tampered[mid] = tampered[mid] ^ 85u8
+        let rt = ba_commands.codec.sim.decode_bnst_v2(tampered.view_of())
+        let tamper_rejected = match rt {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert tamper_rejected
+
+        let v1 = blob.clone()
+        v1[4] = 1u8
+        v1[5] = 0u8
+        v1[6] = 0u8
+        v1[7] = 0u8
+        let rv1 = ba_commands.codec.sim.decode_bnst_v2(v1.view_of())
+        let v1_rejected = match rv1 {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert v1_rejected
+    }
+}
+
+// fix misplaced tamper assertion in bsat test is handled below by a dedicated test
+
+// ---------------------------------------------------------------------------
+// 9. BallisticSphere helpers and templates
+// ---------------------------------------------------------------------------
+
+test "ballistic sphere helpers and unit sphere templates" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let s = ba_commands.codec.sim.BallisticSphere {
+            centre: [1.0f32, 2.0f32, 3.0f32],
+            radius: 0.5f32,
+            velocity: [0.5f32, -1.0f32, 2.0f32],
+        }
+        let tr = s.true_radius()
+        assert tr > 0.0f32
+        assert tr < s.radius
+        let sr = s.smooth_instance_radius()
+        assert sr > 0.0f32
+        assert sr < s.radius
+        let m = s.to_instance_transform()
+        assert m[3] == 1.0f32
+        assert m[7] == 2.0f32
+        assert m[11] == 3.0f32
+        assert m[1] == 0.0f32 && m[2] == 0.0f32
+        assert m[4] == 0.0f32 && m[6] == 0.0f32
+        assert m[8] == 0.0f32 && m[9] == 0.0f32
+        assert m[0] > 0.0f32
+        assert m[0] == m[5]
+        assert m[5] == m[10]
+
+        let t42 = ba_commands.codec.sim.sphere42_template()
+        assert t42.positions.len() == ba_commands.codec.sim.BALLISTIC_SPHERE_VERTICES
+        assert t42.triangles.len() == ba_commands.codec.sim.BALLISTIC_SPHERE_TRIANGLES
+        assert t42.edges.len() == 120u64
+        assert t42.unit_volume > 0.0f64
+        for i in 0..t42.positions.len() {
+            let p = t42.positions[i]
+            let l = std.f32.sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2])
+            assert std.f32.abs(l - 1.0f32) < 0.0005f32
+        }
+
+        let ts = ba_commands.codec.sim.smooth_ballistic_sphere_template()
+        assert ts.positions.len() == ba_commands.codec.sim.SMOOTH_BALLISTIC_SPHERE_VERTICES
+        assert ts.triangles.len() == ba_commands.codec.sim.SMOOTH_BALLISTIC_SPHERE_TRIANGLES
+        assert ts.edges.len() == ba_commands.codec.sim.SMOOTH_BALLISTIC_SPHERE_EDGES
+        assert ts.unit_volume > 0.0f64
+        for i in 0..ts.positions.len() {
+            let p = ts.positions[i]
+            let l = std.f32.sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2])
+            assert std.f32.abs(l - 1.0f32) < 0.00001f32
+        }
+        let closed = ba_commands.math.mesh_is_closed_manifold(ts.positions.len(), ts.triangles.view_of())
+        assert closed
+        let vpts = Vec.new<ba_commands.math.Vec3>()
+        for i in 0..ts.positions.len() {
+            let p = ts.positions[i]
+            vpts.push(ba_commands.math.Vec3.from_f32(p))
+        }
+        let vol = ba_commands.math.mesh_signed_volume(vpts.view_of(), ts.triangles.view_of())
+        assert vol > 0.0f64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. FluidMesh.cull_interior_cavities
+// ---------------------------------------------------------------------------
+
+test "fluidmesh cull interior cavities removes only closed inward component" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let positions = Vec.new<[f32; 3]>()
+        let indices = Vec.new<u32>()
+
+        let (p0, t0) = cube_geom([0.0f32, 0.0f32, 0.0f32], 1.0f32, false)
+        append_geom(mut positions, mut indices, p0, t0)
+        let (p1, t1) = cube_geom([0.25f32, 0.25f32, 0.25f32], 0.5f32, true)
+        append_geom(mut positions, mut indices, p1, t1)
+
+        let qpts = Vec.new<[f32; 3]>()
+        qpts.push([0.1f32, 0.1f32, 0.5f32])
+        qpts.push([0.2f32, 0.1f32, 0.5f32])
+        qpts.push([0.2f32, 0.2f32, 0.5f32])
+        qpts.push([0.1f32, 0.2f32, 0.5f32])
+        let qtris = Vec.new<u32>()
+        qtris.push(0u32)
+        qtris.push(2u32)
+        qtris.push(1u32)
+        qtris.push(0u32)
+        qtris.push(3u32)
+        qtris.push(2u32)
+        append_geom(mut positions, mut indices, qpts, qtris)
+
+        let (p2, t2) = cube_geom([5.0f32, 0.0f32, 0.0f32], 1.0f32, false)
+        append_geom(mut positions, mut indices, p2, t2)
+
+        assert positions.len() == 28u64
+        assert indices.len() == 114u64
+
+        let normals = Vec.new<[f32; 3]>()
+        let velocities = Vec.new<[f32; 3]>()
+        for i in 0..positions.len() {
+            let fi = i.to_f32()
+            normals.push([fi, 7.5f32, -3.25f32])
+            velocities.push([-fi, 0.5f32, fi])
+        }
+
+        let mesh = ba_commands.codec.sim.FluidMesh {
+            positions: positions,
+            normals: normals,
+            velocities: velocities,
+            indices: indices,
+            spheres: Vec.new<ba_commands.codec.sim.BallisticSphere>(),
+        }
+        let orig_pos = mesh.positions.clone()
+        let orig_nrm = mesh.normals.clone()
+        let orig_vel = mesh.velocities.clone()
+
+        let culled = mesh.cull_interior_cavities()
+        assert culled > 0u64
+        assert mesh.positions.len() == 20u64
+        assert mesh.normals.len() == 20u64
+        assert mesh.velocities.len() == 20u64
+        assert mesh.indices.len() == 78u64
+
+        for k in 0..mesh.indices.len() {
+            let idx = mesh.indices[k]
+            assert idx < 20u32
+        }
+
+        let matched = 0u64
+        for j in 0..mesh.positions.len() {
+            let np = mesh.positions[j]
+            let nn = mesh.normals[j]
+            let nv = mesh.velocities[j]
+            let found: i64 = -1i64
+            for oi in 0..orig_pos.len() {
+                let op = orig_pos[oi]
+                if vec3_bits_eq(op, np) {
+                    found = oi.to_i64()
+                    break
+                }
+            }
+            assert found >= 0i64
+            let ou = found.to_u64()
+            assert !(ou >= 8u64 && ou < 16u64)
+            let on = orig_nrm[ou]
+            let ov = orig_vel[ou]
+            assert vec3_bits_eq(on, nn)
+            assert vec3_bits_eq(ov, nv)
+            matched = matched + 1u64
+        }
+        assert matched == 20u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. BAINST01 / BAPCLD02 + Cycles attribute aliasing
+// ---------------------------------------------------------------------------
+
+test "bainst01 and bapcld02 roundtrip and cycles attribute alias mirroring" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let ent = [0u8; 16]
+        let geo = [0u8; 16]
+        for i in 0..16u64 {
+            ent[i] = (i + 1u64).to_u8()
+            geo[i] = (i + 10u64).to_u8()
+        }
+        let transforms = Vec.new<[f32; 12]>()
+        transforms.push([1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 2.0f32, 0.0f32, 0.0f32, 1.0f32, 3.0f32])
+        transforms.push([2.0f32, 0.0f32, 0.0f32, -1.0f32, 0.0f32, 2.0f32, 0.0f32, -2.0f32, 0.0f32, 0.0f32, 2.0f32, -3.0f32])
+        let rids = Vec.new<u32>()
+        rids.push(11u32)
+        rids.push(22u32)
+        let cols = Vec.new<[f32; 4]>()
+        cols.push([0.5f32, 0.25f32, 0.125f32, 1.0f32])
+        cols.push([0.0f32, 0.5f32, 1.0f32, 0.5f32])
+        let vels = Vec.new<[f32; 3]>()
+        vels.push([0.5f32, 0.0f32, -0.5f32])
+        vels.push([1.0f32, 0.25f32, 0.0f32])
+        let attrs = Vec.new<ba_commands.codec.sim.CloudAttr>()
+        let mass_vals = Vec.new<f32>()
+        mass_vals.push(1.0f32)
+        mass_vals.push(2.0f32)
+        attrs.push(ba_commands.codec.sim.CloudAttr { name: "mass", components: 1u32, values: mass_vals })
+
+        let payload = ba_commands.codec.sim.BainstPayload {
+            entity: ent,
+            geometry: geo,
+            flags: 15u32,
+            transforms: transforms,
+            random_ids: .Some(rids),
+            colors: .Some(cols),
+            velocities: .Some(vels),
+            attrs: attrs,
+        }
+        let re = ba_commands.codec.sim.encode_bainst01(payload)
+        let .Ok(blob) = re else { assert false; return }
+        let rd = ba_commands.codec.sim.decode_bainst01(blob.view_of())
+        let .Ok(dec) = rd else { assert false; return }
+        assert dec.flags == 15u32
+        for i in 0..16u64 {
+            let a = dec.entity[i]
+            let b = payload.entity[i]
+            assert a == b
+            let c = dec.geometry[i]
+            let d = payload.geometry[i]
+            assert c == d
+        }
+        assert dec.transforms.len() == 2u64
+        for i in 0..12u64 {
+            let a = dec.transforms[0][i]
+            let b = payload.transforms[0][i]
+            assert f32_close(a, b, 0.0001f32)
+        }
+        assert dec.random_ids is .Some(_)
+        let r_ok = match dec.random_ids {
+            .Some(v) => v.len() == 2u64 && v[1] == 22u32,
+            .None => false,
+        }
+        assert r_ok
+        assert dec.attrs.len() == 1u64
+        assert dec.attrs[0].name == "mass"
+
+        let points = Vec.new<[f32; 4]>()
+        points.push([0.1f32, 0.2f32, 0.3f32, 1.0f32])
+        points.push([0.4f32, 0.5f32, 0.6f32, 0.5f32])
+        let random = Vec.new<f32>()
+        random.push(0.1f32)
+        random.push(0.9f32)
+        let pvel = Vec.new<[f32; 3]>()
+        pvel.push([0.5f32, 0.0f32, 0.0f32])
+        pvel.push([0.0f32, 0.5f32, 0.0f32])
+        let pattrs = Vec.new<ba_commands.codec.sim.CloudAttr>()
+        let pvals = Vec.new<f32>()
+        pvals.push(0.1f32)
+        pvals.push(0.2f32)
+        pattrs.push(ba_commands.codec.sim.CloudAttr { name: "density", components: 1u32, values: pvals })
+
+        let ppayload = ba_commands.codec.sim.BapcldPayload {
+            entity: ent,
+            material: geo,
+            flags: 1u32,
+            points: points,
+            random: .Some(random),
+            velocities: .Some(pvel),
+            attrs: pattrs,
+        }
+        let rpe = ba_commands.codec.sim.encode_bapcld02(ppayload)
+        let .Ok(pblob) = rpe else { assert false; return }
+        let rpd = ba_commands.codec.sim.decode_bapcld02(pblob.view_of())
+        let .Ok(pdec) = rpd else { assert false; return }
+        assert pdec.flags == 7u32
+        assert pdec.points.len() == 2u64
+        assert pdec.attrs.len() == 1u64
+        assert pdec.attrs[0].name == "density"
+        let a0 = pdec.points[0]
+        let b0 = ppayload.points[0]
+        assert f32_close(a0[0], b0[0], 0.0001f32)
+        assert f32_close(a0[3], b0[3], 0.0001f32)
+
+        let mir = Vec.new<ba_commands.codec.sim.CloudAttr>()
+        let dv = Vec.new<f32>()
+        dv.push(0.5f32)
+        dv.push(1.0f32)
+        mir.push(ba_commands.codec.sim.CloudAttr { name: "density", components: 1u32, values: dv })
+        let tv = Vec.new<f32>()
+        tv.push(20.0f32)
+        tv.push(21.0f32)
+        mir.push(ba_commands.codec.sim.CloudAttr { name: "temp", components: 1u32, values: tv })
+        let before = mir.len()
+        ba_commands.codec.sim.mirror_cycles_attr_aliases(mut mir)
+        assert mir.len() > before
+        let after_first = mir.len()
+        ba_commands.codec.sim.mirror_cycles_attr_aliases(mut mir)
+        assert mir.len() == after_first
+
+        let found_density = false
+        let found_temp = false
+        for i in 0..mir.len() {
+            let nm = mir[i].name
+            let sp1 = ba_commands.jv.strip_prefix(nm, ".cycles.attr.")
+            let sp2: Option<str> = match sp1 {
+                .Some(r) => .Some(r),
+                .None => ba_commands.jv.strip_prefix(nm, "cycles.attr."),
+            }
+            match sp2 {
+                .Some(rest) => {
+                    if rest == "density" {
+                        found_density = true
+                    }
+                    if rest == "temp" {
+                        found_temp = true
+                    }
+                },
+                .None => (),
+            }
+        }
+        assert found_density
+        assert found_temp
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. BSNOW002 inline and dedup
+// ---------------------------------------------------------------------------
+
+test "bsnow002 inline dedup roundtrip and bad version rejection" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let pos = Vec.new<[f32; 3]>()
+        pos.push([0.0f32, 0.0f32, 0.0f32])
+        pos.push([1.0f32, 0.0f32, 0.0f32])
+        pos.push([1.0f32, 1.0f32, 0.0f32])
+        pos.push([0.0f32, 1.0f32, 0.0f32])
+        let nrm = Vec.new<[f32; 3]>()
+        nrm.push([0.0f32, 0.0f32, 1.0f32])
+        nrm.push([0.0f32, 0.0f32, 1.0f32])
+        nrm.push([0.0f32, 0.0f32, 1.0f32])
+        nrm.push([0.0f32, 0.0f32, 1.0f32])
+        let idx = Vec.new<u32>()
+        idx.push(0u32)
+        idx.push(1u32)
+        idx.push(2u32)
+        idx.push(0u32)
+        idx.push(2u32)
+        idx.push(3u32)
+        let surf = Vec.new<[f32; 4]>()
+        surf.push([0.5f32, 1.0f32, 0.8f32, 1.0f32])
+        surf.push([0.5f32, 1.0f32, 0.8f32, 1.0f32])
+        surf.push([0.4f32, 0.9f32, 0.7f32, 1.0f32])
+        surf.push([0.4f32, 0.9f32, 0.7f32, 1.0f32])
+        let vels = Vec.new<[f32; 3]>()
+        vels.push([0.1f32, 0.0f32, 0.0f32])
+        vels.push([0.1f32, 0.0f32, 0.0f32])
+        vels.push([0.0f32, 0.1f32, 0.0f32])
+        vels.push([0.0f32, 0.1f32, 0.0f32])
+        let stain = Vec.new<[f32; 4]>()
+        stain.push([0.1f32, 0.2f32, 0.3f32, 0.4f32])
+        stain.push([0.1f32, 0.2f32, 0.3f32, 0.4f32])
+        stain.push([0.2f32, 0.3f32, 0.4f32, 0.5f32])
+        stain.push([0.2f32, 0.3f32, 0.4f32, 0.5f32])
+        let glaze = Vec.new<f32>()
+        glaze.push(0.1f32)
+        glaze.push(0.2f32)
+        glaze.push(0.3f32)
+        glaze.push(0.4f32)
+
+        let air = Vec.new<ba_commands.codec.sim.BsnowAir>()
+        air.push(ba_commands.codec.sim.BsnowAir {
+            position: [0.25f32, 0.25f32, 0.5f32],
+            radius: 0.01f32,
+            velocity: [0.5f32, 0.0f32, -0.5f32],
+            kind: 1u32,
+            rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            mass: 0.001f32,
+            age: 0.5f32,
+            id: 7u32,
+            seed: 99u32,
+        })
+
+        let contacts = Vec.new<ba_commands.codec.sim.BsnowContactFrame>()
+        let cverts = Vec.new<ba_commands.codec.sim.BsnowContactVertex>()
+        cverts.push(ba_commands.codec.sim.BsnowContactVertex { snow_pack: 0.5f32, snow_wet: 0.25f32, snow_stain: [0.1f32, 0.2f32, 0.3f32, 0.4f32] })
+        cverts.push(ba_commands.codec.sim.BsnowContactVertex { snow_pack: 0.6f32, snow_wet: 0.35f32, snow_stain: [0.2f32, 0.3f32, 0.4f32, 0.5f32] })
+        contacts.push(ba_commands.codec.sim.BsnowContactFrame { collider_index: 0u32, vertices: cverts })
+
+        let cling = Vec.new<ba_commands.codec.sim.BsnowCling>()
+        cling.push(ba_commands.codec.sim.BsnowCling {
+            position: [0.5f32, 0.5f32, 0.0f32],
+            radius: 0.02f32,
+            velocity: [0.0f32, 0.0f32, 0.0f32],
+            collider_index: 0u32,
+            tri_index: 1u32,
+            bary_u: 0.25f32,
+            bary_v: 0.5f32,
+            normal_offset: 0.01f32,
+            pack: 0.75f32,
+            wet: 0.5f32,
+            random: 0.125f32,
+            id: 42u32,
+        })
+
+        let frame = ba_commands.codec.sim.BsnowFrame {
+            frame: 9u32,
+            positions: pos,
+            normals: nrm,
+            indices: idx,
+            surface: surf,
+            velocities: vels,
+            stain: stain,
+            glaze: glaze,
+            air: air,
+            contacts: contacts,
+            cling: cling,
+        }
+
+        let re_in = ba_commands.codec.sim.encode_bsnow002_inline(frame)
+        let .Ok(blob) = re_in else { assert false; return }
+        let rd_in = ba_commands.codec.sim.decode_bsnow002_inline(blob.view_of())
+        let .Ok(f2) = rd_in else { assert false; return }
+        assert f2.frame == 9u32
+        assert f2.positions.len() == 4u64
+        for i in 0..4u64 {
+            let a = f2.positions[i]
+            let b = frame.positions[i]
+            assert vec3_bits_eq(a, b)
+            let na = f2.normals[i]
+            let nb = frame.normals[i]
+            assert vec3_bits_eq(na, nb)
+            let va = f2.velocities[i]
+            let vb = frame.velocities[i]
+            assert vec3_close(va, vb, 0.001f32)
+            let sa = f2.surface[i]
+            let sb = frame.surface[i]
+            assert f32_close(sa[0], sb[0], 0.005f32)
+            assert f32_close(sa[1], sb[1], 0.005f32)
+            assert f32_close(sa[2], sb[2], 0.005f32)
+            assert f32_close(sa[3], sb[3], 0.005f32)
+            assert f32_close(f2.glaze[i], frame.glaze[i], 0.005f32)
+        }
+        for i in 0..6u64 {
+            let a = f2.indices[i]
+            let b = frame.indices[i]
+            assert a == b
+        }
+        assert f2.air.len() == 1u64
+        assert f2.air[0].kind == 1u32
+        assert f2.air[0].id == 7u32
+        assert f32_close(f2.air[0].radius, frame.air[0].radius, 0.001f32)
+        assert f2.contacts.len() == 1u64
+        assert f2.contacts[0].vertices.len() == 2u64
+        assert f32_bits_eq(f2.contacts[0].vertices[0].snow_pack, frame.contacts[0].vertices[0].snow_pack)
+        assert f2.cling.len() == 1u64
+        assert f2.cling[0].id == 42u32
+        assert f32_bits_eq(f2.cling[0].pack, frame.cling[0].pack)
+
+        let re_d = ba_commands.codec.sim.encode_bsnow002_dedup(frame)
+        let .Ok(pair) = re_d else { assert false; return }
+        let (blob_d, chunks) = pair
+        assert chunks.len() > 0u64
+        let rd_d = ba_commands.codec.sim.decode_bsnow002_with_chunks(blob_d.view_of(), chunks.view_of())
+        let .Ok(f3) = rd_d else { assert false; return }
+        assert f3.frame == 9u32
+        assert f3.positions.len() == 4u64
+        for i in 0..4u64 {
+            let a = f3.positions[i]
+            let b = frame.positions[i]
+            assert vec3_bits_eq(a, b)
+        }
+
+        let bad = blob.clone()
+        bad[8] = 99u8
+        bad[9] = 0u8
+        bad[10] = 0u8
+        bad[11] = 0u8
+        let rh = ba_commands.codec.sim.decode_bsnow002_header(bad.view_of())
+        let h_rejected = match rh {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert h_rejected
+        let ri = ba_commands.codec.sim.decode_bsnow002_inline(bad.view_of())
+        let i_rejected = match ri {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert i_rejected
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. BAHAIR03 / BAHAIR01
+// ---------------------------------------------------------------------------
+
+test "bahair03 and bahair01 roundtrip" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let geo = [0u8; 16]
+        for i in 0..16u64 {
+            geo[i] = (i + 3u64).to_u8()
+        }
+        let attrs = Vec.new<ba_commands.codec.sim.BahairAttr>()
+        let rvals = Vec.new<f32>()
+        rvals.push(0.01f32)
+        rvals.push(0.02f32)
+        rvals.push(0.03f32)
+        rvals.push(0.04f32)
+        attrs.push(ba_commands.codec.sim.BahairAttr { name: "radius", domain: 0u8, width: 1u8, active_uv: false, values: rvals })
+        let cvals = Vec.new<f32>()
+        for i in 0..12u64 {
+            cvals.push((i.to_f32()) * 0.1f32)
+        }
+        attrs.push(ba_commands.codec.sim.BahairAttr { name: "color", domain: 0u8, width: 3u8, active_uv: false, values: cvals })
+
+        let payload = ba_commands.codec.sim.Bahair03Payload {
+            geometry: geo,
+            points: 4u32,
+            strands: 2u32,
+            attrs: attrs,
+        }
+        let re = ba_commands.codec.sim.encode_bahair03(payload)
+        let .Ok(blob) = re else { assert false; return }
+        let rd = ba_commands.codec.sim.decode_bahair03(blob.view_of())
+        let .Ok(dec) = rd else { assert false; return }
+        assert dec.points == 4u32
+        assert dec.strands == 2u32
+        assert dec.attrs.len() == 2u64
+        assert dec.attrs[0].name == "radius"
+        assert dec.attrs[0].values.len() == 4u64
+        assert f32_bits_eq(dec.attrs[0].values[2], payload.attrs[0].values[2])
+        assert dec.attrs[1].name == "color"
+        assert dec.attrs[1].width == 3u8
+        for i in 0..16u64 {
+            let a = dec.geometry[i]
+            let b = payload.geometry[i]
+            assert a == b
+        }
+
+        let ph = [0u8; 32]
+        let th = [0u8; 32]
+        for i in 0..32u64 {
+            ph[i] = (i + 1u64).to_u8()
+            th[i] = (i + 100u64).to_u8()
+        }
+        let hpos = Vec.new<[f32; 3]>()
+        hpos.push([0.0f32, 0.0f32, 0.0f32])
+        hpos.push([1.0f32, 0.0f32, 0.0f32])
+        hpos.push([1.0f32, 1.0f32, 0.0f32])
+        hpos.push([2.0f32, 1.0f32, 0.0f32])
+        hpos.push([2.0f32, 2.0f32, 0.0f32])
+        let hrad = Vec.new<f32>()
+        for i in 0..5u64 {
+            hrad.push(0.01f32 * (i.to_f32() + 1.0f32))
+        }
+        let coff = Vec.new<u32>()
+        coff.push(0u32)
+        coff.push(2u32)
+        coff.push(5u32)
+        let hpayload = ba_commands.codec.sim.Bahair01Payload {
+            pos_hash: ph,
+            tri_hash: th,
+            positions: hpos,
+            radii: hrad,
+            curve_offsets: coff,
+        }
+        let hre = ba_commands.codec.sim.encode_bahair01(hpayload)
+        let .Ok(hblob) = hre else { assert false; return }
+        let hrd = ba_commands.codec.sim.decode_bahair01(hblob.view_of())
+        let .Ok(hdec) = hrd else { assert false; return }
+        assert hdec.positions.len() == 5u64
+        assert hdec.radii.len() == 5u64
+        assert hdec.curve_offsets.len() == 3u64
+        for i in 0..5u64 {
+            let a = hdec.positions[i]
+            let b = hpayload.positions[i]
+            assert vec3_bits_eq(a, b)
+        }
+        assert hdec.curve_offsets[2] == 5u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 14. bphys, pc2, bmot
+// ---------------------------------------------------------------------------
+
+test "bphys pc2 and bmot v1 roundtrip" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let bp = Vec.new<[f32; 3]>()
+        bp.push([0.0f32, 0.0f32, 0.0f32])
+        bp.push([1.0f32, 0.0f32, 0.0f32])
+        bp.push([0.0f32, 1.0f32, 0.0f32])
+        let bv = Vec.new<[f32; 3]>()
+        bv.push([0.5f32, 0.0f32, 0.0f32])
+        bv.push([0.0f32, 0.5f32, 0.0f32])
+        bv.push([0.0f32, 0.0f32, 0.5f32])
+        let bg = Vec.new<[f32; 3]>()
+        bg.push([0.0f32, 0.0f32, 0.0f32])
+        bg.push([1.0f32, 0.0f32, 0.0f32])
+        bg.push([0.0f32, 1.0f32, 0.0f32])
+        let bframe = ba_commands.codec.sim.BphysFrame {
+            kind: 0u32,
+            flags: 0u32,
+            positions: bp,
+            velocities: bv,
+            goals: bg,
+        }
+        let bre = ba_commands.codec.sim.encode_bphys_frame(
+            bframe.kind,
+            bframe.positions.view_of(),
+            Option.Some(bframe.velocities.view_of()),
+            Option.Some(bframe.goals.view_of()),
+        )
+        let .Ok(bblob) = bre else { assert false; return }
+        let brd = ba_commands.codec.sim.decode_bphys_frame(bblob.view_of())
+        let .Ok(bdec) = brd else { assert false; return }
+        assert bdec.kind == 0u32
+        assert bdec.flags == 0u32
+        assert bdec.positions.len() == 3u64
+        assert bdec.velocities.len() == 3u64
+        assert bdec.goals.len() == 3u64
+        for i in 0..3u64 {
+            let a = bdec.positions[i]
+            let b = bframe.positions[i]
+            assert vec3_bits_eq(a, b)
+        }
+
+        let pcpos = Vec.new<[f32; 3]>()
+        for i in 0..6u64 {
+            pcpos.push([i.to_f32(), i.to_f32() * 0.5f32, 0.0f32])
+        }
+        let pctrack = ba_commands.codec.sim.Pc2Track {
+            points: 2u32,
+            frames: 3u32,
+            positions: pcpos,
+        }
+        let pcre = ba_commands.codec.sim.encode_pc2(pctrack)
+        let .Ok(pcblob) = pcre else { assert false; return }
+        let pcrd = ba_commands.codec.sim.decode_pc2(pcblob.view_of())
+        let .Ok(pcdec) = pcrd else { assert false; return }
+        assert pcdec.points == 2u32
+        assert pcdec.frames == 3u32
+        assert pcdec.positions.len() == 6u64
+        for i in 0..6u64 {
+            let a = pcdec.positions[i]
+            let b = pctrack.positions[i]
+            assert vec3_bits_eq(a, b)
+        }
+
+        let jn = Vec.new<str>()
+        jn.push("root")
+        jn.push("spine")
+        let pidx = Vec.new<i16>()
+        pidx.push(-1i16)
+        pidx.push(0i16)
+        let roff = Vec.new<[f32; 3]>()
+        roff.push([0.0f32, 0.0f32, 0.0f32])
+        roff.push([0.0f32, 1.0f32, 0.0f32])
+        let bnames = Vec.new<str>()
+        bnames.push("blink")
+        let rootp = Vec.new<[f32; 3]>()
+        rootp.push([0.0f32, 0.0f32, 0.0f32])
+        rootp.push([0.5f32, 0.0f32, 0.0f32])
+        let jrot = Vec.new<[f32; 4]>()
+        jrot.push([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        jrot.push([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        jrot.push([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        jrot.push([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        let fc = Vec.new<[f32; 4]>()
+        fc.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        fc.push([1.0f32, 0.0f32, 0.5f32, 0.0f32])
+        let ka = Vec.new<u8>()
+        ka.push(0u8)
+        ka.push(1u8)
+        let bshape = Vec.new<f32>()
+        bshape.push(0.0f32)
+        bshape.push(0.5f32)
+        let clip = ba_commands.codec.sim.BmotClip {
+            fps: 30.0f32,
+            rig_kind: 1u32,
+            looping: true,
+            joint_names: jn,
+            parent_indices: pidx,
+            rest_offsets: roff,
+            blendshape_names: bnames,
+            root_pos: rootp,
+            joint_rot: jrot,
+            foot_contacts: .Some(fc),
+            key_author: .Some(ka),
+            blendshapes: bshape,
+        }
+        let mre = ba_commands.codec.sim.encode_bmot_v1(clip)
+        let .Ok(mblob) = mre else { assert false; return }
+        let mrd = ba_commands.codec.sim.decode_bmot_v1(mblob.view_of())
+        let .Ok(mdec) = mrd else { assert false; return }
+        assert f32_close(mdec.fps, 30.0f32, 0.01f32)
+        assert mdec.rig_kind == 1u32
+        assert mdec.looping
+        assert mdec.joint_names.len() == 2u64
+        assert mdec.joint_names[1] == "spine"
+        assert mdec.parent_indices.len() == 2u64
+        assert mdec.parent_indices[0] == -1i16
+        assert mdec.root_pos.len() == 2u64
+        assert mdec.joint_rot.len() == 4u64
+        assert mdec.blendshape_names.len() == 1u64
+        assert mdec.blendshape_names[0] == "blink"
+        assert mdec.blendshapes.len() == 2u64
+        assert f32_close(mdec.blendshapes[1], 0.5f32, 0.01f32)
+        let fc_ok = match mdec.foot_contacts {
+            .Some(v) => v.len() == 2u64 && f32_close(v[1][0], 1.0f32, 0.01f32),
+            .None => false,
+        }
+        assert fc_ok
+        let ka_ok = match mdec.key_author {
+            .Some(v) => v.len() == 2u64 && v[1] == 1u8,
+            .None => false,
+        }
+        assert ka_ok
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 15. PNG encode/decode + CRC tamper
+// ---------------------------------------------------------------------------
+
+test "png rgba8 rgb8 gray8 rgba16 roundtrip and crc tamper rejection" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let img = ba_commands.codec.img.Rgba8.new(4u32, 3u32)
+        for y in 0..3u32 {
+            for x in 0..4u32 {
+                let r = (x * 60u32 + 10u32).to_u8()
+                let g = (y * 80u32 + 20u32).to_u8()
+                let b = ((x + y) * 30u32).to_u8()
+                img.set_px(x, y, [r, g, b, 255u8])
+            }
+        }
+        let er = ba_commands.codec.img.encode_png_rgba8(img)
+        let .Ok(png) = er else { assert false; return }
+        assert ba_commands.codec.img.is_png(png.view_of())
+        let dr = ba_commands.codec.img.decode_png_rgba8(png.view_of())
+        let .Ok(dec) = dr else { assert false; return }
+        assert dec.width == 4u32
+        assert dec.height == 3u32
+        assert dec.data.len() == img.data.len()
+        for i in 0..img.data.len() {
+            let a = dec.data[i]
+            let b = img.data[i]
+            assert a == b
+        }
+        let dims_r = ba_commands.codec.img.png_dims(png.view_of())
+        let .Ok(dims) = dims_r else { assert false; return }
+        let (dw, dh) = dims
+        assert dw == 4u32
+        assert dh == 3u32
+
+        let rgb = Vec.new<u8>()
+        for i in 0..18u64 {
+            rgb.push(((i * 37u64) % 256u64).to_u8())
+        }
+        let ergb = ba_commands.codec.img.encode_png_rgb8(3u32, 2u32, rgb.view_of())
+        let .Ok(png_rgb) = ergb else { assert false; return }
+        let drgb = ba_commands.codec.img.decode_png_rgba8(png_rgb.view_of())
+        let .Ok(dec_rgb) = drgb else { assert false; return }
+        assert dec_rgb.width == 3u32
+        assert dec_rgb.height == 2u32
+        for p in 0..6u64 {
+            let base = p * 3u64
+            let rb = rgb[base]
+            let gb = rgb[base + 1u64]
+            let bb = rgb[base + 2u64]
+            let px = dec_rgb.get_px((p % 3u64).to_u32(), (p / 3u64).to_u32())
+            assert px[0] == rb
+            assert px[1] == gb
+            assert px[2] == bb
+            assert px[3] == 255u8
+        }
+
+        let gray = Vec.new<u8>()
+        for i in 0..6u64 {
+            gray.push(((i * 45u64) % 256u64).to_u8())
+        }
+        let egray = ba_commands.codec.img.encode_png_gray8(3u32, 2u32, gray.view_of())
+        let .Ok(png_gray) = egray else { assert false; return }
+        let dgray = ba_commands.codec.img.decode_png_rgba8(png_gray.view_of())
+        let .Ok(dec_gray) = dgray else { assert false; return }
+        for p in 0..6u64 {
+            let px = dec_gray.get_px((p % 3u64).to_u32(), (p / 3u64).to_u32())
+            let gv = gray[p]
+            assert px[0] == gv
+            assert px[1] == gv
+            assert px[2] == gv
+            assert px[3] == 255u8
+        }
+
+        let rgba16 = Vec.new<u16>()
+        let highs = Vec.new<u8>()
+        for i in 0..16u64 {
+            let hb = ((i * 31u64) % 256u64).to_u8()
+            highs.push(hb)
+            rgba16.push(hb.to_u16() * 257u16)
+        }
+        let e16 = ba_commands.codec.img.encode_png_rgba16(2u32, 2u32, rgba16.view_of())
+        let .Ok(png16) = e16 else { assert false; return }
+        let d16 = ba_commands.codec.img.decode_png_rgba8(png16.view_of())
+        let .Ok(dec16) = d16 else { assert false; return }
+        assert dec16.width == 2u32
+        assert dec16.height == 2u32
+        assert dec16.data.len() == 16u64
+        for i in 0..16u64 {
+            let a = dec16.data[i]
+            let b = highs[i]
+            assert a == b
+        }
+
+        let bad = png.clone()
+        let mid = bad.len() / 2u64
+        bad[mid] = bad[mid] ^ 255u8
+        let rt = ba_commands.codec.img.decode_png_rgba8(bad.view_of())
+        let tamper_rejected = match rt {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        assert tamper_rejected
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 16. OpenEXR
+// ---------------------------------------------------------------------------
+
+test "exr float half none zip and multilayer roundtrip" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let img = ba_commands.codec.img.RgbaF32.new(3u32, 2u32)
+        let idx = 0u64
+        for y in 0..2u32 {
+            for x in 0..3u32 {
+                let vals: [[f32; 4]; 6] = [
+                    [0.25f32, -0.5f32, 1.5f32, 1.0f32],
+                    [2.0f32, 0.125f32, -2.0f32, 1.0f32],
+                    [1.0f32, 0.5f32, 0.0f32, 1.0f32],
+                    [-0.25f32, 1.0f32, 2.0f32, 1.0f32],
+                    [0.75f32, 0.125f32, -0.5f32, 1.0f32],
+                    [1.5f32, 2.0f32, -2.0f32, 1.0f32],
+                ]
+                let px = vals[idx]
+                img.set_px(x, y, px)
+                idx = idx + 1u64
+            }
+        }
+
+        let e0 = ba_commands.codec.img.encode_exr_rgba(img, false, false)
+        let .Ok(blob0) = e0 else { assert false; return }
+        assert ba_commands.codec.img.is_exr(blob0.view_of())
+        let d0 = ba_commands.codec.img.decode_exr_rgba(blob0.view_of())
+        let .Ok(dec0) = d0 else { assert false; return }
+        assert dec0.width == 3u32
+        assert dec0.height == 2u32
+        for y in 0..2u32 {
+            for x in 0..3u32 {
+                let a = dec0.get_px(x, y)
+                let b = img.get_px(x, y)
+                assert f32_close(a[0], b[0], 0.00001f32)
+                assert f32_close(a[1], b[1], 0.00001f32)
+                assert f32_close(a[2], b[2], 0.00001f32)
+                assert f32_close(a[3], b[3], 0.00001f32)
+            }
+        }
+
+        let e1 = ba_commands.codec.img.encode_exr_rgba(img, true, false)
+        let .Ok(blob1) = e1 else { assert false; return }
+        let d1 = ba_commands.codec.img.decode_exr_rgba(blob1.view_of())
+        let .Ok(dec1) = d1 else { assert false; return }
+        let p1a = dec1.get_px(0u32, 0u32)
+        let p1b = img.get_px(0u32, 0u32)
+        assert f32_close(p1a[0], p1b[0], 0.001f32)
+        assert f32_close(p1a[1], p1b[1], 0.001f32)
+        assert f32_close(p1a[2], p1b[2], 0.001f32)
+
+        let e2 = ba_commands.codec.img.encode_exr_rgba(img, true, true)
+        let .Ok(blob2) = e2 else { assert false; return }
+        let d2 = ba_commands.codec.img.decode_exr_rgba(blob2.view_of())
+        let .Ok(dec2) = d2 else { assert false; return }
+        let p2 = dec2.get_px(2u32, 1u32)
+        let pref = img.get_px(2u32, 1u32)
+        assert f32_close(p2[0], pref[0], 0.001f32)
+        assert f32_close(p2[1], pref[1], 0.001f32)
+        assert f32_close(p2[2], pref[2], 0.001f32)
+
+        let chans = Vec.new<ba_commands.codec.img.ExrChannel>()
+        let rv = Vec.new<f32>()
+        rv.push(1.0f32)
+        rv.push(2.0f32)
+        rv.push(3.0f32)
+        rv.push(4.0f32)
+        let gv = Vec.new<f32>()
+        gv.push(0.5f32)
+        gv.push(1.5f32)
+        gv.push(2.5f32)
+        gv.push(3.5f32)
+        let zv = Vec.new<f32>()
+        zv.push(10.0f32)
+        zv.push(20.0f32)
+        zv.push(30.0f32)
+        zv.push(40.0f32)
+        chans.push(ba_commands.codec.img.ExrChannel { name: "R", values: rv, half: false })
+        chans.push(ba_commands.codec.img.ExrChannel { name: "G", values: gv, half: false })
+        chans.push(ba_commands.codec.img.ExrChannel { name: "Z", values: zv, half: false })
+        let exr = ba_commands.codec.img.ExrImage { width: 2u32, height: 2u32, channels: chans, attrs: Vec.new<(str, str)>() }
+        let ec = ba_commands.codec.img.encode_exr_channels(exr, false)
+        let .Ok(cblob) = ec else { assert false; return }
+        let dc = ba_commands.codec.img.decode_exr(cblob.view_of())
+        let .Ok(cdec) = dc else { assert false; return }
+        assert cdec.channels.len() == 3u64
+        let seen_r = false
+        let seen_g = false
+        let seen_z = false
+        for i in 0..cdec.channels.len() {
+            let nm = cdec.channels[i].name
+            if nm == "R" {
+                seen_r = true
+                assert f32_close(cdec.channels[i].values[2], 3.0f32, 0.00001f32)
+            }
+            if nm == "G" {
+                seen_g = true
+                assert f32_close(cdec.channels[i].values[3], 3.5f32, 0.00001f32)
+            }
+            if nm == "Z" {
+                seen_z = true
+                assert f32_close(cdec.channels[i].values[1], 20.0f32, 0.00001f32)
+            }
+        }
+        assert seen_r && seen_g && seen_z
+
+        let ec2 = ba_commands.codec.img.encode_exr_channels(exr, true)
+        let .Ok(cblob2) = ec2 else { assert false; return }
+        let dc2 = ba_commands.codec.img.decode_exr(cblob2.view_of())
+        let .Ok(cdec2) = dc2 else { assert false; return }
+        assert cdec2.channels.len() == 3u64
+        for i in 0..cdec2.channels.len() {
+            let nm = cdec2.channels[i].name
+            if nm == "Z" {
+                assert f32_close(cdec2.channels[i].values[0], 10.0f32, 0.00001f32)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 17. TGA and TIFF
+// ---------------------------------------------------------------------------
+
+test "tga and tiff lossless roundtrip" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let img = ba_commands.codec.img.Rgba8.new(3u32, 2u32)
+        for y in 0..2u32 {
+            for x in 0..3u32 {
+                let r = (x * 70u32 + 5u32).to_u8()
+                let g = (y * 90u32 + 15u32).to_u8()
+                let b = ((x + y) * 50u32).to_u8()
+                let a = (128u32 + x * 30u32 + y * 20u32).to_u8()
+                img.set_px(x, y, [r, g, b, a])
+            }
+        }
+        let tga = ba_commands.codec.img.encode_tga_rgba8(img)
+        assert ba_commands.codec.img.is_tga(tga.view_of())
+        let td = ba_commands.codec.img.decode_tga_rgba8(tga.view_of())
+        let .Ok(tdec) = td else { assert false; return }
+        assert tdec.width == 3u32
+        assert tdec.height == 2u32
+        assert tdec.data.len() == img.data.len()
+        for i in 0..img.data.len() {
+            let a = tdec.data[i]
+            let b = img.data[i]
+            assert a == b
+        }
+
+        let tif = ba_commands.codec.img.encode_tiff_rgba8(img)
+        assert ba_commands.codec.img.is_tiff(tif.view_of())
+        let df = ba_commands.codec.img.decode_tiff_rgba8(tif.view_of())
+        let .Ok(fdec) = df else { assert false; return }
+        assert fdec.width == 3u32
+        assert fdec.height == 2u32
+        assert fdec.data.len() == img.data.len()
+        for i in 0..img.data.len() {
+            let a = fdec.data[i]
+            let b = img.data[i]
+            assert a == b
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 18. Image resizing filters
+// ---------------------------------------------------------------------------
+
+test "image resize nearest bilinear box lanczos3 and fit dims" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let img = ba_commands.codec.img.Rgba8.new(2u32, 2u32)
+        img.set_px(0u32, 0u32, [10u8, 20u8, 30u8, 255u8])
+        img.set_px(1u32, 0u32, [40u8, 50u8, 60u8, 255u8])
+        img.set_px(0u32, 1u32, [70u8, 80u8, 90u8, 255u8])
+        img.set_px(1u32, 1u32, [100u8, 110u8, 120u8, 255u8])
+
+        let rn = ba_commands.codec.img.resize_rgba8(img, 4u32, 4u32, ba_commands.codec.img.Filter.Nearest)
+        let .Ok(rnearest) = rn else { assert false; return }
+        assert rnearest.width == 4u32
+        assert rnearest.height == 4u32
+        let p00 = rnearest.get_px(0u32, 0u32)
+        let o00 = img.get_px(0u32, 0u32)
+        assert rgba_eq(p00, o00)
+        let p11 = rnearest.get_px(1u32, 1u32)
+        assert rgba_eq(p11, o00)
+        let p20 = rnearest.get_px(2u32, 0u32)
+        let o10 = img.get_px(1u32, 0u32)
+        assert rgba_eq(p20, o10)
+        let p33 = rnearest.get_px(3u32, 3u32)
+        let o11 = img.get_px(1u32, 1u32)
+        assert rgba_eq(p33, o11)
+
+        let flat = ba_commands.codec.img.Rgba8.filled(4u32, 4u32, [40u8, 80u8, 120u8, 255u8])
+        let rb = ba_commands.codec.img.resize_rgba8(flat, 3u32, 3u32, ba_commands.codec.img.Filter.Bilinear)
+        let .Ok(rbil) = rb else { assert false; return }
+        assert rbil.width == 3u32
+        assert rbil.height == 3u32
+        for y in 0..3u32 {
+            for x in 0..3u32 {
+                let px = rbil.get_px(x, y)
+                assert u8_diff_le(px[0], 40u8, 2u8)
+                assert u8_diff_le(px[1], 80u8, 2u8)
+                assert u8_diff_le(px[2], 120u8, 2u8)
+            }
+        }
+        let rbox = ba_commands.codec.img.resize_rgba8(flat, 3u32, 3u32, ba_commands.codec.img.Filter.Box)
+        let .Ok(rb2) = rbox else { assert false; return }
+        let bx = rb2.get_px(1u32, 1u32)
+        assert u8_diff_le(bx[0], 40u8, 2u8)
+        let rlz = ba_commands.codec.img.resize_rgba8(flat, 3u32, 3u32, ba_commands.codec.img.Filter.Lanczos3)
+        let .Ok(rl) = rlz else { assert false; return }
+        let lz = rl.get_px(1u32, 1u32)
+        assert u8_diff_le(lz[0], 40u8, 3u8)
+
+        let (fw, fh) = ba_commands.codec.img.fit_dims(200u32, 100u32, 64u32, 64u32)
+        assert fw == 64u32
+        assert fh == 32u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 19. Image stats and diff
+// ---------------------------------------------------------------------------
+
+test "image stats and diff identical and shifted" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let black = ba_commands.codec.img.Rgba8.filled(4u32, 4u32, [0u8, 0u8, 0u8, 255u8])
+        let sb = ba_commands.codec.img.stats_rgba8(black)
+        assert sb.width == 4u32
+        assert sb.height == 4u32
+        assert sb.is_all_black
+        assert sb.near_black_pct > 99.9f64
+        assert sb.mean_luma < 0.0001f64
+        assert sb.non_finite == 0u64
+
+        let white = ba_commands.codec.img.Rgba8.filled(4u32, 4u32, [255u8, 255u8, 255u8, 255u8])
+        let sw = ba_commands.codec.img.stats_rgba8(white)
+        assert sw.clipped_pct > 99.9f64
+        assert !sw.is_all_black
+        assert sw.is_blank
+
+        let a = ba_commands.codec.img.Rgba8.new(4u32, 4u32)
+        let b = ba_commands.codec.img.Rgba8.new(4u32, 4u32)
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                let r = (x * 60u32).to_u8()
+                let g = (y * 60u32).to_u8()
+                a.set_px(x, y, [r, g, 100u8, 255u8])
+                let x2 = (x + 1u32) % 4u32
+                b.set_px(x, y, [(x2 * 60u32).to_u8(), g, 100u8, 255u8])
+            }
+        }
+        let d_same = ba_commands.codec.img.diff_rgba8(a, a, 0.01f64)
+        let .Ok(same) = d_same else { assert false; return }
+        assert same.identical
+        assert same.mae < 0.000001f64
+        assert std.f64.abs(same.ssim - 1.0f64) < 0.000001f64
+        assert same.changed_pixels == 0u64
+
+        let d_diff = ba_commands.codec.img.diff_rgba8(a, b, 0.01f64)
+        let .Ok(diff) = d_diff else { assert false; return }
+        assert !diff.identical
+        assert diff.mae > 0.0f64
+        assert diff.changed_pixels > 0u64
+        assert diff.ssim < 1.0f64
+
+        let hmap = ba_commands.codec.img.diff_heatmap_rgba8(a, a, 1.0f64)
+        let .Ok(hm) = hmap else { assert false; return }
+        let hp = hm.get_px(0u32, 0u32)
+        assert hp[0] == 0u8
+        assert hp[1] == 0u8
+        assert hp[2] == 0u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 20. Contact sheet composition
+// ---------------------------------------------------------------------------
+
+test "compose sheet layout rects and pixel placement" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let tiles = Vec.new<ba_commands.codec.img.TileInput>()
+        for i in 0..3u64 {
+            let base = (10u64 + i * 20u64).to_u8()
+            let img = ba_commands.codec.img.Rgba8.filled(8u32, 6u32, [base, 40u8, 80u8, 255u8])
+            tiles.push(ba_commands.codec.img.TileInput { image: img, label: "" })
+        }
+        let layout = ba_commands.codec.img.SheetLayout {
+            cols: 2u32,
+            tile_w: 8u32,
+            tile_h: 6u32,
+            gutter: 2u32,
+            label_scale: 0u32,
+            label_position: "none",
+            title: "",
+            bg: [0u8, 0u8, 0u8, 255u8],
+            fit: false,
+        }
+        let rc = ba_commands.codec.img.compose_sheet(tiles.view_of(), layout)
+        let .Ok(sheet) = rc else { assert false; return }
+        assert sheet.cols == 2u32
+        assert sheet.rows == 2u32
+        assert sheet.rects.len() == 3u64
+        assert sheet.image.width >= 16u32
+        assert sheet.image.height >= 12u32
+        for i in 0..3u64 {
+            let r = sheet.rects[i]
+            assert r.w == 8u32
+            assert r.h == 6u32
+            assert r.x + r.w <= sheet.image.width
+            assert r.y + r.h <= sheet.image.height
+            let px = sheet.image.get_px(r.x, r.y)
+            let tile_ref = tiles[i].image
+            let tp = tile_ref.get_px(0u32, 0u32)
+            assert rgba_eq(px, tp)
+        }
+        let r0 = sheet.rects[0]
+        let r1 = sheet.rects[1]
+        let r2 = sheet.rects[2]
+        assert r0.y == r1.y
+        assert r1.x > r0.x
+        assert r0.x + r0.w <= r1.x
+        assert r2.y > r0.y
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 21. MemDoc roundtrip and digest invariants
+// ---------------------------------------------------------------------------
+
+test "memdoc bkdmc001 roundtrip engine save and digest selection and camera isolation" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let doc = ba_commands.dom.make_factory_doc(ba_commands.dom.ResetSpec.default_spec())
+        let mb = ba_commands.dom.encode_memdoc(doc)
+        for i in 0..8u64 {
+            let a = mb[i]
+            let b = ba_commands.dom.MEMDOC_MAGIC[i]
+            assert a == b
+        }
+        let dd = ba_commands.dom.decode_memdoc(mb.view_of())
+        let .Ok(doc2) = dd else { assert false; return }
+        let mb2 = ba_commands.dom.encode_memdoc(doc2)
+        assert ba_commands.jv.bytes_eq(mb.view_of(), mb2.view_of())
+
+        let ie = ba_commands.dom.NativeEngine.init_default(false)
+        let .Ok(e) = ie else { assert false; return }
+        let cm = e.create(ba_commands.dom.Kind.Mesh, "CubeMesh")
+        let .Ok(mh) = cm else { assert false; return }
+        let geom = ba_commands.dom.MeshGeometry.make_cube(1.0f32)
+        let mr = e.mesh_replace(mh, geom)
+        let .Ok(_) = mr else { assert false; return }
+        let co = e.create_object("Cube", .Some(mh))
+        let .Ok(oh) = co else { assert false; return }
+        let cma = e.create(ba_commands.dom.Kind.Material, "Mat")
+        let .Ok(_) = cma else { assert false; return }
+        let cpc = e.create(ba_commands.dom.Kind.PointCloud, "Cloud")
+        let .Ok(_) = cpc else { assert false; return }
+        let blob = Vec.new<u8>()
+        blob.push(1u8)
+        blob.push(2u8)
+        blob.push(3u8)
+        blob.push(4u8)
+        blob.push(5u8)
+        let ib = e.idprop_set_bytes(oh, "raw_blob", blob.view_of())
+        let .Ok(_) = ib else { assert false; return }
+        let ip = e.idprop_set(oh, "note", ba_commands.jv.str_v("hello"))
+        let .Ok(_) = ip else { assert false; return }
+        let kf = e.keyframe_insert(oh, "location", 0i32, .Some(1.5f64))
+        let .Ok(_) = kf else { assert false; return }
+
+        let saved_a = e.exact_save()
+        assert saved_a.len() > 0u64
+        let fe = ba_commands.dom.NativeEngine.from_bytes(saved_a.view_of())
+        let .Ok(e2) = fe else { assert false; return }
+        let saved_b = e2.exact_save()
+        assert ba_commands.jv.bytes_eq(saved_a.view_of(), saved_b.view_of())
+
+        let dg_e1 = ba_commands.blend_digest.digest_engine(e)
+        let .Ok(dg1) = dg_e1 else { assert false; return }
+        let dg_e2 = ba_commands.blend_digest.digest_engine(e2)
+        let .Ok(dg2) = dg_e2 else { assert false; return }
+        assert dg1.global == dg2.global
+        assert dg1.global != 0u64
+
+        let sel = Vec.new<ba_commands.dom.Handle>()
+        sel.push(oh)
+        let sr = e.select(sel.view_of(), .Some(oh))
+        let .Ok(_) = sr else { assert false; return }
+        let dg_sel = ba_commands.blend_digest.digest_engine(e)
+        let .Ok(dgs) = dg_sel else { assert false; return }
+        assert dgs.global == dg1.global
+
+        let cc = e.create(ba_commands.dom.Kind.Camera, "CamData")
+        let .Ok(ch) = cc else { assert false; return }
+        let ca = e.create_object("CamA", .Some(ch))
+        let .Ok(_) = ca else { assert false; return }
+        let cb = e.create_object("CamB", .Some(ch))
+        let .Ok(_) = cb else { assert false; return }
+        let dg_ca = ba_commands.blend_digest.digest_engine(e)
+        let .Ok(dgc1) = dg_ca else { assert false; return }
+        assert dgc1.cameras.contains("CamA")
+        assert dgc1.cameras.contains("CamB")
+        let ca1_opt = dgc1.cameras.get_cloned("CamA")
+        let .Some(ca1) = ca1_opt else { assert false; return }
+        let cb1_opt = dgc1.cameras.get_cloned("CamB")
+        let .Some(cb1) = cb1_opt else { assert false; return }
+        let mat_a = ba_commands.math.Mat4.from_translation(ba_commands.math.Vec3.new(4.0f64, 1.0f64, 2.0f64))
+        let sw = e.set_world_matrix_of("CamA", mat_a)
+        let .Ok(_) = sw else { assert false; return }
+        let dg_cb = ba_commands.blend_digest.digest_engine(e)
+        let .Ok(dgc2) = dg_cb else { assert false; return }
+        let ca2_opt = dgc2.cameras.get_cloned("CamA")
+        let .Some(ca2) = ca2_opt else { assert false; return }
+        let cb2_opt = dgc2.cameras.get_cloned("CamB")
+        let .Some(cb2) = cb2_opt else { assert false; return }
+        assert ca2.local != ca1.local
+        assert cb2.local == cb1.local
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 22. Blend file save, first_render_difference, rewritten paths
+// ---------------------------------------------------------------------------
+
+test "blend file save first render difference and copy with rewritten paths" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp_dir("digest")
+        let path1 = ba_commands.path.join(dir, "a.blend")
+        let path2 = ba_commands.path.join(dir, "bb.blend")
+
+        let ie = ba_commands.dom.NativeEngine.init_default(false)
+        let .Ok(e) = ie else { assert false; return }
+        let cm = e.create(ba_commands.dom.Kind.Mesh, "CubeMesh")
+        let .Ok(mh) = cm else { assert false; return }
+        let geom = ba_commands.dom.MeshGeometry.make_cube(1.0f32)
+        let mr = e.mesh_replace(mh, geom)
+        let .Ok(_) = mr else { assert false; return }
+        let co = e.create_object("Cube", .Some(mh))
+        let .Ok(oh) = co else { assert false; return }
+        let _ = oh
+
+        let fs1 = e.file_save(path1, false, false)
+        let .Ok(_) = fs1 else { assert false; return }
+        let rb1 = ba_commands.path.read_bytes(path1)
+        let .Ok(b1) = rb1 else { assert false; return }
+
+        let rd0 = ba_commands.blend_digest.first_render_difference(b1.view_of(), b1.view_of())
+        let .Ok(diff0) = rd0 else { assert false; return }
+        let none_ok = match diff0 {
+            .None => true,
+            .Some(_) => false,
+        }
+        assert none_ok
+
+        let fsw = e.set_world_matrix_of("Cube", ba_commands.math.Mat4.from_translation(ba_commands.math.Vec3.new(3.0f64, 0.0f64, 1.0f64)))
+        let .Ok(_) = fsw else { assert false; return }
+        let fs2 = e.file_save(path2, false, false)
+        let .Ok(_) = fs2 else { assert false; return }
+        let rb2 = ba_commands.path.read_bytes(path2)
+        let .Ok(b2) = rb2 else { assert false; return }
+
+        let rd1 = ba_commands.blend_digest.first_render_difference(b1.view_of(), b2.view_of())
+        let .Ok(diff1) = rd1 else { assert false; return }
+        let change_ok = match diff1 {
+            .Some(d) => d.name.len() > 0u64 && d.kind.len() > 0u64,
+            .None => false,
+        }
+        assert change_ok
+
+        let ctx = ba_commands.blend_digest.LibraryRewriteContext {
+            rewrites: Vec.new<(str, str)>(),
+            base_dir: dir.clone(),
+        }
+        let rc = ba_commands.blend_digest.copy_with_rewritten_paths(b1.view_of(), ctx)
+        let .Ok(copied) = rc else { assert false; return }
+        assert ba_commands.jv.bytes_eq(copied.view_of(), b1.view_of())
+
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}

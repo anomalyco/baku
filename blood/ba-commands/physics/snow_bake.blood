@@ -1,0 +1,1014 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.physics.snow_bake
+
+priv const ALL_MAPS: [str; 5] = ["height", "normal", "delta", "stain", "soak"]
+priv const BAKE_SNOW_KEYS: [str; 16] = [
+    "output_dir",
+    "cache_dir",
+    "snow_index",
+    "frame",
+    "initial_frame",
+    "maps",
+    "format",
+    "resolution",
+    "width",
+    "height",
+    "normal_space",
+    "region_min",
+    "region_max",
+    "target",
+    "uv_map",
+    "margin_px",
+]
+
+priv struct ValidatedBake {
+    priv output_dir: str,
+    priv frame: u32,
+    priv initial_frame: u32,
+    priv snow_index: u32,
+    priv maps: Vec<str>,
+    priv format_ext: str,
+    priv format_kind: str,
+    priv width: u32,
+    priv height: u32,
+    priv margin: u32,
+    priv normal_space: str,
+    priv has_region: bool,
+    priv region_min: [f32; 3],
+    priv region_max: [f32; 3],
+    priv target: Option<str>,
+    priv uv_map: Option<str>,
+    priv initial_explicit: bool,
+}
+
+priv struct PendingOutput {
+    priv name: str,
+    priv path: str,
+    priv data: Vec<u8>,
+}
+
+pub fn handle(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    ensure_params_object(params, "Pass named parameters such as {\"cache_dir\": \"snow\", \"output_dir\": \"maps\", \"frame\": 1}.")?
+    check_keys(params)?
+    let validated = validate_common(params)?
+    let has_cache = field_present_non_null(params, "cache_dir")
+    let has_snow_index = field_present_non_null(params, "snow_index")
+    if !has_cache && has_snow_index {
+        return handle_with_overlay(mut ctx, params)
+    }
+    let cache_raw = required_string(params, "cache_dir", "Pass cache_dir: a directory path to cached snow frames.")?
+    let blend_file = ctx.engine.file_path()
+    let cache_expanded = ba_commands.path.expand_path(cache_raw, blend_file)?
+    let cache_dir = match resolve_input_dir(cache_raw, cache_expanded, "cache_dir") {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let output_expanded = ba_commands.path.expand_path(validated.output_dir, blend_file)?
+    let output_dir = match resolve_output_dir(validated.output_dir, output_expanded) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let frame = validated.frame
+    check_cached_frame(cache_dir, frame, "frame", false)?
+    let initial_frame = validated.initial_frame
+    if initial_frame != frame {
+        check_cached_frame(cache_dir, initial_frame, "initial frame", !validated.initial_explicit)?
+    }
+    bake_and_publish(mut ctx, validated, cache_dir, output_dir)
+}
+
+pub fn handle_with_overlay(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    ensure_params_object(params, "Pass named parameters such as {\"output_dir\": \"maps\", \"frame\": 1}.")?
+    check_keys(params)?
+    let validated = validate_common(params)?
+    let blend_file = ctx.engine.file_path()
+    let output_expanded = ba_commands.path.expand_path(validated.output_dir, blend_file)?
+    let output_dir = match resolve_output_dir(validated.output_dir, output_expanded) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let scene_opt = ctx.state.blood_scene.clone()
+    let (checkpoint, overlay_cache_raw) = match scene_opt {
+        .Some(bs) => {
+            let idx = validated.snow_index.to_u64()
+            if idx >= bs.overlay.snow.len() {
+                return .Err(ba_commands.jv.err_not_found_hint("Snow source index ${validated.snow_index} is not present in the overlay", "Check snow_index."))
+            }
+            let cd = bs.overlay.snow[idx].cache_dir.clone()
+            let cp = ba_commands.state.EngineOverlay.checkpoint(bs.overlay)
+            (cp, cd)
+        }
+        .None => {
+            return .Err(ba_commands.jv.err_state_hint("No live scene overlay is available for overlay snow baking", "Pass cache_dir to bake from cached snow frames."))
+        }
+    }
+    let cache_expanded = match ba_commands.path.expand_path(overlay_cache_raw, blend_file) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let result = bake_and_publish(mut ctx, validated, cache_expanded, output_dir)
+    match result {
+        .Ok(v) => .Ok(v),
+        .Err(e) => {
+            let scene_after = ctx.state.blood_scene.clone()
+            match scene_after {
+                .Some(bs) => {
+                    ba_commands.state.EngineOverlay.restore(mut bs.overlay, checkpoint)
+                    ctx.state.blood_scene = .Some(bs)
+                }
+                .None => {}
+            }
+            .Err(e)
+        }
+    }
+}
+
+priv fn bake_and_publish(
+    mut ctx: ba_commands.state.CommandContext,
+    validated: ValidatedBake,
+    cache_dir: str,
+    resolved_output_dir: str,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    if validated.frame > 2147483647u32 {
+        return .Err(validation("'frame' ${validated.frame} is out of range for a signed 32-bit frame number", "Pass a smaller frame number."))
+    }
+    let frame_i32 = validated.frame.to_i32()
+    let region_min_opt: Option<[f32; 3]> = if validated.has_region {
+        Option.Some(validated.region_min)
+    } else {
+        Option.None
+    }
+    let region_max_opt: Option<[f32; 3]> = if validated.has_region {
+        Option.Some(validated.region_max)
+    } else {
+        Option.None
+    }
+    let req = ba_commands.svc.types.SnowMapsReq {
+        frame_start: frame_i32,
+        frame_end: frame_i32,
+        initial_frame: validated.initial_frame,
+        maps: validated.maps.clone(),
+        format: validated.format_kind.clone(),
+        width: validated.width,
+        height: validated.height,
+        margin: validated.margin,
+        normal_space: validated.normal_space.clone(),
+        region_min: region_min_opt,
+        region_max: region_max_opt,
+        target: validated.target.clone(),
+        uv_map: validated.uv_map.clone(),
+        output_dir: cache_dir.clone(),
+    }
+    let resp = ba_commands.svc.gpu_sim.SnowGpuSvc.bake_maps(req)?
+    let maps_view = validated.maps.view_of()
+    let pending = Vec.new<PendingOutput>()
+    let covered: u64 = 0u64
+    let covered_set: bool = false
+    let height_min: f64 = 0.0
+    let height_max: f64 = 0.0
+    let height_set: bool = false
+    let delta_max_abs: f64 = 0.0
+    let melt_max: f64 = 0.0
+    for i in 0..resp.files.len() {
+        let a = resp.files[i].0.clone()
+        let b = resp.files[i].1.clone()
+        let (map_name, payload) = if maps_contains(maps_view, a) {
+            (a, b)
+        } else if maps_contains(maps_view, b) {
+            (b, a)
+        } else {
+            return .Err(ba_commands.jv.err_internal("Snow bake service returned unknown map '${a}'"))
+        }
+        let raw = payload_bytes(payload)?
+        if payload.ends_with(".f32") && ba_commands.path.is_file(payload) {
+            ba_commands.path.remove_quiet(payload)
+        }
+        let img_opt: Option<ba_commands.codec.img.RgbaF32> = if ba_commands.codec.img.is_exr(raw.view_of()) || ba_commands.codec.img.is_png(raw.view_of()) {
+            match ba_commands.svc.media.ImagingSvc.decode_f32(raw.view_of()) { .Ok(im) => .Some(im), .Err(_) => .None }
+        } else {
+            match rgba_from_raw(raw.view_of(), validated.width, validated.height, map_name) { .Ok(im) => .Some(im), .Err(_) => .None }
+        }
+        if img_opt is .Some(im) {
+            let npx: u64 = im.data.len() / 4u64
+            let cov_here: u64 = 0u64
+            let pi_s: u64 = 0u64
+            while pi_s < npx {
+                let rv: f64 = im.data[pi_s * 4u64].to_f64()
+                let av: f64 = im.data[pi_s * 4u64 + 3u64].to_f64()
+                if std.f64.is_finite(av) && av > 0.0 && std.f64.is_finite(rv) {
+                    cov_here = cov_here + 1u64
+                    if map_name == "height" {
+                        if !height_set {
+                            height_min = rv
+                            height_max = rv
+                            height_set = true
+                        } else {
+                            if rv < height_min { height_min = rv }
+                            if rv > height_max { height_max = rv }
+                        }
+                    } else if map_name == "delta" {
+                        let ad = std.f64.abs(rv)
+                        if ad > delta_max_abs { delta_max_abs = ad }
+                    } else if map_name == "soak" {
+                        if rv > melt_max { melt_max = rv }
+                    }
+                }
+                pi_s = pi_s + 1u64
+            }
+            if !covered_set || map_name == "height" {
+                covered = cov_here
+                covered_set = true
+            }
+        }
+        let final_bytes = encode_payload(raw, map_name, validated.format_kind, validated.width, validated.height)?
+        let dest = ba_commands.path.join(resolved_output_dir, "${map_name}.${validated.format_ext}")
+        pending.push(PendingOutput { name: map_name, path: dest, data: final_bytes })
+    }
+    for mi in 0..validated.maps.len() {
+        let want = validated.maps[mi]
+        let found = false
+        for pi in 0..pending.len() {
+            if pending[pi].name == want {
+                found = true
+            }
+        }
+        if !found {
+            return .Err(ba_commands.jv.err_internal("Snow bake service did not return map '${want}'"))
+        }
+    }
+    for pi in 0..pending.len() {
+        publish_one(mut ctx, pending[pi].path, pending[pi].data.view_of())?
+    }
+    let paths_arr = ba_commands.jv.arr()
+    for mi in 0..validated.maps.len() {
+        let want = validated.maps[mi]
+        for pi in 0..pending.len() {
+            if pending[pi].name == want {
+                ba_commands.jv.push(mut paths_arr, ba_commands.jv.str_v(pending[pi].path))
+            }
+        }
+    }
+    let root = ba_commands.jv.obj()
+    ba_commands.jv.set(mut root, "paths", move paths_arr)
+    ba_commands.jv.set(mut root, "width", ba_commands.jv.u32_v(validated.width))
+    ba_commands.jv.set(mut root, "height", ba_commands.jv.u32_v(validated.height))
+    ba_commands.jv.set(mut root, "covered", ba_commands.jv.u64_v(covered))
+    ba_commands.jv.set(mut root, "height_min", ba_commands.jv.f64_v(height_min))
+    ba_commands.jv.set(mut root, "height_max", ba_commands.jv.f64_v(height_max))
+    ba_commands.jv.set(mut root, "delta_max_abs", ba_commands.jv.f64_v(delta_max_abs))
+    ba_commands.jv.set(mut root, "melt_max", ba_commands.jv.f64_v(melt_max))
+    .Ok(root)
+}
+
+priv fn publish_one(
+    mut ctx: ba_commands.state.CommandContext,
+    path: str,
+    data: [u8],
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    ba_commands.path.ensure_parent(path)?
+    let cap = ctx.config.file_rollback_max_bytes
+    let key_opt = ctx.state.before_file_write(path, cap)?
+    match ba_commands.path.write_atomic(path, data, "snow_bake") {
+        .Ok(_) => {
+            match key_opt {
+                .Some(key) => ctx.state.after_file_write(key),
+                .None => {}
+            }
+            .Ok(())
+        }
+        .Err(e) => .Err(ba_commands.jv.err_io("write", path, e)),
+    }
+}
+
+priv fn payload_bytes(s: str) -> Result<Vec<u8>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    if ba_commands.path.exists(s) && ba_commands.path.is_file(s) {
+        match ba_commands.path.read_bytes(s) {
+            .Ok(b) => return .Ok(b),
+            .Err(e) => return .Err(ba_commands.jv.err_io("read map file", s, e)),
+        }
+    }
+    match ba_commands.jv.base64_decode(s) {
+        .Ok(b) => return .Ok(b),
+        .Err(b64_err) => {
+            match ba_commands.jv.hex_decode(s) {
+                .Ok(h) => return .Ok(h),
+                .Err(hex_err) => return .Err(ba_commands.jv.err_internal("Snow bake service returned unreadable map payload: ${b64_err}; ${hex_err}")),
+            }
+        }
+    }
+}
+
+priv fn encode_payload(
+    raw: Vec<u8>,
+    map_name: str,
+    format_kind: str,
+    w: u32,
+    h: u32,
+) -> Result<Vec<u8>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let bslice = raw.view_of()
+    let exr_flag = ba_commands.codec.img.is_exr(bslice)
+    let png_flag = ba_commands.codec.img.is_png(bslice)
+    if exr_flag {
+        if format_kind == "exr32" {
+            return .Ok(raw.clone())
+        }
+        let img = match ba_commands.svc.media.ImagingSvc.decode_f32(bslice) {
+            .Ok(i) => i,
+            .Err(msg) => return .Err(ba_commands.jv.err_internal("Decoding snow map '${map_name}': ${msg}")),
+        }
+        return encode_rgba_f32(img, format_kind, w, h, map_name)
+    }
+    if png_flag {
+        if format_kind == "png8" || format_kind == "png16" {
+            return .Ok(raw.clone())
+        }
+        let img = match ba_commands.svc.media.ImagingSvc.decode_f32(bslice) {
+            .Ok(i) => i,
+            .Err(msg) => return .Err(ba_commands.jv.err_internal("Decoding snow map '${map_name}': ${msg}")),
+        }
+        return encode_rgba_f32(img, format_kind, w, h, map_name)
+    }
+    let img = rgba_from_raw(bslice, w, h, map_name)?
+    encode_rgba_f32(img, format_kind, w, h, map_name)
+}
+
+priv fn encode_rgba_f32(
+    img: ba_commands.codec.img.RgbaF32,
+    format_kind: str,
+    w: u32,
+    h: u32,
+    map_name: str,
+) -> Result<Vec<u8>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    if format_kind == "exr32" {
+        match ba_commands.svc.media.ImagingSvc.encode_exr(img, false, true) {
+            .Ok(b) => return .Ok(b),
+            .Err(msg) => return .Err(ba_commands.jv.err_internal("Encoding snow map '${map_name}': ${msg}")),
+        }
+    }
+    if format_kind == "png8" {
+        let r8 = ba_commands.codec.img.RgbaF32.to_rgba8_raw(img)
+        match ba_commands.svc.media.ImagingSvc.encode_png(r8, 6u8) {
+            .Ok(b) => return .Ok(b),
+            .Err(msg) => return .Err(ba_commands.jv.err_internal("Encoding snow map '${map_name}': ${msg}")),
+        }
+    }
+    if format_kind == "png16" {
+        let px_count = match ba_commands.jv.mul_u64(w.to_u64(), h.to_u64()) {
+            .Some(n) => n,
+            .None => return .Err(ba_commands.jv.err_internal("Image size overflow for snow map '${map_name}'")),
+        }
+        let count4 = match ba_commands.jv.mul_u64(px_count, 4u64) {
+            .Some(n) => n,
+            .None => return .Err(ba_commands.jv.err_internal("Image size overflow for snow map '${map_name}'")),
+        }
+        let u16s = Vec.with_capacity<u16>(count4)
+        let w64 = w.to_u64()
+        let h64 = h.to_u64()
+        for y in 0..h64 {
+            for x in 0..w64 {
+                let px = img.get_px(x.to_u32(), y.to_u32())
+                u16s.push(f32_to_u16(px[0]))
+                u16s.push(f32_to_u16(px[1]))
+                u16s.push(f32_to_u16(px[2]))
+                u16s.push(f32_to_u16(px[3]))
+            }
+        }
+        match ba_commands.codec.img.encode_png_rgba16(w, h, u16s.view_of()) {
+            .Ok(b) => return .Ok(b),
+            .Err(msg) => return .Err(ba_commands.jv.err_internal("Encoding snow map '${map_name}': ${msg}")),
+        }
+    }
+    .Err(ba_commands.jv.err_internal("Unknown snow map format '${format_kind}'"))
+}
+
+priv fn f32_to_u16(v: f32) -> u16 {
+    let x = v.to_f64()
+    if !std.f64.is_finite(x) {
+        return 0u16
+    }
+    if x <= 0.0f64 {
+        return 0u16
+    }
+    if x >= 1.0f64 {
+        return 65535u16
+    }
+    let rounded = std.f64.round(x * 65535.0f64)
+    rounded.to_u64().to_u16()
+}
+
+priv fn rgba_from_raw(
+    bytes: [u8],
+    w: u32,
+    h: u32,
+    map_name: str,
+) -> Result<ba_commands.codec.img.RgbaF32, ba_protocol.CommandError> {
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let px_count = match ba_commands.jv.mul_u64(w64, h64) {
+        .Some(n) => n,
+        .None => return .Err(ba_commands.jv.err_internal("Image size overflow for snow map '${map_name}'")),
+    }
+    let need4 = match ba_commands.jv.mul_u64(px_count, 16u64) {
+        .Some(n) => n,
+        .None => return .Err(ba_commands.jv.err_internal("Image size overflow for snow map '${map_name}'")),
+    }
+    let img = ba_commands.codec.img.RgbaF32.new(w, h)
+    if bytes.len() == need4 {
+        for y in 0..h64 {
+            for x in 0..w64 {
+                let idx = (y * w64 + x) * 16u64
+                let r = ba_commands.jv.load_f32_le(bytes, idx)
+                let g = ba_commands.jv.load_f32_le(bytes, idx + 4u64)
+                let b = ba_commands.jv.load_f32_le(bytes, idx + 8u64)
+                let a = ba_commands.jv.load_f32_le(bytes, idx + 12u64)
+                img.set_px(x.to_u32(), y.to_u32(), [r, g, b, a])
+            }
+        }
+        return .Ok(img)
+    }
+    let need1 = match ba_commands.jv.mul_u64(px_count, 4u64) {
+        .Some(n) => n,
+        .None => return .Err(ba_commands.jv.err_internal("Image size overflow for snow map '${map_name}'")),
+    }
+    if bytes.len() == need1 {
+        for y in 0..h64 {
+            for x in 0..w64 {
+                let idx = (y * w64 + x) * 4u64
+                let v = ba_commands.jv.load_f32_le(bytes, idx)
+                img.set_px(x.to_u32(), y.to_u32(), [v, v, v, 1.0f32])
+            }
+        }
+        return .Ok(img)
+    }
+    .Err(ba_commands.jv.err_internal("Snow map '${map_name}' has unexpected raw size ${bytes.len()} bytes for ${w}x${h}"))
+}
+
+priv fn ensure_params_object(params: std.json.Value, hint: str) -> Result<(), ba_protocol.CommandError> {
+    if params is .Null {
+        return .Ok(())
+    }
+    let text = ba_commands.jv.encode(params)
+    if text.len() > 0u64 && text.byte(0u64) == 123u8 {
+        return .Ok(())
+    }
+    .Err(validation("'params' must be an object, got ${text}", hint))
+}
+
+priv fn check_keys(params: std.json.Value) -> Result<(), ba_protocol.CommandError> {
+    if params is .Null {
+        return .Ok(())
+    }
+    let ks = ba_commands.jv.keys(params)
+    for i in 0..ks.len() {
+        let key = ks[i]
+        if !key_allowed(key) {
+            return .Err(validation("Unknown bake.snow parameter '${key}'", "Pass output_dir, frame, maps, format, width, height, normal_space, region_min/region_max, target, uv_map or margin_px."))
+        }
+    }
+    .Ok(())
+}
+
+priv fn key_allowed(key: str) -> bool {
+    for i in 0..16u64 {
+        if BAKE_SNOW_KEYS[i] == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_common(params: std.json.Value) -> Result<ValidatedBake, ba_protocol.CommandError> {
+    let output_dir_raw = required_string(params, "output_dir", "Pass output_dir: a directory path for the baked maps.")?
+    let frame = required_u32(params, "frame", "Pass frame: the snow frame number.")?
+    let initial_parsed = optional_u32_field(params, "initial_frame", "Pass initial_frame: the reference snow frame number.")?
+    let initial_frame = match initial_parsed {
+        .Some(v) => v,
+        .None => 0u32,
+    }
+    let snow_parsed = optional_u32_field(params, "snow_index", "Pass snow_index: the zero-based snow source index.")?
+    let snow_index = match snow_parsed {
+        .Some(v) => v,
+        .None => 0u32,
+    }
+    let maps = map_names(params)?
+    let (fmt_ext, fmt_kind) = format_choice(params)?
+    let dims = validate_dimensions(params)?
+    let normal_space = validate_normal_space(params)?
+    let margin_parsed = optional_u32_field(params, "margin_px", "Pass margin_px: a non-negative integer pixel margin.")?
+    let margin = match margin_parsed {
+        .Some(v) => v,
+        .None => 2u32,
+    }
+    let rmin_opt = parse_vec3_option(params, "region_min")?
+    let rmax_opt = parse_vec3_option(params, "region_max")?
+    let (has_region, rmin_arr, rmax_arr) = match (rmin_opt, rmax_opt) {
+        (.None, .None) => (false, [0.0f32; 3], [0.0f32; 3]),
+        (.Some(mn), .Some(mx)) => {
+            if !(mx[0] > mn[0] && mx[1] > mn[1]) {
+                let mins = fmt_vec3_f32(mn)
+                let maxs = fmt_vec3_f32(mx)
+                return .Err(validation("'region_min' ${mins} and 'region_max' ${maxs} need max.x > min.x and max.y > min.y", "Pass region_min and region_max with max.x > min.x and max.y > min.y."))
+            }
+            if mx[2] < mn[2] {
+                let mins = fmt_vec3_f32(mn)
+                let maxs = fmt_vec3_f32(mx)
+                return .Err(validation("'region_min' ${mins} and 'region_max' ${maxs} need max.z >= min.z", "Pass region_min and region_max with max.z >= min.z (equal Z is allowed for flat snow)."))
+            }
+            (true, mn, mx)
+        }
+        _ => return .Err(validation("'region_min' and 'region_max' must be provided together", "Pass both region_min and region_max as [x, y, z] arrays, or omit both.")),
+    }
+    let target = optional_name(params, "target", "Pass target: the name of a mesh object with a UV map.")?
+    let uv_map = optional_name(params, "uv_map", "Pass uv_map: the name of a UV layer on the target mesh.")?
+    let initial_explicit = field_present_non_null(params, "initial_frame")
+    .Ok(ValidatedBake {
+        output_dir: output_dir_raw,
+        frame: frame,
+        initial_frame: initial_frame,
+        snow_index: snow_index,
+        maps: maps,
+        format_ext: fmt_ext,
+        format_kind: fmt_kind,
+        width: dims.0,
+        height: dims.1,
+        margin: margin,
+        normal_space: normal_space,
+        has_region: has_region,
+        region_min: rmin_arr,
+        region_max: rmax_arr,
+        target: target,
+        uv_map: uv_map,
+        initial_explicit: initial_explicit,
+    })
+}
+
+priv fn validate_dimensions(params: std.json.Value) -> Result<(u32, u32), ba_protocol.CommandError> {
+    let res_parsed = optional_u32_field(params, "resolution", "Pass resolution: the square map size in pixels (default 512).")?
+    let resolution = match res_parsed {
+        .Some(v) => v,
+        .None => 512u32,
+    }
+    if resolution == 0u32 {
+        return .Err(validation("'resolution' must be at least 1, got 0", "Pass resolution: a positive map size in pixels (default 512)."))
+    }
+    let width_parsed = optional_u32_field(params, "width", "Pass width: the map width in pixels.")?
+    let width = match width_parsed {
+        .Some(v) => v,
+        .None => resolution,
+    }
+    if width == 0u32 {
+        return .Err(validation("'width' must be at least 1, got 0", "Pass width: a positive map width in pixels."))
+    }
+    let height_parsed = optional_u32_field(params, "height", "Pass height: the map height in pixels.")?
+    let height = match height_parsed {
+        .Some(v) => v,
+        .None => resolution,
+    }
+    if height == 0u32 {
+        return .Err(validation("'height' must be at least 1, got 0", "Pass height: a positive map height in pixels."))
+    }
+    match ba_commands.jv.mul_u64(width.to_u64(), height.to_u64()) {
+        .Some(_) => {}
+        .None => return .Err(validation("'width' ${width} times 'height' ${height} overflows the image size", "Pass a smaller width or height.")),
+    }
+    .Ok((width, height))
+}
+
+priv fn validate_normal_space(params: std.json.Value) -> Result<str, ba_protocol.CommandError> {
+    match get_field(params, "normal_space") {
+        .None => .Ok("tangent"),
+        .Some(value) => {
+            match value {
+                .Null => .Ok("tangent"),
+                .Str { value: s } => {
+                    let low = ba_commands.jv.lower(trim_ws(s))
+                    if low == "tangent" || low == "world" {
+                        .Ok(low)
+                    } else {
+                        .Err(validation("Unknown 'normal_space' '${s}'", "Use tangent or world."))
+                    }
+                }
+                other => {
+                    let shown = ba_commands.jv.encode(other)
+                    .Err(validation("'normal_space' must be a string, got ${shown}", "Use tangent or world."))
+                }
+            }
+        }
+    }
+}
+
+priv fn optional_name(params: std.json.Value, key: str, hint: str) -> Result<Option<str>, ba_protocol.CommandError> {
+    match get_field(params, key) {
+        .None => .Ok(.None),
+        .Some(value) => {
+            match value {
+                .Null => .Ok(.None),
+                .Str { value: s } => {
+                    let trimmed = trim_ws(s)
+                    if trimmed.len() == 0u64 {
+                        return .Err(validation("'${key}' must not be empty", hint))
+                    }
+                    .Ok(.Some(s.clone()))
+                }
+                other => {
+                    let shown = ba_commands.jv.encode(other)
+                    .Err(validation("'${key}' must be a string, got ${shown}", hint))
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_vec3_option(params: std.json.Value, key: str) -> Result<Option<[f32; 3]>, ba_protocol.CommandError> {
+    let hint = "Pass region_min and region_max together as [x, y, z] world-space bounds."
+    match get_field(params, key) {
+        .None => .Ok(.None),
+        .Some(value) => {
+            match value {
+                .Null => .Ok(.None),
+                .List { items } => {
+                    if items.len() != 3u64 {
+                        return .Err(validation("'${key}' must have exactly 3 numbers, got ${items.len()}", "Pass region_min and region_max as [x, y, z] arrays."))
+                    }
+                    let out: [f32; 3] = [0.0f32; 3]
+                    for i in 0..3u64 {
+                        match value_f64(items[i]) {
+                            .Some(number) => {
+                                let converted = number.to_f32()
+                                if !std.f64.is_finite(number) || !std.f64.is_finite(converted.to_f64()) {
+                                    let shown = ba_commands.jv.encode(items[i])
+                                    return .Err(validation("'${key}' value ${shown} is not a finite 32-bit float", "Pass finite region_min and region_max coordinates."))
+                                }
+                                out[i] = converted
+                            }
+                            .None => {
+                                let shown = ba_commands.jv.encode(items[i])
+                                return .Err(validation("'${key}' must contain only numbers, got ${shown}", "Pass region_min and region_max as [x, y, z] arrays of finite numbers."))
+                            }
+                        }
+                    }
+                    .Ok(.Some(out))
+                }
+                other => {
+                    let shown = ba_commands.jv.encode(other)
+                    .Err(validation("'${key}' must be an array of 3 numbers, got ${shown}", hint))
+                }
+            }
+        }
+    }
+}
+
+priv fn map_names(params: std.json.Value) -> Result<Vec<str>, ba_protocol.CommandError> {
+    match get_field(params, "maps") {
+        .None => {
+            let out = Vec.with_capacity<str>(5u64)
+            for i in 0..5u64 {
+                out.push(ALL_MAPS[i].clone())
+            }
+            .Ok(out)
+        }
+        .Some(value) => {
+            match value {
+                .Null => {
+                    let out = Vec.with_capacity<str>(5u64)
+                    for i in 0..5u64 {
+                        out.push(ALL_MAPS[i].clone())
+                    }
+                    .Ok(out)
+                }
+                .List { items } => {
+                    if items.len() == 0u64 {
+                        return .Err(validation("snow bake 'maps' must not be empty", "Name at least one of height, normal, delta, stain or soak."))
+                    }
+                    let out = Vec.with_capacity<str>(items.len())
+                    for i in 0..items.len() {
+                        match items[i] {
+                            .Str { value: s } => {
+                                let name = ba_commands.jv.lower(trim_ws(s))
+                                if !is_known_map(name) {
+                                    return .Err(validation("Unknown snow bake map '${s}' in 'maps'", "Use height, normal, delta, stain and soak."))
+                                }
+                                if maps_contains(out.view_of(), name) {
+                                    return .Err(validation("Duplicate snow bake map '${name}' in 'maps'", "List each map once."))
+                                }
+                                out.push(name)
+                            }
+                            _ => return .Err(validation("snow bake 'maps' entries must be strings", "Use height, normal, delta, stain and soak.")),
+                        }
+                    }
+                    .Ok(out)
+                }
+                _ => {
+                    .Err(validation("snow bake 'maps' must be an array of map names", "Use height, normal, delta, stain and soak."))
+                }
+            }
+        }
+    }
+}
+
+priv fn format_choice(params: std.json.Value) -> Result<(str, str), ba_protocol.CommandError> {
+    match get_field(params, "format") {
+        .None => .Ok(("exr", "exr32")),
+        .Some(value) => {
+            match value {
+                .Null => .Ok(("exr", "exr32")),
+                .Str { value: s } => {
+                    let low = ba_commands.jv.lower(trim_ws(s))
+                    if low == "exr32" {
+                        return .Ok(("exr", "exr32"))
+                    }
+                    if low == "png16" {
+                        return .Ok(("png", "png16"))
+                    }
+                    if low == "png8" {
+                        return .Ok(("png", "png8"))
+                    }
+                    .Err(validation("Unknown snow bake format '${s}'", "Use exr32, png16 or png8."))
+                }
+                _ => {
+                    .Err(validation("snow bake 'format' must be a string", "Use exr32, png16 or png8."))
+                }
+            }
+        }
+    }
+}
+
+priv fn required_string(params: std.json.Value, key: str, hint: str) -> Result<str, ba_protocol.CommandError> {
+    match get_field(params, key) {
+        .None => .Err(missing_required(key, hint)),
+        .Some(value) => {
+            match value {
+                .Null => .Err(missing_required(key, hint)),
+                .Str { value: s } => {
+                    let trimmed = trim_ws(s)
+                    if trimmed.len() == 0u64 {
+                        return .Err(validation("'${key}' must not be empty", hint))
+                    }
+                    .Ok(trimmed.clone())
+                }
+                other => {
+                    let shown = ba_commands.jv.encode(other)
+                    .Err(validation("'${key}' must be a string, got ${shown}", hint))
+                }
+            }
+        }
+    }
+}
+
+priv fn required_u32(params: std.json.Value, key: str, hint: str) -> Result<u32, ba_protocol.CommandError> {
+    match get_field(params, key) {
+        .None => .Err(missing_required(key, hint)),
+        .Some(value) => {
+            match value {
+                .Null => .Err(missing_required(key, hint)),
+                other => {
+                    let parsed = optional_u32_value(other, key, hint)?
+                    match parsed {
+                        .Some(n) => .Ok(n),
+                        .None => .Err(missing_required(key, hint)),
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn optional_u32_field(params: std.json.Value, key: str, hint: str) -> Result<Option<u32>, ba_protocol.CommandError> {
+    match get_field(params, key) {
+        .None => .Ok(.None),
+        .Some(value) => {
+            match value {
+                .Null => .Ok(.None),
+                other => optional_u32_value(other, key, hint),
+            }
+        }
+    }
+}
+
+priv fn optional_u32_value(v: std.json.Value, key: str, hint: str) -> Result<Option<u32>, ba_protocol.CommandError> {
+    match value_u64(v) {
+        .Some(n) => {
+            if n > 4294967295u64 {
+                return .Err(validation("'${key}' ${n} is out of range for a 32-bit unsigned integer", hint))
+            }
+            .Ok(.Some(n.to_u32()))
+        }
+        .None => {
+            let shown = ba_commands.jv.encode(v)
+            .Err(validation("'${key}' must be a non-negative integer, got ${shown}", hint))
+        }
+    }
+}
+
+priv fn missing_required(key: str, hint: str) -> ba_protocol.CommandError {
+    validation("Missing required '${key}' in bake.snow params", hint)
+}
+
+priv fn value_u64(v: std.json.Value) -> Option<u64> {
+    let text = ba_commands.jv.encode(v)
+    ba_commands.jv.parse_u64_opt(text)
+}
+
+priv fn value_f64(v: std.json.Value) -> Option<f64> {
+    let text = ba_commands.jv.encode(v)
+    ba_commands.jv.parse_f64_opt(text)
+}
+
+priv fn get_field(params: std.json.Value, key: str) -> Option<std.json.Value> {
+    if params is .Null {
+        return .None
+    }
+    ba_commands.jv.get(params, key)
+}
+
+priv fn field_present_non_null(params: std.json.Value, key: str) -> bool {
+    match get_field(params, key) {
+        .None => false,
+        .Some(v) => match v {
+            .Null => false,
+            _ => true,
+        },
+    }
+}
+
+priv fn maps_contains(xs: [str], needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_known_map(name: str) -> bool {
+    for i in 0..5u64 {
+        if ALL_MAPS[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trim_ws(s: str) -> str {
+    let n = s.len()
+    let mut_start: u64 = 0u64
+    while mut_start < n {
+        let b = s.byte(mut_start)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8 {
+            mut_start = mut_start + 1u64
+        } else {
+            break
+        }
+    }
+    let mut_end: u64 = n
+    while mut_end > mut_start {
+        let b = s.byte(mut_end - 1u64)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8 {
+            mut_end = mut_end - 1u64
+        } else {
+            break
+        }
+    }
+    s[mut_start..mut_end]
+}
+
+priv fn fmt_vec3_f32(a: [f32; 3]) -> str {
+    let x0 = ba_commands.jv.fmt_f64(a[0].to_f64())
+    let x1 = ba_commands.jv.fmt_f64(a[1].to_f64())
+    let x2 = ba_commands.jv.fmt_f64(a[2].to_f64())
+    "[${x0}, ${x1}, ${x2}]"
+}
+
+priv fn validation(message: str, hint: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_hint(ba_protocol.ErrorCode.ValidationError, message, hint)
+}
+
+priv fn resolve_input_dir(raw_display: str, expanded: str, label: str) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let abs = match ba_commands.path.absolutize(expanded) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err(ba_commands.jv.err_not_found("${label} '${raw_display}': ${msg}")),
+    }
+    let norm = ba_commands.path.normalize(abs)
+    if !ba_commands.path.exists(norm) {
+        return .Err(ba_commands.jv.err_not_found_hint("${label} '${raw_display}': path does not exist", "Check the directory path."))
+    }
+    if !ba_commands.path.is_dir(norm) {
+        return .Err(ba_commands.jv.err_val("${label} '${raw_display}': path is not a directory"))
+    }
+    match ba_commands.path.physical(norm) {
+        .Ok(p) => .Ok(p),
+        .Err(e) => .Err(ba_commands.jv.err_io(label, raw_display, e)),
+    }
+}
+
+priv fn resolve_output_dir(raw_display: str, expanded: str) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let abs = match ba_commands.path.absolutize(expanded) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err(ba_commands.jv.err_val("output_dir '${raw_display}': ${msg}")),
+    }
+    let norm = ba_commands.path.normalize(abs)
+    if ba_commands.path.exists(norm) && !ba_commands.path.is_dir(norm) {
+        return .Err(ba_commands.jv.err_val("output_dir '${raw_display}': path is not a directory"))
+    }
+    .Ok(norm)
+}
+
+priv fn find_frame_file(cache_dir: str, frame: u32) -> Option<str> needs { std.sys.Fs } {
+    let f64v = frame.to_u64()
+    let p4 = ba_commands.jv.fmt_u64_pad(f64v, 4u64)
+    let p5 = ba_commands.jv.fmt_u64_pad(f64v, 5u64)
+    let p6 = ba_commands.jv.fmt_u64_pad(f64v, 6u64)
+    let p1 = ba_commands.jv.fmt_u64_pad(f64v, 1u64)
+    let names = Vec.with_capacity<str>(62u64)
+    names.push("snow_${p6}.bsnow")
+    names.push("frame_${p6}.bsnow")
+    names.push("bsnow_${p6}.bsnow")
+    names.push("${p6}.bsnow")
+    names.push("${p4}.bsnow")
+    names.push("${p1}.bsnow")
+    names.push("${p5}.bsnow")
+    names.push("snow_${p4}.bsnow")
+    names.push("snow_${p1}.bsnow")
+    names.push("snow_${p5}.bsnow")
+    names.push("frame_${p4}.bsnow")
+    names.push("frame_${p1}.bsnow")
+    names.push("frame_${p5}.bsnow")
+    names.push("bsnow_${p4}.bsnow")
+    names.push("bsnow_${p1}.bsnow")
+    names.push("bsnow_${p5}.bsnow")
+    names.push("snow-${p4}.bsnow")
+    names.push("snow-${p1}.bsnow")
+    names.push("snow${p4}.bsnow")
+    names.push("snow${p1}.bsnow")
+    names.push("snow.${p4}.bsnow")
+    names.push("snow.${p1}.bsnow")
+    names.push("cache_${p4}.bsnow")
+    names.push("cache_${p1}.bsnow")
+    names.push("${p4}.snow")
+    names.push("${p1}.snow")
+    names.push("snow_${p4}.snow")
+    names.push("snow_${p1}.snow")
+    names.push("frame_${p4}.snow")
+    names.push("frame_${p1}.snow")
+    names.push("${p4}.bsnow2")
+    names.push("${p1}.bsnow2")
+    names.push("${p4}.bsnow002")
+    names.push("${p1}.bsnow002")
+    names.push("${p4}.BSNOW")
+    names.push("${p1}.BSNOW")
+    names.push("snow_${p4}.BSNOW")
+    names.push("snow_${p1}.BSNOW")
+    names.push("frame_${p4}.BSNOW")
+    names.push("frame_${p1}.BSNOW")
+    names.push("bsnow_${p4}.BSNOW")
+    names.push("bsnow_${p1}.BSNOW")
+    for i in 0..names.len() {
+        let path = ba_commands.path.join(cache_dir, names[i])
+        if ba_commands.path.is_file(path) {
+            return .Some(path)
+        }
+    }
+    .None
+}
+
+priv fn check_cached_frame(
+    cache_dir: str,
+    frame: u32,
+    label: str,
+    optional_if_missing: bool,
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    match find_frame_file(cache_dir, frame) {
+        .None => {
+            if optional_if_missing {
+                return .Ok(())
+            }
+            return .Err(ba_commands.jv.err_not_found_hint("The ${label} ${frame} is missing from the snow cache", "Check cache_dir and the frame number."))
+        }
+        .Some(path) => {
+            let bytes = match ba_commands.path.read_bytes(path) {
+                .Ok(b) => b,
+                .Err(e) => return .Err(ba_commands.jv.err_io("read snow ${label}", path, e)),
+            }
+            let ok_magic = bytes.len() >= 8u64 && bytes[0] == 66u8 && bytes[1] == 83u8 && bytes[2] == 78u8 && bytes[3] == 79u8 && bytes[4] == 87u8 && bytes[5] == 48u8 && bytes[6] == 48u8 && bytes[7] == 50u8
+            if !ok_magic {
+                return .Err(ba_commands.jv.err_internal("Reading snow ${label} ${frame}: not a BSNOW002 frame file"))
+            }
+            if bytes.len() < 20u64 {
+                return .Err(ba_commands.jv.err_internal("Reading snow ${label} ${frame}: frame header is truncated"))
+            }
+            let stored = read_u32_le(bytes.view_of(), 16u64)
+            if stored != frame {
+                return .Err(ba_commands.jv.err_state("Snow frame file for frame ${frame} holds frame ${stored}"))
+            }
+            .Ok(())
+        }
+    }
+}
+
+priv fn read_u32_le(bytes: [u8], at: u64) -> u32 {
+    let b0 = bytes[at].to_u32()
+    let b1 = bytes[at + 1u64].to_u32()
+    let b2 = bytes[at + 2u64].to_u32()
+    let b3 = bytes[at + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}

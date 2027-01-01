@@ -1,0 +1,681 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.schema
+
+// schema.search and schema.describe: the RNA, operator and node-socket oracle with the live
+// poll-context check for native Blender 5.3 operators.
+
+priv const CONSTRAINT_ACTIVE: i64 = 16i64
+priv const FREESTYLE_LINESET_CURRENT: i64 = 1i64
+
+@derive(Copy, Eq)
+priv enum ContextRequirement {
+    Always
+    ActiveObject
+    EditableObject
+    ObjectMode
+    ActiveMesh
+    EditMesh
+    ActiveUvMesh
+    ActiveRigidBody
+    ActiveGreasePencil
+    ActiveArmature
+    EditOrPoseArmature
+    PoseArmature
+    PoseSelectionSet
+    ActiveConstraint
+    AnimatedId
+    ActiveNlaStrip
+    ActiveAsset
+    AssetBrowser
+    ActiveWorld
+    ActiveLight
+    EditableScene
+    Selection
+    Sequencer
+    SequencerStrip
+    FreestyleLineSet
+    ActionInContext
+    PoseAsset
+    PreviousPoseAction
+}
+
+@derive(Copy, Eq)
+priv enum PollState {
+    Met
+    Missing
+    Unknown
+}
+
+priv struct LiveContext {
+    priv active_name: Option<str>,
+    priv active_type: Option<str>,
+    priv active_mode: Option<str>,
+    priv can_switch_mode: bool,
+    priv selected: Option<u64>,
+    priv sequence_editor: Option<bool>,
+    priv active_strip: Option<bool>,
+    priv world: Option<bool>,
+    priv editable_scene: Option<bool>,
+    priv constraint: Option<bool>,
+    priv uv_layers: Option<bool>,
+    priv rigid_body: Option<bool>,
+    priv selection_sets: Option<u64>,
+    priv active_selection_set: Option<i64>,
+    priv freestyle_lineset: Option<bool>,
+}
+
+pub fn handle_search(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let query: str = ba_commands.jv.text_req(params, "query", "Pass a search string such as 'modifier' or 'mesh.primitive'.")?
+    let kind_filter: Option<str> = ba_commands.jv.text_opt(params, "category")?
+    let limit: Option<u64> = parse_limit(params)?
+    let result: std.json.Value = ba_commands.svc.core.CoreSvc.schema_search(query, kind_filter, limit)
+    let uncached: bool = match ctx.state.oracle_cache {
+        .None => true,
+        .Some(_) => false,
+    }
+    if uncached {
+        let cache: std.json.Value = ba_commands.jv.obj()
+        let built: std.json.Value = ba_commands.jv.bool_v(true)
+        ba_commands.jv.set(mut cache, "built", move built)
+        let bv: std.json.Value = ba_commands.jv.get_or_null(result, "blender_version")
+        ba_commands.jv.set(mut cache, "blender_version", move bv)
+        let ms: std.json.Value = ba_commands.jv.get_or_null(result, "index_build_ms")
+        ba_commands.jv.set(mut cache, "build_ms", move ms)
+        let structs: u64 = ba_commands.svc.core.CoreSvc.schema_struct_count()
+        let sv: std.json.Value = ba_commands.jv.u64_v(structs)
+        ba_commands.jv.set(mut cache, "structs", move sv)
+        ctx.state.oracle_cache = .Some(cache)
+    }
+    .Ok(result)
+}
+
+pub fn handle_describe(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let name: str = ba_commands.jv.text_req(params, "id", "Pass the schema entry id to describe, e.g. 'mesh.primitive_torus_add'.")?
+    let kind_filter: Option<str> = ba_commands.jv.text_opt(params, "kind")?
+    let found: Option<std.json.Value> = ba_commands.svc.core.CoreSvc.schema_describe(name, kind_filter)
+    let desc_opt: Option<std.json.Value> = match found {
+        .Some(d) => .Some(d),
+        .None => match ba_commands.spec_abi.SpecRegistry.find_describable(name) {
+            .Some(spec) => {
+                let o = ba_commands.jv.obj()
+                ba_commands.jv.set(mut o, "kind", ba_commands.jv.str_v("command"))
+                ba_commands.jv.set(mut o, "id", ba_commands.jv.str_v(name))
+                ba_commands.jv.set(mut o, "name", ba_commands.jv.str_v(spec.name))
+                ba_commands.jv.set(mut o, "category", ba_commands.jv.str_v(spec.category))
+                ba_commands.jv.set(mut o, "summary", ba_commands.jv.str_v(spec.summary))
+                ba_commands.jv.set(mut o, "description", ba_commands.jv.str_v(spec.description))
+                .Some(o)
+            }
+            .None => .None,
+        },
+    }
+    let .Some(first) = desc_opt else {
+        return .Err(ba_commands.jv.err_not_found_hint("No schema entry named '$name'", "Use schema.search to look up the entry id, then describe it."))
+    }
+    let desc: std.json.Value = first
+    let poll_msg: Option<str> = match describe_operator_id(desc) {
+        .Some(op_id) => match operator_context_requirement(op_id) {
+            .Some(req) => live_poll_error(ctx.engine, op_id, req),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    match poll_msg {
+        .Some(msg) => {
+            let sv: std.json.Value = ba_commands.jv.str_v(msg)
+            ba_commands.jv.set(mut desc, "poll_error", move sv)
+        },
+        .None => (),
+    }
+    .Ok(desc)
+}
+
+priv fn parse_limit(p: std.json.Value) -> Result<Option<u64>, ba_protocol.CommandError> {
+    match ba_commands.jv.u64_at(p, "limit") {
+        .Some(n) => .Ok(.Some(n)),
+        .None => match ba_commands.jv.get(p, "limit") {
+            .None => .Ok(.None),
+            .Some(raw) => match raw {
+                .Null => .Ok(.None),
+                _ => match ba_commands.jv.f64_at(p, "limit") {
+                    .Some(x) => if std.f64.is_finite(x) && x >= 0.0 && x < 18446744073709551616.0 && std.f64.floor(x) == x {
+                        .Ok(.Some(x.to_u64()))
+                    } else {
+                        .Err(ba_commands.jv.err_val_hint("Parameter 'limit' must be a non-negative integer.", "Pass a whole number such as 20, or omit limit."))
+                    },
+                    .None => .Err(ba_commands.jv.err_val_hint("Parameter 'limit' must be a non-negative integer.", "Pass a whole number such as 20, or omit limit.")),
+                },
+            },
+        },
+    }
+}
+
+priv fn describe_operator_id(desc: std.json.Value) -> Option<str> {
+    match ba_commands.jv.str_at(desc, "id") {
+        .Some(s) => .Some(s),
+        .None => match ba_commands.jv.str_at(desc, "idname") {
+            .Some(s) => .Some(s),
+            .None => ba_commands.jv.str_at(desc, "name"),
+        },
+    }
+}
+
+priv fn value_as_i64(v: std.json.Value) -> Option<i64> {
+    let w: std.json.Value = ba_commands.jv.obj()
+    let copy: std.json.Value = v.clone()
+    ba_commands.jv.set(mut w, "v", move copy)
+    ba_commands.jv.i64_at(w, "v")
+}
+
+priv fn mode_name(mode: u32) -> Option<str> {
+    match mode {
+        0u32 => .Some("OBJECT"),
+        1u32 => .Some("EDIT"),
+        2u32 => .Some("SCULPT"),
+        4u32 => .Some("VERTEX_PAINT"),
+        8u32 => .Some("WEIGHT_PAINT"),
+        16u32 => .Some("TEXTURE_PAINT"),
+        32u32 => .Some("PARTICLE_EDIT"),
+        64u32 => .Some("POSE"),
+        128u32 => .Some("EDIT_GPENCIL"),
+        256u32 => .Some("PAINT_GREASE_PENCIL"),
+        512u32 => .Some("SCULPT_GREASE_PENCIL"),
+        1024u32 => .Some("WEIGHT_GREASE_PENCIL"),
+        2048u32 => .Some("VERTEX_GREASE_PENCIL"),
+        4096u32 => .Some("SCULPT_CURVES"),
+        _ => .None,
+    }
+}
+
+priv fn switchable(mode: str) -> bool {
+    match mode {
+        "EDIT" => true,
+        "SCULPT" => true,
+        "WEIGHT_PAINT" => true,
+        "VERTEX_PAINT" => true,
+        "TEXTURE_PAINT" => true,
+        _ => false,
+    }
+}
+
+priv fn LiveContext.read(e: ba_commands.dom.NativeEngine) -> LiveContext {
+    let c: LiveContext = LiveContext {
+        active_name: .None,
+        active_type: .None,
+        active_mode: .None,
+        can_switch_mode: false,
+        selected: .None,
+        sequence_editor: .None,
+        active_strip: .None,
+        world: .None,
+        editable_scene: .None,
+        constraint: .None,
+        uv_layers: .None,
+        rigid_body: .None,
+        selection_sets: .None,
+        active_selection_set: .None,
+        freestyle_lineset: .None,
+    }
+    match e.selected_objects() {
+        .Ok(objs) => {
+            let count: u64 = objs.len()
+            c.selected = .Some(count)
+        },
+        .Err(_) => (),
+    }
+    match e.active_scene() {
+        .Ok(scene) => {
+            c.editable_scene = .Some(!e.is_linked(scene))
+            match e.active_scene_data() {
+                .Ok(sc) => {
+                    let has_world: bool = match sc.world {
+                        .Some(_) => true,
+                        .None => false,
+                    }
+                    c.world = .Some(has_world)
+                },
+                .Err(_) => (),
+            }
+            match e.ptr(scene, "ed") {
+                .Ok(ed_opt) => match ed_opt {
+                    .Some(editor) => {
+                        c.sequence_editor = .Some(true)
+                        match e.ptr(editor, "act_strip") {
+                            .Ok(strip_opt) => match strip_opt {
+                                .Some(_) => c.active_strip = .Some(true),
+                                .None => c.active_strip = .Some(false),
+                            },
+                            .Err(_) => c.active_strip = .None,
+                        }
+                    },
+                    .None => {
+                        c.sequence_editor = .Some(false)
+                        c.active_strip = .Some(false)
+                    },
+                },
+                .Err(_) => match e.get_json(scene, "ed") {
+                    .Ok(ev) => {
+                        let present: bool = match ev {
+                            .Null => false,
+                            _ => true,
+                        }
+                        c.sequence_editor = .Some(present)
+                        if present {
+                            match e.get_json(scene, "ed.act_strip") {
+                                .Ok(sv) => {
+                                    let strip: bool = match sv {
+                                        .Null => false,
+                                        _ => true,
+                                    }
+                                    c.active_strip = .Some(strip)
+                                },
+                                .Err(_) => c.active_strip = .None,
+                            }
+                        } else {
+                            c.active_strip = .Some(false)
+                        }
+                    },
+                    .Err(_) => {
+                        c.sequence_editor = .Some(false)
+                        c.active_strip = .Some(false)
+                    },
+                },
+            }
+        },
+        .Err(_) => (),
+    }
+    match e.view_layer() {
+        .Ok(layer) => match e.get_json(layer, "freestyle_config.linesets") {
+            .Ok(v) => {
+                let found: bool = false
+                let vals: Vec<std.json.Value> = ba_commands.jv.items(v)
+                for item in vals {
+                    match ba_commands.jv.i64_at(item, "flags") {
+                        .Some(flags) => {
+                            if (flags & FREESTYLE_LINESET_CURRENT) != 0i64 {
+                                found = true
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+                c.freestyle_lineset = .Some(found)
+            },
+            .Err(_) => c.freestyle_lineset = .Some(false),
+        },
+        .Err(_) => (),
+    }
+    let .Some(active) = e.active_object() else { return c }
+    let .Ok(obj) = e.object_data_by_handle(active) else { return c }
+    let kind_upper: str = ba_commands.jv.upper(obj.obj_type)
+    c.active_type = .Some(kind_upper)
+    c.active_mode = mode_name(obj.mode)
+    let is_local: bool = match obj.library {
+        .None => true,
+        .Some(_) => false,
+    }
+    let sw: bool = active_mode_switchable(c)
+    c.can_switch_mode = is_local && sw
+    let has_constraint: bool = false
+    let ncons: u64 = obj.constraints.len()
+    for i in 0..ncons {
+        match obj.constraints[i].props.get_cloned("flag") {
+            .Some(flag_val) => match value_as_i64(flag_val) {
+                .Some(flag) => {
+                    if (flag & CONSTRAINT_ACTIVE) != 0i64 {
+                        has_constraint = true
+                    }
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    c.constraint = .Some(has_constraint)
+    let has_rb: bool = match obj.rigid_body {
+        .Some(_) => true,
+        .None => false,
+    }
+    c.rigid_body = .Some(has_rb)
+    if obj.data_kind == ba_commands.dom.Kind.Mesh || obj.obj_type == "MESH" {
+        match e.mesh_idx_by_id(obj.data_id) {
+            .Some(mi) => {
+                let has_uv: bool = !e.doc.meshes[mi].uv_layers.is_empty() || !e.doc.meshes[mi].geom.uvs.is_empty()
+                c.uv_layers = .Some(has_uv)
+            },
+            .None => (),
+        }
+    }
+    let code: str = ba_commands.dom.Kind.id_code(active.kind)
+    c.active_name = .Some("${code}${obj.name}")
+    c
+}
+
+priv fn active_mode_switchable(c: LiveContext) -> bool {
+    match c.active_mode {
+        .Some(m) => switchable(m),
+        .None => false,
+    }
+}
+
+priv fn LiveContext.summary(c: LiveContext) -> str {
+    let active: str = match c.active_name {
+        .Some(name) => match c.active_type {
+            .Some(kind) => match c.active_mode {
+                .Some(mode) => "the active object '$name' is a $kind in $mode mode",
+                .None => "the active object is '$name'",
+            },
+            .None => "the active object is '$name'",
+        },
+        .None => "the session has no active object",
+    }
+    let selected: str = match c.selected {
+        .Some(count) => if count == 0u64 { "" } else { ", $count object(s) selected" },
+        .None => "",
+    }
+    "$active$selected"
+}
+
+priv fn LiveContext.pose_mode(c: LiveContext) -> Option<bool> {
+    match c.active_type {
+        .None => .None,
+        .Some(t) => match c.active_mode {
+            .None => .None,
+            .Some(m) => if t == "ARMATURE" && m == "POSE" { .Some(true) } else { .Some(false) },
+        },
+    }
+}
+
+priv fn LiveContext.active_is(c: LiveContext, kind: str) -> Option<bool> {
+    match c.active_type {
+        .Some(found) => .Some(found == kind),
+        .None => .None,
+    }
+}
+
+priv fn LiveContext.mode_is(c: LiveContext, mode: str) -> Option<bool> {
+    match c.active_mode {
+        .Some(found) => .Some(found == mode),
+        .None => .None,
+    }
+}
+
+priv fn poll_state(value: Option<bool>) -> PollState {
+    match value {
+        .Some(v) => if v { .Met } else { .Missing },
+        .None => .Unknown,
+    }
+}
+
+priv fn poll_both(first: Option<bool>, second: Option<bool>) -> PollState {
+    match first {
+        .Some(v) => if !v {
+            .Missing
+        } else {
+            match second {
+                .Some(s) => if s { .Met } else { .Missing },
+                .None => .Unknown,
+            }
+        },
+        .None => match second {
+            .Some(s) => if s { .Unknown } else { .Missing },
+            .None => .Unknown,
+        },
+    }
+}
+
+priv fn requirement_needs(r: ContextRequirement) -> str {
+    match r {
+        .Always => "no context beyond a scene",
+        .ActiveObject => "an active object",
+        .EditableObject => "an editable active object in object or pose mode",
+        .ObjectMode => "object mode (context.mode == 'OBJECT')",
+        .ActiveMesh => "an active mesh object",
+        .EditMesh => "the mesh edit mode (context.mode == 'EDIT_MESH')",
+        .ActiveUvMesh => "an active mesh object with a UV layer",
+        .ActiveRigidBody => "an active object with a rigid body",
+        .ActiveGreasePencil => "an editable grease pencil object with an active layer",
+        .ActiveArmature => "an armature object",
+        .EditOrPoseArmature => "an armature in edit or pose mode",
+        .PoseArmature => "an armature in pose mode",
+        .PoseSelectionSet => "pose mode and an active selection set",
+        .ActiveConstraint => "an active constraint (context.constraint)",
+        .AnimatedId => "an animated ID (context.animated_id)",
+        .ActiveNlaStrip => "an NLA strip (context.nla_strip)",
+        .ActiveAsset => "an asset in context (context.asset)",
+        .AssetBrowser => "an Asset Browser in context (context.space_data)",
+        .ActiveWorld => "a world whose output node has a volume",
+        .ActiveLight => "an active light",
+        .EditableScene => "an editable scene",
+        .Selection => "a non-empty object selection",
+        .Sequencer => "the sequence editor",
+        .SequencerStrip => "the sequence editor and an active strip",
+        .FreestyleLineSet => "a Freestyle line set",
+        .ActionInContext => "an Action in context (context.id)",
+        .PoseAsset => "pose mode and an Action asset in context (context.asset)",
+        .PreviousPoseAction => "an Action asset the previous-action state names",
+    }
+}
+
+priv fn override_needs(r: ContextRequirement) -> Option<str> {
+    match r {
+        .AssetBrowser => .Some("asset browser (space_data, area)"),
+        .ActiveAsset => .Some("an asset (context.asset)"),
+        .PoseAsset => .Some("an asset (context.asset)"),
+        .ActionInContext => .Some("an Action (context.id)"),
+        .AnimatedId => .Some("an animated ID (context.animated_id)"),
+        .ActiveNlaStrip => .Some("an NLA strip (context.nla_strip)"),
+        _ => .None,
+    }
+}
+
+priv fn evaluate_poll(requirement: ContextRequirement, live: LiveContext) -> PollState {
+    match requirement {
+        .Always => .Met,
+        .ActiveObject => match live.active_name {
+            .Some(_) => .Met,
+            .None => .Missing,
+        },
+        .EditableObject => match live.active_name {
+            .None => .Missing,
+            .Some(_) => match live.active_mode {
+                .Some(m) => if m == "OBJECT" || m == "POSE" { .Met } else { .Missing },
+                .None => .Unknown,
+            },
+        },
+        .ObjectMode => if live.can_switch_mode { .Met } else { poll_state(live.mode_is("OBJECT")) },
+        .ActiveMesh => poll_state(live.active_is("MESH")),
+        .EditMesh => poll_both(live.active_is("MESH"), live.mode_is("EDIT")),
+        .ActiveUvMesh => poll_both(live.active_is("MESH"), live.uv_layers),
+        .ActiveRigidBody => poll_state(live.rigid_body),
+        .ActiveGreasePencil => poll_state(live.active_is("GREASEPENCIL")),
+        .ActiveArmature => poll_state(live.active_is("ARMATURE")),
+        .EditOrPoseArmature => match live.active_is("ARMATURE") {
+            .Some(v) => if !v {
+                .Missing
+            } else {
+                match live.active_mode {
+                    .Some(m) => if m == "EDIT" || m == "POSE" { .Met } else { .Missing },
+                    .None => .Unknown,
+                }
+            },
+            .None => .Unknown,
+        },
+        .PoseArmature => poll_state(live.pose_mode()),
+        .PoseSelectionSet => {
+            let pose_false: bool = match live.pose_mode() {
+                .Some(v) => !v,
+                .None => false,
+            }
+            if pose_false {
+                .Missing
+            } else {
+                match live.selection_sets {
+                    .Some(count) => match live.active_selection_set {
+                        .Some(index) => {
+                            let ok: bool = if index < 0i64 { false } else { index.to_u64() < count }
+                            poll_state(.Some(ok))
+                        },
+                        .None => .Unknown,
+                    },
+                    .None => .Unknown,
+                }
+            }
+        },
+        .ActiveConstraint => poll_state(live.constraint),
+        .ActiveLight => poll_state(live.active_is("LIGHT")),
+        .ActiveWorld => match live.world {
+            .Some(v) => if v { .Unknown } else { .Missing },
+            .None => .Unknown,
+        },
+        .EditableScene => poll_state(live.editable_scene),
+        .Selection => match live.selected {
+            .Some(count) => poll_state(.Some(count > 0u64)),
+            .None => .Unknown,
+        },
+        .Sequencer => poll_state(live.sequence_editor),
+        .SequencerStrip => poll_both(live.sequence_editor, live.active_strip),
+        .FreestyleLineSet => poll_state(live.freestyle_lineset),
+        .AnimatedId => .Unknown,
+        .ActiveNlaStrip => .Unknown,
+        .ActiveAsset => .Unknown,
+        .AssetBrowser => .Unknown,
+        .ActionInContext => .Unknown,
+        .PoseAsset => .Unknown,
+        .PreviousPoseAction => .Unknown,
+    }
+}
+
+priv fn live_poll_error(e: ba_commands.dom.NativeEngine, id: str, requirement: ContextRequirement) -> Option<str> {
+    if requirement is .Always {
+        return .None
+    }
+    let live: LiveContext = LiveContext.read(e)
+    let need_text: str = requirement_needs(requirement)
+    let state: PollState = evaluate_poll(requirement, live)
+    match state {
+        .Met => .None,
+        .Missing => {
+            let summary: str = live.summary()
+            .Some("Operator '$id' poll() needs ${need_text}; ${summary}")
+        },
+        .Unknown => match override_needs(requirement) {
+            .Some(ov) => .Some("Operator '$id' poll() needs ${need_text}; a headless session has no such context, so pass it as a context override: $ov"),
+            .None => {
+                let summary: str = live.summary()
+                .Some("Operator '$id' poll() needs ${need_text}; this session could not verify it, so the poll may fail (${summary})")
+            },
+        },
+    }
+}
+
+priv fn operator_context_requirement(id: str) -> Option<ContextRequirement> {
+    match id {
+        "mesh.primitive_torus_add" => .Some(.EditableScene),
+        "mesh.select_next_item" => .Some(.EditMesh),
+        "mesh.select_prev_item" => .Some(.EditMesh),
+        "object.align" => .Some(.ObjectMode),
+        "object.anim_transforms_to_deltas" => .Some(.EditableScene),
+        "object.assign_property_defaults" => .Some(.EditableObject),
+        "object.hide_render_clear_all" => .Some(.Always),
+        "object.instance_offset_from_cursor" => .Some(.Always),
+        "object.instance_offset_from_object" => .Some(.ActiveObject),
+        "object.instance_offset_to_cursor" => .Some(.Always),
+        "object.isolate_type_render" => .Some(.ActiveObject),
+        "object.join_uvs" => .Some(.ActiveMesh),
+        "object.make_dupli_face" => .Some(.Always),
+        "object.randomize_transform" => .Some(.ObjectMode),
+        "object.select_camera" => .Some(.Always),
+        "object.select_hierarchy" => .Some(.ActiveObject),
+        "object.select_pattern" => .Some(.Always),
+        "object.shape_key_transfer" => .Some(.ActiveMesh),
+        "object.subdivision_set" => .Some(.Always),
+        "object.transforms_to_deltas" => .Some(.EditableScene),
+        "render.swap_dimensions" => .Some(.Always),
+        "wm.blend_strings_utf8_validate" => .Some(.Always),
+        "world.convert_volume_to_mesh" => .Some(.ActiveWorld),
+        "uv.follow_active_quads" => .Some(.EditMesh),
+        "uv.lightmap_pack" => .Some(.EditMesh),
+        "uv.align_rotation" => .Some(.EditMesh),
+        "uv.randomize_uv_transform" => .Some(.EditMesh),
+        "paint.vertex_color_dirt" => .Some(.ActiveMesh),
+        "image.import_as_mesh_planes" => .Some(.Always),
+        "image.convert_to_mesh_plane" => .Some(.Selection),
+        "object.geometry_nodes_move_to_nodes" => .Some(.EditMesh),
+        "node.new_geometry_nodes_modifier" => .Some(.ActiveObject),
+        "node.new_geometry_node_group_assign" => .Some(.ActiveObject),
+        "object.quick_smoke" => .Some(.ObjectMode),
+        "object.quick_liquid" => .Some(.Always),
+        "object.quick_explode" => .Some(.ObjectMode),
+        "object.quick_fur" => .Some(.ObjectMode),
+        "rigidbody.object_settings_copy" => .Some(.ActiveRigidBody),
+        "rigidbody.bake_to_keyframes" => .Some(.ActiveRigidBody),
+        "rigidbody.connect" => .Some(.ActiveRigidBody),
+        "constraint.add_target" => .Some(.ActiveConstraint),
+        "constraint.remove_target" => .Some(.ActiveConstraint),
+        "constraint.normalize_target_weights" => .Some(.ActiveConstraint),
+        "constraint.disable_keep_transform" => .Some(.ActiveConstraint),
+        "grease_pencil.relative_layer_mask_add" => .Some(.ActiveGreasePencil),
+        "nla.bake" => .Some(.Always),
+        "anim.clear_useless_actions" => .Some(.Always),
+        "anim.slot_new_for_id" => .Some(.AnimatedId),
+        "anim.slot_unassign_from_id" => .Some(.AnimatedId),
+        "anim.slot_unassign_from_constraint" => .Some(.ActiveConstraint),
+        "anim.slot_unassign_from_nla_strip" => .Some(.ActiveNlaStrip),
+        "anim.version_bone_hide_property" => .Some(.Selection),
+        "armature.copy_bone_color_to_selected" => .Some(.EditOrPoseArmature),
+        "armature.collection_show_all" => .Some(.ActiveArmature),
+        "armature.collection_unsolo_all" => .Some(.ActiveArmature),
+        "armature.collection_remove_unused" => .Some(.ActiveArmature),
+        "pose.selection_set_add" => .Some(.PoseArmature),
+        "pose.selection_set_add_and_assign" => .Some(.PoseArmature),
+        "pose.selection_set_assign" => .Some(.PoseArmature),
+        "pose.selection_set_copy" => .Some(.PoseSelectionSet),
+        "pose.selection_set_delete_all" => .Some(.PoseArmature),
+        "pose.selection_set_deselect" => .Some(.PoseSelectionSet),
+        "pose.selection_set_move" => .Some(.PoseArmature),
+        "pose.selection_set_paste" => .Some(.PoseArmature),
+        "pose.selection_set_remove" => .Some(.PoseSelectionSet),
+        "pose.selection_set_remove_bones" => .Some(.PoseArmature),
+        "pose.selection_set_select" => .Some(.PoseSelectionSet),
+        "pose.selection_set_unassign" => .Some(.PoseSelectionSet),
+        "object.copy_global_transform" => .Some(.ActiveObject),
+        "object.copy_relative_transform" => .Some(.ActiveObject),
+        "object.paste_transform" => .Some(.ActiveObject),
+        "object.fix_to_camera" => .Some(.ActiveObject),
+        "object.delete_fix_to_camera_keys" => .Some(.ActiveObject),
+        "sequencer.fades_add" => .Some(.Sequencer),
+        "sequencer.fades_clear" => .Some(.Sequencer),
+        "sequencer.crossfade_sounds" => .Some(.SequencerStrip),
+        "sequencer.split_multicam" => .Some(.SequencerStrip),
+        "sequencer.deinterlace_selected_movies" => .Some(.Sequencer),
+        "scene.freestyle_fill_range_by_selection" => .Some(.FreestyleLineSet),
+        "scene.freestyle_add_edge_marks_to_keying_set" => .Some(.ActiveMesh),
+        "scene.freestyle_add_face_marks_to_keying_set" => .Some(.ActiveMesh),
+        "asset.tag_add" => .Some(.ActiveAsset),
+        "asset.tag_remove" => .Some(.ActiveAsset),
+        "clip.constraint_to_fcurve" => .Some(.Always),
+        "wm.properties_add" => .Some(.Always),
+        "wm.properties_remove" => .Some(.Always),
+        "wm.properties_edit" => .Some(.Always),
+        "wm.properties_edit_value" => .Some(.Always),
+        "wm.batch_rename" => .Some(.Always),
+        "uv.export_layout" => .Some(.ActiveUvMesh),
+        "asset.assign_action" => .Some(.ActionInContext),
+        "poselib.copy_as_asset" => .Some(.PoseArmature),
+        "poselib.paste_asset" => .Some(.AssetBrowser),
+        "poselib.pose_asset_select_bones" => .Some(.PoseAsset),
+        "poselib.restore_previous_action" => .Some(.PreviousPoseAction),
+        "import_curve.svg" => .Some(.Always),
+        "import_anim.bvh" => .Some(.Always),
+        "export_anim.bvh" => .Some(.ActiveArmature),
+        "export_scene.fbx" => .Some(.Always),
+        "import_scene.fbx" => .Some(.Always),
+        "export_scene.gltf" => .Some(.Always),
+        "import_scene.gltf" => .Some(.Always),
+        "cycles.denoise_animation" => .Some(.Always),
+        "cycles.merge_images" => .Some(.Always),
+        "cycles.use_shading_nodes" => .Some(.ActiveLight),
+        _ => .None,
+    }
+}

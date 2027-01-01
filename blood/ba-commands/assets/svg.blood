@@ -1,0 +1,2732 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.svg
+
+pub const SVG_PX_TO_METERS: f64 = 0.0254 / 90.0
+pub const MAX_PATH_POINTS: u64 = 2_000_000u64
+pub const MAX_PATH_TOKENS: u64 = 4_000_000u64
+
+@derive(Copy)
+pub struct Corner {
+    pub x: f64
+    pub y: f64
+    pub handle_right: Option<(f64, f64)>
+}
+
+pub struct SvgPoint {
+    pub x: f64
+    pub y: f64
+    pub handle_left: Option<(f64, f64)>
+    pub handle_left_type: str
+    pub handle_right: Option<(f64, f64)>
+    pub handle_right_type: str
+}
+
+pub struct Spline {
+    pub points: Vec<SvgPoint>
+    pub closed: bool
+}
+
+pub fn Spline.fix_up_closing_handles(mut s: Spline) {
+    if !s.closed || s.points.len() == 0u64 {
+        return
+    }
+    let n = s.points.len()
+    let x0 = s.points[0].x
+    let y0 = s.points[0].y
+    match s.points[0].handle_left {
+        .None => {
+            s.points[0].handle_left = .Some((x0, y0))
+        }
+        .Some(_) => {}
+    }
+    let last = n - 1u64
+    let lx = s.points[last].x
+    let ly = s.points[last].y
+    match s.points[last].handle_right {
+        .None => {
+            s.points[last].handle_right = .Some((lx, ly))
+        }
+        .Some(_) => {}
+    }
+}
+
+priv struct Node {
+    pub name: str
+    pub attrs: Vec<(str, str)>
+    pub children: Vec<u64>
+}
+
+priv struct Dom {
+    pub nodes: Vec<Node>
+    pub root: u64
+}
+
+priv struct XmlParser {
+    pub text: str
+    pub pos: u64
+}
+
+priv struct Context {
+    pub transform: ba_commands.math.Mat3
+    pub fill: Option<str>
+    pub width: f64
+    pub height: f64
+}
+
+priv struct ExtractedCurve {
+    pub name: str
+    pub fill: Option<str>
+    pub splines: Vec<Vec<[f32; 3]>>
+}
+
+priv struct PathParser {
+    pub tokens: Vec<str>
+    pub index: u64
+    pub use_fill: bool
+}
+
+@derive(Copy)
+priv struct PenState {
+    pub x: f64
+    pub y: f64
+    pub sx: f64
+    pub sy: f64
+    pub last_cx: f64
+    pub last_cy: f64
+    pub last_cmd: u8
+    pub have_ctrl: bool
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+priv fn is_sep_byte(b: u8) -> bool {
+    is_ws_byte(b) || b == 44u8
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn trim_ws(s: str) -> str {
+    let n = s.len()
+    let a: u64 = 0u64
+    while a < n && is_ws_byte(s.byte(a)) {
+        a += 1u64
+    }
+    let b: u64 = n
+    while b > a && is_ws_byte(s.byte(b - 1u64)) {
+        b -= 1u64
+    }
+    s[a..b]
+}
+
+priv fn trim_start_seps(s: str) -> str {
+    let n = s.len()
+    let a: u64 = 0u64
+    while a < n && is_sep_byte(s.byte(a)) {
+        a += 1u64
+    }
+    s[a..n]
+}
+
+priv fn find_byte_from(s: str, start: u64, target: u8) -> Option<u64> {
+    let n = s.len()
+    let i: u64 = start
+    while i < n {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ascii_starts_with(s: str, prefix: str) -> bool {
+    let n = s.len()
+    let pn = prefix.len()
+    if pn > n {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < pn {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn hex_nibble_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Some(b - 48u8)
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return .Some(b - 55u8)
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return .Some(b - 87u8)
+    }
+    .None
+}
+
+priv fn rgb_hex_key(r: u8, g: u8, b: u8) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(35u8)
+    out.push_byte(std.enc.hex_digit_lower((r >> 4u8).to_u64()))
+    out.push_byte(std.enc.hex_digit_lower((r & 15u8).to_u64()))
+    out.push_byte(std.enc.hex_digit_lower((g >> 4u8).to_u64()))
+    out.push_byte(std.enc.hex_digit_lower((g & 15u8).to_u64()))
+    out.push_byte(std.enc.hex_digit_lower((b >> 4u8).to_u64()))
+    out.push_byte(std.enc.hex_digit_lower((b & 15u8).to_u64()))
+    out.into_str_lossy()
+}
+
+priv fn clamp01(x: f64) -> f64 {
+    if x < 0.0f64 {
+        return 0.0f64
+    }
+    if x > 1.0f64 {
+        return 1.0f64
+    }
+    x
+}
+
+priv fn to_u8_255(x: f64) -> u8 {
+    let v = x * 255.0f64
+    let c = if v < 0.0f64 {
+        0.0f64
+    } else if v > 255.0f64 {
+        255.0f64
+    } else {
+        v
+    }
+    c.round().to_u8()
+}
+
+priv fn srgb_to_linearrgb(c: f64) -> f64 {
+    if c < 0.0f64 {
+        return 0.0f64
+    }
+    if c < 0.04045f64 {
+        return c / 12.92f64
+    }
+    if c < 1.0f64 {
+        let t = (c + 0.055f64) / 1.055f64
+        return std.f64.pow(t, 2.4f64)
+    }
+    1.0f64
+}
+
+priv fn parse_number_at(s: str, start: u64) -> Option<(f64, u64)> {
+    let n = s.len()
+    let i: u64 = start
+    if i >= n {
+        return .None
+    }
+    let neg: bool = false
+    let b0 = s.byte(i)
+    if b0 == 45u8 {
+        neg = true
+        i += 1u64
+    } else if b0 == 43u8 {
+        i += 1u64
+    }
+    let int_part: f64 = 0.0f64
+    let digits: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if is_digit_byte(b) {
+            int_part = int_part * 10.0f64 + (b - 48u8).to_f64()
+            digits += 1u64
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    let frac: f64 = 0.0f64
+    let frac_div: f64 = 1.0f64
+    if i < n && s.byte(i) == 46u8 {
+        i += 1u64
+        while i < n {
+            let b = s.byte(i)
+            if is_digit_byte(b) {
+                frac = frac * 10.0f64 + (b - 48u8).to_f64()
+                frac_div = frac_div * 10.0f64
+                digits += 1u64
+                i += 1u64
+            } else {
+                break
+            }
+        }
+    }
+    if digits == 0u64 {
+        return .None
+    }
+    let val = int_part + frac / frac_div
+    if i < n {
+        let eb = s.byte(i)
+        if eb == 101u8 || eb == 69u8 {
+            let j: u64 = i + 1u64
+            let eneg: bool = false
+            if j < n {
+                let sb = s.byte(j)
+                if sb == 45u8 {
+                    eneg = true
+                    j += 1u64
+                } else if sb == 43u8 {
+                    j += 1u64
+                }
+            }
+            let exp_f: f64 = 0.0f64
+            let edigits: u64 = 0u64
+            while j < n {
+                let b = s.byte(j)
+                if is_digit_byte(b) {
+                    exp_f = exp_f * 10.0f64 + (b - 48u8).to_f64()
+                    edigits += 1u64
+                    j += 1u64
+                } else {
+                    break
+                }
+            }
+            if edigits > 0u64 {
+                let e = if eneg { 0.0f64 - exp_f } else { exp_f }
+                val = val * std.f64.pow(10.0f64, e)
+                i = j
+            }
+        }
+    }
+    if neg {
+        val = 0.0f64 - val
+    }
+    .Some((val, i))
+}
+
+priv fn parse_num_full(s: str) -> Option<f64> {
+    let t = trim_ws(s)
+    if t.len() == 0u64 {
+        return .None
+    }
+    let r = parse_number_at(t, 0u64)
+    match r {
+        .Some(p) => {
+            if p.1 == t.len() {
+                return .Some(p.0)
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+priv fn parse_array_of_floats(raw: str) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (is_ws_byte(raw.byte(i)) || raw.byte(i) == 44u8) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let r = parse_number_at(raw, i)
+        match r {
+            .Some(p) => {
+                out.push(p.0)
+                i = p.1
+            }
+            .None => {
+                i += 1u64
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_coord(raw: str, reference: f64) -> Result<f64, str> {
+    let s = trim_ws(raw)
+    if s.len() == 0u64 {
+        return .Err("empty SVG coordinate")
+    }
+    let r = parse_number_at(s, 0u64)
+    match r {
+        .None => .Err("invalid SVG coordinate")
+        .Some(p) => {
+            let val = p.0
+            let rest = trim_ws(s[p.1..s.len()])
+            if rest.len() == 0u64 {
+                return .Ok(val)
+            }
+            let unit = ba_commands.jv.lower(rest)
+            match unit {
+                "px" => .Ok(val)
+                "pt" => .Ok(val * (90.0f64 / 72.0f64))
+                "pc" => .Ok(val * (90.0f64 / 6.0f64))
+                "in" => .Ok(val * 90.0f64)
+                "cm" => .Ok(val * (90.0f64 / 2.54f64))
+                "mm" => .Ok(val * (90.0f64 / 25.4f64))
+                "%" => .Ok(reference * val / 100.0f64)
+                _ => .Err("unsupported SVG unit")
+            }
+        }
+    }
+}
+
+priv fn parse_rgb_color(s: str) -> Option<(str, (f64, f64, f64))> {
+    let lp = match find_byte_from(s, 0u64, 40u8) {
+        .Some(p) => p
+        .None => return .None
+    }
+    let rp = match find_byte_from(s, lp + 1u64, 41u8) {
+        .Some(p) => p
+        .None => return .None
+    }
+    let inside = s[lp + 1u64..rp]
+    let comps = Vec.new<str>()
+    let n = inside.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (is_ws_byte(inside.byte(i)) || inside.byte(i) == 44u8) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && !is_ws_byte(inside.byte(i)) && inside.byte(i) != 44u8 {
+            i += 1u64
+        }
+        comps.push(inside[start..i].clone())
+    }
+    if comps.len() < 3u64 {
+        return .None
+    }
+    let vals = [0.0f64; 3]
+    let j: u64 = 0u64
+    while j < 3u64 {
+        let comp = trim_ws(comps[j])
+        if comp.len() == 0u64 {
+            return .None
+        }
+        let is_pct: bool = false
+        let num_text = comp
+        if comp.byte(comp.len() - 1u64) == 37u8 {
+            is_pct = true
+            num_text = comp[0u64..comp.len() - 1u64]
+        }
+        let num = match parse_num_full(num_text) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let v = if is_pct { num / 100.0f64 } else { num / 255.0f64 }
+        vals[j] = clamp01(v)
+        j += 1u64
+    }
+    let r8 = to_u8_255(vals[0])
+    let g8 = to_u8_255(vals[1])
+    let b8 = to_u8_255(vals[2])
+    .Some((rgb_hex_key(r8, g8, b8), (vals[0], vals[1], vals[2])))
+}
+
+priv fn css_named_color(name: str) -> Option<(u8, u8, u8)> {
+    match name {
+        "aliceblue" => .Some((240u8, 248u8, 255u8))
+        "antiquewhite" => .Some((250u8, 235u8, 215u8))
+        "aqua" => .Some((0u8, 255u8, 255u8))
+        "aquamarine" => .Some((127u8, 255u8, 212u8))
+        "azure" => .Some((240u8, 255u8, 255u8))
+        "beige" => .Some((245u8, 245u8, 220u8))
+        "bisque" => .Some((255u8, 228u8, 196u8))
+        "black" => .Some((0u8, 0u8, 0u8))
+        "blanchedalmond" => .Some((255u8, 235u8, 205u8))
+        "blue" => .Some((0u8, 0u8, 255u8))
+        "blueviolet" => .Some((138u8, 43u8, 226u8))
+        "brown" => .Some((165u8, 42u8, 42u8))
+        "burlywood" => .Some((222u8, 184u8, 135u8))
+        "cadetblue" => .Some((95u8, 158u8, 160u8))
+        "chartreuse" => .Some((127u8, 255u8, 0u8))
+        "chocolate" => .Some((210u8, 105u8, 30u8))
+        "coral" => .Some((255u8, 127u8, 80u8))
+        "cornflowerblue" => .Some((100u8, 149u8, 237u8))
+        "cornsilk" => .Some((255u8, 248u8, 220u8))
+        "crimson" => .Some((220u8, 20u8, 60u8))
+        "cyan" => .Some((0u8, 255u8, 255u8))
+        "darkblue" => .Some((0u8, 0u8, 139u8))
+        "darkcyan" => .Some((0u8, 139u8, 139u8))
+        "darkgoldenrod" => .Some((184u8, 134u8, 11u8))
+        "darkgray" => .Some((169u8, 169u8, 169u8))
+        "darkgreen" => .Some((0u8, 100u8, 0u8))
+        "darkgrey" => .Some((169u8, 169u8, 169u8))
+        "darkkhaki" => .Some((189u8, 183u8, 107u8))
+        "darkmagenta" => .Some((139u8, 0u8, 139u8))
+        "darkolivegreen" => .Some((85u8, 107u8, 47u8))
+        "darkorange" => .Some((255u8, 140u8, 0u8))
+        "darkorchid" => .Some((153u8, 50u8, 204u8))
+        "darkred" => .Some((139u8, 0u8, 0u8))
+        "darksalmon" => .Some((233u8, 150u8, 122u8))
+        "darkseagreen" => .Some((143u8, 188u8, 143u8))
+        "darkslateblue" => .Some((72u8, 61u8, 139u8))
+        "darkslategray" => .Some((47u8, 79u8, 79u8))
+        "darkslategrey" => .Some((47u8, 79u8, 79u8))
+        "darkturquoise" => .Some((0u8, 206u8, 209u8))
+        "darkviolet" => .Some((148u8, 0u8, 211u8))
+        "deeppink" => .Some((255u8, 20u8, 147u8))
+        "deepskyblue" => .Some((0u8, 191u8, 255u8))
+        "dimgray" => .Some((105u8, 105u8, 105u8))
+        "dimgrey" => .Some((105u8, 105u8, 105u8))
+        "dodgerblue" => .Some((30u8, 144u8, 255u8))
+        "firebrick" => .Some((178u8, 34u8, 34u8))
+        "floralwhite" => .Some((255u8, 250u8, 240u8))
+        "forestgreen" => .Some((34u8, 139u8, 34u8))
+        "fuchsia" => .Some((255u8, 0u8, 255u8))
+        "gainsboro" => .Some((220u8, 220u8, 220u8))
+        "ghostwhite" => .Some((248u8, 248u8, 255u8))
+        "gold" => .Some((255u8, 215u8, 0u8))
+        "goldenrod" => .Some((218u8, 165u8, 32u8))
+        "gray" => .Some((128u8, 128u8, 128u8))
+        "green" => .Some((0u8, 128u8, 0u8))
+        "greenyellow" => .Some((173u8, 255u8, 47u8))
+        "grey" => .Some((128u8, 128u8, 128u8))
+        "honeydew" => .Some((240u8, 255u8, 240u8))
+        "hotpink" => .Some((255u8, 105u8, 180u8))
+        "indianred" => .Some((205u8, 92u8, 92u8))
+        "indigo" => .Some((75u8, 0u8, 130u8))
+        "ivory" => .Some((255u8, 255u8, 240u8))
+        "khaki" => .Some((240u8, 230u8, 140u8))
+        "lavender" => .Some((230u8, 230u8, 250u8))
+        "lavenderblush" => .Some((255u8, 240u8, 245u8))
+        "lawngreen" => .Some((124u8, 252u8, 0u8))
+        "lemonchiffon" => .Some((255u8, 250u8, 205u8))
+        "lightblue" => .Some((173u8, 216u8, 230u8))
+        "lightcoral" => .Some((240u8, 128u8, 128u8))
+        "lightcyan" => .Some((224u8, 255u8, 255u8))
+        "lightgoldenrodyellow" => .Some((250u8, 250u8, 210u8))
+        "lightgray" => .Some((211u8, 211u8, 211u8))
+        "lightgreen" => .Some((144u8, 238u8, 144u8))
+        "lightgrey" => .Some((211u8, 211u8, 211u8))
+        "lightpink" => .Some((255u8, 182u8, 193u8))
+        "lightsalmon" => .Some((255u8, 160u8, 122u8))
+        "lightseagreen" => .Some((32u8, 178u8, 170u8))
+        "lightskyblue" => .Some((135u8, 206u8, 250u8))
+        "lightslategray" => .Some((119u8, 136u8, 153u8))
+        "lightslategrey" => .Some((119u8, 136u8, 153u8))
+        "lightsteelblue" => .Some((176u8, 196u8, 222u8))
+        "lightyellow" => .Some((255u8, 255u8, 224u8))
+        "lime" => .Some((0u8, 255u8, 0u8))
+        "limegreen" => .Some((50u8, 205u8, 50u8))
+        "linen" => .Some((250u8, 240u8, 230u8))
+        "magenta" => .Some((255u8, 0u8, 255u8))
+        "maroon" => .Some((128u8, 0u8, 0u8))
+        "mediumaquamarine" => .Some((102u8, 205u8, 170u8))
+        "mediumblue" => .Some((0u8, 0u8, 205u8))
+        "mediumorchid" => .Some((186u8, 85u8, 211u8))
+        "mediumpurple" => .Some((147u8, 112u8, 219u8))
+        "mediumseagreen" => .Some((60u8, 179u8, 113u8))
+        "mediumslateblue" => .Some((123u8, 104u8, 238u8))
+        "mediumspringgreen" => .Some((0u8, 250u8, 154u8))
+        "mediumturquoise" => .Some((72u8, 209u8, 204u8))
+        "mediumvioletred" => .Some((199u8, 21u8, 133u8))
+        "midnightblue" => .Some((25u8, 25u8, 112u8))
+        "mintcream" => .Some((245u8, 255u8, 250u8))
+        "mistyrose" => .Some((255u8, 228u8, 225u8))
+        "moccasin" => .Some((255u8, 228u8, 181u8))
+        "navajowhite" => .Some((255u8, 222u8, 173u8))
+        "navy" => .Some((0u8, 0u8, 128u8))
+        "oldlace" => .Some((253u8, 245u8, 230u8))
+        "olive" => .Some((128u8, 128u8, 0u8))
+        "olivedrab" => .Some((107u8, 142u8, 35u8))
+        "orange" => .Some((255u8, 165u8, 0u8))
+        "orangered" => .Some((255u8, 69u8, 0u8))
+        "orchid" => .Some((218u8, 112u8, 214u8))
+        "palegoldenrod" => .Some((238u8, 232u8, 170u8))
+        "palegreen" => .Some((152u8, 251u8, 152u8))
+        "paleturquoise" => .Some((175u8, 238u8, 238u8))
+        "palevioletred" => .Some((219u8, 112u8, 147u8))
+        "papayawhip" => .Some((255u8, 239u8, 213u8))
+        "peachpuff" => .Some((255u8, 218u8, 185u8))
+        "peru" => .Some((205u8, 133u8, 63u8))
+        "pink" => .Some((255u8, 192u8, 203u8))
+        "plum" => .Some((221u8, 160u8, 221u8))
+        "powderblue" => .Some((176u8, 224u8, 230u8))
+        "purple" => .Some((128u8, 0u8, 128u8))
+        "rebeccapurple" => .Some((102u8, 51u8, 153u8))
+        "red" => .Some((255u8, 0u8, 0u8))
+        "rosybrown" => .Some((188u8, 143u8, 143u8))
+        "royalblue" => .Some((65u8, 105u8, 225u8))
+        "saddlebrown" => .Some((139u8, 69u8, 19u8))
+        "salmon" => .Some((250u8, 128u8, 114u8))
+        "sandybrown" => .Some((244u8, 164u8, 96u8))
+        "seagreen" => .Some((46u8, 139u8, 87u8))
+        "seashell" => .Some((255u8, 245u8, 238u8))
+        "sienna" => .Some((160u8, 82u8, 45u8))
+        "silver" => .Some((192u8, 192u8, 192u8))
+        "skyblue" => .Some((135u8, 206u8, 235u8))
+        "slateblue" => .Some((106u8, 90u8, 205u8))
+        "slategray" => .Some((112u8, 128u8, 144u8))
+        "slategrey" => .Some((112u8, 128u8, 144u8))
+        "snow" => .Some((255u8, 250u8, 250u8))
+        "springgreen" => .Some((0u8, 255u8, 127u8))
+        "steelblue" => .Some((70u8, 130u8, 180u8))
+        "tan" => .Some((210u8, 180u8, 140u8))
+        "teal" => .Some((0u8, 128u8, 128u8))
+        "thistle" => .Some((216u8, 191u8, 216u8))
+        "tomato" => .Some((255u8, 99u8, 71u8))
+        "turquoise" => .Some((64u8, 224u8, 208u8))
+        "violet" => .Some((238u8, 130u8, 238u8))
+        "wheat" => .Some((245u8, 222u8, 179u8))
+        "white" => .Some((255u8, 255u8, 255u8))
+        "whitesmoke" => .Some((245u8, 245u8, 245u8))
+        "yellow" => .Some((255u8, 255u8, 0u8))
+        "yellowgreen" => .Some((154u8, 205u8, 50u8))
+        _ => .None
+    }
+}
+
+priv fn parse_color(fill_str: str) -> Option<(str, (f64, f64, f64))> {
+    let s = trim_ws(fill_str)
+    if s.len() == 0u64 {
+        return .None
+    }
+    if ba_commands.jv.eq_ci(s, "none") || ba_commands.jv.eq_ci(s, "transparent") {
+        return .None
+    }
+    if s.byte(0u64) == 35u8 {
+        let hex = s[1u64..s.len()]
+        let hl = hex.len()
+        let r: u8 = 0u8
+        let g: u8 = 0u8
+        let b: u8 = 0u8
+        if hl == 3u64 || hl == 4u64 {
+            let n0 = match hex_nibble_val(hex.byte(0u64)) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let n1 = match hex_nibble_val(hex.byte(1u64)) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let n2 = match hex_nibble_val(hex.byte(2u64)) {
+                .Some(v) => v
+                .None => return .None
+            }
+            r = n0 * 17u8
+            g = n1 * 17u8
+            b = n2 * 17u8
+        } else if hl == 6u64 || hl == 8u64 {
+            let n0 = match hex_nibble_val(hex.byte(0u64)) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let n1 = match hex_nibble_val(hex.byte(1u64)) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let n2 = match hex_nibble_val(hex.byte(2u64)) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let n3 = match hex_nibble_val(hex.byte(3u64)) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let n4 = match hex_nibble_val(hex.byte(4u64)) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let n5 = match hex_nibble_val(hex.byte(5u64)) {
+                .Some(v) => v
+                .None => return .None
+            }
+            r = n0 * 16u8 + n1
+            g = n2 * 16u8 + n3
+            b = n4 * 16u8 + n5
+        } else {
+            return .None
+        }
+        let key = rgb_hex_key(r, g, b)
+        return .Some((key, (r.to_f64() / 255.0f64, g.to_f64() / 255.0f64, b.to_f64() / 255.0f64)))
+    }
+    let lname = ba_commands.jv.lower(s)
+    if ascii_starts_with(lname, "rgb") {
+        return parse_rgb_color(s)
+    }
+    let named = css_named_color(lname)
+    match named {
+        .Some(rgb8) => {
+            let key = lname.clone()
+            .Some((key, (rgb8.0.to_f64() / 255.0f64, rgb8.1.to_f64() / 255.0f64, rgb8.2.to_f64() / 255.0f64)))
+        }
+        .None => .None
+    }
+}
+
+priv fn xml_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+        return
+    }
+    if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        return
+    }
+    if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        return
+    }
+    out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+    out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+    out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+    out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+}
+
+priv fn xml_decode_entities(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 38u8 {
+            let j: u64 = i + 1u64
+            let found: bool = false
+            while j < n && j < i + 16u64 {
+                let jb = s.byte(j)
+                if jb == 59u8 {
+                    found = true
+                    break
+                }
+                if is_ws_byte(jb) {
+                    break
+                }
+                j += 1u64
+            }
+            if found {
+                let ent = s[i + 1u64..j]
+                if ent == "amp" {
+                    out.push_byte(38u8)
+                    i = j + 1u64
+                    continue
+                }
+                if ent == "lt" {
+                    out.push_byte(60u8)
+                    i = j + 1u64
+                    continue
+                }
+                if ent == "gt" {
+                    out.push_byte(62u8)
+                    i = j + 1u64
+                    continue
+                }
+                if ent == "quot" {
+                    out.push_byte(34u8)
+                    i = j + 1u64
+                    continue
+                }
+                if ent == "apos" {
+                    out.push_byte(39u8)
+                    i = j + 1u64
+                    continue
+                }
+                if ent.len() > 1u64 && ent.byte(0u64) == 35u8 {
+                    let cp: u64 = 0u64
+                    let ok: bool = false
+                    if ent.len() > 2u64 && (ent.byte(1u64) == 120u8 || ent.byte(1u64) == 88u8) {
+                        let k: u64 = 2u64
+                        let bad: bool = false
+                        while k < ent.len() {
+                            let hv = hex_nibble_val(ent.byte(k))
+                            match hv {
+                                .Some(v) => {
+                                    cp = cp * 16u64 + v.to_u64()
+                                    ok = true
+                                }
+                                .None => {
+                                    bad = true
+                                    break
+                                }
+                            }
+                            k += 1u64
+                        }
+                        if bad {
+                            ok = false
+                        }
+                    } else if ent.len() > 1u64 {
+                        let k: u64 = 1u64
+                        let bad: bool = false
+                        while k < ent.len() {
+                            let eb = ent.byte(k)
+                            if eb >= 48u8 && eb <= 57u8 {
+                                cp = cp * 10u64 + (eb - 48u8).to_u64()
+                                ok = true
+                            } else {
+                                bad = true
+                                break
+                            }
+                            k += 1u64
+                        }
+                        if bad {
+                            ok = false
+                        }
+                    }
+                    if ok && cp <= 0x10FFFFu64 {
+                        xml_push_utf8(mut out, cp.to_u32())
+                        i = j + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn xml_skip_ws(mut p: XmlParser) {
+    let n = p.text.len()
+    while p.pos < n && is_ws_byte(p.text.byte(p.pos)) {
+        p.pos += 1u64
+    }
+}
+
+priv fn xml_starts_at(p: XmlParser, pat: str) -> bool {
+    let n = p.text.len()
+    let pn = pat.len()
+    if p.pos + pn > n {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < pn {
+        if p.text.byte(p.pos + i) != pat.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn xml_skip_comment(mut p: XmlParser) {
+    let n = p.text.len()
+    if xml_starts_at(p, "<!--") {
+        p.pos += 4u64
+    }
+    while p.pos + 2u64 < n {
+        if p.text.byte(p.pos) == 45u8 && p.text.byte(p.pos + 1u64) == 45u8 && p.text.byte(p.pos + 2u64) == 62u8 {
+            p.pos += 3u64
+            return
+        }
+        p.pos += 1u64
+    }
+    p.pos = n
+}
+
+priv fn xml_skip_cdata(mut p: XmlParser) {
+    let n = p.text.len()
+    if xml_starts_at(p, "<![CDATA[") {
+        p.pos += 9u64
+    }
+    while p.pos + 2u64 < n {
+        if p.text.byte(p.pos) == 93u8 && p.text.byte(p.pos + 1u64) == 93u8 && p.text.byte(p.pos + 2u64) == 62u8 {
+            p.pos += 3u64
+            return
+        }
+        p.pos += 1u64
+    }
+    p.pos = n
+}
+
+priv fn xml_skip_pi(mut p: XmlParser) {
+    let n = p.text.len()
+    if p.pos + 1u64 < n && p.text.byte(p.pos) == 60u8 && p.text.byte(p.pos + 1u64) == 63u8 {
+        p.pos += 2u64
+    }
+    while p.pos + 1u64 < n {
+        if p.text.byte(p.pos) == 63u8 && p.text.byte(p.pos + 1u64) == 62u8 {
+            p.pos += 2u64
+            return
+        }
+        p.pos += 1u64
+    }
+    p.pos = n
+}
+
+priv fn xml_skip_to_gt(mut p: XmlParser) {
+    let n = p.text.len()
+    if p.pos < n && p.text.byte(p.pos) == 60u8 {
+        p.pos += 1u64
+    }
+    while p.pos < n {
+        if p.text.byte(p.pos) == 62u8 {
+            p.pos += 1u64
+            return
+        }
+        p.pos += 1u64
+    }
+}
+
+priv fn xml_skip_misc(mut p: XmlParser) {
+    let n = p.text.len()
+    if n >= 3u64 && p.text.byte(0u64) == 0xEFu8 && p.text.byte(1u64) == 0xBBu8 && p.text.byte(2u64) == 0xBFu8 {
+        p.pos = 3u64
+    }
+    loop {
+        xml_skip_ws(mut p)
+        if p.pos + 1u64 >= n {
+            break
+        }
+        if p.text.byte(p.pos) != 60u8 {
+            p.pos += 1u64
+            continue
+        }
+        let b1 = p.text.byte(p.pos + 1u64)
+        if b1 == 33u8 {
+            if xml_starts_at(p, "<!--") {
+                xml_skip_comment(mut p)
+            } else if xml_starts_at(p, "<![CDATA[") {
+                xml_skip_cdata(mut p)
+            } else {
+                xml_skip_to_gt(mut p)
+            }
+        } else if b1 == 63u8 {
+            xml_skip_pi(mut p)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn xml_parse_element(mut p: XmlParser, mut nodes: Vec<Node>) -> Result<u64, str> {
+    let n = p.text.len()
+    let stack: Vec<u64> = Vec.new<u64>()
+    let root: u64 = 0u64
+    let on_root: bool = true
+    let want_tag: bool = true
+    while want_tag || stack.len() > 0u64 {
+        if want_tag {
+            if p.pos >= n || p.text.byte(p.pos) != 60u8 {
+                return .Err("expected '<'")
+            }
+            p.pos += 1u64
+            if p.pos >= n {
+                return .Err("unterminated SVG tag")
+            }
+            let b1 = p.text.byte(p.pos)
+            if b1 == 47u8 || b1 == 33u8 || b1 == 63u8 {
+                return .Err("unexpected SVG markup")
+            }
+            let name_start = p.pos
+            while p.pos < n {
+                let b = p.text.byte(p.pos)
+                if is_ws_byte(b) || b == 62u8 || b == 47u8 {
+                    break
+                }
+                p.pos += 1u64
+            }
+            let raw_name = p.text[name_start..p.pos]
+            let tag = ba_commands.jv.lower(raw_name)
+            let attrs = Vec.new<(str, str)>()
+            let self_close: bool = false
+            loop {
+                xml_skip_ws(mut p)
+                if p.pos >= n {
+                    return .Err("unterminated SVG tag")
+                }
+                let b = p.text.byte(p.pos)
+                if b == 62u8 {
+                    p.pos += 1u64
+                    break
+                }
+                if b == 47u8 {
+                    if p.pos + 1u64 < n && p.text.byte(p.pos + 1u64) == 62u8 {
+                        p.pos += 2u64
+                        self_close = true
+                        break
+                    }
+                    p.pos += 1u64
+                    continue
+                }
+                let an_start = p.pos
+                while p.pos < n {
+                    let ab = p.text.byte(p.pos)
+                    if is_ws_byte(ab) || ab == 61u8 || ab == 62u8 || ab == 47u8 {
+                        break
+                    }
+                    p.pos += 1u64
+                }
+                if p.pos == an_start {
+                    p.pos += 1u64
+                    continue
+                }
+                let an_raw = p.text[an_start..p.pos]
+                let an = ba_commands.jv.lower(an_raw)
+                xml_skip_ws(mut p)
+                let av: str = ""
+                if p.pos < n && p.text.byte(p.pos) == 61u8 {
+                    p.pos += 1u64
+                    xml_skip_ws(mut p)
+                    if p.pos >= n {
+                        return .Err("unterminated SVG attribute")
+                    }
+                    let qb = p.text.byte(p.pos)
+                    if qb == 34u8 || qb == 39u8 {
+                        p.pos += 1u64
+                        let v_start = p.pos
+                        while p.pos < n && p.text.byte(p.pos) != qb {
+                            p.pos += 1u64
+                        }
+                        if p.pos >= n {
+                            return .Err("unterminated quoted SVG attribute")
+                        }
+                        let v_raw = p.text[v_start..p.pos]
+                        av = xml_decode_entities(v_raw)
+                        p.pos += 1u64
+                    } else {
+                        let v_start = p.pos
+                        while p.pos < n {
+                            let vb = p.text.byte(p.pos)
+                            if is_ws_byte(vb) || vb == 62u8 || vb == 47u8 {
+                                break
+                            }
+                            p.pos += 1u64
+                        }
+                        let v_raw = p.text[v_start..p.pos]
+                        av = xml_decode_entities(v_raw)
+                    }
+                }
+                attrs.push((an, av))
+            }
+            let idx = nodes.len()
+            nodes.push(Node { name: tag, attrs: attrs, children: Vec.new<u64>() })
+            if on_root {
+                root = idx
+                on_root = false
+            } else {
+                let parent = stack[stack.len() - 1u64]
+                nodes[parent].children.push(idx)
+            }
+            if !self_close {
+                stack.push(idx)
+            }
+            want_tag = false
+            continue
+        }
+        if stack.len() == 0u64 {
+            break
+        }
+        while p.pos < n && p.text.byte(p.pos) != 60u8 {
+            p.pos += 1u64
+        }
+        if p.pos >= n {
+            stack.truncate(stack.len() - 1u64)
+            continue
+        }
+        if p.pos + 1u64 >= n {
+            stack.truncate(stack.len() - 1u64)
+            continue
+        }
+        let cb = p.text.byte(p.pos + 1u64)
+        if cb == 47u8 {
+            p.pos += 2u64
+            while p.pos < n && p.text.byte(p.pos) != 62u8 {
+                p.pos += 1u64
+            }
+            if p.pos < n {
+                p.pos += 1u64
+            }
+            stack.truncate(stack.len() - 1u64)
+            continue
+        }
+        if cb == 33u8 {
+            if xml_starts_at(p, "<!--") {
+                xml_skip_comment(mut p)
+            } else if xml_starts_at(p, "<![CDATA[") {
+                xml_skip_cdata(mut p)
+            } else {
+                xml_skip_to_gt(mut p)
+            }
+            continue
+        }
+        if cb == 63u8 {
+            xml_skip_pi(mut p)
+            continue
+        }
+        want_tag = true
+    }
+    .Ok(root)
+}
+
+priv fn xml_parse_document(text: str) -> Result<Dom, str> {
+    let p = XmlParser { text: text.clone(), pos: 0u64 }
+    xml_skip_misc(mut p)
+    if p.pos >= p.text.len() {
+        return .Err("empty SVG document")
+    }
+    if p.text.byte(p.pos) != 60u8 {
+        return .Err("SVG document must start with '<'")
+    }
+    let nodes = Vec.new<Node>()
+    let root = xml_parse_element(mut p, mut nodes)?
+    .Ok(Dom { nodes: nodes, root: root })
+}
+
+priv fn node_attr(dom: Dom, idx: u64, key: str) -> Option<str> {
+    let alen = dom.nodes[idx].attrs.len()
+    let i: u64 = 0u64
+    while i < alen {
+        let name = dom.nodes[idx].attrs[i].0
+        if ba_commands.jv.eq_ci(name, key) {
+            return .Some(dom.nodes[idx].attrs[i].1.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn style_lookup(style: str, key: str) -> Option<str> {
+    let n = style.len()
+    let start: u64 = 0u64
+    while start < n {
+        let semi = find_byte_from(style, start, 59u8)
+        let end = match semi {
+            .Some(p) => p
+            .None => n
+        }
+        let decl = style[start..end]
+        let kv = ba_commands.jv.split_once(decl, ":")
+        match kv {
+            .Some(pair) => {
+                let k = trim_ws(pair.0)
+                let v = trim_ws(pair.1)
+                if ba_commands.jv.eq_ci(k, key) {
+                    return .Some(v.clone())
+                }
+            }
+            .None => {}
+        }
+        match semi {
+            .Some(_) => {
+                start = end + 1u64
+            }
+            .None => {
+                break
+            }
+        }
+    }
+    .None
+}
+
+priv fn style_prop(dom: Dom, idx: u64, key: str) -> Option<str> {
+    let st = node_attr(dom, idx, "style")
+    match st {
+        .Some(style) => {
+            let found = style_lookup(style, key)
+            match found {
+                .Some(v) => return .Some(v)
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    node_attr(dom, idx, key)
+}
+
+priv fn local_tag(name: str) -> str {
+    let r = ba_commands.jv.rsplit_once(name, ":")
+    match r {
+        .Some(pair) => pair.1
+        .None => name
+    }
+}
+
+priv fn transform_step(func: str, args: Vec<f64>) -> ba_commands.math.Mat3 {
+    let alen = args.len()
+    match func {
+        "matrix" => {
+            if alen >= 6u64 {
+                return ba_commands.math.Mat3.from_cols_arr([
+                    args[0], args[1], 0.0f64,
+                    args[2], args[3], 0.0f64,
+                    args[4], args[5], 1.0f64
+                ])
+            }
+            ba_commands.math.Mat3.identity()
+        }
+        "translate" => {
+            if alen >= 1u64 {
+                let tx = args[0]
+                let ty = if alen >= 2u64 { args[1] } else { 0.0f64 }
+                return ba_commands.math.Mat3.from_cols_arr([
+                    1.0f64, 0.0f64, 0.0f64,
+                    0.0f64, 1.0f64, 0.0f64,
+                    tx, ty, 1.0f64
+                ])
+            }
+            ba_commands.math.Mat3.identity()
+        }
+        "scale" => {
+            if alen >= 1u64 {
+                let sx = args[0]
+                let sy = if alen >= 2u64 { args[1] } else { sx }
+                return ba_commands.math.Mat3.from_cols_arr([
+                    sx, 0.0f64, 0.0f64,
+                    0.0f64, sy, 0.0f64,
+                    0.0f64, 0.0f64, 1.0f64
+                ])
+            }
+            ba_commands.math.Mat3.identity()
+        }
+        "rotate" => {
+            if alen >= 1u64 {
+                let rad = ba_commands.math.deg_to_rad(args[0])
+                let sc = std.f64.sin_cos(rad)
+                let s = sc.0
+                let c = sc.1
+                let rot = ba_commands.math.Mat3.from_cols_arr([
+                    c, s, 0.0f64,
+                    0.0f64 - s, c, 0.0f64,
+                    0.0f64, 0.0f64, 1.0f64
+                ])
+                if alen >= 3u64 {
+                    let cx = args[1]
+                    let cy = args[2]
+                    let t1 = ba_commands.math.Mat3.from_cols_arr([
+                        1.0f64, 0.0f64, 0.0f64,
+                        0.0f64, 1.0f64, 0.0f64,
+                        cx, cy, 1.0f64
+                    ])
+                    let t2 = ba_commands.math.Mat3.from_cols_arr([
+                        1.0f64, 0.0f64, 0.0f64,
+                        0.0f64, 1.0f64, 0.0f64,
+                        0.0f64 - cx, 0.0f64 - cy, 1.0f64
+                    ])
+                    let tmp = ba_commands.math.Mat3.mul(rot, t2)
+                    return ba_commands.math.Mat3.mul(t1, tmp)
+                }
+                return rot
+            }
+            ba_commands.math.Mat3.identity()
+        }
+        "skewx" => {
+            if alen >= 1u64 {
+                let t = std.f64.tan(ba_commands.math.deg_to_rad(args[0]))
+                return ba_commands.math.Mat3.from_cols_arr([
+                    1.0f64, 0.0f64, 0.0f64,
+                    t, 1.0f64, 0.0f64,
+                    0.0f64, 0.0f64, 1.0f64
+                ])
+            }
+            ba_commands.math.Mat3.identity()
+        }
+        "skewy" => {
+            if alen >= 1u64 {
+                let t = std.f64.tan(ba_commands.math.deg_to_rad(args[0]))
+                return ba_commands.math.Mat3.from_cols_arr([
+                    1.0f64, t, 0.0f64,
+                    0.0f64, 1.0f64, 0.0f64,
+                    0.0f64, 0.0f64, 1.0f64
+                ])
+            }
+            ba_commands.math.Mat3.identity()
+        }
+        _ => ba_commands.math.Mat3.identity()
+    }
+}
+
+priv fn parse_transform(attr: str) -> ba_commands.math.Mat3 {
+    let mat = ba_commands.math.Mat3.identity()
+    let rest: str = trim_ws(attr).clone()
+    while rest.len() > 0u64 {
+        let lp_opt = find_byte_from(rest, 0u64, 40u8)
+        let lp = match lp_opt {
+            .Some(p) => p
+            .None => break
+        }
+        let func_raw = rest[0u64..lp]
+        let func = ba_commands.jv.lower(trim_ws(func_raw))
+        let after = rest[lp + 1u64..rest.len()]
+        let rp_opt = find_byte_from(after, 0u64, 41u8)
+        let rp = match rp_opt {
+            .Some(p) => p
+            .None => break
+        }
+        let args_raw = after[0u64..rp]
+        let args = parse_array_of_floats(args_raw)
+        let tail = after[rp + 1u64..after.len()]
+        rest = trim_start_seps(tail).clone()
+        let step = transform_step(func, args)
+        mat = ba_commands.math.Mat3.mul(mat, step)
+    }
+    mat
+}
+
+priv fn xform_pt(m: ba_commands.math.Mat3, x: f64, y: f64) -> (f64, f64) {
+    let v = ba_commands.math.Mat3.mul_vec(m, ba_commands.math.Vec3.new(x, y, 1.0f64))
+    let a = ba_commands.math.Vec3.to_arr(v)
+    (a[0], a[1])
+}
+
+priv fn to_blender_pt(m: ba_commands.math.Mat3, x: f64, y: f64, scale: f64) -> (f64, f64) {
+    let p = xform_pt(m, x, y)
+    (p.0 * scale, 0.0f64 - p.1 * scale)
+}
+
+priv fn eval_cubic(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64), p3: (f64, f64), t: f64) -> (f64, f64) {
+    let u = 1.0f64 - t
+    let u2 = u * u
+    let u3 = u2 * u
+    let t2 = t * t
+    let t3 = t2 * t
+    let w0 = u3
+    let w1 = 3.0f64 * u2 * t
+    let w2 = 3.0f64 * u * t2
+    let w3 = t3
+    let x = p0.0 * w0 + p1.0 * w1 + p2.0 * w2 + p3.0 * w3
+    let y = p0.1 * w0 + p1.1 * w1 + p2.1 * w2 + p3.1 * w3
+    (x, y)
+}
+
+priv fn sample_spline(spline: Spline, xform: ba_commands.math.Mat3, scale: f64) -> Vec<[f32; 3]> {
+    let out = Vec.new<[f32; 3]>()
+    let n = spline.points.len()
+    if n == 0u64 {
+        return out
+    }
+    let seg_count = if spline.closed { n } else { n - 1u64 }
+    if seg_count == 0u64 {
+        let p = to_blender_pt(xform, spline.points[0].x, spline.points[0].y, scale)
+        out.push([p.0.to_f32(), p.1.to_f32(), 0.0f32])
+        return out
+    }
+    let i: u64 = 0u64
+    while i < seg_count {
+        let bi = (i + 1u64) % n
+        let ax = spline.points[i].x
+        let ay = spline.points[i].y
+        let bx = spline.points[bi].x
+        let by = spline.points[bi].y
+        let ar = match spline.points[i].handle_right {
+            .Some(h) => h
+            .None => (ax, ay)
+        }
+        let bl = match spline.points[bi].handle_left {
+            .Some(h) => h
+            .None => (bx, by)
+        }
+        let p0 = to_blender_pt(xform, ax, ay, scale)
+        let p1 = to_blender_pt(xform, ar.0, ar.1, scale)
+        let p2 = to_blender_pt(xform, bl.0, bl.1, scale)
+        let p3 = to_blender_pt(xform, bx, by, scale)
+        let d01x = p0.0 - p1.0
+        let d01y = p0.1 - p1.1
+        let d23x = p2.0 - p3.0
+        let d23y = p2.1 - p3.1
+        let straight = d01x * d01x + d01y * d01y < 1e-12f64 && d23x * d23x + d23y * d23y < 1e-12f64
+        let sub: u64 = if straight { 1u64 } else { 8u64 }
+        let s: u64 = 0u64
+        while s < sub {
+            let t = s.to_f64() / sub.to_f64()
+            if straight {
+                let x = p0.0 + (p3.0 - p0.0) * t
+                let y = p0.1 + (p3.1 - p0.1) * t
+                out.push([x.to_f32(), y.to_f32(), 0.0f32])
+            } else {
+                let q = eval_cubic(p0, p1, p2, p3, t)
+                out.push([q.0.to_f32(), q.1.to_f32(), 0.0f32])
+            }
+            s += 1u64
+        }
+        i += 1u64
+    }
+    let lp = if spline.closed {
+        to_blender_pt(xform, spline.points[0].x, spline.points[0].y, scale)
+    } else {
+        to_blender_pt(xform, spline.points[n - 1u64].x, spline.points[n - 1u64].y, scale)
+    }
+    out.push([lp.0.to_f32(), lp.1.to_f32(), 0.0f32])
+    out
+}
+
+priv fn new_svg_point(x: f64, y: f64) -> SvgPoint {
+    SvgPoint {
+        x: x,
+        y: y,
+        handle_left: .None,
+        handle_left_type: "FREE",
+        handle_right: .None,
+        handle_right_type: "FREE"
+    }
+}
+
+priv fn is_cmd_letter(b: u8) -> bool {
+    match b {
+        77u8 | 109u8 | 90u8 | 122u8 | 76u8 | 108u8 | 72u8 | 104u8 | 86u8 | 118u8 | 67u8 | 99u8 | 83u8 | 115u8 | 81u8 | 113u8 | 84u8 | 116u8 | 65u8 | 97u8 => true
+        _ => false
+    }
+}
+
+priv fn cmd_byte_to_str(b: u8) -> Option<str> {
+    match b {
+        77u8 => .Some("M")
+        109u8 => .Some("m")
+        90u8 => .Some("Z")
+        122u8 => .Some("z")
+        76u8 => .Some("L")
+        108u8 => .Some("l")
+        72u8 => .Some("H")
+        104u8 => .Some("h")
+        86u8 => .Some("V")
+        118u8 => .Some("v")
+        67u8 => .Some("C")
+        99u8 => .Some("c")
+        83u8 => .Some("S")
+        115u8 => .Some("s")
+        81u8 => .Some("Q")
+        113u8 => .Some("q")
+        84u8 => .Some("T")
+        116u8 => .Some("t")
+        65u8 => .Some("A")
+        97u8 => .Some("a")
+        _ => .None
+    }
+}
+
+pub fn PathParser.new(d: str, use_fill: bool) -> Result<PathParser, str> {
+    let tokens = Vec.new<str>()
+    let n = d.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = d.byte(i)
+        if is_ws_byte(b) || b == 44u8 {
+            i += 1u64
+            continue
+        }
+        if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) {
+            let cmd_opt = cmd_byte_to_str(b)
+            match cmd_opt {
+                .Some(cs) => {
+                    tokens.push(cs)
+                    if tokens.len() > MAX_PATH_TOKENS {
+                        return .Err("SVG path has too many tokens")
+                    }
+                }
+                .None => {
+                    return .Err("invalid SVG path command")
+                }
+            }
+            i += 1u64
+            continue
+        }
+        let num_opt = parse_number_at(d, i)
+        match num_opt {
+            .Some(p) => {
+                let tok = d[i..p.1].clone()
+                tokens.push(tok)
+                if tokens.len() > MAX_PATH_TOKENS {
+                    return .Err("SVG path has too many tokens")
+                }
+                i = p.1
+            }
+            .None => {
+                return .Err("invalid character in SVG path data")
+            }
+        }
+    }
+    .Ok(PathParser { tokens: tokens, index: 0u64, use_fill: use_fill })
+}
+
+priv fn token_is_cmd(tok: str) -> bool {
+    if tok.len() != 1u64 {
+        return false
+    }
+    is_cmd_letter(tok.byte(0u64))
+}
+
+priv fn tok_to_num(tok: str) -> Result<f64, str> {
+    let s = trim_ws(tok)
+    let r = parse_number_at(s, 0u64)
+    match r {
+        .Some(p) => {
+            if p.1 == s.len() {
+                return .Ok(p.0)
+            }
+            .Err("invalid SVG path number")
+        }
+        .None => .Err("invalid SVG path number")
+    }
+}
+
+priv fn read_num(toks: [str], idx: u64) -> Result<f64, str> {
+    if idx >= toks.len() {
+        return .Err("unexpected end of SVG path data")
+    }
+    let tok = toks[idx]
+    if token_is_cmd(tok) {
+        return .Err("expected SVG path number")
+    }
+    tok_to_num(tok)
+}
+
+priv fn numbers_ready(toks: [str], idx: u64, count: u64) -> bool {
+    let n = toks.len()
+    if idx >= n {
+        return false
+    }
+    if count > n - idx {
+        return false
+    }
+    let j: u64 = 0u64
+    while j < count {
+        if token_is_cmd(toks[idx + j]) {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+priv fn spline_push_point(mut sp: Spline, pt: SvgPoint, total: u64) -> Result<u64, str> {
+    if total >= MAX_PATH_POINTS {
+        return .Err("SVG path has too many points")
+    }
+    sp.points.push(pt.clone())
+    .Ok(total + 1u64)
+}
+
+priv fn ensure_curve_start(mut sp: Spline, cur_has: bool, mut total: u64, cx: f64, cy: f64) -> Result<(bool, u64), str> {
+    if cur_has {
+        return .Ok((true, total))
+    }
+    total = spline_push_point(mut sp, new_svg_point(cx, cy), total)?
+    .Ok((true, total))
+}
+
+priv fn finish_spline(mut sp: Spline, use_fill: bool) {
+    if use_fill && !sp.closed && sp.points.len() >= 2u64 {
+        sp.closed = true
+    }
+}
+
+priv fn vec_angle(ux: f64, uy: f64, vx: f64, vy: f64) -> f64 {
+    let det = ux * vy - uy * vx
+    let dot = ux * vx + uy * vy
+    std.f64.atan2(det, dot)
+}
+
+priv fn append_arc_line(mut sp: Spline, total: u64, ex: f64, ey: f64) -> Result<u64, str> {
+    spline_push_point(mut sp, new_svg_point(ex, ey), total)
+}
+
+priv fn append_arc(mut sp: Spline, total: u64, px: f64, py: f64, rx_in: f64, ry_in: f64, rot_deg: f64, large_arc: bool, sweep: bool, ex: f64, ey: f64) -> Result<u64, str> {
+    let rx = std.f64.abs(rx_in)
+    let ry = std.f64.abs(ry_in)
+    if rx == 0.0f64 || ry == 0.0f64 {
+        return append_arc_line(mut sp, total, ex, ey)
+    }
+    let phi = ba_commands.math.deg_to_rad(rot_deg)
+    let cos_phi = std.f64.cos(phi)
+    let sin_phi = std.f64.sin(phi)
+    let dx = (px - ex) * 0.5f64
+    let dy = (py - ey) * 0.5f64
+    let x1p = cos_phi * dx + sin_phi * dy
+    let y1p = 0.0f64 - sin_phi * dx + cos_phi * dy
+    let rx2a = rx * rx
+    let ry2a = ry * ry
+    let x1p2 = x1p * x1p
+    let y1p2 = y1p * y1p
+    let lambda = x1p2 / rx2a + y1p2 / ry2a
+    if lambda > 1.0f64 {
+        let s = std.f64.sqrt(lambda)
+        rx = rx * s
+        ry = ry * s
+    }
+    let rx2 = rx * rx
+    let ry2 = ry * ry
+    let sign = if large_arc == sweep { 0.0f64 - 1.0f64 } else { 1.0f64 }
+    let num_a = rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2
+    let num = if num_a < 0.0f64 { 0.0f64 } else { num_a }
+    let den = rx2 * y1p2 + ry2 * x1p2
+    if den <= 0.0f64 {
+        return append_arc_line(mut sp, total, ex, ey)
+    }
+    let coef = sign * std.f64.sqrt(num / den)
+    let cxp = coef * (rx * y1p / ry)
+    let cyp = coef * (0.0f64 - ry * x1p / rx)
+    let cxm = (px + ex) * 0.5f64
+    let cym = (py + ey) * 0.5f64
+    let center_x = cos_phi * cxp - sin_phi * cyp + cxm
+    let center_y = sin_phi * cxp + cos_phi * cyp + cym
+    let ux = (x1p - cxp) / rx
+    let uy = (y1p - cyp) / ry
+    let vx = (0.0f64 - x1p - cxp) / rx
+    let vy = (0.0f64 - y1p - cyp) / ry
+    let theta1 = std.f64.atan2(uy, ux)
+    let delta = vec_angle(ux, uy, vx, vy)
+    if !sweep && delta > 0.0f64 {
+        delta = delta - std.f64.TAU
+    } else if sweep && delta < 0.0f64 {
+        delta = delta + std.f64.TAU
+    }
+    let seg_f = std.f64.ceil(std.f64.abs(delta) / (std.f64.PI / 2.0f64))
+    let n_seg = seg_f.to_u64()
+    if n_seg == 0u64 {
+        n_seg = 1u64
+    }
+    let delta_seg = delta / n_seg.to_f64()
+    let k = (4.0f64 / 3.0f64) * std.f64.tan(delta_seg / 4.0f64)
+    let total_now = total
+    let j: u64 = 0u64
+    while j < n_seg {
+        let a1 = theta1 + delta_seg * j.to_f64()
+        let a2 = a1 + delta_seg
+        let c1a = std.f64.cos(a1)
+        let s1a = std.f64.sin(a1)
+        let c2a = std.f64.cos(a2)
+        let s2a = std.f64.sin(a2)
+        let e1x = center_x + rx * cos_phi * c1a - ry * sin_phi * s1a
+        let e1y = center_y + rx * sin_phi * c1a + ry * cos_phi * s1a
+        let e2x = center_x + rx * cos_phi * c2a - ry * sin_phi * s2a
+        let e2y = center_y + rx * sin_phi * c2a + ry * cos_phi * s2a
+        let dx1 = cos_phi * (0.0f64 - rx * s1a) - sin_phi * (ry * c1a)
+        let dy1 = sin_phi * (0.0f64 - rx * s1a) + cos_phi * (ry * c1a)
+        let dx2 = cos_phi * (0.0f64 - rx * s2a) - sin_phi * (ry * c2a)
+        let dy2 = sin_phi * (0.0f64 - rx * s2a) + cos_phi * (ry * c2a)
+        let c1x = e1x + k * dx1
+        let c1y = e1y + k * dy1
+        let c2x = e2x - k * dx2
+        let c2y = e2y - k * dy2
+        let last_idx = sp.points.len() - 1u64
+        sp.points[last_idx].handle_right = .Some((c1x, c1y))
+        let np = new_svg_point(e2x, e2y)
+        np.handle_left = .Some((c2x, c2y))
+        total_now = spline_push_point(mut sp, np, total_now)?
+        j += 1u64
+    }
+    if sp.points.len() > 0u64 {
+        let last = sp.points.len() - 1u64
+        sp.points[last].x = ex
+        sp.points[last].y = ey
+    }
+    .Ok(total_now)
+}
+
+pub fn PathParser.parse(mut p: PathParser) -> Result<Vec<Spline>, str> {
+    let use_fill = p.use_fill
+    let toks = p.tokens.view_of()
+    let nt = toks.len()
+    let splines = Vec.new<Spline>()
+    let cur = Spline { points: Vec.new<SvgPoint>(), closed: false }
+    let cur_has: bool = false
+    let cx: f64 = 0.0f64
+    let cy: f64 = 0.0f64
+    let sx: f64 = 0.0f64
+    let sy: f64 = 0.0f64
+    let total_points: u64 = 0u64
+    let last_cmd: u8 = 0u8
+    let last_ctrl_x: f64 = 0.0f64
+    let last_ctrl_y: f64 = 0.0f64
+    let have_ctrl: bool = false
+    let i: u64 = 0u64
+    while i < nt {
+        let cmd_tok = toks[i]
+        if !token_is_cmd(cmd_tok) {
+            return .Err("SVG path data must start with a command")
+        }
+        let cmd = cmd_tok.byte(0u64)
+        i += 1u64
+        match cmd {
+            90u8 | 122u8 => {
+                if cur_has {
+                    let fresh = Spline { points: Vec.new<SvgPoint>(), closed: false }
+                    let sp = std.mem.replace(mut cur, move fresh)
+                    if sp.points.len() > 2u64 {
+                        let last_idx = sp.points.len() - 1u64
+                        let ddx = sp.points[last_idx].x - sp.points[0].x
+                        let ddy = sp.points[last_idx].y - sp.points[0].y
+                        if ddx * ddx + ddy * ddy < 1e-18f64 {
+                            let hl = sp.points[last_idx].handle_left
+                            match hl {
+                                .Some(h) => {
+                                    sp.points[0].handle_left = .Some(h)
+                                }
+                                .None => {}
+                            }
+                            let last_p = sp.points.len() - 1u64
+                            sp.points.truncate(last_p)
+                        }
+                    }
+                    sp.closed = true
+                    splines.push(sp)
+                    cur_has = false
+                }
+                cx = sx
+                cy = sy
+                have_ctrl = false
+                last_cmd = cmd
+            }
+            77u8 | 109u8 => {
+                if cur_has {
+                    let fresh = Spline { points: Vec.new<SvgPoint>(), closed: false }
+                    let sp = std.mem.replace(mut cur, move fresh)
+                    finish_spline(mut sp, use_fill)
+                    splines.push(sp)
+                    cur_has = false
+                }
+                if !numbers_ready(toks, i, 2u64) {
+                    return .Err("SVG path M is missing coordinates")
+                }
+                let rx = read_num(toks, i)?
+                let ry = read_num(toks, i + 1u64)?
+                i += 2u64
+                let nx = if cmd == 109u8 { cx + rx } else { rx }
+                let ny = if cmd == 109u8 { cy + ry } else { ry }
+                cx = nx
+                cy = ny
+                sx = nx
+                sy = ny
+                total_points = spline_push_point(mut cur, new_svg_point(nx, ny), total_points)?
+                cur_has = true
+                have_ctrl = false
+                last_cmd = cmd
+                while numbers_ready(toks, i, 2u64) {
+                    let lx0 = read_num(toks, i)?
+                    let ly0 = read_num(toks, i + 1u64)?
+                    i += 2u64
+                    let lx = if cmd == 109u8 { cx + lx0 } else { lx0 }
+                    let ly = if cmd == 109u8 { cy + ly0 } else { ly0 }
+                    total_points = spline_push_point(mut cur, new_svg_point(lx, ly), total_points)?
+                    cx = lx
+                    cy = ly
+                    have_ctrl = false
+                    last_cmd = if cmd == 109u8 { 108u8 } else { 76u8 }
+                }
+            }
+            76u8 | 108u8 => {
+                if !numbers_ready(toks, i, 2u64) {
+                    return .Err("SVG path L is missing coordinates")
+                }
+                while numbers_ready(toks, i, 2u64) {
+                    let x0 = read_num(toks, i)?
+                    let y0 = read_num(toks, i + 1u64)?
+                    i += 2u64
+                    let x = if cmd == 108u8 { cx + x0 } else { x0 }
+                    let y = if cmd == 108u8 { cy + y0 } else { y0 }
+                    let st = ensure_curve_start(mut cur, cur_has, mut total_points, cx, cy)?
+                    cur_has = st.0
+                    total_points = st.1
+                    total_points = spline_push_point(mut cur, new_svg_point(x, y), total_points)?
+                    cx = x
+                    cy = y
+                    have_ctrl = false
+                    last_cmd = cmd
+                }
+            }
+            72u8 | 104u8 => {
+                if !numbers_ready(toks, i, 1u64) {
+                    return .Err("SVG path H is missing a coordinate")
+                }
+                while numbers_ready(toks, i, 1u64) {
+                    let v = read_num(toks, i)?
+                    i += 1u64
+                    let x = if cmd == 104u8 { cx + v } else { v }
+                    let st = ensure_curve_start(mut cur, cur_has, mut total_points, cx, cy)?
+                    cur_has = st.0
+                    total_points = st.1
+                    total_points = spline_push_point(mut cur, new_svg_point(x, cy), total_points)?
+                    cx = x
+                    have_ctrl = false
+                    last_cmd = cmd
+                }
+            }
+            86u8 | 118u8 => {
+                if !numbers_ready(toks, i, 1u64) {
+                    return .Err("SVG path V is missing a coordinate")
+                }
+                while numbers_ready(toks, i, 1u64) {
+                    let v = read_num(toks, i)?
+                    i += 1u64
+                    let y = if cmd == 118u8 { cy + v } else { v }
+                    let st = ensure_curve_start(mut cur, cur_has, mut total_points, cx, cy)?
+                    cur_has = st.0
+                    total_points = st.1
+                    total_points = spline_push_point(mut cur, new_svg_point(cx, y), total_points)?
+                    cy = y
+                    have_ctrl = false
+                    last_cmd = cmd
+                }
+            }
+            67u8 | 99u8 => {
+                if !numbers_ready(toks, i, 6u64) {
+                    return .Err("SVG path C is missing coordinates")
+                }
+                while numbers_ready(toks, i, 6u64) {
+                    let x1 = read_num(toks, i)?
+                    let y1 = read_num(toks, i + 1u64)?
+                    let x2 = read_num(toks, i + 2u64)?
+                    let y2 = read_num(toks, i + 3u64)?
+                    let x3 = read_num(toks, i + 4u64)?
+                    let y3 = read_num(toks, i + 5u64)?
+                    i += 6u64
+                    let p1x = if cmd == 99u8 { cx + x1 } else { x1 }
+                    let p1y = if cmd == 99u8 { cy + y1 } else { y1 }
+                    let p2x = if cmd == 99u8 { cx + x2 } else { x2 }
+                    let p2y = if cmd == 99u8 { cy + y2 } else { y2 }
+                    let p3x = if cmd == 99u8 { cx + x3 } else { x3 }
+                    let p3y = if cmd == 99u8 { cy + y3 } else { y3 }
+                    let st = ensure_curve_start(mut cur, cur_has, mut total_points, cx, cy)?
+                    cur_has = st.0
+                    total_points = st.1
+                    let last_idx = cur.points.len() - 1u64
+                    cur.points[last_idx].handle_right = .Some((p1x, p1y))
+                    let np = new_svg_point(p3x, p3y)
+                    np.handle_left = .Some((p2x, p2y))
+                    total_points = spline_push_point(mut cur, np, total_points)?
+                    last_ctrl_x = p2x
+                    last_ctrl_y = p2y
+                    have_ctrl = true
+                    cx = p3x
+                    cy = p3y
+                    last_cmd = cmd
+                }
+            }
+            83u8 | 115u8 => {
+                if !numbers_ready(toks, i, 4u64) {
+                    return .Err("SVG path S is missing coordinates")
+                }
+                while numbers_ready(toks, i, 4u64) {
+                    let x2 = read_num(toks, i)?
+                    let y2 = read_num(toks, i + 1u64)?
+                    let x3 = read_num(toks, i + 2u64)?
+                    let y3 = read_num(toks, i + 3u64)?
+                    i += 4u64
+                    let p1x = cx
+                    let p1y = cy
+                    if have_ctrl && (last_cmd == 67u8 || last_cmd == 99u8 || last_cmd == 83u8 || last_cmd == 115u8) {
+                        p1x = 2.0f64 * cx - last_ctrl_x
+                        p1y = 2.0f64 * cy - last_ctrl_y
+                    }
+                    let p2x = if cmd == 115u8 { cx + x2 } else { x2 }
+                    let p2y = if cmd == 115u8 { cy + y2 } else { y2 }
+                    let p3x = if cmd == 115u8 { cx + x3 } else { x3 }
+                    let p3y = if cmd == 115u8 { cy + y3 } else { y3 }
+                    let st = ensure_curve_start(mut cur, cur_has, mut total_points, cx, cy)?
+                    cur_has = st.0
+                    total_points = st.1
+                    let last_idx = cur.points.len() - 1u64
+                    cur.points[last_idx].handle_right = .Some((p1x, p1y))
+                    let np = new_svg_point(p3x, p3y)
+                    np.handle_left = .Some((p2x, p2y))
+                    total_points = spline_push_point(mut cur, np, total_points)?
+                    last_ctrl_x = p2x
+                    last_ctrl_y = p2y
+                    have_ctrl = true
+                    cx = p3x
+                    cy = p3y
+                    last_cmd = cmd
+                }
+            }
+            81u8 | 113u8 => {
+                if !numbers_ready(toks, i, 4u64) {
+                    return .Err("SVG path Q is missing coordinates")
+                }
+                while numbers_ready(toks, i, 4u64) {
+                    let qx0 = read_num(toks, i)?
+                    let qy0 = read_num(toks, i + 1u64)?
+                    let ex0 = read_num(toks, i + 2u64)?
+                    let ey0 = read_num(toks, i + 3u64)?
+                    i += 4u64
+                    let qx = if cmd == 113u8 { cx + qx0 } else { qx0 }
+                    let qy = if cmd == 113u8 { cy + qy0 } else { qy0 }
+                    let ex = if cmd == 113u8 { cx + ex0 } else { ex0 }
+                    let ey = if cmd == 113u8 { cy + ey0 } else { ey0 }
+                    let st = ensure_curve_start(mut cur, cur_has, mut total_points, cx, cy)?
+                    cur_has = st.0
+                    total_points = st.1
+                    let c1x = cx + (2.0f64 / 3.0f64) * (qx - cx)
+                    let c1y = cy + (2.0f64 / 3.0f64) * (qy - cy)
+                    let c2x = ex + (2.0f64 / 3.0f64) * (qx - ex)
+                    let c2y = ey + (2.0f64 / 3.0f64) * (qy - ey)
+                    let last_idx = cur.points.len() - 1u64
+                    cur.points[last_idx].handle_right = .Some((c1x, c1y))
+                    let np = new_svg_point(ex, ey)
+                    np.handle_left = .Some((c2x, c2y))
+                    total_points = spline_push_point(mut cur, np, total_points)?
+                    last_ctrl_x = qx
+                    last_ctrl_y = qy
+                    have_ctrl = true
+                    cx = ex
+                    cy = ey
+                    last_cmd = cmd
+                }
+            }
+            84u8 | 116u8 => {
+                if !numbers_ready(toks, i, 2u64) {
+                    return .Err("SVG path T is missing coordinates")
+                }
+                while numbers_ready(toks, i, 2u64) {
+                    let x0 = read_num(toks, i)?
+                    let y0 = read_num(toks, i + 1u64)?
+                    i += 2u64
+                    let ex = if cmd == 116u8 { cx + x0 } else { x0 }
+                    let ey = if cmd == 116u8 { cy + y0 } else { y0 }
+                    let qx = cx
+                    let qy = cy
+                    if have_ctrl && (last_cmd == 81u8 || last_cmd == 113u8 || last_cmd == 84u8 || last_cmd == 116u8) {
+                        qx = 2.0f64 * cx - last_ctrl_x
+                        qy = 2.0f64 * cy - last_ctrl_y
+                    }
+                    let st = ensure_curve_start(mut cur, cur_has, mut total_points, cx, cy)?
+                    cur_has = st.0
+                    total_points = st.1
+                    let c1x = cx + (2.0f64 / 3.0f64) * (qx - cx)
+                    let c1y = cy + (2.0f64 / 3.0f64) * (qy - cy)
+                    let c2x = ex + (2.0f64 / 3.0f64) * (qx - ex)
+                    let c2y = ey + (2.0f64 / 3.0f64) * (qy - ey)
+                    let last_idx = cur.points.len() - 1u64
+                    cur.points[last_idx].handle_right = .Some((c1x, c1y))
+                    let np = new_svg_point(ex, ey)
+                    np.handle_left = .Some((c2x, c2y))
+                    total_points = spline_push_point(mut cur, np, total_points)?
+                    last_ctrl_x = qx
+                    last_ctrl_y = qy
+                    have_ctrl = true
+                    cx = ex
+                    cy = ey
+                    last_cmd = cmd
+                }
+            }
+            65u8 | 97u8 => {
+                if !numbers_ready(toks, i, 7u64) {
+                    return .Err("SVG path A is missing coordinates")
+                }
+                while numbers_ready(toks, i, 7u64) {
+                    let rx = read_num(toks, i)?
+                    let ry = read_num(toks, i + 1u64)?
+                    let rot = read_num(toks, i + 2u64)?
+                    let large = read_num(toks, i + 3u64)?
+                    let sweep = read_num(toks, i + 4u64)?
+                    let x0 = read_num(toks, i + 5u64)?
+                    let y0 = read_num(toks, i + 6u64)?
+                    i += 7u64
+                    let ex = if cmd == 97u8 { cx + x0 } else { x0 }
+                    let ey = if cmd == 97u8 { cy + y0 } else { y0 }
+                    let st = ensure_curve_start(mut cur, cur_has, mut total_points, cx, cy)?
+                    cur_has = st.0
+                    total_points = st.1
+                    total_points = append_arc(mut cur, total_points, cx, cy, rx, ry, rot, large != 0.0f64, sweep != 0.0f64, ex, ey)?
+                    cx = ex
+                    cy = ey
+                    have_ctrl = false
+                    last_cmd = cmd
+                }
+            }
+            _ => {
+                return .Err("unsupported SVG path command")
+            }
+        }
+    }
+    if cur_has {
+        let fresh = Spline { points: Vec.new<SvgPoint>(), closed: false }
+        let sp = std.mem.replace(mut cur, move fresh)
+        finish_spline(mut sp, use_fill)
+        splines.push(sp)
+    }
+    .Ok(splines)
+}
+
+priv fn push_arc_corners(mut v: Vec<Corner>, cx: f64, cy: f64, rx: f64, ry: f64, a0: f64, a1: f64, steps: u64, include_end: bool) {
+    let limit = if include_end { steps } else { steps - 1u64 }
+    let s: u64 = 1u64
+    while s <= limit {
+        let t = s.to_f64() / steps.to_f64()
+        let a = a0 + (a1 - a0) * t
+        let x = cx + rx * std.f64.cos(a)
+        let y = cy + ry * std.f64.sin(a)
+        v.push(Corner { x: x, y: y, handle_right: .None })
+        s += 1u64
+    }
+}
+
+pub fn rect_corners(x: f64, y: f64, w: f64, h: f64, rx_in: f64, ry_in: f64) -> (Vec<Corner>, bool) {
+    let rx_c = if rx_in < 0.0f64 { 0.0f64 } else if rx_in > w * 0.5f64 { w * 0.5f64 } else { rx_in }
+    let ry_c = if ry_in < 0.0f64 { 0.0f64 } else if ry_in > h * 0.5f64 { h * 0.5f64 } else { ry_in }
+    let pts = Vec.new<Corner>()
+    if rx_c <= 0.0f64 || ry_c <= 0.0f64 {
+        pts.push(Corner { x: x, y: y, handle_right: .None })
+        pts.push(Corner { x: x + w, y: y, handle_right: .None })
+        pts.push(Corner { x: x + w, y: y + h, handle_right: .None })
+        pts.push(Corner { x: x, y: y + h, handle_right: .None })
+        return (pts, false)
+    }
+    pts.push(Corner { x: x + rx_c, y: y, handle_right: .None })
+    if w - 2.0f64 * rx_c > 0.0f64 {
+        pts.push(Corner { x: x + w - rx_c, y: y, handle_right: .None })
+    }
+    push_arc_corners(mut pts, x + w - rx_c, y + ry_c, rx_c, ry_c, 0.0f64 - std.f64.HALF_PI, 0.0f64, 8u64, true)
+    if h - 2.0f64 * ry_c > 0.0f64 {
+        pts.push(Corner { x: x + w, y: y + h - ry_c, handle_right: .None })
+    }
+    push_arc_corners(mut pts, x + w - rx_c, y + h - ry_c, rx_c, ry_c, 0.0f64, std.f64.HALF_PI, 8u64, true)
+    if w - 2.0f64 * rx_c > 0.0f64 {
+        pts.push(Corner { x: x + rx_c, y: y + h, handle_right: .None })
+    }
+    push_arc_corners(mut pts, x + rx_c, y + h - ry_c, rx_c, ry_c, std.f64.HALF_PI, std.f64.PI, 8u64, true)
+    if h - 2.0f64 * ry_c > 0.0f64 {
+        pts.push(Corner { x: x, y: y + ry_c, handle_right: .None })
+    }
+    push_arc_corners(mut pts, x + rx_c, y + ry_c, rx_c, ry_c, std.f64.PI, std.f64.PI + std.f64.HALF_PI, 8u64, false)
+    (pts, true)
+}
+
+pub fn ellipse_points(cx: f64, cy: f64, rx: f64, ry: f64) -> [[(f64, f64); 3]; 4] {
+    let k = 0.5522847498307936f64
+    let kx = rx * k
+    let ky = ry * k
+    let p0 = (cx + rx, cy)
+    let p0_l = (cx + rx, cy - ky)
+    let p0_r = (cx + rx, cy + ky)
+    let p1 = (cx, cy + ry)
+    let p1_l = (cx + kx, cy + ry)
+    let p1_r = (cx - kx, cy + ry)
+    let p2 = (cx - rx, cy)
+    let p2_l = (cx - rx, cy + ky)
+    let p2_r = (cx - rx, cy - ky)
+    let p3 = (cx, cy - ry)
+    let p3_l = (cx - kx, cy - ry)
+    let p3_r = (cx + kx, cy - ry)
+    [
+        [p0, p0_l, p0_r],
+        [p1, p1_l, p1_r],
+        [p2, p2_l, p2_r],
+        [p3, p3_l, p3_r]
+    ]
+}
+
+priv fn walk_dom(dom: Dom, node_idx: u64, ctx: Context, id_map: std.BTreeMap<str, u64>, scale: f64, depth: u64) -> Result<Vec<ExtractedCurve>, str> {
+    let out = Vec.new<ExtractedCurve>()
+    if depth > 64u64 {
+        return .Ok(out)
+    }
+    let raw_name = dom.nodes[node_idx].name
+    let tag = local_tag(raw_name)
+    if tag == "defs" || tag == "style" || tag == "metadata" || tag == "title" || tag == "desc" || tag == "clippath" || tag == "mask" {
+        return .Ok(out)
+    }
+    let next_ctx = ctx.clone()
+    let tr_opt = node_attr(dom, node_idx, "transform")
+    match tr_opt {
+        .Some(tr) => {
+            next_ctx.transform = ba_commands.math.Mat3.mul(next_ctx.transform, parse_transform(tr))
+        }
+        .None => {}
+    }
+    let fill_attr = style_prop(dom, node_idx, "fill")
+    match fill_attr {
+        .Some(fill) => {
+            if ba_commands.jv.eq_ci(fill, "none") {
+                next_ctx.fill = .None
+            } else {
+                next_ctx.fill = .Some(fill)
+            }
+        }
+        .None => {}
+    }
+    let use_fill = next_ctx.fill.is_some()
+    let id_opt = node_attr(dom, node_idx, "id")
+    let base_name: str = ""
+    match id_opt {
+        .Some(id) => {
+            if id.len() > 0u64 {
+                base_name = id
+            } else {
+                base_name = "Curve_${node_idx}"
+            }
+        }
+        .None => {
+            base_name = "Curve_${node_idx}"
+        }
+    }
+    match tag {
+        "svg" | "g" | "a" | "symbol" => {
+            if tag == "svg" {
+                let w_opt = node_attr(dom, node_idx, "width")
+                match w_opt {
+                    .Some(raw) => {
+                        let wr = parse_coord(raw, ctx.width)
+                        match wr {
+                            .Ok(w) => {
+                                next_ctx.width = w
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                    .None => {}
+                }
+                let h_opt = node_attr(dom, node_idx, "height")
+                match h_opt {
+                    .Some(raw) => {
+                        let hr = parse_coord(raw, ctx.height)
+                        match hr {
+                            .Ok(h) => {
+                                next_ctx.height = h
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                    .None => {}
+                }
+                let vb_opt = node_attr(dom, node_idx, "viewbox")
+                match vb_opt {
+                    .Some(vb) => {
+                        let nums = parse_array_of_floats(vb)
+                        if nums.len() >= 4u64 && nums[2] > 0.0f64 && nums[3] > 0.0f64 {
+                            let sx = next_ctx.width / nums[2]
+                            let sy = next_ctx.height / nums[3]
+                            let vb_mat = ba_commands.math.Mat3.from_cols_arr([
+                                sx, 0.0f64, 0.0f64,
+                                0.0f64, sy, 0.0f64,
+                                0.0f64 - nums[0] * sx, 0.0f64 - nums[1] * sy, 1.0f64
+                            ])
+                            next_ctx.transform = ba_commands.math.Mat3.mul(next_ctx.transform, vb_mat)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            let child_count = dom.nodes[node_idx].children.len()
+            let ci: u64 = 0u64
+            while ci < child_count {
+                let child_idx = dom.nodes[node_idx].children[ci]
+                let child_out = walk_dom(dom, child_idx, next_ctx, id_map, scale, depth + 1u64)?
+                let cn = child_out.len()
+                let k: u64 = 0u64
+                while k < cn {
+                    out.push(child_out[k].clone())
+                    k += 1u64
+                }
+                ci += 1u64
+            }
+        }
+        "use" => {
+            let href_opt = node_attr(dom, node_idx, "href")
+            let href_found: Option<str> = .None
+            match href_opt {
+                .Some(h) => {
+                    href_found = .Some(h)
+                }
+                .None => {
+                    href_found = node_attr(dom, node_idx, "xlink:href")
+                }
+            }
+            match href_found {
+                .Some(href) => {
+                    let stripped = ba_commands.jv.strip_prefix(href, "#")
+                    match stripped {
+                        .Some(target_id) => {
+                            let target_opt = id_map.get_cloned(target_id)
+                            match target_opt {
+                                .Some(target_idx) => {
+                                    let x_opt = node_attr(dom, node_idx, "x")
+                                    let mut_x: f64 = 0.0f64
+                                    match x_opt {
+                                        .Some(raw) => {
+                                            let xr = parse_coord(raw, next_ctx.width)
+                                            match xr {
+                                                .Ok(v) => {
+                                                    mut_x = v
+                                                }
+                                                .Err(_) => {}
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                    let y_opt = node_attr(dom, node_idx, "y")
+                                    let mut_y: f64 = 0.0f64
+                                    match y_opt {
+                                        .Some(raw) => {
+                                            let yr = parse_coord(raw, next_ctx.height)
+                                            match yr {
+                                                .Ok(v) => {
+                                                    mut_y = v
+                                                }
+                                                .Err(_) => {}
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                    let use_ctx = next_ctx.clone()
+                                    let trm = ba_commands.math.Mat3.from_cols_arr([
+                                        1.0f64, 0.0f64, 0.0f64,
+                                        0.0f64, 1.0f64, 0.0f64,
+                                        mut_x, mut_y, 1.0f64
+                                    ])
+                                    use_ctx.transform = ba_commands.math.Mat3.mul(use_ctx.transform, trm)
+                                    let child_out = walk_dom(dom, target_idx, use_ctx, id_map, scale, depth + 1u64)?
+                                    let cn = child_out.len()
+                                    let k: u64 = 0u64
+                                    while k < cn {
+                                        out.push(child_out[k].clone())
+                                        k += 1u64
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        "path" => {
+            let d_opt = node_attr(dom, node_idx, "d")
+            match d_opt {
+                .Some(d) => {
+                    let parser = PathParser.new(d, use_fill_or(use_fill))?
+                    let splines = parser.parse()?
+                    let sampled = Vec.new<Vec<[f32; 3]>>()
+                    let slen = splines.len()
+                    let si: u64 = 0u64
+                    while si < slen {
+                        let sp = splines[si].clone()
+                        sp.fix_up_closing_handles()
+                        let pts = sample_spline(sp, next_ctx.transform, scale)
+                        if pts.len() >= 2u64 {
+                            sampled.push(pts)
+                        }
+                        si += 1u64
+                    }
+                    if sampled.len() > 0u64 {
+                        out.push(ExtractedCurve { name: base_name.clone(), fill: next_ctx.fill.clone(), splines: sampled })
+                    }
+                }
+                .None => {}
+            }
+        }
+        "rect" => {
+            let x = match node_attr(dom, node_idx, "x") {
+                .Some(raw) => match parse_coord(raw, next_ctx.width) {
+                    .Ok(v) => v
+                    .Err(_) => 0.0f64
+                }
+                .None => 0.0f64
+            }
+            let y = match node_attr(dom, node_idx, "y") {
+                .Some(raw) => match parse_coord(raw, next_ctx.height) {
+                    .Ok(v) => v
+                    .Err(_) => 0.0f64
+                }
+                .None => 0.0f64
+            }
+            let w = match node_attr(dom, node_idx, "width") {
+                .Some(raw) => match parse_coord(raw, next_ctx.width) {
+                    .Ok(v) => v
+                    .Err(_) => 0.0f64
+                }
+                .None => 0.0f64
+            }
+            let h = match node_attr(dom, node_idx, "height") {
+                .Some(raw) => match parse_coord(raw, next_ctx.height) {
+                    .Ok(v) => v
+                    .Err(_) => 0.0f64
+                }
+                .None => 0.0f64
+            }
+            if w > 0.0f64 && h > 0.0f64 {
+                let rx = match node_attr(dom, node_idx, "rx") {
+                    .Some(raw) => match parse_coord(raw, next_ctx.width) {
+                        .Ok(v) => v
+                        .Err(_) => 0.0f64
+                    }
+                    .None => 0.0f64
+                }
+                let ry = match node_attr(dom, node_idx, "ry") {
+                    .Some(raw) => match parse_coord(raw, next_ctx.height) {
+                        .Ok(v) => v
+                        .Err(_) => rx
+                    }
+                    .None => rx
+                }
+                let rc = rect_corners(x, y, w, h, rx, ry)
+                let corners = rc.0
+                let pts = Vec.new<[f32; 3]>()
+                let ci: u64 = 0u64
+                while ci < corners.len() {
+                    let v = xform_pt(next_ctx.transform, corners[ci].x, corners[ci].y)
+                    pts.push([(v.0 * scale).to_f32(), (0.0f64 - v.1 * scale).to_f32(), 0.0f32])
+                    ci += 1u64
+                }
+                if pts.len() > 0u64 {
+                    let first = pts[0]
+                    pts.push(first)
+                }
+                if pts.len() >= 2u64 {
+                    let spls = Vec.new<Vec<[f32; 3]>>()
+                    spls.push(pts)
+                    out.push(ExtractedCurve { name: base_name.clone(), fill: next_ctx.fill.clone(), splines: spls })
+                }
+            }
+        }
+        "circle" | "ellipse" => {
+            let cx = match node_attr(dom, node_idx, "cx") {
+                .Some(raw) => match parse_coord(raw, next_ctx.width) {
+                    .Ok(v) => v
+                    .Err(_) => 0.0f64
+                }
+                .None => 0.0f64
+            }
+            let cy = match node_attr(dom, node_idx, "cy") {
+                .Some(raw) => match parse_coord(raw, next_ctx.height) {
+                    .Ok(v) => v
+                    .Err(_) => 0.0f64
+                }
+                .None => 0.0f64
+            }
+            let rx: f64 = 0.0f64
+            let ry: f64 = 0.0f64
+            if tag == "circle" {
+                let r = match node_attr(dom, node_idx, "r") {
+                    .Some(raw) => match parse_coord(raw, next_ctx.width) {
+                        .Ok(v) => v
+                        .Err(_) => 0.0f64
+                    }
+                    .None => 0.0f64
+                }
+                rx = r
+                ry = r
+            } else {
+                rx = match node_attr(dom, node_idx, "rx") {
+                    .Some(raw) => match parse_coord(raw, next_ctx.width) {
+                        .Ok(v) => v
+                        .Err(_) => 0.0f64
+                    }
+                    .None => 0.0f64
+                }
+                ry = match node_attr(dom, node_idx, "ry") {
+                    .Some(raw) => match parse_coord(raw, next_ctx.height) {
+                        .Ok(v) => v
+                        .Err(_) => 0.0f64
+                    }
+                    .None => 0.0f64
+                }
+            }
+            if rx > 0.0f64 && ry > 0.0f64 {
+                let quads = ellipse_points(cx, cy, rx, ry)
+                let sp = Spline { points: Vec.new<SvgPoint>(), closed: true }
+                let qi: u64 = 0u64
+                while qi < 4u64 {
+                    let q = quads[qi]
+                    sp.points.push(SvgPoint {
+                        x: q[0].0,
+                        y: q[0].1,
+                        handle_left: .Some(q[1]),
+                        handle_left_type: "FREE",
+                        handle_right: .Some(q[2]),
+                        handle_right_type: "FREE"
+                    })
+                    qi += 1u64
+                }
+                let pts = sample_spline(sp, next_ctx.transform, scale)
+                if pts.len() >= 2u64 {
+                    let spls = Vec.new<Vec<[f32; 3]>>()
+                    spls.push(pts)
+                    out.push(ExtractedCurve { name: base_name.clone(), fill: next_ctx.fill.clone(), splines: spls })
+                }
+            }
+        }
+        "line" => {
+            let x1 = match node_attr(dom, node_idx, "x1") {
+                .Some(raw) => match parse_coord(raw, next_ctx.width) {
+                    .Ok(v) => v
+                    .Err(_) => 0.0f64
+                }
+                .None => 0.0f64
+            }
+            let y1 = match node_attr(dom, node_idx, "y1") {
+                .Some(raw) => match parse_coord(raw, next_ctx.height) {
+                    .Ok(v) => v
+                    .Err(_) => 0.0f64
+                }
+                .None => 0.0f64
+            }
+            let x2 = match node_attr(dom, node_idx, "x2") {
+                .Some(raw) => match parse_coord(raw, next_ctx.width) {
+                    .Ok(v) => v
+                    .Err(_) => 0.0f64
+                }
+                .None => 0.0f64
+            }
+            let y2 = match node_attr(dom, node_idx, "y2") {
+                .Some(raw) => match parse_coord(raw, next_ctx.height) {
+                    .Ok(v) => v
+                    .Err(_) => 0.0f64
+                }
+                .None => 0.0f64
+            }
+            let p1 = xform_pt(next_ctx.transform, x1, y1)
+            let p2 = xform_pt(next_ctx.transform, x2, y2)
+            let pts = Vec.new<[f32; 3]>()
+            pts.push([(p1.0 * scale).to_f32(), (0.0f64 - p1.1 * scale).to_f32(), 0.0f32])
+            pts.push([(p2.0 * scale).to_f32(), (0.0f64 - p2.1 * scale).to_f32(), 0.0f32])
+            let spls = Vec.new<Vec<[f32; 3]>>()
+            spls.push(pts)
+            out.push(ExtractedCurve { name: base_name.clone(), fill: next_ctx.fill.clone(), splines: spls })
+        }
+        "polyline" | "polygon" => {
+            let pts_opt = node_attr(dom, node_idx, "points")
+            match pts_opt {
+                .Some(raw) => {
+                    let coords = parse_array_of_floats(raw)
+                    let pts = Vec.new<[f32; 3]>()
+                    let pi: u64 = 0u64
+                    while pi + 1u64 < coords.len() {
+                        let v = xform_pt(next_ctx.transform, coords[pi], coords[pi + 1u64])
+                        pts.push([(v.0 * scale).to_f32(), (0.0f64 - v.1 * scale).to_f32(), 0.0f32])
+                        pi += 2u64
+                    }
+                    if tag == "polygon" && pts.len() >= 2u64 {
+                        let first = pts[0]
+                        pts.push(first)
+                    }
+                    if pts.len() >= 2u64 {
+                        let spls = Vec.new<Vec<[f32; 3]>>()
+                        spls.push(pts)
+                        out.push(ExtractedCurve { name: base_name.clone(), fill: next_ctx.fill.clone(), splines: spls })
+                    }
+                }
+                .None => {}
+            }
+        }
+        _ => {}
+    }
+    .Ok(out)
+}
+
+priv fn use_fill_or(v: bool) -> bool {
+    v
+}
+
+priv fn bytes_to_str(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        out.push_byte(bytes[i])
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn alloc_id(mut e: ba_commands.dom.NativeEngine) -> u64 {
+    let id = e.doc.next_id
+    if id == 0u64 {
+        id = 1u64
+    }
+    e.doc.next_id = id + 1u64
+    id
+}
+
+priv fn has_curve_name(e: ba_commands.dom.NativeEngine, name: str) -> bool {
+    let n = e.doc.curves.len()
+    let i: u64 = 0u64
+    while i < n {
+        if e.doc.curves[i].name == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn unique_curve_name(e: ba_commands.dom.NativeEngine, base: str) -> str {
+    if !has_curve_name(e, base) {
+        return base.clone()
+    }
+    let n: u64 = 1u64
+    loop {
+        let suffix = ba_commands.jv.fmt_u64_pad(n, 3u64)
+        let cand = "${base}.${suffix}"
+        if !has_curve_name(e, cand) {
+            return cand
+        }
+        n += 1u64
+    }
+}
+
+priv fn has_object_name(e: ba_commands.dom.NativeEngine, name: str) -> bool {
+    let n = e.doc.objects.len()
+    let i: u64 = 0u64
+    while i < n {
+        if e.doc.objects[i].name == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn unique_object_name(e: ba_commands.dom.NativeEngine, base: str) -> str {
+    if !has_object_name(e, base) {
+        return base.clone()
+    }
+    let n: u64 = 1u64
+    loop {
+        let suffix = ba_commands.jv.fmt_u64_pad(n, 3u64)
+        let cand = "${base}.${suffix}"
+        if !has_object_name(e, cand) {
+            return cand
+        }
+        n += 1u64
+    }
+}
+
+priv fn has_collection_name(e: ba_commands.dom.NativeEngine, name: str) -> bool {
+    let n = e.doc.collections.len()
+    let i: u64 = 0u64
+    while i < n {
+        if e.doc.collections[i].name == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn unique_collection_name(e: ba_commands.dom.NativeEngine, base: str) -> str {
+    if !has_collection_name(e, base) {
+        return base.clone()
+    }
+    let n: u64 = 1u64
+    loop {
+        let suffix = ba_commands.jv.fmt_u64_pad(n, 3u64)
+        let cand = "${base}.${suffix}"
+        if !has_collection_name(e, cand) {
+            return cand
+        }
+        n += 1u64
+    }
+}
+
+priv fn has_material_name(e: ba_commands.dom.NativeEngine, name: str) -> bool {
+    let n = e.doc.materials.len()
+    let i: u64 = 0u64
+    while i < n {
+        if e.doc.materials[i].name == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn unique_material_name(e: ba_commands.dom.NativeEngine, base: str) -> str {
+    if !has_material_name(e, base) {
+        return base.clone()
+    }
+    let n: u64 = 1u64
+    loop {
+        let suffix = ba_commands.jv.fmt_u64_pad(n, 3u64)
+        let cand = "${base}.${suffix}"
+        if !has_material_name(e, cand) {
+            return cand
+        }
+        n += 1u64
+    }
+}
+
+priv fn find_scene_idx(e: ba_commands.dom.NativeEngine) -> Option<u64> {
+    let n = e.doc.scenes.len()
+    let i: u64 = 0u64
+    while i < n {
+        if e.doc.scenes[i].name == e.doc.active_scene_name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    if n > 0u64 {
+        return .Some(0u64)
+    }
+    .None
+}
+
+priv fn find_collection_idx(e: ba_commands.dom.NativeEngine, name: str) -> Option<u64> {
+    let n = e.doc.collections.len()
+    let i: u64 = 0u64
+    while i < n {
+        if e.doc.collections[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn create_svg_material(mut e: ba_commands.dom.NativeEngine, mat_key: str, r: f64, g: f64, b: f64) -> str {
+    let base = "SVGMat_${mat_key}"
+    let mat_name = unique_material_name(e, base)
+    let mat_id = alloc_id(mut e)
+    let md = ba_commands.dom.MaterialData.new(mat_id, mat_name.clone())
+    let lr = srgb_to_linearrgb(r).to_f32()
+    let lg = srgb_to_linearrgb(g).to_f32()
+    let lb = srgb_to_linearrgb(b).to_f32()
+    md.diffuse_color = [lr, lg, lb, 1.0f32]
+    md.use_nodes = true
+    let tree_id = alloc_id(mut e)
+    let tree = ba_commands.dom.NodeTreeData.new(tree_id, "Shader Nodetree", "ShaderNodeTree")
+    let node_id = alloc_id(mut e)
+    let node = ba_commands.dom.ShaderNode.new(node_id, "Principled BSDF", "ShaderNodeBsdfPrincipled")
+    let sock_id = alloc_id(mut e)
+    let sock = ba_commands.dom.ShaderSocket.new(sock_id, "Base Color", "Base Color", "NodeSocketColor", false)
+    let col = ba_commands.jv.f64_4_v([lr.to_f64(), lg.to_f64(), lb.to_f64(), 1.0f64])
+    sock.default_value = col
+    node.inputs.push(sock)
+    tree.nodes.push(node)
+    md.node_tree = tree
+    e.doc.materials.push(md)
+    mat_name
+}
+
+priv fn commit_extracted(mut e: ba_commands.dom.NativeEngine, collection_name: str, items: Vec<ExtractedCurve>) -> Result<Vec<str>, ba_protocol.CommandError> {
+    let scene_idx = match find_scene_idx(e) {
+        .Some(i) => i
+        .None => return .Err(ba_commands.jv.err_blender("SVG import failed: no active scene"))
+    }
+    let master_name = e.doc.scenes[scene_idx].master_collection.clone()
+    let master_idx = match find_collection_idx(e, master_name) {
+        .Some(i) => i
+        .None => return .Err(ba_commands.jv.err_blender("SVG import failed: missing master_collection"))
+    }
+    let col_name = unique_collection_name(e, collection_name)
+    let col_id = alloc_id(mut e)
+    let col = ba_commands.dom.CollectionData.new(col_id, col_name.clone())
+    let col_idx = e.doc.collections.len()
+    e.doc.collections.push(col)
+    e.doc.collections[master_idx].children.push(col_name.clone())
+    let created = Vec.new<str>()
+    let mat_cache = std.BTreeMap.new<str, str>()
+    let item_count = items.len()
+    let ii: u64 = 0u64
+    while ii < item_count {
+        let base_name = items[ii].name.clone()
+        let curve_name = unique_curve_name(e, base_name)
+        let cv_id = alloc_id(mut e)
+        let cv = ba_commands.dom.CurvesData.new(cv_id, curve_name.clone())
+        let splines_count = items[ii].splines.len()
+        let sizes = Vec.new<i32>()
+        let flat = Vec.new<f32>()
+        let si: u64 = 0u64
+        while si < splines_count {
+            let plen = items[ii].splines[si].len()
+            sizes.push(plen.to_i32())
+            let pi: u64 = 0u64
+            while pi < plen {
+                let p = items[ii].splines[si][pi]
+                flat.push(p[0])
+                flat.push(p[1])
+                flat.push(p[2])
+                pi += 1u64
+            }
+            si += 1u64
+        }
+        cv.curve_sizes = sizes
+        cv.cyclic = Vec.filled<bool>(splines_count, false)
+        let attr = ba_commands.dom.MeshAttribute.new("position", ba_commands.dom.MeshAttributeDomain.Point, ba_commands.dom.MeshAttributeType.FloatVector, ba_commands.dom.MeshAttributeValues.Floats { data: flat })
+        cv.attributes.push(attr)
+        let fill_opt = items[ii].fill.clone()
+        match fill_opt {
+            .Some(fill_str) => {
+                let col_opt = parse_color(fill_str)
+                match col_opt {
+                    .Some(col_pair) => {
+                        let mat_key = col_pair.0.clone()
+                        let rgb = col_pair.1
+                        let existing = mat_cache.get_cloned(mat_key)
+                        let mat_name: str = ""
+                        match existing {
+                            .Some(m) => {
+                                mat_name = m
+                            }
+                            .None => {
+                                let new_name = create_svg_material(mut e, mat_key, rgb.0, rgb.1, rgb.2)
+                                let cache_val = new_name.clone()
+                                mat_cache.insert(move mat_key, move cache_val)
+                                mat_name = new_name
+                            }
+                        }
+                        cv.materials.push(mat_name)
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        e.doc.curves.push(cv)
+        let obj_name = unique_object_name(e, base_name)
+        let obj_id = alloc_id(mut e)
+        let od = ba_commands.dom.ObjectData.new(obj_id, obj_name.clone(), "CURVES")
+        od.data_id = cv_id
+        od.data_kind = ba_commands.dom.Kind.Curves
+        e.doc.objects.push(od)
+        e.doc.collections[col_idx].objects.push(obj_name.clone())
+        created.push(obj_name)
+        ii += 1u64
+    }
+    e.doc_gen = e.doc_gen + 1u64
+    e.authored_rev_val = e.authored_rev_val + 1u64
+    e.snap_rev = e.snap_rev + 1u64
+    e.eval_dirty = true
+    e.cached_snap = .None
+    .Ok(created)
+}
+
+pub fn import_svg_str(mut e: ba_commands.dom.NativeEngine, text: str, collection_name: str) -> Result<Vec<str>, ba_protocol.CommandError> {
+    let dom_res = xml_parse_document(text)
+    let dom = match dom_res {
+        .Ok(d) => d
+        .Err(msg) => return .Err(ba_commands.jv.err_blender("SVG import failed: ${msg}"))
+    }
+    let id_map = std.BTreeMap.new<str, u64>()
+    let n_nodes = dom.nodes.len()
+    let ni: u64 = 0u64
+    while ni < n_nodes {
+        let id_opt = node_attr(dom, ni, "id")
+        match id_opt {
+            .Some(id) => {
+                if id.len() > 0u64 {
+                    let node_id = ni
+                    id_map.insert(move id, move node_id)
+                }
+            }
+            .None => {}
+        }
+        ni += 1u64
+    }
+    let ctx = Context { transform: ba_commands.math.Mat3.identity(), fill: .Some("#000000"), width: 100.0f64, height: 100.0f64 }
+    let extracted_res = walk_dom(dom, dom.root, ctx, id_map, SVG_PX_TO_METERS, 0u64)
+    let extracted = match extracted_res {
+        .Ok(v) => v
+        .Err(msg) => return .Err(ba_commands.jv.err_blender("SVG import failed: ${msg}"))
+    }
+    commit_extracted(mut e, collection_name, extracted)
+}
+
+pub fn import_svg_bytes(mut e: ba_commands.dom.NativeEngine, bytes: [u8], name: str) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let text = bytes_to_str(bytes)
+    let created = import_svg_str(mut e, text, name)?
+    let obj = ba_commands.jv.obj()
+    let coll_val = ba_commands.jv.str_v(name)
+    ba_commands.jv.set(mut obj, "collection", move coll_val)
+    let count = created.len()
+    let count_val = ba_commands.jv.u64_v(count)
+    ba_commands.jv.set(mut obj, "count", move count_val)
+    let list = ba_commands.jv.str_list_v(created.view_of())
+    ba_commands.jv.set(mut obj, "objects", move list)
+    let ok_val = ba_commands.jv.bool_v(true)
+    ba_commands.jv.set(mut obj, "ok", move ok_val)
+    .Ok(obj)
+}

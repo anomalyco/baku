@@ -1,0 +1,1292 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render_bake
+
+pub const BBK_MAGIC: [u8; 8] = b"BBKI0001"
+pub const BBK_VERSION: u32 = 1u32
+pub const BBK_FILE: str = "images.bbk"
+
+pub const ACTIVE_NODE_FLAG: i64 = 1i64
+pub const SHOW_TEXTURE_FLAG: i64 = 32i64
+
+pub struct StageEntry {
+    pub name: str,
+    pub width: u32,
+    pub height: u32,
+    pub is_float: bool,
+    pub hash: [u8; 32],
+}
+
+pub struct Targets {
+    pub images: std.BTreeMap<str, Vec<str>>,
+}
+
+pub struct SlotImage {
+    pub image: ba_commands.dom.Handle,
+    pub name: str,
+    pub width: u32,
+    pub height: u32,
+}
+
+@derive(Copy, Eq)
+pub struct NormalChannel {
+    pub axis: u64,
+    pub sign: f32,
+}
+
+pub struct AttributeTarget {
+    pub object: str,
+    pub handle: ba_commands.dom.Handle,
+    pub name: str,
+    pub domain: str,
+    pub data_type: str,
+}
+
+@derive(Copy, Eq)
+pub enum Op {
+    Bake,
+    BakeImage,
+}
+
+pub fn Targets.empty() -> Targets {
+    Targets { images: std.BTreeMap.new<str, Vec<str>>() }
+}
+
+pub fn Targets.is_empty(t: Targets) -> bool {
+    t.images.is_empty()
+}
+
+pub fn Targets.contains(t: Targets, image: str) -> bool {
+    t.images.contains(image)
+}
+
+pub fn Targets.image_names(t: Targets) -> Vec<str> {
+    t.images.keys_cloned()
+}
+
+pub fn Targets.get_objects(t: Targets, image: str) -> Vec<str> {
+    match t.images.get_cloned(image) {
+        .Some(v) => v,
+        .None => Vec.new<str>(),
+    }
+}
+
+pub fn Targets.add(mut t: Targets, image: str, object: str) {
+    match t.images.get_cloned(image) {
+        .Some(existing) => {
+            if !ba_commands.jv.contains_str(existing.view_of(), object) {
+                existing.push(object.clone());
+            }
+            t.images.insert(image.clone(), existing);
+        },
+        .None => {
+            let list: Vec<str> = Vec.with_capacity<str>(1u64);
+            list.push(object.clone());
+            t.images.insert(image.clone(), list);
+        },
+    }
+}
+
+pub fn Targets.remove_image(mut t: Targets, image: str) {
+    let _ = t.images.remove(image);
+}
+
+pub fn invalid(msg: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_state("Render bake: ${msg}")
+}
+
+pub fn op_parse(op: str) -> Result<Op, ba_protocol.CommandError> {
+    if op == "object.bake" {
+        .Ok(.Bake)
+    } else if op == "object.bake_image" {
+        .Ok(.BakeImage)
+    } else {
+        .Err(ba_commands.jv.err_state("Unknown bake operation '${op}'"))
+    }
+}
+
+priv fn value_as_i64(v: std.json.Value) -> Option<i64> {
+    let o = ba_commands.jv.obj();
+    ba_commands.jv.set(mut o, "x", v.clone());
+    ba_commands.jv.i64_at(o, "x")
+}
+
+priv fn value_as_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn value_as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn node_idname(e: ba_commands.dom.NativeEngine, node: ba_commands.dom.Handle) -> str {
+    match e.get_json(node, "bl_idname") {
+        .Ok(.Str { value }) => return value.clone(),
+        _ => {},
+    };
+    match e.get_json(node, "idname") {
+        .Ok(.Str { value }) => return value.clone(),
+        _ => {},
+    };
+    ""
+}
+
+priv fn node_flag(e: ba_commands.dom.NativeEngine, node: ba_commands.dom.Handle) -> i64 {
+    match e.get_json(node, "flag") {
+        .Ok(v) => match value_as_i64(v) {
+            .Some(n) => n,
+            .None => 0i64,
+        },
+        .Err(_) => 0i64,
+    }
+}
+
+priv fn image_is_tiled(e: ba_commands.dom.NativeEngine, image: ba_commands.dom.Handle) -> bool {
+    match e.get_json(image, "source") {
+        .Ok(.Str { value }) => {
+            return value == "TILED" || value == "6";
+        },
+        .Ok(.Number { .. }) => {
+            match e.get_json(image, "source") {
+                .Ok(v) => {
+                    match value_as_i64(v) {
+                        .Some(n) => return n == 6i64,
+                        .None => {},
+                    };
+                },
+                .Err(_) => {},
+            };
+        },
+        _ => {},
+    };
+    false
+}
+
+priv fn scene_setting(e: ba_commands.dom.NativeEngine, key: str) -> Option<std.json.Value> {
+    let path = "scene.render.bake.${key}";
+    match e.rna_get_value(path) {
+        .Ok(v) => match v {
+            .Null => .None,
+            _ => .Some(v),
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn scene_bool(e: ba_commands.dom.NativeEngine, key: str, def_val: bool) -> bool {
+    match scene_setting(e, key) {
+        .Some(v) => match value_as_bool(v) {
+            .Some(b) => b,
+            .None => def_val,
+        },
+        .None => def_val,
+    }
+}
+
+priv fn scene_str(e: ba_commands.dom.NativeEngine, key: str, def_val: str) -> str {
+    match scene_setting(e, key) {
+        .Some(v) => match value_as_str(v) {
+            .Some(s) => s,
+            .None => def_val,
+        },
+        .None => def_val,
+    }
+}
+
+priv fn bakes_attributes(e: ba_commands.dom.NativeEngine, op: Op, args: std.json.Value) -> bool {
+    if !(op is .Bake) {
+        return false;
+    }
+    let target_opt: Option<str> = match ba_commands.jv.str_at(args, "target") {
+        .Some(s) => .Some(s),
+        .None => match scene_setting(e, "target") {
+            .Some(v) => value_as_str(v),
+            .None => .None,
+        },
+    };
+    match target_opt {
+        .Some(t) => t == "VERTEX_COLORS",
+        .None => false,
+    }
+}
+
+priv fn check_settings(e: ba_commands.dom.NativeEngine, op: Op, args: std.json.Value) -> Result<bool, ba_protocol.CommandError> {
+    if op is .Bake {
+        let keys: [str; 2] = ["target", "save_mode"];
+        let wants: [str; 2] = ["IMAGE_TEXTURES", "INTERNAL"];
+        let i: u64 = 0u64;
+        while i < 2u64 {
+            let key = keys[i];
+            let want = wants[i];
+            let got: str = "";
+            let _source: str = "";
+            let explicit: bool = false;
+            match ba_commands.jv.get(args, key) {
+                .Some(v) => match value_as_str(v) {
+                    .Some(sv) => {
+                        got = sv;
+                        _source = key.clone();
+                        explicit = true;
+                    },
+                    .None => {
+                        return .Err(invalid("${key} must be a string"));
+                    },
+                },
+                .None => {
+                    got = scene_str(e, key, want);
+                    _source = "scene.render.bake.${key}";
+                    explicit = false;
+                },
+            };
+            if got != want {
+                let allow = false;
+                if key == "save_mode" && got == "EXTERNAL" {
+                    let has_fp = match ba_commands.jv.str_at(args, "filepath") {
+                        .Some(_) => true,
+                        .None => false,
+                    };
+                    if explicit || has_fp {
+                        allow = true;
+                    }
+                }
+                if !allow {
+                    return .Err(ba_commands.jv.err_state(
+                        "Render bake: ${key} ${got} cannot return an in-memory image"
+                    ).with_hint(
+                        "Set scene.render.bake.${key} to ${want} or pass ${key}: \"${want}\"."
+                    ));
+                }
+            }
+            i = i + 1u64;
+        }
+    }
+    let selected = match ba_commands.jv.get(args, "use_selected_to_active") {
+        .Some(v) => match value_as_bool(v) {
+            .Some(b) => b,
+            .None => {
+                return .Err(invalid("use_selected_to_active must be boolean"));
+            },
+        },
+        .None => scene_bool(e, "use_selected_to_active", false),
+    };
+    .Ok(selected)
+}
+
+pub fn check_dirty_images(e: ba_commands.dom.NativeEngine) -> Result<(), ba_protocol.CommandError> {
+    let images = e.items(ba_commands.dom.Kind.Image);
+    for handle in images {
+        if !e.image_is_dirty(handle) {
+            continue;
+        }
+        if !image_is_tiled(e, handle) {
+            continue;
+        }
+        let name = match e.name_of(handle) {
+            .Ok(n) => n,
+            .Err(_) => "?",
+        };
+        return .Err(ba_commands.jv.err_state(
+            "Render bake: image '${name}' is dirty and tiled; a UDIM's tiles cannot cross an isolated bake"
+        ).with_hint(
+            "Save or pack the UDIM first, or run the bake in the session that owns its pixels."
+        ));
+    }
+    .Ok(())
+}
+
+priv fn find_image_by_name(e: ba_commands.dom.NativeEngine, name: str) -> Option<ba_commands.dom.Handle> {
+    match e.find(ba_commands.dom.Kind.Image, name) {
+        .Ok(h) => .Some(h),
+        .Err(_) => .None,
+    }
+}
+
+priv fn find_object(e: ba_commands.dom.NativeEngine, name: str) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    match e.find(ba_commands.dom.Kind.Object, name) {
+        .Ok(h) => .Ok(h),
+        .Err(_) => .Err(invalid("object not in view layer: ${name}")),
+    }
+}
+
+priv fn baked_objects(e: ba_commands.dom.NativeEngine, selected_to_active: bool, overrides: std.json.Value) -> Result<Vec<(str, ba_commands.dom.Handle)>, ba_protocol.CommandError> {
+    let forced: Option<ba_commands.dom.Handle> = match ba_commands.jv.str_at(overrides, "active_object") {
+        .Some(name) => .Some(find_object(e, name)?),
+        .None => match ba_commands.jv.str_at(overrides, "object") {
+            .Some(name) => .Some(find_object(e, name)?),
+            .None => .None,
+        },
+    };
+    if selected_to_active {
+        let chosen: Option<ba_commands.dom.Handle> = match forced {
+            .Some(h) => .Some(h),
+            .None => e.active_object(),
+        };
+        match chosen {
+            .Some(handle) => {
+                let name = match e.name_of(handle) {
+                    .Ok(n) => n,
+                    .Err(_) => "?",
+                };
+                let list: Vec<(str, ba_commands.dom.Handle)> = Vec.with_capacity<(str, ba_commands.dom.Handle)>(1u64);
+                list.push((name, handle));
+                return .Ok(list);
+            },
+            .None => {
+                return .Ok(Vec.new<(str, ba_commands.dom.Handle)>());
+            },
+        };
+    }
+    let handles: Vec<ba_commands.dom.Handle> = match ba_commands.jv.get(overrides, "selected_objects") {
+        .Some(sel_val) => {
+            let items = ba_commands.jv.items(sel_val);
+            let out: Vec<ba_commands.dom.Handle> = Vec.with_capacity<ba_commands.dom.Handle>(items.len());
+            for item in items {
+                match item {
+                    .Str { value } => {
+                        out.push(find_object(e, value)?);
+                    },
+                    _ => {
+                        return .Err(invalid("expected object name"));
+                    },
+                };
+            }
+            out
+        },
+        .None => match e.selected_objects() {
+            .Ok(s) => s,
+            .Err(err) => {
+                return .Err(invalid(ba_commands.dom.ShimError.to_str(err)));
+            },
+        },
+    };
+    match forced {
+        .Some(fh) => {
+            let has = false;
+            let n = handles.len();
+            let i: u64 = 0u64;
+            while i < n {
+                if handles[i] == fh {
+                    has = true;
+                }
+                i = i + 1u64;
+            }
+            if !has {
+                handles.push(fh);
+            }
+        },
+        .None => {},
+    };
+    let out: Vec<(str, ba_commands.dom.Handle)> = Vec.with_capacity<(str, ba_commands.dom.Handle)>(handles.len());
+    for handle in handles {
+        let name = match e.name_of(handle) {
+            .Ok(n) => n,
+            .Err(_) => "?",
+        };
+        out.push((name, handle));
+    }
+    .Ok(out)
+}
+
+priv fn active_texture(e: ba_commands.dom.NativeEngine, tree: ba_commands.dom.Handle, depth: u32) -> Result<Option<ba_commands.dom.Handle>, ba_protocol.CommandError> {
+    if depth > 64u32 {
+        return .Err(invalid("cyclic or excessively nested shader groups"));
+    }
+    let active_opt = match e.node_tree_active_get(tree) {
+        .Ok(v) => v,
+        .Err(err) => {
+            return .Err(invalid(ba_commands.dom.ShimError.to_str(err)));
+        },
+    };
+    let nodes = match e.nodes(tree) {
+        .Ok(v) => v,
+        .Err(err) => {
+            return .Err(invalid(ba_commands.dom.ShimError.to_str(err)));
+        },
+    };
+    let first: Option<ba_commands.dom.Handle> = .None;
+    let flagged: Option<ba_commands.dom.Handle> = .None;
+    let active_group: Option<ba_commands.dom.Handle> = .None;
+    let groups: Vec<ba_commands.dom.Handle> = Vec.new<ba_commands.dom.Handle>();
+    for node in nodes {
+        let kind = node_idname(e, node);
+        let flag = node_flag(e, node);
+        let show_texture = (flag & SHOW_TEXTURE_FLAG) != 0i64;
+        if show_texture {
+            match active_opt {
+                .Some(a) => {
+                    if a == node {
+                        return .Ok(.Some(node));
+                    }
+                },
+                .None => {},
+            };
+            flagged = .Some(node);
+        } else if kind == "ShaderNodeGroup" {
+            match e.ptr(node, "node_tree") {
+                .Ok(.Some(group)) => {
+                    match active_opt {
+                        .Some(a) => {
+                            if a == node {
+                                active_group = .Some(group);
+                            } else {
+                                groups.push(group);
+                            }
+                        },
+                        .None => {
+                            groups.push(group);
+                        },
+                    };
+                },
+                _ => {},
+            };
+        } else if kind.starts_with("ShaderNodeTex") && kind != "ShaderNodeTexCoord" {
+            match first {
+                .Some(_) => {},
+                .None => { first = .Some(node); },
+            };
+        }
+    }
+    match active_group {
+        .Some(group) => {
+            let node_opt = active_texture(e, group, depth + 1u32)?;
+            match node_opt {
+                .Some(n) => { return .Ok(.Some(n)); },
+                .None => {},
+            };
+        },
+        .None => {},
+    };
+    match flagged {
+        .Some(fl) => {
+            return .Ok(.Some(fl));
+        },
+        .None => {},
+    };
+    for group in groups {
+        let node_opt = active_texture(e, group, depth + 1u32)?;
+        match node_opt {
+            .Some(n) => {
+                let show = (node_flag(e, n) & SHOW_TEXTURE_FLAG) != 0i64;
+                let take = match first {
+                    .Some(_) => show,
+                    .None => true,
+                };
+                if take {
+                    return .Ok(.Some(n));
+                }
+            },
+            .None => {},
+        };
+    }
+    .Ok(first)
+}
+
+priv fn slot_active_image(e: ba_commands.dom.NativeEngine, material: ba_commands.dom.Handle, op: Op, isolated: bool, object: str) -> Result<Option<SlotImage>, ba_protocol.CommandError> {
+    let tree_opt: Option<ba_commands.dom.Handle> = match e.node_tree(material) {
+        .Ok(t) => t,
+        .Err(_) => .None,
+    };
+    let .Some(tree) = tree_opt else {
+        return .Ok(.None);
+    };
+    let node_opt = active_texture(e, tree, 0u32)?;
+    let .Some(node) = node_opt else {
+        return .Ok(.None);
+    };
+    let node_kind = node_idname(e, node);
+    if node_kind != "ShaderNodeTexImage" && node_kind != "ShaderNodeTexEnvironment" {
+        return .Ok(.None);
+    }
+    if op is .Bake {
+        let flag = node_flag(e, node);
+        if (flag & ACTIVE_NODE_FLAG) == 0i64 {
+            return .Ok(.None);
+        }
+    }
+    let image_ptr: Option<ba_commands.dom.Handle> = match e.ptr(node, "image") {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    };
+    let .Some(image) = image_ptr else {
+        return .Ok(.None);
+    };
+    let original: Option<ba_commands.dom.Handle> = match e.ptr(image, "original") {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    };
+    let final_image = match original {
+        .Some(o) => o,
+        .None => image,
+    };
+    let image_name = match e.name_of(final_image) {
+        .Ok(n) => n,
+        .Err(_) => {
+            return .Ok(.None);
+        },
+    };
+    if image_is_tiled(e, final_image) {
+        if isolated {
+            return .Err(ba_commands.jv.err_state(
+                "Render bake: bake would write the tiled image '${image_name}' of object '${object}' (UDIM)"
+            ).with_hint(
+                "UDIM tiles cannot cross an isolated bake."
+            ));
+        }
+        return .Ok(.None);
+    }
+    let pixels = match e.image_pixels(final_image) {
+        .Ok(p) => p,
+        .Err(err) => {
+            return .Err(invalid(ba_commands.dom.ShimError.to_str(err)));
+        },
+    };
+    .Ok(.Some(SlotImage {
+        image: final_image,
+        name: image_name,
+        width: pixels.width,
+        height: pixels.height,
+    }))
+}
+
+priv fn tri_covers_texels(uv0: [f32; 2], uv1: [f32; 2], uv2: [f32; 2], w: u32, h: u32) -> bool {
+    let wf = w.to_f64();
+    let hf = h.to_f64();
+    let t0x = uv0[0].to_f64() * wf - 0.5;
+    let t0y = uv0[1].to_f64() * hf - 0.5;
+    let t1x = uv1[0].to_f64() * wf - 0.5;
+    let t1y = uv1[1].to_f64() * hf - 0.5;
+    let t2x = uv2[0].to_f64() * wf - 0.5;
+    let t2y = uv2[1].to_f64() * hf - 0.5;
+    if !(std.f64.is_finite(t0x) && std.f64.is_finite(t0y)) {
+        return false;
+    }
+    if !(std.f64.is_finite(t1x) && std.f64.is_finite(t1y)) {
+        return false;
+    }
+    if !(std.f64.is_finite(t2x) && std.f64.is_finite(t2y)) {
+        return false;
+    }
+    let cross = (t1x - t0x) * (t2y - t0y) - (t1y - t0y) * (t2x - t0x);
+    if cross == 0.0 {
+        return false;
+    }
+    let min_x = std.f64.min(std.f64.min(t0x, t1x), t2x);
+    let max_x = std.f64.max(std.f64.max(t0x, t1x), t2x);
+    let min_y = std.f64.min(std.f64.min(t0y, t1y), t2y);
+    let max_y = std.f64.max(std.f64.max(t0y, t1y), t2y);
+    let lo_x = std.f64.max(std.f64.ceil(min_x), 0.0);
+    let lo_y = std.f64.max(std.f64.ceil(min_y), 0.0);
+    let hi_x = std.f64.min(std.f64.floor(max_x), wf - 1.0);
+    let hi_y = std.f64.min(std.f64.floor(max_y), hf - 1.0);
+    if lo_x > hi_x || lo_y > hi_y {
+        return false;
+    }
+    let y_lo = lo_y.to_u32();
+    let y_hi = hi_y.to_u32();
+    let y: u32 = y_lo;
+    while y <= y_hi {
+        let yf = y.to_f64();
+        let left = std.f64.INFINITY;
+        let right = std.f64.NEG_INFINITY;
+        if t0y != t1y && yf >= std.f64.min(t0y, t1y) && yf <= std.f64.max(t0y, t1y) {
+            let x0 = t0x + (yf - t0y) / (t1y - t0y) * (t1x - t0x);
+            left = std.f64.min(left, x0);
+            right = std.f64.max(right, x0);
+        }
+        if t1y != t2y && yf >= std.f64.min(t1y, t2y) && yf <= std.f64.max(t1y, t2y) {
+            let x1 = t1x + (yf - t1y) / (t2y - t1y) * (t2x - t1x);
+            left = std.f64.min(left, x1);
+            right = std.f64.max(right, x1);
+        }
+        if t2y != t0y && yf >= std.f64.min(t2y, t0y) && yf <= std.f64.max(t2y, t0y) {
+            let x2 = t2x + (yf - t2y) / (t0y - t2y) * (t0x - t2x);
+            left = std.f64.min(left, x2);
+            right = std.f64.max(right, x2);
+        }
+        let l = std.f64.max(std.f64.ceil(left), lo_x);
+        let r = std.f64.min(right, hi_x);
+        if l <= r {
+            return true;
+        }
+        y = y + 1u32;
+    }
+    false
+}
+
+priv fn empty_err(image: str, object: str, reason: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_state(
+        "Render bake: bake wrote 0 texels to image '${image}' on object '${object}' (${reason}). Check UV coverage in [0,1], the selected active Image Texture node and bake pass."
+    )
+}
+
+priv fn process_object(e: ba_commands.dom.NativeEngine, op: Op, object: str, handle: ba_commands.dom.Handle, layer: str, isolated: bool) -> Result<Vec<str>, ba_protocol.CommandError> {
+    let obj_type = match e.get_json(handle, "type") {
+        .Ok(v) => match value_as_str(v) {
+            .Some(s) => s,
+            .None => "",
+        },
+        .Err(_) => "",
+    };
+    if obj_type != "MESH" {
+        return .Ok(Vec.new<str>());
+    }
+    let slots = match e.material_slots(handle) {
+        .Ok(s) => s,
+        .Err(err) => {
+            return .Err(invalid(ba_commands.dom.ShimError.to_str(err)));
+        },
+    };
+    if slots.is_empty() {
+        return .Ok(Vec.new<str>());
+    }
+    let evaluated = match e.evaluated_mesh_named(object) {
+        .Ok(m) => m,
+        .Err(err) => {
+            return .Err(invalid("evaluating object '${object}': ${ba_commands.dom.ShimError.to_str(err)}"));
+        },
+    };
+    let used: Vec<bool> = Vec.filled<bool>(slots.len(), false);
+    let mi_idx: u64 = 0u64;
+    let mat_n = evaluated.material_indices.len();
+    while mi_idx < mat_n {
+        let mi = evaluated.material_indices[mi_idx];
+        let idx = mi.to_u64();
+        if idx < slots.len() {
+            used[idx] = true;
+        } else if slots.len() > 0u64 {
+            used[slots.len() - 1u64] = true;
+        }
+        mi_idx = mi_idx + 1u64;
+    }
+    let pending: std.BTreeMap<str, [u32; 2]> = std.BTreeMap.new<str, [u32; 2]>();
+    let slot_image: Vec<Option<str>> = Vec.filled<Option<str>>(slots.len(), .None);
+    let target_images: Vec<str> = Vec.new<str>();
+    let i: u64 = 0u64;
+    while i < slots.len() {
+        if slots[i] is .Some(material) {
+            let img_opt = slot_active_image(e, material, op, isolated, object)?;
+            if img_opt is .Some(img) {
+                if !used[i] {
+                    i = i + 1u64;
+                    continue;
+                }
+                target_images.push(img.name.clone());
+                if !pending.contains(img.name) {
+                    pending.insert(img.name.clone(), [img.width, img.height]);
+                }
+                slot_image[i] = .Some(img.name.clone());
+            }
+        }
+        i = i + 1u64;
+    }
+    if pending.is_empty() {
+        return .Ok(target_images);
+    }
+    let tri_count = evaluated.triangles.len();
+    let uvs_ok = evaluated.uvs.len() == tri_count * 3u64;
+    if !uvs_ok {
+        let names = pending.keys_cloned();
+        let first_name = match names.get_view(0u64) {
+            .Some(s) => s.to_owned(),
+            .None => "?",
+        };
+        return .Err(empty_err(first_name, object, "no UV texel centres covered"));
+    }
+    let covered: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>();
+    let ti: u64 = 0u64;
+    while ti < tri_count {
+        let mat_idx = match evaluated.material_indices.get_view(ti) {
+            .Some(v) => v.to_u64(),
+            .None => 0u64,
+        };
+        let slot_idx = if mat_idx >= slots.len() {
+            if slots.len() > 0u64 { slots.len() - 1u64 } else { 0u64 }
+        } else {
+            mat_idx
+        };
+        match slot_image[slot_idx] {
+            .Some(image_name) => {
+                if covered.contains(image_name) {
+                    ti = ti + 1u64;
+                    continue;
+                }
+                if !pending.contains(image_name) {
+                    ti = ti + 1u64;
+                    continue;
+                }
+                let dims = match pending.get_cloned(image_name) {
+                    .Some(d) => d,
+                    .None => [1u32, 1u32],
+                };
+                let u0 = evaluated.uvs[ti * 3u64];
+                let u1 = evaluated.uvs[ti * 3u64 + 1u64];
+                let u2 = evaluated.uvs[ti * 3u64 + 2u64];
+                if tri_covers_texels(u0, u1, u2, dims[0], dims[1]) {
+                    covered.insert(image_name.clone(), true);
+                }
+            },
+            .None => {},
+        };
+        ti = ti + 1u64;
+    }
+    let pending_names = pending.keys_cloned();
+    for name in pending_names {
+        if !covered.contains(name) {
+            return .Err(empty_err(name, object, "no UV texel centres covered"));
+        }
+    }
+    .Ok(target_images)
+}
+
+priv fn collect_targets_inner(e: ba_commands.dom.NativeEngine, op: Op, args: std.json.Value, overrides: std.json.Value, isolated: bool) -> Result<Targets, ba_protocol.CommandError> {
+    let selected = match op {
+        .Bake => check_settings(e, op, args)?,
+        .BakeImage => false,
+    };
+    if isolated {
+        check_dirty_images(e)?;
+    }
+    let objects = baked_objects(e, selected, overrides)?;
+    let scene_layer = scene_str(e, "uv_layer", "");
+    let layer_a = ba_commands.jv.str_or(args, "uv_layer", "");
+    let layer_b = ba_commands.jv.str_or(args, "uv_map", "");
+    let layer = if !layer_a.is_empty() {
+        layer_a
+    } else if !layer_b.is_empty() {
+        layer_b
+    } else {
+        scene_layer
+    };
+    let targets = Targets.empty();
+    for pair in objects {
+        let (name, handle) = pair;
+        let images = process_object(e, op, name, handle, layer, isolated)?;
+        for img in images {
+            targets.add(img, name);
+        }
+    }
+    .Ok(targets)
+}
+
+pub fn collect_targets(e: ba_commands.dom.NativeEngine, params: std.json.Value) -> Result<Targets, ba_protocol.CommandError> {
+    let op_str = ba_commands.jv.str_or(params, "op", "object.bake");
+    let op = op_parse(op_str)?;
+    collect_targets_inner(e, op, params, params, true)
+}
+
+pub fn plan(e: ba_commands.dom.NativeEngine, op: str, args: std.json.Value, overrides: std.json.Value, isolated: bool) -> Result<Targets, ba_protocol.CommandError> {
+    let parsed = op_parse(op)?;
+    collect_targets_inner(e, parsed, args, overrides, isolated)
+}
+
+pub fn validate(e: ba_commands.dom.NativeEngine, args: std.json.Value) -> Result<(), ba_protocol.CommandError> {
+    validate_op(e, "object.bake", args, ba_commands.jv.null_v())
+}
+
+pub fn validate_op(e: ba_commands.dom.NativeEngine, op: str, args: std.json.Value, overrides: std.json.Value) -> Result<(), ba_protocol.CommandError> {
+    let parsed = op_parse(op)?;
+    if bakes_attributes(e, parsed, args) {
+        attribute_targets(e, args, overrides)?;
+        return .Ok(());
+    }
+    collect_targets_inner(e, parsed, args, overrides, true)?;
+    .Ok(())
+}
+
+pub fn finished(raw: std.json.Value) -> bool {
+    let ok = match ba_commands.jv.get(raw, "ok") {
+        .Some(v) => match value_as_bool(v) {
+            .Some(b) => b,
+            .None => false,
+        },
+        .None => false,
+    };
+    if !ok {
+        return false;
+    }
+    let polled = match ba_commands.jv.get(raw, "polled") {
+        .Some(v) => match value_as_bool(v) {
+            .Some(b) => b,
+            .None => false,
+        },
+        .None => false,
+    };
+    if !polled {
+        return false;
+    }
+    match ba_commands.jv.get(raw, "status") {
+        .Some(v) => {
+            let lst = ba_commands.jv.items(v);
+            for item in lst {
+                match item {
+                    .Str { value } => {
+                        if value == "FINISHED" {
+                            return true;
+                        }
+                    },
+                    _ => {},
+                };
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+priv fn attribute_target(e: ba_commands.dom.NativeEngine, object: str, handle: ba_commands.dom.Handle) -> Result<AttributeTarget, ba_protocol.CommandError> {
+    let obj_type = match e.get_json(handle, "type") {
+        .Ok(v) => match value_as_str(v) {
+            .Some(s) => s,
+            .None => "",
+        },
+        .Err(_) => "",
+    };
+    if obj_type != "MESH" {
+        return .Err(ba_commands.jv.err_state(
+            "Render bake: colour attributes are only baked on mesh objects, and '${object}' is not one"
+        ).with_hint(
+            "Deselect it, or pass selected_objects."
+        ));
+    }
+    let data_handle = match e.ptr(handle, "data") {
+        .Ok(.Some(h)) => h,
+        _ => {
+            return .Err(invalid("could not resolve mesh data for '${object}'"));
+        },
+    };
+    let active_name = match e.get_json(data_handle, "active_color_attribute") {
+        .Ok(v) => match value_as_str(v) {
+            .Some(s) => s,
+            .None => "",
+        },
+        .Err(_) => "",
+    };
+    let attrs = match e.mesh_attributes(handle) {
+        .Ok(a) => a,
+        .Err(err) => {
+            return .Err(invalid(ba_commands.dom.ShimError.to_str(err)));
+        },
+    };
+    let found: Option<(str, str)> = .None;
+    for attr in attrs {
+        if active_name.is_empty() {
+            continue;
+        }
+        if attr.name != active_name {
+            continue;
+        }
+        let domain = attr.domain.clone();
+        let dt = attr.data_type.clone();
+        let domain_ok = domain == "POINT" || domain == "CORNER";
+        let dt_ok = dt == "FLOAT_COLOR" || dt == "BYTE_COLOR";
+        if domain_ok && dt_ok {
+            found = .Some((domain, dt));
+            break;
+        }
+    }
+    match found {
+        .Some((domain, dt)) => .Ok(AttributeTarget {
+            object: object.clone(),
+            handle: handle,
+            name: active_name.clone(),
+            domain: domain,
+            data_type: dt,
+        }),
+        .None => .Err(ba_commands.jv.err_state(
+            "Render bake: object '${object}' has no active colour attribute to bake to"
+        ).with_hint(
+            "Add one with mesh.color_attributes.new, or set color_attributes.active_color."
+        )),
+    }
+}
+
+priv fn attribute_targets(e: ba_commands.dom.NativeEngine, args: std.json.Value, overrides: std.json.Value) -> Result<Vec<AttributeTarget>, ba_protocol.CommandError> {
+    let selected_to_active = match ba_commands.jv.get(args, "use_selected_to_active") {
+        .Some(v) => match value_as_bool(v) {
+            .Some(b) => b,
+            .None => scene_bool(e, "use_selected_to_active", false),
+        },
+        .None => scene_bool(e, "use_selected_to_active", false),
+    };
+    if selected_to_active {
+        return .Err(ba_commands.jv.err_state(
+            "Render bake: target VERTEX_COLORS does not support use_selected_to_active"
+        ).with_hint(
+            "Bake each object to its own attribute, or bake selected to active into an image."
+        ));
+    }
+    let objects = baked_objects(e, false, overrides)?;
+    if objects.is_empty() {
+        return .Err(ba_commands.jv.err_state("Render bake: no object is selected to bake").with_hint("Select a mesh object."));
+    }
+    let out: Vec<AttributeTarget> = Vec.with_capacity<AttributeTarget>(objects.len());
+    for pair in objects {
+        let (object, handle) = pair;
+        out.push(attribute_target(e, object, handle)?);
+    }
+    .Ok(out)
+}
+
+pub fn point_colors(corner_verts: [i32], corners: [[f32; 4]], points: u64) -> Vec<[f32; 4]> {
+    let sums: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(points, [0.0f32, 0.0f32, 0.0f32, 0.0f32]);
+    let counts: Vec<u32> = Vec.filled<u32>(points, 0u32);
+    let n = corner_verts.len();
+    let m = if corners.len() < n { corners.len() } else { n };
+    let i: u64 = 0u64;
+    while i < m {
+        let v = corner_verts[i];
+        if v >= 0 {
+            let idx = v.to_u64();
+            if idx < points {
+                let c = corners[i];
+                sums[idx][0] = sums[idx][0] + c[0];
+                sums[idx][1] = sums[idx][1] + c[1];
+                sums[idx][2] = sums[idx][2] + c[2];
+                sums[idx][3] = sums[idx][3] + c[3];
+                counts[idx] = counts[idx] + 1u32;
+            }
+        }
+        i = i + 1u64;
+    }
+    let out: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(points);
+    let j: u64 = 0u64;
+    while j < points {
+        let cnt = if counts[j] == 0u32 { 1u32 } else { counts[j] };
+        let cf = cnt.to_f32();
+        out.push([
+            sums[j][0] / cf,
+            sums[j][1] / cf,
+            sums[j][2] / cf,
+            sums[j][3] / cf,
+        ]);
+        j = j + 1u64;
+    }
+    out
+}
+
+pub fn apply_object_normals(world: ba_commands.math.Mat4, channels: [NormalChannel; 3], mut colors: [[f32; 4]]) {
+    let upper = ba_commands.math.Mat4.upper3(world);
+    let to_object = match ba_commands.math.Mat3.inv(upper) {
+        .Some(m) => m,
+        .None => return,
+    };
+    let n = colors.len();
+    let i: u64 = 0u64;
+    while i < n {
+        let c = colors[i];
+        if c[3] > 0.0f32 {
+            let vx = c[0] * 2.0f32 - 1.0f32;
+            let vy = c[1] * 2.0f32 - 1.0f32;
+            let vz = c[2] * 2.0f32 - 1.0f32;
+            let v = ba_commands.math.Vec3.new(vx.to_f64(), vy.to_f64(), vz.to_f64());
+            let tv = ba_commands.math.Mat3.mul_vec(to_object, v);
+            let nn = ba_commands.math.Vec3.norm_or(tv, ba_commands.math.Vec3.zero());
+            let arr: [f32; 3] = [nn.x.to_f32(), nn.y.to_f32(), nn.z.to_f32()];
+            let nc: [f32; 4] = [c[0], c[1], c[2], c[3]];
+            let out: [f32; 4] = nc;
+            let ci: u64 = 0u64;
+            while ci < 3u64 {
+                let ch = channels[ci];
+                let axis_idx = ch.axis;
+                let comp = if axis_idx == 0u64 {
+                    arr[0]
+                } else if axis_idx == 1u64 {
+                    arr[1]
+                } else {
+                    arr[2]
+                };
+                out[ci] = comp * ch.sign * 0.5f32 + 0.5f32;
+                ci = ci + 1u64;
+            }
+            colors[i] = out;
+        }
+        i = i + 1u64;
+    }
+}
+
+priv fn rgba_to_le(rgba: [f32]) -> Vec<u8> {
+    let w = ba_commands.jv.BinWriter.new();
+    for x in rgba {
+        w.put_f32_le(x);
+    }
+    w.into_vec()
+}
+
+priv fn le_to_rgba(raw: [u8], expected_floats: u64) -> Result<Vec<f32>, str> {
+    if raw.len() != expected_floats * 4u64 {
+        return .Err("rgba byte length mismatch");
+    }
+    let out: Vec<f32> = Vec.with_capacity<f32>(expected_floats);
+    let i: u64 = 0u64;
+    while i < expected_floats {
+        out.push(ba_commands.jv.load_f32_le(raw, i * 4u64));
+        i = i + 1u64;
+    }
+    .Ok(out)
+}
+
+pub fn encode_bbk(entries: [StageEntry]) -> Vec<u8> {
+    let w = ba_commands.jv.BinWriter.new();
+    w.put_raw(BBK_MAGIC);
+    w.put_u32_le(BBK_VERSION);
+    w.put_u32_le(entries.len().to_u32());
+    for entry in entries {
+        w.lp_str(entry.name);
+        w.put_u32_le(entry.width);
+        w.put_u32_le(entry.height);
+        if entry.is_float {
+            w.put_u8(1u8);
+        } else {
+            w.put_u8(0u8);
+        }
+        w.put_raw(entry.hash);
+    }
+    w.into_vec()
+}
+
+pub fn decode_bbk(bytes: [u8]) -> Result<Vec<StageEntry>, str> {
+    let c = ba_commands.jv.BinCursor.new();
+    c.expect_magic(bytes, BBK_MAGIC)?;
+    let version = c.read_u32_le(bytes)?;
+    if version != BBK_VERSION {
+        return .Err("unsupported bake transfer index version ${version}");
+    }
+    let count = c.read_u32_le(bytes)?;
+    let entries: Vec<StageEntry> = Vec.with_capacity<StageEntry>(count.to_u64());
+    let i: u64 = 0u64;
+    let n = count.to_u64();
+    while i < n {
+        let name = c.lp_str(bytes)?;
+        let width = c.read_u32_le(bytes)?;
+        let height = c.read_u32_le(bytes)?;
+        let is_float_b = c.read_u8(bytes)?;
+        let hash = c.arr32(bytes)?;
+        entries.push(StageEntry {
+            name: name,
+            width: width,
+            height: height,
+            is_float: is_float_b != 0u8,
+            hash: hash,
+        });
+        i = i + 1u64;
+    }
+    c.expect_end(bytes)?;
+    .Ok(entries)
+}
+
+priv fn ensure_dir(dir: str) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let marker = ba_commands.path.join(dir, BBK_FILE);
+    ba_commands.path.ensure_parent(marker)
+}
+
+priv fn write_index(dir: str, bytes: [u8]) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let path = ba_commands.path.join(dir, BBK_FILE);
+    match ba_commands.path.write_atomic(path, bytes, "bbk") {
+        .Ok(_) => .Ok(()),
+        .Err(io_err) => .Err(ba_commands.jv.err_io("write", path, io_err)),
+    }
+}
+
+pub fn stage_images(e: ba_commands.dom.NativeEngine, dir: str, targets: [str]) -> Result<u64, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    ensure_dir(dir)?;
+    let entries: Vec<StageEntry> = Vec.with_capacity<StageEntry>(targets.len());
+    let slot: u64 = 0u64;
+    for name in targets {
+        if name.is_empty() {
+            continue;
+        }
+        let .Some(handle) = find_image_by_name(e, name) else {
+            continue;
+        };
+        let pixels = match e.image_pixels(handle) {
+            .Ok(p) => p,
+            .Err(err) => {
+                return .Err(invalid(ba_commands.dom.ShimError.to_str(err)));
+            },
+        };
+        let raw = rgba_to_le(pixels.rgba.view_of());
+        let bin_path = ba_commands.path.join(dir, "${slot}.bin");
+        match ba_commands.path.write_bytes(bin_path, raw.view_of()) {
+            .Ok(_) => {},
+            .Err(io_err) => {
+                return .Err(ba_commands.jv.err_io("write", bin_path, io_err));
+            },
+        };
+        let hash = ba_commands.jv.blake3_bytes(raw.view_of());
+        entries.push(StageEntry {
+            name: name.clone(),
+            width: pixels.width,
+            height: pixels.height,
+            is_float: true,
+            hash: hash,
+        });
+        slot = slot + 1u64;
+    }
+    let index_bytes = encode_bbk(entries.view_of());
+    write_index(dir, index_bytes.view_of())?;
+    .Ok(entries.len())
+}
+
+pub fn capture_scoped(e: ba_commands.dom.NativeEngine, dir: str) -> Result<u64, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    check_dirty_images(e)?;
+    let empty_entries: Vec<StageEntry> = Vec.new<StageEntry>();
+    let index_bytes = encode_bbk(empty_entries.view_of());
+    write_index(dir, index_bytes.view_of())?;
+    .Ok(0u64)
+}
+
+pub fn capture_bake_inputs(e: ba_commands.dom.NativeEngine, dir: str, targets: [str]) -> Result<u64, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    check_dirty_images(e)?;
+    stage_images(e, dir, targets)
+}
+
+pub fn restore(mut e: ba_commands.dom.NativeEngine, dir: str) -> Result<u64, ba_protocol.CommandError> needs { std.sys.Fs } {
+    restore_buffers(mut e, dir, .None)
+}
+
+pub fn restore_baked(mut e: ba_commands.dom.NativeEngine, dir: str, expected: [str]) -> Result<u64, ba_protocol.CommandError> needs { std.sys.Fs } {
+    restore_buffers(mut e, dir, .Some(expected))
+}
+
+pub fn restore_worker(mut e: ba_commands.dom.NativeEngine, dir: str) -> Result<u64, ba_protocol.CommandError> needs { std.sys.Fs } {
+    restore(mut e, dir)
+}
+
+pub fn restore_scoped(mut e: ba_commands.dom.NativeEngine, dir: str) -> Result<u64, ba_protocol.CommandError> needs { std.sys.Fs } {
+    restore(mut e, dir)
+}
+
+pub fn dirty_pixels() -> Result<bool, ba_protocol.CommandError> {
+    .Ok(false)
+}
+
+priv fn restore_buffers(mut e: ba_commands.dom.NativeEngine, dir: str, expected: Option<[str]>) -> Result<u64, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let idx_path = ba_commands.path.join(dir, BBK_FILE);
+    if !ba_commands.path.exists(idx_path) {
+        match expected {
+            .Some(exp) => {
+                if exp.len() > 0u64 {
+                    return .Err(invalid("incomplete bake transfer; expected image(s) but index ${BBK_FILE} is missing"));
+                }
+            },
+            .None => {},
+        };
+        return .Ok(0u64);
+    }
+    let bytes = match ba_commands.path.read_bytes(idx_path) {
+        .Ok(b) => b,
+        .Err(io_err) => {
+            return .Err(ba_commands.jv.err_io("read", idx_path, io_err));
+        },
+    };
+    let entries = match decode_bbk(bytes.view_of()) {
+        .Ok(entries) => entries,
+        .Err(msg) => {
+            return .Err(invalid("index: ${msg}"));
+        },
+    };
+    match expected {
+        .Some(exp) => {
+            if exp.len() != entries.len() {
+                return .Err(invalid("incomplete bake transfer; expected ${exp.len()} image(s), found ${entries.len()}"));
+            }
+            let i: u64 = 0u64;
+            while i < exp.len() {
+                if exp[i] != entries[i].name {
+                    return .Err(invalid("incomplete bake transfer; expected image '${exp[i]}' not found"));
+                }
+                i = i + 1u64;
+            }
+        },
+        .None => {},
+    };
+    if entries.is_empty() {
+        return .Ok(0u64);
+    }
+    let staged: Vec<(ba_commands.dom.Handle, u32, u32, Vec<f32>)> = Vec.with_capacity<(ba_commands.dom.Handle, u32, u32, Vec<f32>)>(entries.len());
+    let slot: u64 = 0u64;
+    for entry in entries {
+        let handle = match find_image_by_name(e, entry.name) {
+            .Some(h) => h,
+            .None => {
+                return .Err(invalid("missing target image '${entry.name}'"));
+            },
+        };
+        let bin_path = ba_commands.path.join(dir, "${slot}.bin");
+        let raw = match ba_commands.path.read_bytes(bin_path) {
+            .Ok(b) => b,
+            .Err(io_err) => {
+                return .Err(ba_commands.jv.err_io("read", bin_path, io_err));
+            },
+        };
+        let expected_floats = entry.width.to_u64() * entry.height.to_u64() * 4u64;
+        let expected_bytes = expected_floats * 4u64;
+        if raw.len() != expected_bytes {
+            return .Err(invalid("bake image '${entry.name}' byte count ${raw.len()} does not match ${expected_bytes}"));
+        }
+        let got_hash = ba_commands.jv.blake3_bytes(raw.view_of());
+        let same = true;
+        let j: u64 = 0u64;
+        while j < 32u64 {
+            if got_hash[j] != entry.hash[j] {
+                same = false;
+            }
+            j = j + 1u64;
+        }
+        if !same {
+            return .Err(invalid("bake image '${entry.name}' checksum mismatch"));
+        }
+        let rgba = match le_to_rgba(raw.view_of(), expected_floats) {
+            .Ok(v) => v,
+            .Err(msg) => {
+                return .Err(invalid(msg));
+            },
+        };
+        staged.push((handle, entry.width, entry.height, rgba));
+        slot = slot + 1u64;
+    }
+    let cp = e.checkpoint();
+    let i: u64 = 0u64;
+    while i < staged.len() {
+        let pair = staged[i].clone();
+        let handle = pair.0;
+        let w = pair.1;
+        let h = pair.2;
+        let rgba = pair.3;
+        let pixels = match ba_commands.dom.ImagePixels.new(w, h, rgba) {
+            .Ok(p) => p,
+            .Err(err) => {
+                let r: Result<(), ba_commands.dom.ShimError> = e.restore(cp.clone());
+                if r is .Err(_) {}
+                return .Err(invalid(ba_commands.dom.ShimError.to_str(err)));
+            },
+        };
+        match e.set_image_pixels(handle, pixels) {
+            .Ok(_) => {},
+            .Err(err) => {
+                let r2: Result<(), ba_commands.dom.ShimError> = e.restore(cp.clone());
+                if r2 is .Err(_) {}
+                return .Err(invalid(ba_commands.dom.ShimError.to_str(err)));
+            },
+        };
+        i = i + 1u64;
+    }
+    .Ok(staged.len())
+}
+
+pub fn execute_worker(mut ctx: ba_commands.state.CommandContext, params: std.json.Value, transfer_dir: str) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let targets = collect_targets(ctx.engine, params)?;
+    let result = ba_commands.physics.cycles_bake.handle(mut ctx, params)?;
+    let names = targets.image_names();
+    if names.len() > 0u64 {
+        stage_images(ctx.engine, transfer_dir, names.view_of())?;
+    } else {
+        capture_scoped(ctx.engine, transfer_dir)?;
+    }
+    .Ok(result)
+}

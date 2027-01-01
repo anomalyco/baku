@@ -1,0 +1,746 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.spatial.section
+
+@derive(Copy)
+priv struct Plane {
+    priv origin: ba_commands.math.Vec3
+    priv normal: ba_commands.math.Vec3
+    priv u: ba_commands.math.Vec3
+    priv v: ba_commands.math.Vec3
+}
+
+priv struct Welded {
+    priv points: Vec<ba_commands.math.Vec3>
+    priv faces: Vec<[u64; 3]>
+}
+
+priv struct Contour {
+    priv vertices: Vec<ba_commands.math.Vec2>
+    priv closed: bool
+    priv area: f64
+    priv perimeter: f64
+    priv min: ba_commands.math.Vec2
+    priv max: ba_commands.math.Vec2
+}
+
+priv fn unknown_object_error(object: str) -> ba_protocol.CommandError {
+    let err: ba_protocol.CommandError = ba_commands.core.support.validation("Unknown object: ${object}")
+    let err2: ba_protocol.CommandError = err.with_hint("Use a mesh object name listed by `scene.inspect`.")
+    err2
+}
+
+priv fn Welded.from_eval(m: ba_commands.dom.EvaluatedMesh) -> Welded {
+    let pts: Vec<ba_commands.math.Vec3> = Vec.with_capacity<ba_commands.math.Vec3>(m.positions.len())
+    let i: u64 = 0
+    while i < m.positions.len() {
+        let p = m.positions[i]
+        pts.push(ba_commands.math.Vec3.from_f32(p))
+        i += 1
+    }
+    let faces: Vec<[u64; 3]> = Vec.with_capacity<[u64; 3]>(m.triangles.len())
+    let j: u64 = 0
+    while j < m.triangles.len() {
+        let t = m.triangles[j]
+        faces.push([t[0].to_u64(), t[1].to_u64(), t[2].to_u64()])
+        j += 1
+    }
+    Welded { points: pts, faces: faces }
+}
+
+priv fn read_section_mesh(mut engine: ba_commands.dom.NativeEngine, object: str, frame: Option<i32>) -> Result<Welded, ba_protocol.CommandError> {
+    let oid = engine.object_idx(object)
+    if oid is .None {
+        return .Err(unknown_object_error(object))
+    }
+    match frame {
+        .None => {
+            let em = match engine.evaluated_mesh_named(object) {
+                .Ok(m) => m,
+                .Err(_) => return .Err(unknown_object_error(object)),
+            }
+            .Ok(Welded.from_eval(em))
+        },
+        .Some(f) => {
+            let old_frame: i32 = engine.frame()
+            let old_sub: f32 = engine.subframe()
+            let set_res = engine.frame_set_subframe(f, 0.0)
+            if set_res is .Err(e) {
+                return .Err(ba_commands.core.support.shim(e))
+            }
+            let mesh_res: Result<ba_commands.dom.EvaluatedMesh, ba_commands.dom.ShimError> = engine.evaluated_mesh_named(object)
+            let restore_res: Result<(), ba_commands.dom.ShimError> = engine.frame_set_subframe(old_frame, old_sub)
+            match mesh_res {
+                .Ok(em) => match restore_res {
+                    .Ok(_) => .Ok(Welded.from_eval(em)),
+                    .Err(e) => .Err(ba_commands.core.support.shim(e)),
+                },
+                .Err(_) => match restore_res {
+                    .Ok(_) => .Err(unknown_object_error(object)),
+                    .Err(_) => .Err(unknown_object_error(object)),
+                },
+            }
+        },
+    }
+}
+
+priv fn Plane.parse(params: std.json.Value) -> Result<Plane, ba_protocol.CommandError> {
+    let plane_opt = ba_commands.jv.get(params, "plane")
+    let (origin, normal) = match plane_opt {
+        .Some(plane_val) => {
+            let has_axis: bool = match ba_commands.jv.get(params, "axis") {
+                .Some(_) => true,
+                .None => false,
+            }
+            let has_value: bool = match ba_commands.jv.get(params, "value") {
+                .Some(_) => true,
+                .None => false,
+            }
+            if has_axis || has_value {
+                return .Err(ba_commands.core.support.validation("Specify plane or axis/value, not both"))
+            }
+            let n_opt: Option<[f64; 3]> = ba_commands.core.support.vec3_param(plane_val, "normal")?
+            let n_arr = match n_opt {
+                .Some(a) => a,
+                .None => return .Err(ba_commands.core.support.validation("Missing plane.normal")),
+            }
+            let n_raw = ba_commands.math.Vec3.from_arr(n_arr)
+            let m_abs: f64 = std.f64.max(std.f64.max(std.f64.abs(n_raw.x), std.f64.abs(n_raw.y)), std.f64.abs(n_raw.z))
+            if m_abs <= 0.0 || !std.f64.is_finite(m_abs) {
+                return .Err(ba_commands.core.support.validation("Expected a nonzero plane normal"))
+            }
+            let n_scaled = ba_commands.math.Vec3.div_s(n_raw, m_abs)
+            let n_len: f64 = ba_commands.math.Vec3.len(n_scaled)
+            if n_len <= 0.0 || !std.f64.is_finite(n_len) {
+                return .Err(ba_commands.core.support.validation("Expected a nonzero plane normal"))
+            }
+            let n = ba_commands.math.Vec3.div_s(n_scaled, n_len)
+            let o_opt: Option<[f64; 3]> = ba_commands.core.support.vec3_param(plane_val, "origin")?
+            let o_arr = match o_opt {
+                .Some(a) => a,
+                .None => return .Err(ba_commands.core.support.validation("Missing plane.origin")),
+            }
+            (ba_commands.math.Vec3.from_arr(o_arr), n)
+        },
+        .None => {
+            let axis_name = match ba_commands.jv.str_at(params, "axis") {
+                .Some(s) => s,
+                .None => "z",
+            }
+            let n = match axis_name {
+                "x" => ba_commands.math.Vec3.new(1.0, 0.0, 0.0),
+                "y" => ba_commands.math.Vec3.new(0.0, 1.0, 0.0),
+                "z" => ba_commands.math.Vec3.new(0.0, 0.0, 1.0),
+                _ => return .Err(ba_commands.core.support.validation("Invalid axis")),
+            }
+            let value = match ba_commands.jv.f64_at(params, "value") {
+                .Some(v) => v,
+                .None => 0.0,
+            }
+            (ba_commands.math.Vec3.scale(n, value), n)
+        },
+    }
+    let axis = if std.f64.abs(normal.x) < 0.9 {
+        ba_commands.math.Vec3.new(1.0, 0.0, 0.0)
+    } else {
+        ba_commands.math.Vec3.new(0.0, 1.0, 0.0)
+    }
+    let cross = ba_commands.math.Vec3.cross(normal, axis)
+    let v = ba_commands.math.Vec3.norm_or(cross, ba_commands.math.Vec3.new(1.0, 0.0, 0.0))
+    let u = ba_commands.math.Vec3.cross(v, normal)
+    .Ok(Plane { origin: origin, normal: normal, u: u, v: v })
+}
+
+priv fn crosses_right(a: ba_commands.math.Vec2, b: ba_commands.math.Vec2, p: ba_commands.math.Vec2) -> bool {
+    let straddles: bool = (a.y > p.y) != (b.y > p.y)
+    if !straddles {
+        return false
+    }
+    p.x < a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y)
+}
+
+priv fn edge_less(a: [u64; 2], b: [u64; 2]) -> bool {
+    if a[0] != b[0] {
+        return a[0] < b[0]
+    }
+    a[1] < b[1]
+}
+
+priv fn sort_edges(mut edges: Vec<[u64; 2]>) {
+    let n = edges.len()
+    let i: u64 = 1
+    while i < n {
+        let cur = edges[i]
+        let j: u64 = i
+        while j > 0 && edge_less(cur, edges[j - 1]) {
+            let prev = edges[j - 1]
+            edges[j] = prev
+            j -= 1
+        }
+        edges[j] = cur
+        i += 1
+    }
+}
+
+priv fn angle_of(v: ba_commands.math.Vec2) -> f64 {
+    let t: f64 = std.f64.atan2(v.y, v.x)
+    if t > 0.0 {
+        t
+    } else {
+        t + std.f64.TAU
+    }
+}
+
+priv fn vec2_len_sq(v: ba_commands.math.Vec2) -> f64 {
+    v.x * v.x + v.y * v.y
+}
+
+priv fn ray_less(points: Vec<ba_commands.math.Vec2>, p: ba_commands.math.Vec2, a: u64, b: u64) -> bool {
+    let da = ba_commands.math.Vec2.sub(points[a], p)
+    let db = ba_commands.math.Vec2.sub(points[b], p)
+    let ta: f64 = angle_of(da)
+    let tb: f64 = angle_of(db)
+    if ta < tb {
+        return true
+    }
+    if ta > tb {
+        return false
+    }
+    vec2_len_sq(da) < vec2_len_sq(db)
+}
+
+priv fn replace_neighbor(mut xs: Vec<u64>, old: u64, new_v: u64) {
+    let k: u64 = 0
+    let done: bool = false
+    while k < xs.len() {
+        if !done && xs[k] == old {
+            xs[k] = new_v
+            done = true
+        }
+        k += 1
+    }
+}
+
+priv fn find_in_vec(xs: Vec<u64>, needle: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < xs.len() {
+        if xs[i] == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn split_saddles(mut points: Vec<ba_commands.math.Vec2>, mut graph: Vec<Vec<u64>>) {
+    let n0: u64 = graph.len()
+    let i: u64 = 0
+    while i < n0 {
+        if graph[i].len() >= 4 && graph[i].len() % 2 == 0 {
+            let p = points[i]
+            let filled: bool = false
+            let a: u64 = 0
+            while a < graph.len() {
+                if a != i {
+                    let bi: u64 = 0
+                    while bi < graph[a].len() {
+                        let b = graph[a][bi]
+                        if b > a && b != i && crosses_right(points[a], points[b], p) {
+                            filled = !filled
+                        }
+                        bi += 1
+                    }
+                }
+                a += 1
+            }
+            let rays: Vec<u64> = graph[i].clone()
+            graph[i] = Vec.new<u64>()
+            let r_idx: u64 = 1
+            while r_idx < rays.len() {
+                let cur = rays[r_idx]
+                let j: u64 = r_idx
+                while j > 0 && ray_less(points, p, cur, rays[j - 1]) {
+                    let prev = rays[j - 1]
+                    rays[j] = prev
+                    j -= 1
+                }
+                rays[j] = cur
+                r_idx += 1
+            }
+            if filled {
+                let rl: u64 = rays.len()
+                if rl > 1 {
+                    let last = rays[rl - 1]
+                    let k: u64 = rl - 1
+                    while k > 0 {
+                        rays[k] = rays[k - 1]
+                        k -= 1
+                    }
+                    rays[0] = last
+                }
+            }
+            if rays.len() >= 2 {
+                graph[i].push(rays[0])
+                graph[i].push(rays[1])
+            }
+            let pair_pos: u64 = 2
+            while pair_pos + 1 < rays.len() {
+                let a_ray = rays[pair_pos]
+                let b_ray = rays[pair_pos + 1]
+                let copy: u64 = points.len()
+                points.push(ba_commands.math.Vec2.new(p.x, p.y))
+                graph.push(Vec.new<u64>())
+                graph[copy].push(a_ray)
+                graph[copy].push(b_ray)
+                replace_neighbor(mut graph[a_ray], i, copy)
+                replace_neighbor(mut graph[b_ray], i, copy)
+                pair_pos += 2
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn Plane.slice(p: Plane, mesh: Welded) -> Result<Vec<Contour>, ba_protocol.CommandError> {
+    let n_points: u64 = mesh.points.len()
+    let d: Vec<f64> = Vec.with_capacity<f64>(n_points)
+    let i: u64 = 0
+    while i < n_points {
+        let rel = ba_commands.math.Vec3.sub(mesh.points[i], p.origin)
+        let sum: f64 = ba_commands.math.Vec3.dot(rel, p.normal)
+        let abs_sum: f64 = std.f64.abs(rel.x) + std.f64.abs(rel.y) + std.f64.abs(rel.z)
+        let eps: f64 = 4.0 * std.f64.EPSILON * abs_sum
+        if std.f64.abs(sum) <= eps {
+            d.push(0.0)
+        } else {
+            d.push(sum)
+        }
+        i += 1
+    }
+    let di: u64 = 0
+    while di < d.len() {
+        if !std.f64.is_finite(d[di]) {
+            return .Err(ba_commands.core.support.validation("Plane distance overflow"))
+        }
+        di += 1
+    }
+    let ids: std.BTreeMap<(u64, u64), u64> = std.BTreeMap.new<(u64, u64), u64>()
+    let points: Vec<ba_commands.math.Vec2> = Vec.new<ba_commands.math.Vec2>()
+    let edges: Vec<[u64; 2]> = Vec.new<[u64; 2]>()
+    let fi: u64 = 0
+    while fi < mesh.faces.len() {
+        let face = mesh.faces[fi]
+        let below = [d[face[0]] < 0.0, d[face[1]] < 0.0, d[face[2]] < 0.0]
+        if below[0] == below[1] && below[1] == below[2] {
+            fi += 1
+            continue
+        }
+        let ends: [u64; 2] = [0u64, 0u64]
+        let count: u64 = 0
+        let k: u64 = 0
+        while k < 3 {
+            let j = (k + 1) % 3
+            if below[j] != below[k] {
+                let (a, b) = if below[k] {
+                    (face[k], face[j])
+                } else {
+                    (face[j], face[k])
+                }
+                let key: (u64, u64) = if d[b] == 0.0 { (b, b) } else { (a, b) }
+                let existing = ids.get_cloned(key)
+                let idx: u64 = match existing {
+                    .Some(v) => v,
+                    .None => {
+                        let pos3 = if a == key.0 {
+                            let t: f64 = d[a] / (d[a] - d[b])
+                            ba_commands.math.Vec3.lerp(mesh.points[a], mesh.points[b], t)
+                        } else {
+                            mesh.points[b]
+                        }
+                        let rel = ba_commands.math.Vec3.sub(pos3, p.origin)
+                        let q = ba_commands.math.Vec2.new(
+                            ba_commands.math.Vec3.dot(rel, p.u),
+                            ba_commands.math.Vec3.dot(rel, p.v),
+                        )
+                        let new_idx: u64 = points.len()
+                        points.push(q)
+                        let stored: u64 = new_idx
+                        ids.insert(move key, move stored)
+                        new_idx
+                    },
+                }
+                ends[count] = idx
+                count += 1
+            }
+            k += 1
+        }
+        if ends[0] != ends[1] {
+            let e = if ends[0] < ends[1] {
+                [ends[0], ends[1]]
+            } else {
+                [ends[1], ends[0]]
+            }
+            edges.push(e)
+        }
+        fi += 1
+    }
+    sort_edges(mut edges)
+    let graph: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(points.len())
+    let gi: u64 = 0
+    while gi < points.len() {
+        graph.push(Vec.new<u64>())
+        gi += 1
+    }
+    let ei: u64 = 0
+    while ei < edges.len() {
+        let start = ei
+        while ei < edges.len() && edges[ei][0] == edges[start][0] && edges[ei][1] == edges[start][1] {
+            ei += 1
+        }
+        let group_len = ei - start
+        if group_len % 2 == 1 {
+            let a = edges[start][0]
+            let b = edges[start][1]
+            graph[a].push(b)
+            graph[b].push(a)
+        }
+    }
+    split_saddles(mut points, mut graph)
+    let contours: Vec<Contour> = Vec.new<Contour>()
+    let position: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(points.len())
+    let pi: u64 = 0
+    while pi < points.len() {
+        position.push(.None)
+        pi += 1
+    }
+    let odd_i: u64 = 0
+    while odd_i < 2 {
+        let odd: bool = odd_i == 0
+        let start: u64 = 0
+        while start < graph.len() {
+            while graph[start].len() > 0 && ((graph[start].len() % 2 == 1) == odd) {
+                let path: Vec<u64> = Vec.new<u64>()
+                path.push(start)
+                position[start] = .Some(0u64)
+                let i_node: u64 = start
+                loop {
+                    let next_opt: Option<u64> = if graph[i_node].len() > 0 {
+                        let node_len: u64 = graph[i_node].len()
+                        let picked: u64 = graph[i_node][node_len - 1]
+                        graph[i_node].truncate(node_len - 1)
+                        .Some(picked)
+                    } else {
+                        .None
+                    }
+                    match next_opt {
+                        .None => break,
+                        .Some(j) => {
+                            let reverse_pos: Option<u64> = find_in_vec(graph[j], i_node)
+                            match reverse_pos {
+                                .Some(rp) => {
+                                    let last_idx: u64 = graph[j].len() - 1
+                                    if rp != last_idx {
+                                        let tmp = graph[j][rp]
+                                        let last_val = graph[j][last_idx]
+                                        graph[j][rp] = last_val
+                                        graph[j][last_idx] = tmp
+                                    }
+                                    let gj_len: u64 = graph[j].len()
+                                    graph[j].truncate(gj_len - 1)
+                                },
+                                .None => {
+                                    let keep: bool = true
+                                    if !keep {
+                                        let _ = graph[j].len()
+                                    }
+                                },
+                            }
+                            let pos_opt = position[j]
+                            match pos_opt {
+                                .Some(k) => {
+                                    let vertices: Vec<ba_commands.math.Vec2> = Vec.with_capacity<ba_commands.math.Vec2>(path.len() - k)
+                                    let vk: u64 = k
+                                    while vk < path.len() {
+                                        let v = path[vk]
+                                        vertices.push(points[v])
+                                        vk += 1
+                                    }
+                                    contours.push(Contour.new(move vertices, true))
+                                    let drain_start: u64 = k + 1
+                                    while path.len() > drain_start {
+                                        let path_len: u64 = path.len()
+                                        let removed: u64 = path[path_len - 1]
+                                        path.truncate(path_len - 1)
+                                        position[removed] = .None
+                                    }
+                                },
+                                .None => {
+                                    position[j] = .Some(path.len())
+                                    path.push(j)
+                                },
+                            }
+                            i_node = j
+                        },
+                    }
+                }
+                if path.len() > 1 {
+                    let vertices: Vec<ba_commands.math.Vec2> = Vec.with_capacity<ba_commands.math.Vec2>(path.len())
+                    let vi: u64 = 0
+                    while vi < path.len() {
+                        let v = path[vi]
+                        vertices.push(points[v])
+                        vi += 1
+                    }
+                    contours.push(Contour.new(move vertices, false))
+                }
+                let ci: u64 = 0
+                while ci < path.len() {
+                    let v = path[ci]
+                    position[v] = .None
+                    ci += 1
+                }
+            }
+            start += 1
+        }
+        odd_i += 1
+    }
+    .Ok(contours)
+}
+
+priv fn reverse_vec2(mut xs: Vec<ba_commands.math.Vec2>) {
+    let n: u64 = xs.len()
+    let i: u64 = 0
+    let j: u64 = n
+    while i < j {
+        j -= 1
+        if i >= j {
+            break
+        }
+        let ax: f64 = xs[i].x
+        let ay: f64 = xs[i].y
+        let bx: f64 = xs[j].x
+        let by: f64 = xs[j].y
+        xs[i] = ba_commands.math.Vec2.new(bx, by)
+        xs[j] = ba_commands.math.Vec2.new(ax, ay)
+        i += 1
+    }
+}
+
+priv fn Contour.new(move vertices: Vec<ba_commands.math.Vec2>, closed: bool) -> Contour {
+    let origin = vertices[0]
+    let min_p = origin
+    let max_p = origin
+    let area: f64 = 0.0
+    let perimeter: f64 = 0.0
+    let i: u64 = 0
+    while i < vertices.len() {
+        let p = vertices[i]
+        min_p = ba_commands.math.Vec2.min(min_p, p)
+        max_p = ba_commands.math.Vec2.max(max_p, p)
+        if i > 0 || closed {
+            let q_idx: u64 = if i == 0 { vertices.len() - 1 } else { i - 1 }
+            let q = vertices[q_idx]
+            perimeter += ba_commands.math.Vec2.dist(p, q)
+            area += ba_commands.math.Vec2.cross(
+                ba_commands.math.Vec2.sub(q, origin),
+                ba_commands.math.Vec2.sub(p, origin),
+            )
+        }
+        i += 1
+    }
+    let final_area: f64 = if closed { area * 0.5 } else { 0.0 }
+    Contour {
+        vertices: vertices,
+        closed: closed,
+        area: final_area,
+        perimeter: perimeter,
+        min: min_p,
+        max: max_p,
+    }
+}
+
+priv fn Contour.encloses(c: Contour, other: Contour) -> bool {
+    if !c.closed {
+        return false
+    }
+    let c_abs: f64 = std.f64.abs(c.area)
+    let o_abs: f64 = std.f64.abs(other.area)
+    if c_abs <= o_abs {
+        return false
+    }
+    if !(c.min.x <= other.min.x && c.min.y <= other.min.y && c.max.x >= other.max.x && c.max.y >= other.max.y) {
+        return false
+    }
+    if other.vertices.len() < 2 || c.vertices.len() == 0 {
+        return false
+    }
+    let first = other.vertices[0]
+    let second = other.vertices[1]
+    let p = ba_commands.math.Vec2.scale(ba_commands.math.Vec2.add(first, second), 0.5)
+    let inside: bool = false
+    let a = c.vertices[c.vertices.len() - 1]
+    let idx: u64 = 0
+    while idx < c.vertices.len() {
+        let b = c.vertices[idx]
+        if crosses_right(a, b, p) {
+            inside = !inside
+        }
+        a = b
+        idx += 1
+    }
+    inside
+}
+
+priv fn bounds4(min_v: ba_commands.math.Vec2, max_v: ba_commands.math.Vec2) -> [f64; 4] {
+    [min_v.x, min_v.y, max_v.x, max_v.y]
+}
+
+pub fn handle_section(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let object = match ba_commands.core.support.str_param(params, "object") {
+        .Some(s) => s,
+        .None => "",
+    }
+    let plane = Plane.parse(params)?
+    let frame: Option<i32> = match ba_commands.jv.get(params, "frame") {
+        .None => .None,
+        .Some(fv) => match fv {
+            .Null => .None,
+            _ => {
+                let f_opt = ba_commands.core.support.i64_param(params, "frame")
+                match f_opt {
+                    .Some(f) => {
+                        let limit: i64 = ba_commands.core.geom.select.FRAME_LIMIT
+                        let neg_limit: i64 = -limit
+                        if f >= neg_limit && f <= limit {
+                            .Some(f.to_i32())
+                        } else {
+                            return .Err(ba_commands.core.support.validation("Expected a valid integer frame"))
+                        }
+                    },
+                    .None => return .Err(ba_commands.core.support.validation("Expected a valid integer frame")),
+                }
+            },
+        },
+    }
+    let mesh = read_section_mesh(mut ctx.engine, object, frame)?
+    let raw_contours: Vec<Contour> = plane.slice(mesh)?
+    let contours: Vec<Contour> = Vec.new<Contour>()
+    while raw_contours.len() > 0 {
+        let rc_len: u64 = raw_contours.len()
+        let c = raw_contours[rc_len - 1].clone()
+        raw_contours.truncate(rc_len - 1)
+        if !c.closed || c.area != 0.0 {
+            contours.push(c)
+        }
+    }
+    let order: Vec<u64> = Vec.new<u64>()
+    let oi: u64 = 0
+    while oi < contours.len() {
+        let key: f64 = std.f64.abs(contours[oi].area)
+        let pos: u64 = order.len()
+        order.push(oi)
+        let j: u64 = pos
+        while j > 0 && std.f64.abs(contours[order[j - 1]].area) < key {
+            let prev = order[j - 1]
+            order[j] = prev
+            j -= 1
+        }
+        order[j] = oi
+        oi += 1
+    }
+    let min_v = ba_commands.math.Vec2.new(std.f64.MAX, std.f64.MAX)
+    let max_v = ba_commands.math.Vec2.new(std.f64.MIN, std.f64.MIN)
+    let area_sum: f64 = 0.0
+    let perimeter_sum: f64 = 0.0
+    let open: u64 = 0
+    let loops: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let pos_i: u64 = 0
+    while pos_i < order.len() {
+        let ci = order[pos_i]
+        let per: f64 = contours[ci].perimeter
+        let a0: f64 = contours[ci].area
+        if !std.f64.is_finite(per) || !std.f64.is_finite(a0) {
+            return .Err(ba_commands.core.support.validation("Section coordinates overflow"))
+        }
+        let final_area: f64 = a0
+        let kind: str = if !contours[ci].closed {
+            open += 1
+            "open"
+        } else {
+            let count: u64 = 0
+            let q: u64 = 0
+            while q < pos_i {
+                let other_i = order[q]
+                if contours[other_i].encloses(contours[ci]) {
+                    count += 1
+                }
+                q += 1
+            }
+            let hole: bool = count % 2 == 1
+            if hole != (final_area < 0.0) {
+                reverse_vec2(mut contours[ci].vertices)
+                final_area = -final_area
+                contours[ci].area = final_area
+            }
+            area_sum += final_area
+            if hole { "hole" } else { "outer" }
+        }
+        min_v = ba_commands.math.Vec2.min(min_v, contours[ci].min)
+        max_v = ba_commands.math.Vec2.max(max_v, contours[ci].max)
+        perimeter_sum += per
+        let verts: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(contours[ci].vertices.len())
+        let vi: u64 = 0
+        while vi < contours[ci].vertices.len() {
+            let p2 = contours[ci].vertices[vi]
+            verts.push(ba_commands.jv.f64_2_v([p2.x, p2.y]))
+            vi += 1
+        }
+        let loop_obj = ba_commands.jv.obj()
+        let v_kind = ba_commands.jv.str_v(kind)
+        ba_commands.jv.set(mut loop_obj, "kind", move v_kind)
+        let v_closed = ba_commands.jv.bool_v(contours[ci].closed)
+        ba_commands.jv.set(mut loop_obj, "closed", move v_closed)
+        let v_area = ba_commands.jv.f64_v(final_area)
+        ba_commands.jv.set(mut loop_obj, "area", move v_area)
+        let v_per = ba_commands.jv.f64_v(per)
+        ba_commands.jv.set(mut loop_obj, "perimeter", move v_per)
+        let b2 = bounds4(contours[ci].min, contours[ci].max)
+        let v_b2 = ba_commands.jv.f64_4_v(b2)
+        ba_commands.jv.set(mut loop_obj, "bounds_2d", move v_b2)
+        let v_verts = ba_commands.jv.list_v(move verts)
+        ba_commands.jv.set(mut loop_obj, "vertices", move v_verts)
+        loops.push(loop_obj)
+        pos_i += 1
+    }
+    if !std.f64.is_finite(area_sum) || !std.f64.is_finite(perimeter_sum) {
+        return .Err(ba_commands.core.support.validation("Section coordinates overflow"))
+    }
+    let out = ba_commands.jv.obj()
+    let v_object = ba_commands.jv.str_v(object)
+    ba_commands.jv.set(mut out, "object", move v_object)
+    let plane_obj = ba_commands.jv.obj()
+    let v_origin = ba_commands.jv.f64_3_v([plane.origin.x, plane.origin.y, plane.origin.z])
+    ba_commands.jv.set(mut plane_obj, "origin", move v_origin)
+    let v_normal = ba_commands.jv.f64_3_v([plane.normal.x, plane.normal.y, plane.normal.z])
+    ba_commands.jv.set(mut plane_obj, "normal", move v_normal)
+    let v_u = ba_commands.jv.f64_3_v([plane.u.x, plane.u.y, plane.u.z])
+    ba_commands.jv.set(mut plane_obj, "u", move v_u)
+    let v_v = ba_commands.jv.f64_3_v([plane.v.x, plane.v.y, plane.v.z])
+    ba_commands.jv.set(mut plane_obj, "v", move v_v)
+    ba_commands.jv.set(mut out, "plane", move plane_obj)
+    let v_area_sum = ba_commands.jv.f64_v(area_sum)
+    ba_commands.jv.set(mut out, "area", move v_area_sum)
+    let v_perimeter_sum = ba_commands.jv.f64_v(perimeter_sum)
+    ba_commands.jv.set(mut out, "perimeter", move v_perimeter_sum)
+    let has_loops: bool = loops.len() > 0
+    let bounds_val: std.json.Value = if has_loops {
+        ba_commands.jv.f64_4_v(bounds4(min_v, max_v))
+    } else {
+        ba_commands.jv.null_v()
+    }
+    let v_loops = ba_commands.jv.list_v(move loops)
+    ba_commands.jv.set(mut out, "loops", move v_loops)
+    let v_open = ba_commands.jv.u64_v(open)
+    ba_commands.jv.set(mut out, "open_chains", move v_open)
+    ba_commands.jv.set(mut out, "bounds_2d", move bounds_val)
+    .Ok(out)
+}

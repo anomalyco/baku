@@ -1,0 +1,698 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.tests.render_farm
+
+priv fn mk_tmp(tag: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let base = std.sys.Env.var("TMPDIR") ?? ba_protocol.temp_dir()
+    let pid = std.sys.Process.pid()
+    let ns = std.sys.Clock.now()
+    let dir = ba_commands.path.join(base, "bacmd-${tag}-${pid}-${ns}")
+    let _: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+priv fn add_cube(mut ctx: ba_commands.state.CommandContext, name: str, size: f32) -> bool {
+    let mh_r = ctx.engine.create(.Mesh, name)
+    let mh = match mh_r { .Ok(h) => h, .Err(_) => return false }
+    let geom = ba_commands.dom.MeshGeometry.make_cube(size)
+    let mr = ctx.engine.mesh_replace(mh, geom)
+    match mr { .Ok(_) => (), .Err(_) => return false }
+    let oh_r = ctx.engine.create_object(name, .Some(mh))
+    match oh_r { .Ok(_) => (), .Err(_) => return false }
+    true
+}
+
+priv fn add_camera(mut ctx: ba_commands.state.CommandContext, name: str) -> bool {
+    let h_r = ctx.engine.create(.Camera, name)
+    let h = match h_r { .Ok(v) => v, .Err(_) => return false }
+    let oh_r = ctx.engine.create_object(name, .Some(h))
+    match oh_r { .Ok(_) => (), .Err(_) => return false }
+    true
+}
+
+priv fn has_substring(s: str, needle: str) -> bool {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0u64 { return true }
+    if m > n { return false }
+    let last = n - m + 1u64
+    for i in 0u64..last {
+        if s[i..(i + m)] == needle { return true }
+    }
+    false
+}
+
+test "render_frame_png_lit_cube" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("frame-png")
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        assert add_cube(mut ctx, "Cube", 1.0f32)
+        assert add_camera(mut ctx, "Camera")
+        let out_png = ba_commands.path.join(dir, "frame.png")
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "path", ba_commands.jv.str_v(out_png))
+        ba_commands.jv.set(mut p, "width", ba_commands.jv.i64_v(64i64))
+        ba_commands.jv.set(mut p, "height", ba_commands.jv.i64_v(48i64))
+        ba_commands.jv.set(mut p, "samples", ba_commands.jv.i64_v(1i64))
+        ba_commands.jv.set(mut p, "frame", ba_commands.jv.i64_v(1i64))
+        let reg = ba_commands.HandlerRegistry.new()
+        let r = reg.dispatch_ctx("render.frame", p, mut ctx)
+        let .Ok(_) = r else { assert false; return }
+        assert ba_commands.path.exists(out_png)
+        let bres = ba_commands.path.read_bytes(out_png)
+        let bytes = match bres { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert ba_commands.codec.img.is_png(bytes.view_of())
+        let der = ba_commands.codec.img.decode_png_rgba8(bytes.view_of())
+        let img = match der { .Ok(i) => i, .Err(_) => { assert false; return } }
+        assert img.width == 64u32
+        assert img.height == 48u32
+        let bright = false
+        for y in 0u32..img.height {
+            for x in 0u32..img.width {
+                let px = img.get_px(x, y)
+                if px[0] > 0u8 || px[1] > 0u8 || px[2] > 0u8 {
+                    bright = true
+                }
+            }
+        }
+        assert bright
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "render_frame_exr_multilayer_passes" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("frame-exr")
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        assert add_cube(mut ctx, "Cube", 1.0f32)
+        assert add_camera(mut ctx, "Camera")
+        let out_exr = ba_commands.path.join(dir, "frame.exr")
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "path", ba_commands.jv.str_v(out_exr))
+        ba_commands.jv.set(mut p, "width", ba_commands.jv.i64_v(32i64))
+        ba_commands.jv.set(mut p, "height", ba_commands.jv.i64_v(24i64))
+        ba_commands.jv.set(mut p, "samples", ba_commands.jv.i64_v(1i64))
+        ba_commands.jv.set(mut p, "file_format", ba_commands.jv.str_v("OPEN_EXR_MULTILAYER"))
+        let plist = Vec.new<std.json.Value>()
+        plist.push(ba_commands.jv.str_v("Depth"))
+        plist.push(ba_commands.jv.str_v("Normal"))
+        ba_commands.jv.set(mut p, "passes", ba_commands.jv.list_v(move plist))
+        let reg = ba_commands.HandlerRegistry.new()
+        let r = reg.dispatch_ctx("render.frame", p, mut ctx)
+        let .Ok(_) = r else { assert false; return }
+        assert ba_commands.path.exists(out_exr)
+        let bres = ba_commands.path.read_bytes(out_exr)
+        let bytes = match bres { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert ba_commands.codec.img.is_exr(bytes.view_of())
+        let dr = ba_commands.codec.img.exr_dims(bytes.view_of())
+        let dims = match dr { .Ok(d) => d, .Err(_) => { assert false; return } }
+        assert dims.0 == 32u32
+        assert dims.1 == 24u32
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "render_frame_passes_on_png_rejected" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("frame-png-passes")
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        assert add_cube(mut ctx, "Cube", 1.0f32)
+        assert add_camera(mut ctx, "Camera")
+        let out_png = ba_commands.path.join(dir, "frame.png")
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "path", ba_commands.jv.str_v(out_png))
+        ba_commands.jv.set(mut p, "width", ba_commands.jv.i64_v(32i64))
+        ba_commands.jv.set(mut p, "height", ba_commands.jv.i64_v(24i64))
+        ba_commands.jv.set(mut p, "samples", ba_commands.jv.i64_v(1i64))
+        ba_commands.jv.set(mut p, "file_format", ba_commands.jv.str_v("PNG"))
+        let plist = Vec.new<std.json.Value>()
+        plist.push(ba_commands.jv.str_v("Depth"))
+        ba_commands.jv.set(mut p, "passes", ba_commands.jv.list_v(move plist))
+        let reg = ba_commands.HandlerRegistry.new()
+        let r = reg.dispatch_ctx("render.frame", p, mut ctx)
+        match r { .Ok(_) => assert false, .Err(_) => () }
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "render_frame_film_transparent_corner" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("frame-trans")
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        assert add_camera(mut ctx, "Camera")
+        let out_png = ba_commands.path.join(dir, "frame.png")
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "path", ba_commands.jv.str_v(out_png))
+        ba_commands.jv.set(mut p, "width", ba_commands.jv.i64_v(64i64))
+        ba_commands.jv.set(mut p, "height", ba_commands.jv.i64_v(48i64))
+        ba_commands.jv.set(mut p, "samples", ba_commands.jv.i64_v(1i64))
+        ba_commands.jv.set(mut p, "film_transparent", ba_commands.jv.bool_v(true))
+        let reg = ba_commands.HandlerRegistry.new()
+        let r = reg.dispatch_ctx("render.frame", p, mut ctx)
+        let .Ok(_) = r else { assert false; return }
+        let bres = ba_commands.path.read_bytes(out_png)
+        let bytes = match bres { .Ok(b) => b, .Err(_) => { assert false; return } }
+        let der = ba_commands.codec.img.decode_png_rgba8(bytes.view_of())
+        let img = match der { .Ok(i) => i, .Err(_) => { assert false; return } }
+        let corner = img.get_px(0u32, 0u32)
+        assert corner[3] == 0u8
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "render_frame_preset_workbench" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("frame-wb")
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        assert add_cube(mut ctx, "Cube", 1.0f32)
+        assert add_camera(mut ctx, "Camera")
+        let out_png = ba_commands.path.join(dir, "frame.png")
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "path", ba_commands.jv.str_v(out_png))
+        ba_commands.jv.set(mut p, "preset", ba_commands.jv.str_v("workbench"))
+        ba_commands.jv.set(mut p, "width", ba_commands.jv.i64_v(48i64))
+        ba_commands.jv.set(mut p, "height", ba_commands.jv.i64_v(36i64))
+        let reg = ba_commands.HandlerRegistry.new()
+        let r = reg.dispatch_ctx("render.frame", p, mut ctx)
+        let .Ok(_) = r else { assert false; return }
+        assert ba_commands.path.exists(out_png)
+        let bres = ba_commands.path.read_bytes(out_png)
+        let bytes = match bres { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert ba_commands.codec.img.is_png(bytes.view_of())
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "render_frame_checkpoint_restores_scene_state" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("frame-ckpt")
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        assert add_cube(mut ctx, "Cube", 1.0f32)
+        assert add_camera(mut ctx, "Camera")
+        let f_before = ctx.engine.frame()
+        let out_png = ba_commands.path.join(dir, "frame.png")
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "path", ba_commands.jv.str_v(out_png))
+        ba_commands.jv.set(mut p, "width", ba_commands.jv.i64_v(32i64))
+        ba_commands.jv.set(mut p, "height", ba_commands.jv.i64_v(24i64))
+        ba_commands.jv.set(mut p, "samples", ba_commands.jv.i64_v(1i64))
+        ba_commands.jv.set(mut p, "frame", ba_commands.jv.i64_v(5i64))
+        let reg = ba_commands.HandlerRegistry.new()
+        let r = reg.dispatch_ctx("render.frame", p, mut ctx)
+        let .Ok(_) = r else { assert false; return }
+        let f_after = ctx.engine.frame()
+        assert f_before == f_after
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "render_frame_reference_comparison_ok" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("frame-ref")
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        assert add_cube(mut ctx, "Cube", 1.0f32)
+        assert add_camera(mut ctx, "Camera")
+        let ref_png = ba_commands.path.join(dir, "ref.png")
+        let out1 = ba_commands.path.join(dir, "out1.png")
+        let out2 = ba_commands.path.join(dir, "out2.png")
+        let p1 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p1, "path", ba_commands.jv.str_v(ref_png))
+        ba_commands.jv.set(mut p1, "width", ba_commands.jv.i64_v(32i64))
+        ba_commands.jv.set(mut p1, "height", ba_commands.jv.i64_v(24i64))
+        ba_commands.jv.set(mut p1, "samples", ba_commands.jv.i64_v(1i64))
+        ba_commands.jv.set(mut p1, "frame", ba_commands.jv.i64_v(1i64))
+        let reg1 = ba_commands.HandlerRegistry.new()
+        let r1 = reg1.dispatch_ctx("render.frame", p1, mut ctx)
+        let .Ok(_) = r1 else { assert false; return }
+        assert ba_commands.path.exists(ref_png)
+        let p2 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p2, "path", ba_commands.jv.str_v(out2))
+        ba_commands.jv.set(mut p2, "reference", ba_commands.jv.str_v(ref_png))
+        ba_commands.jv.set(mut p2, "width", ba_commands.jv.i64_v(32i64))
+        ba_commands.jv.set(mut p2, "height", ba_commands.jv.i64_v(24i64))
+        ba_commands.jv.set(mut p2, "samples", ba_commands.jv.i64_v(1i64))
+        ba_commands.jv.set(mut p2, "frame", ba_commands.jv.i64_v(1i64))
+        let reg2 = ba_commands.HandlerRegistry.new()
+        let r2 = reg2.dispatch_ctx("render.frame", p2, mut ctx)
+        let .Ok(_) = r2 else { assert false; return }
+        assert ba_commands.path.exists(out2)
+        // overwriting the reference with the same path is rejected
+        let p3 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p3, "path", ba_commands.jv.str_v(ref_png))
+        ba_commands.jv.set(mut p3, "reference", ba_commands.jv.str_v(ref_png))
+        ba_commands.jv.set(mut p3, "width", ba_commands.jv.i64_v(32i64))
+        ba_commands.jv.set(mut p3, "height", ba_commands.jv.i64_v(24i64))
+        ba_commands.jv.set(mut p3, "samples", ba_commands.jv.i64_v(1i64))
+        let reg3 = ba_commands.HandlerRegistry.new()
+        let r3 = reg3.dispatch_ctx("render.frame", p3, mut ctx)
+        match r3 { .Ok(_) => assert false, .Err(_) => () }
+        let _ = out1
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "render_contact_sheet_from_four_pngs" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("sheet-files")
+        let paths = Vec.new<std.json.Value>()
+        for i in 0u32..4u32 {
+            let g = i.to_u8() * 40u8
+            let img = ba_commands.codec.img.Rgba8.filled(32u32, 32u32, [g, 100u8, 200u8, 255u8])
+            let enc = ba_commands.codec.img.encode_png_rgba8(img)
+            let bytes = match enc { .Ok(b) => b, .Err(_) => { assert false; return } }
+            let cp = ba_commands.path.join(dir, "cell-${i}.png")
+            let wr = ba_commands.path.write_bytes(cp, bytes.view_of())
+            match wr { .Ok(_) => (), .Err(_) => { assert false; return } }
+            paths.push(ba_commands.jv.str_v(cp))
+        }
+        let out = ba_commands.path.join(dir, "sheet.png")
+        let params = ba_commands.jv.obj()
+        ba_commands.jv.set(mut params, "path", ba_commands.jv.str_v(out))
+        ba_commands.jv.set(mut params, "images", ba_commands.jv.list_v(move paths))
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let reg = ba_commands.HandlerRegistry.new()
+        let r = reg.dispatch_ctx("render.contact_sheet", params, mut ctx)
+        let .Ok(_) = r else { assert false; return }
+        assert ba_commands.path.exists(out)
+        let bres = ba_commands.path.read_bytes(out)
+        let bytes = match bres { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert ba_commands.codec.img.is_png(bytes.view_of())
+        let der = ba_commands.codec.img.decode_png_rgba8(bytes.view_of())
+        let img = match der { .Ok(i) => i, .Err(_) => { assert false; return } }
+        assert img.width >= 64u32
+        assert img.height >= 32u32
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "render_sequence_png_3_frames" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("seq-png")
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        assert add_cube(mut ctx, "Cube", 1.0f32)
+        assert add_camera(mut ctx, "Camera")
+        let out_dir = ba_commands.path.join(dir, "seqout")
+        let params = ba_commands.jv.obj()
+        ba_commands.jv.set(mut params, "out_dir", ba_commands.jv.str_v(out_dir))
+        ba_commands.jv.set(mut params, "frame_start", ba_commands.jv.i64_v(1i64))
+        ba_commands.jv.set(mut params, "frame_end", ba_commands.jv.i64_v(3i64))
+        ba_commands.jv.set(mut params, "width", ba_commands.jv.i64_v(32i64))
+        ba_commands.jv.set(mut params, "height", ba_commands.jv.i64_v(24i64))
+        ba_commands.jv.set(mut params, "samples", ba_commands.jv.i64_v(1i64))
+        let reg = ba_commands.HandlerRegistry.new()
+        let r = reg.dispatch_ctx("render.sequence", params, mut ctx)
+        let .Ok(_) = r else { assert false; return }
+        let lr = ba_commands.path.list_dir(out_dir)
+        let entries = match lr { .Ok(e) => e, .Err(_) => { assert false; return } }
+        let png_count = 0u64
+        for e in entries {
+            let nm = e.name
+            if ba_commands.path.extension_lower(nm) == "png" {
+                png_count = png_count + 1u64
+            }
+        }
+        assert png_count == 3u64
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "render_sequence_encode_mp4_requires_edit_svc" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("seq-mp4")
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        assert add_cube(mut ctx, "Cube", 1.0f32)
+        assert add_camera(mut ctx, "Camera")
+        let out_dir = ba_commands.path.join(dir, "seqout")
+        let mp4 = ba_commands.path.join(dir, "out.mp4")
+        let params = ba_commands.jv.obj()
+        ba_commands.jv.set(mut params, "out_dir", ba_commands.jv.str_v(out_dir))
+        ba_commands.jv.set(mut params, "frame_start", ba_commands.jv.i64_v(1i64))
+        ba_commands.jv.set(mut params, "frame_end", ba_commands.jv.i64_v(2i64))
+        ba_commands.jv.set(mut params, "encode_mp4", ba_commands.jv.str_v(mp4))
+        ba_commands.jv.set(mut params, "width", ba_commands.jv.i64_v(32i64))
+        ba_commands.jv.set(mut params, "height", ba_commands.jv.i64_v(24i64))
+        ba_commands.jv.set(mut params, "samples", ba_commands.jv.i64_v(1i64))
+        let reg = ba_commands.HandlerRegistry.new()
+        let r = reg.dispatch_ctx("render.sequence", params, mut ctx)
+        match r { .Ok(_) => assert false, .Err(e) => assert e.code == ba_protocol.ErrorCode.InvalidState }
+        assert !ba_commands.path.exists(mp4)
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "render_export_policy_sanitize_and_home_asset" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("policy")
+        let s = ba_commands.render_export.policy.sanitize_portable_filename("..\\..\\evil.png")
+        assert s == ".._.._evil.png"
+        assert !has_substring(s, "/")
+        assert !has_substring(s, "\\")
+        let s2 = ba_commands.render_export.policy.sanitize_portable_filename("dir/sub/file.txt")
+        assert s2 == "file.txt"
+        let r = ba_commands.render_export.policy.check_home_asset("/etc/passwd", false)
+        match r { .Ok(_) => assert false, .Err(_) => () }
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "render_console_parse_cycles_sample_and_shader_limit" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let c = ba_commands.render.console.parse_cycles_sample("Sample 4/32")
+        match c {
+            .Some(t) => {
+                assert t.0 == 4u32
+                assert t.1 == 32u32
+            }
+            .None => assert false
+        }
+        let bad = ba_commands.render.console.parse_cycles_sample("no numbers here")
+        match bad { .Some(_) => assert false, .None => () }
+        let prog = ba_commands.render.console.parse_cycles_percent("  37%")
+        match prog { .Some(_) => (), .None => () }
+        let parsed_hit = ba_commands.render.console.parse_shader_limit("Warning: shader exceeds max textures limit")
+        assert parsed_hit is .Some(_)
+        let parsed_miss = ba_commands.render.console.parse_shader_limit("Fra:1 Mem:12.5M | Sample 4/32")
+        assert parsed_miss is .None
+    }
+}
+
+test "render_console_capture_feeds_progress_and_shader_notice" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let cap = ba_commands.render.console.ConsoleCapture.new()
+        ba_commands.render.console.ConsoleCapture.feed(mut cap, "Fra:1 Mem:12.5M | Sample 4/32")
+        ba_commands.render.console.ConsoleCapture.feed(mut cap, "Warning: Too many lights in the scene")
+        let report = ba_commands.render.console.ConsoleCapture.finish(mut cap)
+        let empty = ba_commands.render.console.ConsoleReport.is_empty(report)
+        assert !empty
+    }
+}
+
+test "render_bloom_from_params_and_is_active" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "bloom", ba_commands.jv.bool_v(true))
+        let r = ba_commands.render.bloom.BloomSettings.from_params(p)
+        let opt = match r { .Ok(o) => o, .Err(_) => { assert false; return } }
+        assert ba_commands.render.bloom.is_active(opt)
+        let p_off = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p_off, "bloom", ba_commands.jv.bool_v(false))
+        let r_off = ba_commands.render.bloom.BloomSettings.from_params(p_off)
+        let opt_off = match r_off { .Ok(o) => o, .Err(_) => { assert false; return } }
+        assert !ba_commands.render.bloom.is_active(opt_off)
+    }
+}
+
+test "render_bainst01_carrier_origin_is_not_rendered" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("bainst-carrier")
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        assert add_cube(mut ctx, "Cube", 1.0f32)
+        assert add_camera(mut ctx, "Camera")
+        let oh = match ctx.engine.find(.Object, "Cube") {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return }
+        }
+        let xf = Vec.new<[f32; 12]>()
+        xf.push([1.0f32, 0.0f32, 0.0f32, 2.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32])
+        let payload = ba_commands.codec.sim.BainstPayload {
+            entity: [0u8; 16],
+            geometry: [0u8; 16],
+            flags: 1u32,
+            transforms: xf,
+            random_ids: .None,
+            colors: .None,
+            velocities: .None,
+            attrs: Vec.new<ba_commands.codec.sim.CloudAttr>(),
+        }
+        let enc = ba_commands.codec.sim.encode_bainst01(payload)
+        let .Ok(blob) = enc else { assert false; return }
+        match ctx.engine.idprop_set_bytes(oh, ba_commands.dom.INSTANCE_PROTO_PROP, blob.view_of()) {
+            .Ok(_) => (),
+            .Err(_) => { assert false; return }
+        }
+        let _ = ctx.engine.rebuild_snapshot()
+        let out_png = ba_commands.path.join(dir, "frame.png")
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "path", ba_commands.jv.str_v(out_png))
+        ba_commands.jv.set(mut p, "preset", ba_commands.jv.str_v("workbench"))
+        ba_commands.jv.set(mut p, "film_transparent", ba_commands.jv.bool_v(true))
+        ba_commands.jv.set(mut p, "width", ba_commands.jv.i64_v(64i64))
+        ba_commands.jv.set(mut p, "height", ba_commands.jv.i64_v(48i64))
+        let reg = ba_commands.HandlerRegistry.new()
+        let r = reg.dispatch_ctx("render.frame", p, mut ctx)
+        let .Ok(_) = r else { assert false; return }
+        let bres = ba_commands.path.read_bytes(out_png)
+        let bytes = match bres { .Ok(b) => b, .Err(_) => { assert false; return } }
+        let der = ba_commands.codec.img.decode_png_rgba8(bytes.view_of())
+        let img = match der { .Ok(i) => i, .Err(_) => { assert false; return } }
+        let corner = img.get_px(0u32, 0u32)
+        let center = img.get_px(32u32, 24u32)
+        assert corner[3] == 0u8
+        assert center[3] == 0u8
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "render_remote_pin_v2_sim_slices_roundtrip" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let meta = ba_commands.farm_abi.remote_run.default_scene_meta()
+        meta.width = 64u32
+        meta.height = 48u32
+        meta.fps = 24.0f32
+        meta.has_sim_bundle = true
+        meta.packed_frames.push(1i32)
+        meta.packed_frames.push(2i32)
+        let md = Vec.new<u8>()
+        md.push(1u8)
+        md.push(2u8)
+        md.push(3u8)
+        let base = Vec.new<u8>()
+        base.push(4u8)
+        base.push(5u8)
+        let frames = Vec.new<ba_farm.RemoteFrameSlice>()
+        frames.push(ba_farm.RemoteFrameSlice {
+            frame: 1i32,
+            manifest_descriptor: md,
+            manifest_sha256: ba_farm.Hash32 { raw: [8u8; 32] },
+            logical_bytes: 700u64,
+            sample_bytes: 120u64,
+        })
+        frames.push(ba_farm.RemoteFrameSlice {
+            frame: 2i32,
+            manifest_descriptor: Vec.new<u8>(),
+            manifest_sha256: ba_farm.Hash32 { raw: [9u8; 32] },
+            logical_bytes: 710u64,
+            sample_bytes: 130u64,
+        })
+        let pin = ba_farm.RemoteScenePin {
+            manifest_descriptor: Vec.new<u8>(),
+            manifest_sha256: ba_farm.Hash32 { raw: [1u8; 32] },
+            logical_bytes: 4096u64,
+            seeder_id: ba_farm.Hash32 { raw: [2u8; 32] },
+            shared_volume: true,
+            volume_id: "vol-1",
+            provider: "test-provider",
+            preset: "cycles",
+            meta: meta,
+            input_bytes_uploaded: 11u64,
+            input_cache_hit_bytes: 12u64,
+            cas_new_bytes: 13u64,
+            cas_reused_bytes: 14u64,
+            sim_slices: .Some(ba_farm.RemoteSimSlices {
+                base_manifest_descriptor: base,
+                base_manifest_sha256: ba_farm.Hash32 { raw: [7u8; 32] },
+                base_logical_bytes: 2048u64,
+                frames: frames,
+            }),
+        }
+        let enc = ba_commands.farm_abi.remote_run.encode_pin_le(pin)
+        let bytes = match enc { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert std.bytes.load_u32_le(bytes.view_of(), 8u64) == ba_commands.farm_abi.remote_run.PIN_VERSION_SLICED
+        let dec_res = ba_commands.farm_abi.remote_run.decode_pin_le(bytes.view_of())
+        let dec = match dec_res { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert dec.logical_bytes == 4096u64
+        assert dec.provider == "test-provider"
+        assert dec.meta.width == 64u32
+        assert dec.meta.packed_frames.len() == 2u64
+        let slices = match dec.sim_slices {
+            .Some(s) => s,
+            .None => { assert false; return }
+        }
+        assert slices.base_logical_bytes == 2048u64
+        assert slices.base_manifest_descriptor.len() == 2u64
+        assert slices.base_manifest_descriptor[1] == 5u8
+        assert slices.frames.len() == 2u64
+        assert slices.frames[0].frame == 1i32
+        assert slices.frames[0].sample_bytes == 120u64
+        assert slices.frames[1].frame == 2i32
+        assert slices.frames[1].logical_bytes == 710u64
+    }
+}
+
+test "render_remote_bundle_roundtrip" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("brrb")
+        let src_a = ba_commands.path.join(dir, "main.blood")
+        let src_b = ba_commands.path.join(dir, "in.bin")
+        let a_bytes = std.bytes.of_str("print(1)\n")
+        let b_bytes = std.bytes.of_str("payload-bytes")
+        let wa = ba_commands.path.write_bytes(src_a, a_bytes.view_of())
+        match wa { .Ok(_) => (), .Err(_) => { assert false; return } }
+        let wb = ba_commands.path.write_bytes(src_b, b_bytes.view_of())
+        match wb { .Ok(_) => (), .Err(_) => { assert false; return } }
+        let spec = ba_commands.farm_abi.remote_run.default_remote_spec()
+        spec.session_id = "sess-42"
+        spec.entry = "main.blood"
+        spec.rel_cwd = "src"
+        spec.inputs.push("in.bin")
+        spec.args.push(("mode", "fast"))
+        spec.frames.push(1i32)
+        spec.frames.push(2i32)
+        spec.width = .Some(64u32)
+        spec.film_transparent = .Some(true)
+        let files = Vec.new<ba_commands.farm_abi.remote_run.BundleFile>()
+        files.push(ba_commands.farm_abi.remote_run.BundleFile { rel: "src/main.blood", src_path: src_a })
+        files.push(ba_commands.farm_abi.remote_run.BundleFile { rel: "in.bin", src_path: src_b })
+        let bundle = ba_commands.path.join(dir, "run.brrb")
+        let wr = ba_commands.farm_abi.remote_run.write_input_bundle(bundle, spec, files.view_of())
+        let written = match wr { .Ok(n) => n, .Err(_) => { assert false; return } }
+        let bundle_bytes = match ba_commands.path.read_bytes(bundle) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return }
+        }
+        assert written == bundle_bytes.len()
+        assert std.bytes.eq(bundle_bytes.view_of()[0u64..8u64], ba_commands.farm_abi.remote_run.BUNDLE_MAGIC)
+        let spec_res = ba_commands.farm_abi.remote_run.read_input_bundle_spec(bundle)
+        let got = match spec_res { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert got.session_id == "sess-42"
+        assert got.entry == "main.blood"
+        assert got.rel_cwd == "src"
+        assert got.inputs.len() == 1u64
+        assert got.args.len() == 1u64
+        assert got.frames.len() == 2u64
+        assert got.film_transparent is .Some(true)
+        let dest = ba_commands.path.join(dir, "unpacked")
+        let _ = std.sys.Fs.make_dir_all(dest)?
+        let un = ba_commands.farm_abi.remote_run.unpack_input_bundle(bundle, dest)
+        let unpacked_spec = match un { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert unpacked_spec.entry == "main.blood"
+        let got_a = match ba_commands.path.read_bytes(ba_commands.path.join(dest, "src/main.blood")) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return }
+        }
+        let got_b = match ba_commands.path.read_bytes(ba_commands.path.join(dest, "in.bin")) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return }
+        }
+        assert std.bytes.eq(got_a.view_of(), a_bytes.view_of())
+        assert std.bytes.eq(got_b.view_of(), b_bytes.view_of())
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "render_export_basim_pack_and_bind" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("basim")
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        assert add_cube(mut ctx, "FluidObj", 1.0f32)
+        let mh = match ctx.engine.find(.Mesh, "FluidObj") {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return }
+        }
+        let mh0 = match ctx.engine.mesh_data(mh) {
+            .Ok(m) => m,
+            .Err(_) => { assert false; return }
+        }
+        let cube_verts = mh0.geom.positions.len()
+        let pos = Vec.new<[f32; 3]>()
+        pos.push([0.0f32, 0.0f32, 0.0f32])
+        pos.push([1.0f32, 0.0f32, 0.0f32])
+        pos.push([0.0f32, 1.0f32, 0.0f32])
+        let ind = Vec.new<u32>()
+        ind.push(0u32)
+        ind.push(1u32)
+        ind.push(2u32)
+        let nrm = ba_commands.codec.sim.compute_normals_fallback(pos.view_of(), ind.view_of(), [0.0f32, 0.0f32, 1.0f32])
+        let vel = Vec.new<[f32; 3]>()
+        vel.push([0.0f32, 0.0f32, 0.0f32])
+        vel.push([0.0f32, 0.0f32, 0.0f32])
+        vel.push([0.0f32, 0.0f32, 0.0f32])
+        let mesh = ba_commands.codec.sim.FluidMesh {
+            positions: pos,
+            normals: nrm,
+            velocities: vel,
+            indices: ind,
+            spheres: Vec.new<ba_commands.codec.sim.BallisticSphere>(),
+        }
+        let frame = ba_commands.codec.sim.BfldFrame {
+            frame: 1u32,
+            mesh: mesh,
+            whitewater: Vec.new<ba_commands.codec.sim.WhitewaterParticle>(),
+            transform: ba_commands.codec.sim.DomainTransform.identity(),
+        }
+        let enc = ba_commands.codec.sim.encode_bfld_v2(frame, false)
+        let blob = match enc { .Ok(b) => b, .Err(_) => { assert false; return } }
+        let sample = ba_commands.path.join(dir, "frame_0001.bfluid")
+        match ba_commands.path.write_bytes(sample, blob.view_of()) {
+            .Ok(_) => (),
+            .Err(_) => { assert false; return }
+        }
+        let tracks = Vec.new<ba_commands.render_export.fluids.LocalFluidTrack>()
+        tracks.push(ba_commands.render_export.fluids.LocalFluidTrack {
+            name: "FluidObj",
+            layer: 0u8,
+            path: dir.clone(),
+            dir: dir.clone(),
+            direct: false,
+            managed: true,
+            indexed: false,
+            frames: .None,
+        })
+        let local = ba_commands.render_export.fluids.Local {
+            tracks: tracks,
+            snow: Vec.new<ba_commands.render_export.fluids.LocalSnowTrack>(),
+            liquid01: Vec.new<ba_commands.render_export.fluids.LocalLiquid01Track>(),
+        }
+        let scene_bytes = std.bytes.of_str("pseudo-blend-scene")
+        let frames_arg = Vec.new<i32>()
+        frames_arg.push(1i32)
+        let packed_res = ba_commands.render_export.fluids.pack_sim_bundle(scene_bytes.view_of(), local, frames_arg.view_of())
+        let packed = match packed_res { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert packed.len() > scene_bytes.len()
+        let parsed_res = ba_commands.render_export.fluids.Bundle.parse(packed.view_of())
+        let parsed_opt = match parsed_res { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let bundle = match parsed_opt {
+            .Some(b) => b,
+            .None => { assert false; return }
+        }
+        assert bundle.has_sim
+        assert bundle.external()
+        assert std.bytes.eq(bundle.blend(), scene_bytes.view_of())
+        let bind_res = ba_commands.render_export.fluids.Bundle.bind_frame(bundle, mut ctx.engine, 1i32)
+        let bound = match bind_res { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let mh1 = match ctx.engine.mesh_data(mh) {
+            .Ok(m) => m,
+            .Err(_) => { assert false; return }
+        }
+        assert mh1.geom.positions.len() == 3u64
+        assert cube_verts != 3u64
+        let un_res = ba_commands.render_export.fluids.BoundFrame.unbind(bound, mut ctx.engine)
+        match un_res { .Ok(_) => (), .Err(_) => { assert false; return } }
+        let mh2 = match ctx.engine.mesh_data(mh) {
+            .Ok(m) => m,
+            .Err(_) => { assert false; return }
+        }
+        assert mh2.geom.positions.len() == cube_verts
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "metal_watchdog_detects_and_backs_off" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        assert ba_commands.render.console.is_metal_watchdog_text("ImpactingInteractivity detected; GPU timeout")
+        assert !ba_commands.render.console.is_metal_watchdog_text("render finished normally")
+        let r0 = ba_commands.render.metal_watchdog.retry_tile_cap(.None, 0u64)
+        match r0 { .Some(v) => assert v > 0i32, .None => assert false }
+        let rlast = ba_commands.render.metal_watchdog.retry_tile_cap(.Some(256i32), 100u64)
+        match rlast { .Some(_) => assert false, .None => () }
+    }
+}

@@ -1,0 +1,666 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.files
+
+pub enum Payload {
+    Bytes { data: Vec<u8> }
+    Staged { temp_path: str }
+}
+
+pub struct Output {
+    pub path: str
+    pub data: Payload
+}
+
+pub fn Output.bytes(path: str, move data: Vec<u8>) -> Output {
+    Output {
+        path: path.clone()
+        data: Payload.Bytes { data: data }
+    }
+}
+
+pub fn Output.staged(path: str, temp_path: str) -> Output {
+    Output {
+        path: path.clone()
+        data: Payload.Staged { temp_path: temp_path.clone() }
+    }
+}
+
+pub struct FileAccess {
+    pub root: Option<str>
+    pub allow_write: bool
+}
+
+pub fn FileAccess.direct() -> FileAccess {
+    FileAccess { root: .None, allow_write: true }
+}
+
+pub fn FileAccess.rooted(root: str) -> FileAccess {
+    FileAccess { root: .Some(root.clone()), allow_write: true }
+}
+
+priv fn invalid(msg: str, hint: str) -> ba_protocol.CommandError {
+    return ba_commands.jv.err_hint(ba_protocol.ErrorCode.ValidationError, msg, hint)
+}
+
+priv fn failed(msg: str) -> ba_protocol.CommandError {
+    return ba_commands.jv.err(ba_protocol.ErrorCode.BlenderError, msg)
+}
+
+priv fn read_error(path: str, e: std.sys.IoError) -> ba_protocol.CommandError {
+    let is_nf: bool = e.kind == std.sys.IoKind.NotFound
+    let msg: str = "Cannot read '$path': ${ba_commands.jv.io_kind_str(e.kind)}"
+    if is_nf {
+        return ba_commands.jv.err_hint(ba_protocol.ErrorCode.NotFound, msg, "Check that the file exists and is readable.")
+    }
+    return ba_commands.jv.err_hint(ba_protocol.ErrorCode.BlenderError, msg, "Check that the file exists and is readable.")
+}
+
+priv fn write_error(path: str, e: std.sys.IoError) -> ba_protocol.CommandError {
+    return failed("Cannot write '$path': ${ba_commands.jv.io_kind_str(e.kind)}")
+}
+
+pub fn normalized(path: str) -> str {
+    return ba_commands.path.normalize(path)
+}
+
+pub fn absolute(path: str) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs } {
+    if path.len() == 0u64 {
+        return .Err(invalid("Empty path", "Pass a file path."))
+    }
+    let abs = ba_commands.path.absolutize(path)
+    match abs {
+        .Ok(p) => { return .Ok(normalized(p)) }
+        .Err(m) => { return .Err(invalid("Invalid path '$path': $m", "Pass an absolute path.")) }
+    }
+}
+
+priv fn is_drive_prefix(comp: str) -> bool {
+    if comp.len() != 2u64 {
+        return false
+    }
+    let b0: u8 = comp.byte(0u64)
+    let is_alpha: bool = (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')
+    return is_alpha && comp.byte(1u64) == ':'
+}
+
+priv fn split_components(path: str) -> Vec<str> {
+    let parts: Vec<str> = Vec.new<str>()
+    let n: u64 = path.len()
+    if n == 0u64 {
+        return parts
+    }
+    let i: u64 = 0u64
+    if n >= 2u64 {
+        if path.byte(1u64) == ':' {
+            let b0: u8 = path.byte(0u64)
+            if (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z') {
+                parts.push(path[0u64..2u64].clone())
+                i = 2u64
+            }
+        }
+    }
+    if i < n && ba_commands.path.is_sep(path.byte(i)) {
+        parts.push(path[i..(i + 1u64)].clone())
+        i = i + 1u64
+    }
+    let start: u64 = i
+    while i < n {
+        if ba_commands.path.is_sep(path.byte(i)) {
+            if i > start {
+                parts.push(path[start..i].clone())
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if n > start {
+        parts.push(path[start..n].clone())
+    }
+    return parts
+}
+
+priv fn join_root(real: str, sep: str) -> str {
+    if real.len() == 0u64 {
+        return sep.clone()
+    }
+    let last: u8 = real.byte(real.len() - 1u64)
+    if ba_commands.path.is_sep(last) {
+        return real.clone()
+    }
+    return "$real$sep"
+}
+
+priv fn join_with(base: str, name: str) -> str {
+    if base.len() == 0u64 {
+        return name.clone()
+    }
+    return ba_commands.path.join(base, name)
+}
+
+priv fn pop_real(real: str) -> str {
+    if real.len() == 0u64 {
+        return ""
+    }
+    if ba_commands.path.is_root(real) {
+        return real.clone()
+    }
+    let p = ba_commands.path.parent_or_empty(real)
+    return p.clone()
+}
+
+priv fn real_directory(path: str) -> str needs { std.sys.Fs } {
+    let real: str = ""
+    let parts = split_components(path)
+    for comp in parts {
+        if comp == "." {
+        } else if comp == ".." {
+            real = pop_real(real)
+        } else if comp.len() == 1u64 && ba_commands.path.is_sep(comp.byte(0u64)) {
+            real = join_root(real, comp)
+        } else if is_drive_prefix(comp) {
+            real = join_with(real, comp)
+        } else {
+            let next: str = join_with(real, comp)
+            let phys = ba_commands.path.physical(next)
+            match phys {
+                .Ok(p) => { real = p }
+                .Err(_) => { real = next.clone() }
+            }
+        }
+    }
+    return real
+}
+
+priv fn resolve_leaf(path: str) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let current: str = path.clone()
+    let followed: bool = false
+    let i: u64 = 0u64
+    while i < std.path.MAX_SYMLINKS {
+        i = i + 1u64
+        let rl: Result<str, std.sys.IoError> = try std.sys.Fs.read_link(current)
+        match rl {
+            .Ok(target) => {
+                followed = true
+                let abs_target: bool = ba_commands.path.is_abs(target)
+                let base_opt = ba_commands.path.parent(current)
+                let next_val: str = if abs_target {
+                    target.clone()
+                } else {
+                    match base_opt {
+                        .Some(parent) => { ba_commands.path.join(parent, target) }
+                        .None => { target.clone() }
+                    }
+                }
+                current = next_val
+            }
+            .Err(_) => {
+                if followed {
+                    let next_leaf: Option<str> = .None
+                    let name_opt = ba_commands.path.file_name(current)
+                    let parent_opt = ba_commands.path.parent(current)
+                    match name_opt {
+                        .Some(name) => {
+                            match parent_opt {
+                                .Some(parent) => {
+                                    let par_real: str = real_directory(parent)
+                                    let joined: str = ba_commands.path.join(par_real, name)
+                                    next_leaf = .Some(joined)
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                    match next_leaf {
+                        .Some(v) => { current = v }
+                        .None => {}
+                    }
+                }
+                return .Ok(current)
+            }
+        }
+    }
+    return .Err(invalid("'$path' is a loop of symbolic links", "Pass a path whose links resolve."))
+}
+
+priv fn nearest_existing_dir(destination: str) -> str needs { std.sys.Fs } {
+    let cur: str = ba_commands.path.parent_or_empty(destination)
+    while cur.len() > 0u64 {
+        if ba_commands.path.is_dir(cur) {
+            return cur.clone()
+        }
+        let up: str = ba_commands.path.parent_or_empty(cur)
+        if up == cur {
+            break
+        }
+        cur = up
+    }
+    return "."
+}
+
+pub fn stage_beside(destination: str) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let dir: str = nearest_existing_dir(destination)
+    let suffix: str = match ba_commands.path.extension(destination) {
+        .Some(ext) => { ".$ext" }
+        .None => { "" }
+    }
+    let seq: u64 = std.sys.Clock.now()
+    loop {
+        let name = ba_commands.path.temp_file_name(".ba-export-", "export", seq)
+        let candidate: str = ba_commands.path.join(dir, "$name$suffix")
+        let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(candidate, std.sys.OpenHow.ReadWriteCreateNew)
+        match opened {
+            .Ok(fd) => {
+                std.sys.Fs.close_quiet(move fd)
+                return .Ok(candidate)
+            }
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.Exists {
+                    seq = seq + 1u64
+                } else {
+                    return .Err(failed("Cannot stage a file in '$dir': ${ba_commands.jv.io_kind_str(e.kind)}"))
+                }
+            }
+        }
+    }
+}
+
+priv fn identity(path: str) -> str needs { std.sys.Fs } {
+    let name: str = match ba_commands.path.file_name(path) {
+        .Some(n) => { n.clone() }
+        .None => { "" }
+    }
+    let par_raw: str = match ba_commands.path.parent(path) {
+        .Some(p) => { p.clone() }
+        .None => { "." }
+    }
+    let par: str = match ba_commands.path.physical(par_raw) {
+        .Ok(r) => { r }
+        .Err(_) => { par_raw.clone() }
+    }
+    let file: str = ba_commands.path.join(par, name)
+    let os = std.os.target()
+    if os == std.os.Os.Windows || os == std.os.Os.MacOs {
+        return ba_commands.jv.lower(file)
+    }
+    return file
+}
+
+pub fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    return identity(a) == identity(b)
+}
+
+priv fn create_temp_fd(dir: str, prefix: str, tag: str) -> Result<str, std.sys.IoError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let seq: u64 = std.sys.Clock.now()
+    loop {
+        let name = ba_commands.path.temp_file_name(prefix, tag, seq)
+        let candidate: str = ba_commands.path.join(dir, name)
+        let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(candidate, std.sys.OpenHow.ReadWriteCreateNew)
+        match opened {
+            .Ok(fd) => {
+                std.sys.Fs.close_quiet(move fd)
+                return .Ok(candidate)
+            }
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.Exists {
+                    seq = seq + 1u64
+                } else {
+                    return .Err(e)
+                }
+            }
+        }
+    }
+}
+
+priv fn keep_previous_io(path: str) -> Result<str, std.sys.IoError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let dir: str = match ba_commands.path.parent(path) {
+        .Some(p) => { p.clone() }
+        .None => { "." }
+    }
+    let aside: str = create_temp_fd(dir, ".ba-previous-", "previous")?
+    let r = ba_commands.path.copy_file(path, aside)
+    match r {
+        .Ok(_) => { return .Ok(aside) }
+        .Err(e) => {
+            ba_commands.path.remove_quiet(aside)
+            return .Err(e)
+        }
+    }
+}
+
+priv fn is_hard_linked(path: str) -> bool needs { std.sys.Fs } {
+    let os = std.os.target()
+    if os != std.os.Os.Linux && os != std.os.Os.MacOs {
+        return false
+    }
+    let sr = ba_commands.path.stat_nofollow(path)
+    match sr {
+        .Ok(st) => {
+            return match st.kind {
+                .File => { st.nlink > 1u64 }
+                _ => { false }
+            }
+        }
+        .Err(_) => { return false }
+    }
+}
+
+priv fn cleanup_staged(staged: Vec<(str, str)>) needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    let n: u64 = staged.len()
+    while i < n {
+        ba_commands.path.remove_quiet(staged[i].1)
+        i = i + 1u64
+    }
+}
+
+priv fn remove_empty_dir_quiet(dir: str) needs { std.sys.Fs } {
+    let entries = ba_commands.path.list_dir(dir)
+    match entries {
+        .Ok(items) => {
+            if items.len() == 0u64 {
+                ba_commands.path.remove_tree_quiet(dir)
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn create_parents(path: str, mut created: Vec<str>) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    let par_opt = ba_commands.path.parent(path)
+    let parent: str = match par_opt {
+        .Some(p) => {
+            if p.len() == 0u64 {
+                return .Ok(())
+            }
+            p.clone()
+        }
+        .None => { return .Ok(()) }
+    }
+    let missing: Vec<str> = Vec.new<str>()
+    let cur: str = parent.clone()
+    loop {
+        if cur.len() == 0u64 {
+            break
+        }
+        if ba_commands.path.exists(cur) {
+            break
+        }
+        missing.push(cur.clone())
+        let up: str = ba_commands.path.parent_or_empty(cur)
+        if up == cur {
+            break
+        }
+        cur = up
+    }
+    let idx: u64 = missing.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let dir: str = missing[idx].clone()
+        let cr: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir(dir)
+        match cr {
+            .Ok(_) => { created.push(dir.clone()) }
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.Exists {
+                } else {
+                    return .Err(e)
+                }
+            }
+        }
+    }
+    return .Ok(())
+}
+
+priv fn replace_one(path: str, file: str, batch: bool) -> Result<Option<str>, std.sys.IoError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let previous: Option<str> = .None
+    if batch && ba_commands.path.exists(path) {
+        match keep_previous_io(path) {
+            .Ok(p) => { previous = .Some(p) }
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    let hard_linked: bool = is_hard_linked(path)
+    if hard_linked {
+        let rd = ba_commands.path.read_bytes(file)
+        match rd {
+            .Ok(bytes) => {
+                let wr = ba_commands.path.write_bytes(path, bytes.view_of())
+                match wr {
+                    .Ok(_) => {
+                        ba_commands.path.remove_quiet(file)
+                        return .Ok(previous)
+                    }
+                    .Err(e) => {
+                        match previous {
+                            .Some(p) => { ba_commands.path.remove_quiet(p) }
+                            .None => {}
+                        }
+                        return .Err(e)
+                    }
+                }
+            }
+            .Err(e) => {
+                match previous {
+                    .Some(p) => { ba_commands.path.remove_quiet(p) }
+                    .None => {}
+                }
+                return .Err(e)
+            }
+        }
+    } else {
+        let rr: Result<(), std.sys.IoError> = try std.sys.Fs.rename(file, path)
+        match rr {
+            .Ok(_) => { return .Ok(previous) }
+            .Err(e) => {
+                match previous {
+                    .Some(p) => { ba_commands.path.remove_quiet(p) }
+                    .None => {}
+                }
+                return .Err(e)
+            }
+        }
+    }
+}
+
+pub fn FileAccess.locate(f: FileAccess, path: str) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs } {
+    match f.root {
+        .None => { return absolute(path) }
+        .Some(root) => { return ba_commands.path.confine_to_root(root, path) }
+    }
+}
+
+pub fn FileAccess.source(f: FileAccess, path: str) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs } {
+    return FileAccess.locate(f, path)
+}
+
+pub fn FileAccess.read(f: FileAccess, path: str) -> Result<Vec<u8>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let src: str = match FileAccess.source(f, path) {
+        .Ok(p) => { p }
+        .Err(e) => { return .Err(e) }
+    }
+    let meta = match ba_commands.path.stat_follow(src) {
+        .Ok(s) => { s }
+        .Err(e) => { return .Err(read_error(src, e)) }
+    }
+    let is_file: bool = match meta.kind {
+        .File => { true }
+        _ => { false }
+    }
+    if !is_file {
+        return .Err(invalid("'$src' is not a regular file", "Pass the path of a file."))
+    }
+    let rd = ba_commands.path.read_bytes(src)
+    match rd {
+        .Ok(data) => { return .Ok(data) }
+        .Err(e) => { return .Err(read_error(src, e)) }
+    }
+}
+
+pub fn FileAccess.destination(f: FileAccess, path: str) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs } {
+    if !f.allow_write {
+        return .Err(ba_commands.jv.err_state_hint("File host is read-only", "Open the host with write access."))
+    }
+    let base: str = match FileAccess.locate(f, path) {
+        .Ok(p) => { p }
+        .Err(e) => { return .Err(e) }
+    }
+    let dst: str = match resolve_leaf(base) {
+        .Ok(p) => { p }
+        .Err(e) => { return .Err(e) }
+    }
+    if ba_commands.path.exists(dst) && !ba_commands.path.is_file(dst) {
+        return .Err(invalid("'$dst' is not a regular file", "Pass a file path, not a directory."))
+    }
+    return .Ok(dst)
+}
+
+priv fn publish_all(outputs: Vec<Output>, mut created: Vec<str>) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let seen: Vec<str> = Vec.new<str>()
+    let staged: Vec<(str, str)> = Vec.new<(str, str)>()
+    let i: u64 = 0u64
+    let n_out: u64 = outputs.len()
+    while i < n_out {
+        let out = outputs[i]
+        let path: str = out.path.clone()
+        let cp = create_parents(path, mut created)
+        match cp {
+            .Ok(_) => {}
+            .Err(e) => {
+                cleanup_staged(staged)
+                return .Err(write_error(path, e))
+            }
+        }
+        let id: str = identity(path)
+        if ba_commands.jv.contains_str(seen.view_of(), id) {
+            cleanup_staged(staged)
+            return .Err(invalid("Two outputs name '$path'", "Remove the link that makes one output file another's name."))
+        }
+        seen.push(id.clone())
+        match out.data {
+            .Staged { temp_path } => {
+                staged.push((path.clone(), temp_path.clone()))
+            }
+            .Bytes { data } => {
+                let dir: str = match ba_commands.path.parent(path) {
+                    .Some(p) => { p.clone() }
+                    .None => { "." }
+                }
+                let tmp_res = create_temp_fd(dir, ".ba-export-", "export")
+                match tmp_res {
+                    .Ok(tmp_path) => {
+                        let wr = ba_commands.path.write_bytes(tmp_path, data.view_of())
+                        match wr {
+                            .Ok(_) => { staged.push((path.clone(), tmp_path)) }
+                            .Err(e) => {
+                                ba_commands.path.remove_quiet(tmp_path)
+                                cleanup_staged(staged)
+                                return .Err(write_error(path, e))
+                            }
+                        }
+                    }
+                    .Err(e) => {
+                        cleanup_staged(staged)
+                        return .Err(write_error(path, e))
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    let batch: bool = staged.len() > 1u64
+    let done_paths: Vec<str> = Vec.new<str>()
+    let done_backups: Vec<Option<str>> = Vec.new<Option<str>>()
+    let failure: Option<ba_protocol.CommandError> = .None
+    let idx: u64 = 0u64
+    let n_staged: u64 = staged.len()
+    while idx < n_staged {
+        let path: str = staged[idx].0.clone()
+        let file: str = staged[idx].1.clone()
+        let step = replace_one(path, file, batch)
+        match step {
+            .Ok(prev_opt) => {
+                done_paths.push(path.clone())
+                done_backups.push(prev_opt.clone())
+            }
+            .Err(e) => {
+                failure = .Some(write_error(path, e))
+                let j: u64 = idx + 1u64
+                while j < n_staged {
+                    ba_commands.path.remove_quiet(staged[j].1)
+                    j = j + 1u64
+                }
+                ba_commands.path.remove_quiet(file)
+                break
+            }
+        }
+        idx = idx + 1u64
+    }
+    match failure {
+        .None => {
+            let bi: u64 = 0u64
+            let bn: u64 = done_backups.len()
+            while bi < bn {
+                match done_backups[bi] {
+                    .Some(b) => { ba_commands.path.remove_quiet(b) }
+                    .None => {}
+                }
+                bi = bi + 1u64
+            }
+            return .Ok(())
+        }
+        .Some(err) => {
+            let lost: Vec<str> = Vec.new<str>()
+            let k: u64 = done_paths.len()
+            while k > 0u64 {
+                k = k - 1u64
+                let path: str = done_paths[k].clone()
+                match done_backups[k] {
+                    .None => {
+                        ba_commands.path.remove_quiet(path)
+                    }
+                    .Some(aside) => {
+                        let rr: Result<(), std.sys.IoError> = try std.sys.Fs.rename(aside, path)
+                        match rr {
+                            .Ok(_) => {}
+                            .Err(_) => {
+                                lost.push(aside.clone())
+                            }
+                        }
+                    }
+                }
+            }
+            if lost.len() == 0u64 {
+                return .Err(err)
+            }
+            let prev_arr: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            let li: u64 = 0u64
+            let ln: u64 = lost.len()
+            while li < ln {
+                prev_arr.push(ba_commands.jv.str_v(lost[li]))
+                li = li + 1u64
+            }
+            let details = ba_commands.jv.obj()
+            let list_val = ba_commands.jv.list_v(move prev_arr)
+            ba_commands.jv.set(mut details, "previous", move list_val)
+            let combined: str = "${err.message}; previous files could not be put back"
+            let ce = ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, combined)
+            return .Err(ce.with_details(details))
+        }
+    }
+}
+
+pub fn publish_direct(outputs: Vec<Output>) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let created: Vec<str> = Vec.new<str>()
+    let res = publish_all(outputs, mut created)
+    match res {
+        .Ok(_) => { return .Ok(()) }
+        .Err(e) => {
+            while created.len() > 0u64 {
+                let dir: str = created[created.len() - 1u64].clone()
+                created.truncate(created.len() - 1u64)
+                remove_empty_dir_quiet(dir)
+            }
+            return .Err(e)
+        }
+    }
+}

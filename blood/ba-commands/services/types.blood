@@ -1,0 +1,1269 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.svc.types
+
+// ============================================================================
+// Frames (ba_frames)
+// ============================================================================
+
+pub struct FrameEntry {
+    pub frame: i32
+    pub path: str
+    pub hash: str
+    pub bytes: u64
+    pub format: ba_commands.dom.FrameFormat
+    pub provenance: ba_commands.dom.Provenance
+}
+
+pub struct FrameRun {
+    pub start: i32
+    pub end: i32
+    pub step: i32
+    pub frames: Vec<i32>
+}
+
+pub struct FrameCacheIndex {
+    pub dir: str
+    pub key: str
+    pub entries: Vec<FrameEntry>
+}
+
+// ============================================================================
+// Extensions (ba_ext)
+// ============================================================================
+
+pub struct BloodPackageSpec {
+    pub name: str
+    pub dir: str
+    pub entry: str
+    pub version: str
+}
+
+pub struct ExtManifest {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub api_version: u32
+    pub dir: str
+    pub library_path: str
+    pub description: str
+    pub blood_pkg: Option<BloodPackageSpec>
+    pub capabilities: Vec<str>
+    pub commands: Vec<str>
+    pub panels: Vec<str>
+    pub overlays: Vec<str>
+    pub loaded: bool
+}
+
+pub struct ExtCallResult {
+    pub ok: bool
+    pub payload: std.json.Value
+    pub state_bytes: Option<Vec<u8>>
+    pub warnings: Vec<str>
+    pub raw_bytes: Option<Vec<u8>> = .None
+}
+
+// ============================================================================
+// Animation (ba_anim)
+// ============================================================================
+
+pub struct IkJoint {
+    pub name: str
+    pub parent: i32
+    pub position: [f32; 3]
+    pub rotation: [f32; 4]
+    pub min_angles: Option<[f32; 3]>
+    pub max_angles: Option<[f32; 3]>
+    pub stiffness: f32
+}
+
+pub struct IkTarget {
+    pub joint: str
+    pub position: [f32; 3]
+    pub rotation: Option<[f32; 4]>
+    pub weight: f32
+}
+
+pub struct IkPin {
+    pub joint: str
+    pub position: [f32; 3]
+    pub rotation: Option<[f32; 4]>
+    pub lock_rotation: bool
+}
+
+pub struct FullBodyIkReq {
+    pub joints: Vec<IkJoint>
+    pub drag: Option<IkTarget>
+    pub pins: Vec<IkPin>
+    pub balance: bool
+    pub floor_z: f32
+    pub iterations: u32
+    pub tolerance: f32
+}
+
+pub struct FullBodyIkResp {
+    pub joints: Vec<IkJoint>
+    pub converged: bool
+    pub iterations: u32
+    pub error_m: f32
+    pub com: [f32; 3]
+}
+
+pub struct WeightTransferReq {
+    pub source_positions: Vec<[f32; 3]>
+    pub source_triangles: Vec<[u32; 3]>
+    pub source_bone_names: Vec<str>
+    pub source_bone_parents: Option<Vec<i32>>
+    pub source_weights: Vec<Vec<(u32, f32)>>
+    pub target_positions: Vec<[f32; 3]>
+    pub target_triangles: Vec<[u32; 3]>
+    pub mode: str
+    pub max_influences: u32
+    pub min_weight: f32
+    pub min_normal_dot: f32
+    pub smooth_iters: u32
+    pub smooth_alpha: f32
+    pub single_bone: Option<str>
+    pub reduce_to: Option<str>
+    pub mask_covered_body: bool
+    pub mask_margin_m: f32
+}
+
+pub struct WeightTransferResp {
+    pub bone_names: Vec<str>
+    pub vertex_weights: Vec<Vec<(u32, f32)>>
+    pub covered_body_vertices: Vec<i32>
+    pub island_count: u64
+    pub fallback_vertices: u64
+    pub max_projection_distance_m: f32
+    pub transfer_us: u64
+    pub warnings: Vec<str>
+}
+
+pub struct GameRigReduceReq {
+    pub bone_names: Vec<str>
+    pub bone_parents: Option<Vec<i32>>
+    pub vertex_weights: Vec<Vec<(u32, f32)>>
+    pub preset: str
+    pub max_influences: u32
+    pub min_weight: f32
+}
+
+pub struct GameRigReduceResp {
+    pub bone_names: Vec<str>
+    pub vertex_weights: Vec<Vec<(u32, f32)>>
+    pub removed_bones: u64
+    pub warnings: Vec<str>
+}
+
+pub struct PokeThroughReq {
+    pub body_positions: Vec<[f32; 3]>
+    pub body_triangles: Vec<[u32; 3]>
+    pub garment_positions: Vec<[f32; 3]>
+    pub garment_triangles: Vec<[u32; 3]>
+    pub shell_thickness_m: f32
+    pub tolerance_m: f32
+}
+
+@derive(Copy)
+pub struct PokeThroughHit {
+    pub body_triangle: u64
+    pub garment_triangle: u64
+    pub penetration_mm: f32
+    pub position: [f32; 3]
+}
+
+pub struct PokeThroughResp {
+    pub ok: bool
+    pub penetrating_triangles: u64
+    pub penetrating_vertices: u64
+    pub max_penetration_mm: f32
+    pub samples: Vec<PokeThroughHit>
+    pub check_us: u64
+}
+
+pub const TIMELINE_SCHEMA: str = "baku.anim-timeline/1"
+
+@derive(Copy, Eq)
+pub enum KeyAuthor {
+    Animator
+    Agent
+}
+
+@derive(Copy, Eq)
+pub enum KeyEase {
+    Auto
+    Linear
+    Step
+    Ease
+}
+
+@derive(Copy, Eq)
+pub struct TimelineKey {
+    pub frame: i32
+    pub author: KeyAuthor
+    pub ease_in: KeyEase
+    pub ease_out: KeyEase
+}
+
+pub struct TimelineTrack {
+    pub actor: str
+    pub clip: str
+    pub length: i32
+    pub fps: f32
+    pub looping: bool
+    pub keys: Vec<TimelineKey>
+    pub sparkline: Vec<f32>
+}
+
+pub struct StudioTimelineMeta {
+    pub schema: str
+    pub active_clip: str
+    pub tracks: Vec<TimelineTrack>
+}
+
+// ============================================================================
+// Links (ba_links)
+// ============================================================================
+
+@derive(Copy)
+pub struct LinksRod {
+    pub first: u32
+    pub count: u32
+    pub closed: u32
+    pub collide: u32
+    pub radius: f32
+    pub half_width: f32
+    pub bridge: f32
+    pub kg_m: f32
+    pub stretch_n: f32
+    pub bend: f32
+    pub bend_flat: f32
+    pub twist: f32
+    pub friction: [f32; 2]
+    pub damping: f32
+    pub layer_index: i32
+}
+
+@derive(Copy)
+pub struct LinksBody {
+    pub mass: f32
+    pub com: [f32; 3]
+    pub inertia: [f32; 6]
+    pub first_point: u32
+    pub point_count: u32
+    pub collide: u32
+    pub layer_index: i32
+    pub friction: [f32; 2]
+    pub damping: [f32; 2]
+    pub radius: f32
+    pub kinematic: u32
+}
+
+@derive(Copy)
+pub struct LinksJoint {
+    pub kind: u32
+    pub a_kind: u32
+    pub a: u32
+    pub b_kind: u32
+    pub b: u32
+    pub a_at: [f32; 3]
+    pub b_at: [f32; 3]
+    pub a_axis: [f32; 3]
+    pub b_axis: [f32; 3]
+    pub limit: [f32; 2]
+    pub compliance: f32
+    pub damping: f32
+}
+
+@derive(Copy)
+pub struct LinksCollider {
+    pub first_vertex: u32
+    pub vertex_count: u32
+    pub first_triangle: u32
+    pub triangle_count: u32
+    pub group: u32
+    pub layer_index: i32
+    pub thickness: f32
+    pub friction: f32
+    pub depth: f32
+    pub face_groups: u32
+}
+
+pub struct LinksStepReq {
+    pub nodes: Vec<[f32; 3]>
+    pub rods: Vec<LinksRod>
+    pub bodies: Vec<LinksBody>
+    pub body_points: Vec<[f32; 3]>
+    pub joints: Vec<LinksJoint>
+    pub colliders: Vec<LinksCollider>
+    pub triangles: Vec<[u32; 3]>
+    pub face_groups: Vec<u32>
+    pub vertices: Vec<[f32; 3]>
+    pub targets: Vec<[f32; 12]>
+    pub substeps: u32
+    pub settle: u32
+    pub dt: f32
+    pub gravity: [f32; 3]
+    pub wind: [f32; 3]
+}
+
+pub struct LinksStepResp {
+    pub nodes: Vec<[f32; 3]>
+    pub node_quats: Vec<[f32; 4]>
+    pub poses: Vec<[f32; 7]>
+    pub substeps: u32
+    pub solves: u32
+    pub contacts: u32
+    pub stretch: f32
+    pub penetration: f32
+    pub speed: f32
+    pub ms: f32
+}
+
+// ============================================================================
+// Shape and exact CSG (ba_shape)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum BoolOp {
+    Union
+    Difference
+    Intersect
+}
+
+pub struct TriMesh {
+    pub positions: Vec<[f32; 3]>
+    pub triangles: Vec<[u32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub uvs: Vec<[f32; 2]>
+    pub material_indices: Vec<u32>
+}
+
+pub struct BooleanReq {
+    pub op: BoolOp
+    pub a: TriMesh
+    pub b: TriMesh
+    pub solver: str
+    pub voxel_size: f32
+    pub exact: bool
+}
+
+pub struct BooleanResp {
+    pub mesh: TriMesh
+    pub solver_used: str
+    pub manifold: bool
+    pub warnings: Vec<str>
+}
+
+// ============================================================================
+// Edit (ba_edit)
+// ============================================================================
+
+pub struct EditLease {
+    pub id: str
+    pub path: str
+    pub owner: str
+    pub acquired_at: u64
+    pub read_only: bool
+}
+
+pub struct LineageStatus {
+    pub managed: bool
+    pub read_only: bool
+    pub stale_path: Option<str>
+    pub source_path: Option<str>
+    pub source_hash: str
+    pub lease: Option<EditLease>
+}
+
+pub struct EncodeMp4Req {
+    pub frame_paths: Vec<str>
+    pub out_path: str
+    pub fps: f64
+    pub width: u32
+    pub height: u32
+    pub audio_path: Option<str>
+    pub crf: u32
+    pub codec: str
+}
+
+pub struct EncodeMp4Resp {
+    pub path: str
+    pub bytes: u64
+    pub frames: u64
+    pub duration_s: f64
+    pub codec: str
+}
+
+// ============================================================================
+// Imaging (ba_imaging)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum TextureOpKind {
+    Project
+    Delight
+    Extract
+}
+
+pub struct TextureOpReq {
+    pub kind: TextureOpKind
+    pub params: std.json.Value
+    pub primary_bytes: Vec<u8>
+    pub extra_inputs: Vec<(str, Vec<u8>)>
+}
+
+pub struct TextureOpResp {
+    pub maps: Vec<(str, Vec<u8>)>
+    pub meta: std.json.Value
+}
+
+pub struct DisplayView {
+    pub display: str
+    pub view_transform: str
+    pub look: str
+    pub exposure: f64
+    pub gamma: f64
+}
+
+@derive(Copy)
+pub struct AlignResult {
+    pub dx: f64
+    pub dy: f64
+    pub scale: f64
+    pub rotation_deg: f64
+    pub score: f64
+}
+
+// ============================================================================
+// Bake GPU (ba_bake_gpu)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum BakeMapKind {
+    Normal
+    Ao
+    Curvature
+    Thickness
+    Height
+    Position
+    Color
+    MaterialId
+    ObjectId
+    Roughness
+    Metallic
+    Emission
+}
+
+pub struct BakeMesh {
+    pub positions: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub uvs: Vec<[f32; 2]>
+    pub colors: Vec<[f32; 4]>
+    pub triangles: Vec<[u32; 3]>
+    pub tri_uvs: Vec<[[f32; 2]; 3]>
+    pub material_ids: Vec<u32>
+}
+
+pub struct BakeMapsReq {
+    pub low: BakeMesh
+    pub high: Option<BakeMesh>
+    pub cage: Option<BakeMesh>
+    pub maps: Vec<str>
+    pub width: u32
+    pub height: u32
+    pub margin: u32
+    pub max_ray_dist: f32
+    pub extrusion: f32
+    pub ao_samples: u32
+    pub ao_distance: f32
+    pub normal_space: str
+    pub swizzle: str
+    pub seed: u32
+}
+
+pub struct BakedMap {
+    pub kind: str
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<f32>
+    pub coverage_pct: f64
+    pub hit_pct: f64
+}
+
+pub struct BakeMapsResp {
+    pub maps: Vec<BakedMap>
+    pub backend: str
+    pub warnings: Vec<str>
+}
+
+// ============================================================================
+// Remesh GPU (ba_remesh_gpu)
+// ============================================================================
+
+pub struct RemeshReq {
+    pub mesh: TriMesh
+    pub mode: str
+    pub voxel_size: f32
+    pub adaptivity: f32
+    pub smooth_iters: u32
+    pub fix_poles: bool
+    pub smooth_shade: bool
+    pub preserve_volume: bool
+    pub isovalue: f32
+}
+
+pub struct DecimateReq {
+    pub mesh: TriMesh
+    pub ratio: f32
+    pub target_tris: Option<u64>
+    pub max_error: f32
+    pub preserve_boundary: bool
+    pub mode: str
+    pub angle_limit: f32
+    pub iterations: u32
+}
+
+pub struct RemeshResp {
+    pub mesh: TriMesh
+    pub backend: str
+    pub warnings: Vec<str>
+}
+
+// ============================================================================
+// Rigid GPU (ba_rigid_gpu)
+// ============================================================================
+
+pub struct RigidPreset {
+    pub name: str
+    pub substeps: u32
+    pub solver_iters: u32
+    pub description: str
+}
+
+pub enum RigidShape {
+    Sphere {
+        radius: f32
+    }
+    Box {
+        half: [f32; 3]
+    }
+    Capsule {
+        radius: f32
+        half_segment: f32
+    }
+    Hull {
+        vertices: Vec<[f32; 3]>
+        faces: Vec<[u32; 3]>
+    }
+    Mesh {
+        vertices: Vec<[f32; 3]>
+        faces: Vec<[u32; 3]>
+    }
+}
+
+pub struct RigidBodyIn {
+    pub shape: RigidShape
+    pub position: [f32; 3]
+    pub rotation: [f32; 4]
+    pub velocity: [f32; 3]
+    pub angular_velocity: [f32; 3]
+    pub mass: f32
+    pub friction: f32
+    pub restitution: f32
+    pub linear_damping: f32
+    pub angular_damping: f32
+    pub keyframes: Vec<RigidPose>
+}
+
+pub struct RigidSolveReq {
+    pub bodies: Vec<RigidBodyIn>
+    pub frames: u32
+    pub fps: f32
+    pub gravity: [f32; 3]
+    pub substeps: u32
+    pub iterations: u32
+    pub budget_bytes: u64
+}
+
+@derive(Copy)
+pub struct RigidPose {
+    pub position: [f32; 3]
+    pub rotation: [f32; 4]
+}
+
+pub struct RigidSolveResp {
+    pub frames: Vec<Vec<RigidPose>>
+    pub backend: str
+    pub warnings: Vec<str>
+}
+
+// ============================================================================
+// Fluid GPU (ba_fluid_gpu)
+// ============================================================================
+
+pub struct BeerLambertShader {
+    pub name: str
+    pub base_color: [f32; 4]
+    pub metallic: f32
+    pub ior: f32
+    pub roughness: f32
+    pub transmission_weight: f32
+    pub coat_weight: f32
+    pub coat_roughness: f32
+    pub volume_absorption_color: [f32; 3]
+    pub volume_absorption_density: f32
+    pub volume_scatter_color: [f32; 3]
+    pub volume_scatter_density: f32
+    pub volume_anisotropy: f32
+    pub specular: f32
+    pub subsurface: f32
+    pub micro_ripple_scale: f32
+    pub micro_ripple_strength: f32
+    pub foam_strength: f32
+    pub clear_fraction: f32
+    pub clear_tint: [f32; 3]
+    pub clear_ior: Option<f32>
+    pub subsurface_radius: [f32; 3]
+    pub subsurface_scale_m: f32
+    pub subsurface_anisotropy: f32
+    pub coat_ior: f32
+    pub coat_tint: [f32; 3]
+    pub coat_ripple_scale: f32
+    pub coat_ripple_strength: f32
+    pub heterogeneity_strength: f32
+    pub heterogeneity_scale_m: f32
+    pub color_deep: [f32; 3]
+    pub color_thin: [f32; 3]
+}
+
+pub struct VolumeFireShader {
+    pub name: str
+    pub smoke_color: [f32; 3]
+    pub density_scale: f32
+    pub anisotropy: f32
+    pub blackbody_intensity: f32
+    pub blackbody_tint: [f32; 3]
+    pub temperature_scale: f32
+    pub emission_strength: f32
+    pub density_attribute: str
+    pub temperature_attribute: str
+    pub flame_attribute: str
+}
+
+pub struct FluidPresetInfo {
+    pub name: str
+    pub kind: str
+    pub aliases: Vec<str>
+    pub description: str
+}
+
+@derive(Copy)
+pub struct MeshingConfig {
+    pub voxel_scale: f32
+    pub sdf_smoothing_iters: u32
+    pub closing_iters: Option<u32>
+    pub cull_interior_cavities: bool
+    pub simplify_error_voxels: f32
+    pub particle_radius_scale: f32
+    pub iso_level: f32
+    pub emit_ballistic_spheres: bool
+}
+
+pub fn MeshingConfig.effective_closing_iters(c: MeshingConfig) -> u32 {
+    match c.closing_iters {
+        .Some(iters) => iters
+        .None => if c.sdf_smoothing_iters > 0u32 { 2u32 } else { 0u32 }
+    }
+}
+
+pub struct FluidSolveReq {
+    pub mode: str
+    pub preset: str
+    pub frame_start: i32
+    pub frame_end: i32
+    pub fps: f32
+    pub cell_size: f32
+    pub domain_min: [f32; 3]
+    pub domain_max: [f32; 3]
+    pub meshing: MeshingConfig
+    pub output_dir: str
+    pub overwrite: bool
+    pub seed: u32
+}
+
+pub struct FluidFrameOut {
+    pub frame: i32
+    pub bfld_v2: Vec<u8>
+    pub bsat_v2: Option<Vec<u8>>
+    pub spray_bfld_v2: Option<Vec<u8>>
+    pub spray_bsat_v2: Option<Vec<u8>>
+    pub vert_count: u64
+    pub tri_count: u64
+    pub sphere_count: u64
+    pub whitewater_count: u64
+    pub culled_cavities: u64
+}
+
+pub struct FluidSolveResp {
+    pub frames: Vec<FluidFrameOut>
+    pub backend: str
+    pub warnings: Vec<str>
+    pub elapsed_ms: f64
+}
+
+// ============================================================================
+// Snow GPU (ba_snow_gpu)
+// ============================================================================
+
+pub struct SnowSolveReq {
+    pub frame_start: i32
+    pub frame_end: i32
+    pub fps: f32
+    pub cell: f32
+    pub bounds_min: [f32; 3]
+    pub bounds_max: [f32; 3]
+    pub substeps: u32
+    pub seed: u32
+    pub output_dir: str
+    pub overwrite: bool
+}
+
+pub struct SnowFrameOut {
+    pub frame: i32
+    pub bsnow_v2: Vec<u8>
+    pub vert_count: u64
+    pub tri_count: u64
+    pub air_count: u64
+    pub bounds_min: [f32; 3]
+    pub bounds_max: [f32; 3]
+}
+
+pub struct SnowSolveResp {
+    pub frames: Vec<SnowFrameOut>
+    pub backend: str
+    pub warnings: Vec<str>
+    pub elapsed_ms: f64
+}
+
+pub struct SnowMapsReq {
+    pub frame_start: i32
+    pub frame_end: i32
+    pub initial_frame: u32
+    pub maps: Vec<str>
+    pub format: str
+    pub width: u32
+    pub height: u32
+    pub margin: u32
+    pub normal_space: str
+    pub region_min: Option<[f32; 3]>
+    pub region_max: Option<[f32; 3]>
+    pub target: Option<str>
+    pub uv_map: Option<str>
+    pub output_dir: str
+}
+
+pub struct SnowMapsResp {
+    pub files: Vec<(str, str)>
+    pub width: u32
+    pub height: u32
+    pub warnings: Vec<str>
+}
+
+// ============================================================================
+// Cloth GPU (ba_cloth_gpu)
+// ============================================================================
+
+pub struct ClothPresetInfo {
+    pub name: str
+    pub kind: str
+    pub description: str
+}
+
+pub struct ClothCollider {
+    pub name: str
+    pub positions: Vec<[f32; 3]>
+    pub triangles: Vec<[u32; 3]>
+    pub friction: f32
+    pub gap: f32
+}
+
+pub struct ClothSolveReq {
+    pub kind: str
+    pub preset: str
+    pub fps: f32
+    pub frame_start: i32
+    pub frame_end: i32
+    pub gravity: [f32; 3]
+    pub wind: [f32; 3]
+    pub damping: f32
+    pub substeps: u32
+    pub iterations: u32
+    pub positions: Vec<[f32; 3]>
+    pub triangles: Vec<[u32; 3]>
+    pub pins: Vec<f32>
+    pub colliders: Vec<ClothCollider>
+    pub output_dir: str
+    pub seed: u32
+}
+
+pub struct ClothSolveResp {
+    pub frames: Vec<Vec<[f32; 3]>>
+    pub velocities: Vec<Vec<[f32; 3]>>
+    pub backend: str
+    pub max_stretch: f32
+    pub collisions: u64
+    pub warnings: Vec<str>
+}
+
+// ============================================================================
+// Hair GPU (ba_hair_gpu)
+// ============================================================================
+
+pub const HAIR_SEGMENTS: u32 = 32u32
+pub const HAIR_POINTS: u32 = 33u32
+
+@derive(Copy)
+pub struct HairGuide {
+    pub points: [[f32; 3]; 33]
+    pub roll: [f32; 32]
+}
+
+pub struct HairSolveReq {
+    pub guides: Vec<HairGuide>
+    pub pose_origin: [f32; 3]
+    pub pose_rotation: [f32; 4]
+    pub spheres: Vec<[f32; 4]>
+    pub wind: [f32; 3]
+    pub fps: f32
+    pub frames: u32
+    pub substeps: u32
+    pub iterations: u32
+    pub gravity: [f32; 3]
+    pub viscosity: f32
+    pub air_density: f32
+    pub cross_drag: f32
+    pub axial_drag: f32
+    pub exposure: f32
+    pub friction: f32
+    pub margin: f32
+    pub elastic: bool
+    pub coupling: f32
+}
+
+pub struct HairSolveResp {
+    pub frames: Vec<Vec<[f32; 3]>>
+    pub point_count: u32
+    pub frame_count: u32
+    pub backend: str
+    pub warnings: Vec<str>
+}
+
+// ============================================================================
+// Geometry nodes and evaluation GPU (ba_geonodes_gpu, ba_eval_gpu)
+// ============================================================================
+
+pub struct EvalGpuMesh {
+    pub positions: Vec<[f32; 3]>
+    pub faces: Vec<Vec<u32>>
+    pub edges: Vec<[u32; 2]>
+}
+
+pub enum EvalGpuModifier {
+    Armature {
+        weights: Vec<Vec<(u32, f32)>>
+        poses: Vec<Vec<[f32; 16]>>
+        rig_to_mesh: Vec<[f32; 16]>
+        preserve_volume: bool
+    }
+    Subsurf {
+        levels: u32
+        keep_corners: bool
+        limit: bool
+    }
+    Displace {
+        axis: Option<[f32; 3]>
+        distance: f32
+    }
+    Shrinkwrap {
+        triangles: Vec<[[f32; 3]; 3]>
+        offset: f32
+    }
+    Smooth {
+        factor: f32
+        iterations: u32
+        axes: [bool; 3]
+        corrective: bool
+        only_smooth: bool
+    }
+    WeightedNormal {
+        weight: u32
+        threshold: f32
+        mode: u32
+    }
+}
+
+pub struct EvalGpuReq {
+    pub mesh: EvalGpuMesh
+    pub stack: Vec<EvalGpuModifier>
+    pub frames: u32
+    pub budget_bytes: u64
+}
+
+pub struct EvalGpuResp {
+    pub positions: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub faces: Vec<Vec<u32>>
+    pub adapter: str
+    pub warnings: Vec<str>
+}
+
+pub enum GeonodeNode {
+    InputMesh {
+        source: u32
+    }
+    MeshPrimitive {
+        kind: str
+        size: [f32; 3]
+        segments: u32
+        radius: f32
+    }
+    Modifier {
+        input: u32
+        kind: str
+        amount: f32
+        iterations: u32
+    }
+    TransformGeometry {
+        input: u32
+        matrix: [f32; 16]
+    }
+    SetPosition {
+        input: u32
+        offset: [f32; 3]
+    }
+    SubdivideMesh {
+        input: u32
+        levels: u32
+    }
+    ExtrudeMesh {
+        input: u32
+        offset: [f32; 3]
+    }
+    DistributePointsOnFaces {
+        input: u32
+        density: f32
+        min_distance: f32
+        seed: u32
+    }
+    InstanceOnPoints {
+        points: u32
+        prototype: u32
+        transform: [f32; 16]
+    }
+    RealizeInstances {
+        input: u32
+    }
+    JoinGeometry {
+        inputs: Vec<u32>
+    }
+    MergeByDistance {
+        input: u32
+        distance: f32
+    }
+    SetShadeSmooth {
+        input: u32
+        smooth: bool
+    }
+    SetMaterial {
+        input: u32
+        material: u32
+    }
+}
+
+pub struct GeonodeGraph {
+    pub nodes: Vec<GeonodeNode>
+    pub output: u32
+}
+
+pub struct GeonodesEvalReq {
+    pub mesh: EvalGpuMesh
+    pub graph: GeonodeGraph
+    pub frames: u32
+    pub seed: u32
+}
+
+pub struct GeonodesEvalResp {
+    pub positions: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub faces: Vec<Vec<u32>>
+    pub adapter: str
+    pub warnings: Vec<str>
+}
+
+// ============================================================================
+// Asset codecs: FBX / Draco
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct DracoOptions {
+    pub encode_speed: u32
+    pub decode_speed: u32
+    pub pos_bits: u32
+    pub norm_bits: u32
+    pub uv_bits: u32
+    pub color_bits: u32
+    pub generic_bits: u32
+}
+
+pub struct DracoMesh {
+    pub positions: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub uvs: Vec<[f32; 2]>
+    pub colors: Vec<[f32; 4]>
+    pub triangles: Vec<[u32; 3]>
+    pub indices: Vec<u32>
+    pub encoded: Vec<u8>
+    pub options: DracoOptions
+}
+
+pub struct FbxSceneBlob {
+    pub bytes: Vec<u8>
+    pub version: u32
+    pub warnings: Vec<str>
+}
+
+// ============================================================================
+// Host services
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum RenderOp {
+    Frame
+    Preview
+    Sequence
+    Sheet
+    Bake
+    BakeImage
+}
+
+pub struct RenderExecDelta {
+    pub base_revision: u64
+    pub revision: u64
+    pub frame: i32
+    pub subframe: f32
+    pub routing: Vec<Option<str>>
+}
+
+pub struct RenderExecTask {
+    pub op: RenderOp
+    pub params: std.json.Value
+    pub exact_scene_path: Option<str>
+    pub revision: u64
+    pub digest: u64
+    pub routing: Vec<Option<str>>
+    pub scratch_dir: str
+    pub frames: Option<(i32, i32)>
+    pub extensions: Vec<str>
+    pub metal_tile_cap: Option<i32>
+    pub farm_job: Option<str>
+}
+
+pub struct RenderExecOutcome {
+    pub rendered: bool
+    pub need_base: bool
+    pub rejected: bool
+    pub result: std.json.Value
+    pub error_code: Option<str>
+    pub error_message: Option<str>
+    pub error_hint: Option<str>
+    pub elapsed_ms: f64
+}
+
+pub struct JobProgress {
+    pub stage: str
+    pub frame: i32
+    pub frames_done: i32
+    pub total_frames: i32
+    pub done: u64
+    pub total: u64
+    pub progress: f32
+}
+
+pub struct JobInfo {
+    pub id: str
+    pub name: str
+    pub cmd: str
+    pub state: str
+    pub progress: JobProgress
+    pub created_at_ms: u64
+    pub started_at_ms: u64
+    pub finished_at_ms: u64
+    pub error: Option<str>
+    pub kind: str = "command"
+    pub session_id: str = ""
+    pub cancel_requested: bool = false
+    pub queue_position: Option<u64> = .None
+    pub params: Option<std.json.Value> = .None
+    pub result: Option<std.json.Value> = .None
+    pub error_body: Option<std.json.Value> = .None
+}
+
+pub struct PluginExecReq {
+    pub ext_id: str
+    pub op: str
+    pub scene_handle: u64
+    pub payload: Vec<u8>
+}
+
+pub struct PluginExecResp {
+    pub ok: bool
+    pub payload: Vec<u8>
+    pub state_bytes: Option<Vec<u8>>
+    pub warnings: Vec<str>
+}
+
+pub struct FarmWorkerInfo {
+    pub id: str
+    pub hostname: str
+    pub label: str
+    pub state: str
+    pub device: str
+    pub target: str
+    pub has_blood: bool
+    pub extensions: Vec<str>
+}
+
+pub struct FarmOfflineWorker {
+    pub id: str
+    pub hostname: str
+    pub label: str
+}
+
+pub struct FarmRoster {
+    pub workers: Vec<FarmWorkerInfo>
+    pub aliases: Vec<(str, str)>
+    pub offline: Vec<FarmOfflineWorker>
+}
+
+pub struct FarmRunOutcome {
+    pub worker: str
+    pub rendered_here: bool
+    pub device: Option<str>
+    pub render_ms: f64
+    pub frames: Vec<i32>
+    pub warnings: Vec<str>
+    pub images: Vec<(i32, Vec<u8>)> = []
+    pub published_acked: bool = false
+    pub publish_refusal: Option<std.json.Value> = .None
+}
+
+pub struct FarmRemoteRunOutcome {
+    pub worker: str
+    pub scene_path: str
+    pub artifact_hash: str
+    pub cache_hit: bool
+    pub compile_ms: u64
+    pub exec_ms: u64
+    pub pack_ms: u64
+    pub qa_summary: str
+    pub stdout: str
+    pub warnings: Vec<str>
+}
+
+pub struct SchemaMatch {
+    pub kind: str
+    pub id: str
+    pub name: str
+    pub description: str
+}
+
+pub struct SchemaSearchResp {
+    pub query: str
+    pub blender_version: str
+    pub total_matches: u64
+    pub items: Vec<SchemaMatch>
+}
+
+pub struct CompositorFileOut {
+    pub name: str
+    pub path: str
+    pub format: str
+    pub width: u32
+    pub height: u32
+    pub bytes: u64
+}
+
+pub struct CompositorEvalResp {
+    pub files: Vec<CompositorFileOut>
+    pub width: u32
+    pub height: u32
+    pub elapsed_ms: f64
+    pub warnings: Vec<str>
+}
+
+@derive(Copy, Eq)
+pub enum CamProjection {
+    Perspective
+    Ortho
+}
+
+pub struct CamPanel {
+    pub name: str
+    pub rect_px: [u32; 4]
+    pub projection: CamProjection
+    pub camera_pos: [f64; 3]
+    pub forward: [f64; 3]
+    pub right: [f64; 3]
+    pub up: [f64; 3]
+    pub fov_y_rad: Option<f64>
+    pub ortho_scale: Option<f64>
+    pub view_plane: Option<[f64; 4]>
+    pub near: f64
+    pub far: f64
+}
+
+pub struct CamSidecar {
+    pub version: u32
+    pub width: u32
+    pub height: u32
+    pub scene_path: Option<str>
+    pub frame: i32
+    pub panels: Vec<CamPanel>
+}
+
+pub enum LassoRegion {
+    Polygon {
+        points: Vec<[f64; 2]>
+    }
+    PolygonPx {
+        points: Vec<[f64; 2]>
+    }
+    Rect {
+        rect: [f64; 4]
+    }
+}
+
+pub struct LassoResult {
+    pub hit: bool
+    pub rays_cast: u64
+    pub hit_count: u64
+    pub hit_objects: Vec<(str, u64)>
+    pub center: Option<[f64; 3]>
+    pub nearest: Option<[f64; 3]>
+    pub normal: Option<[f64; 3]>
+    pub bbox_min: Option<[f64; 3]>
+    pub bbox_max: Option<[f64; 3]>
+    pub radius: f64
+    pub panel: Option<str>
+    pub panels_hit: Vec<str>
+    pub frame: i32
+    pub image: str
+    pub image_size: [u32; 2]
+    pub lasso_bbox_px: Option<[f64; 4]>
+    pub lasso_bbox_norm: Option<[f64; 4]>
+    pub crop_path: Option<str>
+    pub out_path: Option<str>
+    pub agent_prompt: str
+    pub elapsed_ms: f64
+}

@@ -1,0 +1,799 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.physics.hair
+
+pub const MODIFIER_NAME: str = "BA Hair Guides"
+pub const BAHAIR03_PROP: str = "BAHAIR03"
+
+priv const MAX_FRAME_ABS: i64 = 1048574i64
+priv const DEFAULT_SUBSTEPS: u32 = 2u32
+priv const DEFAULT_ITERATIONS: u32 = 8u32
+priv const DEFAULT_VISCOSITY: f32 = 0.02f32
+priv const DEFAULT_AIR_DENSITY: f32 = 1.0f32
+priv const DEFAULT_CROSS_DRAG: f32 = 1.0f32
+priv const DEFAULT_AXIAL_DRAG: f32 = 0.0f32
+priv const DEFAULT_EXPOSURE: f32 = 1.0f32
+priv const DEFAULT_FRICTION: f32 = 0.2f32
+priv const DEFAULT_MARGIN: f32 = 0.001f32
+priv const DEFAULT_ELASTIC: bool = false
+priv const DEFAULT_COUPLING: f32 = 1.0f32
+
+@derive(Copy)
+priv struct FramePose {
+    pub origin: [f32; 3],
+    pub rotation: [f32; 4],
+}
+
+priv fn failed(detail: str) -> ba_protocol.CommandError {
+    ba_commands.physics.scene.state(
+        "Hair bake: $detail",
+        "Check the carrier, GPU adapter and writable document folder.",
+    )
+}
+
+priv fn finite3(a: [f32; 3]) -> bool {
+    std.f32.is_finite(a[0]) && std.f32.is_finite(a[1]) && std.f32.is_finite(a[2])
+}
+
+priv fn finite4(a: [f32; 4]) -> bool {
+    std.f32.is_finite(a[0]) && std.f32.is_finite(a[1]) && std.f32.is_finite(a[2]) && std.f32.is_finite(a[3])
+}
+
+priv fn guide_points_finite(points: [[f32; 3]; 33]) -> bool {
+    let i = 0u64
+    while i < 33u64 {
+        if !finite3(points[i]) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn mat4_abs_diff_le(a: ba_commands.math.Mat4, b: ba_commands.math.Mat4, tol: f64) -> bool {
+    let ra = ba_commands.math.Mat4.to_rows(a)
+    let rb = ba_commands.math.Mat4.to_rows(b)
+    let i = 0u64
+    while i < 16u64 {
+        if std.f64.abs(ra[i] - rb[i]) > tol {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn validate_pose(
+    p: FramePose,
+    wind: [f32; 3],
+    spheres: Vec<[f32; 4]>,
+) -> Result<(), ba_protocol.CommandError> {
+    if !finite3(p.origin) {
+        return .Err(failed("guide pose origin must be finite"))
+    }
+    if !finite4(p.rotation) {
+        return .Err(failed("guide pose rotation must be finite"))
+    }
+    if !finite3(wind) {
+        return .Err(failed("wind must be finite"))
+    }
+    for s in spheres {
+        if !finite4(s) {
+            return .Err(failed("collider sphere must be finite"))
+        }
+        if s[3] <= 0.0f32 {
+            return .Err(failed("collider sphere radius must be positive"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn pose_from_matrix(
+    m: ba_commands.math.Mat4,
+    wind: [f32; 3],
+    spheres: Vec<[f32; 4]>,
+) -> Result<FramePose, ba_protocol.CommandError> {
+    if !ba_commands.math.Mat4.is_finite(m) {
+        return .Err(failed("apply carrier scale before solving"))
+    }
+    let det = ba_commands.math.Mat4.det(m)
+    if std.f64.abs(det - 1.0f64) > 0.0001f64 {
+        return .Err(failed("apply carrier scale before solving"))
+    }
+    let (origin, rotation, _scale) = ba_commands.math.Mat4.decompose(m)
+    let rebuilt = ba_commands.math.Mat4.from_trs(origin, rotation, ba_commands.math.Vec3.one())
+    if !mat4_abs_diff_le(m, rebuilt, 0.0001f64) {
+        return .Err(failed("guide motion must be rigid"))
+    }
+    let origin_f32 = ba_commands.math.Vec3.to_f32(origin)
+    let rotation_f32 = ba_commands.math.Quat.to_xyzw_f32(rotation)
+    let pose = FramePose { origin: origin_f32, rotation: rotation_f32 }
+    validate_pose(pose, wind, spheres)?
+    .Ok(pose)
+}
+
+priv fn frame_pose_local_point(p: FramePose, world: [f32; 3]) -> [f32; 3] {
+    let rot = p.rotation
+    let org = p.origin
+    let q = ba_commands.math.Quat.from_xyzw(rot[0].to_f64(), rot[1].to_f64(), rot[2].to_f64(), rot[3].to_f64())
+    let v = ba_commands.math.Vec3.new(
+        world[0].to_f64() - org[0].to_f64(),
+        world[1].to_f64() - org[1].to_f64(),
+        world[2].to_f64() - org[2].to_f64(),
+    )
+    let local = ba_commands.math.Quat.rotate(ba_commands.math.Quat.conj(q), v)
+    ba_commands.math.Vec3.to_f32(local)
+}
+
+priv fn validate_settings_basic(
+    fps: f32,
+    gravity: [f32; 3],
+    substeps: u32,
+    iterations: u32,
+) -> Result<(), ba_protocol.CommandError> {
+    if substeps == 0u32 || iterations == 0u32 {
+        return .Err(failed("substeps and iterations must be at least 1"))
+    }
+    if !std.f32.is_finite(fps) || fps <= 0.0f32 {
+        return .Err(failed("fps must be positive"))
+    }
+    if !finite3(gravity) {
+        return .Err(failed("gravity must be finite"))
+    }
+    .Ok(())
+}
+
+priv fn compute_poses_step(
+    mut e: ba_commands.dom.NativeEngine,
+    object: ba_commands.dom.Handle,
+    start: i32,
+    end: i32,
+    wind: [f32; 3],
+    spheres: Vec<[f32; 4]>,
+) -> Result<Vec<FramePose>, ba_protocol.CommandError> {
+    let count_i64 = end.to_i64() - start.to_i64() + 1i64
+    let count = count_i64.to_u64()
+    let out: Vec<FramePose> = Vec.with_capacity<FramePose>(count)
+    let f: i32 = start
+    while f <= end {
+        ba_commands.dom.apply_animation_at_frame(mut e, f, 0.0f32)
+        let m = ba_commands.physics.scene.world_matrix(e, object)?
+        let math_m = ba_commands.physics.xform.mat4_to_math(m)
+        let pose = pose_from_matrix(math_m, wind, spheres)?
+        out.push(pose)
+        f = f + 1i32
+    }
+    .Ok(out)
+}
+
+priv fn value_f32(move v: std.json.Value) -> Option<f32> {
+    let holder = ba_commands.jv.obj()
+    ba_commands.jv.set(mut holder, "v", move v)
+    ba_commands.jv.f32_at(holder, "v")
+}
+
+priv fn parse_spheres(move value: std.json.Value) -> Result<Vec<[f32; 4]>, ba_protocol.CommandError> {
+    let hint: str = "Pass a guide mesh object and frames >= 1."
+    let shape_err: str = "Invalid hair.solve request: spheres must be an array of [x, y, z, radius]"
+    let text = ba_commands.jv.encode(value)
+    if text.len() == 0u64 || text.byte(0u64) != '[' {
+        return .Err(ba_commands.physics.scene.invalid(shape_err, hint))
+    }
+    let items = ba_commands.jv.items(value)
+    let out: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(items.len())
+    for item in items {
+        let itext = ba_commands.jv.encode(item)
+        if itext.len() == 0u64 || itext.byte(0u64) != '[' {
+            return .Err(ba_commands.physics.scene.invalid(shape_err, hint))
+        }
+        let nums = ba_commands.jv.items(item)
+        if nums.len() != 4u64 {
+            return .Err(ba_commands.physics.scene.invalid(shape_err, hint))
+        }
+        let arr: [f32; 4] = [0.0f32; 4]
+        let idx = 0u64
+        for n in nums {
+            let f_opt = value_f32(n.clone())
+            let f = match f_opt {
+                .Some(x) => x,
+                .None => return .Err(ba_commands.physics.scene.invalid(shape_err, hint)),
+            }
+            arr[idx] = f
+            idx = idx + 1u64
+        }
+        out.push(arr)
+    }
+    .Ok(out)
+}
+
+priv fn stripped_cycles_name(name: str) -> str {
+    if ba_commands.jv.strip_prefix(name, ".cycles.attr.") is .Some(rest) {
+        return rest.clone()
+    }
+    if ba_commands.jv.strip_prefix(name, ".cycles.uv.") is .Some(rest) {
+        return rest.clone()
+    }
+    name.clone()
+}
+
+priv fn bahair_values_f32(v: ba_commands.dom.MeshAttributeValues) -> Vec<f32> {
+    match v {
+        .Floats { data: d } => d.clone(),
+        .Ints { data: d } => {
+            let out: Vec<f32> = Vec.with_capacity<f32>(d.len())
+            let i = 0u64
+            while i < d.len() {
+                out.push(d[i].to_f32())
+                i = i + 1u64
+            }
+            out
+        }
+        .Bytes { data: d } => {
+            let out: Vec<f32> = Vec.with_capacity<f32>(d.len())
+            let i = 0u64
+            while i < d.len() {
+                out.push(d[i].to_f32())
+                i = i + 1u64
+            }
+            out
+        }
+    }
+}
+
+priv fn collect_bahair_attrs(
+    c: ba_commands.dom.CurvesData,
+    points_count: u64,
+    strands_count: u64,
+) -> Vec<ba_commands.codec.sim.BahairAttr> {
+    let out: Vec<ba_commands.codec.sim.BahairAttr> = Vec.new<ba_commands.codec.sim.BahairAttr>()
+    for attr in c.attributes {
+        let stripped = stripped_cycles_name(attr.name)
+        if stripped.len() > 0u64 {
+            let domain_code: u8 = match attr.domain {
+                .Point => 0u8,
+                .Edge => 1u8,
+                .Face => 2u8,
+                .Corner => 3u8,
+            }
+            let elements: u64 = match attr.domain {
+                .Point => points_count,
+                _ => strands_count,
+            }
+            let values_len: u64 = match attr.values.clone() {
+                .Floats { data: d } => d.len(),
+                .Ints { data: d } => d.len(),
+                .Bytes { data: d } => d.len(),
+            }
+            let ratio = if elements > 0u64 { values_len / elements } else { 1u64 }
+            let width: u8 = if ratio == 0u64 { 1u8 } else { ratio.to_u8() }
+            let active_uv = false
+            if ba_commands.jv.strip_prefix(attr.name, ".cycles.uv.") is .Some(_) {
+                active_uv = true
+            }
+            out.push(ba_commands.codec.sim.BahairAttr {
+                name: stripped.clone(),
+                domain: domain_code,
+                width: width,
+                active_uv: active_uv,
+                values: bahair_values_f32(attr.values.clone()),
+            })
+        }
+    }
+    out
+}
+
+pub fn stage_bahair03(
+    mut e: ba_commands.dom.NativeEngine,
+    curves_or_obj: str,
+) -> Result<Option<Vec<u8>>, ba_protocol.CommandError> {
+    let handle_opt: Option<ba_commands.dom.Handle> = .None
+    let curves_idx_opt: Option<u64> = .None
+
+    if e.find(ba_commands.dom.Kind.Object, curves_or_obj) is .Ok(obj_h) {
+        if e.object_data_by_handle(obj_h) is .Ok(obj) {
+            if obj.data_kind == ba_commands.dom.Kind.Curves {
+                let idx_opt = e.curves_idx_by_id(obj.data_id)
+                if idx_opt is .Some(ci) {
+                    curves_idx_opt = .Some(ci)
+                    handle_opt = .Some(obj_h)
+                }
+            }
+        }
+    }
+
+    if curves_idx_opt is .None {
+        if e.find(ba_commands.dom.Kind.Curves, curves_or_obj) is .Ok(c_h) {
+            let idx_opt = e.curves_idx_by_id(c_h.id)
+            if idx_opt is .Some(ci) {
+                curves_idx_opt = .Some(ci)
+                handle_opt = .Some(c_h)
+            }
+        }
+    }
+
+    if curves_idx_opt is .None {
+        if e.find(ba_commands.dom.Kind.Object, curves_or_obj) is .Ok(obj_h) {
+            if e.object_data_by_handle(obj_h) is .Ok(obj) {
+                if obj.data_kind == ba_commands.dom.Kind.Mesh {
+                    if e.ptr(obj_h, "data") is .Ok(.Some(mesh_h)) {
+                        if e.mesh_data(mesh_h) is .Ok(md) {
+                            let points_count = md.geom.positions.len()
+                            if points_count >= 2u64 {
+                                let guides_n = points_count / 33u64
+                                let strands_count = if guides_n == 0u64 { 1u64 } else { guides_n }
+                                let attrs = Vec.new<ba_commands.codec.sim.BahairAttr>()
+                                for attr in md.attributes {
+                                    let stripped = stripped_cycles_name(attr.name.clone())
+                                    if stripped.len() == 0u64 {
+                                        continue
+                                    }
+                                    let domain_code: u8 = match attr.domain {
+                                        .Point => 0u8,
+                                        _ => 1u8,
+                                    }
+                                    let elements: u64 = if domain_code == 0u8 { points_count } else { strands_count }
+                                    let values_len: u64 = match attr.values.clone() {
+                                        .Floats { data: d } => d.len(),
+                                        .Ints { data: d } => d.len(),
+                                        .Bytes { data: d } => d.len(),
+                                    }
+                                    let ratio = if elements > 0u64 { values_len / elements } else { 1u64 }
+                                    let width: u8 = if ratio == 0u64 { 1u8 } else { ratio.to_u8() }
+                                    if width < 1u8 || width > 4u8 {
+                                        continue
+                                    }
+                                    let expected: u64 = elements * width.to_u64()
+                                    if values_len != expected {
+                                        continue
+                                    }
+                                    let mut_uv = false
+                                    if ba_commands.jv.strip_prefix(attr.name, ".cycles.uv.") is .Some(_) {
+                                        mut_uv = true
+                                    }
+                                    attrs.push(ba_commands.codec.sim.BahairAttr {
+                                        name: stripped,
+                                        domain: domain_code,
+                                        width: width,
+                                        active_uv: mut_uv,
+                                        values: bahair_values_f32(attr.values.clone()),
+                                    })
+                                }
+                                if attrs.len() > 0u64 {
+                                    let payload = ba_commands.codec.sim.Bahair03Payload {
+                                        geometry: [0u8; 16],
+                                        points: points_count.to_u32(),
+                                        strands: strands_count.to_u32(),
+                                        attrs: attrs,
+                                    }
+                                    match ba_commands.codec.sim.encode_bahair03(payload) {
+                                        .Ok(bytes) => {
+                                            match e.idprop_set_bytes(obj_h, BAHAIR03_PROP, bytes.view_of()) {
+                                                .Ok => {}
+                                                .Err(err) => return .Err(ba_commands.physics.scene.shim("idprop_set_bytes", err)),
+                                            }
+                                            return .Ok(.Some(bytes))
+                                        }
+                                        .Err(err) => return .Err(ba_commands.physics.scene.state(
+                                            "Hair bake: BAHAIR03 encode: ${err}",
+                                            "Check the curves attributes.",
+                                        )),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return .Ok(.None)
+    }
+    let curves_idx = match curves_idx_opt {
+        .Some(ci) => ci,
+        .None => return .Ok(.None),
+    }
+    let handle = match handle_opt {
+        .Some(h) => h,
+        .None => return .Ok(.None),
+    }
+
+    let strands_count = e.doc.curves[curves_idx].curve_sizes.len()
+    let points_count: u64 = match ba_commands.dom.mesh_geometry(e, handle) {
+        .Ok(m) => m.positions.len(),
+        .Err(_) => strands_count * 33u64,
+    }
+    let attrs = collect_bahair_attrs(e.doc.curves[curves_idx], points_count, strands_count)
+    if attrs.len() == 0u64 {
+        return .Ok(.None)
+    }
+
+    let payload = ba_commands.codec.sim.Bahair03Payload {
+        geometry: [0u8; 16],
+        points: points_count.to_u32(),
+        strands: strands_count.to_u32(),
+        attrs: attrs,
+    }
+    let bytes = match ba_commands.codec.sim.encode_bahair03(payload) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(ba_commands.physics.scene.state(
+            "Hair bake: BAHAIR03 encode: $err",
+            "Check the curves attributes.",
+        )),
+    }
+
+    match e.idprop_set_bytes(handle, BAHAIR03_PROP, bytes.view_of()) {
+        .Ok => {}
+        .Err(err) => return .Err(ba_commands.physics.scene.shim("idprop_set_bytes", err)),
+    }
+    .Ok(.Some(bytes))
+}
+
+pub fn present(e: ba_commands.dom.NativeEngine) -> bool {
+    let i = 0u64
+    while i < e.doc.curves.len() {
+        if e.doc.curves[i].curve_sizes.len() > 0u64 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn handle_solve(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError>
+needs { ba_commands.svc.host.CmdEnv } {
+    let hint: str = "Pass a guide mesh object and frames >= 1."
+    for k in ba_commands.jv.keys(params) {
+        if k != "object" && k != "frames" && k != "frame_start" && k != "wind" && k != "spheres" && k != "substeps" && k != "iterations" {
+            return .Err(ba_commands.physics.scene.invalid(
+                "Invalid hair.solve request: unknown field $k",
+                hint,
+            ))
+        }
+    }
+
+    let object_name: str = match ba_commands.jv.text_req(params, "object", hint) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err),
+    }
+    let frames: u32 = match ba_commands.jv.opt_u32(params, "frames")? {
+        .Some(n) => n,
+        .None => return .Err(ba_commands.physics.scene.invalid(
+            "Invalid hair.solve request: missing field `frames`",
+            hint,
+        )),
+    }
+    let frame_start_opt: Option<i32> = ba_commands.jv.opt_i32(params, "frame_start")?
+
+    if ba_commands.jv.has(params, "wind") && !ba_commands.jv.has_non_null(params, "wind") {
+        return .Err(ba_commands.physics.scene.invalid(
+            "Invalid hair.solve request: wind must be [x, y, z]",
+            hint,
+        ))
+    }
+    let wind: [f32; 3] = match ba_commands.jv.opt_f32_3(params, "wind")? {
+        .Some(v) => v,
+        .None => [0.0f32; 3],
+    }
+
+    if ba_commands.jv.has(params, "spheres") && !ba_commands.jv.has_non_null(params, "spheres") {
+        return .Err(ba_commands.physics.scene.invalid(
+            "Invalid hair.solve request: spheres must be an array of [x, y, z, radius]",
+            hint,
+        ))
+    }
+    let spheres: Vec<[f32; 4]> = match ba_commands.jv.get(params, "spheres") {
+        .Some(v) => parse_spheres(move v)?,
+        .None => Vec.new<[f32; 4]>(),
+    }
+
+    let substeps_opt: Option<u32> = ba_commands.jv.opt_u32(params, "substeps")?
+    let iterations_opt: Option<u32> = ba_commands.jv.opt_u32(params, "iterations")?
+
+    let start: i32 = match frame_start_opt {
+        .Some(s) => s,
+        .None => ctx.engine.frame(),
+    }
+    let end64: i64 = start.to_i64() + frames.to_i64() - 1i64
+    if frames == 0u32 || start.to_i64() < -MAX_FRAME_ABS || end64 > MAX_FRAME_ABS {
+        return .Err(ba_commands.physics.scene.invalid(
+            "Invalid hair frame range",
+            "Use at least 1 frame within the scene limits.",
+        ))
+    }
+    let end: i32 = end64.to_i32()
+
+    let object = ba_commands.physics.scene.object(ctx.engine, object_name)?
+    let mesh = match ba_commands.dom.mesh_geometry(ctx.engine, object) {
+        .Ok(m) => m,
+        .Err(err) => return .Err(ba_commands.physics.scene.shim("mesh_geometry", err)),
+    }
+    let positions_len = mesh.positions.len()
+    if positions_len == 0u64 || positions_len % 33u64 != 0u64 || mesh.corner_verts.len() > 0u64 {
+        return .Err(failed("a carrier needs at least 1 guide of 33 points each and no faces"))
+    }
+    let total_samples: u64 = match ba_commands.jv.mul_u64(positions_len, frames.to_u64()) {
+        .Some(n) => n,
+        .None => return .Err(failed("guide playback sample count overflow")),
+    }
+
+    let mods = match ctx.engine.modifiers(object) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(ba_commands.physics.scene.shim("modifiers", err)),
+    }
+    if mods.len() > 0u64 || ctx.state.gpu_hooks.is_installed(object_name) {
+        return .Err(failed("use a carrier without modifiers or resident stacks"))
+    }
+
+    let file_path = ctx.engine.file_path()
+    if file_path.len() == 0u64 {
+        return .Err(failed("save the document first"))
+    }
+    let parent_raw = match ba_commands.path.parent(file_path) {
+        .Some(p) => if p.len() == 0u64 { "." } else { p },
+        .None => return .Err(failed("save the document first")),
+    }
+    let directory = match ba_commands.path.physical(parent_raw) {
+        .Ok(d) => d,
+        .Err(_) => return .Err(failed("cannot resolve the document folder")),
+    }
+
+    let guide_count = positions_len / 33u64
+    let guides: Vec<ba_commands.svc.types.HairGuide> = Vec.with_capacity<ba_commands.svc.types.HairGuide>(guide_count)
+    let pt_idx = 0u64
+    let g = 0u64
+    while g < guide_count {
+        let pts: [[f32; 3]; 33] = [[0.0f32; 3]; 33]
+        let j = 0u64
+        while j < 33u64 {
+            let p_opt = mesh.positions.get_cloned(pt_idx)
+            match p_opt {
+                .Some(p) => { pts[j] = p }
+                .None => return .Err(failed("guide point index out of range")),
+            }
+            pt_idx = pt_idx + 1u64
+            j = j + 1u64
+        }
+        if !guide_points_finite(pts) {
+            return .Err(failed("guide points must be finite"))
+        }
+        guides.push(ba_commands.svc.types.HairGuide { points: pts, roll: [0.0f32; 32] })
+        g = g + 1u64
+    }
+
+    let fps_f32 = ba_commands.physics.scene.fps(ctx.engine).to_f32()
+    let gravity = ba_commands.physics.scene.gravity(ctx.engine)
+    let substeps: u32 = match substeps_opt {
+        .Some(n) => n,
+        .None => DEFAULT_SUBSTEPS,
+    }
+    let iterations: u32 = match iterations_opt {
+        .Some(n) => n,
+        .None => DEFAULT_ITERATIONS,
+    }
+    validate_settings_basic(fps_f32, gravity, substeps, iterations)?
+
+    if !ctx.engine.gpu_enabled() {
+        return .Err(failed("GPU disabled"))
+    }
+
+    let orig_frame = ctx.engine.frame()
+    let orig_subframe = ctx.engine.subframe()
+    let poses_res = compute_poses_step(mut ctx.engine, object, start, end, wind, spheres)
+    ba_commands.dom.apply_animation_at_frame(mut ctx.engine, orig_frame, orig_subframe)
+    let poses = poses_res?
+
+    if ctx.is_cancelled() {
+        return .Err(ba_commands.jv.err_cancelled("Hair solve cancelled"))
+    }
+
+    let first_pose = match poses.get_cloned(0u64) {
+        .Some(p) => p,
+        .None => return .Err(failed("missing start pose")),
+    }
+    let req = ba_commands.svc.types.HairSolveReq {
+        guides: guides,
+        pose_origin: first_pose.origin,
+        pose_rotation: first_pose.rotation,
+        spheres: spheres,
+        wind: wind,
+        fps: fps_f32,
+        frames: frames,
+        substeps: substeps,
+        iterations: iterations,
+        gravity: gravity,
+        viscosity: DEFAULT_VISCOSITY,
+        air_density: DEFAULT_AIR_DENSITY,
+        cross_drag: DEFAULT_CROSS_DRAG,
+        axial_drag: DEFAULT_AXIAL_DRAG,
+        exposure: DEFAULT_EXPOSURE,
+        friction: DEFAULT_FRICTION,
+        margin: DEFAULT_MARGIN,
+        elastic: DEFAULT_ELASTIC,
+        coupling: DEFAULT_COUPLING,
+    }
+    let resp = ba_commands.svc.gpu_sim.HairGpuSvc.solve(req)?
+    if ctx.is_cancelled() {
+        return .Err(ba_commands.jv.err_cancelled("Hair solve cancelled"))
+    }
+
+    let frames_u64 = frames.to_u64()
+    if resp.point_count.to_u64() != positions_len {
+        return .Err(failed("GPU returned an unexpected hair point count"))
+    }
+    if resp.frames.len() != frames_u64 {
+        return .Err(failed("GPU returned an unexpected hair frame count"))
+    }
+
+    let samples: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(total_samples)
+    let p0 = 0u64
+    while p0 < positions_len {
+        let p_opt = mesh.positions.get_cloned(p0)
+        match p_opt {
+            .Some(p) => samples.push(p),
+            .None => return .Err(failed("guide point index out of range")),
+        }
+        p0 = p0 + 1u64
+    }
+
+    let fi = 1u64
+    while fi < frames_u64 {
+        let world_frame = match resp.frames.get_cloned(fi) {
+            .Some(w) => w,
+            .None => return .Err(failed("GPU returned too few hair frames")),
+        }
+        if world_frame.len() != positions_len {
+            return .Err(failed("GPU returned an unexpected hair point count"))
+        }
+        let frame_pose = match poses.get_cloned(fi) {
+            .Some(p) => p,
+            .None => return .Err(failed("missing hair frame pose")),
+        }
+        for wp in world_frame {
+            if !finite3(wp) {
+                return .Err(failed("GPU returned a non-finite hair position"))
+            }
+            samples.push(frame_pose_local_point(frame_pose, wp))
+        }
+        fi = fi + 1u64
+    }
+    if samples.len() != total_samples {
+        return .Err(failed("hair sample count mismatch"))
+    }
+
+    let track = ba_commands.codec.sim.Pc2Track {
+        points: positions_len.to_u32(),
+        frames: frames,
+        positions: samples,
+    }
+    let data = match ba_commands.codec.sim.encode_pc2(track) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(failed("PC2 encode: $err")),
+    }
+
+    let hex = ba_commands.jv.blake3_hex(data.view_of())
+    let filename = "ba-hair-${hex}.pc2"
+    let target = ba_commands.path.join(directory, filename)
+
+    let existing: Option<Vec<u8>> = match ba_commands.path.stat_nofollow(target) {
+        .Ok(st) => {
+            let is_file = match st.kind {
+                .File => true,
+                _ => false,
+            }
+            if !is_file {
+                return .Err(failed("the PC2 destination must be a regular file"))
+            }
+            match ba_commands.path.read_bytes(target) {
+                .Ok(b) => .Some(b),
+                .Err(_) => return .Err(failed("cannot read the existing hair cache")),
+            }
+        }
+        .Err(e) => {
+            match e.kind {
+                .NotFound => .None,
+                _ => return .Err(failed("cannot inspect the PC2 destination")),
+            }
+        }
+    }
+
+    let publish = match existing {
+        .Some(b) => {
+            if b.len() != data.len() || !ba_commands.jv.bytes_eq(b.view_of(), data.view_of()) {
+                return .Err(failed("an existing cache at the target path has different contents"))
+            }
+            false
+        }
+        .None => true,
+    }
+
+    let modifier = match ctx.engine.create_modifier(object, "MESH_CACHE", MODIFIER_NAME) {
+        .Ok(h) => h,
+        .Err(err) => return .Err(ba_commands.physics.scene.shim("create_modifier", err)),
+    }
+    let edits = ctx.engine.field_edits()
+    edits.edits.push(ba_commands.dom.FieldEdit {
+        handle: modifier,
+        field: "filepath",
+        value: ba_commands.jv.str_v("//${filename}"),
+        detach: false,
+    })
+    edits.edits.push(ba_commands.dom.FieldEdit {
+        handle: modifier,
+        field: "type",
+        value: ba_commands.jv.i32_v(2i32),
+        detach: false,
+    })
+    edits.edits.push(ba_commands.dom.FieldEdit {
+        handle: modifier,
+        field: "interp",
+        value: ba_commands.jv.i32_v(1i32),
+        detach: false,
+    })
+    edits.edits.push(ba_commands.dom.FieldEdit {
+        handle: modifier,
+        field: "forward_axis",
+        value: ba_commands.jv.i32_v(1i32),
+        detach: false,
+    })
+    edits.edits.push(ba_commands.dom.FieldEdit {
+        handle: modifier,
+        field: "up_axis",
+        value: ba_commands.jv.i32_v(2i32),
+        detach: false,
+    })
+    edits.edits.push(ba_commands.dom.FieldEdit {
+        handle: modifier,
+        field: "frame_start",
+        value: ba_commands.jv.f32_v(start.to_f32()),
+        detach: false,
+    })
+    edits.edits.push(ba_commands.dom.FieldEdit {
+        handle: modifier,
+        field: "frame_scale",
+        value: ba_commands.jv.f32_v(1.0f32),
+        detach: false,
+    })
+    edits.edits.push(ba_commands.dom.FieldEdit {
+        handle: modifier,
+        field: "factor",
+        value: ba_commands.jv.f32_v(1.0f32),
+        detach: false,
+    })
+
+    if publish {
+        let cap = ctx.config.file_rollback_max_bytes
+        let token_opt = ctx.state.before_file_write(target, cap)?
+        let result: Result<(), ba_protocol.CommandError> = .Ok(())
+        match ba_commands.path.write_atomic(target, data.view_of(), "hair-pc2") {
+            .Ok => {
+                let apply_res = ctx.engine.apply_fields(edits)
+                if apply_res is .Err(err) {
+                    ba_commands.path.remove_quiet(target)
+                    result = .Err(ba_commands.physics.scene.shim("apply_fields", err))
+                }
+            }
+            .Err(err) => {
+                result = .Err(ba_commands.jv.err_io("write hair cache", target, err))
+            }
+        }
+        if token_opt is .Some(k) {
+            ctx.state.after_file_write(k)
+        }
+        result?
+    } else {
+        let apply_res = ctx.engine.apply_fields(edits)
+        if apply_res is .Err(err) {
+            return .Err(ba_commands.physics.scene.shim("apply_fields", err))
+        }
+    }
+
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "object", ba_commands.jv.str_v(object_name))
+    ba_commands.jv.set(mut out, "path", ba_commands.jv.str_v(target))
+    ba_commands.jv.set(mut out, "guides", ba_commands.jv.u64_v(guide_count))
+    ba_commands.jv.set(mut out, "frames", ba_commands.jv.u32_v(frames))
+    ba_commands.jv.set(mut out, "frame_start", ba_commands.jv.i32_v(start))
+    ba_commands.jv.set(mut out, "frame_end", ba_commands.jv.i32_v(end))
+    .Ok(out)
+}

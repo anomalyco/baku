@@ -1,0 +1,1144 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.snapshot
+
+priv const OTHER_KINDS: [str; 10] = [
+    "scenes",
+    "lights",
+    "cameras",
+    "meshes",
+    "actions",
+    "worlds",
+    "collections",
+    "armatures",
+    "node_trees",
+    "other",
+]
+
+priv fn div_euclid_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0i64 {
+        if b > 0i64 {
+            q - 1i64
+        } else {
+            q + 1i64
+        }
+    } else {
+        q
+    }
+}
+
+priv fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719468i64
+    let z_adj = if z >= 0i64 { z } else { z - 146096i64 }
+    let era = z_adj / 146097i64
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let year0 = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let day = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let month = mp + if mp < 10i64 { 3i64 } else { -9i64 }
+    let year = year0 + if month <= 2i64 { 1i64 } else { 0i64 }
+    (year, month.to_u32(), day.to_u32())
+}
+
+pub fn iso_utc(epoch: f64) -> str {
+    let secs = std.f64.floor(epoch).to_i64()
+    let days = div_euclid_i64(secs, 86400i64)
+    let sod = secs - days * 86400i64
+    let civil = civil_from_days(days)
+    let year = civil.0
+    let month = civil.1
+    let day = civil.2
+    let hour = sod / 3600i64
+    let minute = (sod % 3600i64) / 60i64
+    let second = sod % 60i64
+    let year_str = ba_commands.jv.fmt_u64_pad(year.to_u64(), 4u64)
+    let month_str = ba_commands.jv.fmt_u64_pad(month.to_u64(), 2u64)
+    let day_str = ba_commands.jv.fmt_u64_pad(day.to_u64(), 2u64)
+    let hour_str = ba_commands.jv.fmt_u64_pad(hour.to_u64(), 2u64)
+    let min_str = ba_commands.jv.fmt_u64_pad(minute.to_u64(), 2u64)
+    let sec_str = ba_commands.jv.fmt_u64_pad(second.to_u64(), 2u64)
+    "${year_str}-${month_str}-${day_str}T${hour_str}:${min_str}:${sec_str}Z"
+}
+
+priv fn now_epoch() -> f64 needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let ns = wall.ns
+    if ns < 0i64 {
+        0.0
+    } else {
+        ns.to_f64() / 1000000000.0
+    }
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+priv fn trim_ws(s: str) -> str {
+    let n = s.len
+    let start: u64 = 0u64
+    while start < n && is_ascii_space(s.byte(start)) {
+        start = start + 1u64
+    }
+    let end: u64 = n
+    while end > start && is_ascii_space(s.byte(end - 1u64)) {
+        end = end - 1u64
+    }
+    s[start..end].clone()
+}
+
+priv fn safe_filename(name: str) -> str {
+    let out: str = ""
+    let last_was_sep: bool = false
+    let n = name.len
+    let i: u64 = 0u64
+    while i < n {
+        let b = name.byte(i)
+        if b < 128u8 {
+            if is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' {
+                std.text.push_byte(mut out, b)
+                last_was_sep = false
+            } else if !last_was_sep {
+                std.text.push_byte(mut out, 95u8)
+                last_was_sep = true
+            }
+        } else if !last_was_sep {
+            std.text.push_byte(mut out, 95u8)
+            last_was_sep = true
+        }
+        i = i + 1u64
+    }
+    let m = out.len
+    let start: u64 = 0u64
+    while start < m {
+        let b = out.byte(start)
+        if b == '.' || b == '_' {
+            start = start + 1u64
+        } else {
+            break
+        }
+    }
+    let end: u64 = m
+    while end > start {
+        let b = out.byte(end - 1u64)
+        if b == '.' || b == '_' {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    if start >= end {
+        "snap"
+    } else {
+        out[start..end].clone()
+    }
+}
+
+priv fn next_auto_name(state: ba_commands.state.SessionState) -> Result<(u64, str), ba_protocol.CommandError> {
+    let seq: u64 = state.snapshot_seq
+    loop {
+        if seq == std.u64.MAX {
+            return .Err(ba_commands.jv.err_state_hint(
+                "This session has no automatic snapshot name left",
+                "Pass name to snapshot.save.",
+            ))
+        }
+        seq = seq + 1u64
+        let padded = ba_commands.jv.fmt_u64_pad(seq, 4u64)
+        let candidate = "snap-${padded}"
+        if !state.snapshots.contains(candidate) {
+            return .Ok((seq, candidate))
+        }
+    }
+}
+
+pub fn undigestible(file: ba_commands.dom.BlendDoc) -> Option<str> {
+    if file.pointer_size == 8u8 && file.little_endian {
+        return .None
+    }
+    let bits = file.pointer_size.to_u64() * 8u64
+    let endian = if file.little_endian { "little" } else { "big" }
+    let major = (file.version / 100u32).to_u64()
+    let minor = ba_commands.jv.fmt_u64_pad((file.version % 100u32).to_u64(), 2u64)
+    .Some("The open scene is a ${bits}-bit ${endian}-endian .blend (Blender ${major}.${minor}); snapshots, digests and checkpoints read 64-bit little-endian files only")
+}
+
+pub fn require_digestible(engine: ba_commands.dom.NativeEngine) -> Result<(), ba_protocol.CommandError> {
+    let doc = engine.document()
+    match undigestible(doc) {
+        .None => .Ok(()),
+        .Some(why) => .Err(ba_commands.jv.err_state_hint(
+            why,
+            "Open the file in a current Blender, save it there and open the file it wrote.",
+        )),
+    }
+}
+
+priv fn snapshot_not_found(state: ba_commands.state.SessionState, name: str) -> ba_protocol.CommandError {
+    let available: Vec<str> = Vec.new<str>()
+    let order_sl = state.snapshot_order.view_of()
+    let order_len = order_sl.len
+    let idx: u64 = order_len
+    let taken: u64 = 0u64
+    while idx > 0u64 && taken < 50u64 {
+        idx = idx - 1u64
+        taken = taken + 1u64
+        let cand = order_sl[idx]
+        if state.snapshots.contains(cand) {
+            available.push(cand.clone())
+        }
+    }
+    let av_sl = available.view_of()
+    let details = ba_commands.jv.obj()
+    ba_commands.jv.set(mut details, "name", move ba_commands.jv.str_v(name))
+    ba_commands.jv.set(mut details, "available", move ba_commands.jv.str_list_v(av_sl))
+    ba_commands.jv.err_not_found_hint(
+        "Snapshot '${name}' not found",
+        "Run session.info to see available snapshots, or snapshot.save to create one; snapshot.restore steps=-1 steps back one snapshot.",
+    ).with_details(details)
+}
+
+priv fn no_current_snapshot(state: ba_commands.state.SessionState, message: str) -> ba_protocol.CommandError {
+    let order_sl = state.snapshot_order.view_of()
+    let details = ba_commands.jv.obj()
+    ba_commands.jv.set(mut details, "current_snapshot", move ba_commands.jv.null_v())
+    ba_commands.jv.set(mut details, "snapshots", move ba_commands.jv.str_list_v(order_sl))
+    ba_commands.jv.err_state_hint(
+        message,
+        "Save a snapshot first with snapshot.save, or pass name.",
+    ).with_details(details)
+}
+
+priv fn is_sep_byte(b: u8) -> bool {
+    b == ':' || b == '/' || b == '|' || b == '#' || b == ' ' || b == '\t' || b == 0u8 || b == 31u8
+}
+
+priv fn find_sep_pos(key: str) -> Option<u64> {
+    let n = key.len
+    let i: u64 = 0u64
+    while i < n {
+        if is_sep_byte(key.byte(i)) {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn all_digits_range(s: str, lo: u64, hi: u64) -> bool {
+    if lo >= hi {
+        return false
+    }
+    let i: u64 = lo
+    while i < hi {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn strip_index_suffix(rest: str) -> str {
+    let rn = rest.len
+    if rn == 0u64 {
+        return ""
+    }
+    let end: u64 = rn
+    if rest.byte(rn - 1u64) == ']' {
+        let j: u64 = rn - 1u64
+        while j > 0u64 {
+            j = j - 1u64
+            let b = rest.byte(j)
+            if b == '[' {
+                if j + 1u64 < rn - 1u64 && all_digits_range(rest, j + 1u64, rn - 1u64) {
+                    end = j
+                }
+                break
+            }
+            if b < '0' || b > '9' {
+                break
+            }
+        }
+    }
+    let k: u64 = end
+    while k > 0u64 {
+        k = k - 1u64
+        let b = rest.byte(k)
+        if is_sep_byte(b) {
+            if k + 1u64 < end && all_digits_range(rest, k + 1u64, end) {
+                end = k
+            }
+            break
+        }
+        if b < '0' || b > '9' {
+            break
+        }
+    }
+    if end == 0u64 {
+        ""
+    } else {
+        rest[0..end].clone()
+    }
+}
+
+priv fn kind_from_code(code: str) -> str {
+    match code {
+        "OB" | "objects" => "objects",
+        "MA" | "materials" => "materials",
+        "SC" | "scenes" => "scenes",
+        "LA" | "lights" => "lights",
+        "CA" | "cameras" => "cameras",
+        "ME" | "meshes" => "meshes",
+        "AC" | "actions" => "actions",
+        "WO" | "worlds" => "worlds",
+        "GR" | "collections" => "collections",
+        "AR" | "armatures" => "armatures",
+        "NT" | "node_trees" => "node_trees",
+        _ => "other",
+    }
+}
+
+priv fn parse_key(key: str) -> (str, str) {
+    match ba_commands.jv.split_once(key.clone(), "|") {
+        .Some(pair1) => {
+            let code: str = pair1.0
+            let rest: str = pair1.1
+            let nm: str = match ba_commands.jv.split_once(rest.clone(), "|") {
+                .Some(pair2) => {
+                    let raw_name: str = strip_index_suffix(pair2.0.clone())
+                    let lib: str = pair2.1
+                    if lib.len() > 0u64 {
+                        "${raw_name} (${lib})"
+                    } else {
+                        raw_name
+                    }
+                }
+                .None => strip_index_suffix(rest.clone()),
+            }
+            (kind_from_code(code), nm)
+        }
+        .None => {
+            let n = key.len
+            match find_sep_pos(key) {
+                .Some(pos) => {
+                    if pos == 0u64 || pos >= n {
+                        let nm = strip_index_suffix(key)
+                        ("", nm)
+                    } else {
+                        let code = key[0..pos].clone()
+                        let rest_start = pos + 1u64
+                        let rest = if rest_start < n { key[rest_start..n] } else { "" }
+                        let name_owned = strip_index_suffix(rest)
+                        let kind = kind_from_code(code)
+                        (kind, name_owned)
+                    }
+                }
+                .None => {
+                    let nm = strip_index_suffix(key)
+                    ("", nm)
+                }
+            }
+        }
+    }
+}
+
+priv fn digest_all_keys(d: ba_commands.blend_digest.IdDigest) -> Vec<str> {
+    d.entries.keys_cloned()
+}
+
+priv fn snapshot_id_diff(a: ba_commands.blend_digest.IdDigest, b: ba_commands.blend_digest.IdDigest) -> (Vec<str>, Vec<str>, Vec<str>) {
+    let added: Vec<str> = Vec.new<str>()
+    let removed: Vec<str> = Vec.new<str>()
+    let changed: Vec<str> = Vec.new<str>()
+    let ae = a.entries.entries_cloned()
+    let be = b.entries.entries_cloned()
+    for i in 0..be.len() {
+        let key: str = be[i].0.clone()
+        let hv: u64 = be[i].1
+        match a.entries.get_cloned(key.clone()) {
+            .None => added.push(key),
+            .Some(oh) => {
+                if oh != hv {
+                    changed.push(key)
+                }
+            }
+        }
+    }
+    for i in 0..ae.len() {
+        let key: str = ae[i].0.clone()
+        if !b.entries.contains(key.clone()) {
+            removed.push(key)
+        }
+    }
+    (added, removed, changed)
+}
+
+priv fn object_count(ids: ba_commands.blend_digest.IdDigest) -> u64 {
+    let keys = digest_all_keys(ids)
+    let sl = keys.view_of()
+    let n = sl.len
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let parsed = parse_key(sl[i])
+        if parsed.0 == "objects" {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+priv fn kind_items(keys: Vec<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    let sl = keys.view_of()
+    let n = sl.len
+    let i: u64 = 0u64
+    while i < n {
+        let pair = parse_key(sl[i])
+        out.push(pair)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn names_for(items: [(str, str)], kind: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n = items.len
+    let i: u64 = 0u64
+    while i < n {
+        let pair = items[i]
+        if pair.0 == kind {
+            out.push(pair.1.clone())
+        }
+        i = i + 1u64
+    }
+    ba_commands.jv.sort_strs(mut out)
+    out
+}
+
+priv fn receipts_path_for(path: str) -> Result<str, ba_protocol.CommandError> {
+    match ba_commands.path.with_extension(path, "blrc") {
+        .Some(p) => .Ok(p),
+        .None => .Err(ba_commands.jv.err_internal("Could not form snapshot library receipts path")),
+    }
+}
+
+priv fn trimmed_name(params: std.json.Value) -> Result<Option<str>, ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, "name") {
+        .None => .Ok(.None),
+        .Some(v) => match v {
+            .Null => .Ok(.None),
+            .Str { value } => {
+                let t = trim_ws(value)
+                if t.len == 0u64 {
+                    .Ok(.None)
+                } else {
+                    .Ok(.Some(t))
+                }
+            }
+            _ => .Err(ba_commands.jv.err_val("'name' must be a string")),
+        },
+    }
+}
+
+priv fn find_previous(state: ba_commands.state.SessionState, current: str) -> Option<str> {
+    match state.snapshots.get_view(current) {
+        .Some(meta) => match meta.parent {
+            .Some(parent) => {
+                if state.snapshots.contains(parent) {
+                    return .Some(parent.clone())
+                }
+            }
+            .None => (),
+        },
+        .None => (),
+    }
+    let order_sl = state.snapshot_order.view_of()
+    let order_len = order_sl.len
+    let idx: u64 = order_len
+    let i: u64 = 0u64
+    while i < order_len {
+        if order_sl[i] == current {
+            idx = i
+            break
+        }
+        i = i + 1u64
+    }
+    let j: u64 = idx
+    while j > 0u64 {
+        j = j - 1u64
+        let cand = order_sl[j]
+        if cand != current && state.snapshots.contains(cand) {
+            return .Some(cand.clone())
+        }
+    }
+    .None
+}
+
+priv fn walk_back(state: ba_commands.state.SessionState, steps: i64) -> Result<str, ba_protocol.CommandError> {
+    let steps_pos = if steps < 1i64 { 1i64 } else { steps }
+    let had_current = match state.current_snapshot {
+        .Some(_) => true,
+        .None => false,
+    }
+    let cursor: str = match state.current_snapshot {
+        .Some(c) => c.clone(),
+        .None => {
+            let order_len = {
+                let sl = state.snapshot_order.view_of()
+                sl.len
+            }
+            if order_len == 0u64 {
+                return .Err(ba_commands.jv.err_not_found_hint(
+                    "No previous snapshot to undo to",
+                    "Create a checkpoint with snapshot.save before making changes.",
+                ))
+            }
+            let last_sl = state.snapshot_order.view_of()
+            let newest = last_sl[order_len - 1u64].clone()
+            if steps_pos == 1i64 {
+                return .Ok(newest)
+            }
+            newest
+        }
+    }
+    let remaining = if had_current { steps_pos } else { steps_pos - 1i64 }
+    let k: i64 = 0i64
+    while k < remaining {
+        k = k + 1i64
+        let prev_opt = find_previous(state, cursor)
+        match prev_opt {
+            .Some(prev) => cursor = prev,
+            .None => {
+                let details = ba_commands.jv.obj()
+                ba_commands.jv.set(mut details, "current_snapshot", move ba_commands.jv.opt_str_v(state.current_snapshot))
+                ba_commands.jv.set(mut details, "steps", move ba_commands.jv.i64_v(steps_pos))
+                return .Err(ba_commands.jv.err_not_found_hint(
+                    "No previous snapshot to undo to",
+                    "Create more checkpoints with snapshot.save.",
+                ).with_details(details))
+            }
+        }
+    }
+    .Ok(cursor)
+}
+
+priv fn save(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock } {
+    let requested_opt = trimmed_name(params)?
+    let name_was_string = match ba_commands.jv.str_at(params, "name") {
+        .Some(_) => true,
+        .None => false,
+    }
+    if name_was_string && (requested_opt is .None) {
+        return .Err(ba_commands.jv.err_val_hint(
+            "Snapshot name must not be empty",
+            "Omit 'name' for an auto-generated snap-NNNN, or pass a non-empty name.",
+        ))
+    }
+    let no_seq: Option<u64> = .None
+    let (next_seq, name) = match requested_opt {
+        .Some(n) => (no_seq, n),
+        .None => {
+            let (seq, nm) = next_auto_name(ctx.state)?
+            (Option.Some(seq), nm)
+        }
+    }
+    let note: str = match ba_commands.jv.get(params, "note") {
+        .Some(v) => match v {
+            .Str { value } => value,
+            _ => "",
+        },
+        .None => "",
+    }
+    let stem = safe_filename(name)
+    let file_name = "${stem}.blend"
+    let path = ba_commands.path.join(ctx.state.scratch_dir, file_name)
+    let conflict: Option<str> = .None
+    let keys = ctx.state.snapshots.keys_cloned()
+    let keys_sl = keys.view_of()
+    let keys_len = keys_sl.len
+    let ki: u64 = 0u64
+    while ki < keys_len {
+        let other_name = keys_sl[ki]
+        if other_name != name {
+            match ctx.state.snapshots.get_view(other_name) {
+                .Some(meta) => {
+                    if meta.path == path {
+                        conflict = .Some(other_name.clone())
+                        break
+                    }
+                }
+                .None => (),
+            }
+        }
+        ki = ki + 1u64
+    }
+    match conflict {
+        .Some(other) => {
+            let details = ba_commands.jv.obj()
+            ba_commands.jv.set(mut details, "name", move ba_commands.jv.str_v(name))
+            ba_commands.jv.set(mut details, "conflict", move ba_commands.jv.str_v(other))
+            ba_commands.jv.set(mut details, "path", move ba_commands.jv.str_v(path))
+            return .Err(ba_commands.jv.err_val_hint(
+                "Snapshot name '${name}' maps to the same file as existing snapshot '${other}'",
+                "Choose a more distinct name (ASCII letters, digits, '.', '_' and '-' are kept).",
+            ).with_details(details))
+        }
+        .None => (),
+    }
+    let existing_view = ctx.state.snapshots.get_view(name)
+    let (parent, existing_created_at): (Option<str>, Option<f64>) = match existing_view {
+        .Some(existing) => (existing.parent.clone(), Option.Some(existing.created_at)),
+        .None => (ctx.state.current_snapshot.clone(), Option.None),
+    }
+    let started_ns = std.sys.Clock.now()
+    require_digestible(ctx.engine)?
+    let id_digest = ba_commands.blend_digest.digest_engine_ids(ctx.engine)
+    let objects = object_count(id_digest)
+    let bytes: u64 = match ctx.engine.file_save_exact(path) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(ba_commands.core.support.shim(e).with_hint(
+            "Snapshots are written to ${ctx.state.scratch_dir}. Check free space and permissions there (the runtime folder's scratch dir; set BAKU_RUNTIME_DIR to move it).",
+        )),
+    }
+    let receipts_path = receipts_path_for(path)?
+    let receipts_bytes = ba_commands.render_inputs.library_receipts_encode(ctx.state.inputs)
+    let rb_sl = receipts_bytes.view_of()
+    if rb_sl.len == 0u64 {
+        ba_commands.path.remove_quiet(receipts_path)
+    } else {
+        match ba_commands.path.write_bytes(receipts_path, rb_sl) {
+            .Ok(()) => (),
+            .Err(_e) => return .Err(ba_commands.jv.err(
+                ba_protocol.ErrorCode.BlenderError,
+                "Could not write snapshot library receipts for '${name}'",
+            )),
+        }
+    }
+    let now_ns = std.sys.Clock.now()
+    let save_ms = ba_commands.jv.ns_to_ms(ba_commands.jv.elapsed_ns(started_ns, now_ns))
+    let created_at: f64 = match existing_created_at {
+        .Some(t) => t,
+        .None => now_epoch(),
+    }
+    let key_name = name.clone()
+    let meta_val: ba_commands.state.SnapshotMeta = ba_commands.state.SnapshotMeta {
+        access: ba_commands.state.SceneAccess {
+            lease: .None,
+            read_only: ctx.state.access.read_only,
+            stale: ctx.state.access.stale.clone(),
+        },
+        loaded_source: ctx.state.loaded_source.clone(),
+        name: name.clone(),
+        path: path.clone(),
+        parent: parent.clone(),
+        note: note.clone(),
+        created_at: created_at,
+        bytes: bytes,
+        objects: objects,
+        id_digest: id_digest,
+        file_seq: ctx.state.files.next_seq(),
+    }
+    ctx.state.snapshots.insert(move key_name, move meta_val)
+    ctx.state.forget_files()
+    let already_in_order = {
+        let order_sl = ctx.state.snapshot_order.view_of()
+        ba_commands.jv.contains_str(order_sl, name)
+    }
+    if !already_in_order {
+        ctx.state.snapshot_order.push(name.clone())
+    }
+    ctx.state.current_snapshot = .Some(name.clone())
+    match next_seq {
+        .Some(seq) => ctx.state.snapshot_seq = seq,
+        .None => (),
+    }
+    let note_out: std.json.Value = if note.len == 0u64 {
+        ba_commands.jv.null_v()
+    } else {
+        ba_commands.jv.str_v(note)
+    }
+    let created_str = iso_utc(created_at)
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "name", move ba_commands.jv.str_v(name))
+    ba_commands.jv.set(mut out, "path", move ba_commands.jv.str_v(path))
+    ba_commands.jv.set(mut out, "parent", move ba_commands.jv.opt_str_v(parent))
+    ba_commands.jv.set(mut out, "note", move note_out)
+    ba_commands.jv.set(mut out, "created_at", move ba_commands.jv.str_v(created_str))
+    ba_commands.jv.set(mut out, "bytes", move ba_commands.jv.u64_v(bytes))
+    ba_commands.jv.set(mut out, "object_count", move ba_commands.jv.u64_v(objects))
+    ba_commands.jv.set(mut out, "elapsed_ms", move ba_commands.jv.f64_v(save_ms))
+    .Ok(out)
+}
+
+priv fn restore_to(mut ctx: ba_commands.state.CommandContext, name: str) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ba_commands.svc.media.EditSvc } {
+    let meta_opt = ctx.state.snapshots.get_view(name)
+    let (path, file_seq, access, loaded_opt) = match meta_opt {
+        .Some(meta) => (
+            meta.path.clone(),
+            meta.file_seq,
+            meta.access.clone(),
+            meta.loaded_source.clone(),
+        ),
+        .None => return .Err(snapshot_not_found(ctx.state, name)),
+    }
+    if !ba_commands.path.is_file(path) {
+        let details = ba_commands.jv.obj()
+        ba_commands.jv.set(mut details, "name", move ba_commands.jv.str_v(name))
+        ba_commands.jv.set(mut details, "path", move ba_commands.jv.str_v(path))
+        return .Err(ba_commands.jv.err_not_found_hint(
+            "Snapshot file for '${name}' is missing on disk",
+            "Delete the stale entry and save a fresh snapshot.",
+        ).with_details(details))
+    }
+    let prev_fp: str = ctx.engine.file_path()
+    let receipts_path = receipts_path_for(path)?
+    let restored_inputs = ba_commands.render_inputs.Inputs.new()
+    let read_opt: Option<Vec<u8>> = match ba_commands.path.read_bytes(receipts_path) {
+        .Ok(bytes) => .Some(bytes),
+        .Err(e) => {
+            if ba_commands.render_export.policy.is_io_not_found(e) {
+                .None
+            } else {
+                return .Err(ba_commands.jv.err_blender_hint(
+                    "Could not read snapshot library receipts for '${name}'",
+                    "The snapshot library receipts may be corrupt; save a fresh checkpoint.",
+                ))
+            }
+        }
+    }
+    match read_opt {
+        .Some(bytes_v) => {
+            let bytes_sl = bytes_v.view_of()
+            match ba_commands.render_inputs.library_receipts_decode(bytes_sl) {
+                .Ok(receipts) => {
+                    let rs = receipts.view_of()
+                    ba_commands.render_inputs.restore_library_receipts(mut restored_inputs, rs)
+                }
+                .Err(message) => {
+                    return .Err(ba_commands.jv.err_blender_hint(
+                        "Could not read snapshot library receipts for '${name}': ${message}",
+                        "The snapshot library receipts may be corrupt; save a fresh checkpoint.",
+                    ))
+                }
+            }
+        }
+        .None => (),
+    }
+    let started_ns = std.sys.Clock.now()
+    let objects_i32 = match ctx.engine.file_open_exact(path) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(ba_commands.core.support.shim(e).with_hint(
+            "The snapshot .blend may be corrupt; save a fresh checkpoint.",
+        )),
+    }
+    let objects: u64 = objects_i32.to_u64()
+    ctx.engine.stop_renderer()
+    let prev_path_opt: Option<str> = if prev_fp.len > 0u64 {
+        .Some(prev_fp.clone())
+    } else {
+        .None
+    }
+    match ctx.engine.file_set_filepath(prev_path_opt) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(ba_commands.core.support.shim(e).with_hint(
+            "The scene was restored from the snapshot, but the session's own .blend path could not be put back; save the session before rendering or opening another file.",
+        )),
+    }
+    let updated_loaded: Option<ba_commands.state.LoadedSource> = match loaded_opt {
+        .Some(src) => .Some(ba_commands.state.LoadedSource {
+            file: prev_fp.clone(),
+            source: src.source,
+            hash: src.hash,
+        }),
+        .None => .None,
+    }
+    ctx.state.loaded_source = updated_loaded
+    ctx.state.restore_access(access)
+    ctx.state.metal_tile_cap = .None
+    ctx.state.replica_sync = .None
+    ctx.state.clear_remote_scene()
+    ctx.state.inputs = restored_inputs
+    ctx.state.current_snapshot = .Some(name.clone())
+    ctx.state.dirty = false
+    ctx.state.set_dirty_override(.Some(false))
+    let files_restored = match ctx.state.restore_files_to_with(file_seq, false, false) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let changed = files_restored.changed_paths()
+    let changed_any = {
+        let cs = changed.view_of()
+        cs.len > 0u64
+    }
+    let evaluated: Result<(), ba_commands.dom.ShimError> = if changed_any {
+        ctx.engine.depsgraph_update()
+    } else {
+        .Ok(())
+    }
+    let restore_ms = ba_commands.jv.ns_to_ms(ba_commands.jv.elapsed_ns(started_ns, std.sys.Clock.now()))
+    match evaluated {
+        .Ok(()) => (),
+        .Err(error_shim) => {
+            ctx.state.set_dirty_override(.Some(false))
+            let details = ba_commands.jv.obj()
+            ba_commands.jv.set(mut details, "committed", move ba_commands.jv.bool_v(true))
+            ba_commands.jv.set(mut details, "name", move ba_commands.jv.str_v(name))
+            ba_commands.jv.set(mut details, "files", move files_restored.to_json())
+            return .Err(ba_commands.core.support.shim(error_shim).with_hint(
+                "The snapshot and its files are restored, but the scene could not be evaluated against the restored files; restore the snapshot again.",
+            ).with_details(details))
+        }
+    }
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "name", move ba_commands.jv.str_v(name))
+    ba_commands.jv.set(mut out, "object_count", move ba_commands.jv.u64_v(objects))
+    ba_commands.jv.set(mut out, "elapsed_ms", move ba_commands.jv.f64_v(restore_ms))
+    if ctx.state.access.read_only {
+        ba_commands.jv.set(mut out, "read_only", move ba_commands.jv.bool_v(true))
+    }
+    if !files_restored.is_empty() {
+        ba_commands.jv.set(mut out, "files", move files_restored.to_json())
+    }
+    .Ok(out)
+}
+
+priv fn steps_error() -> ba_protocol.CommandError {
+    ba_commands.jv.err_val_hint(
+        "'steps' must be an integer between -100 and -1",
+        "steps=-1 steps back one snapshot; name restores a snapshot by name.",
+    )
+}
+
+priv fn restore(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ba_commands.svc.media.EditSvc } {
+    let name_opt = trimmed_name(params)?
+    let steps_opt: Option<i64> = if !ba_commands.jv.has_non_null(params, "steps") {
+        .None
+    } else {
+        match ba_commands.jv.i64_at(params, "steps") {
+            .Some(n) => {
+                if n >= -100i64 && n <= -1i64 {
+                    .Some(n)
+                } else {
+                    return .Err(steps_error())
+                }
+            }
+            .None => return .Err(steps_error()),
+        }
+    }
+    let has_name = match name_opt {
+        .Some(_) => true,
+        .None => false,
+    }
+    let has_steps = match steps_opt {
+        .Some(_) => true,
+        .None => false,
+    }
+    if has_name && has_steps {
+        return .Err(ba_commands.jv.err_val_hint(
+            "Pass either 'name' or 'steps', not both",
+            "name restores that snapshot; steps=-1 steps back one snapshot.",
+        ))
+    }
+    let target: str = match name_opt {
+        .Some(nm) => {
+            if !ctx.state.snapshots.contains(nm) {
+                return .Err(snapshot_not_found(ctx.state, nm))
+            }
+            nm
+        }
+        .None => match steps_opt {
+            .Some(st) => walk_back(ctx.state, 0i64 - st)?,
+            .None => match ctx.state.current_snapshot.clone() {
+                .Some(cur) => cur,
+                .None => return .Err(no_current_snapshot(
+                    ctx.state,
+                    "No 'name' or 'steps' given and there is no current snapshot to restore",
+                )),
+            },
+        },
+    }
+    restore_to(mut ctx, target)
+}
+
+pub fn snapshot_rows(state: ba_commands.state.SessionState) -> Vec<std.json.Value> {
+    let rows: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let seen: Vec<str> = Vec.new<str>()
+    let order_sl = state.snapshot_order.view_of()
+    let order_len = order_sl.len
+    let oi: u64 = 0u64
+    while oi < order_len {
+        let name = order_sl[oi]
+        let has_seen = {
+            let seen_sl = seen.view_of()
+            ba_commands.jv.contains_str(seen_sl, name)
+        }
+        if !has_seen {
+            seen.push(name.clone())
+            match state.snapshots.get_view(name) {
+                .Some(meta) => rows.push(snapshot_row(state, meta)),
+                .None => (),
+            }
+        }
+        oi = oi + 1u64
+    }
+    let keys = state.snapshots.keys_cloned()
+    let keys_sl = keys.view_of()
+    let keys_len = keys_sl.len
+    let ki: u64 = 0u64
+    while ki < keys_len {
+        let key = keys_sl[ki]
+        let has_seen = {
+            let seen_sl = seen.view_of()
+            ba_commands.jv.contains_str(seen_sl, key)
+        }
+        if !has_seen {
+            seen.push(key.clone())
+            match state.snapshots.get_view(key) {
+                .Some(meta) => rows.push(snapshot_row(state, meta)),
+                .None => (),
+            }
+        }
+        ki = ki + 1u64
+    }
+    rows
+}
+
+priv fn snapshot_row(state: ba_commands.state.SessionState, meta: view ba_commands.state.SnapshotMeta) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "name", move ba_commands.jv.str_v(meta.name))
+    let note_out: std.json.Value = if meta.note.len == 0u64 {
+        ba_commands.jv.null_v()
+    } else {
+        ba_commands.jv.str_v(meta.note)
+    }
+    ba_commands.jv.set(mut out, "note", move note_out)
+    let created_str = iso_utc(meta.created_at)
+    ba_commands.jv.set(mut out, "created_at", move ba_commands.jv.str_v(created_str))
+    ba_commands.jv.set(mut out, "bytes", move ba_commands.jv.u64_v(meta.bytes))
+    ba_commands.jv.set(mut out, "object_count", move ba_commands.jv.u64_v(meta.objects))
+    let is_current = match state.current_snapshot {
+        .Some(c) => c == meta.name,
+        .None => false,
+    }
+    ba_commands.jv.set(mut out, "current", move ba_commands.jv.bool_v(is_current))
+    out
+}
+
+pub fn diff(ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let name_opt = trimmed_name(params)?
+    let name: str = match name_opt {
+        .Some(n) => n,
+        .None => match ctx.state.current_snapshot.clone() {
+            .Some(cur) => cur,
+            .None => return .Err(no_current_snapshot(
+                ctx.state,
+                "No snapshot specified and there is no current snapshot to diff against",
+            )),
+        },
+    }
+    let meta = match ctx.state.snapshots.get_view(name) {
+        .Some(m) => m,
+        .None => return .Err(snapshot_not_found(ctx.state, name)),
+    }
+    require_digestible(ctx.engine)?
+    let after = ba_commands.blend_digest.digest_engine_ids(ctx.engine)
+    let (added_keys, removed_keys, changed_keys) = snapshot_id_diff(meta.id_digest, after)
+    let empty_digest = ba_commands.blend_digest.IdDigest.new()
+    let (all_meta_keys, _r2, _c2) = snapshot_id_diff(empty_digest, meta.id_digest)
+    let added_items = kind_items(added_keys)
+    let removed_items = kind_items(removed_keys)
+    let changed_items = kind_items(changed_keys)
+    let added_sl = added_items.view_of()
+    let removed_sl = removed_items.view_of()
+    let changed_sl = changed_items.view_of()
+    let added_len = added_sl.len
+    let removed_len = removed_sl.len
+    let changed_len = changed_sl.len
+    let total_meta = {
+        let all_sl = all_meta_keys.view_of()
+        all_sl.len
+    }
+    let unchanged: u64 = total_meta - removed_len - changed_len
+    let obj_a = names_for(added_sl, "objects")
+    let obj_r = names_for(removed_sl, "objects")
+    let obj_c = names_for(changed_sl, "objects")
+    let obj_a_sl = obj_a.view_of()
+    let obj_r_sl = obj_r.view_of()
+    let obj_c_sl = obj_c.view_of()
+    let objects_obj = ba_commands.jv.obj()
+    ba_commands.jv.set(mut objects_obj, "added", move ba_commands.jv.str_list_v(obj_a_sl))
+    ba_commands.jv.set(mut objects_obj, "removed", move ba_commands.jv.str_list_v(obj_r_sl))
+    ba_commands.jv.set(mut objects_obj, "changed", move ba_commands.jv.str_list_v(obj_c_sl))
+    let mat_a = names_for(added_sl, "materials")
+    let mat_r = names_for(removed_sl, "materials")
+    let mat_c = names_for(changed_sl, "materials")
+    let mat_a_sl = mat_a.view_of()
+    let mat_r_sl = mat_r.view_of()
+    let mat_c_sl = mat_c.view_of()
+    let materials_obj = ba_commands.jv.obj()
+    ba_commands.jv.set(mut materials_obj, "added", move ba_commands.jv.str_list_v(mat_a_sl))
+    ba_commands.jv.set(mut materials_obj, "removed", move ba_commands.jv.str_list_v(mat_r_sl))
+    ba_commands.jv.set(mut materials_obj, "changed", move ba_commands.jv.str_list_v(mat_c_sl))
+    let datablocks = ba_commands.jv.obj()
+    for i in 0..10u64 {
+        let kind = OTHER_KINDS[i]
+        let a_names = names_for(added_sl, kind)
+        let r_names = names_for(removed_sl, kind)
+        let c_names = names_for(changed_sl, kind)
+        let a_nsl = a_names.view_of()
+        let r_nsl = r_names.view_of()
+        let c_nsl = c_names.view_of()
+        let a_count = a_nsl.len
+        let r_count = r_nsl.len
+        let c_count = c_nsl.len
+        let block = ba_commands.jv.obj()
+        ba_commands.jv.set(mut block, "added", move ba_commands.jv.u64_v(a_count))
+        ba_commands.jv.set(mut block, "removed", move ba_commands.jv.u64_v(r_count))
+        ba_commands.jv.set(mut block, "changed", move ba_commands.jv.u64_v(c_count))
+        if a_count > 0u64 || r_count > 0u64 || c_count > 0u64 {
+            ba_commands.jv.set(mut block, "added_names", move ba_commands.jv.str_list_v(a_nsl))
+            ba_commands.jv.set(mut block, "removed_names", move ba_commands.jv.str_list_v(r_nsl))
+            ba_commands.jv.set(mut block, "changed_names", move ba_commands.jv.str_list_v(c_nsl))
+        }
+        ba_commands.jv.set(mut datablocks, kind, move block)
+    }
+    let summary = ba_commands.jv.obj()
+    ba_commands.jv.set(mut summary, "added", move ba_commands.jv.u64_v(added_len))
+    ba_commands.jv.set(mut summary, "removed", move ba_commands.jv.u64_v(removed_len))
+    ba_commands.jv.set(mut summary, "changed", move ba_commands.jv.u64_v(changed_len))
+    ba_commands.jv.set(mut summary, "unchanged", move ba_commands.jv.u64_v(unchanged))
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "snapshot", move ba_commands.jv.str_v(name))
+    ba_commands.jv.set(mut out, "objects", move objects_obj)
+    ba_commands.jv.set(mut out, "materials", move materials_obj)
+    ba_commands.jv.set(mut out, "datablocks", move datablocks)
+    ba_commands.jv.set(mut out, "unchanged", move ba_commands.jv.u64_v(unchanged))
+    ba_commands.jv.set(mut out, "summary", move summary)
+    .Ok(out)
+}
+
+pub fn handle_save(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock } {
+    save(mut ctx, params)
+}
+
+pub fn handle_restore(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ba_commands.svc.media.EditSvc } {
+    restore(mut ctx, params)
+}
+
+pub fn handle_diff(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> {
+    diff(ctx, params)
+}
+
+priv fn vec_push_slice(mut v: Vec<u8>, data: [u8]) {
+    let n = data.len
+    let i: u64 = 0u64
+    while i < n {
+        v.push(data[i])
+        i = i + 1u64
+    }
+}
+
+priv fn vec_len_u8(v: Vec<u8>) -> u64 {
+    let sl = v.view_of()
+    sl.len
+}
+
+priv fn push_u16_endian(mut v: Vec<u8>, value: u16, big: bool) {
+    if big {
+        v.push((value >> 8u16).to_u8())
+        v.push((value & 255u16).to_u8())
+    } else {
+        v.push((value & 255u16).to_u8())
+        v.push((value >> 8u16).to_u8())
+    }
+}
+
+priv fn push_u32_endian(mut v: Vec<u8>, value: u32, big: bool) {
+    if big {
+        v.push((value >> 24u32).to_u8())
+        v.push(((value >> 16u32) & 255u32).to_u8())
+        v.push(((value >> 8u32) & 255u32).to_u8())
+        v.push((value & 255u32).to_u8())
+    } else {
+        v.push((value & 255u32).to_u8())
+        v.push(((value >> 8u32) & 255u32).to_u8())
+        v.push(((value >> 16u32) & 255u32).to_u8())
+        v.push((value >> 24u32).to_u8())
+    }
+}
+
+priv fn pad_vec_to_4(mut v: Vec<u8>) {
+    while vec_len_u8(v) % 4u64 != 0u64 {
+        v.push(0u8)
+    }
+}
+
+priv fn old_block(code: [u8; 4], payload: [u8], pointer_size: u64, big: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < 4u64 {
+        out.push(code[i])
+        i = i + 1u64
+    }
+    let plen = payload.len.to_u32()
+    push_u32_endian(mut out, plen, big)
+    let p: u64 = 0u64
+    while p < pointer_size {
+        out.push(0u8)
+        p = p + 1u64
+    }
+    push_u32_endian(mut out, 0u32, big)
+    push_u32_endian(mut out, 1u32, big)
+    vec_push_slice(mut out, payload)
+    out
+}
+
+pub fn old_format_blend(pointer_size: u64, big_endian: bool) -> Vec<u8> {
+    let dna: Vec<u8> = Vec.new<u8>()
+    vec_push_slice(mut dna, b"SDNANAME")
+    push_u32_endian(mut dna, 1u32, big_endian)
+    vec_push_slice(mut dna, b"value\0")
+    pad_vec_to_4(mut dna)
+    vec_push_slice(mut dna, b"TYPE")
+    push_u32_endian(mut dna, 2u32, big_endian)
+    vec_push_slice(mut dna, b"int\0Thing\0")
+    pad_vec_to_4(mut dna)
+    vec_push_slice(mut dna, b"TLEN")
+    push_u16_endian(mut dna, 4u16, big_endian)
+    push_u16_endian(mut dna, 4u16, big_endian)
+    pad_vec_to_4(mut dna)
+    vec_push_slice(mut dna, b"STRC")
+    push_u32_endian(mut dna, 1u32, big_endian)
+    let vals: [u16; 4] = [1u16, 1u16, 0u16, 0u16]
+    let vi: u64 = 0u64
+    while vi < 4u64 {
+        push_u16_endian(mut dna, vals[vi], big_endian)
+        vi = vi + 1u64
+    }
+    let file: Vec<u8> = Vec.new<u8>()
+    vec_push_slice(mut file, b"BLENDER")
+    let pchar: u8 = if pointer_size == 4u64 { '_' } else { '-' }
+    file.push(pchar)
+    let echar: u8 = if big_endian { 'V' } else { 'v' }
+    file.push(echar)
+    vec_push_slice(mut file, b"300")
+    let dna_sl = dna.view_of()
+    let dna_block = old_block(b"DNA1", dna_sl, pointer_size, big_endian)
+    let dna_block_sl = dna_block.view_of()
+    vec_push_slice(mut file, dna_block_sl)
+    let end_block = old_block(b"ENDB", b"", pointer_size, big_endian)
+    let end_block_sl = end_block.view_of()
+    vec_push_slice(mut file, end_block_sl)
+    file
+}

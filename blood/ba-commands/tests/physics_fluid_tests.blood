@@ -1,0 +1,1851 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.tests.physics_fluid
+
+priv fn mk_tmp(tag: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let base = std.sys.Env.var("TMPDIR") ?? ba_protocol.temp_dir()
+    let pid = std.sys.Process.pid()
+    let ns = std.sys.Clock.now()
+    let dir = ba_commands.path.join(base, "bacmd-${tag}-${pid}-${ns}")
+    let _: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+priv fn open_ctx(dir: str) -> Result<ba_commands.state.CommandContext, ba_protocol.CommandError> needs { std.sys.Clock } {
+    let ctx = match ba_commands.make_context("test", dir, true) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    let doc_path = ba_commands.path.join(dir, "scene.blend")
+    match ctx.engine.file_set_filepath(.Some(doc_path)) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(ba_commands.dom.ShimError.to_command_error(e, "set document path")),
+    }
+    .Ok(ctx)
+}
+
+priv fn dir_file_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    match ba_commands.path.list_dir(dir) {
+        .Ok(entries) => {
+            for e in entries {
+                out.push(e.name.clone())
+            }
+        }
+        .Err(_) => ()
+    }
+    out
+}
+
+priv fn dir_digest(dir: str) -> str needs { std.sys.Fs } {
+    let names = dir_file_names(dir)
+    ba_commands.jv.sort_strs(mut names)
+    let acc = "seed"
+    for n in names {
+        let f = ba_commands.path.join(dir, n)
+        match ba_commands.path.read_bytes(f) {
+            .Ok(b) => {
+                let h = ba_commands.jv.blake3_hex(b.view_of())
+                acc = "${acc}|${n}:${h}"
+            }
+            .Err(_) => ()
+        }
+    }
+    acc
+}
+
+priv fn has_ext(name: str, ext: str) -> bool {
+    let e1 = ba_commands.path.extension_lower(name)
+    if ba_commands.jv.eq_ci(e1, ext) { return true }
+    ba_commands.jv.eq_ci(e1, ".${ext}")
+}
+
+priv fn collect_ext_files(dir: str, ext: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    for n in dir_file_names(dir) {
+        let f = ba_commands.path.join(dir, n)
+        if ba_commands.path.is_dir(f) {
+            if depth > 0u64 {
+                collect_ext_files(f, ext, depth - 1u64, mut out)
+            }
+        } else if ba_commands.path.is_file(f) {
+            if has_ext(n, ext) {
+                out.push(move f)
+            }
+        }
+    }
+}
+
+priv fn ext_files(dir: str, ext: str, depth: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    collect_ext_files(dir, ext, depth, mut out)
+    ba_commands.jv.sort_strs(mut out)
+    out
+}
+
+priv fn collect_magic_files(dir: str, magic: [u8], depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    for n in dir_file_names(dir) {
+        let f = ba_commands.path.join(dir, n)
+        if ba_commands.path.is_dir(f) {
+            if depth > 0u64 {
+                collect_magic_files(f, magic, depth - 1u64, mut out)
+            }
+        } else if ba_commands.path.is_file(f) {
+            match ba_commands.path.read_bytes(f) {
+                .Ok(b) => {
+                    if ba_commands.jv.bytes_starts_with(b.view_of(), magic) {
+                        out.push(move f)
+                    }
+                }
+                .Err(_) => ()
+            }
+        }
+    }
+}
+
+priv fn magic_files(dir: str, magic: [u8], depth: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    collect_magic_files(dir, magic, depth, mut out)
+    ba_commands.jv.sort_strs(mut out)
+    out
+}
+
+priv fn read_file(p: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    match ba_commands.path.read_bytes(p) {
+        .Ok(b) => .Some(b),
+        .Err(_) => .None
+    }
+}
+
+priv fn first_str_at(v: std.json.Value, keys: [str]) -> Option<str> {
+    for k in keys {
+        match ba_commands.jv.str_at(v, k) {
+            .Some(s) => return .Some(s),
+            .None => ()
+        }
+    }
+    .None
+}
+
+priv fn push_label(v: std.json.Value, mut out: Vec<str>) {
+    match v {
+        .Str { value } => out.push(ba_commands.jv.lower(value)),
+        _ => {
+            let ks = ba_commands.jv.keys(v)
+            if ks.len() > 0u64 {
+                match first_str_at(v, ["name", "id", "key", "preset", "label", "type"]) {
+                    .Some(s) => out.push(ba_commands.jv.lower(s)),
+                    .None => ()
+                }
+            }
+        }
+    }
+}
+
+priv fn preset_labels(v: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    let top = ba_commands.jv.items(v)
+    if top.len() > 0u64 {
+        for it in top {
+            push_label(it, mut out)
+        }
+        return out
+    }
+    let found = false
+    for k in ["presets", "items", "shaders", "liquids", "gases", "fluids"] {
+        match ba_commands.jv.get(v, k) {
+            .Some(sub) => {
+                let xs = ba_commands.jv.items(sub)
+                if xs.len() > 0u64 {
+                    for it in xs {
+                        push_label(it, mut out)
+                    }
+                    found = true
+                }
+            }
+            .None => ()
+        }
+    }
+    if !found {
+        for k in ba_commands.jv.keys(v) {
+            out.push(ba_commands.jv.lower(k))
+        }
+    }
+    out
+}
+
+priv fn collect_strings(v: std.json.Value, mut out: Vec<str>) {
+    match v {
+        .Str { value } => out.push(value.clone()),
+        _ => {
+            let xs = ba_commands.jv.items(v)
+            if xs.len() > 0u64 {
+                for it in xs {
+                    collect_strings(it, mut out)
+                }
+                return
+            }
+            for k in ba_commands.jv.keys(v) {
+                let sub = ba_commands.jv.get_or_null(v, k)
+                collect_strings(sub, mut out)
+            }
+        }
+    }
+}
+
+priv fn result_strings(v: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    collect_strings(v, mut out)
+    out
+}
+
+priv fn has_png_suffix(s: str) -> bool {
+    match ba_commands.jv.strip_suffix(s, ".png") {
+        .Some(_) => true,
+        .None => ba_commands.jv.strip_suffix(s, ".PNG") is .Some(_)
+    }
+}
+
+priv fn find_num(v: std.json.Value, keys: [str]) -> Option<f64> {
+    for k in keys {
+        match ba_commands.jv.f64_at(v, k) {
+            .Some(x) => return .Some(x),
+            .None => ()
+        }
+    }
+    let xs = ba_commands.jv.items(v)
+    if xs.len() > 0u64 {
+        for it in xs {
+            match find_num(it, keys) {
+                .Some(x) => return .Some(x),
+                .None => ()
+            }
+        }
+        return .None
+    }
+    for k in ba_commands.jv.keys(v) {
+        let sub = ba_commands.jv.get_or_null(v, k)
+        match find_num(sub, keys) {
+            .Some(x) => return .Some(x),
+            .None => ()
+        }
+    }
+    .None
+}
+
+priv fn num_top(v: std.json.Value, keys: [str]) -> Option<f64> {
+    for k in keys {
+        match ba_commands.jv.f64_at(v, k) {
+            .Some(x) => return .Some(x),
+            .None => ()
+        }
+    }
+    .None
+}
+
+priv fn cube_geom(size: f32, center: [f32; 3]) -> ba_commands.dom.MeshGeometry {
+    let h = size * 0.5f32
+    let cx = center[0]
+    let cy = center[1]
+    let cz = center[2]
+    let pos = Vec.new<[f32; 3]>()
+    pos.push([cx - h, cy - h, cz - h])
+    pos.push([cx + h, cy - h, cz - h])
+    pos.push([cx + h, cy + h, cz - h])
+    pos.push([cx - h, cy + h, cz - h])
+    pos.push([cx - h, cy - h, cz + h])
+    pos.push([cx + h, cy - h, cz + h])
+    pos.push([cx + h, cy + h, cz + h])
+    pos.push([cx - h, cy + h, cz + h])
+    let tris = Vec.new<[u32; 3]>()
+    tris.push([0u32, 2u32, 1u32])
+    tris.push([0u32, 3u32, 2u32])
+    tris.push([4u32, 5u32, 6u32])
+    tris.push([4u32, 6u32, 7u32])
+    tris.push([0u32, 1u32, 5u32])
+    tris.push([0u32, 5u32, 4u32])
+    tris.push([1u32, 2u32, 6u32])
+    tris.push([1u32, 6u32, 5u32])
+    tris.push([2u32, 3u32, 7u32])
+    tris.push([2u32, 7u32, 6u32])
+    tris.push([3u32, 0u32, 4u32])
+    tris.push([3u32, 4u32, 7u32])
+    ba_commands.dom.MeshGeometry.from_triangles(pos, tris)
+}
+
+priv fn grid_uvs(tri_count: u64) -> Vec<[f32; 2]> {
+    let uvs = Vec.new<[f32; 2]>()
+    for t in 0..tri_count {
+        let col = t % 4u64
+        let row = t / 4u64
+        let u0 = col.to_f32() * 0.25f32
+        let v0 = row.to_f32() * 0.3f32
+        uvs.push([u0, v0])
+        uvs.push([u0 + 0.24f32, v0])
+        uvs.push([u0, v0 + 0.28f32])
+    }
+    uvs
+}
+
+priv fn attach_uv_grid(mut ctx: ba_commands.state.CommandContext, mh: ba_commands.dom.Handle, tri_count: u64, name: str) {
+    match ctx.engine.mesh_data(mh) {
+        .Ok(md) => {
+            let layer = ba_commands.dom.UvLayer.new(name)
+            layer.active = true
+            layer.active_render = true
+            let uvs = grid_uvs(tri_count)
+            for uv in uvs {
+                layer.uvs.push(uv)
+            }
+            md.uv_layers.push(move layer)
+            match ctx.engine.set_mesh_data(mh, md) {
+                .Ok(_) => (),
+                .Err(_) => ()
+            }
+        }
+        .Err(_) => ()
+    }
+}
+
+priv fn attach_material_name(mut ctx: ba_commands.state.CommandContext, mh: ba_commands.dom.Handle, mat_name: str) {
+    match ctx.engine.mesh_data(mh) {
+        .Ok(md) => {
+            md.materials.push(mat_name.clone())
+            match ctx.engine.set_mesh_data(mh, md) {
+                .Ok(_) => (),
+                .Err(_) => ()
+            }
+        }
+        .Err(_) => ()
+    }
+}
+
+priv fn wire_dispatch(reg: ba_commands.HandlerRegistry, cmd: str, params: std.json.Value, mut ctx: ba_commands.state.CommandContext) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    reg.dispatch_ctx(cmd, params, mut ctx)
+}
+
+priv fn find_bainst_blob(e: ba_commands.dom.NativeEngine, h: ba_commands.dom.Handle) -> Option<Vec<u8>> {
+    let keys = match e.idprop_keys(h) {
+        .Ok(ks) => ks,
+        .Err(_) => Vec.new<str>()
+    }
+    for k in keys {
+        match e.idprop_get_bytes(h, k) {
+            .Ok(b) => {
+                if b.len() >= 12u64 && ba_commands.jv.bytes_starts_with(b.view_of(), b"BAINST01") {
+                    return .Some(b)
+                }
+            }
+            .Err(_) => ()
+        }
+    }
+    .None
+}
+
+priv fn is_json_str_list(v: std.json.Value) -> bool {
+    let xs = ba_commands.jv.items(v)
+    if xs.len() == 0u64 { return false }
+    for it in xs {
+        match it {
+            .Str { .. } => (),
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn tamper_record_obj(v: std.json.Value, escape: str) -> (std.json.Value, bool) {
+    let o = v.clone()
+    let changed = false
+    for k in ba_commands.jv.keys(o) {
+        let sub = ba_commands.jv.get_or_null(o, k)
+        if is_json_str_list(sub) {
+            let items = ba_commands.jv.items(sub)
+            let vals = Vec.new<std.json.Value>()
+            for it in items {
+                vals.push(it.clone())
+            }
+            vals.push(ba_commands.jv.str_v(escape))
+            let lv = ba_commands.jv.list_v(move vals)
+            ba_commands.jv.set(mut o, k, move lv)
+            changed = true
+        }
+    }
+    (o, changed)
+}
+
+priv fn tamper_record_list(v: std.json.Value, escape: str) -> (std.json.Value, bool) {
+    let xs = ba_commands.jv.items(v)
+    if xs.len() == 0u64 {
+        return (v.clone(), false)
+    }
+    let changed = false
+    let out = Vec.new<std.json.Value>()
+    for it in xs {
+        let (ni, ch) = tamper_record_obj(it, escape)
+        if ch { changed = true }
+        out.push(move ni)
+    }
+    (ba_commands.jv.list_v(move out), changed)
+}
+
+priv fn tamper_records(v: std.json.Value, escape: str) -> (std.json.Value, bool) {
+    if is_json_str_list(v) {
+        return (v.clone(), false)
+    }
+    let xs = ba_commands.jv.items(v)
+    if xs.len() > 0u64 {
+        let changed = false
+        let out = Vec.new<std.json.Value>()
+        for it in xs {
+            let (ni, ch) = tamper_record_obj(it, escape)
+            if ch { changed = true }
+            out.push(move ni)
+        }
+        return (ba_commands.jv.list_v(move out), changed)
+    }
+    let o = v.clone()
+    let changed = false
+    for k in ba_commands.jv.keys(o) {
+        let sub = ba_commands.jv.get_or_null(o, k)
+        if ba_commands.jv.items(sub).len() > 0u64 {
+            let (nl, ch) = tamper_record_list(sub, escape)
+            if ch {
+                ba_commands.jv.set(mut o, k, move nl)
+                changed = true
+            }
+        }
+    }
+    (o, changed)
+}
+
+priv fn tamper_prop_on(mut e: ba_commands.dom.NativeEngine, h: ba_commands.dom.Handle, key: str, escape: str) -> bool {
+    match e.idprop_get(h, key) {
+        .Ok(old) => {
+            let (newv, ch) = tamper_records(old, escape)
+            if ch {
+                match e.idprop_set(h, key, move newv) {
+                    .Ok(_) => return true,
+                    .Err(_) => ()
+                }
+            }
+            false
+        }
+        .Err(_) => false
+    }
+}
+
+test "fluid presets include water arterial blood smoke fire" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("fluid-presets")
+        let ctx = match open_ctx(dir) {
+            .Ok(c) => c,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let params = ba_commands.jv.obj()
+        let res = ba_commands.physics.host.dispatch(mut ctx, "fluid.presets", params)
+        let body = match res {
+            .Ok(v) => v,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let labels = preset_labels(body)
+        assert labels.len() >= 4u64
+        assert ba_commands.jv.contains_str(labels.view_of(), "water")
+        assert ba_commands.jv.contains_str(labels.view_of(), "arterial_blood")
+        assert ba_commands.jv.contains_str(labels.view_of(), "smoke")
+        assert ba_commands.jv.contains_str(labels.view_of(), "fire")
+        match ba_commands.physics.fluid.shader_preset_json("arterial_blood") {
+            .Some(_) => (),
+            .None => assert false
+        }
+        match ba_commands.physics.fluid.shader_preset_json("water") {
+            .Some(_) => (),
+            .None => assert false
+        }
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "arterial blood liquid shader closure invariant 44" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("arterial-753")
+        let ctx = match open_ctx(dir) {
+            .Ok(c) => c,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let mat = match ba_commands.physics.fluid.material.ensure_liquid_preset_material(mut ctx.engine, "Blood", "arterial_blood", false) {
+            .Ok(m) => m,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let tree = match ctx.engine.node_tree(mat) {
+            .Ok(.Some(th)) => match ctx.engine.node_tree_data(th) {
+                .Ok(td) => td,
+                .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+            },
+            _ => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let cc = ba_commands.dom.shader_closure_counts(tree)
+        assert cc.surface == 12u32
+        assert cc.volume == 32u32
+        assert cc.total == 44u32
+        assert cc.cycles_main <= 64u32
+        let principled = 0u64
+        let vol_principled = 0u64
+        let bad = 0u64
+        for i in 0..tree.nodes.len() {
+            let node = tree.nodes[i]
+            let id = node.bl_idname
+            if id == "ShaderNodeBsdfPrincipled" { principled = principled + 1u64 }
+            if id == "ShaderNodeVolumePrincipled" { vol_principled = vol_principled + 1u64 }
+            if id == "ShaderNodeVolumeAbsorption" { bad = bad + 1u64 }
+            if id == "ShaderNodeVolumeScatter" { bad = bad + 1u64 }
+        }
+        assert principled == 1u64
+        assert vol_principled == 1u64
+        assert bad == 0u64
+        let slots = ba_commands.dom.shader_stack_slots(tree)
+        assert slots <= 207u64
+        let thin = match ba_commands.physics.fluid.material.ensure_liquid_preset_material(mut ctx.engine, "BloodThin", "arterial_blood", true) {
+            .Ok(m) => m,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let thin_tree = match ctx.engine.node_tree(thin) {
+            .Ok(.Some(th)) => match ctx.engine.node_tree_data(th) {
+                .Ok(td) => td,
+                .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+            },
+            _ => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let tcc = ba_commands.dom.shader_closure_counts(thin_tree)
+        assert tcc.surface == 12u32
+        assert tcc.total <= 44u32
+        assert tcc.cycles_main <= 64u32
+        let water = match ba_commands.physics.fluid.material.ensure_liquid_preset_material(mut ctx.engine, "Water", "water", false) {
+            .Ok(m) => m,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let water_tree = match ctx.engine.node_tree(water) {
+            .Ok(.Some(th)) => match ctx.engine.node_tree_data(th) {
+                .Ok(td) => td,
+                .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+            },
+            _ => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let wcc = ba_commands.dom.shader_closure_counts(water_tree)
+        assert wcc.cycles_main <= 64u32
+        assert wcc.total > 0u32
+        let gas_shader = ba_commands.svc.types.VolumeFireShader {
+            name: "Smoke",
+            smoke_color: [0.5f32, 0.5f32, 0.5f32],
+            density_scale: 1.0f32,
+            anisotropy: 0.0f32,
+            blackbody_intensity: 1.0f32,
+            blackbody_tint: [1.0f32, 1.0f32, 1.0f32],
+            temperature_scale: 1.0f32,
+            emission_strength: 1.0f32,
+            density_attribute: "density",
+            temperature_attribute: "temperature",
+            flame_attribute: "flame"
+        }
+        let gas = match ba_commands.physics.fluid.material.ensure_gas_material(mut ctx.engine, "Smoke", gas_shader) {
+            .Ok(m) => m,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let gas_tree = match ctx.engine.node_tree(gas) {
+            .Ok(.Some(th)) => match ctx.engine.node_tree_data(th) {
+                .Ok(td) => td,
+                .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+            },
+            _ => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let gcc = ba_commands.dom.shader_closure_counts(gas_tree)
+        assert gcc.cycles_main <= 64u32
+        assert gcc.total > 0u32
+        let snow_m = match ba_commands.physics.fluid.material.ensure_snow_material(mut ctx.engine, "SnowMat") {
+            .Ok(m) => m,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let snow_tree = match ctx.engine.node_tree(snow_m) {
+            .Ok(.Some(th)) => match ctx.engine.node_tree_data(th) {
+                .Ok(td) => td,
+                .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+            },
+            _ => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let scc = ba_commands.dom.shader_closure_counts(snow_tree)
+        assert scc.cycles_main <= 64u32
+        assert scc.total > 0u32
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "meshing config effective closing iterations and parse validation" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("meshing-764")
+        let p0 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p0, "sdf_smoothing_iters", ba_commands.jv.i64_v(0i64))
+        let c0 = match ba_commands.physics.fluid.parse_meshing_config(p0) {
+            .Ok(c) => c,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        assert c0.effective_closing_iters() == 0u32
+        assert !c0.cull_interior_cavities
+        let p1 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p1, "sdf_smoothing_iters", ba_commands.jv.i64_v(2i64))
+        let c1 = match ba_commands.physics.fluid.parse_meshing_config(p1) {
+            .Ok(c) => c,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        assert c1.effective_closing_iters() == 2u32
+        let p2 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p2, "closing_iters", ba_commands.jv.i64_v(0i64))
+        ba_commands.jv.set(mut p2, "sdf_smoothing_iters", ba_commands.jv.i64_v(2i64))
+        let c2 = match ba_commands.physics.fluid.parse_meshing_config(p2) {
+            .Ok(c) => c,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        assert c2.effective_closing_iters() == 0u32
+        let p3 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p3, "closing_iters", ba_commands.jv.i64_v(5i64))
+        let c3 = match ba_commands.physics.fluid.parse_meshing_config(p3) {
+            .Ok(c) => c,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        assert c3.effective_closing_iters() == 5u32
+        let pneg = ba_commands.jv.obj()
+        ba_commands.jv.set(mut pneg, "simplify_error_voxels", ba_commands.jv.i64_v(-1i64))
+        let neg_res = ba_commands.physics.fluid.parse_meshing_config(pneg)
+        match neg_res {
+            .Ok(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+            .Err(_) => ()
+        }
+        let pdef = ba_commands.jv.obj()
+        let cdef = match ba_commands.physics.fluid.parse_meshing_config(pdef) {
+            .Ok(c) => c,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        assert !cdef.cull_interior_cavities
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "ballistic instance cloud creates proto companion blob and cleans up" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("bainst-764")
+        let ctx = match open_ctx(dir) {
+            .Ok(c) => c,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let wm = match ctx.engine.create(.Mesh, "WaterMesh") {
+            .Ok(h) => h,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.mesh_replace(wm, cube_geom(1.0f32, [0.0f32, 0.0f32, 1.0f32])) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.create_object("Water", .Some(wm)) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let spheres = Vec.new<ba_commands.codec.sim.BallisticSphere>()
+        spheres.push(ba_commands.codec.sim.BallisticSphere { centre: [0.0f32, 0.0f32, 1.0f32], radius: 0.05f32, velocity: [0.0f32, 0.0f32, 0.0f32] })
+        spheres.push(ba_commands.codec.sim.BallisticSphere { centre: [0.2f32, 0.0f32, 1.1f32], radius: 0.05f32, velocity: [0.0f32, 0.0f32, 0.0f32] })
+        spheres.push(ba_commands.codec.sim.BallisticSphere { centre: [-0.2f32, 0.1f32, 0.9f32], radius: 0.05f32, velocity: [0.0f32, 0.0f32, 0.0f32] })
+        let no_attrs = Vec.new<ba_commands.codec.sim.CloudAttr>()
+        match ba_commands.physics.fluid.playback.upload_ballistic_instances(mut ctx.engine, "Water", spheres.view_of(), no_attrs.view_of(), .None) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let proto_name = ba_commands.physics.fluid.playback.BALLISTIC_PROTO_BASE
+        let mh = match ctx.engine.find(.Mesh, proto_name) {
+            .Ok(h) => h,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let md = match ctx.engine.mesh_data(mh) {
+            .Ok(m) => m,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        assert md.geom.positions.len() == 642u64
+        let (tris_main, _, _) = md.geom.triangulate()
+        assert tris_main.len() == 1280u64
+        assert md.use_fake_user
+        match ctx.engine.object_data(proto_name) {
+            .Some(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+            .None => ()
+        }
+        match ctx.engine.find(.Object, proto_name) {
+            .Ok(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+            .Err(_) => ()
+        }
+        let cname = ba_commands.physics.fluid.playback.ballistic_object_name("Water")
+        let oh = match ctx.engine.find(.Object, cname) {
+            .Ok(h) => h,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let od = match ctx.engine.object_data(cname) {
+            .Some(o) => o,
+            .None => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        assert od.obj_type == "POINTCLOUD"
+        match ctx.engine.idprop_get(oh, "baku_fluid_ballistic_owner") {
+            .Ok(.Str { value }) => assert value == "Water",
+            _ => assert false
+        }
+        assert ctx.engine.is_instance_cloud(oh)
+        let mut_blob = find_bainst_blob(ctx.engine, oh)
+        let blob = match mut_blob {
+            .Some(b) => b,
+            .None => match find_bainst_blob(ctx.engine, mh) {
+                .Some(b) => b,
+                .None => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+            }
+        }
+        match ba_commands.codec.sim.decode_bainst01(blob.view_of()) {
+            .Ok(dec) => {
+                assert dec.transforms.len() == 3u64
+                assert dec.velocities is .Some(_)
+            }
+            .Err(_) => assert false
+        }
+        let probe = ba_commands.codec.sim.BallisticSphere {
+            centre: [0.0f32, 0.0f32, 0.0f32],
+            radius: 0.01f32,
+            velocity: [0.0f32, 0.0f32, 0.0f32]
+        }
+        let sr = ba_commands.codec.sim.BallisticSphere.smooth_instance_radius(probe)
+        assert sr > 0.0f32
+        assert sr < 0.05f32
+        let cols = ctx.engine.object_collections(cname)
+        assert cols.len() >= 1u64
+        let keep = ba_commands.physics.fluid.playback.cleanup_unused_ballistic_sphere_protos(mut ctx.engine)
+        assert keep == 0u64
+        let empty = Vec.new<ba_commands.codec.sim.BallisticSphere>()
+        let empty_attrs = Vec.new<ba_commands.codec.sim.CloudAttr>()
+        match ba_commands.physics.fluid.playback.upload_ballistic_instances(mut ctx.engine, "Water", empty.view_of(), empty_attrs.view_of(), .None) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.find(.Object, cname) {
+            .Ok(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+            .Err(_) => ()
+        }
+        match ctx.engine.find(.Mesh, proto_name) {
+            .Ok(_) => {
+                let n = ba_commands.physics.fluid.playback.cleanup_unused_ballistic_sphere_protos(mut ctx.engine)
+                assert n >= 1u64
+                match ctx.engine.find(.Mesh, proto_name) {
+                    .Ok(_) => assert false,
+                    .Err(_) => ()
+                }
+            }
+            .Err(_) => ()
+        }
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "ballistic cleanup preserves user owned object" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("bainst-user")
+        let ctx = match open_ctx(dir) {
+            .Ok(c) => c,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let user_name = ba_commands.physics.fluid.playback.ballistic_object_name("UserLiquid")
+        let um = match ctx.engine.create(.Mesh, "UserMesh") {
+            .Ok(h) => h,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.mesh_replace(um, cube_geom(1.0f32, [0.0f32, 0.0f32, 0.0f32])) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.create_object(user_name, .Some(um)) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let empty = Vec.new<ba_commands.codec.sim.BallisticSphere>()
+        let no_attrs = Vec.new<ba_commands.codec.sim.CloudAttr>()
+        match ba_commands.physics.fluid.playback.upload_ballistic_instances(mut ctx.engine, "UserLiquid", empty.view_of(), no_attrs.view_of(), .None) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.find(.Object, user_name) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        assert ctx.engine.find(.Object, user_name).is_ok()
+        match ctx.engine.find(.Object, user_name) {
+            .Ok(h) => {
+                let removed = ba_commands.physics.fluid.playback.remove_owned_ballistic_cloud(mut ctx.engine, "UserLiquid")
+                match removed {
+                    .Ok(_) => (),
+                    .Err(_) => ()
+                }
+                match ctx.engine.find(.Object, user_name) {
+                    .Ok(_) => (),
+                    .Err(_) => { assert false }
+                }
+                let _h = h
+            }
+            .Err(_) => { assert false }
+        }
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "fluid solve writes bfld and bsat sequence and rejects v1" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("fluid-seq")
+        let ctx = match open_ctx(dir) {
+            .Ok(c) => c,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let out_dir = ba_commands.path.join(dir, "seq")
+        match ba_commands.path.ensure_parent(ba_commands.path.join(out_dir, "f")) {
+            .Ok(_) => (),
+            .Err(_) => ()
+        }
+        let em = match ctx.engine.create(.Mesh, "FluidEmitter") {
+            .Ok(h) => h,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.mesh_replace(em, cube_geom(0.5f32, [0.0f32, 0.0f32, 0.0f32])) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.create_object("FluidEmitter", .Some(em)) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "output_dir", ba_commands.jv.str_v(out_dir))
+        ba_commands.jv.set(mut p, "frame_start", ba_commands.jv.i64_v(1i64))
+        ba_commands.jv.set(mut p, "frame_end", ba_commands.jv.i64_v(3i64))
+        ba_commands.jv.set(mut p, "object", ba_commands.jv.str_v("FluidEmitter"))
+        ba_commands.jv.set(mut p, "objects", ba_commands.jv.str_list_v(["FluidEmitter"]))
+        ba_commands.jv.set(mut p, "output_object", ba_commands.jv.str_v("FluidGPU"))
+        ba_commands.jv.set(mut p, "cell", ba_commands.jv.f64_v(0.1f64))
+        ba_commands.jv.set(mut p, "cell_size", ba_commands.jv.f64_v(0.1f64))
+        ba_commands.jv.set(mut p, "resolution", ba_commands.jv.i64_v(16i64))
+        let solved = ba_commands.physics.host.dispatch(mut ctx, "fluid.solve", p)
+        match solved {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let bfld = ext_files(dir, "bfluid", 4u64)
+        let bsat = ext_files(dir, "scalars", 4u64)
+        assert bfld.len() >= 2u64
+        assert bsat.len() >= 2u64
+        let f0 = bfld[0]
+        match read_file(f0) {
+            .Some(b) => {
+                assert ba_commands.jv.bytes_starts_with(b.view_of(), b"BFLD")
+            }
+            .None => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let seq_dir = match ba_commands.path.parent(f0) {
+            .Some(x) => x,
+            .None => out_dir.clone()
+        }
+        let fm = match ctx.engine.create(.Mesh, "FluidGPUMesh") {
+            .Ok(h) => h,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.mesh_replace(fm, cube_geom(1.0f32, [0.0f32, 0.0f32, 0.0f32])) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.create_object("FluidGPU", .Some(fm)) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ba_commands.physics.fluid.playback.scan_sequence_dir(seq_dir) {
+            .Ok(info) => {
+                let _j = ba_commands.physics.fluid.playback.SequenceInfo.to_json(info)
+            }
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let imp = ba_commands.jv.obj()
+        ba_commands.jv.set(mut imp, "sequence_dir", ba_commands.jv.str_v(seq_dir))
+        ba_commands.jv.set(mut imp, "output_object", ba_commands.jv.str_v("FluidGPU"))
+        match ba_commands.physics.host.dispatch(mut ctx, "fluid.import_sequence", imp) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let lf = ba_commands.jv.obj()
+        ba_commands.jv.set(mut lf, "sequence_dir", ba_commands.jv.str_v(seq_dir))
+        ba_commands.jv.set(mut lf, "frame", ba_commands.jv.i64_v(1i64))
+        ba_commands.jv.set(mut lf, "object", ba_commands.jv.str_v("FluidGPU"))
+        match ba_commands.physics.host.dispatch(mut ctx, "fluid.load_sequence_frame", lf) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ba_commands.physics.fluid.playback.repack_sequence_dir(seq_dir, true) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let d1 = dir_digest(seq_dir)
+        match ba_commands.physics.fluid.playback.repack_sequence_dir(seq_dir, true) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let d2 = dir_digest(seq_dir)
+        assert d1 == d2
+        for f in bfld {
+            match read_file(f) {
+                .Some(b) => {
+                    if b.len() >= 8u64 {
+                        b[4] = 1u8
+                        b[5] = 0u8
+                        b[6] = 0u8
+                        b[7] = 0u8
+                        match ba_commands.path.write_bytes(f, b.view_of()) {
+                            .Ok(_) => (),
+                            .Err(_) => ()
+                        }
+                    }
+                }
+                .None => ()
+            }
+        }
+        let bad = ba_commands.physics.host.dispatch(mut ctx, "fluid.load_sequence_frame", lf)
+        match bad {
+            .Ok(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+            .Err(_) => ()
+        }
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "snow solve frames load and bake snow cache maps" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("snow-seq")
+        let ctx = match open_ctx(dir) {
+            .Ok(c) => c,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let reg = ba_commands.HandlerRegistry.new()
+        let snow_out = ba_commands.path.join(dir, "snow")
+        match ba_commands.path.ensure_parent(ba_commands.path.join(snow_out, "f")) {
+            .Ok(_) => (),
+            .Err(_) => ()
+        }
+        let gm = match ctx.engine.create(.Mesh, "SnowGPU") {
+            .Ok(h) => h,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.mesh_replace(gm, cube_geom(2.0f32, [0.0f32, 0.0f32, 0.0f32])) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.create_object("SnowGPU", .Some(gm)) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let sp = ba_commands.jv.obj()
+        ba_commands.jv.set(mut sp, "output_dir", ba_commands.jv.str_v(snow_out))
+        ba_commands.jv.set(mut sp, "frame_start", ba_commands.jv.i64_v(1i64))
+        ba_commands.jv.set(mut sp, "frame_end", ba_commands.jv.i64_v(2i64))
+        ba_commands.jv.set(mut sp, "output_object", ba_commands.jv.str_v("SnowGPU"))
+        ba_commands.jv.set(mut sp, "receivers", ba_commands.jv.str_list_v(["SnowGPU"]))
+        ba_commands.jv.set(mut sp, "overwrite", ba_commands.jv.bool_v(true))
+        ba_commands.jv.set(mut sp, "cell", ba_commands.jv.f64_v(0.25f64))
+        match wire_dispatch(reg, "snow.solve", sp, mut ctx) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let frames = magic_files(dir, b"BSNOW002", 4u64)
+        assert frames.len() >= 2u64
+        let f0 = frames[0]
+        let fb = match read_file(f0) {
+            .Some(b) => b,
+            .None => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        assert ba_commands.jv.bytes_starts_with(fb.view_of(), b"BSNOW002")
+        match ba_commands.physics.snow.load_bsnow_frame(mut ctx.engine, "SnowGPU", fb.view_of(), snow_out) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let maps_dir = ba_commands.path.join(dir, "maps")
+        match ba_commands.path.ensure_parent(ba_commands.path.join(maps_dir, "f")) {
+            .Ok(_) => (),
+            .Err(_) => ()
+        }
+        let bp = ba_commands.jv.obj()
+        ba_commands.jv.set(mut bp, "output_dir", ba_commands.jv.str_v(maps_dir))
+        ba_commands.jv.set(mut bp, "frame", ba_commands.jv.i64_v(1i64))
+        ba_commands.jv.set(mut bp, "cache_dir", ba_commands.jv.str_v(snow_out))
+        ba_commands.jv.set(mut bp, "target", ba_commands.jv.str_v("SnowGPU"))
+        ba_commands.jv.set(mut bp, "width", ba_commands.jv.i64_v(32i64))
+        ba_commands.jv.set(mut bp, "height", ba_commands.jv.i64_v(32i64))
+        ba_commands.jv.set(mut bp, "format", ba_commands.jv.str_v("png8"))
+        let bres = match wire_dispatch(reg, "bake.snow", bp, mut ctx) {
+            .Ok(v) => v,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let all_s = result_strings(bres)
+        let png_count = 0u64
+        for s in all_s {
+            if has_png_suffix(s) {
+                let full = s.clone()
+                if !ba_commands.path.is_abs(s) {
+                    full = ba_commands.path.join(dir, s)
+                    if !ba_commands.path.exists(full) {
+                        full = ba_commands.path.join(maps_dir, s)
+                    }
+                }
+                match read_file(full) {
+                    .Some(pb) => {
+                        assert ba_commands.codec.img.is_png(pb.view_of())
+                        match ba_commands.codec.img.png_dims(pb.view_of()) {
+                            .Ok((w, h)) => {
+                                assert w > 0u32
+                                assert h > 0u32
+                            }
+                            .Err(_) => { assert false }
+                        }
+                        png_count = png_count + 1u64
+                    }
+                    .None => ()
+                }
+            }
+        }
+        assert png_count >= 1u64
+        match num_top(bres, ["covered"]) {
+            .Some(c) => assert c > 0.0f64,
+            .None => match find_num(bres, ["covered"]) {
+                .Some(c) => assert c > 0.0f64,
+                .None => assert false
+            }
+        }
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "snow bake snow index requires overlay unless populated" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("snow-overlay")
+        let reg = ba_commands.HandlerRegistry.new()
+        let ctx2 = match open_ctx(dir) {
+            .Ok(c) => c,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let maps2 = ba_commands.path.join(dir, "maps2")
+        match ba_commands.path.ensure_parent(ba_commands.path.join(maps2, "f")) {
+            .Ok(_) => (),
+            .Err(_) => ()
+        }
+        let gm = match ctx2.engine.create(.Mesh, "SnowGPU") {
+            .Ok(h) => h,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx2.engine.mesh_replace(gm, cube_geom(2.0f32, [0.0f32, 0.0f32, 0.0f32])) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx2.engine.create_object("SnowGPU", .Some(gm)) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let np = ba_commands.jv.obj()
+        ba_commands.jv.set(mut np, "output_dir", ba_commands.jv.str_v(maps2))
+        ba_commands.jv.set(mut np, "frame", ba_commands.jv.i64_v(1i64))
+        ba_commands.jv.set(mut np, "snow_index", ba_commands.jv.i64_v(0i64))
+        ba_commands.jv.set(mut np, "target", ba_commands.jv.str_v("SnowGPU"))
+        let res_no = wire_dispatch(reg, "bake.snow", np, mut ctx2)
+        assert res_no.is_err()
+        match res_no {
+            .Ok(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+            .Err(e) => {
+                match e.code {
+                    .InvalidState => (),
+                    _ => assert false
+                }
+            }
+        }
+        let snow_out = ba_commands.path.join(dir, "snowov")
+        match ba_commands.path.ensure_parent(ba_commands.path.join(snow_out, "f")) {
+            .Ok(_) => (),
+            .Err(_) => ()
+        }
+        let sp = ba_commands.jv.obj()
+        ba_commands.jv.set(mut sp, "output_dir", ba_commands.jv.str_v(snow_out))
+        ba_commands.jv.set(mut sp, "frame_start", ba_commands.jv.i64_v(1i64))
+        ba_commands.jv.set(mut sp, "frame_end", ba_commands.jv.i64_v(2i64))
+        ba_commands.jv.set(mut sp, "output_object", ba_commands.jv.str_v("SnowGPU"))
+        ba_commands.jv.set(mut sp, "receivers", ba_commands.jv.str_list_v(["SnowGPU"]))
+        ba_commands.jv.set(mut sp, "overwrite", ba_commands.jv.bool_v(true))
+        match wire_dispatch(reg, "snow.solve", sp, mut ctx2) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let maps3 = ba_commands.path.join(dir, "maps3")
+        match ba_commands.path.ensure_parent(ba_commands.path.join(maps3, "f")) {
+            .Ok(_) => (),
+            .Err(_) => ()
+        }
+        let op = ba_commands.jv.obj()
+        ba_commands.jv.set(mut op, "output_dir", ba_commands.jv.str_v(maps3))
+        ba_commands.jv.set(mut op, "frame", ba_commands.jv.i64_v(1i64))
+        ba_commands.jv.set(mut op, "snow_index", ba_commands.jv.i64_v(0i64))
+        ba_commands.jv.set(mut op, "target", ba_commands.jv.str_v("SnowGPU"))
+        let res_ov = wire_dispatch(reg, "bake.snow", op, mut ctx2)
+        assert res_ov.is_ok()
+        match res_ov {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "cloth presets and pinned plane drops free vertices" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("cloth-solve")
+        let ctx = match open_ctx(dir) {
+            .Ok(c) => c,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let presets_res = ba_commands.physics.host.dispatch(mut ctx, "cloth.presets", ba_commands.jv.obj())
+        let pbody = match presets_res {
+            .Ok(v) => v,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let labels = preset_labels(pbody)
+        assert labels.len() == 7u64
+        let mh = match ctx.engine.create(.Mesh, "ClothPlane") {
+            .Ok(h) => h,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let pos = Vec.new<[f32; 3]>()
+        pos.push([-1.0f32, -1.0f32, 0.0f32])
+        pos.push([-1.0f32, 1.0f32, 0.0f32])
+        pos.push([1.0f32, -1.0f32, 0.0f32])
+        pos.push([1.0f32, 1.0f32, 0.0f32])
+        let tris = Vec.new<[u32; 3]>()
+        tris.push([0u32, 1u32, 2u32])
+        tris.push([2u32, 1u32, 3u32])
+        match ctx.engine.mesh_replace(mh, ba_commands.dom.MeshGeometry.from_triangles(pos, tris)) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let oh = match ctx.engine.create_object("ClothPlane", .Some(mh)) {
+            .Ok(h) => h,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let od = match ctx.engine.object_data("ClothPlane") {
+            .Some(o) => o,
+            .None => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let vg = ba_commands.dom.VertexGroup.new("Pin", 0u32)
+        vg.weights.push((0u32, 1.0f32))
+        vg.weights.push((1u32, 1.0f32))
+        od.vertex_groups.push(move vg)
+        match ctx.engine.set_object_data(od) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let mod_h = match ctx.engine.create_modifier(oh, "CLOTH", "Cloth") {
+            .Ok(h) => h,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.idprop_set(mod_h, "pin_group", ba_commands.jv.str_v("Pin")) {
+            .Ok(_) => (),
+            .Err(_) => ()
+        }
+        match ctx.engine.idprop_set(mod_h, "vertex_group_mass", ba_commands.jv.str_v("Pin")) {
+            .Ok(_) => (),
+            .Err(_) => ()
+        }
+        match ctx.engine.idprop_set(mod_h, "pin_vertex_group", ba_commands.jv.str_v("Pin")) {
+            .Ok(_) => (),
+            .Err(_) => ()
+        }
+        match ctx.engine.idprop_set(mod_h, "pin_group_index", ba_commands.jv.i64_v(0i64)) {
+            .Ok(_) => (),
+            .Err(_) => ()
+        }
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "object", ba_commands.jv.str_v("ClothPlane"))
+        ba_commands.jv.set(mut p, "objects", ba_commands.jv.str_list_v(["ClothPlane"]))
+        ba_commands.jv.set(mut p, "frame_start", ba_commands.jv.i64_v(1i64))
+        ba_commands.jv.set(mut p, "frame_end", ba_commands.jv.i64_v(8i64))
+        ba_commands.jv.set(mut p, "to_keyframes", ba_commands.jv.bool_v(true))
+        ba_commands.jv.set(mut p, "overwrite", ba_commands.jv.bool_v(true))
+        match ba_commands.physics.host.dispatch(mut ctx, "cloth.solve", p) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.frame_set(8i32) {
+            .Ok(_) => (),
+            .Err(_) => ()
+        }
+        match ctx.engine.depsgraph_update() {
+            .Ok(_) => (),
+            .Err(_) => ()
+        }
+        let eg = match ctx.engine.evaluated_polygon_mesh(oh) {
+            .Ok(.Some(g)) => g,
+            _ => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        assert eg.positions.len() >= 4u64
+        let p0 = eg.positions[0]
+        let p1 = eg.positions[1]
+        let p2 = eg.positions[2]
+        let p3 = eg.positions[3]
+        assert std.f32.abs(p0[2]) < 0.02f32
+        assert std.f32.abs(p1[2]) < 0.02f32
+        assert p2[2] < -0.005f32
+        assert p3[2] < -0.005f32
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "softbody presets and object falls under gravity" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("softbody-solve")
+        let ctx = match open_ctx(dir) {
+            .Ok(c) => c,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let presets_res = ba_commands.physics.host.dispatch(mut ctx, "softbody.presets", ba_commands.jv.obj())
+        let pbody = match presets_res {
+            .Ok(v) => v,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let labels = preset_labels(pbody)
+        assert labels.len() == 6u64
+        let mh = match ctx.engine.create(.Mesh, "SoftCube") {
+            .Ok(h) => h,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.mesh_replace(mh, cube_geom(1.0f32, [0.0f32, 0.0f32, 1.0f32])) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let oh = match ctx.engine.create_object("SoftCube", .Some(mh)) {
+            .Ok(h) => h,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.create_modifier(oh, "SOFT_BODY", "Softbody") {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "objects", ba_commands.jv.str_list_v(["SoftCube"]))
+        ba_commands.jv.set(mut p, "frame_start", ba_commands.jv.i64_v(1i64))
+        ba_commands.jv.set(mut p, "frame_end", ba_commands.jv.i64_v(8i64))
+        ba_commands.jv.set(mut p, "overwrite", ba_commands.jv.bool_v(true))
+        match ba_commands.physics.softbody.handle_solve(mut ctx, p) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.frame_set(8i32) {
+            .Ok(_) => (),
+            .Err(_) => ()
+        }
+        match ctx.engine.depsgraph_update() {
+            .Ok(_) => (),
+            .Err(_) => ()
+        }
+        let eg = match ctx.engine.evaluated_polygon_mesh(oh) {
+            .Ok(.Some(g)) => g,
+            _ => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        assert eg.positions.len() >= 8u64
+        let sum = 0.0f32
+        for i in 0..eg.positions.len() {
+            let pt = eg.positions[i]
+            sum = sum + pt[2]
+        }
+        let avg = sum / eg.positions.len().to_f32()
+        assert avg < 0.999f32
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "hair solve pins roots drops tips writes pc2 and stages bahair03" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("hair-solve")
+        let ctx = match open_ctx(dir) {
+            .Ok(c) => c,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let hair_out = ba_commands.path.join(dir, "hair")
+        match ba_commands.path.ensure_parent(ba_commands.path.join(hair_out, "f")) {
+            .Ok(_) => (),
+            .Err(_) => ()
+        }
+        let mh = match ctx.engine.create(.Mesh, "HairCarrier") {
+            .Ok(h) => h,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let pos = Vec.new<[f32; 3]>()
+        for gi in 0..33u64 {
+            pos.push([0.0f32, 0.0f32, 1.0f32 + gi.to_f32() * 0.01f32])
+        }
+        let tris = Vec.new<[u32; 3]>()
+        match ctx.engine.mesh_replace(mh, ba_commands.dom.MeshGeometry.from_triangles(pos, tris)) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.mesh_data(mh) {
+            .Ok(md) => {
+                let ints = Vec.new<i32>()
+                for _gi in 0..33u64 {
+                    ints.push(4i32)
+                }
+                let attr = ba_commands.dom.MeshAttribute.new("HAIR_POINTS", .Point, .Int, .Ints { data: ints })
+                md.attributes.push(move attr)
+                match ctx.engine.set_mesh_data(mh, md) {
+                    .Ok(_) => (),
+                    .Err(_) => ()
+                }
+            }
+            .Err(_) => ()
+        }
+        let oh = match ctx.engine.create_object("HairCarrier", .Some(mh)) {
+            .Ok(h) => h,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.idprop_set(oh, "HAIR_POINTS", ba_commands.jv.i64_v(4i64)) {
+            .Ok(_) => (),
+            .Err(_) => ()
+        }
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "object", ba_commands.jv.str_v("HairCarrier"))
+        ba_commands.jv.set(mut p, "frames", ba_commands.jv.i64_v(4i64))
+        ba_commands.jv.set(mut p, "frame_start", ba_commands.jv.i64_v(1i64))
+        match ba_commands.physics.host.dispatch(mut ctx, "hair.solve", p) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let pcs = ext_files(dir, "pc2", 6u64)
+        let pc2_opt: Option<str> = if pcs.len() > 0u64 {
+            .Some(pcs[0].clone())
+        } else {
+            .None
+        }
+        let pc2 = match pc2_opt {
+            .Some(x) => x,
+            .None => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let data = match read_file(pc2) {
+            .Some(b) => b,
+            .None => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let cur = ba_commands.jv.BinCursor.new()
+        let magic = match ba_commands.jv.BinCursor.bytes(mut cur, data.view_of(), 12u64) {
+            .Ok(v) => v,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        assert ba_commands.jv.bytes_eq(magic.view_of(), b"POINTCACHE2\0")
+        let version = match ba_commands.jv.BinCursor.read_i32_le(mut cur, data.view_of()) {
+            .Ok(v) => v,
+            .Err(_) => -99i32
+        }
+        assert version == 1i32
+        let vcount = match ba_commands.jv.BinCursor.read_i32_le(mut cur, data.view_of()) {
+            .Ok(v) => v,
+            .Err(_) => -1i32
+        }
+        let start_f = match ba_commands.jv.BinCursor.read_f32_le(mut cur, data.view_of()) {
+            .Ok(v) => v,
+            .Err(_) => 0.0f32
+        }
+        let rate_f = match ba_commands.jv.BinCursor.read_f32_le(mut cur, data.view_of()) {
+            .Ok(v) => v,
+            .Err(_) => 0.0f32
+        }
+        let scount = match ba_commands.jv.BinCursor.read_i32_le(mut cur, data.view_of()) {
+            .Ok(v) => v,
+            .Err(_) => -1i32
+        }
+        assert start_f >= 0.0f32
+        assert rate_f >= 0.0f32
+        assert vcount >= 4i32
+        assert scount >= 2i32
+        let vc = vcount.to_u64()
+        let sc = scount.to_u64()
+        let ok = true
+        let first_root_z = 0.0f32
+        let last_root_z = 0.0f32
+        let first_tip_z = 0.0f32
+        let last_tip_z = 0.0f32
+        for s in 0..sc {
+            for v in 0..vc {
+                match ba_commands.jv.BinCursor.read_f32_le(mut cur, data.view_of()) {
+                    .Ok(_) => (),
+                    .Err(_) => { ok = false }
+                }
+                match ba_commands.jv.BinCursor.read_f32_le(mut cur, data.view_of()) {
+                    .Ok(_) => (),
+                    .Err(_) => { ok = false }
+                }
+                let z = match ba_commands.jv.BinCursor.read_f32_le(mut cur, data.view_of()) {
+                    .Ok(q) => q,
+                    .Err(_) => { ok = false; 0.0f32 }
+                }
+                if s == 0u64 && v == 0u64 { first_root_z = z }
+                if s == 0u64 && v == vc - 1u64 { first_tip_z = z }
+                if s == sc - 1u64 && v == 0u64 { last_root_z = z }
+                if s == sc - 1u64 && v == vc - 1u64 { last_tip_z = z }
+            }
+        }
+        assert ok
+        assert std.f32.abs(last_root_z - first_root_z) < 0.01f32
+        assert last_tip_z < first_tip_z - 0.001f32
+        match ba_commands.physics.hair.stage_bahair03(mut ctx.engine, "HairCarrier") {
+            .Ok(_) => (),
+            .Err(_) => ()
+        }
+        let hb = match ctx.engine.idprop_get_bytes(oh, "BAHAIR03") {
+            .Ok(b) => b,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        assert hb.len() >= 8u64
+        match ba_commands.codec.sim.decode_bahair03(hb.view_of()) {
+            .Ok(_) => (),
+            .Err(_) => { assert false }
+        }
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "rigid presets and active cube drops onto passive floor with keyframes" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("rigid-solve")
+        let ctx = match open_ctx(dir) {
+            .Ok(c) => c,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let reg = ba_commands.HandlerRegistry.new()
+        let pres = wire_dispatch(reg, "rigid.presets", ba_commands.jv.obj(), mut ctx)
+        let pbody = match pres {
+            .Ok(v) => v,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let plabels = preset_labels(pbody)
+        assert plabels.len() >= 1u64
+        let bm = match ctx.engine.create(.Mesh, "BallMesh") {
+            .Ok(h) => h,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.mesh_replace(bm, cube_geom(1.0f32, [0.0f32, 0.0f32, 0.0f32])) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let boh = match ctx.engine.create_object("Ball", .Some(bm)) {
+            .Ok(h) => h,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.object_data("Ball") {
+            .Some(od) => {
+                od.location = [0.0f32, 0.0f32, 5.0f32]
+                let rb = ba_commands.dom.RigidBodyData.default_body()
+                rb.enabled = true
+                rb.body_type = "ACTIVE"
+                rb.collision_shape = "BOX"
+                rb.mass = 1.0f32
+                let rb_opt: Option<ba_commands.dom.RigidBodyData> = .Some(rb)
+                od.rigid_body = rb_opt
+                match ctx.engine.set_object_data(od) {
+                    .Ok(_) => (),
+                    .Err(_) => ()
+                }
+            }
+            .None => ()
+        }
+        let fm = match ctx.engine.create(.Mesh, "FloorMesh") {
+            .Ok(h) => h,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.mesh_replace(fm, cube_geom(1.0f32, [0.0f32, 0.0f32, 0.0f32])) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.create_object("Floor", .Some(fm)) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.object_data("Floor") {
+            .Some(od) => {
+                od.location = [0.0f32, 0.0f32, -0.5f32]
+                let rb = ba_commands.dom.RigidBodyData.default_body()
+                rb.enabled = true
+                rb.body_type = "PASSIVE"
+                rb.collision_shape = "BOX"
+                let rb_opt: Option<ba_commands.dom.RigidBodyData> = .Some(rb)
+                od.rigid_body = rb_opt
+                match ctx.engine.set_object_data(od) {
+                    .Ok(_) => (),
+                    .Err(_) => ()
+                }
+            }
+            .None => ()
+        }
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "objects", ba_commands.jv.str_list_v(["Ball", "Floor"]))
+        ba_commands.jv.set(mut p, "frame_start", ba_commands.jv.i64_v(1i64))
+        ba_commands.jv.set(mut p, "frame_end", ba_commands.jv.i64_v(12i64))
+        ba_commands.jv.set(mut p, "to_keyframes", ba_commands.jv.bool_v(true))
+        ba_commands.jv.set(mut p, "overwrite", ba_commands.jv.bool_v(true))
+        match wire_dispatch(reg, "rigid.solve", p, mut ctx) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.bound_action(boh) {
+            .Ok(.Some(_)) => (),
+            _ => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.frame_set(12i32) {
+            .Ok(_) => (),
+            .Err(_) => ()
+        }
+        match ctx.engine.depsgraph_update() {
+            .Ok(_) => (),
+            .Err(_) => ()
+        }
+        let final_z = match ctx.engine.object_data("Ball") {
+            .Some(od) => od.location[2],
+            .None => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        assert final_z < 4.9f32
+        assert final_z > 0.2f32
+        let floor_z = match ctx.engine.object_data("Floor") {
+            .Some(od) => od.location[2],
+            .None => -99.0f32
+        }
+        assert std.f32.abs(floor_z - (-0.5f32)) < 0.001f32
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "bake maps writes normal ao position png with coverage" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("bake-maps")
+        let ctx = match open_ctx(dir) {
+            .Ok(c) => c,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let reg = ba_commands.HandlerRegistry.new()
+        let lm = match ctx.engine.create(.Mesh, "BakeLow") {
+            .Ok(h) => h,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.mesh_replace(lm, cube_geom(2.0f32, [0.0f32, 0.0f32, 0.0f32])) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        attach_uv_grid(mut ctx, lm, 12u64, "UVMap")
+        match ctx.engine.create_object("BakeLow", .Some(lm)) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let hm = match ctx.engine.create(.Mesh, "BakeHigh") {
+            .Ok(h) => h,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.mesh_replace(hm, cube_geom(2.1f32, [0.0f32, 0.0f32, 0.0f32])) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        attach_uv_grid(mut ctx, hm, 12u64, "UVMap")
+        match ctx.engine.create_object("BakeHigh", .Some(hm)) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let maps_dir = ba_commands.path.join(dir, "maps")
+        match ba_commands.path.ensure_parent(ba_commands.path.join(maps_dir, "f")) {
+            .Ok(_) => (),
+            .Err(_) => ()
+        }
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "low", ba_commands.jv.str_v("BakeLow"))
+        ba_commands.jv.set(mut p, "high", ba_commands.jv.str_v("BakeHigh"))
+        ba_commands.jv.set(mut p, "directory", ba_commands.jv.str_v(maps_dir))
+        ba_commands.jv.set(mut p, "maps", ba_commands.jv.str_list_v(["normal", "ao", "object_normal"]))
+        ba_commands.jv.set(mut p, "resolution", ba_commands.jv.i64_v(32i64))
+        ba_commands.jv.set(mut p, "format", ba_commands.jv.str_v("png8"))
+        let res = match wire_dispatch(reg, "bake.maps", p, mut ctx) {
+            .Ok(v) => v,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let all_s = result_strings(res)
+        let png_count = 0u64
+        for s in all_s {
+            if has_png_suffix(s) {
+                let full = s.clone()
+                if !ba_commands.path.is_abs(s) {
+                    full = ba_commands.path.join(maps_dir, s)
+                }
+                match read_file(full) {
+                    .Some(pb) => {
+                        assert ba_commands.codec.img.is_png(pb.view_of())
+                        match ba_commands.codec.img.png_dims(pb.view_of()) {
+                            .Ok((w, h)) => {
+                                assert w > 0u32
+                                assert h > 0u32
+                            }
+                            .Err(_) => { assert false }
+                        }
+                        png_count = png_count + 1u64
+                    }
+                    .None => ()
+                }
+            }
+        }
+        assert png_count >= 3u64
+        match find_num(res, ["coverage", "coverage_pct", "hit_pct", "covered_pct", "coverage_ratio"]) {
+            .Some(c) => assert c > 0.0f64,
+            .None => assert false
+        }
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "bake cycles writes texels and bytes" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("bake-cycles")
+        let ctx = match open_ctx(dir) {
+            .Ok(c) => c,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let reg = ba_commands.HandlerRegistry.new()
+        match ctx.engine.create(.Material, "BakeMat") {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let mh = match ctx.engine.create(.Mesh, "BakeCyc") {
+            .Ok(h) => h,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.mesh_replace(mh, cube_geom(1.0f32, [0.0f32, 0.0f32, 0.0f32])) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        attach_uv_grid(mut ctx, mh, 12u64, "UVMap")
+        attach_material_name(mut ctx, mh, "BakeMat")
+        match ctx.engine.create_object("BakeCyc", .Some(mh)) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let out_path = ba_commands.path.join(dir, "bake_cyc.png")
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "object", ba_commands.jv.str_v("BakeCyc"))
+        ba_commands.jv.set(mut p, "type", ba_commands.jv.str_v("DIFFUSE"))
+        ba_commands.jv.set(mut p, "width", ba_commands.jv.i64_v(16i64))
+        ba_commands.jv.set(mut p, "height", ba_commands.jv.i64_v(16i64))
+        ba_commands.jv.set(mut p, "samples", ba_commands.jv.i64_v(1i64))
+        ba_commands.jv.set(mut p, "margin", ba_commands.jv.i64_v(4i64))
+        ba_commands.jv.set(mut p, "uv_map", ba_commands.jv.str_v("UVMap"))
+        ba_commands.jv.set(mut p, "path", ba_commands.jv.str_v(out_path))
+        ba_commands.jv.set(mut p, "format", ba_commands.jv.str_v("png8"))
+        let res = match wire_dispatch(reg, "bake.cycles", p, mut ctx) {
+            .Ok(v) => v,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let texels = num_top(res, ["texels", "texel_count", "texel_count"])
+        match texels {
+            .Some(t) => assert t > 0.0f64,
+            .None => assert false
+        }
+        let bytes = num_top(res, ["bytes", "byte_count", "size"])
+        match bytes {
+            .Some(b) => assert b > 0.0f64,
+            .None => assert false
+        }
+        if ba_commands.physics.host.handles("bake") {
+            let sp = ba_commands.jv.obj()
+            ba_commands.jv.set(mut sp, "objects", ba_commands.jv.str_list_v(["BakeCyc"]))
+            match ba_commands.physics.host.dispatch(mut ctx, "bake", sp) {
+                .Ok(_) => (),
+                .Err(_) => ()
+            }
+        }
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "bake physics and clear removes caches restores visibility and ignores escape" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("bake-phys")
+        let ctx = match open_ctx(dir) {
+            .Ok(c) => c,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let reg = ba_commands.HandlerRegistry.new()
+        let mh = match ctx.engine.create(.Mesh, "BakeCloth") {
+            .Ok(h) => h,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let pos = Vec.new<[f32; 3]>()
+        pos.push([-1.0f32, -1.0f32, 0.0f32])
+        pos.push([-1.0f32, 1.0f32, 0.0f32])
+        pos.push([1.0f32, -1.0f32, 0.0f32])
+        pos.push([1.0f32, 1.0f32, 0.0f32])
+        let tris = Vec.new<[u32; 3]>()
+        tris.push([0u32, 1u32, 2u32])
+        tris.push([2u32, 1u32, 3u32])
+        match ctx.engine.mesh_replace(mh, ba_commands.dom.MeshGeometry.from_triangles(pos, tris)) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let oh = match ctx.engine.create_object("BakeCloth", .Some(mh)) {
+            .Ok(h) => h,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.create_modifier(oh, "CLOTH", "Cloth") {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "objects", ba_commands.jv.str_list_v(["BakeCloth"]))
+        ba_commands.jv.set(mut p, "frame_start", ba_commands.jv.i64_v(1i64))
+        ba_commands.jv.set(mut p, "frame_end", ba_commands.jv.i64_v(2i64))
+        ba_commands.jv.set(mut p, "to_keyframes", ba_commands.jv.bool_v(false))
+        ba_commands.jv.set(mut p, "overwrite", ba_commands.jv.bool_v(true))
+        let bres = match wire_dispatch(reg, "bake.physics", p, mut ctx) {
+            .Ok(v) => v,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match num_top(bres, ["baked", "count"]) {
+            .Some(n) => assert n >= 1.0f64,
+            .None => assert false
+        }
+        let cache_files = Vec.new<str>()
+        for s in result_strings(bres) {
+            if ba_commands.path.is_file(s) {
+                cache_files.push(s.clone())
+            }
+        }
+        if cache_files.len() == 0u64 {
+            let found = ext_files(dir, "bphys", 4u64)
+            for f in found {
+                cache_files.push(f.clone())
+            }
+        }
+        assert cache_files.len() >= 1u64
+        let cp = ba_commands.jv.obj()
+        ba_commands.jv.set(mut cp, "all", ba_commands.jv.bool_v(true))
+        let cres = match wire_dispatch(reg, "bake.clear", cp, mut ctx) {
+            .Ok(v) => v,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match num_top(cres, ["cleared_count", "count", "cleared"]) {
+            .Some(n) => assert n >= 1.0f64,
+            .None => assert false
+        }
+        for cf in cache_files {
+            assert !ba_commands.path.exists(cf)
+        }
+        let cf0 = ext_files(dir, "bphys", 4u64)
+        match ctx.engine.modifiers(oh) {
+            .Ok(mods) => {
+                for md in mods {
+                    assert (match ctx.engine.get_json(md, "show_viewport") { .Ok(v) => v.as_bool() == .Some(true), .Err(_) => false })
+                    assert (match ctx.engine.get_json(md, "show_render") { .Ok(v) => v.as_bool() == .Some(true), .Err(_) => false })
+                }
+            }
+            .Err(_) => ()
+        }
+        let p2 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p2, "objects", ba_commands.jv.str_list_v(["BakeCloth"]))
+        ba_commands.jv.set(mut p2, "frame_start", ba_commands.jv.i64_v(1i64))
+        ba_commands.jv.set(mut p2, "frame_end", ba_commands.jv.i64_v(2i64))
+        ba_commands.jv.set(mut p2, "to_keyframes", ba_commands.jv.bool_v(false))
+        ba_commands.jv.set(mut p2, "overwrite", ba_commands.jv.bool_v(true))
+        let bres2 = match wire_dispatch(reg, "bake.physics", p2, mut ctx) {
+            .Ok(v) => v,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let cache2 = Vec.new<str>()
+        for s in result_strings(bres2) {
+            if ba_commands.path.is_file(s) {
+                cache2.push(s.clone())
+            }
+        }
+        if cache2.len() == 0u64 {
+            for f in ext_files(dir, "bphys", 4u64) {
+                cache2.push(f.clone())
+            }
+        }
+        assert cache2.len() >= 1u64
+        let cf_first = cache2[0]
+        let esc_path = ba_commands.path.join(dir, "escape.bphys")
+        match ba_commands.path.parent(cf_first) {
+            .Some(cdir) => {
+                match ba_commands.path.parent(cdir) {
+                    .Some(pdir) => {
+                        esc_path = ba_commands.path.join(pdir, "escape.bphys")
+                    }
+                    .None => ()
+                }
+            }
+            .None => ()
+        }
+        match ba_commands.path.write_text(esc_path, "escape") {
+            .Ok(_) => (),
+            .Err(_) => ()
+        }
+        match ctx.engine.active_scene() {
+            .Ok(sh) => {
+                let t1 = tamper_prop_on(mut ctx.engine, sh, "ba_native_bakes", "../escape.bphys")
+                let _t = t1
+            }
+            .Err(_) => ()
+        }
+        let tp = tamper_prop_on(mut ctx.engine, oh, "ba_native_bakes", "../escape.bphys")
+        let _tp = tp
+        let cp2 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut cp2, "all", ba_commands.jv.bool_v(true))
+        match wire_dispatch(reg, "bake.clear", cp2, mut ctx) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        assert ba_commands.path.exists(esc_path)
+        match ba_commands.path.read_text(esc_path) {
+            .Ok(t) => assert t == "escape",
+            .Err(_) => { assert false }
+        }
+        let _unused_cf0 = cf0
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "wire mesh evaluate and gpu service availability" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("eval-gpu")
+        let ctx = match open_ctx(dir) {
+            .Ok(c) => c,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let reg = ba_commands.HandlerRegistry.new()
+        let mh = match ctx.engine.create(.Mesh, "EvalCube") {
+            .Ok(h) => h,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.mesh_replace(mh, cube_geom(1.0f32, [0.0f32, 0.0f32, 0.0f32])) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        match ctx.engine.create_object("EvalCube", .Some(mh)) {
+            .Ok(_) => (),
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "objects", ba_commands.jv.str_list_v(["EvalCube"]))
+        ba_commands.jv.set(mut p, "apply", ba_commands.jv.bool_v(false))
+        let res = match wire_dispatch(reg, "mesh.evaluate", p, mut ctx) {
+            .Ok(v) => v,
+            .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
+        }
+        let results = ba_commands.jv.items(ba_commands.jv.get_or_null(res, "results"))
+        assert results.len() >= 1u64
+        let avail = ba_commands.svc.gpu_geom.EvalGpuSvc.available()
+        assert !avail
+        let gavail = ba_commands.svc.gpu_geom.BakeGpuSvc.available_gpu()
+        let _g = gavail
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}

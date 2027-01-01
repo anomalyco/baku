@@ -1,0 +1,13 @@
+Package {
+    name: "ba_commands"
+    version: "0.7.5"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "ba_protocol", caps: [.Env, .Fs, .Clock] }
+        Dep { name: "ba_spec" }
+        Dep { name: "ba_ui_rpc" }
+        Dep { name: "ba_supervisor", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random] }
+        Dep { name: "ba_farm", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler] }
+    ]
+}

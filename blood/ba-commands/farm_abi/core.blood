@@ -1,0 +1,893 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.farm_abi
+
+pub const MAX_PEERS: u64 = ba_farm.MAX_PEERS
+pub const MAX_SIDE: u32 = ba_farm.MAX_SIDE
+pub const WORKER_FILE_BYTES: u64 = ba_farm.WORKER_FILE_BYTES
+pub const WORKER_SCRATCH_BYTES: u64 = ba_farm.WORKER_SCRATCH_BYTES
+pub const MAX_SCENE_BYTES: u64 = ba_farm.MAX_SCENE_BYTES
+pub const linked_MAX_INDEX: u64 = 2097152u64
+
+pub struct Worker {
+    pub id: str
+    pub hostname: str
+    pub label: str
+    pub state: str
+    pub device: ba_farm.Device
+    pub target: str
+    pub has_blood: bool
+    pub extensions: Vec<ba_farm.InstalledExt>
+}
+
+pub struct OfflineWorker {
+    pub id: str
+    pub hostname: str
+    pub label: str
+}
+
+pub struct Roster {
+    pub workers: Vec<Worker>
+    pub aliases: Vec<(str, str)>
+    pub offline: Vec<OfflineWorker>
+}
+
+pub enum Outcome {
+    Local { reason: str }
+    Complete
+    HomeOnly { value: std.json.Value }
+    Mixed { device: ba_farm.Device }
+}
+
+pub trait RenderLane {
+    fn scene_label(l: Self) -> Option<str> {
+        .None
+    }
+    fn render(mut l: Self, unit: ba_farm.Unit) -> Result<Vec<u8>, ba_protocol.CommandError>
+    fn verified(mut l: Self, unit: ba_farm.Unit, png: [u8], elapsed_ms: u64) -> Result<(), ba_protocol.CommandError>
+}
+
+pub fn device_from_backend(s: str) -> Option<ba_farm.Device> {
+    match s {
+        "CPU" => .Some(ba_farm.Device.Cpu),
+        "OPTIX" => .Some(ba_farm.Device.Optix),
+        "CUDA" => .Some(ba_farm.Device.Cuda),
+        "HIP" => .Some(ba_farm.Device.Hip),
+        "ONEAPI" => .Some(ba_farm.Device.Oneapi),
+        "METAL" => .Some(ba_farm.Device.Metal),
+        _ => .None
+    }
+}
+
+pub fn device_backend(d: ba_farm.Device) -> str {
+    match d {
+        .Cpu => "CPU",
+        .Optix => "OPTIX",
+        .Cuda => "CUDA",
+        .Hip => "HIP",
+        .Oneapi => "ONEAPI",
+        .Metal => "METAL"
+    }
+}
+
+pub fn calibration_from_str(s: str) -> Option<ba_farm.Calibration> {
+    if ba_commands.jv.eq_ci(s, "default") {
+        return .Some(ba_farm.Calibration.Default)
+    }
+    if ba_commands.jv.eq_ci(s, "strict") {
+        return .Some(ba_farm.Calibration.Strict)
+    }
+    if ba_commands.jv.eq_ci(s, "off") {
+        return .Some(ba_farm.Calibration.Off)
+    }
+    .None
+}
+
+pub fn calibration_as_str(c: ba_farm.Calibration) -> str {
+    match c {
+        .Default => "default",
+        .Strict => "strict",
+        .Off => "off"
+    }
+}
+
+pub fn recipe_dimensions(r: ba_farm.Recipe) -> Option<[u32; 2]> {
+    let max_pct: u32 = 32767u32
+    if r.percentage < 1u32 || r.percentage > max_pct {
+        return .None
+    }
+    if r.samples < 1u32 || r.samples > 16777216u32 {
+        return .None
+    }
+    let max_side: u32 = ba_farm.MAX_SIDE
+    if r.width < 1u32 || r.width > max_side {
+        return .None
+    }
+    if r.height < 1u32 || r.height > max_side {
+        return .None
+    }
+    let w64: u64 = (r.width.to_u64() * r.percentage.to_u64()) / 100u64
+    let h64: u64 = (r.height.to_u64() * r.percentage.to_u64()) / 100u64
+    let max_side64: u64 = max_side.to_u64()
+    if w64 < 1u64 || w64 > max_side64 {
+        return .None
+    }
+    if h64 < 1u64 || h64 > max_side64 {
+        return .None
+    }
+    .Some([w64.to_u32(), h64.to_u32()])
+}
+
+pub fn is_home(selector: str) -> bool {
+    ba_commands.jv.eq_ci(selector, "home") || ba_commands.jv.eq_ci(selector, "local")
+}
+
+pub fn Roster.from_svc(r: ba_commands.svc.types.FarmRoster) -> Roster {
+    let workers = Vec.new<Worker>()
+    let n: u64 = r.workers.len()
+    let i: u64 = 0
+    while i < n {
+        let w_opt: Option<ba_commands.svc.types.FarmWorkerInfo> = r.workers.get_cloned(i)
+        if w_opt is .Some(w) {
+            let exts = Vec.new<ba_farm.InstalledExt>()
+            let j: u64 = 0
+            while j < w.extensions.len() {
+                let e_opt: Option<str> = w.extensions.get_cloned(j)
+                if e_opt is .Some(e) {
+                    exts.push(ba_farm.InstalledExt { id: e, version: "", blake3: ba_farm.ZERO_HASH32 })
+                }
+                j = j + 1u64
+            }
+            let dev: ba_farm.Device = match device_from_any(w.device) {
+                .Some(d) => d,
+                .None => ba_farm.Device.Cpu
+            }
+            workers.push(Worker {
+                id: w.id,
+                hostname: w.hostname,
+                label: w.label,
+                state: w.state,
+                device: dev,
+                target: w.target,
+                has_blood: w.has_blood,
+                extensions: exts
+            })
+        }
+        i = i + 1u64
+    }
+    let aliases = Vec.new<(str, str)>()
+    let an: u64 = r.aliases.len()
+    let ai: u64 = 0
+    while ai < an {
+        let a_opt: Option<(str, str)> = r.aliases.get_cloned(ai)
+        if a_opt is .Some(a) {
+            aliases.push(a)
+        }
+        ai = ai + 1u64
+    }
+    let offline = Vec.new<OfflineWorker>()
+    let on: u64 = r.offline.len()
+    let oi: u64 = 0
+    while oi < on {
+        let o_opt: Option<ba_commands.svc.types.FarmOfflineWorker> = r.offline.get_cloned(oi)
+        if o_opt is .Some(o) {
+            offline.push(OfflineWorker { id: o.id, hostname: o.hostname, label: o.label })
+        }
+        oi = oi + 1u64
+    }
+    Roster { workers: workers, aliases: aliases, offline: offline }
+}
+
+pub fn Roster.from_ba_farm(r: ba_farm.Roster) -> Roster {
+    let workers = Vec.new<Worker>()
+    let n: u64 = r.workers.len()
+    let i: u64 = 0
+    while i < n {
+        let w_opt: Option<ba_farm.WorkerSummary> = r.workers.get_cloned(i)
+        if w_opt is .Some(w) {
+            workers.push(Worker {
+                id: w.id,
+                hostname: w.hostname,
+                label: w.label,
+                state: w.state,
+                device: w.device,
+                target: w.target,
+                has_blood: w.has_blood,
+                extensions: w.extensions
+            })
+        }
+        i = i + 1u64
+    }
+    let aliases = Vec.new<(str, str)>()
+    let an: u64 = r.aliases.len()
+    let ai: u64 = 0
+    while ai < an {
+        let a_opt: Option<ba_farm.RosterAlias> = r.aliases.get_cloned(ai)
+        if a_opt is .Some(a) {
+            let pair: (str, str) = (a.name, a.id)
+            aliases.push(pair)
+        }
+        ai = ai + 1u64
+    }
+    let offline = Vec.new<OfflineWorker>()
+    let on: u64 = r.offline.len()
+    let oi: u64 = 0
+    while oi < on {
+        let o_opt: Option<ba_farm.OfflineWorker> = r.offline.get_cloned(oi)
+        if o_opt is .Some(o) {
+            offline.push(OfflineWorker { id: o.id, hostname: o.hostname, label: o.label })
+        }
+        oi = oi + 1u64
+    }
+    Roster { workers: workers, aliases: aliases, offline: offline }
+}
+
+pub fn Roster.resolve(r: Roster, selector: str) -> Result<Worker, ba_protocol.CommandError> {
+    if is_home(selector) {
+        let exts = Vec.new<ba_farm.InstalledExt>()
+        return .Ok(Worker {
+            id: "home",
+            hostname: "home",
+            label: "Home",
+            state: "idle",
+            device: ba_farm.Device.Cpu,
+            target: "",
+            has_blood: true,
+            extensions: exts
+        })
+    }
+    let prefix: bool = is_hex_prefix_selector(selector)
+    let alias_ids = Vec.new<str>()
+    let an: u64 = r.aliases.len()
+    let ai: u64 = 0
+    while ai < an {
+        let a_opt: Option<(str, str)> = r.aliases.get_cloned(ai)
+        if a_opt is .Some(a) {
+            if ba_commands.jv.eq_ci(a.0, selector) {
+                alias_ids.push(a.1)
+            }
+        }
+        ai = ai + 1u64
+    }
+    let matches = Vec.new<Worker>()
+    let n: u64 = r.workers.len()
+    let i: u64 = 0
+    while i < n {
+        let w_opt: Option<Worker> = r.workers.get_cloned(i)
+        if w_opt is .Some(w) {
+            let hit: bool = selector_hits(selector, prefix, alias_ids, w.id, w.hostname, w.label)
+            if hit {
+                matches.push(w)
+            }
+        }
+        i = i + 1u64
+    }
+    if matches.len() == 0u64 {
+        let offline_matches = Vec.new<OfflineWorker>()
+        let on: u64 = r.offline.len()
+        let oi: u64 = 0
+        while oi < on {
+            let o_opt: Option<OfflineWorker> = r.offline.get_cloned(oi)
+            if o_opt is .Some(o) {
+                let hit: bool = selector_hits(selector, prefix, alias_ids, o.id, o.hostname, o.label)
+                if hit {
+                    offline_matches.push(o)
+                }
+            }
+            oi = oi + 1u64
+        }
+        if offline_matches.len() == 0u64 {
+            let detail: std.json.Value = detail_reason("unknown_offline_or_unauthorized")
+            return .Err(r.error(mut detail))
+        }
+        if offline_matches.len() == 1u64 {
+            let o_opt: Option<OfflineWorker> = offline_matches.get_cloned(0)
+            if o_opt is .Some(o) {
+                let detail: std.json.Value = detail_reason_worker("worker_offline", o.id)
+                return .Err(r.error(mut detail))
+            }
+        }
+        let mid = Vec.new<str>()
+        let j: u64 = 0
+        while j < offline_matches.len() {
+            let o_opt: Option<OfflineWorker> = offline_matches.get_cloned(j)
+            if o_opt is .Some(o) {
+                mid.push(o.id)
+            }
+            j = j + 1u64
+        }
+        let detail: std.json.Value = detail_reason_matches("ambiguous_worker", mid)
+        return .Err(r.error(mut detail))
+    }
+    if matches.len() == 1u64 {
+        let w_opt: Option<Worker> = matches.get_cloned(0)
+        if w_opt is .Some(w) {
+            if w.state == "idle" {
+                return .Ok(w)
+            }
+            let detail: std.json.Value = detail_reason_worker("worker_busy", w.id)
+            return .Err(r.error(mut detail))
+        }
+    }
+    let mid = Vec.new<str>()
+    let j: u64 = 0
+    while j < matches.len() {
+        let w_opt: Option<Worker> = matches.get_cloned(j)
+        if w_opt is .Some(w) {
+            mid.push(w.id)
+        }
+        j = j + 1u64
+    }
+    let detail: std.json.Value = detail_reason_matches("ambiguous_worker", mid)
+    return .Err(r.error(mut detail))
+}
+
+pub fn Roster.error(r: Roster, mut detail: std.json.Value) -> ba_protocol.CommandError {
+    let ids = Vec.new<str>()
+    ids.push("home")
+    let n: u64 = r.workers.len()
+    let i: u64 = 0
+    while i < n {
+        let w_opt: Option<Worker> = r.workers.get_cloned(i)
+        if w_opt is .Some(w) {
+            ids.push(w.id)
+        }
+        i = i + 1u64
+    }
+    let ids_joined: str = join_str(ids, ", ")
+    let ids_view = ids.view_of()
+    let ids_val: std.json.Value = ba_commands.jv.str_list_v(ids_view)
+    ba_commands.jv.set(mut detail, "available_workers", move ids_val)
+    let reason: str = match ba_commands.jv.str_at(detail, "reason") {
+        .Some(s) => s.clone(),
+        .None => "worker_unavailable"
+    }
+    let message: str = match ba_commands.jv.str_at(detail, "detail") {
+        .Some(s) => s.clone(),
+        .None => reason_message(reason)
+    }
+    let msg: str = "Cannot render on requested worker: $message. Available workers: $ids_joined"
+    let hint: str = match reason {
+        "asset_outside_root" => "Sensitive credential, Baku state, or system paths cannot be shared with farm workers.",
+        "library_override" => "Linked library overrides require a bundled export; check the linked .blend paths.",
+        "missing_data" => "Restore missing libraries and assets, then reopen the shot.",
+        _ => "Check ba status and the session grant; use an unambiguous worker ID."
+    }
+    let detail_owned: std.json.Value = detail.clone()
+    ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, msg)
+        .with_hint(hint)
+        .with_details(detail_owned)
+}
+
+pub fn encode_run_spec_le(spec: ba_farm.RunSpec) -> Result<Vec<u8>, str> {
+    .Ok(ba_farm.cb_encode_run_spec(spec))
+}
+
+pub fn decode_run_spec_le(data: [u8]) -> Result<ba_farm.RunSpec, str> {
+    let r: Result<ba_farm.RunSpec, ba_farm.FarmError> = try ba_farm.cb_decode_run_spec(data)
+    match r {
+        .Ok(spec) => .Ok(spec),
+        .Err(e) => .Err(ba_farm.FarmError.format(e)),
+    }
+}
+
+pub fn linked_portable(name: str) -> bool {
+    ba_farm.linked_name_portable(name)
+}
+
+pub fn linked_validate(idx: ba_farm.LinkedIndex, payload: u64) -> Result<(), str> {
+    if idx.files.len() == 0u64 || idx.files.len() > ba_farm.linked_MAX_FILES.to_u64() || payload > ba_farm.MAX_SCENE_BYTES {
+        return .Err("invalid asset count or size")
+    }
+    let names: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    let remaining: u64 = payload
+    remaining = linked_validate_entry(mut names, idx.scene, idx.scene_len, remaining)?
+    let i: u64 = 0
+    while i < idx.files.len() {
+        let e_opt: Option<ba_farm.LinkedEntry> = idx.files.get_cloned(i)
+        let .Some(e) = e_opt else { return .Err("invalid or duplicate linked asset") }
+        remaining = linked_validate_entry(mut names, e.name, e.len, remaining)?
+        i = i + 1u64
+    }
+    if remaining != 0u64 {
+        return .Err("unindexed linked asset bytes")
+    }
+    .Ok(())
+}
+
+pub fn linked_encode(idx: ba_farm.LinkedIndex, payload: u64) -> Result<Vec<u8>, str> {
+    linked_validate(idx, payload)?
+    let footer: Vec<u8> = ba_farm.linked_index_encode(idx, true)
+    if footer.len() > linked_MAX_INDEX + 12u64 {
+        return .Err("linked index too large")
+    }
+    .Ok(footer)
+}
+
+pub fn linked_parse(bytes: [u8]) -> Result<Option<ba_farm.LinkedIndex>, str> {
+    let r: Result<Option<ba_farm.LinkedIndex>, ba_farm.FarmError> = try ba_farm.linked_index_parse(bytes)
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(ba_farm.FarmError.format(e))
+    }
+}
+
+pub fn linked_append_bundle(mut out: Vec<u8>, idx: ba_farm.LinkedIndex) -> Result<(), str> {
+    let payload: u64 = out.len()
+    let footer: Vec<u8> = linked_encode(idx, payload)?
+    let i: u64 = 0
+    while i < footer.len() {
+        let b_opt: Option<u8> = footer.get_cloned(i)
+        if b_opt is .Some(b) {
+            out.push(b)
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+pub fn linked_unlinked_len(bytes: [u8]) -> u64 {
+    let total: u64 = bytes.len()
+    match linked_parse(bytes) {
+        .Ok(opt) => match opt {
+            .Some(idx) => {
+                let sum: u64 = idx.scene_len
+                let i: u64 = 0
+                while i < idx.files.len() {
+                    let e_opt: Option<ba_farm.LinkedEntry> = idx.files.get_cloned(i)
+                    if e_opt is .Some(e) {
+                        sum = std.u64.saturating_add(sum, e.len)
+                    }
+                    i = i + 1u64
+                }
+                sum
+            },
+            .None => total
+        },
+        .Err(_) => total
+    }
+}
+
+pub fn linked_extract_files(bytes: [u8]) -> Result<Vec<(str, Vec<u8>)>, str> {
+    let out = Vec.new<(str, Vec<u8>)>()
+    let idx_opt: Option<ba_farm.LinkedIndex> = linked_parse(bytes)?
+    let .Some(idx) = idx_opt else { return .Ok(out) }
+    let c: ba_commands.jv.BinCursor = ba_commands.jv.BinCursor.new()
+    c.skip(bytes, idx.scene_len)?
+    let i: u64 = 0
+    while i < idx.files.len() {
+        let e_opt: Option<ba_farm.LinkedEntry> = idx.files.get_cloned(i)
+        let .Some(e) = e_opt else { return .Err("invalid linked index") }
+        let data: Vec<u8> = c.bytes(bytes, e.len)?
+        let pair: (str, Vec<u8>) = (e.name, data)
+        out.push(pair)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn device_from_any(s: str) -> Option<ba_farm.Device> {
+    let up: str = ba_commands.jv.upper(s)
+    match device_from_backend(up) {
+        .Some(d_up) => .Some(d_up),
+        .None => match ba_farm.Device.from_str(s) {
+            .Some(d_s) => .Some(d_s),
+            .None => {
+                let lo: str = ba_commands.jv.lower(s)
+                ba_farm.Device.from_str(lo)
+            }
+        }
+    }
+}
+
+priv fn is_ascii_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_hex_prefix_selector(selector: str) -> bool {
+    if selector.len() < 8u64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < selector.len() {
+        if !is_ascii_hex_byte(selector.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        return b + 32u8
+    }
+    b
+}
+
+priv fn starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn alias_ids_contains_ci(ids: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while i < ids.len() {
+        let s_opt: Option<str> = ids.get_cloned(i)
+        if s_opt is .Some(s) {
+            if ba_commands.jv.eq_ci(s, target) {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn selector_hits(selector: str, prefix: bool, aliases: Vec<str>, id: str, hostname: str, label: str) -> bool {
+    if prefix {
+        return starts_with_ci(id, selector)
+    }
+    if aliases.len() > 0u64 {
+        return alias_ids_contains_ci(aliases, id)
+    }
+    selector.len() > 0u64 && (ba_commands.jv.eq_ci(hostname, selector) || ba_commands.jv.eq_ci(label, selector))
+}
+
+priv fn join_str(items: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < items.len() {
+        let s_opt: Option<str> = items.get_cloned(i)
+        if s_opt is .Some(s) {
+            if i > 0u64 {
+                out.push(sep)
+            }
+            out.push(s)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn reason_message(reason: str) -> str {
+    match reason {
+        "unknown_offline_or_unauthorized" => "unknown, offline or not authorized for this session",
+        "ambiguous_worker" => "ambiguous worker name or ID prefix",
+        "strict_requires_home_comparison" => "strict calibration would require a home frame",
+        "session_not_granted" => "no worker grant for this session",
+        "local_priority" => "worker yielded to local work",
+        _ => reason.clone()
+    }
+}
+
+priv fn obj_set_str(mut obj: std.json.Value, key: str, value: str) {
+    let v: std.json.Value = ba_commands.jv.str_v(value)
+    ba_commands.jv.set(mut obj, key, move v)
+}
+
+priv fn detail_reason(reason: str) -> std.json.Value {
+    let d: std.json.Value = ba_commands.jv.obj()
+    obj_set_str(mut d, "reason", reason)
+    d
+}
+
+priv fn detail_reason_worker(reason: str, worker: str) -> std.json.Value {
+    let d: std.json.Value = detail_reason(reason)
+    obj_set_str(mut d, "worker", worker)
+    d
+}
+
+priv fn detail_reason_matches(reason: str, matches: Vec<str>) -> std.json.Value {
+    let d: std.json.Value = detail_reason(reason)
+    let arr = Vec.new<std.json.Value>()
+    let i: u64 = 0
+    while i < matches.len() {
+        let m_opt: Option<str> = matches.get_cloned(i)
+        if m_opt is .Some(m) {
+            let mv: std.json.Value = ba_commands.jv.str_v(m)
+            arr.push(mv)
+        }
+        i = i + 1u64
+    }
+    let lv: std.json.Value = ba_commands.jv.list_v(move arr)
+    ba_commands.jv.set(mut d, "matches", move lv)
+    d
+}
+
+priv fn u32_len(n: u64, what: str) -> Result<u32, str> {
+    if n > 4294967295u64 {
+        return .Err(what.clone())
+    }
+    .Ok(n.to_u32())
+}
+
+priv fn check_count(c: ba_commands.jv.BinCursor, data: [u8], n: u64, min_elem: u64, what: str) -> Result<(), str> {
+    let rem: u64 = c.remaining(data)
+    let need_opt: Option<u64> = ba_commands.jv.mul_u64(n, min_elem)
+    match need_opt {
+        .Some(need) => {
+            if need > rem {
+                return .Err(what.clone())
+            }
+            .Ok(())
+        },
+        .None => .Err(what.clone())
+    }
+}
+
+priv fn linked_validate_entry(mut names: std.BTreeMap<str, str>, name: str, len: u64, remaining: u64) -> Result<u64, str> {
+    if len == 0u64 || !linked_portable(name) {
+        return .Err("invalid or duplicate linked asset")
+    }
+    let low: str = ba_commands.jv.lower(name)
+    if names.contains(low) {
+        return .Err("invalid or duplicate linked asset")
+    }
+    let low_key: str = low.clone()
+    names.insert(move low, move low_key)
+    if len > remaining {
+        return .Err("invalid linked asset extent")
+    }
+    .Ok(remaining - len)
+}
+
+priv fn encode_provenance_str(p: ba_farm.ExtProvenance) -> str {
+    let obj: std.json.Value = ba_commands.jv.obj()
+    obj_set_str(mut obj, "id", p.id)
+    obj_set_str(mut obj, "version", p.version)
+    let ids_json = Vec.new<std.json.Value>()
+    let ei: u64 = 0
+    while ei < p.eval_ids.len() {
+        let e_opt: Option<str> = p.eval_ids.get_cloned(ei)
+        if e_opt is .Some(eid) {
+            let ev: std.json.Value = ba_commands.jv.str_v(eid)
+            ids_json.push(ev)
+        }
+        ei = ei + 1u64
+    }
+    let ids_val: std.json.Value = ba_commands.jv.list_v(move ids_json)
+    ba_commands.jv.set(mut obj, "eval_ids", move ids_val)
+    obj_set_str(mut obj, "source", p.source)
+    obj_set_str(mut obj, "repository", p.repository)
+    obj_set_str(mut obj, "commit", p.commit)
+    match p.blake3 {
+        .Some(h) => {
+            let hx: str = ba_commands.jv.hex_32(h.raw)
+            obj_set_str(mut obj, "blake3", hx)
+        },
+        .None => {
+            let nv: std.json.Value = ba_commands.jv.null_v()
+            ba_commands.jv.set(mut obj, "blake3", move nv)
+        }
+    }
+    let rel_json = Vec.new<std.json.Value>()
+    let ri: u64 = 0
+    while ri < p.releases.len() {
+        let r_opt: Option<ba_farm.ExtRelease> = p.releases.get_cloned(ri)
+        if r_opt is .Some(rel) {
+            let ro: std.json.Value = ba_commands.jv.obj()
+            obj_set_str(mut ro, "target", rel.target)
+            obj_set_str(mut ro, "url", rel.url)
+            rel_json.push(ro)
+        }
+        ri = ri + 1u64
+    }
+    let rel_val: std.json.Value = ba_commands.jv.list_v(move rel_json)
+    ba_commands.jv.set(mut obj, "releases", move rel_val)
+    let arr: std.json.Value = ba_commands.jv.arr()
+    ba_commands.jv.push(mut arr, move obj)
+    ba_commands.jv.encode(arr)
+}
+
+priv fn req_json_str(v: std.json.Value, key: str) -> Result<str, str> {
+    match ba_commands.jv.str_at(v, key) {
+        .Some(s) => .Ok(s.clone()),
+        .None => .Err("missing extension provenance field: $key")
+    }
+}
+
+priv fn decode_str_list(v: std.json.Value, key: str) -> Result<Vec<str>, str> {
+    let out = Vec.new<str>()
+    let val_opt: Option<std.json.Value> = ba_commands.jv.get(v, key)
+    let .Some(val) = val_opt else { return .Err("missing extension provenance field: $key") }
+    let items: Vec<std.json.Value> = ba_commands.jv.items(val)
+    let i: u64 = 0
+    while i < items.len() {
+        let it_opt: Option<std.json.Value> = items.get_cloned(i)
+        let .Some(it) = it_opt else { return .Err("invalid extension provenance list") }
+        match it {
+            .Str { value } => out.push(value),
+            _ => return .Err("invalid extension provenance list")
+        }
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn decode_releases(v: std.json.Value, key: str) -> Result<Vec<ba_farm.ExtRelease>, str> {
+    let out = Vec.new<ba_farm.ExtRelease>()
+    let val_opt: Option<std.json.Value> = ba_commands.jv.get(v, key)
+    let .Some(val) = val_opt else { return .Ok(out) }
+    let items: Vec<std.json.Value> = ba_commands.jv.items(val)
+    let i: u64 = 0
+    while i < items.len() {
+        let it_opt: Option<std.json.Value> = items.get_cloned(i)
+        let .Some(it) = it_opt else { return .Err("invalid extension provenance releases") }
+        let target: str = req_json_str(it, "target")?
+        let url: str = req_json_str(it, "url")?
+        out.push(ba_farm.ExtRelease { target: target, url: url })
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn opt_hex_hash32(v: std.json.Value, key: str) -> Result<Option<ba_farm.Hash32>, str> {
+    let val_opt: Option<std.json.Value> = ba_commands.jv.get(v, key)
+    let .Some(val) = val_opt else { return .Ok(.None) }
+    match val {
+        .Null => .Ok(.None),
+        .Str { value } => {
+            let dec: Result<Vec<u8>, str> = ba_commands.jv.hex_decode(value)
+            let bytes: Vec<u8> = match dec {
+                .Ok(b) => b,
+                .Err(_) => return .Err("invalid extension provenance blake3")
+            }
+            if bytes.len() != 32u64 {
+                return .Err("invalid extension provenance blake3")
+            }
+            let bv = bytes.view_of()
+            let c: ba_commands.jv.BinCursor = ba_commands.jv.BinCursor.new()
+            let arr_res: Result<[u8; 32], str> = c.arr32(bv)
+            let raw: [u8; 32] = match arr_res {
+                .Ok(a) => a,
+                .Err(_) => return .Err("invalid extension provenance blake3")
+            }
+            .Ok(.Some(ba_farm.Hash32 { raw: raw }))
+        },
+        _ => .Err("invalid extension provenance blake3")
+    }
+}
+
+priv fn decode_provenance_value(obj: std.json.Value) -> Result<ba_farm.ExtProvenance, str> {
+    let id: str = req_json_str(obj, "id")?
+    let version: str = req_json_str(obj, "version")?
+    let eval_ids: Vec<str> = decode_str_list(obj, "eval_ids")?
+    let source: str = req_json_str(obj, "source")?
+    let repository: str = req_json_str(obj, "repository")?
+    let commit: str = req_json_str(obj, "commit")?
+    let blake3: Option<ba_farm.Hash32> = opt_hex_hash32(obj, "blake3")?
+    let releases: Vec<ba_farm.ExtRelease> = decode_releases(obj, "releases")?
+    .Ok(ba_farm.ExtProvenance {
+        id: id,
+        version: version,
+        eval_ids: eval_ids,
+        source: source,
+        repository: repository,
+        commit: commit,
+        blake3: blake3,
+        releases: releases
+    })
+}
+
+priv fn decode_provenance_bytes(pb: [u8]) -> Result<ba_farm.ExtProvenance, str> {
+    let parsed: Result<std.json.Value, str> = ba_commands.jv.parse_bytes(pb)
+    let val: std.json.Value = match parsed {
+        .Ok(v) => v,
+        .Err(e) => return .Err("invalid extension provenance: $e")
+    }
+    let is_obj: bool = ba_commands.jv.has(val, "id")
+    let obj: std.json.Value = if is_obj {
+        val
+    } else {
+        let items: Vec<std.json.Value> = ba_commands.jv.items(val)
+        if items.len() == 0u64 {
+            return .Err("invalid extension provenance")
+        }
+        match items.get_cloned(0) {
+            .Some(x) => x,
+            .None => return .Err("invalid extension provenance")
+        }
+    }
+    decode_provenance_value(obj)
+}
+
+priv fn write_ext_spec(mut w: ba_commands.jv.BinWriter, ext: ba_farm.ExtSpec) -> Result<(), str> {
+    w.put_bool(ext.bake_actors)
+    let nreq: u32 = u32_len(ext.required.len(), "BCB1 list length exceeds u32")?
+    w.put_u32_le(nreq)
+    let i: u64 = 0
+    while i < ext.required.len() {
+        let req_opt: Option<ba_farm.ExtRequirement> = ext.required.get_cloned(i)
+        let .Some(req) = req_opt else { return .Err("invalid extension requirement") }
+        w.lp_str(req.id)
+        let neval: u32 = u32_len(req.eval_ids.len(), "BCB1 list length exceeds u32")?
+        w.put_u32_le(neval)
+        let j: u64 = 0
+        while j < req.eval_ids.len() {
+            let e_opt: Option<str> = req.eval_ids.get_cloned(j)
+            let .Some(eid) = e_opt else { return .Err("invalid extension requirement") }
+            w.lp_str(eid)
+            j = j + 1u64
+        }
+        match req.provenance {
+            .Some(p) => {
+                w.put_u8(1u8)
+                let pstr: str = encode_provenance_str(p)
+                w.lp_str(pstr)
+            },
+            .None => {
+                w.put_u8(0u8)
+            }
+        }
+        i = i + 1u64
+    }
+    let nsrc: u32 = u32_len(ext.sources.len(), "BCB1 list length exceeds u32")?
+    w.put_u32_le(nsrc)
+    let k: u64 = 0
+    while k < ext.sources.len() {
+        let s_opt: Option<ba_farm.ExtSource> = ext.sources.get_cloned(k)
+        let .Some(src) = s_opt else { return .Err("invalid extension source") }
+        w.lp_str(src.id)
+        w.lp_str(src.source)
+        w.opt_str(src.target)
+        k = k + 1u64
+    }
+    .Ok(())
+}
+
+priv fn read_ext_spec(mut c: ba_commands.jv.BinCursor, bytes: [u8]) -> Result<ba_farm.ExtSpec, str> {
+    let bake_actors: bool = c.read_bool(bytes)?
+    let nreq_u32: u32 = c.read_u32_le(bytes)?
+    let nreq: u64 = nreq_u32.to_u64()
+    check_count(c, bytes, nreq, 9u64, "BCB1 extension list")?
+    let required = Vec.new<ba_farm.ExtRequirement>()
+    let i: u64 = 0
+    while i < nreq {
+        let req_id: str = c.lp_str(bytes)?
+        let neval_u32: u32 = c.read_u32_le(bytes)?
+        let neval: u64 = neval_u32.to_u64()
+        check_count(c, bytes, neval, 4u64, "BCB1 eval_ids list")?
+        let eval_ids = Vec.new<str>()
+        let j: u64 = 0
+        while j < neval {
+            let eid: str = c.lp_str(bytes)?
+            eval_ids.push(eid)
+            j = j + 1u64
+        }
+        let prov_flag: u8 = c.read_u8(bytes)?
+        let prov: Option<ba_farm.ExtProvenance> = if prov_flag == 0u8 {
+            .None
+        } else if prov_flag == 1u8 {
+            let pb: Vec<u8> = c.lp_bytes(bytes)?
+            let pv = pb.view_of()
+            let p: ba_farm.ExtProvenance = decode_provenance_bytes(pv)?
+            .Some(p)
+        } else {
+            return .Err("invalid extension provenance flag")
+        }
+        required.push(ba_farm.ExtRequirement { id: req_id, eval_ids: eval_ids, provenance: prov })
+        i = i + 1u64
+    }
+    let nsrc_u32: u32 = c.read_u32_le(bytes)?
+    let nsrc: u64 = nsrc_u32.to_u64()
+    check_count(c, bytes, nsrc, 9u64, "BCB1 extension sources")?
+    let sources = Vec.new<ba_farm.ExtSource>()
+    let k: u64 = 0
+    while k < nsrc {
+        let sid: str = c.lp_str(bytes)?
+        let ssrc: str = c.lp_str(bytes)?
+        let stgt: Option<str> = c.opt_str(bytes)?
+        sources.push(ba_farm.ExtSource { id: sid, source: ssrc, target: stgt })
+        k = k + 1u64
+    }
+    .Ok(ba_farm.ExtSpec { required: required, sources: sources, bake_actors: bake_actors })
+}

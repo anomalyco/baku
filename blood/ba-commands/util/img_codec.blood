@@ -1,0 +1,3718 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.codec.img
+
+// Pure-Blood image codecs (PNG, OpenEXR, TGA, TIFF, BMP, QOI), resize,
+// statistics, diffing, contact-sheet compositor and 5x7 bitmap font.
+
+@derive(Copy, Eq)
+pub enum Filter {
+    Nearest,
+    Bilinear,
+    Box,
+    Lanczos3,
+}
+
+pub struct Rgba8 {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+pub struct RgbaF32 {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<f32>,
+}
+
+pub struct ExrChannel {
+    pub name: str,
+    pub values: Vec<f32>,
+    pub half: bool,
+}
+
+pub struct ExrImage {
+    pub width: u32,
+    pub height: u32,
+    pub channels: Vec<ExrChannel>,
+    pub attrs: Vec<(str, str)>,
+}
+
+@derive(Copy)
+pub struct ImageStats {
+    pub width: u32,
+    pub height: u32,
+    pub mean_r: f64,
+    pub mean_g: f64,
+    pub mean_b: f64,
+    pub mean_a: f64,
+    pub mean_luma: f64,
+    pub min_luma: f64,
+    pub max_luma: f64,
+    pub std_luma: f64,
+    pub clipped_pct: f64,
+    pub near_black_pct: f64,
+    pub transparent_pct: f64,
+    pub is_blank: bool,
+    pub is_all_black: bool,
+    pub has_alpha: bool,
+    pub non_finite: u64,
+}
+
+@derive(Copy)
+pub struct DiffStats {
+    pub width: u32,
+    pub height: u32,
+    pub mae: f64,
+    pub rmse: f64,
+    pub psnr: f64,
+    pub ssim: f64,
+    pub max_delta: f64,
+    pub changed_pixels: u64,
+    pub changed_pct: f64,
+    pub mean_luma_a: f64,
+    pub mean_luma_b: f64,
+    pub identical: bool,
+}
+
+pub struct TileInput {
+    pub image: Rgba8,
+    pub label: str,
+}
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+pub struct SheetLayout {
+    pub cols: u32,
+    pub tile_w: u32,
+    pub tile_h: u32,
+    pub gutter: u32,
+    pub label_scale: u32,
+    pub label_position: str,
+    pub title: str,
+    pub bg: [u8; 4],
+    pub fit: bool,
+}
+
+pub struct ComposedSheet {
+    pub image: Rgba8,
+    pub cols: u32,
+    pub rows: u32,
+    pub rects: Vec<Rect>,
+}
+
+// ---------------------------------------------------------------------------
+// Checked size / byte / math helpers
+// ---------------------------------------------------------------------------
+
+priv fn img_checked_add(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b {
+        .None
+    } else {
+        .Some(a + b)
+    }
+}
+
+priv fn img_checked_mul(a: u64, b: u64) -> Option<u64> {
+    if a != 0u64 && b > std.u64.MAX / a {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+priv fn img_rgba8_len(w: u32, h: u32) -> Option<u64> {
+    let n = img_checked_mul(w.to_u64(), h.to_u64()) ?? { return .None }
+    img_checked_mul(n, 4u64)
+}
+
+priv fn img_rgb8_len(w: u32, h: u32) -> Option<u64> {
+    let n = img_checked_mul(w.to_u64(), h.to_u64()) ?? { return .None }
+    img_checked_mul(n, 3u64)
+}
+
+priv fn img_f32_len(w: u32, h: u32) -> Option<u64> {
+    let n = img_checked_mul(w.to_u64(), h.to_u64()) ?? { return .None }
+    img_checked_mul(n, 4u64)
+}
+
+priv fn img_str_cmp(a: str, b: str) -> Ordering {
+    let la = a.len()
+    let lb = b.len()
+    let n = if la < lb { la } else { lb }
+    let i: u64 = 0u64
+    while i < n {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x < y {
+            return .Less
+        }
+        if x > y {
+            return .Greater
+        }
+        i += 1u64
+    }
+    if la < lb {
+        .Less
+    } else if la > lb {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn img_push_str(mut out: Vec<u8>, s: str) {
+    let b = std.bytes.of_str(s)
+    out.push_bytes(b.view_of())
+}
+
+priv fn img_push_cstr(mut out: Vec<u8>, s: str) {
+    img_push_str(mut out, s)
+    out.push_byte(0u8)
+}
+
+priv fn img_put_u64_le(mut v: Vec<u8>, at: u64, val: u64) {
+    v[at] = (val & 255u64).to_u8()
+    v[at + 1u64] = ((val >> 8u64) & 255u64).to_u8()
+    v[at + 2u64] = ((val >> 16u64) & 255u64).to_u8()
+    v[at + 3u64] = ((val >> 24u64) & 255u64).to_u8()
+    v[at + 4u64] = ((val >> 32u64) & 255u64).to_u8()
+    v[at + 5u64] = ((val >> 40u64) & 255u64).to_u8()
+    v[at + 6u64] = ((val >> 48u64) & 255u64).to_u8()
+    v[at + 7u64] = ((val >> 56u64) & 255u64).to_u8()
+}
+
+priv fn img_u16_to_u8(v: u16) -> u8 {
+    ((v.to_u32() * 255u32 + 32767u32) / 65535u32).to_u8()
+}
+
+priv fn img_round_u8(x: f64) -> u8 {
+    if !std.f64.is_finite(x) {
+        if std.f64.is_nan(x) {
+            return 0u8
+        }
+        if x > 0.0 {
+            return 255u8
+        }
+        return 0u8
+    }
+    let c = if x <= 0.0 { 0.0 } else if x >= 1.0 { 1.0 } else { x }
+    std.f64.round(c * 255.0).to_u8()
+}
+
+priv fn img_clamp01(x: f64) -> f64 {
+    if x <= 0.0 {
+        0.0
+    } else if x >= 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+priv fn img_srgb_encode_f64(v: f64) -> f64 {
+    if v <= 0.0031308 {
+        if v <= 0.0 {
+            return 0.0
+        }
+        return 12.92 * v
+    }
+    1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055
+}
+
+priv fn img_srgb_decode_f64(v: f64) -> f64 {
+    if v <= 0.04045 {
+        if v <= 0.0 {
+            return 0.0
+        }
+        return v / 12.92
+    }
+    std.f64.pow((v + 0.055) / 1.055, 2.4)
+}
+
+priv fn img_luma8_f64(r: u8, g: u8, b: u8) -> f64 {
+    (0.2126 * r.to_f64() + 0.7152 * g.to_f64() + 0.0722 * b.to_f64()) / 255.0
+}
+
+// ---------------------------------------------------------------------------
+// Rgba8
+// ---------------------------------------------------------------------------
+
+pub fn Rgba8.new(width: u32, height: u32) -> Rgba8 {
+    let len = match img_rgba8_len(width, height) {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+    Rgba8 { width: width, height: height, data: Vec.zeroed_u8(len) }
+}
+
+pub fn Rgba8.filled(width: u32, height: u32, px: [u8; 4]) -> Rgba8 {
+    let len = match img_rgba8_len(width, height) {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+    let data = Vec.with_capacity<u8>(len)
+    let n = len / 4u64
+    let i: u64 = 0u64
+    while i < n {
+        data.push(px[0])
+        data.push(px[1])
+        data.push(px[2])
+        data.push(px[3])
+        i += 1u64
+    }
+    Rgba8 { width: width, height: height, data: data }
+}
+
+pub fn Rgba8.get_px(r: Rgba8, x: u32, y: u32) -> [u8; 4] {
+    if x >= r.width || y >= r.height {
+        return [0u8, 0u8, 0u8, 0u8]
+    }
+    let idx = (y.to_u64() * r.width.to_u64() + x.to_u64()) * 4u64
+    [r.data[idx], r.data[idx + 1u64], r.data[idx + 2u64], r.data[idx + 3u64]]
+}
+
+pub fn Rgba8.set_px(mut r: Rgba8, x: u32, y: u32, px: [u8; 4]) {
+    if x >= r.width || y >= r.height {
+        return
+    }
+    let idx = (y.to_u64() * r.width.to_u64() + x.to_u64()) * 4u64
+    r.data[idx] = px[0]
+    r.data[idx + 1u64] = px[1]
+    r.data[idx + 2u64] = px[2]
+    r.data[idx + 3u64] = px[3]
+}
+
+priv fn img_blend_px_vals(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
+    let sa = src[3].to_f64() / 255.0
+    if sa >= 1.0 {
+        return src
+    }
+    if sa <= 0.0 {
+        return dst
+    }
+    let da = dst[3].to_f64() / 255.0
+    let out_a = sa + da * (1.0 - sa)
+    if out_a <= 0.0 {
+        return [0u8, 0u8, 0u8, 0u8]
+    }
+    let sr = src[0].to_f64() / 255.0
+    let sg = src[1].to_f64() / 255.0
+    let sb = src[2].to_f64() / 255.0
+    let dr = dst[0].to_f64() / 255.0
+    let dg = dst[1].to_f64() / 255.0
+    let db = dst[2].to_f64() / 255.0
+    let inv = 1.0 - sa
+    let rr = (sr * sa + dr * da * inv) / out_a
+    let gg = (sg * sa + dg * da * inv) / out_a
+    let bb = (sb * sa + db * da * inv) / out_a
+    [
+        img_round_u8(rr),
+        img_round_u8(gg),
+        img_round_u8(bb),
+        img_round_u8(out_a),
+    ]
+}
+
+pub fn Rgba8.blend_px(mut r: Rgba8, x: u32, y: u32, src: [u8; 4]) {
+    if x >= r.width || y >= r.height {
+        return
+    }
+    let idx = (y.to_u64() * r.width.to_u64() + x.to_u64()) * 4u64
+    let dst = [r.data[idx], r.data[idx + 1u64], r.data[idx + 2u64], r.data[idx + 3u64]]
+    let out = img_blend_px_vals(dst, src)
+    r.data[idx] = out[0]
+    r.data[idx + 1u64] = out[1]
+    r.data[idx + 2u64] = out[2]
+    r.data[idx + 3u64] = out[3]
+}
+
+pub fn Rgba8.crop(r: Rgba8, x: u32, y: u32, w: u32, h: u32) -> Result<Rgba8, str> {
+    let x_end = img_checked_add(x.to_u64(), w.to_u64()) ?? { return .Err("crop region overflows") }
+    let y_end = img_checked_add(y.to_u64(), h.to_u64()) ?? { return .Err("crop region overflows") }
+    if x_end > r.width.to_u64() || y_end > r.height.to_u64() {
+        return .Err("crop region is outside the image")
+    }
+    let len = match img_rgba8_len(w, h) {
+        .Some(v) => v,
+        .None => return .Err("crop dimensions overflow"),
+    }
+    let out = Vec.zeroed_u8(len)
+    if w == 0u32 || h == 0u32 {
+        return .Ok(Rgba8 { width: w, height: h, data: out })
+    }
+    let row_bytes = w.to_u64() * 4u64
+    let src_stride = r.width.to_u64() * 4u64
+    let y_i: u64 = 0u64
+    while y_i < h.to_u64() {
+        let src_off = (y.to_u64() + y_i) * src_stride + x.to_u64() * 4u64
+        let dst_off = y_i * row_bytes
+        let j: u64 = 0u64
+        while j < row_bytes {
+            out[dst_off + j] = r.data[src_off + j]
+            j += 1u64
+        }
+        y_i += 1u64
+    }
+    .Ok(Rgba8 { width: w, height: h, data: out })
+}
+
+pub fn Rgba8.to_f32_linear(r: Rgba8) -> RgbaF32 {
+    let n = img_f32_len(r.width, r.height).unwrap_or(0u64)
+    let data = Vec.with_capacity<f32>(n)
+    let i: u64 = 0u64
+    while i + 3u64 < r.data.len() {
+        let rr = img_srgb_decode_f64(r.data[i].to_f64() / 255.0)
+        let gg = img_srgb_decode_f64(r.data[i + 1u64].to_f64() / 255.0)
+        let bb = img_srgb_decode_f64(r.data[i + 2u64].to_f64() / 255.0)
+        let aa = r.data[i + 3u64].to_f64() / 255.0
+        data.push(rr.to_f32())
+        data.push(gg.to_f32())
+        data.push(bb.to_f32())
+        data.push(aa.to_f32())
+        i += 4u64
+    }
+    RgbaF32 { width: r.width, height: r.height, data: data }
+}
+
+pub fn Rgba8.to_f32_srgb(r: Rgba8) -> RgbaF32 {
+    let n = img_f32_len(r.width, r.height).unwrap_or(0u64)
+    let data = Vec.with_capacity<f32>(n)
+    let i: u64 = 0u64
+    while i + 3u64 < r.data.len() {
+        data.push((r.data[i].to_f64() / 255.0).to_f32())
+        data.push((r.data[i + 1u64].to_f64() / 255.0).to_f32())
+        data.push((r.data[i + 2u64].to_f64() / 255.0).to_f32())
+        data.push((r.data[i + 3u64].to_f64() / 255.0).to_f32())
+        i += 4u64
+    }
+    RgbaF32 { width: r.width, height: r.height, data: data }
+}
+
+// ---------------------------------------------------------------------------
+// RgbaF32
+// ---------------------------------------------------------------------------
+
+pub fn RgbaF32.new(width: u32, height: u32) -> RgbaF32 {
+    let len = match img_f32_len(width, height) {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+    RgbaF32 { width: width, height: height, data: Vec.filled<f32>(len, 0.0f32) }
+}
+
+pub fn RgbaF32.filled(width: u32, height: u32, px: [f32; 4]) -> RgbaF32 {
+    let len = match img_f32_len(width, height) {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+    let data = Vec.with_capacity<f32>(len)
+    let n = len / 4u64
+    let i: u64 = 0u64
+    while i < n {
+        data.push(px[0])
+        data.push(px[1])
+        data.push(px[2])
+        data.push(px[3])
+        i += 1u64
+    }
+    RgbaF32 { width: width, height: height, data: data }
+}
+
+pub fn RgbaF32.get_px(r: RgbaF32, x: u32, y: u32) -> [f32; 4] {
+    if x >= r.width || y >= r.height {
+        return [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    let idx = (y.to_u64() * r.width.to_u64() + x.to_u64()) * 4u64
+    [r.data[idx], r.data[idx + 1u64], r.data[idx + 2u64], r.data[idx + 3u64]]
+}
+
+pub fn RgbaF32.set_px(mut r: RgbaF32, x: u32, y: u32, px: [f32; 4]) {
+    if x >= r.width || y >= r.height {
+        return
+    }
+    let idx = (y.to_u64() * r.width.to_u64() + x.to_u64()) * 4u64
+    r.data[idx] = px[0]
+    r.data[idx + 1u64] = px[1]
+    r.data[idx + 2u64] = px[2]
+    r.data[idx + 3u64] = px[3]
+}
+
+pub fn RgbaF32.to_rgba8_srgb(r: RgbaF32) -> Rgba8 {
+    let n = img_rgba8_len(r.width, r.height).unwrap_or(0u64)
+    let data = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i + 3u64 < r.data.len() {
+        let rr = img_clamp01(r.data[i].to_f64())
+        let gg = img_clamp01(r.data[i + 1u64].to_f64())
+        let bb = img_clamp01(r.data[i + 2u64].to_f64())
+        let aa = img_clamp01(r.data[i + 3u64].to_f64())
+        data.push(img_round_u8(img_srgb_encode_f64(rr)))
+        data.push(img_round_u8(img_srgb_encode_f64(gg)))
+        data.push(img_round_u8(img_srgb_encode_f64(bb)))
+        data.push(img_round_u8(aa))
+        i += 4u64
+    }
+    Rgba8 { width: r.width, height: r.height, data: data }
+}
+
+pub fn RgbaF32.to_rgba8_raw(r: RgbaF32) -> Rgba8 {
+    let n = img_rgba8_len(r.width, r.height).unwrap_or(0u64)
+    let data = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i + 3u64 < r.data.len() {
+        data.push(img_round_u8(img_clamp01(r.data[i].to_f64())))
+        data.push(img_round_u8(img_clamp01(r.data[i + 1u64].to_f64())))
+        data.push(img_round_u8(img_clamp01(r.data[i + 2u64].to_f64())))
+        data.push(img_round_u8(img_clamp01(r.data[i + 3u64].to_f64())))
+        i += 4u64
+    }
+    Rgba8 { width: r.width, height: r.height, data: data }
+}
+
+priv fn img_mat3(m: [[f64; 3]; 3], r: f64, g: f64, b: f64) -> [f64; 3] {
+    [
+        m[0][0] * r + m[0][1] * g + m[0][2] * b,
+        m[1][0] * r + m[1][1] * g + m[1][2] * b,
+        m[2][0] * r + m[2][1] * g + m[2][2] * b,
+    ]
+}
+
+priv fn img_khronos_pbr_neutral(rgb: [f64; 3]) -> [f64; 3] {
+    let start = 0.8 - 0.04
+    let desat = 0.15
+    let r = if rgb[0] > 0.0 { rgb[0] } else { 0.0 }
+    let g = if rgb[1] > 0.0 { rgb[1] } else { 0.0 }
+    let b = if rgb[2] > 0.0 { rgb[2] } else { 0.0 }
+    let x = std.f64.min(r, std.f64.min(g, b))
+    let offset = if x < 0.08 { x - 6.25 * x * x } else { 0.04 }
+    let o0 = r - offset
+    let o1 = g - offset
+    let o2 = b - offset
+    let peak = std.f64.max(o0, std.f64.max(o1, o2))
+    if peak < start {
+        return [o0, o1, o2]
+    }
+    let d = 1.0 - start
+    let new_peak = 1.0 - d * d / (peak + d - start)
+    let scale = new_peak / peak
+    let p0 = o0 * scale
+    let p1 = o1 * scale
+    let p2 = o2 * scale
+    let mix = 1.0 - 1.0 / (desat * (peak - new_peak) + 1.0)
+    let k = 1.0 - mix
+    [
+        p0 * k + new_peak * mix,
+        p1 * k + new_peak * mix,
+        p2 * k + new_peak * mix,
+    ]
+}
+
+priv fn img_agx_transform(rgb: [f64; 3]) -> [f64; 3] {
+    // Rec.709 -> Rec.2020, then AgX inset, log2 shaping and a smooth sigmoid.
+    let r2020 = img_mat3([
+        [0.6274039, 0.3292830, 0.0433131],
+        [0.0690973, 0.9195404, 0.0113623],
+        [0.0163914, 0.0880133, 0.8955953],
+    ], rgb[0], rgb[1], rgb[2])
+    let inset = img_mat3([
+        [0.856627153315983, 0.0951212405381588, 0.0482516061458583],
+        [0.137318972929847, 0.761241990602591, 0.101439036467562],
+        [0.11189821299995, 0.0767994186031903, 0.811302368396859],
+    ], r2020[0], r2020[1], r2020[2])
+    let low = -12.47393
+    let high = 12.526069
+    let span = high - low
+    let out = [0.0f64, 0.0f64, 0.0f64]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let v = if inset[i] > 1e-12 { inset[i] } else { 1e-12 }
+        let lg = (std.f64.log2(v) - low) / span
+        let t = img_clamp01(lg)
+        let s = t * t * (3.0 - 2.0 * t)
+        let lin = std.f64.pow(s, 2.4)
+        out[i] = img_srgb_encode_f64(img_clamp01(lin))
+        i += 1u64
+    }
+    out
+}
+
+priv fn img_filmic_transform(rgb: [f64; 3]) -> [f64; 3] {
+    let low = -12.473931
+    let high = 12.526069
+    let span = high - low
+    let shaped = [0.0f64, 0.0f64, 0.0f64]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let v = if rgb[i] > 1e-12 { rgb[i] } else { 1e-12 }
+        let t = img_clamp01((std.f64.log2(v) - low) / span)
+        // Filmic base-like S curve in log space, then encode.
+        let c = std.f64.pow(t, 1.35)
+        let s = c / (c + 0.42 * (1.0 - c) + 1e-9)
+        shaped[i] = img_clamp01(s * 1.08)
+        i += 1u64
+    }
+    shaped
+}
+
+priv fn img_false_color_transform(rgb: [f64; 3]) -> [f64; 3] {
+    let r = if rgb[0] > 0.0 { rgb[0] } else { 0.0 }
+    let g = if rgb[1] > 0.0 { rgb[1] } else { 0.0 }
+    let b = if rgb[2] > 0.0 { rgb[2] } else { 0.0 }
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    let t = luma / (1.0 + luma)
+    if t < 0.15 {
+        [0.05, 0.05 + t * 1.5, 0.25 + t * 3.0]
+    } else if t < 0.35 {
+        let u = (t - 0.15) / 0.2
+        [0.0, 0.28 + u * 0.4, 1.0]
+    } else if t < 0.55 {
+        let u = (t - 0.35) / 0.2
+        [u * 0.9, 0.78, 1.0 - u * 0.4]
+    } else if t < 0.75 {
+        let u = (t - 0.55) / 0.2
+        [0.7 + u * 0.3, 0.78 + u * 0.22, 0.0]
+    } else {
+        let u = (t - 0.75) / 0.25
+        [1.0, 1.0 - u * 0.6, 0.0]
+    }
+}
+
+pub fn RgbaF32.to_rgba8_tonemapped(r: RgbaF32, exposure: f64, gamma: f64, view_transform: str)
+    -> Result<Rgba8, str>
+{
+    let gain = std.f64.pow(2.0, exposure)
+    let known = view_transform == "Standard" || view_transform == "Raw" ||
+        view_transform == "AgX" || view_transform == "Filmic" ||
+        view_transform == "Khronos PBR Neutral" || view_transform == "False Color"
+    if !known {
+        return .Err("unknown view transform")
+    }
+    let use_gamma = std.f64.is_finite(gamma) && gamma > 0.0 && gamma != 1.0
+    let len = match img_rgba8_len(r.width, r.height) {
+        .Some(v) => v,
+        .None => return .Err("image byte size overflows"),
+    }
+    let data = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i + 3u64 < r.data.len() {
+        let scene = [
+            r.data[i].to_f64() * gain,
+            r.data[i + 1u64].to_f64() * gain,
+            r.data[i + 2u64].to_f64() * gain,
+        ]
+        let shown: [f64; 3] = if view_transform == "Standard" {
+            [
+                img_srgb_encode_f64(img_clamp01(scene[0])),
+                img_srgb_encode_f64(img_clamp01(scene[1])),
+                img_srgb_encode_f64(img_clamp01(scene[2])),
+            ]
+        } else if view_transform == "AgX" {
+            img_agx_transform(scene)
+        } else if view_transform == "Filmic" {
+            img_filmic_transform(scene)
+        } else if view_transform == "Khronos PBR Neutral" {
+            let lin = img_khronos_pbr_neutral(scene)
+            [
+                img_srgb_encode_f64(img_clamp01(lin[0])),
+                img_srgb_encode_f64(img_clamp01(lin[1])),
+                img_srgb_encode_f64(img_clamp01(lin[2])),
+            ]
+        } else if view_transform == "False Color" {
+            let fc = img_false_color_transform(scene)
+            [
+                img_srgb_encode_f64(img_clamp01(fc[0])),
+                img_srgb_encode_f64(img_clamp01(fc[1])),
+                img_srgb_encode_f64(img_clamp01(fc[2])),
+            ]
+        } else {
+            scene
+        }
+        let inv = if use_gamma { 1.0 / gamma } else { 1.0 }
+        let c0 = if use_gamma && shown[0] > 0.0 { std.f64.pow(shown[0], inv) } else { shown[0] }
+        let c1 = if use_gamma && shown[1] > 0.0 { std.f64.pow(shown[1], inv) } else { shown[1] }
+        let c2 = if use_gamma && shown[2] > 0.0 { std.f64.pow(shown[2], inv) } else { shown[2] }
+        data.push(img_round_u8(c0))
+        data.push(img_round_u8(c1))
+        data.push(img_round_u8(c2))
+        data.push(img_round_u8(img_clamp01(r.data[i + 3u64].to_f64())))
+        i += 4u64
+    }
+    .Ok(Rgba8 { width: r.width, height: r.height, data: data })
+}
+
+// ---------------------------------------------------------------------------
+// CRC32
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn crc32_ieee(data: [u8]) -> u32 {
+    let c: u32 = ~0u32
+    let i: u64 = 0u64
+    while i < data.len() {
+        c = c ^ data[i].to_u32()
+        let k: u32 = 0u32
+        while k < 8u32 {
+            if (c & 1u32) != 0u32 {
+                c = (c >> 1u32) ^ 0xedb88320u32
+            } else {
+                c = c >> 1u32
+            }
+            k += 1u32
+        }
+        i += 1u64
+    }
+    ~c
+}
+
+// ---------------------------------------------------------------------------
+// Stats and diff
+// ---------------------------------------------------------------------------
+
+priv fn img_round4(x: f64) -> f64 {
+    std.f64.round(x * 10000.0) / 10000.0
+}
+
+pub fn stats_rgba8(img: Rgba8) -> ImageStats {
+    let w = img.width
+    let h = img.height
+    let n64 = img_checked_mul(w.to_u64(), h.to_u64()).unwrap_or(0u64)
+    if n64 == 0u64 || img.data.len() < 4u64 {
+        return ImageStats {
+            width: w, height: h,
+            mean_r: 0.0, mean_g: 0.0, mean_b: 0.0, mean_a: 0.0,
+            mean_luma: 0.0, min_luma: 0.0, max_luma: 0.0, std_luma: 0.0,
+            clipped_pct: 0.0, near_black_pct: 0.0, transparent_pct: 0.0,
+            is_blank: true, is_all_black: true, has_alpha: false, non_finite: 0u64,
+        }
+    }
+    let n = n64.to_f64()
+    let sum_r: f64 = 0.0
+    let sum_g: f64 = 0.0
+    let sum_b: f64 = 0.0
+    let sum_a: f64 = 0.0
+    let sum_l: f64 = 0.0
+    let sum_l2: f64 = 0.0
+    let alpha_sum: f64 = 0.0
+    let alpha_sum2: f64 = 0.0
+    let min_l: f64 = 1.0
+    let max_l: f64 = 0.0
+    let max_alpha: u8 = 0u8
+    let clipped: u64 = 0u64
+    let near_black: u64 = 0u64
+    let transparent: u64 = 0u64
+    let all_black: bool = true
+    let has_alpha: bool = false
+    let i: u64 = 0u64
+    while i + 3u64 < img.data.len() {
+        let r = img.data[i]
+        let g = img.data[i + 1u64]
+        let b = img.data[i + 2u64]
+        let a = img.data[i + 3u64]
+        sum_r += r.to_f64() / 255.0
+        sum_g += g.to_f64() / 255.0
+        sum_b += b.to_f64() / 255.0
+        let af = a.to_f64() / 255.0
+        sum_a += af
+        alpha_sum += af
+        alpha_sum2 += af * af
+        let l = img_luma8_f64(r, g, b) * af
+        sum_l += l
+        sum_l2 += l * l
+        if l < min_l { min_l = l }
+        if l > max_l { max_l = l }
+        if l >= 0.995 { clipped += 1u64 }
+        if l <= 5.0 / 255.0 { near_black += 1u64 }
+        if a == 0u8 { transparent += 1u64 }
+        if a > max_alpha { max_alpha = a }
+        if a != 255u8 { has_alpha = true }
+        if r != 0u8 || g != 0u8 || b != 0u8 { all_black = false }
+        i += 4u64
+    }
+    let mean = sum_l / n
+    let variance = std.f64.max(sum_l2 / n - mean * mean, 0.0)
+    let std_luma = std.f64.sqrt(variance)
+    let alpha_mean = alpha_sum / n
+    let alpha_std = std.f64.sqrt(std.f64.max(alpha_sum2 / n - alpha_mean * alpha_mean, 0.0))
+    let max_alpha_f = max_alpha.to_f64() / 255.0
+    let min_visible = 0.002
+    let visible_alpha = max_alpha_f >= min_visible
+    let visible_colour = max_l >= min_visible && std_luma >= 1.0e-5
+    let varied_alpha = visible_alpha && alpha_std >= 1.0e-5
+    let is_blank = max_alpha == 0u8 || !(visible_colour || varied_alpha)
+    ImageStats {
+        width: w,
+        height: h,
+        mean_r: img_round4(sum_r / n),
+        mean_g: img_round4(sum_g / n),
+        mean_b: img_round4(sum_b / n),
+        mean_a: img_round4(sum_a / n),
+        mean_luma: img_round4(mean),
+        min_luma: img_round4(min_l),
+        max_luma: img_round4(max_l),
+        std_luma: img_round4(std_luma),
+        clipped_pct: std.f64.round(clipped.to_f64() / n * 100.0 * 100.0) / 100.0,
+        near_black_pct: img_round4(near_black.to_f64() / n * 100.0),
+        transparent_pct: img_round4(transparent.to_f64() / n * 100.0),
+        is_blank: is_blank,
+        is_all_black: all_black,
+        has_alpha: has_alpha,
+        non_finite: 0u64,
+    }
+}
+
+pub fn stats_f32(img: RgbaF32) -> ImageStats {
+    let non_finite: u64 = 0u64
+    let i: u64 = 0u64
+    while i < img.data.len() {
+        if !std.f32.is_finite(img.data[i]) {
+            non_finite += 1u64
+        }
+        i += 1u64
+    }
+    let rgba = img.to_rgba8_srgb()
+    let s = stats_rgba8(rgba)
+    s.non_finite = non_finite
+    s
+}
+
+pub fn diff_rgba8(a: Rgba8, b: Rgba8, threshold: f64) -> Result<DiffStats, str> {
+    if a.width != b.width || a.height != b.height {
+        return .Err("image dimensions differ")
+    }
+    let n64 = img_checked_mul(a.width.to_u64(), a.height.to_u64()).unwrap_or(0u64)
+    if n64 == 0u64 {
+        return .Ok(DiffStats {
+            width: a.width, height: a.height,
+            mae: 0.0, rmse: 0.0, psnr: std.f64.INFINITY, ssim: 1.0, max_delta: 0.0,
+            changed_pixels: 0u64, changed_pct: 0.0, mean_luma_a: 0.0, mean_luma_b: 0.0,
+            identical: true,
+        })
+    }
+    let need = img_rgba8_len(a.width, a.height) ?? { return .Err("image size overflows") }
+    if a.data.len() < need || b.data.len() < need {
+        return .Err("image pixel buffer size mismatch")
+    }
+    let n = n64.to_f64()
+    let samples = n * 3.0
+    let sum: f64 = 0.0
+    let squared: f64 = 0.0
+    let max_delta: f64 = 0.0
+    let changed: u64 = 0u64
+    let luma_a: f64 = 0.0
+    let luma_b: f64 = 0.0
+    // SSIM accumulators over RGB samples.
+    let s_sum_a: f64 = 0.0
+    let s_sum_b: f64 = 0.0
+    let s_sq_a: f64 = 0.0
+    let s_sq_b: f64 = 0.0
+    let s_cross: f64 = 0.0
+    let p: u64 = 0u64
+    while p < n64 {
+        let idx = p * 4u64
+        let dr0 = std.f64.abs(a.data[idx].to_f64() - b.data[idx].to_f64())
+        let dg0 = std.f64.abs(a.data[idx + 1u64].to_f64() - b.data[idx + 1u64].to_f64())
+        let db0 = std.f64.abs(a.data[idx + 2u64].to_f64() - b.data[idx + 2u64].to_f64())
+        sum += dr0 + dg0 + db0
+        squared += dr0 * dr0 + dg0 * dg0 + db0 * db0
+        let m = std.f64.max(dr0, std.f64.max(dg0, db0))
+        if m > max_delta { max_delta = m }
+        if m > threshold { changed += 1u64 }
+        luma_a += img_luma8_f64(a.data[idx], a.data[idx + 1u64], a.data[idx + 2u64])
+        luma_b += img_luma8_f64(b.data[idx], b.data[idx + 1u64], b.data[idx + 2u64])
+        let c: u64 = 0u64
+        while c < 3u64 {
+            let va = a.data[idx + c].to_f64()
+            let vb = b.data[idx + c].to_f64()
+            s_sum_a += va
+            s_sum_b += vb
+            s_sq_a += va * va
+            s_sq_b += vb * vb
+            s_cross += va * vb
+            c += 1u64
+        }
+        p += 1u64
+    }
+    let mae = sum / samples
+    let rmse = std.f64.sqrt(squared / samples)
+    let psnr = if rmse == 0.0 { std.f64.INFINITY } else { 20.0 * std.f64.log10(255.0 / rmse) }
+    let mu_a = s_sum_a / samples
+    let mu_b = s_sum_b / samples
+    let var_a = std.f64.max(s_sq_a / samples - mu_a * mu_a, 0.0)
+    let var_b = std.f64.max(s_sq_b / samples - mu_b * mu_b, 0.0)
+    let cov = s_cross / samples - mu_a * mu_b
+    let c1 = (0.01 * 255.0) * (0.01 * 255.0)
+    let c2 = (0.03 * 255.0) * (0.03 * 255.0)
+    let ssim_num = (2.0 * mu_a * mu_b + c1) * (2.0 * cov + c2)
+    let ssim_den = (mu_a * mu_a + mu_b * mu_b + c1) * (var_a + var_b + c2)
+    let ssim = if ssim_den == 0.0 { 1.0 } else { ssim_num / ssim_den }
+    .Ok(DiffStats {
+        width: a.width,
+        height: a.height,
+        mae: mae,
+        rmse: rmse,
+        psnr: psnr,
+        ssim: ssim,
+        max_delta: max_delta,
+        changed_pixels: changed,
+        changed_pct: changed.to_f64() / n * 100.0,
+        mean_luma_a: luma_a / n,
+        mean_luma_b: luma_b / n,
+        identical: max_delta == 0.0,
+    })
+}
+
+pub fn diff_heatmap_rgba8(a: Rgba8, b: Rgba8, gain: f64) -> Result<Rgba8, str> {
+    if a.width != b.width || a.height != b.height {
+        return .Err("image dimensions differ")
+    }
+    let need = img_rgba8_len(a.width, a.height) ?? { return .Err("image size overflows") }
+    if a.data.len() < need || b.data.len() < need {
+        return .Err("image pixel buffer size mismatch")
+    }
+    let out_data = Vec.with_capacity<u8>(need)
+    let n64 = a.width.to_u64() * a.height.to_u64()
+    let p: u64 = 0u64
+    while p < n64 {
+        let idx = p * 4u64
+        let dr = std.f64.abs(a.data[idx].to_f64() - b.data[idx].to_f64()) / 255.0
+        let dg = std.f64.abs(a.data[idx + 1u64].to_f64() - b.data[idx + 1u64].to_f64()) / 255.0
+        let db = std.f64.abs(a.data[idx + 2u64].to_f64() - b.data[idx + 2u64].to_f64()) / 255.0
+        let d = std.f64.max(dr, std.f64.max(dg, db)) * gain
+        let t = img_clamp01(d)
+        let rr = 0.0f64
+        let gg = 0.0f64
+        let bb = 0.0f64
+        if t <= 0.5 {
+            rr = t * 2.0
+            gg = 0.0
+            bb = 0.0
+        } else if t <= 0.8 {
+            rr = 1.0
+            gg = (t - 0.5) / 0.3
+            bb = 0.0
+        } else {
+            rr = 1.0
+            gg = 1.0
+            bb = (t - 0.8) / 0.2
+        }
+        out_data.push(img_round_u8(rr))
+        out_data.push(img_round_u8(gg))
+        out_data.push(img_round_u8(bb))
+        out_data.push(255u8)
+        p += 1u64
+    }
+    .Ok(Rgba8 { width: a.width, height: a.height, data: out_data })
+}
+
+// ---------------------------------------------------------------------------
+// Resize
+// ---------------------------------------------------------------------------
+
+pub fn fit_dims(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if src_w == 0u32 || src_h == 0u32 {
+        return (0u32, 0u32)
+    }
+    if max_w == 0u32 || max_h == 0u32 {
+        return (src_w, src_h)
+    }
+    if src_w <= max_w && src_h <= max_h {
+        return (src_w, src_h)
+    }
+    let sx = max_w.to_f64() / src_w.to_f64()
+    let sy = max_h.to_f64() / src_h.to_f64()
+    let scale = if sx < sy { sx } else { sy }
+    let nw = std.f64.round(src_w.to_f64() * scale).to_u32()
+    let nh = std.f64.round(src_h.to_f64() * scale).to_u32()
+    if nw < 1u32 { nw = 1u32 }
+    if nh < 1u32 { nh = 1u32 }
+    if nw > max_w { nw = max_w }
+    if nh > max_h { nh = max_h }
+    (nw, nh)
+}
+
+priv fn img_filter_radius(filter: Filter) -> f64 {
+    match filter {
+        .Nearest => 0.5,
+        .Box => 0.5,
+        .Bilinear => 1.0,
+        .Lanczos3 => 3.0,
+    }
+}
+
+priv fn img_filter_kernel(filter: Filter, x: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    match filter {
+        .Nearest => if ax < 0.5 { 1.0 } else { 0.0 },
+        .Box => if ax <= 0.5 { 1.0 } else { 0.0 },
+        .Bilinear => if ax < 1.0 { 1.0 - ax } else { 0.0 },
+        .Lanczos3 => {
+            if ax == 0.0 {
+                return 1.0
+            }
+            if ax >= 3.0 {
+                return 0.0
+            }
+            let px = std.f64.PI * x
+            let s1 = std.f64.sin(px) / px
+            let p3 = px / 3.0
+            let s3 = std.f64.sin(p3) / p3
+            s1 * s3
+        },
+    }
+}
+
+priv fn img_resize_channels_f32(src: [f32], sw: u32, sh: u32, dw: u32, dh: u32, filter: Filter)
+    -> Result<Vec<f32>, str>
+{
+    let sw64 = sw.to_u64()
+    let sh64 = sh.to_u64()
+    let dw64 = dw.to_u64()
+    let dh64 = dh.to_u64()
+    let n_px = img_checked_mul(dw64, dh64) ?? { return .Err("resize size overflows") }
+    let n_out = img_checked_mul(n_px, 4u64) ?? { return .Err("resize size overflows") }
+    let out = Vec.filled<f32>(n_out, 0.0f32)
+    if filter == Filter.Nearest {
+        let sy_scale = sh64.to_f64() / dh64.to_f64()
+        let sx_scale = sw64.to_f64() / dw64.to_f64()
+        let y: u64 = 0u64
+        while y < dh64 {
+            let sy = ((y.to_f64() + 0.5) * sy_scale).to_u64()
+            if sy >= sh64 { sy = sh64 - 1u64 }
+            let x: u64 = 0u64
+            while x < dw64 {
+                let sx = ((x.to_f64() + 0.5) * sx_scale).to_u64()
+                if sx >= sw64 { sx = sw64 - 1u64 }
+                let so = (sy * sw64 + sx) * 4u64
+                let doff = (y * dw64 + x) * 4u64
+                out[doff] = src[so]
+                out[doff + 1u64] = src[so + 1u64]
+                out[doff + 2u64] = src[so + 2u64]
+                out[doff + 3u64] = src[so + 3u64]
+                x += 1u64
+            }
+            y += 1u64
+        }
+        return .Ok(out)
+    }
+    let n_mpx = img_checked_mul(dw64, sh64) ?? { return .Err("resize size overflows") }
+    let n_mid = img_checked_mul(n_mpx, 4u64) ?? { return .Err("resize size overflows") }
+    let mid = Vec.filled<f32>(n_mid, 0.0f32)
+    let radius = img_filter_radius(filter)
+    let h_scale = sw64.to_f64() / dw64.to_f64()
+    let h_fscale = if h_scale > 1.0 { h_scale } else { 1.0 }
+    let h_support = radius * h_fscale
+    // Horizontal pass: src -> mid (dw x sh)
+    let y: u64 = 0u64
+    while y < sh64 {
+        let dx: u64 = 0u64
+        while dx < dw64 {
+            let center = (dx.to_f64() + 0.5) * h_scale - 0.5
+            let lo = center - h_support
+            let hi = center + h_support
+            let start = if lo <= 0.0 { 0u64 } else if lo >= sw64.to_f64() { sw64 } else { lo.to_u64() }
+            let end = if hi < 0.0 { 0u64 } else {
+                let e = hi.to_u64() + 1u64
+                if e > sw64 { sw64 } else { e }
+            }
+            if start >= sw64 { start = sw64 - 1u64 }
+            if end <= start { end = start + 1u64 }
+            if end > sw64 { end = sw64 }
+            let sum_w = 0.0f64
+            let i = start
+            while i < end {
+                let wgt = img_filter_kernel(filter, (i.to_f64() - center) / h_fscale)
+                sum_w += wgt
+                i += 1u64
+            }
+            let acc0 = 0.0f64
+            let acc1 = 0.0f64
+            let acc2 = 0.0f64
+            let acc3 = 0.0f64
+            i = start
+            while i < end {
+                let wgt = img_filter_kernel(filter, (i.to_f64() - center) / h_fscale)
+                let so = (y * sw64 + i) * 4u64
+                acc0 += src[so].to_f64() * wgt
+                acc1 += src[so + 1u64].to_f64() * wgt
+                acc2 += src[so + 2u64].to_f64() * wgt
+                acc3 += src[so + 3u64].to_f64() * wgt
+                i += 1u64
+            }
+            let norm = if sum_w != 0.0 { sum_w } else { 1.0 }
+            let mo = (y * dw64 + dx) * 4u64
+            mid[mo] = (acc0 / norm).to_f32()
+            mid[mo + 1u64] = (acc1 / norm).to_f32()
+            mid[mo + 2u64] = (acc2 / norm).to_f32()
+            mid[mo + 3u64] = (acc3 / norm).to_f32()
+            dx += 1u64
+        }
+        y += 1u64
+    }
+    // Vertical pass: mid -> out
+    let v_scale = sh64.to_f64() / dh64.to_f64()
+    let v_fscale = if v_scale > 1.0 { v_scale } else { 1.0 }
+    let v_support = radius * v_fscale
+    let dy: u64 = 0u64
+    while dy < dh64 {
+        let center = (dy.to_f64() + 0.5) * v_scale - 0.5
+        let lo = center - v_support
+        let hi = center + v_support
+        let start = if lo <= 0.0 { 0u64 } else if lo >= sh64.to_f64() { sh64 } else { lo.to_u64() }
+        let end = if hi < 0.0 { 0u64 } else {
+            let e = hi.to_u64() + 1u64
+            if e > sh64 { sh64 } else { e }
+        }
+        if start >= sh64 { start = sh64 - 1u64 }
+        if end <= start { end = start + 1u64 }
+        if end > sh64 { end = sh64 }
+        let sum_w = 0.0f64
+        let i = start
+        while i < end {
+            sum_w += img_filter_kernel(filter, (i.to_f64() - center) / v_fscale)
+            i += 1u64
+        }
+        let norm = if sum_w != 0.0 { sum_w } else { 1.0 }
+        let dx: u64 = 0u64
+        while dx < dw64 {
+            let acc0 = 0.0f64
+            let acc1 = 0.0f64
+            let acc2 = 0.0f64
+            let acc3 = 0.0f64
+            let i2 = start
+            while i2 < end {
+                let wgt = img_filter_kernel(filter, (i2.to_f64() - center) / v_fscale)
+                let mo = (i2 * dw64 + dx) * 4u64
+                acc0 += mid[mo].to_f64() * wgt
+                acc1 += mid[mo + 1u64].to_f64() * wgt
+                acc2 += mid[mo + 2u64].to_f64() * wgt
+                acc3 += mid[mo + 3u64].to_f64() * wgt
+                i2 += 1u64
+            }
+            let oo = (dy * dw64 + dx) * 4u64
+            out[oo] = (acc0 / norm).to_f32()
+            out[oo + 1u64] = (acc1 / norm).to_f32()
+            out[oo + 2u64] = (acc2 / norm).to_f32()
+            out[oo + 3u64] = (acc3 / norm).to_f32()
+            dx += 1u64
+        }
+        dy += 1u64
+    }
+    .Ok(out)
+}
+
+pub fn resize_f32(img: RgbaF32, dst_w: u32, dst_h: u32, filter: Filter) -> Result<RgbaF32, str> {
+    if img.width == 0u32 || img.height == 0u32 || dst_w == 0u32 || dst_h == 0u32 {
+        return .Err("resize dimensions must be nonzero")
+    }
+    let need = img_f32_len(img.width, img.height) ?? { return .Err("image size overflows") }
+    if img.data.len() < need {
+        return .Err("image pixel buffer size mismatch")
+    }
+    let data = img_resize_channels_f32(img.data.view_of(), img.width, img.height, dst_w, dst_h, filter)?
+    return .Ok(RgbaF32 { width: dst_w, height: dst_h, data: data })
+}
+
+pub fn resize_rgba8(img: Rgba8, dst_w: u32, dst_h: u32, filter: Filter) -> Result<Rgba8, str> {
+    if img.width == 0u32 || img.height == 0u32 || dst_w == 0u32 || dst_h == 0u32 {
+        return .Err("resize dimensions must be nonzero")
+    }
+    let need = img_rgba8_len(img.width, img.height) ?? { return .Err("image size overflows") }
+    if img.data.len() < need {
+        return .Err("image pixel buffer size mismatch")
+    }
+    let n_in = need
+    let src = Vec.with_capacity<f32>(n_in)
+    let i: u64 = 0u64
+    while i < n_in {
+        src.push(img.data[i].to_f32())
+        i += 1u64
+    }
+    let res = img_resize_channels_f32(src.view_of(), img.width, img.height, dst_w, dst_h, filter)?
+    let out_len = img_rgba8_len(dst_w, dst_h) ?? { return .Err("resize size overflows") }
+    let out_data = Vec.with_capacity<u8>(out_len)
+    let j: u64 = 0u64
+    while j < out_len {
+        let v = res[j].to_f64()
+        let c = if v <= 0.0 { 0.0 } else if v >= 255.0 { 255.0 } else { v }
+        out_data.push(std.f64.round(c).to_u8())
+        j += 1u64
+    }
+    .Ok(Rgba8 { width: dst_w, height: dst_h, data: out_data })
+}
+
+// ---------------------------------------------------------------------------
+// PNG (RFC 2083)
+// ---------------------------------------------------------------------------
+
+pub fn is_png(b: [u8]) -> bool {
+    if b.len() < 8u64 {
+        return false
+    }
+    b[0] == 137u8 && b[1] == 80u8 && b[2] == 78u8 && b[3] == 71u8 &&
+        b[4] == 13u8 && b[5] == 10u8 && b[6] == 26u8 && b[7] == 10u8
+}
+
+pub fn png_dims(b: [u8]) -> Result<(u32, u32), str> {
+    if b.len() < 33u64 {
+        return .Err("PNG is truncated")
+    }
+    if !is_png(b) {
+        return .Err("not a PNG file")
+    }
+    if std.bytes.load_u32_be(b, 8u64) != 13u32 {
+        return .Err("PNG IHDR has the wrong length")
+    }
+    if b[12] != 73u8 || b[13] != 72u8 || b[14] != 68u8 || b[15] != 82u8 {
+        return .Err("PNG does not start with IHDR")
+    }
+    let w = std.bytes.load_u32_be(b, 16u64)
+    let h = std.bytes.load_u32_be(b, 20u64)
+    if w == 0u32 || h == 0u32 || w > 2147483647u32 || h > 2147483647u32 {
+        return .Err("invalid PNG dimensions")
+    }
+    .Ok((w, h))
+}
+
+priv fn img_png_chunk_crc(kind: [u8], body: [u8]) -> u32 {
+    let tmp = Vec.with_capacity<u8>(kind.len() + body.len())
+    tmp.push_bytes(kind)
+    tmp.push_bytes(body)
+    crc32_ieee(tmp.view_of())
+}
+
+priv fn img_png_push_chunk(mut out: Vec<u8>, kind: [u8; 4], body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(kind)
+    out.push_bytes(body)
+    out.push_u32_be(img_png_chunk_crc(kind, body))
+}
+
+@overflow(wrap)
+priv fn img_paeth_u8(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i64()
+    let bi = b.to_i64()
+    let ci = c.to_i64()
+    let p = ai + bi - ci
+    let pa = p - ai
+    let pb = p - bi
+    let pc = p - ci
+    let ares = if pa < 0i64 { -pa } else { pa }
+    let bres = if pb < 0i64 { -pb } else { pb }
+    let cres = if pc < 0i64 { -pc } else { pc }
+    if ares <= bres && ares <= cres {
+        return a
+    }
+    if bres <= cres {
+        return b
+    }
+    c
+}
+
+@overflow(wrap)
+priv fn img_png_unfilter(raw: [u8], width: u64, height: u64, bpp: u64) -> Result<Vec<u8>, str> {
+    let row_len = width * bpp
+    let scan_row = row_len + 1u64
+    let out = Vec.zeroed_u8(height * row_len)
+    let y: u64 = 0u64
+    while y < height {
+        let src_base = y * scan_row
+        let filter = raw[src_base]
+        if filter > 4u8 {
+            return .Err("PNG row filter is invalid")
+        }
+        let row_base = y * row_len
+        let x: u64 = 0u64
+        while x < row_len {
+            let raw_b = raw[src_base + 1u64 + x]
+            let left: u8 = if x >= bpp { out[row_base + x - bpp] } else { 0u8 }
+            let up: u8 = if y > 0u64 { out[row_base - row_len + x] } else { 0u8 }
+            let upleft: u8 = if y > 0u64 && x >= bpp { out[row_base - row_len + x - bpp] } else { 0u8 }
+            let pred: u8 = if filter == 0u8 {
+                0u8
+            } else if filter == 1u8 {
+                left
+            } else if filter == 2u8 {
+                up
+            } else if filter == 3u8 {
+                ((left.to_u32() + up.to_u32()) / 2u32).to_u8()
+            } else {
+                img_paeth_u8(left, up, upleft)
+            }
+            out[row_base + x] = raw_b + pred
+            x += 1u64
+        }
+        y += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn img_png_encode_generic(w: u32, h: u32, bit_depth: u8, color_type: u8,
+    samples: [u8], level: u8) -> Result<Vec<u8>, str>
+{
+    if w == 0u32 || h == 0u32 || w > 2147483647u32 || h > 2147483647u32 {
+        return .Err("invalid PNG dimensions")
+    }
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let channels: u64 = if color_type == 0u8 || color_type == 3u8 {
+        1u64
+    } else if color_type == 2u8 {
+        3u64
+    } else if color_type == 4u8 {
+        2u64
+    } else {
+        4u64
+    }
+    let bps: u64 = if bit_depth == 16u8 { 2u64 } else { 1u64 }
+    let row_px = img_checked_mul(w64, channels) ?? { return .Err("PNG row size overflows") }
+    let row_bytes = img_checked_mul(row_px, bps) ?? { return .Err("PNG row size overflows") }
+    let expected = img_checked_mul(row_bytes, h64) ?? { return .Err("PNG image size overflows") }
+    if samples.len() != expected {
+        return .Err("PNG sample buffer size mismatch")
+    }
+    let scan_row = img_checked_add(row_bytes, 1u64) ?? { return .Err("PNG scanline size overflows") }
+    let scan_size = img_checked_mul(h64, scan_row) ?? { return .Err("PNG scanline size overflows") }
+    let filtered = Vec.with_capacity<u8>(scan_size)
+    let sv = samples
+    let y: u64 = 0u64
+    while y < h64 {
+        filtered.push_byte(0u8)
+        let start = y * row_bytes
+        filtered.push_bytes(sv[start..start + row_bytes])
+        y += 1u64
+    }
+    let zdata = std.compress.deflate.deflate_zlib_level(filtered.view_of(), level)
+    let out = Vec.with_capacity<u8>(zdata.len() + 64u64)
+    out.push_byte(137u8)
+    out.push_byte(80u8)
+    out.push_byte(78u8)
+    out.push_byte(71u8)
+    out.push_byte(13u8)
+    out.push_byte(10u8)
+    out.push_byte(26u8)
+    out.push_byte(10u8)
+    let ihdr = Vec.with_capacity<u8>(13u64)
+    ihdr.push_u32_be(w)
+    ihdr.push_u32_be(h)
+    ihdr.push_byte(bit_depth)
+    ihdr.push_byte(color_type)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    img_png_push_chunk(mut out, b"IHDR", ihdr.view_of())
+    img_png_push_chunk(mut out, b"IDAT", zdata.view_of())
+    let empty = Vec.zeroed_u8(0u64)
+    img_png_push_chunk(mut out, b"IEND", empty.view_of())
+    .Ok(out)
+}
+
+pub fn encode_png_rgba8(img: Rgba8) -> Result<Vec<u8>, str> {
+    encode_png_rgba8_level(img, 6u8)
+}
+
+pub fn encode_png_rgba8_level(img: Rgba8, level: u8) -> Result<Vec<u8>, str> {
+    let need = match img_rgba8_len_check(img.width, img.height) {
+        .Some(v) => v,
+        .None => return .Err("image size overflows"),
+    }
+    if img.data.len() != need {
+        return .Err("RGBA buffer does not match its dimensions")
+    }
+    img_png_encode_generic(img.width, img.height, 8u8, 6u8, img.data.view_of(), level)
+}
+
+priv fn img_rgba8_len_check(w: u32, h: u32) -> Option<u64> {
+    img_rgba8_len(w, h)
+}
+
+pub fn encode_png_rgb8(w: u32, h: u32, rgb: [u8]) -> Result<Vec<u8>, str> {
+    let need = match img_rgb8_len(w, h) {
+        .Some(v) => v,
+        .None => return .Err("image size overflows"),
+    }
+    if rgb.len() != need {
+        return .Err("RGB buffer does not match its dimensions")
+    }
+    img_png_encode_generic(w, h, 8u8, 2u8, rgb, 6u8)
+}
+
+pub fn encode_png_gray8(w: u32, h: u32, gray: [u8]) -> Result<Vec<u8>, str> {
+    let need = match img_checked_mul(w.to_u64(), h.to_u64()) {
+        .Some(v) => v,
+        .None => return .Err("image size overflows"),
+    }
+    if gray.len() != need {
+        return .Err("gray buffer does not match its dimensions")
+    }
+    img_png_encode_generic(w, h, 8u8, 0u8, gray, 6u8)
+}
+
+pub fn encode_png_rgba16(w: u32, h: u32, rgba: [u16]) -> Result<Vec<u8>, str> {
+    let pixels = img_checked_mul(w.to_u64(), h.to_u64()) ?? { return .Err("image size overflows") }
+    let samples = img_checked_mul(pixels, 4u64) ?? { return .Err("image size overflows") }
+    let need = img_checked_mul(samples, 2u64) ?? { return .Err("image size overflows") }
+    if rgba.len() != samples {
+        return .Err("RGBA16 buffer does not match its dimensions")
+    }
+    let bytes = Vec.with_capacity<u8>(need)
+    let i: u64 = 0u64
+    while i < rgba.len() {
+        let v = rgba[i]
+        bytes.push((v >> 8u16).to_u8())
+        bytes.push((v & 255u16).to_u8())
+        i += 1u64
+    }
+    img_png_encode_generic(w, h, 16u8, 6u8, bytes.view_of(), 6u8)
+}
+
+pub fn decode_png_rgba8(b: [u8]) -> Result<Rgba8, str> {
+    if b.len() < 33u64 || !is_png(b) {
+        return .Err("not a PNG file or truncated")
+    }
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let bit_depth: u8 = 0u8
+    let color_type: u8 = 0u8
+    let seen_ihdr: bool = false
+    let seen_iend: bool = false
+    let seen_idat: bool = false
+    let idat = Vec.new<u8>()
+    let plte = Vec.new<u8>()
+    let trns = Vec.new<u8>()
+    let pos: u64 = 8u64
+    while pos < b.len() {
+        if b.len() - pos < 12u64 {
+            return .Err("PNG chunk header or CRC is truncated")
+        }
+        if pos != 8u64 && !seen_ihdr {
+            return .Err("PNG does not start with IHDR")
+        }
+        let clen = std.bytes.load_u32_be(b, pos)
+        let add = clen.to_u64() + 12u64
+        if pos > std.u64.MAX - add {
+            return .Err("PNG chunk length overflow")
+        }
+        let end = pos + add
+        if end > b.len() {
+            return .Err("PNG chunk is truncated")
+        }
+        let ctype = b[pos + 4u64..pos + 8u64]
+        let body_start = pos + 8u64
+        let body_end = body_start + clen.to_u64()
+        let body = b[body_start..body_end]
+        let stored = std.bytes.load_u32_be(b, body_end)
+        if img_png_chunk_crc(ctype, body) != stored {
+            return .Err("PNG chunk CRC mismatch")
+        }
+        if seen_iend {
+            return .Err("PNG has chunks after IEND")
+        }
+        let is_ihdr = ctype[0] == 73u8 && ctype[1] == 72u8 && ctype[2] == 68u8 && ctype[3] == 82u8
+        let is_idat = ctype[0] == 73u8 && ctype[1] == 68u8 && ctype[2] == 65u8 && ctype[3] == 84u8
+        let is_iend = ctype[0] == 73u8 && ctype[1] == 69u8 && ctype[2] == 78u8 && ctype[3] == 68u8
+        let is_plte = ctype[0] == 80u8 && ctype[1] == 76u8 && ctype[2] == 84u8 && ctype[3] == 69u8
+        let is_trns = ctype[0] == 116u8 && ctype[1] == 82u8 && ctype[2] == 78u8 && ctype[3] == 83u8
+        if is_ihdr {
+            if seen_ihdr || pos != 8u64 {
+                return .Err("PNG has an invalid IHDR position")
+            }
+            if clen != 13u32 {
+                return .Err("PNG IHDR has the wrong length")
+            }
+            let w = std.bytes.load_u32_be(body, 0u64)
+            let h = std.bytes.load_u32_be(body, 4u64)
+            if w == 0u32 || h == 0u32 || w > 2147483647u32 || h > 2147483647u32 {
+                return .Err("invalid PNG dimensions")
+            }
+            let depth = body[8u64]
+            let ct = body[9u64]
+            let valid = (depth == 8u8 || depth == 16u8) &&
+                (ct == 0u8 || ct == 2u8 || ct == 3u8 || ct == 4u8 || ct == 6u8) &&
+                !(ct == 3u8 && depth != 8u8)
+            if !valid {
+                return .Err("unsupported PNG colour type or bit depth")
+            }
+            if body[10u64] != 0u8 || body[11u64] != 0u8 {
+                return .Err("unsupported PNG compression or filter method")
+            }
+            if body[12u64] != 0u8 {
+                return .Err("interlaced PNG is not supported")
+            }
+            width = w
+            height = h
+            bit_depth = depth
+            color_type = ct
+            seen_ihdr = true
+        } else if is_idat {
+            if !seen_ihdr {
+                return .Err("PNG IDAT precedes IHDR")
+            }
+            seen_idat = true
+            idat.push_bytes(body)
+        } else if is_iend {
+            if clen != 0u32 {
+                return .Err("PNG IEND has a body")
+            }
+            if !seen_idat {
+                return .Err("PNG has no image data")
+            }
+            if end != b.len() {
+                return .Err("PNG has trailing bytes after IEND")
+            }
+            seen_iend = true
+        } else if is_plte {
+            if !seen_ihdr || seen_idat {
+                return .Err("PNG PLTE is out of order")
+            }
+            if clen == 0u32 || clen % 3u32 != 0u32 || clen > 768u32 {
+                return .Err("invalid PNG PLTE length")
+            }
+            plte.push_bytes(body)
+        } else if is_trns {
+            if !seen_ihdr || seen_idat {
+                return .Err("PNG tRNS is out of order")
+            }
+            trns.push_bytes(body)
+        } else {
+            if !seen_ihdr {
+                return .Err("PNG metadata precedes IHDR")
+            }
+            if ctype[0] >= 65u8 && ctype[0] <= 90u8 {
+                return .Err("PNG contains an unknown critical chunk")
+            }
+        }
+        pos = end
+    }
+    if !seen_ihdr {
+        return .Err("PNG is missing IHDR")
+    }
+    if !seen_iend {
+        return .Err("PNG is missing IEND")
+    }
+    let channels: u64 = if color_type == 0u8 {
+        1u64
+    } else if color_type == 2u8 {
+        3u64
+    } else if color_type == 3u8 {
+        1u64
+    } else if color_type == 4u8 {
+        2u64
+    } else {
+        4u64
+    }
+    if color_type == 3u8 && plte.len() == 0u64 {
+        return .Err("indexed PNG is missing PLTE")
+    }
+    let bps: u64 = if bit_depth == 16u8 { 2u64 } else { 1u64 }
+    let bpp = channels * bps
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    let row_len = match img_checked_mul(w64, bpp) {
+        .Some(v) => v,
+        .None => return .Err("PNG row size overflows"),
+    }
+    let expected = match img_checked_mul(h64, row_len + 1u64) {
+        .Some(v) => v,
+        .None => return .Err("PNG scanline size overflows"),
+    }
+    if idat.len() == 0u64 {
+        return .Err("PNG has no IDAT data")
+    }
+    let opts = std.compress.deflate.Options.default()
+    opts.max_out = expected
+    opts.max_blocks = std.u64.MAX
+    opts.size_hint = expected
+    let res: Result<Vec<u8>, std.compress.deflate.Error> = try std.compress.deflate.inflate_zlib(idat.view_of(), opts)
+    let raw = match res {
+        .Ok(v) => v,
+        .Err(_) => return .Err("decoding PNG pixels: invalid or corrupt zlib stream"),
+    }
+    if raw.len() != expected {
+        return .Err("decoding PNG pixels: inflated scanline size is unexpected")
+    }
+    let pixels_raw = img_png_unfilter(raw.view_of(), w64, h64, bpp)?
+    let out_len = match img_rgba8_len(width, height) {
+        .Some(v) => v,
+        .None => return .Err("PNG image size overflows"),
+    }
+    let out = Vec.with_capacity<u8>(out_len)
+    let pixels = w64 * h64
+    let p: u64 = 0u64
+    while p < pixels {
+        let off = p * bpp
+        let rr: u8 = 0u8
+        let gg: u8 = 0u8
+        let bb: u8 = 0u8
+        let aa: u8 = 255u8
+        if color_type == 0u8 {
+            let raw_g = if bps == 2u64 { std.bytes.load_u16_be(pixels_raw.view_of(), off).to_u32() } else { pixels_raw[off].to_u32() }
+            let g8 = if bps == 2u64 { img_u16_to_u8(raw_g.to_u16()) } else { raw_g.to_u8() }
+            rr = g8
+            gg = g8
+            bb = g8
+            if trns.len() >= 2u64 {
+                let tv = std.bytes.load_u16_be(trns.view_of(), 0u64).to_u32()
+                if raw_g == tv {
+                    aa = 0u8
+                }
+            }
+        } else if color_type == 2u8 {
+            let r_raw = if bps == 2u64 { std.bytes.load_u16_be(pixels_raw.view_of(), off).to_u32() } else { pixels_raw[off].to_u32() }
+            let g_raw = if bps == 2u64 { std.bytes.load_u16_be(pixels_raw.view_of(), off + 2u64).to_u32() } else { pixels_raw[off + 1u64].to_u32() }
+            let b_raw = if bps == 2u64 { std.bytes.load_u16_be(pixels_raw.view_of(), off + 4u64).to_u32() } else { pixels_raw[off + 2u64].to_u32() }
+            if bps == 2u64 {
+                rr = img_u16_to_u8(r_raw.to_u16())
+                gg = img_u16_to_u8(g_raw.to_u16())
+                bb = img_u16_to_u8(b_raw.to_u16())
+            } else {
+                rr = r_raw.to_u8()
+                gg = g_raw.to_u8()
+                bb = b_raw.to_u8()
+            }
+            if trns.len() >= 6u64 {
+                let tr = std.bytes.load_u16_be(trns.view_of(), 0u64).to_u32()
+                let tg = std.bytes.load_u16_be(trns.view_of(), 2u64).to_u32()
+                let tb = std.bytes.load_u16_be(trns.view_of(), 4u64).to_u32()
+                if r_raw == tr && g_raw == tg && b_raw == tb {
+                    aa = 0u8
+                }
+            }
+        } else if color_type == 3u8 {
+            let idx = pixels_raw[off].to_u64()
+            if idx * 3u64 + 2u64 >= plte.len() {
+                return .Err("PNG palette index is out of range")
+            }
+            let pv = plte.view_of()
+            rr = pv[idx * 3u64]
+            gg = pv[idx * 3u64 + 1u64]
+            bb = pv[idx * 3u64 + 2u64]
+            if idx < trns.len() {
+                aa = trns.view_of()[idx]
+            }
+        } else if color_type == 4u8 {
+            let g_raw = if bps == 2u64 { std.bytes.load_u16_be(pixels_raw.view_of(), off).to_u32() } else { pixels_raw[off].to_u32() }
+            let a_raw = if bps == 2u64 { std.bytes.load_u16_be(pixels_raw.view_of(), off + bps).to_u32() } else { pixels_raw[off + 1u64].to_u32() }
+            let g8 = if bps == 2u64 { img_u16_to_u8(g_raw.to_u16()) } else { g_raw.to_u8() }
+            rr = g8
+            gg = g8
+            bb = g8
+            aa = if bps == 2u64 { img_u16_to_u8(a_raw.to_u16()) } else { a_raw.to_u8() }
+        } else {
+            let r_raw = if bps == 2u64 { std.bytes.load_u16_be(pixels_raw.view_of(), off).to_u32() } else { pixels_raw[off].to_u32() }
+            let g_raw = if bps == 2u64 { std.bytes.load_u16_be(pixels_raw.view_of(), off + 2u64).to_u32() } else { pixels_raw[off + 1u64].to_u32() }
+            let b_raw = if bps == 2u64 { std.bytes.load_u16_be(pixels_raw.view_of(), off + 4u64).to_u32() } else { pixels_raw[off + 2u64].to_u32() }
+            let a_raw = if bps == 2u64 { std.bytes.load_u16_be(pixels_raw.view_of(), off + 6u64).to_u32() } else { pixels_raw[off + 3u64].to_u32() }
+            if bps == 2u64 {
+                rr = img_u16_to_u8(r_raw.to_u16())
+                gg = img_u16_to_u8(g_raw.to_u16())
+                bb = img_u16_to_u8(b_raw.to_u16())
+                aa = img_u16_to_u8(a_raw.to_u16())
+            } else {
+                rr = r_raw.to_u8()
+                gg = g_raw.to_u8()
+                bb = b_raw.to_u8()
+                aa = a_raw.to_u8()
+            }
+        }
+        out.push(rr)
+        out.push(gg)
+        out.push(bb)
+        out.push(aa)
+        p += 1u64
+    }
+    .Ok(Rgba8 { width: width, height: height, data: out })
+}
+
+pub fn decode_png_f32(b: [u8]) -> Result<RgbaF32, str> {
+    let rgba = decode_png_rgba8(b)?
+    return .Ok(rgba.to_f32_linear())
+}
+
+// ---------------------------------------------------------------------------
+// TGA
+// ---------------------------------------------------------------------------
+
+pub fn is_tga(b: [u8]) -> bool {
+    if b.len() < 18u64 {
+        return false
+    }
+    if b[1] != 0u8 {
+        return false
+    }
+    let itype = b[2]
+    if itype != 2u8 && itype != 3u8 && itype != 10u8 && itype != 11u8 {
+        return false
+    }
+    let w = std.bytes.load_u16_le(b, 12u64)
+    let h = std.bytes.load_u16_le(b, 14u64)
+    if w == 0u16 || h == 0u16 {
+        return false
+    }
+    let depth = b[16]
+    let gray = itype == 3u8 || itype == 11u8
+    if gray {
+        if depth != 8u8 {
+            return false
+        }
+    } else {
+        if depth != 24u8 && depth != 32u8 {
+            return false
+        }
+    }
+    if (b[17] & 0xc0u8) != 0u8 {
+        return false
+    }
+    let data_start = 18u64 + b[0].to_u64()
+    if itype == 2u8 || itype == 3u8 {
+        let bpp = depth.to_u64() / 8u64
+        let need = w.to_u64() * h.to_u64() * bpp
+        if data_start > b.len() || need > b.len() - data_start {
+            return false
+        }
+    } else if data_start >= b.len() {
+        return false
+    }
+    true
+}
+
+priv fn img_tga_px(b: [u8], off: u64, gray: bool, depth: u8) -> [u8; 4] {
+    if gray {
+        let v = b[off]
+        return [v, v, v, 255u8]
+    }
+    if depth == 32u8 {
+        return [b[off + 2u64], b[off + 1u64], b[off], b[off + 3u64]]
+    }
+    [b[off + 2u64], b[off + 1u64], b[off], 255u8]
+}
+
+priv fn img_tga_store(mut out: Vec<u8>, w: u64, h: u64, top: bool, n: u64, px: [u8; 4]) {
+    let x = n % w
+    let row = n / w
+    let dst_row = if top { row } else { h - 1u64 - row }
+    let off = (dst_row * w + x) * 4u64
+    out[off] = px[0]
+    out[off + 1u64] = px[1]
+    out[off + 2u64] = px[2]
+    out[off + 3u64] = px[3]
+}
+
+pub fn decode_tga_rgba8(b: [u8]) -> Result<Rgba8, str> {
+    if b.len() < 18u64 {
+        return .Err("TGA header is truncated")
+    }
+    if b[1] != 0u8 {
+        return .Err("colormapped TGA is not supported")
+    }
+    let itype = b[2]
+    if itype != 2u8 && itype != 3u8 && itype != 10u8 && itype != 11u8 {
+        return .Err("unsupported TGA image type")
+    }
+    let gray = itype == 3u8 || itype == 11u8
+    let rle = itype == 10u8 || itype == 11u8
+    let w = std.bytes.load_u16_le(b, 12u64)
+    let h = std.bytes.load_u16_le(b, 14u64)
+    if w == 0u16 || h == 0u16 {
+        return .Err("TGA dimensions are zero")
+    }
+    let depth = b[16]
+    let desc = b[17]
+    if (desc & 0xc0u8) != 0u8 {
+        return .Err("TGA descriptor is invalid")
+    }
+    if gray {
+        if depth != 8u8 {
+            return .Err("unsupported grayscale TGA depth")
+        }
+    } else if depth != 24u8 && depth != 32u8 {
+        return .Err("unsupported truecolor TGA depth")
+    }
+    let bpp = depth.to_u64() / 8u64
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let total = img_checked_mul(w64, h64) ?? { return .Err("TGA dimensions overflow") }
+    let out_len = img_checked_mul(total, 4u64) ?? { return .Err("TGA dimensions overflow") }
+    let out = Vec.zeroed_u8(out_len)
+    let top = (desc & 0x20u8) != 0u8
+    let data_start = 18u64 + b[0].to_u64()
+    if data_start > b.len() {
+        return .Err("TGA image data is truncated")
+    }
+    if !rle {
+        let need = total * bpp
+        if need > b.len() - data_start {
+            return .Err("TGA image data is truncated")
+        }
+        let n: u64 = 0u64
+        while n < total {
+            let px = img_tga_px(b, data_start + n * bpp, gray, depth)
+            img_tga_store(mut out, w64, h64, top, n, px)
+            n += 1u64
+        }
+    } else {
+        let pos: u64 = data_start
+        let decoded: u64 = 0u64
+        while decoded < total {
+            if pos >= b.len() {
+                return .Err("TGA RLE stream is truncated")
+            }
+            let hdr = b[pos]
+            pos += 1u64
+            let count = (hdr & 0x7fu8).to_u64() + 1u64
+            if count > total - decoded {
+                return .Err("TGA RLE packet overflows the image")
+            }
+            if (hdr & 0x80u8) != 0u8 {
+                if bpp > b.len() - pos {
+                    return .Err("TGA RLE run pixel is truncated")
+                }
+                let px = img_tga_px(b, pos, gray, depth)
+                pos += bpp
+                let k: u64 = 0u64
+                while k < count {
+                    img_tga_store(mut out, w64, h64, top, decoded + k, px)
+                    k += 1u64
+                }
+            } else {
+                let bytes_need = count * bpp
+                if bytes_need > b.len() - pos {
+                    return .Err("TGA RLE raw packet is truncated")
+                }
+                let k: u64 = 0u64
+                while k < count {
+                    let px = img_tga_px(b, pos + k * bpp, gray, depth)
+                    img_tga_store(mut out, w64, h64, top, decoded + k, px)
+                    k += 1u64
+                }
+                pos += bytes_need
+            }
+            decoded += count
+        }
+    }
+    .Ok(Rgba8 { width: w.to_u32(), height: h.to_u32(), data: out })
+}
+
+pub fn encode_tga_rgba8(img: Rgba8) -> Vec<u8> {
+    let need = img_rgba8_len(img.width, img.height).unwrap_or(0u64)
+    let out = Vec.with_capacity<u8>(18u64 + need)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(2u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(img.width.to_u16())
+    out.push_u16_le(img.height.to_u16())
+    out.push_byte(32u8)
+    out.push_byte(0x28u8)
+    let i: u64 = 0u64
+    while i + 3u64 < img.data.len() {
+        out.push_byte(img.data[i + 2u64])
+        out.push_byte(img.data[i + 1u64])
+        out.push_byte(img.data[i])
+        out.push_byte(img.data[i + 3u64])
+        i += 4u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// TIFF (uncompressed LE/BE 8/16-bit Gray/RGB/RGBA strip)
+// ---------------------------------------------------------------------------
+
+priv fn img_rd16(b: [u8], off: u64, le: bool) -> u16 {
+    if le {
+        std.bytes.load_u16_le(b, off)
+    } else {
+        std.bytes.load_u16_be(b, off)
+    }
+}
+
+priv fn img_rd32(b: [u8], off: u64, le: bool) -> u32 {
+    if le {
+        std.bytes.load_u32_le(b, off)
+    } else {
+        std.bytes.load_u32_be(b, off)
+    }
+}
+
+pub fn is_tiff(b: [u8]) -> bool {
+    if b.len() < 8u64 {
+        return false
+    }
+    if b[0] == 73u8 && b[1] == 73u8 && b[2] == 42u8 && b[3] == 0u8 {
+        return true
+    }
+    b[0] == 77u8 && b[1] == 77u8 && b[2] == 0u8 && b[3] == 42u8
+}
+
+priv fn img_tiff_entry(mut out: Vec<u8>, tag: u16, kind: u16, count: u32, value: u32) {
+    out.push_u16_le(tag)
+    out.push_u16_le(kind)
+    out.push_u32_le(count)
+    out.push_u32_le(value)
+}
+
+pub fn encode_tiff_rgba8(img: Rgba8) -> Vec<u8> {
+    let have = img.data.len()
+    let bits_at: u32 = 146u32
+    let data_at: u32 = 154u32
+    let out = Vec.with_capacity<u8>(154u64 + have)
+    out.push_bytes(b"II")
+    out.push_u16_le(42u16)
+    out.push_u32_le(8u32)
+    out.push_u16_le(11u16)
+    img_tiff_entry(mut out, 256u16, 4u16, 1u32, img.width)
+    img_tiff_entry(mut out, 257u16, 4u16, 1u32, img.height)
+    img_tiff_entry(mut out, 258u16, 3u16, 4u32, bits_at)
+    img_tiff_entry(mut out, 259u16, 3u16, 1u32, 1u32)
+    img_tiff_entry(mut out, 262u16, 3u16, 1u32, 2u32)
+    img_tiff_entry(mut out, 273u16, 4u16, 1u32, data_at)
+    img_tiff_entry(mut out, 277u16, 3u16, 1u32, 4u32)
+    img_tiff_entry(mut out, 278u16, 4u16, 1u32, img.height)
+    img_tiff_entry(mut out, 279u16, 4u16, 1u32, have.to_u32())
+    img_tiff_entry(mut out, 284u16, 3u16, 1u32, 1u32)
+    img_tiff_entry(mut out, 338u16, 3u16, 1u32, 2u32)
+    out.push_u32_le(0u32)
+    out.push_u16_le(8u16)
+    out.push_u16_le(8u16)
+    out.push_u16_le(8u16)
+    out.push_u16_le(8u16)
+    out.push_bytes(img.data.view_of())
+    out
+}
+
+priv fn img_tiff_vals(b: [u8], ty: u16, count: u32, field_at: u64, le: bool)
+    -> Result<Vec<u32>, str>
+{
+    let unit: u64 = if ty == 1u16 || ty == 2u16 {
+        1u64
+    } else if ty == 3u16 {
+        2u64
+    } else if ty == 4u16 {
+        4u64
+    } else {
+        return .Err("unsupported TIFF field type")
+    }
+    let total = match img_checked_mul(count.to_u64(), unit) {
+        .Some(v) => v,
+        .None => return .Err("TIFF field size overflows"),
+    }
+    let data_at = if total <= 4u64 {
+        field_at
+    } else {
+        img_rd32(b, field_at, le).to_u64()
+    }
+    if data_at > b.len() || total > b.len() - data_at {
+        return .Err("TIFF field is out of bounds")
+    }
+    let vals = Vec.with_capacity<u32>(count.to_u64())
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        let off = data_at + i * unit
+        let v: u32 = if ty == 3u16 {
+            img_rd16(b, off, le).to_u32()
+        } else if ty == 4u16 {
+            img_rd32(b, off, le)
+        } else {
+            b[off].to_u32()
+        }
+        vals.push(v)
+        i += 1u64
+    }
+    .Ok(vals)
+}
+
+pub fn decode_tiff_rgba8(b: [u8]) -> Result<Rgba8, str> {
+    if b.len() < 8u64 {
+        return .Err("TIFF header is truncated")
+    }
+    let le: bool = if b[0] == 73u8 && b[1] == 73u8 {
+        true
+    } else if b[0] == 77u8 && b[1] == 77u8 {
+        false
+    } else {
+        return .Err("not a TIFF file")
+    }
+    if img_rd16(b, 2u64, le) != 42u16 {
+        return .Err("invalid TIFF magic")
+    }
+    let ifd = img_rd32(b, 4u64, le).to_u64()
+    if ifd > b.len() || b.len() - ifd < 2u64 {
+        return .Err("TIFF IFD is out of bounds")
+    }
+    let count = img_rd16(b, ifd, le).to_u64()
+    let table = match img_checked_mul(count, 12u64) {
+        .Some(v) => v,
+        .None => return .Err("TIFF IFD size overflows"),
+    }
+    if table + 4u64 > b.len() - (ifd + 2u64) {
+        return .Err("TIFF IFD is truncated")
+    }
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let bits = Vec.new<u32>()
+    let compression: u32 = 1u32
+    let photometric: u32 = 1u32
+    let strip_offsets = Vec.new<u32>()
+    let strip_counts = Vec.new<u32>()
+    let samples: u32 = 1u32
+    let rows_per_strip: u32 = 0u32
+    let planar: u32 = 1u32
+    let has_w: bool = false
+    let has_h: bool = false
+    let i: u64 = 0u64
+    while i < count {
+        let e = ifd + 2u64 + i * 12u64
+        let tag = img_rd16(b, e, le)
+        let ty = img_rd16(b, e + 2u64, le)
+        let cnt = img_rd32(b, e + 4u64, le)
+        if tag == 256u16 {
+            let v = img_tiff_vals(b, ty, cnt, e + 8u64, le)?
+            if v.len() == 0u64 { return .Err("TIFF width is missing") }
+            width = v[0]
+            has_w = true
+        } else if tag == 257u16 {
+            let v = img_tiff_vals(b, ty, cnt, e + 8u64, le)?
+            if v.len() == 0u64 { return .Err("TIFF height is missing") }
+            height = v[0]
+            has_h = true
+        } else if tag == 258u16 {
+            let v = img_tiff_vals(b, ty, cnt, e + 8u64, le)?
+            let k: u64 = 0u64
+            while k < v.len() {
+                bits.push(v[k])
+                k += 1u64
+            }
+        } else if tag == 259u16 {
+            let v = img_tiff_vals(b, ty, cnt, e + 8u64, le)?
+            if v.len() > 0u64 { compression = v[0] }
+        } else if tag == 262u16 {
+            let v = img_tiff_vals(b, ty, cnt, e + 8u64, le)?
+            if v.len() > 0u64 { photometric = v[0] }
+        } else if tag == 273u16 {
+            let v = img_tiff_vals(b, ty, cnt, e + 8u64, le)?
+            let k: u64 = 0u64
+            while k < v.len() {
+                strip_offsets.push(v[k])
+                k += 1u64
+            }
+        } else if tag == 277u16 {
+            let v = img_tiff_vals(b, ty, cnt, e + 8u64, le)?
+            if v.len() > 0u64 { samples = v[0] }
+        } else if tag == 278u16 {
+            let v = img_tiff_vals(b, ty, cnt, e + 8u64, le)?
+            if v.len() > 0u64 { rows_per_strip = v[0] }
+        } else if tag == 279u16 {
+            let v = img_tiff_vals(b, ty, cnt, e + 8u64, le)?
+            let k: u64 = 0u64
+            while k < v.len() {
+                strip_counts.push(v[k])
+                k += 1u64
+            }
+        } else if tag == 284u16 {
+            let v = img_tiff_vals(b, ty, cnt, e + 8u64, le)?
+            if v.len() > 0u64 { planar = v[0] }
+        }
+        i += 1u64
+    }
+    if !has_w || !has_h || width == 0u32 || height == 0u32 || width > 2147483647u32 || height > 2147483647u32 {
+        return .Err("invalid TIFF dimensions")
+    }
+    if compression != 1u32 {
+        return .Err("compressed TIFF is not supported")
+    }
+    if planar != 1u32 {
+        return .Err("planar TIFF is not supported")
+    }
+    if photometric != 0u32 && photometric != 1u32 && photometric != 2u32 {
+        return .Err("unsupported TIFF photometric interpretation")
+    }
+    if bits.len() == 0u64 {
+        return .Err("TIFF BitsPerSample is missing")
+    }
+    let depth_bits = bits[0]
+    if depth_bits != 8u32 && depth_bits != 16u32 {
+        return .Err("unsupported TIFF bit depth")
+    }
+    let kbits: u64 = 0u64
+    while kbits < bits.len() {
+        if bits[kbits] != depth_bits {
+            return .Err("mixed TIFF bit depths are not supported")
+        }
+        kbits += 1u64
+    }
+    if photometric == 2u32 {
+        if samples != 3u32 && samples != 4u32 {
+            return .Err("unsupported TIFF RGB sample count")
+        }
+    } else {
+        if samples != 1u32 && samples != 2u32 {
+            return .Err("unsupported TIFF gray sample count")
+        }
+    }
+    if strip_offsets.len() == 0u64 || strip_counts.len() != strip_offsets.len() {
+        return .Err("TIFF strip tables are invalid")
+    }
+    if rows_per_strip == 0u32 {
+        rows_per_strip = height
+    }
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    let bps: u64 = depth_bits.to_u64() / 8u64
+    let samples64 = samples.to_u64()
+    let row_px = match img_checked_mul(w64, samples64) {
+        .Some(v) => v,
+        .None => return .Err("TIFF row size overflows"),
+    }
+    let row_bytes = match img_checked_mul(row_px, bps) {
+        .Some(v) => v,
+        .None => return .Err("TIFF row size overflows"),
+    }
+    let out_len = match img_rgba8_len(width, height) {
+        .Some(v) => v,
+        .None => return .Err("TIFF image size overflows"),
+    }
+    let out = Vec.zeroed_u8(out_len)
+    let rows_done: u64 = 0u64
+    let s: u64 = 0u64
+    while s < strip_offsets.len() {
+        let y_start = s * rows_per_strip.to_u64()
+        if y_start >= h64 {
+            return .Err("TIFF has extra strips")
+        }
+        let rows = if rows_per_strip.to_u64() < h64 - y_start { rows_per_strip.to_u64() } else { h64 - y_start }
+        let need = match img_checked_mul(rows, row_bytes) {
+            .Some(v) => v,
+            .None => return .Err("TIFF strip size overflows"),
+        }
+        let off = strip_offsets[s].to_u64()
+        let cnt = strip_counts[s].to_u64()
+        if need > cnt || off > b.len() || cnt > b.len() - off {
+            return .Err("TIFF strip is out of bounds")
+        }
+        let r: u64 = 0u64
+        while r < rows {
+            let y = y_start + r
+            let row_base = off + r * row_bytes
+            let x: u64 = 0u64
+            while x < w64 {
+                let base = row_base + x * samples64 * bps
+                let rr: u8 = 0u8
+                let gg: u8 = 0u8
+                let bb: u8 = 0u8
+                let aa: u8 = 255u8
+                if photometric == 2u32 {
+                    let rv = if bps == 2u64 { img_rd16(b, base, le) } else { b[base].to_u16() }
+                    let gv = if bps == 2u64 { img_rd16(b, base + bps, le) } else { b[base + bps].to_u16() }
+                    let bv = if bps == 2u64 { img_rd16(b, base + 2u64 * bps, le) } else { b[base + 2u64 * bps].to_u16() }
+                    if bps == 2u64 {
+                        rr = img_u16_to_u8(rv)
+                        gg = img_u16_to_u8(gv)
+                        bb = img_u16_to_u8(bv)
+                    } else {
+                        rr = rv.to_u8()
+                        gg = gv.to_u8()
+                        bb = bv.to_u8()
+                    }
+                    if samples64 == 4u64 {
+                        let av = if bps == 2u64 { img_rd16(b, base + 3u64 * bps, le) } else { b[base + 3u64 * bps].to_u16() }
+                        aa = if bps == 2u64 { img_u16_to_u8(av) } else { av.to_u8() }
+                    }
+                } else {
+                    let gv = if bps == 2u64 { img_rd16(b, base, le) } else { b[base].to_u16() }
+                    let gfinal: u16 = if photometric == 0u32 {
+                        if bps == 2u64 { 65535u16 - gv } else { 255u16 - gv }
+                    } else {
+                        gv
+                    }
+                    let g8 = if bps == 2u64 { img_u16_to_u8(gfinal) } else { gfinal.to_u8() }
+                    rr = g8
+                    gg = g8
+                    bb = g8
+                    if samples64 == 2u64 {
+                        let av = if bps == 2u64 { img_rd16(b, base + bps, le) } else { b[base + bps].to_u16() }
+                        aa = if bps == 2u64 { img_u16_to_u8(av) } else { av.to_u8() }
+                    }
+                }
+                let oo = (y * w64 + x) * 4u64
+                out[oo] = rr
+                out[oo + 1u64] = gg
+                out[oo + 2u64] = bb
+                out[oo + 3u64] = aa
+                x += 1u64
+            }
+            r += 1u64
+        }
+        rows_done += rows
+        s += 1u64
+    }
+    if rows_done != h64 {
+        return .Err("TIFF strips do not cover the image")
+    }
+    .Ok(Rgba8 { width: width, height: height, data: out })
+}
+
+priv fn img_tiff_dims(b: [u8]) -> Result<(u32, u32), str> {
+    if b.len() < 8u64 || !is_tiff(b) {
+        return .Err("not a TIFF file")
+    }
+    let le: bool = b[0] == 73u8
+    if img_rd16(b, 2u64, le) != 42u16 {
+        return .Err("invalid TIFF magic")
+    }
+    let ifd = img_rd32(b, 4u64, le).to_u64()
+    if ifd > b.len() || b.len() - ifd < 2u64 {
+        return .Err("TIFF IFD is out of bounds")
+    }
+    let count = img_rd16(b, ifd, le).to_u64()
+    let table = match img_checked_mul(count, 12u64) {
+        .Some(v) => v,
+        .None => return .Err("TIFF IFD size overflows"),
+    }
+    if table + 4u64 > b.len() - (ifd + 2u64) {
+        return .Err("TIFF IFD is truncated")
+    }
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let has_w: bool = false
+    let has_h: bool = false
+    let i: u64 = 0u64
+    while i < count {
+        let e = ifd + 2u64 + i * 12u64
+        let tag = img_rd16(b, e, le)
+        let ty = img_rd16(b, e + 2u64, le)
+        let cnt = img_rd32(b, e + 4u64, le)
+        if tag == 256u16 {
+            let v = img_tiff_vals(b, ty, cnt, e + 8u64, le)?
+            if v.len() == 0u64 { return .Err("TIFF width is missing") }
+            width = v[0]
+            has_w = true
+        } else if tag == 257u16 {
+            let v = img_tiff_vals(b, ty, cnt, e + 8u64, le)?
+            if v.len() == 0u64 { return .Err("TIFF height is missing") }
+            height = v[0]
+            has_h = true
+        }
+        i += 1u64
+    }
+    if !has_w || !has_h || width == 0u32 || height == 0u32 || width > 2147483647u32 || height > 2147483647u32 {
+        return .Err("invalid TIFF dimensions")
+    }
+    .Ok((width, height))
+}
+
+// ---------------------------------------------------------------------------
+// BMP
+// ---------------------------------------------------------------------------
+
+priv fn img_is_bmp(b: [u8]) -> bool {
+    if b.len() < 34u64 {
+        return false
+    }
+    if b[0] != 66u8 || b[1] != 77u8 {
+        return false
+    }
+    let dib = std.bytes.load_u32_le(b, 14u64)
+    if dib != 40u32 && dib != 52u32 && dib != 56u32 && dib != 108u32 && dib != 124u32 {
+        return false
+    }
+    let w = std.bytes.load_i32_le(b, 18u64)
+    let h = std.bytes.load_i32_le(b, 22u64)
+    let planes = std.bytes.load_u16_le(b, 26u64)
+    let bpp = std.bytes.load_u16_le(b, 28u64)
+    let comp = std.bytes.load_u32_le(b, 30u64)
+    w > 0i32 && h != 0i32 && planes == 1u16 && (bpp == 8u16 || bpp == 24u16 || bpp == 32u16) && comp == 0u32
+}
+
+priv fn img_bmp_dims(b: [u8]) -> Result<(u32, u32), str> {
+    if b.len() < 26u64 || b[0] != 66u8 || b[1] != 77u8 {
+        return .Err("not a BMP file")
+    }
+    let w = std.bytes.load_i32_le(b, 18u64)
+    let h = std.bytes.load_i32_le(b, 22u64)
+    if w <= 0i32 || h == 0i32 {
+        return .Err("invalid BMP dimensions")
+    }
+    let hh: i64 = h.to_i64()
+    let ah: i64 = if hh < 0i64 { -hh } else { hh }
+    if ah > 2147483647i64 {
+        return .Err("invalid BMP height")
+    }
+    .Ok((w.to_u32(), ah.to_u32()))
+}
+
+pub fn decode_bmp_rgba8(b: [u8]) -> Result<Rgba8, str> {
+    if !img_is_bmp(b) {
+        return .Err("not a supported BMP file")
+    }
+    let data_off = std.bytes.load_u32_le(b, 10u64).to_u64()
+    let dib = std.bytes.load_u32_le(b, 14u64).to_u64()
+    let w_raw = std.bytes.load_i32_le(b, 18u64)
+    let h_raw = std.bytes.load_i32_le(b, 22u64)
+    let bpp = std.bytes.load_u16_le(b, 28u64)
+    if w_raw <= 0i32 || h_raw == 0i32 {
+        return .Err("invalid BMP dimensions")
+    }
+    let w = w_raw.to_u64()
+    let hh: i64 = h_raw.to_i64()
+    let top = hh < 0i64
+    let h = if top { (-hh).to_u64() } else { hh.to_u64() }
+    let bytes_pp = bpp.to_u64() / 8u64
+    let row_bits = match img_checked_mul(w, bpp.to_u64()) {
+        .Some(v) => v,
+        .None => return .Err("BMP row size overflows"),
+    }
+    let stride = ((row_bits + 31u64) / 32u64) * 4u64
+    if data_off > b.len() {
+        return .Err("BMP pixel data offset is out of bounds")
+    }
+    let palette = Vec.new<u8>()
+    if bpp == 8u16 {
+        let pal_start = 14u64 + dib
+        let pal_len = 256u64 * 4u64
+        if pal_start > b.len() || pal_len > b.len() - pal_start {
+            return .Err("BMP palette is truncated")
+        }
+        palette.push_bytes(b[pal_start..pal_start + pal_len])
+    }
+    let need = match img_checked_mul(h, stride) {
+        .Some(v) => v,
+        .None => return .Err("BMP image size overflows"),
+    }
+    if need > b.len() - data_off {
+        return .Err("BMP pixel data is truncated")
+    }
+    let out_len = match img_rgba8_len(w.to_u32(), h.to_u32()) {
+        .Some(v) => v,
+        .None => return .Err("BMP image size overflows"),
+    }
+    let out = Vec.zeroed_u8(out_len)
+    let py: u64 = 0u64
+    while py < h {
+        let src_row = if top { py } else { h - 1u64 - py }
+        let row_off = data_off + src_row * stride
+        let px: u64 = 0u64
+        while px < w {
+            let sp = row_off + px * bytes_pp
+            let rr: u8 = 0u8
+            let gg: u8 = 0u8
+            let bb: u8 = 0u8
+            let aa: u8 = 255u8
+            if bpp == 8u16 {
+                let idx = b[sp].to_u64() * 4u64
+                let pv = palette.view_of()
+                bb = pv[idx]
+                gg = pv[idx + 1u64]
+                rr = pv[idx + 2u64]
+            } else if bpp == 24u16 {
+                bb = b[sp]
+                gg = b[sp + 1u64]
+                rr = b[sp + 2u64]
+            } else {
+                bb = b[sp]
+                gg = b[sp + 1u64]
+                rr = b[sp + 2u64]
+                aa = b[sp + 3u64]
+            }
+            let oo = (py * w + px) * 4u64
+            out[oo] = rr
+            out[oo + 1u64] = gg
+            out[oo + 2u64] = bb
+            out[oo + 3u64] = aa
+            px += 1u64
+        }
+        py += 1u64
+    }
+    .Ok(Rgba8 { width: w.to_u32(), height: h.to_u32(), data: out })
+}
+
+// ---------------------------------------------------------------------------
+// QOI
+// ---------------------------------------------------------------------------
+
+priv fn img_is_qoi(b: [u8]) -> bool {
+    b.len() >= 14u64 && b[0] == 113u8 && b[1] == 111u8 && b[2] == 105u8 && b[3] == 102u8
+}
+
+pub fn decode_qoi_rgba8(b: [u8]) -> Result<Rgba8, str> {
+    if !img_is_qoi(b) {
+        return .Err("not a QOI file")
+    }
+    let w = std.bytes.load_u32_be(b, 4u64)
+    let h = std.bytes.load_u32_be(b, 8u64)
+    if w == 0u32 || h == 0u32 || w > 2147483647u32 || h > 2147483647u32 {
+        return .Err("invalid QOI dimensions")
+    }
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let total = img_checked_mul(w64, h64) ?? { return .Err("QOI dimensions overflow") }
+    let out_len = img_checked_mul(total, 4u64) ?? { return .Err("QOI dimensions overflow") }
+    let out = Vec.with_capacity<u8>(out_len)
+    let index: Vec<[u8; 4]> = Vec.filled(64u64, [0u8, 0u8, 0u8, 0u8])
+    let pr: u8 = 0u8
+    let pg: u8 = 0u8
+    let pb: u8 = 0u8
+    let pa: u8 = 255u8
+    let pos: u64 = 14u64
+    let written: u64 = 0u64
+    let run: u64 = 0u64
+    while written < total {
+        if run > 0u64 {
+            run -= 1u64
+        } else {
+            if pos >= b.len() {
+                return .Err("QOI stream is truncated")
+            }
+            let op = b[pos]
+            pos += 1u64
+            if op == 0xfeu8 {
+                if b.len() - pos < 3u64 {
+                    return .Err("QOI RGB op is truncated")
+                }
+                pr = b[pos]
+                pg = b[pos + 1u64]
+                pb = b[pos + 2u64]
+                pos += 3u64
+            } else if op == 0xffu8 {
+                if b.len() - pos < 4u64 {
+                    return .Err("QOI RGBA op is truncated")
+                }
+                pr = b[pos]
+                pg = b[pos + 1u64]
+                pb = b[pos + 2u64]
+                pa = b[pos + 3u64]
+                pos += 4u64
+            } else if (op & 0xc0u8) == 0x00u8 {
+                let e = index[op.to_u64()]
+                pr = e[0]
+                pg = e[1]
+                pb = e[2]
+                pa = e[3]
+            } else if (op & 0xc0u8) == 0x40u8 {
+                let dr = ((op.to_u32() >> 4u32) & 3u32).to_i32() - 2i32
+                let dg = ((op.to_u32() >> 2u32) & 3u32).to_i32() - 2i32
+                let db = (op & 3u8).to_i32() - 2i32
+                pr = ((pr.to_i32() + dr) & 255i32).to_u8()
+                pg = ((pg.to_i32() + dg) & 255i32).to_u8()
+                pb = ((pb.to_i32() + db) & 255i32).to_u8()
+            } else if (op & 0xc0u8) == 0x80u8 {
+                if pos >= b.len() {
+                    return .Err("QOI luma op is truncated")
+                }
+                let dg = (op & 0x3fu8).to_i32() - 32i32
+                let b2 = b[pos]
+                pos += 1u64
+                let dr = dg + ((b2 >> 4u8) & 0x0fu8).to_i32() - 8i32
+                let db = dg + (b2 & 0x0fu8).to_i32() - 8i32
+                pr = ((pr.to_i32() + dr) & 255i32).to_u8()
+                pg = ((pg.to_i32() + dg) & 255i32).to_u8()
+                pb = ((pb.to_i32() + db) & 255i32).to_u8()
+            } else {
+                let rr = op & 0x3fu8
+                run = rr.to_u64()
+            }
+            let is_run_op = (op & 0xc0u8) == 0xc0u8 && op != 0xfeu8 && op != 0xffu8
+            if !is_run_op {
+                let hash = ((pr.to_u64() * 3u64 + pg.to_u64() * 5u64 +
+                    pb.to_u64() * 7u64 + pa.to_u64() * 11u64) % 64u64)
+                index[hash] = [pr, pg, pb, pa]
+            }
+        }
+        out.push(pr)
+        out.push(pg)
+        out.push(pb)
+        out.push(pa)
+        written += 1u64
+    }
+    .Ok(Rgba8 { width: w, height: h, data: out })
+}
+
+// ---------------------------------------------------------------------------
+// OpenEXR (scanline v2, single part)
+// ---------------------------------------------------------------------------
+
+pub fn is_exr(b: [u8]) -> bool {
+    b.len() >= 4u64 && b[0] == 0x76u8 && b[1] == 0x2fu8 && b[2] == 0x31u8 && b[3] == 0x01u8
+}
+
+priv fn img_f16_to_f32(h: u16) -> f32 {
+    let hv: u32 = h.to_u32()
+    let sign: u32 = (hv & 0x8000u32) << 16u32
+    let exp: u32 = (hv >> 10u32) & 0x1fu32
+    let mant: u32 = hv & 0x3ffu32
+    if exp == 0u32 {
+        if mant == 0u32 {
+            return std.f32.from_bits(sign)
+        }
+        let m: u32 = mant
+        let k: u32 = 0u32
+        while (m & 0x400u32) == 0u32 {
+            m = m << 1u32
+            k = k + 1u32
+        }
+        let biased: u32 = 113u32 - k
+        let bits: u32 = sign | (biased << 23u32) | ((m & 0x3ffu32) << 13u32)
+        return std.f32.from_bits(bits)
+    }
+    if exp == 31u32 {
+        if mant == 0u32 {
+            return std.f32.from_bits(sign | 0x7f800000u32)
+        }
+        return std.f32.from_bits(sign | 0x7fc00000u32 | (mant << 13u32))
+    }
+    let bits: u32 = sign | ((exp + 112u32) << 23u32) | (mant << 13u32)
+    std.f32.from_bits(bits)
+}
+
+priv fn img_f32_to_f16(x: f32) -> u16 {
+    let bits: u32 = x.to_bits()
+    let sign: u32 = (bits >> 16u32) & 0x8000u32
+    let exp: i32 = ((bits >> 23u32) & 0xffu32).to_i32()
+    let mant: u32 = bits & 0x7fffffu32
+    if exp == 255i32 {
+        if mant == 0u32 {
+            return (sign | 0x7c00u32).to_u16()
+        }
+        let payload: u32 = mant >> 13u32
+        return (sign | 0x7e00u32 | payload).to_u16()
+    }
+    let h_exp: i32 = exp - 112i32
+    if h_exp >= 31i32 {
+        return (sign | 0x7c00u32).to_u16()
+    }
+    if h_exp > 0i32 {
+        let q: u32 = mant >> 13u32
+        let rem: u32 = mant & 0x1fffu32
+        if rem > 0x1000u32 || (rem == 0x1000u32 && (q & 1u32) == 1u32) {
+            q = q + 1u32
+        }
+        let he: i32 = h_exp
+        if q >= 0x400u32 {
+            q = 0u32
+            he = he + 1i32
+        }
+        if he >= 31i32 {
+            return (sign | 0x7c00u32).to_u16()
+        }
+        return (sign | (he.to_u32() << 10u32) | q).to_u16()
+    }
+    if h_exp < -10i32 {
+        return sign.to_u16()
+    }
+    let m: u32 = 0x800000u32 + mant
+    let shift: u32 = (14i32 - h_exp).to_u32()
+    let q: u32 = m >> shift
+    let mask: u32 = (1u32 << shift) - 1u32
+    let rem: u32 = m & mask
+    let half: u32 = 1u32 << (shift - 1u32)
+    let out_q: u32 = q
+    if rem > half || (rem == half && (q & 1u32) == 1u32) {
+        out_q = out_q + 1u32
+    }
+    (sign | out_q).to_u16()
+}
+
+@overflow(wrap)
+priv fn img_exr_zip_preprocess(raw: [u8]) -> Vec<u8> {
+    let n = raw.len()
+    if n == 0u64 {
+        return Vec.zeroed_u8(0u64)
+    }
+    // Separate even-indexed bytes into the first half and odd into the second.
+    let sep = Vec.zeroed_u8(n)
+    let nh = (n + 1u64) / 2u64
+    let i: u64 = 0u64
+    while i < n {
+        if (i & 1u64) == 0u64 {
+            sep[i / 2u64] = raw[i]
+        } else {
+            sep[nh + i / 2u64] = raw[i]
+        }
+        i += 1u64
+    }
+    // Convert samples to differences.
+    let prev: u8 = sep[0]
+    i = 1u64
+    while i < n {
+        let cur = sep[i]
+        sep[i] = cur - prev + 128u8
+        prev = cur
+        i += 1u64
+    }
+    sep
+}
+
+@overflow(wrap)
+priv fn img_exr_zip_postprocess(mut data: Vec<u8>) -> Vec<u8> {
+    let n = data.len()
+    // Integrate differences back to samples.
+    let i: u64 = 1u64
+    while i < n {
+        data[i] = data[i - 1u64] + data[i] - 128u8
+        i += 1u64
+    }
+    // Interleave the two halves.
+    let nh = (n + 1u64) / 2u64
+    let out = Vec.zeroed_u8(n)
+    let k: u64 = 0u64
+    while k * 2u64 < n {
+        out[k * 2u64] = data[k]
+        if k * 2u64 + 1u64 < n {
+            out[k * 2u64 + 1u64] = data[nh + k]
+        }
+        k += 1u64
+    }
+    out
+}
+
+priv struct ImgExrChanDef {
+    priv name: str,
+    priv ptype: i32,
+    priv x_samp: i32,
+    priv y_samp: i32,
+}
+
+priv struct ImgExrHeader {
+    priv width: u32,
+    priv height: u32,
+    priv y_min: i32,
+    priv compression: u8,
+    priv channels: Vec<ImgExrChanDef>,
+    priv attrs: Vec<(str, str)>,
+    priv data_start: u64,
+}
+
+priv fn img_exr_read_cstr(b: [u8], pos: u64) -> Result<(str, u64), str> {
+    if pos >= b.len() {
+        return .Err("EXR string is truncated")
+    }
+    let i: u64 = pos
+    while i < b.len() && b[i] != 0u8 {
+        i += 1u64
+    }
+    if i >= b.len() {
+        return .Err("EXR string is unterminated")
+    }
+    let s = std.text.from_utf8_lossy(b[pos..i])
+    .Ok((s, i + 1u64))
+}
+
+priv fn img_exr_parse_header(b: [u8]) -> Result<ImgExrHeader, str> {
+    if b.len() < 8u64 || !is_exr(b) {
+        return .Err("not an OpenEXR file")
+    }
+    let version = std.bytes.load_u32_le(b, 4u64)
+    if (version & 0xffu32) != 2u32 {
+        return .Err("unsupported EXR version")
+    }
+    if (version & 0x200u32) != 0u32 || (version & 0x800u32) != 0u32 || (version & 0x1000u32) != 0u32 {
+        return .Err("only single-part scanline EXR is supported")
+    }
+    let pos: u64 = 8u64
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let y_min: i32 = 0i32
+    let compression: u8 = 0u8
+    let line_order: u8 = 0u8
+    let defs = Vec.new<ImgExrChanDef>()
+    let attrs = Vec.new<(str, str)>()
+    let has_dims: bool = false
+    let has_channels: bool = false
+    let done: bool = false
+    while !done {
+        if pos >= b.len() {
+            return .Err("EXR header is truncated")
+        }
+        if b[pos] == 0u8 {
+            pos += 1u64
+            done = true
+        } else {
+            let nr = img_exr_read_cstr(b, pos)?
+            let nr_next = nr.1
+            let name = nr.0
+            pos = nr_next
+            let tr = img_exr_read_cstr(b, pos)?
+            let tr_next = tr.1
+            let ty = tr.0
+            pos = tr_next
+            if b.len() - pos < 4u64 {
+                return .Err("EXR attribute size is truncated")
+            }
+            let size = std.bytes.load_u32_le(b, pos).to_u64()
+            pos += 4u64
+            let vend = match img_checked_add(pos, size) {
+                .Some(v) => v,
+                .None => return .Err("EXR attribute size overflows"),
+            }
+            if vend > b.len() {
+                return .Err("EXR attribute is truncated")
+            }
+            if name == "channels" {
+                if ty != "chlist" {
+                    return .Err("EXR channels attribute has the wrong type")
+                }
+                let p: u64 = pos
+                let parsing: bool = true
+                while parsing {
+                    if p >= vend {
+                        return .Err("EXR channel list is truncated")
+                    }
+                    if b[p] == 0u8 {
+                        p += 1u64
+                        parsing = false
+                    } else {
+                        let cr = img_exr_read_cstr(b, p)?
+                        let cr_next = cr.1
+                        if cr_next > vend {
+                            return .Err("EXR channel name overruns the attribute")
+                        }
+                        p = cr_next
+                        if vend - p < 16u64 {
+                            return .Err("EXR channel entry is truncated")
+                        }
+                        let pt = std.bytes.load_i32_le(b, p)
+                        let xs = std.bytes.load_i32_le(b, p + 8u64)
+                        let ys = std.bytes.load_i32_le(b, p + 12u64)
+                        p += 16u64
+                        defs.push(ImgExrChanDef { name: cr.0, ptype: pt, x_samp: xs, y_samp: ys })
+                    }
+                }
+                has_channels = true
+            } else if name == "compression" {
+                if size != 1u64 {
+                    return .Err("EXR compression attribute has the wrong size")
+                }
+                compression = b[pos]
+            } else if name == "dataWindow" || name == "displayWindow" {
+                if size != 16u64 {
+                    return .Err("EXR dataWindow attribute has the wrong size")
+                }
+                if name == "dataWindow" {
+                    let x0 = std.bytes.load_i32_le(b, pos)
+                    let y0 = std.bytes.load_i32_le(b, pos + 4u64)
+                    let x1 = std.bytes.load_i32_le(b, pos + 8u64)
+                    let y1 = std.bytes.load_i32_le(b, pos + 12u64)
+                    let wi: i64 = x1.to_i64() - x0.to_i64() + 1i64
+                    let hi: i64 = y1.to_i64() - y0.to_i64() + 1i64
+                    if wi <= 0i64 || hi <= 0i64 || wi > 2147483647i64 || hi > 2147483647i64 {
+                        return .Err("invalid EXR data window")
+                    }
+                    width = wi.to_u32()
+                    height = hi.to_u32()
+                    y_min = y0
+                    has_dims = true
+                }
+            } else if name == "lineOrder" {
+                if size != 1u64 {
+                    return .Err("EXR lineOrder attribute has the wrong size")
+                }
+                line_order = b[pos]
+            } else if ty == "string" {
+                let val = std.text.from_utf8_lossy(b[pos..vend])
+                attrs.push((name.clone(), val))
+            }
+            pos = vend
+        }
+    }
+    if !has_dims || !has_channels || defs.len() == 0u64 {
+        return .Err("EXR header is missing required attributes")
+    }
+    if line_order != 0u8 {
+        return .Err("EXR lineOrder must be increasing Y")
+    }
+    .Ok(ImgExrHeader {
+        width: width,
+        height: height,
+        y_min: y_min,
+        compression: compression,
+        channels: defs,
+        attrs: attrs,
+        data_start: pos,
+    })
+}
+
+pub fn exr_dims(b: [u8]) -> Result<(u32, u32), str> {
+    let hdr = img_exr_parse_header(b)?
+    return .Ok((hdr.width, hdr.height))
+}
+
+priv fn img_exr_push_attr(mut out: Vec<u8>, name: str, ty: str, value: [u8]) {
+    img_push_cstr(mut out, name)
+    img_push_cstr(mut out, ty)
+    out.push_u32_le(value.len().to_u32())
+    out.push_bytes(value)
+}
+
+priv fn img_exr_structural_attr(name: str) -> bool {
+    name == "channels" || name == "compression" || name == "dataWindow" ||
+        name == "displayWindow" || name == "lineOrder" || name == "pixelAspectRatio" ||
+        name == "screenWindowCenter" || name == "screenWindowWidth"
+}
+
+pub fn encode_exr_channels(exr: ExrImage, zip: bool) -> Result<Vec<u8>, str> {
+    if exr.width == 0u32 || exr.height == 0u32 ||
+        exr.width > 2147483647u32 || exr.height > 2147483647u32
+    {
+        return .Err("invalid EXR dimensions")
+    }
+    if exr.channels.len() == 0u64 {
+        return .Err("EXR must have at least one channel")
+    }
+    let w64 = exr.width.to_u64()
+    let h64 = exr.height.to_u64()
+    let pixels = match img_checked_mul(w64, h64) {
+        .Some(v) => v,
+        .None => return .Err("EXR dimensions overflow"),
+    }
+    let nch = exr.channels.len()
+    let i: u64 = 0u64
+    while i < nch {
+        if exr.channels[i].name.len() == 0u64 {
+            return .Err("EXR channel name is empty")
+        }
+        if exr.channels[i].values.len() != pixels {
+            return .Err("EXR channel value count does not match dimensions")
+        }
+        i += 1u64
+    }
+    let order = Vec.with_capacity<u64>(nch)
+    i = 0u64
+    while i < nch {
+        order.push(i)
+        i += 1u64
+    }
+    i = 1u64
+    while i < nch {
+        let key = order[i]
+        let j: u64 = i
+        while j > 0u64 && img_str_cmp(exr.channels[order[j - 1u64]].name, exr.channels[key].name) == .Greater {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = key
+        i += 1u64
+    }
+    i = 1u64
+    while i < nch {
+        if img_str_cmp(exr.channels[order[i - 1u64]].name, exr.channels[order[i]].name) == .Equal {
+            return .Err("EXR channel names must be unique")
+        }
+        i += 1u64
+    }
+    let compression: u8 = if zip { 3u8 } else { 0u8 }
+    let lines_per_chunk: u64 = if compression == 0u8 || compression == 2u8 { 1u64 } else { 16u64 }
+    let chunks = (h64 + lines_per_chunk - 1u64) / lines_per_chunk
+    let out = Vec.with_capacity<u8>(std.u64.saturating_add(512u64, std.u64.saturating_mul(pixels, 8u64)))
+    out.push_byte(0x76u8)
+    out.push_byte(0x2fu8)
+    out.push_byte(0x31u8)
+    out.push_byte(0x01u8)
+    out.push_u32_le(2u32)
+    let chbody = Vec.with_capacity<u8>(nch * 24u64 + 1u64)
+    i = 0u64
+    while i < nch {
+        let ci = order[i]
+        img_push_cstr(mut chbody, exr.channels[ci].name)
+        let ptype: u32 = if exr.channels[ci].half { 1u32 } else { 2u32 }
+        chbody.push_u32_le(ptype)
+        chbody.push_byte(0u8)
+        chbody.push_byte(0u8)
+        chbody.push_byte(0u8)
+        chbody.push_byte(0u8)
+        chbody.push_u32_le(1u32)
+        chbody.push_u32_le(1u32)
+        i += 1u64
+    }
+    chbody.push_byte(0u8)
+    img_exr_push_attr(mut out, "channels", "chlist", chbody.view_of())
+    let comp_body = Vec.with_capacity<u8>(1u64)
+    comp_body.push_byte(compression)
+    img_exr_push_attr(mut out, "compression", "compression", comp_body.view_of())
+    let win = Vec.with_capacity<u8>(16u64)
+    win.push_u32_le(0u32)
+    win.push_u32_le(0u32)
+    win.push_u32_le((exr.width - 1u32))
+    win.push_u32_le((exr.height - 1u32))
+    img_exr_push_attr(mut out, "dataWindow", "box2i", win.view_of())
+    let win2 = Vec.with_capacity<u8>(16u64)
+    win2.push_u32_le(0u32)
+    win2.push_u32_le(0u32)
+    win2.push_u32_le((exr.width - 1u32))
+    win2.push_u32_le((exr.height - 1u32))
+    img_exr_push_attr(mut out, "displayWindow", "box2i", win2.view_of())
+    let lo = Vec.with_capacity<u8>(1u64)
+    lo.push_byte(0u8)
+    img_exr_push_attr(mut out, "lineOrder", "lineOrder", lo.view_of())
+    let par = Vec.with_capacity<u8>(4u64)
+    par.push_u32_le(std.f32.to_bits(1.0f32))
+    img_exr_push_attr(mut out, "pixelAspectRatio", "float", par.view_of())
+    let swc = Vec.with_capacity<u8>(8u64)
+    swc.push_u32_le(std.f32.to_bits(0.0f32))
+    swc.push_u32_le(std.f32.to_bits(0.0f32))
+    img_exr_push_attr(mut out, "screenWindowCenter", "v2f", swc.view_of())
+    let sww = Vec.with_capacity<u8>(4u64)
+    sww.push_u32_le(std.f32.to_bits(1.0f32))
+    img_exr_push_attr(mut out, "screenWindowWidth", "float", sww.view_of())
+    let ai: u64 = 0u64
+    while ai < exr.attrs.len() {
+        let an = exr.attrs[ai].0
+        let av = exr.attrs[ai].1
+        if !img_exr_structural_attr(an) {
+            let vb = std.bytes.of_str(av)
+            img_exr_push_attr(mut out, an, "string", vb.view_of())
+        }
+        ai += 1u64
+    }
+    out.push_byte(0u8)
+    let table_pos = out.len()
+    let c0: u64 = 0u64
+    while c0 < chunks {
+        out.push_u64_le(0u64)
+        c0 += 1u64
+    }
+    let ci2: u64 = 0u64
+    while ci2 < chunks {
+        let y_start = ci2 * lines_per_chunk
+        let lines = if lines_per_chunk < h64 - y_start { lines_per_chunk } else { h64 - y_start }
+        let chunk_off = out.len()
+        img_put_u64_le(mut out, table_pos + ci2 * 8u64, chunk_off)
+        let raw_cap = std.u64.saturating_mul(std.u64.saturating_mul(lines, w64), std.u64.saturating_mul(nch, 4u64))
+        let raw = Vec.with_capacity<u8>(raw_cap)
+        let l: u64 = 0u64
+        while l < lines {
+            let y = y_start + l
+            let k: u64 = 0u64
+            while k < nch {
+                let ch = order[k]
+                let is_half = exr.channels[ch].half
+                let x: u64 = 0u64
+                while x < w64 {
+                    let val = exr.channels[ch].values[y * w64 + x]
+                    if is_half {
+                        raw.push_u16_le(img_f32_to_f16(val))
+                    } else {
+                        raw.push_u32_le(std.f32.to_bits(val))
+                    }
+                    x += 1u64
+                }
+                k += 1u64
+            }
+            l += 1u64
+        }
+        let payload = if compression == 0u8 {
+            raw
+        } else {
+            let pre = img_exr_zip_preprocess(raw.view_of())
+            std.compress.deflate.deflate_zlib_level(pre.view_of(), 4u8)
+        }
+        if payload.len() > 2147483647u64 {
+            return .Err("EXR chunk is too large")
+        }
+        out.push_u32_le(y_start.to_u32())
+        out.push_u32_le(payload.len().to_u32())
+        out.push_bytes(payload.view_of())
+        ci2 += 1u64
+    }
+    .Ok(out)
+}
+
+pub fn encode_exr_rgba(img: RgbaF32, half: bool, zip: bool) -> Result<Vec<u8>, str> {
+    let pixels = match img_checked_mul(img.width.to_u64(), img.height.to_u64()) {
+        .Some(v) => v,
+        .None => return .Err("EXR dimensions overflow"),
+    }
+    let need = match img_f32_len(img.width, img.height) {
+        .Some(v) => v,
+        .None => return .Err("EXR dimensions overflow"),
+    }
+    if img.data.len() != need {
+        return .Err("RGBA f32 buffer does not match its dimensions")
+    }
+    let vr = Vec.with_capacity<f32>(pixels)
+    let vg = Vec.with_capacity<f32>(pixels)
+    let vb = Vec.with_capacity<f32>(pixels)
+    let va = Vec.with_capacity<f32>(pixels)
+    let p: u64 = 0u64
+    while p < pixels {
+        let off = p * 4u64
+        vr.push(img.data[off])
+        vg.push(img.data[off + 1u64])
+        vb.push(img.data[off + 2u64])
+        va.push(img.data[off + 3u64])
+        p += 1u64
+    }
+    let chans = Vec.with_capacity<ExrChannel>(4u64)
+    chans.push(ExrChannel { name: "R", values: vr, half: half })
+    chans.push(ExrChannel { name: "G", values: vg, half: half })
+    chans.push(ExrChannel { name: "B", values: vb, half: half })
+    chans.push(ExrChannel { name: "A", values: va, half: half })
+    let exr = ExrImage { width: img.width, height: img.height, channels: chans, attrs: Vec.new<(str, str)>() }
+    encode_exr_channels(exr, zip)
+}
+
+priv fn img_exr_decode_payload(payload: [u8], compression: u8, expected: u64) -> Result<Vec<u8>, str> {
+    if compression == 0u8 {
+        if payload.len() != expected {
+            return .Err("EXR uncompressed chunk size mismatch")
+        }
+        let out = Vec.with_capacity<u8>(expected)
+        out.push_bytes(payload)
+        return .Ok(out)
+    }
+    let opts = std.compress.deflate.Options.default()
+    opts.max_out = expected
+    opts.max_blocks = std.u64.MAX
+    opts.size_hint = expected
+    let res: Result<Vec<u8>, std.compress.deflate.Error> = try std.compress.deflate.inflate_zlib(payload, opts)
+    let inflated = match res {
+        .Ok(v) => v,
+        .Err(_) => return .Err("EXR ZIP chunk is corrupt"),
+    }
+    if inflated.len() != expected {
+        return .Err("EXR ZIP chunk inflated size mismatch")
+    }
+    .Ok(img_exr_zip_postprocess(mut inflated))
+}
+
+pub fn decode_exr(b: [u8]) -> Result<ExrImage, str> {
+    let hdr = img_exr_parse_header(b)?
+    if hdr.compression != 0u8 && hdr.compression != 2u8 && hdr.compression != 3u8 {
+        return .Err("unsupported EXR compression")
+    }
+    let w64 = hdr.width.to_u64()
+    let h64 = hdr.height.to_u64()
+    let pixels = match img_checked_mul(w64, h64) {
+        .Some(v) => v,
+        .None => return .Err("EXR dimensions overflow"),
+    }
+    let nch = hdr.channels.len()
+    let channels = Vec.with_capacity<ExrChannel>(nch)
+    let bytes_per_pixel: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < nch {
+        let xsamp = hdr.channels[ci].x_samp
+        let ysamp = hdr.channels[ci].y_samp
+        let ptype = hdr.channels[ci].ptype
+        if xsamp != 1i32 || ysamp != 1i32 {
+            return .Err("subsampled EXR channels are not supported")
+        }
+        if ptype != 0i32 && ptype != 1i32 && ptype != 2i32 {
+            return .Err("unsupported EXR pixel type")
+        }
+        let bpp: u64 = if ptype == 1i32 { 2u64 } else { 4u64 }
+        let row_bytes_ch = img_checked_mul(w64, bpp) ?? { return .Err("EXR channel size overflows") }
+        bytes_per_pixel = img_checked_add(bytes_per_pixel, row_bytes_ch) ?? { return .Err("EXR channel size overflows") }
+        let cname = hdr.channels[ci].name.clone()
+        channels.push(ExrChannel {
+            name: cname,
+            values: Vec.filled<f32>(pixels, 0.0f32),
+            half: ptype == 1i32,
+        })
+        ci += 1u64
+    }
+    let lines_per_chunk: u64 = if hdr.compression == 0u8 || hdr.compression == 2u8 { 1u64 } else { 16u64 }
+    let chunks = (h64 + lines_per_chunk - 1u64) / lines_per_chunk
+    let table_bytes = match img_checked_mul(chunks, 8u64) {
+        .Some(v) => v,
+        .None => return .Err("EXR offset table overflows"),
+    }
+    if hdr.data_start > b.len() || table_bytes > b.len() - hdr.data_start {
+        return .Err("EXR offset table is truncated")
+    }
+    let offsets = Vec.with_capacity<u64>(chunks)
+    let oi: u64 = 0u64
+    while oi < chunks {
+        offsets.push(std.bytes.load_u64_le(b, hdr.data_start + oi * 8u64))
+        oi += 1u64
+    }
+    let chunk_i: u64 = 0u64
+    while chunk_i < chunks {
+        let off = offsets[chunk_i]
+        if off > b.len() || b.len() - off < 8u64 {
+            return .Err("EXR chunk header is out of bounds")
+        }
+        let y = std.bytes.load_i32_le(b, off)
+        let dsize = std.bytes.load_u32_le(b, off + 4u64).to_u64()
+        let data_at = off + 8u64
+        if data_at > b.len() || dsize > b.len() - data_at {
+            return .Err("EXR chunk data is truncated")
+        }
+        let y_rel_i: i64 = y.to_i64() - hdr.y_min.to_i64()
+        if y_rel_i < 0i64 || y_rel_i >= hdr.height.to_i64() {
+            return .Err("EXR chunk y coordinate is out of range")
+        }
+        let y_rel = y_rel_i.to_u64()
+        let lines = if lines_per_chunk < h64 - y_rel { lines_per_chunk } else { h64 - y_rel }
+        let expected = match img_checked_mul(bytes_per_pixel, lines) {
+            .Some(v) => v,
+            .None => return .Err("EXR chunk size overflows"),
+        }
+        let payload = img_exr_decode_payload(b[data_at..data_at + dsize], hdr.compression, expected)?
+        let cursor: u64 = 0u64
+        let l: u64 = 0u64
+        while l < lines {
+            let row_index = y_rel + l
+            let cidx: u64 = 0u64
+            while cidx < nch {
+                let ptype = hdr.channels[cidx].ptype
+                let x: u64 = 0u64
+                while x < w64 {
+                    let val: f32 = if ptype == 0i32 {
+                        std.bytes.load_u32_le(payload.view_of(), cursor).to_f32()
+                    } else if ptype == 1i32 {
+                        img_f16_to_f32(std.bytes.load_u16_le(payload.view_of(), cursor))
+                    } else {
+                        std.f32.from_bits(std.bytes.load_u32_le(payload.view_of(), cursor))
+                    }
+                    let advance: u64 = if ptype == 1i32 { 2u64 } else { 4u64 }
+                    cursor += advance
+                    channels[cidx].values[row_index * w64 + x] = val
+                    x += 1u64
+                }
+                cidx += 1u64
+            }
+            l += 1u64
+        }
+        chunk_i += 1u64
+    }
+    let final_w = hdr.width
+    let final_h = hdr.height
+    let final_attrs = hdr.attrs
+    .Ok(ExrImage { width: final_w, height: final_h, channels: channels, attrs: final_attrs })
+}
+
+priv fn img_exr_chan_score(name: str, comp: u8) -> i32 {
+    if name.len() == 1u64 && name.byte(0u64) == comp {
+        return 100i32
+    }
+    if name.len() >= 2u64 && name.byte(name.len() - 2u64) == 46u8 && name.byte(name.len() - 1u64) == comp {
+        let sc: i32 = 10i32
+        if std.text.contains(name, "Combined") {
+            return sc + 20i32
+        }
+        if std.text.contains(name, "beauty") || std.text.contains(name, "Beauty") {
+            return sc + 10i32
+        }
+        return sc
+    }
+    -1i32
+}
+
+pub fn decode_exr_rgba(b: [u8]) -> Result<RgbaF32, str> {
+    let exr = decode_exr(b)?
+    let w64 = exr.width.to_u64()
+    let h64 = exr.height.to_u64()
+    let pixels = match img_checked_mul(w64, h64) {
+        .Some(v) => v,
+        .None => return .Err("EXR dimensions overflow"),
+    }
+    let nch = exr.channels.len()
+    let best_ri: i64 = -1i64
+    let best_gi: i64 = -1i64
+    let best_bi: i64 = -1i64
+    let best_ai: i64 = -1i64
+    let best_rb: i32 = -1i32
+    let best_gb: i32 = -1i32
+    let best_bb: i32 = -1i32
+    let best_ab: i32 = -1i32
+    let i: u64 = 0u64
+    while i < nch {
+        let nm = exr.channels[i].name.clone()
+        let sr = img_exr_chan_score(nm, 82u8)
+        if sr > best_rb {
+            best_rb = sr
+            best_ri = i.to_i64()
+        }
+        let sg = img_exr_chan_score(nm, 71u8)
+        if sg > best_gb {
+            best_gb = sg
+            best_gi = i.to_i64()
+        }
+        let sb = img_exr_chan_score(nm, 66u8)
+        if sb > best_bb {
+            best_bb = sb
+            best_bi = i.to_i64()
+        }
+        let sa = img_exr_chan_score(nm, 65u8)
+        if sa > best_ab {
+            best_ab = sa
+            best_ai = i.to_i64()
+        }
+        i += 1u64
+    }
+    let fallback: i64 = if best_ri < 0i64 && best_gi < 0i64 && best_bi < 0i64 && nch > 0u64 { 0i64 } else { -1i64 }
+    let out_len = match img_f32_len(exr.width, exr.height) {
+        .Some(v) => v,
+        .None => return .Err("EXR dimensions overflow"),
+    }
+    let data = Vec.with_capacity<f32>(out_len)
+    let p: u64 = 0u64
+    while p < pixels {
+        let rv: f32 = if best_ri >= 0i64 {
+            exr.channels[best_ri.to_u64()].values[p]
+        } else if fallback >= 0i64 {
+            exr.channels[fallback.to_u64()].values[p]
+        } else {
+            0.0f32
+        }
+        let gv: f32 = if best_gi >= 0i64 {
+            exr.channels[best_gi.to_u64()].values[p]
+        } else if fallback >= 0i64 {
+            exr.channels[fallback.to_u64()].values[p]
+        } else {
+            0.0f32
+        }
+        let bv: f32 = if best_bi >= 0i64 {
+            exr.channels[best_bi.to_u64()].values[p]
+        } else if fallback >= 0i64 {
+            exr.channels[fallback.to_u64()].values[p]
+        } else {
+            0.0f32
+        }
+        let av: f32 = if best_ai >= 0i64 {
+            exr.channels[best_ai.to_u64()].values[p]
+        } else {
+            1.0f32
+        }
+        data.push(rv)
+        data.push(gv)
+        data.push(bv)
+        data.push(av)
+        p += 1u64
+    }
+    .Ok(RgbaF32 { width: exr.width, height: exr.height, data: data })
+}
+
+// ---------------------------------------------------------------------------
+// Auto-detect and generic decode
+// ---------------------------------------------------------------------------
+
+pub fn detect_format(b: [u8]) -> Option<str> {
+    if is_png(b) {
+        return .Some("PNG")
+    }
+    if is_exr(b) {
+        return .Some("EXR")
+    }
+    if is_tiff(b) {
+        return .Some("TIFF")
+    }
+    if img_is_bmp(b) {
+        return .Some("BMP")
+    }
+    if img_is_qoi(b) {
+        return .Some("QOI")
+    }
+    if is_tga(b) {
+        return .Some("TGA")
+    }
+    .None
+}
+
+pub fn image_dims(b: [u8]) -> Result<(u32, u32), str> {
+    if is_png(b) {
+        return png_dims(b)
+    }
+    if is_exr(b) {
+        return exr_dims(b)
+    }
+    if is_tiff(b) {
+        return img_tiff_dims(b)
+    }
+    if img_is_bmp(b) {
+        return img_bmp_dims(b)
+    }
+    if img_is_qoi(b) {
+        if b.len() < 14u64 {
+            return .Err("QOI header is truncated")
+        }
+        let w = std.bytes.load_u32_be(b, 4u64)
+        let h = std.bytes.load_u32_be(b, 8u64)
+        if w == 0u32 || h == 0u32 || w > 2147483647u32 || h > 2147483647u32 {
+            return .Err("invalid QOI dimensions")
+        }
+        return .Ok((w, h))
+    }
+    if is_tga(b) {
+        let w = std.bytes.load_u16_le(b, 12u64)
+        let h = std.bytes.load_u16_le(b, 14u64)
+        if w == 0u16 || h == 0u16 {
+            return .Err("invalid TGA dimensions")
+        }
+        return .Ok((w.to_u32(), h.to_u32()))
+    }
+    .Err("unrecognized image format")
+}
+
+pub fn decode_any_rgba8(b: [u8]) -> Result<Rgba8, str> {
+    if is_png(b) {
+        return decode_png_rgba8(b)
+    }
+    if is_exr(b) {
+        let f = decode_exr_rgba(b)?
+        return .Ok(f.to_rgba8_srgb())
+    }
+    if is_tiff(b) {
+        return decode_tiff_rgba8(b)
+    }
+    if img_is_bmp(b) {
+        return decode_bmp_rgba8(b)
+    }
+    if img_is_qoi(b) {
+        return decode_qoi_rgba8(b)
+    }
+    if is_tga(b) {
+        return decode_tga_rgba8(b)
+    }
+    .Err("unrecognized image format")
+}
+
+pub fn decode_any_f32(b: [u8]) -> Result<RgbaF32, str> {
+    if is_exr(b) {
+        return decode_exr_rgba(b)
+    }
+    let rgba = decode_any_rgba8(b)?
+    return .Ok(rgba.to_f32_linear())
+}
+
+// ---------------------------------------------------------------------------
+// Contact-sheet compositor and 5x7 bitmap font
+// ---------------------------------------------------------------------------
+
+priv const IMG_SHEET_PLATE: [u8; 4] = [5u8, 5u8, 6u8, 255u8]
+priv const IMG_SHEET_LABEL: [u8; 4] = [255u8, 237u8, 140u8, 255u8]
+
+priv fn img_glyph(c: u8) -> [u8; 7] {
+    match c {
+        32u8 => [0, 0, 0, 0, 0, 0, 0],
+        33u8 => [4, 4, 4, 4, 4, 0, 4],
+        34u8 => [10, 10, 0, 0, 0, 0, 0],
+        35u8 => [10, 10, 31, 10, 31, 10, 10],
+        37u8 => [24, 25, 2, 4, 8, 19, 3],
+        38u8 => [12, 18, 20, 8, 21, 18, 13],
+        39u8 => [4, 4, 8, 0, 0, 0, 0],
+        40u8 => [2, 4, 8, 8, 8, 4, 2],
+        41u8 => [8, 4, 2, 2, 2, 4, 8],
+        42u8 => [0, 4, 21, 14, 21, 4, 0],
+        43u8 => [0, 4, 4, 31, 4, 4, 0],
+        44u8 => [0, 0, 0, 0, 12, 4, 8],
+        45u8 => [0, 0, 0, 31, 0, 0, 0],
+        46u8 => [0, 0, 0, 0, 0, 12, 12],
+        47u8 => [1, 2, 2, 4, 8, 8, 16],
+        48u8 => [14, 17, 19, 21, 25, 17, 14],
+        49u8 => [4, 12, 4, 4, 4, 4, 14],
+        50u8 => [14, 17, 1, 2, 4, 8, 31],
+        51u8 => [30, 1, 1, 14, 1, 1, 30],
+        52u8 => [2, 6, 10, 18, 31, 2, 2],
+        53u8 => [31, 16, 30, 1, 1, 17, 14],
+        54u8 => [6, 8, 16, 30, 17, 17, 14],
+        55u8 => [31, 1, 2, 4, 8, 8, 8],
+        56u8 => [14, 17, 17, 14, 17, 17, 14],
+        57u8 => [14, 17, 17, 15, 1, 2, 12],
+        58u8 => [0, 12, 12, 0, 12, 12, 0],
+        60u8 => [2, 4, 8, 16, 8, 4, 2],
+        61u8 => [0, 0, 31, 0, 31, 0, 0],
+        62u8 => [8, 4, 2, 1, 2, 4, 8],
+        63u8 => [14, 17, 1, 2, 4, 0, 4],
+        64u8 => [14, 17, 23, 21, 23, 16, 14],
+        65u8 => [14, 17, 17, 31, 17, 17, 17],
+        66u8 => [30, 17, 17, 30, 17, 17, 30],
+        67u8 => [14, 17, 16, 16, 16, 17, 14],
+        68u8 => [28, 18, 17, 17, 17, 18, 28],
+        69u8 => [31, 16, 16, 30, 16, 16, 31],
+        70u8 => [31, 16, 16, 30, 16, 16, 16],
+        71u8 => [14, 17, 16, 23, 17, 17, 15],
+        72u8 => [17, 17, 17, 31, 17, 17, 17],
+        73u8 => [14, 4, 4, 4, 4, 4, 14],
+        74u8 => [7, 2, 2, 2, 2, 18, 12],
+        75u8 => [17, 18, 20, 24, 20, 18, 17],
+        76u8 => [16, 16, 16, 16, 16, 16, 31],
+        77u8 => [17, 27, 21, 21, 17, 17, 17],
+        78u8 => [17, 17, 25, 21, 19, 17, 17],
+        79u8 => [14, 17, 17, 17, 17, 17, 14],
+        80u8 => [30, 17, 17, 30, 16, 16, 16],
+        81u8 => [14, 17, 17, 17, 21, 18, 13],
+        82u8 => [30, 17, 17, 30, 20, 18, 17],
+        83u8 => [15, 16, 16, 14, 1, 1, 30],
+        84u8 => [31, 4, 4, 4, 4, 4, 4],
+        85u8 => [17, 17, 17, 17, 17, 17, 14],
+        86u8 => [17, 17, 17, 17, 17, 10, 4],
+        87u8 => [17, 17, 17, 21, 21, 21, 10],
+        88u8 => [17, 17, 10, 4, 10, 17, 17],
+        89u8 => [17, 17, 17, 10, 4, 4, 4],
+        90u8 => [31, 1, 2, 4, 8, 16, 31],
+        91u8 => [14, 8, 8, 8, 8, 8, 14],
+        93u8 => [14, 2, 2, 2, 2, 2, 14],
+        95u8 => [0, 0, 0, 0, 0, 0, 31],
+        97u8 => [0, 0, 14, 1, 15, 17, 15],
+        98u8 => [16, 16, 22, 25, 17, 17, 30],
+        99u8 => [0, 0, 14, 16, 16, 17, 14],
+        100u8 => [1, 1, 13, 19, 17, 17, 15],
+        101u8 => [0, 0, 14, 17, 31, 16, 14],
+        102u8 => [6, 9, 8, 28, 8, 8, 8],
+        103u8 => [0, 15, 17, 17, 15, 1, 14],
+        104u8 => [16, 16, 22, 25, 17, 17, 17],
+        105u8 => [4, 0, 12, 4, 4, 4, 14],
+        106u8 => [2, 0, 6, 2, 2, 18, 12],
+        107u8 => [16, 16, 18, 20, 24, 20, 18],
+        108u8 => [12, 4, 4, 4, 4, 4, 14],
+        109u8 => [0, 0, 26, 21, 21, 17, 17],
+        110u8 => [0, 0, 22, 25, 17, 17, 17],
+        111u8 => [0, 0, 14, 17, 17, 17, 14],
+        112u8 => [0, 0, 30, 17, 30, 16, 16],
+        113u8 => [0, 0, 13, 19, 15, 1, 1],
+        114u8 => [0, 0, 22, 25, 16, 16, 16],
+        115u8 => [0, 0, 14, 16, 14, 1, 30],
+        116u8 => [8, 8, 28, 8, 8, 9, 6],
+        117u8 => [0, 0, 17, 17, 17, 19, 13],
+        118u8 => [0, 0, 17, 17, 17, 10, 4],
+        119u8 => [0, 0, 17, 17, 21, 21, 10],
+        120u8 => [0, 0, 17, 10, 4, 10, 17],
+        121u8 => [0, 0, 17, 17, 15, 1, 14],
+        122u8 => [0, 0, 31, 2, 4, 8, 31],
+        124u8 => [4, 4, 4, 4, 4, 4, 4],
+        126u8 => [0, 0, 8, 21, 2, 0, 0],
+        _ => [14, 17, 1, 2, 4, 0, 4],
+    }
+}
+
+priv fn img_max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+priv fn img_min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+priv fn img_abs_i64(a: i64) -> i64 {
+    if a < 0i64 { -a } else { a }
+}
+
+priv fn img_text_width(chars: u64, scale: i64) -> i64 {
+    let w = chars.to_i64() * 6i64 * scale - scale
+    if w < 0i64 { 0i64 } else { w }
+}
+
+priv fn img_fill_rect_clip(mut img: Rgba8, x0: i64, y0: i64, x1: i64, y1: i64, color: [u8; 4]) {
+    let cw = img.width.to_i64()
+    let ch = img.height.to_i64()
+    let ax0 = img_max_i64(x0, 0i64)
+    let ay0 = img_max_i64(y0, 0i64)
+    let ax1 = img_min_i64(x1, cw)
+    let ay1 = img_min_i64(y1, ch)
+    if ax1 <= ax0 || ay1 <= ay0 {
+        return
+    }
+    let w64 = img.width.to_u64()
+    let y = ay0
+    while y < ay1 {
+        let x = ax0
+        let row = y.to_u64() * w64
+        while x < ax1 {
+            let idx = (row + x.to_u64()) * 4u64
+            if color[3] == 255u8 {
+                img.data[idx] = color[0]
+                img.data[idx + 1u64] = color[1]
+                img.data[idx + 2u64] = color[2]
+                img.data[idx + 3u64] = color[3]
+            } else {
+                let dst = [img.data[idx], img.data[idx + 1u64], img.data[idx + 2u64], img.data[idx + 3u64]]
+                let out = img_blend_px_vals(dst, color)
+                img.data[idx] = out[0]
+                img.data[idx + 1u64] = out[1]
+                img.data[idx + 2u64] = out[2]
+                img.data[idx + 3u64] = out[3]
+            }
+            x += 1i64
+        }
+        y += 1i64
+    }
+}
+
+priv fn img_draw_text_clip(mut img: Rgba8, x: i64, y: i64, text: str, scale: u32,
+    fg: [u8; 4], clip_x0: i64, clip_y0: i64, clip_x1: i64, clip_y1: i64)
+{
+    if scale == 0u32 || text.len() == 0u64 {
+        return
+    }
+    let s64 = scale.to_i64()
+    let advance = 6i64 * s64
+    let ci: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        let g = if b < 128u8 { img_glyph(b) } else { img_glyph(63u8) }
+        let row: u64 = 0u64
+        while row < 7u64 {
+            let bits = g[row]
+            let col: u64 = 0u64
+            while col < 5u64 {
+                if ((bits.to_u32() >> (4u32 - col.to_u32())) & 1u32) != 0u32 {
+                    let px = x + ci.to_i64() * advance + col.to_i64() * s64
+                    let py = y + row.to_i64() * s64
+                    let gx0 = img_max_i64(px, clip_x0)
+                    let gy0 = img_max_i64(py, clip_y0)
+                    let gx1 = img_min_i64(px + s64, clip_x1)
+                    let gy1 = img_min_i64(py + s64, clip_y1)
+                    if gx1 > gx0 && gy1 > gy0 {
+                        img_fill_rect_clip(mut img, gx0, gy0, gx1, gy1, fg)
+                    }
+                }
+                col += 1u64
+            }
+            row += 1u64
+        }
+        ci += 1u64
+        i += 1u64
+    }
+}
+
+pub fn draw_text(mut img: Rgba8, x: i32, y: i32, text: str, scale: u32, fg: [u8; 4]) {
+    let cw = img.width.to_i64()
+    let ch = img.height.to_i64()
+    img_draw_text_clip(mut img, x.to_i64(), y.to_i64(), text, scale, fg, 0i64, 0i64, cw, ch)
+}
+
+pub fn draw_rect_fill(mut img: Rgba8, x: i32, y: i32, w: u32, h: u32, color: [u8; 4]) {
+    if w == 0u32 || h == 0u32 {
+        return
+    }
+    let x0 = x.to_i64()
+    let y0 = y.to_i64()
+    img_fill_rect_clip(mut img, x0, y0, x0 + w.to_i64(), y0 + h.to_i64(), color)
+}
+
+pub fn draw_rect_outline(mut img: Rgba8, x: i32, y: i32, w: u32, h: u32,
+    color: [u8; 4], thickness: u32)
+{
+    if w == 0u32 || h == 0u32 || thickness == 0u32 {
+        return
+    }
+    let x0 = x.to_i64()
+    let y0 = y.to_i64()
+    let x1 = x0 + w.to_i64()
+    let y1 = y0 + h.to_i64()
+    let th = thickness.to_i64()
+    let t: i64 = 0i64
+    while t < th && t * 2i64 < x1 - x0 && t * 2i64 < y1 - y0 {
+        img_fill_rect_clip(mut img, x0 + t, y0 + t, x1 - t, y0 + t + 1i64, color)
+        img_fill_rect_clip(mut img, x0 + t, y1 - t - 1i64, x1 - t, y1 - t, color)
+        img_fill_rect_clip(mut img, x0 + t, y0 + t + 1i64, x0 + t + 1i64, y1 - t - 1i64, color)
+        img_fill_rect_clip(mut img, x1 - t - 1i64, y0 + t + 1i64, x1 - t, y1 - t - 1i64, color)
+        t += 1i64
+    }
+}
+
+pub fn draw_line(mut img: Rgba8, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 4]) {
+    let xa = x0.to_i64()
+    let ya = y0.to_i64()
+    let xb = x1.to_i64()
+    let yb = y1.to_i64()
+    let dx = img_abs_i64(xb - xa)
+    let dy = -img_abs_i64(yb - ya)
+    let sx: i64 = if xa < xb { 1i64 } else { -1i64 }
+    let sy: i64 = if ya < yb { 1i64 } else { -1i64 }
+    let err: i64 = dx + dy
+    let cx = xa
+    let cy = ya
+    let going: bool = true
+    while going {
+        img_fill_rect_clip(mut img, cx, cy, cx + 1i64, cy + 1i64, color)
+        if cx == xb && cy == yb {
+            going = false
+        } else {
+            let e2 = err * 2i64
+            if e2 >= dy {
+                err += dy
+                cx += sx
+            }
+            if e2 <= dx {
+                err += dx
+                cy += sy
+            }
+        }
+    }
+}
+
+priv fn img_draw_label_clip(mut img: Rgba8, cell_x: u64, cell_y: u64,
+    cell_w: u64, cell_h: u64, text: str, scale: u32, fg: [u8; 4], plate: [u8; 4])
+{
+    if text.len() == 0u64 || scale == 0u32 || cell_w == 0u64 || cell_h == 0u64 {
+        return
+    }
+    let s0 = scale.to_i64()
+    if s0 <= 0i64 {
+        return
+    }
+    let min_s = img_max_i64(s0 / 2i64, 1i64)
+    let pad0 = img_max_i64(2i64 * s0, 2i64)
+    let avail0 = cell_w.to_i64() - 2i64 * pad0
+    let s = s0
+    while s > min_s && img_text_width(text.len(), s) > avail0 {
+        s -= 1i64
+    }
+    let pad = img_max_i64(2i64 * s, 2i64)
+    let glyph_h = 7i64 * s
+    let left = cell_x.to_i64() + pad
+    let top = cell_y.to_i64() + pad
+    let cx0 = cell_x.to_i64()
+    let cy0 = cell_y.to_i64()
+    let cx1 = cx0 + cell_w.to_i64()
+    let cy1 = cy0 + cell_h.to_i64()
+    let plate_y1 = img_min_i64(cy1, top + glyph_h + pad)
+    img_fill_rect_clip(mut img, cx0, cy0, cx1, plate_y1, plate)
+    img_draw_text_clip(mut img, left, top, text, s.to_u32(), fg, cx0, cy0, cx1, cy1)
+}
+
+priv fn img_place_tile(mut sheet: Rgba8, tile_img: Rgba8,
+    cell_x: u64, cell_y: u64, cell_w: u64, cell_h: u64) -> Rect
+{
+    let tw = tile_img.width.to_u64()
+    let th = tile_img.height.to_u64()
+    let px = cell_x + (cell_w - tw) / 2u64
+    let py = cell_y + (cell_h - th) / 2u64
+    let sw = sheet.width.to_u64()
+    let y: u64 = 0u64
+    while y < th {
+        let x: u64 = 0u64
+        while x < tw {
+            let soff = (y * tw + x) * 4u64
+            let doff = ((py + y) * sw + (px + x)) * 4u64
+            let srcp = [tile_img.data[soff], tile_img.data[soff + 1u64], tile_img.data[soff + 2u64], tile_img.data[soff + 3u64]]
+            let dstp = [sheet.data[doff], sheet.data[doff + 1u64], sheet.data[doff + 2u64], sheet.data[doff + 3u64]]
+            let outp = img_blend_px_vals(dstp, srcp)
+            sheet.data[doff] = outp[0]
+            sheet.data[doff + 1u64] = outp[1]
+            sheet.data[doff + 2u64] = outp[2]
+            sheet.data[doff + 3u64] = outp[3]
+            x += 1u64
+        }
+        y += 1u64
+    }
+    Rect { x: px.to_u32(), y: py.to_u32(), w: tile_img.width, h: tile_img.height }
+}
+
+pub fn compose_sheet(tiles: [TileInput], layout: SheetLayout) -> Result<ComposedSheet, str> {
+    let n = tiles.len()
+    if n == 0u64 {
+        return .Err("contact sheet requires at least one tile")
+    }
+    if layout.tile_w == 0u32 || layout.tile_h == 0u32 {
+        return .Err("contact sheet cell size must be greater than zero")
+    }
+    let cols64 = if layout.cols == 0u32 {
+        let c: u64 = 1u64
+        while c * c < n {
+            c += 1u64
+        }
+        c
+    } else {
+        let c = layout.cols.to_u64()
+        let m = if c > n { n } else { c }
+        if m < 1u64 { 1u64 } else { m }
+    }
+    let rows64 = (n + cols64 - 1u64) / cols64
+    let lscale: u32 = if layout.label_scale == 0u32 {
+        let a = layout.tile_w / 160u32
+        let b = layout.tile_h / 90u32
+        let m = if a < b { a } else { b }
+        if m < 1u32 { 1u32 } else { m }
+    } else {
+        layout.label_scale
+    }
+    let pos = layout.label_position
+    let is_over = pos == "over"
+    let is_none = pos == "none"
+    let is_above = !is_over && !is_none
+    if !is_over && !is_none && !is_above {
+        return .Err("invalid label position")
+    }
+    if pos.len() != 0u64 && !is_over && !is_none && pos != "above" {
+        return .Err("invalid label position")
+    }
+    let has_title = layout.title.len() > 0u64
+    let header64: u64 = if has_title { 11u64 * lscale.to_u64() } else { 0u64 }
+    let band64: u64 = if is_above { 11u64 * lscale.to_u64() } else { 0u64 }
+    let gutter = layout.gutter.to_u64()
+    let tw = layout.tile_w.to_u64()
+    let th = layout.tile_h.to_u64()
+    let a0 = img_checked_mul(cols64, tw) ?? { return .Err("contact sheet size overflows") }
+    let a1 = img_checked_mul(cols64 + 1u64, gutter) ?? { return .Err("contact sheet size overflows") }
+    let width = img_checked_add(a0, a1) ?? { return .Err("contact sheet size overflows") }
+    let row_h = img_checked_add(band64, th) ?? { return .Err("contact sheet size overflows") }
+    let rows_total = img_checked_mul(rows64, row_h) ?? { return .Err("contact sheet size overflows") }
+    let margins = img_checked_mul(rows64 + 1u64, gutter) ?? { return .Err("contact sheet size overflows") }
+    let body_h = img_checked_add(rows_total, margins) ?? { return .Err("contact sheet size overflows") }
+    let height = img_checked_add(header64, body_h) ?? { return .Err("contact sheet size overflows") }
+    if width == 0u64 || height == 0u64 || width > 4294967295u64 || height > 4294967295u64 {
+        return .Err("contact sheet dimensions are invalid")
+    }
+    let sheet_img = Rgba8.filled(width.to_u32(), height.to_u32(), layout.bg)
+    if header64 > 0u64 {
+        let width_i = width.to_i64()
+        let header_i = header64.to_i64()
+        img_fill_rect_clip(mut sheet_img, 0i64, 0i64, width_i, header_i, IMG_SHEET_PLATE)
+        let pad = 2i64 * img_max_i64(lscale.to_i64(), 1i64)
+        let avail = width_i - 2i64 * pad
+        let ts = img_max_i64(lscale.to_i64(), 1i64)
+        while ts > 1i64 && img_text_width(layout.title.len(), ts) > avail {
+            ts -= 1i64
+        }
+        let text_w = img_text_width(layout.title.len(), ts)
+        let left = img_max_i64((width_i - text_w) / 2i64, pad)
+        let top = (header_i - 7i64 * ts) / 2i64
+        img_draw_text_clip(mut sheet_img, left, top, layout.title, ts.to_u32(), IMG_SHEET_LABEL, 0i64, 0i64, width_i, header_i)
+    }
+    let rects = Vec.with_capacity<Rect>(n)
+    let ti: u64 = 0u64
+    while ti < n {
+        let row = ti / cols64
+        let col = ti % cols64
+        let cell_x = gutter + col * (tw + gutter)
+        let band_y = header64 + gutter + row * (band64 + th + gutter)
+        let cell_y = band_y + band64
+        let tile_iw = tiles[ti].image.width
+        let tile_ih = tiles[ti].image.height
+        if tile_iw == 0u32 || tile_ih == 0u32 {
+            return .Err("tile has an empty size")
+        }
+        if layout.fit {
+            let fd = fit_dims(tile_iw, tile_ih, layout.tile_w, layout.tile_h)
+            if fd.0 != tile_iw || fd.1 != tile_ih {
+                let resized = resize_rgba8(tiles[ti].image, fd.0, fd.1, Filter.Lanczos3)?
+                let rc = img_place_tile(mut sheet_img, resized, cell_x, cell_y, tw, th)
+                rects.push(rc)
+            } else {
+                let rc = img_place_tile(mut sheet_img, tiles[ti].image, cell_x, cell_y, tw, th)
+                rects.push(rc)
+            }
+        } else {
+            if tile_iw > layout.tile_w || tile_ih > layout.tile_h {
+                return .Err("tile is larger than the contact sheet cell")
+            }
+            let rc = img_place_tile(mut sheet_img, tiles[ti].image, cell_x, cell_y, tw, th)
+            rects.push(rc)
+        }
+        if !is_none {
+            let label = tiles[ti].label
+            if is_above {
+                img_draw_label_clip(mut sheet_img, cell_x, band_y, tw, band64, label, lscale, IMG_SHEET_LABEL, IMG_SHEET_PLATE)
+            } else {
+                img_draw_label_clip(mut sheet_img, cell_x, cell_y, tw, th, label, lscale, IMG_SHEET_LABEL, IMG_SHEET_PLATE)
+            }
+        }
+        ti += 1u64
+    }
+    .Ok(ComposedSheet { image: sheet_img, cols: cols64.to_u32(), rows: rows64.to_u32(), rects: rects })
+}

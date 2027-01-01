@@ -1,0 +1,1961 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.physics.fluid.playback
+
+pub const BALLISTIC_OWNER: str = "baku_fluid_ballistic_owner"
+pub const BALLISTIC_PROTO_BASE: str = ".baku_fluid_drop_sphere"
+pub const BALLISTIC_PROTO_PROP: str = "baku_fluid_ballistic_proto"
+pub const SEQUENCE_BINDING_PROP: str = "baku_fluid_binding"
+pub const MAX_NAME: u64 = 255u64
+pub const MAX_FRAME: i32 = 1048574i32
+
+pub struct SequenceInfo {
+    pub dir: str
+    pub layer: str
+    pub frame_start: i32
+    pub frame_end: i32
+    pub stride: i32
+    pub frames: Vec<i32>
+    pub bytes: u64
+    pub data_bytes: u64
+    pub scalar_bytes: u64
+    pub has_scalars: bool
+}
+
+pub fn SequenceInfo.to_json(s: SequenceInfo) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    let v_dir: std.json.Value = ba_commands.jv.str_v(s.dir)
+    ba_commands.jv.set(mut o, "dir", move v_dir)
+    let v_layer: std.json.Value = ba_commands.jv.str_v(s.layer)
+    ba_commands.jv.set(mut o, "layer", move v_layer)
+    let v_start: std.json.Value = ba_commands.jv.i32_v(s.frame_start)
+    ba_commands.jv.set(mut o, "frame_start", move v_start)
+    let v_end: std.json.Value = ba_commands.jv.i32_v(s.frame_end)
+    ba_commands.jv.set(mut o, "frame_end", move v_end)
+    let v_stride: std.json.Value = ba_commands.jv.i32_v(s.stride)
+    ba_commands.jv.set(mut o, "stride", move v_stride)
+    let v_frames: std.json.Value = ba_commands.jv.i32_list_v(s.frames.view_of())
+    ba_commands.jv.set(mut o, "frames", move v_frames)
+    let v_bytes: std.json.Value = ba_commands.jv.u64_v(s.bytes)
+    ba_commands.jv.set(mut o, "bytes", move v_bytes)
+    let v_data: std.json.Value = ba_commands.jv.u64_v(s.data_bytes)
+    ba_commands.jv.set(mut o, "data_bytes", move v_data)
+    let v_scalar: std.json.Value = ba_commands.jv.u64_v(s.scalar_bytes)
+    ba_commands.jv.set(mut o, "scalar_bytes", move v_scalar)
+    let v_has: std.json.Value = ba_commands.jv.bool_v(s.has_scalars)
+    ba_commands.jv.set(mut o, "has_scalars", move v_has)
+    o
+}
+
+pub struct SequenceBinding {
+    pub target: str
+    pub dir: str
+    pub frame_start: i32
+    pub frame_end: i32
+    pub stride: i32
+    pub preset: str
+}
+
+pub struct LoadedFrameStats {
+    pub frame: u32
+    pub vertices: u64
+    pub triangles: u64
+    pub spheres: u64
+    pub whitewater: u64
+    pub instances: u64
+    pub culled_cavities: u64
+    pub drops_object: Option<str>
+    pub has_bounds: bool
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+}
+
+pub fn LoadedFrameStats.to_json(s: LoadedFrameStats) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    let v_frame: std.json.Value = ba_commands.jv.u32_v(s.frame)
+    ba_commands.jv.set(mut o, "frame", move v_frame)
+    let v_verts: std.json.Value = ba_commands.jv.u64_v(s.vertices)
+    ba_commands.jv.set(mut o, "vertices", move v_verts)
+    let v_tris: std.json.Value = ba_commands.jv.u64_v(s.triangles)
+    ba_commands.jv.set(mut o, "triangles", move v_tris)
+    let v_spheres: std.json.Value = ba_commands.jv.u64_v(s.spheres)
+    ba_commands.jv.set(mut o, "spheres", move v_spheres)
+    let v_ww: std.json.Value = ba_commands.jv.u64_v(s.whitewater)
+    ba_commands.jv.set(mut o, "whitewater", move v_ww)
+    let v_inst: std.json.Value = ba_commands.jv.u64_v(s.instances)
+    ba_commands.jv.set(mut o, "instances", move v_inst)
+    let v_culled: std.json.Value = ba_commands.jv.u64_v(s.culled_cavities)
+    ba_commands.jv.set(mut o, "culled_cavities", move v_culled)
+    let v_drops: std.json.Value = ba_commands.jv.opt_str_v(s.drops_object)
+    ba_commands.jv.set(mut o, "drops_object", move v_drops)
+    if s.has_bounds {
+        let mn: [f32; 3] = [s.min[0], s.min[1], s.min[2]]
+        let mx: [f32; 3] = [s.max[0], s.max[1], s.max[2]]
+        let items = Vec.new<std.json.Value>()
+        let v_mn: std.json.Value = ba_commands.jv.f32_3_v(mn)
+        items.push(move v_mn)
+        let v_mx: std.json.Value = ba_commands.jv.f32_3_v(mx)
+        items.push(move v_mx)
+        let v_bounds: std.json.Value = ba_commands.jv.list_v(move items)
+        ba_commands.jv.set(mut o, "bounds", move v_bounds)
+    }
+    o
+}
+
+priv struct SeqFile {
+    priv layer: str
+    priv frame: i32
+    priv bfld_path: str
+    priv bsat_path: Option<str>
+}
+
+priv struct RepackPlan {
+    priv path: str
+    priv original: Vec<u8>
+    priv replacement: Vec<u8>
+}
+
+pub fn ballistic_object_name(liquid_name: str) -> str {
+    let suffix: str = ".drops"
+    if liquid_name.len() + suffix.len() <= MAX_NAME {
+        return "${liquid_name}${suffix}"
+    }
+    let h: u64 = ba_commands.jv.fnv1a64_str(0u64, liquid_name)
+    let hash8: str = u64_hex_short(h)
+    let tail: str = ".${hash8}.drops"
+    let base_cut: u64 = std.u64.saturating_sub(MAX_NAME, tail.len())
+    let cut: u64 = base_cut
+    while cut > 0u64 && !liquid_name.is_char_boundary(cut) {
+        cut = cut - 1u64
+    }
+    let head: str = liquid_name[0..cut].clone()
+    "${head}${tail}"
+}
+
+pub fn ensure_ballistic_sphere_proto(mut e: ba_commands.dom.NativeEngine) -> Result<str, ba_protocol.CommandError> {
+    let suffix: u64 = 0u64
+    loop {
+        let candidate: str = if suffix == 0u64 {
+            "${BALLISTIC_PROTO_BASE}"
+        } else {
+            let pad: str = ba_commands.jv.fmt_u64_pad(suffix, 3)
+            "${BALLISTIC_PROTO_BASE}.${pad}"
+        }
+        let collides = false
+        match e.find(ba_commands.dom.Kind.Object, candidate) {
+            .Ok(_) => { collides = true }
+            .Err(_) => {}
+        }
+        if collides {
+            suffix = suffix + 1u64
+            continue
+        }
+        let existing_mesh: Option<ba_commands.dom.Handle> = .None
+        match e.find(ba_commands.dom.Kind.Mesh, candidate) {
+            .Ok(h) => { existing_mesh = .Some(h) }
+            .Err(_) => {}
+        }
+        if existing_mesh is .Some(existing) {
+            let owned = false
+            match e.idprop_get(existing, BALLISTIC_PROTO_PROP) {
+                .Ok(v) => {
+                    if json_i64(v) == .Some(1i64) { owned = true }
+                }
+                .Err(_) => {}
+            }
+            let local = !e.is_linked(existing)
+            if owned && local {
+                return .Ok(candidate)
+            }
+            suffix = suffix + 1u64
+            continue
+        }
+        let tpl = ba_commands.codec.sim.smooth_ballistic_sphere_template()
+        let face_count: u64 = tpl.triangles.len()
+        let face_offsets = Vec.with_capacity<i32>(face_count + 1u64)
+        let fi: u64 = 0u64
+        while fi <= face_count {
+            let off: u64 = match ba_commands.jv.mul_u64(fi, 3u64) {
+                .Some(v) => v,
+                .None => return .Err(playback_err("prototype face offset overflow"))
+            }
+            face_offsets.push(off.to_i32())
+            fi = fi + 1u64
+        }
+        let corner_verts = Vec.with_capacity<i32>(face_count * 3u64)
+        let ti: u64 = 0u64
+        while ti < face_count {
+            if tpl.triangles.get_view(ti) is .Some(tri) {
+                let a: u32 = tri[0]
+                let b: u32 = tri[1]
+                let c: u32 = tri[2]
+                corner_verts.push(a.to_i32())
+                corner_verts.push(b.to_i32())
+                corner_verts.push(c.to_i32())
+            }
+            ti = ti + 1u64
+        }
+        let sharp_face = Vec.filled<bool>(face_count, false)
+        let sharp_edge = Vec.filled<bool>(tpl.edges.len(), false)
+        let material_indices = Vec.filled<i32>(face_count, 0i32)
+        let geom: ba_commands.dom.MeshGeometry = ba_commands.dom.MeshGeometry {
+            positions: tpl.positions.clone(),
+            edges: tpl.edges.clone(),
+            face_offsets: face_offsets,
+            corner_verts: corner_verts,
+            uvs: Vec.new<[f32; 2]>(),
+            material_indices: material_indices,
+            sharp_face: sharp_face,
+            sharp_edge: sharp_edge,
+            corner_normals: Vec.new<[f32; 3]>(),
+            point_normals: Vec.new<[f32; 3]>()
+        }
+        let normals_flat: Vec<f32> = flatten_vec3(tpl.positions)
+        let mesh_h = match e.create(ba_commands.dom.Kind.Mesh, candidate) {
+            .Ok(h) => h,
+            .Err(se) => return .Err(shim_err("create ballistic prototype mesh", se))
+        }
+        let init_res = init_ballistic_proto(mut e, mesh_h, geom, move normals_flat)
+        return match init_res {
+            .Ok(name) => .Ok(name),
+            .Err(err) => {
+                let _ = e.remove(mesh_h)
+                .Err(err)
+            }
+        }
+    }
+}
+
+pub fn cleanup_unused_ballistic_sphere_protos(mut e: ba_commands.dom.NativeEngine) -> u64 {
+    let referenced = Vec.new<Vec<u8>>()
+    let clouds = e.items(ba_commands.dom.Kind.PointCloud)
+    for i in 0..clouds.len() {
+        if clouds.get_cloned(i) is .Some(pc) {
+            match e.idprop_get_bytes(pc, ba_commands.dom.INSTANCE_MESH_PROP) {
+                .Ok(raw) => referenced.push(raw)
+                .Err(_) => {}
+            }
+        }
+    }
+    let objects = e.items(ba_commands.dom.Kind.Object)
+    let meshes = e.items(ba_commands.dom.Kind.Mesh)
+    let removed: u64 = 0u64
+    for mi in 0..meshes.len() {
+        if meshes.get_cloned(mi) is .Some(mesh_h) {
+            let owned = false
+            match e.idprop_get(mesh_h, BALLISTIC_PROTO_PROP) {
+                .Ok(v) => {
+                    if json_i64(v) == .Some(1i64) { owned = true }
+                }
+                .Err(_) => {}
+            }
+            if !owned { continue }
+            if e.is_linked(mesh_h) { continue }
+            let mesh_name: str = match e.name_of(mesh_h) {
+                .Ok(n) => n,
+                .Err(_) => continue
+            }
+            let is_referenced = false
+            for ri in 0..referenced.len() {
+                if referenced.get_cloned(ri) is .Some(raw) {
+                    if raw_name_eq(raw, mesh_name) {
+                        is_referenced = true
+                        break
+                    }
+                }
+            }
+            if is_referenced { continue }
+            let in_use = false
+            for oi in 0..objects.len() {
+                if objects.get_cloned(oi) is .Some(oh) {
+                    match e.ptr(oh, "data") {
+                        .Ok(od) => {
+                            if od is .Some(dh) {
+                                if dh == mesh_h {
+                                    in_use = true
+                                    break
+                                }
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            }
+            if in_use { continue }
+            match e.set_bool(mesh_h, "use_fake_user", false) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            match e.remove(mesh_h) {
+                .Ok(_) => { removed = removed + 1u64 }
+                .Err(_) => {}
+            }
+        }
+    }
+    removed
+}
+
+pub fn upload_ballistic_instances(
+    mut e: ba_commands.dom.NativeEngine,
+    liquid_obj: str,
+    spheres: [ba_commands.codec.sim.BallisticSphere],
+    attrs: [ba_commands.codec.sim.CloudAttr],
+    material: Option<str>
+) -> Result<Option<str>, ba_protocol.CommandError> {
+    let n: u64 = spheres.len()
+    if n == 0u64 {
+        remove_owned_ballistic_cloud(mut e, liquid_obj)?
+        let _removed: u64 = cleanup_unused_ballistic_sphere_protos(mut e)
+        return .Ok(.None)
+    }
+    if n > 2147483647u64 {
+        return .Err(playback_err("ballistic sphere count exceeds Blender point cloud limit"))
+    }
+    let owner_h: ba_commands.dom.Handle = match e.find(ba_commands.dom.Kind.Object, liquid_obj) {
+        .Ok(h) => h,
+        .Err(_) => return .Err(ba_commands.jv.err_not_found_hint("Fluid playback: liquid object '${liquid_obj}' not found", "Create or import the liquid mesh before emitting ballistic droplets."))
+    }
+    let drops_name: str = ballistic_object_name(liquid_obj)
+    let drops_h: ba_commands.dom.Handle = ensure_drops_object(mut e, drops_name, liquid_obj)?
+    match e.set_ptr(drops_h, "parent", .Some(owner_h)) {
+        .Ok(_) => {}
+        .Err(se) => return .Err(shim_err("parent droplet object", se))
+    }
+    set_local_identity(mut e, drops_h)?
+    for prop in ["hide_render", "hide_viewport", "visible_camera", "visible_diffuse", "visible_glossy", "visible_transmission", "visible_volume_scatter", "visible_shadow"] {
+        match e.get_json(owner_h, prop) {
+            .Ok(v) => {
+                match v {
+                    .Bool { value } => {
+                        match e.set_json(drops_h, prop, ba_commands.jv.bool_v(value)) {
+                            .Ok(_) => {}
+                            .Err(se) => return .Err(shim_err("copy droplet visibility", se))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    let collections: Vec<ba_commands.dom.Handle> = e.items(ba_commands.dom.Kind.Collection)
+    let scenes = e.items(ba_commands.dom.Kind.Scene)
+    for si in 0..scenes.len() {
+        if scenes.get_cloned(si) is .Some(sc) {
+            match e.ptr(sc, "master_collection") {
+                .Ok(opt) => {
+                    if opt is .Some(master) {
+                        if !handle_in(collections, master) {
+                            collections.push(master)
+                        }
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    for ci in 0..collections.len() {
+        if collections.get_cloned(ci) is .Some(collection) {
+            let members: Vec<ba_commands.dom.Handle> = match e.collection_items(collection, "objects") {
+                .Ok(ms) => ms,
+                .Err(se) => return .Err(shim_err("collection objects", se))
+            }
+            let owner_in = handle_in(members, owner_h)
+            let drops_in = handle_in(members, drops_h)
+            if owner_in && !drops_in {
+                match e.link_object(collection, drops_h) {
+                    .Ok(_) => {}
+                    .Err(se) => return .Err(shim_err("link droplet object", se))
+                }
+            } else if !owner_in && drops_in {
+                match e.unlink_object(collection, drops_h) {
+                    .Ok(_) => {}
+                    .Err(se) => return .Err(shim_err("unlink droplet object", se))
+                }
+            }
+        }
+    }
+    let owner_mat_opt: Option<ba_commands.dom.Handle> = first_material_handle(mut e, owner_h)?
+    let drops_mat_opt: Option<ba_commands.dom.Handle> = first_material_handle(mut e, drops_h)?
+    let desired_opt: Option<ba_commands.dom.Handle> = match material {
+        .Some(mat_name) => {
+            match e.find(ba_commands.dom.Kind.Material, mat_name) {
+                .Ok(mh) => .Some(mh),
+                .Err(_) => return .Err(ba_commands.jv.err_not_found_hint("Fluid playback: material '${mat_name}' not found", "Choose an existing material."))
+            }
+        }
+        .None => owner_mat_opt
+    }
+    match desired_opt {
+        .Some(desired) => {
+            match drops_mat_opt {
+                .Some(current) => {
+                    if current != desired {
+                        match e.set_material_slot(drops_h, 0u64, .Some(desired)) {
+                            .Ok(_) => {}
+                            .Err(se) => return .Err(shim_err("set droplet material", se))
+                        }
+                    }
+                }
+                .None => {
+                    match e.append_material(drops_h, desired) {
+                        .Ok(_) => {}
+                        .Err(se) => return .Err(shim_err("append droplet material", se))
+                    }
+                }
+            }
+        }
+        .None => {
+            if drops_mat_opt is .Some(_) {
+                match e.ptr(drops_h, "data") {
+                    .Ok(opt_data) => {
+                        if opt_data is .Some(data_h) {
+                            match e.clear_materials(data_h) {
+                                .Ok(_) => {}
+                                .Err(se) => return .Err(shim_err("clear droplet materials", se))
+                            }
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+    let proto_mesh: str = ensure_ballistic_sphere_proto(mut e)?
+    let transforms = Vec.with_capacity<[f32; 12]>(n)
+    let velocities_flat = Vec.with_capacity<f32>(n * 3u64)
+    let radii = Vec.with_capacity<f32>(n)
+    let centers_flat = Vec.with_capacity<f32>(n * 3u64)
+    for sv in spheres {
+        let r: f32 = sv.smooth_instance_radius()
+        let cx: f32 = sv.centre[0]
+        let cy: f32 = sv.centre[1]
+        let cz: f32 = sv.centre[2]
+        let t: [f32; 12] = [r, 0.0f32, 0.0f32, cx, 0.0f32, r, 0.0f32, cy, 0.0f32, 0.0f32, r, cz]
+        transforms.push(t)
+        velocities_flat.push(sv.velocity[0])
+        velocities_flat.push(sv.velocity[1])
+        velocities_flat.push(sv.velocity[2])
+        radii.push(sv.true_radius())
+        centers_flat.push(cx)
+        centers_flat.push(cy)
+        centers_flat.push(cz)
+    }
+    match e.instance_cloud_upload(drops_h, proto_mesh, .Some(proto_mesh.clone()), transforms.view_of()) {
+        .Ok(_) => {}
+        .Err(se) => return .Err(shim_err("upload ballistic instances", se))
+    }
+    let proto_mesh_h = match e.find(ba_commands.dom.Kind.Mesh, proto_mesh) {
+        .Ok(h) => h,
+        .Err(_) => drops_h,
+    }
+    let vel_vec: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    for sv in spheres {
+        vel_vec.push([sv.velocity[0], sv.velocity[1], sv.velocity[2]])
+    }
+    let attr_vec = Vec.new<ba_commands.codec.sim.CloudAttr>()
+    for av in attrs {
+        let copied: ba_commands.codec.sim.CloudAttr = ba_commands.codec.sim.CloudAttr {
+            name: av.name.clone(),
+            components: av.components,
+            values: av.values.clone()
+        }
+        attr_vec.push(copied)
+    }
+    ba_commands.codec.sim.mirror_cycles_attr_aliases(mut attr_vec)
+    let bainst_flags: u32 = if !attr_vec.is_empty() { 8u32 } else { 0u32 }
+    let inst_payload = ba_commands.codec.sim.BainstPayload {
+        entity: ba_commands.dom.id16_of("Object", drops_name.clone(), drops_h.id),
+        geometry: ba_commands.dom.id16_of("Mesh", proto_mesh.clone(), proto_mesh_h.id),
+        flags: bainst_flags,
+        transforms: transforms.clone(),
+        random_ids: .None,
+        colors: .None,
+        velocities: .Some(vel_vec),
+        attrs: attr_vec.clone(),
+    }
+    match ba_commands.codec.sim.encode_bainst01(inst_payload) {
+        .Ok(blob) => {
+            match e.idprop_set_bytes(drops_h, "BAINST01", blob.view_of()) {
+                .Ok(_) => {}
+                .Err(se) => return .Err(shim_err("store BAINST01 payload", se))
+            }
+        }
+        .Err(se) => return .Err(playback_err("BAINST01 encode: ${se}")),
+    }
+    pc_set(mut e, drops_h, "velocity", ba_commands.dom.MeshAttributeType.FloatVector, move velocities_flat)?
+    pc_set(mut e, drops_h, "radius", ba_commands.dom.MeshAttributeType.Float, move radii)?
+    let ripple_zeros = Vec.filled<f32>(n, 0.0f32)
+    pc_set(mut e, drops_h, "ripple", ba_commands.dom.MeshAttributeType.Float, move ripple_zeros)?
+    let flow_mix_zeros = Vec.filled<f32>(n, 0.0f32)
+    pc_set(mut e, drops_h, "flow_mix", ba_commands.dom.MeshAttributeType.Float, move flow_mix_zeros)?
+    let flow_a_data: Vec<f32> = centers_flat.clone()
+    let flow_b_data: Vec<f32> = centers_flat.clone()
+    pc_set(mut e, drops_h, "flow_a", ba_commands.dom.MeshAttributeType.FloatVector, move flow_a_data)?
+    pc_set(mut e, drops_h, "flow_b", ba_commands.dom.MeshAttributeType.FloatVector, move flow_b_data)?
+    let has_foam = attr_has(attr_vec.view_of(), "foam")
+    let foam_alias: Option<Vec<f32>> = if !has_foam { mix_column(attr_vec.view_of(), "foam_density") } else { .None }
+    let has_edge_foam = attr_has(attr_vec.view_of(), "edge_foam")
+    let edge_foam_alias: Option<Vec<f32>> = if !has_edge_foam { mix_column(attr_vec.view_of(), "foam_edge") } else { .None }
+    let written = Vec.new<str>()
+    for ai in 0..attr_vec.len() {
+        if attr_vec.get_view(ai) is .Some(av) {
+            let name: str = av.name.clone()
+            if is_pc_reserved(name) { continue }
+            if str_in(written, name) { continue }
+            let comps: u32 = av.components
+            let comps64: u64 = comps.to_u64()
+            let expected: u64 = match ba_commands.jv.mul_u64(n, comps64) {
+                .Some(v) => v,
+                .None => return .Err(playback_err("point cloud attribute size overflow"))
+            }
+            if av.values.len() != expected {
+                return .Err(playback_err("point cloud attribute '${name}' count does not match point count"))
+            }
+            let ty: ba_commands.dom.MeshAttributeType = match comps {
+                1u32 => ba_commands.dom.MeshAttributeType.Float
+                2u32 => ba_commands.dom.MeshAttributeType.Float2
+                3u32 => ba_commands.dom.MeshAttributeType.FloatVector
+                4u32 => ba_commands.dom.MeshAttributeType.FloatColor
+                _ => return .Err(playback_err("unsupported point cloud attribute width for '${name}'"))
+            }
+            let data: Vec<f32> = av.values.clone()
+            pc_set(mut e, drops_h, name, ty, move data)?
+            written.push(name)
+        }
+    }
+    match foam_alias {
+        .Some(vals) => {
+            if vals.len() != n {
+                return .Err(playback_err("point cloud attribute 'foam' count does not match point count"))
+            }
+            pc_set(mut e, drops_h, "foam", ba_commands.dom.MeshAttributeType.Float, move vals)?
+        }
+        .None => {}
+    }
+    match edge_foam_alias {
+        .Some(vals) => {
+            if vals.len() != n {
+                return .Err(playback_err("point cloud attribute 'edge_foam' count does not match point count"))
+            }
+            pc_set(mut e, drops_h, "edge_foam", ba_commands.dom.MeshAttributeType.Float, move vals)?
+        }
+        .None => {}
+    }
+    match build_mix(attr_vec.view_of(), "mix_color", n)? {
+        .Some(vals) => {
+            pc_set(mut e, drops_h, "mix_color", ba_commands.dom.MeshAttributeType.FloatVector, move vals)?
+        }
+        .None => {}
+    }
+    match build_mix(attr_vec.view_of(), "mix_absorption", n)? {
+        .Some(vals) => {
+            pc_set(mut e, drops_h, "mix_absorption", ba_commands.dom.MeshAttributeType.FloatVector, move vals)?
+        }
+        .None => {}
+    }
+    .Ok(.Some(drops_name))
+}
+
+pub fn remove_owned_ballistic_cloud(mut e: ba_commands.dom.NativeEngine, owner_name: str) -> Result<(), ba_protocol.CommandError> {
+    let name: str = ballistic_object_name(owner_name)
+    let existing_opt: Option<ba_commands.dom.Handle> = .None
+    match e.find(ba_commands.dom.Kind.Object, name) {
+        .Ok(h) => { existing_opt = .Some(h) }
+        .Err(_) => {}
+    }
+    if existing_opt is .Some(object) {
+        let owned = false
+        match e.idprop_get(object, BALLISTIC_OWNER) {
+            .Ok(v) => {
+                if json_str(v) is .Some(s) {
+                    if s == owner_name { owned = true }
+                }
+            }
+            .Err(_) => {}
+        }
+        let is_cloud = false
+        let data_opt: Option<ba_commands.dom.Handle> = .None
+        match e.ptr(object, "data") {
+            .Ok(od) => {
+                if od is .Some(data_h) {
+                    data_opt = .Some(data_h)
+                    match e.kind_of(data_h) {
+                        .Ok(k) => {
+                            if k == ba_commands.dom.Kind.PointCloud { is_cloud = true }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+        if owned && is_cloud {
+            match e.remove_object_unlinking(object) {
+                .Ok(_) => {}
+                .Err(se) => return .Err(shim_err("remove droplet object", se))
+            }
+            if data_opt is .Some(cloud) {
+                let referenced = false
+                let objs = e.items(ba_commands.dom.Kind.Object)
+                for oi in 0..objs.len() {
+                    if objs.get_cloned(oi) is .Some(oh) {
+                        match e.ptr(oh, "data") {
+                            .Ok(od) => {
+                                if od is .Some(dh) {
+                                    if dh == cloud {
+                                        referenced = true
+                                        break
+                                    }
+                                }
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                }
+                if !referenced {
+                    match e.kind_of(cloud) {
+                        .Ok(k) => {
+                            if k == ba_commands.dom.Kind.PointCloud {
+                                match e.remove(cloud) {
+                                    .Ok(_) => {}
+                                    .Err(_) => {}
+                                }
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            }
+            let _removed: u64 = cleanup_unused_ballistic_sphere_protos(mut e)
+        }
+    }
+    .Ok(())
+}
+
+pub fn scan_sequence_dir(dir: str) -> Result<SequenceInfo, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let files = collect_sequence_files(dir)?
+    if files.len() == 0u64 {
+        return .Err(ba_commands.jv.err_not_found_hint("Fluid playback: no BFLD sequence found", "Point dir at a directory containing v2 BFLD/BSAT frames."))
+    }
+    if files.get_view(0) is .Some(f0) {
+        let bfld_path: str = f0.bfld_path.clone()
+        match ba_commands.path.read_bytes(bfld_path) {
+            .Ok(bytes) => {
+                check_v2_magic(bytes.view_of(), ba_commands.codec.sim.BFLUID_MAGIC, "BFLD", bfld_path)?
+            }
+            .Err(ioe) => return .Err(io_err("read", bfld_path, ioe))
+        }
+    }
+    let first_bsat: Option<str> = .None
+    let si: u64 = 0u64
+    while si < files.len() {
+        if files.get_view(si) is .Some(f) {
+            if f.bsat_path is .Some(bp) {
+                first_bsat = .Some(bp.clone())
+                break
+            }
+        }
+        si = si + 1u64
+    }
+    if first_bsat is .Some(bp) {
+        let bsat_path: str = bp.clone()
+        match ba_commands.path.read_bytes(bsat_path) {
+            .Ok(bytes) => {
+                check_v2_magic(bytes.view_of(), ba_commands.codec.sim.SCALAR_MAGIC, "BSAT", bsat_path)?
+            }
+            .Err(ioe) => return .Err(io_err("read", bsat_path, ioe))
+        }
+    }
+    let layer: str = primary_layer(files)
+    let frames = Vec.new<i32>()
+    for i in 0..files.len() {
+        if files.get_view(i) is .Some(f) {
+            if f.layer == layer {
+                let fr: i32 = f.frame
+                frames.push(fr)
+            }
+        }
+    }
+    ba_commands.jv.sort_i32(mut frames)
+    ba_commands.jv.dedup_sorted_i32(mut frames)
+    if frames.len() == 0u64 {
+        return .Err(ba_commands.jv.err_not_found_hint("Fluid playback: sequence has no frames", "Verify the BFLD sequence directory."))
+    }
+    let frame_start: i32 = match frames.get_cloned(0u64) {
+        .Some(v) => v,
+        .None => return .Err(playback_err("sequence frame list is empty"))
+    }
+    let last_idx: u64 = frames.len() - 1u64
+    let frame_end: i32 = match frames.get_cloned(last_idx) {
+        .Some(v) => v,
+        .None => return .Err(playback_err("sequence frame list is empty"))
+    }
+    let stride: i32 = 1i32
+    if frames.len() > 1u64 {
+        let g: i32 = 0i32
+        let fi: u64 = 1u64
+        while fi < frames.len() {
+            let a: i32 = match frames.get_cloned(fi - 1u64) {
+                .Some(v) => v,
+                .None => 0i32
+            }
+            let b: i32 = match frames.get_cloned(fi) {
+                .Some(v) => v,
+                .None => 0i32
+            }
+            let d: i32 = b - a
+            if d > 0i32 { g = gcd_i32(g, d) }
+            fi = fi + 1u64
+        }
+        if g > 0i32 { stride = g }
+    }
+    let data_bytes: u64 = 0u64
+    let scalar_bytes: u64 = 0u64
+    let has_scalars: bool = false
+    for i in 0..files.len() {
+        if files.get_view(i) is .Some(f) {
+            match ba_commands.path.stat_follow(f.bfld_path) {
+                .Ok(st) => {
+                    data_bytes = match ba_commands.jv.add_u64(data_bytes, st.len) {
+                        .Some(v) => v,
+                        .None => return .Err(playback_err("BFLD byte total overflow"))
+                    }
+                }
+                .Err(ioe) => return .Err(io_err("stat", f.bfld_path, ioe))
+            }
+            if f.bsat_path is .Some(bp) {
+                has_scalars = true
+                match ba_commands.path.stat_follow(bp) {
+                    .Ok(st) => {
+                        scalar_bytes = match ba_commands.jv.add_u64(scalar_bytes, st.len) {
+                            .Some(v) => v,
+                            .None => return .Err(playback_err("BSAT byte total overflow"))
+                        }
+                    }
+                    .Err(ioe) => return .Err(io_err("stat", bp, ioe))
+                }
+            }
+        }
+    }
+    let total_bytes: u64 = match ba_commands.jv.add_u64(data_bytes, scalar_bytes) {
+        .Some(v) => v,
+        .None => return .Err(playback_err("sequence byte total overflow"))
+    }
+    .Ok(SequenceInfo {
+        dir: dir.clone(),
+        layer: layer,
+        frame_start: frame_start,
+        frame_end: frame_end,
+        stride: stride,
+        frames: frames,
+        bytes: total_bytes,
+        data_bytes: data_bytes,
+        scalar_bytes: scalar_bytes,
+        has_scalars: has_scalars
+    })
+}
+
+pub fn load_bfld_frame_bytes(
+    mut e: ba_commands.dom.NativeEngine,
+    target_obj: str,
+    bfld_bytes: [u8],
+    bsat_bytes: Option<Vec<u8>>,
+    emit_instances: bool,
+    cull_cavities: bool
+) -> Result<LoadedFrameStats, ba_protocol.CommandError> {
+    check_v2_magic(bfld_bytes, ba_commands.codec.sim.BFLUID_MAGIC, "BFLD", "")?
+    let frame = match ba_commands.codec.sim.decode_bfld_v2(bfld_bytes) {
+        .Ok(f) => f,
+        .Err(m) => return .Err(playback_decode_err("BFLD", m))
+    }
+    let frame_no: u32 = frame.frame
+    let mesh: ba_commands.codec.sim.FluidMesh = frame.mesh
+    let whitewater: Vec<ba_commands.codec.sim.WhitewaterParticle> = frame.whitewater
+    let bsat_file: Option<ba_commands.codec.sim.BsatFile> = .None
+    if bsat_bytes is .Some(bytes) {
+        check_v2_magic(bytes.view_of(), ba_commands.codec.sim.SCALAR_MAGIC, "BSAT", "")?
+        let sf = match ba_commands.codec.sim.decode_bsat_v2(bytes.view_of()) {
+            .Ok(f) => f,
+            .Err(m) => return .Err(playback_decode_err("BSAT", m))
+        }
+        bsat_file = .Some(sf)
+    }
+    let culled: u64 = 0u64
+    if cull_cavities {
+        culled = mesh.cull_interior_cavities()
+    }
+    let original_spheres: u64 = mesh.spheres.len()
+    let mc_verts: u64 = mesh.positions.len()
+    let sphere_cnt: u64 = mesh.spheres.len()
+    let ww_count: u64 = whitewater.len()
+    let instances = Vec.new<ba_commands.codec.sim.BallisticSphere>()
+    let instance_attrs = Vec.new<ba_commands.codec.sim.CloudAttr>()
+    if emit_instances {
+        let kinds = Vec.new<f32>()
+        let has_whitewater_instances = false
+        let nsp: u64 = mesh.spheres.len()
+        for i in 0..nsp {
+            if mesh.spheres.get_view(i) is .Some(sv) {
+                let sphere = ba_commands.codec.sim.BallisticSphere {
+                    centre: [sv.centre[0], sv.centre[1], sv.centre[2]],
+                    radius: sv.radius,
+                    velocity: [sv.velocity[0], sv.velocity[1], sv.velocity[2]]
+                }
+                instances.push(sphere)
+                kinds.push(0.0f32)
+            }
+        }
+        let nww: u64 = whitewater.len()
+        for i in 0..nww {
+            if whitewater.get_view(i) is .Some(w) {
+                let radius: f32 = w.meta[0]
+                if radius > 0.0f32 && std.f32.is_finite(radius) {
+                    let sphere = ba_commands.codec.sim.BallisticSphere {
+                        centre: [w.pos_life[0], w.pos_life[1], w.pos_life[2]],
+                        radius: radius,
+                        velocity: [w.vel_kind[0], w.vel_kind[1], w.vel_kind[2]]
+                    }
+                    instances.push(sphere)
+                    kinds.push(w.vel_kind[3])
+                    has_whitewater_instances = true
+                }
+            }
+        }
+        if has_whitewater_instances {
+            let attr = ba_commands.codec.sim.CloudAttr {
+                name: "kind",
+                components: 1u32,
+                values: kinds
+            }
+            instance_attrs.push(attr)
+        }
+    } else {
+        mesh.expand_ballistic_spheres()
+    }
+    let vertex_count: u64 = mesh.positions.len()
+    if vertex_count > 2147483647u64 {
+        return .Err(playback_err("mesh exceeds Blender index limits"))
+    }
+    let index_len: u64 = mesh.indices.len()
+    if index_len % 3u64 != 0u64 {
+        return .Err(playback_err("fluid index count is not a multiple of 3"))
+    }
+    let face_count: u64 = index_len / 3u64
+    let existing_opt: Option<ba_commands.dom.Handle> = match e.find(ba_commands.dom.Kind.Object, target_obj) {
+        .Ok(h) => .Some(h),
+        .Err(_) => .None
+    }
+    if existing_opt is .Some(exh) {
+        match e.object_data_by_handle(exh) {
+            .Ok(od) => {
+                if od.obj_type != "MESH" || od.mode != 0u32 {
+                    return .Err(playback_err("'${target_obj}' must be a mesh in Object mode"))
+                }
+            }
+            .Err(se) => return .Err(shim_err("object kind", se))
+        }
+        match e.mesh_attributes(exh) {
+            .Ok(attrs_existing) => {
+                for ai in 0..attrs_existing.len() {
+                    if attrs_existing.get_view(ai) is .Some(a) {
+                        let nm: str = a.name.clone()
+                        if is_fluid_attribute(nm) {
+                            let _ = e.mesh_attribute_remove(exh, nm)
+                        }
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    let pos_flat: Vec<f32> = flatten_vec3(mesh.positions)
+    let face_verts = Vec.with_capacity<i32>(index_len)
+    let face_sizes = Vec.with_capacity<i32>(face_count)
+    let fi: u64 = 0u64
+    while fi < face_count {
+        let base: u64 = match ba_commands.jv.mul_u64(fi, 3u64) {
+            .Some(v) => v,
+            .None => return .Err(playback_err("index offset overflow"))
+        }
+        let i0: u32 = match mesh.indices.get_cloned(base) {
+            .Some(v) => v,
+            .None => return .Err(playback_err("fluid index out of range"))
+        }
+        let i1: u32 = match mesh.indices.get_cloned(base + 1u64) {
+            .Some(v) => v,
+            .None => return .Err(playback_err("fluid index out of range"))
+        }
+        let i2: u32 = match mesh.indices.get_cloned(base + 2u64) {
+            .Some(v) => v,
+            .None => return .Err(playback_err("fluid index out of range"))
+        }
+        if i0.to_u64() >= vertex_count || i1.to_u64() >= vertex_count || i2.to_u64() >= vertex_count {
+            return .Err(playback_err("fluid index exceeds vertex count"))
+        }
+        face_verts.push(i0.to_i32())
+        face_verts.push(i1.to_i32())
+        face_verts.push(i2.to_i32())
+        face_sizes.push(3i32)
+        fi = fi + 1u64
+    }
+    match e.mesh_upload(target_obj, pos_flat.view_of(), face_verts.view_of(), face_sizes.view_of(), true) {
+        .Ok(_) => {}
+        .Err(se) => {
+            let base_err = shim_err("mesh upload", se)
+            if existing_opt is .Some(_) {
+                return .Err(base_err.with_hint("Publish into a new object, or remove the extra attributes of '${target_obj}'."))
+            }
+            return .Err(base_err)
+        }
+    }
+    let obj_h: ba_commands.dom.Handle = match e.find(ba_commands.dom.Kind.Object, target_obj) {
+        .Ok(h) => h,
+        .Err(se) => return .Err(shim_err("find target object", se))
+    }
+    let fresh: bool = match existing_opt { .Some(_) => false, .None => true }
+    if fresh {
+        set_local_identity(mut e, obj_h)?
+    }
+    if vertex_count > 0u64 {
+        if mesh.velocities.len() == vertex_count {
+            let data_v: Vec<f32> = flatten_vec3(mesh.velocities)
+            set_mesh_attr_floats(mut e, obj_h, "velocity", ba_commands.dom.MeshAttributeType.FloatVector, move data_v)?
+        }
+        if mesh.normals.len() == vertex_count {
+            let data_n: Vec<f32> = flatten_vec3(mesh.normals)
+            set_mesh_attr_floats(mut e, obj_h, "custom_normal", ba_commands.dom.MeshAttributeType.FloatVector, move data_n)?
+        }
+    }
+    if bsat_file is .Some(sf) {
+        let sphere_reps: u64 = ba_commands.codec.sim.BALLISTIC_SPHERE_VERTICES
+        let compact_layout: bool = sphere_cnt > 0u64 && sf.vertices == mc_verts + sphere_cnt
+        let spray_stride: u64 = if sphere_cnt > 0u64 { sf.vertices / sphere_cnt } else { 0u64 }
+        let spray_layout: bool = mc_verts == 0u64 && sphere_cnt > 0u64 && (sf.vertices == sphere_cnt * 6u64 || sf.vertices == sphere_cnt * sphere_reps)
+        let surface_layout: bool = sf.vertices == mc_verts
+        let exact_layout: bool = sf.vertices == vertex_count
+        if !compact_layout && !spray_layout && !surface_layout && !exact_layout {
+            return .Err(playback_err("BSAT vertex count ${sf.vertices} does not match BFLD mesh vertex count ${vertex_count}"))
+        }
+        for ci in 0..sf.columns.len() {
+            if sf.columns.get_view(ci) is .Some(col) {
+                if col.values.len() != sf.vertices {
+                    return .Err(playback_err("BSAT column '${col.name}' length does not match vertex count"))
+                }
+                let nm: str = col.name.clone()
+                if compact_layout {
+                    if emit_instances {
+                        if mc_verts > 0u64 {
+                            let data: Vec<f32> = Vec.new<f32>()
+                            for i in 0..mc_verts {
+                                data.push(col.values[i])
+                            }
+                            set_mesh_attr_floats(mut e, obj_h, nm.clone(), ba_commands.dom.MeshAttributeType.Float, move data)?
+                        }
+                        let ivals: Vec<f32> = Vec.new<f32>()
+                        for i in mc_verts..sf.vertices {
+                            ivals.push(col.values[i])
+                        }
+                        let inst_attr = ba_commands.codec.sim.CloudAttr {
+                            name: nm.clone(),
+                            components: 1u32,
+                            values: ivals
+                        }
+                        instance_attrs.push(inst_attr)
+                    } else {
+                        if vertex_count > 0u64 {
+                            let data: Vec<f32> = Vec.new<f32>()
+                            for i in 0..mc_verts {
+                                data.push(col.values[i])
+                            }
+                            for k in mc_verts..vertex_count {
+                                let src: u64 = mc_verts + (k - mc_verts) / sphere_reps
+                                let si: u64 = if src < sf.vertices { src } else { sf.vertices - 1u64 }
+                                data.push(col.values[si])
+                            }
+                            set_mesh_attr_floats(mut e, obj_h, nm.clone(), ba_commands.dom.MeshAttributeType.Float, move data)?
+                        }
+                    }
+                } else if spray_layout {
+                    if emit_instances {
+                        let ivals: Vec<f32> = Vec.new<f32>()
+                        for di in 0..sphere_cnt {
+                            let si: u64 = di * spray_stride
+                            let sv: f32 = if si < sf.vertices { col.values[si] } else { 0.0f32 }
+                            ivals.push(sv)
+                        }
+                        let inst_attr = ba_commands.codec.sim.CloudAttr {
+                            name: nm.clone(),
+                            components: 1u32,
+                            values: ivals
+                        }
+                        instance_attrs.push(inst_attr)
+                    } else {
+                        if vertex_count > 0u64 {
+                            let data: Vec<f32> = Vec.new<f32>()
+                            for k in 0..vertex_count {
+                                let di: u64 = k / sphere_reps
+                                let si: u64 = di * spray_stride
+                                let sv: f32 = if si < sf.vertices { col.values[si] } else { 0.0f32 }
+                                data.push(sv)
+                            }
+                            set_mesh_attr_floats(mut e, obj_h, nm.clone(), ba_commands.dom.MeshAttributeType.Float, move data)?
+                        }
+                    }
+                } else {
+                    if vertex_count > 0u64 {
+                        let data: Vec<f32> = Vec.new<f32>()
+                        for i in 0..sf.vertices {
+                            data.push(col.values[i])
+                        }
+                        while data.len() < vertex_count {
+                            data.push(0.0f32)
+                        }
+                        set_mesh_attr_floats(mut e, obj_h, nm.clone(), ba_commands.dom.MeshAttributeType.Float, move data)?
+                    }
+                }
+            }
+        }
+    }
+    let drops_object: Option<str> = .None
+    if emit_instances {
+        match upload_ballistic_instances(mut e, target_obj, instances.view_of(), instance_attrs.view_of(), .None) {
+            .Ok(res) => { drops_object = res }
+            .Err(err) => return .Err(err)
+        }
+    } else {
+        remove_owned_ballistic_cloud(mut e, target_obj)?
+    }
+    let has_bounds = false
+    let bmin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let bmax: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    if mesh.positions.len() > 0u64 {
+        match bounds_of_positions(mesh.positions) {
+            .Some(pair) => {
+                let mn: [f32; 3] = pair.0
+                let mx: [f32; 3] = pair.1
+                bmin = [mn[0], mn[1], mn[2]]
+                bmax = [mx[0], mx[1], mx[2]]
+                has_bounds = true
+            }
+            .None => {}
+        }
+    } else if instances.len() > 0u64 {
+        let centres = Vec.with_capacity<[f32; 3]>(instances.len())
+        for i in 0..instances.len() {
+            if instances.get_view(i) is .Some(sv) {
+                centres.push([sv.centre[0], sv.centre[1], sv.centre[2]])
+            }
+        }
+        match bounds_of_positions(centres) {
+            .Some(pair) => {
+                let mn: [f32; 3] = pair.0
+                let mx: [f32; 3] = pair.1
+                bmin = [mn[0], mn[1], mn[2]]
+                bmax = [mx[0], mx[1], mx[2]]
+                has_bounds = true
+            }
+            .None => {}
+        }
+    }
+    e.touch()
+    .Ok(LoadedFrameStats {
+        frame: frame_no,
+        vertices: vertex_count,
+        triangles: face_count,
+        spheres: original_spheres,
+        whitewater: ww_count,
+        instances: instances.len(),
+        culled_cavities: culled,
+        drops_object: drops_object,
+        has_bounds: has_bounds,
+        min: bmin,
+        max: bmax
+    })
+}
+
+pub fn load_sequence_frame(
+    mut e: ba_commands.dom.NativeEngine,
+    dir: str,
+    target_obj: str,
+    frame: i32,
+    emit_instances: bool
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let files = collect_sequence_files(dir)?
+    if files.len() == 0u64 {
+        return .Err(ba_commands.jv.err_not_found_hint("Fluid playback: no BFLD sequence found", "Point dir at a directory containing v2 BFLD/BSAT frames."))
+    }
+    let layer: str = primary_layer(files)
+    let bfld_path: str = ""
+    let bsat_path: Option<str> = .None
+    let found = false
+    for i in 0..files.len() {
+        if files.get_view(i) is .Some(f) {
+            if f.layer == layer && f.frame == frame {
+                bfld_path = f.bfld_path.clone()
+                bsat_path = f.bsat_path.clone()
+                found = true
+                break
+            }
+        }
+    }
+    if !found {
+        return .Err(ba_commands.jv.err_not_found_hint("Fluid playback: frame ${frame} not found in sequence", "Request a frame present in the BFLD sequence directory."))
+    }
+    let bfld_bytes: Vec<u8> = match ba_commands.path.read_bytes(bfld_path) {
+        .Ok(b) => b,
+        .Err(ioe) => return .Err(io_err("read", bfld_path, ioe))
+    }
+    let bsat_opt: Option<Vec<u8>> = match bsat_path {
+        .Some(bp) => {
+            match ba_commands.path.read_bytes(bp) {
+                .Ok(b) => .Some(b),
+                .Err(ioe) => return .Err(io_err("read", bp, ioe))
+            }
+        }
+        .None => .None
+    }
+    let stats: LoadedFrameStats = load_bfld_frame_bytes(mut e, target_obj, bfld_bytes.view_of(), bsat_opt, emit_instances, false)?
+    let o = ba_commands.jv.obj()
+    let v_obj: std.json.Value = ba_commands.jv.str_v(target_obj)
+    ba_commands.jv.set(mut o, "object", move v_obj)
+    let v_frame: std.json.Value = ba_commands.jv.i32_v(frame)
+    ba_commands.jv.set(mut o, "frame", move v_frame)
+    let v_layer: std.json.Value = ba_commands.jv.str_v(layer)
+    ba_commands.jv.set(mut o, "layer", move v_layer)
+    let v_verts: std.json.Value = ba_commands.jv.u64_v(stats.vertices)
+    ba_commands.jv.set(mut o, "vertices", move v_verts)
+    let v_tris: std.json.Value = ba_commands.jv.u64_v(stats.triangles)
+    ba_commands.jv.set(mut o, "triangles", move v_tris)
+    let v_spheres: std.json.Value = ba_commands.jv.u64_v(stats.spheres)
+    ba_commands.jv.set(mut o, "spheres", move v_spheres)
+    let v_ww: std.json.Value = ba_commands.jv.u64_v(stats.whitewater)
+    ba_commands.jv.set(mut o, "whitewater", move v_ww)
+    let v_inst: std.json.Value = ba_commands.jv.u64_v(stats.instances)
+    ba_commands.jv.set(mut o, "instances", move v_inst)
+    let v_culled: std.json.Value = ba_commands.jv.u64_v(stats.culled_cavities)
+    ba_commands.jv.set(mut o, "culled_cavities", move v_culled)
+    let v_drops: std.json.Value = ba_commands.jv.opt_str_v(stats.drops_object)
+    ba_commands.jv.set(mut o, "drops_object", move v_drops)
+    if stats.has_bounds {
+        let mn: [f32; 3] = [stats.min[0], stats.min[1], stats.min[2]]
+        let mx: [f32; 3] = [stats.max[0], stats.max[1], stats.max[2]]
+        let items = Vec.new<std.json.Value>()
+        let v_mn: std.json.Value = ba_commands.jv.f32_3_v(mn)
+        items.push(move v_mn)
+        let v_mx: std.json.Value = ba_commands.jv.f32_3_v(mx)
+        items.push(move v_mx)
+        let v_bounds: std.json.Value = ba_commands.jv.list_v(move items)
+        ba_commands.jv.set(mut o, "bounds", move v_bounds)
+    }
+    .Ok(o)
+}
+
+pub fn bind_sequence(
+    mut e: ba_commands.dom.NativeEngine,
+    target_obj: str,
+    dir: str,
+    frame_start: i32,
+    frame_end: i32,
+    stride: i32,
+    preset: str
+) -> Result<(), ba_protocol.CommandError> {
+    if stride <= 0i32 {
+        return .Err(ba_commands.jv.err_val_hint("Fluid playback: stride must be positive", "Pass a stride of at least 1."))
+    }
+    if frame_end < frame_start {
+        return .Err(ba_commands.jv.err_val_hint("Fluid playback: frame_end must not be less than frame_start", "Pass an increasing frame range."))
+    }
+    if frame_end > MAX_FRAME {
+        return .Err(ba_commands.jv.err_val_hint("Fluid playback: frame range exceeds Blender limits", "Use frames up to 1048574."))
+    }
+    let obj_h: ba_commands.dom.Handle = match e.find(ba_commands.dom.Kind.Object, target_obj) {
+        .Ok(h) => h,
+        .Err(_) => return .Err(ba_commands.jv.err_not_found_hint("Fluid playback: object '${target_obj}' not found", "Create the target mesh before binding a fluid sequence."))
+    }
+    match e.object_data_by_handle(obj_h) {
+        .Ok(od) => {
+            if od.obj_type != "MESH" || od.mode != 0u32 {
+                return .Err(playback_err("'${target_obj}' must be a mesh in Object mode"))
+            }
+        }
+        .Err(se) => return .Err(shim_err("object kind", se))
+    }
+    let b = ba_commands.jv.obj()
+    let v_dir: std.json.Value = ba_commands.jv.str_v(dir)
+    ba_commands.jv.set(mut b, "dir", move v_dir)
+    let v_start: std.json.Value = ba_commands.jv.i32_v(frame_start)
+    ba_commands.jv.set(mut b, "frame_start", move v_start)
+    let v_end: std.json.Value = ba_commands.jv.i32_v(frame_end)
+    ba_commands.jv.set(mut b, "frame_end", move v_end)
+    let v_stride: std.json.Value = ba_commands.jv.i32_v(stride)
+    ba_commands.jv.set(mut b, "stride", move v_stride)
+    let v_preset: std.json.Value = ba_commands.jv.str_v(preset)
+    ba_commands.jv.set(mut b, "preset", move v_preset)
+    match e.idprop_set(obj_h, SEQUENCE_BINDING_PROP, move b) {
+        .Ok(_) => {}
+        .Err(se) => return .Err(shim_err("bind sequence", se))
+    }
+    e.touch()
+    .Ok(())
+}
+
+pub fn discover_bindings(e: ba_commands.dom.NativeEngine) -> Vec<SequenceBinding> {
+    let out = Vec.new<SequenceBinding>()
+    let objs = e.items(ba_commands.dom.Kind.Object)
+    for i in 0..objs.len() {
+        if objs.get_cloned(i) is .Some(oh) {
+            match e.idprop_get(oh, SEQUENCE_BINDING_PROP) {
+                .Ok(val) => {
+                    match e.name_of(oh) {
+                        .Ok(target_name) => {
+                            match binding_from_value(target_name, val) {
+                                .Some(b) => out.push(b)
+                                .None => {}
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    out
+}
+
+pub fn apply_frame_all(mut e: ba_commands.dom.NativeEngine, frame: i32) -> Result<u64, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let bindings = discover_bindings(e)
+    let applied: u64 = 0u64
+    for i in 0..bindings.len() {
+        if bindings.get_view(i) is .Some(b) {
+            if frame < b.frame_start || frame > b.frame_end { continue }
+            if b.stride <= 0i32 { continue }
+            let delta: i32 = frame - b.frame_start
+            if delta % b.stride != 0i32 { continue }
+            let target: str = b.target.clone()
+            let dir: str = b.dir.clone()
+            let _stats: std.json.Value = load_sequence_frame(mut e, dir, target, frame, true)?
+            applied = applied + 1u64
+        }
+    }
+    .Ok(applied)
+}
+
+pub fn repack_sequence_dir(
+    dir: str,
+    quantize: bool
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let files = collect_sequence_files(dir)?
+    if files.len() == 0u64 {
+        return .Err(ba_commands.jv.err_not_found_hint("Fluid playback: no BFLD sequence found", "Point dir at a directory containing v2 BFLD/BSAT frames."))
+    }
+    let plans = Vec.new<RepackPlan>()
+    let frames_count: u64 = 0u64
+    let rewritten_files: u64 = 0u64
+    let bytes_before: u64 = 0u64
+    let bytes_after: u64 = 0u64
+    for i in 0..files.len() {
+        if files.get_view(i) is .Some(f) {
+            frames_count = frames_count + 1u64
+            let bfld_path: str = f.bfld_path.clone()
+            let bfld_old: Vec<u8> = match ba_commands.path.read_bytes(bfld_path) {
+                .Ok(b) => b,
+                .Err(ioe) => return .Err(io_err("read", bfld_path, ioe))
+            }
+            check_v2_magic(bfld_old.view_of(), ba_commands.codec.sim.BFLUID_MAGIC, "BFLD", bfld_path)?
+            let decoded = match ba_commands.codec.sim.decode_bfld_v2(bfld_old.view_of()) {
+                .Ok(v) => v,
+                .Err(m) => return .Err(playback_decode_err("BFLD", m))
+            }
+            let bfld_new: Vec<u8> = match ba_commands.codec.sim.encode_bfld_v2(decoded, quantize) {
+                .Ok(v) => v,
+                .Err(m) => return .Err(playback_err("encode BFLD v2 failed: ${m}"))
+            }
+            bytes_before = match ba_commands.jv.add_u64(bytes_before, bfld_old.len()) {
+                .Some(v) => v,
+                .None => return .Err(playback_err("byte total overflow"))
+            }
+            bytes_after = match ba_commands.jv.add_u64(bytes_after, bfld_new.len()) {
+                .Some(v) => v,
+                .None => return .Err(playback_err("byte total overflow"))
+            }
+            if !ba_commands.jv.bytes_eq(bfld_old.view_of(), bfld_new.view_of()) {
+                let plan = RepackPlan {
+                    path: bfld_path,
+                    original: bfld_old,
+                    replacement: bfld_new
+                }
+                plans.push(plan)
+                rewritten_files = rewritten_files + 1u64
+            }
+            if f.bsat_path is .Some(bp) {
+                let bsat_path: str = bp.clone()
+                let bsat_old: Vec<u8> = match ba_commands.path.read_bytes(bsat_path) {
+                    .Ok(b) => b,
+                    .Err(ioe) => return .Err(io_err("read", bsat_path, ioe))
+                }
+                check_v2_magic(bsat_old.view_of(), ba_commands.codec.sim.SCALAR_MAGIC, "BSAT", bsat_path)?
+                let sf = match ba_commands.codec.sim.decode_bsat_v2(bsat_old.view_of()) {
+                    .Ok(v) => v,
+                    .Err(m) => return .Err(playback_decode_err("BSAT", m))
+                }
+                let bsat_new: Vec<u8> = match ba_commands.codec.sim.encode_bsat_v2(sf, quantize) {
+                    .Ok(v) => v,
+                    .Err(m) => return .Err(playback_err("encode BSAT v2 failed: ${m}"))
+                }
+                bytes_before = match ba_commands.jv.add_u64(bytes_before, bsat_old.len()) {
+                    .Some(v) => v,
+                    .None => return .Err(playback_err("byte total overflow"))
+                }
+                bytes_after = match ba_commands.jv.add_u64(bytes_after, bsat_new.len()) {
+                    .Some(v) => v,
+                    .None => return .Err(playback_err("byte total overflow"))
+                }
+                if !ba_commands.jv.bytes_eq(bsat_old.view_of(), bsat_new.view_of()) {
+                    let plan = RepackPlan {
+                        path: bsat_path,
+                        original: bsat_old,
+                        replacement: bsat_new
+                    }
+                    plans.push(plan)
+                    rewritten_files = rewritten_files + 1u64
+                }
+            }
+        }
+    }
+    let written_indices = Vec.new<u64>()
+    for pi in 0..plans.len() {
+        if plans.get_view(pi) is .Some(p) {
+            match ba_commands.path.write_atomic(p.path, p.replacement.view_of(), "fluid-repack") {
+                .Ok(_) => { written_indices.push(pi) }
+                .Err(ioe) => {
+                    for wi in 0..written_indices.len() {
+                        if written_indices.get_cloned(wi) is .Some(prev) {
+                            if plans.get_view(prev) is .Some(pp) {
+                                let _ = ba_commands.path.write_atomic(pp.path, pp.original.view_of(), "fluid-repack")
+                            }
+                        }
+                    }
+                    return .Err(io_err("write", p.path, ioe))
+                }
+            }
+        }
+    }
+    let o = ba_commands.jv.obj()
+    let v_dir: std.json.Value = ba_commands.jv.str_v(dir)
+    ba_commands.jv.set(mut o, "dir", move v_dir)
+    let v_frames: std.json.Value = ba_commands.jv.u64_v(frames_count)
+    ba_commands.jv.set(mut o, "frames", move v_frames)
+    let v_rw: std.json.Value = ba_commands.jv.u64_v(rewritten_files)
+    ba_commands.jv.set(mut o, "files_rewritten", move v_rw)
+    let v_before: std.json.Value = ba_commands.jv.u64_v(bytes_before)
+    ba_commands.jv.set(mut o, "bytes_before", move v_before)
+    let v_after: std.json.Value = ba_commands.jv.u64_v(bytes_after)
+    ba_commands.jv.set(mut o, "bytes_after", move v_after)
+    let v_q: std.json.Value = ba_commands.jv.bool_v(quantize)
+    ba_commands.jv.set(mut o, "quantize", move v_q)
+    .Ok(o)
+}
+
+priv fn playback_err(msg: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_state("Fluid playback: ${msg}")
+}
+
+priv fn playback_decode_err(what: str, msg: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_state("Fluid playback: decode ${what} v2 failed: ${msg}")
+}
+
+priv fn shim_err(what: str, e: ba_commands.dom.ShimError) -> ba_protocol.CommandError {
+    ba_commands.jv.err_state("Fluid playback: ${what}: ${e.message}")
+}
+
+priv fn io_err(what: str, path: str, e: std.sys.IoError) -> ba_protocol.CommandError {
+    ba_commands.jv.err_io("Fluid playback ${what}", path, e)
+}
+
+priv fn json_i64(v: std.json.Value) -> Option<i64> {
+    let text: str = ba_commands.jv.encode(v)
+    ba_commands.jv.parse_i64_opt(text)
+}
+
+priv fn json_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+priv fn i64_to_i32_checked(v: i64) -> Option<i32> {
+    if v < -2147483648i64 || v > 2147483647i64 {
+        .None
+    } else {
+        .Some(v.to_i32())
+    }
+}
+
+priv fn u64_hex_short(n: u64) -> str {
+    let bytes = Vec.new<u8>()
+    bytes.push((n >> 56).to_u8())
+    bytes.push((n >> 48).to_u8())
+    bytes.push((n >> 40).to_u8())
+    bytes.push((n >> 32).to_u8())
+    bytes.push((n >> 24).to_u8())
+    bytes.push((n >> 16).to_u8())
+    bytes.push((n >> 8).to_u8())
+    bytes.push(n.to_u8())
+    let full: str = ba_commands.jv.hex_lower(bytes.view_of())
+    full[0..8].clone()
+}
+
+priv fn flatten_vec3(vs: Vec<[f32; 3]>) -> Vec<f32> {
+    let capacity: u64 = vs.len() * 3u64
+    let out = Vec.with_capacity<f32>(capacity)
+    for i in 0..vs.len() {
+        if vs.get_view(i) is .Some(p) {
+            out.push(p[0])
+            out.push(p[1])
+            out.push(p[2])
+        }
+    }
+    out
+}
+
+priv fn bounds_of_positions(ps: Vec<[f32; 3]>) -> Option<([f32; 3], [f32; 3])> {
+    let started = false
+    let l0: f32 = 0.0f32
+    let l1: f32 = 0.0f32
+    let l2: f32 = 0.0f32
+    let h0: f32 = 0.0f32
+    let h1: f32 = 0.0f32
+    let h2: f32 = 0.0f32
+    for i in 0..ps.len() {
+        if ps.get_view(i) is .Some(p) {
+            let x: f32 = p[0]
+            let y: f32 = p[1]
+            let z: f32 = p[2]
+            if !started {
+                l0 = x
+                l1 = y
+                l2 = z
+                h0 = x
+                h1 = y
+                h2 = z
+                started = true
+            } else {
+                if x < l0 { l0 = x }
+                if y < l1 { l1 = y }
+                if z < l2 { l2 = z }
+                if x > h0 { h0 = x }
+                if y > h1 { h1 = y }
+                if z > h2 { h2 = z }
+            }
+        }
+    }
+    if !started {
+        return .None
+    }
+    .Some(([l0, l1, l2], [h0, h1, h2]))
+}
+
+priv fn raw_name_eq(raw: Vec<u8>, s: str) -> bool {
+    let n: u64 = 0u64
+    while n < raw.len() {
+        let b: u8 = match raw.get_cloned(n) {
+            .Some(v) => v,
+            .None => break
+        }
+        if b == 0u8 { break }
+        n = n + 1u64
+    }
+    if n != s.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = match raw.get_cloned(i) {
+            .Some(v) => v,
+            .None => return false
+        }
+        if b != s.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn set_local_identity(mut e: ba_commands.dom.NativeEngine, h: ba_commands.dom.Handle) -> Result<(), ba_protocol.CommandError> {
+    match e.set_json(h, "location", ba_commands.jv.f32_3_v([0.0f32, 0.0f32, 0.0f32])) {
+        .Ok(_) => {}
+        .Err(se) => return .Err(shim_err("set location", se))
+    }
+    match e.set_json(h, "rotation_mode", ba_commands.jv.str_v("XYZ")) {
+        .Ok(_) => {}
+        .Err(se) => return .Err(shim_err("set rotation mode", se))
+    }
+    match e.set_json(h, "rotation_euler", ba_commands.jv.f32_3_v([0.0f32, 0.0f32, 0.0f32])) {
+        .Ok(_) => {}
+        .Err(se) => return .Err(shim_err("set rotation euler", se))
+    }
+    match e.set_json(h, "rotation_quaternion", ba_commands.jv.f32_4_v([1.0f32, 0.0f32, 0.0f32, 0.0f32])) {
+        .Ok(_) => {}
+        .Err(se) => return .Err(shim_err("set rotation quaternion", se))
+    }
+    match e.set_json(h, "rotation_axis_angle", ba_commands.jv.f32_4_v([0.0f32, 0.0f32, 1.0f32, 0.0f32])) {
+        .Ok(_) => {}
+        .Err(se) => return .Err(shim_err("set rotation axis angle", se))
+    }
+    match e.set_json(h, "scale", ba_commands.jv.f32_3_v([1.0f32, 1.0f32, 1.0f32])) {
+        .Ok(_) => {}
+        .Err(se) => return .Err(shim_err("set scale", se))
+    }
+    .Ok(())
+}
+
+priv fn init_ballistic_proto(
+    mut e: ba_commands.dom.NativeEngine,
+    mesh_h: ba_commands.dom.Handle,
+    geom: ba_commands.dom.MeshGeometry,
+    move normals_flat: Vec<f32>
+) -> Result<str, ba_protocol.CommandError> {
+    match e.mesh_replace(mesh_h, geom) {
+        .Ok(_) => {}
+        .Err(se) => return .Err(shim_err("replace prototype geometry", se))
+    }
+    let vals: ba_commands.dom.MeshAttributeValues = .Floats { data: normals_flat }
+    match e.mesh_attribute_set(mesh_h, "custom_normal", ba_commands.dom.MeshAttributeDomain.Point, ba_commands.dom.MeshAttributeType.FloatVector, move vals) {
+        .Ok(_) => {}
+        .Err(se) => return .Err(shim_err("prototype custom normal", se))
+    }
+    match e.set_bool(mesh_h, "use_fake_user", true) {
+        .Ok(_) => {}
+        .Err(se) => return .Err(shim_err("prototype fake user", se))
+    }
+    let one: std.json.Value = ba_commands.jv.i64_v(1i64)
+    match e.idprop_set(mesh_h, BALLISTIC_PROTO_PROP, move one) {
+        .Ok(_) => {}
+        .Err(se) => return .Err(shim_err("prototype ownership marker", se))
+    }
+    match e.name_of(mesh_h) {
+        .Ok(n) => .Ok(n),
+        .Err(se) => .Err(shim_err("prototype name", se))
+    }
+}
+
+priv fn ensure_drops_object(
+    mut e: ba_commands.dom.NativeEngine,
+    name: str,
+    owner_name: str
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    if name.len() > MAX_NAME {
+        return .Err(playback_err("ballistic droplet object name '${name}' exceeds Blender limits"))
+    }
+    let existing_opt: Option<ba_commands.dom.Handle> = .None
+    match e.find(ba_commands.dom.Kind.Object, name) {
+        .Ok(h) => { existing_opt = .Some(h) }
+        .Err(_) => {}
+    }
+    if existing_opt is .Some(existing) {
+        let is_cloud = false
+        match e.ptr(existing, "data") {
+            .Ok(od) => {
+                if od is .Some(data_h) {
+                    match e.kind_of(data_h) {
+                        .Ok(k) => {
+                            if k == ba_commands.dom.Kind.PointCloud { is_cloud = true }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+        let owned = false
+        match e.idprop_get(existing, BALLISTIC_OWNER) {
+            .Ok(v) => {
+                if json_str(v) is .Some(s) {
+                    if s == owner_name { owned = true }
+                }
+            }
+            .Err(_) => {}
+        }
+        if !is_cloud || !owned {
+            return .Err(playback_err("object '${name}' is in use; cannot attach ballistic droplets"))
+        }
+        return .Ok(existing)
+    }
+    let cloud_h = match e.create(ba_commands.dom.Kind.PointCloud, name) {
+        .Ok(h) => h,
+        .Err(se) => return .Err(shim_err("create droplet point cloud", se))
+    }
+    let object_h = match e.create_object(name, .Some(cloud_h)) {
+        .Ok(h) => h,
+        .Err(se) => {
+            let _ = e.remove(cloud_h)
+            return .Err(shim_err("create droplet object", se))
+        }
+    }
+    let owner_val: std.json.Value = ba_commands.jv.str_v(owner_name)
+    match e.idprop_set(object_h, BALLISTIC_OWNER, move owner_val) {
+        .Ok(_) => {}
+        .Err(se) => return .Err(shim_err("tag droplet owner", se))
+    }
+    .Ok(object_h)
+}
+
+priv fn first_material_handle(
+    mut e: ba_commands.dom.NativeEngine,
+    object: ba_commands.dom.Handle
+) -> Result<Option<ba_commands.dom.Handle>, ba_protocol.CommandError> {
+    let slots = match e.material_slots(object) {
+        .Ok(s) => s,
+        .Err(se) => return .Err(shim_err("material slots", se))
+    }
+    if slots.get_cloned(0u64) is .Some(slot_opt) {
+        if slot_opt is .Some(mat) {
+            return .Ok(.Some(mat))
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn pc_set(
+    mut e: ba_commands.dom.NativeEngine,
+    h: ba_commands.dom.Handle,
+    name: str,
+    ty: ba_commands.dom.MeshAttributeType,
+    move data: Vec<f32>
+) -> Result<(), ba_protocol.CommandError> {
+    let vals: ba_commands.dom.MeshAttributeValues = .Floats { data: data }
+    match e.pointcloud_set_attribute(h, name, ty, move vals) {
+        .Ok(_) => .Ok(()),
+        .Err(se) => .Err(shim_err("point cloud attribute", se))
+    }
+}
+
+priv fn set_mesh_attr_floats(
+    mut e: ba_commands.dom.NativeEngine,
+    object: ba_commands.dom.Handle,
+    name: str,
+    ty: ba_commands.dom.MeshAttributeType,
+    move data: Vec<f32>
+) -> Result<(), ba_protocol.CommandError> {
+    let vals: ba_commands.dom.MeshAttributeValues = .Floats { data: data }
+    match e.mesh_attribute_set(object, name, ba_commands.dom.MeshAttributeDomain.Point, ty, move vals) {
+        .Ok(_) => .Ok(()),
+        .Err(se) => .Err(shim_err("mesh attribute", se))
+    }
+}
+
+priv fn handle_in(xs: Vec<ba_commands.dom.Handle>, needle: ba_commands.dom.Handle) -> bool {
+    for i in 0..xs.len() {
+        if xs.get_cloned(i) is .Some(h) {
+            if h == needle { return true }
+        }
+    }
+    false
+}
+
+priv fn str_in(xs: Vec<str>, needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs.get_cloned(i) is .Some(s) {
+            if s == needle { return true }
+        }
+    }
+    false
+}
+
+priv fn mix_column(attrs: [ba_commands.codec.sim.CloudAttr], name: str) -> Option<Vec<f32>> {
+    for a in attrs {
+        if a.name == name {
+            return .Some(a.values.clone())
+        }
+    }
+    .None
+}
+
+priv fn attr_has(attrs: [ba_commands.codec.sim.CloudAttr], name: str) -> bool {
+    for a in attrs {
+        if a.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn build_mix(
+    attrs: [ba_commands.codec.sim.CloudAttr],
+    target: str,
+    n: u64
+) -> Result<Option<Vec<f32>>, ba_protocol.CommandError> {
+    let rname: str = "${target}_r"
+    let gname: str = "${target}_g"
+    let bname: str = "${target}_b"
+    let r_col = mix_column(attrs, rname)
+    let g_col = mix_column(attrs, gname)
+    let b_col = mix_column(attrs, bname)
+    let present: u64 = 0u64
+    if r_col is .Some(_) { present = present + 1u64 }
+    if g_col is .Some(_) { present = present + 1u64 }
+    if b_col is .Some(_) { present = present + 1u64 }
+    if present == 0u64 {
+        return .Ok(.None)
+    }
+    if present != 3u64 {
+        return .Err(playback_err("incomplete scalar channels for '${target}'"))
+    }
+    let .Some(rv) = r_col else { return .Err(playback_err("incomplete scalar channels for '${target}'")) }
+    let .Some(gv) = g_col else { return .Err(playback_err("incomplete scalar channels for '${target}'")) }
+    let .Some(bv) = b_col else { return .Err(playback_err("incomplete scalar channels for '${target}'")) }
+    if rv.len() != n || gv.len() != n || bv.len() != n {
+        return .Err(playback_err("scalar channel count mismatch for '${target}'"))
+    }
+    let out = Vec.with_capacity<f32>(n * 3u64)
+    let i: u64 = 0u64
+    while i < n {
+        let r: f32 = match rv.get_cloned(i) {
+            .Some(v) => v,
+            .None => return .Err(playback_err("scalar channel index out of range"))
+        }
+        let g: f32 = match gv.get_cloned(i) {
+            .Some(v) => v,
+            .None => return .Err(playback_err("scalar channel index out of range"))
+        }
+        let b: f32 = match bv.get_cloned(i) {
+            .Some(v) => v,
+            .None => return .Err(playback_err("scalar channel index out of range"))
+        }
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        i = i + 1u64
+    }
+    .Ok(.Some(out))
+}
+
+priv fn is_mix_channel(name: str) -> bool {
+    match name {
+        "mix_color_r" | "mix_color_g" | "mix_color_b"
+        | "mix_absorption_r" | "mix_absorption_g" | "mix_absorption_b" => true
+        _ => false
+    }
+}
+
+priv fn is_pc_reserved(name: str) -> bool {
+    if is_mix_channel(name) { return true }
+    match name {
+        "position" | "velocity" | "drop_axes" | "radius" | "ripple" | "flow_mix"
+        | "flow_a" | "flow_b" | "mix_color" | "mix_absorption" => true
+        _ => false
+    }
+}
+
+priv fn is_fluid_attribute(name: str) -> bool {
+    if ba_commands.jv.strip_prefix(name, "mix_") is .Some(_) {
+        return true
+    }
+    match name {
+        "velocity" | "custom_normal" | "material_index" | "height" | "thickness" | "wet_mask"
+        | "foam" | "receiver" | "capillary" | "bed" | "radius" | "age" | "lifetime" | "kind"
+        | "slot" | "film_radius" | "fog_radius" | "wall_limit" | "foam_density" | "foam_edge"
+        | "foam_age" | "edge_foam" | "flow_a" | "flow_b" | "flow_mix" | "ripple" | "drop_axes"
+        | "rain_weight" | "rain_kind" | "rain_clear" | "rain_wet" | "rain_path_m" | "rain_rim" => true
+        _ => false
+    }
+}
+
+priv fn binding_from_value(target: str, val: std.json.Value) -> Option<SequenceBinding> {
+    let .Some(dir_s) = ba_commands.jv.str_at(val, "dir") else { return .None }
+    let .Some(fs64) = ba_commands.jv.i64_at(val, "frame_start") else { return .None }
+    let .Some(fe64) = ba_commands.jv.i64_at(val, "frame_end") else { return .None }
+    let .Some(st64) = ba_commands.jv.i64_at(val, "stride") else { return .None }
+    let frame_start: i32 = match i64_to_i32_checked(fs64) {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let frame_end: i32 = match i64_to_i32_checked(fe64) {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let stride: i32 = match i64_to_i32_checked(st64) {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let preset_s: str = ba_commands.jv.str_or(val, "preset", "")
+    .Some(SequenceBinding {
+        target: target.clone(),
+        dir: dir_s,
+        frame_start: frame_start,
+        frame_end: frame_end,
+        stride: stride,
+        preset: preset_s
+    })
+}
+
+priv fn gcd_i32(a: i32, b: i32) -> i32 {
+    let x: i32 = a
+    let y: i32 = b
+    if x < 0i32 { x = 0i32 - x }
+    if y < 0i32 { y = 0i32 - y }
+    while y != 0i32 {
+        let r: i32 = x % y
+        x = y
+        y = r
+    }
+    x
+}
+
+priv fn primary_layer(files: Vec<SeqFile>) -> str {
+    let fallback: str = ""
+    if files.get_view(0) is .Some(f0) {
+        fallback = f0.layer.clone()
+    }
+    for i in 0..files.len() {
+        if files.get_view(i) is .Some(f) {
+            if f.layer == "liquid" {
+                return "liquid"
+            }
+        }
+    }
+    fallback
+}
+
+priv fn parse_seq_name(path: str) -> Option<(str, i32)> {
+    let stem_opt = ba_commands.path.file_stem(path)
+    let .Some(stem) = stem_opt else { return .None }
+    let n: u64 = stem.len()
+    if n == 0u64 { return .None }
+    let i: u64 = n
+    while i > 0u64 {
+        let b: u8 = stem.byte(i - 1u64)
+        if b >= 48u8 && b <= 57u8 {
+            i = i - 1u64
+        } else {
+            break
+        }
+    }
+    if i == n { return .None }
+    let v: u64 = 0u64
+    let k: u64 = i
+    while k < n {
+        let b: u8 = stem.byte(k)
+        let d: u64 = (b - 48u8).to_u64()
+        let base: u64 = match ba_commands.jv.mul_u64(v, 10u64) {
+            .Some(x) => x,
+            .None => return .None
+        }
+        v = match ba_commands.jv.add_u64(base, d) {
+            .Some(x) => x,
+            .None => return .None
+        }
+        k = k + 1u64
+    }
+    if v > 2147483647u64 { return .None }
+    let frame: i32 = v.to_i32()
+    let cut: u64 = i
+    while cut > 0u64 {
+        let b: u8 = stem.byte(cut - 1u64)
+        if b == 95u8 || b == 46u8 || b == 45u8 {
+            cut = cut - 1u64
+        } else {
+            break
+        }
+    }
+    .Some((stem[0..cut].clone(), frame))
+}
+
+priv fn collect_sequence_files(dir: str) -> Result<Vec<SeqFile>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let entries = match ba_commands.path.list_dir(dir) {
+        .Ok(es) => es,
+        .Err(ioe) => return .Err(io_err("read_dir", dir, ioe))
+    }
+    let bfld_names: Vec<str> = Vec.new<str>()
+    let bsat_names: Vec<str> = Vec.new<str>()
+    for i in 0..entries.len() {
+        if entries.get_view(i) is .Some(ent) {
+            let name: str = ent.name.clone()
+            let full: str = ba_commands.path.join(dir, name)
+            if !ba_commands.path.is_file(full) { continue }
+            let ext: str = ba_commands.path.extension_lower(full)
+            if ext == "bfluid" {
+                bfld_names.push(full)
+            } else if ext == "scalars" {
+                bsat_names.push(full)
+            }
+        }
+    }
+    ba_commands.jv.sort_strs(mut bfld_names)
+    ba_commands.jv.sort_strs(mut bsat_names)
+    let bsat_map: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    for i in 0..bsat_names.len() {
+        if bsat_names.get_view(i) is .Some(p) {
+            match parse_seq_name(p) {
+                .Some(pair) => {
+                    let prefix: str = pair.0
+                    let frame: i32 = pair.1
+                    let key: str = "${prefix}|${frame}"
+                    let path_val: str = p.to_owned()
+                    bsat_map.insert(move key, move path_val)
+                }
+                .None => {}
+            }
+        }
+    }
+    let files: Vec<SeqFile> = Vec.new<SeqFile>()
+    for i in 0..bfld_names.len() {
+        if bfld_names.get_view(i) is .Some(p) {
+            match parse_seq_name(p) {
+                .Some(pair) => {
+                    let prefix: str = pair.0
+                    let frame: i32 = pair.1
+                    let key: str = "${prefix}|${frame}"
+                    let bsat_opt: Option<str> = bsat_map.get_cloned(key)
+                    let path_val: str = p.to_owned()
+                    files.push(SeqFile {
+                        layer: prefix,
+                        frame: frame,
+                        bfld_path: path_val,
+                        bsat_path: bsat_opt
+                    })
+                }
+                .None => {}
+            }
+        }
+    }
+    .Ok(files)
+}
+
+priv fn check_v2_magic(
+    data: [u8],
+    magic: [u8; 4],
+    what: str,
+    where_path: str
+) -> Result<(), ba_protocol.CommandError> {
+    if data.len() < 8u64 {
+        return .Err(playback_err("truncated ${what} header"))
+    }
+    let b0: u8 = data[0]
+    let b1: u8 = data[1]
+    let b2: u8 = data[2]
+    let b3: u8 = data[3]
+    let m0: u8 = magic[0]
+    let m1: u8 = magic[1]
+    let m2: u8 = magic[2]
+    let m3: u8 = magic[3]
+    if b0 != m0 || b1 != m1 || b2 != m2 || b3 != m3 {
+        return .Err(playback_err("'${where_path}' is not a ${what} file"))
+    }
+    let v0: u32 = data[4].to_u32()
+    let v1: u32 = data[5].to_u32() << 8
+    let v2: u32 = data[6].to_u32() << 16
+    let v3: u32 = data[7].to_u32() << 24
+    let version: u32 = v0 | v1 | v2 | v3
+    if version == 1u32 {
+        let unsupported: str = ba_commands.codec.sim.UNSUPPORTED_V1
+        return .Err(ba_commands.jv.err_val_hint("Fluid playback: '${where_path}': ${unsupported}", "Convert the cache to v2 with repack or re-simulate the sequence."))
+    }
+    if version != 2u32 {
+        return .Err(ba_commands.jv.err_val_hint("Fluid playback: unsupported ${what} version ${version}", "Only v2 BFLD/BSAT/BNST caches are supported."))
+    }
+    .Ok(())
+}

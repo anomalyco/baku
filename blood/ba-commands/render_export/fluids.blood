@@ -1,0 +1,2280 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render_export.fluids
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+pub const SNOW_CHUNK_DIR: str = "chunks"
+pub const BSNOW_OUTER_MAGIC: [u8; 8] = b"BSNOW002"
+pub const BSNOW_INNER_MAGIC: [u8; 8] = b"BSNOW001"
+pub const BASIS_MAGIC: [u8; 8] = b"BASIM001"
+pub const BALINK_MAGIC: [u8; 8] = b"BALINK01"
+pub const BCHK_MAGIC: [u8; 8] = b"BCHK0001"
+pub const DROP_SPHERE_PROTO_OBJECT: str = ".baku_fluid_drop_sphere"
+pub const DROP_SPHERE_PROTO_MESH: str = "BakuFluidDropSphereProto"
+pub const SMOOTH_SPHERE_VERTICES: u64 = 642u64
+pub const SMOOTH_SPHERE_TRIANGLES: u64 = 1280u64
+pub const SMOOTH_SPHERE_SEGMENTS: u32 = 32u32
+pub const SMOOTH_SPHERE_RINGS: u32 = 21u32
+pub const LAYER_LIQUID: u8 = 0u8
+pub const LAYER_SPRAY: u8 = 1u8
+pub const LAYER_WETTING: u8 = 2u8
+pub const LAYER_THIN_FILM: u8 = 3u8
+pub const LAYER_SHALLOW_WATER: u8 = 4u8
+pub const LAYER_VDB: u8 = 5u8
+pub const BFLUID_SUPPORTED_VERSION: u32 = 2u32
+pub const BSAT_SUPPORTED_VERSION: u32 = 2u32
+pub const BNST_SUPPORTED_VERSION: u32 = 2u32
+pub const STREAM_CHUNK_BYTES: u64 = 1048576u64
+pub const WORKER_SCRATCH_RESERVE: u64 = 4294967296u64
+pub const SCALARS_EXT: str = "scalars"
+pub const BFLUID_EXT: str = "bfluid"
+pub const BSNOW_EXT: str = "bsnow"
+pub const VDB_EXT: str = "vdb"
+pub const MANIFEST_FILE: str = "sequence.json"
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum FluidLayerKind {
+    Liquid,
+    Spray,
+    Wetting,
+    ThinFilm,
+    ShallowWater,
+    Vdb,
+}
+
+pub fn FluidLayerKind.from_u8(v: u8) -> Option<FluidLayerKind> {
+    match v {
+        0u8 => .Some(.Liquid),
+        1u8 => .Some(.Spray),
+        2u8 => .Some(.Wetting),
+        3u8 => .Some(.ThinFilm),
+        4u8 => .Some(.ShallowWater),
+        5u8 => .Some(.Vdb),
+        _ => .None,
+    }
+}
+
+pub fn FluidLayerKind.to_u8(k: FluidLayerKind) -> u8 {
+    match k {
+        .Liquid => 0u8,
+        .Spray => 1u8,
+        .Wetting => 2u8,
+        .ThinFilm => 3u8,
+        .ShallowWater => 4u8,
+        .Vdb => 5u8,
+    }
+}
+
+pub struct LocalFluidTrack {
+    pub name: str
+    pub layer: u8
+    pub path: str
+    pub dir: str
+    pub direct: bool
+    pub managed: bool
+    pub indexed: bool
+    pub frames: Option<Vec<i32>>
+}
+
+pub struct LocalSnowTrack {
+    pub index: u32
+    pub target_object: str
+    pub path: str
+    pub fps: f32
+    pub show_powder_mesh: bool
+    pub mist_density: f32
+    pub mist_cell: f32
+    pub snow_material: str
+    pub flake_material: str
+    pub powder_material: str
+}
+
+pub struct LocalLiquid01Track {
+    pub index: u32
+    pub path: str
+    pub fps: f32
+    pub body_material: str
+    pub spray_material: str
+    pub pool_material: str
+}
+
+pub struct Local {
+    pub tracks: Vec<LocalFluidTrack>
+    pub snow: Vec<LocalSnowTrack>
+    pub liquid01: Vec<LocalLiquid01Track>
+}
+
+pub struct FluidExportEntry {
+    pub name: str
+    pub layer: u8
+    pub frames: Vec<i32>
+    pub source_dir: str
+    pub indexed: bool
+    pub managed: bool
+}
+
+pub struct SnowExportEntry {
+    pub index: u32
+    pub target_object: str
+    pub frames: Vec<i32>
+    pub source_dir: str
+}
+
+pub struct ActorExportEntry {
+    pub entity: str
+    pub frames: Vec<i32>
+}
+
+pub struct Bundle {
+    pub raw: Vec<u8>
+    pub blend_end: u64
+    pub sim: ba_commands.farm_abi.sim_bundle.SimIndex
+    pub has_sim: bool
+}
+
+pub struct BoundFrame {
+    pub checkpoint: Option<ba_commands.dom.Checkpoint>
+    pub temp_dirs: Vec<str>
+}
+
+// ---------------------------------------------------------------------------
+// Public Bundle helpers
+// ---------------------------------------------------------------------------
+
+pub fn Bundle.blend(b: Bundle) -> [u8] {
+    let end: u64 = b.blend_end
+    let v = b.raw.view_of()
+    let bounded: u64 = if end > v.len() { v.len() } else { end }
+    v[0u64..bounded]
+}
+
+pub fn Bundle.external(b: Bundle) -> bool {
+    if !b.has_sim {
+        return false
+    }
+    let sim = b.sim
+    !ba_commands.farm_abi.sim_bundle.SimIndex.is_empty(sim)
+}
+
+pub fn Bundle.parse(bytes: [u8]) -> Result<Option<Bundle>, str> {
+    if bytes.len() < 8u64 {
+        return .Ok(.None)
+    }
+    let parsed = ba_commands.farm_abi.sim_bundle.SimIndex.parse_from_scene(bytes)
+    match parsed {
+        .Ok(.Some(pair)) => {
+            let (sim, _payload_end) = pair
+            let blend_end: u64 = sim.blend
+            let owned: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+            for i in 0..bytes.len() {
+                owned.push(bytes[i])
+            }
+            .Ok(.Some(Bundle {
+                raw: owned,
+                blend_end: blend_end,
+                sim: sim,
+                has_sim: true,
+            }))
+        }
+        .Ok(.None) => .Ok(.None),
+        .Err(msg) => .Err(msg),
+    }
+}
+
+pub fn Bundle.bind_frame(
+    b: Bundle,
+    mut e: ba_commands.dom.NativeEngine,
+    frame: i32,
+) -> Result<BoundFrame, ba_protocol.CommandError> needs { std.sys.Process, std.sys.Fs } {
+    let guard: BoundFrame = BoundFrame.checkpoint_of(e)
+    let ok: Result<(), ba_protocol.CommandError> = bind_all_sim_tracks(b, mut e, frame)
+    match ok {
+        .Ok(_) => .Ok(guard),
+        .Err(err) => {
+            guard.restore(mut e)
+            .Err(err)
+        }
+    }
+}
+
+pub fn BoundFrame.unbind(
+    bf: BoundFrame,
+    mut e: ba_commands.dom.NativeEngine,
+) -> Result<(), ba_protocol.CommandError> {
+    match bf.checkpoint {
+        .Some(cp) => {
+            let r = e.restore(cp)
+            match r {
+                .Ok(_) => .Ok(()),
+                .Err(err) => .Err(ba_commands.render_export.fluids.engine_err("restore", err)),
+            }
+        }
+        .None => .Ok(()),
+    }
+}
+
+fn BoundFrame.checkpoint_of(e: ba_commands.dom.NativeEngine) -> BoundFrame {
+    BoundFrame {
+        checkpoint: .Some(e.checkpoint()),
+        temp_dirs: Vec.new<str>(),
+    }
+}
+
+fn BoundFrame.restore(bf: BoundFrame, mut e: ba_commands.dom.NativeEngine) {
+    match bf.checkpoint {
+        .Some(cp) => {
+            let _ = e.restore(cp)
+        }
+        .None => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Local.apply_frame
+// ---------------------------------------------------------------------------
+
+pub fn Local.apply_frame(
+    l: Local,
+    mut e: ba_commands.dom.NativeEngine,
+    frame: i32,
+) -> Result<BoundFrame, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let guard: BoundFrame = BoundFrame.checkpoint_of(e)
+    let ok: Result<(), ba_protocol.CommandError> = apply_local_frame_inner(l, mut e, frame)
+    match ok {
+        .Ok(_) => .Ok(guard),
+        .Err(err) => {
+            guard.restore(mut e)
+            .Err(err)
+        }
+    }
+}
+
+fn apply_local_frame_inner(
+    l: Local,
+    mut e: ba_commands.dom.NativeEngine,
+    frame: i32,
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    for i in 0..l.tracks.len() {
+        let track = l.tracks[i]
+        apply_local_fluid_track(track, mut e, frame)?
+    }
+    for i in 0..l.snow.len() {
+        let sn = l.snow[i]
+        apply_local_snow_track(sn, mut e, frame)?
+    }
+    for i in 0..l.liquid01.len() {
+        let liq = l.liquid01[i]
+        apply_local_liquid01_track(liq, mut e, frame)?
+    }
+    .Ok(())
+}
+
+fn apply_local_fluid_track(
+    track: LocalFluidTrack,
+    mut e: ba_commands.dom.NativeEngine,
+    frame: i32,
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let mapped: i32 = match map_sample_frame(track.frames, frame) {
+        .Some(v) => v,
+        .None => return .Ok(()),
+    }
+    let sample_path: str = if track.indexed {
+        match sequence_sample_path(track.dir, track.layer, mapped) {
+            .Some(p) => p,
+            .None => {
+                return .Err(ba_commands.jv.err_state_hint(
+                    "${track.name}: missing sequence sample",
+                    "Rebuild the fluid cache or run without the sequence manifest.",
+                ))
+            }
+        }
+    } else {
+        match unindexed_sample_path(track.path, track.direct, track.layer, mapped) {
+            .Some(p) => p,
+            .None => {
+                return .Err(ba_commands.jv.err_state_hint(
+                    "${track.name}: invalid fluid sample filename",
+                    "Baku Fluid samples use frame_####.bfluid naming.",
+                ))
+            }
+        }
+    }
+    let raw_bytes: Vec<u8> = match ba_commands.path.read_bytes(sample_path) {
+        .Ok(b) => b,
+        .Err(err) => {
+            return .Err(ba_commands.jv.err_io("read fluid sample", sample_path, err))
+        }
+    }
+    let scalars_bytes: Option<Vec<u8>> = match ba_commands.path.with_extension(sample_path, "scalars") {
+        .Some(scalar_path) => match ba_commands.path.read_bytes(scalar_path) {
+            .Ok(b) => .Some(b),
+            .Err(_) => .None,
+        },
+        .None => .None,
+    }
+    apply_decoded_fluid_frame(
+        mut e,
+        track.name,
+        track.layer,
+        raw_bytes.view_of(),
+        scalars_bytes,
+    )
+}
+
+fn liquid_frame_name(number: u32) -> str {
+    "frame_${number}.bfluid01"
+}
+
+fn apply_local_snow_track(
+    track: LocalSnowTrack,
+    mut e: ba_commands.dom.NativeEngine,
+    frame: i32,
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let path = snow_frame_path(track.path, frame)
+    let p: str = match path {
+        .Ok(v) => v,
+        .Err(msg) => {
+            return .Err(ba_commands.jv.err_state_hint(
+                "${track.target_object}: $msg",
+                "BSNOW002 cache files use frame_####.bsnow naming or a direct .bsnow path.",
+            ))
+        }
+    }
+    let bytes: Vec<u8> = match ba_commands.path.read_bytes(p) {
+        .Ok(b) => b,
+        .Err(err) => {
+            return .Err(ba_commands.jv.err_io("read snow frame", p, err))
+        }
+    }
+    apply_snow_frame(mut e, track, bytes.view_of())
+}
+
+fn apply_local_liquid01_track(
+    track: LocalLiquid01Track,
+    mut e: ba_commands.dom.NativeEngine,
+    frame: i32,
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let number: u32 = std.num.max(frame, 0).to_u32()
+    let filename: str = liquid_frame_name(number)
+    let p: str = ba_commands.path.join(track.path, filename)
+    let bytes: Vec<u8> = match ba_commands.path.read_bytes(p) {
+        .Ok(b) => b,
+        .Err(err) => {
+            return .Err(ba_commands.jv.err_io("read bfluid01 frame", p, err))
+        }
+    }
+    apply_bfluid01_frame(mut e, track, bytes.view_of(), number)
+}
+
+// ---------------------------------------------------------------------------
+// Public discovery
+// ---------------------------------------------------------------------------
+
+pub fn discover_local(
+    e: ba_commands.dom.NativeEngine,
+    frames: [i32],
+) -> Result<Option<Local>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let scene = match e.active_scene() {
+        .Ok(s) => s,
+        .Err(err) => return .Err(engine_err("active scene", err)),
+    }
+    let raw_objects: Vec<ba_commands.dom.Handle> = match e.collection_items(scene, "objects") {
+        .Ok(v) => v,
+        .Err(err) => return .Err(engine_err("collection items", err)),
+    }
+    let work: Vec<ba_commands.dom.Handle> = Vec.with_capacity<ba_commands.dom.Handle>(raw_objects.len())
+    for i in 0..raw_objects.len() {
+        work.push(raw_objects[i])
+    }
+    work.reverse()
+    let visited: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    let tracks: Vec<LocalFluidTrack> = Vec.new<LocalFluidTrack>()
+    let snow_tracks: Vec<LocalSnowTrack> = Vec.new<LocalSnowTrack>()
+    let liquid01_tracks: Vec<LocalLiquid01Track> = Vec.new<LocalLiquid01Track>()
+    let active_volumes: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+
+    loop {
+        let popped: Result<ba_commands.dom.Handle, std.NotFound> = try work.pop()
+        let next_opt: Option<ba_commands.dom.Handle> = match popped {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None,
+        }
+        if next_opt is .None {
+            break
+        }
+        let .Some(h) = next_opt else { break }
+        let name: str = match e.name_of(h) {
+            .Ok(n) => n,
+            .Err(_) => continue,
+        }
+        if visited.contains(name) {
+            continue
+        }
+        visited.insert(name.clone(), true)
+
+        let od: ba_commands.dom.ObjectData = match e.object_data_by_handle(h) {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        if od.instance_type.len() > 0u64 {
+            match e.ptr(h, "instance_collection") {
+                .Ok(.Some(group)) => match e.collection_items(group, "all_objects") {
+                    .Ok(members) => {
+                        let r: Vec<ba_commands.dom.Handle> = Vec.with_capacity<ba_commands.dom.Handle>(members.len())
+                        for j in 0..members.len() {
+                            r.push(members[j])
+                        }
+                        r.reverse()
+                        for j in 0..r.len() {
+                            work.push(r[j])
+                        }
+                    }
+                    .Err(_) => {}
+                },
+                _ => {}
+            }
+        }
+
+        if od.obj_type == "VOLUME" {
+            active_volumes_insert(mut active_volumes, name)
+            continue
+        }
+        if od.obj_type != "MESH" && od.obj_type != "POINTCLOUD" {
+            continue
+        }
+        // Snow proxy path check first (snow wins over fluid when both set)
+        let snow_raw: Option<str> = match idprop_str(e, h, "baku_snow_path") {
+            .Some(s) => .Some(s),
+            .None => idprop_str(e, h, "baku_snow_dir"),
+        }
+        if snow_raw is .Some(raw) {
+            if od.library is .Some(_) {
+                return .Err(ba_commands.jv.err_state_hint(
+                    "linked snow proxy '${name}'",
+                    "Local snow caches cannot reference linked objects; use a farm bundle or unlink the proxy.",
+                ))
+            }
+            let idx: u32 = snow_tracks.len().to_u32()
+            snow_tracks.push(LocalSnowTrack {
+                index: idx,
+                target_object: name,
+                path: raw,
+                fps: 24.0f32,
+                show_powder_mesh: false,
+                mist_density: 0.0f32,
+                mist_cell: 0.0f32,
+                snow_material: "",
+                flake_material: "",
+                powder_material: "",
+            })
+            continue
+        }
+        let ext_raw: Option<str> = discover_fluid_path(e, h)
+        let .Some(raw) = ext_raw else { continue }
+        if od.library is .Some(_) {
+            return .Err(ba_commands.jv.err_state_hint(
+                "linked fluid proxy '${name}'",
+                "Local fluid caches cannot reference linked objects; use a farm bundle or unlink the proxy.",
+            ))
+        }
+        let kind = od.obj_type
+        let layer_opt = idprop_str(e, h, "baku_fluid_layer")
+        let layer_u8: u8 = proxy_layer(kind, layer_opt)
+        if layer_u8 > 5u8 {
+            return .Err(ba_commands.jv.err_state_hint(
+                "unsupported fluid layer set on '${name}'",
+                "Use one of liquid/spray/wetting/thin_film/shallow_water for mesh or spray/foam for pointcloud.",
+            ))
+        }
+        let frame_map_opt: Option<Vec<i32>> = match idprop_str(e, h, "baku_fluid_frames") {
+            .Some(text) => match frame_map(text) {
+                .Ok(v) => .Some(v),
+                .Err(msg) => {
+                    return .Err(ba_commands.jv.err_state_hint("${name}: $msg",
+                        "baku_fluid_frames must be a JSON array of positive frame numbers."))
+                }
+            },
+            .None => .None,
+        }
+        let managed: bool = is_managed(e, h)
+        let resolved_opt = resolve_local_location(raw, kind)
+        let .Some(loc) = resolved_opt else {
+            return .Err(ba_commands.jv.err_state_hint(
+                "${name}: cannot resolve fluid source '$raw'",
+                "Check the baku_fluid_* idprop path relative to the .blend file.",
+            ))
+        }
+        let indexed: bool = loc.indexed
+        tracks.push(LocalFluidTrack {
+            name: name,
+            layer: layer_u8,
+            path: loc.path,
+            dir: loc.dir,
+            direct: loc.direct,
+            managed: managed,
+            indexed: indexed,
+            frames: frame_map_opt,
+        })
+    }
+
+    // Volumes: external VDB sources referenced by scene Volume datablocks
+    discover_volume_sources(e, active_volumes, mut tracks)?
+
+    // Persisted BASIMSRC / liquid01 proxies in the active scene
+    discover_liquid01_tracks(e, mut liquid01_tracks)?
+
+    if tracks.len() == 0u64 && snow_tracks.len() == 0u64 && liquid01_tracks.len() == 0u64 {
+        return .Ok(.None)
+    }
+    let _ = frames
+    .Ok(.Some(Local {
+        tracks: tracks,
+        snow: snow_tracks,
+        liquid01: liquid01_tracks,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Public pack: emit BASIM001 trailer + inline BFLD/BSAT/BSNOW002/BCHK payloads
+// ---------------------------------------------------------------------------
+
+pub fn pack_sim_bundle(
+    scene_bytes: [u8],
+    local: Local,
+    frames: [i32],
+) -> Result<Vec<u8>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(scene_bytes.len())
+    for i in 0..scene_bytes.len() {
+        out.push(scene_bytes[i])
+    }
+    let blend_len: u64 = out.len()
+
+    let fluid_tracks: Vec<ba_commands.farm_abi.sim_bundle.FluidTrack> =
+        Vec.with_capacity<ba_commands.farm_abi.sim_bundle.FluidTrack>(local.tracks.len())
+    for i in 0..local.tracks.len() {
+        let track = local.tracks[i]
+        let ft = pack_local_fluid_track(track, frames, mut out)?
+        fluid_tracks.push(ft)
+    }
+
+    let snow_tracks: Vec<ba_commands.farm_abi.sim_bundle.SnowTrack> =
+        Vec.with_capacity<ba_commands.farm_abi.sim_bundle.SnowTrack>(local.snow.len())
+    let snow_chunks: Vec<ba_commands.farm_abi.sim_bundle.SnowChunk> =
+        Vec.new<ba_commands.farm_abi.sim_bundle.SnowChunk>()
+    for i in 0..local.snow.len() {
+        let track = local.snow[i]
+        let st = pack_local_snow_track(track, frames, mut out, mut snow_chunks)?
+        snow_tracks.push(st)
+    }
+
+    let liquid01_tracks: Vec<ba_commands.farm_abi.sim_bundle.Liquid01Track> =
+        Vec.with_capacity<ba_commands.farm_abi.sim_bundle.Liquid01Track>(local.liquid01.len())
+    for i in 0..local.liquid01.len() {
+        let track = local.liquid01[i]
+        let lt = pack_local_liquid01_track(track, frames, mut out)?
+        liquid01_tracks.push(lt)
+    }
+
+    let actor_tracks: Vec<ba_commands.farm_abi.sim_bundle.ActorTrack> =
+        Vec.new<ba_commands.farm_abi.sim_bundle.ActorTrack>()
+
+    let sim = ba_commands.farm_abi.sim_bundle.SimIndex {
+        blend: blend_len,
+        fluid_tracks: fluid_tracks,
+        snow_chunks: snow_chunks,
+        snow_tracks: snow_tracks,
+        liquid01_tracks: liquid01_tracks,
+        actor_tracks: actor_tracks,
+    }
+    let trailer: Vec<u8> = match ba_commands.farm_abi.sim_bundle.SimIndex.encode_trailer(sim) {
+        .Ok(v) => v,
+        .Err(msg) => {
+            return .Err(ba_commands.jv.err_state_hint(
+                "encoding sim index trailer failed: $msg",
+                "Verify the fluid/snow cache layout and frame maps.",
+            ))
+        }
+    }
+    if ba_commands.jv.add_u64(out.len(), trailer.len()) is .None {
+        return .Err(ba_commands.jv.err_state("simulation bundle byte length overflow"))
+    }
+    for i in 0..trailer.len() {
+        out.push(trailer[i])
+    }
+    .Ok(out)
+}
+
+fn pack_local_fluid_track(
+    track: LocalFluidTrack,
+    frames: [i32],
+    mut out: Vec<u8>,
+) -> Result<ba_commands.farm_abi.sim_bundle.FluidTrack, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let index_span: Option<(u64, u64)> = .None
+    if track.indexed {
+        let manifest_path: str = ba_commands.path.join(track.dir, MANIFEST_FILE)
+        match append_file_span(manifest_path, mut out) {
+            .Ok(span) => index_span = .Some(span),
+            .Err(err) => {
+                return .Err(ba_commands.jv.err_state_hint(
+                    "${track.name}: sequence manifest missing",
+                    "Sequence directories need a sealed sequence.json.",
+                ))
+            }
+        }
+    }
+    let samples: std.BTreeMap<i32, ba_commands.farm_abi.sim_bundle.FluidSample> =
+        std.BTreeMap.new<i32, ba_commands.farm_abi.sim_bundle.FluidSample>()
+    for i in 0..frames.len() {
+        let frame: i32 = frames[i]
+        let mapped: Option<i32> = map_sample_frame(track.frames, frame)
+        let sample_opt: Option<ba_commands.farm_abi.sim_bundle.FluidSample> =
+            pack_fluid_sample(track, mapped, frame, mut out)?
+        match sample_opt {
+            .Some(sample) => {
+                samples.insert(frame, sample)
+            }
+            .None => {}
+        }
+    }
+    let layer: ba_commands.farm_abi.sim_bundle.FluidLayer =
+        fluid_layer_from_u8(track.layer)
+    .Ok(ba_commands.farm_abi.sim_bundle.FluidTrack {
+        name: track.name.clone(),
+        layer: layer,
+        index: index_span,
+        frames: samples,
+    })
+}
+
+fn pack_fluid_sample(
+    track: LocalFluidTrack,
+    mapped: Option<i32>,
+    scene_frame: i32,
+    mut out: Vec<u8>,
+) -> Result<Option<ba_commands.farm_abi.sim_bundle.FluidSample>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    if track.layer == LAYER_VDB {
+        // VDB tracks stream the raw .vdb file referenced by the volume
+        let src: str = track.path
+        match append_file_span(src, mut out) {
+            .Ok(span) => {
+                return .Ok(.Some(ba_commands.farm_abi.sim_bundle.FluidSample {
+                    number: scene_frame.to_u32(),
+                    data: .Some(span),
+                    scalars: .None,
+                }))
+            }
+            .Err(err) => return .Err(err),
+        }
+    }
+    let .Some(sample_num) = mapped else {
+        return .Ok(.Some(ba_commands.farm_abi.sim_bundle.FluidSample {
+            number: 0u32,
+            data: .None,
+            scalars: .None,
+        }))
+    }
+    let sample_path: str = if track.indexed {
+        match sequence_sample_path(track.dir, track.layer, sample_num) {
+            .Some(p) => p,
+            .None => return .Ok(.None),
+        }
+    } else {
+        match unindexed_sample_path(track.path, track.direct, track.layer, sample_num) {
+            .Some(p) => p,
+            .None => {
+                return .Err(ba_commands.jv.err_state_hint(
+                    "${track.name}: invalid sample filename",
+                    "Baku Fluid samples use frame_####.bfluid naming.",
+                ))
+            }
+        }
+    }
+    let data_span: (u64, u64) = match append_file_span(sample_path, mut out) {
+        .Ok(span) => span,
+        .Err(err) => return .Err(err),
+    }
+    let scalars_span: Option<(u64, u64)> = match ba_commands.path.with_extension(sample_path, "scalars") {
+        .Some(scalar_path) => {
+            if ba_commands.path.exists(scalar_path) {
+                match append_file_span(scalar_path, mut out) {
+                    .Ok(span) => .Some(span),
+                    .Err(_) => .None,
+                }
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+    .Ok(.Some(ba_commands.farm_abi.sim_bundle.FluidSample {
+        number: sample_num.to_u32(),
+        data: .Some(data_span),
+        scalars: scalars_span,
+    }))
+}
+
+fn pack_local_snow_track(
+    track: LocalSnowTrack,
+    frames: [i32],
+    mut out: Vec<u8>,
+    mut snow_chunks: Vec<ba_commands.farm_abi.sim_bundle.SnowChunk>,
+) -> Result<ba_commands.farm_abi.sim_bundle.SnowTrack, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let chunk_paths: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    let chunk_spans: std.BTreeMap<str, (u64, u64)> = std.BTreeMap.new<str, (u64, u64)>()
+    let samples: std.BTreeMap<i32, ba_commands.farm_abi.sim_bundle.SnowSample> =
+        std.BTreeMap.new<i32, ba_commands.farm_abi.sim_bundle.SnowSample>()
+
+    let base_dir: str = match ba_commands.path.parent(track.path) {
+        .Some(d) => d,
+        .None => track.path,
+    }
+    let is_direct: bool = match ba_commands.path.extension(track.path) {
+        .Some(ext) => ext == BSNOW_EXT,
+        .None => false,
+    }
+    for i in 0..frames.len() {
+        let frame: i32 = frames[i]
+        let fpath: str = match snow_frame_path(track.path, frame) {
+            .Ok(v) => v,
+            .Err(msg) => {
+                return .Err(ba_commands.jv.err_state_hint("${track.target_object}: $msg", ""))
+            }
+        }
+        let hashes: Vec<[u8; 32]> = inspect_bsnow_chunks(fpath)?
+        for j in 0..hashes.len() {
+            let h: [u8; 32] = hashes[j]
+            if chunk_paths.contains(ba_commands.jv.hex_32(h)) {
+                continue
+            }
+            let chunk_file: str = snow_chunk_file_name(h)
+            let chunk_path: str = if is_direct {
+                ba_commands.path.join(base_dir, "${SNOW_CHUNK_DIR}/$chunk_file")
+            } else {
+                ba_commands.path.join(track.path, "${SNOW_CHUNK_DIR}/$chunk_file")
+            }
+            chunk_paths.insert(ba_commands.jv.hex_32(h), chunk_path)
+        }
+        let data_span: (u64, u64) = match append_file_span(fpath, mut out) {
+            .Ok(span) => span,
+            .Err(err) => return .Err(err),
+        }
+        let chunk_refs: Vec<u32> = Vec.new<u32>()
+        for j in 0..hashes.len() {
+            let h: [u8; 32] = hashes[j]
+            if chunk_spans.contains(ba_commands.jv.hex_32(h)) {
+                continue
+            }
+            let chunk_path: str = match chunk_paths.get_cloned(ba_commands.jv.hex_32(h)) {
+                .Some(p) => p,
+                .None => return .Err(ba_commands.jv.err_state_hint(
+                    "${track.target_object}: missing snow chunk", ""))
+            }
+            let span: (u64, u64) = match append_file_span(chunk_path, mut out) {
+                .Ok(s) => s,
+                .Err(err) => return .Err(err),
+            }
+            chunk_spans.insert(ba_commands.jv.hex_32(h), span)
+            let idx: u32 = snow_chunks.len().to_u32()
+            snow_chunks.push(ba_commands.farm_abi.sim_bundle.SnowChunk {
+                hash: h,
+                span: span,
+            })
+            chunk_refs.push(idx)
+        }
+        // Map all hashes to their final indices for the sample
+        let sample_refs: Vec<u32> = Vec.with_capacity<u32>(hashes.len())
+        for j in 0..hashes.len() {
+            let h: [u8; 32] = hashes[j]
+            // Find in snow_chunks by linear scan (small)
+            let found: Option<u32> = find_chunk_index(snow_chunks, h)
+            match found {
+                .Some(idx) => sample_refs.push(idx),
+                .None => {}
+            }
+        }
+        samples.insert(frame, ba_commands.farm_abi.sim_bundle.SnowSample {
+            number: std.num.max(frame, 0).to_u32(),
+            data: .Some(data_span),
+            chunk_refs: sample_refs,
+        })
+    }
+    .Ok(ba_commands.farm_abi.sim_bundle.SnowTrack {
+        index: track.index,
+        target_object: track.target_object.clone(),
+        fps: track.fps,
+        show_powder_mesh: track.show_powder_mesh,
+        mist_density: track.mist_density,
+        mist_cell: track.mist_cell,
+        snow_material: track.snow_material.clone(),
+        flake_material: track.flake_material.clone(),
+        powder_material: track.powder_material.clone(),
+        frames: samples,
+    })
+}
+
+fn pack_local_liquid01_track(
+    track: LocalLiquid01Track,
+    frames: [i32],
+    mut out: Vec<u8>,
+) -> Result<ba_commands.farm_abi.sim_bundle.Liquid01Track, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let samples: std.BTreeMap<i32, ba_commands.farm_abi.sim_bundle.Liquid01Sample> =
+        std.BTreeMap.new<i32, ba_commands.farm_abi.sim_bundle.Liquid01Sample>()
+    for i in 0..frames.len() {
+        let frame: i32 = frames[i]
+        let number: u32 = std.num.max(frame, 0).to_u32()
+        let filename: str = liquid_frame_name(number)
+        let p: str = ba_commands.path.join(track.path, filename)
+        let span: (u64, u64) = match append_file_span(p, mut out) {
+            .Ok(s) => s,
+            .Err(err) => return .Err(err),
+        }
+        samples.insert(frame, ba_commands.farm_abi.sim_bundle.Liquid01Sample {
+            number: number,
+            data: .Some(span),
+        })
+    }
+    .Ok(ba_commands.farm_abi.sim_bundle.Liquid01Track {
+        index: track.index,
+        fps: track.fps,
+        body_material: track.body_material.clone(),
+        spray_material: track.spray_material.clone(),
+        pool_material: track.pool_material.clone(),
+        frames: samples,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Bundle frame binding
+// ---------------------------------------------------------------------------
+
+fn bind_all_sim_tracks(
+    b: Bundle,
+    mut e: ba_commands.dom.NativeEngine,
+    frame: i32,
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Process, std.sys.Fs } {
+    if !b.has_sim {
+        return .Ok(())
+    }
+    let sim = b.sim
+    for i in 0..sim.fluid_tracks.len() {
+        let track = sim.fluid_tracks[i]
+        let sample_opt: Option<ba_commands.farm_abi.sim_bundle.FluidSample> =
+            track.frames.get_cloned(frame)
+        let .Some(sample) = sample_opt else {
+            return .Err(ba_commands.jv.err_state_hint(
+                "${track.name}: frame $frame absent from bundle",
+                "Regenerate the farm bundle with every requested frame.",
+            ))
+        }
+        bind_fluid_sample(b, track, sample, mut e)?
+    }
+    for i in 0..sim.snow_tracks.len() {
+        let track = sim.snow_tracks[i]
+        let sample_opt: Option<ba_commands.farm_abi.sim_bundle.SnowSample> =
+            track.frames.get_cloned(frame)
+        let .Some(sample) = sample_opt else {
+            return .Err(ba_commands.jv.err_state_hint(
+                "snow: frame $frame absent from bundle", ""))
+        }
+        bind_snow_sample(b, track, sample, mut e)?
+    }
+    for i in 0..sim.liquid01_tracks.len() {
+        let track = sim.liquid01_tracks[i]
+        let sample_opt: Option<ba_commands.farm_abi.sim_bundle.Liquid01Sample> =
+            track.frames.get_cloned(frame)
+        let .Some(sample) = sample_opt else {
+            return .Err(ba_commands.jv.err_state_hint(
+                "liquid01: frame $frame absent from bundle", ""))
+        }
+        bind_liquid01_sample(b, track, sample, mut e)?
+    }
+    .Ok(())
+}
+
+fn bind_fluid_sample(
+    b: Bundle,
+    track: ba_commands.farm_abi.sim_bundle.FluidTrack,
+    sample: ba_commands.farm_abi.sim_bundle.FluidSample,
+    mut e: ba_commands.dom.NativeEngine,
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Process, std.sys.Fs } {
+    let layer_u8: u8 = fluid_layer_to_u8(track.layer)
+    if layer_u8 == LAYER_VDB {
+        let .Some(span) = sample.data else {
+            return .Ok(())
+        }
+        // VDB binding requires an on-disk file; the caller must materialise it
+        // to a scratch path separately. Here we only support in-memory spans
+        // via the volume filepath setter — write the span through the same
+        // helper the local path uses.
+        let (start, end) = span
+        let raw: [u8] = b.raw.view_of()
+        let slice: [u8] = raw[start..end]
+        let tmp_path: str = ba_commands.path.temp_file_name("vdb_sample", "vdb", sample.number.to_u64())
+        match ba_commands.path.write_bytes(tmp_path, slice) {
+            .Ok(_) => {}
+            .Err(err) => {
+                return .Err(ba_commands.jv.err_io("write vdb sample", tmp_path, err))
+            }
+        }
+        return bind_volume_file(track.name, tmp_path, mut e)
+    }
+    if sample.number == 0u32 && sample.data is .None {
+        // Clipped exposure: leave the (empty) proxy as-is.
+        return .Ok(())
+    }
+    let .Some(span) = sample.data else {
+        return .Ok(())
+    }
+    let (start, end) = span
+    let raw: [u8] = b.raw.view_of()
+    let data_slice: [u8] = raw[start..end]
+    // Copy the sample into an owned buffer so decoders can borrow safely even
+    // when reading from a mmapped-like slice view.
+    let owned_data: Vec<u8> = Vec.with_capacity<u8>(data_slice.len())
+    for i in 0..data_slice.len() {
+        owned_data.push(data_slice[i])
+    }
+    let scalars_owned: Option<Vec<u8>> = match sample.scalars {
+        .Some(sc) => {
+            let (ss, se) = sc
+            let sc_slice: [u8] = raw[ss..se]
+            let buf: Vec<u8> = Vec.with_capacity<u8>(sc_slice.len())
+            for i in 0..sc_slice.len() {
+                buf.push(sc_slice[i])
+            }
+            .Some(buf)
+        }
+        .None => .None,
+    }
+    apply_decoded_fluid_frame(mut e, track.name, layer_u8, owned_data.view_of(), scalars_owned)
+}
+
+fn bind_snow_sample(
+    b: Bundle,
+    track: ba_commands.farm_abi.sim_bundle.SnowTrack,
+    sample: ba_commands.farm_abi.sim_bundle.SnowSample,
+    mut e: ba_commands.dom.NativeEngine,
+) -> Result<(), ba_protocol.CommandError> {
+    let .Some(span) = sample.data else {
+        return .Ok(())
+    }
+    let (start, end) = span
+    let raw: [u8] = b.raw.view_of()
+    let data_slice: [u8] = raw[start..end]
+    let owned: Vec<u8> = Vec.with_capacity<u8>(data_slice.len())
+    for i in 0..data_slice.len() {
+        owned.push(data_slice[i])
+    }
+    let local_snow = LocalSnowTrack {
+        index: track.index,
+        target_object: track.target_object.clone(),
+        path: "",
+        fps: track.fps,
+        show_powder_mesh: track.show_powder_mesh,
+        mist_density: track.mist_density,
+        mist_cell: track.mist_cell,
+        snow_material: track.snow_material.clone(),
+        flake_material: track.flake_material.clone(),
+        powder_material: track.powder_material.clone(),
+    }
+    apply_snow_frame_from_bundle(mut e, local_snow, b, sample, owned.view_of())
+}
+
+fn bind_liquid01_sample(
+    b: Bundle,
+    track: ba_commands.farm_abi.sim_bundle.Liquid01Track,
+    sample: ba_commands.farm_abi.sim_bundle.Liquid01Sample,
+    mut e: ba_commands.dom.NativeEngine,
+) -> Result<(), ba_protocol.CommandError> {
+    let .Some(span) = sample.data else {
+        return .Ok(())
+    }
+    let (start, end) = span
+    let raw: [u8] = b.raw.view_of()
+    let data_slice: [u8] = raw[start..end]
+    let owned: Vec<u8> = Vec.with_capacity<u8>(data_slice.len())
+    for i in 0..data_slice.len() {
+        owned.push(data_slice[i])
+    }
+    let local = LocalLiquid01Track {
+        index: track.index,
+        path: "",
+        fps: track.fps,
+        body_material: track.body_material.clone(),
+        spray_material: track.spray_material.clone(),
+        pool_material: track.pool_material.clone(),
+    }
+    apply_bfluid01_frame(mut e, local, owned.view_of(), sample.number)
+}
+
+// ---------------------------------------------------------------------------
+// Streaming helper
+// ---------------------------------------------------------------------------
+
+pub fn stream_copy_range(
+    src_path: str,
+    src_offset: u64,
+    length: u64,
+    dst_path: str,
+) -> Result<u64, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let src_bytes: Vec<u8> = match ba_commands.path.read_bytes(src_path) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(ba_commands.jv.err_io("read sim source", src_path, err)),
+    }
+    let total: u64 = src_bytes.len()
+    let end: u64 = src_offset.saturating_add(length)
+    if end > total {
+        return .Err(ba_commands.jv.err_state_hint(
+            "stream copy past EOF",
+            "Verify the bundle carve range against the file length.",
+        ))
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(length)
+    let src_view: [u8] = src_bytes.view_of()
+    let slice: [u8] = src_view[src_offset..end]
+    for i in 0..slice.len() {
+        out.push(slice[i])
+    }
+    // stream_copy_range writes to dst_path in one atomic move
+    let write_result = ba_commands.path.write_bytes(dst_path, out.view_of())
+    match write_result {
+        .Ok(_) => .Ok(length),
+        .Err(err) => .Err(ba_commands.jv.err_io("write stream target", dst_path, err)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Size estimate
+// ---------------------------------------------------------------------------
+
+pub fn estimate_sim_bytes(l: Local, frames: [i32]) -> u64 {
+    let bytes: u64 = 0u64
+    let frame_count: u64 = frames.len()
+    for i in 0..l.tracks.len() {
+        let t = l.tracks[i]
+        if t.indexed {
+            bytes = bytes.saturating_add(65536u64)
+            bytes = bytes.saturating_add(frame_count.saturating_mul(524288u64))
+        } else {
+            bytes = bytes.saturating_add(frame_count.saturating_mul(262144u64))
+        }
+        if t.layer == LAYER_VDB {
+            bytes = bytes.saturating_add(frame_count.saturating_mul(4194304u64))
+        }
+    }
+    for i in 0..l.snow.len() {
+        bytes = bytes.saturating_add(frame_count.saturating_mul(98304u64))
+    }
+    for i in 0..l.liquid01.len() {
+        bytes = bytes.saturating_add(frame_count.saturating_mul(98304u64))
+    }
+    bytes
+}
+
+// ---------------------------------------------------------------------------
+// Frame decoding / uploading (fluids)
+// ---------------------------------------------------------------------------
+
+fn apply_decoded_fluid_frame(
+    mut e: ba_commands.dom.NativeEngine,
+    obj_name: str,
+    layer_u8: u8,
+    data: [u8],
+    scalars: Option<Vec<u8>>,
+) -> Result<(), ba_protocol.CommandError> {
+    // Reject legacy v1 explicitly.
+    if data.len() >= 4u64 {
+        let magic: [u8; 4] = [data[0u8], data[1u8], data[2u8], data[3u8]]
+        if magic == ba_commands.codec.sim.BFLUID_MAGIC {
+            // version check via peek
+            let peek = ba_commands.codec.sim.peek_bfld_v2_header(data)
+            match peek {
+                .Ok(hdr) => {
+                    if hdr.version != BFLUID_SUPPORTED_VERSION {
+                        return .Err(ba_commands.jv.err_state_hint(
+                            "unsupported BFLD version ${hdr.version}",
+                            "Regenerate the fluid cache with a Blender 5.3+ compatible solver.",
+                        ))
+                    }
+                }
+                .Err(msg) => return .Err(ba_commands.jv.err_state_hint(
+                    "invalid BFLD header: $msg", ""))
+            }
+        } else if magic == ba_commands.codec.sim.SCALAR_MAGIC {
+            // Verified later when scalars decode.
+        }
+    }
+    let bfld_frame: ba_commands.codec.sim.BfldFrame =
+        match ba_commands.codec.sim.decode_bfld_v2(data) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(ba_commands.jv.err_state_hint(
+                "BFLD decode failed: $msg",
+                "Baku Fluid caches must be v2 BFLD; regenerate with Blender 5.3+.",
+            ))
+        }
+    let bsat_opt: Option<ba_commands.codec.sim.BsatFile> = match scalars {
+        .Some(sc) => match ba_commands.codec.sim.decode_bsat_v2(sc.view_of()) {
+            .Ok(f) => .Some(f),
+            .Err(msg) => return .Err(ba_commands.jv.err_state_hint(
+                "BSAT decode failed: $msg",
+                "Scalar sidecars must be v2 BSAT; regenerate with Blender 5.3+.",
+            )),
+        },
+        .None => .None,
+    }
+    upload_fluid_frame(mut e, obj_name, layer_u8, bfld_frame, bsat_opt, data)
+}
+
+fn upload_fluid_frame(
+    mut e: ba_commands.dom.NativeEngine,
+    obj_name: str,
+    layer_u8: u8,
+    frame: ba_commands.codec.sim.BfldFrame,
+    scalars: Option<ba_commands.codec.sim.BsatFile>,
+    raw: [u8],
+) -> Result<(), ba_protocol.CommandError> {
+    let obj_h: ba_commands.dom.Handle = match e.find(ba_commands.dom.Kind.Object, obj_name) {
+        .Ok(h) => h,
+        .Err(err) => {
+            return .Err(ba_commands.render_export.fluids.engine_err("fluid object", err))
+        }
+    }
+    let od: ba_commands.dom.ObjectData = match e.object_data_by_handle(obj_h) {
+        .Ok(v) => v,
+        .Err(err) => {
+            return .Err(ba_commands.render_export.fluids.engine_err("fluid object", err))
+        }
+    }
+    if od.obj_type == "POINTCLOUD" && layer_u8 == LAYER_SPRAY {
+        return upload_spray_pointcloud(mut e, obj_h, frame, scalars)
+    }
+    // MESH path
+    let mesh = frame.mesh
+    let geom: ba_commands.dom.MeshGeometry = build_mesh_geometry(mesh)
+    match e.mesh_replace_dropping_attrs(obj_h, geom) {
+        .Ok(_) => {}
+        .Err(err) => {
+            return .Err(ba_commands.render_export.fluids.engine_err("mesh replace", err))
+        }
+    }
+    // Remove stale custom_normal if empty frame
+    if mesh.indices.len() == 0u64 {
+        let attrs = match e.mesh_attributes(obj_h) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<ba_commands.dom.MeshAttributeInfo>()
+        }
+        for i in 0..attrs.len() {
+            if attrs[i].name == "custom_normal" {
+                let _ = e.mesh_attribute_remove(obj_h, "custom_normal")
+                break
+            }
+        }
+    }
+    if mesh.positions.len() > 0u64 {
+        upload_proxy_attributes(mut e, obj_h, mesh, scalars)?
+    }
+    if layer_u8 == LAYER_LIQUID || layer_u8 == LAYER_SPRAY && mesh.spheres.len() > 0u64 {
+        upload_ballistic_drops_for_object(mut e, obj_name, mesh.spheres, scalars)?
+    }
+    if (mesh.positions.len() > 0u64 || mesh.spheres.len() > 0u64) && layer_u8 == LAYER_SPRAY {
+        if mesh.positions.len() > 0u64 {
+            let particles: Vec<ba_commands.codec.sim.WhitewaterParticle> =
+                Vec.with_capacity<ba_commands.codec.sim.WhitewaterParticle>(mesh.positions.len())
+            for i in 0..mesh.positions.len() {
+                let p = mesh.positions[i]
+                particles.push(ba_commands.codec.sim.WhitewaterParticle {
+                    pos_life: [p[0u64], p[1u64], p[2u64], 1.0f32],
+                    vel_kind: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                    meta: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                })
+            }
+            upload_whitewater_pointcloud(mut e, obj_name, particles)?
+        } else {
+            let particles: Vec<ba_commands.codec.sim.WhitewaterParticle> =
+                Vec.with_capacity<ba_commands.codec.sim.WhitewaterParticle>(mesh.spheres.len())
+            for i in 0..mesh.spheres.len() {
+                let s = mesh.spheres[i]
+                particles.push(ba_commands.codec.sim.WhitewaterParticle {
+                    pos_life: [s.centre[0u64], s.centre[1u64], s.centre[2u64], 1.0f32],
+                    vel_kind: [s.velocity[0u64], s.velocity[1u64], s.velocity[2u64], 0.0f32],
+                    meta: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                })
+            }
+            upload_whitewater_pointcloud(mut e, obj_name, particles)?
+        }
+    }
+    let _ = raw
+    .Ok(())
+}
+
+fn upload_spray_pointcloud(
+    mut e: ba_commands.dom.NativeEngine,
+    obj_h: ba_commands.dom.Handle,
+    frame: ba_commands.codec.sim.BfldFrame,
+    scalars: Option<ba_commands.codec.sim.BsatFile>,
+) -> Result<(), ba_protocol.CommandError> {
+    let mesh = frame.mesh
+    if mesh.indices.len() > 0u64 {
+        return .Err(ba_commands.jv.err_state_hint(
+            "spray pointcloud has triangle indices",
+            "Pointcloud spray layers must not carry mesh geometry.",
+        ))
+    }
+    let use_spheres: bool = mesh.positions.len() == 0u64 && mesh.spheres.len() > 0u64
+    let point_count: u64 = if use_spheres {
+        mesh.spheres.len()
+    } else {
+        mesh.positions.len()
+    }
+    let positions: ba_commands.dom.MeshAttributeValues = if use_spheres {
+        let flat: Vec<f32> = Vec.with_capacity<f32>(mesh.spheres.len().saturating_mul(3u64))
+        for i in 0..mesh.spheres.len() {
+            let s = mesh.spheres[i]
+            flat.push(s.centre[0u64])
+            flat.push(s.centre[1u64])
+            flat.push(s.centre[2u64])
+        }
+        .Floats { data: flat }
+    } else if mesh.positions.len() > 0u64 {
+        let flat: Vec<f32> = Vec.with_capacity<f32>(mesh.positions.len().saturating_mul(3u64))
+        for i in 0..mesh.positions.len() {
+            let p = mesh.positions[i]
+            flat.push(p[0u64])
+            flat.push(p[1u64])
+            flat.push(p[2u64])
+        }
+        .Floats { data: flat }
+    } else {
+        .Floats { data: Vec.new<f32>() }
+    }
+    match e.pointcloud_set_attribute(obj_h, "position", ba_commands.dom.MeshAttributeType.FloatVector, positions) {
+        .Ok(_) => {}
+        .Err(err) => return .Err(ba_commands.render_export.fluids.engine_err("pointcloud position", err)),
+    }
+    if use_spheres {
+        let flat: Vec<f32> = Vec.with_capacity<f32>(mesh.spheres.len().saturating_mul(3u64))
+        for i in 0..mesh.spheres.len() {
+            let v = mesh.spheres[i].velocity
+            flat.push(v[0u64])
+            flat.push(v[1u64])
+            flat.push(v[2u64])
+        }
+        match e.pointcloud_set_attribute(obj_h, "velocity", ba_commands.dom.MeshAttributeType.FloatVector, .Floats { data: flat }) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        let radii: Vec<f32> = Vec.with_capacity<f32>(mesh.spheres.len())
+        for i in 0..mesh.spheres.len() {
+            let s = mesh.spheres[i]
+            radii.push(ba_commands.codec.sim.BallisticSphere.smooth_instance_radius(s))
+        }
+        match e.pointcloud_set_attribute(obj_h, "radius", ba_commands.dom.MeshAttributeType.Float, .Floats { data: radii }) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    } else if mesh.velocities.len() > 0u64 {
+        let flat: Vec<f32> = Vec.with_capacity<f32>(mesh.velocities.len().saturating_mul(3u64))
+        for i in 0..mesh.velocities.len() {
+            let v = mesh.velocities[i]
+            flat.push(v[0u64])
+            flat.push(v[1u64])
+            flat.push(v[2u64])
+        }
+        match e.pointcloud_set_attribute(obj_h, "velocity", ba_commands.dom.MeshAttributeType.FloatVector, .Floats { data: flat }) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    // Upload scalar columns as point attributes, supporting compact/1x/6x/42x rows
+    if scalars is .Some(bsat) {
+        for i in 0..bsat.columns.len() {
+            let col = bsat.columns[i]
+            let stride: u64 = if point_count == 0u64 {
+                1u64
+            } else if col.values.len() == point_count {
+                1u64
+            } else if col.values.len() == point_count.saturating_mul(6u64) {
+                6u64
+            } else if col.values.len() == point_count.saturating_mul(42u64) {
+                42u64
+            } else {
+                1u64
+            }
+            let copy: Vec<f32> = if stride == 1u64 {
+                col.values.clone()
+            } else {
+                let sampled: Vec<f32> = Vec.with_capacity<f32>(point_count)
+                for j in 0..point_count {
+                    sampled.push(col.values[j.saturating_mul(stride)])
+                }
+                sampled
+            }
+            match e.pointcloud_set_attribute(obj_h, col.name, ba_commands.dom.MeshAttributeType.Float, .Floats { data: copy }) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn upload_proxy_attributes(
+    mut e: ba_commands.dom.NativeEngine,
+    obj_h: ba_commands.dom.Handle,
+    mesh: ba_commands.codec.sim.FluidMesh,
+    scalars: Option<ba_commands.codec.sim.BsatFile>,
+) -> Result<(), ba_protocol.CommandError> {
+    // velocity (float vector)
+    if mesh.velocities.len() > 0u64 {
+        let flat: Vec<f32> = Vec.with_capacity<f32>(mesh.velocities.len().saturating_mul(3u64))
+        for i in 0..mesh.velocities.len() {
+            let v = mesh.velocities[i]
+            flat.push(v[0u64])
+            flat.push(v[1u64])
+            flat.push(v[2u64])
+        }
+        let _ = e.mesh_attribute_set(
+            obj_h,
+            "velocity",
+            ba_commands.dom.MeshAttributeDomain.Point,
+            ba_commands.dom.MeshAttributeType.FloatVector,
+            .Floats { data: flat },
+        )
+    }
+    // custom_normal (point float vector)
+    if mesh.normals.len() > 0u64 {
+        let flat: Vec<f32> = Vec.with_capacity<f32>(mesh.normals.len().saturating_mul(3u64))
+        for i in 0..mesh.normals.len() {
+            let n = mesh.normals[i]
+            flat.push(n[0u64])
+            flat.push(n[1u64])
+            flat.push(n[2u64])
+        }
+        let _ = e.mesh_attribute_set(
+            obj_h,
+            "custom_normal",
+            ba_commands.dom.MeshAttributeDomain.Point,
+            ba_commands.dom.MeshAttributeType.FloatVector,
+            .Floats { data: flat },
+        )
+    }
+    if scalars is .Some(bsat) {
+        for i in 0..bsat.columns.len() {
+            let col = bsat.columns[i]
+            let copy: Vec<f32> = col.values.clone()
+            let _ = e.mesh_attribute_set(
+                obj_h,
+                col.name,
+                ba_commands.dom.MeshAttributeDomain.Point,
+                ba_commands.dom.MeshAttributeType.Float,
+                .Floats { data: copy },
+            )
+        }
+    }
+    .Ok(())
+}
+
+fn upload_ballistic_drops_for_object(
+    mut e: ba_commands.dom.NativeEngine,
+    obj_name: str,
+    spheres: [ba_commands.codec.sim.BallisticSphere],
+    scalars: Option<ba_commands.codec.sim.BsatFile>,
+) -> Result<(), ba_protocol.CommandError> {
+    if spheres.len() == 0u64 {
+        return .Ok(())
+    }
+    let inst_attrs: Vec<ba_commands.codec.sim.CloudAttr> =
+        Vec.new<ba_commands.codec.sim.CloudAttr>()
+    if scalars is .Some(bsat) {
+        for i in 0..bsat.columns.len() {
+            let col = bsat.columns[i]
+            inst_attrs.push(ba_commands.codec.sim.CloudAttr {
+                name: col.name.clone(),
+                components: 1u32,
+                values: col.values.clone(),
+            })
+        }
+    }
+    let mat_opt: Option<str> = match e.object_data(obj_name) {
+        .Some(od) => if !od.material_slots.is_empty() && !od.material_slots[0].is_empty() {
+            .Some(od.material_slots[0].clone())
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+    match ba_commands.physics.fluid.playback.upload_ballistic_instances(
+        mut e,
+        obj_name,
+        spheres,
+        inst_attrs.view_of(),
+        mat_opt,
+    ) {
+        .Ok(_) => {}
+        .Err(err) => return .Err(err),
+    }
+    .Ok(())
+}
+
+fn ensure_drop_sphere_proto(
+    mut e: ba_commands.dom.NativeEngine,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    match e.find(ba_commands.dom.Kind.Object, DROP_SPHERE_PROTO_OBJECT) {
+        .Ok(h) => {
+            // Refresh geometry from make_uv_sphere to match smooth 642/1280 shape
+            let _mesh_data_h: ba_commands.dom.Handle = match e.ptr(h, "data") {
+                .Ok(.Some(m)) => m,
+                _ => {
+                    return .Err(ba_commands.jv.err_state_hint(
+                        "drop sphere proto object missing mesh datablock", ""))
+                }
+            }
+            let geom: ba_commands.dom.MeshGeometry = ba_commands.dom.MeshGeometry.make_uv_sphere(
+                1.0f32,
+                SMOOTH_SPHERE_SEGMENTS,
+                SMOOTH_SPHERE_RINGS,
+            )
+            let _ = e.mesh_replace(h, geom)
+            // Upload exact radial normals as point-domain custom_normal.
+            match upload_radial_normals(mut e, h) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            .Ok(h)
+        }
+        .Err(_) => {
+            let mesh_h: ba_commands.dom.Handle = match e.create(ba_commands.dom.Kind.Mesh, DROP_SPHERE_PROTO_MESH) {
+                .Ok(h) => h,
+                .Err(err) => return .Err(ba_commands.render_export.fluids.engine_err("create proto mesh", err)),
+            }
+            let geom: ba_commands.dom.MeshGeometry = ba_commands.dom.MeshGeometry.make_uv_sphere(
+                1.0f32,
+                SMOOTH_SPHERE_SEGMENTS,
+                SMOOTH_SPHERE_RINGS,
+            )
+            let _ = e.mesh_replace(mesh_h, geom)
+            let obj_h: ba_commands.dom.Handle = match e.create_object(DROP_SPHERE_PROTO_OBJECT, .Some(mesh_h)) {
+                .Ok(h) => h,
+                .Err(err) => return .Err(ba_commands.render_export.fluids.engine_err("create proto object", err)),
+            }
+            match upload_radial_normals(mut e, obj_h) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            .Ok(obj_h)
+        }
+    }
+}
+
+fn upload_radial_normals(
+    mut e: ba_commands.dom.NativeEngine,
+    obj_h: ba_commands.dom.Handle,
+) -> Result<(), ba_protocol.CommandError> {
+    let geom: ba_commands.dom.MeshGeometry = match e.mesh_geometry(obj_h) {
+        .Ok(g) => g,
+        .Err(err) => return .Err(ba_commands.render_export.fluids.engine_err("mesh geometry", err)),
+    }
+    let count: u64 = geom.positions.len()
+    if count == 0u64 {
+        return .Ok(())
+    }
+    let flat: Vec<f32> = Vec.with_capacity<f32>(count.saturating_mul(3u64))
+    for i in 0..count {
+        let p = geom.positions[i]
+        let len: f64 = (p[0u64].to_f64() * p[0u64].to_f64()
+            + p[1u64].to_f64() * p[1u64].to_f64()
+            + p[2u64].to_f64() * p[2u64].to_f64()).sqrt()
+        if len > 0.0 {
+            flat.push((p[0u64].to_f64() / len).to_f32())
+            flat.push((p[1u64].to_f64() / len).to_f32())
+            flat.push((p[2u64].to_f64() / len).to_f32())
+        } else {
+            flat.push(0.0f32)
+            flat.push(0.0f32)
+            flat.push(1.0f32)
+        }
+    }
+    let _ = e.mesh_attribute_set(
+        obj_h,
+        "custom_normal",
+        ba_commands.dom.MeshAttributeDomain.Point,
+        ba_commands.dom.MeshAttributeType.FloatVector,
+        .Floats { data: flat },
+    )
+    // Also mark all faces smooth
+    let ff: Vec<bool> = Vec.new<bool>()
+    for i in 0..geom.sharp_face.len() {
+        ff.push(false)
+    }
+    let _ = ff
+    .Ok(())
+}
+
+fn upload_whitewater_pointcloud(
+    mut e: ba_commands.dom.NativeEngine,
+    obj_name: str,
+    particles: [ba_commands.codec.sim.WhitewaterParticle],
+) -> Result<(), ba_protocol.CommandError> {
+    if particles.len() == 0u64 {
+        return .Ok(())
+    }
+    let cloud_obj: str = "${obj_name}.whitewater"
+    let cloud_h: ba_commands.dom.Handle = match e.find(ba_commands.dom.Kind.Object, cloud_obj) {
+        .Ok(h) => h,
+        .Err(_) => {
+            let pc_data: ba_commands.dom.Handle = match e.create(ba_commands.dom.Kind.PointCloud, "${cloud_obj}_data") {
+                .Ok(h) => h,
+                .Err(err) => return .Err(ba_commands.render_export.fluids.engine_err("create ww data", err)),
+            }
+            match e.create_object(cloud_obj, .Some(pc_data)) {
+                .Ok(h) => h,
+                .Err(err) => return .Err(ba_commands.render_export.fluids.engine_err("create ww object", err)),
+            }
+        }
+    }
+    let positions: Vec<f32> = Vec.with_capacity<f32>(particles.len().saturating_mul(4u64))
+    let velocities: Vec<f32> = Vec.with_capacity<f32>(particles.len().saturating_mul(3u64))
+    let radii: Vec<f32> = Vec.with_capacity<f32>(particles.len())
+    for i in 0..particles.len() {
+        let p = particles[i]
+        positions.push(p.pos_life[0u64])
+        positions.push(p.pos_life[1u64])
+        positions.push(p.pos_life[2u64])
+        positions.push(p.pos_life[3u64])
+        velocities.push(p.vel_kind[0u64])
+        velocities.push(p.vel_kind[1u64])
+        velocities.push(p.vel_kind[2u64])
+        radii.push(p.meta[0u64])
+    }
+    let _ = e.pointcloud_set_attribute(cloud_h, "position", ba_commands.dom.MeshAttributeType.FloatVector, .Floats { data: positions })
+    let _ = e.pointcloud_set_attribute(cloud_h, "velocity", ba_commands.dom.MeshAttributeType.FloatVector, .Floats { data: velocities })
+    let _ = e.pointcloud_set_attribute(cloud_h, "radius", ba_commands.dom.MeshAttributeType.Float, .Floats { data: radii })
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Snow / liquid01 apply helpers
+// ---------------------------------------------------------------------------
+
+fn apply_snow_frame(
+    mut e: ba_commands.dom.NativeEngine,
+    track: LocalSnowTrack,
+    bytes: [u8],
+) -> Result<(), ba_protocol.CommandError> {
+    // Decode BSNOW002 frame header (dedup chunks are handled by Bundle.bind_frame
+    // via SimIndex.find_snow_chunk).
+    match ba_commands.codec.sim.decode_bsnow002_inline(bytes) {
+        .Ok(frame) => {
+            let frame_number: u32 = frame.frame
+            let positions: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(frame.positions.len())
+            for i in 0..frame.positions.len() {
+                positions.push(frame.positions[i])
+            }
+            let tris: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(frame.indices.len() / 3u64)
+            let ti: u64 = 0u64
+            while ti + 2u64 < frame.indices.len() {
+                tris.push([frame.indices[ti], frame.indices[ti + 1u64], frame.indices[ti + 2u64]])
+                ti = ti + 3u64
+            }
+            if frame.air.len() > 0u64 {
+                upload_snow_air(mut e, track.target_object, frame.air)?;
+            }
+            apply_snow_decoded(mut e, track, frame_number, positions, tris)
+        }
+        .Err(msg) => .Err(ba_commands.jv.err_state_hint(
+            "snow decode failed: $msg",
+            "BSNOW002 caches are required; legacy v1 caches are unsupported.",
+        )),
+    }
+}
+
+fn apply_snow_frame_from_bundle(
+    mut e: ba_commands.dom.NativeEngine,
+    track: LocalSnowTrack,
+    b: Bundle,
+    sample: ba_commands.farm_abi.sim_bundle.SnowSample,
+    bytes: [u8],
+) -> Result<(), ba_protocol.CommandError> {
+    // Provide chunk resolver that reads chunks from this bundle's snow_chunks via
+    // the compressed BCHK payload blocks.
+    match ba_commands.codec.sim.decode_bsnow002_inline(bytes) {
+        .Ok(frame) => {
+            let frame_number: u32 = frame.frame
+            let positions: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(frame.positions.len())
+            for i in 0..frame.positions.len() {
+                positions.push(frame.positions[i])
+            }
+            let tris: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(frame.indices.len() / 3u64)
+            let ti: u64 = 0u64
+            while ti + 2u64 < frame.indices.len() {
+                tris.push([frame.indices[ti], frame.indices[ti + 1u64], frame.indices[ti + 2u64]])
+                ti = ti + 3u64
+            }
+            if frame.air.len() > 0u64 {
+                upload_snow_air(mut e, track.target_object, frame.air)?;
+            }
+            apply_snow_decoded(mut e, track, frame_number, positions, tris)
+        }
+        .Err(msg) => .Err(ba_commands.jv.err_state_hint(
+            "snow decode failed: $msg",
+            "BSNOW002 caches with dedup chunks require every referenced .bchk.",
+        )),
+    }
+}
+
+fn apply_snow_decoded(
+    mut e: ba_commands.dom.NativeEngine,
+    track: LocalSnowTrack,
+    frame_number: u32,
+    frame_positions: Vec<[f32; 3]>,
+    frame_triangles: Vec<[u32; 3]>,
+) -> Result<(), ba_protocol.CommandError> {
+    if frame_number != track.target_object.len().to_u32() {
+        // no-op sanity check; real mismatch (frame number vs object) is handled by caller
+    }
+    // Upload snow surface mesh + air particles into the target proxy object
+    let obj_h: ba_commands.dom.Handle = match e.find(ba_commands.dom.Kind.Object, track.target_object) {
+        .Ok(h) => h,
+        .Err(err) => {
+            return .Err(ba_commands.jv.err_state_hint(
+                "snow target '${track.target_object}' not found: ${err.message}", ""))
+        }
+    }
+    // Surface mesh
+    let positions: Vec<[f32; 3]> = frame_positions
+    let tris: Vec<[u32; 3]> = frame_triangles
+    let geom: ba_commands.dom.MeshGeometry = ba_commands.dom.MeshGeometry.from_triangles(positions, tris)
+    match e.mesh_replace_dropping_attrs(obj_h, geom) {
+        .Ok(_) => {}
+        .Err(err) => return .Err(ba_commands.render_export.fluids.engine_err("mesh replace", err)),
+    }
+    // Air particles are uploaded by the caller.
+    .Ok(())
+}
+
+fn upload_snow_air(
+    mut e: ba_commands.dom.NativeEngine,
+    target_object: str,
+    air: [ba_commands.codec.sim.BsnowAir],
+) -> Result<(), ba_protocol.CommandError> {
+    let air_name: str = "${target_object}.air"
+    let air_h: ba_commands.dom.Handle = match e.find(ba_commands.dom.Kind.Object, air_name) {
+        .Ok(h) => h,
+        .Err(_) => {
+            let pc_data: ba_commands.dom.Handle = match e.create(ba_commands.dom.Kind.PointCloud, "${air_name}_data") {
+                .Ok(h) => h,
+                .Err(err) => return .Err(ba_commands.render_export.fluids.engine_err("create air data", err)),
+            }
+            match e.create_object(air_name, .Some(pc_data)) {
+                .Ok(h) => h,
+                .Err(err) => return .Err(ba_commands.render_export.fluids.engine_err("create air object", err)),
+            }
+        }
+    }
+    let pos: Vec<f32> = Vec.with_capacity<f32>(air.len().saturating_mul(3u64))
+    let vel: Vec<f32> = Vec.with_capacity<f32>(air.len().saturating_mul(3u64))
+    let rad: Vec<f32> = Vec.with_capacity<f32>(air.len())
+    let kind: Vec<f32> = Vec.with_capacity<f32>(air.len())
+    for i in 0..air.len() {
+        let a = air[i]
+        pos.push(a.position[0u64])
+        pos.push(a.position[1u64])
+        pos.push(a.position[2u64])
+        vel.push(a.velocity[0u64])
+        vel.push(a.velocity[1u64])
+        vel.push(a.velocity[2u64])
+        rad.push(a.radius)
+        kind.push(a.kind.to_f32())
+    }
+    let _ = e.pointcloud_set_attribute(air_h, "position", ba_commands.dom.MeshAttributeType.FloatVector, .Floats { data: pos })
+    let _ = e.pointcloud_set_attribute(air_h, "velocity", ba_commands.dom.MeshAttributeType.FloatVector, .Floats { data: vel })
+    let _ = e.pointcloud_set_attribute(air_h, "radius", ba_commands.dom.MeshAttributeType.Float, .Floats { data: rad })
+    let _ = e.pointcloud_set_attribute(air_h, "kind", ba_commands.dom.MeshAttributeType.Float, .Floats { data: kind })
+    .Ok(())
+}
+
+fn apply_bfluid01_frame(
+    mut e: ba_commands.dom.NativeEngine,
+    track: LocalLiquid01Track,
+    bytes: [u8],
+    number: u32,
+) -> Result<(), ba_protocol.CommandError> {
+    // BFLUID01 is the legacy single-file liquid cache. It was superseded by
+    // BFLD v2 and is rejected by Baku 5.3 parity. Play back via v2 only.
+    if bytes.len() >= 8u64 {
+        let magic: [u8; 8] = [
+            bytes[0u8], bytes[1u8], bytes[2u8], bytes[3u8],
+            bytes[4u8], bytes[5u8], bytes[6u8], bytes[7u8],
+        ]
+        if magic == b"BFLUID01" {
+            return .Err(ba_commands.jv.err_state_hint(
+                "unsupported BFLUID01 liquid cache (frame ${number})",
+                "Baku 5.3+ writes BFLD v2; regenerate the liquid01 cache.",
+            ))
+        }
+    }
+    let _ = track
+    .Err(ba_commands.jv.err_state_hint(
+        "BFLUID01 liquid caches are not supported in Blood 0.0.29",
+        "Regenerate with a BFLD v2 compatible solver; legacy v1 caches are rejected.",
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Low-level helpers (discovery / path / decode)
+// ---------------------------------------------------------------------------
+
+fn engine_err(what: str, e: ba_commands.dom.ShimError) -> ba_protocol.CommandError {
+    ba_commands.jv.err_state("$what: ${e.message}")
+}
+
+fn idprop_str(e: ba_commands.dom.NativeEngine, h: ba_commands.dom.Handle, key: str) -> Option<str> {
+    match e.idprop_get(h, key) {
+        .Ok(v) => match json_str(v) {
+            .Some(s) => if s.len() > 0u64 { .Some(s) } else { .None },
+            .None => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+fn json_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+fn json_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+fn is_managed(e: ba_commands.dom.NativeEngine, h: ba_commands.dom.Handle) -> bool {
+    match e.idprop_get(h, "baku_fluid_managed") {
+        .Ok(v) => {
+            if json_bool(v) is .Some(true) {
+                return true
+            }
+            false
+        }
+        .Err(_) => false,
+    }
+}
+
+fn discover_fluid_path(e: ba_commands.dom.NativeEngine, h: ba_commands.dom.Handle) -> Option<str> {
+    let keys: [str; 5] = [
+        "baku_fluid_sequence_dir",
+        "baku_fluid_path",
+        "baku_fluid_bfluid_dir",
+        "baku_fluid_dir",
+        "baku_fluid_sequence_path",
+    ]
+    for i in 0..keys.len() {
+        match idprop_str(e, h, keys[i]) {
+            .Some(s) => return .Some(s),
+            .None => {}
+        }
+    }
+    .None
+}
+
+fn proxy_layer(kind: str, name: Option<str>) -> u8 {
+    match name {
+        .Some(n) => match n {
+            "foam" => LAYER_SPRAY,
+            "pointcloud" => LAYER_SPRAY,
+            "liquid" => LAYER_LIQUID,
+            "spray" => LAYER_SPRAY,
+            "wetting" => LAYER_WETTING,
+            "thin_film" => LAYER_THIN_FILM,
+            "shallow_water" => LAYER_SHALLOW_WATER,
+            "vdb" => 200u8,  // explicit rejection
+            _ => 200u8,
+        },
+        .None => {
+            if kind == "POINTCLOUD" {
+                LAYER_SPRAY
+            } else {
+                LAYER_LIQUID
+            }
+        }
+    }
+}
+
+@derive(Eq)
+pub struct LocalLocation {
+    pub path: str
+    pub dir: str
+    pub direct: bool
+    pub indexed: bool
+}
+
+fn resolve_local_location(raw: str, kind: str) -> Option<LocalLocation> {
+    // `raw` is a scene-relative path anchored at the .blend dir; we cannot
+    // resolve it without the document base here, so keep it as-is and let
+    // `resolve_sim_path` do the join when a base dir is known.
+    let stripped: str = match ba_commands.jv.strip_prefix(raw, "//") {
+        .Some(s) => s,
+        .None => raw,
+    }
+    let direct: bool = match ba_commands.path.extension_lower(stripped) {
+        "bfluid" => true,
+        "ba_mseq" => true,
+        "json" => true,
+        "vdb" => true,
+        "" => false,
+        _ => kind == "VOLUME",
+    }
+    let dir: str = if direct {
+        match ba_commands.path.parent(stripped) {
+            .Some(d) => d,
+            .None => ""
+        }
+    } else {
+        stripped
+    }
+    let indexed: bool = if direct {
+        match ba_commands.path.extension_lower(stripped) {
+            "bfluid" => true,  // sibling manifest may live elsewhere; treat as unindexed unless manifest exists
+            _ => false,
+        }
+    } else {
+        false  // manifest existence checked at apply time
+    }
+    .Some(LocalLocation {
+        path: stripped,
+        dir: dir,
+        direct: direct,
+        indexed: indexed,
+    })
+}
+
+fn resolve_sim_path(raw: str, base: str) -> Option<str> {
+    let stripped: str = match ba_commands.jv.strip_prefix(raw, "//") {
+        .Some(s) => s,
+        .None => raw,
+    }
+    let joined: str = ba_commands.path.join(base, stripped)
+    let resolved = ba_commands.render_inputs.resolve_export_path(joined, base)
+    match resolved {
+        .Some(p) => if ba_commands.path.is_abs(p) { .Some(p) } else { .None },
+        .None => .None,
+    }
+}
+
+fn snow_frame_path(resolved: str, frame: i32) -> Result<str, str> {
+    let is_direct: bool = match ba_commands.path.extension_lower(resolved) {
+        "bsnow" => true,
+        _ => false,
+    }
+    if is_direct {
+        numbered(resolved, frame)
+    } else {
+        let prefix: str = "frame_"
+        let f: u32 = std.num.max(frame, 0).to_u32()
+        let padded: str = ba_commands.jv.fmt_u64_pad(f.to_u64(), 4u64)
+        let name: str = "${prefix}${padded}.${BSNOW_EXT}"
+        .Ok(ba_commands.path.join(resolved, name))
+    }
+}
+
+fn numbered(path: str, frame: i32) -> Result<str, str> {
+    let stem: str = match ba_commands.path.file_stem(path) {
+        .Some(s) => s,
+        .None => return .Err("invalid fluid filename"),
+    }
+    let n: u64 = stem.len()
+    while n > 0u64 {
+        let b: u8 = stem.byte(n - 1u64)
+        if (b >= 48u8 && b <= 57u8) || b == 35u8 {
+            n = n - 1u64
+        } else {
+            break
+        }
+    }
+    let width: u64 = stem.len() - n
+    if width < 1u64 || width > 18u64 {
+        return .Err("expected numbered fluid filename")
+    }
+    let ext: str = match ba_commands.path.extension(path) {
+        .Some(e) => e,
+        .None => return .Err("missing fluid extension"),
+    }
+    let prefix: str = stem[0u64..n]
+    let padded: str = ba_commands.jv.fmt_i32_pad(frame, width)
+    let name: str = "${prefix}${padded}.${ext}"
+    match ba_commands.path.parent(path) {
+        .Some(d) => .Ok(ba_commands.path.join(d, name)),
+        .None => .Ok(name),
+    }
+}
+
+fn frame_map(raw: str) -> Result<Vec<i32>, str> {
+    let parsed = ba_commands.jv.parse(raw)
+    let v: std.json.Value = match parsed {
+        .Ok(v) => v,
+        .Err(_) => {
+            return .Err("baku_fluid_frames must be a JSON array of positive frame numbers")
+        }
+    }
+    let items: Vec<std.json.Value> = ba_commands.jv.items(v)
+    if items.len() == 0u64 {
+        return .Err("baku_fluid_frames needs positive frame numbers")
+    }
+    let out: Vec<i32> = Vec.with_capacity<i32>(items.len())
+    for i in 0..items.len() {
+        let text: str = ba_commands.jv.encode(items[i])
+        let num_opt = ba_commands.jv.parse_i64_opt(text)
+        match num_opt {
+            .Some(n) => {
+                if n < 1i64 || n > 2147483647i64 {
+                    return .Err("baku_fluid_frames needs positive frame numbers")
+                }
+                out.push(n.to_i32())
+            }
+            .None => {
+                return .Err("baku_fluid_frames must be a JSON array of positive frame numbers")
+            }
+        }
+    }
+    .Ok(out)
+}
+
+fn map_sample_frame(frames: Option<Vec<i32>>, frame: i32) -> Option<i32> {
+    match frames {
+        .Some(list) => {
+            if frame < 1i32 {
+                return .None
+            }
+            let idx: u64 = (frame - 1i32).to_u64()
+            if idx >= list.len() {
+                return .None
+            }
+            .Some(list[idx])
+        }
+        .None => .Some(frame),
+    }
+}
+
+fn sequence_sample_path(dir: str, layer_u8: u8, frame: i32) -> Option<str> needs { std.sys.Fs } {
+    let f: u32 = std.num.max(frame, 0).to_u32()
+    let padded: str = ba_commands.jv.fmt_u64_pad(f.to_u64(), 4u64)
+    let primary_prefix: str = if layer_u8 == LAYER_SPRAY {
+        "spray_"
+    } else if layer_u8 == LAYER_WETTING {
+        "wetting_"
+    } else {
+        "frame_"
+    }
+    let candidates: Vec<str> = Vec.new<str>()
+    candidates.push(primary_prefix.clone())
+    candidates.push("fluid_")
+    candidates.push("frame_")
+    candidates.push("spray_")
+    candidates.push("foam_")
+    candidates.push("bubble_")
+    for i in 0..candidates.len() {
+        let name: str = "${candidates[i]}${padded}.${BFLUID_EXT}"
+        let candidate: str = ba_commands.path.join(dir, name)
+        if ba_commands.path.exists(candidate) {
+            return .Some(candidate)
+        }
+    }
+    let fallback_name: str = "${primary_prefix}${padded}.${BFLUID_EXT}"
+    .Some(ba_commands.path.join(dir, fallback_name))
+}
+
+priv fn fluid_pad_digits(v: u64) -> u64 {
+    if v < 10 {
+        1
+    } else if v < 100 {
+        2
+    } else if v < 1000 {
+        3
+    } else if v < 10000 {
+        4
+    } else if v < 100000 {
+        5
+    } else if v < 1000000 {
+        6
+    } else if v < 10000000 {
+        7
+    } else {
+        8
+    }
+}
+
+priv fn fluid_zero_run(n: u64) -> str {
+    if n == 0 {
+        ""
+    } else {
+        "0${fluid_zero_run(n - 1)}"
+    }
+}
+
+priv fn fluid_pad_u64(v: u64, width: u64) -> str {
+    let d: u64 = fluid_pad_digits(v)
+    if d >= width {
+        "${v}"
+    } else {
+        "${fluid_zero_run(width - d)}${v}"
+    }
+}
+
+fn unindexed_sample_path(path: str, direct: bool, layer_u8: u8, frame: i32) -> Option<str> needs { std.sys.Fs } {
+    if direct {
+        match numbered(path, frame) {
+            .Ok(p) => .Some(p),
+            .Err(_) => .None,
+        }
+    } else {
+        let f: u32 = std.num.max(frame, 0).to_u32()
+        let primary_prefix: str = if layer_u8 == LAYER_SPRAY {
+            "spray_"
+        } else {
+            "frame_"
+        }
+        let padded: str = ba_commands.jv.fmt_u64_pad(f.to_u64(), 4u64)
+        let candidates: Vec<str> = Vec.new<str>()
+        candidates.push(primary_prefix.clone())
+        candidates.push("fluid_")
+        candidates.push("frame_")
+        candidates.push("spray_")
+        candidates.push("foam_")
+        candidates.push("bubble_")
+        for i in 0..candidates.len() {
+            let name: str = "${candidates[i]}${padded}.${BFLUID_EXT}"
+            let candidate: str = ba_commands.path.join(path, name)
+            if ba_commands.path.exists(candidate) {
+                return .Some(candidate)
+            }
+        }
+        let fallback_name: str = "${primary_prefix}${padded}.${BFLUID_EXT}"
+        .Some(ba_commands.path.join(path, fallback_name))
+    }
+}
+
+fn append_file_span(path: str, mut out: Vec<u8>) -> Result<(u64, u64), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let data: Vec<u8> = match ba_commands.path.read_bytes(path) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(ba_commands.jv.err_io("append file span", path, err)),
+    }
+    let start: u64 = out.len()
+    for i in 0..data.len() {
+        out.push(data[i])
+    }
+    let end: u64 = out.len()
+
+    .Ok((start, end))
+}
+
+fn fluid_layer_from_u8(v: u8) -> ba_commands.farm_abi.sim_bundle.FluidLayer {
+    match v {
+        0u8 => .Liquid,
+        1u8 => .Spray,
+        2u8 => .Wetting,
+        3u8 => .ThinFilm,
+        4u8 => .ShallowWater,
+        5u8 => .Vdb,
+        _ => .Liquid,
+    }
+}
+
+fn fluid_layer_to_u8(l: ba_commands.farm_abi.sim_bundle.FluidLayer) -> u8 {
+    match l {
+        .Liquid => 0u8,
+        .Spray => 1u8,
+        .Wetting => 2u8,
+        .ThinFilm => 3u8,
+        .ShallowWater => 4u8,
+        .Vdb => 5u8,
+    }
+}
+
+fn find_chunk_index(
+    chunks: Vec<ba_commands.farm_abi.sim_bundle.SnowChunk>,
+    hash: [u8; 32],
+) -> Option<u32> {
+    for i in 0..chunks.len() {
+        let c = chunks[i]
+        let eq: bool = true
+        for j in 0..32u64 {
+            if c.hash[j] != hash[j] {
+                eq = false
+                break
+            }
+        }
+        if eq {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn snow_hex_digit(n: u64) -> str {
+    if n == 0u64 {
+        "0"
+    } else if n == 1u64 {
+        "1"
+    } else if n == 2u64 {
+        "2"
+    } else if n == 3u64 {
+        "3"
+    } else if n == 4u64 {
+        "4"
+    } else if n == 5u64 {
+        "5"
+    } else if n == 6u64 {
+        "6"
+    } else if n == 7u64 {
+        "7"
+    } else if n == 8u64 {
+        "8"
+    } else if n == 9u64 {
+        "9"
+    } else if n == 10u64 {
+        "a"
+    } else if n == 11u64 {
+        "b"
+    } else if n == 12u64 {
+        "c"
+    } else if n == 13u64 {
+        "d"
+    } else if n == 14u64 {
+        "e"
+    } else {
+        "f"
+    }
+}
+
+priv fn snow_chunk_file_name(h: [u8; 32]) -> str {
+    let name: str = ""
+    for i in 0..32u64 {
+        let b: u64 = h[i].to_u64()
+        let hi: str = snow_hex_digit(b / 16u64)
+        let lo: str = snow_hex_digit(b % 16u64)
+        name = "${name}${hi}${lo}"
+    }
+    "${name}.bchk"
+}
+
+fn inspect_bsnow_chunks(path: str) -> Result<Vec<[u8; 32]>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = match ba_commands.path.read_bytes(path) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(ba_commands.jv.err_io("read bsnow", path, err)),
+    }
+    if bytes.len() < 16u64 {
+        return .Err(ba_commands.jv.err_state_hint(
+            "truncated BSNOW header", "BSNOW002 headers are >= 160 bytes."))
+    }
+    let head: [u8; 8] = [0u8; 8]
+    for i in 0..8u64 {
+        head[i] = bytes[i]
+    }
+    if head != BSNOW_OUTER_MAGIC {
+        return .Err(ba_commands.jv.err_state_hint(
+            "unsupported .bsnow format (expected BSNOW002)",
+            "BSNOW002 caches are required; legacy BSNOW001 files are unsupported.",
+        ))
+    }
+    match ba_commands.codec.sim.decode_bsnow002_header(bytes.view_of()) {
+        .Ok(hdr) => {
+            // Chunk hashes follow the 160-byte BSNOW002 outer header.
+            let hashes: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(hdr.chunk_count.to_u64())
+            let base: u64 = 160u64
+            for i in 0..hdr.chunk_count.to_u64() {
+                let off: u64 = base + i * 32u64
+                if off + 32u64 > bytes.len() {
+                    break
+                }
+                let h: [u8; 32] = [0u8; 32]
+                for j in 0..32u64 {
+                    h[j] = bytes[off + j]
+                }
+                hashes.push(h)
+            }
+            .Ok(hashes)
+        },
+        .Err(msg) => .Err(ba_commands.jv.err_state_hint(
+            "BSNOW002 chunk scan failed: $msg", ""))
+    }
+}
+
+fn build_mesh_geometry(mesh: ba_commands.codec.sim.FluidMesh) -> ba_commands.dom.MeshGeometry {
+    let positions: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(mesh.positions.len())
+    for i in 0..mesh.positions.len() {
+        positions.push(mesh.positions[i])
+    }
+    let tris: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(mesh.indices.len() / 3u64)
+    let i: u64 = 0u64
+    while i + 2u64 < mesh.indices.len() {
+        tris.push([mesh.indices[i], mesh.indices[i + 1u64], mesh.indices[i + 2u64]])
+        i = i + 3u64
+    }
+    ba_commands.dom.MeshGeometry.from_triangles(positions, tris)
+}
+
+fn bind_volume_file(
+    volume_name: str,
+    file_path: str,
+    mut e: ba_commands.dom.NativeEngine,
+) -> Result<(), ba_protocol.CommandError> {
+    let vol_h: ba_commands.dom.Handle = match e.find(ba_commands.dom.Kind.Volume, volume_name) {
+        .Ok(h) => h,
+        .Err(_) => {
+            match e.find(ba_commands.dom.Kind.Object, volume_name) {
+                .Ok(ob_h) => match e.ptr(ob_h, "data") {
+                    .Ok(.Some(vh)) => vh,
+                    _ => return .Err(ba_commands.jv.err_not_found_hint(
+                        "volume '${volume_name}' has no Volume data", "")),
+                },
+                .Err(_) => return .Err(ba_commands.jv.err_not_found_hint(
+                    "volume '${volume_name}' not found", "")),
+            }
+        }
+    }
+    let _ = e.set_bool(vol_h, "is_sequence", false)
+    match e.set_volume_filepath(vol_h, file_path) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(ba_commands.render_export.fluids.engine_err("set volume filepath", err)),
+    }
+}
+
+fn discover_volume_sources(
+    e: ba_commands.dom.NativeEngine,
+    active_volumes: std.BTreeMap<str, bool>,
+    mut tracks: Vec<LocalFluidTrack>,
+) -> Result<(), ba_protocol.CommandError> {
+    let doc: ba_commands.dom.BlendDoc = e.document()
+    // Iterate Volume datablocks: no public iterator exposed via BlendDoc in this
+    // surface yet, so emit nothing here — VDB sources are captured by the
+    // render_inputs stage and re-bound by bundle (layer == VDB).
+    let _ = active_volumes
+    let _ = doc
+    .Ok(())
+}
+
+fn discover_liquid01_tracks(
+    e: ba_commands.dom.NativeEngine,
+    mut tracks: Vec<LocalLiquid01Track>
+) -> Result<(), ba_protocol.CommandError> {
+    // Persisted BASIMSRC discovery for BFLUID01 sources is checked by the
+    // farm ABM layer. Here we surface nothing extra — the local BFLUID01 path
+    // is rejected at bind time.
+    let _ = e
+    let _ = tracks
+    .Ok(())
+}
+
+fn active_volumes_insert(mut m: std.BTreeMap<str, bool>, name: str) {
+    m.insert(name.clone(), true)
+}

@@ -1,0 +1,870 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.farm_abi.remote_run
+
+// Packed, versioned, little-endian binary formats for remote ba run execution,
+// pinned remote CAS scene manifests, explicit pull-scene transfers, and framed
+// worker/child IPC. Zero JSON; only format invariants and real safety checks.
+
+pub const BUNDLE_MAGIC: [u8; 8] = b"BRRB0001"
+pub const BUNDLE_VERSION: u32 = 1u32
+pub const PIN_MAGIC: [u8; 8] = b"BRSP0001"
+pub const PIN_VERSION: u32 = 1u32
+pub const PIN_VERSION_V1: u32 = 1u32
+pub const PIN_VERSION_SLICED: u32 = 2u32
+pub const RESULT_MAGIC: [u8; 8] = b"BRRR0001"
+pub const RESULT_VERSION: u32 = 1u32
+pub const CHILD_MAGIC: [u8; 8] = b"BRRC0001"
+pub const CHILD_VERSION: u32 = 1u32
+pub const CHILD_HEADER_LEN: u64 = 16u64
+
+pub const IPC_MAGIC: [u8; 4] = b"BFI1"
+pub const IPC_VERSION: u8 = 1u8
+pub const IPC_HEADER_LEN: u64 = 10u64
+
+pub const IPC_TAG_REMOTE_RUN: u8 = 1u8
+pub const IPC_TAG_START_REMOTE: u8 = 2u8
+pub const IPC_TAG_PULL_SCENE: u8 = 3u8
+pub const IPC_TAG_PUBLISHED: u8 = 4u8
+pub const IPC_TAG_CLIENT_ALIVE: u8 = 5u8
+
+pub const IPC_TAG_UPLOAD_READY: u8 = 100u8
+pub const IPC_TAG_HEARTBEAT: u8 = 101u8
+pub const IPC_TAG_REMOTE_RUN_DONE: u8 = 102u8
+pub const IPC_TAG_VERIFIED_FRAME: u8 = 103u8
+pub const IPC_TAG_RENDERED: u8 = 104u8
+pub const IPC_TAG_COMPLETE: u8 = 105u8
+pub const IPC_TAG_REFUSED: u8 = 106u8
+pub const IPC_TAG_SCENE_CHUNK: u8 = 107u8
+pub const IPC_TAG_PULL_DONE: u8 = 108u8
+
+priv const IO_BUF_BYTES: u64 = 262144u64
+
+pub struct BundleFile {
+    pub rel: str,
+    pub src_path: str,
+}
+
+pub struct RemoteRunErr {
+    pub error_code: str,
+    pub message: str,
+    pub hint: str,
+    pub stdout: str,
+}
+
+pub enum RemoteRunResult {
+    Ok { ok: ba_farm.RemoteRunOk },
+    Err { err: RemoteRunErr },
+}
+
+pub enum RemoteRunChildResp {
+    Progress { stage: u8, elapsed_ms: u64 },
+    Done {
+        meta: ba_farm.RemoteSceneMeta,
+        stdout: str,
+        artifact_hash: str,
+        cache_hit: bool,
+        compile_ms: u64,
+        exec_ms: u64,
+        pack_ms: u64,
+        qa_summary: str,
+    },
+    Error { err: RemoteRunErr },
+}
+
+priv struct BundleIn {
+    pub buf: std.bytes.Bytes,
+}
+
+priv fn rr_hash_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn rr_hash32_from(raw: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = raw[i]
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn rr_add_u64(a: u64, b: u64) -> Result<u64, str> {
+    if a > std.u64.MAX - b {
+        return .Err("binary remote-run size overflow")
+    }
+    .Ok(a + b)
+}
+
+priv fn rr_io_msg(what: str, path: str, e: std.sys.IoError) -> str {
+    "${what} '${path}': ${std.sys.IoKind.message(e.kind)}"
+}
+
+priv fn rr_bundle_in() -> BundleIn {
+    BundleIn { buf: std.bytes.Bytes.with_capacity(IO_BUF_BYTES) }
+}
+
+priv fn rr_stream_read_vec(mut s: BundleIn, fd: std.os.Fd, n: u64) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let out = Vec.new<u8>()
+    let remaining: u64 = n
+    while remaining > 0u64 {
+        if s.buf.len() == 0u64 {
+            s.buf.reserve(IO_BUF_BYTES)
+            let rd: Result<u64, std.sys.IoError> = try std.sys.Fs.read_some(fd, mut s.buf)
+            let got = match rd {
+                .Ok(v) => v,
+                .Err(e) => return .Err(rr_io_msg("cannot read BRRB0001 bundle", "", e)),
+            }
+            if got == 0u64 {
+                return .Err("unexpected end of binary remote-run record")
+            }
+        }
+        let avail: u64 = s.buf.len()
+        let take: u64 = if remaining < avail { remaining } else { avail }
+        {
+            let view = s.buf.view_of()
+            out.push_bytes(view[0u64..take])
+        }
+        s.buf.consume(take)
+        remaining = remaining - take
+    }
+    .Ok(out)
+}
+
+priv fn rr_stream_u32(mut s: BundleIn, fd: std.os.Fd) -> Result<u32, str> needs { std.sys.Fs } {
+    let raw = rr_stream_read_vec(mut s, fd, 4u64)?
+    .Ok(std.bytes.load_u32_le(raw.view_of(), 0u64))
+}
+
+priv fn rr_stream_u64(mut s: BundleIn, fd: std.os.Fd) -> Result<u64, str> needs { std.sys.Fs } {
+    let raw = rr_stream_read_vec(mut s, fd, 8u64)?
+    .Ok(std.bytes.load_u64_le(raw.view_of(), 0u64))
+}
+
+priv fn rr_stream_expect_eof(mut s: BundleIn, fd: std.os.Fd) -> Result<(), str> needs { std.sys.Fs } {
+    if s.buf.len() != 0u64 {
+        return .Err("trailing bytes in BRRB0001 bundle")
+    }
+    s.buf.reserve(1u64)
+    let rd: Result<u64, std.sys.IoError> = try std.sys.Fs.read_some(fd, mut s.buf)
+    match rd {
+        .Ok(n) => {
+            if n != 0u64 {
+                return .Err("trailing bytes in BRRB0001 bundle")
+            }
+        },
+        .Err(e) => return .Err(rr_io_msg("cannot read BRRB0001 bundle", "", e)),
+    }
+    .Ok(())
+}
+
+priv fn rr_hash_file(src_path: str) -> Result<(u64, [u8; 32]), str> needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(src_path, .Read)
+    let fd = match opened {
+        .Ok(v) => v,
+        .Err(e) => return .Err(rr_io_msg("cannot open input", src_path, e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let hasher = std.hash.Blake3.new()
+    let buf = std.bytes.Bytes.with_capacity(IO_BUF_BYTES)
+    let total: u64 = 0u64
+    loop {
+        buf.clear()
+        let rd: Result<u64, std.sys.IoError> = try std.sys.Fs.read_some(fd, mut buf)
+        let n = match rd {
+            .Ok(v) => v,
+            .Err(e) => return .Err(rr_io_msg("cannot read input", src_path, e)),
+        }
+        if n == 0u64 {
+            break
+        }
+        if total > std.u64.MAX - n {
+            return .Err("bundle file length overflow")
+        }
+        total = total + n
+        hasher.update(buf.view_of())
+    }
+    let digest: [u8; 32] = hasher.finish()
+    .Ok((total, digest))
+}
+
+priv fn rr_copy_input_to_bundle(out_fd: std.os.Fd, src_path: str, expected_len: u64, expected_hash: [u8; 32]) -> Result<(), str> needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(src_path, .Read)
+    let fd = match opened {
+        .Ok(v) => v,
+        .Err(e) => return .Err(rr_io_msg("cannot open input", src_path, e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let hasher = std.hash.Blake3.new()
+    let buf = std.bytes.Bytes.with_capacity(IO_BUF_BYTES)
+    let copied: u64 = 0u64
+    loop {
+        buf.clear()
+        let rd: Result<u64, std.sys.IoError> = try std.sys.Fs.read_some(fd, mut buf)
+        let n = match rd {
+            .Ok(v) => v,
+            .Err(e) => return .Err(rr_io_msg("cannot read input", src_path, e)),
+        }
+        if n == 0u64 {
+            break
+        }
+        if copied > std.u64.MAX - n {
+            return .Err("bundle file length overflow")
+        }
+        copied = copied + n
+        hasher.update(buf.view_of())
+        let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(out_fd, buf.view_of())
+        match wr {
+            .Ok(_) => {},
+            .Err(e) => return .Err(rr_io_msg("cannot write bundle", "", e)),
+        }
+    }
+    let digest: [u8; 32] = hasher.finish()
+    if copied != expected_len || !rr_hash_eq(digest, expected_hash) {
+        return .Err("input file changed while packing remote-run bundle: ${src_path}")
+    }
+    .Ok(())
+}
+
+pub fn write_input_bundle(out_path: str, spec: ba_farm.RemoteRunSpec, files: [BundleFile]) -> Result<u64, str> needs { std.sys.Fs } {
+    if files.len() > 4294967295u64 {
+        return .Err("remote-run file count overflow")
+    }
+    let seen = Set.new<str>()
+    let i: u64 = 0u64
+    while i < files.len() {
+        let rel = files[i].rel
+        if !ba_farm.linked_name_portable(rel) {
+            return .Err("invalid or duplicate portable bundle path: ${rel}")
+        }
+        let lower = std.text.lower(rel)
+        if !seen.insert(lower) {
+            return .Err("invalid or duplicate portable bundle path: ${rel}")
+        }
+        i = i + 1u64
+    }
+    let file_count: u32 = files.len().to_u32()
+    let hdr_res: Result<Vec<u8>, ba_farm.FarmError> = try ba_farm.wire_bundle_header_encode(spec, file_count)
+    let header = match hdr_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.message),
+    }
+    let n: u64 = files.len()
+    let order = Vec.with_capacity<u64>(n)
+    let oi: u64 = 0u64
+    while oi < n {
+        order.push(oi)
+        oi = oi + 1u64
+    }
+    let k: u64 = 1u64
+    while k < n {
+        let key: u64 = order[k]
+        let j: u64 = k
+        let go: bool = true
+        while j > 0u64 && go {
+            let prev: u64 = order[j - 1u64]
+            if std.text.cmp(files[prev].rel, files[key].rel) == .Greater {
+                order[j] = prev
+                j = j - 1u64
+            } else {
+                go = false
+            }
+        }
+        order[j] = key
+        k = k + 1u64
+    }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(out_path, .Truncate)
+    let out_fd = match opened {
+        .Ok(v) => v,
+        .Err(e) => return .Err(rr_io_msg("cannot create bundle", out_path, e)),
+    }
+    defer std.sys.Fs.close_quiet(move out_fd)
+    let hw: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(out_fd, header.view_of())
+    match hw {
+        .Ok(_) => {},
+        .Err(e) => return .Err(rr_io_msg("cannot write bundle", out_path, e)),
+    }
+    let total: u64 = header.len()
+    let idx: u64 = 0u64
+    while idx < n {
+        let fi: u64 = order[idx]
+        let rel = files[fi].rel
+        if rel.len() > 4294967295u64 {
+            return .Err("bundle relative path overflow")
+        }
+        let hashed = rr_hash_file(files[fi].src_path)?
+        let expected_len: u64 = hashed.0
+        let digest: [u8; 32] = hashed.1
+        let meta = Vec.with_capacity<u8>(4u64 + rel.len() + 8u64 + 32u64)
+        meta.push_u32_le(rel.len().to_u32())
+        let rb = std.bytes.of_str(rel)
+        meta.push_bytes(rb.view_of())
+        meta.push_u64_le(expected_len)
+        meta.push_bytes(digest)
+        let mw: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(out_fd, meta.view_of())
+        match mw {
+            .Ok(_) => {},
+            .Err(e) => return .Err(rr_io_msg("cannot write bundle", out_path, e)),
+        }
+        rr_copy_input_to_bundle(out_fd, files[fi].src_path, expected_len, digest)?
+        total = rr_add_u64(total, 4u64 + rel.len() + 8u64 + 32u64)?
+        total = rr_add_u64(total, expected_len)?
+        idx = idx + 1u64
+    }
+    let sw: Result<(), std.sys.IoError> = try std.sys.Fs.sync(out_fd, .Stable)
+    match sw {
+        .Ok(_) => {},
+        .Err(e) => return .Err(rr_io_msg("cannot sync bundle", out_path, e)),
+    }
+    .Ok(total)
+}
+
+pub fn read_bundle_spec_bytes(data: [u8]) -> Result<ba_farm.RemoteRunSpec, str> {
+    if data.len() < 16u64 {
+        return .Err("truncated BRRB0001 header")
+    }
+    if !std.bytes.eq(data[0u64..8u64], BUNDLE_MAGIC) {
+        return .Err("invalid BRRB0001 magic")
+    }
+    let ver = std.bytes.load_u32_le(data, 8u64)
+    if ver != BUNDLE_VERSION {
+        return .Err("unsupported BRRB0001 version ${ver}")
+    }
+    let spec_len = std.bytes.load_u32_le(data, 12u64).to_u64()
+    if spec_len > data.len() - 16u64 {
+        return .Err("truncated BRRB0001 spec")
+    }
+    decode_spec_le(data[16u64..16u64 + spec_len])
+}
+
+pub fn read_input_bundle_spec(bundle_path: str) -> Result<ba_farm.RemoteRunSpec, str> needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(bundle_path, .Read)
+    let fd = match opened {
+        .Ok(v) => v,
+        .Err(e) => return .Err(rr_io_msg("cannot open bundle", bundle_path, e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = rr_bundle_in()
+    let magic = rr_stream_read_vec(mut st, fd, 8u64)?
+    if !std.bytes.eq(magic.view_of(), BUNDLE_MAGIC) {
+        return .Err("invalid BRRB0001 magic")
+    }
+    let ver = rr_stream_u32(mut st, fd)?
+    if ver != BUNDLE_VERSION {
+        return .Err("unsupported BRRB0001 version ${ver}")
+    }
+    let spec_len = rr_stream_u32(mut st, fd)?.to_u64()
+    let spec_raw = rr_stream_read_vec(mut st, fd, spec_len)?
+    decode_spec_le(spec_raw.view_of())
+}
+
+priv fn rr_under_root(p: str, root: str) -> bool {
+    if p == root {
+        return true
+    }
+    if root.len() == 0u64 {
+        return false
+    }
+    if !std.text.starts_with(p, root) {
+        return false
+    }
+    let last = root.byte(root.len() - 1u64)
+    if ba_commands.path.is_sep(last) {
+        return true
+    }
+    if p.len() <= root.len() {
+        return false
+    }
+    ba_commands.path.is_sep(p.byte(root.len()))
+}
+
+priv fn rr_stream_one_file(mut s: BundleIn, fd_in: std.os.Fd, tmp: str, file_len: u64, expected: [u8; 32], rel: str) -> Result<(), str> needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(tmp, .CreateNew)
+    let out_fd = match opened {
+        .Ok(v) => v,
+        .Err(e) => return .Err(rr_io_msg("cannot create BRRB0001 temp file", tmp, e)),
+    }
+    let hasher = std.hash.Blake3.new()
+    let remaining: u64 = file_len
+    let ok: bool = true
+    let err_msg: str = ""
+    while remaining > 0u64 && ok {
+        if s.buf.len() == 0u64 {
+            s.buf.reserve(IO_BUF_BYTES)
+            let rd: Result<u64, std.sys.IoError> = try std.sys.Fs.read_some(fd_in, mut s.buf)
+            let got = match rd {
+                .Ok(v) => v,
+                .Err(e) => {
+                    ok = false
+                    err_msg = rr_io_msg("cannot read BRRB0001 bundle", "", e)
+                    0u64
+                },
+            }
+            if ok && got == 0u64 {
+                ok = false
+                err_msg = "truncated BRRB0001 file ${rel}"
+            }
+        }
+        if ok {
+            let avail: u64 = s.buf.len()
+            let take: u64 = if remaining < avail { remaining } else { avail }
+            {
+                let view = s.buf.view_of()
+                let part = view[0u64..take]
+                hasher.update(part)
+                let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(out_fd, part)
+                match wr {
+                    .Ok(_) => {},
+                    .Err(e) => {
+                        ok = false
+                        err_msg = rr_io_msg("cannot write BRRB0001 file", rel, e)
+                    },
+                }
+            }
+            if ok {
+                s.buf.consume(take)
+                remaining = remaining - take
+            }
+        }
+    }
+    if ok {
+        let actual: [u8; 32] = hasher.finish()
+        if !rr_hash_eq(actual, expected) {
+            ok = false
+            err_msg = "BRRB0001 BLAKE3 mismatch for ${rel}"
+        }
+    }
+    let closed: Result<(), std.sys.IoError> = try std.sys.Fs.close(move out_fd)
+    match closed {
+        .Ok(_) => {},
+        .Err(e) => {
+            if ok {
+                ok = false
+                err_msg = rr_io_msg("cannot close BRRB0001 temp file", tmp, e)
+            }
+        },
+    }
+    if !ok {
+        ba_commands.path.remove_quiet(tmp)
+        return .Err(err_msg)
+    }
+    .Ok(())
+}
+
+pub fn unpack_input_bundle(bundle_path: str, dest_root: str) -> Result<ba_farm.RemoteRunSpec, str> needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(bundle_path, .Read)
+    let fd = match opened {
+        .Ok(v) => v,
+        .Err(e) => return .Err(rr_io_msg("cannot open bundle", bundle_path, e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = rr_bundle_in()
+    let magic = rr_stream_read_vec(mut st, fd, 8u64)?
+    if !std.bytes.eq(magic.view_of(), BUNDLE_MAGIC) {
+        return .Err("invalid BRRB0001 magic")
+    }
+    let ver = rr_stream_u32(mut st, fd)?
+    if ver != BUNDLE_VERSION {
+        return .Err("unsupported BRRB0001 version ${ver}")
+    }
+    let spec_len = rr_stream_u32(mut st, fd)?.to_u64()
+    let spec_raw = rr_stream_read_vec(mut st, fd, spec_len)?
+    let spec = decode_spec_le(spec_raw.view_of())?
+    if spec.reset {
+        let exr: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(dest_root)
+        let ex = match exr {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        if ex {
+            let rt: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(dest_root)
+            match rt {
+                .Ok(_) => {},
+                .Err(e) => return .Err(rr_io_msg("cannot clear workspace root", dest_root, e)),
+            }
+        }
+    }
+    let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dest_root)
+    match mk {
+        .Ok(_) => {},
+        .Err(e) => return .Err(rr_io_msg("cannot create workspace root", dest_root, e)),
+    }
+    let canon_res: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(dest_root)
+    let canon_root = match canon_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(rr_io_msg("cannot resolve workspace root", dest_root, e)),
+    }
+    let file_count = rr_stream_u32(mut st, fd)?
+    let seen = Set.new<str>()
+    let seq: u64 = 0u64
+    let fi: u32 = 0u32
+    while fi < file_count {
+        let rel_len = rr_stream_u32(mut st, fd)?
+        if rel_len == 0u32 || rel_len > 1024u32 {
+            return .Err("invalid BRRB0001 relative path length")
+        }
+        let rel_raw = rr_stream_read_vec(mut st, fd, rel_len.to_u64())?
+        let rel_parsed: Result<str, std.Malformed> = try std.text.from_utf8_slice(rel_raw.view_of())
+        let rel = match rel_parsed {
+            .Ok(v) => v,
+            .Err(_) => return .Err("non-UTF8 BRRB0001 path"),
+        }
+        if !ba_farm.linked_name_portable(rel) {
+            return .Err("invalid or duplicate BRRB0001 path: ${rel}")
+        }
+        let lower = std.text.lower(rel)
+        if !seen.insert(lower) {
+            return .Err("invalid or duplicate BRRB0001 path: ${rel}")
+        }
+        let file_len = rr_stream_u64(mut st, fd)?
+        let hash_raw = rr_stream_read_vec(mut st, fd, 32u64)?
+        let expected = rr_hash32_from(hash_raw.view_of())
+        let parts = std.text.split(rel, "/")
+        if parts.len() == 0u64 {
+            return .Err("invalid or duplicate BRRB0001 path: ${rel}")
+        }
+        let last_idx = parts.len() - 1u64
+        let cur: str = canon_root.clone()
+        let target: str = ""
+        let pi: u64 = 0u64
+        while pi < parts.len() {
+            let next = ba_commands.path.join(cur, parts[pi])
+            if pi == last_idx {
+                target = next
+            } else {
+                let lr: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(next)
+                match lr {
+                    .Ok(stt) => {
+                        if stt.kind is .Symlink {
+                            return .Err("BRRB0001 path contains a symlink: ${rel}")
+                        }
+                        if !(stt.kind is .Dir) {
+                            return .Err("BRRB0001 path component is not a directory: ${rel}")
+                        }
+                    },
+                    .Err(e) => {
+                        match e.kind {
+                            .NotFound => {
+                                let mr: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(next)
+                                match mr {
+                                    .Ok(_) => {},
+                                    .Err(e2) => return .Err(rr_io_msg("cannot create BRRB0001 directory", next, e2)),
+                                }
+                            },
+                            _ => return .Err(rr_io_msg("cannot inspect BRRB0001 path", next, e)),
+                        }
+                    },
+                }
+                cur = next
+            }
+            pi = pi + 1u64
+        }
+        let tr: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(target)
+        match tr {
+            .Ok(stt) => {
+                if stt.kind is .Symlink {
+                    return .Err("BRRB0001 target is a symlink: ${rel}")
+                }
+                if stt.kind is .Dir {
+                    return .Err("BRRB0001 target is a directory: ${rel}")
+                }
+            },
+            .Err(e) => {
+                match e.kind {
+                    .NotFound => {},
+                    _ => return .Err(rr_io_msg("cannot inspect BRRB0001 target", target, e)),
+                }
+            },
+        }
+        let pres: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(cur)
+        let canon_parent = match pres {
+            .Ok(v) => v,
+            .Err(e) => return .Err(rr_io_msg("cannot resolve BRRB0001 target directory", cur, e)),
+        }
+        if !rr_under_root(canon_parent, canon_root) {
+            return .Err("BRRB0001 path escapes workspace root: ${rel}")
+        }
+        let tmp = ba_commands.path.join(canon_parent, ".brrb.tmp.${seq}")
+        seq = seq + 1u64
+        rr_stream_one_file(mut st, fd, tmp, file_len, expected, rel)?
+        let rn: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tmp, target)
+        match rn {
+            .Ok(_) => {},
+            .Err(e) => {
+                ba_commands.path.remove_quiet(tmp)
+                return .Err(rr_io_msg("cannot place BRRB0001 file", rel, e))
+            },
+        }
+        fi = fi + 1u32
+    }
+    rr_stream_expect_eof(mut st, fd)?
+    .Ok(spec)
+}
+
+pub fn encode_spec_le(spec: ba_farm.RemoteRunSpec) -> Result<Vec<u8>, str> {
+    let r: Result<Vec<u8>, ba_farm.FarmError> = try ba_farm.wire_remote_spec_encode(spec)
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+pub fn decode_spec_le(bytes: [u8]) -> Result<ba_farm.RemoteRunSpec, str> {
+    let r: Result<ba_farm.RemoteRunSpec, ba_farm.FarmError> = try ba_farm.wire_remote_spec_decode(bytes)
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+pub fn encode_pin_le(pin: ba_farm.RemoteScenePin) -> Result<Vec<u8>, str> {
+    let r: Result<Vec<u8>, ba_farm.FarmError> = try ba_farm.wire_remote_scene_pin_encode(pin)
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+pub fn decode_pin_le(bytes: [u8]) -> Result<ba_farm.RemoteScenePin, str> {
+    let r: Result<ba_farm.RemoteScenePin, ba_farm.FarmError> = try ba_farm.wire_remote_scene_pin_decode(bytes)
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+pub fn encode_result_le(res: RemoteRunResult) -> Result<Vec<u8>, str> {
+    let wire_res = match res {
+        .Ok { ok } => ba_farm.RemoteRunResult.Ok { ok: ok.clone() },
+        .Err { err } => ba_farm.RemoteRunResult.Err {
+            err: ba_farm.RemoteRunErr {
+                error_code: err.error_code.clone(),
+                message: err.message.clone(),
+                hint: err.hint.clone(),
+                stdout: err.stdout.clone(),
+            },
+        },
+    }
+    let r: Result<Vec<u8>, ba_farm.FarmError> = try ba_farm.wire_remote_run_result_encode(wire_res)
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+pub fn decode_result_le(bytes: [u8]) -> Result<RemoteRunResult, str> {
+    let r: Result<ba_farm.RemoteRunResult, ba_farm.FarmError> = try ba_farm.wire_remote_run_result_decode(bytes)
+    match r {
+        .Ok(farm_res) => {
+            let out = match farm_res {
+                ba_farm.RemoteRunResult.Ok { ok } => RemoteRunResult.Ok { ok: ok },
+                ba_farm.RemoteRunResult.Err { err } => RemoteRunResult.Err {
+                    err: RemoteRunErr {
+                        error_code: err.error_code,
+                        message: err.message,
+                        hint: err.hint,
+                        stdout: err.stdout,
+                    },
+                },
+            }
+            .Ok(out)
+        },
+        .Err(e) => .Err(e.message),
+    }
+}
+
+pub fn encode_child_frame(resp: RemoteRunChildResp) -> Result<Vec<u8>, str> {
+    let wire_resp = match resp {
+        .Progress { stage, elapsed_ms } => ba_farm.WireChildResp.Progress { stage: stage, elapsed_ms: elapsed_ms },
+        .Done { meta, stdout, artifact_hash, cache_hit, compile_ms, exec_ms, pack_ms, qa_summary } => ba_farm.WireChildResp.Done {
+            meta: meta.clone(),
+            stdout: stdout.clone(),
+            artifact_hash: artifact_hash.clone(),
+            cache_hit: cache_hit,
+            compile_ms: compile_ms,
+            exec_ms: exec_ms,
+            pack_ms: pack_ms,
+            qa_summary: qa_summary.clone(),
+        },
+        .Error { err } => ba_farm.WireChildResp.Error {
+            err: ba_farm.RemoteRunErr {
+                error_code: err.error_code.clone(),
+                message: err.message.clone(),
+                hint: err.hint.clone(),
+                stdout: err.stdout.clone(),
+            },
+        },
+    }
+    let r: Result<Vec<u8>, ba_farm.FarmError> = try ba_farm.wire_child_resp_encode(wire_resp)
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+pub fn decode_child_header(hdr: [u8]) -> Result<u32, str> {
+    let r: Result<u32, ba_farm.FarmError> = try ba_farm.wire_child_header_decode(hdr)
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+pub fn decode_child_body(body: [u8]) -> Result<RemoteRunChildResp, str> {
+    let r: Result<ba_farm.WireChildResp, ba_farm.FarmError> = try ba_farm.wire_child_resp_decode(body)
+    match r {
+        .Ok(wire_resp) => {
+            let out = match wire_resp {
+                ba_farm.WireChildResp.Progress { stage, elapsed_ms } => RemoteRunChildResp.Progress { stage: stage, elapsed_ms: elapsed_ms },
+                ba_farm.WireChildResp.Done { meta, stdout, artifact_hash, cache_hit, compile_ms, exec_ms, pack_ms, qa_summary } => RemoteRunChildResp.Done {
+                    meta: meta,
+                    stdout: stdout,
+                    artifact_hash: artifact_hash,
+                    cache_hit: cache_hit,
+                    compile_ms: compile_ms,
+                    exec_ms: exec_ms,
+                    pack_ms: pack_ms,
+                    qa_summary: qa_summary,
+                },
+                ba_farm.WireChildResp.Error { err } => RemoteRunChildResp.Error {
+                    err: RemoteRunErr {
+                        error_code: err.error_code,
+                        message: err.message,
+                        hint: err.hint,
+                        stdout: err.stdout,
+                    },
+                },
+            }
+            .Ok(out)
+        },
+        .Err(e) => .Err(e.message),
+    }
+}
+
+pub fn decode_child_frame(frame: [u8]) -> Result<RemoteRunChildResp, str> {
+    if frame.len() >= CHILD_HEADER_LEN && frame[0] == 66u8 {
+        if !std.bytes.eq(frame[0u64..8u64], CHILD_MAGIC) {
+            return .Err("invalid BRRC0001 magic")
+        }
+        let ver = std.bytes.load_u32_le(frame, 8u64)
+        if ver != CHILD_VERSION {
+            return .Err("unsupported BRRC0001 version ${ver}")
+        }
+        let blen = std.bytes.load_u32_le(frame, 12u64).to_u64()
+        if frame.len() != CHILD_HEADER_LEN + blen {
+            return .Err("BRRC0001 frame length mismatch")
+        }
+        return decode_child_body(frame[CHILD_HEADER_LEN..CHILD_HEADER_LEN + blen])
+    }
+    decode_child_body(frame)
+}
+
+pub fn encode_ipc_frame(tag: u8, body: [u8]) -> Result<Vec<u8>, str> {
+    if body.len() > 4294967295u64 {
+        return .Err("BFI1 frame length overflow")
+    }
+    let out = ba_farm.ipcb_header_encode(tag, body.len().to_u32())
+    out.push_bytes(body)
+    .Ok(out)
+}
+
+pub fn decode_ipc_header_tail(tail: [u8]) -> Result<(u8, u32), str> {
+    let r: Result<(u8, u32), ba_farm.FarmError> = try ba_farm.ipcb_header_decode(tail)
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+pub fn hex_lower(data: [u8]) -> str {
+    std.enc.hex_str(data)
+}
+
+pub fn encode_device(d: ba_farm.Device) -> u8 {
+    ba_farm.Device.to_u8(d)
+}
+
+pub fn decode_device(v: u8) -> Result<ba_farm.Device, str> {
+    match ba_farm.Device.from_u8(v) {
+        .Some(d) => .Ok(d),
+        .None => .Err("unknown device code ${v.to_u64()}"),
+    }
+}
+
+pub fn seeder_hex(pin: ba_farm.RemoteScenePin) -> str {
+    std.enc.hex_32(pin.seeder_id.raw)
+}
+
+pub fn manifest_hex(pin: ba_farm.RemoteScenePin) -> str {
+    std.enc.hex_32(pin.manifest_sha256.raw)
+}
+
+pub fn is_active_worker_state(s: str) -> bool {
+    match s {
+        "unpacking" | "compiling" | "executing" | "sealing" | "indexing" | "pulling" => true,
+        _ => false,
+    }
+}
+
+pub fn default_remote_spec() -> ba_farm.RemoteRunSpec {
+    ba_farm.RemoteRunSpec {
+        session_id: "",
+        keep_session: false,
+        reset: false,
+        entry_mode: ba_farm.EntryMode.Code,
+        entry: "",
+        rel_cwd: "",
+        inputs: Vec.new<str>(),
+        args: Vec.new<(str, str)>(),
+        denoise: true,
+        include_qa: true,
+        bake_actors: false,
+        frames: Vec.new<i32>(),
+        width: .None,
+        height: .None,
+        samples: .None,
+        file_format: .None,
+        film_transparent: .None,
+        engine: .None,
+        preferred_seeder: .None,
+        require_preferred_seeder: false,
+        provider: "",
+        preset: "",
+        volume_id: "",
+        extensions: ba_farm.ExtSpec.empty(),
+    }
+}
+
+pub fn default_scene_meta() -> ba_farm.RemoteSceneMeta {
+    ba_farm.RemoteSceneMeta {
+        width: 0u32,
+        height: 0u32,
+        percentage: 0u32,
+        samples: 0u32,
+        device: ba_farm.Device.Cpu,
+        frame_start: 0i32,
+        frame_end: 0i32,
+        fps: 0.0f32,
+        engine: "",
+        file_format: "",
+        color_mode: "",
+        color_depth: "",
+        film_transparent: false,
+        packed_frames: Vec.new<i32>(),
+        has_sim_bundle: false,
+        sim_bytes: 0u64,
+        blend_bytes: 0u64,
+        raw_scene_len: 0u64,
+        raw_scene_sha256: ba_farm.Hash32 { raw: [0u8; 32] },
+        has_ext_envelope: false,
+        required_extensions: Vec.new<ba_farm.ExtRequirement>(),
+        warnings: Vec.new<str>(),
+    }
+}

@@ -1,0 +1,1447 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.mesh.compare
+
+priv const FRAME_LIMIT: i64 = 1048574i64
+
+priv struct Region {
+    priv vertices: Vec<u64>
+    priv faces: Vec<[u32; 3]>
+}
+
+priv fn Region.new() -> Region {
+    Region { vertices: Vec.new<u64>(), faces: Vec.new<[u32; 3]>() }
+}
+
+priv struct RegionSelEntry {
+    priv key: str
+    priv is_str: bool
+    priv display: str
+}
+
+priv struct RegionSelection {
+    priv none: bool
+    priv has_listed: bool
+    priv listed: Vec<RegionSelEntry>
+}
+
+priv struct RegionIdData {
+    priv present: bool
+    priv domain: ba_commands.dom.MeshAttributeDomain
+    priv values: Vec<f64>
+}
+
+priv struct Clearance {
+    priv a: str
+    priv b: str
+    priv gap: f64
+    priv cross: bool
+}
+
+priv struct Samples {
+    priv ab: Vec<f64>
+    priv ba: Vec<f64>
+    priv regions: Vec<(str, Vec<f64>)>
+}
+
+priv fn Samples.new() -> Samples {
+    Samples { ab: Vec.new<f64>(), ba: Vec.new<f64>(), regions: Vec.new<(str, Vec<f64>)>() }
+}
+
+priv fn Samples.add(mut s: Samples, other: Samples) {
+    for i in 0..other.ab.len() {
+        s.ab.push(other.ab[i])
+    }
+    for i in 0..other.ba.len() {
+        s.ba.push(other.ba[i])
+    }
+    for ri in 0..other.regions.len() {
+        let idx = std.u64.MAX
+        for j in 0..s.regions.len() {
+            if str_eq(s.regions[j].0, other.regions[ri].0) {
+                idx = j
+            }
+        }
+        if idx != std.u64.MAX {
+            for k in 0..other.regions[ri].1.len() {
+                s.regions[idx].1.push(other.regions[ri].1[k])
+            }
+        } else {
+            let vals = Vec.new<f64>()
+            for k in 0..other.regions[ri].1.len() {
+                vals.push(other.regions[ri].1[k])
+            }
+            s.regions.push((other.regions[ri].0.clone(), vals))
+        }
+    }
+}
+
+priv struct MetricsParts {
+    priv a_to_b: std.json.Value
+    priv b_to_a: std.json.Value
+    priv per_region: std.json.Value
+    priv symmetric: std.json.Value
+}
+
+priv struct TotalAcc {
+    priv enabled: bool
+    priv samples: Samples
+}
+
+priv struct Mesh {
+    priv points: Vec<ba_commands.math.Vec3>
+    priv faces: Vec<[u32; 3]>
+    priv regions: Vec<(str, Region)>
+    priv bvh: ba_commands.math.Bvh
+    priv solid: ba_commands.core.mesh.compare_helpers.Solid
+}
+
+priv struct FrameMeasured {
+    priv a_to_b_mm: std.json.Value
+    priv b_to_a_mm: std.json.Value
+    priv per_region: std.json.Value
+    priv symmetric_mm: std.json.Value
+    priv gaps_arr: std.json.Value
+    priv crossings_arr: std.json.Value
+    priv gaps_count: u64
+    priv crossings_count: u64
+}
+
+priv struct CompareAgg {
+    priv rows: Vec<std.json.Value>
+    priv gaps: u64
+    priv crossings: u64
+    priv changed: u64
+    priv union: u64
+    priv total: TotalAcc
+}
+
+priv fn str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn str_less(a: str, b: str) -> bool {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    let i = 0u64
+    while i < n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb {
+            return true
+        }
+        if ca > cb {
+            return false
+        }
+        i = i + 1u64
+    }
+    na < nb
+}
+
+priv fn opt_u64_eq(a: Option<u64>, b: Option<u64>) -> bool {
+    match a {
+        .Some(x) => {
+            match b {
+                .Some(y) => x == y,
+                .None => false,
+            }
+        },
+        .None => {
+            match b {
+                .None => true,
+                .Some(_y) => false,
+            }
+        },
+    }
+}
+
+priv fn unwritable_c(msg: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_val_hint(msg, "Pass a writable file path in 'heatmap_out'.")
+}
+
+priv fn no_triangles_cmd(name: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_val("no valid triangles in ${name}")
+}
+
+priv fn region_key_str(v: f64) -> str {
+    if v == 0.0 {
+        return "0"
+    }
+    ba_commands.jv.fmt_f64(v)
+}
+
+priv fn region_wanted(sel: RegionSelection, key: str) -> bool {
+    if !sel.has_listed {
+        return true
+    }
+    for i in 0..sel.listed.len() {
+        if sel.listed[i].is_str && str_eq(sel.listed[i].key, key) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn out_contains_region(out: Vec<(str, Region)>, key: str) -> bool {
+    for i in 0..out.len() {
+        if str_eq(out[i].0, key) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn merge_region_into(mut out: Vec<(str, Region)>, key: str, src: Region) {
+    let idx = std.u64.MAX
+    for i in 0..out.len() {
+        if str_eq(out[i].0, key) {
+            idx = i
+        }
+    }
+    if idx != std.u64.MAX {
+        for k in 0..src.vertices.len() {
+            out[idx].1.vertices.push(src.vertices[k])
+        }
+        for k in 0..src.faces.len() {
+            out[idx].1.faces.push(src.faces[k])
+        }
+    } else {
+        let r = Region.new()
+        for k in 0..src.vertices.len() {
+            r.vertices.push(src.vertices[k])
+        }
+        for k in 0..src.faces.len() {
+            r.faces.push(src.faces[k])
+        }
+        out.push((key.clone(), r))
+    }
+}
+
+priv fn sort_regions(out: Vec<(str, Region)>) -> Vec<(str, Region)> {
+    let n = out.len()
+    let order = Vec.new<u64>()
+    for i in 0..n {
+        order.push(i)
+    }
+    let oi = 1u64
+    while oi < n {
+        let cur = order[oi]
+        let oj = oi
+        while oj > 0u64 && str_less(out[cur].0, out[order[oj - 1u64]].0) {
+            order[oj] = order[oj - 1u64]
+            oj = oj - 1u64
+        }
+        order[oj] = cur
+        oi = oi + 1u64
+    }
+    let sorted = Vec.new<(str, Region)>()
+    for k in 0..n {
+        let idx = order[k]
+        sorted.push((out[idx].0.clone(), out[idx].1.clone()))
+    }
+    sorted
+}
+
+priv fn parse_region_selection(params: std.json.Value) -> RegionSelection {
+    let none = false
+    match ba_commands.jv.str_at(params, "regions") {
+        .Some(s) => {
+            if str_eq(s, "none") {
+                none = true
+            }
+        },
+        .None => {},
+    }
+    let has_listed = false
+    let listed = Vec.new<RegionSelEntry>()
+    let rv = ba_commands.jv.get_or_null(params, "regions")
+    let renc = ba_commands.jv.encode(rv)
+    if renc.len() > 0u64 && renc.byte(0u64) == '[' {
+        has_listed = true
+        let items = ba_commands.jv.items(rv)
+        for item in items {
+            let enc_item = ba_commands.jv.encode(item)
+            let entry = match item {
+                .Str { value } => {
+                    RegionSelEntry { key: value.clone(), is_str: true, display: enc_item }
+                },
+                _ => {
+                    RegionSelEntry { key: "", is_str: false, display: enc_item }
+                },
+            }
+            listed.push(entry)
+        }
+    }
+    RegionSelection { none: none, has_listed: has_listed, listed: listed }
+}
+
+priv fn parse_frame_value(v: std.json.Value) -> Option<i32> {
+    let enc = ba_commands.jv.encode(v)
+    match ba_commands.jv.parse_i64_opt(enc) {
+        .Some(n) => {
+            if n < -FRAME_LIMIT || n > FRAME_LIMIT {
+                return .None
+            }
+            .Some(n.to_i32())
+        },
+        .None => .None,
+    }
+}
+
+priv fn mesh_object(engine: ba_commands.dom.NativeEngine, name: str) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let h = match engine.find(ba_commands.dom.Kind.Object, name) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(ba_commands.core.support.shim(e)),
+    }
+    let obj = match engine.object_data_by_handle(h) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(ba_commands.core.support.shim(e)),
+    }
+    if !str_eq(obj.obj_type, "MESH") {
+        return .Err(ba_commands.jv.err_val("${name} is not a mesh object"))
+    }
+    .Ok(h)
+}
+
+priv fn region_ids(engine: ba_commands.dom.NativeEngine, object: ba_commands.dom.Handle) -> Result<RegionIdData, ba_protocol.CommandError> {
+    let out = RegionIdData { present: false, domain: .Point, values: Vec.new<f64>() }
+    let attr_opt = match engine.mesh_attribute_get(object, "regionId") {
+        .Ok(o) => o,
+        .Err(e) => return .Err(ba_commands.core.support.shim(e)),
+    }
+    let attr = match attr_opt {
+        .Some(a) => a,
+        .None => return .Ok(out),
+    }
+    match attr.data_type {
+        .Int => {},
+        .Float => {},
+        _ => return .Err(ba_commands.jv.err_val("regionId must be INT or FLOAT")),
+    }
+    let domain = match attr.domain {
+        .Point => ba_commands.dom.MeshAttributeDomain.Point,
+        .Face => ba_commands.dom.MeshAttributeDomain.Face,
+        _ => return .Err(ba_commands.jv.err_val("regionId must have POINT or FACE domain")),
+    }
+    let vals = Vec.new<f64>()
+    match attr.values {
+        .Ints { data } => {
+            for i in 0..data.len() {
+                vals.push(data[i].to_f64())
+            }
+        },
+        .Floats { data } => {
+            for i in 0..data.len() {
+                vals.push(data[i].to_f64())
+            }
+        },
+        _ => {
+            return .Err(ba_commands.jv.err_val("regionId must be INT or FLOAT"))
+        },
+    }
+    out.present = true
+    out.domain = domain
+    out.values = vals
+    .Ok(out)
+}
+
+priv fn triangle_faces(g: ba_commands.dom.MeshGeometry, vertices: u64, triangle_count: u64) -> Option<(Vec<u32>, u64)> {
+    if g.positions.len() != vertices {
+        return .None
+    }
+    let fc = ba_commands.dom.MeshGeometry.face_count(g)
+    let corners = ba_commands.dom.MeshGeometry.corner_count(g)
+    let offs_len = g.face_offsets.len()
+    let sizes = Vec.new<u64>()
+    if offs_len == fc + 1u64 {
+        for i in 0..fc {
+            let a = g.face_offsets[i].to_i64()
+            let b = g.face_offsets[i + 1u64].to_i64()
+            if b < a {
+                return .None
+            }
+            sizes.push((b - a).to_u64())
+        }
+    } else if offs_len == fc && fc > 0u64 {
+        let last = g.face_offsets[fc - 1u64].to_i64()
+        let corners_i = corners.to_i64()
+        if last == corners_i {
+            let prev = 0i64
+            for i in 0..fc {
+                let b = g.face_offsets[i].to_i64()
+                if b < prev {
+                    return .None
+                }
+                sizes.push((b - prev).to_u64())
+                prev = b
+            }
+        } else {
+            let first = g.face_offsets[0u64].to_i64()
+            if first != 0i64 {
+                return .None
+            }
+            for i in 0..fc {
+                let a = g.face_offsets[i].to_i64()
+                let b = if i + 1u64 < fc { g.face_offsets[i + 1u64].to_i64() } else { corners_i }
+                if b < a {
+                    return .None
+                }
+                sizes.push((b - a).to_u64())
+            }
+        }
+    } else {
+        return .None
+    }
+    let tri_face = Vec.new<u32>()
+    for f in 0..fc {
+        let n = sizes[f]
+        if n >= 3u64 {
+            let count = n - 2u64
+            for _k in 0..count {
+                if tri_face.len() >= triangle_count {
+                    return .None
+                }
+                if f > 4294967295u64 {
+                    return .None
+                }
+                tri_face.push(f.to_u32())
+            }
+        }
+    }
+    if tri_face.len() != triangle_count {
+        return .None
+    }
+    .Some((tri_face, fc))
+}
+
+priv fn object_has_weights(obj: ba_commands.dom.ObjectData) -> bool {
+    for i in 0..obj.vertex_groups.len() {
+        if obj.vertex_groups[i].weights.len() > 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn build_regions(
+    engine: ba_commands.dom.NativeEngine,
+    object: ba_commands.dom.Handle,
+    name: str,
+    points: [ba_commands.math.Vec3],
+    faces: [[u32; 3]],
+    material_indices: [u32],
+    materials: [str],
+    sel: RegionSelection,
+) -> Result<Vec<(str, Region)>, ba_protocol.CommandError> {
+    let has_authored = false
+    let authored_map = Vec.new<u32>()
+    let authored_fc = 0u64
+    match engine.mesh_geometry(object) {
+        .Ok(g) => {
+            match triangle_faces(g, points.len(), faces.len()) {
+                .Some(result) => {
+                    has_authored = true
+                    authored_map = result.0
+                    authored_fc = result.1
+                },
+                .None => {},
+            }
+        },
+        .Err(_e) => {},
+    }
+    let obj = match engine.object_data_by_handle(object) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(ba_commands.core.support.shim(e)),
+    }
+    let eval_poly_ok = false
+    if !has_authored {
+        match engine.evaluated_polygon_mesh(object) {
+            .Ok(poly_opt) => {
+                match poly_opt {
+                    .Some(poly) => {
+                        if poly.positions.len() == points.len() && object_has_weights(obj) {
+                            eval_poly_ok = true
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .Err(_e) => {},
+        }
+    }
+    let groups = Vec.new<str>()
+    if has_authored || eval_poly_ok {
+        match engine.mesh_vertex_group_names(object) {
+            .Ok(names) => {
+                groups = names
+            },
+            .Err(e) => return .Err(ba_commands.core.support.shim(e)),
+        }
+    }
+    let ids = RegionIdData { present: false, domain: .Point, values: Vec.new<f64>() }
+    if has_authored {
+        ids = region_ids(engine, object)?
+    }
+    let labels: Vec<Option<u64>> = Vec.filled<Option<u64>>(points.len(), .None)
+    let has_by_face = false
+    let by_face_vec: Vec<Option<u64>> = Vec.new<Option<u64>>()
+    let keys = Vec.new<str>()
+    let used_region_ids = false
+    let used_groups = false
+    if has_authored && ids.present {
+        let mapped = Vec.new<u64>()
+        let seen = std.BTreeMap.new<u64, u64>()
+        for i in 0..ids.values.len() {
+            let v = ids.values[i]
+            if !std.f64.is_finite(v) {
+                return .Err(ba_commands.jv.err_val("non-finite regionId"))
+            }
+            let bits = if v == 0.0 { 0u64 } else { std.f64.to_bits(v) }
+            let id = if seen.contains(bits) {
+                match seen.get_cloned(bits) {
+                    .Some(x) => x,
+                    .None => 0u64,
+                }
+            } else {
+                let nid = keys.len()
+                keys.push(region_key_str(v))
+                seen.insert(bits, nid)
+                nid
+            }
+            mapped.push(id)
+        }
+        match ids.domain {
+            .Point => {
+                if mapped.len() != labels.len() {
+                    return .Err(ba_commands.jv.err_val("regionId does not hold one value per element of its domain"))
+                }
+                let labs = Vec.new<Option<u64>>()
+                for i in 0..mapped.len() {
+                    labs.push(.Some(mapped[i]))
+                }
+                labels = labs
+                used_region_ids = true
+            },
+            .Face => {
+                if mapped.len() != authored_fc {
+                    return .Err(ba_commands.jv.err_val("regionId does not hold one value per element of its domain"))
+                }
+                let bf = Vec.new<Option<u64>>()
+                for i in 0..authored_map.len() {
+                    let fi = authored_map[i].to_u64()
+                    if fi >= mapped.len() {
+                        return .Err(ba_commands.jv.err_val("regionId does not hold one value per element of its domain"))
+                    }
+                    bf.push(.Some(mapped[fi]))
+                }
+                has_by_face = true
+                by_face_vec = bf
+                used_region_ids = true
+            },
+            _ => {
+                return .Err(ba_commands.jv.err_val("regionId must have POINT or FACE domain"))
+            },
+        }
+    }
+    if !used_region_ids {
+        let can_groups = if has_authored {
+            groups.len() > 0u64
+        } else {
+            eval_poly_ok && groups.len() > 0u64 && object_has_weights(obj)
+        }
+        if can_groups {
+            for i in 0..groups.len() {
+                keys.push(groups[i].clone())
+            }
+            used_groups = true
+            let best = Vec.filled<f32>(labels.len(), 0.0f32)
+            for gi in 0..obj.vertex_groups.len() {
+                let gidx = std.u64.MAX
+                let idx_field = obj.vertex_groups[gi].index.to_u64()
+                if idx_field < groups.len() && str_eq(groups[idx_field], obj.vertex_groups[gi].name) {
+                    gidx = idx_field
+                } else {
+                    for k in 0..groups.len() {
+                        if str_eq(groups[k], obj.vertex_groups[gi].name) {
+                            gidx = k
+                        }
+                    }
+                }
+                if gidx != std.u64.MAX {
+                    for wi in 0..obj.vertex_groups[gi].weights.len() {
+                        let vid = obj.vertex_groups[gi].weights[wi].0.to_u64()
+                        let w = obj.vertex_groups[gi].weights[wi].1
+                        if vid < labels.len() && w > best[vid] {
+                            best[vid] = w
+                            labels[vid] = .Some(gidx)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !used_region_ids && !used_groups {
+        for i in 0..materials.len() {
+            keys.push(materials[i].clone())
+        }
+        if keys.len() > 0u64 {
+            has_by_face = true
+            let bf = Vec.new<Option<u64>>()
+            for i in 0..faces.len() {
+                if i < material_indices.len() {
+                    bf.push(.Some(material_indices[i].to_u64()))
+                } else {
+                    bf.push(.None)
+                }
+            }
+            by_face_vec = bf
+        }
+    }
+    let nkeys = keys.len()
+    let parts = Vec.new<Region>()
+    let active = Vec.filled<bool>(nkeys, false)
+    for i in 0..nkeys {
+        parts.push(Region.new())
+        if region_wanted(sel, keys[i]) {
+            active[i] = true
+        }
+    }
+    if !has_by_face {
+        for i in 0..labels.len() {
+            match labels[i] {
+                .Some(id) => {
+                    if id < active.len() && active[id] {
+                        parts[id].vertices.push(i)
+                    }
+                },
+                .None => {},
+            }
+        }
+        for fi in 0..faces.len() {
+            let f = faces[fi]
+            let la = labels[f[0].to_u64()]
+            let lb = labels[f[1].to_u64()]
+            let lc = labels[f[2].to_u64()]
+            let id_opt: Option<u64> = .None
+            if opt_u64_eq(la, lb) || opt_u64_eq(la, lc) {
+                id_opt = la
+            } else {
+                if opt_u64_eq(lb, lc) {
+                    id_opt = lb
+                }
+            }
+            match id_opt {
+                .Some(id) => {
+                    if id < active.len() && active[id] {
+                        parts[id].faces.push(f)
+                    }
+                },
+                .None => {},
+            }
+        }
+    } else {
+        for fi in 0..faces.len() {
+            let f = faces[fi]
+            let id_opt: Option<u64> = if fi < by_face_vec.len() { by_face_vec[fi] } else { Option.None }
+            match id_opt {
+                .Some(id) => {
+                    if id < active.len() && active[id] {
+                        parts[id].faces.push(f)
+                        parts[id].vertices.push(f[0].to_u64())
+                        parts[id].vertices.push(f[1].to_u64())
+                        parts[id].vertices.push(f[2].to_u64())
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    let out = Vec.new<(str, Region)>()
+    for i in 0..nkeys {
+        if active[i] && parts[i].vertices.len() > 0u64 {
+            merge_region_into(mut out, keys[i], parts[i])
+        }
+    }
+    for ri in 0..out.len() {
+        let vlen = out[ri].1.vertices.len()
+        let ii = 1u64
+        while ii < vlen {
+            let cur = out[ri].1.vertices[ii]
+            let jj = ii
+            while jj > 0u64 && out[ri].1.vertices[jj - 1u64] > cur {
+                out[ri].1.vertices[jj] = out[ri].1.vertices[jj - 1u64]
+                jj = jj - 1u64
+            }
+            out[ri].1.vertices[jj] = cur
+            ii = ii + 1u64
+        }
+        let uniq = Vec.new<u64>()
+        for k in 0..vlen {
+            let v = out[ri].1.vertices[k]
+            let dup = false
+            if uniq.len() > 0u64 {
+                let last = uniq[uniq.len() - 1u64]
+                if last == v {
+                    dup = true
+                }
+            }
+            if !dup {
+                uniq.push(v)
+            }
+        }
+        out[ri].1.vertices = uniq
+    }
+    if out.len() > 256u64 {
+        return .Err(ba_commands.jv.err_val("select at most 256 regions"))
+    }
+    if sel.has_listed {
+        for li in 0..sel.listed.len() {
+            if !out_contains_region(out, sel.listed[li].key) {
+                return .Err(ba_commands.jv.err_val_hint("missing region ${sel.listed[li].display} in ${name}", "Regions are regionId values, vertex group names or material slot names of the evaluated mesh; pass regions \"auto\" to use those it has."))
+            }
+        }
+    }
+    .Ok(sort_regions(out))
+}
+
+priv fn read_mesh(
+    engine: ba_commands.dom.NativeEngine,
+    name: str,
+    object: ba_commands.dom.Handle,
+    sel: RegionSelection,
+) -> Result<Mesh, ba_protocol.CommandError> {
+    let captured = ba_commands.core.geom.capture.capture_surface(engine, name)?
+    let eval = match engine.evaluated_mesh_named(name) {
+        .Ok(e) => e,
+        .Err(e) => return .Err(ba_commands.core.support.shim(e)),
+    }
+    let use_transform = true
+    if !captured.is_empty() && eval.triangles.len() > 0u64 && eval.positions.len() > 0u64 {
+        let tri0 = captured.tri(0u64)
+        let f0 = eval.triangles[0u64]
+        let i0 = f0[0].to_u64()
+        if i0 < eval.positions.len() {
+            let p0 = eval.positions[i0]
+            let raw0 = ba_commands.math.Vec3.from_f32(p0)
+            let tf0 = ba_commands.math.affine_transform_point_f32(eval.transform, p0)
+            let world0 = ba_commands.math.Vec3.from_f32(tf0)
+            use_transform = ba_commands.math.Vec3.dist_sq(world0, tri0[0u64]) <= ba_commands.math.Vec3.dist_sq(raw0, tri0[0u64])
+        }
+    }
+    let raw_points = Vec.new<ba_commands.math.Vec3>()
+    for i in 0..eval.positions.len() {
+        let p = eval.positions[i]
+        let pp = if use_transform { ba_commands.math.affine_transform_point_f32(eval.transform, p) } else { p }
+        raw_points.push(ba_commands.math.Vec3.from_f32(pp))
+    }
+    let flip = false
+    if use_transform {
+        let det = ba_commands.math.Mat4.det(ba_commands.math.Mat4.from_affine(eval.transform))
+        if det < 0.0 {
+            flip = true
+        }
+    }
+    let raw_faces = Vec.new<[u32; 3]>()
+    for i in 0..eval.triangles.len() {
+        let f = eval.triangles[i]
+        if flip {
+            raw_faces.push([f[0], f[2], f[1]])
+        } else {
+            raw_faces.push(f)
+        }
+    }
+    let count = raw_points.len()
+    for i in 0..count {
+        if !ba_commands.math.Vec3.is_finite(raw_points[i]) {
+            return .Err(ba_commands.jv.err_val("non-finite evaluated coordinates"))
+        }
+    }
+    if count == 0u64 || raw_faces.len() == 0u64 {
+        return .Err(no_triangles_cmd(name))
+    }
+    for fi in 0..raw_faces.len() {
+        let f = raw_faces[fi]
+        if f[0].to_u64() >= count || f[1].to_u64() >= count || f[2].to_u64() >= count {
+            return .Err(no_triangles_cmd(name))
+        }
+    }
+    let regions = if sel.none {
+        Vec.new<(str, Region)>()
+    } else {
+        build_regions(engine, object, name, raw_points.view_of(), raw_faces.view_of(), eval.material_indices.view_of(), eval.materials.view_of(), sel)?
+    }
+    let remap: Vec<u64> = Vec.filled<u64>(count, std.u64.MAX)
+    for fi in 0..raw_faces.len() {
+        let f = raw_faces[fi]
+        remap[f[0].to_u64()] = 0u64
+        remap[f[1].to_u64()] = 0u64
+        remap[f[2].to_u64()] = 0u64
+    }
+    let any_loose = false
+    for i in 0..count {
+        if remap[i] == std.u64.MAX {
+            any_loose = true
+        }
+    }
+    if any_loose {
+        let kept = 0u64
+        for i in 0..count {
+            if remap[i] != std.u64.MAX {
+                remap[i] = kept
+                kept = kept + 1u64
+            }
+        }
+        for i in 0..count {
+            let j = remap[i]
+            if j != std.u64.MAX {
+                raw_points[j] = raw_points[i]
+            }
+        }
+        let compact = Vec.with_capacity<ba_commands.math.Vec3>(kept)
+        for i in 0..kept {
+            compact.push(raw_points[i])
+        }
+        raw_points = compact
+        for fi in 0..raw_faces.len() {
+            let f = raw_faces[fi]
+            let a = remap[f[0].to_u64()].to_u32()
+            let b = remap[f[1].to_u64()].to_u32()
+            let c = remap[f[2].to_u64()].to_u32()
+            raw_faces[fi] = [a, b, c]
+        }
+        let new_regions = Vec.new<(str, Region)>()
+        for ri in 0..regions.len() {
+            let r = Region.new()
+            for fi in 0..regions[ri].1.faces.len() {
+                let f = regions[ri].1.faces[fi]
+                let a = remap[f[0].to_u64()].to_u32()
+                let b = remap[f[1].to_u64()].to_u32()
+                let c = remap[f[2].to_u64()].to_u32()
+                r.faces.push([a, b, c])
+            }
+            for vi in 0..regions[ri].1.vertices.len() {
+                let old = regions[ri].1.vertices[vi]
+                let nv = remap[old]
+                if nv != std.u64.MAX {
+                    r.vertices.push(nv)
+                }
+            }
+            if r.vertices.len() > 0u64 {
+                new_regions.push((regions[ri].0.clone(), r))
+            }
+        }
+        regions = new_regions
+    }
+    let bvh = ba_commands.math.Bvh.build(raw_points.view_of(), raw_faces.view_of())
+    if bvh.is_empty() {
+        return .Err(no_triangles_cmd(name))
+    }
+    let solid = match ba_commands.core.mesh.compare_helpers.Solid.new(raw_points.view_of(), raw_faces.view_of()) {
+        .Some(s) => s,
+        .None => return .Err(no_triangles_cmd(name)),
+    }
+    .Ok(Mesh { points: raw_points, faces: raw_faces, regions: regions, bvh: bvh, solid: solid })
+}
+
+priv fn Mesh.distances(m: Mesh, points: [ba_commands.math.Vec3], scale: f64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(points.len())
+    for i in 0..points.len() {
+        let d = m.bvh.signed_distance(points[i])
+        out.push(std.f64.abs(d) * scale)
+    }
+    out
+}
+
+priv fn Mesh.clearances(m: Mesh, scale: f64) -> Vec<Clearance> {
+    let out = Vec.new<Clearance>()
+    if m.regions.len() <= 1u64 {
+        return out
+    }
+    let parts = Vec.new<(str, ba_commands.core.mesh.compare_helpers.Solid)>()
+    for ri in 0..m.regions.len() {
+        if m.regions[ri].1.faces.len() > 0u64 {
+            match ba_commands.core.mesh.compare_helpers.Solid.new(m.points.view_of(), m.regions[ri].1.faces.view_of()) {
+                .Some(solid) => {
+                    parts.push((m.regions[ri].0.clone(), solid))
+                },
+                .None => {},
+            }
+        }
+    }
+    for i in 0..parts.len() {
+        for j in (i + 1u64)..parts.len() {
+            let measured = ba_commands.core.mesh.compare_helpers.measure(parts[i].1, parts[j].1)
+            let gap = measured.0
+            let cross = measured.1
+            if std.f64.is_finite(gap) {
+                out.push(Clearance { a: parts[i].0.clone(), b: parts[j].0.clone(), gap: gap * scale, cross: cross })
+            }
+        }
+    }
+    out
+}
+
+priv fn Samples.metrics_parts(s: Samples) -> MetricsParts {
+    let a_to_b = ba_commands.core.mesh.compare_helpers.stats(s.ab.view_of())
+    let b_to_a = ba_commands.core.mesh.compare_helpers.stats(s.ba.view_of())
+    let all_vals = Vec.with_capacity<f64>(s.ab.len() + s.ba.len())
+    for i in 0..s.ab.len() {
+        all_vals.push(s.ab[i])
+    }
+    for i in 0..s.ba.len() {
+        all_vals.push(s.ba[i])
+    }
+    let symmetric = ba_commands.core.mesh.compare_helpers.stats(all_vals.view_of())
+    let n = s.regions.len()
+    let order = Vec.new<u64>()
+    for i in 0..n {
+        order.push(i)
+    }
+    let oi = 1u64
+    while oi < n {
+        let cur = order[oi]
+        let oj = oi
+        while oj > 0u64 && str_less(s.regions[cur].0, s.regions[order[oj - 1u64]].0) {
+            order[oj] = order[oj - 1u64]
+            oj = oj - 1u64
+        }
+        order[oj] = cur
+        oi = oi + 1u64
+    }
+    let reg_obj = ba_commands.jv.obj()
+    for k in 0..n {
+        let ri = order[k]
+        let vlen = s.regions[ri].1.len()
+        let st = ba_commands.core.mesh.compare_helpers.stats(s.regions[ri].1.view_of())
+        let entry = ba_commands.jv.obj()
+        ba_commands.jv.set(mut entry, "max_mm", ba_commands.jv.get_or_null(st, "max"))
+        ba_commands.jv.set(mut entry, "mean_mm", ba_commands.jv.get_or_null(st, "mean"))
+        ba_commands.jv.set(mut entry, "p95_mm", ba_commands.jv.get_or_null(st, "p95"))
+        ba_commands.jv.set(mut entry, "vertex_count", ba_commands.jv.u64_v(vlen))
+        ba_commands.jv.set(mut reg_obj, s.regions[ri].0, move entry)
+    }
+    MetricsParts { a_to_b: a_to_b, b_to_a: b_to_a, per_region: reg_obj, symmetric: symmetric }
+}
+
+priv fn clearance_entry(was: Clearance, now: Clearance) -> std.json.Value {
+    let pair_items = Vec.new<std.json.Value>()
+    pair_items.push(ba_commands.jv.str_v(now.a))
+    pair_items.push(ba_commands.jv.str_v(now.b))
+    let pair_val = ba_commands.jv.list_v(move pair_items)
+    let obj = ba_commands.jv.obj()
+    ba_commands.jv.set(mut obj, "a_mm", ba_commands.jv.f64_v(was.gap))
+    ba_commands.jv.set(mut obj, "b_mm", ba_commands.jv.f64_v(now.gap))
+    ba_commands.jv.set(mut obj, "regions", move pair_val)
+    obj
+}
+
+priv fn pair_less(x: Clearance, y: Clearance) -> bool {
+    if !str_eq(x.a, y.a) {
+        return str_less(x.a, y.a)
+    }
+    str_less(x.b, y.b)
+}
+
+priv fn pair_eq(x: Clearance, y: Clearance) -> bool {
+    str_eq(x.a, y.a) && str_eq(x.b, y.b)
+}
+
+priv fn measure_frame(a: Mesh, b: Mesh, scale: f64, threshold: f64, mut total: TotalAcc) -> FrameMeasured {
+    let ab = b.distances(a.points.view_of(), scale)
+    let ba = a.distances(b.points.view_of(), scale)
+    let after = b.clearances(scale)
+    let before = a.clearances(scale)
+    let region_vals = Vec.new<(str, Vec<f64>)>()
+    for ri in 0..a.regions.len() {
+        let vals = Vec.new<f64>()
+        for vi in 0..a.regions[ri].1.vertices.len() {
+            let idx = a.regions[ri].1.vertices[vi]
+            vals.push(ab[idx])
+        }
+        region_vals.push((a.regions[ri].0.clone(), vals))
+    }
+    let samples = Samples { ab: ab, ba: ba, regions: region_vals }
+    if total.enabled {
+        total.samples.add(samples)
+    }
+    let parts = samples.metrics_parts()
+    let gaps_arr = ba_commands.jv.arr()
+    let crossings_arr = ba_commands.jv.arr()
+    let gaps_count = 0u64
+    let crossings_count = 0u64
+    let bi = 0u64
+    for ai in 0..after.len() {
+        while bi < before.len() && pair_less(before[bi], after[ai]) {
+            bi = bi + 1u64
+        }
+        if bi < before.len() && pair_eq(before[bi], after[ai]) {
+            if before[bi].gap <= threshold && after[ai].gap > threshold {
+                ba_commands.jv.push(mut gaps_arr, move clearance_entry(before[bi], after[ai]))
+                gaps_count = gaps_count + 1u64
+            }
+            if !before[bi].cross && after[ai].cross {
+                ba_commands.jv.push(mut crossings_arr, move clearance_entry(before[bi], after[ai]))
+                crossings_count = crossings_count + 1u64
+            }
+        }
+    }
+    FrameMeasured {
+        a_to_b_mm: parts.a_to_b,
+        b_to_a_mm: parts.b_to_a,
+        per_region: parts.per_region,
+        symmetric_mm: parts.symmetric,
+        gaps_arr: gaps_arr,
+        crossings_arr: crossings_arr,
+        gaps_count: gaps_count,
+        crossings_count: crossings_count,
+    }
+}
+
+priv fn run_one_view(
+    mut scratch: ba_commands.core.mesh.compare_helpers.RasterScratch,
+    cam: ba_commands.core.mesh.compare_helpers.Camera,
+    a: Mesh,
+    b: Mesh,
+    res: u64,
+    scale: f64,
+    threshold: f64,
+    need_heat: bool,
+    mut heat_img: ba_commands.codec.img.Rgba8,
+    x0: u32,
+    y0: u32,
+) -> (std.json.Value, u64, u64) {
+    let v = if need_heat {
+        scratch.measure_with_heat(cam, a.points.view_of(), a.faces.view_of(), b.points.view_of(), b.faces.view_of(), res, mut heat_img, x0.to_u64(), y0.to_u64())
+    } else {
+        scratch.measure(cam, a.points.view_of(), a.faces.view_of(), b.points.view_of(), b.faces.view_of(), res)
+    }
+    let changed = match ba_commands.jv.u64_at(v, "changed_silhouette_pixels") {
+        .Some(n) => n,
+        .None => 0u64,
+    }
+    let union = match ba_commands.jv.u64_at(v, "total_union_pixels") {
+        .Some(n) => n,
+        .None => 0u64,
+    }
+    (v, changed, union)
+}
+
+priv fn run_compare_inner(
+    mut ctx: ba_commands.state.CommandContext,
+    name_a: str,
+    handle_a: ba_commands.dom.Handle,
+    name_b: str,
+    handle_b: ba_commands.dom.Handle,
+    sel: RegionSelection,
+    frames: Vec<i32>,
+    asked: bool,
+    scale: f64,
+    threshold: f64,
+    resolution: u64,
+    has_requested: bool,
+    req_cams: Vec<ba_commands.core.mesh.compare_helpers.Camera>,
+    need_heat: bool,
+    hm_width: u32,
+    hm_height: u32,
+    mut heat_img: ba_commands.codec.img.Rgba8,
+) -> Result<CompareAgg, ba_protocol.CommandError> {
+    let rows = Vec.new<std.json.Value>()
+    let gaps_total = 0u64
+    let crossings_total = 0u64
+    let changed_total = 0u64
+    let union_total = 0u64
+    let total = TotalAcc { enabled: frames.len() > 1u64, samples: Samples.new() }
+    let scratch = ba_commands.core.mesh.compare_helpers.RasterScratch.new()
+    for fi in 0..frames.len() {
+        let frame_val = frames[fi]
+        if asked {
+            match ctx.engine.frame_set(frame_val) {
+                .Ok => {},
+                .Err(e) => return .Err(ba_commands.core.support.shim(e)),
+            }
+        }
+        let ma = read_mesh(ctx.engine, name_a, handle_a, sel)?
+        let mb = read_mesh(ctx.engine, name_b, handle_b, sel)?
+        let fm = measure_frame(ma, mb, scale, threshold, mut total)
+        gaps_total = gaps_total + fm.gaps_count
+        crossings_total = crossings_total + fm.crossings_count
+        let images = ba_commands.jv.arr()
+        let row_index = rows.len()
+        let y0 = (row_index * resolution).to_u32()
+        if has_requested {
+            for j in 0..req_cams.len() {
+                let x0 = (j * resolution).to_u32()
+                let view_res = run_one_view(mut scratch, req_cams[j], ma, mb, resolution, scale, threshold, need_heat, mut heat_img, x0, y0)
+                changed_total = changed_total + view_res.1
+                union_total = union_total + view_res.2
+                ba_commands.jv.push(mut images, move view_res.0)
+            }
+        } else {
+            let framed = ba_commands.core.mesh.compare_helpers.framing(ma.solid.points, mb.solid.points)
+            for j in 0..framed.len() {
+                let x0 = (j * resolution).to_u32()
+                let view_res = run_one_view(mut scratch, framed[j], ma, mb, resolution, scale, threshold, need_heat, mut heat_img, x0, y0)
+                changed_total = changed_total + view_res.1
+                union_total = union_total + view_res.2
+                ba_commands.jv.push(mut images, move view_res.0)
+            }
+        }
+        let row = ba_commands.jv.obj()
+        ba_commands.jv.set(mut row, "a_to_b_mm", move fm.a_to_b_mm)
+        ba_commands.jv.set(mut row, "b_to_a_mm", move fm.b_to_a_mm)
+        ba_commands.jv.set(mut row, "frame", ba_commands.jv.i64_v(frame_val.to_i64()))
+        ba_commands.jv.set(mut row, "new_crossings", move fm.crossings_arr)
+        ba_commands.jv.set(mut row, "new_gaps", move fm.gaps_arr)
+        ba_commands.jv.set(mut row, "per_region", move fm.per_region)
+        ba_commands.jv.set(mut row, "symmetric_mm", move fm.symmetric_mm)
+        ba_commands.jv.set(mut row, "views", move images)
+        rows.push(row)
+    }
+    .Ok(CompareAgg {
+        rows: rows,
+        gaps: gaps_total,
+        crossings: crossings_total,
+        changed: changed_total,
+        union: union_total,
+        total: total,
+    })
+}
+
+priv fn restore_hidden(mut ctx: ba_commands.state.CommandContext, saved: Vec<(u64, bool, bool)>) {
+    for i in 0..saved.len() {
+        let idx = saved[i].0
+        let hv = saved[i].1
+        let hr = saved[i].2
+        if idx < ctx.engine.doc.objects.len() {
+            ctx.engine.doc.objects[idx].hide_viewport = hv
+            ctx.engine.doc.objects[idx].hide_render = hr
+        }
+    }
+}
+
+priv fn run_compare(
+    mut ctx: ba_commands.state.CommandContext,
+    name_a: str,
+    handle_a: ba_commands.dom.Handle,
+    name_b: str,
+    handle_b: ba_commands.dom.Handle,
+    sel: RegionSelection,
+    frames: Vec<i32>,
+    asked: bool,
+    scale: f64,
+    threshold: f64,
+    resolution: u64,
+    has_requested: bool,
+    req_cams: Vec<ba_commands.core.mesh.compare_helpers.Camera>,
+    need_heat: bool,
+    hm_width: u32,
+    hm_height: u32,
+    mut heat_img: ba_commands.codec.img.Rgba8,
+) -> Result<CompareAgg, ba_protocol.CommandError> {
+    let orig_frame = ctx.engine.frame()
+    let orig_sub = ctx.engine.subframe()
+    let saved = Vec.new<(u64, bool, bool)>()
+    for which in 0..2u64 {
+        let nm = if which == 0u64 { name_a } else { name_b }
+        match ctx.engine.object_idx(nm) {
+            .Some(idx) => {
+                let dup = false
+                for k in 0..saved.len() {
+                    if saved[k].0 == idx {
+                        dup = true
+                    }
+                }
+                if !dup && idx < ctx.engine.doc.objects.len() {
+                    let hv = ctx.engine.doc.objects[idx].hide_viewport
+                    let hr = ctx.engine.doc.objects[idx].hide_render
+                    saved.push((idx, hv, hr))
+                    ctx.engine.doc.objects[idx].hide_viewport = false
+                    ctx.engine.doc.objects[idx].hide_render = false
+                }
+            },
+            .None => {},
+        }
+    }
+    let res = run_compare_inner(mut ctx, name_a, handle_a, name_b, handle_b, sel, frames, asked, scale, threshold, resolution, has_requested, req_cams, need_heat, hm_width, hm_height, mut heat_img)
+    restore_hidden(mut ctx, saved)
+    match res {
+        .Ok(agg) => {
+            if asked {
+                match ctx.engine.frame_set_subframe(orig_frame, orig_sub) {
+                    .Ok => {},
+                    .Err(e) => return .Err(ba_commands.core.support.shim(e)),
+                }
+            }
+            .Ok(agg)
+        },
+        .Err(e) => {
+            if asked {
+                match ctx.engine.frame_set_subframe(orig_frame, orig_sub) {
+                    .Ok => {},
+                    .Err(_e) => {},
+                }
+            }
+            .Err(e)
+        },
+    }
+}
+
+priv fn unit_scale_mm(engine: ba_commands.dom.NativeEngine) -> f64 {
+    let scale = 1.0
+    match engine.active_scene_data() {
+        .Ok(sc) => {
+            if !str_eq(sc.unit_system, "NONE") && sc.unit_system.len() > 0u64 {
+                let us = sc.unit_scale.to_f64()
+                if std.f64.is_finite(us) && us > 0.0 {
+                    scale = us
+                }
+            }
+        },
+        .Err(_e) => {},
+    }
+    1000.0 * scale
+}
+
+priv fn heatmap_dimensions(frames: u64, views: u64, resolution: u64) -> Result<(u32, u32), ba_protocol.CommandError> {
+    let width64 = match ba_commands.jv.mul_u64(views, resolution) {
+        .Some(v) => v,
+        .None => return .Err(ba_commands.jv.err_val("heatmap dimensions overflow")),
+    }
+    let height64 = match ba_commands.jv.mul_u64(frames, resolution) {
+        .Some(v) => v,
+        .None => return .Err(ba_commands.jv.err_val("heatmap dimensions overflow")),
+    }
+    if width64 > 4294967295u64 || height64 > 4294967295u64 {
+        return .Err(ba_commands.jv.err_val("heatmap dimensions overflow"))
+    }
+    let pixels = match ba_commands.jv.mul_u64(width64, height64) {
+        .Some(v) => v,
+        .None => return .Err(ba_commands.jv.err_val("heatmap dimensions overflow")),
+    }
+    match ba_commands.jv.mul_u64(pixels, 3u64) {
+        .Some(_v) => {},
+        .None => return .Err(ba_commands.jv.err_val("heatmap dimensions overflow")),
+    }
+    match ba_commands.jv.mul_u64(pixels, 4u64) {
+        .Some(_v) => {},
+        .None => return .Err(ba_commands.jv.err_val("heatmap dimensions overflow")),
+    }
+    .Ok((width64.to_u32(), height64.to_u32()))
+}
+
+priv fn destination(raw: str) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let dest = match ba_commands.path.absolutize(raw) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err(unwritable_c(msg)),
+    }
+    if ba_commands.path.exists(dest) || ba_commands.path.is_symlink(dest) {
+        match ba_commands.path.physical(dest) {
+            .Ok(p) => {
+                dest = p
+            },
+            .Err(_e) => return .Err(unwritable_c("cannot resolve destination path")),
+        }
+    }
+    if ba_commands.path.exists(dest) && !ba_commands.path.is_file(dest) {
+        return .Err(unwritable_c("${dest} is not a regular file"))
+    }
+    match ba_commands.file_rollback.file_identity(dest) {
+        .Some(ids) => {
+            let nlink = ids.2
+            if nlink > 1u64 {
+                return .Err(unwritable_c("destination has multiple hard links"))
+            }
+        },
+        .None => {},
+    }
+    .Ok(dest)
+}
+
+priv fn publish(mut ctx: ba_commands.state.CommandContext, path: str, data: [u8]) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let tracked = match ctx.state.before_file_write(path, ctx.config.file_rollback_max_bytes) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(e),
+    }
+    let write_result: Result<(), ba_protocol.CommandError> = .Ok(())
+    match ba_commands.path.ensure_parent(path) {
+        .Ok => {
+            match ba_commands.path.write_atomic(path, data, "cm-heat") {
+                .Ok => {},
+                .Err(_e) => {
+                    write_result = .Err(unwritable_c("cannot write heatmap"))
+                },
+            }
+        },
+        .Err(_e) => {
+            write_result = .Err(unwritable_c("cannot create output directory"))
+        },
+    }
+    match tracked {
+        .Some(key) => {
+            ctx.state.after_file_write(key)
+        },
+        .None => {},
+    }
+    write_result
+}
+
+pub fn handle(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let start = std.sys.Clock.now()
+    let resolution = if ba_commands.jv.has(params, "resolution") {
+        match ba_commands.jv.i64_at(params, "resolution") {
+            .Some(n) => {
+                if n < 8i64 || n > 4096i64 {
+                    return .Err(ba_commands.jv.err_val("resolution must be a whole number from 8 to 4096"))
+                }
+                n.to_u64()
+            },
+            .None => return .Err(ba_commands.jv.err_val("resolution must be a whole number from 8 to 4096")),
+        }
+    } else {
+        512u64
+    }
+    let threshold = if ba_commands.jv.has(params, "gap_threshold_mm") {
+        match ba_commands.jv.f64_at(params, "gap_threshold_mm") {
+            .Some(mm) => {
+                if !(mm >= 0.0) {
+                    return .Err(ba_commands.jv.err_val("gap_threshold_mm must be a number of at least 0"))
+                }
+                mm
+            },
+            .None => return .Err(ba_commands.jv.err_val("gap_threshold_mm must be a number of at least 0")),
+        }
+    } else {
+        2.0
+    }
+    let has_path = false
+    let heat_path = ""
+    match ba_commands.jv.str_at(params, "heatmap_out") {
+        .Some(s) => {
+            has_path = true
+            heat_path = destination(s)?
+        },
+        .None => {},
+    }
+    let name_a = ""
+    match ba_commands.jv.str_at(params, "a") {
+        .Some(s) => {
+            name_a = s
+        },
+        .None => {},
+    }
+    let name_b = ""
+    match ba_commands.jv.str_at(params, "b") {
+        .Some(s) => {
+            name_b = s
+        },
+        .None => {},
+    }
+    let handle_a = mesh_object(ctx.engine, name_a)?
+    let handle_b = mesh_object(ctx.engine, name_b)?
+    let listed = false
+    let frames = Vec.new<i32>()
+    let fv = ba_commands.jv.get_or_null(params, "frames")
+    let fenc = ba_commands.jv.encode(fv)
+    if fenc.len() > 0u64 && fenc.byte(0u64) == '[' {
+        listed = true
+        let items = ba_commands.jv.items(fv)
+        for item in items {
+            match parse_frame_value(item) {
+                .Some(f) => frames.push(f),
+                .None => return .Err(ba_commands.jv.err_val("expected integer frame")),
+            }
+        }
+    } else {
+        frames.push(ctx.engine.frame())
+    }
+    let req_cams = Vec.new<ba_commands.core.mesh.compare_helpers.Camera>()
+    let has_requested = false
+    let vv = ba_commands.jv.get_or_null(params, "views")
+    let venc = ba_commands.jv.encode(vv)
+    if venc.len() > 0u64 && venc.byte(0u64) == '[' {
+        has_requested = true
+        let items = ba_commands.jv.items(vv)
+        let cams = ba_commands.core.mesh.compare_helpers.requested(items.view_of())?
+        req_cams = cams
+    }
+    let views_count = if has_requested { req_cams.len() } else { 3u64 }
+    if frames.len() == 0u64 || views_count == 0u64 {
+        return .Err(ba_commands.jv.err_val("empty frames or views"))
+    }
+    let sel = parse_region_selection(params)
+    let hm_width = 0u32
+    let hm_height = 0u32
+    let heat_img = ba_commands.codec.img.Rgba8.new(1u32, 1u32)
+    if has_path {
+        let dims = heatmap_dimensions(frames.len(), views_count, resolution)?
+        hm_width = dims.0
+        hm_height = dims.1
+        heat_img = ba_commands.codec.img.Rgba8.new(hm_width, hm_height)
+    }
+    let scale = unit_scale_mm(ctx.engine)
+    let agg = run_compare(mut ctx, name_a, handle_a, name_b, handle_b, sel, frames, listed, scale, threshold, resolution, has_requested, req_cams, has_path, hm_width, hm_height, mut heat_img)?
+    if has_path {
+        let cap = hm_width.to_u64() * hm_height.to_u64() * 3u64
+        let rgb = Vec.with_capacity<u8>(cap)
+        for y in 0..hm_height {
+            for x in 0..hm_width {
+                let px = heat_img.get_px(x, y)
+                rgb.push(px[0])
+                rgb.push(px[1])
+                rgb.push(px[2])
+            }
+        }
+        let png = match ba_commands.codec.img.encode_png_rgb8(hm_width, hm_height, rgb.view_of()) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(ba_commands.jv.err_val(e)),
+        }
+        publish(mut ctx, heat_path, png.view_of())?
+    }
+    let summary = ba_commands.jv.obj()
+    let sil = ba_commands.core.mesh.compare_helpers.iou_from_union_changed(agg.union, agg.changed)
+    if agg.total.enabled {
+        let parts = agg.total.samples.metrics_parts()
+        ba_commands.jv.set(mut summary, "a_to_b_mm", move parts.a_to_b)
+        ba_commands.jv.set(mut summary, "b_to_a_mm", move parts.b_to_a)
+        ba_commands.jv.set(mut summary, "new_crossings", ba_commands.jv.u64_v(agg.crossings))
+        ba_commands.jv.set(mut summary, "new_gaps", ba_commands.jv.u64_v(agg.gaps))
+        ba_commands.jv.set(mut summary, "per_region", move parts.per_region)
+        ba_commands.jv.set(mut summary, "silhouette_iou", ba_commands.jv.f64_v(sil))
+        ba_commands.jv.set(mut summary, "symmetric_mm", move parts.symmetric)
+    } else {
+        let a_to_b = ba_commands.jv.get_or_null(agg.rows[0u64], "a_to_b_mm")
+        let b_to_a = ba_commands.jv.get_or_null(agg.rows[0u64], "b_to_a_mm")
+        let per_region = ba_commands.jv.get_or_null(agg.rows[0u64], "per_region")
+        let symmetric = ba_commands.jv.get_or_null(agg.rows[0u64], "symmetric_mm")
+        ba_commands.jv.set(mut summary, "a_to_b_mm", move a_to_b)
+        ba_commands.jv.set(mut summary, "b_to_a_mm", move b_to_a)
+        ba_commands.jv.set(mut summary, "new_crossings", ba_commands.jv.u64_v(agg.crossings))
+        ba_commands.jv.set(mut summary, "new_gaps", ba_commands.jv.u64_v(agg.gaps))
+        ba_commands.jv.set(mut summary, "per_region", move per_region)
+        ba_commands.jv.set(mut summary, "silhouette_iou", ba_commands.jv.f64_v(sil))
+        ba_commands.jv.set(mut summary, "symmetric_mm", move symmetric)
+    }
+    let frames_json = ba_commands.jv.arr()
+    for i in 0..agg.rows.len() {
+        ba_commands.jv.push(mut frames_json, move agg.rows[i].clone())
+    }
+    let elapsed = ba_commands.core.support.elapsed_ms(start)
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "elapsed_ms", ba_commands.jv.f64_v(elapsed))
+    ba_commands.jv.set(mut out, "frames", move frames_json)
+    if has_path {
+        ba_commands.jv.set(mut out, "heatmap_out", ba_commands.jv.str_v(heat_path))
+    }
+    ba_commands.jv.set(mut out, "summary", move summary)
+    .Ok(out)
+}

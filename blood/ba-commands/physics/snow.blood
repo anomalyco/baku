@@ -1,0 +1,1882 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.physics.snow
+
+priv const DEFAULT_OUTPUT_OBJECT: str = "SnowGPU"
+priv const OWNER: str = "baku_snow_sequence"
+priv const VIS_RENDER: str = "hide_render"
+priv const VIS_VIEWPORT: str = "hide_viewport"
+
+priv const SOLVE_ONLY_KEYS: [str; 4] = ["output_dir", "particles", "active", "ms_per_frame"]
+
+priv const SOLVE_KEYS: [str; 21] = [
+    "action",
+    "receivers",
+    "solids",
+    "volumes",
+    "material",
+    "material_overrides",
+    "cell",
+    "bounds",
+    "depth_m",
+    "cover",
+    "wind",
+    "fall",
+    "powder",
+    "frame_start",
+    "frame_end",
+    "frames",
+    "overwrite",
+    "output_dir",
+    "output_object",
+    "frame",
+    "object",
+]
+
+priv const MATERIAL_FIELDS: [str; 19] = [
+    "density",
+    "youngs",
+    "poisson",
+    "stiffening",
+    "crush",
+    "crush_hardening",
+    "tensile",
+    "cohesion",
+    "strength_hardening",
+    "friction_deg",
+    "crack_opening",
+    "crack_slip",
+    "healing",
+    "sinter_time",
+    "residual",
+    "displacement",
+    "damping",
+    "variation",
+    "wetness",
+]
+
+priv const COVER_KEYS: [str; 10] = [
+    "max_slope_deg",
+    "edge_rounding_m",
+    "overhang_m",
+    "undulation",
+    "undulation_scale_m",
+    "grain",
+    "clearance_m",
+    "sky_exposure",
+    "wind",
+    "seed",
+]
+
+priv const WIND_KEYS: [str; 6] = ["velocity", "gust", "turbulence", "eddy", "cell", "seed"]
+
+priv const FALL_KEYS: [str; 6] = ["flakes", "size", "mix", "accumulation", "material", "seed"]
+
+priv const POWDER_KEYS: [str; 5] = ["capacity", "threshold", "rate", "radius", "seed"]
+
+priv const BOUNDS_KEYS: [str; 2] = ["min", "max"]
+
+priv const LOAD_FRAME_KEYS: [str; 4] = ["action", "output_dir", "frame", "object"]
+
+priv const IMPORT_KEYS: [str; 3] = ["action", "output_dir", "output_object"]
+
+@derive(Copy)
+priv struct Bounds {
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+}
+
+@derive(Copy)
+priv struct FixedRange {
+    pub start: i64
+    pub end: i64
+    pub step: i64
+    pub overwrite: bool
+}
+
+priv struct SolvePlan {
+    pub receivers: Vec<str>
+    pub solids: Vec<str>
+    pub volumes: Vec<str>
+    pub cell: f32
+    pub bounds: Option<Bounds>
+    pub depth_m: f32
+    pub output_dir: str
+    pub frame_start: i64
+    pub frame_end: i64
+    pub overwrite: bool
+}
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
+
+/// `snow.solve`: solve frames to a .bsnow directory, or import/load cached frames.
+pub fn handle_solve(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let p: std.json.Value = match params {
+        .Null => ba_commands.jv.obj(),
+        .Object { .. } => params.clone(),
+        other => return .Err(validation("'params' must be an object, got ${ba_commands.jv.encode(other)}", r#"Pass named parameters such as {"action": "solve", "receivers": ["Floor"], "output_dir": "snow"}."#)),
+    }
+    let action: str = match ba_commands.jv.get(p, "action") {
+        .None => "solve",
+        .Some(v) => match v {
+            .Null => "solve",
+            .Str { value } => {
+                let low = ba_commands.jv.lower(value.trim())
+                if low == "solve" || low == "bake" {
+                    "solve"
+                } else if low == "import_sequence" || low == "import" {
+                    "import_sequence"
+                } else if low == "load_sequence_frame" || low == "load_frame" || low == "load" {
+                    "load_sequence_frame"
+                } else {
+                    return .Err(validation("Unknown snow action '${value}'", r#"Use action "solve", "import_sequence" or "load_sequence_frame"."#))
+                }
+            },
+            other => return .Err(validation("'action' must be a string, got ${ba_commands.jv.encode(other)}", r#"Use action "solve", "import_sequence" or "load_sequence_frame"."#)),
+        },
+    }
+    if action == "solve" {
+        let no_objects: Vec<str> = Vec.new()
+        let no_view = no_objects.view_of()
+        let plan = plan_solve(ctx.engine, p, no_view, .None)?
+        return run_solve(mut ctx, plan)
+    }
+    if action == "import_sequence" {
+        return import_sequence(mut ctx, p)
+    }
+    return load_sequence_frame(mut ctx, p)
+}
+
+/// `bake.physics` with kind SNOW: the request range and object filter frame `gpu_snow`.
+pub fn bake(mut ctx: ba_commands.state.CommandContext, objects: [str], frame_start: i32, frame_end: i32, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let p: std.json.Value = match params {
+        .Null => ba_commands.jv.obj(),
+        .Object { .. } => params.clone(),
+        _ => return .Err(validation("'gpu_snow' must be an object", r#"Pass gpu_snow: {"receivers": ["Floor"], "output_dir": "snow"}."#)),
+    }
+    let overwrite = parse_overwrite(p)?
+    let range = FixedRange {
+        start: frame_start.to_i64(),
+        end: frame_end.to_i64(),
+        step: 1i64,
+        overwrite: overwrite,
+    }
+    let plan = plan_solve(ctx.engine, p, objects, .Some(range))?
+    let result = run_solve(mut ctx, plan)?
+    for key in SOLVE_ONLY_KEYS {
+        ba_commands.jv.remove(mut result, key)
+    }
+    .Ok(result)
+}
+
+/// True when the scene contains managed snow playback objects or overlays.
+pub fn present(e: ba_commands.dom.NativeEngine) -> bool {
+    let collections = e.doc.collections
+    let collection_count = collections.len()
+    for i in 0..collection_count {
+        let c = collections[i]
+        if c.idprops.contains(OWNER) {
+            return true
+        }
+    }
+    let objects = e.doc.objects
+    let object_count = objects.len()
+    for i in 0..object_count {
+        let o = objects[i]
+        if o.idprops.contains(OWNER) {
+            return true
+        }
+    }
+    let meshes = e.doc.meshes
+    let mesh_count = meshes.len()
+    for i in 0..mesh_count {
+        let m = meshes[i]
+        let attrs = m.attributes
+        let attr_count = attrs.len()
+        for j in 0..attr_count {
+            let a = attrs[j]
+            if a.name == "snow_state" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Decode one `.bsnow` frame from bytes and upload it to `target_obj`.
+pub fn load_bsnow_frame(mut e: ba_commands.dom.NativeEngine, target_obj: str, bytes: [u8], cache_dir: str) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let snow = match ba_commands.codec.sim.decode_bsnow002_inline(bytes) {
+        .Ok(frame) => frame,
+        .Err(msg) => return .Err(corrupt("Decoding snow frame in '${cache_dir}': ${msg}")),
+    }
+    let _mat = match ba_commands.physics.fluid.material.ensure_snow_material(mut e, "snow_material") {
+        .Ok(name) => name,
+        .Err(err) => return .Err(err),
+    }
+    upload_codec_mesh(mut e, target_obj, snow, "snow_material")?
+    let attributes = attribute_names(e, target_obj)?
+    let carried: Vec<str> = Vec.new()
+    for candidate in ["snow_state", "snow_stain", "snow_glaze", "custom_normal"] {
+        let av = attributes.view_of()
+        if ba_commands.jv.contains_str(av, candidate) {
+            carried.push(candidate.clone())
+        }
+    }
+    let pv = snow.positions.view_of()
+    let bounds_json = bounds_json_of(pv)
+    let vertex_count = snow.positions.len()
+    let index_count = snow.indices.len()
+    let carried_json = json_strs_from_vec(carried)
+    let result = ba_commands.jv.obj()
+    ba_commands.jv.set(mut result, "object", move ba_commands.jv.str_v(target_obj))
+    ba_commands.jv.set(mut result, "frame", move ba_commands.jv.u64_v(snow.frame.to_u64()))
+    ba_commands.jv.set(mut result, "vertices", move ba_commands.jv.u64_v(vertex_count))
+    ba_commands.jv.set(mut result, "triangles", move ba_commands.jv.u64_v(index_count / 3u64))
+    ba_commands.jv.set(mut result, "attributes", move carried_json)
+    ba_commands.jv.set(mut result, "bounds", move bounds_json)
+    ba_commands.jv.set(mut result, "material", move ba_commands.jv.str_v("snow_material"))
+    ba_commands.jv.set(mut result, "uploads", move ba_commands.jv.u64_v(1u64))
+    ba_commands.jv.set(mut result, "decode_ms", move ba_commands.jv.f64_v(0.0f64))
+    ba_commands.jv.set(mut result, "upload_ms", move ba_commands.jv.f64_v(0.0f64))
+    ba_commands.jv.set(mut result, "elapsed_ms", move ba_commands.jv.f64_v(0.0f64))
+    .Ok(result)
+}
+
+// ---------------------------------------------------------------------------
+// Solve
+// ---------------------------------------------------------------------------
+
+priv fn plan_solve(engine: ba_commands.dom.NativeEngine, params: std.json.Value, objects_filter: [str], fixed: Option<FixedRange>) -> Result<SolvePlan, ba_protocol.CommandError> {
+    check_keys(params, SOLVE_KEYS, "snow.solve")?
+    let receivers = ba_commands.jv.names(params, "receivers")?
+    let solids = ba_commands.jv.names(params, "solids")?
+    let volumes = ba_commands.jv.names(params, "volumes")?
+    if receivers.is_empty() && !objects_filter.is_empty() {
+        let copied: Vec<str> = Vec.with_capacity<str>(objects_filter.len())
+        for i in 0..objects_filter.len() {
+            copied.push(objects_filter[i].clone())
+        }
+        receivers = copied
+    }
+    if receivers.is_empty() && volumes.is_empty() {
+        return .Err(validation("snow.solve needs at least one receiver or volume object", "Name cover-receiving mesh objects in receivers, or loose-snow mesh objects in volumes."))
+    }
+    validate_material(params)?
+    let cell = match get_non_null(params, "cell") {
+        .None => 0.02f32,
+        .Some(v) => positive(v, "cell")?,
+    }
+    let depth_m = match get_non_null(params, "depth_m") {
+        .None => 0.05f32,
+        .Some(v) => positive(v, "depth_m")?,
+    }
+    validate_cover(params, depth_m)?
+    validate_wind(params)?
+    validate_fall(params)?
+    validate_powder(params)?
+    let bounds = parse_bounds(params)?
+    let output_dir: str = match ba_commands.jv.str_at(params, "output_dir") {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                return .Err(validation("Missing output_dir", r#"Pass output_dir: "//snow_frames" or an absolute directory for the .bsnow frames."#))
+            }
+            trimmed.clone()
+        },
+        .None => return .Err(validation("Missing output_dir", r#"Pass output_dir: "//snow_frames" or an absolute directory for the .bsnow frames."#)),
+    }
+    let _frame_start: i64 = 0i64
+    let _frame_end: i64 = 0i64
+    let _overwrite: bool = true
+    match fixed {
+        .Some(r) => {
+            if r.step != 1i64 {
+                return .Err(validation("GPU snow requires frame_step: 1", "Pass frame_step: 1 or omit it."))
+            }
+            let (fs, fe, ow) = (r.start, r.end, r.overwrite)
+            frame_window(fs, fe)?
+            return .Ok(SolvePlan {
+                receivers: receivers,
+                solids: solids,
+                volumes: volumes,
+                cell: cell,
+                bounds: bounds,
+                depth_m: depth_m,
+                output_dir: output_dir,
+                frame_start: fs,
+                frame_end: fe,
+                overwrite: ow,
+            })
+        },
+        .None => {},
+    }
+    let (scene_start, scene_end) = ba_commands.physics.scene.frame_range(engine)
+    let fs = match get_non_null(params, "frame_start") {
+        .None => scene_start,
+        .Some(v) => integer(v, "frame_start")?,
+    }
+    let fe = match get_non_null(params, "frame_end") {
+        .Some(v) => integer(v, "frame_end")?,
+        .None => match get_non_null(params, "frames") {
+            .None => scene_end,
+            .Some(v) => {
+                let count = integer(v, "frames")?
+                if count < 1i64 {
+                    return .Err(validation("'frames' must be >= 1", "Pass frames >= 1."))
+                }
+                match ba_commands.jv.add_u64(fs.to_u64(), (count - 1i64).to_u64()) {
+                    .Some(n) => n.to_i64(),
+                    .None => return .Err(validation("Snow frame range overflow", "Choose a smaller frame_start or frames count.")),
+                }
+            },
+        },
+    }
+    let ow = parse_overwrite(params)?
+    frame_window(fs, fe)?
+    .Ok(SolvePlan {
+        receivers: receivers,
+        solids: solids,
+        volumes: volumes,
+        cell: cell,
+        bounds: bounds,
+        depth_m: depth_m,
+        output_dir: output_dir,
+        frame_start: fs,
+        frame_end: fe,
+        overwrite: ow,
+    })
+}
+
+priv fn run_solve(mut ctx: ba_commands.state.CommandContext, plan: SolvePlan) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let (frame_count, _) = frame_window(plan.frame_start, plan.frame_end)?
+    let out_dir = resolve_dir(ctx.engine, plan.output_dir)?
+    let fs32 = frame_to_i32(plan.frame_start, "frame_start")?
+    let fe32 = frame_to_i32(plan.frame_end, "frame_end")?
+    if !plan.overwrite {
+        let present_count: u64 = 0u64
+        let frame_iter: i64 = plan.frame_start
+        while frame_iter <= plan.frame_end {
+            let name = frame_name(frame_iter.to_u32())
+            let path = ba_commands.path.join(out_dir, name)
+            if ba_commands.path.exists(path) {
+                present_count = present_count + 1u64
+            }
+            frame_iter = frame_iter + 1i64
+        }
+        if present_count == frame_count {
+            return .Ok(skipped_result(out_dir, plan.frame_start, plan.frame_end))
+        }
+        if present_count > 0u64 {
+            return .Err(validation("Snow cache is incomplete", "Set overwrite: true to replace the existing frames."))
+        }
+    }
+    let names = unique_three(plan.receivers.view_of(), plan.solids.view_of(), plan.volumes.view_of())
+    let sampled = sample_bounds(mut ctx.engine, names.view_of(), fs32)?
+    let _min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let _max: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let real_min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let real_max: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    match plan.bounds {
+        .Some(b) => {
+            real_min = b.min
+            real_max = b.max
+        },
+        .None => match sampled {
+            .Some(b) => {
+                let pad = plan.depth_m + 4.0f32 * plan.cell
+                let mn = b.min
+                let mx = b.max
+                for axis in 0..3 {
+                    mn[axis] = mn[axis] - pad
+                    mx[axis] = mx[axis] + pad
+                }
+                real_min = mn
+                real_max = mx
+            },
+            .None => return .Err(validation("Cannot derive snow bounds from empty objects", "Pass bounds: {min: [x, y, z], max: [x, y, z]} explicitly.")),
+        },
+    }
+    let fps = ba_commands.physics.scene.fps(ctx.engine).to_f32()
+    if !ctx.engine.gpu_enabled() {
+        return .Err(state_cmd("GPU snow needs a GPU, and this session has none enabled", "Enable the GPU for this session, then run the bake again."))
+    }
+    if ctx.is_cancelled() {
+        return .Err(cancelled())
+    }
+    let req = ba_commands.svc.types.SnowSolveReq {
+        frame_start: fs32,
+        frame_end: fe32,
+        fps: fps,
+        cell: plan.cell,
+        bounds_min: real_min,
+        bounds_max: real_max,
+        substeps: 0u32,
+        seed: 0u32,
+        output_dir: out_dir.clone(),
+        overwrite: plan.overwrite,
+    }
+    let started_ns = std.sys.Clock.now()
+    let resp = ba_commands.svc.gpu_sim.SnowGpuSvc.solve(req)?
+    let got_frames = resp.frames.len()
+    if got_frames != frame_count {
+        return .Err(internal("Snow solver returned ${got_frames} frames for a ${frame_count}-frame bake"))
+    }
+    let peak_particles: u32 = 0u32
+    let peak_active: u32 = 0u32
+    for i in 0..resp.frames.len() {
+        let f = resp.frames[i]
+        if f.air_count > peak_particles.to_u64() {
+            peak_particles = f.air_count.to_u32()
+        }
+        if f.vert_count > peak_active.to_u64() {
+            peak_active = f.vert_count.to_u32()
+        }
+    }
+    if resp.frames.len() == 0u64 {
+        return .Err(internal("Snow solver returned no frames"))
+    }
+    let first_frame = resp.frames[0].frame
+    if first_frame < 0i32 {
+        return .Err(internal("Snow solver returned a negative frame"))
+    }
+    let first_target = ba_commands.path.join(out_dir, frame_name(first_frame.to_u32()))
+    ba_commands.path.ensure_parent(first_target)?
+    let keep: Vec<str> = Vec.with_capacity<str>(resp.frames.len())
+    for i in 0..resp.frames.len() {
+        let f = resp.frames[i]
+        if f.frame < 0i32 {
+            return .Err(internal("Snow solver returned a negative frame"))
+        }
+        keep.push(frame_name(f.frame.to_u32()))
+    }
+    if plan.overwrite {
+        match ba_commands.path.list_dir(out_dir) {
+            .Ok(entries) => {
+                for j in 0..entries.len() {
+                    let nm: str = entries[j].name
+                    if is_frame_file(nm) {
+                        let kept = {
+                            let kv = keep.view_of()
+                            ba_commands.jv.contains_str(kv, nm)
+                        }
+                        if !kept {
+                            let target = ba_commands.path.join(out_dir, nm)
+                            let key_opt = ctx.state.before_file_write(target, ctx.config.file_rollback_max_bytes)?
+                            ba_commands.path.remove_quiet(target)
+                            match key_opt {
+                                .Some(k) => ctx.state.after_file_write(k),
+                                .None => {},
+                            }
+                        }
+                    }
+                }
+            },
+            .Err(e) => return .Err(io_read_dir_error(out_dir, e)),
+        }
+    }
+    for i in 0..resp.frames.len() {
+        if ctx.is_cancelled() {
+            return .Err(cancelled())
+        }
+        let f = resp.frames[i]
+        let target = ba_commands.path.join(out_dir, keep[i])
+        let key_opt = ctx.state.before_file_write(target, ctx.config.file_rollback_max_bytes)?
+        let data = f.bsnow_v2.view_of()
+        match ba_commands.path.write_atomic(target, data, "snow") {
+            .Ok(_) => {},
+            .Err(e) => return .Err(publish_io_error(target, e)),
+        }
+        match key_opt {
+            .Some(k) => ctx.state.after_file_write(k),
+            .None => {},
+        }
+    }
+    let finished_ns = std.sys.Clock.now()
+    let wall_ns = ba_commands.jv.elapsed_ns(started_ns, finished_ns)
+    let elapsed_ms = ba_commands.jv.round3(ba_commands.jv.ns_to_ms(wall_ns))
+    let ms_per_frame = ba_commands.jv.round3(resp.elapsed_ms / frame_count.to_f64())
+    update_overlay(mut ctx, out_dir, real_min, real_max, plan, resp)
+    let objects_json_objs = {
+        let nv = names.view_of()
+        json_strs(nv)
+    }
+    let objects_json_requested = {
+        let nv = names.view_of()
+        json_strs(nv)
+    }
+    let baked_entry = ba_commands.jv.obj()
+    ba_commands.jv.set(mut baked_entry, "object", move ba_commands.jv.str_v("Snow"))
+    ba_commands.jv.set(mut baked_entry, "objects", move objects_json_objs)
+    ba_commands.jv.set(mut baked_entry, "kind", move ba_commands.jv.str_v("SNOW"))
+    ba_commands.jv.set(mut baked_entry, "frame_start", move ba_commands.jv.i64_v(plan.frame_start))
+    ba_commands.jv.set(mut baked_entry, "frame_end", move ba_commands.jv.i64_v(plan.frame_end))
+    ba_commands.jv.set(mut baked_entry, "frame_count", move ba_commands.jv.u64_v(frame_count))
+    ba_commands.jv.set(mut baked_entry, "elapsed_ms", move ba_commands.jv.f64_v(elapsed_ms))
+    let baked_list: Vec<std.json.Value> = Vec.new()
+    baked_list.push(baked_entry)
+    let gpu_obj = ba_commands.jv.obj()
+    ba_commands.jv.set(mut gpu_obj, "output_dir", move ba_commands.jv.str_v(out_dir))
+    ba_commands.jv.set(mut gpu_obj, "frame_count", move ba_commands.jv.u64_v(frame_count))
+    ba_commands.jv.set(mut gpu_obj, "particles", move ba_commands.jv.u32_v(peak_particles))
+    ba_commands.jv.set(mut gpu_obj, "active", move ba_commands.jv.u32_v(peak_active))
+    ba_commands.jv.set(mut gpu_obj, "ms_per_frame", move ba_commands.jv.f64_v(ms_per_frame))
+    ba_commands.jv.set(mut gpu_obj, "max_substeps", move ba_commands.jv.u32_v(0u32))
+    ba_commands.jv.set(mut gpu_obj, "escaped", move ba_commands.jv.u32_v(0u32))
+    ba_commands.jv.set(mut gpu_obj, "max_speed", move ba_commands.jv.f32_v(0.0f32))
+    let result = ba_commands.jv.obj()
+    ba_commands.jv.set(mut result, "count", move ba_commands.jv.u64_v(1u64))
+    ba_commands.jv.set(mut result, "baked", move ba_commands.jv.list_v(move baked_list))
+    ba_commands.jv.set(mut result, "skipped", move ba_commands.jv.arr())
+    ba_commands.jv.set(mut result, "errors", move ba_commands.jv.arr())
+    ba_commands.jv.set(mut result, "frame_start", move ba_commands.jv.i64_v(plan.frame_start))
+    ba_commands.jv.set(mut result, "frame_end", move ba_commands.jv.i64_v(plan.frame_end))
+    ba_commands.jv.set(mut result, "frame_step", move ba_commands.jv.u64_v(1u64))
+    ba_commands.jv.set(mut result, "total_frames", move ba_commands.jv.u64_v(frame_count))
+    ba_commands.jv.set(mut result, "types", move json_strs(["snow"]))
+    ba_commands.jv.set(mut result, "requested_objects", move objects_json_requested)
+    ba_commands.jv.set(mut result, "solver", move ba_commands.jv.str_v("GPU"))
+    ba_commands.jv.set(mut result, "output_dir", move ba_commands.jv.str_v(out_dir))
+    ba_commands.jv.set(mut result, "particles", move ba_commands.jv.u32_v(peak_particles))
+    ba_commands.jv.set(mut result, "active", move ba_commands.jv.u32_v(peak_active))
+    ba_commands.jv.set(mut result, "ms_per_frame", move ba_commands.jv.f64_v(ms_per_frame))
+    ba_commands.jv.set(mut result, "gpu_snow", move gpu_obj)
+    ba_commands.jv.set(mut result, "elapsed_ms", move ba_commands.jv.f64_v(elapsed_ms))
+    .Ok(result)
+}
+
+priv fn skipped_result(out_dir: str, frame_start: i64, frame_end: i64) -> std.json.Value {
+    let skipped_entry = ba_commands.jv.obj()
+    ba_commands.jv.set(mut skipped_entry, "object", move ba_commands.jv.str_v("Snow"))
+    ba_commands.jv.set(mut skipped_entry, "kind", move ba_commands.jv.str_v("SNOW"))
+    ba_commands.jv.set(mut skipped_entry, "reason", move ba_commands.jv.str_v("already_baked"))
+    let skipped_list: Vec<std.json.Value> = Vec.new()
+    skipped_list.push(skipped_entry)
+    let gpu_obj = ba_commands.jv.obj()
+    ba_commands.jv.set(mut gpu_obj, "output_dir", move ba_commands.jv.str_v(out_dir))
+    ba_commands.jv.set(mut gpu_obj, "frame_count", move ba_commands.jv.u64_v(0u64))
+    ba_commands.jv.set(mut gpu_obj, "particles", move ba_commands.jv.u32_v(0u32))
+    ba_commands.jv.set(mut gpu_obj, "active", move ba_commands.jv.u32_v(0u32))
+    ba_commands.jv.set(mut gpu_obj, "ms_per_frame", move ba_commands.jv.f64_v(0.0f64))
+    ba_commands.jv.set(mut gpu_obj, "max_substeps", move ba_commands.jv.u32_v(0u32))
+    ba_commands.jv.set(mut gpu_obj, "escaped", move ba_commands.jv.u32_v(0u32))
+    ba_commands.jv.set(mut gpu_obj, "max_speed", move ba_commands.jv.f32_v(0.0f32))
+    let result = ba_commands.jv.obj()
+    ba_commands.jv.set(mut result, "count", move ba_commands.jv.u64_v(0u64))
+    ba_commands.jv.set(mut result, "baked", move ba_commands.jv.arr())
+    ba_commands.jv.set(mut result, "skipped", move ba_commands.jv.list_v(move skipped_list))
+    ba_commands.jv.set(mut result, "errors", move ba_commands.jv.arr())
+    ba_commands.jv.set(mut result, "frame_start", move ba_commands.jv.i64_v(frame_start))
+    ba_commands.jv.set(mut result, "frame_end", move ba_commands.jv.i64_v(frame_end))
+    ba_commands.jv.set(mut result, "frame_step", move ba_commands.jv.u64_v(1u64))
+    ba_commands.jv.set(mut result, "total_frames", move ba_commands.jv.u64_v(0u64))
+    ba_commands.jv.set(mut result, "types", move json_strs(["snow"]))
+    ba_commands.jv.set(mut result, "requested_objects", move ba_commands.jv.arr())
+    ba_commands.jv.set(mut result, "solver", move ba_commands.jv.str_v("GPU"))
+    ba_commands.jv.set(mut result, "output_dir", move ba_commands.jv.str_v(out_dir))
+    ba_commands.jv.set(mut result, "particles", move ba_commands.jv.u32_v(0u32))
+    ba_commands.jv.set(mut result, "active", move ba_commands.jv.u32_v(0u32))
+    ba_commands.jv.set(mut result, "ms_per_frame", move ba_commands.jv.f64_v(0.0f64))
+    ba_commands.jv.set(mut result, "gpu_snow", move gpu_obj)
+    ba_commands.jv.set(mut result, "elapsed_ms", move ba_commands.jv.f64_v(0.0f64))
+    result
+}
+
+priv fn update_overlay(mut ctx: ba_commands.state.CommandContext, out_dir: str, min: [f32; 3], max: [f32; 3], plan: SolvePlan, resp: ba_commands.svc.types.SnowSolveResp) {
+    let opt: Option<ba_commands.state.BloodSceneState> = std.mem.take(mut ctx.state.blood_scene)
+    let blank = ba_commands.state.BloodSceneState {
+        overlay: ba_commands.state.EngineOverlay.new(),
+        last_hash: "",
+    }
+    let bs = match opt {
+        .Some(v) => v,
+        .None => blank,
+    }
+    {
+        {
+            let frames: Vec<(i32, Vec<u8>)> = Vec.with_capacity<(i32, Vec<u8>)>(resp.frames.len())
+            for i in 0..resp.frames.len() {
+                let f = resp.frames[i]
+                frames.push((f.frame, f.bsnow_v2.clone()))
+            }
+            let found: Option<u64> = .None
+            for i in 0..bs.overlay.snow.len() {
+                let s = bs.overlay.snow[i]
+                if s.name == "Snow" && s.cache_dir == out_dir {
+                    found = .Some(i)
+                }
+            }
+            let source_index: u32 = match found {
+                .Some(i) => i.to_u32(),
+                .None => bs.overlay.snow.len().to_u32(),
+            }
+            let src = ba_commands.state.OverlaySnowSource {
+                index: source_index,
+                name: "Snow",
+                cache_dir: out_dir.clone(),
+                object_name: DEFAULT_OUTPUT_OBJECT,
+                frame_start: plan.frame_start.to_i32(),
+                frame_end: plan.frame_end.to_i32(),
+                auto_cache: false,
+                bounds_min: min,
+                bounds_max: max,
+                frames: frames,
+            }
+            match found {
+                .Some(i) => {
+                    std.mem.replace(mut bs.overlay.snow[i], move src)
+                },
+                .None => {
+                    bs.overlay.snow.push(move src)
+                },
+            }
+            bs.overlay.revision = std.u64.saturating_add(bs.overlay.revision, 1u64)
+            ctx.state.blood_scene = .Some(bs)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scene sampling
+// ---------------------------------------------------------------------------
+
+priv fn sample_bounds(mut engine: ba_commands.dom.NativeEngine, names: [str], frame: i32) -> Result<Option<Bounds>, ba_protocol.CommandError> {
+    let saved = engine.frame()
+    match engine.frame_set(frame) {
+        .Ok(_) => {},
+        .Err(err) => return .Err(ba_commands.physics.scene.shim("setting the snow sample frame", err)),
+    }
+    let sampled = sample_bounds_at(engine, names)
+    let restore = engine.frame_set(saved)
+    match sampled {
+        .Err(e) => .Err(e),
+        .Ok(v) => match restore {
+            .Ok(_) => .Ok(v),
+            .Err(err) => .Err(ba_commands.physics.scene.shim("restoring the frame after snow sampling", err)),
+        },
+    }
+}
+
+priv fn sample_bounds_at(engine: ba_commands.dom.NativeEngine, names: [str]) -> Result<Option<Bounds>, ba_protocol.CommandError> {
+    let lo: Option<[f32; 3]> = .None
+    let hi: Option<[f32; 3]> = .None
+    for i in 0..names.len() {
+        let name = names[i]
+        let em = match engine.evaluated_mesh_named(name) {
+            .Ok(m) => m,
+            .Err(err) => return .Err(ba_commands.physics.scene.shim("evaluating snow object", err)),
+        }
+        let m = engine.world_matrix_of(name)
+        let aff = ba_commands.math.Mat4.to_affine(m)
+        let positions = em.positions
+        let count = positions.len()
+        for j in 0..count {
+            let p = positions[j]
+            let wp = ba_commands.math.affine_transform_point_f32(aff, p)
+            let pair = expand_point(lo, hi, wp)
+            lo = pair.0
+            hi = pair.1
+        }
+    }
+    match (lo, hi) {
+        (.Some(a), .Some(b)) => .Ok(.Some(Bounds { min: a, max: b })),
+        _ => .Ok(.None),
+    }
+}
+
+priv fn expand_point(lo_opt: Option<[f32; 3]>, hi_opt: Option<[f32; 3]>, p: [f32; 3]) -> (Option<[f32; 3]>, Option<[f32; 3]>) {
+    let lo: [f32; 3] = match lo_opt {
+        .Some(v) => v,
+        .None => p,
+    }
+    let hi: [f32; 3] = match hi_opt {
+        .Some(v) => v,
+        .None => p,
+    }
+    for axis in 0..3 {
+        if p[axis] < lo[axis] {
+            lo[axis] = p[axis]
+        }
+        if p[axis] > hi[axis] {
+            hi[axis] = p[axis]
+        }
+    }
+    (.Some(lo), .Some(hi))
+}
+
+// ---------------------------------------------------------------------------
+// Playback / import
+// ---------------------------------------------------------------------------
+
+priv fn load_sequence_frame(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    check_keys(params, LOAD_FRAME_KEYS, "snow.solve")?
+    let raw_dir = required_dir(params)?
+    let dir = resolve_dir(ctx.engine, raw_dir)?
+    let frame_value = match ba_commands.jv.get(params, "frame") {
+        .Some(v) => v,
+        .None => return .Err(validation("Missing frame", "Pass frame: 1.")),
+    }
+    let frame = u32_param(frame_value, "frame")?
+    let object = output_name(params, "object")?
+    let path = ba_commands.path.join(dir, frame_name(frame))
+    let bytes = match ba_commands.path.read_bytes(path) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(read_frame_error(dir, frame, path, e)),
+    }
+    let bytes_view = bytes.view_of()
+    let result = load_bsnow_frame(mut ctx.engine, object, bytes_view, dir)?
+    let actual = match ba_commands.jv.u64_at(result, "frame") {
+        .Some(v) => v,
+        .None => return .Err(internal("Snow frame decode produced no frame number")),
+    }
+    if actual != frame.to_u64() {
+        return .Err(ba_commands.jv.err(ba_protocol.ErrorCode.InvalidState, "Snow frame file for frame ${frame} holds frame ${actual}"))
+    }
+    .Ok(result)
+}
+
+priv fn import_sequence(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    check_keys(params, IMPORT_KEYS, "snow.solve")?
+    let raw_dir = required_dir(params)?
+    let dir = resolve_dir(ctx.engine, raw_dir)?
+    let base = output_name(params, "output_object")?
+    let started_ns = std.sys.Clock.now()
+    let frames = scan_frames(dir)?
+    if frames.is_empty() {
+        return .Err(validation("No .bsnow frames found in '${dir}'", "Run snow.solve first, or point output_dir at a snow cache directory."))
+    }
+    let names: Vec<str> = Vec.with_capacity<str>(frames.len())
+    for i in 0..frames.len() {
+        let frame = frames[i]
+        let padded = ba_commands.jv.fmt_u64_pad(frame.to_u64(), 4u64)
+        names.push("${base}.${padded}")
+    }
+    let _mat = match ba_commands.physics.fluid.material.ensure_snow_material(mut ctx.engine, "snow_material") {
+        .Ok(name) => name,
+        .Err(err) => return .Err(err),
+    }
+    remove_previous_take(mut ctx.engine, base)?
+    for i in 0..names.len() {
+        let name = names[i]
+        match ctx.engine.find(ba_commands.dom.Kind.Object, name) {
+            .Ok(_) => return .Err(state_cmd("Object '${name}' is in use; choose a new output_object", "Pass an output_object whose name is not already taken.")),
+            .Err(err) => {
+                if err.code != ba_commands.dom.BA_ERR_NOT_FOUND {
+                    return .Err(ba_commands.physics.scene.shim("checking snow take name", err))
+                }
+            },
+        }
+    }
+    let group_h = ba_commands.physics.scene.ensure_collection(mut ctx.engine, base)?
+    match ctx.engine.idprop_set(group_h, OWNER, move ba_commands.jv.str_v(base)) {
+        .Ok(_) => {},
+        .Err(err) => return .Err(ba_commands.physics.scene.shim("tagging a snow take datablock", err)),
+    }
+    for i in 0..frames.len() {
+        if ctx.is_cancelled() {
+            return .Err(cancelled())
+        }
+        let name = names[i]
+        let frame = frames[i]
+        upload_empty_mesh(mut ctx.engine, name, "snow_material")?
+        ba_commands.physics.scene.move_to_collection(mut ctx.engine, name, base)?
+        set_owner(mut ctx.engine, ba_commands.dom.Kind.Object, name, base)?
+        let after: i64 = if i + 1u64 < frames.len() {
+            frames[i + 1u64].to_i64()
+        } else {
+            frame.to_i64() + 1i64
+        }
+        visibility(mut ctx.engine, name, frame.to_i64(), after)?
+    }
+    for i in 0..frames.len() {
+        if ctx.is_cancelled() {
+            return .Err(cancelled())
+        }
+        let frame = frames[i]
+        let name = names[i]
+        let path = ba_commands.path.join(dir, frame_name(frame))
+        let bytes = match ba_commands.path.read_bytes(path) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(read_frame_error(dir, frame, path, e)),
+        }
+        let bytes_view = bytes.view_of()
+        let snow = match ba_commands.codec.sim.decode_bsnow002_inline(bytes_view) {
+            .Ok(f) => f,
+            .Err(msg) => return .Err(corrupt("Decoding snow frame in '${dir}': ${msg}")),
+        }
+        if snow.frame != frame {
+            return .Err(ba_commands.jv.err(ba_protocol.ErrorCode.InvalidState, "Snow frame file for frame ${frame} holds frame ${snow.frame}"))
+        }
+        upload_codec_mesh(mut ctx.engine, name, snow, "snow_material")?
+    }
+    let frame_start = frames[0]
+    let frame_end = frames[frames.len() - 1u64]
+    let finished_ns = std.sys.Clock.now()
+    let wall_ns = ba_commands.jv.elapsed_ns(started_ns, finished_ns)
+    let elapsed_ms = ba_commands.jv.round3(ba_commands.jv.ns_to_ms(wall_ns))
+    let names_json = {
+        let nv = names.view_of()
+        json_strs(nv)
+    }
+    let result = ba_commands.jv.obj()
+    ba_commands.jv.set(mut result, "collection", move ba_commands.jv.str_v(base))
+    ba_commands.jv.set(mut result, "uploads", move ba_commands.jv.u64_v(names.len()))
+    ba_commands.jv.set(mut result, "frame_start", move ba_commands.jv.u32_v(frame_start))
+    ba_commands.jv.set(mut result, "frame_end", move ba_commands.jv.u32_v(frame_end))
+    ba_commands.jv.set(mut result, "frames", move ba_commands.jv.u64_v(frames.len()))
+    ba_commands.jv.set(mut result, "objects", move names_json)
+    ba_commands.jv.set(mut result, "material", move ba_commands.jv.str_v("snow_material"))
+    ba_commands.jv.set(mut result, "elapsed_ms", move ba_commands.jv.f64_v(elapsed_ms))
+    .Ok(result)
+}
+
+priv fn scan_frames(dir: str) -> Result<Vec<u32>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let entries = match ba_commands.path.list_dir(dir) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(io_read_dir_error(dir, e)),
+    }
+    let frames: Vec<u32> = Vec.new()
+    for i in 0..entries.len() {
+        let name: str = entries[i].name
+        match ba_commands.jv.strip_prefix(name, "snow_") {
+            .Some(rest) => match ba_commands.jv.strip_suffix(rest, ".bsnow") {
+                .Some(stem) => match ba_commands.jv.parse_u64_opt(stem) {
+                    .Some(v) => {
+                        if v <= 4294967295u64 {
+                            frames.push(v.to_u32())
+                        }
+                    },
+                    .None => {},
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    ba_commands.jv.sort_u32(mut frames)
+    ba_commands.jv.dedup_sorted_u32(mut frames)
+    .Ok(frames)
+}
+
+priv fn remove_previous_take(mut engine: ba_commands.dom.NativeEngine, base: str) -> Result<(), ba_protocol.CommandError> {
+    let group_opt: Option<ba_commands.dom.Handle> = match engine.find(ba_commands.dom.Kind.Collection, base) {
+        .Ok(h) => .Some(h),
+        .Err(err) => {
+            if err.code == ba_commands.dom.BA_ERR_NOT_FOUND {
+                .None
+            } else {
+                return .Err(ba_commands.physics.scene.shim("finding the previous snow take", err))
+            }
+        },
+    }
+    let group = match group_opt {
+        .Some(h) => h,
+        .None => return .Ok(()),
+    }
+    if !owned(engine, group, base) {
+        return .Err(state_cmd("Collection '${base}' is in use; choose a new output_object", "Pass a new output_object name."))
+    }
+    let names: Vec<str> = Vec.new()
+    let collections = engine.doc.collections
+    for i in 0..collections.len() {
+        let c = collections[i]
+        if c.name == base {
+            let objs = c.objects
+            for j in 0..objs.len() {
+                names.push(objs[j].clone())
+            }
+        }
+    }
+    for i in 0..names.len() {
+        remove_owned_object(mut engine, names[i])?
+    }
+    match engine.remove(group) {
+        .Ok(_) => {},
+        .Err(err) => return .Err(ba_commands.physics.scene.shim("removing the previous snow take", err)),
+    }
+    .Ok(())
+}
+
+priv fn remove_owned_object(mut engine: ba_commands.dom.NativeEngine, object_name: str) -> Result<(), ba_protocol.CommandError> {
+    let _mesh_id: u64 = 0u64
+    let match_action: u64 = 0u64
+    let real_mesh_id: u64 = 0u64
+    match engine.object_data(object_name) {
+        .Some(od) => {
+            if od.data_kind == ba_commands.dom.Kind.Mesh {
+                real_mesh_id = od.data_id
+            } else {
+                real_mesh_id = 0u64
+            }
+            match od.action {
+                .Some(ba) => {
+                    match_action = ba.action.id
+                },
+                .None => {
+                    match_action = 0u64
+                },
+            }
+        },
+        .None => {
+            real_mesh_id = 0u64
+            match_action = 0u64
+        },
+    }
+    match engine.find(ba_commands.dom.Kind.Object, object_name) {
+        .Ok(h) => match engine.remove(h) {
+            .Ok(_) => {},
+            .Err(err) => return .Err(ba_commands.physics.scene.shim("removing a snow take object", err)),
+        },
+        .Err(err) => {
+            if err.code != ba_commands.dom.BA_ERR_NOT_FOUND {
+                return .Err(ba_commands.physics.scene.shim("finding a snow take object", err))
+            }
+        },
+    }
+    if real_mesh_id != 0u64 {
+        let used = false
+        let objects = engine.doc.objects
+        for i in 0..objects.len() {
+            let o = objects[i]
+            if o.data_kind == ba_commands.dom.Kind.Mesh && o.data_id == real_mesh_id {
+                used = true
+            }
+        }
+        if !used {
+            remove_datablock_by_id(mut engine, ba_commands.dom.Kind.Mesh, real_mesh_id)?
+        }
+    }
+    if match_action != 0u64 {
+        let used = false
+        let objects = engine.doc.objects
+        for i in 0..objects.len() {
+            let o = objects[i]
+            match o.action {
+                .Some(ba) => {
+                    if ba.action.id == match_action {
+                        used = true
+                    }
+                },
+                .None => {},
+            }
+        }
+        if !used {
+            remove_datablock_by_id(mut engine, ba_commands.dom.Kind.Action, match_action)?
+        }
+    }
+    .Ok(())
+}
+
+priv fn remove_datablock_by_id(mut engine: ba_commands.dom.NativeEngine, kind: ba_commands.dom.Kind, id: u64) -> Result<(), ba_protocol.CommandError> {
+    let items = engine.items(kind)
+    for i in 0..items.len() {
+        let h = items[i]
+        if h.id == id {
+            match engine.remove(h) {
+                .Ok(_) => {},
+                .Err(err) => return .Err(ba_commands.physics.scene.shim("removing a snow take datablock", err)),
+            }
+            return .Ok(())
+        }
+    }
+    .Ok(())
+}
+
+priv fn owned(engine: ba_commands.dom.NativeEngine, id: ba_commands.dom.Handle, base: str) -> bool {
+    match engine.library_of(id) {
+        .None => {},
+        .Some(_) => return false,
+    }
+    match engine.idprop_get(id, OWNER) {
+        .Ok(v) => match v {
+            .Str { value } => value == base,
+            _ => false,
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn set_owner(mut engine: ba_commands.dom.NativeEngine, kind: ba_commands.dom.Kind, name: str, base: str) -> Result<(), ba_protocol.CommandError> {
+    let id = match engine.find(kind, name) {
+        .Ok(h) => h,
+        .Err(err) => return .Err(ba_commands.physics.scene.shim("finding a snow take datablock", err)),
+    }
+    match engine.idprop_set(id, OWNER, move ba_commands.jv.str_v(base)) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(ba_commands.physics.scene.shim("tagging a snow take datablock", err)),
+    }
+}
+
+priv fn visibility(mut engine: ba_commands.dom.NativeEngine, object: str, first: i64, after: i64) -> Result<(), ba_protocol.CommandError> {
+    let current = engine.frame().to_i64()
+    let shown = current >= first && current < after
+    for property in [VIS_RENDER, VIS_VIEWPORT] {
+        if shown {
+            key_bool_group(mut engine, object, property, true, [first - 1i64, after])?
+            key_bool_group(mut engine, object, property, false, [first])?
+        } else {
+            key_bool_group(mut engine, object, property, false, [first])?
+            key_bool_group(mut engine, object, property, true, [first - 1i64, after])?
+        }
+    }
+    .Ok(())
+}
+
+priv fn key_bool_group(mut engine: ba_commands.dom.NativeEngine, object: str, property: str, hidden: bool, frames: [i64]) -> Result<(), ba_protocol.CommandError> {
+    let set_handle = match ba_commands.physics.scene.object(engine, object) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    match engine.set_bool(set_handle, property, hidden) {
+        .Ok(_) => {},
+        .Err(err) => return .Err(ba_commands.physics.scene.shim("setting snow visibility", err)),
+    }
+    for i in 0..frames.len() {
+        let h = match ba_commands.physics.scene.object(engine, object) {
+            .Ok(handle) => handle,
+            .Err(e) => return .Err(e),
+        }
+        match engine.keyframe_insert(h, property, -1i32, .Some(frames[i].to_f64())) {
+            .Ok(_) => {},
+            .Err(err) => return .Err(ba_commands.physics.scene.shim("keying snow visibility", err)),
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Mesh upload
+// ---------------------------------------------------------------------------
+
+priv fn upload_codec_mesh(mut engine: ba_commands.dom.NativeEngine, name: str, snow: ba_commands.codec.sim.BsnowFrame, material_name: str) -> Result<(), ba_protocol.CommandError> {
+    let positions = snow.positions.view_of()
+    let normals = snow.normals.view_of()
+    let indices = snow.indices.view_of()
+    let surface = snow.surface.view_of()
+    let stain = snow.stain.view_of()
+    let glaze = snow.glaze.view_of()
+    upload_parts(mut engine, name, positions, normals, indices, surface, stain, glaze, material_name)
+}
+
+priv fn upload_empty_mesh(mut engine: ba_commands.dom.NativeEngine, name: str, material_name: str) -> Result<(), ba_protocol.CommandError> {
+    let positions: Vec<[f32; 3]> = Vec.new()
+    let normals: Vec<[f32; 3]> = Vec.new()
+    let indices: Vec<u32> = Vec.new()
+    let surface: Vec<[f32; 4]> = Vec.new()
+    let stain: Vec<[f32; 4]> = Vec.new()
+    let glaze: Vec<f32> = Vec.new()
+    let pv = positions.view_of()
+    let nv = normals.view_of()
+    let iv = indices.view_of()
+    let sv = surface.view_of()
+    let stv = stain.view_of()
+    let gv = glaze.view_of()
+    upload_parts(mut engine, name, pv, nv, iv, sv, stv, gv, material_name)
+}
+
+priv fn upload_parts(
+    mut engine: ba_commands.dom.NativeEngine,
+    name: str,
+    positions: [[f32; 3]],
+    normals: [[f32; 3]],
+    indices: [u32],
+    surface: [[f32; 4]],
+    stain: [[f32; 4]],
+    glaze: [f32],
+    material_name: str,
+) -> Result<(), ba_protocol.CommandError> {
+    let vertex_count = positions.len()
+    if normals.len() != vertex_count || surface.len() != vertex_count || indices.len() % 3u64 != 0u64 {
+        return .Err(ba_commands.jv.err(ba_protocol.ErrorCode.InvalidState, "Snow mesh arrays are inconsistent"))
+    }
+    if indices.len() > 2147483647u64 {
+        return .Err(ba_commands.jv.err(ba_protocol.ErrorCode.InvalidState, "Snow mesh index exceeds Blender limits"))
+    }
+    let corners: Vec<i32> = Vec.with_capacity<i32>(indices.len())
+    for i in 0..indices.len() {
+        let idx = indices[i]
+        if idx > 2147483647u32 {
+            return .Err(ba_commands.jv.err(ba_protocol.ErrorCode.InvalidState, "Snow mesh index exceeds Blender limits"))
+        }
+        corners.push(idx.to_i32())
+    }
+    let face_count = indices.len() / 3u64
+    let flat_cap = match ba_commands.jv.mul_u64(vertex_count, 3u64) {
+        .Some(n) => n,
+        .None => 0u64,
+    }
+    let flat_positions: Vec<f32> = Vec.with_capacity<f32>(flat_cap)
+    for i in 0..vertex_count {
+        let p = positions[i]
+        flat_positions.push(p[0])
+        flat_positions.push(p[1])
+        flat_positions.push(p[2])
+    }
+    match engine.find(ba_commands.dom.Kind.Object, name) {
+        .Ok(existing) => {
+            let ty = ba_commands.physics.scene.object_type(engine, existing)?
+            if ty != "MESH" {
+                return .Err(state_cmd("Object '${name}' must be a mesh object", "Pass the name of a mesh object."))
+            }
+            let g = ba_commands.dom.MeshGeometry.empty()
+            for i in 0..vertex_count {
+                g.positions.push(positions[i])
+            }
+            if face_count != 0u64 {
+                let fi: u64 = 0u64
+                while fi < face_count {
+                    g.face_offsets.push((fi * 3u64).to_i32())
+                    fi = fi + 1u64
+                }
+                g.face_offsets.push((face_count * 3u64).to_i32())
+            }
+            for i in 0..corners.len() {
+                g.corner_verts.push(corners[i])
+            }
+            let sharp: Vec<bool> = Vec.with_capacity<bool>(face_count)
+            let si: u64 = 0u64
+            while si < face_count {
+                sharp.push(false)
+                si = si + 1u64
+            }
+            g.sharp_face = sharp
+            match ba_commands.dom.mesh_replace_dropping_attrs(mut engine, existing, g) {
+                .Ok(_) => {},
+                .Err(err) => return .Err(ba_commands.physics.scene.shim("uploading snow mesh '${name}'", err)),
+            }
+        },
+        .Err(err) => {
+            if err.code == ba_commands.dom.BA_ERR_NOT_FOUND {
+                let sizes: Vec<i32> = Vec.filled<i32>(face_count, 3i32)
+                let fp = flat_positions.view_of()
+                let cv = corners.view_of()
+                let sv = sizes.view_of()
+                match ba_commands.dom.mesh_upload(mut engine, name, fp, cv, sv, true) {
+                    .Ok(_) => {},
+                    .Err(err2) => return .Err(ba_commands.physics.scene.shim("uploading snow mesh '${name}'", err2)),
+                }
+            } else {
+                return .Err(ba_commands.physics.scene.shim("uploading snow mesh '${name}'", err))
+            }
+        },
+    }
+    let object_h = match ba_commands.physics.scene.object(engine, name) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    if vertex_count > 0u64 {
+        let surf_cap = match ba_commands.jv.mul_u64(vertex_count, 4u64) {
+            .Some(n) => n,
+            .None => 0u64,
+        }
+        let sf: Vec<f32> = Vec.with_capacity<f32>(surf_cap)
+        for i in 0..vertex_count {
+            let px = surface[i]
+            sf.push(px[0])
+            sf.push(px[1])
+            sf.push(px[2])
+            sf.push(px[3])
+        }
+        let state_vals: ba_commands.dom.MeshAttributeValues = .Floats { data: sf }
+        match ba_commands.dom.mesh_attribute_set(mut engine, object_h, "snow_state", ba_commands.dom.MeshAttributeDomain.Point, ba_commands.dom.MeshAttributeType.FloatColor, move state_vals) {
+            .Ok(_) => {},
+            .Err(err) => return .Err(ba_commands.physics.scene.shim("setting snow_state", err)),
+        }
+        if stain.len() == vertex_count {
+            let stf: Vec<f32> = Vec.with_capacity<f32>(surf_cap)
+            for i in 0..vertex_count {
+                let px = stain[i]
+                stf.push(px[0])
+                stf.push(px[1])
+                stf.push(px[2])
+                stf.push(px[3])
+            }
+            let stain_vals: ba_commands.dom.MeshAttributeValues = .Floats { data: stf }
+            match ba_commands.dom.mesh_attribute_set(mut engine, object_h, "snow_stain", ba_commands.dom.MeshAttributeDomain.Point, ba_commands.dom.MeshAttributeType.FloatColor, move stain_vals) {
+                .Ok(_) => {},
+                .Err(err) => return .Err(ba_commands.physics.scene.shim("setting snow_stain", err)),
+            }
+        }
+        if glaze.len() == vertex_count {
+            let glf: Vec<f32> = Vec.with_capacity<f32>(surf_cap)
+            for i in 0..vertex_count {
+                let g = glaze[i]
+                glf.push(g)
+                glf.push(g)
+                glf.push(g)
+                glf.push(g)
+            }
+            let glaze_vals: ba_commands.dom.MeshAttributeValues = .Floats { data: glf }
+            match ba_commands.dom.mesh_attribute_set(mut engine, object_h, "snow_glaze", ba_commands.dom.MeshAttributeDomain.Point, ba_commands.dom.MeshAttributeType.FloatColor, move glaze_vals) {
+                .Ok(_) => {},
+                .Err(err) => return .Err(ba_commands.physics.scene.shim("setting snow_glaze", err)),
+            }
+        }
+        if normals.len() == vertex_count {
+            let nf: Vec<f32> = Vec.with_capacity<f32>(flat_cap)
+            for i in 0..vertex_count {
+                let n = normals[i]
+                nf.push(n[0])
+                nf.push(n[1])
+                nf.push(n[2])
+            }
+            let normal_vals: ba_commands.dom.MeshAttributeValues = .Floats { data: nf }
+            match ba_commands.dom.mesh_attribute_set(mut engine, object_h, "custom_normal", ba_commands.dom.MeshAttributeDomain.Point, ba_commands.dom.MeshAttributeType.FloatVector, move normal_vals) {
+                .Ok(_) => {},
+                .Err(err) => return .Err(ba_commands.physics.scene.shim("setting snow normals", err)),
+            }
+        }
+    }
+    let material_h = match engine.find(ba_commands.dom.Kind.Material, material_name) {
+        .Ok(h) => h,
+        .Err(err) => return .Err(ba_commands.physics.scene.shim("finding the snow material", err)),
+    }
+    let slots = match engine.material_slots(object_h) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(ba_commands.physics.scene.shim("reading snow material slots", err)),
+    }
+    if slots.len() == 0u64 {
+        match engine.append_material(object_h, material_h) {
+            .Ok(_) => {},
+            .Err(err) => return .Err(ba_commands.physics.scene.shim("assigning the snow material", err)),
+        }
+    } else {
+        let need_set = match slots[0] {
+            .Some(current) => current != material_h,
+            .None => true,
+        }
+        if need_set {
+            match engine.set_material_slot(object_h, 0u64, .Some(material_h)) {
+                .Ok(_) => {},
+                .Err(err) => return .Err(ba_commands.physics.scene.shim("assigning the snow material", err)),
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn attribute_names(engine: ba_commands.dom.NativeEngine, object: str) -> Result<Vec<str>, ba_protocol.CommandError> {
+    let object_h = match ba_commands.physics.scene.object(engine, object) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    let infos = match ba_commands.dom.mesh_attributes(engine, object_h) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(ba_commands.physics.scene.shim("reading the snow object", err)),
+    }
+    let names: Vec<str> = Vec.new()
+    for i in 0..infos.len() {
+        let info = infos[i]
+        let nm = info.name
+        if !nm.is_empty() {
+            names.push(nm.clone())
+        }
+    }
+    .Ok(names)
+}
+
+priv fn bounds_of(positions: [[f32; 3]]) -> Option<[[f32; 3]; 2]> {
+    if positions.len() == 0u64 {
+        return .None
+    }
+    let first = positions[0]
+    let lo = first
+    let hi = first
+    for i in 0..positions.len() {
+        let p = positions[i]
+        for axis in 0..3 {
+            if p[axis] < lo[axis] {
+                lo[axis] = p[axis]
+            }
+            if p[axis] > hi[axis] {
+                hi[axis] = p[axis]
+            }
+        }
+    }
+    .Some([lo, hi])
+}
+
+priv fn bounds_json_of(positions: [[f32; 3]]) -> std.json.Value {
+    match bounds_of(positions) {
+        .Some(b) => {
+            let arr: Vec<std.json.Value> = Vec.new()
+            arr.push(ba_commands.jv.f32_3_v(b[0]))
+            arr.push(ba_commands.jv.f32_3_v(b[1]))
+            ba_commands.jv.list_v(move arr)
+        },
+        .None => ba_commands.jv.null_v(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------
+
+priv fn frame_name(frame: u32) -> str {
+    let padded = ba_commands.jv.fmt_u64_pad(frame.to_u64(), 6u64)
+    "snow_${padded}.bsnow"
+}
+
+priv fn is_frame_file(name: str) -> bool {
+    match ba_commands.jv.strip_prefix(name, "snow_") {
+        .Some(rest) => match ba_commands.jv.strip_suffix(rest, ".bsnow") {
+            .Some(_) => true,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn resolve_dir(engine: ba_commands.dom.NativeEngine, raw: str) -> Result<str, ba_protocol.CommandError> needs { std.sys.Env, std.sys.Fs } {
+    let blend_file = engine.file_path()
+    let expanded = ba_commands.path.expand_path(raw, blend_file)?
+    let absolute = match ba_commands.path.absolutize(expanded) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err(ba_commands.jv.err_internal("Resolving '${raw}': ${msg}")),
+    }
+    let normalized = ba_commands.path.normalize(absolute)
+    .Ok(normalized)
+}
+
+priv fn read_frame_error(dir: str, frame: u32, path: str, e: std.sys.IoError) -> ba_protocol.CommandError {
+    if e.kind is .NotFound {
+        return ba_commands.jv.err(ba_protocol.ErrorCode.NotFound, "Snow frame '${frame}' not found in '${dir}'")
+    }
+    let kind_text = ba_commands.jv.io_kind_str(e.kind)
+    ba_commands.jv.err(ba_protocol.ErrorCode.InternalError, "Reading snow frame '${path}': ${kind_text}")
+}
+
+priv fn io_read_dir_error(dir: str, e: std.sys.IoError) -> ba_protocol.CommandError {
+    if e.kind is .NotFound {
+        return ba_commands.jv.err(ba_protocol.ErrorCode.NotFound, "Snow directory '${dir}' not found")
+    }
+    let kind_text = ba_commands.jv.io_kind_str(e.kind)
+    ba_commands.jv.err(ba_protocol.ErrorCode.InternalError, "Reading snow directory '${dir}': ${kind_text}")
+}
+
+priv fn publish_io_error(target: str, e: std.sys.IoError) -> ba_protocol.CommandError {
+    let kind_text = ba_commands.jv.io_kind_str(e.kind)
+    ba_commands.jv.err_internal("Publishing snow frame '${target}': ${kind_text}")
+}
+
+// ---------------------------------------------------------------------------
+// Parameters
+// ---------------------------------------------------------------------------
+
+priv fn get_non_null(params: std.json.Value, key: str) -> Option<std.json.Value> {
+    match ba_commands.jv.get(params, key) {
+        .None => .None,
+        .Some(v) => match v {
+            .Null => .None,
+            other => .Some(other),
+        },
+    }
+}
+
+priv fn parse_overwrite(params: std.json.Value) -> Result<bool, ba_protocol.CommandError> {
+    match get_non_null(params, "overwrite") {
+        .None => .Ok(true),
+        .Some(v) => match v {
+            .Bool { value } => .Ok(value),
+            other => .Err(validation("'overwrite' must be a boolean, got ${ba_commands.jv.encode(other)}", "Use true or false.")),
+        },
+    }
+}
+
+priv fn required_dir(params: std.json.Value) -> Result<str, ba_protocol.CommandError> {
+    match ba_commands.jv.str_at(params, "output_dir") {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                .Err(validation("Missing output_dir", "Pass the directory holding the .bsnow frames."))
+            } else {
+                .Ok(trimmed.clone())
+            }
+        },
+        .None => .Err(validation("Missing output_dir", "Pass the directory holding the .bsnow frames.")),
+    }
+}
+
+priv fn output_name(params: std.json.Value, key: str) -> Result<str, ba_protocol.CommandError> {
+    let name: str = match ba_commands.jv.get(params, key) {
+        .None => DEFAULT_OUTPUT_OBJECT,
+        .Some(v) => match v {
+            .Null => DEFAULT_OUTPUT_OBJECT,
+            .Str { value } => {
+                let trimmed = value.trim()
+                trimmed.clone()
+            },
+            other => return .Err(validation("'${key}' must be a non-empty string, got ${ba_commands.jv.encode(other)}", "Pass an object name.")),
+        },
+    }
+    if name.is_empty() {
+        return .Err(validation("'${key}' must not be empty", "Pass an object name."))
+    }
+    if name.len() > 255u64 {
+        return .Err(validation("'${key}' is longer than Blender's 255-byte name limit", "Use a shorter object name."))
+    }
+    .Ok(name)
+}
+
+priv fn check_keys(v: std.json.Value, allowed: [str], prefix: str) -> Result<(), ba_protocol.CommandError> {
+    let keys = ba_commands.jv.keys(v)
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if !ba_commands.jv.contains_str(allowed, key) {
+            let joined = join_list(allowed)
+            return .Err(validation("Unknown ${prefix}.${key}", "Allowed parameters: ${joined}."))
+        }
+    }
+    .Ok(())
+}
+
+priv fn join_list(items: [str]) -> str {
+    let out: str = ""
+    for i in 0..items.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(items[i])
+    }
+    out
+}
+
+priv fn parse_object(v: std.json.Value, path: str) -> Result<std.json.Value, ba_protocol.CommandError> {
+    match v {
+        .Object { .. } => .Ok(v.clone()),
+        other => .Err(validation("'${path}' must be an object, got ${ba_commands.jv.encode(other)}", "Pass ${path} as a JSON object.")),
+    }
+}
+
+priv fn names_dedup(params: std.json.Value, key: str) -> Result<Vec<str>, ba_protocol.CommandError> {
+    let raw = ba_commands.jv.names(params, key)?
+    let out: Vec<str> = Vec.new()
+    for i in 0..raw.len() {
+        let name = raw[i]
+        let nv = out.view_of()
+        let seen = ba_commands.jv.contains_str(nv, name)
+        if !seen {
+            out.push(name.clone())
+        }
+    }
+    .Ok(out)
+}
+
+priv fn validate_material(params: std.json.Value) -> Result<(), ba_protocol.CommandError> {
+    match get_non_null(params, "material") {
+        .None => {},
+        .Some(v) => match v {
+            .Str { value } => {
+                let low = ba_commands.jv.lower(value.trim())
+                if !(low == "powder" || low == "packed" || low == "slush" || low == "crust") {
+                    return .Err(validation("Unknown snow material '${value}'", "Use powder, packed, slush or crust."))
+                }
+            },
+            other => return .Err(validation("'material' must be a preset name, got ${ba_commands.jv.encode(other)}", "Use powder, packed, slush or crust.")),
+        },
+    }
+    match get_non_null(params, "material_overrides") {
+        .None => {},
+        .Some(v) => {
+            let obj = parse_object(v, "material_overrides")?
+            let entries = ba_commands.jv.entries(obj)
+            for i in 0..entries.len() {
+                let key = entries[i].0
+                let value = entries[i].1
+                if !ba_commands.jv.contains_str(MATERIAL_FIELDS, key) {
+                    let joined = join_list(MATERIAL_FIELDS)
+                    return .Err(validation("Unknown material_overrides.${key}", "Allowed fields: ${joined}."))
+                }
+                if key == "sinter_time" && val_is_null(value) {
+                    continue
+                }
+                let path = "material_overrides.${key}"
+                let number = as_f32(value, path)?
+                if key == "sinter_time" && number < 0.0f32 {
+                    return .Err(validation("'${path}' must be zero or more, got ${number}", "Pass a value >= 0."))
+                }
+            }
+        },
+    }
+    .Ok(())
+}
+
+priv fn validate_cover(params: std.json.Value, depth_m: f32) -> Result<(), ba_protocol.CommandError> {
+    let _depth = depth_m
+    match get_non_null(params, "cover") {
+        .None => return .Ok(()),
+        .Some(v) => {
+            let obj = parse_object(v, "cover")?
+            check_keys(obj, COVER_KEYS, "cover")?
+            for field in ["max_slope_deg", "edge_rounding_m", "overhang_m", "undulation", "undulation_scale_m", "grain", "clearance_m", "sky_exposure"] {
+                match get_non_null(obj, field) {
+                    .Some(fv) => {
+                        let _ = as_f32(fv, "cover.${field}")?
+                    },
+                    .None => {},
+                }
+            }
+            match get_non_null(obj, "wind") {
+                .Some(wv) => {
+                    let _ = as_f32_vec(wv, "cover.wind", 2u64)?
+                },
+                .None => {},
+            }
+            match get_non_null(obj, "seed") {
+                .Some(sv) => {
+                    let _ = as_u32(sv, "cover.seed")?
+                },
+                .None => {},
+            }
+        },
+    }
+    .Ok(())
+}
+
+priv fn validate_wind(params: std.json.Value) -> Result<(), ba_protocol.CommandError> {
+    match get_non_null(params, "wind") {
+        .None => return .Ok(()),
+        .Some(v) => {
+            let obj = parse_object(v, "wind")?
+            check_keys(obj, WIND_KEYS, "wind")?
+            match get_non_null(obj, "velocity") {
+                .Some(vv) => {
+                    let _ = as_f32_vec(vv, "wind.velocity", 3u64)?
+                },
+                .None => {},
+            }
+            for field in ["gust", "turbulence", "eddy", "cell"] {
+                match get_non_null(obj, field) {
+                    .Some(fv) => {
+                        let _ = as_f32(fv, "wind.${field}")?
+                    },
+                    .None => {},
+                }
+            }
+            match get_non_null(obj, "seed") {
+                .Some(sv) => {
+                    let _ = as_u32(sv, "wind.seed")?
+                },
+                .None => {},
+            }
+        },
+    }
+    .Ok(())
+}
+
+priv fn validate_fall(params: std.json.Value) -> Result<(), ba_protocol.CommandError> {
+    match get_non_null(params, "fall") {
+        .None => return .Ok(()),
+        .Some(v) => {
+            let obj = parse_object(v, "fall")?
+            check_keys(obj, FALL_KEYS, "fall")?
+            match get_non_null(obj, "flakes") {
+                .Some(vv) => {
+                    let _ = as_u32(vv, "fall.flakes")?
+                },
+                .None => {},
+            }
+            match get_non_null(obj, "size") {
+                .Some(vv) => {
+                    let _ = as_f32_vec(vv, "fall.size", 2u64)?
+                },
+                .None => {},
+            }
+            match get_non_null(obj, "mix") {
+                .Some(vv) => {
+                    let _ = as_f32_vec(vv, "fall.mix", 4u64)?
+                },
+                .None => {},
+            }
+            match get_non_null(obj, "accumulation") {
+                .Some(vv) => {
+                    let _ = non_negative(vv, "fall.accumulation")?
+                },
+                .None => {},
+            }
+            match get_non_null(obj, "material") {
+                .Some(vv) => {
+                    let _ = as_u32(vv, "fall.material")?
+                },
+                .None => {},
+            }
+            match get_non_null(obj, "seed") {
+                .Some(vv) => {
+                    let _ = as_u32(vv, "fall.seed")?
+                },
+                .None => {},
+            }
+        },
+    }
+    .Ok(())
+}
+
+priv fn validate_powder_dummy() {
+    // placeholder removed
+}
+
+priv fn validate_powder(params: std.json.Value) -> Result<(), ba_protocol.CommandError> {
+    match get_non_null(params, "powder") {
+        .None => return .Ok(()),
+        .Some(v) => {
+            let obj = parse_object(v, "powder")?
+            check_keys(obj, POWDER_KEYS, "powder")?
+            match get_non_null(obj, "capacity") {
+                .Some(vv) => {
+                    let _ = as_u32(vv, "powder.capacity")?
+                },
+                .None => {},
+            }
+            match get_non_null(obj, "threshold") {
+                .Some(vv) => {
+                    let _ = non_negative(vv, "powder.threshold")?
+                },
+                .None => {},
+            }
+            match get_non_null(obj, "rate") {
+                .Some(vv) => {
+                    let _ = non_negative(vv, "powder.rate")?
+                },
+                .None => {},
+            }
+            match get_non_null(obj, "radius") {
+                .Some(vv) => {
+                    let _ = as_f32_vec(vv, "powder.radius", 2u64)?
+                },
+                .None => {},
+            }
+            match get_non_null(obj, "seed") {
+                .Some(vv) => {
+                    let _ = as_u32(vv, "powder.seed")?
+                },
+                .None => {},
+            }
+        },
+    }
+    .Ok(())
+}
+
+priv fn parse_bounds(params: std.json.Value) -> Result<Option<Bounds>, ba_protocol.CommandError> {
+    match get_non_null(params, "bounds") {
+        .None => .Ok(.None),
+        .Some(v) => {
+            let obj = parse_object(v, "bounds")?
+            check_keys(obj, BOUNDS_KEYS, "bounds")?
+            let min_val = match get_non_null(obj, "min") {
+                .Some(mv) => mv,
+                .None => return .Err(validation("Missing bounds.min", "Pass min: [x, y, z].")),
+            }
+            let max_val = match get_non_null(obj, "max") {
+                .Some(mv) => mv,
+                .None => return .Err(validation("Missing bounds.max", "Pass max: [x, y, z].")),
+            }
+            let min_vec = as_f32_vec(min_val, "bounds.min", 3u64)?
+            let max_vec = as_f32_vec(max_val, "bounds.max", 3u64)?
+            let min: [f32; 3] = [min_vec[0], min_vec[1], min_vec[2]]
+            let max: [f32; 3] = [max_vec[0], max_vec[1], max_vec[2]]
+            for axis in 0..3 {
+                if max[axis] <= min[axis] {
+                    return .Err(validation("bounds.max[${axis}] must exceed bounds.min[${axis}]", "Pass finite bounds with max greater than min on every axis."))
+                }
+            }
+            .Ok(.Some(Bounds { min: min, max: max }))
+        },
+    }
+}
+
+priv fn val_is_null(v: std.json.Value) -> bool {
+    match v {
+        .Null => true,
+        _ => false,
+    }
+}
+
+priv fn val_f64(v: std.json.Value) -> Option<f64> {
+    let o = ba_commands.jv.obj()
+    let vc = v.clone()
+    ba_commands.jv.set(mut o, "v", move vc)
+    ba_commands.jv.f64_at(o, "v")
+}
+
+priv fn val_u64(v: std.json.Value) -> Option<u64> {
+    let o = ba_commands.jv.obj()
+    let vc = v.clone()
+    ba_commands.jv.set(mut o, "v", move vc)
+    ba_commands.jv.u64_at(o, "v")
+}
+
+priv fn val_i64(v: std.json.Value) -> Option<i64> {
+    let o = ba_commands.jv.obj()
+    let vc = v.clone()
+    ba_commands.jv.set(mut o, "v", move vc)
+    ba_commands.jv.i64_at(o, "v")
+}
+
+priv fn as_f64_value(value: std.json.Value, path: str) -> Result<f64, ba_protocol.CommandError> {
+    match val_f64(value) {
+        .Some(n) => {
+            if std.f64.is_finite(n) {
+                .Ok(n)
+            } else {
+                .Err(validation("'${path}' must be a finite number, got ${ba_commands.jv.encode(value)}", "Pass a finite number."))
+            }
+        },
+        .None => .Err(validation("'${path}' must be a finite number, got ${ba_commands.jv.encode(value)}", "Pass a finite number.")),
+    }
+}
+
+priv fn as_f32(value: std.json.Value, path: str) -> Result<f32, ba_protocol.CommandError> {
+    let number = as_f64_value(value, path)?
+    let narrowed = number.to_f32()
+    if !std.f32.is_finite(narrowed) {
+        return .Err(validation("'${path}' is out of range", "Pass a finite 32-bit float."))
+    }
+    .Ok(narrowed)
+}
+
+priv fn positive(value: std.json.Value, key: str) -> Result<f32, ba_protocol.CommandError> {
+    let number = as_f32(value, key)?
+    if number <= 0.0f32 {
+        return .Err(validation("'${key}' must be positive, got ${number}", "Pass a value greater than zero."))
+    }
+    .Ok(number)
+}
+
+priv fn non_negative(value: std.json.Value, key: str) -> Result<f32, ba_protocol.CommandError> {
+    let number = as_f32(value, key)?
+    if number < 0.0f32 {
+        return .Err(validation("'${key}' must be zero or more, got ${number}", "Pass a value >= 0."))
+    }
+    .Ok(number)
+}
+
+priv fn as_f32_vec(value: std.json.Value, path: str, n: u64) -> Result<Vec<f32>, ba_protocol.CommandError> {
+    let items = ba_commands.jv.items(value)
+    if items.len() != n {
+        return .Err(validation("'${path}' must be an array of ${n} numbers, got ${ba_commands.jv.encode(value)}", "Pass ${path} with exactly ${n} finite numbers."))
+    }
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..items.len() {
+        let item = items[i]
+        let axis_path = "${path}[${i}]"
+        let x = as_f32(item, axis_path)?
+        out.push(x)
+    }
+    .Ok(out)
+}
+
+priv fn as_u32(value: std.json.Value, path: str) -> Result<u32, ba_protocol.CommandError> {
+    match val_u64(value) {
+        .Some(n) => {
+            if n <= 4294967295u64 {
+                .Ok(n.to_u32())
+            } else {
+                .Err(validation("'${path}' must be an integer in 0..=4294967295, got ${ba_commands.jv.encode(value)}", "Pass a non-negative whole number."))
+            }
+        },
+        .None => .Err(validation("'${path}' must be an integer in 0..=4294967295, got ${ba_commands.jv.encode(value)}", "Pass a non-negative whole number.")),
+    }
+}
+
+priv fn u32_param(value: std.json.Value, path: str) -> Result<u32, ba_protocol.CommandError> {
+    as_u32(value, path)
+}
+
+priv fn integer(value: std.json.Value, key: str) -> Result<i64, ba_protocol.CommandError> {
+    match val_i64(value) {
+        .Some(n) => .Ok(n),
+        .None => .Err(validation("'${key}' must be an integer, got ${ba_commands.jv.encode(value)}", "Frames are whole numbers.")),
+    }
+}
+
+priv fn frame_window(frame_start: i64, frame_end: i64) -> Result<(u64, i64), ba_protocol.CommandError> {
+    if frame_start < 0i64 {
+        return .Err(validation("frame_start (${frame_start}) must be >= 0", "The snow cache starts at frame 0 or later."))
+    }
+    if frame_end < frame_start {
+        return .Err(validation("frame_end (${frame_end}) must be >= frame_start (${frame_start})", "For a single-frame bake pass frame_start: 12, frame_end: 12."))
+    }
+    if frame_start > 4294967295i64 {
+        return .Err(validation("frame_start is beyond the snow cache range", "Use 0..=4294967295."))
+    }
+    if frame_end > 4294967295i64 {
+        return .Err(validation("frame_end is beyond the snow cache range", "Use 0..=4294967295."))
+    }
+    let span = frame_end - frame_start
+    if span >= 4294967295i64 {
+        return .Err(validation("Snow frame range overflow", "Bake a finite range inside 0..=4294967295."))
+    }
+    let count = span + 1i64
+    .Ok((count.to_u64(), frame_start))
+}
+
+priv fn frame_to_i32(frame: i64, key: str) -> Result<i32, ba_protocol.CommandError> {
+    if frame < 0i64 || frame > 2147483647i64 {
+        return .Err(validation("${key} is beyond the snow cache range", "Use frames inside 0..=2147483647."))
+    }
+    .Ok(frame.to_i32())
+}
+
+priv fn json_strs(items: [str]) -> std.json.Value {
+    let arr: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(items.len())
+    for i in 0..items.len() {
+        arr.push(ba_commands.jv.str_v(items[i]))
+    }
+    ba_commands.jv.list_v(move arr)
+}
+
+priv fn json_strs_from_vec(items: Vec<str>) -> std.json.Value {
+    let arr: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(items.len())
+    for i in 0..items.len() {
+        arr.push(ba_commands.jv.str_v(items[i]))
+    }
+    ba_commands.jv.list_v(move arr)
+}
+
+priv fn push_unique_name(mut out: Vec<str>, name: str) {
+    let has = {
+        let nv = out.view_of()
+        ba_commands.jv.contains_str(nv, name)
+    }
+    if !has {
+        out.push(name.clone())
+    }
+}
+
+priv fn unique_three(a: [str], b: [str], c: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..a.len() {
+        push_unique_name(mut out, a[i])
+    }
+    for i in 0..b.len() {
+        push_unique_name(mut out, b[i])
+    }
+    for i in 0..c.len() {
+        push_unique_name(mut out, c[i])
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+priv fn validation(msg: str, hint: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_hint(ba_protocol.ErrorCode.ValidationError, msg, hint)
+}
+
+priv fn state_cmd(msg: str, hint: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_state_hint(msg, hint)
+}
+
+priv fn internal(msg: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_internal(msg)
+}
+
+priv fn corrupt(msg: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_internal(msg)
+}
+
+priv fn cancelled() -> ba_protocol.CommandError {
+    ba_commands.jv.err_cancelled("The snow bake was cancelled").with_hint("Run it again to finish the frame range.")
+}

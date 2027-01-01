@@ -1,0 +1,1488 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.state
+
+pub const SNAPSHOTS_FORMAT: str = "baku.snapshots/1"
+pub const SNAPSHOTS_DIR: str = "snapshots"
+pub const BASIMSRC_MAGIC: [u8; 8] = b"BASIMSRC"
+pub const SIM_SOURCES_PROP: str = "baku_sim_sources"
+
+pub struct BuildInfo {
+    pub version: str
+    pub commit: str
+    pub date: str
+}
+
+pub fn BuildInfo.default_info() -> BuildInfo {
+    BuildInfo { version: "0.7.5", commit: "unknown", date: "unknown" }
+}
+
+@derive(Copy, Eq)
+pub struct PreloadedBloodPlugin {
+    pub is_direct: bool
+    pub entry_fn: u64
+    pub thread_enter_fn: u64
+    pub thread_leave_fn: u64
+    pub cdylib_trap_fn: u64
+    pub last_trap_code_fn: u64
+    pub last_trap_msg_fn: u64
+}
+
+@derive(Copy, Eq)
+pub struct ReplicaSync {
+    pub revision: u64
+    pub authored_rev: u64
+    pub document_generation: u64
+}
+
+pub struct OverlaySnowSource {
+    pub index: u32
+    pub name: str
+    pub cache_dir: str
+    pub object_name: str
+    pub frame_start: i32
+    pub frame_end: i32
+    pub auto_cache: bool
+    pub bounds_min: [f32; 3]
+    pub bounds_max: [f32; 3]
+    pub frames: Vec<(i32, Vec<u8>)>
+}
+
+pub struct OverlayLiquidSource {
+    pub index: u32
+    pub name: str
+    pub cache_dir: str
+    pub object_name: str
+    pub preset: str
+    pub frame_start: i32
+    pub frame_end: i32
+    pub auto_cache: bool
+}
+
+pub struct EngineOverlay {
+    pub snow: Vec<OverlaySnowSource>
+    pub liquids: Vec<OverlayLiquidSource>
+    pub revision: u64
+}
+
+pub fn EngineOverlay.new() -> EngineOverlay {
+    EngineOverlay {
+        snow: Vec.new<OverlaySnowSource>(),
+        liquids: Vec.new<OverlayLiquidSource>(),
+        revision: 0u64
+    }
+}
+
+pub fn EngineOverlay.has_snow(o: EngineOverlay) -> bool {
+    return o.snow.len() > 0u64
+}
+
+pub fn EngineOverlay.has_liquids(o: EngineOverlay) -> bool {
+    return o.liquids.len() > 0u64
+}
+
+pub fn EngineOverlay.checkpoint(o: EngineOverlay) -> EngineOverlay {
+    return o.clone()
+}
+
+pub fn EngineOverlay.restore(mut o: EngineOverlay, cp: EngineOverlay) {
+    o.snow = cp.snow.clone()
+    o.liquids = cp.liquids.clone()
+    o.revision = cp.revision
+}
+
+pub fn EngineOverlay.encode_basimsrc(o: EngineOverlay) -> Vec<u8> {
+    let w = ba_commands.jv.BinWriter.new()
+    w.put_raw(BASIMSRC_MAGIC)
+    w.put_u8(1u8)
+    w.put_u64_le(o.revision)
+
+    w.put_u32_le(o.snow.len().to_u32())
+    let snow_n = o.snow.len()
+    for i in 0..snow_n {
+        let src = o.snow[i]
+        w.put_u32_le(src.index)
+        w.lp_str(src.name)
+        w.lp_str(src.cache_dir)
+        w.lp_str(src.object_name)
+        w.put_i32_le(src.frame_start)
+        w.put_i32_le(src.frame_end)
+        w.put_bool(src.auto_cache)
+        w.put_f32_3_le(src.bounds_min)
+        w.put_f32_3_le(src.bounds_max)
+        w.put_u32_le(src.frames.len().to_u32())
+        let frame_n = src.frames.len()
+        for j in 0..frame_n {
+            let frame_num = src.frames[j].0
+            let fb = src.frames[j].1
+            w.put_i32_le(frame_num)
+            w.lp_bytes(fb.view_of())
+        }
+    }
+
+    w.put_u32_le(o.liquids.len().to_u32())
+    let liquid_n = o.liquids.len()
+    for i in 0..liquid_n {
+        let src = o.liquids[i]
+        w.put_u32_le(src.index)
+        w.lp_str(src.name)
+        w.lp_str(src.cache_dir)
+        w.lp_str(src.object_name)
+        w.lp_str(src.preset)
+        w.put_i32_le(src.frame_start)
+        w.put_i32_le(src.frame_end)
+        w.put_bool(src.auto_cache)
+    }
+
+    return w.into_vec()
+}
+
+pub fn EngineOverlay.decode_basimsrc(b: [u8]) -> Result<EngineOverlay, str> {
+    let c = ba_commands.jv.BinCursor.new()
+    c.expect_magic(b, BASIMSRC_MAGIC)?
+    let ver = c.read_u8(b)?
+    if ver != 1u8 {
+        return .Err("unsupported BASIMSRC version")
+    }
+    let rev = c.read_u64_le(b)?
+
+    let snow_n = c.read_u32_le(b)?.to_u64()
+    let snow = Vec.with_capacity<OverlaySnowSource>(snow_n)
+    for _i in 0..snow_n {
+        let index = c.read_u32_le(b)?
+        let name = c.lp_str(b)?
+        let cache_dir = c.lp_str(b)?
+        let object_name = c.lp_str(b)?
+        let frame_start = c.read_i32_le(b)?
+        let frame_end = c.read_i32_le(b)?
+        let auto_cache = c.read_bool(b)?
+        let bounds_min = c.read_f32_3_le(b)?
+        let bounds_max = c.read_f32_3_le(b)?
+        let fc = c.read_u32_le(b)?.to_u64()
+        let frames = Vec.with_capacity<(i32, Vec<u8>)>(fc)
+        for _j in 0..fc {
+            let fr = c.read_i32_le(b)?
+            let fb = c.lp_bytes(b)?
+            frames.push((fr, fb))
+        }
+        snow.push(OverlaySnowSource {
+            index: index,
+            name: name,
+            cache_dir: cache_dir,
+            object_name: object_name,
+            frame_start: frame_start,
+            frame_end: frame_end,
+            auto_cache: auto_cache,
+            bounds_min: bounds_min,
+            bounds_max: bounds_max,
+            frames: frames
+        })
+    }
+
+    let liquid_n = c.read_u32_le(b)?.to_u64()
+    let liquids = Vec.with_capacity<OverlayLiquidSource>(liquid_n)
+    for _i in 0..liquid_n {
+        let index = c.read_u32_le(b)?
+        let name = c.lp_str(b)?
+        let cache_dir = c.lp_str(b)?
+        let object_name = c.lp_str(b)?
+        let preset = c.lp_str(b)?
+        let frame_start = c.read_i32_le(b)?
+        let frame_end = c.read_i32_le(b)?
+        let auto_cache = c.read_bool(b)?
+        liquids.push(OverlayLiquidSource {
+            index: index,
+            name: name,
+            cache_dir: cache_dir,
+            object_name: object_name,
+            preset: preset,
+            frame_start: frame_start,
+            frame_end: frame_end,
+            auto_cache: auto_cache
+        })
+    }
+
+    c.expect_end(b)?
+    return .Ok(EngineOverlay { snow: snow, liquids: liquids, revision: rev })
+}
+
+pub struct BloodSceneState {
+    pub overlay: EngineOverlay
+    pub last_hash: str
+}
+
+pub struct BloodRenderer {
+    pub running: bool
+    pub worker_pid: Option<u32>
+    pub worker_path: str
+    pub last_revision: u64
+    pub warnings: Vec<str>
+}
+
+pub fn BloodRenderer.new() -> BloodRenderer {
+    BloodRenderer {
+        running: false,
+        worker_pid: .None,
+        worker_path: "",
+        last_revision: 0u64,
+        warnings: Vec.new<str>()
+    }
+}
+
+pub fn BloodRenderer.stop(mut r: BloodRenderer) {
+    r.running = false
+    r.worker_pid = .None
+}
+
+pub struct LoadedSource {
+    pub file: str
+    pub source: str
+    pub hash: str
+}
+
+pub struct SceneAccess {
+    pub lease: Option<ba_commands.svc.types.EditLease>
+    pub read_only: bool
+    pub stale: Option<str>
+}
+
+pub fn SceneAccess.default_access() -> SceneAccess {
+    SceneAccess { lease: .None, read_only: false, stale: .None }
+}
+
+pub struct SnapshotMeta {
+    pub access: SceneAccess
+    pub loaded_source: Option<LoadedSource>
+    pub name: str
+    pub path: str
+    pub parent: Option<str>
+    pub note: str
+    pub created_at: f64
+    pub bytes: u64
+    pub objects: u64
+    pub id_digest: ba_commands.blend_digest.IdDigest
+    pub file_seq: u64
+}
+
+@derive(Copy, Eq)
+pub struct DigestStamp {
+    pub producer_generation: u64
+    pub doc_generation: u64
+    pub authored_rev: u64
+}
+
+pub fn DigestStamp.of(s: SessionState, e: ba_commands.dom.NativeEngine) -> DigestStamp {
+    return DigestStamp {
+        producer_generation: s.producer_generation,
+        doc_generation: e.doc_generation(),
+        authored_rev: e.authored_rev()
+    }
+}
+
+pub struct DigestCache {
+    pub scene: Option<(DigestStamp, ba_commands.blend_digest.SceneDigest)>
+    pub producer: Option<(DigestStamp, u64)>
+    pub sequence: Option<(DigestStamp, [u8; 32])>
+    pub sequence_cameras: Option<(DigestStamp, ba_commands.blend_digest.SequenceCameraDigests)>
+    pub hits: u64
+    pub misses: u64
+}
+
+pub fn DigestCache.new() -> DigestCache {
+    DigestCache {
+        scene: .None,
+        producer: .None,
+        sequence: .None,
+        sequence_cameras: .None,
+        hits: 0u64,
+        misses: 0u64
+    }
+}
+
+pub struct PinnedRemoteScene {
+    pub pin: ba_farm.RemoteScenePin
+    pub stamp: DigestStamp
+}
+
+pub struct SessionState {
+    pub access: SceneAccess
+    pub render_replica: bool
+    pub loaded_source: Option<LoadedSource>
+    pub staging_save: bool
+    pub inputs: ba_commands.render_inputs.Inputs
+    pub session_id: str
+    pub started_at_ns: u64
+    pub scratch_dir: str
+    pub scratch_owner: Option<ba_commands.engine_os.OwnedDir>
+    pub producer_generation: u64
+    pub digest_cache: DigestCache
+    pub script_touch_epoch: u64
+    pub command_count: u64
+    pub dirty: bool
+    pub shutdown_requested: bool
+    pub snapshots: std.BTreeMap<str, SnapshotMeta>
+    pub snapshot_order: Vec<str>
+    pub current_snapshot: Option<str>
+    pub snapshot_seq: u64
+    pub oracle_cache: Option<std.json.Value>
+    pub shot_tiles: ba_commands.shots.TileCache
+    pub gpu_hooks: ba_commands.physics.gpu_hook.GpuHooks
+    pub files: ba_commands.file_rollback.FileJournal
+    pub file_run: Option<u64>
+    pub extensions_project: Option<str>
+    pub metal_tile_cap: Option<i32>
+    pub replica_sync: Option<ReplicaSync>
+    pub blood_scene: Option<BloodSceneState>
+    pub auto_sim_cache_dir: Option<str>
+    pub keep_auto_sim_cache: bool
+    pub blood_renderer: BloodRenderer
+    pub remote_scene: Option<PinnedRemoteScene>
+    pub dirty_override: Option<bool>
+    pub phase_clock: ba_commands.phases.PhaseClock
+    pub build_info: BuildInfo
+    pub config_path_override: Option<str>
+    pub session_overrides: std.json.Value
+    pub runtime_fs: Option<str>
+    pub cache_fallback: Option<str>
+    pub work_depth: u64
+    pub last_work_ns: u64
+    pub is_daemon: bool
+    pub gpu_reason: str
+    pub gpu_vram_warned: bool
+    pub gpu_peak_mib: u64
+    pub gpu_last_slot: Option<std.json.Value>
+    pub gpu_last_wait_ms: f64
+    pub gpu_active_slot: Option<u64>
+    pub gpu_active_res: Option<u64>
+    pub gpu_renderer_state: Option<std.json.Value>
+    pub direct_host_enabled: bool
+    pub direct_abi_tag: str
+    pub preloaded_plugin: Option<(str, PreloadedBloodPlugin)>
+    pub pending_mesh_columns: Option<ba_commands.dom.MeshColumns>
+    pub jobs: std.BTreeMap<str, ba_commands.svc.types.JobInfo>
+    pub job_seq: u64
+    pub current_job_id: Option<str>
+    pub cancelled: bool
+    pub job_progress: Vec<ba_commands.svc.types.JobProgress>
+    pub ext_manifests: Vec<ba_commands.svc.types.ExtManifest>
+    pub ext_discovered: bool
+    pub first_render_done: bool
+    pub sequence_freezes: u64
+    pub temp_seq: u64
+    pub watch_epoch: u64
+    pub metal_kernel_compile_ms: f64
+    pub farm_publication_pending: bool
+    pub farm_runtime_root: Option<str>
+}
+
+pub fn session_dir(scratch: str, session_id: str) -> str needs { std.sys.Process } {
+    let pid = std.sys.Process.pid().to_u64()
+    return ba_commands.path.join(scratch, "${session_id}-${pid}")
+}
+
+pub fn SessionState.new_in_path(session_id: str, scratch_dir: str, started_at_ns: u64) -> SessionState {
+    let prod_gen = ba_commands.jv.fnv1a64_u64(0x9e3779b97f4a7c15u64, started_at_ns)
+    return SessionState {
+        access: SceneAccess.default_access(),
+        render_replica: false,
+        loaded_source: .None,
+        staging_save: false,
+        inputs: ba_commands.render_inputs.Inputs.new(),
+        session_id: session_id.clone(),
+        started_at_ns: started_at_ns,
+        scratch_dir: scratch_dir.clone(),
+        scratch_owner: .None,
+        producer_generation: prod_gen,
+        digest_cache: DigestCache.new(),
+        script_touch_epoch: 0u64,
+        command_count: 0u64,
+        dirty: false,
+        shutdown_requested: false,
+        snapshots: std.BTreeMap.new<str, SnapshotMeta>(),
+        snapshot_order: Vec.new<str>(),
+        current_snapshot: .None,
+        snapshot_seq: 0u64,
+        oracle_cache: .None,
+        shot_tiles: ba_commands.shots.TileCache.new(),
+        gpu_hooks: ba_commands.physics.gpu_hook.GpuHooks.new(),
+        files: ba_commands.file_rollback.FileJournal.new(),
+        file_run: .None,
+        extensions_project: .None,
+        metal_tile_cap: .None,
+        replica_sync: .None,
+        blood_scene: .None,
+        auto_sim_cache_dir: .None,
+        keep_auto_sim_cache: false,
+        blood_renderer: BloodRenderer.new(),
+        remote_scene: .None,
+        dirty_override: .None,
+        phase_clock: ba_commands.phases.PhaseClock.new(),
+        build_info: BuildInfo.default_info(),
+        config_path_override: .None,
+        session_overrides: ba_commands.jv.obj(),
+        runtime_fs: .None,
+        cache_fallback: .None,
+        work_depth: 0u64,
+        last_work_ns: 0u64,
+        is_daemon: false,
+        gpu_reason: "",
+        gpu_vram_warned: false,
+        gpu_peak_mib: 0u64,
+        gpu_last_slot: .None,
+        gpu_last_wait_ms: 0.0f64,
+        gpu_active_slot: .None,
+        gpu_active_res: .None,
+        gpu_renderer_state: .None,
+        direct_host_enabled: false,
+        direct_abi_tag: "",
+        preloaded_plugin: .None,
+        pending_mesh_columns: .None,
+        jobs: std.BTreeMap.new<str, ba_commands.svc.types.JobInfo>(),
+        job_seq: 0u64,
+        current_job_id: .None,
+        cancelled: false,
+        job_progress: Vec.new<ba_commands.svc.types.JobProgress>(),
+        ext_manifests: Vec.new<ba_commands.svc.types.ExtManifest>(),
+        ext_discovered: false,
+        first_render_done: false,
+        sequence_freezes: 0u64,
+        temp_seq: 0u64,
+        watch_epoch: 0u64,
+        metal_kernel_compile_ms: 0.0f64,
+        farm_publication_pending: false,
+        farm_runtime_root: .None
+    }
+}
+
+pub fn SessionState.new(session_id: str) -> SessionState needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let root = ba_commands.engine_os.resolve_runtime_root(.None)
+    let scratch = ba_commands.path.join(root, "scratch")
+    let dir = session_dir(scratch, session_id)
+    let now = std.sys.Clock.now()
+    let state = SessionState.new_in_path(session_id, dir, now)
+    let probe = ba_commands.path.join(state.scratch_dir, ".probe")
+    match ba_commands.path.ensure_parent(probe) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    return state
+}
+
+pub fn SessionState.in_dir(session_id: str, move dir: ba_commands.engine_os.OwnedDir) -> SessionState needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let path = dir.path.clone()
+    let state = SessionState.new_in_path(session_id, path, now)
+    state.scratch_owner = .Some(dir)
+    return state
+}
+
+pub fn SessionState.close(mut s: SessionState) needs { std.sys.Fs } {
+    s.files.end_session()
+    if !s.keep_auto_sim_cache {
+        if s.auto_sim_cache_dir is .Some(dir) {
+            ba_commands.path.remove_tree_quiet(dir)
+            s.auto_sim_cache_dir = .None
+        }
+    }
+    ba_commands.path.remove_tree_quiet(s.scratch_dir)
+    s.scratch_owner = .None
+}
+
+pub fn SessionState.restore_access(mut s: SessionState, access: SceneAccess) needs { ba_commands.svc.media.EditSvc } {
+    let new_access = SceneAccess {
+        lease: access.lease.clone(),
+        read_only: access.read_only,
+        stale: access.stale.clone()
+    }
+    s.access.lease = .None
+    if !new_access.read_only {
+        if s.loaded_source is .Some(source) {
+            new_access.read_only = true
+            match ba_commands.svc.media.EditSvc.check_lineage(source.source) {
+                .Ok(status) => {
+                    new_access.stale = status.stale_path
+                    if !status.read_only {
+                        match ba_commands.svc.media.EditSvc.acquire_lease(source.source, s.session_id, false) {
+                            .Ok(lease_opt) => {
+                                new_access.read_only = lease_opt is .None
+                                new_access.lease = lease_opt
+                            }
+                            .Err(_) => {
+                                new_access.read_only = true
+                            }
+                        }
+                    }
+                }
+                .Err(_) => {
+                    new_access.read_only = true
+                }
+            }
+        }
+    }
+    s.access = new_access
+}
+
+pub fn SessionState.set_remote_scene(mut s: SessionState, e: ba_commands.dom.NativeEngine, pin: ba_farm.RemoteScenePin) {
+    let stamp = DigestStamp.of(s, e)
+    s.remote_scene = .Some(PinnedRemoteScene { pin: pin.clone(), stamp: stamp })
+    s.dirty = false
+    if s.command_count == 0u64 {
+        s.command_count = 1u64
+    }
+}
+
+pub fn SessionState.active_remote_scene(s: SessionState, e: ba_commands.dom.NativeEngine) -> Option<ba_farm.RemoteScenePin> {
+    if s.remote_scene is .Some(pinned) {
+        if pinned.stamp == DigestStamp.of(s, e) {
+            return .Some(pinned.pin.clone())
+        }
+    }
+    return .None
+}
+
+pub fn SessionState.clear_remote_scene(mut s: SessionState) {
+    s.remote_scene = .None
+}
+
+pub fn SessionState.file_store(s: SessionState) -> str {
+    return ba_commands.path.join(s.scratch_dir, ba_commands.file_rollback.STORE_DIR)
+}
+
+priv fn is_protected_cache_path(dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let norm = ba_commands.path.normalize(dir)
+    let protected = ba_commands.render_export.policy.protected_dirs()
+    for i in 0..protected.len() {
+        if ba_commands.path.is_under(norm, protected[i]) {
+            return true
+        }
+    }
+    return false
+}
+
+priv fn default_snow_cache_root() -> str needs { std.sys.Env, std.sys.Fs } {
+    match ba_commands.path.expand_path("~/.cache/baku/snow", "") {
+        .Ok(p) => return p,
+        .Err(_) => {}
+    }
+    let root = ba_commands.engine_os.resolve_runtime_root(.None)
+    return ba_commands.path.join(root, "snow")
+}
+
+pub fn SessionState.ensure_auto_snow_cache_dir(mut s: SessionState, cfg: ba_protocol.BaConfig) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if s.auto_sim_cache_dir is .Some(dir) {
+        return ba_commands.path.join(dir, "snow")
+    }
+    let root = default_snow_cache_root()
+    if cfg.cache_dir is .Some(dir) {
+        if dir.len > 0u64 && !is_protected_cache_path(dir) {
+            root = ba_commands.path.join(dir, "sim-cache")
+        }
+    }
+    let leaf = match ba_commands.path.file_name(s.scratch_dir) {
+        .Some(n) => n.clone(),
+        .None => "${s.session_id}-${std.sys.Process.pid().to_u64()}"
+    }
+    let base = ba_commands.path.join3(root, "sessions", leaf)
+    s.auto_sim_cache_dir = .Some(base.clone())
+    return ba_commands.path.join(base, "snow")
+}
+
+pub fn SessionState.latest_file_point(s: SessionState) -> Option<u64> {
+    let best = s.file_run
+    let entries = s.snapshots.entries_cloned()
+    for i in 0..entries.len() {
+        let seq = entries[i].1.file_seq
+        match best {
+            .Some(b) => {
+                if seq > b {
+                    best = .Some(seq)
+                }
+            }
+            .None => {
+                best = .Some(seq)
+            }
+        }
+    }
+    return best
+}
+
+pub fn SessionState.oldest_file_point(s: SessionState) -> Option<u64> {
+    let best = s.file_run
+    let entries = s.snapshots.entries_cloned()
+    for i in 0..entries.len() {
+        let seq = entries[i].1.file_seq
+        match best {
+            .Some(b) => {
+                if seq < b {
+                    best = .Some(seq)
+                }
+            }
+            .None => {
+                best = .Some(seq)
+            }
+        }
+    }
+    return best
+}
+
+pub fn SessionState.before_file_write(mut s: SessionState, path: str, cap: u64) -> Result<Option<str>, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let point = match s.latest_file_point() {
+        .Some(p) => p,
+        .None => return .Ok(.None)
+    }
+    let refuse: bool = s.file_run.is_some()
+    let key_res = ba_commands.file_rollback.canonical_key(path)
+    let key = match key_res {
+        .Ok(k) => k,
+        .Err(_) => {
+            if refuse {
+                return .Err(ba_commands.jv.err_state_hint("Did not write '${path}'", "Write to a path that resolves, or pass script.run atomic: false."))
+            }
+            return .Ok(.None)
+        }
+    }
+    let store = s.file_store()
+    let final_key = s.files.before_write(store, key, point, refuse, cap)?
+    return .Ok(.Some(final_key))
+}
+
+pub fn SessionState.after_file_write(mut s: SessionState, key: str) needs { std.sys.Fs } {
+    s.files.after_write(key)
+}
+
+pub fn SessionState.abandon_files_since(mut s: SessionState, pos: u64) needs { std.sys.Fs } {
+    let store = s.file_store()
+    s.files.abandon_since(store, pos)
+}
+
+pub fn SessionState.restore_files_to_with(mut s: SessionState, point: u64, force: bool, remove_new: bool) -> Result<ba_commands.file_rollback.Restored, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let store = s.file_store()
+    return s.files.restore_to_with(store, point, force, remove_new)
+}
+
+pub fn SessionState.restore_files_to(mut s: SessionState, point: u64, force: bool) -> Result<ba_commands.file_rollback.Restored, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let store = s.file_store()
+    return s.files.restore_to_with(store, point, force, false)
+}
+
+pub fn SessionState.forget_files(mut s: SessionState) needs { std.sys.Fs } {
+    if s.files.is_empty() {
+        return
+    }
+    let store = s.file_store()
+    let oldest = s.oldest_file_point()
+    s.files.prune_before(store, oldest)
+}
+
+priv enum Stored {
+    Copied { file: str, path: str }
+    Pinned { reason: str }
+}
+
+priv fn ensure_dir_str(p: str) -> Result<(), str> needs { std.sys.Fs } {
+    let probe = ba_commands.path.join(p, ".keep")
+    match ba_commands.path.ensure_parent(probe) {
+        .Ok(_) => return .Ok(()),
+        .Err(_) => return .Err("failed to create directory '${p}'")
+    }
+}
+
+priv fn remove_written(written: Vec<str>) needs { std.sys.Fs } {
+    for i in 0..written.len() {
+        ba_commands.path.remove_quiet(written[i])
+    }
+}
+
+priv fn cleanup_paths(paths: Vec<str>) needs { std.sys.Fs } {
+    for i in 0..paths.len() {
+        ba_commands.path.remove_quiet(paths[i])
+    }
+}
+
+priv fn stored_file_name(source: str) -> str {
+    match ba_commands.path.file_name(source) {
+        .Some(n) => {
+            if n.len == 0u64 || n == "." || n == ".." {
+                return "snapshot.blend"
+            }
+            return n.clone()
+        }
+        .None => return "snapshot.blend"
+    }
+}
+
+priv fn unique_path(dir: str, base: str) -> Result<(str, str), str> needs { std.sys.Fs } {
+    let stem = match ba_commands.path.file_stem(base) {
+        .Some(s) => s.clone(),
+        .None => "snapshot"
+    }
+    let ext = match ba_commands.path.extension(base) {
+        .Some(e) => ".${e}",
+        .None => ""
+    }
+    let number: u64 = 1u64
+    while number <= 10000u64 {
+        let name = if number == 1u64 {
+            base.clone()
+        } else {
+            "${stem}-${number}${ext}"
+        }
+        let candidate = ba_commands.path.join(dir, name)
+        if !ba_commands.path.exists(candidate) {
+            return .Ok((candidate, name))
+        }
+        number = number + 1u64
+    }
+    return .Err("no free snapshot file name for '${base}' in '${dir}'")
+}
+
+pub fn plain_file_name(name: str) -> bool {
+    if name.len == 0u64 || name == "." || name == ".." {
+        return false
+    }
+    let n = name.len
+    for i in 0..n {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' || b == ':' {
+            return false
+        }
+    }
+    let last = name.byte(n - 1u64)
+    if last == ' ' || last == '.' {
+        return false
+    }
+    let low = ba_commands.jv.lower(name)
+    let stem = match ba_commands.jv.split_once(low, ".") {
+        .Some(pair) => pair.0,
+        .None => low
+    }
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" {
+        return false
+    }
+    if ba_commands.jv.strip_prefix(stem, "com") is .Some(rest) {
+        if rest.len == 1u64 {
+            let d = rest.byte(0u64)
+            if d >= '1' && d <= '9' {
+                return false
+            }
+        }
+    }
+    if ba_commands.jv.strip_prefix(stem, "lpt") is .Some(rest) {
+        if rest.len == 1u64 {
+            let d = rest.byte(0u64)
+            if d >= '1' && d <= '9' {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+priv fn resolve_blob(dir: str, file: str) -> Result<str, str> {
+    if !plain_file_name(file) {
+        return .Err("snapshot manifest file '${file}' is not a plain relative path")
+    }
+    return .Ok(ba_commands.path.join(dir, file))
+}
+
+priv fn loaded_source_to_json(ls: Option<LoadedSource>) -> std.json.Value {
+    if ls is .Some(s) {
+        let o = ba_commands.jv.obj()
+        let v_file = ba_commands.jv.str_v(s.file)
+        ba_commands.jv.set(mut o, "file", move v_file)
+        let v_src = ba_commands.jv.str_v(s.source)
+        ba_commands.jv.set(mut o, "source", move v_src)
+        let v_hash = ba_commands.jv.str_v(s.hash)
+        ba_commands.jv.set(mut o, "hash", move v_hash)
+        return o
+    }
+    return ba_commands.jv.null_v()
+}
+
+priv fn loaded_source_from_json(v: std.json.Value) -> Result<Option<LoadedSource>, str> {
+    if ba_commands.jv.get(v, "file") is .None {
+        return .Ok(.None)
+    }
+    let file = match ba_commands.jv.str_at(v, "file") {
+        .Some(s) => s,
+        .None => return .Err("loaded_source missing file")
+    }
+    let source = match ba_commands.jv.str_at(v, "source") {
+        .Some(s) => s,
+        .None => return .Err("loaded_source missing source")
+    }
+    let hash = match ba_commands.jv.str_at(v, "hash") {
+        .Some(s) => s,
+        .None => return .Err("loaded_source missing hash")
+    }
+    return .Ok(.Some(LoadedSource { file: file, source: source, hash: hash }))
+}
+
+priv fn scene_access_to_json(a: SceneAccess) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    let v_ro = ba_commands.jv.bool_v(a.read_only)
+    ba_commands.jv.set(mut o, "read_only", move v_ro)
+    let v_stale = ba_commands.jv.opt_str_v(a.stale)
+    ba_commands.jv.set(mut o, "stale", move v_stale)
+    return o
+}
+
+priv fn scene_access_from_json(v: std.json.Value) -> SceneAccess {
+    let ro = ba_commands.jv.bool_or(v, "read_only", false)
+    let stale: Option<str> = .None
+    match ba_commands.jv.get(v, "stale") {
+        .Some(sv) => {
+            match sv {
+                .Str { value } => {
+                    stale = .Some(value.clone())
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+    return SceneAccess { lease: .None, read_only: ro, stale: stale }
+}
+
+pub fn snapshot_names(s: SessionState) -> Vec<str> {
+    let names = Vec.with_capacity<str>(s.snapshots.len())
+    for i in 0..s.snapshot_order.len() {
+        let name = s.snapshot_order[i]
+        if s.snapshots.contains(name) && !ba_commands.jv.contains_str(names.view_of(), name) {
+            names.push(name.clone())
+        }
+    }
+    let keys = s.snapshots.keys_cloned()
+    for i in 0..keys.len() {
+        let name = keys[i]
+        if !ba_commands.jv.contains_str(names.view_of(), name) {
+            names.push(name.clone())
+        }
+    }
+    return names
+}
+
+priv fn store_snapshot_blob(source: str, dir: str, mut written: Vec<str>) -> Result<Stored, str> needs { std.sys.Fs } {
+    match ba_commands.path.stat_nofollow(source) {
+        .Ok(st) => {
+            if !(st.kind is .File) {
+                return .Ok(Stored.Pinned { reason: "not a regular file" })
+            }
+        }
+        .Err(e) => {
+            return .Ok(Stored.Pinned { reason: "missing: ${e}" })
+        }
+    }
+    let base = stored_file_name(source)
+    let pair = unique_path(dir, base)?
+    let dest = pair.0
+    let file = pair.1
+    match ba_commands.path.copy_file(source, dest) {
+        .Ok(_) => {}
+        .Err(e) => {
+            return .Err("copy snapshot ${source} to ${dest}: ${e}")
+        }
+    }
+    written.push(dest.clone())
+    match ba_commands.path.with_extension(source, "blrc") {
+        .Some(src_rc) => {
+            if ba_commands.path.is_file(src_rc) {
+                match ba_commands.path.with_extension(dest, "blrc") {
+                    .Some(dst_rc) => {
+                        match ba_commands.path.copy_file(src_rc, dst_rc) {
+                            .Ok(_) => {}
+                            .Err(e) => {
+                                return .Err("copy snapshot library receipts ${src_rc} to ${dst_rc}: ${e}")
+                            }
+                        }
+                        written.push(dst_rc)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    return .Ok(Stored.Copied { file: file, path: dest })
+}
+
+priv fn save_snapshots_inner(s: SessionState, dir: str, mut written: Vec<str>) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let blobs = ba_commands.path.join(dir, SNAPSHOTS_DIR)
+    if s.snapshots.len() > 0u64 {
+        ensure_dir_str(blobs)?
+    }
+
+    let rows = Vec.new<std.json.Value>()
+    let pinned = Vec.new<std.json.Value>()
+    let names = snapshot_names(s)
+    for i in 0..names.len() {
+        let name = names[i]
+        let snapshot = match s.snapshots.get_cloned(name) {
+            .Some(sn) => sn,
+            .None => continue
+        }
+        let stored = store_snapshot_blob(snapshot.path, blobs, mut written)?
+        let file_opt: Option<str> = .None
+        let reason_opt: Option<str> = .None
+        match stored {
+            .Copied { file, path } => {
+                file_opt = .Some(file)
+            }
+            .Pinned { reason } => {
+                reason_opt = .Some(reason.clone())
+                let prow = ba_commands.jv.obj()
+                let vn = ba_commands.jv.str_v(name)
+                ba_commands.jv.set(mut prow, "name", move vn)
+                let vp = ba_commands.jv.str_v(snapshot.path)
+                ba_commands.jv.set(mut prow, "path", move vp)
+                let vr = ba_commands.jv.str_v(reason)
+                ba_commands.jv.set(mut prow, "reason", move vr)
+                pinned.push(prow)
+            }
+        }
+        let row = ba_commands.jv.obj()
+        let v_name = ba_commands.jv.str_v(snapshot.name)
+        ba_commands.jv.set(mut row, "name", move v_name)
+        let v_file = ba_commands.jv.opt_str_v(file_opt)
+        ba_commands.jv.set(mut row, "file", move v_file)
+        let v_reason = ba_commands.jv.opt_str_v(reason_opt)
+        ba_commands.jv.set(mut row, "reason", move v_reason)
+        let v_parent = ba_commands.jv.opt_str_v(snapshot.parent)
+        ba_commands.jv.set(mut row, "parent", move v_parent)
+        let v_note = ba_commands.jv.str_v(snapshot.note)
+        ba_commands.jv.set(mut row, "note", move v_note)
+        let v_created = ba_commands.jv.f64_v(snapshot.created_at)
+        ba_commands.jv.set(mut row, "created_at", move v_created)
+        let v_bytes = ba_commands.jv.u64_v(snapshot.bytes)
+        ba_commands.jv.set(mut row, "bytes", move v_bytes)
+        let v_objects = ba_commands.jv.u64_v(snapshot.objects)
+        ba_commands.jv.set(mut row, "objects", move v_objects)
+        let v_ls = loaded_source_to_json(snapshot.loaded_source)
+        ba_commands.jv.set(mut row, "loaded_source", move v_ls)
+        let v_sa = scene_access_to_json(snapshot.access)
+        ba_commands.jv.set(mut row, "scene_access", move v_sa)
+        let v_dig = ba_commands.blend_digest.IdDigest.to_json(snapshot.id_digest)
+        ba_commands.jv.set(mut row, "digest", move v_dig)
+        let v_seq = ba_commands.jv.u64_v(snapshot.file_seq)
+        ba_commands.jv.set(mut row, "file_seq", move v_seq)
+        rows.push(row)
+    }
+
+    let blobs_parent = match ba_commands.path.parent(blobs) {
+        .Some(p) => p.clone(),
+        .None => dir.clone()
+    }
+    let blobs_dir = ba_commands.path.join(blobs_parent, ba_commands.file_rollback.STORE_DIR)
+    let hashes = s.files.blobs()
+    for i in 0..hashes.len() {
+        let hash = hashes[i]
+        ensure_dir_str(blobs_dir)?
+        let from = ba_commands.path.join(s.file_store(), hash)
+        let to = ba_commands.path.join(blobs_dir, hash)
+        match ba_commands.path.copy_file(from, to) {
+            .Ok(_) => {}
+            .Err(e) => {
+                return .Err("copy kept file state ${hash}: ${e}")
+            }
+        }
+        written.push(to)
+    }
+
+    if s.snapshots.len() > 0u64 {
+        ba_commands.path.sync_dir_quiet(blobs)
+    }
+
+    let manifest = ba_commands.jv.obj()
+    let v_fmt = ba_commands.jv.str_v(SNAPSHOTS_FORMAT)
+    ba_commands.jv.set(mut manifest, "format", move v_fmt)
+    let v_sess = ba_commands.jv.str_v(s.session_id)
+    ba_commands.jv.set(mut manifest, "session", move v_sess)
+    let v_order = ba_commands.jv.str_list_v(names.view_of())
+    ba_commands.jv.set(mut manifest, "order", move v_order)
+    let v_cur = ba_commands.jv.opt_str_v(s.current_snapshot)
+    ba_commands.jv.set(mut manifest, "current", move v_cur)
+    let v_seq = ba_commands.jv.u64_v(s.snapshot_seq)
+    ba_commands.jv.set(mut manifest, "seq", move v_seq)
+    let v_rows = ba_commands.jv.list_v(move rows)
+    ba_commands.jv.set(mut manifest, "snapshots", move v_rows)
+    let v_pinned = ba_commands.jv.list_v(move pinned)
+    ba_commands.jv.set(mut manifest, "pinned", move v_pinned)
+    let v_files = ba_commands.file_rollback.FileJournal.to_json(s.files)
+    ba_commands.jv.set(mut manifest, "files", move v_files)
+    return .Ok(manifest)
+}
+
+pub fn SessionState.save_snapshots(s: SessionState, dir: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let written = Vec.new<str>()
+    match save_snapshots_inner(s, dir, mut written) {
+        .Ok(m) => return .Ok(m),
+        .Err(e) => {
+            remove_written(written)
+            return .Err(e)
+        }
+    }
+}
+
+priv fn stage_snapshot_file(source: str, stage: str, index: u64, scratch_dir: str) -> Result<(str, Vec<str>), str> needs { std.sys.Fs } {
+    let staged = ba_commands.path.join(stage, "${index}.blend")
+    match ba_commands.path.copy_file(source, staged) {
+        .Ok(_) => {}
+        .Err(e) => {
+            return .Err("copy snapshot from ${source}: ${e}")
+        }
+    }
+    let base = stored_file_name(source)
+    let pair = unique_path(scratch_dir, base)?
+    let dest = pair.0
+    match ba_commands.file_rollback.replace_file(staged, dest) {
+        .Ok(_) => {}
+        .Err(e) => {
+            return .Err("move snapshot to ${dest}: ${e}")
+        }
+    }
+    let moved = Vec.new<str>()
+    moved.push(dest.clone())
+    match ba_commands.path.with_extension(source, "blrc") {
+        .Some(src_rc) => {
+            if ba_commands.path.is_file(src_rc) {
+                let staged_rc = ba_commands.path.join(stage, "${index}.blrc")
+                match ba_commands.path.copy_file(src_rc, staged_rc) {
+                    .Ok(_) => {}
+                    .Err(e) => {
+                        return .Err("copy snapshot library receipts from ${src_rc}: ${e}")
+                    }
+                }
+                match ba_commands.path.with_extension(dest, "blrc") {
+                    .Some(dst_rc) => {
+                        match ba_commands.file_rollback.replace_file(staged_rc, dst_rc) {
+                            .Ok(_) => {}
+                            .Err(e) => {
+                                return .Err("move snapshot library receipts to ${dst_rc}: ${e}")
+                            }
+                        }
+                        moved.push(dst_rc)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    return .Ok((dest, moved))
+}
+
+pub fn SessionState.load_snapshots(mut s: SessionState, dir: str, meta: std.json.Value) -> Result<(), str> needs { std.sys.Fs } {
+    let format = match ba_commands.jv.str_at(meta, "format") {
+        .Some(f) => f,
+        .None => return .Err("snapshot manifest has no format")
+    }
+    match ba_commands.jv.str_at(meta, "session") {
+        .Some(sess) => {
+            if sess != s.session_id {
+                return .Err("snapshot manifest belongs to a different session")
+            }
+        }
+        .None => return .Err("snapshot manifest belongs to a different session")
+    }
+    if format != SNAPSHOTS_FORMAT {
+        return .Err("unsupported snapshot manifest format '${format}'")
+    }
+    if !s.snapshots.is_empty() {
+        return .Err("session '${s.session_id}' already has snapshots; restore needs a fresh scratch dir")
+    }
+    let rows_v = match ba_commands.jv.req_arr(meta, "snapshots") {
+        .Ok(v) => v,
+        .Err(_) => return .Err("snapshot manifest has no snapshots array")
+    }
+    let rows = ba_commands.jv.items(rows_v)
+    let blobs = ba_commands.path.join(dir, SNAPSHOTS_DIR)
+
+    let loaded = Vec.with_capacity<(SnapshotMeta, str)>(rows.len())
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let name = match ba_commands.jv.str_at(row, "name") {
+            .Some(n) => n,
+            .None => return .Err("snapshot row has no name")
+        }
+        for j in 0..loaded.len() {
+            if loaded[j].0.name == name {
+                return .Err("snapshot manifest repeats snapshot '${name}'")
+            }
+        }
+        let file = match ba_commands.jv.str_at(row, "file") {
+            .Some(f) => f,
+            .None => {
+                let reason = ba_commands.jv.str_or(row, "reason", "not stored")
+                return .Err("snapshot '${name}' was pinned, not copied (${reason}); it cannot be restored")
+            }
+        }
+        let source = resolve_blob(blobs, file)?
+        match ba_commands.path.stat_nofollow(source) {
+            .Ok(st) => {
+                if !(st.kind is .File) {
+                    return .Err("snapshot '${name}' blob ${source} is not a regular file")
+                }
+            }
+            .Err(e) => {
+                return .Err("snapshot '${name}' blob ${source}: ${e}")
+            }
+        }
+        let parent = ba_commands.jv.str_at(row, "parent")
+        let note = ba_commands.jv.str_or(row, "note", "")
+        let created_at = match ba_commands.jv.f64_at(row, "created_at") {
+            .Some(c) => c,
+            .None => return .Err("snapshot '${name}' has no created_at")
+        }
+        let bytes = ba_commands.jv.u64_or(row, "bytes", 0)
+        let objects = ba_commands.jv.u64_or(row, "objects", 0)
+        let id_digest = match ba_commands.jv.get(row, "digest") {
+            .Some(dv) => ba_commands.blend_digest.IdDigest.from_json(dv)?,
+            .None => ba_commands.blend_digest.IdDigest.new()
+        }
+        let access = match ba_commands.jv.get(row, "scene_access") {
+            .Some(av) => scene_access_from_json(av),
+            .None => SceneAccess.default_access()
+        }
+        let loaded_source: Option<LoadedSource> = match ba_commands.jv.get(row, "loaded_source") {
+            .Some(lv) => loaded_source_from_json(lv)?,
+            .None => .None
+        }
+        let file_seq = ba_commands.jv.u64_or(row, "file_seq", 0)
+        let snapshot = SnapshotMeta {
+            access: access,
+            loaded_source: loaded_source,
+            name: name,
+            path: "",
+            parent: parent,
+            note: note,
+            created_at: created_at,
+            bytes: bytes,
+            objects: objects,
+            id_digest: id_digest,
+            file_seq: file_seq
+        }
+        loaded.push((snapshot, source))
+    }
+
+    let stage_seq = s.next_temp_seq()
+    let stage = ba_commands.path.join(s.scratch_dir, ".snapshot-restore-${stage_seq}")
+    ensure_dir_str(stage)?
+
+    let paths = Vec.with_capacity<str>(loaded.len())
+    let moved = Vec.new<str>()
+    let i: u64 = 0
+    while i < loaded.len() {
+        let source = loaded[i].1
+        match stage_snapshot_file(source, stage, i, s.scratch_dir) {
+            .Ok(pair) => {
+                paths.push(pair.0)
+                moved.append_move(move pair.1)
+            }
+            .Err(e) => {
+                cleanup_paths(moved)
+                ba_commands.path.remove_tree_quiet(stage)
+                return .Err(e)
+            }
+        }
+        i = i + 1u64
+    }
+    ba_commands.path.remove_tree_quiet(stage)
+
+    let files = match ba_commands.jv.get(meta, "files") {
+        .Some(fv) => ba_commands.file_rollback.FileJournal.from_json(fv)?,
+        .None => ba_commands.file_rollback.FileJournal.new()
+    }
+    let from_dir = match ba_commands.path.parent(blobs) {
+        .Some(p) => ba_commands.path.join(p, ba_commands.file_rollback.STORE_DIR),
+        .None => ba_commands.path.join(dir, ba_commands.file_rollback.STORE_DIR)
+    }
+    let store = s.file_store()
+    let hashes = files.blobs()
+    let copied = Vec.new<str>()
+    if hashes.len() > 0u64 {
+        match ensure_dir_str(store) {
+            .Ok(_) => {}
+            .Err(e) => {
+                cleanup_paths(paths)
+                return .Err(e)
+            }
+        }
+    }
+    for j in 0..hashes.len() {
+        let hash = hashes[j]
+        let from = ba_commands.path.join(from_dir, hash)
+        let to = ba_commands.path.join(store, hash)
+        match ba_commands.path.copy_file(from, to) {
+            .Ok(_) => {}
+            .Err(e) => {
+                cleanup_paths(copied)
+                cleanup_paths(paths)
+                return .Err("copy kept file state ${hash}: ${e}")
+            }
+        }
+        copied.push(to)
+    }
+    s.files = files
+
+    let snapshots = std.BTreeMap.new<str, SnapshotMeta>()
+    for k in 0..loaded.len() {
+        let snap = loaded[k].0.clone()
+        snap.path = paths[k].clone()
+        let nm = snap.name.clone()
+        snapshots.insert(move nm, move snap)
+    }
+
+    let order_names = Vec.new<str>()
+    match ba_commands.jv.get(meta, "order") {
+        .Some(ov) => {
+            let items = ba_commands.jv.items(ov)
+            for k in 0..items.len() {
+                match items[k] {
+                    .Str { value } => {
+                        if snapshots.contains(value) && !ba_commands.jv.contains_str(order_names.view_of(), value) {
+                            order_names.push(value.clone())
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    let keys = snapshots.keys_cloned()
+    for k in 0..keys.len() {
+        let nm = keys[k]
+        if !ba_commands.jv.contains_str(order_names.view_of(), nm) {
+            order_names.push(nm.clone())
+        }
+    }
+
+    let seq = ba_commands.jv.u64_or(meta, "seq", 0)
+    for k in 0..keys.len() {
+        let nm = keys[k]
+        match ba_commands.jv.strip_prefix(nm, "snap-") {
+            .Some(suffix) => {
+                match ba_commands.jv.parse_u64_opt(suffix) {
+                    .Some(n) => {
+                        if n > seq {
+                            seq = n
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let current: Option<str> = .None
+    match ba_commands.jv.str_at(meta, "current") {
+        .Some(cur) => {
+            if snapshots.contains(cur) {
+                current = .Some(cur)
+            }
+        }
+        .None => {}
+    }
+
+    s.snapshots = snapshots
+    s.snapshot_order = order_names
+    s.current_snapshot = current
+    s.snapshot_seq = seq
+    return .Ok(())
+}
+
+pub fn SessionState.clear_snapshots(mut s: SessionState) needs { std.sys.Fs } {
+    let entries = s.snapshots.entries_cloned()
+    for i in 0..entries.len() {
+        let path = entries[i].1.path
+        ba_commands.path.remove_quiet(path)
+        match ba_commands.path.with_extension(path, "blrc") {
+            .Some(rc) => ba_commands.path.remove_quiet(rc),
+            .None => {}
+        }
+    }
+    s.snapshots.clear()
+    s.snapshot_order.clear()
+    s.current_snapshot = .None
+    s.snapshot_seq = 0u64
+    s.forget_files()
+}
+
+pub fn SessionState.cached_scene_digest(mut s: SessionState, e: ba_commands.dom.NativeEngine) -> Result<ba_commands.blend_digest.SceneDigest, str> {
+    let stamp = DigestStamp.of(s, e)
+    if s.digest_cache.scene is .Some(pair) {
+        if pair.0 == stamp {
+            s.digest_cache.hits = s.digest_cache.hits + 1u64
+            return .Ok(pair.1.clone())
+        }
+    }
+    s.digest_cache.misses = s.digest_cache.misses + 1u64
+    let digest = ba_commands.blend_digest.digest_engine(e)?
+    s.digest_cache.scene = .Some((stamp, digest.clone()))
+    return .Ok(digest)
+}
+
+pub fn SessionState.cached_producer_digest(mut s: SessionState, e: ba_commands.dom.NativeEngine) -> Result<u64, str> {
+    let stamp = DigestStamp.of(s, e)
+    if s.digest_cache.producer is .Some(pair) {
+        if pair.0 == stamp {
+            s.digest_cache.hits = s.digest_cache.hits + 1u64
+            return .Ok(pair.1)
+        }
+    }
+    s.digest_cache.misses = s.digest_cache.misses + 1u64
+    let engine = e.clone()
+    let bytes = engine.exact_save_cached()
+    let digest = ba_commands.blend_digest.producer_digest(bytes.view_of())?
+    s.digest_cache.producer = .Some((stamp, digest))
+    return .Ok(digest)
+}
+
+pub fn SessionState.cached_sequence_digest(mut s: SessionState, e: ba_commands.dom.NativeEngine) -> Result<[u8; 32], str> {
+    let stamp = DigestStamp.of(s, e)
+    if s.digest_cache.sequence is .Some(pair) {
+        if pair.0 == stamp {
+            s.digest_cache.hits = s.digest_cache.hits + 1u64
+            return .Ok(pair.1)
+        }
+    }
+    s.digest_cache.misses = s.digest_cache.misses + 1u64
+    let engine = e.clone()
+    let bytes = engine.exact_save_cached()
+    let digest = ba_commands.blend_digest.sequence_digest(bytes.view_of())?
+    s.digest_cache.sequence = .Some((stamp, digest))
+    return .Ok(digest)
+}
+
+pub fn SessionState.next_temp_seq(mut s: SessionState) -> u64 {
+    s.temp_seq = s.temp_seq + 1u64
+    return s.temp_seq
+}
+
+pub fn SessionState.set_dirty_override(mut s: SessionState, d: Option<bool>) {
+    s.dirty_override = d
+}
+
+pub fn SessionState.take_dirty_override(mut s: SessionState) -> Option<bool> {
+    let d = s.dirty_override
+    s.dirty_override = .None
+    return d
+}
+
+pub struct CommandContext {
+    pub engine: ba_commands.dom.NativeEngine
+    pub state: SessionState
+    pub config: ba_protocol.BaConfig
+    pub registry: ba_commands.spec_abi.SpecRegistry
+    pub registered_commands: Vec<str>
+}
+
+pub fn CommandContext.new(
+    move engine: ba_commands.dom.NativeEngine,
+    move state: SessionState,
+    move config: ba_protocol.BaConfig,
+    move registry: ba_commands.spec_abi.SpecRegistry,
+    move registered_commands: Vec<str>
+) -> CommandContext {
+    return CommandContext {
+        engine: engine,
+        state: state,
+        config: config,
+        registry: registry,
+        registered_commands: registered_commands
+    }
+}
+
+pub fn CommandContext.set_dirty_override(mut ctx: CommandContext, d: Option<bool>) {
+    ctx.state.set_dirty_override(d)
+}
+
+pub fn CommandContext.take_dirty_override(mut ctx: CommandContext) -> Option<bool> {
+    return ctx.state.take_dirty_override()
+}
+
+pub fn CommandContext.is_cancelled(ctx: CommandContext) -> bool needs { ba_commands.svc.host.JobSvc } {
+    if ctx.state.cancelled {
+        return true
+    }
+    return ba_commands.svc.host.JobSvc.is_cancelled()
+}
+
+pub fn CommandContext.emit_progress(mut ctx: CommandContext, stage: str, current: u64, total: u64, message: str) needs { ba_commands.svc.host.JobSvc } {
+    let st = if message.len > 0u64 {
+        "${stage}: ${message}"
+    } else {
+        stage.clone()
+    }
+    let prog: f32 = if total > 0u64 {
+        (current.to_f64() / total.to_f64()).to_f32()
+    } else {
+        0.0f32
+    }
+    let p = ba_commands.svc.types.JobProgress {
+        stage: st,
+        frame: 0i32,
+        frames_done: 0i32,
+        total_frames: 0i32,
+        done: current,
+        total: total,
+        progress: prog
+    }
+    ctx.state.job_progress.push(p.clone())
+    ba_commands.svc.host.JobSvc.emit_progress(p)
+}
+
+pub fn CommandContext.next_temp_seq(mut ctx: CommandContext) -> u64 {
+    return ctx.state.next_temp_seq()
+}
+
+pub fn CommandContext.publish_outputs(mut ctx: CommandContext, outputs: Vec<ba_commands.assets.files.Output>) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if outputs.len() == 0u64 {
+        return .Ok(())
+    }
+    let position: u64 = ctx.state.files.next_seq()
+    let temp_batch: bool = outputs.len() > 1u64 && ctx.state.file_run.is_none()
+    if temp_batch {
+        ctx.state.file_run = .Some(position)
+    }
+    let cap = ctx.config.file_rollback_max_bytes
+    let tracked = Vec.new<str>()
+    let first_err: Option<ba_protocol.CommandError> = .None
+    let i: u64 = 0
+    while i < outputs.len() && first_err.is_none() {
+        let path = outputs[i].path.clone()
+        match ctx.state.before_file_write(path, cap) {
+            .Ok(k) => {
+                if k is .Some(key) {
+                    tracked.push(key.clone())
+                }
+            }
+            .Err(e) => {
+                first_err = .Some(e)
+            }
+        }
+        i = i + 1u64
+    }
+    let result: Result<(), ba_protocol.CommandError> = match first_err {
+        .Some(e) => Result.Err(e),
+        .None => ba_commands.assets.files.publish_direct(outputs)
+    }
+    if result is .Ok(_) {
+        let k: u64 = 0
+        while k < tracked.len() {
+            let key = tracked[k].clone()
+            ctx.state.after_file_write(key)
+            k = k + 1u64
+        }
+    }
+    if result is .Err(_) {
+        ctx.state.abandon_files_since(position)
+    }
+    if temp_batch {
+        ctx.state.file_run = .None
+        if result is .Ok(_) && ctx.state.latest_file_point().is_none() {
+            ctx.state.abandon_files_since(position)
+        }
+    }
+    return result
+}

@@ -1,0 +1,1329 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.spatial.visual_diff
+
+pub const DEFAULT_WIDTH: u32 = 512u32
+pub const DEFAULT_HEIGHT: u32 = 512u32
+pub const DEFAULT_SAMPLES: u32 = 16u32
+pub const DEFAULT_THRESHOLD: u64 = 0u64
+pub const PSNR_IDENTICAL: f64 = 100.0
+
+pub struct Plane {
+    pub w: u32
+    pub h: u32
+    pub px: Vec<[u8; 4]>
+}
+
+pub struct NamedPlane {
+    pub name: str
+    pub plane: Plane
+}
+
+@derive(Copy, Eq)
+pub struct Region {
+    pub x0: u32
+    pub y0: u32
+    pub x1: u32
+    pub y1: u32
+    pub area: u64
+}
+
+@derive(Copy)
+pub struct Metrics {
+    pub mae: f64
+    pub rmse: f64
+    pub psnr: f64
+    pub ssim: f64
+    pub max_delta: u64
+    pub changed_pixels: u64
+    pub total_pixels: u64
+    pub changed_pct: f64
+    pub chan_mae: [f64; 4]
+    pub chan_max: [u64; 4]
+}
+
+@derive(Copy)
+pub struct Aggregate {
+    pub metrics: Metrics
+    pub passed: bool
+}
+
+pub struct FrameDiff {
+    pub metrics: Metrics
+    pub regions: Vec<Region>
+    pub diff_px: Vec<u8>
+    pub passed: bool
+    pub failures: Vec<str>
+    pub width: u32
+    pub height: u32
+}
+
+pub struct FrameResult {
+    pub label: str
+    pub diff: FrameDiff
+    pub align: Option<ba_commands.svc.types.AlignResult>
+}
+
+pub struct Params {
+    pub before: str
+    pub after: str
+    pub out: str
+    pub has_out: bool
+    pub threshold: u64
+    pub max_changed_pct: Option<f64>
+    pub min_ssim: Option<f64>
+    pub min_psnr: Option<f64>
+    pub min_area: u64
+    pub dilate: u32
+    pub max_regions: u64
+    pub align: bool
+    pub mode: str
+    pub width: u32
+    pub height: u32
+    pub samples: u32
+    pub device: str
+    pub preset: str
+    pub frame: Option<i32>
+    pub camera: str
+    pub has_camera: bool
+    pub ignore_alpha: bool
+}
+
+pub fn is_allowed_key(k: str) -> bool {
+    match k {
+        "before" | "after" | "out" | "path" | "threshold" | "max_changed_pct" | "min_ssim" | "min_psnr" | "max_delta" | "min_area" | "dilate" | "max_regions" | "align" | "apply_align" | "mode" | "layout" | "width" | "height" | "samples" | "spp" | "device" | "preset" | "frame" | "camera" | "session" | "label" | "views" | "render" | "tolerance" | "contact_sheet" | "padding" | "ignore_alpha" => true,
+        _ => false,
+    }
+}
+
+pub fn canonical_mode(raw: str) -> Result<str, ba_protocol.CommandError> {
+    match ba_commands.jv.lower(raw) {
+        "three_panel" | "3panel" | "3_panel" | "both" | "triple" | "panel" => .Ok("three_panel"),
+        "side_by_side" | "sbs" | "pair" | "sidebyside" | "two_panel" => .Ok("side_by_side"),
+        "heatmap" | "heat" | "diff_heatmap" => .Ok("heatmap"),
+        "overlay" | "diff_overlay" | "diff" => .Ok("overlay"),
+        _ => .Err(ba_commands.jv.err_val("Invalid mode '${raw}': expected 'three_panel', 'side_by_side', 'heatmap', or 'overlay'")),
+    }
+}
+
+pub fn canonical_device(raw: str) -> Result<str, ba_protocol.CommandError> {
+    match ba_commands.jv.upper(raw) {
+        "AUTO" => .Ok("AUTO"),
+        "CPU" => .Ok("CPU"),
+        "GPU" => .Ok("GPU"),
+        _ => .Err(ba_commands.jv.err_val("'device' must be AUTO, CPU, or GPU")),
+    }
+}
+
+pub fn canonical_preset(raw: str) -> Result<str, ba_protocol.CommandError> {
+    match ba_commands.jv.lower(raw) {
+        "cycles" | "default" | "material" | "preview" | "solid" => .Ok("material"),
+        "workbench" | "fast" | "software" => .Ok("workbench"),
+        "wireframe" | "wire" => .Ok("wireframe"),
+        _ => .Err(ba_commands.jv.err_val("Invalid preset '${raw}': expected 'workbench', 'cycles', or 'material'")),
+    }
+}
+
+pub fn validate(params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> {
+    match params {
+        .Null => .Err(ba_commands.jv.err_val("spatial.visual_diff requires 'before'")),
+        .Object { keys: _, values: _ } => {
+            let ks = ba_commands.jv.keys(params);
+            let n = ks.len();
+            let i: u64 = 0u64;
+            while i < n {
+                let key_name = ks[i].clone();
+                if !is_allowed_key(key_name) {
+                    return .Err(ba_commands.jv.err_val("Unknown parameter '${key_name}' for spatial.visual_diff"));
+                }
+                i += 1u64;
+            }
+            let _ = parse_params(params)?;
+            .Ok(params.clone())
+        }
+        _ => .Err(ba_commands.jv.err_val("spatial.visual_diff parameters must be a JSON object")),
+    }
+}
+
+pub fn parse_params(params: std.json.Value) -> Result<Params, ba_protocol.CommandError> {
+    match params {
+        .Null => .Err(ba_commands.jv.err_val("spatial.visual_diff requires 'before'")),
+        .Object { keys: _, values: _ } => parse_object(params),
+        _ => .Err(ba_commands.jv.err_val("spatial.visual_diff parameters must be a JSON object")),
+    }
+}
+
+pub fn parse_object(params: std.json.Value) -> Result<Params, ba_protocol.CommandError> {
+    let before = ba_commands.jv.name_req(params, "before", "Pass an image path, image directory, .blend path, or snapshot name.")?;
+    let after = ba_commands.jv.name_req(params, "after", "Pass a second image path, directory, .blend path, or snapshot name.")?;
+
+    let out_a = ba_commands.jv.text_opt(params, "out")?;
+    let out_b = ba_commands.jv.text_opt(params, "path")?;
+    let out: str = match out_a {
+        .Some(s) => s,
+        .None => match out_b {
+            .Some(t) => t,
+            .None => "",
+        },
+    };
+    let has_out: bool = out != "";
+
+    let threshold: u64 = match ba_commands.jv.opt_u64(params, "threshold")? {
+        .Some(v) => v,
+        .None => DEFAULT_THRESHOLD,
+    };
+
+    let max_changed_pct = ba_commands.jv.opt_f64(params, "max_changed_pct")?;
+    if max_changed_pct is .Some(v) {
+        if !std.f64.is_finite(v) || v < 0.0 || v > 100.0 {
+            return .Err(ba_commands.jv.err_val("'max_changed_pct' must be a finite percentage in 0..=100"));
+        }
+    }
+    let min_ssim = ba_commands.jv.opt_f64(params, "min_ssim")?;
+    if min_ssim is .Some(v) {
+        if !std.f64.is_finite(v) {
+            return .Err(ba_commands.jv.err_val("'min_ssim' must be a finite number"));
+        }
+    }
+    let min_psnr = ba_commands.jv.opt_f64(params, "min_psnr")?;
+    if min_psnr is .Some(v) {
+        if !std.f64.is_finite(v) {
+            return .Err(ba_commands.jv.err_val("'min_psnr' must be a finite number"));
+        }
+    }
+
+    let min_area: u64 = match ba_commands.jv.opt_u64(params, "min_area")? {
+        .Some(v) => v,
+        .None => 1u64,
+    };
+    let dilate: u32 = match ba_commands.jv.opt_u32(params, "dilate")? {
+        .Some(v) => v,
+        .None => 0u32,
+    };
+    let max_regions: u64 = match ba_commands.jv.opt_u64(params, "max_regions")? {
+        .Some(v) => v,
+        .None => 0u64,
+    };
+
+    let align_a = ba_commands.jv.flag(params, "align", false)?;
+    let align_b = ba_commands.jv.flag(params, "apply_align", false)?;
+    let align: bool = align_a || align_b;
+
+    let mode_a = ba_commands.jv.text_opt(params, "mode")?;
+    let mode_b = ba_commands.jv.text_opt(params, "layout")?;
+    let mode_raw: str = match mode_a {
+        .Some(s) => s,
+        .None => match mode_b {
+            .Some(t) => t,
+            .None => "three_panel",
+        },
+    };
+    let mode = canonical_mode(mode_raw)?;
+
+    let width: u32 = match ba_commands.jv.opt_u32(params, "width")? {
+        .Some(v) => {
+            if v == 0u32 {
+                return .Err(ba_commands.jv.err_val("'width' must be >= 1"));
+            }
+            v
+        }
+        .None => DEFAULT_WIDTH,
+    };
+    let height: u32 = match ba_commands.jv.opt_u32(params, "height")? {
+        .Some(v) => {
+            if v == 0u32 {
+                return .Err(ba_commands.jv.err_val("'height' must be >= 1"));
+            }
+            v
+        }
+        .None => DEFAULT_HEIGHT,
+    };
+    let samples: u32 = match ba_commands.jv.opt_u32(params, "samples")? {
+        .Some(v) => v,
+        .None => match ba_commands.jv.opt_u32(params, "spp")? {
+            .Some(v) => v,
+            .None => DEFAULT_SAMPLES,
+        },
+    };
+    let device_raw: str = match ba_commands.jv.text_opt(params, "device")? {
+        .Some(s) => s,
+        .None => "AUTO",
+    };
+    let device = canonical_device(device_raw)?;
+    let preset_raw: str = match ba_commands.jv.text_opt(params, "preset")? {
+        .Some(s) => s,
+        .None => "workbench",
+    };
+    let preset = canonical_preset(preset_raw)?;
+    let frame = ba_commands.jv.opt_i32(params, "frame")?;
+    let cam_opt = ba_commands.jv.text_opt(params, "camera")?;
+    let (camera, has_camera) = match cam_opt {
+        .Some(c) => (c, true),
+        .None => ("", false),
+    };
+    let ignore_alpha = ba_commands.jv.flag(params, "ignore_alpha", false)?;
+
+    .Ok(Params {
+        before: before,
+        after: after,
+        out: out,
+        has_out: has_out,
+        threshold: threshold,
+        max_changed_pct: max_changed_pct,
+        min_ssim: min_ssim,
+        min_psnr: min_psnr,
+        min_area: min_area,
+        dilate: dilate,
+        max_regions: max_regions,
+        align: align,
+        mode: mode,
+        width: width,
+        height: height,
+        samples: samples,
+        device: device,
+        preset: preset,
+        frame: frame,
+        camera: camera,
+        has_camera: has_camera,
+        ignore_alpha: ignore_alpha,
+    })
+}
+
+pub fn handle(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let req = parse_params(params)?;
+    let t0 = std.sys.Clock.now();
+
+    let before_src = load_source(ctx, req.before, req)?;
+    let after_src = load_source(ctx, req.after, req)?;
+
+    if before_src.len() == 0u64 || after_src.len() == 0u64 {
+        return .Err(ba_commands.jv.err_val("No frames to compare"));
+    }
+    if before_src.len() != after_src.len() {
+        return .Err(ba_commands.jv.err_val("Frame count mismatch: ${before_src.len()} vs ${after_src.len()}"));
+    }
+
+    let results: Vec<FrameResult> = Vec.new<FrameResult>();
+    let n = before_src.len();
+    let i: u64 = 0u64;
+    while i < n {
+        let label = before_src[i].name.clone();
+        let al_opt: Option<ba_commands.svc.types.AlignResult> = .None;
+        let fd: FrameDiff = if req.align {
+            let (shifted, al) = align_apply(before_src[i].plane, after_src[i].plane)?;
+            al_opt = .Some(al);
+            compute_diff(before_src[i].plane, shifted, req)?
+        } else {
+            compute_diff(before_src[i].plane, after_src[i].plane, req)?
+        };
+        results.push(FrameResult { label: label, diff: fd, align: al_opt });
+        i += 1u64;
+    }
+
+    let agg: Aggregate = aggregate(results);
+
+    let now_ns = std.sys.Clock.now();
+    let dt_ns = std.u64.saturating_sub(now_ns, t0);
+    let compute_ms = ba_commands.jv.ns_to_ms_round3(dt_ns);
+
+    let out_image: Option<str> = if req.has_out {
+        let composed = compose_panels(before_src[0].plane, after_src[0].plane, results[0].diff, req.mode, req.threshold);
+        let rgba8 = plane_to_rgba8(composed);
+        let png = match ba_commands.codec.img.encode_png_rgba8(rgba8) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(ba_commands.jv.err_val(e)),
+        };
+        let out_path = match ba_commands.path.absolutize(req.out) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(ba_commands.jv.err_val(e)),
+        };
+        write_journaled(mut ctx, out_path, png)?;
+        .Some(out_path)
+    } else {
+        .None
+    };
+
+    let mut_check_dummy: u64 = 0u64;
+    let _ = mut_check_dummy
+
+    let per_frame: Vec<std.json.Value> = Vec.new<std.json.Value>();
+    let k: u64 = 0u64;
+    while k < results.len() {
+        per_frame.push(frame_result_json(results[k]));
+        k += 1u64;
+    }
+    let per_frame_val = ba_commands.jv.list_v(move per_frame);
+
+    let regions_val: std.json.Value = if results.len() == 1u64 {
+        regions_json(results[0].diff.regions)
+    } else {
+        ba_commands.jv.arr()
+    };
+
+    let identical: bool = agg.metrics.changed_pixels == 0u64;
+
+    let mae_str = ba_commands.jv.fmt_f64(agg.metrics.mae);
+    let ssim_str = ba_commands.jv.fmt_f64(agg.metrics.ssim);
+    let pct_str = ba_commands.jv.fmt_f64(agg.metrics.changed_pct);
+    let summary: str = if agg.passed {
+        "Visual diff PASSED: ${results.len()} frame(s), mae ${mae_str}, ssim ${ssim_str}, changed ${pct_str}%."
+    } else {
+        "Visual diff FAILED: ${results.len()} frame(s), mae ${mae_str}, ssim ${ssim_str}, changed ${pct_str}%."
+    };
+
+    let resp = std.json.object();
+    resp.push("identical", ba_commands.jv.bool_v(identical));
+    resp.push("passed", ba_commands.jv.bool_v(agg.passed));
+    resp.push("frames", ba_commands.jv.u64_v(results.len()));
+    resp.push("mode", ba_commands.jv.str_v(req.mode));
+    resp.push("threshold", ba_commands.jv.u64_v(req.threshold));
+    resp.push("metrics", metrics_to_json(agg.metrics));
+    resp.push("regions", regions_val);
+    resp.push("per_frame", per_frame_val);
+    resp.push("align", align_opt_json(results[0].align));
+    resp.push("out_image", ba_commands.jv.opt_str_v(out_image));
+    resp.push("diff_path", ba_commands.jv.opt_str_v(out_image));
+    resp.push("rendered", ba_commands.jv.bool_v(req.has_out));
+    resp.push("compute_ms", ba_commands.jv.f64_v(compute_ms));
+    resp.push("summary", ba_commands.jv.str_v(summary));
+    .Ok(resp.finish())
+}
+
+pub fn load_source(ctx: ba_commands.state.CommandContext, raw: str, req: Params) -> Result<Vec<NamedPlane>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let snap_view = ctx.state.snapshots.get_view(raw);
+    if snap_view is .Some(meta) {
+        let scene_path = meta.path.clone();
+        let pl = render_scene_plane(scene_path, req)?;
+        let v: Vec<NamedPlane> = Vec.new<NamedPlane>();
+        v.push(NamedPlane { name: raw.clone(), plane: pl });
+        return .Ok(v);
+    }
+
+    if ba_commands.path.is_dir(raw) {
+        let ents = match ba_commands.path.list_dir(raw) {
+            .Ok(e) => e,
+            .Err(er) => return .Err(ba_commands.jv.err_io("list directory", raw, er)),
+        };
+        let names: Vec<str> = Vec.new<str>();
+        let ne = ents.len();
+        let i: u64 = 0u64;
+        while i < ne {
+            let nm = ents[i].name.clone();
+            if is_image_ext(ba_commands.path.extension_lower(nm)) {
+                names.push(nm);
+            }
+            i += 1u64;
+        }
+        ba_commands.jv.sort_strs(mut names);
+        if names.len() == 0u64 {
+            return .Err(ba_commands.jv.err_not_found("No image files found in directory '${raw}'"));
+        }
+        let out: Vec<NamedPlane> = Vec.new<NamedPlane>();
+        let j: u64 = 0u64;
+        while j < names.len() {
+            let full = ba_commands.path.join(raw, names[j]);
+            let pl = load_image_plane(full)?;
+            out.push(NamedPlane { name: names[j].clone(), plane: pl });
+            j += 1u64;
+        }
+        return .Ok(out);
+    }
+
+    if ba_commands.path.is_file(raw) {
+        let ext = ba_commands.path.extension_lower(raw);
+        let pl: Plane = if is_image_ext(ext) {
+            load_image_plane(raw)?
+        } else if ext == "blend" {
+            render_scene_plane(raw, req)?
+        } else {
+            match ba_commands.path.read_bytes(raw) {
+                .Ok(bytes) => match decode_plane(bytes) {
+                    .Ok(p) => p,
+                    .Err(_) => return .Err(ba_commands.jv.err_val("Unsupported file type '.${ext}' for '${raw}'")),
+                },
+                .Err(er) => return .Err(ba_commands.jv.err_io("read", raw, er)),
+            }
+        };
+        let v: Vec<NamedPlane> = Vec.new<NamedPlane>();
+        v.push(NamedPlane { name: raw.clone(), plane: pl });
+        return .Ok(v);
+    }
+
+    .Err(ba_commands.jv.err_not_found_hint("Input '${raw}' not found", "Pass an image path, image directory, .blend file, or saved snapshot name."))
+}
+
+pub fn is_image_ext(ext: str) -> bool {
+    match ext {
+        "png" | "exr" | "tga" | "tif" | "tiff" | "bmp" | "qoi" | "jpg" | "jpeg" | "hdr" | "webp" => true,
+        _ => false,
+    }
+}
+
+pub fn load_image_plane(path: str) -> Result<Plane, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let bytes = match ba_commands.path.read_bytes(path) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(ba_commands.jv.err_io("read image", path, e)),
+    };
+    decode_plane(bytes)
+}
+
+pub fn decode_plane(bytes: Vec<u8>) -> Result<Plane, ba_protocol.CommandError> {
+    let bv = bytes.view_of();
+    let dims = match ba_commands.codec.img.image_dims(bv) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(ba_commands.jv.err_val(e)),
+    };
+    let (w, h) = dims;
+    let img = match ba_commands.codec.img.decode_any_rgba8(bv) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(ba_commands.jv.err_val(e)),
+    };
+    .Ok(plane_from_rgba8(img, w, h))
+}
+
+pub fn plane_from_rgba8(img: ba_commands.codec.img.Rgba8, w: u32, h: u32) -> Plane {
+    let n = w.to_u64() * h.to_u64();
+    let px: Vec<[u8; 4]> = Vec.with_capacity<[u8; 4]>(n);
+    let y: u32 = 0u32;
+    while y < h {
+        let x: u32 = 0u32;
+        while x < w {
+            px.push(img.get_px(x, y));
+            x += 1u32;
+        }
+        y += 1u32;
+    }
+    Plane { w: w, h: h, px: px }
+}
+
+pub fn plane_to_rgba8(p: Plane) -> ba_commands.codec.img.Rgba8 {
+    let r = ba_commands.codec.img.Rgba8.new(p.w, p.h);
+    let y: u32 = 0u32;
+    while y < p.h {
+        let x: u32 = 0u32;
+        while x < p.w {
+            r.set_px(x, y, p.get(x, y));
+            x += 1u32;
+        }
+        y += 1u32;
+    }
+    r
+}
+
+pub fn plane_from_render(out: ba_commands.dom.RenderOutput) -> Plane {
+    let w = out.width;
+    let h = out.height;
+    let n = w.to_u64() * h.to_u64();
+    let px: Vec<[u8; 4]> = Vec.with_capacity<[u8; 4]>(n);
+    let i: u64 = 0u64;
+    while i < n {
+        let base = i * 4u64;
+        let r: u8 = out.rgba[base];
+        let g: u8 = out.rgba[base + 1u64];
+        let b: u8 = out.rgba[base + 2u64];
+        let a: u8 = if base + 3u64 < out.rgba.len() {
+            out.rgba[base + 3u64]
+        } else {
+            255u8
+        };
+        px.push([r, g, b, a]);
+        i += 1u64;
+    }
+    Plane { w: w, h: h, px: px }
+}
+
+pub fn render_scene_plane(path: str, req: Params) -> Result<Plane, ba_protocol.CommandError> needs { ba_commands.svc.core.CoreSvc, std.sys.Fs } {
+    let e = match ba_commands.dom.NativeEngine.open(path) {
+        .Ok(v) => v,
+        .Err(er) => return .Err(er.to_command_error("open scene")),
+    };
+    if req.frame is .Some(f) {
+        let fr = e.frame_set(f);
+        if fr is .Err(er) {
+            return .Err(er.to_command_error("set frame"));
+        }
+    }
+
+    let pp: ba_commands.dom.PreviewPreset = if req.preset == "material" {
+        .Material
+    } else if req.preset == "wireframe" {
+        .Wireframe
+    } else {
+        .Workbench
+    };
+    let pd: ba_commands.dom.PreviewDevice = if req.device == "CPU" {
+        .Cpu
+    } else if req.device == "GPU" {
+        .Gpu
+    } else {
+        .Auto
+    };
+
+    let settings = ba_commands.dom.PreviewSettings.new(req.width, req.height, pp);
+    settings.samples = req.samples;
+    if req.has_camera {
+        settings.camera = .Some(req.camera.clone());
+    }
+
+    let out = match ba_commands.svc.core.CoreSvc.render_preview(e, settings, pd, false) {
+        .Ok(o) => o,
+        .Err(er) => return .Err(er.to_command_error("render preview")),
+    };
+    .Ok(plane_from_render(out))
+}
+
+pub fn Plane.filled(w: u32, h: u32, col: [u8; 4]) -> Plane {
+    let n = w.to_u64() * h.to_u64();
+    let px: Vec<[u8; 4]> = Vec.filled<[u8; 4]>(n, col);
+    Plane { w: w, h: h, px: px }
+}
+
+pub fn Plane.get(p: Plane, x: u32, y: u32) -> [u8; 4] {
+    let idx = y.to_u64() * p.w.to_u64() + x.to_u64();
+    let v: [u8; 4] = p.px[idx];
+    v
+}
+
+pub fn Plane.set(mut p: Plane, x: u32, y: u32, col: [u8; 4]) {
+    let idx = y.to_u64() * p.w.to_u64() + x.to_u64();
+    p.px[idx] = col;
+}
+
+pub fn align_apply(a: Plane, b: Plane) -> Result<(Plane, ba_commands.svc.types.AlignResult), ba_protocol.CommandError> needs { ba_commands.svc.media.ImagingSvc } {
+    let ra = plane_to_rgba8(a);
+    let rb = plane_to_rgba8(b);
+    let res = ba_commands.svc.media.ImagingSvc.align_images(ra, rb);
+    let dxv: f64 = if std.f64.is_finite(res.dx) {
+        std.f64.round(res.dx)
+    } else {
+        0.0
+    };
+    let dyv: f64 = if std.f64.is_finite(res.dy) {
+        std.f64.round(res.dy)
+    } else {
+        0.0
+    };
+    let wf = b.w.to_f64();
+    let hf = b.h.to_f64();
+    let dxc = std.f64.clamp(dxv, -wf, wf);
+    let dyc = std.f64.clamp(dyv, -hf, hf);
+    let sx = dxc.to_i64();
+    let sy = dyc.to_i64();
+    let shifted = shift_plane(b, sx, sy);
+    .Ok((shifted, res))
+}
+
+pub fn shift_plane(p: Plane, sx: i64, sy: i64) -> Plane {
+    let out = Plane.filled(p.w, p.h, [0u8, 0u8, 0u8, 255u8]);
+    let w_i = p.w.to_i64();
+    let h_i = p.h.to_i64();
+    let y: u32 = 0u32;
+    while y < p.h {
+        let x: u32 = 0u32;
+        while x < p.w {
+            let srcx = x.to_i64() - sx;
+            let srcy = y.to_i64() - sy;
+            if srcx >= 0i64 && srcx < w_i && srcy >= 0i64 && srcy < h_i {
+                let col = p.get(srcx.to_u32(), srcy.to_u32());
+                out.set(x, y, col);
+            }
+            x += 1u32;
+        }
+        y += 1u32;
+    }
+    out
+}
+
+pub fn compute_diff(a: Plane, b: Plane, req: Params) -> Result<FrameDiff, ba_protocol.CommandError> {
+    if a.w != b.w || a.h != b.h {
+        return .Err(ba_commands.jv.err_val("Image dimensions differ: ${a.w}x${a.h} vs ${b.w}x${b.h}"));
+    }
+    let w = a.w;
+    let h = a.h;
+    let n = w.to_u64() * h.to_u64();
+    let ignore_alpha = req.ignore_alpha;
+    let threshold = req.threshold;
+
+    let mask: Vec<bool> = Vec.with_capacity<bool>(n);
+    let diff_px: Vec<u8> = Vec.with_capacity<u8>(n);
+    let mut_sum_abs_0: f64 = 0.0;
+    let _ = mut_sum_abs_0
+
+    let sum_abs: [f64; 4] = [0.0, 0.0, 0.0, 0.0];
+    let max_chan: [u64; 4] = [0u64, 0u64, 0u64, 0u64];
+    let sum_sq: f64 = 0.0;
+    let max_delta: u64 = 0u64;
+    let changed: u64 = 0u64;
+
+    let i: u64 = 0u64;
+    while i < n {
+        let pa: [u8; 4] = a.px[i];
+        let pb: [u8; 4] = b.px[i];
+        let px_max: u64 = 0u64;
+        let c: u64 = 0u64;
+        while c < 4u64 {
+            let d: u64 = if ignore_alpha && c == 3u64 {
+                0u64
+            } else {
+                let da: i64 = pa[c].to_i64() - pb[c].to_i64();
+                let ad: i64 = if da < 0i64 { -da } else { da };
+                ad.to_u64()
+            };
+            sum_abs[c] = sum_abs[c] + d.to_f64();
+            let df = d.to_f64();
+            sum_sq = sum_sq + df * df;
+            if d > max_chan[c] {
+                max_chan[c] = d;
+            }
+            if d > px_max {
+                px_max = d;
+            }
+            c += 1u64;
+        }
+        if px_max > threshold {
+            changed += 1u64;
+            mask.push(true);
+        } else {
+            mask.push(false);
+        }
+        if px_max > max_delta {
+            max_delta = px_max;
+        }
+        diff_px.push(if px_max > 255u64 { 255u8 } else { px_max.to_u8() });
+        i += 1u64;
+    }
+
+    let nf = if n > 0u64 { n.to_f64() } else { 1.0 };
+    let denom = if n > 0u64 { (n * 4u64).to_f64() } else { 1.0 };
+    let mae = (sum_abs[0] + sum_abs[1] + sum_abs[2] + sum_abs[3]) / denom;
+    let mse = sum_sq / denom;
+    let rmse = std.f64.sqrt(mse);
+    let psnr: f64 = if mse <= 0.0 {
+        PSNR_IDENTICAL
+    } else {
+        10.0 * std.f64.log10((255.0 * 255.0) / mse)
+    };
+    let ssim = compute_ssim(a, b);
+    let changed_pct: f64 = if n > 0u64 {
+        (changed.to_f64() / n.to_f64()) * 100.0
+    } else {
+        0.0
+    };
+    let chan_mae: [f64; 4] = [sum_abs[0] / nf, sum_abs[1] / nf, sum_abs[2] / nf, sum_abs[3] / nf];
+
+    let failures: Vec<str> = Vec.new<str>();
+    if req.max_changed_pct is .Some(mx) {
+        if changed_pct > mx {
+            let v1 = ba_commands.jv.fmt_f64(changed_pct);
+            let v2 = ba_commands.jv.fmt_f64(mx);
+            failures.push("changed_pct ${v1} exceeds max_changed_pct ${v2}");
+        }
+    } else {
+        if changed > 0u64 {
+            failures.push("${changed} pixels changed beyond threshold ${threshold}");
+        }
+    }
+    if req.min_ssim is .Some(ms) {
+        if ssim < ms {
+            let v1 = ba_commands.jv.fmt_f64(ssim);
+            let v2 = ba_commands.jv.fmt_f64(ms);
+            failures.push("ssim ${v1} below min_ssim ${v2}");
+        }
+    }
+    if req.min_psnr is .Some(mp) {
+        if psnr < mp {
+            let v1 = ba_commands.jv.fmt_f64(psnr);
+            let v2 = ba_commands.jv.fmt_f64(mp);
+            failures.push("psnr ${v1} below min_psnr ${v2}");
+        }
+    }
+    let passed = failures.len() == 0u64;
+
+    let regions = find_regions(mask, w, h, req.min_area, req.dilate, req.max_regions);
+
+    let metrics = Metrics {
+        mae: mae,
+        rmse: rmse,
+        psnr: psnr,
+        ssim: ssim,
+        max_delta: max_delta,
+        changed_pixels: changed,
+        total_pixels: n,
+        changed_pct: changed_pct,
+        chan_mae: chan_mae,
+        chan_max: max_chan,
+    };
+
+    .Ok(FrameDiff {
+        metrics: metrics,
+        regions: regions,
+        diff_px: diff_px,
+        passed: passed,
+        failures: failures,
+        width: w,
+        height: h,
+    })
+}
+
+pub fn luma(px: [u8; 4]) -> f64 {
+    px[0].to_f64() * 0.299 + px[1].to_f64() * 0.587 + px[2].to_f64() * 0.114
+}
+
+pub fn compute_ssim(a: Plane, b: Plane) -> f64 {
+    let w = a.w.to_u64();
+    let h = a.h.to_u64();
+    let n = w * h;
+    if n == 0u64 {
+        return 1.0;
+    }
+    let ga: Vec<f64> = Vec.with_capacity<f64>(n);
+    let gb: Vec<f64> = Vec.with_capacity<f64>(n);
+    let i: u64 = 0u64;
+    while i < n {
+        let pa: [u8; 4] = a.px[i];
+        let pb: [u8; 4] = b.px[i];
+        ga.push(luma(pa));
+        gb.push(luma(pb));
+        i += 1u64;
+    }
+    let c1 = 6.5025;
+    let c2 = 58.5225;
+    let win = 8u64;
+    if w < win || h < win {
+        return ssim_window(ga, gb, 0u64, 0u64, w, h, w, c1, c2);
+    }
+    let stride = 4u64;
+    let acc: f64 = 0.0;
+    let count: u64 = 0u64;
+    let ys: u64 = 0u64;
+    while ys + win <= h {
+        let xs: u64 = 0u64;
+        while xs + win <= w {
+            let s = ssim_window(ga, gb, xs, ys, win, win, w, c1, c2);
+            acc += s;
+            count += 1u64;
+            xs += stride;
+        }
+        ys += stride;
+    }
+    if count == 0u64 {
+        1.0
+    } else {
+        acc / count.to_f64()
+    }
+}
+
+pub fn ssim_window(a: Vec<f64>, b: Vec<f64>, x0: u64, y0: u64, ww: u64, hh: u64, stride_w: u64, c1: f64, c2: f64) -> f64 {
+    let count = (ww * hh).to_f64();
+    if count <= 0.0 {
+        return 1.0;
+    }
+    let ma: f64 = 0.0;
+    let mb: f64 = 0.0;
+    let dy: u64 = 0u64;
+    while dy < hh {
+        let dx: u64 = 0u64;
+        while dx < ww {
+            let idx = (y0 + dy) * stride_w + (x0 + dx);
+            let va: f64 = a[idx];
+            let vb: f64 = b[idx];
+            ma += va;
+            mb += vb;
+            dx += 1u64;
+        }
+        dy += 1u64;
+    }
+    let mea = ma / count;
+    let meb = mb / count;
+    let va_sum: f64 = 0.0;
+    let vb_sum: f64 = 0.0;
+    let cov: f64 = 0.0;
+    let ddy: u64 = 0u64;
+    while ddy < hh {
+        let ddx: u64 = 0u64;
+        while ddx < ww {
+            let idx = (y0 + ddy) * stride_w + (x0 + ddx);
+            let da: f64 = a[idx] - mea;
+            let db: f64 = b[idx] - meb;
+            va_sum += da * da;
+            vb_sum += db * db;
+            cov += da * db;
+            ddx += 1u64;
+        }
+        ddy += 1u64;
+    }
+    let var_a = va_sum / count;
+    let var_b = vb_sum / count;
+    let cov_ab = cov / count;
+    let num = (2.0 * mea * meb + c1) * (2.0 * cov_ab + c2);
+    let den = (mea * mea + meb * meb + c1) * (var_a + var_b + c2);
+    if den == 0.0 {
+        1.0
+    } else {
+        num / den
+    }
+}
+
+pub fn find_regions(mask: Vec<bool>, w: u32, h: u32, min_area: u64, dilate: u32, max_regions: u64) -> Vec<Region> {
+    let n = w.to_u64() * h.to_u64();
+    if n == 0u64 {
+        return Vec.new<Region>();
+    }
+    let cur = dilate_mask(mask, w, h, dilate);
+    let visited: Vec<bool> = Vec.filled<bool>(n, false);
+    let regions: Vec<Region> = Vec.new<Region>();
+    let wu = w.to_u64();
+    let start: u64 = 0u64;
+    while start < n {
+        if cur[start] && !visited[start] {
+            let q: Vec<u64> = Vec.new<u64>();
+            q.push(start);
+            visited[start] = true;
+            let head: u64 = 0u64;
+            let area: u64 = 0u64;
+            let xmin: u32 = w;
+            let ymin: u32 = h;
+            let xmax: u32 = 0u32;
+            let ymax: u32 = 0u32;
+            while head < q.len() {
+                let idx = q[head];
+                head += 1u64;
+                let x = (idx % wu).to_u32();
+                let y = (idx / wu).to_u32();
+                area += 1u64;
+                if x < xmin {
+                    xmin = x;
+                }
+                if y < ymin {
+                    ymin = y;
+                }
+                if x > xmax {
+                    xmax = x;
+                }
+                if y > ymax {
+                    ymax = y;
+                }
+                if x > 0u32 {
+                    let ni = idx - 1u64;
+                    if cur[ni] && !visited[ni] {
+                        visited[ni] = true;
+                        q.push(ni);
+                    }
+                }
+                if x + 1u32 < w {
+                    let ni = idx + 1u64;
+                    if cur[ni] && !visited[ni] {
+                        visited[ni] = true;
+                        q.push(ni);
+                    }
+                }
+                if y > 0u32 {
+                    let ni = idx - wu;
+                    if cur[ni] && !visited[ni] {
+                        visited[ni] = true;
+                        q.push(ni);
+                    }
+                }
+                if y + 1u32 < h {
+                    let ni = idx + wu;
+                    if cur[ni] && !visited[ni] {
+                        visited[ni] = true;
+                        q.push(ni);
+                    }
+                }
+            }
+            if area >= min_area {
+                regions.push(Region { x0: xmin, y0: ymin, x1: xmax, y1: ymax, area: area });
+            }
+        }
+        start += 1u64;
+    }
+    sort_regions_desc(mut regions);
+    if max_regions > 0u64 && regions.len() > max_regions {
+        let limited: Vec<Region> = Vec.new<Region>();
+        let k: u64 = 0u64;
+        while k < max_regions {
+            limited.push(regions[k]);
+            k += 1u64;
+        }
+        return limited;
+    }
+    regions
+}
+
+pub fn dilate_mask(mask: Vec<bool>, w: u32, h: u32, dilate: u32) -> Vec<bool> {
+    if dilate == 0u32 {
+        return mask.clone();
+    }
+    let n = w.to_u64() * h.to_u64();
+    if n == 0u64 {
+        return Vec.new<bool>();
+    }
+    let wu = w.to_u64();
+    let cur: Vec<bool> = mask.clone();
+    let r: u32 = 0u32;
+    while r < dilate {
+        let prev: Vec<bool> = cur.clone();
+        let next: Vec<bool> = Vec.filled<bool>(n, false);
+        let y: u32 = 0u32;
+        while y < h {
+            let x: u32 = 0u32;
+            while x < w {
+                let idx = y.to_u64() * wu + x.to_u64();
+                let on: bool = prev[idx];
+                if !on && x > 0u32 {
+                    if prev[idx - 1u64] {
+                        on = true;
+                    }
+                }
+                if !on && x + 1u32 < w {
+                    if prev[idx + 1u64] {
+                        on = true;
+                    }
+                }
+                if !on && y > 0u32 {
+                    if prev[idx - wu] {
+                        on = true;
+                    }
+                }
+                if !on && y + 1u32 < h {
+                    if prev[idx + wu] {
+                        on = true;
+                    }
+                }
+                if on {
+                    next[idx] = true;
+                }
+                x += 1u32;
+            }
+            y += 1u32;
+        }
+        cur = next;
+        r += 1u32;
+    }
+    cur
+}
+
+pub fn sort_regions_desc(mut xs: Vec<Region>) {
+    let n = xs.len();
+    let i: u64 = 0u64;
+    while i < n {
+        let j: u64 = i + 1u64;
+        while j < n {
+            let a: Region = xs[i];
+            let b: Region = xs[j];
+            if b.area > a.area {
+                xs[i] = b;
+                xs[j] = a;
+            }
+            j += 1u64;
+        }
+        i += 1u64;
+    }
+}
+
+pub fn clamp_u8_f64(x: f64) -> u8 {
+    if x <= 0.0 {
+        0u8
+    } else if x >= 255.0 {
+        255u8
+    } else {
+        std.f64.floor(x).to_u8()
+    }
+}
+
+pub fn heat_color(d: u8) -> [u8; 4] {
+    let t = d.to_f64() / 255.0;
+    let r = clamp_u8_f64(t * 3.0 * 255.0);
+    let g = clamp_u8_f64((t * 3.0 - 1.0) * 255.0);
+    let b = clamp_u8_f64((1.0 - t * 3.0) * 255.0);
+    [r, g, b, 255u8]
+}
+
+pub fn overlay_color(pa: [u8; 4], pb: [u8; 4], d: u8, th: u8) -> [u8; 4] {
+    let lum = (pa[0].to_f64() * 0.299 + pa[1].to_f64() * 0.587 + pa[2].to_f64() * 0.114) * 0.45;
+    let base = clamp_u8_f64(lum);
+    if d > th {
+        let t = d.to_f64() / 255.0;
+        let g = clamp_u8_f64(base.to_f64() + (70.0 - base.to_f64()) * (1.0 - t));
+        [255u8, g, base, 255u8]
+    } else {
+        [base, base, base, 255u8]
+    }
+}
+
+pub fn compose_panels(bf: Plane, af: Plane, fd: FrameDiff, mode: str, threshold: u64) -> Plane {
+    let w = bf.w;
+    let h = bf.h;
+    let wu = w.to_u64();
+    let th_u8: u8 = if threshold > 255u64 { 255u8 } else { threshold.to_u8() };
+
+    if mode == "three_panel" {
+        let w2 = w * 2u32;
+        let w3 = w * 3u32;
+        let out = Plane.filled(w3, h, [0u8, 0u8, 0u8, 255u8]);
+        let y: u32 = 0u32;
+        while y < h {
+            let x: u32 = 0u32;
+            while x < w {
+                let idx = y.to_u64() * wu + x.to_u64();
+                let d: u8 = fd.diff_px[idx];
+                let pa = bf.get(x, y);
+                let pb = af.get(x, y);
+                let dc = overlay_color(pa, pb, d, th_u8);
+                out.set(x, y, pa);
+                out.set(w + x, y, pb);
+                out.set(w2 + x, y, dc);
+                x += 1u32;
+            }
+            y += 1u32;
+        }
+        return out;
+    }
+    if mode == "side_by_side" {
+        let w2 = w * 2u32;
+        let out = Plane.filled(w2, h, [0u8, 0u8, 0u8, 255u8]);
+        let y: u32 = 0u32;
+        while y < h {
+            let x: u32 = 0u32;
+            while x < w {
+                let pa = bf.get(x, y);
+                let pb = af.get(x, y);
+                out.set(x, y, pa);
+                out.set(w + x, y, pb);
+                x += 1u32;
+            }
+            y += 1u32;
+        }
+        return out;
+    }
+    if mode == "overlay" {
+        let out = Plane.filled(w, h, [0u8, 0u8, 0u8, 255u8]);
+        let y: u32 = 0u32;
+        while y < h {
+            let x: u32 = 0u32;
+            while x < w {
+                let idx = y.to_u64() * wu + x.to_u64();
+                let d: u8 = fd.diff_px[idx];
+                let pa = bf.get(x, y);
+                let pb = af.get(x, y);
+                let dc = overlay_color(pa, pb, d, th_u8);
+                out.set(x, y, dc);
+                x += 1u32;
+            }
+            y += 1u32;
+        }
+        return out;
+    }
+    let out = Plane.filled(w, h, [0u8, 0u8, 0u8, 255u8]);
+    let y: u32 = 0u32;
+    while y < h {
+        let x: u32 = 0u32;
+        while x < w {
+            let idx = y.to_u64() * wu + x.to_u64();
+            let d: u8 = fd.diff_px[idx];
+            let dc = heat_color(d);
+            out.set(x, y, dc);
+            x += 1u32;
+        }
+        y += 1u32;
+    }
+    out
+}
+
+pub fn empty_metrics() -> Metrics {
+    Metrics {
+        mae: 0.0,
+        rmse: 0.0,
+        psnr: PSNR_IDENTICAL,
+        ssim: 1.0,
+        max_delta: 0u64,
+        changed_pixels: 0u64,
+        total_pixels: 0u64,
+        changed_pct: 0.0,
+        chan_mae: [0.0, 0.0, 0.0, 0.0],
+        chan_max: [0u64, 0u64, 0u64, 0u64],
+    }
+}
+
+pub fn aggregate(results: Vec<FrameResult>) -> Aggregate {
+    let n = results.len();
+    if n == 0u64 {
+        return Aggregate { metrics: empty_metrics(), passed: true };
+    }
+    let nf = n.to_f64();
+    let sum_mae: f64 = 0.0;
+    let sum_mse: f64 = 0.0;
+    let sum_ssim: f64 = 0.0;
+    let max_delta: u64 = 0u64;
+    let changed: u64 = 0u64;
+    let total: u64 = 0u64;
+    let chan_mae: [f64; 4] = [0.0, 0.0, 0.0, 0.0];
+    let chan_max: [u64; 4] = [0u64, 0u64, 0u64, 0u64];
+    let all_passed: bool = true;
+    let i: u64 = 0u64;
+    while i < n {
+        let m: Metrics = results[i].diff.metrics;
+        sum_mae += m.mae;
+        sum_mse += m.rmse * m.rmse;
+        sum_ssim += m.ssim;
+        if m.max_delta > max_delta {
+            max_delta = m.max_delta;
+        }
+        changed += m.changed_pixels;
+        total += m.total_pixels;
+        let c: u64 = 0u64;
+        while c < 4u64 {
+            chan_mae[c] += m.chan_mae[c];
+            if m.chan_max[c] > chan_max[c] {
+                chan_max[c] = m.chan_max[c];
+            }
+            c += 1u64;
+        }
+        if !results[i].diff.passed {
+            all_passed = false;
+        }
+        i += 1u64;
+    }
+    let mae = sum_mae / nf;
+    let mse = sum_mse / nf;
+    let rmse = std.f64.sqrt(mse);
+    let psnr: f64 = if mse <= 0.0 {
+        PSNR_IDENTICAL
+    } else {
+        10.0 * std.f64.log10((255.0 * 255.0) / mse)
+    };
+    let ssim = sum_ssim / nf;
+    let changed_pct: f64 = if total > 0u64 {
+        (changed.to_f64() / total.to_f64()) * 100.0
+    } else {
+        0.0
+    };
+    chan_mae[0] = chan_mae[0] / nf;
+    chan_mae[1] = chan_mae[1] / nf;
+    chan_mae[2] = chan_mae[2] / nf;
+    chan_mae[3] = chan_mae[3] / nf;
+    let metrics = Metrics {
+        mae: mae,
+        rmse: rmse,
+        psnr: psnr,
+        ssim: ssim,
+        max_delta: max_delta,
+        changed_pixels: changed,
+        total_pixels: total,
+        changed_pct: changed_pct,
+        chan_mae: chan_mae,
+        chan_max: chan_max,
+    };
+    Aggregate { metrics: metrics, passed: all_passed }
+}
+
+pub fn channel_json(mae: f64, mx: u64) -> std.json.Value {
+    let o = std.json.object();
+    o.push("mae", ba_commands.jv.f64_v(mae));
+    o.push("max", ba_commands.jv.u64_v(mx));
+    o.finish()
+}
+
+pub fn metrics_to_json(m: Metrics) -> std.json.Value {
+    let o = std.json.object();
+    o.push("mae", ba_commands.jv.f64_v(m.mae));
+    o.push("rmse", ba_commands.jv.f64_v(m.rmse));
+    o.push("psnr", ba_commands.jv.f64_v(m.psnr));
+    o.push("ssim", ba_commands.jv.f64_v(m.ssim));
+    o.push("max_delta", ba_commands.jv.u64_v(m.max_delta));
+    o.push("changed_pixels", ba_commands.jv.u64_v(m.changed_pixels));
+    o.push("changed_pct", ba_commands.jv.f64_v(m.changed_pct));
+    o.push("total_pixels", ba_commands.jv.u64_v(m.total_pixels));
+    let pc = std.json.object();
+    pc.push("r", channel_json(m.chan_mae[0], m.chan_max[0]));
+    pc.push("g", channel_json(m.chan_mae[1], m.chan_max[1]));
+    pc.push("b", channel_json(m.chan_mae[2], m.chan_max[2]));
+    pc.push("a", channel_json(m.chan_mae[3], m.chan_max[3]));
+    o.push("per_channel", pc.finish());
+    o.finish()
+}
+
+pub fn region_json(r: Region) -> std.json.Value {
+    let o = std.json.object();
+    o.push("x0", ba_commands.jv.u64_v(r.x0.to_u64()));
+    o.push("y0", ba_commands.jv.u64_v(r.y0.to_u64()));
+    o.push("x1", ba_commands.jv.u64_v(r.x1.to_u64()));
+    o.push("y1", ba_commands.jv.u64_v(r.y1.to_u64()));
+    o.push("width", ba_commands.jv.u64_v((r.x1 - r.x0 + 1u32).to_u64()));
+    o.push("height", ba_commands.jv.u64_v((r.y1 - r.y0 + 1u32).to_u64()));
+    o.push("area", ba_commands.jv.u64_v(r.area));
+    o.finish()
+}
+
+pub fn regions_json(regions: Vec<Region>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new<std.json.Value>();
+    let n = regions.len();
+    let i: u64 = 0u64;
+    while i < n {
+        items.push(region_json(regions[i]));
+        i += 1u64;
+    }
+    ba_commands.jv.list_v(move items)
+}
+
+pub fn strs_json(xs: Vec<str>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new<std.json.Value>();
+    let n = xs.len();
+    let i: u64 = 0u64;
+    while i < n {
+        items.push(ba_commands.jv.str_v(xs[i]));
+        i += 1u64;
+    }
+    ba_commands.jv.list_v(move items)
+}
+
+pub fn align_json(a: ba_commands.svc.types.AlignResult) -> std.json.Value {
+    let o = std.json.object();
+    o.push("dx", ba_commands.jv.f64_v(a.dx));
+    o.push("dy", ba_commands.jv.f64_v(a.dy));
+    o.push("scale", ba_commands.jv.f64_v(a.scale));
+    o.push("rotation_deg", ba_commands.jv.f64_v(a.rotation_deg));
+    o.push("score", ba_commands.jv.f64_v(a.score));
+    o.finish()
+}
+
+pub fn align_opt_json(o: Option<ba_commands.svc.types.AlignResult>) -> std.json.Value {
+    match o {
+        .Some(a) => align_json(a),
+        .None => ba_commands.jv.null_v(),
+    }
+}
+
+pub fn frame_result_json(fr: FrameResult) -> std.json.Value {
+    let o = std.json.object();
+    o.push("label", ba_commands.jv.str_v(fr.label));
+    o.push("metrics", metrics_to_json(fr.diff.metrics));
+    o.push("passed", ba_commands.jv.bool_v(fr.diff.passed));
+    o.push("failures", strs_json(fr.diff.failures));
+    o.push("regions", regions_json(fr.diff.regions));
+    o.push("align", align_opt_json(fr.align));
+    o.finish()
+}
+
+pub fn write_journaled(mut ctx: ba_commands.state.CommandContext, path: str, bytes: Vec<u8>) -> Result<(), ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let cap: u64 = ctx.config.file_rollback_max_bytes;
+    let point = ctx.state.latest_file_point();
+    let key = ctx.state.before_file_write(path, cap)?;
+    ba_commands.path.ensure_parent(path)?;
+    let bytes_slice = bytes.view_of();
+    let wr = ba_commands.path.write_bytes(path, bytes_slice);
+    match wr {
+        .Ok(_) => {
+            if key is .Some(k) {
+                ctx.state.after_file_write(k);
+            }
+            .Ok(())
+        }
+        .Err(e) => {
+            if point is .Some(p) {
+                ctx.state.abandon_files_since(p);
+            }
+            .Err(ba_commands.jv.err_io("write output", path, e))
+        }
+    }
+}

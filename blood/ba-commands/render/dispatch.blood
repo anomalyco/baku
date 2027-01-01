@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render.dispatch
+
+pub fn handle_frame(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    ba_commands.render.views.validate(params)?
+    dispatch_with_strict(mut ctx, ba_commands.svc.types.RenderOp.Frame, params)
+}
+
+pub fn handle_contact_sheet(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    ba_commands.render.views.validate(params)?
+    dispatch_with_strict(mut ctx, ba_commands.svc.types.RenderOp.Sheet, params)
+}
+
+pub fn handle_sequence(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    ba_commands.render.views.validate(params)?
+    dispatch_with_strict(mut ctx, ba_commands.svc.types.RenderOp.Sequence, params)
+}
+
+pub fn is_remote_only_render(
+    ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> bool {
+    if ctx.state.active_remote_scene(ctx.engine).is_some() {
+        return true
+    }
+    let op: ba_commands.svc.types.RenderOp =
+        if ba_commands.jv.has_non_null(params, "images") {
+            ba_commands.svc.types.RenderOp.Sheet
+        } else if ba_commands.jv.has(params, "frames")
+            || ba_commands.jv.has(params, "out_dir")
+        {
+            ba_commands.svc.types.RenderOp.Sequence
+        } else {
+            ba_commands.svc.types.RenderOp.Frame
+        }
+    remote_only_for_op(op, params)
+}
+
+pub fn workbench_aa(samples: u32) -> str {
+    if samples == 1u32 {
+        return "OFF"
+    }
+    if samples >= 2u32 && samples <= 5u32 {
+        return "5"
+    }
+    if samples >= 6u32 && samples <= 8u32 {
+        return "8"
+    }
+    if samples >= 9u32 && samples <= 11u32 {
+        return "11"
+    }
+    "16"
+}
+
+pub fn watch_preview_options(params: std.json.Value) -> ba_commands.dom.PreviewSettings {
+    let settings = ba_commands.dom.PreviewSettings.default_settings()
+    let width: u32 =
+        match ba_commands.jv.u32_at(params, "width") {
+            .Some(v) => v,
+            .None => 640u32,
+        }
+    let height: u32 =
+        match ba_commands.jv.u32_at(params, "height") {
+            .Some(v) => v,
+            .None => 360u32,
+        }
+    let samples: u32 =
+        match ba_commands.jv.u32_at(params, "samples") {
+            .Some(v) => v,
+            .None => settings.samples,
+        }
+    settings.width = width
+    settings.height = height
+    settings.samples = samples
+    settings
+}
+
+pub fn watch_preview_rgba8(
+    mut ctx: ba_commands.state.CommandContext,
+    settings: ba_commands.dom.PreviewSettings,
+) -> Result<(u32, u32, Vec<u8>), ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    if settings.width < 4u32
+        || settings.width > 65536u32
+        || settings.height < 4u32
+        || settings.height > 65536u32
+    {
+        return .Err(ba_commands.jv.err_state("invalid preview dimensions"))
+    }
+    if settings.samples < 1u32 || settings.samples > 16777216u32 {
+        return .Err(ba_commands.jv.err_state(
+            "preview unavailable: samples must be 1..=16777216",
+        ))
+    }
+    let rendered =
+        ba_commands.svc.core.CoreSvc.render_preview(
+            ctx.engine,
+            settings,
+            ba_commands.dom.PreviewDevice.Auto,
+            false,
+        )
+    match rendered {
+        .Ok(out) => {
+            let r = out
+            let rgba: Vec<u8> = std.mem.take(mut r.rgba)
+            return .Ok((r.width, r.height, rgba))
+        }
+        .Err(e) => .Err(ba_commands.dom.ShimError.to_command_error(e, "watch_preview")),
+    }
+}
+
+pub fn apply_strict_warnings(
+    params: std.json.Value,
+    result: std.json.Value,
+) -> Result<(), ba_protocol.CommandError> {
+    if !ba_commands.jv.bool_or(params, "strict_warnings", false) {
+        return .Ok(())
+    }
+    let r = result.clone()
+    match ba_commands.render.console.strict(mut r, params) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn remote_only_for_op(
+    op: ba_commands.svc.types.RenderOp,
+    params: std.json.Value,
+) -> bool {
+    let remote_worker =
+        match ba_commands.jv.str_at(params, "worker") {
+            .Some(selector) => {
+                if ba_commands.farm_abi.is_home(selector) {
+                    return false
+                }
+                true
+            }
+            .None => false,
+        }
+    let cloud_only =
+        ba_commands.jv.bool_or(params, "cloud_only", false)
+            || ba_commands.jv.bool_or(params, "_cloud_only", false)
+    match op {
+        .Frame => {
+            let use_farm = ba_commands.jv.bool_or(params, "farm", false)
+            remote_worker || use_farm || cloud_only
+        }
+        .Sequence => remote_worker || cloud_only,
+        .Sheet => remote_worker || cloud_only,
+        _ => false,
+    }
+}
+
+priv fn use_executor(
+    ctx: ba_commands.state.CommandContext,
+    op: ba_commands.svc.types.RenderOp,
+    params: std.json.Value,
+) -> bool needs { ba_commands.svc.host.RenderExecSvc } {
+    if !ba_commands.render_executor.enabled() {
+        return false
+    }
+    if ctx.state.render_replica {
+        return false
+    }
+    if ctx.state.active_remote_scene(ctx.engine).is_some() {
+        return false
+    }
+    if remote_only_for_op(op, params) {
+        return false
+    }
+    if op == ba_commands.svc.types.RenderOp.Sheet
+        && ba_commands.jv.has_non_null(params, "images")
+    {
+        return false
+    }
+    true
+}
+
+priv fn route(
+    mut ctx: ba_commands.state.CommandContext,
+    op: ba_commands.svc.types.RenderOp,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    if use_executor(ctx, op, params) {
+        return ba_commands.render_executor.dispatch(mut ctx, op, params, Option.None)
+    }
+    match op {
+        .Frame => ba_commands.render.frame.handle_frame(mut ctx, params),
+        .Sheet => ba_commands.render.sheet.handle_contact_sheet(mut ctx, params),
+        .Sequence => ba_commands.render.sequence.handle_sequence(mut ctx, params),
+        _ => .Err(ba_commands.jv.err_state("unsupported render dispatch")),
+    }
+}
+
+priv fn dispatch_with_strict(
+    mut ctx: ba_commands.state.CommandContext,
+    op: ba_commands.svc.types.RenderOp,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    if ba_commands.jv.bool_or(params, "strict_warnings", false) {
+        let req = params.clone()
+        ba_commands.jv.set(
+            mut req,
+            "strict_warnings",
+            move ba_commands.jv.bool_v(false),
+        )
+        let result = route(mut ctx, op, req)?
+        apply_strict_warnings(params, result)?
+        return .Ok(result)
+    }
+    route(mut ctx, op, params)
+}

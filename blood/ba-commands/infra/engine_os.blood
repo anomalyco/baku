@@ -1,0 +1,566 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.engine_os
+
+// Stateless OS, storage and hardware boundary helpers for ba_commands.
+// Delegates to ba_supervisor, ba_protocol and std.sys; no foreign code.
+
+pub const SESSION_ID_MAX_LEN: u64 = 64u64
+pub const MAX_SOCKET_PATH_BYTES: u64 = 100u64
+pub const ENV_GPU_MEMORY_PROBE: str = "BAKU_GPU_MEMORY_PROBE"
+pub const VRAM_HEADROOM_MIB: u64 = 1024u64
+pub const MIN_WORKER_VRAM_MIB: u64 = 512u64
+pub const OWNER_LOCK_FILE: str = ".ba-owner.lock"
+
+pub struct OsError {
+    pub message: str,
+    pub hint_text: str,
+}
+
+pub fn OsError.new(message: str, hint_text: str) -> OsError {
+    OsError { message: message.clone(), hint_text: hint_text.clone() }
+}
+
+pub fn OsError.hint(e: OsError) -> str {
+    e.hint_text.clone()
+}
+
+pub fn hint(e: OsError) -> str {
+    e.hint_text.clone()
+}
+
+pub fn max_socket_path_bytes() -> u64 needs { ba_supervisor.SupOs } {
+    ba_supervisor.max_socket_path_bytes()
+}
+
+pub fn socket_path_for(root: str, id: str) -> str needs { ba_supervisor.SupOs } {
+    ba_supervisor.socket_path_for(root, id)
+}
+
+pub fn check_socket_path(sock: str, root: str) -> Result<(), OsError> needs { ba_supervisor.SupOs } {
+    match ba_supervisor.check_socket_path(sock, root) {
+        .Ok(_) => .Ok(()),
+        .Err(pair) => {
+            let msg = pair.0.clone()
+            let hint_text = pair.1.clone()
+            .Err(OsError { message: msg, hint_text: hint_text })
+        }
+    }
+}
+
+pub fn life_lock_path(root: str, id: str) -> str {
+    ba_supervisor.life_lock_path(root, id)
+}
+
+pub fn gpu_slot_prefix(cfg: ba_protocol.BaConfig, root: str) -> str needs { std.sys.Env } {
+    ba_supervisor.gpu_slot_prefix(cfg, root)
+}
+
+pub fn validate_session_id(id: str) -> Result<(), OsError> {
+    match ba_supervisor.validate_session_id(id) {
+        .Ok(_) => .Ok(()),
+        .Err(message) => .Err(OsError {
+            message: message,
+            hint_text: ba_supervisor.HINT_INVALID_SESSION_ID,
+        }),
+    }
+}
+
+pub fn resolve_runtime_root(override_path: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    ba_supervisor.resolve_runtime_root(override_path)
+}
+
+pub fn ensure_private_dir(path: str) -> Result<(), str> needs { ba_supervisor.SupOs } {
+    ba_supervisor.ensure_private_dir(path)
+}
+
+pub fn ensure_runtime_dirs(root: str) -> Result<(), str> needs { ba_supervisor.SupOs, std.sys.Fs } {
+    ba_supervisor.ensure_runtime_dirs(root)
+}
+
+pub fn display_path(p: str) -> str needs { ba_supervisor.SupOs } {
+    ba_supervisor.display_path(p)
+}
+
+pub fn runtime_fs_network(root: str) -> Option<str> needs { ba_supervisor.SupOs } {
+    ba_supervisor.runtime_fs_network(root)
+}
+
+// ---------------------------------------------------------------------------
+// Durable I/O
+// ---------------------------------------------------------------------------
+
+pub fn now_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0i64 {
+        return 0u64
+    }
+    (ns / 1000000000i64).to_u64()
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0i64 {
+        return 0u64
+    }
+    (ns / 1000000i64).to_u64()
+}
+
+pub fn sync_dir(path: str) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    if std.os.windows() {
+        return .Ok(())
+    }
+    let res: Result<(), std.sys.IoError> = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))
+    match res {
+        .Ok(_) => .Ok(()),
+        .Err(e) => {
+            match e.kind {
+                .Other { code } => {
+                    if code == 22i32 || code == 95i32 || code == 45i32 {
+                        .Ok(())
+                    } else {
+                        .Err(e)
+                    }
+                }
+                _ => .Err(e),
+            }
+        }
+    }
+}
+
+pub fn write_atomic(path: str, data: [u8]) -> Result<(), std.sys.IoError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let name = match ba_commands.path.file_name(path) {
+        .Some(n) => n,
+        .None => { return .Err(std.sys.IoError { kind: .Invalid, path: path.clone() }) },
+    }
+    let dir_raw = ba_commands.path.parent_or_empty(path)
+    let dir = if dir_raw.len() == 0u64 { "." } else { dir_raw }
+    let seq = std.sys.Clock.now()
+    let tmp_name = ba_commands.path.temp_file_name(name, "ba-w", seq)
+    let tmp = ba_commands.path.join(dir, tmp_name)
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 384u32)?
+    } catch { e => { return .Err(e) } }
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, data)?
+        std.sys.Fs.sync(fd, .Stable)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    std.sys.Fs.close_quiet(move fd)
+    match move wrote {
+        .Ok(_) => {}
+        .Err(e) => {
+            ba_commands.path.remove_quiet(tmp)
+            return .Err(e)
+        }
+    }
+    let renamed: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tmp, path)
+    match move renamed {
+        .Ok(_) => {}
+        .Err(e) => {
+            ba_commands.path.remove_quiet(tmp)
+            return .Err(e)
+        }
+    }
+    sync_dir(dir)
+}
+
+priv fn lock_pid_from_text(text: str) -> Option<u64> {
+    let v = try { std.json.Value.parse(std.text.trim(text))? } catch { std.json.Bad { .. } => { return .None } }
+    let pid = match ba_protocol.json_u64(v, "pid") {
+        .Some(n) => n,
+        .None => { return .None }
+    }
+    if pid > 4294967295u64 {
+        return .None
+    }
+    .Some(pid)
+}
+
+pub fn read_lock_pid(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let raw: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+    match raw {
+        .Some(bytes) => lock_pid_from_text(std.text.from_utf8_lossy(bytes)),
+        .None => .None,
+    }
+}
+
+pub fn pid_alive(pid: u32) -> bool needs { ba_supervisor.SupOs } {
+    ba_supervisor.sos_proc_alive(pid, 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// Owned scratch directories
+// ---------------------------------------------------------------------------
+
+pub struct OwnedDir {
+    pub path: str,
+    pub lock_path: str,
+    pub pid: u32,
+    pub owned: bool,
+    pub keep: bool,
+}
+
+priv fn owned_read_lock_pid(path: str) -> Option<u64> needs { ba_supervisor.SupOs } {
+    let st = ba_supervisor.sos_lstat(path)
+    if !st.exists || !st.is_file {
+        return .None
+    }
+    let fd = match ba_supervisor.sos_open_file_nofollow(path, ba_supervisor.SOS_OPEN_RO, 0u32) {
+        .Ok(f) => f,
+        .Err(_) => { return .None }
+    }
+    let got = ba_supervisor.sos_fd_read_all(fd)
+    ba_supervisor.sos_close(fd)
+    match got {
+        .Ok(bytes) => lock_pid_from_text(std.text.from_utf8_lossy(bytes)),
+        .Err(_) => .None,
+    }
+}
+
+priv fn owned_claim(path: str) -> Result<OwnedDir, str> needs { ba_supervisor.SupOs } {
+    match ba_supervisor.ensure_private_dir(path) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    if ba_supervisor.dir_owned(path) {
+        return .Err("${path} is owned by another process")
+    }
+    let lock_path = ba_commands.path.join(path, OWNER_LOCK_FILE)
+    let me = ba_supervisor.sos_getpid()
+    match owned_read_lock_pid(lock_path) {
+        .Some(other) => {
+            if other != me.to_u64() && other <= 4294967295u64 && ba_supervisor.sos_proc_alive(other.to_u32(), 0u64) {
+                return .Err("${path} is owned by process ${other}")
+            }
+        }
+        .None => {}
+    }
+    let obj = std.json.object()
+    obj.push("pid", std.json.Value.from_u64(me.to_u64()))
+    let text = ba_protocol.json_encode_sorted(obj.finish())
+    match ba_supervisor.write_atomic_str(lock_path, text) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    .Ok(OwnedDir {
+        path: path.clone(),
+        lock_path: lock_path,
+        pid: me,
+        owned: true,
+        keep: false,
+    })
+}
+
+pub fn OwnedDir.create(path: str) -> Result<OwnedDir, str> needs { ba_supervisor.SupOs } {
+    owned_claim(path)
+}
+
+pub fn OwnedDir.adopt(path: str) -> Result<OwnedDir, str> needs { ba_supervisor.SupOs } {
+    owned_claim(path)
+}
+
+pub fn OwnedDir.release(mut d: OwnedDir) needs { ba_supervisor.SupOs } {
+    if d.owned && !d.keep {
+        let _ = ba_supervisor.sos_remove_tree(d.path)
+    }
+    if d.owned {
+        match owned_read_lock_pid(d.lock_path) {
+            .Some(other) => {
+                if other == d.pid.to_u64() {
+                    let _ = ba_supervisor.sos_unlink(d.lock_path)
+                }
+            }
+            .None => {}
+        }
+    }
+    d.owned = false
+}
+
+pub fn OwnedDir.keep_on_close(mut d: OwnedDir) {
+    d.keep = true
+}
+
+pub fn OwnedDir.is_owned(d: OwnedDir) -> bool {
+    d.owned
+}
+
+pub fn remove_unowned_dir(path: str) -> bool needs { ba_supervisor.SupOs } {
+    let st = ba_supervisor.sos_lstat(path)
+    if !st.exists || !st.is_dir {
+        return false
+    }
+    let lock_path = ba_commands.path.join(path, OWNER_LOCK_FILE)
+    match owned_read_lock_pid(lock_path) {
+        .Some(other) => {
+            if other > 0u64 && other <= 4294967295u64 && ba_supervisor.sos_proc_alive(other.to_u32(), 0u64) {
+                return false
+            }
+        }
+        .None => {}
+    }
+    ba_supervisor.remove_unowned_dir(path)
+}
+
+// ---------------------------------------------------------------------------
+// GPU memory
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum GpuMemoryBackend {
+    Nvml,
+    Metal,
+    Probe,
+    None,
+}
+
+pub fn GpuMemoryBackend.name(b: GpuMemoryBackend) -> str {
+    match b {
+        .Nvml => "nvml",
+        .Metal => "metal",
+        .Probe => "probe",
+        .None => "none",
+    }
+}
+
+@derive(Copy, Eq)
+pub struct GpuMemory {
+    pub total_mib: u64,
+    pub used_mib: u64,
+    pub free_mib: u64,
+}
+
+priv fn default_vram_backend() -> GpuMemoryBackend needs { ba_supervisor.SupOs } {
+    if ba_supervisor.vram_is_known() {
+        return .Nvml
+    }
+    if ba_supervisor.sos_is_macos() {
+        return .Metal
+    }
+    .None
+}
+
+pub fn vram_backend() -> GpuMemoryBackend needs { ba_supervisor.SupOs, std.sys.Env } {
+    match std.sys.Env.var(ENV_GPU_MEMORY_PROBE) {
+        .Some(raw) => {
+            let v = std.text.trim(raw)
+            if v == "none" {
+                return .None
+            }
+            if v == "metal" {
+                return .Metal
+            }
+            if v == "nvml" {
+                return .Nvml
+            }
+            if v.len() > 0u64 {
+                return .Probe
+            }
+            default_vram_backend()
+        }
+        .None => default_vram_backend(),
+    }
+}
+
+priv fn metal_memory() -> Option<GpuMemory> needs { ba_supervisor.SupOs } {
+    let total_bytes = match ba_supervisor.sos_mem_total_bytes() {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let free_bytes = match ba_supervisor.sos_mem_available_bytes() {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let total_mib = total_bytes / 1048576u64
+    let free_mib = free_bytes / 1048576u64
+    .Some(GpuMemory {
+        total_mib: total_mib,
+        used_mib: std.u64.saturating_sub(total_mib, free_mib),
+        free_mib: free_mib,
+    })
+}
+
+priv fn json_mem_num(v: std.json.Value, primary: str, alternate: str) -> Option<u64> {
+    match ba_protocol.json_u64(v, primary) {
+        .Some(n) => .Some(n),
+        .None => ba_protocol.json_u64(v, alternate),
+    }
+}
+
+priv fn parse_json_memory(v: std.json.Value) -> Option<GpuMemory> {
+    match v {
+        .Number { .. } => {
+            match v.as_u64() {
+                .Some(n) => .Some(GpuMemory { total_mib: n, used_mib: 0u64, free_mib: n }),
+                .None => .None,
+            }
+        }
+        .Object { .. } => {
+            let total_opt = json_mem_num(v, "total_mib", "total")
+            let used_opt = json_mem_num(v, "used_mib", "used")
+            let free_opt = json_mem_num(v, "free_mib", "free")
+            match (total_opt, used_opt, free_opt) {
+                (.Some(t), .Some(u), .Some(f)) => .Some(GpuMemory { total_mib: t, used_mib: u, free_mib: f }),
+                (.Some(t), .Some(u), .None) => .Some(GpuMemory {
+                    total_mib: t,
+                    used_mib: u,
+                    free_mib: std.u64.saturating_sub(t, u),
+                }),
+                (.Some(t), .None, .Some(f)) => .Some(GpuMemory {
+                    total_mib: t,
+                    used_mib: std.u64.saturating_sub(t, f),
+                    free_mib: f,
+                }),
+                (.None, .Some(u), .Some(f)) => .Some(GpuMemory {
+                    total_mib: std.u64.saturating_add(u, f),
+                    used_mib: u,
+                    free_mib: f,
+                }),
+                (.Some(t), .None, .None) => .Some(GpuMemory { total_mib: t, used_mib: 0u64, free_mib: t }),
+                _ => .None,
+            }
+        }
+        .List { items } => {
+            if items.len() < 3u64 {
+                return .None
+            }
+            let total = match items[0].as_u64() {
+                .Some(n) => n,
+                .None => { return .None }
+            }
+            let used = match items[1].as_u64() {
+                .Some(n) => n,
+                .None => { return .None }
+            }
+            let free = match items[2].as_u64() {
+                .Some(n) => n,
+                .None => { return .None }
+            }
+            .Some(GpuMemory { total_mib: total, used_mib: used, free_mib: free })
+        }
+        _ => .None,
+    }
+}
+
+priv fn parse_probe_numbers(text: str) -> Option<GpuMemory> {
+    let nums = Vec.new<u64>()
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b >= '0' && b <= '9' {
+            let val: u64 = 0u64
+            while i < n && text.byte(i) >= '0' && text.byte(i) <= '9' {
+                let d = (text.byte(i) - 48u8).to_u64()
+                let mul = try { std.u64.checked_mul(val, 10u64)? } catch { std.Overflow { .. } => { return .None } }
+                let add = try { std.u64.checked_add(mul, d)? } catch { std.Overflow { .. } => { return .None } }
+                val = add
+                i = i + 1u64
+            }
+            nums.push(val)
+        } else {
+            i = i + 1u64
+        }
+    }
+    if nums.len() == 0u64 {
+        return .None
+    }
+    if nums.len() == 1u64 {
+        let v = nums[0]
+        return .Some(GpuMemory { total_mib: v, used_mib: 0u64, free_mib: v })
+    }
+    if nums.len() == 2u64 {
+        let total = nums[0]
+        let used = nums[1]
+        return .Some(GpuMemory {
+            total_mib: total,
+            used_mib: used,
+            free_mib: std.u64.saturating_sub(total, used),
+        })
+    }
+    let total = nums[0]
+    let used = nums[1]
+    let free = nums[2]
+    .Some(GpuMemory { total_mib: total, used_mib: used, free_mib: free })
+}
+
+priv fn parse_probe_memory(text: str) -> Option<GpuMemory> {
+    let t = std.text.trim(text)
+    if t.len() == 0u64 {
+        return .None
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(t)?
+    } catch {
+        std.json.Bad { .. } => { return parse_probe_numbers(t) }
+    }
+    parse_json_memory(parsed)
+}
+
+priv fn probe_memory_override(raw: str) -> Option<GpuMemory> needs { std.sys.Fs } {
+    let t = std.text.trim(raw)
+    if t.len() == 0u64 || t == "none" {
+        return .None
+    }
+    let bytes_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(t)?) } catch { std.sys.IoError { .. } => .None }
+    let content: Option<str> = match bytes_opt {
+        .Some(bytes) => Option.Some(std.text.from_utf8_lossy(bytes)),
+        .None => .None,
+    }
+    let looks_path = std.text.contains(t, "/") || std.text.contains(t, "\\")
+    match move content {
+        .Some(text) => parse_probe_memory(text),
+        .None => {
+            if looks_path {
+                return .None
+            }
+            parse_probe_memory(t)
+        }
+    }
+}
+
+pub fn query_gpu_memory() -> Option<GpuMemory> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs } {
+    match vram_backend() {
+        .None => .None,
+        .Metal => metal_memory(),
+        .Nvml => match ba_supervisor.vram_query() {
+            .Some(triple) => .Some(GpuMemory {
+                total_mib: triple.0,
+                used_mib: triple.1,
+                free_mib: triple.2,
+            }),
+            .None => .None,
+        },
+        .Probe => match std.sys.Env.var(ENV_GPU_MEMORY_PROBE) {
+            .Some(raw) => probe_memory_override(raw),
+            .None => .None,
+        },
+    }
+}
+
+pub fn process_vram_mib(pid: u32) -> Option<u64> needs { ba_supervisor.SupOs } {
+    ba_supervisor.vram_process_mib(pid)
+}
+
+pub fn nvidia_driver() -> Option<(Option<str>, Option<i32>)> needs { ba_supervisor.SupOs } {
+    ba_supervisor.vram_nvidia_driver()
+}
+
+pub fn workers_that_fit(wanted: u64, free_mib: u64, per_worker_mib: u64, headroom_mib: u64) -> u64 {
+    ba_supervisor.vram_workers_that_fit(wanted, free_mib, per_worker_mib, headroom_mib)
+}
+
+// ---------------------------------------------------------------------------
+// Host and driver identity
+// ---------------------------------------------------------------------------
+
+pub fn cpu_identity() -> Result<std.json.Value, str> needs { std.sys.Fs, ba_supervisor.SupOs } {
+    ba_supervisor.cpu_identity()
+}
+
+pub fn driver_identity() -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Env, ba_supervisor.SupOs } {
+    ba_supervisor.driver_identity()
+}
+
+pub fn gpu_identity() -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Env, ba_supervisor.SupOs } {
+    ba_supervisor.gpu_identity()
+}

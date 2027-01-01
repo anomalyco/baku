@@ -1,0 +1,725 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.physics.bake_maps
+
+pub const SETTINGS_HINT: str = "Check ba describe bake.maps --full for the settings and their ranges."
+pub const DESTINATION_HINT: str = "In a script, pass root and keep outputs inside it. Module paths are read-only."
+
+pub struct MapSettings {
+    pub maps: Vec<str>,
+    pub format: str,
+    pub resolution: u32,
+    pub aa: u32,
+    pub margin_px: u32,
+    pub ao_samples: u32,
+    pub ao_distance: f32,
+    pub max_ray_dist: f32,
+    pub extrusion: f32,
+    pub normal_space: str,
+    pub swizzle: str,
+    pub seed: u32,
+}
+
+priv fn invalid(msg: str, hint: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_val_hint(msg, hint)
+}
+
+priv fn is_blank(s: str) -> bool {
+    let parts = ba_commands.jv.split_ws(s)
+    parts.len() == 0
+}
+
+priv fn required_string(params: std.json.Value, key: str) -> Result<str, ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, key) {
+        .Some(v) => {
+            match v {
+                .Str { value } => {
+                    if is_blank(value) {
+                        .Err(invalid("Missing required string '$key'", SETTINGS_HINT))
+                    } else {
+                        .Ok(value)
+                    }
+                },
+                _ => .Err(invalid("Missing required string '$key'", SETTINGS_HINT)),
+            }
+        },
+        .None => .Err(invalid("Missing required string '$key'", SETTINGS_HINT)),
+    }
+}
+
+priv fn optional_string(params: std.json.Value, key: str) -> Result<Option<str>, ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, key) {
+        .None => .Ok(.None),
+        .Some(v) => {
+            match v {
+                .Null => .Ok(.None),
+                .Str { value } => {
+                    if is_blank(value) {
+                        .Err(invalid("'$key' must not be empty", "Omit '$key' to leave it unset."))
+                    } else {
+                        .Ok(.Some(value))
+                    }
+                },
+                _ => .Err(invalid("'$key' must be a string", "Pass a mesh name for '$key', or omit it.")),
+            }
+        },
+    }
+}
+
+priv fn pack_flag(params: std.json.Value) -> Result<bool, ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, "pack") {
+        .None => .Ok(false),
+        .Some(v) => {
+            match v {
+                .Null => .Ok(false),
+                .Bool { value } => .Ok(value),
+                _ => .Err(invalid("'pack' must be a boolean", SETTINGS_HINT)),
+            }
+        },
+    }
+}
+
+priv fn parse_u32_val(v: std.json.Value, key: str) -> Result<u32, ba_protocol.CommandError> {
+    let text = ba_commands.jv.encode(v)
+    let n_opt = ba_commands.jv.parse_f64_opt(text)
+    let n = match n_opt {
+        .Some(x) => x,
+        .None => return .Err(invalid("Expected an integer for $key", SETTINGS_HINT)),
+    }
+    if !std.f64.is_finite(n) || n < 0.0 || n > 4294967295.0 || std.f64.floor(n) != n {
+        return .Err(invalid("Expected an integer for $key", SETTINGS_HINT))
+    }
+    .Ok(n.to_u64().to_u32())
+}
+
+priv fn parse_f32_val(v: std.json.Value, key: str) -> Result<f32, ba_protocol.CommandError> {
+    let text = ba_commands.jv.encode(v)
+    let n_opt = ba_commands.jv.parse_f64_opt(text)
+    let n = match n_opt {
+        .Some(x) => x,
+        .None => return .Err(invalid("Expected a number for $key", SETTINGS_HINT)),
+    }
+    if !std.f64.is_finite(n) {
+        return .Err(invalid("Expected a finite number for $key", SETTINGS_HINT))
+    }
+    let y = n.to_f32()
+    if !std.f64.is_finite(y.to_f64()) {
+        return .Err(invalid("Expected a finite number for $key", SETTINGS_HINT))
+    }
+    .Ok(y)
+}
+
+priv fn parse_str_val(v: std.json.Value, key: str) -> Result<str, ba_protocol.CommandError> {
+    match v {
+        .Str { value } => {
+            if is_blank(value) {
+                .Err(invalid("'$key' must not be empty", SETTINGS_HINT))
+            } else {
+                .Ok(value.clone())
+            }
+        },
+        _ => .Err(invalid("'$key' must be a string", SETTINGS_HINT)),
+    }
+}
+
+priv fn canonical_map_name(raw: str) -> Option<str> {
+    let k = ba_commands.jv.lower(raw)
+    match k {
+        "normal" | "normal_map" => .Some("normal"),
+        "object_normal" | "object-normal" => .Some("object_normal"),
+        "bent_normal" | "bent-normal" => .Some("bent_normal"),
+        "vertex_color" | "vertex-color" => .Some("vertex_color"),
+        "ao" | "ambient_occlusion" | "occlusion" => .Some("ao"),
+        "curvature" => .Some("curvature"),
+        "thickness" => .Some("thickness"),
+        "height" | "displacement" => .Some("height"),
+        "position" | "position_map" => .Some("position"),
+        "color" | "albedo" | "base_color" => .Some("color"),
+        "material_id" | "material-id" | "materialid" => .Some("material_id"),
+        "object_id" | "object-id" | "objectid" => .Some("object_id"),
+        "roughness" => .Some("roughness"),
+        "metallic" | "metalness" => .Some("metallic"),
+        "emission" | "emissive" => .Some("emission"),
+        _ => .None,
+    }
+}
+
+priv fn parse_format_val(v: std.json.Value, key: str) -> Result<str, ba_protocol.CommandError> {
+    let s = parse_str_val(v, key)?
+    let low = ba_commands.jv.lower(s)
+    if low == "png" || low == "png8" {
+        .Ok("png8")
+    } else if low == "png16" {
+        .Ok("png16")
+    } else if low == "exr" || low == "exr32" || low == "openexr" || low == "open_exr" {
+        .Ok("exr32")
+    } else {
+        .Err(invalid("Invalid bake.maps settings: unknown format '${s}'", SETTINGS_HINT))
+    }
+}
+
+priv fn parse_map_list(v: std.json.Value) -> Result<Vec<str>, ba_protocol.CommandError> {
+    let enc = ba_commands.jv.encode(v)
+    if ba_commands.jv.strip_prefix(enc, "[") is .None {
+        return .Err(invalid("Invalid bake.maps settings: 'maps' must be an array of map names", SETTINGS_HINT))
+    }
+    let vals = ba_commands.jv.items(v)
+    let out = Vec.new<str>()
+    let n = vals.len()
+    let i: u64 = 0u64
+    while i < n {
+        let item = vals[i]
+        let raw = match item {
+            .Str { value } => value,
+            _ => return .Err(invalid("Invalid bake.maps settings: map names must be strings", SETTINGS_HINT)),
+        }
+        match canonical_map_name(raw) {
+            .Some(name) => {
+                out.push(name)
+            },
+            .None => {
+                return .Err(invalid("Invalid bake.maps settings: unknown map '$raw'", SETTINGS_HINT))
+            },
+        }
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn default_settings() -> MapSettings {
+    MapSettings {
+        maps: Vec.new<str>(),
+        format: "png",
+        resolution: 1024u32,
+        aa: 1u32,
+        margin_px: 4u32,
+        ao_samples: 16u32,
+        ao_distance: 0.5f32,
+        max_ray_dist: 0.1f32,
+        extrusion: 0.01f32,
+        normal_space: "tangent",
+        swizzle: "opengl",
+        seed: 0u32,
+    }
+}
+
+priv fn parse_settings(params: std.json.Value) -> Result<MapSettings, ba_protocol.CommandError> {
+    let enc = ba_commands.jv.encode(params)
+    if ba_commands.jv.strip_prefix(enc, "{") is .None {
+        return .Err(invalid("'bake.maps' expects an object", SETTINGS_HINT))
+    }
+    let st = default_settings()
+    let keys = ba_commands.jv.keys(params)
+    let kn = keys.len()
+    let ki: u64 = 0u64
+    while ki < kn {
+        let key = keys[ki]
+        let val_opt = ba_commands.jv.get(params, key)
+        if val_opt is .Some(val) {
+            let is_own = key == "low" || key == "high" || key == "cage" || key == "directory" || key == "pack"
+            if !is_own {
+                match key {
+                    "maps" => {
+                        st.maps = parse_map_list(val)?
+                    },
+                    "format" => {
+                        st.format = parse_format_val(val, key)?
+                    },
+                    "resolution" => {
+                        let n = parse_u32_val(val, key)?
+                        if n == 0u32 {
+                            return .Err(invalid("Invalid bake.maps settings: resolution must be at least 1", SETTINGS_HINT))
+                        }
+                        st.resolution = n
+                    },
+                    "aa" => {
+                        let n = parse_u32_val(val, key)?
+                        st.aa = n
+                    },
+                    "margin_px" => {
+                        let n = parse_u32_val(val, key)?
+                        st.margin_px = n
+                    },
+                    "ao_samples" => {
+                        let n = parse_u32_val(val, key)?
+                        st.ao_samples = n
+                    },
+                    "seed" => {
+                        let n = parse_u32_val(val, key)?
+                        st.seed = n
+                    },
+                    "ao_distance" => {
+                        let x = parse_f32_val(val, key)?
+                        st.ao_distance = x
+                    },
+                    "max_ray_dist" => {
+                        let x = parse_f32_val(val, key)?
+                        st.max_ray_dist = x
+                    },
+                    "extrusion" => {
+                        let x = parse_f32_val(val, key)?
+                        st.extrusion = x
+                    },
+                    "normal_space" => {
+                        st.normal_space = parse_str_val(val, key)?
+                    },
+                    "swizzle" => {
+                        st.swizzle = parse_str_val(val, key)?
+                    },
+                    _ => {
+                        return .Err(invalid("Invalid bake.maps settings: unknown field '$key'", SETTINGS_HINT))
+                    },
+                }
+            }
+        }
+        ki = ki + 1u64
+    }
+    if st.maps.len() == 0 {
+        return .Err(invalid("Invalid bake.maps settings: 'maps' must list at least one map", SETTINGS_HINT))
+    }
+    .Ok(st)
+}
+
+priv fn format_extension(fmt: str) -> str {
+    if fmt == "exr" || fmt == "exr32" {
+        "exr"
+    } else {
+        "png"
+    }
+}
+
+priv fn output_paths(directory: str, settings: MapSettings) -> Vec<str> {
+    let ext = format_extension(settings.format)
+    let out = Vec.new<str>()
+    let n = settings.maps.len()
+    let i: u64 = 0u64
+    while i < n {
+        let name = settings.maps[i]
+        let file = "$name.$ext"
+        let full = ba_commands.path.join(directory, file)
+        out.push(full)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn physical_or_abs(p: str) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs } {
+    if ba_commands.path.exists(p) {
+        let real = ba_commands.path.physical(p)
+        match real {
+            .Ok(v) => .Ok(v),
+            .Err(e) => .Err(ba_commands.jv.err_io("resolve", p, e)),
+        }
+    } else {
+        let parent = ba_commands.path.parent_or_empty(p)
+        if parent == "" || parent == p {
+            .Ok(ba_commands.path.normalize(p))
+        } else {
+            let real_parent = physical_or_abs(parent)?
+            let .Some(name) = ba_commands.path.file_name(p) else {
+                return .Ok(real_parent)
+            }
+            .Ok(ba_commands.path.join(real_parent, name))
+        }
+    }
+}
+
+priv fn resolve_destination(p: str) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let dest = physical_or_abs(p)?
+    if ba_commands.path.exists(dest) || ba_commands.path.is_symlink(dest) {
+        if !ba_commands.path.is_file(dest) {
+            return .Err(invalid("$dest is not a regular file", DESTINATION_HINT))
+        }
+        let st_res = ba_commands.path.stat_follow(dest)
+        match st_res {
+            .Ok(st) => {
+                if st.nlink > 1u64 {
+                    return .Err(invalid("destination has multiple hard links", DESTINATION_HINT))
+                }
+            },
+            .Err(e) => {
+                return .Err(ba_commands.jv.err_io("stat", dest, e))
+            },
+        }
+    }
+    .Ok(dest)
+}
+
+priv fn redirected(requested: str, resolved: str) -> bool needs { std.sys.Fs } {
+    let rn = ba_commands.path.file_name(requested)
+    let sn = ba_commands.path.file_name(resolved)
+    let same_name = match rn {
+        .Some(a) => {
+            match sn {
+                .Some(b) => a == b,
+                .None => false,
+            }
+        },
+        .None => {
+            match sn {
+                .None => true,
+                .Some(_) => false,
+            }
+        },
+    }
+    if !same_name {
+        return true
+    }
+    let rp = ba_commands.path.parent_or_empty(requested)
+    let sp = ba_commands.path.parent_or_empty(resolved)
+    let rpf = physical_or_abs(rp)
+    let spf = physical_or_abs(sp)
+    match rpf {
+        .Ok(a) => {
+            match spf {
+                .Ok(b) => a != b,
+                .Err(_) => true,
+            }
+        },
+        .Err(_) => true,
+    }
+}
+
+priv fn validate_destinations(destinations: Vec<str>) -> Result<Vec<str>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let resolved = Vec.new<str>()
+    let seen = Vec.new<str>()
+    let n = destinations.len()
+    let i: u64 = 0u64
+    while i < n {
+        let requested = destinations[i]
+        let rp = resolve_destination(requested)?
+        let is_link = ba_commands.path.is_symlink(requested)
+        if is_link || redirected(requested, rp) {
+            return .Err(invalid("Map destinations must not redirect individual files", "Use a directory of regular files."))
+        }
+        let key = ba_commands.jv.lower(rp)
+        let dup: bool = false
+        let s: u64 = 0u64
+        let sn = seen.len()
+        while s < sn {
+            if seen[s] == key {
+                dup = true
+                break
+            }
+            s = s + 1u64
+        }
+        if dup {
+            return .Err(invalid("Two requested maps resolve to the same output file", "Choose distinct maps and formats."))
+        }
+        seen.push(key)
+        resolved.push(rp)
+        i = i + 1u64
+    }
+    .Ok(resolved)
+}
+
+priv fn check_directory(dir: str) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let cur: str = dir.clone()
+    loop {
+        if cur != "" && (ba_commands.path.exists(cur) || ba_commands.path.is_symlink(cur)) {
+            if !ba_commands.path.is_dir(cur) {
+                return .Err(invalid("'$cur' is not a directory", "Pass an output directory path."))
+            }
+            return .Ok(())
+        }
+        let parent = ba_commands.path.parent_or_empty(cur)
+        if parent == "" || parent == cur {
+            return .Ok(())
+        }
+        cur = parent
+    }
+}
+
+priv fn unit_u8(x: f32) -> u8 {
+    let d = x.to_f64()
+    if std.f64.is_nan(d) {
+        return 0u8
+    }
+    let c = std.f64.clamp(d, 0.0, 1.0)
+    let scaled = c * 255.0
+    let rounded = std.f64.round(scaled)
+    rounded.to_u64().to_u8()
+}
+
+priv fn encode_one_map(map: ba_commands.svc.types.BakedMap, format: str) -> Result<Vec<u8>, ba_protocol.CommandError> needs { ba_commands.svc.media.ImagingSvc } {
+    let w = map.width
+    let h = map.height
+    let px_opt = ba_commands.jv.mul_u64(w.to_u64(), h.to_u64())
+    let px = match px_opt {
+        .Some(v) => v,
+        .None => return .Err(ba_commands.jv.err_internal("baked map dimensions overflow")),
+    }
+    let need_opt = ba_commands.jv.mul_u64(px, 4u64)
+    let need = match need_opt {
+        .Some(v) => v,
+        .None => return .Err(ba_commands.jv.err_internal("baked map pixel count overflow")),
+    }
+    if map.rgba.len() != need {
+        return .Err(ba_commands.jv.err_internal("baked map pixel data does not match its dimensions"))
+    }
+    if format == "exr" || format == "exr32" {
+        let img = ba_commands.codec.img.RgbaF32.new(w, h)
+        let base: u64 = 0u64
+        let y: u32 = 0u32
+        while y < h {
+            let x: u32 = 0u32
+            while x < w {
+                let pxv: [f32; 4] = [
+                    map.rgba[base],
+                    map.rgba[base + 1u64],
+                    map.rgba[base + 2u64],
+                    map.rgba[base + 3u64],
+                ]
+                img.set_px(x, y, pxv)
+                base = base + 4u64
+                x = x + 1u32
+            }
+            y = y + 1u32
+        }
+        let encoded = ba_commands.svc.media.ImagingSvc.encode_exr(img, true, true)
+        match encoded {
+            .Ok(b) => .Ok(b),
+            .Err(e) => .Err(ba_commands.jv.err_blender_hint("Could not encode map '${map.kind}': $e", "Check the requested settings and that a suitable GPU is available.")),
+        }
+    } else if format == "png16" {
+        let img16 = Vec.new<u16>()
+        let total16 = px * 4u64
+        let ti = 0u64
+        while ti < total16 {
+            let c = std.f64.clamp(map.rgba[ti].to_f64(), 0.0, 1.0)
+            img16.push(std.f64.round(c * 65535.0).to_u16())
+            ti = ti + 1u64
+        }
+        let encoded = ba_commands.codec.img.encode_png_rgba16(w, h, img16.view_of())
+        match encoded {
+            .Ok(b) => .Ok(b),
+            .Err(e) => .Err(ba_commands.jv.err_blender_hint("Could not encode map '${map.kind}': $e", "Check the requested settings and that a suitable GPU is available.")),
+        }
+    } else {
+        let img = ba_commands.codec.img.Rgba8.new(w, h)
+        let base: u64 = 0u64
+        let y: u32 = 0u32
+        while y < h {
+            let x: u32 = 0u32
+            while x < w {
+                let c: [u8; 4] = [
+                    unit_u8(map.rgba[base]),
+                    unit_u8(map.rgba[base + 1u64]),
+                    unit_u8(map.rgba[base + 2u64]),
+                    unit_u8(map.rgba[base + 3u64]),
+                ]
+                img.set_px(x, y, c)
+                base = base + 4u64
+                x = x + 1u32
+            }
+            y = y + 1u32
+        }
+        let encoded = ba_commands.svc.media.ImagingSvc.encode_png(img, 6u8)
+        match encoded {
+            .Ok(b) => .Ok(b),
+            .Err(e) => .Err(ba_commands.jv.err_blender_hint("Could not encode map '${map.kind}': $e", "Check the requested settings and that a suitable GPU is available.")),
+        }
+    }
+}
+
+priv fn pack_one_image(mut ctx: ba_commands.state.CommandContext, p: str, bytes: [u8]) -> Result<(), ba_protocol.CommandError> {
+    let fname_opt = ba_commands.path.file_name(p)
+    let .Some(fname) = fname_opt else {
+        return .Err(invalid("invalid image path", DESTINATION_HINT))
+    }
+    let image = match ctx.engine.create_packed_image(fname, p, bytes) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(ba_commands.physics.scene.shim("packing baked map", e)),
+    }
+    let actual = match ctx.engine.name_of(image) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(ba_commands.physics.scene.shim("naming packed map", e)),
+    }
+    let cs_res = ctx.engine.set_str(image, "colorspace_settings.name", "Non-Color")
+    if cs_res is .Err(e) {
+        return .Err(ba_commands.physics.scene.shim("marking packed map Non-Color", e))
+    }
+    let found = match ctx.engine.find(ba_commands.dom.Kind.Image, actual) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(ba_commands.physics.scene.shim("finding packed map", e)),
+    }
+    let packed_opt = match ctx.engine.image_packed_bytes(found) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_commands.physics.scene.shim("checking packed map", e)),
+    }
+    if packed_opt is .None {
+        return .Err(ba_commands.jv.err_internal("image packing failed"))
+    }
+    .Ok(())
+}
+
+priv fn pack_images(mut ctx: ba_commands.state.CommandContext, destinations: Vec<str>, blobs: Vec<Vec<u8>>) -> Result<(), ba_protocol.CommandError> {
+    let n = destinations.len()
+    let i: u64 = 0u64
+    while i < n {
+        let p = destinations[i]
+        let bview = blobs[i].view_of()
+        pack_one_image(mut ctx, p, bview)?
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+pub fn handle(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let low = required_string(params, "low")?
+    let high = optional_string(params, "high")?
+    let cage = optional_string(params, "cage")?
+    let directory_raw = required_string(params, "directory")?
+    let pack = pack_flag(params)?
+    let settings = parse_settings(params)?
+
+    let blend_file = ctx.engine.file_path()
+    let expanded = ba_commands.path.expand_path(directory_raw, blend_file)?
+    let abs_dir = match ba_commands.path.absolutize(expanded) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(ba_commands.jv.err_val_hint("Could not resolve output directory '$directory_raw': $e", "Pass an output directory path.")),
+    }
+    let root_opt = ctx.state.runtime_fs.clone()
+    let directory = match root_opt {
+        .Some(root) => ba_commands.path.confine_to_root(root, abs_dir)?,
+        .None => abs_dir,
+    }
+    check_directory(directory)?
+    let requested = output_paths(directory, settings)
+    let destinations = validate_destinations(requested)?
+
+    let (low_mesh, high_mesh, cage_mesh) = ba_commands.physics.bake_geometry.geometry(mut ctx.engine, low, high, cage)?
+
+    if !ctx.engine.gpu_enabled() {
+        return .Err(ba_commands.jv.err_state_hint("bake.maps needs a GPU and this session runs without one", "Run the command in a session that has GPU access."))
+    }
+
+    let format: str = settings.format.clone()
+    let map_names: Vec<str> = settings.maps.clone()
+    let resolution: u32 = settings.resolution
+    let margin_px: u32 = settings.margin_px
+    let ao_samples: u32 = settings.ao_samples
+    let ao_distance: f32 = settings.ao_distance
+    let max_ray_dist: f32 = settings.max_ray_dist
+    let extrusion: f32 = settings.extrusion
+    let normal_space: str = settings.normal_space.clone()
+    let swizzle: str = settings.swizzle.clone()
+    let seed: u32 = settings.seed
+    let map_count: u64 = map_names.len()
+    let service_maps: Vec<str> = Vec.new<str>()
+    for mn in map_names.view_of() {
+        if mn == "object_normal" || mn == "bent_normal" {
+            service_maps.push("normal")
+        } else if mn == "vertex_color" {
+            service_maps.push("color")
+        } else {
+            service_maps.push(mn.clone())
+        }
+    }
+
+    let req = ba_commands.svc.types.BakeMapsReq {
+        low: low_mesh,
+        high: high_mesh,
+        cage: cage_mesh,
+        maps: service_maps,
+        width: resolution,
+        height: resolution,
+        margin: margin_px,
+        max_ray_dist: max_ray_dist,
+        extrusion: extrusion,
+        ao_samples: ao_samples,
+        ao_distance: ao_distance,
+        normal_space: normal_space,
+        swizzle: swizzle,
+        seed: seed,
+    }
+    let resp = ba_commands.svc.gpu_geom.BakeGpuSvc.bake_maps(req)?
+
+    if resp.maps.len() != map_count {
+        return .Err(ba_commands.jv.err_internal("bake.maps returned an unexpected number of maps"))
+    }
+
+    let blobs = Vec.new<Vec<u8>>()
+    let mi: u64 = 0u64
+    while mi < map_count {
+        let m = resp.maps[mi]
+        let data = encode_one_map(m, format)?
+        blobs.push(data)
+        mi = mi + 1u64
+    }
+
+    let pack_cp: Option<ba_commands.dom.Checkpoint> = .None
+    if pack {
+        let cp = ctx.engine.checkpoint()
+        let pack_res = pack_images(mut ctx, destinations, blobs)
+        if pack_res is .Err(e) {
+            let restore_res = ctx.engine.restore(cp)
+            if restore_res is .Err(re) {
+                return .Err(ba_commands.physics.scene.shim("restoring packed maps", re))
+            }
+            return .Err(e)
+        }
+        pack_cp = .Some(cp)
+    }
+
+    let outputs = Vec.new<ba_commands.assets.files.Output>()
+    let oi: u64 = 0u64
+    while oi < map_count {
+        let data = std.mem.take(mut blobs[oi])
+        let path_str = destinations[oi].clone()
+        let payload = ba_commands.assets.files.Payload.Bytes { data: data }
+        let out = ba_commands.assets.files.Output { path: path_str, data: payload }
+        outputs.push(out)
+        oi = oi + 1u64
+    }
+
+    let pub_res = ctx.publish_outputs(outputs)
+    if pub_res is .Err(e) {
+        if pack {
+            if pack_cp is .Some(cp) {
+                let restore_res = ctx.engine.restore(cp)
+                if restore_res is .Err(re) {
+                    return .Err(ba_commands.physics.scene.shim("restoring packed maps after publish failure", re))
+                }
+            }
+        }
+        return .Err(e)
+    }
+
+    let metrics = ba_commands.jv.obj()
+    let backend_v = ba_commands.jv.str_v(resp.backend)
+    ba_commands.jv.set(mut metrics, "backend", move backend_v)
+    let width_v = ba_commands.jv.u32_v(resolution)
+    ba_commands.jv.set(mut metrics, "width", move width_v)
+    let height_v = ba_commands.jv.u32_v(resolution)
+    ba_commands.jv.set(mut metrics, "height", move height_v)
+    let maps_items = Vec.new<std.json.Value>()
+    let rn = resp.maps.len()
+    let ri: u64 = 0u64
+    while ri < rn {
+        let m = resp.maps[ri]
+        let item = ba_commands.jv.obj()
+        let kind_v = ba_commands.jv.str_v(m.kind)
+        ba_commands.jv.set(mut item, "kind", move kind_v)
+        let mw_v = ba_commands.jv.u32_v(m.width)
+        ba_commands.jv.set(mut item, "width", move mw_v)
+        let mh_v = ba_commands.jv.u32_v(m.height)
+        ba_commands.jv.set(mut item, "height", move mh_v)
+        let cov_v = ba_commands.jv.f64_v(m.coverage_pct)
+        ba_commands.jv.set(mut item, "coverage_pct", move cov_v)
+        let hit_v = ba_commands.jv.f64_v(m.hit_pct)
+        ba_commands.jv.set(mut item, "hit_pct", move hit_v)
+        maps_items.push(item)
+        ri = ri + 1u64
+    }
+    let maps_v = ba_commands.jv.list_v(move maps_items)
+    ba_commands.jv.set(mut metrics, "maps", move maps_v)
+    let warnings_view = resp.warnings.view_of()
+    let warnings_v = ba_commands.jv.str_list_v(warnings_view)
+    ba_commands.jv.set(mut metrics, "warnings", move warnings_v)
+    let dest_view = destinations.view_of()
+    let paths_v = ba_commands.jv.str_list_v(dest_view)
+    let result = ba_commands.jv.obj()
+    ba_commands.jv.set(mut result, "paths", move paths_v)
+    ba_commands.jv.set(mut result, "metrics", move metrics)
+    .Ok(result)
+}

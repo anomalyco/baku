@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render.views.geom
+
+/// Evaluated world-space bounds measured for framing a `render.contact_sheet` target.
+@derive(Copy)
+pub struct Bounds {
+    pub min: ba_commands.math.Vec3
+    pub max: ba_commands.math.Vec3
+    pub triangles: u64
+}
+
+pub fn Bounds.measure(eng: ba_commands.dom.NativeEngine, name: str, _simplify: i32) -> Result<Bounds, str> {
+    let meshes: Vec<ba_commands.dom.EvaluatedMesh> = match eng.evaluated_meshes() {
+        .Ok(m) => m
+        .Err(e) => { return .Err(e.to_str()) }
+    }
+    let min: ba_commands.math.Vec3 = ba_commands.math.Vec3.new(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
+    let max: ba_commands.math.Vec3 = ba_commands.math.Vec3.new(std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
+    let triangles: u64 = 0u64
+    for mesh in meshes {
+        let skip: bool = mesh.name != name || mesh.visibility == 0u32 || mesh.triangles.len() == 0u64
+        if !skip {
+            let world: ba_commands.math.Mat4 = ba_commands.math.Mat4.from_affine(mesh.transform)
+            for p in mesh.positions {
+                let wp: ba_commands.math.Vec3 = ba_commands.math.Mat4.transform_point(world, ba_commands.math.Vec3.from_f32(p))
+                if ba_commands.math.Vec3.is_finite(wp) {
+                    min = ba_commands.math.Vec3.min(min, wp)
+                    max = ba_commands.math.Vec3.max(max, wp)
+                }
+            }
+            triangles = triangles + mesh.triangles.len()
+        }
+    }
+    if triangles == 0u64 || !ba_commands.math.Vec3.is_finite(min) || !ba_commands.math.Vec3.is_finite(max) {
+        return .Err("object has no visible triangles")
+    }
+    .Ok(Bounds { min: min, max: max, triangles: triangles })
+}
+
+/// Reserved hook for collecting instance source names; intentionally a no-op.
+pub fn instance_sources(_eng: ba_commands.dom.NativeEngine, _name: str, _out: Set<str>) {
+}
+
+fn failed(message: str) -> ba_protocol.CommandError {
+    ba_commands.physics.cloth.sim.failed(message)
+}
+
+fn json_f64_or(v: std.json.Value, fallback: f64) -> f64 {
+    match v {
+        .Number { value } => ba_commands.jv.parse_f64_opt(value.text) ?? 0.0
+        _ => fallback
+    }
+}
+
+fn json_f64_opt(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => ba_commands.jv.parse_f64_opt(value.text)
+        _ => .None
+    }
+}
+
+fn json_str_opt(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+fn cam_num(eng: ba_commands.dom.NativeEngine, data: ba_commands.dom.Handle, k: str, d: f64) -> f64 {
+    match eng.get_json(data, k) {
+        .Ok(v) => json_f64_or(v, d)
+        .Err(_) => d
+    }
+}
+
+fn deg_scale(scale: f64, ortho: bool) -> f64 {
+    if ortho || scale == 0.0 {
+        0.0
+    } else {
+        2.0 * ba_commands.math.rad_to_deg(std.f64.atan(1.0 / scale))
+    }
+}
+
+fn fields_of_view(matrix: ba_commands.math.Mat4, ortho: bool) -> (f64, f64) {
+    let cols: [f64; 16] = ba_commands.math.Mat4.to_cols(matrix)
+    (deg_scale(cols[0], ortho), deg_scale(cols[5], ortho))
+}
+
+/// Sample the evaluated active camera transform and optics at `frame` and serialize as JSON.
+pub fn capture(mut eng: ba_commands.dom.NativeEngine, frame: i32, name: Option<str>, view: Option<ba_commands.render.views.View>, size: [u32; 2]) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let need_set: bool = eng.frame() != frame
+    let checkpoint: Option<ba_commands.dom.Checkpoint> = if need_set {
+        .Some(eng.checkpoint())
+    } else {
+        .None
+    }
+    if need_set {
+        match eng.frame_set(frame) {
+            .Ok(_) => {}
+            .Err(err) => { return .Err(failed(err.to_str())) }
+        }
+    }
+    let result: Result<std.json.Value, ba_protocol.CommandError> = match evaluated(eng, name, view, size) {
+        .Ok(v) => .Ok(v)
+        .Err(msg) => .Err(failed(msg))
+    }
+    if need_set {
+        match checkpoint {
+            .Some(cp) => {
+                match eng.restore(cp) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    result
+}
+
+fn evaluated(eng: ba_commands.dom.NativeEngine, name: Option<str>, view: Option<ba_commands.render.views.View>, size: [u32; 2]) -> Result<std.json.Value, str> {
+    let scene: ba_commands.dom.Handle = match eng.active_scene() {
+        .Ok(h) => h
+        .Err(e) => { return .Err(e.to_str()) }
+    }
+    let camera: ba_commands.dom.Handle = if name is .Some(nm) {
+        match eng.find(ba_commands.dom.Kind.Object, nm) {
+            .Ok(h) => h
+            .Err(_) => { return .Err("No camera '$nm'") }
+        }
+    } else {
+        match eng.ptr(scene, "camera") {
+            .Ok(o) => match o {
+                .Some(h) => h
+                .None => { return .Err("Scene has no active camera") }
+            }
+            .Err(e) => { return .Err(e.to_str()) }
+        }
+    }
+    let data: ba_commands.dom.Handle = match eng.ptr(camera, "data") {
+        .Ok(o) => match o {
+            .Some(h) => h
+            .None => { return .Err("Camera object has no camera data") }
+        }
+        .Err(e) => { return .Err(e.to_str()) }
+    }
+    let world_json: std.json.Value = match eng.get_json(camera, "matrix_world") {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e.to_str()) }
+    }
+    let items: Vec<std.json.Value> = ba_commands.jv.items(world_json)
+    if items.len() != 16u64 {
+        return .Err("invalid camera matrix_world")
+    }
+    let m: [f64; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..16u64 {
+        match json_f64_opt(items[i]) {
+            .Some(x) => { m[i] = x }
+            .None => { return .Err("invalid matrix entry") }
+        }
+    }
+    for c in 0..3u64 {
+        let base: u64 = c * 4u64
+        let x: f64 = m[base]
+        let y: f64 = m[base + 1u64]
+        let z: f64 = m[base + 2u64]
+        let w: f64 = m[base + 3u64]
+        let len_sq: f64 = x * x + y * y + z * z + w * w
+        if len_sq <= 0.0 {
+            return .Err("Zero camera axis")
+        }
+        let inv: f64 = 1.0 / std.f64.sqrt(len_sq)
+        m[base] = x * inv
+        m[base + 1u64] = y * inv
+        m[base + 2u64] = z * inv
+        m[base + 3u64] = w * inv
+    }
+    if view is .Some(vw) {
+        let oarr: [f64; 3] = ba_commands.math.Vec3.to_arr(vw.origin)
+        m[12] = m[12] + oarr[0]
+        m[13] = m[13] + oarr[1]
+        m[14] = m[14] + oarr[2]
+    }
+    let world: ba_commands.math.Mat4 = ba_commands.math.Mat4.from_cols_arr(m)
+    let asp_x: f32 = match eng.get_json(scene, "render.pixel_aspect_x") {
+        .Ok(v) => json_f64_or(v, 1.0).to_f32()
+        .Err(_) => 1.0f32
+    }
+    let asp_y: f32 = match eng.get_json(scene, "render.pixel_aspect_y") {
+        .Ok(v) => json_f64_or(v, 1.0).to_f32()
+        .Err(_) => 1.0f32
+    }
+    let projection: ba_commands.math.Mat4 = match eng.camera_projection(camera, size, [asp_x, asp_y]) {
+        .Ok(p) => p
+        .Err(e) => { return .Err(e.to_str()) }
+    }
+    if ba_commands.math.Mat4.det(world) == 0.0 {
+        return .Err("Invalid evaluated camera matrix")
+    }
+    let world_inv: ba_commands.math.Mat4 = match ba_commands.math.Mat4.inv(world) {
+        .Some(w) => w
+        .None => { return .Err("Invalid evaluated camera matrix") }
+    }
+    if !ba_commands.math.Mat4.is_finite(world_inv) || !ba_commands.math.Mat4.is_finite(projection) {
+        return .Err("Invalid evaluated camera matrix")
+    }
+    let location: ba_commands.math.Vec3 = ba_commands.math.Vec3.new(m[12], m[13], m[14])
+    let z_axis: ba_commands.math.Vec3 = ba_commands.math.Vec3.new(m[8], m[9], m[10])
+    let y_axis: ba_commands.math.Vec3 = ba_commands.math.Vec3.new(m[4], m[5], m[6])
+    let target: ba_commands.math.Vec3 = match view {
+        .Some(vw) => match vw.pose {
+            .LookAt { target: t, .. } => ba_commands.math.Vec3.add(t, vw.origin)
+            _ => ba_commands.math.Vec3.sub(location, z_axis)
+        }
+        .None => ba_commands.math.Vec3.sub(location, z_axis)
+    }
+    let cam_name: str = match ba_commands.physics.scene.name(eng, camera) {
+        .Ok(n) => n
+        .Err(e) => { return .Err(e.message.clone()) }
+    }
+    let eval_cams: std.BTreeMap<str, ba_commands.dom.CameraData> = ba_commands.handlers.watch.evaluated_cameras(eng)
+    let eval: Option<ba_commands.dom.CameraData> = match eval_cams.get_view(cam_name) {
+        .Some(c) => .Some(c.to_owned())
+        .None => .None
+    }
+    let kind: str = if eval is .Some(c) {
+        c.cam_type.clone()
+    } else {
+        match eng.get_json(data, "type") {
+            .Ok(v) => match json_str_opt(v) {
+                .Some(s) => s
+                .None => "PERSP"
+            }
+            .Err(_) => "PERSP"
+        }
+    }
+    let sensor_fit: str = if eval is .Some(c) {
+        c.sensor_fit.clone()
+    } else {
+        match eng.get_json(data, "sensor_fit") {
+            .Ok(v) => match json_str_opt(v) {
+                .Some(s) => s
+                .None => "AUTO"
+            }
+            .Err(_) => "AUTO"
+        }
+    }
+    let is_ortho: bool = match kind {
+        "ORTHO" => true
+        _ => false
+    }
+    let fov: (f64, f64) = fields_of_view(projection, is_ortho)
+    let horizontal: f64 = fov.0
+    let vertical: f64 = fov.1
+    let lens_mm: f64 = if eval is .Some(c) { c.lens.to_f64() } else { cam_num(eng, data, "lens", 50.0) }
+    let sensor_width_mm: f64 = if eval is .Some(c) { c.sensor_width.to_f64() } else { cam_num(eng, data, "sensor_width", 36.0) }
+    let sensor_height_mm: f64 = if eval is .Some(c) { c.sensor_height.to_f64() } else { cam_num(eng, data, "sensor_height", 24.0) }
+    let shift_x: f64 = if eval is .Some(c) { c.shift_x.to_f64() } else { cam_num(eng, data, "shift_x", 0.0) }
+    let shift_y: f64 = if eval is .Some(c) { c.shift_y.to_f64() } else { cam_num(eng, data, "shift_y", 0.0) }
+    let clip_start: f64 = if eval is .Some(c) { c.clip_start.to_f64() } else { cam_num(eng, data, "clip_start", 0.1) }
+    let clip_end: f64 = if eval is .Some(c) { c.clip_end.to_f64() } else { cam_num(eng, data, "clip_end", 1000.0) }
+    let mw_arr: [f64; 16] = ba_commands.math.Mat4.to_cols(world)
+    let vw_arr: [f64; 16] = ba_commands.math.Mat4.to_cols(world_inv)
+    let pj_arr: [f64; 16] = ba_commands.math.Mat4.to_cols(projection)
+    let o = std.json.object()
+    o.push("location", ba_commands.jv.f64_3_v(ba_commands.math.Vec3.to_arr(location)))
+    o.push("target", ba_commands.jv.f64_3_v(ba_commands.math.Vec3.to_arr(target)))
+    o.push("up", ba_commands.jv.f64_3_v(ba_commands.math.Vec3.to_arr(y_axis)))
+    o.push("projection", ba_commands.jv.str_v(kind))
+    o.push("lens_mm", ba_commands.jv.f64_v(lens_mm))
+    o.push("sensor_width_mm", ba_commands.jv.f64_v(sensor_width_mm))
+    o.push("sensor_height_mm", ba_commands.jv.f64_v(sensor_height_mm))
+    o.push("sensor_fit", ba_commands.jv.str_v(sensor_fit))
+    o.push("shift_x", ba_commands.jv.f64_v(shift_x))
+    o.push("shift_y", ba_commands.jv.f64_v(shift_y))
+    o.push("clip_start", ba_commands.jv.f64_v(clip_start))
+    o.push("clip_end", ba_commands.jv.f64_v(clip_end))
+    o.push("matrix_world", ba_commands.jv.f64_list_v(mw_arr))
+    o.push("view_matrix", ba_commands.jv.f64_list_v(vw_arr))
+    o.push("projection_matrix", ba_commands.jv.f64_list_v(pj_arr))
+    o.push("fov_v_deg", ba_commands.jv.f64_v(vertical))
+    o.push("fov_h_deg", ba_commands.jv.f64_v(horizontal))
+    if is_ortho {
+        let ortho_scale: f64 = if eval is .Some(c) { c.ortho_scale.to_f64() } else { cam_num(eng, data, "ortho_scale", 6.0) }
+        o.push("ortho_scale", ba_commands.jv.f64_v(ortho_scale))
+    }
+    let result: std.json.Value = o.finish()
+    .Ok(result)
+}

@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.geom.select
+
+/// Blender's timeline runs from minus this frame to this frame.
+pub const FRAME_LIMIT: i64 = 1048574i64
+
+/// Object types with evaluated geometry; other descendants (armatures, empties, lights,
+/// cameras) only carry the hierarchy.
+pub const GEOMETRY_TYPES: [str; 9] = [
+    "MESH",
+    "CURVE",
+    "SURFACE",
+    "FONT",
+    "META",
+    "VOLUME",
+    "POINTCLOUD",
+    "CURVES",
+    "GREASEPENCIL",
+]
+
+priv struct Node {
+    priv kind: str,
+    priv parent: Option<str>,
+    priv children: Vec<str>,
+    priv geometry: bool,
+    priv hide_render: bool,
+}
+
+@derive(Eq)
+priv struct Link {
+    priv parent: str,
+    priv child: str,
+}
+
+priv fn is_geometry_type(kind: str) -> bool {
+    match kind {
+        "MESH" | "CURVE" | "SURFACE" | "FONT" | "META" | "VOLUME" | "POINTCLOUD" | "CURVES" | "GREASEPENCIL" => true,
+        _ => false,
+    }
+}
+
+priv fn push_str(mut v: Vec<str>, s: str) {
+    let owned: str = s.clone()
+    v.push(move owned)
+}
+
+priv fn push_link(mut v: Vec<Link>, parent: str, child: str) {
+    let link: Link = Link { parent: parent.clone(), child: child.clone() }
+    v.push(move link)
+}
+
+priv fn push_object(mut v: Vec<ba_commands.core.geom.capture.ObjectInfo>, object: ba_commands.core.geom.capture.ObjectInfo) {
+    let owned: ba_commands.core.geom.capture.ObjectInfo = object.clone()
+    v.push(move owned)
+}
+
+priv fn clone_link(l: Link) -> Link {
+    Link { parent: l.parent.clone(), child: l.child.clone() }
+}
+
+priv fn link_less(a: Link, b: Link) -> bool {
+    match ba_commands.jv.cmp_str(a.parent, b.parent) {
+        .Less => true,
+        .Greater => false,
+        .Equal => match ba_commands.jv.cmp_str(a.child, b.child) {
+            .Less => true,
+            _ => false,
+        },
+    }
+}
+
+priv fn off_timeline(key: str) -> ba_protocol.CommandError {
+    let neg_limit: i64 = -FRAME_LIMIT
+    ba_commands.jv.err_val("'${key}' must be an integer frame from ${neg_limit} to ${FRAME_LIMIT}")
+}
+
+priv fn clamp_timeline(frame: i32) -> i64 {
+    let f: i64 = frame.to_i64()
+    let neg_limit: i64 = -FRAME_LIMIT
+    if f < neg_limit {
+        neg_limit
+    } else if f > FRAME_LIMIT {
+        FRAME_LIMIT
+    } else {
+        f
+    }
+}
+
+/// The integer at `key`; `None` when the request leaves it out. A value that is not an
+/// integer is refused rather than passed over.
+priv fn int_param(params: std.json.Value, key: str) -> Result<Option<i64>, ba_protocol.CommandError> {
+    if !ba_commands.jv.has_non_null(params, key) {
+        return .Ok(.None)
+    }
+    match ba_commands.jv.i64_at(params, key) {
+        .Some(v) => .Ok(.Some(v)),
+        .None => .Err(ba_commands.jv.err_val("'${key}' must be an integer")),
+    }
+}
+
+/// The frame at `key`, which must be on the timeline.
+priv fn frame_param(params: std.json.Value, key: str) -> Result<Option<i64>, ba_protocol.CommandError> {
+    let parsed: Option<i64> = match int_param(params, key) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(off_timeline(key)),
+    }
+    if parsed is .Some(frame) {
+        let neg_limit: i64 = -FRAME_LIMIT
+        if frame < neg_limit || frame > FRAME_LIMIT {
+            return .Err(off_timeline(key))
+        }
+        return .Ok(.Some(frame))
+    }
+    return .Ok(.None)
+}
+
+/// Frames to evaluate: `frame`, a `frame_start`..`frame_end` range (a missing end defaults to the
+/// scene range) every `frame_step` frames, or None for the current frame. Every frame is on
+/// the timeline.
+pub fn frames_param(
+    engine: ba_commands.dom.NativeEngine,
+    params: std.json.Value,
+) -> Result<Option<Vec<i64>>, ba_protocol.CommandError> {
+    let frame: Option<i64> = frame_param(params, "frame")?
+    let frame_start_opt: Option<i64> = frame_param(params, "frame_start")?
+    let frame_end_opt: Option<i64> = frame_param(params, "frame_end")?
+    if frame is .Some(_) && (frame_start_opt is .Some(_) || frame_end_opt is .Some(_)) {
+        return .Err(ba_commands.jv.err_val("pass either 'frame' or 'frame_start'/'frame_end', not both"))
+    }
+    if frame is .Some(f) {
+        return .Ok(.Some(Vec.filled<i64>(1u64, f)))
+    }
+    if frame_start_opt is .None && frame_end_opt is .None {
+        return .Ok(.None)
+    }
+    let step_opt: Option<i64> = int_param(params, "frame_step")?
+    let step: i64 = 1i64
+    if step_opt is .Some(s) {
+        if s > 1i64 {
+            step = s
+        }
+    }
+    let (scene_start, scene_end) = ba_commands.core.geom.capture.frame_range(engine)
+    let start_frame: i64 = clamp_timeline(scene_start)
+    if frame_start_opt is .Some(v) {
+        start_frame = v
+    }
+    let end_frame: i64 = clamp_timeline(scene_end)
+    if frame_end_opt is .Some(v) {
+        end_frame = v
+    }
+    if end_frame < start_frame {
+        return .Err(ba_commands.jv.err_val("frame_end (${end_frame}) is before frame_start (${start_frame})"))
+    }
+    let count: i64 = (end_frame - start_frame) / step + 1i64
+    let total: u64 = count.to_u64()
+    let out: Vec<i64> = Vec.filled<i64>(total, 0i64)
+    let i: i64 = 0i64
+    while i < count {
+        out[i.to_u64()] = start_frame + i * step
+        i = i + 1i64
+    }
+    return .Ok(.Some(out))
+}
+
+/// Parent links of every scene object.
+pub struct Hierarchy {
+    priv nodes: std.BTreeMap<str, Node>,
+}
+
+/// The hierarchy of the objects the scene's names stand for
+/// (`capture.objects_by_name`).
+pub fn Hierarchy.gather(engine: ba_commands.dom.NativeEngine) -> Result<Hierarchy, ba_protocol.CommandError> {
+    let objects: Vec<ba_commands.core.geom.capture.ObjectInfo> = ba_commands.core.camera.project_helpers.objects_by_name(engine)?
+    return .Ok(Hierarchy.from_objects(objects.view_of()))
+}
+
+/// The hierarchy of `objects`. Of several with one name, the first of the active scene
+/// stands for the name, or the first when none is in the scene.
+pub fn Hierarchy.from_objects(objects: [ba_commands.core.geom.capture.ObjectInfo]) -> Hierarchy {
+    let held: Vec<ba_commands.core.geom.capture.ObjectInfo> = Vec.new<ba_commands.core.geom.capture.ObjectInfo>()
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        let found: Option<u64> = .None
+        let hi: u64 = 0u64
+        while hi < held.len() {
+            if held[hi].name == objects[oi].name {
+                found = .Some(hi)
+                break
+            }
+            hi = hi + 1u64
+        }
+        if found is .Some(idx) {
+            if objects[oi].in_scene && !held[idx].in_scene {
+                held[idx] = objects[oi].clone()
+            }
+        } else {
+            push_object(mut held, objects[oi])
+        }
+        oi = oi + 1u64
+    }
+    let links: Vec<Link> = Vec.new<Link>()
+    let li: u64 = 0u64
+    while li < held.len() {
+        let parent_opt: Option<str> = held[li].parent.clone()
+        if parent_opt is .Some(p) {
+            push_link(mut links, p, held[li].name)
+        }
+        li = li + 1u64
+    }
+    let si: u64 = 1u64
+    while si < links.len() {
+        let sj: u64 = si
+        while sj > 0u64 {
+            let prev: u64 = sj - 1u64
+            if link_less(links[sj], links[prev]) {
+                let held_prev: Link = clone_link(links[prev])
+                let held_cur: Link = clone_link(links[sj])
+                links[prev] = held_cur
+                links[sj] = held_prev
+            } else {
+                break
+            }
+            sj = sj - 1u64
+        }
+        si = si + 1u64
+    }
+    let nodes: std.BTreeMap<str, Node> = std.BTreeMap.new<str, Node>()
+    let ni: u64 = 0u64
+    while ni < held.len() {
+        let children: Vec<str> = Vec.new<str>()
+        let ci: u64 = 0u64
+        while ci < links.len() {
+            if links[ci].parent == held[ni].name {
+                push_str(mut children, links[ci].child)
+            }
+            ci = ci + 1u64
+        }
+        let node: Node = Node {
+            kind: held[ni].kind.clone(),
+            parent: held[ni].parent.clone(),
+            children: children,
+            geometry: is_geometry_type(held[ni].kind),
+            hide_render: held[ni].hide_render,
+        }
+        let key_name: str = held[ni].name.clone()
+        nodes.insert(move key_name, move node)
+        ni = ni + 1u64
+    }
+    Hierarchy { nodes: nodes }
+}
+
+pub fn Hierarchy.contains(h: Hierarchy, name: str) -> bool {
+    h.nodes.contains(name)
+}
+
+pub fn Hierarchy.kind(h: Hierarchy, name: str) -> Option<str> {
+    match h.nodes.get_cloned(name) {
+        .Some(node) => .Some(node.kind),
+        .None => .None,
+    }
+}
+
+/// The object and its ancestors, nearest first.
+pub fn Hierarchy.chain(h: Hierarchy, name: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    push_str(mut out, name)
+    loop {
+        let last_idx: u64 = out.len() - 1u64
+        let next: Option<str> = match h.nodes.get_cloned(out[last_idx]) {
+            .Some(node) => node.parent,
+            .None => .None,
+        }
+        if next is .Some(p) {
+            if ba_commands.jv.contains_str(out.view_of(), p) {
+                break
+            }
+            out.push(move p)
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// What a listed object stands for with include_children: itself when it has geometry, plus
+/// every descendant with geometry that renders (hide_render off). An object with no
+/// geometry anywhere below it stands for itself. Each object is visited once, so parent
+/// links that loop end.
+pub fn Hierarchy.members(h: Hierarchy, name: str) -> Vec<str> {
+    let root_opt: Option<Node> = h.nodes.get_cloned(name)
+    let .Some(root) = root_opt else {
+        let only: Vec<str> = Vec.new<str>()
+        push_str(mut only, name)
+        return only
+    }
+    let out: Vec<str> = Vec.new<str>()
+    if root.geometry {
+        push_str(mut out, name)
+    }
+    let visited: Vec<str> = Vec.new<str>()
+    push_str(mut visited, name)
+    let stack: Vec<str> = root.children
+    stack.reverse()
+    while stack.len() > 0u64 {
+        let top_i: u64 = stack.len() - 1u64
+        let n: str = stack[top_i].clone()
+        stack.truncate(top_i)
+        if !ba_commands.jv.contains_str(visited.view_of(), n) {
+            push_str(mut visited, n)
+            let node_opt: Option<Node> = h.nodes.get_cloned(n)
+            if node_opt is .Some(node) {
+                if node.geometry && !node.hide_render {
+                    push_str(mut out, n)
+                }
+                let ci: u64 = node.children.len()
+                while ci > 0u64 {
+                    ci = ci - 1u64
+                    push_str(mut stack, node.children[ci])
+                }
+            }
+        }
+    }
+    if out.len() == 0u64 {
+        push_str(mut out, name)
+    }
+    out
+}
+
+/// The hierarchy an object belongs to for ignore_same_hierarchy: its nearest ancestor (or
+/// itself) among `listed` when given, otherwise its top-level ancestor. Parent links that
+/// loop have no top: the loop's first name stands for it, whichever member is asked.
+pub fn Hierarchy.unit(h: Hierarchy, name: str, listed: Option<Vec<str>>) -> str {
+    let chain: Vec<str> = h.chain(name)
+    if listed is .Some(l) {
+        let i: u64 = 0u64
+        while i < chain.len() {
+            if ba_commands.jv.contains_str(l.view_of(), chain[i]) {
+                return chain[i].clone()
+            }
+            i = i + 1u64
+        }
+    }
+    let top_idx: u64 = chain.len() - 1u64
+    let top: str = chain[top_idx].clone()
+    let top_opt: Option<Node> = h.nodes.get_cloned(top)
+    if top_opt is .Some(node) {
+        let parent_opt: Option<str> = node.parent
+        if parent_opt is .Some(p) {
+            let at_opt: Option<u64> = .None
+            let i: u64 = 0u64
+            while i < chain.len() {
+                if chain[i] == p {
+                    at_opt = .Some(i)
+                    break
+                }
+                i = i + 1u64
+            }
+            if at_opt is .Some(a) {
+                let best: str = chain[a].clone()
+                let j: u64 = a + 1u64
+                while j < chain.len() {
+                    if ba_commands.jv.cmp_str(chain[j], best) is .Less {
+                        best = chain[j].clone()
+                    }
+                    j = j + 1u64
+                }
+                return best
+            }
+        }
+    }
+    return top
+}
+
+/// Unique names of every listed object's members, in order.
+pub fn expand_members(h: Hierarchy, names: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let ni: u64 = 0u64
+    while ni < names.len() {
+        let ms: Vec<str> = h.members(names[ni])
+        let mi: u64 = 0u64
+        while mi < ms.len() {
+            if !ba_commands.jv.contains_str(out.view_of(), ms[mi]) {
+                push_str(mut out, ms[mi])
+            }
+            mi = mi + 1u64
+        }
+        ni = ni + 1u64
+    }
+    out
+}

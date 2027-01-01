@@ -1,0 +1,2250 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.mesh.compare_helpers
+
+pub const SENSOR_HEIGHT: f64 = 24.0
+pub const MIN_ORTHO_SCALE: f64 = 1e-6
+
+@derive(Copy)
+pub struct Bounds {
+    pub lo: ba_commands.math.Vec3
+    pub hi: ba_commands.math.Vec3
+}
+
+pub fn Bounds.empty() -> Bounds {
+    Bounds {
+        lo: ba_commands.math.Vec3.new(std.f64.MAX, std.f64.MAX, std.f64.MAX),
+        hi: ba_commands.math.Vec3.new(std.f64.MIN, std.f64.MIN, std.f64.MIN),
+    }
+}
+
+pub fn Bounds.of_points(pts: [ba_commands.math.Vec3]) -> Bounds {
+    let lo = ba_commands.math.Vec3.new(std.f64.MAX, std.f64.MAX, std.f64.MAX)
+    let hi = ba_commands.math.Vec3.new(std.f64.MIN, std.f64.MIN, std.f64.MIN)
+    let b = Bounds { lo: lo, hi: hi }
+    let out = b
+    for i in 0..pts.len() {
+        let p = pts[i]
+        out = Bounds {
+            lo: ba_commands.math.Vec3.min(out.lo, p),
+            hi: ba_commands.math.Vec3.max(out.hi, p),
+        }
+    }
+    return out
+}
+
+pub fn Bounds.of_two(a: ba_commands.math.Vec3, b: ba_commands.math.Vec3) -> Bounds {
+    return Bounds {
+        lo: ba_commands.math.Vec3.min(a, b),
+        hi: ba_commands.math.Vec3.max(a, b),
+    }
+}
+
+pub fn Bounds.of_tri(
+    a: ba_commands.math.Vec3,
+    b: ba_commands.math.Vec3,
+    c: ba_commands.math.Vec3,
+) -> Bounds {
+    let lo = ba_commands.math.Vec3.min(a, ba_commands.math.Vec3.min(b, c))
+    let hi = ba_commands.math.Vec3.max(a, ba_commands.math.Vec3.max(b, c))
+    return Bounds { lo: lo, hi: hi }
+}
+
+pub fn Bounds.merge(a: Bounds, b: Bounds) -> Bounds {
+    return Bounds {
+        lo: ba_commands.math.Vec3.min(a.lo, b.lo),
+        hi: ba_commands.math.Vec3.max(a.hi, b.hi),
+    }
+}
+
+pub fn Bounds.pad(b: Bounds, amount: f64) -> Bounds {
+    let pad = amount
+    return Bounds {
+        lo: ba_commands.math.Vec3.new(b.lo.x - pad, b.lo.y - pad, b.lo.z - pad),
+        hi: ba_commands.math.Vec3.new(b.hi.x + pad, b.hi.y + pad, b.hi.z + pad),
+    }
+}
+
+pub fn Bounds.overlaps(a: Bounds, b: Bounds) -> bool {
+    return (a.lo.x <= b.hi.x && a.lo.y <= b.hi.y && a.lo.z <= b.hi.z
+        && a.hi.x >= b.lo.x && a.hi.y >= b.lo.y && a.hi.z >= b.lo.z)
+}
+
+pub fn Bounds.overlaps_exact(a: Bounds, b: Bounds) -> bool {
+    return a.overlaps(b)
+}
+
+pub fn Bounds.overlaps_call(a: Bounds, b: Bounds) -> bool {
+    return a.overlaps(b)
+}
+
+pub fn Bounds.holds(b: Bounds, p: ba_commands.math.Vec3) -> bool {
+    return (p.x >= b.lo.x && p.x <= b.hi.x
+        && p.y >= b.lo.y && p.y <= b.hi.y
+        && p.z >= b.lo.z && p.z <= b.hi.z)
+}
+
+pub fn Bounds.extent(b: Bounds) -> f64 {
+    let dx = b.hi.x - b.lo.x
+    let dy = b.hi.y - b.lo.y
+    let dz = b.hi.z - b.lo.z
+    return std.f64.max(dx, std.f64.max(dy, dz))
+}
+
+pub fn Bounds.longest_axis(b: Bounds) -> u64 {
+    let dx = b.hi.x - b.lo.x
+    let dy = b.hi.y - b.lo.y
+    let dz = b.hi.z - b.lo.z
+    if dx >= dy && dx >= dz {
+        return 0u64
+    }
+    if dy >= dz {
+        return 1u64
+    }
+    return 2u64
+}
+
+pub fn Bounds.axis_mid2(b: Bounds, axis: u64) -> f64 {
+    if axis == 0u64 {
+        return b.lo.x + b.hi.x
+    }
+    if axis == 1u64 {
+        return b.lo.y + b.hi.y
+    }
+    return b.lo.z + b.hi.z
+}
+
+pub struct Camera {
+    pub name: str
+    pub view: ba_commands.math.Mat4
+    pub scale: f64
+    pub perspective: bool
+    pub near: f64
+    pub far: f64
+}
+
+pub fn Camera.mask(
+    cam: Camera,
+    points: [ba_commands.math.Vec3],
+    faces: [[u32; 3]],
+    n: u64,
+) -> Vec<u8> {
+    return camera_mask(cam, points, faces, n)
+}
+
+priv fn invalid(message: str, hint: str) -> ba_protocol.CommandError {
+    return ba_commands.jv.err_val_hint(message, hint)
+}
+
+priv fn json_number(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => {
+            let text = ba_commands.jv.encode(v)
+            return ba_commands.jv.parse_f64_opt(text)
+        }
+        _ => return .None,
+    }
+}
+
+priv fn json_mat16_at(value: std.json.Value, key: str) -> Option<[f64; 16]> {
+    let raw_opt = ba_commands.jv.get(value, key)
+    let raw = match raw_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let items = ba_commands.jv.items(raw)
+    if items.len() != 16u64 {
+        return .None
+    }
+    let arr: [f64; 16] = [0.0; 16]
+    let i = 0u64
+    for item in items {
+        let n_opt = json_number(item)
+        match n_opt {
+            .Some(x) => {
+                if !std.f64.is_finite(x) {
+                    return .None
+                }
+                arr[i] = x
+                i = i + 1u64
+            }
+            .None => return .None,
+        }
+    }
+    if i != 16u64 {
+        return .None
+    }
+    return .Some(arr)
+}
+
+priv fn json_vec3_at(value: std.json.Value, key: str) -> Option<[f64; 3]> {
+    let raw_opt = ba_commands.jv.get(value, key)
+    let raw = match raw_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let items = ba_commands.jv.items(raw)
+    if items.len() != 3u64 {
+        return .None
+    }
+    let arr: [f64; 3] = [0.0; 3]
+    let i = 0u64
+    for item in items {
+        let n_opt = json_number(item)
+        match n_opt {
+            .Some(x) => {
+                if !std.f64.is_finite(x) {
+                    return .None
+                }
+                arr[i] = x
+                i = i + 1u64
+            }
+            .None => return .None,
+        }
+    }
+    if i != 3u64 {
+        return .None
+    }
+    return .Some(arr)
+}
+
+priv fn num_field(value: std.json.Value, key: str, default_v: f64) -> f64 {
+    if !ba_commands.jv.has(value, key) {
+        return default_v
+    }
+    let opt = ba_commands.jv.f64_at(value, key)
+    match opt {
+        .Some(x) => return x,
+        .None => return std.f64.NAN,
+    }
+}
+
+priv fn look_view(
+    eye: ba_commands.math.Vec3,
+    forward: ba_commands.math.Vec3,
+    up: ba_commands.math.Vec3,
+) -> ba_commands.math.Mat4 {
+    let f = forward.norm_or(ba_commands.math.Vec3.new(0.0, 0.0, -1.0))
+    let z = f.neg()
+    let x0 = up.cross(z)
+    let x = x0.norm_or(ba_commands.math.Vec3.new(1.0, 0.0, 0.0))
+    let y = z.cross(x)
+    let r0 = ba_commands.math.Vec4.new(x.x, x.y, x.z, -x.dot(eye))
+    let r1 = ba_commands.math.Vec4.new(y.x, y.y, y.z, -y.dot(eye))
+    let r2 = ba_commands.math.Vec4.new(z.x, z.y, z.z, -z.dot(eye))
+    let r3 = ba_commands.math.Vec4.new(0.0, 0.0, 0.0, 1.0)
+    return ba_commands.math.Mat4.from_rows(r0, r1, r2, r3)
+}
+
+pub fn pose(value: std.json.Value, path: str) -> Result<ba_commands.math.Mat4, ba_protocol.CommandError> {
+    let mw = ba_commands.jv.has(value, "matrix_world")
+    let vw = ba_commands.jv.has(value, "view_matrix")
+    if mw || vw {
+        let loc_h = ba_commands.jv.has(value, "location")
+        let tgt_h = ba_commands.jv.has(value, "target")
+        let up_h = ba_commands.jv.has(value, "up")
+        if loc_h || tgt_h || up_h || (mw && vw) {
+            return .Err(invalid(
+                "${path}: invalid or conflicting camera matrix",
+                "Use one finite, invertible column-major affine matrix_world or view_matrix (16 numbers), without location, target or up.",
+            ))
+        }
+        let key = if vw { "view_matrix" } else { "matrix_world" }
+        let cols_opt = json_mat16_at(value, key)
+        let cols = match cols_opt {
+            .Some(c) => c,
+            .None => return .Err(invalid(
+                "${path}: invalid or conflicting camera matrix",
+                "Use one finite, invertible column-major affine matrix_world or view_matrix (16 numbers), without location, target or up.",
+            )),
+        }
+        let matrix = ba_commands.math.Mat4.from_cols_arr(cols)
+        if !matrix.is_finite() || matrix.det() == 0.0 {
+            return .Err(invalid(
+                "${path}: invalid or conflicting camera matrix",
+                "Use one finite, invertible column-major affine matrix_world or view_matrix (16 numbers), without location, target or up.",
+            ))
+        }
+        let rows = matrix.to_rows()
+        if std.f64.abs(rows[12]) > 1e-8
+            || std.f64.abs(rows[13]) > 1e-8
+            || std.f64.abs(rows[14]) > 1e-8
+            || std.f64.abs(rows[15] - 1.0) > 1e-8
+        {
+            return .Err(invalid(
+                "${path}: invalid or conflicting camera matrix",
+                "Use one finite, invertible column-major affine matrix_world or view_matrix (16 numbers), without location, target or up.",
+            ))
+        }
+        let world = if vw {
+            let inv_opt = matrix.inv()
+            match inv_opt {
+                .Some(m) => m,
+                .None => return .Err(invalid(
+                    "${path}: invalid or conflicting camera matrix",
+                    "Use one finite, invertible column-major affine matrix_world or view_matrix (16 numbers), without location, target or up.",
+                )),
+            }
+        } else {
+            matrix
+        }
+        if !world.is_finite() || world.det() == 0.0 {
+            return .Err(invalid(
+                "${path}: invalid or conflicting camera matrix",
+                "Use one finite, invertible column-major affine matrix_world or view_matrix (16 numbers), without location, target or up.",
+            ))
+        }
+        let winv_opt = world.inv()
+        match winv_opt {
+            .Some(w) => {
+                if !w.is_finite() {
+                    return .Err(invalid(
+                        "${path}: invalid or conflicting camera matrix",
+                        "Use one finite, invertible column-major affine matrix_world or view_matrix (16 numbers), without location, target or up.",
+                    ))
+                }
+            }
+            .None => return .Err(invalid(
+                "${path}: invalid or conflicting camera matrix",
+                "Use one finite, invertible column-major affine matrix_world or view_matrix (16 numbers), without location, target or up.",
+            )),
+        }
+        return .Ok(world)
+    }
+
+    let loc_arr_opt = json_vec3_at(value, "location")
+    let loc_arr = match loc_arr_opt {
+        .Some(a) => a,
+        .None => return .Err(invalid(
+            "${path}.location must be a finite XYZ vector",
+            "Pass three finite world-space numbers for ${path}.location, e.g. [0,-5,2].",
+        )),
+    }
+    let tgt_arr_opt = json_vec3_at(value, "target")
+    let tgt_arr = match tgt_arr_opt {
+        .Some(a) => a,
+        .None => return .Err(invalid(
+            "${path}.target must be a finite XYZ vector",
+            "Pass three finite world-space numbers for ${path}.target, e.g. [0,0,0].",
+        )),
+    }
+    let loc_v = ba_commands.math.Vec3.from_arr(loc_arr)
+    let tgt_v = ba_commands.math.Vec3.from_arr(tgt_arr)
+    if !loc_v.is_finite() || !tgt_v.is_finite() {
+        return .Err(invalid(
+            "${path}.location must be a finite XYZ vector",
+            "Pass three finite world-space numbers for ${path}.location, e.g. [0,-5,2].",
+        ))
+    }
+    if loc_v.x == tgt_v.x && loc_v.y == tgt_v.y && loc_v.z == tgt_v.z {
+        return .Err(invalid(
+            "${path}.location and ${path}.target coincide",
+            "Move ${path}.location away from ${path}.target, e.g. location:[0,-5,2], target:[0,0,0].",
+        ))
+    }
+    let loc_q = ba_commands.math.Vec3.from_f32(loc_v.to_f32())
+    if !loc_q.is_finite() {
+        return .Err(invalid(
+            "${path}.location outside float range",
+            "Use smaller world coordinates.",
+        ))
+    }
+    let dz = loc_q.sub(tgt_v)
+    let z = dz.norm_or(ba_commands.math.Vec3.zero())
+    if z.len_sq() == 0.0 {
+        return .Err(invalid(
+            "${path}.location and ${path}.target coincide",
+            "Move ${path}.location away from ${path}.target, e.g. location:[0,-5,2], target:[0,0,0].",
+        ))
+    }
+    let up_h = ba_commands.jv.has(value, "up")
+    let up_v = if up_h {
+        let up_arr_opt = json_vec3_at(value, "up")
+        let up_arr = match up_arr_opt {
+            .Some(a) => a,
+            .None => return .Err(invalid(
+                "${path}.up must be a finite XYZ vector",
+                "Pass three finite world-space numbers for ${path}.up, e.g. [0,0,1].",
+            )),
+        }
+        let u = ba_commands.math.Vec3.from_arr(up_arr)
+        if !u.is_finite() {
+            return .Err(invalid(
+                "${path}.up must be a finite XYZ vector",
+                "Pass three finite world-space numbers for ${path}.up, e.g. [0,0,1].",
+            ))
+        }
+        u
+    } else {
+        ba_commands.math.Vec3.new(0.0, 0.0, 1.0)
+    }
+    let up_n = up_v.norm_or(ba_commands.math.Vec3.zero())
+    if up_n.len_sq() == 0.0 {
+        return .Err(invalid(
+            "${path}.up is zero",
+            "Use a nonzero up vector, e.g. [0,0,1].",
+        ))
+    }
+    let x0 = up_n.cross(z)
+    let x1 = if x0.len_sq() < 1e-16 {
+        let fallback = if std.f64.abs(z.y) < 0.9 {
+            ba_commands.math.Vec3.new(0.0, 1.0, 0.0)
+        } else {
+            ba_commands.math.Vec3.new(1.0, 0.0, 0.0)
+        }
+        fallback.cross(z)
+    } else {
+        x0
+    }
+    let x = x1.norm_or(ba_commands.math.Vec3.zero())
+    if x.len_sq() == 0.0 {
+        return .Err(invalid(
+            "${path}.up is zero",
+            "Use a nonzero up vector, e.g. [0,0,1].",
+        ))
+    }
+    let y = z.cross(x)
+    let m3 = ba_commands.math.Mat3.from_cols(x, y, z)
+    let q = ba_commands.math.Quat.from_mat3(m3)
+    let qn = ba_commands.math.Quat.norm(q)
+    let xyzw = ba_commands.math.Quat.to_xyzw_f32(qn)
+    let q2 = ba_commands.math.Quat.from_xyzw(
+        xyzw[0].to_f64(),
+        xyzw[1].to_f64(),
+        xyzw[2].to_f64(),
+        xyzw[3].to_f64(),
+    )
+    let q2n = ba_commands.math.Quat.norm(q2)
+    let r3 = ba_commands.math.Quat.to_mat3(q2n)
+    let rc = ba_commands.math.Mat3.to_cols(r3)
+    let c0 = ba_commands.math.Vec4.new(rc[0], rc[1], rc[2], 0.0)
+    let c1 = ba_commands.math.Vec4.new(rc[3], rc[4], rc[5], 0.0)
+    let c2 = ba_commands.math.Vec4.new(rc[6], rc[7], rc[8], 0.0)
+    let c3 = ba_commands.math.Vec4.new(loc_q.x, loc_q.y, loc_q.z, 1.0)
+    return .Ok(ba_commands.math.Mat4.from_cols(c0, c1, c2, c3))
+}
+
+pub fn software_view(
+    value: std.json.Value,
+    path: str,
+) -> Result<(ba_commands.math.Mat4, f64, f64, f64), ba_protocol.CommandError> {
+    let world = pose(value, path)?
+    let inv_opt = world.inv()
+    let view = match inv_opt {
+        .Some(v) => v,
+        .None => return .Err(invalid(
+            "${path}: invalid or conflicting camera matrix",
+            "Use one finite, invertible column-major affine matrix_world or view_matrix (16 numbers), without location, target or up.",
+        )),
+    }
+    let vertical = ba_commands.jv.has(value, "fov_v")
+    let lens_raw = if vertical {
+        let angle = num_field(value, "fov_v", std.f64.NAN)
+        if ba_commands.jv.has(value, "lens") || !(angle > 0.0 && angle < 180.0) {
+            return .Err(invalid(
+                "${path}.fov_v must be between 0 and 180 degrees and replaces lens",
+                "Pass fov_v:45 without lens.",
+            ))
+        }
+        let rad = ba_commands.math.deg_to_rad(angle * 0.5)
+        let t = std.f64.tan(rad)
+        SENSOR_HEIGHT / (2.0 * t)
+    } else {
+        num_field(value, "lens", 50.0)
+    }
+    let lens_f = lens_raw.to_f32()
+    let lens = lens_f.to_f64()
+    if !std.f64.is_finite(lens) || lens < 1.0 {
+        if vertical {
+            return .Err(invalid(
+                "${path}.fov_v produces an unsupported lens",
+                "Use a vertical FOV above 0 and at most 170.47 degrees (1 mm minimum lens).",
+            ))
+        }
+        return .Err(invalid(
+            "${path}.lens must be at least 1 mm",
+            "Use a finite ${path}.lens in millimetres (minimum 1), or omit it for 50 mm.",
+        ))
+    }
+    let near_f = num_field(value, "clip_start", 0.1).to_f32()
+    let far_f = num_field(value, "clip_end", 1000.0).to_f32()
+    let near = near_f.to_f64()
+    let far = far_f.to_f64()
+    if !std.f64.is_finite(near) || !std.f64.is_finite(far) || near < 1e-6 || far <= near {
+        return .Err(invalid(
+            "${path} has an invalid clipping range",
+            "Use finite distances with 0.000001 <= clip_start < clip_end, e.g. 0.1 and 1000.",
+        ))
+    }
+    let focal = lens / if vertical { SENSOR_HEIGHT } else { 36.0 }
+    return .Ok((view, focal, near, far))
+}
+
+pub fn requested(views: [std.json.Value]) -> Result<Vec<Camera>, ba_protocol.CommandError> {
+    let out = Vec.new<Camera>()
+    for i in 0..views.len() {
+        let v = views[i]
+        let view_res = software_view(v, "views")?
+        let view = view_res.0
+        let focal = view_res.1
+        let near = view_res.2
+        let far = view_res.3
+        let has_ortho = ba_commands.jv.has(v, "ortho_scale")
+        let ortho_opt: Option<f64> = if has_ortho {
+            let x_opt = ba_commands.jv.f64_at(v, "ortho_scale")
+            match x_opt {
+                .Some(x) => Option.Some(x),
+                .None => Option.Some(0.0),
+            }
+        } else {
+            .None
+        }
+        let scale = focal
+        let perspective = true
+        if ortho_opt is .Some(ortho) {
+            if !(ortho >= MIN_ORTHO_SCALE && std.f64.is_finite(ortho))
+                || ba_commands.jv.has(v, "fov_v")
+                || ba_commands.jv.has(v, "lens")
+            {
+                return .Err(ba_commands.jv.err_val(
+                    "expected ortho_scale of at least 0.000001 without lens or fov_v",
+                ))
+            }
+            scale = 1.0 / ortho
+            perspective = false
+        }
+        let name_opt = ba_commands.jv.str_at(v, "name")
+        let name = match name_opt {
+            .Some(s) => s.clone(),
+            .None => "${i}",
+        }
+        out.push(Camera {
+            name: name,
+            view: view,
+            scale: scale,
+            perspective: perspective,
+            near: near,
+            far: far,
+        })
+    }
+    return .Ok(out)
+}
+
+priv fn framing_cam(
+    name: str,
+    center: ba_commands.math.Vec3,
+    dir: ba_commands.math.Vec3,
+    span: f64,
+) -> Camera {
+    let d = dir.norm_or(ba_commands.math.Vec3.new(0.0, -1.0, 0.0))
+    let eye = center.add(d.scale(span))
+    let view = look_view(eye, d.neg(), ba_commands.math.Vec3.new(0.0, 0.0, 1.0))
+    return Camera {
+        name: name.clone(),
+        view: view,
+        scale: 1.0 / span,
+        perspective: false,
+        near: 0.0,
+        far: std.f64.INFINITY,
+    }
+}
+
+pub fn framing(
+    a_pts: [ba_commands.math.Vec3],
+    b_pts: [ba_commands.math.Vec3],
+) -> Vec<Camera> {
+    let lo = ba_commands.math.Vec3.new(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
+    let hi = ba_commands.math.Vec3.new(std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
+    let lo_v = lo
+    let hi_v = hi
+    for i in 0..a_pts.len() {
+        let q = a_pts[i]
+        lo_v = ba_commands.math.Vec3.min(lo_v, q)
+        hi_v = ba_commands.math.Vec3.max(hi_v, q)
+    }
+    for i in 0..b_pts.len() {
+        let q = b_pts[i]
+        lo_v = ba_commands.math.Vec3.min(lo_v, q)
+        hi_v = ba_commands.math.Vec3.max(hi_v, q)
+    }
+    let center = lo_v.add(hi_v).scale(0.5)
+    let span_raw = hi_v.sub(lo_v).len()
+    let span = std.f64.max(span_raw, 1e-12) * 1.05
+    let out = Vec.new<Camera>()
+    out.push(framing_cam("front", center, ba_commands.math.Vec3.new(0.0, -1.0, 0.0), span))
+    out.push(framing_cam("side", center, ba_commands.math.Vec3.new(1.0, 0.0, 0.0), span))
+    let qd = ba_commands.math.Vec3.new(1.0, -1.0, 0.5).norm_or(ba_commands.math.Vec3.new(1.0, -1.0, 0.5))
+    out.push(framing_cam("quarter", center, qd, span))
+    return out
+}
+
+priv fn plane_inside(p: ba_commands.math.Vec3, plane: f64, near: bool) -> bool {
+    let neg_z = -p.z
+    if near {
+        return neg_z >= plane
+    }
+    return neg_z <= plane
+}
+
+priv fn clip_poly(
+    input: [ba_commands.math.Vec3],
+    plane: f64,
+    near: bool,
+) -> Vec<ba_commands.math.Vec3> {
+    let out = Vec.new<ba_commands.math.Vec3>()
+    if input.len() == 0u64 {
+        return out
+    }
+    let a: ba_commands.math.Vec3 = input[input.len() - 1u64]
+    for i in 0..input.len() {
+        let b = input[i]
+        let in_a = plane_inside(a, plane, near)
+        let in_b = plane_inside(b, plane, near)
+        if in_a != in_b {
+            let t = (-plane - a.z) / (b.z - a.z)
+            let ip = a.lerp(b, t)
+            out.push(ba_commands.math.Vec3.new(ip.x, ip.y, -plane))
+        }
+        if in_b {
+            out.push(b)
+        }
+        a = b
+    }
+    return out
+}
+
+priv fn project_point(cam: Camera, n: u64, p: ba_commands.math.Vec3) -> ba_commands.math.Vec2 {
+    let nf = n.to_f64()
+    let den = if cam.perspective { -p.z } else { 1.0 }
+    let factor = nf * cam.scale / den
+    let base = nf * 0.5
+    return ba_commands.math.Vec2.new(p.x * factor + base, -p.y * factor + base)
+}
+
+priv fn triangle(
+    mut mask: Vec<u8>,
+    n: u64,
+    a: ba_commands.math.Vec2,
+    b: ba_commands.math.Vec2,
+    c: ba_commands.math.Vec2,
+) {
+    if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+        return
+    }
+    let ab = b.sub(a)
+    let bc = c.sub(b)
+    let ca = a.sub(c)
+    if ab.cross(c.sub(a)) == 0.0 {
+        return
+    }
+    let min_x = std.f64.min(a.x, std.f64.min(b.x, c.x))
+    let max_x = std.f64.max(a.x, std.f64.max(b.x, c.x))
+    let min_y = std.f64.min(a.y, std.f64.min(b.y, c.y))
+    let max_y = std.f64.max(a.y, std.f64.max(b.y, c.y))
+    let lo_x = std.f64.ceil(min_x - 0.5)
+    let hi_x = std.f64.floor(max_x + 0.5)
+    let lo_y = std.f64.ceil(min_y - 0.5)
+    let hi_y = std.f64.floor(max_y + 0.5)
+    if hi_x < 0.0 || hi_y < 0.0 {
+        return
+    }
+    let nf = n.to_f64()
+    let left = if lo_x <= 0.0 { 0u64 } else { lo_x.to_u64() }
+    let right = if hi_x >= nf { n } else { hi_x.to_u64() }
+    let top = if lo_y <= 0.0 { 0u64 } else { lo_y.to_u64() }
+    let bottom = if hi_y >= nf { n } else { hi_y.to_u64() }
+    if left >= right || top >= bottom {
+        return
+    }
+    let y = top
+    while y < bottom {
+        let py = y.to_f64() + 0.5
+        let h1 = ab.x * (py - a.y)
+        let h2 = bc.x * (py - b.y)
+        let h3 = ca.x * (py - c.y)
+        let x = left
+        while x < right {
+            let px = x.to_f64() + 0.5
+            let u = h1 - ab.y * (px - a.x)
+            let v = h2 - bc.y * (px - b.x)
+            let w = h3 - ca.y * (px - c.x)
+            if (u >= 0.0 && v >= 0.0 && w >= 0.0)
+                || (u <= 0.0 && v <= 0.0 && w <= 0.0)
+            {
+                mask[y * n + x] = 1u8
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+}
+
+priv fn camera_mask(
+    cam: Camera,
+    points: [ba_commands.math.Vec3],
+    faces: [[u32; 3]],
+    n: u64,
+) -> Vec<u8> {
+    let total = n * n
+    let mask = Vec.filled<u8>(total, 0u8)
+    let cam_pts = Vec.with_capacity<ba_commands.math.Vec3>(points.len())
+    let pix = Vec.with_capacity<ba_commands.math.Vec2>(points.len())
+    for i in 0..points.len() {
+        let p = cam.view.transform_point(points[i])
+        cam_pts.push(p)
+        pix.push(project_point(cam, n, p))
+    }
+    for fi in 0..faces.len() {
+        let f = faces[fi]
+        let i0 = f[0].to_u64()
+        let i1 = f[1].to_u64()
+        let i2 = f[2].to_u64()
+        if i0 >= cam_pts.len() || i1 >= cam_pts.len() || i2 >= cam_pts.len() {
+            continue
+        }
+        let p0 = cam_pts[i0]
+        let p1 = cam_pts[i1]
+        let p2 = cam_pts[i2]
+        if (-p0.z) >= cam.near && (-p0.z) <= cam.far
+            && (-p1.z) >= cam.near && (-p1.z) <= cam.far
+            && (-p2.z) >= cam.near && (-p2.z) <= cam.far
+        {
+            triangle(mut mask, n, pix[i0], pix[i1], pix[i2])
+            continue
+        }
+        let tri = Vec.with_capacity<ba_commands.math.Vec3>(3u64)
+        tri.push(p0)
+        tri.push(p1)
+        tri.push(p2)
+        let near_poly = clip_poly(tri.view_of(), cam.near, true)
+        if near_poly.len() < 3u64 {
+            continue
+        }
+        let far_poly = clip_poly(near_poly.view_of(), cam.far, false)
+        if far_poly.len() < 3u64 {
+            continue
+        }
+        let p_first = far_poly[0]
+        for k in 2..far_poly.len() {
+            let pa = project_point(cam, n, p_first)
+            let pb = project_point(cam, n, far_poly[k - 1u64])
+            let pc = project_point(cam, n, far_poly[k])
+            triangle(mut mask, n, pa, pb, pc)
+        }
+    }
+    return mask
+}
+
+priv fn line_row(
+    f: [f64],
+    row_start: u64,
+    n: u64,
+    mut out: Vec<f64>,
+    mut sites: Vec<u64>,
+    mut starts: Vec<f64>,
+) {
+    let len = 0u64
+    let q = 0u64
+    while q < n {
+        let v = f[row_start + q]
+        if std.f64.is_finite(v) {
+            let start0 = std.f64.NEG_INFINITY
+            let start = start0
+            while len > 0u64 {
+                let r = sites[len - 1u64]
+                let qf = q.to_f64()
+                let rf = r.to_f64()
+                let vf = v
+                let fr = f[row_start + r]
+                let num = (vf - fr) + (qf * qf) - (rf * rf)
+                let den = 2.0 * (qf - rf)
+                start = num / den
+                if start > starts[len - 1u64] {
+                    break
+                }
+                len -= 1u64
+            }
+            sites[len] = q
+            starts[len] = start
+            len += 1u64
+        }
+        q += 1u64
+    }
+    if len == 0u64 {
+        for i in 0..n {
+            out[i] = std.f64.INFINITY
+        }
+        return
+    }
+    let k = 0u64
+    for i in 0..n {
+        let fi = i.to_f64()
+        while k + 1u64 < len && starts[k + 1u64] <= fi {
+            k += 1u64
+        }
+        let qi = sites[k]
+        let d = if i >= qi { i - qi } else { qi - i }
+        let df = d.to_f64()
+        out[i] = f[row_start + qi] + (df * df)
+    }
+}
+
+priv fn edt_pass(src: [f64], n: u64) -> Vec<f64> {
+    let total = n * n
+    let tmp = Vec.filled<f64>(total, 0.0)
+    let sites = Vec.filled<u64>(n, 0u64)
+    let starts = Vec.filled<f64>(n, 0.0)
+    let row = Vec.filled<f64>(n, 0.0)
+    for y in 0..n {
+        line_row(src, y * n, n, mut row, mut sites, mut starts)
+        for x in 0..n {
+            tmp[x * n + y] = row[x]
+        }
+    }
+    return tmp
+}
+
+priv fn edt(n: u64, boundary: [u64]) -> Vec<f64> {
+    let total = n * n
+    let f0 = Vec.filled<f64>(total, std.f64.INFINITY)
+    for i in 0..boundary.len() {
+        let idx = boundary[i]
+        if idx < total {
+            f0[idx] = 0.0
+        }
+    }
+    let f1 = edt_pass(f0.view_of(), n)
+    let f2 = edt_pass(f1.view_of(), n)
+    return f2
+}
+
+priv fn contour(mask: [u8], n: u64, mut out: Vec<u64>) {
+    out.clear()
+    let total = mask.len()
+    for i in 0..total {
+        if mask[i] == 0u8 {
+            continue
+        }
+        let boundary = i < n
+            || i + n >= total
+            || (i % n) == 0u64
+            || (i % n) == (n - 1u64)
+            || mask[i - 1u64] == 0u8
+            || mask[i + 1u64] == 0u8
+            || mask[i - n] == 0u8
+            || mask[i + n] == 0u8
+        if boundary {
+            out.push(i)
+        }
+    }
+}
+
+priv fn percentile(sorted: [f64], q: f64) -> f64 {
+    let n = sorted.len()
+    if n == 0u64 {
+        return 0.0
+    }
+    if n == 1u64 {
+        return sorted[0]
+    }
+    let pos = q * (n - 1u64).to_f64()
+    let lo = std.f64.floor(pos).to_u64()
+    let hi = std.f64.ceil(pos).to_u64()
+    let lo_safe = if lo >= n { n - 1u64 } else { lo }
+    let hi_safe = if hi >= n { n - 1u64 } else { hi }
+    if lo_safe == hi_safe {
+        return sorted[lo_safe]
+    }
+    let a = sorted[lo_safe]
+    let b = sorted[hi_safe]
+    let t = pos - lo_safe.to_f64()
+    return a + (b - a) * t
+}
+
+pub fn stats(distances: [f64]) -> std.json.Value {
+    let n = distances.len()
+    if n == 0u64 {
+        return ba_commands.jv.null_v()
+    }
+    let sorted = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        sorted.push(distances[i])
+    }
+    ba_commands.jv.sort_f64(mut sorted)
+    let min_v = sorted[0]
+    let max_v = sorted[n - 1u64]
+    let sum = 0.0
+    let sq_sum = 0.0
+    for i in 0..n {
+        let x = sorted[i]
+        sum += x
+        sq_sum += x * x
+    }
+    let nf = n.to_f64()
+    let mean = sum / nf
+    let rms = std.f64.sqrt(sq_sum / nf)
+    let p50 = percentile(sorted.view_of(), 0.5)
+    let p90 = percentile(sorted.view_of(), 0.9)
+    let p95 = percentile(sorted.view_of(), 0.95)
+    let p99 = percentile(sorted.view_of(), 0.99)
+    let o = ba_commands.jv.obj()
+    jput_u64(mut o, "count", n)
+    jput_f64(mut o, "min", min_v)
+    jput_f64(mut o, "max", max_v)
+    jput_f64(mut o, "mean", mean)
+    jput_f64(mut o, "rms", rms)
+    jput_f64(mut o, "p50", p50)
+    jput_f64(mut o, "p90", p90)
+    jput_f64(mut o, "p95", p95)
+    jput_f64(mut o, "p99", p99)
+    jput_f64(mut o, "hausdorff", max_v)
+    jput_f64(mut o, "chamfer", mean)
+    return o
+}
+
+priv fn jput_str(mut o: std.json.Value, k: str, s: str) {
+    let v: std.json.Value = ba_commands.jv.str_v(s)
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+priv fn jput_u64(mut o: std.json.Value, k: str, n: u64) {
+    let v: std.json.Value = ba_commands.jv.u64_v(n)
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+priv fn jput_f64(mut o: std.json.Value, k: str, x: f64) {
+    let v: std.json.Value = ba_commands.jv.f64_v(x)
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+pub struct RasterScratch {
+    pub x: Vec<u8>
+    pub y: Vec<u8>
+    pub left: Vec<u64>
+    pub right: Vec<u64>
+    pub distances: Vec<f64>
+}
+
+pub fn RasterScratch.new() -> RasterScratch {
+    return RasterScratch {
+        x: Vec.new<u8>(),
+        y: Vec.new<u8>(),
+        left: Vec.new<u64>(),
+        right: Vec.new<u64>(),
+        distances: Vec.new<f64>(),
+    }
+}
+
+priv fn refill_u8(mut dst: Vec<u8>, src: [u8]) {
+    dst.clear()
+    for i in 0..src.len() {
+        dst.push(src[i])
+    }
+}
+
+priv fn push_dir_distances(
+    from: [u64],
+    to: [u64],
+    n: u64,
+    mut distances: Vec<f64>,
+) {
+    let d = edt(n, to)
+    for i in 0..from.len() {
+        let idx = from[i]
+        distances.push(std.f64.sqrt(d[idx]))
+    }
+}
+
+pub fn heatmap_color(u: u8, v: u8) -> [u8; 4] {
+    if u != 0u8 && v != 0u8 {
+        return [22u8, 151u8, 80u8, 255u8]
+    }
+    if u != 0u8 {
+        return [0u8, 224u8, 255u8, 255u8]
+    }
+    if v != 0u8 {
+        return [255u8, 78u8, 24u8, 255u8]
+    }
+    return [12u8, 15u8, 22u8, 255u8]
+}
+
+pub fn dice_from_union_changed(union: u64, changed: u64) -> f64 {
+    if union == 0u64 {
+        return 1.0
+    }
+    if changed > union {
+        return 0.0
+    }
+    let inter = union - changed
+    let denom = 2u64 * union - changed
+    if denom == 0u64 {
+        return 1.0
+    }
+    return 2.0 * inter.to_f64() / denom.to_f64()
+}
+
+pub fn iou_from_union_changed(union: u64, changed: u64) -> f64 {
+    if union == 0u64 {
+        return 1.0
+    }
+    if changed > union {
+        return 0.0
+    }
+    return (union - changed).to_f64() / union.to_f64()
+}
+
+priv fn finalize_measure(
+    mut s: RasterScratch,
+    cam: Camera,
+    n: u64,
+    union: u64,
+    changed: u64,
+) -> std.json.Value {
+    s.distances.clear()
+    let contour_v = ba_commands.jv.null_v()
+    if changed == 0u64 {
+        contour_v = stats(s.distances.view_of())
+    } else {
+        contour(s.x.view_of(), n, mut s.left)
+        contour(s.y.view_of(), n, mut s.right)
+        if (s.left.len() == 0u64) != (s.right.len() == 0u64) {
+            contour_v = ba_commands.jv.null_v()
+        } else {
+            push_dir_distances(s.left.view_of(), s.right.view_of(), n, mut s.distances)
+            push_dir_distances(s.right.view_of(), s.left.view_of(), n, mut s.distances)
+            contour_v = stats(s.distances.view_of())
+        }
+    }
+    let iou = iou_from_union_changed(union, changed)
+    let o = ba_commands.jv.obj()
+    jput_str(mut o, "view", cam.name)
+    jput_f64(mut o, "silhouette_iou", iou)
+    jput_u64(mut o, "changed_silhouette_pixels", changed)
+    jput_u64(mut o, "total_union_pixels", union)
+    let contour_final: std.json.Value = contour_v
+    ba_commands.jv.set(mut o, "contour_displacement_px", move contour_final)
+    return o
+}
+
+pub fn RasterScratch.measure(
+    mut s: RasterScratch,
+    cam: Camera,
+    a_pts: [ba_commands.math.Vec3],
+    a_faces: [[u32; 3]],
+    b_pts: [ba_commands.math.Vec3],
+    b_faces: [[u32; 3]],
+    n: u64,
+) -> std.json.Value {
+    let mx = camera_mask(cam, a_pts, a_faces, n)
+    let my = camera_mask(cam, b_pts, b_faces, n)
+    refill_u8(mut s.x, mx.view_of())
+    refill_u8(mut s.y, my.view_of())
+    let union = 0u64
+    let changed = 0u64
+    for i in 0..s.x.len() {
+        let u = s.x[i]
+        let v = s.y[i]
+        if u != 0u8 || v != 0u8 {
+            union += 1u64
+        }
+        if u != v {
+            changed += 1u64
+        }
+    }
+    return finalize_measure(mut s, cam, n, union, changed)
+}
+
+pub fn RasterScratch.measure_with_heat(
+    mut s: RasterScratch,
+    cam: Camera,
+    a_pts: [ba_commands.math.Vec3],
+    a_faces: [[u32; 3]],
+    b_pts: [ba_commands.math.Vec3],
+    b_faces: [[u32; 3]],
+    n: u64,
+    mut img: ba_commands.codec.img.Rgba8,
+    left: u64,
+    top: u64,
+) -> std.json.Value {
+    let mx = camera_mask(cam, a_pts, a_faces, n)
+    let my = camera_mask(cam, b_pts, b_faces, n)
+    refill_u8(mut s.x, mx.view_of())
+    refill_u8(mut s.y, my.view_of())
+    let union = 0u64
+    let changed = 0u64
+    for i in 0..s.x.len() {
+        let u = s.x[i]
+        let v = s.y[i]
+        if u != 0u8 || v != 0u8 {
+            union += 1u64
+        }
+        if u != v {
+            changed += 1u64
+        }
+        let rgba = heatmap_color(u, v)
+        let px = left + (i % n)
+        let py = top + (i / n)
+        img.set_px(px.to_u32(), py.to_u32(), rgba)
+    }
+    return finalize_measure(mut s, cam, n, union, changed)
+}
+
+pub fn mask_heat_image(
+    a_mask: [u8],
+    b_mask: [u8],
+    n: u64,
+) -> ba_commands.codec.img.Rgba8 {
+    let blank: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let img = ba_commands.codec.img.Rgba8.filled(n.to_u32(), n.to_u32(), blank)
+    let total = n * n
+    let len_min = if a_mask.len() < b_mask.len() { a_mask.len() } else { b_mask.len() }
+    let count = if total < len_min { total } else { len_min }
+    for i in 0..count {
+        let u = a_mask[i]
+        let v = b_mask[i]
+        let rgba = heatmap_color(u, v)
+        let x = i % n
+        let y = i / n
+        img.set_px(x.to_u32(), y.to_u32(), rgba)
+    }
+    return img
+}
+
+pub fn mask_heat_png(
+    a_mask: [u8],
+    b_mask: [u8],
+    n: u64,
+) -> Result<Vec<u8>, str> {
+    if n == 0u64 {
+        let blank: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        let img = ba_commands.codec.img.Rgba8.filled(0u32, 0u32, blank)
+        return ba_commands.codec.img.encode_png_rgba8(img)
+    }
+    let img = mask_heat_image(a_mask, b_mask, n)
+    return ba_commands.codec.img.encode_png_rgba8(img)
+}
+
+pub fn stamp_heat_tile(
+    mut img: ba_commands.codec.img.Rgba8,
+    a_mask: [u8],
+    b_mask: [u8],
+    n: u64,
+    left: u64,
+    top: u64,
+) {
+    if n == 0u64 {
+        return
+    }
+    let total = n * n
+    let len_min = if a_mask.len() < b_mask.len() { a_mask.len() } else { b_mask.len() }
+    let count = if total < len_min { total } else { len_min }
+    for i in 0..count {
+        let u = a_mask[i]
+        let v = b_mask[i]
+        let rgba = heatmap_color(u, v)
+        let px = left + (i % n)
+        let py = top + (i / n)
+        img.set_px(px.to_u32(), py.to_u32(), rgba)
+    }
+}
+
+priv fn edge_key(a: u64, b: u64) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a > b { a } else { b }
+    return (lo << 32u64) | hi
+}
+
+priv fn bmap_put_u32_u64(mut m: std.BTreeMap<u32, u64>, k: u32, v: u64) {
+    let kk: u32 = k
+    let vv: u64 = v
+    m.insert(move kk, move vv)
+}
+
+priv fn bmap_put_u64_u64(mut m: std.BTreeMap<u64, u64>, k: u64, v: u64) {
+    let kk: u64 = k
+    let vv: u64 = v
+    m.insert(move kk, move vv)
+}
+
+priv fn bmap_mark_u64(mut m: std.BTreeMap<u64, bool>, k: u64) {
+    let kk: u64 = k
+    let vv: bool = true
+    m.insert(move kk, move vv)
+}
+
+priv fn is_closed(faces: [[u64; 3]]) -> bool {
+    let keys = Vec.with_capacity<u64>(faces.len() * 3u64)
+    for fi in 0..faces.len() {
+        let f = faces[fi]
+        keys.push(edge_key(f[0], f[1]))
+        keys.push(edge_key(f[1], f[2]))
+        keys.push(edge_key(f[2], f[0]))
+    }
+    ba_commands.jv.sort_u64(mut keys)
+    let n = keys.len()
+    let i = 0u64
+    while i < n {
+        let k = keys[i]
+        let j = i + 1u64
+        while j < n && keys[j] == k {
+            j += 1u64
+        }
+        if j - i != 2u64 {
+            return false
+        }
+        i = j
+    }
+    return true
+}
+
+pub struct Solid {
+    pub points: Vec<ba_commands.math.Vec3>
+    pub faces: Vec<[u64; 3]>
+    pub bvh: ba_commands.math.Bvh
+    pub bounds: Bounds
+    pub closed: bool
+}
+
+pub fn Solid.new(
+    points: [ba_commands.math.Vec3],
+    faces: [[u32; 3]],
+) -> Option<Solid> {
+    let bvh = ba_commands.math.Bvh.build(points, faces)
+    if ba_commands.math.Bvh.is_empty(bvh) {
+        return .None
+    }
+    let slots: std.BTreeMap<u32, u64> = std.BTreeMap.new<u32, u64>()
+    let used = Vec.new<ba_commands.math.Vec3>()
+    let local = Vec.with_capacity<[u64; 3]>(faces.len())
+    for fi in 0..faces.len() {
+        let f = faces[fi]
+        let corners: [u64; 3] = [0u64; 3]
+        for k in 0..3u64 {
+            let vertex = f[k]
+            let vi = vertex.to_u64()
+            if vi >= points.len() {
+                return .None
+            }
+            let existing = slots.get_cloned(vertex)
+            let idx = match existing {
+                .Some(v) => v,
+                .None => {
+                    let p = points[vi]
+                    used.push(p)
+                    let new_idx = used.len() - 1u64
+                    bmap_put_u32_u64(mut slots, vertex, new_idx)
+                    new_idx
+                }
+            }
+            corners[k] = idx
+        }
+        local.push(corners)
+    }
+    let bnds = Bounds.of_points(used.view_of())
+    let cl = is_closed(local.view_of())
+    return .Some(Solid {
+        points: used,
+        faces: local,
+        bvh: bvh,
+        bounds: bnds,
+        closed: cl,
+    })
+}
+
+pub fn Solid.tri(s: Solid, face: u64) -> [ba_commands.math.Vec3; 3] {
+    let f = s.faces[face]
+    let a = s.points[f[0]]
+    let b = s.points[f[1]]
+    let c = s.points[f[2]]
+    return [a, b, c]
+}
+
+pub fn Solid.nearest(s: Solid, p: ba_commands.math.Vec3) -> f64 {
+    let d = ba_commands.math.Bvh.signed_distance(s.bvh, p)
+    return std.f64.abs(d)
+}
+
+pub fn Solid.interior_depth(s: Solid, p: ba_commands.math.Vec3) -> Option<f64> {
+    if !s.closed || !s.bounds.holds(p) || !ba_commands.math.Bvh.contains_point(s.bvh, p) {
+        return .None
+    }
+    let d = s.nearest(p)
+    if d > 0.0 {
+        return .Some(d)
+    }
+    return .None
+}
+
+priv fn tri_edge(tri: [ba_commands.math.Vec3; 3], e: u64) -> (ba_commands.math.Vec3, ba_commands.math.Vec3) {
+    if e == 0u64 {
+        return (tri[0], tri[1])
+    }
+    if e == 1u64 {
+        return (tri[1], tri[2])
+    }
+    return (tri[2], tri[0])
+}
+
+priv fn tri_normal(tri: [ba_commands.math.Vec3; 3]) -> ba_commands.math.Vec3 {
+    return tri[1].sub(tri[0]).cross(tri[2].sub(tri[0]))
+}
+
+priv fn project_solid(s: Solid, n: ba_commands.math.Vec3) -> (f64, f64) {
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    let lo_v = lo
+    let hi_v = hi
+    for i in 0..s.points.len() {
+        let d = s.points[i].dot(n)
+        lo_v = std.f64.min(lo_v, d)
+        hi_v = std.f64.max(hi_v, d)
+    }
+    return (lo_v, hi_v)
+}
+
+priv fn is_convex_solid(s: Solid, eps: f64) -> bool {
+    for fi in 0..s.faces.len() {
+        let tri = s.tri(fi)
+        let nr = tri_normal(tri)
+        if nr.len_sq() == 0.0 {
+            continue
+        }
+        let n = nr.norm_or(ba_commands.math.Vec3.zero())
+        if n.len_sq() == 0.0 {
+            continue
+        }
+        let base = tri[0]
+        let has_pos = false
+        let has_neg = false
+        let hp = has_pos
+        let hn = has_neg
+        for pi in 0..s.points.len() {
+            let d = s.points[pi].sub(base).dot(n)
+            if d > eps {
+                hp = true
+            }
+            if d < -eps {
+                hn = true
+            }
+            if hp && hn {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+priv fn convex_axis_pass(
+    s: Solid,
+    t: Solid,
+    depth_in: f64,
+    eps: f64,
+) -> Option<f64> {
+    let depth = depth_in
+    for fi in 0..s.faces.len() {
+        let tri = s.tri(fi)
+        let nr = tri_normal(tri)
+        if nr.len_sq() == 0.0 {
+            return .None
+        }
+        let n = nr.norm_or(ba_commands.math.Vec3.zero())
+        if n.len_sq() == 0.0 {
+            return .None
+        }
+        let ps = project_solid(s, n)
+        let lo = ps.0
+        let hi = ps.1
+        let d = tri[0].dot(n)
+        let local_eps = 64.0 * std.f64.EPSILON * (std.f64.abs(lo) + std.f64.abs(hi) + hi - lo)
+        let _unused = eps
+        if d - lo > local_eps && hi - d > local_eps {
+            return .None
+        }
+        let pt = project_solid(t, n)
+        let l = pt.0
+        let h = pt.1
+        depth = std.f64.min(depth, std.f64.min(hi - l, h - lo))
+    }
+    return .Some(depth)
+}
+
+priv fn convex_depth(a: Solid, b: Solid, eps: f64) -> Option<f64> {
+    if !a.closed || !b.closed {
+        return .None
+    }
+    if !is_convex_solid(a, eps) || !is_convex_solid(b, eps) {
+        return .None
+    }
+    let depth = std.f64.INFINITY
+    let dcur = depth
+    let r1 = convex_axis_pass(a, b, dcur, eps)
+    match r1 {
+        .Some(d) => dcur = d,
+        .None => return .None,
+    }
+    let r2 = convex_axis_pass(b, a, dcur, eps)
+    match r2 {
+        .Some(d) => dcur = d,
+        .None => return .None,
+    }
+    for ia in 0..a.faces.len() {
+        let ta = a.tri(ia)
+        for ea in 0..3u64 {
+            let ea_pts = tri_edge(ta, ea)
+            let p = ea_pts.0
+            let q = ea_pts.1
+            for ib in 0..b.faces.len() {
+                let tb = b.tri(ib)
+                for eb in 0..3u64 {
+                    let eb_pts = tri_edge(tb, eb)
+                    let x = eb_pts.0
+                    let y = eb_pts.1
+                    let cr = q.sub(p).cross(y.sub(x))
+                    if cr.len_sq() > 0.0 {
+                        let n = cr.norm_or(ba_commands.math.Vec3.zero())
+                        if n.len_sq() > 0.0 {
+                            let pa = project_solid(a, n)
+                            let pb = project_solid(b, n)
+                            dcur = std.f64.min(
+                                dcur,
+                                std.f64.min(pa.1 - pb.0, pb.1 - pa.0),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return .Some(std.f64.max(dcur, 0.0))
+}
+
+priv fn uf_root(mut parents: Vec<u64>, start: u64) -> u64 {
+    let i = start
+    while parents[i] != i {
+        let p = parents[i]
+        let gp = parents[p]
+        parents[i] = gp
+        i = gp
+    }
+    return i
+}
+
+priv fn uf_union(mut parents: Vec<u64>, a: u64, b: u64) -> u64 {
+    let ra = uf_root(mut parents, a)
+    let rb = uf_root(mut parents, b)
+    let lo = if ra < rb { ra } else { rb }
+    let hi = if ra > rb { ra } else { rb }
+    parents[hi] = lo
+    return lo
+}
+
+priv fn contained(mesh: Solid, solid: Solid) -> Option<f64> {
+    if !solid.closed {
+        return .None
+    }
+    let parents = Vec.filled<u64>(mesh.points.len(), 0u64)
+    for i in 0..mesh.points.len() {
+        parents[i] = i
+    }
+    for fi in 0..mesh.faces.len() {
+        let f = mesh.faces[fi]
+        let r = uf_root(mut parents, f[0])
+        r = uf_union(mut parents, r, f[1])
+        r = uf_union(mut parents, r, f[2])
+        let _unused_r = r
+    }
+    for i in 0..mesh.points.len() {
+        if parents[i] != i {
+            continue
+        }
+        let opt = solid.interior_depth(mesh.points[i])
+        if opt is .Some(depth) {
+            return .Some(depth)
+        }
+    }
+    return .None
+}
+
+pub struct BoxNode {
+    pub bounds: Bounds
+    pub start: u64
+    pub end: u64
+    pub right: u64
+}
+
+pub struct BoxTree {
+    pub nodes: Vec<BoxNode>
+    pub order: Vec<u64>
+}
+
+priv fn swap_u64(mut order: Vec<u64>, a: u64, b: u64) {
+    if a == b {
+        return
+    }
+    let ta = order[a]
+    order[a] = order[b]
+    order[b] = ta
+}
+
+priv fn bounds_key_less(
+    i: u64,
+    j: u64,
+    boxes: [Bounds],
+    axis: u64,
+) -> bool {
+    let ki = boxes[i].axis_mid2(axis)
+    let kj = boxes[j].axis_mid2(axis)
+    if ki < kj {
+        return true
+    }
+    if ki > kj {
+        return false
+    }
+    return i < j
+}
+
+priv fn select_nth(
+    mut order: Vec<u64>,
+    mut left: u64,
+    mut right: u64,
+    target: u64,
+    boxes: [Bounds],
+    axis: u64,
+) {
+    while left + 1u64 < right {
+        let pivot_pos = (left + right - 1u64) / 2u64
+        swap_u64(mut order, pivot_pos, right - 1u64)
+        let pivot = order[right - 1u64]
+        let store = left
+        let limit = right - 1u64
+        for i in left..limit {
+            let idx = order[i]
+            if bounds_key_less(idx, pivot, boxes, axis) {
+                swap_u64(mut order, store, i)
+                store += 1u64
+            }
+        }
+        swap_u64(mut order, store, right - 1u64)
+        if target < store {
+            right = store
+        } else if target > store {
+            left = store + 1u64
+        } else {
+            return
+        }
+    }
+}
+
+pub fn BoxTree.new(solid: Solid) -> BoxTree {
+    let nf = solid.faces.len()
+    let boxes = Vec.with_capacity<Bounds>(nf)
+    let order = Vec.with_capacity<u64>(nf)
+    for i in 0..nf {
+        let tri = solid.tri(i)
+        boxes.push(Bounds.of_tri(tri[0], tri[1], tri[2]))
+        order.push(i)
+    }
+    let tree = BoxTree {
+        nodes: Vec.new<BoxNode>(),
+        order: order,
+    }
+    tree.split(boxes.view_of(), 0u64, nf)
+    return tree
+}
+
+pub fn BoxTree.split(
+    mut t: BoxTree,
+    boxes: [Bounds],
+    start: u64,
+    end: u64,
+) {
+    let bounds = Bounds.empty()
+    let bcur = bounds
+    for idx in start..end {
+        let i = t.order[idx]
+        bcur = bcur.merge(boxes[i])
+    }
+    let index = t.nodes.len()
+    t.nodes.push(BoxNode {
+        bounds: bcur,
+        start: start,
+        end: end,
+        right: 0u64,
+    })
+    if end - start <= 8u64 {
+        return
+    }
+    let axis = bcur.longest_axis()
+    let mid = (start + end) / 2u64
+    let start_arg = start
+    let end_arg = end
+    select_nth(mut t.order, mut start_arg, mut end_arg, mid, boxes, axis)
+    t.split(boxes, start, mid)
+    let right_child = t.nodes.len()
+    t.nodes[index].right = right_child
+    t.split(boxes, mid, end)
+}
+
+pub fn BoxTree.reach(tree: BoxTree, bounds: Bounds, mut out: Vec<u64>) {
+    let stack = Vec.new<u64>()
+    stack.push(0u64)
+    while stack.len() > 0u64 {
+        let last = stack.len() - 1u64
+        let index = stack[last]
+        stack.truncate(last)
+        if index >= tree.nodes.len() {
+            continue
+        }
+        let node = tree.nodes[index]
+        if !node.bounds.overlaps(bounds) {
+            continue
+        }
+        if node.right == 0u64 {
+            for k in node.start..node.end {
+                let face = tree.order[k]
+                out.push(face)
+            }
+        } else {
+            stack.push(node.right)
+            stack.push(index + 1u64)
+        }
+    }
+}
+
+priv fn first_crossing(
+    a: Solid,
+    b: Solid,
+) -> Option<(ba_commands.math.Vec3, [ba_commands.math.Vec3; 3], [ba_commands.math.Vec3; 3])> {
+    let tree_b = BoxTree.new(b)
+    for ia in 0..a.faces.len() {
+        let ta = a.tri(ia)
+        let ba = Bounds.of_tri(ta[0], ta[1], ta[2])
+        let near = Vec.new<u64>()
+        tree_b.reach(ba, mut near)
+        for k in 0..near.len() {
+            let ib = near[k]
+            let tb = b.tri(ib)
+            if ba_commands.math.tri_tri_intersect(
+                ta[0], ta[1], ta[2],
+                tb[0], tb[1], tb[2],
+            ) {
+                let res = ba_commands.math.tri_tri_dist_sq(
+                    ta[0], ta[1], ta[2],
+                    tb[0], tb[1], tb[2],
+                )
+                let pa = res.1
+                let pb = res.2
+                let middle = pa.add(pb).scale(0.5)
+                return .Some((middle, ta, tb))
+            }
+        }
+    }
+    return .None
+}
+
+priv fn strictly_inside(
+    p: ba_commands.math.Vec3,
+    lo: ba_commands.math.Vec3,
+    hi: ba_commands.math.Vec3,
+) -> bool {
+    return p.x > lo.x && p.y > lo.y && p.z > lo.z
+        && p.x < hi.x && p.y < hi.y && p.z < hi.z
+}
+
+priv fn common_probe(
+    a: Solid,
+    b: Solid,
+    p: ba_commands.math.Vec3,
+    lo: ba_commands.math.Vec3,
+    hi: ba_commands.math.Vec3,
+    eps: f64,
+) -> Option<f64> {
+    if !strictly_inside(p, lo, hi) {
+        return .None
+    }
+    let da_opt = a.interior_depth(p)
+    let da = match da_opt {
+        .Some(d) => {
+            if d > eps {
+                d
+            } else {
+                return .None
+            }
+        }
+        .None => return .None,
+    }
+    let db_opt = b.interior_depth(p)
+    let db = match db_opt {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let depth = std.f64.min(da, db)
+    if depth > eps {
+        return .Some(depth)
+    }
+    return .None
+}
+
+priv fn common_interior(a: Solid, b: Solid, eps: f64) -> Option<f64> {
+    if !a.closed || !b.closed {
+        return .None
+    }
+    let lo = ba_commands.math.Vec3.new(
+        std.f64.max(a.bounds.lo.x, b.bounds.lo.x),
+        std.f64.max(a.bounds.lo.y, b.bounds.lo.y),
+        std.f64.max(a.bounds.lo.z, b.bounds.lo.z),
+    )
+    let hi = ba_commands.math.Vec3.new(
+        std.f64.min(a.bounds.hi.x, b.bounds.hi.x),
+        std.f64.min(a.bounds.hi.y, b.bounds.hi.y),
+        std.f64.min(a.bounds.hi.z, b.bounds.hi.z),
+    )
+    if !(lo.x < hi.x && lo.y < hi.y && lo.z < hi.z) {
+        return .None
+    }
+    let center = lo.add(hi).scale(0.5)
+    let c_opt = common_probe(a, b, center, lo, hi, eps)
+    if c_opt is .Some(depth) {
+        return .Some(depth)
+    }
+    for fi in 0..a.faces.len() {
+        let tri = a.tri(fi)
+        let nr = tri_normal(tri)
+        if nr.len_sq() == 0.0 {
+            continue
+        }
+        let n = nr.norm_or(ba_commands.math.Vec3.zero())
+        if n.len_sq() == 0.0 {
+            continue
+        }
+        let p = tri[0]
+        let q = tri[1]
+        let r = tri[2]
+        let centre = p.add(q).add(r).scale(1.0 / 3.0)
+        let step0 = std.f64.min(
+            p.dist(q),
+            std.f64.min(q.dist(r), r.dist(p)),
+        ) * 1e-6
+        if !(centre.x >= lo.x && centre.y >= lo.y && centre.z >= lo.z
+            && centre.x <= hi.x && centre.y <= hi.y && centre.z <= hi.z)
+        {
+            continue
+        }
+        if b.nearest(centre) > step0 {
+            continue
+        }
+        let step = step0
+        while step > eps {
+            let off1 = centre.sub(n.scale(step))
+            let p1 = common_probe(a, b, off1, lo, hi, eps)
+            if p1 is .Some(d1) {
+                return .Some(d1)
+            }
+            let off2 = centre.add(n.scale(step))
+            let p2 = common_probe(a, b, off2, lo, hi, eps)
+            if p2 is .Some(d2) {
+                return .Some(d2)
+            }
+            step = step * 0.125
+        }
+    }
+    return .None
+}
+
+priv fn witness_probe(
+    solid: Solid,
+    p: ba_commands.math.Vec3,
+    eps: f64,
+) -> Option<f64> {
+    if !strictly_inside(p, solid.bounds.lo, solid.bounds.hi) {
+        return .None
+    }
+    let opt = solid.interior_depth(p)
+    match opt {
+        .Some(depth) => {
+            if depth > eps {
+                return .Some(depth)
+            }
+            return .None
+        }
+        .None => return .None,
+    }
+}
+
+priv fn inside_witness(mesh: Solid, solid: Solid, eps: f64) -> Option<f64> {
+    if !solid.closed {
+        return .None
+    }
+    let corners = Vec.filled<bool>(mesh.points.len(), false)
+    let edges: std.BTreeMap<u64, bool> = std.BTreeMap.new<u64, bool>()
+    for fi in 0..mesh.faces.len() {
+        let f = mesh.faces[fi]
+        let a = mesh.points[f[0]]
+        let b = mesh.points[f[1]]
+        let c = mesh.points[f[2]]
+        let vs: [u64; 3] = [f[0], f[1], f[2]]
+        let ps: [ba_commands.math.Vec3; 3] = [a, b, c]
+        for k in 0..3u64 {
+            let v = vs[k]
+            if !corners[v] {
+                corners[v] = true
+                let p = ps[k]
+                let opt = witness_probe(solid, p, eps)
+                if opt is .Some(d) {
+                    return .Some(d)
+                }
+            }
+        }
+        let cent = a.add(b).add(c).scale(1.0 / 3.0)
+        let c_opt = witness_probe(solid, cent, eps)
+        if c_opt is .Some(d) {
+            return .Some(d)
+        }
+        for k in 0..3u64 {
+            let u = vs[k]
+            let v = vs[(k + 1u64) % 3u64]
+            let key = edge_key(u, v)
+            if !edges.contains(key) {
+                bmap_mark_u64(mut edges, key)
+                let mid = ps[k].add(ps[(k + 1u64) % 3u64]).scale(0.5)
+                let opt = witness_probe(solid, mid, eps)
+                if opt is .Some(d) {
+                    return .Some(d)
+                }
+            }
+        }
+    }
+    return .None
+}
+
+priv fn clip_edge(
+    tri: [ba_commands.math.Vec3; 3],
+    p: ba_commands.math.Vec3,
+    axis: ba_commands.math.Vec3,
+    side: ba_commands.math.Vec3,
+    length: f64,
+    eps: f64,
+) -> Option<(f64, f64, bool, bool)> {
+    let d: [f64; 3] = [0.0; 3]
+    let t: [f64; 3] = [0.0; 3]
+    for i in 0..3u64 {
+        let x = tri[i]
+        let tv = x.sub(p).dot(side)
+        d[i] = if std.f64.abs(tv) <= eps { 0.0 } else { tv }
+        t[i] = x.sub(p).dot(axis)
+    }
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    let lo_v = lo
+    let hi_v = hi
+    for i in 0..3u64 {
+        let j = (i + 1u64) % 3u64
+        if d[i] == 0.0 {
+            let x = t[i]
+            lo_v = std.f64.min(lo_v, x)
+            hi_v = std.f64.max(hi_v, x)
+        } else if d[i] * d[j] < 0.0 {
+            let x = t[i] + (t[j] - t[i]) * d[i] / (d[i] - d[j])
+            lo_v = std.f64.min(lo_v, x)
+            hi_v = std.f64.max(hi_v, x)
+        }
+    }
+    lo_v = std.f64.max(lo_v, 0.0)
+    hi_v = std.f64.min(hi_v, length)
+    let positive = d[0] > 0.0 || d[1] > 0.0 || d[2] > 0.0
+    let negative = d[0] < 0.0 || d[1] < 0.0 || d[2] < 0.0
+    if hi_v - lo_v > eps && (positive || negative) {
+        return .Some((lo_v, hi_v, positive, negative))
+    }
+    return .None
+}
+
+pub struct Span {
+    pub sector: bool
+    pub lo: f64
+    pub hi: f64
+}
+
+priv fn angle_around(
+    r: ba_commands.math.Vec3,
+    side: ba_commands.math.Vec3,
+    radial: ba_commands.math.Vec3,
+) -> f64 {
+    let y = r.dot(side)
+    let x = r.dot(radial)
+    let a = std.f64.atan2(y, x)
+    if a < 0.0 {
+        return a + std.f64.TAU
+    }
+    return a
+}
+
+priv fn transverse_edge(mesh: Solid, other: Solid, eps: f64) -> Option<ba_commands.math.Vec3> {
+    let tree = BoxTree.new(other)
+    let first: std.BTreeMap<u64, u64> = std.BTreeMap.new<u64, u64>()
+    let near = Vec.new<u64>()
+    for fi in 0..mesh.faces.len() {
+        let f = mesh.faces[fi]
+        let triples: [[u64; 3]; 3] = [
+            [f[0], f[1], f[2]],
+            [f[1], f[2], f[0]],
+            [f[2], f[0], f[1]],
+        ]
+        for ti in 0..3u64 {
+            let tr = triples[ti]
+            let i = tr[0]
+            let j = tr[1]
+            let k = tr[2]
+            let p = mesh.points[i]
+            let q = mesh.points[j]
+            let bounds = Bounds.of_two(p, q)
+            if !bounds.overlaps(other.bounds) {
+                continue
+            }
+            let key = edge_key(i, j)
+            let old_opt = first.get_cloned(key)
+            let l = match old_opt {
+                .Some(v) => v,
+                .None => {
+                    bmap_put_u64_u64(mut first, key, k)
+                    continue
+                }
+            }
+            let ax_raw = q.sub(p)
+            if ax_raw.len_sq() == 0.0 {
+                continue
+            }
+            let axis = ax_raw.norm_or(ba_commands.math.Vec3.zero())
+            if axis.len_sq() == 0.0 {
+                continue
+            }
+            let wing = mesh.points[k].sub(p)
+            let mate = mesh.points[l].sub(p)
+            let side_raw = axis.cross(wing)
+            if side_raw.len_sq() == 0.0 {
+                continue
+            }
+            let side = side_raw.norm_or(ba_commands.math.Vec3.zero())
+            if side.len_sq() == 0.0 {
+                continue
+            }
+            let radial = side.cross(axis)
+            let split = angle_around(mate, side, radial)
+            let length = p.dist(q)
+            let spans = Vec.new<Span>()
+            near.clear()
+            tree.reach(bounds, mut near)
+            for ni in 0..near.len() {
+                let face = near[ni]
+                let tri = other.tri(face)
+                let nr = tri_normal(tri)
+                if nr.len_sq() == 0.0 {
+                    continue
+                }
+                let n = nr.norm_or(ba_commands.math.Vec3.zero())
+                if n.len_sq() == 0.0 {
+                    continue
+                }
+                if std.f64.abs(p.sub(tri[0]).dot(n)) > eps
+                    || std.f64.abs(q.sub(tri[0]).dot(n)) > eps
+                {
+                    continue
+                }
+                let across = axis.cross(n)
+                let clip_opt = clip_edge(tri, p, axis, across, length, eps)
+                let clip = match clip_opt {
+                    .Some(c) => c,
+                    .None => continue,
+                }
+                let lo_c = clip.0
+                let hi_c = clip.1
+                let positive = clip.2
+                let negative = clip.3
+                let u = wing.dot(n)
+                let v = mate.dot(n)
+                if positive && negative {
+                    let mn = std.f64.min(u, v)
+                    let mx = std.f64.max(u, v)
+                    if mn < -eps && mx > eps {
+                        return .Some(p.add(axis.scale((lo_c + hi_c) * 0.5)))
+                    }
+                    continue
+                }
+                let ray = if positive { across } else { across.neg() }
+                if (std.f64.abs(u) <= eps && wing.dot(ray) > 0.0)
+                    || (std.f64.abs(v) <= eps && mate.dot(ray) > 0.0)
+                {
+                    continue
+                }
+                let sector = angle_around(ray, side, radial) < split
+                for si in 0..spans.len() {
+                    let sp = spans[si]
+                    let left = std.f64.max(lo_c, sp.lo)
+                    let right = std.f64.min(hi_c, sp.hi)
+                    if sp.sector != sector && right - left > eps {
+                        return .Some(p.add(axis.scale((left + right) * 0.5)))
+                    }
+                }
+                spans.push(Span { sector: sector, lo: lo_c, hi: hi_c })
+            }
+        }
+    }
+    return .None
+}
+
+priv fn closest_distance(a: Solid, b: Solid) -> Option<f64> {
+    if a.faces.len() == 0u64 || b.faces.len() == 0u64 {
+        return .None
+    }
+    let tree_b = BoxTree.new(b)
+    let ta0 = a.tri(0u64)
+    let tb0 = b.tri(0u64)
+    let r0 = ba_commands.math.tri_tri_dist_sq(
+        ta0[0], ta0[1], ta0[2],
+        tb0[0], tb0[1], tb0[2],
+    )
+    let best = r0.0
+    if best == 0.0 {
+        return .Some(0.0)
+    }
+    for ia in 0..a.faces.len() {
+        let ta = a.tri(ia)
+        let tbounds = Bounds.of_tri(ta[0], ta[1], ta[2])
+        let query = tbounds.pad(best)
+        let near = Vec.new<u64>()
+        tree_b.reach(query, mut near)
+        for k in 0..near.len() {
+            let ib = near[k]
+            let tb = b.tri(ib)
+            let res = ba_commands.math.tri_tri_dist_sq(
+                ta[0], ta[1], ta[2],
+                tb[0], tb[1], tb[2],
+            )
+            let d = res.0
+            if d < best {
+                best = d
+                if best == 0.0 {
+                    return .Some(0.0)
+                }
+            }
+        }
+    }
+    return .Some(best)
+}
+
+priv fn crossing_probe(
+    tri: [ba_commands.math.Vec3; 3],
+    solid: Solid,
+    p: ba_commands.math.Vec3,
+    eps: f64,
+) -> Option<f64> {
+    if !solid.closed {
+        return .None
+    }
+    for vi in 0..3u64 {
+        let v = tri[vi]
+        let t0 = 0.5
+        let t = t0
+        while t > std.f64.EPSILON {
+            let q = p.lerp(v, t)
+            let opt = solid.interior_depth(q)
+            if opt is .Some(depth) {
+                if depth > eps {
+                    return .Some(depth)
+                }
+            }
+            t = t * 0.5
+        }
+    }
+    return .None
+}
+
+pub fn measure(a: Solid, b: Solid) -> (f64, bool) {
+    let best_opt = closest_distance(a, b)
+    let best = match best_opt {
+        .Some(d) => d,
+        .None => return (std.f64.INFINITY, false),
+    }
+    let eps = 64.0 * std.f64.EPSILON * std.f64.max(a.bounds.extent(), b.bounds.extent())
+    let gap = if best <= eps { 0.0 } else { best }
+    let separate = (gap, false)
+    if !a.bounds.overlaps(b.bounds) {
+        return separate
+    }
+    let cd_opt = convex_depth(a, b, eps)
+    match cd_opt {
+        .Some(depth) => {
+            if depth > eps {
+                return (-depth, true)
+            }
+            return separate
+        }
+        .None => {}
+    }
+    if gap > 0.0 {
+        let ca = contained(a, b)
+        let depth_opt: Option<f64> = match ca {
+            .Some(d) => Option.Some(d),
+            .None => contained(b, a),
+        }
+        match depth_opt {
+            .Some(depth) => return (-depth, true),
+            .None => return separate,
+        }
+    }
+    let crossing_opt = first_crossing(a, b)
+    let has_cross = match crossing_opt {
+        .Some(hit) => true,
+        .None => false,
+    }
+    if crossing_opt is .Some(hit) {
+        let p = hit.0
+        let ta = hit.1
+        let tb = hit.2
+        let d1_opt = crossing_probe(ta, b, p, eps)
+        match d1_opt {
+            .Some(depth) => {
+                if depth > eps {
+                    return (-depth, true)
+                }
+            }
+            .None => {}
+        }
+        let d2_opt = crossing_probe(tb, a, p, eps)
+        match d2_opt {
+            .Some(depth) => {
+                if depth > eps {
+                    return (-depth, true)
+                }
+            }
+            .None => {}
+        }
+    }
+    let common_opt = common_interior(a, b, eps)
+    match common_opt {
+        .Some(depth) => return (-depth, true),
+        .None => {}
+    }
+    if has_cross {
+        return (0.0, true)
+    }
+    let iw1 = inside_witness(a, b, eps)
+    let iw2: Option<f64> = match iw1 {
+        .Some(d) => Option.Some(d),
+        .None => inside_witness(b, a, eps),
+    }
+    match iw2 {
+        .Some(depth) => return (-depth, true),
+        .None => {}
+    }
+    let tr1 = transverse_edge(a, b, eps)
+    let tr2 = match tr1 {
+        .Some(p) => Option.Some(p),
+        .None => transverse_edge(b, a, eps),
+    }
+    match tr2 {
+        .Some(_) => return (0.0, true),
+        .None => return separate,
+    }
+}
+
+pub fn volumetric_iou_grid(
+    a: Solid,
+    b: Solid,
+    nx: u64,
+    ny: u64,
+    nz: u64,
+) -> f64 {
+    if nx == 0u64 || ny == 0u64 || nz == 0u64 {
+        return 1.0
+    }
+    let lo = ba_commands.math.Vec3.new(
+        std.f64.min(a.bounds.lo.x, b.bounds.lo.x),
+        std.f64.min(a.bounds.lo.y, b.bounds.lo.y),
+        std.f64.min(a.bounds.lo.z, b.bounds.lo.z),
+    )
+    let hi = ba_commands.math.Vec3.new(
+        std.f64.max(a.bounds.hi.x, b.bounds.hi.x),
+        std.f64.max(a.bounds.hi.y, b.bounds.hi.y),
+        std.f64.max(a.bounds.hi.z, b.bounds.hi.z),
+    )
+    let dx = (hi.x - lo.x) / nx.to_f64()
+    let dy = (hi.y - lo.y) / ny.to_f64()
+    let dz = (hi.z - lo.z) / nz.to_f64()
+    if dx <= 0.0 || dy <= 0.0 || dz <= 0.0 {
+        return 1.0
+    }
+    let inter = 0u64
+    let union = 0u64
+    let inter_c = inter
+    let union_c = union
+    for ix in 0..nx {
+        let x = lo.x + (ix.to_f64() + 0.5) * dx
+        for iy in 0..ny {
+            let y = lo.y + (iy.to_f64() + 0.5) * dy
+            for iz in 0..nz {
+                let z = lo.z + (iz.to_f64() + 0.5) * dz
+                let p = ba_commands.math.Vec3.new(x, y, z)
+                let ina = ba_commands.math.Bvh.contains_point(a.bvh, p)
+                let inb = ba_commands.math.Bvh.contains_point(b.bvh, p)
+                if ina || inb {
+                    union_c += 1u64
+                }
+                if ina && inb {
+                    inter_c += 1u64
+                }
+            }
+        }
+    }
+    if union_c == 0u64 {
+        return 1.0
+    }
+    return inter_c.to_f64() / union_c.to_f64()
+}
+
+pub fn volumetric_iou(a: Solid, b: Solid, samples: u64) -> f64 {
+    return volumetric_iou_grid(a, b, samples, samples, samples)
+}
+
+pub fn distances_to_solid(
+    src: Solid,
+    dst: Solid,
+) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(src.points.len())
+    for i in 0..src.points.len() {
+        let p = src.points[i]
+        let d = ba_commands.math.Bvh.signed_distance(dst.bvh, p)
+        out.push(std.f64.abs(d))
+    }
+    return out
+}
+
+pub fn sampled_distance_stats(a: Solid, b: Solid) -> std.json.Value {
+    let ab = distances_to_solid(a, b)
+    let ba = distances_to_solid(b, a)
+    let all = Vec.with_capacity<f64>(ab.len() + ba.len())
+    for i in 0..ab.len() {
+        all.push(ab[i])
+    }
+    for i in 0..ba.len() {
+        all.push(ba[i])
+    }
+    let ab_stats = stats(ab.view_of())
+    let ba_stats = stats(ba.view_of())
+    let all_stats = stats(all.view_of())
+    let o = ba_commands.jv.obj()
+    let ab_v: std.json.Value = ab_stats
+    ba_commands.jv.set(mut o, "a_to_b", move ab_v)
+    let ba_v: std.json.Value = ba_stats
+    ba_commands.jv.set(mut o, "b_to_a", move ba_v)
+    let all_v: std.json.Value = all_stats
+    ba_commands.jv.set(mut o, "all", move all_v)
+    return o
+}
+
+pub fn sampled_surface_points(s: Solid) -> Vec<ba_commands.math.Vec3> {
+    let out = Vec.with_capacity<ba_commands.math.Vec3>(s.points.len())
+    for i in 0..s.points.len() {
+        out.push(s.points[i])
+    }
+    return out
+}

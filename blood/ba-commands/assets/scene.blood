@@ -1,0 +1,3983 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.scene
+
+pub struct Selection {
+    pub objects: Vec<str>
+    pub selected_only: bool
+    pub apply_modifiers: bool
+}
+
+pub struct BuildOptions {
+    pub merge_vertices: bool
+    pub merge_material_slots: bool
+    pub collection: Option<str>
+}
+
+pub struct Built {
+    pub objects: Vec<str>
+    pub bones: u64
+    pub datablocks: u64
+    pub warnings: Vec<str>
+}
+
+priv const I32_MIN_I64: i64 = -2147483648i64
+priv const I32_MAX_I64: i64 = 2147483647i64
+priv const LINK_MUTED: bool = true
+
+priv fn alloc_id(mut e: ba_commands.dom.NativeEngine) -> u64 {
+    let id = e.doc.next_id
+    e.doc.next_id = id + 1u64
+    id
+}
+
+priv fn bump_doc(mut e: ba_commands.dom.NativeEngine) {
+    e.doc.generation = e.doc.generation + 1u64
+    e.doc_gen = e.doc_gen + 1u64
+    e.eval_dirty = true
+}
+
+priv fn handle_of(id: u64, kind: ba_commands.dom.Kind) -> ba_commands.dom.Handle {
+    ba_commands.dom.Handle { id: id, kind: kind, generation: 0u64, owner_id: 0u64 }
+}
+
+priv fn contains_name(xs: [str], needle: str) -> bool {
+    ba_commands.jv.contains_str(xs, needle)
+}
+
+priv fn object_names_of(e: ba_commands.dom.NativeEngine) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = e.doc.objects.len()
+    let i: u64 = 0
+    while i < n {
+        out.push(e.doc.objects[i].name.clone())
+        i = i + 1
+    }
+    out
+}
+
+priv fn make_unique(taken: [str], desired: str, fallback: str) -> str {
+    let base = desired.clone()
+    if base.len() == 0u64 {
+        base = fallback.clone()
+    }
+    if !contains_name(taken, base) {
+        return base
+    }
+    let n: u64 = 1u64
+    loop {
+        let cand = "${base}.${ba_commands.jv.fmt_u64_pad(n, 3u64)}"
+        if !contains_name(taken, cand) {
+            return cand
+        }
+        n = n + 1u64
+    }
+}
+
+priv fn unique_object_name(e: ba_commands.dom.NativeEngine, desired: str, fallback: str) -> str {
+    let names = object_names_of(e)
+    let v = names.view_of()
+    make_unique(v, desired, fallback)
+}
+
+priv fn unique_mesh_name(e: ba_commands.dom.NativeEngine, desired: str, fallback: str) -> str {
+    let names = Vec.new<str>()
+    let n = e.doc.meshes.len()
+    let i: u64 = 0
+    while i < n {
+        names.push(e.doc.meshes[i].name.clone())
+        i = i + 1
+    }
+    let v = names.view_of()
+    make_unique(v, desired, fallback)
+}
+
+priv fn unique_material_name(e: ba_commands.dom.NativeEngine, desired: str, fallback: str) -> str {
+    let names = Vec.new<str>()
+    let n = e.doc.materials.len()
+    let i: u64 = 0
+    while i < n {
+        names.push(e.doc.materials[i].name.clone())
+        i = i + 1
+    }
+    let v = names.view_of()
+    make_unique(v, desired, fallback)
+}
+
+priv fn unique_image_name(e: ba_commands.dom.NativeEngine, desired: str, fallback: str) -> str {
+    let names = Vec.new<str>()
+    let n = e.doc.images.len()
+    let i: u64 = 0
+    while i < n {
+        names.push(e.doc.images[i].name.clone())
+        i = i + 1
+    }
+    let v = names.view_of()
+    make_unique(v, desired, fallback)
+}
+
+priv fn unique_camera_name(e: ba_commands.dom.NativeEngine, desired: str, fallback: str) -> str {
+    let names = Vec.new<str>()
+    let n = e.doc.cameras.len()
+    let i: u64 = 0
+    while i < n {
+        names.push(e.doc.cameras[i].name.clone())
+        i = i + 1
+    }
+    let v = names.view_of()
+    make_unique(v, desired, fallback)
+}
+
+priv fn unique_light_name(e: ba_commands.dom.NativeEngine, desired: str, fallback: str) -> str {
+    let names = Vec.new<str>()
+    let n = e.doc.lights.len()
+    let i: u64 = 0
+    while i < n {
+        names.push(e.doc.lights[i].name.clone())
+        i = i + 1
+    }
+    let v = names.view_of()
+    make_unique(v, desired, fallback)
+}
+
+priv fn unique_armature_name(e: ba_commands.dom.NativeEngine, desired: str, fallback: str) -> str {
+    let names = Vec.new<str>()
+    let n = e.doc.armatures.len()
+    let i: u64 = 0
+    while i < n {
+        names.push(e.doc.armatures[i].name.clone())
+        i = i + 1
+    }
+    let v = names.view_of()
+    make_unique(v, desired, fallback)
+}
+
+priv fn unique_action_name(e: ba_commands.dom.NativeEngine, desired: str, fallback: str) -> str {
+    let names = Vec.new<str>()
+    let n = e.doc.actions.len()
+    let i: u64 = 0
+    while i < n {
+        names.push(e.doc.actions[i].name.clone())
+        i = i + 1
+    }
+    let v = names.view_of()
+    make_unique(v, desired, fallback)
+}
+
+priv fn find_object_index_by_name(e: ba_commands.dom.NativeEngine, name: str) -> Option<u64> {
+    let n = e.doc.objects.len()
+    let i: u64 = 0
+    while i < n {
+        if e.doc.objects[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn find_mesh_index_by_id(e: ba_commands.dom.NativeEngine, id: u64) -> Option<u64> {
+    let n = e.doc.meshes.len()
+    let i: u64 = 0
+    while i < n {
+        if e.doc.meshes[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn find_material_index_by_name(e: ba_commands.dom.NativeEngine, name: str) -> Option<u64> {
+    let n = e.doc.materials.len()
+    let i: u64 = 0
+    while i < n {
+        if e.doc.materials[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn find_image_index_by_name(e: ba_commands.dom.NativeEngine, name: str) -> Option<u64> {
+    let n = e.doc.images.len()
+    let i: u64 = 0
+    while i < n {
+        if e.doc.images[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn find_armature_index_by_id(e: ba_commands.dom.NativeEngine, id: u64) -> Option<u64> {
+    let n = e.doc.armatures.len()
+    let i: u64 = 0
+    while i < n {
+        if e.doc.armatures[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn find_camera_index_by_id(e: ba_commands.dom.NativeEngine, id: u64) -> Option<u64> {
+    let n = e.doc.cameras.len()
+    let i: u64 = 0
+    while i < n {
+        if e.doc.cameras[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn find_light_index_by_id(e: ba_commands.dom.NativeEngine, id: u64) -> Option<u64> {
+    let n = e.doc.lights.len()
+    let i: u64 = 0
+    while i < n {
+        if e.doc.lights[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn wanted(e: ba_commands.dom.NativeEngine, sel: Selection) -> Result<Option<Vec<str>>, ba_protocol.CommandError> {
+    if sel.objects.len() > 0u64 {
+        let available = object_names_of(e)
+        let missing = Vec.new<str>()
+        let n = sel.objects.len()
+        let i: u64 = 0
+        while i < n {
+            if !contains_name(available.view_of(), sel.objects[i]) {
+                missing.push(sel.objects[i].clone())
+            }
+            i = i + 1
+        }
+        if missing.len() > 0u64 {
+            let list_str = ""
+            let mi: u64 = 0
+            while mi < missing.len() {
+                if mi > 0u64 {
+                    list_str = "${list_str}, "
+                }
+                list_str = "${list_str}${missing[mi]}"
+                mi = mi + 1
+            }
+            let msg = "Objects not found: ${list_str}"
+            let hint = "Use scene.inspect to list exact object names, or omit 'objects' to export the whole scene."
+            let details = ba_commands.jv.obj()
+            ba_commands.jv.set(mut details, "missing", ba_commands.jv.str_list_v(missing.view_of()))
+            ba_commands.jv.set(mut details, "available_count", ba_commands.jv.u64_v(available.len()))
+            let err = ba_protocol.CommandError.new(.NotFound, msg).with_hint(hint).with_details(details)
+            return .Err(err)
+        }
+        return .Ok(.Some(sel.objects.clone()))
+    }
+    if sel.selected_only {
+        let names = Vec.new<str>()
+        let n = e.doc.selected.len()
+        let i: u64 = 0
+        while i < n {
+            names.push(e.doc.selected[i].clone())
+            i = i + 1
+        }
+        return .Ok(.Some(names))
+    }
+    .Ok(.None)
+}
+
+priv fn json_number(v: std.json.Value) -> Option<f64> {
+    let o = ba_commands.jv.obj()
+    let vc = v.clone()
+    ba_commands.jv.set(mut o, "v", move vc)
+    ba_commands.jv.f64_at(o, "v")
+}
+
+priv fn json_str(v: std.json.Value) -> Option<str> {
+    let o = ba_commands.jv.obj()
+    let vc = v.clone()
+    ba_commands.jv.set(mut o, "v", move vc)
+    ba_commands.jv.str_at(o, "v")
+}
+
+priv fn json_floats_n(v: std.json.Value, n: u64) -> Option<Vec<f32>> {
+    let items = ba_commands.jv.items(v)
+    if items.len() < n {
+        return .None
+    }
+    let out = Vec.new<f32>()
+    let i: u64 = 0
+    while i < n {
+        let item = items[i].clone()
+        let x = match json_number(item) {
+            .Some(vv) => vv,
+            .None => return .None,
+        }
+        out.push(x.to_f32())
+        i = i + 1
+    }
+    .Some(out)
+}
+
+priv fn json_vec3_f32(v: std.json.Value) -> Option<[f32; 3]> {
+    match json_floats_n(v, 3u64) {
+        .Some(xs) => {
+            if xs.len() >= 3u64 {
+                .Some([xs[0u64], xs[1u64], xs[2u64]])
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn json_vec4_f32(v: std.json.Value) -> Option<[f32; 4]> {
+    match json_floats_n(v, 4u64) {
+        .Some(xs) => {
+            if xs.len() >= 4u64 {
+                .Some([xs[0u64], xs[1u64], xs[2u64], xs[3u64]])
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn quat_from_object(obj: ba_commands.dom.ObjectData) -> ba_commands.math.Quat {
+    if obj.rotation_mode == "QUATERNION" {
+        let q = obj.rotation_quaternion
+        return ba_commands.math.Quat.new(q[0u64].to_f64(), q[1u64].to_f64(), q[2u64].to_f64(), q[3u64].to_f64())
+    }
+    if obj.rotation_mode == "AXIS_ANGLE" {
+        let a = obj.rotation_axis_angle
+        let axis = ba_commands.math.Vec3.new(a[1u64].to_f64(), a[2u64].to_f64(), a[3u64].to_f64())
+        return ba_commands.math.Quat.from_axis_angle(axis, a[0u64].to_f64())
+    }
+    let e = obj.rotation_euler
+    let ev = ba_commands.math.Vec3.new(e[0u64].to_f64(), e[1u64].to_f64(), e[2u64].to_f64())
+    ba_commands.math.Quat.from_euler(ev, obj.rotation_mode)
+}
+
+priv fn local_matrix(obj: ba_commands.dom.ObjectData) -> ba_commands.math.Mat4 {
+    let loc = obj.location
+    let scl = obj.scale
+    let t = ba_commands.math.Vec3.new(loc[0u64].to_f64(), loc[1u64].to_f64(), loc[2u64].to_f64())
+    let s = ba_commands.math.Vec3.new(scl[0u64].to_f64(), scl[1u64].to_f64(), scl[2u64].to_f64())
+    let q = quat_from_object(obj)
+    ba_commands.math.Mat4.from_trs(t, q, s)
+}
+
+priv fn object_world_matrix_depth(e: ba_commands.dom.NativeEngine, obj: ba_commands.dom.ObjectData, depth: u64) -> ba_commands.math.Mat4 {
+    if depth > 64u64 {
+        return local_matrix(obj)
+    }
+    match obj.matrix_world_override {
+        .Some(m) => return ba_commands.math.Mat4.from_cols_f32(m),
+        .None => {}
+    }
+    let local = local_matrix(obj)
+    match obj.parent.clone() {
+        .Some(pname) => {
+            match find_object_index_by_name(e, pname) {
+                .Some(pi) => {
+                    let pobj = e.doc.objects[pi].clone()
+                    let pw = object_world_matrix_depth(e, pobj, depth + 1u64)
+                    let pinv = ba_commands.math.Mat4.from_cols_f32(obj.matrix_parent_inverse)
+                    let a = ba_commands.math.Mat4.mul(pw, pinv)
+                    return ba_commands.math.Mat4.mul(a, local)
+                }
+                .None => return local,
+            }
+        }
+        .None => local,
+    }
+}
+
+priv fn object_world_matrix(e: ba_commands.dom.NativeEngine, obj: ba_commands.dom.ObjectData) -> ba_commands.math.Mat4 {
+    object_world_matrix_depth(e, obj, 0u64)
+}
+
+priv fn object_affine(e: ba_commands.dom.NativeEngine, obj: ba_commands.dom.ObjectData) -> [f32; 12] {
+    let m = object_world_matrix(e, obj)
+    ba_commands.math.Mat4.to_affine(m)
+}
+
+priv fn decompose_matrix(m: ba_commands.math.Mat4) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
+    let det = ba_commands.math.Mat4.det(m)
+    if !std.f64.is_finite(det) || std.f64.abs(det) < 1e-18f64 {
+        return .None
+    }
+    let cols = ba_commands.math.Mat4.to_cols(m)
+    let x = ba_commands.math.Vec3.new(cols[0u64], cols[1u64], cols[2u64])
+    let y = ba_commands.math.Vec3.new(cols[4u64], cols[5u64], cols[6u64])
+    let z = ba_commands.math.Vec3.new(cols[8u64], cols[9u64], cols[10u64])
+    let w = ba_commands.math.Vec3.new(cols[12u64], cols[13u64], cols[14u64])
+    let lx = ba_commands.math.Vec3.len(x)
+    let ly = ba_commands.math.Vec3.len(y)
+    let lz = ba_commands.math.Vec3.len(z)
+    if !std.f64.is_finite(lx) || !std.f64.is_finite(ly) || !std.f64.is_finite(lz) {
+        return .None
+    }
+    if lx < 1e-12f64 || ly < 1e-12f64 || lz < 1e-12f64 {
+        return .None
+    }
+    let dxy = std.f64.abs(ba_commands.math.Vec3.dot(x, y))
+    let dyz = std.f64.abs(ba_commands.math.Vec3.dot(y, z))
+    let dxz = std.f64.abs(ba_commands.math.Vec3.dot(x, z))
+    if dxy > 1e-5f64 * lx * ly || dyz > 1e-5f64 * ly * lz || dxz > 1e-5f64 * lx * lz {
+        return .None
+    }
+    let sign = if det < 0.0f64 { -1.0f64 } else { 1.0f64 }
+    let xr = ba_commands.math.Vec3.scale(x, sign / lx)
+    let yr = ba_commands.math.Vec3.scale(y, sign / ly)
+    let zr = ba_commands.math.Vec3.scale(z, sign / lz)
+    let rot = ba_commands.math.Mat3.from_cols(xr, yr, zr)
+    let q = ba_commands.math.Quat.from_mat3(rot)
+    let e = ba_commands.math.Quat.to_euler(q, "XYZ")
+    let location = [w.x.to_f32(), w.y.to_f32(), w.z.to_f32()]
+    let rot_euler = [e.x.to_f32(), e.y.to_f32(), e.z.to_f32()]
+    let scale = [(lx * sign).to_f32(), (ly * sign).to_f32(), (lz * sign).to_f32()]
+    if !std.f64.is_finite(w.x) || !std.f64.is_finite(w.y) || !std.f64.is_finite(w.z) {
+        return .None
+    }
+    if !std.f64.is_finite(e.x) || !std.f64.is_finite(e.y) || !std.f64.is_finite(e.z) {
+        return .None
+    }
+    if !(scale[0u64].is_finite() && scale[1u64].is_finite() && scale[2u64].is_finite()) {
+        return .None
+    }
+    .Some((location, rot_euler, scale))
+}
+
+priv fn decompose_quat_ts(m: ba_commands.math.Mat4) -> Option<([f32; 3], [f32; 4], [f32; 3])> {
+    let det = ba_commands.math.Mat4.det(m)
+    if !std.f64.is_finite(det) || std.f64.abs(det) < 1e-18f64 {
+        return .None
+    }
+    let cols = ba_commands.math.Mat4.to_cols(m)
+    let x = ba_commands.math.Vec3.new(cols[0u64], cols[1u64], cols[2u64])
+    let y = ba_commands.math.Vec3.new(cols[4u64], cols[5u64], cols[6u64])
+    let z = ba_commands.math.Vec3.new(cols[8u64], cols[9u64], cols[10u64])
+    let w = ba_commands.math.Vec3.new(cols[12u64], cols[13u64], cols[14u64])
+    let lx = ba_commands.math.Vec3.len(x)
+    let ly = ba_commands.math.Vec3.len(y)
+    let lz = ba_commands.math.Vec3.len(z)
+    if lx < 1e-12f64 || ly < 1e-12f64 || lz < 1e-12f64 {
+        return .None
+    }
+    let sign = if det < 0.0f64 { -1.0f64 } else { 1.0f64 }
+    let rot = ba_commands.math.Mat3.from_cols(
+        ba_commands.math.Vec3.scale(x, sign / lx),
+        ba_commands.math.Vec3.scale(y, sign / ly),
+        ba_commands.math.Vec3.scale(z, sign / lz),
+    )
+    let q = ba_commands.math.Quat.from_mat3(rot)
+    let qw = ba_commands.math.Quat.to_wxyz_f32(q)
+    let location = [w.x.to_f32(), w.y.to_f32(), w.z.to_f32()]
+    let scale = [(lx * sign).to_f32(), (ly * sign).to_f32(), (lz * sign).to_f32()]
+    .Some((location, qw, scale))
+}
+
+priv fn bone_rest_matrix(head: [f32; 3], tail: [f32; 3]) -> ba_commands.math.Mat4 {
+    let h = ba_commands.math.Vec3.from_f32(head)
+    let t = ba_commands.math.Vec3.from_f32(tail)
+    let dir = ba_commands.math.Vec3.sub(t, h)
+    let y = ba_commands.math.Vec3.norm_or(dir, ba_commands.math.Vec3.new(0.0f64, 1.0f64, 0.0f64))
+    let x = ba_commands.math.Vec3.cross(ba_commands.math.Vec3.new(0.0f64, 0.0f64, 1.0f64), y)
+    if ba_commands.math.Vec3.len(x) < 1e-6f64 {
+        x = ba_commands.math.Vec3.cross(ba_commands.math.Vec3.new(1.0f64, 0.0f64, 0.0f64), y)
+    }
+    let xn = ba_commands.math.Vec3.norm_or(x, ba_commands.math.Vec3.new(1.0f64, 0.0f64, 0.0f64))
+    let z = ba_commands.math.Vec3.norm_or(ba_commands.math.Vec3.cross(xn, y), ba_commands.math.Vec3.new(0.0f64, 0.0f64, 1.0f64))
+    let c0 = ba_commands.math.Vec4.new(xn.x, xn.y, xn.z, 0.0f64)
+    let c1 = ba_commands.math.Vec4.new(y.x, y.y, y.z, 0.0f64)
+    let c2 = ba_commands.math.Vec4.new(z.x, z.y, z.z, 0.0f64)
+    let c3 = ba_commands.math.Vec4.new(h.x, h.y, h.z, 1.0f64)
+    ba_commands.math.Mat4.from_cols(c0, c1, c2, c3)
+}
+
+priv fn find_node_idx_by_bl(tree: ba_commands.dom.NodeTreeData, bl: str) -> Option<u64> {
+    let n = tree.nodes.len()
+    let i: u64 = 0
+    while i < n {
+        if tree.nodes[i].bl_idname == bl {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn find_node_idx_by_id(tree: ba_commands.dom.NodeTreeData, id: u64) -> Option<u64> {
+    let n = tree.nodes.len()
+    let i: u64 = 0
+    while i < n {
+        if tree.nodes[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn socket_default_in_node(tree: ba_commands.dom.NodeTreeData, nidx: u64, name: str) -> Option<std.json.Value> {
+    let n = tree.nodes[nidx].inputs.len()
+    let i: u64 = 0
+    while i < n {
+        let s = tree.nodes[nidx].inputs[i]
+        if s.name == name || s.identifier == name {
+            return .Some(s.default_value.clone())
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn input_socket_index(node: ba_commands.dom.ShaderNode, name: str) -> Option<u64> {
+    let n = node.inputs.len()
+    let i: u64 = 0
+    while i < n {
+        let s = node.inputs[i]
+        if s.name == name || s.identifier == name {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn output_socket_identifier(node: ba_commands.dom.ShaderNode, src_socket: str, src_index: u32) -> Option<str> {
+    let n = node.outputs.len()
+    let i: u64 = 0
+    while i < n {
+        let s = node.outputs[i]
+        if s.name == src_socket || s.identifier == src_socket || i.to_u32() == src_index {
+            return .Some(s.identifier.clone())
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn source_of(tree: ba_commands.dom.NodeTreeData, node_id: u64, input_name: str) -> Option<(u64, str)> {
+    let ni = match find_node_idx_by_id(tree, node_id) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let node = tree.nodes[ni]
+    let input_idx = input_socket_index(node, input_name)
+    let input_ident = input_name.clone()
+    match input_idx {
+        .Some(ii) => {
+            input_ident = node.inputs[ii].identifier.clone()
+        }
+        .None => {}
+    }
+    let ln = tree.links.len()
+    let li: u64 = 0
+    while li < ln {
+        let l = tree.links[li]
+        if l.dst_node == node_id && !l.muted {
+            let matched = l.dst_socket == input_name || l.dst_socket == input_ident
+            match input_idx {
+                .Some(ii) => {
+                    if l.dst_index == ii.to_u32() {
+                        matched = true
+                    }
+                }
+                .None => {}
+            }
+            if matched {
+                let si = match find_node_idx_by_id(tree, l.src_node) {
+                    .Some(v) => v,
+                    .None => return .None,
+                }
+                let src_node = tree.nodes[si]
+                let out_id = match output_socket_identifier(src_node, l.src_socket, l.src_index) {
+                    .Some(v) => v,
+                    .None => l.src_socket.clone(),
+                }
+                return .Some((l.src_node, out_id))
+            }
+        }
+        li = li + 1
+    }
+    .None
+}
+
+priv fn linked_image_name(tree: ba_commands.dom.NodeTreeData, node_id: u64, input_name: str) -> Option<str> {
+    let pair = match source_of(tree, node_id, input_name) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let src_id = pair.0
+    let out_id = pair.1
+    let si = match find_node_idx_by_id(tree, src_id) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let node = tree.nodes[si]
+    if node.bl_idname != "ShaderNodeTexImage" {
+        return .None
+    }
+    if out_id != "Color" && out_id != "Color" {
+        return .None
+    }
+    match node.image.clone() {
+        .Some(n) => .Some(n),
+        .None => .None,
+    }
+}
+
+priv fn separated_image_name(tree: ba_commands.dom.NodeTreeData, node_id: u64, input_name: str, channel: str) -> Option<str> {
+    let pair = match source_of(tree, node_id, input_name) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let sep_id = pair.0
+    let out_id = pair.1
+    let si = match find_node_idx_by_id(tree, sep_id) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let node = tree.nodes[si]
+    if node.bl_idname != "ShaderNodeSeparateColor" || out_id != channel {
+        return .None
+    }
+    linked_image_name(tree, sep_id, "Color")
+}
+
+priv fn normal_image_name(tree: ba_commands.dom.NodeTreeData, node_id: u64) -> Option<(str, f32)> {
+    let pair = match source_of(tree, node_id, "Normal") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let map_id = pair.0
+    let mi = match find_node_idx_by_id(tree, map_id) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let node = tree.nodes[mi]
+    if node.bl_idname != "ShaderNodeNormalMap" {
+        return .None
+    }
+    let tangent = true
+    match node.props.get_cloned("space") {
+        .Some(v) => {
+            match json_number(v) {
+                .Some(x) => {
+                    if x != 0.0f64 {
+                        tangent = false
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    if !tangent {
+        return .None
+    }
+    let strength = match socket_default_in_node(tree, mi, "Strength") {
+        .Some(v) => {
+            match json_number(v) {
+                .Some(x) => x.to_f32(),
+                .None => 1.0f32,
+            }
+        }
+        .None => 1.0f32,
+    }
+    match linked_image_name(tree, map_id, "Color") {
+        .Some(img) => .Some((img, strength)),
+        .None => .None,
+    }
+}
+
+priv fn image_bytes_of(mut e: ba_commands.dom.NativeEngine, image_idx: u64) -> Option<Vec<u8>> {
+    let img = e.doc.images[image_idx].clone()
+    if img.packed_bytes.len() > 0u64 {
+        return .Some(img.packed_bytes.clone())
+    }
+    match img.pixels.clone() {
+        .Some(pix) => {
+            let r8 = ba_commands.codec.img.Rgba8.new(pix.width, pix.height)
+            let w = pix.width.to_u64()
+            let h = pix.height.to_u64()
+            let y: u64 = 0
+            while y < h {
+                let x: u64 = 0
+                while x < w {
+                    let base = (y * w + x) * 4u64
+                    if base + 3u64 < pix.rgba.len() {
+                        let rr = ba_commands.math.linear_to_srgb_u8(pix.rgba[base])
+                        let gg = ba_commands.math.linear_to_srgb_u8(pix.rgba[base + 1u64])
+                        let bb = ba_commands.math.linear_to_srgb_u8(pix.rgba[base + 2u64])
+                        let av = ba_commands.math.clamp_f32(pix.rgba[base + 3u64], 0.0f32, 1.0f32)
+                        let aa = (av * 255.0f32 + 0.5f32).to_u8()
+                        r8.set_px(x.to_u32(), y.to_u32(), [rr, gg, bb, aa])
+                    }
+                    x = x + 1
+                }
+                y = y + 1
+            }
+            let enc = ba_commands.codec.img.encode_png_rgba8(r8)
+            match enc {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn texture_index_for_name(mut model: ba_commands.assets.model.Model, mut e: ba_commands.dom.NativeEngine, name: str) -> Option<u64> {
+    let n = model.textures.len()
+    let i: u64 = 0
+    while i < n {
+        if model.textures[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    let ii = match find_image_index_by_name(e, name) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let bytes = match image_bytes_of(mut e, ii) {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    let tex = ba_commands.assets.model.Texture { name: name.clone(), bytes: bytes }
+    model.textures.push(move tex)
+    .Some(model.textures.len() - 1u64)
+}
+
+priv fn read_material(mut model: ba_commands.assets.model.Model, mut e: ba_commands.dom.NativeEngine, md: ba_commands.dom.MaterialData) -> ba_commands.assets.model.Material {
+    let mat = ba_commands.assets.model.Material.default_mat(md.name)
+    mat.base_color = md.diffuse_color
+    mat.metallic = md.metallic
+    mat.roughness = md.roughness
+    if md.blend_method == "CLIP" {
+        mat.alpha_mode = "MASK"
+    } else if md.blend_method == "BLEND" {
+        mat.alpha_mode = "BLEND"
+    } else {
+        mat.alpha_mode = "OPAQUE"
+    }
+    mat.alpha_cutoff = md.alpha_threshold
+    mat.double_sided = !md.use_backface_culling
+    if md.use_nodes {
+        let tree = md.node_tree.clone()
+        match find_node_idx_by_bl(tree, "ShaderNodeBsdfPrincipled") {
+            .Some(nidx) => {
+                let node_id = tree.nodes[nidx].id
+                match socket_default_in_node(tree, nidx, "Base Color") {
+                    .Some(v) => {
+                        match json_floats_n(v, 4u64) {
+                            .Some(col) => {
+                                if col.len() >= 4u64 {
+                                    mat.base_color = [col[0u64], col[1u64], col[2u64], col[3u64]]
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                match socket_default_in_node(tree, nidx, "Alpha") {
+                    .Some(v) => {
+                        match json_number(v) {
+                            .Some(a) => mat.base_color[3u64] = a.to_f32(),
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                match socket_default_in_node(tree, nidx, "Metallic") {
+                    .Some(v) => {
+                        match json_number(v) {
+                            .Some(x) => mat.metallic = x.to_f32(),
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                match socket_default_in_node(tree, nidx, "Roughness") {
+                    .Some(v) => {
+                        match json_number(v) {
+                            .Some(x) => mat.roughness = x.to_f32(),
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                let emission_strength: f32 = 0.0f32
+                match socket_default_in_node(tree, nidx, "Emission Strength") {
+                    .Some(v) => {
+                        match json_number(v) {
+                            .Some(x) => emission_strength = x.to_f32(),
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                match socket_default_in_node(tree, nidx, "Emission Color") {
+                    .Some(v) => {
+                        match json_vec3_f32(v) {
+                            .Some(col) => {
+                                mat.emissive = [col[0u64] * emission_strength, col[1u64] * emission_strength, col[2u64] * emission_strength]
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                match linked_image_name(tree, node_id, "Base Color") {
+                    .Some(img_name) => {
+                        match texture_index_for_name(mut model, mut e, img_name) {
+                            .Some(idx) => mat.texture = .Some(idx),
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                let rough_img = separated_image_name(tree, node_id, "Roughness", "Green")
+                let metal_img = separated_image_name(tree, node_id, "Metallic", "Blue")
+                match rough_img {
+                    .Some(rn) => {
+                        match metal_img {
+                            .Some(mn) => {
+                                if rn == mn {
+                                    match texture_index_for_name(mut model, mut e, rn) {
+                                        .Some(idx) => mat.metallic_roughness_texture = .Some(idx),
+                                        .None => {}
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                match normal_image_name(tree, node_id) {
+                    .Some(pair) => {
+                        let img_name = pair.0
+                        mat.normal_scale = pair.1
+                        match texture_index_for_name(mut model, mut e, img_name) {
+                            .Some(idx) => mat.normal_texture = .Some(idx),
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                match linked_image_name(tree, node_id, "Emission Color") {
+                    .Some(img_name) => {
+                        match texture_index_for_name(mut model, mut e, img_name) {
+                            .Some(idx) => {
+                                mat.emissive_texture = .Some(idx)
+                                mat.emissive = [emission_strength, emission_strength, emission_strength]
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    mat
+}
+
+priv fn material_index_for_name(mut model: ba_commands.assets.model.Model, mut e: ba_commands.dom.NativeEngine, name: str) -> Option<u64> {
+    let n = model.materials.len()
+    let i: u64 = 0
+    while i < n {
+        if model.materials[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    match find_material_index_by_name(e, name) {
+        .Some(mi) => {
+            let md = e.doc.materials[mi].clone()
+            let m = read_material(mut model, mut e, md)
+            model.materials.push(move m)
+            .Some(model.materials.len() - 1u64)
+        }
+        .None => .None,
+    }
+}
+
+priv fn read_color_attr(attr: ba_commands.dom.MeshAttribute, corner_count: u64, vert_count: u64, corners: [u32]) -> Option<(str, Vec<[f32; 4]>)> {
+    if attr.domain != ba_commands.dom.MeshAttributeDomain.Corner && attr.domain != ba_commands.dom.MeshAttributeDomain.Point {
+        return .None
+    }
+    let is_color = attr.data_type == ba_commands.dom.MeshAttributeType.FloatColor || attr.data_type == ba_commands.dom.MeshAttributeType.ByteColor
+    if !is_color {
+        return .None
+    }
+    let vals = attr.values.clone()
+    let out = Vec.new<[f32; 4]>()
+    match vals {
+        .Floats { data } => {
+            if attr.domain == ba_commands.dom.MeshAttributeDomain.Corner {
+                if data.len() == corner_count * 4u64 {
+                    let i: u64 = 0
+                    while i < corner_count {
+                        let b = i * 4u64
+                        out.push([data[b], data[b + 1u64], data[b + 2u64], data[b + 3u64]])
+                        i = i + 1
+                    }
+                    return .Some((attr.name.clone(), out))
+                }
+            } else if data.len() == vert_count * 4u64 {
+                let i: u64 = 0
+                while i < corners.len() {
+                    let v = corners[i].to_u64()
+                    if v < vert_count {
+                        let b = v * 4u64
+                        out.push([data[b], data[b + 1u64], data[b + 2u64], data[b + 3u64]])
+                    } else {
+                        out.push([1.0f32, 1.0f32, 1.0f32, 1.0f32])
+                    }
+                    i = i + 1
+                }
+                return .Some((attr.name.clone(), out))
+            }
+        }
+        .Bytes { data } => {
+            if attr.domain == ba_commands.dom.MeshAttributeDomain.Corner {
+                if data.len() == corner_count * 4u64 {
+                    let i: u64 = 0
+                    while i < corner_count {
+                        let b = i * 4u64
+                        out.push([data[b].to_f32() / 255.0f32, data[b + 1u64].to_f32() / 255.0f32, data[b + 2u64].to_f32() / 255.0f32, data[b + 3u64].to_f32() / 255.0f32])
+                        i = i + 1
+                    }
+                    return .Some((attr.name.clone(), out))
+                }
+            } else if data.len() == vert_count * 4u64 {
+                let i: u64 = 0
+                while i < corners.len() {
+                    let v = corners[i].to_u64()
+                    if v < vert_count {
+                        let b = v * 4u64
+                        out.push([data[b].to_f32() / 255.0f32, data[b + 1u64].to_f32() / 255.0f32, data[b + 2u64].to_f32() / 255.0f32, data[b + 3u64].to_f32() / 255.0f32])
+                    } else {
+                        out.push([1.0f32, 1.0f32, 1.0f32, 1.0f32])
+                    }
+                    i = i + 1
+                }
+                return .Some((attr.name.clone(), out))
+            }
+        }
+        .Ints { data: _ } => {}
+    }
+    .None
+}
+
+priv fn near_v3(a: [f32; 3], b: [f32; 3]) -> bool {
+    let va = ba_commands.math.Vec3.from_f32(a)
+    let vb = ba_commands.math.Vec3.from_f32(b)
+    ba_commands.math.Vec3.dot(va, vb) > 1.0f64 - 1e-4f64
+}
+
+priv fn shading_for_mesh(mesh: ba_commands.assets.model.Mesh) -> (Vec<bool>, Vec<bool>) {
+    let fc = ba_commands.assets.model.Mesh.face_count(mesh)
+    if mesh.normals.len() == 0u64 {
+        let sf = Vec.new<bool>()
+        let i: u64 = 0
+        while i < fc {
+            sf.push(true)
+            i = i + 1
+        }
+        return (sf, Vec.new<bool>())
+    }
+    let face_normals = Vec.new<ba_commands.math.Vec3>()
+    let fi: u64 = 0
+    while fi < fc {
+        let start = mesh.face_offsets[fi].to_u64()
+        let end = if fi + 1u64 < fc { mesh.face_offsets[fi + 1u64].to_u64() } else { mesh.corners.len() }
+        face_normals.push(ba_commands.assets.model.Mesh.face_normal(mesh, start, end))
+        fi = fi + 1
+    }
+    let sharp_face = Vec.new<bool>()
+    let edges = std.BTreeMap.new<str, u64>()
+    let first_a = Vec.new<[f32; 3]>()
+    let first_b = Vec.new<[f32; 3]>()
+    let sharp_edge = Vec.new<bool>()
+    fi = 0
+    while fi < fc {
+        let start = mesh.face_offsets[fi].to_u64()
+        let end = if fi + 1u64 < fc { mesh.face_offsets[fi + 1u64].to_u64() } else { mesh.corners.len() }
+        let own = face_normals[fi]
+        let own_arr = ba_commands.math.Vec3.to_f32(own)
+        let flat_ok = true
+        let ci = start
+        while ci < end {
+            if ci < mesh.normals.len() {
+                if !near_v3(mesh.normals[ci], own_arr) {
+                    flat_ok = false
+                }
+            }
+            ci = ci + 1
+        }
+        sharp_face.push(flat_ok)
+        let ci2 = start
+        while ci2 < end {
+            let cnext = if ci2 + 1u64 < end { ci2 + 1u64 } else { start }
+            let a = mesh.corners[ci2]
+            let b = mesh.corners[cnext]
+            let na = if ci2 < mesh.normals.len() { mesh.normals[ci2] } else { own_arr }
+            let nb = if cnext < mesh.normals.len() { mesh.normals[cnext] } else { own_arr }
+            let pa = if a < b { na } else { nb }
+            let pb = if a < b { nb } else { na }
+            let lo = if a < b { a } else { b }
+            let hi = if a < b { b } else { a }
+            let key = "${lo},${hi}"
+            match edges.get_cloned(key) {
+                .Some(idx) => {
+                    if !near_v3(first_a[idx], pa) || !near_v3(first_b[idx], pb) {
+                        sharp_edge[idx] = true
+                    }
+                }
+                .None => {
+                    let idx2 = first_a.len()
+                    edges.insert(move key, idx2)
+                    first_a.push(pa)
+                    first_b.push(pb)
+                    sharp_edge.push(false)
+                }
+            }
+            ci2 = ci2 + 1u64
+        }
+        fi = fi + 1u64
+    }
+    let any_sharp = false
+    let i: u64 = 0
+    while i < sharp_edge.len() {
+        if sharp_edge[i] {
+            any_sharp = true
+            break
+        }
+        i = i + 1
+    }
+    if !any_sharp {
+        return (sharp_face, Vec.new<bool>())
+    }
+    (sharp_face, sharp_edge)
+}
+
+priv fn shaded_normals_model(mesh: ba_commands.assets.model.Mesh, sharp_face: [bool]) -> Vec<[f32; 3]> {
+    let fc = ba_commands.assets.model.Mesh.face_count(mesh)
+    let face_normals = Vec.new<ba_commands.math.Vec3>()
+    let fi: u64 = 0
+    while fi < fc {
+        let start = mesh.face_offsets[fi].to_u64()
+        let end = if fi + 1u64 < fc { mesh.face_offsets[fi + 1u64].to_u64() } else { mesh.corners.len() }
+        face_normals.push(ba_commands.assets.model.Mesh.face_normal(mesh, start, end))
+        fi = fi + 1u64
+    }
+    let acc = Vec.new<ba_commands.math.Vec3>()
+    let pn = mesh.positions.len()
+    let pi: u64 = 0
+    while pi < pn {
+        acc.push(ba_commands.math.Vec3.zero())
+        pi = pi + 1u64
+    }
+    fi = 0
+    while fi < fc {
+        let start = mesh.face_offsets[fi].to_u64()
+        let end = if fi + 1u64 < fc { mesh.face_offsets[fi + 1u64].to_u64() } else { mesh.corners.len() }
+        let n = face_normals[fi]
+        let ci = start
+        while ci < end {
+            let v = mesh.corners[ci].to_u64()
+            if v < pn {
+                acc[v] = ba_commands.math.Vec3.add(acc[v], n)
+            }
+            ci = ci + 1u64
+        }
+        fi = fi + 1u64
+    }
+    let out = Vec.new<[f32; 3]>()
+    fi = 0
+    while fi < fc {
+        let start = mesh.face_offsets[fi].to_u64()
+        let end = if fi + 1u64 < fc { mesh.face_offsets[fi + 1u64].to_u64() } else { mesh.corners.len() }
+        let is_flat = false
+        if fi < sharp_face.len() {
+            is_flat = sharp_face[fi]
+        }
+        let ci = start
+        while ci < end {
+            let v = mesh.corners[ci].to_u64()
+            if is_flat {
+                out.push(ba_commands.math.Vec3.to_f32(face_normals[fi]))
+            } else if v < pn {
+                out.push(ba_commands.math.Vec3.to_f32(ba_commands.math.Vec3.norm_or(acc[v], ba_commands.math.Vec3.zero())))
+            } else {
+                out.push([0.0f32, 0.0f32, 1.0f32])
+            }
+            ci = ci + 1u64
+        }
+        fi = fi + 1u64
+    }
+    out
+}
+
+priv fn collect_object_mesh(mut model: ba_commands.assets.model.Model, e: ba_commands.dom.NativeEngine, obj: ba_commands.dom.ObjectData, md: ba_commands.dom.MeshData) -> ba_commands.assets.model.Mesh {
+    let mesh = ba_commands.assets.model.Mesh.new(obj.name)
+    mesh.transform = object_affine(e, obj)
+    let geom = md.geom.clone()
+    mesh.positions = geom.positions.clone()
+    let ei: u64 = 0
+    while ei < geom.edges.len() {
+        let ed = geom.edges[ei]
+        mesh.edges.push([ed[0u64].to_u32(), ed[1u64].to_u32()])
+        ei = ei + 1u64
+    }
+    let fo: u64 = 0
+    while fo < geom.face_offsets.len() {
+        mesh.face_offsets.push(geom.face_offsets[fo].to_u32())
+        fo = fo + 1u64
+    }
+    let ci: u64 = 0
+    while ci < geom.corner_verts.len() {
+        mesh.corners.push(geom.corner_verts[ci].to_u32())
+        ci = ci + 1u64
+    }
+    let corner_count = mesh.corners.len()
+    if geom.uvs.len() == corner_count {
+        mesh.uvs = geom.uvs.clone()
+    }
+    let any_slot = false
+    let mi: u64 = 0
+    while mi < geom.material_indices.len() {
+        if geom.material_indices[mi] != 0i32 {
+            any_slot = true
+            break
+        }
+        mi = mi + 1u64
+    }
+    if geom.material_indices.len() > 0u64 && any_slot {
+        let k: u64 = 0
+        while k < geom.material_indices.len() {
+            mesh.face_slots.push(geom.material_indices[k].to_u32())
+            k = k + 1u64
+        }
+    }
+    if geom.corner_normals.len() == corner_count {
+        mesh.normals = geom.corner_normals.clone()
+    } else if geom.point_normals.len() == mesh.positions.len() {
+        let k: u64 = 0
+        while k < mesh.corners.len() {
+            let v = mesh.corners[k].to_u64()
+            if v < geom.point_normals.len() {
+                mesh.normals.push(geom.point_normals[v])
+            } else {
+                mesh.normals.push([0.0f32, 0.0f32, 1.0f32])
+            }
+            k = k + 1u64
+        }
+    } else {
+        let (sharp_face, _) = shading_for_mesh(mesh)
+        let sfv = sharp_face.view_of()
+        mesh.normals = shaded_normals_model(mesh, sfv)
+    }
+    let slot_names: Vec<str> = if obj.material_slots.len() > 0u64 { obj.material_slots.clone() } else { md.materials.clone() }
+    ci = 0
+    while ci < slot_names.len() {
+        let sname = slot_names[ci]
+        if sname.len() == 0u64 {
+            mesh.slots.push(.None)
+        } else {
+            let e_slot = e.clone()
+            match material_index_for_name(mut model, mut e_slot, sname) {
+                .Some(idx) => mesh.slots.push(.Some(idx)),
+                .None => mesh.slots.push(.None),
+            }
+        }
+        ci = ci + 1u64
+    }
+    let uvi: u64 = 1u64
+    while uvi < md.uv_layers.len() {
+        let uvl = md.uv_layers[uvi]
+        if uvl.uvs.len() == corner_count {
+            mesh.extra_uvs.push((uvl.name.clone(), uvl.uvs.clone()))
+        }
+        uvi = uvi + 1u64
+    }
+    let ai: u64 = 0
+    while ai < md.attributes.len() {
+        let attr = md.attributes[ai].clone()
+        if attr.domain == ba_commands.dom.MeshAttributeDomain.Corner {
+            let is_col = attr.data_type == ba_commands.dom.MeshAttributeType.FloatColor || attr.data_type == ba_commands.dom.MeshAttributeType.ByteColor
+            if is_col {
+                match read_color_attr(attr, corner_count, mesh.positions.len(), mesh.corners.view_of()) {
+                    .Some(pair) => {
+                        mesh.colors.push((pair.0.clone(), pair.1.clone()))
+                    }
+                    .None => {}
+                }
+            } else {
+                let dt = attr.data_type
+                let width = ba_commands.dom.MeshAttributeType.width(dt)
+                if width > 0u64 && width <= 4u64 {
+                    let vals = attr.values.clone()
+                    match vals {
+                        .Floats { data } => {
+                            if data.len() == corner_count * width {
+                                mesh.custom_attrs.push((attr.name.clone(), width, data))
+                            }
+                        }
+                        .Ints { data: _ } => {}
+                        .Bytes { data: _ } => {}
+                    }
+                }
+            }
+        }
+        ai = ai + 1u64
+    }
+    if md.shape_keys.len() > 0u64 {
+        let basis_idx: u64 = 0u64
+        let bi: u64 = 0
+        let found_basis = false
+        while bi < md.shape_keys.len() {
+            if md.shape_keys[bi].name == "Basis" {
+                basis_idx = bi
+                found_basis = true
+                break
+            }
+            bi = bi + 1u64
+        }
+        if !found_basis {
+            basis_idx = 0u64
+        }
+        let basis = md.shape_keys[basis_idx]
+        if basis.positions.len() == mesh.positions.len() {
+            mesh.positions = basis.positions.clone()
+            let ki: u64 = 0
+            while ki < md.shape_keys.len() {
+                if ki != basis_idx {
+                    let sk = md.shape_keys[ki]
+                    if sk.positions.len() == basis.positions.len() {
+                        let deltas = Vec.new<[f32; 3]>()
+                        let vi: u64 = 0
+                        while vi < basis.positions.len() {
+                            let bp = basis.positions[vi]
+                            let kp = sk.positions[vi]
+                            deltas.push([kp[0u64] - bp[0u64], kp[1u64] - bp[1u64], kp[2u64] - bp[2u64]])
+                            vi = vi + 1u64
+                        }
+                        let mt = ba_commands.assets.model.MorphTarget { name: sk.name.clone(), deltas: deltas, default_weight: sk.value }
+                        mesh.morph_targets.push(move mt)
+                    }
+                }
+                ki = ki + 1u64
+            }
+        }
+    }
+    let arm_name_opt: Option<str> = .None
+    let mdi: u64 = 0
+    while mdi < obj.modifiers.len() {
+        if obj.modifiers[mdi].kind == "ARMATURE" {
+            match obj.modifiers[mdi].object.clone() {
+                .Some(n) => {
+                    arm_name_opt = .Some(n)
+                    break
+                }
+                .None => {}
+            }
+        }
+        mdi = mdi + 1u64
+    }
+    match arm_name_opt {
+        .Some(arm_obj_name) => {
+            match find_object_index_by_name(e, arm_obj_name) {
+                .Some(aoi) => {
+                    let aobj = e.doc.objects[aoi].clone()
+                    match find_armature_index_by_id(e, aobj.data_id) {
+                        .Some(armi) => {
+                            let arm_data = e.doc.armatures[armi].clone()
+                            if arm_data.bones.len() > 0u64 && mesh.positions.len() == geom.positions.len() {
+                                let arm_world = object_world_matrix(e, aobj)
+                                let skin_idx_opt: Option<u64> = .None
+                                let si: u64 = 0
+                                while si < model.skins.len() {
+                                    if model.skins[si].name == arm_obj_name {
+                                        skin_idx_opt = .Some(si)
+                                        break
+                                    }
+                                    si = si + 1u64
+                                }
+                                let skin_idx = match skin_idx_opt {
+                                    .Some(v) => v,
+                                    .None => {
+                                        let joints = Vec.new<ba_commands.assets.model.Joint>()
+                                        let bi2: u64 = 0
+                                        while bi2 < arm_data.bones.len() {
+                                            let b = arm_data.bones[bi2]
+                                            let h = arm_world.transform_point(ba_commands.math.Vec3.from_f32(b.head))
+                                            let t = arm_world.transform_point(ba_commands.math.Vec3.from_f32(b.tail))
+                                            let pidx: Option<u64> = .None
+                                            match b.parent.clone() {
+                                                .Some(pn) => {
+                                                    let pj: u64 = 0
+                                                    while pj < arm_data.bones.len() {
+                                                        if arm_data.bones[pj].name == pn {
+                                                            pidx = .Some(pj)
+                                                            break
+                                                        }
+                                                        pj = pj + 1u64
+                                                    }
+                                                }
+                                                .None => {}
+                                            }
+                                            let jt = ba_commands.assets.model.Joint { name: b.name.clone(), head: [h.x.to_f32(), h.y.to_f32(), h.z.to_f32()], tail: [t.x.to_f32(), t.y.to_f32(), t.z.to_f32()], parent: pidx, axes: .None }
+                                            joints.push(move jt)
+                                            bi2 = bi2 + 1u64
+                                        }
+                                        let sk = ba_commands.assets.model.Skin { name: arm_obj_name.clone(), joints: joints }
+                                        model.skins.push(move sk)
+                                        model.skins.len() - 1u64
+                                    }
+                                }
+                                mesh.positions = geom.positions.clone()
+                                let weights = Vec.new<Vec<(u32, f32)>>()
+                                let vi2: u64 = 0
+                                while vi2 < mesh.positions.len() {
+                                    weights.push(Vec.new<(u32, f32)>())
+                                    vi2 = vi2 + 1u64
+                                }
+                                let vgi: u64 = 0
+                                while vgi < obj.vertex_groups.len() {
+                                    let vg = obj.vertex_groups[vgi]
+                                    let jid: Option<u64> = .None
+                                    let ji2: u64 = 0
+                                    while ji2 < model.skins[skin_idx].joints.len() {
+                                        if model.skins[skin_idx].joints[ji2].name == vg.name {
+                                            jid = .Some(ji2)
+                                            break
+                                        }
+                                        ji2 = ji2 + 1u64
+                                    }
+                                    match jid {
+                                        .Some(j) => {
+                                            let wi: u64 = 0
+                                            while wi < vg.weights.len() {
+                                                let pair = vg.weights[wi]
+                                                let vix = pair.0.to_u64()
+                                                if vix < weights.len() && std.f32.is_finite(pair.1) && pair.1 > 0.0f32 {
+                                                    weights[vix].push((j.to_u32(), pair.1))
+                                                }
+                                                wi = wi + 1u64
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                    vgi = vgi + 1u64
+                                }
+                                mesh.skin = .Some(skin_idx)
+                                mesh.weights = weights
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match md.idprops.get_cloned("gltf2_variants") {
+        .Some(v) => {
+            let entries = ba_commands.jv.entries(v)
+            let ei2: u64 = 0
+            while ei2 < entries.len() {
+                let vname = entries[ei2].0.clone()
+                let vval = entries[ei2].1.clone()
+                let items = ba_commands.jv.items(vval)
+                let slots = Vec.new<Option<u64>>()
+                let ii: u64 = 0
+                while ii < items.len() {
+                    let item = items[ii].clone()
+                    match json_str(item) {
+                        .Some(mname) => {
+                            let e_var = e.clone()
+                            match material_index_for_name(mut model, mut e_var, mname) {
+                                .Some(idx) => slots.push(.Some(idx)),
+                                .None => slots.push(.None),
+                            }
+                        }
+                        .None => slots.push(.None),
+                    }
+                    ii = ii + 1u64
+                }
+                mesh.variant_materials.push((vname, slots))
+                ei2 = ei2 + 1u64
+            }
+        }
+        .None => {}
+    }
+    mesh
+}
+
+pub fn collect(e: ba_commands.dom.NativeEngine, sel: Selection) -> Result<ba_commands.assets.model.Model, ba_protocol.CommandError> {
+    let wanted_list = match wanted(e, sel) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let has_wanted_filter = wanted_list is .Some(_)
+    let wanted_names_copy: Vec<str> = match wanted_list.clone() {
+        .Some(v) => v,
+        .None => Vec.new<str>(),
+    }
+    let model = ba_commands.assets.model.Model.new()
+    let n = e.doc.objects.len()
+    let oi: u64 = 0
+    while oi < n {
+        let obj = e.doc.objects[oi].clone()
+        if obj.obj_type != "MESH" {
+            oi = oi + 1u64
+            continue
+        }
+        if has_wanted_filter && !contains_name(wanted_names_copy.view_of(), obj.name) {
+            oi = oi + 1u64
+            continue
+        }
+        if obj.hide_render && obj.hide_viewport {
+            oi = oi + 1u64
+            continue
+        }
+        if obj.data_kind != ba_commands.dom.Kind.Mesh {
+            oi = oi + 1u64
+            continue
+        }
+        match find_mesh_index_by_id(e, obj.data_id) {
+            .Some(mi) => {
+                let md = e.doc.meshes[mi].clone()
+                let mesh = collect_object_mesh(mut model, e, obj, md)
+                model.meshes.push(move mesh)
+            }
+            .None => {}
+        }
+        oi = oi + 1u64
+    }
+    .Ok(model)
+}
+
+pub fn collect_optics(e: ba_commands.dom.NativeEngine, sel: Selection, mut model: ba_commands.assets.model.Model) -> Result<(), ba_protocol.CommandError> {
+    let wanted_list = match wanted(e, sel) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let aspect = 1.0f64
+    let scn = e.doc.scenes.len()
+    let si: u64 = 0
+    let scene_opt: Option<ba_commands.dom.SceneData> = .None
+    while si < scn {
+        if e.doc.scenes[si].name == e.doc.active_scene_name {
+            scene_opt = .Some(e.doc.scenes[si].clone())
+            break
+        }
+        si = si + 1u64
+    }
+    match scene_opt {
+        .Some(sc) => {
+            let rx = sc.render.resolution_x.to_f64()
+            let ry = sc.render.resolution_y.to_f64()
+            let px = sc.render.pixel_aspect_x.to_f64()
+            let py = sc.render.pixel_aspect_y.to_f64()
+            let a = (rx * px) / (ry * py)
+            if std.f64.is_finite(a) && a > 0.0f64 {
+                aspect = a
+            }
+        }
+        .None => {
+            if scn > 0u64 {
+                let sc = e.doc.scenes[0u64]
+                let rx = sc.render.resolution_x.to_f64()
+                let ry = sc.render.resolution_y.to_f64()
+                let px = sc.render.pixel_aspect_x.to_f64()
+                let py = sc.render.pixel_aspect_y.to_f64()
+                let a = (rx * px) / (ry * py)
+                if std.f64.is_finite(a) && a > 0.0f64 {
+                    aspect = a
+                }
+            }
+        }
+    }
+    let has_wanted_filter = wanted_list is .Some(_)
+    let wanted_names_copy: Vec<str> = match wanted_list.clone() {
+        .Some(v) => v,
+        .None => Vec.new<str>(),
+    }
+    let n = e.doc.objects.len()
+    let oi: u64 = 0
+    while oi < n {
+        let obj = e.doc.objects[oi].clone()
+        if has_wanted_filter && !contains_name(wanted_names_copy.view_of(), obj.name) {
+            oi = oi + 1u64
+            continue
+        }
+        let transform = object_affine(e, obj)
+        if obj.data_kind == ba_commands.dom.Kind.Camera {
+            match find_camera_index_by_id(e, obj.data_id) {
+                .Some(ci) => {
+                    let cd = e.doc.cameras[ci].clone()
+                    let wide = if cd.sensor_fit == "VERTICAL" {
+                        false
+                    } else if cd.sensor_fit == "HORIZONTAL" {
+                        true
+                    } else {
+                        aspect >= 1.0f64
+                    }
+                    let proj = if cd.cam_type == "ORTHO" {
+                        let half = cd.ortho_scale.to_f64() / 2.0f64
+                        let xmag = if wide { half } else { half * aspect }
+                        let ymag = if wide { half / aspect } else { half }
+                        ba_commands.assets.model.Projection.Orthographic { xmag: xmag.to_f32(), ymag: ymag.to_f32() }
+                    } else {
+                        let lens = cd.lens.to_f64()
+                        let tangent = if cd.sensor_fit == "VERTICAL" {
+                            cd.sensor_height.to_f64() / (2.0f64 * lens)
+                        } else {
+                            let across = cd.sensor_width.to_f64() / (2.0f64 * lens)
+                            if wide { across / aspect } else { across }
+                        }
+                        let yfov = (2.0f64 * std.f64.atan(tangent)).to_f32()
+                        ba_commands.assets.model.Projection.Perspective { yfov: yfov }
+                    }
+                    let cam = ba_commands.assets.model.Camera { name: obj.name.clone(), transform: transform, projection: proj, near: cd.clip_start, far: .Some(cd.clip_end) }
+                    model.cameras.push(move cam)
+                }
+                .None => {}
+            }
+        } else if obj.data_kind == ba_commands.dom.Kind.Light {
+            match find_light_index_by_id(e, obj.data_id) {
+                .Some(li) => {
+                    let ld = e.doc.lights[li].clone()
+                    let kind = if ld.light_type == "SUN" {
+                        ba_commands.assets.model.LightKind.Sun
+                    } else if ld.light_type == "SPOT" {
+                        let outer = ld.spot_size.to_f64() / 2.0f64
+                        let inner = outer * (1.0f64 - ld.spot_blend.to_f64())
+                        ba_commands.assets.model.LightKind.Spot { inner: inner.to_f32(), outer: outer.to_f32() }
+                    } else if ld.light_type == "AREA" {
+                        ba_commands.assets.model.LightKind.Area
+                    } else {
+                        ba_commands.assets.model.LightKind.Point
+                    }
+                    let sphere = if ld.light_type == "SUN" { 1.0f64 } else { 4.0f64 * std.f64.PI }
+                    let intensity = (ld.energy.to_f64() * 683.0f64 / sphere).to_f32()
+                    let light = ba_commands.assets.model.Light { name: obj.name.clone(), transform: transform, kind: kind, color: ld.color, intensity: intensity, range: .None }
+                    model.lights.push(move light)
+                }
+                .None => {}
+            }
+        }
+        oi = oi + 1u64
+    }
+    .Ok(())
+}
+
+priv fn affine_still(series: [[f32; 12]]) -> bool {
+    let n = series.len()
+    if n < 2u64 {
+        return true
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let c: u64 = 0
+        while c < 12u64 {
+            let a = series[i - 1u64][c].to_f64()
+            let b = series[i][c].to_f64()
+            let scale = std.f64.max(std.f64.abs(a), 1.0f64)
+            if std.f64.abs(a - b) > 1e-6f64 * scale {
+                return false
+            }
+            c = c + 1u64
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn f32_series_still(series: [[f32; 12]]) -> bool {
+    affine_still(series)
+}
+
+priv fn weights_still(series: [[f32]]) -> bool {
+    let n = series.len()
+    if n < 2u64 {
+        return true
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let a = series[i - 1u64][0u64]
+        let b = series[i][0u64]
+        if std.f32.is_finite(a) && std.f32.is_finite(b) {
+            if std.f32.abs(a - b) > 1e-5f32 {
+                return false
+            }
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn collect_motions(mut e: ba_commands.dom.NativeEngine, mut model: ba_commands.assets.model.Model, span: (i64, i64)) -> Result<bool, ba_protocol.CommandError> {
+    if span.0 < I32_MIN_I64 || span.0 > I32_MAX_I64 {
+        return .Err(ba_commands.jv.err_val("frame_start is outside the frame range"))
+    }
+    let first_frame = span.0.to_i32()
+    let frame_count = if span.1 >= span.0 { (span.1 - span.0 + 1i64).to_u64() } else { 0u64 }
+    let saved_doc = e.doc.clone()
+    let saved_gen = e.doc_gen
+    let saved_eval = e.eval_dirty
+    let mesh_obj_idx = Vec.new<Option<u64>>()
+    let mi: u64 = 0
+    while mi < model.meshes.len() {
+        mesh_obj_idx.push(find_object_index_by_name(e, model.meshes[mi].name))
+        mi = mi + 1u64
+    }
+    let cam_obj_idx = Vec.new<Option<u64>>()
+    let ci: u64 = 0
+    while ci < model.cameras.len() {
+        cam_obj_idx.push(find_object_index_by_name(e, model.cameras[ci].name))
+        ci = ci + 1u64
+    }
+    let light_obj_idx = Vec.new<Option<u64>>()
+    let li: u64 = 0
+    while li < model.lights.len() {
+        light_obj_idx.push(find_object_index_by_name(e, model.lights[li].name))
+        li = li + 1u64
+    }
+    let skin_arm_idx = Vec.new<Option<u64>>()
+    let si: u64 = 0
+    while si < model.skins.len() {
+        skin_arm_idx.push(find_object_index_by_name(e, model.skins[si].name))
+        si = si + 1u64
+    }
+    let mesh_data_idx = Vec.new<Option<u64>>()
+    mi = 0
+    while mi < mesh_obj_idx.len() {
+        let found: Option<u64> = .None
+        match mesh_obj_idx[mi] {
+            .Some(oi) => {
+                let o = e.doc.objects[oi]
+                if o.data_kind == ba_commands.dom.Kind.Mesh {
+                    found = find_mesh_index_by_id(e, o.data_id)
+                }
+            }
+            .None => {}
+        }
+        mesh_data_idx.push(found)
+        mi = mi + 1u64
+    }
+    let mesh_series = Vec.new<Vec<[f32; 12]>>()
+    mi = 0
+    while mi < model.meshes.len() {
+        mesh_series.push(Vec.new<[f32; 12]>())
+        mi = mi + 1u64
+    }
+    let cam_series = Vec.new<Vec<[f32; 12]>>()
+    ci = 0
+    while ci < model.cameras.len() {
+        cam_series.push(Vec.new<[f32; 12]>())
+        ci = ci + 1u64
+    }
+    let light_series = Vec.new<Vec<[f32; 12]>>()
+    li = 0
+    while li < model.lights.len() {
+        light_series.push(Vec.new<[f32; 12]>())
+        li = li + 1u64
+    }
+    let bone_series = Vec.new<Vec<Vec<[f32; 12]>>>()
+    si = 0
+    while si < model.skins.len() {
+        let inner = Vec.new<Vec<[f32; 12]>>()
+        let ji: u64 = 0
+        while ji < model.skins[si].joints.len() {
+            inner.push(Vec.new<[f32; 12]>())
+            ji = ji + 1u64
+        }
+        bone_series.push(move inner)
+        si = si + 1u64
+    }
+    let morph_series = Vec.new<Vec<Vec<f32>>>()
+    mi = 0
+    while mi < model.meshes.len() {
+        let inner = Vec.new<Vec<f32>>()
+        let ti: u64 = 0
+        while ti < model.meshes[mi].morph_targets.len() {
+            inner.push(Vec.new<f32>())
+            ti = ti + 1u64
+        }
+        morph_series.push(move inner)
+        mi = mi + 1u64
+    }
+    let default_affine: [f32; 12] = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]
+    let f = span.0
+    while f <= span.1 {
+        if f < I32_MIN_I64 || f > I32_MAX_I64 {
+            e.doc = saved_doc
+            e.doc_gen = saved_gen
+            e.eval_dirty = saved_eval
+            return .Err(ba_commands.jv.err_val("frame range is outside i32"))
+        }
+        let fi = f.to_i32()
+        ba_commands.dom.apply_animation_at_frame(mut e, fi, 0.0f32)
+        mi = 0
+        while mi < mesh_obj_idx.len() {
+            match mesh_obj_idx[mi] {
+                .Some(oi) => {
+                    let o = e.doc.objects[oi].clone()
+                    mesh_series[mi].push(object_affine(e, o))
+                }
+                .None => mesh_series[mi].push(default_affine),
+            }
+            mi = mi + 1u64
+        }
+        ci = 0
+        while ci < cam_obj_idx.len() {
+            match cam_obj_idx[ci] {
+                .Some(oi) => {
+                    let o = e.doc.objects[oi].clone()
+                    cam_series[ci].push(object_affine(e, o))
+                }
+                .None => cam_series[ci].push(default_affine),
+            }
+            ci = ci + 1u64
+        }
+        li = 0
+        while li < light_obj_idx.len() {
+            match light_obj_idx[li] {
+                .Some(oi) => {
+                    let o = e.doc.objects[oi].clone()
+                    light_series[li].push(object_affine(e, o))
+                }
+                .None => light_series[li].push(default_affine),
+            }
+            li = li + 1u64
+        }
+        si = 0
+        while si < model.skins.len() {
+            let arm_world_opt: Option<ba_commands.math.Mat4> = .None
+            match skin_arm_idx[si] {
+                .Some(oi) => {
+                    let aobj = e.doc.objects[oi].clone()
+                    arm_world_opt = .Some(object_world_matrix(e, aobj))
+                }
+                .None => {}
+            }
+            let ji: u64 = 0
+            while ji < model.skins[si].joints.len() {
+                let jt = model.skins[si].joints[ji]
+                let rest_world = bone_rest_matrix(jt.head, jt.tail)
+                let sampled = rest_world
+                match skin_arm_idx[si] {
+                    .Some(oi) => {
+                        let aobj = e.doc.objects[oi].clone()
+                        let pb_found = false
+                        let pb_matrix: [f32; 16] = [0.0f32; 16]
+                        let pj: u64 = 0
+                        while pj < aobj.pose_bones.len() {
+                            if aobj.pose_bones[pj].name == jt.name {
+                                pb_matrix = aobj.pose_bones[pj].matrix
+                                pb_found = true
+                                break
+                            }
+                            pj = pj + 1u64
+                        }
+                        let valid = pb_found
+                        if valid {
+                            if pb_matrix[0u64] == 0.0f32 && pb_matrix[5u64] == 0.0f32 && pb_matrix[10u64] == 0.0f32 {
+                                valid = false
+                            }
+                        }
+                        if valid {
+                            let aw = match arm_world_opt {
+                                .Some(v) => v,
+                                .None => ba_commands.math.Mat4.identity(),
+                            }
+                            let local_m = ba_commands.math.Mat4.from_cols_f32(pb_matrix)
+                            sampled = ba_commands.math.Mat4.mul(aw, local_m)
+                        }
+                    }
+                    .None => {}
+                }
+                bone_series[si][ji].push(ba_commands.math.Mat4.to_affine(sampled))
+                ji = ji + 1u64
+            }
+            si = si + 1u64
+        }
+        mi = 0
+        while mi < mesh_data_idx.len() {
+            let ti: u64 = 0
+            while ti < model.meshes[mi].morph_targets.len() {
+                let tname = model.meshes[mi].morph_targets[ti].name
+                let val: f32 = 0.0f32
+                match mesh_data_idx[mi] {
+                    .Some(mdi) => {
+                        let md = e.doc.meshes[mdi]
+                        let ki: u64 = 0
+                        while ki < md.shape_keys.len() {
+                            if md.shape_keys[ki].name == tname {
+                                val = md.shape_keys[ki].value
+                                break
+                            }
+                            ki = ki + 1u64
+                        }
+                    }
+                    .None => {}
+                }
+                morph_series[mi][ti].push(val)
+                ti = ti + 1u64
+            }
+            mi = mi + 1u64
+        }
+        f = f + 1i64
+    }
+    e.doc = saved_doc
+    e.doc_gen = saved_gen
+    e.eval_dirty = saved_eval
+    let motions = Vec.new<ba_commands.assets.model.Motion>()
+    let mesh_ok = Vec.new<bool>()
+    mi = 0
+    while mi < mesh_series.len() {
+        mesh_ok.push(true)
+        mi = mi + 1u64
+    }
+    let cam_ok = Vec.new<bool>()
+    ci = 0
+    while ci < cam_series.len() {
+        cam_ok.push(true)
+        ci = ci + 1u64
+    }
+    let light_ok = Vec.new<bool>()
+    li = 0
+    while li < light_series.len() {
+        light_ok.push(true)
+        li = li + 1u64
+    }
+    let skin_ok = Vec.new<bool>()
+    si = 0
+    while si < bone_series.len() {
+        skin_ok.push(true)
+        si = si + 1u64
+    }
+    let morph_ok = Vec.new<bool>()
+    mi = 0
+    while mi < morph_series.len() {
+        morph_ok.push(true)
+        mi = mi + 1u64
+    }
+    mi = 0
+    while mi < mesh_obj_idx.len() {
+        match mesh_obj_idx[mi] {
+            .None => mesh_ok[mi] = false,
+            .Some(_) => {}
+        }
+        mi = mi + 1u64
+    }
+    ci = 0
+    while ci < cam_obj_idx.len() {
+        match cam_obj_idx[ci] {
+            .None => cam_ok[ci] = false,
+            .Some(_) => {}
+        }
+        ci = ci + 1u64
+    }
+    li = 0
+    while li < light_obj_idx.len() {
+        match light_obj_idx[li] {
+            .None => light_ok[li] = false,
+            .Some(_) => {}
+        }
+        li = li + 1u64
+    }
+    si = 0
+    while si < skin_arm_idx.len() {
+        match skin_arm_idx[si] {
+            .None => skin_ok[si] = false,
+            .Some(_) => {}
+        }
+        si = si + 1u64
+    }
+    mi = 0
+    while mi < mesh_data_idx.len() {
+        match mesh_data_idx[mi] {
+            .None => morph_ok[mi] = false,
+            .Some(_) => {}
+        }
+        mi = mi + 1u64
+    }
+    mi = 0
+    while mi < mesh_series.len() {
+        let s = mesh_series[mi]
+        let sv = s.view_of()
+        if mesh_ok[mi] && s.len() == frame_count && frame_count >= 2u64 && !affine_still(sv) {
+            let m = ba_commands.assets.model.Motion { animation: 0u64, target: .Mesh { index: mi }, first_frame: first_frame, transforms: s.clone() }
+            motions.push(move m)
+        }
+        mi = mi + 1u64
+    }
+    ci = 0
+    while ci < cam_series.len() {
+        let s = cam_series[ci]
+        let sv = s.view_of()
+        if cam_ok[ci] && s.len() == frame_count && frame_count >= 2u64 && !affine_still(sv) {
+            let m = ba_commands.assets.model.Motion { animation: 0u64, target: .Camera { index: ci }, first_frame: first_frame, transforms: s.clone() }
+            motions.push(move m)
+        }
+        ci = ci + 1u64
+    }
+    li = 0
+    while li < light_series.len() {
+        let s = light_series[li]
+        let sv = s.view_of()
+        if light_ok[li] && s.len() == frame_count && frame_count >= 2u64 && !affine_still(sv) {
+            let m = ba_commands.assets.model.Motion { animation: 0u64, target: .Light { index: li }, first_frame: first_frame, transforms: s.clone() }
+            motions.push(move m)
+        }
+        li = li + 1u64
+    }
+    let bone_motions = Vec.new<ba_commands.assets.model.BoneMotion>()
+    si = 0
+    while si < bone_series.len() {
+        let ji: u64 = 0
+        while ji < bone_series[si].len() {
+            let s = bone_series[si][ji]
+            let sv = s.view_of()
+            if skin_ok[si] && s.len() == frame_count && frame_count >= 2u64 && !affine_still(sv) {
+                let bm = ba_commands.assets.model.BoneMotion { animation: 0u64, skin: si, joint: ji, first_frame: first_frame, transforms: s.clone() }
+                bone_motions.push(move bm)
+            }
+            ji = ji + 1u64
+        }
+        si = si + 1u64
+    }
+    let morph_motions = Vec.new<ba_commands.assets.model.MorphMotion>()
+    mi = 0
+    while mi < morph_series.len() {
+        let ti: u64 = 0
+        while ti < morph_series[mi].len() {
+            let s = morph_series[mi][ti]
+            if morph_ok[mi] && s.len() == frame_count && frame_count >= 2u64 {
+                let still = true
+                let k: u64 = 1u64
+                while k < s.len() {
+                    if std.f32.abs(s[k - 1u64] - s[k]) > 1.0e-5f32 {
+                        still = false
+                        break
+                    }
+                    k = k + 1u64
+                }
+                if !still {
+                    let mm = ba_commands.assets.model.MorphMotion { animation: 0u64, mesh: mi, target: ti, first_frame: first_frame, weights: s.clone() }
+                    morph_motions.push(move mm)
+                }
+            }
+            ti = ti + 1u64
+        }
+        mi = mi + 1u64
+    }
+    let moving = motions.len() > 0u64 || bone_motions.len() > 0u64 || morph_motions.len() > 0u64
+    if moving {
+        let anims = Vec.new<str>()
+        anims.push("Animation")
+        model.animations = move anims
+        model.motions = move motions
+        model.bone_motions = move bone_motions
+        model.morph_motions = move morph_motions
+    }
+    .Ok(moving)
+}
+
+pub struct TreeBuilder {
+    pub nodes: Vec<ba_commands.dom.ShaderNode>
+    pub links: Vec<ba_commands.dom.ShaderLink>
+    pub next_node: u64
+    pub next_sock: u64
+}
+
+pub fn TreeBuilder.new() -> TreeBuilder {
+    TreeBuilder {
+        nodes: Vec.new<ba_commands.dom.ShaderNode>(),
+        links: Vec.new<ba_commands.dom.ShaderLink>(),
+        next_node: 1u64,
+        next_sock: 1u64,
+    }
+}
+
+pub fn TreeBuilder.add_node(mut b: TreeBuilder, bl_idname: str, name: str, loc: [f32; 2]) -> u64 {
+    let id = b.next_node
+    b.next_node = id + 1u64
+    let n = ba_commands.dom.ShaderNode.new(id, name, bl_idname)
+    n.location = loc
+    b.nodes.push(move n)
+    id
+}
+
+pub fn TreeBuilder.add_input(mut b: TreeBuilder, node_id: u64, name: str, ident: str, ty: str, default_val: std.json.Value) -> u64 {
+    let n = b.nodes.len()
+    let i: u64 = 0
+    while i < n {
+        if b.nodes[i].id == node_id {
+            break
+        }
+        i = i + 1u64
+    }
+    if i >= n {
+        return 0u64
+    }
+    let sid = b.next_sock
+    b.next_sock = sid + 1u64
+    let s = ba_commands.dom.ShaderSocket.new(sid, name, ident, ty, false)
+    s.default_value = default_val.clone()
+    b.nodes[i].inputs.push(move s)
+    sid
+}
+
+pub fn TreeBuilder.add_output(mut b: TreeBuilder, node_id: u64, name: str, ident: str, ty: str) -> u64 {
+    let n = b.nodes.len()
+    let i: u64 = 0
+    while i < n {
+        if b.nodes[i].id == node_id {
+            break
+        }
+        i = i + 1u64
+    }
+    if i >= n {
+        return 0u64
+    }
+    let sid = b.next_sock
+    b.next_sock = sid + 1u64
+    let s = ba_commands.dom.ShaderSocket.new(sid, name, ident, ty, true)
+    s.default_value = ba_commands.jv.null_v()
+    b.nodes[i].outputs.push(move s)
+    sid
+}
+
+pub fn TreeBuilder.link(mut b: TreeBuilder, src_node: u64, src_socket: str, src_index: u32, dst_node: u64, dst_socket: str, dst_index: u32) {
+    let l = ba_commands.dom.ShaderLink.new(src_node, src_socket, src_index, dst_node, dst_socket, dst_index)
+    b.links.push(move l)
+}
+
+pub fn TreeBuilder.set_input(mut b: TreeBuilder, node_id: u64, input_name: str, val: std.json.Value) {
+    let n = b.nodes.len()
+    let i: u64 = 0
+    while i < n {
+        if b.nodes[i].id == node_id {
+            let sn = b.nodes[i].inputs.len()
+            let si: u64 = 0
+            while si < sn {
+                let s = b.nodes[i].inputs[si]
+                if s.name == input_name || s.identifier == input_name {
+                    b.nodes[i].inputs[si].default_value = val.clone()
+                    return
+                }
+                si = si + 1u64
+            }
+            return
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn TreeBuilder.set_input_if_exists(mut b: TreeBuilder, node_id: u64, input_name: str, val: std.json.Value) -> bool {
+    let n = b.nodes.len()
+    let i: u64 = 0
+    while i < n {
+        if b.nodes[i].id == node_id {
+            let sn = b.nodes[i].inputs.len()
+            let si: u64 = 0
+            while si < sn {
+                let s = b.nodes[i].inputs[si]
+                if s.name == input_name || s.identifier == input_name {
+                    b.nodes[i].inputs[si].default_value = val.clone()
+                    return true
+                }
+                si = si + 1u64
+            }
+            return false
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn TreeBuilder.set_node_prop(mut b: TreeBuilder, node_id: u64, key: str, val: std.json.Value) {
+    let n = b.nodes.len()
+    let i: u64 = 0
+    while i < n {
+        if b.nodes[i].id == node_id {
+            let k = key.clone()
+            let v = val.clone()
+            b.nodes[i].props.insert(move k, move v)
+            return
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn TreeBuilder.set_node_image(mut b: TreeBuilder, node_id: u64, image_name: str) {
+    let n = b.nodes.len()
+    let i: u64 = 0
+    while i < n {
+        if b.nodes[i].id == node_id {
+            b.nodes[i].image = .Some(image_name.clone())
+            return
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn TreeBuilder.finish(move b: TreeBuilder, id: u64, name: str) -> ba_commands.dom.NodeTreeData {
+    let t = ba_commands.dom.NodeTreeData.new(id, name, "ShaderNodeTree")
+    t.nodes = b.nodes
+    t.links = b.links
+    t
+}
+
+priv fn add_principled_sockets(mut b: TreeBuilder, pid: u64) {
+    b.add_input(pid, "Base Color", "Base Color", "NodeSocketColor", ba_commands.jv.f64_4_v([0.8f64, 0.8f64, 0.8f64, 1.0f64]))
+    b.add_input(pid, "Metallic", "Metallic", "NodeSocketFloat", ba_commands.jv.f64_v(0.0f64))
+    b.add_input(pid, "Roughness", "Roughness", "NodeSocketFloat", ba_commands.jv.f64_v(0.5f64))
+    b.add_input(pid, "IOR", "IOR", "NodeSocketFloat", ba_commands.jv.f64_v(1.45f64))
+    b.add_input(pid, "Alpha", "Alpha", "NodeSocketFloat", ba_commands.jv.f64_v(1.0f64))
+    b.add_input(pid, "Normal", "Normal", "NodeSocketVector", ba_commands.jv.f32_3_v([0.0f32, 0.0f32, 0.0f32]))
+    b.add_input(pid, "Emission Color", "Emission Color", "NodeSocketColor", ba_commands.jv.f64_4_v([0.0f64, 0.0f64, 0.0f64, 1.0f64]))
+    b.add_input(pid, "Emission Strength", "Emission Strength", "NodeSocketFloat", ba_commands.jv.f64_v(0.0f64))
+    b.add_input(pid, "Coat Weight", "Coat Weight", "NodeSocketFloat", ba_commands.jv.f64_v(0.0f64))
+    b.add_input(pid, "Coat Roughness", "Coat Roughness", "NodeSocketFloat", ba_commands.jv.f64_v(0.03f64))
+    b.add_input(pid, "Transmission Weight", "Transmission Weight", "NodeSocketFloat", ba_commands.jv.f64_v(0.0f64))
+    b.add_input(pid, "Sheen Weight", "Sheen Weight", "NodeSocketFloat", ba_commands.jv.f64_v(0.0f64))
+    b.add_input(pid, "Sheen Tint", "Sheen Tint", "NodeSocketColor", ba_commands.jv.f64_4_v([1.0f64, 1.0f64, 1.0f64, 1.0f64]))
+    b.add_input(pid, "Sheen Roughness", "Sheen Roughness", "NodeSocketFloat", ba_commands.jv.f64_v(0.5f64))
+    b.add_input(pid, "Specular IOR Level", "Specular IOR Level", "NodeSocketFloat", ba_commands.jv.f64_v(0.5f64))
+    b.add_input(pid, "Specular Tint", "Specular Tint", "NodeSocketColor", ba_commands.jv.f64_4_v([1.0f64, 1.0f64, 1.0f64, 1.0f64]))
+    b.add_input(pid, "Anisotropic", "Anisotropic", "NodeSocketFloat", ba_commands.jv.f64_v(0.0f64))
+    b.add_input(pid, "Anisotropic Rotation", "Anisotropic Rotation", "NodeSocketFloat", ba_commands.jv.f64_v(0.0f64))
+    b.add_input(pid, "Dispersion", "Dispersion", "NodeSocketFloat", ba_commands.jv.f64_v(0.0f64))
+    let _ = b.add_output(pid, "BSDF", "BSDF", "NodeSocketShader")
+}
+
+priv fn add_image_node(mut b: TreeBuilder, image_name: str, loc: [f32; 2]) -> u64 {
+    let id = b.add_node("ShaderNodeTexImage", "Image Texture", loc)
+    b.set_node_image(id, image_name)
+    b.add_input(id, "Vector", "Vector", "NodeSocketVector", ba_commands.jv.f32_3_v([0.0f32, 0.0f32, 0.0f32]))
+    b.add_output(id, "Color", "Color", "NodeSocketColor")
+    b.add_output(id, "Alpha", "Alpha", "NodeSocketFloat")
+    id
+}
+
+priv fn wire_uv_transform(mut b: TreeBuilder, tex_node: u64, slot_key: str, mat: ba_commands.assets.model.Material, loc: [f32; 2]) {
+    let tc = match mat.tex_coords.get_cloned(slot_key) {
+        .Some(v) => v,
+        .None => 0u32,
+    }
+    let tr_opt = mat.uv_transforms.get_cloned(slot_key)
+    let has_tr = match tr_opt {
+        .Some(_) => true,
+        .None => false,
+    }
+    if tc == 0u32 && !has_tr {
+        return
+    }
+    let src_node: u64 = 0u64
+    let src_out: str = "UV"
+    if tc > 0u32 {
+        let uv_name = "UVMap.${ba_commands.jv.fmt_u64_pad(tc.to_u64(), 3u64)}"
+        let uid = b.add_node("ShaderNodeUVMap", uv_name, [loc[0u64] - 450.0f32, loc[1u64]])
+        b.add_output(uid, "UV", "UV", "NodeSocketVector")
+        src_node = uid
+        src_out = "UV"
+    } else {
+        let cid = b.add_node("ShaderNodeTexCoord", "Texture Coordinate", [loc[0u64] - 450.0f32, loc[1u64]])
+        b.add_output(cid, "UV", "UV", "NodeSocketVector")
+        src_node = cid
+        src_out = "UV"
+    }
+    match tr_opt {
+        .Some(tr) => {
+            let mid = b.add_node("ShaderNodeMapping", "Mapping", [loc[0u64] - 220.0f32, loc[1u64]])
+            b.add_input(mid, "Vector", "Vector", "NodeSocketVector", ba_commands.jv.f32_3_v([0.0f32, 0.0f32, 0.0f32]))
+            b.add_input(mid, "Location", "Location", "NodeSocketVector", ba_commands.jv.f32_3_v([0.0f32, 0.0f32, 0.0f32]))
+            b.add_input(mid, "Rotation", "Rotation", "NodeSocketVector", ba_commands.jv.f32_3_v([0.0f32, 0.0f32, 0.0f32]))
+            b.add_input(mid, "Scale", "Scale", "NodeSocketVector", ba_commands.jv.f32_3_v([1.0f32, 1.0f32, 1.0f32]))
+            b.add_output(mid, "Vector", "Vector", "NodeSocketVector")
+            let sin64 = std.f64.sin(tr.rotation.to_f64())
+            let cos64 = std.f64.cos(tr.rotation.to_f64())
+            let off_x = (tr.offset[0u64].to_f64() + tr.scale[1u64].to_f64() * sin64).to_f32()
+            let off_y = (1.0f64 - tr.offset[1u64].to_f64() - tr.scale[1u64].to_f64() * cos64).to_f32()
+            b.set_input(mid, "Location", ba_commands.jv.f32_3_v([off_x, off_y, 0.0f32]))
+            b.set_input(mid, "Rotation", ba_commands.jv.f32_3_v([0.0f32, 0.0f32, tr.rotation]))
+            b.set_input(mid, "Scale", ba_commands.jv.f32_3_v([tr.scale[0u64], tr.scale[1u64], 1.0f32]))
+            b.link(src_node, src_out, 0u32, mid, "Vector", 0u32)
+            src_node = mid
+            src_out = "Vector"
+        }
+        .None => {}
+    }
+    b.link(src_node, src_out, 0u32, tex_node, "Vector", 0u32)
+}
+
+priv fn json_f32_4(v: std.json.Value) -> [f32; 4] {
+    match json_vec4_f32(v) {
+        .Some(a) => a,
+        .None => [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    }
+}
+
+priv fn json_f32_3(v: std.json.Value) -> [f32; 3] {
+    match json_vec3_f32(v) {
+        .Some(a) => a,
+        .None => [0.0f32, 0.0f32, 0.0f32],
+    }
+}
+
+priv fn wire_vertex_color_build(mut b: TreeBuilder, primal: u64, input_name: str, color: [f32; 4], name: str) {
+    let link_idx: Option<u64> = .None
+    let src_node: u64 = 0u64
+    let src_sock: str = "Color"
+    let ln = b.links.len()
+    let li: u64 = 0
+    while li < ln {
+        let l = b.links[li]
+        if l.dst_node == primal && (l.dst_socket == input_name || l.dst_socket == input_name) {
+            link_idx = .Some(li)
+            src_node = l.src_node
+            src_sock = l.src_socket.clone()
+            break
+        }
+        li = li + 1u64
+    }
+    let color_is_white = color[0u64] == 1.0f32 && color[1u64] == 1.0f32 && color[2u64] == 1.0f32
+    if link_idx.is_none() && color_is_white {
+        let aid = b.add_node("ShaderNodeAttribute", "Color Attribute", [-600.0f32, 480.0f32])
+        b.add_output(aid, "Color", "Color", "NodeSocketColor")
+        b.set_node_prop(aid, "attribute_name", ba_commands.jv.str_v(name))
+        b.link(aid, "Color", 0u32, primal, input_name, 0u32)
+        return
+    }
+    let aid = b.add_node("ShaderNodeAttribute", "Color Attribute", [-600.0f32, 480.0f32])
+    b.add_output(aid, "Color", "Color", "NodeSocketColor")
+    b.set_node_prop(aid, "attribute_name", ba_commands.jv.str_v(name))
+    let mid = b.add_node("ShaderNodeMix", "Color Multiply", [-120.0f32, 420.0f32])
+    b.add_input(mid, "Factor_Float", "Factor_Float", "NodeSocketFloat", ba_commands.jv.f64_v(0.0f64))
+    b.add_input(mid, "Factor_Vector", "Factor_Vector", "NodeSocketVector", ba_commands.jv.f32_3_v([0.0f32, 0.0f32, 0.0f32]))
+    b.add_input(mid, "A_Float", "A_Float", "NodeSocketFloat", ba_commands.jv.f64_v(0.0f64))
+    b.add_input(mid, "B_Float", "B_Float", "NodeSocketFloat", ba_commands.jv.f64_v(0.0f64))
+    b.add_input(mid, "A_Vector", "A_Vector", "NodeSocketVector", ba_commands.jv.f32_3_v([0.0f32, 0.0f32, 0.0f32]))
+    b.add_input(mid, "B_Vector", "B_Vector", "NodeSocketVector", ba_commands.jv.f32_3_v([0.0f32, 0.0f32, 0.0f32]))
+    b.add_input(mid, "A_Color", "A_Color", "NodeSocketColor", ba_commands.jv.f64_4_v([1.0f64, 1.0f64, 1.0f64, 1.0f64]))
+    b.add_input(mid, "B_Color", "B_Color", "NodeSocketColor", ba_commands.jv.f64_4_v([1.0f64, 1.0f64, 1.0f64, 1.0f64]))
+    b.add_output(mid, "Result_Float", "Result_Float", "NodeSocketFloat")
+    b.add_output(mid, "Result_Vector", "Result_Vector", "NodeSocketVector")
+    b.add_output(mid, "Result_Color", "Result_Color", "NodeSocketColor")
+    b.set_node_prop(mid, "data_type", ba_commands.jv.i64_v(2i64))
+    b.set_node_prop(mid, "blend_type", ba_commands.jv.i64_v(2i64))
+    b.set_node_prop(mid, "clamp_factor", ba_commands.jv.i64_v(1i64))
+    b.set_input(mid, "Factor_Float", ba_commands.jv.f64_v(1.0f64))
+    b.set_input(mid, "A_Color", ba_commands.jv.f64_4_v([color[0u64].to_f64(), color[1u64].to_f64(), color[2u64].to_f64(), color[3u64].to_f64()]))
+    b.link(aid, "Color", 0u32, mid, "B_Color", 0u32)
+    match link_idx {
+        .Some(li2) => {
+            match (try b.links.remove(li2)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            b.link(src_node, src_sock, 0u32, mid, "A_Color", 0u32)
+        }
+        .None => {}
+    }
+    b.link(mid, "Result_Color", 0u32, primal, input_name, 0u32)
+}
+
+priv fn resolve_nc_name(idx: u64, image_names: [str], clone_names: [Option<str>], srgb_used: [bool]) -> Option<str> {
+    if idx >= image_names.len() {
+        return .None
+    }
+    if srgb_used[idx] {
+        match clone_names[idx].clone() {
+            .Some(n) => .Some(n),
+            .None => .None,
+        }
+    } else {
+        .Some(image_names[idx].clone())
+    }
+}
+
+priv fn resolve_srgb_name(idx: u64, image_names: [str]) -> Option<str> {
+    if idx >= image_names.len() {
+        return .None
+    }
+    .Some(image_names[idx].clone())
+}
+
+priv fn wire_ext_texture(mut b: TreeBuilder, principled: u64, mat: ba_commands.assets.model.Material, idx_opt: Option<u64>, slot_key: str, bsdf_input: str, is_srgb: bool, y: f32, image_names: [str], clone_names: [Option<str>], srgb_used: [bool]) {
+    match idx_opt {
+        .Some(idx) => {
+            let img_opt = if is_srgb {
+                resolve_srgb_name(idx, image_names)
+            } else {
+                resolve_nc_name(idx, image_names, clone_names, srgb_used)
+            }
+            match img_opt {
+                .Some(img) => {
+                    let nid = add_image_node(mut b, img, [-300.0f32, y])
+                    wire_uv_transform(mut b, nid, slot_key, mat, [-300.0f32, y])
+                    b.link(nid, "Color", 0u32, principled, bsdf_input, 0u32)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+
+priv fn wire_textures_build_real(mut b: TreeBuilder, principled: u64, mat: ba_commands.assets.model.Material, image_names: [str], clone_names: [Option<str>], srgb_used: [bool], mut warnings: Vec<str>) {
+    match mat.texture {
+        .Some(idx) => {
+            match resolve_srgb_name(idx, image_names) {
+                .Some(img) => {
+                    let nid = add_image_node(mut b, img, [-300.0f32, 300.0f32])
+                    wire_uv_transform(mut b, nid, "base_color", mat, [-300.0f32, 300.0f32])
+                    b.link(nid, "Color", 0u32, principled, "Base Color", 0u32)
+                    if mat.alpha_texture {
+                        if mat.alpha_mode == "MASK" {
+                            let mid = b.add_node("ShaderNodeMath", "Alpha Cutoff", [-100.0f32, 220.0f32])
+                            b.add_input(mid, "Value", "Value", "NodeSocketFloat", ba_commands.jv.f64_v(0.0f64))
+                            b.add_input(mid, "Value_001", "Value_001", "NodeSocketFloat", ba_commands.jv.f64_v(0.0f64))
+                            b.add_output(mid, "Value", "Value", "NodeSocketFloat")
+                            b.set_node_prop(mid, "operation", ba_commands.jv.str_v("GREATER_THAN"))
+                            b.set_input(mid, "Value_001", ba_commands.jv.f64_v(ba_commands.math.clamp_f32(mat.alpha_cutoff, 0.0f32, 1.0f32).to_f64()))
+                            b.link(nid, "Alpha", 0u32, mid, "Value", 0u32)
+                            b.link(mid, "Value", 0u32, principled, "Alpha", 0u32)
+                        } else {
+                            b.link(nid, "Alpha", 0u32, principled, "Alpha", 0u32)
+                        }
+                    }
+                    if mat.base_color[0u64] != 1.0f32 || mat.base_color[1u64] != 1.0f32 || mat.base_color[2u64] != 1.0f32 || mat.base_color[3u64] != 1.0f32 {
+                        warnings.push("material '${mat.name}': the base colour factor is not multiplied into its texture")
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let mr_sep_node: u64 = 0u64
+    let mr_packed_idx: u64 = 0u64
+    let has_mr_sep = false
+    match mat.metallic_roughness_texture {
+        .Some(idx) => {
+            match resolve_nc_name(idx, image_names, clone_names, srgb_used) {
+                .Some(img) => {
+                    let nid = add_image_node(mut b, img, [-600.0f32, 0.0f32])
+                    wire_uv_transform(mut b, nid, "metallic_roughness", mat, [-600.0f32, 0.0f32])
+                    let sid = b.add_node("ShaderNodeSeparateColor", "Separate Color", [-300.0f32, 0.0f32])
+                    b.add_input(sid, "Color", "Color", "NodeSocketColor", ba_commands.jv.f64_4_v([0.0f64, 0.0f64, 0.0f64, 1.0f64]))
+                    b.add_output(sid, "Red", "Red", "NodeSocketFloat")
+                    b.add_output(sid, "Green", "Green", "NodeSocketFloat")
+                    b.add_output(sid, "Blue", "Blue", "NodeSocketFloat")
+                    b.set_node_prop(sid, "storage", ba_commands.jv.str_v("NodeCombSepColor"))
+                    b.link(nid, "Color", 0u32, sid, "Color", 0u32)
+                    b.link(sid, "Green", 1u32, principled, "Roughness", 0u32)
+                    b.link(sid, "Blue", 2u32, principled, "Metallic", 0u32)
+                    mr_sep_node = sid
+                    mr_packed_idx = idx
+                    has_mr_sep = true
+                    if mat.metallic != 1.0f32 || mat.roughness != 1.0f32 {
+                        warnings.push("material '${mat.name}': the metallic or roughness factor is not multiplied into its texture")
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    if mat.metallic_roughness_texture.is_none() {
+        match mat.roughness_texture {
+            .Some(idx) => {
+                match resolve_nc_name(idx, image_names, clone_names, srgb_used) {
+                    .Some(img) => {
+                        let nid = add_image_node(mut b, img, [-300.0f32, 80.0f32])
+                        b.link(nid, "Color", 0u32, principled, "Roughness", 0u32)
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        match mat.metallic_texture {
+            .Some(idx) => {
+                match resolve_nc_name(idx, image_names, clone_names, srgb_used) {
+                    .Some(img) => {
+                        let nid = add_image_node(mut b, img, [-300.0f32, -40.0f32])
+                        b.link(nid, "Color", 0u32, principled, "Metallic", 0u32)
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    match mat.alpha_map_texture {
+        .Some(idx) => {
+            match resolve_nc_name(idx, image_names, clone_names, srgb_used) {
+                .Some(img) => {
+                    let nid = add_image_node(mut b, img, [-300.0f32, 180.0f32])
+                    b.link(nid, "Color", 0u32, principled, "Alpha", 0u32)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match mat.occlusion_texture {
+        .Some(idx) => {
+            let gid = b.add_node("ShaderNodeGroup", "glTF Settings", [100.0f32, -450.0f32])
+            b.set_node_prop(gid, "node_tree_name", ba_commands.jv.str_v("glTF Settings"))
+            let gnode_idx: u64 = 0u64
+            let gn = b.nodes.len()
+            while gnode_idx < gn {
+                if b.nodes[gnode_idx].id == gid {
+                    b.nodes[gnode_idx].node_tree = .Some("glTF Settings")
+                    break
+                }
+                gnode_idx = gnode_idx + 1u64
+            }
+            b.add_input(gid, "Occlusion", "Occlusion", "NodeSocketFloat", ba_commands.jv.f64_v(1.0f64))
+            if has_mr_sep && mr_packed_idx == idx {
+                b.link(mr_sep_node, "Red", 0u32, gid, "Occlusion", 0u32)
+            } else {
+                match resolve_nc_name(idx, image_names, clone_names, srgb_used) {
+                    .Some(img) => {
+                        let nid = add_image_node(mut b, img, [-300.0f32, -450.0f32])
+                        wire_uv_transform(mut b, nid, "occlusion", mat, [-300.0f32, -450.0f32])
+                        b.link(nid, "Color", 0u32, gid, "Occlusion", 0u32)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    match mat.normal_texture {
+        .Some(idx) => {
+            match resolve_nc_name(idx, image_names, clone_names, srgb_used) {
+                .Some(img) => {
+                    let nid = add_image_node(mut b, img, [-600.0f32, -300.0f32])
+                    wire_uv_transform(mut b, nid, "normal", mat, [-600.0f32, -300.0f32])
+                    let mid = b.add_node("ShaderNodeNormalMap", "Normal Map", [-300.0f32, -300.0f32])
+                    b.add_input(mid, "Strength", "Strength", "NodeSocketFloat", ba_commands.jv.f64_v(1.0f64))
+                    b.add_input(mid, "Color", "Color", "NodeSocketColor", ba_commands.jv.f64_4_v([0.5f64, 0.5f64, 1.0f64, 1.0f64]))
+                    b.add_output(mid, "Normal", "Normal", "NodeSocketVector")
+                    b.set_node_prop(mid, "storage", ba_commands.jv.str_v("NodeShaderNormalMap"))
+                    let scale = 1.0f32
+                    if mat.normal_scale.is_finite() {
+                        scale = ba_commands.math.clamp_f32(mat.normal_scale, 0.0f32, 10.0f32)
+                    }
+                    b.set_input(mid, "Strength", ba_commands.jv.f64_v(scale.to_f64()))
+                    b.link(nid, "Color", 0u32, mid, "Color", 0u32)
+                    b.link(mid, "Normal", 0u32, principled, "Normal", 0u32)
+                }
+                .None => {}
+            }
+        }
+        .None => {
+            match mat.bump_texture {
+                .Some(idx) => {
+                    match resolve_nc_name(idx, image_names, clone_names, srgb_used) {
+                        .Some(img) => {
+                            let nid = add_image_node(mut b, img, [-600.0f32, -300.0f32])
+                            let bid = b.add_node("ShaderNodeBump", "Bump", [-300.0f32, -300.0f32])
+                            b.add_input(bid, "Height", "Height", "NodeSocketFloat", ba_commands.jv.f64_v(0.0f64))
+                            b.add_output(bid, "Normal", "Normal", "NodeSocketVector")
+                            b.link(nid, "Color", 0u32, bid, "Height", 0u32)
+                            b.link(bid, "Normal", 0u32, principled, "Normal", 0u32)
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    match mat.emissive_texture {
+        .Some(idx) => {
+            match resolve_srgb_name(idx, image_names) {
+                .Some(img) => {
+                    let nid = add_image_node(mut b, img, [-300.0f32, -600.0f32])
+                    wire_uv_transform(mut b, nid, "emissive", mat, [-300.0f32, -600.0f32])
+                    b.link(nid, "Color", 0u32, principled, "Emission Color", 0u32)
+                    if mat.emissive[0u64] != mat.emissive[1u64] || mat.emissive[1u64] != mat.emissive[2u64] {
+                        warnings.push("material '${mat.name}': the emissive factor is not multiplied into its texture")
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    wire_ext_texture(mut b, principled, mat, mat.clearcoat_texture, "clearcoat", "Coat Weight", false, -750.0f32, image_names, clone_names, srgb_used)
+    wire_ext_texture(mut b, principled, mat, mat.clearcoat_roughness_texture, "clearcoat_roughness", "Coat Roughness", false, -850.0f32, image_names, clone_names, srgb_used)
+    wire_ext_texture(mut b, principled, mat, mat.transmission_texture, "transmission", "Transmission Weight", false, -950.0f32, image_names, clone_names, srgb_used)
+    wire_ext_texture(mut b, principled, mat, mat.sheen_color_texture, "sheen_color", "Sheen Tint", true, -1050.0f32, image_names, clone_names, srgb_used)
+    wire_ext_texture(mut b, principled, mat, mat.sheen_roughness_texture, "sheen_roughness", "Sheen Roughness", false, -1150.0f32, image_names, clone_names, srgb_used)
+    wire_ext_texture(mut b, principled, mat, mat.specular_texture, "specular", "Specular IOR Level", false, -1250.0f32, image_names, clone_names, srgb_used)
+    wire_ext_texture(mut b, principled, mat, mat.specular_color_texture, "specular_color", "Specular Tint", true, -1350.0f32, image_names, clone_names, srgb_used)
+}
+
+priv fn set_opt_float(mut b: TreeBuilder, pid: u64, names: [str], val: Option<f32>) {
+    match val {
+        .Some(v) => {
+            if v.is_finite() {
+                let i: u64 = 0
+                while i < names.len() {
+                    if b.set_input_if_exists(pid, names[i], ba_commands.jv.f64_v(v.to_f64())) {
+                        return
+                    }
+                    i = i + 1u64
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn build_material_tree(tree_id: u64, mat: ba_commands.assets.model.Material, image_names: [str], clone_names: [Option<str>], srgb_used: [bool], mut warnings: Vec<str>) -> ba_commands.dom.NodeTreeData {
+    let b = TreeBuilder.new()
+    let pid = b.add_node("ShaderNodeBsdfPrincipled", "Principled BSDF", [0.0f32, 0.0f32])
+    add_principled_sockets(mut b, pid)
+    let oid = b.add_node("ShaderNodeOutputMaterial", "Material Output", [300.0f32, 0.0f32])
+    b.add_input(oid, "Surface", "Surface", "NodeSocketShader", ba_commands.jv.null_v())
+    b.add_input(oid, "Volume", "Volume", "NodeSocketShader", ba_commands.jv.null_v())
+    b.add_input(oid, "Displacement", "Displacement", "NodeSocketVector", ba_commands.jv.f32_3_v([0.0f32, 0.0f32, 0.0f32]))
+    let finite: fn(f32, f32) -> f32 = { v: f32, fb: f32 => if v.is_finite() { v } else { fb } }
+    let color = [
+        ba_commands.math.clamp_f32(finite(mat.base_color[0u64], 0.8f32), 0.0f32, 1.0f32),
+        ba_commands.math.clamp_f32(finite(mat.base_color[1u64], 0.8f32), 0.0f32, 1.0f32),
+        ba_commands.math.clamp_f32(finite(mat.base_color[2u64], 0.8f32), 0.0f32, 1.0f32),
+        ba_commands.math.clamp_f32(finite(mat.base_color[3u64], 1.0f32), 0.0f32, 1.0f32),
+    ]
+    b.set_input(pid, "Base Color", ba_commands.jv.f64_4_v([color[0u64].to_f64(), color[1u64].to_f64(), color[2u64].to_f64(), color[3u64].to_f64()]))
+    b.set_input(pid, "Metallic", ba_commands.jv.f64_v(ba_commands.math.clamp_f32(finite(mat.metallic, 0.0f32), 0.0f32, 1.0f32).to_f64()))
+    b.set_input(pid, "Roughness", ba_commands.jv.f64_v(ba_commands.math.clamp_f32(finite(mat.roughness, 0.5f32), 0.0f32, 1.0f32).to_f64()))
+    b.set_input(pid, "Alpha", ba_commands.jv.f64_v(color[3u64].to_f64()))
+    let emissive = [
+        ba_commands.math.clamp_f32(finite(mat.emissive[0u64], 0.0f32), 0.0f32, 1000000.0f32),
+        ba_commands.math.clamp_f32(finite(mat.emissive[1u64], 0.0f32), 0.0f32, 1000000.0f32),
+        ba_commands.math.clamp_f32(finite(mat.emissive[2u64], 0.0f32), 0.0f32, 1000000.0f32),
+    ]
+    let strength: f32 = 0.0f32
+    if emissive[0u64] > strength {
+        strength = emissive[0u64]
+    }
+    if emissive[1u64] > strength {
+        strength = emissive[1u64]
+    }
+    if emissive[2u64] > strength {
+        strength = emissive[2u64]
+    }
+    if strength > 0.0f32 {
+        let denom = std.f32.max(strength, 1.0f32)
+        let r = emissive[0u64] / denom
+        let g = emissive[1u64] / denom
+        let bl = emissive[2u64] / denom
+        b.set_input(pid, "Emission Color", ba_commands.jv.f64_4_v([r.to_f64(), g.to_f64(), bl.to_f64(), 1.0f64]))
+        b.set_input(pid, "Emission Strength", ba_commands.jv.f64_v(std.f32.max(strength, 1.0f32).to_f64()))
+    }
+    set_opt_float(mut b, pid, ["IOR"], mat.ior)
+    set_opt_float(mut b, pid, ["Coat Weight", "Clearcoat"], mat.clearcoat_factor)
+    set_opt_float(mut b, pid, ["Coat Roughness", "Clearcoat Roughness"], mat.clearcoat_roughness)
+    set_opt_float(mut b, pid, ["Transmission Weight", "Transmission"], mat.transmission_factor)
+    match mat.sheen_color {
+        .Some(sc) => {
+            let peak = 0.0f32
+            if sc[0u64] > peak {
+                peak = sc[0u64]
+            }
+            if sc[1u64] > peak {
+                peak = sc[1u64]
+            }
+            if sc[2u64] > peak {
+                peak = sc[2u64]
+            }
+            if peak > 0.0f32 {
+                set_opt_float(mut b, pid, ["Sheen Weight", "Sheen"], .Some(ba_commands.math.clamp_f32(peak, 0.0f32, 1.0f32)))
+                let nr = ba_commands.math.clamp_f32(sc[0u64] / peak, 0.0f32, 1.0f32)
+                let ng = ba_commands.math.clamp_f32(sc[1u64] / peak, 0.0f32, 1.0f32)
+                let nb = ba_commands.math.clamp_f32(sc[2u64] / peak, 0.0f32, 1.0f32)
+                b.set_input_if_exists(pid, "Sheen Tint", ba_commands.jv.f64_4_v([nr.to_f64(), ng.to_f64(), nb.to_f64(), 1.0f64]))
+            }
+        }
+        .None => {}
+    }
+    set_opt_float(mut b, pid, ["Sheen Roughness"], mat.sheen_roughness)
+    match mat.specular_factor {
+        .Some(f) => {
+            let v = ba_commands.math.clamp_f32(f * 0.5f32, 0.0f32, 1.0f32)
+            set_opt_float(mut b, pid, ["Specular IOR Level", "Specular"], .Some(v))
+        }
+        .None => {}
+    }
+    match mat.specular_color {
+        .Some(sc) => {
+            b.set_input_if_exists(pid, "Specular Tint", ba_commands.jv.f64_4_v([sc[0u64].to_f64(), sc[1u64].to_f64(), sc[2u64].to_f64(), 1.0f64]))
+        }
+        .None => {}
+    }
+    set_opt_float(mut b, pid, ["Anisotropic"], mat.anisotropy_strength)
+    match mat.anisotropy_rotation {
+        .Some(r) => {
+            let v = (r.to_f64() / std.f64.TAU).to_f32()
+            set_opt_float(mut b, pid, ["Anisotropic Rotation"], .Some(v))
+        }
+        .None => {}
+    }
+    set_opt_float(mut b, pid, ["Dispersion"], mat.dispersion)
+    let _surface_linked = false
+    if mat.unlit {
+        let bg = b.add_node("ShaderNodeBackground", "Background", [100.0f32, 250.0f32])
+        b.add_input(bg, "Color", "Color", "NodeSocketColor", ba_commands.jv.f64_4_v([color[0u64].to_f64(), color[1u64].to_f64(), color[2u64].to_f64(), 1.0f64]))
+        b.add_input(bg, "Strength", "Strength", "NodeSocketFloat", ba_commands.jv.f64_v(1.0f64))
+        b.add_output(bg, "Background", "Background", "NodeSocketShader")
+        b.set_input(bg, "Color", ba_commands.jv.f64_4_v([color[0u64].to_f64(), color[1u64].to_f64(), color[2u64].to_f64(), 1.0f64]))
+        b.set_input(bg, "Strength", ba_commands.jv.f64_v(1.0f64))
+        match mat.texture {
+            .Some(idx) => {
+                match resolve_srgb_name(idx, image_names) {
+                    .Some(img) => {
+                        let nid = add_image_node(mut b, img, [-200.0f32, 250.0f32])
+                        b.link(nid, "Color", 0u32, bg, "Color", 0u32)
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        b.link(bg, "Background", 0u32, oid, "Surface", 0u32)
+        _surface_linked = true
+    } else {
+        b.link(pid, "BSDF", 0u32, oid, "Surface", 0u32)
+        _surface_linked = true
+    }
+    let has_vol = match mat.volume_attenuation_distance {
+        .Some(_) => true,
+        .None => match mat.volume_attenuation_color {
+            .Some(_) => true,
+            .None => false,
+        },
+    }
+    if has_vol {
+        let vn = b.add_node("ShaderNodeVolumeAbsorption", "Volume Absorption", [100.0f32, -200.0f32])
+        b.add_input(vn, "Color", "Color", "NodeSocketColor", ba_commands.jv.f64_4_v([1.0f64, 1.0f64, 1.0f64, 1.0f64]))
+        b.add_input(vn, "Density", "Density", "NodeSocketFloat", ba_commands.jv.f64_v(1.0f64))
+        b.add_output(vn, "Volume", "Volume", "NodeSocketShader")
+        let c = match mat.volume_attenuation_color {
+            .Some(cc) => cc,
+            .None => [1.0f32, 1.0f32, 1.0f32],
+        }
+        b.set_input(vn, "Color", ba_commands.jv.f64_4_v([c[0u64].to_f64(), c[1u64].to_f64(), c[2u64].to_f64(), 1.0f64]))
+        let dist = 1.0f32
+        match mat.volume_attenuation_distance {
+            .Some(d) => dist = d,
+            .None => {}
+        }
+        if dist < 1e-6f32 {
+            dist = 1e-6f32
+        }
+        b.set_input(vn, "Density", ba_commands.jv.f64_v((1.0f64 / dist.to_f64())))
+        b.link(vn, "Volume", 0u32, oid, "Volume", 0u32)
+    }
+    wire_textures_build_real(mut b, pid, mat, image_names, clone_names, srgb_used, mut warnings)
+    match mat.vertex_color {
+        .Some(vc_name) => {
+            b.set_input(pid, "Base Color", ba_commands.jv.f64_4_v([color[0u64].to_f64(), color[1u64].to_f64(), color[2u64].to_f64(), color[3u64].to_f64()]))
+            wire_vertex_color_build(mut b, pid, "Base Color", color, vc_name)
+        }
+        .None => {}
+    }
+    let tname = "${mat.name}_nodes"
+    b.finish(tree_id, tname)
+}
+
+priv fn weld_mesh(mut mesh: ba_commands.assets.model.Mesh) {
+    let seen = std.BTreeMap.new<str, u64>()
+    let positions = Vec.new<[f32; 3]>()
+    let remap = Vec.new<u32>()
+    let has_weights = mesh.weights.len() == mesh.positions.len()
+    let n = mesh.positions.len()
+    let idx: u64 = 0
+    while idx < n {
+        let p = mesh.positions[idx]
+        let b0 = if p[0u64] == 0.0f32 { 0u64 } else { std.f64.to_bits(p[0u64].to_f64()) }
+        let b1 = if p[1u64] == 0.0f32 { 0u64 } else { std.f64.to_bits(p[1u64].to_f64()) }
+        let b2 = if p[2u64] == 0.0f32 { 0u64 } else { std.f64.to_bits(p[2u64].to_f64()) }
+        let key = "${b0},${b1},${b2}|"
+        if has_weights {
+            let ws = Vec.new<u64>()
+            let wl = mesh.weights[idx].len()
+            let wi: u64 = 0
+            while wi < wl {
+                let pair = mesh.weights[idx][wi]
+                let qf = std.f64.round(pair.1.to_f64() * 10000.0f64)
+                let q = if qf < 0.0f64 { 0u64 } else { qf.to_u64() }
+                let enc = (pair.0.to_u64() << 32u64) | (q & 0xffffffffu64)
+                ws.push(enc)
+                wi = wi + 1u64
+            }
+            ba_commands.jv.sort_u64(mut ws)
+            let wi2: u64 = 0
+            while wi2 < ws.len() {
+                key = "${key}${ws[wi2]},"
+                wi2 = wi2 + 1u64
+            }
+        }
+        match seen.get_cloned(key) {
+            .Some(dst) => {
+                remap.push(dst.to_u32())
+            }
+            .None => {
+                let dst = positions.len()
+                positions.push(p)
+                seen.insert(move key, dst)
+                remap.push(dst.to_u32())
+            }
+        }
+        idx = idx + 1u64
+    }
+    let new_len = positions.len()
+    if has_weights {
+        let new_weights = Vec.new<Vec<(u32, f32)>>()
+        let i: u64 = 0
+        while i < new_len {
+            new_weights.push(Vec.new<(u32, f32)>())
+            i = i + 1u64
+        }
+        let on = mesh.weights.len()
+        let oi: u64 = 0
+        while oi < on {
+            let dst = remap[oi].to_u64()
+            if dst < new_len && new_weights[dst].len() == 0u64 {
+                let held = mesh.weights[oi].clone()
+                new_weights[dst] = held
+            }
+            oi = oi + 1u64
+        }
+        mesh.weights = new_weights
+    }
+    let mt_n = mesh.morph_targets.len()
+    let ti: u64 = 0
+    while ti < mt_n {
+        let deltas_len = mesh.morph_targets[ti].deltas.len()
+        if deltas_len == n {
+            let new_deltas = Vec.new<[f32; 3]>()
+            let filled = Vec.new<bool>()
+            let k: u64 = 0
+            while k < new_len {
+                new_deltas.push([0.0f32, 0.0f32, 0.0f32])
+                filled.push(false)
+                k = k + 1u64
+            }
+            let old: u64 = 0
+            while old < n {
+                let dst = remap[old].to_u64()
+                if dst < new_len && !filled[dst] {
+                    new_deltas[dst] = mesh.morph_targets[ti].deltas[old]
+                    filled[dst] = true
+                }
+                old = old + 1u64
+            }
+            mesh.morph_targets[ti].deltas = new_deltas
+        }
+        ti = ti + 1u64
+    }
+    mesh.positions = positions
+    let cn = mesh.corners.len()
+    let ci: u64 = 0
+    while ci < cn {
+        let old = mesh.corners[ci].to_u64()
+        mesh.corners[ci] = remap[old]
+        ci = ci + 1u64
+    }
+    let en = mesh.edges.len()
+    let ei: u64 = 0
+    while ei < en {
+        let a = mesh.edges[ei][0u64].to_u64()
+        let b = mesh.edges[ei][1u64].to_u64()
+        mesh.edges[ei][0u64] = remap[a]
+        mesh.edges[ei][1u64] = remap[b]
+        ei = ei + 1u64
+    }
+}
+
+priv fn add_scalar_fcurves(mut action: ba_commands.dom.ActionData, mut e: ba_commands.dom.NativeEngine, path: str, frames: [f64], values: [f32]) {
+    let n = frames.len()
+    if values.len() < n {
+        return
+    }
+    let fid = alloc_id(mut e)
+    let fc = ba_commands.dom.FCurveData.new(fid, path, 0i32)
+    fc.extrapolation = "CONSTANT"
+    let i: u64 = 0
+    while i < n {
+        let kf = ba_commands.dom.KeyframeData.new(frames[i].to_f32(), values[i])
+        kf.interpolation = "BEZIER"
+        kf.handle_left_type = "AUTO_CLAMPED"
+        kf.handle_right_type = "AUTO_CLAMPED"
+        kf.easing = "AUTO"
+        fc.keyframes.push(move kf)
+        i = i + 1u64
+    }
+    action.fcurves.push(move fc)
+}
+
+priv fn add_vec3_fcurves(mut action: ba_commands.dom.ActionData, mut e: ba_commands.dom.NativeEngine, path: str, frames: [f64], values: [[f32; 3]]) {
+    let n = frames.len()
+    if values.len() < n {
+        return
+    }
+    let c: u64 = 0
+    while c < 3u64 {
+        let fid = alloc_id(mut e)
+        let fc = ba_commands.dom.FCurveData.new(fid, path, c.to_i32())
+        fc.extrapolation = "CONSTANT"
+        let i: u64 = 0
+        while i < n {
+            let kf = ba_commands.dom.KeyframeData.new(frames[i].to_f32(), values[i][c])
+            kf.interpolation = "BEZIER"
+            kf.handle_left_type = "AUTO_CLAMPED"
+            kf.handle_right_type = "AUTO_CLAMPED"
+            kf.easing = "AUTO"
+            fc.keyframes.push(move kf)
+            i = i + 1u64
+        }
+        action.fcurves.push(move fc)
+        c = c + 1u64
+    }
+}
+
+priv fn add_vec4_fcurves(mut action: ba_commands.dom.ActionData, mut e: ba_commands.dom.NativeEngine, path: str, frames: [f64], values: [[f32; 4]]) {
+    let n = frames.len()
+    if values.len() < n {
+        return
+    }
+    let c: u64 = 0
+    while c < 4u64 {
+        let fid = alloc_id(mut e)
+        let fc = ba_commands.dom.FCurveData.new(fid, path, c.to_i32())
+        fc.extrapolation = "CONSTANT"
+        let i: u64 = 0
+        while i < n {
+            let kf = ba_commands.dom.KeyframeData.new(frames[i].to_f32(), values[i][c])
+            kf.interpolation = "BEZIER"
+            kf.handle_left_type = "AUTO_CLAMPED"
+            kf.handle_right_type = "AUTO_CLAMPED"
+            kf.easing = "AUTO"
+            fc.keyframes.push(move kf)
+            i = i + 1u64
+        }
+        action.fcurves.push(move fc)
+        c = c + 1u64
+    }
+}
+
+priv fn escape_quotes(s: str) -> str {
+    let n = s.len()
+    let has_quote = false
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == 34u8 {
+            has_quote = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !has_quote {
+        return s.clone()
+    }
+    let out = ""
+    i = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out = "${out}\\\""
+        } else if b < 128u8 {
+            std.text.push_byte(mut out, b)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn mark_srgb(mut flags: Vec<bool>, idx: Option<u64>) {
+    match idx {
+        .Some(i) => {
+            if i < flags.len() {
+                flags[i] = true
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn mark_nc(mut flags: Vec<bool>, idx: Option<u64>) {
+    match idx {
+        .Some(i) => {
+            if i < flags.len() {
+                flags[i] = true
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn pair_contains(pairs: [(u64, u64)], a: u64, b: u64) -> bool {
+    let n = pairs.len()
+    let i: u64 = 0
+    while i < n {
+        if pairs[i].0 == a && pairs[i].1 == b {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn add_action_slot(mut action: ba_commands.dom.ActionData, target_type: str) {
+    let s = ba_commands.dom.ActionSlotData.new(0i32, "Slot")
+    s.target_id_type = target_type.clone()
+    action.slots.push(move s)
+}
+
+priv fn create_materials(mut e: ba_commands.dom.NativeEngine, model: ba_commands.assets.model.Model, image_names: [str], clone_names: [Option<str>], srgb_used: [bool], mut warnings: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let midx: u64 = 0
+    while midx < model.materials.len() {
+        let mat = model.materials[midx]
+        let mname = unique_material_name(e, mat.name, "Material")
+        let mid = alloc_id(mut e)
+        let mdata = ba_commands.dom.MaterialData.new(mid, mname.clone())
+        mdata.use_nodes = true
+        mdata.diffuse_color = mat.base_color
+        mdata.metallic = mat.metallic
+        mdata.roughness = mat.roughness
+        if mat.alpha_mode == "MASK" {
+            mdata.blend_method = "CLIP"
+        } else if mat.alpha_mode == "BLEND" {
+            mdata.blend_method = "BLEND"
+        } else {
+            mdata.blend_method = "OPAQUE"
+        }
+        mdata.alpha_threshold = mat.alpha_cutoff
+        mdata.use_backface_culling = !mat.double_sided
+        let tree_id = alloc_id(mut e)
+        let tree = build_material_tree(tree_id, mat, image_names, clone_names, srgb_used, mut warnings)
+        mdata.node_tree = move tree
+        e.doc.materials.push(move mdata)
+        out.push(mname)
+        midx = midx + 1u64
+    }
+    out
+}
+
+priv fn create_armatures(mut e: ba_commands.dom.NativeEngine, model: ba_commands.assets.model.Model, mut warnings: Vec<str>) -> (Vec<str>, Vec<Vec<str>>, Vec<Vec<ba_commands.math.Mat4>>, u64) {
+    let rig_objs = Vec.new<str>()
+    let rig_bones = Vec.new<Vec<str>>()
+    let rig_rests = Vec.new<Vec<ba_commands.math.Mat4>>()
+    let bone_count: u64 = 0u64
+    let si: u64 = 0
+    while si < model.skins.len() {
+        let skin = model.skins[si]
+        let arm_name = unique_armature_name(e, skin.name, "Armature")
+        let arm_id = alloc_id(mut e)
+        let arm_obj_name = unique_object_name(e, skin.name, "Armature")
+        let arm_obj_id = alloc_id(mut e)
+        let jn = skin.joints.len()
+        let arm_data = ba_commands.dom.ArmatureData.new(arm_id, arm_name.clone())
+        let bone_names = Vec.new<str>()
+        let rest_mats = Vec.new<ba_commands.math.Mat4>()
+        let done = Vec.new<bool>()
+        let k: u64 = 0
+        while k < jn {
+            bone_names.push("")
+            rest_mats.push(ba_commands.math.Mat4.identity())
+            done.push(false)
+            k = k + 1u64
+        }
+        let pending = Vec.new<u64>()
+        k = 0
+        while k < jn {
+            pending.push(k)
+            k = k + 1u64
+        }
+        loop {
+            if pending.len() == 0u64 {
+                break
+            }
+            let before = pending.len()
+            let waiting = Vec.new<u64>()
+            let pi: u64 = 0
+            while pi < pending.len() {
+                let idx = pending[pi]
+                let jt = skin.joints[idx]
+                let ready = true
+                let parent_name: Option<str> = .None
+                match jt.parent {
+                    .Some(p) => {
+                        if p < jn && done[p] {
+                            parent_name = .Some(bone_names[p].clone())
+                        } else {
+                            ready = false
+                        }
+                    }
+                    .None => {}
+                }
+                if !ready {
+                    waiting.push(idx)
+                } else {
+                    let label = jt.name.clone()
+                    if label.len() == 0u64 {
+                        label = "Bone"
+                    }
+                    let bd = ba_commands.dom.BoneData.new(label, jt.head, jt.tail)
+                    bd.parent = parent_name
+                    bd.use_deform = true
+                    bd.use_connect = false
+                    bd.length = ba_commands.math.Vec3.dist(ba_commands.math.Vec3.from_f32(jt.head), ba_commands.math.Vec3.from_f32(jt.tail)).to_f32()
+                    arm_data.bones.push(move bd)
+                    bone_names[idx] = label
+                    rest_mats[idx] = bone_rest_matrix(jt.head, jt.tail)
+                    done[idx] = true
+                    bone_count = bone_count + 1u64
+                }
+                pi = pi + 1u64
+            }
+            if waiting.len() == before {
+                return (rig_objs, rig_bones, rig_rests, bone_count)
+            }
+            pending = waiting
+        }
+        e.doc.armatures.push(move arm_data)
+        let aobj = ba_commands.dom.ObjectData.new(arm_obj_id, arm_obj_name.clone(), "ARMATURE")
+        aobj.data_id = arm_id
+        aobj.data_kind = .Armature
+        let pb_i: u64 = 0
+        while pb_i < bone_names.len() {
+            let pb = ba_commands.dom.PoseBoneData.new(bone_names[pb_i].clone())
+            pb.rotation_mode = "QUATERNION"
+            aobj.pose_bones.push(move pb)
+            pb_i = pb_i + 1u64
+        }
+        e.doc.objects.push(move aobj)
+        rig_objs.push(arm_obj_name)
+        rig_bones.push(bone_names)
+        rig_rests.push(rest_mats)
+        si = si + 1u64
+    }
+    (rig_objs, rig_bones, rig_rests, bone_count)
+}
+
+pub fn build(mut e: ba_commands.dom.NativeEngine, model: ba_commands.assets.model.Model, opts: BuildOptions) -> Result<Built, ba_protocol.CommandError> {
+    let saved_doc = e.doc.clone()
+    let saved_doc_gen = e.doc_gen
+    let saved_auth = e.authored_rev_val
+    let saved_eval = e.eval_dirty
+    let res = build_inner(mut e, model, opts)
+    match res {
+        .Ok(b) => .Ok(b),
+        .Err(err) => {
+            e.doc = saved_doc
+            e.doc_gen = saved_doc_gen
+            e.authored_rev_val = saved_auth
+            e.eval_dirty = saved_eval
+            .Err(err)
+        }
+    }
+}
+
+priv fn build_inner(mut e: ba_commands.dom.NativeEngine, model: ba_commands.assets.model.Model, opts: BuildOptions) -> Result<Built, ba_protocol.CommandError> {
+    let warnings = Vec.new<str>()
+    let created_datablocks: u64 = 0u64
+    let bone_count: u64 = 0u64
+    let tex_count = model.textures.len()
+    let srgb_used = Vec.new<bool>()
+    let non_color_used = Vec.new<bool>()
+    let i: u64 = 0
+    while i < tex_count {
+        srgb_used.push(false)
+        non_color_used.push(false)
+        i = i + 1u64
+    }
+    let mi: u64 = 0
+    while mi < model.materials.len() {
+        let m = model.materials[mi]
+        mark_srgb(mut srgb_used, m.texture)
+        mark_srgb(mut srgb_used, m.emissive_texture)
+        mark_srgb(mut srgb_used, m.sheen_color_texture)
+        mark_srgb(mut srgb_used, m.specular_color_texture)
+        mark_nc(mut non_color_used, m.metallic_roughness_texture)
+        mark_nc(mut non_color_used, m.roughness_texture)
+        mark_nc(mut non_color_used, m.metallic_texture)
+        mark_nc(mut non_color_used, m.bump_texture)
+        mark_nc(mut non_color_used, m.alpha_map_texture)
+        mark_nc(mut non_color_used, m.normal_texture)
+        mark_nc(mut non_color_used, m.occlusion_texture)
+        mark_nc(mut non_color_used, m.clearcoat_texture)
+        mark_nc(mut non_color_used, m.clearcoat_roughness_texture)
+        mark_nc(mut non_color_used, m.transmission_texture)
+        mark_nc(mut non_color_used, m.sheen_roughness_texture)
+        mark_nc(mut non_color_used, m.specular_texture)
+        mi = mi + 1u64
+    }
+    let image_names = Vec.new<str>()
+    i = 0
+    while i < tex_count {
+        let tex = model.textures[i]
+        let tname = unique_image_name(e, tex.name, "Image")
+        let iid = alloc_id(mut e)
+        let img = ba_commands.dom.ImageData.new(iid, tname.clone(), "")
+        img.packed = true
+        img.packed_bytes = tex.bytes.clone()
+        img.file_format = "PNG"
+        img.source = "FILE"
+        if srgb_used[i] {
+            img.colorspace = "sRGB"
+        } else {
+            img.colorspace = "Non-Color"
+        }
+        e.doc.images.push(move img)
+        created_datablocks = created_datablocks + 1u64
+        image_names.push(tname)
+        i = i + 1u64
+    }
+    let clone_names = Vec.new<Option<str>>()
+    i = 0
+    while i < tex_count {
+        clone_names.push(.None)
+        i = i + 1u64
+    }
+    i = 0
+    while i < tex_count {
+        if srgb_used[i] && non_color_used[i] {
+            let base_name = image_names[i].clone()
+            let cname = unique_image_name(e, "${base_name}_NonColor", "Image")
+            let cid = alloc_id(mut e)
+            let cimg = ba_commands.dom.ImageData.new(cid, cname.clone(), "")
+            cimg.packed = true
+            cimg.packed_bytes = model.textures[i].bytes.clone()
+            cimg.file_format = "PNG"
+            cimg.source = "FILE"
+            cimg.colorspace = "Non-Color"
+            e.doc.images.push(move cimg)
+            created_datablocks = created_datablocks + 1u64
+            clone_names[i] = .Some(cname)
+        }
+        i = i + 1u64
+    }
+    let mat_names = create_materials(mut e, model, image_names.view_of(), clone_names.view_of(), srgb_used.view_of(), mut warnings)
+    created_datablocks = created_datablocks + mat_names.len()
+    let rig_tuple = create_armatures(mut e, model, mut warnings)
+    let rig_objects = rig_tuple.0
+    let rig_bones = rig_tuple.1
+    let rig_rests = rig_tuple.2
+    bone_count = bone_count + rig_tuple.3
+    created_datablocks = created_datablocks + rig_objects.len()
+    created_datablocks = created_datablocks + rig_objects.len()
+    let mesh_object_names = Vec.new<str>()
+    let mesh_data_ids = Vec.new<u64>()
+    let mi2: u64 = 0
+    while mi2 < model.meshes.len() {
+        let source = model.meshes[mi2]
+        let mesh = source.clone()
+        let mat4 = ba_commands.assets.model.matrix(mesh.transform)
+        let location = [0.0f32, 0.0f32, 0.0f32]
+        let rotation = [0.0f32, 0.0f32, 0.0f32]
+        let scale = [1.0f32, 1.0f32, 1.0f32]
+        match decompose_matrix(mat4) {
+            .Some(v) => {
+                location = v.0
+                rotation = v.1
+                scale = v.2
+            }
+            .None => {
+                mesh.bake()
+                location = [0.0f32, 0.0f32, 0.0f32]
+                rotation = [0.0f32, 0.0f32, 0.0f32]
+                scale = [1.0f32, 1.0f32, 1.0f32]
+            }
+        }
+        if opts.merge_vertices {
+            weld_mesh(mut mesh)
+            let sr: Result<u64, str> = mesh.sanitize()
+            match sr {
+                .Ok(_) => {}
+                .Err(msg) => return .Err(ba_commands.jv.err_val(msg)),
+            }
+        }
+        let data_name = unique_mesh_name(e, mesh.name, "Mesh")
+        let mesh_id = alloc_id(mut e)
+        let obj_name = unique_object_name(e, mesh.name, "Mesh")
+        let obj_id = alloc_id(mut e)
+        let slot_labels = Vec.new<str>()
+        let slot_map = Vec.new<i32>()
+        let filler: Option<u64> = .None
+        let si3: u64 = 0
+        while si3 < mesh.slots.len() {
+            match mesh.slots[si3] {
+                .Some(idx) => {
+                    if idx < mat_names.len() {
+                        filler = .Some(idx)
+                        break
+                    }
+                }
+                .None => {}
+            }
+            si3 = si3 + 1u64
+        }
+        match filler {
+            .Some(_) => {
+                let allow_merge = opts.merge_material_slots && mesh.variant_materials.len() == 0u64
+                let filler_label = match filler {
+                    .Some(fi) => mat_names[fi].clone(),
+                    .None => "",
+                }
+                let si4: u64 = 0
+                while si4 < mesh.slots.len() {
+                    let label = filler_label.clone()
+                    let has_mat = false
+                    match mesh.slots[si4] {
+                        .Some(idx) => {
+                            if idx < mat_names.len() {
+                                label = mat_names[idx].clone()
+                                has_mat = true
+                            }
+                        }
+                        .None => {}
+                    }
+                    if !has_mat {
+                        label = ""
+                    }
+                    let pos: Option<u64> = .None
+                    if allow_merge && label.len() > 0u64 {
+                        let sl: u64 = 0
+                        while sl < slot_labels.len() {
+                            if slot_labels[sl] == label {
+                                pos = .Some(sl)
+                                break
+                            }
+                            sl = sl + 1u64
+                        }
+                    }
+                    match pos {
+                        .Some(p) => slot_map.push(p.to_i32()),
+                        .None => {
+                            slot_map.push(slot_labels.len().to_i32())
+                            slot_labels.push(label)
+                        }
+                    }
+                    si4 = si4 + 1u64
+                }
+            }
+            .None => {}
+        }
+        let material_indices = Vec.new<i32>()
+        if mesh.face_slots.len() > 0u64 && slot_labels.len() > 0u64 {
+            let fs: u64 = 0
+            while fs < mesh.face_slots.len() {
+                let slot = mesh.face_slots[fs].to_u64()
+                if slot < slot_map.len() {
+                    material_indices.push(slot_map[slot])
+                } else {
+                    material_indices.push(0i32)
+                }
+                fs = fs + 1u64
+            }
+        }
+        let geom = ba_commands.dom.MeshGeometry.empty()
+        geom.positions = mesh.positions.clone()
+        let ei: u64 = 0
+        while ei < mesh.edges.len() {
+            let ed = mesh.edges[ei]
+            geom.edges.push([ed[0u64].to_i32(), ed[1u64].to_i32()])
+            ei = ei + 1u64
+        }
+        let fo: u64 = 0
+        while fo < mesh.face_offsets.len() {
+            geom.face_offsets.push(mesh.face_offsets[fo].to_i32())
+            fo = fo + 1u64
+        }
+        let ci: u64 = 0
+        while ci < mesh.corners.len() {
+            geom.corner_verts.push(mesh.corners[ci].to_i32())
+            ci = ci + 1u64
+        }
+        geom.uvs = mesh.uvs.clone()
+        geom.material_indices = material_indices
+        let corner_count = mesh.corners.len()
+        let (sharp_face, sharp_edge) = shading_for_mesh(mesh)
+        geom.sharp_face = sharp_face.clone()
+        geom.sharp_edge = sharp_edge.clone()
+        if mesh.normals.len() == corner_count {
+            geom.corner_normals = mesh.normals.clone()
+        }
+        let md = ba_commands.dom.MeshData.new(mesh_id, data_name.clone())
+        md.geom = move geom
+        md.materials = slot_labels.clone()
+        if corner_count > 0u64 && mesh.uvs.len() == corner_count {
+            let uvl = ba_commands.dom.UvLayer.new("UVMap")
+            uvl.uvs = mesh.uvs.clone()
+            uvl.active = true
+            uvl.active_render = true
+            md.uv_layers.push(move uvl)
+        }
+        let exi: u64 = 0
+        while exi < mesh.extra_uvs.len() {
+            let nm = mesh.extra_uvs[exi].0.clone()
+            let uvs = mesh.extra_uvs[exi].1.clone()
+            if uvs.len() == corner_count {
+                let uvl = ba_commands.dom.UvLayer.new(nm)
+                uvl.uvs = uvs
+                md.uv_layers.push(move uvl)
+            }
+            exi = exi + 1u64
+        }
+        let coli: u64 = 0
+        while coli < mesh.colors.len() {
+            let nm = mesh.colors[coli].0.clone()
+            let cols = mesh.colors[coli].1.clone()
+            if cols.len() == corner_count {
+                let flat = Vec.new<f32>()
+                let k: u64 = 0
+                while k < cols.len() {
+                    let c = cols[k]
+                    flat.push(c[0u64])
+                    flat.push(c[1u64])
+                    flat.push(c[2u64])
+                    flat.push(c[3u64])
+                    k = k + 1u64
+                }
+                let vals = ba_commands.dom.MeshAttributeValues.Floats { data: flat }
+                let attr = ba_commands.dom.MeshAttribute.new(nm, .Corner, .FloatColor, vals)
+                md.attributes.push(move attr)
+            }
+            coli = coli + 1u64
+        }
+        let cai: u64 = 0
+        while cai < mesh.custom_attrs.len() {
+            let nm = mesh.custom_attrs[cai].0.clone()
+            let width = mesh.custom_attrs[cai].1
+            let vals = mesh.custom_attrs[cai].2.clone()
+            if corner_count > 0u64 && width > 0u64 && width <= 4u64 && vals.len() == corner_count * width {
+                let ty = if width == 1u64 {
+                    ba_commands.dom.MeshAttributeType.Float
+                } else if width == 2u64 {
+                    ba_commands.dom.MeshAttributeType.Float2
+                } else if width == 3u64 {
+                    ba_commands.dom.MeshAttributeType.FloatVector
+                } else {
+                    ba_commands.dom.MeshAttributeType.FloatColor
+                }
+                let mvals = ba_commands.dom.MeshAttributeValues.Floats { data: vals }
+                let attr = ba_commands.dom.MeshAttribute.new(nm, .Corner, ty, mvals)
+                md.attributes.push(move attr)
+            }
+            cai = cai + 1u64
+        }
+        if corner_count > 0u64 && mesh.normals.len() == corner_count {
+            let flat = Vec.new<f32>()
+            let k: u64 = 0
+            while k < mesh.normals.len() {
+                let n = mesh.normals[k]
+                flat.push(n[0u64])
+                flat.push(n[1u64])
+                flat.push(n[2u64])
+                k = k + 1u64
+            }
+            let nvals = ba_commands.dom.MeshAttributeValues.Floats { data: flat }
+            let attr = ba_commands.dom.MeshAttribute.new("custom_normal", .Corner, .FloatVector, nvals)
+            md.attributes.push(move attr)
+        }
+        let base_positions = mesh.positions.clone()
+        if mesh.morph_targets.len() > 0u64 {
+            let basis = ba_commands.dom.ShapeKey.new("Basis")
+            basis.positions = base_positions.clone()
+            basis.value = 0.0f32
+            basis.min_val = 0.0f32
+            basis.max_val = 1.0f32
+            basis.relative_key = ""
+            md.shape_keys.push(move basis)
+            let ti: u64 = 0
+            while ti < mesh.morph_targets.len() {
+                let mt = mesh.morph_targets[ti]
+                if mt.deltas.len() == base_positions.len() {
+                    let sk = ba_commands.dom.ShapeKey.new(mt.name)
+                    sk.value = mt.default_weight
+                    sk.min_val = 0.0f32
+                    sk.max_val = 1.0f32
+                    sk.relative_key = "Basis"
+                    let pos = Vec.new<[f32; 3]>()
+                    let vi: u64 = 0
+                    while vi < base_positions.len() {
+                        let bp = base_positions[vi]
+                        let dl = mt.deltas[vi]
+                        pos.push([bp[0u64] + dl[0u64], bp[1u64] + dl[1u64], bp[2u64] + dl[2u64]])
+                        vi = vi + 1u64
+                    }
+                    sk.positions = pos
+                    md.shape_keys.push(move sk)
+                }
+                ti = ti + 1u64
+            }
+        }
+        if mesh.variant_materials.len() > 0u64 {
+            let vobj = ba_commands.jv.obj()
+            let vi2: u64 = 0
+            while vi2 < mesh.variant_materials.len() {
+                let vname = mesh.variant_materials[vi2].0.clone()
+                let slots = mesh.variant_materials[vi2].1.clone()
+                let arr = ba_commands.jv.arr()
+                let si5: u64 = 0
+                while si5 < slots.len() {
+                    match slots[si5] {
+                        .Some(idx) => {
+                            if idx < mat_names.len() {
+                                ba_commands.jv.push(mut arr, ba_commands.jv.str_v(mat_names[idx].clone()))
+                            } else {
+                                ba_commands.jv.push(mut arr, ba_commands.jv.null_v())
+                            }
+                        }
+                        .None => ba_commands.jv.push(mut arr, ba_commands.jv.null_v()),
+                    }
+                    si5 = si5 + 1u64
+                }
+                ba_commands.jv.set(mut vobj, vname, arr.clone())
+                vi2 = vi2 + 1u64
+            }
+            let vkey = "gltf2_variants"
+            md.idprops.insert(move vkey, move vobj)
+        }
+        e.doc.meshes.push(move md)
+        created_datablocks = created_datablocks + 1u64
+        mesh_data_ids.push(mesh_id)
+        let obj = ba_commands.dom.ObjectData.new(obj_id, obj_name.clone(), "MESH")
+        obj.data_id = mesh_id
+        obj.data_kind = .Mesh
+        obj.location = location
+        obj.rotation_mode = "XYZ"
+        obj.rotation_euler = rotation
+        obj.scale = scale
+        obj.material_slots = slot_labels.clone()
+        match mesh.skin {
+            .Some(skin_idx) => {
+                if skin_idx < rig_objects.len() && skin_idx < rig_bones.len() {
+                    let weights = mesh.weights.clone()
+                    let bn = rig_bones[skin_idx].len()
+                    let groups = Vec.new<Vec<(u32, f32)>>()
+                    let gi: u64 = 0
+                    while gi < bn {
+                        groups.push(Vec.new<(u32, f32)>())
+                        gi = gi + 1u64
+                    }
+                    let vi3: u64 = 0
+                    while vi3 < weights.len() {
+                        let held = weights[vi3].clone()
+                        let hi: u64 = 0
+                        while hi < held.len() {
+                            let pair = held[hi]
+                            let jid = pair.0.to_u64()
+                            if jid < groups.len() {
+                                let w = ba_commands.math.clamp_f32(pair.1, 0.0f32, 1.0f32)
+                                groups[jid].push((vi3.to_u32(), w))
+                            }
+                            hi = hi + 1u64
+                        }
+                        vi3 = vi3 + 1u64
+                    }
+                    gi = 0
+                    while gi < groups.len() {
+                        if groups[gi].len() > 0u64 {
+                            let vg = ba_commands.dom.VertexGroup.new(rig_bones[skin_idx][gi].clone(), gi.to_u32())
+                            vg.weights = groups[gi].clone()
+                            obj.vertex_groups.push(move vg)
+                        }
+                        gi = gi + 1u64
+                    }
+                    let mod_id = alloc_id(mut e)
+                    let md2 = ba_commands.dom.ModifierData.new(mod_id, "Armature", "ARMATURE")
+                    md2.object = .Some(rig_objects[skin_idx].clone())
+                    md2.show_viewport = true
+                    md2.show_render = true
+                    md2.show_in_editmode = true
+                    obj.modifiers.push(move md2)
+                }
+            }
+            .None => {}
+        }
+        e.doc.objects.push(move obj)
+        created_datablocks = created_datablocks + 1u64
+        mesh_object_names.push(obj_name)
+        mi2 = mi2 + 1u64
+    }
+    let object_names = Vec.new<str>()
+    let oi2: u64 = 0
+    while oi2 < mesh_object_names.len() {
+        object_names.push(mesh_object_names[oi2].clone())
+        oi2 = oi2 + 1u64
+    }
+    oi2 = 0
+    while oi2 < rig_objects.len() {
+        object_names.push(rig_objects[oi2].clone())
+        oi2 = oi2 + 1u64
+    }
+    let camera_object_names = Vec.new<str>()
+    let ci2: u64 = 0
+    while ci2 < model.cameras.len() {
+        let cam = model.cameras[ci2]
+        let cname = unique_camera_name(e, cam.name, "Camera")
+        let cid = alloc_id(mut e)
+        let cd = ba_commands.dom.CameraData.new(cid, cname.clone())
+        let finite: fn(f32, f32) -> f32 = { v: f32, fb: f32 => if v.is_finite() && v > 0.0f32 { v } else { fb } }
+        cd.clip_start = finite(cam.near, 0.1f32)
+        let farv = match cam.far {
+            .Some(f) => finite(f, 1.0e12f32),
+            .None => 1.0e12f32,
+        }
+        cd.clip_end = farv
+        match cam.projection {
+            .Orthographic { xmag, ymag } => {
+                cd.cam_type = "ORTHO"
+                let hx = finite(xmag, 1.0f32)
+                let hy = finite(ymag, 1.0f32)
+                cd.ortho_scale = 2.0f32 * std.f32.max(hx, hy)
+            }
+            .Perspective { yfov } => {
+                cd.cam_type = "PERSP"
+                cd.sensor_fit = "VERTICAL"
+                let sensor = if cd.sensor_height.is_finite() && cd.sensor_height > 0.0f32 { cd.sensor_height } else { 24.0f32 }
+                let yf = std.f64.min(finite(yfov, 0.8f32).to_f64(), 3.1f64)
+                let half = yf * 0.5f64
+                let lens = std.f64.max((sensor.to_f64() * 0.5f64) / std.f64.tan(half), 1.0f64)
+                cd.lens = lens.to_f32()
+            }
+        }
+        e.doc.cameras.push(move cd)
+        created_datablocks = created_datablocks + 1u64
+        let obj_name = unique_object_name(e, cam.name, "Camera")
+        let oid = alloc_id(mut e)
+        let obj = ba_commands.dom.ObjectData.new(oid, obj_name.clone(), "CAMERA")
+        obj.data_id = cid
+        obj.data_kind = .Camera
+        let m = ba_commands.assets.model.matrix(cam.transform)
+        match decompose_matrix(m) {
+            .Some(v) => {
+                obj.location = v.0
+                obj.rotation_mode = "XYZ"
+                obj.rotation_euler = v.1
+                obj.scale = v.2
+            }
+            .None => {
+                let t = ba_commands.math.Mat4.translation(m)
+                obj.location = [t.x.to_f32(), t.y.to_f32(), t.z.to_f32()]
+                obj.rotation_mode = "XYZ"
+                obj.rotation_euler = [0.0f32, 0.0f32, 0.0f32]
+                obj.scale = [1.0f32, 1.0f32, 1.0f32]
+            }
+        }
+        e.doc.objects.push(move obj)
+        created_datablocks = created_datablocks + 1u64
+        camera_object_names.push(obj_name)
+        ci2 = ci2 + 1u64
+    }
+    oi2 = 0
+    while oi2 < camera_object_names.len() {
+        object_names.push(camera_object_names[oi2].clone())
+        oi2 = oi2 + 1u64
+    }
+    let light_object_names = Vec.new<str>()
+    let li2: u64 = 0
+    while li2 < model.lights.len() {
+        let light = model.lights[li2]
+        let lname = unique_light_name(e, light.name, "Light")
+        let lid = alloc_id(mut e)
+        let kind_str = match light.kind {
+            .Sun => "SUN",
+            .Point => "POINT",
+            .Area => "AREA",
+            .Spot { inner: _, outer: _ } => "SPOT",
+        }
+        let ld = ba_commands.dom.LightData.new(lid, lname, kind_str)
+        ld.light_type = kind_str
+        let sphere = match light.kind {
+            .Sun => 1.0f64,
+            .Point => 4.0f64 * std.f64.PI,
+            .Area => 4.0f64 * std.f64.PI,
+            .Spot { inner: _, outer: _ } => 4.0f64 * std.f64.PI,
+        }
+        let intensity = if light.intensity.is_finite() { light.intensity.max(0.0f32).to_f64() } else { 1.0f64 }
+        ld.energy = (intensity * sphere / 683.0f64).to_f32()
+        let lcol = light.color
+        if !lcol[0u64].is_finite() { lcol[0u64] = 1.0f32 }
+        if !lcol[1u64].is_finite() { lcol[1u64] = 1.0f32 }
+        if !lcol[2u64].is_finite() { lcol[2u64] = 1.0f32 }
+        if lcol[0u64] < 0.0f32 { lcol[0u64] = 0.0f32 }
+        if lcol[1u64] < 0.0f32 { lcol[1u64] = 0.0f32 }
+        if lcol[2u64] < 0.0f32 { lcol[2u64] = 0.0f32 }
+        ld.color = lcol
+        match light.kind {
+            .Spot { inner, outer } => {
+                if !(outer > 0.0f32 && inner < outer) {
+                    return .Err(ba_commands.jv.err_val("light '${light.name}' has an invalid spot cone"))
+                }
+                let size = std.f64.min(outer.to_f64() * 2.0f64, std.f64.PI).to_f32()
+                ld.spot_size = size
+                let blend = (1.0f64 - std.f64.max(inner.to_f64(), 0.0f64) / outer.to_f64()).to_f32()
+                ld.spot_blend = ba_commands.math.clamp_f32(blend, 0.0f32, 1.0f32)
+            }
+            .Sun => {}
+            .Point => {}
+            .Area => {}
+        }
+        e.doc.lights.push(move ld)
+        created_datablocks = created_datablocks + 1u64
+        let obj_name = unique_object_name(e, light.name, "Light")
+        let oid = alloc_id(mut e)
+        let obj = ba_commands.dom.ObjectData.new(oid, obj_name.clone(), "LIGHT")
+        obj.data_id = lid
+        obj.data_kind = .Light
+        let m = ba_commands.assets.model.matrix(light.transform)
+        match decompose_matrix(m) {
+            .Some(v) => {
+                obj.location = v.0
+                obj.rotation_mode = "XYZ"
+                obj.rotation_euler = v.1
+                obj.scale = v.2
+            }
+            .None => {
+                let t = ba_commands.math.Mat4.translation(m)
+                obj.location = [t.x.to_f32(), t.y.to_f32(), t.z.to_f32()]
+                obj.rotation_mode = "XYZ"
+                obj.rotation_euler = [0.0f32, 0.0f32, 0.0f32]
+                obj.scale = [1.0f32, 1.0f32, 1.0f32]
+            }
+        }
+        e.doc.objects.push(move obj)
+        created_datablocks = created_datablocks + 1u64
+        light_object_names.push(obj_name)
+        li2 = li2 + 1u64
+    }
+    oi2 = 0
+    while oi2 < light_object_names.len() {
+        object_names.push(light_object_names[oi2].clone())
+        oi2 = oi2 + 1u64
+    }
+    let mi3: u64 = 0
+    while mi3 < model.motions.len() {
+        let motion = model.motions[mi3]
+        let obj_name_opt: Option<str> = .None
+        match motion.target {
+            .Mesh { index } => obj_name_opt = mesh_object_names.get_cloned(index),
+            .Camera { index } => obj_name_opt = camera_object_names.get_cloned(index),
+            .Light { index } => obj_name_opt = light_object_names.get_cloned(index),
+        }
+        let obj_name = match obj_name_opt {
+            .Some(n) => n,
+            .None => {
+                mi3 = mi3 + 1u64
+                continue
+            }
+        }
+        let poses = Vec.new<[f32; 3]>()
+        let rots = Vec.new<[f32; 3]>()
+        let scales = Vec.new<[f32; 3]>()
+        let frames = Vec.new<f64>()
+        let prev_rot: Option<[f32; 3]> = .None
+        let ok = true
+        let fi: u64 = 0
+        while fi < motion.transforms.len() {
+            let m = ba_commands.assets.model.matrix(motion.transforms[fi])
+            let dec = decompose_matrix(m)
+            match dec {
+                .Some(v) => {
+                    let r = v.1
+                    match prev_rot {
+                        .Some(pr) => {
+                            let c: u64 = 0
+                            while c < 3u64 {
+                                let angle = r[c].to_f64()
+                                let before = pr[c].to_f64()
+                                let turns = std.f64.round((angle - before) / std.f64.TAU)
+                                r[c] = (angle - turns * std.f64.TAU).to_f32()
+                                c = c + 1u64
+                            }
+                        }
+                        .None => {}
+                    }
+                    prev_rot = .Some(r)
+                    poses.push(v.0)
+                    rots.push(r)
+                    scales.push(v.2)
+                    frames.push(motion.first_frame.to_f64() + fi.to_f64())
+                }
+                .None => {
+                    ok = false
+                    break
+                }
+            }
+            fi = fi + 1u64
+        }
+        if !ok {
+            warnings.push("'${obj_name}': its animation shears and is not imported")
+            mi3 = mi3 + 1u64
+            continue
+        }
+        let label = if motion.animation < model.animations.len() { model.animations[motion.animation].clone() } else { "Animation" }
+        let action_name = unique_action_name(e, "${label}_${obj_name}", "Action")
+        let aid = alloc_id(mut e)
+        let action = ba_commands.dom.ActionData.new(aid, action_name.clone())
+        add_action_slot(mut action, "OBJECT")
+        add_vec3_fcurves(mut action, mut e, "location", frames.view_of(), poses.view_of())
+        add_vec3_fcurves(mut action, mut e, "rotation_euler", frames.view_of(), rots.view_of())
+        add_vec3_fcurves(mut action, mut e, "scale", frames.view_of(), scales.view_of())
+        action.use_fake_user = motion.animation != 0u64
+        action.use_frame_range = true
+        action.frame_start = motion.first_frame.to_f32()
+        if frames.len() > 0u64 {
+            action.frame_end = frames[frames.len() - 1u64].to_f32()
+        }
+        e.doc.actions.push(move action)
+        created_datablocks = created_datablocks + 1u64
+        if motion.animation == 0u64 {
+            match find_object_index_by_name(e, obj_name) {
+                .Some(oi3) => {
+                    e.doc.objects[oi3].action = .Some(ba_commands.dom.BoundAction.new(handle_of(aid, .Action), 0i32))
+                }
+                .None => {}
+            }
+        }
+        mi3 = mi3 + 1u64
+    }
+    let groups = Vec.new<(u64, u64)>()
+    let bi: u64 = 0
+    while bi < model.bone_motions.len() {
+        let bm = model.bone_motions[bi]
+        if !pair_contains(groups.view_of(), bm.animation, bm.skin) {
+            groups.push((bm.animation, bm.skin))
+        }
+        bi = bi + 1u64
+    }
+    let gi2: u64 = 0
+    while gi2 < groups.len() {
+        let anim_idx = groups[gi2].0
+        let skin_idx = groups[gi2].1
+        if skin_idx < rig_objects.len() && skin_idx < model.skins.len() {
+            let arm_obj_name = rig_objects[skin_idx].clone()
+            let arm_bones = rig_bones[skin_idx].clone()
+            let rest_mats = rig_rests[skin_idx].clone()
+            let skin = model.skins[skin_idx]
+            let label = if anim_idx < model.animations.len() { model.animations[anim_idx].clone() } else { "Animation" }
+            let action_name = unique_action_name(e, "${label}_${arm_obj_name}", "Action")
+            let aid = alloc_id(mut e)
+            let action = ba_commands.dom.ActionData.new(aid, action_name.clone())
+            add_action_slot(mut action, "ARMATURE")
+            let bi2: u64 = 0
+            while bi2 < model.bone_motions.len() {
+                let bm = model.bone_motions[bi2]
+                if bm.animation == anim_idx && bm.skin == skin_idx && bm.joint < arm_bones.len() {
+                    let bone_name = arm_bones[bm.joint].clone()
+                    let escaped = escape_quotes(bone_name)
+                    let rest_bone = rest_mats[bm.joint]
+                    let parent_idx = skin.joints[bm.joint].parent
+                    let rest_parent = match parent_idx {
+                        .Some(p) => {
+                            if p < rest_mats.len() { rest_mats[p] } else { ba_commands.math.Mat4.identity() }
+                        }
+                        .None => ba_commands.math.Mat4.identity(),
+                    }
+                    let inv_rest_parent = match ba_commands.math.Mat4.inv(rest_parent) {
+                        .Some(m) => m,
+                        .None => ba_commands.math.Mat4.identity(),
+                    }
+                    let rest_local = ba_commands.math.Mat4.mul(inv_rest_parent, rest_bone)
+                    let rest_local_inv = match ba_commands.math.Mat4.inv(rest_local) {
+                        .Some(m) => m,
+                        .None => ba_commands.math.Mat4.identity(),
+                    }
+                    let parent_bm_idx: Option<u64> = .None
+                    match parent_idx {
+                        .Some(p) => {
+                            let k: u64 = 0
+                            while k < model.bone_motions.len() {
+                                let cand = model.bone_motions[k]
+                                if cand.animation == anim_idx && cand.skin == skin_idx && cand.joint == p {
+                                    parent_bm_idx = .Some(k)
+                                    break
+                                }
+                                k = k + 1u64
+                            }
+                        }
+                        .None => {}
+                    }
+                    let locs = Vec.new<[f32; 3]>()
+                    let quats = Vec.new<[f32; 4]>()
+                    let scls = Vec.new<[f32; 3]>()
+                    let frames = Vec.new<f64>()
+                    let prev_q: Option<[f32; 4]> = .None
+                    let fi: u64 = 0
+                    while fi < bm.transforms.len() {
+                        let w_mat = ba_commands.assets.model.matrix(bm.transforms[fi])
+                        let parent_w = match parent_idx {
+                            .Some(p) => {
+                                match parent_bm_idx {
+                                    .Some(pmi) => {
+                                        let pbm = model.bone_motions[pmi]
+                                        if fi < pbm.transforms.len() {
+                                            ba_commands.assets.model.matrix(pbm.transforms[fi])
+                                        } else {
+                                            if p < rest_mats.len() { rest_mats[p] } else { ba_commands.math.Mat4.identity() }
+                                        }
+                                    }
+                                    .None => {
+                                        if p < rest_mats.len() { rest_mats[p] } else { ba_commands.math.Mat4.identity() }
+                                    }
+                                }
+                            }
+                            .None => ba_commands.math.Mat4.identity(),
+                        }
+                        let inv_parent = match ba_commands.math.Mat4.inv(parent_w) {
+                            .Some(m) => m,
+                            .None => ba_commands.math.Mat4.identity(),
+                        }
+                        let local = ba_commands.math.Mat4.mul(inv_parent, w_mat)
+                        let basis = ba_commands.math.Mat4.mul(rest_local_inv, local)
+                        let dec = decompose_quat_ts(basis)
+                        match dec {
+                            .Some(v) => {
+                                let quat = v.1
+                                match prev_q {
+                                    .Some(pq) => {
+                                        let dot = quat[0u64] * pq[0u64] + quat[1u64] * pq[1u64] + quat[2u64] * pq[2u64] + quat[3u64] * pq[3u64]
+                                        if dot < 0.0f32 {
+                                            quat[0u64] = -quat[0u64]
+                                            quat[1u64] = -quat[1u64]
+                                            quat[2u64] = -quat[2u64]
+                                            quat[3u64] = -quat[3u64]
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                                prev_q = .Some(quat)
+                                locs.push(v.0)
+                                quats.push(quat)
+                                scls.push(v.2)
+                                frames.push(bm.first_frame.to_f64() + fi.to_f64())
+                            }
+                            .None => {}
+                        }
+                        fi = fi + 1u64
+                    }
+                    let loc_path = "pose.bones[\"${escaped}\"].location"
+                    let rot_path = "pose.bones[\"${escaped}\"].rotation_quaternion"
+                    let scl_path = "pose.bones[\"${escaped}\"].scale"
+                    add_vec3_fcurves(mut action, mut e, loc_path, frames.view_of(), locs.view_of())
+                    add_vec4_fcurves(mut action, mut e, rot_path, frames.view_of(), quats.view_of())
+                    add_vec3_fcurves(mut action, mut e, scl_path, frames.view_of(), scls.view_of())
+                }
+                bi2 = bi2 + 1u64
+            }
+            action.use_fake_user = anim_idx != 0u64
+            e.doc.actions.push(move action)
+            created_datablocks = created_datablocks + 1u64
+            if anim_idx == 0u64 {
+                match find_object_index_by_name(e, arm_obj_name) {
+                    .Some(oi3) => {
+                        e.doc.objects[oi3].action = .Some(ba_commands.dom.BoundAction.new(handle_of(aid, .Action), 0i32))
+                    }
+                    .None => {}
+                }
+            }
+        }
+        gi2 = gi2 + 1u64
+    }
+    let mgroups = Vec.new<(u64, u64)>()
+    let mi4: u64 = 0
+    while mi4 < model.morph_motions.len() {
+        let mm = model.morph_motions[mi4]
+        if !pair_contains(mgroups.view_of(), mm.animation, mm.mesh) {
+            mgroups.push((mm.animation, mm.mesh))
+        }
+        mi4 = mi4 + 1u64
+    }
+    let mgi: u64 = 0
+    while mgi < mgroups.len() {
+        let anim_idx = mgroups[mgi].0
+        let mesh_idx = mgroups[mgi].1
+        if mesh_idx < mesh_object_names.len() && mesh_idx < model.meshes.len() {
+            let obj_name = mesh_object_names[mesh_idx].clone()
+            let label = if anim_idx < model.animations.len() { model.animations[anim_idx].clone() } else { "Animation" }
+            let action_name = unique_action_name(e, "${label}_${obj_name}_Key", "Action")
+            let aid = alloc_id(mut e)
+            let action = ba_commands.dom.ActionData.new(aid, action_name.clone())
+            add_action_slot(mut action, "KEY")
+            let mi5: u64 = 0
+            while mi5 < model.morph_motions.len() {
+                let mm = model.morph_motions[mi5]
+                if mm.animation == anim_idx && mm.mesh == mesh_idx && mm.target < model.meshes[mesh_idx].morph_targets.len() {
+                    let tname = model.meshes[mesh_idx].morph_targets[mm.target].name.clone()
+                    let escaped = escape_quotes(tname)
+                    let frames = Vec.new<f64>()
+                    let vals = Vec.new<f32>()
+                    let fi: u64 = 0
+                    while fi < mm.weights.len() {
+                        frames.push(mm.first_frame.to_f64() + fi.to_f64())
+                        vals.push(mm.weights[fi])
+                        fi = fi + 1u64
+                    }
+                    let path = "key_blocks[\"${escaped}\"].value"
+                    add_scalar_fcurves(mut action, mut e, path, frames.view_of(), vals.view_of())
+                }
+                mi5 = mi5 + 1u64
+            }
+            action.use_fake_user = anim_idx != 0u64
+            e.doc.actions.push(move action)
+            created_datablocks = created_datablocks + 1u64
+            if anim_idx == 0u64 {
+                match find_object_index_by_name(e, obj_name) {
+                    .Some(oi3) => {
+                        match e.doc.objects[oi3].action {
+                            .Some(_) => {}
+                            .None => {
+                                e.doc.objects[oi3].action = .Some(ba_commands.dom.BoundAction.new(handle_of(aid, .Action), 0i32))
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        mgi = mgi + 1u64
+    }
+    let built = Built { objects: object_names.clone(), bones: bone_count, datablocks: created_datablocks, warnings: warnings }
+    if object_names.len() > 0u64 {
+        e.doc.selected = object_names.clone()
+        e.doc.active_object = .Some(object_names[0u64].clone())
+    }
+    bump_doc(mut e)
+    .Ok(built)
+}

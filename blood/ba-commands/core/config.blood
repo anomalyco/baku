@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.config
+
+/// config.get: read the session's configuration as a client sees it.
+pub fn handle_get(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    ba_commands.handlers.config.get_result(ctx.config, ctx.state, params)
+}
+
+/// config.set: change the session's configuration, optionally persisting it.
+pub fn handle_set(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let devs: Vec<str> = ba_commands.svc.core.CoreSvc.probe_cycles_devices(ctx.engine.gpu_enabled())
+    let prev_default_engine = ctx.config.default_engine.clone()
+    let applied = match (ba_commands.handlers.config.apply_update(mut ctx.config, mut ctx.state, params, devs.view_of())) {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    }
+    if ba_commands.jv.bool_or(params, "apply_engine", true) {
+        ctx.engine.cycles_device_active = ctx.config.cycles_device.clone()
+        if ctx.config.gpu == ba_protocol.GpuMode.Off {
+            ctx.engine.set_gpu_enabled(false)
+        }
+        if ctx.config.gpu == ba_protocol.GpuMode.On {
+            ctx.engine.set_gpu_enabled(true)
+        }
+        if ctx.config.default_engine != prev_default_engine && (ba_commands.jv.bool_or(params, "apply_default_engine", false) || ba_commands.jv.bool_or(params, "apply_scene_engine", false)) {
+            match (ba_commands.dom.NativeEngine.active_scene(ctx.engine)) {
+                .Ok(_scene) => { ctx.engine.renderer_on = ctx.config.default_engine != "" },
+                .Err(_) => {},
+            }
+        }
+    }
+    Result.Ok(applied)
+}

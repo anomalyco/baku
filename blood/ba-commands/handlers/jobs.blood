@@ -1,0 +1,661 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.handlers.jobs
+
+/// Cap on an explicit `job.wait` `timeout_ms`, the spec's maximum (24 h).
+pub const MAX_WAIT_MS: u64 = 86400000u64
+
+/// Job-control keys an agent may add to any command's params to run it in the
+/// background. They are stripped before the command's own handler sees them.
+@derive(Eq)
+pub struct JobOptions {
+    pub background: bool,
+    pub job_name: Option<str>,
+}
+
+/// Filtering for `job.list`.
+///
+/// `states` accepts one state or a list of states; `cmd` matches the command
+/// name; `limit` is the spec's page size (default 50, maximum 1000).
+pub struct JobFilter {
+    pub states: Option<Vec<str>>,
+    pub cmd: Option<str>,
+    pub limit: Option<u64>,
+}
+
+pub fn JobOptions.default_options() -> JobOptions {
+    JobOptions { background: false, job_name: .None }
+}
+
+pub fn JobFilter.from_params(params: std.json.Value) -> JobFilter {
+    let primary: Option<std.json.Value> = ba_commands.jv.get(params, "state")
+    let state_val: Option<std.json.Value> = match primary {
+        .Some(v) => .Some(v),
+        .None => ba_commands.jv.get(params, "status"),
+    }
+    let states: Option<Vec<str>> = parse_state_filter(state_val)
+    let cmd_raw: Option<str> = ba_commands.jv.str_at(params, "cmd")
+    let cmd_opt: Option<str> = match cmd_raw {
+        .Some(s) => {
+            if s.len() == 0u64 { .None } else { .Some(s) }
+        }
+        .None => .None,
+    }
+    let limit_raw: Option<u64> = ba_commands.jv.u64_at(params, "limit")
+    let limit: u64 = match limit_raw {
+        .Some(n) => {
+            if n > 1000u64 { 1000u64 } else { n }
+        }
+        .None => 50u64,
+    }
+    JobFilter { states: states, cmd: cmd_opt, limit: .Some(limit) }
+}
+
+/// Normalise a job state string; `done`/`error` are accepted as agent-friendly
+/// aliases for `succeeded`/`failed`.
+pub fn normalize_state(state: str) -> str {
+    let low: str = ba_commands.jv.lower(state)
+    let words: Vec<str> = ba_commands.jv.split_ws(low)
+    if words.len() == 0u64 {
+        return ""
+    }
+    let first: str = words[0].clone()
+    if first == "done" || first == "complete" || first == "completed" || first == "ok" || first == "success" || first == "succeeded" {
+        return "succeeded"
+    }
+    if first == "error" || first == "errored" || first == "failed" || first == "failure" {
+        return "failed"
+    }
+    first
+}
+
+/// True for the three terminal job states.
+pub fn is_terminal_state(state: str) -> bool {
+    if state == "succeeded" {
+        return true
+    }
+    if state == "failed" {
+        return true
+    }
+    if state == "cancelled" {
+        return true
+    }
+    false
+}
+
+/// Extract and validate the `job_id` parameter (also accepts `id`).
+pub fn job_id_param(params: std.json.Value) -> Result<str, ba_protocol.CommandError> {
+    let primary: Option<str> = ba_commands.jv.str_at(params, "job_id")
+    let raw: str = match primary {
+        .Some(s) => s,
+        .None => match ba_commands.jv.str_at(params, "id") {
+            .Some(s2) => s2,
+            .None => "",
+        },
+    }
+    let words: Vec<str> = ba_commands.jv.split_ws(raw)
+    if words.len() == 0u64 {
+        return .Err(ba_commands.jv.err_hint(
+            ba_protocol.ErrorCode.ValidationError,
+            "params.job_id: missing required parameter",
+            "Use the job_id returned when the background job was submitted (see job.list)."
+        ))
+    }
+    .Ok(words[0].clone())
+}
+
+/// `job.wait`'s timeout in milliseconds from the explicit `timeout_ms`
+/// parameter, clamped to the spec's 0..=86400000 ms range. Zero polls without
+/// blocking. `.None` means no explicit timeout was supplied: wait until the job
+/// ends (its own budget bounds the wait).
+pub fn wait_timeout_ms(params: std.json.Value) -> Option<u64> {
+    let raw: Option<f64> = ba_commands.jv.f64_at(params, "timeout_ms")
+    match raw {
+        .Some(ms) => {
+            if !std.f64.is_finite(ms) {
+                return .None
+            }
+            let clamped: f64 = std.f64.clamp(ms, 0.0f64, MAX_WAIT_MS.to_f64())
+            let rounded: f64 = std.f64.round(clamped)
+            .Some(rounded.to_u64())
+        }
+        .None => .None,
+    }
+}
+
+pub fn no_such_job(job_id: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_not_found_hint(
+        "Job '${job_id}' does not exist in this process",
+        r#"Start a daemon ('ba daemon start'), submit with "background": true, then 'ba job list'."#
+    )
+}
+
+/// Split job-control keys out of a command's params.
+///
+/// The returned params never contain the control keys (also for synchronous
+/// calls, e.g. `"background": false`), so handlers only see their own params.
+pub fn extract_job_options(params: std.json.Value) -> (JobOptions, std.json.Value) {
+    let background: bool = ba_commands.jv.bool_or(params, "background", false)
+    let job_name: Option<str> = ba_commands.jv.str_at(params, "job_name")
+    let opts: JobOptions = JobOptions { background: background, job_name: job_name }
+    let stripped: std.json.Value = params.clone()
+    let keys: Vec<str> = ba_commands.spec_abi.job_option_keys()
+    for key in keys {
+        ba_commands.jv.remove(mut stripped, key)
+    }
+    (opts, stripped)
+}
+
+pub fn progress_to_json(p: ba_commands.svc.types.JobProgress) -> std.json.Value {
+    let o: std.json.Value = ba_commands.jv.obj()
+    let v1: std.json.Value = ba_commands.jv.str_v(p.stage)
+    ba_commands.jv.set(mut o, "stage", move v1)
+    let v2: std.json.Value = ba_commands.jv.i32_v(p.frame)
+    ba_commands.jv.set(mut o, "frame", move v2)
+    let v3: std.json.Value = ba_commands.jv.i32_v(p.frames_done)
+    ba_commands.jv.set(mut o, "frames_done", move v3)
+    let v4: std.json.Value = ba_commands.jv.i32_v(p.total_frames)
+    ba_commands.jv.set(mut o, "total_frames", move v4)
+    let v5: std.json.Value = ba_commands.jv.u64_v(p.done)
+    ba_commands.jv.set(mut o, "done", move v5)
+    let v6: std.json.Value = ba_commands.jv.u64_v(p.total)
+    ba_commands.jv.set(mut o, "total", move v6)
+    let v7: std.json.Value = ba_commands.jv.f32_v(p.progress)
+    ba_commands.jv.set(mut o, "progress", move v7)
+    o
+}
+
+pub fn job_to_json(j: ba_commands.svc.types.JobInfo) -> std.json.Value {
+    let o: std.json.Value = ba_commands.jv.obj()
+    let v_id: std.json.Value = ba_commands.jv.str_v(j.id)
+    ba_commands.jv.set(mut o, "id", move v_id)
+    let v_jid: std.json.Value = ba_commands.jv.str_v(j.id)
+    ba_commands.jv.set(mut o, "job_id", move v_jid)
+    let v_name: std.json.Value = ba_commands.jv.str_v(j.name)
+    ba_commands.jv.set(mut o, "name", move v_name)
+    let v_cmd: std.json.Value = ba_commands.jv.str_v(j.cmd)
+    ba_commands.jv.set(mut o, "cmd", move v_cmd)
+    let v_kind: std.json.Value = ba_commands.jv.str_v(j.kind)
+    ba_commands.jv.set(mut o, "kind", move v_kind)
+    let v_state: std.json.Value = ba_commands.jv.str_v(j.state)
+    ba_commands.jv.set(mut o, "state", move v_state)
+    let v_qpos: std.json.Value = match j.queue_position {
+        .Some(qp) => ba_commands.jv.u64_v(qp),
+        .None => std.json.Value.Null,
+    }
+    ba_commands.jv.set(mut o, "queue_position", move v_qpos)
+    let v_prog: std.json.Value = ba_commands.jv.f64_v(j.progress.progress.to_f64())
+    ba_commands.jv.set(mut o, "progress", move v_prog)
+    let v_frames_done: std.json.Value = ba_commands.jv.u64_v(j.progress.frames_done.to_u64())
+    ba_commands.jv.set(mut o, "frames_done", move v_frames_done)
+    let v_total_frames: std.json.Value = ba_commands.jv.u64_v(j.progress.total_frames.to_u64())
+    ba_commands.jv.set(mut o, "total_frames", move v_total_frames)
+    let v_frame: std.json.Value = ba_commands.jv.i32_v(j.progress.frame)
+    ba_commands.jv.set(mut o, "frame", move v_frame)
+    let v_stage: std.json.Value = ba_commands.jv.str_v(j.progress.stage)
+    ba_commands.jv.set(mut o, "stage", move v_stage)
+    let v_cancel: std.json.Value = ba_commands.jv.bool_v(j.cancel_requested)
+    ba_commands.jv.set(mut o, "cancel_requested", move v_cancel)
+    let v_sess: std.json.Value = ba_commands.jv.str_v(j.session_id)
+    ba_commands.jv.set(mut o, "session_id", move v_sess)
+    let v_created_at: std.json.Value = ba_commands.jv.f64_v(j.created_at_ms.to_f64() / 1000.0f64)
+    ba_commands.jv.set(mut o, "created_at", move v_created_at)
+    let v_started_at: std.json.Value = if j.started_at_ms == 0u64 {
+        std.json.Value.Null
+    } else {
+        ba_commands.jv.f64_v(j.started_at_ms.to_f64() / 1000.0f64)
+    }
+    ba_commands.jv.set(mut o, "started_at", move v_started_at)
+    let v_finished_at: std.json.Value = if j.finished_at_ms == 0u64 {
+        std.json.Value.Null
+    } else {
+        ba_commands.jv.f64_v(j.finished_at_ms.to_f64() / 1000.0f64)
+    }
+    ba_commands.jv.set(mut o, "finished_at", move v_finished_at)
+    let elapsed_ms: f64 = if j.started_at_ms > 0u64 && j.finished_at_ms >= j.started_at_ms {
+        (j.finished_at_ms - j.started_at_ms).to_f64()
+    } else {
+        0.0f64
+    }
+    let v_elapsed: std.json.Value = ba_commands.jv.f64_v(elapsed_ms)
+    ba_commands.jv.set(mut o, "elapsed_ms", move v_elapsed)
+    let queued_ms: f64 = if j.started_at_ms > 0u64 && j.started_at_ms >= j.created_at_ms {
+        (j.started_at_ms - j.created_at_ms).to_f64()
+    } else {
+        0.0f64
+    }
+    let v_queued: std.json.Value = ba_commands.jv.f64_v(queued_ms)
+    ba_commands.jv.set(mut o, "queued_ms", move v_queued)
+    let v_params: std.json.Value = match j.params.clone() {
+        .Some(p) => p,
+        .None => std.json.Value.Null,
+    }
+    ba_commands.jv.set(mut o, "params", move v_params)
+    let v_result: std.json.Value = match j.result.clone() {
+        .Some(r) => r,
+        .None => std.json.Value.Null,
+    }
+    ba_commands.jv.set(mut o, "result", move v_result)
+    let v_error: std.json.Value = match j.error_body.clone() {
+        .Some(eb) => eb,
+        .None => std.json.Value.Null,
+    }
+    ba_commands.jv.set(mut o, "error", move v_error)
+    let v_cms: std.json.Value = ba_commands.jv.u64_v(j.created_at_ms)
+    ba_commands.jv.set(mut o, "created_at_ms", move v_cms)
+    let v_sms: std.json.Value = ba_commands.jv.u64_v(j.started_at_ms)
+    ba_commands.jv.set(mut o, "started_at_ms", move v_sms)
+    let v_fms: std.json.Value = ba_commands.jv.u64_v(j.finished_at_ms)
+    ba_commands.jv.set(mut o, "finished_at_ms", move v_fms)
+    let norm: str = normalize_state(j.state)
+    let v_term: std.json.Value = ba_commands.jv.bool_v(is_terminal_state(norm))
+    ba_commands.jv.set(mut o, "terminal", move v_term)
+    let v_pct: std.json.Value = ba_commands.jv.f32_v(j.progress.progress * 100.0f32)
+    ba_commands.jv.set(mut o, "progress_pct", move v_pct)
+    o
+}
+
+pub fn wait_view(info: ba_commands.svc.types.JobInfo, timed_out: bool) -> std.json.Value {
+    let o: std.json.Value = job_to_json(info)
+    let v: std.json.Value = ba_commands.jv.bool_v(timed_out)
+    ba_commands.jv.set(mut o, "timed_out", move v)
+    o
+}
+
+/// Record a job in the session's in-process job table.
+pub fn record_job(mut state: ba_commands.state.SessionState, info: ba_commands.svc.types.JobInfo) {
+    let copy: ba_commands.svc.types.JobInfo = info.clone()
+    let id: str = copy.id.clone()
+    state.jobs.insert(move id, move copy)
+}
+
+/// Create a local (in-process) job record in the queued state and return its id.
+pub fn create_local_job(mut state: ba_commands.state.SessionState, cmd: str, name: Option<str>, now_ns: u64) -> str {
+    state.job_seq = state.job_seq + 1u64
+    let id: str = "job-${state.job_seq}"
+    let job_name: str = match name {
+        .Some(n) => n.clone(),
+        .None => cmd.clone(),
+    }
+    let now_ms: u64 = now_ns / 1000000u64
+    let progress: ba_commands.svc.types.JobProgress = ba_commands.svc.types.JobProgress {
+        stage: "queued",
+        frame: 0i32,
+        frames_done: 0i32,
+        total_frames: 0i32,
+        done: 0u64,
+        total: 0u64,
+        progress: 0.0f32
+    }
+    let info: ba_commands.svc.types.JobInfo = ba_commands.svc.types.JobInfo {
+        id: id.clone(),
+        name: job_name,
+        cmd: cmd.clone(),
+        kind: "command",
+        session_id: state.session_id.clone(),
+        cancel_requested: false,
+        state: "queued",
+        progress: progress.clone(),
+        queue_position: .Some(0u64),
+        params: .Some(ba_commands.jv.obj()),
+        result: .None,
+        error: .None,
+        error_body: .None,
+        created_at_ms: now_ms,
+        started_at_ms: 0u64,
+        finished_at_ms: 0u64
+    }
+    state.current_job_id = .Some(id.clone())
+    state.job_progress.push(move progress)
+    let key: str = id.clone()
+    state.jobs.insert(move key, move info)
+    id
+}
+
+/// Transition a local job to its terminal state from the command result.
+pub fn finish_local_job(mut state: ba_commands.state.SessionState, id: str, result: Result<std.json.Value, ba_protocol.CommandError>, now_ns: u64) {
+    let existing: Option<ba_commands.svc.types.JobInfo> = state.jobs.get_cloned(id)
+    let prev: ba_commands.svc.types.JobInfo = match existing {
+        .Some(info) => info,
+        .None => {
+            return
+        }
+    }
+    let next_state: str = "succeeded"
+    let err_msg: Option<str> = .None
+    let result_value: Option<std.json.Value> = .None
+    let error_body: Option<std.json.Value> = .None
+    match result {
+        .Ok(v) => {
+            result_value = .Some(v.clone())
+        }
+        .Err(e) => {
+            err_msg = .Some(e.message.clone())
+            match e.code {
+                .JobCancelled => {
+                    next_state = "cancelled"
+                }
+                _ => {
+                    next_state = "failed"
+                }
+            }
+            let owned_err: ba_protocol.CommandError = e.clone()
+            error_body = .Some(ba_protocol.ErrorBody.to_json_value(ba_protocol.CommandError.to_body(move owned_err)))
+        }
+    }
+    let now_ms: u64 = now_ns / 1000000u64
+    let final_progress: f32 = if next_state == "succeeded" { 1.0f32 } else { prev.progress.progress }
+    let done_progress: ba_commands.svc.types.JobProgress = ba_commands.svc.types.JobProgress {
+        stage: next_state.clone(),
+        frame: prev.progress.frame,
+        frames_done: prev.progress.frames_done,
+        total_frames: prev.progress.total_frames,
+        done: prev.progress.done,
+        total: prev.progress.total,
+        progress: final_progress
+    }
+    let started: u64 = if prev.started_at_ms == 0u64 { now_ms } else { prev.started_at_ms }
+    let next: ba_commands.svc.types.JobInfo = ba_commands.svc.types.JobInfo {
+        id: prev.id.clone(),
+        name: prev.name.clone(),
+        cmd: prev.cmd.clone(),
+        kind: prev.kind.clone(),
+        session_id: prev.session_id.clone(),
+        cancel_requested: prev.cancel_requested,
+        state: next_state,
+        progress: done_progress.clone(),
+        queue_position: .None,
+        params: prev.params.clone(),
+        result: result_value,
+        error: err_msg,
+        error_body: error_body,
+        created_at_ms: prev.created_at_ms,
+        started_at_ms: started,
+        finished_at_ms: now_ms
+    }
+    state.job_progress.push(move done_progress)
+    let key: str = prev.id.clone()
+    state.jobs.insert(move key, move next)
+    let cur_opt: Option<str> = state.current_job_id.clone()
+    match cur_opt {
+        .Some(cur) => {
+            if cur == id {
+                state.current_job_id = .None
+            }
+        }
+        .None => ()
+    }
+}
+
+/// True once the command running for this context is to stop: job.cancel of its
+/// job, its client disconnecting, or the daemon shutting down.
+pub fn is_cancelled(ctx: ba_commands.state.CommandContext) -> bool needs { ba_commands.svc.host.JobSvc } {
+    if ctx.state.cancelled {
+        return true
+    }
+    ba_commands.svc.host.JobSvc.is_cancelled()
+}
+
+pub fn handle_list(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.JobSvc } {
+    let filter: JobFilter = JobFilter.from_params(params)
+    let external: bool = ba_commands.svc.host.JobSvc.has_external_manager()
+    let all: Vec<ba_commands.svc.types.JobInfo> = if external {
+        let no_filter: Option<str> = .None
+        let listed: Result<Vec<ba_commands.svc.types.JobInfo>, ba_protocol.CommandError> = ba_commands.svc.host.JobSvc.list(no_filter)
+        match listed {
+            .Ok(v) => v,
+            .Err(e) => {
+                return .Err(e)
+            }
+        }
+    } else {
+        let out: Vec<ba_commands.svc.types.JobInfo> = Vec.new<ba_commands.svc.types.JobInfo>()
+        let keys: Vec<str> = ctx.state.jobs.keys_cloned()
+        for key in keys {
+            match ctx.state.jobs.get_cloned(key) {
+                .Some(info) => out.push(move info),
+                .None => ()
+            }
+        }
+        out
+    }
+    let limit: u64 = match filter.limit {
+        .Some(n) => n,
+        .None => 50u64,
+    }
+    let matched: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let total: u64 = 0u64
+    for job in all {
+        if job_matches(job, filter) {
+            total = total + 1u64
+            if matched.len() < limit {
+                let rendered: std.json.Value = job_to_json(job)
+                matched.push(move rendered)
+            }
+        }
+    }
+    let returned: u64 = matched.len()
+    let o: std.json.Value = ba_commands.jv.obj()
+    let jobs_val: std.json.Value = ba_commands.jv.list_v(move matched)
+    ba_commands.jv.set(mut o, "jobs", move jobs_val)
+    let count_val: std.json.Value = ba_commands.jv.u64_v(returned)
+    ba_commands.jv.set(mut o, "count", move count_val)
+    let total_val: std.json.Value = ba_commands.jv.u64_v(total)
+    ba_commands.jv.set(mut o, "total", move total_val)
+    let backend_val: std.json.Value = if external {
+        ba_commands.jv.str_v("daemon")
+    } else {
+        ba_commands.jv.str_v("local")
+    }
+    ba_commands.jv.set(mut o, "backend", move backend_val)
+    .Ok(o)
+}
+
+pub fn handle_status(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.JobSvc } {
+    let id: str = job_id_param(params)?
+    let external: bool = ba_commands.svc.host.JobSvc.has_external_manager()
+    if external {
+        let got: Result<Option<ba_commands.svc.types.JobInfo>, ba_protocol.CommandError> = ba_commands.svc.host.JobSvc.status(id)
+        return match got {
+            .Ok(opt) => match opt {
+                .Some(info) => .Ok(job_to_json(info)),
+                .None => .Err(no_such_job(id))
+            },
+            .Err(e) => .Err(e)
+        }
+    }
+    let local: Option<ba_commands.svc.types.JobInfo> = ctx.state.jobs.get_cloned(id)
+    match local {
+        .Some(info) => .Ok(job_to_json(info)),
+        .None => .Err(no_such_job(id))
+    }
+}
+
+pub fn handle_wait(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.JobSvc } {
+    let id: str = job_id_param(params)?
+    let timeout_ms: Option<u64> = wait_timeout_ms(params)
+    let external: bool = ba_commands.svc.host.JobSvc.has_external_manager()
+    if external {
+        let got: Result<Option<ba_commands.svc.types.JobInfo>, ba_protocol.CommandError> = ba_commands.svc.host.JobSvc.wait(id, timeout_ms)
+        return match got {
+            .Ok(opt) => match opt {
+                .Some(info) => {
+                    let timed_out: bool = !is_terminal_state(info.state)
+                    .Ok(wait_view(info, timed_out))
+                }
+                .None => .Err(no_such_job(id))
+            },
+            .Err(e) => .Err(e)
+        }
+    }
+    let local: Option<ba_commands.svc.types.JobInfo> = ctx.state.jobs.get_cloned(id)
+    match local {
+        .Some(info) => {
+            if is_terminal_state(info.state) {
+                .Ok(wait_view(info, false))
+            } else {
+                match timeout_ms {
+                    .Some(_) => .Ok(wait_view(info, true)),
+                    .None => .Err(ba_commands.jv.err_state_hint("Cannot wait indefinitely on non-terminal local job '${id}' without an external JobSvc background runner.", "Pass timeout_ms: 0 to poll, or provide a live JobSvc layer."))
+                }
+            }
+        }
+        .None => .Err(no_such_job(id))
+    }
+}
+
+pub fn handle_cancel(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.JobSvc, std.sys.Clock } {
+    let id: str = job_id_param(params)?
+    let external: bool = ba_commands.svc.host.JobSvc.has_external_manager()
+    if external {
+        let res: Result<bool, ba_protocol.CommandError> = ba_commands.svc.host.JobSvc.cancel(id)
+        let cancelled: bool = match res {
+            .Ok(b) => b,
+            .Err(e) => {
+                return .Err(e)
+            }
+        }
+        let st: Result<Option<ba_commands.svc.types.JobInfo>, ba_protocol.CommandError> = ba_commands.svc.host.JobSvc.status(id)
+        let base_opt: Option<ba_commands.svc.types.JobInfo> = match st {
+            .Ok(opt) => opt,
+            .Err(_) => .None,
+        }
+        let o: std.json.Value = match base_opt {
+            .Some(info) => {
+                let jv_o: std.json.Value = job_to_json(info)
+                let c_val: std.json.Value = ba_commands.jv.bool_v(cancelled)
+                ba_commands.jv.set(mut jv_o, "cancelled", move c_val)
+                jv_o
+            }
+            .None => {
+                let jv_o: std.json.Value = ba_commands.jv.obj()
+                let jid_val: std.json.Value = ba_commands.jv.str_v(id)
+                ba_commands.jv.set(mut jv_o, "job_id", move jid_val)
+                let c_val: std.json.Value = ba_commands.jv.bool_v(cancelled)
+                ba_commands.jv.set(mut jv_o, "cancelled", move c_val)
+                jv_o
+            }
+        }
+        return .Ok(o)
+    }
+    let existing: Option<ba_commands.svc.types.JobInfo> = ctx.state.jobs.get_cloned(id)
+    let found: ba_commands.svc.types.JobInfo = match existing {
+        .Some(info) => info,
+        .None => {
+            return .Err(no_such_job(id))
+        }
+    }
+    if is_terminal_state(found.state) {
+        let o: std.json.Value = job_to_json(found)
+        let c_val: std.json.Value = ba_commands.jv.bool_v(false)
+        ba_commands.jv.set(mut o, "cancelled", move c_val)
+        return .Ok(o)
+    }
+    let now_ns: u64 = std.sys.Clock.now()
+    let now_ms: u64 = now_ns / 1000000u64
+    let next_prog: ba_commands.svc.types.JobProgress = ba_commands.svc.types.JobProgress {
+        stage: "cancelled",
+        frame: found.progress.frame,
+        frames_done: found.progress.frames_done,
+        total_frames: found.progress.total_frames,
+        done: found.progress.done,
+        total: found.progress.total,
+        progress: found.progress.progress
+    }
+    let started: u64 = if found.started_at_ms == 0u64 { now_ms } else { found.started_at_ms }
+    let next: ba_commands.svc.types.JobInfo = ba_commands.svc.types.JobInfo {
+        id: found.id.clone(),
+        name: found.name.clone(),
+        cmd: found.cmd.clone(),
+        state: "cancelled",
+        progress: next_prog.clone(),
+        created_at_ms: found.created_at_ms,
+        started_at_ms: started,
+        finished_at_ms: now_ms,
+        error: found.error.clone()
+    }
+    let o: std.json.Value = job_to_json(next)
+    let c_val: std.json.Value = ba_commands.jv.bool_v(true)
+    ba_commands.jv.set(mut o, "cancelled", move c_val)
+    ctx.state.job_progress.push(move next_prog)
+    let key: str = found.id.clone()
+    ctx.state.jobs.insert(move key, move next)
+    let cur_opt: Option<str> = ctx.state.current_job_id.clone()
+    match cur_opt {
+        .Some(cur) => {
+            if cur == id {
+                ctx.state.current_job_id = .None
+            }
+        }
+        .None => ()
+    }
+    .Ok(o)
+}
+
+priv fn state_token_push(mut out: Vec<str>, raw: str) {
+    let state: str = normalize_state(raw)
+    if state.len() == 0u64 {
+        return
+    }
+    if state == "all" {
+        return
+    }
+    if state == "any" {
+        return
+    }
+    if ba_commands.jv.contains_str(out.view_of(), state) {
+        return
+    }
+    out.push(move state)
+}
+
+/// Parse a `status`/`state` filter value: one status string or an array of
+/// them. Returns `.None` when the value is absent, `all`/`any`, or empty.
+priv fn parse_state_filter(value: Option<std.json.Value>) -> Option<Vec<str>> {
+    let given: Option<std.json.Value> = value.clone()
+    let out: Vec<str> = Vec.new<str>()
+    match given {
+        .Some(v) => {
+            match v {
+                .Str { value: raw } => state_token_push(mut out, raw),
+                _ => {
+                    let vals: Vec<std.json.Value> = ba_commands.jv.items(v)
+                    for item in vals {
+                        match item {
+                            .Str { value: raw2 } => state_token_push(mut out, raw2),
+                            _ => ()
+                        }
+                    }
+                }
+            }
+        }
+        .None => ()
+    }
+    if out.len() == 0u64 {
+        .None
+    } else {
+        .Some(out)
+    }
+}
+
+priv fn job_matches(job: ba_commands.svc.types.JobInfo, f: JobFilter) -> bool {
+    let states_opt: Option<Vec<str>> = f.states.clone()
+    match states_opt {
+        .Some(states) => {
+            let js: str = normalize_state(job.state)
+            if !ba_commands.jv.contains_str(states.view_of(), js) {
+                return false
+            }
+        }
+        .None => ()
+    }
+    let cmd_opt: Option<str> = f.cmd.clone()
+    match cmd_opt {
+        .Some(c) => {
+            if c != job.cmd {
+                return false
+            }
+        }
+        .None => ()
+    }
+    true
+}

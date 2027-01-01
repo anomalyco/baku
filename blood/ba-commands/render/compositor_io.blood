@@ -1,0 +1,686 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render.compositor_io
+
+@derive(Copy)
+pub struct CpuCompositor {
+    pub prev: bool,
+}
+
+pub fn CpuCompositor.apply(_eng: ba_commands.dom.NativeEngine, _engine: Option<str>) -> Result<Option<CpuCompositor>, ba_protocol.CommandError> {
+    let prev: bool = is_active()
+    .Ok(.Some(CpuCompositor { prev: prev }))
+}
+
+pub fn CpuCompositor.restore(c: CpuCompositor) {
+    let _prev: bool = c.prev
+}
+
+pub fn is_active() -> bool {
+    false
+}
+
+priv fn crop_f32_vals(move vals: Vec<f32>, full_w: u64, full_h: u64, crop_rect: Option<[u32; 4]>) -> Vec<f32> {
+    let rect: [u32; 4] = match crop_rect {
+        .Some(r) => r,
+        .None => return vals,
+    }
+    if vals.len() != full_w * full_h {
+        return vals
+    }
+    let cx: u64 = rect[0].to_u64()
+    let cy: u64 = rect[1].to_u64()
+    let cw: u64 = rect[2].to_u64()
+    let ch: u64 = rect[3].to_u64()
+    let out: Vec<f32> = Vec.with_capacity<f32>(cw * ch)
+    for row in cy..std.num.min(cy + ch, full_h) {
+        let start: u64 = row * full_w + cx
+        let end: u64 = std.num.min(start + cw, row * full_w + full_w)
+        if start < end && end <= vals.len() {
+            for i in start..end {
+                out.push(vals[i])
+            }
+        }
+    }
+    out
+}
+
+priv fn first_channel(chans: std.BTreeMap<str, Vec<f32>>, keys: [str]) -> Option<Vec<f32>> {
+    for k in keys {
+        let got: Option<Vec<f32>> = chans.get_cloned(k)
+        if got is .Some(_) {
+            return got
+        }
+    }
+    .None
+}
+
+priv fn opt_vec_at(o: Option<Vec<f32>>, i: u64, fallback: f32) -> f32 {
+    match o {
+        .Some(v) => if i < v.len() { v[i] } else { fallback },
+        .None => fallback,
+    }
+}
+
+@derive(Copy)
+pub enum ExrCodec {
+    Zip,
+}
+
+@derive(Copy)
+pub enum ExrDepth {
+    Half,
+    Float,
+}
+
+@derive(Copy)
+pub enum ExrChannels {
+    Grey,
+    Rgb,
+    Rgba,
+}
+
+@derive(Copy)
+pub enum SocketKind {
+    Float,
+    Color,
+}
+
+@derive(Copy)
+pub enum FileOutputFormat {
+    OpenExr,
+    OpenExrMultilayer,
+    Png,
+    Jpeg,
+}
+
+@derive(Copy)
+pub struct ExrWindow {
+    pub width: u32,
+    pub height: u32,
+}
+
+pub fn ExrWindow.full(width: u32, height: u32) -> ExrWindow {
+    ExrWindow { width: width, height: height }
+}
+
+pub struct ExrOptions {
+    pub depth: ExrDepth,
+    pub channels: ExrChannels,
+    pub codec: ExrCodec,
+    pub window: ExrWindow,
+}
+
+pub struct ExrPass {
+    pub name: str,
+    pub channels: Vec<(str, Vec<f32>)>,
+}
+
+pub struct FloatImage {
+    pub width: u64,
+    pub height: u64,
+    pub pixels: Vec<[f32; 4]>,
+}
+
+pub fn FloatImage.from_pixels(width: u64, height: u64, move px: Vec<[f32; 4]>) -> FloatImage {
+    FloatImage { width: width, height: height, pixels: px }
+}
+
+pub fn FloatImage.from_scalar(width: u64, height: u64, vals: [f32]) -> FloatImage {
+    let n: u64 = width * height
+    let px: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(n)
+    for i in 0..n {
+        let v: f32 = if i < vals.len() { vals[i] } else { 0.0f32 }
+        px.push([v, v, v, 1.0f32])
+    }
+    FloatImage { width: width, height: height, pixels: px }
+}
+
+pub fn FloatImage.from_srgb_rgba8(width: u64, height: u64, rgba: [u8]) -> FloatImage {
+    let px: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(width * height)
+    let w: u32 = width.to_u32()
+    let h: u32 = height.to_u32()
+    let uw: u64 = w.to_u64()
+    if uw == 0 || h == 0 {
+        return FloatImage { width: width, height: height, pixels: px }
+    }
+    let img8: ba_commands.codec.img.Rgba8 = rgba8_from_bytes(w, h, rgba)
+    let lin: ba_commands.codec.img.RgbaF32 = img8.to_f32_linear()
+    let n: u64 = uw * h.to_u64()
+    for i in 0..n {
+        px.push(lin.get_px((i % uw).to_u32(), (i / uw).to_u32()))
+    }
+    FloatImage { width: width, height: height, pixels: px }
+}
+
+pub fn FloatImage.realize_to(img: FloatImage, width: u64, height: u64) -> FloatImage {
+    let px: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(width * height, [0.0f32; 4])
+    if img.width > 0 && img.height > 0 && width > 0 && height > 0 {
+        let cw: u64 = std.num.min(width, img.width)
+        let ch: u64 = std.num.min(height, img.height)
+        for y in 0..ch {
+            for x in 0..cw {
+                px[y * width + x] = img.pixels[y * img.width + x]
+            }
+        }
+    }
+    FloatImage { width: width, height: height, pixels: px }
+}
+
+pub struct RenderPasses {
+    pub combined: Option<FloatImage>,
+    pub images: std.BTreeMap<str, FloatImage>,
+}
+
+pub fn RenderPasses.new() -> RenderPasses {
+    RenderPasses { combined: .None, images: std.BTreeMap.new<str, FloatImage>() }
+}
+
+pub fn RenderPasses.insert(mut passes: RenderPasses, name: str, move img: FloatImage) {
+    passes.images.insert(name.clone(), move img)
+}
+
+pub fn RenderPasses.get(passes: RenderPasses, name: str) -> Option<FloatImage> {
+    passes.images.get_cloned(name)
+}
+
+pub struct EvalContext {
+    pub width: u64,
+    pub height: u64,
+    pub frame: i32,
+    pub passes: RenderPasses,
+    pub already_denoised: bool,
+    pub blend_dir: Option<str>,
+    pub camera: Option<str>,
+}
+
+pub struct FileOutputSlot {
+    pub name: str,
+    pub image: FloatImage,
+    pub format: FileOutputFormat,
+    pub socket_kind: SocketKind,
+    pub color_depth: u8,
+    pub color_mode: u8,
+    pub save_as_render: bool,
+}
+
+pub struct FileOutputRequest {
+    pub directory: str,
+    pub format: FileOutputFormat,
+    pub color_depth: u8,
+    pub slots: Vec<FileOutputSlot>,
+}
+
+pub fn FileOutputRequest.new(directory: str, format: FileOutputFormat, color_depth: u8, move slots: Vec<FileOutputSlot>) -> FileOutputRequest {
+    FileOutputRequest { directory: directory.clone(), format: format, color_depth: color_depth, slots: slots }
+}
+
+pub fn FileOutputRequest.resolve_path(req: FileOutputRequest, name: str, format: FileOutputFormat) -> str {
+    let stem: str = if name.is_empty() { "output" } else { name.clone() }
+    let ext: str = match format {
+        FileOutputFormat.OpenExr => "exr",
+        FileOutputFormat.OpenExrMultilayer => "exr",
+        FileOutputFormat.Png => "png",
+        FileOutputFormat.Jpeg => "jpg",
+    }
+    "${req.directory}/${stem}.${ext}"
+}
+
+pub struct EvalResult {
+    pub composite: Option<FloatImage>,
+    pub file_outputs: Vec<FileOutputRequest>,
+    pub warnings: Vec<str>,
+}
+
+pub struct CompositorGraph {
+    pub output: Option<FloatImage>,
+}
+
+pub fn CompositorGraph.new() -> CompositorGraph {
+    CompositorGraph { output: .None }
+}
+
+pub fn CompositorGraph.evaluate(graph: CompositorGraph, ctx: EvalContext) -> EvalResult {
+    let comp: Option<FloatImage> = match ctx.passes.combined {
+        .Some(img) => .Some(img.clone()),
+        .None => match graph.output {
+            .Some(o) => .Some(o.clone()),
+            .None => .None,
+        },
+    }
+    EvalResult { composite: comp, file_outputs: Vec.new<FileOutputRequest>(), warnings: Vec.new<str>() }
+}
+
+priv fn rgba8_from_bytes(w: u32, h: u32, rgba: [u8]) -> ba_commands.codec.img.Rgba8 {
+    let out: ba_commands.codec.img.Rgba8 = ba_commands.codec.img.Rgba8.new(w, h)
+    let uw: u64 = w.to_u64()
+    if uw == 0 {
+        return out
+    }
+    let n: u64 = uw * h.to_u64()
+    for i in 0..n {
+        let base: u64 = i * 4
+        if base + 4 <= rgba.len() {
+            let p: [u8; 4] = [rgba[base], rgba[base + 1], rgba[base + 2], rgba[base + 3]]
+            out.set_px((i % uw).to_u32(), (i / uw).to_u32(), p)
+        }
+    }
+    out
+}
+
+priv fn encode_png_rgba8(w: u32, h: u32, rgba: [u8]) -> Result<Vec<u8>, str> {
+    let img: ba_commands.codec.img.Rgba8 = rgba8_from_bytes(w, h, rgba)
+    ba_commands.codec.img.encode_png_rgba8(img)
+}
+
+priv fn encode_jpeg_rgb8(w: u32, h: u32, rgb: [u8]) -> Result<Vec<u8>, str> {
+    ba_commands.codec.img.encode_png_rgb8(w, h, rgb)
+}
+
+priv fn encode_exr_rgba_from_pixels(pixels: [[f32; 4]], w: u32, h: u32, half: bool) -> Result<Vec<u8>, str> {
+    let uw: u64 = w.to_u64()
+    if uw == 0 {
+        return .Err("exr: zero width")
+    }
+    let img: ba_commands.codec.img.RgbaF32 = ba_commands.codec.img.RgbaF32.new(w, h)
+    let n: u64 = uw * h.to_u64()
+    for i in 0..n {
+        let p: [f32; 4] = if i < pixels.len() { pixels[i] } else { [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+        img.set_px((i % uw).to_u32(), (i / uw).to_u32(), p)
+    }
+    ba_commands.codec.img.encode_exr_rgba(img, half, true)
+}
+
+priv fn encode_exr_single(pixels: [[f32; 4]], opts: ExrOptions) -> Result<Vec<u8>, str> {
+    encode_exr_rgba_from_pixels(pixels, opts.window.width, opts.window.height, exr_depth_half(opts.depth))
+}
+
+priv fn encode_exr_multilayer_impl(passes: [ExrPass], depth: ExrDepth, window: ExrWindow) -> Result<Vec<u8>, str> {
+    if passes.len() == 0 {
+        return .Err("exr: no passes")
+    }
+    let map: std.BTreeMap<str, Vec<f32>> = std.BTreeMap.new<str, Vec<f32>>()
+    let chan_n: u64 = passes[0].channels.len()
+    for ci in 0..chan_n {
+        let entry: (str, Vec<f32>) = passes[0].channels[ci]
+        let key: str = entry.0.clone()
+        let vals: Vec<f32> = entry.1.clone()
+        map.insert(move key, move vals)
+    }
+    let n: u64 = window.width.to_u64() * window.height.to_u64()
+    let pixels: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(n, [0.0f32; 4])
+    let r_opt: Option<Vec<f32>> = first_channel(map, ["R", "V"])
+    let g_opt: Option<Vec<f32>> = first_channel(map, ["G", "Y"])
+    let b_opt: Option<Vec<f32>> = first_channel(map, ["B", "Z"])
+    let a_opt: Option<Vec<f32>> = first_channel(map, ["A"])
+    for i in 0..n {
+        let rv: f32 = opt_vec_at(r_opt, i, 0.0f32)
+        let gv: f32 = opt_vec_at(g_opt, i, 0.0f32)
+        let bv: f32 = opt_vec_at(b_opt, i, 0.0f32)
+        let av: f32 = opt_vec_at(a_opt, i, 1.0f32)
+        pixels[i] = [rv, gv, bv, av]
+    }
+    encode_exr_rgba_from_pixels(pixels.view_of(), window.width, window.height, exr_depth_half(depth))
+}
+
+pub fn decode_aov_exr_into_passes(
+    aov_bytes: [u8],
+    full_w: u64,
+    full_h: u64,
+    crop_rect: Option<[u32; 4]>,
+    mut passes: RenderPasses,
+) -> Result<(), str> {
+    let img: ba_commands.codec.img.ExrImage = ba_commands.codec.img.decode_exr(aov_bytes)?
+    let out_w: u64 = match crop_rect {
+        .Some(r) => r[2].to_u64(),
+        .None => full_w,
+    }
+    let out_h: u64 = match crop_rect {
+        .Some(r) => r[3].to_u64(),
+        .None => full_h,
+    }
+    let by_pass: std.BTreeMap<str, std.BTreeMap<str, Vec<f32>>> = std.BTreeMap.new<str, std.BTreeMap<str, Vec<f32>>>()
+    for ci in 0..img.channels.len() {
+        let ch = img.channels[ci]
+        let full: str = ch.name.clone()
+        let raw_vals: Vec<f32> = ch.values.clone()
+        let vals: Vec<f32> = crop_f32_vals(move raw_vals, full_w, full_h, crop_rect)
+        if vals.len() != out_w * out_h {
+            continue
+        }
+        let pass_pair: (str, str) = match ba_commands.jv.rsplit_once(full, ".") {
+            .Some(p) => (p.0, p.1),
+            .None => (full.clone(), "V"),
+        }
+        let pass_name: str = pass_pair.0
+        let comp_name: str = pass_pair.1
+        let inner: std.BTreeMap<str, Vec<f32>> = match by_pass.get_cloned(pass_name) {
+            .Some(m) => m,
+            .None => std.BTreeMap.new<str, Vec<f32>>(),
+        }
+        inner.insert(move comp_name, move vals)
+        by_pass.insert(move pass_name, move inner)
+    }
+    let n: u64 = out_w * out_h
+    for entry in by_pass.entries_cloned() {
+        let raw_name: str = entry.0
+        let chans: std.BTreeMap<str, Vec<f32>> = entry.1
+        let blender_name: str = match raw_name {
+            "depth" => "Depth",
+            "normal" => "Normal",
+            "albedo" => "DiffCol",
+            "emission" => "Emit",
+            "diffuse_direct" => "DiffDir",
+            "glossy_direct" => "GlossDir",
+            "alpha" => "Alpha",
+            "beauty" => continue,
+            other => other,
+        }
+        if chans.len() == 1 {
+            let v_opt: Option<Vec<f32>> = first_channel(chans, ["V", "v", "Z", "z", "Y"])
+            if v_opt is .Some(v) {
+                let img_out: FloatImage = FloatImage.from_scalar(out_w, out_h, v.view_of())
+                passes.insert(blender_name, move img_out)
+                continue
+            }
+        }
+        let r_opt: Option<Vec<f32>> = first_channel(chans, ["R", "r", "X"])
+        let g_opt: Option<Vec<f32>> = first_channel(chans, ["G", "g", "Y"])
+        let b_opt: Option<Vec<f32>> = first_channel(chans, ["B", "b", "Z"])
+        let a_opt: Option<Vec<f32>> = first_channel(chans, ["A", "a"])
+        let px: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(n, [0.0f32; 4])
+        for i in 0..n {
+            let rv: f32 = opt_vec_at(r_opt, i, 0.0)
+            let gv: f32 = opt_vec_at(g_opt, i, 0.0)
+            let bv: f32 = opt_vec_at(b_opt, i, 0.0)
+            let av: f32 = opt_vec_at(a_opt, i, 1.0)
+            px[i] = [rv, gv, bv, av]
+        }
+        let img_out: FloatImage = FloatImage.from_pixels(out_w, out_h, move px)
+        passes.insert(blender_name, move img_out)
+    }
+    .Ok(())
+}
+
+pub fn apply_to_output(
+    graph: CompositorGraph,
+    mut out: ba_commands.dom.RenderOutput,
+    mut passes: RenderPasses,
+    already_denoised: bool,
+    display_view: ba_commands.svc.types.DisplayView,
+    skip_tonemap: bool,
+) -> (bool, Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let w: u64 = out.width.to_u64()
+    let h: u64 = out.height.to_u64()
+    if w == 0 || h == 0 {
+        return (false, Vec.new<str>())
+    }
+    let combined: FloatImage = if out.linear.len() == w * h {
+        FloatImage.from_pixels(w, h, out.linear.clone())
+    } else {
+        FloatImage.from_srgb_rgba8(w, h, out.rgba.view_of())
+    }
+    passes.combined = .Some(combined)
+    if out.depth.len() == w * h && passes.get("Depth").is_none() {
+        let depth_img: FloatImage = FloatImage.from_scalar(w, h, out.depth.view_of())
+        passes.insert("Depth", move depth_img)
+    }
+    let ctx: EvalContext = EvalContext {
+        width: w,
+        height: h,
+        frame: out.frame,
+        passes: passes.clone(),
+        already_denoised: already_denoised,
+        blend_dir: .None,
+        camera: .None,
+    }
+    let res: EvalResult = graph.evaluate(ctx)
+    let warnings: Vec<str> = res.warnings.clone()
+    for i in 0..res.file_outputs.len() {
+        let req = res.file_outputs[i]
+        match write_file_output(req, display_view) {
+            .Ok(_) => (),
+            .Err(err) => warnings.push("Compositor File Output failed: ${err}"),
+        }
+    }
+    let replaced: bool = false
+    if res.composite is .Some(comp) {
+        let cw: u64 = comp.width
+        let ch: u64 = comp.height
+        out.width = cw.to_u32()
+        out.height = ch.to_u32()
+        out.linear = comp.pixels.clone()
+        if !skip_tonemap {
+            out.rgba = tonemap_to_rgba8(out.linear.view_of(), display_view)
+        } else {
+            let need: u64 = cw * ch * 4
+            if out.rgba.len() != need {
+                let new_rgba: Vec<u8> = Vec.filled<u8>(need, 0u8)
+                let copy_n: u64 = if out.rgba.len() < need { out.rgba.len() } else { need }
+                for i in 0..copy_n {
+                    new_rgba[i] = out.rgba[i]
+                }
+                out.rgba = new_rgba
+            }
+        }
+        replaced = true
+    }
+    (replaced, warnings)
+}
+
+priv fn tonemap_to_rgba8(linear: [[f32; 4]], display_view: ba_commands.svc.types.DisplayView) -> Vec<u8> {
+    let n: u64 = linear.len()
+    if n == 0 {
+        return Vec.new<u8>()
+    }
+    let w: u32 = n.to_u32()
+    let img: ba_commands.codec.img.RgbaF32 = ba_commands.codec.img.RgbaF32.new(w, 1u32)
+    for i in 0..n {
+        img.set_px(i.to_u32(), 0u32, linear[i])
+    }
+    let mapped: Result<ba_commands.codec.img.Rgba8, str> = ba_commands.codec.img.RgbaF32.to_rgba8_tonemapped(
+        img,
+        display_view.exposure,
+        display_view.gamma,
+        display_view.view_transform,
+    )
+    let rgba8: ba_commands.codec.img.Rgba8 = match mapped {
+        .Ok(r) => r,
+        .Err(_) => return Vec.new<u8>(),
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n * 4)
+    for i in 0..n {
+        let p: [u8; 4] = rgba8.get_px(i.to_u32(), 0u32)
+        out.push(p[0])
+        out.push(p[1])
+        out.push(p[2])
+        out.push(p[3])
+    }
+    out
+}
+
+priv fn srgb_to_rgba8(linear: [[f32; 4]]) -> Vec<u8> {
+    let n: u64 = linear.len()
+    if n == 0 {
+        return Vec.new<u8>()
+    }
+    let w: u32 = n.to_u32()
+    let img: ba_commands.codec.img.RgbaF32 = ba_commands.codec.img.RgbaF32.new(w, 1u32)
+    for i in 0..n {
+        img.set_px(i.to_u32(), 0u32, linear[i])
+    }
+    let rgba8: ba_commands.codec.img.Rgba8 = ba_commands.codec.img.RgbaF32.to_rgba8_srgb(img)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n * 4)
+    for i in 0..n {
+        let p: [u8; 4] = rgba8.get_px(i.to_u32(), 0u32)
+        out.push(p[0])
+        out.push(p[1])
+        out.push(p[2])
+        out.push(p[3])
+    }
+    out
+}
+
+priv fn exr_depth(depth: u8) -> ExrDepth {
+    if depth == 16 {
+        ExrDepth.Half
+    } else {
+        ExrDepth.Float
+    }
+}
+
+priv fn exr_depth_half(depth: ExrDepth) -> bool {
+    match depth {
+        ExrDepth.Half => true,
+        ExrDepth.Float => false,
+    }
+}
+
+priv fn exr_channels(planes: u8) -> ExrChannels {
+    match planes {
+        8 => ExrChannels.Grey,
+        24 => ExrChannels.Rgb,
+        _ => ExrChannels.Rgba,
+    }
+}
+
+priv fn ensure_dir(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(path)
+    match r {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(ba_commands.jv.io_kind_str(e.kind)),
+    }
+}
+
+priv fn write_output(path: str, bytes: [u8]) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let wr: Result<(), std.sys.IoError> = ba_commands.path.write_atomic(path, bytes, "compositor")
+    match wr {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err("write ${path}: ${ba_commands.jv.io_kind_str(e.kind)}"),
+    }
+}
+
+priv fn write_file_output(
+    req: FileOutputRequest,
+    display_view: ba_commands.svc.types.DisplayView,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if req.slots.is_empty() {
+        return .Ok(())
+    }
+    ensure_dir(req.directory)?
+    let is_multi: bool = match req.format {
+        FileOutputFormat.OpenExrMultilayer => true,
+        _ => false,
+    }
+    if is_multi {
+        let first_w: u64 = req.slots[0].image.width
+        let first_h: u64 = req.slots[0].image.height
+        let multi_passes: Vec<ExrPass> = Vec.with_capacity<ExrPass>(req.slots.len())
+        for si in 0..req.slots.len() {
+            let slot = req.slots[si]
+            let img: FloatImage = if slot.image.width == first_w && slot.image.height == first_h {
+                slot.image.clone()
+            } else {
+                slot.image.realize_to(first_w, first_h)
+            }
+            let name: str = if slot.name.is_empty() { "Image" } else { slot.name.clone() }
+            let channels: Vec<(str, Vec<f32>)> = Vec.new<(str, Vec<f32>)>()
+            let is_float: bool = match slot.socket_kind {
+                SocketKind.Float => true,
+                SocketKind.Color => false,
+            }
+            if is_float {
+                let vals: Vec<f32> = Vec.with_capacity<f32>(img.pixels.len())
+                for j in 0..img.pixels.len() {
+                    vals.push(img.pixels[j][0])
+                }
+                channels.push(("V", move vals))
+            } else {
+                let r: Vec<f32> = Vec.with_capacity<f32>(img.pixels.len())
+                let g: Vec<f32> = Vec.with_capacity<f32>(img.pixels.len())
+                let b: Vec<f32> = Vec.with_capacity<f32>(img.pixels.len())
+                let a: Vec<f32> = Vec.with_capacity<f32>(img.pixels.len())
+                for j in 0..img.pixels.len() {
+                    let p: [f32; 4] = img.pixels[j]
+                    r.push(p[0])
+                    g.push(p[1])
+                    b.push(p[2])
+                    a.push(p[3])
+                }
+                channels.push(("R", move r))
+                channels.push(("G", move g))
+                channels.push(("B", move b))
+                channels.push(("A", move a))
+            }
+            multi_passes.push(ExrPass { name: name, channels: channels })
+        }
+        let bytes: Vec<u8> = encode_exr_multilayer_impl(
+            multi_passes.view_of(),
+            exr_depth(req.color_depth),
+            ExrWindow.full(first_w.to_u32(), first_h.to_u32()),
+        )?
+        let path: str = req.resolve_path("", req.format)
+        write_output(path, bytes.view_of())?
+        return .Ok(())
+    }
+    for si in 0..req.slots.len() {
+        let slot = req.slots[si]
+        let path: str = req.resolve_path(slot.name, slot.format)
+        let parent_opt: Option<str> = ba_commands.path.parent(path)
+        if parent_opt is .Some(parent) {
+            match ensure_dir(parent) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        }
+        let w: u32 = slot.image.width.to_u32()
+        let h: u32 = slot.image.height.to_u32()
+        match slot.format {
+            FileOutputFormat.OpenExr => {
+                let opts: ExrOptions = ExrOptions {
+                    depth: exr_depth(slot.color_depth),
+                    channels: exr_channels(slot.color_mode),
+                    codec: ExrCodec.Zip,
+                    window: ExrWindow.full(w, h),
+                }
+                let bytes: Vec<u8> = encode_exr_single(slot.image.pixels.view_of(), opts)?
+                write_output(path, bytes.view_of())?
+            }
+            FileOutputFormat.OpenExrMultilayer => {
+                let opts: ExrOptions = ExrOptions {
+                    depth: exr_depth(slot.color_depth),
+                    channels: exr_channels(slot.color_mode),
+                    codec: ExrCodec.Zip,
+                    window: ExrWindow.full(w, h),
+                }
+                let bytes: Vec<u8> = encode_exr_single(slot.image.pixels.view_of(), opts)?
+                write_output(path, bytes.view_of())?
+            }
+            FileOutputFormat.Png => {
+                let rgba: Vec<u8> = if slot.save_as_render {
+                    tonemap_to_rgba8(slot.image.pixels.view_of(), display_view)
+                } else {
+                    srgb_to_rgba8(slot.image.pixels.view_of())
+                }
+                let bytes: Vec<u8> = encode_png_rgba8(w, h, rgba.view_of())?
+                write_output(path, bytes.view_of())?
+            }
+            FileOutputFormat.Jpeg => {
+                let rgba: Vec<u8> = if slot.save_as_render {
+                    tonemap_to_rgba8(slot.image.pixels.view_of(), display_view)
+                } else {
+                    srgb_to_rgba8(slot.image.pixels.view_of())
+                }
+                let rgb: Vec<u8> = Vec.with_capacity<u8>((rgba.len() / 4) * 3)
+                for i in 0..(rgba.len() / 4) {
+                    let base: u64 = i * 4
+                    rgb.push(rgba[base])
+                    rgb.push(rgba[base + 1])
+                    rgb.push(rgba[base + 2])
+                }
+                let bytes: Vec<u8> = encode_jpeg_rgb8(w, h, rgb.view_of())?
+                write_output(path, bytes.view_of())?
+            }
+        }
+    }
+    .Ok(())
+}

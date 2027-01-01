@@ -1,0 +1,2071 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.codec.meshopt
+
+// Pure-Blood meshopt codecs (index/sequence/vertex/filters), fluid v2 shared
+// column transforms, chunk framing and BLAKE3 checksums.
+
+pub const CODEC_RAW: u8 = 0
+pub const CODEC_ZSTD: u8 = 1
+
+pub const INDEX_HEADER: u8 = 0xe0
+pub const SEQUENCE_HEADER: u8 = 0xd0
+pub const VERTEX_HEADER: u8 = 0xa0
+
+pub const CODE_AUX_ENCODING_TABLE: [u8; 16] = [0x00, 0x76, 0x87, 0x56, 0x67, 0x78, 0xa9, 0x86, 0x65, 0x89, 0x68, 0x98, 0x01, 0x69, 0, 0]
+
+// ---------------------------------------------------------------------------
+// Fluid v2 shared column codec helpers
+// ---------------------------------------------------------------------------
+
+pub fn zigzag_i16(x: i16) -> u16 {
+    std.u16.wrapping_mul(x.to_u16(), 2u16) ^ (x >> 15).to_u16()
+}
+
+pub fn unzigzag_u16(x: u16) -> i16 {
+    (x >> 1).to_i16() ^ (-((x & 1u16).to_i16()))
+}
+
+pub fn zigzag_i32(x: i32) -> u32 {
+    std.u32.wrapping_mul(x.to_u32(), 2u32) ^ (x >> 31).to_u32()
+}
+
+pub fn unzigzag_u32(x: u32) -> i32 {
+    (x >> 1).to_i32() ^ (-((x & 1u32).to_i32()))
+}
+
+pub fn zigzag_i64(x: i64) -> u64 {
+    std.u64.wrapping_mul(x.to_u64(), 2u64) ^ (x >> 63).to_u64()
+}
+
+pub fn unzigzag_u64(x: u64) -> i64 {
+    (x >> 1).to_i64() ^ (-((x & 1u64).to_i64()))
+}
+
+pub fn encode_u16_shuf(vals: [u16]) -> Vec<u8> {
+    let n = vals.len()
+    let out: Vec<u8> = Vec.zeroed_u8(n * 2u64)
+    let i: u64 = 0u64
+    while i < n {
+        let v = vals[i]
+        out[i] = v.to_u8()
+        out[n + i] = (v >> 8u16).to_u8()
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn decode_u16_shuf(raw: [u8], n: u64) -> Result<Vec<u16>, str> {
+    if raw.len() != n * 2u64 {
+        return .Err("u16 shuffled plane length mismatch")
+    }
+    let out = Vec.with_capacity<u16>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let lo: u16 = raw[i].to_u16()
+        let hi: u16 = raw[n + i].to_u16()
+        out.push(lo | (hi << 8u16))
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn encode_u16_xor_shuf(vals: [u16]) -> Vec<u8> {
+    let n = vals.len()
+    let out: Vec<u8> = Vec.zeroed_u8(n * 2u64)
+    let prev: u16 = 0u16
+    let i: u64 = 0u64
+    while i < n {
+        let v = vals[i]
+        let d: u16 = v ^ prev
+        prev = v
+        out[i] = d.to_u8()
+        out[n + i] = (d >> 8u16).to_u8()
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn decode_u16_xor_shuf(raw: [u8], n: u64) -> Result<Vec<u16>, str> {
+    if raw.len() != n * 2u64 {
+        return .Err("u16 xor-shuffled plane length mismatch")
+    }
+    let out = Vec.with_capacity<u16>(n)
+    let prev: u16 = 0u16
+    let i: u64 = 0u64
+    while i < n {
+        let lo: u16 = raw[i].to_u16()
+        let hi: u16 = raw[n + i].to_u16()
+        let v: u16 = prev ^ (lo | (hi << 8u16))
+        prev = v
+        out.push(v)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn encode_i16_delta_shuf(vals: [i16]) -> Vec<u8> {
+    let n = vals.len()
+    let out: Vec<u8> = Vec.zeroed_u8(n * 2u64)
+    let prev: i16 = 0i16
+    let i: u64 = 0u64
+    while i < n {
+        let v = vals[i]
+        let d: i16 = std.i16.wrapping_sub(v, prev)
+        prev = v
+        let z: u16 = zigzag_i16(d)
+        out[i] = z.to_u8()
+        out[n + i] = (z >> 8u16).to_u8()
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn decode_i16_delta_shuf(raw: [u8], n: u64) -> Result<Vec<i16>, str> {
+    if raw.len() != n * 2u64 {
+        return .Err("i16 delta-shuffled plane length mismatch")
+    }
+    let out = Vec.with_capacity<i16>(n)
+    let prev: i16 = 0i16
+    let i: u64 = 0u64
+    while i < n {
+        let lo: u16 = raw[i].to_u16()
+        let hi: u16 = raw[n + i].to_u16()
+        let z: u16 = lo | (hi << 8u16)
+        let d: i16 = unzigzag_u16(z)
+        let v: i16 = std.i16.wrapping_add(prev, d)
+        prev = v
+        out.push(v)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn encode_i32_delta_shuf(vals: [i32]) -> Vec<u8> {
+    let n = vals.len()
+    let out: Vec<u8> = Vec.zeroed_u8(n * 4u64)
+    let prev: i32 = 0i32
+    let i: u64 = 0u64
+    while i < n {
+        let v = vals[i]
+        let d: i32 = std.i32.wrapping_sub(v, prev)
+        prev = v
+        let z: u32 = zigzag_i32(d)
+        out[i] = z.to_u8()
+        out[n + i] = (z >> 8u32).to_u8()
+        out[2u64 * n + i] = (z >> 16u32).to_u8()
+        out[3u64 * n + i] = (z >> 24u32).to_u8()
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn decode_i32_delta_shuf(raw: [u8], n: u64) -> Result<Vec<i32>, str> {
+    if raw.len() != n * 4u64 {
+        return .Err("i32 delta-shuffled plane length mismatch")
+    }
+    let out = Vec.with_capacity<i32>(n)
+    let prev: i32 = 0i32
+    let i: u64 = 0u64
+    while i < n {
+        let z: u32 = raw[i].to_u32() |
+            (raw[n + i].to_u32() << 8u32) |
+            (raw[2u64 * n + i].to_u32() << 16u32) |
+            (raw[3u64 * n + i].to_u32() << 24u32)
+        let d: i32 = unzigzag_u32(z)
+        let v: i32 = std.i32.wrapping_add(prev, d)
+        prev = v
+        out.push(v)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn encode_u32_delta_shuf(vals: [u32]) -> Vec<u8> {
+    let n = vals.len()
+    let out: Vec<u8> = Vec.zeroed_u8(n * 4u64)
+    let prev: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let v = vals[i]
+        let delta: i32 = std.u32.wrapping_sub(v, prev).to_i32()
+        prev = v
+        let z: u32 = zigzag_i32(delta)
+        out[i] = z.to_u8()
+        out[n + i] = (z >> 8u32).to_u8()
+        out[2u64 * n + i] = (z >> 16u32).to_u8()
+        out[3u64 * n + i] = (z >> 24u32).to_u8()
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn decode_u32_delta_shuf(raw: [u8], n: u64) -> Result<Vec<u32>, str> {
+    if raw.len() != n * 4u64 {
+        return .Err("u32 delta-shuffled plane length mismatch")
+    }
+    let out = Vec.with_capacity<u32>(n)
+    let prev: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let z: u32 = raw[i].to_u32() |
+            (raw[n + i].to_u32() << 8u32) |
+            (raw[2u64 * n + i].to_u32() << 16u32) |
+            (raw[3u64 * n + i].to_u32() << 24u32)
+        let d: u32 = unzigzag_u32(z).to_u32()
+        let v: u32 = std.u32.wrapping_add(prev, d)
+        prev = v
+        out.push(v)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn encode_u64_delta_shuf(vals: [u64]) -> Vec<u8> {
+    let n = vals.len()
+    let out: Vec<u8> = Vec.zeroed_u8(n * 8u64)
+    let prev: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let v = vals[i]
+        let delta: i64 = std.u64.wrapping_sub(v, prev).to_i64()
+        prev = v
+        let z: u64 = zigzag_i64(delta)
+        out[i] = z.to_u8()
+        out[n + i] = (z >> 8u64).to_u8()
+        out[2u64 * n + i] = (z >> 16u64).to_u8()
+        out[3u64 * n + i] = (z >> 24u64).to_u8()
+        out[4u64 * n + i] = (z >> 32u64).to_u8()
+        out[5u64 * n + i] = (z >> 40u64).to_u8()
+        out[6u64 * n + i] = (z >> 48u64).to_u8()
+        out[7u64 * n + i] = (z >> 56u64).to_u8()
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn decode_u64_delta_shuf(raw: [u8], n: u64) -> Result<Vec<u64>, str> {
+    if raw.len() != n * 8u64 {
+        return .Err("u64 delta-shuffled plane length mismatch")
+    }
+    let out = Vec.with_capacity<u64>(n)
+    let prev: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let z: u64 = raw[i].to_u64() |
+            (raw[n + i].to_u64() << 8u64) |
+            (raw[2u64 * n + i].to_u64() << 16u64) |
+            (raw[3u64 * n + i].to_u64() << 24u64) |
+            (raw[4u64 * n + i].to_u64() << 32u64) |
+            (raw[5u64 * n + i].to_u64() << 40u64) |
+            (raw[6u64 * n + i].to_u64() << 48u64) |
+            (raw[7u64 * n + i].to_u64() << 56u64)
+        let d: u64 = unzigzag_u64(z).to_u64()
+        let v: u64 = std.u64.wrapping_add(prev, d)
+        prev = v
+        out.push(v)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn encode_f32_xor_shuf(vals: [f32]) -> Result<Vec<u8>, str> {
+    let n = vals.len()
+    let out: Vec<u8> = Vec.zeroed_u8(n * 4u64)
+    let prev: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let v = vals[i]
+        if !std.f32.is_finite(v) {
+            return .Err("f32 column contains a non-finite value")
+        }
+        let bits: u32 = v.to_bits()
+        let d: u32 = bits ^ prev
+        prev = bits
+        out[i] = d.to_u8()
+        out[n + i] = (d >> 8u32).to_u8()
+        out[2u64 * n + i] = (d >> 16u32).to_u8()
+        out[3u64 * n + i] = (d >> 24u32).to_u8()
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn decode_f32_xor_shuf(raw: [u8], n: u64) -> Result<Vec<f32>, str> {
+    if raw.len() != n * 4u64 {
+        return .Err("f32 xor-shuffled plane length mismatch")
+    }
+    let out = Vec.with_capacity<f32>(n)
+    let prev: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let d: u32 = raw[i].to_u32() |
+            (raw[n + i].to_u32() << 8u32) |
+            (raw[2u64 * n + i].to_u32() << 16u32) |
+            (raw[3u64 * n + i].to_u32() << 24u32)
+        let bits: u32 = prev ^ d
+        prev = bits
+        let v: f32 = std.f32.from_bits(bits)
+        if !std.f32.is_finite(v) {
+            return .Err("f32 column decoded a non-finite value")
+        }
+        out.push(v)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn f32_to_f16(x: f32) -> u16 {
+    let bits: u32 = x.to_bits()
+    let sign: u32 = (bits >> 16u32) & 0x8000u32
+    let exp: i32 = ((bits >> 23u32) & 0xffu32).to_i32()
+    let mant: u32 = bits & 0x7fffffu32
+    if exp == 255i32 {
+        if mant == 0u32 {
+            return (sign | 0x7c00u32).to_u16()
+        }
+        let payload: u32 = mant >> 13u32
+        return (sign | 0x7e00u32 | payload).to_u16()
+    }
+    let h_exp: i32 = exp - 112i32
+    if h_exp >= 31i32 {
+        return (sign | 0x7c00u32).to_u16()
+    }
+    if h_exp > 0i32 {
+        let q: u32 = mant >> 13u32
+        let rem: u32 = mant & 0x1fffu32
+        if rem > 0x1000u32 || (rem == 0x1000u32 && (q & 1u32) == 1u32) {
+            q = q + 1u32
+        }
+        let he: i32 = h_exp
+        if q >= 0x400u32 {
+            q = 0u32
+            he = he + 1i32
+        }
+        if he >= 31i32 {
+            return (sign | 0x7c00u32).to_u16()
+        }
+        return (sign | (he.to_u32() << 10u32) | q).to_u16()
+    }
+    if h_exp < -10i32 {
+        return sign.to_u16()
+    }
+    let m: u32 = 0x800000u32 + mant
+    let shift: u32 = (14i32 - h_exp).to_u32()
+    let q: u32 = m >> shift
+    let mask: u32 = (1u32 << shift) - 1u32
+    let rem: u32 = m & mask
+    let half: u32 = 1u32 << (shift - 1u32)
+    let out_q: u32 = q
+    if rem > half || (rem == half && (q & 1u32) == 1u32) {
+        out_q = out_q + 1u32
+    }
+    (sign | out_q).to_u16()
+}
+
+pub fn f16_to_f32(h: u16) -> f32 {
+    let hv: u32 = h.to_u32()
+    let sign: u32 = (hv & 0x8000u32) << 16u32
+    let exp: u32 = (hv >> 10u32) & 0x1fu32
+    let mant: u32 = hv & 0x3ffu32
+    if exp == 0u32 {
+        if mant == 0u32 {
+            return std.f32.from_bits(sign)
+        }
+        let m: u32 = mant
+        let k: u32 = 0u32
+        while (m & 0x400u32) == 0u32 {
+            m = m << 1u32
+            k = k + 1u32
+        }
+        let biased: u32 = 113u32 - k
+        let bits: u32 = sign | (biased << 23u32) | ((m & 0x3ffu32) << 13u32)
+        return std.f32.from_bits(bits)
+    }
+    if exp == 31u32 {
+        if mant == 0u32 {
+            return std.f32.from_bits(sign | 0x7f800000u32)
+        }
+        return std.f32.from_bits(sign | 0x7fc00000u32 | (mant << 13u32))
+    }
+    let bits: u32 = sign | ((exp + 112u32) << 23u32) | (mant << 13u32)
+    std.f32.from_bits(bits)
+}
+
+priv fn f32_to_f16_finite(v: f32) -> Option<u16> {
+    if !std.f32.is_finite(v) || std.f32.abs(v) > 65504.0f32 {
+        return .None
+    }
+    .Some(f32_to_f16(v))
+}
+
+pub fn encode_f16_xor_shuf(vals: [f32]) -> Result<Vec<u8>, str> {
+    let n = vals.len()
+    let bits = Vec.with_capacity<u16>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let v = vals[i]
+        let b = match f32_to_f16_finite(v) {
+            .Some(x) => x,
+            .None => return .Err("f16 column value overflows or is non-finite")
+        }
+        bits.push(b)
+        i = i + 1u64
+    }
+    let bv = bits.view_of()
+    .Ok(encode_u16_xor_shuf(bv))
+}
+
+pub fn decode_f16_xor_shuf(raw: [u8], n: u64) -> Result<Vec<f32>, str> {
+    let codes = decode_u16_xor_shuf(raw, n)?
+    let out = Vec.with_capacity<f32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let v: f32 = f16_to_f32(codes[i])
+        if !std.f32.is_finite(v) {
+            return .Err("f16 column decoded a non-finite value")
+        }
+        out.push(v)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn scaled_f16_scale(vals: [f32]) -> Option<f32> {
+    if vals.len() == 0u64 {
+        return .None
+    }
+    let max_abs: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < vals.len() {
+        let v = vals[i]
+        if !std.f32.is_finite(v) {
+            return .None
+        }
+        let a: f32 = std.f32.abs(v)
+        if a > max_abs {
+            max_abs = a
+        }
+        i = i + 1u64
+    }
+    if max_abs <= 0.0f32 {
+        return .None
+    }
+    let max_bits: u32 = max_abs.to_bits()
+    let exp_bits: u32 = (max_bits >> 23u32) & 0xffu32
+    if exp_bits == 0u32 || exp_bits == 255u32 {
+        return .None
+    }
+    let exp: i32 = exp_bits.to_i32() - 127i32
+    let scale_exp: i32 = exp - 14i32
+    if scale_exp < -126i32 || scale_exp > 127i32 {
+        return .None
+    }
+    let scale_bits: u32 = (scale_exp + 127i32).to_u32() << 23u32
+    let scale: f32 = std.f32.from_bits(scale_bits)
+    let scale_exp_bits: u32 = (scale.to_bits() >> 23u32) & 0xffu32
+    if scale_exp_bits == 0u32 || scale_exp_bits == 255u32 {
+        return .None
+    }
+    let ratio: f64 = max_abs.to_f64() / scale.to_f64()
+    if ratio <= 65504.0f64 && ratio >= 0.0f64 {
+        return .Some(scale)
+    }
+    .None
+}
+
+priv fn quantize_scaled_f16_one(v: f32, scale: f32, toward_zero: bool) -> Result<u16, str> {
+    if !std.f32.is_finite(v) {
+        return .Err("scaled f16 input is not finite")
+    }
+    if v == 0.0f32 {
+        if (v.to_bits() >> 31u32) != 0u32 {
+            return .Ok(0x8000u16)
+        }
+        return .Ok(0u16)
+    }
+    let scaled: f32 = (v.to_f64() / scale.to_f64()).to_f32()
+    let init = match f32_to_f16_finite(scaled) {
+        .Some(b) => b,
+        .None => return .Err("scaled f16 value overflows or is non-finite")
+    }
+    let bits: u16 = init
+    let scale_d: f64 = scale.to_f64()
+    if toward_zero {
+        let limit: f32 = std.f32.abs(v)
+        let go: bool = true
+        while go && (bits & 0x7fffu16) != 0u16 {
+            let decoded: f32 = (f16_to_f32(bits).to_f64() * scale_d).to_f32()
+            if std.f32.is_finite(decoded) && std.f32.abs(decoded) <= limit {
+                go = false
+            } else {
+                bits = bits - 1u16
+            }
+        }
+    }
+    let decoded: f32 = (f16_to_f32(bits).to_f64() * scale_d).to_f32()
+    if !std.f32.is_finite(decoded) || decoded == 0.0f32 {
+        return .Err("scaled f16 value underflowed or overflowed")
+    }
+    .Ok(bits)
+}
+
+pub fn encode_scaled_f16(vals: [f32], scale: f32) -> Result<Vec<u16>, str> {
+    if !std.f32.is_finite(scale) || scale <= 0.0f32 {
+        return .Err("scaled f16 scale must be finite and positive")
+    }
+    let out = Vec.with_capacity<u16>(vals.len())
+    let i: u64 = 0u64
+    while i < vals.len() {
+        let b = quantize_scaled_f16_one(vals[i], scale, false)?
+        out.push(b)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn encode_scaled_f16_toward_zero(vals: [f32], scale: f32, toward_zero: bool) -> Result<Vec<u16>, str> {
+    if !std.f32.is_finite(scale) || scale <= 0.0f32 {
+        return .Err("scaled f16 scale must be finite and positive")
+    }
+    let out = Vec.with_capacity<u16>(vals.len())
+    let i: u64 = 0u64
+    while i < vals.len() {
+        let b = quantize_scaled_f16_one(vals[i], scale, toward_zero)?
+        out.push(b)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn decode_scaled_f16(codes: [u16], scale: f32) -> Result<Vec<f32>, str> {
+    if !std.f32.is_finite(scale) || scale <= 0.0f32 {
+        return .Err("scaled f16 scale must be finite and positive")
+    }
+    let out = Vec.with_capacity<f32>(codes.len())
+    let scale_d: f64 = scale.to_f64()
+    let i: u64 = 0u64
+    while i < codes.len() {
+        let h: f32 = f16_to_f32(codes[i])
+        if !std.f32.is_finite(h) {
+            return .Err("scaled f16 code is non-finite")
+        }
+        let v: f32 = (h.to_f64() * scale_d).to_f32()
+        if !std.f32.is_finite(v) {
+            return .Err("scaled f16 decode overflowed")
+        }
+        out.push(v)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn sign_not_zero(v: f32) -> f32 {
+    if v >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+}
+
+pub fn oct16_encode(n: [f32; 3]) -> [i16; 2] {
+    let n0: f32 = n[0]
+    let n1: f32 = n[1]
+    let n2: f32 = n[2]
+    let l1: f32 = std.f32.abs(n0) + std.f32.abs(n1) + std.f32.abs(n2)
+    if !std.f32.is_finite(l1) || l1 <= 0.0f32 {
+        return [0i16, 0i16]
+    }
+    let x: f32 = n0 / l1
+    let y: f32 = n1 / l1
+    if n2 < 0.0f32 {
+        let ox: f32 = (1.0f32 - std.f32.abs(y)) * sign_not_zero(x)
+        let oy: f32 = (1.0f32 - std.f32.abs(x)) * sign_not_zero(y)
+        x = ox
+        y = oy
+    }
+    let sx: f32 = std.f32.clamp(x, -1.0f32, 1.0f32) * 32767.0f32
+    let sy: f32 = std.f32.clamp(y, -1.0f32, 1.0f32) * 32767.0f32
+    [std.f32.round(sx).to_i16(), std.f32.round(sy).to_i16()]
+}
+
+pub fn oct16_decode(x: i16, y: i16) -> [f32; 3] {
+    let fx: f32 = std.f32.clamp(x.to_f32() / 32767.0f32, -1.0f32, 1.0f32)
+    let fy: f32 = std.f32.clamp(y.to_f32() / 32767.0f32, -1.0f32, 1.0f32)
+    let z: f32 = 1.0f32 - std.f32.abs(fx) - std.f32.abs(fy)
+    if z < 0.0f32 {
+        let nx: f32 = (1.0f32 - std.f32.abs(fy)) * sign_not_zero(fx)
+        let ny: f32 = (1.0f32 - std.f32.abs(fx)) * sign_not_zero(fy)
+        fx = nx
+        fy = ny
+    }
+    let len: f32 = std.f32.sqrt(fx * fx + fy * fy + z * z)
+    if len > 0.0f32 && std.f32.is_finite(len) {
+        return [fx / len, fy / len, z / len]
+    }
+    [0.0f32, 0.0f32, 1.0f32]
+}
+
+priv fn quant_axis_check(pts: [[f32; 3]], axis: u64, origin: f32, step_d: f64) -> Result<Vec<i32>, str> {
+    let min_q: f64 = -2147483648.0f64
+    let max_q: f64 = 2147483647.0f64
+    let orig_d: f64 = origin.to_f64()
+    let out = Vec.with_capacity<i32>(pts.len())
+    let i: u64 = 0u64
+    while i < pts.len() {
+        let p: f32 = pts[i][axis]
+        let q: f64 = std.f64.round((p.to_f64() - orig_d) / step_d)
+        if !std.f64.is_finite(q) || q < min_q || q > max_q {
+            return .Err("quantized coordinate exceeds i32 range")
+        }
+        out.push(q.to_i32())
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn quantize_vec3(pts: [[f32; 3]], step: f32) -> Result<([f32; 3], Vec<i32>, Vec<i32>, Vec<i32>), str> {
+    if pts.len() == 0u64 {
+        return .Err("quantize_vec3 requires at least one point")
+    }
+    if !std.f32.is_finite(step) || step <= 0.0f32 {
+        return .Err("quantize_vec3 step must be finite and positive")
+    }
+    let i0: u64 = 0u64
+    while i0 < pts.len() {
+        if !std.f32.is_finite(pts[i0][0]) || !std.f32.is_finite(pts[i0][1]) || !std.f32.is_finite(pts[i0][2]) {
+            return .Err("quantize_vec3 input contains a non-finite coordinate")
+        }
+        i0 = i0 + 1u64
+    }
+    let lo: [f32; 3] = [pts[0][0], pts[0][1], pts[0][2]]
+    let hi: [f32; 3] = [pts[0][0], pts[0][1], pts[0][2]]
+    let i: u64 = 1u64
+    while i < pts.len() {
+        let a: u64 = 0u64
+        while a < 3u64 {
+            if pts[i][a] < lo[a] {
+                lo[a] = pts[i][a]
+            }
+            if pts[i][a] > hi[a] {
+                hi[a] = pts[i][a]
+            }
+            a = a + 1u64
+        }
+        i = i + 1u64
+    }
+    let origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let step_d: f64 = step.to_f64()
+    let min_q: f64 = -2147483648.0f64
+    let max_q: f64 = 2147483647.0f64
+    let a: u64 = 0u64
+    while a < 3u64 {
+        let mid: f32 = ((lo[a].to_f64() + hi[a].to_f64()) * 0.5f64).to_f32()
+        if !std.f32.is_finite(mid) {
+            return .Err("quantize_vec3 origin midpoint is not finite")
+        }
+        let q_lo: f64 = std.f64.round((lo[a].to_f64() - mid.to_f64()) / step_d)
+        let q_hi: f64 = std.f64.round((hi[a].to_f64() - mid.to_f64()) / step_d)
+        let dec_lo: f32 = (mid.to_f64() + q_lo * step_d).to_f32()
+        let dec_hi: f32 = (mid.to_f64() + q_hi * step_d).to_f32()
+        if !std.f64.is_finite(q_lo) || !std.f64.is_finite(q_hi) || q_lo < min_q || q_hi > max_q || !std.f32.is_finite(dec_lo) || !std.f32.is_finite(dec_hi) {
+            return .Err("quantize_vec3 coordinate range is invalid")
+        }
+        origin[a] = mid
+        a = a + 1u64
+    }
+    let qx = quant_axis_check(pts, 0u64, origin[0], step_d)?
+    let qy = quant_axis_check(pts, 1u64, origin[1], step_d)?
+    let qz = quant_axis_check(pts, 2u64, origin[2], step_d)?
+    .Ok((origin, qx, qy, qz))
+}
+
+pub fn dequantize_vec3(origin: [f32; 3], step: f32, qx: [i32], qy: [i32], qz: [i32]) -> Result<Vec<[f32; 3]>, str> {
+    if !std.f32.is_finite(step) || step <= 0.0f32 {
+        return .Err("dequantize_vec3 step must be finite and positive")
+    }
+    if !std.f32.is_finite(origin[0]) || !std.f32.is_finite(origin[1]) || !std.f32.is_finite(origin[2]) {
+        return .Err("dequantize_vec3 origin must be finite")
+    }
+    if qx.len() != qy.len() || qx.len() != qz.len() {
+        return .Err("dequantize_vec3 axis lengths differ")
+    }
+    let step_d: f64 = step.to_f64()
+    let o0: f64 = origin[0].to_f64()
+    let o1: f64 = origin[1].to_f64()
+    let o2: f64 = origin[2].to_f64()
+    let out = Vec.with_capacity<[f32; 3]>(qx.len())
+    let i: u64 = 0u64
+    while i < qx.len() {
+        let x: f32 = (o0 + qx[i].to_f64() * step_d).to_f32()
+        let y: f32 = (o1 + qy[i].to_f64() * step_d).to_f32()
+        let z: f32 = (o2 + qz[i].to_f64() * step_d).to_f32()
+        if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) {
+            return .Err("dequantized position is not finite")
+        }
+        out.push([x, y, z])
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn auto_pos_step(pts: [[f32; 3]]) -> Option<f32> {
+    if pts.len() == 0u64 {
+        return .None
+    }
+    let lo: [f32; 3] = [pts[0][0], pts[0][1], pts[0][2]]
+    let hi: [f32; 3] = [pts[0][0], pts[0][1], pts[0][2]]
+    let i: u64 = 1u64
+    while i < pts.len() {
+        let a: u64 = 0u64
+        while a < 3u64 {
+            if pts[i][a] < lo[a] {
+                lo[a] = pts[i][a]
+            }
+            if pts[i][a] > hi[a] {
+                hi[a] = pts[i][a]
+            }
+            a = a + 1u64
+        }
+        i = i + 1u64
+    }
+    let d0: f64 = hi[0].to_f64() - lo[0].to_f64()
+    let d1: f64 = hi[1].to_f64() - lo[1].to_f64()
+    let d2: f64 = hi[2].to_f64() - lo[2].to_f64()
+    let extent: f64 = std.f64.max(std.f64.max(d0, d1), d2)
+    if !std.f64.is_finite(extent) || extent <= 0.0f64 {
+        return .None
+    }
+    let step: f32 = (extent / 1048576.0f64).to_f32()
+    if std.f32.is_finite(step) && step > 0.0f32 {
+        return .Some(step)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Chunk framing and checksums
+// ---------------------------------------------------------------------------
+
+pub fn checksum_split(prefix: [u8], payload: [u8]) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    h.update(prefix)
+    h.update(payload)
+    h.finish()
+}
+
+pub fn write_chunk(mut out: std.bytes.Bytes, raw: [u8]) {
+    if raw.len() < 64u64 {
+        out.push_byte(CODEC_RAW)
+        out.push_u64_le(raw.len())
+        out.push_bytes(raw)
+        return
+    }
+    let comp = std.compress.zstd.compress(raw)
+    if comp.len() < raw.len() {
+        out.push_byte(CODEC_ZSTD)
+        out.push_u64_le(comp.len())
+        out.push_bytes(comp.view_of())
+    } else {
+        out.push_byte(CODEC_RAW)
+        out.push_u64_le(raw.len())
+        out.push_bytes(raw)
+    }
+}
+
+priv fn chunk_header(data: [u8], at: u64) -> Result<(u8, u64, u64), str> {
+    if at >= data.len() {
+        return .Err("truncated chunk header")
+    }
+    let codec: u8 = data[at]
+    if codec != CODEC_RAW && codec != CODEC_ZSTD {
+        return .Err("unknown chunk codec")
+    }
+    let hpos: u64 = at + 1u64
+    if hpos > data.len() || data.len() - hpos < 8u64 {
+        return .Err("truncated chunk length")
+    }
+    let stored_len: u64 = std.bytes.load_u64_le(data, hpos)
+    let start: u64 = hpos + 8u64
+    if start > data.len() || stored_len > data.len() - start {
+        return .Err("truncated chunk payload")
+    }
+    .Ok((codec, start, stored_len))
+}
+
+priv fn zstd_single_frame_len(stored: [u8]) -> Result<u64, str> {
+    if stored.len() == 0u64 {
+        return .Err("empty zstd chunk")
+    }
+    let res: Result<(std.compress.zstd.FrameHeaderInfo, u64), std.compress.zstd.Error> = try std.compress.zstd.scan_frame(stored)
+    let frame_len: u64 = match res {
+        .Ok(pair) => pair.1,
+        .Err(_) => return .Err("invalid zstd frame header")
+    }
+    if frame_len != stored.len() {
+        return .Err("trailing bytes after zstd frame")
+    }
+    .Ok(frame_len)
+}
+
+priv fn decode_zstd_exact(stored: [u8], expected_len: u64) -> Result<Vec<u8>, str> {
+    let _ = zstd_single_frame_len(stored)?
+    let res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(stored, expected_len)
+    match res {
+        .Ok(out) => {
+            if out.len() != expected_len {
+                return .Err("zstd decoded length mismatch")
+            }
+            .Ok(out)
+        },
+        .Err(_) => .Err("corrupt or oversized zstd chunk")
+    }
+}
+
+priv fn decode_zstd_bounded(stored: [u8], max_out: u64) -> Result<Vec<u8>, str> {
+    let _ = zstd_single_frame_len(stored)?
+    let res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(stored, max_out)
+    match res {
+        .Ok(out) => .Ok(out),
+        .Err(_) => .Err("corrupt or oversized zstd chunk")
+    }
+}
+
+pub fn read_chunk(data: [u8], mut pos: u64, expected_len: u64) -> Result<Vec<u8>, str> {
+    let hdr = chunk_header(data, pos)?
+    let codec: u8 = hdr.0
+    let start: u64 = hdr.1
+    let len: u64 = hdr.2
+    let end: u64 = start + len
+    pos = end
+    let stored: [u8] = data[start..end]
+    if codec == CODEC_RAW {
+        if len != expected_len {
+            return .Err("raw chunk length mismatch")
+        }
+        let out = Vec.with_capacity<u8>(len)
+        out.push_bytes(stored)
+        return .Ok(out)
+    }
+    decode_zstd_exact(stored, expected_len)
+}
+
+pub fn read_chunk_unbounded(data: [u8], mut pos: u64, max_out: u64) -> Result<Vec<u8>, str> {
+    let hdr = chunk_header(data, pos)?
+    let codec: u8 = hdr.0
+    let start: u64 = hdr.1
+    let len: u64 = hdr.2
+    let end: u64 = start + len
+    pos = end
+    let stored: [u8] = data[start..end]
+    if codec == CODEC_RAW {
+        if len > max_out {
+            return .Err("raw chunk exceeds max_out")
+        }
+        let out = Vec.with_capacity<u8>(len)
+        out.push_bytes(stored)
+        return .Ok(out)
+    }
+    decode_zstd_bounded(stored, max_out)
+}
+
+// ---------------------------------------------------------------------------
+// meshopt index buffer codec (triangle list, v0/v1)
+// ---------------------------------------------------------------------------
+
+priv fn decode_vbyte(data: [u8], pos0: u64, limit: u64) -> Result<(u32, u64), str> {
+    let pos: u64 = pos0
+    if pos >= limit || pos >= data.len() {
+        return .Err("truncated meshopt varint")
+    }
+    let lead: u8 = data[pos]
+    pos = pos + 1u64
+    if lead < 128u8 {
+        return .Ok((lead.to_u32(), pos))
+    }
+    let acc: u32 = (lead & 127u8).to_u32()
+    let shift: u32 = 7u32
+    let step: u32 = 0u32
+    while step < 4u32 {
+        if pos >= limit || pos >= data.len() {
+            return .Err("truncated meshopt varint")
+        }
+        let g: u8 = data[pos]
+        pos = pos + 1u64
+        acc = acc | ((g & 127u8).to_u32() << shift)
+        shift = shift + 7u32
+        if g < 128u8 {
+            break
+        }
+        step = step + 1u32
+    }
+    .Ok((acc, pos))
+}
+
+priv fn encode_vbyte(mut data: Vec<u8>, v0: u32) {
+    let v: u32 = v0
+    let go: bool = true
+    while go {
+        let low: u8 = (v & 127u32).to_u8()
+        let flag: u8 = if v > 127u32 { 128u8 } else { 0u8 }
+        data.push(low | flag)
+        v = v >> 7u32
+        if v == 0u32 {
+            go = false
+        }
+    }
+}
+
+priv fn decode_index_delta(data: [u8], pos0: u64, limit: u64, last: u32) -> Result<(u32, u64), str> {
+    let dr = decode_vbyte(data, pos0, limit)?
+    let (v, np) = dr
+    let d: u32 = (v >> 1u32) ^ std.u32.wrapping_neg(v & 1u32)
+    .Ok((std.u32.wrapping_add(last, d), np))
+}
+
+priv fn encode_index_delta(mut data: Vec<u8>, index: u32, last: u32) {
+    let d: u32 = std.u32.wrapping_sub(index, last)
+    let sign: u32 = (d.to_i32() >> 31).to_u32()
+    let v: u32 = std.u32.wrapping_mul(d, 2u32) ^ sign
+    encode_vbyte(mut data, v)
+}
+
+pub fn decode_index_buffer(encoded: [u8], index_count: u64) -> Result<Vec<u32>, str> {
+    if index_count % 3u64 != 0u64 {
+        return .Err("meshopt index count not multiple of 3")
+    }
+    let tri_count: u64 = index_count / 3u64
+    if tri_count > encoded.len() {
+        return .Err("meshopt index stream too short")
+    }
+    let min_len: u64 = 1u64 + tri_count + 16u64
+    if encoded.len() < min_len {
+        return .Err("meshopt index stream too short")
+    }
+    let header: u8 = encoded[0]
+    if (header & 0xf0u8) != INDEX_HEADER || (header & 0x0fu8) > 1u8 {
+        return .Err("invalid meshopt index header")
+    }
+    let version: u8 = header & 0x0fu8
+    let fecmax: u8 = if version >= 1u8 { 13u8 } else { 15u8 }
+    let edge_fifo: Vec<[u32; 2]> = Vec.filled(16u64, [std.u32.MAX, std.u32.MAX])
+    let vert_fifo = Vec.filled<u32>(16u64, std.u32.MAX)
+    let edge_off: u64 = 0u64
+    let vert_off: u64 = 0u64
+    let next: u32 = 0u32
+    let last: u32 = 0u32
+    let code_end: u64 = 1u64 + tri_count
+    let data_pos: u64 = code_end
+    let data_safe_end: u64 = encoded.len() - 16u64
+    let codeaux_table: [u8] = encoded[data_safe_end..encoded.len()]
+    let out = Vec.with_capacity<u32>(index_count)
+    let t: u64 = 0u64
+    while t < tri_count {
+        let codetri: u8 = encoded[1u64 + t]
+        if codetri < 0xf0u8 {
+            let fe: u64 = (codetri >> 4u8).to_u64()
+            let eidx: u64 = std.u64.wrapping_sub(edge_off, 1u64 + fe) & 15u64
+            let a: u32 = edge_fifo[eidx][0]
+            let b: u32 = edge_fifo[eidx][1]
+            let fec: u8 = codetri & 15u8
+            let c: u32 = 0u32
+            if fec < fecmax {
+                let vidx: u64 = std.u64.wrapping_sub(vert_off, 1u64 + fec.to_u64()) & 15u64
+                let cf: u32 = vert_fifo[vidx]
+                let fec0: bool = fec == 0u8
+                if fec0 { c = next } else { c = cf }
+                if fec0 { next = std.u32.wrapping_add(next, 1u32) }
+                vert_fifo[vert_off] = c
+                if fec0 { vert_off = (vert_off + 1u64) & 15u64 }
+            } else {
+                if data_pos > data_safe_end {
+                    return .Err("truncated meshopt index stream")
+                }
+                if fec != 15u8 {
+                    let delta: i32 = fec.to_i32() * 2i32 - 27i32
+                    c = std.u32.wrapping_add(last, delta.to_u32())
+                } else {
+                    let r = decode_index_delta(encoded, data_pos, data_safe_end + 16u64, last)?
+                    let (cv, np) = r
+                    c = cv
+                    data_pos = np
+                }
+                last = c
+                vert_fifo[vert_off] = c
+                vert_off = (vert_off + 1u64) & 15u64
+            }
+            edge_fifo[edge_off] = [c, b]
+            edge_off = (edge_off + 1u64) & 15u64
+            edge_fifo[edge_off] = [a, c]
+            edge_off = (edge_off + 1u64) & 15u64
+            out.push(a)
+            out.push(b)
+            out.push(c)
+        } else if codetri < 0xfeu8 {
+            let codeaux: u8 = codeaux_table[(codetri & 15u8).to_u64()]
+            let feb: u64 = (codeaux >> 4u8).to_u64()
+            let fec: u64 = (codeaux & 15u8).to_u64()
+            let a: u32 = next
+            next = std.u32.wrapping_add(next, 1u32)
+            let feb0: bool = feb == 0u64
+            let b: u32 = 0u32
+            if feb0 {
+                b = next
+            } else {
+                let vidx: u64 = std.u64.wrapping_sub(vert_off, feb) & 15u64
+                b = vert_fifo[vidx]
+            }
+            if feb0 { next = std.u32.wrapping_add(next, 1u32) }
+            let fec0: bool = fec == 0u64
+            let c: u32 = 0u32
+            if fec0 {
+                c = next
+            } else {
+                let vidx: u64 = std.u64.wrapping_sub(vert_off, fec) & 15u64
+                c = vert_fifo[vidx]
+            }
+            if fec0 { next = std.u32.wrapping_add(next, 1u32) }
+            out.push(a)
+            out.push(b)
+            out.push(c)
+            vert_fifo[vert_off] = a
+            vert_off = (vert_off + 1u64) & 15u64
+            vert_fifo[vert_off] = b
+            if feb0 { vert_off = (vert_off + 1u64) & 15u64 }
+            vert_fifo[vert_off] = c
+            if fec0 { vert_off = (vert_off + 1u64) & 15u64 }
+            edge_fifo[edge_off] = [b, a]
+            edge_off = (edge_off + 1u64) & 15u64
+            edge_fifo[edge_off] = [c, b]
+            edge_off = (edge_off + 1u64) & 15u64
+            edge_fifo[edge_off] = [a, c]
+            edge_off = (edge_off + 1u64) & 15u64
+        } else {
+            if data_pos > data_safe_end {
+                return .Err("truncated meshopt index stream")
+            }
+            let codeaux: u8 = encoded[data_pos]
+            data_pos = data_pos + 1u64
+            let fea: u64 = if codetri == 0xfeu8 { 0u64 } else { 15u64 }
+            let feb: u64 = (codeaux >> 4u8).to_u64()
+            let fec: u64 = (codeaux & 15u8).to_u64()
+            if codeaux == 0u8 {
+                next = 0u32
+            }
+            let a: u32 = 0u32
+            if fea == 0u64 {
+                a = next
+                next = std.u32.wrapping_add(next, 1u32)
+            }
+            let b: u32 = 0u32
+            if feb == 0u64 {
+                b = next
+                next = std.u32.wrapping_add(next, 1u32)
+            } else {
+                let vidx: u64 = std.u64.wrapping_sub(vert_off, feb) & 15u64
+                b = vert_fifo[vidx]
+            }
+            let c: u32 = 0u32
+            if fec == 0u64 {
+                c = next
+                next = std.u32.wrapping_add(next, 1u32)
+            } else {
+                let vidx: u64 = std.u64.wrapping_sub(vert_off, fec) & 15u64
+                c = vert_fifo[vidx]
+            }
+            if fea == 15u64 {
+                let r = decode_index_delta(encoded, data_pos, data_safe_end + 16u64, last)?
+                let (cv, np) = r
+                a = cv
+                data_pos = np
+                last = a
+            }
+            if feb == 15u64 {
+                let r = decode_index_delta(encoded, data_pos, data_safe_end + 16u64, last)?
+                let (cv, np) = r
+                b = cv
+                data_pos = np
+                last = b
+            }
+            if fec == 15u64 {
+                let r = decode_index_delta(encoded, data_pos, data_safe_end + 16u64, last)?
+                let (cv, np) = r
+                c = cv
+                data_pos = np
+                last = c
+            }
+            out.push(a)
+            out.push(b)
+            out.push(c)
+            vert_fifo[vert_off] = a
+            vert_off = (vert_off + 1u64) & 15u64
+            vert_fifo[vert_off] = b
+            if feb == 0u64 || feb == 15u64 {
+                vert_off = (vert_off + 1u64) & 15u64
+            }
+            vert_fifo[vert_off] = c
+            if fec == 0u64 || fec == 15u64 {
+                vert_off = (vert_off + 1u64) & 15u64
+            }
+            edge_fifo[edge_off] = [b, a]
+            edge_off = (edge_off + 1u64) & 15u64
+            edge_fifo[edge_off] = [c, b]
+            edge_off = (edge_off + 1u64) & 15u64
+            edge_fifo[edge_off] = [a, c]
+            edge_off = (edge_off + 1u64) & 15u64
+        }
+        t = t + 1u64
+    }
+    if data_pos != data_safe_end {
+        return .Err("meshopt index stream trailing or short bytes")
+    }
+    .Ok(out)
+}
+
+priv fn get_edge_fifo(edge_fifo: [[u32; 2]], a: u32, b: u32, c: u32, offset: u64) -> i64 {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let idx: u64 = std.u64.wrapping_sub(offset, 1u64 + i) & 15u64
+        let e0: u32 = edge_fifo[idx][0]
+        let e1: u32 = edge_fifo[idx][1]
+        if e0 == a && e1 == b {
+            return (i * 4u64).to_i64()
+        }
+        if e0 == b && e1 == c {
+            return (i * 4u64 + 1u64).to_i64()
+        }
+        if e0 == c && e1 == a {
+            return (i * 4u64 + 2u64).to_i64()
+        }
+        i = i + 1u64
+    }
+    0i64 - 1i64
+}
+
+priv fn get_vertex_fifo(vert_fifo: [u32], v: u32, offset: u64) -> i64 {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let idx: u64 = std.u64.wrapping_sub(offset, 1u64 + i) & 15u64
+        if vert_fifo[idx] == v {
+            return i.to_i64()
+        }
+        i = i + 1u64
+    }
+    0i64 - 1i64
+}
+
+priv fn push_vertex_fifo(mut vert_fifo: Vec<u32>, v: u32, mut offset: u64, cond: bool) {
+    vert_fifo[offset] = v
+    if cond {
+        offset = (offset + 1u64) & 15u64
+    }
+}
+
+priv fn push_edge_fifo(mut edge_fifo: Vec<[u32; 2]>, a: u32, b: u32, mut offset: u64) {
+    edge_fifo[offset] = [a, b]
+    offset = (offset + 1u64) & 15u64
+}
+
+priv fn get_code_aux_index(v: u8) -> i64 {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if CODE_AUX_ENCODING_TABLE[i] == v {
+            return i.to_i64()
+        }
+        i = i + 1u64
+    }
+    0i64 - 1i64
+}
+
+priv fn encode_index_buffer_core(indices: [u32], version: u8) -> Result<(Vec<u8>, Vec<u8>), str> {
+    if version > 1u8 {
+        return .Err("unsupported meshopt index encoding version")
+    }
+    if indices.len() % 3u64 != 0u64 {
+        return .Err("meshopt index count not multiple of 3")
+    }
+    let tri_count: u64 = indices.len() / 3u64
+    let header: u8 = INDEX_HEADER | version
+    let code_buf = Vec.with_capacity<u8>(tri_count)
+    let data_buf = Vec.with_capacity<u8>(tri_count * 2u64)
+    let edge_fifo: Vec<[u32; 2]> = Vec.filled(16u64, [std.u32.MAX, std.u32.MAX])
+    let vert_fifo = Vec.filled<u32>(16u64, std.u32.MAX)
+    let edge_off: u64 = 0u64
+    let vert_off: u64 = 0u64
+    let next: u32 = 0u32
+    let last: u32 = 0u32
+    let fecmax: u8 = if version >= 1u8 { 13u8 } else { 15u8 }
+    let any_rot: bool = false
+    let rotations: Vec<u8> = Vec.zeroed_u8(if tri_count == 0u64 { 0u64 } else { (tri_count + 3u64) / 4u64 })
+    let t: u64 = 0u64
+    while t < tri_count {
+        let base: u64 = t * 3u64
+        let t0: u32 = indices[base]
+        let t1: u32 = indices[base + 1u64]
+        let t2: u32 = indices[base + 2u64]
+        let fer: i64 = get_edge_fifo(edge_fifo.view_of(), t0, t1, t2, edge_off)
+        let rot: u8 = 0u8
+        if fer >= 0i64 && (fer >> 2) < 15i64 {
+            let which: u8 = (fer & 3i64).to_u8()
+            rot = if which == 0u8 { 0u8 } else if which == 1u8 { 1u8 } else { 2u8 }
+            let a: u32 = t0
+            let b: u32 = t1
+            let c: u32 = t2
+            if rot == 1u8 {
+                a = t1
+                b = t2
+                c = t0
+            } else if rot == 2u8 {
+                a = t2
+                b = t0
+                c = t1
+            }
+            let fe: u8 = (fer >> 2).to_u8()
+            let fc: i64 = get_vertex_fifo(vert_fifo.view_of(), c, vert_off)
+            let fec: u8 = 15u8
+            if fc >= 1i64 && fc < fecmax.to_i64() {
+                fec = fc.to_u8()
+            } else if c == next {
+                next = std.u32.wrapping_add(next, 1u32)
+                fec = 0u8
+            } else {
+                fec = 15u8
+            }
+            if fec == 15u8 && version >= 1u8 {
+                if std.u32.wrapping_add(c, 1u32) == last {
+                    fec = 13u8
+                    last = c
+                }
+                if c == std.u32.wrapping_add(last, 1u32) {
+                    fec = 14u8
+                    last = c
+                }
+            }
+            code_buf.push((fe << 4u8) | fec)
+            if fec == 15u8 {
+                encode_index_delta(mut data_buf, c, last)
+                last = c
+            }
+            if fec == 0u8 || fec >= fecmax {
+                push_vertex_fifo(mut vert_fifo, c, mut vert_off, true)
+            }
+            push_edge_fifo(mut edge_fifo, c, b, mut edge_off)
+            push_edge_fifo(mut edge_fifo, a, c, mut edge_off)
+        } else {
+            let rotation: u8 = if t1 == next { 1u8 } else if t2 == next { 2u8 } else { 0u8 }
+            rot = rotation
+            let a: u32 = t0
+            let b: u32 = t1
+            let c: u32 = t2
+            if rotation == 1u8 {
+                a = t1
+                b = t2
+                c = t0
+            } else if rotation == 2u8 {
+                a = t2
+                b = t0
+                c = t1
+            }
+            let reset: bool = false
+            if a == 0u32 && b == 1u32 && c == 2u32 && next > 0u32 && version >= 1u8 {
+                reset = true
+                next = 0u32
+                let z: u64 = 0u64
+                while z < 16u64 {
+                    vert_fifo[z] = std.u32.MAX
+                    z = z + 1u64
+                }
+            }
+            let fb: i64 = get_vertex_fifo(vert_fifo.view_of(), b, vert_off)
+            let fc: i64 = get_vertex_fifo(vert_fifo.view_of(), c, vert_off)
+            let fea: u8 = 15u8
+            if a == next {
+                next = std.u32.wrapping_add(next, 1u32)
+                fea = 0u8
+            } else {
+                fea = 15u8
+            }
+            let feb: u8 = 15u8
+            if fb >= 0i64 && fb < 14i64 {
+                feb = (fb + 1i64).to_u8()
+            } else if b == next {
+                next = std.u32.wrapping_add(next, 1u32)
+                feb = 0u8
+            } else {
+                feb = 15u8
+            }
+            let fec: u8 = 15u8
+            if fc >= 0i64 && fc < 14i64 {
+                fec = (fc + 1i64).to_u8()
+            } else if c == next {
+                next = std.u32.wrapping_add(next, 1u32)
+                fec = 0u8
+            } else {
+                fec = 15u8
+            }
+            let codeaux: u8 = (feb << 4u8) | fec
+            let cai: i64 = get_code_aux_index(codeaux)
+            if fea == 0u8 && cai >= 0i64 && cai < 14i64 && !reset {
+                code_buf.push((15u8 << 4u8) | cai.to_u8())
+            } else {
+                let tag: u8 = if fea == 0u8 { 14u8 } else { 15u8 }
+                code_buf.push((15u8 << 4u8) | tag)
+                data_buf.push(codeaux)
+            }
+            if fea == 15u8 {
+                encode_index_delta(mut data_buf, a, last)
+                last = a
+            }
+            if feb == 15u8 {
+                encode_index_delta(mut data_buf, b, last)
+                last = b
+            }
+            if fec == 15u8 {
+                encode_index_delta(mut data_buf, c, last)
+                last = c
+            }
+            if fea == 0u8 || fea == 15u8 {
+                push_vertex_fifo(mut vert_fifo, a, mut vert_off, true)
+            }
+            if feb == 0u8 || feb == 15u8 {
+                push_vertex_fifo(mut vert_fifo, b, mut vert_off, true)
+            }
+            if fec == 0u8 || fec == 15u8 {
+                push_vertex_fifo(mut vert_fifo, c, mut vert_off, true)
+            }
+            push_edge_fifo(mut edge_fifo, b, a, mut edge_off)
+            push_edge_fifo(mut edge_fifo, c, b, mut edge_off)
+            push_edge_fifo(mut edge_fifo, a, c, mut edge_off)
+        }
+        if rot != 0u8 {
+            any_rot = true
+            let stored_rot: u8 = if rot == 1u8 { 2u8 } else { 1u8 }
+            let idx: u64 = t >> 2u64
+            let sh: u8 = ((t & 3u64) * 2u64).to_u8()
+            rotations[idx] = rotations[idx] | (stored_rot << sh)
+        }
+        t = t + 1u64
+    }
+    let total: u64 = 1u64 + code_buf.len() + data_buf.len() + 16u64
+    let out = Vec.with_capacity<u8>(total)
+    out.push(header)
+    out.push_bytes(code_buf.view_of())
+    out.push_bytes(data_buf.view_of())
+    let ti: u64 = 0u64
+    while ti < 16u64 {
+        out.push(CODE_AUX_ENCODING_TABLE[ti])
+        ti = ti + 1u64
+    }
+    if any_rot {
+        .Ok((out, rotations))
+    } else {
+        let empty = Vec.with_capacity<u8>(0u64)
+        .Ok((out, empty))
+    }
+}
+
+pub fn encode_index_buffer(indices: [u32], version: u8) -> Result<Vec<u8>, str> {
+    let (enc, _rot) = encode_index_buffer_core(indices, version)?
+    .Ok(enc)
+}
+
+pub fn encode_index_buffer_with_rotations(indices: [u32]) -> Result<(Vec<u8>, Vec<u8>), str> {
+    encode_index_buffer_core(indices, 1u8)
+}
+
+pub fn encode_index_sequence(indices: [u32]) -> Result<Vec<u8>, str> {
+    let out = Vec.with_capacity<u8>(1u64 + indices.len() * 2u64 + 4u64)
+    out.push(SEQUENCE_HEADER | 1u8)
+    let last0: u32 = 0u32
+    let last1: u32 = 0u32
+    let current: u32 = 0u32
+    let i: u64 = 0u64
+    while i < indices.len() {
+        let index: u32 = indices[i]
+        let prev: u32 = if current == 0u32 { last0 } else { last1 }
+        let cd: i32 = std.u32.wrapping_sub(index, prev).to_i32()
+        let abs_cd: i32 = if cd < 0i32 { std.i32.wrapping_neg(cd) } else { cd }
+        if abs_cd >= 30i32 {
+            current = current ^ 1u32
+        }
+        let base: u32 = if current == 0u32 { last0 } else { last1 }
+        let d: u32 = std.u32.wrapping_sub(index, base)
+        let sign: u32 = (d.to_i32() >> 31).to_u32()
+        let v: u32 = std.u32.wrapping_mul(d, 2u32) ^ sign
+        let enc: u32 = std.u32.wrapping_mul(v, 2u32) | current
+        encode_vbyte(mut out, enc)
+        if current == 0u32 {
+            last0 = index
+        } else {
+            last1 = index
+        }
+        i = i + 1u64
+    }
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    .Ok(out)
+}
+
+pub fn decode_index_sequence(encoded: [u8], index_count: u64) -> Result<Vec<u32>, str> {
+    if index_count > encoded.len() {
+        return .Err("meshopt index sequence too short")
+    }
+    let min_len: u64 = 1u64 + index_count + 4u64
+    if encoded.len() < min_len {
+        return .Err("meshopt index sequence too short")
+    }
+    let header: u8 = encoded[0]
+    if (header & 0xf0u8) != SEQUENCE_HEADER || (header & 0x0fu8) > 1u8 {
+        return .Err("invalid meshopt index sequence header")
+    }
+    let data_pos: u64 = 1u64
+    let data_safe_end: u64 = encoded.len() - 4u64
+    let last0: u32 = 0u32
+    let last1: u32 = 0u32
+    let out = Vec.with_capacity<u32>(index_count)
+    let i: u64 = 0u64
+    while i < index_count {
+        if data_pos >= data_safe_end {
+            return .Err("truncated meshopt index sequence")
+        }
+        let r = decode_vbyte(encoded, data_pos, data_safe_end + 4u64)?
+        let v: u32 = r.0
+        data_pos = r.1
+        let cur: u64 = (v & 1u32).to_u64()
+        v = v >> 1u32
+        let d: u32 = (v >> 1u32) ^ std.u32.wrapping_neg(v & 1u32)
+        let base: u32 = if cur == 0u64 { last0 } else { last1 }
+        let index: u32 = std.u32.wrapping_add(base, d)
+        if cur == 0u64 {
+            last0 = index
+        } else {
+            last1 = index
+        }
+        out.push(index)
+        i = i + 1u64
+    }
+    if data_pos != data_safe_end {
+        return .Err("meshopt index sequence trailing or short bytes")
+    }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// meshopt vertex buffer codec (v0 encode/decode, v1 decode)
+// ---------------------------------------------------------------------------
+
+priv fn vtx_mask(bits: u32) -> u32 {
+    if bits >= 32u32 {
+        return std.u32.MAX
+    }
+    (1u32 << bits) - 1u32
+}
+
+priv fn vtx_zigzag(v: u32, bits: u32) -> u32 {
+    let sign: u32 = std.u32.wrapping_neg(v >> (bits - 1u32))
+    (sign ^ std.u32.wrapping_mul(v, 2u32)) & vtx_mask(bits)
+}
+
+priv fn vtx_unzigzag(v: u32, bits: u32) -> u32 {
+    (std.u32.wrapping_neg(v & 1u32) ^ (v >> 1u32)) & vtx_mask(bits)
+}
+
+priv fn vtx_block_size(vertex_size: u64) -> u64 {
+    let raw: u64 = (8192u64 / vertex_size) & 0xfffffffffffffff0u64
+    if raw < 256u64 { raw } else { 256u64 }
+}
+
+priv fn vtx_decode_group(data: [u8], pos: u64, data_end: u64, bits: u32) -> Result<(Vec<u8>, u64), str> {
+    if pos > data_end || data_end - pos < 24u64 || pos + 24u64 > data.len() {
+        return .Err("truncated meshopt vertex byte group")
+    }
+    let window: [u8] = data[pos..pos + 24u64]
+    let out = Vec.with_capacity<u8>(16u64)
+    if bits == 0u32 {
+        let i: u64 = 0u64
+        while i < 16u64 {
+            out.push(0u8)
+            i = i + 1u64
+        }
+        return .Ok((out, 0u64))
+    }
+    if bits == 8u32 {
+        let i: u64 = 0u64
+        while i < 16u64 {
+            out.push(window[i])
+            i = i + 1u64
+        }
+        return .Ok((out, 16u64))
+    }
+    if bits != 1u32 && bits != 2u32 && bits != 4u32 {
+        return .Err("invalid meshopt vertex group bit width")
+    }
+    let per_byte: u32 = 8u32 / bits
+    let fixed: u32 = 16u32 / per_byte
+    let sentinel: u8 = ((1u32 << bits) - 1u32).to_u8()
+    let sh_hi: u8 = (8u32 - bits).to_u8()
+    let factor: u8 = (1u32 << bits).to_u8()
+    let data_var: u32 = fixed
+    let b: u32 = 0u32
+    while b < fixed {
+        let byte: u8 = window[b.to_u64()]
+        if bits == 1u32 {
+            byte = std.u8.reverse_bits(byte)
+        }
+        let o: u32 = 0u32
+        while o < per_byte {
+            let enc: u8 = byte >> sh_hi
+            byte = std.u8.wrapping_mul(byte, factor)
+            let encv: u8 = window[(data_var % 24u32).to_u64()]
+            if enc == sentinel {
+                out.push(encv)
+                data_var = data_var + 1u32
+            } else {
+                out.push(enc)
+            }
+            o = o + 1u32
+        }
+        b = b + 1u32
+    }
+    .Ok((out, data_var.to_u64()))
+}
+
+priv fn vtx_decode_bytes(data: [u8], pos: u64, data_end: u64, aligned_count: u64, bits: [u32]) -> Result<(Vec<u8>, u64), str> {
+    let groups: u64 = aligned_count / 16u64
+    let header_size: u64 = (groups + 3u64) / 4u64
+    if pos > data_end || data_end - pos < header_size {
+        return .Err("truncated meshopt vertex byte header")
+    }
+    let header: u64 = pos
+    let p: u64 = pos + header_size
+    let lane: Vec<u8> = Vec.zeroed_u8(aligned_count)
+    let g: u64 = 0u64
+    while g < groups {
+        if p > data_end || data_end - p < 24u64 {
+            return .Err("truncated meshopt vertex byte group")
+        }
+        let hb: u8 = data[header + g / 4u64]
+        let sh: u8 = ((g % 4u64) * 2u64).to_u8()
+        let bitsk: u64 = ((hb >> sh) & 3u8).to_u64()
+        let bc: u32 = bits[bitsk]
+        let r = vtx_decode_group(data, p, data_end, bc)?
+        let (grp, consumed) = r
+        p = p + consumed
+        let base: u64 = g * 16u64
+        let j: u64 = 0u64
+        while j < 16u64 {
+            lane[base + j] = grp[j]
+            j = j + 1u64
+        }
+        g = g + 1u64
+    }
+    .Ok((lane, p))
+}
+
+priv fn vtx_decode_lane(data: [u8], pos: u64, data_end: u64, version: u32, block_size: u64, ctrl: u64) -> Result<(Vec<u8>, u64), str> {
+    if ctrl == 3u64 {
+        if pos > data_end || data_end - pos < block_size {
+            return .Err("truncated meshopt vertex literal")
+        }
+        let lane = Vec.with_capacity<u8>(block_size)
+        let i: u64 = 0u64
+        while i < block_size {
+            lane.push(data[pos + i])
+            i = i + 1u64
+        }
+        return .Ok((lane, pos + block_size))
+    }
+    if ctrl == 2u64 {
+        let lane: Vec<u8> = Vec.zeroed_u8(block_size)
+        return .Ok((lane, pos))
+    }
+    let aligned: u64 = ((block_size + 15u64) / 16u64) * 16u64
+    let bits: [u32; 4] = if version == 0u32 {
+        [0u32, 2u32, 4u32, 8u32]
+    } else if ctrl == 0u64 {
+        [0u32, 1u32, 2u32, 4u32]
+    } else {
+        [1u32, 2u32, 4u32, 8u32]
+    }
+    let r = vtx_decode_bytes(data, pos, data_end, aligned, bits)?
+    let (lane_raw, new_pos) = r
+    let lane: Vec<u8> = lane_raw
+    lane.truncate(block_size)
+    .Ok((lane, new_pos))
+}
+
+pub fn decode_vertex_buffer(encoded: [u8], vertex_count: u64, vertex_size: u64) -> Result<Vec<u8>, str> {
+    if vertex_size == 0u64 || vertex_size > 256u64 || vertex_size % 4u64 != 0u64 {
+        return .Err("meshopt vertex_size must be a multiple of 4 in 4..=256")
+    }
+    if vertex_count > std.u64.MAX / vertex_size {
+        return .Err("meshopt vertex output size overflow")
+    }
+    let out_len: u64 = vertex_count * vertex_size
+    if encoded.len() < 1u64 {
+        return .Err("empty meshopt vertex stream")
+    }
+    let header: u8 = encoded[0]
+    if (header & 0xf0u8) != VERTEX_HEADER || (header & 0x0fu8) > 1u8 {
+        return .Err("invalid meshopt vertex header")
+    }
+    let version: u32 = (header & 0x0fu8).to_u32()
+    let tail_size: u64 = vertex_size + (if version == 0u32 { 0u64 } else { vertex_size / 4u64 })
+    let tail_size_min: u64 = if version == 0u32 { 32u64 } else { 24u64 }
+    let tail_size_pad: u64 = if tail_size > tail_size_min { tail_size } else { tail_size_min }
+    let data_end: u64 = encoded.len()
+    let pos: u64 = 1u64
+    if data_end < pos || data_end - pos < tail_size_pad {
+        return .Err("meshopt vertex stream tail too short")
+    }
+    let tail: u64 = data_end - tail_size
+    let last_vertex: Vec<u8> = Vec.with_capacity<u8>(vertex_size)
+    let i: u64 = 0u64
+    while i < vertex_size {
+        last_vertex.push(encoded[tail + i])
+        i = i + 1u64
+    }
+    let channels: Vec<u8> = Vec.with_capacity<u8>(if version == 0u32 { 0u64 } else { vertex_size / 4u64 })
+    if version != 0u32 {
+        let ci: u64 = 0u64
+        let ch_len: u64 = vertex_size / 4u64
+        while ci < ch_len {
+            channels.push(encoded[tail + vertex_size + ci])
+            ci = ci + 1u64
+        }
+    }
+    let block_max: u64 = vtx_block_size(vertex_size)
+    let out: Vec<u8> = Vec.zeroed_u8(out_len)
+    let control_size: u64 = if version == 0u32 { 0u64 } else { vertex_size / 4u64 }
+    let vertex_offset: u64 = 0u64
+    while vertex_offset < vertex_count {
+        let remain: u64 = vertex_count - vertex_offset
+        let block_size: u64 = if block_max < remain { block_max } else { remain }
+        if pos > data_end || data_end - pos < control_size {
+            return .Err("truncated meshopt vertex block control")
+        }
+        let control: u64 = pos
+        pos = pos + control_size
+        let k: u64 = 0u64
+        while k < vertex_size {
+            let ctrl_byte: u8 = if version == 0u32 { 0u8 } else { encoded[control + k / 4u64] }
+            let c0: u64 = (ctrl_byte & 3u8).to_u64()
+            let c1: u64 = ((ctrl_byte >> 2u8) & 3u8).to_u64()
+            let c2: u64 = ((ctrl_byte >> 4u8) & 3u8).to_u64()
+            let c3: u64 = ((ctrl_byte >> 6u8) & 3u8).to_u64()
+            let r0 = vtx_decode_lane(encoded, pos, data_end, version, block_size, c0)?
+            let (l0, p0) = r0
+            pos = p0
+            let r1 = vtx_decode_lane(encoded, pos, data_end, version, block_size, c1)?
+            let (l1, p1) = r1
+            pos = p1
+            let r2 = vtx_decode_lane(encoded, pos, data_end, version, block_size, c2)?
+            let (l2, p2) = r2
+            pos = p2
+            let r3 = vtx_decode_lane(encoded, pos, data_end, version, block_size, c3)?
+            let (l3, p3) = r3
+            pos = p3
+            let lanes: Vec<u8> = Vec.zeroed_u8(4u64 * block_size)
+            let jj: u64 = 0u64
+            while jj < block_size {
+                lanes[jj] = l0[jj]
+                lanes[block_size + jj] = l1[jj]
+                lanes[2u64 * block_size + jj] = l2[jj]
+                lanes[3u64 * block_size + jj] = l3[jj]
+                jj = jj + 1u64
+            }
+            let channel: u8 = if version == 0u32 { 0u8 } else { channels[k / 4u64] }
+            let cty: u32 = (channel & 3u8).to_u32()
+            if cty == 0u32 {
+                let kk: u64 = 0u64
+                while kk < 4u64 {
+                    let lbase: u64 = kk * block_size
+                    let pv: u32 = last_vertex[k + kk].to_u32()
+                    let q: u64 = 0u64
+                    while q < block_size {
+                        let zz: u32 = lanes[lbase + q].to_u32()
+                        let d: u32 = vtx_unzigzag(zz, 8u32)
+                        let v: u32 = std.u32.wrapping_add(d, pv) & 0xffu32
+                        out[(vertex_offset + q) * vertex_size + k + kk] = v.to_u8()
+                        pv = v
+                        q = q + 1u64
+                    }
+                    kk = kk + 1u64
+                }
+            } else if cty == 1u32 {
+                let kk: u64 = 0u64
+                while kk < 4u64 {
+                    let lbase: u64 = kk * block_size
+                    let lbase2: u64 = (kk + 1u64) * block_size
+                    let pv: u32 = last_vertex[k + kk].to_u32() | (last_vertex[k + kk + 1u64].to_u32() << 8u32)
+                    let q: u64 = 0u64
+                    while q < block_size {
+                        let zz: u32 = lanes[lbase + q].to_u32() | (lanes[lbase2 + q].to_u32() << 8u32)
+                        let d: u32 = vtx_unzigzag(zz, 16u32)
+                        let v: u32 = std.u32.wrapping_add(d, pv) & 0xffffu32
+                        let oidx: u64 = (vertex_offset + q) * vertex_size + k + kk
+                        out[oidx] = v.to_u8()
+                        out[oidx + 1u64] = (v >> 8u32).to_u8()
+                        pv = v
+                        q = q + 1u64
+                    }
+                    kk = kk + 2u64
+                }
+            } else if cty == 2u32 {
+                let rot: u32 = (32u32 - (channel >> 4u8).to_u32()) & 31u32
+                let lb1: u64 = block_size
+                let lb2: u64 = 2u64 * block_size
+                let lb3: u64 = 3u64 * block_size
+                let pv: u32 = last_vertex[k].to_u32() | (last_vertex[k + 1u64].to_u32() << 8u32) | (last_vertex[k + 2u64].to_u32() << 16u32) | (last_vertex[k + 3u64].to_u32() << 24u32)
+                let q: u64 = 0u64
+                while q < block_size {
+                    let zz: u32 = lanes[q].to_u32() | (lanes[lb1 + q].to_u32() << 8u32) | (lanes[lb2 + q].to_u32() << 16u32) | (lanes[lb3 + q].to_u32() << 24u32)
+                    let v: u32 = std.u32.rotate_left(zz, rot) ^ pv
+                    let oidx: u64 = (vertex_offset + q) * vertex_size + k
+                    out[oidx] = v.to_u8()
+                    out[oidx + 1u64] = (v >> 8u32).to_u8()
+                    out[oidx + 2u64] = (v >> 16u32).to_u8()
+                    out[oidx + 3u64] = (v >> 24u32).to_u8()
+                    pv = v
+                    q = q + 1u64
+                }
+            } else {
+                return .Err("invalid meshopt vertex channel type")
+            }
+            k = k + 4u64
+        }
+        let last_base: u64 = (vertex_offset + block_size - 1u64) * vertex_size
+        let lj: u64 = 0u64
+        while lj < vertex_size {
+            last_vertex[lj] = out[last_base + lj]
+            lj = lj + 1u64
+        }
+        vertex_offset = vertex_offset + block_size
+    }
+    if pos > data_end || data_end - pos != tail_size_pad {
+        return .Err("meshopt vertex stream length mismatch")
+    }
+    .Ok(out)
+}
+
+priv fn vtx_measure_group(group: [u8], bits: u32) -> u64 {
+    if bits == 8u32 {
+        return 16u64
+    }
+    if bits == 0u32 {
+        let i: u64 = 0u64
+        while i < 16u64 {
+            if group[i] != 0u8 {
+                return 0xffffffffffffffffu64
+            }
+            i = i + 1u64
+        }
+        return 0u64
+    }
+    let sentinel: u8 = ((1u32 << bits) - 1u32).to_u8()
+    let byte_size: u64 = (8u32 >> (bits >> 1u32)).to_u64()
+    let size: u64 = 16u64 / byte_size
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if group[i] >= sentinel {
+            size = size + 1u64
+        }
+        i = i + 1u64
+    }
+    size
+}
+
+priv fn vtx_encode_group(mut data: Vec<u8>, group: [u8], bits: u32) {
+    if bits == 0u32 {
+        return
+    }
+    if bits == 8u32 {
+        let i: u64 = 0u64
+        while i < 16u64 {
+            data.push(group[i])
+            i = i + 1u64
+        }
+        return
+    }
+    let sentinel: u8 = ((1u32 << bits) - 1u32).to_u8()
+    let byte_size: u64 = (8u32 >> (bits >> 1u32)).to_u64()
+    let fixed_count: u64 = 16u64 / byte_size
+    let factor: u8 = (1u32 << bits).to_u8()
+    let c: u64 = 0u64
+    while c < fixed_count {
+        let byte: u8 = 0u8
+        let j: u64 = 0u64
+        while j < byte_size {
+            let b: u8 = group[c * byte_size + j]
+            let enc: u8 = if b >= sentinel { sentinel } else { b }
+            byte = std.u8.wrapping_mul(byte, factor) | enc
+            j = j + 1u64
+        }
+        data.push(byte)
+        c = c + 1u64
+    }
+    let v: u64 = 0u64
+    while v < 16u64 {
+        if group[v] >= sentinel {
+            data.push(group[v])
+        }
+        v = v + 1u64
+    }
+}
+
+priv fn vtx_encode_bytes_v0(lane: [u8], aligned: u64) -> Vec<u8> {
+    let groups: u64 = aligned / 16u64
+    let header_size: u64 = (groups + 3u64) / 4u64
+    let header: Vec<u8> = Vec.zeroed_u8(header_size)
+    let data = Vec.with_capacity<u8>(aligned)
+    let lv: [u8] = lane
+    let last_bits: u32 = 99u32
+    let g: u64 = 0u64
+    while g < groups {
+        let start: u64 = g * 16u64
+        let grp: [u8] = lv[start..start + 16u64]
+        let m0: u64 = vtx_measure_group(grp, 0u32)
+        let m2: u64 = vtx_measure_group(grp, 2u32)
+        let m4: u64 = vtx_measure_group(grp, 4u32)
+        let m8: u64 = 16u64
+        let best_bits: u32 = 8u32
+        let best_size: u64 = m8
+        if m0 < best_size || (m0 == best_size && last_bits == 0u32 && best_bits != 8u32) {
+            best_bits = 0u32
+            best_size = m0
+        }
+        if m2 < best_size || (m2 == best_size && last_bits == 2u32 && best_bits != 8u32) {
+            best_bits = 2u32
+            best_size = m2
+        }
+        if m4 < best_size || (m4 == best_size && last_bits == 4u32 && best_bits != 8u32) {
+            best_bits = 4u32
+            best_size = m4
+        }
+        let bitk: u32 = if best_bits == 0u32 { 0u32 } else if best_bits == 2u32 { 1u32 } else if best_bits == 4u32 { 2u32 } else { 3u32 }
+        let sh: u32 = ((g % 4u64).to_u32()) * 2u32
+        header[g / 4u64] = header[g / 4u64] | (bitk << sh).to_u8()
+        vtx_encode_group(mut data, grp, best_bits)
+        last_bits = best_bits
+        g = g + 1u64
+    }
+    let out = Vec.with_capacity<u8>(header_size + data.len())
+    out.push_bytes(header.view_of())
+    out.push_bytes(data.view_of())
+    out
+}
+
+pub fn encode_vertex_buffer(vertices: [u8], vertex_count: u64, vertex_size: u64) -> Result<Vec<u8>, str> {
+    if vertex_size == 0u64 || vertex_size > 256u64 || vertex_size % 4u64 != 0u64 {
+        return .Err("meshopt vertex_size must be a multiple of 4 in 4..=256")
+    }
+    if vertex_count > std.u64.MAX / vertex_size {
+        return .Err("meshopt vertex input size overflow")
+    }
+    let required: u64 = vertex_count * vertex_size
+    if vertices.len() < required {
+        return .Err("meshopt vertex input is too short")
+    }
+    let out = Vec.with_capacity<u8>(1u64 + required * 2u64 + 256u64)
+    out.push(VERTEX_HEADER)
+    let first_vertex: Vec<u8> = Vec.with_capacity<u8>(vertex_size)
+    if vertex_count > 0u64 {
+        let i: u64 = 0u64
+        while i < vertex_size {
+            first_vertex.push(vertices[i])
+            i = i + 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < vertex_size {
+            first_vertex.push(0u8)
+            i = i + 1u64
+        }
+    }
+    let last_vertex: Vec<u8> = Vec.with_capacity<u8>(vertex_size)
+    {
+        let fv = first_vertex.view_of()
+        let i: u64 = 0u64
+        while i < vertex_size {
+            last_vertex.push(fv[i])
+            i = i + 1u64
+        }
+    }
+    let block_max: u64 = vtx_block_size(vertex_size)
+    let vertex_offset: u64 = 0u64
+    while vertex_offset < vertex_count {
+        let remain: u64 = vertex_count - vertex_offset
+        let block_size: u64 = if block_max < remain { block_max } else { remain }
+        let aligned: u64 = ((block_size + 15u64) / 16u64) * 16u64
+        let k: u64 = 0u64
+        while k < vertex_size {
+            let lane_j: u64 = 0u64
+            while lane_j < 4u64 {
+                let lane: Vec<u8> = Vec.zeroed_u8(aligned)
+                let pv: u32 = last_vertex[k + lane_j].to_u32()
+                let i: u64 = 0u64
+                while i < block_size {
+                    let v: u32 = vertices[(vertex_offset + i) * vertex_size + k + lane_j].to_u32()
+                    let diff: u32 = std.u32.wrapping_sub(v, pv) & 0xffu32
+                    let d: u32 = vtx_zigzag(diff, 8u32)
+                    lane[i] = d.to_u8()
+                    pv = v
+                    i = i + 1u64
+                }
+                let enc = vtx_encode_bytes_v0(lane.view_of(), aligned)
+                out.push_bytes(enc.view_of())
+                lane_j = lane_j + 1u64
+            }
+            k = k + 4u64
+        }
+        let last_base: u64 = (vertex_offset + block_size - 1u64) * vertex_size
+        let lj: u64 = 0u64
+        while lj < vertex_size {
+            last_vertex[lj] = vertices[last_base + lj]
+            lj = lj + 1u64
+        }
+        vertex_offset = vertex_offset + block_size
+    }
+    let tail_min: u64 = 32u64
+    let tail_pad: u64 = if vertex_size > tail_min { vertex_size } else { tail_min }
+    let pad: u64 = tail_pad - vertex_size
+    let p: u64 = 0u64
+    while p < pad {
+        out.push(0u8)
+        p = p + 1u64
+    }
+    out.push_bytes(first_vertex.view_of())
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// meshopt EXT_meshopt_compression filters (in-place on owned Vec)
+// ---------------------------------------------------------------------------
+
+priv fn filt_ld16(data: [u8], at: u64) -> i32 {
+    let lo: u16 = data[at].to_u16()
+    let hi: u16 = data[at + 1u64].to_u16()
+    (lo | (hi << 8u16)).to_i16().to_i32()
+}
+
+pub fn decode_filter_oct(mut data: Vec<u8>, count: u64, stride: u64) {
+    if stride != 4u64 && stride != 8u64 {
+        return
+    }
+    if count > data.len() / stride {
+        return
+    }
+    let max: f32 = if stride == 4u64 { 127.0f32 } else { 32767.0f32 }
+    let i: u64 = 0u64
+    while i < count {
+        let base: u64 = i * stride
+        let x_raw: f32 = if stride == 4u64 { data[base].to_i8().to_i32().to_f32() } else { filt_ld16(data, base).to_f32() }
+        let y_raw: f32 = if stride == 4u64 { data[base + 1u64].to_i8().to_i32().to_f32() } else { filt_ld16(data, base + 2u64).to_f32() }
+        let z_raw: f32 = if stride == 4u64 { data[base + 2u64].to_i8().to_i32().to_f32() } else { filt_ld16(data, base + 4u64).to_f32() }
+        let x: f32 = x_raw
+        let y: f32 = y_raw
+        let z: f32 = z_raw - std.f32.abs(x) - std.f32.abs(y)
+        let t: f32 = if z >= 0.0f32 { 0.0f32 } else { z }
+        if x >= 0.0f32 { x = x + t } else { x = x - t }
+        if y >= 0.0f32 { y = y + t } else { y = y - t }
+        let l: f32 = std.f32.sqrt(x * x + y * y + z * z)
+        let sx: i32 = 0i32
+        let sy: i32 = 0i32
+        let sz: i32 = 0i32
+        if l > 0.0f32 && std.f32.is_finite(l) {
+            let s: f32 = max / l
+            let ax: f32 = x * s
+            let ay: f32 = y * s
+            let az: f32 = z * s
+            sx = (ax + if x >= 0.0f32 { 0.5f32 } else { -0.5f32 }).to_i32()
+            sy = (ay + if y >= 0.0f32 { 0.5f32 } else { -0.5f32 }).to_i32()
+            sz = (az + if z >= 0.0f32 { 0.5f32 } else { -0.5f32 }).to_i32()
+        }
+        if stride == 4u64 {
+            data[base] = sx.to_u8()
+            data[base + 1u64] = sy.to_u8()
+            data[base + 2u64] = sz.to_u8()
+        } else {
+            let ux: u16 = sx.to_u16()
+            let uy: u16 = sy.to_u16()
+            let uz: u16 = sz.to_u16()
+            data[base] = ux.to_u8()
+            data[base + 1u64] = (ux >> 8u16).to_u8()
+            data[base + 2u64] = uy.to_u8()
+            data[base + 3u64] = (uy >> 8u16).to_u8()
+            data[base + 4u64] = uz.to_u8()
+            data[base + 5u64] = (uz >> 8u16).to_u8()
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn decode_filter_quat(mut data: Vec<u8>, count: u64, stride: u64) {
+    if stride != 8u64 {
+        return
+    }
+    if count > data.len() / 8u64 {
+        return
+    }
+    let scale: f32 = 32767.0f32 / std.f32.sqrt(2.0f32)
+    let i: u64 = 0u64
+    while i < count {
+        let base: u64 = i * 8u64
+        let q3: i32 = filt_ld16(data, base + 6u64)
+        let sf: i32 = q3 | 3i32
+        let s: f32 = sf.to_f32()
+        let x: f32 = filt_ld16(data, base).to_f32()
+        let y: f32 = filt_ld16(data, base + 2u64).to_f32()
+        let z: f32 = filt_ld16(data, base + 4u64).to_f32()
+        let ws: f32 = s * s
+        let ww: f32 = ws * 2.0f32 - x * x - y * y - z * z
+        let w: f32 = std.f32.sqrt(if ww >= 0.0f32 { ww } else { 0.0f32 })
+        let ss: f32 = scale / s
+        let xf: i32 = (x * ss + if x >= 0.0f32 { 0.5f32 } else { -0.5f32 }).to_i32()
+        let yf: i32 = (y * ss + if y >= 0.0f32 { 0.5f32 } else { -0.5f32 }).to_i32()
+        let zf: i32 = (z * ss + if z >= 0.0f32 { 0.5f32 } else { -0.5f32 }).to_i32()
+        let wf: i32 = (w * ss + 0.5f32).to_i32()
+        let qc: u64 = (q3 & 3i32).to_u64()
+        let i0: u64 = ((qc + 1u64) & 3u64) * 2u64
+        let i1: u64 = ((qc + 2u64) & 3u64) * 2u64
+        let i2: u64 = ((qc + 3u64) & 3u64) * 2u64
+        let i3: u64 = qc * 2u64
+        let ux: u16 = xf.to_u16()
+        let uy: u16 = yf.to_u16()
+        let uz: u16 = zf.to_u16()
+        let uw: u16 = wf.to_u16()
+        data[base + i0] = ux.to_u8()
+        data[base + i0 + 1u64] = (ux >> 8u16).to_u8()
+        data[base + i1] = uy.to_u8()
+        data[base + i1 + 1u64] = (uy >> 8u16).to_u8()
+        data[base + i2] = uz.to_u8()
+        data[base + i2 + 1u64] = (uz >> 8u16).to_u8()
+        data[base + i3] = uw.to_u8()
+        data[base + i3 + 1u64] = (uw >> 8u16).to_u8()
+        i = i + 1u64
+    }
+}
+
+pub fn decode_filter_exp(mut data: Vec<u8>, count: u64, stride: u64) {
+    if stride == 0u64 || stride % 4u64 != 0u64 {
+        return
+    }
+    if count > data.len() / stride {
+        return
+    }
+    let total: u64 = count * (stride / 4u64)
+    let i: u64 = 0u64
+    while i < total {
+        let at: u64 = i * 4u64
+        let v: u32 = data[at].to_u32() | (data[at + 1u64].to_u32() << 8u32) | (data[at + 2u64].to_u32() << 16u32) | (data[at + 3u64].to_u32() << 24u32)
+        let shifted: u32 = std.u32.wrapping_mul(v, 256u32)
+        let m: i32 = shifted.to_i32() >> 8i32
+        let e: i32 = v.to_i32() >> 24i32
+        let biased: u32 = (e + 127i32).to_u32()
+        let exp_bits: u32 = std.u32.wrapping_mul(biased, 8388608u32)
+        let f: f32 = std.f32.from_bits(exp_bits) * m.to_f32()
+        let out_bits: u32 = f.to_bits()
+        data[at] = out_bits.to_u8()
+        data[at + 1u64] = (out_bits >> 8u32).to_u8()
+        data[at + 2u64] = (out_bits >> 16u32).to_u8()
+        data[at + 3u64] = (out_bits >> 24u32).to_u8()
+        i = i + 1u64
+    }
+}
