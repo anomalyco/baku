@@ -430,7 +430,7 @@ priv fn matrix_from_columns(flat: [f64]) -> Option<[[f64; 4]; 4]> {
     while r < 4u64 {
         let c = 0u64
         while c < 4u64 {
-            out[r][c] = flat[c * 4u64 + r]
+            out[r][c] = flat[r * 4u64 + c]
             c = c + 1
         }
         r = r + 1

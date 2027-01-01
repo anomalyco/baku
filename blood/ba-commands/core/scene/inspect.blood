@@ -66,8 +66,9 @@ pub fn handle_object_inspect(mut ctx: ba_commands.state.CommandContext, params: 
     let many = ba_commands.jv.has(params, "objects") ||
         ba_commands.jv.has(params, "frames") ||
         ba_commands.jv.bool_or(params, "bones", false)
-    let name_opt = ba_commands.jv.text_opt(params, "name")?
-    if many || name_opt is .None {
+    let has_name = ba_commands.jv.has(params, "name")
+    let name_opt = ba_commands.jv.str_at(params, "name")
+    if many || !has_name {
         return evaluated_rows(mut ctx.engine, params)
     }
     let name = match name_opt {
@@ -856,7 +857,7 @@ priv fn filter_object_rows(rows: Vec<std.json.Value>, params: std.json.Value, en
         .Some(s) => s,
         .None => ""
     }
-    let exact_name = match ba_commands.jv.text_opt(params, "name")? {
+    let exact_name = match ba_commands.jv.str_at(params, "name") {
         .Some(s) => s,
         .None => ""
     }
@@ -1421,7 +1422,7 @@ priv fn frame_rows(
 }
 
 priv fn evaluated_rows(mut engine: ba_commands.dom.NativeEngine, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> {
-    let name_param = ba_commands.jv.text_opt(params, "name")?
+    let name_param = ba_commands.jv.str_at(params, "name")
     let objects_param = string_array_param(params, "objects")
     let has_name = match name_param { .Some(_) => true, .None => false }
     let has_objects = match objects_param { .Some(_) => true, .None => false }

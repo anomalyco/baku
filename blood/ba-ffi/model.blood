@@ -2804,17 +2804,6 @@ priv fn model_mesh_name_used(st: SceneState, name: str) -> bool {
     false
 }
 
-priv fn model_unique_name(st: SceneState, base: str) -> str {
-    if !model_live_name_used(st, base) && !model_mesh_name_used(st, base) { return base.clone() }
-    let n: u32 = 1u32
-    while true {
-        let cand = format_suffix_3(base.clone(), n)
-        if !model_live_name_used(st, cand) && !model_mesh_name_used(st, cand) { return cand }
-        n += 1u32
-    }
-    base.clone()
-}
-
 priv fn model_insert_mesh(
     mut st: SceneState,
     name: str,
@@ -2822,15 +2811,8 @@ priv fn model_insert_mesh(
     smooth: bool,
 ) -> u32 fails { FfiError } {
     let final_name = name.clone()
-    if !st.is_engine {
-        if name == "Camera" || name == "Light" {
-            fail err_invalid("invalid or duplicate mesh name")
-        }
-        if model_live_name_used(st, name) {
-            fail err_invalid("invalid or duplicate mesh name")
-        }
-    } else {
-        final_name = model_unique_name(st, name)
+    if name == "Camera" || name == "Light" || model_live_name_used(st, name) || model_mesh_name_used(st, name) {
+        fail err_invalid("invalid or duplicate mesh name")
     }
     model_validate_geom(geom.positions.view_of(), geom.indices.view_of())?
     let mid = st.alloc_id()?

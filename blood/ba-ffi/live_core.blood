@@ -401,6 +401,7 @@ priv fn lc_derive_mesh_edges(mesh: MeshData) -> Vec<[i32; 2]> {
             faces.push(move ring)
         }
     }
+    let seen = std.BTreeMap.new<u64, bool>()
     for fi in 0u64..faces.len() {
         let ring = faces[fi]
         let n = ring.len()
@@ -411,10 +412,11 @@ priv fn lc_derive_mesh_edges(mesh: MeshData) -> Vec<[i32; 2]> {
             if a0 == b0 { continue }
             let a = if a0 < b0 { a0 } else { b0 }
             let b = if a0 < b0 { b0 } else { a0 }
-            let seen = for k in 0u64..out.len() {
-                if out[k][0u64] == a.to_i32() && out[k][1u64] == b.to_i32() { break true }
-            } else { false }
-            if !seen { out.push([a.to_i32(), b.to_i32()]) }
+            let ek = (a.to_u64() << 32u64) | b.to_u64()
+            if !seen.contains(ek) {
+                let _ = seen.insert(ek, true)
+                out.push([a.to_i32(), b.to_i32()])
+            }
         }
     }
     out
@@ -422,7 +424,15 @@ priv fn lc_derive_mesh_edges(mesh: MeshData) -> Vec<[i32; 2]> {
 
 priv fn lc_mesh_to_dom(mesh: MeshData) -> ba_commands.dom.MeshData {
     let md = ba_commands.dom.MeshData.new(mesh.id.to_u64(), mesh.name.clone())
-    md.geom.positions = mesh.positions.clone()
+    let mut_base_pos = mesh.positions.clone()
+    for ki in 0u64..mesh.shape_keys.len() {
+        let k = mesh.shape_keys[ki]
+        if k.name == "Basis" && k.positions.len() == mesh.positions.len() {
+            mut_base_pos = k.positions.clone()
+            break
+        }
+    }
+    md.geom.positions = move mut_base_pos
     md.geom.edges = lc_derive_mesh_edges(mesh.clone())
     if mesh.face_offsets.len() >= 2u64 && mesh.corner_verts.len() > 0u64 {
         for i in 0u64..mesh.face_offsets.len() {
@@ -483,6 +493,7 @@ priv fn lc_mesh_to_dom(mesh: MeshData) -> ba_commands.dom.MeshData {
         let sk = ba_commands.dom.ShapeKey.new(k.name.clone())
         sk.value = k.weight
         sk.positions = k.positions.clone()
+        sk.relative_key = "Basis".clone()
         md.shape_keys.push(move sk)
     }
     md.use_fake_user = mesh.use_fake_user
@@ -503,18 +514,29 @@ priv fn lc_mesh_to_dom(mesh: MeshData) -> ba_commands.dom.MeshData {
 priv fn lc_snake_lower(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
     let prev_sep = true
+    let prev_upper = false
+    let prev_low = false
     for i in 0u64..s.len() {
         let b = s.byte(i)
         if b >= 65u8 && b <= 90u8 {
-            if !prev_sep && out.len() > 0u64 { out.push_byte(95u8) }
+            let next_low = i + 1u64 < s.len() && s.byte(i + 1u64) >= 97u8 && s.byte(i + 1u64) <= 122u8
+            if !prev_sep && out.len() > 0u64 && (prev_low || (prev_upper && next_low)) {
+                out.push_byte(95u8)
+            }
             out.push_byte(b + 32u8)
             prev_sep = false
+            prev_upper = true
+            prev_low = false
         } else if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
             out.push_byte(b)
             prev_sep = false
+            prev_upper = false
+            prev_low = true
         } else {
             if !prev_sep && out.len() > 0u64 { out.push_byte(95u8) }
             prev_sep = true
+            prev_upper = false
+            prev_low = false
         }
     }
     std.bytes.Bytes.into_str_lossy(move out)
@@ -603,6 +625,27 @@ priv fn lc_node_type_from_bl(bl: str) -> str {
     if bl == "ShaderNodeTexChecker" { return "checker_texture" }
     if bl == "ShaderNodeTexGradient" { return "gradient_texture" }
     if bl == "ShaderNodeTexWhiteNoise" { return "white_noise_texture" }
+    if bl == "ShaderNodeTexMagic" { return "magic_texture" }
+    if bl == "ShaderNodeTexGabor" { return "gabor_texture" }
+    if bl == "ShaderNodeTexEnvironment" { return "environment_texture" }
+    if bl == "ShaderNodeTexSky" { return "sky_texture" }
+    if bl == "ShaderNodeTexIES" { return "ies_light" }
+    if bl == "ShaderNodeWireframe" { return "wireframe" }
+    if bl == "ShaderNodeVolumeInfo" { return "volume_info" }
+    if bl == "ShaderNodeVectorRotate" { return "vector_rotate" }
+    if bl == "ShaderNodeBsdfToon" { return "toon_bsdf" }
+    if bl == "ShaderNodeBsdfHair" { return "hair_bsdf" }
+    if bl == "ShaderNodeNormal" { return "normal" }
+    if bl == "ShaderNodeWavelength" { return "wavelength" }
+    if bl == "ShaderNodeRGBToBW" { return "rgb_to_bw" }
+    if bl == "ShaderNodeFloatCurve" { return "float_curve" }
+    if bl == "ShaderNodeVectorCurve" { return "vector_curves" }
+    if bl == "ShaderNodeTangent" { return "tangent" }
+    if bl == "ShaderNodeSetNormal" { return "set_normal" }
+    if bl == "ShaderNodeSceneTime" { return "scene_time" }
+    if bl == "ShaderNodePointInfo" { return "point_info" }
+    if bl == "ShaderNodeParticleInfo" { return "particle_info" }
+    if bl == "ShaderNodeHairInfo" { return "hair_info" }
     if bl == "ShaderNodeBevel" { return "bevel" }
     if bl == "ShaderNodeVectorTransform" { return "vector_transform" }
     if bl == "ShaderNodeRGBCurve" { return "rgb_curves" }
@@ -684,6 +727,30 @@ priv fn lc_bl_from_node_type(ty: str) -> str {
         "checker_texture" => "ShaderNodeTexChecker"
         "gradient_texture" => "ShaderNodeTexGradient"
         "white_noise_texture" => "ShaderNodeTexWhiteNoise"
+        "magic_texture" => "ShaderNodeTexMagic"
+        "gabor_texture" => "ShaderNodeTexGabor"
+        "environment_texture" => "ShaderNodeTexEnvironment"
+        "sky_texture" => "ShaderNodeTexSky"
+        "ies_light" => "ShaderNodeTexIES"
+        "wireframe" => "ShaderNodeWireframe"
+        "volume_info" => "ShaderNodeVolumeInfo"
+        "vector_rotate" => "ShaderNodeVectorRotate"
+        "toon_bsdf" => "ShaderNodeBsdfToon"
+        "hair_bsdf" => "ShaderNodeBsdfHair"
+        "normal" => "ShaderNodeNormal"
+        "wavelength" => "ShaderNodeWavelength"
+        "rgb_to_bw" => "ShaderNodeRGBToBW"
+        "float_curve" => "ShaderNodeFloatCurve"
+        "vector_curves" => "ShaderNodeVectorCurve"
+        "tangent" => "ShaderNodeTangent"
+        "set_normal" => "ShaderNodeSetNormal"
+        "scene_time" => "ShaderNodeSceneTime"
+        "point_info" => "ShaderNodePointInfo"
+        "particle_info" => "ShaderNodeParticleInfo"
+        "hair_info" => "ShaderNodeHairInfo"
+        "mix_float" => "ShaderNodeMix"
+        "mix_vector" => "ShaderNodeMix"
+        "mix_vector_non_uniform" => "ShaderNodeMix"
         "bevel" => "ShaderNodeBevel"
         "vector_transform" => "ShaderNodeVectorTransform"
         "rgb_curves" => "ShaderNodeRGBCurve"
@@ -925,6 +992,16 @@ priv fn lc_shader_prop_apply(
             dn.props.insert("projection".clone(), ba_commands.jv.str_v(lc_dom_image_projection(s)))
             return true
         }
+        if key == "projection_blend" {
+            let .Some(x) = lc_shader_val_f32_of(val.clone()) else { return false }
+            dn.props.insert("projection_blend".clone(), ba_commands.jv.f32_v(x))
+            return true
+        }
+        if key == "colorspace" || key == "alpha_type" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert(key.clone(), ba_commands.jv.str_v(s))
+            return true
+        }
         return false
     }
     if ty == "environment_texture" {
@@ -936,6 +1013,11 @@ priv fn lc_shader_prop_apply(
         if key == "projection" {
             let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
             dn.props.insert("projection".clone(), ba_commands.jv.str_v(lc_dom_env_projection(s)))
+            return true
+        }
+        if key == "colorspace" || key == "alpha_type" {
+            let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
+            dn.props.insert(key.clone(), ba_commands.jv.str_v(s))
             return true
         }
         return false
@@ -1096,7 +1178,7 @@ priv fn lc_shader_prop_apply(
         }
         return false
     }
-    if ty == "mix_color" {
+    if ty == "mix_color" || ty == "mix_float" || ty == "mix_vector" || ty == "mix_vector_non_uniform" {
         if key == "blend_type" || key == "mix_type" {
             let .Some(s) = lc_shader_val_str_of(val.clone()) else { return false }
             dn.props.insert("blend_type".clone(), ba_commands.jv.str_v(lc_shader_up(s)))
@@ -1441,6 +1523,14 @@ priv fn lc_shader_props_to_graph(
     props: std.BTreeMap<str, std.json.Value>,
 ) {
     if props.is_empty() { return }
+    if ty == "image_texture" || ty == "environment_texture" {
+        if props.contains("colorspace") {
+            lc_gparam_str(mut gn, "colorspace", lc_dom_prop_str(props.clone(), "colorspace", "sRGB"))
+        }
+        if props.contains("alpha_type") {
+            lc_gparam_str(mut gn, "alpha_type", lc_dom_prop_str(props.clone(), "alpha_type", "auto"))
+        }
+    }
     if ty == "image_texture" {
         if props.contains("extension") {
             let raw = lc_dom_prop_str(props.clone(), "extension", "")
@@ -1688,13 +1778,58 @@ priv fn lc_u64_contains(list: [u64], needle: u64) -> bool {
     false
 }
 
+priv fn lc_dn_graph_type(dn: ba_commands.dom.ShaderNode) -> str {
+    let ty = lc_node_type_from_bl(dn.bl_idname.clone())
+    if dn.bl_idname == "ShaderNodeMix" {
+        let dt = lc_shader_up(lc_dom_prop_str(dn.props.clone(), "data_type", "RGBA"))
+        if dt == "FLOAT" { return "mix_float".clone() }
+        if dt == "VECTOR" {
+            let fm = lc_shader_up(lc_dom_prop_str(dn.props.clone(), "factor_mode", "UNIFORM"))
+            if fm == "NON_UNIFORM" { return "mix_vector_non_uniform".clone() }
+            return "mix_vector".clone()
+        }
+        return "mix_color".clone()
+    }
+    ty
+}
+
+priv fn lc_tree_node_graph_type(tree: ba_commands.dom.NodeTreeData, id: u64) -> str {
+    for i in 0u64..tree.nodes.len() {
+        if tree.nodes[i].id == id { return lc_dn_graph_type(tree.nodes[i].clone()) }
+    }
+    "".clone()
+}
+
+priv fn lc_graph_output_key(ty: str, sock: str) -> str {
+    let l = lc_snake_lower(sock.clone())
+    if ty == "mix_color" || ty == "mix_float" || ty == "mix_vector" || ty == "mix_vector_non_uniform" {
+        if l == "result_color" || l == "result_float" || l == "result_vector" || l == "result_rotation" {
+            return "result".clone()
+        }
+    }
+    if ty == "mix_closure" || ty == "add_closure" {
+        return "closure".clone()
+    }
+    if ty == "magic_texture" && l == "factor" {
+        return "fac".clone()
+    }
+    if ty == "separate_color" {
+        if l == "red" { return "r".clone() }
+        if l == "green" { return "g".clone() }
+        if l == "blue" { return "b".clone() }
+    }
+    if l == "bsdf" { return "BSDF".clone() }
+    if l == "uv" { return "UV".clone() }
+    l
+}
+
 priv fn lc_graph_from_node_tree(tree: ba_commands.dom.NodeTreeData) -> MaterialGraph {
     let g = MaterialGraph.new()
     let out_ids = Vec.new<u64>()
     let max_id = 0u32
     for i in 0u64..tree.nodes.len() {
         let dn = tree.nodes[i]
-        let ty = lc_node_type_from_bl(dn.bl_idname.clone())
+        let ty = lc_dn_graph_type(dn.clone())
         if ty == "output_material" || ty == "output_world" || ty == "output_light" || ty == "output" {
             out_ids.push(dn.id)
             continue
@@ -1711,7 +1846,7 @@ priv fn lc_graph_from_node_tree(tree: ba_commands.dom.NodeTreeData) -> MaterialG
             let sock = dn.inputs[j]
             let key0 = lc_param_key_from_socket(sock.name.clone(), sock.identifier.clone())
             let key = key0.clone()
-            if ty == "mix_color" {
+            if ty == "mix_color" || ty == "mix_float" || ty == "mix_vector" || ty == "mix_vector_non_uniform" {
                 if key0 == "a_color" || key0 == "a_vector" || key0 == "a_float" { key = "a".clone() }
                 else if key0 == "b_color" || key0 == "b_vector" || key0 == "b_float" { key = "b".clone() }
                 else if key0 == "factor_float" || key0 == "factor_vector" { key = "fac".clone() }
@@ -1746,9 +1881,10 @@ priv fn lc_graph_from_node_tree(tree: ba_commands.dom.NodeTreeData) -> MaterialG
         let src = lc_u32(dl.src_node)
         let dst = lc_u32(dl.dst_node)
         let dst_is_out = lc_u64_contains(out_ids.view_of(), dl.dst_node)
+        let src_ty = lc_tree_node_graph_type(tree.clone(), dl.src_node)
         if dst_is_out {
             let slot = lc_snake_lower(dl.dst_socket.clone())
-            let out_name = lc_output_name_from_socket(dl.src_socket.clone())
+            let out_name = lc_graph_output_key(src_ty.clone(), dl.src_socket.clone())
             if slot == "surface" {
                 g.surface_out = .Some((src, out_name.clone()))
             } else if slot == "volume" {
@@ -1760,7 +1896,7 @@ priv fn lc_graph_from_node_tree(tree: ba_commands.dom.NodeTreeData) -> MaterialG
             if !lc_u64_contains(out_ids.view_of(), dl.src_node) {
                 g.links.push(ShaderLink {
                     src_node: src,
-                    src_output: lc_output_name_from_socket(dl.src_socket.clone()),
+                    src_output: lc_graph_output_key(src_ty.clone(), dl.src_socket.clone()),
                     dst_node: dst,
                     dst_input: lc_snake_lower(dl.dst_socket.clone()),
                 })
@@ -1839,6 +1975,846 @@ priv fn lc_val_has_color(v: ShaderVal) -> bool {
         .Vec4 { .. } => true,
         _ => false,
     }
+}
+
+priv fn lc_add_in(mut dn: ba_commands.dom.ShaderNode, sid: u64, name: str, ident: str, sock_type: str, def: std.json.Value) -> u64 {
+    let sock = ba_commands.dom.ShaderSocket.new(sid, name, ident, sock_type, false)
+    sock.default_value = def.clone()
+    dn.inputs.push(move sock)
+    sid + 1u64
+}
+
+priv fn lc_add_out(mut dn: ba_commands.dom.ShaderNode, sid: u64, name: str, ident: str, sock_type: str) -> u64 {
+    let sock = ba_commands.dom.ShaderSocket.new(sid, name, ident, sock_type, true)
+    dn.outputs.push(move sock)
+    sid + 1u64
+}
+
+priv fn lc_in_f(mut dn: ba_commands.dom.ShaderNode, sid: u64, name: str, val: f32) -> u64 {
+    lc_add_in(mut dn, sid, name.clone(), name, "NodeSocketFloat".clone(), ba_commands.jv.f32_v(val))
+}
+
+priv fn lc_in_fi(mut dn: ba_commands.dom.ShaderNode, sid: u64, name: str, ident: str, val: f32) -> u64 {
+    lc_add_in(mut dn, sid, name, ident, "NodeSocketFloat".clone(), ba_commands.jv.f32_v(val))
+}
+
+priv fn lc_in_fac(mut dn: ba_commands.dom.ShaderNode, sid: u64, name: str, val: f32) -> u64 {
+    lc_add_in(mut dn, sid, name.clone(), name, "NodeSocketFloatFactor".clone(), ba_commands.jv.f32_v(val))
+}
+
+priv fn lc_in_b(mut dn: ba_commands.dom.ShaderNode, sid: u64, name: str, val: bool) -> u64 {
+    lc_add_in(mut dn, sid, name.clone(), name, "NodeSocketBool".clone(), ba_commands.jv.bool_v(val))
+}
+
+priv fn lc_in_v3(mut dn: ba_commands.dom.ShaderNode, sid: u64, name: str, val: [f32; 3]) -> u64 {
+    lc_add_in(mut dn, sid, name.clone(), name, "NodeSocketVector".clone(), ba_commands.jv.f32_3_v(val))
+}
+
+priv fn lc_in_v3i(mut dn: ba_commands.dom.ShaderNode, sid: u64, name: str, ident: str, val: [f32; 3]) -> u64 {
+    lc_add_in(mut dn, sid, name, ident, "NodeSocketVector".clone(), ba_commands.jv.f32_3_v(val))
+}
+
+priv fn lc_in_c(mut dn: ba_commands.dom.ShaderNode, sid: u64, name: str, val: [f32; 4]) -> u64 {
+    lc_add_in(mut dn, sid, name.clone(), name, "NodeSocketColor".clone(), ba_commands.jv.f32_4_v(val))
+}
+
+priv fn lc_in_ci(mut dn: ba_commands.dom.ShaderNode, sid: u64, name: str, ident: str, val: [f32; 4]) -> u64 {
+    lc_add_in(mut dn, sid, name, ident, "NodeSocketColor".clone(), ba_commands.jv.f32_4_v(val))
+}
+
+priv fn lc_in_s(mut dn: ba_commands.dom.ShaderNode, sid: u64, name: str, val: str) -> u64 {
+    lc_add_in(mut dn, sid, name.clone(), name, "NodeSocketString".clone(), ba_commands.jv.str_v(val))
+}
+
+priv fn lc_in_sh(mut dn: ba_commands.dom.ShaderNode, sid: u64, name: str, ident: str) -> u64 {
+    lc_add_in(mut dn, sid, name, ident, "NodeSocketShader".clone(), .Null)
+}
+
+priv fn lc_out_f(mut dn: ba_commands.dom.ShaderNode, sid: u64, name: str) -> u64 {
+    lc_add_out(mut dn, sid, name.clone(), name, "NodeSocketFloat".clone())
+}
+
+priv fn lc_out_fi(mut dn: ba_commands.dom.ShaderNode, sid: u64, name: str, ident: str) -> u64 {
+    lc_add_out(mut dn, sid, name, ident, "NodeSocketFloat".clone())
+}
+
+priv fn lc_out_v3(mut dn: ba_commands.dom.ShaderNode, sid: u64, name: str) -> u64 {
+    lc_add_out(mut dn, sid, name.clone(), name, "NodeSocketVector".clone())
+}
+
+priv fn lc_out_v3i(mut dn: ba_commands.dom.ShaderNode, sid: u64, name: str, ident: str) -> u64 {
+    lc_add_out(mut dn, sid, name, ident, "NodeSocketVector".clone())
+}
+
+priv fn lc_out_c(mut dn: ba_commands.dom.ShaderNode, sid: u64, name: str) -> u64 {
+    lc_add_out(mut dn, sid, name.clone(), name, "NodeSocketColor".clone())
+}
+
+priv fn lc_out_ci(mut dn: ba_commands.dom.ShaderNode, sid: u64, name: str, ident: str) -> u64 {
+    lc_add_out(mut dn, sid, name, ident, "NodeSocketColor".clone())
+}
+
+priv fn lc_out_sh(mut dn: ba_commands.dom.ShaderNode, sid: u64, name: str, ident: str) -> u64 {
+    lc_add_out(mut dn, sid, name, ident, "NodeSocketShader".clone())
+}
+
+priv fn lc_fill_principled(mut dn: ba_commands.dom.ShaderNode, mut sid: u64) -> u64 {
+    sid = lc_in_c(mut dn, sid, "Base Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+    sid = lc_in_fac(mut dn, sid, "Metallic", 0.0f32)
+    sid = lc_in_fac(mut dn, sid, "Roughness", 0.5f32)
+    sid = lc_in_f(mut dn, sid, "IOR", 1.5f32)
+    sid = lc_in_fac(mut dn, sid, "Alpha", 1.0f32)
+    sid = lc_in_b(mut dn, sid, "Thin Wall", false)
+    sid = lc_in_v3(mut dn, sid, "Normal", [0.0f32, 0.0f32, 0.0f32])
+    sid = lc_in_f(mut dn, sid, "Weight", 0.0f32)
+    sid = lc_in_fac(mut dn, sid, "Diffuse Roughness", 0.0f32)
+    sid = lc_in_fac(mut dn, sid, "Subsurface Weight", 0.0f32)
+    sid = lc_in_v3(mut dn, sid, "Subsurface Radius", [1.0f32, 0.2f32, 0.1f32])
+    sid = lc_add_in(mut dn, sid, "Subsurface Scale", "Subsurface Scale", "NodeSocketFloatDistance", ba_commands.jv.f32_v(0.005f32))
+    sid = lc_in_fac(mut dn, sid, "Subsurface IOR", 1.4f32)
+    sid = lc_in_fac(mut dn, sid, "Subsurface Anisotropy", 0.0f32)
+    sid = lc_in_fac(mut dn, sid, "Specular IOR Level", 0.5f32)
+    sid = lc_in_ci(mut dn, sid, "Specular Tint", "Specular Tint", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+    sid = lc_in_fac(mut dn, sid, "Anisotropic", 0.0f32)
+    sid = lc_in_fac(mut dn, sid, "Anisotropic Rotation", 0.0f32)
+    sid = lc_in_v3(mut dn, sid, "Tangent", [0.0f32, 0.0f32, 0.0f32])
+    sid = lc_in_fac(mut dn, sid, "Transmission Weight", 0.0f32)
+    sid = lc_in_fac(mut dn, sid, "Transmission Dispersion Scale", 0.0f32)
+    sid = lc_in_f(mut dn, sid, "Transmission Dispersion Abbe Number", 20.0f32)
+    sid = lc_in_fac(mut dn, sid, "Coat Weight", 0.0f32)
+    sid = lc_in_fac(mut dn, sid, "Coat Roughness", 0.03f32)
+    sid = lc_in_f(mut dn, sid, "Coat IOR", 1.5f32)
+    sid = lc_in_ci(mut dn, sid, "Coat Tint", "Coat Tint", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+    sid = lc_in_v3(mut dn, sid, "Coat Normal", [0.0f32, 0.0f32, 0.0f32])
+    sid = lc_in_fac(mut dn, sid, "Sheen Weight", 0.0f32)
+    sid = lc_in_fac(mut dn, sid, "Sheen Roughness", 0.5f32)
+    sid = lc_in_ci(mut dn, sid, "Sheen Tint", "Sheen Tint", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+    sid = lc_in_ci(mut dn, sid, "Emission Color", "Emission Color", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+    sid = lc_in_f(mut dn, sid, "Emission Strength", 0.0f32)
+    sid = lc_add_in(mut dn, sid, "Thin Film Thickness", "Thin Film Thickness", "NodeSocketFloatWavelength", ba_commands.jv.f32_v(0.0f32))
+    sid = lc_in_f(mut dn, sid, "Thin Film IOR", 1.33f32)
+    sid = lc_out_sh(mut dn, sid, "BSDF", "BSDF")
+    return sid
+}
+
+priv fn lc_fill_node_sockets(mut dn: ba_commands.dom.ShaderNode, idname: str, mut sid: u64) -> u64 {
+    if idname == "ShaderNodeBsdfPrincipled" {
+        return lc_fill_principled(mut dn, mut sid)
+    }
+    if idname == "ShaderNodeOutputMaterial" {
+        sid = lc_in_sh(mut dn, sid, "Surface", "Surface")
+        sid = lc_in_sh(mut dn, sid, "Volume", "Volume")
+        sid = lc_in_v3(mut dn, sid, "Displacement", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_in_f(mut dn, sid, "Thickness", 0.0f32)
+        return sid
+    }
+    if idname == "ShaderNodeOutputWorld" {
+        sid = lc_in_sh(mut dn, sid, "Surface", "Surface")
+        sid = lc_in_sh(mut dn, sid, "Volume", "Volume")
+        return sid
+    }
+    if idname == "ShaderNodeOutputLight" {
+        sid = lc_in_sh(mut dn, sid, "Surface", "Surface")
+        return sid
+    }
+    if idname == "ShaderNodeVolumePrincipled" {
+        sid = lc_in_c(mut dn, sid, "Color", [0.5f32, 0.5f32, 0.5f32, 1.0f32])
+        sid = lc_in_s(mut dn, sid, "Color Attribute", "")
+        sid = lc_in_f(mut dn, sid, "Density", 1.0f32)
+        sid = lc_in_s(mut dn, sid, "Density Attribute", "")
+        sid = lc_in_f(mut dn, sid, "Anisotropy", 0.0f32)
+        sid = lc_in_c(mut dn, sid, "Absorption Color", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Emission Strength", 0.0f32)
+        sid = lc_in_c(mut dn, sid, "Emission Color", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Blackbody Intensity", 0.0f32)
+        sid = lc_in_c(mut dn, sid, "Blackbody Tint", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Temperature", 1000.0f32)
+        sid = lc_in_s(mut dn, sid, "Temperature Attribute", "")
+        sid = lc_out_sh(mut dn, sid, "Volume", "Volume")
+        return sid
+    }
+    if idname == "ShaderNodeVolumeAbsorption" {
+        sid = lc_in_c(mut dn, sid, "Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Density", 1.0f32)
+        sid = lc_out_sh(mut dn, sid, "Volume", "Volume")
+        return sid
+    }
+    if idname == "ShaderNodeVolumeScatter" {
+        sid = lc_in_c(mut dn, sid, "Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Density", 1.0f32)
+        sid = lc_in_f(mut dn, sid, "Anisotropy", 0.0f32)
+        sid = lc_out_sh(mut dn, sid, "Volume", "Volume")
+        return sid
+    }
+    if idname == "ShaderNodeVolumeCoefficients" {
+        sid = lc_in_c(mut dn, sid, "Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Density", 1.0f32)
+        sid = lc_in_f(mut dn, sid, "Anisotropy", 0.0f32)
+        sid = lc_out_sh(mut dn, sid, "Volume", "Volume")
+        return sid
+    }
+    if idname == "ShaderNodeVolumeInfo" {
+        sid = lc_out_c(mut dn, sid, "Color")
+        sid = lc_out_f(mut dn, sid, "Density")
+        sid = lc_out_f(mut dn, sid, "Flame")
+        sid = lc_out_f(mut dn, sid, "Temperature")
+        return sid
+    }
+    if idname == "ShaderNodeTexImage" {
+        sid = lc_in_v3(mut dn, sid, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_out_c(mut dn, sid, "Color")
+        sid = lc_out_f(mut dn, sid, "Alpha")
+        dn.props.insert("interpolation", ba_commands.jv.str_v("Linear"))
+        dn.props.insert("projection", ba_commands.jv.str_v("FLAT"))
+        dn.props.insert("extension", ba_commands.jv.str_v("REPEAT"))
+        return sid
+    }
+    if idname == "ShaderNodeTexNoise" {
+        sid = lc_in_v3(mut dn, sid, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_in_f(mut dn, sid, "W", 0.0f32)
+        sid = lc_in_f(mut dn, sid, "Scale", 5.0f32)
+        sid = lc_in_f(mut dn, sid, "Detail", 2.0f32)
+        sid = lc_in_f(mut dn, sid, "Roughness", 0.5f32)
+        sid = lc_in_f(mut dn, sid, "Lacunarity", 2.0f32)
+        sid = lc_in_f(mut dn, sid, "Distortion", 0.0f32)
+        sid = lc_out_f(mut dn, sid, "Fac")
+        sid = lc_out_c(mut dn, sid, "Color")
+        dn.props.insert("noise_dimensions", ba_commands.jv.str_v("3D"))
+        dn.props.insert("normalize", ba_commands.jv.bool_v(true))
+        return sid
+    }
+    if idname == "ShaderNodeTexVoronoi" {
+        sid = lc_in_v3(mut dn, sid, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_in_f(mut dn, sid, "W", 0.0f32)
+        sid = lc_in_f(mut dn, sid, "Scale", 5.0f32)
+        sid = lc_in_f(mut dn, sid, "Detail", 0.0f32)
+        sid = lc_in_f(mut dn, sid, "Roughness", 0.5f32)
+        sid = lc_in_f(mut dn, sid, "Lacunarity", 2.0f32)
+        sid = lc_in_f(mut dn, sid, "Smoothness", 1.0f32)
+        sid = lc_in_f(mut dn, sid, "Exponent", 0.5f32)
+        sid = lc_in_f(mut dn, sid, "Randomness", 1.0f32)
+        sid = lc_out_f(mut dn, sid, "Distance")
+        sid = lc_out_c(mut dn, sid, "Color")
+        sid = lc_out_v3(mut dn, sid, "Position")
+        sid = lc_out_f(mut dn, sid, "W")
+        sid = lc_out_f(mut dn, sid, "Radius")
+        dn.props.insert("feature", ba_commands.jv.str_v("F1"))
+        dn.props.insert("distance", ba_commands.jv.str_v("EUCLIDEAN"))
+        dn.props.insert("voronoi_dimensions", ba_commands.jv.str_v("3D"))
+        return sid
+    }
+    if idname == "ShaderNodeTexCoord" {
+        sid = lc_out_v3(mut dn, sid, "Generated")
+        sid = lc_out_v3(mut dn, sid, "Normal")
+        sid = lc_out_v3(mut dn, sid, "UV")
+        sid = lc_out_v3(mut dn, sid, "Object")
+        sid = lc_out_v3(mut dn, sid, "Camera")
+        sid = lc_out_v3(mut dn, sid, "Window")
+        sid = lc_out_v3(mut dn, sid, "Reflection")
+        return sid
+    }
+    if idname == "ShaderNodeMapping" {
+        sid = lc_in_v3(mut dn, sid, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_in_v3(mut dn, sid, "Location", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_in_v3(mut dn, sid, "Rotation", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_in_v3(mut dn, sid, "Scale", [1.0f32, 1.0f32, 1.0f32])
+        sid = lc_out_v3(mut dn, sid, "Vector")
+        dn.props.insert("vector_type", ba_commands.jv.str_v("POINT"))
+        return sid
+    }
+    if idname == "ShaderNodeAttribute" {
+        sid = lc_out_c(mut dn, sid, "Color")
+        sid = lc_out_v3(mut dn, sid, "Vector")
+        sid = lc_out_f(mut dn, sid, "Fac")
+        sid = lc_out_f(mut dn, sid, "Alpha")
+        dn.props.insert("attribute_type", ba_commands.jv.str_v("GEOMETRY"))
+        dn.props.insert("attribute_name", ba_commands.jv.str_v(""))
+        return sid
+    }
+    if idname == "ShaderNodeLightPath" {
+        sid = lc_out_f(mut dn, sid, "Is Camera Ray")
+        sid = lc_out_f(mut dn, sid, "Is Shadow Ray")
+        sid = lc_out_f(mut dn, sid, "Is Diffuse Ray")
+        sid = lc_out_f(mut dn, sid, "Is Glossy Ray")
+        sid = lc_out_f(mut dn, sid, "Is Singular Ray")
+        sid = lc_out_f(mut dn, sid, "Is Reflection Ray")
+        sid = lc_out_f(mut dn, sid, "Is Transmission Ray")
+        sid = lc_out_f(mut dn, sid, "Is Volume Scatter Ray")
+        sid = lc_out_f(mut dn, sid, "Ray Length")
+        sid = lc_out_f(mut dn, sid, "Ray Depth")
+        sid = lc_out_f(mut dn, sid, "Diffuse Depth")
+        sid = lc_out_f(mut dn, sid, "Glossy Depth")
+        sid = lc_out_f(mut dn, sid, "Transmission Depth")
+        sid = lc_out_f(mut dn, sid, "Transparent Depth")
+        return sid
+    }
+    if idname == "ShaderNodeNewGeometry" {
+        sid = lc_out_v3(mut dn, sid, "Position")
+        sid = lc_out_v3(mut dn, sid, "Normal")
+        sid = lc_out_v3(mut dn, sid, "Tangent")
+        sid = lc_out_v3(mut dn, sid, "True Normal")
+        sid = lc_out_v3(mut dn, sid, "Incoming")
+        sid = lc_out_v3(mut dn, sid, "Parametric")
+        sid = lc_out_f(mut dn, sid, "Backfacing")
+        sid = lc_out_f(mut dn, sid, "Pointiness")
+        sid = lc_out_f(mut dn, sid, "Random Per Island")
+        return sid
+    }
+    if idname == "ShaderNodeMath" {
+        sid = lc_in_f(mut dn, sid, "Value", 0.5f32)
+        sid = lc_in_fi(mut dn, sid, "Value", "Value_001", 0.5f32)
+        sid = lc_in_fi(mut dn, sid, "Value", "Value_002", 0.5f32)
+        sid = lc_out_f(mut dn, sid, "Value")
+        dn.props.insert("operation", ba_commands.jv.str_v("ADD"))
+        dn.props.insert("use_clamp", ba_commands.jv.bool_v(false))
+        return sid
+    }
+    if idname == "ShaderNodeVectorMath" {
+        sid = lc_in_v3(mut dn, sid, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_in_v3i(mut dn, sid, "Vector", "Vector_001", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_in_v3i(mut dn, sid, "Vector", "Vector_002", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_in_f(mut dn, sid, "Scale", 1.0f32)
+        sid = lc_out_v3(mut dn, sid, "Vector")
+        sid = lc_out_f(mut dn, sid, "Value")
+        dn.props.insert("operation", ba_commands.jv.str_v("ADD"))
+        return sid
+    }
+    if idname == "ShaderNodeMix" {
+        sid = lc_in_fi(mut dn, sid, "Factor", "Factor_Float", 0.5f32)
+        sid = lc_in_v3i(mut dn, sid, "Factor", "Factor_Vector", [0.5f32, 0.5f32, 0.5f32])
+        sid = lc_in_fi(mut dn, sid, "A", "A_Float", 0.0f32)
+        sid = lc_in_fi(mut dn, sid, "B", "B_Float", 0.0f32)
+        sid = lc_in_v3i(mut dn, sid, "A", "A_Vector", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_in_v3i(mut dn, sid, "B", "B_Vector", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_in_ci(mut dn, sid, "A", "A_Color", [0.5f32, 0.5f32, 0.5f32, 1.0f32])
+        sid = lc_in_ci(mut dn, sid, "B", "B_Color", [0.5f32, 0.5f32, 0.5f32, 1.0f32])
+        sid = lc_in_v3i(mut dn, sid, "A", "A_Rotation", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_in_v3i(mut dn, sid, "B", "B_Rotation", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_out_fi(mut dn, sid, "Result", "Result_Float")
+        sid = lc_out_v3i(mut dn, sid, "Result", "Result_Vector")
+        sid = lc_out_ci(mut dn, sid, "Result", "Result_Color")
+        sid = lc_out_v3i(mut dn, sid, "Result", "Result_Rotation")
+        dn.props.insert("data_type", ba_commands.jv.str_v("FLOAT"))
+        dn.props.insert("blend_type", ba_commands.jv.str_v("MIX"))
+        dn.props.insert("clamp_factor", ba_commands.jv.bool_v(true))
+        dn.props.insert("clamp_result", ba_commands.jv.bool_v(false))
+        dn.props.insert("factor_mode", ba_commands.jv.str_v("UNIFORM"))
+        return sid
+    }
+    if idname == "ShaderNodeMixRGB" {
+        sid = lc_in_f(mut dn, sid, "Fac", 0.5f32)
+        sid = lc_in_c(mut dn, sid, "Color1", [0.5f32, 0.5f32, 0.5f32, 1.0f32])
+        sid = lc_in_c(mut dn, sid, "Color2", [0.5f32, 0.5f32, 0.5f32, 1.0f32])
+        sid = lc_out_c(mut dn, sid, "Color")
+        return sid
+    }
+    if idname == "ShaderNodeMixShader" {
+        sid = lc_in_f(mut dn, sid, "Fac", 0.5f32)
+        sid = lc_in_sh(mut dn, sid, "Shader", "Shader")
+        sid = lc_in_sh(mut dn, sid, "Shader", "Shader_001")
+        sid = lc_out_sh(mut dn, sid, "Shader", "Shader")
+        return sid
+    }
+    if idname == "ShaderNodeAddShader" {
+        sid = lc_in_sh(mut dn, sid, "Shader", "Shader")
+        sid = lc_in_sh(mut dn, sid, "Shader", "Shader_001")
+        sid = lc_out_sh(mut dn, sid, "Shader", "Shader")
+        return sid
+    }
+    if idname == "ShaderNodeBump" {
+        sid = lc_in_f(mut dn, sid, "Strength", 1.0f32)
+        sid = lc_in_f(mut dn, sid, "Distance", 1.0f32)
+        sid = lc_in_f(mut dn, sid, "Height", 1.0f32)
+        sid = lc_in_v3(mut dn, sid, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_out_v3(mut dn, sid, "Normal")
+        dn.props.insert("invert", ba_commands.jv.bool_v(false))
+        return sid
+    }
+    if idname == "ShaderNodeNormalMap" {
+        sid = lc_in_f(mut dn, sid, "Strength", 1.0f32)
+        sid = lc_in_c(mut dn, sid, "Color", [0.5f32, 0.5f32, 1.0f32, 1.0f32])
+        sid = lc_out_v3(mut dn, sid, "Normal")
+        dn.props.insert("space", ba_commands.jv.str_v("TANGENT"))
+        dn.props.insert("uv_map", ba_commands.jv.str_v(""))
+        return sid
+    }
+    if idname == "ShaderNodeValToRGB" {
+        sid = lc_in_f(mut dn, sid, "Fac", 0.5f32)
+        sid = lc_out_c(mut dn, sid, "Color")
+        sid = lc_out_f(mut dn, sid, "Alpha")
+        let stops = Vec.new<(f32, [f32; 4])>()
+        stops.push((0.0f32, [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        stops.push((1.0f32, [1.0f32, 1.0f32, 1.0f32, 1.0f32]))
+        dn.color_ramp = stops
+        dn.color_ramp_interp = "LINEAR"
+        return sid
+    }
+    if idname == "ShaderNodeMapRange" {
+        sid = lc_in_f(mut dn, sid, "Value", 0.5f32)
+        sid = lc_in_f(mut dn, sid, "From Min", 0.0f32)
+        sid = lc_in_f(mut dn, sid, "From Max", 1.0f32)
+        sid = lc_in_f(mut dn, sid, "To Min", 0.0f32)
+        sid = lc_in_f(mut dn, sid, "To Max", 1.0f32)
+        sid = lc_in_f(mut dn, sid, "Steps", 4.0f32)
+        sid = lc_out_f(mut dn, sid, "Result")
+        dn.props.insert("data_type", ba_commands.jv.str_v("FLOAT"))
+        dn.props.insert("interpolation_type", ba_commands.jv.str_v("LINEAR"))
+        dn.props.insert("clamp", ba_commands.jv.bool_v(true))
+        return sid
+    }
+    if idname == "ShaderNodeClamp" {
+        sid = lc_in_f(mut dn, sid, "Value", 0.5f32)
+        sid = lc_in_f(mut dn, sid, "Min", 0.0f32)
+        sid = lc_in_f(mut dn, sid, "Max", 1.0f32)
+        sid = lc_out_f(mut dn, sid, "Result")
+        dn.props.insert("clamp_type", ba_commands.jv.str_v("MINMAX"))
+        return sid
+    }
+    if idname == "ShaderNodeSeparateColor" {
+        sid = lc_in_c(mut dn, sid, "Color", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        sid = lc_out_f(mut dn, sid, "Red")
+        sid = lc_out_f(mut dn, sid, "Green")
+        sid = lc_out_f(mut dn, sid, "Blue")
+        sid = lc_out_f(mut dn, sid, "Alpha")
+        dn.props.insert("mode", ba_commands.jv.str_v("RGB"))
+        return sid
+    }
+    if idname == "ShaderNodeCombineColor" {
+        sid = lc_in_f(mut dn, sid, "Red", 0.0f32)
+        sid = lc_in_f(mut dn, sid, "Green", 0.0f32)
+        sid = lc_in_f(mut dn, sid, "Blue", 0.0f32)
+        sid = lc_in_f(mut dn, sid, "Alpha", 1.0f32)
+        sid = lc_out_c(mut dn, sid, "Color")
+        dn.props.insert("mode", ba_commands.jv.str_v("RGB"))
+        return sid
+    }
+    if idname == "ShaderNodeSeparateXYZ" {
+        sid = lc_in_v3(mut dn, sid, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_out_f(mut dn, sid, "X")
+        sid = lc_out_f(mut dn, sid, "Y")
+        sid = lc_out_f(mut dn, sid, "Z")
+        return sid
+    }
+    if idname == "ShaderNodeCombineXYZ" {
+        sid = lc_in_f(mut dn, sid, "X", 0.0f32)
+        sid = lc_in_f(mut dn, sid, "Y", 0.0f32)
+        sid = lc_in_f(mut dn, sid, "Z", 0.0f32)
+        sid = lc_out_v3(mut dn, sid, "Vector")
+        return sid
+    }
+    if idname == "ShaderNodeHueSaturation" {
+        sid = lc_in_f(mut dn, sid, "Hue", 0.5f32)
+        sid = lc_in_f(mut dn, sid, "Saturation", 1.0f32)
+        sid = lc_in_f(mut dn, sid, "Value", 1.0f32)
+        sid = lc_in_f(mut dn, sid, "Fac", 1.0f32)
+        sid = lc_in_c(mut dn, sid, "Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        sid = lc_out_c(mut dn, sid, "Color")
+        return sid
+    }
+    if idname == "ShaderNodeBsdfTransparent" {
+        sid = lc_in_c(mut dn, sid, "Color", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+        sid = lc_out_sh(mut dn, sid, "BSDF", "BSDF")
+        return sid
+    }
+    if idname == "ShaderNodeBsdfTranslucent" {
+        sid = lc_in_c(mut dn, sid, "Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        sid = lc_in_v3(mut dn, sid, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_out_sh(mut dn, sid, "BSDF", "BSDF")
+        return sid
+    }
+    if idname == "ShaderNodeBsdfGlass" {
+        sid = lc_in_c(mut dn, sid, "Color", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Roughness", 0.0f32)
+        sid = lc_in_f(mut dn, sid, "IOR", 1.5f32)
+        sid = lc_in_v3(mut dn, sid, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_out_sh(mut dn, sid, "BSDF", "BSDF")
+        dn.props.insert("distribution", ba_commands.jv.str_v("MULTI_GGX"))
+        return sid
+    }
+    if idname == "ShaderNodeBsdfGlossy" || idname == "ShaderNodeBsdfAnisotropic" {
+        sid = lc_in_c(mut dn, sid, "Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Roughness", 0.5f32)
+        sid = lc_in_f(mut dn, sid, "Anisotropy", 0.0f32)
+        sid = lc_in_f(mut dn, sid, "Rotation", 0.0f32)
+        sid = lc_in_v3(mut dn, sid, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_in_v3(mut dn, sid, "Tangent", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_out_sh(mut dn, sid, "BSDF", "BSDF")
+        dn.props.insert("distribution", ba_commands.jv.str_v("MULTI_GGX"))
+        return sid
+    }
+    if idname == "ShaderNodeBsdfDiffuse" {
+        sid = lc_in_c(mut dn, sid, "Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Roughness", 0.0f32)
+        sid = lc_in_v3(mut dn, sid, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_out_sh(mut dn, sid, "BSDF", "BSDF")
+        return sid
+    }
+    if idname == "ShaderNodeEmission" {
+        sid = lc_in_c(mut dn, sid, "Color", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Strength", 1.0f32)
+        sid = lc_out_sh(mut dn, sid, "Emission", "Emission")
+        return sid
+    }
+    if idname == "ShaderNodeSubsurfaceScattering" {
+        sid = lc_in_c(mut dn, sid, "Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Scale", 0.05f32)
+        sid = lc_in_v3(mut dn, sid, "Radius", [1.0f32, 0.2f32, 0.1f32])
+        sid = lc_in_f(mut dn, sid, "IOR", 1.4f32)
+        sid = lc_in_f(mut dn, sid, "Anisotropy", 0.0f32)
+        sid = lc_in_v3(mut dn, sid, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_out_sh(mut dn, sid, "BSSRDF", "BSSRDF")
+        return sid
+    }
+    if idname == "ShaderNodeFresnel" {
+        sid = lc_in_f(mut dn, sid, "IOR", 1.5f32)
+        sid = lc_in_v3(mut dn, sid, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_out_f(mut dn, sid, "Fac")
+        return sid
+    }
+    if idname == "ShaderNodeLayerWeight" {
+        sid = lc_in_f(mut dn, sid, "Blend", 0.5f32)
+        sid = lc_in_v3(mut dn, sid, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_out_f(mut dn, sid, "Fresnel")
+        sid = lc_out_f(mut dn, sid, "Facing")
+        return sid
+    }
+    if idname == "ShaderNodeAmbientOcclusion" {
+        sid = lc_in_c(mut dn, sid, "Color", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Distance", 1.0f32)
+        sid = lc_in_v3(mut dn, sid, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_out_c(mut dn, sid, "Color")
+        sid = lc_out_f(mut dn, sid, "AO")
+        return sid
+    }
+    if idname == "ShaderNodeBackground" {
+        sid = lc_in_c(mut dn, sid, "Color", [0.05f32, 0.05f32, 0.05f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Strength", 1.0f32)
+        sid = lc_out_sh(mut dn, sid, "Background", "Background")
+        return sid
+    }
+    if idname == "ShaderNodeUVMap" {
+        sid = lc_out_v3(mut dn, sid, "UV")
+        dn.props.insert("uv_map", ba_commands.jv.str_v(""))
+        return sid
+    }
+    if idname == "ShaderNodeVertexColor" {
+        sid = lc_out_c(mut dn, sid, "Color")
+        sid = lc_out_f(mut dn, sid, "Alpha")
+        dn.props.insert("layer_name", ba_commands.jv.str_v(""))
+        return sid
+    }
+    if idname == "ShaderNodeObjectInfo" {
+        sid = lc_out_v3(mut dn, sid, "Location")
+        sid = lc_out_c(mut dn, sid, "Color")
+        sid = lc_out_f(mut dn, sid, "Alpha")
+        sid = lc_out_f(mut dn, sid, "Object Index")
+        sid = lc_out_f(mut dn, sid, "Material Index")
+        sid = lc_out_f(mut dn, sid, "Random")
+        return sid
+    }
+    if idname == "ShaderNodeCameraData" {
+        sid = lc_out_v3(mut dn, sid, "View Vector")
+        sid = lc_out_f(mut dn, sid, "View Z Depth")
+        sid = lc_out_f(mut dn, sid, "View Distance")
+        return sid
+    }
+    if idname == "ShaderNodeRGB" || idname == "CompositorNodeRGB" {
+        sid = lc_out_c(mut dn, sid, "Color")
+        dn.outputs[0].default_value = ba_commands.jv.f32_4_v([0.5f32, 0.5f32, 0.5f32, 1.0f32])
+        return sid
+    }
+    if idname == "ShaderNodeValue" || idname == "CompositorNodeValue" {
+        sid = lc_out_f(mut dn, sid, "Value")
+        dn.outputs[0].default_value = ba_commands.jv.f32_v(0.5f32)
+        return sid
+    }
+    if idname == "ShaderNodeInvert" {
+        sid = lc_in_f(mut dn, sid, "Fac", 1.0f32)
+        sid = lc_in_c(mut dn, sid, "Color", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        sid = lc_out_c(mut dn, sid, "Color")
+        return sid
+    }
+    if idname == "ShaderNodeGamma" {
+        sid = lc_in_c(mut dn, sid, "Color", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Gamma", 1.0f32)
+        sid = lc_out_c(mut dn, sid, "Color")
+        return sid
+    }
+    if idname == "ShaderNodeBrightContrast" {
+        sid = lc_in_c(mut dn, sid, "Color", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Bright", 0.0f32)
+        sid = lc_in_f(mut dn, sid, "Contrast", 0.0f32)
+        sid = lc_out_c(mut dn, sid, "Color")
+        return sid
+    }
+    if idname == "ShaderNodeDisplacement" {
+        sid = lc_in_f(mut dn, sid, "Height", 0.0f32)
+        sid = lc_in_f(mut dn, sid, "Midlevel", 0.5f32)
+        sid = lc_in_f(mut dn, sid, "Scale", 1.0f32)
+        sid = lc_in_v3(mut dn, sid, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_out_v3(mut dn, sid, "Displacement")
+        dn.props.insert("space", ba_commands.jv.str_v("OBJECT"))
+        return sid
+    }
+    if idname == "ShaderNodeVectorDisplacement" {
+        sid = lc_in_c(mut dn, sid, "Vector", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Midlevel", 0.0f32)
+        sid = lc_in_f(mut dn, sid, "Scale", 1.0f32)
+        sid = lc_out_v3(mut dn, sid, "Displacement")
+        return sid
+    }
+    if idname == "ShaderNodeBlackbody" {
+        sid = lc_in_f(mut dn, sid, "Temperature", 1500.0f32)
+        sid = lc_out_c(mut dn, sid, "Color")
+        return sid
+    }
+    if idname == "ShaderNodeBsdfHairPrincipled" {
+        sid = lc_in_c(mut dn, sid, "Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Roughness", 0.5f32)
+        sid = lc_in_f(mut dn, sid, "Radial Roughness", 0.5f32)
+        sid = lc_in_f(mut dn, sid, "Coat", 0.0f32)
+        sid = lc_in_f(mut dn, sid, "IOR", 1.55f32)
+        sid = lc_in_f(mut dn, sid, "Random Roughness", 0.2f32)
+        sid = lc_out_sh(mut dn, sid, "BSDF", "BSDF")
+        dn.props.insert("parametrization", ba_commands.jv.str_v("COLOR"))
+        dn.props.insert("distribution", ba_commands.jv.str_v("GGX"))
+        return sid
+    }
+    if idname == "ShaderNodeBsdfMetallic" {
+        sid = lc_in_c(mut dn, sid, "Base Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        sid = lc_in_c(mut dn, sid, "Edge Tint", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Roughness", 0.5f32)
+        sid = lc_in_f(mut dn, sid, "Anisotropy", 0.0f32)
+        sid = lc_in_f(mut dn, sid, "Rotation", 0.0f32)
+        sid = lc_in_v3(mut dn, sid, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_in_v3(mut dn, sid, "Tangent", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_out_sh(mut dn, sid, "BSDF", "BSDF")
+        return sid
+    }
+    if idname == "ShaderNodeBsdfRefraction" {
+        sid = lc_in_c(mut dn, sid, "Color", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Roughness", 0.0f32)
+        sid = lc_in_f(mut dn, sid, "IOR", 1.5f32)
+        sid = lc_in_v3(mut dn, sid, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_out_sh(mut dn, sid, "BSDF", "BSDF")
+        return sid
+    }
+    if idname == "ShaderNodeBsdfSheen" {
+        sid = lc_in_c(mut dn, sid, "Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Roughness", 0.5f32)
+        sid = lc_in_v3(mut dn, sid, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_out_sh(mut dn, sid, "BSDF", "BSDF")
+        return sid
+    }
+    if idname == "ShaderNodeHoldout" {
+        sid = lc_out_sh(mut dn, sid, "Holdout", "Holdout")
+        return sid
+    }
+    if idname == "ShaderNodeLightFalloff" {
+        sid = lc_in_f(mut dn, sid, "Strength", 1.0f32)
+        sid = lc_in_f(mut dn, sid, "Smooth", 0.0f32)
+        sid = lc_out_f(mut dn, sid, "Quadratic")
+        sid = lc_out_f(mut dn, sid, "Linear")
+        sid = lc_out_f(mut dn, sid, "Constant")
+        return sid
+    }
+    if idname == "ShaderNodeTexWhiteNoise" {
+        sid = lc_in_v3(mut dn, sid, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_in_f(mut dn, sid, "W", 0.0f32)
+        sid = lc_out_f(mut dn, sid, "Value")
+        sid = lc_out_c(mut dn, sid, "Color")
+        return sid
+    }
+    if idname == "ShaderNodeTexChecker" {
+        sid = lc_in_v3(mut dn, sid, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_in_c(mut dn, sid, "Color1", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        sid = lc_in_c(mut dn, sid, "Color2", [0.2f32, 0.2f32, 0.2f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Scale", 5.0f32)
+        sid = lc_out_c(mut dn, sid, "Color")
+        sid = lc_out_f(mut dn, sid, "Fac")
+        return sid
+    }
+    if idname == "ShaderNodeTexGradient" {
+        sid = lc_in_v3(mut dn, sid, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_out_c(mut dn, sid, "Color")
+        sid = lc_out_f(mut dn, sid, "Fac")
+        return sid
+    }
+    if idname == "ShaderNodeTexWave" {
+        sid = lc_in_v3(mut dn, sid, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_in_f(mut dn, sid, "Scale", 5.0f32)
+        sid = lc_in_f(mut dn, sid, "Distortion", 0.0f32)
+        sid = lc_in_f(mut dn, sid, "Detail", 2.0f32)
+        sid = lc_in_f(mut dn, sid, "Detail Scale", 1.0f32)
+        sid = lc_in_f(mut dn, sid, "Detail Roughness", 0.5f32)
+        sid = lc_in_f(mut dn, sid, "Phase Offset", 0.0f32)
+        sid = lc_out_c(mut dn, sid, "Color")
+        sid = lc_out_f(mut dn, sid, "Fac")
+        return sid
+    }
+    if idname == "ShaderNodeTexBrick" {
+        sid = lc_in_v3(mut dn, sid, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_in_c(mut dn, sid, "Color1", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        sid = lc_in_c(mut dn, sid, "Color2", [0.2f32, 0.2f32, 0.2f32, 1.0f32])
+        sid = lc_in_c(mut dn, sid, "Mortar", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Scale", 5.0f32)
+        sid = lc_in_f(mut dn, sid, "Mortar Size", 0.02f32)
+        sid = lc_in_f(mut dn, sid, "Mortar Smooth", 0.1f32)
+        sid = lc_in_f(mut dn, sid, "Bias", 0.0f32)
+        sid = lc_in_f(mut dn, sid, "Brick Width", 0.5f32)
+        sid = lc_in_f(mut dn, sid, "Row Height", 0.25f32)
+        sid = lc_out_c(mut dn, sid, "Color")
+        sid = lc_out_f(mut dn, sid, "Fac")
+        return sid
+    }
+    if idname == "ShaderNodeBevel" {
+        sid = lc_in_f(mut dn, sid, "Radius", 0.05f32)
+        sid = lc_in_v3(mut dn, sid, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_out_v3(mut dn, sid, "Normal")
+        return sid
+    }
+    if idname == "ShaderNodeVectorTransform" {
+        sid = lc_in_v3(mut dn, sid, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_out_v3(mut dn, sid, "Vector")
+        return sid
+    }
+    if idname == "ShaderNodeRGBCurve" {
+        sid = lc_in_c(mut dn, sid, "Color", [0.5f32, 0.5f32, 0.5f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Fac", 1.0f32)
+        sid = lc_out_c(mut dn, sid, "Color")
+        return sid
+    }
+    if idname == "CompositorNodeRLayers" {
+        sid = lc_out_c(mut dn, sid, "Image")
+        sid = lc_out_f(mut dn, sid, "Alpha")
+        sid = lc_out_f(mut dn, sid, "Depth")
+        sid = lc_out_f(mut dn, sid, "Z")
+        return sid
+    }
+    if idname == "CompositorNodeComposite" {
+        sid = lc_in_c(mut dn, sid, "Image", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Alpha", 1.0f32)
+        return sid
+    }
+    if idname == "CompositorNodeViewer" {
+        sid = lc_in_c(mut dn, sid, "Image", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Alpha", 1.0f32)
+        return sid
+    }
+    if idname == "CompositorNodeMixRGB" {
+        sid = lc_in_f(mut dn, sid, "Fac", 0.5f32)
+        sid = lc_in_c(mut dn, sid, "Color1", [0.5f32, 0.5f32, 0.5f32, 1.0f32])
+        sid = lc_in_c(mut dn, sid, "Color2", [0.5f32, 0.5f32, 0.5f32, 1.0f32])
+        sid = lc_out_c(mut dn, sid, "Color")
+        return sid
+    }
+    if idname == "CompositorNodeAlphaOver" {
+        sid = lc_in_f(mut dn, sid, "Fac", 1.0f32)
+        sid = lc_in_c(mut dn, sid, "Image", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        sid = lc_in_c(mut dn, sid, "Image_001", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        sid = lc_out_c(mut dn, sid, "Image")
+        return sid
+    }
+    if idname == "CompositorNodeBlur" {
+        sid = lc_in_c(mut dn, sid, "Image", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Size", 1.0f32)
+        sid = lc_out_c(mut dn, sid, "Image")
+        return sid
+    }
+    if idname == "CompositorNodeGlare" {
+        sid = lc_in_c(mut dn, sid, "Image", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Threshold", 1.0f32)
+        sid = lc_in_f(mut dn, sid, "Strength", 1.0f32)
+        sid = lc_out_c(mut dn, sid, "Image")
+        return sid
+    }
+    if idname == "CompositorNodeDenoise" {
+        sid = lc_in_c(mut dn, sid, "Image", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        sid = lc_in_v3(mut dn, sid, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_in_c(mut dn, sid, "Albedo", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        sid = lc_out_c(mut dn, sid, "Image")
+        return sid
+    }
+    if idname == "CompositorNodeExposure" {
+        sid = lc_in_c(mut dn, sid, "Image", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        sid = lc_in_f(mut dn, sid, "Exposure", 0.0f32)
+        sid = lc_out_c(mut dn, sid, "Image")
+        return sid
+    }
+    if idname == "CompositorNodeOutputFile" {
+        sid = lc_in_c(mut dn, sid, "Image", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        return sid
+    }
+    if idname == "CompositorNodeMath" {
+        sid = lc_in_f(mut dn, sid, "Value", 0.5f32)
+        sid = lc_in_fi(mut dn, sid, "Value", "Value_001", 0.5f32)
+        sid = lc_out_f(mut dn, sid, "Value")
+        return sid
+    }
+    if idname == "ShaderNodeTexMagic" {
+        sid = lc_in_v3(mut dn, sid, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_in_f(mut dn, sid, "Scale", 5.0f32)
+        sid = lc_in_f(mut dn, sid, "Distortion", 1.0f32)
+        sid = lc_add_in(mut dn, sid, "Color", "Color", "NodeSocketColor", ba_commands.jv.f32_4_v([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        sid = lc_add_in(mut dn, sid, "Fac", "Factor", "NodeSocketFloat", ba_commands.jv.f32_v(0.0f32))
+        dn.props.insert("turbulence_depth".clone(), ba_commands.jv.i64_v(2i64))
+        return sid
+    }
+    if idname == "ShaderNodeTexGabor" {
+        sid = lc_in_v3(mut dn, sid, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_in_f(mut dn, sid, "Scale", 5.0f32)
+        sid = lc_in_f(mut dn, sid, "Frequency", 2.0f32)
+        sid = lc_in_f(mut dn, sid, "Anisotropy", 1.0f32)
+        sid = lc_in_fi(mut dn, sid, "Orientation 2D", "Orientation", 0.7853982f32)
+        sid = lc_in_v3i(mut dn, sid, "Orientation 3D", "Orientation", [1.4142135f32, 1.4142135f32, 0.0f32])
+        sid = lc_out_f(mut dn, sid, "Value")
+        sid = lc_out_f(mut dn, sid, "Phase")
+        sid = lc_out_f(mut dn, sid, "Intensity")
+        dn.props.insert("gabor_type".clone(), ba_commands.jv.str_v("2D".clone()))
+        return sid
+    }
+    if idname == "ShaderNodeTexEnvironment" {
+        sid = lc_in_v3(mut dn, sid, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_out_c(mut dn, sid, "Color")
+        sid = lc_out_f(mut dn, sid, "Alpha")
+        dn.props.insert("projection", ba_commands.jv.str_v("EQUIRECTANGULAR"))
+        dn.props.insert("interpolation", ba_commands.jv.str_v("Linear"))
+        return sid
+    }
+    if idname == "ShaderNodeTexSky" {
+        sid = lc_in_v3(mut dn, sid, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_out_c(mut dn, sid, "Color")
+        dn.props.insert("sky_type", ba_commands.jv.str_v("MULTIPLE_SCATTERING"))
+        dn.props.insert("sun_disc", ba_commands.jv.bool_v(true))
+        dn.props.insert("sun_direction", ba_commands.jv.f32_3_v([0.0f32, 0.0f32, 1.0f32]))
+        dn.props.insert("turbidity", ba_commands.jv.f32_v(2.2f32))
+        dn.props.insert("ground_albedo", ba_commands.jv.f32_v(0.3f32))
+        dn.props.insert("sun_size", ba_commands.jv.f32_v(0.009512f32))
+        dn.props.insert("sun_intensity", ba_commands.jv.f32_v(1.0f32))
+        dn.props.insert("sun_elevation", ba_commands.jv.f32_v(0.2617994f32))
+        dn.props.insert("sun_rotation", ba_commands.jv.f32_v(0.0f32))
+        dn.props.insert("altitude", ba_commands.jv.f32_v(100.0f32))
+        dn.props.insert("air_density", ba_commands.jv.f32_v(1.0f32))
+        dn.props.insert("dust_density", ba_commands.jv.f32_v(1.0f32))
+        dn.props.insert("ozone_density", ba_commands.jv.f32_v(1.0f32))
+        return sid
+    }
+    if idname == "ShaderNodeTexIES" {
+        sid = lc_in_v3(mut dn, sid, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        sid = lc_in_f(mut dn, sid, "Strength", 1.0f32)
+        sid = lc_add_in(mut dn, sid, "Fac", "Factor", "NodeSocketFloat", ba_commands.jv.f32_v(0.0f32))
+        return sid
+    }
+    if idname == "ShaderNodeGroup" || idname == "CompositorNodeGroup" || idname == "GeometryNodeGroup" {
+        return sid
+    }
+    if idname == "NodeGroupInput" {
+        return sid
+    }
+    if idname == "NodeGroupOutput" {
+        return sid
+    }
+    return sid
 }
 
 priv fn lc_node_input_sock(ty: str, key: str, val: ShaderVal) -> (str, str, str) {
@@ -1930,6 +2906,27 @@ priv fn lc_closure_node_output(ty: str) -> (str, str) {
 priv fn lc_node_output_sock(ty: str, key: str) -> (str, str, str) {
     let c = lc_closure_node_output(ty.clone())
     if !c.0.is_empty() { return (c.0.clone(), c.0, c.1) }
+    if ty == "ambient_occlusion" {
+        if key == "ao" { return ("AO".clone(), "AO".clone(), "NodeSocketFloat".clone()) }
+        if key == "color" { return ("Color".clone(), "Color".clone(), "NodeSocketColor".clone()) }
+    }
+    if ty == "magic_texture" {
+        if key == "fac" { return ("Fac".clone(), "Factor".clone(), "NodeSocketFloat".clone()) }
+        if key == "color" { return ("Color".clone(), "Color".clone(), "NodeSocketColor".clone()) }
+    }
+    if ty == "gabor_texture" {
+        if key == "value" { return ("Value".clone(), "Value".clone(), "NodeSocketFloat".clone()) }
+        if key == "phase" { return ("Phase".clone(), "Phase".clone(), "NodeSocketFloat".clone()) }
+        if key == "intensity" { return ("Intensity".clone(), "Intensity".clone(), "NodeSocketFloat".clone()) }
+    }
+    if ty == "separate_color" {
+        if key == "r" || key == "red" { return ("Red".clone(), "Red".clone(), "NodeSocketFloat".clone()) }
+        if key == "g" || key == "green" { return ("Green".clone(), "Green".clone(), "NodeSocketFloat".clone()) }
+        if key == "b" || key == "blue" { return ("Blue".clone(), "Blue".clone(), "NodeSocketFloat".clone()) }
+    }
+    if ty == "texture_coordinate" && key == "uv" {
+        return ("UV".clone(), "UV".clone(), "NodeSocketVector".clone())
+    }
     if ty == "mix_color" {
         return ("Result".clone(), "Result_Color".clone(), "NodeSocketColor".clone())
     }
@@ -2056,6 +3053,207 @@ priv fn lc_image_name_for_path(images: [ImageData], path: str) -> Option<str> {
     .None
 }
 
+priv fn lc_norm_key(s: str) -> str {
+    let out = ""
+    let low = std.text.ascii_lower_str(s.clone())
+    for i in 0u64..low.len() {
+        let b = low.byte(i)
+        if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            std.text.push_scalar(mut out, b.to_u32())
+        }
+    }
+    out
+}
+
+priv fn lc_input_ident_for_key(ty: str, key: str) -> str {
+    let k = lc_norm_key(key.clone())
+    if ty == "principled_bsdf" {
+        let p = lc_principled_sock_meta(key.clone())
+        if !p.0.is_empty() { return p.0.clone() }
+        let p2 = lc_principled_sock_meta(lc_snake_lower(key.clone()))
+        if !p2.0.is_empty() { return p2.0.clone() }
+    }
+    if ty == "mix_color" {
+        if k == "fac" || k == "factor" || k == "factorfloat" { return "Factor_Float".clone() }
+        if k == "a" || k == "acolor" || k == "avector" || k == "afloat" { return "A_Color".clone() }
+        if k == "b" || k == "bcolor" || k == "bvector" || k == "bfloat" { return "B_Color".clone() }
+    }
+    if ty == "mix_float" {
+        if k == "fac" || k == "factor" || k == "factorfloat" { return "Factor_Float".clone() }
+        if k == "a" || k == "afloat" { return "A_Float".clone() }
+        if k == "b" || k == "bfloat" { return "B_Float".clone() }
+    }
+    if ty == "mix_vector" {
+        if k == "fac" || k == "factor" || k == "factorfloat" { return "Factor_Float".clone() }
+        if k == "a" || k == "avector" { return "A_Vector".clone() }
+        if k == "b" || k == "bvector" { return "B_Vector".clone() }
+    }
+    if ty == "mix_vector_non_uniform" {
+        if k == "fac" || k == "factor" || k == "factorvector" { return "Factor_Vector".clone() }
+        if k == "a" || k == "avector" { return "A_Vector".clone() }
+        if k == "b" || k == "bvector" { return "B_Vector".clone() }
+    }
+    if ty == "combine_color" {
+        if k == "r" || k == "red" { return "Red".clone() }
+        if k == "g" || k == "green" { return "Green".clone() }
+        if k == "b" || k == "blue" { return "Blue".clone() }
+        if k == "a" || k == "alpha" { return "Alpha".clone() }
+    }
+    if ty == "separate_color" {
+        if k == "color" || k == "color1" { return "Color".clone() }
+    }
+    if ty == "vector_math" {
+        if k == "vector" || k == "vector1" { return "Vector".clone() }
+        if k == "vector2" || k == "vector001" { return "Vector_001".clone() }
+        if k == "vector3" || k == "vector002" { return "Vector_002".clone() }
+        if k == "scale" { return "Scale".clone() }
+    }
+    if ty == "math" {
+        if k == "value" || k == "value1" { return "Value".clone() }
+        if k == "value2" || k == "value001" { return "Value_001".clone() }
+        if k == "value3" || k == "value002" { return "Value_002".clone() }
+    }
+    if ty == "mix_closure" || ty == "add_closure" {
+        if k == "fac" || k == "factor" { return "Fac".clone() }
+        if k == "closure1" || k == "shader" || k == "shader1" || k == "closure" { return "Shader".clone() }
+        if k == "closure2" || k == "shader2" || k == "shader001" || k == "shader001" { return "Shader_001".clone() }
+    }
+    if ty == "wave_texture" {
+        if k == "phase" || k == "phaseoffset" { return "Phase Offset".clone() }
+    }
+    if ty == "gabor_texture" {
+        if k == "orientation2d" || k == "orientation" { return "Orientation 2D".clone() }
+        if k == "orientation3d" { return "Orientation 3D".clone() }
+    }
+    if ty == "ambient_occlusion" {
+        if k == "ao" { return "AO".clone() }
+    }
+    ""
+}
+
+priv fn lc_output_ident_for_key(ty: str, key: str) -> str {
+    let k = lc_norm_key(key.clone())
+    if ty == "mix_closure" || ty == "add_closure" {
+        return "Shader".clone()
+    }
+    if ty == "mix_color" {
+        return "Result_Color".clone()
+    }
+    if ty == "mix_float" {
+        return "Result_Float".clone()
+    }
+    if ty == "mix_vector" || ty == "mix_vector_non_uniform" {
+        return "Result_Vector".clone()
+    }
+    if ty == "bevel" && (k == "bevel" || k == "normal") {
+        return "Normal".clone()
+    }
+    if ty == "separate_color" {
+        if k == "r" || k == "red" { return "Red".clone() }
+        if k == "g" || k == "green" { return "Green".clone() }
+        if k == "b" || k == "blue" { return "Blue".clone() }
+        if k == "a" || k == "alpha" { return "Alpha".clone() }
+    }
+    key.clone()
+}
+
+priv fn lc_sock_find_index(socks: [ba_commands.dom.ShaderSocket], ident: str, key: str) -> Option<u64> {
+    if !ident.is_empty() {
+        for i in 0u64..socks.len() {
+            if socks[i].identifier == ident || socks[i].name == ident { return Option<u64>.Some(i) }
+        }
+    }
+    let nk = lc_norm_key(ident.clone())
+    if !nk.is_empty() {
+        for i in 0u64..socks.len() {
+            if lc_norm_key(socks[i].name.clone()) == nk { return Option<u64>.Some(i) }
+        }
+        for i in 0u64..socks.len() {
+            if lc_norm_key(socks[i].identifier.clone()) == nk { return Option<u64>.Some(i) }
+        }
+    }
+    let kk = lc_norm_key(key.clone())
+    if !kk.is_empty() && kk != nk {
+        for i in 0u64..socks.len() {
+            if lc_norm_key(socks[i].name.clone()) == kk { return Option<u64>.Some(i) }
+        }
+        for i in 0u64..socks.len() {
+            if lc_norm_key(socks[i].identifier.clone()) == kk { return Option<u64>.Some(i) }
+        }
+    }
+    Option<u64>.None
+}
+
+priv fn lc_dn_set_input_default(
+    mut dn: ba_commands.dom.ShaderNode,
+    ty: str,
+    key: str,
+    val: ShaderVal,
+) -> bool {
+    let ident = lc_input_ident_for_key(ty.clone(), key.clone())
+    match lc_sock_find_index(dn.inputs.view_of(), ident, key) {
+        .Some(idx) => {
+            let st = dn.inputs[idx].socket_type.clone()
+            dn.inputs[idx].default_value = lc_shader_val_json_for_type(val, st)
+            true
+        },
+        .None => false,
+    }
+}
+
+priv fn lc_tree_input_for_link(
+    mut tree: ba_commands.dom.NodeTreeData,
+    node_id: u64,
+    ty: str,
+    key: str,
+    sid: u64,
+) -> (str, str, str, u64) {
+    match lc_tree_node_idx_by_id(tree, node_id) {
+        .Some(ni) => {
+            let ident = lc_input_ident_for_key(ty.clone(), key.clone())
+            match lc_sock_find_index(tree.nodes[ni].inputs.view_of(), ident, key.clone()) {
+                .Some(idx) => {
+                    let s = tree.nodes[ni].inputs[idx]
+                    return (s.name.clone(), s.identifier.clone(), s.socket_type.clone(), sid)
+                },
+                .None => {},
+            }
+            let dummy = ShaderVal.Vec3 { v: [0.0f32, 0.0f32, 0.0f32] }
+            let im = lc_node_input_sock(ty, key, dummy)
+            let sid2 = lc_tree_ensure_input(mut tree, node_id, im.0.clone(), im.1.clone(), im.2.clone(), sid)
+            let nsid = if sid2 != 0u64 { sid2 } else { sid }
+            (im.0.clone(), im.1, im.2, nsid)
+        },
+        .None => (key.clone(), key.clone(), "NodeSocketFloat".clone(), sid),
+    }
+}
+
+priv fn lc_tree_output_for_link(
+    mut tree: ba_commands.dom.NodeTreeData,
+    node_id: u64,
+    ty: str,
+    key: str,
+    sid: u64,
+) -> (str, str, str, u64) {
+    match lc_tree_node_idx_by_id(tree, node_id) {
+        .Some(ni) => {
+            let ident = lc_output_ident_for_key(ty.clone(), key.clone())
+            match lc_sock_find_index(tree.nodes[ni].outputs.view_of(), ident, key.clone()) {
+                .Some(idx) => {
+                    let s = tree.nodes[ni].outputs[idx]
+                    return (s.name.clone(), s.identifier.clone(), s.socket_type.clone(), sid)
+                },
+                .None => {},
+            }
+            let om = lc_node_output_sock(ty, key)
+            let sid2 = lc_tree_ensure_output(mut tree, node_id, om.0.clone(), om.1.clone(), om.2.clone(), sid)
+            let nsid = if sid2 != 0u64 { sid2 } else { sid }
+            (om.0.clone(), om.1, om.2, nsid)
+        },
+        .None => (key.clone(), key.clone(), "NodeSocketFloat".clone(), sid),
+    }
+}
+
 priv fn lc_node_tree_from_graph(
     mat_id: u64,
     mat_name: str,
@@ -2071,11 +3269,27 @@ priv fn lc_node_tree_from_graph(
         let nm = if gn.label.is_empty() { gn.node_type.clone() } else { gn.label.clone() }
         let dn = ba_commands.dom.ShaderNode.new(gn.id.to_u64(), nm.clone(), bl.clone())
         dn.label = gn.label.clone()
+        sid = lc_fill_node_sockets(mut dn, bl.clone(), mut sid)
         if gn.node_type == "mix_color" {
             dn.props.insert("data_type".clone(), ba_commands.jv.str_v("RGBA".clone()))
             dn.props.insert("factor_mode".clone(), ba_commands.jv.str_v("UNIFORM".clone()))
             dn.props.insert("blend_type".clone(), ba_commands.jv.str_v("MIX".clone()))
             dn.props.insert("clamp_factor".clone(), ba_commands.jv.bool_v(true))
+            dn.props.insert("clamp_result".clone(), ba_commands.jv.bool_v(false))
+        }
+        if gn.node_type == "mix_float" {
+            dn.props.insert("data_type".clone(), ba_commands.jv.str_v("FLOAT".clone()))
+            dn.props.insert("factor_mode".clone(), ba_commands.jv.str_v("UNIFORM".clone()))
+            dn.props.insert("blend_type".clone(), ba_commands.jv.str_v("MIX".clone()))
+            dn.props.insert("clamp_factor".clone(), ba_commands.jv.bool_v(false))
+            dn.props.insert("clamp_result".clone(), ba_commands.jv.bool_v(false))
+        }
+        if gn.node_type == "mix_vector" || gn.node_type == "mix_vector_non_uniform" {
+            dn.props.insert("data_type".clone(), ba_commands.jv.str_v("VECTOR".clone()))
+            let fm = if gn.node_type == "mix_vector_non_uniform" { "NON_UNIFORM".clone() } else { "UNIFORM".clone() }
+            dn.props.insert("factor_mode".clone(), ba_commands.jv.str_v(fm))
+            dn.props.insert("blend_type".clone(), ba_commands.jv.str_v("MIX".clone()))
+            dn.props.insert("clamp_factor".clone(), ba_commands.jv.bool_v(false))
             dn.props.insert("clamp_result".clone(), ba_commands.jv.bool_v(false))
         }
         if gn.node_type == "mix" {
@@ -2087,7 +3301,29 @@ priv fn lc_node_tree_from_graph(
             let entry = entries[ei]
             let key = entry.0.clone()
             let val = entry.1.clone()
+            if (key == "filename" || key == "ies") && (gn.node_type == "image_texture" || gn.node_type == "environment_texture" || gn.node_type == "ies_light") {
+                match val.clone() {
+                    .ImagePath { path } => {
+                        match lc_image_name_for_path(images, path.clone()) {
+                            .Some(inm) => dn.image = .Some(inm),
+                            .None => dn.image = .Some(path.clone()),
+                        }
+                    },
+                    .ImageId { id } => {
+                        match lc_image_name_for_id(images, id) {
+                            .Some(inm) => dn.image = .Some(inm),
+                            .None => {},
+                        }
+                    },
+                    .Str { v } => dn.image = .Some(v.clone()),
+                    _ => {},
+                }
+                continue
+            }
             if lc_shader_prop_apply(mut dn, gn.node_type.clone(), key.clone(), val.clone()) {
+                continue
+            }
+            if lc_dn_set_input_default(mut dn, gn.node_type.clone(), key.clone(), val.clone()) {
                 continue
             }
             let meta = lc_node_input_sock(gn.node_type.clone(), key.clone(), val.clone())
@@ -2121,13 +3357,11 @@ priv fn lc_node_tree_from_graph(
         let dst_id = l.dst_node.to_u64()
         let src_ty = lc_graph_node_type(graph.clone(), l.src_node)
         let dst_ty = lc_graph_node_type(graph.clone(), l.dst_node)
-        let om = lc_node_output_sock(src_ty.clone(), l.src_output.clone())
-        let im = lc_node_input_sock(dst_ty.clone(), l.dst_input.clone(), dummy_val.clone())
-        let sid2 = lc_tree_ensure_output(mut tree, src_id, om.0.clone(), om.1.clone(), om.2.clone(), sid)
-        if sid2 != 0u64 { sid = sid2 }
-        let sid3 = lc_tree_ensure_input(mut tree, dst_id, im.0.clone(), im.1.clone(), im.2.clone(), sid)
-        if sid3 != 0u64 { sid = sid3 }
-        let dl = ba_commands.dom.ShaderLink.new(src_id, om.1.clone(), 0u32, dst_id, im.1.clone(), 0u32)
+        let om4 = lc_tree_output_for_link(mut tree, src_id, src_ty.clone(), l.src_output.clone(), sid)
+        sid = om4.3
+        let im4 = lc_tree_input_for_link(mut tree, dst_id, dst_ty.clone(), l.dst_input.clone(), sid)
+        sid = im4.3
+        let dl = ba_commands.dom.ShaderLink.new(src_id, om4.1.clone(), 0u32, dst_id, im4.1.clone(), 0u32)
         tree.links.push(move dl)
     }
     let next_id = graph.next_node_id.to_u64()
@@ -2137,17 +3371,17 @@ priv fn lc_node_tree_from_graph(
     }
     let out_id = mut_oid
     let out_node = ba_commands.dom.ShaderNode.new(out_id, "Material Output".clone(), "ShaderNodeOutputMaterial".clone())
+    sid = lc_fill_node_sockets(mut out_node, "ShaderNodeOutputMaterial".clone(), mut sid)
     tree.nodes.push(move out_node)
     match graph.surface_out {
         .Some(pair) => {
             let src_id = pair.0.to_u64()
             let src_ty = lc_graph_node_type(graph.clone(), pair.0)
-            let om = lc_node_output_sock(src_ty.clone(), pair.1.clone())
-            let sid2 = lc_tree_ensure_output(mut tree, src_id, om.0.clone(), om.1.clone(), om.2.clone(), sid)
-            if sid2 != 0u64 { sid = sid2 }
-            let sid3 = lc_tree_ensure_input(mut tree, out_id, "Surface".clone(), "Surface".clone(), "NodeSocketShader".clone(), sid)
-            if sid3 != 0u64 { sid = sid3 }
-            tree.links.push(ba_commands.dom.ShaderLink.new(src_id, om.1.clone(), 0u32, out_id, "Surface".clone(), 0u32))
+            let om4 = lc_tree_output_for_link(mut tree, src_id, src_ty.clone(), pair.1.clone(), sid)
+            sid = om4.3
+            let im4 = lc_tree_input_for_link(mut tree, out_id, "output_material".clone(), "Surface".clone(), sid)
+            sid = im4.3
+            tree.links.push(ba_commands.dom.ShaderLink.new(src_id, om4.1.clone(), 0u32, out_id, im4.1.clone(), 0u32))
         },
         .None => {},
     }
@@ -2155,12 +3389,11 @@ priv fn lc_node_tree_from_graph(
         .Some(pair) => {
             let src_id = pair.0.to_u64()
             let src_ty = lc_graph_node_type(graph.clone(), pair.0)
-            let om = lc_node_output_sock(src_ty.clone(), pair.1.clone())
-            let sid2 = lc_tree_ensure_output(mut tree, src_id, om.0.clone(), om.1.clone(), om.2.clone(), sid)
-            if sid2 != 0u64 { sid = sid2 }
-            let sid3 = lc_tree_ensure_input(mut tree, out_id, "Volume".clone(), "Volume".clone(), "NodeSocketShader".clone(), sid)
-            if sid3 != 0u64 { sid = sid3 }
-            tree.links.push(ba_commands.dom.ShaderLink.new(src_id, om.1.clone(), 0u32, out_id, "Volume".clone(), 0u32))
+            let om4 = lc_tree_output_for_link(mut tree, src_id, src_ty.clone(), pair.1.clone(), sid)
+            sid = om4.3
+            let im4 = lc_tree_input_for_link(mut tree, out_id, "output_material".clone(), "Volume".clone(), sid)
+            sid = im4.3
+            tree.links.push(ba_commands.dom.ShaderLink.new(src_id, om4.1.clone(), 0u32, out_id, im4.1.clone(), 0u32))
         },
         .None => {},
     }
@@ -2168,12 +3401,11 @@ priv fn lc_node_tree_from_graph(
         .Some(pair) => {
             let src_id = pair.0.to_u64()
             let src_ty = lc_graph_node_type(graph.clone(), pair.0)
-            let om = lc_node_output_sock(src_ty.clone(), pair.1.clone())
-            let sid2 = lc_tree_ensure_output(mut tree, src_id, om.0.clone(), om.1.clone(), om.2.clone(), sid)
-            if sid2 != 0u64 { sid = sid2 }
-            let sid3 = lc_tree_ensure_input(mut tree, out_id, "Displacement".clone(), "Displacement".clone(), "NodeSocketVector".clone(), sid)
-            if sid3 != 0u64 { sid = sid3 }
-            tree.links.push(ba_commands.dom.ShaderLink.new(src_id, om.1.clone(), 0u32, out_id, "Displacement".clone(), 0u32))
+            let om4 = lc_tree_output_for_link(mut tree, src_id, src_ty.clone(), pair.1.clone(), sid)
+            sid = om4.3
+            let im4 = lc_tree_input_for_link(mut tree, out_id, "output_material".clone(), "Displacement".clone(), sid)
+            sid = im4.3
+            tree.links.push(ba_commands.dom.ShaderLink.new(src_id, om4.1.clone(), 0u32, out_id, im4.1.clone(), 0u32))
         },
         .None => {},
     }
@@ -2512,6 +3744,16 @@ priv fn lc_light_from_dom(
     let keys_target = Vec.new<(u32, [f32; 3])>()
     let keys_energy = Vec.new<(u32, f32)>()
     let keys_color = Vec.new<(u32, [f32; 3])>()
+    let mut_rayvis = lc_dom_prop_i64(ld.props.clone(), "baku_light_rayvis", 63i64)
+    match obj_opt.clone() {
+        .Some(o) => {
+            let props = o.props.clone()
+            if props.contains("ray_visibility") {
+                mut_rayvis = lc_dom_prop_i64(props, "ray_visibility", mut_rayvis)
+            }
+        },
+        .None => {},
+    }
     LightData {
         id: lc_u32(ld.id),
         name: ld.name.clone(),
@@ -2529,7 +3771,7 @@ priv fn lc_light_from_dom(
         angle: ld.angle,
         shape: lc_light_shape_from_str(ld.shape.clone()),
         shadow: ld.use_shadow,
-        ray_visibility: lc_dom_prop_i64(ld.props.clone(), "baku_light_rayvis", 63i64).to_u32(),
+        ray_visibility: mut_rayvis.to_u32(),
         ies_path: .None,
         ies_strength: 0.0f32,
         temperature: .None,
@@ -3103,6 +4345,43 @@ priv fn lc_object_id_by_name(doc: ba_commands.dom.MemDoc, name: str) -> Option<u
     .None
 }
 
+priv fn lc_parent_id_by_name(doc: ba_commands.dom.MemDoc, child: ba_commands.dom.ObjectData, name: str) -> Option<u32> {
+    let child_lib = ""
+    let child_linked = false
+    match child.library {
+        .Some(l) => { child_lib = l; child_linked = true },
+        .None => {},
+    }
+    if child_linked {
+        for i in 0u64..doc.objects.len() {
+            if doc.objects[i].name != name { continue }
+            match doc.objects[i].library {
+                .Some(cl) => if cl == child_lib { return Option<u32>.Some(lc_u32(doc.objects[i].id)) },
+                .None => {},
+            }
+        }
+        for i in 0u64..doc.objects.len() {
+            if doc.objects[i].name != name { continue }
+            match doc.objects[i].library {
+                .Some(_) => return Option<u32>.Some(lc_u32(doc.objects[i].id)),
+                .None => {},
+            }
+        }
+    } else {
+        for i in 0u64..doc.objects.len() {
+            if doc.objects[i].name != name { continue }
+            match doc.objects[i].library {
+                .None => return Option<u32>.Some(lc_u32(doc.objects[i].id)),
+                .Some(_) => {},
+            }
+        }
+    }
+    for i in 0u64..doc.objects.len() {
+        if doc.objects[i].name == name { return Option<u32>.Some(lc_u32(doc.objects[i].id)) }
+    }
+    Option<u32>.None
+}
+
 priv fn lc_object_name_by_id(scene: SceneState, id: u32) -> Option<str> {
     for i in 0u64..scene.objects.len() {
         if scene.objects[i].id == id { return .Some(scene.objects[i].name.clone()) }
@@ -3466,7 +4745,7 @@ priv fn lc_object_from_dom(o: ba_commands.dom.ObjectData, doc: ba_commands.dom.M
         o.rotation_euler.clone()
     }
     let parent: Option<u32> = match o.parent {
-        .Some(nm) => lc_object_id_by_name(doc.clone(), nm),
+        .Some(nm) => lc_parent_id_by_name(doc.clone(), o.clone(), nm),
         .None => Option<u32>.None,
     }
     let parent_bone: Option<str> = if parent is .Some(_) && o.parent_type == "BONE" && !o.parent_bone.is_empty() {
@@ -3654,7 +4933,21 @@ priv fn lc_object_to_dom(scene: SceneState, o: SceneObject, mut doc: ba_commands
     let (jm, bm) = maps
     md.idprops = move jm
     md.idprop_bytes = move bm
-    md.props.insert("ray_visibility".clone(), ba_commands.jv.i64_v(o.ray_visibility.to_i64()))
+    let ray_vis = o.ray_visibility
+    if o.kind == BA_OBJ_LIGHT {
+        match o.data_id {
+            .Some(did) => {
+                for li in 0u64..scene.lights.len() {
+                    if scene.lights[li].id == did {
+                        ray_vis = scene.lights[li].ray_visibility
+                        break
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    md.props.insert("ray_visibility".clone(), ba_commands.jv.i64_v(ray_vis.to_i64()))
     md.props.insert("holdout".clone(), ba_commands.jv.bool_v(o.holdout))
     md.props.insert("shadow_catcher".clone(), ba_commands.jv.bool_v(o.shadow_catcher))
     md
@@ -4111,9 +5404,23 @@ priv fn lc_dom_filter_objects(mut doc: ba_commands.dom.MemDoc) {
         names.push(o.name.clone())
         shadow.push(o.library is .Some(_) && !o.is_override)
     }
+    let parent_keep = Vec.new<str>()
+    for i in 0u64..doc.objects.len() {
+        if lc_shadow_dropped(names.view_of(), shadow.view_of(), i) { continue }
+        match doc.objects[i].parent {
+            .Some(pnm) => {
+                for j in 0u64..doc.objects.len() {
+                    if j != i && names[j] == pnm && shadow[j] && lc_shadow_dropped(names.view_of(), shadow.view_of(), j) {
+                        if !lc_str_contains(parent_keep.view_of(), pnm.clone()) { parent_keep.push(pnm.clone()) }
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
     let next = Vec.new<ba_commands.dom.ObjectData>()
     for i in 0u64..doc.objects.len() {
-        if !lc_shadow_dropped(names.view_of(), shadow.view_of(), i) {
+        if !lc_shadow_dropped(names.view_of(), shadow.view_of(), i) || lc_str_contains(parent_keep.view_of(), names[i].clone()) {
             next.push(doc.objects[i].clone())
         }
     }
@@ -4174,6 +5481,63 @@ priv fn lc_dom_filter_collections(mut doc: ba_commands.dom.MemDoc) {
 }
 
 priv fn lc_remap_dom_ids(mut doc: ba_commands.dom.MemDoc) {
+    let data_seen = std.BTreeMap.new<u64, u64>()
+    let obj_seen = std.BTreeMap.new<u64, u64>()
+    let mat_seen = std.BTreeMap.new<u64, u64>()
+    let img_seen = std.BTreeMap.new<u64, u64>()
+    let col_seen = std.BTreeMap.new<u64, u64>()
+    let all_valid = true
+    for i in 0u64..doc.meshes.len() {
+        let id = doc.meshes[i].id
+        if id == 0u64 || id > 0x7FFFFFFFu64 || data_seen.contains(id) { all_valid = false }
+        let _ = data_seen.insert(id, 1u64)
+    }
+    for i in 0u64..doc.lights.len() {
+        let id = doc.lights[i].id
+        if id == 0u64 || id > 0x7FFFFFFFu64 || data_seen.contains(id) { all_valid = false }
+        let _ = data_seen.insert(id, 1u64)
+    }
+    for i in 0u64..doc.cameras.len() {
+        let id = doc.cameras[i].id
+        if id == 0u64 || id > 0x7FFFFFFFu64 || data_seen.contains(id) { all_valid = false }
+        let _ = data_seen.insert(id, 1u64)
+    }
+    for i in 0u64..doc.armatures.len() {
+        let id = doc.armatures[i].id
+        if id == 0u64 || id > 0x7FFFFFFFu64 || data_seen.contains(id) { all_valid = false }
+        let _ = data_seen.insert(id, 1u64)
+    }
+    for i in 0u64..doc.curves.len() {
+        let id = doc.curves[i].id
+        if id == 0u64 || id > 0x7FFFFFFFu64 || data_seen.contains(id) { all_valid = false }
+        let _ = data_seen.insert(id, 1u64)
+    }
+    for i in 0u64..doc.pointclouds.len() {
+        let id = doc.pointclouds[i].id
+        if id == 0u64 || id > 0x7FFFFFFFu64 || data_seen.contains(id) { all_valid = false }
+        let _ = data_seen.insert(id, 1u64)
+    }
+    for i in 0u64..doc.objects.len() {
+        let id = doc.objects[i].id
+        if id == 0u64 || id > 0x7FFFFFFFu64 || obj_seen.contains(id) { all_valid = false }
+        let _ = obj_seen.insert(id, 1u64)
+    }
+    for i in 0u64..doc.materials.len() {
+        let id = doc.materials[i].id
+        if id == 0u64 || id > 0x7FFFFFFFu64 || mat_seen.contains(id) { all_valid = false }
+        let _ = mat_seen.insert(id, 1u64)
+    }
+    for i in 0u64..doc.images.len() {
+        let id = doc.images[i].id
+        if id == 0u64 || id > 0x7FFFFFFFu64 || img_seen.contains(id) { all_valid = false }
+        let _ = img_seen.insert(id, 1u64)
+    }
+    for i in 0u64..doc.collections.len() {
+        let id = doc.collections[i].id
+        if id == 0u64 || id > 0x7FFFFFFFu64 || col_seen.contains(id) { all_valid = false }
+        let _ = col_seen.insert(id, 1u64)
+    }
+    if all_valid { return }
     let data_map = std.BTreeMap.new<u64, u32>()
     let next_data: u32 = 1u32
     for i in 0u64..doc.meshes.len() {
@@ -4245,6 +5609,38 @@ priv fn lc_remap_dom_ids(mut doc: ba_commands.dom.MemDoc) {
     }
 }
 
+priv fn lc_json_as_f64(v: std.json.Value, fb: f64) -> f64 {
+    match v.as_f64() {
+        .Some(x) => x,
+        .None => match v.as_i64() {
+            .Some(n) => n.to_f64(),
+            .None => fb,
+        },
+    }
+}
+
+priv fn lc_json_as_f3(v: std.json.Value, fb: [f32; 3]) -> [f32; 3] {
+    let out = fb.clone()
+    match v {
+        .List { items } => {
+            if items.len() >= 3u64 {
+                out[0u64] = lc_json_as_f64(items[0u64].clone(), fb[0u64].to_f64()).to_f32()
+                out[1u64] = lc_json_as_f64(items[1u64].clone(), fb[1u64].to_f64()).to_f32()
+                out[2u64] = lc_json_as_f64(items[2u64].clone(), fb[2u64].to_f64()).to_f32()
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn lc_dom_input_value(dn: ba_commands.dom.ShaderNode, ident: str) -> std.json.Value {
+    match lc_sock_find_index(dn.inputs.view_of(), ident.clone(), ident) {
+        .Some(i) => dn.inputs[i].default_value.clone(),
+        .None => .Null,
+    }
+}
+
 pub fn scene_from_cmd_engine(e: ba_commands.dom.NativeEngine) -> SceneState {
     let doc = e.doc.clone()
     lc_dom_filter_objects(mut doc)
@@ -4300,9 +5696,103 @@ pub fn scene_from_cmd_engine(e: ba_commands.dom.NativeEngine) -> SceneState {
                     let w = doc.worlds[wi]
                     st.world.sky_rgb = w.color.clone()
                     let hdri = lc_dom_prop_str(w.props.clone(), "baku_hdri_path", "")
-                    if !hdri.is_empty() { st.world.hdri_path = .Some(hdri) } else { st.world.hdri_path = .None }
-                    st.world.hdri_strength = lc_dom_prop_f64(w.props.clone(), "baku_hdri_strength", 1.0f64).to_f32()
-                    st.world.hdri_rotation = lc_dom_prop_f64(w.props.clone(), "baku_hdri_rotation", 0.0f64).to_f32()
+                    let bg_col3 = w.color.clone()
+                    let bg_strength = lc_dom_prop_f64(w.props.clone(), "baku_hdri_strength", 1.0f64)
+                    let hdri_rot = lc_dom_prop_f64(w.props.clone(), "baku_hdri_rotation", 0.0f64).to_f32()
+                    let sky_ext: Option<BaWorldSky> = .None
+                    let fog_ext: Option<BaWorldFog> = .None
+                    let tint_ext: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+                    for wni in 0u64..w.node_tree.nodes.len() {
+                        let wn = w.node_tree.nodes[wni]
+                        if wn.bl_idname == "ShaderNodeBackground" {
+                            let cv = lc_dom_input_value(wn.clone(), "Color".clone())
+                            bg_col3 = lc_json_as_f3(cv, bg_col3)
+                            let sv = lc_dom_input_value(wn.clone(), "Strength".clone())
+                            bg_strength = lc_json_as_f64(sv, bg_strength)
+                        } else if wn.bl_idname == "ShaderNodeTexSky" {
+                            let props = wn.props.clone()
+                            let dir = lc_dom_prop_f3(props.clone(), "sun_direction", [0.0f32, 0.0f32, 1.0f32])
+                            let mut_elev = lc_dom_prop_f64(props.clone(), "sun_elevation", 9999.0f64)
+                            let mut_rot = lc_dom_prop_f64(props.clone(), "sun_rotation", 9999.0f64)
+                            if mut_elev == 9999.0f64 {
+                                mut_elev = std.f32.asin(std.f32.clamp(dir[2u64], -1.0f32, 1.0f32)).to_f64()
+                            }
+                            if mut_rot == 9999.0f64 {
+                                mut_rot = std.f32.atan2(dir[0u64], -dir[1u64]).to_f64()
+                            }
+                            sky_ext = .Some(BaWorldSky {
+                                elevation: mut_elev.to_f32(),
+                                rotation: mut_rot.to_f32(),
+                                altitude: lc_dom_prop_f64(props.clone(), "altitude", 0.0f64).to_f32(),
+                                air_density: lc_dom_prop_f64(props.clone(), "air_density", 1.0f64).to_f32(),
+                                aerosol_density: lc_dom_prop_f64(props.clone(), "dust_density", 1.0f64).to_f32(),
+                                ozone_density: lc_dom_prop_f64(props.clone(), "ozone_density", 1.0f64).to_f32(),
+                                sun_size: lc_dom_prop_f64(props.clone(), "sun_size", 0.009512f64).to_f32(),
+                                sun_intensity: lc_dom_prop_f64(props.clone(), "sun_intensity", 1.0f64).to_f32(),
+                                sun_disc: if lc_dom_prop_bool(props.clone(), "sun_disc", true) { 1u32 } else { 0u32 },
+                                strength: bg_strength.to_f32(),
+                            })
+                        } else if wn.bl_idname == "ShaderNodeTexEnvironment" {
+                            match wn.image {
+                                .Some(inm) => {
+                                    for imi in 0u64..doc.images.len() {
+                                        if doc.images[imi].name == inm {
+                                            let fp = doc.images[imi].filepath.clone()
+                                            if !fp.is_empty() { hdri = fp }
+                                            break
+                                        }
+                                    }
+                                },
+                                .None => {},
+                            }
+                        } else if wn.bl_idname == "ShaderNodeMapping" {
+                            let rv = lc_dom_input_value(wn.clone(), "Rotation".clone())
+                            let rf = lc_json_as_f3(rv, [0.0f32, 0.0f32, hdri_rot])
+                            hdri_rot = rf[2u64]
+                        } else if wn.bl_idname == "ShaderNodeMixRGB" {
+                            let cv = lc_dom_input_value(wn.clone(), "Color2".clone())
+                            tint_ext = lc_json_as_f3(cv, tint_ext)
+                        } else if wn.bl_idname == "ShaderNodeVolumePrincipled" {
+                            let dv = lc_dom_input_value(wn.clone(), "Density".clone())
+                            let dens = lc_json_as_f64(dv, 0.0f64).to_f32()
+                            if dens > 0.0f32 {
+                                let av = lc_dom_input_value(wn.clone(), "Anisotropy".clone())
+                                let aniso = lc_json_as_f64(av, 0.0f64).to_f32()
+                                let tv = lc_dom_input_value(wn.clone(), "Color".clone())
+                                let tint = lc_json_as_f3(tv, [1.0f32, 1.0f32, 1.0f32])
+                                let ev = lc_dom_input_value(wn.clone(), "Emission Strength".clone())
+                                let emis_s = lc_json_as_f64(ev, 0.0f64).to_f32()
+                                let ecv = lc_dom_input_value(wn.clone(), "Emission Color".clone())
+                                let emis_c = lc_json_as_f3(ecv, [1.0f32, 1.0f32, 1.0f32])
+                                fog_ext = .Some(BaWorldFog {
+                                    density: dens,
+                                    anisotropy: aniso,
+                                    tint: tint,
+                                    emission_color: emis_c,
+                                    emission_strength: emis_s,
+                                    start_m: 0.0f32,
+                                    falloff_m: 0.0f32,
+                                })
+                            }
+                        }
+                    }
+                    if hdri.is_empty() { st.world.hdri_path = .None } else { st.world.hdri_path = .Some(hdri.clone()) }
+                    st.world.hdri_strength = bg_strength.to_f32()
+                    st.world.hdri_rotation = hdri_rot
+                    if sky_ext is .Some(_) {
+                        st.world.sky = sky_ext
+                        st.world.atmosphere = .None
+                    } else if hdri.is_empty() {
+                        if w.node_tree.nodes.len() > 0u64 { st.world.sky_rgb = bg_col3.clone() }
+                    }
+                    if fog_ext is .Some(_) { st.world.fog = fog_ext }
+                    if tint_ext[0u64] != 1.0f32 || tint_ext[1u64] != 1.0f32 || tint_ext[2u64] != 1.0f32 {
+                        let tb = std.bytes.Bytes.with_capacity(12u64)
+                        tb.push_u32_le(std.f32.to_bits(tint_ext[0u64]))
+                        tb.push_u32_le(std.f32.to_bits(tint_ext[1u64]))
+                        tb.push_u32_le(std.f32.to_bits(tint_ext[2u64]))
+                        st.custom_props.insert("film.world_hdri_tint", std.bytes.Bytes.into_vec(move tb))
+                    }
                 },
                 .None => {},
             }
@@ -4397,15 +5887,7 @@ pub fn scene_from_cmd_engine(e: ba_commands.dom.NativeEngine) -> SceneState {
         }
         if !links.is_empty() { st.lights[li].links = links }
     }
-    if !link_col_names.is_empty() {
-        let kept_cols = Vec.new<CollectionData>()
-        for ci in 0u64..st.collections.len() {
-            if !lc_str_contains(link_col_names.view_of(), st.collections[ci].name.clone()) {
-                kept_cols.push(st.collections[ci].clone())
-            }
-        }
-        st.collections = kept_cols
-    }
+
     for oi in 0u64..st.objects.len() {
         if st.objects[oi].kind != BA_OBJ_MESH { continue }
         match st.objects[oi].data_id {
@@ -4814,10 +6296,19 @@ priv fn lc_merge_aux(mut st: SceneState, doc: ba_commands.dom.MemDoc) {
     if aux.world.atmosphere is .Some(_) { st.world.atmosphere = aux.world.atmosphere }
     if aux.world.fog is .Some(_) { st.world.fog = aux.world.fog.clone() }
     if aux.world.sky is .Some(_) { st.world.sky = aux.world.sky.clone() }
+    let obj_idx = std.BTreeMap.new<u64, u64>()
+    let obj_by_name = std.BTreeMap.new<str, u64>()
+    for ai in 0u64..aux.objects.len() {
+        let _ = obj_idx.insert(aux.objects[ai].id.to_u64(), ai)
+        let _ = obj_by_name.insert(aux.objects[ai].name.clone(), ai)
+    }
     for i in 0u64..st.objects.len() {
-        let id = st.objects[i].id
-        for ai in 0u64..aux.objects.len() {
-            if aux.objects[ai].id == id {
+        let matched_obj: Option<u64> = match obj_idx.get_cloned(st.objects[i].id.to_u64()) {
+            .Some(ai) => if aux.objects[ai].name == st.objects[i].name { .Some(ai) } else { obj_by_name.get_cloned(st.objects[i].name.clone()) },
+            .None => obj_by_name.get_cloned(st.objects[i].name.clone()),
+        }
+        match matched_obj {
+            .Some(ai) => {
                 let ao = aux.objects[ai]
                 st.objects[i].keys_loc = ao.keys_loc.clone()
                 st.objects[i].keys_rot = ao.keys_rot.clone()
@@ -4829,14 +6320,23 @@ priv fn lc_merge_aux(mut st: SceneState, doc: ba_commands.dom.MemDoc) {
                     st.objects[i].is_override = true
                     if st.objects[i].override_ref.is_empty() { st.objects[i].override_ref = ao.override_ref.clone() }
                 }
-                break
-            }
+            },
+            .None => {},
         }
     }
+    let mesh_idx = std.BTreeMap.new<u64, u64>()
+    let mesh_by_name = std.BTreeMap.new<str, u64>()
+    for ai in 0u64..aux.meshes.len() {
+        let _ = mesh_idx.insert(aux.meshes[ai].id.to_u64(), ai)
+        let _ = mesh_by_name.insert(aux.meshes[ai].name.clone(), ai)
+    }
     for i in 0u64..st.meshes.len() {
-        let id = st.meshes[i].id
-        for ai in 0u64..aux.meshes.len() {
-            if aux.meshes[ai].id == id {
+        let matched_mesh: Option<u64> = match mesh_idx.get_cloned(st.meshes[i].id.to_u64()) {
+            .Some(ai) => if aux.meshes[ai].name == st.meshes[i].name { .Some(ai) } else { mesh_by_name.get_cloned(st.meshes[i].name.clone()) },
+            .None => mesh_by_name.get_cloned(st.meshes[i].name.clone()),
+        }
+        match matched_mesh {
+            .Some(ai) => {
                 let am = aux.meshes[ai]
                 st.meshes[i].smooth_angle_deg = am.smooth_angle_deg
                 if st.meshes[i].library is .None { st.meshes[i].library = am.library.clone() }
@@ -4853,14 +6353,23 @@ priv fn lc_merge_aux(mut st: SceneState, doc: ba_commands.dom.MemDoc) {
                         }
                     }
                 }
-                break
-            }
+            },
+            .None => {},
         }
     }
+    let mat_idx = std.BTreeMap.new<u64, u64>()
+    let mat_by_name = std.BTreeMap.new<str, u64>()
+    for ai in 0u64..aux.materials.len() {
+        let _ = mat_idx.insert(aux.materials[ai].id.to_u64(), ai)
+        let _ = mat_by_name.insert(aux.materials[ai].name.clone(), ai)
+    }
     for i in 0u64..st.materials.len() {
-        let id = st.materials[i].id
-        for ai in 0u64..aux.materials.len() {
-            if aux.materials[ai].id == id {
+        let matched_mat: Option<u64> = match mat_idx.get_cloned(st.materials[i].id.to_u64()) {
+            .Some(ai) => if aux.materials[ai].name == st.materials[i].name { .Some(ai) } else { mat_by_name.get_cloned(st.materials[i].name.clone()) },
+            .None => mat_by_name.get_cloned(st.materials[i].name.clone()),
+        }
+        match matched_mat {
+            .Some(ai) => {
                 let am = aux.materials[ai]
                 st.materials[i].maps = am.maps.clone()
                 if st.materials[i].library is .None { st.materials[i].library = am.library.clone() }
@@ -4871,24 +6380,42 @@ priv fn lc_merge_aux(mut st: SceneState, doc: ba_commands.dom.MemDoc) {
                 st.materials[i].extra_floats = am.extra_floats.clone()
                 st.materials[i].extra_colors = am.extra_colors.clone()
                 st.materials[i].optics_meta = am.optics_meta.clone()
-                if st.materials[i].graph.nodes.is_empty() { st.materials[i].graph = am.graph.clone() }
-                break
-            }
+                let dom_empty = st.materials[i].graph.nodes.is_empty() && st.materials[i].graph.surface_out is .None
+                    && st.materials[i].graph.volume_out is .None && st.materials[i].graph.displacement_out is .None
+                if dom_empty { st.materials[i].graph = am.graph.clone() }
+            },
+            .None => {},
         }
+    }
+    let curve_idx = std.BTreeMap.new<u64, u64>()
+    let curve_by_name = std.BTreeMap.new<str, u64>()
+    for ai in 0u64..aux.curves.len() {
+        let _ = curve_idx.insert(aux.curves[ai].id.to_u64(), ai)
+        let _ = curve_by_name.insert(aux.curves[ai].name.clone(), ai)
     }
     for i in 0u64..st.curves.len() {
-        let id = st.curves[i].id
-        for ai in 0u64..aux.curves.len() {
-            if aux.curves[ai].id == id {
-                st.curves[i].frames = aux.curves[ai].frames.clone()
-                break
-            }
+        let matched_curve: Option<u64> = match curve_idx.get_cloned(st.curves[i].id.to_u64()) {
+            .Some(ai) => if aux.curves[ai].name == st.curves[i].name { .Some(ai) } else { curve_by_name.get_cloned(st.curves[i].name.clone()) },
+            .None => curve_by_name.get_cloned(st.curves[i].name.clone()),
+        }
+        match matched_curve {
+            .Some(ai) => { st.curves[i].frames = aux.curves[ai].frames.clone() },
+            .None => {},
         }
     }
+    let light_idx = std.BTreeMap.new<u64, u64>()
+    let light_by_name = std.BTreeMap.new<str, u64>()
+    for ai in 0u64..aux.lights.len() {
+        let _ = light_idx.insert(aux.lights[ai].id.to_u64(), ai)
+        let _ = light_by_name.insert(aux.lights[ai].name.clone(), ai)
+    }
     for i in 0u64..st.lights.len() {
-        let id = st.lights[i].id
-        for ai in 0u64..aux.lights.len() {
-            if aux.lights[ai].id == id {
+        let matched_light: Option<u64> = match light_idx.get_cloned(st.lights[i].id.to_u64()) {
+            .Some(ai) => if aux.lights[ai].name == st.lights[i].name { .Some(ai) } else { light_by_name.get_cloned(st.lights[i].name.clone()) },
+            .None => light_by_name.get_cloned(st.lights[i].name.clone()),
+        }
+        match matched_light {
+            .Some(ai) => {
                 let al = aux.lights[ai]
                 st.lights[i].keys_loc = al.keys_loc.clone()
                 st.lights[i].keys_target = al.keys_target.clone()
@@ -4898,14 +6425,23 @@ priv fn lc_merge_aux(mut st: SceneState, doc: ba_commands.dom.MemDoc) {
                 st.lights[i].ies_strength = al.ies_strength
                 st.lights[i].temperature = al.temperature
                 st.lights[i].links = al.links.clone()
-                break
-            }
+            },
+            .None => {},
         }
     }
+    let cam_idx = std.BTreeMap.new<u64, u64>()
+    let cam_by_name = std.BTreeMap.new<str, u64>()
+    for ai in 0u64..aux.cameras.len() {
+        let _ = cam_idx.insert(aux.cameras[ai].id.to_u64(), ai)
+        let _ = cam_by_name.insert(aux.cameras[ai].name.clone(), ai)
+    }
     for i in 0u64..st.cameras.len() {
-        let id = st.cameras[i].id
-        for ai in 0u64..aux.cameras.len() {
-            if aux.cameras[ai].id == id {
+        let matched_cam: Option<u64> = match cam_idx.get_cloned(st.cameras[i].id.to_u64()) {
+            .Some(ai) => if aux.cameras[ai].name == st.cameras[i].name { .Some(ai) } else { cam_by_name.get_cloned(st.cameras[i].name.clone()) },
+            .None => cam_by_name.get_cloned(st.cameras[i].name.clone()),
+        }
+        match matched_cam {
+            .Some(ai) => {
                 let ac = aux.cameras[ai]
                 st.cameras[i].keys_loc = ac.keys_loc.clone()
                 st.cameras[i].keys_target = ac.keys_target.clone()
@@ -4917,29 +6453,40 @@ priv fn lc_merge_aux(mut st: SceneState, doc: ba_commands.dom.MemDoc) {
                 st.cameras[i].dof_rotation = ac.dof_rotation
                 st.cameras[i].shutter = ac.shutter
                 if ac.ex is .Some(_) { st.cameras[i].ex = ac.ex.clone() }
-                break
-            }
+            },
+            .None => {},
         }
     }
+    let arm_idx = std.BTreeMap.new<u64, u64>()
+    let arm_by_name = std.BTreeMap.new<str, u64>()
+    for ai in 0u64..aux.armatures.len() {
+        let _ = arm_idx.insert(aux.armatures[ai].id.to_u64(), ai)
+        let _ = arm_by_name.insert(aux.armatures[ai].name.clone(), ai)
+    }
     for i in 0u64..st.armatures.len() {
-        let id = st.armatures[i].id
-        for ai in 0u64..aux.armatures.len() {
-            if aux.armatures[ai].id == id {
+        let matched_arm: Option<u64> = match arm_idx.get_cloned(st.armatures[i].id.to_u64()) {
+            .Some(ai) => if aux.armatures[ai].name == st.armatures[i].name { .Some(ai) } else { arm_by_name.get_cloned(st.armatures[i].name.clone()) },
+            .None => arm_by_name.get_cloned(st.armatures[i].name.clone()),
+        }
+        match matched_arm {
+            .Some(ai) => {
                 let aa = aux.armatures[ai]
                 st.armatures[i].ik = aa.ik.clone()
+                let bone_idx = std.BTreeMap.new<str, u64>()
+                for ab in 0u64..aa.bones.len() { let _ = bone_idx.insert(aa.bones[ab].name.clone(), ab) }
                 for bi in 0u64..st.armatures[i].bones.len() {
-                    for ab in 0u64..aa.bones.len() {
-                        if aa.bones[ab].name == st.armatures[i].bones[bi].name {
+                    match bone_idx.get_cloned(st.armatures[i].bones[bi].name.clone()) {
+                        .Some(ab) => {
                             st.armatures[i].bones[bi].flags = aa.bones[ab].flags
                             st.armatures[i].bones[bi].keys = aa.bones[ab].keys.clone()
                             st.armatures[i].bones[bi].layer_keys = aa.bones[ab].layer_keys.clone()
                             st.armatures[i].bones[bi].frac_keys = aa.bones[ab].frac_keys.clone()
-                            break
-                        }
+                        },
+                        .None => {},
                     }
                 }
-                break
-            }
+            },
+            .None => {},
         }
     }
 }
@@ -5449,6 +6996,255 @@ priv fn lc_build_obj_actions(scene: SceneState, mut doc: ba_commands.dom.MemDoc)
     }
 }
 
+priv fn lc_dn_set_f32(mut dn: ba_commands.dom.ShaderNode, ident: str, x: f32) {
+    match lc_sock_find_index(dn.inputs.view_of(), ident.clone(), ident) {
+        .Some(i) => { dn.inputs[i].default_value = ba_commands.jv.f32_v(x) },
+        .None => {},
+    }
+}
+
+priv fn lc_dn_set_v3(mut dn: ba_commands.dom.ShaderNode, ident: str, v: [f32; 3]) {
+    match lc_sock_find_index(dn.inputs.view_of(), ident.clone(), ident) {
+        .Some(i) => { dn.inputs[i].default_value = ba_commands.jv.f32_3_v(v) },
+        .None => {},
+    }
+}
+
+priv fn lc_dn_set_c(mut dn: ba_commands.dom.ShaderNode, ident: str, v: [f32; 4]) {
+    match lc_sock_find_index(dn.inputs.view_of(), ident.clone(), ident) {
+        .Some(i) => { dn.inputs[i].default_value = ba_commands.jv.f32_4_v(v) },
+        .None => {},
+    }
+}
+
+priv fn lc_dn_set_s(mut dn: ba_commands.dom.ShaderNode, ident: str, s: str) {
+    match lc_sock_find_index(dn.inputs.view_of(), ident.clone(), ident) {
+        .Some(i) => { dn.inputs[i].default_value = ba_commands.jv.str_v(s) },
+        .None => {},
+    }
+}
+
+priv fn lc_dn_set_b(mut dn: ba_commands.dom.ShaderNode, ident: str, b: bool) {
+    match lc_sock_find_index(dn.inputs.view_of(), ident.clone(), ident) {
+        .Some(i) => { dn.inputs[i].default_value = ba_commands.jv.bool_v(b) },
+        .None => {},
+    }
+}
+
+priv fn lc_hdri_image_name(path: str) -> str {
+    let start = 0u64
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 { start = i + 1u64 }
+    }
+    if start < path.len() {
+        let base = std.text.trim(path[start..path.len()].clone())
+        if !base.is_empty() { return base }
+    }
+    "HDRI".clone()
+}
+
+priv fn lc_world_tint(scene: SceneState) -> [f32; 3] {
+    let out: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    match scene.custom_props.get_view("film.world_hdri_tint") {
+        .Some(bytes) => {
+            if bytes.len() >= 12u64 {
+                out[0u64] = std.f32.from_bits(load_u32_le(bytes.view_of(), 0u64))
+                out[1u64] = std.f32.from_bits(load_u32_le(bytes.view_of(), 4u64))
+                out[2u64] = std.f32.from_bits(load_u32_le(bytes.view_of(), 8u64))
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn lc_build_world_dom(scene: SceneState, mut doc: ba_commands.dom.MemDoc) -> ba_commands.dom.WorldData {
+    let world_id = lc_alloc_doc_id(mut doc)
+    let world = ba_commands.dom.WorldData.new(world_id, "World".clone())
+    world.color = scene.world.sky_rgb.clone()
+    match scene.world.hdri_path {
+        .Some(p) => world.props.insert("baku_hdri_path".clone(), ba_commands.jv.str_v(p.clone())),
+        .None => {},
+    }
+    world.props.insert("baku_hdri_strength".clone(), ba_commands.jv.f64_v(scene.world.hdri_strength.to_f64()))
+    world.props.insert("baku_hdri_rotation".clone(), ba_commands.jv.f64_v(scene.world.hdri_rotation.to_f64()))
+    let tree = ba_commands.dom.NodeTreeData.new(world_id, "World".clone(), "ShaderNodeTree".clone())
+    let sid = 1u64
+    let out_id = 1u64
+    let bg_id = 2u64
+    let next_id = 3u64
+    let out_node = ba_commands.dom.ShaderNode.new(out_id, "World Output".clone(), "ShaderNodeOutputWorld".clone())
+    sid = lc_fill_node_sockets(mut out_node, "ShaderNodeOutputWorld".clone(), mut sid)
+    tree.nodes.push(move out_node)
+    let bg_node = ba_commands.dom.ShaderNode.new(bg_id, "Background".clone(), "ShaderNodeBackground".clone())
+    sid = lc_fill_node_sockets(mut bg_node, "ShaderNodeBackground".clone(), mut sid)
+    let sky_opt: Option<BaWorldSky> = .None
+    match scene.world.sky {
+        .Some(s) => { sky_opt = .Some(s) },
+        .None => match scene.world.atmosphere {
+            .Some(a) => {
+                sky_opt = .Some(BaWorldSky {
+                    elevation: a[0u64],
+                    rotation: a[1u64],
+                    altitude: 0.0f32,
+                    air_density: 1.0f32,
+                    aerosol_density: a[2u64],
+                    ozone_density: 1.0f32,
+                    sun_size: 0.545f32 * 0.017453292f32,
+                    sun_intensity: 1.0f32,
+                    sun_disc: 1u32,
+                    strength: a[3u64],
+                })
+            },
+            .None => {},
+        },
+    }
+    let hdri_path = ""
+    match scene.world.hdri_path {
+        .Some(p) => if !p.is_empty() { hdri_path = p },
+        .None => {},
+    }
+    let bg_col: [f32; 4] = [scene.world.sky_rgb[0u64], scene.world.sky_rgb[1u64], scene.world.sky_rgb[2u64], 1.0f32]
+    let bg_strength = scene.world.hdri_strength
+    if sky_opt is .Some(_) || !hdri_path.is_empty() {
+        bg_col = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+        match sky_opt {
+            .Some(s) => { bg_strength = s.strength },
+            .None => { bg_strength = scene.world.hdri_strength },
+        }
+    }
+    lc_dn_set_c(mut bg_node, "Color".clone(), bg_col)
+    lc_dn_set_f32(mut bg_node, "Strength".clone(), bg_strength)
+    tree.nodes.push(move bg_node)
+    tree.links.push(ba_commands.dom.ShaderLink.new(bg_id, "Background".clone(), 0u32, out_id, "Surface".clone(), 0u32))
+    match sky_opt {
+        .Some(sky) => {
+            let sky_id = next_id
+            next_id = next_id + 1u64
+            let sky_node = ba_commands.dom.ShaderNode.new(sky_id, "Sky Texture".clone(), "ShaderNodeTexSky".clone())
+            sid = lc_fill_node_sockets(mut sky_node, "ShaderNodeTexSky".clone(), mut sid)
+            let cos_elev = std.f32.cos(sky.elevation)
+            let sun_dir = [
+                std.f32.sin(sky.rotation) * cos_elev,
+                -std.f32.cos(sky.rotation) * cos_elev,
+                std.f32.sin(sky.elevation),
+            ]
+            sky_node.props.insert("sky_type".clone(), ba_commands.jv.str_v("MULTIPLE_SCATTERING".clone()))
+            sky_node.props.insert("sun_disc".clone(), ba_commands.jv.bool_v(sky.sun_disc != 0u32))
+            sky_node.props.insert("sun_direction".clone(), ba_commands.jv.f32_3_v(sun_dir))
+            sky_node.props.insert("turbidity".clone(), ba_commands.jv.f32_v(2.2f32))
+            sky_node.props.insert("ground_albedo".clone(), ba_commands.jv.f32_v(0.3f32))
+            sky_node.props.insert("sun_size".clone(), ba_commands.jv.f32_v(sky.sun_size))
+            sky_node.props.insert("sun_intensity".clone(), ba_commands.jv.f32_v(sky.sun_intensity))
+            sky_node.props.insert("sun_elevation".clone(), ba_commands.jv.f32_v(sky.elevation))
+            sky_node.props.insert("sun_rotation".clone(), ba_commands.jv.f32_v(sky.rotation))
+            sky_node.props.insert("altitude".clone(), ba_commands.jv.f32_v(sky.altitude))
+            sky_node.props.insert("air_density".clone(), ba_commands.jv.f32_v(sky.air_density))
+            sky_node.props.insert("dust_density".clone(), ba_commands.jv.f32_v(sky.aerosol_density))
+            sky_node.props.insert("ozone_density".clone(), ba_commands.jv.f32_v(sky.ozone_density))
+            tree.nodes.push(move sky_node)
+            tree.links.push(ba_commands.dom.ShaderLink.new(sky_id, "Color".clone(), 0u32, bg_id, "Color".clone(), 0u32))
+        },
+        .None => {},
+    }
+    if !hdri_path.is_empty() {
+        let nm = lc_hdri_image_name(hdri_path.clone())
+        let found_img = false
+        for ii in 0u64..doc.images.len() {
+            if doc.images[ii].filepath == hdri_path {
+                nm = doc.images[ii].name.clone()
+                found_img = true
+                break
+            }
+        }
+        if !found_img {
+            let names = Vec.new<str>()
+            for ii in 0u64..doc.images.len() { names.push(doc.images[ii].name.clone()) }
+            nm = lc_unique_name(names.view_of(), nm)
+            let nid = lc_alloc_doc_id(mut doc).to_u32()
+            let img = ImageData {
+                id: nid,
+                name: nm.clone(),
+                width: 0u32,
+                height: 0u32,
+                color_space: "Linear Rec. 709".clone(),
+                alpha_mode: "STRAIGHT".clone(),
+                source_path: .Some(hdri_path.clone()),
+                packed: false,
+                pixels: ImagePixels.External,
+            }
+            let img_md = lc_image_to_dom(img)
+            lc_note_id(mut doc, img_md.id)
+            doc.images.push(move img_md)
+        }
+        let coord_id = next_id
+        next_id = next_id + 1u64
+        let coord_node = ba_commands.dom.ShaderNode.new(coord_id, "Texture Coordinate".clone(), "ShaderNodeTexCoord".clone())
+        sid = lc_fill_node_sockets(mut coord_node, "ShaderNodeTexCoord".clone(), mut sid)
+        tree.nodes.push(move coord_node)
+        let map_id = next_id
+        next_id = next_id + 1u64
+        let map_node = ba_commands.dom.ShaderNode.new(map_id, "Mapping".clone(), "ShaderNodeMapping".clone())
+        sid = lc_fill_node_sockets(mut map_node, "ShaderNodeMapping".clone(), mut sid)
+        lc_dn_set_v3(mut map_node, "Rotation".clone(), [0.0f32, 0.0f32, scene.world.hdri_rotation])
+        lc_dn_set_v3(mut map_node, "Scale".clone(), [1.0f32, 1.0f32, 1.0f32])
+        map_node.props.insert("vector_type".clone(), ba_commands.jv.str_v("VECTOR".clone()))
+        tree.nodes.push(move map_node)
+        let env_id = next_id
+        next_id = next_id + 1u64
+        let env_node = ba_commands.dom.ShaderNode.new(env_id, "Environment Texture".clone(), "ShaderNodeTexEnvironment".clone())
+        sid = lc_fill_node_sockets(mut env_node, "ShaderNodeTexEnvironment".clone(), mut sid)
+        env_node.image = .Some(nm.clone())
+        tree.nodes.push(move env_node)
+        tree.links.push(ba_commands.dom.ShaderLink.new(coord_id, "Generated".clone(), 0u32, map_id, "Vector".clone(), 0u32))
+        tree.links.push(ba_commands.dom.ShaderLink.new(map_id, "Vector".clone(), 0u32, env_id, "Vector".clone(), 0u32))
+        let tint = lc_world_tint(scene.clone())
+        let tinted = tint[0u64] != 1.0f32 || tint[1u64] != 1.0f32 || tint[2u64] != 1.0f32
+        if tinted {
+            let mix_id = next_id
+            next_id = next_id + 1u64
+            let mix_node = ba_commands.dom.ShaderNode.new(mix_id, "Tint".clone(), "ShaderNodeMixRGB".clone())
+            sid = lc_fill_node_sockets(mut mix_node, "ShaderNodeMixRGB".clone(), mut sid)
+            lc_dn_set_f32(mut mix_node, "Fac".clone(), 1.0f32)
+            lc_dn_set_c(mut mix_node, "Color2".clone(), [tint[0u64], tint[1u64], tint[2u64], 1.0f32])
+            mix_node.props.insert("blend_type".clone(), ba_commands.jv.str_v("MULTIPLY".clone()))
+            tree.nodes.push(move mix_node)
+            tree.links.push(ba_commands.dom.ShaderLink.new(env_id, "Color".clone(), 0u32, mix_id, "Color1".clone(), 0u32))
+            tree.links.push(ba_commands.dom.ShaderLink.new(mix_id, "Color".clone(), 0u32, bg_id, "Color".clone(), 0u32))
+        } else {
+            tree.links.push(ba_commands.dom.ShaderLink.new(env_id, "Color".clone(), 0u32, bg_id, "Color".clone(), 0u32))
+        }
+    }
+    match scene.world.fog {
+        .Some(fog) => {
+            if fog.density > 0.0f32 {
+                let vol_id = next_id
+                next_id = next_id + 1u64
+                let vol_node = ba_commands.dom.ShaderNode.new(vol_id, "World Volume".clone(), "ShaderNodeVolumePrincipled".clone())
+                sid = lc_fill_node_sockets(mut vol_node, "ShaderNodeVolumePrincipled".clone(), mut sid)
+                lc_dn_set_c(mut vol_node, "Color".clone(), [fog.tint[0u64], fog.tint[1u64], fog.tint[2u64], 1.0f32])
+                lc_dn_set_f32(mut vol_node, "Density".clone(), fog.density)
+                lc_dn_set_f32(mut vol_node, "Anisotropy".clone(), fog.anisotropy)
+                lc_dn_set_s(mut vol_node, "Density Attribute".clone(), "density".clone())
+                lc_dn_set_c(mut vol_node, "Absorption Color".clone(), [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+                lc_dn_set_f32(mut vol_node, "Emission Strength".clone(), fog.emission_strength)
+                lc_dn_set_c(mut vol_node, "Emission Color".clone(), [fog.emission_color[0u64], fog.emission_color[1u64], fog.emission_color[2u64], 1.0f32])
+                lc_dn_set_f32(mut vol_node, "Blackbody Intensity".clone(), 0.0f32)
+                lc_dn_set_c(mut vol_node, "Blackbody Tint".clone(), [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+                lc_dn_set_f32(mut vol_node, "Temperature".clone(), 1000.0f32)
+                lc_dn_set_s(mut vol_node, "Temperature Attribute".clone(), "temperature".clone())
+                tree.nodes.push(move vol_node)
+                tree.links.push(ba_commands.dom.ShaderLink.new(vol_id, "Volume".clone(), 0u32, out_id, "Volume".clone(), 0u32))
+            }
+        },
+        .None => {},
+    }
+    world.use_nodes = true
+    world.node_tree = tree
+    world
+}
+
 priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
     let doc = ba_commands.dom.MemDoc.empty()
     doc.generation = 0u64
@@ -5519,6 +7315,17 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
         let keys = mat.graph.nodes.len()
         for ni in 0u64..keys {
             let ps = mat.graph.nodes[ni].params.clone()
+            let node_cs = match ps.get_cloned("colorspace".clone()) {
+                .Some(v) => match lc_shader_val_str_of(v) { .Some(s) => s, .None => "sRGB".clone() },
+                .None => "sRGB".clone(),
+            }
+            let node_alpha = match ps.get_cloned("alpha_type".clone()) {
+                .Some(v) => match lc_shader_val_str_of(v) {
+                    .Some(s) => if lc_shader_low(s) == "premul" { "PREMUL".clone() } else { "STRAIGHT".clone() },
+                    .None => "STRAIGHT".clone(),
+                },
+                .None => "STRAIGHT".clone(),
+            }
             let entries = ps.into_entries()
             for ei in 0u64..entries.len() {
                 match entries[ei].1 {
@@ -5536,6 +7343,36 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
                                 color_space: "sRGB".clone(),
                                 alpha_mode: "STRAIGHT".clone(),
                                 source_path: .None,
+                                packed: false,
+                                pixels: ImagePixels.External,
+                            }
+                            let md = lc_image_to_dom(img.clone())
+                            lc_note_id(mut doc, md.id)
+                            doc.images.push(move md)
+                            all_images.push(img)
+                        }
+                    },
+                    .ImagePath { path } => {
+                        let mut_path_exists = lc_image_name_for_path(all_images.view_of(), path.clone()) is .Some(_)
+                        if !mut_path_exists {
+                            for ii in 0u64..all_images.len() {
+                                if all_images[ii].name == path { mut_path_exists = true; break }
+                            }
+                        }
+                        if !path.is_empty() && !mut_path_exists {
+                            let names = Vec.new<str>()
+                            for ii in 0u64..all_images.len() { names.push(all_images[ii].name.clone()) }
+                            let base = lc_path_stem(path.clone(), "Image".clone())
+                            let nm = lc_unique_name(names.view_of(), base)
+                            let nid = lc_alloc_doc_id(mut doc).to_u32()
+                            let img = ImageData {
+                                id: nid,
+                                name: nm.clone(),
+                                width: 0u32,
+                                height: 0u32,
+                                color_space: node_cs.clone(),
+                                alpha_mode: node_alpha.clone(),
+                                source_path: .Some(path.clone()),
                                 packed: false,
                                 pixels: ImagePixels.External,
                             }
@@ -5842,15 +7679,7 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
         .None => doc.active_object = .None,
     }
     // World
-    let world_id = lc_alloc_doc_id(mut doc)
-    let world = ba_commands.dom.WorldData.new(world_id, "World".clone())
-    world.color = scene.world.sky_rgb.clone()
-    match scene.world.hdri_path {
-        .Some(p) => world.props.insert("baku_hdri_path".clone(), ba_commands.jv.str_v(p.clone())),
-        .None => {},
-    }
-    world.props.insert("baku_hdri_strength".clone(), ba_commands.jv.f64_v(scene.world.hdri_strength.to_f64()))
-    world.props.insert("baku_hdri_rotation".clone(), ba_commands.jv.f64_v(scene.world.hdri_rotation.to_f64()))
+    let world = lc_build_world_dom(scene.clone(), mut doc)
     doc.worlds.push(move world)
     // Scene-level ext_states
     let mut_scene_extra_bytes = std.BTreeMap.new<str, Vec<u8>>()
@@ -6592,7 +8421,9 @@ priv fn lc_export_model_formats(scene: SceneState, path: str, fmt: str, objects:
             return
         }
         if fmt == "fbx" {
-            let res = ba_commands.assets.fbx.write_at(model, path.clone(), scene.fps.to_f64())
+            let res: Result<Vec<u8>, ba_protocol.CommandError> = provide { ba_host.AssetCodecSvcLive } {
+                ba_commands.svc.media.AssetCodecSvc.fbx_write(model, path.clone(), scene.fps.to_f64())
+            }
             match res {
                 .Ok(bytes) => { lc_write_file(path, bytes.view_of())?; return },
                 .Err(e) => fail err_engine(ba_protocol.CommandError.format(e)),

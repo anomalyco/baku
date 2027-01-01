@@ -880,6 +880,42 @@ priv fn inspect_engine(
     .Ok(collected)
 }
 
+priv fn inspect_linked_library_images(
+    pending: Vec<(str, str)>,
+    ctx: InspectCtx,
+    mut collected: Collected,
+) -> Result<(), QualError> needs { std.sys.Fs, std.sys.Env } {
+    for i in 0..pending.len() {
+        let pair = pending[i].clone()
+        let resolved: str = pair.0
+        let canon: str = pair.1
+        let key_src: str = if canon.len() > 0u64 { canon.clone() } else { resolved.clone() }
+        let key: str = ba_commands.path.normalize(key_src)
+        if collected.visited_libraries.contains(key.clone()) {
+            continue
+        }
+        collected.visited_libraries.insert(key, true)
+        let bytes: Vec<u8> = match ba_commands.path.read_bytes(resolved.clone()) {
+            .Ok(b) => b,
+            .Err(_) => return .Err(QualError.new(MISSING_DATA).with_detail("library '${resolved}': unreadable file")),
+        }
+        let paths: Vec<str> = match ba_commands.blend_digest.blend_local_image_paths(bytes.view_of()) {
+            .Ok(v) => v,
+            .Err(_) => return .Err(QualError.new(LOCAL_ONLY).with_detail("library '${resolved}': unsupported .blend")),
+        }
+        let owner_lib: Option<str> = if canon.len() > 0u64 { .Some(canon.clone()) } else { .None }
+        for pi in 0..paths.len() {
+            let raw: str = paths[pi].clone()
+            if raw.len() == 0u64 {
+                continue
+            }
+            let owner = "library image '${raw}'"
+            let _ = record_asset(owner, raw, resolved.clone(), owner_lib.clone(), ctx, false, mut collected)?
+        }
+    }
+    .Ok(())
+}
+
 priv fn inspect_doc(
     doc: ba_commands.dom.MemDoc,
     _active_scene_name: Option<str>,
@@ -888,6 +924,7 @@ priv fn inspect_doc(
 ) -> Result<(), QualError> needs { std.sys.Fs, std.sys.Env } {
     check_animation_drivers(doc)?
 
+    let pending_libs: Vec<(str, str)> = Vec.new<(str, str)>()
     for lib in doc.libraries {
         if lib.packed {
             return .Err(QualError.new(LOCAL_ONLY))
@@ -905,10 +942,16 @@ priv fn inspect_doc(
         let owner_lib: Option<str> = ctx.doc_owner_lib.clone()
         for raw_path in chain {
             let (resolved, canon) = record_asset(owner, raw_path, base, owner_lib, ctx, true, mut collected)?
+            let canon_s: str = match canon.clone() {
+                .Some(c) => c.clone(),
+                .None => "".clone(),
+            }
+            pending_libs.push((resolved.clone(), canon_s))
             base = resolved
             owner_lib = canon
         }
     }
+    inspect_linked_library_images(pending_libs, ctx, mut collected)?
 
     for img in doc.images {
         check_image(doc, img, ctx, mut collected)?

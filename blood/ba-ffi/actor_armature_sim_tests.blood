@@ -338,6 +338,12 @@ priv layer actor_armature_sim_tests_extmock: ExtBackend needs { FfiOs } {
         let _ = flags
         fail err_backend_unwired("ba_ext", "actor_apply")
     }
+    fn actor_setup(eval_id: str, scene_handle: u64, entity: str, state: [u8]) -> () fails { FfiError } {
+        let _ = eval_id
+        let _ = scene_handle
+        let _ = entity
+        let _ = state
+    }
     fn eval(ext_id: str, scene_handle: u64, payload: [u8]) -> Vec<u8> fails { FfiError } {
         let _ = ext_id
         let _ = scene_handle

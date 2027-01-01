@@ -1677,6 +1677,40 @@ pub fn NativeEngine.load(bytes: [u8], path: str) -> Result<NativeEngine, ShimErr
     return .Ok(NativeEngine.from_document(move doc))
 }
 
+/// Parse bytes that belong to a document at `path` and reload its linked
+/// libraries against that path. Unlike `open`, byte streams in memory are
+/// parsed directly; corrupt linked masters still fail closed.
+pub fn NativeEngine.load_reloading(bytes: [u8], path: str) -> Result<NativeEngine, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let authored = match ba_blend.BlendOwned.parse_with_limit(bytes, std.u64.MAX) {
+        .Ok(v) => v
+        .Err(e) => return .Err(ShimError.from_blend(e))
+    }
+    let original: Option<Vec<u8>> = if !std.bytes.starts_with(bytes, b"BLENDER") {
+        .Some(bytes.to_vec())
+    } else {
+        .None
+    }
+    let reloaded = match reload_linked_libraries(authored, original, path) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let reloaded_authored = reloaded.0
+    let reloaded_original = reloaded.1
+    let doc = match Document.from_parsed_blend(
+        move reloaded_authored,
+        reloaded_original,
+        path,
+        Option<Document>.None,
+        Option<[u8; 16]>.None,
+        Option<[u8; 16]>.None,
+        Option<ba_core.blend_bridge.EvalCache>.None,
+    ) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    return .Ok(NativeEngine.from_document(move doc))
+}
+
 pub fn NativeEngine.from_document(move doc: Document) -> NativeEngine {
     let graph = doc.graph.clone()
     return NativeEngine {

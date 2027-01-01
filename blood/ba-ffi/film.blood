@@ -1297,9 +1297,14 @@ priv fn film_geo_sphere(r: f32, segments: u32) -> film_geo {
                 let l = kk - i - j
                 let key = (sx * i, sy * j, sz * l)
                 if !verts.contains(key) {
-                    let fx = key.0.to_f32()
-                    let fy = key.1.to_f32()
-                    let fz = key.2.to_f32()
+                    let kf = kk.to_f32()
+                    let vx = key.0.to_f32() / kf
+                    let vy = key.1.to_f32() / kf
+                    let vz = key.2.to_f32() / kf
+                    let half_pi = film_PI * 0.5f32
+                    let fx = std.f32.cos(half_pi * (1.0f32 - vx))
+                    let fy = std.f32.cos(half_pi * (1.0f32 - vy))
+                    let fz = std.f32.cos(half_pi * (1.0f32 - vz))
                     let inv = r / std.f32.sqrt(fx * fx + fy * fy + fz * fz)
                     let idx = film_geo_vertex(mut g, [fx * inv, fy * inv, fz * inv])
                     verts.insert(key, idx)
@@ -1338,11 +1343,11 @@ priv fn film_geo_sphere(r: f32, segments: u32) -> film_geo {
                     let k11 = (sx * (i + 1i32), sy * (j + 1i32), sz * (l - 2i32))
                     let d = match verts.lookup(k11) { .Some(v) => v, .None => 0u32 }
                     if flip {
-                        film_geo_tri(mut g, a, d, b)
-                        film_geo_tri(mut g, a, c, d)
+                        film_geo_tri(mut g, a, c, b)
+                        film_geo_tri(mut g, b, c, d)
                     } else {
-                        film_geo_tri(mut g, a, b, d)
-                        film_geo_tri(mut g, a, d, c)
+                        film_geo_tri(mut g, a, b, c)
+                        film_geo_tri(mut g, b, d, c)
                     }
                 }
                 j += 1i32
@@ -2123,20 +2128,27 @@ priv fn film_engine_strip_numeric_suffix(base: str) -> str {
     base.clone()
 }
 
-priv fn film_engine_name_used(st: SceneState, name: str) -> bool {
+priv fn film_engine_obj_name_used(st: SceneState, name: str) -> bool {
     for i in 0u64..st.objects.len() {
-        if st.objects[i].name == name { return true }
+        let o = st.objects[i]
+        if film_obj_removed(o) { continue }
+        if o.name == name { return true }
     }
+    false
+}
+
+priv fn film_engine_mesh_name_used(st: SceneState, name: str) -> bool {
     for i in 0u64..st.meshes.len() {
         if st.meshes[i].name == name { return true }
     }
     false
 }
 
-priv fn film_engine_mesh_name(st: SceneState, name: str) -> str {
+priv fn film_engine_unique_name(st: SceneState, name: str, objects: bool) -> str {
     let lim = if name.len() > 255u64 { name.floor_char_boundary(255u64) } else { name.len() }
     let base = name[0u64..lim].clone()
-    if !film_engine_name_used(st, base) {
+    let used = if objects { film_engine_obj_name_used(st, base.clone()) } else { film_engine_mesh_name_used(st, base.clone()) }
+    if !used {
         return base
     }
     let stem = film_engine_strip_numeric_suffix(base)
@@ -2149,7 +2161,8 @@ priv fn film_engine_mesh_name(st: SceneState, name: str) -> str {
         let cut = stem.floor_char_boundary(avail)
         let head = stem[0u64..cut].clone()
         let cand = "$head$suffix"
-        if !film_engine_name_used(st, cand) {
+        let taken = if objects { film_engine_obj_name_used(st, cand.clone()) } else { film_engine_mesh_name_used(st, cand.clone()) }
+        if !taken {
             return cand
         }
         n += 1u32
@@ -2161,20 +2174,25 @@ priv fn film_scene_primitive_inner(mut st: SceneState, name: str, kind: u32, a: 
     if name == "Camera" || name == "Light" {
         fail err_invalid("invalid or duplicate mesh name")
     }
-    let final_name = if st.is_engine {
-        film_engine_mesh_name(st, name)
+    let obj_name = if st.is_engine {
+        film_engine_unique_name(st, name, true)
     } else {
         if film_live_name_used(st, name) {
             fail err_invalid("invalid or duplicate mesh name")
         }
         name.clone()
     }
+    let mesh_name = if st.is_engine {
+        film_engine_unique_name(st, name, false)
+    } else {
+        obj_name.clone()
+    }
     let geo = film_primitive_geometry(kind, a, b, c, segments)?
     let oid = st.alloc_obj_id()?
     let mid = st.alloc_id()?
-    let mesh = film_make_mesh(mid, final_name.clone(), move geo)
+    let mesh = film_make_mesh(mid, mesh_name, move geo)
     st.meshes.push(move mesh)
-    let obj = SceneObject.new(oid, final_name, BA_OBJ_MESH, .Some(mid))
+    let obj = SceneObject.new(oid, obj_name, BA_OBJ_MESH, .Some(mid))
     obj.default_interp = 0u32
     st.objects.push(move obj)
     st.edited = true
@@ -2230,10 +2248,17 @@ pub fn impl_ba_scene_uv(scene: u64, mesh_id: u32, uv: u64, corners: u64) needs {
     }
 }
 
+priv fn film_linked_readonly_reject(st: SceneState, oi: u64) fails { FfiError } {
+    if st.objects[oi].library is .Some(_) && !st.objects[oi].is_override {
+        fail err_invalid("linked datablock: create a local override first")
+    }
+}
+
 priv fn film_scene_pose_inner(mut st: SceneState, mesh_id: u32, channel: u32, frame: u32, x: f32, y: f32, z: f32) fails { FfiError } {
     let v = [x, y, z]
     if !film_finite3(v) { fail err_invalid("non-finite pose") }
     let .Some(oi) = film_any_obj_index(st, mesh_id) else { fail err_invalid("unknown object id $mesh_id") }
+    film_linked_readonly_reject(st, oi)?
     match channel {
         BA_LOCATION => {
             st.objects[oi].transform.location = v
@@ -2289,6 +2314,7 @@ priv fn film_scene_parent_inner(mut st: SceneState, child: u32, parent: u32) fai
     let .Some(child_oi) = film_any_obj_index(st, child) else {
         fail err_invalid("unknown object id $child")
     }
+    film_linked_readonly_reject(st, child_oi)?
     let .Some(parent_oi) = film_any_obj_index(st, parent) else {
         fail err_invalid("unknown object id $parent")
     }
@@ -2301,6 +2327,7 @@ priv fn film_scene_parent_inner(mut st: SceneState, child: u32, parent: u32) fai
         node_oid = pid
     }
     st.objects[child_oi].parent = .Some(st.objects[parent_oi].id)
+    st.objects[child_oi].parent_bone = .None
     st.edited = true
 }
 
@@ -2429,6 +2456,7 @@ priv fn film_scene_constraint_add_inner(
     up_axis: u32,
 ) fails { FfiError } {
     let .Some(oi) = film_any_obj_index(st, id) else { fail err_invalid("unknown object id $id") }
+    film_linked_readonly_reject(st, oi)?
     let .Some(toi) = film_any_obj_index(st, target_id) else { fail err_invalid("unknown object id $target_id") }
     if id == target_id || oi == toi || kind > BA_CONSTRAINT_CHILD_OF || !std.f32.is_finite(influence)
         || influence < 0.0f32 || influence > 1.0f32 || track_axis > 5u32 || up_axis > 2u32 {
@@ -2484,6 +2512,7 @@ pub fn impl_ba_object_add_constraint(scene: u64, id: u32, kind: u32, target_id: 
 
 priv fn film_scene_constraint_clear_inner(mut st: SceneState, id: u32) fails { FfiError } {
     let .Some(oi) = film_any_obj_index(st, id) else { fail err_invalid("unknown object id $id") }
+    film_linked_readonly_reject(st, oi)?
     let old_n = st.objects[oi].constraints.len()
     for i in 0u64..old_n {
         let k = film_json_key(i.to_u32())
@@ -2548,6 +2577,8 @@ pub fn impl_ba_scene_material(scene: u64, name: u64, mat: u64, id: u64) needs { 
 
 priv fn film_scene_assign_inner(mut st: SceneState, mesh_id: u32, material: u32) fails { FfiError } {
     if st.find_material_idx(material) is .None { fail err_invalid("material index") }
+    let .Some(assign_oi) = st.find_object_idx(mesh_id) else { fail err_invalid("mesh index") }
+    film_linked_readonly_reject(st, assign_oi)?
     let mi = film_mesh_index(st, mesh_id)?
     let faces = st.meshes[mi].face_count()
     let m = st.meshes[mi].clone()
@@ -3108,9 +3139,10 @@ pub fn impl_ba_scene_light(scene: u64, light: u64) needs { std.Unsafe, FfiOs } f
 
 priv fn film_scene_frame_inner(mut st: SceneState, frame: u32) fails { FfiError } {
     if frame > 1048574u32 { fail err_invalid("frame outside scene limits") }
+    let changed = st.frame_current != frame.to_i32()
     film_eval_scene_at(mut st, frame)?
     st.frame_current = frame.to_i32()
-    st.edited = true
+    if changed { st.edited = true }
 }
 
 pub fn impl_ba_scene_frame(scene: u64, frame: u32) needs { FfiOs } fails { FfiError } {
@@ -3496,6 +3528,9 @@ priv fn film_light_link_inner(mut st: SceneState, id: u32, links: u32, objects: 
             fail err_invalid("unknown object id ${objs[i]}")
         }
     }
+    if objs.len() == 0u64 && exclude == 0u32 {
+        fail err_invalid("a light needs an object to be linked to")
+    }
     let li = film_light_idx(st, id)?
     let old_links = st.lights[li].links.clone()
     let new_links = Vec.new<(u32, u32)>()
@@ -3510,6 +3545,57 @@ priv fn film_light_link_inner(mut st: SceneState, id: u32, links: u32, objects: 
         new_links.push((objs[i], flags))
     }
     st.lights[li].links = new_links
+    let lname = st.lights[li].name.clone()
+    for kind_pass in 0u64..2u64 {
+        let bit = if kind_pass == 0u64 { BA_LINK_LIGHT } else { BA_LINK_SHADOW }
+        if (links & bit) == 0u32 { continue }
+        let cname = if kind_pass == 0u64 { "Receivers for $lname" } else { "Blockers for $lname" }
+        let members = Vec.new<u32>()
+        for k in 0u64..st.lights[li].links.len() {
+            let pair = st.lights[li].links[k]
+            if (pair.1 & bit) == 0u32 { continue }
+            if !film_u32_list_has(members.view_of(), pair.0) { members.push(pair.0) }
+        }
+        let existing: Option<u64> = .None
+        for ci in 0u64..st.collections.len() {
+            if st.collections[ci].name == cname { existing = .Some(ci); break }
+        }
+        if members.is_empty() {
+            match existing {
+                .Some(ci) => {
+                    let kept = Vec.new<CollectionData>()
+                    for j in 0u64..st.collections.len() {
+                        if j != ci { kept.push(st.collections[j].clone()) }
+                    }
+                    st.collections = kept
+                },
+                .None => {},
+            }
+        } else {
+            match existing {
+                .Some(ci) => {
+                    let col = st.collections[ci].clone()
+                    col.objects = members
+                    st.collections[ci] = col
+                },
+                .None => {
+                    let next_col: u32 = 1u32
+                    for ci in 0u64..st.collections.len() {
+                        let cid = st.collections[ci].id
+                        if cid >= next_col && cid != BA_INVALID_ID { next_col = cid + 1u32 }
+                    }
+                    st.collections.push(CollectionData {
+                        id: next_col,
+                        name: cname,
+                        parent: .None,
+                        objects: members,
+                        hidden_viewport: false,
+                        hidden_render: false,
+                    })
+                },
+            }
+        }
+    }
     st.edited = true
 }
 

@@ -1258,11 +1258,208 @@ priv fn engine_overlay_attach_sequence_frames(mut s: SceneState, frame: u32) nee
     }
 }
 
+priv fn engine_overlay_read_optional_cache_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { FfiError } {
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail err_invalid("could not read cached fluid frame '${path}'")
+        }
+    }
+    .Some(bytes)
+}
+
+priv fn engine_overlay_attach_liquid_cache_frames(mut s: SceneState, frame: u32) needs { std.sys.Fs } fails { FfiError } {
+    for li in 0u64..s.liquids.len() {
+        let src = s.liquids[li].clone()
+        if src.kind != "jet" { continue }
+        if src.frames.lookup(frame) is .Some(_) { continue }
+        let dir_opt = sim_persist_liquid_keyed_dir(src.clone())
+        let .Some(dir) = dir_opt else { continue }
+        let path = path_join(dir, sim_persist_fluid_frame_name(frame))
+        match engine_overlay_read_optional_cache_file(path)? {
+            .Some(bytes) => {
+                let surface = decode_liquid_cache_frame(bytes.view_of(), frame)?
+                let lq = s.liquids[li].clone()
+                lq.frames.insert(frame, surface)
+                s.liquids[li] = lq
+            },
+            .None => {},
+        }
+    }
+}
+
+priv fn engine_overlay_snow_frame(st: SceneState, si: u64, frame: u32) -> SnowCacheFrame needs { std.sys.Fs } fails { FfiError } {
+    let src = st.snows[si].clone()
+    if frame > src.config.last_frame {
+        fail err_invalid("snow frame ${frame} exceeds last_frame ${src.config.last_frame}")
+    }
+    let dir_opt = sim_persist_snow_keyed_dir(src.clone())
+    match src.frame_bytes.lookup(frame) {
+        .Some(bytes) => {
+            let decoded = snow_decode_frame_bytes(bytes.view_of(), dir_opt)?
+            if decoded.frame != frame { fail err_engine("snow session frame mismatch") }
+            return decoded
+        },
+        .None => {},
+    }
+    match src.frame_meshes.lookup(frame) {
+        .Some(mesh) => return snow_frame_from_fluid(mesh, frame),
+        .None => {},
+    }
+    match dir_opt {
+        .Some(dir) => {
+            match snow_find_cache_file(dir.clone(), frame) {
+                .Some(path) => {
+                    let read_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path.clone())
+                    match read_res {
+                        .Ok(bytes) => {
+                            let decoded = snow_decode_frame_bytes(bytes.view_of(), .Some(dir.clone()))?
+                            if decoded.frame != frame { fail err_engine("snow session frame mismatch") }
+                            return decoded
+                        },
+                        .Err(_) => {},
+                    }
+                },
+                .None => {},
+            }
+            let want_path = path_join(dir, sim_persist_snow_frame_name(frame))
+            fail err_invalid("Live snow overlay source ${si} has no cached frame ${frame} (${want_path})")
+        },
+        .None => fail err_invalid("Live snow overlay source ${si} has no cache directory for frame ${frame}"),
+    }
+}
+
+priv fn engine_overlay_materialize_snow_source(mut st: SceneState, si: u64, frame: u32) needs { std.sys.Fs } fails { FfiError } {
+    let src = st.snows[si].clone()
+    let decoded = engine_overlay_snow_frame(st.clone(), si, frame)?
+    let mesh_data = decoded.mesh
+    let vcount = mesh_data.positions.len()
+    if mesh_data.normals.len() != vcount || mesh_data.surface.len() != vcount
+        || (mesh_data.indices.len() % 3u64) != 0u64 {
+        fail err_invalid("snow mesh arrays are inconsistent")
+    }
+    if !mesh_data.stain.is_empty() && mesh_data.stain.len() != vcount {
+        fail err_invalid("snow mesh stain length does not match vertices")
+    }
+    if !mesh_data.glaze.is_empty() && mesh_data.glaze.len() != vcount {
+        fail err_invalid("snow mesh glaze length does not match vertices")
+    }
+    for ii in 0u64..mesh_data.indices.len() {
+        if mesh_data.indices[ii].to_u64() >= vcount {
+            fail err_invalid("snow mesh index ${mesh_data.indices[ii]} is outside ${vcount} vertices")
+        }
+    }
+    for p in mesh_data.positions.clone() {
+        if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+            fail err_invalid("snow mesh has a non-finite value")
+        }
+    }
+    for n in mesh_data.normals.clone() {
+        if !std.f32.is_finite(n[0u64]) || !std.f32.is_finite(n[1u64]) || !std.f32.is_finite(n[2u64]) {
+            fail err_invalid("snow mesh has a non-finite value")
+        }
+    }
+    let face_count = mesh_data.indices.len() / 3u64
+    let material_id = match st.find_material_idx(src.look.snow_material) {
+        .Some(_) => src.look.snow_material,
+        .None => snow_material_install(mut st, "BA Snow", 0u32)?,
+    }
+    let name = if si == 0u64 { "SnowGPU".clone() } else { "SnowGPU.${si}" }
+    let state_flat = snow_flatten_surface(mesh_data.surface.clone(), vcount)
+    let stain_flat = snow_flatten_surface(mesh_data.stain.clone(), vcount)
+    let glaze4 = Vec.with_capacity<[f32; 4]>(vcount)
+    for i in 0u64..vcount {
+        let g = if i < mesh_data.glaze.len() { mesh_data.glaze[i] } else { 0.0f32 }
+        glaze4.push([g, g, g, g])
+    }
+    let glaze_flat = snow_flatten_surface(glaze4, vcount)
+    let normals_flat = Vec.with_capacity<f32>(vcount * 3u64)
+    for n in mesh_data.normals.clone() {
+        normals_flat.push(n[0u64])
+        normals_flat.push(n[1u64])
+        normals_flat.push(n[2u64])
+    }
+    match st.find_object_by_name(name.clone()) {
+        .Some(oi) => {
+            let obj = st.objects[oi].clone()
+            if obj.kind != BA_OBJ_MESH {
+                fail err_invalid("snow overlay object '${name}' is not a mesh")
+            }
+            let .Some(did) = obj.data_id else { fail err_invalid("snow overlay object '${name}' has no mesh data") }
+            let .Some(mi) = st.find_mesh_idx(did) else { fail err_invalid("snow overlay object '${name}' has no mesh data") }
+            let m = st.meshes[mi].clone()
+            m.positions = mesh_data.positions.clone()
+            m.normals = mesh_data.normals.clone()
+            m.velocities = mesh_data.velocities.clone()
+            m.indices = mesh_data.indices.clone()
+            m.material_indices = Vec.filled<u32>(face_count, 0u32)
+            m.sharp_faces = Vec.filled<bool>(face_count, false)
+            m.attrs = Vec.new<MeshAttr>()
+            if vcount > 0u64 {
+                m.set_attr_floats("snow_state", BA_POINT_DOMAIN, 4u32, 3u32, state_flat)
+                m.set_attr_floats("snow_stain", BA_POINT_DOMAIN, 4u32, 3u32, stain_flat)
+                m.set_attr_floats("snow_glaze", BA_POINT_DOMAIN, 4u32, 3u32, glaze_flat)
+                m.set_attr_floats("custom_normal", BA_POINT_DOMAIN, 3u32, 0u32, normals_flat)
+            }
+            st.meshes[mi] = m
+            let o = st.objects[oi].clone()
+            o.materials = Vec.new<u32>()
+            o.materials.push(material_id)
+            st.objects[oi] = o
+        },
+        .None => {
+            let mesh_id_new = st.alloc_id()?
+            let mut_mesh = MeshData.new(mesh_id_new, name.clone())
+            mut_mesh.positions = mesh_data.positions.clone()
+            mut_mesh.normals = mesh_data.normals.clone()
+            mut_mesh.velocities = mesh_data.velocities.clone()
+            mut_mesh.indices = mesh_data.indices.clone()
+            mut_mesh.material_indices = Vec.filled<u32>(face_count, 0u32)
+            mut_mesh.sharp_faces = Vec.filled<bool>(face_count, false)
+            mut_mesh.users = 1u32
+            if vcount > 0u64 {
+                mut_mesh.set_attr_floats("snow_state", BA_POINT_DOMAIN, 4u32, 3u32, state_flat)
+                mut_mesh.set_attr_floats("snow_stain", BA_POINT_DOMAIN, 4u32, 3u32, stain_flat)
+                mut_mesh.set_attr_floats("snow_glaze", BA_POINT_DOMAIN, 4u32, 3u32, glaze_flat)
+                mut_mesh.set_attr_floats("custom_normal", BA_POINT_DOMAIN, 3u32, 0u32, normals_flat)
+            }
+            let mesh_id = mut_mesh.id
+            st.meshes.push(move mut_mesh)
+            let obj_id = st.alloc_obj_id()?
+            let obj = SceneObject.new(obj_id, name, BA_OBJ_MESH, .Some(mesh_id))
+            obj.materials.push(material_id)
+            st.objects.push(move obj)
+        },
+    }
+    st.edited = true
+}
+
+pub fn engine_materialize_snow_overlay(mut st: SceneState, frame: u32) -> bool needs { std.sys.Fs } fails { FfiError } {
+    if st.snows.is_empty() { return false }
+    for si in 0u64..st.snows.len() {
+        engine_overlay_materialize_snow_source(mut st, si, frame)?
+    }
+    true
+}
+
 pub fn engine_materialize_overlay_classified(
     mut s: SceneState,
     frame: u32,
 ) -> Result<bool, (OverlayErrorKind, str)> needs { std.sys.Fs } {
     match (try engine_overlay_attach_sequence_frames(mut s, frame)) {
+        .Ok(_) => {},
+        .Err(e) => {
+            let kind: OverlayErrorKind = match e.status {
+                .InvalidArgument => OverlayErrorKind.InvalidState,
+                .Io => OverlayErrorKind.InvalidState,
+                _ => OverlayErrorKind.Internal,
+            }
+            return .Err((kind, e.message.clone()))
+        },
+    }
+    match (try engine_overlay_attach_liquid_cache_frames(mut s, frame)) {
         .Ok(_) => {},
         .Err(e) => {
             let kind: OverlayErrorKind = match e.status {
@@ -1328,7 +1525,7 @@ pub fn engine_dress_garments(mut s: SceneState, frame: u32) -> bool fails { FfiE
 
 /// Dresses garments through the shared .bcloth cache session, reading, verifying
 /// and healing the frame on disk before applying it.
-pub fn engine_dress_garments_live(mut s: SceneState, frame: u32) -> bool needs { std.sys.Fs, SimBackend } fails { FfiError } {
+pub fn engine_dress_garments_live(mut s: SceneState, frame: u32) -> bool needs { std.sys.Fs, SimFrameSvc } fails { FfiError } {
     if s.garments.is_empty() {
         return false
     }
@@ -1350,7 +1547,7 @@ pub fn engine_dress_garments_live(mut s: SceneState, frame: u32) -> bool needs {
                         }
                         cache_dir: g.cache_dir.clone()
                     }
-                    let solved = try SimBackend.solve_garment_scene(req)
+                    let solved = try SimFrameSvc.solve_garment_scene(req)
                     match solved {
                         .Ok(rs) => {
                             s.garments[gi].stats = rs.stats

@@ -479,7 +479,8 @@ pub fn Harness.pause(mut h: Harness, duration_ms: u64) -> () needs { ChaosOs } f
         }
         let left = until - now
         let wait_ns = if left > 100000000u64 { 100000000u64 } else { left }
-        sleep_us(wait_ns)
+        let wait_us = if wait_ns >= 1000u64 { wait_ns / 1000u64 } else { 1u64 }
+        sleep_us(wait_us)
     }
     h.check()?
 }

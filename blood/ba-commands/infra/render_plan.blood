@@ -102,15 +102,23 @@ pub fn checked_exr(exr: [u8], dims: [u32; 2], multilayer: bool) -> Result<(), st
         return .Err("the farm returned a ${gw}x${gh} EXR, expected ${ew}x${eh}")
     }
     if multilayer {
-        match ba_commands.codec.img.decode_exr(exr) {
-            .Ok(img) => {
-                let n: u64 = img.channels.len()
-                if n <= 4u64 {
-                    return .Err("the farm returned an unnamed single-layer EXR for OPEN_EXR_MULTILAYER")
+        match ba_commands.codec.img.exr_has_named_layers(exr) {
+            .Ok(true) => {}
+            .Ok(false) => return .Err("the farm returned an unnamed single-layer EXR for OPEN_EXR_MULTILAYER"),
+            .Err(e) => return .Err("the farm returned an invalid EXR: ${e}"),
+        }
+        let framed = match ba_commands.codec.img.exr_is_multipart_or_tiled(exr) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("the farm returned an invalid EXR: ${e}"),
+        }
+        if !framed {
+            match ba_commands.codec.img.decode_exr(exr) {
+                .Ok(img) => {
+                    let _ = img.channels.len()
                 }
-            }
-            .Err(e) => {
-                return .Err("the farm returned an invalid EXR: $e")
+                .Err(e) => {
+                    return .Err("the farm returned an invalid EXR: ${e}")
+                }
             }
         }
     }

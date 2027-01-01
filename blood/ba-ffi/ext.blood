@@ -289,10 +289,12 @@ pub fn impl_ba_ext_state_set(scene: u64, entity_name: u64, slot_id: u64, bytes_p
     let data = if bytes_len == 0u64 { Vec.new<u8>() } else { read_u8_slice(bytes_ptr, bytes_len)? }
     ExtBackend.validate_slot(slot, data.view_of())?
     let (s_idx, s_bid, st) = scene_take(scene)?
-    let res = try ext_state_set_inner(mut st, entity, slot, data)
+    let res = try ext_state_set_inner(mut st, entity.clone(), slot.clone(), data.clone())
     scene_put(s_idx, s_bid, move st)
     match res {
-        .Ok(_) => {},
+        .Ok(_) => {
+            actor_on_state_set(scene, entity, slot, data.view_of())?
+        },
         .Err(e) => fail e.clone(),
     }
 }

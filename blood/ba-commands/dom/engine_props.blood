@@ -6974,6 +6974,52 @@ priv fn dp_ov_input_default(tree: NodeTreeData, node_index: u64, name: str) -> O
     }
 }
 
+priv fn dp_ov_link_to(tree: NodeTreeData, node: ShaderNode, socket_index: u64, socket: ShaderSocket) -> Option<u64> {
+    let li: u64 = 0u64
+    while li < tree.links.len() {
+        let lk = tree.links[li]
+        li = li + 1u64
+        if lk.muted { continue }
+        if lk.dst_node != node.id { continue }
+        if lk.dst_index.to_u64() == socket_index
+            || lk.dst_socket == socket.name
+            || lk.dst_socket == socket.identifier
+        {
+            return .Some(lk.src_node)
+        }
+    }
+    .None
+}
+
+priv fn dp_ov_surface_descriptor(node: ShaderNode) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "from_node", ba_commands.jv.str_v(node.name.clone()))
+    ba_commands.jv.set(mut out, "bl_idname", ba_commands.jv.str_v(node.bl_idname.clone()))
+    out
+}
+
+priv fn dp_ov_world_input(tree: NodeTreeData, node_index: u64, socket_name: str) -> Option<std.json.Value> {
+    let node = tree.nodes[node_index].clone()
+    let si = dp_ov_socket_index(node.clone(), socket_name)
+    if si < 0i64 { return .None }
+    let sock_idx = si.to_u64()
+    let sock = node.inputs[sock_idx].clone()
+    match dp_ov_link_to(tree.clone(), node.clone(), sock_idx, sock.clone()) {
+        .Some(src_id) => {
+            let sni = dp_ov_find_node(tree.clone(), src_id)
+            if sni >= 0i64 {
+                let src_node = tree.nodes[sni.to_u64()].clone()
+                return .Some(dp_ov_surface_descriptor(src_node))
+            }
+        },
+        .None => {}
+    }
+    match sock.default_value.clone() {
+        .Null => .None,
+        _ => .Some(sock.default_value.clone())
+    }
+}
+
 priv fn dp_overview_world(e: NativeEngine, s: SceneData) -> std.json.Value {
     let wname: str = match s.world {
         .Some(n) => n.clone(),
@@ -6985,38 +7031,63 @@ priv fn dp_overview_world(e: NativeEngine, s: SceneData) -> std.json.Value {
     let w = e.doc.worlds[wi].clone()
     let out = ba_commands.jv.obj()
     ba_commands.jv.set(mut out, "name", ba_commands.jv.str_v(w.name.clone()))
-    let has_bg: bool = false
-    if w.use_nodes {
-        let tree = w.node_tree.clone()
-        let ti: u64 = 0u64
-        while ti < tree.nodes.len() {
-            let n = tree.nodes[ti].clone()
-            if n.bl_idname == "ShaderNodeBackground" || n.name == "Background" || n.name == "World Background" {
-                match dp_ov_input_default(tree.clone(), ti, "Color") {
-                    .Some(cv) => { ba_commands.jv.set(mut out, "color", cv) },
-                    .None => {}
-                }
-                let sf: f64 = match dp_ov_input_default(tree.clone(), ti, "Strength") {
-                    .Some(sv) => match sv.as_f64() { .Some(x) => x, .None => 1.0 },
-                    .None => 1.0
-                }
-                ba_commands.jv.set(mut out, "strength", ba_commands.jv.f64_v(sf))
-                has_bg = true
-                break
-            }
-            ti = ti + 1u64
+    let tree = w.node_tree.clone()
+    let mut_oi: i64 = -1i64
+    let oi: u64 = 0u64
+    while oi < tree.nodes.len() {
+        let n = tree.nodes[oi].clone()
+        if n.bl_idname == "ShaderNodeOutputWorld" || n.name == "World Output" {
+            mut_oi = oi.to_i64()
+            break
         }
+        oi = oi + 1u64
     }
-    if !has_bg {
-        match w.props.get_cloned("baku_hdri_strength") {
-            .Some(sv) => {
-                match sv.as_f64() {
-                    .Some(x) => ba_commands.jv.set(mut out, "strength", ba_commands.jv.f64_v(x)),
-                    .None => {}
-                }
-            },
-            .None => {}
+    if mut_oi < 0i64 {
+        return out
+    }
+    let out_idx = mut_oi.to_u64()
+    let out_node = tree.nodes[out_idx].clone()
+    let surf_i = dp_ov_socket_index(out_node.clone(), "Surface")
+    if surf_i < 0i64 {
+        return out
+    }
+    let surf_idx = surf_i.to_u64()
+    let surf_sock = out_node.inputs[surf_idx].clone()
+    let src_id_opt = dp_ov_link_to(tree.clone(), out_node.clone(), surf_idx, surf_sock.clone())
+    let src_id: u64 = match src_id_opt {
+        .Some(v) => v,
+        .None => return out
+    }
+    let src_i = dp_ov_find_node(tree.clone(), src_id)
+    if src_i < 0i64 {
+        return out
+    }
+    let from = tree.nodes[src_i.to_u64()].clone()
+    if from.bl_idname == "ShaderNodeBackground" {
+        let color_v: std.json.Value = match dp_ov_world_input(tree.clone(), src_i.to_u64(), "Color".clone()) {
+            .Some(v) => v,
+            .None => ba_commands.jv.f32_4_v([w.color[0u64], w.color[1u64], w.color[2u64], 1.0f32])
         }
+        ba_commands.jv.set(mut out, "color", move color_v)
+        let strength_v: std.json.Value = match dp_ov_world_input(tree.clone(), src_i.to_u64(), "Strength".clone()) {
+            .Some(v) => match v.as_f64() {
+                .Some(x) => ba_commands.jv.f64_v(x),
+                .None => ba_commands.jv.f64_v(1.0f64)
+            },
+            .None => {
+                match w.props.get_cloned("baku_hdri_strength") {
+                    .Some(sv) => match sv.as_f64() {
+                        .Some(x) => ba_commands.jv.f64_v(x),
+                        .None => ba_commands.jv.f64_v(1.0f64)
+                    },
+                    .None => ba_commands.jv.f64_v(1.0f64)
+                }
+            }
+        }
+        ba_commands.jv.set(mut out, "strength", move strength_v)
+    } else {
+        let desc = dp_ov_surface_descriptor(from)
+        ba_commands.jv.set(mut out, "surface", move desc)
     }
     out
 }

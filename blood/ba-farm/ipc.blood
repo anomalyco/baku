@@ -545,7 +545,10 @@ priv fn ipc_wait_frame_for(s: view IpcStream, max: u64, timeout_ms: u64)
         fail ipc_farm_err_io("poll farm IPC socket", e)
     }
     let r = ipc_frame_read(s, max)?
-    r
+    match r {
+        .Some(frame) => .Some(frame),
+        .None => fail farm_err_at(.Closed, "farm broker closed the connection", "read farm IPC frame", "Check that the Home broker is running and retry."),
+    }
 }
 
 priv fn ipc_read_chunk_stop(fd: i32, mut buf: [u8],

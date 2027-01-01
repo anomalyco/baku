@@ -2956,24 +2956,33 @@ priv fn mem_select_scene(sc: ba_commands.dom.SceneData, mode: DigestMode) -> ba_
 priv fn bd_snake_lower(s: str) -> str {
     let out: str = ""
     let prev_sep: bool = true
+    let prev_lower: bool = false
+    let prev_upper: bool = false
     let n = s.len
     let i: u64 = 0u64
     while i < n {
         let b = s.byte(i)
         if b >= 65u8 && b <= 90u8 {
-            if !prev_sep && out.len > 0u64 {
+            let next_lower: bool = i + 1u64 < n && s.byte(i + 1u64) >= 97u8 && s.byte(i + 1u64) <= 122u8
+            if !prev_sep && out.len > 0u64 && (prev_lower || (prev_upper && next_lower)) {
                 std.text.push_byte(mut out, 95u8)
             }
             std.text.push_byte(mut out, b + 32u8)
             prev_sep = false
+            prev_lower = false
+            prev_upper = true
         } else if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
             std.text.push_byte(mut out, b)
             prev_sep = false
+            prev_lower = true
+            prev_upper = false
         } else {
             if !prev_sep && out.len > 0u64 {
                 std.text.push_byte(mut out, 95u8)
             }
             prev_sep = true
+            prev_lower = false
+            prev_upper = false
         }
         i = i + 1u64
     }
@@ -3867,6 +3876,16 @@ priv fn memdoc_digest_scene(doc: ba_commands.dom.MemDoc, mode: DigestMode) -> Sc
 }
 
 pub fn digest_blend_doc(bytes: [u8]) -> Result<SceneDigest, str> {
+    if ba_commands.dom.is_gzip_bytes(bytes) {
+        let res: Result<Vec<u8>, std.compress.gzip.Error> = try std.compress.gzip.decompress(bytes, std.u64.MAX)
+        match res {
+            .Ok(plain) => {
+                let pv = plain.view_of()
+                return digest_blend_doc(pv)
+            }
+            .Err(_) => return .Err("gzip-compressed .blend cannot be decoded"),
+        }
+    }
     if ba_commands.dom.is_memdoc_bytes(bytes) {
         let doc = match ba_commands.dom.decode_memdoc(bytes) {
             .Ok(d) => d,
@@ -4540,9 +4559,7 @@ priv fn rewrite_memdoc(bytes: [u8], ctx: LibraryRewriteContext) -> Result<Vec<u8
                     mark_matched(mut matched, pair.0)
                     doc.libraries[i].filepath = pair.1
                 }
-                .None => {
-                    doc.libraries[i].filepath = ""
-                }
+                .None => {}
             }
         }
     }
@@ -4616,7 +4633,7 @@ priv fn rewrite_blend(bytes: [u8], ctx: LibraryRewriteContext) -> Result<Vec<u8>
         } else if st == "ImageView" {
             pairs.push(("filepath", false))
         } else if st == "Library" {
-            pairs.push(("name", false)); pairs.push(("filepath", false))
+            pairs.push(("filepath", false))
         } else if st == "bSound" {
             pairs.push(("name", false)); pairs.push(("filepath", false))
         } else if st == "VFont" {
@@ -4637,8 +4654,6 @@ priv fn rewrite_blend(bytes: [u8], ctx: LibraryRewriteContext) -> Result<Vec<u8>
             pairs.push(("filepath", false))
         } else if st == "FileGlobal" {
             pairs.push(("filepath", true)); pairs.push(("filename", true))
-        } else if st == "Library" {
-            pairs.push(("filepath_abs", true)); pairs.push(("name_abs", true))
         } else if st == "ImagePackedFile" {
             pairs.push(("filepath", true))
         }
@@ -4673,7 +4688,7 @@ priv fn rewrite_blend(bytes: [u8], ctx: LibraryRewriteContext) -> Result<Vec<u8>
                             nfields += 1u64
                             continue
                         }
-                        let raw_s: str = bytes_to_ascii_str(bytes[base..base + e])
+                        let raw_s: str = std.text.from_utf8_lossy(bytes[base..base + e])
                         match lookup_rewrite_maps(raw_s, exact, norm_key, targets, ctx.base_dir) {
                             .Some(pair) => {
                                 let target: str = pair.1
@@ -4691,13 +4706,7 @@ priv fn rewrite_blend(bytes: [u8], ctx: LibraryRewriteContext) -> Result<Vec<u8>
                                 patches.push((base, span.1, buf))
                                 nfields += 1u64
                             }
-                            .None => {
-                                if st == "Library" {
-                                    let buf: Vec<u8> = Vec.filled<u8>(span.1, 0u8)
-                                    patches.push((base, span.1, buf))
-                                    nfields += 1u64
-                                }
-                            }
+                            .None => {}
                         }
                     }
                 }
@@ -4749,6 +4758,76 @@ priv fn rewrite_blend(bytes: [u8], ctx: LibraryRewriteContext) -> Result<Vec<u8>
         }
     }
     let _ = nfields
+    .Ok(out)
+}
+
+pub fn blend_local_image_paths(bytes: [u8]) -> Result<Vec<str>, str> {
+    let blocks = parse_blocks(bytes)?
+    let dna_opt: Option<Sdna> = .None
+    for i in 0..blocks.len() {
+        let b = blocks[i]
+        if b.code[0] == 'D' && b.code[1] == 'N' && b.code[2] == 'A' && b.code[3] == '1' {
+            let db: Vec<u8> = copy_range(bytes, b.data_start, b.data_len)
+            match parse_sdna(db.view_of()) {
+                .Some(d) => {
+                    dna_opt = .Some(d)
+                    break
+                }
+                .None => return .Err("invalid SDNA"),
+            }
+        }
+    }
+    let dna: Sdna = match dna_opt {
+        .Some(d) => d,
+        .None => return .Err("missing SDNA"),
+    }
+    let out = Vec.new<str>()
+    let fp_span_opt = sdna_member1(dna, "Image", "filepath")
+    let .Some(fp_span) = fp_span_opt else { return .Ok(out) }
+    let lib_span_opt = sdna_member2(dna, "Image", "id", "lib")
+    let sz_opt = sdna_struct_size(dna, "Image")
+    let sz: u64 = match sz_opt { .Some(v) => v, .None => return .Ok(out) }
+    if sz == 0u64 {
+        return .Ok(out)
+    }
+    for bi in 0..blocks.len() {
+        let b = blocks[bi]
+        let st = sdna_struct_name(dna, b.sdna)
+        if st != "Image" || b.nr == 0u64 {
+            continue
+        }
+        for el in 0..b.nr {
+            let base: u64 = b.data_start + el * sz
+            if base + sz > bytes.len() {
+                break
+            }
+            match lib_span_opt {
+                .Some(ls) => {
+                    if ls.1 >= 8u64 && ls.0 + 8u64 <= sz {
+                        match read_u64(bytes, base + ls.0) {
+                            .Some(v) => if v != 0u64 { continue },
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+            if fp_span.0 + fp_span.1 > sz {
+                continue
+            }
+            let fp_at = base + fp_span.0
+            if fp_at + fp_span.1 > bytes.len() {
+                continue
+            }
+            let e: u64 = cstr_end(bytes[fp_at..fp_at + fp_span.1])
+            if e > 0u64 {
+                let p: str = std.text.from_utf8_lossy(bytes[fp_at..fp_at + e])
+                if p.len() > 0u64 {
+                    out.push(move p)
+                }
+            }
+        }
+    }
     .Ok(out)
 }
 

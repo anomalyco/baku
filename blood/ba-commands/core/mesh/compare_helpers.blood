@@ -1610,9 +1610,112 @@ pub fn BoxTree.reach(tree: BoxTree, bounds: Bounds, mut out: Vec<u64>) {
     }
 }
 
+priv fn crossing_plane_cut(
+    tri: [ba_commands.math.Vec3; 3],
+    other: [ba_commands.math.Vec3; 3],
+    n: ba_commands.math.Vec3,
+) -> Option<([ba_commands.math.Vec3; 2], bool)> {
+    let d: [f64; 3] = [0.0; 3]
+    for i in 0..3u64 {
+        let p: ba_commands.math.Vec3 = tri[i]
+        let shared = (p.x == other[0].x && p.y == other[0].y && p.z == other[0].z) ||
+            (p.x == other[1].x && p.y == other[1].y && p.z == other[1].z) ||
+            (p.x == other[2].x && p.y == other[2].y && p.z == other[2].z)
+        if shared {
+            d[i] = 0.0f64
+        } else {
+            d[i] = n.dot(p.sub(other[0]))
+        }
+    }
+    let above = d[0] > 0.0 || d[1] > 0.0 || d[2] > 0.0
+    let below = d[0] < 0.0 || d[1] < 0.0 || d[2] < 0.0
+    let on = 0u64
+    for i in 0..3u64 {
+        if d[i] == 0.0 { on += 1u64 }
+    }
+    if on == 3u64 || (on == 0u64 && !(above && below)) {
+        return .None
+    }
+    let zero = ba_commands.math.Vec3.new(0.0, 0.0, 0.0)
+    let points: [ba_commands.math.Vec3; 2] = [zero, zero]
+    let count = 0u64
+    for i in 0..3u64 {
+        let j = (i + 1u64) % 3u64
+        let point_opt: Option<ba_commands.math.Vec3> = if d[i] == 0.0 {
+            Option.Some(tri[i])
+        } else if d[j] != 0.0 && (d[i] > 0.0) != (d[j] > 0.0) {
+            let t = d[i] / (d[i] - d[j])
+            Option.Some(tri[i].lerp(tri[j], t))
+        } else {
+            Option.None
+        }
+        match point_opt {
+            .Some(point) => {
+                if count < 2u64 {
+                    points[count] = point
+                    count += 1u64
+                }
+            }
+            .None => {}
+        }
+    }
+    if count == 0u64 {
+        return .None
+    }
+    if count == 1u64 {
+        return .Some(([points[0], points[0]], false))
+    }
+    return .Some((points, above && below))
+}
+
+priv fn strict_tri_tri_crossing(
+    a: [ba_commands.math.Vec3; 3],
+    b: [ba_commands.math.Vec3; 3],
+    eps: f64,
+) -> Option<[ba_commands.math.Vec3; 2]> {
+    let na = a[1].sub(a[0]).cross(a[2].sub(a[0]))
+    let nb = b[1].sub(b[0]).cross(b[2].sub(b[0]))
+    let line = na.cross(nb)
+    if line.x == 0.0 && line.y == 0.0 && line.z == 0.0 {
+        return .None
+    }
+    let (in_b, a_straddles) = match crossing_plane_cut(a, b, nb) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let (in_a, b_straddles) = match crossing_plane_cut(b, a, na) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !(a_straddles && b_straddles) {
+        return .None
+    }
+    let base = in_b[0]
+    let t_a0 = line.dot(in_b[0].sub(base))
+    let t_a1 = line.dot(in_b[1].sub(base))
+    let a0 = if t_a0 <= t_a1 { in_b[0] } else { in_b[1] }
+    let a1 = if t_a0 <= t_a1 { in_b[1] } else { in_b[0] }
+    let t_b0 = line.dot(in_a[0].sub(base))
+    let t_b1 = line.dot(in_a[1].sub(base))
+    let b0 = if t_b0 <= t_b1 { in_a[0] } else { in_a[1] }
+    let b1 = if t_b0 <= t_b1 { in_a[1] } else { in_a[0] }
+    let lo = if line.dot(a0.sub(base)) >= line.dot(b0.sub(base)) { a0 } else { b0 }
+    let hi = if line.dot(a1.sub(base)) <= line.dot(b1.sub(base)) { a1 } else { b1 }
+    let t0 = line.dot(lo.sub(base))
+    let t1 = line.dot(hi.sub(base))
+    if t0 > t1 || std.f64.is_nan(t0) || std.f64.is_nan(t1) {
+        return .None
+    }
+    if hi.sub(lo).len() <= eps {
+        return .None
+    }
+    return .Some([lo, hi])
+}
+
 priv fn first_crossing(
     a: Solid,
     b: Solid,
+    eps: f64,
 ) -> Option<(ba_commands.math.Vec3, [ba_commands.math.Vec3; 3], [ba_commands.math.Vec3; 3])> {
     let tree_b = BoxTree.new(b)
     for ia in 0..a.faces.len() {
@@ -1623,18 +1726,12 @@ priv fn first_crossing(
         for k in 0..near.len() {
             let ib = near[k]
             let tb = b.tri(ib)
-            if ba_commands.math.tri_tri_intersect(
-                ta[0], ta[1], ta[2],
-                tb[0], tb[1], tb[2],
-            ) {
-                let res = ba_commands.math.tri_tri_dist_sq(
-                    ta[0], ta[1], ta[2],
-                    tb[0], tb[1], tb[2],
-                )
-                let pa = res.1
-                let pb = res.2
-                let middle = pa.add(pb).scale(0.5)
-                return .Some((middle, ta, tb))
+            match strict_tri_tri_crossing(ta, tb, eps) {
+                .Some(seg) => {
+                    let middle = seg[0].add(seg[1]).scale(0.5)
+                    return .Some((middle, ta, tb))
+                }
+                .None => {}
             }
         }
     }
@@ -2009,7 +2106,7 @@ priv fn closest_distance(a: Solid, b: Solid) -> Option<f64> {
     for ia in 0..a.faces.len() {
         let ta = a.tri(ia)
         let tbounds = Bounds.of_tri(ta[0], ta[1], ta[2])
-        let query = tbounds.pad(best)
+        let query = tbounds.pad(std.f64.sqrt(best))
         let near = Vec.new<u64>()
         tree_b.reach(query, mut near)
         for k in 0..near.len() {
@@ -2091,7 +2188,7 @@ pub fn measure(a: Solid, b: Solid) -> (f64, bool) {
             .None => return separate,
         }
     }
-    let crossing_opt = first_crossing(a, b)
+    let crossing_opt = first_crossing(a, b, eps)
     let has_cross = match crossing_opt {
         .Some(hit) => true,
         .None => false,

@@ -328,7 +328,8 @@ fn apply_local_fluid_track(
 }
 
 fn liquid_frame_name(number: u32) -> str {
-    "frame_${number}.bfluid01"
+    let p6: str = ba_commands.jv.fmt_u64_pad(number.to_u64(), 6u64)
+    "fluid_${p6}.bfluid"
 }
 
 fn apply_local_snow_track(
@@ -398,6 +399,9 @@ pub fn discover_local(
     let snow_tracks: Vec<LocalSnowTrack> = Vec.new<LocalSnowTrack>()
     let liquid01_tracks: Vec<LocalLiquid01Track> = Vec.new<LocalLiquid01Track>()
     let active_volumes: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+
+    // Persisted BASIMSRC snow sources before scene proxy objects (matches 1c545c1b).
+    discover_snow_tracks(e, mut snow_tracks)?
 
     loop {
         let popped: Result<ba_commands.dom.Handle, std.NotFound> = try work.pop()
@@ -1552,33 +1556,88 @@ fn upload_whitewater_pointcloud(
 // Snow / liquid01 apply helpers
 // ---------------------------------------------------------------------------
 
+priv fn snow_track_cache_dir(track_path: str) -> str {
+    match ba_commands.path.extension_lower(track_path.clone()) {
+        "bsnow" => match ba_commands.path.parent(track_path) {
+            .Some(d) => d,
+            .None => "".clone(),
+        },
+        _ => track_path,
+    }
+}
+
+priv fn decode_snow_frame_local(track: LocalSnowTrack, bytes: [u8]) -> Result<ba_commands.codec.sim.BsnowFrame, str> needs { std.sys.Fs } {
+    let hdr = ba_commands.codec.sim.decode_bsnow002_header(bytes)?
+    if (hdr.flags & ba_commands.codec.sim.BSNOW_V2_FLAG_DEDUP) == 0u32 {
+        return ba_commands.codec.sim.decode_bsnow002_inline(bytes)
+    }
+    let cc: u64 = hdr.chunk_count.to_u64()
+    let table_end: u64 = ba_commands.codec.sim.BSNOW_V2_HEADER_SIZE + cc * 36u64
+    if bytes.len() < table_end {
+        return .Err("truncated BSNOW002 chunk table")
+    }
+    let chunks_dir: str = ba_commands.path.join(snow_track_cache_dir(track.path.clone()), SNOW_CHUNK_DIR)
+    let refs: Vec<ba_commands.codec.sim.BsnowChunkRef> = Vec.with_capacity<ba_commands.codec.sim.BsnowChunkRef>(cc)
+    let off: u64 = ba_commands.codec.sim.BSNOW_V2_HEADER_SIZE
+    let i: u64 = 0u64
+    while i < cc {
+        let h: [u8; 32] = [0u8; 32]
+        let j: u64 = 0u64
+        while j < 32u64 {
+            h[j] = bytes[off + j]
+            j = j + 1u64
+        }
+        let len_u32: u32 = bytes[off + 32u64].to_u32()
+            | (bytes[off + 33u64].to_u32() << 8u32)
+            | (bytes[off + 34u64].to_u32() << 16u32)
+            | (bytes[off + 35u64].to_u32() << 24u32)
+        off = off + 36u64
+        let chunk_path: str = ba_commands.path.join(chunks_dir.clone(), snow_chunk_file_name(h))
+        let data: Vec<u8> = match ba_commands.path.read_bytes(chunk_path) {
+            .Ok(b) => b,
+            .Err(_) => return .Err("missing BSNOW002 chunk"),
+        }
+        refs.push(ba_commands.codec.sim.BsnowChunkRef { hash: h, len: len_u32, data: data })
+        i = i + 1u64
+    }
+    ba_commands.codec.sim.decode_bsnow002_with_chunks(bytes, refs.view_of())
+}
+
+priv fn decode_snow_frame_bundle(b: Bundle, sample: ba_commands.farm_abi.sim_bundle.SnowSample, bytes: [u8]) -> Result<ba_commands.codec.sim.BsnowFrame, str> {
+    let hdr = ba_commands.codec.sim.decode_bsnow002_header(bytes)?
+    if (hdr.flags & ba_commands.codec.sim.BSNOW_V2_FLAG_DEDUP) == 0u32 {
+        return ba_commands.codec.sim.decode_bsnow002_inline(bytes)
+    }
+    let raw: [u8] = b.raw.view_of()
+    let refs: Vec<ba_commands.codec.sim.BsnowChunkRef> = Vec.with_capacity<ba_commands.codec.sim.BsnowChunkRef>(sample.chunk_refs.len())
+    let i: u64 = 0u64
+    while i < sample.chunk_refs.len() {
+        let idx: u64 = sample.chunk_refs[i].to_u64()
+        if idx >= b.sim.snow_chunks.len() {
+            return .Err("BASIM001 snow chunk ref out of bounds")
+        }
+        let ch = b.sim.snow_chunks[idx]
+        let (start, end) = ch.span
+        if start > end || end > raw.len() {
+            return .Err("invalid BASIM001 snow chunk span")
+        }
+        let data: Vec<u8> = Vec.with_capacity<u8>(end - start)
+        data.push_bytes(raw[start..end])
+        refs.push(ba_commands.codec.sim.BsnowChunkRef { hash: ch.hash, len: 0u32, data: data })
+        i = i + 1u64
+    }
+    ba_commands.codec.sim.decode_bsnow002_with_chunks(bytes, refs.view_of())
+}
+
 fn apply_snow_frame(
     mut e: ba_commands.dom.NativeEngine,
     track: LocalSnowTrack,
     bytes: [u8],
-) -> Result<(), ba_protocol.CommandError> {
-    // Decode BSNOW002 frame header (dedup chunks are handled by Bundle.bind_frame
-    // via SimIndex.find_snow_chunk).
-    match ba_commands.codec.sim.decode_bsnow002_inline(bytes) {
-        .Ok(frame) => {
-            let frame_number: u32 = frame.frame
-            let positions: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(frame.positions.len())
-            for i in 0..frame.positions.len() {
-                positions.push(frame.positions[i])
-            }
-            let tris: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(frame.indices.len() / 3u64)
-            let ti: u64 = 0u64
-            while ti + 2u64 < frame.indices.len() {
-                tris.push([frame.indices[ti], frame.indices[ti + 1u64], frame.indices[ti + 2u64]])
-                ti = ti + 3u64
-            }
-            if frame.air.len() > 0u64 {
-                upload_snow_air(mut e, track.target_object, frame.air)?;
-            }
-            apply_snow_decoded(mut e, track, frame_number, positions, tris)
-        }
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    match decode_snow_frame_local(track.clone(), bytes) {
+        .Ok(frame) => apply_snow_decoded(mut e, track, frame),
         .Err(msg) => .Err(ba_commands.jv.err_state_hint(
-            "snow decode failed: $msg",
+            "snow decode failed: ${msg}",
             "BSNOW002 caches are required; legacy v1 caches are unsupported.",
         )),
     }
@@ -1591,28 +1650,10 @@ fn apply_snow_frame_from_bundle(
     sample: ba_commands.farm_abi.sim_bundle.SnowSample,
     bytes: [u8],
 ) -> Result<(), ba_protocol.CommandError> {
-    // Provide chunk resolver that reads chunks from this bundle's snow_chunks via
-    // the compressed BCHK payload blocks.
-    match ba_commands.codec.sim.decode_bsnow002_inline(bytes) {
-        .Ok(frame) => {
-            let frame_number: u32 = frame.frame
-            let positions: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(frame.positions.len())
-            for i in 0..frame.positions.len() {
-                positions.push(frame.positions[i])
-            }
-            let tris: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(frame.indices.len() / 3u64)
-            let ti: u64 = 0u64
-            while ti + 2u64 < frame.indices.len() {
-                tris.push([frame.indices[ti], frame.indices[ti + 1u64], frame.indices[ti + 2u64]])
-                ti = ti + 3u64
-            }
-            if frame.air.len() > 0u64 {
-                upload_snow_air(mut e, track.target_object, frame.air)?;
-            }
-            apply_snow_decoded(mut e, track, frame_number, positions, tris)
-        }
+    match decode_snow_frame_bundle(b, sample, bytes) {
+        .Ok(frame) => apply_snow_decoded(mut e, track, frame),
         .Err(msg) => .Err(ba_commands.jv.err_state_hint(
-            "snow decode failed: $msg",
+            "snow decode failed: ${msg}",
             "BSNOW002 caches with dedup chunks require every referenced .bchk.",
         )),
     }
@@ -1621,30 +1662,135 @@ fn apply_snow_frame_from_bundle(
 fn apply_snow_decoded(
     mut e: ba_commands.dom.NativeEngine,
     track: LocalSnowTrack,
-    frame_number: u32,
-    frame_positions: Vec<[f32; 3]>,
-    frame_triangles: Vec<[u32; 3]>,
+    frame: ba_commands.codec.sim.BsnowFrame,
 ) -> Result<(), ba_protocol.CommandError> {
-    if frame_number != track.target_object.len().to_u32() {
-        // no-op sanity check; real mismatch (frame number vs object) is handled by caller
+    let surface_name: str = if track.target_object.len() > 0u64 {
+        track.target_object.clone()
+    } else {
+        "Snow.${track.index}.Surface"
     }
-    // Upload snow surface mesh + air particles into the target proxy object
-    let obj_h: ba_commands.dom.Handle = match e.find(ba_commands.dom.Kind.Object, track.target_object) {
-        .Ok(h) => h,
+    let vcount: u64 = frame.positions.len()
+    if frame.normals.len() != vcount || frame.surface.len() != vcount || frame.indices.len() % 3u64 != 0u64 {
+        return .Err(ba_commands.jv.err_state_hint(
+            "snow mesh '${surface_name}' arrays are inconsistent", ""))
+    }
+    if frame.air.len() > 0u64 {
+        upload_snow_air(mut e, surface_name.clone(), frame.air.view_of())?
+    }
+    let face_count: u64 = frame.indices.len() / 3u64
+    let tris: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(face_count)
+    let corners: Vec<i32> = Vec.with_capacity<i32>(frame.indices.len())
+    let sizes: Vec<i32> = Vec.filled<i32>(face_count, 3i32)
+    let flat_pos: Vec<f32> = Vec.with_capacity<f32>(vcount.saturating_mul(3u64))
+    let pi: u64 = 0u64
+    while pi < vcount {
+        let p = frame.positions[pi]
+        flat_pos.push(p[0u64])
+        flat_pos.push(p[1u64])
+        flat_pos.push(p[2u64])
+        pi = pi + 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < face_count {
+        let i0: u32 = frame.indices[ti * 3u64]
+        let i1: u32 = frame.indices[ti * 3u64 + 1u64]
+        let i2: u32 = frame.indices[ti * 3u64 + 2u64]
+        tris.push([i0, i1, i2])
+        corners.push(i0.to_i32())
+        corners.push(i1.to_i32())
+        corners.push(i2.to_i32())
+        ti = ti + 1u64
+    }
+    let geom: ba_commands.dom.MeshGeometry = ba_commands.dom.MeshGeometry.from_triangles(frame.positions.clone(), tris)
+    match e.find(ba_commands.dom.Kind.Object, surface_name.clone()) {
+        .Ok(obj_h) => match e.mesh_replace_dropping_attrs(obj_h, geom) {
+            .Ok(_) => {},
+            .Err(err) => return .Err(engine_err("mesh replace", err)),
+        },
         .Err(err) => {
-            return .Err(ba_commands.jv.err_state_hint(
-                "snow target '${track.target_object}' not found: ${err.message}", ""))
+            if err.code == ba_commands.dom.BA_ERR_NOT_FOUND {
+                match ba_commands.dom.mesh_upload(mut e, surface_name.clone(), flat_pos.view_of(), corners.view_of(), sizes.view_of(), true) {
+                    .Ok(_) => {},
+                    .Err(err2) => return .Err(engine_err("snow mesh upload", err2)),
+                }
+            } else {
+                return .Err(engine_err("snow mesh object", err))
+            }
+        },
+    }
+    let obj_h: ba_commands.dom.Handle = match e.find(ba_commands.dom.Kind.Object, surface_name.clone()) {
+        .Ok(h) => h,
+        .Err(err) => return .Err(engine_err("snow mesh object", err)),
+    }
+    if vcount > 0u64 {
+        let cap4: u64 = vcount.saturating_mul(4u64)
+        let state_flat: Vec<f32> = Vec.with_capacity<f32>(cap4)
+        let si: u64 = 0u64
+        while si < vcount {
+            let sv = frame.surface[si]
+            state_flat.push(sv[0u64])
+            state_flat.push(sv[1u64])
+            state_flat.push(sv[2u64])
+            state_flat.push(sv[3u64])
+            si = si + 1u64
+        }
+        match e.mesh_attribute_set(obj_h, "snow_state", ba_commands.dom.MeshAttributeDomain.Point, ba_commands.dom.MeshAttributeType.FloatColor, .Floats { data: state_flat }) {
+            .Ok(_) => {},
+            .Err(err) => return .Err(engine_err("snow_state", err)),
+        }
+        if frame.stain.len() == vcount {
+            let stain_flat: Vec<f32> = Vec.with_capacity<f32>(cap4)
+            let si: u64 = 0u64
+            while si < vcount {
+                let sv = frame.stain[si]
+                stain_flat.push(sv[0u64])
+                stain_flat.push(sv[1u64])
+                stain_flat.push(sv[2u64])
+                stain_flat.push(sv[3u64])
+                si = si + 1u64
+            }
+            match e.mesh_attribute_set(obj_h, "snow_stain", ba_commands.dom.MeshAttributeDomain.Point, ba_commands.dom.MeshAttributeType.FloatColor, .Floats { data: stain_flat }) {
+                .Ok(_) => {},
+                .Err(err) => return .Err(engine_err("snow_stain", err)),
+            }
+        }
+        if frame.glaze.len() == vcount {
+            let glaze_flat: Vec<f32> = Vec.with_capacity<f32>(cap4)
+            let si: u64 = 0u64
+            while si < vcount {
+                let g: f32 = frame.glaze[si]
+                glaze_flat.push(g)
+                glaze_flat.push(g)
+                glaze_flat.push(g)
+                glaze_flat.push(g)
+                si = si + 1u64
+            }
+            match e.mesh_attribute_set(obj_h, "snow_glaze", ba_commands.dom.MeshAttributeDomain.Point, ba_commands.dom.MeshAttributeType.FloatColor, .Floats { data: glaze_flat }) {
+                .Ok(_) => {},
+                .Err(err) => return .Err(engine_err("snow_glaze", err)),
+            }
+        }
+        if frame.normals.len() == vcount {
+            let normal_flat: Vec<f32> = Vec.with_capacity<f32>(vcount.saturating_mul(3u64))
+            let si: u64 = 0u64
+            while si < vcount {
+                let n = frame.normals[si]
+                normal_flat.push(n[0u64])
+                normal_flat.push(n[1u64])
+                normal_flat.push(n[2u64])
+                si = si + 1u64
+            }
+            match e.mesh_attribute_set(obj_h, "custom_normal", ba_commands.dom.MeshAttributeDomain.Point, ba_commands.dom.MeshAttributeType.FloatVector, .Floats { data: normal_flat }) {
+                .Ok(_) => {},
+                .Err(err) => return .Err(engine_err("snow custom_normal", err)),
+            }
         }
     }
-    // Surface mesh
-    let positions: Vec<[f32; 3]> = frame_positions
-    let tris: Vec<[u32; 3]> = frame_triangles
-    let geom: ba_commands.dom.MeshGeometry = ba_commands.dom.MeshGeometry.from_triangles(positions, tris)
-    match e.mesh_replace_dropping_attrs(obj_h, geom) {
-        .Ok(_) => {}
-        .Err(err) => return .Err(ba_commands.render_export.fluids.engine_err("mesh replace", err)),
+    let _mat = match ba_commands.physics.fluid.material.ensure_snow_material(mut e, "BA Snow") {
+        .Ok(h) => h,
+        .Err(err) => return .Err(err),
     }
-    // Air particles are uploaded by the caller.
+    bfluid01_assign_material(mut e, obj_h, "BA Snow".clone())?
     .Ok(())
 }
 
@@ -1689,31 +1835,534 @@ fn upload_snow_air(
     .Ok(())
 }
 
+priv const bfluid01_HEADER_LEN: u64 = 48u64
+priv const bfluid01_VERT_CHUNK: u64 = 16384u64
+
+priv struct Bfluid01Mesh {
+    priv positions: Vec<[f32; 3]>
+    priv normals: Vec<[f32; 3]>
+    priv velocities: Vec<[f32; 3]>
+    priv indices: Vec<u32>
+    priv vertex_overflow: bool
+    priv triangle_overflow: bool
+}
+
+priv struct Bfluid01Surface {
+    priv liquid: Bfluid01Mesh
+    priv spray: Option<Bfluid01Mesh>
+    priv wetting: Option<Bfluid01Mesh>
+    priv wetting_mask: Vec<f32>
+}
+
+priv fn read_bfluid01_quant_vec3(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Vec<[f32; 3]>, str> {
+    let count: u64 = c.read_u32_le(data)?.to_u64()
+    if count > data.len() {
+        return .Err("BFLUID01 count overflow")
+    }
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(count)
+    let remaining: u64 = count
+    while remaining > 0u64 {
+        let n: u64 = if remaining > bfluid01_VERT_CHUNK { bfluid01_VERT_CHUNK } else { remaining }
+        let lo: [f32; 3] = [c.read_f32_le(data)?, c.read_f32_le(data)?, c.read_f32_le(data)?]
+        let hi: [f32; 3] = [c.read_f32_le(data)?, c.read_f32_le(data)?, c.read_f32_le(data)?]
+        let a0: u64 = 0u64
+        while a0 < 3u64 {
+            if !std.f32.is_finite(lo[a0]) || !std.f32.is_finite(hi[a0]) || lo[a0] > hi[a0] {
+                return .Err("invalid BFLUID01 chunk bounds")
+            }
+            a0 = a0 + 1u64
+        }
+        let span: [f32; 3] = [
+            (hi[0u64] - lo[0u64]) / 65535.0f32,
+            (hi[1u64] - lo[1u64]) / 65535.0f32,
+            (hi[2u64] - lo[2u64]) / 65535.0f32,
+        ]
+        let base: u64 = out.len()
+        let zi: u64 = 0u64
+        while zi < n {
+            out.push([0.0f32, 0.0f32, 0.0f32])
+            zi = zi + 1u64
+        }
+        let a: u64 = 0u64
+        while a < 3u64 {
+            let plane: Vec<u8> = c.bytes(data, n * 2u64)?
+            let pv = plane.view_of()
+            let i: u64 = 0u64
+            while i < n {
+                let q: u16 = std.bytes.load_u16_le(pv, i * 2u64)
+                let item: [f32; 3] = out[base + i]
+                item[a] = lo[a] + q.to_f32() * span[a]
+                out[base + i] = item
+                i = i + 1u64
+            }
+            a = a + 1u64
+        }
+        remaining = remaining - n
+    }
+    .Ok(out)
+}
+
+priv fn read_bfluid01_mesh(mut c: ba_commands.jv.BinCursor, data: [u8]) -> Result<Bfluid01Mesh, str> {
+    let flags: u8 = c.read_u8(data)?
+    let _active_cells: u32 = c.read_u32_le(data)?
+    let _extract_ms: f64 = c.read_f64_le(data)?
+    let positions: Vec<[f32; 3]> = read_bfluid01_quant_vec3(mut c, data)?
+    let n_count: u64 = c.read_u32_le(data)?.to_u64()
+    if n_count != positions.len() {
+        return .Err("BFLUID01 normal count mismatch")
+    }
+    if n_count > data.len() / 4u64 + 1u64 {
+        return .Err("BFLUID01 normal overflow")
+    }
+    let nb: Vec<u8> = c.bytes(data, n_count * 4u64)?
+    let nbv = nb.view_of()
+    let normals: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n_count)
+    let i: u64 = 0u64
+    while i < n_count {
+        let qx: i16 = std.bytes.load_i16_le(nbv, i * 4u64)
+        let qy: i16 = std.bytes.load_i16_le(nbv, i * 4u64 + 2u64)
+        normals.push(ba_commands.codec.meshopt.oct16_decode(qx, qy))
+        i = i + 1u64
+    }
+    let velocities: Vec<[f32; 3]> = read_bfluid01_quant_vec3(mut c, data)?
+    if velocities.len() != positions.len() {
+        return .Err("BFLUID01 velocity count mismatch")
+    }
+    let icount: u64 = c.read_u32_le(data)?.to_u64()
+    if icount > data.len() / 4u64 + 1u64 {
+        return .Err("BFLUID01 index overflow")
+    }
+    let ib: Vec<u8> = c.bytes(data, icount * 4u64)?
+    let ibv = ib.view_of()
+    let indices: Vec<u32> = Vec.with_capacity<u32>(icount)
+    let prev: i64 = 0i64
+    let j: u64 = 0u64
+    while j < icount {
+        let b0: u32 = ibv[j].to_u32()
+        let b1: u32 = ibv[icount + j].to_u32()
+        let b2: u32 = ibv[2u64 * icount + j].to_u32()
+        let b3: u32 = ibv[3u64 * icount + j].to_u32()
+        let encoded: u32 = b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+        let d32: i32 = ba_commands.codec.meshopt.unzigzag_u32(encoded)
+        prev = prev + d32.to_i64()
+        if prev < 0i64 {
+            return .Err("corrupt BFLUID01 index")
+        }
+        if prev >= positions.len().to_i64() {
+            return .Err("BFLUID01 index out of range")
+        }
+        indices.push(prev.to_u32())
+        j = j + 1u64
+    }
+    .Ok(Bfluid01Mesh {
+        positions: positions,
+        normals: normals,
+        velocities: velocities,
+        indices: indices,
+        vertex_overflow: (flags & 1u8) != 0u8,
+        triangle_overflow: (flags & 2u8) != 0u8,
+    })
+}
+
+priv fn decode_bfluid01_surface(bytes: [u8], expected_frame: u32) -> Result<Bfluid01Surface, str> {
+    if bytes.len() < bfluid01_HEADER_LEN {
+        return .Err("truncated BFLUID01 header")
+    }
+    if !ba_commands.jv.bytes_starts_with(bytes, b"BFLUID01") {
+        return .Err("bad BFLUID01 magic")
+    }
+    let version: u32 = std.bytes.load_u32_le(bytes, 8u64)
+    if version != 1u32 {
+        return .Err("unsupported BFLUID01 version ${version}")
+    }
+    let flags: u32 = std.bytes.load_u32_le(bytes, 12u64)
+    if (flags & 0xFFFFFFFCu32) != 0u32 || (flags & 1u32) == 0u32 {
+        return .Err("unsupported BFLUID01 flags ${flags}")
+    }
+    let frame: u32 = std.bytes.load_u32_le(bytes, 16u64)
+    if frame != expected_frame {
+        return .Err("cached BFLUID01 frame ${frame} != expected ${expected_frame}")
+    }
+    let raw_len: u64 = std.bytes.load_u64_le(bytes, 24u64)
+    let payload: [u8] = bytes[bfluid01_HEADER_LEN..bytes.len()]
+    let digest: [u8; 32] = std.hash.blake3(payload)
+    let di: u64 = 0u64
+    while di < 16u64 {
+        if digest[di] != bytes[32u64 + di] {
+            return .Err("BFLUID01 checksum mismatch")
+        }
+        di = di + 1u64
+    }
+    let raw: Vec<u8> = if (flags & 2u32) != 0u32 {
+        let dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(payload, raw_len)
+        match dec_res {
+            .Ok(v) => {
+                if v.len() != raw_len {
+                    return .Err("BFLUID01 raw length mismatch")
+                }
+                v
+            },
+            .Err(_) => return .Err("invalid BFLUID01 zstd stream"),
+        }
+    } else {
+        if payload.len() != raw_len {
+            return .Err("BFLUID01 raw length mismatch")
+        }
+        let v: Vec<u8> = Vec.with_capacity<u8>(payload.len())
+        v.push_bytes(payload)
+        v
+    }
+    let body: [u8] = raw.view_of()
+    let r = ba_commands.jv.BinCursor.new()
+    let presence: u8 = r.read_u8(body)?
+    let liquid: Bfluid01Mesh = read_bfluid01_mesh(mut r, body)?
+    let spray: Option<Bfluid01Mesh> = .None
+    if (presence & 1u8) != 0u8 {
+        spray = .Some(read_bfluid01_mesh(mut r, body)?)
+    }
+    let wet: Option<Bfluid01Mesh> = .None
+    let mask: Vec<f32> = Vec.new<f32>()
+    if (presence & 2u8) != 0u8 {
+        wet = .Some(read_bfluid01_mesh(mut r, body)?)
+        let count: u64 = r.read_u32_le(body)?.to_u64()
+        if count > body.len() / 2u64 + 1u64 {
+            return .Err("BFLUID01 wetting mask overflow")
+        }
+        let mb: Vec<u8> = r.bytes(body, count * 2u64)?
+        let mbv = mb.view_of()
+        let mi: u64 = 0u64
+        while mi < count {
+            let q: u16 = std.bytes.load_u16_le(mbv, mi * 2u64)
+            mask.push(q.to_f32() / 65535.0f32)
+            mi = mi + 1u64
+        }
+    }
+    if r.pos != body.len() {
+        return .Err("trailing bytes in BFLUID01 payload")
+    }
+    .Ok(Bfluid01Surface {
+        liquid: liquid,
+        spray: spray,
+        wetting: wet,
+        wetting_mask: mask,
+    })
+}
+
+fn bfluid01_remove_attr_if_present(
+    mut e: ba_commands.dom.NativeEngine,
+    obj_h: ba_commands.dom.Handle,
+    name: str,
+) -> Result<(), ba_protocol.CommandError> {
+    let attrs = match e.mesh_attributes(obj_h) {
+        .Ok(v) => v,
+        .Err(_) => return .Ok(()),
+    }
+    let has: bool = false
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        if attrs[i].name == name {
+            has = true
+            break
+        }
+        i = i + 1u64
+    }
+    if has {
+        match e.mesh_attribute_remove(obj_h, name) {
+            .Ok(_) => {},
+            .Err(err) => return .Err(engine_err("remove mesh attribute", err)),
+        }
+    }
+    .Ok(())
+}
+
+fn bfluid01_assign_material(
+    mut e: ba_commands.dom.NativeEngine,
+    obj_h: ba_commands.dom.Handle,
+    material_name: str,
+) -> Result<(), ba_protocol.CommandError> {
+    if material_name.len() == 0u64 {
+        return .Ok(())
+    }
+    let mat_h: ba_commands.dom.Handle = match e.find(ba_commands.dom.Kind.Material, material_name) {
+        .Ok(h) => h,
+        .Err(_) => return .Ok(()),
+    }
+    let slots = match e.material_slots(obj_h) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(engine_err("material slots", err)),
+    }
+    if slots.len() == 0u64 {
+        match e.append_material(obj_h, mat_h) {
+            .Ok(_) => {},
+            .Err(err) => return .Err(engine_err("append material", err)),
+        }
+    } else {
+        let need_set: bool = match slots[0] {
+            .Some(current) => current != mat_h,
+            .None => true,
+        }
+        if need_set {
+            match e.set_material_slot(obj_h, 0u64, .Some(mat_h)) {
+                .Ok(_) => {},
+                .Err(err) => return .Err(engine_err("set material slot", err)),
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn bfluid01_clear_mesh(
+    mut e: ba_commands.dom.NativeEngine,
+    name: str,
+) -> Result<(), ba_protocol.CommandError> {
+    match e.find(ba_commands.dom.Kind.Object, name) {
+        .Ok(obj_h) => match e.mesh_replace_dropping_attrs(obj_h, ba_commands.dom.MeshGeometry.empty()) {
+            .Ok(_) => {},
+            .Err(err) => return .Err(engine_err("clear mesh", err)),
+        },
+        .Err(_) => {},
+    }
+    .Ok(())
+}
+
+fn bfluid01_upload_mesh(
+    mut e: ba_commands.dom.NativeEngine,
+    name: str,
+    mesh: Bfluid01Mesh,
+    material_name: str,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let vcount: u64 = mesh.positions.len()
+    if mesh.indices.len() % 3u64 != 0u64 {
+        return .Err(ba_commands.jv.err_state_hint(
+            "mesh '${name}' index count is not a multiple of 3", ""))
+    }
+    let face_count: u64 = mesh.indices.len() / 3u64
+    let tris: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(face_count)
+    let corners: Vec<i32> = Vec.with_capacity<i32>(mesh.indices.len())
+    let sizes: Vec<i32> = Vec.filled<i32>(face_count, 3i32)
+    let flat_pos: Vec<f32> = Vec.with_capacity<f32>(vcount.saturating_mul(3u64))
+    let pi: u64 = 0u64
+    while pi < vcount {
+        let p = mesh.positions[pi]
+        flat_pos.push(p[0u64])
+        flat_pos.push(p[1u64])
+        flat_pos.push(p[2u64])
+        pi = pi + 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < face_count {
+        let i0: u32 = mesh.indices[ti * 3u64]
+        let i1: u32 = mesh.indices[ti * 3u64 + 1u64]
+        let i2: u32 = mesh.indices[ti * 3u64 + 2u64]
+        tris.push([i0, i1, i2])
+        corners.push(i0.to_i32())
+        corners.push(i1.to_i32())
+        corners.push(i2.to_i32())
+        ti = ti + 1u64
+    }
+    let geom: ba_commands.dom.MeshGeometry = ba_commands.dom.MeshGeometry.from_triangles(mesh.positions.clone(), tris)
+    match e.find(ba_commands.dom.Kind.Object, name.clone()) {
+        .Ok(obj_h) => match e.mesh_replace_dropping_attrs(obj_h, geom) {
+            .Ok(_) => {},
+            .Err(err) => return .Err(engine_err("mesh replace", err)),
+        },
+        .Err(err) => {
+            if err.code == ba_commands.dom.BA_ERR_NOT_FOUND {
+                match ba_commands.dom.mesh_upload(mut e, name.clone(), flat_pos.view_of(), corners.view_of(), sizes.view_of(), true) {
+                    .Ok(_) => {},
+                    .Err(err2) => return .Err(engine_err("mesh upload", err2)),
+                }
+            } else {
+                return .Err(engine_err("find mesh object", err))
+            }
+        },
+    }
+    let obj_h: ba_commands.dom.Handle = match e.find(ba_commands.dom.Kind.Object, name) {
+        .Ok(h) => h,
+        .Err(err) => return .Err(engine_err("mesh object", err)),
+    }
+    match e.set_json(obj_h, "location", ba_commands.jv.f32_3_v([0.0f32, 0.0f32, 0.0f32])) {
+        .Ok(_) => {},
+        .Err(err) => return .Err(engine_err("mesh location", err)),
+    }
+    match e.set_json(obj_h, "rotation_euler", ba_commands.jv.f32_3_v([0.0f32, 0.0f32, 0.0f32])) {
+        .Ok(_) => {},
+        .Err(err) => return .Err(engine_err("mesh rotation", err)),
+    }
+    match e.set_json(obj_h, "scale", ba_commands.jv.f32_3_v([1.0f32, 1.0f32, 1.0f32])) {
+        .Ok(_) => {},
+        .Err(err) => return .Err(engine_err("mesh scale", err)),
+    }
+    if vcount > 0u64 {
+        if mesh.normals.len() == vcount {
+            let flat: Vec<f32> = Vec.with_capacity<f32>(vcount.saturating_mul(3u64))
+            let i: u64 = 0u64
+            while i < vcount {
+                let n = mesh.normals[i]
+                flat.push(n[0u64])
+                flat.push(n[1u64])
+                flat.push(n[2u64])
+                i = i + 1u64
+            }
+            match e.mesh_attribute_set(obj_h, "custom_normal", ba_commands.dom.MeshAttributeDomain.Point, ba_commands.dom.MeshAttributeType.FloatVector, .Floats { data: flat }) {
+                .Ok(_) => {},
+                .Err(err) => return .Err(engine_err("mesh custom_normal", err)),
+            }
+        } else {
+            bfluid01_remove_attr_if_present(mut e, obj_h, "custom_normal")?
+        }
+        if mesh.velocities.len() == vcount {
+            let flat: Vec<f32> = Vec.with_capacity<f32>(vcount.saturating_mul(3u64))
+            let i: u64 = 0u64
+            while i < vcount {
+                let v = mesh.velocities[i]
+                flat.push(v[0u64])
+                flat.push(v[1u64])
+                flat.push(v[2u64])
+                i = i + 1u64
+            }
+            match e.mesh_attribute_set(obj_h, "velocity", ba_commands.dom.MeshAttributeDomain.Point, ba_commands.dom.MeshAttributeType.FloatVector, .Floats { data: flat }) {
+                .Ok(_) => {},
+                .Err(err) => return .Err(engine_err("mesh velocity", err)),
+            }
+        } else {
+            bfluid01_remove_attr_if_present(mut e, obj_h, "velocity")?
+        }
+    }
+    bfluid01_assign_material(mut e, obj_h, material_name)?
+    .Ok(obj_h)
+}
+
+priv fn bfluid01_lookup_materials(e: ba_commands.dom.NativeEngine, index: u32) -> (str, str, str) {
+    match e.active_scene() {
+        .Ok(scene) => match e.idprop_get_bytes(scene, ba_commands.state.SIM_SOURCES_PROP) {
+            .Ok(bytes) => match ba_commands.state.BasimsrcDoc.decode_real(bytes.view_of()) {
+                .Ok(doc) => {
+                    let i: u64 = 0u64
+                    while i < doc.liquids.len() {
+                        let l = doc.liquids[i]
+                        if l.index == index {
+                            return (l.body_material.clone(), l.spray_material.clone(), l.pool_material.clone())
+                        }
+                        i = i + 1u64
+                    }
+                },
+                .Err(_) => {},
+            },
+            .Err(_) => {},
+        },
+        .Err(_) => {},
+    }
+    ("".clone(), "".clone(), "".clone())
+}
+
+pub fn apply_bfluid01_dir_frame(
+    mut e: ba_commands.dom.NativeEngine,
+    cache_dir: str,
+    index: u32,
+    frame: i32,
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let number: u32 = std.num.max(frame, 0).to_u32()
+    let filename: str = liquid_frame_name(number)
+    let p: str = ba_commands.path.join(cache_dir.clone(), filename)
+    let bytes: Vec<u8> = match ba_commands.path.read_bytes(p.clone()) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(ba_commands.jv.err_io("read BFLUID01 frame", p, err)),
+    }
+    let mats: (str, str, str) = bfluid01_lookup_materials(e, index)
+    let local = LocalLiquid01Track {
+        index: index,
+        path: cache_dir.clone(),
+        fps: 24.0f32,
+        body_material: mats.0.clone(),
+        spray_material: mats.1.clone(),
+        pool_material: mats.2.clone(),
+    }
+    apply_bfluid01_frame(mut e, local, bytes.view_of(), number)
+}
+
+priv fn bfluid01_file_has_magic(path: str) -> bool needs { std.sys.Fs } {
+    if !ba_commands.path.is_file(path.clone()) {
+        return false
+    }
+    match ba_commands.path.read_bytes(path) {
+        .Ok(b) => b.len() >= 8u64 && ba_commands.jv.bytes_starts_with(b.view_of(), b"BFLUID01"),
+        .Err(_) => false,
+    }
+}
+
+pub fn is_bfluid01_dir(dir: str, frame: i32) -> bool needs { std.sys.Fs } {
+    let number: u32 = std.num.max(frame, 0).to_u32()
+    let current: str = ba_commands.path.join(dir.clone(), liquid_frame_name(number))
+    if bfluid01_file_has_magic(current) {
+        return true
+    }
+    let first: str = ba_commands.path.join(dir, "fluid_000001.bfluid")
+    bfluid01_file_has_magic(first)
+}
+
 fn apply_bfluid01_frame(
     mut e: ba_commands.dom.NativeEngine,
     track: LocalLiquid01Track,
     bytes: [u8],
     number: u32,
 ) -> Result<(), ba_protocol.CommandError> {
-    // BFLUID01 is the legacy single-file liquid cache. It was superseded by
-    // BFLD v2 and is rejected by Baku 5.3 parity. Play back via v2 only.
-    if bytes.len() >= 8u64 {
-        let magic: [u8; 8] = [
-            bytes[0u8], bytes[1u8], bytes[2u8], bytes[3u8],
-            bytes[4u8], bytes[5u8], bytes[6u8], bytes[7u8],
-        ]
-        if magic == b"BFLUID01" {
-            return .Err(ba_commands.jv.err_state_hint(
-                "unsupported BFLUID01 liquid cache (frame ${number})",
-                "Baku 5.3+ writes BFLD v2; regenerate the liquid01 cache.",
-            ))
-        }
+    let surface: Bfluid01Surface = match decode_bfluid01_surface(bytes, number) {
+        .Ok(s) => s,
+        .Err(msg) => return .Err(ba_commands.jv.err_state_hint(
+            "BFLUID01 decode failed (frame ${number}): ${msg}",
+            "Regenerate the liquid01 cache; every frame must be a valid BFLUID01 payload.",
+        )),
     }
-    let _ = track
-    .Err(ba_commands.jv.err_state_hint(
-        "BFLUID01 liquid caches are not supported in Blood 0.0.30",
-        "Regenerate with a BFLD v2 compatible solver; legacy v1 caches are rejected.",
-    ))
+    if surface.liquid.vertex_overflow || surface.liquid.triangle_overflow {
+        return .Err(ba_commands.jv.err_state_hint(
+            "truncated fluid mesh at frame ${number}", ""))
+    }
+    let liq_name: str = "Fluid.${track.index}.Liquid"
+    if surface.liquid.indices.len() == 0u64 {
+        bfluid01_clear_mesh(mut e, liq_name)?
+    } else {
+        let _ = bfluid01_upload_mesh(mut e, liq_name, surface.liquid.clone(), track.body_material.clone())?
+    }
+    let spray_name: str = "Fluid.${track.index}.Spray"
+    match surface.spray.clone() {
+        .Some(spray) => {
+            if spray.indices.len() == 0u64 {
+                bfluid01_clear_mesh(mut e, spray_name)?
+            } else {
+                let _ = bfluid01_upload_mesh(mut e, spray_name, spray, track.spray_material.clone())?
+            }
+        },
+        .None => bfluid01_clear_mesh(mut e, spray_name)?,
+    }
+    let wet_name: str = "Fluid.${track.index}.Wetting.0"
+    match surface.wetting.clone() {
+        .Some(wet) => {
+            if wet.indices.len() == 0u64 {
+                bfluid01_clear_mesh(mut e, wet_name)?
+            } else {
+                let obj_h: ba_commands.dom.Handle = bfluid01_upload_mesh(mut e, wet_name, wet.clone(), track.pool_material.clone())?
+                if surface.wetting_mask.len() == wet.positions.len() {
+                    let flat: Vec<f32> = Vec.with_capacity<f32>(surface.wetting_mask.len())
+                    let mi: u64 = 0u64
+                    while mi < surface.wetting_mask.len() {
+                        flat.push(surface.wetting_mask[mi])
+                        mi = mi + 1u64
+                    }
+                    match e.mesh_attribute_set(obj_h, "wet_mask", ba_commands.dom.MeshAttributeDomain.Point, ba_commands.dom.MeshAttributeType.Float, .Floats { data: flat }) {
+                        .Ok(_) => {},
+                        .Err(err) => return .Err(engine_err("mesh wet_mask", err)),
+                    }
+                    match e.set_json(obj_h, "visible_shadow", ba_commands.jv.bool_v(false)) {
+                        .Ok(_) => {},
+                        .Err(err) => return .Err(engine_err("mesh visible_shadow", err)),
+                    }
+                }
+            }
+        },
+        .None => bfluid01_clear_mesh(mut e, wet_name)?,
+    }
+    .Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1861,7 +2510,7 @@ fn resolve_sim_path(raw: str, base: str) -> Option<str> {
     }
 }
 
-fn snow_frame_path(resolved: str, frame: i32) -> Result<str, str> {
+fn snow_frame_path(resolved: str, frame: i32) -> Result<str, str> needs { std.sys.Fs } {
     let is_direct: bool = match ba_commands.path.extension_lower(resolved) {
         "bsnow" => true,
         _ => false,
@@ -1869,11 +2518,20 @@ fn snow_frame_path(resolved: str, frame: i32) -> Result<str, str> {
     if is_direct {
         numbered(resolved, frame)
     } else {
-        let prefix: str = "frame_"
         let f: u32 = std.num.max(frame, 0).to_u32()
-        let padded: str = ba_commands.jv.fmt_u64_pad(f.to_u64(), 4u64)
-        let name: str = "${prefix}${padded}.${BSNOW_EXT}"
-        .Ok(ba_commands.path.join(resolved, name))
+        let p6: str = ba_commands.jv.fmt_u64_pad(f.to_u64(), 6u64)
+        let p4: str = ba_commands.jv.fmt_u64_pad(f.to_u64(), 4u64)
+        let canon_name: str = "snow_${p6}.${BSNOW_EXT}"
+        let legacy_name: str = "frame_${p4}.${BSNOW_EXT}"
+        let canon_path: str = ba_commands.path.join(resolved.clone(), canon_name)
+        if ba_commands.path.exists(canon_path.clone()) {
+            return .Ok(canon_path)
+        }
+        let legacy_path: str = ba_commands.path.join(resolved, legacy_name)
+        if ba_commands.path.exists(legacy_path.clone()) {
+            return .Ok(legacy_path)
+        }
+        .Ok(canon_path)
     }
 }
 
@@ -1957,29 +2615,37 @@ fn map_sample_frame(frames: Option<Vec<i32>>, frame: i32) -> Option<i32> {
 
 fn sequence_sample_path(dir: str, layer_u8: u8, frame: i32) -> Option<str> needs { std.sys.Fs } {
     let f: u32 = std.num.max(frame, 0).to_u32()
-    let padded: str = ba_commands.jv.fmt_u64_pad(f.to_u64(), 4u64)
+    let p6: str = ba_commands.jv.fmt_u64_pad(f.to_u64(), 6u64)
+    let p4: str = ba_commands.jv.fmt_u64_pad(f.to_u64(), 4u64)
     let primary_prefix: str = if layer_u8 == LAYER_SPRAY {
         "spray_"
     } else if layer_u8 == LAYER_WETTING {
         "wetting_"
     } else {
-        "frame_"
+        "fluid_"
     }
     let candidates: Vec<str> = Vec.new<str>()
     candidates.push(primary_prefix.clone())
-    candidates.push("fluid_")
+    if primary_prefix != "fluid_" {
+        candidates.push("fluid_")
+    }
+    if primary_prefix != "spray_" {
+        candidates.push("spray_")
+    }
     candidates.push("frame_")
-    candidates.push("spray_")
     candidates.push("foam_")
     candidates.push("bubble_")
-    for i in 0..candidates.len() {
-        let name: str = "${candidates[i]}${padded}.${BFLUID_EXT}"
-        let candidate: str = ba_commands.path.join(dir, name)
-        if ba_commands.path.exists(candidate) {
-            return .Some(candidate)
+    for wi in 0..2u64 {
+        let padded: str = if wi == 0u64 { p6.clone() } else { p4.clone() }
+        for i in 0..candidates.len() {
+            let name: str = "${candidates[i]}${padded}.${BFLUID_EXT}"
+            let candidate: str = ba_commands.path.join(dir.clone(), name)
+            if ba_commands.path.exists(candidate.clone()) {
+                return .Some(candidate)
+            }
         }
     }
-    let fallback_name: str = "${primary_prefix}${padded}.${BFLUID_EXT}"
+    let fallback_name: str = "${primary_prefix}${p6}.${BFLUID_EXT}"
     .Some(ba_commands.path.join(dir, fallback_name))
 }
 
@@ -2028,27 +2694,37 @@ fn unindexed_sample_path(path: str, direct: bool, layer_u8: u8, frame: i32) -> O
         }
     } else {
         let f: u32 = std.num.max(frame, 0).to_u32()
+        let p6: str = ba_commands.jv.fmt_u64_pad(f.to_u64(), 6u64)
+        let p4: str = ba_commands.jv.fmt_u64_pad(f.to_u64(), 4u64)
         let primary_prefix: str = if layer_u8 == LAYER_SPRAY {
             "spray_"
+        } else if layer_u8 == LAYER_WETTING {
+            "wetting_"
         } else {
-            "frame_"
+            "fluid_"
         }
-        let padded: str = ba_commands.jv.fmt_u64_pad(f.to_u64(), 4u64)
         let candidates: Vec<str> = Vec.new<str>()
         candidates.push(primary_prefix.clone())
-        candidates.push("fluid_")
+        if primary_prefix != "fluid_" {
+            candidates.push("fluid_")
+        }
+        if primary_prefix != "spray_" {
+            candidates.push("spray_")
+        }
         candidates.push("frame_")
-        candidates.push("spray_")
         candidates.push("foam_")
         candidates.push("bubble_")
-        for i in 0..candidates.len() {
-            let name: str = "${candidates[i]}${padded}.${BFLUID_EXT}"
-            let candidate: str = ba_commands.path.join(path, name)
-            if ba_commands.path.exists(candidate) {
-                return .Some(candidate)
+        for wi in 0..2u64 {
+            let padded: str = if wi == 0u64 { p6.clone() } else { p4.clone() }
+            for i in 0..candidates.len() {
+                let name: str = "${candidates[i]}${padded}.${BFLUID_EXT}"
+                let candidate: str = ba_commands.path.join(path.clone(), name)
+                if ba_commands.path.exists(candidate.clone()) {
+                    return .Some(candidate)
+                }
             }
         }
-        let fallback_name: str = "${primary_prefix}${padded}.${BFLUID_EXT}"
+        let fallback_name: str = "${primary_prefix}${p6}.${BFLUID_EXT}"
         .Some(ba_commands.path.join(path, fallback_name))
     }
 }
@@ -2253,15 +2929,86 @@ fn discover_volume_sources(
     .Ok(())
 }
 
+priv fn read_basimsrc_doc(e: ba_commands.dom.NativeEngine) -> Result<Option<ba_commands.state.BasimsrcDoc>, ba_protocol.CommandError> {
+    let scene = match e.active_scene() {
+        .Ok(h) => h,
+        .Err(_) => return .Ok(.None),
+    }
+    match e.idprop_get_bytes(scene, ba_commands.state.SIM_SOURCES_PROP) {
+        .Ok(bytes) => match ba_commands.state.BasimsrcDoc.decode_real(bytes.view_of()) {
+            .Ok(doc) => .Ok(.Some(doc)),
+            .Err(msg) => .Err(ba_commands.jv.err_state_hint(
+                "BASIMSRC decode failed: ${msg}", "")),
+        },
+        .Err(_) => .Ok(.None),
+    }
+}
+
+priv fn sim_sources_base_dir(e: ba_commands.dom.NativeEngine) -> str {
+    let fp: str = e.file_path()
+    if fp.len() == 0u64 {
+        return "".clone()
+    }
+    ba_commands.path.parent_or_empty(fp)
+}
+
+fn discover_snow_tracks(
+    e: ba_commands.dom.NativeEngine,
+    mut tracks: Vec<LocalSnowTrack>,
+) -> Result<(), ba_protocol.CommandError> {
+    let doc_opt: Option<ba_commands.state.BasimsrcDoc> = read_basimsrc_doc(e)?
+    let .Some(doc) = doc_opt else { return .Ok(()) }
+    let base: str = sim_sources_base_dir(e)
+    let i: u64 = 0u64
+    while i < doc.snow.len() {
+        let s = doc.snow[i]
+        let resolved: str = match resolve_sim_path(s.cache_dir.clone(), base.clone()) {
+            .Some(p) => p,
+            .None => return .Err(ba_commands.jv.err_state_hint(
+                "cannot resolve snow cache '${s.cache_dir}'", "")),
+        }
+        tracks.push(LocalSnowTrack {
+            index: s.index,
+            target_object: "".clone(),
+            path: resolved,
+            fps: s.fps,
+            show_powder_mesh: s.show_powder_mesh,
+            mist_density: s.mist_density,
+            mist_cell: s.mist_cell,
+            snow_material: s.snow_material.clone(),
+            flake_material: s.flake_material.clone(),
+            powder_material: s.powder_material.clone(),
+        })
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
 fn discover_liquid01_tracks(
     e: ba_commands.dom.NativeEngine,
     mut tracks: Vec<LocalLiquid01Track>
 ) -> Result<(), ba_protocol.CommandError> {
-    // Persisted BASIMSRC discovery for BFLUID01 sources is checked by the
-    // farm ABM layer. Here we surface nothing extra — the local BFLUID01 path
-    // is rejected at bind time.
-    let _ = e
-    let _ = tracks
+    let doc_opt: Option<ba_commands.state.BasimsrcDoc> = read_basimsrc_doc(e)?
+    let .Some(doc) = doc_opt else { return .Ok(()) }
+    let base: str = sim_sources_base_dir(e)
+    let i: u64 = 0u64
+    while i < doc.liquids.len() {
+        let l = doc.liquids[i]
+        let resolved: str = match resolve_sim_path(l.cache_dir.clone(), base.clone()) {
+            .Some(p) => p,
+            .None => return .Err(ba_commands.jv.err_state_hint(
+                "cannot resolve liquid01 cache '${l.cache_dir}'", "")),
+        }
+        tracks.push(LocalLiquid01Track {
+            index: l.index,
+            path: resolved,
+            fps: l.fps,
+            body_material: l.body_material.clone(),
+            spray_material: l.spray_material.clone(),
+            pool_material: l.pool_material.clone(),
+        })
+        i = i + 1u64
+    }
     .Ok(())
 }
 

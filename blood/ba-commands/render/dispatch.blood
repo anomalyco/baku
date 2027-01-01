@@ -192,6 +192,10 @@ priv fn route(
     if use_executor(ctx, op, params) {
         return ba_commands.render_executor.dispatch(mut ctx, op, params, Option.None)
     }
+    if !ctx.state.render_replica && ctx.state.active_remote_scene(ctx.engine).is_none() {
+        ctx.state.inputs.refresh(ctx.engine)?
+        ctx.state.inputs.verify(ctx.engine)?
+    }
     match op {
         .Frame => ba_commands.render.frame.handle_frame(mut ctx, params),
         .Sheet => ba_commands.render.sheet.handle_contact_sheet(mut ctx, params),

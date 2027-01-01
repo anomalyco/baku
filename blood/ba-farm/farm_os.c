@@ -1538,9 +1538,20 @@ static int win_wput_utf8(const wchar_t *w, size_t wlen,
     return 0;
 }
 
+static void win_invalid_parameter_noop(const wchar_t *expression, const wchar_t *function,
+                                       const wchar_t *file, unsigned int line, uintptr_t reserved) {
+    (void)expression; (void)function; (void)file; (void)line; (void)reserved;
+}
+
 static HANDLE win_fd_handle(int32_t fd) {
     if (fd < 0) return INVALID_HANDLE_VALUE;
-    return (HANDLE)_get_osfhandle(fd);
+    _invalid_parameter_handler prev = _set_thread_local_invalid_parameter_handler(win_invalid_parameter_noop);
+    intptr_t raw = _get_osfhandle(fd);
+    (void)_set_thread_local_invalid_parameter_handler(prev);
+    if (raw == -1 || raw == 0) return INVALID_HANDLE_VALUE;
+    HANDLE h = (HANDLE)raw;
+    if (h == INVALID_HANDLE_VALUE || h == NULL) return INVALID_HANDLE_VALUE;
+    return h;
 }
 
 static int win_fd_from_handle(HANDLE h) {
@@ -1977,6 +1988,10 @@ int32_t ba_fos_fd_close(int32_t fd) {
         SOCKET s = (SOCKET)(uintptr_t)win_fd_handle(fd);
         if (closesocket(s) == SOCKET_ERROR) return err_ret(WSAGetLastError());
         return 0;
+    }
+    if (win_fd_handle(fd) == INVALID_HANDLE_VALUE) {
+        g_err = EBADF;
+        return -1;
     }
     if (_close(fd) != 0) return err_ret(errno);
     return 0;

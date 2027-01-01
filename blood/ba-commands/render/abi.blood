@@ -96,6 +96,10 @@ priv fn abi_current_frame(e: ba_commands.dom.NativeEngine) -> i32 {
 }
 
 pub fn resolve_camera(e: ba_commands.dom.NativeEngine, requested: Option<str>) -> Result<(Option<str>, str, bool), ba_protocol.CommandError> {
+    resolve_camera_at(e, requested, abi_current_frame(e))
+}
+
+pub fn resolve_camera_at(e: ba_commands.dom.NativeEngine, requested: Option<str>, cur_frame: i32) -> Result<(Option<str>, str, bool), ba_protocol.CommandError> {
     match requested {
         .Some(req) => {
             match e.find(ba_commands.dom.Kind.Object, req) {
@@ -114,16 +118,17 @@ pub fn resolve_camera(e: ba_commands.dom.NativeEngine, requested: Option<str>) -
                     }
                 }
                 .Err(_) => {
+                    let det = ba_commands.jv.obj()
+                    ba_commands.jv.set(mut det, "camera", ba_commands.jv.str_v(req.clone()))
                     return .Err(ba_commands.jv.err_not_found_hint(
                         "Camera '${req}' not found",
                         "Pass a camera object name (scene.inspect lists objects), or omit 'camera' to render through the scene camera.",
-                    ))
+                    ).with_details(det))
                 }
             }
         }
         .None => ()
     }
-    let cur_frame = abi_current_frame(e)
     let marker_pair = ba_commands.shots.shots(e, cur_frame, cur_frame)
     let marker_shots = marker_pair.0
     if marker_shots.len() > 0u64 {
@@ -239,7 +244,7 @@ pub fn apply_overrides(mut e: ba_commands.dom.NativeEngine, ov: RenderOverrides,
         .None => ()
     }
     if ov.camera is .Some(cam) {
-        let _cam_ok = resolve_camera(e, .Some(cam.clone()))?
+        let _cam_ok = resolve_camera_at(e, .Some(cam.clone()), ov.frame)?
         let scene = shim_res(move e.active_scene(), "active_scene")?
         let cam_h = shim_res(move e.find(ba_commands.dom.Kind.Object, cam), "camera")?
         shim_res(move e.set_ptr(scene, "camera", .Some(cam_h)), "camera pointer")?
@@ -247,12 +252,15 @@ pub fn apply_overrides(mut e: ba_commands.dom.NativeEngine, ov: RenderOverrides,
     .Ok(())
 }
 
-priv fn abi_gpu_lazy_allowed(ctx: ba_commands.state.CommandContext) -> bool needs { ba_commands.svc.host.CmdEnv } {
+pub fn gpu_lazy_allowed(ctx: ba_commands.state.CommandContext) -> bool needs { ba_commands.svc.host.CmdEnv } {
     if ba_commands.render_executor.enabled() {
         return true
     }
     if ctx.config.gpu == ba_protocol.GpuMode.Off {
         return false
+    }
+    if !ba_commands.handlers.gpu.has_daemon_session(ctx.state) {
+        return true
     }
     match ctx.state.gpu_renderer_state.clone() {
         .Some(rsv) => ba_commands.jv.bool_or(rsv, "enabled", false),
@@ -260,12 +268,33 @@ priv fn abi_gpu_lazy_allowed(ctx: ba_commands.state.CommandContext) -> bool need
     }
 }
 
+priv fn admit_render(ctx: ba_commands.state.CommandContext, engine_name: str) -> Result<(), ba_protocol.CommandError> needs { ba_commands.svc.host.RenderExecSvc } {
+    let daemon_gpu_free: bool = !ctx.engine.gpu_enabled()
+        && !ba_commands.render_executor.enabled()
+        && ba_commands.handlers.gpu.has_daemon_session(ctx.state)
+    if daemon_gpu_free && engine_name == "BLENDER_EEVEE" {
+        return .Err(ba_commands.jv.err_state_hint(
+            "BLENDER_EEVEE renders need the GPU, but this daemon was started without GPU init (gpu = false)",
+            GPU_OPT_IN_HINT,
+        ))
+    }
+    .Ok(())
+}
+
 pub fn native_render_one(mut ctx: ba_commands.state.CommandContext, ov: RenderOverrides, out_dir_for_comp: str) -> Result<RenderedFrame, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     if ctx.is_cancelled() {
         return .Err(ba_commands.render.denoise.cancelled_render())
     }
     let cp = ctx.engine.checkpoint()
-    let lazy_gpu = abi_gpu_lazy_allowed(ctx)
+    let eff_name: str = if ov.engine == "EEVEE" { "BLENDER_EEVEE" } else { ov.engine.clone() }
+    match admit_render(ctx, eff_name) {
+        .Ok(_) => (),
+        .Err(e) => {
+            let _r = ctx.engine.restore(cp)
+            return .Err(e)
+        }
+    }
+    let lazy_gpu = gpu_lazy_allowed(ctx)
     match apply_overrides(mut ctx.engine, ov, lazy_gpu) {
         .Ok(_) => (),
         .Err(e) => {
@@ -276,7 +305,7 @@ pub fn native_render_one(mut ctx: ba_commands.state.CommandContext, ov: RenderOv
     let cam_tuple = if ov.view_matrix is .Some(_) && ov.camera is .None {
         (Option<str>.None, "view", false)
     } else {
-        match resolve_camera(ctx.engine, ov.camera) {
+        match resolve_camera_at(ctx.engine, ov.camera, ov.frame) {
             .Ok(t) => t,
             .Err(e) => {
                 let _r = ctx.engine.restore(cp)
@@ -314,6 +343,7 @@ pub fn encode_render_output(
     fmt: str,
     passes: [str],
     color: ba_commands.dom.SceneColorSettings,
+    preview_beauty: bool,
 ) -> Result<Vec<u8>, ba_protocol.CommandError> needs { ba_commands.svc.media.ImagingSvc } {
     let is_exr = is_exr_format(fmt)
     if passes.len > 0u64 && !is_exr {
@@ -346,9 +376,16 @@ pub fn encode_render_output(
                 }
             } else {
                 let img = rgba_f32_from_output(out)?
-                match ba_commands.svc.media.ImagingSvc.encode_exr(img, true, true) {
-                    .Ok(bytes) => .Ok(bytes),
-                    .Err(msg) => .Err(ba_commands.jv.err_internal("EXR encode: ${msg}")),
+                if preview_beauty && fmt == "OPEN_EXR" {
+                    match ba_commands.svc.media.ImagingSvc.encode_exr_beauty(img, true, true) {
+                        .Ok(bytes) => .Ok(bytes),
+                        .Err(msg) => .Err(ba_commands.jv.err_internal("EXR encode: ${msg}")),
+                    }
+                } else {
+                    match ba_commands.svc.media.ImagingSvc.encode_exr(img, true, true) {
+                        .Ok(bytes) => .Ok(bytes),
+                        .Err(msg) => .Err(ba_commands.jv.err_internal("EXR encode: ${msg}")),
+                    }
                 }
             }
         }
@@ -948,7 +985,7 @@ priv fn render_body(
         }
     }
     let passes_vec = ov.passes.clone()
-    let encoded = encode_render_output(out, ov.file_format, passes_vec.view_of(), color)?
+    let encoded = encode_render_output(out, ov.file_format, passes_vec.view_of(), color, is_preview)?
     let camera_name: str = match cam_opt {
         .Some(c) => c.clone(),
         .None => "",

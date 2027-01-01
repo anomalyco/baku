@@ -1899,17 +1899,34 @@ priv fn broker_plan_core(mut st: BrokerState, eff_spec: RunSpec, access_lan: Opt
 }
 
 pub fn broker_scene_has_sim(data: [u8]) -> bool {
-    if data.len() < 8u64 { return false }
-    let limit = data.len() - 8u64
-    let i: u64 = 0u64
-    while i <= limit {
-        if data[i] == 66u8 {
-            let s = data[i..(i + 8u64)]
-            if bytes_eq(s, b"BASIM001") || bytes_eq(s, b"BFLUID01") || bytes_eq(s, b"BSNOW002") {
-                return true
+    if data.len() >= 8u64 {
+        let limit = data.len() - 8u64
+        let i: u64 = 0u64
+        while i <= limit {
+            if data[i] == 66u8 {
+                let s = data[i..(i + 8u64)]
+                if bytes_eq(s, b"BASIM001") || bytes_eq(s, b"BASIMSRC")
+                    || bytes_eq(s, b"BFLUID01") || bytes_eq(s, b"BSNOW002") || bytes_eq(s, b"BSNOW001")
+                {
+                    return true
+                }
             }
+            i = i + 1u64
         }
-        i = i + 1u64
+    }
+    let marker = b"baku_sim_sources"
+    if data.len() >= 16u64 {
+        let limit = data.len() - 16u64
+        let j: u64 = 0u64
+        while j <= limit {
+            if data[j] == 98u8 {
+                let s = data[j..(j + 16u64)]
+                if bytes_eq(s, marker) {
+                    return true
+                }
+            }
+            j = j + 1u64
+        }
     }
     false
 }
@@ -2116,18 +2133,6 @@ priv fn broker_start_inner(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         }
         let sched_final = scheduler.clone()
         let lq_final = local_queue.clone()
-        if plan.direct is .None && !plan.skip_home {
-            match sched_pull(mut sched_final, OWNER_HOME, plan.lanes, now_ms) {
-                .Some(lease) => {
-                    let u: u64 = 0u64
-                    while u < lease.units.len() {
-                        lq_final.push((lease.attempt, lease.units[u]))
-                        u = u + 1u64
-                    }
-                },
-                .None => return .Some(broker_refused("invalid_run", "run produced no initial local lease", "Retry the render.")),
-            }
-        }
         let issued = Vec.new<(Id16, u32, Hash32, Unit)>()
         let lq_i: u64 = 0u64
         while lq_i < lq_final.len() {
@@ -3102,7 +3107,20 @@ priv fn broker_next_event_step(mut st: BrokerState, run_id: Id16) -> BrokerStep 
     }
     // Direct worker/cloud viability.
     match ex.direct {
-        .Some(target) => {
+        .Some(target0) => {
+            let target = target0
+            match broker_peer_idx(st, target.peer) {
+                .Some(pi) => {
+                    let p0 = st.peers[pi].clone()
+                    if p0.owner.epoch != target.epoch && !broker_meta_health(st, target.peer).is_dead()
+                        && p0.state != .Reconnecting && p0.state != .Unavailable
+                    {
+                        target = p0.owner
+                        st.run_extra[ei].direct = .Some(target)
+                    }
+                },
+                .None => {},
+            }
             if !sched_complete(r.scheduler) && ex.receipts.len() == 0u64 {
                 let reconnecting_ok = match broker_peer_idx(st, target.peer) {
                     .Some(pi) => {
@@ -3576,6 +3594,9 @@ priv fn broker_fence_peer(mut st: BrokerState, peer: Hash32, now_ms: u64,
                         if match_acc { surviving = true }
                     }
                     k = k + 1u64
+                }
+                if !surviving && !rr.skip_home && rr.spec.worker is .None {
+                    surviving = true
                 }
                 if !surviving {
                     rr.refusal = .Some(BrokerRefusal {

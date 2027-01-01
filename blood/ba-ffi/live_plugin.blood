@@ -327,6 +327,11 @@ priv fn lp_exec_plugin(
     }
 
     let st: SceneState = scene_from_cmd_engine(e)
+    match sim_specs_read_engine(e) {
+        .Some(spec_bytes) => sim_specs_apply_scene(mut st, spec_bytes.view_of()),
+        .None => {},
+    }
+    lp_prepare_reconcile_cache_dirs(mut st)
     let ins_res: Result<u64, FfiError> = try scene_insert(move st, SCENE_TAG_ENGINE_BORROWED)
     let scene_handle: u64 = match ins_res {
         .Ok(h) => h,
@@ -473,8 +478,11 @@ priv fn lp_exec_plugin(
                         return .Err(ce)
                     },
                 }
+                let specs_encoded = sim_specs_encode_scene(updated)
                 match apply_scene_to_cmd_engine(updated, mut e) {
-                    .Ok(_) => {},
+                    .Ok(_) => {
+                        sim_specs_store_engine(mut e, specs_encoded)
+                    },
                     .Err(err) => {
                         return .Ok(lp_fail_resp("program.run: failed to apply scene edits: ${err}", stdout_text, false, BA_ENGINE))
                     },
@@ -492,6 +500,291 @@ priv fn lp_exec_plugin(
         state_bytes: .None,
         warnings: Vec.new<str>(),
     })
+}
+
+priv fn lp_prepare_has_live_aux(e: ba_commands.dom.NativeEngine) -> bool {
+    let has_aux = e.doc.extra_props.contains(lc_AUX_KEY.clone())
+    if !has_aux {
+        let active_name = e.doc.active_scene_name.clone()
+        for i in 0u64..e.doc.scenes.len() {
+            let sc_name = e.doc.scenes[i].name.clone()
+            let is_active = if !active_name.is_empty() { sc_name == active_name } else { i == 0u64 }
+            if is_active && e.doc.scenes[i].idprop_bytes.contains(lc_AUX_KEY.clone()) {
+                has_aux = true
+                break
+            }
+        }
+    }
+    if has_aux {
+        let aux_opt = lc_aux_decode(e.doc.clone())
+        match aux_opt {
+            .Some(aux) => {
+                if !aux.snows.is_empty() || !aux.liquids.is_empty() || !aux.smokes.is_empty()
+                    || !aux.garments.is_empty() || !aux.actors.is_empty() {
+                    return true
+                }
+            },
+            .None => {},
+        }
+    }
+    for i in 0u64..e.doc.objects.len() {
+        if e.doc.objects[i].idprop_bytes.contains("ba_actor".clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lp_prepare_reconcile_cache_dirs(mut st: SceneState) {
+    let prop = match st.idprops.get_cloned(SIM_SOURCES_PROP.clone()) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let decoded = match prop {
+        .Bytes { value } => {
+            let res = try decode_persisted_sim_sources(value.view_of())
+            match res {
+                .Ok(p) => p,
+                .Err(_) => return,
+            }
+        },
+        _ => return,
+    }
+    for i in 0u64..decoded.snow.len() {
+        let ps = decoded.snow[i]
+        if ps.cache_dir.is_empty() { continue }
+        if path_parent(ps.cache_dir.clone()) is .Some(root) {
+            if !root.is_empty() {
+                let idx = ps.index.to_u64()
+                if idx < st.snows.len() {
+                    st.snows[idx].cache_dir = .Some(root)
+                    if st.snows[idx].spec is .None {
+                        let hash: [u8; 32] = [0u8; 32]
+                        match path_file_name(ps.cache_dir.clone()) {
+                            .Some(key_name) => {
+                                let dec = try std.enc.hex_decode_vec(key_name.clone())
+                                match dec {
+                                    .Ok(key_bytes) => {
+                                        let n = if key_bytes.len() < 32u64 { key_bytes.len() } else { 32u64 }
+                                        for ki in 0u64..n { hash[ki] = key_bytes[ki] }
+                                    },
+                                    .Err(_) => {},
+                                }
+                            },
+                            .None => {},
+                        }
+                        st.snows[idx].spec = .Some(SnowSpec {
+                            config_hash: hash
+                            materials: Vec.new<BaSnowMaterial>()
+                            solids: Vec.new<BaSnowSolid>()
+                            covers: Vec.new<BaSnowCover>()
+                            volumes: Vec.new<BaSnowVolume>()
+                            wind: .None
+                            fall: .None
+                            powder: .None
+                            coupling: .None
+                        })
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64..decoded.liquids.len() {
+        let pl = decoded.liquids[i]
+        if pl.cache_dir.is_empty() { continue }
+        if path_parent(pl.cache_dir.clone()) is .Some(root) {
+            if !root.is_empty() {
+                let idx = pl.index.to_u64()
+                if idx < st.liquids.len() {
+                    st.liquids[idx].cache_dir = .Some(root)
+                }
+            }
+        }
+    }
+}
+
+priv fn lp_prepare_render_frames_inner(
+    mut e: ba_commands.dom.NativeEngine,
+    frames: [u32],
+    materialize_frame: Option<u32>,
+    allow_solve: bool,
+) -> Result<bool, ba_protocol.CommandError> needs {
+    FfiOs,
+    ba_host.HostOs,
+    std.sys.Fs,
+    std.sys.Env,
+    ba_core.CoreOs,
+    ba_ext.ExtOs,
+    graphics.gpu.Gpu,
+    SimFrameSvc,
+    ExtBackend,
+} {
+    let specs_opt: Option<Vec<u8>> = sim_specs_read_engine(e)
+    let st: SceneState = scene_from_cmd_engine(e)
+    let has_any = !st.snows.is_empty() || !st.liquids.is_empty() || !st.smokes.is_empty()
+        || !st.garments.is_empty() || !st.actors.is_empty()
+    if !has_any {
+        return .Ok(false)
+    }
+    match specs_opt.clone() {
+        .Some(bytes) => sim_specs_apply_scene(mut st, bytes.view_of()),
+        .None => {},
+    }
+    if materialize_frame is .None {
+        if !st.garments.is_empty() {
+            return .Err(ba_commands.jv.err_state_hint(
+                "render.sequence and farm renders cannot see the garments and cloths of the session's Blood script",
+                "Render on this machine with ba run --frames, or s.render_sequence in the script.",
+            ))
+        }
+        let uncacheable = !st.smokes.is_empty() || lp_prepare_has_uncacheable_liquid(st.clone())
+        if uncacheable {
+            return .Err(ba_commands.jv.err_state_hint(
+                "render.sequence and farm renders cannot see the rain, smoke or replayed fluid of the session's Blood script",
+                "Render on this machine with ba run --frames, or s.render_sequence in the script.",
+            ))
+        }
+    }
+    let reopened = st.source_bytes is .Some(_)
+    lp_prepare_reconcile_cache_dirs(mut st)
+    let changed = false
+    let has_solvable = !st.snows.is_empty() || lp_prepare_has_jet_liquid(st.clone())
+    if allow_solve && !reopened && !frames.is_empty() && has_solvable {
+        let solved = try engine_ensure_sim_frames(mut st, frames)
+        match solved {
+            .Ok(v) => {
+                if v { changed = true }
+            },
+            .Err(err) => {
+                let msg = "Could not solve/cache Blood simulation frames: ${err.message}"
+                let ce = match err.status {
+                    .InvalidArgument => ba_commands.jv.err_state_hint(msg, "Check the simulation frame range and emitter settings."),
+                    _ => ba_commands.jv.err_internal(msg),
+                }
+                return .Err(ce)
+            },
+        }
+    }
+    match materialize_frame {
+        .Some(mf) => {
+            st.frame_current = mf.to_i32()
+            if !st.actors.is_empty() {
+                let upd = try act_update_inner(mut st, .None)
+                match upd {
+                    .Ok(_) => {},
+                    .Err(err) => {
+                        return .Err(ba_commands.jv.err_internal("failed to update Blood actors: ${err.message}"))
+                    },
+                }
+                changed = true
+            }
+            if !st.liquids.is_empty() || !st.snows.is_empty() {
+                for li0 in 0u64..st.liquids.len() {
+                    if st.liquids[li0].kind == "jet" {
+                        st.liquids[li0].frames = Map.new<u32, CachedJetSurface>()
+                    }
+                }
+                match engine_materialize_overlay_classified(mut st, mf) {
+                    .Ok(did) => {
+                        if did { changed = true }
+                    },
+                    .Err((kind, err)) => {
+                        let msg = "failed to materialize Blood fluid overlay at frame ${mf}: ${err}"
+                        let ce = match kind {
+                            .InvalidState => ba_commands.jv.err_state_hint(
+                                msg,
+                                "Check that the fluid cache files are intact and that the requested frame is inside the cached sequence range.",
+                            ),
+                            .Internal => ba_commands.jv.err_internal(msg),
+                        }
+                        return .Err(ce)
+                    },
+                }
+            }
+            if !st.snows.is_empty() {
+                let snowed = try engine_materialize_snow_overlay(mut st, mf)
+                match snowed {
+                    .Ok(did) => {
+                        if did { changed = true }
+                    },
+                    .Err(err) => {
+                        let msg = "failed to materialize Blood snow overlay at frame ${mf}: ${err.message}"
+                        let ce = match err.status {
+                            .InvalidArgument => ba_commands.jv.err_state_hint(
+                                msg,
+                                "Check that the snow cache files exist for the requested frame.",
+                            ),
+                            .Io => ba_commands.jv.err_state_hint(
+                                msg,
+                                "Check that the snow cache files exist for the requested frame.",
+                            ),
+                            _ => ba_commands.jv.err_internal(msg),
+                        }
+                        return .Err(ce)
+                    },
+                }
+            }
+            if !st.garments.is_empty() {
+                let dressed = try engine_dress_garments_live(mut st, mf)
+                match dressed {
+                    .Ok(did) => {
+                        if did { changed = true }
+                    },
+                    .Err(err) => {
+                        let msg = "failed to dress Blood garments at frame ${mf}: ${err.message}"
+                        let ce = match err.status {
+                            .InvalidArgument => ba_commands.jv.err_state_hint(msg, "Check that the garment cache files are intact."),
+                            .Io => ba_commands.jv.err_state_hint(msg, "Check that the garment cache files are intact."),
+                            _ => ba_commands.jv.err_internal(msg),
+                        }
+                        return .Err(ce)
+                    },
+                }
+            }
+        },
+        .None => {},
+    }
+    if changed {
+        lp_prepare_strip_frame_caches(mut st)
+        let specs_after = sim_specs_encode_scene(st.clone())
+        match apply_scene_to_cmd_engine(st, mut e) {
+            .Ok(_) => {
+                sim_specs_store_engine(mut e, specs_after)
+            },
+            .Err(err) => {
+                return .Err(ba_commands.jv.err_internal("failed to apply Blood scene: ${err}"))
+            },
+        }
+    }
+    .Ok(changed)
+}
+
+priv fn lp_prepare_strip_frame_caches(mut st: SceneState) {
+    for i in 0u64..st.snows.len() {
+        st.snows[i].frame_meshes = Map.new<u32, FluidMesh>()
+        st.snows[i].frame_bytes = Map.new<u32, Vec<u8>>()
+    }
+    for i in 0u64..st.liquids.len() {
+        st.liquids[i].frames = Map.new<u32, CachedJetSurface>()
+    }
+}
+
+priv fn lp_prepare_has_uncacheable_liquid(st: SceneState) -> bool {
+    for i in 0u64..st.liquids.len() {
+        if st.liquids[i].kind != "jet" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lp_prepare_has_jet_liquid(st: SceneState) -> bool {
+    for i in 0u64..st.liquids.len() {
+        if st.liquids[i].kind == "jet" {
+            return true
+        }
+    }
+    false
 }
 
 pub layer PluginSvcLive: ba_commands.svc.host.PluginSvc needs {
@@ -516,11 +809,16 @@ pub layer PluginSvcLive: ba_commands.svc.host.PluginSvc needs {
         lp_exec_plugin(mut e, req)
     }
     fn prepare_render_frames(
-        mut _e: ba_commands.dom.NativeEngine,
-        _frames: [u32],
-        _materialize_frame: Option<u32>,
-        _allow_solve: bool,
+        mut e: ba_commands.dom.NativeEngine,
+        frames: [u32],
+        materialize_frame: Option<u32>,
+        allow_solve: bool,
     ) -> Result<bool, ba_protocol.CommandError> {
-        .Ok(false)
+        if !lp_prepare_has_live_aux(e) {
+            return .Ok(false)
+        }
+        provide { ExtBackendLive, SimFrameSvcLive } {
+            lp_prepare_render_frames_inner(mut e, frames, materialize_frame, allow_solve)
+        }
     }
 }

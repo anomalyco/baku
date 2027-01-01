@@ -764,6 +764,59 @@ priv fn dfc_node_from_blend(blend: ba_blend.Blend, tree: ba_blend.NodeTree, n: b
         let ptxt = if proj == 1i64 { "BOX" } else if proj == 2i64 { "SPHERE" } else if proj == 3i64 { "TUBE" } else { "FLAT" }
         out.props.insert("projection".clone(), ba_commands.jv.str_v(ptxt))
     }
+    if idn == "ShaderNodeTexSky" {
+        let sm = dfc_node_storage_int(st_opt, "sky_model", 2)
+        let smt = if sm == 0i64 {
+            "PREETHAM"
+        } else if sm == 1i64 {
+            "HOSEK_WILKIE"
+        } else if sm == 3i64 {
+            "MULTIPLE_SCATTERING"
+        } else {
+            "NISHITA"
+        }
+        out.props.insert("sky_type".clone(), ba_commands.jv.str_v(smt))
+        out.props.insert("sun_disc".clone(), ba_commands.jv.bool_v(dfc_node_storage_none_or_nonzero(st_opt, "sun_disc")))
+        match st_opt {
+            .Some(st) => {
+                if st.field("sun_direction") is .Some(_) {
+                    let d = st.floats3("sun_direction")
+                    out.props.insert("sun_direction".clone(), ba_commands.jv.f32_3_v(d))
+                }
+                if st.field("sun_size") is .Some(_) {
+                    out.props.insert("sun_size".clone(), ba_commands.jv.f32_v(st.float("sun_size")))
+                }
+                if st.field("sun_intensity") is .Some(_) {
+                    out.props.insert("sun_intensity".clone(), ba_commands.jv.f32_v(st.float("sun_intensity")))
+                }
+                if st.field("sun_elevation") is .Some(_) {
+                    out.props.insert("sun_elevation".clone(), ba_commands.jv.f32_v(st.float("sun_elevation")))
+                }
+                if st.field("sun_rotation") is .Some(_) {
+                    out.props.insert("sun_rotation".clone(), ba_commands.jv.f32_v(st.float("sun_rotation")))
+                }
+                if st.field("altitude") is .Some(_) {
+                    out.props.insert("altitude".clone(), ba_commands.jv.f32_v(st.float("altitude")))
+                }
+                if st.field("air_density") is .Some(_) {
+                    out.props.insert("air_density".clone(), ba_commands.jv.f32_v(st.float("air_density")))
+                }
+                if st.field("dust_density") is .Some(_) {
+                    out.props.insert("dust_density".clone(), ba_commands.jv.f32_v(st.float("dust_density")))
+                }
+                if st.field("ozone_density") is .Some(_) {
+                    out.props.insert("ozone_density".clone(), ba_commands.jv.f32_v(st.float("ozone_density")))
+                }
+                if st.field("turbidity") is .Some(_) {
+                    out.props.insert("turbidity".clone(), ba_commands.jv.f32_v(st.float("turbidity")))
+                }
+                if st.field("ground_albedo") is .Some(_) {
+                    out.props.insert("ground_albedo".clone(), ba_commands.jv.f32_v(st.float("ground_albedo")))
+                }
+            }
+            .None => {}
+        }
+    }
     if idn == "ShaderNodeTexEnvironment" {
         let interp = dfc_node_storage_int(st_opt, "interpolation", 0)
         let itxt = if interp == 1i64 { "Closest" } else if interp == 2i64 { "Cubic" } else if interp == 3i64 { "Smart" } else { "Linear" }
@@ -2981,16 +3034,52 @@ priv fn dfc_modifier_props(kind: str, mod: ba_blend.ModifierSummary, raw: ba_ble
             .None => {}
         }
     } else if kind == "BEVEL" {
-        if dfc_has(raw, "width") {
-            props.insert("value".clone(), ba_commands.jv.f64_v(raw.float("width").to_f64()))
+        let width_opt: Option<f64> = if dfc_has(raw, "width") {
+            .Some(raw.float("width").to_f64())
         } else {
             match mod.width {
-                .Some(x) => props.insert("value".clone(), ba_commands.jv.f64_v(x.to_f64())),
-                .None => {}
+                .Some(x) => .Some(x.to_f64())
+                .None => .None
             }
         }
+        match width_opt {
+            .Some(w) => {
+                props.insert("width".clone(), ba_commands.jv.f64_v(w))
+                props.insert("value".clone(), ba_commands.jv.f64_v(w))
+            }
+            .None => {}
+        }
         let res = dfc_mod_props_opt_i64(raw, "segments", match mod.segments { .Some(x) => .Some(x.to_i64()), .None => .None })
-        match res { .Some(x) => props.insert("res".clone(), ba_commands.jv.i64_v(x)), .None => {} }
+        match res {
+            .Some(x) => {
+                props.insert("segments".clone(), ba_commands.jv.i64_v(x))
+                props.insert("res".clone(), ba_commands.jv.i64_v(x))
+            }
+            .None => {}
+        }
+        if dfc_has(raw, "profile") {
+            props.insert("profile".clone(), ba_commands.jv.f64_v(raw.float("profile").to_f64()))
+        }
+        if dfc_has(raw, "bevel_angle") {
+            let angle = raw.float("bevel_angle").to_f64()
+            props.insert("angle_limit".clone(), ba_commands.jv.f64_v(angle))
+            props.insert("bevel_angle".clone(), ba_commands.jv.f64_v(angle))
+        }
+        let flags = dfc_int_or(raw, "flags", 0i64)
+        if dfc_has(raw, "flags") {
+            props.insert("flags".clone(), ba_commands.jv.i64_v(flags))
+            props.insert("use_clamp_overlap".clone(), ba_commands.jv.bool_v((flags & 8192i64) == 0i64))
+            props.insert("harden_normals".clone(), ba_commands.jv.bool_v((flags & 32768i64) != 0i64))
+        }
+        let affect = dfc_int_or(raw, "affect_type", 1i64)
+        if dfc_has(raw, "affect_type") {
+            props.insert("affect_type".clone(), ba_commands.jv.i64_v(affect))
+            if affect == 0i64 {
+                props.insert("affect".clone(), ba_commands.jv.str_v("VERTICES"))
+            } else {
+                props.insert("affect".clone(), ba_commands.jv.str_v("EDGES"))
+            }
+        }
     } else if kind == "SOLIDIFY" {
         if dfc_has(raw, "thickness") {
             props.insert("offset".clone(), ba_commands.jv.f64_v(raw.float("thickness").to_f64()))
@@ -3574,10 +3663,11 @@ pub fn cmd_engine_from_blend_bytes(
             .Err(err) => return .Err(ba_commands.dom.ShimError.to_str(err))
         }
     }
-    let ce_res = if path.is_empty() {
+    let synthetic = std.text.starts_with(path.clone(), "__ba_core_library_load__:".clone())
+    let ce_res = if path.is_empty() || synthetic {
         ba_core.dom.NativeEngine.from_bytes(bytes)
     } else {
-        ba_core.dom.NativeEngine.load(bytes, path.clone())
+        ba_core.dom.NativeEngine.load_reloading(bytes, path.clone())
     }
     let ce = match ce_res {
         .Ok(v) => v,

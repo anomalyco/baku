@@ -97,6 +97,9 @@ priv fn engine_object_translate_world(mut st: SceneState, id: u32, delta: [f32; 
     check_finite_f32_slice("translation", delta)?
     let oi = engine_object_require_idx(mut st, id)?
     let obj = st.objects[oi].clone()
+    if obj.library is .Some(_) && !obj.is_override {
+        fail err_invalid("linked datablock: create a local override first")
+    }
     let world_delta = Vec3.from_arr(delta)
     let local_delta = if obj.parent is .Some(pid) {
         let parent_world = st.world_matrix(pid)?
@@ -155,6 +158,9 @@ priv fn engine_object_move_by_inner(mut st: SceneState, id: u32, dx: f32, dy: f3
 priv fn engine_object_rotate_by_inner(mut st: SceneState, id: u32, drx: f32, dry: f32, drz: f32) fails { FfiError } {
     let oi = engine_object_require_idx(mut st, id)?
     let obj = st.objects[oi].clone()
+    if obj.library is .Some(_) && !obj.is_override {
+        fail err_invalid("linked datablock: create a local override first")
+    }
     let tr = obj.transform
     let next = [
         tr.rotation[0u64] + drx,

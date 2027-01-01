@@ -2805,6 +2805,31 @@ pub fn cfarm_rpc_preflight_fields(g: CfarmGlobals, pre_pairs: Vec<str>) -> Vec<u
     }
 }
 
+priv fn rpc_preflight_gate(g: CfarmGlobals, pre_pairs: Vec<str>) -> Result<(), CliError> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ba_supervisor.SupOs, FarmHost } {
+    let pre_out = cfarm_rpc_preflight_fields(g, pre_pairs)
+    let off: u64 = 20u64
+    let _local_dev = cfarm_lp_read(pre_out, off) ?? ""
+    off = off + 4u64 + _local_dev.len()
+    let error_code = cfarm_lp_read(pre_out, off) ?? ""
+    off = off + 4u64 + error_code.len()
+    let error_message = cfarm_lp_read(pre_out, off) ?? ""
+    off = off + 4u64 + error_message.len()
+    let error_hint = cfarm_lp_read(pre_out, off) ?? ""
+    off = off + 4u64 + error_hint.len()
+    let error_reason = cfarm_lp_read(pre_out, off) ?? ""
+    if error_code.len() == 0u64 {
+        return .Ok(())
+    }
+    let e = cli_err(rpc_cli_static_code(error_code.clone()), error_message)
+    if error_hint.len() > 0u64 { e.fix_hint = error_hint }
+    if error_reason.len() > 0u64 {
+        let d = std.json.object()
+        d.push("reason", std.json.Value.Str { value: error_reason.clone() })
+        e.details = .Some(d.finish())
+    }
+    .Err(e)
+}
+
 pub fn cfarm_rpc_render_with_id(
     g: CfarmGlobals,
     command: str,
@@ -4060,6 +4085,18 @@ priv fn rpc_i32_list(items: Vec<i32>) -> std.json.Value {
     .List { items: b }
 }
 
+priv fn rpc_i32_csv(items: Vec<i32>) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 { std.text.push(mut out, ",") }
+        let v = items[i]
+        std.text.push(mut out, "${v}")
+        i = i + 1u64
+    }
+    out
+}
+
 priv fn rpc_mint_permit(
     env: FarmEnv,
     g: CfarmGlobals,
@@ -4517,6 +4554,17 @@ priv fn rpc_remote_run_exec(
                     params.push("worker", std.json.Value.Str { value: worker_sel.clone() })
                 }
                 let still_keep: Option<u64> = if wants_sequence || opts.out_dir is .Some(_) { keep_warm_intermediate.clone() } else { Option.None }
+                let pre_pairs = Vec.new<str>()
+                pre_pairs.push("out_dir".clone())
+                pre_pairs.push(".".clone())
+                let still_frame: i32 = match opts.at_frame { .Some(f) => f.to_i32(), .None => 1i32 }
+                pre_pairs.push("frames".clone())
+                pre_pairs.push("[${still_frame}]".clone())
+                match eff_width { .Some(w) => { pre_pairs.push("width".clone()); pre_pairs.push("${w.to_u64()}") }, .None => {} }
+                match eff_height { .Some(h) => { pre_pairs.push("height".clone()); pre_pairs.push("${h.to_u64()}") }, .None => {} }
+                match eff_samples { .Some(s) => { pre_pairs.push("samples".clone()); pre_pairs.push("${s.to_u64()}") }, .None => {} }
+                if opts.device_explicit { pre_pairs.push("device".clone()); pre_pairs.push(opts.device.clone()) }
+                match rpc_preflight_gate(scoped.clone(), pre_pairs) { .Ok(_) => {}, .Err(e) => return .Err(e) }
                 let req_id_opt: Option<str> = if has_cloud {
                     let p_res = rpc_mint_permit(env.clone(), scoped.clone(), has_cloud, forward, cloud_only, ids.clone(), forward_sel.clone(), target_count, false, ext_sources.clone(), still_keep)
                     match p_res { .Ok(v) => .Some(v), .Err(e) => return .Err(e) }
@@ -4568,6 +4616,26 @@ priv fn rpc_remote_run_exec(
                     params.push("worker", std.json.Value.Str { value: worker_sel.clone() })
                 }
                 let seq_keep: Option<u64> = Option.None
+                let pre_pairs = Vec.new<str>()
+                pre_pairs.push("out_dir".clone())
+                pre_pairs.push(out_dir.clone())
+                if opts.frame_list.len() > 0u64 {
+                    pre_pairs.push("frames".clone())
+                    pre_pairs.push("[${rpc_i32_csv(opts.frame_list.clone())}]".clone())
+                } else if opts.frame_start is .Some(_) || opts.frame_end is .Some(_) {
+                    match opts.frame_start { .Some(a) => { pre_pairs.push("frame_start".clone()); pre_pairs.push("${a.to_i64()}") }, .None => {} }
+                    match opts.frame_end { .Some(b) => { pre_pairs.push("frame_end".clone()); pre_pairs.push("${b.to_i64()}") }, .None => {} }
+                } else if opts.frames is .Some(n) {
+                    pre_pairs.push("frame_start".clone())
+                    pre_pairs.push("1".clone())
+                    pre_pairs.push("frame_end".clone())
+                    pre_pairs.push("${n.to_i64()}")
+                }
+                match eff_width { .Some(w) => { pre_pairs.push("width".clone()); pre_pairs.push("${w.to_u64()}") }, .None => {} }
+                match eff_height { .Some(h) => { pre_pairs.push("height".clone()); pre_pairs.push("${h.to_u64()}") }, .None => {} }
+                match eff_samples { .Some(s) => { pre_pairs.push("samples".clone()); pre_pairs.push("${s.to_u64()}") }, .None => {} }
+                if opts.device_explicit { pre_pairs.push("device".clone()); pre_pairs.push(opts.device.clone()) }
+                match rpc_preflight_gate(scoped.clone(), pre_pairs) { .Ok(_) => {}, .Err(e) => return .Err(e) }
                 let req_id_opt: Option<str> = if has_cloud {
                     let p_res = rpc_mint_permit(env.clone(), scoped.clone(), has_cloud, forward, cloud_only, ids.clone(), forward_sel.clone(), target_count, true, ext_sources.clone(), seq_keep)
                     match p_res { .Ok(v) => .Some(v), .Err(e) => return .Err(e) }

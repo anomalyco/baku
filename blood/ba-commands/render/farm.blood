@@ -380,7 +380,7 @@ priv fn commit_farm_verified(out_dir: str, unit: ba_farm.Unit, bytes: [u8], fmt:
     .Ok(())
 }
 
-priv fn clear_resume_sidecar(out_dir: str) needs { ba_commands.svc.host.CmdEnv } {
+pub fn clear_resume_sidecar(out_dir: str) needs { ba_commands.svc.host.CmdEnv } {
     ba_commands.path.remove_quiet(resume_sidecar_path(out_dir))
 }
 
@@ -518,7 +518,7 @@ priv fn new_waiter_id(session: str, worker: str) -> [u8; 16] needs { std.sys.Clo
 }
 
 priv fn ensure_worker_ready(
-    ctx: ba_commands.state.CommandContext,
+    mut ctx: ba_commands.state.CommandContext,
     root: str,
     session: str,
     scope: [u8; 32],
@@ -541,7 +541,21 @@ priv fn ensure_worker_ready(
         let rr = ba_commands.svc.host.FarmSvc.roster(root.clone(), session.clone(), scope)
         let svc_roster = match rr {
             .Ok(v) => v,
-            .Err(e) => return .Err(e),
+            .Err(e) => {
+                if std.text.contains(e.message.clone(), "farm roster refused: session_not_granted") {
+                    let det = ba_commands.jv.obj()
+                    ba_commands.jv.set(mut det, "reason", ba_commands.jv.str_v("session_not_granted"))
+                    let avail: Vec<str> = Vec.new<str>()
+                    avail.push("home".clone())
+                    ba_commands.jv.set(mut det, "available_workers", ba_commands.jv.str_list_v(avail.view_of()))
+                    let err = ba_commands.jv.err_state_hint(
+                        "Cannot render on requested worker: no worker grant for this session. Available workers: home",
+                        "Check ba status and the session grant; use an unambiguous worker ID.",
+                    )
+                    return .Err(err.with_details(det))
+                }
+                return .Err(e)
+            },
         }
         let roster = ba_commands.farm_abi.Roster.from_svc(svc_roster)
         match ba_commands.farm_abi.Roster.resolve(roster, selector.clone()) {
@@ -565,6 +579,9 @@ priv fn ensure_worker_ready(
                         .Ok(_) => queued = true,
                         .Err(_) => (),
                     }
+                }
+                if queued {
+                    ctx.emit_progress("waiting_for_worker", 0u64, 0u64, "waiting for farm worker")
                 }
                 std.sys.Clock.sleep(std.time.Duration { ns: 100000000i64 })
             },
@@ -616,6 +633,11 @@ pub fn render_farm_unit(
         view_matrix: .None,
         proj_matrix: .None,
     }
+    if unit.frame >= 0i32 {
+        let uf: u32 = unit.frame.to_u32()
+        let arr: [u32; 1] = [uf]
+        let _prepared = ba_commands.svc.host.PluginSvc.prepare_render_frames(mut ctx.engine, arr, .Some(uf), false)?
+    }
     let rendered = match ba_commands.render.abi.native_render_one(mut ctx, ov, unit_dir) {
         .Ok(v) => v
         .Err(e) => return .Err(e)
@@ -665,7 +687,7 @@ pub fn run_farm_sequence(
         .None => return .Err(ba_commands.jv.err_val("The farm recipe is not renderable"))
     }
     let scope = resolve_farm_scope(root)
-    let waiter = match ensure_worker_ready(ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
+    let waiter = match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
         .Ok(w) => w,
         .Err(e) => {
             if forbid_local {
@@ -804,6 +826,14 @@ pub fn run_farm_sequence(
     ba_commands.jv.set(mut result, "warmup_ms", move ba_commands.jv.f64_v(0.0f64))
     ba_commands.jv.set(mut result, "first_render_in_session", move ba_commands.jv.bool_v(false))
     ba_commands.jv.set(mut result, "warnings", move ba_commands.jv.arr())
+    let reuse = ba_commands.jv.obj()
+    ba_commands.jv.set(mut reuse, "enabled", move ba_commands.jv.bool_v(false))
+    let reuse_reason: str = match spec.worker.clone() {
+        .Some(_) => "single_worker".clone(),
+        .None => "farm_queue".clone(),
+    }
+    ba_commands.jv.set(mut reuse, "reason", move ba_commands.jv.str_v(reuse_reason))
+    ba_commands.jv.set(mut result, "frame_reuse", move reuse)
     .Ok(.Some(result))
 }
 
@@ -835,7 +865,7 @@ pub fn run_farm_frame(
         .None => return .Err(ba_commands.jv.err_val("The farm recipe is not renderable"))
     }
     let scope = resolve_farm_scope(root)
-    let waiter = match ensure_worker_ready(ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
+    let waiter = match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
         .Ok(w) => w,
         .Err(e) => {
             if forbid_local {
@@ -914,7 +944,7 @@ pub fn run_farm_sheet(
         .None => return .Err(ba_commands.jv.err_val("The farm recipe is not renderable"))
     }
     let scope = resolve_farm_scope(root)
-    let waiter = match ensure_worker_ready(ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
+    let waiter = match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
         .Ok(w) => w,
         .Err(e) => {
             if forbid_local {
@@ -1086,6 +1116,8 @@ priv fn finalize_still_outcome(
         }
     }
     ba_commands.jv.set(mut result, "stats", move stats)
+    ba_commands.jv.set(mut result, "first_render_in_session", move ba_commands.jv.bool_v(false))
+    ba_commands.jv.set(mut result, "warnings", move ba_commands.jv.arr())
     .Ok(result)
 }
 
@@ -1168,6 +1200,7 @@ pub fn run_remote_pinned(
         },
     }
     ack_farm_publish(root, session, pending, already_acked, true)?
+    clear_resume_sidecar(out_dir.clone())
     let now = std.sys.Clock.now()
     let elapsed = ba_commands.jv.elapsed_ns(started, now)
     let result = ba_commands.jv.obj()

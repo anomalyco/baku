@@ -684,6 +684,17 @@ priv fn dtc_is_zstd(data: [u8]) -> bool {
     return std.bytes.load_u32_le(data, 0u64) == 0xFD2FB528u32
 }
 
+priv fn dtc_gzip_decode(data: [u8]) -> Result<Vec<u8>, str> {
+    let res: Result<Vec<u8>, std.compress.gzip.Error> = try std.compress.gzip.decompress(data, std.u64.MAX)
+    match res {
+        .Ok(v) => .Ok(v)
+        .Err(e) => {
+            let _ = e
+            .Err("corrupt or truncated gzip stream")
+        }
+    }
+}
+
 priv fn dtc_zstd_decode(data: [u8]) -> Result<Vec<u8>, str> {
     let out = Vec.new<u8>()
     let pos = 0u64
@@ -1072,6 +1083,31 @@ priv fn dtc_override_library_name(doc: ba_commands.dom.MemDoc, o: ba_commands.do
     .None
 }
 
+priv fn dtc_flip_image_pixels(pix: ba_commands.dom.ImagePixels) -> Vec<f32> {
+    let width = pix.width.to_u64()
+    let height = pix.height.to_u64()
+    let row = width * 4u64
+    let out = Vec.with_capacity<f32>(pix.rgba.len())
+    if width == 0u64 || height == 0u64 || pix.rgba.len() != row * height {
+        return out
+    }
+    let y = height
+    while y > 0u64 {
+        y -= 1u64
+        let base = y * row
+        let end = base + row
+        let i = base
+        while i + 4u64 <= end {
+            out.push(pix.rgba[i])
+            out.push(pix.rgba[i + 1u64])
+            out.push(pix.rgba[i + 2u64])
+            out.push(pix.rgba[i + 3u64])
+            i += 4u64
+        }
+    }
+    return out
+}
+
 priv fn dtc_make_images(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.MemDoc, mut refs: dtc_Refs) -> Result<(), str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
     let i = 0u64
     while i < doc.images.len() {
@@ -1108,7 +1144,8 @@ priv fn dtc_make_images(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.
         } else if is_external {
             // Keep the external filepath link; never pack external pixels on load.
         } else if img.pixels is .Some(pix) {
-            match ba_core.dom.media.ImagePixels.new(pix.width, pix.height, pix.rgba.clone()) {
+            let flipped = dtc_flip_image_pixels(pix.clone())
+            match ba_core.dom.media.ImagePixels.new(pix.width, pix.height, move flipped) {
                 .Ok(ip) => {
                     match eng.set_image_pixels_as(h, ip, img.file_format.clone()) {
                         .Ok(_) => {}
@@ -2485,20 +2522,9 @@ priv fn dtc_mesh_slot_names(doc: ba_commands.dom.MemDoc, id: u64) -> Vec<str> {
     let i = 0u64
     while i < doc.meshes.len() {
         if doc.meshes[i].id == id {
-            if !doc.meshes[i].materials.is_empty() {
-                return doc.meshes[i].materials.clone()
-            }
-            break
+            return doc.meshes[i].materials.clone()
         }
         i += 1u64
-    }
-    let oi = 0u64
-    while oi < doc.objects.len() {
-        let o = doc.objects[oi].clone()
-        if (o.data_kind == .Mesh || o.obj_type == "MESH") && o.data_id == id && !o.material_slots.is_empty() {
-            return o.material_slots
-        }
-        oi += 1u64
     }
     Vec.new<str>()
 }
@@ -2834,21 +2860,55 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
         dtc_try_bool(mut eng, h, "use_fake_user", o.use_fake_user)
         dtc_apply_idprops(mut eng, h, o.idprops.clone(), o.idprop_bytes.clone())?
         dtc_apply_props(mut eng, h, o.props.clone())
+        let ray_mask_opt: Option<i64> = .None
         match o.props.get_cloned("ray_visibility".clone()) {
             .Some(pv) => {
                 match pv.as_i64() {
-                    .Some(mask) => {
-                        dtc_try_bool(mut eng, h, "visible_camera", (mask & 1i64) != 0i64)
-                        dtc_try_bool(mut eng, h, "visible_diffuse", (mask & 2i64) != 0i64)
-                        dtc_try_bool(mut eng, h, "visible_glossy", (mask & 4i64) != 0i64)
-                        dtc_try_bool(mut eng, h, "visible_transmission", (mask & 8i64) != 0i64)
-                        dtc_try_bool(mut eng, h, "visible_volume_scatter", (mask & 16i64) != 0i64)
-                        dtc_try_bool(mut eng, h, "visible_shadow", (mask & 32i64) != 0i64)
-                    }
+                    .Some(mask) => ray_mask_opt = .Some(mask)
                     .None => {}
                 }
             }
             .None => {}
+        }
+        if o.data_kind == .Light || o.obj_type == "LIGHT" {
+            let li = 0u64
+            while li < doc.lights.len() {
+                let l = doc.lights[li].clone()
+                let match_light = (o.data_id != 0u64 && l.id == o.data_id) || (o.data_id == 0u64 && l.name == o.name)
+                if match_light {
+                    match l.props.get_cloned("baku_light_rayvis".clone()) {
+                        .Some(pv) => {
+                            match pv.as_i64() {
+                                .Some(mask) => ray_mask_opt = .Some(mask)
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                    break
+                }
+                li += 1u64
+            }
+        }
+        if o.hide_render {
+            dtc_try_bool(mut eng, h, "visible_camera", false)
+            dtc_try_bool(mut eng, h, "visible_diffuse", false)
+            dtc_try_bool(mut eng, h, "visible_glossy", false)
+            dtc_try_bool(mut eng, h, "visible_transmission", false)
+            dtc_try_bool(mut eng, h, "visible_volume_scatter", false)
+            dtc_try_bool(mut eng, h, "visible_shadow", false)
+        } else {
+            match ray_mask_opt {
+                .Some(mask) => {
+                    dtc_try_bool(mut eng, h, "visible_camera", (mask & 1i64) != 0i64)
+                    dtc_try_bool(mut eng, h, "visible_diffuse", (mask & 2i64) != 0i64)
+                    dtc_try_bool(mut eng, h, "visible_glossy", (mask & 4i64) != 0i64)
+                    dtc_try_bool(mut eng, h, "visible_transmission", (mask & 8i64) != 0i64)
+                    dtc_try_bool(mut eng, h, "visible_volume_scatter", (mask & 16i64) != 0i64)
+                    dtc_try_bool(mut eng, h, "visible_shadow", (mask & 32i64) != 0i64)
+                }
+                .None => {}
+            }
         }
         match o.props.get_cloned("holdout".clone()) {
             .Some(pv) => match pv.as_bool() { .Some(b) => dtc_try_bool(mut eng, h, "is_holdout", b), .None => {} }
@@ -3009,14 +3069,81 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
             }
             .None => {}
         }
-        if !o.material_slots.is_empty() {
-            let skip = false
-            if o.data_kind == .Mesh || o.obj_type == "MESH" {
-                let mm = dtc_mesh_slot_names(doc.clone(), o.data_id)
-                if dtc_name_lists_equal(o.material_slots.clone(), mm) {
-                    skip = true
+        if (o.data_kind == .Mesh || o.obj_type == "MESH") && !o.material_slots.is_empty() {
+            let desired = Vec.with_capacity<Option<ba_core.dom.Handle>>(o.material_slots.len())
+            let di = 0u64
+            while di < o.material_slots.len() {
+                match refs.materials.lookup_str(o.material_slots[di].clone()) {
+                    .Some(mh) => desired.push(.Some(mh))
+                    .None => desired.push(.None)
                 }
-            } else if o.data_kind == .Curves || o.obj_type == "CURVES" {
+                di += 1u64
+            }
+            let cur = match eng.material_slots(obj_h) {
+                .Ok(v) => v
+                .Err(_) => Vec.new<Option<ba_core.dom.Handle>>()
+            }
+            let same = cur.len() == desired.len() && {
+                let ok = true
+                let ci = 0u64
+                while ci < cur.len() {
+                    let cur_old: u64 = match cur[ci] {
+                        .Some(ch) => ch.old()
+                        .None => 0u64
+                    }
+                    let want_old: u64 = match desired[ci] {
+                        .Some(dh) => dh.old()
+                        .None => 0u64
+                    }
+                    if cur_old != want_old {
+                        ok = false
+                        break
+                    }
+                    ci += 1u64
+                }
+                ok
+            }
+            if !same {
+                let common = if cur.len() < desired.len() { cur.len() } else { desired.len() }
+                let si = 0u64
+                while si < common {
+                    match eng.set_material_slot(obj_h, si, desired[si]) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                    si += 1u64
+                }
+                si = common
+                while si < desired.len() {
+                    match desired[si] {
+                        .Some(mh) => {
+                            match eng.append_material(obj_h, mh) {
+                                .Ok(_) => {}
+                                .Err(_) => {}
+                            }
+                        }
+                        .None => {
+                            match eng.append_empty_material_slot(obj_h) {
+                                .Ok(_) => {}
+                                .Err(_) => {}
+                            }
+                        }
+                    }
+                    si += 1u64
+                }
+                let total = if cur.len() > desired.len() { cur.len() } else { desired.len() }
+                let remove_i = total
+                while remove_i > desired.len() {
+                    remove_i = remove_i - 1u64
+                    match eng.remove_material_slot(obj_h, remove_i) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                }
+            }
+        } else if !o.material_slots.is_empty() {
+            let skip = false
+            if o.data_kind == .Curves || o.obj_type == "CURVES" {
                 let cm = dtc_curves_slot_names(doc.clone(), o.data_id)
                 if dtc_name_lists_equal(o.material_slots.clone(), cm) {
                     skip = true
@@ -4029,13 +4156,25 @@ pub fn encode_cmd_engine_blend(e: ba_commands.dom.NativeEngine, compress: bool) 
                     match raw_opt {
                         .Some(raw_bytes) => {
                             let zstd = dtc_is_zstd(raw_bytes.view_of())
-                            if compress && !zstd {
-                                return .Ok(std.compress.zstd.compress(raw_bytes.view_of()))
+                            let gzip = ba_commands.dom.is_gzip_bytes(raw_bytes.view_of())
+                            if zstd && compress {
+                                return .Ok(raw_bytes)
                             }
-                            if !compress && zstd {
+                            if zstd && !compress {
                                 return dtc_zstd_decode(raw_bytes.view_of())
                             }
-                            return .Ok(raw_bytes)
+                            let plain: Vec<u8> = if gzip {
+                                match dtc_gzip_decode(raw_bytes.view_of()) {
+                                    .Ok(v) => v
+                                    .Err(msg) => return .Err(msg)
+                                }
+                            } else {
+                                raw_bytes.clone()
+                            }
+                            if compress {
+                                return .Ok(std.compress.zstd.compress(plain.view_of()))
+                            }
+                            return .Ok(plain)
                         }
                         .None => {}
                     }

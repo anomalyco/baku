@@ -1088,17 +1088,45 @@ priv fn passes_bake_selected_inner(st: SceneState, frame: u32, config: BaBakeCon
     RenderBackend.bake_selected(snapshot, req)?
 }
 
+priv fn passes_make_scratch_dir() -> str needs { std.sys.Env, std.sys.Fs, FfiOs } fails { FfiError } {
+    let base = host_temp_dir()
+    let pid = FfiOs.pid()
+    while true {
+        let id = FfiOs.next_id()
+        let dir = path_join(base, "baku-passes-$pid-$id")
+        let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(dir.clone(), 448u32)
+        match made {
+            .Ok(_) => return dir,
+            .Err(e) => {
+                if e.kind is .Exists {
+                    continue
+                }
+                fail err_io_at(dir, e)
+            },
+        }
+    }
+    fail err_io("failed to create temporary scratch directory")
+}
+
+priv fn passes_remove_dir(dir: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove_tree(dir)) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
 priv fn passes_render_exr_inner(
     mut st: SceneState,
     cfg: BaFilm,
     preview: Option<PreviewPreset>,
     preview_dev: Option<PreviewDevice>,
     cycles_device: str,
+    aovs: str,
     frame: u32,
     flags: u32,
     need_depth: u32,
     out_path: str,
-) needs { std.sys.Fs, std.sys.Env, FfiOs, CoreBackend, RenderBackend, MediaBackend } fails { FfiError } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, FfiOs, CoreBackend, RenderBackend, MediaBackend } fails { FfiError } {
     if frame > 2147483647u32 {
         fail err_invalid("frame outside scene range")
     }
@@ -1131,6 +1159,72 @@ priv fn passes_render_exr_inner(
         .Err(e) => fail e.clone(),
     }
     let (desc, arena) = pair
+    let transparent_film = (flags & 2u32) != 0u32
+    let needs_oneshot = transparent_film || (!aovs.is_empty() && aovs != "beauty" && aovs != "clay" && aovs != "ao")
+    if needs_oneshot {
+        let worker_path = match passes_find_worker() {
+            .Some(b) => b,
+            .None => fail err_io("ba-cycles-worker not found; set BA_CYCLES_WORKER or configure its path"),
+        }
+        passes_ensure_parent(out_path)?
+        let dir = passes_make_scratch_dir()?
+        let bsg_path = path_join(dir.clone(), "scene.bsg")
+        let arena_path = path_join(dir.clone(), "scene.bin")
+        let wr_bsg: Result<(), std.sys.IoError> = try std.sys.Fs.write(bsg_path.clone(), desc.clone())
+        match wr_bsg {
+            .Ok(_) => {},
+            .Err(e) => {
+                passes_remove_dir(dir.clone())
+                fail err_io_sys(e)
+            },
+        }
+        let wr_arena: Result<(), std.sys.IoError> = try std.sys.Fs.write(arena_path.clone(), arena.clone())
+        match wr_arena {
+            .Ok(_) => {},
+            .Err(e) => {
+                passes_remove_dir(dir.clone())
+                fail err_io_sys(e)
+            },
+        }
+        let cmd = std.sys.command(worker_path)
+        std.sys.arg(mut cmd, "--scene")
+        std.sys.arg(mut cmd, bsg_path.clone())
+        std.sys.arg(mut cmd, "--arena")
+        std.sys.arg(mut cmd, arena_path.clone())
+        std.sys.arg(mut cmd, "--device")
+        std.sys.arg(mut cmd, cycles_device.clone())
+        if out_path.ends_with(".png") {
+            std.sys.arg(mut cmd, "--out-png")
+        } else {
+            std.sys.arg(mut cmd, "--out-exr")
+        }
+        std.sys.arg(mut cmd, out_path.clone())
+        let diagnostic = aovs == "clay" || aovs == "ao"
+        if !diagnostic {
+            let aov_arg = if aovs.is_empty() { "beauty" } else { aovs.clone() }
+            std.sys.arg(mut cmd, "--aovs")
+            std.sys.arg(mut cmd, aov_arg)
+        }
+        if (flags & 1u32) != 0u32 {
+            std.sys.arg(mut cmd, "--denoise")
+        }
+        if transparent_film {
+            std.sys.arg(mut cmd, "--transparent-film")
+        }
+        let run_res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+        let out = match run_res {
+            .Ok(o) => o,
+            .Err(e) => {
+                passes_remove_dir(dir.clone())
+                fail err_io_sys(e)
+            },
+        }
+        passes_remove_dir(dir.clone())
+        if !worker_exit_success(out.status) {
+            fail err_engine("worker ${worker_status_text(out.status)}: ${out.stderr}")
+        }
+        return
+    }
     let binary: str = match passes_find_worker() {
         .Some(b) => b,
         .None => "",
@@ -1233,7 +1327,7 @@ priv fn passes_render_exr_entry(
     }
     let flags: u32 = (if denoise != 0u32 { 1u32 } else { 0u32 }) | (if transparent_film != 0u32 { 2u32 } else { 0u32 })
     let (s_idx, s_bid, st) = scene_take(scene)?
-    let res = try passes_render_exr_inner(mut st, cfg, preset_opt, preview_dev_opt, cycles_device, frame, flags, need_depth, out_path)
+    let res = try passes_render_exr_inner(mut st, cfg, preset_opt, preview_dev_opt, cycles_device, pass_text.clone(), frame, flags, need_depth, out_path)
     scene_put(s_idx, s_bid, move st)
     match res {
         .Ok(_) => {},

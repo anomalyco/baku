@@ -2575,7 +2575,7 @@ priv fn dentry_home_body(opts: DentryOpts, stop: view std.sync.Shared<std.sync.A
     dentry_remove_endpoint(admin_path)
     let admin_listener = ipc_listen(admin_path, admin_cap)?
     let peers = WatchPeers { home: true, paired: paired_ids.clone(), resolved: Vec.new<(Hash32, Hash32)>() }
-    let hub0 = watch_service_new(env.runtime_root.clone(), peers)
+    let hub0 = watch_with_broker(watch_service_new(env.runtime_root.clone(), peers), h)
     let hub = try {
         watch_with_edits(move hub0, policy.edit_projects.clone(), policy.read_only)?
     } catch {
@@ -3126,8 +3126,8 @@ priv fn dentry_parent_close_entry(move ctx: DentryParentCtx) -> () needs { FarmO
 
 priv fn dentry_finish_parent(move t: std.sys.Thread<()>, stop: view std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Process, std.sys.Threads, FarmOs } {
     stop_set(stop)
-    let _ = FarmOs.fd_close(0i32)
     std.sys.Thread.join(move t)
+    let _ = FarmOs.fd_close(0i32)
 }
 
 priv fn dentry_ephemeral_read_ticket() -> str needs { FarmOs } fails { FarmError } {

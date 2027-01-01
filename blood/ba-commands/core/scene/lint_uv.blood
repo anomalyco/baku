@@ -106,6 +106,15 @@ pub fn variable_kind(k: IssueKind) -> Option<u64> {
     }
 }
 
+pub fn issue_kind_index(k: IssueKind) -> u64 {
+    match k {
+        .Collapsed => 0u64,
+        .Flipped => 1u64,
+        .Anisotropy => 2u64,
+        .Density => 3u64,
+    }
+}
+
 @derive(Copy)
 pub struct Metrics {
     pub ratio: f64
@@ -405,16 +414,14 @@ pub fn compute_islands(vids: Vec<[u64; 3]>, tris: Vec<TriUv>, slots: Vec<u32>, t
     parent
 }
 
-pub fn record_issue(mut issues: Vec<Issue>, mut peaks: [f64; 2], mut discarded: [u64; 2], compact: bool, kind: IssueKind, triangle: u64, value: f64, error: bool) {
+pub fn record_issue(mut issues: Vec<Issue>, mut peaks: [f64; 4], mut discarded: [u64; 4], compact: bool, kind: IssueKind, triangle: u64, value: f64, error: bool) {
     if compact {
-        let k_opt = variable_kind(kind)
-        if k_opt is .Some(k) {
-            if value < peaks[k] {
-                discarded[k] = discarded[k] + 1u64
-                return
-            }
-            peaks[k] = value
+        let k = issue_kind_index(kind)
+        if value <= peaks[k] {
+            discarded[k] = discarded[k] + 1u64
+            return
         }
+        peaks[k] = value
     }
     let issue = Issue { samples: 1u64, kind: kind, triangle: triangle, value: value, error: error }
     issues.push(move issue)
@@ -467,8 +474,8 @@ pub fn analyze_uv(tris: Vec<TriUv>, vids: Vec<[u64; 3]>, slots: Vec<u32>, textur
         medians.push(move m)
     }
     let issues = Vec.new<Issue>()
-    let peaks = [0.0f64; 2]
-    let discarded = [0u64; 2]
+    let peaks = [0.0f64; 4]
+    let discarded = [0u64; 4]
     for i in 0..n {
         let m = metrics[i]
         let signed = m.density
@@ -504,23 +511,19 @@ pub fn analyze_uv(tris: Vec<TriUv>, vids: Vec<[u64; 3]>, slots: Vec<u32>, textur
         let new_issues = Vec.new<Issue>()
         for i in 0..issues.len() {
             let issue = issues[i]
-            let k_opt = variable_kind(issue.kind)
-            if k_opt is .Some(k) {
-                if issue.value < peaks[k] {
-                    discarded[k] = discarded[k] + 1u64
-                    continue
-                }
+            let k = issue_kind_index(issue.kind)
+            if issue.value < peaks[k] {
+                discarded[k] = discarded[k] + 1u64
+                continue
             }
             new_issues.push(move issue)
         }
-        let remaining = [discarded[0], discarded[1]]
+        let remaining = [discarded[0], discarded[1], discarded[2], discarded[3]]
         for i in 0..new_issues.len() {
-            let k_opt = variable_kind(new_issues[i].kind)
-            if k_opt is .Some(k) {
-                let take = remaining[k]
-                new_issues[i].samples = new_issues[i].samples + take
-                remaining[k] = 0u64
-            }
+            let k = issue_kind_index(new_issues[i].kind)
+            let take = remaining[k]
+            new_issues[i].samples = new_issues[i].samples + take
+            remaining[k] = 0u64
         }
         issues = new_issues
     }

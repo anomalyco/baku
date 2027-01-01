@@ -901,14 +901,117 @@ priv fn sim_persist_fluid_frame_name(frame: u32) -> str {
     b.to_str() ?? ""
 }
 
+priv fn sim_persist_default_coupling() -> BaSnowLiquidCoupling {
+    BaSnowLiquidCoupling {
+        enabled: 1u32
+        momentum_transfer: 0.0f32
+        wet_rate: 0.0f32
+        melt_rate: 0.0f32
+        porosity_drag: 0.0f32
+        stain_absorption: 0.0f32
+        stain_wicking: 0.0f32
+        stain_color: [0.0f32, 0.0f32, 0.0f32]
+        solid_threshold: 0.0f32
+        liquid_temp_c: 0.0f32
+        snow_temp_c: 0.0f32
+        thermal_conductance: 0.0f32
+    }
+}
+
+priv fn sim_persist_couple_hash(liq_hash: [u8; 32], snow_hash: [u8; 32], cfg: BaSnowLiquidCoupling) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str("ba_snow_liquid_coupled_v3"))
+    h.update(liq_hash)
+    h.update(snow_hash)
+    hash_u32(mut h, cfg.enabled)
+    hash_f32(mut h, cfg.momentum_transfer)
+    hash_f32(mut h, cfg.wet_rate)
+    hash_f32(mut h, cfg.melt_rate)
+    hash_f32(mut h, cfg.porosity_drag)
+    hash_f32(mut h, cfg.stain_absorption)
+    hash_f32(mut h, cfg.stain_wicking)
+    hash_f32(mut h, cfg.stain_color[0u64])
+    hash_f32(mut h, cfg.stain_color[1u64])
+    hash_f32(mut h, cfg.stain_color[2u64])
+    hash_f32(mut h, cfg.solid_threshold)
+    hash_f32(mut h, cfg.liquid_temp_c)
+    hash_f32(mut h, cfg.snow_temp_c)
+    hash_f32(mut h, cfg.thermal_conductance)
+    h.finish()
+}
+
+priv fn sim_persist_sync_coupled_keys(mut s: SceneState) -> bool {
+    if s.snows.is_empty() || s.liquids.is_empty() { return false }
+    let liq_count = 0u64
+    let first_liq: [u8; 32] = [0u8; 32]
+    for i in 0u64..s.liquids.len() {
+        if s.liquids[i].kind != "jet" { continue }
+        if liq_count == 0u64 {
+            first_liq = s.liquids[i].config_hash
+        }
+        liq_count += 1u64
+    }
+    if liq_count == 0u64 { return false }
+    let first_snow = snow_source_config_hash(s.snows[0])
+    let already = liq_count == 1u64 && s.liquids.len() == 1u64 && s.snows.len() == 1u64
+        && first_liq == first_snow
+    if already { return false }
+    // If every snow/liquid already shares the coupled key, leave it alone.
+    if first_liq == first_snow {
+        let all_same = true
+        for i in 0u64..s.snows.len() {
+            if snow_source_config_hash(s.snows[i]) != first_liq { all_same = false }
+        }
+        for i in 0u64..s.liquids.len() {
+            if s.liquids[i].kind == "jet" && s.liquids[i].config_hash != first_liq { all_same = false }
+        }
+        if all_same { return false }
+    }
+    let cfg = if s.couplings.is_empty() { sim_persist_default_coupling() } else { s.couplings[0u64].spec }
+    let ch = sim_persist_couple_hash(first_liq, first_snow, cfg)
+    for i in 0u64..s.liquids.len() {
+        if s.liquids[i].kind == "jet" {
+            s.liquids[i].config_hash = ch
+        }
+    }
+    for i in 0u64..s.snows.len() {
+        match s.snows[i].spec.clone() {
+            .Some(sp0) => {
+                let sp = sp0.clone()
+                sp.config_hash = ch
+                s.snows[i].spec = .Some(sp)
+            },
+            .None => {
+                s.snows[i].spec = .Some(SnowSpec {
+                    config_hash: ch
+                    materials: Vec.new<BaSnowMaterial>()
+                    solids: Vec.new<BaSnowSolid>()
+                    covers: Vec.new<BaSnowCover>()
+                    volumes: Vec.new<BaSnowVolume>()
+                    wind: .None
+                    fall: .None
+                    powder: .None
+                    coupling: .None
+                })
+            },
+        }
+    }
+    s.edited = true
+    true
+}
+
 pub fn engine_ensure_sim_frames(
     mut s: SceneState,
     frames: [u32],
-) needs { SimBackend, std.sys.Fs, std.sys.Env } fails { FfiError } {
-    if frames.is_empty() { return }
-    if s.snows.is_empty() && s.liquids.is_empty() { return }
+) -> bool needs { SimFrameSvc, std.sys.Fs, std.sys.Env } fails { FfiError } {
+    if frames.is_empty() { return false }
+    if s.snows.is_empty() && s.liquids.is_empty() { return false }
+    let changed = false
     let auto_root = sim_persist_resolve_auto_root(s)
     sim_persist_assign_auto_cache_dirs(mut s, auto_root)
+    if sim_persist_sync_coupled_keys(mut s) {
+        changed = true
+    }
     let ordered = Vec.with_capacity<u32>(frames.len())
     for f in frames { ordered.push(f) }
     ordered.sort_by { a, b =>
@@ -937,7 +1040,7 @@ pub fn engine_ensure_sim_frames(
             let frame_path = path_join(dir, sim_persist_snow_frame_name(frame))
             if sim_persist_fs_exists(frame_path) { continue }
             sim_persist_fs_mkdir_all(dir)?
-            let solved = try SimBackend.solve_snow_frame(source, frame)
+            let solved = try SimFrameSvc.solve_snow_frame(source, frame)
             match solved {
                 .Ok(result) => {
                     let stats = result.stats
@@ -981,6 +1084,7 @@ pub fn engine_ensure_sim_frames(
                     s.snows[si].frame_bytes.insert(frame, bytes)
                     s.snows[si].stats = stats
                     s.edited = true
+                    changed = true
                 },
                 .Err(e) => fail e.clone(),
             }
@@ -993,17 +1097,939 @@ pub fn engine_ensure_sim_frames(
             if sim_persist_fs_exists(frame_path) { continue }
             sim_persist_fs_mkdir_all(dir)?
             let snapshot = s.liquids[li].clone()
-            let solved = try SimBackend.solve_liquid_frame(snapshot, frame)
+            let solved = try SimFrameSvc.solve_liquid_frame(snapshot, frame)
             match solved {
                 .Ok(surface) => {
-                    let bytes = encode_bfluid_v2(frame, surface.clone())?
+                    let bytes = encode_bfluid01_legacy(frame, surface.clone())?
                     sim_persist_fs_write_atomic(frame_path, bytes.view_of())?
                     s.liquids[li].frames.insert(frame, surface)
                     s.edited = true
+                    changed = true
                 },
                 .Err(e) => fail e.clone(),
             }
         }
     }
+    let was_edited = s.edited
     sim_persist_persist_inner(mut s, auto_root, Option<str>.None)?
+    if s.edited && !was_edited {
+        changed = true
+    }
+    changed
+}
+
+// ---- Legacy-compatible BFLUID01 frame codec for jet liquid caches ----
+
+priv const sim_bfluid01_HEADER_LEN: u64 = 48u64
+priv const sim_bfluid01_VERT_CHUNK: u64 = 16384u64
+
+priv fn sim_bfluid01_push_quant_vec3(mut out: std.bytes.Bytes, vals: Vec<[f32; 3]>) fails { FfiError } {
+    if vals.len() > std.u32.MAX.to_u64() {
+        fail err_invalid("BFLUID01 count overflow")
+    }
+    out.push_u32_le(vals.len().to_u32())
+    let offset = 0u64
+    while offset < vals.len() {
+        let n = if vals.len() - offset > sim_bfluid01_VERT_CHUNK { sim_bfluid01_VERT_CHUNK } else { vals.len() - offset }
+        let first = vals[offset]
+        let lo: [f32; 3] = [first[0u64], first[1u64], first[2u64]]
+        let hi: [f32; 3] = [first[0u64], first[1u64], first[2u64]]
+        for i in offset..(offset + n) {
+            let v = vals[i]
+            for a in 0u64..3u64 {
+                if !std.f32.is_finite(v[a]) { fail err_invalid("non-finite BFLUID01 vector") }
+                if v[a] < lo[a] { lo[a] = v[a] }
+                if v[a] > hi[a] { hi[a] = v[a] }
+            }
+        }
+        for a in 0u64..3u64 { bin_push_f32(mut out, lo[a]) }
+        for a in 0u64..3u64 { bin_push_f32(mut out, hi[a]) }
+        for a in 0u64..3u64 {
+            let span = hi[a] - lo[a]
+            let inv = if span > 0.0f32 { 65535.0f32 / span } else { 0.0f32 }
+            for i in offset..(offset + n) {
+                let q = std.f32.round(std.f32.clamp((vals[i][a] - lo[a]) * inv, 0.0f32, 65535.0f32)).to_i32()
+                out.push_u16_le(if q < 0i32 { 0u16 } else { q.to_u16() })
+            }
+        }
+        offset += n
+    }
+}
+
+priv fn sim_bfluid01_read_quant_vec3(mut r: BinReader, data: [u8], what: str) -> Vec<[f32; 3]> fails { FfiError } {
+    let count = r.read_u32(data, what)?.to_u64()
+    let out = Vec.with_capacity<[f32; 3]>(count)
+    let remaining = count
+    while remaining > 0u64 {
+        let n = if remaining > sim_bfluid01_VERT_CHUNK { sim_bfluid01_VERT_CHUNK } else { remaining }
+        let lo: [f32; 3] = [r.read_f32(data, what)?, r.read_f32(data, what)?, r.read_f32(data, what)?]
+        let hi: [f32; 3] = [r.read_f32(data, what)?, r.read_f32(data, what)?, r.read_f32(data, what)?]
+        for a in 0u64..3u64 {
+            if !std.f32.is_finite(lo[a]) || !std.f32.is_finite(hi[a]) || lo[a] > hi[a] {
+                fail err_invalid("invalid BFLUID01 chunk bounds")
+            }
+        }
+        let span: [f32; 3] = [(hi[0u64] - lo[0u64]) / 65535.0f32, (hi[1u64] - lo[1u64]) / 65535.0f32, (hi[2u64] - lo[2u64]) / 65535.0f32]
+        let base = out.len()
+        for _i in 0u64..n {
+            out.push([0.0f32, 0.0f32, 0.0f32])
+        }
+        for a in 0u64..3u64 {
+            let bytes = r.read_bytes(data, n * 2u64, what)?
+            for i in 0u64..n {
+                let q = load_u16_le(bytes.view_of(), i * 2u64)
+                let item = out[base + i]
+                item[a] = lo[a] + q.to_f32() * span[a]
+                out[base + i] = item
+            }
+        }
+        remaining -= n
+    }
+    out
+}
+
+priv fn sim_bfluid01_push_mesh(mut out: std.bytes.Bytes, mesh: FluidMesh) fails { FfiError } {
+    out.push_byte(0u8)
+    out.push_u32_le(1u32)
+    out.push_u64_le(std.f64.to_bits(0.0f64))
+    let positions = mesh.positions.clone()
+    let n = positions.len()
+    sim_bfluid01_push_quant_vec3(mut out, positions)?
+    if n > std.u32.MAX.to_u64() { fail err_invalid("BFLUID01 normal count overflow") }
+    out.push_u32_le(n.to_u32())
+    for i in 0u64..n {
+        let nv: [f32; 3] = if i < mesh.normals.len() { mesh.normals[i] } else { [0.0f32, 0.0f32, 1.0f32] }
+        let pair = oct16_encode(nv)
+        bin_push_i16(mut out, pair.0)
+        bin_push_i16(mut out, pair.1)
+    }
+    let vel = Vec.with_capacity<[f32; 3]>(n)
+    for i in 0u64..n {
+        if i < mesh.velocities.len() { vel.push(mesh.velocities[i]) } else { vel.push([0.0f32, 0.0f32, 0.0f32]) }
+    }
+    sim_bfluid01_push_quant_vec3(mut out, vel)?
+    let icount = mesh.indices.len()
+    if icount > std.u32.MAX.to_u64() { fail err_invalid("BFLUID01 index count overflow") }
+    out.push_u32_le(icount.to_u32())
+    let zz = Vec.with_capacity<u32>(icount)
+    let prev: i64 = 0i64
+    for i in 0u64..icount {
+        let idx = mesh.indices[i]
+        let delta = idx.to_i64() - prev
+        prev = idx.to_i64()
+        zz.push(zigzag_encode_i32(delta.to_i32()))
+    }
+    for lane in 0u64..4u64 {
+        let shift = (lane * 8u64).to_u32()
+        for i in 0u64..icount {
+            out.push_byte(((zz[i] >> shift) & 0xFFu32).to_u8())
+        }
+    }
+}
+
+priv fn sim_bfluid01_read_mesh(mut r: BinReader, data: [u8], what: str) -> FluidMesh fails { FfiError } {
+    let _flags = r.read_u8(data, what)?
+    let _active = r.read_u32(data, what)?
+    let _extract = r.read_u64(data, what)?
+    let positions = sim_bfluid01_read_quant_vec3(mut r, data, what)?
+    let n_count = r.read_u32(data, what)?.to_u64()
+    if n_count != positions.len() {
+        fail err_invalid("BFLUID01 normal count mismatch")
+    }
+    let nb = r.read_bytes(data, n_count * 4u64, what)?
+    let normals = Vec.with_capacity<[f32; 3]>(n_count)
+    for i in 0u64..n_count {
+        let qx = load_u16_le(nb.view_of(), i * 4u64).to_i16()
+        let qy = load_u16_le(nb.view_of(), i * 4u64 + 2u64).to_i16()
+        normals.push(oct16_decode(qx, qy))
+    }
+    let velocities = sim_bfluid01_read_quant_vec3(mut r, data, what)?
+    if velocities.len() != positions.len() {
+        fail err_invalid("BFLUID01 velocity count mismatch")
+    }
+    let icount = r.read_u32(data, what)?.to_u64()
+    let ib = r.read_bytes(data, icount * 4u64, what)?
+    let indices = Vec.with_capacity<u32>(icount)
+    let prev: u64 = 0u64
+    for i in 0u64..icount {
+        let b0 = ib.view_of()[i].to_u32()
+        let b1 = ib.view_of()[icount + i].to_u32()
+        let b2 = ib.view_of()[2u64 * icount + i].to_u32()
+        let b3 = ib.view_of()[3u64 * icount + i].to_u32()
+        let encoded = b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+        let d32 = zigzag_decode_u32(encoded)
+        if d32 < 0i32 {
+            if (-d32.to_i64()).to_u64() > prev {
+                fail err_invalid("corrupt BFLUID01 index")
+            }
+            prev = prev - (-d32.to_i64()).to_u64()
+        } else {
+            prev = prev + d32.to_u64()
+        }
+        if prev >= positions.len() {
+            fail err_invalid("BFLUID01 index out of range")
+        }
+        indices.push(prev.to_u32())
+    }
+    FluidMesh { positions: positions, normals: normals, velocities: velocities, indices: indices }
+}
+
+pub fn encode_bfluid01_legacy(frame: u32, surface: CachedJetSurface) -> Vec<u8> fails { FfiError } {
+    let raw = std.bytes.Bytes.new()
+    let presence: u8 = (if surface.spray is .Some(_) { 1u8 } else { 0u8 }) | (if surface.wetting_mesh is .Some(_) { 2u8 } else { 0u8 })
+    raw.push_byte(presence)
+    sim_bfluid01_push_mesh(mut raw, surface.liquid.clone())?
+    match surface.spray {
+        .Some(sp) => sim_bfluid01_push_mesh(mut raw, sp)?,
+        .None => {},
+    }
+    match surface.wetting_mesh {
+        .Some(wt) => {
+            sim_bfluid01_push_mesh(mut raw, wt)?
+            if surface.wetting_mask.len() > std.u32.MAX.to_u64() {
+                fail err_invalid("wet_mask count overflow")
+            }
+            raw.push_u32_le(surface.wetting_mask.len().to_u32())
+            for i in 0u64..surface.wetting_mask.len() {
+                let q = std.f32.round(std.f32.clamp(surface.wetting_mask[i], 0.0f32, 1.0f32) * 65535.0f32).to_i32()
+                raw.push_u16_le(if q < 0i32 { 0u16 } else { q.to_u16() })
+            }
+        },
+        .None => {},
+    }
+    let raw_bytes = std.bytes.Bytes.into_vec(move raw)
+    let digest = std.hash.blake3(raw_bytes.view_of())
+    let out = std.bytes.Bytes.with_capacity(sim_bfluid01_HEADER_LEN + raw_bytes.len())
+    out.push_str("BFLUID01")
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(frame)
+    out.push_u32_le(0u32)
+    out.push_u64_le(raw_bytes.len())
+    for i in 0u64..16u64 { out.push_byte(digest[i]) }
+    out.push_bytes(raw_bytes.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_bfluid01_legacy(bytes: [u8], expected_frame: u32) -> CachedJetSurface fails { FfiError } {
+    if bytes.len() < sim_bfluid01_HEADER_LEN {
+        fail err_invalid("truncated BFLUID01 header")
+    }
+    for i in 0u64..8u64 {
+        let magic = std.bytes.of_str("BFLUID01")
+        if bytes[i] != magic[i] { fail err_invalid("bad BFLUID01 magic") }
+    }
+    let version = load_u32_le(bytes, 8u64)
+    if version != 1u32 {
+        fail err_invalid("unsupported BFLUID01 version ${version}")
+    }
+    let flags = load_u32_le(bytes, 12u64)
+    if (flags & 0xFFFFFFFCu32) != 0u32 || (flags & 1u32) == 0u32 {
+        fail err_invalid("unsupported BFLUID01 flags ${flags}")
+    }
+    let frame = load_u32_le(bytes, 16u64)
+    if frame != expected_frame {
+        fail err_invalid("cached BFLUID01 frame ${frame} != expected ${expected_frame}")
+    }
+    let raw_len = load_u64_le(bytes, 24u64)
+    let payload = bytes[sim_bfluid01_HEADER_LEN..bytes.len()].to_vec()
+    let digest = std.hash.blake3(payload.view_of())
+    for i in 0u64..16u64 {
+        if digest[i] != bytes[32u64 + i] {
+            fail err_invalid("BFLUID01 checksum mismatch")
+        }
+    }
+    let raw: Vec<u8> = if (flags & 2u32) != 0u32 {
+        let dec_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(payload.view_of(), raw_len)
+        match dec_res {
+            .Ok(v) => {
+                if v.len() != raw_len {
+                    fail err_invalid("BFLUID01 raw length mismatch")
+                }
+                v
+            },
+            .Err(_) => fail err_invalid("invalid BFLUID01 zstd stream"),
+        }
+    } else {
+        if payload.len() != raw_len {
+            fail err_invalid("BFLUID01 raw length mismatch")
+        }
+        payload
+    }
+    let body = raw
+    let r = BinReader.new()
+    let presence = r.read_u8(body, "BFLUID01 presence")?
+    let liquid = sim_bfluid01_read_mesh(mut r, body, "BFLUID01 liquid")?
+    let spray: Option<FluidMesh> = .None
+    if (presence & 1u8) != 0u8 {
+        spray = .Some(sim_bfluid01_read_mesh(mut r, body, "BFLUID01 spray")?)
+    }
+    let wet: Option<FluidMesh> = .None
+    let mask = Vec.new<f32>()
+    if (presence & 2u8) != 0u8 {
+        wet = .Some(sim_bfluid01_read_mesh(mut r, body, "BFLUID01 wetting")?)
+        let count = r.read_u32(body, "BFLUID01 wetting mask")?.to_u64()
+        let mb = r.read_bytes(body, count * 2u64, "BFLUID01 wetting mask")?
+        for i in 0u64..count {
+            let q = load_u16_le(mb.view_of(), i * 2u64)
+            mask.push(q.to_f32() / 65535.0f32)
+        }
+    }
+    if r.pos != body.len() {
+        fail err_invalid("trailing bytes in BFLUID01 payload")
+    }
+    CachedJetSurface {
+        liquid: liquid
+        spray: spray
+        wetting_mesh: wet
+        wetting_mask: mask
+        spheres: Vec.new<BallisticSphere>()
+    }
+}
+
+pub fn decode_liquid_cache_frame(bytes: [u8], expected_frame: u32) -> CachedJetSurface fails { FfiError } {
+    if bytes.len() >= 8u64 {
+        let magic = std.bytes.of_str("BFLUID01")
+        let is_legacy = bytes[0u64] == magic[0u64] && bytes[1u64] == magic[1u64]
+            && bytes[2u64] == magic[2u64] && bytes[3u64] == magic[3u64]
+            && bytes[4u64] == magic[4u64] && bytes[5u64] == magic[5u64]
+            && bytes[6u64] == magic[6u64] && bytes[7u64] == magic[7u64]
+        if is_legacy {
+            return decode_bfluid01_legacy(bytes, expected_frame)?
+        }
+    }
+    decode_bfluid_v2(bytes, expected_frame)?
+}
+
+// ---- Live simulation spec side channel (BASIMSPEC1) ----
+// SceneState auxiliary encoding omits the scene-level LiquidSpec/SnowSpec
+// fields, so the live plugin keeps them in the command engine document between
+// script execution and render-frame solving.
+
+pub const SIM_SPECS_PROP: str = "__ba_ffi_sim_specs_live"
+priv const sim_specs_MAGIC: str = "BASIMSPEC1"
+
+priv fn sim_specs_read_f32_3(mut r: BinReader, data: [u8], what: str) -> [f32; 3] fails { FfiError } {
+    let out: [f32; 3] = [0.0f32; 3]
+    for i in 0u64..3u64 { out[i] = r.read_f32(data, what)? }
+    out
+}
+
+priv fn sim_specs_push_opt_u8(mut b: std.bytes.Bytes, on: bool) {
+    b.push_byte(if on { 1u8 } else { 0u8 })
+}
+
+priv fn sim_specs_push_domain(mut b: std.bytes.Bytes, d: BaLiquidDomain) {
+    bin_push_f32_3(mut b, d.min)
+    bin_push_f32_3(mut b, d.max)
+    b.push_u32_le(d.grid[0u64])
+    b.push_u32_le(d.grid[1u64])
+    b.push_u32_le(d.grid[2u64])
+    bin_push_f32(mut b, d.fps)
+    b.push_u32_le(d.particles_per_cell)
+    bin_push_f32(mut b, d.jitter)
+    bin_push_f32(mut b, d.rate)
+    bin_push_f32(mut b, d.weber)
+    bin_push_f32(mut b, d.eject)
+    b.push_u32_le(d.custom_adhesion)
+    bin_push_f32(mut b, d.adhesion_strength)
+    bin_push_f32(mut b, d.contact_angle_deg)
+    bin_push_f32(mut b, d.wall_friction)
+    bin_push_f32(mut b, d.yield_stress)
+    bin_push_f32(mut b, d.detach_velocity)
+    bin_push_f32(mut b, d.band_voxels)
+    bin_push_f32(mut b, d.pin_noise)
+    b.push_u32_le(d.custom_splash)
+    b.push_u32_le(d.splash_enabled)
+    bin_push_f32(mut b, d.velocity_threshold)
+    bin_push_f32(mut b, d.crest_threshold)
+    bin_push_f32(mut b, d.radius_min_m)
+    bin_push_f32(mut b, d.radius_max_m)
+    bin_push_f32(mut b, d.lifetime_s)
+    bin_push_f32(mut b, d.air_drag)
+    b.push_u32_le(d.max_particles)
+    b.push_u32_le(d.max_whitewater)
+    bin_push_f32(mut b, d.viscosity)
+    bin_push_f32(mut b, d.surface_tension)
+}
+
+priv fn sim_specs_read_domain(mut r: BinReader, data: [u8], what: str) -> BaLiquidDomain fails { FfiError } {
+    let d = BaLiquidDomain {
+        min: [0.0f32; 3]
+        max: [0.0f32; 3]
+        grid: [0u32; 3]
+        fps: 0.0f32
+        particles_per_cell: 0u32
+        jitter: 0.0f32
+        rate: 0.0f32
+        weber: 0.0f32
+        eject: 0.0f32
+        custom_adhesion: 0u32
+        adhesion_strength: 0.0f32
+        contact_angle_deg: 0.0f32
+        wall_friction: 0.0f32
+        yield_stress: 0.0f32
+        detach_velocity: 0.0f32
+        band_voxels: 0.0f32
+        pin_noise: 0.0f32
+        custom_splash: 0u32
+        splash_enabled: 0u32
+        velocity_threshold: 0.0f32
+        crest_threshold: 0.0f32
+        radius_min_m: 0.0f32
+        radius_max_m: 0.0f32
+        lifetime_s: 0.0f32
+        air_drag: 0.0f32
+        max_particles: 0u32
+        max_whitewater: 0u32
+        viscosity: 0.0f32
+        surface_tension: 0.0f32
+    }
+    d.min = sim_specs_read_f32_3(mut r, data, what)?
+    d.max = sim_specs_read_f32_3(mut r, data, what)?
+    d.grid[0u64] = r.read_u32(data, what)?
+    d.grid[1u64] = r.read_u32(data, what)?
+    d.grid[2u64] = r.read_u32(data, what)?
+    d.fps = r.read_f32(data, what)?
+    d.particles_per_cell = r.read_u32(data, what)?
+    d.jitter = r.read_f32(data, what)?
+    d.rate = r.read_f32(data, what)?
+    d.weber = r.read_f32(data, what)?
+    d.eject = r.read_f32(data, what)?
+    d.custom_adhesion = r.read_u32(data, what)?
+    d.adhesion_strength = r.read_f32(data, what)?
+    d.contact_angle_deg = r.read_f32(data, what)?
+    d.wall_friction = r.read_f32(data, what)?
+    d.yield_stress = r.read_f32(data, what)?
+    d.detach_velocity = r.read_f32(data, what)?
+    d.band_voxels = r.read_f32(data, what)?
+    d.pin_noise = r.read_f32(data, what)?
+    d.custom_splash = r.read_u32(data, what)?
+    d.splash_enabled = r.read_u32(data, what)?
+    d.velocity_threshold = r.read_f32(data, what)?
+    d.crest_threshold = r.read_f32(data, what)?
+    d.radius_min_m = r.read_f32(data, what)?
+    d.radius_max_m = r.read_f32(data, what)?
+    d.lifetime_s = r.read_f32(data, what)?
+    d.air_drag = r.read_f32(data, what)?
+    d.max_particles = r.read_u32(data, what)?
+    d.max_whitewater = r.read_u32(data, what)?
+    d.viscosity = r.read_f32(data, what)?
+    d.surface_tension = r.read_f32(data, what)?
+    d
+}
+
+priv fn sim_specs_push_liquid_spec(mut b: std.bytes.Bytes, sp: LiquidSpec) fails { FfiError } {
+    match sp.domain {
+        .Some(d) => {
+            sim_specs_push_opt_u8(mut b, true)
+            sim_specs_push_domain(mut b, d)
+        },
+        .None => sim_specs_push_opt_u8(mut b, false),
+    }
+    sim_persist_push_u32_checked(mut b, sp.emitters.len(), "spec emitters")?
+    for i in 0u64..sp.emitters.len() {
+        let e = sp.emitters[i]
+        b.push_u32_le(e.kind)
+        b.push_u32_le(e.continuous)
+        b.push_u32_le(e.start_frame)
+        b.push_u32_le(e.end_frame)
+        b.push_u32_le(e.particles_per_cell)
+        bin_push_f32_3(mut b, e.p0)
+        bin_push_f32_3(mut b, e.p1)
+        bin_push_f32_3(mut b, e.velocity)
+        bin_push_f32(mut b, e.r0)
+        bin_push_f32(mut b, e.r1)
+        bin_push_f32(mut b, e.spread)
+        bin_push_f32(mut b, e.turbulence)
+        bin_push_f32(mut b, e.jitter)
+    }
+    sim_persist_push_u32_checked(mut b, sp.obstacles.len(), "spec obstacles")?
+    for i in 0u64..sp.obstacles.len() {
+        let o = sp.obstacles[i]
+        b.push_u32_le(o.sticky)
+        bin_push_f32_3(mut b, o.center)
+        bin_push_f32_3(mut b, o.half_extents)
+        bin_push_f32(mut b, o.adhesion)
+        bin_push_f32(mut b, o.friction)
+    }
+}
+
+priv fn sim_specs_read_liquid_spec(mut r: BinReader, data: [u8], what: str) -> LiquidSpec fails { FfiError } {
+    let domain: Option<BaLiquidDomain> = .None
+    if r.read_u8(data, what)? != 0u8 {
+        domain = .Some(sim_specs_read_domain(mut r, data, what)?)
+    }
+    let ne = r.read_u32(data, what)?.to_u64()
+    if ne > r.remaining(data) / 60u64 { fail err_invalid("truncated ${what} emitters") }
+    let emitters = Vec.with_capacity<BaEmitter>(ne)
+    for i in 0u64..ne {
+        let e = BaEmitter {
+            scene: 0u64
+            kind: r.read_u32(data, what)?
+            id: i.to_u32()
+            continuous: r.read_u32(data, what)?
+            start_frame: r.read_u32(data, what)?
+            end_frame: r.read_u32(data, what)?
+            particles_per_cell: r.read_u32(data, what)?
+            p0: [0.0f32; 3]
+            p1: [0.0f32; 3]
+            velocity: [0.0f32; 3]
+            r0: 0.0f32
+            r1: 0.0f32
+            spread: 0.0f32
+            turbulence: 0.0f32
+            jitter: 0.0f32
+        }
+        e.p0 = sim_specs_read_f32_3(mut r, data, what)?
+        e.p1 = sim_specs_read_f32_3(mut r, data, what)?
+        e.velocity = sim_specs_read_f32_3(mut r, data, what)?
+        e.r0 = r.read_f32(data, what)?
+        e.r1 = r.read_f32(data, what)?
+        e.spread = r.read_f32(data, what)?
+        e.turbulence = r.read_f32(data, what)?
+        e.jitter = r.read_f32(data, what)?
+        emitters.push(e)
+    }
+    let no = r.read_u32(data, what)?.to_u64()
+    if no > r.remaining(data) / 32u64 { fail err_invalid("truncated ${what} obstacles") }
+    let obstacles = Vec.with_capacity<BaObstacle>(no)
+    for i in 0u64..no {
+        let o = BaObstacle {
+            scene: 0u64
+            id: i.to_u32()
+            sticky: r.read_u32(data, what)?
+            center: [0.0f32; 3]
+            half_extents: [0.0f32; 3]
+            adhesion: 0.0f32
+            friction: 0.0f32
+        }
+        o.center = sim_specs_read_f32_3(mut r, data, what)?
+        o.half_extents = sim_specs_read_f32_3(mut r, data, what)?
+        o.adhesion = r.read_f32(data, what)?
+        o.friction = r.read_f32(data, what)?
+        obstacles.push(o)
+    }
+    LiquidSpec {
+        domain: domain
+        jet: .None
+        rain: .None
+        weather: .None
+        look: .None
+        emitters: emitters
+        obstacles: obstacles
+        window_keys: Vec.new<BaWindowKey>()
+        nested_parent_dir: .None
+        nested_export_dir: .None
+        coupling: .None
+    }
+}
+
+priv fn sim_specs_push_snow_material(mut b: std.bytes.Bytes, m: BaSnowMaterial) {
+    bin_push_f32(mut b, m.density)
+    bin_push_f32(mut b, m.youngs)
+    bin_push_f32(mut b, m.poisson)
+    bin_push_f32(mut b, m.stiffening)
+    bin_push_f32(mut b, m.crush)
+    bin_push_f32(mut b, m.crush_hardening)
+    bin_push_f32(mut b, m.tensile)
+    bin_push_f32(mut b, m.cohesion)
+    bin_push_f32(mut b, m.strength_hardening)
+    bin_push_f32(mut b, m.friction_deg)
+    bin_push_f32(mut b, m.crack_opening)
+    bin_push_f32(mut b, m.crack_slip)
+    bin_push_f32(mut b, m.healing)
+    bin_push_f32(mut b, m.sinter_time)
+    bin_push_f32(mut b, m.residual)
+    bin_push_f32(mut b, m.displacement)
+    bin_push_f32(mut b, m.damping)
+    bin_push_f32(mut b, m.variation)
+    bin_push_f32(mut b, m.wetness)
+}
+
+priv fn sim_specs_read_snow_material(mut r: BinReader, data: [u8], what: str) -> BaSnowMaterial fails { FfiError } {
+    BaSnowMaterial {
+        density: r.read_f32(data, what)?
+        youngs: r.read_f32(data, what)?
+        poisson: r.read_f32(data, what)?
+        stiffening: r.read_f32(data, what)?
+        crush: r.read_f32(data, what)?
+        crush_hardening: r.read_f32(data, what)?
+        tensile: r.read_f32(data, what)?
+        cohesion: r.read_f32(data, what)?
+        strength_hardening: r.read_f32(data, what)?
+        friction_deg: r.read_f32(data, what)?
+        crack_opening: r.read_f32(data, what)?
+        crack_slip: r.read_f32(data, what)?
+        healing: r.read_f32(data, what)?
+        sinter_time: r.read_f32(data, what)?
+        residual: r.read_f32(data, what)?
+        displacement: r.read_f32(data, what)?
+        damping: r.read_f32(data, what)?
+        variation: r.read_f32(data, what)?
+        wetness: r.read_f32(data, what)?
+    }
+}
+
+priv fn sim_specs_push_snow_spec(mut b: std.bytes.Bytes, sp: SnowSpec) fails { FfiError } {
+    for i in 0u64..32u64 { b.push_byte(sp.config_hash[i]) }
+    sim_persist_push_u32_checked(mut b, sp.materials.len(), "spec snow materials")?
+    for i in 0u64..sp.materials.len() { sim_specs_push_snow_material(mut b, sp.materials[i]) }
+    sim_persist_push_u32_checked(mut b, sp.solids.len(), "spec snow solids")?
+    for i in 0u64..sp.solids.len() {
+        let s = sp.solids[i]
+        b.push_u32_le(s.id)
+        b.push_u32_le(s.kind)
+        bin_push_f32_3(mut b, s.p0)
+        bin_push_f32_3(mut b, s.p1)
+        bin_push_f32(mut b, s.r)
+        bin_push_f32(mut b, s.h)
+        bin_push_f32(mut b, s.friction)
+        bin_push_f32(mut b, s.adhesion)
+        bin_push_f32(mut b, s.shell)
+    }
+    sim_persist_push_u32_checked(mut b, sp.volumes.len(), "spec snow volumes")?
+    for i in 0u64..sp.volumes.len() {
+        let v = sp.volumes[i]
+        b.push_u32_le(v.kind)
+        b.push_u32_le(v.id)
+        bin_push_f32_3(mut b, v.min)
+        bin_push_f32_3(mut b, v.max)
+        bin_push_f32_3(mut b, v.center)
+        bin_push_f32(mut b, v.radius)
+        bin_push_f32_3(mut b, v.velocity)
+        b.push_u32_le(v.material)
+        b.push_u32_le(v.at_rest)
+    }
+    sim_persist_push_u32_checked(mut b, sp.covers.len(), "spec snow covers")?
+    for i in 0u64..sp.covers.len() {
+        let c = sp.covers[i]
+        bin_push_f32(mut b, c.depth_m)
+        bin_push_f32(mut b, c.min[0u64])
+        bin_push_f32(mut b, c.min[1u64])
+        bin_push_f32(mut b, c.max[0u64])
+        bin_push_f32(mut b, c.max[1u64])
+        bin_push_f32(mut b, c.max_slope_deg)
+        bin_push_f32(mut b, c.edge_rounding_m)
+        bin_push_f32(mut b, c.overhang_m)
+        bin_push_f32(mut b, c.undulation)
+        bin_push_f32(mut b, c.undulation_scale_m)
+        bin_push_f32(mut b, c.grain)
+        bin_push_f32(mut b, c.clearance_m)
+        bin_push_f32(mut b, c.sky_exposure)
+        bin_push_f32(mut b, c.wind[0u64])
+        bin_push_f32(mut b, c.wind[1u64])
+        b.push_u32_le(c.material)
+        b.push_u32_le(c.seed)
+        b.push_u32_le(c.first_receiver)
+        b.push_u32_le(c.receiver_count)
+        bin_push_f32(mut b, c.feather_m)
+    }
+    match sp.wind {
+        .Some(w) => {
+            sim_specs_push_opt_u8(mut b, true)
+            bin_push_f32_3(mut b, w.velocity)
+            bin_push_f32(mut b, w.gust)
+            bin_push_f32(mut b, w.turbulence)
+            bin_push_f32(mut b, w.eddy)
+            bin_push_f32(mut b, w.cell)
+            b.push_u32_le(w.seed)
+        },
+        .None => sim_specs_push_opt_u8(mut b, false),
+    }
+    match sp.fall {
+        .Some(f) => {
+            sim_specs_push_opt_u8(mut b, true)
+            b.push_u32_le(f.flakes)
+            bin_push_f32(mut b, f.size[0u64])
+            bin_push_f32(mut b, f.size[1u64])
+            bin_push_f32_4(mut b, f.mix)
+            bin_push_f32(mut b, f.accumulation)
+            b.push_u32_le(f.material)
+            b.push_u32_le(f.seed)
+        },
+        .None => sim_specs_push_opt_u8(mut b, false),
+    }
+    match sp.powder {
+        .Some(p) => {
+            sim_specs_push_opt_u8(mut b, true)
+            b.push_u32_le(p.capacity)
+            bin_push_f32(mut b, p.threshold)
+            bin_push_f32(mut b, p.rate)
+            bin_push_f32(mut b, p.radius[0u64])
+            bin_push_f32(mut b, p.radius[1u64])
+            b.push_u32_le(p.seed)
+        },
+        .None => sim_specs_push_opt_u8(mut b, false),
+    }
+}
+
+priv fn sim_specs_read_snow_spec(mut r: BinReader, data: [u8], what: str) -> SnowSpec fails { FfiError } {
+    let hash: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { hash[i] = r.read_u8(data, what)? }
+    let nm = r.read_u32(data, what)?.to_u64()
+    if nm > r.remaining(data) / 76u64 { fail err_invalid("truncated ${what} snow materials") }
+    let materials = Vec.with_capacity<BaSnowMaterial>(nm)
+    for _i in 0u64..nm { materials.push(sim_specs_read_snow_material(mut r, data, what)?) }
+    let ns = r.read_u32(data, what)?.to_u64()
+    if ns > r.remaining(data) / 44u64 { fail err_invalid("truncated ${what} snow solids") }
+    let solids = Vec.with_capacity<BaSnowSolid>(ns)
+    for _i in 0u64..ns {
+        let s = BaSnowSolid {
+            id: r.read_u32(data, what)?
+            kind: r.read_u32(data, what)?
+            p0: [0.0f32; 3]
+            p1: [0.0f32; 3]
+            r: 0.0f32
+            h: 0.0f32
+            friction: 0.0f32
+            adhesion: 0.0f32
+            shell: 0.0f32
+        }
+        s.p0 = sim_specs_read_f32_3(mut r, data, what)?
+        s.p1 = sim_specs_read_f32_3(mut r, data, what)?
+        s.r = r.read_f32(data, what)?
+        s.h = r.read_f32(data, what)?
+        s.friction = r.read_f32(data, what)?
+        s.adhesion = r.read_f32(data, what)?
+        s.shell = r.read_f32(data, what)?
+        solids.push(s)
+    }
+    let nv = r.read_u32(data, what)?.to_u64()
+    if nv > r.remaining(data) / 60u64 { fail err_invalid("truncated ${what} snow volumes") }
+    let volumes = Vec.with_capacity<BaSnowVolume>(nv)
+    for _i in 0u64..nv {
+        let v = BaSnowVolume {
+            kind: r.read_u32(data, what)?
+            id: r.read_u32(data, what)?
+            min: [0.0f32; 3]
+            max: [0.0f32; 3]
+            center: [0.0f32; 3]
+            radius: 0.0f32
+            velocity: [0.0f32; 3]
+            material: 0u32
+            at_rest: 0u32
+        }
+        v.min = sim_specs_read_f32_3(mut r, data, what)?
+        v.max = sim_specs_read_f32_3(mut r, data, what)?
+        v.center = sim_specs_read_f32_3(mut r, data, what)?
+        v.radius = r.read_f32(data, what)?
+        v.velocity = sim_specs_read_f32_3(mut r, data, what)?
+        v.material = r.read_u32(data, what)?
+        v.at_rest = r.read_u32(data, what)?
+        volumes.push(v)
+    }
+    let nc = r.read_u32(data, what)?.to_u64()
+    if nc > r.remaining(data) / 72u64 { fail err_invalid("truncated ${what} snow covers") }
+    let covers = Vec.with_capacity<BaSnowCover>(nc)
+    for _i in 0u64..nc {
+        let c = BaSnowCover {
+            depth_m: r.read_f32(data, what)?
+            min: [0.0f32; 2]
+            max: [0.0f32; 2]
+            max_slope_deg: 0.0f32
+            edge_rounding_m: 0.0f32
+            overhang_m: 0.0f32
+            undulation: 0.0f32
+            undulation_scale_m: 0.0f32
+            grain: 0.0f32
+            clearance_m: 0.0f32
+            sky_exposure: 0.0f32
+            wind: [0.0f32; 2]
+            material: 0u32
+            seed: 0u32
+            first_receiver: 0u32
+            receiver_count: 0u32
+            feather_m: 0.0f32
+            holds: 0u64
+        }
+        c.min[0u64] = r.read_f32(data, what)?
+        c.min[1u64] = r.read_f32(data, what)?
+        c.max[0u64] = r.read_f32(data, what)?
+        c.max[1u64] = r.read_f32(data, what)?
+        c.max_slope_deg = r.read_f32(data, what)?
+        c.edge_rounding_m = r.read_f32(data, what)?
+        c.overhang_m = r.read_f32(data, what)?
+        c.undulation = r.read_f32(data, what)?
+        c.undulation_scale_m = r.read_f32(data, what)?
+        c.grain = r.read_f32(data, what)?
+        c.clearance_m = r.read_f32(data, what)?
+        c.sky_exposure = r.read_f32(data, what)?
+        c.wind[0u64] = r.read_f32(data, what)?
+        c.wind[1u64] = r.read_f32(data, what)?
+        c.material = r.read_u32(data, what)?
+        c.seed = r.read_u32(data, what)?
+        c.first_receiver = r.read_u32(data, what)?
+        c.receiver_count = r.read_u32(data, what)?
+        c.feather_m = r.read_f32(data, what)?
+        covers.push(c)
+    }
+    let wind: Option<BaSnowWind> = .None
+    if r.read_u8(data, what)? != 0u8 {
+        let w = BaSnowWind {
+            velocity: [0.0f32; 3]
+            gust: 0.0f32
+            turbulence: 0.0f32
+            eddy: 0.0f32
+            cell: 0.0f32
+            seed: 0u32
+        }
+        w.velocity = sim_specs_read_f32_3(mut r, data, what)?
+        w.gust = r.read_f32(data, what)?
+        w.turbulence = r.read_f32(data, what)?
+        w.eddy = r.read_f32(data, what)?
+        w.cell = r.read_f32(data, what)?
+        w.seed = r.read_u32(data, what)?
+        wind = .Some(w)
+    }
+    let fall: Option<BaSnowFall> = .None
+    if r.read_u8(data, what)? != 0u8 {
+        let f = BaSnowFall {
+            flakes: r.read_u32(data, what)?
+            size: [0.0f32; 2]
+            mix: [0.0f32; 4]
+            accumulation: 0.0f32
+            material: 0u32
+            seed: 0u32
+        }
+        f.size[0u64] = r.read_f32(data, what)?
+        f.size[1u64] = r.read_f32(data, what)?
+        for k in 0u64..4u64 { f.mix[k] = r.read_f32(data, what)? }
+        f.accumulation = r.read_f32(data, what)?
+        f.material = r.read_u32(data, what)?
+        f.seed = r.read_u32(data, what)?
+        fall = .Some(f)
+    }
+    let powder: Option<BaSnowPowder> = .None
+    if r.read_u8(data, what)? != 0u8 {
+        let p = BaSnowPowder {
+            capacity: r.read_u32(data, what)?
+            threshold: r.read_f32(data, what)?
+            rate: r.read_f32(data, what)?
+            radius: [0.0f32; 2]
+            seed: r.read_u32(data, what)?
+        }
+        p.radius[0u64] = r.read_f32(data, what)?
+        p.radius[1u64] = r.read_f32(data, what)?
+        powder = .Some(p)
+    }
+    SnowSpec {
+        config_hash: hash
+        materials: materials
+        solids: solids
+        covers: covers
+        volumes: volumes
+        wind: wind
+        fall: fall
+        powder: powder
+        coupling: .None
+    }
+}
+
+priv fn sim_specs_encode_scene_fail(s: SceneState) -> Vec<u8> fails { FfiError } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(sim_specs_MAGIC)
+    sim_persist_push_u32_checked(mut b, s.liquids.len(), "spec liquids")?
+    for i in 0u64..s.liquids.len() {
+        match s.liquids[i].spec {
+            .Some(sp) => {
+                sim_specs_push_opt_u8(mut b, true)
+                sim_specs_push_liquid_spec(mut b, sp)?
+            },
+            .None => sim_specs_push_opt_u8(mut b, false),
+        }
+    }
+    sim_persist_push_u32_checked(mut b, s.snows.len(), "spec snows")?
+    for i in 0u64..s.snows.len() {
+        match s.snows[i].spec {
+            .Some(sp) => {
+                sim_specs_push_opt_u8(mut b, true)
+                sim_specs_push_snow_spec(mut b, sp)?
+            },
+            .None => sim_specs_push_opt_u8(mut b, false),
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn sim_specs_encode_scene(s: SceneState) -> Option<Vec<u8>> {
+    let any = false
+    for i in 0u64..s.liquids.len() {
+        if s.liquids[i].spec is .Some(_) { any = true }
+    }
+    for i in 0u64..s.snows.len() {
+        if s.snows[i].spec is .Some(_) { any = true }
+    }
+    if !any { return .None }
+    let res = try sim_specs_encode_scene_fail(s)
+    match res {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn sim_specs_apply_scene_fail(mut s: SceneState, bytes: [u8]) -> () fails { FfiError } {
+    if !has_magic(bytes, sim_specs_MAGIC) { fail err_invalid("bad simulation spec magic") }
+    let body = bytes
+    let r = BinReader.new()
+    r.pos = 10u64
+    let nl = r.read_u32(body, "spec liquids")?.to_u64()
+    for i in 0u64..nl {
+        let has = r.read_u8(body, "spec liquid flag")?
+        if has != 0u8 {
+            let sp = sim_specs_read_liquid_spec(mut r, body, "spec liquid")?
+            if i < s.liquids.len() {
+                s.liquids[i].spec = .Some(sp)
+            }
+        }
+    }
+    let ns = r.read_u32(body, "spec snows")?.to_u64()
+    for i in 0u64..ns {
+        let has = r.read_u8(body, "spec snow flag")?
+        if has != 0u8 {
+            let sp = sim_specs_read_snow_spec(mut r, body, "spec snow")?
+            if i < s.snows.len() {
+                s.snows[i].spec = .Some(sp)
+            }
+        }
+    }
+    if r.pos != body.len() {
+        fail err_invalid("trailing bytes in simulation spec")
+    }
+}
+
+pub fn sim_specs_apply_scene(mut s: SceneState, bytes: [u8]) -> () {
+    let res = try sim_specs_apply_scene_fail(mut s, bytes)
+    match res {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+pub fn sim_specs_read_engine(e: ba_commands.dom.NativeEngine) -> Option<Vec<u8>> {
+    match e.doc.extra_props.get_cloned(SIM_SPECS_PROP.clone()) {
+        .Some(v) => match v {
+            .Str { value } => {
+                let res = try std.enc.hex_decode_vec(value.clone())
+                match res {
+                    .Ok(bytes) => .Some(bytes),
+                    .Err(_) => .None,
+                }
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn sim_specs_store_engine(mut e: ba_commands.dom.NativeEngine, encoded: Option<Vec<u8>>) {
+    match encoded {
+        .Some(bytes) => {
+            let hex = std.enc.hex_str(bytes.view_of())
+            e.doc.extra_props.insert(SIM_SPECS_PROP.clone(), ba_commands.jv.str_v(hex))
+        },
+        .None => {
+            let _ = e.doc.extra_props.remove(SIM_SPECS_PROP.clone())
+        },
+    }
 }

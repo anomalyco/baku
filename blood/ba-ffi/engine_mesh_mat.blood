@@ -108,14 +108,14 @@ priv fn engine_mesh_mat_sync_f32_param(mut st: SceneState, mi: u64, p: Map<str, 
     match p.get_cloned(key) {
         .Some(.I32 { .. }) => shader_put_i32(mut st.materials[mi].graph, nid, key, std.f32.round(v).to_i32()),
         .Some(.F32 { .. }) => shader_put_f32(mut st.materials[mi].graph, nid, key, v),
-        _ => {},
+        _ => shader_put_f32(mut st.materials[mi].graph, nid, key, v),
     }
 }
 
 priv fn engine_mesh_mat_sync_i32_param(mut st: SceneState, mi: u64, p: Map<str, ShaderVal>, nid: u32, key: str, v: i32) {
     match p.get_cloned(key) {
         .Some(.I32 { .. }) => shader_put_i32(mut st.materials[mi].graph, nid, key, v),
-        _ => {},
+        _ => shader_put_i32(mut st.materials[mi].graph, nid, key, v),
     }
 }
 
@@ -123,7 +123,7 @@ priv fn engine_mesh_mat_sync_color_param(mut st: SceneState, mi: u64, p: Map<str
     match p.get_cloned(key) {
         .Some(.Vec4 { .. }) => shader_put_param(mut st.materials[mi].graph, nid, key, ShaderVal.Vec4 { v: [rgb[0u64], rgb[1u64], rgb[2u64], a] }),
         .Some(.Vec3 { .. }) => shader_put_f3(mut st.materials[mi].graph, nid, key, rgb),
-        _ => {},
+        _ => shader_put_f3(mut st.materials[mi].graph, nid, key, rgb),
     }
 }
 
@@ -131,7 +131,7 @@ priv fn engine_mesh_mat_sync_vec3_param(mut st: SceneState, mi: u64, p: Map<str,
     match p.get_cloned(key) {
         .Some(.Vec3 { .. }) => shader_put_f3(mut st.materials[mi].graph, nid, key, v),
         .Some(.Vec4 { .. }) => shader_put_param(mut st.materials[mi].graph, nid, key, ShaderVal.Vec4 { v: [v[0u64], v[1u64], v[2u64], 1.0f32] }),
-        _ => {},
+        _ => shader_put_f3(mut st.materials[mi].graph, nid, key, v),
     }
 }
 
@@ -1289,15 +1289,16 @@ priv fn engine_mesh_mat_solidify(mut mesh: MeshData, thickness: f32, offset: f32
     let _ = mesh.remove_attr("custom_normal")
 }
 
-priv fn engine_mesh_mat_displace(mut mesh: MeshData, strength: f32, scale: f32, depth: u32) fails { FfiError } {
+priv fn engine_mesh_mat_displace(mut mesh: MeshData, strength: f32, mid_level: f32) fails { FfiError } {
+    if !std.f32.is_finite(strength) || !std.f32.is_finite(mid_level) {
+        fail err_invalid("invalid displace parameters")
+    }
+    let dv = strength * (1.0f32 - mid_level)
+    if dv == 0.0f32 { return }
     let pos = Vec.with_capacity<[f32; 3]>(mesh.positions.len())
-    let dscale = depth.to_f32()
     for i in 0u64..mesh.positions.len() {
         let p = mesh.positions[i]
-        let nx = std.f32.sin(p[0u64] * scale * 1.7f32 + dscale * 0.3f32) * std.f32.cos(p[1u64] * scale * 0.9f32 + 0.7f32)
-        let ny = std.f32.sin(p[1u64] * scale * 2.3f32 + dscale * 0.7f32) * std.f32.cos(p[2u64] * scale * 1.1f32 + 1.3f32)
-        let nz = std.f32.sin(p[2u64] * scale * 1.3f32 + dscale * 0.5f32) * std.f32.cos(p[0u64] * scale * 0.7f32 + 0.2f32)
-        let q = [p[0u64] + nx * strength, p[1u64] + ny * strength, p[2u64] + nz * strength]
+        let q = [p[0u64], p[1u64], p[2u64] + dv]
         if !std.f32.is_finite(q[0u64]) || !std.f32.is_finite(q[1u64]) || !std.f32.is_finite(q[2u64]) {
             fail err_invalid("displacement produced a non-finite vertex")
         }
@@ -1470,22 +1471,235 @@ priv fn engine_mesh_mat_modifier_target_id(st: SceneState, entry: ModifierEntry)
     .None
 }
 
+priv fn engine_mesh_mat_mesh_to_geom(mesh: MeshData, uv_index: i64) -> ba_commands.dom.MeshGeometry {
+    let g = ba_commands.dom.MeshGeometry.empty()
+    let nv = mesh.positions.len()
+    let pi = 0u64
+    while pi < nv {
+        g.positions.push(mesh.positions[pi])
+        pi += 1u64
+    }
+    let ne = mesh.edges.len()
+    let ei = 0u64
+    while ei < ne {
+        g.edges.push(mesh.edges[ei])
+        ei += 1u64
+    }
+    if mesh.face_offsets.len() >= 2u64 && mesh.corner_verts.len() > 0u64 {
+        let fo = 0u64
+        while fo < mesh.face_offsets.len() {
+            g.face_offsets.push(mesh.face_offsets[fo].to_i32())
+            fo += 1u64
+        }
+        let cv = 0u64
+        while cv < mesh.corner_verts.len() {
+            g.corner_verts.push(mesh.corner_verts[cv].to_i32())
+            cv += 1u64
+        }
+    } else {
+        let tris = mesh.indices.len() / 3u64
+        g.face_offsets.push(0i32)
+        let mut_off = 0u64
+        let t = 0u64
+        while t < tris {
+            let b = t * 3u64
+            g.corner_verts.push(mesh.indices[b].to_i32())
+            g.corner_verts.push(mesh.indices[b + 1u64].to_i32())
+            g.corner_verts.push(mesh.indices[b + 2u64].to_i32())
+            mut_off = mut_off + 3u64
+            g.face_offsets.push(mut_off.to_i32())
+            t += 1u64
+        }
+    }
+    if uv_index >= 0i64 && uv_index.to_u64() < mesh.uv_layers.len() {
+        let layer = mesh.uv_layers[uv_index.to_u64()]
+        if layer.uvs.len() > 0u64 && layer.uvs.len() == g.corner_verts.len() {
+            let ui = 0u64
+            while ui < layer.uvs.len() {
+                g.uvs.push(layer.uvs[ui])
+                ui += 1u64
+            }
+        }
+    }
+    let mi = 0u64
+    while mi < mesh.material_indices.len() {
+        g.material_indices.push(mesh.material_indices[mi].to_i32())
+        mi += 1u64
+    }
+    let sf = 0u64
+    while sf < mesh.sharp_faces.len() {
+        g.sharp_face.push(mesh.sharp_faces[sf])
+        sf += 1u64
+    }
+    let se = 0u64
+    while se < mesh.sharp_edges.len() {
+        g.sharp_edge.push(mesh.sharp_edges[se])
+        se += 1u64
+    }
+    g
+}
+
+priv fn engine_mesh_mat_geom_to_mesh(base: MeshData, g: ba_commands.dom.MeshGeometry, uv_outputs: Vec<Vec<[f32; 2]>>) -> MeshData {
+    let out = base.clone()
+    let positions = Vec.with_capacity<[f32; 3]>(g.positions.len())
+    let pi = 0u64
+    while pi < g.positions.len() {
+        positions.push(g.positions[pi])
+        pi += 1u64
+    }
+    out.positions = positions
+    let edges = Vec.with_capacity<[i32; 2]>(g.edges.len())
+    let ei = 0u64
+    while ei < g.edges.len() {
+        edges.push(g.edges[ei])
+        ei += 1u64
+    }
+    out.edges = edges
+    let face_offsets = Vec.with_capacity<u32>(g.face_offsets.len())
+    let fo = 0u64
+    while fo < g.face_offsets.len() {
+        let v = g.face_offsets[fo]
+        if v >= 0i32 { face_offsets.push(v.to_u32()) } else { face_offsets.push(0u32) }
+        fo += 1u64
+    }
+    let corner_verts = Vec.with_capacity<u32>(g.corner_verts.len())
+    let cv = 0u64
+    while cv < g.corner_verts.len() {
+        let v = g.corner_verts[cv]
+        if v >= 0i32 { corner_verts.push(v.to_u32()) } else { corner_verts.push(0u32) }
+        cv += 1u64
+    }
+    let indices = Vec.new<u32>()
+    if g.face_offsets.len() >= 2u64 {
+        let faces = g.face_offsets.len() - 1u64
+        let f = 0u64
+        while f < faces {
+            let a = g.face_offsets[f]
+            let b = g.face_offsets[f + 1u64]
+            if a >= 0i32 && b > a + 2i32 && b.to_u64() <= g.corner_verts.len() {
+                let start = a.to_u64()
+                let end = b.to_u64()
+                let v0 = g.corner_verts[start].to_u32()
+                let k = start + 1u64
+                while k + 1u64 < end {
+                    indices.push(v0)
+                    indices.push(g.corner_verts[k].to_u32())
+                    indices.push(g.corner_verts[k + 1u64].to_u32())
+                    k += 1u64
+                }
+            }
+            f += 1u64
+        }
+    }
+    out.indices = indices
+    let uv_layers = Vec.with_capacity<UvLayer>(base.uv_layers.len())
+    let li = 0u64
+    while li < base.uv_layers.len() {
+        let uvs = if li < uv_outputs.len() { uv_outputs[li].clone() } else { Vec.new<[f32; 2]>() }
+        uv_layers.push(UvLayer { name: base.uv_layers[li].name.clone(), uvs: uvs })
+        li += 1u64
+    }
+    out.uv_layers = uv_layers
+    let mats = Vec.with_capacity<u32>(g.material_indices.len())
+    let mi = 0u64
+    while mi < g.material_indices.len() {
+        let v = g.material_indices[mi]
+        if v >= 0i32 { mats.push(v.to_u32()) } else { mats.push(0u32) }
+        mi += 1u64
+    }
+    out.material_indices = mats
+    let sf = Vec.with_capacity<bool>(g.sharp_face.len())
+    let sfi = 0u64
+    while sfi < g.sharp_face.len() {
+        sf.push(g.sharp_face[sfi])
+        sfi += 1u64
+    }
+    out.sharp_faces = sf
+    let se = Vec.with_capacity<bool>(g.sharp_edge.len())
+    let sei = 0u64
+    while sei < g.sharp_edge.len() {
+        se.push(g.sharp_edge[sei])
+        sei += 1u64
+    }
+    out.sharp_edges = se
+    out.edge_creases = Vec.new<f32>()
+    out.face_offsets = face_offsets
+    out.corner_verts = corner_verts
+    out.normals = model_vertex_normals(out.positions.view_of(), out.indices.view_of())
+    let _ = out.remove_attr("custom_normal")
+    out
+}
+
+priv fn engine_mesh_mat_subsurf_mesh(mesh: MeshData, levels: u32, simple: bool, crease_vals: Vec<f32>, use_limit: bool) -> MeshData {
+    if levels == 0u32 { return mesh.clone() }
+    let n_layers = mesh.uv_layers.len()
+    let base_geom = ba_commands.dom.MeshGeometry.empty()
+    let uv_outputs = Vec.new<Vec<[f32; 2]>>()
+    if n_layers == 0u64 {
+        let g0 = engine_mesh_mat_mesh_to_geom(mesh.clone(), -1i64)
+        base_geom = ba_commands.dom.da_subsurf_geom(g0, levels, simple, crease_vals.clone(), use_limit)
+    } else {
+        let li = 0u64
+        while li < n_layers {
+            let g0 = engine_mesh_mat_mesh_to_geom(mesh.clone(), li.to_i64())
+            let g1 = ba_commands.dom.da_subsurf_geom(g0, levels, simple, crease_vals.clone(), use_limit)
+            if li == 0u64 { base_geom = g1.clone() }
+            uv_outputs.push(g1.uvs.clone())
+            li += 1u64
+        }
+    }
+    engine_mesh_mat_geom_to_mesh(mesh, base_geom, uv_outputs)
+}
+
+priv fn engine_mesh_mat_bevel_mesh(mesh: MeshData, width: f32, segments: u32, profile: f32, angle_limit: f32, affect_verts: bool, clamp_overlap: bool, harden: bool) -> MeshData {
+    let n_layers = mesh.uv_layers.len()
+    let base_geom = ba_commands.dom.MeshGeometry.empty()
+    let uv_outputs = Vec.new<Vec<[f32; 2]>>()
+    if n_layers == 0u64 {
+        let g0 = engine_mesh_mat_mesh_to_geom(mesh.clone(), -1i64)
+        base_geom = ba_commands.core.mesh.bmesh_ops.bevel_modifier_geometry_full(g0, width, segments, profile, angle_limit, affect_verts, clamp_overlap, harden)
+    } else {
+        let li = 0u64
+        while li < n_layers {
+            let g0 = engine_mesh_mat_mesh_to_geom(mesh.clone(), li.to_i64())
+            let g1 = ba_commands.core.mesh.bmesh_ops.bevel_modifier_geometry_full(g0, width, segments, profile, angle_limit, affect_verts, clamp_overlap, harden)
+            if li == 0u64 { base_geom = g1.clone() }
+            uv_outputs.push(g1.uvs.clone())
+            li += 1u64
+        }
+    }
+    engine_mesh_mat_geom_to_mesh(mesh, base_geom, uv_outputs)
+}
+
 priv fn engine_mesh_mat_apply_mesh_modifier(mut mesh: MeshData, entry: ModifierEntry) -> MeshData fails { FfiError } {
     let kind = entry.kind
     let spec = entry.spec
     match kind {
         BA_MOD_SUBSURF => {
+            if mesh.shape_keys.len() > 0u64 {
+                fail err_invalid("mesh rewrite does not support shape keys")
+            }
             let levels = spec.count
-            mesh = game_ops_eval_subsurf_mesh(mesh, levels)?
+            let creases = if mesh.edges.len() > 0u64 && mesh.edges.len() == mesh.edge_creases.len() {
+                mesh.edge_creases.clone()
+            } else {
+                Vec.new<f32>()
+            }
+            let use_limit = (spec.flags & 64u32) == 0u32
+            mesh = engine_mesh_mat_subsurf_mesh(mesh, levels, false, creases, use_limit)
         },
         BA_MOD_BEVEL => {
+            if mesh.shape_keys.len() > 0u64 {
+                fail err_invalid("mesh rewrite does not support shape keys")
+            }
             let width = if spec.param0 > 0.0f32 { spec.param0 } else { 0.05f32 }
             let segments = if spec.count == 0u32 { 1u32 } else { spec.count }
             let profile = spec.param1
+            let angle_limit = spec.param2
             let affect_verts = (spec.flags & 1u32) != 0u32
             let clamp = (spec.flags & 8192u32) == 0u32
             let harden = (spec.flags & 32768u32) != 0u32
-            mesh = model_bevel_mesh_options(mut mesh, width, segments, profile, affect_verts, clamp, harden)?
+            mesh = engine_mesh_mat_bevel_mesh(mesh, width, segments, profile, angle_limit, affect_verts, clamp, harden)
         },
         BA_MOD_SOLIDIFY => {
             let thickness = if spec.param0 != 0.0f32 { spec.param0 } else { 0.02f32 }
@@ -1496,12 +1710,17 @@ priv fn engine_mesh_mat_apply_mesh_modifier(mut mesh: MeshData, entry: ModifierE
             engine_mesh_mat_solidify(mut mesh, thickness, offset, rim, even_offset, flip_normals)?
         },
         BA_MOD_DISPLACE => {
+            if mesh.shape_keys.len() > 0u64 {
+                fail err_invalid("mesh rewrite does not support shape keys")
+            }
             let strength = spec.param0
-            let scale = if spec.param1 > 0.0f32 { spec.param1 } else { 1.0f32 }
-            let depth = if spec.count == 0u32 { 1u32 } else { spec.count }
-            engine_mesh_mat_displace(mut mesh, strength, scale, depth)?
+            let mid_level = spec.param1
+            engine_mesh_mat_displace(mut mesh, strength, mid_level)?
         },
         BA_MOD_MASK => {
+            if mesh.shape_keys.len() > 0u64 {
+                fail err_invalid("mesh rewrite does not support shape keys")
+            }
             let threshold = spec.param0
             let invert = (spec.flags & 1u32) != 0u32
             let label = entry.target_name.clone()
@@ -1550,9 +1769,6 @@ priv fn engine_mesh_mat_apply_modifiers_inner(mut st: SceneState, id: u32) fails
     let (oi, mi) = st.resolve_mesh_obj(id)?
     let nmods = st.objects[oi].modifiers.len()
     if nmods == 0u64 { return }
-    if st.meshes[mi].shape_keys.len() > 0u64 {
-        fail err_invalid("mesh rewrite does not support shape keys")
-    }
     let mods = Vec.with_capacity<ModifierEntry>(nmods)
     for k in 0u64..nmods {
         mods.push(st.objects[oi].modifiers[k].clone())

@@ -301,6 +301,15 @@ pub fn params_schema() -> std.json.Value {
         ba_commands.jv.set(mut s, "items", move items_schema)
         s
     })
+    ba_commands.jv.set(mut props, "material_slots", move {
+        let s = ba_commands.jv.obj()
+        ba_commands.jv.set(mut s, "type", move ba_commands.jv.str_v("array"))
+        let items_schema = ba_commands.jv.obj()
+        ba_commands.jv.set(mut items_schema, "type", move ba_commands.jv.str_v("integer"))
+        ba_commands.jv.set(mut items_schema, "minimum", move ba_commands.jv.u64_v(0u64))
+        ba_commands.jv.set(mut s, "items", move items_schema)
+        s
+    })
     ba_commands.jv.set(mut props, "use_cage", move {
         let s = ba_commands.jv.obj()
         ba_commands.jv.set(mut s, "type", move ba_commands.jv.str_v("boolean"))
@@ -1054,14 +1063,14 @@ fn parse_request(
     ))
 }
 priv fn bake_ctx_gpu_enabled(ctx: ba_commands.state.CommandContext) -> bool needs { ba_commands.svc.host.RenderExecSvc } {
+    if ctx.config.gpu == ba_protocol.GpuMode.Off {
+        return false
+    }
     if ctx.engine.gpu_enabled() {
         return true
     }
     if ba_commands.render_executor.enabled() {
         return true
-    }
-    if ctx.config.gpu == ba_protocol.GpuMode.Off {
-        return false
     }
     match ctx.state.gpu_renderer_state.clone() {
         .Some(rsv) => ba_commands.jv.bool_or(rsv, "enabled", false),

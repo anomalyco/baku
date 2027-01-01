@@ -361,5 +361,7 @@ priv fn drs_cube() -> ba_blend.WriterGeometry {
         corner_verts: corner_verts,
         uvs: uvs,
         material_indices: Vec.new<i32>(),
+        sharp_face: Vec.new<bool>(),
+        sharp_edge: Vec.new<bool>(),
     }
 }

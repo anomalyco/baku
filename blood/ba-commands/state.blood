@@ -291,19 +291,27 @@ pub fn BasimsrcDoc.encode_real(p: BasimsrcDoc) -> Result<Vec<u8>, str> {
     .Ok(w.into_vec())
 }
 
+priv fn overlay_auto_cache_dir(cache_dir: str) -> bool {
+    if cache_dir.len() == 0u64 {
+        return false
+    }
+    std.text.contains(cache_dir.clone(), "baku-sim") || std.text.contains(cache_dir.clone(), "blendcache_")
+}
+
 pub fn BasimsrcDoc.to_overlay(p: BasimsrcDoc, frame_start: i32, frame_end: i32) -> EngineOverlay {
     let snow = Vec.with_capacity<OverlaySnowSource>(p.snow.len())
     for i in 0..p.snow.len() {
         let s = p.snow[i]
         let nm: str = if i == 0u64 { "Snow".clone() } else { "Snow.${i}" }
+        let snow_end: i32 = if s.last_frame > 0u32 { s.last_frame.to_i32() } else { frame_end }
         snow.push(OverlaySnowSource {
             index: s.index,
             name: nm,
             cache_dir: s.cache_dir.clone(),
             object_name: "SnowGPU".clone(),
-            frame_start: frame_start,
-            frame_end: frame_end,
-            auto_cache: false,
+            frame_start: 0i32,
+            frame_end: snow_end,
+            auto_cache: overlay_auto_cache_dir(s.cache_dir.clone()),
             bounds_min: [0.0f32, 0.0f32, 0.0f32],
             bounds_max: [0.0f32, 0.0f32, 0.0f32],
             frames: Vec.new<(i32, Vec<u8>)>(),
@@ -321,7 +329,7 @@ pub fn BasimsrcDoc.to_overlay(p: BasimsrcDoc, frame_start: i32, frame_end: i32) 
             preset: "water".clone(),
             frame_start: frame_start,
             frame_end: frame_end,
-            auto_cache: false,
+            auto_cache: overlay_auto_cache_dir(l.cache_dir.clone()),
         })
     }
     EngineOverlay { snow: snow, liquids: liquids, revision: 0u64 }

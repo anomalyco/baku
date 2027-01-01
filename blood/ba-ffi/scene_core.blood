@@ -3829,7 +3829,7 @@ priv fn scene_core_add_mesh_inner(mut st: SceneState, name: str, move positions:
     mut_mesh.positions = positions
     mut_mesh.indices = indices
     mut_mesh.material_indices = Vec.filled<u32>(mut_mesh.indices.len() / 3u64, 0u32)
-    mut_mesh.sharp_faces = Vec.filled<bool>(mut_mesh.indices.len() / 3u64, false)
+    mut_mesh.sharp_faces = Vec.filled<bool>(mut_mesh.indices.len() / 3u64, true)
     mut_mesh.users = 1u32
     let obj = SceneObject.new(obj_id, final_name, BA_OBJ_MESH, .Some(mesh_data_id))
     if st.collections.len() > 0u64 {

@@ -2133,15 +2133,6 @@ priv fn game_ops_mesh_removed(mesh: MeshData) -> bool {
     }
 }
 
-priv fn game_ops_material_slot_index(slots: [u32], raw: u32) -> u32 {
-    if raw == BA_INVALID_ID { return 0u32 }
-    for i in 0u64..slots.len() {
-        if slots[i] == raw { return i.to_u32() }
-    }
-    if raw.to_u64() < slots.len() { return raw }
-    0u32
-}
-
 priv fn game_ops_mesh_topology(mesh: MeshData) -> (u64, u64, u64) fails { FfiError } {
     let faces = mesh.face_count()
     let corners = mesh.corner_count()
@@ -2180,7 +2171,6 @@ priv fn game_ops_build_mesh_read(st: SceneState, id: u32, room: BaMeshInfo, eval
     if game_ops_mesh_removed(st.meshes[pair.1]) {
         fail err_invalid("mesh has been removed")
     }
-    let slots = st.objects[pair.0].materials.clone()
     let world = st.world_matrix(id)?
     let mesh = if evaluated != 0u32 {
         CoreBackend.eval_mesh(st, id)?
@@ -2262,7 +2252,7 @@ priv fn game_ops_build_mesh_read(st: SceneState, id: u32, room: BaMeshInfo, eval
     let face_materials = Vec.with_capacity<u32>(faces)
     for f in 0u64..faces {
         let raw = if f < mesh.material_indices.len() { mesh.material_indices[f] } else { 0u32 }
-        face_materials.push(game_ops_material_slot_index(slots.view_of(), raw))
+        if raw == BA_INVALID_ID { face_materials.push(0u32) } else { face_materials.push(raw) }
     }
     let face_flat = Vec.with_capacity<u8>(faces)
     for f in 0u64..faces {
@@ -2789,149 +2779,12 @@ pub fn impl_ba_scene_bake_ex(scene: u64, target_id: u32, source_ids: u64, source
 }
 priv fn game_ops_eval_subsurf_mesh(mesh: MeshData, levels: u32) -> MeshData fails { FfiError } {
     if levels == 0u32 { return mesh.clone() }
-    let topo = ba_shape.gn.Topology.default()
-    let has_poly = mesh.face_offsets.len() >= 2u64 && mesh.corner_verts.len() >= 3u64
-    if has_poly {
-        let faces = mesh.face_offsets.len() - 1u64
-        for f in 0u64..faces {
-            let start = mesh.face_offsets[f].to_u64()
-            let end = mesh.face_offsets[f + 1u64].to_u64()
-            if end <= start || end - start < 3u64 || end > mesh.corner_verts.len() { continue }
-            let face = Vec.with_capacity<u32>(end - start)
-            let ci = start
-            while ci < end {
-                face.push(mesh.corner_verts[ci])
-                ci += 1u64
-            }
-            topo.push_vec(face)
-        }
+    let creases = if mesh.edges.len() > 0u64 && mesh.edges.len() == mesh.edge_creases.len() {
+        mesh.edge_creases.clone()
     } else {
-        let tc = mesh.indices.len() / 3u64
-        for t in 0u64..tc {
-            topo.push_tri(mesh.indices[t * 3u64], mesh.indices[t * 3u64 + 1u64], mesh.indices[t * 3u64 + 2u64])
-        }
+        Vec.new<f32>()
     }
-    let face_count = ba_shape.gn.Topology.face_count(topo)
-    let corner_count = topo.indices.len()
-    let positions = Vec.with_capacity<math.Vec3>(mesh.positions.len())
-    for p in mesh.positions {
-        positions.push(math.Vec3.new(p[0u64], p[1u64], p[2u64]))
-    }
-    let has_uv = mesh.uv_layers.len() > 0u64
-    let uv_index = if mesh.render_uv.to_u64() < mesh.uv_layers.len() { mesh.render_uv.to_u64() } else { 0u64 }
-    let uvs = Vec.filled<math.Vec2>(mesh.positions.len(), math.Vec2.ZERO)
-    if has_uv {
-        let layer = mesh.uv_layers[uv_index]
-        if layer.uvs.len() >= corner_count {
-            let assigned = Vec.filled<bool>(mesh.positions.len(), false)
-            let ci = 0u64
-            while ci < corner_count {
-                let v = topo.indices[ci].to_u64()
-                if v < uvs.len() && !assigned[v] {
-                    uvs[v] = math.Vec2.new(layer.uvs[ci][0u64], layer.uvs[ci][1u64])
-                    assigned[v] = true
-                }
-                ci += 1u64
-            }
-        }
-    }
-    let empty_uvs = Vec.new<math.Vec2>()
-    let uv_arg = if has_uv { uvs.view_of() } else { empty_uvs.view_of() }
-    let mesh_res = try ba_shape.gn.Mesh.new(positions.view_of(), topo, uv_arg)
-    let gn_mesh = match mesh_res {
-        .Ok(v) => v,
-        .Err(e) => fail err_invalid("subsurf failed: ${e.message}"),
-    }
-    let face_mats = Vec.with_capacity<u32>(face_count)
-    let face_smooth = Vec.with_capacity<u32>(face_count)
-    for f in 0u64..face_count {
-        let m = if f < mesh.material_indices.len() { mesh.material_indices[f] } else { 0u32 }
-        face_mats.push(m)
-        let sharp = if f < mesh.sharp_faces.len() { mesh.sharp_faces[f] } else { false }
-        if sharp { face_smooth.push(0u32) } else { face_smooth.push(1u32) }
-    }
-    gn_mesh.materials = face_mats
-    gn_mesh.smooth = face_smooth
-    let creases = Vec.new<ba_shape.gn.EdgeCrease>()
-    if !mesh.edge_creases.is_empty() && mesh.edges.len() == mesh.edge_creases.len() {
-        for ei in 0u64..mesh.edges.len() {
-            let s = mesh.edge_creases[ei]
-            let e = mesh.edges[ei]
-            if s > 0.0f32 && e[0u64] >= 0i32 && e[1u64] >= 0i32 {
-                creases.push(ba_shape.gn.EdgeCrease.new(e[0u64].to_u32(), e[1u64].to_u32(), s))
-            }
-        }
-    }
-    let op = ba_shape.gn.Subsurf { levels: levels, simple: false }
-    let sub_res = try ba_shape.gn.apply_subsurf_with_creases(op, gn_mesh, creases.view_of())
-    let sub_pair = match sub_res {
-        .Ok(v) => v,
-        .Err(e) => fail err_invalid("subsurf failed: ${e.message}"),
-    }
-    let out_gn = sub_pair.0
-    let out_positions = Vec.with_capacity<[f32; 3]>(out_gn.positions.len())
-    for p in out_gn.positions {
-        out_positions.push([p.x, p.y, p.z])
-    }
-    let poly_offsets = out_gn.topology.face_offsets.clone()
-    let poly_corners = out_gn.topology.indices.clone()
-    let out_faces = if poly_offsets.len() >= 2u64 { poly_offsets.len() - 1u64 } else { 0u64 }
-    let tri_indices = Vec.new<u32>()
-    for f in 0u64..out_faces {
-        let start = poly_offsets[f].to_u64()
-        let end = poly_offsets[f + 1u64].to_u64()
-        if end <= start || end - start < 3u64 || end > poly_corners.len() { continue }
-        let a = poly_corners[start]
-        let k = start + 1u64
-        while k + 1u64 < end {
-            tri_indices.push(a)
-            tri_indices.push(poly_corners[k])
-            tri_indices.push(poly_corners[k + 1u64])
-            k += 1u64
-        }
-    }
-    let out_mats = Vec.with_capacity<u32>(out_faces)
-    let out_sharp = Vec.with_capacity<bool>(out_faces)
-    for f in 0u64..out_faces {
-        if f < out_gn.materials.len() { out_mats.push(out_gn.materials[f]) } else { out_mats.push(0u32) }
-        let sm = if f < out_gn.smooth.len() { out_gn.smooth[f] != 0u32 } else { true }
-        out_sharp.push(!sm)
-    }
-    let out_uv_layers = Vec.new<UvLayer>()
-    if has_uv {
-        let layer_name = mesh.uv_layers[uv_index].name.clone()
-        let out_uvs = Vec.with_capacity<[f32; 2]>(poly_corners.len())
-        let ci = 0u64
-        while ci < poly_corners.len() {
-            let v = poly_corners[ci].to_u64()
-            if v < out_gn.uvs.len() {
-                let uv = out_gn.uvs[v]
-                out_uvs.push([uv.x, uv.y])
-            } else {
-                out_uvs.push([0.0f32, 0.0f32])
-            }
-            ci += 1u64
-        }
-        out_uv_layers.push(UvLayer { name: layer_name, uvs: out_uvs })
-    }
-    let out = mesh.clone()
-    out.positions = out_positions
-    out.indices = tri_indices
-    out.edges = model_compute_poly_edges(poly_offsets.view_of(), poly_corners.view_of())
-    out.normals = model_vertex_normals(out.positions.view_of(), out.indices.view_of())
-    out.uv_layers = out_uv_layers
-    if out.uv_layers.len() > 0u64 {
-        out.active_uv = 0u32
-        out.render_uv = 0u32
-    }
-    out.material_indices = out_mats
-    out.sharp_faces = out_sharp
-    out.sharp_edges = Vec.new<bool>()
-    out.edge_creases = Vec.new<f32>()
-    out.face_offsets = poly_offsets
-    out.corner_verts = poly_corners
-    let _ = out.remove_attr("custom_normal")
-    out
+    engine_mesh_mat_subsurf_mesh(mesh, levels, false, creases, true)
 }
 
 /// Evaluate a mesh object's shape keys and enabled modifiers for `evaluated = 1` reads.
@@ -2989,7 +2842,13 @@ pub fn standalone_eval_mesh(scene: SceneState, obj_id: u32) -> MeshData fails { 
         if !entry.enabled { continue }
         if entry.kind == BA_MOD_SUBSURF {
             let levels = entry.spec.count
-            out = game_ops_eval_subsurf_mesh(out, levels)?
+            let creases = if out.edges.len() > 0u64 && out.edges.len() == out.edge_creases.len() {
+                out.edge_creases.clone()
+            } else {
+                Vec.new<f32>()
+            }
+            let use_limit = (entry.spec.flags & 64u32) == 0u32
+            out = engine_mesh_mat_subsurf_mesh(out, levels, false, creases, use_limit)
         } else if entry.kind == BA_MOD_SHRINKWRAP {
             let target_id = engine_mesh_mat_modifier_target_id(scene, entry)
             if target_id is .Some(tid) {

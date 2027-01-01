@@ -759,23 +759,125 @@ uint64_t ba_fos_getcwd(uint8_t *dst, size_t cap) {
 
 /* ---- Raw backtrace capture for failure_site ---- */
 
+#if defined(_MSC_VER)
+#define BA_FOS_FP_ATTR __declspec(noinline)
+#elif defined(__clang__)
+#define BA_FOS_FP_ATTR __attribute__((noinline))
+#elif defined(__GNUC__)
+#define BA_FOS_FP_ATTR __attribute__((noinline, optimize("no-omit-frame-pointer")))
+#else
+#define BA_FOS_FP_ATTR
+#endif
+
+#if !defined(_WIN32) && (defined(__linux__) || defined(__APPLE__))
+static int ba_fos_stack_bounds(uintptr_t *lo, uintptr_t *hi) {
+#if defined(__linux__)
+    pthread_attr_t attr;
+    if (pthread_getattr_np(pthread_self(), &attr) != 0) return 0;
+    void *addr = NULL;
+    size_t size = 0u;
+    int ok = pthread_attr_getstack(&attr, &addr, &size) == 0;
+    pthread_attr_destroy(&attr);
+    if (!ok || !addr || size == 0u) return 0;
+    uintptr_t base = (uintptr_t)addr;
+    if (base > UINTPTR_MAX - size) return 0;
+    *lo = base;
+    *hi = base + size;
+    return 1;
+#elif defined(__APPLE__)
+    void *base = pthread_get_stackaddr_np(pthread_self());
+    size_t size = pthread_get_stacksize_np(pthread_self());
+    if (!base || size == 0u) return 0;
+    uintptr_t top = (uintptr_t)base;
+    if (top < (uintptr_t)size) return 0;
+    *hi = top;
+    *lo = top - (uintptr_t)size;
+    return 1;
+#else
+    (void)lo;
+    (void)hi;
+    return 0;
+#endif
+}
+
+static size_t ba_fos_fp_walk(uintptr_t *out, size_t cap) {
+#if defined(__GNUC__) || defined(__clang__)
+    uintptr_t lo = 0u;
+    uintptr_t hi = 0u;
+    if (!ba_fos_stack_bounds(&lo, &hi)) return 0u;
+    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
+    const uintptr_t align_mask = sizeof(void *) - 1u;
+    const size_t frame_bytes = 2u * sizeof(void *);
+    size_t n = 0u;
+    while (n < cap) {
+        if ((fp & align_mask) != 0u) break;
+        if (fp < lo) break;
+        if (hi < frame_bytes) break;
+        if (fp > hi - frame_bytes) break;
+        const uintptr_t *frame = (const uintptr_t *)(uintptr_t)fp;
+        uintptr_t next_fp = frame[0];
+        uintptr_t ret = frame[1];
+        if (ret == 0u) break;
+        out[n++] = ret;
+        if (next_fp == 0u) break;
+        if ((next_fp & align_mask) != 0u) break;
+        if (next_fp <= fp) break;
+        if (next_fp < lo) break;
+        if (hi < frame_bytes) break;
+        if (next_fp > hi - frame_bytes) break;
+        fp = next_fp;
+    }
+    return n;
+#else
+    (void)out;
+    (void)cap;
+    return 0u;
+#endif
+}
+#endif
+
+BA_FOS_FP_ATTR
 uint64_t ba_fos_backtrace(uint64_t *out, size_t cap) {
-#if defined(BA_FOS_HAS_BACKTRACE)
     if (!out || cap == 0u) return 0u;
     size_t want = cap > (size_t)INT_MAX ? (size_t)INT_MAX : cap;
     if (want > SIZE_MAX / sizeof(void *)) return 0u;
+#if defined(_WIN32)
     void **tmp = (void **)malloc(want * sizeof(void *));
     if (!tmp) return 0u;
-    int n = backtrace(tmp, (int)want);
-    uint64_t got = (n > 0) ? (uint64_t)n : 0u;
+    USHORT n = CaptureStackBackTrace(0u, (ULONG)want, tmp, NULL);
+    uint64_t got = (uint64_t)n;
     for (uint64_t i = 0u; i < got; ++i) {
         out[i] = (uint64_t)(uintptr_t)tmp[i];
     }
     free(tmp);
     return got;
 #else
-    (void)out; (void)cap;
-    return 0u;
+    uint64_t got = 0u;
+#if defined(BA_FOS_HAS_BACKTRACE)
+    void **tmp = (void **)malloc(want * sizeof(void *));
+    if (tmp) {
+        int n = backtrace(tmp, (int)want);
+        if (n > 0) got = (uint64_t)n;
+        for (uint64_t i = 0u; i < got; ++i) {
+            out[i] = (uint64_t)(uintptr_t)tmp[i];
+        }
+        free(tmp);
+    }
+#endif
+#if (defined(__linux__) || defined(__APPLE__)) && (defined(__GNUC__) || defined(__clang__))
+    uintptr_t *fpbuf = (uintptr_t *)malloc(want * sizeof(uintptr_t));
+    if (fpbuf) {
+        uint64_t fp_got = (uint64_t)ba_fos_fp_walk(fpbuf, want);
+        if (fp_got > got) {
+            for (uint64_t i = 0u; i < fp_got; ++i) {
+                out[i] = (uint64_t)fpbuf[i];
+            }
+            got = fp_got;
+        }
+        free(fpbuf);
+    }
+#endif
+    return got;
 #endif
 }
 

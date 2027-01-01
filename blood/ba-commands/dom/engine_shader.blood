@@ -3179,7 +3179,7 @@ pub fn NativeEngine.shader_limit_warnings(e: NativeEngine) -> Vec<str> {
             let ws = ds_warn_for_tree(m.node_tree.clone(), label)
             let k: u64 = 0u64
             while k < ws.len() {
-                ds_vec_push_unique(mut out.clone(), ws[k].clone())
+                ds_vec_push_unique(mut out, ws[k].clone())
                 k = k + 1u64
             }
         }
@@ -3192,7 +3192,7 @@ pub fn NativeEngine.shader_limit_warnings(e: NativeEngine) -> Vec<str> {
             let ws = ds_warn_for_tree(w.node_tree.clone(), "The world shader")
             let k: u64 = 0u64
             while k < ws.len() {
-                ds_vec_push_unique(mut out.clone(), ws[k].clone())
+                ds_vec_push_unique(mut out, ws[k].clone())
                 k = k + 1u64
             }
         }
@@ -3206,7 +3206,7 @@ pub fn NativeEngine.shader_limit_warnings(e: NativeEngine) -> Vec<str> {
             let ws = ds_warn_for_tree(t.clone(), label)
             let k: u64 = 0u64
             while k < ws.len() {
-                ds_vec_push_unique(mut out.clone(), ws[k].clone())
+                ds_vec_push_unique(mut out, ws[k].clone())
                 k = k + 1u64
             }
         }
@@ -3439,7 +3439,7 @@ pub fn NativeEngine.image_packed_bytes(e: NativeEngine, image: Handle) -> Result
     }
     let ii: u64 = ds_opt_u64(ii_opt)
     let img = e.doc.images[ii].clone()
-    if img.packed || img.packed_bytes.len() > 0u64 {
+    if img.packed_bytes.len() > 0u64 {
         return .Ok(.Some(img.packed_bytes))
     }
     .Ok(.None)

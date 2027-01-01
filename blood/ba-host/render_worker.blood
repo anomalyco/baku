@@ -1760,6 +1760,17 @@ priv fn rw_dispatch_cmd(mut rep: rw_Replica, cmd: str, params: std.json.Value) -
         ba_farm.FarmOs,
         ba_commands.svc.host.CmdEnv,
     } {
+    if cmd == "render.frame" {
+        let frame: i32 = match ba_commands.jv.i32_at(params.clone(), "frame") {
+            .Some(f) => f,
+            .None => rep.engine.frame(),
+        }
+        if frame >= 0i32 {
+            let uf: u32 = frame.to_u32()
+            let arr: [u32; 1] = [uf]
+            let _prepared = ba_commands.svc.host.PluginSvc.prepare_render_frames(mut rep.engine, arr, .Some(uf), false)?
+        }
+    }
     let reg = ba_commands.HandlerRegistry.new()
     let specs = ba_commands.spec_abi.SpecRegistry.load_all()
     ba_commands.HandlerRegistry.dispatch(

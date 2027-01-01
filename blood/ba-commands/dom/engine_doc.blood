@@ -1583,6 +1583,63 @@ priv fn dd_remap_one(stored: str, src_parts: Vec<str>, src_norm: str, dst_parts:
     dd_parts_join_relative(dst_parts, abs_parts)
 }
 
+priv fn dd_library_dir(doc: MemDoc, lib_name: Option<str>, doc_path: str) -> str {
+    let name: str = match lib_name {
+        .Some(n) => n.clone(),
+        .None => return ba_commands.path.parent_or_empty(doc_path)
+    }
+    if name.len() == 0u64 { return ba_commands.path.parent_or_empty(doc_path) }
+    let budget: u64 = std.u64.saturating_add(doc.libraries.len(), 1u64)
+    dd_library_dir_depth(doc, name, doc_path, budget)
+}
+
+priv fn dd_library_dir_depth(doc: MemDoc, lib_name: str, doc_path: str, depth: u64) -> str {
+    let doc_dir: str = ba_commands.path.parent_or_empty(doc_path)
+    if depth == 0u64 || lib_name.len() == 0u64 { return doc_dir }
+    let idx_opt = dd_library_idx_by_name(doc, lib_name.clone())
+    let li: u64 = match idx_opt {
+        .Some(i) => i,
+        .None => return doc_dir
+    }
+    let lib = doc.libraries[li].clone()
+    if lib.filepath.len() == 0u64 { return doc_dir }
+    if ba_commands.path.is_abs(lib.filepath.clone()) {
+        return ba_commands.path.parent_or_empty(ba_commands.path.normalize(lib.filepath.clone()))
+    }
+    let parent_base: str = match lib.parent {
+        .Some(p) => {
+            if p.len() > 0u64 && p != lib_name {
+                dd_library_dir_depth(doc, p, doc_path, depth - 1u64)
+            } else {
+                doc_dir
+            }
+        },
+        .None => doc_dir
+    }
+    let rel: str = lib.filepath.clone()
+    if std.text.starts_with(rel.clone(), "//") { rel = rel[2u64..rel.len()].clone() }
+    let joined: str = if parent_base.len() > 0u64 { ba_commands.path.join(parent_base, rel) } else { rel }
+    ba_commands.path.parent_or_empty(ba_commands.path.normalize(joined))
+}
+
+priv fn dd_library_idx_by_name(doc: MemDoc, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.libraries.len() {
+        if doc.libraries[i].name == name { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dd_expand_external_for(doc: MemDoc, raw: str, lib_name: Option<str>, doc_path: str) -> str {
+    if raw.len() == 0u64 { return "" }
+    if ba_commands.path.is_abs(raw.clone()) { return ba_commands.path.normalize(raw.clone()) }
+    let base: str = dd_library_dir(doc, lib_name, doc_path)
+    let rel: str = if std.text.starts_with(raw.clone(), "//") { raw[2u64..raw.len()].clone() } else { raw.clone() }
+    if base.len() > 0u64 { return ba_commands.path.normalize(ba_commands.path.join(base, rel)) }
+    rel
+}
+
 priv fn dd_expand_external(raw: str, file_path: str) -> str {
     if raw.len() == 0u64 { return "" }
     if std.text.starts_with(raw.clone(), "//") {
@@ -2934,7 +2991,7 @@ pub fn NativeEngine.pack_all_external(mut e: NativeEngine) -> Result<u64, ShimEr
     while i < e.doc.images.len() {
         let img = e.doc.images[i].clone()
         if !img.packed && img.library is .None && img.source != "GENERATED" && img.filepath.len() > 0u64 && !std.text.starts_with(img.filepath.clone(), "<") && img.filepath != ".Bfont" {
-            let disk_path: str = dd_expand_external(img.filepath.clone(), e.file_path_val.clone())
+            let disk_path: str = dd_expand_external_for(e.doc, img.filepath.clone(), img.library.clone(), e.file_path_val.clone())
             if disk_path.len() > 0u64 {
                 match dd_read_file(disk_path) {
                     .Some(bytes) => {
@@ -2959,25 +3016,25 @@ pub fn NativeEngine.external_paths_json(e: NativeEngine) -> Result<str, ShimErro
     let i: u64 = 0u64
     while i < e.doc.libraries.len() {
         let p: str = e.doc.libraries[i].filepath.clone()
-        if p.len() > 0u64 && !std.text.starts_with(p.clone(), "<") && !e.doc.libraries[i].packed { out.push(dd_expand_external(p, fp)) }
+        if p.len() > 0u64 && !std.text.starts_with(p.clone(), "<") && !e.doc.libraries[i].packed { out.push(dd_expand_external_for(e.doc, p, e.doc.libraries[i].parent.clone(), fp)) }
         i = i + 1u64
     }
     i = 0u64
     while i < e.doc.images.len() {
         let p: str = e.doc.images[i].filepath.clone()
-        if p.len() > 0u64 && !e.doc.images[i].packed && !std.text.starts_with(p.clone(), "<") && p != ".Bfont" && e.doc.images[i].source != "GENERATED" { out.push(dd_expand_external(p, fp)) }
+        if p.len() > 0u64 && !e.doc.images[i].packed && !std.text.starts_with(p.clone(), "<") && p != ".Bfont" && e.doc.images[i].source != "GENERATED" { out.push(dd_expand_external_for(e.doc, p, e.doc.images[i].library.clone(), fp)) }
         i = i + 1u64
     }
     i = 0u64
     while i < e.doc.volumes.len() {
         let p: str = e.doc.volumes[i].filepath.clone()
-        if p.len() > 0u64 && !std.text.starts_with(p.clone(), "<") { out.push(dd_expand_external(p, fp)) }
+        if p.len() > 0u64 && !std.text.starts_with(p.clone(), "<") { out.push(dd_expand_external_for(e.doc, p, e.doc.volumes[i].library.clone(), fp)) }
         i = i + 1u64
     }
     i = 0u64
     while i < e.doc.texts.len() {
         let p: str = e.doc.texts[i].filepath.clone()
-        if p.len() > 0u64 && !std.text.starts_with(p.clone(), "<") { out.push(dd_expand_external(p, fp)) }
+        if p.len() > 0u64 && !std.text.starts_with(p.clone(), "<") { out.push(dd_expand_external_for(e.doc, p, e.doc.texts[i].library.clone(), fp)) }
         i = i + 1u64
     }
     let arr: std.json.Value = ba_commands.jv.str_list_v(out.view_of())

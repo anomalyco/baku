@@ -1087,28 +1087,50 @@ pub fn scene_extension_provenance(e: ba_commands.dom.NativeEngine) -> Vec<ba_far
     out
 }
 
+priv fn parse_actor_binding_eval_id(bytes: [u8]) -> Option<str> {
+    let c = ba_commands.jv.BinCursor.new()
+    let mres: Result<u32, str> = c.read_u32_le(bytes)
+    let magic = match mres { .Ok(v) => v, .Err(_) => return .None }
+    if magic != 0x54434142u32 { return .None }
+    let vres: Result<u32, str> = c.read_u32_le(bytes)
+    let version = match vres { .Ok(v) => v, .Err(_) => return .None }
+    if version < 1u32 || version > 2u32 { return .None }
+    if version >= 2u32 {
+        let ares: Result<u64, str> = c.read_u64_le(bytes)
+        match ares { .Ok(_) => {}, .Err(_) => return .None }
+    }
+    match c.lp_str(bytes) {
+        .Ok(eval_id) => if eval_id.len() > 0u64 { .Some(eval_id) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
 pub fn scene_actor_eval_ids(e: ba_commands.dom.NativeEngine) -> Vec<str> {
     let out = Vec.new<str>()
     let oi: u64 = 0u64
     while oi < e.doc.objects.len() {
         let obj = e.doc.objects[oi]
+        let mut_found: Option<str> = .None
         match obj.idprop_bytes.get_cloned("ba_actor".clone()) {
-            .Some(bytes) => {
-                let c = ba_commands.jv.BinCursor.new()
-                let mres: Result<u32, str> = c.read_u32_le(bytes.view_of())
-                let magic = match mres { .Ok(v) => v, .Err(_) => { oi = oi + 1u64; continue } }
-                if magic != 0x54434142u32 { oi = oi + 1u64; continue }
-                let vres: Result<u32, str> = c.read_u32_le(bytes.view_of())
-                match vres { .Ok(_) => {}, .Err(_) => { oi = oi + 1u64; continue } }
-                let ares: Result<u64, str> = c.read_u64_le(bytes.view_of())
-                match ares { .Ok(_) => {}, .Err(_) => { oi = oi + 1u64; continue } }
-                match c.lp_str(bytes.view_of()) {
-                    .Ok(eval_id) => {
-                        if eval_id.len() > 0u64 && !ext_str_list_contains(out.view_of(), eval_id.clone()) {
-                            out.push(eval_id)
-                        }
-                    },
-                    .Err(_) => {},
+            .Some(bytes) => { mut_found = parse_actor_binding_eval_id(bytes.view_of()) },
+            .None => {},
+        }
+        if mut_found is .None {
+            // Fallback: scan binary idprops for a BACT binding under any key.
+            let keys = obj.idprop_bytes.keys_cloned()
+            let ki: u64 = 0u64
+            while ki < keys.len() && mut_found is .None {
+                match obj.idprop_bytes.get_cloned(keys[ki].clone()) {
+                    .Some(v) => { mut_found = parse_actor_binding_eval_id(v.view_of()) },
+                    .None => {},
+                }
+                ki = ki + 1u64
+            }
+        }
+        match mut_found {
+            .Some(eval_id) => {
+                if !ext_str_list_contains(out.view_of(), eval_id.clone()) {
+                    out.push(eval_id)
                 }
             },
             .None => {},
@@ -1127,6 +1149,38 @@ pub fn build_ext_requirements(
     if bake_actors { return out }
     let stored = scene_extension_provenance(e)
     let eval_ids = scene_actor_eval_ids(e)
+    if eval_ids.len() == 0u64 && stored.len() > 0u64 {
+        let si: u64 = 0u64
+        while si < stored.len() {
+            let p = stored[si].clone()
+            if p.id.len() > 0u64 {
+                out.push(ba_farm.ExtRequirement {
+                    id: p.id.clone(),
+                    eval_ids: p.eval_ids.clone(),
+                    provenance: .Some(p),
+                })
+            }
+            si = si + 1u64
+        }
+        return out
+    }
+    if eval_ids.len() == 0u64 && manifests.len() > 0u64 {
+        let mi0: u64 = 0u64
+        while mi0 < manifests.len() {
+            let m = manifests[mi0].clone()
+            if m.id.len() > 0u64 && m.evaluators.len() > 0u64 {
+                let evs = Vec.new<str>()
+                let ei0: u64 = 0u64
+                while ei0 < m.evaluators.len() {
+                    evs.push(m.evaluators[ei0].eval_id.clone())
+                    ei0 = ei0 + 1u64
+                }
+                out.push(ba_farm.ExtRequirement { id: m.id.clone(), eval_ids: evs, provenance: .None })
+            }
+            mi0 = mi0 + 1u64
+        }
+        if out.len() > 0u64 { return out }
+    }
     let req_ids = Vec.new<str>()
     let req_evals = Vec.new<Vec<str>>()
     let req_provs = Vec.new<Option<ba_farm.ExtProvenance>>()
@@ -1208,12 +1262,17 @@ pub fn augment_ext_sources(
     required: Vec<ba_farm.ExtRequirement>,
     explicit: Vec<ba_farm.ExtSource>,
     manifests: Vec<ba_commands.svc.types.ExtManifest>,
-) -> Vec<ba_farm.ExtSource> needs { std.sys.Fs } {
+) -> Vec<ba_farm.ExtSource> needs { std.sys.Fs, ba_commands.svc.rig.ExtSvc } {
     let out = Vec.new<ba_farm.ExtSource>()
     let i: u64 = 0u64
     while i < explicit.len() {
         out.push(explicit[i].clone())
         i = i + 1u64
+    }
+    let extra_dirs: Vec<str> = Vec.new<str>()
+    let standard: Vec<ba_commands.svc.types.ExtManifest> = match ba_commands.svc.rig.ExtSvc.discover(.None, extra_dirs.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<ba_commands.svc.types.ExtManifest>(),
     }
     let ri: u64 = 0u64
     while ri < required.len() {
@@ -1225,23 +1284,102 @@ pub fn augment_ext_sources(
             oi = oi + 1u64
         }
         if !has {
+            let found = false
             let mi: u64 = 0u64
-            while mi < manifests.len() {
-                let m = manifests[mi].clone()
+            while mi < standard.len() && !found {
+                let m = standard[mi].clone()
                 if m.id == req.id || ext_starts_with_eval(req.id.clone(), m.id.clone()) {
                     let dir = m.dir.clone()
                     if dir.len() > 0u64 {
                         let abs = match ba_commands.path.absolutize(dir.clone()) { .Ok(p) => p, .Err(_) => dir }
                         out.push(ba_farm.ExtSource { id: m.id.clone(), source: abs, target: .None })
-                        break
+                        found = true
                     }
                 }
                 mi = mi + 1u64
+            }
+            if !found {
+                let mj: u64 = 0u64
+                while mj < manifests.len() && !found {
+                    let m = manifests[mj].clone()
+                    if !m.loaded && (m.id == req.id || ext_starts_with_eval(req.id.clone(), m.id.clone())) {
+                        let dir = m.dir.clone()
+                        if dir.len() > 0u64 {
+                            let abs = match ba_commands.path.absolutize(dir.clone()) { .Ok(p) => p, .Err(_) => dir }
+                            out.push(ba_farm.ExtSource { id: m.id.clone(), source: abs, target: .None })
+                            found = true
+                        }
+                    }
+                    mj = mj + 1u64
+                }
             }
         }
         ri = ri + 1u64
     }
     out
+}
+
+pub fn preflight_scene_eligibility(
+    e: ba_commands.dom.NativeEngine,
+    frames: [i32],
+) -> Result<Vec<str>, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
+    let sc_eng: str = match e.active_scene_data() {
+        .Ok(sc) => sc.render.engine.clone(),
+        .Err(_) => "".clone(),
+    }
+    preflight_scene_eligibility_for(e, frames, sc_eng)
+}
+
+pub fn preflight_scene_eligibility_for(
+    e: ba_commands.dom.NativeEngine,
+    frames: [i32],
+    engine_name: str,
+) -> Result<Vec<str>, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
+    let sc_eng: str = match e.active_scene_data() {
+        .Ok(sc) => sc.render.engine.clone(),
+        .Err(_) => "".clone(),
+    }
+    let override_eng: str = ba_commands.jv.upper(engine_name.clone())
+    let eng_raw: str = if override_eng.len() > 0u64 { override_eng } else { sc_eng }
+    let eng: str = ba_commands.jv.upper(eng_raw)
+    if eng != "CYCLES" {
+        return .Err(preflight_refusal_error(
+            "not_cycles",
+            .None,
+            "Set scene.render.engine = 'CYCLES' or pass --engine CYCLES before renting cloud workers.",
+        ))
+    }
+    match ba_commands.render_export.preflight_home(e, frames) {
+        .Ok(warnings) => .Ok(warnings),
+        .Err(err) => {
+            let reason: str = err.code.clone()
+            let detail: Option<str> = ba_commands.render_export.policy.ExportError.local_detail(err)
+            .Err(preflight_refusal_error(
+                reason,
+                detail,
+                "Resolve the ineligible scene dependency before renting cloud workers.",
+            ))
+        },
+    }
+}
+
+priv fn preflight_refusal_error(
+    reason: str,
+    detail: Option<str>,
+    hint: str,
+) -> ba_protocol.CommandError {
+    let warning: str = ba_commands.render_plan.export_warning_detail(reason.clone(), detail.clone())
+    let msg: str = "Farm preflight refused render (${reason}): ${warning}"
+    let d: std.json.Value = ba_commands.jv.obj()
+    ba_commands.jv.set(mut d, "reason", ba_commands.jv.str_v(reason.clone()))
+    match detail.clone() {
+        .Some(v) => if v.len() > 0u64 {
+            ba_commands.jv.set(mut d, "detail", ba_commands.jv.str_v(v))
+        },
+        .None => {},
+    }
+    let e: ba_protocol.CommandError = ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, msg)
+    e.with_hint(hint).with_details(d)
 }
 
 priv fn farm_rna_str(e: ba_commands.dom.NativeEngine, path: str) -> Option<str> {
@@ -1264,7 +1402,9 @@ pub fn resolve_farm_device(
     config: ba_protocol.BaConfig,
     requested: str,
     engine_name: str,
-) -> Result<ba_farm.Device, ba_protocol.CommandError> needs { ba_commands.svc.core.CoreSvc, ba_commands.svc.host.RenderExecSvc } {
+) -> Result<ba_farm.Device, ba_protocol.CommandError> needs { ba_commands.svc.core.CoreSvc, ba_commands.svc.host.RenderExecSvc, std.sys.Fs, std.sys.Env } {
+    let _elig = preflight_scene_eligibility_for(e, [], engine_name.clone())?
+    let eng_eff: str = ba_commands.jv.upper(engine_name.clone())
     let req = ba_commands.jv.upper(requested.clone())
     if req == "CPU" { return .Ok(ba_farm.Device.Cpu) }
     let lazy = ba_commands.render_executor.enabled() || (config.gpu != ba_protocol.GpuMode.Off && match state.gpu_renderer_state.clone() {
@@ -1275,9 +1415,9 @@ pub fn resolve_farm_device(
     let wants_gpu = if req == "GPU" || req == "OPTIX" || req == "METAL" {
         true
     } else if req == "AUTO" {
-        engine_name == "CYCLES" && scene_dev == "GPU"
+        eng_eff == "CYCLES" && scene_dev == "GPU"
     } else {
-        engine_name == "CYCLES" && scene_dev == "GPU"
+        eng_eff == "CYCLES" && scene_dev == "GPU"
     }
     if !wants_gpu { return .Ok(ba_farm.Device.Cpu) }
     let gpu_ready = e.gpu_on || lazy

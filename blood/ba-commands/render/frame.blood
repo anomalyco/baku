@@ -145,6 +145,37 @@ priv fn frame_files(mut ctx: ba_commands.state.CommandContext, params: std.json.
 }
 
 pub fn ensure_live_sim_frame(mut ctx: ba_commands.state.CommandContext, frame: i32) -> Result<(), ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let allow_solve: bool = !ctx.state.render_replica
+    let prepared: bool = false
+    if frame >= 0i32 {
+        let uf: u32 = frame.to_u32()
+        let arr: [u32; 1] = [uf]
+        prepared = ba_commands.svc.host.PluginSvc.prepare_render_frames(mut ctx.engine, arr, .Some(uf), allow_solve)?
+    }
+    if prepared {
+        match ctx.engine.active_scene() {
+            .Ok(h) => {
+                match ctx.engine.idprop_get_bytes(h, ba_commands.state.SIM_SOURCES_PROP) {
+                    .Ok(bytes) => {
+                        match ba_commands.state.EngineOverlay.decode_basimsrc(bytes.view_of()) {
+                            .Ok(ov) => {
+                                if ov.has_snow() || ov.has_liquids() {
+                                    ctx.state.blood_scene = .Some(ba_commands.state.BloodSceneState {
+                                        overlay: ov,
+                                        last_hash: "",
+                                    })
+                                }
+                            },
+                            .Err(_) => ()
+                        }
+                    },
+                    .Err(_) => ()
+                }
+            },
+            .Err(_) => ()
+        }
+        return .Ok(())
+    }
     let has_sim = match ctx.state.blood_scene {
         .Some(bs) => bs.overlay.has_snow() || bs.overlay.has_liquids(),
         .None => false,
@@ -162,10 +193,17 @@ pub fn ensure_live_sim_frame(mut ctx: ba_commands.state.CommandContext, frame: i
                 }
             }
             if found == 0u64 && !sn.cache_dir.is_empty() {
-                let pad = ba_commands.jv.fmt_i32_pad(frame, 4u64)
-                let cache_path = ba_commands.path.join(sn.cache_dir.clone(), "snow_${pad}.bsnow")
-                if ba_commands.path.exists(cache_path) {
-                    let cache_bytes = match ba_commands.path.read_bytes(cache_path) {
+                let pad6 = ba_commands.jv.fmt_i32_pad(frame, 6u64)
+                let path6 = ba_commands.path.join(sn.cache_dir.clone(), "snow_${pad6}.bsnow")
+                let pad4 = ba_commands.jv.fmt_i32_pad(frame, 4u64)
+                let path4 = ba_commands.path.join(sn.cache_dir.clone(), "snow_${pad4}.bsnow")
+                let cache_path: str = if ba_commands.path.exists(path6.clone()) {
+                    path6
+                } else {
+                    path4
+                }
+                if !cache_path.is_empty() && ba_commands.path.exists(cache_path.clone()) {
+                    let cache_bytes = match ba_commands.path.read_bytes(cache_path.clone()) {
                         .Ok(b) => b,
                         .Err(e) => return .Err(ba_commands.jv.err_io("read snow cache", cache_path, e)),
                     }
@@ -182,7 +220,11 @@ pub fn ensure_live_sim_frame(mut ctx: ba_commands.state.CommandContext, frame: i
         }
         for lq in bs.overlay.liquids {
             if !lq.cache_dir.is_empty() && ba_commands.path.is_dir(lq.cache_dir) {
-                let _ = ba_commands.physics.fluid.playback.load_sequence_frame(mut ctx.engine, lq.cache_dir, lq.object_name, frame, true)?
+                if ba_commands.render_export.fluids.is_bfluid01_dir(lq.cache_dir.clone(), frame) {
+                    let _ = ba_commands.render_export.fluids.apply_bfluid01_dir_frame(mut ctx.engine, lq.cache_dir.clone(), lq.index, frame)?
+                } else {
+                    let _ = ba_commands.physics.fluid.playback.load_sequence_frame(mut ctx.engine, lq.cache_dir, lq.object_name, frame, true)?
+                }
             } else if frame >= lq.frame_start && frame <= lq.frame_end {
                 return .Err(ba_commands.jv.err_state_hint(
                     "Live liquid overlay '${lq.name}' has no cache directory for frame ${frame}",
@@ -393,12 +435,20 @@ priv fn write_frame_cam_sidecar(
 }
 
 pub fn handle_frame(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    handle_frame_with_sidecar(mut ctx, params, true)
+}
+
+pub fn handle_frame_no_sidecar(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    handle_frame_with_sidecar(mut ctx, params, false)
+}
+
+priv fn handle_frame_with_sidecar(mut ctx: ba_commands.state.CommandContext, params: std.json.Value, write_sidecar: bool) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     let _ext_opts = ba_commands.farm_abi.parse_ext_options(params.clone())?
     if ctx.state.active_remote_scene(ctx.engine) is .Some(pin) {
         return handle_frame_remote_pinned(mut ctx, pin, params)
     }
     let checkpoint = ctx.engine.checkpoint()
-    let result = handle_frame_inner(mut ctx, params, false)
+    let result = handle_frame_inner(mut ctx, params, false, write_sidecar)
     let _ = ctx.engine.restore(checkpoint)
     result
 }
@@ -460,7 +510,7 @@ pub fn handle_frame_remote_pinned(mut ctx: ba_commands.state.CommandContext, pin
     ba_commands.render.farm.run_remote_pinned_frame(mut ctx, pin, spec, ff.out, farm_fmt)
 }
 
-priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: std.json.Value, pinned: bool) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: std.json.Value, pinned: bool, write_sidecar: bool) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     let _ext_opts = ba_commands.farm_abi.parse_ext_options(params.clone())?
     let started = std.sys.Clock.now()
     ba_commands.handlers.session.scene_guard(ctx.engine, params)?
@@ -476,7 +526,8 @@ priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: st
     if simplify_opt is .Some(s) {
         check_range("simplify_subdiv", s, -1i32, 12i32)?
     }
-    if is_preview {
+    let internal_binary: bool = ba_commands.jv.bool_or(params, "_internal_binary", false)
+    if is_preview && !internal_binary {
         for key in ["engine", "file_format", "passes"] {
             if ba_commands.jv.has_non_null(params, key) {
                 return .Err(invalid("'$key' applies to preset scene only, not '$preset'", "Drop '$key', or pass preset scene to override it."))
@@ -589,7 +640,7 @@ priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: st
     ensure_live_sim_frame(mut ctx, ff.frame)?
     let view_opt = ba_commands.jv.get(params, "view")
     let requested_camera: Option<str> = ba_commands.jv.text_opt(params, "camera")?
-    let cam_tuple: (Option<str>, str, bool) = match ba_commands.render.abi.resolve_camera(ctx.engine, requested_camera) {
+    let cam_tuple: (Option<str>, str, bool) = match ba_commands.render.abi.resolve_camera_at(ctx.engine, requested_camera, ff.frame) {
         .Ok(t) => t,
         .Err(ce) => {
             if view_opt is .Some(vv0) {
@@ -608,7 +659,8 @@ priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: st
         .Some(d) => d.clone(),
         .None => "AUTO",
     }
-    let dev_report = ba_commands.render.core.render_device_report(engine_name, dev_req, "auto", true)
+    let gpu_on: bool = ctx.engine.gpu_enabled() || ba_commands.render.abi.gpu_lazy_allowed(ctx)
+    let dev_report = ba_commands.render.core.render_device_report(engine_name, dev_req, "auto", gpu_on)
     let device_used: str = ba_commands.jv.str_or(dev_report, "device", engine_name)
     let cpu_warning: Option<str> = ba_commands.jv.text_opt(dev_report, "fallback_reason")?
     let film_opt = opt_flag(params, "film_transparent")?
@@ -708,7 +760,9 @@ priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: st
                 let fh: u32 = match ba_commands.jv.u64_at(res.clone(), "height") { .Some(v) => v.to_u32(), .None => 0u32 }
                 let out_w: u32 = if fw > 0u32 { fw } else { eff_w }
                 let out_h: u32 = if fh > 0u32 { fh } else { eff_h }
-                write_frame_cam_sidecar(mut ctx, ff.out, ff.frame, camera_name.clone(), view_opt.clone(), ff.format.clone(), out_w, out_h)
+                if write_sidecar {
+                    write_frame_cam_sidecar(mut ctx, ff.out, ff.frame, camera_name.clone(), view_opt.clone(), ff.format.clone(), out_w, out_h)
+                }
                 return .Ok(res)
             },
             .None => {
@@ -801,6 +855,16 @@ priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: st
     if cpu_warning is .Some(w) {
         warnings.push(w.clone())
     }
+    let wi: u64 = 0u64
+    while wi < rendered.warnings.len() {
+        let rw = rendered.warnings[wi].clone()
+        if rw != "" {
+            if !ba_commands.jv.contains_str(warnings.view_of(), rw.clone()) {
+                warnings.push(move rw)
+            }
+        }
+        wi = wi + 1u64
+    }
     let compared: Option<std.json.Value> = if ff.reference is .Some(ref_path) {
         let ref_bytes = match ba_commands.path.read_bytes(ref_path) {
             .Ok(b) => b,
@@ -823,7 +887,9 @@ priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: st
     let out_len = out_bytes.len()
     let out_sha256: str = ba_commands.jv.sha256_hex(out_bytes.view_of())
     ba_commands.render.core.write_journaled(mut ctx, ff.out, out_bytes.view_of())?
-    write_frame_cam_sidecar(mut ctx, ff.out, ff.frame, camera_name.clone(), view_opt.clone(), ff.format.clone(), width_px, height_px)
+    if write_sidecar {
+        write_frame_cam_sidecar(mut ctx, ff.out, ff.frame, camera_name.clone(), view_opt.clone(), ff.format.clone(), width_px, height_px)
+    }
     let first_render = !ctx.state.first_render_done
     if first_render {
         ctx.state.first_render_done = true

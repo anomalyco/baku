@@ -620,9 +620,6 @@ priv fn RefBuilder.add_entry_refs(
                     .None => {}
                 }
             }
-            if o.override_ref is .Some(v) {
-                b.add_name(c, BlockKind.Object, v, "override_ref")
-            }
         }
         .Mesh => {
             let m = doc.meshes[idx]
@@ -790,6 +787,196 @@ priv fn resolve_driver_owner(
     }
 }
 
+priv fn override_ref_path(raw: str) -> str {
+    match ba_commands.jv.rsplit_once(raw.clone(), ":") {
+        .Some(pair) => std.text.trim(pair.0)
+        .None => std.text.trim(raw)
+    }
+}
+
+priv fn lib_path_slash(p: str) -> str {
+    let s = ba_commands.path.to_slash(p.clone())
+    let out: str = ""
+    let n = s.len
+    let i: u64 = 0u64
+    let prev_sep: bool = true
+    while i < n {
+        let b = s.byte(i)
+        if b == 47u8 {
+            if !prev_sep && out.len > 0u64 {
+                std.text.push_byte(mut out, b)
+            }
+            prev_sep = true
+        } else {
+            std.text.push_byte(mut out, b)
+            prev_sep = false
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn lib_path_components(p: str) -> Vec<str> {
+    let s = lib_path_slash(p)
+    let out = Vec.new<str>()
+    let n = s.len
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let at_end: bool = i == n
+        if at_end || s.byte(i) == 47u8 {
+            if i > start {
+                let seg = s[start..i].clone()
+                if seg != "." {
+                    out.push(move seg)
+                }
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn lib_components_ends_with(a: Vec<str>, b: Vec<str>) -> bool {
+    let alen = a.len()
+    let blen = b.len()
+    if blen == 0u64 || alen < blen {
+        return false
+    }
+    let off = alen - blen
+    let i: u64 = 0u64
+    while i < blen {
+        if a[off + i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn lib_rel_drop_dotdot(parts: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p = parts[i].clone()
+        if p != ".." {
+            out.push(move p)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn lib_path_is_abs(raw: str) -> bool {
+    if ba_commands.jv.strip_prefix(raw.clone(), "//").is_some() {
+        return false
+    }
+    ba_commands.path.is_abs(ba_commands.path.to_slash(raw.clone()))
+}
+
+priv fn lib_path_matches(raw_path: str, lib_fp: str, lib_name: str, allow_suffix: bool) -> bool {
+    if raw_path.len() == 0u64 {
+        return false
+    }
+    if lib_fp == raw_path || (lib_name.len() > 0u64 && lib_name == raw_path) {
+        return true
+    }
+    let ns = lib_path_slash(raw_path)
+    if lib_fp.len() > 0u64 {
+        let ls = lib_path_slash(lib_fp)
+        if ls == ns {
+            return true
+        }
+        if allow_suffix {
+            let rp = lib_path_components(raw_path.clone())
+            let rp_rel = if lib_path_is_abs(raw_path.clone()) { rp } else { lib_rel_drop_dotdot(rp) }
+            let lp = lib_path_components(lib_fp.clone())
+            let lp_rel = if lib_path_is_abs(lib_fp.clone()) { lp } else { lib_rel_drop_dotdot(lp) }
+            if lib_components_ends_with(lp.clone(), rp_rel.clone()) || lib_components_ends_with(rp.clone(), lp_rel.clone()) {
+                return true
+            }
+            let lrel = lib_rel_drop_dotdot(lp)
+            let rrel = lib_rel_drop_dotdot(rp)
+            if lib_components_ends_with(lrel, rrel.clone()) || lib_components_ends_with(rrel, lrel) {
+                return true
+            }
+        }
+    }
+    if lib_name.len() > 0u64 && lib_path_slash(lib_name.clone()) == ns {
+        return true
+    }
+    false
+}
+
+priv fn library_name_index(doc: ba_commands.dom.MemDoc, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.libraries.len() {
+        let lib = doc.libraries[i]
+        if lib.name == name || lib.filepath == name || lib_path_slash(lib.filepath.clone()) == lib_path_slash(name.clone()) {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn override_used_libraries(doc: ba_commands.dom.MemDoc) -> Vec<bool> {
+    let n = doc.libraries.len()
+    let used = Vec.filled<bool>(n, false)
+    for oi in 0..doc.objects.len() {
+        let o = doc.objects[oi]
+        let rf_opt = o.override_ref
+        let .Some(rf) = rf_opt else { continue }
+        let path = override_ref_path(rf)
+        if path.len() == 0u64 {
+            continue
+        }
+        let exact = false
+        for li in 0..n {
+            let lib = doc.libraries[li]
+            if lib_path_matches(path.clone(), lib.filepath, lib.name, false) {
+                used[li] = true
+                exact = true
+            }
+        }
+        if !exact {
+            for li in 0..n {
+                let lib = doc.libraries[li]
+                if lib_path_matches(path.clone(), lib.filepath, lib.name, true) {
+                    used[li] = true
+                }
+            }
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for li in 0..n {
+            let lib = doc.libraries[li]
+            match lib.parent {
+                .Some(p) => {
+                    match library_name_index(doc, p) {
+                        .Some(pi) => {
+                            if used[li] && !used[pi] {
+                                used[pi] = true
+                                changed = true
+                            }
+                            if used[pi] && !used[li] {
+                                used[li] = true
+                                changed = true
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    used
+}
+
 priv fn analyze(doc: ba_commands.dom.MemDoc) -> Analysis {
     let catalog = build_catalog(doc)
     let n = catalog.entries.len()
@@ -940,6 +1127,17 @@ priv fn analyze(doc: ba_commands.dom.MemDoc) -> Analysis {
                     linked_from[li] = std.u64.saturating_add(old, 1u64)
                 }
                 .None => {}
+            }
+        }
+    }
+    let override_libs = override_used_libraries(doc)
+    let lib_start = catalog.starts[kind_index(BlockKind.Library)]
+    for i in 0..override_libs.len() {
+        if override_libs[i] {
+            let li = lib_start + i
+            if li < n {
+                let old = linked_from[li]
+                linked_from[li] = std.u64.saturating_add(old, 1u64)
             }
         }
     }

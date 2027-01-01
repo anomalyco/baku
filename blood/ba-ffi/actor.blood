@@ -1206,10 +1206,1357 @@ priv fn act_ext_eval_v3(st: SceneState, b: ActorBinding, frame: f32) -> Vec<u8> 
 }
 
 // ---------------------------------------------------------------------------
+// Actor part materialization (port of actor/parts.rs)
+// ---------------------------------------------------------------------------
+
+priv const act_pt_part_key: str = "ba_actor_part"
+priv const act_pt_made_key: str = "ba_actor_made"
+priv const act_pt_subdivision: str = "Subdivision"
+priv const act_pt_surface_uv: str = "surface_uv_coordinate"
+
+priv fn act_pt_ext_err(e: ba_ext.NativeExtError) -> FfiError {
+    err_invalid(ba_ext.NativeExtError.format(e))
+}
+
+priv fn act_pt_str_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn act_pt_one_byte() -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(1u64)
+    v.push(1u8)
+    v
+}
+
+priv fn act_pt_u64_bytes(v: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    b.push_u64_le(v)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn act_pt_mark_bytes(kind: u32, name: str) -> Vec<u8> {
+    let prefix = if kind == 1u32 { "curves:" } else { "mesh:" }
+    let out = Vec.with_capacity<u8>(prefix.len() + name.len())
+    for i in 0u64..prefix.len() { out.push(prefix.byte(i)) }
+    for i in 0u64..name.len() { out.push(name.byte(i)) }
+    out
+}
+
+priv fn act_pt_part_key_str(kind: u32, name: str) -> str {
+    "${kind}:${name}"
+}
+
+priv fn act_pt_hash_nonzero(h: u64) -> u64 {
+    if h == 0u64 { 1u64 } else { h }
+}
+
+priv fn act_pt_bytes_put_attr(mut b: std.bytes.Bytes, a: ba_ext.EvalAttribute) {
+    let nb = std.bytes.of_str(a.name.clone())
+    b.push_u32_le(nb.len().to_u32())
+    b.push_bytes(nb)
+    let dom: u8 = match a.domain {
+        .Point => 0u8,
+        .Corner => 1u8,
+        .Face => 2u8,
+        .Strand => 3u8,
+    }
+    b.push_byte(dom)
+    b.push_byte(a.components)
+    b.push_u32_le(a.values.len().to_u32())
+    for i in 0u64..a.values.len() {
+        b.push_u32_le(std.f32.to_bits(a.values[i]))
+    }
+}
+
+priv fn act_pt_mesh_look_hash(m: ba_ext.EvalMesh) -> u64 {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..m.materials.len() {
+        if i > 0u64 { b.push_byte(0u8) }
+        let sb = std.bytes.of_str(m.materials[i].clone())
+        b.push_bytes(sb)
+    }
+    for i in 0u64..4u64 { b.push_byte(m.color_rgba[i]) }
+    b.push_u32_le(std.f32.to_bits(m.roughness))
+    b.push_u32_le(std.f32.to_bits(m.metallic))
+    let raw = std.bytes.Bytes.into_vec(move b)
+    act_pt_hash_nonzero(act_fnval(raw.view_of()))
+}
+
+priv fn act_pt_mesh_settings_hash(m: ba_ext.EvalMesh) -> u64 {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_byte(if m.hidden { 1u8 } else { 0u8 })
+    b.push_u32_le(m.subdiv_viewport)
+    b.push_u32_le(m.subdiv_render)
+    for i in 0u64..m.attributes.len() {
+        act_pt_bytes_put_attr(mut b, m.attributes[i].clone())
+    }
+    let raw = std.bytes.Bytes.into_vec(move b)
+    act_pt_hash_nonzero(act_fnval(raw.view_of()))
+}
+
+priv fn act_pt_curves_look_hash(c: ba_ext.EvalCurves) -> u64 {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    let mb = std.bytes.of_str(c.material.clone())
+    b.push_bytes(mb)
+    for i in 0u64..4u64 { b.push_byte(c.color_rgba[i]) }
+    b.push_u32_le(std.f32.to_bits(c.roughness))
+    let raw = std.bytes.Bytes.into_vec(move b)
+    act_pt_hash_nonzero(act_fnval(raw.view_of()))
+}
+
+priv fn act_pt_curves_settings_hash(c: ba_ext.EvalCurves) -> u64 {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_byte(if c.hidden { 1u8 } else { 0u8 })
+    for i in 0u64..c.attributes.len() {
+        act_pt_bytes_put_attr(mut b, c.attributes[i].clone())
+    }
+    let raw = std.bytes.Bytes.into_vec(move b)
+    act_pt_hash_nonzero(act_fnval(raw.view_of()))
+}
+
+priv fn act_pt_linear(byte: u8) -> f32 {
+    let c = byte.to_f32() / 255.0f32
+    if c <= 0.04045f32 { c / 12.92f32 } else { std.f32.pow((c + 0.055f32) / 1.055f32, 2.4f32) }
+}
+
+priv fn act_pt_material_used_elsewhere(st: SceneState, mid: u32, obj_id: u32) -> bool {
+    for i in 0u64..st.objects.len() {
+        let o = st.objects[i].clone()
+        if o.id == obj_id { continue }
+        for j in 0u64..o.materials.len() { if o.materials[j] == mid { return true } }
+        if o.data_id is .Some(did) {
+            if st.find_curve_idx(did) is .Some(ci) {
+                if st.curves[ci].material == mid { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn act_pt_material_ref_any(st: SceneState, mid: u32) -> bool {
+    for i in 0u64..st.objects.len() {
+        let o = st.objects[i].clone()
+        for j in 0u64..o.materials.len() { if o.materials[j] == mid { return true } }
+        if o.data_id is .Some(did) {
+            if st.find_curve_idx(did) is .Some(ci) {
+                if st.curves[ci].material == mid { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn act_pt_drop_looks(mut st: SceneState, worn: Vec<u32>) {
+    for i in 0u64..worn.len() {
+        let mid = worn[i]
+        let .Some(mi) = st.find_material_idx(mid) else { continue }
+        let mat = st.materials[mi].clone()
+        if mat.library is .Some(_) { continue }
+        let made = mat.idprops.contains(act_pt_made_key.clone()) || mat.idprops.contains(act_pt_part_key.clone())
+        if !made { continue }
+        if act_pt_material_ref_any(st, mid) { continue }
+        let kept = Vec.with_capacity<MaterialData>(if st.materials.len() > 0u64 { st.materials.len() - 1u64 } else { 0u64 })
+        for j in 0u64..st.materials.len() {
+            if j != mi { kept.push(st.materials[j].clone()) }
+        }
+        st.materials = kept
+    }
+}
+
+priv fn act_pt_actor_material(
+    mut st: SceneState,
+    obj_id: u32,
+    obj_name: str,
+    own_opt: Option<u32>,
+    name: str,
+    color: [u8; 4],
+    roughness: f32,
+    metallic: f32,
+    mut mat_names: std.BTreeMap<str, u32>,
+) -> u32 fails { FfiError } {
+    let alpha = if color[3u64] < 255u8 { color[3u64].to_f32() / 255.0f32 } else { 1.0f32 }
+    let base = [act_pt_linear(color[0u64]), act_pt_linear(color[1u64]), act_pt_linear(color[2u64]), alpha]
+    let rough = std.f32.clamp(roughness, 0.0f32, 1.0f32)
+    let metal = std.f32.clamp(metallic, 0.0f32, 1.0f32)
+    if !name.is_empty() {
+        if mat_names.get_cloned(name.clone()) is .Some(found) {
+            if st.find_material_idx(found) is .Some(_) { return found }
+        }
+        let mid = st.alloc_mat_id()?
+        let mat = MaterialData.new(mid, name.clone())
+        mat.base_color = base
+        mat.metallic = metal
+        mat.roughness = rough
+        mat.alpha = alpha
+        mat.users = 1u32
+        mat.idprops.insert(act_pt_made_key.clone(), IdProp.Bytes { value: act_pt_one_byte() })
+        st.materials.push(mat)
+        mat_names.insert(name.clone(), mid)
+        return mid
+    }
+    let existing_opt: Option<u32> = match own_opt {
+        .Some(id) => if st.find_material_idx(id) is .Some(_) { .Some(id) } else { .None },
+        .None => .None,
+    }
+    match existing_opt {
+        .Some(mid) => {
+            let .Some(mi) = st.find_material_idx(mid) else { fail err_invalid("actor material is missing") }
+            let mat = st.materials[mi].clone()
+            mat.base_color = base
+            mat.metallic = metal
+            mat.roughness = rough
+            mat.alpha = alpha
+            mat.users = 1u32
+            mat.graph = MaterialGraph.new()
+            st.materials[mi] = mat
+            mid
+        },
+        .None => {
+            let mid = st.alloc_mat_id()?
+            let mat = MaterialData.new(mid, obj_name.clone())
+            mat.base_color = base
+            mat.metallic = metal
+            mat.roughness = rough
+            mat.alpha = alpha
+            mat.users = 1u32
+            mat.idprops.insert(act_pt_made_key.clone(), IdProp.Bytes { value: act_pt_one_byte() })
+            mat.idprops.insert(act_pt_part_key.clone(), IdProp.Bytes { value: act_pt_str_bytes(obj_name.clone()) })
+            st.materials.push(mat)
+            mat_names.insert(obj_name.clone(), mid)
+            mid
+        },
+    }
+}
+
+priv fn act_pt_bind_mesh_materials(
+    mut st: SceneState,
+    obj_id: u32,
+    obj_name: str,
+    own_opt: Option<u32>,
+    mesh: ba_ext.EvalMesh,
+    mut mat_names: std.BTreeMap<str, u32>,
+) fails { FfiError } {
+    let mats = Vec.new<u32>()
+    if mesh.materials.is_empty() {
+        mats.push(act_pt_actor_material(mut st, obj_id, obj_name.clone(), own_opt, "", mesh.color_rgba, mesh.roughness, mesh.metallic, mut mat_names)?)
+    } else {
+        for i in 0u64..mesh.materials.len() {
+            mats.push(act_pt_actor_material(mut st, obj_id, obj_name.clone(), own_opt, mesh.materials[i].clone(), mesh.color_rgba, mesh.roughness, mesh.metallic, mut mat_names)?)
+        }
+    }
+    let .Some(oi) = st.find_object_idx(obj_id) else {
+        fail err_invalid("actor part object is missing")
+    }
+    st.objects[oi].materials = mats
+}
+
+priv fn act_pt_bind_curve_material(
+    mut st: SceneState,
+    obj_id: u32,
+    curve_id: u32,
+    obj_name: str,
+    own_opt: Option<u32>,
+    curves: ba_ext.EvalCurves,
+    mut mat_names: std.BTreeMap<str, u32>,
+) fails { FfiError } {
+    let mid = act_pt_actor_material(mut st, obj_id, obj_name.clone(), own_opt, curves.material.clone(), curves.color_rgba, curves.roughness, 0.0f32, mut mat_names)?
+    if st.find_curve_idx(curve_id) is .Some(ci) {
+        st.curves[ci].material = mid
+    }
+    if st.find_object_idx(obj_id) is .Some(oi) {
+        let mats = Vec.with_capacity<u32>(1u64)
+        mats.push(mid)
+        st.objects[oi].materials = mats
+    }
+}
+
+priv fn act_pt_lacks_materials(st: SceneState, out: ba_ext.EvalOutput) -> bool {
+    let wanted = Vec.new<str>()
+    for i in 0u64..out.meshes.len() {
+        let mats = out.meshes[i].materials.clone()
+        for j in 0u64..mats.len() {
+            if !mats[j].is_empty() {
+                wanted.push(mats[j].clone())
+            }
+        }
+    }
+    for i in 0u64..out.curves.len() {
+        let name = out.curves[i].material.clone()
+        if !name.is_empty() {
+            wanted.push(name)
+        }
+    }
+    for k in 0u64..wanted.len() {
+        let name = wanted[k].clone()
+        let found = for i in 0u64..st.materials.len() {
+            if st.materials[i].name == name { break true }
+        } else { false }
+        if !found { return true }
+    }
+    false
+}
+
+priv fn act_pt_data_shared(st: SceneState, obj_id: u32, did: u32) -> bool {
+    for i in 0u64..st.objects.len() {
+        let o = st.objects[i].clone()
+        if o.id == obj_id { continue }
+        if o.data_id is .Some(other) && other == did { return true }
+    }
+    false
+}
+
+priv fn act_pt_mesh_linked(st: SceneState, did: u32) -> bool {
+    match st.find_mesh_idx(did) {
+        .Some(mi) => st.meshes[mi].library is .Some(_),
+        .None => false,
+    }
+}
+
+priv fn act_pt_own_material(st: SceneState, obj_id: u32, kind: u32, data_id: u32) -> Option<u32> {
+    if kind == 0u32 {
+        if st.find_mesh_idx(data_id) is .Some(mi) {
+            let m = st.meshes[mi].clone()
+            if m.library is .Some(_) { return .None }
+        }
+    }
+    let .Some(oi) = st.find_object_idx(obj_id) else { return .None }
+    let obj = st.objects[oi].clone()
+    let obj_name = obj.name.clone()
+    let slots = Vec.new<u32>()
+    if kind == 1u32 {
+        if st.find_curve_idx(data_id) is .Some(ci) {
+            let cm = st.curves[ci].material
+            if cm != BA_INVALID_ID { slots.push(cm) }
+        }
+    }
+    for i in 0u64..obj.materials.len() { slots.push(obj.materials[i]) }
+    for i in 0u64..slots.len() {
+        let mid = slots[i]
+        let .Some(mi) = st.find_material_idx(mid) else { continue }
+        let mat = st.materials[mi].clone()
+        if mat.library is .Some(_) { continue }
+        let own = mat.name == obj_name || mat.idprops.contains(act_pt_part_key.clone())
+        if !own { continue }
+        if act_pt_material_used_elsewhere(st, mid, obj_id) { continue }
+        return .Some(mid)
+    }
+    .None
+}
+
+priv fn act_pt_set_mark(mut st: SceneState, obj_id: u32, kind: u32, name: str) {
+    let want = act_pt_mark_bytes(kind, name.clone())
+    if st.find_object_idx(obj_id) is .Some(oi) {
+        let same = match st.objects[oi].idprops.get_cloned(act_pt_part_key.clone()) {
+            .Some(.Bytes { value }) => bytes_eq(value.view_of(), want.view_of()),
+            _ => false,
+        }
+        if !same {
+            st.objects[oi].idprops.insert(act_pt_part_key.clone(), IdProp.Bytes { value: want })
+        }
+    }
+}
+
+priv fn act_pt_hide_part(mut st: SceneState, obj_id: u32, held: Option<ActorPartRecord>, hidden: bool, suppressed: bool) {
+    let same = match held {
+        .Some(rec) => match rec.hidden {
+            .Some(h) => h == hidden,
+            .None => false,
+        },
+        .None => false,
+    }
+    if same { return }
+    if suppressed && !hidden { return }
+    if st.find_object_idx(obj_id) is .Some(oi) {
+        st.objects[oi].hidden_render = hidden
+    }
+}
+
+priv fn act_pt_set_hidden_both(mut st: SceneState, obj_id: u32, hidden: bool) {
+    if st.find_object_idx(obj_id) is .Some(oi) {
+        st.objects[oi].hidden_viewport = hidden
+        st.objects[oi].hidden_render = hidden
+    }
+}
+
+priv fn act_pt_subdivide(mut st: SceneState, obj_id: u32, viewport: u32, render: u32) {
+    let .Some(oi) = st.find_object_idx(obj_id) else { return }
+    let existing: Option<u64> = .None
+    for i in 0u64..st.objects[oi].modifiers.len() {
+        let m = st.objects[oi].modifiers[i]
+        if m.name == act_pt_subdivision { existing = .Some(i); break }
+    }
+    if viewport == 0u32 && render == 0u32 {
+        if existing is .Some(idx) {
+            let kept = Vec.with_capacity<ModifierEntry>(if st.objects[oi].modifiers.len() > 0u64 { st.objects[oi].modifiers.len() - 1u64 } else { 0u64 })
+            for i in 0u64..st.objects[oi].modifiers.len() {
+                if i != idx { kept.push(st.objects[oi].modifiers[i].clone()) }
+            }
+            st.objects[oi].modifiers = kept
+        }
+        return
+    }
+    let levels = if viewport != 0u32 { viewport } else { render }
+    let params = Vec.with_capacity<f32>(4u64)
+    params.push(0.0f32)
+    params.push(0.0f32)
+    params.push(0.0f32)
+    params.push(0.0f32)
+    let entry = ModifierEntry {
+        name: act_pt_subdivision.clone(),
+        kind: BA_MOD_SUBSURF,
+        spec: BaModifierSpec {
+            kind: BA_MOD_SUBSURF,
+            param0: 0.0f32,
+            param1: 0.0f32,
+            param2: 0.0f32,
+            param3: 0.0f32,
+            count: levels,
+            flags: 0u32,
+            target_id: BA_INVALID_ID,
+            text: 0u64,
+        },
+        target_name: "",
+        params: params,
+        enabled: true,
+        show_viewport: true,
+        show_render: true,
+    }
+    match existing {
+        .Some(idx) => { st.objects[oi].modifiers[idx] = entry },
+        .None => { st.objects[oi].modifiers.push(entry) },
+    }
+}
+
+priv fn act_pt_mesh_set_normals(mut st: SceneState, mi: u64, normals: Option<ba_ext.EvalNormals>) fails { FfiError } {
+    let md = st.meshes[mi].clone()
+    match normals {
+        .Some(ns) => {
+            match ns {
+                .Point(v) => {
+                    md.normals = v.clone()
+                    let flat = Vec.with_capacity<f32>(v.len() * 3u64)
+                    for i in 0u64..v.len() {
+                        flat.push(v[i][0u64])
+                        flat.push(v[i][1u64])
+                        flat.push(v[i][2u64])
+                    }
+                    md.set_attr_floats("custom_normal".clone(), BA_POINT_DOMAIN, 3u32, 0u32, move flat)
+                },
+                .Corner(v) => {
+                    md.normals = Vec.new<[f32; 3]>()
+                    let flat = Vec.with_capacity<f32>(v.len() * 3u64)
+                    for i in 0u64..v.len() {
+                        flat.push(v[i][0u64])
+                        flat.push(v[i][1u64])
+                        flat.push(v[i][2u64])
+                    }
+                    md.set_attr_floats("custom_normal".clone(), BA_CORNER_DOMAIN, 3u32, 0u32, move flat)
+                },
+            }
+        },
+        .None => {
+            md.normals = Vec.new<[f32; 3]>()
+            let _ = md.remove_attr("custom_normal".clone())
+        },
+    }
+    st.meshes[mi] = md
+}
+
+priv fn act_pt_mesh_write_attr(mut st: SceneState, mi: u64, a: ba_ext.EvalAttribute) fails { FfiError } {
+    let domain: u32 = match a.domain {
+        .Point => BA_POINT_DOMAIN,
+        .Corner => BA_CORNER_DOMAIN,
+        .Face => BA_FACE_DOMAIN,
+        .Strand => fail err_invalid("a mesh attribute cannot be per strand"),
+    }
+    if a.name == "position" || a.name == "custom_normal" || a.name.starts_with(".") {
+        fail err_invalid("attribute name '${a.name}' is reserved")
+    }
+    let components = a.components.to_u32()
+    let data_type = if components == 4u32 { 3u32 } else { 0u32 }
+    let md = st.meshes[mi].clone()
+    md.set_attr_floats(a.name.clone(), domain, components, data_type, a.values.clone())
+    st.meshes[mi] = md
+}
+
+priv fn act_pt_curve_write_attrs(mut st: SceneState, ci: u64, curves: ba_ext.EvalCurves) fails { FfiError } {
+    let curve = st.curves[ci].clone()
+    for i in 0u64..curves.attributes.len() {
+        let a = curves.attributes[i].clone()
+        let domain: u32 = match a.domain {
+            .Point => 0u32,
+            .Strand => 1u32,
+            .Corner => fail err_invalid("a strand attribute is per point or per strand"),
+            .Face => fail err_invalid("a strand attribute is per point or per strand"),
+        }
+        if a.name.is_empty() || a.name == "position" || a.name == "radius" || a.name == "curve_type" || a.name == "cyclic" || a.name == "resolution" {
+            fail err_invalid("strand geometry is not a named attribute")
+        }
+        let components = a.components.to_u32()
+        if components < 1u32 || components > 4u32 {
+            fail err_invalid("strand attributes have 1 to 4 finite components")
+        }
+        for k in 0u64..a.values.len() {
+            if !std.f32.is_finite(a.values[k]) {
+                fail err_invalid("strand attributes have 1 to 4 finite components")
+            }
+        }
+        let data_type = if components == 4u32 { 3u32 } else { 0u32 }
+        let attr = MeshAttr {
+            name: a.name.clone(),
+            domain: domain,
+            width: components,
+            data_type: data_type,
+            floats: a.values.clone(),
+            ints: Vec.new<i32>(),
+        }
+        let found = curve.attrs.len()
+        let slot = found
+        for j in 0u64..curve.attrs.len() {
+            if curve.attrs[j].name == a.name {
+                slot = j
+                break
+            }
+        }
+        if slot < found {
+            curve.attrs[slot] = attr
+        } else {
+            curve.attrs.push(attr)
+        }
+    }
+    st.curves[ci] = curve
+}
+
+priv fn act_pt_curve_surface_uv_attr(topology: ba_ext.EvalCurvesTopology) -> Option<MeshAttr> {
+    match topology.surface_uv {
+        .Some(uv) => {
+            let flat = Vec.with_capacity<f32>(uv.len() * 2u64)
+            for i in 0u64..uv.len() {
+                flat.push(uv[i][0u64])
+                flat.push(uv[i][1u64])
+            }
+            .Some(MeshAttr {
+                name: act_pt_surface_uv.clone(),
+                domain: 1u32,
+                width: 2u32,
+                data_type: 0u32,
+                floats: flat,
+                ints: Vec.new<i32>(),
+            })
+        },
+        .None => .None,
+    }
+}
+
+priv fn act_pt_remove_curve_data(mut st: SceneState, did: u32) {
+    for i in 0u64..st.objects.len() {
+        if st.objects[i].data_id is .Some(other) && other == did { return }
+    }
+    if st.find_curve_idx(did) is .Some(ci) {
+        let kept = Vec.with_capacity<CurveData>(if st.curves.len() > 0u64 { st.curves.len() - 1u64 } else { 0u64 })
+        for i in 0u64..st.curves.len() {
+            if i != ci { kept.push(st.curves[i].clone()) }
+        }
+        st.curves = kept
+    }
+}
+
+priv fn act_pt_has_parent(st: SceneState, oi: u64, parent_id: u32) -> bool {
+    match st.objects[oi].parent {
+        .Some(pid) => pid == parent_id,
+        .None => false,
+    }
+}
+
+priv fn act_pt_held_mesh_oi(st: SceneState, oid: u32) -> Option<u64> {
+    let .Some(oi) = st.find_object_idx(oid) else { return .None }
+    if st.objects[oi].kind != BA_OBJ_MESH { return .None }
+    let .Some(did) = st.objects[oi].data_id else { return .None }
+    let .Some(_mi) = st.find_mesh_idx(did) else { return .None }
+    .Some(oi)
+}
+
+priv fn act_pt_held_curves_oi(st: SceneState, oid: u32) -> Option<u64> {
+    let .Some(oi) = st.find_object_idx(oid) else { return .None }
+    let k = st.objects[oi].kind
+    if !(k == BA_OBJ_CURVES || k == BA_OBJ_CURVE) { return .None }
+    let .Some(did) = st.objects[oi].data_id else { return .None }
+    let .Some(_ci) = st.find_curve_idx(did) else { return .None }
+    .Some(oi)
+}
+
+priv fn act_pt_apply_mesh(
+    mut st: SceneState,
+    actor_obj_id: u32,
+    prefix: str,
+    held_obj_id: Option<u32>,
+    old_rec_opt: Option<ActorPartRecord>,
+    mesh: ba_ext.EvalMesh,
+    suppressed: bool,
+    mut mat_names: std.BTreeMap<str, u32>,
+) -> (ActorPartRecord, u32, bool) fails { FfiError } {
+    if mesh.positions.len() > std.u32.MAX.to_u64() {
+        fail err_invalid("mesh '${mesh.name}' is too large")
+    }
+    let points = mesh.positions.len().to_u32()
+    let held_oi: Option<u64> = match held_obj_id {
+        .Some(oid) => act_pt_held_mesh_oi(st, oid),
+        .None => .None,
+    }
+    if held_obj_id is .Some(oid_bad) && held_oi is .None {
+        if st.find_object_idx(oid_bad) is .Some(_) { act_remove_object(mut st, oid_bad) }
+    }
+    let is_new = held_oi is .None
+    let held_rec_opt: Option<ActorPartRecord> = if held_oi is .Some(_) {
+        match old_rec_opt {
+            .Some(rec) => if rec.kind == 0u32 { .Some(rec.clone()) } else { .None },
+            .None => .None,
+        }
+    } else { .None }
+    let resident = match held_rec_opt {
+        .Some(rec) => rec.topology != 0u64 && rec.topology == mesh.topology_hash && rec.points == points,
+        .None => false,
+    }
+    if !resident && mesh.topology is .None {
+        fail err_invalid("mesh '${mesh.name}' omits a topology the host does not hold")
+    }
+    let obj_name = ""
+    let obj_id: u32 = 0u32
+    let data_id: u32 = 0u32
+    let mi: u64 = 0u64
+    let oi: u64 = 0u64
+    let data_was_shared = false
+    if held_oi is .Some(h_oi) {
+        oi = h_oi
+        obj_id = st.objects[oi].id
+        obj_name = st.objects[oi].name.clone()
+        let did_opt = st.objects[oi].data_id
+        let made_new = false
+        match did_opt {
+            .Some(old_did) => {
+                match st.find_mesh_idx(old_did) {
+                    .Some(old_mi) => {
+                        let shared = act_pt_data_shared(st, obj_id, old_did) || act_pt_mesh_linked(st, old_did) || st.meshes[old_mi].users > 1u32
+                        if shared {
+                            data_was_shared = true
+                            let old = st.meshes[old_mi].clone()
+                            let nid = st.alloc_id()?
+                            let cp = old.clone()
+                            cp.id = nid
+                            cp.library = .None
+                            cp.is_override = false
+                            cp.override_ref = ""
+                            cp.users = 1u32
+                            st.meshes.push(cp)
+                            mi = st.meshes.len() - 1u64
+                            data_id = nid
+                            st.objects[oi].data_id = .Some(nid)
+                        } else {
+                            mi = old_mi
+                            data_id = old_did
+                        }
+                    },
+                    .None => { made_new = true },
+                }
+            },
+            .None => { made_new = true },
+        }
+        if made_new {
+            data_id = st.alloc_id()?
+            let md = MeshData.new(data_id, obj_name.clone())
+            md.users = 1u32
+            st.meshes.push(md)
+            mi = st.meshes.len() - 1u64
+            st.objects[oi].data_id = .Some(data_id)
+        }
+    } else {
+        obj_name = st.unique_object_name("${prefix}.${mesh.name}")
+        obj_id = st.alloc_obj_id()?
+        data_id = st.alloc_id()?
+        let md = MeshData.new(data_id, obj_name.clone())
+        md.users = 1u32
+        st.meshes.push(md)
+        mi = st.meshes.len() - 1u64
+        let obj = SceneObject.new(obj_id, obj_name.clone(), BA_OBJ_MESH, .Some(data_id))
+        obj.parent = .Some(actor_obj_id)
+        st.objects.push(obj)
+        oi = st.objects.len() - 1u64
+    }
+    let own_opt: Option<u32> = if held_oi is .Some(_) && !data_was_shared && !act_pt_data_shared(st, obj_id, data_id) && !act_pt_mesh_linked(st, data_id) {
+        act_pt_own_material(st, obj_id, 0u32, data_id)
+    } else { .None }
+
+    let look = act_pt_mesh_look_hash(mesh.clone())
+    let settings = act_pt_mesh_settings_hash(mesh.clone())
+    let rebind_look = match held_rec_opt {
+        .None => true,
+        .Some(rec) => match rec.look {
+            .Some(prev) => prev != look,
+            .None => rec.extras != settings,
+        },
+    }
+    let changed_settings = match held_rec_opt {
+        .None => true,
+        .Some(rec) => rec.extras != settings,
+    }
+    if resident && held_oi is .Some(_) {
+        st.meshes[mi].positions = mesh.positions.clone()
+        act_pt_mesh_set_normals(mut st, mi, mesh.normals.clone())?
+    } else {
+        let topo = match mesh.topology.clone() {
+            .Some(t) => t,
+            .None => fail err_invalid("mesh '${mesh.name}' omits a topology the host does not hold"),
+        }
+        let has_slot = false
+        let max_slot: u32 = 0u32
+        for i in 0u64..topo.face_slots.len() {
+            let slot = topo.face_slots[i]
+            if !has_slot || slot > max_slot {
+                max_slot = slot
+                has_slot = true
+            }
+        }
+        let slots_len = match st.find_object_idx(obj_id) {
+            .Some(o2) => st.objects[o2].materials.len(),
+            .None => 0u64,
+        }
+        let slots_ok = !rebind_look && held_rec_opt is .Some(_) && (!has_slot || max_slot.to_u64() < slots_len)
+        if !slots_ok {
+            act_pt_bind_mesh_materials(mut st, obj_id, obj_name.clone(), own_opt, mesh.clone(), mut mat_names)?
+        }
+        let md = st.meshes[mi].clone()
+        md.positions = mesh.positions.clone()
+        md.edges = Vec.new<[i32; 2]>()
+        let face_count = topo.face_sizes.len()
+        let face_offsets = Vec.with_capacity<u32>(face_count + 1u64)
+        face_offsets.push(0u32)
+        let end: u64 = 0u64
+        for i in 0u64..topo.face_sizes.len() {
+            end = end + topo.face_sizes[i].to_u64()
+            if end > std.u32.MAX.to_u64() { fail err_invalid("mesh '${mesh.name}' is too large") }
+            face_offsets.push(end.to_u32())
+        }
+        md.face_offsets = face_offsets
+        md.corner_verts = topo.corner_verts.clone()
+        let tris = Vec.with_capacity<u32>(topo.face_sizes.len() * 3u64)
+        let off: u64 = 0u64
+        for i in 0u64..topo.face_sizes.len() {
+            let sz = topo.face_sizes[i].to_u64()
+            if sz == 3u64 {
+                tris.push(topo.corner_verts[off])
+                tris.push(topo.corner_verts[off + 1u64])
+                tris.push(topo.corner_verts[off + 2u64])
+            } else if sz > 3u64 {
+                let c0 = topo.corner_verts[off]
+                for k in 1u64..(sz - 1u64) {
+                    tris.push(c0)
+                    tris.push(topo.corner_verts[off + k])
+                    tris.push(topo.corner_verts[off + k + 1u64])
+                }
+            }
+            off = off + sz
+        }
+        md.indices = tris
+        md.material_indices = topo.face_slots.clone()
+        md.sharp_faces = Vec.filled<bool>(face_count, mesh.flat)
+        md.sharp_edges = Vec.new<bool>()
+        md.normals = Vec.new<[f32; 3]>()
+        md.velocities = Vec.new<[f32; 3]>()
+        md.uv_layers = Vec.new<UvLayer>()
+        for i in 0u64..topo.uv_layers.len() {
+            md.uv_layers.push(UvLayer { name: topo.uv_layers[i].0.clone(), uvs: topo.uv_layers[i].1.clone() })
+        }
+        md.active_uv = 0u32
+        md.render_uv = 0u32
+        md.attrs = Vec.new<MeshAttr>()
+        md.shape_keys = Vec.new<ShapeKey>()
+        md.edge_creases = Vec.new<f32>()
+        st.meshes[mi] = md
+        act_pt_mesh_set_normals(mut st, mi, mesh.normals.clone())?
+    }
+    if !resident || changed_settings {
+        for i in 0u64..mesh.attributes.len() {
+            act_pt_mesh_write_attr(mut st, mi, mesh.attributes[i].clone())?
+        }
+        act_pt_hide_part(mut st, obj_id, held_rec_opt.clone(), mesh.hidden, suppressed)
+        act_pt_subdivide(mut st, obj_id, mesh.subdiv_viewport, mesh.subdiv_render)
+    }
+    if resident && rebind_look {
+        act_pt_bind_mesh_materials(mut st, obj_id, obj_name.clone(), own_opt, mesh.clone(), mut mat_names)?
+    }
+    act_pt_set_mark(mut st, obj_id, 0u32, mesh.name.clone())
+    let rec = ActorPartRecord {
+        name: mesh.name.clone(),
+        object: obj_name.clone(),
+        kind: 0u32,
+        points: points,
+        topology: mesh.topology_hash,
+        extras: settings,
+        hidden: .Some(mesh.hidden),
+        look: .Some(look),
+    }
+    (rec, obj_id, is_new)
+}
+
+priv fn act_pt_apply_curves(
+    mut st: SceneState,
+    actor_obj_id: u32,
+    prefix: str,
+    held_obj_id: Option<u32>,
+    old_rec_opt: Option<ActorPartRecord>,
+    curves: ba_ext.EvalCurves,
+    suppressed: bool,
+    mut mat_names: std.BTreeMap<str, u32>,
+) -> (ActorPartRecord, u32, bool) fails { FfiError } {
+    if curves.positions.len() > std.u32.MAX.to_u64() {
+        fail err_invalid("curves '${curves.name}' are too large")
+    }
+    let points = curves.positions.len().to_u32()
+    let held_oi: Option<u64> = match held_obj_id {
+        .Some(oid) => act_pt_held_curves_oi(st, oid),
+        .None => .None,
+    }
+    if held_obj_id is .Some(oid_bad) && held_oi is .None {
+        if st.find_object_idx(oid_bad) is .Some(_) { act_remove_object(mut st, oid_bad) }
+    }
+    let is_new = held_oi is .None
+    let held_rec_opt: Option<ActorPartRecord> = if held_oi is .Some(_) {
+        match old_rec_opt {
+            .Some(rec) => if rec.kind == 1u32 { .Some(rec.clone()) } else { .None },
+            .None => .None,
+        }
+    } else { .None }
+    let resident = match held_rec_opt {
+        .Some(rec) => rec.topology != 0u64 && rec.topology == curves.topology_hash && rec.points == points,
+        .None => false,
+    }
+    if !resident {
+        if curves.topology is .None {
+            fail err_invalid("curves '${curves.name}' omit a topology the host does not hold")
+        }
+        if curves.radii is .None {
+            fail err_invalid("curves '${curves.name}' omit a topology the host does not hold")
+        }
+    }
+    let obj_name = ""
+    let obj_id: u32 = 0u32
+    let oi: u64 = 0u64
+    let old_did: Option<u32> = .None
+    let old_mat_slots = Vec.new<u32>()
+    if held_oi is .Some(h_oi) {
+        oi = h_oi
+        obj_id = st.objects[oi].id
+        obj_name = st.objects[oi].name.clone()
+        old_did = st.objects[oi].data_id
+        let cur_ci: Option<u64> = match old_did {
+            .Some(d) => st.find_curve_idx(d),
+            .None => .None,
+        }
+        match cur_ci {
+            .Some(ci) => {
+                let cm = st.curves[ci].material
+                if cm != BA_INVALID_ID { old_mat_slots.push(cm) }
+            },
+            .None => {},
+        }
+        for j in 0u64..st.objects[oi].materials.len() { old_mat_slots.push(st.objects[oi].materials[j]) }
+    } else {
+        obj_name = st.unique_object_name("${prefix}.${curves.name}")
+        obj_id = st.alloc_obj_id()?
+        let obj = SceneObject.new(obj_id, obj_name.clone(), BA_OBJ_CURVES, .None)
+        obj.parent = .Some(actor_obj_id)
+        st.objects.push(obj)
+        oi = st.objects.len() - 1u64
+    }
+    let own_opt: Option<u32> = if held_oi is .Some(_) {
+        match old_did {
+            .Some(d) => if !act_pt_data_shared(st, obj_id, d) { act_pt_own_material(st, obj_id, 1u32, d) } else { .None },
+            .None => .None,
+        }
+    } else { .None }
+    let look = act_pt_curves_look_hash(curves.clone())
+    let settings = act_pt_curves_settings_hash(curves.clone())
+    let rebind_look = match held_rec_opt {
+        .None => true,
+        .Some(rec) => match rec.look {
+            .Some(prev) => prev != look,
+            .None => rec.extras != settings,
+        },
+    }
+    let changed_settings = match held_rec_opt {
+        .None => true,
+        .Some(rec) => rec.extras != settings,
+    }
+    let inherited_opt: Option<Vec<u32>> = if !resident && !rebind_look && held_rec_opt is .Some(_) {
+        if old_mat_slots.len() > 0u64 { .Some(old_mat_slots.clone()) } else { .None }
+    } else { .None }
+    let curve_id: u32 = 0u32
+    let ci: u64 = 0u64
+    if resident && held_oi is .Some(_) {
+        match st.objects[oi].data_id {
+            .Some(d) => match st.find_curve_idx(d) {
+                .Some(found_ci) => { ci = found_ci; curve_id = d },
+                .None => fail err_invalid("curves '${curves.name}' data is missing"),
+            },
+            .None => fail err_invalid("curves '${curves.name}' data is missing"),
+        }
+        let c2 = st.curves[ci].clone()
+        c2.points = curves.positions.clone()
+        match curves.radii.clone() {
+            .Some(r) => { c2.radii = r },
+            .None => {},
+        }
+        st.curves[ci] = c2
+    } else {
+        let topo = match curves.topology.clone() {
+            .Some(t) => t,
+            .None => fail err_invalid("curves '${curves.name}' omit a topology the host does not hold"),
+        }
+        let radii = match curves.radii.clone() {
+            .Some(r) => r,
+            .None => Vec.new<f32>(),
+        }
+        curve_id = st.alloc_id()?
+        let attrs = Vec.new<MeshAttr>()
+        match act_pt_curve_surface_uv_attr(topo.clone()) {
+            .Some(a) => { attrs.push(a) },
+            .None => {},
+        }
+        let new_curve = CurveData {
+            id: curve_id,
+            name: obj_name.clone(),
+            points: curves.positions.clone(),
+            radii: radii,
+            offsets: topo.offsets.clone(),
+            material: BA_INVALID_ID,
+            kind: 0u32,
+            cyclic: false,
+            bevel_depth: 0.0f32,
+            bevel_resolution: 0u32,
+            attrs: attrs,
+            frames: Map.new<u32, Vec<[f32; 3]>>(),
+            idprops: Map.new<str, IdProp>(),
+        }
+        st.curves.push(new_curve)
+        ci = st.curves.len() - 1u64
+        st.objects[oi].data_id = .Some(curve_id)
+        match old_did {
+            .Some(d) => if d != curve_id { act_pt_remove_curve_data(mut st, d) },
+            .None => {},
+        }
+        if st.find_curve_idx(curve_id) is .Some(found_ci) { ci = found_ci }
+        if inherited_opt is .Some(existing) {
+            if existing.len() > 0u64 {
+                st.curves[ci].material = existing[0u64]
+                st.objects[oi].materials = existing.clone()
+            }
+        }
+    }
+    if !resident || changed_settings {
+        act_pt_curve_write_attrs(mut st, ci, curves.clone())?
+        act_pt_hide_part(mut st, obj_id, held_rec_opt.clone(), curves.hidden, suppressed)
+    }
+    if rebind_look || (!resident && inherited_opt is .None) {
+        act_pt_bind_curve_material(mut st, obj_id, curve_id, obj_name.clone(), own_opt, curves.clone(), mut mat_names)?
+    }
+    act_pt_set_mark(mut st, obj_id, 1u32, curves.name.clone())
+    let rec = ActorPartRecord {
+        name: curves.name.clone(),
+        object: obj_name.clone(),
+        kind: 1u32,
+        points: points,
+        topology: curves.topology_hash,
+        extras: settings,
+        hidden: .Some(curves.hidden),
+        look: .Some(look),
+    }
+    (rec, obj_id, is_new)
+}
+
+priv fn act_pt_rec_has(list: [(str, u32)], name: str, kind: u32) -> bool {
+    for i in 0u64..list.len() {
+        if list[i].1 == kind && list[i].0 == name { return true }
+    }
+    false
+}
+
+priv fn act_pt_rec_push(mut list: Vec<(str, u32)>, name: str, kind: u32) {
+    if act_pt_rec_has(list.view_of(), name.clone(), kind) { return }
+    list.push((name.clone(), kind))
+}
+
+priv fn act_pt_refresh_parts(mut st: SceneState, actor_idx: u64, out: ba_ext.EvalOutput) fails { FfiError } {
+    let b = st.actors[actor_idx].clone()
+    let entity = b.entity.clone()
+    let .Some(actor_oi) = st.find_object_by_name(entity.clone()) else {
+        fail err_invalid("actor '${entity}' is not a bound actor")
+    }
+    let actor_obj_id = st.objects[actor_oi].id
+    let actor_hidden_now = st.objects[actor_oi].hidden_viewport || st.objects[actor_oi].hidden_render
+    let prefix = entity.clone()
+    let old_recs = std.BTreeMap.new<str, ActorPartRecord>()
+    for i in 0u64..b.part_records.len() {
+        let rec = b.part_records[i].clone()
+        old_recs.insert(act_pt_part_key_str(rec.kind, rec.name.clone()), rec)
+    }
+    let held_objs = std.BTreeMap.new<str, u32>()
+    for i in 0u64..b.parts.len() {
+        let pname = b.parts[i].0.clone()
+        let oid = b.parts[i].1
+        let .Some(oi) = st.find_object_idx(oid) else { continue }
+        let k = st.objects[oi].kind
+        let kind = if k == BA_OBJ_CURVES || k == BA_OBJ_CURVE { 1u32 } else { 0u32 }
+        held_objs.insert(act_pt_part_key_str(kind, pname), oid)
+    }
+    for i in 0u64..b.part_records.len() {
+        let rec = b.part_records[i].clone()
+        let key = act_pt_part_key_str(rec.kind, rec.name.clone())
+        if held_objs.get_cloned(key.clone()) is .Some(_) { continue }
+        let found: Option<u32> = .None
+        if st.find_object_by_name(rec.object.clone()) is .Some(oi) {
+            let k = st.objects[oi].kind
+            let kind_ok = if rec.kind == 1u32 { k == BA_OBJ_CURVES || k == BA_OBJ_CURVE } else { k == BA_OBJ_MESH }
+            if kind_ok && act_pt_has_parent(st, oi, actor_obj_id) {
+                found = .Some(st.objects[oi].id)
+            }
+        }
+        if found is .None {
+            let want = act_pt_mark_bytes(rec.kind, rec.name.clone())
+            for oi in 0u64..st.objects.len() {
+                let k = st.objects[oi].kind
+                let kind_ok = if rec.kind == 1u32 { k == BA_OBJ_CURVES || k == BA_OBJ_CURVE } else { k == BA_OBJ_MESH }
+                if !kind_ok { continue }
+                if !act_pt_has_parent(st, oi, actor_obj_id) { continue }
+                let marked = match st.objects[oi].idprops.get_cloned(act_pt_part_key.clone()) {
+                    .Some(.Bytes { value }) => bytes_eq(value.view_of(), want.view_of()),
+                    _ => false,
+                }
+                if marked {
+                    found = .Some(st.objects[oi].id)
+                    break
+                }
+            }
+        }
+        match found {
+            .Some(oid) => { held_objs.insert(key, oid) },
+            .None => {},
+        }
+    }
+    let worn = Vec.new<u32>()
+    let held_keys = held_objs.keys_cloned()
+    for i in 0u64..held_keys.len() {
+        match held_objs.get_cloned(held_keys[i].clone()) {
+            .Some(oid) => match st.find_object_idx(oid) {
+                .Some(oi) => {
+                    let o = st.objects[oi].clone()
+                    for j in 0u64..o.materials.len() {
+                        if o.materials[j] != BA_INVALID_ID { worn.push(o.materials[j]) }
+                    }
+                    match o.data_id {
+                        .Some(did) => if st.find_curve_idx(did) is .Some(ci) {
+                            let cm = st.curves[ci].material
+                            if cm != BA_INVALID_ID { worn.push(cm) }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    let kept_del = Vec.new<(str, u32)>()
+    if !b.deleted_records.is_empty() {
+        for i in 0u64..b.deleted_records.len() {
+            let rec = b.deleted_records[i].clone()
+            let present = if rec.1 == 1u32 {
+                let found = false
+                for j in 0u64..out.curves.len() {
+                    if out.curves[j].name == rec.0 { found = true; break }
+                }
+                found
+            } else {
+                let found = false
+                for j in 0u64..out.meshes.len() {
+                    if out.meshes[j].name == rec.0 { found = true; break }
+                }
+                found
+            }
+            if present { kept_del.push(rec) }
+        }
+    } else {
+        for i in 0u64..b.deleted_parts.len() {
+            let nm = b.deleted_parts[i].clone()
+            let kind_opt: Option<u32> = .None
+            for j in 0u64..out.meshes.len() {
+                if out.meshes[j].name == nm { kind_opt = .Some(0u32); break }
+            }
+            if kind_opt is .None {
+                for j in 0u64..out.curves.len() {
+                    if out.curves[j].name == nm { kind_opt = .Some(1u32); break }
+                }
+            }
+            match kind_opt {
+                .Some(k) => kept_del.push((nm, k)),
+                .None => {},
+            }
+        }
+    }
+    let mat_names = std.BTreeMap.new<str, u32>()
+    for i in 0u64..st.materials.len() {
+        mat_names.insert(st.materials[i].name.clone(), st.materials[i].id)
+    }
+    let new_records = Vec.new<ActorPartRecord>()
+    let new_parts = Vec.new<(str, u32)>()
+    let new_ah = Vec.new<(str, u32)>()
+    for i in 0u64..out.meshes.len() {
+        let mesh = out.meshes[i].clone()
+        if act_pt_rec_has(kept_del.view_of(), mesh.name.clone(), 0u32) { continue }
+        let key = act_pt_part_key_str(0u32, mesh.name.clone())
+        let held_oid = held_objs.remove(key.clone())
+        let old_rec = old_recs.get_cloned(key.clone())
+        let was_ah = act_pt_rec_has(b.actor_hidden_records.view_of(), mesh.name.clone(), 0u32)
+        let suppressed = actor_hidden_now && was_ah
+        let res = act_pt_apply_mesh(mut st, actor_obj_id, prefix.clone(), held_oid, old_rec, mesh.clone(), suppressed, mut mat_names)?
+        let rec = res.0
+        let obj_id = res.1
+        let is_new = res.2
+        if was_ah { act_pt_rec_push(mut new_ah, rec.name.clone(), 0u32) }
+        if is_new && actor_hidden_now && !mesh.hidden {
+            act_pt_set_hidden_both(mut st, obj_id, true)
+            act_pt_rec_push(mut new_ah, rec.name.clone(), 0u32)
+        }
+        new_parts.push((rec.name.clone(), obj_id))
+        new_records.push(rec)
+    }
+    for i in 0u64..out.curves.len() {
+        let curves = out.curves[i].clone()
+        if act_pt_rec_has(kept_del.view_of(), curves.name.clone(), 1u32) { continue }
+        let key = act_pt_part_key_str(1u32, curves.name.clone())
+        let held_oid = held_objs.remove(key.clone())
+        let old_rec = old_recs.get_cloned(key.clone())
+        let was_ah = act_pt_rec_has(b.actor_hidden_records.view_of(), curves.name.clone(), 1u32)
+        let suppressed = actor_hidden_now && was_ah
+        let res = act_pt_apply_curves(mut st, actor_obj_id, prefix.clone(), held_oid, old_rec, curves.clone(), suppressed, mut mat_names)?
+        let rec = res.0
+        let obj_id = res.1
+        let is_new = res.2
+        if was_ah { act_pt_rec_push(mut new_ah, rec.name.clone(), 1u32) }
+        if is_new && actor_hidden_now && !curves.hidden {
+            act_pt_set_hidden_both(mut st, obj_id, true)
+            act_pt_rec_push(mut new_ah, rec.name.clone(), 1u32)
+        }
+        new_parts.push((rec.name.clone(), obj_id))
+        new_records.push(rec)
+    }
+    let rem_keys = held_objs.keys_cloned()
+    for i in 0u64..rem_keys.len() {
+        match held_objs.get_cloned(rem_keys[i].clone()) {
+            .Some(oid) => if st.find_object_idx(oid) is .Some(_) { act_remove_object(mut st, oid) },
+            .None => {},
+        }
+    }
+    let nb = b.clone()
+    nb.parts = new_parts
+    nb.part_records = new_records
+    nb.deleted_records = kept_del
+    let del_names = Vec.new<str>()
+    for i in 0u64..nb.deleted_records.len() { del_names.push(nb.deleted_records[i].0.clone()) }
+    nb.deleted_parts = del_names
+    let hp = Vec.new<str>()
+    let lo = Vec.new<(str, Vec<u8>)>()
+    for i in 0u64..nb.part_records.len() {
+        let rec = nb.part_records[i].clone()
+        match rec.hidden {
+            .Some(v) => if v { hp.push(rec.name.clone()) },
+            .None => {},
+        }
+        match rec.look {
+            .Some(v) => lo.push((rec.name.clone(), act_pt_u64_bytes(v))),
+            .None => {},
+        }
+    }
+    nb.hidden_parts = hp
+    nb.look_overrides = lo
+    let ah_nonempty = new_ah.len() > 0u64
+    nb.actor_hidden_records = new_ah.clone()
+    nb.actor_hidden = ah_nonempty
+    st.actors[actor_idx] = nb
+    act_pt_drop_looks(mut st, worn)
+    st.edited = true
+}
+
+priv fn act_pt_mat4_from_row3x4(a: [f32; 12]) -> Mat4 {
+    Mat4.from_cols(
+        [a[0u64], a[4u64], a[8u64], 0.0f32],
+        [a[1u64], a[5u64], a[9u64], 0.0f32],
+        [a[2u64], a[6u64], a[10u64], 0.0f32],
+        [a[3u64], a[7u64], a[11u64], 1.0f32],
+    )
+}
+
+priv fn act_pt_apply_actor_bones(mut st: SceneState, actor_idx: u64, out: ba_ext.EvalOutput) fails { FfiError } {
+    let b = st.actors[actor_idx].clone()
+    if (b.flags & BA_EXT_ACTOR_RIG) == 0u32 { return }
+    if out.bones.is_empty() { return }
+    let entity = b.entity.clone()
+    let .Some(actor_oi) = st.find_object_by_name(entity.clone()) else { return }
+    let actor_obj_id = st.objects[actor_oi].id
+    let need_put = true
+    if st.objects[actor_oi].kind == BA_OBJ_ARMATURE && st.objects[actor_oi].data_id is .Some(did) {
+        if st.find_armature_idx(did) is .Some(ai) {
+            let arm = st.armatures[ai].clone()
+            need_put = arm.bones.len() != out.bones.len()
+            if !need_put {
+                for i in 0u64..out.bones.len() {
+                    if arm.bones[i].name != out.bones[i].name { need_put = true; break }
+                }
+            }
+        }
+    }
+    if need_put {
+        let specs = Vec.with_capacity<armature_bone_spec>(out.bones.len())
+        for i in 0u64..out.bones.len() {
+            let bone = out.bones[i].clone()
+            let parent: i32 = if bone.parent_idx >= 0i32 && bone.parent_idx.to_u64() != i && bone.parent_idx.to_u64() < out.bones.len() {
+                bone.parent_idx
+            } else { -1i32 }
+            specs.push(armature_bone_spec {
+                name: bone.name.clone(),
+                parent: parent,
+                head: bone.head,
+                tail: bone.tail,
+                roll: 0.0f32,
+            })
+        }
+        armature_put_inner(mut st, actor_obj_id, specs.view_of())?
+    }
+    let .Some(oi2) = st.find_object_idx(actor_obj_id) else { return }
+    let .Some(did2) = st.objects[oi2].data_id else { return }
+    let .Some(ai) = st.find_armature_idx(did2) else { return }
+    let n = out.bones.len()
+    let rests = Vec.with_capacity<Mat4>(n)
+    let inv_rests = Vec.with_capacity<Mat4>(n)
+    for i in 0u64..n {
+        let r = armature_rest_matrix(st.armatures[ai].bones[i].clone())
+        rests.push(r)
+        match r.inverse_affine() {
+            .Some(inv) => inv_rests.push(inv),
+            .None => inv_rests.push(Mat4.identity()),
+        }
+    }
+    let done = Vec.filled<bool>(n, false)
+    let worlds = Vec.filled<Mat4>(n, Mat4.identity())
+    for i in 0u64..n {
+        let bone = out.bones[i].clone()
+        let w = act_pt_mat4_from_row3x4(bone.world_mat3x4)
+        let base = if bone.parent_idx >= 0i32 && bone.parent_idx.to_u64() < n && bone.parent_idx.to_u64() != i && done[bone.parent_idx.to_u64()] {
+            let p = bone.parent_idx.to_u64()
+            worlds[p].mul(inv_rests[p]).mul(rests[i])
+        } else {
+            rests[i]
+        }
+        let base_inv = match base.inverse_affine() {
+            .Some(inv) => inv,
+            .None => Mat4.identity(),
+        }
+        let basis = base_inv.mul(w)
+        let loc: [f32; 3] = [basis.m[12u64], basis.m[13u64], basis.m[14u64]]
+        let sx = std.f32.sqrt(basis.m[0u64] * basis.m[0u64] + basis.m[1u64] * basis.m[1u64] + basis.m[2u64] * basis.m[2u64])
+        let sy = std.f32.sqrt(basis.m[4u64] * basis.m[4u64] + basis.m[5u64] * basis.m[5u64] + basis.m[6u64] * basis.m[6u64])
+        let sz = std.f32.sqrt(basis.m[8u64] * basis.m[8u64] + basis.m[9u64] * basis.m[9u64] + basis.m[10u64] * basis.m[10u64])
+        let sc: [f32; 3] = [
+            if sx > 1e-6f32 { sx } else { 1.0f32 },
+            if sy > 1e-6f32 { sy } else { 1.0f32 },
+            if sz > 1e-6f32 { sz } else { 1.0f32 },
+        ]
+        let q = Mat4.to_quat(basis).normalize()
+        worlds[i] = w
+        done[i] = true
+        st.armatures[ai].bones[i].pose_loc = loc
+        st.armatures[ai].bones[i].pose_quat = [q.x, q.y, q.z, q.w]
+        st.armatures[ai].bones[i].pose_scale = sc
+        st.armatures[ai].bones[i].keys = Vec.new<(u32, [f32; 4], Option<[f32; 3]>)>()
+        st.armatures[ai].bones[i].layer_keys = Vec.new<BoneLayerKey>()
+        st.armatures[ai].bones[i].frac_keys = Vec.new<(f32, [f32; 4], Option<[f32; 3]>)>()
+    }
+    st.edited = true
+}
+// ---------------------------------------------------------------------------
 // Actor bind / unbind / update / parts
 // ---------------------------------------------------------------------------
 
-priv fn act_bind_inner(mut st: SceneState, entity: str, eval_id: str, desc: EvaluatorDesc, state: Option<Vec<u8>>) -> u32 needs { ExtBackend, FfiOs } fails { FfiError } {
+/// Run the evaluator's setup callback outside the scene handle, then mark any
+/// materials it created as actor-owned.
+priv fn act_run_setup(eval_id: str, scene: u64, entity: str, state: [u8]) -> () needs { ExtBackend, FfiOs } fails { FfiError } {
+    clear_last_error()
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let before = Vec.with_capacity<u32>(st.materials.len())
+    for i in 0u64..st.materials.len() {
+        before.push(st.materials[i].id)
+    }
+    scene_put(s_idx, s_bid, move st)
+    let outcome = try ExtBackend.actor_setup(eval_id, scene, entity, state)
+    let (c_idx, c_bid, cst) = scene_take(scene)?
+    for i in 0u64..cst.materials.len() {
+        let mid = cst.materials[i].id
+        let existed = for j in 0u64..before.len() {
+            if before[j] == mid { break true }
+        } else { false }
+        if !existed {
+            cst.materials[i].idprops.insert(act_pt_made_key.clone(), IdProp.Bytes { value: act_pt_one_byte() })
+        }
+    }
+    scene_put(c_idx, c_bid, move cst)
+    match outcome {
+        .Ok(_) => {},
+        .Err(e) => {
+            let cause = last_error_string()
+            if cause.is_empty() {
+                fail e.clone()
+            } else {
+                fail err_engine("${e.message}: $cause")
+            }
+        },
+    }
+}
+
+priv fn act_setup_temp_scene(move st: SceneState, eval_id: str, entity: str, state: Vec<u8>) -> (SceneState, Result<(), FfiError>) needs { ExtBackend, FfiOs } {
+    let was_engine = st.is_engine
+    let was_borrowed = st.live_borrowed
+    let temp = st.clone()
+    temp.is_engine = true
+    temp.live_borrowed = true
+    temp.edited = false
+    let ins = try scene_insert(move temp, SCENE_TAG_ENGINE_BORROWED)
+    let handle = match ins {
+        .Ok(h) => h,
+        .Err(e) => return (st, .Err(e.clone())),
+    }
+    let setup_res = try act_run_setup(eval_id, handle, entity, state.view_of())
+    let take_res = try scene_take(handle)
+    match take_res {
+        .Ok(triple) => {
+            let t_idx = triple.0
+            let t_bid = triple.1
+            let tst = triple.2
+            let updated = tst.clone()
+            scene_put(t_idx, t_bid, move tst)
+            let rm_res = try table_remove<SceneState>(SLOT_SCENES, handle)
+            let _ = rm_res
+            updated.is_engine = was_engine
+            updated.live_borrowed = was_borrowed
+            (updated, setup_res)
+        },
+        .Err(e) => {
+            let rm_res = try table_remove<SceneState>(SLOT_SCENES, handle)
+            let _ = rm_res
+            (st, .Err(e.clone()))
+        },
+    }
+}
+
+priv fn act_bind_prepare(mut st: SceneState, entity: str, eval_id: str, desc: EvaluatorDesc, state: Option<Vec<u8>>) -> (u32, Vec<u8>) needs { ExtBackend, FfiOs } fails { FfiError } {
     let object_id: u32 = 0u32
     if act_find_object_idx(st, entity) is .Some(oi) {
         object_id = st.objects[oi].id
@@ -1279,12 +2626,25 @@ priv fn act_bind_inner(mut st: SceneState, entity: str, eval_id: str, desc: Eval
             }
         },
     }
+    let setup_state = st.actors[idx].state.clone()
+    (object_id, setup_state)
+}
+
+priv fn act_bind_eval(mut st: SceneState, entity: str) -> () needs { ExtBackend, FfiOs } fails { FfiError } {
+    let idx = act_require_bound(st, entity)?
     let b = st.actors[idx].clone()
     let frame = st.frame_current.to_f32()
     let raw = act_ext_eval_v3(st, b, frame)?
-    st.actors[idx].last_eval = raw
+    st.actors[idx].last_eval = raw.clone()
+    if act_bev2_valid(raw.view_of()) {
+        let decoded = match ba_ext.decode_eval(raw.view_of()) {
+            .Ok(v) => v,
+            .Err(e) => fail act_pt_ext_err(e),
+        }
+        act_pt_apply_actor_bones(mut st, idx, decoded.clone())?
+        act_pt_refresh_parts(mut st, idx, decoded)?
+    }
     st.edited = true
-    object_id
 }
 priv fn act_unbind_inner(mut st: SceneState, entity: str, keep_parts: u32) fails { FfiError } {
     let idx = act_require_bound(st, entity)?
@@ -1336,9 +2696,30 @@ pub fn act_update_inner(mut st: SceneState, entity: Option<str>) needs { ExtBack
         let b = st.actors[i].clone()
         let frame = st.frame_current.to_f32()
         let raw = act_ext_eval_v3(st, b, frame)?
-        st.actors[i].last_eval = raw
+        st.actors[i].last_eval = raw.clone()
+        if act_bev2_valid(raw.view_of()) {
+            let decoded = match ba_ext.decode_eval(raw.view_of()) {
+                .Ok(v) => v,
+                .Err(e) => fail act_pt_ext_err(e),
+            }
+            if act_pt_lacks_materials(st, decoded.clone()) {
+                let entity_s = st.actors[i].entity.clone()
+                let eval_s = st.actors[i].ext_id.clone()
+                let setup_state = st.actors[i].state.clone()
+                let (moved, setup_res) = act_setup_temp_scene(move st, eval_s, entity_s, setup_state)
+                st = moved
+                match setup_res {
+                    .Ok(_) => {},
+                    .Err(e) => fail e.clone(),
+                }
+            }
+            act_pt_apply_actor_bones(mut st, i, decoded.clone())?
+            act_pt_refresh_parts(mut st, i, decoded)?
+        }
     }
-    st.edited = true
+    if indices.len() > 0u64 {
+        st.edited = true
+    }
 }
 priv fn act_parts_list(st: SceneState, entity: str) -> Vec<u32> fails { FfiError } {
     let idx = act_require_bound(st, entity)?
@@ -1782,6 +3163,30 @@ pub fn engine_state_changed(mut s: SceneState, entity: str, slot_id: str, bytes:
     }
 }
 
+/// Rerun an actor's setup when its evaluator asks for that after a state change.
+pub fn actor_on_state_set(scene: u64, entity: str, slot: str, state: [u8]) needs { ExtBackend, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let eval_opt: Option<str> = if act_find_object_idx(st, entity) is .Some(_) {
+        match act_find_actor_idx(st, entity) {
+            .Some(idx) => {
+                let b = st.actors[idx].clone()
+                if b.slot_id == slot { .Some(b.ext_id.clone()) } else { .None }
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    scene_put(s_idx, s_bid, move st)
+    let .Some(eval_id) = eval_opt else {
+        return
+    }
+    let desc = ExtBackend.describe_evaluator(eval_id.clone())?
+    if (desc.flags & ba_ext.BA_EXT_ACTOR_SETUP_ON_STATE) != 0u32 {
+        act_run_setup(eval_id, scene, entity, state)?
+    }
+}
+
 pub fn capture_frame_eval(s: SceneState, entity: str, frame: f32) -> Vec<u8> needs { ExtBackend, FfiOs } fails { FfiError } {
     check_finite_f32("frame", frame)?
     let .Some(idx) = act_find_actor_idx(s, entity) else {
@@ -1897,12 +3302,37 @@ pub fn impl_ba_actor_bind(
     }
     let (s_idx, s_bid, st) = scene_take(scene)?
     let backup = st.clone()
-    let res = try act_bind_inner(mut st, entity_s, eval_s, desc, state_opt)
-    match res {
-        .Ok(obj_id) => {
+    let prep_res = try act_bind_prepare(mut st, entity_s.clone(), eval_s.clone(), desc, state_opt)
+    match prep_res {
+        .Ok(pair) => {
+            let obj_id = pair.0
+            let setup_state = pair.1
             scene_put(s_idx, s_bid, move st)
-            if object != 0u64 {
-                write_out_u32(object, obj_id)?
+            let setup_res = try act_run_setup(eval_s.clone(), scene, entity_s.clone(), setup_state.view_of())
+            match setup_res {
+                .Ok(_) => {
+                    let (s_idx2, s_bid2, st2) = scene_take(scene)?
+                    let eval_res = try act_bind_eval(mut st2, entity_s.clone())
+                    match eval_res {
+                        .Ok(_) => {
+                            scene_put(s_idx2, s_bid2, move st2)
+                            if object != 0u64 {
+                                write_out_u32(object, obj_id)?
+                            }
+                        },
+                        .Err(e) => {
+                            st2 = backup
+                            scene_put(s_idx2, s_bid2, move st2)
+                            fail e.clone()
+                        },
+                    }
+                },
+                .Err(e) => {
+                    let (s_idx3, s_bid3, st3) = scene_take(scene)?
+                    st3 = backup
+                    scene_put(s_idx3, s_bid3, move st3)
+                    fail e.clone()
+                },
             }
         },
         .Err(e) => {
@@ -2185,15 +3615,21 @@ pub fn impl_ba_actor_apply(
         .Err(e) => fail e.clone(),
     }
     let payload = std.bytes.of_str(item_s)
+    let apply_slot = act_slot_of(binding.clone())
     let resp = ExtBackend.actor_apply(lib_s, binding, payload.view_of(), flags)?
     let parsed = act_decode_apply(resp.view_of())?
     let new_state = parsed.0
     let channels = parsed.1
+    let state_for_setup = new_state.clone()
     let (s_idx, s_bid, st) = scene_take(scene)?
-    let res = try act_apply_parsed(mut st, entity_s, new_state, channels.view_of(), frame, flags)
+    let res = try act_apply_parsed(mut st, entity_s.clone(), new_state, channels.view_of(), frame, flags)
     scene_put(s_idx, s_bid, move st)
     match res {
-        .Ok(_) => {},
+        .Ok(_) => {
+            if state_for_setup is .Some(bytes) {
+                actor_on_state_set(scene, entity_s, apply_slot, bytes.view_of())?
+            }
+        },
         .Err(e) => fail e.clone(),
     }
 }

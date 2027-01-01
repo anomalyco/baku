@@ -455,6 +455,7 @@ pub service ExtBackend {
     fn library(ext_id: str, query: [u8]) -> Vec<u8> fails { FfiError }
     fn actor_eval_v3(ext_id: str, binding: ActorBinding, frame: f32, flags: u32) -> Vec<u8> fails { FfiError }
     fn actor_apply(ext_id: str, binding: ActorBinding, payload: [u8], flags: u32) -> Vec<u8> fails { FfiError }
+    fn actor_setup(eval_id: str, scene_handle: u64, entity: str, state: [u8]) -> () fails { FfiError }
 }
 
 // ---- 5. RenderBackend: Cycles live worker (WarmCycles, unbounded recv_request) & preview raster & bake ----
@@ -771,6 +772,12 @@ pub layer ExtBackend.Standalone: ExtBackend {
         let _ = payload
         let _ = flags
         fail err_backend_unwired("ba_ext", "actor_apply")
+    }
+    fn actor_setup(eval_id: str, scene_handle: u64, entity: str, state: [u8]) -> () fails { FfiError } {
+        let _ = eval_id
+        let _ = scene_handle
+        let _ = entity
+        let _ = state
     }
 }
 

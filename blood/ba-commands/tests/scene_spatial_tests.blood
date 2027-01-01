@@ -203,7 +203,7 @@ test "scene.lint clean cube reports zero errors" {
     }
 }
 
-test "scene.lint negative scale cube is flagged" {
+test "scene.lint mirrored negative scale cube is clean" {
     provide { ba_commands.svc.host.CmdEnv } {
         let dir = mk_tmp("lint_negscale")
         defer ba_commands.path.remove_tree_quiet(dir)
@@ -222,13 +222,8 @@ test "scene.lint negative scale cube is flagged" {
         ba_commands.jv.set(mut p, "objects", ba_commands.jv.str_list_v(["Cube"]))
         let .Ok(r) = reg.dispatch_ctx("scene.lint", p, mut ctx) else { assert false; return }
 
-        let e_num = ba_commands.jv.i64_or(r, "errors", 0)
-        let w_num = ba_commands.jv.i64_or(r, "warnings", 0)
-        let eo = ba_commands.jv.get(r, "errors")
-        let wo = ba_commands.jv.get(r, "warnings")
-        let e_len = if eo is .Some(ev) { ba_commands.jv.items(ev).len() } else { 0 }
-        let w_len = if wo is .Some(wv) { ba_commands.jv.items(wv).len() } else { 0 }
-        assert e_num > 0 || w_num > 0 || e_len > 0 || w_len > 0
+        assert ba_commands.jv.i64_or(r, "errors", -1) == 0
+        assert ba_commands.jv.i64_or(r, "warnings", -1) == 0
     }
 }
 

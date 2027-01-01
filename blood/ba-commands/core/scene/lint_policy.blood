@@ -300,7 +300,7 @@ pub fn baseline_error_default(kind: str, value: f64) -> bool {
 pub fn load_baseline(path: str) -> Result<LintBaseline, ba_protocol.CommandError> needs { std.sys.Fs } {
     let data = match ba_commands.path.read_bytes(path) {
         .Ok(b) => b,
-        .Err(e) => return .Err(ba_commands.jv.err_io("Reading lint baseline", path, e)),
+        .Err(e) => return .Err(ba_commands.jv.err_val("${path}: ${ba_commands.jv.io_kind_str(e.kind)}")),
     }
     let parsed = match ba_commands.jv.parse_bytes(data.view_of()) {
         .Ok(v) => v,

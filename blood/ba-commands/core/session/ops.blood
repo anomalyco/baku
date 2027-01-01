@@ -797,7 +797,7 @@ priv fn parent_dir_of(p: str) -> Option<str> {
     }
 }
 
-priv fn encode_scene_bytes(engine: ba_commands.dom.NativeEngine, compress: bool, keep_unused: bool) -> Result<Vec<u8>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+priv fn encode_scene_bytes(engine: ba_commands.dom.NativeEngine, compress: bool, compress_explicit: bool, keep_unused: bool) -> Result<Vec<u8>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     if engine.has_raw_blend() && engine.raw_blend_unmodified() {
         let raw = engine.exact_save()
         let is_zstd = ba_commands.dom.is_zstd_bytes(raw.view_of())
@@ -805,7 +805,7 @@ priv fn encode_scene_bytes(engine: ba_commands.dom.NativeEngine, compress: bool,
             let compressed = ba_commands.svc.core.BlendSvc.compress_zstd(raw.view_of())
             return .Ok(compressed)
         }
-        if !compress && is_zstd {
+        if !compress && compress_explicit && is_zstd {
             match ba_commands.svc.core.BlendSvc.decompress_zstd(raw.view_of()) {
                 .Ok(plain) => return .Ok(plain),
                 .Err(msg) => return .Err(ba_commands.jv.err_blender(msg)),
@@ -1259,12 +1259,112 @@ priv fn persist_sim_sources_for_save(mut ctx: ba_commands.state.CommandContext, 
     sync_auto_cache(mut ctx, dest, copy)
 }
 
-pub fn handle_save(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+priv fn save_lib_path_resolved(raw: str, dest: str) -> str {
+    if raw.len() == 0u64 {
+        return raw.clone()
+    }
+    match ba_commands.jv.strip_prefix(raw.clone(), "//") {
+        .Some(rest) => {
+            let parent = ba_commands.path.parent_or_empty(dest.clone())
+            return ba_commands.path.normalize(ba_commands.path.join(parent, rest))
+        }
+        .None => {}
+    }
+    if ba_commands.path.is_abs(raw.clone()) {
+        return ba_commands.path.normalize(raw)
+    }
+    let parent = ba_commands.path.parent_or_empty(dest)
+    ba_commands.path.normalize(ba_commands.path.join(parent, raw))
+}
+
+priv fn save_problems_block(doc: ba_commands.dom.MemDoc, dest: str, extra: Vec<str>) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let issues = Vec.new<std.json.Value>()
+    let missing = Vec.new<str>()
+    let total_missing: u64 = 0u64
+    let first_name = ""
+    let first_path = ""
+    for i in 0..doc.libraries.len() {
+        let lib = doc.libraries[i]
+        let fp = lib.filepath.clone()
+        let resolved = save_lib_path_resolved(fp.clone(), dest.clone())
+        let exists = match ba_commands.path.stat_follow(resolved) {
+            .Ok(st) => match st.kind {
+                .File => true,
+                _ => false,
+            },
+            .Err(_) => false,
+        }
+        if !exists {
+            total_missing = total_missing + 1u64
+            if first_name.len == 0u64 {
+                first_name = lib.name.clone()
+                first_path = fp.clone()
+            }
+            if missing.len() < 3u64 {
+                missing.push("'${lib.name}' (${fp})")
+            }
+        }
+    }
+    if total_missing > 0u64 {
+        let listed = ""
+        for i in 0..missing.len() {
+            if i > 0u64 {
+                listed = "${listed}, "
+            }
+            listed = "${listed}${missing[i]}"
+        }
+        if total_missing > missing.len() {
+            let extra_more = total_missing - missing.len()
+            listed = "${listed}, ${extra_more} more"
+        }
+        let msg = "${total_missing} linked libraries point to missing files, so their data is missing on reopen: ${listed}"
+        let issue = ba_commands.jv.obj()
+        jput(mut issue, "severity", ba_commands.jv.str_v("warning"))
+        jput(mut issue, "code", ba_commands.jv.str_v("missing_library"))
+        jput(mut issue, "object", ba_commands.jv.str_v(first_name))
+        jput(mut issue, "count", ba_commands.jv.u64_v(total_missing))
+        jput(mut issue, "message", ba_commands.jv.str_v(msg))
+        jput(mut issue, "fix_hint", ba_commands.jv.str_v("set Library.filepath to the file's location"))
+        issues.push(move issue)
+    }
+    for i in 0..extra.len() {
+        let msg = extra[i]
+        let code = if std.text.contains(msg.clone(), "is linked from missing library") {
+            "missing_library"
+        } else {
+            "reopen_loss"
+        }
+        let issue = ba_commands.jv.obj()
+        jput(mut issue, "severity", ba_commands.jv.str_v("warning"))
+        jput(mut issue, "code", ba_commands.jv.str_v(code))
+        jput(mut issue, "message", ba_commands.jv.str_v(msg))
+        issues.push(move issue)
+    }
+    let len = issues.len()
+    if len == 0u64 {
+        return .None
+    }
+    let arr = ba_commands.jv.arr()
+    let top_n = if len < 3u64 { len } else { 3u64 }
+    for i in 0..top_n {
+        jpush(mut arr, issues[i].clone())
+    }
+    let block = ba_commands.jv.obj()
+    jput(mut block, "errors", ba_commands.jv.u64_v(0u64))
+    jput(mut block, "warnings", ba_commands.jv.u64_v(len))
+    jput(mut block, "info", ba_commands.jv.u64_v(0u64))
+    jput(mut block, "top", arr)
+    let _ = first_path
+    .Some(block)
+}
+
+pub fn handle_save(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs, ba_commands.svc.host.CmdEnv } {
     let path_param = ba_commands.jv.str_or(params, "path", "")
     if path_param.len() == 0u64 {
         return .Err(ba_commands.jv.err_val_hint("missing path", "Pass the .blend file path as 'path'."))
     }
     let copy = ba_commands.jv.flag(params, "copy", false)?
+    let compress_explicit = ba_commands.jv.has_non_null(params, "compress")
     let compress = ba_commands.jv.flag(params, "compress", false)?
     let relative_remap = ba_commands.jv.flag(params, "relative_remap", true)?
     let check_existing = ba_commands.jv.flag(params, "check_existing", false)?
@@ -1361,7 +1461,7 @@ pub fn handle_save(mut ctx: ba_commands.state.CommandContext, params: std.json.V
         .None => ()
     }
 
-    let encoded = encode_scene_bytes(ctx.engine, compress, keep_unused)
+    let encoded = encode_scene_bytes(ctx.engine, compress, compress_explicit, keep_unused)
     let bytes = match encoded {
         .Ok(b) => b,
         .Err(e) => {
@@ -1384,6 +1484,10 @@ pub fn handle_save(mut ctx: ba_commands.state.CommandContext, params: std.json.V
         }
     }
 
+    let problem_doc = ctx.engine.doc.clone()
+    if !keep_unused {
+        let _removed = ba_commands.core.session.unused.strip_unused(mut problem_doc)
+    }
     if copy {
         restore_checkpoint_opt(mut ctx, backup_opt)
         if persisted_for_copy {
@@ -1403,16 +1507,10 @@ pub fn handle_save(mut ctx: ba_commands.state.CommandContext, params: std.json.V
     jput(mut result, "dest", ba_commands.jv.str_v(dest))
     jput(mut result, "copy", ba_commands.jv.bool_v(copy))
     jput(mut result, "compressed", ba_commands.jv.bool_v(compress))
-    let problems = if keep_unused {
-        ba_commands.core.session.unused.reopen_loss_problems(ctx.engine.doc)
-    } else {
-        let stripped = ctx.engine.doc.clone()
-        let _removed = ba_commands.core.session.unused.strip_unused(mut stripped)
-        ba_commands.core.session.unused.reopen_loss_problems(stripped)
-    }
-    if problems.len() > 0u64 {
-        let pv = str_vec_json(problems)
-        jput(mut result, "problems", pv)
+    let extra = ba_commands.core.session.unused.reopen_loss_problems(problem_doc.clone())
+    match save_problems_block(problem_doc, dest.clone(), extra) {
+        .Some(pv) => jput(mut result, "problems", pv),
+        .None => (),
     }
     .Ok(result)
 }

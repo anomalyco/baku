@@ -36,13 +36,8 @@ priv fn lm_save_exr_bytes(width: u32, height: u32, linear_rgba: [[f32; 4]], path
     if width == 0u32 || height == 0u32 {
         fail err_invalid("empty image")
     }
-    let opts: ba_imaging.exr_io.ExrOptions = ba_imaging.exr_io.ExrOptions {
-        depth: .Float
-        channels: .Rgba
-        codec: .Zip
-        window: ba_imaging.exr_io.ExrWindow.full(width, height)
-    }
-    let bytes = ba_imaging.exr_io.encode_exr_single(linear_rgba, opts) catch {
+    let window = ba_imaging.exr_io.ExrWindow.full(width, height)
+    let bytes = ba_imaging.exr_io.encode_exr_beauty(linear_rgba, .Float, .Zip, window) catch {
         e => fail err_invalid(e.message)
     }
     lm_write_file(path, move bytes)?
@@ -1607,6 +1602,19 @@ pub layer ExtBackendLive: ExtBackend needs {
                 .Err(e) => fail err_invalid(lm_ext_error_text(e)),
             },
             .None => fail err_invalid("library '${ext_id}' not found"),
+        }
+    }
+
+    fn actor_setup(eval_id: str, scene_handle: u64, entity: str, state: [u8]) -> () fails { FfiError } {
+        let reg = lm_reg_take()
+        let tgt = reg.lookup_actor_setup(eval_id.clone())
+        lm_reg_put(move reg)
+        match tgt {
+            .Some(t) => match t.actor_setup(scene_handle, entity, state) {
+                .Ok(_) => {},
+                .Err(e) => fail err_engine(lm_ext_error_text(e)),
+            },
+            .None => {},
         }
     }
 }

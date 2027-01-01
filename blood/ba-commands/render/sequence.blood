@@ -108,6 +108,28 @@ priv fn abs_path(raw: str) -> Result<str, ba_protocol.CommandError> needs { std.
     }
 }
 
+priv fn apply_scene_camera(mut e: ba_commands.dom.NativeEngine, cam: str) -> Result<(), ba_protocol.CommandError> {
+    let scene = match e.active_scene() {
+        .Ok(h) => h,
+        .Err(se) => return .Err(ba_commands.dom.ShimError.to_command_error(se, "active camera")),
+    }
+    let cam_h = match e.find(ba_commands.dom.Kind.Object, cam.clone()) {
+        .Ok(h) => h,
+        .Err(_) => {
+            let det = ba_commands.jv.obj()
+            ba_commands.jv.set(mut det, "camera", ba_commands.jv.str_v(cam.clone()))
+            return .Err(ba_commands.jv.err_not_found_hint(
+                "Camera '${cam}' not found",
+                "Pass a camera object name (scene.inspect lists objects), or omit 'camera' to render through the scene camera.",
+            ).with_details(det))
+        },
+    }
+    match e.set_ptr(scene, "camera", .Some(cam_h)) {
+        .Ok(_) => .Ok(()),
+        .Err(se) => .Err(ba_commands.dom.ShimError.to_command_error(se, "scene.camera")),
+    }
+}
+
 priv fn file_size_or(path: str, fallback: u64) -> u64 needs { std.sys.Fs } {
     match ba_commands.path.stat_follow(path) {
         .Ok(st) => st.len,
@@ -600,14 +622,58 @@ priv fn pending_frame_count(
 }
 
 priv fn estimate_scene_upload_bytes(e: ba_commands.dom.NativeEngine) -> u64 needs { std.sys.Fs } {
+    let mut_total: u64 = ba_commands.dom.encode_memdoc(e.doc).len()
     let open_path: str = e.file_path()
-    if open_path.is_empty() {
-        return 0u64
+    let seen: Set<str> = Set.new<str>()
+    if !open_path.is_empty() {
+        let key: str = match ba_commands.path.physical(open_path.clone()) {
+            .Ok(p) => ba_commands.path.normalize(p),
+            .Err(_) => ba_commands.path.normalize(open_path.clone()),
+        }
+        seen.insert(key)
+        match ba_commands.path.stat_follow(open_path) {
+            .Ok(st) => {
+                if st.len > mut_total {
+                    mut_total = st.len
+                }
+            },
+            .Err(_) => ()
+        }
     }
-    match ba_commands.path.stat_follow(open_path) {
-        .Ok(st) => st.len,
-        .Err(_) => 0u64,
+    match e.external_paths_json() {
+        .Ok(raw) => {
+            match ba_commands.jv.parse(raw) {
+                .Ok(v) => {
+                    let items = ba_commands.jv.items(v)
+                    for i in 0..items.len() {
+                        let p: str = match items[i] {
+                            .Str { value } => value.clone(),
+                            _ => continue,
+                        }
+                        let key: str = match ba_commands.path.physical(p.clone()) {
+                            .Ok(c) => ba_commands.path.normalize(c),
+                            .Err(_) => ba_commands.path.normalize(p.clone()),
+                        }
+                        if seen.contains(key.clone()) {
+                            continue
+                        }
+                        seen.insert(key.clone())
+                        match ba_commands.path.stat_follow(key.clone()) {
+                            .Ok(st) => {
+                                if st.kind is .File {
+                                    mut_total = std.u64.saturating_add(mut_total, st.len)
+                                }
+                            },
+                            .Err(_) => ()
+                        }
+                    }
+                },
+                .Err(_) => ()
+            }
+        },
+        .Err(_) => ()
     }
+    mut_total
 }
 
 priv fn validate_remote_frames(pin: ba_farm.RemoteScenePin, frames: Vec<i32>) -> Result<(), ba_protocol.CommandError> {
@@ -706,7 +772,7 @@ pub fn handle_sequence(mut ctx: ba_commands.state.CommandContext, params: std.js
         .Some(pin) => return render_sequence_remote(mut ctx, pin, params),
         .None => (),
     }
-    ba_commands.handlers.source.refuse_unplayable_sims(ctx.engine)?
+    ba_commands.handlers.source.refuse_unplayable_overlay(ctx)?
     let checkpoint = ctx.engine.checkpoint()
     let prev_blood: Option<ba_commands.state.BloodSceneState> = ctx.state.blood_scene.clone()
     let result: Result<std.json.Value, ba_protocol.CommandError> = render_sequence_inner(mut ctx, params)
@@ -718,6 +784,15 @@ pub fn handle_sequence(mut ctx: ba_commands.state.CommandContext, params: std.js
 priv fn render_sequence_inner(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     let _ext_opts = ba_commands.farm_abi.parse_ext_options(params.clone())?
     reject_chunk_size_param(params)?
+    let cam_override_early: Option<str> = ba_commands.jv.text_opt(params, "camera")?
+    match cam_override_early.clone() {
+        .Some(cam) => {
+            if !cam.is_empty() {
+                let _ = ba_commands.render.abi.resolve_camera_at(ctx.engine, .Some(cam.clone()), 0i32)?
+            }
+        },
+        .None => ()
+    }
     let fmt: ba_commands.render.farm.FarmFrameFormat = parse_sequence_format(params)?
     let out_dir: str = require_out_dir(params)?
     let audio_mp4: (Option<str>, Option<str>) = audio_and_mp4(params)?
@@ -762,6 +837,39 @@ priv fn render_sequence_inner(mut ctx: ba_commands.state.CommandContext, params:
     let rf: ResolvedFrames = resolved_sequence_frames_step(ctx.engine, params)?
     let frames: Vec<i32> = rf.frames
     let _step: i32 = rf.step
+    let uframes: Vec<u32> = Vec.with_capacity<u32>(frames.len())
+    for uf_i in 0..frames.len() {
+        if frames[uf_i] >= 0i32 {
+            uframes.push(frames[uf_i].to_u32())
+        }
+    }
+    if uframes.len() > 0u64 {
+        let allow_solve: bool = !ctx.state.render_replica
+        let prepared = ba_commands.svc.host.PluginSvc.prepare_render_frames(mut ctx.engine, uframes.view_of(), .None, allow_solve)?
+        if prepared {
+            match ctx.engine.active_scene() {
+                .Ok(h) => {
+                    match ctx.engine.idprop_get_bytes(h, ba_commands.state.SIM_SOURCES_PROP) {
+                        .Ok(bytes) => {
+                            match ba_commands.state.EngineOverlay.decode_basimsrc(bytes.view_of()) {
+                                .Ok(ov) => {
+                                    if ov.has_snow() || ov.has_liquids() {
+                                        ctx.state.blood_scene = .Some(ba_commands.state.BloodSceneState {
+                                            overlay: ov,
+                                            last_hash: "",
+                                        })
+                                    }
+                                },
+                                .Err(_) => ()
+                            }
+                        },
+                        .Err(_) => ()
+                    }
+                },
+                .Err(_) => ()
+            }
+        }
+    }
     let engine_name: str = match dom_read_str(ctx.engine, "scene.render.engine") {
         .Some(s) => if s.is_empty() { "CYCLES" } else { s },
         .None => "CYCLES",
@@ -809,6 +917,14 @@ priv fn render_sequence_inner(mut ctx: ba_commands.state.CommandContext, params:
         let explicit = explicit_farm || explicit_remote || cloud_only
         let farm_dev: ba_farm.Device = local_device_for_preflight(ctx, requested_device.clone(), engine_name.clone())?
         let spec: ba_farm.RunSpec = build_run_spec(mut ctx, params, farm_dev, width_raw.to_u32(), height_raw.to_u32(), pct_raw.to_u32(), chunk_samples, frames.view_of(), chunk_size.to_u32())?
+        match cam_override_early.clone() {
+            .Some(cam) => {
+                if !cam.is_empty() {
+                    apply_scene_camera(mut ctx.engine, cam.clone())?
+                }
+            },
+            .None => ()
+        }
         match ba_commands.render.farm.run_farm_sequence(mut ctx, spec, out_dir, fmt, asset_root, no_wait, explicit)? {
             .Some(v) => return .Ok(v),
             .None => {
@@ -833,6 +949,20 @@ priv fn render_sequence_inner(mut ctx: ba_commands.state.CommandContext, params:
     let total_render_ms: f64 = 0.0
     let last_engine: str = engine_name.clone()
     let last_device: str = requested_device.clone()
+    let store_root_opt: Option<str> = bin_frame_store_root()
+    let store_root: str = match store_root_opt { .Some(s) => s, .None => "" }
+    let store_active: bool = store_root.len() > 0u64 && fmt == .Png && !ctx.state.render_replica
+    let store_digest: [u8; 32] = [0u8; 32]
+    if store_active {
+        match ctx.state.cached_sequence_digest(ctx.engine) {
+            .Ok(d) => { store_digest = d },
+            .Err(_) => { store_active = false }
+        }
+    }
+    let store_hits: u64 = 0u64
+    let store_remat: u64 = 0u64
+    let store_rendered: u64 = 0u64
+    let store_rejected: u64 = 0u64
     let idx: u64 = 0u64
     while idx < total_frames {
         let chunk_end: u64 = if idx + chunk_size > total_frames { total_frames } else { idx + chunk_size }
@@ -864,12 +994,77 @@ priv fn render_sequence_inner(mut ctx: ba_commands.state.CommandContext, params:
             let clipped_pct: f64 = 0.0
             let is_blank: bool = false
             let frame_ms: f64 = 0.0
-            if !overwrite && exists {
+            let mut_hit_ok: bool = false
+            let hit_bytes: Vec<u8> = Vec.new<u8>()
+            let cache_path: str = ""
+            if store_active {
+                let w = ba_commands.jv.BinWriter.with_capacity(256u64)
+                let di: u64 = 0u64
+                while di < 32u64 {
+                    w.put_u8(store_digest[di])
+                    di = di + 1u64
+                }
+                w.put_u32_le(dims.0)
+                w.put_u32_le(dims.1)
+                w.put_u32_le(chunk_samples)
+                w.lp_str(engine_name.clone())
+                w.lp_str(requested_device.clone())
+                w.lp_str(fmt.as_str())
+                w.put_i32_le(frame)
+                let cam_s: str = match cam_override_early.clone() { .Some(c) => c, .None => "" }
+                w.lp_str(cam_s)
+                let preset_s: str = match ba_commands.jv.str_at(params.clone(), "preset") { .Some(p) => p, .None => "" }
+                w.lp_str(preset_s)
+                let payload = ba_commands.jv.BinWriter.into_vec(move w)
+                let key: str = ba_commands.svc.core.FramesSvc.cache_key("seq-frame:v1", payload.view_of())
+                cache_path = ba_commands.path.join(ba_commands.path.join(store_root.clone(), "seq-frames"), "${key}.png")
+                if ba_commands.path.is_file(cache_path.clone()) {
+                    match ba_commands.path.read_bytes(cache_path.clone()) {
+                        .Ok(cb) => {
+                            if cb.len() > 0u64 {
+                                match ba_commands.svc.core.FramesSvc.verify_frame(cache_path.clone(), dims.0, dims.1, fmt.to_frame_format()) {
+                                    .Ok(_) => { mut_hit_ok = true; hit_bytes = cb },
+                                    .Err(_) => { store_rejected += 1u64 }
+                                }
+                            }
+                        },
+                        .Err(_) => { store_rejected += 1u64 }
+                    }
+                }
+            }
+            if mut_hit_ok {
+                let already: bool = if ba_commands.path.is_file(frame_path.clone()) {
+                    match ba_commands.path.read_bytes(frame_path.clone()) {
+                        .Ok(cur) => ba_commands.jv.bytes_eq(cur.view_of(), hit_bytes.view_of()),
+                        .Err(_) => false
+                    }
+                } else {
+                    false
+                }
+                if !already {
+                    match ba_commands.svc.core.FramesSvc.write_atomic(frame_path.clone(), hit_bytes.view_of()) {
+                        .Ok(_) => {},
+                        .Err(e) => return .Err(ba_commands.jv.err_internal("materialize cached frame ${frame_path}: ${e}"))
+                    }
+                    store_remat += 1u64
+                }
+                store_hits += 1u64
+                cached_count += 1u64
+                match ba_commands.svc.media.ImagingSvc.decode_rgba8(hit_bytes.view_of()) {
+                    .Ok(img) => {
+                        let st_json = ba_commands.render.image.image_stats_json(img)
+                        mean_luma = ba_commands.jv.f64_or(st_json.clone(), "mean_luma", 0.0)
+                        clipped_pct = ba_commands.jv.f64_or(st_json.clone(), "clipped_pct", 0.0)
+                        is_blank = ba_commands.jv.bool_or(st_json, "is_blank", false)
+                    },
+                    .Err(_) => ()
+                }
+            } else if !overwrite && exists {
                 cached_count += 1u64
             } else {
                 let frame_started: u64 = std.sys.Clock.now()
                 let fp: std.json.Value = frame_params(params, frame, fmt, frame_path)?
-                let fres: std.json.Value = ba_commands.render.frame.handle_frame(mut ctx, fp)?
+                let fres: std.json.Value = ba_commands.render.frame.handle_frame_no_sidecar(mut ctx, fp)?
                 let f_elapsed_ns: u64 = ba_commands.jv.elapsed_ns(frame_started, std.sys.Clock.now())
                 frame_ms = ba_commands.jv.ns_to_ms_round3(f_elapsed_ns)
                 if rendered_count == 0u64 {
@@ -894,6 +1089,22 @@ priv fn render_sequence_inner(mut ctx: ba_commands.state.CommandContext, params:
                     last_device = d_used
                 }
                 rendered_count += 1u64
+                if store_active {
+                    match ba_commands.path.read_bytes(final_path.clone()) {
+                        .Ok(nb) => if nb.len() > 0u64 {
+                            match ba_commands.path.ensure_parent(cache_path.clone()) {
+                                .Ok(_) => {
+                                    match ba_commands.svc.core.FramesSvc.write_atomic(cache_path.clone(), nb.view_of()) {
+                                        .Ok(_) => { store_rendered += 1u64 },
+                                        .Err(_) => {}
+                                    }
+                                },
+                                .Err(_) => ()
+                            }
+                        },
+                        .Err(_) => ()
+                    }
+                }
             }
             let frow: std.json.Value = ba_commands.jv.obj()
             ba_commands.jv.set(mut frow, "frame", ba_commands.jv.i32_v(frame))
@@ -962,12 +1173,49 @@ priv fn render_sequence_inner(mut ctx: ba_commands.state.CommandContext, params:
     let wv = warnings.view_of()
     ba_commands.jv.set(mut result, "warnings", ba_commands.jv.str_list_v(wv))
     let reuse: std.json.Value = ba_commands.jv.obj()
-    ba_commands.jv.set(mut reuse, "enabled", ba_commands.jv.bool_v(!overwrite))
+    let store_available: bool = bin_frame_store_root() is .Some(_)
+    let reuse_enabled: bool = store_active || !overwrite
+    let reuse_reason: std.json.Value = if reuse_enabled {
+        ba_commands.jv.null_v()
+    } else if !store_available {
+        ba_commands.jv.str_v("frame_store_disabled")
+    } else {
+        ba_commands.jv.str_v("cache_disabled")
+    }
+    ba_commands.jv.set(mut reuse, "enabled", ba_commands.jv.bool_v(reuse_enabled))
+    ba_commands.jv.set(mut reuse, "reason", reuse_reason)
     ba_commands.jv.set(mut reuse, "cached_count", ba_commands.jv.u64_v(cached_count))
     ba_commands.jv.set(mut result, "frame_reuse", reuse)
     if is_exr(fmt) {
         ba_commands.jv.set(mut result, "file_format", ba_commands.jv.str_v(fmt.as_str()))
     }
+    if store_active {
+        let rep = ba_commands.jv.obj()
+        ba_commands.jv.set(mut rep, "requested", ba_commands.jv.u64_v(total_frames))
+        ba_commands.jv.set(mut rep, "hit_verified", ba_commands.jv.u64_v(store_hits))
+        ba_commands.jv.set(mut rep, "rematerialized", ba_commands.jv.u64_v(store_remat))
+        ba_commands.jv.set(mut rep, "rendered", ba_commands.jv.u64_v(store_rendered))
+        ba_commands.jv.set(mut rep, "rejected", ba_commands.jv.u64_v(store_rejected))
+        let runs_arr = ba_commands.jv.arr()
+        if store_rendered > 0u64 && total_frames > 0u64 {
+            let first_f: i32 = match frames.get_cloned(0u64) { .Some(v) => v, .None => 0i32 }
+            let last_f: i32 = match frames.get_cloned(total_frames - 1u64) { .Some(v) => v, .None => first_f }
+            let run_arr = ba_commands.jv.arr()
+            ba_commands.jv.push(mut run_arr, ba_commands.jv.i32_v(first_f))
+            ba_commands.jv.push(mut run_arr, ba_commands.jv.i32_v(last_f))
+            ba_commands.jv.push(mut run_arr, ba_commands.jv.i32_v(_step))
+            ba_commands.jv.push(mut runs_arr, move run_arr)
+        }
+        ba_commands.jv.set(mut rep, "runs", move runs_arr)
+        let rep_path = ba_commands.path.join(out_dir.clone(), "frame-report.json")
+        let rep_text: str = ba_commands.jv.encode(rep)
+        let rep_bytes = std.bytes.of_str(rep_text)
+        match ba_commands.svc.core.FramesSvc.write_atomic(rep_path.clone(), rep_bytes.view_of()) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(ba_commands.jv.err_internal("write ${rep_path}: ${e}"))
+        }
+    }
+    ba_commands.render.farm.clear_resume_sidecar(out_dir.clone())
     .Ok(result)
 }
 
@@ -1264,6 +1512,9 @@ pub fn render_sequence_remote(mut ctx: ba_commands.state.CommandContext, pin: ba
     if is_exr(fmt) {
         ba_commands.jv.set(mut res, "file_format", ba_commands.jv.str_v(fmt.as_str()))
     }
+    if !ba_commands.jv.has(res, "first_render_in_session") {
+        ba_commands.jv.set(mut res, "first_render_in_session", ba_commands.jv.bool_v(false))
+    }
     let fps: f64 = remote_fps(params, pin.meta.fps)?
     let video_val: std.json.Value = encode_sequence_mp4(mut ctx, out_dir, frames, fmt, encode_mp4_opt, audio_opt, width_raw, height_raw, pct_raw, fps)?
     if !(video_val is .Null) {
@@ -1271,6 +1522,7 @@ pub fn render_sequence_remote(mut ctx: ba_commands.state.CommandContext, pin: ba
     } else if !ba_commands.jv.has(res, "video_path") {
         ba_commands.jv.set(mut res, "video_path", ba_commands.jv.null_v())
     }
+    ba_commands.render.farm.clear_resume_sidecar(out_dir.clone())
     .Ok(res)
 }
 
@@ -1447,11 +1699,14 @@ pub fn render_frame_binary(mut ctx: ba_commands.state.CommandContext, req: Binar
             }
             if !req.preset.is_empty() {
                 ba_commands.jv.set(mut fp, "preset", ba_commands.jv.str_v(req.preset))
+            } else if _wireframe {
+                ba_commands.jv.set(mut fp, "preset", ba_commands.jv.str_v("wireframe"))
+                ba_commands.jv.set(mut fp, "_internal_binary", ba_commands.jv.bool_v(true))
             }
             ba_commands.jv.set(mut fp, "path", ba_commands.jv.str_v(frame_path.clone()))
             let _ = ba_commands.path.ensure_parent(frame_path.clone())?
             let started: u64 = std.sys.Clock.now()
-            let res: std.json.Value = ba_commands.render.frame.handle_frame(mut ctx, fp)?
+            let res: std.json.Value = ba_commands.render.frame.handle_frame_no_sidecar(mut ctx, fp)?
             let elapsed_ms: f64 = ba_commands.jv.ns_to_ms_round2(ba_commands.jv.elapsed_ns(started, std.sys.Clock.now()))
             let rendered_path: str = ba_commands.jv.str_or(res, "path", frame_path.clone())
             let stored: Vec<u8> = match bin_frame_read_opt(rendered_path.clone()) {
@@ -1541,12 +1796,14 @@ pub fn render_frame_binary(mut ctx: ba_commands.state.CommandContext, req: Binar
     }
     if !req.preset.is_empty() {
         ba_commands.jv.set(mut fp, "preset", ba_commands.jv.str_v(req.preset))
+    } else if _wireframe {
+        ba_commands.jv.set(mut fp, "preset", ba_commands.jv.str_v("wireframe"))
     }
     if !req.path.is_empty() {
         ba_commands.jv.set(mut fp, "path", ba_commands.jv.str_v(req.path))
     }
     let started: u64 = std.sys.Clock.now()
-    let res: std.json.Value = ba_commands.render.frame.handle_frame(mut ctx, fp)?
+    let res: std.json.Value = ba_commands.render.frame.handle_frame_no_sidecar(mut ctx, fp)?
     let elapsed_ms: f64 = ba_commands.jv.ns_to_ms_round2(ba_commands.jv.elapsed_ns(started, std.sys.Clock.now()))
     let path: str = ba_commands.jv.str_or(res, "path", req.path)
     let w_u64: u64 = match ba_commands.jv.u64_at(res, "width") {
@@ -1605,6 +1862,9 @@ pub fn render_sequence_binary(mut ctx: ba_commands.state.CommandContext, req: Bi
     ba_commands.jv.set(mut sp, "device", ba_commands.jv.str_v(device_name))
     ba_commands.jv.set(mut sp, "film_transparent", ba_commands.jv.bool_v(req.film_transparent))
     ba_commands.jv.set(mut sp, "denoise", ba_commands.jv.bool_v(req.denoise))
+    if _wireframe {
+        ba_commands.jv.set(mut sp, "preset", ba_commands.jv.str_v("wireframe"))
+    }
     if req.frames.len() > 0u64 {
         let items: Vec<std.json.Value> = Vec.new<std.json.Value>()
         let k: u64 = 0u64

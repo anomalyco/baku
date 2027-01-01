@@ -424,7 +424,19 @@ priv fn replace_one(path: str, file: str, batch: bool) -> Result<Option<str>, st
         let rd = ba_commands.path.read_bytes(file)
         match rd {
             .Ok(bytes) => {
-                let wr = ba_commands.path.write_bytes(path, bytes.view_of())
+                let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .Truncate)
+                let fd: std.os.Fd = match opened {
+                    .Ok(f) => f,
+                    .Err(e) => {
+                        match previous {
+                            .Some(p) => { ba_commands.path.remove_quiet(p) }
+                            .None => {}
+                        }
+                        return .Err(e)
+                    }
+                }
+                defer std.sys.Fs.close_quiet(move fd)
+                let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes.view_of())
                 match wr {
                     .Ok(_) => {
                         ba_commands.path.remove_quiet(file)

@@ -958,18 +958,16 @@ pub fn capture_surface(e: ba_commands.dom.NativeEngine, name: str) -> Result<Sur
         .None => return .Err(object_missing(name))
         .Some(_) => {}
     }
-    let snap_opt = e.cached_snap.clone()
-    match snap_opt {
-        .Some(snap) => {
-            let i = 0u64
-            while i < snap.meshes.len() {
-                if snap.meshes[i].name == name {
-                    return .Ok(surface_from_evaluated(e, snap.meshes[i]))
-                }
-                i = i + 1u64
-            }
+    let snap = match e.cached_snap.clone() {
+        .Some(s) => s,
+        .None => ba_commands.dom.NativeEngine.snapshot(e.clone()),
+    }
+    let i = 0u64
+    while i < snap.meshes.len() {
+        if snap.meshes[i].name == name {
+            return .Ok(surface_from_evaluated(e, snap.meshes[i]))
         }
-        .None => {}
+        i = i + 1u64
     }
     match find_object(e.doc, name) {
         .Some(o) => {

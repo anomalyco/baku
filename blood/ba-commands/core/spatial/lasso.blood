@@ -34,13 +34,13 @@ pub fn handle_lasso(
 
     let margin: f64 = match ba_commands.jv.opt_f64(params, "margin")? {
         .Some(m) => {
-            if !std.f64.is_finite(m) || m < 0.0 || m > 1.0 {
-                return .Err(ba_commands.jv.err_val("Parameter 'margin' must be a finite number between 0 and 1"))
+            if !std.f64.is_finite(m) || m < 0.0 || m > 10.0 {
+                return .Err(ba_commands.jv.err_val("Parameter 'margin' must be a finite number between 0.0 and 10.0"))
             } else {
                 m
             }
         }
-        .None => 0.05,
+        .None => 0.35,
     }
 
     let scene_param: Option<str> = match ba_commands.jv.text_opt(params, "scene")? {
@@ -197,32 +197,26 @@ pub fn handle_lasso(
 
     let crop_json: std.json.Value = ba_commands.jv.null_v()
     if out_crop_path is .Some(crop_path) {
-        let bbox_opt: Option<[f64; 4]> = match res.lasso_bbox_px.clone() {
+        let raw_opt: Option<[f64; 4]> = match res.lasso_bbox_px.clone() {
             .Some(b) => .Some(b),
-            .None => {
-                let raw_opt: Option<[f64; 4]> = compute_bbox(poly_px)
-                match raw_opt {
-                    .Some(b) => {
-                        let mx: f64 = margin * img_w.to_f64()
-                        let my: f64 = margin * img_h.to_f64()
-                        .Some([b[0] - mx, b[1] - my, b[2] + mx, b[3] + my])
-                    }
-                    .None => .None,
-                }
-            },
+            .None => compute_bbox(poly_px),
         }
-        let bbox: [f64; 4] = match bbox_opt {
+        let raw: [f64; 4] = match raw_opt {
             .Some(b) => b,
             .None => return .Err(ba_commands.jv.err_val("Lasso crop bounding box is unavailable")),
         }
-        let x0_raw: u32 = px_floor_clamped(bbox[0], img_w)
-        let y0_raw: u32 = px_floor_clamped(bbox[1], img_h)
-        let x0: u32 = if x0_raw >= img_w { img_w - 1u32 } else { x0_raw }
-        let y0: u32 = if y0_raw >= img_h { img_h - 1u32 } else { y0_raw }
-        let x1_raw: u32 = px_ceil_clamped(bbox[2], img_w)
-        let y1_raw: u32 = px_ceil_clamped(bbox[3], img_h)
-        let x1: u32 = if x1_raw <= x0 { x0 + 1u32 } else { x1_raw }
-        let y1: u32 = if y1_raw <= y0 { y0 + 1u32 } else { y1_raw }
+        let wf: f64 = img_w.to_f64()
+        let hf: f64 = img_h.to_f64()
+        let bx0: f64 = std.f64.min(std.f64.max(raw[0], 0.0), wf)
+        let by0: f64 = std.f64.min(std.f64.max(raw[1], 0.0), hf)
+        let bx1: f64 = std.f64.min(std.f64.max(raw[2], 0.0), wf)
+        let by1: f64 = std.f64.min(std.f64.max(raw[3], 0.0), hf)
+        let max_dim: f64 = std.f64.max(std.f64.max(bx1 - bx0, by1 - by0), 1.0)
+        let pad: f64 = std.f64.max(margin * max_dim, 24.0)
+        let x0: u32 = std.f64.floor(std.f64.min(std.f64.max(bx0 - pad, 0.0), (img_w - 1u32).to_f64())).to_u32()
+        let y0: u32 = std.f64.floor(std.f64.min(std.f64.max(by0 - pad, 0.0), (img_h - 1u32).to_f64())).to_u32()
+        let x1: u32 = std.f64.ceil(std.f64.min(std.f64.max(bx1 + pad, (x0 + 1u32).to_f64()), wf)).to_u32()
+        let y1: u32 = std.f64.ceil(std.f64.min(std.f64.max(by1 + pad, (y0 + 1u32).to_f64()), hf)).to_u32()
         let cw: u32 = x1 - x0
         let ch: u32 = y1 - y0
 

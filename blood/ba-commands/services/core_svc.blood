@@ -1751,7 +1751,61 @@ priv fn schema_search_validate(query: str, limit: Option<u64>) -> Result<(), ba_
     .Ok(())
 }
 
-pub layer CoreSvc.Memory: CoreSvc needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+priv fn memory_bake_cycles_encode_exr32(
+    baked: ba_commands.svc.types.BakedMap,
+) -> Result<Vec<u8>, ba_protocol.CommandError> {
+    let img = ba_commands.codec.img.RgbaF32.new(baked.width, baked.height)
+    let w = baked.width.to_u64()
+    let total = w * baked.height.to_u64()
+    let i: u64 = 0u64
+    while i < total {
+        let base = i * 4u64
+        img.set_px((i % w).to_u32(), (i / w).to_u32(), [
+            baked.rgba[base],
+            baked.rgba[base + 1u64],
+            baked.rgba[base + 2u64],
+            baked.rgba[base + 3u64],
+        ])
+        i = i + 1u64
+    }
+    match ba_commands.codec.img.encode_exr_rgba(img, false, true) {
+        .Ok(b) => .Ok(b),
+        .Err(e) => .Err(ba_commands.jv.err_internal("encoding EXR: ${e}")),
+    }
+}
+
+priv fn memory_bake_cycles_encode_png16(
+    baked: ba_commands.svc.types.BakedMap,
+) -> Result<Vec<u8>, ba_protocol.CommandError> {
+    let w = baked.width
+    let h = baked.height
+    let w64 = w.to_u64()
+    let total = w64 * h.to_u64()
+    let rgba_u16 = Vec.new<u16>()
+    let i: u64 = 0u64
+    while i < total {
+        let base = i * 4u64
+        let rn = ba_commands.math.linear_to_srgb(baked.rgba[base].to_f64())
+        let gn = ba_commands.math.linear_to_srgb(baked.rgba[base + 1u64].to_f64())
+        let bn = ba_commands.math.linear_to_srgb(baked.rgba[base + 2u64].to_f64())
+        let an = baked.rgba[base + 3u64].to_f64()
+        let r_c = std.f64.clamp(rn, 0.0, 1.0)
+        let g_c = std.f64.clamp(gn, 0.0, 1.0)
+        let b_c = std.f64.clamp(bn, 0.0, 1.0)
+        let a_c = std.f64.clamp(an, 0.0, 1.0)
+        rgba_u16.push(std.f64.round(r_c * 65535.0).to_u16())
+        rgba_u16.push(std.f64.round(g_c * 65535.0).to_u16())
+        rgba_u16.push(std.f64.round(b_c * 65535.0).to_u16())
+        rgba_u16.push(std.f64.round(a_c * 65535.0).to_u16())
+        i = i + 1u64
+    }
+    match ba_commands.codec.img.encode_png_rgba16(w, h, rgba_u16.view_of()) {
+        .Ok(b) => .Ok(b),
+        .Err(e) => .Err(ba_commands.jv.err_internal("encoding PNG16: ${e}")),
+    }
+}
+
+pub layer CoreSvc.Memory: CoreSvc needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ba_commands.svc.gpu_geom.BakeGpuSvc } {
     fn render_preview(e: ba_commands.dom.NativeEngine, settings: ba_commands.dom.PreviewSettings, device: ba_commands.dom.PreviewDevice, need_depth: bool) -> Result<ba_commands.dom.RenderOutput, ba_commands.dom.ShimError> {
         ba_commands.dom.raster.render_preview(e, settings, need_depth)
     }
@@ -1963,8 +2017,165 @@ pub layer CoreSvc.Memory: CoreSvc needs { std.sys.Fs, std.sys.Env, std.sys.Clock
         .Ok(.None)
     }
 
-    fn bake_cycles(_e: ba_commands.dom.NativeEngine, _req: ba_commands.svc.types.CyclesBakeReq) -> Result<ba_commands.svc.types.CyclesBakeResp, ba_protocol.CommandError> {
-        .Err(ba_commands.jv.err_internal("bake.cycles requires the live core service layer"))
+    fn bake_cycles(e: ba_commands.dom.NativeEngine, req: ba_commands.svc.types.CyclesBakeReq) -> Result<ba_commands.svc.types.CyclesBakeResp, ba_protocol.CommandError> {
+        let w = req.width
+        let h = req.height
+        if w == 0u32 || h == 0u32 {
+            return .Err(ba_commands.jv.err_val("bake width and height must be > 0"))
+        }
+        let ev = match e.evaluated_mesh_named(req.object.clone()) {
+            .Ok(m) => m,
+            .Err(err) => {
+                return .Err(ba_commands.dom.ShimError.to_command_error(
+                    err,
+                    "evaluating bake target '${req.object}'",
+                ))
+            }
+        }
+        let ntri = ev.triangles.len()
+        if ntri == 0u64 {
+            return .Err(ba_commands.jv.err_state_hint(
+                "bake wrote 0 texels: empty mesh for '${req.object}'",
+                "Give the bake target at least one face.",
+            ))
+        }
+        let positions: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+        for p in ev.positions.view_of() {
+            positions.push(p)
+        }
+        let normals: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+        for n in ev.normals.view_of() {
+            normals.push(n)
+        }
+        let triangles: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+        for t in ev.triangles.view_of() {
+            triangles.push(t)
+        }
+        let material_ids: Vec<u32> = Vec.new<u32>()
+        if ev.material_indices.len() == ntri {
+            for m in ev.material_indices.view_of() {
+                material_ids.push(m)
+            }
+        } else {
+            let mi: u64 = 0u64
+            while mi < ntri {
+                material_ids.push(0u32)
+                mi = mi + 1u64
+            }
+        }
+        let tri_uvs: Vec<[[f32; 2]; 3]> = Vec.new<[[f32; 2]; 3]>()
+        let ti: u64 = 0u64
+        if ev.uvs.len() == ntri * 3u64 {
+            while ti < ntri {
+                let base = ti * 3u64
+                tri_uvs.push([ev.uvs[base], ev.uvs[base + 1u64], ev.uvs[base + 2u64]])
+                ti = ti + 1u64
+            }
+        } else if ev.uvs.len() == ev.positions.len() && ev.positions.len() > 0u64 {
+            while ti < ntri {
+                let t = ev.triangles[ti]
+                tri_uvs.push([
+                    ev.uvs[t[0u64].to_u64()],
+                    ev.uvs[t[1u64].to_u64()],
+                    ev.uvs[t[2u64].to_u64()],
+                ])
+                ti = ti + 1u64
+            }
+        } else {
+            let zero: [f32; 2] = [0.0f32, 0.0f32]
+            while ti < ntri {
+                tri_uvs.push([zero, zero, zero])
+                ti = ti + 1u64
+            }
+        }
+        let pass_upper = ba_commands.jv.upper(req.bake_type.clone())
+        let kind: str = if pass_upper == "NORMAL" {
+            "normal"
+        } else if pass_upper == "AO" {
+            "ao"
+        } else if pass_upper == "ROUGHNESS" {
+            "roughness"
+        } else if pass_upper == "POSITION" {
+            "position"
+        } else if pass_upper == "EMIT" {
+            "emission"
+        } else {
+            "color"
+        }
+        let maps_req = ba_commands.svc.types.BakeMapsReq {
+            low: ba_commands.svc.types.BakeMesh {
+                positions: positions,
+                normals: normals,
+                uvs: ev.uvs.clone(),
+                colors: Vec.new<[f32; 4]>(),
+                triangles: triangles,
+                tri_uvs: tri_uvs,
+                material_ids: material_ids,
+            },
+            high: .None,
+            cage: .None,
+            maps: {
+                let ms: Vec<str> = Vec.new<str>()
+                ms.push(kind.clone())
+                ms
+            },
+            width: w,
+            height: h,
+            margin: req.margin,
+            max_ray_dist: if req.max_ray_distance > 0.0f32 {
+                req.max_ray_distance
+            } else {
+                1.0e6f32
+            },
+            extrusion: req.cage_extrusion,
+            ao_samples: if req.samples == 0u32 { 8u32 } else { req.samples },
+            ao_distance: 0.0f32,
+            normal_space: ba_commands.jv.lower(req.normal_space.clone()),
+            swizzle: "xyz",
+            seed: 0u32,
+        }
+        let resp = match ba_commands.svc.gpu_geom.BakeGpuSvc.bake_maps(maps_req) {
+            .Ok(r) => r,
+            .Err(err) => return .Err(err),
+        }
+        if resp.maps.len() == 0u64 {
+            return .Err(ba_commands.jv.err_internal("bake produced no maps"))
+        }
+        let baked = resp.maps[0u64]
+        let npx = w.to_u64() * h.to_u64()
+        let texels: u64 = 0u64
+        let pi: u64 = 0u64
+        while pi < npx {
+            let abase = pi * 4u64 + 3u64
+            if abase < baked.rgba.len() && baked.rgba[abase] > 0.0f32 {
+                texels = texels + 1u64
+            }
+            pi = pi + 1u64
+        }
+        if texels == 0u64 {
+            return .Err(ba_commands.jv.err_state_hint(
+                "bake wrote 0 texels: no UV texel centres covered on '${req.object}'",
+                "Check the mesh UV map covers [0, 1] and bake again.",
+            ))
+        }
+        let bytes: Vec<u8> = if req.is_exr {
+            match memory_bake_cycles_encode_exr32(baked) {
+                .Ok(b) => b,
+                .Err(err) => return .Err(err),
+            }
+        } else {
+            match memory_bake_cycles_encode_png16(baked) {
+                .Ok(b) => b,
+                .Err(err) => return .Err(err),
+            }
+        }
+        .Ok(ba_commands.svc.types.CyclesBakeResp {
+            bytes: bytes,
+            texels: texels,
+            width: w,
+            height: h,
+            warnings: Vec.new<str>(),
+        })
     }
 
     fn schema_struct_count() -> u64 {

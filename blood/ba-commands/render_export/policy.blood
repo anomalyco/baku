@@ -637,7 +637,12 @@ pub fn check_home_asset(raw_path: str, require_file: bool) -> Result<str, Export
             let meta_res: Result<std.sys.Stat, std.sys.IoError> = ba_commands.path.stat_follow(canonical)
             let meta = match meta_res {
                 .Ok(m) => m,
-                .Err(_e) => return .Err(ExportError.missing_path("cannot inspect file", lexical)),
+                .Err(e) => {
+                    match e.kind {
+                        .NotFound => return .Err(ExportError.missing_path("file not found", lexical)),
+                        _ => return .Err(ExportError.missing_path("cannot inspect file", lexical)),
+                    }
+                },
             }
             if require_file {
                 match meta.kind {

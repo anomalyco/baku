@@ -118,6 +118,38 @@ pub fn refuse_unplayable_sims(
     }
 }
 
+priv fn overlay_has_uncacheable(o: ba_commands.state.EngineOverlay) -> bool {
+    for i in 0..o.liquids.len() {
+        let p: str = ba_commands.jv.lower(o.liquids[i].preset.clone())
+        if p == "sequence" || p == "replayed" || p == "rain" || p == "smoke" || p == "take" || p == "smoke_ex" || p == "vdb_smoke" {
+            return true
+        }
+    }
+    false
+}
+
+pub fn refuse_unplayable_overlay(
+    ctx: ba_commands.state.CommandContext,
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let what: str = match ctx.state.blood_scene {
+        .Some(bs) => {
+            if overlay_has_uncacheable(bs.overlay) {
+                "rain, smoke or replayed fluid"
+            } else {
+                ""
+            }
+        },
+        .None => ""
+    }
+    if what.len() > 0u64 {
+        return .Err(ba_commands.jv.err_state_hint(
+            "render.sequence and farm renders cannot see the ${what} of the session's Blood script",
+            "Render on this machine with ba run --frames, or s.render_sequence in the script.",
+        ))
+    }
+    refuse_unplayable_sims(ctx.engine)
+}
+
 pub fn BakePolicy.from_params(params: std.json.Value) -> BakePolicy {
     let preset: Option<str> = ba_commands.jv.str_at(params, "preset")
     let auto_opt: Option<bool> = ba_commands.jv.bool_at(params, "auto_bake")

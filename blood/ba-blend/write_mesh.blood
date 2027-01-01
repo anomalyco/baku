@@ -21,6 +21,8 @@ pub struct WriterGeometry {
     pub corner_verts: Vec<i32> = []
     pub uvs: Vec<[f32; 2]> = []
     pub material_indices: Vec<i32> = []
+    pub sharp_face: Vec<bool> = Vec.new<bool>()
+    pub sharp_edge: Vec<bool> = Vec.new<bool>()
 }
 
 pub fn WriterGeometry.default() -> WriterGeometry {
@@ -242,6 +244,14 @@ pub fn wrm_emit(mut w: wrt_Writer, id: u64, name: str, geo: WriterGeometry, mate
     let nslots = wrm_to_i32(materials.len())?
     let has_uvs = !geo.uvs.is_empty()
     let has_material_indices = !geo.material_indices.is_empty()
+    let has_sharp_face = !geo.sharp_face.is_empty()
+    let has_sharp_edge = !geo.sharp_edge.is_empty()
+    if has_sharp_face && geo.sharp_face.len() != topology.face_count {
+        return .Err(err_invalid("sharp face count does not match faces"))
+    }
+    if has_sharp_edge && geo.sharp_edge.len() != topology.edges.len() {
+        return .Err(err_invalid("sharp edge count does not match edges"))
+    }
 
     let pos_len = match bl_checked_mul(geo.positions.len(), 12u64) {
         .Some(v) => v
@@ -336,6 +346,34 @@ pub fn wrm_emit(mut w: wrt_Writer, id: u64, name: str, geo: WriterGeometry, mate
         }
     }
 
+    let sharp_face_data = Vec.new<u8>()
+    if has_sharp_face {
+        sharp_face_data = Vec.with_capacity<u8>(geo.sharp_face.len())
+        let sfi: u64 = 0u64
+        while sfi < geo.sharp_face.len() {
+            if geo.sharp_face[sfi] {
+                sharp_face_data.push(1u8)
+            } else {
+                sharp_face_data.push(0u8)
+            }
+            sfi += 1u64
+        }
+    }
+
+    let sharp_edge_data = Vec.new<u8>()
+    if has_sharp_edge {
+        sharp_edge_data = Vec.with_capacity<u8>(geo.sharp_edge.len())
+        let sei: u64 = 0u64
+        while sei < geo.sharp_edge.len() {
+            if geo.sharp_edge[sei] {
+                sharp_edge_data.push(1u8)
+            } else {
+                sharp_edge_data.push(0u8)
+            }
+            sei += 1u64
+        }
+    }
+
     let material_data = Vec.new<u8>()
     if !materials.is_empty() {
         let mat_len = match bl_checked_mul(materials.len(), 8u64) {
@@ -363,7 +401,7 @@ pub fn wrm_emit(mut w: wrt_Writer, id: u64, name: str, geo: WriterGeometry, mate
     let material_old = w.raw(move material_data)
     let face_offsets_old = w.raw(move face_offset_data)
 
-    let attributes = Vec.with_capacity<wrt_Record>(6u64)
+    let attributes = Vec.with_capacity<wrt_Record>(8u64)
     let position_rec = wrm_attribute_record(mut w, "position", 7i32, 0i32, move position_data, nverts)?
     attributes.push(move position_rec)
     let edge_rec = wrm_attribute_record(mut w, ".edge_verts", 4i32, 1i32, move edge_data, nedges)?
@@ -379,6 +417,14 @@ pub fn wrm_emit(mut w: wrt_Writer, id: u64, name: str, geo: WriterGeometry, mate
     if has_material_indices {
         let mi_rec = wrm_attribute_record(mut w, "material_index", 3i32, 2i32, move material_index_data, nfaces)?
         attributes.push(move mi_rec)
+    }
+    if has_sharp_face {
+        let sf_rec = wrm_attribute_record(mut w, "sharp_face", 0i32, 2i32, move sharp_face_data, nfaces)?
+        attributes.push(move sf_rec)
+    }
+    if has_sharp_edge {
+        let se_rec = wrm_attribute_record(mut w, "sharp_edge", 0i32, 1i32, move sharp_edge_data, nedges)?
+        attributes.push(move se_rec)
     }
     let attribute_count = wrm_to_i32(attributes.len())?
     let attributes_old = w.array(move attributes)?

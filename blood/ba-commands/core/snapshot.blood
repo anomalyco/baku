@@ -536,24 +536,33 @@ priv fn walk_back(state: ba_commands.state.SessionState, steps: i64) -> Result<s
 priv fn snake_lower(s: str) -> str {
     let out: str = ""
     let prev_sep: bool = true
+    let prev_lower: bool = false
+    let prev_upper: bool = false
     let n = s.len
     let i: u64 = 0u64
     while i < n {
         let b = s.byte(i)
         if b >= 65u8 && b <= 90u8 {
-            if !prev_sep && out.len > 0u64 {
+            let next_lower: bool = i + 1u64 < n && s.byte(i + 1u64) >= 97u8 && s.byte(i + 1u64) <= 122u8
+            if !prev_sep && out.len > 0u64 && (prev_lower || (prev_upper && next_lower)) {
                 std.text.push_byte(mut out, 95u8)
             }
             std.text.push_byte(mut out, b + 32u8)
             prev_sep = false
+            prev_lower = false
+            prev_upper = true
         } else if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
             std.text.push_byte(mut out, b)
             prev_sep = false
+            prev_lower = true
+            prev_upper = false
         } else {
             if !prev_sep && out.len > 0u64 {
                 std.text.push_byte(mut out, 95u8)
             }
             prev_sep = true
+            prev_lower = false
+            prev_upper = false
         }
         i = i + 1u64
     }
@@ -834,7 +843,7 @@ priv fn save(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) 
     }
     let started_ns = std.sys.Clock.now()
     require_digestible(ctx.engine)?
-    let encoded = match encode_snapshot_bytes(canonical_node_trees_engine(ctx.engine.clone())) {
+    let encoded = match encode_snapshot_bytes(ctx.engine.clone()) {
         .Ok(b) => b,
         .Err(message) => return .Err(ba_commands.jv.err_state_hint(
             message,
@@ -1202,8 +1211,7 @@ pub fn diff(ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Re
         .None => return .Err(snapshot_not_found(ctx.state, name)),
     }
     require_digestible(ctx.engine)?
-    let canonical = canonical_node_trees_engine(ctx.engine.clone())
-    let after = match encode_snapshot_bytes(canonical) {
+    let after = match encode_snapshot_bytes(ctx.engine.clone()) {
         .Ok(encoded) => {
             let ebv = encoded.view_of()
             match digest_scene_bytes(ebv) {

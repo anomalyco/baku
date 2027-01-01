@@ -291,6 +291,10 @@ pub fn mark_daemon_process(mut state: ba_commands.state.SessionState, on: bool) 
     state.is_daemon = on
 }
 
+pub fn has_daemon_session(state: ba_commands.state.SessionState) -> bool {
+    state.is_daemon
+}
+
 pub fn set_reason(mut state: ba_commands.state.SessionState, reason: str) {
     if state.gpu_reason.len() == 0u64 {
         state.gpu_reason = reason.clone()

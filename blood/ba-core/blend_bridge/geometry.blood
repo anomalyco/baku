@@ -1662,6 +1662,8 @@ pub fn fresh(m: ba_scene_graph.MeshView, slot_map: [i32]) -> Result<ba_blend.Wri
         }
     }
     let material_indices = Vec.with_capacity<i32>(triangle_count)
+    let sharp_face = Vec.with_capacity<bool>(triangle_count)
+    let any_sharp_face = false
     let uvs = Vec.new<[f32; 2]>()
     if m.uv.is_some() {
         uvs.reserve(triangle_count * 3u64)
@@ -1731,6 +1733,14 @@ pub fn fresh(m: ba_scene_graph.MeshView, slot_map: [i32]) -> Result<ba_blend.Wri
         }
         face_offsets.push(corner_verts.len().to_i32())
         material_indices.push(global)
+        let smooth: bool = match m.tri_flags.get_cloned(triangle_index) {
+            .Some(flag) => (flag & 1u8) != 0u8
+            .None => true
+        }
+        if !smooth {
+            any_sharp_face = true
+        }
+        sharp_face.push(!smooth)
         if m.uv is .Some(raw) {
             let k: u64 = 0u64
             while k < 3u64 {
@@ -1745,6 +1755,9 @@ pub fn fresh(m: ba_scene_graph.MeshView, slot_map: [i32]) -> Result<ba_blend.Wri
         }
         triangle_index += 1u64
     }
+    if !any_sharp_face {
+        sharp_face = Vec.new<bool>()
+    }
     .Ok(ba_blend.WriterGeometry {
         positions: positions,
         edges: edges,
@@ -1752,5 +1765,7 @@ pub fn fresh(m: ba_scene_graph.MeshView, slot_map: [i32]) -> Result<ba_blend.Wri
         corner_verts: corner_verts,
         uvs: uvs,
         material_indices: material_indices,
+        sharp_face: sharp_face,
+        sharp_edge: Vec.new<bool>(),
     })
 }

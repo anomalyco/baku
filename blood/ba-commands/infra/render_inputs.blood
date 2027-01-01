@@ -504,13 +504,11 @@ priv fn adopt_libraries(mut i: Inputs, paths: std.BTreeMap<str, bool>, boundary:
     }
     i.libraries = kept
     let path_keys = paths.keys_cloned()
+    let _ = boundary
     for idx in 0..path_keys.len() {
         let p = path_keys[idx]
         if !i.libraries.contains(p) {
-            let h: Option<str> = match boundary {
-                .Import => library_hash(p.clone())
-                .Refresh => .None
-            }
+            let h: Option<str> = library_hash(p.clone())
             i.libraries.insert(p.clone(), h)
         }
     }
@@ -528,15 +526,13 @@ priv fn adopt(mut i: Inputs, blend: str, move found: Found, boundary: Boundary) 
             continue
         }
         let existing: Option<State> = i.files.get_cloned(path)
+        let _ = boundary
         let state: State = match existing {
             .Some(ex) => {
                 i.files.remove(path)
                 ex
             }
-            .None => match boundary {
-                .Import => load_state(path.clone())
-                .Refresh => State.Unverified
-            }
+            .None => load_state(path.clone())
         }
         new_files.insert(path.clone(), state)
         new_labels.insert(path.clone(), label.clone())
@@ -614,7 +610,10 @@ pub fn verify(i: Inputs, e: ba_commands.dom.NativeEngine) -> Result<(), ba_proto
     for idx in 0..lkeys.len() {
         let path = lkeys[idx]
         let before = i.libraries.get_cloned(path)
-        let label = label_for(i, path)
+        let label: str = label_for(i, path)
+        if label.len() == 0u64 {
+            label = "linked library".clone()
+        }
         match before {
             .Some(.Some(hash)) => match library_hash(path.clone()) {
                 .Some(current) => {

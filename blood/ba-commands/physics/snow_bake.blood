@@ -74,7 +74,7 @@ pub fn handle(mut ctx: ba_commands.state.CommandContext, params: std.json.Value)
     if initial_frame != frame {
         check_cached_frame(cache_dir, initial_frame, "initial frame", !validated.initial_explicit)?
     }
-    bake_and_publish(mut ctx, validated, cache_dir, output_dir)
+    bake_and_publish(mut ctx, validated, cache_dir, output_dir, true)
 }
 
 pub fn handle_with_overlay(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
@@ -106,7 +106,7 @@ pub fn handle_with_overlay(mut ctx: ba_commands.state.CommandContext, params: st
         .Ok(p) => p,
         .Err(e) => return .Err(e),
     }
-    let result = bake_and_publish(mut ctx, validated, cache_expanded, output_dir)
+    let result = bake_and_publish(mut ctx, validated, cache_expanded, output_dir, false)
     match result {
         .Ok(v) => .Ok(v),
         .Err(e) => {
@@ -130,7 +130,7 @@ priv struct SnowTarget {
     priv uv_tris: Vec<[u32; 3]>
 }
 
-priv fn extract_snow_target(engine: ba_commands.dom.NativeEngine, target: str, uv_map: Option<str>) -> Result<SnowTarget, ba_protocol.CommandError> {
+priv fn extract_snow_target(engine: ba_commands.dom.NativeEngine, target: str, uv_map: Option<str>, allow_missing_uv: bool) -> Result<SnowTarget, ba_protocol.CommandError> {
     let handle = match ba_commands.physics.scene.object(engine, target.clone()) {
         .Ok(h) => h,
         .Err(_) => return .Err(ba_commands.jv.err_internal("target object '${target}' not found"))
@@ -186,6 +186,13 @@ priv fn extract_snow_target(engine: ba_commands.dom.NativeEngine, target: str, u
                     for ui in 0..geom_uvs.len() {
                         selected_uvs.push(geom_uvs[ui])
                     }
+                } else if allow_missing_uv {
+                    return .Ok(SnowTarget {
+                        verts: Vec.new<[f32; 3]>(),
+                        uvs: Vec.new<[f32; 2]>(),
+                        tris: Vec.new<[u32; 3]>(),
+                        uv_tris: Vec.new<[u32; 3]>(),
+                    })
                 } else {
                     return .Err(ba_commands.jv.err_internal("target mesh '${target}' has no UV map"))
                 }
@@ -298,6 +305,7 @@ priv fn bake_and_publish(
     validated: ValidatedBake,
     cache_dir: str,
     resolved_output_dir: str,
+    allow_missing_uv: bool,
 ) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     if validated.frame > 2147483647u32 {
         return .Err(validation("'frame' ${validated.frame} is out of range for a signed 32-bit frame number", "Pass a smaller frame number."))
@@ -317,13 +325,18 @@ priv fn bake_and_publish(
     let target_uvs: Vec<[f32; 2]> = Vec.new<[f32; 2]>()
     let target_tris: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
     let target_uv_tris: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    let target_name: Option<str> = validated.target.clone()
     match validated.target.clone() {
         .Some(tname) => {
-            let ex = extract_snow_target(ctx.engine, tname, validated.uv_map.clone())?
-            target_verts = ex.verts
-            target_uvs = ex.uvs
-            target_tris = ex.tris
-            target_uv_tris = ex.uv_tris
+            let ex = extract_snow_target(ctx.engine, tname.clone(), validated.uv_map.clone(), allow_missing_uv)?
+            if ex.tris.len() == 0u64 {
+                target_name = .None
+            } else {
+                target_verts = ex.verts
+                target_uvs = ex.uvs
+                target_tris = ex.tris
+                target_uv_tris = ex.uv_tris
+            }
         },
         .None => {}
     }
@@ -339,7 +352,7 @@ priv fn bake_and_publish(
         normal_space: validated.normal_space.clone(),
         region_min: region_min_opt,
         region_max: region_max_opt,
-        target: validated.target.clone(),
+        target: target_name,
         uv_map: validated.uv_map.clone(),
         output_dir: cache_dir.clone(),
         target_verts: move target_verts,

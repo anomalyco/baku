@@ -2591,6 +2591,9 @@ priv struct ImgExrHeader {
     priv channels: Vec<ImgExrChanDef>,
     priv attrs: Vec<(str, str)>,
     priv data_start: u64,
+    priv multipart: bool,
+    priv tiled: bool,
+    priv named_layers: bool,
 }
 
 priv fn img_exr_read_cstr(b: [u8], pos: u64) -> Result<(str, u64), str> {
@@ -2608,6 +2611,17 @@ priv fn img_exr_read_cstr(b: [u8], pos: u64) -> Result<(str, u64), str> {
     .Ok((s, i + 1u64))
 }
 
+priv fn img_str_has_byte(s: str, needle: u8) -> bool {
+    let i: u64 = 0u64
+    while i < s.len {
+        if s.byte(i) == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn img_exr_parse_header(b: [u8]) -> Result<ImgExrHeader, str> {
     if b.len() < 8u64 || !is_exr(b) {
         return .Err("not an OpenEXR file")
@@ -2616,135 +2630,216 @@ priv fn img_exr_parse_header(b: [u8]) -> Result<ImgExrHeader, str> {
     if (version & 0xffu32) != 2u32 {
         return .Err("unsupported EXR version")
     }
-    if (version & 0x200u32) != 0u32 || (version & 0x800u32) != 0u32 || (version & 0x1000u32) != 0u32 {
-        return .Err("only single-part scanline EXR is supported")
+    if (version & 0x800u32) != 0u32 {
+        return .Err("deep EXR data is not supported")
     }
+    if (version & 0xffffe1ffu32) != 2u32 {
+        return .Err("unsupported EXR flags")
+    }
+    let tiled_flag: bool = (version & 0x200u32) != 0u32
+    let multipart: bool = (version & 0x1000u32) != 0u32
     let pos: u64 = 8u64
     let width: u32 = 0u32
     let height: u32 = 0u32
     let y_min: i32 = 0i32
     let compression: u8 = 0u8
-    let line_order: u8 = 0u8
-    let defs = Vec.new<ImgExrChanDef>()
-    let attrs = Vec.new<(str, str)>()
-    let has_dims: bool = false
-    let has_channels: bool = false
-    let done: bool = false
-    while !done {
-        if pos >= b.len() {
-            return .Err("EXR header is truncated")
+    let out_channels = Vec.new<ImgExrChanDef>()
+    let out_attrs = Vec.new<(str, str)>()
+    let named_layers: bool = false
+    let saw_tiles: bool = false
+    let part_count: u64 = 0u64
+    let parsing_parts: bool = true
+    if multipart && pos < b.len() && b[pos] == 0u8 {
+        return .Err("EXR contains no headers")
+    }
+    while parsing_parts {
+        let defs = Vec.new<ImgExrChanDef>()
+        let attrs = Vec.new<(str, str)>()
+        let has_dims: bool = false
+        let has_channels: bool = false
+        let part_width: u32 = 0u32
+        let part_height: u32 = 0u32
+        let part_y_min: i32 = 0i32
+        let part_compression: u8 = 0u8
+        let line_order: u8 = 0u8
+        let part_named: bool = false
+        let part_dotted: bool = false
+        let done: bool = false
+        while !done {
+            if pos >= b.len() {
+                return .Err("EXR header is truncated")
+            }
+            if b[pos] == 0u8 {
+                pos += 1u64
+                done = true
+            } else {
+                let nr = img_exr_read_cstr(b, pos)?
+                let nr_next = nr.1
+                let name = nr.0
+                pos = nr_next
+                let tr = img_exr_read_cstr(b, pos)?
+                let tr_next = tr.1
+                let ty = tr.0
+                pos = tr_next
+                if b.len() - pos < 4u64 {
+                    return .Err("EXR attribute size is truncated")
+                }
+                let size = std.bytes.load_u32_le(b, pos).to_u64()
+                pos += 4u64
+                let vend = match img_checked_add(pos, size) {
+                    .Some(v) => v,
+                    .None => return .Err("EXR attribute size overflows"),
+                }
+                if vend > b.len() {
+                    return .Err("EXR attribute is truncated")
+                }
+                if name == "channels" {
+                    if ty != "chlist" {
+                        return .Err("EXR channels attribute has the wrong type")
+                    }
+                    let p: u64 = pos
+                    let ch_parsing: bool = true
+                    while ch_parsing {
+                        if p >= vend {
+                            return .Err("EXR channel list is truncated")
+                        }
+                        if b[p] == 0u8 {
+                            p += 1u64
+                            ch_parsing = false
+                        } else {
+                            let cr = img_exr_read_cstr(b, p)?
+                            let cr_next = cr.1
+                            if cr_next > vend {
+                                return .Err("EXR channel name overruns the attribute")
+                            }
+                            p = cr_next
+                            if vend - p < 16u64 {
+                                return .Err("EXR channel entry is truncated")
+                            }
+                            let pt = std.bytes.load_i32_le(b, p)
+                            let xs = std.bytes.load_i32_le(b, p + 8u64)
+                            let ys = std.bytes.load_i32_le(b, p + 12u64)
+                            p += 16u64
+                            if img_str_has_byte(cr.0.clone(), 46u8) {
+                                part_dotted = true
+                            }
+                            defs.push(ImgExrChanDef { name: cr.0, ptype: pt, x_samp: xs, y_samp: ys })
+                        }
+                    }
+                    has_channels = true
+                } else if name == "compression" {
+                    if size != 1u64 {
+                        return .Err("EXR compression attribute has the wrong size")
+                    }
+                    part_compression = b[pos]
+                } else if name == "dataWindow" || name == "displayWindow" {
+                    if size != 16u64 {
+                        return .Err("EXR dataWindow attribute has the wrong size")
+                    }
+                    if name == "dataWindow" {
+                        let x0 = std.bytes.load_i32_le(b, pos)
+                        let y0 = std.bytes.load_i32_le(b, pos + 4u64)
+                        let x1 = std.bytes.load_i32_le(b, pos + 8u64)
+                        let y1 = std.bytes.load_i32_le(b, pos + 12u64)
+                        let wi: i64 = x1.to_i64() - x0.to_i64() + 1i64
+                        let hi: i64 = y1.to_i64() - y0.to_i64() + 1i64
+                        if wi <= 0i64 || hi <= 0i64 || wi > 2147483647i64 || hi > 2147483647i64 {
+                            return .Err("invalid EXR data window")
+                        }
+                        part_width = wi.to_u32()
+                        part_height = hi.to_u32()
+                        part_y_min = y0
+                        has_dims = true
+                    }
+                } else if name == "lineOrder" {
+                    if size != 1u64 {
+                        return .Err("EXR lineOrder attribute has the wrong size")
+                    }
+                    line_order = b[pos]
+                } else if name == "tiles" && ty == "tiledesc" {
+                    if size != 9u64 {
+                        return .Err("EXR tiles attribute has the wrong size")
+                    }
+                    saw_tiles = true
+                } else if name == "type" && ty == "string" {
+                    let tv = std.text.from_utf8_lossy(b[pos..vend])
+                    if tv == "deepscanline" || tv == "deeptile" {
+                        return .Err("deep EXR data is not supported")
+                    }
+                    if tv == "tiledimage" {
+                        saw_tiles = true
+                    }
+                } else if name == "name" && ty == "string" {
+                    if size > 0u64 {
+                        part_named = true
+                    }
+                } else if ty == "string" {
+                    let val = std.text.from_utf8_lossy(b[pos..vend])
+                    attrs.push((name.clone(), val))
+                }
+                pos = vend
+            }
         }
-        if b[pos] == 0u8 {
-            pos += 1u64
-            done = true
+        if !has_dims || !has_channels || defs.len() == 0u64 {
+            return .Err("EXR header is missing required attributes")
+        }
+        if line_order != 0u8 {
+            return .Err("EXR lineOrder must be increasing Y")
+        }
+        if part_count == 0u64 {
+            width = part_width
+            height = part_height
+            y_min = part_y_min
+            compression = part_compression
+            out_channels = defs
+            out_attrs = attrs
+        }
+        if part_named || part_dotted || part_count > 0u64 {
+            named_layers = true
+        }
+        part_count += 1u64
+        if multipart {
+            if pos >= b.len() {
+                return .Err("EXR multipart header list is truncated")
+            }
+            if b[pos] == 0u8 {
+                pos += 1u64
+                parsing_parts = false
+            }
         } else {
-            let nr = img_exr_read_cstr(b, pos)?
-            let nr_next = nr.1
-            let name = nr.0
-            pos = nr_next
-            let tr = img_exr_read_cstr(b, pos)?
-            let tr_next = tr.1
-            let ty = tr.0
-            pos = tr_next
-            if b.len() - pos < 4u64 {
-                return .Err("EXR attribute size is truncated")
-            }
-            let size = std.bytes.load_u32_le(b, pos).to_u64()
-            pos += 4u64
-            let vend = match img_checked_add(pos, size) {
-                .Some(v) => v,
-                .None => return .Err("EXR attribute size overflows"),
-            }
-            if vend > b.len() {
-                return .Err("EXR attribute is truncated")
-            }
-            if name == "channels" {
-                if ty != "chlist" {
-                    return .Err("EXR channels attribute has the wrong type")
-                }
-                let p: u64 = pos
-                let parsing: bool = true
-                while parsing {
-                    if p >= vend {
-                        return .Err("EXR channel list is truncated")
-                    }
-                    if b[p] == 0u8 {
-                        p += 1u64
-                        parsing = false
-                    } else {
-                        let cr = img_exr_read_cstr(b, p)?
-                        let cr_next = cr.1
-                        if cr_next > vend {
-                            return .Err("EXR channel name overruns the attribute")
-                        }
-                        p = cr_next
-                        if vend - p < 16u64 {
-                            return .Err("EXR channel entry is truncated")
-                        }
-                        let pt = std.bytes.load_i32_le(b, p)
-                        let xs = std.bytes.load_i32_le(b, p + 8u64)
-                        let ys = std.bytes.load_i32_le(b, p + 12u64)
-                        p += 16u64
-                        defs.push(ImgExrChanDef { name: cr.0, ptype: pt, x_samp: xs, y_samp: ys })
-                    }
-                }
-                has_channels = true
-            } else if name == "compression" {
-                if size != 1u64 {
-                    return .Err("EXR compression attribute has the wrong size")
-                }
-                compression = b[pos]
-            } else if name == "dataWindow" || name == "displayWindow" {
-                if size != 16u64 {
-                    return .Err("EXR dataWindow attribute has the wrong size")
-                }
-                if name == "dataWindow" {
-                    let x0 = std.bytes.load_i32_le(b, pos)
-                    let y0 = std.bytes.load_i32_le(b, pos + 4u64)
-                    let x1 = std.bytes.load_i32_le(b, pos + 8u64)
-                    let y1 = std.bytes.load_i32_le(b, pos + 12u64)
-                    let wi: i64 = x1.to_i64() - x0.to_i64() + 1i64
-                    let hi: i64 = y1.to_i64() - y0.to_i64() + 1i64
-                    if wi <= 0i64 || hi <= 0i64 || wi > 2147483647i64 || hi > 2147483647i64 {
-                        return .Err("invalid EXR data window")
-                    }
-                    width = wi.to_u32()
-                    height = hi.to_u32()
-                    y_min = y0
-                    has_dims = true
-                }
-            } else if name == "lineOrder" {
-                if size != 1u64 {
-                    return .Err("EXR lineOrder attribute has the wrong size")
-                }
-                line_order = b[pos]
-            } else if ty == "string" {
-                let val = std.text.from_utf8_lossy(b[pos..vend])
-                attrs.push((name.clone(), val))
-            }
-            pos = vend
+            parsing_parts = false
         }
     }
-    if !has_dims || !has_channels || defs.len() == 0u64 {
-        return .Err("EXR header is missing required attributes")
-    }
-    if line_order != 0u8 {
-        return .Err("EXR lineOrder must be increasing Y")
+    if part_count == 0u64 {
+        return .Err("EXR contains no headers")
     }
     .Ok(ImgExrHeader {
         width: width,
         height: height,
         y_min: y_min,
         compression: compression,
-        channels: defs,
-        attrs: attrs,
+        channels: out_channels,
+        attrs: out_attrs,
         data_start: pos,
+        multipart: multipart,
+        tiled: tiled_flag || saw_tiles,
+        named_layers: named_layers,
     })
 }
 
 pub fn exr_dims(b: [u8]) -> Result<(u32, u32), str> {
     let hdr = img_exr_parse_header(b)?
     return .Ok((hdr.width, hdr.height))
+}
+
+pub fn exr_has_named_layers(b: [u8]) -> Result<bool, str> {
+    let hdr = img_exr_parse_header(b)?
+    .Ok(hdr.named_layers)
+}
+
+pub fn exr_is_multipart_or_tiled(b: [u8]) -> Result<bool, str> {
+    let hdr = img_exr_parse_header(b)?
+    .Ok(hdr.multipart || hdr.tiled)
 }
 
 priv fn img_exr_push_attr(mut out: Vec<u8>, name: str, ty: str, value: [u8]) {
@@ -2914,7 +3009,12 @@ pub fn encode_exr_channels(exr: ExrImage, zip: bool) -> Result<Vec<u8>, str> {
             raw
         } else {
             let pre = img_exr_zip_preprocess(raw.view_of())
-            std.compress.deflate.deflate_zlib_level(pre.view_of(), 4u8)
+            let compressed = std.compress.deflate.deflate_zlib_level(pre.view_of(), 4u8)
+            if compressed.len() >= raw.len() {
+                raw
+            } else {
+                compressed
+            }
         }
         if payload.len() > 2147483647u64 {
             return .Err("EXR chunk is too large")
@@ -2962,7 +3062,7 @@ pub fn encode_exr_rgba(img: RgbaF32, half: bool, zip: bool) -> Result<Vec<u8>, s
 }
 
 priv fn img_exr_decode_payload(payload: [u8], compression: u8, expected: u64) -> Result<Vec<u8>, str> {
-    if compression == 0u8 {
+    if compression == 0u8 || payload.len() == expected {
         if payload.len() != expected {
             return .Err("EXR uncompressed chunk size mismatch")
         }
@@ -2987,6 +3087,9 @@ priv fn img_exr_decode_payload(payload: [u8], compression: u8, expected: u64) ->
 
 pub fn decode_exr(b: [u8]) -> Result<ExrImage, str> {
     let hdr = img_exr_parse_header(b)?
+    if hdr.multipart || hdr.tiled {
+        return .Err("multipart or tiled EXR decoding is not supported")
+    }
     if hdr.compression != 0u8 && hdr.compression != 2u8 && hdr.compression != 3u8 {
         return .Err("unsupported EXR compression")
     }
