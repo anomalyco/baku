@@ -1,0 +1,197 @@
+namespace ba_core.blend_bridge.smooth
+
+// The 5.3 writer emits smooth faces by default. Add the optional boolean
+// face attribute to its mesh when the evaluated output contains flat faces.
+
+priv const SM_SHARP_FACE: [u8; 11] = [115u8, 104u8, 97u8, 114u8, 112u8, 95u8, 102u8, 97u8, 99u8, 101u8, 0u8]
+
+priv fn sm_write(dna: ba_blend.Dna, mut record: Vec<u8>, sdna: u64, field: str, value: u64) -> Result<(), ba_core.Error> {
+    let .Some(f) = dna.field(sdna, field) else {
+        return ba_core.bail("missing attribute field")
+    }
+    if f.size > 8u64 {
+        return ba_core.bail("attribute field overflow")
+    }
+    if f.size < 8u64 {
+        let limit = 1u64 << (8u64 * f.size)
+        ba_core.ensure(value < limit, "attribute field overflow")?
+    }
+    let .Some(end) = ba_core.checked_add_u64(f.offset, f.size) else {
+        return ba_core.bail("attribute field overflow")
+    }
+    if end > record.len() {
+        return ba_core.bail("attribute field overflow")
+    }
+    let i = 0u64
+    while i < f.size {
+        record[f.offset + i] = ((value >> (8u64 * i)) & 255u64).to_u8()
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn sm_append(header: ba_blend.Header, cursor_in: u64, move inserted: Vec<u8>, sdna: u64, payload: [u8]) -> Result<(u64, Vec<u8>), ba_core.Error> {
+    let .Some(cursor) = ba_core.checked_add_u64(cursor_in, 16u64) else {
+        return ba_core.bail("DATA address overflow")
+    }
+    let blk = ba_blend.Block {
+        code: [68u8, 65u8, 84u8, 65u8],
+        old: cursor,
+        sdna: sdna,
+        count: 1u64,
+        len: payload.len(),
+        start: 0u64,
+    }
+    let enc = match ba_blend.Block.encode(blk, header) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_core.from_blend(e)),
+    }
+    inserted.push_bytes(enc.view_of())
+    inserted.push_bytes(payload)
+    .Ok((cursor, inserted))
+}
+
+pub fn add_sharp_faces(move bytes: Vec<u8>, address: u64, flags: [u8]) -> Result<Vec<u8>, ba_core.Error> {
+    let all_smooth = true
+    for f in flags {
+        if (f & 1u8) == 0u8 {
+            all_smooth = false
+            break
+        }
+    }
+    if all_smooth {
+        return .Ok(bytes)
+    }
+    let owned = ba_core.lift_blend(ba_blend.BlendOwned.parse(bytes.view_of()))?
+    let blend = ba_blend.BlendOwned.as_view(owned)
+    let .Some(mesh) = blend.get(address) else {
+        return ba_core.bail("mesh address")
+    }
+    let .Some(storage) = mesh.field("attribute_storage") else {
+        return ba_core.bail("5.3 AttributeStorage required")
+    }
+    let attrs = storage.array("dna_attributes")
+    let has_sharp = false
+    for a in attrs {
+        if a.string("name") == "sharp_face" {
+            has_sharp = true
+            break
+        }
+    }
+    if has_sharp {
+        return .Ok(bytes)
+    }
+    let header = blend.header
+    ba_core.ensure(header.endian is .Little && header.pointer_size == 8u64, "unsupported writer layout")?
+    let .Some(block) = ba_blend.Blend.local_data_raw(blend, storage.start, storage.ptr("dna_attributes")) else {
+        return ba_core.bail("missing attributes")
+    }
+    ba_core.ensure(block.count <= std.i64.MAX.to_u64(), "unexpected attribute count")?
+    ba_core.ensure(storage.int("dna_attributes_num") == block.count.to_i64(), "unexpected attribute count")?
+    let dna = blend.dna
+    let .Some(array_type) = dna.find("AttributeArray") else {
+        return ba_core.bail("AttributeArray")
+    }
+    let .Some(array_st) = dna.structure(array_type) else {
+        return ba_core.bail("AttributeArray")
+    }
+    let data = Vec.zeroed_u8(array_st.size)
+    let .Some(block_st) = dna.structure(block.sdna) else {
+        return ba_core.bail("Attribute")
+    }
+    let attr = Vec.zeroed_u8(block_st.size)
+
+    let blocks = ba_blend.Blend.blocks_vec(blend)
+    let max_old = 0u64
+    let has_block = false
+    for b in blocks {
+        if !has_block || b.old > max_old {
+            max_old = b.old
+            has_block = true
+        }
+    }
+    if !has_block {
+        return ba_core.bail("DATA address overflow")
+    }
+    let address_cursor = max_old
+    let inserted = Vec.new<u8>()
+
+    let sharp = Vec.with_capacity<u8>(flags.len())
+    for f in flags {
+        if (f & 1u8) == 0u8 {
+            sharp.push(1u8)
+        } else {
+            sharp.push(0u8)
+        }
+    }
+    let (cur1, ins1) = sm_append(header, address_cursor, move inserted, 0u64, sharp.view_of())?
+    address_cursor = cur1
+    inserted = ins1
+    sm_write(dna, mut data, array_type, "data", address_cursor)?
+    sm_write(dna, mut data, array_type, "size", flags.len())?
+
+    sm_write(dna, mut attr, block.sdna, "domain", 2u64)?
+    let (cur2, ins2) = sm_append(header, address_cursor, move inserted, 0u64, SM_SHARP_FACE[0u64..11u64])?
+    address_cursor = cur2
+    inserted = ins2
+    sm_write(dna, mut attr, block.sdna, "name", address_cursor)?
+    let (cur3, ins3) = sm_append(header, address_cursor, move inserted, array_type, data.view_of())?
+    address_cursor = cur3
+    inserted = ins3
+    sm_write(dna, mut attr, block.sdna, "data", address_cursor)?
+
+    let .Some(count_field) = storage.field("dna_attributes_num") else {
+        return ba_core.bail("attribute count")
+    }
+    ba_core.ensure(count_field.data.len() == 4u64, "attribute limit")?
+    let .Some(count_plus) = ba_core.checked_add_u64(block.count, 1u64) else {
+        return ba_core.bail("attribute limit")
+    }
+    if count_plus > std.u32.MAX.to_u64() {
+        return ba_core.bail("attribute limit")
+    }
+    let next_count = count_plus.to_u32()
+    let .Some(mesh_block) = ba_blend.Blend.block_raw(blend, address) else {
+        return ba_core.bail("invalid attribute storage")
+    }
+    let .Some(offset_base) = ba_core.checked_add_u64(mesh_block.start, count_field.offset) else {
+        return ba_core.bail("invalid attribute storage")
+    }
+    let hdr_size = header.block_size()
+    if block.start < hdr_size {
+        return ba_core.bail("invalid attribute storage")
+    }
+    let out = bytes[0u64..block.start - hdr_size].to_vec()
+    let .Some(off_end) = ba_core.checked_add_u64(offset_base, 4u64) else {
+        return ba_core.bail("invalid attribute storage")
+    }
+    if offset_base > out.len() || off_end > out.len() {
+        return ba_core.bail("invalid attribute storage")
+    }
+    out.put_u32_le(offset_base, next_count)
+    out.push_bytes(inserted.view_of())
+    let .Some(new_len) = ba_core.checked_add_u64(block.len, attr.len()) else {
+        return ba_core.bail("invalid attribute storage")
+    }
+    let new_block = ba_blend.Block {
+        code: block.code,
+        old: block.old,
+        sdna: block.sdna,
+        count: next_count.to_u64(),
+        len: new_len,
+        start: block.start,
+    }
+    let enc_block = ba_core.lift_blend(ba_blend.Block.encode(new_block, header))?
+    out.push_bytes(enc_block.view_of())
+    let payload = ba_blend.Blend.payload_raw(blend, block)
+    out.push_bytes(payload)
+    out.push_bytes(attr.view_of())
+    let .Some(tail_start) = ba_core.checked_add_u64(block.start, block.len) else {
+        return ba_core.bail("invalid attribute storage")
+    }
+    if tail_start > bytes.len() {
+        return ba_core.bail("invalid attribute storage")
+    }
+    out.push_bytes(bytes[tail_start..bytes.len()])
+    .Ok(out)
+}

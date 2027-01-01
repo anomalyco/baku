@@ -1,0 +1,1777 @@
+//! Bulk RNA attribute write plans, payload encoders and deform-weight rebuilds.
+//!
+//! Resolves collection/property names to existing AttributeStorage records or
+//! creates the missing attribute record, encodes typed buffers in the file's
+//! endianness and applies staged edits through Edit/NativeEngine.
+
+namespace ba_core.dom
+
+priv const dbb_CD_MDEFORMVERT: i64 = 2i64
+
+priv const dbb_DOMAIN_POINT: i64 = 0i64
+priv const dbb_DOMAIN_EDGE: i64 = 1i64
+priv const dbb_DOMAIN_FACE: i64 = 2i64
+priv const dbb_DOMAIN_CORNER: i64 = 3i64
+
+priv const dbb_DT_BOOL: i64 = 0i64
+priv const dbb_DT_INT32: i64 = 3i64
+priv const dbb_DT_INT32_2D: i64 = 4i64
+priv const dbb_DT_FLOAT: i64 = 5i64
+priv const dbb_DT_FLOAT2: i64 = 6i64
+priv const dbb_DT_FLOAT3: i64 = 7i64
+priv const dbb_DT_BYTE_COLOR: i64 = 9i64
+priv const dbb_DT_FLOAT_COLOR: i64 = 10i64
+priv const dbb_DT_QUATERNION: i64 = 11i64
+
+priv fn dbb_mul_checked(a: u64, b: u64, msg: str) -> Result<u64, ShimError> {
+    match ba_core.checked_mul_u64(a, b) {
+        .Some(v) => .Ok(v)
+        .None => .Err(ShimError.range(msg))
+    }
+}
+
+priv fn dbb_add_checked(a: u64, b: u64, msg: str) -> Result<u64, ShimError> {
+    match ba_core.checked_add_u64(a, b) {
+        .Some(v) => .Ok(v)
+        .None => .Err(ShimError.range(msg))
+    }
+}
+
+priv fn dbb_u64_to_i64(v: u64, msg: str) -> Result<i64, ShimError> {
+    if v > std.i64.MAX.to_u64() {
+        return .Err(ShimError.range(msg))
+    }
+    .Ok(v.to_i64())
+}
+
+priv fn dbb_i64_to_i16(v: i64, msg: str) -> Result<i16, ShimError> {
+    if v < -32768i64 || v > 32767i64 {
+        return .Err(ShimError.range(msg))
+    }
+    .Ok(v.to_i16())
+}
+
+priv fn dbb_debug_str(s: str) -> str {
+    let buf = Vec.new<u8>()
+    buf.push_byte(34u8)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(34u8)
+        } else if b == 92u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(92u8)
+        } else if b == 10u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(110u8)
+        } else if b == 13u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(114u8)
+        } else if b == 9u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(116u8)
+        } else if b == 0u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(48u8)
+        } else if b < 32u8 || b == 127u8 {
+            buf.push_str("\\u{")
+            let digits = "0123456789abcdef"
+            if b >= 16u8 {
+                buf.push_byte(digits.byte((b >> 4u8).to_u64()))
+            }
+            buf.push_byte(digits.byte((b & 15u8).to_u64()))
+            buf.push_byte(125u8)
+        } else {
+            buf.push_byte(b)
+        }
+        i += 1u64
+    }
+    buf.push_byte(34u8)
+    std.Vec.into_str_lossy(move buf)
+}
+
+@derive(Copy, Eq)
+pub enum BulkEncoding {
+    F32,
+    I32,
+    U8Bool,
+    SrgbRgba8,
+    LinearRgba8,
+}
+
+pub fn bulk_encoding_size(encoding: BulkEncoding) -> u64 {
+    match encoding {
+        .F32 => 4u64
+        .I32 => 4u64
+        .U8Bool => 1u64
+        .SrgbRgba8 => 1u64
+        .LinearRgba8 => 1u64
+    }
+}
+
+@derive(Copy)
+pub struct BulkAttrTarget {
+    pub index: u64
+    pub storage_type: i64
+    pub data_ptr: u64
+}
+
+pub enum BulkLocation {
+    Existing { old: u64, offset: u64, stride: u64, attr: Option<BulkAttrTarget> }
+    Create { name: str, domain: i64, data_type: i64, uv_active: bool }
+}
+
+pub struct BulkTargetPlan {
+    pub count: u64
+    pub width: u64
+    pub scalar: BulkScalar
+    pub encoding: BulkEncoding
+    pub endian: ba_blend.Endian
+    pub single: bool
+    pub invert_bool: bool
+    pub location: BulkLocation
+}
+
+pub struct BulkPayload {
+    pub bytes: Vec<u8>
+    pub item_bytes: u64
+    pub promote: bool
+}
+
+pub fn bulk_existing_attr_plan(
+    attr: BulkAttrInfo,
+    expected_count: Option<u64>,
+    endian: ba_blend.Endian,
+    invert_bool: bool,
+) -> Result<BulkTargetPlan, ShimError> {
+    bulk_existing_attr_plan_color(attr, expected_count, endian, invert_bool, true)
+}
+
+pub fn bulk_existing_attr_plan_color(
+    attr: BulkAttrInfo,
+    expected_count: Option<u64>,
+    endian: ba_blend.Endian,
+    invert_bool: bool,
+    byte_color_linear_to_srgb: bool,
+) -> Result<BulkTargetPlan, ShimError> {
+    let layout_opt = bulk_attr_layout(attr.data_type)
+    let .Some(layout) = layout_opt else {
+        return .Err(ShimError.value("unsupported attribute type ${attr.data_type}"))
+    }
+    if expected_count is .Some(expected) && attr.size != expected {
+        return .Err(ShimError.value("${attr.name}: attribute has ${attr.size} items, expected ${expected}"))
+    }
+    if attr.size > 0u64 && attr.values_old == 0u64 {
+        return .Err(ShimError.removed("attribute '${attr.name}' has no data"))
+    }
+    let encoding: BulkEncoding = if attr.data_type == dbb_DT_FLOAT
+        || attr.data_type == dbb_DT_FLOAT2
+        || attr.data_type == dbb_DT_FLOAT3
+        || attr.data_type == dbb_DT_FLOAT_COLOR
+        || attr.data_type == dbb_DT_QUATERNION
+        || attr.data_type == 13i64
+    {
+        BulkEncoding.F32
+    } else if attr.data_type == dbb_DT_INT32 || attr.data_type == dbb_DT_INT32_2D {
+        BulkEncoding.I32
+    } else if attr.data_type == dbb_DT_BOOL {
+        BulkEncoding.U8Bool
+    } else if attr.data_type == dbb_DT_BYTE_COLOR {
+        if byte_color_linear_to_srgb {
+            BulkEncoding.SrgbRgba8
+        } else {
+            BulkEncoding.LinearRgba8
+        }
+    } else {
+        return .Err(ShimError.unsupported("attribute '${attr.name}' of type ${attr.data_type} is not writable"))
+    }
+    .Ok(BulkTargetPlan {
+        count: attr.size,
+        width: layout.width,
+        scalar: layout.scalar,
+        encoding: encoding,
+        endian: endian,
+        single: attr.single,
+        invert_bool: invert_bool,
+        location: BulkLocation.Existing {
+            old: attr.values_old,
+            offset: 0u64,
+            stride: layout.stride,
+            attr: .Some(BulkAttrTarget {
+                index: attr.index,
+                storage_type: attr.storage_type,
+                data_ptr: attr.data_ptr,
+            }),
+        },
+    })
+}
+
+pub fn bulk_generic_attribute_plan(
+    attrs: [BulkAttrInfo],
+    collection: str,
+    attribute: str,
+    endian: ba_blend.Endian,
+) -> Result<BulkTargetPlan, ShimError> {
+    let candidates_opt = bulk_attribute_candidates(collection, attribute)?
+    let .Some(candidates) = candidates_opt else {
+        return .Err(ShimError.unsupported("unsupported collection '${collection}'"))
+    }
+    let srgb_values = !(attribute == "color_srgb"
+        || attribute.ends_with(".color_srgb")
+        || collection == "color_srgb"
+        || collection.ends_with(".color_srgb"))
+    for candidate in candidates {
+        let found = bulk_find_attr(attrs, candidate, Option<i64>.None, Option<i64>.None)
+        match found {
+            .Some(attr) => {
+                return bulk_existing_attr_plan_color(attr, Option<u64>.None, endian, false, srgb_values)
+            }
+            .None => {}
+        }
+    }
+    .Err(ShimError.missing("attribute ${dbb_debug_str(attribute)}"))
+}
+
+pub fn bulk_resolve_write_target(
+    mesh: ba_blend.Value,
+    collection: str,
+    attribute: str,
+) -> Result<BulkTargetPlan, ShimError> {
+    let counts = bulk_mesh_counts(mesh)?
+    let attrs = bulk_collect_attrs(mesh, counts)?
+    let endian = mesh.file.header.endian
+    let uv_opt = bulk_uv_request(collection, attribute)?
+    if uv_opt is .Some(uv_req) {
+        let name: str = match uv_req.layer {
+            .Some(l) => l.clone()
+            .None => match bulk_active_uv_name(mesh, attrs) {
+                .Some(a) => a.clone()
+                .None => "UVMap"
+            }
+        }
+        let found = bulk_find_attr(
+            attrs,
+            name,
+            .Some(dbb_DOMAIN_CORNER),
+            .Some(dbb_DT_FLOAT2),
+        )
+        match found {
+            .Some(attr) => {
+                return bulk_existing_attr_plan(attr, .Some(counts.corners), endian, false)
+            }
+            .None => {}
+        }
+        if bulk_attr_name_exists(attrs, name) {
+            return .Err(ShimError.value("attribute name conflict: ${name}"))
+        }
+        return .Ok(BulkTargetPlan {
+            count: counts.corners,
+            width: 2u64,
+            scalar: BulkScalar.Float,
+            encoding: BulkEncoding.F32,
+            endian: endian,
+            single: false,
+            invert_bool: false,
+            location: BulkLocation.Create {
+                name: name.clone(),
+                domain: dbb_DOMAIN_CORNER,
+                data_type: dbb_DT_FLOAT2,
+                uv_active: true,
+            },
+        })
+    }
+    let group_opt = bulk_group_request(collection, attribute)?
+    if group_opt is .Some(_) {
+        return .Err(ShimError.value("vertex group weights must be assigned via vertex_group_assign"))
+    }
+    let coll: str = match collection {
+        "verts" => "vertices"
+        "corners" => "loops"
+        "faces" => "polygons"
+        "face_vertices" => "loops"
+        "face_sizes" => "polygons"
+        other => other
+    }
+    let attr_name: str = if coll == "loops" && attribute == "face_vertices" {
+        "vertex_index"
+    } else if coll == "polygons" && (attribute == "face_sizes" || attribute == "face_size") {
+        "loop_total"
+    } else {
+        attribute
+    }
+    let candidates_opt = bulk_attribute_candidates(coll, attr_name)?
+    match candidates_opt {
+        .Some(candidates) => {
+            let planned = bulk_generic_attribute_plan(attrs, coll, attr_name, endian)
+            match planned {
+                .Ok(plan) => return .Ok(plan)
+                .Err(err) => {
+                    if candidates.is_empty() {
+                        return .Err(ShimError.missing("missing attribute name"))
+                    }
+                    return .Err(err)
+                }
+            }
+        }
+        .None => {}
+    }
+    if coll == "vertices" || coll == "vertex" || coll == "vertex_normals" || coll == "normals" {
+        return match attr_name {
+            "co" | "position" => {
+                let found = bulk_find_attr(
+                    attrs,
+                    "position",
+                    .Some(dbb_DOMAIN_POINT),
+                    .Some(dbb_DT_FLOAT3),
+                )
+                match found {
+                    .Some(attr) => {
+                        return bulk_existing_attr_plan(attr, .Some(counts.verts), endian, false)
+                    }
+                    .None => {}
+                }
+                if bulk_attr_name_exists(attrs, "position") {
+                    return .Err(ShimError.value("attribute name conflict: position"))
+                }
+                .Ok(BulkTargetPlan {
+                    count: counts.verts,
+                    width: 3u64,
+                    scalar: BulkScalar.Float,
+                    encoding: BulkEncoding.F32,
+                    endian: endian,
+                    single: false,
+                    invert_bool: false,
+                    location: BulkLocation.Create {
+                        name: "position",
+                        domain: dbb_DOMAIN_POINT,
+                        data_type: dbb_DT_FLOAT3,
+                        uv_active: false,
+                    },
+                })
+            }
+            "normal" | "vector" => {
+                let found = bulk_find_attr(
+                    attrs,
+                    "custom_normal",
+                    .Some(dbb_DOMAIN_POINT),
+                    .Some(dbb_DT_FLOAT3),
+                )
+                match found {
+                    .Some(attr) => {
+                        return bulk_existing_attr_plan(attr, .Some(counts.verts), endian, false)
+                    }
+                    .None => {}
+                }
+                if bulk_attr_name_exists(attrs, "custom_normal") {
+                    return .Err(ShimError.value("attribute name conflict: custom_normal"))
+                }
+                .Ok(BulkTargetPlan {
+                    count: counts.verts,
+                    width: 3u64,
+                    scalar: BulkScalar.Float,
+                    encoding: BulkEncoding.F32,
+                    endian: endian,
+                    single: false,
+                    invert_bool: false,
+                    location: BulkLocation.Create {
+                        name: "custom_normal",
+                        domain: dbb_DOMAIN_POINT,
+                        data_type: dbb_DT_FLOAT3,
+                        uv_active: false,
+                    },
+                })
+            }
+            other => .Err(ShimError.value("unsupported vertex property '${other}'"))
+        }
+    }
+    if coll == "edges" || coll == "edge" {
+        return match attr_name {
+            "vertices" => {
+                let found = bulk_find_attr(
+                    attrs,
+                    ".edge_verts",
+                    .Some(dbb_DOMAIN_EDGE),
+                    .Some(dbb_DT_INT32_2D),
+                )
+                match found {
+                    .Some(attr) => {
+                        return bulk_existing_attr_plan(attr, .Some(counts.edges), endian, false)
+                    }
+                    .None => {}
+                }
+                if bulk_attr_name_exists(attrs, ".edge_verts") {
+                    return .Err(ShimError.value("attribute name conflict: .edge_verts"))
+                }
+                .Ok(BulkTargetPlan {
+                    count: counts.edges,
+                    width: 2u64,
+                    scalar: BulkScalar.Int,
+                    encoding: BulkEncoding.I32,
+                    endian: endian,
+                    single: false,
+                    invert_bool: false,
+                    location: BulkLocation.Create {
+                        name: ".edge_verts",
+                        domain: dbb_DOMAIN_EDGE,
+                        data_type: dbb_DT_INT32_2D,
+                        uv_active: false,
+                    },
+                })
+            }
+            "use_seam" => {
+                let found = bulk_find_attr(
+                    attrs,
+                    ".uv_seam",
+                    .Some(dbb_DOMAIN_EDGE),
+                    .Some(dbb_DT_BOOL),
+                )
+                match found {
+                    .Some(attr) => {
+                        return bulk_existing_attr_plan(attr, .Some(counts.edges), endian, false)
+                    }
+                    .None => {}
+                }
+                if bulk_attr_name_exists(attrs, ".uv_seam") {
+                    return .Err(ShimError.value("attribute name conflict: .uv_seam"))
+                }
+                .Ok(BulkTargetPlan {
+                    count: counts.edges,
+                    width: 1u64,
+                    scalar: BulkScalar.Int,
+                    encoding: BulkEncoding.U8Bool,
+                    endian: endian,
+                    single: false,
+                    invert_bool: false,
+                    location: BulkLocation.Create {
+                        name: ".uv_seam",
+                        domain: dbb_DOMAIN_EDGE,
+                        data_type: dbb_DT_BOOL,
+                        uv_active: false,
+                    },
+                })
+            }
+            "use_edge_sharp" | "sharp_edge" => {
+                let found = bulk_find_attr(
+                    attrs,
+                    "sharp_edge",
+                    .Some(dbb_DOMAIN_EDGE),
+                    .Some(dbb_DT_BOOL),
+                )
+                match found {
+                    .Some(attr) => {
+                        return bulk_existing_attr_plan(attr, .Some(counts.edges), endian, false)
+                    }
+                    .None => {}
+                }
+                if bulk_attr_name_exists(attrs, "sharp_edge") {
+                    return .Err(ShimError.value("attribute name conflict: sharp_edge"))
+                }
+                .Ok(BulkTargetPlan {
+                    count: counts.edges,
+                    width: 1u64,
+                    scalar: BulkScalar.Int,
+                    encoding: BulkEncoding.U8Bool,
+                    endian: endian,
+                    single: false,
+                    invert_bool: false,
+                    location: BulkLocation.Create {
+                        name: "sharp_edge",
+                        domain: dbb_DOMAIN_EDGE,
+                        data_type: dbb_DT_BOOL,
+                        uv_active: false,
+                    },
+                })
+            }
+            "crease" => {
+                let found = bulk_find_attr(
+                    attrs,
+                    "crease_edge",
+                    .Some(dbb_DOMAIN_EDGE),
+                    .Some(dbb_DT_FLOAT),
+                )
+                match found {
+                    .Some(attr) => {
+                        return bulk_existing_attr_plan(attr, .Some(counts.edges), endian, false)
+                    }
+                    .None => {}
+                }
+                if bulk_attr_name_exists(attrs, "crease_edge") {
+                    return .Err(ShimError.value("attribute name conflict: crease_edge"))
+                }
+                .Ok(BulkTargetPlan {
+                    count: counts.edges,
+                    width: 1u64,
+                    scalar: BulkScalar.Float,
+                    encoding: BulkEncoding.F32,
+                    endian: endian,
+                    single: false,
+                    invert_bool: false,
+                    location: BulkLocation.Create {
+                        name: "crease_edge",
+                        domain: dbb_DOMAIN_EDGE,
+                        data_type: dbb_DT_FLOAT,
+                        uv_active: false,
+                    },
+                })
+            }
+            "bevel_weight" => {
+                let found = bulk_find_attr(
+                    attrs,
+                    "bevel_weight_edge",
+                    .Some(dbb_DOMAIN_EDGE),
+                    .Some(dbb_DT_FLOAT),
+                )
+                match found {
+                    .Some(attr) => {
+                        return bulk_existing_attr_plan(attr, .Some(counts.edges), endian, false)
+                    }
+                    .None => {}
+                }
+                if bulk_attr_name_exists(attrs, "bevel_weight_edge") {
+                    return .Err(ShimError.value("attribute name conflict: bevel_weight_edge"))
+                }
+                .Ok(BulkTargetPlan {
+                    count: counts.edges,
+                    width: 1u64,
+                    scalar: BulkScalar.Float,
+                    encoding: BulkEncoding.F32,
+                    endian: endian,
+                    single: false,
+                    invert_bool: false,
+                    location: BulkLocation.Create {
+                        name: "bevel_weight_edge",
+                        domain: dbb_DOMAIN_EDGE,
+                        data_type: dbb_DT_FLOAT,
+                        uv_active: false,
+                    },
+                })
+            }
+            other => .Err(ShimError.value("unsupported edge property '${other}'"))
+        }
+    }
+    if coll == "loops" || coll == "loop" {
+        return match attr_name {
+            "vertex_index" | "vertex_vert" => {
+                let found = bulk_find_attr(
+                    attrs,
+                    ".corner_vert",
+                    .Some(dbb_DOMAIN_CORNER),
+                    .Some(dbb_DT_INT32),
+                )
+                match found {
+                    .Some(attr) => {
+                        return bulk_existing_attr_plan(attr, .Some(counts.corners), endian, false)
+                    }
+                    .None => {}
+                }
+                if bulk_attr_name_exists(attrs, ".corner_vert") {
+                    return .Err(ShimError.value("attribute name conflict: .corner_vert"))
+                }
+                .Ok(BulkTargetPlan {
+                    count: counts.corners,
+                    width: 1u64,
+                    scalar: BulkScalar.Int,
+                    encoding: BulkEncoding.I32,
+                    endian: endian,
+                    single: false,
+                    invert_bool: false,
+                    location: BulkLocation.Create {
+                        name: ".corner_vert",
+                        domain: dbb_DOMAIN_CORNER,
+                        data_type: dbb_DT_INT32,
+                        uv_active: false,
+                    },
+                })
+            }
+            "normal" => {
+                let found = bulk_find_attr(
+                    attrs,
+                    "custom_normal",
+                    .Some(dbb_DOMAIN_CORNER),
+                    .Some(dbb_DT_FLOAT3),
+                )
+                match found {
+                    .Some(attr) => {
+                        return bulk_existing_attr_plan(attr, .Some(counts.corners), endian, false)
+                    }
+                    .None => {}
+                }
+                if bulk_attr_name_exists(attrs, "custom_normal") {
+                    return .Err(ShimError.value("attribute name conflict: custom_normal"))
+                }
+                .Ok(BulkTargetPlan {
+                    count: counts.corners,
+                    width: 3u64,
+                    scalar: BulkScalar.Float,
+                    encoding: BulkEncoding.F32,
+                    endian: endian,
+                    single: false,
+                    invert_bool: false,
+                    location: BulkLocation.Create {
+                        name: "custom_normal",
+                        domain: dbb_DOMAIN_CORNER,
+                        data_type: dbb_DT_FLOAT3,
+                        uv_active: false,
+                    },
+                })
+            }
+            "edge_index" => {
+                let found = bulk_find_attr(
+                    attrs,
+                    ".corner_edge",
+                    .Some(dbb_DOMAIN_CORNER),
+                    .Some(dbb_DT_INT32),
+                )
+                match found {
+                    .Some(attr) => {
+                        return bulk_existing_attr_plan(attr, .Some(counts.corners), endian, false)
+                    }
+                    .None => {}
+                }
+                if bulk_attr_name_exists(attrs, ".corner_edge") {
+                    return .Err(ShimError.value("attribute name conflict: .corner_edge"))
+                }
+                .Ok(BulkTargetPlan {
+                    count: counts.corners,
+                    width: 1u64,
+                    scalar: BulkScalar.Int,
+                    encoding: BulkEncoding.I32,
+                    endian: endian,
+                    single: false,
+                    invert_bool: false,
+                    location: BulkLocation.Create {
+                        name: ".corner_edge",
+                        domain: dbb_DOMAIN_CORNER,
+                        data_type: dbb_DT_INT32,
+                        uv_active: false,
+                    },
+                })
+            }
+            other => .Err(ShimError.value("unsupported loop property '${other}'"))
+        }
+    }
+    if coll == "polygons" || coll == "polygon" {
+        return match attr_name {
+            "material_index" => {
+                let found = bulk_find_attr(
+                    attrs,
+                    "material_index",
+                    .Some(dbb_DOMAIN_FACE),
+                    .Some(dbb_DT_INT32),
+                )
+                match found {
+                    .Some(attr) => {
+                        return bulk_existing_attr_plan(attr, .Some(counts.faces), endian, false)
+                    }
+                    .None => {}
+                }
+                if bulk_attr_name_exists(attrs, "material_index") {
+                    return .Err(ShimError.value("attribute name conflict: material_index"))
+                }
+                .Ok(BulkTargetPlan {
+                    count: counts.faces,
+                    width: 1u64,
+                    scalar: BulkScalar.Int,
+                    encoding: BulkEncoding.I32,
+                    endian: endian,
+                    single: false,
+                    invert_bool: false,
+                    location: BulkLocation.Create {
+                        name: "material_index",
+                        domain: dbb_DOMAIN_FACE,
+                        data_type: dbb_DT_INT32,
+                        uv_active: false,
+                    },
+                })
+            }
+            "sharp_face" | "use_smooth" => {
+                let invert = attr_name == "use_smooth"
+                let found = bulk_find_attr(
+                    attrs,
+                    "sharp_face",
+                    .Some(dbb_DOMAIN_FACE),
+                    .Some(dbb_DT_BOOL),
+                )
+                match found {
+                    .Some(attr) => {
+                        return bulk_existing_attr_plan(attr, .Some(counts.faces), endian, invert)
+                    }
+                    .None => {}
+                }
+                if bulk_attr_name_exists(attrs, "sharp_face") {
+                    return .Err(ShimError.value("attribute name conflict: sharp_face"))
+                }
+                .Ok(BulkTargetPlan {
+                    count: counts.faces,
+                    width: 1u64,
+                    scalar: BulkScalar.Int,
+                    encoding: BulkEncoding.U8Bool,
+                    endian: endian,
+                    single: false,
+                    invert_bool: invert,
+                    location: BulkLocation.Create {
+                        name: "sharp_face",
+                        domain: dbb_DOMAIN_FACE,
+                        data_type: dbb_DT_BOOL,
+                        uv_active: false,
+                    },
+                })
+            }
+            "loop_total" | "loop_start" => .Err(ShimError.read_only(
+                "polygon '${attr_name}' is derived from face offsets and is read-only",
+            ))
+            other => .Err(ShimError.value("unsupported polygon property '${other}'"))
+        }
+    }
+    .Err(ShimError.unsupported("unsupported mesh collection '${coll}'"))
+}
+
+priv fn dbb_encode_float_item(
+    plan: BulkTargetPlan,
+    chunk: [f32],
+    item_bytes: u64,
+) -> Result<Vec<u8>, ShimError> {
+    let item = Vec.zeroed_u8(item_bytes)
+    match plan.encoding {
+        .F32 => {
+            let dst = item.view_of_mut()
+            let c = 0u64
+            while c < chunk.len() {
+                bulk_put_f32(
+                    plan.endian,
+                    mut dst[c * 4u64..c * 4u64 + 4u64],
+                    chunk[c],
+                )
+                c += 1u64
+            }
+        }
+        .SrgbRgba8 => {
+            let dst = item.view_of_mut()
+            dst[0u64] = bulk_unit_to_byte(bulk_linear_to_srgb(chunk[0u64]))
+            dst[1u64] = bulk_unit_to_byte(bulk_linear_to_srgb(chunk[1u64]))
+            dst[2u64] = bulk_unit_to_byte(bulk_linear_to_srgb(chunk[2u64]))
+            dst[3u64] = bulk_unit_to_byte(chunk[3u64])
+        }
+        .LinearRgba8 => {
+            let dst = item.view_of_mut()
+            let c = 0u64
+            while c < chunk.len() {
+                dst[c] = bulk_unit_to_byte(chunk[c])
+                c += 1u64
+            }
+        }
+        _ => {
+            return .Err(ShimError.value("expected a Float32Array target"))
+        }
+    }
+    .Ok(item)
+}
+
+pub fn bulk_encode_floats(
+    plan: BulkTargetPlan,
+    values: [f32],
+) -> Result<BulkPayload, ShimError> {
+    let allowed = match plan.encoding {
+        .F32 => true
+        .SrgbRgba8 => true
+        .LinearRgba8 => true
+        _ => false
+    }
+    if !(plan.scalar is .Float) || !allowed {
+        return .Err(ShimError.value("expected a Float32Array target"))
+    }
+    let expected = dbb_mul_checked(plan.count, plan.width, "buffer too large")?
+    if values.len() != expected {
+        return .Err(ShimError.value("expected ${expected} floats, got ${values.len()}"))
+    }
+    let i = 0u64
+    while i < values.len() {
+        if !std.f32.is_finite(values[i]) {
+            return .Err(ShimError.value("non-finite float in buffer"))
+        }
+        i += 1u64
+    }
+    let item_bytes = plan.width * bulk_encoding_size(plan.encoding)
+    if plan.count == 0u64 {
+        return .Ok(BulkPayload {
+            bytes: Vec.new<u8>(),
+            item_bytes: item_bytes,
+            promote: false,
+        })
+    }
+    let total_bytes = dbb_mul_checked(plan.count, item_bytes, "buffer too large")?
+    if plan.single {
+        let first = dbb_encode_float_item(plan, values[0u64..plan.width], item_bytes)?
+        let bytes = Vec.with_capacity<u8>(total_bytes)
+        bytes.push_bytes(first.view_of())
+        let uniform = true
+        let off = plan.width
+        while off < values.len() {
+            let item = dbb_encode_float_item(plan, values[off..off + plan.width], item_bytes)?
+            if !std.slice.eq(item.view_of(), first.view_of()) {
+                uniform = false
+            }
+            bytes.push_bytes(item.view_of())
+            off += plan.width
+        }
+        if uniform {
+            return .Ok(BulkPayload {
+                bytes: first,
+                item_bytes: item_bytes,
+                promote: false,
+            })
+        }
+        return .Ok(BulkPayload {
+            bytes: bytes,
+            item_bytes: item_bytes,
+            promote: true,
+        })
+    }
+    let bytes = Vec.with_capacity<u8>(total_bytes)
+    let off = 0u64
+    while off < values.len() {
+        let item = dbb_encode_float_item(plan, values[off..off + plan.width], item_bytes)?
+        bytes.push_bytes(item.view_of())
+        off += plan.width
+    }
+    .Ok(BulkPayload {
+        bytes: bytes,
+        item_bytes: item_bytes,
+        promote: false,
+    })
+}
+
+priv fn dbb_encode_int_item(
+    plan: BulkTargetPlan,
+    chunk: [i32],
+    item_bytes: u64,
+) -> Result<Vec<u8>, ShimError> {
+    let scalar_size = bulk_encoding_size(plan.encoding)
+    let item = Vec.zeroed_u8(item_bytes)
+    let dst = item.view_of_mut()
+    let c = 0u64
+    while c < chunk.len() {
+        let value = chunk[c]
+        let at = c * scalar_size
+        let end = at + scalar_size
+        match plan.encoding {
+            .I32 => bulk_put_i32(plan.endian, mut dst[at..end], value)
+            .U8Bool => {
+                let flag = (value != 0i32) != plan.invert_bool
+                if flag {
+                    dst[at] = 1u8
+                } else {
+                    dst[at] = 0u8
+                }
+            }
+            _ => {
+                return .Err(ShimError.value("expected a Float32Array target"))
+            }
+        }
+        c += 1u64
+    }
+    .Ok(item)
+}
+
+pub fn bulk_encode_ints(
+    plan: BulkTargetPlan,
+    values: [i32],
+) -> Result<BulkPayload, ShimError> {
+    if !(plan.scalar is .Int) {
+        return .Err(ShimError.value("expected an integer target"))
+    }
+    let expected = dbb_mul_checked(plan.count, plan.width, "buffer too large")?
+    if values.len() != expected {
+        return .Err(ShimError.value("expected ${expected} integers, got ${values.len()}"))
+    }
+    let scalar_size = bulk_encoding_size(plan.encoding)
+    let item_bytes = plan.width * scalar_size
+    if plan.count == 0u64 {
+        return .Ok(BulkPayload {
+            bytes: Vec.new<u8>(),
+            item_bytes: item_bytes,
+            promote: false,
+        })
+    }
+    if plan.single {
+        let first = dbb_encode_int_item(plan, values[0u64..plan.width], item_bytes)?
+        let bytes = Vec.with_capacity<u8>(values.len() * scalar_size)
+        bytes.push_bytes(first.view_of())
+        let uniform = true
+        let off = plan.width
+        while off < values.len() {
+            let item = dbb_encode_int_item(plan, values[off..off + plan.width], item_bytes)?
+            if !std.slice.eq(item.view_of(), first.view_of()) {
+                uniform = false
+            }
+            bytes.push_bytes(item.view_of())
+            off += plan.width
+        }
+        if uniform {
+            return .Ok(BulkPayload {
+                bytes: first,
+                item_bytes: item_bytes,
+                promote: false,
+            })
+        }
+        return .Ok(BulkPayload {
+            bytes: bytes,
+            item_bytes: item_bytes,
+            promote: true,
+        })
+    }
+    let bytes = Vec.with_capacity<u8>(values.len() * scalar_size)
+    let off = 0u64
+    while off < values.len() {
+        let item = dbb_encode_int_item(plan, values[off..off + plan.width], item_bytes)?
+        bytes.push_bytes(item.view_of())
+        off += plan.width
+    }
+    .Ok(BulkPayload {
+        bytes: bytes,
+        item_bytes: item_bytes,
+        promote: false,
+    })
+}
+
+pub fn bulk_create_attribute(
+    mut e: Edit,
+    mesh_old: u64,
+    plan: BulkTargetPlan,
+    payload: BulkPayload,
+) -> Result<(), ShimError> {
+    match plan.location {
+        .Create { name, domain, data_type, uv_active } => {
+            let mesh_key = Key.id(mesh_old)
+            let attrs_old: u64 = 0u64
+            let attrs_num: u64 = 0u64
+            {
+                let mesh = e.value(mesh_key)?
+                attrs_old = mesh.ptr("attribute_storage.dna_attributes")
+                let count = mesh.int("attribute_storage.dna_attributes_num")
+                if count < 0i64 {
+                    return .Err(ShimError.invalid("negative attribute count"))
+                }
+                attrs_num = count.to_u64()
+            }
+            let file = e.file()
+            let header = file.header
+            let dna = file.dna
+            let attr_index_opt = dna.find("Attribute")
+            let .Some(attr_index) = attr_index_opt else {
+                return .Err(ShimError.unsupported("missing SDNA type Attribute"))
+            }
+            let attr_size: u64 = match dna.structure(attr_index) {
+                .Some(s) => s.size
+                .None => 0u64
+            }
+            if attr_size == 0u64 {
+                return .Err(ShimError.unsupported("invalid SDNA type Attribute"))
+            }
+            let name_off = bulk_field_offset(dna, "Attribute", "name")?
+            let data_type_off = bulk_field_offset(dna, "Attribute", "data_type")?
+            let domain_off = bulk_field_offset(dna, "Attribute", "domain")?
+            let storage_off = bulk_field_offset(dna, "Attribute", "storage_type")?
+            let data_off = bulk_field_offset(dna, "Attribute", "data")?
+            let arr_index_opt = dna.find("AttributeArray")
+            let .Some(arr_index) = arr_index_opt else {
+                return .Err(ShimError.unsupported("missing SDNA type AttributeArray"))
+            }
+            let arr_size: u64 = match dna.structure(arr_index) {
+                .Some(s) => s.size
+                .None => 0u64
+            }
+            if arr_size == 0u64 {
+                return .Err(ShimError.unsupported("invalid SDNA type AttributeArray"))
+            }
+            let arr_data_off = bulk_field_offset(dna, "AttributeArray", "data")?
+            let arr_size_off = bulk_field_offset(dna, "AttributeArray", "size")?
+            let arr_single_off = bulk_field_offset(dna, "AttributeArray", "is_single")?
+            let old_bytes = if attrs_old != 0u64 && attrs_num > 0u64 {
+                let key = Key.data(mesh_old, attrs_old)
+                let bytes = e.bytes(key)?.to_vec()
+                let need = dbb_mul_checked(attrs_num, attr_size, "attribute table too large")?
+                if bytes.len() < need {
+                    return .Err(ShimError.value("truncated attribute table"))
+                }
+                bytes
+            } else {
+                Vec.new<u8>()
+            }
+            let data_key = e.raw(mesh_old, payload.bytes.view_of())?
+            let arr_key = e.add(mesh_old, "AttributeArray", 1u64)?
+            {
+                let bytes = e.bytes_mut(arr_key)?
+                if bytes.len() < arr_size {
+                    return .Err(ShimError.value("truncated AttributeArray"))
+                }
+                bulk_put_ptr(
+                    header.endian,
+                    header.pointer_size,
+                    mut bytes[arr_data_off..arr_data_off + header.pointer_size],
+                    data_key.old,
+                )?
+                let size_val = dbb_u64_to_i64(plan.count, "attribute too large")?
+                bulk_put_i64(
+                    header.endian,
+                    mut bytes[arr_size_off..arr_size_off + 8u64],
+                    size_val,
+                )
+                bytes[arr_single_off] = 0u8
+            }
+            let name_bytes = Vec.with_capacity<u8>(name.len() + 1u64)
+            let name_view: [u8] = name
+            name_bytes.push_bytes(name_view)
+            name_bytes.push_byte(0u8)
+            let name_key = e.raw(mesh_old, name_bytes.view_of())?
+            let new_count = dbb_add_checked(attrs_num, 1u64, "too many attributes")?
+            let new_key = e.add(mesh_old, "Attribute", new_count)?
+            {
+                let bytes = e.bytes_mut(new_key)?
+                let base = dbb_mul_checked(attrs_num, attr_size, "attribute table too large")?
+                let end = dbb_add_checked(base, attr_size, "attribute table too large")?
+                if bytes.len() < end {
+                    return .Err(ShimError.value("truncated Attribute table"))
+                }
+                if attrs_num > 0u64 {
+                    let _ = std.slice.copy_bytes(
+                        mut bytes[0u64..base],
+                        old_bytes.view_of()[0u64..base],
+                    )
+                }
+                std.slice.fill(mut bytes[base..end], 0u8)
+                bulk_put_ptr(
+                    header.endian,
+                    header.pointer_size,
+                    mut bytes[base + name_off..base + name_off + header.pointer_size],
+                    name_key.old,
+                )?
+                let dt_val = dbb_i64_to_i16(data_type, "attribute data type out of range")?
+                bulk_put_i16(
+                    header.endian,
+                    mut bytes[base + data_type_off..base + data_type_off + 2u64],
+                    dt_val,
+                )
+                bytes[base + domain_off] = domain.to_i8().to_u8()
+                bytes[base + storage_off] = 0u8
+                bulk_put_ptr(
+                    header.endian,
+                    header.pointer_size,
+                    mut bytes[base + data_off..base + data_off + header.pointer_size],
+                    arr_key.old,
+                )?
+            }
+            e.ptr(mesh_key, "attribute_storage.dna_attributes", new_key.old)?
+            let new_count_i64 = dbb_u64_to_i64(new_count, "too many attributes")?
+            e.int(mesh_key, "attribute_storage.dna_attributes_num", new_count_i64)?
+            if attrs_old != 0u64 {
+                let old_key = Key.data(mesh_old, attrs_old)
+                if e.bytes(old_key).is_ok() {
+                    let _ = e.delete(old_key)
+                }
+            }
+            if uv_active {
+                let active_ptr: u64 = 0u64
+                let default_ptr: u64 = 0u64
+                {
+                    let mesh = e.value(mesh_key)?
+                    active_ptr = mesh.ptr("active_uv_map_attribute")
+                    default_ptr = mesh.ptr("default_uv_map_attribute")
+                }
+                if active_ptr == 0u64 {
+                    let key = e.raw(mesh_old, name_bytes.view_of())?
+                    let _ = e.ptr(mesh_key, "active_uv_map_attribute", key.old)
+                }
+                if default_ptr == 0u64 {
+                    let key = e.raw(mesh_old, name_bytes.view_of())?
+                    let _ = e.ptr(mesh_key, "default_uv_map_attribute", key.old)
+                }
+            }
+            .Ok(())
+        }
+        _ => return .Err(ShimError.invalid("create_attribute requires a create plan"))
+    }
+}
+
+pub fn bulk_clear_array_sharing(
+    mut e: Edit,
+    mesh_old: u64,
+    arr_old: u64,
+) -> Result<(), ShimError> {
+    let file = e.file()
+    let dna = file.dna
+    let arr_index_opt = dna.find("AttributeArray")
+    let .Some(arr_index) = arr_index_opt else {
+        return .Ok(())
+    }
+    let field_opt = dna.field(arr_index, "sharing_info")
+    let .Some(field) = field_opt else {
+        return .Ok(())
+    }
+    let width = file.header.pointer_size
+    let key = Key.data(mesh_old, arr_old)
+    let bytes_res = e.bytes_mut(key)
+    match bytes_res {
+        .Ok(bytes) => {
+            let end = dbb_add_checked(field.offset, width, "field offset overflow")?
+            if bytes.len() >= end {
+                std.slice.fill(mut bytes[field.offset..end], 0u8)
+            }
+        }
+        .Err(_) => {}
+    }
+    .Ok(())
+}
+
+pub fn bulk_promote_single_attribute(
+    mut e: Edit,
+    mesh_old: u64,
+    plan: BulkTargetPlan,
+    payload: BulkPayload,
+    old_values: u64,
+    attr: BulkAttrTarget,
+) -> Result<(), ShimError> {
+    let file = e.file()
+    let header = file.header
+    let dna = file.dna
+    let arr_index_opt = dna.find("AttributeArray")
+    let .Some(arr_index) = arr_index_opt else {
+        return .Err(ShimError.unsupported("missing SDNA type AttributeArray"))
+    }
+    let arr_size: u64 = match dna.structure(arr_index) {
+        .Some(s) => s.size
+        .None => 0u64
+    }
+    if arr_size == 0u64 {
+        return .Err(ShimError.unsupported("invalid SDNA type AttributeArray"))
+    }
+    let arr_data_off = bulk_field_offset(dna, "AttributeArray", "data")?
+    let arr_size_off = bulk_field_offset(dna, "AttributeArray", "size")?
+    let arr_single_off = bulk_field_offset(dna, "AttributeArray", "is_single")?
+    let attr_index_opt = dna.find("Attribute")
+    let .Some(attr_index) = attr_index_opt else {
+        return .Err(ShimError.unsupported("missing SDNA type Attribute"))
+    }
+    let attr_size: u64 = match dna.structure(attr_index) {
+        .Some(s) => s.size
+        .None => 0u64
+    }
+    if attr_size == 0u64 {
+        return .Err(ShimError.unsupported("invalid SDNA type Attribute"))
+    }
+    let attr_storage_off = bulk_field_offset(dna, "Attribute", "storage_type")?
+    let attr_data_off = bulk_field_offset(dna, "Attribute", "data")?
+    let data_key = e.raw(mesh_old, payload.bytes.view_of())?
+    let arr_key = e.add(mesh_old, "AttributeArray", 1u64)?
+    {
+        let bytes = e.bytes_mut(arr_key)?
+        if bytes.len() < arr_size {
+            return .Err(ShimError.value("truncated AttributeArray"))
+        }
+        bulk_put_ptr(
+            header.endian,
+            header.pointer_size,
+            mut bytes[arr_data_off..arr_data_off + header.pointer_size],
+            data_key.old,
+        )?
+        let size_val = dbb_u64_to_i64(plan.count, "attribute too large")?
+        bulk_put_i64(
+            header.endian,
+            mut bytes[arr_size_off..arr_size_off + 8u64],
+            size_val,
+        )
+        bytes[arr_single_off] = 0u8
+    }
+    let attrs_old = e
+        .value(Key.id(mesh_old))?
+        .ptr("attribute_storage.dna_attributes")
+    if attrs_old == 0u64 {
+        return .Err(ShimError.removed("missing attribute storage"))
+    }
+    let base = dbb_mul_checked(attr.index, attr_size, "attribute table too large")?
+    {
+        let bytes = e.bytes_mut(Key.data(mesh_old, attrs_old))?
+        let end = dbb_add_checked(base, attr_size, "attribute table too large")?
+        if bytes.len() < end {
+            return .Err(ShimError.value("truncated Attribute table"))
+        }
+        bytes[base + attr_storage_off] = 0u8
+        bulk_put_ptr(
+            header.endian,
+            header.pointer_size,
+            mut bytes[base + attr_data_off..base + attr_data_off + header.pointer_size],
+            arr_key.old,
+        )?
+    }
+    let superseded = Vec.with_capacity<u64>(2u64)
+    superseded.push(old_values)
+    superseded.push(attr.data_ptr)
+    superseded.sort_unstable()
+    superseded.dedup()
+    for old in superseded {
+        if old == 0u64 || old == data_key.old || old == arr_key.old {
+            continue
+        }
+        let key = Key.data(mesh_old, old)
+        if e.bytes(key).is_ok() {
+            let _ = e.delete(key)
+        }
+    }
+    .Ok(())
+}
+
+pub fn bulk_apply_plan(
+    mut engine: NativeEngine,
+    mesh_old: u64,
+    plan: BulkTargetPlan,
+    payload: BulkPayload,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if plan.count == 0u64 {
+        return .Ok(())
+    }
+    engine.edit({ mut e =>
+        match plan.location {
+            .Existing { old, offset, stride, attr } => {
+                dbb_apply_existing(mut e, mesh_old, plan, payload, old, offset, stride, attr)
+            }
+            .Create { .. } => bulk_create_attribute(mut e, mesh_old, plan, payload)
+        }
+    })
+}
+
+priv fn dbb_apply_existing(
+    mut e: Edit,
+    mesh_old: u64,
+    plan: BulkTargetPlan,
+    payload: BulkPayload,
+    old: u64,
+    offset: u64,
+    stride: u64,
+    attr: Option<BulkAttrTarget>,
+) -> Result<(), ShimError> {
+    if plan.single && payload.promote {
+        let .Some(attr_target) = attr else {
+            return .Err(ShimError.invalid("missing attribute record"))
+        }
+        return bulk_promote_single_attribute(
+            mut e,
+            mesh_old,
+            plan,
+            payload,
+            old,
+            attr_target,
+        )
+    }
+    let key = Key.data(mesh_old, old)
+    let items: u64 = if plan.single { 1u64 } else { plan.count }
+    let src_bytes: [u8] = payload.bytes.view_of()
+    {
+        let bytes = e.bytes_mut(key)?
+        let .Some(last_items) = ba_core.checked_sub_u64(items, 1u64) else {
+            return .Err(ShimError.range("buffer offset overflow"))
+        }
+        let last_base = dbb_mul_checked(last_items, stride, "buffer offset overflow")?
+        let last = dbb_add_checked(last_base, payload.item_bytes, "buffer offset overflow")?
+        let end = dbb_add_checked(offset, last, "buffer offset overflow")?
+        if bytes.len() < end {
+            return .Err(ShimError.value("mesh buffer extends past data block"))
+        }
+        let i = 0u64
+        while i < items {
+            let start = offset + i * stride
+            let src = i * payload.item_bytes
+            let _ = std.slice.copy_bytes(
+                mut bytes[start..start + payload.item_bytes],
+                src_bytes[src..src + payload.item_bytes],
+            )
+            i += 1u64
+        }
+    }
+    match attr {
+        .Some(attr_target) => {
+            if attr_target.storage_type == 0i64 {
+                bulk_clear_array_sharing(mut e, mesh_old, attr_target.data_ptr)?
+            }
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+pub fn bulk_dvert_cleanup_and_layer(
+    mesh: ba_blend.Value,
+    verts: u64,
+) -> Result<(Vec<u64>, Option<BulkLayerInfo>), ShimError> {
+    let layer = bulk_find_layer(mesh, "vdata", dbb_CD_MDEFORMVERT, Option<str>.None)?
+    let sources = Vec.new<u64>()
+    if layer is .Some(layer_val) {
+        sources.push(layer_val.data_old)
+    }
+    let legacy = mesh.ptr("dvert")
+    if legacy != 0u64 {
+        sources.push(legacy)
+    }
+    sources.sort_unstable()
+    sources.dedup()
+    let header = mesh.file.header
+    let dna = mesh.file.dna
+    let dv_index_opt = dna.find("MDeformVert")
+    let dv_size: u64 = 0u64
+    let dw_off: u64 = 0u64
+    let tw_off: u64 = 0u64
+    match dv_index_opt {
+        .Some(index) => {
+            dv_size = match dna.structure(index) {
+                .Some(s) => s.size
+                .None => 0u64
+            }
+            dw_off = bulk_field_offset(dna, "MDeformVert", "dw")?
+            tw_off = bulk_field_offset(dna, "MDeformVert", "totweight")?
+        }
+        .None => {}
+    }
+    let cleanup = Vec.new<u64>()
+    for source in sources {
+        cleanup.push(source)
+        if dv_size == 0u64 || verts == 0u64 {
+            continue
+        }
+        let bytes_res = bulk_local_payload(mesh, source)
+        let bytes = match bytes_res {
+            .Ok(b) => b
+            .Err(_) => continue
+        }
+        let need = dbb_mul_checked(verts, dv_size, "vertex weight array too large")?
+        if bytes.len() < need {
+            continue
+        }
+        let vertex = 0u64
+        while vertex < verts {
+            let base = vertex * dv_size
+            let dw = bulk_draw_ptr(header.endian, header.pointer_size, bytes, base + dw_off)?
+            let tot = bulk_draw_i32(header.endian, bytes, base + tw_off)
+            if dw != 0u64 && tot > 0i32 {
+                cleanup.push(dw)
+            }
+            vertex += 1u64
+        }
+    }
+    cleanup.sort_unstable()
+    cleanup.dedup()
+    .Ok((cleanup, layer))
+}
+
+pub fn bulk_add_group(
+    mut e: Edit,
+    owner: u64,
+    list: str,
+    name: str,
+) -> Result<(), ShimError> {
+    let parent = Key.id(owner)
+    let group = e.add(owner, "bDeformGroup", 1u64)?
+    e.string(group, "name", name)?
+    e.push(parent, list, group)
+}
+
+pub fn bulk_rebuild_weights(
+    mut e: Edit,
+    mesh_old: u64,
+    weights: [Vec<(u32, f32)>],
+    cleanup: [u64],
+    layer: Option<BulkLayerInfo>,
+) -> Result<(), ShimError> {
+    let mesh_key = Key.id(mesh_old)
+    let pointer_size = e.owned.header.pointer_size
+    let endian = e.owned.header.endian
+    let layout = {
+        let dna = e.owned.dna
+        let .Some(dv_index) = dna.find("MDeformVert") else {
+            return .Err(ShimError.unsupported("missing SDNA type MDeformVert"))
+        }
+        let dv_size: u64 = match dna.structure(dv_index) {
+            .Some(s) => s.size
+            .None => 0u64
+        }
+        let .Some(dw_index) = dna.find("MDeformWeight") else {
+            return .Err(ShimError.unsupported("missing SDNA type MDeformWeight"))
+        }
+        let dw_size: u64 = match dna.structure(dw_index) {
+            .Some(s) => s.size
+            .None => 0u64
+        }
+        if dv_size == 0u64 || dw_size == 0u64 {
+            return .Err(ShimError.unsupported("invalid deform vertex SDNA"))
+        }
+        let dw_off = bulk_field_offset(dna, "MDeformVert", "dw")?
+        let tw_off = bulk_field_offset(dna, "MDeformVert", "totweight")?
+        let flag_off_pair = dna.field(dv_index, "flag")
+        let nr_off = bulk_field_offset(dna, "MDeformWeight", "def_nr")?
+        let weight_off = bulk_field_offset(dna, "MDeformWeight", "weight")?
+        (dv_size, dw_size, dw_off, tw_off, flag_off_pair, nr_off, weight_off)
+    }
+    let dv_size = layout.0
+    let dw_size = layout.1
+    let dw_off = layout.2
+    let tw_off = layout.3
+    let flag_off: Option<u64> = match layout.4 {
+        .Some(field) => .Some(field.offset)
+        .None => .None
+    }
+    let nr_off = layout.5
+    let weight_off = layout.6
+    let nverts = weights.len()
+    let weight_keys = Vec.with_capacity<u64>(nverts)
+    let wi: u64 = 0u64
+    while wi < nverts {
+        let entries = weights[wi]
+        if entries.is_empty() {
+            weight_keys.push(0u64)
+        } else {
+            let count = entries.len()
+            let key = e.add(mesh_old, "MDeformWeight", count)?
+            {
+                let bytes = e.bytes_mut(key)?
+                let need = dbb_mul_checked(count, dw_size, "vertex weight array too large")?
+                if bytes.len() < need {
+                    return .Err(ShimError.value("truncated MDeformWeight"))
+                }
+                let i = 0u64
+                while i < count {
+                    let base = i * dw_size
+                    let pair = entries[i]
+                    let group_u32: u32 = pair.0
+                    let weight_f32: f32 = pair.1
+                    if group_u32 > 2147483647u32 {
+                        return .Err(ShimError.range("vertex group index out of range"))
+                    }
+                    bulk_put_i32(
+                        endian,
+                        mut bytes[base + nr_off..],
+                        group_u32.to_i32(),
+                    )
+                    bulk_put_f32(
+                        endian,
+                        mut bytes[base + weight_off..],
+                        weight_f32,
+                    )
+                    i += 1u64
+                }
+            }
+            weight_keys.push(key.old)
+        }
+        wi += 1u64
+    }
+    let dvert_old: u64 = if nverts == 0u64 {
+        0u64
+    } else {
+        let key = e.add(mesh_old, "MDeformVert", nverts)?
+        {
+            let bytes = e.bytes_mut(key)?
+            let need = dbb_mul_checked(nverts, dv_size, "vertex weight array too large")?
+            if bytes.len() < need {
+                return .Err(ShimError.value("truncated MDeformVert"))
+            }
+            let i = 0u64
+            while i < nverts {
+                let base = i * dv_size
+                let wkey_old = weight_keys[i]
+                if wkey_old != 0u64 {
+                    bulk_put_ptr(
+                        endian,
+                        pointer_size,
+                        mut bytes[base + dw_off..],
+                        wkey_old,
+                    )?
+                    let wlen = weights[i].len()
+                    if wlen > std.i32.MAX.to_u64() {
+                        return .Err(ShimError.range("too many weights"))
+                    }
+                    bulk_put_i32(
+                        endian,
+                        mut bytes[base + tw_off..],
+                        wlen.to_i32(),
+                    )
+                }
+                match flag_off {
+                    .Some(flag_offset) => {
+                        bulk_put_i32(
+                            endian,
+                            mut bytes[base + flag_offset..],
+                            0i32,
+                        )
+                    }
+                    .None => {}
+                }
+                i += 1u64
+            }
+        }
+        key.old
+    }
+    let modern_mesh = {
+        let dna = e.owned.dna
+        let result = false
+        match dna.find("Mesh") {
+            .Some(mesh_sdna) => {
+                if dna.field(mesh_sdna, "attribute_storage") is .Some(_)
+                    && dna.field(mesh_sdna, "vdata") is .Some(_)
+                {
+                    result = true
+                }
+            }
+            .None => {}
+        }
+        result
+    }
+    if modern_mesh {
+        {
+            let dna = e.owned.dna
+            match dna.find("Mesh") {
+                .Some(mesh_sdna) => {
+                    if dna.field(mesh_sdna, "dvert") is .Some(_) {
+                        e.ptr(mesh_key, "dvert", 0u64)?
+                    }
+                }
+                .None => {}
+            }
+        }
+        let layer_layout = {
+            let dna = e.owned.dna
+            let .Some(layer_index) = dna.find("CustomDataLayer") else {
+                return .Err(ShimError.unsupported("missing SDNA type CustomDataLayer"))
+            }
+            let layer_size: u64 = match dna.structure(layer_index) {
+                .Some(s) => s.size
+                .None => 0u64
+            }
+            let type_off = bulk_field_offset(dna, "CustomDataLayer", "type")?
+            let data_off = bulk_field_offset(dna, "CustomDataLayer", "data")?
+            let sharing_off_pair = dna.field(layer_index, "sharing_info")
+            let name_off_opt: Option<u64> = match bulk_field_offset(dna, "CustomDataLayer", "name") {
+                .Ok(v) => .Some(v)
+                .Err(_) => .None
+            }
+            let max_name_len: u64 = match dna.field(layer_index, "name") {
+                .Some(field) => field.size
+                .None => 0u64
+            }
+            (layer_size, type_off, data_off, sharing_off_pair, name_off_opt, max_name_len)
+        }
+        let layer_size = layer_layout.0
+        let type_off = layer_layout.1
+        let data_off = layer_layout.2
+        let sharing_off: Option<u64> = match layer_layout.3 {
+            .Some(field) => .Some(field.offset)
+            .None => .None
+        }
+        let name_off_opt = layer_layout.4
+        let max_name_len = layer_layout.5
+        if layer is .Some(layer_info) {
+            let key = Key.data(mesh_old, layer_info.layers_old)
+            if dvert_old == 0u64 {
+                let raw_tot = e.value(mesh_key)?.int("vdata.totlayer")
+                let count: u64 = if raw_tot < 0i64 { 0u64 } else { raw_tot.to_u64() }
+                if count <= 1u64 {
+                    let _ = e.ptr(mesh_key, "vdata.layers", 0u64)
+                    let _ = e.int(mesh_key, "vdata.totlayer", 0i64)
+                    let _ = e.int(mesh_key, "vdata.maxlayer", 0i64)
+                    if e.bytes(key).is_ok() {
+                        let _ = e.delete(key)
+                    }
+                } else {
+                    let base = dbb_mul_checked(layer_info.index, layer_size, "layer offset overflow")?
+                    let need = dbb_mul_checked(count, layer_size, "layer table too large")?
+                    let end_base = dbb_add_checked(base, layer_size, "layer offset overflow")?
+                    {
+                        let bytes = e.bytes_mut(key)?
+                        if bytes.len() < need || end_base > need {
+                            return .Err(ShimError.value("truncated CustomDataLayer array"))
+                        }
+                        let move_len = need - end_base
+                        std.slice.copy_within(
+                            mut bytes,
+                            base,
+                            base + layer_size,
+                            move_len,
+                        )
+                        let last = need - layer_size
+                        std.slice.fill(mut bytes[last..need], 0u8)
+                    }
+                    let count_i64 = dbb_u64_to_i64(count - 1u64, "too many layers")?
+                    e.int(mesh_key, "vdata.totlayer", count_i64)?
+                }
+            } else {
+                let base = dbb_mul_checked(layer_info.index, layer_size, "layer offset overflow")?
+                {
+                    let bytes = e.bytes_mut(key)?
+                    let offset = dbb_add_checked(base, data_off, "layer offset overflow")?
+                    let off_end = dbb_add_checked(offset, pointer_size, "layer offset overflow")?
+                    if bytes.len() < off_end {
+                        return .Err(ShimError.value("truncated CustomDataLayer array"))
+                    }
+                    bulk_put_ptr(
+                        endian,
+                        pointer_size,
+                        mut bytes[offset..offset + pointer_size],
+                        dvert_old,
+                    )?
+                    match sharing_off {
+                        .Some(soff) => {
+                            let sharing = dbb_add_checked(base, soff, "layer offset overflow")?
+                            let sh_end = dbb_add_checked(sharing, pointer_size, "layer offset overflow")?
+                            if bytes.len() >= sh_end {
+                                std.slice.fill(mut bytes[sharing..sh_end], 0u8)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        } else if dvert_old != 0u64 {
+            let layers_old: u64 = 0u64
+            let old_count_i64: i64 = 0i64
+            let old_max: i64 = 0i64
+            {
+                let mesh = e.value(mesh_key)?
+                layers_old = mesh.ptr("vdata.layers")
+                let raw_tot = mesh.int("vdata.totlayer")
+                old_count_i64 = if raw_tot < 0i64 { 0i64 } else { raw_tot }
+                old_max = mesh.int("vdata.maxlayer")
+            }
+            let old_count = old_count_i64.to_u64()
+            let new_count = dbb_add_checked(old_count, 1u64, "too many layers")?
+            let new_key = e.add(mesh_old, "CustomDataLayer", new_count)?
+            let old_bytes = Vec.new<u8>()
+            if layers_old != 0u64 && old_count > 0u64 {
+                let bytes = e.bytes(Key.data(mesh_old, layers_old))?.to_vec()
+                let need = dbb_mul_checked(old_count, layer_size, "layer table too large")?
+                if bytes.len() < need {
+                    return .Err(ShimError.value("truncated CustomDataLayer array"))
+                }
+                old_bytes = bytes
+            }
+            {
+                let bytes = e.bytes_mut(new_key)?
+                let need = dbb_mul_checked(new_count, layer_size, "layer table too large")?
+                if bytes.len() < need {
+                    return .Err(ShimError.value("truncated CustomDataLayer array"))
+                }
+                std.slice.fill(mut bytes, 0u8)
+                let sat = std.u64.saturating_mul(old_count, layer_size)
+                let copy = std.num.min(std.num.min(old_bytes.len(), sat), need)
+                if copy != 0u64 {
+                    let _ = std.slice.copy_bytes(
+                        mut bytes[0u64..copy],
+                        old_bytes.view_of()[0u64..copy],
+                    )
+                }
+                let base = old_count * layer_size
+                bulk_put_i32(
+                    endian,
+                    mut bytes[base + type_off..base + type_off + 4u64],
+                    dbb_CD_MDEFORMVERT.to_i32(),
+                )
+                match name_off_opt {
+                    .Some(name_off) => {
+                        let mdef_name: [u8; 12] = b"MDeformVert\x00"
+                        let name_len = if mdef_name.len() < max_name_len {
+                            mdef_name.len()
+                        } else {
+                            max_name_len
+                        }
+                        if name_len > 0u64 && base + name_off + name_len <= bytes.len() {
+                            let _ = std.slice.copy_bytes(
+                                mut bytes[base + name_off..base + name_off + name_len],
+                                mdef_name[0u64..name_len],
+                            )
+                        }
+                    }
+                    .None => {}
+                }
+                bulk_put_ptr(
+                    endian,
+                    pointer_size,
+                    mut bytes[base + data_off..base + data_off + pointer_size],
+                    dvert_old,
+                )?
+                match sharing_off {
+                    .Some(soff) => {
+                        let sharing = base + soff
+                        let sh_end = sharing + pointer_size
+                        if bytes.len() >= sh_end {
+                            std.slice.fill(mut bytes[sharing..sh_end], 0u8)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            e.ptr(mesh_key, "vdata.layers", new_key.old)?
+            let new_i64 = dbb_u64_to_i64(new_count, "too many layers")?
+            e.int(mesh_key, "vdata.totlayer", new_i64)?
+            let new_i64_b = dbb_u64_to_i64(new_count, "too many layers")?
+            let max_val: i64 = if old_max > new_i64_b { old_max } else { new_i64_b }
+            e.int(mesh_key, "vdata.maxlayer", max_val)?
+            if layers_old != 0u64 && layers_old != new_key.old {
+                let old_key = Key.data(mesh_old, layers_old)
+                if e.bytes(old_key).is_ok() {
+                    let _ = e.delete(old_key)
+                }
+            }
+        }
+    } else {
+        {
+            let dna = e.owned.dna
+            match dna.find("Mesh") {
+                .Some(mesh_sdna) => {
+                    if dna.field(mesh_sdna, "dvert") is .Some(_) {
+                        e.ptr(mesh_key, "dvert", dvert_old)?
+                    }
+                }
+                .None => {}
+            }
+        }
+        if layer is .Some(layer_info) {
+            let layer_layout = {
+                let dna = e.owned.dna
+                let .Some(layer_index) = dna.find("CustomDataLayer") else {
+                    return .Err(ShimError.unsupported("missing SDNA type CustomDataLayer"))
+                }
+                let layer_size: u64 = match dna.structure(layer_index) {
+                    .Some(s) => s.size
+                    .None => 0u64
+                }
+                let data_off = bulk_field_offset(dna, "CustomDataLayer", "data")?
+                (layer_size, data_off)
+            }
+            let layer_size = layer_layout.0
+            let data_off = layer_layout.1
+            let key = Key.data(mesh_old, layer_info.layers_old)
+            {
+                let bytes = e.bytes_mut(key)?
+                let muled = dbb_mul_checked(layer_info.index, layer_size, "layer offset overflow")?
+                let offset = dbb_add_checked(muled, data_off, "layer offset overflow")?
+                let off_end = dbb_add_checked(offset, pointer_size, "layer offset overflow")?
+                if bytes.len() < off_end {
+                    return .Err(ShimError.value("truncated CustomDataLayer array"))
+                }
+                bulk_put_ptr(
+                    endian,
+                    pointer_size,
+                    mut bytes[offset..offset + pointer_size],
+                    dvert_old,
+                )?
+            }
+        }
+    }
+    for old in cleanup {
+        if old == 0u64 || old == dvert_old {
+            continue
+        }
+        let key = Key.data(mesh_old, old)
+        if e.bytes(key).is_ok() {
+            let _ = e.delete(key)
+        }
+    }
+    .Ok(())
+}

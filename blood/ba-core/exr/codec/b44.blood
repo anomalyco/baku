@@ -1,0 +1,390 @@
+/// OpenEXR B44 and B44a block codecs (compression codes 6 and 7).
+namespace ba_core.exr
+
+// Bound for exp(x / 8) before it leaves the half range: 8 * ln(65504).
+priv const B44_EXP_LIMIT: f64 = 88.71893190768813
+
+/// Rounds x / 2^shift to the nearest integer, ties to even, for non-negative x.
+priv fn b44_shift_and_round(x: i32, shift: i32) -> i32 {
+    let doubled: i32 = x << 1i32
+    let round_bits: i32 = (1i32 << shift) - 1i32
+    let next_shift: i32 = shift + 1i32
+    let tie_bit: i32 = (doubled >> next_shift) & 1i32
+    (doubled + round_bits + tie_bit) >> next_shift
+}
+
+/// Maps a half bit pattern to a monotonically ordered 16-bit integer, folding NaN/Inf to +0.
+priv fn b44_half_bits_to_ordered(s: u16) -> u16 {
+    if (s & 0x7c00u16) == 0x7c00u16 {
+        0x8000u16
+    } else if (s & 0x8000u16) != 0u16 {
+        s ^ 0xffffu16
+    } else {
+        s | 0x8000u16
+    }
+}
+
+priv fn b44_ordered_to_half_bits(s: u16) -> u16 {
+    if (s & 0x8000u16) != 0u16 {
+        s & 0x7fffu16
+    } else {
+        s ^ 0xffffu16
+    }
+}
+
+/// OpenEXR pLinear encode lookup: y = exp(x / 8), with non-finite inputs mapped to zero.
+priv fn b44_exp_lookup(bits: u16) -> u16 {
+    let h: f32 = f32_from_half_bits(bits)
+    if !std.f32.is_finite(h) {
+        return 0u16
+    }
+    if h.to_f64() >= B44_EXP_LIMIT {
+        return 0x7bffu16
+    }
+    let q: f32 = h / 8.0f32
+    let y: f32 = std.f32.exp(q)
+    std.f16.to_bits(std.f32.to_f16(y))
+}
+
+/// OpenEXR pLinear decode lookup: x = 8 * ln(y), with negative inputs mapped to zero.
+priv fn b44_log_lookup(bits: u16) -> u16 {
+    let h: f32 = f32_from_half_bits(bits)
+    if !std.f32.is_finite(h) || h < 0.0f32 {
+        return 0u16
+    }
+    if h == 0.0f32 {
+        return 0xfc00u16
+    }
+    let l: f64 = std.f32.ln(h).to_f64()
+    std.f16.to_bits((l * 8.0f64).to_f16())
+}
+
+priv fn b44_reconstruct(parent: u16, r: i32, shift: i32) -> u16 {
+    let bias: i32 = 0x20i32 << shift
+    let value: i32 = parent.to_i32() + (r << shift) - bias
+    value.to_u16()
+}
+
+/// Packs one 4x4 half block into 14 bytes, or 3 flat bytes when B44a permits.
+priv fn b44_pack_block(mut out: Vec<u8>, s: [u16; 16], flat_fields: bool, exact_max: bool) {
+    let t: [u16; 16] = [0u16; 16]
+    for i in 0..16u64 {
+        t[i] = b44_half_bits_to_ordered(s[i])
+    }
+    let t_max: u16 = 0u16
+    for i in 0..16u64 {
+        if t_max < t[i] {
+            t_max = t[i]
+        }
+    }
+    let d: [i32; 16] = [0i32; 16]
+    let r: [i32; 15] = [0i32; 15]
+    let bias: i32 = 0x20i32
+    let shift: i32 = -1i32
+    let r_min: i32 = 0i32
+    let r_max: i32 = 0i32
+    loop {
+        shift += 1i32
+        for i in 0..16u64 {
+            d[i] = b44_shift_and_round(t_max.to_i32() - t[i].to_i32(), shift)
+        }
+        r[0] = d[0] - d[4] + bias
+        r[1] = d[4] - d[8] + bias
+        r[2] = d[8] - d[12] + bias
+        r[3] = d[0] - d[1] + bias
+        r[4] = d[4] - d[5] + bias
+        r[5] = d[8] - d[9] + bias
+        r[6] = d[12] - d[13] + bias
+        r[7] = d[1] - d[2] + bias
+        r[8] = d[5] - d[6] + bias
+        r[9] = d[9] - d[10] + bias
+        r[10] = d[13] - d[14] + bias
+        r[11] = d[2] - d[3] + bias
+        r[12] = d[6] - d[7] + bias
+        r[13] = d[10] - d[11] + bias
+        r[14] = d[14] - d[15] + bias
+        r_min = r[0]
+        r_max = r[0]
+        for i in 1..15u64 {
+            if r_min > r[i] {
+                r_min = r[i]
+            }
+            if r_max < r[i] {
+                r_max = r[i]
+            }
+        }
+        if r_min >= 0i32 && r_max <= 0x3fi32 {
+            break
+        }
+    }
+    if r_min == bias && r_max == bias && flat_fields {
+        let v: u16 = t[0]
+        out.push((v >> 8u16).to_u8())
+        out.push((v & 0xffu16).to_u8())
+        out.push(0xfcu8)
+        return
+    }
+    let t0: u16 = t[0]
+    if exact_max {
+        let adjust: u16 = ((d[0] << shift) & 0xffffi32).to_u16()
+        t0 = t_max.wrapping_sub(adjust)
+    }
+    let b: [u8; 14] = [0u8; 14]
+    b[0] = (t0 >> 8u16).to_u8()
+    b[1] = (t0 & 0xffu16).to_u8()
+    b[2] = ((shift << 2i32) | (r[0] >> 4i32)).to_u8()
+    b[3] = ((r[0] << 4i32) | (r[1] >> 2i32)).to_u8()
+    b[4] = ((r[1] << 6i32) | r[2]).to_u8()
+    b[5] = ((r[3] << 2i32) | (r[4] >> 4i32)).to_u8()
+    b[6] = ((r[4] << 4i32) | (r[5] >> 2i32)).to_u8()
+    b[7] = ((r[5] << 6i32) | r[6]).to_u8()
+    b[8] = ((r[7] << 2i32) | (r[8] >> 4i32)).to_u8()
+    b[9] = ((r[8] << 4i32) | (r[9] >> 2i32)).to_u8()
+    b[10] = ((r[9] << 6i32) | r[10]).to_u8()
+    b[11] = ((r[11] << 2i32) | (r[12] >> 4i32)).to_u8()
+    b[12] = ((r[12] << 4i32) | (r[13] >> 2i32)).to_u8()
+    b[13] = ((r[13] << 6i32) | r[14]).to_u8()
+    for i in 0..14u64 {
+        out.push(b[i])
+    }
+}
+
+/// Expands a 14-byte B44 block into sixteen little-endian half bit patterns.
+priv fn b44_unpack14(b: [u8], mut s: [u16; 16]) {
+    s[0] = (b[0].to_u16() << 8u16) | b[1].to_u16()
+    let shift: i32 = (b[2] >> 2u8).to_i32()
+    let r: [i32; 15] = [0i32; 15]
+    r[0] = ((b[2] & 3u8).to_i32() << 4i32) | (b[3] >> 4u8).to_i32()
+    r[1] = ((b[3] & 15u8).to_i32() << 2i32) | (b[4] >> 6u8).to_i32()
+    r[2] = (b[4] & 0x3fu8).to_i32()
+    r[3] = (b[5] >> 2u8).to_i32()
+    r[4] = ((b[5] & 3u8).to_i32() << 4i32) | (b[6] >> 4u8).to_i32()
+    r[5] = ((b[6] & 15u8).to_i32() << 2i32) | (b[7] >> 6u8).to_i32()
+    r[6] = (b[7] & 0x3fu8).to_i32()
+    r[7] = (b[8] >> 2u8).to_i32()
+    r[8] = ((b[8] & 3u8).to_i32() << 4i32) | (b[9] >> 4u8).to_i32()
+    r[9] = ((b[9] & 15u8).to_i32() << 2i32) | (b[10] >> 6u8).to_i32()
+    r[10] = (b[10] & 0x3fu8).to_i32()
+    r[11] = (b[11] >> 2u8).to_i32()
+    r[12] = ((b[11] & 3u8).to_i32() << 4i32) | (b[12] >> 4u8).to_i32()
+    r[13] = ((b[12] & 15u8).to_i32() << 2i32) | (b[13] >> 6u8).to_i32()
+    r[14] = (b[13] & 0x3fu8).to_i32()
+    s[4] = b44_reconstruct(s[0], r[0], shift)
+    s[8] = b44_reconstruct(s[4], r[1], shift)
+    s[12] = b44_reconstruct(s[8], r[2], shift)
+    s[1] = b44_reconstruct(s[0], r[3], shift)
+    s[5] = b44_reconstruct(s[4], r[4], shift)
+    s[9] = b44_reconstruct(s[8], r[5], shift)
+    s[13] = b44_reconstruct(s[12], r[6], shift)
+    s[2] = b44_reconstruct(s[1], r[7], shift)
+    s[6] = b44_reconstruct(s[5], r[8], shift)
+    s[10] = b44_reconstruct(s[9], r[9], shift)
+    s[14] = b44_reconstruct(s[13], r[10], shift)
+    s[3] = b44_reconstruct(s[2], r[11], shift)
+    s[7] = b44_reconstruct(s[6], r[12], shift)
+    s[11] = b44_reconstruct(s[10], r[13], shift)
+    s[15] = b44_reconstruct(s[14], r[14], shift)
+    for i in 0..16u64 {
+        s[i] = b44_ordered_to_half_bits(s[i])
+    }
+}
+
+/// Expands a 3-byte B44a flat block into sixteen identical half bit patterns.
+priv fn b44_unpack3(b: [u8], mut s: [u16; 16]) {
+    let ordered: u16 = (b[0].to_u16() << 8u16) | b[1].to_u16()
+    let value: u16 = b44_ordered_to_half_bits(ordered)
+    for i in 0..16u64 {
+        s[i] = value
+    }
+}
+
+/// Appends one non-half channel as contiguous scanlines, matching the OpenEXR B44 stream.
+priv fn b44_append_raw_channel(
+    mut out: Vec<u8>, input: [u8], line_bytes: u64, chan_offset: u64, row_bytes: u64, height: u64,
+) {
+    let y: u64 = 0u64
+    while y < height {
+        let src: u64 = y * line_bytes + chan_offset
+        let k: u64 = 0u64
+        while k < row_bytes {
+            out.push(input[src + k])
+            k += 1u64
+        }
+        y += 1u64
+    }
+}
+
+/// Writes one contiguous raw channel plane back into the per-row interleaved block.
+priv fn b44_scatter_raw_channel(
+    mut out: Vec<u8>, input: [u8], at: u64, line_bytes: u64, chan_offset: u64, row_bytes: u64, height: u64,
+) {
+    let y: u64 = 0u64
+    while y < height {
+        let src: u64 = at + y * row_bytes
+        let dst: u64 = y * line_bytes + chan_offset
+        let k: u64 = 0u64
+        while k < row_bytes {
+            out[dst + k] = input[src + k]
+            k += 1u64
+        }
+        y += 1u64
+    }
+}
+
+/// B44 (.Standard) and B44a (.Flat) encode one block of half channels; other
+/// channel types are passed through as contiguous raw planes.
+priv fn b44_compress(input: [u8], channels: [Channel], width: u32, height: u32, mode: B44Mode) -> Vec<u8> fails { Error } {
+    for c in channels {
+        if c.is_subsampled() {
+            fail Error.Unsupported
+        }
+    }
+    let raw_size: u64 = block_raw_size(channels, width, height)?
+    if input.len() != raw_size {
+        fail Error.Malformed
+    }
+    let flat_fields: bool = match mode {
+        .Standard => false,
+        .Flat => true,
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw_size)
+    if raw_size == 0u64 {
+        return out
+    }
+    let line_bytes: u64 = block_raw_size(channels, width, 1u32)?
+    let w: u64 = width.to_u64()
+    let h: u64 = height.to_u64()
+    let chan_offset: u64 = 0u64
+    for c in channels {
+        let sample_bytes: u64 = c.pixel_type.byte_size()
+        let row_bytes: u64 = w * sample_bytes
+        match c.pixel_type {
+            .Half => {
+                let by: u64 = 0u64
+                while by < h {
+                    let bx: u64 = 0u64
+                    while bx < w {
+                        let s: [u16; 16] = [0u16; 16]
+                        for row in 0..4u64 {
+                            let y: u64 = by + row
+                            let sy: u64 = if y < h { y } else { h - 1u64 }
+                            for col in 0..4u64 {
+                                let x: u64 = bx + col
+                                let sx: u64 = if x < w { x } else { w - 1u64 }
+                                let off: u64 = sy * line_bytes + chan_offset + sx * sample_bytes
+                                let bits: u16 = std.bytes.load_u16_le(input, off)
+                                s[row * 4u64 + col] = if c.p_linear { b44_exp_lookup(bits) } else { bits }
+                            }
+                        }
+                        b44_pack_block(mut out, s, flat_fields, !c.p_linear)
+                        bx += 4u64
+                    }
+                    by += 4u64
+                }
+            },
+            .Uint => {
+                b44_append_raw_channel(mut out, input, line_bytes, chan_offset, row_bytes, h)
+            },
+            .Float => {
+                b44_append_raw_channel(mut out, input, line_bytes, chan_offset, row_bytes, h)
+            },
+        }
+        chan_offset += row_bytes
+    }
+    out
+}
+
+/// Decodes a B44/B44a block stream back to the per-row interleaved block layout.
+/// Flat 3-byte blocks are detected per block by their marker byte.
+priv fn b44_decompress(input: [u8], channels: [Channel], width: u32, height: u32) -> Vec<u8> fails { Error } {
+    for c in channels {
+        if c.is_subsampled() {
+            fail Error.Unsupported
+        }
+    }
+    let raw_size: u64 = block_raw_size(channels, width, height)?
+    let out: Vec<u8> = Vec.filled<u8>(raw_size, 0u8)
+    if raw_size == 0u64 {
+        if input.len() != 0u64 {
+            fail Error.Malformed
+        }
+        return out
+    }
+    let line_bytes: u64 = block_raw_size(channels, width, 1u32)?
+    let w: u64 = width.to_u64()
+    let h: u64 = height.to_u64()
+    let at: u64 = 0u64
+    let chan_offset: u64 = 0u64
+    for c in channels {
+        let sample_bytes: u64 = c.pixel_type.byte_size()
+        let row_bytes: u64 = w * sample_bytes
+        match c.pixel_type {
+            .Half => {
+                let by: u64 = 0u64
+                while by < h {
+                    let bx: u64 = 0u64
+                    while bx < w {
+                        if at > input.len() || input.len() - at < 3u64 {
+                            fail Error.Truncated
+                        }
+                        let s: [u16; 16] = [0u16; 16]
+                        if input[at + 2u64] >= 52u8 {
+                            let b: [u8] = input[at..at + 3u64]
+                            b44_unpack3(b, mut s)
+                            at += 3u64
+                        } else {
+                            if input.len() - at < 14u64 {
+                                fail Error.Truncated
+                            }
+                            let b: [u8] = input[at..at + 14u64]
+                            b44_unpack14(b, mut s)
+                            at += 14u64
+                        }
+                        if c.p_linear {
+                            for i in 0..16u64 {
+                                s[i] = b44_log_lookup(s[i])
+                            }
+                        }
+                        for row in 0..4u64 {
+                            let y: u64 = by + row
+                            if y < h {
+                                for col in 0..4u64 {
+                                    let x: u64 = bx + col
+                                    if x < w {
+                                        let v: u16 = s[row * 4u64 + col]
+                                        let dst: u64 = y * line_bytes + chan_offset + x * sample_bytes
+                                        out[dst] = (v & 0xffu16).to_u8()
+                                        out[dst + 1u64] = (v >> 8u16).to_u8()
+                                    }
+                                }
+                            }
+                        }
+                        bx += 4u64
+                    }
+                    by += 4u64
+                }
+            },
+            .Uint => {
+                let plane: u64 = row_bytes * h
+                if at > input.len() || plane > input.len() - at {
+                    fail Error.Truncated
+                }
+                b44_scatter_raw_channel(mut out, input, at, line_bytes, chan_offset, row_bytes, h)
+                at += plane
+            },
+            .Float => {
+                let plane: u64 = row_bytes * h
+                if at > input.len() || plane > input.len() - at {
+                    fail Error.Truncated
+                }
+                b44_scatter_raw_channel(mut out, input, at, line_bytes, chan_offset, row_bytes, h)
+                at += plane
+            },
+        }
+        chan_offset += row_bytes
+    }
+    if at != input.len() {
+        fail Error.Malformed
+    }
+    out
+}

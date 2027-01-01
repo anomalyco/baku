@@ -1,0 +1,444 @@
+//! Data-blocks computed by an installed host evaluator instead of stored keys.
+//!
+//! An object opts in with a BINDING_KEY byte property. The engine then asks the evaluator to
+//! refresh the data it owns whenever the scene frame changes or staged edits are flushed, and
+//! to sample deformed points inside an open shutter. The binding travels with the document,
+//! so a saved file, a render replica and an undo step all resolve to the same data.
+
+namespace ba_core.dom.frame_data
+
+/// Byte ID property on an object that owns evaluated data.
+pub const BINDING_KEY: str = "ba_actor"
+
+/// Byte ID property on an armature object holding evaluated actor bones.
+pub const ACTOR_BONES_KEY: str = "ba_actor_bones"
+
+/// Packed actor-bone override magic and version.
+pub const ACTOR_BONES_MAGIC: [u8; 4] = [66u8, 65u8, 66u8, 49u8]
+pub const ACTOR_BONES_VERSION: u32 = 1u32
+
+/// Byte ID property on a Scene storing packed BAEXTM01 extension provenance.
+pub const EXT_META_KEY: str = "ba_extensions"
+
+/// Armature-space bone matrices keyed by bone name.
+pub struct BoneMatrices {
+    pub map: Map<str, math.Mat4>
+}
+
+pub fn BoneMatrices.new() -> BoneMatrices {
+    BoneMatrices { map: Map.new<str, math.Mat4>() }
+}
+
+pub fn BoneMatrices.new_capacity(n: u64) -> BoneMatrices {
+    BoneMatrices { map: Map.with_capacity<str, math.Mat4>(n) }
+}
+
+pub fn BoneMatrices.len(b: BoneMatrices) -> u64 {
+    b.map.len()
+}
+
+pub fn BoneMatrices.is_empty(b: BoneMatrices) -> bool {
+    b.map.is_empty()
+}
+
+pub fn BoneMatrices.insert(mut b: BoneMatrices, name: str, m: math.Mat4) {
+    b.map.insert(name.clone(), m)
+}
+
+pub fn BoneMatrices.lookup(b: BoneMatrices, name: str) -> Option<math.Mat4> {
+    b.map.lookup_str(name)
+}
+
+pub fn BoneMatrices.contains(b: BoneMatrices, name: str) -> bool {
+    b.map.contains_str(name)
+}
+
+pub fn BoneMatrices.keys(b: BoneMatrices) -> Vec<str> {
+    let out = Vec.with_capacity<str>(b.map.len())
+    for k in b.map.keys_view() {
+        out.push(k.clone())
+    }
+    out
+}
+
+/// Deformed points per object address: mesh vertices or curve control points.
+pub struct DeformSample {
+    pub map: Map<u64, Vec<[f32; 3]>>
+}
+
+pub fn DeformSample.new() -> DeformSample {
+    DeformSample { map: Map.new<u64, Vec<[f32; 3]>>() }
+}
+
+pub fn DeformSample.len(s: DeformSample) -> u64 {
+    s.map.len()
+}
+
+pub fn DeformSample.is_empty(s: DeformSample) -> bool {
+    s.map.is_empty()
+}
+
+pub fn DeformSample.insert(mut s: DeformSample, target: u64, move points: Vec<[f32; 3]>) {
+    s.map.insert(target, move points)
+}
+
+pub fn DeformSample.lookup(s: DeformSample, target: u64) -> Option<Vec<[f32; 3]>> {
+    s.map.lookup(target)
+}
+
+/// Armature-space bone poses per armature object address.
+pub struct BoneSampleMap {
+    pub map: Map<u64, BoneMatrices>
+}
+
+pub fn BoneSampleMap.new() -> BoneSampleMap {
+    BoneSampleMap { map: Map.new<u64, BoneMatrices>() }
+}
+
+pub fn BoneSampleMap.len(s: BoneSampleMap) -> u64 {
+    s.map.len()
+}
+
+pub fn BoneSampleMap.is_empty(s: BoneSampleMap) -> bool {
+    s.map.is_empty()
+}
+
+pub fn BoneSampleMap.insert(mut s: BoneSampleMap, target: u64, move bones: BoneMatrices) {
+    s.map.insert(target, move bones)
+}
+
+pub fn BoneSampleMap.lookup(s: BoneSampleMap, target: u64) -> Option<BoneMatrices> {
+    s.map.lookup(target)
+}
+
+/// A binding byte payload extracted from a record.
+@derive(Eq, Show)
+pub struct FrameBinding {
+    pub bytes: Vec<u8>
+}
+
+pub fn FrameBinding.new() -> FrameBinding {
+    FrameBinding { bytes: Vec.new<u8>() }
+}
+
+pub fn FrameBinding.from_bytes(move bytes: Vec<u8>) -> FrameBinding {
+    FrameBinding { bytes: move bytes }
+}
+
+pub fn FrameBinding.len(b: FrameBinding) -> u64 {
+    b.bytes.len()
+}
+
+pub fn FrameBinding.is_empty(b: FrameBinding) -> bool {
+    b.bytes.is_empty()
+}
+
+pub fn FrameBinding.view(b: FrameBinding) -> [u8] from { b } {
+    b.bytes.view_of()
+}
+
+/// A pure value provider of pre-evaluated frame data, used by the non-effect defaults and
+/// stand-alone callers without a host FrameEvaluator service.
+pub struct FrameEvalProvider {
+    pub deform: Vec<DeformSample>
+    pub target_deform: Vec<DeformSample>
+    pub bones: BoneSampleMap
+    pub bones_for: BoneSampleMap
+}
+
+pub fn FrameEvalProvider.empty() -> FrameEvalProvider {
+    FrameEvalProvider {
+        deform: Vec.new<DeformSample>(),
+        target_deform: Vec.new<DeformSample>(),
+        bones: BoneSampleMap.new(),
+        bones_for: BoneSampleMap.new(),
+    }
+}
+
+pub fn FrameEvalProvider.with_frames(move deform: Vec<DeformSample>) -> FrameEvalProvider {
+    FrameEvalProvider {
+        deform: move deform,
+        target_deform: Vec.new<DeformSample>(),
+        bones: BoneSampleMap.new(),
+        bones_for: BoneSampleMap.new(),
+    }
+}
+
+/// The frame evaluator service: brings bound data up to date and samples deformed points
+/// and armature-space bone poses. The default produces no host data.
+pub service FrameEvaluator default EmptyFrameEvaluator {
+    fn sample(blend: ba_blend.Blend, frames: [f32]) -> Result<Vec<DeformSample>, ba_core.dom.ShimError>
+    fn sample_targets(blend: ba_blend.Blend, targets: [u64], frames: [f32]) -> Result<Vec<DeformSample>, ba_core.dom.ShimError>
+    fn sample_bones(blend: ba_blend.Blend, frame: f32) -> BoneSampleMap
+    fn sample_bones_for(blend: ba_blend.Blend, targets: [u64], frame: f32) -> BoneSampleMap
+}
+
+priv fn fd_empty_samples(n: u64) -> Vec<DeformSample> {
+    let out = Vec.with_capacity<DeformSample>(n)
+    let i = 0u64
+    while i < n {
+        out.push(DeformSample.new())
+        i = i + 1u64
+    }
+    out
+}
+
+/// Default evaluator layer: a scene with no host extensions has no extra data to report.
+pub layer EmptyFrameEvaluator: FrameEvaluator {
+    fn sample(_blend: ba_blend.Blend, frames: [f32]) -> Result<Vec<DeformSample>, ba_core.dom.ShimError> {
+        .Ok(fd_empty_samples(frames.len()))
+    }
+    fn sample_targets(_blend: ba_blend.Blend, _targets: [u64], frames: [f32]) -> Result<Vec<DeformSample>, ba_core.dom.ShimError> {
+        .Ok(fd_empty_samples(frames.len()))
+    }
+    fn sample_bones(_blend: ba_blend.Blend, _frame: f32) -> BoneSampleMap {
+        BoneSampleMap.new()
+    }
+    fn sample_bones_for(_blend: ba_blend.Blend, _targets: [u64], _frame: f32) -> BoneSampleMap {
+        BoneSampleMap.new()
+    }
+}
+
+priv fn fd_idprop_bytes(record: ba_blend.Value, key: str) -> Option<Vec<u8>> {
+    let fields = ["id.system_properties", "id.properties"]
+    let fi = 0u64
+    while fi < 2u64 {
+        let field = fields[fi]
+        if record.follow(field) is .Some(root) {
+            if root.ty_eq("IDProperty") {
+                for item in root.list("data.group") {
+                    if item.string("name") == key {
+                        let len_raw = item.int("len")
+                        if len_raw >= 0i64 {
+                            let len = len_raw.to_u64()
+                            if item.data_bytes("data.pointer") is .Some(raw) {
+                                if len <= raw.len() {
+                                    return .Some(raw[0u64..len].to_vec())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        fi = fi + 1u64
+    }
+    .None
+}
+
+/// The binding bytes of one object record.
+pub fn binding(raw: ba_blend.Value) -> Option<Vec<u8>> {
+    fd_idprop_bytes(raw, BINDING_KEY)
+}
+
+/// The packed BAEXTM01 extension provenance bytes of one Scene record.
+pub fn ext_meta(scene: ba_blend.Value) -> Option<Vec<u8>> {
+    fd_idprop_bytes(scene, EXT_META_KEY)
+}
+
+/// The packed BAB1 actor-bone override bytes of one Object record.
+pub fn actor_bones(object: ba_blend.Value) -> Option<Vec<u8>> {
+    fd_idprop_bytes(object, ACTOR_BONES_KEY)
+}
+
+/// The owned binding payload of one object record.
+pub fn binding_owned(raw: ba_blend.Value) -> Option<FrameBinding> {
+    match binding(raw) {
+        .Some(bs) => .Some(FrameBinding.from_bytes(bs)),
+        .None => .None,
+    }
+}
+
+/// Convert a 4x4 matrix to a row-major 3x4 affine (BEV2 world_mat3x4 order).
+pub fn mat4_to_row3x4(m: math.Mat4) -> [f32; 12] {
+    ba_core.mat4_to_affine12(m)
+}
+
+/// Convert a row-major 3x4 affine to a 4x4 matrix.
+pub fn mat4_from_row3x4(a: [f32; 12]) -> math.Mat4 {
+    ba_core.mat4_from_affine12(a)
+}
+
+/// Encode actor bones (BAB1, version 1): names and armature-space row-major 3x4 matrices in
+/// little-endian order.
+pub fn encode_actor_bones(bones: [(str, [f32; 12])]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(12u64 + bones.len() * 48u64)
+    out.push_bytes(ACTOR_BONES_MAGIC)
+    ba_core.push_u32_le(mut out, ACTOR_BONES_VERSION)
+    ba_core.push_u32_le(mut out, bones.len().to_u32())
+    let i = 0u64
+    while i < bones.len() {
+        let name = bones[i].0
+        ba_core.push_u32_le(mut out, name.len().to_u32())
+        out.push_str(name)
+        let matrix = bones[i].1
+        let k = 0u64
+        while k < 12u64 {
+            ba_core.push_f32_le(mut out, matrix[k])
+            k = k + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Encode a bone-name map deterministically as BAB1 bytes.
+pub fn encode_bone_matrices(bones: BoneMatrices) -> Vec<u8> {
+    let names = Vec.with_capacity<str>(bones.map.len())
+    for name in bones.map.keys_view() {
+        names.push(name.clone())
+    }
+    ba_core.sort_strs(mut names)
+    let rows = Vec.with_capacity<(str, [f32; 12])>(names.len())
+    for name in names {
+        let m = match bones.lookup(name) {
+            .Some(v) => v,
+            .None => math.Mat4.IDENTITY,
+        }
+        rows.push((name.clone(), mat4_to_row3x4(m)))
+    }
+    encode_actor_bones(rows)
+}
+
+priv fn fd_take_bytes(bytes: [u8], mut at: u64, n: u64) -> Result<[u8], ba_core.dom.ShimError> from { bytes } {
+    if at > bytes.len() || n > bytes.len() - at {
+        return .Err(ba_core.dom.ShimError.invalid("truncated ba_actor_bones"))
+    }
+    let end = at + n
+    let slice = bytes[at..end]
+    at = end
+    .Ok(slice)
+}
+
+/// Decode BAB1 actor-bone override bytes to armature-space matrices.
+pub fn decode_actor_bones(bytes: [u8]) -> Result<BoneMatrices, ba_core.dom.ShimError> {
+    let at = 0u64
+    let header = match fd_take_bytes(bytes, mut at, 12u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if !ba_core.bytes_eq(header[0u64..4u64], ACTOR_BONES_MAGIC) {
+        return .Err(ba_core.dom.ShimError.invalid("invalid ba_actor_bones magic"))
+    }
+    let version = ba_core.load_u32_le(header, 4u64)
+    if version != ACTOR_BONES_VERSION {
+        return .Err(ba_core.dom.ShimError.unsupported("unsupported ba_actor_bones version ${version}"))
+    }
+    let count = ba_core.load_u32_le(header, 8u64).to_u64()
+    if count > bytes.len() / 16u64 {
+        return .Err(ba_core.dom.ShimError.invalid("invalid ba_actor_bones count"))
+    }
+    let out = BoneMatrices.new_capacity(count)
+    let i = 0u64
+    while i < count {
+        let len_raw = match fd_take_bytes(bytes, mut at, 4u64) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let len = ba_core.load_u32_le(len_raw, 0u64).to_u64()
+        let name_raw = match fd_take_bytes(bytes, mut at, len) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let name = match ba_core.str_from_utf8(name_raw) {
+            .Ok(s) => s,
+            .Err(_) => return .Err(ba_core.dom.ShimError.invalid("invalid ba_actor_bones name")),
+        }
+        let raw = match fd_take_bytes(bytes, mut at, 48u64) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let row = [0.0f32; 12]
+        let k = 0u64
+        while k < 12u64 {
+            row[k] = ba_core.load_f32_le(raw, k * 4u64)
+            if !std.f32.is_finite(row[k]) {
+                return .Err(ba_core.dom.ShimError.invalid("non-finite ba_actor_bones matrix"))
+            }
+            k = k + 1u64
+        }
+        if out.contains(name) {
+            return .Err(ba_core.dom.ShimError.invalid("duplicate ba_actor_bones bone ${name}"))
+        }
+        out.insert(name, mat4_from_row3x4(row))
+        i = i + 1u64
+    }
+    if at != bytes.len() {
+        return .Err(ba_core.dom.ShimError.invalid("trailing bytes in ba_actor_bones"))
+    }
+    .Ok(out)
+}
+
+/// Whether any object in the document carries a binding property.
+pub fn has_bindings(blend: ba_blend.Blend) -> bool {
+    for object in blend.ids("OB") {
+        if binding(object) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+/// Sample evaluator-owned bone poses at frame for every bound armature.
+pub fn sample_bones(blend: ba_blend.Blend, frame: f32) -> BoneSampleMap {
+    let _ = blend
+    let _ = frame
+    BoneSampleMap.new()
+}
+
+/// Sample bone poses through a supplied provider.
+pub fn sample_bones_with(provider: FrameEvalProvider, blend: ba_blend.Blend, frame: f32) -> BoneSampleMap {
+    if !std.f32.is_finite(frame) || !has_bindings(blend) {
+        return BoneSampleMap.new()
+    }
+    provider.bones.clone()
+}
+
+/// Sample evaluator-owned bone poses at frame for the requested armatures.
+pub fn sample_bones_for(blend: ba_blend.Blend, targets: [u64], frame: f32) -> BoneSampleMap {
+    let _ = blend
+    let _ = targets
+    let _ = frame
+    BoneSampleMap.new()
+}
+
+/// Sample bone poses for requested armatures through a supplied provider.
+pub fn sample_bones_for_with(provider: FrameEvalProvider, blend: ba_blend.Blend, targets: [u64], frame: f32) -> BoneSampleMap {
+    if !std.f32.is_finite(frame) || !has_bindings(blend) || targets.is_empty() {
+        return BoneSampleMap.new()
+    }
+    provider.bones_for.clone()
+}
+
+/// Sample every bound object at each of frames, or nothing when the document has none.
+pub fn sample(blend: ba_blend.Blend, frames: [f32]) -> Result<Vec<DeformSample>, ba_core.dom.ShimError> {
+    if !has_bindings(blend) {
+        return .Ok(fd_empty_samples(frames.len()))
+    }
+    .Err(ba_core.dom.ShimError.invalid("the scene has bound extension data but this process hosts no extensions"))
+}
+
+/// Sample every bound object through a supplied provider.
+pub fn sample_with(provider: FrameEvalProvider, blend: ba_blend.Blend, frames: [f32]) -> Result<Vec<DeformSample>, ba_core.dom.ShimError> {
+    let _ = frames
+    if !has_bindings(blend) {
+        return .Ok(fd_empty_samples(frames.len()))
+    }
+    .Ok(provider.deform.clone())
+}
+
+/// Sample only the bound objects owning any address in targets at each of frames.
+pub fn sample_targets(blend: ba_blend.Blend, targets: [u64], frames: [f32]) -> Result<Vec<DeformSample>, ba_core.dom.ShimError> {
+    let _ = blend
+    let _ = targets
+    .Ok(fd_empty_samples(frames.len()))
+}
+
+/// Sample requested targets through a supplied provider.
+pub fn sample_targets_with(provider: FrameEvalProvider, blend: ba_blend.Blend, targets: [u64], frames: [f32]) -> Result<Vec<DeformSample>, ba_core.dom.ShimError> {
+    let _ = frames
+    if targets.is_empty() || !has_bindings(blend) {
+        return .Ok(fd_empty_samples(frames.len()))
+    }
+    .Ok(provider.target_deform.clone())
+}

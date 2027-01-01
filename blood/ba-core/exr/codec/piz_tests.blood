@@ -1,0 +1,455 @@
+namespace ba_core.exr
+
+priv fn words_to_bytes(words: [u16]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(words.len() * 2u64)
+    for w in words {
+        out.push((w & 0xffu16).to_u8())
+        out.push((w >> 8u16).to_u8())
+    }
+    out
+}
+
+priv fn bytes_to_words(bytes: [u8]) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(bytes.len() / 2u64)
+    let i = 0u64
+    while i + 1u64 < bytes.len() {
+        out.push(bytes[i].to_u16() | (bytes[i + 1u64].to_u16() << 8u16))
+        i += 2u64
+    }
+    out
+}
+
+priv fn words_equal(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn piz_roundtrip(raw: [u8]) -> bool {
+    try {
+        let compressed = piz_compress(raw)?
+        let decoded = piz_decompress(compressed.view_of(), raw.len())?
+        std.bytes.eq(decoded.view_of(), raw)
+    } catch {
+        Error.Truncated => false,
+        Error.Malformed => false,
+        Error.Unsupported => false,
+        Error.Overflow => false,
+        Error.LimitExceeded { .. } => false,
+        Error.InvalidMagic => false,
+        Error.InvalidVersion => false,
+        Error.InvalidAttribute => false,
+        Error.MissingAttribute => false,
+        Error.InvalidChannel => false,
+        Error.InvalidChunk => false,
+        Error.InvalidTile => false,
+        Error.CompressedSize => false,
+    }
+}
+
+priv fn piz_decompress_ok(input: [u8], raw_size: u64) -> bool {
+    try {
+        let _ = piz_decompress(input, raw_size)?
+        true
+    } catch {
+        Error.Truncated => false,
+        Error.Malformed => false,
+        Error.Unsupported => false,
+        Error.Overflow => false,
+        Error.LimitExceeded { .. } => false,
+        Error.InvalidMagic => false,
+        Error.InvalidVersion => false,
+        Error.InvalidAttribute => false,
+        Error.MissingAttribute => false,
+        Error.InvalidChannel => false,
+        Error.InvalidChunk => false,
+        Error.InvalidTile => false,
+        Error.CompressedSize => false,
+    }
+}
+
+priv fn piz_compress_ok(input: [u8]) -> bool {
+    try {
+        let _ = piz_compress(input)?
+        true
+    } catch {
+        Error.Truncated => false,
+        Error.Malformed => false,
+        Error.Unsupported => false,
+        Error.Overflow => false,
+        Error.LimitExceeded { .. } => false,
+        Error.InvalidMagic => false,
+        Error.InvalidVersion => false,
+        Error.InvalidAttribute => false,
+        Error.MissingAttribute => false,
+        Error.InvalidChannel => false,
+        Error.InvalidChunk => false,
+        Error.InvalidTile => false,
+        Error.CompressedSize => false,
+    }
+}
+
+priv fn huf_decompress_ok(input: [u8], expected: u64) -> bool {
+    try {
+        let _ = huf_decompress(input, expected)?
+        true
+    } catch {
+        Error.Truncated => false,
+        Error.Malformed => false,
+        Error.Unsupported => false,
+        Error.Overflow => false,
+        Error.LimitExceeded { .. } => false,
+        Error.InvalidMagic => false,
+        Error.InvalidVersion => false,
+        Error.InvalidAttribute => false,
+        Error.MissingAttribute => false,
+        Error.InvalidChannel => false,
+        Error.InvalidChunk => false,
+        Error.InvalidTile => false,
+        Error.CompressedSize => false,
+    }
+}
+
+priv fn wave_roundtrip(words: Vec<u16>, nx: u64, ox: u64, ny: u64, oy: u64, mx: u16) -> bool {
+    let work = words.clone()
+    wavelet_encode(mut work, nx, ox, ny, oy, mx)
+    wavelet_decode(mut work, nx, ox, ny, oy, mx)
+    words_equal(words.view_of(), work.view_of())
+}
+
+test "wavelet round-trips an odd 14-bit grid" {
+    let words = Vec.filled(35u64, 0u16)
+    for i in 0..35u64 {
+        words[i] = ((i * 37u64 + 11u64) % 2000u64).to_u16()
+    }
+    assert wave_roundtrip(words, 7u64, 1u64, 5u64, 7u64, 2000u16)
+}
+
+test "wavelet round-trips a full 16-bit modulo grid" {
+    let words = Vec.filled(99u64, 0u16)
+    for i in 0..99u64 {
+        words[i] = ((i * 7919u64 + 65521u64) & 65535u64).to_u16()
+    }
+    assert wave_roundtrip(words, 11u64, 1u64, 9u64, 11u64, 65535u16)
+}
+
+test "wavelet handles an odd height and width in 16-bit mode" {
+    let words = Vec.filled(63u64, 0u16)
+    for i in 0..63u64 {
+        words[i] = ((i * 104729u64 + 12345u64) & 65535u64).to_u16()
+    }
+    assert wave_roundtrip(words, 9u64, 1u64, 7u64, 9u64, 16384u16)
+}
+
+test "wavelet transforms strided 16-bit planes independently" {
+    let count = 9u64 * 6u64 * 2u64
+    let words = Vec.filled(count, 0u16)
+    for i in 0..count {
+        words[i] = ((i * 40503u64 + 7u64) & 65535u64).to_u16()
+    }
+    let work = words.clone()
+    wavelet_encode(mut work, 9u64, 2u64, 6u64, 18u64, 65535u16)
+    wavelet_decode(mut work, 9u64, 2u64, 6u64, 18u64, 65535u16)
+    assert words_equal(words.view_of(), work.view_of())
+}
+
+test "wavelet transforms strided 14-bit planes independently" {
+    let count = 8u64 * 8u64 * 2u64
+    let words = Vec.filled(count, 0u16)
+    for i in 0..count {
+        words[i] = ((i * 131u64 + 17u64) % 16384u64).to_u16()
+    }
+    let work = words.clone()
+    wavelet_encode(mut work, 8u64, 2u64, 8u64, 16u64, 16383u16)
+    wavelet_decode(mut work, 8u64, 2u64, 8u64, 16u64, 16383u16)
+    assert words_equal(words.view_of(), work.view_of())
+}
+
+test "14-bit lifting pairs invert across the 14-bit range" {
+    let pairs: [u64; 12] = [0, 1, 2, 17, 255, 256, 4095, 4096, 8191, 10000, 16382, 16383]
+    let ok = true
+    for i in 0..pairs.len() {
+        for j in 0..pairs.len() {
+            let a = pairs[i].to_u16()
+            let b = pairs[j].to_u16()
+            let (l, h) = wenc14(a, b)
+            let (aa, bb) = wdec14(l, h)
+            if aa != a || bb != b { ok = false }
+        }
+    }
+    assert ok
+}
+
+test "modulo lifting pairs invert across all 16-bit values" {
+    let pairs: [u64; 16] = [0, 1, 2, 7, 255, 256, 4095, 16383, 16384, 32767, 32768, 49151, 65533, 65534, 65535, 12345]
+    let ok = true
+    for i in 0..pairs.len() {
+        for j in 0..pairs.len() {
+            let a = pairs[i].to_u16()
+            let b = pairs[j].to_u16()
+            let (l, h) = wenc16(a, b)
+            let (aa, bb) = wdec16(l, h)
+            if aa != a || bb != b { ok = false }
+        }
+    }
+    assert ok
+}
+
+test "piz round-trips an all-zero block and shrinks it" {
+    let raw = Vec.filled(2048u64, 0u8)
+    assert piz_roundtrip(raw.view_of())
+    let compressed = piz_compress(raw.view_of())?
+    assert compressed.len() < 64u64
+}
+
+test "piz round-trips a constant half block" {
+    let words = Vec.filled(1024u64, 0x3c00u16)
+    let raw = words_to_bytes(words.view_of())
+    assert piz_roundtrip(raw.view_of())
+}
+
+test "piz round-trips a single 16-bit value" {
+    let raw: [u8] = b"\x34\x12"
+    assert piz_roundtrip(raw)
+    let max_raw: [u8] = b"\xff\xff"
+    assert piz_roundtrip(max_raw)
+}
+
+test "piz round-trips a single zero word" {
+    let raw: [u8] = b"\x00\x00"
+    assert piz_roundtrip(raw)
+}
+
+test "piz round-trips a gradient block" {
+    let words = Vec.filled(1024u64, 0u16)
+    for y in 0..32u64 {
+        for x in 0..32u64 {
+            words[y * 32u64 + x] = (x * 17u64 + y * 29u64 + 3u64).to_u16()
+        }
+    }
+    let raw = words_to_bytes(words.view_of())
+    assert piz_roundtrip(raw.view_of())
+}
+
+test "piz round-trips a deterministic random block" {
+    let words = Vec.filled(777u64, 0u16)
+    let state = 0x1234_5678u32
+    for i in 0..777u64 {
+        state = ((state.to_u64() * 1664525u64 + 1013904223u64) & 0xffff_ffffu64).to_u32()
+        words[i] = (state >> 16u32).to_u16()
+    }
+    let raw = words_to_bytes(words.view_of())
+    assert piz_roundtrip(raw.view_of())
+}
+
+test "piz round-trips an odd-sized mixed half float uint block" {
+    let width = 13u64
+    let height = 7u64
+    let raw = Vec.with_capacity<u8>(width * height * 10u64)
+    for y in 0..height {
+        for x in 0..width {
+            let half = ((x * 5u64 + y * 3u64) & 0xffffu64).to_u16()
+            raw.push((half & 0xffu16).to_u8())
+            raw.push((half >> 8u16).to_u8())
+            let float_bits = (x.to_u32() << 16u32) | (y.to_u32() << 8u32) | (x ^ y).to_u32()
+            raw.push((float_bits & 0xffu32).to_u8())
+            raw.push(((float_bits >> 8u32) & 0xffu32).to_u8())
+            raw.push(((float_bits >> 16u32) & 0xffu32).to_u8())
+            raw.push((float_bits >> 24u32).to_u8())
+            let uint_bits = x.to_u32() * 1000u32 + y.to_u32() * 100u32 + 7u32
+            raw.push((uint_bits & 0xffu32).to_u8())
+            raw.push(((uint_bits >> 8u32) & 0xffu32).to_u8())
+            raw.push(((uint_bits >> 16u32) & 0xffu32).to_u8())
+            raw.push((uint_bits >> 24u32).to_u8())
+        }
+    }
+    assert piz_roundtrip(raw.view_of())
+}
+
+test "piz round-trips an odd word count" {
+    let words = Vec.filled(35u64, 0u16)
+    for i in 0..35u64 {
+        words[i] = ((i * 257u64 + 19u64) & 0xffffu64).to_u16()
+    }
+    let raw = words_to_bytes(words.view_of())
+    assert piz_roundtrip(raw.view_of())
+}
+
+test "piz round-trips more than 16384 distinct words in modulo mode" {
+    let words = Vec.filled(18000u64, 0u16)
+    for i in 0..18000u64 {
+        words[i] = ((i * 3u64) & 0xffffu64).to_u16()
+    }
+    words[17999] = 0xffffu16
+    let raw = words_to_bytes(words.view_of())
+    assert piz_roundtrip(raw.view_of())
+}
+
+test "piz round-trips an empty block" {
+    let raw: [u8] = []
+    let compressed = piz_compress(raw)?
+    let decoded = piz_decompress(compressed.view_of(), 0u64)?
+    assert decoded.len() == 0u64
+}
+
+test "piz rejects an odd byte count on encode" {
+    let raw: [u8] = b"\x01\x02\x03"
+    assert !piz_compress_ok(raw)
+}
+
+test "piz emits a well-formed bitmap and huffman header" {
+    let words = Vec.filled(64u64, 0u16)
+    for i in 0..64u64 { words[i] = (i * 13u64 + 1u64).to_u16() }
+    let raw = words_to_bytes(words.view_of())
+    let compressed = piz_compress(raw.view_of())?
+    assert compressed.len() > 28u64
+    let min_nz = std.bytes.load_u16_le(compressed.view_of(), 0u64).to_u64()
+    let max_nz = std.bytes.load_u16_le(compressed.view_of(), 2u64).to_u64()
+    assert min_nz < 8192u64
+    assert max_nz < 8192u64
+    let pos = 4u64 + (if min_nz <= max_nz { max_nz - min_nz + 1u64 } else { 0u64 })
+    let huf_len = std.bytes.load_u32_le(compressed.view_of(), pos).to_u64()
+    assert pos + 4u64 + huf_len == compressed.len()
+    let huf_off = pos + 4u64
+    let im = std.bytes.load_u32_le(compressed.view_of(), huf_off)
+    let iM = std.bytes.load_u32_le(compressed.view_of(), huf_off + 4u64)
+    let table_len = std.bytes.load_u32_le(compressed.view_of(), huf_off + 8u64).to_u64()
+    let nbits = std.bytes.load_u32_le(compressed.view_of(), huf_off + 12u64).to_u64()
+    let reserved = std.bytes.load_u32_le(compressed.view_of(), huf_off + 16u64)
+    assert im <= iM
+    assert iM < 65537u32
+    assert reserved == 0u32
+    assert huf_off + 20u64 + table_len <= compressed.len()
+    let data_len = (nbits + 7u64) >> 3u64
+    assert huf_off + 20u64 + table_len + data_len == compressed.len()
+}
+
+test "huffman round-trips zero and nonzero runs" {
+    let words = Vec.filled(1024u64, 0u16)
+    for i in 0..12u64 { words[i] = 7u16 }
+    for i in 500..520u64 { words[i] = 65535u16 }
+    let encoded = huf_compress(words.view_of())?
+    let decoded = huf_decompress(encoded.view_of(), words.len())?
+    assert words_equal(words.view_of(), decoded.view_of())
+}
+
+test "huffman shrinks a long single-symbol run" {
+    let words = Vec.filled(4096u64, 0u16)
+    let encoded = huf_compress(words.view_of())?
+    assert encoded.len() < 256u64
+    let decoded = huf_decompress(encoded.view_of(), words.len())?
+    assert words_equal(words.view_of(), decoded.view_of())
+}
+
+test "piz decompress rejects truncated headers and payloads" {
+    let words = Vec.filled(128u64, 0u16)
+    for i in 0..128u64 { words[i] = (i * 91u64 + 5u64).to_u16() }
+    let raw = words_to_bytes(words.view_of())
+    let compressed = piz_compress(raw.view_of())?
+    assert !piz_decompress_ok(compressed.view_of()[..0u64], raw.len())
+    assert !piz_decompress_ok(compressed.view_of()[..3u64], raw.len())
+    let cut = compressed.len() - 1u64
+    assert !piz_decompress_ok(compressed.view_of()[..cut], raw.len())
+    let half = compressed.len() / 2u64
+    assert !piz_decompress_ok(compressed.view_of()[..half], raw.len())
+}
+
+test "piz decompress rejects an out-of-range bitmap header" {
+    let bad: [u8] = b"\x00\x00\x00\x20\x00\x00\x00\x00"
+    assert !piz_decompress_ok(bad, 4u64)
+    let bad_min: [u8] = b"\x00\x20\x00\x00\x00\x00\x00\x00"
+    assert !piz_decompress_ok(bad_min, 4u64)
+}
+
+test "piz decompress rejects a corrupt huffman length" {
+    let words = Vec.filled(64u64, 0u16)
+    for i in 0..64u64 { words[i] = (i * 11u64 + 1u64).to_u16() }
+    let raw = words_to_bytes(words.view_of())
+    let compressed = piz_compress(raw.view_of())?
+    let min_nz = std.bytes.load_u16_le(compressed.view_of(), 0u64).to_u64()
+    let max_nz = std.bytes.load_u16_le(compressed.view_of(), 2u64).to_u64()
+    let pos = 4u64 + (if min_nz <= max_nz { max_nz - min_nz + 1u64 } else { 0u64 })
+    let corrupted = compressed.clone()
+    corrupted[pos] = 0xffu8
+    corrupted[pos + 1u64] = 0xffu8
+    corrupted[pos + 2u64] = 0xffu8
+    corrupted[pos + 3u64] = 0xffu8
+    assert !piz_decompress_ok(corrupted.view_of(), raw.len())
+}
+
+test "piz decompress rejects corrupt huffman header fields" {
+    let words = Vec.filled(64u64, 0u16)
+    for i in 0..64u64 { words[i] = (i * 17u64 + 3u64).to_u16() }
+    let raw = words_to_bytes(words.view_of())
+    let compressed = piz_compress(raw.view_of())?
+    let min_nz = std.bytes.load_u16_le(compressed.view_of(), 0u64).to_u64()
+    let max_nz = std.bytes.load_u16_le(compressed.view_of(), 2u64).to_u64()
+    let pos = 4u64 + (if min_nz <= max_nz { max_nz - min_nz + 1u64 } else { 0u64 })
+    let huf_off = pos + 4u64
+    let reserved_bad = compressed.clone()
+    reserved_bad[huf_off + 16u64] = 1u8
+    assert !piz_decompress_ok(reserved_bad.view_of(), raw.len())
+    let order_bad = compressed.clone()
+    order_bad[huf_off] = 5u8
+    order_bad[huf_off + 4u64] = 4u8
+    assert !piz_decompress_ok(order_bad.view_of(), raw.len())
+    let table_bad = compressed.clone()
+    table_bad[huf_off + 8u64] = 0xffu8
+    table_bad[huf_off + 9u64] = 0xffu8
+    table_bad[huf_off + 10u64] = 0xffu8
+    table_bad[huf_off + 11u64] = 0xffu8
+    assert !piz_decompress_ok(table_bad.view_of(), raw.len())
+}
+
+test "piz decompress rejects wrong raw sizes" {
+    let words = Vec.filled(64u64, 0u16)
+    for i in 0..64u64 { words[i] = (i * 19u64 + 2u64).to_u16() }
+    let raw = words_to_bytes(words.view_of())
+    let compressed = piz_compress(raw.view_of())?
+    assert !piz_decompress_ok(compressed.view_of(), raw.len() - 2u64)
+    assert !piz_decompress_ok(compressed.view_of(), raw.len() + 2u64)
+    assert !piz_decompress_ok(compressed.view_of(), raw.len() + 1u64)
+    assert !piz_decompress_ok(compressed.view_of(), 0x4000_0000u64)
+}
+
+test "huffman decompress rejects truncated and malformed streams" {
+    let short: [u8] = b"\x00\x00\x00\x00"
+    assert !huf_decompress_ok(short, 1u64)
+    let empty_table: [u8] = b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert !huf_decompress_ok(empty_table, 1u64)
+    let overrun: [u8] = b"\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0"
+    assert !huf_decompress_ok(overrun, 2u64)
+}
+
+test "huffman decompress rejects a truncated bitstream" {
+    let words = Vec.filled(64u64, 0u16)
+    for i in 0..64u64 { words[i] = (i * 23u64 + 7u64).to_u16() }
+    let encoded = huf_compress(words.view_of())?
+    let truncated = encoded.view_of()[..encoded.len() - 1u64]
+    assert !huf_decompress_ok(truncated, words.len())
+}
+
+test "huffman decompress rejects trailing bytes and bit count mismatches" {
+    let words = Vec.filled(48u64, 0u16)
+    for i in 0..48u64 { words[i] = (i * 31u64 + 9u64).to_u16() }
+    let encoded = huf_compress(words.view_of())?
+    let trailing = encoded.clone()
+    trailing.push(0u8)
+    assert !huf_decompress_ok(trailing.view_of(), words.len())
+    let bad_bits = encoded.clone()
+    let nbits = std.bytes.load_u32_le(bad_bits.view_of(), 12u64)
+    let new_bits = nbits + 1u32
+    let raw_bytes: [u8] = [
+        (new_bits & 0xffu32).to_u8(),
+        ((new_bits >> 8u32) & 0xffu32).to_u8(),
+        ((new_bits >> 16u32) & 0xffu32).to_u8(),
+        (new_bits >> 24u32).to_u8(),
+    ]
+    bad_bits[12] = raw_bytes[0]
+    bad_bits[13] = raw_bytes[1]
+    bad_bits[14] = raw_bytes[2]
+    bad_bits[15] = raw_bytes[3]
+    assert !huf_decompress_ok(bad_bits.view_of(), words.len())
+}

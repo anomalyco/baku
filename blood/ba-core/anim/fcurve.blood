@@ -1,0 +1,1131 @@
+namespace ba_core.anim
+
+// Blender-compatible F-Curve evaluation.
+//
+// Mirrors `fcurve_eval_keyframes()`, `fcurve_eval_samples()`, the Bezier time
+// solver and the Cycles modifier from Blender 5.3 (`fcurve.cc` and
+// `fmodifier.cc`). Arithmetic is deliberately kept in `f32`/`f64` in the same
+// order as the reference implementation so that borderline roots and easing
+// values stay bit-compatible.
+
+priv const afc_fcurve_mod_off: i32 = 64i32
+priv const afc_fcurve_int_values: i32 = 2048i32
+priv const afc_fcurve_discrete_values: i32 = 4096i32
+
+priv const afc_fcurve_extrapolate_constant: i32 = 0i32
+
+priv const afc_bezt_ipo_const: u8 = 0u8
+priv const afc_bezt_ipo_lin: u8 = 1u8
+priv const afc_bezt_ipo_bez: u8 = 2u8
+priv const afc_bezt_ipo_back: u8 = 3u8
+priv const afc_bezt_ipo_bounce: u8 = 4u8
+priv const afc_bezt_ipo_circ: u8 = 5u8
+priv const afc_bezt_ipo_cubic: u8 = 6u8
+priv const afc_bezt_ipo_elastic: u8 = 7u8
+priv const afc_bezt_ipo_expo: u8 = 8u8
+priv const afc_bezt_ipo_quad: u8 = 9u8
+priv const afc_bezt_ipo_quart: u8 = 10u8
+priv const afc_bezt_ipo_quint: u8 = 11u8
+priv const afc_bezt_ipo_sine: u8 = 12u8
+
+priv const afc_bezt_ipo_ease_in: u8 = 1u8
+priv const afc_bezt_ipo_ease_out: u8 = 2u8
+priv const afc_bezt_ipo_ease_in_out: u8 = 3u8
+
+priv const afc_fcm_extrapolate_cyclic_offset: i32 = 2i32
+priv const afc_fcm_extrapolate_mirror: i32 = 3i32
+
+priv const afc_fmodifier_flag_rangerestrict: i32 = 16i32
+priv const afc_fmodifier_flag_useinfluence: i32 = 32i32
+
+priv const afc_pow_min: f32 = 0.0009765625f32
+priv const afc_pow_scale: f32 = 1.0009775161743164f32
+
+/// Evaluate an F-Curve at `frame`.
+///
+/// The frame is first passed through the Cycles modifier (when present and
+/// enabled), evaluated against the Bezier/sampled curve, and finally adjusted
+/// by the modifier's value offset and the integer-value flag.
+pub fn fcurve_evaluate(curve: ba_blend.FCurve, frame: f32) -> Result<f32, ba_core.Error> {
+    return fcurve_evaluate_with(curve, frame, [])
+}
+
+/// [`fcurve_evaluate`] followed by the curve's Noise value modifiers, which
+/// run before integer rounding (`evaluate_fcurve_ex()`).
+pub fn fcurve_evaluate_with(
+    curve: ba_blend.FCurve,
+    frame: f32,
+    noise: [Noise],
+) -> Result<f32, ba_core.Error> {
+    afc_validate(curve, frame)?
+    let keys = curve.keyframes.view_of()
+    if keys.len() == 0u64 {
+        let value = 0.0f32
+        if (curve.flag & afc_fcurve_mod_off) == 0i32 && noise.len() != 0u64 {
+            value = evaluate_value(noise, value, frame)
+            if (curve.flag & afc_fcurve_int_values) != 0i32 {
+                value = std.f32.floor(value + 0.5f32)
+            }
+        }
+        return .Ok(value)
+    }
+
+    let cycles_active = (curve.cycles is .Some(_)) && (curve.flag & afc_fcurve_mod_off) == 0i32
+    let eval_time = frame
+    let y_offset = 0.0f32
+    if cycles_active {
+        let pair = afc_cycles_time(curve, keys, frame)
+        eval_time = pair.0
+        y_offset = pair.1
+    }
+
+    let value = if keys[0u64].sampled {
+        afc_eval_samples(keys, eval_time)
+    } else {
+        afc_eval_keyframes(curve, keys, eval_time)
+    }
+
+    if cycles_active {
+        value = value + y_offset
+    }
+    if (curve.flag & afc_fcurve_mod_off) == 0i32 {
+        value = evaluate_value(noise, value, eval_time)
+    }
+    if (curve.flag & afc_fcurve_int_values) != 0i32 {
+        value = std.f32.floor(value + 0.5f32)
+    }
+    ba_core.ensure(std.f32.is_finite(value), "nonfinite F-Curve result")?
+    return .Ok(value)
+}
+
+/// Method form matching the driver call sites.
+pub fn ba_blend.FCurve.evaluate(curve: ba_blend.FCurve, frame: f32) -> Result<f32, ba_core.Error> {
+    return fcurve_evaluate(curve, frame)
+}
+
+/// Alias matching the Rust entry point name.
+pub fn evaluate_fcurve(curve: ba_blend.FCurve, frame: f32) -> Result<f32, ba_core.Error> {
+    return fcurve_evaluate(curve, frame)
+}
+
+/// Alias matching the Rust entry point name.
+pub fn evaluate_fcurve_with(
+    curve: ba_blend.FCurve,
+    frame: f32,
+    noise: [Noise],
+) -> Result<f32, ba_core.Error> {
+    return fcurve_evaluate_with(curve, frame, noise)
+}
+
+priv fn afc_validate(curve: ba_blend.FCurve, frame: f32) -> Result<(), ba_core.Error> {
+    ba_core.ensure(std.f32.is_finite(frame), "non-finite f-curve frame")?
+    let previous = std.f32.NEG_INFINITY
+    let index = 0u64
+    while index < curve.keyframes.len() {
+        let key = curve.keyframes[index]
+        let finite = std.f32.is_finite(key.frame)
+            && std.f32.is_finite(key.value)
+            && std.f32.is_finite(key.back)
+            && std.f32.is_finite(key.amplitude)
+            && std.f32.is_finite(key.period)
+            && std.f32.is_finite(key.handle_left[0u64])
+            && std.f32.is_finite(key.handle_left[1u64])
+            && std.f32.is_finite(key.handle_right[0u64])
+            && std.f32.is_finite(key.handle_right[1u64])
+        ba_core.ensure(finite, "non-finite f-curve keyframe at index $index")?
+        ba_core.ensure(key.frame >= previous, "f-curve keyframes are not ordered at index $index")?
+        previous = key.frame
+        index += 1u64
+    }
+    return .Ok(())
+}
+
+priv fn afc_eval_keyframes(
+    curve: ba_blend.FCurve,
+    keys: [ba_blend.Keyframe],
+    evaltime: f32,
+) -> f32 {
+    if evaltime <= keys[0u64].frame {
+        return afc_eval_extrapolate(curve, keys, evaltime, 0u64, 1i64)
+    }
+    let last = keys.len() - 1u64
+    if keys[last].frame <= evaltime {
+        return afc_eval_extrapolate(curve, keys, evaltime, last, -1i64)
+    }
+    return afc_eval_interpolate(curve, keys, evaltime)
+}
+
+priv fn afc_eval_extrapolate(
+    curve: ba_blend.FCurve,
+    keys: [ba_blend.Keyframe],
+    evaltime: f32,
+    endpoint_offset: u64,
+    direction: i64,
+) -> f32 {
+    let endpoint = keys[endpoint_offset]
+    if endpoint.interpolation == afc_bezt_ipo_const
+        || curve.extend == afc_fcurve_extrapolate_constant
+        || (curve.flag & afc_fcurve_discrete_values) != 0i32
+    {
+        return endpoint.value
+    }
+
+    if endpoint.interpolation == afc_bezt_ipo_lin {
+        if keys.len() == 1u64 {
+            return endpoint.value
+        }
+        let neighbor_index = if direction > 0i64 {
+            endpoint_offset + 1u64
+        } else {
+            endpoint_offset - 1u64
+        }
+        let neighbor = keys[neighbor_index]
+        let dx = endpoint.frame - evaltime
+        let fac = neighbor.frame - endpoint.frame
+        if fac == 0.0f32 {
+            return endpoint.value
+        }
+        let slope = (neighbor.value - endpoint.value) / fac
+        return endpoint.value - (slope * dx)
+    }
+
+    let handle = if direction > 0i64 {
+        endpoint.handle_left
+    } else {
+        endpoint.handle_right
+    }
+    let dx = endpoint.frame - evaltime
+    let fac = endpoint.frame - handle[0u64]
+    if fac == 0.0f32 {
+        return endpoint.value
+    }
+    let slope = (endpoint.value - handle[1u64]) / fac
+    return endpoint.value - (slope * dx)
+}
+
+priv fn afc_eval_interpolate(
+    curve: ba_blend.FCurve,
+    keys: [ba_blend.Keyframe],
+    evaltime: f32,
+) -> f32 {
+    let search = afc_bezier_search(keys, evaltime, 0.0001f32)
+    let index = search.0
+    let exact = search.1
+    if exact {
+        if index < keys.len() {
+            return keys[index].value
+        }
+        return 0.0f32
+    }
+    if index >= keys.len() {
+        return 0.0f32
+    }
+    let bezt = keys[index]
+    let prevbezt = if index > 0u64 { keys[index - 1u64] } else { bezt }
+
+    if std.f32.abs(bezt.frame - evaltime) < 1.0e-8f32 {
+        return bezt.value
+    }
+    if evaltime < prevbezt.frame || bezt.frame < evaltime {
+        return 0.0f32
+    }
+
+    let begin = prevbezt.value
+    let change = bezt.value - prevbezt.value
+    let duration = bezt.frame - prevbezt.frame
+    let time = evaltime - prevbezt.frame
+
+    if prevbezt.interpolation == afc_bezt_ipo_const
+        || (curve.flag & afc_fcurve_discrete_values) != 0i32
+        || duration == 0.0f32
+    {
+        return prevbezt.value
+    }
+
+    let ipo = prevbezt.interpolation
+    let easing = prevbezt.easing
+    if ipo == afc_bezt_ipo_bez {
+        return afc_eval_bezier_segment(prevbezt, bezt, evaltime)
+    }
+    if ipo == afc_bezt_ipo_lin {
+        return afc_ease_linear(time, begin, change, duration)
+    }
+    if ipo == afc_bezt_ipo_back {
+        if easing == afc_bezt_ipo_ease_in {
+            return afc_ease_back_in(time, begin, change, duration, prevbezt.back)
+        }
+        if easing == afc_bezt_ipo_ease_out {
+            return afc_ease_back_out(time, begin, change, duration, prevbezt.back)
+        }
+        if easing == afc_bezt_ipo_ease_in_out {
+            return afc_ease_back_in_out(time, begin, change, duration, prevbezt.back)
+        }
+        return afc_ease_back_out(time, begin, change, duration, prevbezt.back)
+    }
+    if ipo == afc_bezt_ipo_bounce {
+        if easing == afc_bezt_ipo_ease_in {
+            return afc_ease_bounce_in(time, begin, change, duration)
+        }
+        if easing == afc_bezt_ipo_ease_out {
+            return afc_ease_bounce_out(time, begin, change, duration)
+        }
+        if easing == afc_bezt_ipo_ease_in_out {
+            return afc_ease_bounce_in_out(time, begin, change, duration)
+        }
+        return afc_ease_bounce_out(time, begin, change, duration)
+    }
+    if ipo == afc_bezt_ipo_circ {
+        if easing == afc_bezt_ipo_ease_in {
+            return afc_ease_circ_in(time, begin, change, duration)
+        }
+        if easing == afc_bezt_ipo_ease_out {
+            return afc_ease_circ_out(time, begin, change, duration)
+        }
+        if easing == afc_bezt_ipo_ease_in_out {
+            return afc_ease_circ_in_out(time, begin, change, duration)
+        }
+        return afc_ease_circ_in(time, begin, change, duration)
+    }
+    if ipo == afc_bezt_ipo_cubic {
+        if easing == afc_bezt_ipo_ease_in {
+            return afc_ease_cubic_in(time, begin, change, duration)
+        }
+        if easing == afc_bezt_ipo_ease_out {
+            return afc_ease_cubic_out(time, begin, change, duration)
+        }
+        if easing == afc_bezt_ipo_ease_in_out {
+            return afc_ease_cubic_in_out(time, begin, change, duration)
+        }
+        return afc_ease_cubic_in(time, begin, change, duration)
+    }
+    if ipo == afc_bezt_ipo_elastic {
+        if easing == afc_bezt_ipo_ease_in {
+            return afc_ease_elastic_in(
+                time,
+                begin,
+                change,
+                duration,
+                prevbezt.amplitude,
+                prevbezt.period,
+            )
+        }
+        if easing == afc_bezt_ipo_ease_out {
+            return afc_ease_elastic_out(
+                time,
+                begin,
+                change,
+                duration,
+                prevbezt.amplitude,
+                prevbezt.period,
+            )
+        }
+        if easing == afc_bezt_ipo_ease_in_out {
+            return afc_ease_elastic_in_out(
+                time,
+                begin,
+                change,
+                duration,
+                prevbezt.amplitude,
+                prevbezt.period,
+            )
+        }
+        return afc_ease_elastic_out(
+            time,
+            begin,
+            change,
+            duration,
+            prevbezt.amplitude,
+            prevbezt.period,
+        )
+    }
+    if ipo == afc_bezt_ipo_expo {
+        if easing == afc_bezt_ipo_ease_in {
+            return afc_ease_expo_in(time, begin, change, duration)
+        }
+        if easing == afc_bezt_ipo_ease_out {
+            return afc_ease_expo_out(time, begin, change, duration)
+        }
+        if easing == afc_bezt_ipo_ease_in_out {
+            return afc_ease_expo_in_out(time, begin, change, duration)
+        }
+        return afc_ease_expo_in(time, begin, change, duration)
+    }
+    if ipo == afc_bezt_ipo_quad {
+        if easing == afc_bezt_ipo_ease_in {
+            return afc_ease_quad_in(time, begin, change, duration)
+        }
+        if easing == afc_bezt_ipo_ease_out {
+            return afc_ease_quad_out(time, begin, change, duration)
+        }
+        if easing == afc_bezt_ipo_ease_in_out {
+            return afc_ease_quad_in_out(time, begin, change, duration)
+        }
+        return afc_ease_quad_in(time, begin, change, duration)
+    }
+    if ipo == afc_bezt_ipo_quart {
+        if easing == afc_bezt_ipo_ease_in {
+            return afc_ease_quart_in(time, begin, change, duration)
+        }
+        if easing == afc_bezt_ipo_ease_out {
+            return afc_ease_quart_out(time, begin, change, duration)
+        }
+        if easing == afc_bezt_ipo_ease_in_out {
+            return afc_ease_quart_in_out(time, begin, change, duration)
+        }
+        return afc_ease_quart_in(time, begin, change, duration)
+    }
+    if ipo == afc_bezt_ipo_quint {
+        if easing == afc_bezt_ipo_ease_in {
+            return afc_ease_quint_in(time, begin, change, duration)
+        }
+        if easing == afc_bezt_ipo_ease_out {
+            return afc_ease_quint_out(time, begin, change, duration)
+        }
+        if easing == afc_bezt_ipo_ease_in_out {
+            return afc_ease_quint_in_out(time, begin, change, duration)
+        }
+        return afc_ease_quint_in(time, begin, change, duration)
+    }
+    if ipo == afc_bezt_ipo_sine {
+        if easing == afc_bezt_ipo_ease_in {
+            return afc_ease_sine_in(time, begin, change, duration)
+        }
+        if easing == afc_bezt_ipo_ease_out {
+            return afc_ease_sine_out(time, begin, change, duration)
+        }
+        if easing == afc_bezt_ipo_ease_in_out {
+            return afc_ease_sine_in_out(time, begin, change, duration)
+        }
+        return afc_ease_sine_in(time, begin, change, duration)
+    }
+    return prevbezt.value
+}
+
+priv fn afc_is_eqt(a: f32, b: f32, threshold: f32) -> bool {
+    if a > b {
+        return (a - b) <= threshold
+    }
+    return (b - a) <= threshold
+}
+
+/// Port of `BKE_fcurve_bezt_binarysearch_index_ex()`.
+priv fn afc_bezier_search(
+    keys: [ba_blend.Keyframe],
+    frame: f32,
+    threshold: f32,
+) -> (u64, bool) {
+    if keys.len() == 0u64 {
+        return (0u64, false)
+    }
+    let first = keys[0u64].frame
+    if afc_is_eqt(frame, first, threshold) {
+        return (0u64, true)
+    }
+    if frame < first {
+        return (0u64, false)
+    }
+    let last_index = keys.len() - 1u64
+    let last = keys[last_index].frame
+    if afc_is_eqt(frame, last, threshold) {
+        return (last_index, true)
+    }
+    if frame > last {
+        return (keys.len(), false)
+    }
+
+    let start: i64 = 0i64
+    let end: i64 = keys.len().to_i64()
+    while start <= end {
+        let mid = start + ((end - start) / 2i64)
+        if mid < 0i64 || mid.to_u64() >= keys.len() {
+            break
+        }
+        let mid_index = mid.to_u64()
+        let midfra = keys[mid_index].frame
+        if afc_is_eqt(frame, midfra, threshold) {
+            return (mid_index, true)
+        }
+        if frame > midfra {
+            start = mid + 1i64
+        } else {
+            end = mid - 1i64
+        }
+    }
+    if start > 0i64 {
+        return (start.to_u64(), false)
+    }
+    return (0u64, false)
+}
+
+priv fn afc_eval_bezier_segment(
+    prev: ba_blend.Keyframe,
+    next: ba_blend.Keyframe,
+    evaltime: f32,
+) -> f32 {
+    let v1 = [prev.frame, prev.value]
+    let v2_in = prev.handle_right
+    let v3_in = next.handle_left
+    let v4 = [next.frame, next.value]
+
+    if std.f32.abs(v1[1u64] - v4[1u64]) < std.f32.EPSILON
+        && std.f32.abs(v2_in[1u64] - v3_in[1u64]) < std.f32.EPSILON
+        && std.f32.abs(v3_in[1u64] - v4[1u64]) < std.f32.EPSILON
+    {
+        return v1[1u64]
+    }
+
+    let corrected = afc_correct_bezpart(v1, v2_in, v3_in, v4)
+    let v2 = corrected.0
+    let v3 = corrected.1
+    let root = match afc_findzero(evaltime, v1[0u64], v2[0u64], v3[0u64], v4[0u64]) {
+        .Some(r) => r
+        .None => return 0.0f32
+    }
+    return afc_berekeny(v1[1u64], v2[1u64], v3[1u64], v4[1u64], root)
+}
+
+/// Port of `BKE_fcurve_correct_bezpart()`.
+priv fn afc_correct_bezpart(
+    v1: [f32; 2],
+    v2_in: [f32; 2],
+    v3_in: [f32; 2],
+    v4: [f32; 2],
+) -> ([f32; 2], [f32; 2]) {
+    let v2 = v2_in
+    let v3 = v3_in
+    let h1 = [v1[0u64] - v2[0u64], v1[1u64] - v2[1u64]]
+    let h2 = [v4[0u64] - v3[0u64], v4[1u64] - v3[1u64]]
+
+    let len = v4[0u64] - v1[0u64]
+    let len1 = std.f32.abs(h1[0u64])
+    let len2 = std.f32.abs(h2[0u64])
+
+    if (len1 + len2) == 0.0f32 {
+        return (v2, v3)
+    }
+
+    if len1 > len {
+        let fac = len / len1
+        v2[0u64] = v1[0u64] - fac * h1[0u64]
+        v2[1u64] = v1[1u64] - fac * h1[1u64]
+    }
+    if len2 > len {
+        let fac = len / len2
+        v3[0u64] = v4[0u64] - fac * h2[0u64]
+        v3[1u64] = v4[1u64] - fac * h2[1u64]
+    }
+    return (v2, v3)
+}
+
+priv fn afc_sqrt3d(d: f64) -> f64 {
+    if d == 0.0f64 {
+        return 0.0f64
+    }
+    if d < 0.0f64 {
+        return -std.f64.exp(std.f64.ln(-d) / 3.0f64)
+    }
+    return std.f64.exp(std.f64.ln(d) / 3.0f64)
+}
+
+priv fn afc_valid_root(root: f32) -> Option<f32> {
+    let small: f32 = -1.0e-10f32
+    if root >= small && root <= 1.000001f32 {
+        return .Some(root)
+    }
+    return .None
+}
+
+/// Port of `solve_cubic()`, returning the first in-range root in the same order
+/// as the reference implementation.
+priv fn afc_solve_cubic(c0: f64, c1: f64, c2: f64, c3: f64) -> Option<f32> {
+    if c3 != 0.0f64 {
+        let a_in = c2 / c3
+        let b = c1 / c3
+        let c = c0 / c3
+        let a = a_in / 3.0f64
+
+        let p = b / 3.0f64 - a * a
+        let q = (2.0f64 * a * a * a - a * b + c) / 2.0f64
+        let d = q * q + p * p * p
+
+        if d > 0.0f64 {
+            let t = std.f64.sqrt(d)
+            return afc_valid_root((afc_sqrt3d(-q + t) + afc_sqrt3d(-q - t) - a).to_f32())
+        }
+
+        if d == 0.0f64 {
+            let t = afc_sqrt3d(-q)
+            if afc_valid_root((2.0f64 * t - a).to_f32()) is .Some(root) {
+                return .Some(root)
+            }
+            return afc_valid_root((-t - a).to_f32())
+        }
+
+        let phi = std.f64.acos(-q / std.f64.sqrt(-(p * p * p)))
+        let t = std.f64.sqrt(-p)
+        let cos_phi = std.f64.cos(phi / 3.0f64)
+        let sin_phi = std.f64.sqrt(3.0f64 - 3.0f64 * cos_phi * cos_phi)
+        if afc_valid_root((2.0f64 * t * cos_phi - a).to_f32()) is .Some(root) {
+            return .Some(root)
+        }
+        if afc_valid_root((-t * (cos_phi + sin_phi) - a).to_f32()) is .Some(root) {
+            return .Some(root)
+        }
+        return afc_valid_root((-t * (cos_phi - sin_phi) - a).to_f32())
+    }
+
+    let a = c2
+    let b = c1
+    let c = c0
+
+    if a != 0.0f64 {
+        let disc = b * b - 4.0f64 * a * c
+        if disc > 0.0f64 {
+            let p = std.f64.sqrt(disc)
+            if afc_valid_root(((-b - p) / (2.0f64 * a)).to_f32()) is .Some(root) {
+                return .Some(root)
+            }
+            return afc_valid_root(((-b + p) / (2.0f64 * a)).to_f32())
+        }
+        if disc == 0.0f64 {
+            return afc_valid_root((-b / (2.0f64 * a)).to_f32())
+        }
+        return .None
+    }
+
+    if b != 0.0f64 {
+        return afc_valid_root((-c / b).to_f32())
+    }
+    if c == 0.0f64 {
+        return .Some(0.0f32)
+    }
+    return .None
+}
+
+/// Port of `findzero()`.
+priv fn afc_findzero(x: f32, q0: f32, q1: f32, q2: f32, q3: f32) -> Option<f32> {
+    let c0 = (q0 - x).to_f64()
+    let c1 = (3.0f32 * (q1 - q0)).to_f64()
+    let c2 = (3.0f32 * (q0 - 2.0f32 * q1 + q2)).to_f64()
+    let c3 = (q3 - q0 + 3.0f32 * (q1 - q2)).to_f64()
+    return afc_solve_cubic(c0, c1, c2, c3)
+}
+
+/// Port of `berekeny()`.
+priv fn afc_berekeny(f1: f32, f2: f32, f3: f32, f4: f32, t: f32) -> f32 {
+    let c0 = f1
+    let c1 = 3.0f32 * (f2 - f1)
+    let c2 = 3.0f32 * (f1 - 2.0f32 * f2 + f3)
+    let c3 = f4 - f1 + 3.0f32 * (f2 - f3)
+    return c0 + t * c1 + t * t * c2 + t * t * t * c3
+}
+
+priv fn afc_eval_samples(keys: [ba_blend.Keyframe], evaltime: f32) -> f32 {
+    let first = keys[0u64]
+    let last = keys[keys.len() - 1u64]
+    if first.frame >= evaltime {
+        return first.value
+    }
+    if last.frame <= evaltime {
+        return last.value
+    }
+
+    let t = std.f32.abs(evaltime - std.f32.floor(evaltime))
+    let offset = std.f32.trunc(evaltime).to_f64() - std.f32.trunc(first.frame).to_f64()
+    let max_index = (keys.len() - 1u64).to_f64()
+    let clamped = std.f64.clamp(offset, 0.0f64, max_index)
+    let index = clamped.to_u64()
+    let point = keys[index]
+
+    if t != 0.0f32 && t < 1.0f32 {
+        let next_index = if index + 1u64 < keys.len() {
+            index + 1u64
+        } else {
+            keys.len() - 1u64
+        }
+        let next = keys[next_index]
+        let fac = 1.0f32 - t
+        return fac * point.value + (1.0f32 - fac) * next.value
+    }
+    return point.value
+}
+
+priv fn afc_trunc_is_odd(value: f64) -> bool {
+    let truncated = std.f64.trunc(value)
+    return (truncated % 2.0f64) != 0.0f64
+}
+
+priv fn afc_cycles_time(
+    curve: ba_blend.FCurve,
+    keys: [ba_blend.Keyframe],
+    evaltime_in: f32,
+) -> (f32, f32) {
+    let evaltime = evaltime_in
+    let cycles = match curve.cycles {
+        .Some(c) => c
+        .None => return (evaltime, 0.0f32)
+    }
+    if (cycles.flag & afc_fmodifier_flag_rangerestrict) != 0i32
+        && !(cycles.sfra <= evaltime && evaltime <= cycles.efra)
+    {
+        return (evaltime, 0.0f32)
+    }
+    let orig_time = evaltime
+    let first = keys[0u64]
+    let last = keys[keys.len() - 1u64]
+
+    let side = 0i32
+    let mode = 0i32
+    let cycle_count = 0i32
+    let ofs = 0.0f32
+    if evaltime < first.frame && cycles.before_mode != 0i32 {
+        side = -1i32
+        mode = cycles.before_mode
+        cycle_count = cycles.before_cycles
+        ofs = first.frame
+    } else if evaltime > last.frame && cycles.after_mode != 0i32 {
+        side = 1i32
+        mode = cycles.after_mode
+        cycle_count = cycles.after_cycles
+        ofs = last.frame
+    } else {
+        return (evaltime, 0.0f32)
+    }
+    let cycdx = last.frame - first.frame
+    let cycdy = last.value - first.value
+    if cycdx == 0.0f32 {
+        return (evaltime, 0.0f32)
+    }
+
+    let cycle = side.to_f64() * (evaltime.to_f64() - ofs.to_f64()) / cycdx.to_f64()
+    let diff = evaltime - ofs
+    let cyct = (diff.to_f64() % cycdx.to_f64()).to_f32()
+
+    if cycle_count != 0i32 && cycle > cycle_count.to_f64() {
+        return (evaltime, 0.0f32)
+    }
+
+    let cycyofs = 0.0f32
+    if mode == afc_fcm_extrapolate_cyclic_offset {
+        if side < 0i32 {
+            cycyofs = std.f32.floor(diff / cycdx)
+        } else {
+            cycyofs = std.f32.ceil(diff / cycdx)
+        }
+        cycyofs = cycyofs * cycdy
+    }
+
+    if cyct == 0.0f32 {
+        evaltime = if side == 1i32 { last.frame } else { first.frame }
+        if mode == afc_fcm_extrapolate_mirror && afc_trunc_is_odd(cycle) {
+            evaltime = if side == 1i32 { first.frame } else { last.frame }
+        }
+    } else if mode == afc_fcm_extrapolate_mirror && afc_trunc_is_odd(cycle + 1.0f64) {
+        if side < 0i32 {
+            evaltime = first.frame - cyct
+        } else {
+            evaltime = last.frame - cyct
+        }
+    } else {
+        evaltime = first.frame + cyct
+    }
+    if evaltime < first.frame {
+        evaltime = evaltime + cycdx
+    }
+
+    let y_offset = if mode == afc_fcm_extrapolate_cyclic_offset {
+        cycyofs
+    } else {
+        0.0f32
+    }
+    let inf = if (cycles.flag & afc_fmodifier_flag_useinfluence) != 0i32 {
+        std.f32.clamp(cycles.influence, 0.0f32, 1.0f32)
+    } else {
+        1.0f32
+    }
+    if (cycles.flag & afc_fmodifier_flag_rangerestrict) != 0i32 {
+        if cycles.blendin > 0.0f32 && orig_time - cycles.sfra < cycles.blendin {
+            inf = inf * std.f32.clamp((orig_time - cycles.sfra) / cycles.blendin, 0.0f32, 1.0f32)
+        } else if cycles.blendout > 0.0f32 && cycles.efra - orig_time < cycles.blendout {
+            inf = inf * std.f32.clamp((cycles.efra - orig_time) / cycles.blendout, 0.0f32, 1.0f32)
+        }
+    }
+    if inf < 1.0f32 {
+        evaltime = inf * evaltime + (1.0f32 - inf) * orig_time
+        y_offset = y_offset * inf
+    }
+    return (evaltime, y_offset)
+}
+
+// ---------------------------------------------------------------------------
+// Robert Penner easing equations, matching `blenlib/intern/easing.cc`.
+// ---------------------------------------------------------------------------
+
+priv fn afc_ease_linear(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+    return change * time / duration + begin
+}
+
+priv fn afc_ease_back_in(
+    time: f32,
+    begin: f32,
+    change: f32,
+    duration: f32,
+    overshoot: f32,
+) -> f32 {
+    let t = time / duration
+    return change * t * t * ((overshoot + 1.0f32) * t - overshoot) + begin
+}
+
+priv fn afc_ease_back_out(
+    time: f32,
+    begin: f32,
+    change: f32,
+    duration: f32,
+    overshoot: f32,
+) -> f32 {
+    let t = time / duration - 1.0f32
+    return change * (t * t * ((overshoot + 1.0f32) * t + overshoot) + 1.0f32) + begin
+}
+
+priv fn afc_ease_back_in_out(
+    time: f32,
+    begin: f32,
+    change: f32,
+    duration: f32,
+    overshoot_in: f32,
+) -> f32 {
+    let overshoot = overshoot_in * 1.525f32
+    let t = time / (duration / 2.0f32)
+    if t < 1.0f32 {
+        return change / 2.0f32 * (t * t * ((overshoot + 1.0f32) * t - overshoot)) + begin
+    }
+    let t2 = t - 2.0f32
+    return change / 2.0f32 * (t2 * t2 * ((overshoot + 1.0f32) * t2 + overshoot) + 2.0f32) + begin
+}
+
+priv fn afc_ease_bounce_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+    let t = time / duration
+    if t < (1.0f32 / 2.75f32) {
+        return change * (7.5625f32 * t * t) + begin
+    }
+    if t < (2.0f32 / 2.75f32) {
+        let t2 = t - (1.5f32 / 2.75f32)
+        return change * ((7.5625f32 * t2) * t2 + 0.75f32) + begin
+    }
+    if t < (2.5f32 / 2.75f32) {
+        let t2 = t - (2.25f32 / 2.75f32)
+        return change * ((7.5625f32 * t2) * t2 + 0.9375f32) + begin
+    }
+    let t2 = t - (2.625f32 / 2.75f32)
+    return change * ((7.5625f32 * t2) * t2 + 0.984375f32) + begin
+}
+
+priv fn afc_ease_bounce_in(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+    return change - afc_ease_bounce_out(duration - time, 0.0f32, change, duration) + begin
+}
+
+priv fn afc_ease_bounce_in_out(
+    time: f32,
+    begin: f32,
+    change: f32,
+    duration: f32,
+) -> f32 {
+    if time < duration / 2.0f32 {
+        return afc_ease_bounce_in(time * 2.0f32, 0.0f32, change, duration) * 0.5f32 + begin
+    }
+    return afc_ease_bounce_out(time * 2.0f32 - duration, 0.0f32, change, duration) * 0.5f32
+        + change * 0.5f32
+        + begin
+}
+
+priv fn afc_ease_circ_in(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+    let t = time / duration
+    return -change * (std.f32.sqrt(1.0f32 - t * t) - 1.0f32) + begin
+}
+
+priv fn afc_ease_circ_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+    let t = time / duration - 1.0f32
+    return change * std.f32.sqrt(1.0f32 - t * t) + begin
+}
+
+priv fn afc_ease_circ_in_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+    let t = time / (duration / 2.0f32)
+    if t < 1.0f32 {
+        return -change / 2.0f32 * (std.f32.sqrt(1.0f32 - t * t) - 1.0f32) + begin
+    }
+    let t2 = t - 2.0f32
+    return change / 2.0f32 * (std.f32.sqrt(1.0f32 - t2 * t2) + 1.0f32) + begin
+}
+
+priv fn afc_ease_cubic_in(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+    let t = time / duration
+    return change * t * t * t + begin
+}
+
+priv fn afc_ease_cubic_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+    let t = time / duration - 1.0f32
+    return change * (t * t * t + 1.0f32) + begin
+}
+
+priv fn afc_ease_cubic_in_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+    let t = time / (duration / 2.0f32)
+    if t < 1.0f32 {
+        return change / 2.0f32 * t * t * t + begin
+    }
+    let t2 = t - 2.0f32
+    return change / 2.0f32 * (t2 * t2 * t2 + 2.0f32) + begin
+}
+
+priv fn afc_elastic_blend(
+    time: f32,
+    change: f32,
+    duration: f32,
+    amplitude: f32,
+    s: f32,
+    f_in: f32,
+) -> f32 {
+    let f = f_in
+    if change != 0.0f32 {
+        let t = std.f32.abs(s)
+        if amplitude != 0.0f32 {
+            f = f * (amplitude / std.f32.abs(change))
+        } else {
+            f = 0.0f32
+        }
+        let scaled = std.f32.abs(time * duration)
+        if scaled < t {
+            let l = scaled / t
+            f = (f * l) + (1.0f32 - l)
+        }
+    }
+    return f
+}
+
+priv fn afc_ease_elastic_in(
+    time: f32,
+    begin: f32,
+    change: f32,
+    duration: f32,
+    amplitude_in: f32,
+    period_in: f32,
+) -> f32 {
+    if time == 0.0f32 {
+        return begin
+    }
+    let t = time / duration
+    if t == 1.0f32 {
+        return begin + change
+    }
+    let t2 = t - 1.0f32
+    let period = if period_in == 0.0f32 {
+        duration * 0.3f32
+    } else {
+        period_in
+    }
+    let amplitude = amplitude_in
+    let f = 1.0f32
+    let s = 0.0f32
+    if amplitude == 0.0f32 || amplitude < std.f32.abs(change) {
+        s = period / 4.0f32
+        f = afc_elastic_blend(t2, change, duration, amplitude, s, f)
+        amplitude = change
+    } else {
+        s = period / (2.0f32 * std.f32.PI) * std.f32.asin(change / amplitude)
+    }
+    return (-f
+        * (amplitude
+            * std.f32.pow(2.0f32, 10.0f32 * t2)
+            * std.f32.sin((t2 * duration - s) * (2.0f32 * std.f32.PI) / period)))
+        + begin
+}
+
+priv fn afc_ease_elastic_out(
+    time: f32,
+    begin: f32,
+    change: f32,
+    duration: f32,
+    amplitude_in: f32,
+    period_in: f32,
+) -> f32 {
+    if time == 0.0f32 {
+        return begin
+    }
+    let t = time / duration
+    if t == 1.0f32 {
+        return begin + change
+    }
+    let t2 = -t
+    let period = if period_in == 0.0f32 {
+        duration * 0.3f32
+    } else {
+        period_in
+    }
+    let amplitude = amplitude_in
+    let f = 1.0f32
+    let s = 0.0f32
+    if amplitude == 0.0f32 || amplitude < std.f32.abs(change) {
+        s = period / 4.0f32
+        f = afc_elastic_blend(t2, change, duration, amplitude, s, f)
+        amplitude = change
+    } else {
+        s = period / (2.0f32 * std.f32.PI) * std.f32.asin(change / amplitude)
+    }
+    return (f
+        * (amplitude
+            * std.f32.pow(2.0f32, 10.0f32 * t2)
+            * std.f32.sin((t2 * duration - s) * (2.0f32 * std.f32.PI) / period)))
+        + change
+        + begin
+}
+
+priv fn afc_ease_elastic_in_out(
+    time: f32,
+    begin: f32,
+    change: f32,
+    duration: f32,
+    amplitude_in: f32,
+    period_in: f32,
+) -> f32 {
+    if time == 0.0f32 {
+        return begin
+    }
+    let t = time / (duration / 2.0f32)
+    if t == 2.0f32 {
+        return begin + change
+    }
+    let t2 = t - 1.0f32
+    let period = if period_in == 0.0f32 {
+        duration * (0.3f32 * 1.5f32)
+    } else {
+        period_in
+    }
+    let amplitude = amplitude_in
+    let f = 1.0f32
+    let s = 0.0f32
+    if amplitude == 0.0f32 || amplitude < std.f32.abs(change) {
+        s = period / 4.0f32
+        f = afc_elastic_blend(t2, change, duration, amplitude, s, f)
+        amplitude = change
+    } else {
+        s = period / (2.0f32 * std.f32.PI) * std.f32.asin(change / amplitude)
+    }
+    if t2 < 0.0f32 {
+        let f2 = f * -0.5f32
+        return (f2
+            * (amplitude
+                * std.f32.pow(2.0f32, 10.0f32 * t2)
+                * std.f32.sin((t2 * duration - s) * (2.0f32 * std.f32.PI) / period)))
+            + begin
+    }
+    let t3 = -t2
+    let f2 = f * 0.5f32
+    return (f2
+        * (amplitude
+            * std.f32.pow(2.0f32, 10.0f32 * t3)
+            * std.f32.sin((t3 * duration - s) * (2.0f32 * std.f32.PI) / period)))
+        + change
+        + begin
+}
+
+priv fn afc_ease_expo_in(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+    if time == 0.0f32 {
+        return begin
+    }
+    return change
+        * (std.f32.pow(2.0f32, 10.0f32 * (time / duration - 1.0f32)) - afc_pow_min)
+        * afc_pow_scale
+        + begin
+}
+
+priv fn afc_ease_expo_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+    if time == 0.0f32 {
+        return begin
+    }
+    return change
+        * (1.0f32
+            - (std.f32.pow(2.0f32, -10.0f32 * time / duration) - afc_pow_min) * afc_pow_scale)
+        + begin
+}
+
+priv fn afc_ease_expo_in_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+    let duration_half = duration / 2.0f32
+    let change_half = change / 2.0f32
+    if time <= duration_half {
+        return afc_ease_expo_in(time, begin, change_half, duration_half)
+    }
+    return afc_ease_expo_out(
+        time - duration_half,
+        begin + change_half,
+        change_half,
+        duration_half,
+    )
+}
+
+priv fn afc_ease_quad_in(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+    let t = time / duration
+    return change * t * t + begin
+}
+
+priv fn afc_ease_quad_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+    let t = time / duration
+    return -change * t * (t - 2.0f32) + begin
+}
+
+priv fn afc_ease_quad_in_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+    let t = time / (duration / 2.0f32)
+    if t < 1.0f32 {
+        return change / 2.0f32 * t * t + begin
+    }
+    let t2 = t - 1.0f32
+    return -change / 2.0f32 * (t2 * (t2 - 2.0f32) - 1.0f32) + begin
+}
+
+priv fn afc_ease_quart_in(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+    let t = time / duration
+    return change * t * t * t * t + begin
+}
+
+priv fn afc_ease_quart_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+    let t = time / duration - 1.0f32
+    return -change * (t * t * t * t - 1.0f32) + begin
+}
+
+priv fn afc_ease_quart_in_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+    let t = time / (duration / 2.0f32)
+    if t < 1.0f32 {
+        return change / 2.0f32 * t * t * t * t + begin
+    }
+    let t2 = t - 2.0f32
+    return -change / 2.0f32 * (t2 * t2 * t2 * t2 - 2.0f32) + begin
+}
+
+priv fn afc_ease_quint_in(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+    let t = time / duration
+    return change * t * t * t * t * t + begin
+}
+
+priv fn afc_ease_quint_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+    let t = time / duration - 1.0f32
+    return change * (t * t * t * t * t + 1.0f32) + begin
+}
+
+priv fn afc_ease_quint_in_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+    let t = time / (duration / 2.0f32)
+    if t < 1.0f32 {
+        return change / 2.0f32 * t * t * t * t * t + begin
+    }
+    let t2 = t - 2.0f32
+    return change / 2.0f32 * (t2 * t2 * t2 * t2 * t2 + 2.0f32) + begin
+}
+
+priv fn afc_ease_sine_in(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+    return -change * std.f32.cos(time / duration * std.f32.HALF_PI) + change + begin
+}
+
+priv fn afc_ease_sine_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+    return change * std.f32.sin(time / duration * std.f32.HALF_PI) + begin
+}
+
+priv fn afc_ease_sine_in_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+    return -change / 2.0f32 * (std.f32.cos(std.f32.PI * time / duration) - 1.0f32) + begin
+}

@@ -1,0 +1,2342 @@
+//! ID property (IDProperty) SDNA CRUD on top of the staged DOM editor.
+//!
+//! Blender stores per-ID custom properties as a tree of 144-byte (5.3) or
+//! 128-byte (2.9) "IDProperty" DATA blocks rooted at "ID.properties". Values
+//! live inline for scalars, in a raw DATA block for strings and arrays, and
+//! in a ListBase for groups. This module reads that schema directly and
+//! allocates, rewrites and frees the corresponding blocks through Edit.
+
+namespace ba_core.dom
+
+priv const dcu_IDP_STRING: u8 = 0u8
+priv const dcu_IDP_INT: u8 = 1u8
+priv const dcu_IDP_FLOAT: u8 = 2u8
+priv const dcu_IDP_ARRAY: u8 = 5u8
+priv const dcu_IDP_GROUP: u8 = 6u8
+priv const dcu_IDP_ID: u8 = 7u8
+priv const dcu_IDP_DOUBLE: u8 = 8u8
+priv const dcu_IDP_IDPARRAY: u8 = 9u8
+priv const dcu_IDP_BOOLEAN: u8 = 10u8
+
+priv const dcu_IDP_STRING_SUB_UTF8: u8 = 0u8
+priv const dcu_IDP_STRING_SUB_BYTE: u8 = 1u8
+
+priv const dcu_MAX_IDPROP_NAME_BYTES: u64 = 64u64
+priv const dcu_MAX_NESTING: u64 = 64u64
+
+priv struct dcu_Layout {
+    elem_size: u64
+    type_off: u64
+    subtype_off: u64
+    name_off: u64
+    name_size: u64
+    data_off: u64
+    data_size: u64
+    pointer_off: u64
+    group_first_off: u64
+    val_off: u64
+    next_off: u64
+    len_off: u64
+    ui_off: Option<u64>
+}
+
+@derive(Copy)
+priv struct dcu_Meta {
+    ty: u8
+    subtype: u8
+    ptr: u64
+    first: u64
+    len: i32
+    next: u64
+}
+
+priv fn dcu_layout_load(dna: ba_blend.Dna) -> Result<dcu_Layout, ShimError> {
+    let sdna = match dna.find("IDProperty") {
+        .Some(v) => v
+        .None => return .Err(ShimError.unsupported("SDNA has no IDProperty structure"))
+    }
+    let elem_size = match dna.structure(sdna) {
+        .Some(structure) => structure.size
+        .None => return .Err(ShimError.unsupported("SDNA has no IDProperty structure"))
+    }
+    let type_span = dcu_field_span(dna, "IDProperty", "type")?
+    let type_off = type_span.0
+    let subtype_span = dcu_field_span(dna, "IDProperty", "subtype")?
+    let subtype_off = subtype_span.0
+    let name_span = dcu_field_span(dna, "IDProperty", "name")?
+    let name_off = name_span.0
+    let name_size = name_span.1
+    let data_span = dcu_field_span(dna, "IDProperty", "data")?
+    let data_off = data_span.0
+    let data_size = data_span.1
+    let pointer_span = dcu_field_span(dna, "IDProperty", "data.pointer")?
+    let pointer_off = pointer_span.0
+    let group_first_span = dcu_field_span(dna, "IDProperty", "data.group.first")?
+    let group_first_off = group_first_span.0
+    let val_span = dcu_field_span(dna, "IDProperty", "data.val")?
+    let val_off = val_span.0
+    let next_span = dcu_field_span(dna, "IDProperty", "next")?
+    let next_off = next_span.0
+    let len_span = dcu_field_span(dna, "IDProperty", "len")?
+    let len_off = len_span.0
+    let ui_off: Option<u64> = match dcu_field_span(dna, "IDProperty", "ui_data") {
+        .Ok(span) => .Some(span.0)
+        .Err(_e) => .None
+    }
+    .Ok(dcu_Layout {
+        elem_size: elem_size
+        type_off: type_off
+        subtype_off: subtype_off
+        name_off: name_off
+        name_size: name_size
+        data_off: data_off
+        data_size: data_size
+        pointer_off: pointer_off
+        group_first_off: group_first_off
+        val_off: val_off
+        next_off: next_off
+        len_off: len_off
+        ui_off: ui_off
+    })
+}
+
+priv fn dcu_field_span(dna: ba_blend.Dna, root_ty: str, path: str) -> Result<(u64, u64), ShimError> {
+    let index = match dna.find(root_ty) {
+        .Some(v) => v
+        .None => return .Err(ShimError.unsupported("SDNA has no ${root_ty} structure"))
+    }
+    let offset = 0u64
+    let parts = std.text.split(path, ".")
+    let pi = 0u64
+    while pi < parts.len() {
+        let part = parts[pi]
+        let field = match dna.field(index, part) {
+            .Some(v) => v
+            .None => return .Err(ShimError.unsupported("SDNA ${root_ty} has no field ${path}"))
+        }
+        offset = match ba_core.checked_add_u64(offset, field.offset) {
+            .Some(v) => v
+            .None => return .Err(ShimError.invalid("SDNA field offset overflow"))
+        }
+        if pi + 1u64 == parts.len() {
+            return .Ok((offset, field.size))
+        }
+        if field.pointer {
+            return .Err(ShimError.unsupported("SDNA field path ${path} crosses a pointer"))
+        }
+        let type_name = dna.type_name(field.ty)
+        index = match dna.find(type_name) {
+            .Some(v) => v
+            .None => return .Err(ShimError.unsupported("SDNA ${path} has no inline struct"))
+        }
+        pi += 1u64
+    }
+    .Err(ShimError.unsupported("SDNA field path ${path} is empty"))
+}
+
+priv fn dcu_id_properties_path(dna: ba_blend.Dna, ty: str) -> Option<str> {
+    match dcu_field_span(dna, ty, "id.properties") {
+        .Ok(_) => return .Some("id.properties")
+        .Err(_e) => {}
+    }
+    match dcu_field_span(dna, ty, "id_properties") {
+        .Ok(_) => return .Some("id_properties")
+        .Err(_e) => {}
+    }
+    match dcu_field_span(dna, ty, "properties") {
+        .Ok(_) => return .Some("properties")
+        .Err(_e) => {}
+    }
+    match dcu_field_span(dna, ty, "prop") {
+        .Ok(_) => return .Some("prop")
+        .Err(_e) => {}
+    }
+    .None
+}
+
+priv fn dcu_validate_key(key: str) -> Result<(), ShimError> {
+    if key.is_empty() {
+        return .Err(ShimError.invalid("ID property name must not be empty"))
+    }
+    if key.len() >= dcu_MAX_IDPROP_NAME_BYTES {
+        let max_len = dcu_MAX_IDPROP_NAME_BYTES - 1u64
+        return .Err(ShimError.invalid("ID property names are at most ${max_len} bytes: '${key}'"))
+    }
+    if ba_core.str_has_nul(key) {
+        return .Err(ShimError.invalid("ID property name contains a NUL byte"))
+    }
+    .Ok(())
+}
+
+priv fn dcu_data_path(key: str) -> str {
+    let path = std.text.with_capacity(key.len() + 4u64)
+    std.text.push_byte(mut path, 91u8)
+    std.text.push_byte(mut path, 34u8)
+    for ch in std.text.chars(key) {
+        if ch == 92u32 || ch == 34u32 {
+            std.text.push_byte(mut path, 92u8)
+        }
+        std.text.push_scalar(mut path, ch)
+    }
+    std.text.push_byte(mut path, 34u8)
+    std.text.push_byte(mut path, 93u8)
+    path
+}
+
+priv fn dcu_depth_error() -> ShimError {
+    ShimError.invalid("ID property nesting is too deep")
+}
+
+priv fn dcu_read_ptr_at(bytes: [u8], offset: u64, header: ba_blend.Header) -> Result<u64, ShimError> {
+    let width = header.pointer_size
+    let end = match ba_core.checked_add_u64(offset, width) {
+        .Some(v) => v
+        .None => return .Err(ShimError.invalid("IDProperty pointer offset overflow"))
+    }
+    if end > bytes.len() {
+        return .Err(ShimError.invalid("IDProperty pointer outside block"))
+    }
+    if width == 4u64 {
+        let raw = [bytes[offset], bytes[offset + 1u64], bytes[offset + 2u64], bytes[offset + 3u64]]
+        return .Ok(ba_blend.Endian.u32(header.endian, raw).to_u64())
+    }
+    if width == 8u64 {
+        let raw = [
+            bytes[offset], bytes[offset + 1u64], bytes[offset + 2u64], bytes[offset + 3u64],
+            bytes[offset + 4u64], bytes[offset + 5u64], bytes[offset + 6u64], bytes[offset + 7u64],
+        ]
+        return .Ok(ba_blend.Endian.u64(header.endian, raw))
+    }
+    .Err(ShimError.invalid("invalid pointer width"))
+}
+
+priv fn dcu_read_i32_at(bytes: [u8], offset: u64, endian: ba_blend.Endian) -> Result<i32, ShimError> {
+    let end = match ba_core.checked_add_u64(offset, 4u64) {
+        .Some(v) => v
+        .None => return .Err(ShimError.invalid("IDProperty int offset overflow"))
+    }
+    if end > bytes.len() {
+        return .Err(ShimError.invalid("IDProperty int outside block"))
+    }
+    let raw = [bytes[offset], bytes[offset + 1u64], bytes[offset + 2u64], bytes[offset + 3u64]]
+    .Ok(ba_blend.Endian.u32(endian, raw).to_i32())
+}
+
+priv fn dcu_endian_u32(value: u32, endian: ba_blend.Endian) -> [u8; 4] {
+    match endian {
+        .Little => [
+            (value & 255u32).to_u8(),
+            ((value >> 8u32) & 255u32).to_u8(),
+            ((value >> 16u32) & 255u32).to_u8(),
+            ((value >> 24u32) & 255u32).to_u8(),
+        ]
+        .Big => [
+            ((value >> 24u32) & 255u32).to_u8(),
+            ((value >> 16u32) & 255u32).to_u8(),
+            ((value >> 8u32) & 255u32).to_u8(),
+            (value & 255u32).to_u8(),
+        ]
+    }
+}
+
+priv fn dcu_endian_u64(value: u64, endian: ba_blend.Endian) -> [u8; 8] {
+    match endian {
+        .Little => [
+            (value & 255u64).to_u8(),
+            ((value >> 8u64) & 255u64).to_u8(),
+            ((value >> 16u64) & 255u64).to_u8(),
+            ((value >> 24u64) & 255u64).to_u8(),
+            ((value >> 32u64) & 255u64).to_u8(),
+            ((value >> 40u64) & 255u64).to_u8(),
+            ((value >> 48u64) & 255u64).to_u8(),
+            ((value >> 56u64) & 255u64).to_u8(),
+        ]
+        .Big => [
+            ((value >> 56u64) & 255u64).to_u8(),
+            ((value >> 48u64) & 255u64).to_u8(),
+            ((value >> 40u64) & 255u64).to_u8(),
+            ((value >> 32u64) & 255u64).to_u8(),
+            ((value >> 24u64) & 255u64).to_u8(),
+            ((value >> 16u64) & 255u64).to_u8(),
+            ((value >> 8u64) & 255u64).to_u8(),
+            (value & 255u64).to_u8(),
+        ]
+    }
+}
+
+priv fn dcu_endian_i32(value: i32, endian: ba_blend.Endian) -> [u8; 4] {
+    dcu_endian_u32(value.to_u32(), endian)
+}
+
+priv fn dcu_endian_f32(value: f32, endian: ba_blend.Endian) -> [u8; 4] {
+    dcu_endian_u32(std.f32.to_bits(value), endian)
+}
+
+priv fn dcu_endian_f64(value: f64, endian: ba_blend.Endian) -> [u8; 8] {
+    dcu_endian_u64(std.f64.to_bits(value), endian)
+}
+
+priv fn dcu_write_at(mut e: Edit, key: Key, offset: u64, bytes: [u8]) -> Result<(), ShimError> {
+    let payload = e.bytes_mut(key)?
+    let end = match ba_core.checked_add_u64(offset, bytes.len()) {
+        .Some(v) => v
+        .None => return .Err(ShimError.invalid("IDProperty write offset overflow"))
+    }
+    if end > payload.len() {
+        return .Err(ShimError.invalid("IDProperty write outside block"))
+    }
+    let i = 0u64
+    while i < bytes.len() {
+        payload[offset + i] = bytes[i]
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn dcu_zero_at(mut e: Edit, key: Key, offset: u64, len: u64) -> Result<(), ShimError> {
+    let payload = e.bytes_mut(key)?
+    let end = match ba_core.checked_add_u64(offset, len) {
+        .Some(v) => v
+        .None => return .Err(ShimError.invalid("IDProperty zero offset overflow"))
+    }
+    if end > payload.len() {
+        return .Err(ShimError.invalid("IDProperty zero outside block"))
+    }
+    let i = 0u64
+    while i < len {
+        payload[offset + i] = 0u8
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn dcu_read_meta_at(
+    bytes: [u8],
+    layout: dcu_Layout,
+    header: ba_blend.Header,
+    offset: u64,
+) -> Result<dcu_Meta, ShimError> {
+    let end = match ba_core.checked_add_u64(offset, layout.elem_size) {
+        .Some(v) => v
+        .None => return .Err(ShimError.invalid("IDProperty element offset overflow"))
+    }
+    if end > bytes.len() {
+        return .Err(ShimError.invalid("truncated IDProperty"))
+    }
+    let slice = bytes[offset..end]
+    if layout.type_off >= slice.len() || layout.subtype_off >= slice.len() {
+        return .Err(ShimError.invalid("truncated IDProperty"))
+    }
+    let ty = slice[layout.type_off]
+    let subtype = slice[layout.subtype_off]
+    let ptr = dcu_read_ptr_at(slice, layout.pointer_off, header)?
+    let first = dcu_read_ptr_at(slice, layout.group_first_off, header)?
+    let next = dcu_read_ptr_at(slice, layout.next_off, header)?
+    let len = dcu_read_i32_at(slice, layout.len_off, header.endian)?
+    .Ok(dcu_Meta {
+        ty: ty
+        subtype: subtype
+        ptr: ptr
+        first: first
+        len: len
+        next: next
+    })
+}
+
+priv fn dcu_read_meta(e: Edit, layout: dcu_Layout, header: ba_blend.Header, key: Key) -> Result<dcu_Meta, ShimError> {
+    let bytes = e.bytes(key)?
+    dcu_read_meta_at(bytes, layout, header, 0u64)
+}
+
+priv fn dcu_read_name(e: Edit, layout: dcu_Layout, key: Key) -> Result<str, ShimError> {
+    let bytes = e.bytes(key)?
+    let end = match ba_core.checked_add_u64(layout.name_off, layout.name_size) {
+        .Some(v) => v
+        .None => return .Err(ShimError.invalid("IDProperty name offset overflow"))
+    }
+    if end > bytes.len() {
+        return .Err(ShimError.invalid("truncated IDProperty name"))
+    }
+    let slice = bytes[layout.name_off..end]
+    let length = 0u64
+    while length < slice.len() {
+        if slice[length] == 0u8 {
+            break
+        }
+        length += 1u64
+    }
+    .Ok(ba_core.str_from_utf8_lossy(slice[0u64..length]))
+}
+
+priv fn dcu_list_children(
+    e: Edit,
+    layout: dcu_Layout,
+    header: ba_blend.Header,
+    owner: u64,
+    first: u64,
+) -> Result<Vec<Key>, ShimError> {
+    let children = Vec.new<Key>()
+    let seen = Set.new<u64>()
+    let current = first
+    while current != 0u64 {
+        if !seen.insert(current) {
+            return .Err(ShimError.invalid("cyclic IDProperty group"))
+        }
+        let key = Key.data(owner, current)
+        let meta = dcu_read_meta(e, layout, header, key)?
+        children.push(key)
+        current = meta.next
+    }
+    .Ok(children)
+}
+
+priv fn dcu_find_child_edit(
+    e: Edit,
+    layout: dcu_Layout,
+    header: ba_blend.Header,
+    owner: u64,
+    group: Key,
+    name: str,
+) -> Result<Option<Key>, ShimError> {
+    let meta = dcu_read_meta(e, layout, header, group)?
+    if meta.ty != dcu_IDP_GROUP {
+        return .Err(ShimError.invalid("ID properties root is not a group"))
+    }
+    let children = dcu_list_children(e, layout, header, owner, meta.first)?
+    for child in children {
+        if dcu_read_name(e, layout, child)? == name {
+            return .Ok(.Some(child))
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn dcu_delete_block_if_present(mut e: Edit, key: Key) {
+    if e.bytes(key) is .Ok(_) {
+        let _ = e.delete(key)
+    }
+}
+
+priv fn dcu_read_block_ptr(
+    e: Edit,
+    key: Key,
+    ty: str,
+    path: str,
+    header: ba_blend.Header,
+) -> u64 {
+    let span = match dcu_field_span(e.owned.dna, ty, path) {
+        .Ok(v) => v
+        .Err(_e) => return 0u64
+    }
+    let bytes = match e.bytes(key) {
+        .Ok(v) => v
+        .Err(_e) => return 0u64
+    }
+    match dcu_read_ptr_at(bytes, span.0, header) {
+        .Ok(v) => v
+        .Err(_e) => 0u64
+    }
+}
+
+priv fn dcu_read_block_i32(
+    e: Edit,
+    key: Key,
+    ty: str,
+    path: str,
+    header: ba_blend.Header,
+) -> i32 {
+    let span = match dcu_field_span(e.owned.dna, ty, path) {
+        .Ok(v) => v
+        .Err(_e) => return 0i32
+    }
+    let bytes = match e.bytes(key) {
+        .Ok(v) => v
+        .Err(_e) => return 0i32
+    }
+    match dcu_read_i32_at(bytes, span.0, header.endian) {
+        .Ok(v) => v
+        .Err(_e) => 0i32
+    }
+}
+
+priv fn dcu_read_value_ty(e: Edit, key: Key) -> Result<str, ShimError> {
+    match e.value(key) {
+        .Ok(v) => .Ok(v.ty.to_owned())
+        .Err(err) => .Err(err)
+    }
+}
+
+priv fn dcu_free_ui_data(mut e: Edit, header: ba_blend.Header, owner: u64, ui_old: u64) -> Result<(), ShimError> {
+    if ui_old == 0u64 {
+        return .Ok(())
+    }
+    let key = Key.data(owner, ui_old)
+    let ty = match dcu_read_value_ty(e, key) {
+        .Ok(v) => v
+        .Err(_e) => return .Ok(())
+    }
+    let desc_path = if ty == "IDPropertyUIData" {
+        "description"
+    } else {
+        "base.description"
+    }
+    let desc = dcu_read_block_ptr(e, key, ty, desc_path, header)
+    if desc != 0u64 {
+        dcu_delete_block_if_present(mut e, Key.data(owner, desc))
+    }
+    match ty {
+        "IDPropertyUIDataFloat" => {
+            let ptr = dcu_read_block_ptr(e, key, ty, "default_array", header)
+            if ptr != 0u64 {
+                dcu_delete_block_if_present(mut e, Key.data(owner, ptr))
+            }
+        }
+        "IDPropertyUIDataBool" => {
+            let ptr = dcu_read_block_ptr(e, key, ty, "default_array", header)
+            if ptr != 0u64 {
+                dcu_delete_block_if_present(mut e, Key.data(owner, ptr))
+            }
+        }
+        "IDPropertyUIDataString" => {
+            let ptr = dcu_read_block_ptr(e, key, ty, "default_value", header)
+            if ptr != 0u64 {
+                dcu_delete_block_if_present(mut e, Key.data(owner, ptr))
+            }
+        }
+        "IDPropertyUIDataInt" => {
+            let ptr = dcu_read_block_ptr(e, key, ty, "default_array", header)
+            if ptr != 0u64 {
+                dcu_delete_block_if_present(mut e, Key.data(owner, ptr))
+            }
+            let enum_ptr = dcu_read_block_ptr(e, key, ty, "enum_items", header)
+            if enum_ptr != 0u64 {
+                let enum_key = Key.data(owner, enum_ptr)
+                let enum_raw = dcu_read_block_i32(e, key, ty, "enum_items_num", header)
+                let enum_num: u64 = if enum_raw > 0i32 { enum_raw.to_u64() } else { 0u64 }
+                let dna = e.owned.dna
+                let item_size: u64 = match dna.find("IDPropertyUIDataEnumItem") {
+                    .Some(sdna) => match dna.structure(sdna) {
+                        .Some(structure) => structure.size
+                        .None => 0u64
+                    }
+                    .None => 0u64
+                }
+                let offsets = Vec.new<u64>()
+                match dcu_field_span(dna, "IDPropertyUIDataEnumItem", "identifier") {
+                    .Ok(span) => offsets.push(span.0)
+                    .Err(_e) => {}
+                }
+                match dcu_field_span(dna, "IDPropertyUIDataEnumItem", "name") {
+                    .Ok(span) => offsets.push(span.0)
+                    .Err(_e) => {}
+                }
+                match dcu_field_span(dna, "IDPropertyUIDataEnumItem", "description") {
+                    .Ok(span) => offsets.push(span.0)
+                    .Err(_e) => {}
+                }
+                let strings = Vec.new<u64>()
+                match e.bytes(enum_key) {
+                    .Ok(enum_bytes) => {
+                        let data = enum_bytes.to_vec()
+                        let index = 0u64
+                        while index < enum_num {
+                            let base = std.u64.saturating_mul(index, item_size)
+                            let oi = 0u64
+                            while oi < offsets.len() {
+                                let at = std.u64.saturating_add(base, offsets[oi])
+                                let at_end = match ba_core.checked_add_u64(at, header.pointer_size) {
+                                    .Some(v) => v
+                                    .None => std.u64.MAX
+                                }
+                                if at_end <= data.len() {
+                                    match dcu_read_ptr_at(data.view_of(), at, header) {
+                                        .Ok(ptr2) => {
+                                            if ptr2 != 0u64 {
+                                                strings.push(ptr2)
+                                            }
+                                        }
+                                        .Err(_e) => {}
+                                    }
+                                }
+                                oi += 1u64
+                            }
+                            index += 1u64
+                        }
+                    }
+                    .Err(_e) => {}
+                }
+                for string_ptr in strings {
+                    dcu_delete_block_if_present(mut e, Key.data(owner, string_ptr))
+                }
+                dcu_delete_block_if_present(mut e, enum_key)
+            }
+        }
+        _ => {}
+    }
+    dcu_delete_block_if_present(mut e, key)
+    .Ok(())
+}
+
+priv fn dcu_free_meta(
+    mut e: Edit,
+    layout: dcu_Layout,
+    header: ba_blend.Header,
+    owner: u64,
+    element: [u8],
+    meta: dcu_Meta,
+    free_ui: bool,
+    depth: u64,
+) -> Result<(), ShimError> {
+    if depth > dcu_MAX_NESTING {
+        return .Err(dcu_depth_error())
+    }
+    if meta.ty == dcu_IDP_GROUP {
+        let children = dcu_list_children(e, layout, header, owner, meta.first)?
+        for child in children {
+            dcu_delete_property(mut e, layout, header, owner, child)?
+        }
+    } else if (meta.ty == dcu_IDP_STRING || meta.ty == dcu_IDP_ARRAY) && meta.ptr != 0u64 {
+        dcu_delete_block_if_present(mut e, Key.data(owner, meta.ptr))
+    } else if meta.ty == dcu_IDP_IDPARRAY && meta.ptr != 0u64 {
+        let arr_key = Key.data(owner, meta.ptr)
+        let count: u64 = if meta.len > 0i32 { meta.len.to_u64() } else { 0u64 }
+        let data = match e.bytes(arr_key) {
+            .Ok(v) => v.to_vec()
+            .Err(err) => return .Err(err)
+        }
+        let index = 0u64
+        while index < count {
+            let off = match ba_core.checked_mul_u64(index, layout.elem_size) {
+                .Some(v) => v
+                .None => return .Err(ShimError.invalid("IDProperty array offset overflow"))
+            }
+            let end = match ba_core.checked_add_u64(off, layout.elem_size) {
+                .Some(v) => v
+                .None => return .Err(ShimError.invalid("IDProperty array offset overflow"))
+            }
+            if end > data.len() {
+                return .Err(ShimError.invalid("truncated IDProperty array"))
+            }
+            let slice = data[off..end]
+            let elem_meta = dcu_read_meta_at(data.view_of(), layout, header, off)?
+            dcu_free_meta(mut e, layout, header, owner, slice, elem_meta, true, depth + 1u64)?
+            index += 1u64
+        }
+        dcu_delete_block_if_present(mut e, arr_key)
+    }
+    if free_ui {
+        if layout.ui_off is .Some(off) {
+            let ui_end = match ba_core.checked_add_u64(off, header.pointer_size) {
+                .Some(v) => v
+                .None => return .Err(ShimError.invalid("IDProperty pointer offset overflow"))
+            }
+            if ui_end <= element.len() {
+                let ui_old = dcu_read_ptr_at(element, off, header)?
+                dcu_free_ui_data(mut e, header, owner, ui_old)?
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn dcu_free_property(
+    mut e: Edit,
+    layout: dcu_Layout,
+    header: ba_blend.Header,
+    owner: u64,
+    key: Key,
+    free_ui: bool,
+) -> Result<(), ShimError> {
+    let bytes = match e.bytes(key) {
+        .Ok(v) => v.to_vec()
+        .Err(err) => return .Err(err)
+    }
+    let meta = dcu_read_meta_at(bytes.view_of(), layout, header, 0u64)?
+    dcu_free_meta(mut e, layout, header, owner, bytes.view_of(), meta, free_ui, 0u64)
+}
+
+priv fn dcu_clear_property(
+    mut e: Edit,
+    layout: dcu_Layout,
+    header: ba_blend.Header,
+    owner: u64,
+    key: Key,
+) -> Result<(), ShimError> {
+    dcu_free_property(mut e, layout, header, owner, key, true)?
+    dcu_zero_at(mut e, key, layout.data_off, layout.data_size)?
+    if layout.ui_off is .Some(off) {
+        dcu_zero_at(mut e, key, off, header.pointer_size)?
+    }
+    e.int(key, "flag", 0i64)?
+    e.int(key, "subtype", 0i64)?
+    e.int(key, "type", 0i64)?
+    e.int(key, "len", 0i64)?
+    e.int(key, "totallen", 0i64)?
+    .Ok(())
+}
+
+priv fn dcu_clear_property_payload(
+    mut e: Edit,
+    layout: dcu_Layout,
+    header: ba_blend.Header,
+    owner: u64,
+    key: Key,
+) -> Result<(), ShimError> {
+    dcu_free_property(mut e, layout, header, owner, key, false)?
+    dcu_zero_at(mut e, key, layout.data_off, layout.data_size)?
+    e.int(key, "subtype", 0i64)?
+    e.int(key, "type", 0i64)?
+    e.int(key, "len", 0i64)?
+    e.int(key, "totallen", 0i64)?
+    .Ok(())
+}
+
+priv fn dcu_delete_property(
+    mut e: Edit,
+    layout: dcu_Layout,
+    header: ba_blend.Header,
+    owner: u64,
+    key: Key,
+) -> Result<(), ShimError> {
+    dcu_clear_property(mut e, layout, header, owner, key)?
+    e.delete(key)
+}
+
+priv fn dcu_i32_from_i64(value: i64) -> Option<i32> {
+    if value < std.i32.MIN.to_i64() || value > std.i32.MAX.to_i64() {
+        return .None
+    }
+    .Some(value.to_i32())
+}
+
+priv fn dcu_i32_from_u64(value: u64) -> Option<i32> {
+    if value > std.i32.MAX.to_u64() {
+        return .None
+    }
+    .Some(value.to_i32())
+}
+
+priv fn dcu_text_is_i64(text: str) -> bool {
+    match ba_core.parse_i64(text) {
+        .Ok(_) => true
+        .Err(_e) => false
+    }
+}
+
+priv fn dcu_text_is_u64(text: str) -> bool {
+    match ba_core.parse_u64(text) {
+        .Ok(_) => true
+        .Err(_e) => false
+    }
+}
+
+priv fn dcu_text_to_f64(text: str) -> Result<f64, ShimError> {
+    match ba_core.parse_f64(text) {
+        .Ok(value) => {
+            if std.f64.is_finite(value) {
+                return .Ok(value)
+            }
+            .Err(ShimError.invalid("ID property number is not finite"))
+        }
+        .Err(_e) => .Err(ShimError.invalid("ID property number is not finite"))
+    }
+}
+
+priv fn dcu_text_as_i32(text: str) -> Option<i32> {
+    match ba_core.parse_i64(text) {
+        .Ok(value) => return dcu_i32_from_i64(value)
+        .Err(_e) => {}
+    }
+    match ba_core.parse_u64(text) {
+        .Ok(value) => return dcu_i32_from_u64(value)
+        .Err(_e) => {}
+    }
+    match ba_core.parse_f64(text) {
+        .Ok(value) => {
+            if std.f64.is_finite(value)
+                && std.f64.fract(value) == 0.0f64
+                && value >= std.i32.MIN.to_f64()
+                && value <= std.i32.MAX.to_f64()
+            {
+                return .Some(value.to_i32())
+            }
+            return .None
+        }
+        .Err(_e) => return .None
+    }
+}
+
+priv fn dcu_json_float(value: f64) -> Result<std.json.Value, ShimError> {
+    if !std.f64.is_finite(value) {
+        return .Err(ShimError.invalid("ID property number is not finite"))
+    }
+    .Ok(std.json.Value.from_f64(value))
+}
+
+priv fn dcu_is_scalar_subtype(kind: u8) -> bool {
+    kind == dcu_IDP_INT || kind == dcu_IDP_FLOAT || kind == dcu_IDP_DOUBLE || kind == dcu_IDP_BOOLEAN
+}
+
+priv fn dcu_empty_array_subtype(existing_subtype: Option<u8>) -> u8 {
+    match existing_subtype {
+        .Some(kind) => {
+            if dcu_is_scalar_subtype(kind) {
+                return kind
+            }
+            dcu_IDP_DOUBLE
+        }
+        .None => dcu_IDP_DOUBLE
+    }
+}
+
+priv fn dcu_choose_array_subtype(
+    existing_subtype: Option<u8>,
+    all_json_integer: bool,
+    all_fit_i32: bool,
+) -> u8 {
+    match existing_subtype {
+        .Some(kind) => {
+            if kind == dcu_IDP_FLOAT {
+                return dcu_IDP_FLOAT
+            }
+            if kind == dcu_IDP_DOUBLE {
+                return dcu_IDP_DOUBLE
+            }
+            if kind == dcu_IDP_INT && all_fit_i32 {
+                return dcu_IDP_INT
+            }
+            if all_json_integer && all_fit_i32 {
+                return dcu_IDP_INT
+            }
+            dcu_IDP_DOUBLE
+        }
+        .None => {
+            if all_json_integer && all_fit_i32 {
+                return dcu_IDP_INT
+            }
+            dcu_IDP_DOUBLE
+        }
+    }
+}
+
+priv fn dcu_predicted_array_subtype(
+    value: std.json.Value,
+    existing_subtype: Option<u8>,
+) -> Result<u8, ShimError> {
+    let items = match value {
+        .List { items } => items
+        _ => return .Err(ShimError.invalid("ID property arrays support only numbers or booleans"))
+    }
+    let n = items.len()
+    if n == 0u64 {
+        return .Ok(dcu_empty_array_subtype(existing_subtype))
+    }
+    let all_bool = true
+    let all_number = true
+    let i = 0u64
+    while i < n {
+        match items[i] {
+            .Bool { .. } => all_number = false
+            .Number { value: number } => {
+                all_bool = false
+                dcu_text_to_f64(number.text)?
+            }
+            _ => return .Err(ShimError.invalid("ID property arrays support only numbers or booleans"))
+        }
+        i += 1u64
+    }
+    if all_bool {
+        return .Ok(dcu_IDP_BOOLEAN)
+    }
+    if !all_number {
+        return .Err(ShimError.invalid("ID property array has mixed booleans and numbers"))
+    }
+    let all_json_integer = true
+    let all_fit_i32 = true
+    i = 0u64
+    while i < n {
+        match items[i] {
+            .Number { value: number } => {
+                if !(dcu_text_is_i64(number.text) || dcu_text_is_u64(number.text)) {
+                    all_json_integer = false
+                }
+                match dcu_text_as_i32(number.text) {
+                    .Some(_) => {}
+                    .None => all_fit_i32 = false
+                }
+            }
+            _ => {
+                all_json_integer = false
+                all_fit_i32 = false
+            }
+        }
+        i += 1u64
+    }
+    .Ok(dcu_choose_array_subtype(existing_subtype, all_json_integer, all_fit_i32))
+}
+
+priv fn dcu_update_compatible(
+    old_ty: u8,
+    old_subtype: u8,
+    value: std.json.Value,
+) -> Result<bool, ShimError> {
+    let new_ty: u8 = match value {
+        .Null => dcu_IDP_ID
+        .Bool { .. } => dcu_IDP_BOOLEAN
+        .Number { value: number } => {
+            dcu_text_to_f64(number.text)?
+            let fit = dcu_text_as_i32(number.text) is .Some(_)
+            let int_literal = dcu_text_is_i64(number.text) || dcu_text_is_u64(number.text)
+            if old_ty == dcu_IDP_FLOAT {
+                dcu_IDP_FLOAT
+            } else if old_ty == dcu_IDP_DOUBLE {
+                dcu_IDP_DOUBLE
+            } else if old_ty == dcu_IDP_INT {
+                if fit {
+                    dcu_IDP_INT
+                } else {
+                    dcu_IDP_DOUBLE
+                }
+            } else {
+                if fit && int_literal {
+                    dcu_IDP_INT
+                } else {
+                    dcu_IDP_DOUBLE
+                }
+            }
+        }
+        .Str { .. } => dcu_IDP_STRING
+        .List { .. } => dcu_IDP_ARRAY
+        .Object { .. } => dcu_IDP_GROUP
+    }
+    if new_ty != old_ty {
+        return .Ok(false)
+    }
+    if old_ty == dcu_IDP_ARRAY {
+        if !value.is_array() {
+            return .Ok(false)
+        }
+        let subtype = dcu_predicted_array_subtype(value, .Some(old_subtype))?
+        if subtype != old_subtype {
+            return .Ok(false)
+        }
+    }
+    .Ok(true)
+}
+
+priv fn dcu_write_array_property(
+    mut e: Edit,
+    header: ba_blend.Header,
+    owner: u64,
+    key: Key,
+    value: std.json.Value,
+    existing_subtype: Option<u8>,
+) -> Result<(), ShimError> {
+    let items = match value {
+        .List { items } => items
+        _ => return .Err(ShimError.invalid("ID property arrays support only numbers or booleans"))
+    }
+    let n = items.len()
+    let bytes = Vec.new<u8>()
+    let subtype: u8 = 0u8
+    if n == 0u64 {
+        subtype = dcu_empty_array_subtype(existing_subtype)
+    } else {
+        let all_bool = true
+        let all_number = true
+        let i = 0u64
+        while i < n {
+            match items[i] {
+                .Bool { .. } => all_number = false
+                .Number { value: number } => {
+                    all_bool = false
+                    dcu_text_to_f64(number.text)?
+                }
+                _ => return .Err(ShimError.invalid("ID property arrays support only numbers or booleans"))
+            }
+            i += 1u64
+        }
+        if all_bool {
+            subtype = dcu_IDP_BOOLEAN
+            bytes.reserve(n)
+            i = 0u64
+            while i < n {
+                match items[i] {
+                    .Bool { value: flag } => {
+                        if flag {
+                            bytes.push_byte(1u8)
+                        } else {
+                            bytes.push_byte(0u8)
+                        }
+                    }
+                    _ => bytes.push_byte(0u8)
+                }
+                i += 1u64
+            }
+        } else if all_number {
+            let all_json_integer = true
+            let all_fit_i32 = true
+            i = 0u64
+            while i < n {
+                match items[i] {
+                    .Number { value: number } => {
+                        if !(dcu_text_is_i64(number.text) || dcu_text_is_u64(number.text)) {
+                            all_json_integer = false
+                        }
+                        match dcu_text_as_i32(number.text) {
+                            .Some(_) => {}
+                            .None => all_fit_i32 = false
+                        }
+                    }
+                    _ => {
+                        all_json_integer = false
+                        all_fit_i32 = false
+                    }
+                }
+                i += 1u64
+            }
+            subtype = dcu_choose_array_subtype(existing_subtype, all_json_integer, all_fit_i32)
+            if subtype == dcu_IDP_INT {
+                let size = match ba_core.checked_mul_u64(n, 4u64) {
+                    .Some(v) => v
+                    .None => return .Err(ShimError.invalid("ID property array size overflow"))
+                }
+                bytes.reserve(size)
+                i = 0u64
+                while i < n {
+                    match items[i] {
+                        .Number { value: number } => {
+                            let item = match dcu_text_as_i32(number.text) {
+                                .Some(v) => v
+                                .None => return .Err(ShimError.invalid("array integer out of range"))
+                            }
+                            bytes.push_bytes(dcu_endian_i32(item, header.endian))
+                        }
+                        _ => return .Err(ShimError.invalid("expected an array number"))
+                    }
+                    i += 1u64
+                }
+            } else if subtype == dcu_IDP_FLOAT {
+                let size = match ba_core.checked_mul_u64(n, 4u64) {
+                    .Some(v) => v
+                    .None => return .Err(ShimError.invalid("ID property array size overflow"))
+                }
+                bytes.reserve(size)
+                i = 0u64
+                while i < n {
+                    match items[i] {
+                        .Number { value: number } => {
+                            let item = dcu_text_to_f64(number.text)?.to_f32()
+                            if !std.f32.is_finite(item) {
+                                return .Err(ShimError.invalid("array float out of range"))
+                            }
+                            bytes.push_bytes(dcu_endian_f32(item, header.endian))
+                        }
+                        _ => return .Err(ShimError.invalid("expected an array number"))
+                    }
+                    i += 1u64
+                }
+            } else if subtype == dcu_IDP_DOUBLE {
+                let size = match ba_core.checked_mul_u64(n, 8u64) {
+                    .Some(v) => v
+                    .None => return .Err(ShimError.invalid("ID property array size overflow"))
+                }
+                bytes.reserve(size)
+                i = 0u64
+                while i < n {
+                    match items[i] {
+                        .Number { value: number } => {
+                            let item = dcu_text_to_f64(number.text)?
+                            bytes.push_bytes(dcu_endian_f64(item, header.endian))
+                        }
+                        _ => return .Err(ShimError.invalid("expected an array number"))
+                    }
+                    i += 1u64
+                }
+            } else {
+                return .Err(ShimError.internal("unexpected ID property array subtype"))
+            }
+        } else {
+            return .Err(ShimError.invalid("ID property array has mixed booleans and numbers"))
+        }
+    }
+    if bytes.len() == 0u64 {
+        e.ptr(key, "data.pointer", 0u64)?
+        e.int(key, "len", 0i64)?
+        e.int(key, "totallen", 0i64)?
+    } else {
+        let raw = e.raw(owner, bytes.view_of())?
+        e.ptr(key, "data.pointer", raw.old)?
+        let len = match dcu_i32_from_u64(n) {
+            .Some(v) => v
+            .None => return .Err(ShimError.invalid("ID property array length overflow"))
+        }
+        e.int(key, "len", len.to_i64())?
+        e.int(key, "totallen", len.to_i64())?
+    }
+    e.int(key, "subtype", subtype.to_i64())?
+    e.int(key, "type", dcu_IDP_ARRAY.to_i64())?
+    .Ok(())
+}
+
+priv fn dcu_populate_property(
+    mut e: Edit,
+    layout: dcu_Layout,
+    header: ba_blend.Header,
+    owner: u64,
+    key: Key,
+    name: str,
+    value: std.json.Value,
+    existing: Option<(u8, u8)>,
+    depth: u64,
+) -> Result<(), ShimError> {
+    dcu_validate_key(name)?
+    if depth > dcu_MAX_NESTING {
+        return .Err(dcu_depth_error())
+    }
+    e.string(key, "name", name)?
+    e.int(key, "flag", 0i64)?
+    e.int(key, "totallen", 0i64)?
+    let existing_ty: Option<u8> = match existing {
+        .Some(pair) => .Some(pair.0)
+        .None => .None
+    }
+    match value {
+        .Null => {
+            e.int(key, "type", dcu_IDP_ID.to_i64())?
+            e.int(key, "subtype", 0i64)?
+            e.int(key, "len", 0i64)?
+            e.ptr(key, "data.pointer", 0u64)?
+        }
+        .Bool { value: flag } => {
+            e.int(key, "type", dcu_IDP_BOOLEAN.to_i64())?
+            e.int(key, "subtype", 0i64)?
+            e.int(key, "len", 0i64)?
+            if flag {
+                e.int(key, "data.val", 1i64)?
+            } else {
+                e.int(key, "data.val", 0i64)?
+            }
+        }
+        .Number { value: number } => {
+            let float = dcu_text_to_f64(number.text)?
+            let fit = dcu_text_as_i32(number.text) is .Some(_)
+            let int_literal = dcu_text_is_i64(number.text) || dcu_text_is_u64(number.text)
+            let kind: u8 = match existing_ty {
+                .Some(old) => {
+                    if old == dcu_IDP_FLOAT {
+                        dcu_IDP_FLOAT
+                    } else if old == dcu_IDP_DOUBLE {
+                        dcu_IDP_DOUBLE
+                    } else if old == dcu_IDP_INT && fit {
+                        dcu_IDP_INT
+                    } else if int_literal && fit {
+                        dcu_IDP_INT
+                    } else {
+                        dcu_IDP_DOUBLE
+                    }
+                }
+                .None => {
+                    if int_literal && fit {
+                        dcu_IDP_INT
+                    } else {
+                        dcu_IDP_DOUBLE
+                    }
+                }
+            }
+            e.int(key, "type", kind.to_i64())?
+            e.int(key, "subtype", 0i64)?
+            e.int(key, "len", 0i64)?
+            if kind == dcu_IDP_INT {
+                let item = match dcu_text_as_i32(number.text) {
+                    .Some(v) => v
+                    .None => return .Err(ShimError.invalid("ID property int out of range"))
+                }
+                e.int(key, "data.val", item.to_i64())?
+            } else if kind == dcu_IDP_FLOAT {
+                let item = float.to_f32()
+                if !std.f32.is_finite(item) {
+                    return .Err(ShimError.invalid("ID property float out of range"))
+                }
+                dcu_write_at(mut e, key, layout.val_off, dcu_endian_f32(item, header.endian))?
+            } else if kind == dcu_IDP_DOUBLE {
+                dcu_write_at(mut e, key, layout.val_off, dcu_endian_f64(float, header.endian))?
+            } else {
+                return .Err(ShimError.internal("unexpected ID property number type"))
+            }
+        }
+        .Str { value: text } => {
+            if ba_core.str_has_nul(text) {
+                return .Err(ShimError.invalid("ID property string contains a NUL byte"))
+            }
+            let total = match ba_core.checked_add_u64(text.len(), 1u64) {
+                .Some(v) => v
+                .None => return .Err(ShimError.invalid("ID property string length overflow"))
+            }
+            let len = match dcu_i32_from_u64(total) {
+                .Some(v) => v
+                .None => return .Err(ShimError.invalid("ID property string length overflow"))
+            }
+            let bytes = Vec.with_capacity<u8>(text.len() + 1u64)
+            bytes.push_str(text)
+            bytes.push_byte(0u8)
+            let raw = e.raw(owner, bytes.view_of())?
+            e.ptr(key, "data.pointer", raw.old)?
+            e.int(key, "len", len.to_i64())?
+            e.int(key, "totallen", len.to_i64())?
+            e.int(key, "subtype", dcu_IDP_STRING_SUB_UTF8.to_i64())?
+            e.int(key, "type", dcu_IDP_STRING.to_i64())?
+        }
+        .List { .. } => {
+            let existing_subtype: Option<u8> = match existing {
+                .Some(pair) => {
+                    if pair.0 == dcu_IDP_ARRAY {
+                        .Some(pair.1)
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+            dcu_write_array_property(mut e, header, owner, key, value.clone(), existing_subtype)?
+        }
+        .Object { keys, values } => {
+            e.int(key, "type", dcu_IDP_GROUP.to_i64())?
+            e.int(key, "subtype", 0i64)?
+            e.int(key, "len", 0i64)?
+            let map = std.BTreeMap.new<str, std.json.Value>()
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let i = 0u64
+            while i < n {
+                let child_key = keys[i].clone()
+                let child_val = values[i].clone()
+                map.insert(move child_key, move child_val)
+                i += 1u64
+            }
+            let entries = map.entries_cloned()
+            let count = 0i64
+            for pair in move entries {
+                let child_name = pair.0
+                let child_value = pair.1
+                dcu_validate_key(child_name)?
+                let child = e.add(owner, "IDProperty", 1u64)?
+                dcu_populate_property(
+                    mut e,
+                    layout,
+                    header,
+                    owner,
+                    child,
+                    child_name,
+                    child_value,
+                    .None,
+                    depth + 1u64,
+                )?
+                e.push(key, "data.group", child)?
+                count += 1i64
+            }
+            e.int(key, "len", count)?
+        }
+    }
+    .Ok(())
+}
+
+priv fn dcu_prop_type(prop: ba_blend.Value) -> Result<u8, ShimError> {
+    if prop.ty != "IDProperty" {
+        return .Err(ShimError.invalid("expected an IDProperty block"))
+    }
+    let raw = prop.int("type")
+    if raw < 0i64 || raw > 255i64 {
+        return .Err(ShimError.invalid("invalid IDProperty type tag"))
+    }
+    .Ok(raw.to_u8())
+}
+
+priv fn dcu_read_prop_double(prop: ba_blend.Value) -> Result<f64, ShimError> {
+    let data = match prop.field("data") {
+        .Some(v) => v
+        .None => return .Err(ShimError.invalid("IDProperty has no data field"))
+    }
+    let val = match data.field("val") {
+        .Some(v) => v
+        .None => return .Err(ShimError.invalid("IDPropertyData has no val field"))
+    }
+    let offset = match ba_core.checked_sub_u64(val.offset, data.offset) {
+        .Some(v) => v
+        .None => return .Err(ShimError.invalid("invalid IDPropertyData val offset"))
+    }
+    let end = match ba_core.checked_add_u64(offset, 8u64) {
+        .Some(v) => v
+        .None => return .Err(ShimError.invalid("truncated IDProperty double"))
+    }
+    if end > data.data.len() {
+        return .Err(ShimError.invalid("truncated IDProperty double"))
+    }
+    let raw = [
+        data.data[offset], data.data[offset + 1u64], data.data[offset + 2u64], data.data[offset + 3u64],
+        data.data[offset + 4u64], data.data[offset + 5u64], data.data[offset + 6u64], data.data[offset + 7u64],
+    ]
+    .Ok(std.f64.from_bits(ba_blend.Endian.u64(prop.file.header.endian, raw)))
+}
+
+priv fn dcu_read_prop_string(prop: ba_blend.Value) -> Result<str, ShimError> {
+    let raw_len = prop.int("len")
+    if raw_len <= 0i64 {
+        return .Ok("")
+    }
+    let len = raw_len.to_u64()
+    let bytes = match prop.data_bytes("data.pointer") {
+        .Some(v) => v
+        .None => return .Err(ShimError.invalid("IDProperty string has no data block"))
+    }
+    let take = if bytes.len() < len { bytes.len() } else { len }
+    let end = 0u64
+    while end < take {
+        if bytes[end] == 0u8 {
+            break
+        }
+        end += 1u64
+    }
+    .Ok(ba_core.str_from_utf8_lossy(bytes[0u64..end]))
+}
+
+priv fn dcu_prop_array_to_json(prop: ba_blend.Value, subtype: u8) -> Result<std.json.Value, ShimError> {
+    let raw_len = prop.int("len")
+    if raw_len < 0i64 {
+        return .Err(ShimError.invalid("negative IDProperty array length"))
+    }
+    let len = raw_len.to_u64()
+    let element_size: u64 = if subtype == dcu_IDP_INT || subtype == dcu_IDP_FLOAT {
+        4u64
+    } else if subtype == dcu_IDP_DOUBLE {
+        8u64
+    } else if subtype == dcu_IDP_BOOLEAN {
+        1u64
+    } else {
+        return .Err(ShimError.unsupported("ID property array subtype ${subtype} is not supported"))
+    }
+    if len == 0u64 {
+        return .Ok(ba_core.j_arr_empty())
+    }
+    let needed = match ba_core.checked_mul_u64(len, element_size) {
+        .Some(v) => v
+        .None => return .Err(ShimError.invalid("IDProperty array size overflow"))
+    }
+    let bytes = match prop.data_bytes("data.pointer") {
+        .Some(v) => v
+        .None => return .Err(ShimError.invalid("IDProperty array has no data block"))
+    }
+    if needed > bytes.len() {
+        return .Err(ShimError.invalid("truncated IDProperty array"))
+    }
+    let endian = prop.file.header.endian
+    let out = Vec.with_capacity<std.json.Value>(len)
+    if subtype == dcu_IDP_INT {
+        let i = 0u64
+        while i < len {
+            let at = i * 4u64
+            let raw = [bytes[at], bytes[at + 1u64], bytes[at + 2u64], bytes[at + 3u64]]
+            let item = ba_blend.Endian.u32(endian, raw).to_i32()
+            out.push(ba_core.j_i64(item.to_i64()))
+            i += 1u64
+        }
+    } else if subtype == dcu_IDP_FLOAT {
+        let i = 0u64
+        while i < len {
+            let at = i * 4u64
+            let raw = [bytes[at], bytes[at + 1u64], bytes[at + 2u64], bytes[at + 3u64]]
+            let item = ba_blend.Endian.f32(endian, raw)
+            out.push(dcu_json_float(item.to_f64())?)
+            i += 1u64
+        }
+    } else if subtype == dcu_IDP_DOUBLE {
+        let i = 0u64
+        while i < len {
+            let at = i * 8u64
+            let raw = [
+                bytes[at], bytes[at + 1u64], bytes[at + 2u64], bytes[at + 3u64],
+                bytes[at + 4u64], bytes[at + 5u64], bytes[at + 6u64], bytes[at + 7u64],
+            ]
+            let item = std.f64.from_bits(ba_blend.Endian.u64(endian, raw))
+            out.push(dcu_json_float(item)?)
+            i += 1u64
+        }
+    } else if subtype == dcu_IDP_BOOLEAN {
+        let i = 0u64
+        while i < len {
+            out.push(ba_core.j_bool(bytes[i] != 0u8))
+            i += 1u64
+        }
+    } else {
+        return .Err(ShimError.unsupported("ID property array subtype ${subtype} is not supported"))
+    }
+    .Ok(ba_core.j_arr(move out))
+}
+
+priv fn dcu_prop_to_json(prop: ba_blend.Value, depth: u64) -> Result<std.json.Value, ShimError> {
+    if depth > dcu_MAX_NESTING {
+        return .Err(dcu_depth_error())
+    }
+    let kind = dcu_prop_type(prop)?
+    let raw_sub = prop.int("subtype")
+    let subtype: u8 = if raw_sub >= 0i64 && raw_sub <= 255i64 {
+        raw_sub.to_u8()
+    } else {
+        255u8
+    }
+    match kind {
+        1u8 => {
+            let value = prop.int("data.val").to_i32()
+            .Ok(ba_core.j_i64(value.to_i64()))
+        }
+        2u8 => dcu_json_float(prop.float("data.val").to_f64())
+        8u8 => dcu_json_float(dcu_read_prop_double(prop)?)
+        10u8 => .Ok(ba_core.j_bool(prop.int("data.val") != 0i64))
+        0u8 => {
+            let text = dcu_read_prop_string(prop)?
+            .Ok(ba_core.j_str(text))
+        }
+        5u8 => dcu_prop_array_to_json(prop, subtype)
+        6u8 => {
+            let map = std.BTreeMap.new<str, std.json.Value>()
+            for child in prop.list("data.group") {
+                if child.ty != "IDProperty" {
+                    return .Err(ShimError.invalid("ID property group member is not an IDProperty"))
+                }
+                let name = child.string("name").clone()
+                let value = dcu_prop_to_json(child, depth + 1u64)?
+                map.insert(move name, move value)
+            }
+            let pairs = map.entries_cloned()
+            .Ok(ba_core.j_obj(move pairs))
+        }
+        7u8 => {
+            let old = prop.ptr("data.pointer")
+            if old == 0u64 {
+                .Ok(std.json.Value.Null)
+            } else {
+                match prop.file.get(old) {
+                    .Some(target) => .Ok(ba_core.j_str(target.id_name()))
+                    .None => .Ok(std.json.Value.Null)
+                }
+            }
+        }
+        9u8 => {
+            let raw_len = prop.int("len")
+            if raw_len < 0i64 {
+                return .Err(ShimError.invalid("negative IDProperty array length"))
+            }
+            let len = raw_len.to_u64()
+            let out = Vec.with_capacity<std.json.Value>(len)
+            let elems = prop.array("data.pointer")
+            let take = if len < elems.len() { len } else { elems.len() }
+            let i = 0u64
+            while i < take {
+                let element = elems[i]
+                if element.ty != "IDProperty" {
+                    return .Err(ShimError.invalid("ID property array element is not an IDProperty"))
+                }
+                out.push(dcu_prop_to_json(element, depth + 1u64)?)
+                i += 1u64
+            }
+            .Ok(ba_core.j_arr(move out))
+        }
+        _ => .Err(ShimError.unsupported("ID property type ${kind} is not supported"))
+    }
+}
+
+priv fn dcu_read_only_find_child(root: ba_blend.Value, key: str) -> Result<Option<ba_blend.Value>, ShimError> from { root } {
+    if root.int("type") != dcu_IDP_GROUP.to_i64() {
+        return .Err(ShimError.invalid("ID properties root is not a group"))
+    }
+    for child in root.list("data.group") {
+        if child.ty == "IDProperty" && child.string("name") == key {
+            let .Some(block) = root.file.resolve_raw(child.start, child.old) else {
+                return .Ok(.None)
+            }
+            return .Ok(ba_blend.Value.from_raw(root.file, block, child.offset))
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn dcu_adapter_entry(prop: ba_blend.Value) -> Result<Option<std.json.Value>, ShimError> {
+    let kind = dcu_prop_type(prop)?
+    let raw_sub = prop.int("subtype")
+    let subtype: u8 = if raw_sub >= 0i64 && raw_sub <= 255i64 {
+        raw_sub.to_u8()
+    } else {
+        255u8
+    }
+    let type_name: str = ""
+    let value: std.json.Value = std.json.Value.Null
+    match kind {
+        1u8 => {
+            type_name = "INT"
+            value = dcu_prop_to_json(prop, 0u64)?
+        }
+        2u8 => {
+            type_name = "FLOAT"
+            value = dcu_prop_to_json(prop, 0u64)?
+        }
+        8u8 => {
+            type_name = "FLOAT"
+            value = dcu_prop_to_json(prop, 0u64)?
+        }
+        10u8 => {
+            type_name = "BOOL"
+            value = dcu_prop_to_json(prop, 0u64)?
+        }
+        0u8 => {
+            type_name = "STRING"
+            value = dcu_prop_to_json(prop, 0u64)?
+        }
+        7u8 => {
+            type_name = "ID"
+            value = dcu_prop_to_json(prop, 0u64)?
+        }
+        5u8 => {
+            if subtype == dcu_IDP_INT {
+                type_name = "INT_ARRAY"
+                value = dcu_prop_to_json(prop, 0u64)?
+            } else if subtype == dcu_IDP_FLOAT || subtype == dcu_IDP_DOUBLE {
+                type_name = "FLOAT_ARRAY"
+                value = dcu_prop_to_json(prop, 0u64)?
+            } else if subtype == dcu_IDP_BOOLEAN {
+                type_name = "BOOL_ARRAY"
+                value = dcu_prop_to_json(prop, 0u64)?
+            } else {
+                return .Ok(.None)
+            }
+        }
+        _ => return .Ok(.None)
+    }
+    let entry = std.BTreeMap.new<str, std.json.Value>()
+    entry.insert("value", move value)
+    entry.insert("type", ba_core.j_str(type_name))
+    let pairs = entry.entries_cloned()
+    .Ok(.Some(ba_core.j_obj(move pairs)))
+}
+
+priv fn dcu_native_id_value_with_props(
+    eng: NativeEngine,
+    h: Handle,
+) -> Result<ba_blend.Value, ShimError> from { eng } {
+    let value = eng.value(h)?
+    let ty = value.ty.clone()
+    match dcu_id_properties_path(value.file.dna, ty) {
+        .Some(_) => {}
+        .None => return .Err(ShimError.invalid("${ty} does not support ID properties"))
+    }
+    .Ok(value)
+}
+
+priv fn dcu_read_raw_value(file: ba_blend.Blend, raw_old: u64, old: u64, offset: u64) -> Option<ba_blend.Value> from { file } {
+    let .Some(block) = file.resolve_raw(raw_old, old) else {
+        return .None
+    }
+    ba_blend.Value.from_raw(file, block, offset)
+}
+
+priv fn dcu_root_coords(value: ba_blend.Value) -> Result<Option<(u64, u64, u64)>, ShimError> {
+    let path = match dcu_id_properties_path(value.file.dna, value.ty) {
+        .Some(p) => p.clone()
+        .None => return .Ok(.None)
+    }
+    let .Some(root) = value.follow(path) else {
+        return .Ok(.None)
+    }
+    if root.ty != "IDProperty" {
+        return .Err(ShimError.invalid("ID properties pointer does not reference an IDProperty"))
+    }
+    .Ok(.Some((root.start, root.old, root.offset)))
+}
+
+priv fn dcu_native_read_prop_root(
+    eng: NativeEngine,
+    h: Handle,
+) -> Result<Option<(u64, u64, u64)>, ShimError> {
+    let value = dcu_native_id_value_with_props(eng, h)?
+    dcu_root_coords(value)
+}
+
+pub fn NativeEngine.idprop_get(eng: NativeEngine, h: Handle, key: str) -> Result<std.json.Value, ShimError> {
+    let root_coords = dcu_native_read_prop_root(eng, h)?
+    let file = eng.document()
+    let root_opt: Option<ba_blend.Value> = match root_coords {
+        .Some(c) => dcu_read_raw_value(file, c.0, c.1, c.2)
+        .None => .None
+    }
+    let root = match root_opt {
+        .Some(r) => r
+        .None => return .Err(ShimError.missing("ID property '${key}' not found"))
+    }
+    let child_opt = dcu_read_only_find_child(root, key)?
+    let child = match child_opt {
+        .Some(c) => c
+        .None => return .Err(ShimError.missing("ID property '${key}' not found"))
+    }
+    dcu_prop_to_json(child, 0u64)
+}
+
+pub fn NativeEngine.idprop_keys(eng: NativeEngine, h: Handle) -> Result<Vec<str>, ShimError> {
+    let root_coords = dcu_native_read_prop_root(eng, h)?
+    let file = eng.document()
+    let root_opt: Option<ba_blend.Value> = match root_coords {
+        .Some(c) => dcu_read_raw_value(file, c.0, c.1, c.2)
+        .None => .None
+    }
+    let root = match root_opt {
+        .Some(r) => r
+        .None => return .Ok(Vec.new<str>())
+    }
+    if root.int("type") != dcu_IDP_GROUP.to_i64() {
+        return .Err(ShimError.invalid("ID properties root is not a group"))
+    }
+    let keys = Vec.new<str>()
+    for child in root.list("data.group") {
+        if child.ty != "IDProperty" {
+            return .Err(ShimError.invalid("ID property group member is not an IDProperty"))
+        }
+        keys.push(child.string("name").clone())
+    }
+    .Ok(keys)
+}
+
+pub fn NativeEngine.idprop_set(
+    mut eng: NativeEngine,
+    h: Handle,
+    key: str,
+    move value: std.json.Value,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    eng.writable(h)?
+    dcu_validate_key(key)?
+    let info = dcu_native_id_value_with_props(eng, h)?
+    let info_ty = info.ty.clone()
+    let props_path = match dcu_id_properties_path(info.file.dna, info_ty) {
+        .Some(p) => p
+        .None => return .Err(ShimError.invalid("ID type has no properties field"))
+    }
+    let root_old = info.ptr(props_path)
+    let owner_old = h.owner()
+    let target_key = h.key
+    let driven_path = dcu_data_path(key)
+    eng.check_driven(h, driven_path)?
+    let key_owned = key.clone()
+    eng.edit({ mut e => {
+        let layout = dcu_layout_load(e.owned.dna)?
+        let header = e.owned.header
+        let root_key: Key = if root_old == 0u64 {
+            let root = e.add(owner_old, "IDProperty", 1u64)?
+            e.string(root, "name", "__root__")?
+            e.int(root, "type", dcu_IDP_GROUP.to_i64())?
+            e.int(root, "subtype", 0i64)?
+            e.int(root, "len", 0i64)?
+            e.int(root, "totallen", 0i64)?
+            e.ptr(target_key, props_path, root.old)?
+            root
+        } else {
+            Key.data(owner_old, root_old)
+        }
+        let root_meta = dcu_read_meta(e, layout, header, root_key)?
+        if root_meta.ty != dcu_IDP_GROUP {
+            return .Err(ShimError.invalid("ID properties root is not a group"))
+        }
+        let existing_opt = dcu_find_child_edit(e, layout, header, owner_old, root_key, key_owned)?
+        match existing_opt {
+            .Some(child) => {
+                let old_meta = dcu_read_meta(e, layout, header, child)?
+                let old_flag = match e.value(child) {
+                    .Ok(v) => v.int("flag")
+                    .Err(err) => return .Err(err)
+                }
+                let compatible = dcu_update_compatible(old_meta.ty, old_meta.subtype, value)?
+                if compatible {
+                    dcu_clear_property_payload(mut e, layout, header, owner_old, child)?
+                } else {
+                    dcu_clear_property(mut e, layout, header, owner_old, child)?
+                }
+                dcu_populate_property(
+                    mut e,
+                    layout,
+                    header,
+                    owner_old,
+                    child,
+                    key_owned,
+                    value,
+                    .Some((old_meta.ty, old_meta.subtype)),
+                    0u64,
+                )?
+                if compatible {
+                    e.int(child, "flag", old_flag)?
+                }
+            }
+            .None => {
+                let child = e.add(owner_old, "IDProperty", 1u64)?
+                dcu_populate_property(
+                    mut e,
+                    layout,
+                    header,
+                    owner_old,
+                    child,
+                    key_owned,
+                    value,
+                    .None,
+                    0u64,
+                )?
+                e.push(root_key, "data.group", child)?
+                let len = std.i32.saturating_add(root_meta.len, 1i32)
+                e.int(root_key, "len", len.to_i64())?
+            }
+        }
+        .Ok(())
+    }})?
+    .Ok(())
+}
+
+pub fn NativeEngine.idprop_get_bytes(
+    eng: NativeEngine,
+    h: Handle,
+    key: str,
+) -> Result<Vec<u8>, ShimError> {
+    let root_coords = dcu_native_read_prop_root(eng, h)?
+    let file = eng.document()
+    let root_opt: Option<ba_blend.Value> = match root_coords {
+        .Some(c) => dcu_read_raw_value(file, c.0, c.1, c.2)
+        .None => .None
+    }
+    let root = match root_opt {
+        .Some(r) => r
+        .None => return .Err(ShimError.missing("ID property '${key}' not found"))
+    }
+    let child_opt = dcu_read_only_find_child(root, key)?
+    let child = match child_opt {
+        .Some(c) => c
+        .None => return .Err(ShimError.missing("ID property '${key}' not found"))
+    }
+    let ty = child.int("type")
+    let subtype = child.int("subtype")
+    if ty != dcu_IDP_STRING.to_i64() || subtype != dcu_IDP_STRING_SUB_BYTE.to_i64() {
+        return .Err(ShimError.invalid("ID property '${key}' is not a binary byte string (type=${ty}, subtype=${subtype})"))
+    }
+    let raw_len = child.int("len")
+    let len: u64 = if raw_len > 0i64 { raw_len.to_u64() } else { 0u64 }
+    if len == 0u64 {
+        return .Ok(Vec.new<u8>())
+    }
+    let data = match child.data_bytes("data.pointer") {
+        .Some(v) => v
+        .None => return .Err(ShimError.invalid("ID property '${key}' missing data block"))
+    }
+    if data.len() < len {
+        return .Err(ShimError.invalid("ID property '${key}' truncated: expected ${len} bytes, got ${data.len()}"))
+    }
+    .Ok(data[0u64..len].to_vec())
+}
+
+pub fn NativeEngine.idprop_set_bytes(
+    mut eng: NativeEngine,
+    h: Handle,
+    key: str,
+    data: [u8],
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    eng.writable(h)?
+    dcu_validate_key(key)?
+    if data.len() > std.i32.MAX.to_u64() {
+        return .Err(ShimError.invalid("binary ID property length overflow"))
+    }
+    let byte_len = data.len().to_i32()
+    let info = dcu_native_id_value_with_props(eng, h)?
+    let info_ty = info.ty.clone()
+    let props_path = match dcu_id_properties_path(info.file.dna, info_ty) {
+        .Some(p) => p
+        .None => return .Err(ShimError.invalid("ID type has no properties field"))
+    }
+    let root_old = info.ptr(props_path)
+    let owner_old = h.owner()
+    let target_key = h.key
+    let driven_path = dcu_data_path(key)
+    eng.check_driven(h, driven_path)?
+    let key_owned = key.clone()
+    let bytes_owned = data.to_vec()
+    eng.edit({ mut e => {
+        let layout = dcu_layout_load(e.owned.dna)?
+        let header = e.owned.header
+        let root_key: Key = if root_old == 0u64 {
+            let root = e.add(owner_old, "IDProperty", 1u64)?
+            e.string(root, "name", "__root__")?
+            e.int(root, "type", dcu_IDP_GROUP.to_i64())?
+            e.int(root, "subtype", 0i64)?
+            e.int(root, "len", 0i64)?
+            e.int(root, "totallen", 0i64)?
+            e.ptr(target_key, props_path, root.old)?
+            root
+        } else {
+            Key.data(owner_old, root_old)
+        }
+        let root_meta = dcu_read_meta(e, layout, header, root_key)?
+        if root_meta.ty != dcu_IDP_GROUP {
+            return .Err(ShimError.invalid("ID properties root is not a group"))
+        }
+        let existing_opt = dcu_find_child_edit(e, layout, header, owner_old, root_key, key_owned)?
+        let reused = false
+        let child: Key = match existing_opt {
+            .Some(existing) => {
+                let pointer: u64 = match e.value(existing) {
+                    .Ok(v) => v.ptr("data.pointer")
+                    .Err(err) => return .Err(err)
+                }
+                let cur_type: i64 = match e.value(existing) {
+                    .Ok(v) => v.int("type")
+                    .Err(err) => return .Err(err)
+                }
+                let cur_subtype: i64 = match e.value(existing) {
+                    .Ok(v) => v.int("subtype")
+                    .Err(err) => return .Err(err)
+                }
+                let cur_len: i64 = match e.value(existing) {
+                    .Ok(v) => v.int("len")
+                    .Err(err) => return .Err(err)
+                }
+                if !bytes_owned.is_empty()
+                    && pointer != 0u64
+                    && cur_type == dcu_IDP_STRING.to_i64()
+                    && cur_subtype == dcu_IDP_STRING_SUB_BYTE.to_i64()
+                    && cur_len == byte_len.to_i64()
+                {
+                    match e.bytes_mut(Key.data(owner_old, pointer)) {
+                        .Ok(stored) => {
+                            if stored.len() == bytes_owned.len() {
+                                let k = 0u64
+                                while k < bytes_owned.len() {
+                                    stored[k] = bytes_owned[k]
+                                    k += 1u64
+                                }
+                                reused = true
+                            }
+                        }
+                        .Err(_e) => {}
+                    }
+                }
+                if !reused {
+                    dcu_clear_property(mut e, layout, header, owner_old, existing)?
+                }
+                existing
+            }
+            .None => {
+                let fresh = e.add(owner_old, "IDProperty", 1u64)?
+                e.push(root_key, "data.group", fresh)?
+                let len = std.i32.saturating_add(root_meta.len, 1i32)
+                e.int(root_key, "len", len.to_i64())?
+                fresh
+            }
+        }
+        if !reused {
+            e.string(child, "name", key_owned)?
+            e.int(child, "type", dcu_IDP_STRING.to_i64())?
+            e.int(child, "subtype", dcu_IDP_STRING_SUB_BYTE.to_i64())?
+            e.int(child, "len", byte_len.to_i64())?
+            e.int(child, "totallen", byte_len.to_i64())?
+            if bytes_owned.is_empty() {
+                e.ptr(child, "data.pointer", 0u64)?
+            } else {
+                let raw = e.raw(owner_old, bytes_owned.view_of())?
+                e.ptr(child, "data.pointer", raw.old)?
+            }
+        }
+        .Ok(())
+    }})?
+    .Ok(())
+}
+
+pub fn NativeEngine.idprop_remove(
+    mut eng: NativeEngine,
+    h: Handle,
+    key: str,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    eng.writable(h)?
+    let info = dcu_native_id_value_with_props(eng, h)?
+    let info_ty = info.ty.clone()
+    let props_path = match dcu_id_properties_path(info.file.dna, info_ty) {
+        .Some(p) => p
+        .None => return .Err(ShimError.invalid("ID type has no properties field"))
+    }
+    let root_old = info.ptr(props_path)
+    let owner_old = h.owner()
+    let root_coords = dcu_native_read_prop_root(eng, h)?
+    let file = eng.document()
+    let root_opt: Option<ba_blend.Value> = match root_coords {
+        .Some(c) => dcu_read_raw_value(file, c.0, c.1, c.2)
+        .None => .None
+    }
+    let root = match root_opt {
+        .Some(r) => r
+        .None => return .Err(ShimError.missing("ID property '${key}' not found"))
+    }
+    let child_opt = dcu_read_only_find_child(root, key)?
+    if child_opt is .None {
+        return .Err(ShimError.missing("ID property '${key}' not found"))
+    }
+    let driven_path = dcu_data_path(key)
+    eng.check_driven(h, driven_path)?
+    let key_owned = key.clone()
+    eng.edit({ mut e => {
+        let layout = dcu_layout_load(e.owned.dna)?
+        let header = e.owned.header
+        if root_old == 0u64 {
+            return .Err(ShimError.missing("ID property '${key_owned}' not found"))
+        }
+        let root_key = Key.data(owner_old, root_old)
+        let root_meta = dcu_read_meta(e, layout, header, root_key)?
+        let child_opt = dcu_find_child_edit(e, layout, header, owner_old, root_key, key_owned)?
+        let child = match child_opt {
+            .Some(c) => c
+            .None => return .Err(ShimError.missing("ID property '${key_owned}' not found"))
+        }
+        e.unlink(root_key, "data.group", child)?
+        let raw_len = std.i32.saturating_sub(root_meta.len, 1i32)
+        let len = if raw_len > 0i32 { raw_len } else { 0i32 }
+        e.int(root_key, "len", len.to_i64())?
+        dcu_delete_property(mut e, layout, header, owner_old, child)?
+        .Ok(())
+    }})?
+    .Ok(())
+}
+
+pub fn NativeEngine.custom_props_op_json(
+    mut eng: NativeEngine,
+    op: str,
+    obj: str,
+    payload: str,
+) -> Result<str, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let h = eng.find(Kind.Object, obj)?
+    match op {
+        "inspect" => {
+            let map = std.BTreeMap.new<str, std.json.Value>()
+            let root_coords = dcu_native_read_prop_root(eng, h)?
+            let file = eng.document()
+            let root_opt: Option<ba_blend.Value> = match root_coords {
+                .Some(c) => dcu_read_raw_value(file, c.0, c.1, c.2)
+                .None => .None
+            }
+            if root_opt is .Some(root) {
+                if root.int("type") != dcu_IDP_GROUP.to_i64() {
+                    return .Err(ShimError.invalid("ID properties root is not a group"))
+                }
+                for child in root.list("data.group") {
+                    if child.ty != "IDProperty" {
+                        return .Err(ShimError.invalid("ID property group member is not an IDProperty"))
+                    }
+                    let name = child.string("name").clone()
+                    if name == "_RNA_UI" {
+                        continue
+                    }
+                    match dcu_adapter_entry(child)? {
+                        .Some(entry) => map.insert(move name, move entry)
+                        .None => {}
+                    }
+                }
+            }
+            let pairs = map.entries_cloned()
+            let out = ba_core.j_obj(move pairs)
+            .Ok(ba_core.j_encode(out))
+        }
+        "apply" => {
+            let parsed: std.json.Value = try {
+                std.json.Value.parse(payload)?
+            } catch {
+                e => return .Err(ShimError.from_json(e))
+            }
+            if !std.json.Value.is_object(parsed) {
+                return .Err(ShimError.invalid("payload_json must be a JSON object"))
+            }
+            let object_map = std.BTreeMap.new<str, std.json.Value>()
+            match parsed {
+                .Object { keys, values } => {
+                    let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                    let i = 0u64
+                    while i < n {
+                        let k = keys[i].clone()
+                        let v = values[i].clone()
+                        object_map.insert(move k, move v)
+                        i += 1u64
+                    }
+                }
+                _ => return .Err(ShimError.invalid("payload_json must be a JSON object"))
+            }
+            let present = Set.new<str>()
+            let existing_keys = eng.idprop_keys(h)?
+            for k in existing_keys {
+                present.insert(k.clone())
+            }
+            let created = Vec.new<std.json.Value>()
+            let updated = Vec.new<std.json.Value>()
+            let deleted = Vec.new<std.json.Value>()
+            let entries = object_map.entries_cloned()
+            for pair in move entries {
+                let key = pair.0
+                let spec = pair.1
+                let value: std.json.Value = if spec.is_object() {
+                    if ba_core.j_has(spec, "default") {
+                        match ba_core.j_get(spec, "default") {
+                            .Some(v) => v
+                            .None => spec.clone()
+                        }
+                    } else if ba_core.j_has(spec, "value") {
+                        match ba_core.j_get(spec, "value") {
+                            .Some(v) => v
+                            .None => spec.clone()
+                        }
+                    } else {
+                        spec.clone()
+                    }
+                } else {
+                    spec.clone()
+                }
+                if value.is_null() {
+                    if present.remove(key) {
+                        eng.idprop_remove(h, key)?
+                        deleted.push(ba_core.j_str(key))
+                    }
+                    continue
+                }
+                eng.idprop_set(h, key, move value)?
+                let key_copy = key.clone()
+                if present.insert(move key_copy) {
+                    created.push(ba_core.j_str(key))
+                } else {
+                    updated.push(ba_core.j_str(key))
+                }
+            }
+            let out_pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+            out_pairs.push(("created", ba_core.j_arr(move created)))
+            out_pairs.push(("deleted", ba_core.j_arr(move deleted)))
+            out_pairs.push(("updated", ba_core.j_arr(move updated)))
+            let out = ba_core.j_obj(move out_pairs)
+            .Ok(ba_core.j_encode(out))
+        }
+        other => .Err(ShimError.unsupported("Unknown custom_props op: ${other}"))
+    }
+}
+
+priv fn dcu_update_f64(updates: Map<str, std.json.Value>, name: str) -> Result<Option<f64>, ShimError> {
+    let v = match updates.lookup_str(name) {
+        .Some(v) => v
+        .None => return .Ok(.None)
+    }
+    match v.as_f64() {
+        .Some(n) => {
+            if std.f64.is_finite(n) {
+                return .Ok(.Some(n))
+            }
+            .Err(ShimError.value("'${name}' expects a finite number"))
+        }
+        .None => .Err(ShimError.value("'${name}' expects a finite number"))
+    }
+}
+
+priv fn dcu_update_i32(updates: Map<str, std.json.Value>, name: str) -> Result<Option<i32>, ShimError> {
+    let v = match updates.lookup_str(name) {
+        .Some(v) => v
+        .None => return .Ok(.None)
+    }
+    match v.as_i64() {
+        .Some(n) => {
+            if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() {
+                return .Err(ShimError.value("'${name}' expects an integer"))
+            }
+            .Ok(.Some(n.to_i32()))
+        }
+        .None => .Err(ShimError.value("'${name}' expects an integer"))
+    }
+}
+
+priv fn dcu_write_f64_field(
+    mut e: Edit,
+    ui_struct: str,
+    ui_key: Key,
+    field: str,
+    val: f64,
+    header: ba_blend.Header,
+) -> Result<(), ShimError> {
+    let span = dcu_field_span(e.owned.dna, ui_struct, field)?
+    if span.1 == 8u64 {
+        return dcu_write_at(mut e, ui_key, span.0, dcu_endian_f64(val, header.endian))
+    }
+    if span.1 == 4u64 {
+        return dcu_write_at(mut e, ui_key, span.0, dcu_endian_f32(val.to_f32(), header.endian))
+    }
+    .Err(ShimError.unsupported("unexpected UI float width"))
+}
+
+pub fn NativeEngine.idprop_ui_update(
+    mut eng: NativeEngine,
+    h: Handle,
+    key: str,
+    updates: Map<str, std.json.Value>,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    eng.writable(h)?
+    dcu_validate_key(key)?
+    let update_keys = updates.keys()
+    ba_core.sort_strs(mut update_keys)
+    for k in update_keys {
+        let allowed = k == "min"
+            || k == "max"
+            || k == "soft_min"
+            || k == "soft_max"
+            || k == "step"
+            || k == "precision"
+            || k == "default"
+            || k == "description"
+            || k == "subtype"
+        if !allowed {
+            return .Err(ShimError.invalid("id_properties_ui.update: unknown keyword '${k}'"))
+        }
+    }
+    let root_coords = dcu_native_read_prop_root(eng, h)?
+    let file = eng.document()
+    let root_opt: Option<ba_blend.Value> = match root_coords {
+        .Some(c) => dcu_read_raw_value(file, c.0, c.1, c.2)
+        .None => .None
+    }
+    let root = match root_opt {
+        .Some(r) => r
+        .None => return .Err(ShimError.missing("ID property '${key}' not found"))
+    }
+    let child_opt = dcu_read_only_find_child(root, key)?
+    let child_val = match child_opt {
+        .Some(c) => c
+        .None => return .Err(ShimError.missing("ID property '${key}' not found"))
+    }
+    let ty = dcu_prop_type(child_val)?
+    let subtype = child_val.int("subtype").to_u8()
+    let current_val = dcu_prop_to_json(child_val, 0u64)?
+    let is_float = ty == dcu_IDP_FLOAT
+        || ty == dcu_IDP_DOUBLE
+        || (ty == dcu_IDP_ARRAY && (subtype == dcu_IDP_FLOAT || subtype == dcu_IDP_DOUBLE))
+    let is_int = ty == dcu_IDP_INT || (ty == dcu_IDP_ARRAY && subtype == dcu_IDP_INT)
+    let is_bool = ty == dcu_IDP_BOOLEAN || (ty == dcu_IDP_ARRAY && subtype == dcu_IDP_BOOLEAN)
+    let is_str = ty == dcu_IDP_STRING
+    let ui_struct: str = if is_float {
+        "IDPropertyUIDataFloat"
+    } else if is_int {
+        "IDPropertyUIDataInt"
+    } else if is_bool {
+        "IDPropertyUIDataBool"
+    } else if is_str {
+        "IDPropertyUIDataString"
+    } else {
+        return .Err(ShimError.unsupported("ID property '${key}' does not support UI data"))
+    }
+    let description: Option<str> = match updates.lookup_str("description") {
+        .None => .None
+        .Some(desc_val) => {
+            if desc_val is .Str { value: desc_text } {
+                if ba_core.str_has_nul(desc_text) {
+                    return .Err(ShimError.value("'description' expects a string"))
+                }
+                .Some(desc_text.clone())
+            } else {
+                return .Err(ShimError.value("'description' expects a string"))
+            }
+        }
+    }
+    let f_min: Option<f64> = if is_float { dcu_update_f64(updates, "min")? } else { .None }
+    let f_max: Option<f64> = if is_float { dcu_update_f64(updates, "max")? } else { .None }
+    let f_smin: Option<f64> = if is_float { dcu_update_f64(updates, "soft_min")? } else { .None }
+    let f_smax: Option<f64> = if is_float { dcu_update_f64(updates, "soft_max")? } else { .None }
+    let f_step: Option<f64> = if is_float { dcu_update_f64(updates, "step")? } else { .None }
+    let f_prec: Option<i32> = if is_float { dcu_update_i32(updates, "precision")? } else { .None }
+    let f_def: Option<f64> = if is_float && ty != dcu_IDP_ARRAY {
+        dcu_update_f64(updates, "default")?
+    } else {
+        .None
+    }
+    let i_min: Option<i32> = if is_int { dcu_update_i32(updates, "min")? } else { .None }
+    let i_max: Option<i32> = if is_int { dcu_update_i32(updates, "max")? } else { .None }
+    let i_smin: Option<i32> = if is_int { dcu_update_i32(updates, "soft_min")? } else { .None }
+    let i_smax: Option<i32> = if is_int { dcu_update_i32(updates, "soft_max")? } else { .None }
+    let i_step: Option<i32> = if is_int { dcu_update_i32(updates, "step")? } else { .None }
+    let i_def: Option<i32> = if is_int && ty != dcu_IDP_ARRAY {
+        dcu_update_i32(updates, "default")?
+    } else {
+        .None
+    }
+    let info = dcu_native_id_value_with_props(eng, h)?
+    let info_ty = info.ty.clone()
+    let root_old = match dcu_id_properties_path(info.file.dna, info_ty) {
+        .Some(path) => info.ptr(path)
+        .None => return .Err(ShimError.invalid("ID type has no properties field"))
+    }
+    let owner_old = h.owner()
+    let key_owned = key.clone()
+    eng.edit({ mut e => {
+        let layout = dcu_layout_load(e.owned.dna)?
+        let header = e.owned.header
+        let root_key = Key.data(owner_old, root_old)
+        let child_opt = dcu_find_child_edit(e, layout, header, owner_old, root_key, key_owned)?
+        let child = match child_opt {
+            .Some(c) => c
+            .None => return .Err(ShimError.missing("ID property '${key_owned}' not found"))
+        }
+        let existing_ui_old: u64 = match e.value(child) {
+            .Ok(v) => v.ptr("ui_data")
+            .Err(err) => return .Err(err)
+        }
+        let ui_key: Key = Key.data(owner_old, existing_ui_old)
+        let fresh = true
+        if existing_ui_old != 0u64 {
+            match e.value(Key.data(owner_old, existing_ui_old)) {
+                .Ok(u) => {
+                    if u.ty == ui_struct {
+                        fresh = false
+                    }
+                }
+                .Err(_e) => {}
+            }
+        }
+        if fresh {
+            if existing_ui_old != 0u64 {
+                dcu_free_ui_data(mut e, header, owner_old, existing_ui_old)?
+            }
+            let ui = e.add(owner_old, ui_struct, 1u64)?
+            e.ptr(child, "ui_data", ui.old)?
+            ui_key = ui
+        }
+        if fresh && is_float {
+            let def: f64 = match current_val.as_f64() {
+                .Some(v) => v
+                .None => 0.0f64
+            }
+            dcu_write_f64_field(mut e, ui_struct, ui_key, "min", -10000.0f64, header)?
+            dcu_write_f64_field(mut e, ui_struct, ui_key, "max", 10000.0f64, header)?
+            dcu_write_f64_field(mut e, ui_struct, ui_key, "soft_min", -10000.0f64, header)?
+            dcu_write_f64_field(mut e, ui_struct, ui_key, "soft_max", 10000.0f64, header)?
+            let step_vals = Vec.with_capacity<f32>(1u64)
+            step_vals.push(1.0f32)
+            e.floats(ui_key, "step", step_vals.view_of())?
+            e.int(ui_key, "precision", 3i64)?
+            if ty != dcu_IDP_ARRAY {
+                dcu_write_f64_field(mut e, ui_struct, ui_key, "default_value", def, header)?
+            }
+        } else if fresh && is_int {
+            let def: i64 = match current_val.as_i64() {
+                .Some(v) => v
+                .None => 0i64
+            }
+            e.int(ui_key, "min", -10000i64)?
+            e.int(ui_key, "max", 10000i64)?
+            e.int(ui_key, "soft_min", -10000i64)?
+            e.int(ui_key, "soft_max", 10000i64)?
+            e.int(ui_key, "step", 1i64)?
+            if ty != dcu_IDP_ARRAY {
+                e.int(ui_key, "default_value", def)?
+            }
+        }
+        match description.clone() {
+            .Some(desc) => {
+                let old_desc: u64 = if fresh {
+                    0u64
+                } else {
+                    match e.value(ui_key) {
+                        .Ok(u) => u.ptr("base.description")
+                        .Err(err) => return .Err(err)
+                    }
+                }
+                let new_desc: u64 = if desc.is_empty() {
+                    0u64
+                } else {
+                    let bytes = Vec.with_capacity<u8>(desc.len() + 1u64)
+                    bytes.push_str(desc)
+                    bytes.push_byte(0u8)
+                    let raw = e.raw(owner_old, bytes.view_of())?
+                    raw.old
+                }
+                e.ptr(ui_key, "base.description", new_desc)?
+                if old_desc != 0u64 {
+                    dcu_delete_block_if_present(mut e, Key.data(owner_old, old_desc))
+                }
+            }
+            .None => {}
+        }
+        if is_float {
+            match f_min {
+                .Some(v) => {
+                    dcu_write_f64_field(mut e, ui_struct, ui_key, "min", v, header)?
+                    if f_smin is .None && fresh {
+                        dcu_write_f64_field(mut e, ui_struct, ui_key, "soft_min", v, header)?
+                    }
+                }
+                .None => {}
+            }
+            match f_max {
+                .Some(v) => {
+                    dcu_write_f64_field(mut e, ui_struct, ui_key, "max", v, header)?
+                    if f_smax is .None && fresh {
+                        dcu_write_f64_field(mut e, ui_struct, ui_key, "soft_max", v, header)?
+                    }
+                }
+                .None => {}
+            }
+            match f_smin {
+                .Some(v) => dcu_write_f64_field(mut e, ui_struct, ui_key, "soft_min", v, header)?
+                .None => {}
+            }
+            match f_smax {
+                .Some(v) => dcu_write_f64_field(mut e, ui_struct, ui_key, "soft_max", v, header)?
+                .None => {}
+            }
+            match f_step {
+                .Some(v) => {
+                    let step_vals = Vec.with_capacity<f32>(1u64)
+                    step_vals.push(v.to_f32())
+                    e.floats(ui_key, "step", step_vals.view_of())?
+                }
+                .None => {}
+            }
+            match f_prec {
+                .Some(v) => e.int(ui_key, "precision", v.to_i64())?
+                .None => {}
+            }
+            match f_def {
+                .Some(v) => dcu_write_f64_field(mut e, ui_struct, ui_key, "default_value", v, header)?
+                .None => {}
+            }
+        } else if is_int {
+            match i_min {
+                .Some(v) => {
+                    e.int(ui_key, "min", v.to_i64())?
+                    if i_smin is .None && fresh {
+                        e.int(ui_key, "soft_min", v.to_i64())?
+                    }
+                }
+                .None => {}
+            }
+            match i_max {
+                .Some(v) => {
+                    e.int(ui_key, "max", v.to_i64())?
+                    if i_smax is .None && fresh {
+                        e.int(ui_key, "soft_max", v.to_i64())?
+                    }
+                }
+                .None => {}
+            }
+            match i_smin {
+                .Some(v) => e.int(ui_key, "soft_min", v.to_i64())?
+                .None => {}
+            }
+            match i_smax {
+                .Some(v) => e.int(ui_key, "soft_max", v.to_i64())?
+                .None => {}
+            }
+            match i_step {
+                .Some(v) => e.int(ui_key, "step", v.to_i64())?
+                .None => {}
+            }
+            match i_def {
+                .Some(v) => e.int(ui_key, "default_value", v.to_i64())?
+                .None => {}
+            }
+        }
+        .Ok(())
+    }})
+}

@@ -1,0 +1,562 @@
+namespace ba_core.bmesh
+
+pub fn Mesh.loose(mesh: Mesh) -> Vec<bool> {
+    let loose: Vec<bool> = Vec.filled<bool>(mesh.positions.len(), true)
+    for e in mesh.edges {
+        let a: u64 = e[0u64]
+        let b: u64 = e[1u64]
+        loose[a] = false
+        loose[b] = false
+    }
+    return loose
+}
+
+pub fn Mesh.remove_unused(mut mesh: Mesh, move keep: Vec<bool>) {
+    let npos: u64 = mesh.positions.len()
+    if keep.len() < npos {
+        while keep.len() < npos {
+            keep.push(false)
+        }
+    } else if keep.len() > npos {
+        keep.truncate(npos)
+    }
+    for e in mesh.edges {
+        let a: u64 = e[0u64]
+        let b: u64 = e[1u64]
+        keep[a] = true
+        keep[b] = true
+    }
+    let map: Vec<u64> = Vec.filled<u64>(keep.len(), 0u64)
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < keep.len() {
+        if keep[i] {
+            map[i] = n
+            let p: math.Vec3 = mesh.positions[i]
+            mesh.positions[n] = p
+            n = n + 1u64
+        }
+        i = i + 1u64
+    }
+    mesh.positions.truncate(n)
+    mesh.attrs.compact_verts(keep)
+    mesh.remap(map)
+}
+
+priv fn Mesh.remap(mut mesh: Mesh, map: [u64]) {
+    let ei: u64 = 0u64
+    while ei < mesh.edges.len() {
+        let a: u64 = mesh.edges[ei][0u64]
+        let b: u64 = mesh.edges[ei][1u64]
+        mesh.edges[ei] = [map[a], map[b]]
+        ei = ei + 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < mesh.faces.len() {
+        let ci: u64 = 0u64
+        while ci < mesh.faces[fi].corners.len() {
+            let v: u64 = mesh.faces[fi].corners[ci].vertex
+            mesh.faces[fi].corners[ci].vertex = map[v]
+            ci = ci + 1u64
+        }
+        fi = fi + 1u64
+    }
+    mesh.attrs.remap_edges(map)
+}
+
+// Weld only selected vertices. Search neighbouring cells in a fixed
+// order, group into clusters, and snap each cluster to its centroid
+// (blending vertex weights, shape keys, and point attributes).
+pub fn Mesh.weld(mut mesh: Mesh, ids: std.BTreeSet<u64>, radius: f32) -> Result<(), ba_core.Error> {
+    if !(std.f32.is_finite(radius) && radius > 0.0f32) {
+        return .Err(ba_core.err("invalid weld distance"))
+    }
+    let cells: std.BTreeMap<ba_core.I64Triple, Vec<u64>> = std.BTreeMap.new<ba_core.I64Triple, Vec<u64>>()
+    let map: Vec<u64> = Vec.with_capacity(mesh.positions.len())
+    let mi: u64 = 0u64
+    while mi < mesh.positions.len() {
+        map.push(mi)
+        mi = mi + 1u64
+    }
+    let keep: Vec<bool> = mesh.loose()
+    let clusters: std.BTreeMap<u64, Vec<u64>> = std.BTreeMap.new<u64, Vec<u64>>()
+    let id_list: Vec<u64> = ids.to_vec_cloned()
+    let radius_f64: f64 = radius.to_f64()
+    for i in id_list {
+        let p: math.DVec3 = math.DVec3.from_f32(mesh.positions[i])
+        let scaled: math.DVec3 = math.DVec3.div(p, math.DVec3.splat(radius_f64))
+        let fl: math.DVec3 = math.DVec3.floor(scaled)
+        let cell: ba_core.I64Triple = ba_core.I64Triple {
+            a: fl.x.to_i64(),
+            b: fl.y.to_i64(),
+            c: fl.z.to_i64(),
+        }
+        let target: u64 = i
+        let dx: i64 = -1i64
+        while dx <= 1i64 {
+            let dy: i64 = -1i64
+            while dy <= 1i64 {
+                let dz: i64 = -1i64
+                while dz <= 1i64 {
+                    let at: ba_core.I64Triple = ba_core.I64Triple {
+                        a: std.i64.saturating_add(cell.a, dx),
+                        b: std.i64.saturating_add(cell.b, dy),
+                        c: std.i64.saturating_add(cell.c, dz),
+                    }
+                    match cells.get_view(at) {
+                        .Some(indices) => {
+                            let k: u64 = 0u64
+                            while k < indices.len() {
+                                let j: u64 = indices[k]
+                                let pj: math.DVec3 = math.DVec3.from_f32(mesh.positions[j])
+                                if math.DVec3.distance(p, pj) <= radius_f64 {
+                                    if j < target {
+                                        target = j
+                                    }
+                                }
+                                k = k + 1u64
+                            }
+                        }
+                        .None => {}
+                    }
+                    dz = dz + 1i64
+                }
+                dy = dy + 1i64
+            }
+            dx = dx + 1i64
+        }
+        if target == i {
+            let cv: Vec<u64> = cells.get_cloned(cell) ?? Vec.new<u64>()
+            cv.push(i)
+            cells.insert(cell, cv)
+            let mv: Vec<u64> = clusters.get_cloned(i) ?? Vec.new<u64>()
+            mv.push(i)
+            clusters.insert(i, mv)
+        } else {
+            map[i] = target
+            if keep[i] {
+                keep[target] = true
+            }
+            keep[i] = false
+            let mv: Vec<u64> = clusters.get_cloned(target) ?? Vec.new<u64>()
+            mv.push(i)
+            clusters.insert(target, mv)
+        }
+    }
+    // Move each merged cluster representative to the cluster centroid & blend vertex attributes.
+    let cluster_list: Vec<(u64, Vec<u64>)> = clusters.entries_cloned()
+    for pair in cluster_list {
+        let rep: u64 = pair.0
+        let members: Vec<u64> = pair.1
+        if members.len() <= 1u64 {
+            continue
+        }
+        let inv: f32 = 1.0f32 / members.len().to_f32()
+        let sum: math.Vec3 = math.Vec3.ZERO
+        for v in members {
+            sum = sum.add(mesh.positions[v])
+        }
+        let centroid: math.Vec3 = sum.scale(inv)
+        mesh.positions[rep] = centroid
+        let sources: Vec<(u64, f32)> = Vec.with_capacity(members.len())
+        for v in members {
+            sources.push((v, inv))
+        }
+        if !mesh.attrs.vertex_weights.is_empty() {
+            let blended: Vec<(u32, f32)> = blend_weights(sources, mesh.attrs.vertex_weights)
+            mesh.attrs.vertex_weights[rep] = blended
+        }
+        for sk in mut mesh.attrs.shape_keys {
+            let acc: math.Vec3 = math.Vec3.ZERO
+            for v in members {
+                let d: math.Vec3 = sk.deltas.get_cloned(v) ?? math.Vec3.ZERO
+                acc = acc.add(d)
+            }
+            let d: math.Vec3 = acc.scale(inv)
+            if rep < sk.deltas.len() {
+                sk.deltas[rep] = d
+            }
+        }
+        for attr in mut mesh.attrs.point_attrs {
+            let is_normal: bool = attr.name == "custom_normal"
+            let items: Vec<(AttrElem, f32)> = Vec.new<(AttrElem, f32)>()
+            for v in members {
+                match attr.values.get_cloned(v) {
+                    .Some(el) => {
+                        items.push((el, inv))
+                    }
+                    .None => {}
+                }
+            }
+            match AttrElem.bary(items, is_normal) {
+                .Some(val) => {
+                    if rep < attr.values.len() {
+                        attr.values[rep] = val
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    // Polygon edges of collapsed faces must not become loose wires.
+    let fe: std.BTreeSet<ba_core.U64Pair> = mesh.face_edges()
+    let old: std.BTreeSet<ba_core.U64Pair> = std.BTreeSet.new<ba_core.U64Pair>()
+    for k in fe.to_vec_cloned() {
+        old.insert(key(map[k.a], map[k.b]))
+    }
+    mesh.remap(map)
+    let ne: Vec<[u64; 2]> = Vec.with_capacity(mesh.edges.len())
+    let ei: u64 = 0u64
+    while ei < mesh.edges.len() {
+        let e: [u64; 2] = mesh.edges[ei]
+        if e[0u64] != e[1u64] {
+            ne.push(e)
+        }
+        ei = ei + 1u64
+    }
+    mesh.edges = ne
+    let old_faces: Vec<Face> = std.mem.take(mut mesh.faces)
+    let old_face_attrs: Vec<Vec<AttrElem>> = Vec.with_capacity(old_faces.len())
+    let old_corner_attrs: Vec<Vec<Vec<AttrElem>>> = Vec.with_capacity(old_faces.len())
+    let fi: u64 = 0u64
+    while fi < old_faces.len() {
+        old_face_attrs.push(mesh.attrs.capture_face(fi))
+        old_corner_attrs.push(mesh.attrs.capture_face_corners(fi, old_faces[fi].corners.len()))
+        fi = fi + 1u64
+    }
+    mesh.attrs.clear_faces()
+    let seen: std.BTreeSet<Vec<u64>> = std.BTreeSet.new<Vec<u64>>()
+    let ofi: u64 = 0u64
+    while ofi < old_faces.len() {
+        let f: Face = old_faces[ofi].clone()
+        let f_attr: Vec<AttrElem> = old_face_attrs[ofi].clone()
+        let c_attrs: Vec<Vec<AttrElem>> = old_corner_attrs[ofi].clone()
+        let clen: u64 = f.corners.len()
+        let verts: std.BTreeSet<u64> = std.BTreeSet.new<u64>()
+        let new_corners: Vec<Corner> = Vec.with_capacity(clen)
+        let new_c_attrs: Vec<Vec<AttrElem>> = Vec.with_capacity(clen)
+        let ci: u64 = 0u64
+        while ci < clen {
+            let c: Corner = f.corners[ci]
+            if verts.insert(c.vertex) {
+                new_corners.push(c)
+                new_c_attrs.push(c_attrs[ci].clone())
+            }
+            ci = ci + 1u64
+        }
+        if verts.len() >= 3u64 {
+            let vkey: Vec<u64> = verts.to_vec_cloned()
+            if seen.insert(vkey) {
+                f.corners = new_corners
+                mesh.faces.push(f)
+                mesh.attrs.push_face(f_attr, new_c_attrs)
+            }
+        }
+        ofi = ofi + 1u64
+    }
+    mesh.rebuild(old)
+    mesh.remove_unused(move keep)
+    return .Ok(())
+}
+
+priv fn bmt_point(corners: [Corner], positions: [math.Vec3], index: u64) -> math.Vec3 {
+    let v: u64 = corners[index].vertex
+    let p: math.Vec3 = positions[v]
+    return p
+}
+
+priv fn bmt_quad_default_alternate(f: Face, positions: [math.Vec3], shorter: bool, tris: [[u64; 3]]) -> bool {
+    let area: math.Vec3 = f.area(positions)
+    let convex: bool = true
+    let j: u64 = 0u64
+    while j < 4u64 {
+        let j1: u64 = (j + 1u64) % 4u64
+        let j2: u64 = (j + 2u64) % 4u64
+        let pj: math.Vec3 = bmt_point(f.corners, positions, j)
+        let p1: math.Vec3 = bmt_point(f.corners, positions, j1)
+        let p2: math.Vec3 = bmt_point(f.corners, positions, j2)
+        let cr: math.Vec3 = math.Vec3.cross(p1.sub(pj), p2.sub(pj))
+        if !(math.Vec3.dot(cr, area) > 0.0f32) {
+            convex = false
+            break
+        }
+        j = j + 1u64
+    }
+    if convex {
+        return shorter
+    }
+    return tris[0u64][2u64] == 3u64
+}
+
+pub fn Mesh.triangulate(mut mesh: Mesh, op: std.json.Value, ids: std.BTreeSet<u64>) -> Result<(), ba_core.Error> {
+    let old_faces: Vec<Face> = std.mem.take(mut mesh.faces)
+    let old_face_attrs: Vec<Vec<AttrElem>> = Vec.with_capacity(old_faces.len())
+    let old_corner_attrs: Vec<Vec<Vec<AttrElem>>> = Vec.with_capacity(old_faces.len())
+    let fi: u64 = 0u64
+    while fi < old_faces.len() {
+        old_face_attrs.push(mesh.attrs.capture_face(fi))
+        old_corner_attrs.push(mesh.attrs.capture_face_corners(fi, old_faces[fi].corners.len()))
+        fi = fi + 1u64
+    }
+    mesh.attrs.clear_faces()
+    let tris: Vec<[u64; 3]> = Vec.new<[u64; 3]>()
+    let i: u64 = 0u64
+    while i < old_faces.len() {
+        let f: Face = old_faces[i].clone()
+        let f_attr: Vec<AttrElem> = old_face_attrs[i].clone()
+        let c_attrs: Vec<Vec<AttrElem>> = old_corner_attrs[i].clone()
+        let clen: u64 = f.corners.len()
+        if !ids.contains(i) || clen == 3u64 {
+            mesh.faces.push(f)
+            mesh.attrs.push_face(f_attr, c_attrs)
+            i = i + 1u64
+            continue
+        }
+        let tris_res: Result<(), ba_core.Error> = ba_core.triangulate.triangles(clen, { idx => {
+            let v: math.Vec3 = mesh.positions[f.corners[idx].vertex]
+            [v.x, v.y, v.z]
+        } }, mut tris)
+        tris_res?
+        if clen == 4u64 {
+            let p0: math.Vec3 = bmt_point(f.corners, mesh.positions, 0u64)
+            let p1: math.Vec3 = bmt_point(f.corners, mesh.positions, 1u64)
+            let p2: math.Vec3 = bmt_point(f.corners, mesh.positions, 2u64)
+            let p3: math.Vec3 = bmt_point(f.corners, mesh.positions, 3u64)
+            let shorter: bool = math.Vec3.distance_sq(p1, p3) < math.Vec3.distance_sq(p0, p2)
+            let alternate: bool = match ba_core.j_get_str(op, "quad_method") {
+                .Some(method) => {
+                    if method == "FIXED" {
+                        false
+                    } else if method == "ALTERNATE" {
+                        true
+                    } else if method == "LONG_EDGE" {
+                        !shorter
+                    } else if method == "SHORT_EDGE" {
+                        shorter
+                    } else {
+                        bmt_quad_default_alternate(f, mesh.positions, shorter, tris)
+                    }
+                }
+                .None => bmt_quad_default_alternate(f, mesh.positions, shorter, tris),
+            }
+            let nt: Vec<[u64; 3]> = Vec.with_capacity(2)
+            if alternate {
+                nt.push([0u64, 1u64, 3u64])
+                nt.push([1u64, 2u64, 3u64])
+            } else {
+                nt.push([0u64, 1u64, 2u64])
+                nt.push([0u64, 2u64, 3u64])
+            }
+            tris = nt
+        }
+        if clen > 4u64 {
+            let ear_clip: bool = match ba_core.j_get_str(op, "ngon_method") {
+                .Some(v) => v == "EAR_CLIP",
+                .None => false,
+            }
+            if !ear_clip {
+                let normal: math.Vec3 = f.area(mesh.positions)
+                bmt_improve(mut tris, f.corners, mesh.positions, normal)
+            }
+        }
+        let ti: u64 = 0u64
+        while ti < tris.len() {
+            let t: [u64; 3] = tris[ti]
+            let tri_corners: [Corner; 3] = [
+                f.corners[t[0u64]],
+                f.corners[t[1u64]],
+                f.corners[t[2u64]],
+            ]
+            mesh.faces.push(f.child(tri_corners))
+            let tri_ca: Vec<Vec<AttrElem>> = Vec.with_capacity(3)
+            tri_ca.push(c_attrs[t[0u64]].clone())
+            tri_ca.push(c_attrs[t[1u64]].clone())
+            tri_ca.push(c_attrs[t[2u64]].clone())
+            mesh.attrs.push_face(f_attr, tri_ca)
+            ti = ti + 1u64
+        }
+        i = i + 1u64
+    }
+    return .Ok(())
+}
+
+priv fn bmt_positive(corners: [Corner], positions: [math.Vec3], normal: math.Vec3, x: u64, y: u64, z: u64) -> bool {
+    let px: math.Vec3 = bmt_point(corners, positions, x)
+    let py: math.Vec3 = bmt_point(corners, positions, y)
+    let pz: math.Vec3 = bmt_point(corners, positions, z)
+    let cr: math.Vec3 = math.Vec3.cross(py.sub(px), pz.sub(px))
+    return math.Vec3.dot(cr, normal) > 0.0f32
+}
+
+priv fn bmt_improve(mut tris: Vec<[u64; 3]>, corners: [Corner], positions: [math.Vec3], normal: math.Vec3) {
+    let edges: std.BTreeMap<ba_core.U64Pair, (u64, u64)> = std.BTreeMap.new<ba_core.U64Pair, (u64, u64)>()
+    let used: Vec<bool> = Vec.filled<bool>(tris.len(), false)
+    let i: u64 = 0u64
+    while i < tris.len() {
+        let t: [u64; 3] = tris[i]
+        let k: u64 = 0u64
+        while k < 3u64 {
+            let a: u64 = t[k]
+            let b: u64 = t[(k + 1u64) % 3u64]
+            let c: u64 = t[(k + 2u64) % 3u64]
+            let lookup_key: ba_core.U64Pair = ba_core.U64Pair { a: b, b: a }
+            match edges.get_cloned(lookup_key) {
+                .Some(pair) => {
+                    let j: u64 = pair.0
+                    let d: u64 = pair.1
+                    if !used[j] {
+                        let pc: math.Vec3 = bmt_point(corners, positions, c)
+                        let pd: math.Vec3 = bmt_point(corners, positions, d)
+                        let pa: math.Vec3 = bmt_point(corners, positions, a)
+                        let pb: math.Vec3 = bmt_point(corners, positions, b)
+                        let cond_dist: bool = math.Vec3.distance_sq(pc, pd) < math.Vec3.distance_sq(pa, pb)
+                        if cond_dist
+                            && bmt_positive(corners, positions, normal, c, a, d)
+                            && bmt_positive(corners, positions, normal, d, b, c)
+                        {
+                            tris[i] = [c, a, d]
+                            tris[j] = [d, b, c]
+                            used[i] = true
+                            used[j] = true
+                            break
+                        }
+                    }
+                }
+                .None => {
+                    edges.insert(ba_core.U64Pair { a: a, b: b }, (i, c))
+                }
+            }
+            k = k + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn bmt_rel(c: Corner, positions: [math.Vec3], origin: math.DVec3) -> math.DVec3 {
+    return math.DVec3.from_f32(positions[c.vertex]).sub(origin)
+}
+
+// Transport orientation across paired half-edges. Decide "out" per
+// connected component, using local coordinates for translated meshes.
+// Reverses all CORNER attributes in lockstep with reversed face corners!
+pub fn Mesh.orient(mut mesh: Mesh, ids: std.BTreeSet<u64>) -> Result<(), ba_core.Error> {
+    let uses: std.BTreeMap<ba_core.U64Pair, Vec<(u64, bool)>> = std.BTreeMap.new<ba_core.U64Pair, Vec<(u64, bool)>>()
+    let fi: u64 = 0u64
+    while fi < mesh.faces.len() {
+        let f = mesh.faces[fi]
+        let n: u64 = f.corners.len()
+        let j: u64 = 0u64
+        while j < n {
+            let a: Corner = f.corners[j]
+            let b: Corner = f.corners[(j + 1u64) % n]
+            let k: ba_core.U64Pair = key(a.vertex, b.vertex)
+            let list: Vec<(u64, bool)> = uses.get_cloned(k) ?? Vec.new<(u64, bool)>()
+            list.push((fi, a.vertex < b.vertex))
+            uses.insert(k, list)
+            j = j + 1u64
+        }
+        fi = fi + 1u64
+    }
+    let flips: Vec<Option<bool>> = Vec.with_capacity(mesh.faces.len())
+    let z: u64 = 0u64
+    while z < mesh.faces.len() {
+        let nv: Option<bool> = .None
+        flips.push(nv)
+        z = z + 1u64
+    }
+    let roots: Vec<u64> = ids.to_vec_cloned()
+    for root in roots {
+        let already: bool = match flips[root] {
+            .Some(_) => true,
+            .None => false,
+        }
+        if already {
+            continue
+        }
+        let origin: math.DVec3 = math.DVec3.from_f32(mesh.positions[mesh.faces[root].corners[0u64].vertex])
+        let component: Vec<u64> = Vec.new<u64>()
+        component.push(root)
+        let sf: Option<bool> = .Some(false)
+        flips[root] = sf
+        let volume: f64 = 0.0f64
+        let closed: bool = true
+        let anchors: i64 = 0i64
+        let at: u64 = 0u64
+        while at < component.len() {
+            let ci: u64 = component[at]
+            at = at + 1u64
+            let f = mesh.faces[ci]
+            let flip: bool = match flips[ci] {
+                .Some(v) => v,
+                .None => return .Err(ba_core.err("missing orientation state")),
+            }
+            let p0: math.DVec3 = bmt_rel(f.corners[0u64], mesh.positions, origin)
+            let n: u64 = f.corners.len()
+            let j: u64 = 0u64
+            while j < n {
+                let a: Corner = f.corners[j]
+                let b: Corner = f.corners[(j + 1u64) % n]
+                let ka: ba_core.U64Pair = key(a.vertex, b.vertex)
+                let incident: Vec<(u64, bool)> = uses.get_cloned(ka) ?? Vec.new<(u64, bool)>()
+                if incident.len() != 2u64 {
+                    closed = false
+                }
+                if incident.len() > 2u64 {
+                    return .Err(ba_core.err("nonmanifold edge"))
+                }
+                let pa: math.DVec3 = bmt_rel(a, mesh.positions, origin)
+                let pb: math.DVec3 = bmt_rel(b, mesh.positions, origin)
+                let cr: math.DVec3 = math.DVec3.cross(pa, pb)
+                let term: f64 = math.DVec3.dot(p0, cr)
+                let sign: f64 = if flip { -1.0f64 } else { 1.0f64 }
+                volume = volume + term * sign
+                for pair in incident {
+                    let jf: u64 = pair.0
+                    let dir: bool = pair.1
+                    if ci == jf {
+                        continue
+                    }
+                    let invert: bool = flip != (dir == (a.vertex < b.vertex))
+                    if !ids.contains(jf) {
+                        closed = false
+                        if invert {
+                            anchors = anchors + 1i64
+                        } else {
+                            anchors = anchors - 1i64
+                        }
+                        continue
+                    }
+                    match flips[jf] {
+                        .Some(v) => {
+                            if v != invert {
+                                return .Err(ba_core.err("non-orientable surface"))
+                            }
+                        }
+                        .None => {
+                            component.push(jf)
+                            let iv: Option<bool> = .Some(invert)
+                            flips[jf] = iv
+                        }
+                    }
+                }
+                j = j + 1u64
+            }
+        }
+        for ci in component {
+            let flip_i: bool = match flips[ci] {
+                .Some(v) => v,
+                .None => return .Err(ba_core.err("missing orientation state")),
+            }
+            let want_flip: bool = if closed {
+                volume < 0.0f64
+            } else {
+                anchors > 0i64
+            }
+            if flip_i != want_flip {
+                mesh.faces[ci].corners.reverse()
+                mesh.attrs.reverse_face_corners(ci)
+            }
+        }
+    }
+    return .Ok(())
+}

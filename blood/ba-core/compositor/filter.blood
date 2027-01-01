@@ -1,0 +1,2383 @@
+/// Filter and lens compositor nodes: Blur (all Blender 5.3 kernels + Fast
+/// Gaussian IIR + Variable Size), Bokeh Blur, Bokeh Image, Glare (Bloom, Fog
+/// Glow, Streaks, Ghosts, Simple Star), Defocus, Lens Distortion, Denoise,
+/// 3x3 Filter, Dilate/Erode, Bilateral Blur, Directional Blur, and Pixelate.
+namespace ba_core.compositor
+
+priv fn cf_lerp(a: f32, b: f32, t: f32) -> f32 {
+    a * (1.0f32 - t) + b * t
+}
+
+priv fn cf_lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let inv = 1.0f32 - t
+    [
+        a[0] * inv + b[0] * t,
+        a[1] * inv + b[1] * t,
+        a[2] * inv + b[2] * t,
+        a[3] * inv + b[3] * t,
+    ]
+}
+
+priv fn cf_safe_div(a: f32, b: f32) -> f32 {
+    if b != 0.0f32 { a / b } else { 0.0f32 }
+}
+
+priv fn cf_luminance(c: [f32; 4]) -> f32 {
+    c[0] * 0.2126f32 + c[1] * 0.7152f32 + c[2] * 0.0722f32
+}
+
+priv fn cf_i64_abs(x: i64) -> i64 {
+    if x < 0i64 { -x } else { x }
+}
+
+priv fn cf_clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn cf_max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn cf_min_f32(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+priv fn cf_min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+priv fn cf_pix(src: FloatImage, idx: u64) -> [f32; 4] {
+    let p = src.pixels[idx]
+    [p[0], p[1], p[2], p[3]]
+}
+
+// ---------------------------------------------------------------------------
+// Blur (matches BLI_math_filter + COM_symmetric_separable_blur + Fast Gauss)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum BlurType {
+    Box
+    Tent
+    Quad
+    Cubic
+    Catrom
+    Gauss
+    Mitch
+    FastGauss
+}
+
+pub fn BlurType.default() -> BlurType {
+    BlurType.Gauss
+}
+
+pub fn BlurType.from_i32(v: i32) -> BlurType {
+    match v {
+        0 => BlurType.Box,
+        1 => BlurType.Tent,
+        2 => BlurType.Quad,
+        3 => BlurType.Cubic,
+        4 => BlurType.Catrom,
+        6 => BlurType.Mitch,
+        7 => BlurType.FastGauss,
+        _ => BlurType.Gauss,
+    }
+}
+
+priv fn cf_filt_quadratic(x_in: f32) -> f32 {
+    let x = x_in
+    if x < 0.0f32 {
+        x = -x
+    }
+    if x < 0.5f32 {
+        0.75f32 - x * x
+    } else if x < 1.5f32 {
+        let t = x - 1.5f32
+        0.5f32 * t * t
+    } else {
+        0.0f32
+    }
+}
+
+priv fn cf_filt_cubic(x: f32) -> f32 {
+    let x2 = x * x
+    if x < 1.0f32 {
+        (0.5f32 * x2 * x) - x2 + 2.0f32 / 3.0f32
+    } else if x < 2.0f32 {
+        let t = 2.0f32 - x
+        t * t * t / 6.0f32
+    } else {
+        0.0f32
+    }
+}
+
+priv fn cf_filt_catrom(x: f32) -> f32 {
+    let x2 = x * x
+    if x < 1.0f32 {
+        1.5f32 * x2 * x - 2.5f32 * x2 + 1.0f32
+    } else if x < 2.0f32 {
+        -0.5f32 * x2 * x + 2.5f32 * x2 - 4.0f32 * x + 2.0f32
+    } else {
+        0.0f32
+    }
+}
+
+priv fn cf_filt_mitchell(x: f32) -> f32 {
+    let b = 1.0f32 / 3.0f32
+    let c = 1.0f32 / 3.0f32
+    let p0 = (6.0f32 - 2.0f32 * b) / 6.0f32
+    let p2 = (-18.0f32 + 12.0f32 * b + 6.0f32 * c) / 6.0f32
+    let p3 = (12.0f32 - 9.0f32 * b - 6.0f32 * c) / 6.0f32
+    let q0 = (8.0f32 * b + 24.0f32 * c) / 6.0f32
+    let q1 = (-12.0f32 * b - 48.0f32 * c) / 6.0f32
+    let q2 = (6.0f32 * b + 30.0f32 * c) / 6.0f32
+    let q3 = (-b - 6.0f32 * c) / 6.0f32
+    if x < 1.0f32 {
+        p0 + x * x * (p2 + x * p3)
+    } else if x < 2.0f32 {
+        q0 + x * (q1 + x * (q2 + x * q3))
+    } else {
+        0.0f32
+    }
+}
+
+/// Exact Blender math.filter_kernel_value.
+pub fn filter_kernel_value(kind: BlurType, x: f32) -> f32 {
+    let scale = 1.6f32
+    let ax = x.abs()
+    match kind {
+        BlurType.Box => {
+            if ax > 1.0f32 { 0.0f32 } else { 1.0f32 }
+        }
+        BlurType.Tent => {
+            if ax > 1.0f32 { 0.0f32 } else { 1.0f32 - ax }
+        }
+        BlurType.Quad => cf_filt_quadratic(ax * scale),
+        BlurType.Cubic => cf_filt_cubic(ax * scale),
+        BlurType.Catrom => cf_filt_catrom(ax * scale),
+        BlurType.Mitch => cf_filt_mitchell(ax * scale),
+        BlurType.Gauss | BlurType.FastGauss => {
+            let two_scale2 = 2.0f32 * scale * scale
+            let sx = ax * 3.0f32 * scale
+            (1.0f32 / std.f32.sqrt(std.f32.PI * two_scale2)) * std.f32.exp(-sx * sx / two_scale2)
+        }
+    }
+}
+
+priv fn cf_symmetric_weights(kind: BlurType, radius: f32) -> Vec<f32> {
+    let r = if radius > 0.0f32 { radius } else { 0.0f32 }
+    let len = std.f32.ceil(r).to_u64() + 1u64
+    let w: Vec<f32> = Vec.filled(len, 0.0f32)
+    w[0] = filter_kernel_value(kind, 0.0f32)
+    let sum = w[0]
+    let scale = if r > 0.0f32 { 1.0f32 / r } else { 0.0f32 }
+    let i: u64 = 1u64
+    while i < len {
+        let v = filter_kernel_value(kind, i.to_f32() * scale)
+        w[i] = v
+        sum += v * 2.0f32
+        i += 1u64
+    }
+    if sum > 0.0f32 {
+        let inv = 1.0f32 / sum
+        let j: u64 = 0u64
+        while j < len {
+            w[j] *= inv
+            j += 1u64
+        }
+    } else {
+        w[0] = 1.0f32
+    }
+    w
+}
+
+/// Cache-friendly transpose of a FloatImage.
+priv fn cf_transpose(src: FloatImage) -> FloatImage {
+    let w = src.width
+    let h = src.height
+    let dst = FloatImage.new(h, w)
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            dst.pixels[x * h + y] = src.pixels[y * w + x]
+            x += 1u64
+        }
+        y += 1u64
+    }
+    dst
+}
+
+priv fn cf_blur_horizontal_separable(src: FloatImage, weights: Vec<f32>, zero_border: bool) -> FloatImage {
+    let w = src.width
+    let h = src.height
+    let r = std.u64.saturating_sub(weights.len(), 1u64)
+    if r == 0u64 || w == 0u64 || h == 0u64 {
+        return src.clone()
+    }
+    let dst = FloatImage.new(w, h)
+    let w0 = weights[0]
+    let wi = w.to_i64()
+    let y: u64 = 0u64
+    while y < h {
+        let base = y * w
+        let x: u64 = 0u64
+        while x < w {
+            let c = src.pixels[base + x]
+            let acc: [f32; 4] = [c[0] * w0, c[1] * w0, c[2] * w0, c[3] * w0]
+            let k: u64 = 1u64
+            while k < weights.len() {
+                let wk = weights[k]
+                let lx = x.to_i64() - k.to_i64()
+                let rx = x.to_i64() + k.to_i64()
+                let lp: [f32; 4] = if lx < 0i64 {
+                    if zero_border { [0.0f32; 4] } else { cf_pix(src, base) }
+                } else {
+                    cf_pix(src, base + lx.to_u64())
+                }
+                let rp: [f32; 4] = if rx >= wi {
+                    if zero_border { [0.0f32; 4] } else { cf_pix(src, base + w - 1u64) }
+                } else {
+                    cf_pix(src, base + rx.to_u64())
+                }
+                acc[0] += (lp[0] + rp[0]) * wk
+                acc[1] += (lp[1] + rp[1]) * wk
+                acc[2] += (lp[2] + rp[2]) * wk
+                acc[3] += (lp[3] + rp[3]) * wk
+                k += 1u64
+            }
+            dst.pixels[base + x] = acc
+            x += 1u64
+        }
+        y += 1u64
+    }
+    dst
+}
+
+/// O(1)-per-pixel 4th-order Deriche recursive Gaussian blur along rows.
+priv fn cf_deriche_horizontal(src: FloatImage, sigma: f32, zero_border: bool) -> FloatImage {
+    let w = src.width
+    let h = src.height
+    if w == 0u64 || h == 0u64 || sigma <= 0.0f32 {
+        return src.clone()
+    }
+    // Deriche (1993) 4th-order Gaussian coefficients.
+    let s = sigma.to_f64()
+    let a0 = 1.679_729_223_236_110_7f64
+    let a1 = 3.734_829_826_910_358f64
+    let b0 = 1.783_190_429_241_484_7f64
+    let b1 = 1.722_829_766_333_802_8f64
+    let c0 = -0.680_278_350_180_689_7f64
+    let c1 = -0.259_814_488_909_456_1f64
+    let w0 = 0.631_811_317_456_949_3f64
+    let w1 = 1.996_927_683_248_777f64
+
+    let eb0 = std.f64.exp(-b0 / s)
+    let eb1 = std.f64.exp(-b1 / s)
+    let cw0 = std.f64.cos(w0 / s)
+    let sw0 = std.f64.sin(w0 / s)
+    let cw1 = std.f64.cos(w1 / s)
+    let sw1 = std.f64.sin(w1 / s)
+
+    let n0 = a0 + c0
+    let n1 = eb1 * (c1 * sw1 - (c0 + 2.0f64 * a0) * cw1) + eb0 * (a1 * sw0 - (2.0f64 * c0 + a0) * cw0)
+    let n2 = 2.0f64 * eb0 * eb1 * ((a0 + c0) * cw1 * cw0 - cw1 * a1 * sw0 - cw0 * c1 * sw1)
+        + c0 * eb0 * eb0
+        + a0 * eb1 * eb1
+    let n3 = eb1 * eb0 * eb0 * (c1 * sw1 - cw1 * c0) + eb0 * eb1 * eb1 * (a1 * sw0 - cw0 * a0)
+
+    let d1 = -2.0f64 * eb1 * cw1 - 2.0f64 * eb0 * cw0
+    let d2 = 4.0f64 * cw1 * cw0 * eb0 * eb1 + eb1 * eb1 + eb0 * eb0
+    let d3 = -2.0f64 * cw0 * eb0 * eb1 * eb1 - 2.0f64 * cw1 * eb1 * eb0 * eb0
+    let d4 = eb0 * eb0 * eb1 * eb1
+
+    let m1 = n1 - d1 * n0
+    let m2 = n2 - d2 * n0
+    let m3 = n3 - d3 * n0
+    let m4 = -d4 * n0
+
+    let denom = 1.0f64 + d1 + d2 + d3 + d4
+    let sum_causal = (n0 + n1 + n2 + n3) / denom
+    let sum_anti = (m1 + m2 + m3 + m4) / denom
+    let norm = 1.0f64 / (sum_causal + sum_anti)
+
+    let fc: [f32; 4] = [
+        (n0 * norm).to_f32(),
+        (n1 * norm).to_f32(),
+        (n2 * norm).to_f32(),
+        (n3 * norm).to_f32(),
+    ]
+    let fa: [f32; 4] = [
+        (m1 * norm).to_f32(),
+        (m2 * norm).to_f32(),
+        (m3 * norm).to_f32(),
+        (m4 * norm).to_f32(),
+    ]
+    let fd: [f32; 4] = [d1.to_f32(), d2.to_f32(), d3.to_f32(), d4.to_f32()]
+    let bc_c = (sum_causal * norm).to_f32()
+    let bc_a = (sum_anti * norm).to_f32()
+
+    let dst = FloatImage.new(w, h)
+    let y: u64 = 0u64
+    while y < h {
+        let base = y * w
+        let left: [f32; 4] = if zero_border { [0.0f32; 4] } else { cf_pix(src, base) }
+        let x1 = left
+        let x2 = left
+        let x3 = left
+        let init_c: [f32; 4] = [left[0] * bc_c, left[1] * bc_c, left[2] * bc_c, left[3] * bc_c]
+        let y1 = init_c
+        let y2 = init_c
+        let y3 = init_c
+        let y4 = init_c
+        let x: u64 = 0u64
+        while x < w {
+            let x0 = cf_pix(src, base + x)
+            let y0: [f32; 4] = [0.0f32; 4]
+            let c: u64 = 0u64
+            while c < 4u64 {
+                y0[c] = fc[0] * x0[c] + fc[1] * x1[c] + fc[2] * x2[c] + fc[3] * x3[c]
+                    - (fd[0] * y1[c] + fd[1] * y2[c] + fd[2] * y3[c] + fd[3] * y4[c])
+                c += 1u64
+            }
+            dst.pixels[base + x] = y0
+            x3 = x2
+            x2 = x1
+            x1 = x0
+            y4 = y3
+            y3 = y2
+            y2 = y1
+            y1 = y0
+            x += 1u64
+        }
+        let right: [f32; 4] = if zero_border { [0.0f32; 4] } else { cf_pix(src, base + w - 1u64) }
+        let a1 = right
+        let a2 = right
+        let a3 = right
+        let a4 = right
+        let init_a: [f32; 4] = [right[0] * bc_a, right[1] * bc_a, right[2] * bc_a, right[3] * bc_a]
+        let b1 = init_a
+        let b2 = init_a
+        let b3 = init_a
+        let b4 = init_a
+        let xi = w
+        while xi > 0u64 {
+            xi -= 1u64
+            let y0: [f32; 4] = [0.0f32; 4]
+            let c: u64 = 0u64
+            while c < 4u64 {
+                y0[c] = fa[0] * a1[c] + fa[1] * a2[c] + fa[2] * a3[c] + fa[3] * a4[c]
+                    - (fd[0] * b1[c] + fd[1] * b2[c] + fd[2] * b3[c] + fd[3] * b4[c])
+                c += 1u64
+            }
+            let dp = dst.pixels[base + xi]
+            let c2: u64 = 0u64
+            while c2 < 4u64 {
+                dp[c2] += y0[c2]
+                c2 += 1u64
+            }
+            dst.pixels[base + xi] = dp
+            a4 = a3
+            a3 = a2
+            a2 = a1
+            a1 = src.pixels[base + xi]
+            b4 = b3
+            b3 = b2
+            b2 = b1
+            b1 = y0
+        }
+        y += 1u64
+    }
+    dst
+}
+
+/// Blur a FloatImage with constant (rx, ry) radius.
+pub fn blur_image(
+    src: FloatImage,
+    rx: f32,
+    ry: f32,
+    kind: BlurType,
+    extend_bounds: bool,
+    separable: bool,
+) -> FloatImage {
+    let rx0 = cf_max_f32(rx, 0.0f32)
+    let ry0 = cf_max_f32(ry, 0.0f32)
+    if src.is_empty() || (rx0 <= 0.0f32 && ry0 <= 0.0f32) {
+        return src.clone()
+    }
+    if kind is BlurType.FastGauss {
+        let sx = cf_max_f32(rx0, 1.0f32) / 3.0f32
+        let sy = cf_max_f32(ry0, 1.0f32) / 3.0f32
+        let tmp = if rx0 > 0.0f32 {
+            if sx < 3.0f32 {
+                let wts = cf_symmetric_weights(BlurType.Gauss, rx0)
+                cf_blur_horizontal_separable(src, wts, extend_bounds)
+            } else {
+                cf_deriche_horizontal(src, sx, extend_bounds)
+            }
+        } else {
+            src.clone()
+        }
+        if ry0 <= 0.0f32 {
+            return tmp
+        }
+        let tr = cf_transpose(tmp)
+        let blurred = if sy < 3.0f32 {
+            let wts = cf_symmetric_weights(BlurType.Gauss, ry0)
+            cf_blur_horizontal_separable(tr, wts, extend_bounds)
+        } else {
+            cf_deriche_horizontal(tr, sy, extend_bounds)
+        }
+        return cf_transpose(blurred)
+    }
+    if separable {
+        let tmp = if rx0 > 0.0f32 {
+            let wts = cf_symmetric_weights(kind, rx0)
+            cf_blur_horizontal_separable(src, wts, extend_bounds)
+        } else {
+            src.clone()
+        }
+        if ry0 <= 0.0f32 {
+            return tmp
+        }
+        let tr = cf_transpose(tmp)
+        let wts = cf_symmetric_weights(kind, ry0)
+        let blurred = cf_blur_horizontal_separable(tr, wts, extend_bounds)
+        return cf_transpose(blurred)
+    }
+    // Non-separable 2D symmetric blur (exact radial distance).
+    let irx = std.f32.ceil(rx0).to_i64()
+    let iry = std.f32.ceil(ry0).to_i64()
+    let kw = (irx + 1i64).to_u64()
+    let kh = (iry + 1i64).to_u64()
+    let weights: Vec<f32> = Vec.filled(kw * kh, 0.0f32)
+    let sx = if rx0 > 0.0f32 { 1.0f32 / rx0 } else { 0.0f32 }
+    let sy = if ry0 > 0.0f32 { 1.0f32 / ry0 } else { 0.0f32 }
+    let sum = 0.0f32
+    let j: u64 = 0u64
+    while j < kh {
+        let i: u64 = 0u64
+        while i < kw {
+            let dx = i.to_f32() * sx
+            let dy = j.to_f32() * sy
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            let v = filter_kernel_value(kind, d)
+            weights[j * kw + i] = v
+            let mult = if i == 0u64 && j == 0u64 {
+                1.0f32
+            } else if i == 0u64 || j == 0u64 {
+                2.0f32
+            } else {
+                4.0f32
+            }
+            sum += v * mult
+            i += 1u64
+        }
+        j += 1u64
+    }
+    if sum > 0.0f32 {
+        let wi: u64 = 0u64
+        while wi < weights.len() {
+            weights[wi] /= sum
+            wi += 1u64
+        }
+    }
+    let w = src.width
+    let h = src.height
+    let dst = FloatImage.new(w, h)
+    let yi: u64 = 0u64
+    while yi < h {
+        let xi: u64 = 0u64
+        while xi < w {
+            let acc: [f32; 4] = [0.0f32; 4]
+            let dy: i64 = -iry
+            while dy <= iry {
+                let ay = std.i64.unsigned_abs(dy)
+                let dx: i64 = -irx
+                while dx <= irx {
+                    let ax = std.i64.unsigned_abs(dx)
+                    let wt = weights[ay * kw + ax]
+                    if wt != 0.0f32 {
+                        let p = if extend_bounds {
+                            src.load_zero(xi.to_i64() + dx, yi.to_i64() + dy)
+                        } else {
+                            src.load_extended(xi.to_i64() + dx, yi.to_i64() + dy)
+                        }
+                        acc[0] += p[0] * wt
+                        acc[1] += p[1] * wt
+                        acc[2] += p[2] * wt
+                        acc[3] += p[3] * wt
+                    }
+                    dx += 1i64
+                }
+                dy += 1i64
+            }
+            dst.pixels[yi * w + xi] = acc
+            xi += 1u64
+        }
+        yi += 1u64
+    }
+    dst
+}
+
+pub fn eval_blur(
+    img: CompValue,
+    size: CompValue,
+    kind: BlurType,
+    extend_bounds: bool,
+    separable: bool,
+) -> CompValue {
+    let src = match img {
+        .Image(s) => s,
+        _ => { return img.clone() },
+    }
+    if size.is_single() {
+        let s = size.as_single()
+        let out = blur_image(src, s[0], s[1], kind, extend_bounds, separable)
+        return CompValue.image(out)
+    }
+    // Variable-size separable blur.
+    let w = src.width
+    let h = src.height
+    let tmp = FloatImage.new(w, h)
+    let y: u64 = 0u64
+    while y < h {
+        let yi = y.to_i64()
+        let x: u64 = 0u64
+        while x < w {
+            let rx = cf_max_f32(size.at(x, y, w, h)[0], 0.0f32)
+            let ir = std.f32.ceil(rx).to_i64()
+            if ir == 0i64 {
+                tmp.pixels[y * w + x] = src.get(x, y)
+            } else {
+                let inv = 1.0f32 / rx
+                let acc: [f32; 4] = [0.0f32; 4]
+                let wsum = 0.0f32
+                let xi = x.to_i64()
+                let dx: i64 = -ir
+                while dx <= ir {
+                    let wt = filter_kernel_value(kind, cf_i64_abs(dx).to_f32() * inv)
+                    let p = if extend_bounds {
+                        src.load_zero(xi + dx, yi)
+                    } else {
+                        src.load_extended(xi + dx, yi)
+                    }
+                    acc[0] += p[0] * wt
+                    acc[1] += p[1] * wt
+                    acc[2] += p[2] * wt
+                    acc[3] += p[3] * wt
+                    wsum += wt
+                    dx += 1i64
+                }
+                if wsum > 0.0f32 {
+                    tmp.pixels[y * w + x] = [acc[0] / wsum, acc[1] / wsum, acc[2] / wsum, acc[3] / wsum]
+                } else {
+                    tmp.pixels[y * w + x] = src.get(x, y)
+                }
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let out = FloatImage.new(w, h)
+    let y2: u64 = 0u64
+    while y2 < h {
+        let yi = y2.to_i64()
+        let x2: u64 = 0u64
+        while x2 < w {
+            let ry = cf_max_f32(size.at(x2, y2, w, h)[1], 0.0f32)
+            let ir = std.f32.ceil(ry).to_i64()
+            if ir == 0i64 {
+                out.pixels[y2 * w + x2] = tmp.get(x2, y2)
+            } else {
+                let inv = 1.0f32 / ry
+                let acc: [f32; 4] = [0.0f32; 4]
+                let wsum = 0.0f32
+                let xi = x2.to_i64()
+                let dy: i64 = -ir
+                while dy <= ir {
+                    let wt = filter_kernel_value(kind, cf_i64_abs(dy).to_f32() * inv)
+                    let p = if extend_bounds {
+                        tmp.load_zero(xi, yi + dy)
+                    } else {
+                        tmp.load_extended(xi, yi + dy)
+                    }
+                    acc[0] += p[0] * wt
+                    acc[1] += p[1] * wt
+                    acc[2] += p[2] * wt
+                    acc[3] += p[3] * wt
+                    wsum += wt
+                    dy += 1i64
+                }
+                if wsum > 0.0f32 {
+                    out.pixels[y2 * w + x2] = [acc[0] / wsum, acc[1] / wsum, acc[2] / wsum, acc[3] / wsum]
+                } else {
+                    out.pixels[y2 * w + x2] = tmp.get(x2, y2)
+                }
+            }
+            x2 += 1u64
+        }
+        y2 += 1u64
+    }
+    CompValue.image(out)
+}
+
+// ---------------------------------------------------------------------------
+// Bokeh Image & Bokeh Blur
+// ---------------------------------------------------------------------------
+
+priv fn cf_bokeh_shape(
+    nx: f32,
+    ny: f32,
+    scale: f32,
+    rotation: f32,
+    sector: f32,
+    half_sector: f32,
+    round: f32,
+    cat: f32,
+) -> f32 {
+    let sc = cf_max_f32(scale, 1e-4f32)
+    let x = nx / sc
+    let y = ny / sc
+    let r = std.f32.sqrt(x * x + y * y)
+    if r < cat {
+        return 0.0f32
+    }
+    let max_r = if round >= 0.9999f32 {
+        1.0f32
+    } else {
+        let ang = std.f32.atan2(y, x) - rotation
+        let local = std.f32.rem_euclid(ang, sector) - half_sector
+        let poly_r = std.f32.cos(half_sector) / cf_max_f32(std.f32.cos(local), 1e-5f32)
+        cf_lerp(poly_r, 1.0f32, round)
+    }
+    if r <= max_r { 1.0f32 } else { 0.0f32 }
+}
+
+/// Generate a normalized circular or polygonal bokeh aperture kernel.
+pub fn make_bokeh_kernel(
+    size: u64,
+    sides: i32,
+    rotation: f32,
+    roundness: f32,
+    catadioptric: f32,
+    color_shift: f32,
+) -> FloatImage {
+    let n = if size < 1u64 { 1u64 } else { size }
+    let img = FloatImage.new(n, n)
+    let sides_i = if sides > 3 { sides } else { 3 }
+    let sides_f = sides_i.to_f32()
+    let sector = 2.0f32 * std.f32.PI / sides_f
+    let half_sector = sector * 0.5f32
+    let round = roundness.clamp(0.0f32, 1.0f32)
+    let cat = catadioptric.clamp(0.0f32, 1.0f32)
+    let sum: [f32; 4] = [0.0f32; 4]
+    let inv = 1.0f32 / n.to_f32()
+    let s_lo = 1.0f32 - color_shift * 0.1f32
+    let s_hi = 1.0f32 + color_shift * 0.1f32
+    let y: u64 = 0u64
+    while y < n {
+        // Bottom-left Y convention for rotation parity.
+        let by = (n - 1u64 - y).to_f32()
+        let ny = (by + 0.5f32) * inv * 2.0f32 - 1.0f32
+        let x: u64 = 0u64
+        while x < n {
+            let nx = (x.to_f32() + 0.5f32) * inv * 2.0f32 - 1.0f32
+            let r = cf_bokeh_shape(nx, ny, s_lo, rotation, sector, half_sector, round, cat)
+            let g = cf_bokeh_shape(nx, ny, 1.0f32, rotation, sector, half_sector, round, cat)
+            let b = cf_bokeh_shape(nx, ny, s_hi, rotation, sector, half_sector, round, cat)
+            let a = (r + g + b) / 3.0f32
+            img.pixels[y * n + x] = [r, g, b, a]
+            sum[0] += r
+            sum[1] += g
+            sum[2] += b
+            sum[3] += a
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let i: u64 = 0u64
+    while i < img.pixels.len() {
+        let p = img.pixels[i]
+        let c: u64 = 0u64
+        while c < 4u64 {
+            if sum[c] > 0.0f32 {
+                p[c] /= sum[c]
+            }
+            c += 1u64
+        }
+        img.pixels[i] = p
+        i += 1u64
+    }
+    img
+}
+
+priv fn cf_bokeh_blur_impl(
+    src: FloatImage,
+    kernel: FloatImage,
+    size: CompValue,
+    mask: CompValue,
+    extend_bounds: bool,
+) -> FloatImage {
+    let w = src.width
+    let h = src.height
+    let out = FloatImage.new(w, h)
+    let y: u64 = 0u64
+    while y < h {
+        let yi = y.to_i64()
+        let x: u64 = 0u64
+        while x < w {
+            let m = mask.at(x, y, w, h)[0]
+            let rad = cf_max_f32(size.at(x, y, w, h)[0] * m.clamp(0.0f32, 1.0f32), 0.0f32)
+            if rad < 0.5f32 {
+                out.pixels[y * w + x] = src.get(x, y)
+            } else {
+                let ir = std.f32.ceil(rad).to_i64()
+                let denom = rad * 2.0f32 + 1.0f32
+                let acc: [f32; 4] = [0.0f32; 4]
+                let wsum: [f32; 4] = [0.0f32; 4]
+                let xi = x.to_i64()
+                let dy: i64 = -ir
+                while dy <= ir {
+                    let v = 1.0f32 - (dy.to_f32() + rad + 0.5f32) / denom
+                    let dx: i64 = -ir
+                    while dx <= ir {
+                        let u = 1.0f32 - (dx.to_f32() + rad + 0.5f32) / denom
+                        let wt = kernel.sample_bilinear_extended(u, v)
+                        let p = if extend_bounds {
+                            src.load_zero(xi + dx, yi + dy)
+                        } else {
+                            src.load_extended(xi + dx, yi + dy)
+                        }
+                        let c: u64 = 0u64
+                        while c < 4u64 {
+                            acc[c] += p[c] * wt[c]
+                            wsum[c] += wt[c]
+                            c += 1u64
+                        }
+                        dx += 1i64
+                    }
+                    dy += 1i64
+                }
+                out.pixels[y * w + x] = [
+                    cf_safe_div(acc[0], wsum[0]),
+                    cf_safe_div(acc[1], wsum[1]),
+                    cf_safe_div(acc[2], wsum[2]),
+                    cf_safe_div(acc[3], wsum[3]),
+                ]
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+pub fn eval_bokeh_blur(
+    img: CompValue,
+    bokeh: CompValue,
+    size: CompValue,
+    mask: CompValue,
+    extend_bounds: bool,
+) -> CompValue {
+    let src = match img {
+        .Image(s) => s,
+        _ => { return img.clone() },
+    }
+    let out = match bokeh {
+        .Image(k) => {
+            if k.is_empty() {
+                let r = std.f32.ceil(cf_max_f32(size.as_f32(), 1.0f32)).to_u64()
+                let dk = make_bokeh_kernel(r * 2u64 + 1u64, 6, 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+                cf_bokeh_blur_impl(src, dk, size, mask, extend_bounds)
+            } else {
+                cf_bokeh_blur_impl(src, k, size, mask, extend_bounds)
+            }
+        }
+        _ => {
+            let r = std.f32.ceil(cf_max_f32(size.as_f32(), 1.0f32)).to_u64()
+            let dk = make_bokeh_kernel(r * 2u64 + 1u64, 6, 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+            cf_bokeh_blur_impl(src, dk, size, mask, extend_bounds)
+        }
+    }
+    CompValue.image(out)
+}
+
+// ---------------------------------------------------------------------------
+// Glare (matches Blender 5.3 CompositorNodeGlare)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum GlareKind {
+    SimpleStar
+    FogGlow
+    Streaks
+    Ghosts
+    Bloom
+}
+
+pub fn GlareKind.default() -> GlareKind {
+    GlareKind.Bloom
+}
+
+pub fn GlareKind.from_i32(v: i32) -> GlareKind {
+    match v {
+        0 => GlareKind.SimpleStar,
+        1 => GlareKind.FogGlow,
+        2 => GlareKind.Streaks,
+        3 => GlareKind.Ghosts,
+        _ => GlareKind.Bloom,
+    }
+}
+
+pub struct GlareParams {
+    pub kind: GlareKind
+    /// 0 = High (1x), 1 = Medium (2x), 2 = Low (4x).
+    pub quality: i32
+    pub threshold: f32
+    pub smoothness: f32
+    pub clamp_highlights: bool
+    pub max_highlights: f32
+    pub strength: f32
+    pub saturation: f32
+    pub tint: [f32; 3]
+    /// Normalized [0, 1] size in Blender 5.3 (legacy 1..=9 converted in loader).
+    pub size: f32
+    pub streaks: i32
+    pub streaks_angle: f32
+    pub iterations: i32
+    pub fade: f32
+    pub color_modulation: f32
+    pub diagonal: bool
+}
+
+pub fn GlareParams.default() -> GlareParams {
+    GlareParams {
+        kind: GlareKind.Bloom,
+        quality: 1,
+        threshold: 1.0f32,
+        smoothness: 0.1f32,
+        clamp_highlights: false,
+        max_highlights: 10.0f32,
+        strength: 1.0f32,
+        saturation: 1.0f32,
+        tint: [1.0f32, 1.0f32, 1.0f32],
+        size: 0.5f32,
+        streaks: 4,
+        streaks_angle: 0.0f32,
+        iterations: 3,
+        fade: 0.9f32,
+        color_modulation: 0.25f32,
+        diagonal: false,
+    }
+}
+
+priv fn cf_smooth_min(a: f32, b: f32, s: f32) -> f32 {
+    if s == 0.0f32 {
+        return a.min(b)
+    }
+    let h = cf_max_f32(s - (a - b).abs(), 0.0f32) / s
+    a.min(b) - h * h * s * 0.25f32
+}
+
+priv fn cf_smooth_max(a: f32, b: f32, s: f32) -> f32 {
+    -cf_smooth_min(-a, -b, s)
+}
+
+priv fn cf_adaptive_smooth_clamp(x: f32, min_v: f32, max_v: f32, smoothness: f32) -> f32 {
+    let range = (max_v - min_v).abs()
+    let min_s = smoothness.min(min_v.abs().min(range))
+    let max_s = smoothness.min(max_v.abs().min(range))
+    cf_smooth_min(max_v, cf_smooth_max(min_v, x, min_s), max_s)
+}
+
+priv fn cf_compute_glare_highlights(src: FloatImage, p: GlareParams) -> FloatImage {
+    let div: u64 = match p.quality {
+        1 => 2u64,
+        2 => 4u64,
+        _ => 1u64,
+    }
+    let gw_raw = src.width / div
+    let gh_raw = src.height / div
+    let gw = if gw_raw < 1u64 { 1u64 } else { gw_raw }
+    let gh = if gh_raw < 1u64 { 1u64 } else { gh_raw }
+    let threshold = cf_max_f32(p.threshold, 0.0f32)
+    let max_b = if p.clamp_highlights {
+        cf_max_f32(p.max_highlights, threshold)
+    } else {
+        std.f32.MAX * 0.25f32
+    }
+    let smoothness = cf_max_f32(p.smoothness, 0.0f32)
+    let inv_w = 1.0f32 / src.width.to_f32()
+    let inv_h = 1.0f32 / src.height.to_f32()
+    let out = FloatImage.new(gw, gh)
+    let y: u64 = 0u64
+    while y < gh {
+        let x: u64 = 0u64
+        while x < gw {
+            let c: [f32; 4] = match div {
+                1u64 => src.get(x, y),
+                2u64 => src.sample_bilinear_extended(
+                    (x.to_f32() * 2.0f32 + 1.0f32) * inv_w,
+                    (y.to_f32() * 2.0f32 + 1.0f32) * inv_h,
+                ),
+                _ => {
+                    let bx = x.to_f32() * 4.0f32
+                    let by = y.to_f32() * 4.0f32
+                    let c0 = src.sample_bilinear_extended((bx + 1.0f32) * inv_w, (by + 1.0f32) * inv_h)
+                    let c1 = src.sample_bilinear_extended((bx + 3.0f32) * inv_w, (by + 1.0f32) * inv_h)
+                    let c2 = src.sample_bilinear_extended((bx + 1.0f32) * inv_w, (by + 3.0f32) * inv_h)
+                    let c3 = src.sample_bilinear_extended((bx + 3.0f32) * inv_w, (by + 3.0f32) * inv_h)
+                    [
+                        (c0[0] + c1[0] + c2[0] + c3[0]) * 0.25f32,
+                        (c0[1] + c1[1] + c2[1] + c3[1]) * 0.25f32,
+                        (c0[2] + c1[2] + c2[2] + c3[2]) * 0.25f32,
+                        (c0[3] + c1[3] + c2[3] + c3[3]) * 0.25f32,
+                    ]
+                }
+            }
+            let hsv = rgb_to_hsv(cf_max_f32(c[0], 0.0f32), cf_max_f32(c[1], 0.0f32), cf_max_f32(c[2], 0.0f32))
+            let clamped = cf_adaptive_smooth_clamp(hsv[2], threshold, max_b, smoothness)
+            hsv[2] = cf_max_f32(clamped - threshold, 0.0f32)
+            let rgb = hsv_to_rgb(hsv[0], hsv[1], hsv[2])
+            out.pixels[y * gw + x] = [rgb[0], rgb[1], rgb[2], 1.0f32]
+            x += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+priv fn cf_karis_weight(c: [f32; 4]) -> f32 {
+    1.0f32 / (cf_max_f32(cf_max_f32(cf_max_f32(c[0], c[1]), cf_max_f32(c[2], c[3])), 0.0f32) + 1.0f32)
+}
+
+priv fn cf_karis_sum(c0: [f32; 4], c1: [f32; 4], c2: [f32; 4], c3: [f32; 4]) -> [f32; 4] {
+    let w0 = cf_karis_weight(c0)
+    let w1 = cf_karis_weight(c1)
+    let w2 = cf_karis_weight(c2)
+    let w3 = cf_karis_weight(c3)
+    let inv = 1.0f32 / cf_max_f32(w0 + w1 + w2 + w3, 1e-12f32)
+    [
+        (c0[0] * w0 + c1[0] * w1 + c2[0] * w2 + c3[0] * w3) * inv,
+        (c0[1] * w0 + c1[1] * w1 + c2[1] * w2 + c3[1] * w3) * inv,
+        (c0[2] * w0 + c1[2] * w1 + c2[2] * w2 + c3[2] * w3) * inv,
+        1.0f32,
+    ]
+}
+
+priv fn cf_bloom_downsample(src: FloatImage, karis: bool) -> FloatImage {
+    let dw_raw = src.width / 2u64
+    let dh_raw = src.height / 2u64
+    let dw = if dw_raw < 1u64 { 1u64 } else { dw_raw }
+    let dh = if dh_raw < 1u64 { 1u64 } else { dh_raw }
+    let px = 1.0f32 / src.width.to_f32()
+    let py = 1.0f32 / src.height.to_f32()
+    let inv_dw = 1.0f32 / dw.to_f32()
+    let inv_dh = 1.0f32 / dh.to_f32()
+    let dst = FloatImage.new(dw, dh)
+    let y: u64 = 0u64
+    while y < dh {
+        let v = (y.to_f32() + 0.5f32) * inv_dh
+        let x: u64 = 0u64
+        while x < dw {
+            let u = (x.to_f32() + 0.5f32) * inv_dw
+            let center = src.sample_bilinear_extended(u, v)
+            let uln = src.sample_bilinear_extended(u - px, v - py)
+            let urn = src.sample_bilinear_extended(u + px, v - py)
+            let lln = src.sample_bilinear_extended(u - px, v + py)
+            let lrn = src.sample_bilinear_extended(u + px, v + py)
+            let lf = src.sample_bilinear_extended(u - 2.0f32 * px, v)
+            let rf = src.sample_bilinear_extended(u + 2.0f32 * px, v)
+            let uf = src.sample_bilinear_extended(u, v - 2.0f32 * py)
+            let df = src.sample_bilinear_extended(u, v + 2.0f32 * py)
+            let ulf = src.sample_bilinear_extended(u - 2.0f32 * px, v - 2.0f32 * py)
+            let urf = src.sample_bilinear_extended(u + 2.0f32 * px, v - 2.0f32 * py)
+            let llf = src.sample_bilinear_extended(u - 2.0f32 * px, v + 2.0f32 * py)
+            let lrf = src.sample_bilinear_extended(u + 2.0f32 * px, v + 2.0f32 * py)
+            if karis {
+                let cs = cf_karis_sum(uln, urn, lrn, lln)
+                let uls = cf_karis_sum(ulf, uf, center, lf)
+                let urs = cf_karis_sum(uf, urf, rf, center)
+                let lrs = cf_karis_sum(center, rf, lrf, df)
+                let lls = cf_karis_sum(lf, center, df, llf)
+                dst.pixels[y * dw + x] = [
+                    0.5f32 * cs[0] + 0.125f32 * (uls[0] + urs[0] + lrs[0] + lls[0]),
+                    0.5f32 * cs[1] + 0.125f32 * (uls[1] + urs[1] + lrs[1] + lls[1]),
+                    0.5f32 * cs[2] + 0.125f32 * (uls[2] + urs[2] + lrs[2] + lls[2]),
+                    1.0f32,
+                ]
+            } else {
+                let out: [f32; 4] = [0.0f32; 4]
+                let c: u64 = 0u64
+                while c < 3u64 {
+                    out[c] = (4.0f32 / 32.0f32) * center[c]
+                        + (4.0f32 / 32.0f32) * (uln[c] + urn[c] + lln[c] + lrn[c])
+                        + (2.0f32 / 32.0f32) * (lf[c] + rf[c] + uf[c] + df[c])
+                        + (1.0f32 / 32.0f32) * (ulf[c] + urf[c] + llf[c] + lrf[c])
+                    c += 1u64
+                }
+                out[3] = 1.0f32
+                dst.pixels[y * dw + x] = out
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    dst
+}
+
+priv fn cf_bloom_upsample_add(src: FloatImage, dst: FloatImage) -> FloatImage {
+    let dw = dst.width
+    let dh = dst.height
+    let px = 1.0f32 / dw.to_f32()
+    let py = 1.0f32 / dh.to_f32()
+    let out = dst.clone()
+    let y: u64 = 0u64
+    while y < dh {
+        let v = (y.to_f32() + 0.5f32) * py
+        let x: u64 = 0u64
+        while x < dw {
+            let u = (x.to_f32() + 0.5f32) * px
+            let s0 = src.sample_bilinear_extended(u, v)
+            let sl = src.sample_bilinear_extended(u - px, v)
+            let sr = src.sample_bilinear_extended(u + px, v)
+            let su = src.sample_bilinear_extended(u, v - py)
+            let sd = src.sample_bilinear_extended(u, v + py)
+            let sul = src.sample_bilinear_extended(u - px, v - py)
+            let sur = src.sample_bilinear_extended(u + px, v - py)
+            let sdl = src.sample_bilinear_extended(u - px, v + py)
+            let sdr = src.sample_bilinear_extended(u + px, v + py)
+            let idx = y * dw + x
+            let d = out.pixels[idx]
+            let c: u64 = 0u64
+            while c < 3u64 {
+                let up = (4.0f32 * s0[c]
+                    + 2.0f32 * (sl[c] + sr[c] + su[c] + sd[c])
+                    + (sul[c] + sur[c] + sdl[c] + sdr[c]))
+                    * (1.0f32 / 16.0f32)
+                d[c] += up
+                c += 1u64
+            }
+            d[3] = 1.0f32
+            out.pixels[idx] = d
+            x += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+priv fn cf_glare_bloom(highlights: FloatImage, size: f32) -> (FloatImage, f32) {
+    let smaller = (if highlights.width < highlights.height { highlights.width } else { highlights.height }).to_f32()
+    let scaled = smaller * size.clamp(0.0f32, 1.0f32)
+    let chain_len = std.f32.log2(cf_max_f32(scaled, 1.0f32)).to_u64()
+    if chain_len < 2u64 {
+        return (highlights.clone(), 1.0f32)
+    }
+    let chain: Vec<FloatImage> = Vec.with_capacity(chain_len)
+    chain.push(highlights.clone())
+    let i: u64 = 0u64
+    while i < chain_len - 1u64 {
+        let next = cf_bloom_downsample(chain[i], i == 0u64)
+        chain.push(next)
+        i += 1u64
+    }
+    let ii = chain_len
+    while ii > 1u64 {
+        ii -= 1u64
+        let combined = cf_bloom_upsample_add(chain[ii], chain[ii - 1u64])
+        chain[ii - 1u64] = combined
+    }
+    let norm = (if chain_len < 1u64 { 1i64 } else { chain_len.to_i64() }).to_f32()
+    (chain[0].clone(), norm)
+}
+
+priv fn cf_glare_fog_glow(highlights: FloatImage, size: f32) -> FloatImage {
+    // Wide multi-scale optical fog glow approximating Blender fog glow PSF.
+    let max_dim = (if highlights.width > highlights.height { highlights.width } else { highlights.height }).to_f32()
+    let base_r = cf_max_f32(max_dim * size.clamp(0.01f32, 1.0f32) * 0.25f32, 1.0f32)
+    let b1 = blur_image(highlights, base_r * 0.125f32, base_r * 0.125f32, BlurType.FastGauss, true, true)
+    let b2 = blur_image(highlights, base_r * 0.35f32, base_r * 0.35f32, BlurType.FastGauss, true, true)
+    let b3 = blur_image(highlights, base_r, base_r, BlurType.FastGauss, true, true)
+    let out = FloatImage.new(highlights.width, highlights.height)
+    let i: u64 = 0u64
+    while i < out.pixels.len() {
+        out.pixels[i] = [
+            b1.pixels[i][0] * 0.25f32 + b2.pixels[i][0] * 0.35f32 + b3.pixels[i][0] * 0.40f32,
+            b1.pixels[i][1] * 0.25f32 + b2.pixels[i][1] * 0.35f32 + b3.pixels[i][1] * 0.40f32,
+            b1.pixels[i][2] * 0.25f32 + b2.pixels[i][2] * 0.35f32 + b3.pixels[i][2] * 0.40f32,
+            1.0f32,
+        ]
+        i += 1u64
+    }
+    out
+}
+
+priv fn cf_glare_streaks(highlights: FloatImage, p: GlareParams) -> FloatImage {
+    let w = highlights.width
+    let h = highlights.height
+    let count_i = if p.streaks > 1 { p.streaks } else { 1 }
+    let count = count_i.to_u64()
+    let iters_i = if p.iterations > 1 { p.iterations } else { 1 }
+    let iters = iters_i.to_u64()
+    let fade = p.fade.clamp(0.0f32, 1.0f32)
+    let cmod = p.color_modulation.clamp(0.0f32, 1.0f32)
+    let accum = FloatImage.new(w, h)
+    let inv_w = 1.0f32 / w.to_f32()
+    let inv_h = 1.0f32 / h.to_f32()
+    let atten_inv = 1.0f32 / count.to_f32()
+    let s: u64 = 0u64
+    while s < count {
+        let angle = p.streaks_angle + s.to_f32() * (2.0f32 * std.f32.PI / count.to_f32())
+        // Negate sin for top-left-first Y.
+        let dir_x = std.f32.cos(angle)
+        let dir_y = -std.f32.sin(angle)
+        let cur = highlights.clone()
+        let next = FloatImage.new(w, h)
+        let it: u64 = 0u64
+        while it < iters {
+            let step = ba_core.powi_f32(4.0f32, it.to_i32())
+            let f_pow = std.f32.pow(fade, step)
+            let w0 = 1.0f32
+            let w1 = f_pow
+            let w2 = f_pow * f_pow
+            let w3 = w2 * f_pow
+            let ws: [f32; 4] = [w0, w1, w2, w3]
+            let norm = 1.0f32 / cf_max_f32(w0 + w1 + w2 + w3, 1e-6f32)
+            let flag0 = if s % 3u64 == 0u64 { 1.0f32 } else { 0.0f32 }
+            let flag1 = if s % 3u64 == 1u64 { 1.0f32 } else { 0.0f32 }
+            let flag2 = if s % 3u64 == 2u64 { 1.0f32 } else { 0.0f32 }
+            let cm: [f32; 3] = [
+                1.0f32 - cmod * (1.0f32 - flag0) * 0.5f32,
+                1.0f32 - cmod * (1.0f32 - flag1) * 0.5f32,
+                1.0f32 - cmod * (1.0f32 - flag2) * 0.5f32,
+            ]
+            let y: u64 = 0u64
+            while y < h {
+                let v0 = (y.to_f32() + 0.5f32) * inv_h
+                let x: u64 = 0u64
+                while x < w {
+                    let u0 = (x.to_f32() + 0.5f32) * inv_w
+                    let acc: [f32; 3] = [0.0f32; 3]
+                    let k: u64 = 0u64
+                    while k < 4u64 {
+                        let wk = ws[k]
+                        let dist = k.to_f32() * step
+                        let sp = cur.sample_bilinear_zero(
+                            u0 + dir_x * dist * inv_w,
+                            v0 + dir_y * dist * inv_h,
+                        )
+                        acc[0] += sp[0] * wk * cm[0]
+                        acc[1] += sp[1] * wk * cm[1]
+                        acc[2] += sp[2] * wk * cm[2]
+                        k += 1u64
+                    }
+                    next.pixels[y * w + x] = [acc[0] * norm, acc[1] * norm, acc[2] * norm, 1.0f32]
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            let tmp_img = cur
+            cur = next
+            next = tmp_img
+            it += 1u64
+        }
+        let i: u64 = 0u64
+        while i < accum.pixels.len() {
+            let a = accum.pixels[i]
+            let c = cur.pixels[i]
+            a[0] += c[0] * atten_inv
+            a[1] += c[1] * atten_inv
+            a[2] += c[2] * atten_inv
+            a[3] = 1.0f32
+            accum.pixels[i] = a
+            i += 1u64
+        }
+        s += 1u64
+    }
+    accum
+}
+
+priv fn cf_pass_h(src: FloatImage, fade: f32, iters: u64) -> FloatImage {
+    let rw = src.width
+    let rh = src.height
+    let out = src.clone()
+    let y: u64 = 0u64
+    while y < rh {
+        let base = y * rw
+        let it: u64 = 0u64
+        while it < iters {
+            if rw > 0u64 {
+                let x: u64 = 1u64
+                while x < rw {
+                    let c: u64 = 0u64
+                    while c < 3u64 {
+                        let left = out.pixels[base + x - 1u64][c]
+                        let cur = out.pixels[base + x][c]
+                        out.pixels[base + x][c] = cf_lerp(cur, left, fade)
+                        c += 1u64
+                    }
+                    x += 1u64
+                }
+                let x2 = rw - 1u64
+                while x2 > 0u64 {
+                    x2 -= 1u64
+                    let c: u64 = 0u64
+                    while c < 3u64 {
+                        let right = out.pixels[base + x2 + 1u64][c]
+                        let cur = out.pixels[base + x2][c]
+                        out.pixels[base + x2][c] = cf_lerp(cur, right, fade)
+                        c += 1u64
+                    }
+                }
+            }
+            it += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+priv fn cf_glare_simple_star(highlights: FloatImage, p: GlareParams) -> FloatImage {
+    let w = highlights.width
+    let h = highlights.height
+    let fade = p.fade.clamp(0.0f32, 0.999f32)
+    let iters_i = if p.iterations > 1 { p.iterations } else { 1 }
+    let iters = iters_i.to_u64()
+    if !p.diagonal {
+        let hp = cf_pass_h(highlights, fade, iters)
+        let tr0 = cf_transpose(highlights)
+        let hp_t = cf_pass_h(tr0, fade, iters)
+        let vp = cf_transpose(hp_t)
+        let out = FloatImage.new(w, h)
+        let i: u64 = 0u64
+        while i < out.pixels.len() {
+            out.pixels[i] = [
+                (hp.pixels[i][0] + vp.pixels[i][0]) * 0.5f32,
+                (hp.pixels[i][1] + vp.pixels[i][1]) * 0.5f32,
+                (hp.pixels[i][2] + vp.pixels[i][2]) * 0.5f32,
+                1.0f32,
+            ]
+            i += 1u64
+        }
+        out
+    } else {
+        let dp = GlareParams {
+            kind: p.kind,
+            quality: p.quality,
+            threshold: p.threshold,
+            smoothness: p.smoothness,
+            clamp_highlights: p.clamp_highlights,
+            max_highlights: p.max_highlights,
+            strength: p.strength,
+            saturation: p.saturation,
+            tint: p.tint,
+            size: p.size,
+            streaks: 4,
+            streaks_angle: std.f32.PI * 0.25f32,
+            iterations: p.iterations,
+            fade: p.fade,
+            color_modulation: 0.0f32,
+            diagonal: p.diagonal,
+        }
+        cf_glare_streaks(highlights, dp)
+    }
+}
+
+priv fn cf_glare_ghosts(highlights: FloatImage, p: GlareParams) -> FloatImage {
+    let w = highlights.width
+    let h = highlights.height
+    let small = blur_image(highlights, 4.0f32, 4.0f32, BlurType.FastGauss, true, true)
+    let big = blur_image(highlights, 16.0f32, 16.0f32, BlurType.FastGauss, true, true)
+    let base = FloatImage.new(w, h)
+    let inv_w = 1.0f32 / w.to_f32()
+    let inv_h = 1.0f32 / h.to_f32()
+    let y: u64 = 0u64
+    while y < h {
+        let v = (y.to_f32() + 0.5f32) * inv_h
+        let x: u64 = 0u64
+        while x < w {
+            let u = (x.to_f32() + 0.5f32) * inv_w
+            let s = small.sample_bilinear_zero(1.0f32 - u, 1.0f32 - v)
+            let b = big.get(x, y)
+            base.pixels[y * w + x] = [
+                (s[0] + b[0]) * 0.5f32,
+                (s[1] + b[1]) * 0.5f32,
+                (s[2] + b[2]) * 0.5f32,
+                1.0f32,
+            ]
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let cmod = p.color_modulation.clamp(0.0f32, 1.0f32)
+    let mods: [[f32; 3]; 4] = [
+        [1.0f32, 1.0f32 - cmod, 1.0f32 - cmod],
+        [1.0f32 - cmod, 1.0f32, 1.0f32 - cmod],
+        [1.0f32 - cmod, 1.0f32 - cmod, 1.0f32],
+        [1.0f32, 1.0f32, 1.0f32],
+    ]
+    let scales: [f32; 4] = [-0.5f32, 0.25f32, -0.125f32, 0.75f32]
+    let out = FloatImage.new(w, h)
+    let iters_i = if p.iterations > 1 { p.iterations } else { 1 }
+    let iters = iters_i.to_u64()
+    let cur = base
+    let it: u64 = 0u64
+    while it < iters {
+        let next = FloatImage.new(w, h)
+        let y2: u64 = 0u64
+        while y2 < h {
+            let v = (y2.to_f32() + 0.5f32) * inv_h - 0.5f32
+            let x2: u64 = 0u64
+            while x2 < w {
+                let u = (x2.to_f32() + 0.5f32) * inv_w - 0.5f32
+                let acc: [f32; 3] = [0.0f32; 3]
+                let k: u64 = 0u64
+                while k < 4u64 {
+                    let sp = cur.sample_bilinear_zero(u * scales[k] + 0.5f32, v * scales[k] + 0.5f32)
+                    acc[0] += sp[0] * mods[k][0] * 0.25f32
+                    acc[1] += sp[1] * mods[k][1] * 0.25f32
+                    acc[2] += sp[2] * mods[k][2] * 0.25f32
+                    k += 1u64
+                }
+                next.pixels[y2 * w + x2] = [acc[0], acc[1], acc[2], 1.0f32]
+                x2 += 1u64
+            }
+            y2 += 1u64
+        }
+        let inv_iters = 1.0f32 / iters.to_f32()
+        let i: u64 = 0u64
+        while i < out.pixels.len() {
+            let o = out.pixels[i]
+            let n = next.pixels[i]
+            o[0] += n[0] * inv_iters
+            o[1] += n[1] * inv_iters
+            o[2] += n[2] * inv_iters
+            o[3] = 1.0f32
+            out.pixels[i] = o
+            i += 1u64
+        }
+        cur = next
+        it += 1u64
+    }
+    out
+}
+
+/// Returns (Image, Glare, Highlights).
+pub fn eval_glare(img: CompValue, p: GlareParams) -> (CompValue, CompValue, CompValue) {
+    let src = match img {
+        .Image(s) => s,
+        _ => {
+            return (
+                img.clone(),
+                CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]),
+                CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]),
+            )
+        }
+    }
+    if src.is_empty() {
+        return (img.clone(), img.clone(), img.clone())
+    }
+    let highlights = cf_compute_glare_highlights(src, p)
+    let gr: (FloatImage, f32) = match p.kind {
+        GlareKind.Bloom => cf_glare_bloom(highlights, p.size),
+        GlareKind.FogGlow => (cf_glare_fog_glow(highlights, p.size), 1.0f32),
+        GlareKind.Streaks => (cf_glare_streaks(highlights, p), 1.0f32),
+        GlareKind.Ghosts => (cf_glare_ghosts(highlights, p), 1.0f32),
+        GlareKind.SimpleStar => (cf_glare_simple_star(highlights, p), 1.0f32),
+    }
+    let glare_raw = gr.0
+    let norm = gr.1
+    let w = src.width
+    let h = src.height
+    let scale = cf_max_f32(p.strength, 0.0f32) / cf_max_f32(norm, 1.0f32)
+    let tint: [f32; 3] = [p.tint[0] * scale, p.tint[1] * scale, p.tint[2] * scale]
+    let sat = cf_max_f32(p.saturation, 0.0f32)
+    let inv_w = 1.0f32 / w.to_f32()
+    let inv_h = 1.0f32 / h.to_f32()
+    let combined = FloatImage.new(w, h)
+    let glare_out = FloatImage.new(w, h)
+    let y: u64 = 0u64
+    while y < h {
+        let v = (y.to_f32() + 0.5f32) * inv_h
+        let x: u64 = 0u64
+        while x < w {
+            let u = (x.to_f32() + 0.5f32) * inv_w
+            let inp = src.get(x, y)
+            let g = glare_raw.sample_bilinear_extended(u, v)
+            let grgb: [f32; 3] = if (sat - 1.0f32).abs() > 1e-6f32 {
+                let hsv = rgb_to_hsv(g[0], g[1], g[2])
+                hsv[1] = (hsv[1] * sat).clamp(0.0f32, 1.0f32)
+                hsv_to_rgb(hsv[0], hsv[1], hsv[2])
+            } else {
+                [g[0], g[1], g[2]]
+            }
+            let gt: [f32; 3] = [grgb[0] * tint[0], grgb[1] * tint[1], grgb[2] * tint[2]]
+            glare_out.pixels[y * w + x] = [gt[0], gt[1], gt[2], 1.0f32]
+            combined.pixels[y * w + x] = [
+                cf_max_f32(inp[0], 0.0f32) + gt[0],
+                cf_max_f32(inp[1], 0.0f32) + gt[1],
+                cf_max_f32(inp[2], 0.0f32) + gt[2],
+                cf_max_f32(inp[3], 0.0f32),
+            ]
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let hl_out = if highlights.width == w && highlights.height == h {
+        highlights
+    } else {
+        highlights.resize_bilinear(w, h)
+    }
+    (
+        CompValue.image(combined),
+        CompValue.image(glare_out),
+        CompValue.image(hl_out),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Defocus (matches Blender 5.3 CompositorNodeDefocus)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct CameraParams {
+    pub focal_length_m: f32
+    pub sensor_width_m: f32
+    pub sensor_height_m: f32
+    /// 0 = AUTO, 1 = HORIZONTAL, 2 = VERTICAL.
+    pub sensor_fit: i32
+    pub focus_distance_m: f32
+}
+
+pub fn CameraParams.default() -> CameraParams {
+    CameraParams {
+        focal_length_m: 0.05f32,
+        sensor_width_m: 0.036f32,
+        sensor_height_m: 0.024f32,
+        sensor_fit: 0,
+        focus_distance_m: 10.0f32,
+    }
+}
+
+@derive(Copy)
+pub struct DefocusParams {
+    /// 0 = circle, >= 3 = polygon sides.
+    pub bokeh_type: i32
+    pub rotation: f32
+    pub f_stop: f32
+    pub max_blur: f32
+    pub use_zbuffer: bool
+    pub z_scale: f32
+}
+
+pub fn eval_defocus(
+    img: CompValue,
+    z: CompValue,
+    p: DefocusParams,
+    cam: CameraParams,
+) -> CompValue {
+    let src = match img {
+        .Image(s) => s,
+        _ => { return img.clone() },
+    }
+    if src.is_empty() || p.max_blur < 1.0f32 {
+        return img.clone()
+    }
+    let w = src.width
+    let h = src.height
+    let max_r = cf_max_f32(p.max_blur, 0.0f32)
+    let rm: (Vec<f32>, f32) = if !p.use_zbuffer {
+        let rr: Vec<f32> = Vec.filled(w * h, 0.0f32)
+        let y: u64 = 0u64
+        while y < h {
+            let x: u64 = 0u64
+            while x < w {
+                rr[y * w + x] = (z.at(x, y, w, h)[0] * p.z_scale).clamp(0.0f32, max_r)
+                x += 1u64
+            }
+            y += 1u64
+        }
+        (rr, max_r)
+    } else {
+        let f = cf_max_f32(cam.focal_length_m, 1e-6f32)
+        let f_stop = cf_max_f32(p.f_stop, 1e-3f32)
+        let focus = cf_max_f32(cam.focus_distance_m, f + 1e-6f32)
+        let vp = (f * focus) / (focus - f)
+        let ppm = match cam.sensor_fit {
+            2 => h.to_f32() / cf_max_f32(cam.sensor_height_m, 1e-6f32),
+            1 => w.to_f32() / cf_max_f32(cam.sensor_width_m, 1e-6f32),
+            _ => {
+                if w >= h {
+                    w.to_f32() / cf_max_f32(cam.sensor_width_m, 1e-6f32)
+                } else {
+                    h.to_f32() / cf_max_f32(cam.sensor_width_m, 1e-6f32)
+                }
+            }
+        }
+        let max_diam = ((vp / (f_stop * f)) - (f / f_stop)).abs()
+        let max_dr = cf_min_f32((max_diam * 0.5f32) * ppm, max_r)
+        let rr: Vec<f32> = Vec.filled(w * h, 0.0f32)
+        let y: u64 = 0u64
+        while y < h {
+            let x: u64 = 0u64
+            while x < w {
+                let depth = z.at(x, y, w, h)[0]
+                let denom = depth - f
+                let vu = if denom.abs() > 1e-6f32 {
+                    (f * depth) / denom
+                } else {
+                    1e6f32
+                }
+                let diam = if vu.abs() > 1e-6f32 {
+                    ((vu - vp) * (f / (f_stop * vu))).abs()
+                } else {
+                    0.0f32
+                }
+                let rad = (diam * 0.5f32) * ppm
+                rr[y * w + x] = if std.f32.is_finite(rad) {
+                    cf_max_f32(cf_min_f32(rad, max_r), 0.0f32)
+                } else {
+                    max_r
+                }
+                x += 1u64
+            }
+            y += 1u64
+        }
+        // Separable morphological min (erosion) over max_dr when Z is non-constant.
+        let rr2 = if !z.is_single() && max_dr >= 1.0f32 {
+            let mr = std.f32.ceil(max_dr).to_u64()
+            cf_morph_min_2d(rr, w, h, mr)
+        } else {
+            rr
+        }
+        (rr2, max_dr)
+    }
+    let radii = rm.0
+    let max_defocus_r = rm.1
+    let search_r = std.f32.ceil(max_defocus_r).to_u64()
+    if search_r == 0u64 {
+        return img.clone()
+    }
+    let is_circle = p.bokeh_type == 0
+    let sides = if is_circle { 3 } else { p.bokeh_type }
+    let roundness = if is_circle { 1.0f32 } else { 0.0f32 }
+    let kernel = make_bokeh_kernel(search_r * 2u64 + 1u64, sides, p.rotation, roundness, 0.0f32, 0.0f32)
+
+    let out = FloatImage.new(w, h)
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let search_i = search_r.to_i64()
+    let y: u64 = 0u64
+    while y < h {
+        let yi = y.to_i64()
+        let x: u64 = 0u64
+        while x < w {
+            let cr = cf_max_f32(radii[y * w + x], 0.0f32)
+            // Since min(cr, cand_r) <= cr, bounding to floor(cr) is mathematically exact.
+            let lr = cf_min_i64(std.f32.floor(cr).to_i64(), search_i)
+            if lr <= 0i64 {
+                out.pixels[y * w + x] = src.get(x, y)
+            } else {
+                let xi = x.to_i64()
+                let acc: [f32; 4] = [0.0f32; 4]
+                let wsum: [f32; 4] = [0.0f32; 4]
+                let dy: i64 = -lr
+                while dy <= lr {
+                    let sy = cf_clamp_i64(yi + dy, 0i64, hi - 1i64).to_u64()
+                    let ady = cf_i64_abs(dy).to_f32()
+                    let dx: i64 = -lr
+                    while dx <= lr {
+                        let sx = cf_clamp_i64(xi + dx, 0i64, wi - 1i64).to_u64()
+                        let cand_r = cf_max_f32(radii[sy * w + sx], 0.0f32)
+                        let rad = cf_min_f32(cr, cand_r)
+                        if cf_max_f32(cf_i64_abs(dx).to_f32(), ady) <= rad {
+                            let denom = rad * 2.0f32 + 1.0f32
+                            let u = 1.0f32 - (dx.to_f32() + rad + 0.5f32) / denom
+                            let v = 1.0f32 - (dy.to_f32() + rad + 0.5f32) / denom
+                            let wt = kernel.sample_bilinear_extended(u, v)
+                            let col = src.pixels[sy * w + sx]
+                            let c: u64 = 0u64
+                            while c < 4u64 {
+                                acc[c] += col[c] * wt[c]
+                                wsum[c] += wt[c]
+                                c += 1u64
+                            }
+                        }
+                        dx += 1i64
+                    }
+                    dy += 1i64
+                }
+                out.pixels[y * w + x] = [
+                    cf_safe_div(acc[0], wsum[0]),
+                    cf_safe_div(acc[1], wsum[1]),
+                    cf_safe_div(acc[2], wsum[2]),
+                    cf_safe_div(acc[3], wsum[3]),
+                ]
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    CompValue.image(out)
+}
+
+priv fn cf_morph_min_2d(src: Vec<f32>, w: u64, h: u64, r: u64) -> Vec<f32> {
+    let tmp: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    let y: u64 = 0u64
+    while y < h {
+        let base = y * w
+        let x: u64 = 0u64
+        while x < w {
+            let lo = std.u64.saturating_sub(x, r)
+            let hi_raw = x + r + 1u64
+            let hi = if hi_raw < w { hi_raw } else { w }
+            let m = std.f32.INFINITY
+            let xx = lo
+            while xx < hi {
+                let v = src[base + xx]
+                if v < m {
+                    m = v
+                }
+                xx += 1u64
+            }
+            tmp[base + x] = m
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let out: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    let y2: u64 = 0u64
+    while y2 < h {
+        let lo = std.u64.saturating_sub(y2, r)
+        let hi_raw = y2 + r + 1u64
+        let hi = if hi_raw < h { hi_raw } else { h }
+        let x: u64 = 0u64
+        while x < w {
+            let m = std.f32.INFINITY
+            let yy = lo
+            while yy < hi {
+                let v = tmp[yy * w + x]
+                if v < m {
+                    m = v
+                }
+                yy += 1u64
+            }
+            out[y2 * w + x] = m
+            x += 1u64
+        }
+        y2 += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Lens Distortion
+// ---------------------------------------------------------------------------
+
+pub fn eval_lens_distortion(
+    img: CompValue,
+    projector: bool,
+    distortion: f32,
+    dispersion: f32,
+    fit: bool,
+) -> CompValue {
+    let src = match img {
+        .Image(s) => s,
+        _ => { return img.clone() },
+    }
+    if src.is_empty() || (distortion == 0.0f32 && dispersion == 0.0f32) {
+        return img.clone()
+    }
+    let w = src.width
+    let h = src.height
+    let inv_w = 1.0f32 / w.to_f32()
+    let inv_h = 1.0f32 / h.to_f32()
+    let out = FloatImage.new(w, h)
+    if projector {
+        // Horizontal chromatic dispersion (projector mode).
+        let disp = dispersion * 0.5f32
+        let raw_steps = std.f32.ceil(disp.abs() * w.to_f32()).to_u64()
+        let steps = if raw_steps < 3u64 { 3u64 } else { raw_steps }
+        let y: u64 = 0u64
+        while y < h {
+            let v = (y.to_f32() + 0.5f32) * inv_h
+            let x: u64 = 0u64
+            while x < w {
+                let u = (x.to_f32() + 0.5f32) * inv_w
+                let r_acc = 0.0f32
+                let b_acc = 0.0f32
+                let s: u64 = 0u64
+                while s < steps {
+                    let t = (s.to_f32() + 0.5f32) / steps.to_f32()
+                    r_acc += src.sample_bilinear_extended(u + t * disp * 0.05f32, v)[0]
+                    b_acc += src.sample_bilinear_extended(u - t * disp * 0.05f32, v)[2]
+                    s += 1u64
+                }
+                let c = src.get(x, y)
+                out.pixels[y * w + x] = [r_acc / steps.to_f32(), c[1], b_acc / steps.to_f32(), c[3]]
+                x += 1u64
+            }
+            y += 1u64
+        }
+        return CompValue.image(out)
+    }
+    // Radial distortion + chromatic dispersion (Blender lensdist model).
+    let k = distortion.clamp(-0.999f32, 1.0f32)
+    let disp = dispersion.clamp(0.0f32, 1.0f32) * 0.25f32
+    let scale = if fit && k > 0.0f32 {
+        1.0f32 / (1.0f32 + k * 0.5f32)
+    } else {
+        1.0f32
+    }
+    let y: u64 = 0u64
+    while y < h {
+        let ny = (y.to_f32() + 0.5f32) * inv_h * 2.0f32 - 1.0f32
+        let x: u64 = 0u64
+        while x < w {
+            let nx = (x.to_f32() + 0.5f32) * inv_w * 2.0f32 - 1.0f32
+            if disp <= 1e-6f32 {
+                let uv = cf_distort_uv(nx, ny, k, scale)
+                out.pixels[y * w + x] = src.sample_bilinear_zero(uv.0, uv.1)
+            } else {
+                let urv = cf_distort_uv(nx, ny, k + disp, scale)
+                let ugv = cf_distort_uv(nx, ny, k, scale)
+                let ubv = cf_distort_uv(nx, ny, k - disp, scale)
+                let pr = src.sample_bilinear_zero(urv.0, urv.1)
+                let pg = src.sample_bilinear_zero(ugv.0, ugv.1)
+                let pb = src.sample_bilinear_zero(ubv.0, ubv.1)
+                out.pixels[y * w + x] = [pr[0], pg[1], pb[2], (pr[3] + pg[3] + pb[3]) / 3.0f32]
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    CompValue.image(out)
+}
+
+priv fn cf_distort_uv(nx: f32, ny: f32, kk: f32, scale: f32) -> (f32, f32) {
+    let r2 = nx * nx + ny * ny
+    let f = cf_max_f32(1.0f32 - kk * r2 * 0.5f32, 1e-4f32)
+    let s = scale / f
+    (nx * s * 0.5f32 + 0.5f32, ny * s * 0.5f32 + 0.5f32)
+}
+
+// ---------------------------------------------------------------------------
+// Denoise (pass-through when already denoised; else joint bilateral)
+// ---------------------------------------------------------------------------
+
+pub fn eval_denoise(
+    img: CompValue,
+    albedo: CompValue,
+    normal: CompValue,
+    already_denoised: bool,
+) -> CompValue {
+    if already_denoised {
+        return img.clone()
+    }
+    let src = match img {
+        .Image(s) => s,
+        _ => { return img.clone() },
+    }
+    if src.is_empty() {
+        return img.clone()
+    }
+    let w = src.width
+    let h = src.height
+    let has_albedo = !albedo.is_single()
+    let has_normal = !normal.is_single()
+    let radius = 2i64
+    let inv_2s_space = -1.0f32 / (2.0f32 * 1.5f32 * 1.5f32)
+    let out = FloatImage.new(w, h)
+    let y: u64 = 0u64
+    while y < h {
+        let yi = y.to_i64()
+        let x: u64 = 0u64
+        while x < w {
+            let xi = x.to_i64()
+            let c0 = src.get(x, y)
+            let l0 = cf_max_f32(cf_luminance(c0), 0.0f32)
+            let sigma_c = cf_max_f32(0.08f32 + 0.15f32 * l0, 0.02f32)
+            let inv_2s_c = -1.0f32 / (2.0f32 * sigma_c * sigma_c)
+            let a0: [f32; 4] = if has_albedo { albedo.at(x, y, w, h) } else { [0.0f32; 4] }
+            let n0: [f32; 4] = if has_normal { normal.at(x, y, w, h) } else { [0.0f32; 4] }
+            let acc: [f32; 4] = [0.0f32; 4]
+            let wsum = 0.0f32
+            let dy: i64 = -radius
+            while dy <= radius {
+                let sy = cf_clamp_i64(yi + dy, 0i64, h.to_i64() - 1i64).to_u64()
+                let dx: i64 = -radius
+                while dx <= radius {
+                    let sx = cf_clamp_i64(xi + dx, 0i64, w.to_i64() - 1i64).to_u64()
+                    let cp = src.get(sx, sy)
+                    let ds2 = (dx * dx + dy * dy).to_f32()
+                    let dc0 = cp[0] - c0[0]
+                    let dc1 = cp[1] - c0[1]
+                    let dc2 = cp[2] - c0[2]
+                    let dc2v = dc0 * dc0 + dc1 * dc1 + dc2 * dc2
+                    let exp_arg = ds2 * inv_2s_space + dc2v * inv_2s_c
+                    if has_albedo {
+                        let ap = albedo.at(sx, sy, w, h)
+                        let da0 = ap[0] - a0[0]
+                        let da1 = ap[1] - a0[1]
+                        let da2 = ap[2] - a0[2]
+                        exp_arg -= (da0 * da0 + da1 * da1 + da2 * da2) * 50.0f32
+                    }
+                    if has_normal {
+                        let np = normal.at(sx, sy, w, h)
+                        let dn0 = np[0] - n0[0]
+                        let dn1 = np[1] - n0[1]
+                        let dn2 = np[2] - n0[2]
+                        exp_arg -= (dn0 * dn0 + dn1 * dn1 + dn2 * dn2) * 25.0f32
+                    }
+                    let wt = std.f32.exp(exp_arg)
+                    acc[0] += cp[0] * wt
+                    acc[1] += cp[1] * wt
+                    acc[2] += cp[2] * wt
+                    acc[3] += cp[3] * wt
+                    wsum += wt
+                    dx += 1i64
+                }
+                dy += 1i64
+            }
+            if wsum > 0.0f32 {
+                out.pixels[y * w + x] = [acc[0] / wsum, acc[1] / wsum, acc[2] / wsum, c0[3]]
+            } else {
+                out.pixels[y * w + x] = c0
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    CompValue.image(out)
+}
+
+// ---------------------------------------------------------------------------
+// 3x3 Filter (matches Blender 5.3 CompositorNodeFilter)
+// ---------------------------------------------------------------------------
+
+pub fn eval_filter(img: CompValue, fac: CompValue, filter_type: i32) -> CompValue {
+    let src = match img {
+        .Image(s) => s,
+        _ => { return img.clone() },
+    }
+    if src.is_empty() {
+        return img.clone()
+    }
+    let ki: ([[f32; 3]; 3], bool) = match filter_type {
+        0 => (
+            [
+                [1.0f32 / 16.0f32, 2.0f32 / 16.0f32, 1.0f32 / 16.0f32],
+                [2.0f32 / 16.0f32, 4.0f32 / 16.0f32, 2.0f32 / 16.0f32],
+                [1.0f32 / 16.0f32, 2.0f32 / 16.0f32, 1.0f32 / 16.0f32],
+            ],
+            false,
+        ),
+        1 => ([[-1.0f32, -1.0f32, -1.0f32], [-1.0f32, 9.0f32, -1.0f32], [-1.0f32, -1.0f32, -1.0f32]], false),
+        2 => (
+            [
+                [-1.0f32 / 8.0f32, -1.0f32 / 8.0f32, -1.0f32 / 8.0f32],
+                [-1.0f32 / 8.0f32, 1.0f32, -1.0f32 / 8.0f32],
+                [-1.0f32 / 8.0f32, -1.0f32 / 8.0f32, -1.0f32 / 8.0f32],
+            ],
+            true,
+        ),
+        3 => ([[1.0f32, 0.0f32, -1.0f32], [2.0f32, 0.0f32, -2.0f32], [1.0f32, 0.0f32, -1.0f32]], true),
+        4 => ([[1.0f32, 0.0f32, -1.0f32], [1.0f32, 0.0f32, -1.0f32], [1.0f32, 0.0f32, -1.0f32]], true),
+        5 => ([[5.0f32, -3.0f32, -2.0f32], [5.0f32, -3.0f32, -2.0f32], [5.0f32, -3.0f32, -2.0f32]], true),
+        6 => ([[1.0f32, 2.0f32, 1.0f32], [0.0f32, 1.0f32, 0.0f32], [-1.0f32, -2.0f32, -1.0f32]], false),
+        7 => ([[0.0f32, -1.0f32, 0.0f32], [-1.0f32, 5.0f32, -1.0f32], [0.0f32, -1.0f32, 0.0f32]], false),
+        _ => ([[0.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]], false),
+    }
+    let kernel = ki.0
+    let is_edge = ki.1
+    let w = src.width
+    let h = src.height
+    let out = FloatImage.new(w, h)
+    let y: u64 = 0u64
+    while y < h {
+        let yi = y.to_i64()
+        let x: u64 = 0u64
+        while x < w {
+            let xi = x.to_i64()
+            let f = fac.at(x, y, w, h)[0]
+            let orig = src.get(x, y)
+            if is_edge {
+                let cx: [f32; 3] = [0.0f32; 3]
+                let cy: [f32; 3] = [0.0f32; 3]
+                let j: i64 = 0i64
+                while j < 3i64 {
+                    // Blender's j=0 is bottom (by-1), which is yi+1 in top-left coords.
+                    let dy = 1i64 - j
+                    let i: i64 = 0i64
+                    while i < 3i64 {
+                        let dx = i - 1i64
+                        let p = src.load_extended(xi + dx, yi + dy)
+                        let kji = kernel[j.to_u64()][i.to_u64()]
+                        let kij = kernel[i.to_u64()][j.to_u64()]
+                        let c: u64 = 0u64
+                        while c < 3u64 {
+                            cx[c] += p[c] * kji
+                            cy[c] += p[c] * kij
+                            c += 1u64
+                        }
+                        i += 1i64
+                    }
+                    j += 1i64
+                }
+                out.pixels[y * w + x] = [
+                    cf_lerp(orig[0], std.f32.sqrt(cx[0] * cx[0] + cy[0] * cy[0]), f),
+                    cf_lerp(orig[1], std.f32.sqrt(cx[1] * cx[1] + cy[1] * cy[1]), f),
+                    cf_lerp(orig[2], std.f32.sqrt(cx[2] * cx[2] + cy[2] * cy[2]), f),
+                    orig[3],
+                ]
+            } else {
+                let acc: [f32; 4] = [0.0f32; 4]
+                let j: i64 = 0i64
+                while j < 3i64 {
+                    let dy = 1i64 - j
+                    let i: i64 = 0i64
+                    while i < 3i64 {
+                        let dx = i - 1i64
+                        let p = src.load_extended(xi + dx, yi + dy)
+                        let kji = kernel[j.to_u64()][i.to_u64()]
+                        let c: u64 = 0u64
+                        while c < 4u64 {
+                            acc[c] += p[c] * kji
+                            c += 1u64
+                        }
+                        i += 1i64
+                    }
+                    j += 1i64
+                }
+                let mixed = cf_lerp4(orig, acc, f)
+                out.pixels[y * w + x] = [
+                    cf_max_f32(mixed[0], 0.0f32),
+                    cf_max_f32(mixed[1], 0.0f32),
+                    cf_max_f32(mixed[2], 0.0f32),
+                    cf_max_f32(mixed[3], 0.0f32),
+                ]
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    CompValue.image(out)
+}
+
+// ---------------------------------------------------------------------------
+// Dilate / Erode (Step, Distance, Distance Threshold, Feather)
+// ---------------------------------------------------------------------------
+
+/// 1D Felzenszwalb-Huttenlocher squared Euclidean distance transform.
+priv fn cf_edt_1d(f: [f32]) -> Vec<f32> {
+    let n = f.len()
+    let d: Vec<f32> = Vec.filled(n, 0.0f32)
+    if n == 0u64 {
+        return d
+    }
+    let v: Vec<u64> = Vec.filled(n, 0u64)
+    let z: Vec<f32> = Vec.filled(n + 1u64, 0.0f32)
+    let k: u64 = 0u64
+    v[0] = 0u64
+    z[0] = std.f32.NEG_INFINITY
+    z[1] = std.f32.INFINITY
+    let q: u64 = 1u64
+    while q < n {
+        let s = 0.0f32
+        let again = true
+        while again {
+            let vk = v[k]
+            let qf = q.to_f32()
+            let vkf = vk.to_f32()
+            s = ((f[q] + qf * qf) - (f[vk] + vkf * vkf)) / (2.0f32 * (q - vk).to_f32())
+            if s <= z[k] && k > 0u64 {
+                k -= 1u64
+            } else {
+                again = false
+            }
+        }
+        if s <= z[k] {
+            v[0] = q
+        } else {
+            k += 1u64
+            v[k] = q
+            z[k] = s
+            z[k + 1u64] = std.f32.INFINITY
+        }
+        q += 1u64
+    }
+    k = 0u64
+    let q2: u64 = 0u64
+    while q2 < n {
+        while z[k + 1u64] < q2.to_f32() {
+            k += 1u64
+        }
+        let diff = q2.to_f32() - v[k].to_f32()
+        d[q2] = diff * diff + f[v[k]]
+        q2 += 1u64
+    }
+    d
+}
+
+priv fn cf_edt_2d(mask: [bool], w: u64, h: u64) -> Vec<f32> {
+    let inf = 1.0e12f32
+    let tmp: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    let y: u64 = 0u64
+    while y < h {
+        let frow: Vec<f32> = Vec.filled(w, 0.0f32)
+        let x: u64 = 0u64
+        while x < w {
+            frow[x] = if mask[y * w + x] { 0.0f32 } else { inf }
+            x += 1u64
+        }
+        let drow = cf_edt_1d(frow)
+        let x2: u64 = 0u64
+        while x2 < w {
+            tmp[y * w + x2] = drow[x2]
+            x2 += 1u64
+        }
+        y += 1u64
+    }
+    let cols: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    let x: u64 = 0u64
+    while x < w {
+        let f: Vec<f32> = Vec.filled(h, 0.0f32)
+        let yy: u64 = 0u64
+        while yy < h {
+            f[yy] = tmp[yy * w + x]
+            yy += 1u64
+        }
+        let col_out = cf_edt_1d(f)
+        let yy2: u64 = 0u64
+        while yy2 < h {
+            cols[x * h + yy2] = col_out[yy2]
+            yy2 += 1u64
+        }
+        x += 1u64
+    }
+    let out: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    let y2: u64 = 0u64
+    while y2 < h {
+        let x2: u64 = 0u64
+        while x2 < w {
+            out[y2 * w + x2] = std.f32.sqrt(cols[x2 * h + y2])
+            x2 += 1u64
+        }
+        y2 += 1u64
+    }
+    out
+}
+
+priv fn cf_apply_falloff(t: f32, falloff: i32) -> f32 {
+    let x = t.clamp(0.0f32, 1.0f32)
+    match falloff {
+        0 => 3.0f32 * x * x - 2.0f32 * x * x * x,
+        1 => std.f32.sqrt(2.0f32 * x - x * x),
+        2 => std.f32.sqrt(x),
+        3 => x * (2.0f32 - x),
+        4 => x * x,
+        _ => x,
+    }
+}
+
+pub fn eval_dilate_erode(
+    mask: CompValue,
+    size: i32,
+    mode: i32,
+    falloff_size: f32,
+    falloff: i32,
+) -> CompValue {
+    let src = match mask {
+        .Image(s) => s,
+        _ => { return mask.clone() },
+    }
+    if src.is_empty() || (size == 0 && mode != 1) {
+        return mask.clone()
+    }
+    let w = src.width
+    let h = src.height
+    let dilate = size >= 0
+    let r = std.i32.unsigned_abs(size).to_u64()
+    if mode == 0 {
+        // Step (separable 2D min/max)
+        let tmp: Vec<f32> = Vec.filled(w * h, 0.0f32)
+        let y: u64 = 0u64
+        while y < h {
+            let base = y * w
+            let x: u64 = 0u64
+            while x < w {
+                let lo = std.u64.saturating_sub(x, r)
+                let hi_raw = x + r + 1u64
+                let hi = if hi_raw < w { hi_raw } else { w }
+                let best: f32 = if dilate { std.f32.NEG_INFINITY } else { std.f32.INFINITY }
+                let xx = lo
+                while xx < hi {
+                    let v = src.pixels[base + xx][0]
+                    if dilate {
+                        if v > best { best = v }
+                    } else {
+                        if v < best { best = v }
+                    }
+                    xx += 1u64
+                }
+                tmp[base + x] = best
+                x += 1u64
+            }
+            y += 1u64
+        }
+        let out = FloatImage.new(w, h)
+        let y2: u64 = 0u64
+        while y2 < h {
+            let lo = std.u64.saturating_sub(y2, r)
+            let hi_raw = y2 + r + 1u64
+            let hi = if hi_raw < h { hi_raw } else { h }
+            let x2: u64 = 0u64
+            while x2 < w {
+                let best: f32 = if dilate { std.f32.NEG_INFINITY } else { std.f32.INFINITY }
+                let yy = lo
+                while yy < hi {
+                    let v = tmp[yy * w + x2]
+                    if dilate {
+                        if v > best { best = v }
+                    } else {
+                        if v < best { best = v }
+                    }
+                    yy += 1u64
+                }
+                out.pixels[y2 * w + x2] = [best, best, best, 1.0f32]
+                x2 += 1u64
+            }
+            y2 += 1u64
+        }
+        return CompValue.image(out)
+    }
+    if mode >= 1 && mode <= 3 {
+        // Distance Threshold (1), Distance (2), Feather (3)
+        let bin: Vec<bool> = Vec.filled(w * h, false)
+        let i: u64 = 0u64
+        while i < src.pixels.len() {
+            let p0 = src.pixels[i][0]
+            bin[i] = if dilate { p0 > 0.5f32 } else { p0 <= 0.5f32 }
+            i += 1u64
+        }
+        let dist = cf_edt_2d(bin, w, h)
+        let rf = r.to_f32()
+        let fs = cf_max_f32(falloff_size, 0.0f32)
+        let out = FloatImage.new(w, h)
+        let j: u64 = 0u64
+        while j < dist.len() {
+            let dv = dist[j]
+            let v: f32 = if mode == 1 {
+                let edge = if fs > 0.0f32 {
+                    ((rf - dv) / fs).clamp(0.0f32, 1.0f32)
+                } else if dv <= rf {
+                    1.0f32
+                } else {
+                    0.0f32
+                }
+                if dilate { edge } else { 1.0f32 - edge }
+            } else if mode == 2 {
+                let inside = if dv <= rf { 1.0f32 } else { 0.0f32 }
+                if dilate {
+                    cf_max_f32(src.pixels[j][0], inside)
+                } else {
+                    cf_min_f32(src.pixels[j][0], 1.0f32 - inside)
+                }
+            } else {
+                let t = if rf > 0.0f32 { (1.0f32 - dv / rf).clamp(0.0f32, 1.0f32) } else { 0.0f32 }
+                let f = cf_apply_falloff(t, falloff)
+                if dilate {
+                    cf_max_f32(src.pixels[j][0], f)
+                } else {
+                    cf_min_f32(src.pixels[j][0], 1.0f32 - f)
+                }
+            }
+            out.pixels[j] = [v, v, v, 1.0f32]
+            j += 1u64
+        }
+        return CompValue.image(out)
+    }
+    mask.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Bilateral Blur, Directional Blur, Pixelate
+// ---------------------------------------------------------------------------
+
+priv fn cf_bilateral_apply(src: FloatImage, det_img: FloatImage, r: i64, threshold: f32) -> FloatImage {
+    let w = src.width
+    let h = src.height
+    let out = FloatImage.new(w, h)
+    let y: u64 = 0u64
+    while y < h {
+        let yi = y.to_i64()
+        let x: u64 = 0u64
+        while x < w {
+            let xi = x.to_i64()
+            let cd = det_img.get(x, y)
+            let acc: [f32; 4] = [0.0f32; 4]
+            let count = 0.0f32
+            let dy: i64 = -r
+            while dy <= r {
+                let dx: i64 = -r
+                while dx <= r {
+                    let pd = det_img.load_extended(xi + dx, yi + dy)
+                    let diff = (pd[0] - cd[0]).abs() + (pd[1] - cd[1]).abs() + (pd[2] - cd[2]).abs()
+                    if diff <= threshold * 3.0f32 {
+                        let p = src.load_extended(xi + dx, yi + dy)
+                        acc[0] += p[0]
+                        acc[1] += p[1]
+                        acc[2] += p[2]
+                        acc[3] += p[3]
+                        count += 1.0f32
+                    }
+                    dx += 1i64
+                }
+                dy += 1i64
+            }
+            if count > 0.0f32 {
+                out.pixels[y * w + x] = [acc[0] / count, acc[1] / count, acc[2] / count, acc[3] / count]
+            } else {
+                out.pixels[y * w + x] = src.get(x, y)
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+pub fn eval_bilateral_blur(
+    img: CompValue,
+    det: CompValue,
+    size: i32,
+    threshold: f32,
+) -> CompValue {
+    let src = match img {
+        .Image(s) => s,
+        _ => { return img.clone() },
+    }
+    let r = if size > 0 { size.to_i64() } else { 0i64 }
+    if src.is_empty() || r == 0i64 || threshold <= 0.0f32 {
+        return img.clone()
+    }
+    let w = src.width
+    let h = src.height
+    let out = match det {
+        .Image(d) => {
+            if d.width == w && d.height == h {
+                cf_bilateral_apply(src, d, r, threshold)
+            } else {
+                cf_bilateral_apply(src, src, r, threshold)
+            }
+        }
+        _ => cf_bilateral_apply(src, src, r, threshold),
+    }
+    CompValue.image(out)
+}
+
+pub fn eval_directional_blur(
+    img: CompValue,
+    samples: i32,
+    center: [f32; 2],
+    rotation: f32,
+    scale: f32,
+    amount: f32,
+    direction: f32,
+) -> CompValue {
+    let src = match img {
+        .Image(s) => s,
+        _ => { return img.clone() },
+    }
+    let n = if samples > 1 { samples.to_u64() } else { 1u64 }
+    if src.is_empty() || n <= 1u64 || (rotation == 0.0f32 && scale == 0.0f32 && amount == 0.0f32) {
+        return img.clone()
+    }
+    let w = src.width
+    let h = src.height
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let diag = std.f32.sqrt(wf * wf + hf * hf)
+    let cx = center[0] * wf
+    let cy = (1.0f32 - center[1]) * hf
+    let tx = std.f32.cos(direction) * amount * diag
+    let ty = -std.f32.sin(direction) * amount * diag
+    let out = FloatImage.new(w, h)
+    let inv_n = 1.0f32 / n.to_f32()
+    let n_minus_1 = (n - 1u64).to_f32()
+    let y: u64 = 0u64
+    while y < h {
+        let py = y.to_f32() + 0.5f32
+        let x: u64 = 0u64
+        while x < w {
+            let px = x.to_f32() + 0.5f32
+            let acc: [f32; 4] = [0.0f32; 4]
+            let i: u64 = 0u64
+            while i < n {
+                let t = i.to_f32() / n_minus_1
+                let ang = rotation * t
+                let sc = 1.0f32 / cf_max_f32(1.0f32 + scale * t, 1e-4f32)
+                let dx = (px - cx) * sc
+                let dy = (py - cy) * sc
+                let sc_pair = std.f32.sin_cos(ang)
+                let sa = sc_pair.0
+                let ca = sc_pair.1
+                let sx = cx + dx * ca - dy * sa - tx * t - 0.5f32
+                let sy = cy + dx * sa + dy * ca - ty * t - 0.5f32
+                let p = src.sample_pixel(sx, sy, Interpolation.Bilinear, ExtensionMode.Extend, ExtensionMode.Extend)
+                acc[0] += p[0]
+                acc[1] += p[1]
+                acc[2] += p[2]
+                acc[3] += p[3]
+                i += 1u64
+            }
+            out.pixels[y * w + x] = [
+                acc[0] * inv_n,
+                acc[1] * inv_n,
+                acc[2] * inv_n,
+                acc[3] * inv_n,
+            ]
+            x += 1u64
+        }
+        y += 1u64
+    }
+    CompValue.image(out)
+}
+
+pub fn eval_pixelate(img: CompValue, size: i32) -> CompValue {
+    let src = match img {
+        .Image(s) => s,
+        _ => { return img.clone() },
+    }
+    let s = if size > 1 { size.to_u64() } else { 1u64 }
+    if src.is_empty() || s <= 1u64 {
+        return img.clone()
+    }
+    let w = src.width
+    let h = src.height
+    let out = FloatImage.new(w, h)
+    let y: u64 = 0u64
+    while y < h {
+        let by = h - 1u64 - y
+        let sy_b_raw = (by / s) * s + s / 2u64
+        let sy_b = if sy_b_raw < h - 1u64 { sy_b_raw } else { h - 1u64 }
+        let sy = h - 1u64 - sy_b
+        let x: u64 = 0u64
+        while x < w {
+            let sx_raw = (x / s) * s + s / 2u64
+            let sx = if sx_raw < w - 1u64 { sx_raw } else { w - 1u64 }
+            out.pixels[y * w + x] = src.get(sx, sy)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    CompValue.image(out)
+}

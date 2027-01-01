@@ -1,0 +1,358 @@
+//! Fixed-width edits of simulation and animation fields without a mapped RNA setter.
+//! A batch pins its source SDNA stream. It owns neither a writable document nor an
+//! unchecked byte range: every destination must be a supported member of a local ID
+//! or one of its DATA blocks.
+
+namespace ba_core.dom
+
+/// Field writes collected from a single authored document, in insertion order.
+/// Commit with [`NativeEngine::apply_fields`]. Dropping a batch discards its writes.
+pub struct FieldEdits {
+    source_generation: u64
+    source_bytes: Vec<u8>
+    writes: Vec<(Key, u64, Vec<u8>)>
+}
+
+/// Start a batch against the current authored (not evaluated) stream.
+pub fn NativeEngine.field_edits(eng: NativeEngine) -> FieldEdits {
+    let file = eng.doc.file.blend()
+    return FieldEdits {
+        source_generation: eng.doc.doc_generation,
+        source_bytes: file.bytes.to_vec(),
+        writes: Vec.new<(Key, u64, Vec<u8>)>(),
+    }
+}
+
+/// Validate and publish all field writes as one ordinary edit, retaining file identity,
+/// handles, pending animation writes and resident evaluators. A stale batch or a failed
+/// evaluation leaves the authored and evaluated documents untouched.
+pub fn NativeEngine.apply_fields(
+    mut eng: NativeEngine,
+    move edits: FieldEdits,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if edits.source_generation != eng.doc.doc_generation {
+        return .Err(ShimError.removed("field edits belong to another document revision"))
+    }
+    if edits.writes.is_empty() {
+        return .Ok(())
+    }
+    let checked = Set.new<Key>()
+    let wi = 0u64
+    while wi < edits.writes.len() {
+        let key = edits.writes[wi].0
+        if checked.insert(key) {
+            let handle = eng.handle(key)?
+            eng.writable(handle)?
+        }
+        wi += 1u64
+    }
+    return eng.edit({ mut editor => {
+        let i = 0u64
+        while i < edits.writes.len() {
+            let key = edits.writes[i].0
+            let offset = edits.writes[i].1
+            let src = edits.writes[i].2.view_of()
+            let dst = editor.bytes_mut(key)?
+            let end = match ba_core.checked_add_u64(offset, src.len()) {
+                .Some(v) => v,
+                .None => return .Err(ShimError.range("field outside its block")),
+            }
+            if offset > dst.len() || end > dst.len() {
+                return .Err(ShimError.range("field outside its block"))
+            }
+            let k = 0u64
+            while k < src.len() {
+                dst[offset + k] = src[k]
+                k += 1u64
+            }
+            i += 1u64
+        }
+        return .Ok(())
+    }})
+}
+
+@derive(Copy, Eq)
+priv enum df_FieldType {
+    Integer
+    Float
+    Text
+    Detach
+}
+
+priv fn df_member(base: ba_blend.Value, offset: u64, len: u64, ty: str, name: str) -> bool {
+    return match base.field(name) {
+        .Some(v) => v.offset == offset && v.data.len() == len && v.ty == ty,
+        .None => false,
+    }
+}
+
+priv fn df_any_member(
+    base: ba_blend.Value,
+    offset: u64,
+    len: u64,
+    ty: str,
+    names: [str],
+) -> bool {
+    for name in names {
+        if df_member(base, offset, len, ty, name) {
+            return true
+        }
+    }
+    return false
+}
+
+priv fn FieldEdits.df_stage(
+    mut e: FieldEdits,
+    field: ba_blend.Value,
+    kind: df_FieldType,
+    move bytes: Vec<u8>,
+) -> Result<(), ShimError> {
+    let matches_source = {
+        let source = e.source_bytes.view_of()
+        field.file.bytes.len() == source.len() && std.slice.eq(field.file.bytes, source)
+    }
+    if !matches_source || field.data.len() != bytes.len() {
+        return .Err(ShimError.value("expected a field of the current authored document"))
+    }
+    let file = field.file
+    // DATA addresses can repeat under different IDs. Resolve by block position, then
+    // retain the owner-scoped key and the offset (including any array element index).
+    let start = field.block_start()
+    let blocks = file.blocks_vec()
+    let lo = 0u64
+    let hi = blocks.len()
+    let index_opt: Option<u64> = .None
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let bs = blocks[mid].start
+        if bs == start {
+            index_opt = .Some(mid)
+            break
+        }
+        if bs < start {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let index = match index_opt {
+        .Some(v) => v,
+        .None => return .Err(ShimError.value("expected a field of the current authored document")),
+    }
+    let block = blocks[index]
+    let payload = file.payload_raw(block)
+    let offset = field.offset
+    let end = match ba_core.checked_add_u64(offset, bytes.len()) {
+        .Some(v) => v,
+        .None => return .Err(ShimError.value("expected a field of the current authored document")),
+    }
+    if offset > payload.len() || end > payload.len() {
+        return .Err(ShimError.value("expected a field of the current authored document"))
+    }
+    let expected_slice = payload[offset..end]
+    if !std.slice.eq(expected_slice, field.data) {
+        return .Err(ShimError.value("expected a field of the current authored document"))
+    }
+    let is_data_block = ba_blend.bl_code_eq(block.code, 68u8, 65u8, 84u8, 65u8)
+    let key: Key = if is_data_block {
+        let owner_index: Option<u64> = .None
+        let j = index
+        while j > 0u64 {
+            j -= 1u64
+            if !ba_blend.bl_code_eq(blocks[j].code, 68u8, 65u8, 84u8, 65u8) {
+                owner_index = .Some(j)
+                break
+            }
+        }
+        let owner = match owner_index {
+            .Some(oi) => blocks[oi],
+            .None => return .Err(ShimError.value("expected a field of the current authored document")),
+        }
+        Key.data(owner.old, block.old)
+    } else {
+        Key.id(block.old)
+    }
+    let base = Key.value(key, file)?
+    let stride = base.data.len()
+    if stride == 0u64 || base.start != block.start || base.offset != 0u64 {
+        return .Err(ShimError.value("expected a field of the current authored document"))
+    }
+    let member_offset = offset % stride
+    let field_ty = field.ty
+    let blen = bytes.len()
+    // Never expose whole records, arbitrary pointers, list links or ID metadata.
+    let allowed: bool = match kind {
+        .Integer => {
+            let bty = base.ty
+            if bty == "PointCache" {
+                df_any_member(base, member_offset, blen, field_ty, [
+                    "flag", "startframe", "endframe", "step", "simframe",
+                    "last_exact", "last_valid", "totpoint", "index",
+                ])
+            } else if bty == "MeshCacheModifierData" {
+                df_any_member(base, member_offset, blen, field_ty, [
+                    "type", "interp", "forward_axis", "up_axis", "flip_axis",
+                ])
+            } else if bty == "FCurve" {
+                df_member(base, member_offset, blen, field_ty, "flag")
+            } else if bty == "BezTriple" {
+                df_member(base, member_offset, blen, field_ty, "ipo")
+            } else if bty == "ClothSimSettings" {
+                df_member(base, member_offset, blen, field_ty, "flags")
+            } else if bty == "Object" {
+                df_member(base, member_offset, blen, field_ty, "softflag")
+            } else {
+                false
+            }
+        }
+        .Float => {
+            let bty = base.ty
+            if bty == "Object" {
+                let rot_ok = df_member(base, member_offset, blen, field_ty, "rotAngle")
+                let axis_ok = false
+                if !rot_ok {
+                    let axis_opt = base.field("rotAxis")
+                    if axis_opt is .Some(axis) {
+                        let ai = 0u64
+                        while ai < 3u64 {
+                            let item_opt = axis.at(ai)
+                            if item_opt is .Some(item) {
+                                if item.offset == member_offset && item.data.len() == 4u64 {
+                                    axis_ok = true
+                                }
+                            }
+                            ai += 1u64
+                        }
+                    }
+                }
+                rot_ok || axis_ok
+            } else if bty == "MeshCacheModifierData" {
+                df_member(base, member_offset, blen, field_ty, "factor")
+                    || df_member(base, member_offset, blen, field_ty, "frame_start")
+                    || df_member(base, member_offset, blen, field_ty, "frame_scale")
+            } else if bty == "DisplaceModifierData" {
+                df_member(base, member_offset, blen, field_ty, "strength")
+            } else {
+                false
+            }
+        }
+        .Text => {
+            let bty = base.ty
+            if bty == "PointCache" {
+                df_member(base, member_offset, blen, field_ty, "name")
+                    || df_member(base, member_offset, blen, field_ty, "path")
+            } else if bty == "MeshCacheModifierData" {
+                df_member(base, member_offset, blen, field_ty, "filepath")
+            } else {
+                false
+            }
+        }
+        .Detach => {
+            let bty = base.ty
+            if bty == "PointCache" {
+                df_member(base, member_offset, blen, field_ty, "mem_cache") && field_ty == "ListBase"
+            } else if bty == "Object" {
+                df_member(base, member_offset, blen, field_ty, "rigidbody_object")
+            } else {
+                false
+            }
+        }
+    }
+    if !allowed {
+        return .Err(ShimError.read_only("unsupported field edit on ${base.ty}"))
+    }
+    e.writes.push((key, offset, move bytes))
+    return .Ok(())
+}
+
+/// Set a cache, simulation or interpolation integer, using the stream's byte order.
+pub fn FieldEdits.int(
+    mut e: FieldEdits,
+    field: ba_blend.Value,
+    value: i64,
+) -> Result<(), ShimError> {
+    let width = field.data.len()
+    if !(width == 1u64 || width == 2u64 || width == 4u64 || width == 8u64) {
+        return .Err(ShimError.value("expected an integer field"))
+    }
+    let bits = width * 8u64
+    if bits < 64u64 {
+        let bits_i = bits.to_i64()
+        let min = -(1i64 << (bits_i - 1i64))
+        let max = 1i64 << bits_i
+        if value < min || value >= max {
+            return .Err(ShimError.range("integer outside field range"))
+        }
+    }
+    let bits_u = value.to_u64()
+    let bytes = Vec.with_capacity<u8>(width)
+    let endian = field.file.header.endian
+    let i = 0u64
+    while i < width {
+        let shift = if endian == ba_blend.Endian.Little {
+            8u64 * i
+        } else {
+            8u64 * (width - 1u64 - i)
+        }
+        bytes.push(((bits_u >> shift) & 255u64).to_u8())
+        i += 1u64
+    }
+    return e.df_stage(field, .Integer, move bytes)
+}
+
+/// Set a finite component of a transform or modifier.
+pub fn FieldEdits.float(
+    mut e: FieldEdits,
+    field: ba_blend.Value,
+    value: f32,
+) -> Result<(), ShimError> {
+    if !std.f32.is_finite(value) || field.ty != "float" {
+        return .Err(ShimError.value("expected a finite float"))
+    }
+    let bits = std.f32.to_bits(value).to_u64()
+    let bytes = Vec.with_capacity<u8>(4u64)
+    let endian = field.file.header.endian
+    let i = 0u64
+    while i < 4u64 {
+        let shift = if endian == ba_blend.Endian.Little {
+            8u64 * i
+        } else {
+            8u64 * (3u64 - i)
+        }
+        bytes.push(((bits >> shift) & 255u64).to_u8())
+        i += 1u64
+    }
+    return e.df_stage(field, .Float, move bytes)
+}
+
+/// Set a cache name or path in a fixed-size C string.
+pub fn FieldEdits.text(
+    mut e: FieldEdits,
+    field: ba_blend.Value,
+    value: str,
+) -> Result<(), ShimError> {
+    let width = field.data.len()
+    if field.ty != "char"
+        || width > 1024u64
+        || value.len() >= width
+        || ba_core.str_has_nul(value)
+    {
+        return .Err(ShimError.value("invalid cache name or path"))
+    }
+    let bytes = Vec.filled<u8>(width, 0u8)
+    let i = 0u64
+    while i < value.len() {
+        bytes[i] = value.byte(i)
+        i += 1u64
+    }
+    return e.df_stage(field, .Text, move bytes)
+}
+
+/// Clear an object's rigid-body reference or a point cache's entire embedded frame
+/// list. A caller cannot write addresses or clear one end of the list in isolation.
+pub fn FieldEdits.detach(mut e: FieldEdits, field: ba_blend.Value) -> Result<(), ShimError> {
+    let mult: u64 = if field.ty == "ListBase" { 2u64 } else { 1u64 }
+    let width = mult * field.file.header.pointer_size
+    let bytes = Vec.filled<u8>(width, 0u8)
+    return e.df_stage(field, .Detach, move bytes)
+}

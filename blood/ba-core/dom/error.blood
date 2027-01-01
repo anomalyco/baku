@@ -1,0 +1,201 @@
+//! Errors shared by the native DOM engine and its RNA/script bindings.
+//!
+//! The native engine keeps the legacy status codes, the RNA error kinds scripts already
+//! branch on, and the same protocol mapping protocol clients already expect.
+
+namespace ba_core.dom
+
+pub const BA_OK: i32 = 0i32
+pub const BA_ERR_NOT_INIT: i32 = 1i32
+pub const BA_ERR_INVALID_ARG: i32 = 2i32
+pub const BA_ERR_NOT_FOUND: i32 = 3i32
+pub const BA_ERR_INVALID_STATE: i32 = 4i32
+pub const BA_ERR_BLENDER: i32 = 5i32
+pub const BA_ERR_DRIVER_UNSAFE: i32 = 6i32
+pub const BA_ERR_IO: i32 = 7i32
+pub const BA_ERR_INTERNAL: i32 = 8i32
+/// An operator/shim feature was refused (historically, operators that need Python).
+pub const BA_ERR_OP_REFUSED: i32 = 9i32
+
+/// RNA failure kinds exposed as `Error.code` inside `script.run`.
+pub const RNA_ERROR: str = "RNA_ERROR"
+pub const RNA_TYPE: str = "RNA_TYPE"
+pub const RNA_VALUE: str = "RNA_VALUE"
+pub const RNA_RANGE: str = "RNA_RANGE"
+pub const RNA_INDEX: str = "RNA_INDEX"
+pub const RNA_READ_ONLY: str = "RNA_READ_ONLY"
+pub const RNA_LINKED: str = "RNA_LINKED"
+pub const RNA_DRIVEN: str = "RNA_DRIVEN"
+pub const RNA_REMOVED: str = "RNA_REMOVED"
+pub const RNA_INVALID: str = "RNA_INVALID"
+pub const RNA_CALL: str = "RNA_CALL"
+pub const RNA_DENIED: str = "RNA_DENIED"
+pub const RNA_THREAD: str = "RNA_THREAD"
+
+/// Hint attached to a refused operator (`BA_ERR_OP_REFUSED`), matching the legacy
+/// shim-to-protocol mapping.
+pub const OP_REFUSED_HINT: str = "Blender's own operators work, except the ones whose work is running Python, which this lib has no interpreter for: for those, use Baku's commands, the native bl_ops operators in script.run, D and C."
+
+@derive(Eq, Show)
+pub struct ShimError {
+    /// Legacy `BA_ERR_*` status code.
+    pub code: i32
+    pub message: str
+    /// Legacy RNA error kind (`RNA_READ_ONLY`, `RNA_REMOVED`, ...).
+    pub kind: str
+}
+
+pub fn ShimError.new(code: i32, kind: str, message: str) -> ShimError {
+    ShimError {
+        code: code,
+        message: message.clone(),
+        kind: kind.clone(),
+    }
+}
+
+/// A non-finite value, bad shape, or otherwise invalid property value.
+pub fn ShimError.value(message: str) -> ShimError {
+    ShimError.new(BA_ERR_INVALID_ARG, RNA_VALUE, message)
+}
+
+/// A numeric value outside a property's hard range.
+pub fn ShimError.range(message: str) -> ShimError {
+    ShimError.new(BA_ERR_INVALID_ARG, RNA_RANGE, message)
+}
+
+/// A write to read-only or linked/preferences data.
+pub fn ShimError.read_only(message: str) -> ShimError {
+    ShimError.new(BA_ERR_INVALID_STATE, RNA_READ_ONLY, message)
+}
+
+/// A write to a linked socket or other linked data.
+pub fn ShimError.linked(message: str) -> ShimError {
+    ShimError.new(BA_ERR_INVALID_ARG, RNA_LINKED, message)
+}
+
+/// A write to a property currently controlled by a driver.
+pub fn ShimError.driven(message: str) -> ShimError {
+    ShimError.new(BA_ERR_INVALID_ARG, RNA_DRIVEN, message)
+}
+
+/// A stale/removed handle or datablock.
+pub fn ShimError.removed(message: str) -> ShimError {
+    ShimError.new(BA_ERR_INVALID_STATE, RNA_REMOVED, message)
+}
+
+/// A missing named object, datablock, property, or path. Scripts see the
+/// legacy RNA type error; the protocol sees NOT_FOUND.
+pub fn ShimError.missing(message: str) -> ShimError {
+    ShimError.new(BA_ERR_NOT_FOUND, RNA_TYPE, message)
+}
+
+/// An invalid handle, index, type, or argument.
+pub fn ShimError.invalid(message: str) -> ShimError {
+    ShimError.new(BA_ERR_INVALID_ARG, RNA_INVALID, message)
+}
+
+/// An operation the native DOM does not support.
+pub fn ShimError.unsupported(message: str) -> ShimError {
+    ShimError.new(BA_ERR_INVALID_ARG, RNA_ERROR, message)
+}
+
+/// An internal failure.
+pub fn ShimError.internal(message: str) -> ShimError {
+    ShimError.new(BA_ERR_INTERNAL, RNA_ERROR, message)
+}
+
+/// An I/O failure.
+pub fn ShimError.io(message: str) -> ShimError {
+    ShimError.new(BA_ERR_IO, RNA_ERROR, message)
+}
+
+/// A Blender data failure.
+pub fn ShimError.blender(message: str) -> ShimError {
+    ShimError.new(BA_ERR_BLENDER, RNA_ERROR, message)
+}
+
+/// A driver expression outside the native evaluator's safe subset.
+pub fn ShimError.driver_unsafe(message: str) -> ShimError {
+    ShimError.new(BA_ERR_DRIVER_UNSAFE, RNA_ERROR, message)
+}
+
+/// A refused operator or shim feature.
+pub fn ShimError.op_refused(message: str) -> ShimError {
+    ShimError.new(BA_ERR_OP_REFUSED, RNA_ERROR, message)
+}
+
+/// Protocol code for this failure, preserving the legacy mapping in
+/// `ba-commands`' `map_shim_err`.
+pub fn ShimError.protocol_code(e: ShimError) -> ba_core.engine_abi.ErrorCode {
+    match e.code {
+        BA_ERR_NOT_FOUND => .NotFound,
+        BA_ERR_INVALID_ARG => .ValidationError,
+        BA_ERR_INVALID_STATE => .InvalidState,
+        BA_ERR_DRIVER_UNSAFE => .DriverUnsafe,
+        BA_ERR_OP_REFUSED => .ValidationError,
+        _ => .BlenderError,
+    }
+}
+
+/// Map into a protocol `CommandError`, including the legacy operator hint.
+pub fn ShimError.command_error(e: ShimError) -> ba_core.engine_abi.CommandError {
+    let code = e.protocol_code()
+    let err = ba_core.engine_abi.CommandError.new(code, e.message.clone())
+    if e.code == BA_ERR_OP_REFUSED {
+        err.with_hint(OP_REFUSED_HINT)
+    } else {
+        err
+    }
+}
+
+/// Display form: `[ba_status=N] message`.
+pub fn ShimError.format(e: ShimError) -> str {
+    "[ba_status=${e.code}] ${e.message}"
+}
+
+pub fn ShimError.from_core(e: ba_core.Error) -> ShimError {
+    ShimError.new(BA_ERR_INTERNAL, RNA_ERROR, ba_core.Error.format(e))
+}
+
+pub fn ShimError.from_blend(e: ba_blend.BlendError) -> ShimError {
+    match e {
+        .Invalid { msg } => ShimError.new(BA_ERR_BLENDER, RNA_ERROR, "invalid blend: ${msg}"),
+        .Io { msg } => ShimError.io(msg),
+    }
+}
+
+pub fn ShimError.from_bsg(e: ba_scene_graph.BsgError) -> ShimError {
+    match e {
+        .Io { msg } => ShimError.io(msg),
+        _ => ShimError.internal(ba_scene_graph.BsgError.format(e)),
+    }
+}
+
+pub fn ShimError.from_io(e: std.sys.IoError) -> ShimError {
+    ShimError.io(std.text.show(e))
+}
+
+pub fn ShimError.from_json(e: std.json.Bad) -> ShimError {
+    ShimError.invalid(std.json.Bad.format(e))
+}
+
+pub fn lift_core<T>(move r: Result<T, ba_core.Error>) -> Result<T, ShimError> {
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(ShimError.from_core(e)),
+    }
+}
+
+pub fn lift_blend<T>(move r: Result<T, ba_blend.BlendError>) -> Result<T, ShimError> {
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(ShimError.from_blend(e)),
+    }
+}
+
+pub fn lift_bsg<T>(move r: Result<T, ba_scene_graph.BsgError>) -> Result<T, ShimError> {
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(ShimError.from_bsg(e)),
+    }
+}

@@ -1,0 +1,1561 @@
+//! Drivers stored as real Blender SDNA records (part B: curves, variables,
+//! targets, types and animated-write tracking).
+
+namespace ba_core.dom.drivers
+
+pub struct PendingAnimWrite {
+    pub owner_id: u64
+    pub target_key: ba_core.dom.Key
+    pub data_path: str
+    pub index: i32
+}
+
+priv fn ddb_debug_str(s: str) -> str {
+    let buf = Vec.new<u8>()
+    buf.push_byte(34u8)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(34u8)
+        } else if b == 92u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(92u8)
+        } else if b == 10u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(110u8)
+        } else if b == 13u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(114u8)
+        } else if b == 9u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(116u8)
+        } else {
+            buf.push_byte(b)
+        }
+        i += 1u64
+    }
+    buf.push_byte(34u8)
+    return std.Vec.into_str_lossy(move buf)
+}
+
+priv fn ddb_has_nul(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    return false
+}
+
+priv fn ddb_driver_variable_key(
+    eng: ba_core.dom.NativeEngine,
+    variable: ba_core.dom.Handle,
+) -> Result<ba_core.dom.Key, ba_core.dom.ShimError> {
+    let value = eng.value(variable)?
+    if value.ty_str() != "DriverVar" {
+        return .Err(ba_core.dom.ShimError.invalid("expected a driver variable"))
+    }
+    return .Ok(ba_core.dom.Key.data(variable.owner(), variable.old()))
+}
+
+priv fn ddb_id_type_name(lo: u8, hi: u8) -> str {
+    if lo == 77u8 && hi == 69u8 {
+        return "MESH"
+    }
+    if lo == 67u8 && hi == 85u8 {
+        return "CURVE"
+    }
+    if lo == 77u8 && hi == 66u8 {
+        return "META"
+    }
+    if lo == 77u8 && hi == 65u8 {
+        return "MATERIAL"
+    }
+    if lo == 84u8 && hi == 69u8 {
+        return "TEXTURE"
+    }
+    if lo == 73u8 && hi == 77u8 {
+        return "IMAGE"
+    }
+    if lo == 76u8 && hi == 84u8 {
+        return "LATTICE"
+    }
+    if lo == 76u8 && hi == 65u8 {
+        return "LIGHT"
+    }
+    if lo == 67u8 && hi == 65u8 {
+        return "CAMERA"
+    }
+    if lo == 75u8 && hi == 69u8 {
+        return "KEY"
+    }
+    if lo == 87u8 && hi == 79u8 {
+        return "WORLD"
+    }
+    if lo == 83u8 && hi == 67u8 {
+        return "SCENE"
+    }
+    if lo == 65u8 && hi == 82u8 {
+        return "ARMATURE"
+    }
+    if lo == 65u8 && hi == 67u8 {
+        return "ACTION"
+    }
+    if lo == 71u8 && hi == 82u8 {
+        return "COLLECTION"
+    }
+    if lo == 78u8 && hi == 84u8 {
+        return "NODETREE"
+    }
+    if lo == 86u8 && (hi == 79u8 || hi == 83u8) {
+        return "VOLUME"
+    }
+    if lo == 67u8 && hi == 86u8 {
+        return "CURVES"
+    }
+    if lo == 80u8 && hi == 84u8 {
+        return "POINTCLOUD"
+    }
+    if lo == 86u8 && hi == 70u8 {
+        return "FONT"
+    }
+    if lo == 84u8 && hi == 88u8 {
+        return "TEXT"
+    }
+    return "OBJECT"
+}
+
+priv fn ddb_id_type_code(id_type: str) -> Option<[u8; 2]> {
+    if id_type == "OBJECT" {
+        return .Some(b"OB")
+    }
+    if id_type == "MESH" {
+        return .Some(b"ME")
+    }
+    if id_type == "CURVE" {
+        return .Some(b"CU")
+    }
+    if id_type == "META" {
+        return .Some(b"MB")
+    }
+    if id_type == "MATERIAL" {
+        return .Some(b"MA")
+    }
+    if id_type == "TEXTURE" {
+        return .Some(b"TE")
+    }
+    if id_type == "IMAGE" {
+        return .Some(b"IM")
+    }
+    if id_type == "LATTICE" {
+        return .Some(b"LT")
+    }
+    if id_type == "LIGHT" {
+        return .Some(b"LA")
+    }
+    if id_type == "CAMERA" {
+        return .Some(b"CA")
+    }
+    if id_type == "KEY" {
+        return .Some(b"KE")
+    }
+    if id_type == "WORLD" {
+        return .Some(b"WO")
+    }
+    if id_type == "SCENE" {
+        return .Some(b"SC")
+    }
+    if id_type == "ARMATURE" {
+        return .Some(b"AR")
+    }
+    if id_type == "ACTION" {
+        return .Some(b"AC")
+    }
+    if id_type == "COLLECTION" {
+        return .Some(b"GR")
+    }
+    if id_type == "NODETREE" {
+        return .Some(b"NT")
+    }
+    if id_type == "VOLUME" {
+        return .Some(b"VO")
+    }
+    if id_type == "CURVES" {
+        return .Some(b"CV")
+    }
+    if id_type == "POINTCLOUD" {
+        return .Some(b"PT")
+    }
+    if id_type == "FONT" {
+        return .Some(b"VF")
+    }
+    if id_type == "TEXT" {
+        return .Some(b"TX")
+    }
+    return .None
+}
+
+/// Add the driver F-Curve(s) for path (relative to h) and index.
+/// index -1 creates one curve per component for an array property, or the
+/// single curve for a scalar property. The returned handles name the new
+/// FCurve records in array-index order.
+pub fn ba_core.dom.NativeEngine.driver_add(mut eng: ba_core.dom.NativeEngine, h: ba_core.dom.Handle, path: str, index: i32) -> Result<Vec<ba_core.dom.Handle>, ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    validate_data_path(path)?
+    eng.writable(h)?
+    let (record, leaf, target) = eng.driver_property(h, path)?
+    let taken = eng.driver_aliases(target, record, leaf)
+    let namespace_owner = target.namespace_owner
+    let target_key = target.target_key
+    let full_path = target.full_path.clone()
+    let shape: std.json.Value = match eng.get_json(record, leaf) {
+        .Ok(v) => v
+        .Err(error) => {
+            if simple_custom_property_path(leaf) is .Some(key) {
+                eng.idprop_get(record, key)?
+            } else {
+                let value = eng.value(record)?
+                let value_ty = value.ty_str()
+                let posed: Option<Vec<f32>> = if value_ty != "Bone" || record.key == h.key {
+                    eng.pose_property_values(record, value, leaf)
+                } else {
+                    .None
+                }
+                let values: Vec<f32> = match posed {
+                    .Some(vals) => vals
+                    .None => {
+                        if untyped_channel(value_ty, leaf) {
+                            eng.property_values(record, leaf)?
+                        } else {
+                            return .Err(error)
+                        }
+                    }
+                }
+                if values.len() == 1u64 {
+                    ba_core.j_f32(values[0u64])
+                } else {
+                    ba_core.j_f32_arr(values.view_of())
+                }
+            }
+        }
+    }
+    let array_len: Option<u64> = if shape.is_array() {
+        let len = shape.len()
+        if len == 0u64 {
+            return .Err(ba_core.dom.ShimError.new(
+                ba_core.dom.BA_ERR_BLENDER,
+                ba_core.dom.RNA_TYPE,
+                "driver_add(): property ${ddb_debug_str(path)} has no elements",
+            ))
+        }
+        .Some(len)
+    } else if shape.is_bool() || shape.is_number() {
+        .None
+    } else {
+        return .Err(ba_core.dom.ShimError.new(
+            ba_core.dom.BA_ERR_BLENDER,
+            ba_core.dom.RNA_TYPE,
+            "driver_add(): property ${ddb_debug_str(path)} is not animatable",
+        ))
+    }
+    let indices = Vec.new<i32>()
+    if array_len is .Some(len) {
+        if index == -1i32 {
+            let i: u64 = 0u64
+            while i < len {
+                indices.push(i.to_i32())
+                i += 1u64
+            }
+        } else if index < 0i32 || index.to_u64() >= len {
+            return .Err(ba_core.dom.ShimError.new(
+                ba_core.dom.BA_ERR_BLENDER,
+                ba_core.dom.RNA_TYPE,
+                "driver_add(): index out of range for ${ddb_debug_str(path)} (array length ${len})",
+            ))
+        } else {
+            indices.push(index)
+        }
+    } else if index == -1i32 || index == 0i32 {
+        indices.push(0i32)
+    } else {
+        return .Err(ba_core.dom.ShimError.new(
+            ba_core.dom.BA_ERR_BLENDER,
+            ba_core.dom.RNA_TYPE,
+            "driver_add(): index ${index} was given while property ${ddb_debug_str(path)} is not an array",
+        ))
+    }
+    let e = eng.begin_edit()
+    let existing_paths = Vec.new<str>()
+    let existing_indices = Vec.new<i32>()
+    {
+        let target_val = e.value(target_key)?
+        if target_val.follow("adt") is .Some(adt) {
+            let curves = adt.list("drivers")
+            for curve in curves {
+                existing_paths.push(driver_curve_path(curve))
+                existing_indices.push(curve.int("array_index").to_i32())
+            }
+        }
+    }
+    let adt_key = ensure_anim_data(mut e, target_key)?
+    let wi: u64 = 0u64
+    while wi < indices.len() {
+        let want = indices[wi]
+        let ei: u64 = 0u64
+        while ei < existing_paths.len() {
+            let ep = existing_paths[ei].clone()
+            let path_match = ep == full_path
+            if !path_match {
+                let ti: u64 = 0u64
+                while ti < taken.len() {
+                    if taken[ti] == ep {
+                        path_match = true
+                        break
+                    }
+                    ti += 1u64
+                }
+            }
+            if path_match && existing_indices[ei] == want {
+                return .Err(ba_core.dom.ShimError.new(
+                    ba_core.dom.BA_ERR_BLENDER,
+                    ba_core.dom.RNA_CALL,
+                    "driver_add(): driver already exists for '${full_path}' at index ${want}",
+                ))
+            }
+            ei += 1u64
+        }
+        wi += 1u64
+    }
+    let curves_old = Vec.with_capacity<u64>(indices.len())
+    let ci: u64 = 0u64
+    while ci < indices.len() {
+        let array_index = indices[ci]
+        let raw = Vec.with_capacity<u8>(full_path.len() + 1u64)
+        raw.push_str(full_path)
+        raw.push_byte(0u8)
+        let path_key = e.raw(namespace_owner, raw.view_of())?
+        let channel = e.add(namespace_owner, "ChannelDriver", 1u64)?
+        e.int(channel, "type", DRIVER_TYPE_SCRIPTED)?
+        e.floats(channel, "influence", [1.0f32])?
+        e.int(channel, "flag", 0i64)?
+        let curve = e.add(namespace_owner, "FCurve", 1u64)?
+        e.ptr(curve, "driver", channel.old)?
+        e.ptr(curve, "rna_path", path_key.old)?
+        e.int(curve, "array_index", array_index.to_i64())?
+        e.int(curve, "flag", 0i64)?
+        e.int(curve, "extend", 0i64)?
+        e.push(adt_key, "drivers", curve)?
+        curves_old.push(curve.old)
+        ci += 1u64
+    }
+    let finished = e.finish_meta()?
+    eng.apply_finished_edit(move finished, false, false)?
+    let created = Vec.with_capacity<ba_core.dom.Handle>(curves_old.len())
+    let oi: u64 = 0u64
+    while oi < curves_old.len() {
+        created.push(eng.handle(ba_core.dom.Key.data(namespace_owner, curves_old[oi]))?)
+        oi += 1u64
+    }
+    return .Ok(created)
+}
+
+/// Remove matching driver F-Curve(s) from h's AnimData. A non-negative
+/// index removes that channel; -1 removes every channel for path.
+/// Returns whether at least one driver was removed.
+pub fn ba_core.dom.NativeEngine.driver_remove(mut eng: ba_core.dom.NativeEngine, h: ba_core.dom.Handle, path: str, index: i32) -> Result<bool, ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    if index < -1i32 {
+        return .Err(ba_core.dom.ShimError.new(
+            ba_core.dom.BA_ERR_BLENDER,
+            ba_core.dom.RNA_TYPE,
+            "driver_remove(): invalid index ${index}",
+        ))
+    }
+    eng.writable(h)?
+    let h_ref = eng.driver_base(h, path)
+    let target = eng.driver_full_path(h_ref, path)?
+    let resolved = match eng.resolve_record(h_ref, path) {
+        .Ok(pair) => pair
+        .Err(_) => (h_ref, path.clone())
+    }
+    let record = resolved.0
+    let leaf = resolved.1
+    let aliases = eng.driver_aliases(target, record, leaf)
+    let namespace_owner = target.namespace_owner
+    let target_key = target.target_key
+    let full_path = target.full_path.clone()
+    let e = eng.begin_edit()
+    let adt_opt = existing_anim_data(mut e, target_key)?
+    let .Some(adt_key) = adt_opt else {
+        return .Ok(false)
+    }
+    let match_olds = Vec.new<u64>()
+    let match_keys = Vec.new<Vec<ba_core.dom.Key>>()
+    {
+    let curves = e.value(adt_key)?.list("drivers")
+    for curve in curves {
+        let curve_path = driver_curve_path(curve)
+        let curve_index = curve.int("array_index").to_i32()
+        let matches = curve_path == full_path
+        if !matches {
+            let ai: u64 = 0u64
+            while ai < aliases.len() {
+                if aliases[ai] == curve_path {
+                    matches = true
+                    break
+                }
+                ai += 1u64
+            }
+        }
+        if index >= 0i32 && curve_index != index {
+            matches = false
+        }
+        if !matches {
+            continue
+        }
+        let curve_old = curve.old
+        let path_old = curve.ptr("rna_path")
+        let driver_old = curve.ptr("driver")
+        let keys = Vec.new<ba_core.dom.Key>()
+        keys.push(ba_core.dom.Key.data(namespace_owner, curve_old))
+        if path_old != 0u64 {
+            keys.push(ba_core.dom.Key.data(namespace_owner, path_old))
+        }
+        if driver_old != 0u64 {
+            let channel_key = ba_core.dom.Key.data(namespace_owner, driver_old)
+            keys.push(channel_key)
+            let channel_opt: Option<ba_blend.Value> = match e.value(channel_key) {
+                .Ok(v) => .Some(v)
+                .Err(_) => .None
+            }
+            if channel_opt is .Some(channel) {
+                if channel.ty_str() == "ChannelDriver" {
+                    let children = collect_variable_children(namespace_owner, channel)
+                    for child in children {
+                        keys.push(child)
+                    }
+                }
+            }
+        }
+        let fpt_old = curve.ptr("fpt")
+        if fpt_old != 0u64 {
+            keys.push(ba_core.dom.Key.data(namespace_owner, fpt_old))
+        }
+        let modifiers = curve.list("modifiers")
+        for modifier in modifiers {
+            keys.push(ba_core.dom.Key.data(namespace_owner, modifier.old))
+            let data_old = modifier.ptr("data")
+            if data_old != 0u64 {
+                keys.push(ba_core.dom.Key.data(namespace_owner, data_old))
+            }
+        }
+        match_olds.push(curve_old)
+        match_keys.push(move keys)
+    }
+    }
+    if match_olds.is_empty() {
+        return .Ok(false)
+    }
+    let mi: u64 = 0u64
+    while mi < match_olds.len() {
+        e.unlink(adt_key, "drivers", ba_core.dom.Key.data(namespace_owner, match_olds[mi]))?
+        mi += 1u64
+    }
+    let keys = Vec.new<ba_core.dom.Key>()
+    for child_keys in match_keys {
+        for child_key in child_keys {
+            keys.push(child_key)
+        }
+    }
+    delete_keys(mut e, keys.view_of())
+    let finished = e.finish_meta()?
+    eng.apply_finished_edit(move finished, false, false)?
+    return .Ok(true)
+}
+
+/// Set a simple driver expression. curve may name the F-Curve or its
+/// ChannelDriver. Expressions outside Blender's no-Python subset are
+/// rejected with BA_ERR_DRIVER_UNSAFE.
+pub fn ba_core.dom.NativeEngine.driver_set_expression(mut eng: ba_core.dom.NativeEngine, curve: ba_core.dom.Handle, expression: str) -> Result<(), ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    eng.writable(curve)?
+    let channel_key = eng.driver_channel_key(curve)?
+    let channel_state = ddb_channel_state(eng, channel_key)?
+    let names = channel_state.0
+    let allow_self = channel_state.1
+    validate_stored_expression(expression, names.view_of(), allow_self)?
+    let e = eng.begin_edit()
+    e.string(channel_key, "expression", expression)?
+    let finished = e.finish_meta()?
+    eng.apply_finished_edit(move finished, false, false)?
+    return .Ok(())
+}
+
+priv fn ddb_channel_state(
+    eng: ba_core.dom.NativeEngine,
+    channel_key: ba_core.dom.Key,
+) -> Result<(Vec<str>, bool), ba_core.dom.ShimError> {
+    let file = eng.document()
+    let channel = channel_key.value(file)?
+    let names = variable_names(channel)
+    let allow_self = (channel.int("flag") & DRIVER_FLAG_USE_SELF) != 0i64
+    return .Ok((names, allow_self))
+}
+
+/// Convenience alias for setting an expression by F-Curve handle.
+pub fn ba_core.dom.NativeEngine.set_driver_expression(mut eng: ba_core.dom.NativeEngine, curve: ba_core.dom.Handle, expression: str) -> Result<(), ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    return eng.driver_set_expression(curve, expression)
+}
+
+/// Set a driver expression checking simple-expression syntax (allowing variable names
+/// that may be bound before or after the expression is assigned).
+pub fn ba_core.dom.NativeEngine.driver_set_expression_syntax(mut eng: ba_core.dom.NativeEngine, curve: ba_core.dom.Handle, expression: str) -> Result<(), ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    eng.writable(curve)?
+    let channel_key = eng.driver_channel_key(curve)?
+    let allow_self: bool = {
+        let file = eng.document()
+        let channel = channel_key.value(file)?
+        (channel.int("flag") & DRIVER_FLAG_USE_SELF) != 0i64
+    }
+    let checked = validate_simple_expression_inner(expression, [], true, allow_self)
+    match checked {
+        .Ok(_) => {}
+        .Err(message) => {
+            return .Err(ba_core.dom.ShimError.new(
+                ba_core.dom.BA_ERR_DRIVER_UNSAFE,
+                ba_core.dom.RNA_VALUE,
+                "driver expression is not a simple expression: ${message}",
+            ))
+        }
+    }
+    let e = eng.begin_edit()
+    e.string(channel_key, "expression", expression)?
+    let finished = e.finish_meta()?
+    eng.apply_finished_edit(move finished, false, false)?
+    return .Ok(())
+}
+
+pub fn ba_core.dom.NativeEngine.driver_type_name(eng: ba_core.dom.NativeEngine, curve: ba_core.dom.Handle) -> Result<str, ba_core.dom.ShimError> {
+    let channel_key = eng.driver_channel_key(curve)?
+    let file = eng.document()
+    let channel = channel_key.value(file)?
+    let code = channel.int("type")
+    if code == 0i64 {
+        return .Ok("AVERAGE")
+    }
+    if code == 1i64 {
+        return .Ok("SCRIPTED")
+    }
+    if code == 2i64 {
+        return .Ok("SUM")
+    }
+    if code == 3i64 {
+        return .Ok("MIN")
+    }
+    if code == 4i64 {
+        return .Ok("MAX")
+    }
+    return .Ok("SCRIPTED")
+}
+
+pub fn ba_core.dom.NativeEngine.driver_set_type_name(mut eng: ba_core.dom.NativeEngine, curve: ba_core.dom.Handle, kind: str) -> Result<(), ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let code: i64 = match kind {
+        "AVERAGE" => 0i64
+        "SCRIPTED" => 1i64
+        "SUM" => 2i64
+        "MIN" => 3i64
+        "MAX" => 4i64
+        _ => return .Err(ba_core.dom.ShimError.value("unknown driver type ${ddb_debug_str(kind)}"))
+    }
+    eng.writable(curve)?
+    let channel_key = eng.driver_channel_key(curve)?
+    let e = eng.begin_edit()
+    e.int(channel_key, "type", code)?
+    let finished = e.finish_meta()?
+    eng.apply_finished_edit(move finished, false, false)?
+    return .Ok(())
+}
+
+pub fn ba_core.dom.NativeEngine.driver_is_valid(eng: ba_core.dom.NativeEngine, curve: ba_core.dom.Handle) -> Result<bool, ba_core.dom.ShimError> {
+    let channel_key = eng.driver_channel_key(curve)?
+    let file = eng.document()
+    let channel = channel_key.value(file)?
+    if (channel.int("flag") & (1i64 << 5i64)) != 0i64 {
+        return .Ok(false)
+    }
+    if channel.int("type") != DRIVER_TYPE_SCRIPTED {
+        return .Ok(true)
+    }
+    let names = variable_names(channel)
+    let allow_self = (channel.int("flag") & DRIVER_FLAG_USE_SELF) != 0i64
+    return .Ok(driver_expression_is_simple_with_self(channel.string("expression"), names.view_of(), allow_self))
+}
+
+pub fn ba_core.dom.NativeEngine.driver_variables(eng: ba_core.dom.NativeEngine, curve: ba_core.dom.Handle) -> Result<Vec<ba_core.dom.Handle>, ba_core.dom.ShimError> {
+    let channel_key = eng.driver_channel_key(curve)?
+    let owner = channel_key.owner
+    let olds = Vec.new<u64>()
+    {
+        let file = eng.document()
+        let channel = channel_key.value(file)?
+        let vars = channel.list("variables")
+        for v in vars {
+            olds.push(v.old)
+        }
+    }
+    let out = Vec.new<ba_core.dom.Handle>()
+    for old in olds {
+        out.push(eng.handle(ba_core.dom.Key.data(owner, old))?)
+    }
+    return .Ok(out)
+}
+
+pub fn ba_core.dom.NativeEngine.driver_variable_type_name(eng: ba_core.dom.NativeEngine, variable: ba_core.dom.Handle) -> Result<str, ba_core.dom.ShimError> {
+    let var = eng.value(variable)?
+    if var.ty_str() != "DriverVar" {
+        return .Err(ba_core.dom.ShimError.invalid("expected a driver variable"))
+    }
+    let code = var.int("type")
+    if code == 0i64 {
+        return .Ok("SINGLE_PROP")
+    }
+    if code == 1i64 {
+        return .Ok("ROTATION_DIFF")
+    }
+    if code == 2i64 {
+        return .Ok("LOC_DIFF")
+    }
+    if code == 3i64 {
+        return .Ok("TRANSFORMS")
+    }
+    if code == 4i64 {
+        return .Ok("CONTEXT_PROP")
+    }
+    return .Ok("SINGLE_PROP")
+}
+
+pub fn ba_core.dom.NativeEngine.driver_target_count(eng: ba_core.dom.NativeEngine, variable: ba_core.dom.Handle) -> Result<u64, ba_core.dom.ShimError> {
+    let var = eng.value(variable)?
+    if var.ty_str() != "DriverVar" {
+        return .Err(ba_core.dom.ShimError.invalid("expected a driver variable"))
+    }
+    let code = var.int("type")
+    if code == 1i64 || code == 2i64 {
+        return .Ok(2u64)
+    }
+    return .Ok(1u64)
+}
+
+pub fn ba_core.dom.NativeEngine.driver_target_id(eng: ba_core.dom.NativeEngine, variable: ba_core.dom.Handle, target_index: u64) -> Result<Option<ba_core.dom.Handle>, ba_core.dom.ShimError> {
+    if target_index >= DRIVER_TARGETS {
+        return .Err(ba_core.dom.ShimError.range("driver target index out of range"))
+    }
+    let var = eng.value(variable)?
+    if var.ty_str() != "DriverVar" {
+        return .Err(ba_core.dom.ShimError.invalid("expected a driver variable"))
+    }
+    let targets_opt = var.field("targets")
+    let target_opt: Option<ba_blend.Value> = if targets_opt is .Some(targets) {
+        targets.at(target_index)
+    } else {
+        .None
+    }
+    let .Some(target) = target_opt else {
+        return .Ok(.None)
+    }
+    let addr = target.ptr("id")
+    if addr == 0u64 {
+        return .Ok(.None)
+    }
+    return .Ok(.Some(eng.handle(ba_core.dom.Key.id(addr))?))
+}
+
+pub fn ba_core.dom.NativeEngine.driver_target_path(eng: ba_core.dom.NativeEngine, variable: ba_core.dom.Handle, target_index: u64) -> Result<str, ba_core.dom.ShimError> {
+    if target_index >= DRIVER_TARGETS {
+        return .Err(ba_core.dom.ShimError.range("driver target index out of range"))
+    }
+    let var = eng.value(variable)?
+    if var.ty_str() != "DriverVar" {
+        return .Err(ba_core.dom.ShimError.invalid("expected a driver variable"))
+    }
+    let targets_opt = var.field("targets")
+    let target_opt: Option<ba_blend.Value> = if targets_opt is .Some(targets) {
+        targets.at(target_index)
+    } else {
+        .None
+    }
+    let .Some(target) = target_opt else {
+        return .Ok("")
+    }
+    let bytes_opt = target.data_bytes("rna_path")
+    if bytes_opt is .Some(bytes) {
+        let end = std.bytes.find_byte(bytes, 0u64, bytes.len(), 0u8)
+        return .Ok(std.text.from_utf8_lossy(bytes[0u64..end]))
+    }
+    return .Ok(target.string("rna_path"))
+}
+
+pub fn ba_core.dom.NativeEngine.driver_target_bone(eng: ba_core.dom.NativeEngine, variable: ba_core.dom.Handle, target_index: u64) -> Result<str, ba_core.dom.ShimError> {
+    if target_index >= DRIVER_TARGETS {
+        return .Err(ba_core.dom.ShimError.range("driver target index out of range"))
+    }
+    let var = eng.value(variable)?
+    if var.ty_str() != "DriverVar" {
+        return .Err(ba_core.dom.ShimError.invalid("expected a driver variable"))
+    }
+    let targets_opt = var.field("targets")
+    let target_opt: Option<ba_blend.Value> = if targets_opt is .Some(targets) {
+        targets.at(target_index)
+    } else {
+        .None
+    }
+    let .Some(target) = target_opt else {
+        return .Ok("")
+    }
+    return .Ok(target.string("pchan_name"))
+}
+
+pub fn ba_core.dom.NativeEngine.driver_set_target_bone(mut eng: ba_core.dom.NativeEngine, variable: ba_core.dom.Handle, target_index: u64, bone: str) -> Result<(), ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    if target_index >= DRIVER_TARGETS {
+        return .Err(ba_core.dom.ShimError.range("driver target index out of range"))
+    }
+    if ddb_has_nul(bone) || bone.len() >= 64u64 {
+        return .Err(ba_core.dom.ShimError.value("invalid driver target bone name"))
+    }
+    eng.writable(variable)?
+    let var_key = ddb_driver_variable_key(eng, variable)?
+    let buf = Vec.zeroed_u8(64u64)
+    let i: u64 = 0u64
+    while i < bone.len() {
+        buf[i] = bone.byte(i)
+        i += 1u64
+    }
+    return eng.edit({ mut e => {
+        write_target_bytes(mut e, var_key, target_index, "pchan_name", buf.view_of())?
+        .Ok(())
+    }})
+}
+
+/// Add a variable to a driver and return its DriverVar handle.
+pub fn ba_core.dom.NativeEngine.driver_variable_add(mut eng: ba_core.dom.NativeEngine, driver: ba_core.dom.Handle, name: str) -> Result<ba_core.dom.Handle, ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    ddb_validate_variable_name(name)?
+    eng.writable(driver)?
+    let channel_key = eng.driver_channel_key(driver)?
+    let id_old = channel_key.owner
+    let variable_old = eng.edit({ mut e => {
+        let variable = e.add(id_old, "DriverVar", 1u64)?
+        e.string(variable, "name", name)?
+        e.int(variable, "num_targets", 1i64)?
+        e.int(variable, "type", DRIVER_VAR_SINGLE_PROP)?
+        e.int(variable, "flag", 0i64)?
+        let default_idtype: i32 = 16975i32
+        let idtype = int32_bytes(e.owned.header, default_idtype)
+        write_target_bytes(mut e, variable, 0u64, "idtype", idtype.view_of())?
+        e.push(channel_key, "variables", variable)?
+        .Ok(variable.old)
+    }})?
+    return eng.handle(ba_core.dom.Key.data(id_old, variable_old))
+}
+
+/// Add a variable using the default name var.
+pub fn ba_core.dom.NativeEngine.driver_variable_new(mut eng: ba_core.dom.NativeEngine, driver: ba_core.dom.Handle) -> Result<ba_core.dom.Handle, ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    return eng.driver_variable_add(driver, "var")
+}
+
+/// Rename a DriverVar, refusing names longer than the SDNA buffer.
+pub fn ba_core.dom.NativeEngine.driver_set_variable_name(mut eng: ba_core.dom.NativeEngine, variable: ba_core.dom.Handle, name: str) -> Result<(), ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    ddb_validate_variable_name(name)?
+    eng.writable(variable)?
+    let var_key = ddb_driver_variable_key(eng, variable)?
+    let e = eng.begin_edit()
+    e.string(var_key, "name", name)?
+    let finished = e.finish_meta()?
+    eng.apply_finished_edit(move finished, false, false)?
+    return .Ok(())
+}
+
+/// Set a DriverVar's type from its numeric enum value.
+pub fn ba_core.dom.NativeEngine.driver_set_variable_type(mut eng: ba_core.dom.NativeEngine, variable: ba_core.dom.Handle, kind: i32) -> Result<(), ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    if kind < 0i32 || kind > 4i32 {
+        return .Err(ba_core.dom.ShimError.range("invalid driver variable type"))
+    }
+    eng.writable(variable)?
+    let var_key = ddb_driver_variable_key(eng, variable)?
+    let num_targets: i64 = if kind == 1i32 || kind == 2i32 {
+        2i64
+    } else {
+        1i64
+    }
+    return eng.edit({ mut e => {
+        e.int(var_key, "type", kind.to_i64())?
+        e.int(var_key, "num_targets", num_targets)?
+        if num_targets == 2i64 {
+            let existing: i64 = {
+                let v = e.value(var_key)?
+                let found: i64 = 0i64
+                if v.field("targets") is .Some(targets) {
+                    if targets.at(1u64) is .Some(t) {
+                        found = t.int("idtype")
+                    }
+                }
+                found
+            }
+            if existing == 0i64 {
+                let default_idtype: i64 = 16975i64
+                write_target_int(mut e, var_key, 1u64, "idtype", default_idtype)?
+            }
+        }
+        .Ok(())
+    }})
+}
+
+/// Set a DriverVar's type from its bpy identifier.
+pub fn ba_core.dom.NativeEngine.driver_set_variable_type_name(mut eng: ba_core.dom.NativeEngine, variable: ba_core.dom.Handle, kind: str) -> Result<(), ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let value: i32 = match kind {
+        "SINGLE_PROP" | "single_prop" => 0i32
+        "ROTATION_DIFF" | "ROTATION" | "rotation_diff" | "rotation" => 1i32
+        "LOC_DIFF" | "loc_diff" => 2i32
+        "TRANSFORMS" | "transforms" => 3i32
+        "CONTEXT_PROP" | "context_prop" => 4i32
+        _ => return .Err(ba_core.dom.ShimError.value("unknown driver variable type ${ddb_debug_str(kind)}"))
+    }
+    return eng.driver_set_variable_type(variable, value)
+}
+
+pub fn ba_core.dom.NativeEngine.driver_target_transform_type(eng: ba_core.dom.NativeEngine, variable: ba_core.dom.Handle, target_index: u64) -> Result<str, ba_core.dom.ShimError> {
+    if target_index >= DRIVER_TARGETS {
+        return .Err(ba_core.dom.ShimError.range("driver target index out of range"))
+    }
+    let var = eng.value(variable)?
+    if var.ty_str() != "DriverVar" {
+        return .Err(ba_core.dom.ShimError.invalid("expected a driver variable"))
+    }
+    let chan: i64 = 0i64
+    if var.field("targets") is .Some(targets) {
+        if targets.at(target_index) is .Some(t) {
+            chan = t.int("transChan")
+        }
+    }
+    if chan == 0i64 {
+        return .Ok("LOC_X")
+    }
+    if chan == 1i64 {
+        return .Ok("LOC_Y")
+    }
+    if chan == 2i64 {
+        return .Ok("LOC_Z")
+    }
+    if chan == 3i64 {
+        return .Ok("ROT_X")
+    }
+    if chan == 4i64 {
+        return .Ok("ROT_Y")
+    }
+    if chan == 5i64 {
+        return .Ok("ROT_Z")
+    }
+    if chan == 6i64 {
+        return .Ok("SCALE_X")
+    }
+    if chan == 7i64 {
+        return .Ok("SCALE_Y")
+    }
+    if chan == 8i64 {
+        return .Ok("SCALE_Z")
+    }
+    if chan == 9i64 {
+        return .Ok("SCALE_AVG")
+    }
+    if chan == 10i64 {
+        return .Ok("ROT_W")
+    }
+    return .Ok("LOC_X")
+}
+
+pub fn ba_core.dom.NativeEngine.driver_set_target_transform_type(mut eng: ba_core.dom.NativeEngine, variable: ba_core.dom.Handle, target_index: u64, kind: str) -> Result<(), ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    if target_index >= DRIVER_TARGETS {
+        return .Err(ba_core.dom.ShimError.range("driver target index out of range"))
+    }
+    let chan: i64 = match kind {
+        "LOC_X" => 0i64
+        "LOC_Y" => 1i64
+        "LOC_Z" => 2i64
+        "ROT_X" => 3i64
+        "ROT_Y" => 4i64
+        "ROT_Z" => 5i64
+        "SCALE_X" => 6i64
+        "SCALE_Y" => 7i64
+        "SCALE_Z" => 8i64
+        "SCALE_AVG" => 9i64
+        "ROT_W" => 10i64
+        _ => return .Err(ba_core.dom.ShimError.value("unknown driver transform_type ${ddb_debug_str(kind)}"))
+    }
+    eng.writable(variable)?
+    let var_key = ddb_driver_variable_key(eng, variable)?
+    return eng.edit({ mut e => {
+        write_target_int(mut e, var_key, target_index, "transChan", chan)?
+        .Ok(())
+    }})
+}
+
+pub fn ba_core.dom.NativeEngine.driver_target_transform_space(eng: ba_core.dom.NativeEngine, variable: ba_core.dom.Handle, target_index: u64) -> Result<str, ba_core.dom.ShimError> {
+    if target_index >= DRIVER_TARGETS {
+        return .Err(ba_core.dom.ShimError.range("driver target index out of range"))
+    }
+    let var = eng.value(variable)?
+    if var.ty_str() != "DriverVar" {
+        return .Err(ba_core.dom.ShimError.invalid("expected a driver variable"))
+    }
+    let flag: i64 = 0i64
+    if var.field("targets") is .Some(targets) {
+        if targets.at(target_index) is .Some(t) {
+            flag = t.int("flag")
+        }
+    }
+    if (flag & 4i64) == 0i64 {
+        return .Ok("WORLD_SPACE")
+    }
+    if (flag & 8i64) == 0i64 {
+        return .Ok("TRANSFORM_SPACE")
+    }
+    return .Ok("LOCAL_SPACE")
+}
+
+pub fn ba_core.dom.NativeEngine.driver_set_target_transform_space(mut eng: ba_core.dom.NativeEngine, variable: ba_core.dom.Handle, target_index: u64, space: str) -> Result<(), ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    if target_index >= DRIVER_TARGETS {
+        return .Err(ba_core.dom.ShimError.range("driver target index out of range"))
+    }
+    let bits: i64 = match space {
+        "WORLD_SPACE" => 0i64
+        "TRANSFORM_SPACE" => 4i64
+        "LOCAL_SPACE" => 4i64 | 8i64
+        _ => return .Err(ba_core.dom.ShimError.value("unknown driver transform_space ${ddb_debug_str(space)}"))
+    }
+    eng.writable(variable)?
+    let var_key = ddb_driver_variable_key(eng, variable)?
+    return eng.edit({ mut e => {
+        let old_flag: i64 = {
+            let v = e.value(var_key)?
+            let f: i64 = 0i64
+            if v.field("targets") is .Some(targets) {
+                if targets.at(target_index) is .Some(t) {
+                    f = t.int("flag")
+                }
+            }
+            f
+        }
+        let new_flag = (old_flag & ~(4i64 | 8i64)) | bits
+        write_target_int(mut e, var_key, target_index, "flag", new_flag)?
+        .Ok(())
+    }})
+}
+
+pub fn ba_core.dom.NativeEngine.driver_target_rotation_mode(eng: ba_core.dom.NativeEngine, variable: ba_core.dom.Handle, target_index: u64) -> Result<str, ba_core.dom.ShimError> {
+    if target_index >= DRIVER_TARGETS {
+        return .Err(ba_core.dom.ShimError.range("driver target index out of range"))
+    }
+    let var = eng.value(variable)?
+    if var.ty_str() != "DriverVar" {
+        return .Err(ba_core.dom.ShimError.invalid("expected a driver variable"))
+    }
+    let mode: i64 = 0i64
+    if var.field("targets") is .Some(targets) {
+        if targets.at(target_index) is .Some(t) {
+            mode = t.int("rotation_mode")
+        }
+    }
+    if mode == 0i64 {
+        return .Ok("AUTO")
+    }
+    if mode == 1i64 {
+        return .Ok("XYZ")
+    }
+    if mode == 2i64 {
+        return .Ok("XZY")
+    }
+    if mode == 3i64 {
+        return .Ok("YXZ")
+    }
+    if mode == 4i64 {
+        return .Ok("YZX")
+    }
+    if mode == 5i64 {
+        return .Ok("ZXY")
+    }
+    if mode == 6i64 {
+        return .Ok("ZYX")
+    }
+    if mode == 7i64 {
+        return .Ok("QUATERNION")
+    }
+    if mode == 8i64 {
+        return .Ok("SWING_TWIST_X")
+    }
+    if mode == 9i64 {
+        return .Ok("SWING_TWIST_Y")
+    }
+    if mode == 10i64 {
+        return .Ok("SWING_TWIST_Z")
+    }
+    return .Ok("AUTO")
+}
+
+pub fn ba_core.dom.NativeEngine.driver_set_target_rotation_mode(mut eng: ba_core.dom.NativeEngine, variable: ba_core.dom.Handle, target_index: u64, mode: str) -> Result<(), ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    if target_index >= DRIVER_TARGETS {
+        return .Err(ba_core.dom.ShimError.range("driver target index out of range"))
+    }
+    let val: i64 = match mode {
+        "AUTO" => 0i64
+        "XYZ" => 1i64
+        "XZY" => 2i64
+        "YXZ" => 3i64
+        "YZX" => 4i64
+        "ZXY" => 5i64
+        "ZYX" => 6i64
+        "QUATERNION" => 7i64
+        "SWING_TWIST_X" => 8i64
+        "SWING_TWIST_Y" => 9i64
+        "SWING_TWIST_Z" => 10i64
+        _ => return .Err(ba_core.dom.ShimError.value("unknown driver rotation_mode ${ddb_debug_str(mode)}"))
+    }
+    eng.writable(variable)?
+    let var_key = ddb_driver_variable_key(eng, variable)?
+    return eng.edit({ mut e => {
+        write_target_int(mut e, var_key, target_index, "rotation_mode", val)?
+        .Ok(())
+    }})
+}
+
+pub fn ba_core.dom.NativeEngine.driver_target_id_type(eng: ba_core.dom.NativeEngine, variable: ba_core.dom.Handle, target_index: u64) -> Result<str, ba_core.dom.ShimError> {
+    if target_index >= DRIVER_TARGETS {
+        return .Err(ba_core.dom.ShimError.range("driver target index out of range"))
+    }
+    let var = eng.value(variable)?
+    if var.ty_str() != "DriverVar" {
+        return .Err(ba_core.dom.ShimError.invalid("expected a driver variable"))
+    }
+    let code: i64 = 0i64
+    if var.field("targets") is .Some(targets) {
+        if targets.at(target_index) is .Some(t) {
+            code = t.int("idtype")
+        }
+    }
+    let c16 = code.to_u16()
+    let lo = (c16 & 0xffu16).to_u8()
+    let hi = (c16 >> 8u16).to_u8()
+    return .Ok(ddb_id_type_name(lo, hi))
+}
+
+pub fn ba_core.dom.NativeEngine.driver_set_target_id_type(mut eng: ba_core.dom.NativeEngine, variable: ba_core.dom.Handle, target_index: u64, id_type: str) -> Result<(), ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    if target_index >= DRIVER_TARGETS {
+        return .Err(ba_core.dom.ShimError.range("driver target index out of range"))
+    }
+    let code_opt = ddb_id_type_code(id_type)
+    let .Some(code) = code_opt else {
+        return .Err(ba_core.dom.ShimError.value("unknown driver id_type ${ddb_debug_str(id_type)}"))
+    }
+    let wanted = code[0u64].to_i64() | (code[1u64].to_i64() << 8i64)
+    eng.writable(variable)?
+    let var_key = ddb_driver_variable_key(eng, variable)?
+    return eng.edit({ mut e => {
+        let current: i64 = {
+            let v = e.value(var_key)?
+            let cur: i64 = 0i64
+            if v.field("targets") is .Some(targets) {
+                if targets.at(target_index) is .Some(t) {
+                    cur = t.int("idtype")
+                }
+            }
+            cur
+        }
+        if current != wanted {
+            let header = e.owned.header
+            let null_ptr = pointer_bytes(header, 0u64)?
+            write_target_bytes(mut e, var_key, target_index, "id", null_ptr.view_of())?
+        }
+        write_target_int(mut e, var_key, target_index, "idtype", wanted)?
+        .Ok(())
+    }})
+}
+
+pub fn ba_core.dom.NativeEngine.driver_target_context_property(eng: ba_core.dom.NativeEngine, variable: ba_core.dom.Handle, target_index: u64) -> Result<str, ba_core.dom.ShimError> {
+    if target_index >= DRIVER_TARGETS {
+        return .Err(ba_core.dom.ShimError.range("driver target index out of range"))
+    }
+    let var = eng.value(variable)?
+    if var.ty_str() != "DriverVar" {
+        return .Err(ba_core.dom.ShimError.invalid("expected a driver variable"))
+    }
+    let prop: i64 = 0i64
+    if var.field("targets") is .Some(targets) {
+        if targets.at(target_index) is .Some(t) {
+            prop = t.int("context_property")
+        }
+    }
+    if prop == 1i64 {
+        return .Ok("ACTIVE_VIEW_LAYER")
+    }
+    return .Ok("ACTIVE_SCENE")
+}
+
+pub fn ba_core.dom.NativeEngine.driver_set_target_context_property(mut eng: ba_core.dom.NativeEngine, variable: ba_core.dom.Handle, target_index: u64, prop: str) -> Result<(), ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    if target_index >= DRIVER_TARGETS {
+        return .Err(ba_core.dom.ShimError.range("driver target index out of range"))
+    }
+    let val: i64 = match prop {
+        "ACTIVE_SCENE" => 0i64
+        "ACTIVE_VIEW_LAYER" => 1i64
+        _ => return .Err(ba_core.dom.ShimError.value("unknown driver context_property ${ddb_debug_str(prop)}"))
+    }
+    eng.writable(variable)?
+    let var_key = ddb_driver_variable_key(eng, variable)?
+    return eng.edit({ mut e => {
+        write_target_int(mut e, var_key, target_index, "context_property", val)?
+        .Ok(())
+    }})
+}
+
+/// Remove a DriverVar from its containing ChannelDriver and free its
+/// target path strings.
+pub fn ba_core.dom.NativeEngine.driver_variable_remove(mut eng: ba_core.dom.NativeEngine, variable: ba_core.dom.Handle) -> Result<bool, ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    eng.writable(variable)?
+    let var_key = ddb_driver_variable_key(eng, variable)?
+    let parent_opt = ddb_variable_parent(eng, variable)?
+    let .Some(parent) = parent_opt else {
+        return .Ok(false)
+    }
+    let channel_key = parent.1
+    let id_old = var_key.owner
+    let children: Vec<ba_core.dom.Key> = {
+        let var = eng.value(variable)?
+        let keys = Vec.new<ba_core.dom.Key>()
+        if var.field("targets") is .Some(targets) {
+            let t: u64 = 0u64
+            while t < DRIVER_TARGETS {
+                let target_opt = targets.at(t)
+                let .Some(target) = target_opt else {
+                    break
+                }
+                let path_old = target.ptr("rna_path")
+                if path_old != 0u64 {
+                    keys.push(ba_core.dom.Key.data(id_old, path_old))
+                }
+                t += 1u64
+            }
+        }
+        keys
+    }
+    let e = eng.begin_edit()
+    e.unlink(channel_key, "variables", var_key)?
+    let keys = children
+    keys.push(var_key)
+    delete_keys(mut e, keys.view_of())
+    let finished = e.finish_meta()?
+    eng.apply_finished_edit(move finished, false, false)?
+    return .Ok(true)
+}
+
+/// Set both the target ID and data path of variable.targets[index].
+/// A None id clears the target; an empty path clears the path string.
+pub fn ba_core.dom.NativeEngine.driver_set_target(mut eng: ba_core.dom.NativeEngine, variable: ba_core.dom.Handle, target_index: u64, id: Option<ba_core.dom.Handle>, data_path: str) -> Result<(), ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    return ddb_write_target_changes(mut eng, variable, target_index, .Some(id), .Some(data_path.clone()))
+}
+
+/// Set or clear only the target ID of variable.targets[index].
+pub fn ba_core.dom.NativeEngine.driver_set_target_id(mut eng: ba_core.dom.NativeEngine, variable: ba_core.dom.Handle, target_index: u64, id: Option<ba_core.dom.Handle>) -> Result<(), ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    return ddb_write_target_changes(mut eng, variable, target_index, .Some(id), .None)
+}
+
+/// Set or clear only the target RNA data path of variable.targets[index].
+pub fn ba_core.dom.NativeEngine.driver_set_target_path(mut eng: ba_core.dom.NativeEngine, variable: ba_core.dom.Handle, target_index: u64, data_path: str) -> Result<(), ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    return ddb_write_target_changes(mut eng, variable, target_index, .None, .Some(data_path.clone()))
+}
+
+priv fn ddb_write_target_changes(mut eng: ba_core.dom.NativeEngine, variable: ba_core.dom.Handle, target_index: u64, id: Option<Option<ba_core.dom.Handle>>, data_path: Option<str>) -> Result<(), ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    if target_index >= DRIVER_TARGETS {
+        return .Err(ba_core.dom.ShimError.range("driver target index out of range"))
+    }
+    eng.writable(variable)?
+    let var_key = ddb_driver_variable_key(eng, variable)?
+    let target_idtype: Option<i32> = .None
+    if id is .Some(inner) {
+        if inner is .Some(id_handle) {
+            let value = eng.value(id_handle)?
+            if id_handle.old() != id_handle.owner() {
+                return .Err(ba_core.dom.ShimError.invalid("driver target must be a datablock, not ${value.ty_str()}"))
+            }
+            let file = eng.document()
+            let block_opt = file.block_meta(id_handle.old())
+            let .Some(block) = block_opt else {
+                return .Err(ba_core.dom.ShimError.removed("missing driver target ID"))
+            }
+            target_idtype = .Some(block.code[0u64].to_i32() | (block.code[1u64].to_i32() << 8i32))
+        }
+    }
+    if data_path is .Some(path) {
+        if ddb_has_nul(path) {
+            return .Err(ba_core.dom.ShimError.value("invalid driver target data path"))
+        }
+    }
+    let owner_old = variable.owner()
+    return eng.edit({ mut e => {
+    let header = e.owned.header
+    if id is .Some(inner) {
+        let address: u64 = 0u64
+        if inner is .Some(id_handle) {
+            address = id_handle.old()
+        }
+        let bytes = pointer_bytes(header, address)?
+        write_target_bytes(mut e, var_key, target_index, "id", bytes.view_of())?
+        if target_idtype is .Some(idtype) {
+            let idtype_bytes = int32_bytes(header, idtype)
+            write_target_bytes(mut e, var_key, target_index, "idtype", idtype_bytes.view_of())?
+        }
+    }
+    if data_path is .Some(path) {
+        let old_path: u64 = {
+            let var = e.value(var_key)?
+            let op: u64 = 0u64
+            if var.field("targets") is .Some(targets) {
+                if targets.at(target_index) is .Some(target) {
+                    op = target.ptr("rna_path")
+                }
+            }
+            op
+        }
+        let new_path: u64 = if path.is_empty() {
+            0u64
+        } else {
+            let raw = Vec.with_capacity<u8>(path.len() + 1u64)
+            raw.push_str(path)
+            raw.push_byte(0u8)
+            let raw_key = e.raw(owner_old, raw.view_of())?
+            raw_key.old
+        }
+        let bytes = pointer_bytes(header, new_path)?
+        write_target_bytes(mut e, var_key, target_index, "rna_path", bytes.view_of())?
+        if old_path != 0u64 && old_path != new_path {
+            let _ = e.delete(ba_core.dom.Key.data(owner_old, old_path))
+        }
+    }
+    let current_raw: i64 = {
+        let v = e.value(var_key)?
+        v.int("num_targets")
+    }
+    let current: u64 = if current_raw > 0i64 {
+        current_raw.to_u64()
+    } else {
+        0u64
+    }
+    if target_index >= current {
+        let next = target_index + 1u64
+        let wanted: u64 = if next < DRIVER_TARGETS {
+            next
+        } else {
+            DRIVER_TARGETS
+        }
+        e.int(var_key, "num_targets", wanted.to_i64())?
+    }
+    .Ok(())
+    }})
+}
+
+priv fn ddb_variable_parent(
+    eng: ba_core.dom.NativeEngine,
+    variable: ba_core.dom.Handle,
+) -> Result<Option<(u64, ba_core.dom.Key, Vec<str>, str)>, ba_core.dom.ShimError> {
+    let var_old = variable.old()
+    let owner_old = variable.owner()
+    let file = eng.document()
+    let owner_opt = file.get(owner_old)
+    let .Some(owner) = owner_opt else {
+        return .Err(ba_core.dom.ShimError.removed("missing owning ID"))
+    }
+    let targets = Vec.new<ba_core.dom.Key>()
+    if owner.field("adt") is .Some(_) {
+        targets.push(ba_core.dom.Key.id(owner_old))
+    }
+    let current: u64 = 0u64
+    let blocks = file.blocks_vec()
+    for block in blocks {
+        if block.code != b"DATA" {
+            current = block.old
+            continue
+        }
+        if current != owner_old {
+            continue
+        }
+        if owner.get(block.old) is .Some(value) {
+            if value.field("adt") is .Some(_) {
+                let key = ba_core.dom.Key.data(owner_old, block.old)
+                if !targets.contains(key) {
+                    targets.push(key)
+                }
+            }
+        }
+    }
+    for key in targets {
+        let target_opt: Option<ba_blend.Value> = if key == ba_core.dom.Key.id(owner_old) {
+            .Some(owner)
+        } else {
+            owner.get(key.old)
+        }
+        let .Some(target) = target_opt else {
+            continue
+        }
+        let adt_opt = target.follow("adt")
+        let .Some(adt) = adt_opt else {
+            continue
+        }
+        if adt.ty_str() != "AnimData" {
+            continue
+        }
+        let drivers = adt.list("drivers")
+        for curve in drivers {
+            let channel_opt = curve.follow("driver")
+            let .Some(channel0) = channel_opt else {
+                continue
+            }
+            if channel0.ty_str() != "ChannelDriver" {
+                continue
+            }
+            let channel = channel0
+            let found = false
+            let names = Vec.new<str>()
+            let variables = channel.list("variables")
+            for var in variables {
+                if var.old == var_old {
+                    found = true
+                }
+                names.push(var.string("name"))
+            }
+            if found {
+                return .Ok(.Some((
+                    owner_old,
+                    ba_core.dom.Key.data(owner_old, channel.old),
+                    names,
+                    channel.string("expression")
+                )))
+            }
+        }
+    }
+    return .Ok(.None)
+}
+
+priv fn ddb_active_action_name(eng: ba_core.dom.NativeEngine, target_key: ba_core.dom.Key, data_path: str, index: i32) -> Option<str> {
+    let file = eng.document()
+    let target_opt = target_key.value(file)
+    let .Ok(target) = target_opt else {
+        return .None
+    }
+    let data_opt = ba_blend.rig_anim_data(target)
+    let .Some(data) = data_opt else {
+        return .None
+    }
+    let action_old = data.action
+    if action_old == 0u64 {
+        return .None
+    }
+    let actions = file.actions()
+    for action in actions {
+        if action.old == action_old {
+            if !ddb_action_animates(action, data.slot_handle, data_path, index) {
+                return .None
+            }
+            return .Some(action.name.clone())
+        }
+    }
+    return .None
+}
+
+priv fn ddb_id_label(eng: ba_core.dom.NativeEngine, id_old: u64) -> str {
+    let file = eng.document()
+    let id_opt = file.get(id_old)
+    let .Some(id) = id_opt else {
+        return "an ID"
+    }
+    let ty = id.ty_str()
+    let kind: str = if ty == "Object" {
+        "Object"
+    } else if ty == "Mesh" {
+        "Mesh"
+    } else if ty == "Material" {
+        "Material"
+    } else if ty == "Lamp" {
+        "Light"
+    } else if ty == "bNodeTree" {
+        "Node Tree"
+    } else if ty == "Scene" {
+        "Scene"
+    } else if ty == "World" {
+        "World"
+    } else if ty == "Camera" {
+        "Camera"
+    } else if ty == "Image" {
+        "Image"
+    } else if ty == "bArmature" {
+        "Armature"
+    } else if ty == "Collection" {
+        "Collection"
+    } else if ty == "Action" {
+        "Action"
+    } else if ty == "Key" {
+        "Key"
+    } else if ty == "Text" {
+        "Text"
+    } else {
+        ty
+    }
+    return "${kind} '${id.id_name()}'"
+}
+
+/// Remember a write to a property that an active action F-Curve still
+/// animates. Non-animated writes are ignored. The report's entries are
+/// emitted by animated_writes.
+pub fn ba_core.dom.NativeEngine.note_animated_write(mut eng: ba_core.dom.NativeEngine, h: ba_core.dom.Handle, data_path: str, index: i32) {
+    {
+        let file = eng.document()
+        let actions = file.ids("AC")
+        if actions.is_empty() {
+            return
+        }
+        let owner_opt = file.get(h.owner())
+        if owner_opt is .Some(owner) {
+            let owner_ty = owner.ty_str()
+            let special = owner_ty == "Material" || owner_ty == "World" || owner_ty == "Lamp" || owner_ty == "Tex" || owner_ty == "bNodeTree"
+            if special {
+                let owner_has_adt = owner.ptr("adt") != 0u64
+                let tree_has_adt = false
+                if owner_ty != "bNodeTree" {
+                    if owner.follow("nodetree") is .Some(t) {
+                        tree_has_adt = t.ptr("adt") != 0u64
+                    }
+                }
+                if !owner_has_adt && !tree_has_adt {
+                    return
+                }
+            }
+        }
+    }
+    let owner_id: u64 = h.owner()
+    let target_key: ba_core.dom.Key = ba_core.dom.Key.id(h.owner())
+    let full_path: str = data_path.clone()
+    match eng.driver_full_path(h, data_path) {
+        .Ok(target) => {
+            owner_id = target.target_key.owner
+            target_key = target.target_key
+            full_path = target.full_path.clone()
+        }
+        .Err(_) => {}
+    }
+    let active_opt = ddb_active_action_name(eng, target_key, full_path, index)
+    if active_opt is .None {
+        return
+    }
+    let pi: u64 = 0u64
+    let plen = eng.doc.pending_writes.len()
+    while pi < plen {
+        if eng.doc.pending_writes.get_view(pi) is .Some(entry) {
+            if entry.target_key == target_key && entry.index == index && entry.data_path == full_path {
+                return
+            }
+        }
+        pi += 1u64
+    }
+    eng.doc.pending_writes.push(PendingAnimWrite {
+        owner_id: owner_id,
+        target_key: target_key,
+        index: index,
+        data_path: move full_path,
+    })
+}
+
+/// Report pending writes over F-Curve-animated properties in the format
+/// consumed by script.run's warnings: objects with id, data_path, index
+/// and action. Entries whose action or target ID disappeared are skipped.
+pub fn ba_core.dom.NativeEngine.animated_writes(eng: ba_core.dom.NativeEngine) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    let count = eng.doc.pending_writes.len()
+    let i: u64 = 0u64
+    while i < count {
+        let owner_id = eng.doc.pending_writes[i].owner_id
+        let target_key = eng.doc.pending_writes[i].target_key
+        let data_path = eng.doc.pending_writes[i].data_path.clone()
+        let index = eng.doc.pending_writes[i].index
+        let action_opt = ddb_active_action_name(eng, target_key, data_path, index)
+        if action_opt is .Some(action) {
+            let label = ddb_id_label(eng, owner_id)
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+            pairs.push(("id", ba_core.j_str(label)))
+            pairs.push(("data_path", ba_core.j_str(data_path)))
+            pairs.push(("index", ba_core.j_i32(index)))
+            pairs.push(("action", ba_core.j_str(action)))
+            out.push(ba_core.j_obj(move pairs))
+        }
+        i += 1u64
+    }
+    return out
+}
+
+/// Take the pending animated-write report and clear it for this document.
+pub fn ba_core.dom.NativeEngine.take_animated_writes(mut eng: ba_core.dom.NativeEngine) -> Vec<std.json.Value> {
+    let report = eng.animated_writes()
+    eng.clear_animated_writes()
+    return report
+}
+
+/// Clear pending animated-write entries (for example on a frame change
+/// or at the end of a script run).
+pub fn ba_core.dom.NativeEngine.clear_animated_writes(mut eng: ba_core.dom.NativeEngine) {
+    eng.doc.pending_writes.clear()
+}
+
+priv fn ddb_validate_variable_name(name: str) -> Result<(), ba_core.dom.ShimError> {
+    if name.is_empty() || ddb_has_nul(name) || name.len() > MAX_DRIVER_VARIABLE_NAME_BYTES {
+        return .Err(ba_core.dom.ShimError.value("driver variable name must be 1..=${MAX_DRIVER_VARIABLE_NAME_BYTES} bytes"))
+    }
+    return .Ok(())
+}
+
+priv fn ddb_curve_matches(curve: ba_blend.FCurve, data_path: str, index: i32) -> bool {
+    if (curve.flag & (FCURVE_MUTED | FCURVE_DISABLED)) != 0i32 {
+        return false
+    }
+    if curve.rna_path != data_path || curve.keyframes.is_empty() {
+        return false
+    }
+    return index < 0i32 || curve.array_index == index
+}
+
+priv fn ddb_action_animates(action: ba_blend.Action, slot_handle: i32, data_path: str, index: i32) -> bool {
+    if action.layers.is_empty() {
+        for curve in action.fcurves {
+            if ddb_curve_matches(curve, data_path, index) {
+                return true
+            }
+        }
+        return false
+    }
+    for layer in action.layers {
+        if layer.influence <= 0.0f32 {
+            continue
+        }
+        for strip in layer.strips {
+            if strip.strip_type != 0i8 {
+                continue
+            }
+            for bag in strip.channelbags {
+                if slot_handle != 0i32 && bag.slot_handle != slot_handle {
+                    continue
+                }
+                for curve in bag.fcurves {
+                    if ddb_curve_matches(curve, data_path, index) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    return false
+}

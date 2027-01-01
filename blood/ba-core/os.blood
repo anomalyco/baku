@@ -1,0 +1,697 @@
+namespace ba_core
+
+// Cross-OS C11 shim (core_os.c). All C entry points start with ba_cos_.
+// Linux/Apple/Windows support is selected in C; kernel-unavailable features
+// (Vulkan leases on non-Linux, Metal leases/events on non-Apple) return -1.
+
+pub const COS_ARCH_X86_64: i32 = 1i32
+pub const COS_ARCH_AARCH64: i32 = 2i32
+pub const COS_ARCH_OTHER: i32 = 0i32
+
+// Global atomic u64 slot ids (ba_cos_slot_*); slots 16..63 are free.
+pub const COS_SLOT_PERF_RING: u32 = 0u32
+pub const COS_SLOT_SCHEMA_ORACLE: u32 = 1u32
+pub const COS_SLOT_GP_CACHE: u32 = 2u32
+pub const COS_SLOT_GP_DRAW_HITS: u32 = 3u32
+pub const COS_SLOT_GP_DRAW_MISSES: u32 = 4u32
+pub const COS_SLOT_GP_MESH_HITS: u32 = 5u32
+pub const COS_SLOT_GP_MESH_MISSES: u32 = 6u32
+pub const COS_SLOT_GPU_GATE: u32 = 7u32
+pub const COS_SLOT_FRAME_EVAL: u32 = 8u32
+pub const COS_SLOT_PREVIEW_PROBE: u32 = 9u32
+pub const COS_SLOT_ARCHIVE_POOL: u32 = 10u32
+pub const COS_SLOT_RESET_CACHE: u32 = 11u32
+pub const COS_SLOT_INIT_CACHE: u32 = 12u32
+pub const COS_SLOT_PREVIEW_MESH_CACHE: u32 = 13u32
+pub const COS_SLOT_WORKER_CAPS_CACHE: u32 = 14u32
+pub const COS_SLOT_WORKER_DEVICES_CACHE: u32 = 15u32
+
+// Control-plane hook opcodes (engine_abi/cp_hook.rs).
+pub const COS_CP_NOOP: u32 = 0u32
+pub const COS_CP_SPEC_ADMIT: u32 = 1u32
+pub const COS_CP_SPEC_VALIDATE_SCHEMA: u32 = 2u32
+pub const COS_CP_SPEC_VALIDATE_BMESH_OP: u32 = 3u32
+pub const COS_CP_SPEC_WRITES_SCENE: u32 = 4u32
+pub const COS_CP_SPEC_CHECK_RESULT: u32 = 5u32
+pub const COS_CP_SPEC_ADMIT_DESCRIBABLE: u32 = 6u32
+pub const COS_CP_GPU_SLOT_ENQUEUE: u32 = 10u32
+pub const COS_CP_GPU_SLOT_POLL: u32 = 11u32
+pub const COS_CP_GPU_SLOT_CANCEL: u32 = 12u32
+pub const COS_CP_GPU_SLOT_RELEASE: u32 = 13u32
+pub const COS_CP_GPU_SLOT_RESERVE_UPDATE: u32 = 14u32
+pub const COS_CP_GPU_SLOT_STATES: u32 = 15u32
+pub const COS_CP_GPU_SLOT_VRAM_PRESSURE: u32 = 16u32
+pub const COS_CP_GPU_SLOT_IDLE_REG: u32 = 17u32
+pub const COS_CP_GPU_SLOT_IDLE_DROP: u32 = 18u32
+pub const COS_CP_GPU_SLOT_IDLE_CHECK: u32 = 19u32
+pub const COS_CP_GPU_GATE_ENTER: u32 = 20u32
+pub const COS_CP_PERMIT_ACQUIRE: u32 = 21u32
+pub const COS_CP_PERMIT_OP: u32 = 22u32
+pub const COS_CP_SESSION_PROBE: u32 = 23u32
+pub const COS_CP_PARK_QUERY: u32 = 24u32
+pub const COS_CP_PARK_BEGIN: u32 = 25u32
+pub const COS_CP_PARK_FINISH: u32 = 26u32
+pub const COS_CP_PARK_ABORT: u32 = 27u32
+pub const COS_CP_PARK_PREVIEWS: u32 = 28u32
+pub const COS_CP_SHADER_CACHE: u32 = 29u32
+pub const COS_CP_FARM_FOREGROUND: u32 = 30u32
+pub const COS_CP_FARM_PUBLISH: u32 = 31u32
+pub const COS_CP_TASKS_PRODUCER: u32 = 32u32
+pub const COS_CP_BOOT_STAGE: u32 = 33u32
+pub const COS_CP_RUNTIME_FS_NET: u32 = 34u32
+pub const COS_CP_MEMORY_INFO: u32 = 35u32
+
+@derive(Copy, Eq)
+pub enum CosShmStatus {
+    Complete,
+    Torn,
+    NotFound,
+}
+
+pub enum CosProcRead {
+    Line { data: Vec<u8> },
+    Wait,
+    Eof,
+}
+
+pub struct CosProcCapture {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+pub struct CosVkLease {
+    pub handle: u64,
+    pub mem_fd: i32,
+    pub sem_fd: i32,
+    pub alloc_bytes: u64,
+    pub uuid: Vec<u8>,
+}
+
+@derive(Copy)
+pub struct CosMetalLease {
+    pub handle: u64,
+    pub fd: i32,
+    pub alloc_bytes: u64,
+    pub registry_id: u64,
+}
+
+pub shareable extern service CoreOs {
+    fn buf_copy_free(handle: u64, mut dst: [u8]) -> i32 = "ba_cos_buf_copy_free";
+    fn buf_free(handle: u64) = "ba_cos_buf_free";
+    fn buf_len(handle: u64) -> u64 = "ba_cos_buf_len";
+
+    fn shm_read_frame(
+        path: [u8],
+        expected_seq: u64,
+        width: u32,
+        height: u32,
+        want_linear: i32,
+        mut out_hdr64: [u8],
+        mut out_rgba8: [u8],
+        mut out_linear: [u8],
+    ) -> i32 = "ba_cos_shm_read_frame";
+
+    fn proc_spawn(
+        exe: [u8],
+        argv: [u8],
+        env_delta: [u8],
+        cwd: [u8],
+        stderr_path: [u8],
+        keep_fds: [i32],
+        mut out_handle: u64,
+        mut out_pid: u64,
+    ) -> i32 = "ba_cos_proc_spawn";
+    fn proc_write(handle: u64, data: [u8]) -> i32 = "ba_cos_proc_write";
+    fn proc_write_poll(handle: u64, data: [u8], poll_ms: i64, mut out_written: u64) -> i32 = "ba_cos_proc_write_poll";
+    fn proc_close_stdin(handle: u64) -> i32 = "ba_cos_proc_close_stdin";
+    fn proc_read_line(handle: u64, poll_ms: i64, mut out_buf: u64, mut out_len: u64) -> i32 = "ba_cos_proc_read_line";
+    fn proc_try_wait(handle: u64, mut out_exited: i32, mut out_code: i32) -> i32 = "ba_cos_proc_try_wait";
+    fn proc_wait(handle: u64, mut out_code: i32) -> i32 = "ba_cos_proc_wait";
+    fn proc_kill(handle: u64) -> i32 = "ba_cos_proc_kill";
+    fn proc_free(handle: u64) = "ba_cos_proc_free";
+    fn proc_run_capture(
+        exe: [u8],
+        argv: [u8],
+        env_delta: [u8],
+        cwd: [u8],
+        keep_fds: [i32],
+        mut out_code: i32,
+        mut out_stdout_h: u64,
+        mut out_stdout_len: u64,
+        mut out_stderr_h: u64,
+        mut out_stderr_len: u64,
+    ) -> i32 = "ba_cos_proc_run_capture";
+
+    fn vk_lease_create(
+        min_bytes: u64,
+        mut out_handle: u64,
+        mut out_mem_fd: i32,
+        mut out_sem_fd: i32,
+        mut out_alloc_bytes: u64,
+        mut out_uuid16: [u8],
+    ) -> i32 = "ba_cos_vk_lease_create";
+    fn vk_lease_upload_and_signal(handle: u64, data: [u8], offset: u64, signal_value: u64) -> i32 = "ba_cos_vk_lease_upload_and_signal";
+    fn vk_lease_signal(handle: u64, signal_value: u64) -> i32 = "ba_cos_vk_lease_signal";
+    fn vk_lease_destroy(handle: u64) -> i32 = "ba_cos_vk_lease_destroy";
+
+    fn metal_lease_create(
+        min_bytes: u64,
+        mut out_handle: u64,
+        mut out_fd: i32,
+        mut out_alloc_bytes: u64,
+        mut out_registry_id: u64,
+    ) -> i32 = "ba_cos_metal_lease_create";
+    fn metal_lease_write(handle: u64, data: [u8], offset: u64) -> i32 = "ba_cos_metal_lease_write";
+    fn metal_lease_destroy(handle: u64) -> i32 = "ba_cos_metal_lease_destroy";
+    fn metal_shared_event_wait(event_ptr: u64, value: u64) -> i32 = "ba_cos_metal_shared_event_wait";
+
+    fn fd_dup_cloexec(fd: i32) -> i32 = "ba_cos_fd_dup_cloexec";
+    fn fd_close(fd: i32) -> i32 = "ba_cos_fd_close";
+
+    fn is_executable(path: [u8]) -> i32 = "ba_cos_is_executable";
+    fn write_owner_only(path: [u8], data: [u8]) -> i32 = "ba_cos_write_owner_only";
+    fn mkdir_owner_only(path: [u8]) -> i32 = "ba_cos_mkdir_owner_only";
+    fn replace_file(from: [u8], to: [u8]) -> i32 = "ba_cos_replace_file";
+    fn mkdtemp(prefix: [u8], mut out: [u8]) -> i64 = "ba_cos_mkdtemp";
+    fn usable_device_node(path: [u8], major: u32, minor: u32) -> i32 = "ba_cos_usable_device_node";
+    fn file_mtime_size(path: [u8], mut out_mtime_ns: u64, mut out_size: u64) -> i32 = "ba_cos_file_mtime_size";
+    fn pid() -> u64 = "ba_cos_pid";
+    fn sleep_ms(ms: u64) = "ba_cos_sleep_ms";
+    fn monotonic_ns() -> u64 = "ba_cos_monotonic_ns";
+    fn unix_ns() -> u64 = "ba_cos_unix_ns";
+    fn host_arch() -> i32 = "ba_cos_host_arch";
+
+    fn cp_hook_install(cb: u64, ctx: u64) = "ba_cos_cp_hook_install";
+    fn cp_hook_is_installed() -> i32 = "ba_cos_cp_hook_is_installed";
+    fn cp_hook_call(op: u32, input: [u8], mut out_buf: u64, mut out_len: u64, mut out_rc: i32) -> i32 = "ba_cos_cp_hook_call";
+
+    fn slot_load(slot: u32) -> u64 = "ba_cos_slot_load";
+    fn slot_store(slot: u32, val: u64) = "ba_cos_slot_store";
+    fn slot_cas(slot: u32, expected: u64, desired: u64) -> i32 = "ba_cos_slot_cas";
+    fn slot_fetch_add(slot: u32, delta: u64) -> u64 = "ba_cos_slot_fetch_add";
+
+    fn flag_alloc(initial: u64) -> u64 = "ba_cos_flag_alloc";
+    fn flag_load(id: u64) -> u64 = "ba_cos_flag_load";
+    fn flag_store(id: u64, val: u64) = "ba_cos_flag_store";
+    fn flag_fetch_add(id: u64, delta: u64) -> u64 = "ba_cos_flag_fetch_add";
+    fn flag_free(id: u64) = "ba_cos_flag_free";
+
+    fn tls_runtime_dir_set(path: [u8]) -> i32 = "ba_cos_tls_runtime_dir_set";
+    fn tls_runtime_dir_clear() = "ba_cos_tls_runtime_dir_clear";
+    fn tls_runtime_dir_get(mut dst: [u8]) -> u64 = "ba_cos_tls_runtime_dir_get";
+
+    fn last_error() -> i32 = "ba_cos_last_error";
+    fn error_len() -> u64 = "ba_cos_error_len";
+    fn error_copy(mut dst: [u8]) -> u64 = "ba_cos_error_copy";
+    fn error_clear() = "ba_cos_error_clear";
+}
+
+priv fn cos_error_text() -> str needs { CoreOs } {
+    let n = CoreOs.error_len()
+    if n == 0u64 {
+        return "ba_core os operation failed"
+    }
+    let buf = Vec.filled<u8>(n, 0u8)
+    let _ = CoreOs.error_copy(mut buf)
+    std.Vec.into_str_lossy(buf)
+}
+
+priv fn cos_err(what: str) -> ba_core.Error needs { CoreOs } {
+    ba_core.err("${what}: ${cos_error_text()}")
+}
+
+priv fn cos_take_buf(handle: u64) -> Result<Vec<u8>, ba_core.Error> needs { CoreOs } {
+    if handle == 0u64 {
+        return .Ok(Vec.new<u8>())
+    }
+    let n = CoreOs.buf_len(handle)
+    let v = Vec.filled<u8>(n, 0u8)
+    let rc = CoreOs.buf_copy_free(handle, mut v)
+    if rc != 0i32 {
+        return .Err(cos_err("buffer copy_free"))
+    }
+    .Ok(v)
+}
+
+priv fn cos_pack_items(items: Vec<str>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for item in items {
+        out.push_u32_le(item.len().to_u32())
+        out.push_str(item)
+    }
+    out
+}
+
+pub fn os_buf_copy_free(handle: u64, mut dst: [u8]) -> Result<(), ba_core.Error> needs { CoreOs } {
+    let rc = CoreOs.buf_copy_free(handle, mut dst)
+    if rc != 0i32 {
+        return .Err(cos_err("buf_copy_free"))
+    }
+    .Ok(())
+}
+
+pub fn os_buf_len(handle: u64) -> Result<u64, ba_core.Error> needs { CoreOs } {
+    let n = CoreOs.buf_len(handle)
+    if CoreOs.last_error() != 0i32 {
+        return .Err(cos_err("buf_len"))
+    }
+    .Ok(n)
+}
+
+pub fn os_buf_take(handle: u64) -> Result<Vec<u8>, ba_core.Error> needs { CoreOs } {
+    cos_take_buf(handle)
+}
+
+pub fn os_buf_free(handle: u64) needs { CoreOs } {
+    CoreOs.buf_free(handle)
+}
+
+pub fn os_shm_read_frame(
+    path: str,
+    expected_seq: u64,
+    width: u32,
+    height: u32,
+    want_linear: bool,
+    mut out_hdr64: [u8],
+    mut out_rgba8: [u8],
+    mut out_linear: [u8],
+) -> Result<CosShmStatus, ba_core.Error> needs { CoreOs } {
+    let pb = std.bytes.of_str(path)
+    let wl: i32 = if want_linear { 1i32 } else { 0i32 }
+    let rc = CoreOs.shm_read_frame(pb, expected_seq, width, height, wl, mut out_hdr64, mut out_rgba8, mut out_linear)
+    if rc == 0i32 {
+        return .Ok(CosShmStatus.Complete)
+    }
+    if rc == 1i32 {
+        return .Ok(CosShmStatus.Torn)
+    }
+    if rc == 2i32 {
+        return .Ok(CosShmStatus.NotFound)
+    }
+    .Err(cos_err("shm_read_frame"))
+}
+
+pub fn os_proc_spawn(
+    exe: str,
+    argv: Vec<str>,
+    env_delta: Vec<str>,
+    cwd: str,
+    stderr_path: str,
+    keep_fds: Vec<i32>,
+) -> Result<(u64, u64), ba_core.Error> needs { CoreOs } {
+    let eb = std.bytes.of_str(exe)
+    let ab = cos_pack_items(argv)
+    let edb = cos_pack_items(env_delta)
+    let cb = std.bytes.of_str(cwd)
+    let sb = std.bytes.of_str(stderr_path)
+    let handle: u64 = 0u64
+    let pid: u64 = 0u64
+    let rc = CoreOs.proc_spawn(eb, ab, edb, cb, sb, keep_fds, mut handle, mut pid)
+    if rc != 0i32 {
+        return .Err(cos_err("proc_spawn ${exe}"))
+    }
+    .Ok((handle, pid))
+}
+
+pub fn os_proc_write(handle: u64, data: [u8]) -> Result<(), ba_core.Error> needs { CoreOs } {
+    let rc = CoreOs.proc_write(handle, data)
+    if rc != 0i32 {
+        return .Err(cos_err("proc_write"))
+    }
+    .Ok(())
+}
+
+pub fn os_proc_write_poll(handle: u64, data: [u8], poll_ms: i64) -> Result<(i32, u64), ba_core.Error> needs { CoreOs } {
+    let written: u64 = 0u64
+    let rc = CoreOs.proc_write_poll(handle, data, poll_ms, mut written)
+    if rc < 0i32 {
+        return .Err(cos_err("proc_write_poll"))
+    }
+    .Ok((rc, written))
+}
+
+pub fn os_proc_close_stdin(handle: u64) -> Result<(), ba_core.Error> needs { CoreOs } {
+    let rc = CoreOs.proc_close_stdin(handle)
+    if rc != 0i32 {
+        return .Err(cos_err("proc_close_stdin"))
+    }
+    .Ok(())
+}
+
+pub fn os_proc_read_line(handle: u64, poll_ms: i64) -> Result<CosProcRead, ba_core.Error> needs { CoreOs } {
+    let bh: u64 = 0u64
+    let bl: u64 = 0u64
+    let rc = CoreOs.proc_read_line(handle, poll_ms, mut bh, mut bl)
+    if rc == 1i32 {
+        return .Ok(CosProcRead.Wait)
+    }
+    if rc == 2i32 {
+        return .Ok(CosProcRead.Eof)
+    }
+    if rc != 0i32 {
+        return .Err(cos_err("proc_read_line"))
+    }
+    let data = cos_take_buf(bh)?
+    .Ok(CosProcRead.Line { data: data })
+}
+
+pub fn os_proc_try_wait(handle: u64) -> Result<Option<i32>, ba_core.Error> needs { CoreOs } {
+    let exited: i32 = 0i32
+    let code: i32 = 0i32
+    let rc = CoreOs.proc_try_wait(handle, mut exited, mut code)
+    if rc != 0i32 {
+        return .Err(cos_err("proc_try_wait"))
+    }
+    if exited != 0i32 {
+        return .Ok(.Some(code))
+    }
+    .Ok(.None)
+}
+
+pub fn os_proc_wait(handle: u64) -> Result<i32, ba_core.Error> needs { CoreOs } {
+    let code: i32 = 0i32
+    let rc = CoreOs.proc_wait(handle, mut code)
+    if rc != 0i32 {
+        return .Err(cos_err("proc_wait"))
+    }
+    .Ok(code)
+}
+
+pub fn os_proc_kill(handle: u64) -> Result<(), ba_core.Error> needs { CoreOs } {
+    let rc = CoreOs.proc_kill(handle)
+    if rc != 0i32 {
+        return .Err(cos_err("proc_kill"))
+    }
+    .Ok(())
+}
+
+pub fn os_proc_free(handle: u64) needs { CoreOs } {
+    CoreOs.proc_free(handle)
+}
+
+pub fn os_proc_run_capture(
+    exe: str,
+    argv: Vec<str>,
+    env_delta: Vec<str>,
+    cwd: str,
+    keep_fds: Vec<i32>,
+) -> Result<CosProcCapture, ba_core.Error> needs { CoreOs } {
+    let eb = std.bytes.of_str(exe)
+    let ab = cos_pack_items(argv)
+    let edb = cos_pack_items(env_delta)
+    let cb = std.bytes.of_str(cwd)
+    let code: i32 = 0i32
+    let oh: u64 = 0u64
+    let ol: u64 = 0u64
+    let eh: u64 = 0u64
+    let el: u64 = 0u64
+    let rc = CoreOs.proc_run_capture(eb, ab, edb, cb, keep_fds, mut code, mut oh, mut ol, mut eh, mut el)
+    if rc != 0i32 {
+        return .Err(cos_err("proc_run_capture ${exe}"))
+    }
+    let out_v = cos_take_buf(oh)?
+    let err_v = cos_take_buf(eh)?
+    .Ok(CosProcCapture { code: code, stdout: out_v, stderr: err_v })
+}
+
+pub fn os_vk_lease_create(min_bytes: u64) -> Result<CosVkLease, ba_core.Error> needs { CoreOs } {
+    let handle: u64 = 0u64
+    let mfd: i32 = -1i32
+    let sfd: i32 = -1i32
+    let alloc: u64 = 0u64
+    let uuid = Vec.filled<u8>(16u64, 0u8)
+    let rc = CoreOs.vk_lease_create(min_bytes, mut handle, mut mfd, mut sfd, mut alloc, mut uuid)
+    if rc != 0i32 {
+        return .Err(cos_err("vk_lease_create"))
+    }
+    .Ok(CosVkLease { handle: handle, mem_fd: mfd, sem_fd: sfd, alloc_bytes: alloc, uuid: uuid })
+}
+
+pub fn os_vk_lease_upload_and_signal(
+    handle: u64,
+    data: [u8],
+    offset: u64,
+    signal_value: u64,
+) -> Result<(), ba_core.Error> needs { CoreOs } {
+    let rc = CoreOs.vk_lease_upload_and_signal(handle, data, offset, signal_value)
+    if rc != 0i32 {
+        return .Err(cos_err("vk_lease_upload_and_signal"))
+    }
+    .Ok(())
+}
+
+pub fn os_vk_lease_signal(handle: u64, signal_value: u64) -> Result<(), ba_core.Error> needs { CoreOs } {
+    let rc = CoreOs.vk_lease_signal(handle, signal_value)
+    if rc != 0i32 {
+        return .Err(cos_err("vk_lease_signal"))
+    }
+    .Ok(())
+}
+
+pub fn os_vk_lease_destroy(handle: u64) -> Result<(), ba_core.Error> needs { CoreOs } {
+    let rc = CoreOs.vk_lease_destroy(handle)
+    if rc != 0i32 {
+        return .Err(cos_err("vk_lease_destroy"))
+    }
+    .Ok(())
+}
+
+pub fn os_metal_lease_create(min_bytes: u64) -> Result<CosMetalLease, ba_core.Error> needs { CoreOs } {
+    let handle: u64 = 0u64
+    let fd: i32 = -1i32
+    let alloc: u64 = 0u64
+    let registry_id: u64 = 0u64
+    let rc = CoreOs.metal_lease_create(min_bytes, mut handle, mut fd, mut alloc, mut registry_id)
+    if rc != 0i32 {
+        return .Err(cos_err("metal_lease_create"))
+    }
+    .Ok(CosMetalLease { handle: handle, fd: fd, alloc_bytes: alloc, registry_id: registry_id })
+}
+
+pub fn os_metal_lease_write(handle: u64, data: [u8], offset: u64) -> Result<(), ba_core.Error> needs { CoreOs } {
+    let rc = CoreOs.metal_lease_write(handle, data, offset)
+    if rc != 0i32 {
+        return .Err(cos_err("metal_lease_write"))
+    }
+    .Ok(())
+}
+
+pub fn os_metal_lease_destroy(handle: u64) -> Result<(), ba_core.Error> needs { CoreOs } {
+    let rc = CoreOs.metal_lease_destroy(handle)
+    if rc != 0i32 {
+        return .Err(cos_err("metal_lease_destroy"))
+    }
+    .Ok(())
+}
+
+pub fn os_metal_shared_event_wait(event_ptr: u64, value: u64) -> Result<(), ba_core.Error> needs { CoreOs } {
+    let rc = CoreOs.metal_shared_event_wait(event_ptr, value)
+    if rc != 0i32 {
+        return .Err(cos_err("metal_shared_event_wait"))
+    }
+    .Ok(())
+}
+
+pub fn os_fd_dup_cloexec(fd: i32) -> Result<i32, ba_core.Error> needs { CoreOs } {
+    let nfd = CoreOs.fd_dup_cloexec(fd)
+    if nfd < 0i32 {
+        return .Err(cos_err("fd_dup_cloexec"))
+    }
+    .Ok(nfd)
+}
+
+pub fn os_fd_close(fd: i32) -> Result<(), ba_core.Error> needs { CoreOs } {
+    let rc = CoreOs.fd_close(fd)
+    if rc != 0i32 {
+        return .Err(cos_err("fd_close"))
+    }
+    .Ok(())
+}
+
+pub fn os_is_executable(path: str) -> bool needs { CoreOs } {
+    CoreOs.is_executable(std.bytes.of_str(path)) != 0i32
+}
+
+pub fn os_write_owner_only(path: str, data: [u8]) -> Result<(), ba_core.Error> needs { CoreOs } {
+    let pb = std.bytes.of_str(path)
+    let rc = CoreOs.write_owner_only(pb, data)
+    if rc != 0i32 {
+        return .Err(cos_err("write_owner_only ${path}"))
+    }
+    .Ok(())
+}
+
+pub fn os_mkdir_owner_only(path: str) -> Result<(), ba_core.Error> needs { CoreOs } {
+    let pb = std.bytes.of_str(path)
+    let rc = CoreOs.mkdir_owner_only(pb)
+    if rc != 0i32 {
+        return .Err(cos_err("mkdir_owner_only ${path}"))
+    }
+    .Ok(())
+}
+
+pub fn os_replace_file(from_path: str, to_path: str) -> Result<(), ba_core.Error> needs { CoreOs } {
+    let fb = std.bytes.of_str(from_path)
+    let tb = std.bytes.of_str(to_path)
+    let rc = CoreOs.replace_file(fb, tb)
+    if rc != 0i32 {
+        return .Err(cos_err("replace_file ${from_path} -> ${to_path}"))
+    }
+    .Ok(())
+}
+
+pub fn os_mkdtemp(prefix: str) -> Result<str, ba_core.Error> needs { CoreOs } {
+    let pb = std.bytes.of_str(prefix)
+    let cap = pb.len() + 6u64
+    let buf = Vec.filled<u8>(cap, 0u8)
+    let n = CoreOs.mkdtemp(pb, mut buf)
+    if n < 0i64 {
+        return .Err(cos_err("mkdtemp ${prefix}"))
+    }
+    .Ok(std.Vec.into_str_lossy(buf))
+}
+
+pub fn os_usable_device_node(path: str, major: u32, minor: u32) -> bool needs { CoreOs } {
+    CoreOs.usable_device_node(std.bytes.of_str(path), major, minor) != 0i32
+}
+
+pub fn os_file_mtime_size(path: str) -> Result<(u64, u64), ba_core.Error> needs { CoreOs } {
+    let pb = std.bytes.of_str(path)
+    let mtime: u64 = 0u64
+    let size: u64 = 0u64
+    let rc = CoreOs.file_mtime_size(pb, mut mtime, mut size)
+    if rc != 0i32 {
+        return .Err(cos_err("file_mtime_size ${path}"))
+    }
+    .Ok((mtime, size))
+}
+
+pub fn os_pid() -> u64 needs { CoreOs } {
+    CoreOs.pid()
+}
+
+pub fn os_sleep_ms(ms: u64) needs { CoreOs } {
+    CoreOs.sleep_ms(ms)
+}
+
+pub fn os_monotonic_ns() -> u64 needs { CoreOs } {
+    CoreOs.monotonic_ns()
+}
+
+pub fn os_unix_ns() -> u64 needs { CoreOs } {
+    CoreOs.unix_ns()
+}
+
+pub fn os_host_arch() -> i32 needs { CoreOs } {
+    CoreOs.host_arch()
+}
+
+pub fn os_cp_hook_install(cb: u64, ctx: u64) needs { CoreOs } {
+    CoreOs.cp_hook_install(cb, ctx)
+}
+
+pub fn os_cp_hook_is_installed() -> bool needs { CoreOs } {
+    CoreOs.cp_hook_is_installed() != 0i32
+}
+
+pub fn os_cp_hook_call(op: u32, input: [u8]) -> Result<Option<(i32, Vec<u8>)>, ba_core.Error> needs { CoreOs } {
+    let bh: u64 = 0u64
+    let bl: u64 = 0u64
+    let rc_out: i32 = 0i32
+    let st = CoreOs.cp_hook_call(op, input, mut bh, mut bl, mut rc_out)
+    if st < 0i32 {
+        return .Err(cos_err("cp_hook_call"))
+    }
+    if st == 1i32 {
+        return .Ok(.None)
+    }
+    let out_v = cos_take_buf(bh)?
+    let pair = (rc_out, out_v)
+    .Ok(.Some(pair))
+}
+
+pub fn os_slot_load(slot: u32) -> Result<u64, ba_core.Error> needs { CoreOs } {
+    if slot >= 64u32 {
+        return .Err(ba_core.err("slot index out of range"))
+    }
+    .Ok(CoreOs.slot_load(slot))
+}
+
+pub fn os_slot_store(slot: u32, val: u64) -> Result<(), ba_core.Error> needs { CoreOs } {
+    if slot >= 64u32 {
+        return .Err(ba_core.err("slot index out of range"))
+    }
+    CoreOs.slot_store(slot, val)
+    .Ok(())
+}
+
+pub fn os_slot_cas(slot: u32, expected: u64, desired: u64) -> Result<bool, ba_core.Error> needs { CoreOs } {
+    if slot >= 64u32 {
+        return .Err(ba_core.err("slot index out of range"))
+    }
+    let rc = CoreOs.slot_cas(slot, expected, desired)
+    if rc < 0i32 {
+        return .Err(cos_err("slot_cas"))
+    }
+    .Ok(rc == 1i32)
+}
+
+pub fn os_slot_fetch_add(slot: u32, delta: u64) -> Result<u64, ba_core.Error> needs { CoreOs } {
+    if slot >= 64u32 {
+        return .Err(ba_core.err("slot index out of range"))
+    }
+    .Ok(CoreOs.slot_fetch_add(slot, delta))
+}
+
+pub fn os_flag_alloc(initial: u64) -> u64 needs { CoreOs } {
+    CoreOs.flag_alloc(initial)
+}
+
+pub fn os_flag_load(id: u64) -> u64 needs { CoreOs } {
+    CoreOs.flag_load(id)
+}
+
+pub fn os_flag_store(id: u64, val: u64) needs { CoreOs } {
+    CoreOs.flag_store(id, val)
+}
+
+pub fn os_flag_fetch_add(id: u64, delta: u64) -> u64 needs { CoreOs } {
+    CoreOs.flag_fetch_add(id, delta)
+}
+
+pub fn os_flag_free(id: u64) needs { CoreOs } {
+    CoreOs.flag_free(id)
+}
+
+pub fn os_tls_runtime_dir_set(path: str) -> Result<(), ba_core.Error> needs { CoreOs } {
+    let pb = std.bytes.of_str(path)
+    let rc = CoreOs.tls_runtime_dir_set(pb)
+    if rc != 0i32 {
+        return .Err(cos_err("tls_runtime_dir_set"))
+    }
+    .Ok(())
+}
+
+pub fn os_tls_runtime_dir_clear() needs { CoreOs } {
+    CoreOs.tls_runtime_dir_clear()
+}
+
+pub fn os_tls_runtime_dir_get() -> Option<str> needs { CoreOs } {
+    let probe = Vec.new<u8>()
+    let n = CoreOs.tls_runtime_dir_get(mut probe)
+    if n == 0u64 {
+        return .None
+    }
+    let buf = Vec.filled<u8>(n, 0u8)
+    let _ = CoreOs.tls_runtime_dir_get(mut buf)
+    .Some(std.Vec.into_str_lossy(buf))
+}
+
+pub fn os_clear_error() needs { CoreOs } {
+    CoreOs.error_clear()
+}
+
+pub fn os_last_error_text() -> str needs { CoreOs } {
+    cos_error_text()
+}

@@ -1,0 +1,394 @@
+namespace ba_core.blend_bridge.modifiers
+
+// Decode only the render settings represented by ba-geonodes-gpu.
+// Unsupported options abort this object's stack rather than applying a prefix.
+
+pub struct Wave {
+    pub flag: i64
+    pub startx: f32
+    pub starty: f32
+    pub height: f32
+    pub width: f32
+    pub narrow: f32
+    pub speed: f32
+    pub damp: f32
+    pub falloff: f32
+    pub timeoffs: f32
+    pub lifetime: f32
+    pub defgrp_name: str
+    pub objectcenter: u64
+}
+
+pub fn decode_wave(v: ba_blend.Value) -> Option<Wave> {
+    if v.ty != "WaveModifierData" || v.ptr("texture") != 0u64 {
+        return .None
+    }
+    let flag = v.int("flag")
+    let values = [
+        v.float("startx"),
+        v.float("starty"),
+        v.float("height"),
+        v.float("width"),
+        v.float("narrow"),
+        v.float("speed"),
+        v.float("damp"),
+        v.float("falloff"),
+        v.float("timeoffs"),
+        v.float("lifetime"),
+    ]
+    let i = 0u64
+    while i < values.len() {
+        if !std.f32.is_finite(values[i]) {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(Wave {
+        flag,
+        startx: values[0u64],
+        starty: values[1u64],
+        height: values[2u64],
+        width: values[3u64],
+        narrow: values[4u64],
+        speed: values[5u64],
+        damp: values[6u64],
+        falloff: values[7u64],
+        timeoffs: values[8u64],
+        lifetime: values[9u64],
+        defgrp_name: v.string("defgrp_name").clone(),
+        objectcenter: v.ptr("objectcenter"),
+    })
+}
+
+pub fn decode(
+    file: ba_blend.Blend,
+    owner: ba_blend.Object,
+    mesh: ba_blend.Mesh,
+    m: ba_blend.ModifierSummary,
+) -> Option<ba_core.geonodes.Modifier> {
+    return decode_checked(file, owner, mesh, m).ok()
+}
+
+pub fn decode_checked(
+    file: ba_blend.Blend,
+    owner: ba_blend.Object,
+    mesh: ba_blend.Mesh,
+    m: ba_blend.ModifierSummary,
+) -> Result<ba_core.geonodes.Modifier, str> {
+    let v_opt = file.get(m.old)
+    let .Some(v) = v_opt else {
+        return .Err("${m.kind} is unsupported")
+    }
+    let ty = v.ty
+    let flags = if m.kind == "ARRAY" {
+        v.int("flags")
+    } else {
+        v.int("flag")
+    }
+    match ty {
+        "SubsurfModifierData" => {
+            let subdiv_type = v.int("subdivType")
+            if !((subdiv_type == 0i64 || subdiv_type == 1i64)
+                && (v.int("flags") & (32i64 | 64i64 | 128i64)) == 0i64
+                && v.int("boundary_smooth") == 0i64)
+            {
+                return .Err("SubsurfModifierData option (custom normals or boundary_smooth != ALL) is unsupported")
+            }
+            let levels_opt = m.render_levels
+            let .Some(levels0) = levels_opt else {
+                return .Err("SubsurfModifierData render levels are missing")
+            }
+            let levels = levels0
+            let cap_opt = ba_core.blend_bridge.simplify_subdiv_cap(file)
+            if cap_opt is .Some(cap) {
+                levels = std.num.min(levels, cap)
+            }
+            .Ok(ba_core.geonodes.Modifier.Subsurf(ba_core.geonodes.Subsurf {
+                levels,
+                simple: m.simple,
+            }))
+        }
+        "ArrayModifierData" => {
+            let fit_type = v.int("fit_type")
+            let uv_off = v.floats2("uv_offset")
+            if !((fit_type >= 0i64 && fit_type <= 2i64)
+                && v.ptr("start_cap") == 0u64
+                && v.ptr("end_cap") == 0u64
+                && uv_off[0u64] == 0.0f32
+                && uv_off[1u64] == 0.0f32
+                && (flags & 2i64) == 0i64
+                && (v.int("offset_type") & (~7i64)) == 0i64)
+            {
+                return .Err("ArrayModifierData option (caps, uv_offset, merge_first_last, or non-leading fit) is unsupported")
+            }
+            let offset_type = v.int("offset_type")
+            let constant = if (offset_type & 1i64) != 0i64 {
+                let arr = v.floats3("offset")
+                math.Vec3.new(arr[0u64], arr[1u64], arr[2u64])
+            } else {
+                math.Vec3.ZERO
+            }
+            let relative = if (offset_type & 2i64) != 0i64 {
+                let arr = v.floats3("scale")
+                math.Vec3.new(arr[0u64], arr[1u64], arr[2u64])
+            } else {
+                math.Vec3.ZERO
+            }
+            let offset_ptr = if (offset_type & 4i64) != 0i64 {
+                v.ptr("offset_ob")
+            } else {
+                0u64
+            }
+            let object = if offset_ptr != 0u64 {
+                let owner_opt = file.object_world(owner.old)
+                let .Some(owner_world) = owner_opt else {
+                    return .Err("ArrayModifierData owner transform is unavailable")
+                }
+                let offset_opt = file.object_world(offset_ptr)
+                let .Some(offset_world) = offset_opt else {
+                    return .Err("ArrayModifierData offset object transform is unavailable")
+                }
+                let mat_opt = ba_core.blend_bridge.modifier_geometry.object_offset_matrix(
+                    ba_core.mat4_from_cols_arr(owner_world),
+                    ba_core.mat4_from_cols_arr(offset_world),
+                )
+                let .Some(mat) = mat_opt else {
+                    return .Err("ArrayModifierData offset transform is unsupported")
+                }
+                mat
+            } else {
+                math.Mat4.IDENTITY
+            }
+            let count = if fit_type == 0i64 {
+                let count_opt = m.count
+                let .Some(count0) = count_opt else {
+                    return .Err("ArrayModifierData count is missing")
+                }
+                count0
+            } else {
+                let size_opt = ba_core.blend_bridge.modifier_geometry.bounds_size(mesh)
+                let .Some(size) = size_opt else {
+                    return .Err("ArrayModifierData fit bounds are unsupported")
+                }
+                let length: f32 = if fit_type == 2i64 {
+                    let curve = v.ptr("curve_ob")
+                    let curve_opt = file.object_world(curve)
+                    let .Some(curve_world) = curve_opt else {
+                        return .Err("ArrayModifierData curve transform is unavailable")
+                    }
+                    let matrix = ba_core.mat4_from_cols_arr(curve_world)
+                    let scale = matrix
+                        .transform_vector3(math.Vec3.splat(1.0f32 / std.f32.sqrt(3.0f32)))
+                        .length()
+                    let path_opt = ba_blend.DeformPath.read(file, curve)
+                    let .Some(path) = path_opt else {
+                        return .Err("ArrayModifierData fit curve is unsupported")
+                    }
+                    path.length() * scale
+                } else {
+                    v.float("length")
+                }
+                let fit_opt = ba_core.blend_bridge.modifier_geometry.fit_length_count(
+                    length,
+                    constant.add(relative.mul(size)),
+                    object,
+                    mesh.positions.len(),
+                )
+                let .Some(fit_count) = fit_opt else {
+                    return .Err("ArrayModifierData fit length is unsupported")
+                }
+                fit_count
+            }
+            let merge: Option<f32> = if (flags & 1i64) != 0i64 {
+                .Some(v.float("merge_dist"))
+            } else {
+                .None
+            }
+            .Ok(ba_core.geonodes.Modifier.Array(ba_core.geonodes.Array {
+                count,
+                constant,
+                relative,
+                object,
+                merge,
+            }))
+        }
+        "MirrorModifierData" => {
+            let uv_off = v.floats2("uv_offset")
+            let uv_copy = v.floats2("uv_offset_copy")
+            if !(uv_off[0u64] == 0.0f32
+                && uv_off[1u64] == 0.0f32
+                && uv_copy[0u64] == 0.0f32
+                && uv_copy[1u64] == 0.0f32
+                && (flags & (6i64 | (7i64 << 8i64) | (1i64 << 14i64))) == 0i64)
+            {
+                return .Err("MirrorModifierData option (bisect or uv_offset) is unsupported")
+            }
+            let axes_opt = m.axes
+            let .Some(axes) = axes_opt else {
+                return .Err("MirrorModifierData axes are missing")
+            }
+            let merge: Option<f32> = if (flags & 128i64) == 0i64 {
+                .Some(v.float("tolerance"))
+            } else {
+                .None
+            }
+            .Ok(ba_core.geonodes.Modifier.Mirror(ba_core.geonodes.Mirror {
+                axes,
+                bisect: false,
+                merge,
+            }))
+        }
+        "SolidifyModifierData" => {
+            if !(v.int("mode") == 0i64
+                && (flags & (~(7i64 | 32i64))) == 0i64
+                && v.string("defgrp_name").is_empty()
+                && v.int("mat_ofs") == 0i64
+                && v.int("mat_ofs_rim") == 0i64
+                && v.float("offset_clamp") == 0.0f32)
+            {
+                return .Err("SolidifyModifierData option (complex mode, vertex group, material offset, or clamp) is unsupported")
+            }
+            let thick_opt = m.thickness
+            let .Some(thickness) = thick_opt else {
+                return .Err("SolidifyModifierData thickness is missing")
+            }
+            .Ok(ba_core.geonodes.Modifier.Solidify(ba_core.geonodes.Solidify {
+                thickness,
+                offset: v.float("offset_fac"),
+                rim: (flags & 1i64) != 0i64,
+            }))
+        }
+        "BevelModifierData" => {
+            let val_flags = v.int("val_flags")
+            let profile_type = v.int("profile_type")
+            let lim_flags = v.int("lim_flags")
+            let mat = v.int("mat")
+            let affect_type = v.int("affect_type")
+            let flags_u16 = v.int("flags").to_u16()
+            let profile = v.float("profile")
+            let segments_ok = match m.segments {
+                .Some(s) => s >= 1u32 && s <= 1000u32
+                .None => false
+            }
+            if !(val_flags == 0i64
+                && profile_type == 0i64
+                && (lim_flags == 0i64 || lim_flags == 8i64 || lim_flags == 16i64)
+                && (mat < 0i64 || (lim_flags == 8i64 && affect_type != 0i64))
+                && v.int("miter_inner") == 0i64
+                && (v.int("miter_outer") == 0i64 || v.int("miter_outer") == 2i64)
+                && v.int("vmesh_method") == 0i64
+                && (flags_u16 & (~(4u16 | (1u16 << 13u16) | (1u16 << 15u16)))) == 0u16
+                && profile >= 0.0f32
+                && profile <= 1.0f32
+                && segments_ok)
+            {
+                return .Err("BevelModifierData option is unsupported")
+            }
+            let width_opt = m.width
+            let .Some(width) = width_opt else {
+                return .Err("BevelModifierData width is missing")
+            }
+            let seg_opt = m.segments
+            let .Some(segments) = seg_opt else {
+                return .Err("BevelModifierData segments are missing")
+            }
+            let bevel = if v.field("affect_type") is .Some(_) && affect_type == 0i64 {
+                ba_core.geonodes.Bevel.vertices(width, segments)
+            } else {
+                ba_core.geonodes.Bevel.edges(width, segments)
+            }
+            .Ok(ba_core.geonodes.Modifier.Bevel(bevel))
+        }
+        "DisplaceModifierData" => {
+            if !(v.int("texmapping") == 0i64
+                && v.int("space") == 0i64
+                && v.string("defgrp_name").is_empty())
+            {
+                return .Err("DisplaceModifierData option is unsupported")
+            }
+            let direction = match v.int("direction") {
+                0i64 => ba_core.geonodes.Direction.X
+                1i64 => ba_core.geonodes.Direction.Y
+                2i64 => ba_core.geonodes.Direction.Z
+                3i64 => ba_core.geonodes.Direction.Normal
+                _ => return .Err("DisplaceModifierData option is unsupported")
+            }
+            let tex = if v.ptr("texture") == 0u64 {
+                ba_core.geonodes.Texture.Height {
+                    size: [1u32, 1u32],
+                    pixels: [1.0f32].to_vec(),
+                }
+            } else {
+                let raw_opt = v.follow("texture")
+                let .Some(raw) = raw_opt else {
+                    return .Err("DisplaceModifierData texture is unavailable")
+                }
+                let tex_opt = texture(raw)
+                let .Some(parsed) = tex_opt else {
+                    return .Err("DisplaceModifierData option is unsupported")
+                }
+                parsed
+            }
+            .Ok(ba_core.geonodes.Modifier.Displace(ba_core.geonodes.Displace {
+                direction,
+                texture: tex,
+                strength: v.float("strength"),
+                midlevel: v.float("midlevel"),
+            }))
+        }
+        _ => .Err("${ty} is unsupported")
+    }
+}
+
+// Only local-space procedural inputs with a matching scalar field are
+// representable. Image maps require a separate sampling and UV domain.
+priv fn texture(tex: ba_blend.Value) -> Option<ba_core.geonodes.Texture> {
+    if tex.ty != "Tex"
+        || tex.int("use_nodes") != 0i64
+        || (tex.int("flag") & 1i64) != 0i64
+    {
+        return .None
+    }
+    let names = ["bright", "contrast", "saturation"]
+    let ni = 0u64
+    while ni < 3u64 {
+        if tex.float(names[ni]) != 1.0f32 {
+            return .None
+        }
+        ni += 1u64
+    }
+    let scale = 1.0f32 / tex.float("noisesize")
+    if !std.f32.is_finite(scale) || scale <= 0.0f32 {
+        return .None
+    }
+    match tex.int("type") {
+        1i64 => {
+            let noisedepth = tex.int("noisedepth")
+            if tex.int("noisetype") == 0i64 && noisedepth >= 0i64 && noisedepth <= 30i64 {
+                return .Some(ba_core.geonodes.Texture.Noise {
+                    scale,
+                    detail: noisedepth.to_u32(),
+                    roughness: 0.5f32,
+                })
+            }
+            .None
+        }
+        12i64 => {
+            let w1 = tex.float("vn_w1")
+            let w2 = tex.float("vn_w2")
+            let w3 = tex.float("vn_w3")
+            let w4 = tex.float("vn_w4")
+            if tex.int("vn_distm") == 0i64
+                && tex.int("vn_coltype") == 0i64
+                && w1 == 1.0f32
+                && w2 == 0.0f32
+                && w3 == 0.0f32
+                && w4 == 0.0f32
+            {
+                return .Some(ba_core.geonodes.Texture.Voronoi { scale })
+            }
+            .None
+        }
+        _ => .None,
+    }
+}

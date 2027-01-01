@@ -1,0 +1,403 @@
+namespace ba_core.blend_bridge.linked_shading
+
+// Shading samples for library overrides whose action lives entirely in the
+// linked file. No local Action block exists to trigger the ordinary shutter
+// sampler. Evaluate through the same rig and constraint APIs, including
+// local attachments, and compute normals on the defining polygon mesh.
+
+priv fn id(old: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let bits = old
+    let i = 0u64
+    while i < 8u64 {
+        let sh = i * 8u64
+        out[i] = ((bits >> sh) & 0xffu64).to_u8()
+        i = i + 1u64
+    }
+    return out
+}
+
+priv fn ls_first16(hash: [u8; 32]) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let i = 0u64
+    while i < 16u64 {
+        out[i] = hash[i]
+        i = i + 1u64
+    }
+    return out
+}
+
+priv fn ls_affine_eq(a: [f32; 12], b: [f32; 12]) -> bool {
+    let i = 0u64
+    while i < 12u64 {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    return true
+}
+
+priv fn ls_same_points(a: Vec<[f32; 3]>, b: Vec<[f32; 3]>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        let pa = a[i]
+        let pb = b[i]
+        if pa[0] != pb[0] || pa[1] != pb[1] || pa[2] != pb[2] {
+            return false
+        }
+        i = i + 1u64
+    }
+    return true
+}
+
+pub fn stage(file: ba_blend.Blend, dir: str, mut scene: ba_scene_graph.Scene) -> Option<()> needs { std.sys.Fs, ba_core.CoreOs } {
+    let shutter = scene.render.shutter
+    if shutter[0] >= shutter[1] {
+        return .None
+    }
+    if file.libraries().len() == 0u64 {
+        return .None
+    }
+    if file.actions().len() > 0u64 {
+        return .None
+    }
+    let has_linked_action = false
+    let ids = file.ids("ID")
+    let ii = 0u64
+    while ii < ids.len() {
+        let v = ids[ii]
+        if std.text.starts_with(v.string("name"), "AC") && v.ptr("lib") != 0u64 {
+            has_linked_action = true
+        }
+        ii = ii + 1u64
+    }
+    if !has_linked_action {
+        return .None
+    }
+    let sc_opt: Option<ba_blend.Value> = .None
+    let globs = file.ids("GLOB")
+    if globs.len() > 0u64 {
+        if globs[0u64].follow("curscene") is .Some(cur) {
+            sc_opt = .Some(cur)
+        }
+    }
+    if sc_opt is .None {
+        let scs = file.ids("SC")
+        if scs.len() > 0u64 {
+            sc_opt = .Some(scs[0u64])
+        }
+    }
+    let .Some(sc) = sc_opt else {
+        return .None
+    }
+    let .Some(members) = ba_core.blend_bridge.members(sc) else {
+        return .None
+    }
+    let subframe = sc.float("r.subframe")
+    let objects = file.objects()
+    let has_member_mesh = false
+    let om = 0u64
+    while om < objects.len() {
+        let o = objects[om]
+        if o.ty == ba_blend.ObjectType.Mesh && members.contains(o.old) {
+            if file.get(o.data) is .Some(m) {
+                if m.ty_eq("ID") {
+                    has_member_mesh = true
+                }
+            }
+        }
+        om = om + 1u64
+    }
+    if !has_member_mesh {
+        return .None
+    }
+    let offsets = ba_core.blend_bridge.motion_samples.sample_offsets(shutter, 1u64)
+    let center_opt: Option<u64> = .None
+    let ofi = 0u64
+    while ofi < offsets.len() {
+        if offsets[ofi] == 0.0f32 {
+            center_opt = .Some(ofi)
+            break
+        }
+        ofi = ofi + 1u64
+    }
+    let .Some(center) = center_opt else {
+        return .None
+    }
+    let frames: Vec<(Map<ba_scene_graph.IdKey16, ba_scene_graph.Entity>, Map<u64, Vec<[f32; 3]>>, std.BTreeMap<u64, ba_blend.Mesh>)> = Vec.new<(Map<ba_scene_graph.IdKey16, ba_scene_graph.Entity>, Map<u64, Vec<[f32; 3]>>, std.BTreeMap<u64, ba_blend.Mesh>)>()
+    let offset_i = 0u64
+    while offset_i < offsets.len() {
+        let offset = offsets[offset_i]
+        let actors = objects.clone()
+        let frame = scene.frame.to_f32() + subframe + offset
+        let influences = ba_core.blend_bridge.animation.sample(file, mut actors, frame)
+        let rig = ba_core.blend_bridge.rigs.evaluate(file, dir, actors.view_of(), frame)
+        let sample = ba_core.scene.default_scene()
+        let ai = 0u64
+        while ai < actors.len() {
+            let o = actors[ai]
+            if members.contains(o.old) {
+                let eid = id(o.old)
+                let entity = ba_scene_graph.Entity.new(eid)
+                entity.transform = ba_core.blend_bridge.world_transform(o)
+                if o.ty == ba_blend.ObjectType.Mesh {
+                    entity.geometry = id(o.data)
+                }
+                sample.entities.insert(ba_core.id_key(eid), move entity)
+            }
+            ai = ai + 1u64
+        }
+        let _ = ba_core.blend_bridge.constraints.solve(file, mut sample, rig.poses, influences, { v => id(v) })
+        frames.push((move sample.entities, move rig.skins, move rig.linked))
+        offset_i = offset_i + 1u64
+    }
+    let data = Vec.new<u8>()
+    data.push_bytes(b"BAMOT001")
+    data.push_u32_le(scene.frame.to_u32())
+    let subframe_bytes = ba_core.blend_bridge.geometry.color_bytes(subframe)
+    data.push_bytes(subframe_bytes)
+    data.push_u32_le(offsets.len().to_u32())
+    let fps_ratio = scene.fps[1].to_f32() / scene.fps[0].to_f32()
+    let oi2 = 0u64
+    while oi2 < offsets.len() {
+        let t = offsets[oi2]
+        let tb = ba_core.blend_bridge.geometry.color_bytes(t * fps_ratio)
+        data.push_bytes(tb)
+        oi2 = oi2 + 1u64
+    }
+    let pos = data.len()
+    data.push_u32_le(0u32)
+    let count = 0u32
+    let names = Set.new<str>()
+    let obj_i = 0u64
+    while obj_i < objects.len() {
+        let obj = objects[obj_i]
+        if !(obj.ty == ba_blend.ObjectType.Mesh && members.contains(obj.old)) {
+            obj_i = obj_i + 1u64
+            continue
+        }
+        if obj.name.len() == 0u64 || !names.insert(obj.name.clone()) {
+            return .None
+        }
+        let .Some(obj_val) = file.get(obj.old) else {
+            return .None
+        }
+        let settings = ba_core.blend_bridge.light_settings.properties(obj_val, "cycles")
+        let skip_blur = match ba_core.blend_bridge.light_settings.number(settings, "use_motion_blur") {
+            .Some(v) => v == 0.0f32
+            .None => false
+        }
+        let steps_bad = match ba_core.blend_bridge.light_settings.number(settings, "motion_steps") {
+            .Some(v) => v != 1.0f32
+            .None => false
+        }
+        if skip_blur || steps_bad {
+            obj_i = obj_i + 1u64
+            continue
+        }
+        let key = ba_core.id_key(id(obj.old))
+        let poses = Vec.with_capacity<[f32; 12]>(frames.len())
+        let fi = 0u64
+        while fi < frames.len() {
+            match frames[fi].0.get_view(key) {
+                .Some(ent) => poses.push(ent.transform)
+                .None => return .None
+            }
+            fi = fi + 1u64
+        }
+        let moving = false
+        let pi = 0u64
+        while pi < poses.len() {
+            if !ls_affine_eq(poses[pi], poses[center]) {
+                moving = true
+                break
+            }
+            pi = pi + 1u64
+        }
+        let bad_matrix = false
+        let mi = 0u64
+        while mi < poses.len() {
+            let m4 = ba_core.blend_bridge.matrix(poses[mi])
+            if !m4.is_finite() || std.f32.abs(m4.determinant()) < 1e-8f32 {
+                bad_matrix = true
+                break
+            }
+            mi = mi + 1u64
+        }
+        if bad_matrix {
+            obj_i = obj_i + 1u64
+            continue
+        }
+        let uncertified = false
+        let wi = 0u64
+        while wi + 1u64 < poses.len() {
+            if !ba_core.blend_bridge.motion_samples.certifies(poses[wi], poses[wi + 1u64]) {
+                uncertified = true
+                break
+            }
+            wi = wi + 1u64
+        }
+        if uncertified {
+            obj_i = obj_i + 1u64
+            continue
+        }
+        let deform = Vec.new<[f32; 3]>()
+        let normals = Vec.new<[f32; 3]>()
+        let use_deform = match ba_core.blend_bridge.light_settings.number(settings, "use_deform_motion") {
+            .Some(v) => v != 0.0f32
+            .None => true
+        }
+        let arm_only = false
+        if use_deform {
+            let visible_count = 0u64
+            let all_arm = true
+            let md = 0u64
+            while md < obj.modifiers.len() {
+                if obj.modifiers[md].show_render {
+                    visible_count = visible_count + 1u64
+                    if obj.modifiers[md].kind != "ARMATURE" {
+                        all_arm = false
+                    }
+                }
+                md = md + 1u64
+            }
+            arm_only = visible_count == 1u64 && all_arm
+        }
+        if arm_only {
+            let mesh_opt = frames[center].2.get_cloned(obj.data)
+            if mesh_opt is .Some(mesh_in) {
+                let base_opt = frames[center].1.lookup(obj.old)
+                if base_opt is .Some(base_vec) {
+                    let differs = false
+                    let sfi = 0u64
+                    while sfi < frames.len() {
+                        match frames[sfi].1.lookup(obj.old) {
+                            .Some(v) => {
+                                if !ls_same_points(v, base_vec) {
+                                    differs = true
+                                }
+                            }
+                            .None => differs = true
+                        }
+                        sfi = sfi + 1u64
+                    }
+                    if differs {
+                        let mesh = mesh_in.clone()
+                        mesh.normals = Vec.new<[f32; 3]>()
+                        mesh.custom_normals = .None
+                        let dfi = 0u64
+                        while dfi < frames.len() {
+                            let .Some(points) = frames[dfi].1.lookup(obj.old) else {
+                                return .None
+                            }
+                            if points.len() == 0u64 || points.len() != mesh.positions.len() {
+                                return .None
+                            }
+                            mesh.positions = points.clone()
+                            let slots = Vec.new<[u8; 16]>()
+                            slots.push([1u8; 16])
+                            let shaded = match ba_core.blend_bridge.geometry.lower(mesh, move slots) {
+                                .Ok(s) => s
+                                .Err(_) => return .None
+                            }
+                            if !shaded.corner_normals && shaded.normals.len() == points.len() {
+                                let nli = 0u64
+                                while nli < shaded.normals.len() {
+                                    normals.push(shaded.normals[nli])
+                                    nli = nli + 1u64
+                                }
+                            }
+                            let dpi = 0u64
+                            while dpi < points.len() {
+                                deform.push(points[dpi])
+                                dpi = dpi + 1u64
+                            }
+                            dfi = dfi + 1u64
+                        }
+                    }
+                }
+            }
+        }
+        if !moving && deform.len() == 0u64 {
+            obj_i = obj_i + 1u64
+            continue
+        }
+        count = count + 1u32
+        data.push_u32_le(obj.name.len().to_u32())
+        data.push_str(obj.name)
+        let has_normals = normals.len() > 0u64 && normals.len() == deform.len()
+        let flags: u8 = 0u8
+        if moving {
+            flags = flags | 1u8
+        }
+        if deform.len() > 0u64 {
+            flags = flags | 2u8
+        }
+        if has_normals {
+            flags = flags | 4u8
+        }
+        data.push_byte(flags)
+        data.push_byte(1u8)
+        let ck = 0u64
+        while ck < 12u64 {
+            let cb = ba_core.blend_bridge.geometry.color_bytes(poses[center][ck])
+            data.push_bytes(cb)
+            ck = ck + 1u64
+        }
+        if moving {
+            let pi2 = 0u64
+            while pi2 < poses.len() {
+                let pk = 0u64
+                while pk < 12u64 {
+                    let pb = ba_core.blend_bridge.geometry.color_bytes(poses[pi2][pk])
+                    data.push_bytes(pb)
+                    pk = pk + 1u64
+                }
+                pi2 = pi2 + 1u64
+            }
+        }
+        if deform.len() > 0u64 {
+            let per_step = (deform.len() / offsets.len()).to_u32()
+            data.push_u32_le(per_step)
+            let dk = 0u64
+            while dk < deform.len() {
+                let dp = deform[dk]
+                let x0 = ba_core.blend_bridge.geometry.color_bytes(dp[0])
+                let x1 = ba_core.blend_bridge.geometry.color_bytes(dp[1])
+                let x2 = ba_core.blend_bridge.geometry.color_bytes(dp[2])
+                data.push_bytes(x0)
+                data.push_bytes(x1)
+                data.push_bytes(x2)
+                dk = dk + 1u64
+            }
+            if has_normals {
+                let nk = 0u64
+                while nk < normals.len() {
+                    let np = normals[nk]
+                    let n0 = ba_core.blend_bridge.geometry.color_bytes(np[0])
+                    let n1 = ba_core.blend_bridge.geometry.color_bytes(np[1])
+                    let n2 = ba_core.blend_bridge.geometry.color_bytes(np[2])
+                    data.push_bytes(n0)
+                    data.push_bytes(n1)
+                    data.push_bytes(n2)
+                    nk = nk + 1u64
+                }
+            }
+        }
+        obj_i = obj_i + 1u64
+    }
+    if count == 0u32 {
+        return .None
+    }
+    {
+        let dst: [u8] = data.view_of_mut()
+        ba_core.store_u32_le(mut dst, pos, count)
+    }
+    let hash = ba_scene_graph.slab_hash(13u16, 1u16, 1u32, data.len(), data.view_of())
+    scene.assets.insert(ls_first16(hash), move data)
+    return .Some(())
+}

@@ -1,0 +1,295 @@
+namespace ba_core.blend_bridge.camera_light
+
+// Camera and light lowering helpers with Blender's evaluated semantics.
+
+/// The focus object's distance is measured parallel to the optical axis.
+pub fn focus_distance(camera: ba_blend.Camera, world: math.Mat4, focus: Option<math.Mat4>) -> f32 {
+    if camera.use_dof {
+        if focus is .Some(target) {
+            let z3 = math.Vec4.truncate(world.z_axis)
+            if math.Vec3.try_normalize(z3) is .Some(axis) {
+                let d = math.Vec4.sub(world.w_axis, target.w_axis)
+                return std.f32.abs(math.Vec3.dot(math.Vec4.truncate(d), axis))
+            }
+        }
+    }
+    std.f32.max(camera.focus_distance, 0.0f32)
+}
+
+/// The BSG1 importer normalizes emitter strength by the
+/// emitter area. Fold that divisor into the power for unnormalized lights
+/// (Cycles PointLight, SunLight and AreaLight::area, including delta lights).
+pub fn power(light: ba_blend.Light, pose: math.Mat4) -> f32 {
+    let energy = std.f32.max(light.energy, 0.0f32) * std.f32.exp2(light.exposure)
+    if light.normalized {
+        return energy
+    }
+    let area: f32 = 0.0f32
+    if light.ty is .Sun {
+        if light.sun_angle > 0.0f32 {
+            let clamped = std.f32.min(light.sun_angle, std.f32.PI)
+            let s = std.f32.sin(0.5f32 * clamped)
+            area = std.f32.PI * ba_core.powi_f32(s, 2i32)
+        } else {
+            area = 1.0f32
+        }
+    } else if light.ty is .Area {
+        let y: f32 = if light.area_shape_id == 1i32 || light.area_shape_id == 5i32 {
+            light.area_size_y
+        } else {
+            light.area_size_x
+        }
+        let u = math.Vec3.scale(math.Vec4.truncate(pose.x_axis), light.area_size_x)
+        let v = math.Vec3.scale(math.Vec4.truncate(pose.y_axis), y)
+        let a0 = math.Vec3.length(u) * math.Vec3.length(v)
+        if light.area_shape_id == 4i32 || light.area_shape_id == 5i32 {
+            area = a0 * ba_core.FRAC_PI_4_F32
+        } else {
+            area = a0
+        }
+        if area == 0.0f32 {
+            area = 1.0f32
+        }
+    } else {
+        if light.radius == 0.0f32 {
+            area = 4.0f32
+        } else {
+            area = 4.0f32 * std.f32.PI * ba_core.powi_f32(light.radius, 2i32)
+        }
+    }
+    energy * area
+}
+
+priv fn cml_mat4_col(m: math.Mat4, i: u64) -> math.Vec4 {
+    if i == 0u64 {
+        return m.x_axis
+    }
+    if i == 1u64 {
+        return m.y_axis
+    }
+    if i == 2u64 {
+        return m.z_axis
+    }
+    m.w_axis
+}
+
+priv fn cml_vec4_comp(v: math.Vec4, i: u64) -> f32 {
+    if i == 0u64 {
+        return v.x
+    }
+    if i == 1u64 {
+        return v.y
+    }
+    if i == 2u64 {
+        return v.z
+    }
+    v.w
+}
+
+priv fn cml_stage_matrix(mut record: Vec<u8>, m: math.Mat4) -> bool {
+    if !math.Mat4.is_finite(m) {
+        return false
+    }
+    if std.f32.abs(math.Mat4.determinant(m)) < 1e-6f32 {
+        return false
+    }
+    let cols: [math.Vec4; 4] = [m.x_axis, m.y_axis, m.z_axis, m.w_axis]
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let col = cols[ci]
+        if std.f32.abs(col.x) > 1e4f32 || std.f32.abs(col.y) > 1e4f32 || std.f32.abs(col.z) > 1e4f32 || std.f32.abs(col.w) > 1e4f32 {
+            return false
+        }
+        ci += 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < 12u64 {
+        let col = cml_mat4_col(m, bi % 4u64)
+        let comp = cml_vec4_comp(col, bi / 4u64)
+        record.push_bytes(ba_core.blend_bridge.geometry.color_bytes(comp))
+        bi += 1u64
+    }
+    true
+}
+
+/// A static Track To on the render camera is evaluated by the depsgraph
+/// even when the saved Euler transform is already close to the target.
+/// Preserve Blender's project/normalize order (constraint.cc::vectomat).
+/// Returns `(owner_old, BACAM001_payload)`.
+priv fn track_to(file: ba_blend.Blend) -> Option<(u64, Vec<u8>)> {
+    let globs = file.ids("GLOB")
+    let scene_opt: Option<ba_blend.Value> = .None
+    if globs.len() > 0u64 {
+        let g0 = globs[0u64]
+        if g0.follow("curscene") is .Some(v) {
+            scene_opt = .Some(v)
+        }
+    }
+    if scene_opt is .None {
+        let scs = file.ids("SC")
+        if scs.len() > 0u64 {
+            scene_opt = .Some(scs[0u64])
+        }
+    }
+    let .Some(scene) = scene_opt else {
+        return .None
+    }
+    let .Some(camera) = scene.follow("camera") else {
+        return .None
+    }
+    let constraints = camera.list("constraints")
+    if constraints.len() == 0u64 {
+        return .None
+    }
+    if constraints.len() > 1u64 {
+        return .None
+    }
+    let c = constraints[0u64]
+    if c.int("type") != 2i64 {
+        return .None
+    }
+    if (c.int("flag") & (4i64 | 512i64)) != 0i64 {
+        return .None
+    }
+    if c.int("ownspace") != 0i64 || c.int("tarspace") != 0i64 {
+        return .None
+    }
+    if c.float("enforce") != 1.0f32 {
+        return .None
+    }
+    let .Some(data0) = c.follow("data") else {
+        return .None
+    }
+    if data0.ty != "bTrackToConstraint" {
+        return .None
+    }
+    let data = data0
+    if !data.string("subtarget").is_empty() {
+        return .None
+    }
+    let .Some(target) = data.follow("tar") else {
+        return .None
+    }
+    if target.old == camera.old {
+        return .None
+    }
+    if target.ptr("constraints.first") != 0u64 {
+        return .None
+    }
+    if camera.ptr("parent") != 0u64 || camera.ptr("adt") != 0u64 {
+        return .None
+    }
+    if target.ptr("parent") != 0u64 || target.ptr("adt") != 0u64 {
+        return .None
+    }
+    let objects = file.objects()
+    let owner_i: i64 = -1i64
+    let aim_i: i64 = -1i64
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        if owner_i < 0i64 && objects[oi].old == camera.old {
+            owner_i = oi.to_i64()
+        }
+        if aim_i < 0i64 && objects[oi].old == target.old {
+            aim_i = oi.to_i64()
+        }
+        oi += 1u64
+    }
+    if owner_i < 0i64 || aim_i < 0i64 {
+        return .None
+    }
+    let owner_u = owner_i.to_u64()
+    let aim_u = aim_i.to_u64()
+    let world = ba_core.mat4_from_cols_arr(objects[owner_u].matrix_world)
+    let target_m = ba_core.mat4_from_cols_arr(objects[aim_u].matrix_world)
+    let r1 = data.int("reserved1")
+    if r1 < 0i64 {
+        return .None
+    }
+    let r2 = data.int("reserved2")
+    if r2 < 0i64 {
+        return .None
+    }
+    let axis = r1.to_u64()
+    let up = r2.to_u64()
+    if axis > 5u64 || up > 2u64 || axis % 3u64 == up {
+        return .None
+    }
+    let diff = math.Vec4.sub(world.w_axis, target_m.w_axis)
+    let .Some(n0) = math.Vec3.try_normalize(math.Vec4.truncate(diff)) else {
+        return .None
+    }
+    let n = if axis < 3u64 {
+        math.Vec3.neg(n0)
+    } else {
+        n0
+    }
+    let axis3 = axis % 3u64
+    let u_vec: math.Vec3 = if (data.int("flags") & 1i64) != 0i64 {
+        math.Vec4.truncate(target_m.z_axis)
+    } else {
+        math.Vec3.Z
+    }
+    let un = math.Vec3.dot(u_vec, n)
+    let nn = math.Vec3.dot(n, n)
+    let proj_raw = math.Vec3.sub(u_vec, math.Vec3.scale(n, un / nn))
+    let .Some(proj) = math.Vec3.try_normalize(proj_raw) else {
+        return .None
+    }
+    let .Some(right) = math.Vec3.try_normalize(math.Vec3.cross(proj, n)) else {
+        return .None
+    }
+    let basis: [math.Vec3; 3] = [math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO]
+    basis[axis3] = n
+    basis[up] = proj
+    let third = 3u64 - axis3 - up
+    if (axis3 + 2u64) % 3u64 == up {
+        basis[third] = right
+    } else {
+        basis[third] = math.Vec3.neg(right)
+    }
+    let cols: [math.Vec4; 4] = [math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO]
+    let bi: u64 = 0u64
+    while bi < 3u64 {
+        let wcol = cml_mat4_col(world, bi)
+        let wlen = math.Vec3.length(math.Vec4.truncate(wcol))
+        cols[bi] = math.Vec3.extend(math.Vec3.scale(basis[bi], wlen), 0.0f32)
+        bi += 1u64
+    }
+    cols[3u64] = cml_mat4_col(world, 3u64)
+    let evaluated = math.Mat4.from_cols(cols[0u64], cols[1u64], cols[2u64], cols[3u64])
+    let owner_name = objects[owner_u].name.clone()
+    let owner_old = objects[owner_u].old
+    if owner_name.is_empty() {
+        return .None
+    }
+    let record = Vec.new<u8>()
+    record.push_bytes(b"BACAM001")
+    record.push_u32_le(owner_name.len().to_u32())
+    record.push_str(owner_name)
+    if !cml_stage_matrix(mut record, world) {
+        return .None
+    }
+    if !cml_stage_matrix(mut record, evaluated) {
+        return .None
+    }
+    .Some((owner_old, record))
+}
+
+/// The active render camera whose static Track To is staged as `BACAM001`.
+/// `constraints::solve` leaves its authored scene transform untouched so the
+/// native worker keeps applying the staged evaluated pose.
+pub fn tracked_camera(file: ba_blend.Blend) -> Option<u64> {
+    if track_to(file) is .Some(pair) {
+        return .Some(pair.0)
+    }
+    .None
+}
+
+pub fn stage_camera(file: ba_blend.Blend, mut scene: ba_scene_graph.Scene) {
+    if track_to(file) is .Some(pair) {
+        let bytes = pair.1
+        let hash = ba_scene_graph.slab_hash(13u16, 1u16, 1u32, bytes.len(), bytes.view_of())
+        scene.assets.insert(ba_core.id_from_slice(hash, 0u64), move bytes)
+    }
+}

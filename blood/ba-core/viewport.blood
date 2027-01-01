@@ -1,0 +1,287 @@
+namespace ba_core.viewport
+
+// Bounded latest-frame hub for remote viewport streaming.
+//
+// Local views continue to consume raw shared-memory frames through
+// LiveRender::recv_timeout. Publishing a frame to this hub encodes a separate
+// PNG and replaces a single latest slot, so a slow network reader can never
+// grow a queue or block the renderer.
+//
+// Pure-Blood adaptation: the shared slot lives in an opaque std.hot shared box
+// addressed by a Copy u64 handle. Cloning a Viewport copies the handle, so all
+// attached readers and the renderer observe the same bounded latest slot
+// without owning a linear field or requiring Clone customization.
+
+/// One encoded progressive frame for remote viewport consumers.
+@derive(Eq)
+pub struct ViewportFrame {
+    pub revision: u64 = 0u64
+    pub samples: u32 = 0u32
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub converged: bool = false
+    pub png: Vec<u8> = []
+}
+
+priv struct VpSource {
+    frame: ba_core.cycles_live.LiveFrame
+    converged: bool
+}
+
+priv struct VpState {
+    readers: u64
+    sequence: u64
+    has_latest: bool
+    source: Option<VpSource>
+    encoded: Option<ViewportFrame>
+    encode_tried: bool
+    encode_failed: bool
+}
+
+priv fn vp_state_new() -> VpState {
+    VpState {
+        readers: 0u64
+        sequence: 0u64
+        has_latest: false
+        source: .None
+        encoded: .None
+        encode_tried: false
+        encode_failed: false
+    }
+}
+
+priv enum VpLookup {
+    Miss
+    Hit { sequence: u64, frame: ViewportFrame }
+    NeedEncode { sequence: u64, frame: ba_core.cycles_live.LiveFrame, converged: bool }
+}
+
+/// One session slot survives renderer restarts. Only readers hold an attached
+/// interest token. The shared-memory reader never waits for compression.
+@derive(Copy)
+pub struct Viewport {
+    priv handle: u64
+    priv interest: bool
+}
+
+pub fn Viewport.new() -> Viewport {
+    Viewport {
+        handle: std.hot.box_new_shared<VpState>(vp_state_new())
+        interest: false
+    }
+}
+
+pub fn Viewport.default() -> Viewport {
+    Viewport.new()
+}
+
+pub fn Viewport.attach(s: Viewport) -> Viewport {
+    let _ = std.hot.try_with_box_mut<VpState, ()>(s.handle, { mut st => {
+        st.readers = ba_core.wrap_add_u64(st.readers, 1u64)
+    }})
+    Viewport {
+        handle: s.handle
+        interest: true
+    }
+}
+
+/// Release this reader viewport's interest so intermediate frames stop staging
+/// once the last attached reader has detached.
+pub fn Viewport.detach(mut s: Viewport) {
+    if !s.interest {
+        return
+    }
+    s.interest = false
+    let _ = std.hot.try_with_box_mut<VpState, ()>(s.handle, { mut st => {
+        if st.readers > 0u64 {
+            st.readers = st.readers - 1u64
+        }
+    }})
+}
+
+pub fn Viewport.release(mut s: Viewport) {
+    s.detach()
+}
+
+/// Retire the shared latest-frame slot after the final session release.
+pub fn Viewport.destroy(s: Viewport) {
+    let _ = std.hot.try_box_drop<VpState>(s.handle)
+}
+
+pub fn Viewport.is_active(s: Viewport) -> bool {
+    if s.interest {
+        return true
+    }
+    match std.hot.try_with_box<VpState, bool>(s.handle, { st => st.readers > 0u64 }) {
+        .Some(v) => v,
+        .None => false,
+    }
+}
+
+pub fn Viewport.sequence(s: Viewport) -> u64 {
+    match std.hot.try_with_box<VpState, u64>(s.handle, { st => st.sequence }) {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+}
+
+pub fn Viewport.stage(s: Viewport, frame: ba_core.cycles_live.LiveFrame, converged: bool) {
+    let _ = std.hot.try_with_box_mut<VpState, ()>(s.handle, { mut st => {
+        st.sequence = ba_core.wrap_add_u64(st.sequence, 1u64)
+        let rgba = ba_core.cycles_live.LiveFrame {
+            revision: frame.revision
+            samples_done: frame.samples_done
+            width: frame.width
+            height: frame.height
+            elapsed_ms: frame.elapsed_ms
+            rgba8: frame.rgba8.clone()
+            linear: Vec.new<[f32; 4]>()
+        }
+        st.has_latest = true
+        st.source = .Some(VpSource { frame: rgba, converged: converged })
+        st.encoded = .None
+        st.encode_tried = false
+        st.encode_failed = false
+    }})
+}
+
+/// Supply a frame from an external producer.
+pub fn Viewport.publish(s: Viewport, frame: ba_core.cycles_live.LiveFrame, converged: bool) -> Result<(), ba_core.Error> {
+    let event = encode(frame, converged)?
+    let stored = std.hot.try_with_box_mut<VpState, ()>(s.handle, { mut st => {
+        st.sequence = ba_core.wrap_add_u64(st.sequence, 1u64)
+        st.has_latest = true
+        st.source = .None
+        st.encoded = .Some(event.clone())
+        st.encode_tried = true
+        st.encode_failed = false
+    }})
+    match stored {
+        .Some(_) => .Ok(()),
+        .None => .Err(ba_core.err("viewport frame slot is closed")),
+    }
+}
+
+/// Encode at most once per viewed frame, after releasing the slot lock.
+pub fn Viewport.latest(s: Viewport, after: u64) -> Option<(u64, ViewportFrame)> {
+    let lookup = match std.hot.try_with_box_mut<VpState, VpLookup>(s.handle, { mut st => vp_lookup(mut st, after) }) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    match move lookup {
+        .Miss => .None,
+        .Hit { sequence, frame } => .Some((sequence, frame)),
+        .NeedEncode { sequence, frame, converged } => {
+            let encoded = encode(frame, converged)
+            let result_frame: Option<ViewportFrame> = match move encoded {
+                .Ok(f) => .Some(f),
+                .Err(_) => .None,
+            }
+            let ok = result_frame is .Some(_)
+            let _ = std.hot.try_with_box_mut<VpState, ()>(s.handle, { mut st => {
+                vp_store_encoded(mut st, sequence, ok, result_frame.clone())
+            }})
+            match move result_frame {
+                .Some(f) => .Some((sequence, f)),
+                .None => .None,
+            }
+        }
+    }
+}
+
+priv fn vp_lookup(mut st: VpState, after: u64) -> VpLookup {
+    if st.sequence <= after {
+        return .Miss
+    }
+    if !st.has_latest {
+        return .Miss
+    }
+    if st.encode_tried {
+        if st.encode_failed {
+            return .Miss
+        }
+        match st.encoded {
+            .Some(f) => return .Hit { sequence: st.sequence, frame: f.clone() },
+            .None => return .Miss,
+        }
+    }
+    match st.source {
+        .Some(src) => .NeedEncode {
+            sequence: st.sequence
+            frame: src.frame.clone()
+            converged: src.converged
+        },
+        .None => .Miss,
+    }
+}
+
+priv fn vp_store_encoded(mut st: VpState, seq: u64, ok: bool, move frame: Option<ViewportFrame>) {
+    if st.sequence != seq {
+        return
+    }
+    if !st.has_latest {
+        return
+    }
+    if st.encode_tried {
+        return
+    }
+    st.encode_tried = true
+    if !ok {
+        st.encode_failed = true
+        st.encoded = .None
+        return
+    }
+    match move frame {
+        .Some(f) => {
+            st.encode_failed = false
+            st.encoded = .Some(f)
+        }
+        .None => {
+            st.encode_failed = true
+            st.encoded = .None
+        }
+    }
+}
+
+/// Encode a validated progressive frame as a pixel-lossless PNG event.
+///
+/// Converged final frames carry converged=true in the event; both interactive
+/// and final frames are encoded through the pixel-lossless PNG encoder.
+pub fn encode(frame: ba_core.cycles_live.LiveFrame, converged: bool) -> Result<ViewportFrame, ba_core.Error> {
+    if frame.width == 0u32 || frame.height == 0u32 {
+        return .Err(ba_core.err("viewport frame dimensions must be non-zero, got ${frame.width}x${frame.height}"))
+    }
+    let pixels = match ba_core.checked_mul_u64(frame.width.to_u64(), frame.height.to_u64()) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("viewport frame dimensions overflow")),
+    }
+    let expected = match ba_core.checked_mul_u64(pixels, 4u64) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("viewport frame dimensions overflow")),
+    }
+    if frame.rgba8.len() != expected {
+        return .Err(ba_core.err("viewport frame has ${frame.rgba8.len()} RGBA bytes, expected ${expected}"))
+    }
+    let png: Vec<u8> = []
+    if converged {
+        let encoded = ba_core.img_io.encode_png_rgba8(frame.width, frame.height, frame.rgba8)
+        match move encoded {
+            .Ok(v) => png = v,
+            .Err(e) => return .Err(ba_core.ctx(e, "encoding viewport frame PNG")),
+        }
+    } else {
+        let encoded = ba_core.img_io.encode_png_rgba8(frame.width, frame.height, frame.rgba8)
+        match move encoded {
+            .Ok(v) => png = v,
+            .Err(e) => return .Err(ba_core.ctx(e, "encoding viewport frame PNG")),
+        }
+    }
+    .Ok(ViewportFrame {
+        revision: frame.revision
+        samples: frame.samples_done
+        width: frame.width
+        height: frame.height
+        converged: converged
+        png: png
+    })
+}

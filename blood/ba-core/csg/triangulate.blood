@@ -1,0 +1,646 @@
+/// 2D polygon ear clipping and constrained triangulation over the exact `orient2d` predicate.
+namespace ba_core.csg
+
+priv fn triangulation_point_eq(a: Vec2, b: Vec2) -> bool {
+    a.x == b.x && a.y == b.y
+}
+
+priv fn triangulation_points_finite(points: [Vec2]) -> bool {
+    for p in points {
+        if !p.is_finite() { return false }
+    }
+    true
+}
+
+priv fn triangulation_point_on_segment(a: Vec2, b: Vec2, p: Vec2) -> bool {
+    if orient2d(a, b, p) != 0 { return false }
+    let min_x = std.f64.min(a.x, b.x)
+    let max_x = std.f64.max(a.x, b.x)
+    let min_y = std.f64.min(a.y, b.y)
+    let max_y = std.f64.max(a.y, b.y)
+    p.x >= min_x && p.x <= max_x && p.y >= min_y && p.y <= max_y
+}
+
+priv fn triangulation_point_strictly_between(a: Vec2, b: Vec2, p: Vec2) -> bool {
+    if orient2d(a, b, p) != 0 { return false }
+    if triangulation_point_eq(p, a) || triangulation_point_eq(p, b) { return false }
+    let min_x = std.f64.min(a.x, b.x)
+    let max_x = std.f64.max(a.x, b.x)
+    let min_y = std.f64.min(a.y, b.y)
+    let max_y = std.f64.max(a.y, b.y)
+    p.x >= min_x && p.x <= max_x && p.y >= min_y && p.y <= max_y
+}
+
+priv fn triangulation_segments_touch(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    let o1 = orient2d(a, b, c)
+    let o2 = orient2d(a, b, d)
+    let o3 = orient2d(c, d, a)
+    let o4 = orient2d(c, d, b)
+    if o1 == 0 && triangulation_point_on_segment(a, b, c) { return true }
+    if o2 == 0 && triangulation_point_on_segment(a, b, d) { return true }
+    if o3 == 0 && triangulation_point_on_segment(c, d, a) { return true }
+    if o4 == 0 && triangulation_point_on_segment(c, d, b) { return true }
+    let ab_cross = (o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)
+    let cd_cross = (o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0)
+    ab_cross && cd_cross
+}
+
+priv fn triangulation_segments_properly_cross(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    let o1 = orient2d(a, b, c)
+    let o2 = orient2d(a, b, d)
+    let o3 = orient2d(c, d, a)
+    let o4 = orient2d(c, d, b)
+    ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) &&
+        ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))
+}
+
+priv fn triangulation_constraints_overlap_collinear(
+    a: Vec2, b: Vec2, c: Vec2, d: Vec2,
+) -> bool {
+    let o1 = orient2d(a, b, c)
+    let o2 = orient2d(a, b, d)
+    let o3 = orient2d(c, d, a)
+    let o4 = orient2d(c, d, b)
+    if o1 != 0 || o2 != 0 || o3 != 0 || o4 != 0 { return false }
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    if dx.abs() >= dy.abs() {
+        let lo1 = std.f64.min(a.x, b.x)
+        let hi1 = std.f64.max(a.x, b.x)
+        let lo2 = std.f64.min(c.x, d.x)
+        let hi2 = std.f64.max(c.x, d.x)
+        let lo = std.f64.max(lo1, lo2)
+        let hi = std.f64.min(hi1, hi2)
+        hi > lo
+    } else {
+        let lo1 = std.f64.min(a.y, b.y)
+        let hi1 = std.f64.max(a.y, b.y)
+        let lo2 = std.f64.min(c.y, d.y)
+        let hi2 = std.f64.max(c.y, d.y)
+        let lo = std.f64.max(lo1, lo2)
+        let hi = std.f64.min(hi1, hi2)
+        hi > lo
+    }
+}
+
+/// Triangulates the simple polygon `points` in input order (either winding) by ear clipping.
+/// Returns counter-clockwise triangles indexing `points`.
+pub fn triangulate_polygon(points: [Vec2]) -> Vec<[u32; 3]> fails { Error } {
+    let n = points.len()
+    if !triangulation_points_finite(points) { fail Error.NonFinite }
+    if n < 3 { fail Error.InvalidPolygon }
+    for i in 0..n {
+        let a = points[i]
+        let b = points[(i + 1) % n]
+        if triangulation_point_eq(a, b) { fail Error.InvalidPolygon }
+    }
+    let area2 = 0.0
+    for i in 0..n {
+        let a = points[i]
+        let b = points[(i + 1) % n]
+        area2 += a.x * b.y - a.y * b.x
+    }
+    if area2 == 0.0 || !std.f64.is_finite(area2) { fail Error.InvalidPolygon }
+    for i in 0..n {
+        let a = points[i]
+        let b = points[(i + 1) % n]
+        for j in (i + 1)..n {
+            if j == i + 1 || (i == 0 && j == n - 1) { continue }
+            let c = points[j]
+            let d = points[(j + 1) % n]
+            if triangulation_segments_touch(a, b, c, d) { fail Error.InvalidPolygon }
+        }
+    }
+    let remaining: Vec<u32> = Vec.with_capacity(n)
+    if area2 > 0.0 {
+        for i in 0..n { remaining.push(i.to_u32()) }
+    } else {
+        for k in 0..n {
+            remaining.push((n - 1 - k).to_u32())
+        }
+    }
+    let out: Vec<[u32; 3]> = Vec.with_capacity(n - 2)
+    while remaining.len() > 3 {
+        let m = remaining.len()
+        let clipped = false
+        for phase in 0..2 {
+            if clipped { break }
+            let ear: Option<(u32, u32, u32, u64)> = for i in 0..m {
+                let ip = (i + m - 1) % m
+                let inx = (i + 1) % m
+                let ia = remaining[ip]
+                let ib = remaining[i]
+                let ic = remaining[inx]
+                let a = points[ia.to_u64()]
+                let b = points[ib.to_u64()]
+                let c = points[ic.to_u64()]
+                if orient2d(a, b, c) <= 0 { continue }
+                let blocked = for j in 0..m {
+                    if j == ip || j == i || j == inx { continue }
+                    let p = points[remaining[j].to_u64()]
+                    let o0 = orient2d(a, b, p)
+                    let o1 = orient2d(b, c, p)
+                    let o2 = orient2d(c, a, p)
+                    let inside = if phase == 0 {
+                        o0 >= 0 && o1 >= 0 && o2 >= 0
+                    } else {
+                        o0 > 0 && o1 > 0 && o2 > 0
+                    }
+                    if inside { break true }
+                } else { false }
+                if blocked { continue }
+                break .Some((ia, ib, ic, i))
+            } else { .None }
+            if ear is .Some(found) {
+                out.push([found.0, found.1, found.2])
+                let cut = found.3
+                let next_remaining: Vec<u32> = Vec.with_capacity(m - 1)
+                for k in 0..m {
+                    if k != cut { next_remaining.push(remaining[k]) }
+                }
+                remaining = next_remaining
+                clipped = true
+            }
+        }
+        if !clipped { fail Error.InvalidPolygon }
+    }
+    if remaining.len() != 3 { fail Error.InvalidPolygon }
+    let ia = remaining[0]
+    let ib = remaining[1]
+    let ic = remaining[2]
+    let a = points[ia.to_u64()]
+    let b = points[ib.to_u64()]
+    let c = points[ic.to_u64()]
+    if orient2d(a, b, c) <= 0 { fail Error.InvalidPolygon }
+    out.push([ia, ib, ic])
+    out
+}
+
+
+priv fn triangulation_has_edge(tris: Vec<[u32; 3]>, a: u32, b: u32) -> bool {
+    for i in 0..tris.len() {
+        let tri = tris[i]
+        if tri[0] == a && tri[1] == b { return true }
+        if tri[1] == a && tri[2] == b { return true }
+        if tri[2] == a && tri[0] == b { return true }
+        if tri[0] == b && tri[1] == a { return true }
+        if tri[1] == b && tri[2] == a { return true }
+        if tri[2] == b && tri[0] == a { return true }
+    }
+    false
+}
+
+priv fn triangulation_find_containing(
+    points: [Vec2],
+    tris: Vec<[u32; 3]>,
+    p: Vec2,
+) -> Option<(u64, i32, i32, i32)> {
+    for t in 0..tris.len() {
+        let tri = tris[t]
+        let a = points[tri[0].to_u64()]
+        let b = points[tri[1].to_u64()]
+        let c = points[tri[2].to_u64()]
+        let o0 = orient2d(a, b, p)
+        let o1 = orient2d(b, c, p)
+        let o2 = orient2d(c, a, p)
+        if o0 >= 0 && o1 >= 0 && o2 >= 0 {
+            return .Some((t, o0, o1, o2))
+        }
+    }
+    .None
+}
+
+priv fn triangulation_neighbor_across(
+    tris: Vec<[u32; 3]>,
+    skip: u64,
+    u: u32,
+    v: u32,
+) -> Option<(u64, u32)> {
+    for t in 0..tris.len() {
+        if t == skip { continue }
+        let tr = tris[t]
+        let has_u = tr[0] == u || tr[1] == u || tr[2] == u
+        let has_v = tr[0] == v || tr[1] == v || tr[2] == v
+        if !has_u || !has_v { continue }
+        let third = if tr[0] != u && tr[0] != v {
+            tr[0]
+        } else if tr[1] != u && tr[1] != v {
+            tr[1]
+        } else {
+            tr[2]
+        }
+        return .Some((t, third))
+    }
+    .None
+}
+
+priv fn triangulation_lex_less(a: Vec2, b: Vec2) -> bool {
+    if a.x != b.x { a.x < b.x } else { a.y < b.y }
+}
+
+priv fn triangulation_hull_indices(points: [Vec2]) -> Vec<u32> {
+    let n = points.len()
+    let order: Vec<u32> = []
+    for i in 0..n { order.push(i.to_u32()) }
+    for i in 1..n {
+        let cur = order[i]
+        let cp = points[cur.to_u64()]
+        let j = i
+        while j > 0 {
+            let prev = order[j - 1]
+            if !triangulation_lex_less(cp, points[prev.to_u64()]) { break }
+            order[j] = prev
+            j -= 1
+        }
+        order[j] = cur
+    }
+    let lower: Vec<u32> = []
+    for k in 0..n {
+        let idx = order[k]
+        while lower.len() >= 2 {
+            let a = lower[lower.len() - 2]
+            let b = lower[lower.len() - 1]
+            if orient2d(points[a.to_u64()], points[b.to_u64()], points[idx.to_u64()]) < 0 {
+                lower.pop() ?? 0u32
+            } else {
+                break
+            }
+        }
+        lower.push(idx)
+    }
+    let upper: Vec<u32> = []
+    let k = n
+    while k > 0 {
+        k -= 1
+        let idx = order[k]
+        while upper.len() >= 2 {
+            let a = upper[upper.len() - 2]
+            let b = upper[upper.len() - 1]
+            if orient2d(points[a.to_u64()], points[b.to_u64()], points[idx.to_u64()]) < 0 {
+                upper.pop() ?? 0u32
+            } else {
+                break
+            }
+        }
+        upper.push(idx)
+    }
+    let hull: Vec<u32> = []
+    for i in 0..(lower.len() - 1) { hull.push(lower[i]) }
+    for i in 0..(upper.len() - 1) { hull.push(upper[i]) }
+    hull
+}
+
+priv fn triangulation_hull_area2(points: [Vec2], hull: Vec<u32>) -> f64 {
+    let h = hull.len()
+    let area = 0.0
+    for i in 0..h {
+        let a = points[hull[i].to_u64()]
+        let b = points[hull[(i + 1) % h].to_u64()]
+        area += a.x * b.y - a.y * b.x
+    }
+    area
+}
+
+priv fn triangulation_build_initial(points: [Vec2]) -> Vec<[u32; 3]> fails { Error } {
+    let n = points.len()
+    let hull = triangulation_hull_indices(points)
+    if hull.len() < 3 { fail Error.TriangulationFailed }
+    let area2 = triangulation_hull_area2(points, hull)
+    if !(area2 > 0.0) || !std.f64.is_finite(area2) { fail Error.TriangulationFailed }
+    let hull_mark = Vec.filled(n, 0u8)
+    for i in 0..hull.len() { hull_mark[hull[i].to_u64()] = 1 }
+    let tris: Vec<[u32; 3]> = []
+    let remaining = hull.clone()
+    while remaining.len() > 3 {
+        let m = remaining.len()
+        let ear: Option<(u32, u32, u32, u64)> = for i in 0..m {
+            let ip = (i + m - 1) % m
+            let inx = (i + 1) % m
+            let prev = remaining[ip]
+            let cur = remaining[i]
+            let next = remaining[inx]
+            let pa = points[prev.to_u64()]
+            let pb = points[cur.to_u64()]
+            let pc = points[next.to_u64()]
+            if orient2d(pa, pb, pc) <= 0 { continue }
+            let blocked = for j in 0..m {
+                if j == ip || j == i || j == inx { continue }
+                let p = points[remaining[j].to_u64()]
+                let o0 = orient2d(pa, pb, p)
+                let o1 = orient2d(pb, pc, p)
+                let o2 = orient2d(pc, pa, p)
+                if o0 >= 0 && o1 >= 0 && o2 >= 0 { break true }
+            } else { false }
+            if blocked { continue }
+            break .Some((prev, cur, next, i))
+        } else { .None }
+        let found = ear ?? (std.u32.MAX, std.u32.MAX, std.u32.MAX, std.u64.MAX)
+        if found.3 == std.u64.MAX { fail Error.TriangulationFailed }
+        tris.push([found.0, found.1, found.2])
+        let next_remaining: Vec<u32> = Vec.with_capacity(m - 1)
+        for k in 0..m {
+            if k != found.3 { next_remaining.push(remaining[k]) }
+        }
+        remaining = next_remaining
+    }
+    let ra = remaining[0]
+    let rb = remaining[1]
+    let rc = remaining[2]
+    if orient2d(points[ra.to_u64()], points[rb.to_u64()], points[rc.to_u64()]) <= 0 {
+        fail Error.TriangulationFailed
+    }
+    tris.push([ra, rb, rc])
+    for i in 0..n {
+        if hull_mark[i] != 0 { continue }
+        let p = points[i]
+        let pid = i.to_u32()
+        let containing = triangulation_find_containing(points, tris, p)
+        let (tidx, o0, o1, o2) = containing ?? (std.u64.MAX, 0, 0, 0)
+        if tidx == std.u64.MAX { fail Error.TriangulationFailed }
+        let tri = tris[tidx]
+        let zeros = (if o0 == 0 { 1u64 } else { 0u64 }) +
+            (if o1 == 0 { 1u64 } else { 0u64 }) +
+            (if o2 == 0 { 1u64 } else { 0u64 })
+        if zeros >= 2 { fail Error.TriangulationFailed }
+        if zeros == 0 {
+            let next: Vec<[u32; 3]> = Vec.with_capacity(tris.len() + 2)
+            for k in 0..tris.len() {
+                if k != tidx { next.push(tris[k]) }
+            }
+            next.push([tri[0], tri[1], pid])
+            next.push([tri[1], tri[2], pid])
+            next.push([tri[2], tri[0], pid])
+            tris = next
+        } else {
+            let u = if o0 == 0 { tri[0] } else if o1 == 0 { tri[1] } else { tri[2] }
+            let v = if o0 == 0 { tri[1] } else if o1 == 0 { tri[2] } else { tri[0] }
+            let w = if o0 == 0 { tri[2] } else if o1 == 0 { tri[0] } else { tri[1] }
+            let neighbor = triangulation_neighbor_across(tris, tidx, u, v)
+            let found_nb = neighbor ?? (std.u64.MAX, u)
+            if found_nb.0 == std.u64.MAX { fail Error.TriangulationFailed }
+            let nidx = found_nb.0
+            let z = found_nb.1
+            let next: Vec<[u32; 3]> = Vec.with_capacity(tris.len() + 2)
+            for k in 0..tris.len() {
+                if k != tidx && k != nidx { next.push(tris[k]) }
+            }
+            next.push([u, pid, w])
+            next.push([pid, v, w])
+            next.push([v, pid, z])
+            next.push([pid, u, z])
+            tris = next
+        }
+    }
+    tris
+}
+
+priv fn triangulation_less_along(a: Vec2, b: Vec2, p: Vec2, q: Vec2) -> bool {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    if dx.abs() >= dy.abs() {
+        if dx >= 0.0 { p.x < q.x } else { p.x > q.x }
+    } else {
+        if dy >= 0.0 { p.y < q.y } else { p.y > q.y }
+    }
+}
+
+priv fn triangulation_recover_edge(
+    move tris_in: Vec<[u32; 3]>,
+    points: Vec<Vec2>,
+    a: u32,
+    b: u32,
+    max_flips: u64,
+) -> Vec<[u32; 3]> fails { Error } {
+    let tris = tris_in
+    let pa = points[a.to_u64()]
+    let pb = points[b.to_u64()]
+    let guard: u64 = 0
+    while !triangulation_has_edge(tris, a, b) {
+        if guard >= max_flips { fail Error.TriangulationFailed }
+        guard += 1
+        let found = false
+        let fu: u32 = 0
+        let fv: u32 = 0
+        let fw: u32 = 0
+        let fz: u32 = 0
+        let ft1: u64 = 0
+        let ft2: u64 = 0
+        for ti in 0..tris.len() {
+            let tri = tris[ti]
+            for e in 0..3 {
+                let u = tri[e]
+                let v = tri[(e + 1) % 3]
+                if u == a || v == a || u == b || v == b { continue }
+                let pu = points[u.to_u64()]
+                let pv = points[v.to_u64()]
+                let o1 = orient2d(pa, pb, pu)
+                let o2 = orient2d(pa, pb, pv)
+                let o3 = orient2d(pu, pv, pa)
+                let o4 = orient2d(pu, pv, pb)
+                let crosses = ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) &&
+                    ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))
+                if !crosses { continue }
+                let neighbor = triangulation_neighbor_across(tris, ti, u, v)
+                let (nidx, z) = neighbor ?? (std.u64.MAX, u)
+                if nidx == std.u64.MAX { continue }
+                let w = tri[(e + 2) % 3]
+                let pw = points[w.to_u64()]
+                let pz = points[z.to_u64()]
+                if orient2d(pw, pu, pz) > 0 && orient2d(pw, pz, pv) > 0 {
+                    fu = u
+                    fv = v
+                    fw = w
+                    fz = z
+                    ft1 = ti
+                    ft2 = nidx
+                    found = true
+                    break
+                }
+            }
+            if found { break }
+        }
+        if !found { fail Error.TriangulationFailed }
+        let next: Vec<[u32; 3]> = Vec.with_capacity(tris.len())
+        for k in 0..tris.len() {
+            if k != ft1 && k != ft2 { next.push(tris[k]) }
+        }
+        next.push([fw, fu, fz])
+        next.push([fw, fz, fv])
+        tris = next
+    }
+    tris
+}
+
+
+priv fn triangulation_lift(p: Vec2) -> Vec3 {
+    Vec3.new(p.x, p.y, p.x * p.x + p.y * p.y)
+}
+
+priv fn triangulation_incircle(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    orient3d(
+        triangulation_lift(a),
+        triangulation_lift(b),
+        triangulation_lift(c),
+        triangulation_lift(d),
+    ) < 0
+}
+
+priv fn triangulation_is_constraint(
+    constraints: Vec<(u32, u32)>,
+    a: u32,
+    b: u32,
+) -> bool {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    for i in 0..constraints.len() {
+        if constraints[i].0 == lo && constraints[i].1 == hi { return true }
+    }
+    false
+}
+
+priv fn triangulation_delaunay_constrained(
+    move tris_in: Vec<[u32; 3]>,
+    points: Vec<Vec2>,
+    constraints: Vec<(u32, u32)>,
+) -> Vec<[u32; 3]> {
+    let tris = tris_in
+    let guard = 0
+    let max_flips = 1000 + points.len() * points.len() * 16
+    while guard < max_flips {
+        let flipped = false
+        for ti in 0..tris.len() {
+            if flipped { break }
+            let tri = tris[ti]
+            for e in 0..3 {
+                let u = tri[e]
+                let v = tri[(e + 1) % 3]
+                let w = tri[(e + 2) % 3]
+                if triangulation_is_constraint(constraints, u, v) { continue }
+                let neighbor = triangulation_neighbor_across(tris, ti, u, v)
+                if neighbor is .Some(info) {
+                    let nidx = info.0
+                    let z = info.1
+                    let pu = points[u.to_u64()]
+                    let pv = points[v.to_u64()]
+                    let pw = points[w.to_u64()]
+                    let pz = points[z.to_u64()]
+                    let convex = orient2d(pw, pu, pz) > 0 && orient2d(pw, pz, pv) > 0
+                    if convex && triangulation_incircle(pu, pv, pw, pz) {
+                        let next: Vec<[u32; 3]> = Vec.with_capacity(tris.len())
+                        for k in 0..tris.len() {
+                            if k != ti && k != nidx { next.push(tris[k]) }
+                        }
+                        next.push([w, u, z])
+                        next.push([w, z, v])
+                        tris = next
+                        flipped = true
+                        break
+                    }
+                }
+            }
+        }
+        if !flipped { return tris }
+        guard += 1
+    }
+    tris
+}
+
+/// Constrained Delaunay triangulation of distinct `points` covering their convex hull.
+/// Every input point index appears in the output and every constraint (split at collinear
+/// input points) is recovered as triangle edges.
+pub fn triangulate_convex(points: [Vec2], constraints: [(u32, u32)]) -> Vec<[u32; 3]> fails { Error } {
+    let n = points.len()
+    if !triangulation_points_finite(points) { fail Error.NonFinite }
+    if n < 3 { fail Error.TriangulationFailed }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if triangulation_point_eq(points[i], points[j]) { fail Error.TriangulationFailed }
+        }
+    }
+    let ccount = constraints.len()
+    for ci in 0..ccount {
+        let (a, b) = constraints[ci]
+        if a.to_u64() >= n || b.to_u64() >= n {
+            let bad = if a.to_u64() >= n { a } else { b }
+            fail Error.InvalidIndex { at: ci, index: bad }
+        }
+        if a == b { fail Error.TriangulationFailed }
+    }
+    for i in 0..ccount {
+        let (a, b) = constraints[i]
+        for j in (i + 1)..ccount {
+            let (c, d) = constraints[j]
+            if (a == c && b == d) || (a == d && b == c) { fail Error.TriangulationFailed }
+        }
+    }
+    let work: Vec<Vec2> = Vec.with_capacity(n)
+    for p in points { work.push(p) }
+    let initial = triangulation_build_initial(points)?
+    let atomic: Vec<(u32, u32)> = []
+    for ci in 0..ccount {
+        let (a, b) = constraints[ci]
+        let pa = points[a.to_u64()]
+        let pb = points[b.to_u64()]
+        let mids: Vec<u32> = []
+        for k in 0..n {
+            let pk = points[k]
+            if triangulation_point_strictly_between(pa, pb, pk) {
+                mids.push(k.to_u32())
+            }
+        }
+        for i in 1..mids.len() {
+            let cur = mids[i]
+            let cur_p = points[cur.to_u64()]
+            let j = i
+            while j > 0 {
+                let prev = mids[j - 1]
+                let prev_p = points[prev.to_u64()]
+                if !triangulation_less_along(pa, pb, cur_p, prev_p) { break }
+                mids[j] = prev
+                j -= 1
+            }
+            mids[j] = cur
+        }
+        let prev = a
+        for m in 0..mids.len() {
+            let mid = mids[m]
+            triangulation_push_atomic_constraint(mut atomic, prev, mid)
+            prev = mid
+        }
+        triangulation_push_atomic_constraint(mut atomic, prev, b)
+    }
+    for i in 0..atomic.len() {
+        let (a, b) = atomic[i]
+        let pa = points[a.to_u64()]
+        let pb = points[b.to_u64()]
+        for j in (i + 1)..atomic.len() {
+            let (c, d) = atomic[j]
+            let pc = points[c.to_u64()]
+            let pd = points[d.to_u64()]
+            if triangulation_segments_properly_cross(pa, pb, pc, pd) {
+                fail Error.TriangulationFailed
+            }
+            if triangulation_constraints_overlap_collinear(pa, pb, pc, pd) {
+                fail Error.TriangulationFailed
+            }
+        }
+    }
+    let max_flips = 1000 + (n + atomic.len()) * (n + atomic.len()) * 8
+    let tris = initial
+    for i in 0..atomic.len() {
+        let (a, b) = atomic[i]
+        if triangulation_has_edge(tris, a, b) { continue }
+        tris = triangulation_recover_edge(move tris, work, a, b, max_flips)?
+    }
+    triangulation_delaunay_constrained(move tris, work, atomic)
+}
+
+priv fn triangulation_push_atomic_constraint(mut cons: Vec<(u32, u32)>, a: u32, b: u32) {
+    if a == b { return }
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    for i in 0..cons.len() {
+        if cons[i].0 == lo && cons[i].1 == hi { return }
+    }
+    cons.push((lo, hi))
+}

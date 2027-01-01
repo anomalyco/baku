@@ -1,0 +1,281 @@
+namespace ba_core.blend_bridge.clouds
+
+// Legacy Blender Tex Clouds behavior (ORIGINAL_PERLIN, scalar) evaluated on
+// the CPU for the Displace modifier.
+//
+// Clean-room procedural gradient noise: a deterministic integer lattice hash
+// selects unit cube-edge gradients, blended with a cubic fade and trilinear
+// interpolation. No static permutation or gradient tables are used. The
+// displacement evaluates local-space coordinates and true angle-weighted
+// vertex normals.
+
+priv const TEX_CLOUDS: i64 = 1i64
+priv const TEX_STDPERLIN: i64 = 1i64
+priv const TEX_DEFAULT: i64 = 0i64
+priv const TEX_COLORBAND: i64 = 1i64
+priv const TEX_NO_CLAMP: i64 = 1024i64
+
+@derive(Copy)
+pub enum Direction {
+    X,
+    Y,
+    Z,
+    Normal,
+}
+
+pub struct Clouds {
+    pub direction: Direction
+    pub strength: f32
+    pub midlevel: f32
+    pub scale: f32
+    pub detail: u32
+    pub hard: bool
+    pub contrast: f32
+    pub bright: f32
+    pub clamp: bool
+}
+
+pub fn decode(file: ba_blend.Blend, m: ba_blend.ModifierSummary) -> Option<Clouds> {
+    let .Some(v) = file.get(m.old) else {
+        return .None
+    }
+    if v.ty != "DisplaceModifierData"
+        || v.int("texmapping") != 0i64
+        || v.int("space") != 0i64
+        || v.string("defgrp_name").len() != 0u64
+    {
+        return .None
+    }
+    let direction: Direction = match v.int("direction") {
+        0i64 => .X,
+        1i64 => .Y,
+        2i64 => .Z,
+        3i64 => .Normal,
+        _ => return .None,
+    }
+    let strength = v.float("strength")
+    let midlevel = v.float("midlevel")
+    if !std.f32.is_finite(strength) || !std.f32.is_finite(midlevel) || v.ptr("texture") == 0u64 {
+        return .None
+    }
+    let .Some(tex) = v.follow("texture") else {
+        return .None
+    }
+    let flag = tex.int("flag")
+    if tex.ty != "Tex"
+        || tex.int("use_nodes") != 0i64
+        || tex.int("type") != TEX_CLOUDS
+        || tex.int("stype") != TEX_DEFAULT
+        || tex.int("noisebasis") != TEX_STDPERLIN
+        || (flag & TEX_COLORBAND) != 0i64
+    {
+        return .None
+    }
+    let hard: bool = match tex.int("noisetype") {
+        0i64 => false,
+        1i64 => true,
+        _ => return .None,
+    }
+    let depth = tex.int("noisedepth")
+    if depth < 0i64 || depth > 30i64 {
+        return .None
+    }
+    let noise_size = tex.float("noisesize")
+    let contrast = tex.float("contrast")
+    let bright = tex.float("bright")
+    if !std.f32.is_finite(noise_size)
+        || noise_size <= 0.0f32
+        || !std.f32.is_finite(contrast)
+        || !std.f32.is_finite(bright)
+    {
+        return .None
+    }
+    let scale = 1.0f32 / noise_size
+    if !std.f32.is_finite(scale) {
+        return .None
+    }
+    .Some(Clouds {
+        direction: direction
+        strength: strength
+        midlevel: midlevel
+        scale: scale
+        detail: depth.to_u32()
+        hard: hard
+        contrast: contrast
+        bright: bright
+        clamp: (flag & TEX_NO_CLAMP) == 0i64
+    })
+}
+
+pub fn Clouds.validate(s: Clouds) -> Result<(), ba_core.Error> {
+    ba_core.ensure(
+        std.f32.is_finite(s.strength)
+            && std.f32.is_finite(s.midlevel)
+            && std.f32.is_finite(s.scale)
+            && s.scale > 0.0f32
+            && s.detail <= 30u32
+            && std.f32.is_finite(s.contrast)
+            && std.f32.is_finite(s.bright),
+        "invalid clouds displacement settings"
+    )?
+    .Ok(())
+}
+
+pub fn Clouds.value(s: Clouds, p: [f32; 3]) -> f32 {
+    let tin0 = turbulence(p, s.scale, s.detail, s.hard)
+    let tin1 = (tin0 - 0.5f32) * s.contrast + s.bright - 0.5f32
+    if s.clamp {
+        std.f32.clamp(tin1, 0.0f32, 1.0f32)
+    } else {
+        tin1
+    }
+}
+
+pub fn apply(
+    engine: ba_core.geonodes.Engine,
+    cage: ba_core.geonodes.Mesh,
+    settings: Clouds,
+) -> Result<ba_core.geonodes.Mesh, ba_core.Error> {
+    settings.validate()?
+    cage.validate()?
+    if cage.vertex_count() == 0u64 || settings.strength == 0.0f32 {
+        return .Ok(cage.clone())
+    }
+    let positions = cage.download_positions(engine)?
+    let normals = cage.download_normals(engine)?
+    let displaced = Vec.with_capacity<math.Vec4>(positions.len())
+    let count = if positions.len() < normals.len() { positions.len() } else { normals.len() }
+    let i: u64 = 0u64
+    while i < count {
+        let position = positions[i]
+        let normal = normals[i]
+        let p = position.truncate()
+        let value = settings.value([p.x, p.y, p.z])
+        let delta_raw = (value - settings.midlevel) * settings.strength
+        let delta: f32 = if std.f32.is_finite(delta_raw) { delta_raw } else { 0.0f32 }
+        let moved: [f32; 3] = match settings.direction {
+            .X => [p.x + delta, p.y, p.z],
+            .Y => [p.x, p.y + delta, p.z],
+            .Z => [p.x, p.y, p.z + delta],
+            .Normal => {
+                let direction = normal.truncate()
+                [
+                    p.x + direction.x * delta,
+                    p.y + direction.y * delta,
+                    p.z + direction.z * delta,
+                ]
+            }
+        }
+        displaced.push(math.Vec4.new(moved[0], moved[1], moved[2], 1.0f32))
+        i += 1u64
+    }
+    let uploaded = engine.upload(displaced.view_of())?
+    cage.with_positions(engine, uploaded.view_of())
+}
+
+
+// Fractional Brownian turbulence over octaves: octaves reuse one reciprocal
+// noise size and are scaled by powers of two before each sample.
+@overflow(wrap)
+priv fn turbulence(p: [f32; 3], scale: f32, detail: u32, hard: bool) -> f32 {
+    let x = p[0] * scale
+    let y = p[1] * scale
+    let z = p[2] * scale
+    let sum = 0.0f32
+    let amp = 1.0f32
+    let fscale = 1.0f32
+    let oct: u64 = 0u64
+    while oct <= detail.to_u64() {
+        let t0 = 0.5f32 + 0.5f32 * noise3_perlin([fscale * x, fscale * y, fscale * z])
+        let t: f32 = if hard {
+            std.f32.abs(2.0f32 * t0 - 1.0f32)
+        } else {
+            t0
+        }
+        sum = sum + t * amp
+        amp = amp * 0.5f32
+        fscale = fscale * 2.0f32
+        oct += 1u64
+    }
+    let normalization = (1u64 << detail.to_u64()).to_f32() / ((1u64 << (detail.to_u64() + 1u64)) - 1u64).to_f32()
+    sum = sum * normalization
+    sum
+}
+
+@inline
+@overflow(wrap)
+priv fn setup(val: f32) -> (u32, u32, f32, f32) {
+    let t = if std.f32.is_finite(val) { val } else { 0.0f32 }
+    let f = std.f32.floor(t)
+    let i = std.f32.to_i32_sat(f)
+    let b0 = std.i32.cast_unsigned(i)
+    let b1 = ba_core.wrap_add_u32(b0, 1u32)
+    let r0 = t - f
+    (b0, b1, r0, r0 - 1.0f32)
+}
+
+@inline
+@overflow(wrap)
+priv fn lerp(t: f32, a: f32, b: f32) -> f32 {
+    a + t * (b - a)
+}
+
+@inline
+@overflow(wrap)
+priv fn surve(t: f32) -> f32 {
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+@inline
+@overflow(wrap)
+priv fn lattice_hash(ix: u32, iy: u32, iz: u32) -> u64 {
+    let x = ba_core.wrap_mul_u64(ix.to_u64(), 0x9e37_79b9_7f4a_7c15u64)
+    let y = ba_core.wrap_mul_u64(iy.to_u64(), 0xc2b2_ae3d_27d4_eb4fu64)
+    let z = ba_core.wrap_mul_u64(iz.to_u64(), 0x165a_0b7b_9e37_79b9u64)
+    std.hash.mix64(ba_core.wrap_add_u64(ba_core.wrap_add_u64(x, y), z))
+}
+
+@inline
+@overflow(wrap)
+priv fn grad_dot(ix: u32, iy: u32, iz: u32, dx: f32, dy: f32, dz: f32) -> f32 {
+    let h = (lattice_hash(ix, iy, iz) & 15u64).to_u32()
+    let u: f32 = if h < 8u32 { dx } else { dy }
+    let v_raw: f32 = if h < 4u32 {
+        dy
+    } else if h == 12u32 || h == 14u32 {
+        dx
+    } else {
+        dz
+    }
+    let uu: f32 = if (h & 1u32) == 0u32 { u } else { -u }
+    let vv: f32 = if (h & 2u32) == 0u32 { v_raw } else { -v_raw }
+    0.70710677f32 * (uu + vv)
+}
+
+// Perlin gradient noise evaluated with deterministic procedural lattice
+// hashing. The eight corner gradients are blended with a cubic fade and
+// trilinear interpolation; the result is continuous and bounded in [-1, 1].
+@overflow(wrap)
+priv fn noise3_perlin(vec: [f32; 3]) -> f32 {
+    let (bx0, bx1, rx0, rx1) = setup(vec[0])
+    let (by0, by1, ry0, ry1) = setup(vec[1])
+    let (bz0, bz1, rz0, rz1) = setup(vec[2])
+    let sx = surve(rx0)
+    let sy = surve(ry0)
+    let sz = surve(rz0)
+    let u0 = grad_dot(bx0, by0, bz0, rx0, ry0, rz0)
+    let v0 = grad_dot(bx1, by0, bz0, rx1, ry0, rz0)
+    let a0 = lerp(sx, u0, v0)
+    let u1 = grad_dot(bx0, by1, bz0, rx0, ry1, rz0)
+    let v1 = grad_dot(bx1, by1, bz0, rx1, ry1, rz0)
+    let b0 = lerp(sx, u1, v1)
+    let c = lerp(sy, a0, b0)
+    let u2 = grad_dot(bx0, by0, bz1, rx0, ry0, rz1)
+    let v2 = grad_dot(bx1, by0, bz1, rx1, ry0, rz1)
+    let a1 = lerp(sx, u2, v2)
+    let u3 = grad_dot(bx0, by1, bz1, rx0, ry1, rz1)
+    let v3 = grad_dot(bx1, by1, bz1, rx1, ry1, rz1)
+    let b1 = lerp(sx, u3, v3)
+    let d = lerp(sy, a1, b1)
+    std.f32.clamp(1.5f32 * lerp(sz, c, d), -1.0f32, 1.0f32)
+}

@@ -1,0 +1,659 @@
+//! glTF 2.0 cameras and KHR_lights_punctual for the evaluated BSG1 frame.
+//!
+//! BSG1 stores world-space optics in Blender's Z-up units. Cameras and lights
+//! share Blender's local -Z forward, +Y up convention with glTF, so converting
+//! their world matrices to +Y up left-multiplies the axis conversion [x,z,-y].
+//! Photometric intensities use the glTF exporter's SPEC mode (683 lm/W);
+//! BSG1 light energy has already folded in light area and exposure.
+namespace ba_core.glb
+
+priv const glbo_WATTS_TO_LUMENS: f64 = 683.0f64
+priv const glbo_SPHERE: f64 = 4.0f64 * std.f64.PI
+priv const glbo_FRAC_PI_2: f64 = 1.570_796_326_794_896_6f64
+
+/// Append camera and punctual light nodes, their root definitions, and the
+/// required root extension metadata. Mesh nodes are owned by the caller.
+pub fn append(
+    scene: ba_scene_graph.Scene,
+    mut root: std.json.Value,
+    mut nodes: Vec<std.json.Value>,
+) -> Result<(), ba_core.Error> {
+    let options = ExportOptions.default()
+    let entities = std.BTreeMap.new<ba_core.OrdId16, EntityNote>()
+    append_with(scene, mut root, mut nodes, options, entities)
+}
+
+pub fn append_with(
+    scene: ba_scene_graph.Scene,
+    mut root: std.json.Value,
+    mut nodes: Vec<std.json.Value>,
+    options: ExportOptions,
+    entities: std.BTreeMap<ba_core.OrdId16, EntityNote>,
+) -> Result<(), ba_core.Error> {
+    ba_core.ensure(root.is_object(), "GLB root must be an object")?
+    let cameras = Map.new<ba_scene_graph.IdKey16, ba_scene_graph.Camera>()
+    let cam_values = scene.cameras.values_view()
+    let ci: u64 = 0u64
+    while ci < cam_values.len() {
+        let camera = cam_values[ci].clone()
+        ba_core.ensure(
+            scene.entities.contains(ba_core.id_key(camera.entity)),
+            "camera is missing its entity",
+        )?
+        cameras.insert(ba_core.id_key(camera.entity), move camera)
+        ci = ci + 1u64
+    }
+    let lights = Map.new<ba_scene_graph.IdKey16, ba_scene_graph.Light>()
+    let light_values = scene.lights.values_view()
+    let li: u64 = 0u64
+    while li < light_values.len() {
+        let light = light_values[li].clone()
+        ba_core.ensure(
+            scene.entities.contains(ba_core.id_key(light.entity)),
+            "light is missing its entity",
+        )?
+        lights.insert(ba_core.id_key(light.entity), move light)
+        li = li + 1u64
+    }
+    let entity_values = scene.entities.values_view()
+    let ei: u64 = 0u64
+    while ei < entity_values.len() {
+        let entity = entity_values[ei].clone()
+        if exportable(entity) {
+            let note = entities.get_cloned(ba_core.OrdId16.from_id(entity.id))
+            let eid = ba_core.id_key(entity.id)
+            let cam_opt = cameras.get_cloned(eid)
+            match cam_opt {
+                .Some(camera) => {
+                    if options.cameras {
+                        glbo_append_camera(
+                            scene, entity, camera, mut root, mut nodes,
+                            options.y_up, note,
+                        )?
+                    }
+                }
+                .None => {
+                    let light_opt = lights.get_cloned(eid)
+                    match light_opt {
+                        .Some(light) => {
+                            if options.lights {
+                                glbo_append_light(
+                                    scene, entity, light, mut root, mut nodes,
+                                    options.y_up, note,
+                                )?
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        ei = ei + 1u64
+    }
+    .Ok(())
+}
+
+priv fn glbo_append_camera(
+    scene: ba_scene_graph.Scene,
+    entity: ba_scene_graph.Entity,
+    camera: ba_scene_graph.Camera,
+    mut root: std.json.Value,
+    mut nodes: Vec<std.json.Value>,
+    y_up: bool,
+    note: Option<EntityNote>,
+) -> Result<(), ba_core.Error> {
+    let nm = name(scene, entity)?
+    let render = scene.render.clone()
+    let definition = glbo_camera_definition(camera, render)?
+    if nm is .Some(nm_value) {
+        ba_core.j_set(mut definition, "name", move ba_core.j_str(nm_value))
+    }
+    if note is .Some(n) {
+        if n.camera_extras is .Some(extras) {
+            ba_core.j_set(mut definition, "extras", move extras.clone())
+        }
+    }
+    let node = ba_core.j_obj_empty()
+    if nm is .Some(nm_value) {
+        ba_core.j_set(mut node, "name", move ba_core.j_str(nm_value))
+    }
+    glbo_transform(mut node, entity.transform, y_up)?
+    let index = glbo_push_array(mut root, "cameras", move definition)?
+    ba_core.j_set(mut node, "camera", move ba_core.j_u64(index))
+    nodes.push(move node)
+    .Ok(())
+}
+
+priv fn glbo_append_light(
+    scene: ba_scene_graph.Scene,
+    entity: ba_scene_graph.Entity,
+    light: ba_scene_graph.Light,
+    mut root: std.json.Value,
+    mut nodes: Vec<std.json.Value>,
+    y_up: bool,
+    note: Option<EntityNote>,
+) -> Result<(), ba_core.Error> {
+    let nm = name(scene, entity)?
+    let node = ba_core.j_obj_empty()
+    if nm is .Some(nm_value) {
+        ba_core.j_set(mut node, "name", move ba_core.j_str(nm_value))
+    }
+    glbo_transform(mut node, entity.transform, y_up)?
+    let have_def = glbo_light_definition(light)?
+    match have_def {
+        .Some(definition) => {
+            if note is .Some(n) {
+                if n.light_range is .Some(range) {
+                    if std.f32.is_finite(range) && range > 0.0f32
+                        && (light.kind == 1u32 || light.kind == 3u32)
+                    {
+                        ba_core.j_set(mut definition, "range", move ba_core.j_f32(range))
+                    }
+                }
+            }
+            if nm is .Some(nm_value) {
+                ba_core.j_set(mut definition, "name", move ba_core.j_str(nm_value))
+            }
+            if note is .Some(n) {
+                if n.light_extras is .Some(extras) {
+                    ba_core.j_set(mut definition, "extras", move extras.clone())
+                }
+            }
+            let index = glbo_push_light(mut root, move definition)?
+            let inner_fields = Vec.new<(str, std.json.Value)>()
+            inner_fields.push(("light", ba_core.j_u64(index)))
+            let inner = ba_core.j_obj(move inner_fields)
+            let ext_fields = Vec.new<(str, std.json.Value)>()
+            ext_fields.push(("KHR_lights_punctual", inner))
+            let ext = ba_core.j_obj(move ext_fields)
+            ba_core.j_set(mut node, "extensions", move ext)
+        }
+        .None => {}
+    }
+    // Area lights have no KHR_lights_punctual equivalent. Keep the evaluated
+    // node transform as a plain node, as the reference exporter does, rather
+    // than approximating it with a punctual light.
+    nodes.push(move node)
+    .Ok(())
+}
+
+priv fn glbo_camera_definition(
+    camera: ba_scene_graph.Camera,
+    render: ba_scene_graph.RenderSettings,
+) -> Result<std.json.Value, ba_core.Error> {
+    ba_core.ensure(
+        render.width > 0u32
+            && render.height > 0u32
+            && std.f32.is_finite(render.aspect[0u64])
+            && std.f32.is_finite(render.aspect[1u64])
+            && render.aspect[0u64] > 0.0f32
+            && render.aspect[1u64] > 0.0f32,
+        "invalid render aspect",
+    )?
+    ba_core.ensure(
+        camera.fit <= 2u32
+            && std.f32.is_finite(camera.lens_mm)
+            && camera.lens_mm > 0.0f32
+            && std.f32.is_finite(camera.sensor_x_mm)
+            && camera.sensor_x_mm > 0.0f32
+            && std.f32.is_finite(camera.sensor_y_mm)
+            && camera.sensor_y_mm > 0.0f32
+            && std.f32.is_finite(camera.ortho_scale)
+            && camera.ortho_scale > 0.0f32
+            && std.f32.is_finite(camera.near)
+            && std.f32.is_finite(camera.far)
+            && camera.near > 0.0f32
+            && camera.far > camera.near,
+        "invalid camera optics",
+    )?
+    let width = render.width.to_f64() * render.aspect[0u64].to_f64()
+    let height = render.height.to_f64() * render.aspect[1u64].to_f64()
+    ba_core.ensure(
+        std.f64.is_finite(width) && std.f64.is_finite(height)
+            && width > 0.0f64 && height > 0.0f64,
+        "invalid render aspect",
+    )?
+    let aspect = width / height
+    let znear = camera.near.to_f64()
+    let zfar = camera.far.to_f64()
+    if camera.projection == 1u32 {
+        // Blender's sensor fit: AUTO and HORIZONTAL use the width,
+        // VERTICAL uses the height. Its angle is stored in f32.
+        let sensor = if camera.fit == 2u32 {
+            camera.sensor_y_mm
+        } else {
+            camera.sensor_x_mm
+        }
+        // atan(f32) differs by one ULP across libm implementations.
+        // Work directly with the half-angle tangent in f64, rounding
+        // only the final field of view to Blender's scalar precision.
+        let horizontal = camera.fit == 1u32 || (camera.fit == 0u32 && width >= height)
+        let tangent = sensor.to_f64() / (2.0f64 * camera.lens_mm.to_f64())
+        let vertical = if horizontal {
+            tangent / aspect
+        } else {
+            tangent
+        }
+        let yfov = (2.0f64 * std.f64.atan(vertical)).to_f32()
+        ba_core.ensure(
+            std.f64.is_finite(aspect) && std.f32.is_finite(yfov),
+            "non-finite camera projection",
+        )?
+        let persp_fields = Vec.new<(str, std.json.Value)>()
+        persp_fields.push(("aspectRatio", ba_core.j_f64(aspect)))
+        persp_fields.push(("yfov", ba_core.j_f32(yfov)))
+        persp_fields.push(("znear", ba_core.j_f64(znear)))
+        persp_fields.push(("zfar", ba_core.j_f64(zfar)))
+        let persp = ba_core.j_obj(move persp_fields)
+        let fields = Vec.new<(str, std.json.Value)>()
+        fields.push(("type", ba_core.j_str("perspective")))
+        fields.push(("perspective", persp))
+        return .Ok(ba_core.j_obj(move fields))
+    }
+    if camera.projection == 2u32 {
+        let scale = camera.ortho_scale.to_f64()
+        let longest = std.f64.max(width, height)
+        let xmag = scale * (width / longest) / 2.0f64
+        let ymag = scale * (height / longest) / 2.0f64
+        ba_core.ensure(
+            std.f64.is_finite(xmag) && std.f64.is_finite(ymag),
+            "non-finite camera projection",
+        )?
+        let ortho_fields = Vec.new<(str, std.json.Value)>()
+        ortho_fields.push(("xmag", ba_core.j_f64(xmag)))
+        ortho_fields.push(("ymag", ba_core.j_f64(ymag)))
+        ortho_fields.push(("znear", ba_core.j_f64(znear)))
+        ortho_fields.push(("zfar", ba_core.j_f64(zfar)))
+        let ortho = ba_core.j_obj(move ortho_fields)
+        let fields = Vec.new<(str, std.json.Value)>()
+        fields.push(("type", ba_core.j_str("orthographic")))
+        fields.push(("orthographic", ortho))
+        return .Ok(ba_core.j_obj(move fields))
+    }
+    .Err(ba_core.err("unsupported BSG1 camera projection ${camera.projection}"))
+}
+
+priv fn glbo_light_definition(
+    light: ba_scene_graph.Light,
+) -> Result<Option<std.json.Value>, ba_core.Error> {
+    ba_core.ensure(
+        std.f32.is_finite(light.rgb[0u64])
+            && std.f32.is_finite(light.rgb[1u64])
+            && std.f32.is_finite(light.rgb[2u64])
+            && std.f32.is_finite(light.energy)
+            && light.energy >= 0.0f32,
+        "invalid light parameters",
+    )?
+    let kind: str = match light.kind {
+        1u32 => "point",
+        2u32 => "directional",
+        3u32 => "spot",
+        4u32 => {
+            return .Ok(.None)
+        }
+        other => {
+            return .Err(ba_core.err("unsupported BSG1 light kind ${other}"))
+        }
+    }
+    let energy = light.energy.to_f64()
+    let intensity = if light.kind == 2u32 {
+        energy * glbo_WATTS_TO_LUMENS
+    } else {
+        energy * glbo_WATTS_TO_LUMENS / glbo_SPHERE
+    }
+    ba_core.ensure(std.f64.is_finite(intensity), "non-finite light intensity")?
+    // glTF restricts color to [0,1]. Preserve radiance from overbright
+    // linear Blender colors by transferring their maximum to intensity.
+    let peak: f32 = 1.0f32
+    let pi: u64 = 0u64
+    while pi < 3u64 {
+        if light.rgb[pi] > peak {
+            peak = light.rgb[pi]
+        }
+        pi = pi + 1u64
+    }
+    let intensity2 = intensity * peak.to_f64()
+    let color: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let ci: u64 = 0u64
+    while ci < 3u64 {
+        let v: f32 = std.f32.max(light.rgb[ci], 0.0f32)
+        color[ci] = v.to_f64() / peak.to_f64()
+        ci = ci + 1u64
+    }
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("type", ba_core.j_str(kind)))
+    fields.push(("color", ba_core.j_f64_3(color)))
+    fields.push(("intensity", ba_core.j_f64(intensity2)))
+    let value = ba_core.j_obj(move fields)
+    if light.kind == 3u32 {
+        ba_core.ensure(
+            std.f32.is_finite(light.spot_angle)
+                && light.spot_angle >= 0.0f32
+                && light.spot_angle <= std.f32.PI
+                && std.f32.is_finite(light.blend)
+                && light.blend >= 0.0f32
+                && light.blend <= 1.0f32,
+            "invalid spot light parameters",
+        )?
+        // glTF requires a strictly positive cone, with inner < outer.
+        let outer = std.f64.clamp(
+            light.spot_angle.to_f64() * 0.5f64,
+            1e-6f64,
+            glbo_FRAC_PI_2,
+        )
+        let inner = outer * (1.0f64 - std.f64.max(light.blend.to_f64(), 1e-6f64))
+        ba_core.ensure(
+            std.f64.is_finite(outer) && std.f64.is_finite(inner) && inner >= 0.0f64,
+            "invalid spot light parameters",
+        )?
+        let spot_fields = Vec.new<(str, std.json.Value)>()
+        spot_fields.push(("innerConeAngle", ba_core.j_f64(inner)))
+        spot_fields.push(("outerConeAngle", ba_core.j_f64(outer)))
+        let spot = ba_core.j_obj(move spot_fields)
+        ba_core.j_set(mut value, "spot", move spot)
+    }
+    .Ok(.Some(value))
+}
+
+priv fn glbo_push_array(
+    mut root: std.json.Value,
+    key: str,
+    move value: std.json.Value,
+) -> Result<u64, ba_core.Error> {
+    ba_core.ensure(root.is_object(), "GLB root must be an object")?
+    let has_key = ba_core.j_has(root, key)
+    let is_null = has_key && (match ba_core.j_get(root, key) {
+        .Some(cur) => cur.is_null(),
+        .None => true,
+    })
+    if !has_key || is_null {
+        ba_core.j_set(mut root, key, move ba_core.j_arr_empty())
+    }
+    let cur_val = match ba_core.j_get(root, key) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("GLB root must be an object")),
+    }
+    ba_core.ensure(cur_val.is_array(), "GLB root '${key}' must be an array")?
+    let array = ba_core.j_as_vec(cur_val)
+    let index = array.len()
+    array.push(move value)
+    ba_core.j_set(mut root, key, move ba_core.j_arr(move array))
+    .Ok(index)
+}
+
+priv fn glbo_push_light(
+    mut root: std.json.Value,
+    move light: std.json.Value,
+) -> Result<u64, ba_core.Error> {
+    ba_core.ensure(root.is_object(), "GLB root must be an object")?
+    let ext0 = match ba_core.j_get(root, "extensions") {
+        .Some(v) => v,
+        .None => ba_core.j_obj_empty(),
+    }
+    let extensions = if ext0.is_null() {
+        ba_core.j_obj_empty()
+    } else {
+        ext0
+    }
+    ba_core.ensure(
+        extensions.is_object(),
+        "GLB root extensions must be an object",
+    )?
+    let p0 = match ba_core.j_get(extensions, "KHR_lights_punctual") {
+        .Some(v) => v,
+        .None => ba_core.j_obj_empty(),
+    }
+    let punctual = if p0.is_null() {
+        ba_core.j_obj_empty()
+    } else {
+        p0
+    }
+    ba_core.ensure(
+        punctual.is_object(),
+        "KHR_lights_punctual must be an object",
+    )?
+    let lights_has = ba_core.j_has(punctual, "lights")
+    let lights_null = lights_has && (match ba_core.j_get(punctual, "lights") {
+        .Some(cur) => cur.is_null(),
+        .None => true,
+    })
+    if !lights_has || lights_null {
+        ba_core.j_set(mut punctual, "lights", move ba_core.j_arr_empty())
+    }
+    let lights_val = match ba_core.j_get(punctual, "lights") {
+        .Some(v) => v,
+        .None => ba_core.j_arr_empty(),
+    }
+    ba_core.ensure(
+        lights_val.is_array(),
+        "KHR_lights_punctual lights must be an array",
+    )?
+    let lights_arr = ba_core.j_as_vec(lights_val)
+    let index = lights_arr.len()
+    lights_arr.push(move light)
+    ba_core.j_set(mut punctual, "lights", move ba_core.j_arr(move lights_arr))
+    ba_core.j_set(mut extensions, "KHR_lights_punctual", move punctual)
+    ba_core.j_set(mut root, "extensions", move extensions)
+    let keys = ["extensionsUsed", "extensionsRequired"]
+    let ki: u64 = 0u64
+    while ki < 2u64 {
+        let key = keys[ki].clone()
+        ba_core.ensure(root.is_object(), "GLB root must be an object")?
+        let has = ba_core.j_has(root, key)
+        let is_null = has && (match ba_core.j_get(root, key) {
+            .Some(cur) => cur.is_null(),
+            .None => true,
+        })
+        if !has || is_null {
+            let one = Vec.new<std.json.Value>()
+            one.push(ba_core.j_str("KHR_lights_punctual"))
+            ba_core.j_set(mut root, key, move ba_core.j_arr(move one))
+        } else {
+            let list_val = match ba_core.j_get(root, key) {
+                .Some(v) => v,
+                .None => return .Err(ba_core.err("GLB ${key} must be an array")),
+            }
+            ba_core.ensure(list_val.is_array(), "GLB ${key} must be an array")?
+            let list = ba_core.j_as_vec(list_val)
+            let found: bool = false
+            let fi: u64 = 0u64
+            while fi < list.len() {
+                if list[fi].as_str() is .Some(text) && text == "KHR_lights_punctual" {
+                    found = true
+                }
+                fi = fi + 1u64
+            }
+            if !found {
+                list.push(ba_core.j_str("KHR_lights_punctual"))
+                ba_core.j_set(mut root, key, move ba_core.j_arr(move list))
+            }
+        }
+        ki = ki + 1u64
+    }
+    .Ok(index)
+}
+
+priv fn glbo_round_near(value: f64, target: f64) -> f64 {
+    if std.f64.abs(value - target) <= 2.0e-6f64 {
+        target
+    } else {
+        value
+    }
+}
+
+/// Convert a Blender row-major affine to glTF +Y up (or keep +Z up when
+/// `y_up` is false) and write its TRS, or an explicit matrix when the affine
+/// cannot be decomposed without shear loss.
+priv fn glbo_transform(
+    mut node: std.json.Value,
+    affine: [f32; 12],
+    y_up: bool,
+) -> Result<(), ba_core.Error> {
+    let t: [f64; 12] = [
+        0.0f64, 0.0f64, 0.0f64, 0.0f64,
+        0.0f64, 0.0f64, 0.0f64, 0.0f64,
+        0.0f64, 0.0f64, 0.0f64, 0.0f64,
+    ]
+    let ti: u64 = 0u64
+    let finite: bool = true
+    while ti < 12u64 {
+        let v = affine[ti].to_f64()
+        t[ti] = v
+        if !std.f64.is_finite(v) {
+            finite = false
+        }
+        ti = ti + 1u64
+    }
+    ba_core.ensure(finite, "non-finite GLB transform")?
+    // Affine rows are [a b c x; d e f y; g h i z]. Applying [x,z,-y] to
+    // Blender's columns gives glTF columns; camera and light local axes keep
+    // their -Z forward convention, so this is a left-multiplication.
+    let c0: math.DVec3 = math.DVec3.ZERO
+    let c1: math.DVec3 = math.DVec3.ZERO
+    let c2: math.DVec3 = math.DVec3.ZERO
+    let translation: math.DVec3 = math.DVec3.ZERO
+    if y_up {
+        c0 = math.DVec3.new(t[0u64], t[8u64], -t[4u64])
+        c1 = math.DVec3.new(t[1u64], t[9u64], -t[5u64])
+        c2 = math.DVec3.new(t[2u64], t[10u64], -t[6u64])
+        translation = math.DVec3.new(t[3u64], t[11u64], -t[7u64])
+    } else {
+        c0 = math.DVec3.new(t[0u64], t[4u64], t[8u64])
+        c1 = math.DVec3.new(t[1u64], t[5u64], t[9u64])
+        c2 = math.DVec3.new(t[2u64], t[6u64], t[10u64])
+        translation = math.DVec3.new(t[3u64], t[7u64], t[11u64])
+    }
+    let matrix_vals: [f64; 16] = [
+        c0.x, c0.y, c0.z, 0.0f64,
+        c1.x, c1.y, c1.z, 0.0f64,
+        c2.x, c2.y, c2.z, 0.0f64,
+        translation.x, translation.y, translation.z, 1.0f64,
+    ]
+    let dec_opt = glbo_decompose([c0, c1, c2], move translation)
+    if dec_opt is .Some(dec) {
+        let tr: [f64; 3] = [dec.0.x, dec.0.y, dec.0.z]
+        let rot: [f64; 4] = [dec.1[0u64], dec.1[1u64], dec.1[2u64], dec.1[3u64]]
+        let sc: [f64; 3] = [dec.2.x, dec.2.y, dec.2.z]
+        let di: u64 = 0u64
+        while di < 3u64 {
+            tr[di] = glbo_round_near(tr[di], 0.0f64)
+            sc[di] = glbo_round_near(sc[di], 1.0f64)
+            di = di + 1u64
+        }
+        let targets: [f64; 4] = [0.0f64, 0.0f64, 0.0f64, 1.0f64]
+        let ri: u64 = 0u64
+        while ri < 4u64 {
+            rot[ri] = glbo_round_near(rot[ri], targets[ri])
+            ri = ri + 1u64
+        }
+        let any_tr = tr[0u64] != 0.0f64 || tr[1u64] != 0.0f64 || tr[2u64] != 0.0f64
+        if any_tr {
+            ba_core.j_set(mut node, "translation", move ba_core.j_f64_3(tr))
+        }
+        let rot_diff = rot[0u64] != 0.0f64 || rot[1u64] != 0.0f64
+            || rot[2u64] != 0.0f64 || rot[3u64] != 1.0f64
+        if rot_diff {
+            ba_core.j_set(mut node, "rotation", move ba_core.j_f64_4(rot))
+        }
+        let any_sc = sc[0u64] != 1.0f64 || sc[1u64] != 1.0f64 || sc[2u64] != 1.0f64
+        if any_sc {
+            ba_core.j_set(mut node, "scale", move ba_core.j_f64_3(sc))
+        }
+    } else {
+        let items = Vec.new<std.json.Value>()
+        let mi: u64 = 0u64
+        while mi < 16u64 {
+            items.push(ba_core.j_f64(matrix_vals[mi]))
+            mi = mi + 1u64
+        }
+        ba_core.j_set(mut node, "matrix", move ba_core.j_arr(move items))
+    }
+    .Ok(())
+}
+
+/// Blender's matrix decomposition puts a negative determinant entirely into
+/// the three scale signs. Matching that keeps mirrored optics equivalent and
+/// keeps positive scales rounded to identity.
+priv fn glbo_decompose(
+    cols: [math.DVec3; 3],
+    move translation: math.DVec3,
+) -> Option<(math.DVec3, [f64; 4], math.DVec3)> {
+    let lens: [f64; 3] = [
+        cols[0u64].length(), cols[1u64].length(), cols[2u64].length(),
+    ]
+    let li: u64 = 0u64
+    while li < 3u64 {
+        if !std.f64.is_finite(lens[li]) || lens[li] <= 1.0e-12f64 {
+            return .None
+        }
+        li = li + 1u64
+    }
+    let det = cols[0u64].dot(cols[1u64].cross(cols[2u64]))
+    if !std.f64.is_finite(det) || det == 0.0f64 {
+        return .None
+    }
+    let negative = det < 0.0f64
+    let sign = if negative {
+        -1.0f64
+    } else {
+        1.0f64
+    }
+    let a0 = cols[0u64].scale(sign / lens[0u64])
+    let a1 = cols[1u64].scale(sign / lens[1u64])
+    let a2 = cols[2u64].scale(sign / lens[2u64])
+    let tolerance = 1.0e-4f64
+    if std.f64.abs(a0.dot(a1)) > tolerance
+        || std.f64.abs(a0.dot(a2)) > tolerance
+        || std.f64.abs(a1.dot(a2)) > tolerance
+        || a0.dot(a1.cross(a2)) < 0.0f64
+    {
+        return .None
+    }
+    let rot_opt = glbo_quaternion(a0, a1, a2)
+    let rotation = match rot_opt {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let scale = math.DVec3.new(
+        if negative { -lens[0u64] } else { lens[0u64] },
+        if negative { -lens[1u64] } else { lens[1u64] },
+        if negative { -lens[2u64] } else { lens[2u64] },
+    )
+    let factor: [f64; 3] = [scale.x, scale.y, scale.z]
+    let max: f64 = 1.0f64
+    let mi: u64 = 0u64
+    while mi < 3u64 {
+        max = std.f64.max(max, lens[mi])
+        mi = mi + 1u64
+    }
+    // The orthonormal axes and non-zero lengths reconstruct the columns to
+    // within the orthogonality tolerance; reject sheared matrices to matrix.
+    let e0 = a0.scale(factor[0u64]).sub(cols[0u64]).length()
+    let e1 = a1.scale(factor[1u64]).sub(cols[1u64]).length()
+    let e2 = a2.scale(factor[2u64]).sub(cols[2u64]).length()
+    let err = std.f64.max(0.0f64, std.f64.max(e0, std.f64.max(e1, e2)))
+    if !std.f64.is_finite(err) || err > tolerance * max {
+        return .None
+    }
+    .Some((translation, rotation, scale))
+}
+
+priv fn glbo_quaternion(
+    a0: math.DVec3,
+    a1: math.DVec3,
+    a2: math.DVec3,
+) -> Option<[f64; 4]> {
+    let mat = math.DMat3.from_cols(a0, a1, a2)
+    let raw = math.DQuat.from_mat3(mat)
+    let q = match math.DQuat.try_normalize(raw) {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    if !math.DQuat.is_finite(q) {
+        return .None
+    }
+    if q.w < 0.0f64 {
+        return .Some([-q.x, -q.y, -q.z, -q.w])
+    }
+    .Some([q.x, q.y, q.z, q.w])
+}

@@ -1,0 +1,1002 @@
+namespace ba_core.blend_bridge.arc_geometry
+
+// Three-segment adjacent bevel for polygon fans with an outer arc.
+// Walk the oriented loop disk. A reflex sector contributes two boundary
+// points and a curved side; coplanar spokes split that side, not the cap.
+
+@derive(Copy)
+struct Loop {
+    next: u64
+    prev: u64
+    face: u64
+    normal: math.Vec3
+    dir: math.Vec3
+}
+
+struct Sector {
+    loops: Vec<u64>
+    delta: math.Vec3
+    reflex: bool
+}
+
+@derive(Copy)
+enum Profile {
+    Edge(math.Vec3)
+    Arc(math.Vec3)
+}
+
+struct Boundary {
+    delta: math.Vec3
+    profile: Profile
+    owner: u64
+}
+
+struct Sampling {
+    three: ba_core.blend_bridge.bevel_geometry.BevelProfile
+    four: ba_core.blend_bridge.bevel_geometry.BevelProfile
+    fullness: f32
+}
+
+struct PatchSample {
+    p0: math.Vec3
+    p1: math.Vec3
+    x: f32
+    y: f32
+}
+
+priv fn arc_v3_from(p: [f32; 3]) -> math.Vec3 {
+    math.Vec3.new(p[0], p[1], p[2])
+}
+
+priv fn arc_vertex(src: ba_blend.Mesh, i: u64) -> u64 {
+    src.corner_verts[i].to_u64()
+}
+
+priv fn arc_point(src: ba_blend.Mesh, i: u64) -> math.Vec3 {
+    let v = arc_vertex(src, i)
+    return arc_v3_from(src.positions[v])
+}
+
+priv fn arc_avg(x: [math.Vec3], n: u64) -> math.Vec3 {
+    let sum = math.Vec3.ZERO
+    let i = 0u64
+    while i < x.len() {
+        sum = sum.add(x[i])
+        i += 1u64
+    }
+    sum.div(math.Vec3.splat(n.to_f32()))
+}
+
+priv fn arc_vec_has_true(xs: Vec<bool>) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i] {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// The three-step patch samples a refined two-step control net. The
+// intermediate points along a real edge use the edge's projected apex;
+// the reflex arc instead uses the intersection of the two offset lines.
+priv fn patch(boundary: [Boundary], sampling: Sampling) -> Option<Vec<math.Vec3>> {
+    let n = boundary.len()
+    let p = Vec.with_capacity<math.Vec3>(n)
+    let pi = 0u64
+    while pi < n {
+        p.push(boundary[pi].delta)
+        pi += 1u64
+    }
+    let out = p.clone()
+    let adjusted = Vec.new<math.Vec3>()
+    let samples = Vec.new<PatchSample>()
+    let i = 0u64
+    while i < n {
+        let a = p[i]
+        let b = p[(i + 1u64) % n]
+        let middle = match boundary[i].profile {
+            .Arc(m) => m,
+            .Edge(axis) => {
+                let .Some(chord) = b.sub(a).try_normalize() else {
+                    return .None
+                }
+                let perpendicular = axis.sub(chord.scale(axis.dot(chord)))
+                if perpendicular.length_sq() < 1e-7f32 {
+                    return .None
+                }
+                axis.scale(perpendicular.dot(a) / perpendicular.length_sq())
+            }
+        }
+        let u = sampling.four.point(a, middle, b, 1u64)
+        let mid = sampling.four.point(a, middle, b, 2u64)
+        let v = sampling.four.point(a, middle, b, 3u64)
+        adjusted.push(mid.add(mid.scale(2.0f32).sub(a).sub(b).div(math.Vec3.splat(6.0f32))))
+        let r = sampling.three.point(a, middle, b, 1u64)
+        let s = sampling.three.point(a, middle, b, 2u64)
+        let ratio = (a.distance(u) + u.distance(mid) + mid.distance(v) + v.distance(b))
+            / (a.distance(r) + r.distance(s) + s.distance(b))
+        let x = std.f32.clamp(
+            (a.distance(r) * ratio - a.distance(u)) / u.distance(mid),
+            0.0f32,
+            1.0f32
+        )
+        let y = std.f32.clamp(
+            (b.distance(s) * ratio - b.distance(v)) / v.distance(mid),
+            0.0f32,
+            1.0f32
+        )
+        samples.push(PatchSample {
+            p0: u.lerp(mid, x),
+            p1: v.lerp(mid, y),
+            x: x,
+            y: y
+        })
+        i += 1u64
+    }
+    let control = arc_avg(p.view_of(), n).scale(1.0f32 - sampling.fullness)
+    let faces = Vec.with_capacity<math.Vec3>(n)
+    let fi = 0u64
+    while fi < n {
+        let q = p[fi]
+            .add(adjusted[fi])
+            .add(adjusted[(fi + n - 1u64) % n])
+            .add(control)
+            .scale(0.25f32)
+        faces.push(q)
+        fi += 1u64
+    }
+    let edges = Vec.with_capacity<math.Vec3>(n)
+    let ei = 0u64
+    while ei < n {
+        let q = adjusted[ei]
+            .add(control)
+            .add(faces[ei])
+            .add(faces[(ei + 1u64) % n])
+            .scale(0.25f32)
+        edges.push(q)
+        ei += 1u64
+    }
+    let gamma: f32 = match n {
+        3u64 => 0.06524758f32
+        4u64 => 0.25f32
+        5u64 => 0.40198344f32
+        6u64 => 0.52342325f32
+        _ => return .None
+    }
+    let center = arc_avg(edges.view_of(), n)
+        .add(control.sub(arc_avg(faces.view_of(), n)).scale(gamma))
+    let k = 0u64
+    while k < n {
+        let j = (k + n - 1u64) % n
+        let a = samples[k].p0
+        let u = samples[k].x
+        let b = samples[j].p1
+        let v = samples[j].y
+        let inner = faces[k]
+            .lerp(edges[k], u)
+            .lerp(edges[j].lerp(center, u), v)
+        out.push(a)
+        out.push(b)
+        out.push(inner)
+        k += 1u64
+    }
+    .Some(out)
+}
+
+// Project a generated point onto the closest incident source triangle
+// in its UV island. Work in the original polygon fan, not the fillet's
+// triangulation: corners sharing an island then use the same projection.
+// Barycentric clamping keeps the new value in the original chart hull.
+priv fn loop_uv(
+    src: ba_blend.Mesh,
+    loops: [Loop],
+    disk: [u64],
+    triangles: [Vec<[u64; 3]>],
+    owner: u64,
+    point: math.Vec3,
+) -> Option<[f32; 2]> {
+    let anchor: u64 = 0u64
+    let found = false
+    let di = 0u64
+    while di < disk.len() {
+        let i = disk[di]
+        if loops[i].face == owner {
+            anchor = i
+            found = true
+            break
+        }
+        di += 1u64
+    }
+    if !found {
+        return .None
+    }
+    let best = std.f32.INFINITY
+    let value = math.Vec2.new(src.uvs[anchor][0], src.uvs[anchor][1])
+    let dk = 0u64
+    while dk < disk.len() {
+        let i = disk[dk]
+        if src.uvs[i][0] != src.uvs[anchor][0] || src.uvs[i][1] != src.uvs[anchor][1] {
+            dk += 1u64
+            continue
+        }
+        // A reflex loop's two neighbors span the exterior of its
+        // polygon. Project onto the complete source tessellation instead.
+        let face_tris = triangles[loops[i].face]
+        let ti = 0u64
+        while ti < face_tris.len() {
+            let tri = face_tris[ti]
+            let c0 = arc_v3_from(src.positions[arc_vertex(src, tri[0])])
+            let c1 = arc_v3_from(src.positions[arc_vertex(src, tri[1])])
+            let c2 = arc_v3_from(src.positions[arc_vertex(src, tri[2])])
+            let p = [c0, c1, c2]
+            let uv = [
+                math.Vec2.new(src.uvs[tri[0]][0], src.uvs[tri[0]][1]),
+                math.Vec2.new(src.uvs[tri[1]][0], src.uvs[tri[1]][1]),
+                math.Vec2.new(src.uvs[tri[2]][0], src.uvs[tri[2]][1])
+            ]
+            let a = p[1u64].sub(p[0u64])
+            let b = p[2u64].sub(p[0u64])
+            let d = point.sub(p[0u64])
+            let normal = a.cross(b)
+            let area = normal.length_sq()
+            let x = d.cross(b).dot(normal) / area
+            let y = a.cross(d).dot(normal) / area
+            if x >= 0.0f32 && y >= 0.0f32 && x + y <= 1.0f32 {
+                let q = p[0u64].add(a.scale(x)).add(b.scale(y))
+                let vv = uv[0u64]
+                    .scale(1.0f32 - x - y)
+                    .add(uv[1u64].scale(x))
+                    .add(uv[2u64].scale(y))
+                let error = point.distance_sq(q)
+                if error < best {
+                    best = error
+                    value = vv
+                }
+            } else {
+                let j = 0u64
+                while j < 3u64 {
+                    let k = (j + 1u64) % 3u64
+                    let edge = p[k].sub(p[j])
+                    let t = std.f32.clamp(
+                        point.sub(p[j]).dot(edge) / edge.length_sq(),
+                        0.0f32,
+                        1.0f32
+                    )
+                    let q = p[j].add(edge.scale(t))
+                    let vv = uv[j].lerp(uv[k], t)
+                    let error = point.distance_sq(q)
+                    if error < best {
+                        best = error
+                        value = vv
+                    }
+                    j += 1u64
+                }
+            }
+            ti += 1u64
+        }
+        dk += 1u64
+    }
+    if value.is_finite() {
+        return .Some([value.x, value.y])
+    }
+    .None
+}
+
+priv fn arc_emit(
+    src: ba_blend.Mesh,
+    material: Option<i32>,
+    mut out: ba_blend.Mesh,
+    mut owners: Vec<u64>,
+    indices: [i32],
+    owner: u64,
+    generated: bool,
+) {
+    let i = 0u64
+    while i < indices.len() {
+        out.corner_verts.push(indices[i])
+        i += 1u64
+    }
+    out.face_offsets.push(out.corner_verts.len().to_i32())
+    let source: i32 = 0i32
+    if owner < src.material_indices.len() {
+        source = src.material_indices[owner]
+    }
+    if generated {
+        match material {
+            .Some(m) => out.material_indices.push(m)
+            .None => out.material_indices.push(source)
+        }
+    } else {
+        out.material_indices.push(source)
+    }
+    let sharp = false
+    if owner < src.sharp_face.len() {
+        sharp = src.sharp_face[owner]
+    }
+    out.sharp_face.push(sharp)
+    owners.push(owner)
+}
+
+pub fn apply(
+    src: ba_blend.Mesh,
+    width: f32,
+    angle: f32,
+    options: ba_core.blend_bridge.bevel_geometry.BevelGeometryOptions,
+    material: Option<i32>,
+) -> Option<ba_blend.Mesh> {
+    let .Some(_) = options.validate().ok() else {
+        return .None
+    }
+    let n = src.corner_verts.len()
+    if n == 0u64
+        || src.positions.len() > n
+        || src.edges.len() > n
+        || src.corner_edges.len() != n
+        || (!src.uvs.is_empty() && src.uvs.len() != n)
+        || !std.f32.is_finite(width)
+        || width <= 0.0f32
+        || !(angle >= 0.0f32 && angle <= std.f32.PI)
+        || !(options.profile >= 0.25f32 && options.profile < 1.0f32)
+    {
+        return .None
+    }
+    let .Some(three_profile) = ba_core.blend_bridge.bevel_geometry.BevelProfile.new(options.profile, 3u64).ok() else {
+        return .None
+    }
+    let .Some(four_profile) = ba_core.blend_bridge.bevel_geometry.BevelProfile.new(options.profile, 4u64).ok() else {
+        return .None
+    }
+    let sampling = Sampling {
+        three: move three_profile,
+        four: move four_profile,
+        fullness: if options.profile == 0.5f32 {
+            0.642f32
+        } else {
+            2.3635f32 * options.profile + 0.000152f32 * 3.0f32 - 0.606f32
+        }
+    }
+    let loops = Vec.with_capacity<Loop>(n)
+    let disks: Vec<Vec<u64>> = Vec.filled<Vec<u64>>(src.positions.len(), Vec.new<u64>())
+    let sides: Vec<Vec<u64>> = Vec.filled<Vec<u64>>(src.edges.len(), Vec.new<u64>())
+    let face = 0u64
+    while face + 1u64 < src.face_offsets.len() {
+        let a = src.face_offsets[face].to_u64()
+        let b = src.face_offsets[face + 1u64].to_u64()
+        if a != loops.len() || b > n || b < std.u64.saturating_add(a, 3u64) {
+            return .None
+        }
+        let i = a
+        while i < b {
+            let v = arc_vertex(src, i)
+            if v >= disks.len() {
+                return .None
+            }
+            disks[v].push(i)
+            i += 1u64
+        }
+        let pa = arc_point(src, a)
+        let norm_sum = math.Vec3.ZERO
+        let ni = a + 1u64
+        while ni < b - 1u64 {
+            let e0 = arc_point(src, ni).sub(pa)
+            let e1 = arc_point(src, ni + 1u64).sub(pa)
+            norm_sum = norm_sum.add(e0.cross(e1))
+            ni += 1u64
+        }
+        let .Some(normal) = norm_sum.try_normalize() else {
+            return .None
+        }
+        let ci = a
+        while ci < b {
+            let edge = src.corner_edges[ci]
+            let next = if ci + 1u64 == b { a } else { ci + 1u64 }
+            let prev = if ci == a { b - 1u64 } else { ci - 1u64 }
+            let d = arc_point(src, next).sub(arc_point(src, ci))
+            if options.clamp_overlap && d.length() <= 2.0f32 * width {
+                return .None
+            }
+            let .Some(dir) = d.try_normalize() else {
+                return .None
+            }
+            if dir.dot(normal).abs() > 0.002f32 {
+                return .None
+            }
+            loops.push(Loop {
+                next: next,
+                prev: prev,
+                normal: normal,
+                face: face,
+                dir: dir
+            })
+            if edge < 0i32 {
+                return .None
+            }
+            let eidx = edge.to_u64()
+            if eidx >= sides.len() {
+                return .None
+            }
+            sides[eidx].push(ci)
+            ci += 1u64
+        }
+        face += 1u64
+    }
+    if loops.len() != n {
+        return .None
+    }
+    let opposite = Vec.filled<u64>(n, std.u64.MAX)
+    let selected = Vec.filled<bool>(n, false)
+    let threshold = std.f32.cos(angle + 0.000000175f32)
+    let si = 0u64
+    while si < sides.len() {
+        let plen = sides[si].len()
+        if plen == 1u64 {
+            si += 1u64
+            continue
+        }
+        if plen != 2u64 {
+            return .None
+        }
+        let a = sides[si][0u64]
+        let b = sides[si][1u64]
+        if arc_vertex(src, a) != arc_vertex(src, loops[b].next)
+            || arc_vertex(src, b) != arc_vertex(src, loops[a].next)
+        {
+            return .None
+        }
+        opposite[a] = b
+        opposite[b] = a
+        selected[a] = loops[a].normal.dot(loops[b].normal) < threshold
+        selected[b] = selected[a]
+        si += 1u64
+    }
+    let out = ba_blend.Mesh.empty()
+    out.face_offsets.push(0i32)
+    let parents = Vec.new<u64>()
+    let owners = Vec.new<u64>()
+    let inset: Vec<Vec<i32>> = Vec.filled<Vec<i32>>(n, Vec.new<i32>())
+    let paths = Vec.filled<[i32; 4]>(n, [0i32, 0i32, 0i32, 0i32])
+    // BMesh keeps unchanged vertices in the original domain, then
+    // appends generated disks in source vertex order.
+    let v = 0u64
+    while v < disks.len() {
+        let skip = false
+        let di = 0u64
+        while di < disks[v].len() {
+            let i = disks[v][di]
+            if selected[i] || selected[loops[i].prev] {
+                skip = true
+                break
+            }
+            di += 1u64
+        }
+        if !skip {
+            let base = out.positions.len().to_i32()
+            out.positions.push(src.positions[v])
+            parents.push(v)
+            let dj = 0u64
+            while dj < disks[v].len() {
+                let i = disks[v][dj]
+                inset[i].push(base)
+                dj += 1u64
+            }
+        }
+        v += 1u64
+    }
+    let v = 0u64
+    while v < disks.len() {
+        if disks[v].len() == 0u64 {
+            return .None
+        }
+        let base = out.positions.len().to_i32()
+        let start: u64 = 0u64
+        let has_start = false
+        let min_edge: i32 = 0i32
+        let di = 0u64
+        while di < disks[v].len() {
+            let i = disks[v][di]
+            if selected[i] {
+                let ce = src.corner_edges[i]
+                if !has_start || ce < min_edge {
+                    start = i
+                    min_edge = ce
+                    has_start = true
+                }
+            }
+            di += 1u64
+        }
+        if !has_start {
+            let any_prev = false
+            let dj = 0u64
+            while dj < disks[v].len() {
+                let k = disks[v][dj]
+                if selected[loops[k].prev] {
+                    any_prev = true
+                    break
+                }
+                dj += 1u64
+            }
+            if any_prev {
+                return .None
+            }
+            v += 1u64
+            continue
+        }
+        let i = start
+        let sectors = Vec.new<Sector>()
+        let count = 0u64
+        loop {
+            let ring = Vec.new<u64>()
+            let first = i
+            loop {
+                count += 1u64
+                if count > disks[v].len() {
+                    return .None
+                }
+                ring.push(i)
+                i = opposite[loops[i].prev]
+                if i == std.u64.MAX {
+                    return .None
+                }
+                if selected[i] {
+                    break
+                }
+            }
+            let a = loops[first].dir
+            let b = loops[i].dir
+            let normal = loops[first].normal
+            let left = normal.cross(a)
+            let right = b.cross(normal)
+            let denom = 1.0f32 + left.dot(right)
+            if denom < 1e-5f32 {
+                return .None
+            }
+            // A lone intermediate edge constrains the offset to slide
+            // along the spoke, including at a bend in a cylindrical rim.
+            let delta = if ring.len() == 2u64
+                && loops[ring[1u64]].normal.dot(normal) < 0.9999f32
+            {
+                let spoke = loops[ring[1u64]].dir
+                let sine = spoke.cross(a).length()
+                if sine < 1e-5f32 {
+                    return .None
+                }
+                spoke.div(math.Vec3.splat(sine))
+            } else {
+                let bad = false
+                let ri = 0u64
+                while ri < ring.len() {
+                    if loops[ring[ri]].normal.dot(normal) < 0.9999f32 {
+                        bad = true
+                        break
+                    }
+                    ri += 1u64
+                }
+                if bad {
+                    return .None
+                }
+                left.add(right).div(math.Vec3.splat(denom))
+            }
+            sectors.push(Sector {
+                loops: move ring,
+                delta: delta,
+                reflex: a.cross(b).dot(normal) < -1e-5f32
+            })
+            if i == start {
+                break
+            }
+        }
+        if count != disks[v].len() || !(sectors.len() >= 2u64 && sectors.len() <= 6u64) {
+            return .None
+        }
+        let m = sectors.len()
+        // Start at the sector between the first and last authored
+        // selected edges, irrespective of the disk traversal direction.
+        if src.corner_edges[sectors[1u64].loops[0u64]]
+            < src.corner_edges[sectors[m - 1u64].loops[0u64]]
+        {
+            let k = m - 1u64
+            while k > 0u64 {
+                sectors.swap(k, k - 1u64)
+                k -= 1u64
+            }
+        }
+        let boundary = Vec.new<Boundary>()
+        let starts = Vec.new<u64>()
+        let arc = false
+        let j = 0u64
+        while j < m {
+            let next = (j + 1u64) % m
+            let prev = (j + m - 1u64) % m
+            let a = loops[sectors[j].loops[0u64]].dir
+            let b = loops[sectors[next].loops[0u64]].dir
+            let owner = sectors[j].loops[0u64]
+            starts.push(boundary.len())
+            let delta = sectors[j].delta
+            if sectors[j].reflex && m >= 3u64 {
+                if arc {
+                    return .None
+                }
+                arc = true
+                boundary.push(Boundary {
+                    delta: delta.add(a.scale(a.dot(sectors[prev].delta.sub(delta)))),
+                    profile: Profile.Arc(delta),
+                    owner: owner
+                })
+                delta = delta.add(b.scale(b.dot(sectors[next].delta.sub(delta))))
+            }
+            let slen = sectors[j].loops.len()
+            if slen == 0u64 {
+                return .None
+            }
+            boundary.push(Boundary {
+                delta: delta,
+                profile: Profile.Edge(b),
+                owner: sectors[j].loops[slen - 1u64]
+            })
+            j += 1u64
+        }
+        let len = boundary.len()
+        let pos = arc_v3_from(src.positions[v])
+        if len == 2u64 {
+            let a = boundary[0u64].delta
+            let b = boundary[1u64].delta
+            if loops[start].dir.dot(loops[sectors[1u64].loops[0u64]].dir) > -0.5f32 {
+                return .None
+            }
+            let rp = 0u64
+            while rp < 4u64 {
+                parents.push(v)
+                rp += 1u64
+            }
+            let d0 = a
+            let d1 = b
+            let d2 = sampling.three.point(a, math.Vec3.ZERO, b, 1u64)
+            let d3 = sampling.three.point(a, math.Vec3.ZERO, b, 2u64)
+            let ds = [d0, d1, d2, d3]
+            let dsi = 0u64
+            while dsi < 4u64 {
+                let q = pos.add(ds[dsi].scale(width))
+                out.positions.push([q.x, q.y, q.z])
+                dsi += 1u64
+            }
+            let sj = 0u64
+            while sj < sectors.len() {
+                let li = 0u64
+                while li < sectors[sj].loops.len() {
+                    let k = sectors[sj].loops[li]
+                    inset[k].push(base + sj.to_i32())
+                    li += 1u64
+                }
+                let l0 = sectors[sj].loops[0u64]
+                if sj == 0u64 {
+                    paths[l0] = [base, base + 2i32, base + 3i32, base + 1i32]
+                } else {
+                    paths[l0] = [base + 1i32, base + 3i32, base + 2i32, base]
+                }
+                sj += 1u64
+            }
+            v += 1u64
+            continue
+        }
+        let .Some(points) = patch(boundary.view_of(), sampling) else {
+            return .None
+        }
+        let pi = 0u64
+        while pi < points.len() {
+            parents.push(v)
+            pi += 1u64
+        }
+        let ipt = 0u64
+        while ipt < points.len() {
+            let q = pos.add(points[ipt].scale(width))
+            out.positions.push([q.x, q.y, q.z])
+            ipt += 1u64
+        }
+        let sj = 0u64
+        while sj < sectors.len() {
+            let k = starts[sj]
+            let prev = (k + len - 1u64) % len
+            let corner_k = base + k.to_i32()
+            let inner_k = base + (len + 3u64 * k).to_i32()
+            let corner_prev = base + prev.to_i32()
+            let inner_prev = base + (len + 3u64 * prev).to_i32()
+            let l0 = sectors[sj].loops[0u64]
+            paths[l0] = [corner_k, inner_k + 1i32, inner_prev, corner_prev]
+            let is_arc = match boundary[k].profile {
+                .Arc(_) => true
+                .Edge(_) => false
+            }
+            if is_arc {
+                // Reverse the cap's arc on the inset face. Spokes in the
+                // same plane terminate at a shared boundary sample.
+                let kp1 = k + 1u64
+                let corner_k1 = base + kp1.to_i32()
+                let inner_k1 = base + (len + 3u64 * kp1).to_i32()
+                let row = [corner_k1, inner_k1 + 1i32, inner_k, corner_k]
+                let size = sectors[sj].loops.len()
+                if size > 3u64 {
+                    return .None
+                }
+                let idx = 0u64
+                while idx < size {
+                    let l = sectors[sj].loops[size - 1u64 - idx]
+                    let from = ba_core.div_ceil_u64(3u64 * idx, size)
+                    let to = ba_core.div_ceil_u64(3u64 * (idx + 1u64), size)
+                    let ri = from
+                    while ri <= to {
+                        inset[l].push(row[ri])
+                        ri += 1u64
+                    }
+                    idx += 1u64
+                }
+            } else {
+                let li = 0u64
+                while li < sectors[sj].loops.len() {
+                    let l = sectors[sj].loops[li]
+                    inset[l].push(corner_k)
+                    li += 1u64
+                }
+            }
+            sj += 1u64
+        }
+        let j = 0u64
+        while j < len {
+            let next = (j + 1u64) % len
+            let f = loops[boundary[j].owner].face
+            let cj = base + j.to_i32()
+            let ij = base + (len + 3u64 * j).to_i32()
+            let inext = base + (len + 3u64 * next).to_i32()
+            arc_emit(
+                src,
+                material,
+                mut out,
+                mut owners,
+                [cj, ij, ij + 2i32, ij + 1i32],
+                f,
+                true
+            )
+            arc_emit(
+                src,
+                material,
+                mut out,
+                mut owners,
+                [ij, inext + 1i32, inext + 2i32, ij + 2i32],
+                f,
+                true
+            )
+            j += 1u64
+        }
+        let face = Vec.with_capacity<i32>(len)
+        let fj = 0u64
+        while fj < len {
+            let ij = base + (len + 3u64 * fj).to_i32()
+            face.push(ij + 2i32)
+            fj += 1u64
+        }
+        arc_emit(
+            src,
+            material,
+            mut out,
+            mut owners,
+            face.view_of(),
+            loops[boundary[0u64].owner].face,
+            true
+        )
+        v += 1u64
+    }
+    let py = 0u64
+    while py < out.positions.len() {
+        let p = out.positions[py]
+        if !std.f32.is_finite(p[0])
+            || !std.f32.is_finite(p[1])
+            || !std.f32.is_finite(p[2])
+        {
+            return .None
+        }
+        py += 1u64
+    }
+    let si = 0u64
+    while si < sides.len() {
+        let plen = sides[si].len()
+        if plen == 1u64 {
+            si += 1u64
+            continue
+        }
+        if plen != 2u64 {
+            return .None
+        }
+        let a = sides[si][0u64]
+        let b = sides[si][1u64]
+        if !selected[a] {
+            si += 1u64
+            continue
+        }
+        let left = paths[a]
+        let right = paths[b]
+        let k = 0u64
+        while k < 3u64 {
+            let f = if k < 2u64 { loops[a].face } else { loops[b].face }
+            arc_emit(
+                src,
+                material,
+                mut out,
+                mut owners,
+                [right[3u64 - k], left[k], left[k + 1u64], right[2u64 - k]],
+                f,
+                true
+            )
+            k += 1u64
+        }
+        si += 1u64
+    }
+    // Acute corners can travel much farther than one bevel width.
+    // Decline overlap-clamped fans if either end crossed its peer.
+    if options.clamp_overlap {
+        let i = 0u64
+        while i < loops.len() {
+            if inset[i].len() == 0u64 {
+                return .None
+            }
+            let start_i = inset[i][inset[i].len() - 1u64]
+            let lnext = loops[i].next
+            if inset[lnext].len() == 0u64 {
+                return .None
+            }
+            let end_i = inset[lnext][0u64]
+            let start = start_i.to_u64()
+            let end = end_i.to_u64()
+            let d = arc_v3_from(out.positions[end]).sub(arc_v3_from(out.positions[start]))
+            if d.dot(loops[i].dir) <= 0.0f32 {
+                return .None
+            }
+            i += 1u64
+        }
+    }
+    let f = 0u64
+    while f + 1u64 < src.face_offsets.len() {
+        let ids = Vec.new<i32>()
+        let from = src.face_offsets[f].to_u64()
+        let to = src.face_offsets[f + 1u64].to_u64()
+        let ii = from
+        while ii < to {
+            let ri = 0u64
+            while ri < inset[ii].len() {
+                ids.push(inset[ii][ri])
+                ri += 1u64
+            }
+            ii += 1u64
+        }
+        arc_emit(src, material, mut out, mut owners, ids.view_of(), f, false)
+        f += 1u64
+    }
+    if !src.uvs.is_empty() {
+        let triangles = Vec.with_capacity<Vec<[u64; 3]>>(src.face_count())
+        let wf = 0u64
+        while wf + 1u64 < src.face_offsets.len() {
+            let first = src.face_offsets[wf].to_u64()
+            let count = (src.face_offsets[wf + 1u64] - src.face_offsets[wf]).to_u64()
+            let tris = Vec.new<[u64; 3]>()
+            let tri_res = ba_core.triangulate.checked_triangles(count, { idx => {
+                let pp = arc_point(src, first + idx)
+                [pp.x, pp.y, pp.z]
+            } }, mut tris)
+            if tri_res.is_err() {
+                return .None
+            }
+            let ti = 0u64
+            while ti < tris.len() {
+                let t = tris[ti]
+                tris[ti] = [first + t[0u64], first + t[1u64], first + t[2u64]]
+                ti += 1u64
+            }
+            triangles.push(move tris)
+            wf += 1u64
+        }
+        let tex = Vec.with_capacity<[f32; 2]>(out.corner_verts.len())
+        let of = 0u64
+        while of < owners.len() {
+            let owner = owners[of]
+            let .Some(face_slice) = out.face_verts(of) else {
+                return .None
+            }
+            let vi = 0u64
+            while vi < face_slice.len() {
+                let id = face_slice[vi]
+                let vv = id.to_u64()
+                let parent = parents[vv]
+                if parent >= disks.len() {
+                    return .None
+                }
+                let p = arc_v3_from(out.positions[vv])
+                let uv_opt = loop_uv(
+                    src,
+                    loops.view_of(),
+                    disks[parent].view_of(),
+                    triangles.view_of(),
+                    owner,
+                    p
+                )
+                let .Some(uv) = uv_opt else {
+                    return .None
+                }
+                tex.push(uv)
+                vi += 1u64
+            }
+            of += 1u64
+        }
+        out.uvs = move tex
+    }
+    // Inset polygons come last. A reflex corner can add several loops;
+    // only the last one continues the original outgoing edge.
+    if arc_vec_has_true(src.sharp_edge) {
+        let index = out.face_offsets[out.face_count() - src.face_count()].to_u64()
+        let outgoing = Vec.with_capacity<u64>(inset.len())
+        let ri = 0u64
+        while ri < inset.len() {
+            index += inset[ri].len()
+            outgoing.push(index - 1u64)
+            ri += 1u64
+        }
+        let .Some(_) = restore_sharp(src, mut out, outgoing.view_of()) else {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+// An original sharp edge becomes two distinct border edges on a fillet.
+// Do not mark the interior profile rows. On unselected edges both loops
+// still refer to one edge, and assigning it twice is intentional.
+pub fn restore_sharp(
+    src: ba_blend.Mesh,
+    mut out: ba_blend.Mesh,
+    outgoing: [u64],
+) -> Option<()> {
+    if arc_vec_has_true(src.sharp_edge) {
+        let edges_res = ba_core.blend_bridge.stack_geometry.edges(mut out)
+        if edges_res.is_err() {
+            return .None
+        }
+        out.sharp_edge.truncate(out.edges.len())
+        let fill_from = out.sharp_edge.len()
+        let fi = fill_from
+        while fi < out.edges.len() {
+            out.sharp_edge.push(false)
+            fi += 1u64
+        }
+        let limit = src.corner_edges.len()
+        if outgoing.len() < limit {
+            limit = outgoing.len()
+        }
+        let i = 0u64
+        while i < limit {
+            let edge = src.corner_edges[i]
+            let corner = outgoing[i]
+            if edge < 0i32 {
+                return .None
+            }
+            let eidx = edge.to_u64()
+            if eidx >= src.sharp_edge.len() {
+                return .None
+            }
+            if src.sharp_edge[eidx] {
+                if corner >= out.corner_edges.len() {
+                    return .None
+                }
+                let ce = out.corner_edges[corner]
+                if ce < 0i32 {
+                    return .None
+                }
+                let id = ce.to_u64()
+                if id >= out.sharp_edge.len() {
+                    return .None
+                }
+                out.sharp_edge[id] = true
+            }
+            i += 1u64
+        }
+    }
+    .Some(())
+}

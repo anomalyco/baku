@@ -1,0 +1,137 @@
+namespace ba_core.blend_bridge.sky
+
+// A procedural environment asset carries parameters, not a baked panorama.
+// The worker builds the Cycles sky node so its sun disc remains available
+// to background importance sampling at the original angular resolution.
+
+priv fn sky_read(storage: ba_blend.Value, key: str, default: f32) -> f32 {
+    match storage.field(key) {
+        .Some(v) => v.float(""),
+        .None => default
+    }
+}
+
+pub fn environment(
+    file: ba_blend.Blend,
+    node: ba_blend.Node,
+    mut scene: ba_scene_graph.Scene,
+) -> Option<ba_core.blend_bridge.surface.Definition> {
+    let .Some(raw) = file.get(node.old) else {
+        return .None
+    }
+    let .Some(storage) = raw.follow("storage") else {
+        return .None
+    }
+    if storage.ty_str() != "NodeTexSky" {
+        return .None
+    }
+    let model = storage.int("sky_model")
+    let sd = storage.floats3("sun_direction")
+    let params: [f32; 13] = [
+        sd[0u64],
+        sd[1u64],
+        sd[2u64],
+        sky_read(storage, "turbidity", 2.2f32),
+        sky_read(storage, "ground_albedo", 0.3f32),
+        sky_read(storage, "sun_size", 0.009512f32),
+        sky_read(storage, "sun_intensity", 1.0f32),
+        sky_read(storage, "sun_elevation", 0.261_799_4f32),
+        sky_read(storage, "sun_rotation", 0.0f32),
+        sky_read(storage, "altitude", 100.0f32),
+        sky_read(storage, "air_density", 1.0f32),
+        sky_read(storage, "dust_density", sky_read(storage, "aerosol_density", 1.0f32)),
+        sky_read(storage, "ozone_density", 1.0f32),
+    ]
+    return asset(mut scene, model, storage.int("sun_disc") != 0i64, params)
+}
+
+pub fn material(file: ba_blend.Blend, node: ba_blend.Node) -> Option<ba_core.blend_bridge.surface.Definition> {
+    let .Some(raw) = file.get(node.old) else {
+        return .None
+    }
+    let .Some(storage) = raw.follow("storage") else {
+        return .None
+    }
+    if storage.ty_str() != "NodeTexSky" {
+        return .None
+    }
+    let model = storage.int("sky_model")
+    if model < 0i64 || model > 3i64 {
+        return .None
+    }
+    let sky_type: str = if model == 0i64 {
+        "preetham"
+    } else if model == 1i64 {
+        "hosek_wilkie"
+    } else if model == 2i64 {
+        "single_scattering"
+    } else {
+        "multiple_scattering"
+    }
+    let sd = storage.floats3("sun_direction")
+    let x = sd[0u64]
+    let y = sd[1u64]
+    let z = sd[2u64]
+    let length = std.f32.sqrt(x * x + y * y + z * z)
+    let sun_direction: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    if length > 0.0f32 {
+        sun_direction = [x / length, y / length, z / length]
+    }
+    return .Some(ba_core.blend_bridge.surface.Definition.new("sky_texture")
+        .input("Vector", "vector")
+        .param("sky_type", ba_scene_graph.ShaderValue.Enum(sky_type))
+        .param("sun_direction", ba_scene_graph.ShaderValue.F3(sun_direction))
+        .param("sun_disc", ba_scene_graph.ShaderValue.Bool(storage.int("sun_disc") != 0i64))
+        .param("sun_size", ba_scene_graph.ShaderValue.F32(sky_read(storage, "sun_size", 0.009512f32)))
+        .param("sun_intensity", ba_scene_graph.ShaderValue.F32(sky_read(storage, "sun_intensity", 1.0f32)))
+        .param("sun_elevation", ba_scene_graph.ShaderValue.F32(sky_read(storage, "sun_elevation", 0.261_799_4f32)))
+        .param("sun_rotation", ba_scene_graph.ShaderValue.F32(sky_read(storage, "sun_rotation", 0.0f32)))
+        .param("altitude", ba_scene_graph.ShaderValue.F32(sky_read(storage, "altitude", 100.0f32)))
+        .param("air_density", ba_scene_graph.ShaderValue.F32(sky_read(storage, "air_density", 1.0f32)))
+        .param(
+            "aerosol_density",
+            ba_scene_graph.ShaderValue.F32(sky_read(storage, "dust_density", sky_read(storage, "aerosol_density", 1.0f32))),
+        )
+        .param("ozone_density", ba_scene_graph.ShaderValue.F32(sky_read(storage, "ozone_density", 1.0f32)))
+        .param("turbidity", ba_scene_graph.ShaderValue.F32(sky_read(storage, "turbidity", 2.2f32)))
+        .param("ground_albedo", ba_scene_graph.ShaderValue.F32(sky_read(storage, "ground_albedo", 0.3f32)))
+        .out("Color", "color"))
+}
+
+pub fn asset(
+    mut scene: ba_scene_graph.Scene,
+    model: i64,
+    disc: bool,
+    params: [f32; 13],
+) -> Option<ba_core.blend_bridge.surface.Definition> {
+    if model < 0i64 || model > 3i64 {
+        return .None
+    }
+    let pi = 0u64
+    while pi < 13u64 {
+        if !std.f32.is_finite(params[pi]) {
+            return .None
+        }
+        pi = pi + 1u64
+    }
+    if params[6u64] < 0.0f32 {
+        return .None
+    }
+    let bytes = Vec.with_capacity<u8>(9u64 + 4u64 + 4u64 + 13u64 * 4u64)
+    bytes.push_bytes(b"BASKY001")
+    bytes.push_u32_le(model.to_u32())
+    bytes.push_u32_le(if disc { 1u32 } else { 0u32 })
+    let pj = 0u64
+    while pj < 13u64 {
+        let p = params[pj]
+        let q: f32 = if p == 0.0f32 { 0.0f32 } else { p }
+        ba_core.push_f32_le(mut bytes, q)
+        pj = pj + 1u64
+    }
+    let h = ba_scene_graph.slab_hash(13u16, 1u16, 1u32, bytes.len(), bytes.view_of())
+    let id = ba_core.id_from_slice(h, 0u64)
+    if !scene.assets.contains(id) {
+        scene.assets.insert(id, move bytes)
+    }
+    return .Some(ba_core.blend_bridge.surface.texture_definition(true, h, "Linear", .None, .None))
+}

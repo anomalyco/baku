@@ -1,0 +1,358 @@
+namespace ba_core.anim
+
+// Blender shape-key preparation and evaluation.
+//
+// Relative keys add per-block deltas to the basis, optionally masked by a
+// vertex group; absolute keys interpolate key blocks by evaluation time.
+// Vertex-group masks are folded into the prepared deltas, so evaluation is a
+// single linear combination of fixed-size delta streams.
+
+priv const ash_INTERP_LINEAR: i32 = 0i32
+priv const ash_INTERP_CARDINAL: i32 = 1i32
+priv const ash_INTERP_BSPLINE: i32 = 2i32
+priv const ash_INTERP_CATMULL_ROM: i32 = 3i32
+
+/// Extract the shape keys attached to a mesh, or none when the mesh has no Key.
+///
+/// Delegates to the SDNA snapshot in ba-blend; Key.ctime stays in raw scene
+/// frames (absolute evaluation divides by 100 to match KeyBlock.pos).
+pub fn shape_keys(mesh: ba_blend.Value) -> Result<Option<ba_blend.ShapeKeys>, ba_core.Error> {
+    return ba_core.lift_blend(ba_blend.shape_keys_read(mesh))
+}
+
+/// Prepared shape-key streams in mesh vertex order. There is one delta stream
+/// per key block, including the basis block (whose delta is always zero).
+pub struct Shapes {
+    pub basis: Vec<math.Vec3>,
+    pub deltas: Vec<Vec<math.Vec3>>,
+}
+
+priv fn ash_slider_range(block: ba_blend.KeyBlock) -> Result<(f32, f32), ba_core.Error> {
+    let min = block.slider_min
+    let max: f32 = if min == 0.0f32 && block.slider_max == 0.0f32 { 1.0f32 } else { block.slider_max }
+    ba_core.ensure(std.f32.is_finite(min) && std.f32.is_finite(max) && min <= max, "invalid shape key slider range")?
+    return .Ok((min, max))
+}
+
+priv fn ash_group_weight(mesh: ba_blend.Mesh, vertex: u64, group: u32) -> f32 {
+    let entries_opt = mesh.weights.get_view(vertex)
+    let entries = match entries_opt {
+        .Some(v) => v,
+        .None => return 0.0f32,
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].0 == group {
+            return entries[i].1
+        }
+        i += 1u64
+    }
+    return 0.0f32
+}
+
+/// Build the basis and one delta stream per key block.
+///
+/// Relative deltas are positions minus their block's relative reference and
+/// are multiplied by the block's vertex-group weight when that group exists.
+/// Absolute deltas are positions minus the basis; Blender's absolute evaluation
+/// ignores vertex groups and mute flags.
+pub fn prepare(keys: ba_blend.ShapeKeys, mesh: ba_blend.Mesh) -> Result<Shapes, ba_core.Error> {
+    ba_core.ensure(!keys.blocks.is_empty(), "shape keys have no blocks")?
+    ba_core.ensure(keys.basis < keys.blocks.len(), "shape key basis index out of range")?
+    ba_core.ensure(std.f32.is_finite(keys.time), "invalid shape time")?
+    let vertex_count = mesh.positions.len()
+    let bi: u64 = 0u64
+    while bi < keys.blocks.len() {
+        let block = keys.blocks[bi]
+        ba_core.ensure(block.positions.len() == vertex_count, "shape key vertex count mismatch")?
+        let vi: u64 = 0u64
+        while vi < block.positions.len() {
+            let p = block.positions[vi]
+            ba_core.ensure(std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && std.f32.is_finite(p[2]), "shape key vertex count mismatch")?
+            vi += 1u64
+        }
+        bi += 1u64
+    }
+    let basis: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(vertex_count)
+    let bv: u64 = 0u64
+    while bv < vertex_count {
+        let bp = keys.blocks[keys.basis].positions[bv]
+        basis.push(math.Vec3.new(bp[0], bp[1], bp[2]))
+        bv += 1u64
+    }
+    let block_count = keys.blocks.len()
+    let deltas: Vec<Vec<math.Vec3>> = Vec.with_capacity<Vec<math.Vec3>>(block_count)
+    if keys.relative {
+        let index: u64 = 0u64
+        while index < block_count {
+            if index == keys.basis {
+                deltas.push(Vec.filled<math.Vec3>(vertex_count, math.Vec3.ZERO))
+                index += 1u64
+                continue
+            }
+            let block = keys.blocks[index]
+            ba_core.ensure(block.relative < block_count, "shape key relative index out of range")?
+            let group_opt: Option<u32> = .None
+            if !block.vertex_group.is_empty() {
+                let gi: u64 = 0u64
+                let found: Option<u64> = .None
+                while gi < mesh.vertex_groups.len() {
+                    if mesh.vertex_groups[gi] == block.vertex_group {
+                        found = .Some(gi)
+                        break
+                    }
+                    gi += 1u64
+                }
+                if found is .Some(idx) {
+                    if idx <= 4294967295u64 {
+                        group_opt = .Some(idx.to_u32())
+                    }
+                }
+            }
+            let delta: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(vertex_count)
+            let vertex: u64 = 0u64
+            while vertex < vertex_count {
+                let bp = block.positions[vertex]
+                let rp = keys.blocks[block.relative].positions[vertex]
+                let d = math.Vec3.new(bp[0], bp[1], bp[2]).sub(math.Vec3.new(rp[0], rp[1], rp[2]))
+                if group_opt is .Some(group) {
+                    let weight = ash_group_weight(mesh, vertex, group)
+                    ba_core.ensure(std.f32.is_finite(weight), "invalid vertex group weight")?
+                    d = d.scale(weight)
+                }
+                delta.push(d)
+                vertex += 1u64
+            }
+            deltas.push(delta)
+            index += 1u64
+        }
+    } else {
+        let index: u64 = 0u64
+        while index < block_count {
+            let block = keys.blocks[index]
+            let delta: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(vertex_count)
+            let vertex: u64 = 0u64
+            while vertex < vertex_count {
+                let p = block.positions[vertex]
+                let bp = keys.blocks[keys.basis].positions[vertex]
+                delta.push(math.Vec3.new(p[0], p[1], p[2]).sub(math.Vec3.new(bp[0], bp[1], bp[2])))
+                vertex += 1u64
+            }
+            deltas.push(delta)
+            index += 1u64
+        }
+    }
+    let di: u64 = 0u64
+    while di < deltas.len() {
+        let vec = deltas[di]
+        let vi: u64 = 0u64
+        while vi < vec.len() {
+            let v = vec[vi]
+            ba_core.ensure(std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z), "shape delta overflow")?
+            vi += 1u64
+        }
+        di += 1u64
+    }
+    return .Ok(Shapes { basis: basis, deltas: deltas })
+}
+
+priv fn ash_curve_weights(t: f32, interpolation: i32) -> [f32; 4] {
+    let t2 = t * t
+    let t3 = t2 * t
+    if interpolation == ash_INTERP_CARDINAL || interpolation == ash_INTERP_CATMULL_ROM {
+        let fc: f32 = if interpolation == ash_INTERP_CARDINAL { 0.71f32 } else { 0.5f32 }
+        return [
+            (0.0f32 - fc) * t3 + 2.0f32 * fc * t2 - fc * t,
+            (2.0f32 - fc) * t3 + (fc - 3.0f32) * t2 + 1.0f32,
+            (fc - 2.0f32) * t3 + (3.0f32 - 2.0f32 * fc) * t2 + fc * t,
+            fc * t3 - fc * t2,
+        ]
+    }
+    if interpolation == ash_INTERP_BSPLINE {
+        return [
+            (0.0f32 - 0.16666666f32) * t3 + 0.5f32 * t2 - 0.5f32 * t + 0.16666666f32,
+            0.5f32 * t3 - t2 + 0.666_666_7f32,
+            (0.0f32 - 0.5f32) * t3 + 0.5f32 * t2 + 0.5f32 * t + 0.16666666f32,
+            0.16666666f32 * t3,
+        ]
+    }
+    return [0.0f32, 1.0f32 - t, t, 0.0f32]
+}
+
+priv fn ash_cmp_pos(a: f32, b: f32) -> Ordering {
+    if a < b {
+        return Ordering.Less
+    }
+    if a > b {
+        return Ordering.Greater
+    }
+    return Ordering.Equal
+}
+
+priv fn ash_absolute_coefficients(keys: ba_blend.ShapeKeys, time: f32) -> Result<Vec<f32>, ba_core.Error> {
+    let block_count = keys.blocks.len()
+    if block_count == 0u64 {
+        return .Ok(Vec.new<f32>())
+    }
+    ba_core.ensure(std.f32.is_finite(time), "shape key time is not finite")?
+    let order: Vec<u64> = Vec.with_capacity<u64>(block_count)
+    let oi: u64 = 0u64
+    while oi < block_count {
+        order.push(oi)
+        oi += 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < block_count {
+        let block = keys.blocks[bi]
+        ba_core.ensure(std.f32.is_finite(block.position), "shape key position is not finite")?
+        ba_core.ensure(block.interpolation >= ash_INTERP_LINEAR && block.interpolation <= ash_INTERP_CATMULL_ROM, "invalid shape key interpolation")?
+        bi += 1u64
+    }
+    order.sort_by { a, b => ash_cmp_pos(keys.blocks[a].position, keys.blocks[b].position) }
+    let first = keys.blocks[order[0]].position
+    let last = keys.blocks[order[block_count - 1u64]].position
+    let eval_time = ba_core.clamp_f32(time / 100.0f32, first, last)
+    let out: Vec<f32> = Vec.filled<f32>(block_count, 0.0f32)
+    if block_count == 1u64 {
+        out[order[0]] = 1.0f32
+        return .Ok(out)
+    }
+    let initial: u64 = if block_count - 1u64 < 2u64 { block_count - 1u64 } else { 2u64 }
+    let t0 = order[0]
+    let t1 = order[0]
+    let t2 = order[1]
+    let t3 = order[initial]
+    let w1 = keys.blocks[t1].position
+    let w2 = keys.blocks[t2].position
+    let w3 = keys.blocks[t3].position
+    let cursor = initial
+    let step: u64 = 0u64
+    while step < block_count + 4u64 {
+        if w2 >= eval_time {
+            break
+        }
+        if cursor + 1u64 >= block_count {
+            if w2 == w3 {
+                break
+            }
+        } else {
+            cursor += 1u64
+        }
+        t0 = t1
+        t1 = t2
+        w1 = w2
+        t2 = t3
+        w2 = w3
+        t3 = order[cursor]
+        w3 = keys.blocks[t3].position
+        step += 1u64
+    }
+    let bspline = keys.blocks[t1].interpolation == ash_INTERP_BSPLINE || keys.blocks[t2].interpolation == ash_INTERP_BSPLINE
+    if !bspline {
+        if eval_time <= w1 {
+            out[t1] = 1.0f32
+            return .Ok(out)
+        }
+        if eval_time >= w2 {
+            out[t2] = 1.0f32
+            return .Ok(out)
+        }
+    } else if eval_time > w2 {
+        eval_time = w2
+        t3 = t2
+    }
+    let span = w2 - w1
+    let delta: f32 = if span == 0.0f32 {
+        if !bspline {
+            out[t2] = 1.0f32
+            return .Ok(out)
+        }
+        0.0f32
+    } else {
+        (eval_time - w1) / span
+    }
+    let first_kind = keys.blocks[t1].interpolation
+    let second_kind = keys.blocks[t2].interpolation
+    let weights = ash_curve_weights(delta, first_kind)
+    if first_kind != second_kind {
+        let other = ash_curve_weights(delta, second_kind)
+        let wi: u64 = 0u64
+        while wi < 4u64 {
+            weights[wi] = weights[wi] + (other[wi] - weights[wi]) * delta
+            wi += 1u64
+        }
+    }
+    let targets: [u64; 4] = [t0, t1, t2, t3]
+    let ti: u64 = 0u64
+    while ti < 4u64 {
+        let target = targets[ti]
+        out[target] = out[target] + weights[ti]
+        ti += 1u64
+    }
+    return .Ok(out)
+}
+
+/// Evaluate per-block influence coefficients for the current values and time.
+///
+/// Relative keys clamp each value to the block slider range (0..1 for the
+/// legacy zero range), zero muted blocks and the basis, and ignore time.
+/// Absolute keys ignore values and interpolate blocks at time (raw Key.ctime
+/// units, divided by 100 to match KeyBlock.position).
+pub fn coefficients(keys: ba_blend.ShapeKeys, values: [f32], time: f32) -> Result<Vec<f32>, ba_core.Error> {
+    let block_count = keys.blocks.len()
+    if block_count == 0u64 {
+        return .Ok(Vec.new<f32>())
+    }
+    if !keys.relative {
+        return ash_absolute_coefficients(keys, time)
+    }
+    ba_core.ensure(values.len() == block_count, "expected one shape key value per block")?
+    ba_core.ensure(keys.basis < block_count, "shape key basis index out of range")?
+    let out: Vec<f32> = Vec.filled<f32>(block_count, 0.0f32)
+    let index: u64 = 0u64
+    while index < block_count {
+        let block = keys.blocks[index]
+        if index == keys.basis || block.muted {
+            index += 1u64
+            continue
+        }
+        let value = values[index]
+        ba_core.ensure(std.f32.is_finite(value), "shape key value is not finite")?
+        let range = ash_slider_range(block)?
+        out[index] = ba_core.clamp_f32(value, range.0, range.1)
+        index += 1u64
+    }
+    return .Ok(out)
+}
+
+/// Combine the basis with the prepared deltas using per-block coefficients.
+pub fn blend(shapes: Shapes, coefficients: [f32]) -> Result<Vec<math.Vec3>, ba_core.Error> {
+    ba_core.ensure(coefficients.len() == shapes.deltas.len(), "expected one coefficient per shape key block")?
+    let vertex_count = shapes.basis.len()
+    let out: Vec<math.Vec3> = shapes.basis.clone()
+    let i: u64 = 0u64
+    while i < shapes.deltas.len() {
+        let delta_vec = shapes.deltas[i]
+        let coefficient = coefficients[i]
+        ba_core.ensure(delta_vec.len() == vertex_count, "shape key delta length mismatch")?
+        ba_core.ensure(std.f32.is_finite(coefficient), "shape key coefficient is not finite")?
+        if coefficient != 0.0f32 {
+            let v: u64 = 0u64
+            while v < vertex_count {
+                let x = out[v].x + delta_vec[v].x * coefficient
+                let y = out[v].y + delta_vec[v].y * coefficient
+                let z = out[v].z + delta_vec[v].z * coefficient
+                out[v] = math.Vec3.new(x, y, z)
+                v += 1u64
+            }
+        }
+        i += 1u64
+    }
+    let vi: u64 = 0u64
+    while vi < out.len() {
+        let p = out[vi]
+        ba_core.ensure(std.f32.is_finite(p.x) && std.f32.is_finite(p.y) && std.f32.is_finite(p.z), "invalid blended shape position")?
+        vi += 1u64
+    }
+    return .Ok(out)
+}

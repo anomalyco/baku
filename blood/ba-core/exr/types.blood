@@ -1,0 +1,621 @@
+/// Public OpenEXR v2 types, shared byte readers and writers, and zlib helpers.
+namespace ba_core.exr
+
+/// Compression codes 0..=9 defined by the OpenEXR v2 scanline and tiled formats.
+/// Code 0 is `Uncompressed` (the wire format reserves no `.None` variant).
+@derive(Eq, Show, Copy)
+pub enum Compression {
+    Uncompressed
+    Rle
+    Zips
+    Zip
+    Piz
+    Pxr24
+    B44
+    B44a
+    Dwaa
+    Dwab
+}
+
+pub fn Compression.from_code(code: u8) -> Option<Compression> {
+    match code {
+        0 => .Some(.Uncompressed),
+        1 => .Some(.Rle),
+        2 => .Some(.Zips),
+        3 => .Some(.Zip),
+        4 => .Some(.Piz),
+        5 => .Some(.Pxr24),
+        6 => .Some(.B44),
+        7 => .Some(.B44a),
+        8 => .Some(.Dwaa),
+        9 => .Some(.Dwab),
+        _ => .None,
+    }
+}
+
+pub fn Compression.code(c: Compression) -> u8 {
+    match c {
+        .Uncompressed => 0,
+        .Rle => 1,
+        .Zips => 2,
+        .Zip => 3,
+        .Piz => 4,
+        .Pxr24 => 5,
+        .B44 => 6,
+        .B44a => 7,
+        .Dwaa => 8,
+        .Dwab => 9,
+    }
+}
+
+/// Scanlines per scanline block, or tile rows per tiled level block.
+pub fn Compression.lines_per_block(c: Compression) -> u32 {
+    match c {
+        .Uncompressed => 1,
+        .Rle => 1,
+        .Zips => 1,
+        .Zip => 16,
+        .Piz => 32,
+        .Pxr24 => 16,
+        .B44 => 32,
+        .B44a => 32,
+        .Dwaa => 32,
+        .Dwab => 256,
+    }
+}
+
+/// OpenEXR channel pixel types and their wire codes.
+@derive(Eq, Show, Copy)
+pub enum PixelType {
+    Uint
+    Half
+    Float
+}
+
+pub fn PixelType.from_code(code: i32) -> Option<PixelType> {
+    match code {
+        0 => .Some(.Uint),
+        1 => .Some(.Half),
+        2 => .Some(.Float),
+        _ => .None,
+    }
+}
+
+pub fn PixelType.code(t: PixelType) -> i32 {
+    match t {
+        .Uint => 0,
+        .Half => 1,
+        .Float => 2,
+    }
+}
+
+/// Bytes per sample: 4 for Uint, 2 for Half, 4 for Float.
+pub fn PixelType.byte_size(t: PixelType) -> u64 {
+    match t {
+        .Uint => 4u64,
+        .Half => 2u64,
+        .Float => 4u64,
+    }
+}
+
+/// Selects whether B44 compression permits B44a 3-byte flat blocks.
+@derive(Eq, Show, Copy)
+priv enum B44Mode {
+    Standard
+    Flat
+}
+
+/// OpenEXR line order codes 0..=2.
+@derive(Eq, Show, Copy)
+pub enum LineOrder {
+    IncreasingY
+    DecreasingY
+    RandomY
+}
+
+pub fn LineOrder.from_code(code: i32) -> Option<LineOrder> {
+    match code {
+        0 => .Some(.IncreasingY),
+        1 => .Some(.DecreasingY),
+        2 => .Some(.RandomY),
+        _ => .None,
+    }
+}
+
+pub fn LineOrder.code(l: LineOrder) -> i32 {
+    match l {
+        .IncreasingY => 0,
+        .DecreasingY => 1,
+        .RandomY => 2,
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub enum LevelMode {
+    OneLevel
+    Mipmap
+    Ripmap
+}
+
+pub fn LevelMode.from_code(code: u8) -> Option<LevelMode> {
+    match code {
+        0 => .Some(.OneLevel),
+        1 => .Some(.Mipmap),
+        2 => .Some(.Ripmap),
+        _ => .None,
+    }
+}
+
+pub fn LevelMode.code(m: LevelMode) -> u8 {
+    match m {
+        .OneLevel => 0,
+        .Mipmap => 1,
+        .Ripmap => 2,
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub enum LevelRoundingMode {
+    RoundDown
+    RoundUp
+}
+
+pub fn LevelRoundingMode.from_code(code: u8) -> Option<LevelRoundingMode> {
+    match code {
+        0 => .Some(.RoundDown),
+        1 => .Some(.RoundUp),
+        _ => .None,
+    }
+}
+
+pub fn LevelRoundingMode.code(r: LevelRoundingMode) -> u8 {
+    match r {
+        .RoundDown => 0,
+        .RoundUp => 1,
+    }
+}
+
+/// Inclusive integer pixel rectangle.
+@derive(Eq, Show, Copy)
+pub struct Box2i {
+    pub min_x: i32 = 0
+    pub min_y: i32 = 0
+    pub max_x: i32 = 0
+    pub max_y: i32 = 0
+}
+
+pub fn Box2i.is_empty(b: Box2i) -> bool {
+    b.max_x < b.min_x || b.max_y < b.min_y
+}
+
+pub fn Box2i.width(b: Box2i) -> u64 {
+    if b.max_x < b.min_x { return 0u64 }
+    (b.max_x.to_i64() - b.min_x.to_i64() + 1i64).to_u64()
+}
+
+pub fn Box2i.height(b: Box2i) -> u64 {
+    if b.max_y < b.min_y { return 0u64 }
+    (b.max_y.to_i64() - b.min_y.to_i64() + 1i64).to_u64()
+}
+
+pub fn Box2i.contains(b: Box2i, x: i32, y: i32) -> bool {
+    !b.is_empty() && x >= b.min_x && x <= b.max_x && y >= b.min_y && y <= b.max_y
+}
+
+@derive(Eq, Show, Copy)
+pub struct Box2f {
+    pub min_x: f32 = 0.0
+    pub min_y: f32 = 0.0
+    pub max_x: f32 = 0.0
+    pub max_y: f32 = 0.0
+}
+
+@derive(Eq, Show, Copy)
+pub struct V2f {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+@derive(Eq, Show, Copy)
+pub struct V2i {
+    pub x: i32 = 0
+    pub y: i32 = 0
+}
+
+@derive(Eq, Show, Copy)
+pub struct V3f {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+}
+
+@derive(Eq, Show, Copy)
+pub struct Chromaticities {
+    pub red_x: f32 = 0.0
+    pub red_y: f32 = 0.0
+    pub green_x: f32 = 0.0
+    pub green_y: f32 = 0.0
+    pub blue_x: f32 = 0.0
+    pub blue_y: f32 = 0.0
+    pub white_x: f32 = 0.0
+    pub white_y: f32 = 0.0
+}
+
+/// One OpenEXR header channel. Pixel data is packed in this list's order, which is
+/// strictly increasing by name (OpenEXR sorts channel names lexicographically).
+@derive(Eq, Show)
+pub struct Channel {
+    pub name: str = ""
+    pub pixel_type: PixelType = .Half
+    pub p_linear: bool = false
+    pub x_sampling: i32 = 1
+    pub y_sampling: i32 = 1
+}
+
+pub fn Channel.is_subsampled(c: Channel) -> bool {
+    c.x_sampling != 1 || c.y_sampling != 1
+}
+
+/// Decoded samples for one channel at one level, row-major from the data window's
+/// minimum Y to maximum Y, in the channel's little-endian wire format.
+pub struct ChannelData {
+    pub name: str = ""
+    pub pixel_type: PixelType = .Half
+    pub samples: Vec<u8> = []
+}
+
+pub fn ChannelData.sample_count(c: ChannelData) -> u64 {
+    c.samples.len() / c.pixel_type.byte_size()
+}
+
+@derive(Eq, Show, Copy)
+pub struct TileDesc {
+    pub width: u32 = 64
+    pub height: u32 = 64
+    pub level_mode: LevelMode = .OneLevel
+    pub rounding_mode: LevelRoundingMode = .RoundDown
+}
+
+pub fn TileDesc.new(width: u32, height: u32) -> TileDesc {
+    TileDesc { width, height }
+}
+
+/// A non-standard or preserved OpenEXR attribute payload.
+pub enum AttributeValue {
+    Box2i(Box2i)
+    Box2f(Box2f)
+    V2f(V2f)
+    V2i(V2i)
+    V3f(V3f)
+    Float(f32)
+    Double(f64)
+    Int(i32)
+    String(str)
+    Chromaticities(Chromaticities)
+    Opaque { type_name: str, data: Vec<u8> }
+}
+
+/// A named attribute. Standard header attributes live in [[Header]] fields; all others
+/// are preserved here in file order, including unrecognized types as `.Opaque`.
+pub struct Attribute {
+    pub name: str = ""
+    pub value: AttributeValue
+}
+
+/// OpenEXR type-name string for `a`.
+pub fn Attribute.type_name(a: Attribute) -> str {
+    match a.value {
+        .Box2i(_) => "box2i",
+        .Box2f(_) => "box2f",
+        .V2f(_) => "v2f",
+        .V2i(_) => "v2i",
+        .V3f(_) => "v3f",
+        .Float(_) => "float",
+        .Double(_) => "double",
+        .Int(_) => "int",
+        .String(_) => "string",
+        .Chromaticities(_) => "chromaticities",
+        .Opaque { type_name, .. } => type_name.clone(),
+    }
+}
+
+/// Parsed header attributes for one part. Standard fields carry the OpenEXR defaults;
+/// multi-part `name`, `type`, and `chunkCount` are present in `Option` fields only
+/// when the file or caller supplies them.
+pub struct Header {
+    pub channels: Vec<Channel> = []
+    pub compression: Compression = .Zip
+    pub data_window: Box2i = Box2i {}
+    pub display_window: Box2i = Box2i {}
+    pub line_order: LineOrder = .IncreasingY
+    pub pixel_aspect_ratio: f32 = 1.0
+    pub screen_window_center: V2f = V2f {}
+    pub screen_window_width: f32 = 1.0
+    pub tiles: Option<TileDesc> = .None
+    pub name: Option<str> = .None
+    pub part_type: Option<str> = .None
+    pub chunk_count: Option<u32> = .None
+    pub dwa_compression_level: f32 = 45.0
+    pub attributes: Vec<Attribute> = []
+}
+
+pub fn Header.new() -> Header {
+    Header {}
+}
+
+/// Decoded samples for one level of one part.
+pub struct Level {
+    pub level_x: u32 = 0
+    pub level_y: u32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub channels: Vec<ChannelData> = []
+}
+
+pub struct Part {
+    pub header: Header
+    pub levels: Vec<Level> = []
+}
+
+pub struct Image {
+    pub parts: Vec<Part> = []
+}
+
+pub fn Image.new() -> Image {
+    Image {}
+}
+
+/// Hard bounds enforced while decoding and constructing images. Every `max_*` value is
+/// inclusive; zero accepts only empty input for that quantity.
+@derive(Eq, Show, Copy)
+pub struct Limits {
+    pub max_width: u32 = 65_536
+    pub max_height: u32 = 65_536
+    pub max_pixels: u64 = 67_108_864
+    pub max_parts: u32 = 64
+    pub max_channels: u32 = 1024
+    pub max_chunk_bytes: u64 = 268_435_456
+    pub max_attributes: u32 = 1024
+    pub max_attribute_bytes: u64 = 16_777_216
+    pub max_levels: u32 = 64
+    pub max_name_bytes: u64 = 255
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {}
+}
+
+/// Encoder policy. `.None` keeps the corresponding per-part [[Header]] field; `.Some`
+/// overrides it for every part in the encoded file.
+@derive(Eq, Show, Copy)
+pub struct Options {
+    pub compression: Option<Compression> = .None
+    pub line_order: Option<LineOrder> = .None
+    pub dwa_compression_level: Option<f32> = .None
+}
+
+pub fn Options.default() -> Options {
+    Options {}
+}
+
+@derive(Eq, Show, Copy)
+pub enum LimitKind {
+    Width
+    Height
+    Pixels
+    Parts
+    Channels
+    ChunkBytes
+    Attributes
+    AttributeBytes
+    Levels
+    NameBytes
+}
+
+@derive(Eq, Show, Copy)
+pub enum Error {
+    Truncated
+    Malformed
+    Unsupported
+    Overflow
+    LimitExceeded { limit: LimitKind, value: u64, max: u64 }
+    InvalidMagic
+    InvalidVersion
+    InvalidAttribute
+    MissingAttribute
+    InvalidChannel
+    InvalidChunk
+    InvalidTile
+    CompressedSize
+}
+
+/// Non-blocking immediate check that `at..at+count` lies in `data`.
+priv fn ensure_available(data: [u8], at: u64, count: u64) fails { Error } {
+    if at > data.len() || count > data.len() - at { fail Error.Truncated }
+}
+
+priv fn read_u8(data: [u8], mut at: u64) -> u8 fails { Error } {
+    ensure_available(data, at, 1u64)?
+    let v = data[at]
+    at += 1u64
+    v
+}
+
+priv fn read_u16_le(data: [u8], mut at: u64) -> u16 fails { Error } {
+    ensure_available(data, at, 2u64)?
+    let v = std.bytes.load_u16_le(data, at)
+    at += 2u64
+    v
+}
+
+priv fn read_u32_le(data: [u8], mut at: u64) -> u32 fails { Error } {
+    ensure_available(data, at, 4u64)?
+    let v = std.bytes.load_u32_le(data, at)
+    at += 4u64
+    v
+}
+
+priv fn read_i32_le(data: [u8], mut at: u64) -> i32 fails { Error } {
+    ensure_available(data, at, 4u64)?
+    let v = std.bytes.load_u32_le(data, at).to_i32()
+    at += 4u64
+    v
+}
+
+priv fn read_u64_le(data: [u8], mut at: u64) -> u64 fails { Error } {
+    ensure_available(data, at, 8u64)?
+    let v = std.bytes.load_u64_le(data, at)
+    at += 8u64
+    v
+}
+
+priv fn read_f32_le(data: [u8], mut at: u64) -> f32 fails { Error } {
+    ensure_available(data, at, 4u64)?
+    let v = std.f32.from_bits(std.bytes.load_u32_le(data, at))
+    at += 4u64
+    v
+}
+
+priv fn read_f64_le(data: [u8], mut at: u64) -> f64 fails { Error } {
+    ensure_available(data, at, 8u64)?
+    let v = std.f64.from_bits(std.bytes.load_u64_le(data, at))
+    at += 8u64
+    v
+}
+
+priv fn read_slice(data: [u8], mut at: u64, count: u64) -> [u8] fails { Error } {
+    ensure_available(data, at, count)?
+    let start = at
+    at += count
+    data[start..start + count]
+}
+
+/// Reads a NUL-terminated UTF-8 name or string attribute value of at most `max_bytes`
+/// bytes before the terminator.
+priv fn read_cstr(data: [u8], mut at: u64, max_bytes: u64) -> str fails { Error } {
+    if at > data.len() { fail Error.Truncated }
+    let end = std.bytes.find_byte(data, at, data.len(), 0u8)
+    if end >= data.len() { fail Error.Truncated }
+    let n = end - at
+    if n > max_bytes {
+        fail Error.LimitExceeded { limit: .NameBytes, value: n, max: max_bytes }
+    }
+    let s = std.text.from_utf8_slice(data[at..end]) catch {
+        std.Malformed => fail Error.Malformed,
+    }
+    at = end + 1u64
+    s
+}
+
+priv fn write_u8(mut out: Vec<u8>, v: u8) {
+    out.push(v)
+}
+
+priv fn write_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push((v >> 8u16).to_u8())
+}
+
+priv fn write_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push((v >> 24u32).to_u8())
+}
+
+priv fn write_i32_le(mut out: Vec<u8>, v: i32) {
+    write_u32_le(mut out, v.to_u32())
+}
+
+priv fn write_u64_le(mut out: Vec<u8>, v: u64) {
+    write_u32_le(mut out, (v & 0xffff_ffffu64).to_u32())
+    write_u32_le(mut out, (v >> 32u64).to_u32())
+}
+
+priv fn write_f32_le(mut out: Vec<u8>, v: f32) {
+    write_u32_le(mut out, v.to_bits())
+}
+
+priv fn write_f64_le(mut out: Vec<u8>, v: f64) {
+    write_u64_le(mut out, v.to_bits())
+}
+
+priv fn write_bytes(mut out: Vec<u8>, bytes: [u8]) {
+    out.push_bytes(bytes)
+}
+
+/// Appends `s` and a NUL terminator, rejecting interior NUL bytes.
+priv fn write_cstr(mut out: Vec<u8>, s: str) fails { Error } {
+    let bytes: Vec<u8> = std.bytes.of_str(s)
+    for b in bytes {
+        if b == 0u8 { fail Error.InvalidAttribute }
+        out.push(b)
+    }
+    out.push(0u8)
+}
+
+priv fn checked_add(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b { .None } else { .Some(a + b) }
+}
+
+priv fn checked_mul(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 || b == 0u64 {
+        .Some(0u64)
+    } else if a > std.u64.MAX / b {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+/// Canonical uncompressed block size: `width * height * sum(channel sample bytes)`.
+priv fn block_raw_size(channels: [Channel], width: u32, height: u32) -> u64 fails { Error } {
+    let line: u64 = 0u64
+    let w = width.to_u64()
+    for c in channels {
+        let one = match checked_mul(w, c.pixel_type.byte_size()) {
+            .Some(v) => v,
+            .None => fail Error.Overflow,
+        }
+        line = match checked_add(line, one) {
+            .Some(v) => v,
+            .None => fail Error.Overflow,
+        }
+    }
+    match checked_mul(line, height.to_u64()) {
+        .Some(v) => v,
+        .None => fail Error.Overflow,
+    }
+}
+
+priv fn f32_from_half_bits(bits: u16) -> f32 {
+    std.f16.to_f32(std.f16.from_bits(bits))
+}
+
+priv fn half_bits_from_f32(v: f32) -> u16 {
+    std.f16.to_bits(v.to_f16())
+}
+
+/// RFC 1950 zlib stream around DEFLATE at the default compression level.
+priv fn zlib_compress(input: [u8]) -> Vec<u8> {
+    std.compress.deflate.deflate_zlib(input)
+}
+
+/// Inflates one RFC 1950 zlib stream whose decoded length must be exactly `expected`.
+priv fn zlib_decompress(input: [u8], expected: u64) -> Vec<u8> fails { Error } {
+    let max_blocks = if input.len() > 1_000_000_000u64 {
+        std.u64.MAX
+    } else {
+        input.len() * 8u64 + 16u64
+    }
+    try {
+        std.compress.deflate.inflate_into_exact(input, expected, max_blocks)?
+    } catch {
+        std.compress.deflate.Error.Truncated => fail Error.Truncated,
+        std.compress.deflate.Error.Malformed => fail Error.Malformed,
+        std.compress.deflate.Error.OutputTooLarge => fail Error.CompressedSize,
+        std.compress.deflate.Error.ChecksumMismatch => fail Error.Malformed,
+        std.compress.deflate.Error.BlockLimit => fail Error.Malformed,
+        std.compress.deflate.Error.UnsupportedDictionary => fail Error.Unsupported,
+    }
+}

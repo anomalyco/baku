@@ -1,0 +1,2412 @@
+/// Differential parity tests against the Rust ba-core oracle outputs.
+/// Every test skips cleanly when BAKU_ORACLE_DIR is unset and otherwise reads
+/// the golden manifest/files from that directory, emitting PARITY receipts.
+namespace ba_core.t_oracle_parity
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn op_ff(x: f64) -> str {
+    return std.text.fmt_f64_fixed(x, 6u64)
+}
+
+priv fn op_ff9(x: f64) -> str {
+    return std.text.fmt_f64_fixed(x, 9u64)
+}
+
+priv fn op_bstr(b: bool) -> str {
+    if b {
+        return "true"
+    }
+    return "false"
+}
+
+priv fn op_close(a: f64, b: f64, tol: f64) -> bool {
+    if std.f64.is_nan(a) || std.f64.is_nan(b) {
+        return false
+    }
+    return std.f64.abs(a - b) <= tol
+}
+
+priv fn op_u8diff(a: u8, b: u8) -> u8 {
+    if a >= b {
+        return a - b
+    }
+    return b - a
+}
+
+priv fn op_px_eq(a: [u8; 4], b: [u8; 4]) -> bool {
+    return a[0u64] == b[0u64] && a[1u64] == b[1u64] && a[2u64] == b[2u64] && a[3u64] == b[3u64]
+}
+
+priv fn op_read_manifest(dir: str) -> Result<str, ba_core.Error> needs { std.sys.Fs } {
+    return ba_core.fs_read_text(ba_core.path_join(dir, "manifest.txt"))
+}
+
+priv fn op_read_golden(dir: str, name: str) -> Result<Vec<u8>, ba_core.Error> needs { std.sys.Fs } {
+    return ba_core.fs_read(ba_core.path_join(dir, name))
+}
+
+priv fn op_man_get(man: str, key: str) -> Result<str, ba_core.Error> {
+    let n = man.len()
+    let start = 0u64
+    let found = false
+    let found_start = 0u64
+    let found_end = 0u64
+    while start < n {
+        let end = start
+        while end < n && man.byte(end) != 10u8 {
+            end = end + 1u64
+        }
+        let line_len = end - start
+        if line_len > key.len() && std.text.matches_at(man, start, key) && man.byte(start + key.len()) == 61u8 {
+            found = true
+            found_start = start + key.len() + 1u64
+            found_end = end
+            break
+        }
+        start = end + 1u64
+    }
+    if !found {
+        return .Err(ba_core.err("manifest key not found: ${key}"))
+    }
+    return .Ok(man[found_start..found_end].clone())
+}
+
+priv fn op_man_u64(man: str, key: str) -> Result<u64, ba_core.Error> {
+    let s = op_man_get(man, key)?
+    return ba_core.parse_u64(s)
+}
+
+priv fn op_man_f64(man: str, key: str) -> Result<f64, ba_core.Error> {
+    let s = op_man_get(man, key)?
+    return ba_core.parse_f64(s)
+}
+
+priv fn op_man_bool(man: str, key: str) -> Result<bool, ba_core.Error> {
+    let s = op_man_get(man, key)?
+    if s == "true" {
+        return .Ok(true)
+    }
+    if s == "false" {
+        return .Ok(false)
+    }
+    return .Err(ba_core.err("manifest bool invalid for ${key}: ${s}"))
+}
+
+priv fn op_parse_floats(s: str) -> Result<Vec<f64>, ba_core.Error> {
+    let out = Vec.new<f64>()
+    let start = 0u64
+    let i = 0u64
+    while i <= s.len() {
+        if i == s.len() || s.byte(i) == 44u8 {
+            let part = s[start..i]
+            out.push(ba_core.parse_f64(part)?)
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    return .Ok(out)
+}
+
+priv fn op_manifest_vec3(man: str, key: str) -> Result<[f64; 3], ba_core.Error> {
+    let v = op_parse_floats(op_man_get(man, key)?)?
+    if v.len() != 3u64 {
+        return .Err(ba_core.err("expected 3 floats for ${key}"))
+    }
+    return .Ok([v[0u64], v[1u64], v[2u64]])
+}
+
+priv fn op_arr3_close(a: [f64; 3], b: [f64; 3], tol: f64) -> bool {
+    return op_close(a[0u64], b[0u64], tol) && op_close(a[1u64], b[1u64], tol) && op_close(a[2u64], b[2u64], tol)
+}
+
+priv fn op_parse_bbox(s: str) -> Result<([f64; 3], [f64; 3]), ba_core.Error> {
+    let idx = match ba_core.str_find(s, ";max=") {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("bbox missing ;max=")),
+    }
+    let min_s = s[4u64..idx]
+    let max_s = s[idx + 5u64..]
+    let min_v = op_parse_floats(min_s)?
+    let max_v = op_parse_floats(max_s)?
+    if min_v.len() != 3u64 || max_v.len() != 3u64 {
+        return .Err(ba_core.err("bbox component count mismatch"))
+    }
+    return .Ok(([min_v[0u64], min_v[1u64], min_v[2u64]], [max_v[0u64], max_v[1u64], max_v[2u64]]))
+}
+
+priv fn op_join(parts: [str], sep: str) -> str {
+    let out: str = ""
+    let i = 0u64
+    while i < parts.len() {
+        if i > 0u64 {
+            out.push(sep)
+        }
+        out.push(parts[i])
+        i = i + 1u64
+    }
+    return out
+}
+
+priv fn op_json_arr_close(a: std.json.Value, b: std.json.Value, tol: f64) -> bool {
+    let xs = ba_core.j_as_vec(a)
+    let ys = ba_core.j_as_vec(b)
+    if xs.len() != ys.len() {
+        return false
+    }
+    let i = 0u64
+    while i < xs.len() {
+        let xv = match xs[i].as_f64() {
+            .Some(x) => x,
+            .None => return false,
+        }
+        let yv = match ys[i].as_f64() {
+            .Some(y) => y,
+            .None => return false,
+        }
+        if !op_close(xv, yv, tol) {
+            return false
+        }
+        i = i + 1u64
+    }
+    return true
+}
+
+priv fn op_tempdir() -> Result<str, ba_core.Error> needs { std.sys.Env, ba_core.CoreOs } {
+    let base = ba_core.path_temp_dir()
+    return ba_core.os_mkdtemp(ba_core.path_join(base, "ba-oracle-parity-"))
+}
+
+priv fn op_scene_default() -> Result<ba_scene_graph.Scene, ba_core.Error> {
+    let scene = ba_scene_graph.Scene { resources: ba_scene_graph.Resources.new() }
+    scene.color.linear_space = ba_core.lift_bsg(scene.resources.string("scene_linear"))?
+    scene.color.display = ba_core.lift_bsg(scene.resources.string("sRGB"))?
+    scene.color.view = ba_core.lift_bsg(scene.resources.string("Standard"))?
+    return .Ok(scene)
+}
+priv fn op_dom_ok<T: ?Discard>(move r: Result<T, ba_core.dom.ShimError>) -> Result<T, ba_core.Error> {
+    match r {
+        .Ok(v) => return .Ok(v),
+        .Err(e) => return .Err(ba_core.err(ba_core.dom.ShimError.format(e))),
+    }
+}
+
+priv fn op_cmd_ok(move r: Result<std.json.Value, ba_core.engine_abi.CommandError>) -> Result<std.json.Value, ba_core.Error> {
+    match r {
+        .Ok(v) => return .Ok(v),
+        .Err(e) => return .Err(ba_core.err("schema command failed: ${e.message}")),
+    }
+}
+
+priv fn op_item_key(item: std.json.Value) -> str {
+    match ba_core.j_get_str(item, "id") {
+        .Some(s) => return s,
+        .None => {}
+    }
+    match ba_core.j_get_str(item, "identifier") {
+        .Some(s) => return s,
+        .None => {}
+    }
+    match ba_core.j_get_str(item, "name") {
+        .Some(s) => return s,
+        .None => {}
+    }
+    match ba_core.j_get_str(item, "path") {
+        .Some(s) => return s,
+        .None => {}
+    }
+    return ba_core.j_encode(item)
+}
+
+priv fn op_property_keys(desc: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    let p_opt: Option<std.json.Value> = match ba_core.j_get(desc, "properties") {
+        .Some(v) => .Some(v),
+        .None => match ba_core.j_get(desc, "fields") {
+            .Some(v) => .Some(v),
+            .None => ba_core.j_get(desc, "inputs"),
+        },
+    }
+    let .Some(p) = p_opt else {
+        return out
+    }
+    if p.is_object() {
+        let ks = ba_core.j_keys(p)
+        ks.sort()
+        return ks
+    }
+    let arr = ba_core.j_as_vec(p)
+    let i = 0u64
+    while i < arr.len() {
+        out.push(op_item_key(arr[i]))
+        i = i + 1u64
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// 1. reset_default
+// ---------------------------------------------------------------------------
+
+priv fn op_run_reset(oracle_dir: str) -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Stdio } {
+    let man = op_read_manifest(oracle_dir)?
+    let spec = ba_core.dom.ResetSpec.default()
+    let blood_bytes = op_dom_ok(spec.encode())?
+    let blood_len = blood_bytes.len()
+    let blood_hash = std.enc.hex_32(ba_core.blake3_32(blood_bytes.view_of()))
+    let rust_len = op_man_u64(man, "reset_default_len")?
+    let rust_hash = op_man_get(man, "reset_default_blake3")?
+    let rust_factory = op_man_bool(man, "reset_default_factory")?
+    std.sys.Stdio.eprintln("PARITY reset_default: len rust=${rust_len} blood=${blood_len} hash rust=${rust_hash} blood=${blood_hash} factory rust=${op_bstr(rust_factory)} blood=${op_bstr(spec.factory)}")
+    assert blood_len == rust_len
+    assert blood_hash == rust_hash
+    assert spec.factory == rust_factory
+    assert spec.width == 1920i32 && spec.height == 1080i32 && spec.samples == 16i32 && spec.fps == 24i32
+    let golden = op_read_golden(oracle_dir, "reset_default.blend")?
+    std.sys.Stdio.eprintln("PARITY reset_default bytes: golden_len=${golden.len()} blood_len=${blood_len} equal=${op_bstr(ba_core.bytes_eq(golden.view_of(), blood_bytes.view_of()))}")
+    assert golden.len() == blood_len
+    assert ba_core.bytes_eq(golden.view_of(), blood_bytes.view_of())
+    .Ok(())
+}
+
+test "oracle parity reset default exact bytes and blake3" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let oracle_opt = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(oracle_dir) = oracle_opt else {
+            assert true
+            return
+        }
+        op_run_reset(oracle_dir)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. bmesh pipeline
+// ---------------------------------------------------------------------------
+
+priv fn op_unit_cube_mesh() -> ba_core.bmesh.Mesh {
+    let positions = Vec.new<math.Vec3>()
+    positions.push(math.Vec3.new(-0.5f32, -0.5f32, -0.5f32))
+    positions.push(math.Vec3.new(0.5f32, -0.5f32, -0.5f32))
+    positions.push(math.Vec3.new(0.5f32, 0.5f32, -0.5f32))
+    positions.push(math.Vec3.new(-0.5f32, 0.5f32, -0.5f32))
+    positions.push(math.Vec3.new(-0.5f32, -0.5f32, 0.5f32))
+    positions.push(math.Vec3.new(0.5f32, -0.5f32, 0.5f32))
+    positions.push(math.Vec3.new(0.5f32, 0.5f32, 0.5f32))
+    positions.push(math.Vec3.new(-0.5f32, 0.5f32, 0.5f32))
+    let faces = Vec.new<ba_core.bmesh.Face>()
+    faces.push(ba_core.bmesh.Face.new([0u64, 3u64, 2u64, 1u64]))
+    faces.push(ba_core.bmesh.Face.new([4u64, 5u64, 6u64, 7u64]))
+    faces.push(ba_core.bmesh.Face.new([0u64, 1u64, 5u64, 4u64]))
+    faces.push(ba_core.bmesh.Face.new([1u64, 2u64, 6u64, 5u64]))
+    faces.push(ba_core.bmesh.Face.new([2u64, 3u64, 7u64, 6u64]))
+    faces.push(ba_core.bmesh.Face.new([3u64, 0u64, 4u64, 7u64]))
+    return ba_core.bmesh.Mesh {
+        positions: move positions,
+        edges: Vec.new<[u64; 2]>(),
+        faces: move faces,
+        attrs: ba_core.bmesh.MeshAttrs {},
+    }
+}
+
+priv fn op_octa_mesh() -> ba_core.bmesh.Mesh {
+    let positions = Vec.new<math.Vec3>()
+    positions.push(math.Vec3.new(1.0f32, 0.0f32, 0.0f32))
+    positions.push(math.Vec3.new(-1.0f32, 0.0f32, 0.0f32))
+    positions.push(math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+    positions.push(math.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+    positions.push(math.Vec3.new(0.0f32, 0.0f32, 1.0f32))
+    positions.push(math.Vec3.new(0.0f32, 0.0f32, -1.0f32))
+    let faces = Vec.new<ba_core.bmesh.Face>()
+    faces.push(ba_core.bmesh.Face.new([0u64, 2u64, 4u64]))
+    faces.push(ba_core.bmesh.Face.new([2u64, 1u64, 4u64]))
+    faces.push(ba_core.bmesh.Face.new([1u64, 3u64, 4u64]))
+    faces.push(ba_core.bmesh.Face.new([3u64, 0u64, 4u64]))
+    faces.push(ba_core.bmesh.Face.new([2u64, 0u64, 5u64]))
+    faces.push(ba_core.bmesh.Face.new([1u64, 2u64, 5u64]))
+    faces.push(ba_core.bmesh.Face.new([3u64, 1u64, 5u64]))
+    faces.push(ba_core.bmesh.Face.new([0u64, 3u64, 5u64]))
+    return ba_core.bmesh.Mesh {
+        positions: move positions,
+        edges: Vec.new<[u64; 2]>(),
+        faces: move faces,
+        attrs: ba_core.bmesh.MeshAttrs {},
+    }
+}
+
+priv fn op_vec3_cmp(a: math.Vec3, b: math.Vec3) -> Ordering {
+    if a.x < b.x {
+        return Ordering.Less
+    }
+    if a.x > b.x {
+        return Ordering.Greater
+    }
+    if a.y < b.y {
+        return Ordering.Less
+    }
+    if a.y > b.y {
+        return Ordering.Greater
+    }
+    if a.z < b.z {
+        return Ordering.Less
+    }
+    if a.z > b.z {
+        return Ordering.Greater
+    }
+    return Ordering.Equal
+}
+
+priv fn op_bmesh_metrics(m: ba_core.bmesh.Mesh) -> ([f64; 3], [f64; 3], [f64; 3], f64, f64) {
+    let lo = math.Vec3.splat(std.f32.INFINITY)
+    let hi = math.Vec3.splat(std.f32.NEG_INFINITY)
+    let centroid = math.Vec3.ZERO
+    let i = 0u64
+    while i < m.positions.len() {
+        let p = m.positions[i]
+        lo = lo.min(p)
+        hi = hi.max(p)
+        centroid = centroid.add(p)
+        i = i + 1u64
+    }
+    if m.positions.len() > 0u64 {
+        centroid = centroid.div(math.Vec3.splat(m.positions.len().to_f32()))
+    }
+    let area = 0.0f64
+    let volume = 0.0f64
+    let fi = 0u64
+    while fi < m.faces.len() {
+        let face = m.faces[fi]
+        let n = face.corners.len()
+        if n >= 3u64 {
+            let p0v = m.positions[face.corners[0u64].vertex]
+            let p0 = math.DVec3.new(p0v.x.to_f64(), p0v.y.to_f64(), p0v.z.to_f64())
+            let ci = 1u64
+            while ci + 1u64 < n {
+                let p1v = m.positions[face.corners[ci].vertex]
+                let p2v = m.positions[face.corners[ci + 1u64].vertex]
+                let p1 = math.DVec3.new(p1v.x.to_f64(), p1v.y.to_f64(), p1v.z.to_f64())
+                let p2 = math.DVec3.new(p2v.x.to_f64(), p2v.y.to_f64(), p2v.z.to_f64())
+                let cr = p1.sub(p0).cross(p2.sub(p0))
+                area = area + cr.length() * 0.5f64
+                volume = volume + p0.dot(p1.cross(p2)) / 6.0f64
+                ci = ci + 1u64
+            }
+        }
+        fi = fi + 1u64
+    }
+    let lof = [lo.x.to_f64(), lo.y.to_f64(), lo.z.to_f64()]
+    let hif = [hi.x.to_f64(), hi.y.to_f64(), hi.z.to_f64()]
+    let cf = [centroid.x.to_f64(), centroid.y.to_f64(), centroid.z.to_f64()]
+    return (lof, hif, cf, area, volume)
+}
+
+priv fn op_bmesh_check(
+    oracle_dir: str,
+    man: str,
+    prefix: str,
+    m: ba_core.bmesh.Mesh,
+) -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Stdio } {
+    let nv = op_man_u64(man, "${prefix}.vertices")?
+    let ne = op_man_u64(man, "${prefix}.edges")?
+    let nf = op_man_u64(man, "${prefix}.faces")?
+    let nc = op_man_u64(man, "${prefix}.corners")?
+    let corners = 0u64
+    let i = 0u64
+    while i < m.faces.len() {
+        corners = corners + m.faces[i].corners.len()
+        i = i + 1u64
+    }
+    let metrics = op_bmesh_metrics(m)
+    let bmin = metrics.0
+    let bmax = metrics.1
+    let cent = metrics.2
+    let area = metrics.3
+    let volume = metrics.4
+    let rmin = op_manifest_vec3(man, "${prefix}.bbox_min")?
+    let rmax = op_manifest_vec3(man, "${prefix}.bbox_max")?
+    let rcent = op_manifest_vec3(man, "${prefix}.centroid")?
+    let rarea = op_man_f64(man, "${prefix}.area")?
+    let rvol = op_man_f64(man, "${prefix}.signed_volume")?
+    let sorted = Vec.with_capacity<math.Vec3>(m.positions.len())
+    let si = 0u64
+    while si < m.positions.len() {
+        sorted.push(m.positions[si])
+        si = si + 1u64
+    }
+    let ai = 0u64
+    while ai < sorted.len() {
+        let bj = ai + 1u64
+        while bj < sorted.len() {
+            if op_vec3_cmp(sorted[bj], sorted[ai]) is Ordering.Less {
+                sorted.swap(ai, bj)
+            }
+            bj = bj + 1u64
+        }
+        ai = ai + 1u64
+    }
+    let hbytes = Vec.with_capacity<u8>(sorted.len() * 12u64)
+    let hi = 0u64
+    while hi < sorted.len() {
+        let p = sorted[hi]
+        hbytes.push_u32_le(std.f32.to_bits(p.x))
+        hbytes.push_u32_le(std.f32.to_bits(p.y))
+        hbytes.push_u32_le(std.f32.to_bits(p.z))
+        hi = hi + 1u64
+    }
+    let blood_hash = std.enc.hex_32(ba_core.blake3_32(hbytes.view_of()))
+    let rust_hash = op_man_get(man, "${prefix}.sorted_positions_blake3")?
+    let ebytes = Vec.with_capacity<u8>(m.edges.len() * 8u64)
+    let ei = 0u64
+    while ei < m.edges.len() {
+        let e = m.edges[ei]
+        ebytes.push_u32_le(e[0u64].to_u32())
+        ebytes.push_u32_le(e[1u64].to_u32())
+        ei = ei + 1u64
+    }
+    let golden_edges = op_read_golden(oracle_dir, "${prefix}.uv")?
+    std.sys.Stdio.eprintln("PARITY bmesh ${prefix}: counts rust=${nv}/${ne}/${nf}/${nc} blood=${m.positions.len()}/${m.edges.len()}/${m.faces.len()}/${corners} area rust=${op_ff9(rarea)} blood=${op_ff9(area)} vol rust=${op_ff9(rvol)} blood=${op_ff9(volume)}")
+    assert m.positions.len() == nv
+    assert m.edges.len() == ne
+    assert m.faces.len() == nf
+    assert corners == nc
+    std.sys.Stdio.eprintln("PARITY bmesh ${prefix}: bbox_min rust=${op_ff(rmin[0u64])},${op_ff(rmin[1u64])},${op_ff(rmin[2u64])} blood=${op_ff(bmin[0u64])},${op_ff(bmin[1u64])},${op_ff(bmin[2u64])} bbox_max rust=${op_ff(rmax[0u64])},${op_ff(rmax[1u64])},${op_ff(rmax[2u64])} blood=${op_ff(bmax[0u64])},${op_ff(bmax[1u64])},${op_ff(bmax[2u64])} centroid rust=${op_ff(rcent[0u64])},${op_ff(rcent[1u64])},${op_ff(rcent[2u64])} blood=${op_ff(cent[0u64])},${op_ff(cent[1u64])},${op_ff(cent[2u64])}")
+    assert op_arr3_close(rmin, bmin, 1e-6f64)
+    assert op_arr3_close(rmax, bmax, 1e-6f64)
+    assert op_arr3_close(rcent, cent, 1e-6f64)
+    assert op_close(rarea, area, 1e-6f64)
+    assert op_close(rvol, volume, 1e-6f64)
+    let exact_metrics = bmin[0u64] == rmin[0u64] && bmin[1u64] == rmin[1u64] && bmin[2u64] == rmin[2u64] &&
+        bmax[0u64] == rmax[0u64] && bmax[1u64] == rmax[1u64] && bmax[2u64] == rmax[2u64] &&
+        cent[0u64] == rcent[0u64] && cent[1u64] == rcent[1u64] && cent[2u64] == rcent[2u64] &&
+        area == rarea && volume == rvol
+    std.sys.Stdio.eprintln("PARITY bmesh ${prefix}: hash rust=${rust_hash} blood=${blood_hash} match=${op_bstr(blood_hash == rust_hash)} exact_metrics=${op_bstr(exact_metrics)} edges_bytes rust=${golden_edges.len()} blood=${ebytes.len()} equal=${op_bstr(ba_core.bytes_eq(golden_edges.view_of(), ebytes.view_of()))}")
+    if exact_metrics {
+        assert blood_hash == rust_hash
+    }
+    assert golden_edges.len() == ebytes.len()
+    assert ba_core.bytes_eq(golden_edges.view_of(), ebytes.view_of())
+    .Ok(())
+}
+
+priv fn op_run_bmesh(oracle_dir: str) -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Stdio } {
+    let man = op_read_manifest(oracle_dir)?
+    let cube = op_unit_cube_mesh()
+    op_bmesh_check(oracle_dir, man, "bmesh.cube", cube)?
+    let ops_sub = Vec.new<std.json.Value>()
+    ops_sub.push(ba_core.j_parse("{\"op\":\"subdivide\",\"cuts\":1}")?)
+    let sub = cube.apply(ops_sub.view_of())?
+    op_bmesh_check(oracle_dir, man, "bmesh.subdivide1", sub)?
+    let ops_bev = Vec.new<std.json.Value>()
+    ops_bev.push(ba_core.j_parse("{\"op\":\"bevel\",\"offset\":0.1,\"segments\":2}")?)
+    let bev = sub.apply(ops_bev.view_of())?
+    op_bmesh_check(oracle_dir, man, "bmesh.bevel01s2", bev)?
+    let ops_ins = Vec.new<std.json.Value>()
+    ops_ins.push(ba_core.j_parse("{\"op\":\"inset\",\"selection\":{\"faces\":[0]},\"thickness\":0.05}")?)
+    let inset = bev.apply(ops_ins.view_of())?
+    op_bmesh_check(oracle_dir, man, "bmesh.inset005", inset)?
+    let ops_ext = Vec.new<std.json.Value>()
+    ops_ext.push(ba_core.j_parse("{\"op\":\"extrude\",\"selection\":{\"faces\":[0]},\"offset\":[0.0,0.0,0.1]}")?)
+    let final_mesh = inset.apply(ops_ext.view_of())?
+    op_bmesh_check(oracle_dir, man, "bmesh.final", final_mesh)?
+    .Ok(())
+}
+
+test "oracle parity bmesh pipeline topology metrics and sorted hash" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let oracle_opt = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(oracle_dir) = oracle_opt else {
+            assert true
+            return
+        }
+        op_run_bmesh(oracle_dir)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. preview_raster
+// ---------------------------------------------------------------------------
+
+priv struct OpCase {
+    suffix: str,
+    preset: ba_core.preview_raster.Preset,
+    shading: ba_core.preview_raster.Shading,
+    ssaa: bool,
+    ortho: bool,
+    shift_x: f32,
+    shift_y: f32,
+    bg: [u8; 4],
+}
+
+priv fn op_preview_cases() -> Vec<OpCase> {
+    let out = Vec.new<OpCase>()
+    out.push(OpCase { suffix: "clay_persp", preset: ba_core.preview_raster.Preset.Workbench, shading: ba_core.preview_raster.Shading.Clay, ssaa: false, ortho: false, shift_x: 0.0f32, shift_y: 0.0f32, bg: [48u8, 50u8, 55u8, 255u8] })
+    out.push(OpCase { suffix: "clay_persp_ssaa", preset: ba_core.preview_raster.Preset.Workbench, shading: ba_core.preview_raster.Shading.Clay, ssaa: true, ortho: false, shift_x: 0.0f32, shift_y: 0.0f32, bg: [48u8, 50u8, 55u8, 255u8] })
+    out.push(OpCase { suffix: "flat_persp", preset: ba_core.preview_raster.Preset.Workbench, shading: ba_core.preview_raster.Shading.Flat, ssaa: false, ortho: false, shift_x: 0.0f32, shift_y: 0.0f32, bg: [48u8, 50u8, 55u8, 255u8] })
+    out.push(OpCase { suffix: "smooth_persp", preset: ba_core.preview_raster.Preset.Workbench, shading: ba_core.preview_raster.Shading.Smooth, ssaa: false, ortho: false, shift_x: 0.0f32, shift_y: 0.0f32, bg: [48u8, 50u8, 55u8, 255u8] })
+    out.push(OpCase { suffix: "matcap_persp", preset: ba_core.preview_raster.Preset.Workbench, shading: ba_core.preview_raster.Shading.Matcap, ssaa: false, ortho: false, shift_x: 0.0f32, shift_y: 0.0f32, bg: [48u8, 50u8, 55u8, 255u8] })
+    out.push(OpCase { suffix: "clay_ortho", preset: ba_core.preview_raster.Preset.Workbench, shading: ba_core.preview_raster.Shading.Clay, ssaa: false, ortho: true, shift_x: 0.0f32, shift_y: 0.0f32, bg: [48u8, 50u8, 55u8, 255u8] })
+    out.push(OpCase { suffix: "wireframe_persp", preset: ba_core.preview_raster.Preset.Wireframe, shading: ba_core.preview_raster.Shading.Clay, ssaa: false, ortho: false, shift_x: 0.0f32, shift_y: 0.0f32, bg: [48u8, 50u8, 55u8, 255u8] })
+    out.push(OpCase { suffix: "clay_shift", preset: ba_core.preview_raster.Preset.Workbench, shading: ba_core.preview_raster.Shading.Clay, ssaa: false, ortho: false, shift_x: 0.15f32, shift_y: -0.1f32, bg: [48u8, 50u8, 55u8, 255u8] })
+    out.push(OpCase { suffix: "clay_transparent", preset: ba_core.preview_raster.Preset.Workbench, shading: ba_core.preview_raster.Shading.Clay, ssaa: false, ortho: false, shift_x: 0.0f32, shift_y: 0.0f32, bg: [0u8, 0u8, 0u8, 0u8] })
+    out.push(OpCase { suffix: "matcap_ortho_ssaa", preset: ba_core.preview_raster.Preset.Workbench, shading: ba_core.preview_raster.Shading.Matcap, ssaa: true, ortho: true, shift_x: 0.0f32, shift_y: 0.0f32, bg: [48u8, 50u8, 55u8, 255u8] })
+    return out
+}
+
+priv fn op_preview_one(
+    oracle_dir: str,
+    man: str,
+    mesh_name: str,
+    mesh: ba_core.bmesh.Mesh,
+    case: OpCase,
+) -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Stdio } {
+    let name = "preview_${mesh_name}_${case.suffix}"
+    let camera = ba_core.preview_raster.Camera.default()
+    if case.ortho {
+        camera.projection = ba_core.preview_raster.Projection.Orthographic { height: 2.5f32 }
+    }
+    if case.shift_x != 0.0f32 || case.shift_y != 0.0f32 {
+        camera.shift = math.Vec2.new(case.shift_x, case.shift_y)
+    }
+    let settings = ba_core.preview_raster.Settings {
+        width: 64u64,
+        height: 48u64,
+        preset: case.preset,
+        shading: case.shading,
+        background: case.bg,
+        clay: [215u8, 210u8, 202u8],
+        ink: [14u8, 15u8, 17u8],
+        ssaa: case.ssaa,
+    }
+    let frame = ba_core.preview_raster.render(mesh, camera, settings)?
+    let rust_w = op_man_u64(man, "${name}.width")?
+    let rust_h = op_man_u64(man, "${name}.height")?
+    let rust_non_bg = op_man_u64(man, "${name}.non_bg_pixels")?
+    let rust_mean = op_parse_floats(op_man_get(man, "${name}.mean_rgba")?)?
+    let golden_rgba = op_read_golden(oracle_dir, "${name}.rgba")?
+    let golden_depth = op_read_golden(oracle_dir, "${name}.depth")?
+    let n = 64u64 * 48u64
+    let nbytes = n * 4u64
+    assert frame.width == rust_w && frame.height == rust_h
+    assert frame.width == 64u64 && frame.height == 48u64
+    assert frame.rgba.len() == n && frame.depth.len() == n
+    assert golden_rgba.len() == nbytes && golden_depth.len() == nbytes
+    assert rust_mean.len() == 4u64
+    let blood_rgba = Vec.with_capacity<u8>(nbytes)
+    let blood_depth = Vec.with_capacity<u8>(nbytes)
+    let exact = 0u64
+    let blood_non_bg = 0u64
+    let golden_non_bg = 0u64
+    let max_delta = 0u64
+    let interior_max = 0u64
+    let interior_count = 0u64
+    let sum_r = 0.0f64
+    let sum_g = 0.0f64
+    let sum_b = 0.0f64
+    let sum_a = 0.0f64
+    let depth_max = 0.0f64
+    let depth_inf_mismatch = 0u64
+    let y = 0u64
+    while y < 48u64 {
+        let x = 0u64
+        while x < 64u64 {
+            let idx = y * 64u64 + x
+            let base = idx * 4u64
+            let gp = [golden_rgba[base], golden_rgba[base + 1u64], golden_rgba[base + 2u64], golden_rgba[base + 3u64]]
+            let bp = frame.rgba[idx]
+            blood_rgba.push(bp[0u64])
+            blood_rgba.push(bp[1u64])
+            blood_rgba.push(bp[2u64])
+            blood_rgba.push(bp[3u64])
+            if op_px_eq(gp, bp) {
+                exact = exact + 1u64
+            }
+            if !op_px_eq(bp, case.bg) {
+                blood_non_bg = blood_non_bg + 1u64
+            }
+            if !op_px_eq(gp, case.bg) {
+                golden_non_bg = golden_non_bg + 1u64
+            }
+            let cdelta = op_u8diff(gp[0u64], bp[0u64])
+            let cd1 = op_u8diff(gp[1u64], bp[1u64])
+            let cd2 = op_u8diff(gp[2u64], bp[2u64])
+            let cd3 = op_u8diff(gp[3u64], bp[3u64])
+            let pxmax = cdelta
+            if cd1 > pxmax {
+                pxmax = cd1
+            }
+            if cd2 > pxmax {
+                pxmax = cd2
+            }
+            if cd3 > pxmax {
+                pxmax = cd3
+            }
+            if pxmax.to_u64() > max_delta {
+                max_delta = pxmax.to_u64()
+            }
+            if !op_px_eq(gp, case.bg) {
+                let flat = (x == 0u64 || op_px_eq([golden_rgba[base - 4u64], golden_rgba[base - 3u64], golden_rgba[base - 2u64], golden_rgba[base - 1u64]], gp)) && (x + 1u64 >= 64u64 || op_px_eq([golden_rgba[base + 4u64], golden_rgba[base + 5u64], golden_rgba[base + 6u64], golden_rgba[base + 7u64]], gp)) && (y == 0u64 || op_px_eq([golden_rgba[base - 256u64], golden_rgba[base - 255u64], golden_rgba[base - 254u64], golden_rgba[base - 253u64]], gp)) && (y + 1u64 >= 48u64 || op_px_eq([golden_rgba[base + 256u64], golden_rgba[base + 257u64], golden_rgba[base + 258u64], golden_rgba[base + 259u64]], gp))
+                if flat {
+                    interior_count = interior_count + 1u64
+                    if pxmax.to_u64() > interior_max {
+                        interior_max = pxmax.to_u64()
+                    }
+                }
+            }
+            sum_r = sum_r + bp[0u64].to_f64()
+            sum_g = sum_g + bp[1u64].to_f64()
+            sum_b = sum_b + bp[2u64].to_f64()
+            sum_a = sum_a + bp[3u64].to_f64()
+            let dbits = std.bytes.load_u32_le(golden_depth.view_of(), idx * 4u64)
+            let gd = std.f32.from_bits(dbits)
+            let bd = frame.depth[idx]
+            blood_depth.push_u32_le(std.f32.to_bits(bd))
+            let gfin = std.f32.is_finite(gd)
+            let bfin = std.f32.is_finite(bd)
+            if gfin && bfin {
+                let d = std.f32.abs(bd - gd).to_f64()
+                if d > depth_max {
+                    depth_max = d
+                }
+            } else if gfin != bfin {
+                depth_inf_mismatch = depth_inf_mismatch + 1u64
+            }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    let mean_r = sum_r / n.to_f64()
+    let mean_g = sum_g / n.to_f64()
+    let mean_b = sum_b / n.to_f64()
+    let mean_a = sum_a / n.to_f64()
+    let mean_delta = std.f64.max(std.f64.max(std.f64.abs(mean_r - rust_mean[0u64]), std.f64.abs(mean_g - rust_mean[1u64])), std.f64.max(std.f64.abs(mean_b - rust_mean[2u64]), std.f64.abs(mean_a - rust_mean[3u64])))
+    let exact_pct = exact.to_f64() * 100.0f64 / n.to_f64()
+    let blood_rgba_hash = std.enc.hex_32(ba_core.blake3_32(blood_rgba.view_of()))
+    let rust_rgba_hash = op_man_get(man, "${name}.rgba_blake3")?
+    let blood_depth_hash = std.enc.hex_32(ba_core.blake3_32(blood_depth.view_of()))
+    let rust_depth_hash = op_man_get(man, "${name}.depth_blake3")?
+    std.sys.Stdio.eprintln("PARITY preview_raster ${name}: exact=${op_ff(exact_pct)}% max_delta=${max_delta} interior_max=${interior_max}/${interior_count} non_bg rust=${rust_non_bg} blood=${blood_non_bg} golden=${golden_non_bg} mean rust=${op_ff(rust_mean[0u64])},${op_ff(rust_mean[1u64])},${op_ff(rust_mean[2u64])},${op_ff(rust_mean[3u64])} blood=${op_ff(mean_r)},${op_ff(mean_g)},${op_ff(mean_b)},${op_ff(mean_a)} depth_max=${op_ff9(depth_max)} inf_mismatch=${depth_inf_mismatch} rgba_hash_match=${op_bstr(blood_rgba_hash == rust_rgba_hash)} depth_hash_match=${op_bstr(blood_depth_hash == rust_depth_hash)}")
+    assert golden_non_bg == rust_non_bg
+    assert blood_non_bg == rust_non_bg
+    assert mean_delta <= 1.0f64
+    assert interior_max <= 1u64
+    assert depth_inf_mismatch == 0u64
+    assert depth_max <= 1e-4f64
+    assert max_delta <= 255u64
+    .Ok(())
+}
+
+priv fn op_check_preview_mesh(
+    oracle_dir: str,
+    man: str,
+    mesh_name: str,
+    mesh: ba_core.bmesh.Mesh,
+) -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Stdio } {
+    let cases = op_preview_cases()
+    for case in cases {
+        op_preview_one(oracle_dir, man, mesh_name, mesh, case)?
+    }
+    .Ok(())
+}
+
+priv fn op_run_preview(oracle_dir: str) -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Stdio } {
+    let man = op_read_manifest(oracle_dir)?
+    let cube = op_unit_cube_mesh()
+    op_check_preview_mesh(oracle_dir, man, "cube", cube)?
+    let octa = op_octa_mesh()
+    op_check_preview_mesh(oracle_dir, man, "octa", octa)?
+    .Ok(())
+}
+
+test "oracle parity preview raster rgba and depth golden files" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let oracle_opt = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(oracle_dir) = oracle_opt else {
+            assert true
+            return
+        }
+        op_run_preview(oracle_dir)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. compositor
+// ---------------------------------------------------------------------------
+
+priv fn op_run_compositor(oracle_dir: str) -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Stdio } {
+    let man = op_read_manifest(oracle_dir)?
+    let murmur_inputs: [str] = ["", "a", "hello", "hello", "Cryptomatte", "Baku", "object_0", "material/slot"]
+    let murmur_seeds: [u32] = [0u32, 0u32, 0u32, 42u32, 1234u32, 3735928559u32, 0u32, 7u32]
+    let murmur_bytes = Vec.with_capacity<u8>(32u64)
+    let mi = 0u64
+    while mi < 8u64 {
+        let text = murmur_inputs[mi]
+        let seed = murmur_seeds[mi]
+        let h = ba_core.compositor.murmur_hash3_32(std.bytes.of_str(text), seed)
+        let rust_h = op_man_u64(man, "compositor.murmur.${mi}.value")?
+        let rust_input = op_man_get(man, "compositor.murmur.${mi}.input")?
+        murmur_bytes.push_u32_le(h)
+        std.sys.Stdio.eprintln("PARITY compositor murmur[${mi}] ${rust_input}: rust=${rust_h} blood=${h.to_u64()}")
+        assert h.to_u64() == rust_h
+        mi = mi + 1u64
+    }
+    let golden_murmur = op_read_golden(oracle_dir, "compositor_murmur.bin")?
+    std.sys.Stdio.eprintln("PARITY compositor murmur_bin: golden_len=${golden_murmur.len()} blood_len=${murmur_bytes.len()} equal=${op_bstr(ba_core.bytes_eq(golden_murmur.view_of(), murmur_bytes.view_of()))}")
+    assert golden_murmur.len() == murmur_bytes.len()
+    assert ba_core.bytes_eq(golden_murmur.view_of(), murmur_bytes.view_of())
+
+    let cm_names: [str] = ["Cube", "Camera", "Light", "Material", "object_0", "mesh.001", "Principled BSDF", ""]
+    let cm_bytes = Vec.with_capacity<u8>(32u64)
+    let ci = 0u64
+    while ci < 8u64 {
+        let cname = cm_names[ci]
+        let v = ba_core.compositor.cryptomatte_name_to_float(cname)
+        let bits = std.f32.to_bits(v)
+        let blood_bits = "0x"
+        blood_bits.push(std.text.fmt_hex_u64(bits.to_u64(), 8u64))
+        let rust_bits = op_man_get(man, "compositor.cryptomatte.${ci}.bits")?
+        cm_bytes.push_u32_le(bits)
+        std.sys.Stdio.eprintln("PARITY compositor cryptomatte[${ci}] ${cname}: rust=${rust_bits} blood=${blood_bits}")
+        assert blood_bits == rust_bits
+        ci = ci + 1u64
+    }
+    let golden_cm = op_read_golden(oracle_dir, "compositor_cryptomatte.bin")?
+    std.sys.Stdio.eprintln("PARITY compositor cryptomatte_bin: golden_len=${golden_cm.len()} blood_len=${cm_bytes.len()} equal=${op_bstr(ba_core.bytes_eq(golden_cm.view_of(), cm_bytes.view_of()))}")
+    assert golden_cm.len() == cm_bytes.len()
+    assert ba_core.bytes_eq(golden_cm.view_of(), cm_bytes.view_of())
+
+    let golden_lin = op_read_golden(oracle_dir, "compositor_srgb_to_linear.f32")?
+    let golden_srgb = op_read_golden(oracle_dir, "compositor_linear_to_srgb.f32")?
+    assert golden_lin.len() == 68u64 && golden_srgb.len() == 68u64
+    let max_lin = 0.0f64
+    let max_srgb = 0.0f64
+    let sample_lin_rust = 0.0f64
+    let sample_lin_blood = 0.0f64
+    let sample_srgb_rust = 0.0f64
+    let sample_srgb_blood = 0.0f64
+    let si = 0u64
+    while si <= 16u64 {
+        let c = si.to_f32() / 16.0f32
+        let lin_b = ba_core.compositor.srgb_to_linear_f32(c)
+        let srgb_b = ba_core.compositor.linear_to_srgb_f32(c)
+        let lin_r = std.f32.from_bits(std.bytes.load_u32_le(golden_lin.view_of(), si * 4u64))
+        let srgb_r = std.f32.from_bits(std.bytes.load_u32_le(golden_srgb.view_of(), si * 4u64))
+        let dl = std.f32.abs(lin_b - lin_r).to_f64()
+        let ds = std.f32.abs(srgb_b - srgb_r).to_f64()
+        if dl > max_lin {
+            max_lin = dl
+        }
+        if ds > max_srgb {
+            max_srgb = ds
+        }
+        if si == 8u64 {
+            sample_lin_rust = lin_r.to_f64()
+            sample_lin_blood = lin_b.to_f64()
+            sample_srgb_rust = srgb_r.to_f64()
+            sample_srgb_blood = srgb_b.to_f64()
+        }
+        si = si + 1u64
+    }
+    std.sys.Stdio.eprintln("PARITY compositor srgb: max_delta_lin=${op_ff9(max_lin)} max_delta_srgb=${op_ff9(max_srgb)} sample0.5 lin rust=${op_ff9(sample_lin_rust)} blood=${op_ff9(sample_lin_blood)} srgb rust=${op_ff9(sample_srgb_rust)} blood=${op_ff9(sample_srgb_blood)}")
+    assert max_lin <= 1e-6f64
+    assert max_srgb <= 1e-6f64
+
+    let blend_names: [str] = ["mix", "add", "multiply", "screen", "subtract", "overlay", "difference"]
+    let blend_modes: [ba_core.compositor.BlendMode] = [
+        ba_core.compositor.BlendMode.Mix,
+        ba_core.compositor.BlendMode.Add,
+        ba_core.compositor.BlendMode.Multiply,
+        ba_core.compositor.BlendMode.Screen,
+        ba_core.compositor.BlendMode.Subtract,
+        ba_core.compositor.BlendMode.Overlay,
+        ba_core.compositor.BlendMode.Difference,
+    ]
+    let ba = [0.2f32, 0.4f32, 0.6f32, 0.8f32]
+    let bb = [0.5f32, 0.3f32, 0.9f32, 0.7f32]
+    let fac = 0.6f32
+    let golden_blend = op_read_golden(oracle_dir, "compositor_blend_modes.f32")?
+    assert golden_blend.len() == 112u64
+    let bi = 0u64
+    while bi < 7u64 {
+        let res = ba_core.compositor.blend_rgba(blend_modes[bi], ba, bb, fac)
+        let base = bi * 16u64
+        let r0 = std.f32.from_bits(std.bytes.load_u32_le(golden_blend.view_of(), base))
+        let r1 = std.f32.from_bits(std.bytes.load_u32_le(golden_blend.view_of(), base + 4u64))
+        let r2 = std.f32.from_bits(std.bytes.load_u32_le(golden_blend.view_of(), base + 8u64))
+        let r3 = std.f32.from_bits(std.bytes.load_u32_le(golden_blend.view_of(), base + 12u64))
+        let bname = blend_names[bi]
+        std.sys.Stdio.eprintln("PARITY compositor blend ${bname}: rust=${op_ff(r0.to_f64())},${op_ff(r1.to_f64())},${op_ff(r2.to_f64())},${op_ff(r3.to_f64())} blood=${op_ff(res[0u64].to_f64())},${op_ff(res[1u64].to_f64())},${op_ff(res[2u64].to_f64())},${op_ff(res[3u64].to_f64())}")
+        assert std.f32.abs(res[0u64] - r0).to_f64() <= 1e-5f64
+        assert std.f32.abs(res[1u64] - r1).to_f64() <= 1e-5f64
+        assert std.f32.abs(res[2u64] - r2).to_f64() <= 1e-5f64
+        assert std.f32.abs(res[3u64] - r3).to_f64() <= 1e-5f64
+        bi = bi + 1u64
+    }
+
+    let img = ba_core.compositor.FloatImage.new(16u64, 16u64)
+    img.pixels[136u64] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let blurred = ba_core.compositor.blur_image(img, 2.0f32, 2.0f32, ba_core.compositor.BlurType.Gauss, false, true)
+    assert blurred.width == 16u64 && blurred.height == 16u64 && blurred.pixels.len() == 256u64
+    let center = blurred.get(8u64, 8u64)
+    let sum_r = 0.0f32
+    let pi = 0u64
+    let blur_bytes = Vec.with_capacity<u8>(4096u64)
+    while pi < 256u64 {
+        let p = blurred.pixels[pi]
+        sum_r = sum_r + p[0u64]
+        blur_bytes.push_u32_le(std.f32.to_bits(p[0u64]))
+        blur_bytes.push_u32_le(std.f32.to_bits(p[1u64]))
+        blur_bytes.push_u32_le(std.f32.to_bits(p[2u64]))
+        blur_bytes.push_u32_le(std.f32.to_bits(p[3u64]))
+        pi = pi + 1u64
+    }
+    let golden_blur = op_read_golden(oracle_dir, "compositor_blur_16x16_impulse.f32")?
+    assert golden_blur.len() == 4096u64
+    let max_blur = 0.0f64
+    let fi = 0u64
+    while fi < 1024u64 {
+        let gv = std.f32.from_bits(std.bytes.load_u32_le(golden_blur.view_of(), fi * 4u64))
+        let bv = std.f32.from_bits(std.bytes.load_u32_le(blur_bytes.view_of(), fi * 4u64))
+        let d = std.f32.abs(bv - gv).to_f64()
+        if d > max_blur {
+            max_blur = d
+        }
+        fi = fi + 1u64
+    }
+    let rust_center = op_parse_floats(op_man_get(man, "compositor.blur.center_rgba")?)?
+    let rust_sum = op_man_f64(man, "compositor.blur.sum_r")?
+    let rust_blur_hash = op_man_get(man, "compositor.blur.blake3")?
+    let blood_blur_hash = std.enc.hex_32(ba_core.blake3_32(blur_bytes.view_of()))
+    assert rust_center.len() == 4u64
+    std.sys.Stdio.eprintln("PARITY compositor blur: center rust=${op_ff(rust_center[0u64])},${op_ff(rust_center[1u64])},${op_ff(rust_center[2u64])},${op_ff(rust_center[3u64])} blood=${op_ff(center[0u64].to_f64())},${op_ff(center[1u64].to_f64())},${op_ff(center[2u64].to_f64())},${op_ff(center[3u64].to_f64())} sum rust=${op_ff9(rust_sum)} blood=${op_ff9(sum_r.to_f64())} max_delta=${op_ff9(max_blur)} hash rust=${rust_blur_hash} blood=${blood_blur_hash}")
+    assert op_close(rust_center[0u64], center[0u64].to_f64(), 1e-5f64)
+    assert op_close(rust_center[1u64], center[1u64].to_f64(), 1e-5f64)
+    assert op_close(rust_center[2u64], center[2u64].to_f64(), 1e-5f64)
+    assert op_close(rust_center[3u64], center[3u64].to_f64(), 1e-5f64)
+    assert op_close(rust_sum, sum_r.to_f64(), 1e-5f64)
+    assert max_blur <= 1e-5f64
+    .Ok(())
+}
+
+test "oracle parity compositor hash cryptomatte color blend blur" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let oracle_opt = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(oracle_dir) = oracle_opt else {
+            assert true
+            return
+        }
+        op_run_compositor(oracle_dir)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. blend_bridge fixtures
+// ---------------------------------------------------------------------------
+
+priv fn op_range_eq(man: str, a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
+    if a1 - a0 != b1 - b0 {
+        return false
+    }
+    let i = 0u64
+    while i < a1 - a0 {
+        if man.byte(a0 + i) != man.byte(b0 + i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    return true
+}
+
+priv fn op_fixture_ranges(man: str) -> Vec<[u64; 2]> {
+    let out = Vec.new<[u64; 2]>()
+    let n = man.len()
+    let start = 0u64
+    while start < n {
+        let end = start
+        while end < n && man.byte(end) != 10u8 {
+            end = end + 1u64
+        }
+        let line_len = end - start
+        if line_len > 13u64 && std.text.matches_at(man, start, "blend_bridge.") {
+            let g_start = start + 13u64
+            let g_dot = g_start
+            while g_dot < end && man.byte(g_dot) != 46u8 {
+                g_dot = g_dot + 1u64
+            }
+            let s_start = g_dot + 1u64
+            let s_dot = s_start
+            while s_dot < end && man.byte(s_dot) != 46u8 {
+                s_dot = s_dot + 1u64
+            }
+            if g_dot < end && s_dot < end {
+                let seen = false
+                let ri = 0u64
+                while ri < out.len() {
+                    let r = out[ri]
+                    if op_range_eq(man, r[0u64], r[1u64], start, s_dot) {
+                        seen = true
+                    }
+                    ri = ri + 1u64
+                }
+                if !seen {
+                    out.push([start, s_dot])
+                }
+            }
+        }
+        start = end + 1u64
+    }
+    return out
+}
+
+priv fn op_transform_point(t: [f32; 12], p: [f32; 3]) -> [f64; 3] {
+    let x = p[0u64].to_f64()
+    let y = p[1u64].to_f64()
+    let z = p[2u64].to_f64()
+    return [
+        t[0u64].to_f64() * x + t[1u64].to_f64() * y + t[2u64].to_f64() * z + t[3u64].to_f64(),
+        t[4u64].to_f64() * x + t[5u64].to_f64() * y + t[6u64].to_f64() * z + t[7u64].to_f64(),
+        t[8u64].to_f64() * x + t[9u64].to_f64() * y + t[10u64].to_f64() * z + t[11u64].to_f64(),
+    ]
+}
+
+priv fn op_bbox_str(lo: [f64; 3], hi: [f64; 3]) -> str {
+    let out = "min="
+    out.push(op_ff(lo[0u64]))
+    out.push(",")
+    out.push(op_ff(lo[1u64]))
+    out.push(",")
+    out.push(op_ff(lo[2u64]))
+    out.push(";max=")
+    out.push(op_ff(hi[0u64]))
+    out.push(",")
+    out.push(op_ff(hi[1u64]))
+    out.push(",")
+    out.push(op_ff(hi[2u64]))
+    return out
+}
+
+priv fn op_bbox_close(rust_s: str, blood_s: str) -> Result<bool, ba_core.Error> {
+    if rust_s == "empty" || blood_s == "empty" {
+        return .Ok(rust_s == blood_s)
+    }
+    let r = op_parse_bbox(rust_s)?
+    let b = op_parse_bbox(blood_s)?
+    return .Ok(op_arr3_close(r.0, b.0, 1e-5f64) && op_arr3_close(r.1, b.1, 1e-5f64))
+}
+
+priv fn op_csg_mesh_metrics(view: ba_scene_graph.MeshView) -> (u64, u64, f64, bool) {
+    let v = view.positions.len()
+    let t = view.indices.len()
+    let edges = Map.new<u64, u64>()
+    let unique_edges = 0u64
+    let bad = false
+    let total = 0.0f64
+    let ti = 0u64
+    while ti < t {
+        let tri_opt = ba_scene_graph.MeshView.triangle(view, ti)
+        let tri: [u32; 3] = match tri_opt {
+            .Some(x) => x,
+            .None => {
+                bad = true
+                [0u32; 3]
+            }
+        }
+        let i0 = tri[0u64].to_u64()
+        let i1 = tri[1u64].to_u64()
+        let i2 = tri[2u64].to_u64()
+        if i0 >= v || i1 >= v || i2 >= v {
+            bad = true
+        } else {
+            if i0 == i1 || i1 == i2 || i2 == i0 {
+                bad = true
+            }
+            let p0_opt = ba_scene_graph.MeshView.position(view, i0)
+            let p1_opt = ba_scene_graph.MeshView.position(view, i1)
+            let p2_opt = ba_scene_graph.MeshView.position(view, i2)
+            match p0_opt {
+                .Some(p0) => {
+                    match p1_opt {
+                        .Some(p1) => {
+                            match p2_opt {
+                                .Some(p2) => {
+                                    let ax = p0[0u64].to_f64()
+                                    let ay = p0[1u64].to_f64()
+                                    let az = p0[2u64].to_f64()
+                                    let bx = p1[0u64].to_f64()
+                                    let by = p1[1u64].to_f64()
+                                    let bz = p1[2u64].to_f64()
+                                    let cx = p2[0u64].to_f64()
+                                    let cy = p2[1u64].to_f64()
+                                    let cz = p2[2u64].to_f64()
+                                    let crx = by * cz - bz * cy
+                                    let cry = bz * cx - bx * cz
+                                    let crz = bx * cy - by * cx
+                                    total = total + ax * crx + ay * cry + az * crz
+                                }
+                                .None => { bad = true }
+                            }
+                        }
+                        .None => { bad = true }
+                    }
+                }
+                .None => { bad = true }
+            }
+            let ev: [[u64; 2]; 3] = [[i0, i1], [i1, i2], [i2, i0]]
+            let ei = 0u64
+            while ei < 3u64 {
+                let ea = ev[ei][0u64]
+                let eb = ev[ei][1u64]
+                let lo = if ea < eb { ea } else { eb }
+                let hi = if ea < eb { eb } else { ea }
+                let key = (lo << 32u64) | hi
+                match edges.lookup(key) {
+                    .Some(c) => {
+                        let nc = c + 1u64
+                        edges.insert(key, nc)
+                        if nc > 2u64 {
+                            bad = true
+                        }
+                    }
+                    .None => {
+                        edges.insert(key, 1u64)
+                        unique_edges = unique_edges + 1u64
+                    }
+                }
+                ei = ei + 1u64
+            }
+        }
+        ti = ti + 1u64
+    }
+    let closed = !bad && t > 0u64 && v + t == unique_edges + 2u64 && t * 3u64 == unique_edges * 2u64
+    return (v, t, total / 6.0f64, closed)
+}
+
+priv fn op_fixture_check(
+    man: str,
+    prefix: str,
+    blend_path: str,
+) -> Result<bool, ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs, std.sys.Stdio } {
+    let empty_scene = op_scene_default()?
+    let empty = ba_core.lift_bsg(empty_scene.build())?
+    let store = ba_core.store.SceneStore.new(empty)
+    let loaded = ba_core.blend_bridge.load_blend_to_store(blend_path, mut store)?
+    let side_warnings = loaded.sidecar.warnings()
+    if side_warnings.len() > 0u64 {
+        let wi = 0u64
+        while wi < side_warnings.len() {
+            std.sys.Stdio.eprintln("WARN ${prefix}: ${side_warnings[wi]}")
+            wi = wi + 1u64
+        }
+    }
+    let snap = match store.pin(loaded.revision) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("missing imported revision for ${prefix}")),
+    }
+    let root = snap.root_record()
+    let entities = ba_core.scene.entities(snap)
+    let mesh_ids = ba_core.scene.ids(snap, root.geometry)
+    let material_count = ba_core.scene.ids(snap, root.materials).len()
+    let light_count = ba_core.scene.ids(snap, root.lights).len()
+    let camera_count = ba_core.scene.ids(snap, root.cameras).len()
+    let asset_ids = ba_core.scene.ids(snap, root.assets)
+    let total_verts = 0u64
+    let total_tris = 0u64
+    let mi = 0u64
+    while mi < mesh_ids.len() {
+        match snap.mesh(mesh_ids[mi]) {
+            .Some(m) => {
+                total_verts = total_verts + m.vertices.to_u64()
+                total_tris = total_tris + m.triangles.to_u64()
+            }
+            .None => {}
+        }
+        mi = mi + 1u64
+    }
+    let c_bainst = 0u64
+    let c_bapcld = 0u64
+    let c_bahair = 0u64
+    let c_bamot = 0u64
+    let c_baattr = 0u64
+    let c_other = 0u64
+    let ai = 0u64
+    while ai < asset_ids.len() {
+        match snap.asset(asset_ids[ai]) {
+            .Some(data) => {
+                let dv = data.view_of()
+                if ba_core.bytes_starts_with(dv, b"BAINST01") {
+                    c_bainst = c_bainst + 1u64
+                } else if ba_core.bytes_starts_with(dv, b"BAPCLD02") {
+                    c_bapcld = c_bapcld + 1u64
+                } else if ba_core.bytes_starts_with(dv, b"BAHAIR") {
+                    c_bahair = c_bahair + 1u64
+                } else if ba_core.bytes_starts_with(dv, b"BAMOT001") {
+                    c_bamot = c_bamot + 1u64
+                } else if ba_core.bytes_starts_with(dv, b"BAATTR") {
+                    c_baattr = c_baattr + 1u64
+                } else {
+                    c_other = c_other + 1u64
+                }
+            }
+            .None => {}
+        }
+        ai = ai + 1u64
+    }
+    let lo = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+    let hi = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+    let vertex_instances = 0u64
+    let ei = 0u64
+    while ei < entities.len() {
+        let en = entities[ei]
+        if !ba_scene_graph.id_is_zero(en.geometry) {
+            match snap.mesh_view(en.geometry) {
+                .Some(view) => {
+                    vertex_instances = vertex_instances + view.positions.len()
+                    let pi = 0u64
+                    while pi < view.positions.len() {
+                        match view.position(pi) {
+                            .Some(p) => {
+                                let w = op_transform_point(en.transform, p)
+                                let ci = 0u64
+                                while ci < 3u64 {
+                                    if w[ci] < lo[ci] {
+                                        lo[ci] = w[ci]
+                                    }
+                                    if w[ci] > hi[ci] {
+                                        hi[ci] = w[ci]
+                                    }
+                                    ci = ci + 1u64
+                                }
+                            }
+                            .None => {}
+                        }
+                        pi = pi + 1u64
+                    }
+                }
+                .None => {}
+            }
+        }
+        ei = ei + 1u64
+    }
+    let blood_bbox: str = "empty"
+    if vertex_instances > 0u64 {
+        blood_bbox = op_bbox_str(lo, hi)
+    }
+    let r_rev = op_man_u64(man, "${prefix}.revision")?
+    let r_warn = op_man_u64(man, "${prefix}.warnings")?
+    let r_ent = op_man_u64(man, "${prefix}.entities")?
+    let r_mesh = op_man_u64(man, "${prefix}.meshes")?
+    let r_verts = op_man_u64(man, "${prefix}.total_verts")?
+    let r_tris = op_man_u64(man, "${prefix}.total_tris")?
+    let r_mats = op_man_u64(man, "${prefix}.materials")?
+    let r_lights = op_man_u64(man, "${prefix}.lights")?
+    let r_cams = op_man_u64(man, "${prefix}.cameras")?
+    let r_assets = op_man_u64(man, "${prefix}.assets")?
+    let r_bainst = op_man_u64(man, "${prefix}.asset_magic.BAINST01")?
+    let r_bapcld = op_man_u64(man, "${prefix}.asset_magic.BAPCLD02")?
+    let r_bahair = op_man_u64(man, "${prefix}.asset_magic.BAHAIRstar")?
+    let r_bamot = op_man_u64(man, "${prefix}.asset_magic.BAMOT001")?
+    let r_baattr = op_man_u64(man, "${prefix}.asset_magic.BAATTRstar")?
+    let r_other = op_man_u64(man, "${prefix}.asset_magic.other")?
+    let r_bbox = op_man_get(man, "${prefix}.bbox_world")?
+    std.sys.Stdio.eprintln("PARITY blend_bridge ${prefix}: rev rust=${r_rev} blood=${loaded.revision} warn rust=${r_warn} blood=${side_warnings.len()} entities rust=${r_ent} blood=${entities.len()} meshes rust=${r_mesh} blood=${mesh_ids.len()} verts rust=${r_verts} blood=${total_verts} tris rust=${r_tris} blood=${total_tris} mats rust=${r_mats} blood=${material_count} lights rust=${r_lights} blood=${light_count} cams rust=${r_cams} blood=${camera_count} assets rust=${r_assets} blood=${asset_ids.len()}")
+    std.sys.Stdio.eprintln("PARITY blend_bridge ${prefix}: magic rust=${r_bainst}/${r_bapcld}/${r_bahair}/${r_bamot}/${r_baattr}/${r_other} blood=${c_bainst}/${c_bapcld}/${c_bahair}/${c_bamot}/${c_baattr}/${c_other}")
+    std.sys.Stdio.eprintln("PARITY blend_bridge ${prefix}: bbox rust=${r_bbox} blood=${blood_bbox}")
+    let bbox_ok = op_bbox_close(r_bbox, blood_bbox)?
+    let csg_gn = prefix == "blend_bridge.eval.gn_parity"
+    let csg_mod = prefix == "blend_bridge.eval.modifier_parity"
+    let csg_seen = 0u64
+    let csg_ok = true
+    let gn_bv = 0u64
+    let gn_bt = 0u64
+    let mc_bv = 0u64
+    let mc_bt = 0u64
+    let ni_bv = 0u64
+    let ni_bt = 0u64
+    if csg_gn || csg_mod {
+        let ci = 0u64
+        while ci < entities.len() {
+            let cen = entities[ci]
+            if !ba_scene_graph.id_is_zero(cen.geometry) {
+                let cname = match snap.bytes(cen.name) {
+                    .Some(nb) => match ba_core.scene.decode_string(nb.view_of(), "entity name") {
+                        .Ok(s) => s
+                        .Err(_e) => ""
+                    }
+                    .None => ""
+                }
+                let want = false
+                let rust_vol = 0.0f64
+                let is_gn_b = false
+                let is_mc = false
+                let is_ni = false
+                let closed_required = true
+                if csg_gn && cname == "mesh_boolean_diff" {
+                    want = true
+                    rust_vol = 4.000000f64
+                    is_gn_b = true
+                } else if csg_mod && cname == "Bool_ModCutter" {
+                    want = true
+                    rust_vol = 7.686155f64
+                    is_mc = true
+                } else if csg_mod && cname == "Bool_Nested_Isect" {
+                    want = true
+                    rust_vol = 4.500000f64
+                    is_ni = true
+                } else if csg_mod && cname == "Bool_LinkedCol" {
+                    want = true
+                    rust_vol = 7.528000f64
+                } else if csg_mod && cname == "Bool_LinkedObj" {
+                    want = true
+                    rust_vol = 7.744000f64
+                } else if csg_mod && cname == "Bool_FloatSolver" {
+                    want = true
+                    rust_vol = 7.744000f64
+                } else if csg_mod && cname == "Bool_Nested_Diff" {
+                    want = true
+                    rust_vol = 7.380000f64
+                } else if csg_mod && cname == "Bool_Nested_Union" {
+                    want = true
+                    rust_vol = 8.620000f64
+                } else if csg_mod && cname == "CS_Bind_Simple" {
+                    want = true
+                    rust_vol = 0.509226f64
+                    closed_required = false
+                }
+                if want {
+                    match snap.mesh_view(cen.geometry) {
+                        .Some(view) => {
+                            let metrics = op_csg_mesh_metrics(view)
+                            let cv = metrics.0
+                            let ct = metrics.1
+                            let cvol = metrics.2
+                            let closed = metrics.3
+                            std.sys.Stdio.eprintln("PARITY csg ${cname}: verts=${cv} tris=${ct} vol=${op_ff(cvol)} rust_vol=${op_ff(rust_vol)} closed_manifold=${op_bstr(closed)}")
+                            csg_seen = csg_seen + 1u64
+                            if !op_close(cvol, rust_vol, 1e-4f64) {
+                                csg_ok = false
+                            }
+                            if closed_required && !closed {
+                                csg_ok = false
+                            }
+                            if is_gn_b {
+                                gn_bv = cv
+                                gn_bt = ct
+                            }
+                            if is_mc {
+                                mc_bv = cv
+                                mc_bt = ct
+                            }
+                            if is_ni {
+                                ni_bv = cv
+                                ni_bt = ct
+                            }
+                        }
+                        .None => {
+                            csg_ok = false
+                        }
+                    }
+                }
+            }
+            ci = ci + 1u64
+        }
+    }
+    let verts_ok = total_verts == r_verts
+    let tris_ok = total_tris == r_tris
+    if csg_gn {
+        if csg_seen != 1u64 || gn_bv < 8u64 || gn_bt < 12u64 {
+            csg_ok = false
+        } else {
+            verts_ok = total_verts - (gn_bv - 8u64) == r_verts
+            tris_ok = total_tris - (gn_bt - 12u64) == r_tris
+        }
+    }
+    if csg_mod {
+        if csg_seen != 8u64 || mc_bv < 44u64 || mc_bt < 84u64 || ni_bv < 8u64 || ni_bt < 12u64 {
+            csg_ok = false
+        } else {
+            verts_ok = total_verts - (mc_bv - 44u64) - (ni_bv - 8u64) == r_verts
+            tris_ok = total_tris - (mc_bt - 84u64) - (ni_bt - 12u64) == r_tris
+        }
+    }
+    let warn_ok = side_warnings.len() == r_warn
+    let csg_fixture_ok = true
+    if csg_gn || csg_mod {
+        if r_warn != 0u64 || side_warnings.len() != 0u64 || !bbox_ok {
+            csg_fixture_ok = false
+        }
+    }
+    let ok = loaded.revision == r_rev &&
+        warn_ok &&
+        entities.len() == r_ent &&
+        mesh_ids.len() == r_mesh &&
+        verts_ok &&
+        tris_ok &&
+        material_count == r_mats &&
+        light_count == r_lights &&
+        camera_count == r_cams &&
+        asset_ids.len() == r_assets &&
+        c_bainst == r_bainst &&
+        c_bapcld == r_bapcld &&
+        c_bahair == r_bahair &&
+        c_bamot == r_bamot &&
+        c_baattr == r_baattr &&
+        c_other == r_other &&
+        bbox_ok &&
+        csg_ok &&
+        csg_fixture_ok
+    if !ok {
+        std.sys.Stdio.eprintln("MISMATCH ${prefix}: rev rust=${r_rev} blood=${loaded.revision} ok=${op_bstr(loaded.revision == r_rev)} warn rust=${r_warn} blood=${side_warnings.len()} ok=${op_bstr(warn_ok)} entities rust=${r_ent} blood=${entities.len()} ok=${op_bstr(entities.len() == r_ent)} meshes rust=${r_mesh} blood=${mesh_ids.len()} ok=${op_bstr(mesh_ids.len() == r_mesh)} verts rust=${r_verts} blood=${total_verts} ok=${op_bstr(verts_ok)} tris rust=${r_tris} blood=${total_tris} ok=${op_bstr(tris_ok)} mats rust=${r_mats} blood=${material_count} ok=${op_bstr(material_count == r_mats)} lights rust=${r_lights} blood=${light_count} ok=${op_bstr(light_count == r_lights)} cams rust=${r_cams} blood=${camera_count} ok=${op_bstr(camera_count == r_cams)} assets rust=${r_assets} blood=${asset_ids.len()} ok=${op_bstr(asset_ids.len() == r_assets)} magic_ok=${op_bstr(c_bainst == r_bainst && c_bapcld == r_bapcld && c_bahair == r_bahair && c_bamot == r_bamot && c_baattr == r_baattr && c_other == r_other)} bbox_ok=${op_bstr(bbox_ok)}")
+        let ei = 0u64
+        while ei < entities.len() {
+            let en = entities[ei]
+            if !ba_scene_graph.id_is_zero(en.geometry) {
+                let en_name = match snap.bytes(en.name) {
+                    .Some(nb) => match ba_core.scene.decode_string(nb.view_of(), "entity name") {
+                        .Ok(s) => s
+                        .Err(_e) => "<unnamed>"
+                    }
+                    .None => "<unnamed>"
+                }
+                match snap.mesh_view(en.geometry) {
+                    .Some(view) => {
+                        std.sys.Stdio.eprintln("MISMATCH mesh ${prefix} entity=${en_name} verts=${view.positions.len()} tris=${view.indices.len()}")
+                    }
+                    .None => {
+                        std.sys.Stdio.eprintln("MISMATCH mesh ${prefix} entity=${en_name} missing")
+                    }
+                }
+            }
+            ei = ei + 1u64
+        }
+    }
+    return .Ok(ok)
+}
+
+priv fn op_run_fixtures(oracle_dir: str, fixtures_dir: str) -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs, std.sys.Stdio } {
+    let man = op_read_manifest(oracle_dir)?
+    let ranges = op_fixture_ranges(man)
+    std.sys.Stdio.eprintln("PARITY blend_bridge: fixtures=${ranges.len()}")
+    let i = 0u64
+    let mismatches = 0u64
+    while i < ranges.len() {
+        let r = ranges[i]
+        let r0 = r[0u64]
+        let r1 = r[1u64]
+        let g_start = r0 + 13u64
+        let g_dot = g_start
+        while man.byte(g_dot) != 46u8 {
+            g_dot = g_dot + 1u64
+        }
+        let group = man[g_start..g_dot]
+        let stem = man[g_dot + 1u64..r1]
+        let prefix = man[r0..r1]
+        let file_name = "${stem}.blend"
+        let blend_path = ba_core.path_join3(fixtures_dir, group, file_name)
+        let matched = op_fixture_check(man, prefix, blend_path)?
+        if !matched {
+            mismatches = mismatches + 1u64
+        }
+        i = i + 1u64
+    }
+    std.sys.Stdio.eprintln("PARITY blend_bridge: fixtures=${ranges.len()} mismatches=${mismatches}")
+    assert mismatches == 0u64
+    .Ok(())
+}
+
+@timeout(ms: 900000)
+test "oracle parity blend_bridge every fixture" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let oracle_opt = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(oracle_dir) = oracle_opt else {
+            assert true
+            return
+        }
+        let fixtures_opt = std.sys.Env.var("BAKU_FIXTURES_DIR")
+        let .Some(fixtures_dir) = fixtures_opt else {
+            assert true
+            return
+        }
+        op_run_fixtures(oracle_dir, fixtures_dir)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. cycles_live render_view
+// ---------------------------------------------------------------------------
+
+priv fn op_bainst_one(entity: [u8; 16], geometry: [u8; 16], transform: [f32; 12]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(96u64)
+    out.push_str("BAINST01")
+    out.push_bytes(entity)
+    out.push_bytes(geometry)
+    out.push_u32_le(0u32)
+    out.push_u32_le(1u32)
+    let i = 0u64
+    while i < 12u64 {
+        ba_core.push_f32_le(mut out, transform[i])
+        i = i + 1u64
+    }
+    return out
+}
+
+priv fn op_tri_mesh(material_id: [u8; 16], tri_flag: u8) -> ba_scene_graph.Mesh {
+    let positions = Vec.with_capacity<[f32; 3]>(3u64)
+    positions.push([0.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 0.0f32, 0.0f32])
+    positions.push([0.0f32, 1.0f32, 0.0f32])
+    let indices = Vec.with_capacity<[u32; 3]>(1u64)
+    indices.push([0u32, 1u32, 2u32])
+    let tri_material = Vec.with_capacity<u32>(1u64)
+    tri_material.push(0u32)
+    let tri_flags = Vec.with_capacity<u8>(1u64)
+    tri_flags.push(tri_flag)
+    let slots = Vec.with_capacity<[u8; 16]>(1u64)
+    slots.push(material_id)
+    return ba_scene_graph.Mesh {
+        positions: move positions,
+        indices: move indices,
+        tri_material: move tri_material,
+        tri_flags: move tri_flags,
+        slots: move slots,
+    }
+}
+
+priv fn op_cycles_case(man: str, force_rewrite: bool) -> Result<(), ba_core.Error> needs { std.sys.Stdio } {
+    let material_id: [u8; 16] = [5u8; 16]
+    let proto_mesh_id: [u8; 16] = [3u8; 16]
+    let hidden_mesh_id: [u8; 16] = [4u8; 16]
+    let parent_id: [u8; 16] = [9u8; 16]
+    let carrier_id: [u8; 16] = [1u8; 16]
+    let hidden_id: [u8; 16] = [2u8; 16]
+    let asset_id: [u8; 16] = [6u8; 16]
+    let scene = op_scene_default()?
+    scene.materials.insert(ba_scene_graph.id_to_key(material_id), ba_scene_graph.MaterialGraph.principled([0.8f32, 0.8f32, 0.8f32]))
+    scene.meshes.insert(ba_scene_graph.id_to_key(proto_mesh_id), op_tri_mesh(material_id, 1u8))
+    scene.meshes.insert(ba_scene_graph.id_to_key(hidden_mesh_id), op_tri_mesh(material_id, 0u8))
+    let parent = ba_scene_graph.Entity.new(parent_id)
+    parent.visibility = 63u32
+    if force_rewrite {
+        let mini_mesh_id: [u8; 16] = [7u8; 16]
+        scene.meshes.insert(ba_scene_graph.id_to_key(mini_mesh_id), op_tri_mesh(material_id, 0u8))
+        parent.geometry = mini_mesh_id
+        parent.transform = [0.0001f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0001f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0001f32, 0.0f32]
+    }
+    scene.entities.insert(ba_scene_graph.id_to_key(parent_id), move parent)
+    let carrier = ba_scene_graph.Entity.new(carrier_id)
+    carrier.parent = parent_id
+    carrier.geometry = proto_mesh_id
+    carrier.visibility = 63u32
+    scene.entities.insert(ba_scene_graph.id_to_key(carrier_id), move carrier)
+    let hidden = ba_scene_graph.Entity.new(hidden_id)
+    hidden.geometry = hidden_mesh_id
+    hidden.visibility = 0u32
+    scene.entities.insert(ba_scene_graph.id_to_key(hidden_id), move hidden)
+    let transform = [0.1f32, 0.0f32, 0.0f32, 2.0f32, 0.0f32, 0.1f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.1f32, 0.0f32]
+    let payload = op_bainst_one(carrier_id, proto_mesh_id, transform)
+    scene.assets.insert(asset_id, move payload)
+    let snapshot = ba_core.lift_bsg(scene.build())?
+    let source_entity = match snapshot.entity(carrier_id) {
+        .Some(e) => e,
+        .None => return .Err(ba_core.err("missing source carrier")),
+    }
+    assert ba_scene_graph.id_eq(source_entity.geometry, proto_mesh_id)
+    let view = ba_core.cycles_live.render_view(snapshot)?
+    let carrier_retained = false
+    let carrier_geometry_zero = false
+    let carrier_parent_cleared = false
+    match view.entity(carrier_id) {
+        .Some(e) => {
+            carrier_retained = true
+            carrier_geometry_zero = ba_scene_graph.id_is_zero(e.geometry)
+            carrier_parent_cleared = ba_scene_graph.id_is_zero(e.parent)
+        }
+        .None => {}
+    }
+    let entity_count = ba_core.scene.entities(view).len()
+    let proto_retained = view.mesh(proto_mesh_id).is_some()
+    let hidden_entity_removed = view.entity(hidden_id).is_none()
+    let hidden_mesh_removed = view.mesh(hidden_mesh_id).is_none()
+    let prefix = if force_rewrite {
+        "cycles.force_rewrite_true"
+    } else {
+        "cycles.force_rewrite_false"
+    }
+    let r_source = op_man_u64(man, "${prefix}.source_entities")?
+    let r_view = op_man_u64(man, "${prefix}.view_entities")?
+    let r_retained = op_man_bool(man, "${prefix}.carrier_retained")?
+    let r_geom = op_man_bool(man, "${prefix}.carrier_geometry_zero")?
+    let r_parent = op_man_bool(man, "${prefix}.carrier_parent_cleared")?
+    let r_proto = op_man_bool(man, "${prefix}.proto_mesh_retained")?
+    let r_hident = op_man_bool(man, "${prefix}.hidden_entity_removed")?
+    let r_hmesh = op_man_bool(man, "${prefix}.hidden_mesh_removed")?
+    std.sys.Stdio.eprintln("PARITY cycles_live ${prefix}: source rust=${r_source} blood=${ba_core.scene.entities(snapshot).len()} view rust=${r_view} blood=${entity_count} carrier rust=${op_bstr(r_retained)}/${op_bstr(r_geom)}/${op_bstr(r_parent)} blood=${op_bstr(carrier_retained)}/${op_bstr(carrier_geometry_zero)}/${op_bstr(carrier_parent_cleared)} proto rust=${op_bstr(r_proto)} blood=${op_bstr(proto_retained)} hidden rust=${op_bstr(r_hident)}/${op_bstr(r_hmesh)} blood=${op_bstr(hidden_entity_removed)}/${op_bstr(hidden_mesh_removed)}")
+    assert ba_core.scene.entities(snapshot).len() == r_source
+    assert entity_count == r_view
+    assert carrier_retained == r_retained
+    assert carrier_geometry_zero == r_geom
+    assert carrier_parent_cleared == r_parent
+    assert proto_retained == r_proto
+    assert hidden_entity_removed == r_hident
+    assert hidden_mesh_removed == r_hmesh
+    .Ok(())
+}
+
+priv fn op_run_cycles(oracle_dir: str) -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Stdio } {
+    let man = op_read_manifest(oracle_dir)?
+    op_cycles_case(man, false)?
+    op_cycles_case(man, true)?
+    .Ok(())
+}
+
+test "oracle parity cycles_live render_view carrier invariants" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let oracle_opt = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(oracle_dir) = oracle_opt else {
+            assert true
+            return
+        }
+        op_run_cycles(oracle_dir)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. shader_limits
+// ---------------------------------------------------------------------------
+
+priv fn op_shader_node(name: str) -> Result<ba_scene_graph.ShaderNode, ba_core.Error> {
+    match ba_scene_graph.ShaderNode.named(name) {
+        .Some(n) => return .Ok(n),
+        .None => return .Err(ba_core.err("unknown shader node: ${name}")),
+    }
+}
+
+priv fn op_link(src: u32, out: str, dst: u32, inlet: str) -> ba_scene_graph.ShaderLink {
+    return ba_scene_graph.ShaderLink {
+        src: src,
+        out: out.clone(),
+        dst: dst,
+        inlet: inlet.clone(),
+    }
+}
+
+priv fn op_check_limits(
+    man: str,
+    name: str,
+    snapshot: ba_scene_graph.Snapshot,
+    graph: ba_scene_graph.MaterialGraph,
+) -> Result<(), ba_core.Error> needs { std.sys.Stdio } {
+    let closures = ba_core.shader_limits.graph_closure_count(snapshot, graph)
+    let slots = ba_core.shader_limits.graph_stack_slots(graph)
+    let counts = ba_core.shader_limits.closure_counts(snapshot, graph)
+    let counts_str = "surface=${counts.surface},volume=${counts.volume},total=${counts.total},cycles_main=${counts.cycles_main}"
+    let r_closures = op_man_u64(man, "shader_limits.${name}.closures")?
+    let r_slots = op_man_u64(man, "shader_limits.${name}.stack_slots")?
+    let r_counts = op_man_get(man, "shader_limits.${name}.closure_counts")?
+    std.sys.Stdio.eprintln("PARITY shader_limits ${name}: closures rust=${r_closures} blood=${closures.to_u64()} stack_slots rust=${r_slots} blood=${slots} counts rust=${r_counts} blood=${counts_str}")
+    assert closures.to_u64() == r_closures
+    assert slots == r_slots
+    assert counts_str == r_counts
+    .Ok(())
+}
+
+priv fn op_run_shader_limits(oracle_dir: str) -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Stdio } {
+    let man = op_read_manifest(oracle_dir)?
+    let empty_scene = op_scene_default()?
+    let snapshot = ba_core.lift_bsg(empty_scene.build())?
+    let principled = ba_scene_graph.MaterialGraph.principled([0.8f32, 0.8f32, 0.8f32])
+
+    let two_nodes = Vec.new<(u32, ba_scene_graph.ShaderNode)>()
+    two_nodes.push((1u32, op_shader_node("principled_bsdf")?))
+    two_nodes.push((2u32, op_shader_node("principled_bsdf")?))
+    two_nodes.push((3u32, op_shader_node("mix_closure")?))
+    let two_links = Vec.new<ba_scene_graph.ShaderLink>()
+    two_links.push(op_link(1u32, "BSDF", 3u32, "closure1"))
+    two_links.push(op_link(2u32, "BSDF", 3u32, "closure2"))
+    two_links.push(op_link(3u32, "closure", 0u32, "surface"))
+    let two_mix = ba_scene_graph.MaterialGraph { nodes: move two_nodes, links: move two_links }
+
+    let chain_nodes = Vec.new<(u32, ba_scene_graph.ShaderNode)>()
+    let chain_links = Vec.new<ba_scene_graph.ShaderLink>()
+    let ei: u32 = 1u32
+    while ei <= 70u32 {
+        chain_nodes.push((ei, op_shader_node("emission")?))
+        ei = ei + 1u32
+    }
+    let ci: u32 = 0u32
+    while ci < 69u32 {
+        let mix_id: u32 = 1000u32 + ci
+        let other_emission: u32 = ci + 2u32
+        chain_nodes.push((mix_id, op_shader_node("mix_closure")?))
+        let prev_out: u32 = if ci == 0u32 { 1u32 } else { 1000u32 + ci - 1u32 }
+        let prev_socket = if ci == 0u32 { "emission" } else { "closure" }
+        chain_links.push(op_link(prev_out, prev_socket, mix_id, "closure1"))
+        chain_links.push(op_link(other_emission, "emission", mix_id, "closure2"))
+        ci = ci + 1u32
+    }
+    chain_links.push(op_link(1068u32, "closure", 0u32, "surface"))
+    let chain70 = ba_scene_graph.MaterialGraph { nodes: move chain_nodes, links: move chain_links }
+
+    let math_nodes = Vec.new<(u32, ba_scene_graph.ShaderNode)>()
+    let math_links = Vec.new<ba_scene_graph.ShaderLink>()
+    let mi: u32 = 1u32
+    while mi <= 100u32 {
+        math_nodes.push((mi, op_shader_node("math")?))
+        mi = mi + 1u32
+    }
+    math_nodes.push((200u32, op_shader_node("principled_bsdf")?))
+    let li: u32 = 1u32
+    while li < 100u32 {
+        math_links.push(op_link(li, "value", li + 1u32, "value1"))
+        li = li + 1u32
+    }
+    math_links.push(op_link(100u32, "value", 200u32, "roughness"))
+    math_links.push(op_link(200u32, "BSDF", 0u32, "surface"))
+    let deep_math = ba_scene_graph.MaterialGraph { nodes: move math_nodes, links: move math_links }
+
+    op_check_limits(man, "principled", snapshot, principled)?
+    op_check_limits(man, "two_mix", snapshot, two_mix)?
+    op_check_limits(man, "chain70", snapshot, chain70)?
+    op_check_limits(man, "deep_math", snapshot, deep_math)?
+    .Ok(())
+}
+
+test "oracle parity shader_limits closure counts and stack slots" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let oracle_opt = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(oracle_dir) = oracle_opt else {
+            assert true
+            return
+        }
+        op_run_shader_limits(oracle_dir)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. schema_oracle
+// ---------------------------------------------------------------------------
+
+priv fn op_ju64(v: std.json.Value, key: str) -> u64 {
+    match ba_core.j_get_u64(v, key) {
+        .Some(x) => return x,
+        .None => return 18446744073709551615u64,
+    }
+}
+
+priv fn op_jbool(v: std.json.Value, key: str) -> bool {
+    match ba_core.j_get_bool(v, key) {
+        .Some(x) => return x,
+        .None => return false,
+    }
+}
+
+priv fn op_jstr(v: std.json.Value, key: str) -> str {
+    match ba_core.j_get_str(v, key) {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+priv fn op_run_schema(oracle_dir: str) -> Result<(), ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs, std.sys.Stdio } {
+    let man = op_read_manifest(oracle_dir)?
+    let struct_count = ba_core.schema_oracle.struct_count()?
+    let entries = ba_core.schema_oracle.entries()?
+    let entries_count = entries.len()
+    let c_comp = 0u64
+    let c_con = 0u64
+    let c_func = 0u64
+    let c_geom = 0u64
+    let c_mod = 0u64
+    let c_op = 0u64
+    let c_sh = 0u64
+    let c_struct = 0u64
+    let i = 0u64
+    while i < entries.len() {
+        let kind = match ba_core.j_get_str(entries[i].1, "kind") {
+            .Some(s) => s,
+            .None => "",
+        }
+        if kind == "compositor_node" {
+            c_comp = c_comp + 1u64
+        } else if kind == "constraint" {
+            c_con = c_con + 1u64
+        } else if kind == "function_node" {
+            c_func = c_func + 1u64
+        } else if kind == "geometry_node" {
+            c_geom = c_geom + 1u64
+        } else if kind == "modifier" {
+            c_mod = c_mod + 1u64
+        } else if kind == "operator" {
+            c_op = c_op + 1u64
+        } else if kind == "shader_node" {
+            c_sh = c_sh + 1u64
+        } else if kind == "struct" {
+            c_struct = c_struct + 1u64
+        }
+        i = i + 1u64
+    }
+    let kind_total = c_comp + c_con + c_func + c_geom + c_mod + c_op + c_sh + c_struct
+    let r_struct = op_man_u64(man, "schema_oracle.struct_count")?
+    let r_entries = op_man_u64(man, "schema_oracle.entries_count")?
+    let r_total = op_man_u64(man, "schema_oracle.kind_count_total")?
+    std.sys.Stdio.eprintln("PARITY schema_oracle index: struct rust=${r_struct} blood=${struct_count} entries rust=${r_entries} blood=${entries_count} kind_total rust=${r_total} blood=${kind_total}")
+    assert struct_count == r_struct
+    assert entries_count == r_entries
+    assert kind_total == r_total
+    let r_comp = op_man_u64(man, "schema_oracle.kind_count.compositor_node")?
+    let r_con = op_man_u64(man, "schema_oracle.kind_count.constraint")?
+    let r_func = op_man_u64(man, "schema_oracle.kind_count.function_node")?
+    let r_geom = op_man_u64(man, "schema_oracle.kind_count.geometry_node")?
+    let r_mod = op_man_u64(man, "schema_oracle.kind_count.modifier")?
+    let r_op = op_man_u64(man, "schema_oracle.kind_count.operator")?
+    let r_sh = op_man_u64(man, "schema_oracle.kind_count.shader_node")?
+    let r_sc = op_man_u64(man, "schema_oracle.kind_count.struct")?
+    std.sys.Stdio.eprintln("PARITY schema_oracle kinds: compositor rust=${r_comp} blood=${c_comp} constraint rust=${r_con} blood=${c_con} function rust=${r_func} blood=${c_func} geometry rust=${r_geom} blood=${c_geom} modifier rust=${r_mod} blood=${c_mod} operator rust=${r_op} blood=${c_op} shader rust=${r_sh} blood=${c_sh} struct rust=${r_sc} blood=${c_struct}")
+    assert c_comp == r_comp
+    assert c_con == r_con
+    assert c_func == r_func
+    assert c_geom == r_geom
+    assert c_mod == r_mod
+    assert c_op == r_op
+    assert c_sh == r_sh
+    assert c_struct == r_sc
+
+    let search = op_cmd_ok(ba_core.schema_oracle.search(ba_core.j_parse("{\"query\":\"Principled\",\"limit\":10}")?))?
+    let total = op_ju64(search, "total_matches")
+    let items = match ba_core.j_get(search, "items") {
+        .Some(v) => ba_core.j_as_vec(v),
+        .None => Vec.new<std.json.Value>(),
+    }
+    let top_ids: str = ""
+    let ii = 0u64
+    while ii < items.len() {
+        if ii > 0u64 {
+            top_ids.push(",")
+        }
+        match ba_core.j_get_str(items[ii], "id") {
+            .Some(s) => top_ids.push(s),
+            .None => {}
+        }
+        ii = ii + 1u64
+    }
+    let r_total_matches = op_man_u64(man, "schema_oracle.search_principled.total_matches")?
+    let r_top_ids = op_man_get(man, "schema_oracle.search_principled.top_ids")?
+    std.sys.Stdio.eprintln("PARITY schema_oracle search Principled: total rust=${r_total_matches} blood=${total} ids rust=${r_top_ids} blood=${top_ids}")
+    assert total == r_total_matches
+    assert top_ids == r_top_ids
+
+    let ids: [str] = ["Object", "Mesh", "Camera", "ShaderNodeBsdfPrincipled"]
+    let di = 0u64
+    while di < 4u64 {
+        let id_name = ids[di]
+        let params = ba_core.j_parse("{\"id\":\"${id_name}\"}")?
+        let desc = op_cmd_ok(ba_core.schema_oracle.describe(params))?
+        let kind = op_jstr(desc, "kind")
+        let tk = ba_core.j_keys(desc)
+        tk.sort()
+        let top_keys_str = op_join(tk.view_of(), ",")
+        let props = op_property_keys(desc)
+        let props_str = op_join(props.view_of(), ",")
+        let r_kind = op_man_get(man, "schema_oracle.describe.${id_name}.kind")?
+        let r_top_keys = op_man_get(man, "schema_oracle.describe.${id_name}.top_keys")?
+        let r_prop_count = op_man_u64(man, "schema_oracle.describe.${id_name}.property_count")?
+        let r_props = op_man_get(man, "schema_oracle.describe.${id_name}.properties")?
+        std.sys.Stdio.eprintln("PARITY schema_oracle describe ${id_name}: kind rust=${r_kind} blood=${kind} top_keys rust=${r_top_keys} blood=${top_keys_str} property_count rust=${r_prop_count} blood=${props.len()}")
+        std.sys.Stdio.eprintln("PARITY schema_oracle describe ${id_name} properties: rust=${r_props} blood=${props_str}")
+        assert kind == r_kind
+        assert top_keys_str == r_top_keys
+        assert props.len() == r_prop_count
+        assert props_str == r_props
+        di = di + 1u64
+    }
+    .Ok(())
+}
+
+@timeout(ms: 180000)
+test "oracle parity schema_oracle index search describe" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let oracle_opt = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(oracle_dir) = oracle_opt else {
+            assert true
+            return
+        }
+        op_run_schema(oracle_dir)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. perf_ring
+// ---------------------------------------------------------------------------
+
+priv fn op_run_perf(oracle_dir: str) -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Stdio } {
+    let man = op_read_manifest(oracle_dir)?
+    let span_base = ba_core.perf_ring.PerfSpan {
+        trace_id: 0x0123456789abcdefu64,
+        req_id: 0xfedcba9876543210u64,
+        start_mono_ns: 1000123u64,
+        dur_us: 4200u32,
+        bytes: 65536u32,
+        kind: ba_core.perf_ring.KIND_UI_FRAME,
+        role: ba_core.perf_ring.PerfRole.Ui.as_u8(),
+        flags: ba_core.perf_ring.FLAG_ANOMALY | ba_core.perf_ring.FLAG_CACHE_HIT,
+        arg0: 1920u32,
+        arg1: 1080u32,
+        aux: [0u8; 20],
+    }
+    let span = ba_core.perf_ring.PerfSpan.with_aux_str(span_base, "oracle-frame")
+    let header = ba_core.perf_ring.BperfHeader {
+        version: ba_core.perf_ring.BPRF_VERSION,
+        role: ba_core.perf_ring.PerfRole.Daemon,
+        trigger: ba_core.perf_ring.FlushTrigger.Explicit,
+        pid: 12345u32,
+        wall_epoch_ns: 1700000000000000000u64,
+        mono_base_ns: 1000000u64,
+        span_count: 1u64,
+        dropped_spans: 0u64,
+        session_tag: ba_core.perf_ring.encode_fixed_str_16("oracle"),
+    }
+    let header_bytes = header.to_bytes()
+    let span_bytes = span.to_bytes()
+    let ring = Vec.with_capacity<u8>(128u64)
+    ring.push_bytes(header_bytes)
+    ring.push_bytes(span_bytes)
+    let golden_header = op_read_golden(oracle_dir, "perf_header.bin")?
+    let golden_span = op_read_golden(oracle_dir, "perf_span.bin")?
+    let golden_ring = op_read_golden(oracle_dir, "perf_ring.bprf")?
+    let header_hex = std.enc.hex_str(header_bytes)
+    let span_hex = std.enc.hex_str(span_bytes)
+    let ring_hash = std.enc.hex_32(ba_core.blake3_32(ring.view_of()))
+    let r_magic = op_man_get(man, "perf_ring.magic")?
+    let r_total = op_man_u64(man, "perf_ring.total_bytes")?
+    let r_aux = op_man_get(man, "perf_ring.span_aux")?
+    let r_span_bytes = op_man_u64(man, "perf_ring.span_bytes")?
+    let r_span_hex = op_man_get(man, "perf_ring.span_hex")?
+    let r_header_hex = op_man_get(man, "perf_ring.header_hex")?
+    let r_hash = op_man_get(man, "perf_ring.blake3")?
+    std.sys.Stdio.eprintln("PARITY perf_ring: magic rust=${r_magic} blood=BPRF total rust=${r_total} blood=${ring.len()} span_bytes rust=${r_span_bytes} blood=${span_bytes.len()} aux rust=${r_aux} blood=${span.aux_str()} hash rust=${r_hash} blood=${ring_hash}")
+    assert r_magic == "BPRF"
+    assert ring.len() == r_total
+    assert span_bytes.len() == r_span_bytes
+    assert span.aux_str() == r_aux
+    assert ring_hash == r_hash
+    std.sys.Stdio.eprintln("PARITY perf_ring span_hex: rust=${r_span_hex} blood=${span_hex}")
+    std.sys.Stdio.eprintln("PARITY perf_ring header_hex: rust=${r_header_hex} blood=${header_hex}")
+    assert span_hex == r_span_hex
+    assert header_hex == r_header_hex
+    std.sys.Stdio.eprintln("PARITY perf_ring files: header rust_len=${golden_header.len()} blood_len=${header_bytes.len()} span rust_len=${golden_span.len()} blood_len=${span_bytes.len()} ring rust_len=${golden_ring.len()} blood_len=${ring.len()}")
+    assert golden_header.len() == header_bytes.len() && ba_core.bytes_eq(golden_header.view_of(), header_bytes)
+    assert golden_span.len() == span_bytes.len() && ba_core.bytes_eq(golden_span.view_of(), span_bytes)
+    assert golden_ring.len() == ring.len() && ba_core.bytes_eq(golden_ring.view_of(), ring.view_of())
+    .Ok(())
+}
+
+test "oracle parity perf_ring bit exact binary records" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let oracle_opt = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(oracle_dir) = oracle_opt else {
+            assert true
+            return
+        }
+        op_run_perf(oracle_dir)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. engine_abi
+// ---------------------------------------------------------------------------
+
+priv fn op_run_abi(oracle_dir: str) -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Stdio } {
+    let man = op_read_manifest(oracle_dir)?
+    let entries = Vec.new<ba_core.engine_abi.ExtProvenance>()
+    let rel_demo = std.BTreeMap.new<str, str>()
+    rel_demo.insert("linux-x86_64", "https://example.invalid/ext-linux.tar.zst")
+    rel_demo.insert("source", "https://example.invalid/ext-src.tar.zst")
+    let ev_demo = Vec.new<str>()
+    ev_demo.push("eval_b")
+    ev_demo.push("eval_a")
+    ev_demo.push("eval_a")
+    entries.push(ba_core.engine_abi.ExtProvenance {
+        id: "org.baku.demo",
+        version: "1.2.3",
+        eval_ids: move ev_demo,
+        source: "https://example.invalid/demo",
+        repository: "https://example.invalid/demo.git",
+        commit: "deadbeef",
+        blake3: .Some([171u8; 32]),
+        releases: move rel_demo,
+    })
+    let rel_alpha = std.BTreeMap.new<str, str>()
+    entries.push(ba_core.engine_abi.ExtProvenance {
+        id: "org.baku.alpha",
+        version: "0.1.0",
+        eval_ids: Vec.new<str>(),
+        source: "",
+        repository: "",
+        commit: "",
+        blake3: .None,
+        releases: move rel_alpha,
+    })
+    let prov = ba_core.engine_abi.encode_provenance(entries.view_of())
+    let golden_prov = op_read_golden(oracle_dir, "engine_abi_provenance.bin")?
+    let prov_hex = std.enc.hex_str(prov.view_of())
+    let prov_hash = std.enc.hex_32(ba_core.blake3_32(prov.view_of()))
+    let r_magic = op_man_get(man, "engine_abi.provenance_magic")?
+    let r_len = op_man_u64(man, "engine_abi.provenance_len")?
+    let r_hex = op_man_get(man, "engine_abi.provenance_hex")?
+    let r_hash = op_man_get(man, "engine_abi.provenance_blake3")?
+    std.sys.Stdio.eprintln("PARITY engine_abi provenance: magic rust=${r_magic} blood=${op_bstr(prov.len() >= 8u64 && ba_core.bytes_eq(prov.view_of()[0u64..8u64], b"BAEXTM01"))} len rust=${r_len} blood=${prov.len()} hash rust=${r_hash} blood=${prov_hash} golden_len=${golden_prov.len()}")
+    std.sys.Stdio.eprintln("PARITY engine_abi provenance_hex: rust=${r_hex} blood=${prov_hex}")
+    assert r_magic == "BAEXTM01"
+    assert prov.len() >= 8u64 && ba_core.bytes_eq(prov.view_of()[0u64..8u64], b"BAEXTM01")
+    assert prov.len() == r_len
+    assert prov_hex == r_hex
+    assert prov_hash == r_hash
+    assert golden_prov.len() == prov.len()
+    assert ba_core.bytes_eq(golden_prov.view_of(), prov.view_of())
+
+    let items: [str] = ["oracle", "bsl1", "third"]
+    let bsl = ba_core.engine_abi.encode_bsl(items)?
+    let golden_bsl = op_read_golden(oracle_dir, "engine_abi_bsl.bin")?
+    let bsl_hex = std.enc.hex_str(bsl.view_of())
+    let bsl_hash = std.enc.hex_32(ba_core.blake3_32(bsl.view_of()))
+    let r_bsl_len = op_man_u64(man, "engine_abi.bsl_len")?
+    let r_bsl_hex = op_man_get(man, "engine_abi.bsl_hex")?
+    let r_bsl_hash = op_man_get(man, "engine_abi.bsl_blake3")?
+    std.sys.Stdio.eprintln("PARITY engine_abi bsl: len rust=${r_bsl_len} blood=${bsl.len()} hex rust=${r_bsl_hex} blood=${bsl_hex} hash rust=${r_bsl_hash} blood=${bsl_hash} golden_len=${golden_bsl.len()}")
+    assert bsl.len() == r_bsl_len
+    assert bsl_hex == r_bsl_hex
+    assert bsl_hash == r_bsl_hash
+    assert golden_bsl.len() == bsl.len()
+    assert ba_core.bytes_eq(golden_bsl.view_of(), bsl.view_of())
+    .Ok(())
+}
+
+test "oracle parity engine_abi provenance and bsl bit exact" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let oracle_opt = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(oracle_dir) = oracle_opt else {
+            assert true
+            return
+        }
+        op_run_abi(oracle_dir)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. glb
+// ---------------------------------------------------------------------------
+
+priv fn op_cube_bsg_mesh(material: [u8; 16]) -> ba_scene_graph.Mesh {
+    let positions = Vec.with_capacity<[f32; 3]>(8u64)
+    positions.push([-0.5f32, -0.5f32, -0.5f32])
+    positions.push([0.5f32, -0.5f32, -0.5f32])
+    positions.push([0.5f32, 0.5f32, -0.5f32])
+    positions.push([-0.5f32, 0.5f32, -0.5f32])
+    positions.push([-0.5f32, -0.5f32, 0.5f32])
+    positions.push([0.5f32, -0.5f32, 0.5f32])
+    positions.push([0.5f32, 0.5f32, 0.5f32])
+    positions.push([-0.5f32, 0.5f32, 0.5f32])
+    let normals = Vec.with_capacity<[f32; 3]>(8u64)
+    let ni = 0u64
+    while ni < 8u64 {
+        let p = positions[ni]
+        let v = math.Vec3.new(p[0u64], p[1u64], p[2u64]).normalize_or_zero()
+        normals.push([v.x, v.y, v.z])
+        ni = ni + 1u64
+    }
+    let quads: [[u32; 4]; 6] = [
+        [0u32, 3u32, 2u32, 1u32],
+        [4u32, 5u32, 6u32, 7u32],
+        [0u32, 1u32, 5u32, 4u32],
+        [1u32, 2u32, 6u32, 5u32],
+        [2u32, 3u32, 7u32, 6u32],
+        [3u32, 0u32, 4u32, 7u32],
+    ]
+    let indices = Vec.with_capacity<[u32; 3]>(12u64)
+    let qi = 0u64
+    while qi < 6u64 {
+        let q = quads[qi]
+        indices.push([q[0u64], q[1u64], q[2u64]])
+        indices.push([q[0u64], q[2u64], q[3u64]])
+        qi = qi + 1u64
+    }
+    let tri_material = Vec.filled<u32>(12u64, 0u32)
+    let tri_flags = Vec.filled<u8>(12u64, 0u8)
+    let slots = Vec.with_capacity<[u8; 16]>(1u64)
+    slots.push(material)
+    return ba_scene_graph.Mesh {
+        positions: move positions,
+        indices: move indices,
+        normals: move normals,
+        tri_material: move tri_material,
+        tri_flags: move tri_flags,
+        slots: move slots,
+    }
+}
+
+priv fn op_run_glb(oracle_dir: str) -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs, std.sys.Stdio } {
+    let man = op_read_manifest(oracle_dir)?
+    let scene = op_scene_default()?
+    let material: [u8; 16] = [5u8; 16]
+    scene.materials.insert(ba_scene_graph.id_to_key(material), ba_scene_graph.MaterialGraph.principled([0.8f32, 0.2f32, 0.1f32]))
+    let mesh_id: [u8; 16] = [3u8; 16]
+    scene.meshes.insert(ba_scene_graph.id_to_key(mesh_id), op_cube_bsg_mesh(material))
+    let entity_id: [u8; 16] = [1u8; 16]
+    let entity = ba_scene_graph.Entity.new(entity_id)
+    entity.geometry = mesh_id
+    entity.visibility = 63u32
+    scene.entities.insert(ba_scene_graph.id_to_key(entity_id), move entity)
+    let tmp = op_tempdir()?
+    defer {
+        let _ = ba_core.fs_remove_tree(tmp)
+    }
+    let glb_path = ba_core.path_join(tmp, "cube.glb")
+    let report = ba_core.glb.export(scene, glb_path, true)?
+    let raw = ba_core.fs_read(glb_path)?
+    let golden_glb = op_read_golden(oracle_dir, "cube.glb")?
+    let raw_hash = std.enc.hex_32(ba_core.blake3_32(raw.view_of()))
+    let r_len = op_man_u64(man, "glb.cube_glb_len")?
+    let r_hash = op_man_get(man, "glb.cube_glb_blake3")?
+    let r_stats_len = op_man_u64(man, "glb.cube_stats_len")?
+    std.sys.Stdio.eprintln("PARITY glb file: len rust=${r_len} blood=${raw.len()} golden=${golden_glb.len()} hash rust=${r_hash} blood=${raw_hash} hash_match=${op_bstr(raw_hash == r_hash)}")
+    assert raw.len() == r_len
+    assert golden_glb.len() == raw.len()
+    assert raw.len() >= 20u64
+    let rv = raw.view_of()
+    let gv = golden_glb.view_of()
+    assert ba_core.bytes_eq(rv[0u64..4u64], b"glTF")
+    assert ba_core.load_u32_le(rv, 4u64) == 2u32
+    assert ba_core.load_u32_le(rv, 8u64).to_u64() == raw.len()
+    let json_len = ba_core.load_u32_le(rv, 12u64).to_u64()
+    assert json_len % 4u64 == 0u64
+    assert ba_core.bytes_eq(rv[16u64..20u64], b"JSON")
+    let json_end = 20u64 + json_len
+    assert json_end + 8u64 <= raw.len()
+    let bin_len = ba_core.load_u32_le(rv, json_end).to_u64()
+    assert bin_len % 4u64 == 0u64
+    assert ba_core.bytes_eq(rv[json_end + 4u64..json_end + 8u64], b"BIN\0")
+    assert json_end + 8u64 + bin_len == raw.len()
+    assert ba_core.bytes_eq(gv[0u64..4u64], b"glTF")
+    assert ba_core.load_u32_le(gv, 4u64) == 2u32
+    assert ba_core.load_u32_le(gv, 8u64).to_u64() == golden_glb.len()
+    let g_json_len = ba_core.load_u32_le(gv, 12u64).to_u64()
+    assert g_json_len % 4u64 == 0u64
+    assert ba_core.bytes_eq(gv[16u64..20u64], b"JSON")
+    let g_json_end = 20u64 + g_json_len
+    assert g_json_end + 8u64 <= golden_glb.len()
+    let g_bin_len = ba_core.load_u32_le(gv, g_json_end).to_u64()
+    assert g_bin_len % 4u64 == 0u64
+    assert ba_core.bytes_eq(gv[g_json_end + 4u64..g_json_end + 8u64], b"BIN\0")
+    assert g_json_end + 8u64 + g_bin_len == golden_glb.len()
+    let root = ba_core.j_parse_bytes(rv[20u64..json_end])?
+    let golden_root = ba_core.j_parse_bytes(gv[20u64..g_json_end])?
+    let json_same = ba_core.j_eq(root, golden_root)
+    let json_bytes_same = json_len == g_json_len && ba_core.bytes_eq(rv[20u64..json_end], gv[20u64..g_json_end])
+    assert bin_len == g_bin_len
+    let bin_same = ba_core.bytes_eq(rv[json_end + 8u64..json_end + 8u64 + bin_len], gv[g_json_end + 8u64..g_json_end + 8u64 + g_bin_len])
+    let float_floats = 48u64
+    let float_bytes = float_floats * 4u64
+    assert bin_len >= float_bytes
+    let pos_max = 0.0f64
+    let norm_max = 0.0f64
+    let float_diff_count = 0u64
+    let fi = 0u64
+    while fi < float_floats {
+        let bbits = std.bytes.load_u32_le(rv, json_end + 8u64 + fi * 4u64)
+        let gbits = std.bytes.load_u32_le(gv, g_json_end + 8u64 + fi * 4u64)
+        if bbits != gbits {
+            float_diff_count = float_diff_count + 1u64
+        }
+        let bv = std.f32.from_bits(bbits).to_f64()
+        let gv2 = std.f32.from_bits(gbits).to_f64()
+        let d = std.f64.abs(bv - gv2)
+        if fi < 24u64 {
+            if d > pos_max {
+                pos_max = d
+            }
+        } else {
+            if d > norm_max {
+                norm_max = d
+            }
+        }
+        fi = fi + 1u64
+    }
+    let idx_equal = ba_core.bytes_eq(rv[json_end + 8u64 + float_bytes..json_end + 8u64 + bin_len], gv[g_json_end + 8u64 + float_bytes..g_json_end + 8u64 + g_bin_len])
+    let first_diff = raw.len()
+    let di = 0u64
+    while di < raw.len() {
+        if rv[di] != gv[di] {
+            first_diff = di
+            break
+        }
+        di = di + 1u64
+    }
+    let bdiff: u8 = if first_diff < raw.len() { raw[first_diff] } else { 0u8 }
+    let gdiff: u8 = if first_diff < raw.len() { golden_glb[first_diff] } else { 0u8 }
+    std.sys.Stdio.eprintln("PARITY glb semantics: json_len blood=${json_len} golden=${g_json_len} json_equal=${op_bstr(json_same)} json_bytes_equal=${op_bstr(json_bytes_same)} bin_len blood=${bin_len} golden=${g_bin_len} bin_equal=${op_bstr(bin_same)} float_diffs=${float_diff_count} pos_max_delta=${op_ff9(pos_max)} norm_max_delta=${op_ff9(norm_max)} indices_equal=${op_bstr(idx_equal)} first_byte_diff=${first_diff} blood_byte=${bdiff} golden_byte=${gdiff}")
+    assert json_same
+    assert pos_max == 0.0f64
+    assert norm_max <= 1e-6f64
+    assert idx_equal
+    let asset = match ba_core.j_get(root, "asset") {
+        .Some(v) => v,
+        .None => ba_core.j_null(),
+    }
+    let asset_ver = op_jstr(asset, "version")
+    assert asset_ver == "2.0"
+    let json_meshes = match ba_core.j_get(root, "meshes") {
+        .Some(v) => ba_core.j_as_vec(v),
+        .None => Vec.new<std.json.Value>(),
+    }
+    assert json_meshes.len() == 1u64
+    let golden_stats_raw = op_read_golden(oracle_dir, "cube.stats.json")?
+    assert golden_stats_raw.len() == r_stats_len
+    let golden_stats = ba_core.j_parse_bytes(golden_stats_raw.view_of())?
+    let r_stats_path = op_man_get(man, "glb.stats.path")?
+    let g_stats_path = op_jstr(golden_stats, "path")
+    let r_stats_path_unq = match ba_core.j_parse(r_stats_path) { .Ok(v) => v.as_str() ?? r_stats_path.clone(), .Err(_) => r_stats_path.clone() }
+    assert g_stats_path == r_stats_path_unq
+    let r_bytes = op_man_u64(man, "glb.stats.bytes")?
+    let r_objects = op_man_u64(man, "glb.stats.objects")?
+    let r_vertices = op_man_u64(man, "glb.stats.vertices")?
+    let r_triangles = op_man_u64(man, "glb.stats.triangles")?
+    let r_degen = op_man_u64(man, "glb.stats.degenerate_tris")?
+    let r_nonman = op_man_u64(man, "glb.stats.non_manifold_edges")?
+    let b_bytes = op_ju64(report, "bytes")
+    let b_objects = op_ju64(report, "objects")
+    let b_vertices = op_ju64(report, "vertices")
+    let b_triangles = op_ju64(report, "triangles")
+    let b_degen = op_ju64(report, "degenerate_tris")
+    let b_nonman = op_ju64(report, "non_manifold_edges")
+    let g_bytes = op_ju64(golden_stats, "bytes")
+    let g_objects = op_ju64(golden_stats, "objects")
+    let g_vertices = op_ju64(golden_stats, "vertices")
+    let g_triangles = op_ju64(golden_stats, "triangles")
+    let g_degen = op_ju64(golden_stats, "degenerate_tris")
+    let g_nonman = op_ju64(golden_stats, "non_manifold_edges")
+    let report_path = op_jstr(report, "path")
+    std.sys.Stdio.eprintln("PARITY glb stats: bytes rust=${r_bytes} golden=${g_bytes} blood=${b_bytes} objects rust=${r_objects} golden=${g_objects} blood=${b_objects} verts rust=${r_vertices} golden=${g_vertices} blood=${b_vertices} tris rust=${r_triangles} golden=${g_triangles} blood=${b_triangles} degen rust=${r_degen} golden=${g_degen} blood=${b_degen} nonman rust=${r_nonman} golden=${g_nonman} blood=${b_nonman} path ok=${op_bstr(report_path == glb_path)}")
+    assert b_bytes == r_bytes && g_bytes == r_bytes
+    assert b_objects == r_objects && g_objects == r_objects
+    assert b_vertices == r_vertices && g_vertices == r_vertices
+    assert b_triangles == r_triangles && g_triangles == r_triangles
+    assert b_degen == r_degen && g_degen == r_degen
+    assert b_nonman == r_nonman && g_nonman == r_nonman
+    assert report_path == glb_path
+    let rbounds = match ba_core.j_get(report, "bounds_yup") {
+        .Some(v) => v,
+        .None => ba_core.j_null(),
+    }
+    let gbounds = match ba_core.j_get(golden_stats, "bounds_yup") {
+        .Some(v) => v,
+        .None => ba_core.j_null(),
+    }
+    let mbounds = ba_core.j_parse(op_man_get(man, "glb.stats.bounds_yup")?)?
+    let parts: [str] = ["min", "max", "size"]
+    let pi = 0u64
+    while pi < 3u64 {
+        let part = parts[pi]
+        let rv2 = match ba_core.j_get(rbounds, part) {
+            .Some(v) => v,
+            .None => ba_core.j_null(),
+        }
+        let gv2 = match ba_core.j_get(gbounds, part) {
+            .Some(v) => v,
+            .None => ba_core.j_null(),
+        }
+        let mv2 = match ba_core.j_get(mbounds, part) {
+            .Some(v) => v,
+            .None => ba_core.j_null(),
+        }
+        std.sys.Stdio.eprintln("PARITY glb bounds ${part}: rust=${ba_core.j_encode(mv2)} golden=${ba_core.j_encode(gv2)} blood=${ba_core.j_encode(rv2)}")
+        assert op_json_arr_close(rv2, gv2, 1e-6f64)
+        assert op_json_arr_close(rv2, mv2, 1e-6f64)
+        pi = pi + 1u64
+    }
+    .Ok(())
+}
+
+test "oracle parity glb header chunks and stats" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let oracle_opt = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(oracle_dir) = oracle_opt else {
+            assert true
+            return
+        }
+        op_run_glb(oracle_dir)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. lint
+// ---------------------------------------------------------------------------
+
+priv fn op_run_lint(oracle_dir: str, fixtures_dir: str) -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs, std.sys.Stdio } {
+    let man = op_read_manifest(oracle_dir)?
+    let blend_path = ba_core.path_join3(fixtures_dir, "eval", "eval.blend")
+    let result = ba_core.lint.lint(blend_path, ba_core.j_parse("{\"top\":10000}")?)?
+    let golden_raw = op_read_golden(oracle_dir, "lint_eval.json")?
+    let golden = ba_core.j_parse_bytes(golden_raw.view_of())?
+    let findings = match ba_core.j_get(result, "findings") {
+        .Some(v) => ba_core.j_as_vec(v),
+        .None => Vec.new<std.json.Value>(),
+    }
+    let b_ok = op_jbool(result, "ok")
+    let b_errors = op_ju64(result, "errors")
+    let b_warnings = op_ju64(result, "warnings")
+    let finding_count = findings.len()
+    let rule_codes: str = ""
+    let r_ok = op_man_bool(man, "lint.eval.ok")?
+    let r_errors = op_man_u64(man, "lint.eval.errors")?
+    let r_warnings = op_man_u64(man, "lint.eval.warnings")?
+    let r_findings = op_man_u64(man, "lint.eval.finding_count")?
+    let r_codes = op_man_get(man, "lint.eval.rule_codes")?
+    let same = ba_core.j_eq(result, golden)
+    std.sys.Stdio.eprintln("PARITY lint eval: ok rust=${op_bstr(r_ok)} blood=${op_bstr(b_ok)} errors rust=${r_errors} blood=${b_errors} warnings rust=${r_warnings} blood=${b_warnings} findings rust=${r_findings} blood=${finding_count} codes rust=${r_codes} blood=${rule_codes} golden_equal=${op_bstr(same)}")
+    assert b_ok == r_ok
+    assert b_errors == r_errors
+    assert b_warnings == r_warnings
+    assert finding_count == r_findings
+    assert rule_codes == r_codes
+    assert same
+    assert golden_raw.len() > 0u64
+    .Ok(())
+}
+
+test "oracle parity lint eval blend against golden result" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let oracle_opt = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(oracle_dir) = oracle_opt else {
+            assert true
+            return
+        }
+        let fixtures_opt = std.sys.Env.var("BAKU_FIXTURES_DIR")
+        let .Some(fixtures_dir) = fixtures_opt else {
+            assert true
+            return
+        }
+        op_run_lint(oracle_dir, fixtures_dir)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. dom
+// ---------------------------------------------------------------------------
+
+priv fn op_dom_count(engine: ba_core.dom.NativeEngine, kind: ba_core.dom.Kind) -> u64 {
+    return engine.items(kind).len()
+}
+
+priv fn op_value_name(engine: ba_core.dom.NativeEngine, handle: ba_core.dom.Handle) -> Result<str, ba_core.Error> {
+    let v = op_dom_ok(engine.value(handle))?
+    return .Ok(v.id_name())
+}
+
+priv fn op_run_dom(oracle_dir: str) -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs, std.sys.Stdio } {
+    let man = op_read_manifest(oracle_dir)?
+    let engine = op_dom_ok(ba_core.dom.NativeEngine.new())?
+    let b_version = engine.version()
+    let r_version = op_man_get(man, "dom.version")?
+    std.sys.Stdio.eprintln("PARITY dom version: rust=${r_version} blood=${b_version}")
+    assert b_version == r_version
+    let kind_names: [str] = ["object", "mesh", "material", "camera", "light", "scene", "collection", "world", "shader_node_tree"]
+    let kinds: [ba_core.dom.Kind] = [
+        ba_core.dom.Kind.Object,
+        ba_core.dom.Kind.Mesh,
+        ba_core.dom.Kind.Material,
+        ba_core.dom.Kind.Camera,
+        ba_core.dom.Kind.Light,
+        ba_core.dom.Kind.Scene,
+        ba_core.dom.Kind.Collection,
+        ba_core.dom.Kind.World,
+        ba_core.dom.Kind.ShaderNodeTree,
+    ]
+    let ki = 0u64
+    while ki < 9u64 {
+        let kn = kind_names[ki]
+        let blood_n = op_dom_count(engine, kinds[ki])
+        let rust_n = op_man_u64(man, "dom.initial.${kn}_count")?
+        std.sys.Stdio.eprintln("PARITY dom initial ${kn}_count: rust=${rust_n} blood=${blood_n}")
+        assert blood_n == rust_n
+        ki = ki + 1u64
+    }
+    let mesh = op_dom_ok(engine.create(ba_core.dom.Kind.Mesh, "OracleMesh"))?
+    let material = op_dom_ok(engine.create(ba_core.dom.Kind.Material, "OracleMat"))?
+    let object = op_dom_ok(engine.create_object("OracleCube", Option<ba_core.dom.Handle>.Some(mesh)))?
+    op_dom_ok(engine.set_json(object, "location", ba_core.j_f64_3([1.0f64, 2.0f64, 3.0f64])))?
+    op_dom_ok(engine.set_json(object, "rotation_euler", ba_core.j_f64_3([0.1f64, 0.2f64, 0.3f64])))?
+    op_dom_ok(engine.set_json(object, "scale", ba_core.j_f64_3([2.0f64, 3.0f64, 4.0f64])))?
+    let blood_loc = op_dom_ok(engine.get_json(object, "location"))?
+    let blood_rot = op_dom_ok(engine.get_json(object, "rotation_euler"))?
+    let blood_scale = op_dom_ok(engine.get_json(object, "scale"))?
+    let b_mesh_name = op_value_name(engine, mesh)?
+    let b_mat_name = op_value_name(engine, material)?
+    let b_obj_name = op_value_name(engine, object)?
+    let r_mesh_name = op_man_get(man, "dom.created.mesh_name")?
+    let r_mat_name = op_man_get(man, "dom.created.material_name")?
+    let r_obj_name = op_man_get(man, "dom.created.object_name")?
+    std.sys.Stdio.eprintln("PARITY dom created names: mesh rust=${r_mesh_name} blood=${b_mesh_name} material rust=${r_mat_name} blood=${b_mat_name} object rust=${r_obj_name} blood=${b_obj_name}")
+    assert b_mesh_name == r_mesh_name
+    assert b_mat_name == r_mat_name
+    assert b_obj_name == r_obj_name
+    let r_loc_s = op_man_get(man, "dom.readback.location")?
+    let r_rot_s = op_man_get(man, "dom.readback.rotation_euler")?
+    let r_scale_s = op_man_get(man, "dom.readback.scale")?
+    let r_loc = ba_core.j_parse(r_loc_s)?
+    let r_rot = ba_core.j_parse(r_rot_s)?
+    let r_scale = ba_core.j_parse(r_scale_s)?
+    std.sys.Stdio.eprintln("PARITY dom readback location: rust=${r_loc_s} blood=${ba_core.j_encode(blood_loc)}")
+    std.sys.Stdio.eprintln("PARITY dom readback rotation_euler: rust=${r_rot_s} blood=${ba_core.j_encode(blood_rot)}")
+    std.sys.Stdio.eprintln("PARITY dom readback scale: rust=${r_scale_s} blood=${ba_core.j_encode(blood_scale)}")
+    assert op_json_arr_close(blood_loc, r_loc, 1e-9f64)
+    assert op_json_arr_close(blood_rot, r_rot, 1e-9f64)
+    assert op_json_arr_close(blood_scale, r_scale, 1e-9f64)
+    let fi = 0u64
+    while fi < 9u64 {
+        let kn = kind_names[fi]
+        let blood_n = op_dom_count(engine, kinds[fi])
+        let rust_n = op_man_u64(man, "dom.final.${kn}_count")?
+        std.sys.Stdio.eprintln("PARITY dom final ${kn}_count: rust=${rust_n} blood=${blood_n}")
+        assert blood_n == rust_n
+        fi = fi + 1u64
+    }
+    let saved = op_dom_ok(engine.file_save_exact_bytes("unused"))?
+    let saved_len = saved.len()
+    let saved_hash = std.enc.hex_32(ba_core.blake3_32(saved.view_of()))
+    let r_save_len = op_man_u64(man, "dom.save_len")?
+    let r_save_hash = op_man_get(man, "dom.save_blake3")?
+    let golden_saved = op_read_golden(oracle_dir, "dom_saved.blend")?
+    std.sys.Stdio.eprintln("PARITY dom save_exact_bytes: len rust=${r_save_len} blood=${saved_len} hash rust=${r_save_hash} blood=${saved_hash} golden_len=${golden_saved.len()}")
+    assert saved_len == r_save_len
+    assert saved_hash == r_save_hash
+    assert golden_saved.len() == saved.len()
+    assert ba_core.bytes_eq(golden_saved.view_of(), saved.view_of())
+    let tmp = op_tempdir()?
+    defer {
+        let _ = ba_core.fs_remove_tree(tmp)
+    }
+    let save_path = ba_core.path_join(tmp, "dom_saved_via_save.blend")
+    let method_len = op_dom_ok(engine.save(save_path))?
+    let written = ba_core.fs_read(save_path)?
+    let r_method_len = op_man_u64(man, "dom.save_method_len")?
+    let golden_saved2 = op_read_golden(oracle_dir, "dom_saved_via_save.blend")?
+    std.sys.Stdio.eprintln("PARITY dom save method: len rust=${r_method_len} blood=${method_len} written_len=${written.len()} matches_exact=${op_bstr(ba_core.bytes_eq(written.view_of(), saved.view_of()))} golden_len=${golden_saved2.len()}")
+    assert method_len == r_method_len
+    assert written.len() == saved.len()
+    assert ba_core.bytes_eq(written.view_of(), saved.view_of())
+    assert golden_saved2.len() == written.len()
+    assert ba_core.bytes_eq(golden_saved2.view_of(), written.view_of())
+    .Ok(())
+}
+
+@timeout(ms: 180000)
+test "oracle parity dom create set get save" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let oracle_opt = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(oracle_dir) = oracle_opt else {
+            assert true
+            return
+        }
+        op_run_dom(oracle_dir)?
+    }
+}

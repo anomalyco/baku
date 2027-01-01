@@ -1,0 +1,266 @@
+namespace ba_core.blend_bridge.gn_blur
+
+//! Blur Attribute field evaluation and the mesh neighbor maps of
+//! node_geo_blur_attribute.cc.
+
+priv fn vert_to_edge_map(geo: ba_core.blend_bridge.mesh_nodes.Geo) -> Vec<Vec<u64>> {
+    let out = Vec.filled<Vec<u64>>(geo.positions.len(), Vec.new<u64>())
+    for e in 0u64..geo.edges.len() {
+        let pair = geo.edges[e]
+        let a = pair[0].to_u64()
+        let b = pair[1].to_u64()
+        out[a].push(e)
+        out[b].push(e)
+    }
+    return out
+}
+
+priv fn edge_other(edge: [i32; 2], vert: u64) -> u64 {
+    if edge[0].to_u64() == vert {
+        return edge[1].to_u64()
+    }
+    return edge[0].to_u64()
+}
+
+priv fn point_neighbors(geo: ba_core.blend_bridge.mesh_nodes.Geo) -> Vec<Vec<u64>> {
+    let vert_edges = vert_to_edge_map(geo)
+    let out = Vec.filled<Vec<u64>>(geo.positions.len(), Vec.new<u64>())
+    for vert in 0u64..geo.positions.len() {
+        for e in vert_edges[vert] {
+            out[vert].push(edge_other(geo.edges[e], vert))
+        }
+    }
+    return out
+}
+
+priv fn edge_neighbors(geo: ba_core.blend_bridge.mesh_nodes.Geo) -> Vec<Vec<u64>> {
+    let vert_edges = vert_to_edge_map(geo)
+    let out = Vec.filled<Vec<u64>>(geo.edges.len(), Vec.new<u64>())
+    for ei in 0u64..geo.edges.len() {
+        let pair = geo.edges[ei]
+        let a = pair[0].to_u64()
+        let b = pair[1].to_u64()
+        for ne in vert_edges[a] {
+            if ne != ei {
+                out[ei].push(ne)
+            }
+        }
+        for ne in vert_edges[b] {
+            if ne != ei {
+                out[ei].push(ne)
+            }
+        }
+    }
+    return out
+}
+
+priv fn face_neighbors(geo: ba_core.blend_bridge.mesh_nodes.Geo) -> Vec<Vec<u64>> {
+    let edge_faces = Vec.filled<Vec<u64>>(geo.edges.len(), Vec.new<u64>())
+    for f in 0u64..geo.face_count() {
+        let start = geo.face_offsets[f].to_u64()
+        let end = geo.face_offsets[f + 1u64].to_u64()
+        for c in start..end {
+            let e = geo.corner_edges[c].to_u64()
+            edge_faces[e].push(f)
+        }
+    }
+    let out = Vec.filled<Vec<u64>>(geo.face_count(), Vec.new<u64>())
+    for f in 0u64..geo.face_count() {
+        let start = geo.face_offsets[f].to_u64()
+        let end = geo.face_offsets[f + 1u64].to_u64()
+        for c in start..end {
+            let e = geo.corner_edges[c].to_u64()
+            for neighbor in edge_faces[e] {
+                if neighbor != f {
+                    out[f].push(neighbor)
+                }
+            }
+        }
+    }
+    return out
+}
+
+priv fn corner_neighbors(geo: ba_core.blend_bridge.mesh_nodes.Geo) -> Vec<Vec<u64>> {
+    let vert_corners = Vec.filled<Vec<u64>>(geo.positions.len(), Vec.new<u64>())
+    for c in 0u64..geo.corner_verts.len() {
+        let v = geo.corner_verts[c].to_u64()
+        vert_corners[v].push(c)
+    }
+    let out = Vec.filled<Vec<u64>>(geo.corner_verts.len(), Vec.new<u64>())
+    for f in 0u64..geo.face_count() {
+        let start = geo.face_offsets[f].to_u64()
+        let end = geo.face_offsets[f + 1u64].to_u64()
+        for corner in start..end {
+            let vert = geo.corner_verts[corner].to_u64()
+            let prev_corner = if corner == start {
+                end - 1u64
+            } else {
+                corner - 1u64
+            }
+            let next_corner = if corner + 1u64 == end {
+                start
+            } else {
+                corner + 1u64
+            }
+            let neighbors = vert_corners[vert].clone()
+            for pos in 0u64..neighbors.len() {
+                if neighbors[pos] == corner {
+                    neighbors[pos] = prev_corner
+                    break
+                }
+            }
+            neighbors.push(next_corner)
+            out[corner] = neighbors
+        }
+    }
+    return out
+}
+
+priv fn round_i32(x: f64) -> i32 {
+    return std.f64.round(x).to_i32()
+}
+
+pub fn blur(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    domain: ba_core.blend_bridge.mesh_nodes.Domain,
+    kind: ba_core.blend_bridge.mesh_nodes.Kind,
+    value: ba_core.blend_bridge.mesh_nodes.Data,
+    weights: [f32],
+    iterations: i32,
+) -> Result<ba_core.blend_bridge.mesh_nodes.Data, ba_core.Error> {
+    let count = geo.domain_size(domain)
+    if geo.cloud {
+        return .Ok(value.clone())
+    }
+    if count <= 1u64 || iterations <= 0i32 {
+        return .Ok(value.clone())
+    }
+    let neighbors: Vec<Vec<u64>> = match domain {
+        .Point => point_neighbors(geo)
+        .Edge => edge_neighbors(geo)
+        .Face => face_neighbors(geo)
+        .Corner => corner_neighbors(geo)
+        .Curve => return ba_core.bail("unsupported blur domain")
+        .Instance => return ba_core.bail("unsupported blur domain")
+    }
+    if weights.len() != count {
+        return ba_core.bail("blur weight count mismatch")
+    }
+    let result: Result<ba_core.blend_bridge.mesh_nodes.Data, ba_core.Error> = match kind {
+        .Float => {
+            let src = match value.clone() {
+                .Float(v) => v
+                _ => return ba_core.bail("blur type mismatch")
+            }
+            let dst = src.clone()
+            for _ in 0i32..iterations {
+                std.mem.swap(mut src, mut dst)
+                for i in 0u64..count {
+                    let w = weights[i]
+                    let acc = src[i] * 1.0f32
+                    let total = 1.0f32
+                    for n in neighbors[i] {
+                        acc += src[n] * w
+                        total += w
+                    }
+                    dst[i] = if total > 0.0f32 {
+                        acc * (1.0f32 / total)
+                    } else {
+                        0.0f32
+                    }
+                }
+            }
+            .Ok(ba_core.blend_bridge.mesh_nodes.Data.Float(dst))
+        }
+        .Vector => {
+            let src = match value.clone() {
+                .Vector(v) => v
+                _ => return ba_core.bail("blur type mismatch")
+            }
+            let dst = src.clone()
+            for _ in 0i32..iterations {
+                std.mem.swap(mut src, mut dst)
+                for i in 0u64..count {
+                    let w = weights[i]
+                    let acc: [f32; 3] = [
+                        src[i][0] * 1.0f32,
+                        src[i][1] * 1.0f32,
+                        src[i][2] * 1.0f32,
+                    ]
+                    let total = 1.0f32
+                    for n in neighbors[i] {
+                        for k in 0u64..3u64 {
+                            acc[k] += src[n][k] * w
+                        }
+                        total += w
+                    }
+                    if total > 0.0f32 {
+                        let inv = 1.0f32 / total
+                        dst[i] = [acc[0] * inv, acc[1] * inv, acc[2] * inv]
+                    } else {
+                        dst[i] = [0.0f32, 0.0f32, 0.0f32]
+                    }
+                }
+            }
+            .Ok(ba_core.blend_bridge.mesh_nodes.Data.Vector(dst))
+        }
+        .Int => {
+            let src = match value.clone() {
+                .Int(v) => v
+                _ => return ba_core.bail("blur type mismatch")
+            }
+            let dst = src.clone()
+            for _ in 0i32..iterations {
+                std.mem.swap(mut src, mut dst)
+                for i in 0u64..count {
+                    let w = weights[i]
+                    let acc = src[i].to_f64() * 1.0f64
+                    let total = 1.0f32
+                    for n in neighbors[i] {
+                        acc += src[n].to_f64() * w.to_f64()
+                        total += w
+                    }
+                    dst[i] = if total > 0.0f32 {
+                        let inv = 1.0f32 / total
+                        round_i32(acc * inv.to_f64())
+                    } else {
+                        0i32
+                    }
+                }
+            }
+            .Ok(ba_core.blend_bridge.mesh_nodes.Data.Int(dst))
+        }
+        .Color => {
+            let src = match value.clone() {
+                .Color(v) => v
+                _ => return ba_core.bail("blur type mismatch")
+            }
+            let dst = src.clone()
+            for _ in 0i32..iterations {
+                std.mem.swap(mut src, mut dst)
+                for i in 0u64..count {
+                    if neighbors[i].is_empty() {
+                        dst[i] = src[i]
+                        continue
+                    }
+                    let sum: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                    for j in neighbors[i] {
+                        for k in 0u64..4u64 {
+                            sum[k] += src[j][k]
+                        }
+                    }
+                    let inv = 1.0f32 / neighbors[i].len().to_f32()
+                    let w = std.f32.clamp(weights[i], 0.0f32, 1.0f32)
+                    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                    for k in 0u64..4u64 {
+                        out[k] = src[i][k] + (sum[k] * inv - src[i][k]) * w
+                    }
+                    dst[i] = out
+                }
+            }
+            .Ok(ba_core.blend_bridge.mesh_nodes.Data.Color(dst))
+        }
+        .Bool => ba_core.bail("unsupported blur bool")
+    }
+    return result
+}

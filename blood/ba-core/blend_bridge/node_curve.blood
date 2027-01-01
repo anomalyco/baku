@@ -1,0 +1,1139 @@
+namespace ba_core.blend_bridge.node_curve
+
+// Bounded native evaluation for a saved geometry-nodes wave tube:
+// Mesh Line -> math field -> Set Position -> Mesh to Curve -> Curve to Mesh
+// (radius circle profile, optional caps) -> Set Material.
+//
+// Every node, link, socket default and storage enum on the path is checked.
+// Anything outside this subset returns None so the caller can fail closed.
+
+priv fn nc_charge(mut remaining: u64, work: u64) -> Option<()> {
+    let next = match ba_core.checked_sub_u64(remaining, work) {
+        .Some(v) => v
+        .None => return .None
+    }
+    remaining = next
+    .Some(())
+}
+
+priv fn output_is(socket: ba_blend.Socket, name: str) -> bool {
+    socket.identifier == name || socket.name == name
+}
+
+priv fn socket_float(socket: ba_blend.Socket) -> Option<f32> {
+    match socket.default {
+        .Float(value) => {
+            if std.f32.is_finite(value) {
+                return .Some(value)
+            }
+            return .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn socket_int(socket: ba_blend.Socket) -> Option<i64> {
+    match socket.default {
+        .Int(value) => .Some(value.to_i64()),
+        _ => .None,
+    }
+}
+
+priv fn socket_bool(socket: ba_blend.Socket) -> Option<bool> {
+    match socket.default {
+        .Bool(value) => .Some(value),
+        .Int(value) => .Some(value != 0i32),
+        _ => .None,
+    }
+}
+
+priv fn socket_vector(socket: ba_blend.Socket) -> Option<[f32; 3]> {
+    match socket.default {
+        .Vector(value) | .Color(value) => {
+            let v: [f32; 3] = [value[0u64], value[1u64], value[2u64]]
+            if std.f32.is_finite(v[0u64]) && std.f32.is_finite(v[1u64]) && std.f32.is_finite(v[2u64]) {
+                return .Some(v)
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv struct Reader {
+    tree: ba_blend.NodeTree
+    nodes: Map<u64, u64>
+    used_links: Set<u64>
+    used_nodes: Set<u64>
+    active: Set<ba_core.U64Pair>
+}
+
+priv fn Reader.input_index(r: Reader, node_idx: u64, name: str) -> Option<u64> {
+    let node = r.tree.nodes[node_idx]
+    let i = 0u64
+    while i < node.inputs.len() {
+        if node.inputs[i].identifier == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    let j = 0u64
+    while j < node.inputs.len() {
+        if node.inputs[j].name == name {
+            return .Some(j)
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn Reader.linked_old(r: Reader, socket_old: u64) -> bool {
+    let li = 0u64
+    while li < r.tree.links.len() {
+        if r.tree.links[li].to_socket == socket_old {
+            return true
+        }
+        li += 1u64
+    }
+    false
+}
+
+priv fn Reader.take_link_for(mut r: Reader, dest_idx: u64, socket_idx: u64) -> Option<ba_core.U64Pair> {
+    let dest_old = r.tree.nodes[dest_idx].old
+    let socket_old = r.tree.nodes[dest_idx].inputs[socket_idx].old
+    let found_idx = 0u64
+    let found = false
+    let li = 0u64
+    while li < r.tree.links.len() {
+        if r.tree.links[li].to_socket == socket_old {
+            if found {
+                return .None
+            }
+            found = true
+            found_idx = li
+        }
+        li += 1u64
+    }
+    if !found {
+        return .None
+    }
+    let link_old = r.tree.links[found_idx].old
+    let link_muted = r.tree.links[found_idx].muted
+    let link_to_node = r.tree.links[found_idx].to_node
+    let link_to_socket = r.tree.links[found_idx].to_socket
+    let link_from_node = r.tree.links[found_idx].from_node
+    let link_from_socket = r.tree.links[found_idx].from_socket
+    if link_muted || link_to_node != dest_old || link_to_socket != socket_old {
+        return .None
+    }
+    let _ = r.used_links.insert(move link_old)
+    let from_node_idx = match r.nodes.lookup(link_from_node) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let oi = 0u64
+    let found_sock = false
+    let sock_i = 0u64
+    while oi < r.tree.nodes[from_node_idx].outputs.len() {
+        if r.tree.nodes[from_node_idx].outputs[oi].old == link_from_socket {
+            found_sock = true
+            sock_i = oi
+            break
+        }
+        oi += 1u64
+    }
+    if !found_sock {
+        return .None
+    }
+    .Some(ba_core.U64Pair { a: from_node_idx, b: sock_i })
+}
+
+priv fn Reader.take_input(mut r: Reader, node_idx: u64, name: str) -> Option<ba_core.U64Pair> {
+    let sock_idx = match Reader.input_index(r, node_idx, name) {
+        .Some(i) => i
+        .None => return .None
+    }
+    Reader.take_link_for(mut r, node_idx, sock_idx)
+}
+
+priv fn Reader.unlinked(r: Reader, node_idx: u64, name: str) -> Option<u64> {
+    let sock_idx = match Reader.input_index(r, node_idx, name) {
+        .Some(i) => i
+        .None => return .None
+    }
+    let sock_old = r.tree.nodes[node_idx].inputs[sock_idx].old
+    let li = 0u64
+    while li < r.tree.links.len() {
+        if r.tree.links[li].to_socket == sock_old {
+            return .None
+        }
+        li += 1u64
+    }
+    .Some(sock_idx)
+}
+
+@derive(Copy)
+priv enum MathOp {
+    Add
+    Subtract
+    Multiply
+    Divide
+    Sine
+    Cosine
+}
+
+priv enum ScalarField {
+    Constant(f32)
+    Component(Box<VectorField>, u64)
+    Math {
+        op: MathOp
+        a: Box<ScalarField>
+        b: Box<ScalarField>
+    }
+}
+
+priv enum VectorField {
+    Position
+    Constant([f32; 3])
+    Combine(Box<ScalarField>, Box<ScalarField>, Box<ScalarField>)
+}
+
+priv fn ScalarField.evaluate(s: ScalarField, position: math.Vec3) -> f32 {
+    match s {
+        .Constant(value) => value,
+        .Component(vector, axis) => {
+            let v = VectorField.evaluate(std.Box.view(vector), position)
+            if axis == 0u64 {
+                v.x
+            } else if axis == 1u64 {
+                v.y
+            } else {
+                v.z
+            }
+        }
+        .Math { op, a, b } => {
+            let av = ScalarField.evaluate(std.Box.view(a), position)
+            let bv = ScalarField.evaluate(std.Box.view(b), position)
+            match op {
+                .Add => av + bv,
+                .Subtract => av - bv,
+                .Multiply => av * bv,
+                .Divide => {
+                    if bv == 0.0f32 {
+                        0.0f32
+                    } else {
+                        av / bv
+                    }
+                }
+                .Sine => std.f32.sin(av),
+                .Cosine => std.f32.cos(av),
+            }
+        }
+    }
+}
+
+priv fn VectorField.evaluate(v: VectorField, position: math.Vec3) -> math.Vec3 {
+    match v {
+        .Position => position,
+        .Constant(value) => math.Vec3.new(value[0u64], value[1u64], value[2u64]),
+        .Combine(x, y, z) => math.Vec3.new(
+            ScalarField.evaluate(std.Box.view(x), position),
+            ScalarField.evaluate(std.Box.view(y), position),
+            ScalarField.evaluate(std.Box.view(z), position),
+        ),
+    }
+}
+
+priv fn vector_input(mut reader: Reader, node_idx: u64, name: str, depth: u64) -> Option<VectorField> {
+    let sock_idx = match Reader.input_index(reader, node_idx, name) {
+        .Some(i) => i
+        .None => return .None
+    }
+    let sock_old = reader.tree.nodes[node_idx].inputs[sock_idx].old
+    if Reader.linked_old(reader, sock_old) {
+        let pair = match Reader.take_link_for(mut reader, node_idx, sock_idx) {
+            .Some(p) => p
+            .None => return .None
+        }
+        compile_vector(mut reader, pair.a, pair.b, depth)
+    } else {
+        match socket_vector(reader.tree.nodes[node_idx].inputs[sock_idx]) {
+            .Some(v) => .Some(VectorField.Constant(v)),
+            .None => .None,
+        }
+    }
+}
+
+priv fn scalar_input(mut reader: Reader, node_idx: u64, name: str, depth: u64) -> Option<ScalarField> {
+    let sock_idx = match Reader.input_index(reader, node_idx, name) {
+        .Some(i) => i
+        .None => return .None
+    }
+    let sock_old = reader.tree.nodes[node_idx].inputs[sock_idx].old
+    if Reader.linked_old(reader, sock_old) {
+        let pair = match Reader.take_link_for(mut reader, node_idx, sock_idx) {
+            .Some(p) => p
+            .None => return .None
+        }
+        compile_scalar(mut reader, pair.a, pair.b, depth)
+    } else {
+        match socket_float(reader.tree.nodes[node_idx].inputs[sock_idx]) {
+            .Some(v) => .Some(ScalarField.Constant(v)),
+            .None => .None,
+        }
+    }
+}
+
+priv fn compile_vector(mut reader: Reader, node_idx: u64, socket_idx: u64, depth: u64) -> Option<VectorField> {
+    let node_old = reader.tree.nodes[node_idx].old
+    let sock_old = reader.tree.nodes[node_idx].outputs[socket_idx].old
+    let key = ba_core.U64Pair { a: node_old, b: sock_old }
+    if !reader.active.insert(move key) {
+        return .None
+    }
+    let field = compile_vector_inner(mut reader, node_idx, socket_idx, depth)
+    let key2 = ba_core.U64Pair { a: node_old, b: sock_old }
+    let _ = reader.active.remove(key2)
+    field
+}
+
+priv fn compile_vector_inner(mut reader: Reader, node_idx: u64, socket_idx: u64, depth: u64) -> Option<VectorField> {
+    let _ = depth
+    let idname = reader.tree.nodes[node_idx].idname.clone()
+    match idname {
+        "GeometryNodeInputPosition" => {
+            if !output_is(reader.tree.nodes[node_idx].outputs[socket_idx], "Position") {
+                return .None
+            }
+            let old = reader.tree.nodes[node_idx].old
+            let _ = reader.used_nodes.insert(move old)
+            .Some(VectorField.Position)
+        }
+        "ShaderNodeCombineXYZ" => {
+            if !output_is(reader.tree.nodes[node_idx].outputs[socket_idx], "Vector") {
+                return .None
+            }
+            let old = reader.tree.nodes[node_idx].old
+            let _ = reader.used_nodes.insert(move old)
+            let x = match scalar_input(mut reader, node_idx, "X", depth + 1u64) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let y = match scalar_input(mut reader, node_idx, "Y", depth + 1u64) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let z = match scalar_input(mut reader, node_idx, "Z", depth + 1u64) {
+                .Some(v) => v
+                .None => return .None
+            }
+            return .Some(VectorField.Combine(Box.new(move x), Box.new(move y), Box.new(move z)))
+        }
+        _ => return .None,
+    }
+}
+
+priv fn compile_scalar(mut reader: Reader, node_idx: u64, socket_idx: u64, depth: u64) -> Option<ScalarField> {
+    let node_old = reader.tree.nodes[node_idx].old
+    let sock_old = reader.tree.nodes[node_idx].outputs[socket_idx].old
+    let key = ba_core.U64Pair { a: node_old, b: sock_old }
+    if !reader.active.insert(move key) {
+        return .None
+    }
+    let field = compile_scalar_inner(mut reader, node_idx, socket_idx, depth)
+    let key2 = ba_core.U64Pair { a: node_old, b: sock_old }
+    let _ = reader.active.remove(key2)
+    field
+}
+
+priv fn compile_scalar_inner(mut reader: Reader, node_idx: u64, socket_idx: u64, depth: u64) -> Option<ScalarField> {
+    let _ = depth
+    let idname = reader.tree.nodes[node_idx].idname.clone()
+    match idname {
+        "ShaderNodeSeparateXYZ" => {
+            let axis = if output_is(reader.tree.nodes[node_idx].outputs[socket_idx], "X") {
+                0u64
+            } else if output_is(reader.tree.nodes[node_idx].outputs[socket_idx], "Y") {
+                1u64
+            } else if output_is(reader.tree.nodes[node_idx].outputs[socket_idx], "Z") {
+                2u64
+            } else {
+                return .None
+            }
+            let old = reader.tree.nodes[node_idx].old
+            let _ = reader.used_nodes.insert(move old)
+            let vector = match vector_input(mut reader, node_idx, "Vector", depth + 1u64) {
+                .Some(v) => v
+                .None => return .None
+            }
+            return .Some(ScalarField.Component(Box.new(move vector), axis))
+        }
+        "ShaderNodeMath" => {
+            if !output_is(reader.tree.nodes[node_idx].outputs[socket_idx], "Value") || reader.tree.nodes[node_idx].custom2 != 0i16 {
+                return .None
+            }
+            let custom1 = reader.tree.nodes[node_idx].custom1
+            let op: MathOp = if custom1 == 0i16 {
+                MathOp.Add
+            } else if custom1 == 1i16 {
+                MathOp.Subtract
+            } else if custom1 == 2i16 {
+                MathOp.Multiply
+            } else if custom1 == 3i16 {
+                MathOp.Divide
+            } else if custom1 == 4i16 {
+                MathOp.Sine
+            } else if custom1 == 5i16 {
+                MathOp.Cosine
+            } else {
+                return .None
+            }
+            let old = reader.tree.nodes[node_idx].old
+            let _ = reader.used_nodes.insert(move old)
+            let a = match scalar_input(mut reader, node_idx, "Value", depth + 1u64) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let b: ScalarField = match op {
+                .Sine => ScalarField.Constant(0.0f32),
+                .Cosine => ScalarField.Constant(0.0f32),
+                _ => match scalar_input(mut reader, node_idx, "Value_001", depth + 1u64) {
+                    .Some(v) => v
+                    .None => return .None
+                }
+            }
+            return .Some(ScalarField.Math {
+                op: op
+                a: Box.new(move a)
+                b: Box.new(move b)
+            })
+        }
+        _ => return .None,
+    }
+}
+
+priv fn normalize(v: math.Vec3) -> math.Vec3 {
+    let length = v.length()
+    if length > 0.0f32 && std.f32.is_finite(length) {
+        return v.div(math.Vec3.splat(length))
+    }
+    math.Vec3.ZERO
+}
+
+priv fn delta_dir(position: math.Vec3, next: math.Vec3) -> Option<math.Vec3> {
+    let delta = math.Vec3.sub(next, position)
+    let length = delta.length()
+    if length >= 1e-9f32 {
+        return .Some(delta.div(math.Vec3.splat(length)))
+    }
+    .None
+}
+
+priv fn direction_bisect(position: math.Vec3, next: math.Vec3, mut other_dir: math.Vec3, mut is_equal: bool) -> math.Vec3 {
+    let epsilon = 1e-9f32
+    let previous_equal = is_equal
+    let next_delta = math.Vec3.sub(next, position)
+    let next_length = next_delta.length()
+    is_equal = next_length < epsilon
+    if is_equal {
+        return other_dir
+    }
+    let previous_dir = other_dir
+    other_dir = next_delta.div(math.Vec3.splat(next_length))
+    if previous_equal {
+        return other_dir
+    }
+    let tangent = math.Vec3.add(previous_dir, other_dir)
+    let length = tangent.length()
+    if length < 0.6627619f32 {
+        if length < 2e-7f32 {
+            return other_dir
+        }
+        let binormal = math.Vec3.cross(other_dir, previous_dir)
+        let normal = math.Vec3.sub(other_dir, previous_dir)
+        return normalize(math.Vec3.cross(binormal, normal))
+    }
+    tangent.div(math.Vec3.splat(length))
+}
+
+priv fn open_tangents(positions: [math.Vec3]) -> Option<Vec<math.Vec3>> {
+    let count = positions.len()
+    if count < 2u64 {
+        return .None
+    }
+    let tangents = Vec.filled<math.Vec3>(count, math.Vec3.ZERO)
+    let first_valid: Option<u64> = .None
+    let i = 0u64
+    while i < count - 1u64 {
+        match delta_dir(positions[i], positions[i + 1u64]) {
+            .Some(direction) => {
+                tangents[i] = direction
+                first_valid = .Some(i)
+                break
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    let first = match first_valid {
+        .Some(f) => f
+        .None => return .Some(Vec.filled<math.Vec3>(count, math.Vec3.ZERO)),
+    }
+    let previous_delta = tangents[first]
+    let k = 0u64
+    while k < first {
+        tangents[k] = previous_delta
+        k += 1u64
+    }
+    let previous_equal = false
+    let i = first + 1u64
+    while i < count - 1u64 {
+        tangents[i] = direction_bisect(positions[i], positions[i + 1u64], mut previous_delta, mut previous_equal)
+        i += 1u64
+    }
+    tangents[count - 1u64] = match delta_dir(positions[count - 2u64], positions[count - 1u64]) {
+        .Some(d) => d
+        .None => previous_delta,
+    }
+    .Some(tangents)
+}
+
+priv fn angle_normalized(a: math.Vec3, b: math.Vec3) -> f32 {
+    if math.Vec3.dot(a, b) >= 0.0f32 {
+        2.0f32 * std.f32.asin(std.f32.clamp(math.Vec3.sub(a, b).length() / 2.0f32, -1.0f32, 1.0f32))
+    } else {
+        std.f32.PI - 2.0f32 * std.f32.asin(std.f32.clamp(math.Vec3.add(a, b).length() / 2.0f32, -1.0f32, 1.0f32))
+    }
+}
+
+priv fn rotate_direction_around_axis(direction: math.Vec3, axis: math.Vec3, angle: f32) -> math.Vec3 {
+    if angle == 0.0f32 || direction.length() <= std.f32.EPSILON {
+        return direction
+    }
+    let axis_scaled = axis.scale(math.Vec3.dot(direction, axis))
+    let diff = math.Vec3.sub(direction, axis_scaled)
+    let cross = math.Vec3.cross(axis, diff)
+    math.Vec3.add(math.Vec3.add(axis_scaled, diff.scale(std.f32.cos(angle))), cross.scale(std.f32.sin(angle)))
+}
+
+priv fn next_normal(last_normal: math.Vec3, last_tangent: math.Vec3, current_tangent: math.Vec3) -> math.Vec3 {
+    if last_tangent == math.Vec3.ZERO || current_tangent == math.Vec3.ZERO {
+        return last_normal
+    }
+    let angle = angle_normalized(last_tangent, current_tangent)
+    if angle != 0.0f32 {
+        let axis = normalize(math.Vec3.cross(last_tangent, current_tangent))
+        if axis != math.Vec3.ZERO {
+            return normalize(rotate_direction_around_axis(last_normal, axis, angle))
+        }
+    }
+    last_normal
+}
+
+priv fn open_normals_minimum(tangents: [math.Vec3]) -> Vec<math.Vec3> {
+    let normals = Vec.filled<math.Vec3>(tangents.len(), math.Vec3.ZERO)
+    if normals.is_empty() {
+        return normals
+    }
+    let epsilon = 1e-4f32
+    let first = tangents[0u64]
+    if std.f32.abs(first.x) + std.f32.abs(first.y) < epsilon {
+        normals[0u64] = math.Vec3.X
+    } else {
+        normals[0u64] = normalize(math.Vec3.new(first.y, -first.x, 0.0f32))
+    }
+    let i = 1u64
+    while i < normals.len() {
+        normals[i] = next_normal(normals[i - 1u64], tangents[i - 1u64], tangents[i])
+        i += 1u64
+    }
+    normals
+}
+
+pub fn evaluate(file: ba_blend.Blend, modifier: u64, mut remaining: u64) -> Option<(ba_blend.Mesh, u64)> {
+    let raw_modifier = match file.get(modifier) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let group_pointer = raw_modifier.ptr("node_group")
+    if group_pointer == 0u64 {
+        return .None
+    }
+    let group_value = match file.get(group_pointer) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if group_value.ty != "bNodeTree" {
+        return .None
+    }
+    let tree = ba_blend.NodeTree.from_value(group_value)
+    let li = 0u64
+    while li < tree.links.len() {
+        if tree.links[li].muted {
+            return .None
+        }
+        li += 1u64
+    }
+    let link_ids = Set.new<u64>()
+    let li = 0u64
+    while li < tree.links.len() {
+        let old = tree.links[li].old
+        let _ = link_ids.insert(move old)
+        li += 1u64
+    }
+    if link_ids.len() != tree.links.len() {
+        return .None
+    }
+    let nodes = Map.new<u64, u64>()
+    let ni = 0u64
+    while ni < tree.nodes.len() {
+        let old = tree.nodes[ni].old
+        let previous = nodes.replace(move old, move ni)
+        if previous is .Some(_) {
+            return .None
+        }
+        ni += 1u64
+    }
+    let gi_count = 0u64
+    let go_count = 0u64
+    let group_output_idx = 0u64
+    let ni = 0u64
+    while ni < tree.nodes.len() {
+        let idname = tree.nodes[ni].idname
+        if idname == "NodeGroupInput" {
+            gi_count += 1u64
+        }
+        if idname == "NodeGroupOutput" {
+            go_count += 1u64
+            group_output_idx = ni
+        }
+        ni += 1u64
+    }
+    if gi_count != 1u64 || go_count != 1u64 {
+        return .None
+    }
+    let reader = Reader {
+        tree: tree
+        nodes: nodes
+        used_links: Set.new<u64>()
+        used_nodes: Set.new<u64>()
+        active: Set.new<ba_core.U64Pair>()
+    }
+    let output_geometry_idx = match Reader.input_index(reader, group_output_idx, "Geometry") {
+        .Some(i) => i
+        .None => return .None
+    }
+    let group_output_old = reader.tree.nodes[group_output_idx].old
+    let _ = reader.used_nodes.insert(move group_output_old)
+
+    let first_pair = match Reader.take_link_for(mut reader, group_output_idx, output_geometry_idx) {
+        .Some(p) => p
+        .None => return .None
+    }
+    let set_material_idx = first_pair.a
+    let material_output_idx = first_pair.b
+    if reader.tree.nodes[set_material_idx].idname != "GeometryNodeSetMaterial" || !output_is(reader.tree.nodes[set_material_idx].outputs[material_output_idx], "Geometry") {
+        return .None
+    }
+    let set_material_old = reader.tree.nodes[set_material_idx].old
+    let _ = reader.used_nodes.insert(move set_material_old)
+    let material_sock_idx = match Reader.unlinked(reader, set_material_idx, "Material") {
+        .Some(i) => i
+        .None => return .None
+    }
+    let material_old: u64 = match reader.tree.nodes[set_material_idx].inputs[material_sock_idx].default {
+        .Material(old) => {
+            if old != 0u64 {
+                old
+            } else {
+                return .None
+            }
+        }
+        _ => return .None,
+    }
+    match file.get(material_old) {
+        .Some(value) => {
+            if value.ty != "Material" {
+                return .None
+            }
+        }
+        .None => return .None,
+    }
+    let selection_idx = match Reader.unlinked(reader, set_material_idx, "Selection") {
+        .Some(i) => i
+        .None => return .None
+    }
+    let selection = match socket_bool(reader.tree.nodes[set_material_idx].inputs[selection_idx]) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if !selection {
+        return .None
+    }
+
+    let second_pair = match Reader.take_input(mut reader, set_material_idx, "Geometry") {
+        .Some(p) => p
+        .None => return .None
+    }
+    let curve_to_mesh_idx = second_pair.a
+    let sweep_output_idx = second_pair.b
+    if reader.tree.nodes[curve_to_mesh_idx].idname != "GeometryNodeCurveToMesh" || !output_is(reader.tree.nodes[curve_to_mesh_idx].outputs[sweep_output_idx], "Mesh") {
+        return .None
+    }
+    let curve_to_mesh_old = reader.tree.nodes[curve_to_mesh_idx].old
+    let _ = reader.used_nodes.insert(move curve_to_mesh_old)
+
+    let third_pair = match Reader.take_input(mut reader, curve_to_mesh_idx, "Curve") {
+        .Some(p) => p
+        .None => return .None
+    }
+    let mesh_to_curve_idx = third_pair.a
+    let curve_output_idx = third_pair.b
+    if reader.tree.nodes[mesh_to_curve_idx].idname != "GeometryNodeMeshToCurve" || !output_is(reader.tree.nodes[mesh_to_curve_idx].outputs[curve_output_idx], "Curve") {
+        return .None
+    }
+    let mesh_to_curve_old = reader.tree.nodes[mesh_to_curve_idx].old
+    let _ = reader.used_nodes.insert(move mesh_to_curve_old)
+    let fourth_pair = match Reader.take_input(mut reader, curve_to_mesh_idx, "Profile Curve") {
+        .Some(p) => p
+        .None => return .None
+    }
+    let circle_idx = fourth_pair.a
+    let circle_output_idx = fourth_pair.b
+    if reader.tree.nodes[circle_idx].idname != "GeometryNodeCurvePrimitiveCircle" || !output_is(reader.tree.nodes[circle_idx].outputs[circle_output_idx], "Curve") {
+        return .None
+    }
+    let circle_old = reader.tree.nodes[circle_idx].old
+    let _ = reader.used_nodes.insert(move circle_old)
+
+    let scale_sock_idx = match Reader.unlinked(reader, curve_to_mesh_idx, "Scale") {
+        .Some(i) => i
+        .None => return .None
+    }
+    let scale = match socket_float(reader.tree.nodes[curve_to_mesh_idx].inputs[scale_sock_idx]) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if scale < 0.0f32 {
+        return .None
+    }
+    let fill_sock_idx = match Reader.unlinked(reader, curve_to_mesh_idx, "Fill Caps") {
+        .Some(i) => i
+        .None => return .None
+    }
+    let fill_caps = match socket_bool(reader.tree.nodes[curve_to_mesh_idx].inputs[fill_sock_idx]) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let has_miter_scale = match Reader.input_index(reader, curve_to_mesh_idx, "Miter Scale") {
+        .Some(_) => true
+        .None => false
+    }
+    if has_miter_scale {
+        let miter_sock_idx = match Reader.unlinked(reader, curve_to_mesh_idx, "Miter Scale") {
+            .Some(i) => i
+            .None => return .None
+        }
+        let miter_scale = match socket_bool(reader.tree.nodes[curve_to_mesh_idx].inputs[miter_sock_idx]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        if miter_scale {
+            return .None
+        }
+    }
+    let has_miter_limit = match Reader.input_index(reader, curve_to_mesh_idx, "Miter Scale Limit") {
+        .Some(_) => true
+        .None => false
+    }
+    if has_miter_limit {
+        let _ = match Reader.unlinked(reader, curve_to_mesh_idx, "Miter Scale Limit") {
+            .Some(i) => i
+            .None => return .None
+        }
+    }
+
+    let circle_raw = match file.get(circle_old) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let circle_storage_opt = circle_raw.follow("storage")
+    let circle_storage = match circle_storage_opt {
+        .Some(storage) => {
+            if storage.ty != "NodeGeometryCurvePrimitiveCircle" {
+                return .None
+            }
+            storage
+        }
+        .None => return .None,
+    }
+    if circle_storage.int("mode") != 1i64 {
+        return .None
+    }
+    let resolution_sock_idx = match Reader.unlinked(reader, circle_idx, "Resolution") {
+        .Some(i) => i
+        .None => return .None
+    }
+    let resolution_i = match socket_int(reader.tree.nodes[circle_idx].inputs[resolution_sock_idx]) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if resolution_i < 3i64 {
+        return .None
+    }
+    let resolution = resolution_i.to_u64()
+    let radius_sock_idx = match Reader.unlinked(reader, circle_idx, "Radius") {
+        .Some(i) => i
+        .None => return .None
+    }
+    let radius = match socket_float(reader.tree.nodes[circle_idx].inputs[radius_sock_idx]) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if radius <= 0.0f32 {
+        return .None
+    }
+
+    if reader.tree.nodes[mesh_to_curve_idx].custom1 != 0i16 {
+        return .None
+    }
+    let m2c_sel_idx = match Reader.unlinked(reader, mesh_to_curve_idx, "Selection") {
+        .Some(i) => i
+        .None => return .None
+    }
+    let m2c_sel = match socket_bool(reader.tree.nodes[mesh_to_curve_idx].inputs[m2c_sel_idx]) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if !m2c_sel {
+        return .None
+    }
+    let fifth_pair = match Reader.take_input(mut reader, mesh_to_curve_idx, "Mesh") {
+        .Some(p) => p
+        .None => return .None
+    }
+    let set_position_idx = fifth_pair.a
+    let position_output_idx = fifth_pair.b
+    if reader.tree.nodes[set_position_idx].idname != "GeometryNodeSetPosition" || !output_is(reader.tree.nodes[set_position_idx].outputs[position_output_idx], "Geometry") {
+        return .None
+    }
+    let set_position_old = reader.tree.nodes[set_position_idx].old
+    let _ = reader.used_nodes.insert(move set_position_old)
+    let sp_sel_idx = match Reader.unlinked(reader, set_position_idx, "Selection") {
+        .Some(i) => i
+        .None => return .None
+    }
+    let sp_sel = match socket_bool(reader.tree.nodes[set_position_idx].inputs[sp_sel_idx]) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if !sp_sel {
+        return .None
+    }
+    let _ = match Reader.unlinked(reader, set_position_idx, "Position") {
+        .Some(i) => i
+        .None => return .None
+    }
+    let offset_sock_idx = match Reader.input_index(reader, set_position_idx, "Offset") {
+        .Some(i) => i
+        .None => return .None
+    }
+    let offset_sock_old = reader.tree.nodes[set_position_idx].inputs[offset_sock_idx].old
+    let offset_field: VectorField = if Reader.linked_old(reader, offset_sock_old) {
+        let offset_pair = match Reader.take_link_for(mut reader, set_position_idx, offset_sock_idx) {
+            .Some(p) => p
+            .None => return .None
+        }
+        match compile_vector(mut reader, offset_pair.a, offset_pair.b, 0u64) {
+            .Some(f) => f
+            .None => return .None,
+        }
+    } else {
+        match socket_vector(reader.tree.nodes[set_position_idx].inputs[offset_sock_idx]) {
+            .Some(v) => VectorField.Constant(v)
+            .None => return .None,
+        }
+    }
+
+    let sixth_pair = match Reader.take_input(mut reader, set_position_idx, "Geometry") {
+        .Some(p) => p
+        .None => return .None
+    }
+    let mesh_line_idx = sixth_pair.a
+    let line_output_idx = sixth_pair.b
+    if reader.tree.nodes[mesh_line_idx].idname != "GeometryNodeMeshLine" || !output_is(reader.tree.nodes[mesh_line_idx].outputs[line_output_idx], "Mesh") {
+        return .None
+    }
+    let mesh_line_old = reader.tree.nodes[mesh_line_idx].old
+    let _ = reader.used_nodes.insert(move mesh_line_old)
+    let line_raw = match file.get(mesh_line_old) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let line_storage_opt = line_raw.follow("storage")
+    let line_storage = match line_storage_opt {
+        .Some(storage) => {
+            if storage.ty != "NodeGeometryMeshLine" {
+                return .None
+            }
+            storage
+        }
+        .None => return .None,
+    }
+    if line_storage.int("mode") != 1i64 || line_storage.int("count_mode") != 0i64 {
+        return .None
+    }
+    let count_sock_idx = match Reader.unlinked(reader, mesh_line_idx, "Count") {
+        .Some(i) => i
+        .None => return .None
+    }
+    let count_i = match socket_int(reader.tree.nodes[mesh_line_idx].inputs[count_sock_idx]) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if count_i < 2i64 {
+        return .None
+    }
+    let count = count_i.to_u64()
+    let start_sock_idx = match Reader.unlinked(reader, mesh_line_idx, "Start Location") {
+        .Some(i) => i
+        .None => return .None
+    }
+    let start = match socket_vector(reader.tree.nodes[mesh_line_idx].inputs[start_sock_idx]) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let line_offset_sock_idx = match Reader.unlinked(reader, mesh_line_idx, "Offset") {
+        .Some(i) => i
+        .None => return .None
+    }
+    let line_offset = match socket_vector(reader.tree.nodes[mesh_line_idx].inputs[line_offset_sock_idx]) {
+        .Some(v) => v
+        .None => return .None
+    }
+
+    let ni = 0u64
+    while ni < reader.tree.nodes.len() {
+        let idname = reader.tree.nodes[ni].idname
+        let old = reader.tree.nodes[ni].old
+        if idname != "NodeGroupInput" && !reader.used_nodes.contains(old) {
+            return .None
+        }
+        ni += 1u64
+    }
+    if reader.used_links.len() != reader.tree.links.len() {
+        return .None
+    }
+
+    let main_segments = ba_core.checked_sub_u64(count, 1u64)?
+    let verts = ba_core.checked_mul_u64(count, resolution)?
+    let tube_faces = ba_core.checked_mul_u64(main_segments, resolution)?
+    let caps = if fill_caps { 2u64 } else { 0u64 }
+    let face_count = ba_core.checked_add_u64(tube_faces, caps)?
+    let corners_part1 = ba_core.checked_mul_u64(tube_faces, 4u64)?
+    let corners_part2 = if fill_caps { resolution * 2u64 } else { 0u64 }
+    let corners = ba_core.checked_add_u64(corners_part1, corners_part2)?
+    let edge_count_a = ba_core.checked_mul_u64(count, resolution)?
+    let edge_count_b = ba_core.checked_mul_u64(main_segments, resolution)?
+    let edge_count = ba_core.checked_add_u64(edge_count_a, edge_count_b)?
+    let work_a = ba_core.checked_add_u64(verts, corners)?
+    let work = ba_core.checked_add_u64(work_a, edge_count)?
+    nc_charge(mut remaining, work)?
+
+    // Mesh Line (offset mode).
+    let main_positions = Vec.with_capacity<math.Vec3>(count)
+    let i = 0u64
+    while i < count {
+        let t = i.to_f32()
+        let p = math.Vec3.new(
+            start[0u64] + line_offset[0u64] * t,
+            start[1u64] + line_offset[1u64] * t,
+            start[2u64] + line_offset[2u64] * t,
+        )
+        let offset = offset_field.evaluate(p)
+        let result = math.Vec3.add(p, offset)
+        if !result.is_finite() {
+            return .None
+        }
+        main_positions.push(result)
+        i += 1u64
+    }
+
+    // Mesh to Curve: an open Mesh Line is one non-cyclic poly curve.
+    let tangents = match open_tangents(main_positions.view_of()) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let normals = open_normals_minimum(tangents.view_of())
+
+    // Curve Circle (radius mode).
+    let theta_step = 2.0f32 * std.f32.PI / resolution.to_f32()
+    let profile_positions = Vec.with_capacity<math.Vec3>(resolution)
+    let i = 0u64
+    while i < resolution {
+        let theta = theta_step * i.to_f32()
+        profile_positions.push(math.Vec3.new(radius * std.f32.cos(theta), radius * std.f32.sin(theta), 0.0f32))
+        i += 1u64
+    }
+
+    // Curve to Mesh sweep. Profile coordinates map through the point frame.
+    let positions = Vec.with_capacity<[f32; 3]>(verts)
+    let i = 0u64
+    while i < count {
+        let location = main_positions[i]
+        let tangent = tangents[i]
+        let normal = normals[i]
+        let x_axis = normal
+        let z_axis = tangent
+        let y_axis = normalize(math.Vec3.cross(tangent, normal))
+        let pi = 0u64
+        while pi < profile_positions.len() {
+            let profile = profile_positions[pi]
+            let local = if scale != 1.0f32 {
+                profile.scale(scale)
+            } else {
+                profile
+            }
+            let point = math.Vec3.add(
+                math.Vec3.add(
+                    math.Vec3.add(location, x_axis.scale(local.x)),
+                    y_axis.scale(local.y),
+                ),
+                z_axis.scale(local.z),
+            )
+            if !point.is_finite() {
+                return .None
+            }
+            positions.push([point.x, point.y, point.z])
+            pi += 1u64
+        }
+        i += 1u64
+    }
+
+    let pcount = resolution
+    let edges = Vec.with_capacity<[i32; 2]>(edge_count)
+    let main_edges_start = 0u64
+    let i_profile = 0u64
+    while i_profile < pcount {
+        let i_ring = 0u64
+        while i_ring < main_segments {
+            let a = (i_ring * pcount + i_profile).to_i32()
+            let b = ((i_ring + 1u64) * pcount + i_profile).to_i32()
+            edges.push([a, b])
+            i_ring += 1u64
+        }
+        i_profile += 1u64
+    }
+    let profile_edges_start = pcount * main_segments
+    let i_ring = 0u64
+    while i_ring < count {
+        let i_profile = 0u64
+        while i_profile < pcount {
+            let next_profile = if i_profile == pcount - 1u64 {
+                0u64
+            } else {
+                i_profile + 1u64
+            }
+            let a = (i_ring * pcount + i_profile).to_i32()
+            let b = (i_ring * pcount + next_profile).to_i32()
+            edges.push([a, b])
+            i_profile += 1u64
+        }
+        i_ring += 1u64
+    }
+
+    let corner_verts = Vec.with_capacity<i32>(corners)
+    let corner_edges = Vec.with_capacity<i32>(corners)
+    let face_offsets = Vec.with_capacity<i32>(face_count + 1u64)
+    face_offsets.push(0i32)
+
+    let i_ring = 0u64
+    while i_ring < main_segments {
+        let next_ring = i_ring + 1u64
+        let ring_vertex = i_ring * pcount
+        let next_vertex = next_ring * pcount
+        let ring_edge_start = profile_edges_start + pcount * i_ring
+        let next_ring_edge_start = profile_edges_start + pcount * next_ring
+        let i_profile = 0u64
+        while i_profile < pcount {
+            let next_profile = if i_profile == pcount - 1u64 {
+                0u64
+            } else {
+                i_profile + 1u64
+            }
+            let main_edge = main_edges_start + main_segments * i_profile
+            let next_main_edge = main_edges_start + main_segments * next_profile
+            corner_verts.push((ring_vertex + i_profile).to_i32())
+            corner_verts.push((ring_vertex + next_profile).to_i32())
+            corner_verts.push((next_vertex + next_profile).to_i32())
+            corner_verts.push((next_vertex + i_profile).to_i32())
+            corner_edges.push((ring_edge_start + i_profile).to_i32())
+            corner_edges.push((next_main_edge + i_ring).to_i32())
+            corner_edges.push((next_ring_edge_start + i_profile).to_i32())
+            corner_edges.push((main_edge + i_ring).to_i32())
+            face_offsets.push(corner_verts.len().to_i32())
+            i_profile += 1u64
+        }
+        i_ring += 1u64
+    }
+
+    let has_caps = fill_caps
+    if has_caps {
+        let last_ring = (count - 1u64) * pcount
+        let last_ring_edges = profile_edges_start + pcount * (count - 1u64)
+        let i = 0u64
+        while i < pcount {
+            let reversed = pcount - i - 1u64
+            corner_verts.push(reversed.to_i32())
+            let edge = if i == pcount - 1u64 {
+                pcount - 1u64
+            } else {
+                reversed - 1u64
+            }
+            corner_edges.push((profile_edges_start + edge).to_i32())
+            i += 1u64
+        }
+        face_offsets.push(corner_verts.len().to_i32())
+        let i = 0u64
+        while i < pcount {
+            corner_verts.push((last_ring + i).to_i32())
+            corner_edges.push((last_ring_edges + i).to_i32())
+            i += 1u64
+        }
+        face_offsets.push(corner_verts.len().to_i32())
+    }
+
+    let sharp_face = Vec.new<bool>()
+    let sharp_edge = Vec.new<bool>()
+    if fill_caps {
+        sharp_face = Vec.filled<bool>(face_count, false)
+        sharp_face[tube_faces] = true
+        sharp_face[tube_faces + 1u64] = true
+        sharp_edge = Vec.filled<bool>(edge_count, false)
+        let e = profile_edges_start
+        while e < profile_edges_start + pcount {
+            sharp_edge[e] = true
+            e += 1u64
+        }
+        let last_ring_edges = profile_edges_start + pcount * (count - 1u64)
+        let e = last_ring_edges
+        while e < last_ring_edges + pcount {
+            sharp_edge[e] = true
+            e += 1u64
+        }
+    }
+
+    let material_indices = Vec.filled<i32>(face_count, 0i32)
+    let mesh = ba_blend.Mesh {
+        positions: positions
+        edges: edges
+        corner_verts: corner_verts
+        corner_edges: corner_edges
+        face_offsets: face_offsets
+        material_indices: material_indices
+        sharp_face: sharp_face
+        sharp_edge: sharp_edge
+        ..ba_blend.Mesh.empty()
+    }
+    return .Some((mesh, material_old))
+}

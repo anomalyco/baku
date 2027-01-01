@@ -1,0 +1,147 @@
+namespace ba_core.blend_bridge.modifier_geometry
+
+// Coordinate transforms and fit-length planning for saved modifier stacks.
+// These helpers stay pure so modifier decoding can reject singular or
+// non-finite reference transforms before any geometry work is allocated.
+
+priv const FIT_LENGTH_EPSILON: f32 = 0.000001f32
+
+priv fn affine_check(matrix: math.Mat4) -> bool {
+    if !matrix.is_finite() {
+        return false
+    }
+    let row3 = math.Vec4.new(matrix.x_axis.w, matrix.y_axis.w, matrix.z_axis.w, matrix.w_axis.w)
+    let diff = row3.sub(math.Vec4.W).abs()
+    let maxd = std.f32.max(
+        std.f32.max(diff.x, diff.y),
+        std.f32.max(diff.z, diff.w)
+    )
+    return maxd <= 1.0e-4f32
+}
+
+priv fn affine(matrix: math.Mat4) -> Option<math.Mat4> {
+    if !affine_check(matrix) {
+        return .None
+    }
+    .Some(matrix)
+}
+
+priv fn invert(matrix: math.Mat4) -> Option<math.Mat4> {
+    let aff_opt = affine(matrix)
+    let .Some(m) = aff_opt else {
+        return .None
+    }
+    let determinant = m.determinant()
+    if !std.f32.is_finite(determinant) || determinant == 0.0f32 {
+        return .None
+    }
+    let inv_opt = m.try_inverse()
+    let .Some(inverse) = inv_opt else {
+        return .None
+    }
+    if inverse.is_finite() && affine_check(inverse) {
+        return .Some(inverse)
+    }
+    .None
+}
+
+/// Array object offset is relative to the modified object's own space.
+pub fn object_offset_matrix(target_world: math.Mat4, offset_world: math.Mat4) -> Option<math.Mat4> {
+    let inv_opt = invert(target_world)
+    let .Some(inv) = inv_opt else {
+        return .None
+    }
+    let off_opt = affine(offset_world)
+    let .Some(off) = off_opt else {
+        return .None
+    }
+    return affine(inv.mul(off))
+}
+
+/// Blender mirrors in the reference object's space: inverse of the transform
+/// from object space to mirror space, axis flip, then back to object space.
+pub fn mirror_axis_matrix(
+    target_world: math.Mat4,
+    mirror_world: math.Mat4,
+    axis: u64,
+) -> Option<math.Mat4> {
+    let inv_opt = invert(mirror_world)
+    let .Some(inv) = inv_opt else {
+        return .None
+    }
+    let target_opt = affine(target_world)
+    let .Some(target) = target_opt else {
+        return .None
+    }
+    let tmp = inv.mul(target)
+    let itmp_opt = invert(tmp)
+    let .Some(itmp) = itmp_opt else {
+        return .None
+    }
+    let flip = math.Mat4.IDENTITY
+    match axis {
+        0u64 => {
+            flip.x_axis = math.Vec4.new(-1.0f32, 0.0f32, 0.0f32, 0.0f32)
+        }
+        1u64 => {
+            flip.y_axis = math.Vec4.new(0.0f32, -1.0f32, 0.0f32, 0.0f32)
+        }
+        2u64 => {
+            flip.z_axis = math.Vec4.new(0.0f32, 0.0f32, -1.0f32, 0.0f32)
+        }
+        _ => return .None,
+    }
+    return affine(itmp.mul(flip).mul(tmp))
+}
+
+pub fn bounds_size(mesh: ba_blend.Mesh) -> Option<math.Vec3> {
+    let lo = math.Vec3.splat(std.f32.INFINITY)
+    let hi = math.Vec3.splat(std.f32.NEG_INFINITY)
+    let i = 0u64
+    while i < mesh.positions.len() {
+        let p = mesh.positions[i]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return .None
+        }
+        let point = math.Vec3.new(p[0], p[1], p[2])
+        lo = lo.min(point)
+        hi = hi.max(point)
+        i += 1u64
+    }
+    if mesh.positions.len() == 0u64 {
+        return .Some(math.Vec3.ZERO)
+    }
+    .Some(hi.sub(lo))
+}
+
+/// Number of copies Blender keeps for the length-fit array mode given the step
+/// matrix formed by constant, relative and object offsets.
+pub fn fit_length_count(
+    length: f32,
+    base_offset: math.Vec3,
+    object: math.Mat4,
+    vertex_count: u64,
+) -> Option<u32> {
+    if !std.f32.is_finite(length) {
+        return .None
+    }
+    let aff_opt = affine(object)
+    let .Some(aff) = aff_opt else {
+        return .None
+    }
+    let step = math.Mat4.from_translation(base_offset).mul(aff)
+    let distance = step.w_axis.truncate().length()
+    if !std.f32.is_finite(distance) {
+        return .None
+    }
+    let _ = vertex_count
+    if distance > FIT_LENGTH_EPSILON {
+        let raw = (length + FIT_LENGTH_EPSILON) / distance + 1.0f32
+        if !std.f32.is_finite(raw) {
+            return .None
+        }
+        let raw_u32 = std.f32.to_u32_sat(raw)
+        return .Some(if raw_u32 < 1u32 { 1u32 } else { raw_u32 })
+    }
+    .Some(1u32)
+}

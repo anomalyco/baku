@@ -1,0 +1,672 @@
+namespace ba_core.blend_bridge.linked_material
+
+// Resolve shader IDs in the declaring file's address space. Libraries are
+// data, never search paths: only packed and confined // sources are eligible.
+
+priv struct Library {
+    priv file: ba_blend.BlendOwned
+    priv base: str
+    priv ids: Map<(str, str), u64>
+}
+
+priv fn lm_path_within(p: str, root: str) -> bool {
+    if p == root {
+        return true
+    }
+    return ba_core.path_is_under(p, root)
+}
+
+priv fn lm_components_ok(p: str) -> bool {
+    if ba_core.path_is_abs(p) || ba_core.path_is_root(p) {
+        return false
+    }
+    if std.path.has_win_prefix(p) {
+        return false
+    }
+    let flavor = std.path.host_flavor()
+    let start = 0u64
+    let i = 0u64
+    let n = p.len()
+    while i <= n {
+        if i == n || std.path.is_sep_in(flavor, p.byte(i)) {
+            let seg_len = i - start
+            if seg_len == 2u64 && p.byte(start) == 46u8 && p.byte(start + 1u64) == 46u8 {
+                return false
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    return true
+}
+
+pub fn Library.open(file: ba_blend.Blend, base: str, old: u64) -> Option<Library> needs { std.sys.Fs } {
+    let libraries = file.libraries()
+    let lib_index = 0u64
+    let found = false
+    let li = 0u64
+    while li < libraries.len() {
+        if libraries[li].old == old {
+            lib_index = li
+            found = true
+            break
+        }
+        li = li + 1u64
+    }
+    if !found {
+        return .None
+    }
+    let lib = libraries[lib_index]
+    let root = match ba_core.fs_resolve(base) {
+        .Ok(r) => r
+        .Err(_) => return .None
+    }
+    let path: Option<str> = .None
+    if ba_core.str_strip_prefix(lib.path, "//") is .Some(raw) {
+        if lm_components_ok(raw) {
+            if ba_core.path_ext(raw) is .Some(ext) {
+                if ext == "blend" {
+                    path = .Some(raw)
+                }
+            }
+        }
+    }
+    let file_owned_opt: Option<ba_blend.BlendOwned> = .None
+    let lib_base = ""
+    if lib.packed_bytes(file) is .Some(bytes) {
+        let dir: Option<str> = .None
+        if path is .Some(rel) {
+            let parent = ""
+            match ba_core.path_parent(rel) {
+                .Some(p) => { parent = p }
+                .None => { parent = "" }
+            }
+            let joined = ba_core.path_join(root, parent)
+            match ba_core.fs_resolve(joined) {
+                .Ok(canon) => {
+                    if lm_path_within(canon, root) {
+                        dir = .Some(canon)
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        match ba_blend.BlendOwned.parse(bytes) {
+            .Ok(owned) => {
+                owned.root_bound = .Some(root.clone())
+                file_owned_opt = .Some(owned)
+            }
+            .Err(_) => return .None
+        }
+        if dir is .Some(d) {
+            lib_base = d
+        } else {
+            lib_base = ""
+        }
+    } else {
+        if path is .None {
+            return .None
+        }
+        let .Some(rel) = path else {
+            return .None
+        }
+        let joined = ba_core.path_join(root, rel)
+        let canon = match ba_core.fs_resolve(joined) {
+            .Ok(c) => c
+            .Err(_) => return .None
+        }
+        if !lm_path_within(canon, root) {
+            return .None
+        }
+        match ba_core.fs_is_file(canon) {
+            .Ok(is_file) => {
+                if !is_file {
+                    return .None
+                }
+            }
+            .Err(_) => return .None
+        }
+        let bytes = match ba_core.fs_read(canon) {
+            .Ok(b) => b
+            .Err(_) => return .None
+        }
+        match ba_blend.BlendOwned.parse(bytes.view_of()) {
+            .Ok(owned) => {
+                owned.root_bound = .Some(root.clone())
+                file_owned_opt = .Some(owned)
+            }
+            .Err(_) => return .None
+        }
+        let .Some(parent) = ba_core.path_parent(canon) else {
+            return .None
+        }
+        lib_base = parent
+    }
+    let .Some(file_owned) = file_owned_opt else {
+        return .None
+    }
+    let ids = Map.new<(str, str), u64>()
+    {
+        let file_view = ba_blend.BlendOwned.as_view(file_owned)
+        let codes: [str; 4] = ["MA", "ME", "NT", "IM"]
+        let ci = 0u64
+        while ci < 4u64 {
+            let code = codes[ci]
+            let vals = file_view.ids(code)
+            let vi = 0u64
+            while vi < vals.len() {
+                let v = vals[vi]
+                if v.ptr("id.lib") == 0u64 {
+                    let key = (code.clone(), v.id_name())
+                    if ids.lookup(key) is .Some(_) {
+                        ids.insert(key, 0u64)
+                    } else {
+                        ids.insert(move key, v.old)
+                    }
+                }
+                vi = vi + 1u64
+            }
+            ci = ci + 1u64
+        }
+    }
+    return .Some(Library {
+        file: move file_owned
+        base: move lib_base
+        ids: move ids
+    })
+}
+
+pub fn Library.resolve(s: Library, code: str, name: str) -> Option<u64> {
+    let key = (code.clone(), name.clone())
+    let .Some(old) = s.ids.lookup(key) else {
+        return .None
+    }
+    return .Some(old)
+}
+
+priv fn placeholder(file: ba_blend.Blend, old: u64, code: str) -> Option<ba_blend.Value> from { file } {
+    let .Some(v) = file.get(old) else {
+        return .None
+    }
+    if v.ty_eq("ID") && std.text.starts_with(v.string("name"), code) {
+        return .Some(v)
+    }
+    return .None
+}
+
+priv fn record_path(v: ba_blend.Value) -> str {
+    if v.field("filepath") is .Some(_) {
+        let path = v.string("filepath")
+        if path.len() > 0u64 {
+            return path
+        }
+    }
+    return v.string("name")
+}
+
+// A local override keeps its master's //-relative filepath until edited
+// locally; resolve it against the owning library, matching the input scanner.
+priv fn override_library(file: ba_blend.Blend, old: u64) -> Option<u64> {
+    let .Some(rec) = file.get(old) else {
+        return .None
+    }
+    if rec.ptr("id.lib") != 0u64 {
+        return .None
+    }
+    let .Some(over) = rec.follow("id.override_library") else {
+        return .None
+    }
+    let .Some(reference) = over.follow("reference") else {
+        return .None
+    }
+    let lib = reference.ptr("id.lib")
+    if lib != 0u64 && record_path(rec) == record_path(reference) {
+        return .Some(lib)
+    }
+    return .None
+}
+
+priv fn lm_ref(file: ba_blend.Blend, library_old: u64, old: u64, code: str) -> Option<ba_blend.Value> from { file } {
+    let .Some(v) = placeholder(file, old, code) else {
+        return .None
+    }
+    if v.ptr("lib") == library_old {
+        return .Some(v)
+    }
+    return .None
+}
+
+pub struct Sources {
+    priv libs: std.BTreeMap<u64, Library>
+    priv owners: Map<u64, u64>
+}
+
+pub fn Sources.default() -> Sources {
+    return Sources {
+        libs: std.BTreeMap.new<u64, Library>()
+        owners: Map.new<u64, u64>()
+    }
+}
+
+pub fn Sources.for_tree(file: ba_blend.Blend, base: str, tree: ba_blend.NodeTree) -> Sources needs { std.sys.Fs } {
+    let sources = Sources.default()
+    let seen = Set.new<u64>()
+    let ni = 0u64
+    while ni < tree.nodes.len() {
+        let node = tree.nodes[ni]
+        let code = ""
+        if node.idname == "ShaderNodeGroup" {
+            code = "NT"
+        } else if node.idname == "ShaderNodeTexImage" || node.idname == "ShaderNodeTexEnvironment" {
+            code = "IM"
+        } else {
+            ni = ni + 1u64
+            continue
+        }
+        let lib_opt: Option<u64> = .None
+        if placeholder(file, node.id, code) is .Some(idv) {
+            lib_opt = .Some(idv.ptr("lib"))
+        } else if code == "IM" {
+            if override_library(file, node.id) is .Some(lib) {
+                lib_opt = .Some(lib)
+            }
+        }
+        if lib_opt is .Some(lib) {
+            if seen.insert(lib) {
+                if Library.open(file, base, lib) is .Some(source) {
+                    sources.libs.insert(lib, move source)
+                }
+            }
+        }
+        ni = ni + 1u64
+    }
+    return sources
+}
+
+pub fn Sources.image(s: Sources, file: ba_blend.Blend, old: u64) -> Option<(ba_blend.Blend, str, u64)> from { s } {
+    let .Some(v) = placeholder(file, old, "IM") else {
+        return .None
+    }
+    let lib_id = v.ptr("lib")
+    let .Some(lib) = s.libs.get_view(lib_id) else {
+        return .None
+    }
+    let .Some(resolved_old) = lib.resolve("IM", v.id_name()) else {
+        return .None
+    }
+    let file_view = ba_blend.BlendOwned.as_view(lib.file)
+    return .Some((file_view, lib.base.clone(), resolved_old))
+}
+
+pub fn Sources.override_base(s: Sources, file: ba_blend.Blend, old: u64) -> Option<str> from { s } {
+    let .Some(lib_id) = override_library(file, old) else {
+        return .None
+    }
+    let .Some(lib) = s.libs.get_view(lib_id) else {
+        return .None
+    }
+    return .Some(lib.base.clone())
+}
+
+// Inline each library's instances in its own address space. Protect
+// unrelated groups during each pass, without changing their socket links.
+// The normal flatten pass then resolves remaining local groups.
+pub fn Sources.flatten(mut s: Sources, file: ba_blend.Blend, tree: ba_blend.NodeTree, root: u64) -> Option<ba_core.blend_bridge.groups.Flat> needs { ba_core.CoreOs } {
+    if s.libs.is_empty() {
+        return ba_core.blend_bridge.groups.flatten(file, tree, root)
+    }
+    let flat = ba_core.blend_bridge.groups.Flat {
+        tree: tree.clone()
+        original: Map.new<u64, u64>()
+    }
+    let expanded = false
+    let owner_pairs = Vec.new<(u64, u64)>()
+    let lib_ids = s.libs.keys_cloned()
+    let li = 0u64
+    while li < lib_ids.len() {
+        let lib_id = lib_ids[li]
+        let lib_opt = s.libs.get_view(lib_id)
+        if lib_opt is .Some(lib) {
+            let masked = Set.new<u64>()
+            let external = false
+            let ni = 0u64
+            while ni < flat.tree.nodes.len() {
+                let is_group = flat.tree.nodes[ni].idname == "ShaderNodeGroup" && (flat.tree.nodes[ni].flag & 512i32) == 0i32
+                if is_group {
+                    let node_id = flat.tree.nodes[ni].id
+                    let replaced = false
+                    if placeholder(file, node_id, "NT") is .Some(v) {
+                        if v.ptr("lib") == lib_id {
+                            if lib.resolve("NT", v.id_name()) is .Some(group_old) {
+                                flat.tree.nodes[ni].id = group_old
+                                external = true
+                                replaced = true
+                            }
+                        }
+                    }
+                    if !replaced {
+                        let node_old = flat.tree.nodes[ni].old
+                        let _ = masked.insert(node_old)
+                        flat.tree.nodes[ni].flag = flat.tree.nodes[ni].flag | 512i32
+                    }
+                }
+                ni = ni + 1u64
+            }
+            if external {
+                let lib_file = ba_blend.BlendOwned.as_view(lib.file)
+                let .Some(pass) = ba_core.blend_bridge.groups.flatten(lib_file, flat.tree, root) else {
+                    return .None
+                }
+                let entries = pass.original.entries()
+                let ei = 0u64
+                while ei < entries.len() {
+                    let id0 = entries[ei].0
+                    owner_pairs.push((id0, lib_id))
+                    flat.original.insert(id0, entries[ei].1)
+                    ei = ei + 1u64
+                }
+                flat.tree = pass.tree
+                expanded = true
+            }
+            let ri = 0u64
+            while ri < flat.tree.nodes.len() {
+                let node_old = flat.tree.nodes[ri].old
+                if masked.contains(node_old) {
+                    flat.tree.nodes[ri].flag = flat.tree.nodes[ri].flag & ~512i32
+                }
+                ri = ri + 1u64
+            }
+        }
+        li = li + 1u64
+    }
+    let opi = 0u64
+    while opi < owner_pairs.len() {
+        s.owners.insert(owner_pairs[opi].0, owner_pairs[opi].1)
+        opi = opi + 1u64
+    }
+    if !expanded {
+        return ba_core.blend_bridge.groups.flatten(file, tree, root)
+    }
+    let has_group = false
+    let ni2 = 0u64
+    while ni2 < flat.tree.nodes.len() {
+        if flat.tree.nodes[ni2].idname == "ShaderNodeGroup" {
+            has_group = true
+        }
+        ni2 = ni2 + 1u64
+    }
+    if has_group {
+        let .Some(pass) = ba_core.blend_bridge.groups.flatten(file, flat.tree, root) else {
+            return .None
+        }
+        let entries = pass.original.entries()
+        let ei = 0u64
+        while ei < entries.len() {
+            let id0 = entries[ei].0
+            let _ = s.owners.remove(id0)
+            flat.original.insert(id0, entries[ei].1)
+            ei = ei + 1u64
+        }
+        flat.tree = pass.tree
+    }
+    return .Some(flat)
+}
+
+pub fn Sources.owner(s: Sources, node: u64) -> Option<(ba_blend.Blend, str)> from { s } {
+    let .Some(lib_id) = s.owners.lookup(node) else {
+        return .None
+    }
+    let .Some(lib) = s.libs.get_view(lib_id) else {
+        return .None
+    }
+    let file_view = ba_blend.BlendOwned.as_view(lib.file)
+    return .Some((file_view, lib.base.clone()))
+}
+
+priv fn lm_first16(hash: [u8; 32]) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let i = 0u64
+    while i < 16u64 {
+        out[i] = hash[i]
+        i = i + 1u64
+    }
+    return out
+}
+
+// The compact mesh stores a neutral slot for a library placeholder. Carry
+// its replacement by object and slot, guarded by the original graph hash,
+// so edits to a real material take precedence over the import binding.
+pub fn stage(file: ba_blend.Blend, mut scene: ba_scene_graph.Scene, dir: str) -> Result<(), ba_core.Error> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let libraries = file.libraries()
+    if libraries.len() == 0u64 {
+        return .Ok(())
+    }
+    let objects = file.objects()
+    let names = ba_core.blend_bridge.rigs.ObjectNames.from_file(file)
+    let bindings = std.BTreeMap.new<(str, u64), [u8; 16]>()
+    let lib_i = 0u64
+    while lib_i < libraries.len() {
+        let library = libraries[lib_i]
+        let used = false
+        let oi = 0u64
+        while oi < objects.len() {
+            let obj = objects[oi]
+            if lm_ref(file, library.old, obj.data, "ME") is .Some(_) {
+                used = true
+            }
+            if !used {
+                let si = 0u64
+                while si < obj.material_slots.len() {
+                    if lm_ref(file, library.old, obj.material_slots[si].material, "MA") is .Some(_) {
+                        used = true
+                    }
+                    si = si + 1u64
+                }
+            }
+            if used {
+                break
+            }
+            oi = oi + 1u64
+        }
+        if !used {
+            lib_i = lib_i + 1u64
+            continue
+        }
+        let .Some(lib) = Library.open(file, dir, library.old) else {
+            lib_i = lib_i + 1u64
+            continue
+        }
+        let lib_file = ba_blend.BlendOwned.as_view(lib.file)
+        let resolved = Map.new<u64, [u8; 16]>()
+        let obj_i = 0u64
+        while obj_i < objects.len() {
+            let obj = objects[obj_i]
+            if obj.name.len() > 0u64 && names.unique(file, obj.name, obj.old) {
+                let mesh_old: Option<u64> = match lm_ref(file, library.old, obj.data, "ME") {
+                    .Some(v) => lib.resolve("ME", v.id_name())
+                    .None => .None
+                }
+                let slots = Vec.new<u64>()
+                if mesh_old is .Some(m_old) {
+                    if lib_file.get(m_old) is .Some(m) {
+                        let ptrs = m.pointers("mat")
+                        let limit = obj.material_slots.len()
+                        let count = std.num.min(ptrs.len(), limit)
+                        let sk = 0u64
+                        while sk < count {
+                            slots.push(ptrs[sk])
+                            sk = sk + 1u64
+                        }
+                    }
+                }
+                let needs_uv = false
+                let slot_i = 0u64
+                while slot_i < obj.material_slots.len() {
+                    let slot = obj.material_slots[slot_i]
+                    let material_old: Option<u64> = if slot.material != 0u64 {
+                        match lm_ref(file, library.old, slot.material, "MA") {
+                            .Some(v) => lib.resolve("MA", v.id_name())
+                            .None => .None
+                        }
+                    } else if !slot.linked_to_object {
+                        if slot.index < slots.len() {
+                            .Some(slots[slot.index])
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                    if material_old is .Some(mat_old) {
+                        if lib_file.get(mat_old) is .Some(v) {
+                            if v.ty_eq("Material") {
+                            let id: [u8; 16] = [0u8; 16]
+                            if resolved.lookup(mat_old) is .Some(existing) {
+                                id = existing
+                            } else {
+                                let m = ba_blend.Material.from_value(v)
+                                let graph = ba_core.blend_bridge.material_graph(lib_file, m, mut scene, lib.base)?
+                                let scope = ba_core.blend_bridge.key(scene.document_id, b"library", library.old)
+                                let new_id = ba_core.blend_bridge.key(scope, b"MA", m.old)
+                                scene.materials.insert(ba_core.id_key(new_id), move graph)
+                                resolved.insert(mat_old, new_id)
+                                id = new_id
+                            }
+                            if scene.materials.get_view(ba_core.id_key(id)) is .Some(graph) {
+                                let ni = 0u64
+                                while ni < graph.nodes.len() {
+                                    let ty = graph.nodes[ni].1.ty
+                                    if ty == "image_texture" || ty == "normal_map" {
+                                        needs_uv = true
+                                    }
+                                    ni = ni + 1u64
+                                }
+                                if !needs_uv {
+                                    let lj = 0u64
+                                    while lj < graph.links.len() {
+                                        if graph.links[lj].out == "UV" {
+                                            needs_uv = true
+                                        }
+                                        lj = lj + 1u64
+                                    }
+                                }
+                            }
+                            bindings.insert((obj.name.clone(), slot.index), id)
+                            }
+                        }
+                    }
+                    slot_i = slot_i + 1u64
+                }
+                if needs_uv {
+                    if mesh_old is .Some(m_old) {
+                        stage_uv(lib_file, m_old, obj.name, mut scene)
+                    } else {
+                        stage_uv(file, obj.data, obj.name, mut scene)
+                    }
+                }
+            }
+            obj_i = obj_i + 1u64
+        }
+        lib_i = lib_i + 1u64
+    }
+    if bindings.len() > 0u64 {
+        let data = Vec.new<u8>()
+        data.push_bytes(b"BALINK01")
+        let default_graph = ba_scene_graph.MaterialGraph.principled([0.8f32, 0.8f32, 0.8f32])
+        let mat_hash = ba_core.lift_bsg(scene.resources.material(default_graph))?
+        data.push_bytes(mat_hash)
+        let entries = bindings.entries_cloned()
+        let bi = 0u64
+        while bi < entries.len() {
+            let name = entries[bi].0.0
+            let index = entries[bi].0.1
+            let id = entries[bi].1
+            let nlen = name.len()
+            if nlen > 4294967295u64 {
+                return .Err(ba_core.err("library binding name length exceeds u32"))
+            }
+            data.push_u32_le(nlen.to_u32())
+            data.push_str(name)
+            if index > 4294967295u64 {
+                return .Err(ba_core.err("library binding slot index exceeds u32"))
+            }
+            data.push_u32_le(index.to_u32())
+            data.push_bytes(id)
+            bi = bi + 1u64
+        }
+        let hash = ba_scene_graph.slab_hash(13u16, 1u16, 1u32, data.len(), data.view_of())
+        scene.assets.insert(lm_first16(hash), move data)
+    }
+    return .Ok(())
+}
+
+// The editor's render projection can discard a UV layer when all local
+// slots are neutral placeholders. Preserve it with a topology guard so
+// deformation keeps the binding, but a topology edit cannot reuse it.
+priv fn stage_uv(file: ba_blend.Blend, old: u64, name: str, mut scene: ba_scene_graph.Scene) -> Option<()> {
+    let .Some(v) = file.get(old) else {
+        return .None
+    }
+    let corners_val = std.num.max(v.int("corners_num"), v.int("totloop"))
+    if corners_val < 0i64 {
+        return .None
+    }
+    let corners = corners_val.to_u64()
+    if corners == 0u64 {
+        return .None
+    }
+    let source = match file.mesh(old) {
+        .Ok(m) => m
+        .Err(_) => return .None
+    }
+    if source.uvs.len() == 0u64 {
+        return .None
+    }
+    let slots = Vec.new<[u8; 16]>()
+    slots.push([1u8; 16])
+    let mesh = match ba_core.blend_bridge.geometry.lower(source, move slots) {
+        .Ok(m) => m
+        .Err(_) => return .None
+    }
+    if mesh.uv.len() == 0u64 {
+        return .None
+    }
+    let ui = 0u64
+    while ui < mesh.uv.len() {
+        let uv = mesh.uv[ui]
+        if !std.f32.is_finite(uv[0]) || !std.f32.is_finite(uv[1]) {
+            return .None
+        }
+        ui = ui + 1u64
+    }
+    let data = Vec.new<u8>()
+    data.push_bytes(b"BALUV001")
+    let indices = Vec.new<u8>()
+    let ii = 0u64
+    while ii < mesh.indices.len() {
+        let tri = mesh.indices[ii]
+        indices.push_u32_le(tri[0])
+        indices.push_u32_le(tri[1])
+        indices.push_u32_le(tri[2])
+        ii = ii + 1u64
+    }
+    let idx_hash = ba_scene_graph.slab_hash(13u16, 9u16, 12u32, mesh.indices.len(), indices.view_of())
+    data.push_bytes(idx_hash)
+    if name.len() > 4294967295u64 {
+        return .None
+    }
+    data.push_u32_le(name.len().to_u32())
+    data.push_str(name)
+    let uvi = 0u64
+    while uvi < mesh.uv.len() {
+        let uv = mesh.uv[uvi]
+        let b0 = ba_core.blend_bridge.geometry.color_bytes(uv[0])
+        let b1 = ba_core.blend_bridge.geometry.color_bytes(uv[1])
+        data.push_bytes(b0)
+        data.push_bytes(b1)
+        uvi = uvi + 1u64
+    }
+    let hash = ba_scene_graph.slab_hash(13u16, 1u16, 1u32, data.len(), data.view_of())
+    scene.assets.insert(lm_first16(hash), move data)
+    return .Some(())
+}

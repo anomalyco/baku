@@ -1,0 +1,2776 @@
+//! Lower only the active surface DAG. Bind by the actual socket address,
+//! not the (often repeated) UI label. Preserve authoring nodes in SDNA.
+namespace ba_core.blend_bridge.surface
+
+pub enum Port {
+    Name(str)
+    Index(u64)
+}
+
+pub fn Port.resolve(p: Port, sockets: [ba_blend.Socket]) -> Option<ba_blend.Socket> {
+    match p.clone() {
+        .Index(i) => {
+            if i < sockets.len() {
+                return .Some(sockets[i].clone())
+            }
+            return .None
+        }
+        .Name(name) => {
+            let i = 0u64
+            while i < sockets.len() {
+                if sockets[i].identifier == name {
+                    return .Some(sockets[i].clone())
+                }
+                i = i + 1u64
+            }
+            i = 0u64
+            while i < sockets.len() {
+                if sockets[i].name == name {
+                    return .Some(sockets[i].clone())
+                }
+                i = i + 1u64
+            }
+            if name == "Factor" {
+                i = 0u64
+                while i < sockets.len() {
+                    if sockets[i].identifier == "Fac" {
+                        return .Some(sockets[i].clone())
+                    }
+                    i = i + 1u64
+                }
+            }
+            return .None
+        }
+    }
+}
+
+pub struct Definition {
+    pub node: ba_scene_graph.ShaderNode
+    pub closure: Option<Vec<u8>>
+    pub curve: Option<Vec<u8>>
+    pub inputs: Vec<(Port, str)>
+    pub outputs: Vec<(Port, str)>
+}
+
+pub fn Definition.new(ty: str) -> Definition {
+    let params = Map.new<str, ba_scene_graph.ShaderValue>()
+    if ty == "principled_bsdf" {
+        let pg = ba_scene_graph.MaterialGraph.principled([0.8f32, 0.8f32, 0.8f32])
+        if pg.nodes.len() > 0u64 {
+            params = pg.nodes[0u64].1.params.clone()
+        }
+    } else if ty == "background_shader" {
+        params.insert("color", ba_scene_graph.ShaderValue.F3([0.8f32, 0.8f32, 0.8f32]))
+        params.insert("strength", ba_scene_graph.ShaderValue.F32(1.0f32))
+    } else if ty == "noise_texture" {
+        params.insert("detail", ba_scene_graph.ShaderValue.F32(2.0f32))
+        params.insert("scale", ba_scene_graph.ShaderValue.F32(5.0f32))
+    } else if ty == "bump" {
+        params.insert("height", ba_scene_graph.ShaderValue.F32(1.0f32))
+        params.insert("strength", ba_scene_graph.ShaderValue.F32(1.0f32))
+    } else if ty == "rgb_ramp" {
+        params.insert("fac", ba_scene_graph.ShaderValue.F32(0.5f32))
+    } else if ty == "clamp" {
+        params.insert("value", ba_scene_graph.ShaderValue.F32(1.0f32))
+        params.insert("min", ba_scene_graph.ShaderValue.F32(0.0f32))
+        params.insert("max", ba_scene_graph.ShaderValue.F32(1.0f32))
+    } else if ty == "invert" {
+        params.insert("fac", ba_scene_graph.ShaderValue.F32(1.0f32))
+        params.insert("color", ba_scene_graph.ShaderValue.F3([0.0f32, 0.0f32, 0.0f32]))
+    }
+    return Definition {
+        node: ba_scene_graph.ShaderNode {
+            ty: ty.clone()
+            params: move params
+        }
+        closure: .None
+        curve: .None
+        inputs: Vec.new<(Port, str)>()
+        outputs: Vec.new<(Port, str)>()
+    }
+}
+
+pub fn Definition.input(move d: Definition, source: str, key: str) -> Definition {
+    d.inputs.push((Port.Name(source.clone()), key.clone()))
+    return d
+}
+
+pub fn Definition.at(move d: Definition, index: u64, key: str) -> Definition {
+    d.inputs.push((Port.Index(index), key.clone()))
+    return d
+}
+
+pub fn Definition.out(move d: Definition, source: str, key: str) -> Definition {
+    d.outputs.push((Port.Name(source.clone()), key.clone()))
+    return d
+}
+
+pub fn Definition.output(move d: Definition, source: str, key: str) -> Definition {
+    d.outputs.push((Port.Name(source.clone()), key.clone()))
+    return d
+}
+
+pub fn Definition.output_at(move d: Definition, index: u64, key: str) -> Definition {
+    d.outputs.push((Port.Index(index), key.clone()))
+    return d
+}
+
+pub fn Definition.param(move d: Definition, key: str, move value: ba_scene_graph.ShaderValue) -> Definition {
+    d.node.params.insert(key.clone(), move value)
+    return d
+}
+
+pub fn Definition.closure(move d: Definition, move value: Vec<u8>) -> Definition {
+    d.closure = .Some(move value)
+    return d
+}
+
+pub fn Definition.curve(move d: Definition, move value: Vec<u8>) -> Definition {
+    d.curve = .Some(move value)
+    return d
+}
+
+pub fn Definition.outlet(s: Definition, node: ba_blend.Node, socket: ba_blend.Socket) -> Option<str> {
+    let i = 0u64
+    while i < s.outputs.len() {
+        match Port.resolve(s.outputs[i].0, node.outputs.view_of()) {
+            .Some(found) => {
+                if found.old == socket.old {
+                    return .Some(s.outputs[i].1.clone())
+                }
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    return .None
+}
+
+pub struct TextureSettings {
+    pub interpolation: i64
+    pub projection: i64
+    pub blend: f32
+    pub extension: i64
+}
+
+priv fn srf_rgb(c: [f32; 4]) -> ba_scene_graph.ShaderValue {
+    return ba_scene_graph.ShaderValue.F3([c[0], c[1], c[2]])
+}
+
+priv fn srf_output_index(tree: ba_blend.NodeTree, ty: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_c: i64 = 0i64
+    let best_f: i64 = 0i64
+    let i = 0u64
+    while i < tree.nodes.len() {
+        let n = tree.nodes[i]
+        if n.idname == ty && (n.custom1 == 0i16 || n.custom1 == 2i16) {
+            let c = n.custom1.to_i64()
+            let f = (n.flag & 64i32).to_i64()
+            let take = false
+            if best is .None {
+                take = true
+            } else if c > best_c || (c == best_c && f >= best_f) {
+                take = true
+            }
+            if take {
+                best = .Some(i)
+                best_c = c
+                best_f = f
+            }
+        }
+        i = i + 1u64
+    }
+    return best
+}
+
+priv fn srf_mix_scalar(a: f32, b: f32, f: f32, clamp_factor: bool) -> f32 {
+    let t = if clamp_factor {
+        std.f32.clamp(f, 0.0f32, 1.0f32)
+    } else {
+        f
+    }
+    return a * (1.0f32 - t) + b * t
+}
+
+priv fn srf_mix_value(m: ba_blend.Mix, color: bool) -> Option<ba_scene_graph.ShaderValue> {
+    if m.data_type == ba_blend.SOCK_FLOAT {
+        let v = srf_mix_scalar(m.a_float, m.b_float, m.factor, m.clamp_factor)
+        if color {
+            return .Some(ba_scene_graph.ShaderValue.F3([v, v, v]))
+        }
+        return .Some(ba_scene_graph.ShaderValue.F32(v))
+    }
+    if m.data_type == ba_blend.SOCK_RGBA && m.blend_type == 0i32 && color {
+        let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        let i = 0u64
+        while i < 3u64 {
+            let v = srf_mix_scalar(m.a_color[i], m.b_color[i], m.factor, m.clamp_factor)
+            if m.clamp_result {
+                out[i] = std.f32.clamp(v, 0.0f32, 1.0f32)
+            } else {
+                out[i] = v
+            }
+            i = i + 1u64
+        }
+        return .Some(ba_scene_graph.ShaderValue.F3(out))
+    }
+    if m.data_type == ba_blend.SOCK_VECTOR {
+        let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        let i = 0u64
+        while i < 3u64 {
+            let factor = if m.factor_mode == 0i32 {
+                m.factor
+            } else {
+                m.factor_vector[i]
+            }
+            out[i] = srf_mix_scalar(m.a_vector[i], m.b_vector[i], factor, m.clamp_factor)
+            i = i + 1u64
+        }
+        if color {
+            return .Some(ba_scene_graph.ShaderValue.F3(out))
+        }
+        return .Some(ba_scene_graph.ShaderValue.F32((out[0] + out[1] + out[2]) / 3.0f32))
+    }
+    return .None
+}
+
+priv fn srf_label(index: i64, choices: [str]) -> ba_scene_graph.ShaderValue {
+    let idx = 0u64
+    if index >= 0i64 {
+        idx = index.to_u64()
+    }
+    if idx >= choices.len() {
+        idx = 0u64
+    }
+    return ba_scene_graph.ShaderValue.Enum(choices[idx].clone())
+}
+
+pub fn describe_with_sources(
+    file: ba_blend.Blend,
+    n: ba_blend.Node,
+    mut scene: ba_scene_graph.Scene,
+    dir: str,
+    libraries: ba_core.blend_bridge.linked_material.Sources,
+    worlds: Option<Map<u64, math.Mat4>>,
+) -> Result<Option<Definition>, ba_core.Error> needs { std.sys.Fs } {
+    if n.idname == "ShaderNodeGeometry" {
+        let node = n.clone()
+        node.idname = "ShaderNodeNewGeometry"
+        return describe_with_sources(file, node, mut scene, dir, libraries, worlds)
+    }
+    if n.idname == "ShaderNodeTexSky" {
+        return .Ok(ba_core.blend_bridge.sky.environment(file, n, mut scene))
+    }
+    if n.idname == "ShaderNodeRGBCurve" || n.idname == "ShaderNodeVectorCurve" || n.idname == "ShaderNodeFloatCurve" {
+        return .Ok(ba_core.blend_bridge.world_view.shader(file, n))
+    }
+    if n.idname == "ShaderNodeBlackbody" || n.idname == "ShaderNodeWavelength" {
+        return .Ok(ba_core.blend_bridge.spectral.constant(n))
+    }
+    if n.idname == "ShaderNodeVertexColor" {
+        let name: str = ""
+        match file.get(n.old) {
+            .Some(v) => {
+                match v.follow("storage") {
+                    .Some(s) => { name = s.string("layer_name") }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        let attr: str = ".cycles.default_color"
+        if !name.is_empty() {
+            attr = name
+        }
+        return .Ok(.Some(Definition.new("attribute")
+            .param("attribute", ba_scene_graph.ShaderValue.Str(attr))
+            .out("Color", "color")
+            .out("Alpha", "alpha")))
+    }
+    if n.idname == "ShaderNodeRGBToBW" {
+        return .Ok(.Some(Definition.new("vector_math")
+            .param("math_type", ba_scene_graph.ShaderValue.Enum("dot_product"))
+            .param("vector2", ba_scene_graph.ShaderValue.F3([0.212_639f32, 0.715_168_7f32, 0.072_192_32f32]))
+            .input("Color", "vector1")
+            .output_at(0u64, "value")))
+    }
+    if n.idname == "ShaderNodeClamp" {
+        let mode: str = "minmax"
+        if n.custom1 == 1i16 {
+            mode = "range"
+        }
+        return .Ok(.Some(Definition.new("clamp")
+            .param("clamp_type", ba_scene_graph.ShaderValue.Enum(mode))
+            .at(0u64, "value")
+            .at(1u64, "min")
+            .at(2u64, "max")
+            .output_at(0u64, "result")))
+    }
+    if n.idname == "ShaderNodeValToRGB" {
+        let band_opt = n.get_color_ramp()
+        if band_opt is .None {
+            return .Ok(.None)
+        }
+        if band_opt is .Some(band) {
+            let bnd = band.to_owned()
+            let color_ramp = ba_core.blend_bridge.ramp.ramp(mut scene, bnd)?
+            let interp = ba_core.blend_bridge.ramp.interpolate(bnd)
+            return .Ok(.Some(Definition.new("rgb_ramp")
+                .input("Fac", "fac")
+                .param("color_ramp", move color_ramp)
+                .param("interpolate", ba_scene_graph.ShaderValue.Bool(interp))
+                .out("Color", "color")
+                .out("Alpha", "alpha")))
+        }
+    }
+    if n.idname == "ShaderNodeTexImage" || n.idname == "ShaderNodeTexEnvironment" {
+        let old = n.id
+        match n.get_image() {
+            .Some(im) => { old = im.image_old }
+            .None => {}
+        }
+        let src_file: ba_blend.Blend = file
+        let src_base: str = dir.clone()
+        let src_old: u64 = old
+        match libraries.image(file, old) {
+            .Some(found) => {
+                src_file = found.0
+                src_base = found.1
+                src_old = found.2
+            }
+            .None => {
+                match libraries.override_base(file, old) {
+                    .Some(base) => { src_base = base }
+                    .None => { src_base = dir.clone() }
+                }
+            }
+        }
+        let hash: [u8; 32] = match ba_core.blend_bridge.image.texture(src_file, src_base, src_old, mut scene.assets) {
+            .Ok(h) => { h }
+            .Err(_) => { ba_core.blend_bridge.image.missing(mut scene.assets)? }
+        }
+        let image_opt = src_file.get(src_old)
+        let storage_opt: Option<TextureSettings> = .None
+        match file.get(n.old) {
+            .Some(v) => {
+                match v.follow("storage") {
+                    .Some(st) => {
+                        storage_opt = .Some(TextureSettings {
+                            interpolation: st.int("interpolation")
+                            projection: st.int("projection")
+                            blend: st.float("projection_blend")
+                            extension: st.int("extension")
+                        })
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        let space: str = ""
+        if image_opt is .Some(v) {
+            let cs = v.string("colorspace_settings.name")
+            if !cs.is_empty() {
+                space = cs
+            } else {
+                let fp = v.string("filepath")
+                let lower = ba_core.str_ascii_lower(fp)
+                let is_float = (v.int("gen_flag") & 1i64) != 0i64 || std.text.ends_with(lower, ".exr") || std.text.ends_with(lower, ".hdr")
+                if is_float {
+                    space = "Linear Rec.709"
+                } else {
+                    space = ""
+                }
+            }
+        }
+        let alpha: Option<i64> = .None
+        if image_opt is .Some(v) {
+            match v.field("alpha_mode") {
+                .Some(f) => { alpha = .Some(f.int("")) }
+                .None => {}
+            }
+        }
+        let env = n.idname == "ShaderNodeTexEnvironment"
+        let def = texture_definition(env, hash, space, alpha, storage_opt)
+        return .Ok(.Some(def))
+    }
+    if n.idname == "ShaderNodeTexIES" {
+        return .Ok(ba_core.blend_bridge.textures.tex_ies(file, n, mut scene, dir))
+    }
+    if n.idname == "ShaderNodeRGB" {
+        if n.outputs.len() == 0u64 {
+            return .Ok(.None)
+        }
+        let s = n.outputs[0u64].clone()
+        return .Ok(.Some(Definition.new("color")
+            .param("value", srf_rgb(s.color()))
+            .output_at(0u64, "color")))
+    }
+    if n.idname == "ShaderNodeValue" {
+        if n.outputs.len() == 0u64 {
+            return .Ok(.None)
+        }
+        let s = n.outputs[0u64].clone()
+        return .Ok(.Some(Definition.new("value")
+            .param("value", ba_scene_graph.ShaderValue.F32(s.float()))
+            .output_at(0u64, "value")))
+    }
+    match ba_core.blend_bridge.shader_closure.describe(file, n) {
+        .Some(d) => { return .Ok(.Some(d)) }
+        .None => {}
+    }
+    match ba_core.blend_bridge.closures.describe(file, n) {
+        .Some(d) => { return .Ok(.Some(d)) }
+        .None => {}
+    }
+    match ba_core.blend_bridge.coordinates.describe(file, n, worlds) {
+        .Some(d) => { return .Ok(.Some(d)) }
+        .None => {}
+    }
+    match ba_core.blend_bridge.operations.describe(file, n) {
+        .Some(d) => { return .Ok(.Some(d)) }
+        .None => {}
+    }
+    return .Ok(ba_core.blend_bridge.textures.describe(file, n))
+}
+
+pub fn texture_definition(
+    env: bool,
+    hash: [u8; 32],
+    space: str,
+    alpha: Option<i64>,
+    storage: Option<TextureSettings>,
+) -> Definition {
+    let space_out: str = ""
+    if space == "" {
+        space_out = "sRGB"
+    } else if space == "Non-Color" || space == "Non-Colour" || space == "Non-Color Data" {
+        space_out = "Non-Color"
+    } else if space == "Linear" {
+        space_out = "Linear Rec.709"
+    } else {
+        space_out = space.clone()
+    }
+    let alpha_out: str = "auto"
+    match alpha {
+        .Some(0i64) => { alpha_out = "straight" }
+        .Some(1i64) => { alpha_out = "premul" }
+        _ => { alpha_out = "auto" }
+    }
+    let kind = if env { "environment_texture" } else { "image_texture" }
+    let def = Definition.new(kind)
+        .param("filename", ba_scene_graph.ShaderValue.Asset(hash))
+        .param("colorspace", ba_scene_graph.ShaderValue.Str(space_out))
+        .param("alpha_type", ba_scene_graph.ShaderValue.Enum(alpha_out))
+        .input("Vector", "vector")
+        .out("Color", "color")
+        .out("Alpha", "alpha")
+    if storage is .Some(st) {
+        let d1 = def.param("interpolation", srf_label(st.interpolation, ["linear", "closest", "cubic", "smart"]))
+        if env {
+            return d1.param("projection", srf_label(st.projection, ["equirectangular", "mirror_ball"]))
+        }
+        let d2 = d1.param("projection", srf_label(st.projection, ["flat", "box", "sphere", "tube"]))
+        let d3 = d2.param("projection_blend", ba_scene_graph.ShaderValue.F32(st.blend))
+        return d3.param("extension", srf_label(st.extension, ["periodic", "clamp", "black", "mirror"]))
+    }
+    return def
+}
+
+priv fn srf_mute_priority(from: i32, to: i32) -> Option<u64> {
+    let sock_int: i32 = 6i32
+    if to == ba_blend.SOCK_RGBA || to == ba_blend.SOCK_VECTOR {
+        if from == ba_blend.SOCK_BOOLEAN { return .Some(0u64) }
+        if from == sock_int { return .Some(1u64) }
+        if from == ba_blend.SOCK_FLOAT { return .Some(2u64) }
+        if from == to { return .Some(3u64) }
+        return .None
+    }
+    if to == ba_blend.SOCK_FLOAT {
+        if from == ba_blend.SOCK_VECTOR { return .Some(0u64) }
+        if from == ba_blend.SOCK_RGBA { return .Some(1u64) }
+        if from == ba_blend.SOCK_BOOLEAN { return .Some(2u64) }
+        if from == sock_int { return .Some(3u64) }
+        if from == ba_blend.SOCK_FLOAT { return .Some(4u64) }
+        return .None
+    }
+    if to == sock_int {
+        if from == ba_blend.SOCK_VECTOR { return .Some(0u64) }
+        if from == ba_blend.SOCK_RGBA { return .Some(1u64) }
+        if from == ba_blend.SOCK_BOOLEAN { return .Some(2u64) }
+        if from == ba_blend.SOCK_FLOAT { return .Some(3u64) }
+        if from == sock_int { return .Some(4u64) }
+        return .None
+    }
+    if to == ba_blend.SOCK_BOOLEAN {
+        if from == ba_blend.SOCK_VECTOR { return .Some(0u64) }
+        if from == ba_blend.SOCK_RGBA { return .Some(1u64) }
+        if from == ba_blend.SOCK_FLOAT { return .Some(2u64) }
+        if from == sock_int { return .Some(3u64) }
+        if from == ba_blend.SOCK_BOOLEAN { return .Some(4u64) }
+        return .None
+    }
+    if from == to { return .Some(0u64) }
+    return .None
+}
+
+priv fn srf_warn_unsupported(
+    mut warnings: Vec<str>,
+    mut warned: Set<u64>,
+    context: str,
+    source: ba_blend.Node,
+    target: str,
+    inlet: str,
+) {
+    if !warned.insert(source.old) {
+        return
+    }
+    let message = "${context}: unsupported shader node '${source.name}' (${source.idname}) connected to '${target}.${inlet}' was skipped"
+    if !warnings.contains(message) {
+        warnings.push(move message)
+    }
+}
+
+priv struct Sources {
+    nodes: Map<u64, ba_blend.Node>
+    links: Map<ba_core.U64Pair, ba_blend.Link>
+}
+
+priv fn Sources.upstream(s: Sources, node: ba_blend.Node, input: ba_blend.Socket) -> Option<(ba_blend.Node, ba_blend.Socket)> {
+    let cur_node = node.clone()
+    let cur_input = input.clone()
+    let seen = Set.new<ba_core.U64Pair>()
+    while true {
+        let key = ba_core.U64Pair { a: cur_node.old, b: cur_input.old }
+        if !seen.insert(key) {
+            return .None
+        }
+        let .Some(link) = s.links.lookup(key) else {
+            return .None
+        }
+        let .Some(next_node) = s.nodes.lookup(link.from_node) else {
+            return .None
+        }
+        let sock_opt: Option<ba_blend.Socket> = .None
+        let si = 0u64
+        while si < next_node.outputs.len() {
+            if next_node.outputs[si].old == link.from_socket {
+                sock_opt = .Some(next_node.outputs[si].clone())
+                break
+            }
+            si = si + 1u64
+        }
+        let .Some(socket) = sock_opt else {
+            return .None
+        }
+        cur_node = next_node
+        if cur_node.idname == "NodeReroute" {
+            if cur_node.inputs.len() == 0u64 {
+                return .None
+            }
+            cur_input = cur_node.inputs[0u64].clone()
+            let has_link = s.links.lookup(ba_core.U64Pair { a: cur_node.old, b: cur_input.old }) is .Some(_)
+            if !has_link {
+                return .Some((cur_node, cur_input))
+            }
+        } else if (cur_node.flag & 512i32) != 0i32 {
+            let best_set = false
+            let best_rank: u64 = 0u64
+            let best_linked = false
+            let best_socket: Option<ba_blend.Socket> = .None
+            let ii = 0u64
+            while ii < cur_node.inputs.len() {
+                let cand = cur_node.inputs[ii].clone()
+                let skip = (cand.flag & 520i32) != 0i32
+                if !skip {
+                    match srf_mute_priority(cand.type_code, socket.type_code) {
+                        .Some(rank) => {
+                            let linked = s.links.lookup(ba_core.U64Pair { a: cur_node.old, b: cand.old }) is .Some(_)
+                            let better = false
+                            if !best_set {
+                                better = true
+                            } else if rank > best_rank {
+                                better = true
+                            } else if rank == best_rank && linked && !best_linked {
+                                better = true
+                            }
+                            if better {
+                                best_set = true
+                                best_rank = rank
+                                best_linked = linked
+                                best_socket = .Some(cand)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                ii = ii + 1u64
+            }
+            let .Some(best) = best_socket else {
+                return .None
+            }
+            cur_input = best
+        } else {
+            return .Some((cur_node, socket))
+        }
+    }
+    return .None
+}
+
+priv fn numeric(socket: ba_blend.Socket, kind: ba_scene_graph.LinkKind) -> Option<ba_scene_graph.ShaderValue> {
+    let scalar: f32 = 0.0f32
+    let use_vec = false
+    match socket.default.clone() {
+        .Color(c) => {
+            scalar = 0.2126f32 * c[0] + 0.7152f32 * c[1] + 0.0722f32 * c[2]
+            use_vec = true
+        }
+        .Vector(v) => {
+            scalar = (v[0] + v[1] + v[2]) / 3.0f32
+            use_vec = true
+        }
+        .Float(_) => { scalar = socket.float() }
+        .Bool(_) => { scalar = socket.float() }
+        .Int(_) => { scalar = socket.float() }
+        _ => { return .None }
+    }
+    if kind == .Closure {
+        return .None
+    }
+    if kind == .Integer {
+        return .Some(ba_scene_graph.ShaderValue.I32(scalar.to_i32()))
+    }
+    if kind == .Float {
+        return .Some(ba_scene_graph.ShaderValue.F32(scalar))
+    }
+    let v3: [f32; 3] = if use_vec {
+        socket.vector()
+    } else {
+        [scalar, scalar, scalar]
+    }
+    return .Some(ba_scene_graph.ShaderValue.F3(v3))
+}
+
+priv fn default_value(
+    ty: str,
+    inlet: str,
+    socket: ba_blend.Socket,
+    kind: ba_scene_graph.LinkKind,
+) -> Option<ba_scene_graph.ShaderValue> {
+    if inlet == "normal" || inlet == "coat_normal" || inlet == "tangent" || (inlet == "vector" && std.text.ends_with(ty, "_texture")) {
+        return .None
+    }
+    return numeric(socket, kind)
+}
+
+priv fn srf_graph_get(g: ba_scene_graph.MaterialGraph, id: u32) -> Option<ba_scene_graph.ShaderNode> {
+    let i = 0u64
+    while i < g.nodes.len() {
+        if g.nodes[i].0 == id {
+            return .Some(g.nodes[i].1.clone())
+        }
+        i = i + 1u64
+    }
+    return .None
+}
+
+priv fn srf_graph_put(mut graph: ba_scene_graph.MaterialGraph, id: u32, move node: ba_scene_graph.ShaderNode) {
+    let i = 0u64
+    while i < graph.nodes.len() {
+        if graph.nodes[i].0 == id {
+            graph.nodes[i].1 = move node
+            return
+        }
+        if graph.nodes[i].0 > id {
+            graph.nodes.push((id, move node))
+            let j = graph.nodes.len() - 1u64
+            while j > i {
+                graph.nodes.swap(j, j - 1u64)
+                j -= 1u64
+            }
+            return
+        }
+        i = i + 1u64
+    }
+    graph.nodes.push((id, move node))
+}
+
+priv fn srf_graph_set_param(
+    mut graph: ba_scene_graph.MaterialGraph,
+    id: u32,
+    key: str,
+    move value: ba_scene_graph.ShaderValue,
+) -> bool {
+    let i = 0u64
+    while i < graph.nodes.len() {
+        if graph.nodes[i].0 == id {
+            let .Some(entry) = graph.nodes.get_cloned(i) else {
+                return false
+            }
+            let node = entry.1
+            node.params.insert(key.clone(), move value)
+            srf_graph_put(mut graph, id, move node)
+            return true
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
+priv fn srf_graph_remove_param(mut graph: ba_scene_graph.MaterialGraph, id: u32, key: str) {
+    let i = 0u64
+    while i < graph.nodes.len() {
+        if graph.nodes[i].0 == id {
+            let .Some(entry) = graph.nodes.get_cloned(i) else {
+                return
+            }
+            let node = entry.1
+            let _ = node.params.remove(key)
+            srf_graph_put(mut graph, id, move node)
+            return
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn emit_numeric(mut graph: ba_scene_graph.MaterialGraph) -> Option<()> {
+    let total = graph.links.len()
+    let i = 0u64
+    while i < total {
+        let dst = graph.links[i].dst
+        let ild_inlet = graph.links[i].inlet.clone()
+        let ild_src = graph.links[i].src
+        let ild_out = graph.links[i].out.clone()
+        let closure_input = false
+        if dst == 0u32 {
+            closure_input = ild_inlet == "surface"
+        } else {
+            match srf_graph_get(graph, dst) {
+                .Some(node) => {
+                    match node.input_kind(ild_inlet) {
+                        .Some(k) => { closure_input = k == .Closure }
+                        .None => {}
+                    }
+                }
+                .None => { return .None }
+            }
+        }
+        if closure_input {
+            let kind_opt: Option<ba_scene_graph.LinkKind> = match srf_graph_get(graph, ild_src) {
+                .Some(node) => { node.output_kind(ild_out) }
+                .None => { return .None }
+            }
+            let .Some(kind) = kind_opt else {
+                return .None
+            }
+            if kind != .Closure {
+                let id = graph.nodes.len().to_u32() + 1u32
+                let params = Map.new<str, ba_scene_graph.ShaderValue>()
+                params.insert("strength", ba_scene_graph.ShaderValue.F32(1.0f32))
+                params.insert("color", ba_scene_graph.ShaderValue.F3([1.0f32, 1.0f32, 1.0f32]))
+                let inlet_key: str = if kind == .Float { "strength" } else { "color" }
+                let _ = params.remove(inlet_key)
+                srf_graph_put(mut graph, id, ba_scene_graph.ShaderNode {
+                    ty: "emission"
+                    params: move params
+                })
+                graph.links.push(ba_scene_graph.ShaderLink {
+                    src: ild_src
+                    out: ild_out
+                    dst: id
+                    inlet: inlet_key
+                })
+                graph.links[i].src = id
+                graph.links[i].out = "emission"
+            }
+        }
+        i = i + 1u64
+    }
+    return .Some(())
+}
+
+priv fn srf_sources_from(tree: ba_blend.NodeTree) -> Sources {
+    let nodes = Map.new<u64, ba_blend.Node>()
+    let i = 0u64
+    while i < tree.nodes.len() {
+        let node = tree.nodes[i].clone()
+        nodes.insert(node.old, move node)
+        i = i + 1u64
+    }
+    let links = Map.new<ba_core.U64Pair, ba_blend.Link>()
+    let li = 0u64
+    while li < tree.links.len() {
+        let link = tree.links[li].clone()
+        if !link.muted {
+            links.insert(ba_core.U64Pair { a: link.to_node, b: link.to_socket }, move link)
+        }
+        li = li + 1u64
+    }
+    return Sources {
+        nodes: move nodes
+        links: move links
+    }
+}
+
+priv fn srf_root(
+    active: ba_blend.Node,
+    sources: Sources,
+    name: str,
+) -> Option<(ba_blend.Node, ba_blend.Socket)> {
+    match ba_blend.Node.input(active, name) {
+        .Some(sock) => {
+            let input_sock = sock.clone()
+            return sources.upstream(active, input_sock)
+        }
+        .None => {}
+    }
+    return .None
+}
+
+priv fn srf_is_volume(node: ba_blend.Node) -> bool {
+    return node.idname == "ShaderNodeVolumePrincipled" || node.idname == "ShaderNodeVolumeAbsorption" || node.idname == "ShaderNodeVolumeScatter"
+}
+
+priv fn srf_volume_tree(sources: Sources, node: ba_blend.Node) -> bool {
+    let stack = Vec.new<ba_blend.Node>()
+    stack.push(node.clone())
+    let seen = Set.new<u64>()
+    while stack.len() > 0u64 {
+        let last = stack.len() - 1u64
+        let cur = stack[last].clone()
+        stack.truncate(last)
+        if !seen.insert(cur.old) {
+            continue
+        }
+        if srf_is_volume(cur) {
+            continue
+        }
+        if !(cur.idname == "ShaderNodeAddShader" || cur.idname == "ShaderNodeMixShader") {
+            return false
+        }
+        let linked = false
+        let ii = 0u64
+        while ii < cur.inputs.len() {
+            let sock = cur.inputs[ii].clone()
+            if sock.type_code == 3i32 {
+                match sources.upstream(cur, sock) {
+                    .Some(up) => {
+                        linked = true
+                        stack.push(up.0)
+                    }
+                    .None => {}
+                }
+            }
+            ii = ii + 1u64
+        }
+        if !linked {
+            return false
+        }
+    }
+    return true
+}
+
+priv struct LowerCtx {
+    file: ba_blend.Blend
+    dir: str
+    output_type: str
+    context: str
+    active_name: str
+    libraries: ba_core.blend_bridge.linked_material.Sources
+    no_libraries: ba_core.blend_bridge.linked_material.Sources
+    flat: Option<ba_core.blend_bridge.groups.Flat>
+    sources: Sources
+    tree_old: u64
+    force_osl_runtime: bool
+}
+
+priv fn srf_definition(
+    ctx: LowerCtx,
+    node: ba_blend.Node,
+    mut scene: ba_scene_graph.Scene,
+    worlds: Option<Map<u64, math.Mat4>>,
+) -> Result<Option<Definition>, ba_core.Error> needs { std.sys.Fs } {
+    let owner_file: ba_blend.Blend = ctx.file
+    let owner_dir: str = ctx.dir.clone()
+    let target = node.clone()
+    let use_no_libs = false
+    if ctx.flat is .Some(f) {
+        match f.original.lookup(node.old) {
+            .Some(old) => {
+                match ctx.libraries.owner(node.old) {
+                    .Some(owned) => {
+                        owner_file = owned.0
+                        owner_dir = owned.1
+                        use_no_libs = true
+                    }
+                    .None => {}
+                }
+                target.old = old
+            }
+            .None => {}
+        }
+    }
+    if target.idname == "ShaderNodeUVMap" {
+        match ba_core.blend_bridge.shader_attributes.named_uv(owner_file, target) {
+            .Some(uv) => { return .Ok(.Some(uv)) }
+            .None => {}
+        }
+    }
+    if target.idname == "ShaderNodeTexSky" {
+        if ctx.output_type == "ShaderNodeOutputWorld" {
+            return .Ok(ba_core.blend_bridge.sky.environment(owner_file, target, mut scene))
+        }
+        return .Ok(ba_core.blend_bridge.sky.material(owner_file, target))
+    }
+    if use_no_libs {
+        return describe_with_sources(owner_file, target, mut scene, owner_dir, ctx.no_libraries, worlds)
+    }
+    return describe_with_sources(owner_file, target, mut scene, owner_dir, ctx.libraries, worlds)
+}
+
+priv fn srf_expand_script(
+    ctx: LowerCtx,
+    node: ba_blend.Node,
+    mut graph: ba_scene_graph.MaterialGraph,
+    mut next_id: u32,
+    mut staged: Vec<([u8; 32], Vec<u8>)>,
+) -> Option<ba_core.blend_bridge.osl.LoweredScript> needs { std.sys.Fs } {
+    let owner_file: ba_blend.Blend = ctx.file
+    let owner_dir: str = ctx.dir.clone()
+    let target = node.clone()
+    if ctx.flat is .Some(f) {
+        match f.original.lookup(node.old) {
+            .Some(old) => {
+                match ctx.libraries.owner(node.old) {
+                    .Some(owned) => {
+                        owner_file = owned.0
+                        owner_dir = owned.1
+                    }
+                    .None => {}
+                }
+                target.old = old
+            }
+            .None => {}
+        }
+    }
+    let linked = Set.new<u64>()
+    let i = 0u64
+    while i < node.inputs.len() {
+        let sock = node.inputs[i].clone()
+        if ctx.sources.upstream(node, sock) is .Some(_) {
+            let _ = linked.insert(node.inputs[i].old)
+        }
+        i = i + 1u64
+    }
+    let lowered = match ba_core.blend_bridge.osl.lower_script_node(owner_file, target, owner_dir, linked, mut graph, mut next_id, ctx.force_osl_runtime) {
+        .Some(l) => { l }
+        .None => { return .None }
+    }
+    let asset = std.Option.take(mut lowered.asset)
+    match asset {
+        .Some(a) => { staged.push(a) }
+        .None => {}
+    }
+    return .Some(lowered)
+}
+
+priv fn srf_lower(
+    ctx: LowerCtx,
+    root: Option<(ba_blend.Node, ba_blend.Socket)>,
+    inlet: str,
+    method: str,
+    volume_context: bool,
+    mut scene: ba_scene_graph.Scene,
+    mut staged: Vec<([u8; 32], Vec<u8>)>,
+    mut warnings: Vec<str>,
+    mut warned_nodes: Set<u64>,
+    worlds: Option<Map<u64, math.Mat4>>,
+) -> Result<Option<ba_scene_graph.MaterialGraph>, ba_core.Error> needs { std.sys.Fs } {
+    let .Some(root_pair) = root.clone() else {
+        return .Ok(.None)
+    }
+    let (root_node, root_socket) = root_pair
+    let target_socket: str = "Surface"
+    if volume_context {
+        target_socket = "Volume"
+    } else if inlet == "displacement" {
+        target_socket = "Displacement"
+    }
+    let graph = ba_scene_graph.MaterialGraph {
+        nodes: Vec.new<(u32, ba_scene_graph.ShaderNode)>()
+        links: Vec.new<ba_scene_graph.ShaderLink>()
+    }
+    let next_id: u32 = 1u32
+    let ids = Map.new<ba_core.U64Pair, u64>()
+    let pending = Vec.new<(u32, ba_blend.Node, Definition)>()
+    let script_outputs = Map.new<u64, Map<str, (u32, str)>>()
+    let script_sinks = Vec.new<(ba_blend.Node, u64, u32, str, ba_scene_graph.LinkKind)>()
+    let used_script = false
+
+    let root_src: u32 = 0u32
+    let root_out: str = ""
+    if root_node.idname == "ShaderNodeScript" {
+        let lowered_opt = srf_expand_script(ctx, root_node, mut graph, mut next_id, mut staged)
+        let .Some(lowered) = lowered_opt else {
+            srf_warn_unsupported(mut warnings, mut warned_nodes, ctx.context, root_node, ctx.active_name, target_socket)
+            return .Ok(.None)
+        }
+        used_script = true
+        let sinks = lowered.input_sinks.clone()
+        for sink in move sinks {
+            let (s0, s1, s2, s3) = sink
+            script_sinks.push((root_node.clone(), s0, s1, move s2, s3))
+        }
+        let found: Option<(u32, str)> = match lowered.outputs.lookup(root_socket.identifier) {
+            .Some(p) => { .Some(p) }
+            .None => { lowered.outputs.lookup(root_socket.name) }
+        }
+        script_outputs.insert(root_node.old, move lowered.outputs)
+        let .Some(pair) = found else {
+            let message = "${ctx.context}: shader node '${root_node.name}' (${root_node.idname}) output '${root_socket.name}' connected to '${ctx.active_name}.${target_socket}' could not be lowered and was skipped"
+            if !warnings.contains(message) {
+                warnings.push(move message)
+            }
+            return .Ok(.None)
+        }
+        let (root_pair_src, root_pair_out) = pair
+        root_src = root_pair_src
+        root_out = root_pair_out
+    } else {
+        let pointiness = ba_core.blend_bridge.shader_attributes.pointiness_socket(root_node, root_socket.identifier)
+        let def_opt: Option<Definition> = if pointiness {
+            .Some(ba_core.blend_bridge.shader_attributes.curvature())
+        } else {
+            srf_definition(ctx, root_node, mut scene, worlds)?
+        }
+        match def_opt {
+            .None => {
+                srf_warn_unsupported(mut warnings, mut warned_nodes, ctx.context, root_node, ctx.active_name, target_socket)
+                return .Ok(.None)
+            }
+            .Some(def) => {
+                match Definition.outlet(def, root_node, root_socket) {
+                    .Some(out) => {
+                        let id = next_id
+                        next_id = next_id + 1u32
+                        let idkey = ba_core.U64Pair { a: root_node.old, b: if pointiness { 1u64 } else { 0u64 } }
+                        ids.insert(idkey, 0u64)
+                        pending.push((id, root_node.clone(), move def))
+                        root_src = id
+                        root_out = out
+                    }
+                    .None => {
+                        let message = "${ctx.context}: shader node '${root_node.name}' (${root_node.idname}) output '${root_socket.name}' connected to '${ctx.active_name}.${target_socket}' could not be lowered and was skipped"
+                        if !warnings.contains(message) {
+                            warnings.push(move message)
+                        }
+                        return .Ok(.None)
+                    }
+                }
+            }
+        }
+    }
+    graph.links.push(ba_scene_graph.ShaderLink {
+        src: root_src
+        out: root_out
+        dst: 0u32
+        inlet: inlet.clone()
+    })
+
+    let index = 0u64
+    let sink_index = 0u64
+    while index < pending.len() || sink_index < script_sinks.len() {
+        while index < pending.len() {
+            let pnode_id = pending[index].0
+            let pnode = pending[index].1.clone()
+            let pinputs = std.mem.take(mut pending[index].2.inputs)
+            let pty = pending[index].2.node.ty.clone()
+            let pparams = std.mem.take(mut pending[index].2.node.params)
+            let record = ba_scene_graph.ShaderNode {
+                ty: pty
+                params: move pparams
+            }
+            for item in move pinputs {
+                let (port, inlet_key) = item
+                let input_opt = Port.resolve(port, pnode.inputs.view_of())
+                let .Some(input) = input_opt else {
+                    continue
+                }
+                let kind_opt = record.input_kind(inlet_key)
+                let .Some(kind) = kind_opt else {
+                    continue
+                }
+                match default_value(record.ty, inlet_key, input, kind) {
+                    .Some(dv) => { record.params.insert(inlet_key.clone(), move dv) }
+                    .None => {}
+                }
+                let up_opt = ctx.sources.upstream(pnode, input)
+                let .Some(up) = up_opt else {
+                    continue
+                }
+                let (source, socket) = up
+                if srf_is_volume(source) && !volume_context {
+                    continue
+                }
+                let color = kind == .Color || kind == .Vector
+                let mut_value: Option<ba_scene_graph.ShaderValue> = .None
+                if source.idname == "NodeReroute" || source.idname == "ShaderNodeValue" {
+                    mut_value = numeric(socket, kind)
+                } else if source.idname == "ShaderNodeRGB" {
+                    let is_vec = match socket.default.clone() {
+                        .Vector(_) => { true }
+                        _ => { false }
+                    }
+                    if color || is_vec {
+                        mut_value = numeric(socket, kind)
+                    }
+                } else if source.idname == "ShaderNodeMix" || source.idname == "ShaderNodeMixRGB" {
+                    let kind_allowed = !(kind == .Closure || kind == .Integer)
+                    let flat_none = ctx.flat is .None
+                    let any_linked = false
+                    if flat_none && kind_allowed {
+                        let ii = 0u64
+                        while ii < source.inputs.len() {
+                            let key = ba_core.U64Pair { a: source.old, b: source.inputs[ii].old }
+                            if ctx.sources.links.lookup(key) is .Some(_) {
+                                any_linked = true
+                                break
+                            }
+                            ii = ii + 1u64
+                        }
+                        if !any_linked {
+                            match source.get_mix() {
+                                .Some(m) => { mut_value = srf_mix_value(m, color) }
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+                match mut_value {
+                    .Some(v) => {
+                        record.params.insert(inlet_key.clone(), move v)
+                        continue
+                    }
+                    .None => {}
+                }
+                let pair: (u32, str) = if source.idname == "ShaderNodeScript" {
+                    let outs_check = script_outputs.lookup(source.old)
+                    if outs_check is .None {
+                        let exp = srf_expand_script(ctx, source, mut graph, mut next_id, mut staged)
+                        match exp {
+                            .Some(lowered) => {
+                                used_script = true
+                                let sinks = lowered.input_sinks.clone()
+                                for sink in move sinks {
+                                    let (s0, s1, s2, s3) = sink
+                                    script_sinks.push((source.clone(), s0, s1, move s2, s3))
+                                }
+                                script_outputs.insert(source.old, move lowered.outputs)
+                            }
+                            .None => {
+                                srf_warn_unsupported(mut warnings, mut warned_nodes, ctx.context, source, pnode.name, input.name)
+                                continue
+                            }
+                        }
+                    }
+                    let outs = match script_outputs.lookup(source.old) {
+                        .Some(o) => { o }
+                        .None => { continue }
+                    }
+                    let pair_opt: Option<(u32, str)> = match outs.lookup(socket.identifier) {
+                        .Some(p) => { .Some(p) }
+                        .None => { outs.lookup(socket.name) }
+                    }
+                    let .Some(pair_val) = pair_opt else {
+                        let message = "${ctx.context}: shader node '${source.name}' (${source.idname}) output '${socket.name}' connected to '${pnode.name}.${input.name}' could not be lowered and was skipped"
+                        if !warnings.contains(message) {
+                            warnings.push(move message)
+                        }
+                        continue
+                    }
+                    pair_val
+                } else {
+                    let pointiness = ba_core.blend_bridge.shader_attributes.pointiness_socket(source, socket.identifier)
+                    let idkey = ba_core.U64Pair { a: source.old, b: if pointiness { 1u64 } else { 0u64 } }
+                    let existing = ids.lookup(idkey)
+                    if existing is .Some(pidx) {
+                        let src_id = pending[pidx].0
+                        match Definition.outlet(pending[pidx].2, source, socket) {
+                            .Some(out) => { (src_id, out) }
+                            .None => { continue }
+                        }
+                    } else {
+                        let def_opt: Option<Definition> = if pointiness {
+                            .Some(ba_core.blend_bridge.shader_attributes.curvature())
+                        } else {
+                            srf_definition(ctx, source, mut scene, worlds)?
+                        }
+                        match def_opt {
+                            .None => {
+                                srf_warn_unsupported(mut warnings, mut warned_nodes, ctx.context, source, pnode.name, input.name)
+                                continue
+                            }
+                            .Some(def) => {
+                                match Definition.outlet(def, source, socket) {
+                                    .None => {
+                                        let message = "${ctx.context}: shader node '${source.name}' (${source.idname}) output '${socket.name}' connected to '${pnode.name}.${input.name}' could not be lowered and was skipped"
+                                        if !warnings.contains(message) {
+                                            warnings.push(move message)
+                                        }
+                                        continue
+                                    }
+                                    .Some(out) => {
+                                        let src = next_id
+                                        next_id = next_id + 1u32
+                                        let pidx = pending.len()
+                                        pending.push((src, move source, move def))
+                                        ids.insert(idkey, pidx)
+                                        (src, out)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let (pair_src, pair_out) = pair
+                let _ = record.params.remove(inlet_key)
+                graph.links.push(ba_scene_graph.ShaderLink {
+                    src: pair_src
+                    out: pair_out
+                    dst: pnode_id
+                    inlet: inlet_key
+                })
+            }
+            srf_graph_put(mut graph, pnode_id, move record)
+            index = index + 1u64
+        }
+        while sink_index < script_sinks.len() {
+            let snode = script_sinks[sink_index].0.clone()
+            let sock_old = script_sinks[sink_index].1
+            let dst_id = script_sinks[sink_index].2
+            let dst_inlet = script_sinks[sink_index].3.clone()
+            let kind = script_sinks[sink_index].4
+            sink_index = sink_index + 1u64
+            let input_opt: Option<ba_blend.Socket> = .None
+            let fi = 0u64
+            while fi < snode.inputs.len() {
+                if snode.inputs[fi].old == sock_old {
+                    input_opt = .Some(snode.inputs[fi].clone())
+                    break
+                }
+                fi = fi + 1u64
+            }
+            let .Some(input) = input_opt else {
+                continue
+            }
+            let up_opt = ctx.sources.upstream(snode, input)
+            let .Some(up) = up_opt else {
+                continue
+            }
+            let (source, socket) = up
+            if srf_is_volume(source) && !volume_context {
+                continue
+            }
+            let color = kind == .Color || kind == .Vector
+            let folded: Option<ba_scene_graph.ShaderValue> = if source.idname == "NodeReroute" || source.idname == "ShaderNodeValue" {
+                numeric(socket, kind)
+            } else if source.idname == "ShaderNodeRGB" {
+                let is_vec = match socket.default.clone() {
+                    .Vector(_) => { true }
+                    _ => { false }
+                }
+                if color || is_vec {
+                    numeric(socket, kind)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            match folded {
+                .Some(value) => {
+                    let _ = srf_graph_set_param(mut graph, dst_id, dst_inlet, move value)
+                    continue
+                }
+                .None => {}
+            }
+            let pair: (u32, str) = if source.idname == "ShaderNodeScript" {
+                let outs_check = script_outputs.lookup(source.old)
+                if outs_check is .None {
+                    let exp = srf_expand_script(ctx, source, mut graph, mut next_id, mut staged)
+                    match exp {
+                        .Some(lowered) => {
+                            used_script = true
+                            let sinks = lowered.input_sinks.clone()
+                            for sink in move sinks {
+                                let (s0, s1, s2, s3) = sink
+                                script_sinks.push((source.clone(), s0, s1, move s2, s3))
+                            }
+                            script_outputs.insert(source.old, move lowered.outputs)
+                        }
+                        .None => {
+                            srf_warn_unsupported(mut warnings, mut warned_nodes, ctx.context, source, snode.name, input.name)
+                            continue
+                        }
+                    }
+                }
+                let outs = match script_outputs.lookup(source.old) {
+                    .Some(o) => { o }
+                    .None => { continue }
+                }
+                let pair_opt: Option<(u32, str)> = match outs.lookup(socket.identifier) {
+                    .Some(p) => { .Some(p) }
+                    .None => { outs.lookup(socket.name) }
+                }
+                let .Some(pair_val) = pair_opt else {
+                    continue
+                }
+                pair_val
+            } else {
+                let pointiness = ba_core.blend_bridge.shader_attributes.pointiness_socket(source, socket.identifier)
+                let idkey = ba_core.U64Pair { a: source.old, b: if pointiness { 1u64 } else { 0u64 } }
+                let existing = ids.lookup(idkey)
+                if existing is .Some(pidx) {
+                    let src_id = pending[pidx].0
+                    match Definition.outlet(pending[pidx].2, source, socket) {
+                        .Some(out) => { (src_id, out) }
+                        .None => { continue }
+                    }
+                } else {
+                    let def_opt: Option<Definition> = if pointiness {
+                        .Some(ba_core.blend_bridge.shader_attributes.curvature())
+                    } else {
+                        srf_definition(ctx, source, mut scene, worlds)?
+                    }
+                    match def_opt {
+                        .None => {
+                            srf_warn_unsupported(mut warnings, mut warned_nodes, ctx.context, source, snode.name, input.name)
+                            continue
+                        }
+                        .Some(def) => {
+                            match Definition.outlet(def, source, socket) {
+                                .None => { continue }
+                                .Some(out) => {
+                                    let src = next_id
+                                    next_id = next_id + 1u32
+                                    let pidx = pending.len()
+                                    pending.push((src, move source, move def))
+                                    ids.insert(idkey, pidx)
+                                    (src, out)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let (pair_src, pair_out) = pair
+            srf_graph_remove_param(mut graph, dst_id, dst_inlet)
+            graph.links.push(ba_scene_graph.ShaderLink {
+                src: pair_src
+                out: pair_out
+                dst: dst_id
+                inlet: dst_inlet
+            })
+        }
+    }
+    if inlet == "displacement" && method != "bump" {
+        let root_ty: str = match srf_graph_get(graph, root_src) {
+            .Some(n) => { n.ty }
+            .None => { "" }
+        }
+        if root_ty == "displacement" || root_ty == "vector_displacement" {
+            let _ = srf_graph_set_param(mut graph, root_src, "displacement_method", ba_scene_graph.ShaderValue.Enum(method.clone()))
+        } else {
+            let id = graph.nodes.len().to_u32() + 1u32
+            let params = Map.new<str, ba_scene_graph.ShaderValue>()
+            params.insert("displacement_method", ba_scene_graph.ShaderValue.Enum(method.clone()))
+            params.insert("midlevel", ba_scene_graph.ShaderValue.F32(0.0f32))
+            params.insert("scale", ba_scene_graph.ShaderValue.F32(1.0f32))
+            params.insert("space", ba_scene_graph.ShaderValue.Enum("world"))
+            srf_graph_put(mut graph, id, ba_scene_graph.ShaderNode {
+                ty: "vector_displacement"
+                params: move params
+            })
+            let out_opt: Option<str> = .None
+            let li = 0u64
+            while li < graph.links.len() {
+                if graph.links[li].dst == 0u32 && graph.links[li].inlet == "displacement" {
+                    out_opt = .Some(graph.links[li].out.clone())
+                    break
+                }
+                li = li + 1u64
+            }
+            let .Some(out_str) = out_opt else {
+                return .Err(ba_core.err("missing displacement output link"))
+            }
+            graph.links.push(ba_scene_graph.ShaderLink {
+                src: root_src
+                out: out_str
+                dst: id
+                inlet: "vector"
+            })
+            let found_idx: Option<u64> = .None
+            let lj = 0u64
+            while lj < graph.links.len() {
+                if graph.links[lj].dst == 0u32 && graph.links[lj].inlet == "displacement" {
+                    found_idx = .Some(lj)
+                    break
+                }
+                lj = lj + 1u64
+            }
+            let .Some(fi) = found_idx else {
+                return .Err(ba_core.err("missing displacement output link"))
+            }
+            graph.links[fi].src = id
+            graph.links[fi].out = "displacement"
+        }
+    }
+    let pi = 0u64
+    while pi < pending.len() {
+        let node_id = pending[pi].0
+        let curve_opt = std.Option.take(mut pending[pi].2.curve)
+        match curve_opt {
+            .Some(bytes) => {
+                let hash = ba_scene_graph.slab_hash(13u16, 1u16, 1u32, bytes.len(), bytes.view_of())
+                staged.push((hash, move bytes))
+                let marker = graph.nodes.len().to_u32() + 1u32
+                let tdef = texture_definition(true, hash, "Linear", .None, .None)
+                let tnode = tdef.node.clone()
+                srf_graph_put(mut graph, marker, move tnode)
+                let out_str: str = if pending[pi].2.node.ty == "mix_float" { "alpha" } else { "color" }
+                graph.links.push(ba_scene_graph.ShaderLink {
+                    src: marker
+                    out: out_str
+                    dst: node_id
+                    inlet: "b"
+                })
+            }
+            .None => {}
+        }
+        let closure_opt = std.Option.take(mut pending[pi].2.closure)
+        match closure_opt {
+            .Some(bytes_owned) => {
+                let bytes = bytes_owned
+                if bytes[8u64] >= 1u8 && bytes[8u64] <= 3u8 && ctx.output_type == "ShaderNodeOutputMaterial" && ctx.file.ids("VO").len() > 0u64 {
+                    let binding = ba_core.blend_bridge.volume_grid.binding(scene, ctx.tree_old)
+                    let magic: [u8; 8] = b"BACL0002"
+                    let mi = 0u64
+                    while mi < 8u64 {
+                        bytes[mi] = magic[mi]
+                        mi = mi + 1u64
+                    }
+                    bytes.push_bytes(binding)
+                }
+                let attach_opt = {
+                    let bs: [u8] = bytes.view_of_mut()
+                    ba_core.blend_bridge.shader_closure.attach(mut graph, node_id, mut bs)
+                }
+                let .Some(hash) = attach_opt else {
+                    return .Ok(.None)
+                }
+                staged.push((hash, move bytes))
+            }
+            .None => {}
+        }
+        pi = pi + 1u64
+    }
+    if used_script {
+        ba_core.blend_bridge.osl.prune_and_compact(mut graph)
+    }
+    let emit_ok = match emit_numeric(mut graph) {
+        .Some(_) => { true }
+        .None => { false }
+    }
+    if emit_ok {
+        match ba_scene_graph.MaterialGraph.encode(graph) {
+            .Ok(_) => { return .Ok(.Some(graph)) }
+            .Err(_) => { return .Ok(.None) }
+        }
+    }
+    return .Ok(.None)
+}
+
+pub fn settings(file: ba_blend.Blend, mut scene: ba_scene_graph.Scene, dir: str) -> Result<(), ba_core.Error> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    return settings_with_denoise(file, mut scene, dir, Option<bool>.None)
+}
+
+pub fn settings_with_denoise(
+    file: ba_blend.Blend,
+    mut scene: ba_scene_graph.Scene,
+    dir: str,
+    denoise_use_gpu_override: Option<bool>,
+) -> Result<(), ba_core.Error> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if !std.text.contains(scene.provenance, "\ncycles-v1 ") {
+        let akeys = scene.assets.map.keys()
+        let ai: u64 = 0u64
+        while ai < akeys.len() {
+            let ak = akeys[ai]
+            let drop_asset = false
+            if scene.assets.map.get_view(ak) is .Some(data) {
+                if std.bytes.starts_with(data.view_of(), b"BACYC001") {
+                    drop_asset = true
+                }
+            }
+            if drop_asset {
+                let _ = scene.assets.map.remove(ak)
+            }
+            ai += 1u64
+        }
+        ba_core.blend_bridge.world_settings.apply_with_denoise_use_gpu_override(file, mut scene, denoise_use_gpu_override)?
+        ba_core.blend_bridge.light_settings.apply(file, mut scene)
+        ba_core.blend_bridge.motion_samples.import(file, mut scene, dir)?
+        ba_core.blend_bridge.hair_shape.stage(file, mut scene)
+        ba_core.blend_bridge.shader_normals.stage(file, mut scene)
+        ba_core.blend_bridge.camera_light.stage_camera(file, mut scene)
+        let _ = ba_core.blend_bridge.world_view.stage(file, mut scene)
+        ba_core.blend_bridge.linked_material.stage(file, mut scene, dir)?
+        let _ = ba_core.blend_bridge.linked_shading.stage(file, dir, mut scene)
+    }
+    return .Ok(())
+}
+
+priv fn graph_with_context(
+    file: ba_blend.Blend,
+    tree: ba_blend.NodeTree,
+    mut scene: ba_scene_graph.Scene,
+    dir: str,
+    output_type: str,
+    displacement_method: str,
+    worlds: Option<Map<u64, math.Mat4>>,
+    context: str,
+    mut warnings: Vec<str>,
+    denoise_use_gpu_override: Option<bool>,
+) -> Result<Option<ba_scene_graph.MaterialGraph>, ba_core.Error> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if output_type == "ShaderNodeOutputWorld" {
+        settings_with_denoise(file, mut scene, dir, denoise_use_gpu_override)?
+    }
+    let first_idx = match srf_output_index(tree, output_type) {
+        .Some(i) => { i }
+        .None => { return .Ok(.None) }
+    }
+    let first_active = tree.nodes[first_idx].clone()
+    let libraries = ba_core.blend_bridge.linked_material.Sources.for_tree(file, dir, tree)
+    let flat = libraries.flatten(file, tree, first_active.old)
+    let no_libraries = ba_core.blend_bridge.linked_material.Sources.default()
+    let tree_old: u64 = if flat is .Some(f) { f.tree.old } else { tree.old }
+    let active: ba_blend.Node = if flat is .Some(f) {
+        let idx_opt = srf_output_index(f.tree, output_type)
+        let .Some(idx) = idx_opt else {
+            return .Ok(.None)
+        }
+        f.tree.nodes[idx].clone()
+    } else {
+        let idx_opt = srf_output_index(tree, output_type)
+        let .Some(idx) = idx_opt else {
+            return .Ok(.None)
+        }
+        tree.nodes[idx].clone()
+    }
+    let sources: Sources = if flat is .Some(f) {
+        srf_sources_from(f.tree)
+    } else {
+        srf_sources_from(tree)
+    }
+    let active_name = active.name.clone()
+    let warned_nodes = Set.new<u64>()
+    let staged = Vec.new<([u8; 32], Vec<u8>)>()
+    let surface_root = srf_root(active, sources, "Surface")
+    let volume_root = srf_root(active, sources, "Volume")
+    let has_surface_root = surface_root is .Some(_)
+    let has_volume_root = volume_root is .Some(_)
+    let surface_root_is_volume = false
+    if surface_root is .Some(pair) {
+        surface_root_is_volume = srf_is_volume(pair.0)
+    }
+    let volume_root_ok = false
+    if volume_root is .Some(pair) {
+        volume_root_ok = srf_volume_tree(sources, pair.0)
+    }
+    if has_surface_root && surface_root_is_volume {
+        if surface_root is .Some(pair) {
+            srf_warn_unsupported(mut warnings, mut warned_nodes, context, pair.0, active_name, "Surface")
+        }
+    }
+    if has_volume_root && !volume_root_ok {
+        if volume_root is .Some(pair) {
+            srf_warn_unsupported(mut warnings, mut warned_nodes, context, pair.0, active_name, "Volume")
+        }
+    }
+    let force_osl_runtime = false
+    match std.sys.Env.var("BAKU_FORCE_OSL") {
+        .Some(v) => {
+            if v == "1" || v == "true" || v == "TRUE" {
+                force_osl_runtime = true
+            }
+        }
+        .None => {}
+    }
+    let displacement_root: Option<(ba_blend.Node, ba_blend.Socket)> = if output_type == "ShaderNodeOutputMaterial" {
+        srf_root(active, sources, "Displacement")
+    } else {
+        .None
+    }
+    let ctx = LowerCtx {
+        file: file
+        dir: dir.clone()
+        output_type: output_type.clone()
+        context: context.clone()
+        active_name: move active_name
+        libraries: move libraries
+        no_libraries: move no_libraries
+        flat: move flat
+        sources: move sources
+        tree_old: tree_old
+        force_osl_runtime: force_osl_runtime
+    }
+    let surface_root_f: Option<(ba_blend.Node, ba_blend.Socket)> = match surface_root {
+        .Some(pair) => {
+            if srf_is_volume(pair.0) {
+                .None
+            } else {
+                .Some(pair)
+            }
+        }
+        .None => { .None }
+    }
+    let surface_opt = srf_lower(ctx, surface_root_f, "surface", "bump", false, mut scene, mut staged, mut warnings, mut warned_nodes, worlds)?
+    let volume_opt: Option<ba_scene_graph.MaterialGraph> = .None
+    if has_volume_root && volume_root_ok {
+        match volume_root {
+            .Some(pair) => {
+                volume_opt = srf_lower(ctx, .Some(pair), "surface", "bump", true, mut scene, mut staged, mut warnings, mut warned_nodes, worlds)?
+            }
+            .None => {}
+        }
+    }
+    let displacement_opt: Option<ba_scene_graph.MaterialGraph> = .None
+    if output_type == "ShaderNodeOutputMaterial" {
+        displacement_opt = srf_lower(ctx, displacement_root, "displacement", displacement_method, false, mut scene, mut staged, mut warnings, mut warned_nodes, worlds)?
+    }
+    let result0 = match (surface_opt, volume_opt) {
+        (.Some(surface), .Some(volume)) => {
+            let combined = surface.clone()
+            ba_core.blend_bridge.shader_closure.combine(mut combined, move volume)
+            let enc_ok = match ba_scene_graph.MaterialGraph.encode(combined) {
+                .Ok(_) => { true }
+                .Err(_) => { false }
+            }
+            if enc_ok {
+                combined
+            } else {
+                surface
+            }
+        }
+        (.Some(graph_val), .None) => { graph_val }
+        (.None, .Some(graph_val)) => { graph_val }
+        (.None, .None) => {
+            if output_type == "ShaderNodeOutputMaterial" && !has_surface_root && has_volume_root {
+                let nodes = Vec.new<(u32, ba_scene_graph.ShaderNode)>()
+                let params = Map.new<str, ba_scene_graph.ShaderValue>()
+                params.insert("color", ba_scene_graph.ShaderValue.F3([1.0f32, 1.0f32, 1.0f32]))
+                nodes.push((1u32, ba_scene_graph.ShaderNode {
+                    ty: "transparent_bsdf"
+                    params: move params
+                }))
+                let links = Vec.new<ba_scene_graph.ShaderLink>()
+                links.push(ba_scene_graph.ShaderLink {
+                    src: 1u32
+                    out: "BSDF"
+                    dst: 0u32
+                    inlet: "surface"
+                })
+                ba_scene_graph.MaterialGraph { nodes: move nodes, links: move links }
+            } else if output_type == "ShaderNodeOutputMaterial" && !has_surface_root && !has_volume_root {
+                unlit()
+            } else {
+                return .Ok(.None)
+            }
+        }
+    }
+    let result = match displacement_opt {
+        .Some(displacement) => {
+            let candidate = result0.clone()
+            match ba_core.blend_bridge.shader_closure.displacement(mut candidate, move displacement) {
+                .Some(_) => { candidate }
+                .None => { result0 }
+            }
+        }
+        .None => { result0 }
+    }
+    for entry in move staged {
+        let (hash, bytes) = entry
+        let used = false
+        let ni = 0u64
+        while ni < result.nodes.len() {
+            match result.nodes[ni].1.params.lookup("filename") {
+                .Some(v) => {
+                    match v {
+                        .Asset(h) => {
+                            if h == hash {
+                                used = true
+                                break
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                .None => {}
+            }
+            ni = ni + 1u64
+        }
+        if used {
+            let id16: [u8; 16] = [0u8; 16]
+            let bi = 0u64
+            while bi < 16u64 {
+                id16[bi] = hash[bi]
+                bi = bi + 1u64
+            }
+            if !scene.assets.contains(id16) {
+                scene.assets.insert(id16, move bytes)
+            }
+        }
+    }
+    return .Ok(.Some(result))
+}
+
+pub fn light_graph_with_warnings(
+    file: ba_blend.Blend,
+    tree: ba_blend.NodeTree,
+    mut scene: ba_scene_graph.Scene,
+    dir: str,
+    mut warnings: Vec<str>,
+) -> Result<Option<ba_scene_graph.MaterialGraph>, ba_core.Error> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    return light_graph_with_warnings_with_denoise(file, tree, mut scene, dir, mut warnings, Option<bool>.None)
+}
+
+pub fn light_graph_with_warnings_with_denoise(
+    file: ba_blend.Blend,
+    tree: ba_blend.NodeTree,
+    mut scene: ba_scene_graph.Scene,
+    dir: str,
+    mut warnings: Vec<str>,
+    denoise_use_gpu_override: Option<bool>,
+) -> Result<Option<ba_scene_graph.MaterialGraph>, ba_core.Error> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if !std.text.contains(scene.provenance, "\ncycles-v1 ") {
+        settings_with_denoise(file, mut scene, dir, denoise_use_gpu_override)?
+    }
+    let context = "Light '${tree.name}'"
+    return graph_with_context(file, tree, mut scene, dir, "ShaderNodeOutputLight", "bump", .None, context, mut warnings, denoise_use_gpu_override)
+}
+
+priv fn unlit() -> ba_scene_graph.MaterialGraph {
+    let nodes = Vec.new<(u32, ba_scene_graph.ShaderNode)>()
+    let params = Map.new<str, ba_scene_graph.ShaderValue>()
+    params.insert("color", ba_scene_graph.ShaderValue.F3([0.0f32, 0.0f32, 0.0f32]))
+    params.insert("strength", ba_scene_graph.ShaderValue.F32(0.0f32))
+    nodes.push((1u32, ba_scene_graph.ShaderNode {
+        ty: "emission"
+        params: move params
+    }))
+    let links = Vec.new<ba_scene_graph.ShaderLink>()
+    links.push(ba_scene_graph.ShaderLink {
+        src: 1u32
+        out: "emission"
+        dst: 0u32
+        inlet: "surface"
+    })
+    return ba_scene_graph.MaterialGraph { nodes: move nodes, links: move links }
+}
+
+pub fn material_with_context(
+    blend: ba_blend.Blend,
+    m: ba_blend.Material,
+    mut scene: ba_scene_graph.Scene,
+    base: str,
+    worlds: Option<Map<u64, math.Mat4>>,
+    defer_stage: bool,
+    mut warnings: Vec<str>,
+) -> Result<ba_scene_graph.MaterialGraph, ba_core.Error> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    return material_with_context_with_denoise(blend, m, mut scene, base, worlds, defer_stage, mut warnings, Option<bool>.None)
+}
+
+pub fn material_with_context_with_denoise(
+    blend: ba_blend.Blend,
+    m: ba_blend.Material,
+    mut scene: ba_scene_graph.Scene,
+    base: str,
+    worlds: Option<Map<u64, math.Mat4>>,
+    defer_stage: bool,
+    mut warnings: Vec<str>,
+    denoise_use_gpu_override: Option<bool>,
+) -> Result<ba_scene_graph.MaterialGraph, ba_core.Error> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if scene.materials.is_empty() {
+        settings_with_denoise(blend, mut scene, base, denoise_use_gpu_override)?
+    }
+    return material_graph_with_context(blend, m, mut scene, base, worlds, defer_stage, mut warnings, denoise_use_gpu_override)
+}
+
+pub fn lower(
+    blend: ba_blend.Blend,
+    m: ba_blend.Material,
+    mut scene: ba_scene_graph.Scene,
+    base: str,
+) -> Result<ba_scene_graph.MaterialGraph, ba_core.Error> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let warnings = Vec.new<str>()
+    return material_with_context(blend, m, mut scene, base, .None, false, mut warnings)
+}
+
+priv fn displacement_method(blend: ba_blend.Blend, m: ba_blend.Material) -> str {
+    let value: i64 = 0i64
+    let found = false
+    match blend.get(m.old) {
+        .Some(id) => {
+            match id.field("displacement_method") {
+                .Some(field) => {
+                    value = field.int("")
+                    found = true
+                }
+                .None => {}
+            }
+            if !found {
+                let keys: [str; 2] = ["id.system_properties", "id.properties"]
+                let ki = 0u64
+                while ki < 2u64 && !found {
+                    match id.follow(keys[ki]) {
+                        .Some(root) => {
+                            if root.ty == "IDProperty" && root.int("type") == 6i64 {
+                                let group_list = root.list("data.group")
+                                let group_opt: Option<ba_blend.Value> = .None
+                                let gi = 0u64
+                                while gi < group_list.len() {
+                                    let p = group_list[gi]
+                                    if p.ty == "IDProperty" && p.int("type") == 6i64 && p.string("name") == "cycles" {
+                                        group_opt = .Some(p)
+                                        break
+                                    }
+                                    gi = gi + 1u64
+                                }
+                                if group_opt is .Some(group) {
+                                    let prop_list = group.list("data.group")
+                                    let pi = 0u64
+                                    while pi < prop_list.len() {
+                                        let p = prop_list[pi]
+                                        if p.ty == "IDProperty" && p.string("name") == "displacement_method" {
+                                            value = p.int("data.val")
+                                            found = true
+                                            break
+                                        }
+                                        pi = pi + 1u64
+                                    }
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                    ki = ki + 1u64
+                }
+            }
+        }
+        .None => {}
+    }
+    if value == 1i64 {
+        return "true"
+    }
+    if value == 2i64 {
+        return "both"
+    }
+    return "bump"
+}
+
+pub fn material_graph(
+    blend: ba_blend.Blend,
+    m: ba_blend.Material,
+    mut scene: ba_scene_graph.Scene,
+    base: str,
+) -> Result<ba_scene_graph.MaterialGraph, ba_core.Error> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let warnings = Vec.new<str>()
+    return material_graph_with_context(blend, m, mut scene, base, .None, false, mut warnings, Option<bool>.None)
+}
+
+priv fn material_graph_with_context(
+    blend: ba_blend.Blend,
+    m: ba_blend.Material,
+    mut scene: ba_scene_graph.Scene,
+    base: str,
+    worlds: Option<Map<u64, math.Mat4>>,
+    defer_stage: bool,
+    mut warnings: Vec<str>,
+    denoise_use_gpu_override: Option<bool>,
+) -> Result<ba_scene_graph.MaterialGraph, ba_core.Error> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let subversion: i64 = 0i64
+    let globs = blend.ids("GLOB")
+    if globs.len() > 0u64 {
+        subversion = globs[0u64].int("subversion")
+    }
+    let versioned = m.use_nodes || blend.header.version > 500u16 || (blend.header.version == 500u16 && subversion >= 81i64)
+    if m.node_tree is .Some(tree) {
+        let tree_old = tree.old
+        let context = "Material '${m.name}'"
+        let method = displacement_method(blend, m)
+        let graph_opt = graph_with_context(blend, tree, mut scene, base, "ShaderNodeOutputMaterial", method, worlds, context, mut warnings, denoise_use_gpu_override)?
+        match graph_opt {
+            .Some(graph_val) => {
+                let graph = graph_val
+                let unlit_g = unlit()
+                let same_unlit = srf_graph_eq(graph, unlit_g)
+                if versioned || !same_unlit {
+                    if !defer_stage {
+                        ba_core.blend_bridge.shader_attributes.stage(blend, m, mut graph, mut scene)
+                    }
+                    let needs_import = false
+                    let ni = 0u64
+                    while ni < graph.nodes.len() {
+                        match graph.nodes[ni].1.params.lookup("filename") {
+                            .Some(v) => {
+                                match v {
+                                    .Asset(h) => {
+                                        let id16: [u8; 16] = [0u8; 16]
+                                        let bi = 0u64
+                                        while bi < 16u64 {
+                                            id16[bi] = h[bi]
+                                            bi = bi + 1u64
+                                        }
+                                        match scene.assets.lookup(id16) {
+                                            .Some(bytes) => {
+                                                if std.bytes.starts_with(bytes.view_of(), b"BACL0002") {
+                                                    needs_import = true
+                                                    break
+                                                }
+                                            }
+                                            .None => {}
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                        ni = ni + 1u64
+                    }
+                    if needs_import {
+                        let binding = ba_core.blend_bridge.volume_grid.binding(scene, tree_old)
+                        ba_core.blend_bridge.volume_grid.import(blend, m, mut scene, base, binding)?
+                    }
+                    return .Ok(graph)
+                }
+            }
+            .None => {}
+        }
+    }
+    let color: [f32; 3] = [m.base_color[0], m.base_color[1], m.base_color[2]]
+    let graph = ba_scene_graph.MaterialGraph.principled(color)
+    let _ = srf_graph_set_param(mut graph, 1u32, "metallic", ba_scene_graph.ShaderValue.F32(m.metallic))
+    let _ = srf_graph_set_param(mut graph, 1u32, "roughness", ba_scene_graph.ShaderValue.F32(m.roughness))
+    return .Ok(graph)
+}
+
+pub fn add_medium(
+    mut graph: ba_scene_graph.MaterialGraph,
+    mut assets: ba_scene_graph.AssetIndex,
+    absorption: [f32; 3],
+    scatter: [f32; 3],
+    anisotropy: f32,
+) -> Result<(), ba_core.Error> {
+    let density: f32 = 0.0f32
+    let i = 0u64
+    while i < 3u64 {
+        let d = scatter[i] + absorption[i]
+        if d > density {
+            density = d
+        }
+        i = i + 1u64
+    }
+    if density == 0.0f32 {
+        return .Ok(())
+    }
+    let color: [f32; 3] = [scatter[0] / density, scatter[1] / density, scatter[2] / density]
+    let tint: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    let ti = 0u64
+    while ti < 3u64 {
+        let rest = density - scatter[ti]
+        if rest > 0.0f32 {
+            let ratio = absorption[ti] / rest
+            let clamped = if ratio < 1.0f32 { ratio } else { 1.0f32 }
+            let one_minus = 1.0f32 - clamped
+            tint[ti] = ba_core.powi_f32(one_minus, 2i32)
+        } else {
+            tint[ti] = 1.0f32
+        }
+        ti = ti + 1u64
+    }
+    let volume = medium(mut assets, color, tint, density, anisotropy, .None)?
+    ba_core.blend_bridge.shader_closure.combine(mut graph, move volume)
+    return .Ok(())
+}
+
+pub fn add_smoke(
+    mut scene: ba_scene_graph.Scene,
+    id: [u8; 16],
+    name: str,
+    move bytes: Vec<u8>,
+    color: [f32; 3],
+    density: f32,
+    anisotropy: f32,
+) -> Result<(), ba_core.Error> {
+    return add_smoke_ex(mut scene, id, name, move bytes, color, density, anisotropy, 0.0f32, [1.0f32, 1.0f32, 1.0f32], 0.0f32, [1.0f32, 1.0f32, 1.0f32], 1000.0f32)
+}
+
+pub fn add_smoke_ex(
+    mut scene: ba_scene_graph.Scene,
+    id: [u8; 16],
+    name: str,
+    move bytes: Vec<u8>,
+    color: [f32; 3],
+    density: f32,
+    anisotropy: f32,
+    emission_strength: f32,
+    emission_color: [f32; 3],
+    blackbody_intensity: f32,
+    blackbody_tint: [f32; 3],
+    temperature: f32,
+) -> Result<(), ba_core.Error> {
+    let key = ba_core.blend_bridge.volume_grid.binding(scene, std.bytes.load_u64_le(id, 8u64))
+    let bbytes = Vec.new<u8>()
+    bbytes.push_bytes(b"BACL0002")
+    bbytes.push_u32_le(3u32)
+    let i = 0u64
+    while i < 3u64 {
+        bbytes.push_bytes(ba_core.blend_bridge.geometry.color_bytes(color[i]))
+        i = i + 1u64
+    }
+    bbytes.push_bytes(ba_core.blend_bridge.geometry.color_bytes(anisotropy))
+    bbytes.push_bytes(ba_core.blend_bridge.geometry.color_bytes(emission_strength))
+    bbytes.push_bytes(ba_core.blend_bridge.geometry.color_bytes(blackbody_intensity))
+    bbytes.push_bytes(ba_core.blend_bridge.geometry.color_bytes(temperature))
+    let zi = 0u64
+    while zi < 3u64 {
+        bbytes.push_bytes(ba_core.blend_bridge.geometry.color_bytes(0.0f32))
+        zi = zi + 1u64
+    }
+    let ei = 0u64
+    while ei < 3u64 {
+        bbytes.push_bytes(ba_core.blend_bridge.geometry.color_bytes(emission_color[ei]))
+        ei = ei + 1u64
+    }
+    let bi = 0u64
+    while bi < 3u64 {
+        bbytes.push_bytes(ba_core.blend_bridge.geometry.color_bytes(blackbody_tint[bi]))
+        bi = bi + 1u64
+    }
+    bbytes.push_u32_le(7u32)
+    bbytes.push_bytes(b"density")
+    bbytes.push_u32_le(0u32)
+    bbytes.push_u32_le(11u32)
+    bbytes.push_bytes(b"temperature")
+    bbytes.push_bytes(key)
+    let vol_nodes = Vec.new<(u32, ba_scene_graph.ShaderNode)>()
+    let params = Map.new<str, ba_scene_graph.ShaderValue>()
+    params.insert("strength", ba_scene_graph.ShaderValue.F32(density))
+    vol_nodes.push((1u32, ba_scene_graph.ShaderNode {
+        ty: "emission"
+        params: move params
+    }))
+    let vol_links = Vec.new<ba_scene_graph.ShaderLink>()
+    vol_links.push(ba_scene_graph.ShaderLink {
+        src: 1u32
+        out: "emission"
+        dst: 0u32
+        inlet: "surface"
+    })
+    let volume = ba_scene_graph.MaterialGraph { nodes: move vol_nodes, links: move vol_links }
+    let attach_opt = {
+        let bs: [u8] = bbytes.view_of_mut()
+        ba_core.blend_bridge.shader_closure.attach(mut volume, 1u32, mut bs)
+    }
+    match attach_opt {
+        .Some(_) => {}
+        .None => { return .Err(ba_core.err("invalid smoke/fire volume medium")) }
+    }
+    let parts = Vec.new<Vec<u8>>()
+    parts.push(move bbytes)
+    let _ = ba_core.lift_bsg(ba_scene_graph.AssetIndex.intern_encoded(mut scene.assets, parts))?
+    scene.materials.insert(ba_scene_graph.id_to_key(id), move volume)
+    let gen = ba_core.blend_bridge.volume_grid.generated(move bytes, name, key)?
+    scene.assets.insert(id, move gen)
+    return .Ok(())
+}
+
+priv fn medium(
+    mut assets: ba_scene_graph.AssetIndex,
+    color: [f32; 3],
+    tint: [f32; 3],
+    density: f32,
+    anisotropy: f32,
+    binding: Option<[u8; 32]>,
+) -> Result<ba_scene_graph.MaterialGraph, ba_core.Error> {
+    let bytes = Vec.new<u8>()
+    bytes.push_bytes(b"BACL0001")
+    bytes.push_u32_le(3u32)
+    let ci = 0u64
+    while ci < 3u64 {
+        bytes.push_bytes(ba_core.blend_bridge.geometry.color_bytes(color[ci]))
+        ci = ci + 1u64
+    }
+    bytes.push_bytes(ba_core.blend_bridge.geometry.color_bytes(anisotropy))
+    bytes.push_bytes(ba_core.blend_bridge.geometry.color_bytes(0.0f32))
+    bytes.push_bytes(ba_core.blend_bridge.geometry.color_bytes(0.0f32))
+    bytes.push_bytes(ba_core.blend_bridge.geometry.color_bytes(1000.0f32))
+    let ti = 0u64
+    while ti < 3u64 {
+        bytes.push_bytes(ba_core.blend_bridge.geometry.color_bytes(tint[ti]))
+        ti = ti + 1u64
+    }
+    let oi = 0u64
+    while oi < 6u64 {
+        bytes.push_bytes(ba_core.blend_bridge.geometry.color_bytes(1.0f32))
+        oi = oi + 1u64
+    }
+    match binding {
+        .Some(key) => {
+            let magic: [u8; 8] = b"BACL0002"
+            let mi = 0u64
+            while mi < 8u64 {
+                bytes[mi] = magic[mi]
+                mi = mi + 1u64
+            }
+            bytes.push_u32_le(7u32)
+            bytes.push_bytes(b"density")
+            let zeros: [u8; 8] = [0u8; 8]
+            bytes.push_bytes(zeros)
+            bytes.push_bytes(key)
+        }
+        .None => {
+            let zeros: [u8; 12] = [0u8; 12]
+            bytes.push_bytes(zeros)
+        }
+    }
+    let vol_nodes = Vec.new<(u32, ba_scene_graph.ShaderNode)>()
+    let params = Map.new<str, ba_scene_graph.ShaderValue>()
+    params.insert("strength", ba_scene_graph.ShaderValue.F32(density))
+    vol_nodes.push((1u32, ba_scene_graph.ShaderNode {
+        ty: "emission"
+        params: move params
+    }))
+    let vol_links = Vec.new<ba_scene_graph.ShaderLink>()
+    vol_links.push(ba_scene_graph.ShaderLink {
+        src: 1u32
+        out: "emission"
+        dst: 0u32
+        inlet: "surface"
+    })
+    let volume = ba_scene_graph.MaterialGraph { nodes: move vol_nodes, links: move vol_links }
+    let attach_opt = {
+        let bs: [u8] = bytes.view_of_mut()
+        ba_core.blend_bridge.shader_closure.attach(mut volume, 1u32, mut bs)
+    }
+    match attach_opt {
+        .Some(_) => {}
+        .None => { return .Err(ba_core.err("invalid medium")) }
+    }
+    let parts = Vec.new<Vec<u8>>()
+    parts.push(move bytes)
+    let _ = ba_core.lift_bsg(ba_scene_graph.AssetIndex.intern_encoded(mut assets, parts))?
+    return .Ok(volume)
+}
+
+pub fn world(w: ba_blend.World, mut scene: ba_scene_graph.Scene) -> Result<(), ba_core.Error> {
+    let nodes = Vec.new<(u32, ba_scene_graph.ShaderNode)>()
+    let params = Map.new<str, ba_scene_graph.ShaderValue>()
+    params.insert("color", ba_scene_graph.ShaderValue.F3(w.color))
+    params.insert("strength", ba_scene_graph.ShaderValue.F32(1.0f32))
+    nodes.push((1u32, ba_scene_graph.ShaderNode {
+        ty: "background_shader"
+        params: move params
+    }))
+    let links = Vec.new<ba_scene_graph.ShaderLink>()
+    links.push(ba_scene_graph.ShaderLink {
+        src: 1u32
+        out: "background"
+        dst: 0u32
+        inlet: "surface"
+    })
+    let graph = ba_scene_graph.MaterialGraph { nodes: move nodes, links: move links }
+    let shader = ba_core.lift_bsg(ba_scene_graph.Resources.material(mut scene.resources, graph))?
+    scene.world.shader = shader
+    return .Ok(())
+}
+
+pub fn world_with_warnings(
+    blend: ba_blend.Blend,
+    w: ba_blend.World,
+    mut scene: ba_scene_graph.Scene,
+    base: str,
+    mut warnings: Vec<str>,
+) -> Result<(), ba_core.Error> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    return world_with_warnings_with_denoise(blend, w, mut scene, base, mut warnings, Option<bool>.None)
+}
+
+pub fn world_with_warnings_with_denoise(
+    blend: ba_blend.Blend,
+    w: ba_blend.World,
+    mut scene: ba_scene_graph.Scene,
+    base: str,
+    mut warnings: Vec<str>,
+    denoise_use_gpu_override: Option<bool>,
+) -> Result<(), ba_core.Error> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    match blend.get(w.old) {
+        .Some(world_val) => {
+            match world_val.follow("nodetree") {
+                .Some(tree_val) => {
+                    if tree_val.ty == "bNodeTree" {
+                        let tree = ba_blend.NodeTree.from_value(tree_val)
+                        let frame = scene.frame.to_f32() + scene.subframe
+                        ba_core.blend_bridge.animation.sample_node_tree(blend, tree_val, frame, mut tree)
+                        let context = "World '${w.name}'"
+                        let graph_opt = graph_with_context(blend, tree, mut scene, base, "ShaderNodeOutputWorld", "bump", .None, context, mut warnings, denoise_use_gpu_override)?
+                        match graph_opt {
+                            .Some(graph) => {
+                                let shader = ba_core.lift_bsg(ba_scene_graph.Resources.material(mut scene.resources, graph))?
+                                scene.world.shader = shader
+                                return .Ok(())
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    return world(w, mut scene)
+}
+
+pub fn fresh(
+    name: str,
+    graph: ba_scene_graph.MaterialGraph,
+) -> Result<ba_blend.WriterShader, ba_core.Error> {
+    let bsdf_idx: Option<u64> = .None
+    let ni = 0u64
+    while ni < graph.nodes.len() {
+        if graph.nodes[ni].1.ty == "principled_bsdf" {
+            bsdf_idx = .Some(ni)
+            break
+        }
+        ni = ni + 1u64
+    }
+    let .Some(bsdf_index) = bsdf_idx else {
+        return .Err(ba_core.err("expected principled material"))
+    }
+    let bsdf = graph.nodes[bsdf_index].1.clone()
+    let shader = ba_blend.WriterShader.default()
+    shader.name = name.clone()
+    shader.bump_strength = 0.0f32
+    match bsdf.params.lookup("base_color") {
+        .Some(v) => {
+            match v {
+                .F3(c) => { shader.base_color = [c[0], c[1], c[2], 1.0f32] }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+    let i = 0u64
+    while i < graph.nodes.len() {
+        let nty = graph.nodes[i].1.ty.clone()
+        let entries = graph.nodes[i].1.params.entries()
+        let ei = 0u64
+        while ei < entries.len() {
+            let key = entries[ei].0.clone()
+            let value = entries[ei].1.clone()
+            match value {
+                .F32(v) => {
+                    if nty == "principled_bsdf" {
+                        if key == "roughness" {
+                            shader.roughness = v
+                        } else if key == "metallic" {
+                            shader.metallic = v
+                        } else if key == "alpha" {
+                            let bc = shader.base_color
+                            shader.base_color = [bc[0], bc[1], bc[2], v]
+                        }
+                    } else if nty == "noise_texture" {
+                        if key == "scale" {
+                            shader.noise_scale = v
+                        }
+                    } else if nty == "bump" {
+                        if key == "strength" {
+                            shader.bump_strength = v
+                        }
+                    }
+                }
+                _ => {}
+            }
+            ei = ei + 1u64
+        }
+        i = i + 1u64
+    }
+    return .Ok(shader)
+}
+
+priv fn srf_blend_get(view: ba_blend.Blend, old: u64) -> Option<ba_blend.Value> from { view } {
+    return ba_blend.Blend.get(view, old)
+}
+
+priv enum PatchEdit {
+    BaseColor([f32; 4])
+    Field(u64, u64, u64, Vec<f32>)
+}
+
+priv fn srf_value_f3(v: ba_scene_graph.ShaderValue) -> Option<[f32; 3]> {
+    match v.clone() {
+        .F3(c) => { return .Some([c[0], c[1], c[2]]) }
+        _ => { return .None }
+    }
+}
+
+priv fn srf_bsdf_socket(name: str) -> Option<str> {
+    if name == "base_color" { return .Some("Base Color") }
+    if name == "metallic" { return .Some("Metallic") }
+    if name == "roughness" { return .Some("Roughness") }
+    if name == "ior" { return .Some("IOR") }
+    if name == "alpha" { return .Some("Alpha") }
+    if name == "emission_color" { return .Some("Emission Color") }
+    if name == "emission_strength" { return .Some("Emission Strength") }
+    if name == "transmission" { return .Some("Transmission Weight") }
+    if name == "coat" { return .Some("Coat Weight") }
+    if name == "normal" { return .Some("Normal") }
+    return .None
+}
+
+priv fn srf_patch_edit(
+    blend: ba_blend.BlendOwned,
+    old: u64,
+    node_ty: str,
+    name: str,
+    value: ba_scene_graph.ShaderValue,
+) -> Result<PatchEdit, ba_core.Error> {
+    let material = match srf_blend_get(ba_blend.BlendOwned.as_view(blend), old) {
+        .Some(m) => { m }
+        .None => { return .Err(ba_core.err("missing material")) }
+    }
+    let alpha = material.float("a")
+    let tree_opt = material.follow("nodetree")
+    if tree_opt is .None {
+        if name == "base_color" {
+            match srf_value_f3(value) {
+                .Some(c) => { return .Ok(.BaseColor([c[0], c[1], c[2], alpha])) }
+                .None => {}
+            }
+        }
+        return .Err(ba_core.err("missing node tree"))
+    }
+    let .Some(tree) = tree_opt else {
+        return .Err(ba_core.err("missing node tree"))
+    }
+    let node_list = tree.list("nodes")
+    let gi = 0u64
+    while gi < node_list.len() {
+        if node_list[gi].string("idname") == "ShaderNodeGroup" {
+            return .Err(ba_core.err("editing a group-derived graph requires a fresh export"))
+        }
+        gi = gi + 1u64
+    }
+    let node_type: str = ""
+    let sock_name: str = ""
+    if node_ty == "principled_bsdf" {
+        node_type = "ShaderNodeBsdfPrincipled"
+        match srf_bsdf_socket(name) {
+            .Some(s) => { sock_name = s }
+            .None => { return .Err(ba_core.err("unsupported material edit")) }
+        }
+    } else if node_ty == "noise_texture" {
+        node_type = "ShaderNodeTexNoise"
+        if name == "scale" {
+            sock_name = "Scale"
+        } else if name == "detail" {
+            sock_name = "Detail"
+        } else if name == "roughness" {
+            sock_name = "Roughness"
+        } else {
+            return .Err(ba_core.err("unsupported ${node_ty} socket edit: ${name}"))
+        }
+    } else if node_ty == "bump" {
+        node_type = "ShaderNodeBump"
+        if name == "strength" {
+            sock_name = "Strength"
+        } else if name == "height" {
+            sock_name = "Height"
+        } else {
+            return .Err(ba_core.err("unsupported ${node_ty} socket edit: ${name}"))
+        }
+    } else {
+        return .Err(ba_core.err("unsupported ${node_ty} socket edit: ${name}"))
+    }
+    let target_node: Option<ba_blend.Value> = .None
+    let count = 0u64
+    let ti = 0u64
+    while ti < node_list.len() {
+        if node_list[ti].string("idname") == node_type {
+            if count == 0u64 {
+                target_node = .Some(node_list[ti])
+            }
+            count = count + 1u64
+        }
+        ti = ti + 1u64
+    }
+    if count == 0u64 {
+        return .Err(ba_core.err("missing shader node"))
+    }
+    if count > 1u64 {
+        return .Err(ba_core.err("ambiguous shader node ${node_type}"))
+    }
+    let .Some(target_node_val) = target_node else {
+        return .Err(ba_core.err("missing shader node"))
+    }
+    let inputs = target_node_val.list("inputs")
+    let socket_opt: Option<ba_blend.Value> = .None
+    let si = 0u64
+    while si < inputs.len() {
+        if inputs[si].string("name") == sock_name {
+            socket_opt = .Some(inputs[si])
+            break
+        }
+        si = si + 1u64
+    }
+    let .Some(socket) = socket_opt else {
+        return .Err(ba_core.err("missing socket"))
+    }
+    let links = tree.list("links")
+    let li = 0u64
+    while li < links.len() {
+        if links[li].ptr("tosock") == socket.old {
+            return .Err(ba_core.err("editing a linked shader input requires a fresh export"))
+        }
+        li = li + 1u64
+    }
+    if name == "base_color" {
+        match srf_value_f3(value) {
+            .Some(c) => { return .Ok(.BaseColor([c[0], c[1], c[2], alpha])) }
+            .None => {}
+        }
+    }
+    let target = match socket.follow("default_value") {
+        .Some(t) => { t }
+        .None => { return .Err(ba_core.err("missing socket data")) }
+    }
+    let field = match target.field("value") {
+        .Some(f) => { f }
+        .None => { return .Err(ba_core.err("missing socket value")) }
+    }
+    let vals = Vec.new<f32>()
+    match value.clone() {
+        .F32(v) => { vals.push(v) }
+        .F3(c) => {
+            vals.push(c[0])
+            vals.push(c[1])
+            vals.push(c[2])
+        }
+        _ => { return .Err(ba_core.err("unsupported edit")) }
+    }
+    if field.data.len() < vals.len() * 4u64 {
+        return .Err(ba_core.err("invalid socket layout"))
+    }
+    return .Ok(.Field(old, target.old, field.offset, move vals))
+}
+
+pub fn patch(
+    mut blend: ba_blend.BlendOwned,
+    old: u64,
+    before: ba_scene_graph.MaterialGraph,
+    after: ba_scene_graph.MaterialGraph,
+) -> Result<(), ba_core.Error> {
+    if !srf_graph_eq_links_and_keys(before, after) {
+        return .Err(ba_core.err("changing shader links requires a fresh export"))
+    }
+    let order = Vec.new<u64>()
+    let oi = 0u64
+    while oi < after.nodes.len() {
+        order.push(oi)
+        oi = oi + 1u64
+    }
+    order.sort_by { a, b => srf_cmp_u32(after.nodes[a].0, after.nodes[b].0) }
+    let oi2 = 0u64
+    while oi2 < order.len() {
+        let idx = order[oi2]
+        let node_id = after.nodes[idx].0
+        let node = after.nodes[idx].1.clone()
+        let prior_opt = srf_graph_get(before, node_id)
+        let .Some(prior) = prior_opt else {
+            return .Err(ba_core.err("missing prior node"))
+        }
+        if node.ty != prior.ty || !srf_map_keys_eq(node.params, prior.params) {
+            return .Err(ba_core.err("changing node types requires a fresh export"))
+        }
+        let entries = node.params.entries()
+        entries.sort_by { a, b =>
+            if a.0 < b.0 {
+                Ordering.Less
+            } else if a.0 > b.0 {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        }
+        let ei = 0u64
+        while ei < entries.len() {
+            let name = entries[ei].0.clone()
+            let value = entries[ei].1.clone()
+            let prior_val = prior.params.lookup(name)
+            let same = match prior_val {
+                .Some(pv) => { srf_value_eq(value, pv) }
+                .None => { false }
+            }
+            if !same {
+                match srf_patch_edit(blend, old, node.ty, name, value) {
+                    .Ok(.BaseColor(rgba)) => {
+                        let _ = ba_core.lift_blend(ba_blend.BlendOwned.set_base_color(mut blend, old, rgba))?
+                    }
+                    .Ok(.Field(owner, target_old, offset, vals)) => {
+                        let _ = ba_core.lift_blend(ba_blend.BlendOwned.patch_in(mut blend, owner, target_old, offset, vals.view_of()))?
+                    }
+                    .Err(e) => { return .Err(e) }
+                }
+            }
+            ei = ei + 1u64
+        }
+        oi2 = oi2 + 1u64
+    }
+    return .Ok(())
+}
+
+priv fn srf_cmp_u32(a: u32, b: u32) -> Ordering {
+    if a < b { return Ordering.Less }
+    if a > b { return Ordering.Greater }
+    return Ordering.Equal
+}
+
+priv fn srf_value_eq(a: ba_scene_graph.ShaderValue, b: ba_scene_graph.ShaderValue) -> bool {
+    match a.clone() {
+        .Bool(x) => {
+            match b.clone() {
+                .Bool(y) => { return x == y }
+                _ => { return false }
+            }
+        }
+        .I32(x) => {
+            match b.clone() {
+                .I32(y) => { return x == y }
+                _ => { return false }
+            }
+        }
+        .U32(x) => {
+            match b.clone() {
+                .U32(y) => { return x == y }
+                _ => { return false }
+            }
+        }
+        .F32(x) => {
+            match b.clone() {
+                .F32(y) => { return x == y }
+                _ => { return false }
+            }
+        }
+        .F2(x) => {
+            match b.clone() {
+                .F2(y) => { return x[0] == y[0] && x[1] == y[1] }
+                _ => { return false }
+            }
+        }
+        .F3(x) => {
+            match b.clone() {
+                .F3(y) => { return x[0] == y[0] && x[1] == y[1] && x[2] == y[2] }
+                _ => { return false }
+            }
+        }
+        .Enum(x) => {
+            match b.clone() {
+                .Enum(y) => { return x == y }
+                _ => { return false }
+            }
+        }
+        .Str(x) => {
+            match b.clone() {
+                .Str(y) => { return x == y }
+                _ => { return false }
+            }
+        }
+        .Affine(x) => {
+            match b.clone() {
+                .Affine(y) => {
+                    let i = 0u64
+                    while i < 12u64 {
+                        if x[i] != y[i] {
+                            return false
+                        }
+                        i = i + 1u64
+                    }
+                    return true
+                }
+                _ => { return false }
+            }
+        }
+        .Asset(x) => {
+            match b.clone() {
+                .Asset(y) => {
+                    let i = 0u64
+                    while i < 32u64 {
+                        if x[i] != y[i] {
+                            return false
+                        }
+                        i = i + 1u64
+                    }
+                    return true
+                }
+                _ => { return false }
+            }
+        }
+        .Array(x) => {
+            match b.clone() {
+                .Array(y) => {
+                    let i = 0u64
+                    while i < 32u64 {
+                        if x[i] != y[i] {
+                            return false
+                        }
+                        i = i + 1u64
+                    }
+                    return true
+                }
+                _ => { return false }
+            }
+        }
+        .U64(x) => {
+            match b.clone() {
+                .U64(y) => { return x == y }
+                _ => { return false }
+            }
+        }
+    }
+    return false
+}
+
+priv fn srf_map_keys_eq(a: Map<str, ba_scene_graph.ShaderValue>, b: Map<str, ba_scene_graph.ShaderValue>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let keys = a.keys_view()
+    let i = 0u64
+    while i < keys.len() {
+        let key = keys[i].clone()
+        if !b.contains_str(key) {
+            return false
+        }
+        i = i + 1u64
+    }
+    return true
+}
+
+priv fn srf_params_eq(a: Map<str, ba_scene_graph.ShaderValue>, b: Map<str, ba_scene_graph.ShaderValue>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let keys = a.keys_view()
+    let i = 0u64
+    while i < keys.len() {
+        let key = keys[i].clone()
+        let av_opt = a.lookup(key)
+        let bv_opt = b.lookup(key)
+        match av_opt {
+            .Some(av) => {
+                match bv_opt {
+                    .Some(bv) => {
+                        if !srf_value_eq(av, bv) {
+                            return false
+                        }
+                    }
+                    .None => { return false }
+                }
+            }
+            .None => { return false }
+        }
+        i = i + 1u64
+    }
+    return true
+}
+
+priv fn srf_node_eq(a: ba_scene_graph.ShaderNode, b: ba_scene_graph.ShaderNode) -> bool {
+    if a.ty != b.ty {
+        return false
+    }
+    return srf_params_eq(a.params, b.params)
+}
+
+priv fn srf_link_eq(a: ba_scene_graph.ShaderLink, b: ba_scene_graph.ShaderLink) -> bool {
+    return a.src == b.src && a.out == b.out && a.dst == b.dst && a.inlet == b.inlet
+}
+
+priv fn srf_links_eq(a: Vec<ba_scene_graph.ShaderLink>, b: Vec<ba_scene_graph.ShaderLink>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if !srf_link_eq(a[i], b[i]) {
+            return false
+        }
+        i = i + 1u64
+    }
+    return true
+}
+
+priv fn srf_graph_eq(a: ba_scene_graph.MaterialGraph, b: ba_scene_graph.MaterialGraph) -> bool {
+    if !srf_links_eq(a.links, b.links) {
+        return false
+    }
+    if a.nodes.len() != b.nodes.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.nodes.len() {
+        let id = a.nodes[i].0
+        let bnode_opt = srf_graph_get(b, id)
+        match bnode_opt {
+            .Some(bnode) => {
+                if !srf_node_eq(a.nodes[i].1, bnode) {
+                    return false
+                }
+            }
+            .None => { return false }
+        }
+        i = i + 1u64
+    }
+    return true
+}
+
+priv fn srf_graph_eq_links_and_keys(a: ba_scene_graph.MaterialGraph, b: ba_scene_graph.MaterialGraph) -> bool {
+    if !srf_links_eq(a.links, b.links) {
+        return false
+    }
+    let ka = Vec.new<u32>()
+    let kb = Vec.new<u32>()
+    let i = 0u64
+    while i < a.nodes.len() {
+        ka.push(a.nodes[i].0)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < b.nodes.len() {
+        kb.push(b.nodes[i].0)
+        i = i + 1u64
+    }
+    if ka.len() != kb.len() {
+        return false
+    }
+    ka.sort_by { x, y => srf_cmp_u32(x, y) }
+    kb.sort_by { x, y => srf_cmp_u32(x, y) }
+    i = 0u64
+    while i < ka.len() {
+        if ka[i] != kb[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    return true
+}

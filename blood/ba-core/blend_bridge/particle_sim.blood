@@ -1,0 +1,3448 @@
+namespace ba_core.blend_bridge.particle_sim
+
+//! Deterministic Blender 5.3 emitter particle simulation and `PTCache` reader.
+//!
+//! Supports embedded `PTCacheMem` and disk `.bphys` particle caches (with
+//! sparse index buffers, zstd compression and frame interpolation), as well as
+//! deterministic sequential Newtonian simulation matching Blender 5.3's
+//! `psys_get_birth_coords`, `basic_integrate`, `basic_force_cb` and
+//! `basic_rotate`.
+
+pub const PARS_DEAD: i64 = 1i64
+pub const PARS_UNBORN: i64 = 2i64
+pub const PARS_ALIVE: i64 = 3i64
+pub const PARS_DYING: i64 = 4i64
+
+priv const PARS_UNEXIST: i64 = 1i64 << 0i64
+
+priv const PART_UNBORN: i64 = 1i64 << 5i64
+priv const PART_DIED: i64 = 1i64 << 6i64
+priv const PART_TRAND: i64 = 1i64 << 7i64
+priv const PART_EDISTR: i64 = 1i64 << 8i64
+priv const PART_ROTATIONS: i64 = 1i64 << 9i64
+priv const PART_ROT_DYN: i64 = 1i64 << 14i64
+priv const PART_SIZEMASS: i64 = 1i64 << 16i64
+priv const PART_GRID_HEXAGONAL: i64 = 1i64 << 24i64
+priv const PART_GRID_INVERT: i64 = 1i64 << 26i64
+
+priv const PART_FROM_VERT: i64 = 0i64
+priv const PART_FROM_FACE: i64 = 1i64
+priv const PART_FROM_VOLUME: i64 = 2i64
+
+priv const PART_DISTR_JIT: i64 = 0i64
+priv const PART_DISTR_RAND: i64 = 1i64
+priv const PART_DISTR_GRID: i64 = 2i64
+
+priv const PART_PHYS_NO: i64 = 0i64
+priv const PART_PHYS_NEWTON: i64 = 1i64
+
+priv const PART_INT_EULER: i64 = 0i64
+priv const PART_INT_MIDPOINT: i64 = 1i64
+priv const PART_INT_RK4: i64 = 2i64
+priv const PART_INT_VERLET: i64 = 3i64
+
+priv const PART_ROT_NOR: i64 = 1i64
+priv const PART_ROT_VEL: i64 = 2i64
+priv const PART_ROT_GLOB_X: i64 = 3i64
+priv const PART_ROT_GLOB_Y: i64 = 4i64
+priv const PART_ROT_GLOB_Z: i64 = 5i64
+priv const PART_ROT_OB_X: i64 = 6i64
+priv const PART_ROT_OB_Y: i64 = 7i64
+priv const PART_ROT_OB_Z: i64 = 8i64
+priv const PART_ROT_NOR_TAN: i64 = 9i64
+
+priv const PART_AVE_VELOCITY: i64 = 1i64
+priv const PART_AVE_RAND: i64 = 2i64
+priv const PART_AVE_HORIZONTAL: i64 = 3i64
+priv const PART_AVE_VERTICAL: i64 = 4i64
+priv const PART_AVE_GLOBAL_X: i64 = 5i64
+priv const PART_AVE_GLOBAL_Y: i64 = 6i64
+priv const PART_AVE_GLOBAL_Z: i64 = 7i64
+
+priv const PTCACHE_BAKED: i64 = 1i64 << 0i64
+priv const PTCACHE_OUTDATED: i64 = 1i64 << 1i64
+priv const PTCACHE_DISK_CACHE: i64 = 1i64 << 6i64
+priv const PTCACHE_EXTERNAL: i64 = 1i64 << 9i64
+
+priv const PFIELD_USEMAX: i64 = 1i64 << 0i64
+priv const PFIELD_GLOBAL_CO: i64 = 1i64 << 6i64
+priv const PFIELD_USEMIN: i64 = 1i64 << 8i64
+priv const PFIELD_DO_LOCATION: i64 = 1i64 << 14i64
+
+priv const PFIELD_FORCE: i64 = 1i64
+priv const PFIELD_VORTEX: i64 = 2i64
+priv const PFIELD_MAGNET: i64 = 3i64
+priv const PFIELD_WIND: i64 = 4i64
+priv const PFIELD_HARMONIC: i64 = 7i64
+priv const PFIELD_TURBULENCE: i64 = 11i64
+priv const PFIELD_DRAG: i64 = 12i64
+
+priv const PSYS_VG_DENSITY: u64 = 0u64
+priv const PSYS_VG_VEL: u64 = 1u64
+priv const PSYS_VG_SIZE: u64 = 8u64
+
+pub struct ParticleState {
+    pub index: u64
+    pub co: math.Vec3
+    pub vel: math.Vec3
+    pub rot: math.Quat
+    pub ave: math.Vec3
+    pub size: f32
+    pub time: f32
+    pub dietime: f32
+    pub lifetime: f32
+    pub alive: i64
+    pub unexist: bool
+    pub face: u64
+    pub fuv: [f32; 4]
+}
+
+priv struct BirthRecord {
+    index: u64,
+    num: u64,
+    fuv: [f32; 4],
+    foffset: f32,
+    /// Optional explicit object-space position for `PART_DISTR_GRID`.
+    grid_pos: Option<math.Vec3>,
+    time: f32,
+    lifetime: f32,
+    dietime: f32,
+    size: f32,
+    unexist: bool,
+}
+
+@derive(Copy)
+priv struct TessFace {
+    v: [u64; 4],
+    poly: u64,
+    n: u64,
+}
+
+priv struct Effector {
+    kind: i64,
+    flag: i64,
+    loc: math.Vec3,
+    nor: math.Vec3,
+    strength: f32,
+    damp: f32,
+    flow: f32,
+    size: f32,
+    power: f32,
+    mindist: f32,
+    maxdist: f32,
+}
+
+priv struct SimParams {
+    seed: i64,
+    flag: i64,
+    src: i64,
+    distr: i64,
+    phystype: i64,
+    integrator: i64,
+    rotmode: i64,
+    avemode: i64,
+    subframes: u64,
+    sta: f32,
+    end: f32,
+    lifetime: f32,
+    randlife: f32,
+    timetweak: f32,
+    jitfac: f32,
+    userjit: u64,
+    grid_res: u64,
+    grid_rand: f32,
+    normfac: f32,
+    obfac: f32,
+    randfac: f32,
+    tanfac: f32,
+    tanphase: f32,
+    ob_vel: math.Vec3,
+    avefac: f32,
+    phasefac: f32,
+    randrotfac: f32,
+    randphasefac: f32,
+    mass: f32,
+    size: f32,
+    randsize: f32,
+    dragfac: f32,
+    brownfac: f32,
+    dampfac: f32,
+    gravity: math.Vec3,
+    effectors: Vec<Effector>,
+}
+
+priv struct EmitterMotion {
+    fallback: math.Mat4,
+    start_frame: i32,
+    samples: Option<Vec<math.Mat4>>,
+}
+
+priv fn EmitterMotion.new(
+    file: ba_blend.Blend,
+    owner_old: u64,
+    f_min: i32,
+    f_max: i32,
+    fallback: math.Mat4,
+) -> EmitterMotion {
+    let samples: Option<Vec<math.Mat4>> = .None
+    if f_max >= f_min {
+        samples = ba_core.blend_bridge.animation.object_world_samples(
+            file,
+            owner_old,
+            f_min,
+            f_max,
+            fallback,
+        )
+    }
+    return EmitterMotion {
+        fallback: fallback,
+        start_frame: f_min,
+        samples: samples,
+    }
+}
+
+priv fn EmitterMotion.at(e: EmitterMotion, frame: f32) -> math.Mat4 {
+    if e.samples is .None {
+        return e.fallback
+    }
+    if e.samples is .Some(samples) {
+        if samples.is_empty() {
+            return e.fallback
+        }
+        let rel = frame - e.start_frame.to_f32()
+        if rel <= 0.0f32 {
+            return samples[0]
+        }
+        let last = samples.len() - 1u64
+        if rel >= last.to_f32() {
+            return samples[last]
+        }
+        let i0 = std.f32.floor(rel).to_u64()
+        let frac = rel - i0.to_f32()
+        if frac <= 1e-5f32 {
+            return samples[i0]
+        }
+        let sr0 = ba_core.mat4_to_scale_rotation_translation(samples[i0])
+        let sr1 = ba_core.mat4_to_scale_rotation_translation(samples[i0 + 1u64])
+        let s0 = sr0.0
+        let r0 = sr0.1
+        let t0 = sr0.2
+        let s1 = sr1.0
+        let r1 = sr1.1
+        let t1 = sr1.2
+        return math.Mat4.from_scale_rotation_translation(
+            s0.lerp(s1, frac),
+            math.Quat.slerp(r0, r1, frac),
+            t0.lerp(t1, frac),
+        )
+    }
+    return e.fallback
+}
+
+@overflow(wrap)
+priv fn ps_seed(v: i64) -> u32 {
+    return std.u32.wrapping_add(31415926u32, v.to_u32())
+}
+
+@overflow(wrap)
+priv fn ps_frand_at(seed: i64, index: u64, off: u32) -> f32 {
+    let mixed = std.u32.wrapping_add(index.to_u32(), off)
+    return ba_core.blend_bridge.particle_geometry.psys_frand(seed, mixed)
+}
+
+@overflow(wrap)
+priv fn ps_brown_seed(seed: i64, step_id: u32, p_idx: u32) -> u32 {
+    let a = std.u32.wrapping_add(31415926u32, seed.to_u32())
+    let b = std.u32.wrapping_add(a, std.u32.wrapping_mul(step_id, 7919u32))
+    return std.u32.wrapping_add(b, std.u32.wrapping_mul(p_idx, 104729u32))
+}
+
+priv fn float_or(v: ba_blend.Value, name: str, fallback: f32) -> f32 {
+    if v.field(name) is .Some(_) {
+        let x = v.float(name)
+        if std.f32.is_finite(x) {
+            return x
+        }
+    }
+    return fallback
+}
+
+priv fn int_or(v: ba_blend.Value, name: str, fallback: i64) -> i64 {
+    if v.field(name) is .Some(_) {
+        return v.int(name)
+    }
+    return fallback
+}
+
+priv fn quat_from_wxyz(rot: [f32; 4]) -> Option<math.Quat> {
+    let q = math.Quat.from_xyzw(rot[1u64], rot[2u64], rot[3u64], rot[0u64])
+    if q.is_finite() && q.length_sq() > std.f32.EPSILON * std.f32.EPSILON {
+        return math.Quat.try_normalize(q)
+    }
+    return .None
+}
+
+priv fn scene_value(file: ba_blend.Blend) -> Option<ba_blend.Value> from { file } {
+    let globs = file.ids("GLOB")
+    if globs.len() > 0u64 {
+        let g0 = globs[0u64]
+        let cur_old = g0.ptr("curscene")
+        match file.get(cur_old) {
+            .Some(v) => if v.ty_eq("Scene") { return .Some(v) }
+            .None => {}
+        }
+    }
+    let scenes = file.ids("SC")
+    if scenes.len() > 0u64 {
+        return .Some(scenes[0u64])
+    }
+    return .None
+}
+
+priv fn collect_collection_objects(file: ba_blend.Blend, root: u64) -> Set<u64> {
+    let out = Set.new<u64>()
+    let seen = Set.new<u64>()
+    let stack = Vec.new<u64>()
+    stack.push(root)
+    while stack.len() > 0u64 {
+        let cid = stack.pop() ?? 0u64
+        if cid == 0u64 || !seen.insert(cid) {
+            continue
+        }
+        if file.get(cid) is .Some(coll) {
+            if coll.ty_eq("Collection") || coll.ty_eq("Group") {
+                for link in coll.list("gobject") {
+                    let ob = link.ptr("ob")
+                    if ob != 0u64 {
+                        out.insert(ob)
+                    }
+                }
+                for child in coll.list("children") {
+                    let c = child.ptr("collection")
+                    if c != 0u64 {
+                        stack.push(c)
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+priv fn parse_sim_params(
+    file: ba_blend.Blend,
+    system: ba_blend.Value,
+    part: ba_blend.Value,
+    worlds: Map<u64, math.Mat4>,
+) -> SimParams {
+    let gravity = math.Vec3.new(0.0f32, 0.0f32, -9.81f32)
+    let use_gravity = true
+    if scene_value(file) is .Some(sc) {
+        if sc.field("physics_settings") is .Some(ps) {
+            use_gravity = (ps.int("flag") & 1i64) != 0i64
+            if ps.field("gravity") is .Some(_) {
+                let g = ps.floats3("gravity")
+                if std.f32.is_finite(g[0u64])
+                    && std.f32.is_finite(g[1u64])
+                    && std.f32.is_finite(g[2u64])
+                {
+                    gravity = ba_core.v3_arr(g)
+                }
+            }
+        }
+    }
+    let global_gravity = 1.0f32
+    let weights: [f32; 14] = [1.0f32; 14]
+    let eff_group: Option<Set<u64>> = .None
+    if part.follow("effector_weights") is .Some(ew) {
+        if ew.ty_eq("EffectorWeights") {
+            global_gravity = float_or(ew, "global_gravity", 1.0f32)
+            if ew.field("weight") is .Some(wf) {
+                let wi = 0u64
+                while wi < 14u64 {
+                    if wf.at(wi) is .Some(item) {
+                        let v = item.float("")
+                        if std.f32.is_finite(v) {
+                            weights[wi] = v
+                        }
+                    }
+                    wi += 1u64
+                }
+            }
+            let grp = ew.ptr("group")
+            if grp != 0u64 {
+                eff_group = .Some(collect_collection_objects(file, grp))
+            }
+        }
+    }
+    if use_gravity {
+        gravity = gravity.scale(global_gravity)
+    } else {
+        gravity = math.Vec3.ZERO
+    }
+
+    let effectors = Vec.new<Effector>()
+    let all_w = weights[0u64]
+    if all_w != 0.0f32 {
+        for ob in file.ids("OB") {
+            if eff_group is .Some(grp) {
+                if !grp.contains(ob.old) {
+                    continue
+                }
+            }
+            if ob.follow("pd") is .Some(pd) {
+                if pd.ty_eq("PartDeflect") {
+                    let kind = pd.int("forcefield")
+                    if kind == PFIELD_FORCE
+                        || kind == PFIELD_VORTEX
+                        || kind == PFIELD_MAGNET
+                        || kind == PFIELD_WIND
+                        || kind == PFIELD_HARMONIC
+                        || kind == PFIELD_TURBULENCE
+                        || kind == PFIELD_DRAG
+                    {
+                        let flag = pd.int("flag")
+                        if (flag & PFIELD_DO_LOCATION) != 0i64 {
+                            let ki = if kind >= 0i64 { kind.to_u64() } else { 14u64 }
+                            let kw0 = if ki < 14u64 { weights[ki] } else { 1.0f32 }
+                            let kw = kw0 * all_w
+                            if kw != 0.0f32 {
+                                let strength = float_or(pd, "f_strength", 0.0f32) * kw
+                                let damp = float_or(pd, "f_damp", 0.0f32) * kw
+                                if strength != 0.0f32
+                                    || (kind == PFIELD_DRAG && damp != 0.0f32)
+                                {
+                                    let world: math.Mat4 = match worlds.lookup(ob.old) {
+                                        .Some(m) => m,
+                                        .None => match file.object_world(ob.old) {
+                                            .Some(m) => ba_core.mat4_from_cols_arr(m),
+                                            .None => math.Mat4.IDENTITY,
+                                        },
+                                    }
+                                    let loc = world.w_axis.truncate()
+                                    let nor_raw = world.z_axis.truncate()
+                                    let nor = match nor_raw.try_normalize() {
+                                        .Some(n) => n,
+                                        .None => math.Vec3.Z,
+                                    }
+                                    effectors.push(Effector {
+                                        kind: kind,
+                                        flag: flag,
+                                        loc: loc,
+                                        nor: nor,
+                                        strength: strength,
+                                        damp: damp,
+                                        flow: float_or(pd, "f_flow", 0.0f32),
+                                        size: float_or(pd, "f_size", 1.0f32),
+                                        power: std.f32.max(
+                                            float_or(pd, "f_power", 0.0f32),
+                                            0.0f32,
+                                        ),
+                                        mindist: std.f32.max(
+                                            float_or(pd, "mindist", 0.0f32),
+                                            0.0f32,
+                                        ),
+                                        maxdist: std.f32.max(
+                                            float_or(pd, "maxdist", 0.0f32),
+                                            0.0f32,
+                                        ),
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let ob_vel: math.Vec3 = if part.field("ob_vel") is .Some(_) {
+        let v = part.floats3("ob_vel")
+        if std.f32.is_finite(v[0u64])
+            && std.f32.is_finite(v[1u64])
+            && std.f32.is_finite(v[2u64])
+        {
+            ba_core.v3_arr(v)
+        } else {
+            math.Vec3.ZERO
+        }
+    } else {
+        math.Vec3.ZERO
+    }
+    let sta = float_or(part, "sta", 1.0f32)
+    let end = std.f32.max(float_or(part, "end", 200.0f32), sta)
+    let timetweak = std.f32.max(float_or(part, "timetweak", 1.0f32), 1e-6f32)
+    let sub_raw = int_or(part, "subframes", 0i64)
+    let sub_base = if sub_raw > 0i64 { sub_raw.to_u64() } else { 0u64 }
+    let userjit_raw = int_or(part, "userjit", 0i64)
+    let grid_res_raw = int_or(part, "grid_res", 10i64)
+    return SimParams {
+        seed: system.int("seed"),
+        flag: part.int("flag"),
+        src: int_or(part, "from", PART_FROM_FACE),
+        distr: int_or(part, "distr", PART_DISTR_JIT),
+        phystype: int_or(part, "phystype", PART_PHYS_NEWTON),
+        integrator: int_or(part, "integrator", PART_INT_MIDPOINT),
+        rotmode: int_or(part, "rotmode", PART_ROT_VEL),
+        avemode: int_or(part, "avemode", PART_AVE_VELOCITY),
+        subframes: std.u64.saturating_add(sub_base, 1u64),
+        sta: sta,
+        end: end,
+        lifetime: std.f32.max(float_or(part, "lifetime", 50.0f32), 0.0f32),
+        randlife: std.f32.clamp(float_or(part, "randlife", 0.0f32), 0.0f32, 1.0f32),
+        timetweak: timetweak,
+        jitfac: std.f32.max(float_or(part, "jitfac", 1.0f32), 0.0f32),
+        userjit: if userjit_raw > 0i64 { userjit_raw.to_u64() } else { 0u64 },
+        grid_res: if grid_res_raw < 1i64 { 1u64 } else { grid_res_raw.to_u64() },
+        grid_rand: std.f32.clamp(float_or(part, "grid_rand", 0.0f32), 0.0f32, 1.0f32),
+        normfac: float_or(part, "normfac", 1.0f32),
+        obfac: float_or(part, "obfac", 0.0f32),
+        randfac: float_or(part, "randfac", 0.0f32),
+        tanfac: float_or(part, "tanfac", 0.0f32),
+        tanphase: float_or(part, "tanphase", 0.0f32),
+        ob_vel: ob_vel,
+        avefac: float_or(part, "avefac", 0.0f32),
+        phasefac: float_or(part, "phasefac", 0.0f32),
+        randrotfac: float_or(part, "randrotfac", 0.0f32),
+        randphasefac: float_or(part, "randphasefac", 0.0f32),
+        mass: std.f32.max(float_or(part, "mass", 1.0f32), 1e-6f32),
+        size: std.f32.max(float_or(part, "size", 0.05f32), 0.0f32),
+        randsize: std.f32.clamp(float_or(part, "randsize", 0.0f32), 0.0f32, 1.0f32),
+        dragfac: float_or(part, "dragfac", 0.0f32),
+        brownfac: float_or(part, "brownfac", 0.0f32),
+        dampfac: float_or(part, "dampfac", 0.0f32),
+        gravity: gravity,
+        effectors: effectors,
+    }
+}
+
+priv fn vgroup_weights(
+    mesh: ba_blend.Mesh,
+    system: ba_blend.Value,
+    slot: u64,
+) -> Option<Vec<f32>> {
+    let idx = 0i64
+    if system.field("vgroup") is .Some(vgfield) {
+        if vgfield.at(slot) is .Some(item) {
+            idx = item.int("")
+        }
+    }
+    if idx <= 0i64 {
+        return .None
+    }
+    let target_i = idx - 1i64
+    if target_i > 4294967295i64 {
+        return .None
+    }
+    let target = target_i.to_u32()
+    let flip = (system.int("vg_neg") & (1i64 << slot.to_i64())) != 0i64
+    if mesh.weights.len() != mesh.positions.len() {
+        return .None
+    }
+    let out = Vec.with_capacity<f32>(mesh.weights.len())
+    let i = 0u64
+    while i < mesh.weights.len() {
+        let ws = mesh.weights[i]
+        let v = 0.0f32
+        let wi = 0u64
+        while wi < ws.len() {
+            if ws[wi].0 == target {
+                v = ws[wi].1
+                break
+            }
+            wi += 1u64
+        }
+        if flip {
+            out.push(1.0f32 - v)
+        } else {
+            out.push(v)
+        }
+        i += 1u64
+    }
+    return .Some(move out)
+}
+
+priv fn build_tess_faces(mesh: ba_blend.Mesh) -> Vec<TessFace> {
+    let out = Vec.with_capacity<TessFace>(mesh.face_count())
+    let nverts = mesh.positions.len()
+    let fcount = mesh.face_count()
+    let i = 0u64
+    while i < fcount {
+        let verts_opt = mesh.face_verts(i)
+        if verts_opt is .Some(verts) {
+            if verts.len() == 3u64 || verts.len() == 4u64 {
+                let v: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+                let ok = true
+                let k = 0u64
+                while k < verts.len() {
+                    let vi = verts[k]
+                    if vi < 0i32 || vi.to_u64() >= nverts {
+                        ok = false
+                        break
+                    }
+                    v[k] = vi.to_u64()
+                    k += 1u64
+                }
+                if ok {
+                    out.push(TessFace { v: v, poly: i, n: verts.len() })
+                }
+            } else if verts.len() > 4u64 {
+                let v0 = verts[0u64]
+                if v0 < 0i32 || v0.to_u64() >= nverts {
+                    i += 1u64
+                    continue
+                }
+                let k = 1u64
+                while k + 1u64 < verts.len() {
+                    let v1 = verts[k]
+                    let v2 = verts[k + 1u64]
+                    if v1 >= 0i32
+                        && v1.to_u64() < nverts
+                        && v2 >= 0i32
+                        && v2.to_u64() < nverts
+                    {
+                        out.push(TessFace {
+                            v: [v0.to_u64(), v1.to_u64(), v2.to_u64(), 0u64],
+                            poly: i,
+                            n: 3u64,
+                        })
+                    }
+                    k += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    return out
+}
+
+priv fn build_vertex_normals(
+    mesh: ba_blend.Mesh,
+    faces: [TessFace],
+) -> Vec<math.Vec3> {
+    if mesh.normals.len() == mesh.positions.len() {
+        let out = Vec.with_capacity<math.Vec3>(mesh.normals.len())
+        let ni = 0u64
+        while ni < mesh.normals.len() {
+            out.push(ba_core.v3_arr(mesh.normals[ni]))
+            ni += 1u64
+        }
+        return out
+    }
+    let acc = Vec.with_capacity<math.Vec3>(mesh.positions.len())
+    let vi = 0u64
+    while vi < mesh.positions.len() {
+        acc.push(math.Vec3.ZERO)
+        vi += 1u64
+    }
+    for f in faces {
+        let a = ba_core.v3_arr(mesh.positions[f.v[0u64]])
+        let b = ba_core.v3_arr(mesh.positions[f.v[1u64]])
+        let c = ba_core.v3_arr(mesh.positions[f.v[2u64]])
+        let n = b.sub(a).cross(c.sub(a))
+        let k = 0u64
+        while k < f.n {
+            let idx = f.v[k]
+            acc[idx] = acc[idx].add(n)
+            k += 1u64
+        }
+    }
+    let ai = 0u64
+    while ai < acc.len() {
+        acc[ai] = match acc[ai].try_normalize() {
+            .Some(n) => n,
+            .None => math.Vec3.Z,
+        }
+        ai += 1u64
+    }
+    return acc
+}
+
+priv fn tess_face_area(pos: [[f32; 3]], f: TessFace) -> f32 {
+    let a = ba_core.v3_arr(pos[f.v[0u64]])
+    let b = ba_core.v3_arr(pos[f.v[1u64]])
+    let c = ba_core.v3_arr(pos[f.v[2u64]])
+    let area = 0.5f32 * b.sub(a).cross(c.sub(a)).length()
+    if f.n == 4u64 {
+        let d = ba_core.v3_arr(pos[f.v[3u64]])
+        area += 0.5f32 * c.sub(a).cross(d.sub(a)).length()
+    }
+    return area
+}
+
+priv fn sample_face(
+    mesh: ba_blend.Mesh,
+    vnormals: [math.Vec3],
+    f: TessFace,
+    fuv: [f32],
+    need_tan: bool,
+) -> (math.Vec3, math.Vec3, math.Vec3, math.Vec3) {
+    let loc = math.Vec3.ZERO
+    let k = 0u64
+    while k < f.n {
+        loc = loc.add(ba_core.v3_arr(mesh.positions[f.v[k]]).scale(fuv[k]))
+        k += 1u64
+    }
+    let a = ba_core.v3_arr(mesh.positions[f.v[0u64]])
+    let b = ba_core.v3_arr(mesh.positions[f.v[1u64]])
+    let c = ba_core.v3_arr(mesh.positions[f.v[2u64]])
+    let flat_nor = match b.sub(a).cross(c.sub(a)).try_normalize() {
+        .Some(n) => n,
+        .None => math.Vec3.Z,
+    }
+    let sharp = if f.poly < mesh.sharp_face.len() {
+        mesh.sharp_face[f.poly]
+    } else {
+        false
+    }
+    let nor = if !sharp && vnormals.len() == mesh.positions.len() {
+        let sn = math.Vec3.ZERO
+        let sk = 0u64
+        while sk < f.n {
+            sn = sn.add(vnormals[f.v[sk]].scale(fuv[sk]))
+            sk += 1u64
+        }
+        match sn.try_normalize() {
+            .Some(n) => n,
+            .None => flat_nor,
+        }
+    } else {
+        flat_nor
+    }
+    if !need_tan {
+        return (loc, nor, math.Vec3.Y, math.Vec3.Z)
+    }
+    let utan = match b.sub(a).try_normalize() {
+        .Some(n) => n,
+        .None => math.Vec3.X,
+    }
+    let vtan = match nor.cross(utan).try_normalize() {
+        .Some(n) => n,
+        .None => math.Vec3.Y,
+    }
+    return (loc, nor, utan, vtan)
+}
+
+priv fn ray_tri_hit(
+    orig: math.Vec3,
+    dir: math.Vec3,
+    a: math.Vec3,
+    b: math.Vec3,
+    c: math.Vec3,
+) -> Option<f32> {
+    let e1 = b.sub(a)
+    let e2 = c.sub(a)
+    let pvec = dir.cross(e2)
+    let det = e1.dot(pvec)
+    if std.f32.abs(det) < 1e-8f32 {
+        return .None
+    }
+    let inv = 1.0f32 / det
+    let tvec = orig.sub(a)
+    let u = tvec.dot(pvec) * inv
+    if !(u >= 0.0f32 && u <= 1.0f32) {
+        return .None
+    }
+    let qvec = tvec.cross(e1)
+    let v = dir.dot(qvec) * inv
+    if v < 0.0f32 || u + v > 1.0f32 {
+        return .None
+    }
+    let t = e2.dot(qvec) * inv
+    if t > 1e-5f32 {
+        return .Some(t)
+    }
+    return .None
+}
+
+priv fn volume_depth(
+    pos: [[f32; 3]],
+    faces: [TessFace],
+    orig: math.Vec3,
+    dir: math.Vec3,
+) -> f32 {
+    let best = std.f32.INFINITY
+    for f in faces {
+        let a = ba_core.v3_arr(pos[f.v[0u64]])
+        let b = ba_core.v3_arr(pos[f.v[1u64]])
+        let c = ba_core.v3_arr(pos[f.v[2u64]])
+        if ray_tri_hit(orig, dir, a, b, c) is .Some(t) {
+            best = std.f32.min(best, t)
+        }
+        if f.n == 4u64 {
+            let d = ba_core.v3_arr(pos[f.v[3u64]])
+            if ray_tri_hit(orig, dir, a, c, d) is .Some(t) {
+                best = std.f32.min(best, t)
+            }
+        }
+    }
+    if std.f32.is_finite(best) {
+        return best
+    }
+    return 0.0f32
+}
+
+priv fn point_inside_mesh(pos: [[f32; 3]], faces: [TessFace], p: math.Vec3) -> bool {
+    let dir_raw = math.Vec3.new(1.0f32, 1e-4f32, 1.3e-4f32)
+    let dir = match dir_raw.try_normalize() {
+        .Some(n) => n,
+        .None => dir_raw,
+    }
+    let hits = 0u32
+    for f in faces {
+        let a = ba_core.v3_arr(pos[f.v[0u64]])
+        let b = ba_core.v3_arr(pos[f.v[1u64]])
+        let c = ba_core.v3_arr(pos[f.v[2u64]])
+        if ray_tri_hit(p, dir, a, b, c) is .Some(_) {
+            hits += 1u32
+        }
+        if f.n == 4u64 {
+            let d = ba_core.v3_arr(pos[f.v[3u64]])
+            if ray_tri_hit(p, dir, a, c, d) is .Some(_) {
+                hits += 1u32
+            }
+        }
+    }
+    return (hits & 1u32) == 1u32
+}
+
+priv fn build_cdf(weights: [f32]) -> Option<(Vec<f32>, Vec<u64>)> {
+    let total = 0.0f32
+    let i = 0u64
+    while i < weights.len() {
+        let w = weights[i]
+        if w > 0.0f32 && std.f32.is_finite(w) {
+            total += w
+        }
+        i += 1u64
+    }
+    if total <= 0.0f32 || !std.f32.is_finite(total) {
+        return .None
+    }
+    let inv = 1.0f32 / total
+    let sum = Vec.with_capacity<f32>(weights.len())
+    let map = Vec.with_capacity<u64>(weights.len())
+    let acc = 0.0f32
+    let j = 0u64
+    while j < weights.len() {
+        let w = weights[j]
+        if w > 0.0f32 && std.f32.is_finite(w) {
+            let next = acc + w * inv
+            if next > acc {
+                acc = next
+                sum.push(acc)
+                map.push(j)
+            }
+        }
+        j += 1u64
+    }
+    if sum.is_empty() {
+        return .None
+    }
+    return .Some((move sum, move map))
+}
+
+priv fn distribute_births(
+    params: SimParams,
+    mesh: ba_blend.Mesh,
+    faces: [TessFace],
+    vnormals: [math.Vec3],
+    totpart: u64,
+    vg_density: Option<Vec<f32>>,
+    vg_size: Option<Vec<f32>>,
+) -> Vec<BirthRecord> {
+    let nverts = mesh.positions.len()
+    if nverts == 0u64 {
+        return Vec.new<BirthRecord>()
+    }
+    if params.distr == PART_DISTR_GRID && !faces.is_empty() {
+        let mn = ba_core.v3_arr(mesh.positions[0u64])
+        let mx = mn
+        let pi = 1u64
+        while pi < mesh.positions.len() {
+            let v = ba_core.v3_arr(mesh.positions[pi])
+            mn = mn.min(v)
+            mx = mx.max(v)
+            pi += 1u64
+        }
+        let res = std.num.max(params.grid_res, 1u64)
+        let extent = mx.sub(mn)
+        let max_ext = std.f32.max(
+            std.f32.max(std.f32.max(extent.x, extent.y), extent.z),
+            1e-5f32,
+        )
+        let step = max_ext / res.to_f32()
+        let center = mn.add(mx).scale(0.5f32)
+        let origin = center.sub(math.Vec3.splat(0.5f32 * max_ext))
+        let hex = (params.flag & PART_GRID_HEXAGONAL) != 0i64
+        let invert = (params.flag & PART_GRID_INVERT) != 0i64
+        let grid_rng = ba_core.blend_bridge.particle_geometry.Rng.new_srandom(
+            ps_seed(params.seed),
+        )
+        let pts = Vec.new<math.Vec3>()
+        let iz = 0u64
+        while iz < res {
+            let iy = 0u64
+            while iy < res {
+                let ix = 0u64
+                while ix < res {
+                    let gx = ix.to_f32() + 0.5f32
+                    let gy = iy.to_f32() + 0.5f32
+                    let gz = iz.to_f32() + 0.5f32
+                    if hex {
+                        if (iy & 1u64) == 1u64 {
+                            gx += 0.5f32
+                        }
+                        if (iz & 1u64) == 1u64 {
+                            gy += 0.5f32
+                        }
+                    }
+                    let p = origin.add(math.Vec3.new(gx, gy, gz).scale(step))
+                    if params.grid_rand > 0.0f32 {
+                        p.x += (ba_core.blend_bridge.particle_geometry.Rng.float(mut grid_rng)
+                            - 0.5f32) * step * params.grid_rand
+                        p.y += (ba_core.blend_bridge.particle_geometry.Rng.float(mut grid_rng)
+                            - 0.5f32) * step * params.grid_rand
+                        p.z += (ba_core.blend_bridge.particle_geometry.Rng.float(mut grid_rng)
+                            - 0.5f32) * step * params.grid_rand
+                    }
+                    let keep = if params.src == PART_FROM_VOLUME {
+                        let inside = point_inside_mesh(mesh.positions.view_of(), faces, p)
+                        if invert { !inside } else { inside }
+                    } else {
+                        let thresh = step * 0.87f32
+                        let near = false
+                        for f in faces {
+                            let a = ba_core.v3_arr(mesh.positions[f.v[0u64]])
+                            let b = ba_core.v3_arr(mesh.positions[f.v[1u64]])
+                            let c = ba_core.v3_arr(mesh.positions[f.v[2u64]])
+                            let n_raw = b.sub(a).cross(c.sub(a))
+                            let n = match n_raw.try_normalize() {
+                                .Some(nv) => nv,
+                                .None => math.Vec3.Z,
+                            }
+                            if std.f32.abs(p.sub(a).dot(n)) > thresh {
+                                continue
+                            }
+                            let fmin = a.min(b).min(c).sub(math.Vec3.splat(thresh))
+                            let fmax = a.max(b).max(c).add(math.Vec3.splat(thresh))
+                            if p.x >= fmin.x
+                                && p.x <= fmax.x
+                                && p.y >= fmin.y
+                                && p.y <= fmax.y
+                                && p.z >= fmin.z
+                                && p.z <= fmax.z
+                            {
+                                near = true
+                                break
+                            }
+                        }
+                        if invert { !near } else { near }
+                    }
+                    if keep {
+                        pts.push(p)
+                    }
+                    ix += 1u64
+                }
+                iy += 1u64
+            }
+            iz += 1u64
+        }
+        let n = std.num.max(pts.len(), 1u64)
+        let out = Vec.with_capacity<BirthRecord>(pts.len())
+        let pidx = 0u64
+        while pidx < pts.len() {
+            let gp = pts[pidx]
+            let time = params.sta
+                + (params.end - params.sta) * (pidx.to_f32() / n.to_f32())
+            let lifetime = params.lifetime
+                * (1.0f32 - params.randlife * ps_frand_at(params.seed, pidx, 21u32))
+            let size = params.size
+            if params.randsize > 0.0f32 {
+                size *= 1.0f32 - params.randsize * ps_frand_at(params.seed, pidx, 1u32)
+            }
+            out.push(BirthRecord {
+                index: pidx,
+                num: 0u64,
+                fuv: [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+                foffset: 0.0f32,
+                grid_pos: .Some(gp),
+                time: time,
+                lifetime: lifetime,
+                dietime: time + lifetime,
+                size: size,
+                unexist: false,
+            })
+            pidx += 1u64
+        }
+        return out
+    }
+
+    if totpart == 0u64 {
+        return Vec.new<BirthRecord>()
+    }
+    let from_vert = params.src == PART_FROM_VERT || faces.is_empty()
+    let weights = Vec.new<f32>()
+    if from_vert {
+        let i = 0u64
+        while i < nverts {
+            let w = match vg_density {
+                .Some(vg) => std.f32.max(vg[i], 0.0f32),
+                .None => 1.0f32,
+            }
+            weights.push(w)
+            i += 1u64
+        }
+    } else {
+        let even = (params.flag & PART_EDISTR) != 0i64
+        for f in faces {
+            let base = if even {
+                tess_face_area(mesh.positions.view_of(), f)
+            } else {
+                1.0f32
+            }
+            let dw = match vg_density {
+                .Some(vg) => {
+                    let s = vg[f.v[0u64]] + vg[f.v[1u64]] + vg[f.v[2u64]]
+                    if f.n == 4u64 {
+                        s = (s + vg[f.v[3u64]]) * 0.25f32
+                    } else {
+                        s = s / 3.0f32
+                    }
+                    std.f32.max(s, 0.0f32)
+                }
+                .None => 1.0f32,
+            }
+            weights.push(base * dw)
+        }
+    }
+    let sum: Vec<f32> = Vec.new<f32>()
+    let map: Vec<u64> = Vec.new<u64>()
+    match build_cdf(weights.view_of()) {
+        .Some(pair) => {
+            let (s, m) = pair
+            sum = s
+            map = m
+        }
+        .None => {
+            return Vec.new<BirthRecord>()
+        }
+    }
+    let rng = ba_core.blend_bridge.particle_geometry.Rng.new_srandom(
+        ps_seed(params.seed),
+    )
+    let elems = Vec.with_capacity<u64>(totpart)
+    if (params.flag & PART_TRAND) != 0i64 {
+        let last = sum[sum.len() - 1u64]
+        let pi = 0u64
+        while pi < totpart {
+            let v = ba_core.blend_bridge.particle_geometry.Rng.float(mut rng) * last
+            let bi = ba_core.blend_bridge.particle_geometry.binary_search_sum(
+                sum.view_of(),
+                v,
+            )
+            elems.push(map[bi])
+            pi += 1u64
+        }
+    } else {
+        let step = if totpart < 2u64 {
+            0.5f64
+        } else {
+            1.0f64 / totpart.to_f64()
+        }
+        let pos = if totpart < map.len() {
+            0.5f64 / map.len().to_f64()
+        } else {
+            step * 0.5f64
+        }
+        let i = 0u64
+        let pi = 0u64
+        while pi < totpart {
+            while i + 1u64 < map.len() && pos > sum[i].to_f64() {
+                i += 1u64
+            }
+            elems.push(map[i])
+            pos += step
+            pi += 1u64
+        }
+    }
+    let jitlevel: u64 = if params.userjit > 0u64 {
+        params.userjit
+    } else if !from_vert {
+        std.num.max(totpart / std.num.max(faces.len(), 1u64), 1u64)
+    } else {
+        1u64
+    }
+    let jit = if !from_vert && params.distr == PART_DISTR_JIT && jitlevel > 1u64 {
+        ba_blend.init_mv_jit(jitlevel, params.seed.to_u32(), params.jitfac)
+    } else {
+        Vec.new<[f32; 2]>()
+    }
+    let out = Vec.with_capacity<BirthRecord>(totpart)
+    let pi = 0u64
+    while pi < totpart {
+        let elem = elems[pi]
+        let fuv = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let foffset = 0.0f32
+        let size_vg = 1.0f32
+        if from_vert {
+            let sv = match vg_size {
+                .Some(vg) => std.f32.clamp(vg[elem], 0.0f32, 1.0f32),
+                .None => 1.0f32,
+            }
+            fuv = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+            foffset = 0.0f32
+            size_vg = sv
+        } else {
+            let f = faces[elem]
+            let u = 0.0f32
+            let v = 0.0f32
+            if params.distr == PART_DISTR_JIT {
+                if jitlevel == 1u64 {
+                    if f.n == 4u64 {
+                        u = 0.5f32
+                        v = 0.5f32
+                    } else {
+                        u = 1.0f32 / 3.0f32
+                        v = 1.0f32 / 3.0f32
+                    }
+                } else {
+                    let jp = jit[(elem + pi) % jit.len()]
+                    u = jp[0u64]
+                    v = jp[1u64]
+                }
+            } else {
+                let _ = PART_DISTR_RAND
+                u = ba_core.blend_bridge.particle_geometry.Rng.float(mut rng)
+                v = ba_core.blend_bridge.particle_geometry.Rng.float(mut rng)
+            }
+            fuv = ba_blend.mean_value_weights(u, v, f.n == 4u64)
+            if params.src == PART_FROM_VOLUME {
+                let sf = sample_face(mesh, vnormals, f, fuv, false)
+                let loc = sf.0
+                let nor = sf.1
+                let depth = volume_depth(
+                    mesh.positions.view_of(),
+                    faces,
+                    loc.sub(nor.scale(1e-4f32)),
+                    nor.neg(),
+                )
+                foffset = depth
+                    * ba_core.blend_bridge.particle_geometry.Rng.float(mut rng)
+            } else {
+                foffset = 0.0f32
+            }
+            match vg_size {
+                .Some(vg) => {
+                    let s = 0.0f32
+                    let k = 0u64
+                    while k < f.n {
+                        s += vg[f.v[k]] * fuv[k]
+                        k += 1u64
+                    }
+                    size_vg = std.f32.clamp(s, 0.0f32, 1.0f32)
+                }
+                .None => {
+                    size_vg = 1.0f32
+                }
+            }
+        }
+        let time = params.sta
+            + (params.end - params.sta) * (pi.to_f32() / totpart.to_f32())
+        let lifetime = params.lifetime
+            * (1.0f32 - params.randlife * ps_frand_at(params.seed, pi, 21u32))
+        let size = params.size * size_vg
+        if params.randsize > 0.0f32 {
+            size *= 1.0f32 - params.randsize * ps_frand_at(params.seed, pi, 1u32)
+        }
+        out.push(BirthRecord {
+            index: pi,
+            num: elem,
+            fuv: fuv,
+            foffset: foffset,
+            grid_pos: .None,
+            time: time,
+            lifetime: lifetime,
+            dietime: time + lifetime,
+            size: size,
+            unexist: false,
+        })
+        pi += 1u64
+    }
+    return out
+}
+
+priv fn load_or_distribute_births(
+    system: ba_blend.Value,
+    part: ba_blend.Value,
+    params: SimParams,
+    mesh: ba_blend.Mesh,
+    faces: [TessFace],
+    vnormals: [math.Vec3],
+    vg_density: Option<Vec<f32>>,
+    vg_size: Option<Vec<f32>>,
+) -> Vec<BirthRecord> {
+    let saved_i = std.num.max(system.int("totpart"), 0i64)
+    let saved_n = saved_i.to_u64()
+    let settings_i = std.num.max(part.int("totpart"), 0i64)
+    let settings_n = settings_i.to_u64()
+    let from_vert = params.src == PART_FROM_VERT || faces.is_empty()
+    let max_elem = if from_vert {
+        mesh.positions.len()
+    } else {
+        faces.len()
+    }
+    if saved_n > 0u64 && max_elem > 0u64 && params.distr != PART_DISTR_GRID {
+        let out = Vec.with_capacity<BirthRecord>(saved_n)
+        let ok = true
+        let any_nonzero_fuv = false
+        let any_nonzero_time = false
+        let records = system.array("particles")
+        let ri = 0u64
+        let p = 0u64
+        while p < saved_n {
+            if ri >= records.len() {
+                ok = false
+                break
+            }
+            let pa = records[ri]
+            ri += 1u64
+            if !pa.ty_eq("ParticleData") {
+                ok = false
+                break
+            }
+            let dm = pa.int("num_dmcache")
+            let raw_num = if !from_vert && dm >= 0i64 && dm.to_u64() < max_elem {
+                dm
+            } else {
+                pa.int("num")
+            }
+            if raw_num < 0i64 {
+                ok = false
+                break
+            }
+            let num = raw_num.to_u64()
+            if num >= max_elem {
+                ok = false
+                break
+            }
+            let fuv = pa.floats4("fuv")
+            if !(std.f32.is_finite(fuv[0u64])
+                && std.f32.is_finite(fuv[1u64])
+                && std.f32.is_finite(fuv[2u64])
+                && std.f32.is_finite(fuv[3u64]))
+            {
+                ok = false
+                break
+            }
+            if from_vert
+                || fuv[0u64] != 0.0f32
+                || fuv[1u64] != 0.0f32
+                || fuv[2u64] != 0.0f32
+                || fuv[3u64] != 0.0f32
+            {
+                any_nonzero_fuv = true
+            }
+            let foffset = pa.float("foffset")
+            let saved_time = pa.float("time")
+            let saved_life = pa.float("lifetime")
+            let saved_die = pa.float("dietime")
+            if saved_time != 0.0f32 {
+                any_nonzero_time = true
+            }
+            let time = if std.f32.is_finite(saved_time)
+                && saved_time >= params.sta - 1e-3f32
+                && saved_time <= params.end + 1e-3f32
+            {
+                saved_time
+            } else {
+                params.sta
+                    + (params.end - params.sta) * (p.to_f32() / saved_n.to_f32())
+            }
+            let lifetime = if std.f32.is_finite(saved_life) && saved_life > 0.0f32 {
+                saved_life
+            } else {
+                params.lifetime
+                    * (1.0f32 - params.randlife * ps_frand_at(params.seed, p, 21u32))
+            }
+            let dietime = if std.f32.is_finite(saved_die)
+                && saved_die >= time
+                && saved_life > 0.0f32
+            {
+                saved_die
+            } else {
+                time + lifetime
+            }
+            let size = params.size
+            if params.randsize > 0.0f32 {
+                size *= 1.0f32
+                    - params.randsize * ps_frand_at(params.seed, p, 1u32)
+            }
+            if vg_size is .Some(vg) {
+                if from_vert {
+                    size *= std.f32.clamp(vg[num], 0.0f32, 1.0f32)
+                } else {
+                    let f = faces[num]
+                    let s = 0.0f32
+                    let k = 0u64
+                    while k < f.n {
+                        s += vg[f.v[k]] * fuv[k]
+                        k += 1u64
+                    }
+                    size *= std.f32.clamp(s, 0.0f32, 1.0f32)
+                }
+            }
+            out.push(BirthRecord {
+                index: p,
+                num: num,
+                fuv: fuv,
+                foffset: if std.f32.is_finite(foffset) { foffset } else { 0.0f32 },
+                grid_pos: .None,
+                time: time,
+                lifetime: lifetime,
+                dietime: dietime,
+                size: size,
+                unexist: (pa.int("flag") & PARS_UNEXIST) != 0i64,
+            })
+            p += 1u64
+        }
+        if ok && any_nonzero_fuv {
+            if !any_nonzero_time && (params.sta != 0.0f32 || params.end != 0.0f32) {
+                let mi = 0u64
+                while mi < out.len() {
+                    out[mi].time = params.sta
+                        + (params.end - params.sta)
+                            * (out[mi].index.to_f32() / saved_n.to_f32())
+                    out[mi].dietime = out[mi].time + out[mi].lifetime
+                    mi += 1u64
+                }
+            }
+            return out
+        }
+    }
+    let count = if saved_n > 0u64 { saved_n } else { settings_n }
+    return distribute_births(
+        params,
+        mesh,
+        faces,
+        vnormals,
+        count,
+        vg_density,
+        vg_size,
+    )
+}
+
+priv fn angular_velocity_vec(avemode: i64, vel: math.Vec3) -> math.Vec3 {
+    if avemode == PART_AVE_VELOCITY {
+        return vel
+    }
+    if avemode == PART_AVE_HORIZONTAL {
+        return vel.cross(math.Vec3.Z)
+    }
+    if avemode == PART_AVE_VERTICAL {
+        return vel.cross(math.Vec3.Z).cross(vel)
+    }
+    if avemode == PART_AVE_GLOBAL_X {
+        return math.Vec3.X
+    }
+    if avemode == PART_AVE_GLOBAL_Y {
+        return math.Vec3.Y
+    }
+    if avemode == PART_AVE_GLOBAL_Z {
+        return math.Vec3.Z
+    }
+    return math.Vec3.ZERO
+}
+
+priv fn birth_state(
+    rec: BirthRecord,
+    params: SimParams,
+    mesh: ba_blend.Mesh,
+    faces: [TessFace],
+    vnormals: [math.Vec3],
+    vg_vel: Option<Vec<f32>>,
+    motion: EmitterMotion,
+    eval_frame: f32,
+    step_dfra: f32,
+) -> (math.Vec3, math.Vec3, math.Quat, math.Vec3, u64) {
+    let from_vert = params.src == PART_FROM_VERT || faces.is_empty()
+    let need_tan = params.tanfac != 0.0f32 || params.rotmode == PART_ROT_NOR_TAN
+    let local_loc = math.Vec3.ZERO
+    let local_nor = math.Vec3.Z
+    let local_utan = math.Vec3.X
+    let local_vtan = math.Vec3.Y
+    let poly = 0u64
+    let vel_w = 1.0f32
+    if rec.grid_pos is .Some(gp) {
+        local_loc = gp
+        local_nor = math.Vec3.Z
+        local_utan = math.Vec3.X
+        local_vtan = math.Vec3.Y
+        poly = 0u64
+        vel_w = 1.0f32
+    } else if from_vert {
+        let vi = std.num.min(rec.num, mesh.positions.len() - 1u64)
+        let vw = match vg_vel {
+            .Some(vg) => std.f32.clamp(vg[vi], 0.0f32, 1.0f32),
+            .None => 1.0f32,
+        }
+        local_loc = ba_core.v3_arr(mesh.positions[vi])
+        local_nor = vnormals[vi]
+        local_utan = math.Vec3.X
+        local_vtan = math.Vec3.Y
+        poly = 0u64
+        vel_w = vw
+    } else {
+        let fi = std.num.min(rec.num, faces.len() - 1u64)
+        let f = faces[fi]
+        let sf = sample_face(mesh, vnormals, f, rec.fuv, need_tan)
+        let loc = sf.0
+        let nor = sf.1
+        let utan = sf.2
+        let vtan = sf.3
+        if params.src == PART_FROM_VOLUME && rec.foffset != 0.0f32 {
+            local_loc = loc.sub(nor.scale(rec.foffset))
+        } else {
+            local_loc = loc
+        }
+        local_nor = nor
+        local_utan = utan
+        local_vtan = vtan
+        poly = f.poly
+        match vg_vel {
+            .Some(vg) => {
+                let s = 0.0f32
+                let k = 0u64
+                while k < f.n {
+                    s += vg[f.v[k]] * rec.fuv[k]
+                    k += 1u64
+                }
+                vel_w = std.f32.clamp(s, 0.0f32, 1.0f32)
+            }
+            .None => {
+                vel_w = 1.0f32
+            }
+        }
+    }
+
+    let obmat = EmitterMotion.at(motion, eval_frame)
+    let loc = obmat.transform_point3(local_loc)
+    let nor = match obmat.transform_vector3(local_nor).try_normalize() {
+        .Some(n) => n,
+        .None => math.Vec3.Z,
+    }
+    let vtan = if need_tan {
+        let ang = std.f32.PI * params.tanphase
+        let vt_local = local_vtan.scale(-std.f32.cos(ang))
+            .add(local_utan.scale(-std.f32.sin(ang)))
+        let vt_world = obmat.transform_vector3(vt_local)
+        match vt_world.sub(nor.scale(vt_world.dot(nor))).try_normalize() {
+            .Some(n) => n,
+            .None => math.Vec3.Y,
+        }
+    } else {
+        math.Vec3.Y
+    }
+
+    let vel = math.Vec3.ZERO
+    let timestep = 0.04f32 * params.timetweak
+    let dtime = step_dfra * timestep
+    if params.obfac != 0.0f32 && dtime > 0.0f32 && motion.samples is .Some(_) {
+        let prev_loc = EmitterMotion.at(motion, eval_frame - step_dfra)
+            .transform_point3(local_loc)
+        vel = vel.add(loc.sub(prev_loc).scale(params.obfac / dtime))
+    }
+    if params.normfac != 0.0f32 {
+        vel = vel.add(nor.scale(params.normfac))
+    }
+    if params.tanfac != 0.0f32 {
+        vel = vel.add(vtan.scale(params.tanfac))
+    }
+    if params.ob_vel.x != 0.0f32 {
+        vel = vel.add(
+            obmat.x_axis.truncate().normalize_or_zero().scale(params.ob_vel.x),
+        )
+    }
+    if params.ob_vel.y != 0.0f32 {
+        vel = vel.add(
+            obmat.y_axis.truncate().normalize_or_zero().scale(params.ob_vel.y),
+        )
+    }
+    if params.ob_vel.z != 0.0f32 {
+        vel = vel.add(
+            obmat.z_axis.truncate().normalize_or_zero().scale(params.ob_vel.z),
+        )
+    }
+    if params.randfac != 0.0f32 {
+        let rv = math.Vec3.new(
+            2.0f32 * (ps_frand_at(params.seed, rec.index, 10u32) - 0.5f32),
+            2.0f32 * (ps_frand_at(params.seed, rec.index, 11u32) - 0.5f32),
+            2.0f32 * (ps_frand_at(params.seed, rec.index, 12u32) - 0.5f32),
+        )
+        let rvn = obmat.transform_vector3(rv).normalize_or_zero()
+        vel = vel.add(rvn.scale(params.randfac))
+    }
+    vel = vel.scale(vel_w)
+
+    let rot = math.Quat.IDENTITY
+    if params.rotmode != 0i64 && (params.flag & PART_ROTATIONS) != 0i64 {
+        let ori = ba_core.mat4_to_scale_rotation_translation(obmat)
+        let q_raw = ori.1
+        let q_obmat = if q_raw.is_finite() {
+            math.Quat.normalize_or_identity(q_raw)
+        } else {
+            math.Quat.IDENTITY
+        }
+        let r_rot: Option<math.Quat> = .None
+        if params.randrotfac != 0.0f32 {
+            let rw = 2.0f32
+                * (ps_frand_at(params.seed, rec.index, 16u32) - 0.5f32)
+            let rx = 2.0f32
+                * (ps_frand_at(params.seed, rec.index, 17u32) - 0.5f32)
+            let ry = 2.0f32
+                * (ps_frand_at(params.seed, rec.index, 18u32) - 0.5f32)
+            let rz = 2.0f32
+                * (ps_frand_at(params.seed, rec.index, 19u32) - 0.5f32)
+            let q = math.Quat.from_xyzw(rx, ry, rz, rw)
+            let qn = if q.length_sq() > 1e-12f32 {
+                math.Quat.normalize_or_identity(q)
+            } else {
+                math.Quat.IDENTITY
+            }
+            r_rot = .Some(math.Quat.mul(qn, q_obmat))
+        }
+        let rot_vec = math.Vec3.X
+        let use_global = true
+        if params.rotmode == PART_ROT_NOR || params.rotmode == PART_ROT_NOR_TAN {
+            rot_vec = nor
+            use_global = false
+        } else if params.rotmode == PART_ROT_VEL {
+            rot_vec = vel
+            use_global = true
+        } else if params.rotmode == PART_ROT_GLOB_X {
+            rot_vec = math.Vec3.X
+            use_global = true
+        } else if params.rotmode == PART_ROT_GLOB_Y {
+            rot_vec = math.Vec3.Y
+            use_global = true
+        } else if params.rotmode == PART_ROT_GLOB_Z {
+            rot_vec = math.Vec3.Z
+            use_global = true
+        } else if params.rotmode == PART_ROT_OB_X {
+            rot_vec = obmat.x_axis.truncate()
+            use_global = false
+        } else if params.rotmode == PART_ROT_OB_Y {
+            rot_vec = obmat.y_axis.truncate()
+            use_global = false
+        } else if params.rotmode == PART_ROT_OB_Z {
+            rot_vec = obmat.z_axis.truncate()
+            use_global = false
+        } else {
+            rot_vec = math.Vec3.X
+            use_global = true
+        }
+        let base_rot = math.Quat.IDENTITY
+        if use_global {
+            let q2 = ba_core.blend_bridge.particle_geometry.vec_to_quat(
+                rot_vec.neg(),
+                0i16,
+                2i16,
+            )
+            base_rot = match r_rot {
+                .Some(rr) => math.Quat.normalize_or_identity(
+                    ba_core.blend_bridge.particle_geometry.interp_quat(
+                        q2,
+                        rr,
+                        params.randrotfac,
+                    ),
+                ),
+                .None => q2,
+            }
+        } else {
+            let q_imat = math.Quat.inverse(q_obmat)
+            let q2 = math.Quat.IDENTITY
+            if params.rotmode == PART_ROT_NOR_TAN {
+                let rv_l = math.Quat.mul_vec3(q_imat, rot_vec).normalize_or_zero()
+                let vt_l0 = math.Quat.mul_vec3(q_imat, vtan)
+                let ut_l = vt_l0.cross(rv_l).normalize_or_zero()
+                let vt_l = ut_l.cross(rv_l).normalize_or_zero()
+                let mat = math.Mat3.from_cols(rv_l, vt_l, ut_l)
+                q2 = math.Quat.normalize_or_identity(ps_quat_from_mat3(mat))
+            } else {
+                let rv_l = math.Quat.mul_vec3(q_imat, rot_vec.neg())
+                    .normalize_or_zero()
+                q2 = ba_core.blend_bridge.particle_geometry.vec_to_quat(
+                    rv_l,
+                    0i16,
+                    2i16,
+                )
+            }
+            let local_r = match r_rot {
+                .Some(rr) => math.Quat.normalize_or_identity(
+                    ba_core.blend_bridge.particle_geometry.interp_quat(
+                        q2,
+                        math.Quat.mul(rr, q_imat),
+                        params.randrotfac,
+                    ),
+                ),
+                .None => q2,
+            }
+            base_rot = math.Quat.mul(q_obmat, local_r)
+        }
+        let phasefac = params.phasefac
+        if params.randphasefac != 0.0f32 {
+            phasefac += params.randphasefac
+                * ps_frand_at(params.seed, rec.index, 20u32)
+        }
+        let q_phase = math.Quat.from_axis_angle(
+            math.Vec3.X,
+            phasefac * std.f32.PI,
+        )
+        rot = math.Quat.normalize_or_identity(
+            math.Quat.mul(base_rot, q_phase),
+        )
+    }
+
+    let ave = math.Vec3.ZERO
+    if params.avemode != 0i64 && params.avefac != 0.0f32 {
+        let dir = if params.avemode == PART_AVE_RAND {
+            let ra = math.Vec3.new(
+                2.0f32 * (ps_frand_at(params.seed, rec.index, 13u32) - 0.5f32),
+                2.0f32 * (ps_frand_at(params.seed, rec.index, 14u32) - 0.5f32),
+                2.0f32 * (ps_frand_at(params.seed, rec.index, 15u32) - 0.5f32),
+            )
+            obmat.transform_vector3(ra)
+        } else {
+            angular_velocity_vec(params.avemode, vel)
+        }
+        ave = dir.normalize_or_zero().scale(params.avefac)
+    }
+    return (loc, vel, rot, ave, poly)
+}
+
+priv fn ps_quat_from_mat3(m: math.Mat3) -> math.Quat {
+    let c0 = m.x_axis
+    let c1 = m.y_axis
+    let c2 = m.z_axis
+    let m00 = c0.x
+    let m01 = c1.x
+    let m02 = c2.x
+    let m10 = c0.y
+    let m11 = c1.y
+    let m12 = c2.y
+    let m20 = c0.z
+    let m21 = c1.z
+    let m22 = c2.z
+    let trace = m00 + m11 + m22
+    let x = 0.0f32
+    let y = 0.0f32
+    let z = 0.0f32
+    let w = 0.0f32
+    if trace > 0.0f32 {
+        let s = std.f32.sqrt(trace + 1.0f32) * 2.0f32
+        w = 0.25f32 * s
+        x = (m21 - m12) / s
+        y = (m02 - m20) / s
+        z = (m10 - m01) / s
+    } else if m00 > m11 && m00 > m22 {
+        let s = std.f32.sqrt(1.0f32 + m00 - m11 - m22) * 2.0f32
+        w = (m21 - m12) / s
+        x = 0.25f32 * s
+        y = (m01 + m10) / s
+        z = (m02 + m20) / s
+    } else if m11 > m22 {
+        let s = std.f32.sqrt(1.0f32 + m11 - m00 - m22) * 2.0f32
+        w = (m02 - m20) / s
+        x = (m01 + m10) / s
+        y = 0.25f32 * s
+        z = (m12 + m21) / s
+    } else {
+        let s = std.f32.sqrt(1.0f32 + m22 - m00 - m11) * 2.0f32
+        w = (m10 - m01) / s
+        x = (m02 + m20) / s
+        y = (m12 + m21) / s
+        z = 0.25f32 * s
+    }
+    return math.Quat.normalize_or_identity(
+        math.Quat.from_xyzw(x, y, z, w),
+    )
+}
+
+priv fn effector_falloff(eff: Effector, dist: f32) -> f32 {
+    if (eff.flag & PFIELD_USEMAX) != 0i64
+        && eff.maxdist > 0.0f32
+        && dist > eff.maxdist
+    {
+        return 0.0f32
+    }
+    if (eff.flag & PFIELD_USEMIN) != 0i64 && dist < eff.mindist {
+        return 1.0f32
+    }
+    let d = if (eff.flag & PFIELD_USEMIN) != 0i64 {
+        std.f32.max(dist - eff.mindist, 0.0f32)
+    } else {
+        dist
+    }
+    if eff.power == 0.0f32 {
+        return 1.0f32
+    }
+    if (eff.flag & PFIELD_USEMAX) != 0i64 && eff.maxdist > eff.mindist {
+        let lo = if (eff.flag & PFIELD_USEMIN) != 0i64 {
+            eff.mindist
+        } else {
+            0.0f32
+        }
+        let span = eff.maxdist - lo
+        return std.f32.pow(
+            1.0f32 - std.f32.clamp(d / span, 0.0f32, 1.0f32),
+            eff.power,
+        )
+    }
+    return 1.0f32 / std.f32.pow(1.0f32 + d, eff.power)
+}
+
+priv fn eval_force(
+    params: SimParams,
+    co: math.Vec3,
+    vel: math.Vec3,
+    size: f32,
+    p_idx: u32,
+    step_id: u32,
+) -> math.Vec3 {
+    let force = math.Vec3.ZERO
+    for eff in params.effectors {
+        let to_pt = co.sub(eff.loc)
+        let dist = to_pt.length()
+        let falloff = effector_falloff(eff, dist)
+        if falloff <= 0.0f32 {
+            continue
+        }
+        let f = math.Vec3.ZERO
+        if eff.kind == PFIELD_FORCE {
+            f = to_pt.normalize_or_zero().scale(eff.strength * falloff)
+        } else if eff.kind == PFIELD_WIND {
+            f = eff.nor.scale(eff.strength * falloff)
+        } else if eff.kind == PFIELD_VORTEX {
+            f = eff.nor.cross(to_pt).normalize_or_zero()
+                .scale(eff.strength * falloff)
+        } else if eff.kind == PFIELD_MAGNET {
+            f = eff.nor.cross(vel).scale(eff.strength * falloff)
+        } else if eff.kind == PFIELD_HARMONIC {
+            f = to_pt.neg().scale(eff.strength).sub(vel.scale(eff.damp))
+                .scale(falloff)
+        } else if eff.kind == PFIELD_TURBULENCE {
+            let tc = if (eff.flag & PFIELD_GLOBAL_CO) != 0i64 {
+                co
+            } else {
+                to_pt.add(eff.nor)
+            }
+            let tx = -1.0f32
+                + 2.0f32 * ba_blend.noise_bli_turbulence(
+                    eff.size,
+                    tc.x,
+                    tc.y,
+                    tc.z,
+                    2i32,
+                )
+            let ty = -1.0f32
+                + 2.0f32 * ba_blend.noise_bli_turbulence(
+                    eff.size,
+                    tc.y,
+                    tc.z,
+                    tc.x,
+                    2i32,
+                )
+            let tz = -1.0f32
+                + 2.0f32 * ba_blend.noise_bli_turbulence(
+                    eff.size,
+                    tc.z,
+                    tc.x,
+                    tc.y,
+                    2i32,
+                )
+            f = math.Vec3.new(tx, ty, tz).scale(eff.strength * falloff)
+        } else if eff.kind == PFIELD_DRAG {
+            let speed = vel.length()
+            if speed > 0.0f32 {
+                let s = std.f32.min(eff.strength, 2.0f32)
+                let d = std.f32.min(eff.damp, 2.0f32)
+                f = vel.scale(1.0f32 / speed).neg()
+                    .scale(falloff * speed * (s * speed + d))
+            } else {
+                f = math.Vec3.ZERO
+            }
+        } else {
+            f = math.Vec3.ZERO
+        }
+        if eff.flow != 0.0f32 && eff.kind != PFIELD_DRAG {
+            f = f.sub(vel.scale(eff.flow * falloff))
+        }
+        force = force.add(f)
+    }
+    if params.dragfac != 0.0f32 {
+        force = force.add(
+            vel.scale(-params.dragfac * size * size * vel.length()),
+        )
+    }
+    if params.brownfac != 0.0f32 {
+        let rng = ba_core.blend_bridge.particle_geometry.Rng.new_srandom(
+            ps_brown_seed(params.seed, step_id, p_idx),
+        )
+        force.x += (ba_core.blend_bridge.particle_geometry.Rng.float(mut rng)
+            - 0.5f32) * params.brownfac
+        force.y += (ba_core.blend_bridge.particle_geometry.Rng.float(mut rng)
+            - 0.5f32) * params.brownfac
+        force.z += (ba_core.blend_bridge.particle_geometry.Rng.float(mut rng)
+            - 0.5f32) * params.brownfac
+    }
+    return force
+}
+
+priv fn step_acc_at(
+    params: SimParams,
+    c: math.Vec3,
+    v: math.Vec3,
+    size: f32,
+    inv_mass: f32,
+    p_idx: u32,
+    step_id: u32,
+) -> math.Vec3 {
+    return eval_force(params, c, v, size, p_idx, step_id).scale(inv_mass)
+        .add(params.gravity)
+}
+
+priv fn step_particle(
+    params: SimParams,
+    mut co: math.Vec3,
+    mut vel: math.Vec3,
+    mut rot: math.Quat,
+    mut ave: math.Vec3,
+    mut prev_co: Option<math.Vec3>,
+    size: f32,
+    inv_mass: f32,
+    dfra: f32,
+    p_idx: u32,
+    step_id: u32,
+) {
+    if dfra <= 0.0f32 {
+        return
+    }
+    let timestep = 0.04f32 * params.timetweak
+    let dtime = dfra * timestep
+    let old_co = co
+    let old_vel = vel
+    let old_rot = rot
+    let integrator = params.integrator
+    if params.integrator == PART_INT_VERLET && prev_co is .None {
+        integrator = PART_INT_EULER
+    }
+    if integrator == PART_INT_EULER {
+        let a0 = step_acc_at(params, old_co, old_vel, size, inv_mass, p_idx, step_id)
+        co = old_co.add(old_vel.scale(dtime))
+        vel = old_vel.add(a0.scale(dtime))
+    } else if integrator == PART_INT_RK4 {
+        let a0 = step_acc_at(params, old_co, old_vel, size, inv_mass, p_idx, step_id)
+        let dx0 = old_vel.scale(dtime)
+        let dv0 = a0.scale(dtime)
+        let a1 = step_acc_at(
+            params,
+            old_co.add(dx0.scale(0.5f32)),
+            old_vel.add(dv0.scale(0.5f32)),
+            size,
+            inv_mass,
+            p_idx,
+            step_id,
+        )
+        let dx1 = old_vel.add(dv0.scale(0.5f32)).scale(dtime)
+        let dv1 = a1.scale(dtime)
+        let a2 = step_acc_at(
+            params,
+            old_co.add(dx1.scale(0.5f32)),
+            old_vel.add(dv1.scale(0.5f32)),
+            size,
+            inv_mass,
+            p_idx,
+            step_id,
+        )
+        let dx2 = old_vel.add(dv1.scale(0.5f32)).scale(dtime)
+        let dv2 = a2.scale(dtime)
+        let a3 = step_acc_at(
+            params,
+            old_co.add(dx2),
+            old_vel.add(dv2),
+            size,
+            inv_mass,
+            p_idx,
+            step_id,
+        )
+        let dx3 = old_vel.add(dv2).scale(dtime)
+        let dv3 = a3.scale(dtime)
+        co = old_co.add(
+            dx0.add(dx1.scale(2.0f32)).add(dx2.scale(2.0f32)).add(dx3)
+                .scale(1.0f32 / 6.0f32),
+        )
+        vel = old_vel.add(
+            dv0.add(dv1.scale(2.0f32)).add(dv2.scale(2.0f32)).add(dv3)
+                .scale(1.0f32 / 6.0f32),
+        )
+    } else if integrator == PART_INT_VERLET {
+        let a0 = step_acc_at(params, old_co, old_vel, size, inv_mass, p_idx, step_id)
+        let pc = match prev_co {
+            .Some(v) => v,
+            .None => old_co,
+        }
+        let next_co = old_co.add(old_co.sub(pc))
+            .add(a0.scale(dtime * dtime))
+        vel = next_co.sub(old_co).scale(1.0f32 / dtime)
+        co = next_co
+    } else {
+        // PART_INT_MIDPOINT (Blender default)
+        let a0 = step_acc_at(params, old_co, old_vel, size, inv_mass, p_idx, step_id)
+        let mid_co = old_co.add(old_vel.scale(dtime * 0.5f32))
+        let mid_vel = old_vel.add(a0.scale(dtime * 0.5f32))
+        let a1 = step_acc_at(params, mid_co, mid_vel, size, inv_mass, p_idx, step_id)
+        co = old_co.add(mid_vel.scale(dtime))
+        vel = old_vel.add(a1.scale(dtime))
+    }
+    prev_co = .Some(old_co)
+    if params.dampfac != 0.0f32 {
+        vel = vel.scale(1.0f32 - params.dampfac * 25.0f32 * dtime)
+    }
+
+    // basic_rotate
+    if (params.flag & PART_ROTATIONS) == 0i64 {
+        rot = math.Quat.IDENTITY
+        return
+    }
+    let dyn_rot = (params.flag & PART_ROT_DYN) != 0i64
+    let extrotfac = if dyn_rot { ave.length() } else { 0.0f32 }
+    let rot2 = math.Quat.IDENTITY
+    if dyn_rot
+        && (params.avemode == PART_AVE_VELOCITY
+            || params.avemode == PART_AVE_HORIZONTAL
+            || params.avemode == PART_AVE_VERTICAL)
+    {
+        let l1 = old_vel.length()
+        let l2 = vel.length()
+        if l1 == 0.0f32 || l2 == 0.0f32 {
+            ave = math.Vec3.ZERO
+        } else {
+            let axis = old_vel.cross(vel).normalize_or_zero()
+            let cos_a = std.f32.clamp(
+                old_vel.dot(vel) / (l1 * l2),
+                -1.0f32,
+                1.0f32,
+            )
+            ave = axis.scale(std.f32.acos(cos_a) / dtime)
+        }
+        let vec = angular_velocity_vec(params.avemode, vel)
+        match vec.try_normalize() {
+            .Some(axis) => {
+                rot2 = math.Quat.from_axis_angle(
+                    axis,
+                    dtime * params.avefac,
+                )
+            }
+            .None => {}
+        }
+    }
+    let rotfac = ave.length()
+    let rot1 = math.Quat.IDENTITY
+    if rotfac == 0.0f32 || !dyn_rot || extrotfac == 0.0f32 {
+        rot1 = math.Quat.IDENTITY
+    } else {
+        match ave.try_normalize() {
+            .Some(axis) => {
+                rot1 = math.Quat.from_axis_angle(axis, rotfac * dtime)
+            }
+            .None => {
+                rot1 = math.Quat.IDENTITY
+            }
+        }
+    }
+    rot = math.Quat.normalize_or_identity(
+        math.Quat.mul(rot2, math.Quat.mul(rot1, old_rot)),
+    )
+}
+
+priv fn ps_read_v3(
+    data_field: ba_blend.Value,
+    data_types: i64,
+    idx: u64,
+    elem_size: u64,
+    totpoint: u64,
+    endian: ba_blend.Endian,
+) -> Option<Option<Vec<[f32; 3]>>> {
+    if (data_types & (1i64 << idx.to_i64())) == 0i64 {
+        return .Some(.None)
+    }
+    let .Some(elem) = data_field.at(idx) else {
+        return .None
+    }
+    let .Some(bytes) = elem.data_bytes("") else {
+        return .None
+    }
+    let expected = match ba_core.checked_mul_u64(totpoint, elem_size) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if bytes.len() != expected {
+        return .None
+    }
+    let out = Vec.with_capacity<[f32; 3]>(totpoint)
+    let i = 0u64
+    while i < totpoint {
+        let base = i * elem_size
+        let x = ba_blend.Endian.f32(
+            endian,
+            [bytes[base], bytes[base + 1u64], bytes[base + 2u64], bytes[base + 3u64]],
+        )
+        let y = ba_blend.Endian.f32(
+            endian,
+            [bytes[base + 4u64], bytes[base + 5u64], bytes[base + 6u64], bytes[base + 7u64]],
+        )
+        let z = ba_blend.Endian.f32(
+            endian,
+            [bytes[base + 8u64], bytes[base + 9u64], bytes[base + 10u64], bytes[base + 11u64]],
+        )
+        out.push([x, y, z])
+        i += 1u64
+    }
+    return .Some(.Some(move out))
+}
+
+priv fn ps_read_v4(
+    data_field: ba_blend.Value,
+    data_types: i64,
+    idx: u64,
+    elem_size: u64,
+    totpoint: u64,
+    endian: ba_blend.Endian,
+) -> Option<Option<Vec<[f32; 4]>>> {
+    if (data_types & (1i64 << idx.to_i64())) == 0i64 {
+        return .Some(.None)
+    }
+    let .Some(elem) = data_field.at(idx) else {
+        return .None
+    }
+    let .Some(bytes) = elem.data_bytes("") else {
+        return .None
+    }
+    let expected = match ba_core.checked_mul_u64(totpoint, elem_size) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if bytes.len() != expected {
+        return .None
+    }
+    let out = Vec.with_capacity<[f32; 4]>(totpoint)
+    let i = 0u64
+    while i < totpoint {
+        let base = i * elem_size
+        let x = ba_blend.Endian.f32(
+            endian,
+            [bytes[base], bytes[base + 1u64], bytes[base + 2u64], bytes[base + 3u64]],
+        )
+        let y = ba_blend.Endian.f32(
+            endian,
+            [bytes[base + 4u64], bytes[base + 5u64], bytes[base + 6u64], bytes[base + 7u64]],
+        )
+        let z = ba_blend.Endian.f32(
+            endian,
+            [bytes[base + 8u64], bytes[base + 9u64], bytes[base + 10u64], bytes[base + 11u64]],
+        )
+        let w = ba_blend.Endian.f32(
+            endian,
+            [bytes[base + 12u64], bytes[base + 13u64], bytes[base + 14u64], bytes[base + 15u64]],
+        )
+        out.push([x, y, z, w])
+        i += 1u64
+    }
+    return .Some(.Some(move out))
+}
+
+priv fn ps_read_u32(
+    data_field: ba_blend.Value,
+    data_types: i64,
+    idx: u64,
+    elem_size: u64,
+    totpoint: u64,
+    endian: ba_blend.Endian,
+) -> Option<Option<Vec<u32>>> {
+    if (data_types & (1i64 << idx.to_i64())) == 0i64 {
+        return .Some(.None)
+    }
+    let .Some(elem) = data_field.at(idx) else {
+        return .None
+    }
+    let .Some(bytes) = elem.data_bytes("") else {
+        return .None
+    }
+    let expected = match ba_core.checked_mul_u64(totpoint, elem_size) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if bytes.len() != expected {
+        return .None
+    }
+    let out = Vec.with_capacity<u32>(totpoint)
+    let i = 0u64
+    while i < totpoint {
+        let base = i * elem_size
+        let v = ba_blend.Endian.u32(
+            endian,
+            [bytes[base], bytes[base + 1u64], bytes[base + 2u64], bytes[base + 3u64]],
+        )
+        out.push(v)
+        i += 1u64
+    }
+    return .Some(.Some(move out))
+}
+
+priv fn ps_read_f32(
+    data_field: ba_blend.Value,
+    data_types: i64,
+    idx: u64,
+    elem_size: u64,
+    totpoint: u64,
+    endian: ba_blend.Endian,
+) -> Option<Option<Vec<f32>>> {
+    if (data_types & (1i64 << idx.to_i64())) == 0i64 {
+        return .Some(.None)
+    }
+    let .Some(elem) = data_field.at(idx) else {
+        return .None
+    }
+    let .Some(bytes) = elem.data_bytes("") else {
+        return .None
+    }
+    let expected = match ba_core.checked_mul_u64(totpoint, elem_size) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if bytes.len() != expected {
+        return .None
+    }
+    let out = Vec.with_capacity<f32>(totpoint)
+    let i = 0u64
+    while i < totpoint {
+        let base = i * elem_size
+        let v = ba_blend.Endian.f32(
+            endian,
+            [bytes[base], bytes[base + 1u64], bytes[base + 2u64], bytes[base + 3u64]],
+        )
+        out.push(v)
+        i += 1u64
+    }
+    return .Some(.Some(move out))
+}
+
+priv fn parse_embedded_particle_frame(
+    entry: ba_blend.Value,
+) -> Option<ba_blend.BphysParticleFrame> {
+    let tot_i = entry.int("totpoint")
+    if tot_i < 0i64 {
+        return .None
+    }
+    let totpoint = tot_i.to_u64()
+    if totpoint == 0u64 {
+        return .Some(ba_blend.BphysParticleFrame {
+            totpoint: 0u64,
+            indices: .None,
+            locations: .None,
+            velocities: .None,
+            rotations: .None,
+            avelocities: .None,
+            sizes: .None,
+            times: .None,
+        })
+    }
+    let data_types = entry.int("data_types")
+    let .Some(data_field) = entry.field("data") else {
+        return .None
+    }
+    let endian = entry.file.header.endian
+    let indices_opt = match ps_read_u32(
+        data_field,
+        data_types,
+        0u64,
+        4u64,
+        totpoint,
+        endian,
+    ) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let locations_opt = match ps_read_v3(
+        data_field,
+        data_types,
+        1u64,
+        12u64,
+        totpoint,
+        endian,
+    ) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let velocities_opt = match ps_read_v3(
+        data_field,
+        data_types,
+        2u64,
+        12u64,
+        totpoint,
+        endian,
+    ) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let rotations_opt = match ps_read_v4(
+        data_field,
+        data_types,
+        3u64,
+        16u64,
+        totpoint,
+        endian,
+    ) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let avelocities_opt = match ps_read_v3(
+        data_field,
+        data_types,
+        4u64,
+        12u64,
+        totpoint,
+        endian,
+    ) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let sizes_opt = match ps_read_f32(
+        data_field,
+        data_types,
+        5u64,
+        4u64,
+        totpoint,
+        endian,
+    ) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let times_opt = match ps_read_v3(
+        data_field,
+        data_types,
+        6u64,
+        12u64,
+        totpoint,
+        endian,
+    ) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    return .Some(ba_blend.BphysParticleFrame {
+        totpoint: totpoint,
+        indices: indices_opt,
+        locations: locations_opt,
+        velocities: velocities_opt,
+        rotations: rotations_opt,
+        avelocities: avelocities_opt,
+        sizes: sizes_opt,
+        times: times_opt,
+    })
+}
+
+priv fn ps_hex_upper(s: str) -> str {
+    let out = std.text.with_capacity(s.len() * 2u64)
+    let i = 0u64
+    while i < s.len() {
+        std.text.push_hex_u64_upper(mut out, s.byte(i).to_u64(), 2u64)
+        i += 1u64
+    }
+    return out
+}
+
+priv fn ps_has_slash(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 47u8 || b == 92u8 {
+            return true
+        }
+        i += 1u64
+    }
+    return false
+}
+
+priv fn ps_pad_int(v: i64, width: u64) -> str {
+    let out: str = ""
+    if v < 0i64 {
+        out.push("-")
+        let mag = std.u64.wrapping_neg(v.to_u64())
+        let ww = if width > 0u64 { width - 1u64 } else { 0u64 }
+        std.text.push_u64_pad_start(mut out, mag, ww, std.text.Char(48u32))
+    } else {
+        std.text.push_u64_pad_start(
+            mut out,
+            v.to_u64(),
+            width,
+            std.text.Char(48u32),
+        )
+    }
+    return out
+}
+
+priv fn ps_fallback_cache_candidates(
+    ptcache: ba_blend.Value,
+    dir: str,
+    frame: i32,
+    base: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    if ps_has_slash(base) {
+        return out
+    }
+    let root = match ba_core.fs_resolve(dir) {
+        .Ok(r) => r,
+        .Err(_e) => return out,
+    }
+    let entries = match ba_core.fs_list(root) {
+        .Ok(e) => e,
+        .Err(_e) => return out,
+    }
+    let index = ptcache.int("index")
+    let fstr = ps_pad_int(frame.to_i64(), 6u64)
+    let istr = if index >= 0i64 {
+        ps_pad_int(index, 2u64)
+    } else {
+        "00"
+    }
+    let file_name = "${base}_${fstr}_${istr}.bphys"
+    let dirs = Vec.new<str>()
+    for ent in entries {
+        if std.text.starts_with(ent.name, "blendcache_") {
+            dirs.push(ba_core.path_join(root, ent.name))
+        }
+    }
+    dirs.sort()
+    for sub in dirs {
+        let joined = ba_core.path_join(sub, file_name)
+        match ba_core.fs_resolve(joined) {
+            .Ok(resolved) => {
+                if resolved == root || ba_core.path_is_under(resolved, root) {
+                    out.push(move resolved)
+                }
+            }
+            .Err(_e) => {}
+        }
+    }
+    return out
+}
+
+priv fn read_cache_frame(
+    ptcache: ba_blend.Value,
+    owner: ba_blend.Object,
+    dir_opt: Option<str>,
+    frame: i32,
+) -> Option<ba_blend.BphysParticleFrame> needs { std.sys.Fs } {
+    let flag = ptcache.int("flag")
+    if (flag & (PTCACHE_DISK_CACHE | PTCACHE_EXTERNAL)) == 0i64 {
+        let found: Option<ba_blend.Value> = .None
+        for e in ptcache.list("mem_cache") {
+            if e.ty_eq("PTCacheMem") && e.int("frame") == frame.to_i64() {
+                found = .Some(e)
+                break
+            }
+        }
+        let .Some(entry) = found else {
+            return .None
+        }
+        return parse_embedded_particle_frame(entry)
+    }
+    let dir = match dir_opt {
+        .Some(d) => d.clone(),
+        .None => return .None,
+    }
+    let candidates = ba_core.blend_bridge.cache_geometry.candidate_point_cache_paths(
+        ptcache,
+        owner,
+        dir,
+        frame,
+    )
+    if candidates.is_empty() && (flag & PTCACHE_EXTERNAL) == 0i64 {
+        let raw_name = ptcache.string("name")
+        let base = if raw_name.is_empty() {
+            ps_hex_upper(owner.name)
+        } else {
+            raw_name.clone()
+        }
+        if !ps_has_slash(base) {
+            let extra = ps_fallback_cache_candidates(
+                ptcache,
+                dir,
+                frame,
+                base,
+            )
+            candidates.append_move(move extra)
+        }
+    }
+    for path in candidates {
+        let .Some(bytes) = ba_blend.read_file_bounded(path) else {
+            continue
+        }
+        match ba_blend.parse_bphys_particles(bytes.view_of()) {
+            .Some(parsed) => return .Some(move parsed),
+            .None => {}
+        }
+    }
+    return .None
+}
+
+priv fn ps_sorted_contains_i32(frames: [i32], target: i32) -> bool {
+    let lo = 0u64
+    let hi = frames.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = frames[mid]
+        if v == target {
+            return true
+        }
+        if v < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    return false
+}
+
+priv fn find_cache_bracket(
+    ptcache: ba_blend.Value,
+    owner: ba_blend.Object,
+    dir_opt: Option<str>,
+    frame: f32,
+) -> Option<(
+    i32,
+    ba_blend.BphysParticleFrame,
+    Option<(i32, ba_blend.BphysParticleFrame)>,
+)> needs { std.sys.Fs } {
+    let flag = ptcache.int("flag")
+    let is_disk = (flag & (PTCACHE_DISK_CACHE | PTCACHE_EXTERNAL)) != 0i64
+    let is_baked = (flag & PTCACHE_BAKED) != 0i64
+    if !is_baked && !is_disk && (flag & PTCACHE_OUTDATED) != 0i64 {
+        return .None
+    }
+    if !is_disk {
+        let frames = Vec.new<i32>()
+        for e in ptcache.list("mem_cache") {
+            if e.ty_eq("PTCacheMem") {
+                let fint = e.int("frame")
+                if fint >= -2147483648i64 && fint <= 2147483647i64 {
+                    frames.push(fint.to_i32())
+                }
+            }
+        }
+        if frames.is_empty() {
+            return .None
+        }
+        frames.sort_unstable()
+        frames.dedup()
+        let rounded_f = std.f32.round(frame)
+        let rounded = rounded_f.to_i32()
+        if std.f32.abs(frame - rounded.to_f32()) < 1e-4f32
+            && ps_sorted_contains_i32(frames.view_of(), rounded)
+        {
+            let .Some(exact) = read_cache_frame(ptcache, owner, dir_opt, rounded) else {
+                return .None
+            }
+            return .Some((rounded, exact, .None))
+        }
+        let lo: Option<i32> = .None
+        let hi: Option<i32> = .None
+        for f in frames {
+            if f.to_f32() <= frame {
+                lo = .Some(f)
+            } else if hi is .None {
+                hi = .Some(f)
+                break
+            }
+        }
+        if lo is .Some(f1) && hi is .Some(f2) {
+            let .Some(d1) = read_cache_frame(ptcache, owner, dir_opt, f1) else {
+                return .None
+            }
+            let d2 = read_cache_frame(ptcache, owner, dir_opt, f2)
+            let second: Option<(i32, ba_blend.BphysParticleFrame)> = .None
+            match d2 {
+                .Some(d) => {
+                    second = .Some((f2, d))
+                }
+                .None => {}
+            }
+            return .Some((f1, d1, second))
+        }
+        if lo is .Some(f1)
+            && hi is .None
+            && (is_baked || (frame - f1.to_f32()) <= 1.0f32)
+        {
+            let .Some(d1) = read_cache_frame(ptcache, owner, dir_opt, f1) else {
+                return .None
+            }
+            return .Some((f1, d1, .None))
+        }
+        if lo is .None && hi is .Some(f2) && is_baked {
+            let .Some(d2) = read_cache_frame(ptcache, owner, dir_opt, f2) else {
+                return .None
+            }
+            return .Some((f2, d2, .None))
+        }
+        return .None
+    }
+    let start_i = int_or(ptcache, "startframe", 1i64)
+    let start = if start_i >= -2147483648i64 && start_i <= 2147483647i64 {
+        start_i.to_i32()
+    } else {
+        1i32
+    }
+    let end_i = int_or(ptcache, "endframe", 250i64)
+    let end0 = if end_i >= -2147483648i64 && end_i <= 2147483647i64 {
+        end_i.to_i32()
+    } else {
+        250i32
+    }
+    let end = std.num.max(end0, start)
+    let step_i = int_or(ptcache, "step", 1i64)
+    let step_raw = std.num.max(step_i, 1i64)
+    let step = if step_raw >= -2147483648i64 && step_raw <= 2147483647i64 {
+        step_raw.to_i32()
+    } else {
+        1i32
+    }
+    let rounded = std.f32.round(frame).to_i32()
+    if std.f32.abs(frame - rounded.to_f32()) < 1e-4f32 {
+        match read_cache_frame(ptcache, owner, dir_opt, rounded) {
+            .Some(d) => return .Some((rounded, d, .None)),
+            .None => {}
+        }
+    }
+    let clamped = std.f32.clamp(
+        frame,
+        start.to_f32(),
+        end.to_f32(),
+    )
+    let fl = std.f32.floor(clamped).to_i32()
+    let aligned_lo = start
+        + (std.num.max(fl - start, 0i32) / step) * step
+    let lo_res: Option<(i32, ba_blend.BphysParticleFrame)> = .None
+    let cands1: [i32; 3] = [fl, aligned_lo, start]
+    let ci = 0u64
+    while ci < 3u64 {
+        let cand = cands1[ci]
+        ci += 1u64
+        if cand >= start
+            && cand <= end
+            && cand.to_f32() <= clamped
+        {
+            match read_cache_frame(ptcache, owner, dir_opt, cand) {
+                .Some(d) => {
+                    lo_res = .Some((cand, d))
+                    break
+                }
+                .None => {}
+            }
+        }
+    }
+    if lo_res is .None {
+        let f = aligned_lo - step
+        while f >= start {
+            match read_cache_frame(ptcache, owner, dir_opt, f) {
+                .Some(d) => {
+                    lo_res = .Some((f, d))
+                    break
+                }
+                .None => {}
+            }
+            f -= step
+        }
+    }
+    let ce = std.f32.ceil(clamped).to_i32()
+    let aligned_hi = std.num.min(aligned_lo + step, end)
+    let hi_res: Option<(i32, ba_blend.BphysParticleFrame)> = .None
+    let cands2: [i32; 3] = [ce, aligned_hi, end]
+    let cj = 0u64
+    while cj < 3u64 {
+        let cand = cands2[cj]
+        cj += 1u64
+        if cand >= start
+            && cand <= end
+            && cand.to_f32() > clamped
+        {
+            match read_cache_frame(ptcache, owner, dir_opt, cand) {
+                .Some(d) => {
+                    hi_res = .Some((cand, d))
+                    break
+                }
+                .None => {}
+            }
+        }
+    }
+    let bracket_pair = (lo_res, hi_res)
+    match move bracket_pair {
+        (.Some(lr), .Some(hr)) => {
+            if lr.0 != hr.0 {
+                return .Some((lr.0, lr.1, .Some((hr.0, hr.1))))
+            }
+            return .Some((lr.0, lr.1, .None))
+        }
+        (.Some(lr), .None) => {
+            return .Some((lr.0, lr.1, .None))
+        }
+        (.None, .Some(hr)) => {
+            return .Some((hr.0, hr.1, .None))
+        }
+        (.None, .None) => {
+            return .None
+        }
+    }
+}
+
+priv struct CachedSample {
+    co: math.Vec3,
+    vel: Option<math.Vec3>,
+    rot: Option<math.Quat>,
+    ave: math.Vec3,
+    size: Option<f32>,
+    times: Option<[f32; 3]>,
+}
+
+priv fn index_cache_frame(
+    cf: ba_blend.BphysParticleFrame,
+) -> Map<u64, CachedSample> {
+    let map = Map.with_capacity<u64, CachedSample>(cf.totpoint)
+    if cf.locations is .None {
+        return map
+    }
+    if cf.locations is .Some(locs_v) {
+        let i = 0u64
+        while i < cf.totpoint {
+            let idx = i
+            if cf.indices is .Some(ids) {
+                idx = ids[i].to_u64()
+            }
+            let co = ba_core.v3_arr(locs_v[i])
+            if co.is_finite() {
+                let vel: Option<math.Vec3> = .None
+                if cf.velocities is .Some(vs) {
+                    let vc = ba_core.v3_arr(vs[i])
+                    if vc.is_finite() {
+                        vel = .Some(vc)
+                    }
+                }
+                let rot: Option<math.Quat> = .None
+                if cf.rotations is .Some(rs) {
+                    rot = quat_from_wxyz(rs[i])
+                }
+                let ave = math.Vec3.ZERO
+                if cf.avelocities is .Some(as_) {
+                    let ac = ba_core.v3_arr(as_[i])
+                    if ac.is_finite() {
+                        ave = ac
+                    }
+                }
+                let size: Option<f32> = .None
+                if cf.sizes is .Some(ss) {
+                    let sv = ss[i]
+                    if std.f32.is_finite(sv) {
+                        size = .Some(sv)
+                    }
+                }
+                let times: Option<[f32; 3]> = .None
+                if cf.times is .Some(ts) {
+                    let tv = ts[i]
+                    if std.f32.is_finite(tv[0u64])
+                        && std.f32.is_finite(tv[1u64])
+                        && std.f32.is_finite(tv[2u64])
+                    {
+                        times = .Some(tv)
+                    }
+                }
+                map.insert(
+                    idx,
+                    CachedSample {
+                        co: co,
+                        vel: vel,
+                        rot: rot,
+                        ave: ave,
+                        size: size,
+                        times: times,
+                    },
+                )
+            }
+            i += 1u64
+        }
+    }
+    return map
+}
+
+priv fn read_from_ptcache(
+    system: ba_blend.Value,
+    owner: ba_blend.Object,
+    dir_opt: Option<str>,
+    params: SimParams,
+    births: [BirthRecord],
+    faces: [TessFace],
+    frame: f32,
+) -> Option<Vec<ParticleState>> needs { std.sys.Fs } {
+    let ptcache: Option<ba_blend.Value> = system.follow("pointcache")
+    if ptcache is .None {
+        let list = system.list("ptcaches")
+        if list.len() > 0u64 {
+            ptcache = .Some(list[0u64])
+        }
+    }
+    let .Some(ptcache_v) = ptcache else {
+        return .None
+    }
+    let bracket = find_cache_bracket(ptcache_v, owner, dir_opt, frame)
+    let .Some(br) = bracket else {
+        return .None
+    }
+    let (f1, d1, second) = br
+    let m1 = index_cache_frame(d1)
+    let m2: Option<(i32, Map<u64, CachedSample>)> = .None
+    if second is .Some(sec) {
+        let f2 = sec.0
+        let map2 = index_cache_frame(sec.1)
+        m2 = .Some((f2, map2))
+    }
+    let timestep = 0.04f32 * params.timetweak
+    let from_vert = params.src == PART_FROM_VERT || faces.is_empty()
+    let out = Vec.with_capacity<ParticleState>(births.len())
+    for rec in births {
+        let s1 = m1.lookup(rec.index)
+        let s2: Option<CachedSample> = .None
+        if m2 is .Some(m2v) {
+            s2 = m2v.1.lookup(rec.index)
+        }
+        let time = rec.time
+        let dietime = rec.dietime
+        let lifetime = rec.lifetime
+        let ts_opt: Option<[f32; 3]> = .None
+        if s1 is .Some(sa) {
+            ts_opt = sa.times
+        }
+        if ts_opt is .None && s2 is .Some(sb) {
+            ts_opt = sb.times
+        }
+        if ts_opt is .Some(ts) {
+            time = ts[0u64]
+            dietime = ts[1u64]
+            lifetime = ts[2u64]
+        }
+        let alive = if frame < time {
+            PARS_UNBORN
+        } else if frame >= dietime {
+            PARS_DEAD
+        } else {
+            PARS_ALIVE
+        }
+        let poly = if from_vert {
+            0u64
+        } else if rec.num < faces.len() {
+            faces[rec.num].poly
+        } else {
+            0u64
+        }
+        let co = math.Vec3.ZERO
+        let vel = math.Vec3.ZERO
+        let rot = math.Quat.IDENTITY
+        let ave = math.Vec3.ZERO
+        let sz = rec.size
+        let present = false
+        if s1 is .Some(a)
+            && s2 is .Some(b)
+            && m2 is .Some(m2w)
+            && m2w.0 != f1
+        {
+            let f2 = m2w.0
+            let cf1 = std.f32.clamp(f1.to_f32(), time, dietime)
+            let cf2 = std.f32.clamp(f2.to_f32(), time, dietime)
+            let cf = std.f32.clamp(frame, time, dietime)
+            let dfra = cf2 - cf1
+            if std.f32.abs(dfra) > 1e-5f32 {
+                let t = std.f32.clamp((cf - cf1) / dfra, 0.0f32, 1.0f32)
+                if a.vel is .Some(v1) && b.vel is .Some(v2) {
+                    // Cubic Hermite interpolation matching Blender's particle key interpolation.
+                    let dt = dfra * timestep
+                    let t2 = t * t
+                    let t3 = t2 * t
+                    let h00 = 2.0f32 * t3 - 3.0f32 * t2 + 1.0f32
+                    let h10 = t3 - 2.0f32 * t2 + t
+                    let h01 = -2.0f32 * t3 + 3.0f32 * t2
+                    let h11 = t3 - t2
+                    co = a.co.scale(h00)
+                        .add(v1.scale(h10 * dt))
+                        .add(b.co.scale(h01))
+                        .add(v2.scale(h11 * dt))
+                    vel = v1.lerp(v2, t)
+                } else {
+                    co = a.co.lerp(b.co, t)
+                    vel = b.co.sub(a.co).scale(1.0f32 / (dfra * timestep))
+                }
+                let r1 = match a.rot {
+                    .Some(r) => r,
+                    .None => math.Quat.IDENTITY,
+                }
+                let r2 = match b.rot {
+                    .Some(r) => r,
+                    .None => math.Quat.IDENTITY,
+                }
+                rot = math.Quat.normalize_or_identity(
+                    math.Quat.slerp(r1, r2, t),
+                )
+                if a.size is .Some(x) && b.size is .Some(y) {
+                    sz = x + (y - x) * t
+                } else if a.size is .Some(x) {
+                    sz = x
+                } else if b.size is .Some(y) {
+                    sz = y
+                } else {
+                    sz = rec.size
+                }
+                ave = a.ave.lerp(b.ave, t)
+                present = true
+            } else {
+                co = a.co
+                vel = match a.vel {
+                    .Some(v) => v,
+                    .None => math.Vec3.ZERO,
+                }
+                rot = match a.rot {
+                    .Some(r) => r,
+                    .None => math.Quat.IDENTITY,
+                }
+                ave = a.ave
+                sz = match a.size {
+                    .Some(s) => s,
+                    .None => rec.size,
+                }
+                present = true
+            }
+        } else if s1 is .Some(a) {
+            co = a.co
+            vel = match a.vel {
+                .Some(v) => v,
+                .None => math.Vec3.ZERO,
+            }
+            rot = match a.rot {
+                .Some(r) => r,
+                .None => math.Quat.IDENTITY,
+            }
+            ave = a.ave
+            sz = match a.size {
+                .Some(s) => s,
+                .None => rec.size,
+            }
+            present = true
+        } else if s2 is .Some(b) {
+            co = b.co
+            vel = match b.vel {
+                .Some(v) => v,
+                .None => math.Vec3.ZERO,
+            }
+            rot = match b.rot {
+                .Some(r) => r,
+                .None => math.Quat.IDENTITY,
+            }
+            ave = b.ave
+            sz = match b.size {
+                .Some(s) => s,
+                .None => rec.size,
+            }
+            present = true
+        } else {
+            co = math.Vec3.ZERO
+            vel = math.Vec3.ZERO
+            rot = math.Quat.IDENTITY
+            ave = math.Vec3.ZERO
+            sz = rec.size
+            present = false
+        }
+        out.push(ParticleState {
+            index: rec.index,
+            co: co,
+            vel: vel,
+            rot: rot,
+            ave: ave,
+            size: sz,
+            time: time,
+            dietime: dietime,
+            lifetime: lifetime,
+            alive: alive,
+            unexist: rec.unexist || !present,
+            face: poly,
+            fuv: rec.fuv,
+        })
+    }
+    return .Some(move out)
+}
+
+priv fn try_saved_particle_states(
+    system: ba_blend.Value,
+    params: SimParams,
+    faces: [TessFace],
+    frame: f32,
+) -> Option<Vec<ParticleState>> {
+    let saved_cfra = system.float("cfra")
+    if !std.f32.is_finite(saved_cfra)
+        || std.f32.abs(saved_cfra - frame) > 1e-4f32
+    {
+        return .None
+    }
+    let count_i = system.int("totpart")
+    if count_i < 0i64 {
+        return .None
+    }
+    let count = count_i.to_u64()
+    if count == 0u64 {
+        return .None
+    }
+    let from_vert = params.src == PART_FROM_VERT || faces.is_empty()
+    let out = Vec.with_capacity<ParticleState>(count)
+    let expected_alive = 0u64
+    let actual_alive = 0u64
+    let records = system.array("particles")
+    let ri = 0u64
+    let index = 0u64
+    while index < count {
+        if ri >= records.len() {
+            return .None
+        }
+        let pa = records[ri]
+        ri += 1u64
+        if !pa.ty_eq("ParticleData") {
+            return .None
+        }
+        let alive = pa.int("alive")
+        if alive == 0i64 {
+            return .None
+        }
+        let time = pa.float("time")
+        let lifetime = pa.float("lifetime")
+        let dietime = pa.float("dietime")
+        let unexist = (pa.int("flag") & PARS_UNEXIST) != 0i64
+        if !unexist && time <= frame && frame < dietime {
+            expected_alive += 1u64
+            if alive == PARS_ALIVE || alive == PARS_DYING {
+                actual_alive += 1u64
+            }
+        }
+        let co = ba_core.v3_arr(pa.floats3("state.co"))
+        let vel = ba_core.v3_arr(pa.floats3("state.vel"))
+        let ave = ba_core.v3_arr(pa.floats3("state.ave"))
+        let rot_opt = quat_from_wxyz(pa.floats4("state.rot"))
+        let rot = match rot_opt {
+            .Some(r) => r,
+            .None => math.Quat.IDENTITY,
+        }
+        let size = pa.float("size")
+        if (alive == PARS_ALIVE || alive == PARS_DYING) && !co.is_finite() {
+            return .None
+        }
+        let poly = if from_vert {
+            0u64
+        } else {
+            let num_i = pa.int("num")
+            let n = if num_i < 0i64 { 0u64 } else { num_i.to_u64() }
+            if n < faces.len() {
+                faces[n].poly
+            } else {
+                0u64
+            }
+        }
+        out.push(ParticleState {
+            index: index,
+            co: co,
+            vel: if vel.is_finite() { vel } else { math.Vec3.ZERO },
+            rot: rot,
+            ave: if ave.is_finite() { ave } else { math.Vec3.ZERO },
+            size: if std.f32.is_finite(size) { size } else { params.size },
+            time: time,
+            dietime: dietime,
+            lifetime: lifetime,
+            alive: alive,
+            unexist: unexist,
+            face: poly,
+            fuv: pa.floats4("fuv"),
+        })
+        index += 1u64
+    }
+    if expected_alive > 0u64 && actual_alive == 0u64 {
+        return .None
+    }
+    return .Some(move out)
+}
+
+priv fn simulate_one(
+    rec: BirthRecord,
+    params: SimParams,
+    mesh: ba_blend.Mesh,
+    faces: [TessFace],
+    vnormals: [math.Vec3],
+    vg_vel: Option<Vec<f32>>,
+    motion: EmitterMotion,
+    frame: f32,
+) -> ParticleState {
+    let step_dfra = 1.0f32 / params.subframes.to_f32()
+    let from_vert = params.src == PART_FROM_VERT || faces.is_empty()
+    let poly_default = if from_vert {
+        0u64
+    } else if rec.num < faces.len() {
+        faces[rec.num].poly
+    } else {
+        0u64
+    }
+    if rec.unexist {
+        return ParticleState {
+            index: rec.index,
+            co: math.Vec3.ZERO,
+            vel: math.Vec3.ZERO,
+            rot: math.Quat.IDENTITY,
+            ave: math.Vec3.ZERO,
+            size: rec.size,
+            time: rec.time,
+            dietime: rec.dietime,
+            lifetime: rec.lifetime,
+            alive: PARS_UNBORN,
+            unexist: true,
+            face: poly_default,
+            fuv: rec.fuv,
+        }
+    }
+    if frame < rec.time {
+        let co = math.Vec3.ZERO
+        let vel = math.Vec3.ZERO
+        let rot = math.Quat.IDENTITY
+        let ave = math.Vec3.ZERO
+        let poly = poly_default
+        if (params.flag & PART_UNBORN) != 0i64 {
+            let bs = birth_state(
+                rec,
+                params,
+                mesh,
+                faces,
+                vnormals,
+                vg_vel,
+                motion,
+                frame,
+                step_dfra,
+            )
+            co = bs.0
+            vel = bs.1
+            rot = bs.2
+            ave = bs.3
+            poly = bs.4
+        }
+        return ParticleState {
+            index: rec.index,
+            co: co,
+            vel: vel,
+            rot: rot,
+            ave: ave,
+            size: rec.size,
+            time: rec.time,
+            dietime: rec.dietime,
+            lifetime: rec.lifetime,
+            alive: PARS_UNBORN,
+            unexist: false,
+            face: poly,
+            fuv: rec.fuv,
+        }
+    }
+    let is_dead = frame >= rec.dietime
+    if is_dead && (params.flag & PART_DIED) == 0i64 {
+        return ParticleState {
+            index: rec.index,
+            co: math.Vec3.ZERO,
+            vel: math.Vec3.ZERO,
+            rot: math.Quat.IDENTITY,
+            ave: math.Vec3.ZERO,
+            size: rec.size,
+            time: rec.time,
+            dietime: rec.dietime,
+            lifetime: rec.lifetime,
+            alive: PARS_DEAD,
+            unexist: false,
+            face: poly_default,
+            fuv: rec.fuv,
+        }
+    }
+    if params.phystype == PART_PHYS_NO {
+        let eval_f = if is_dead { rec.dietime } else { frame }
+        let bs = birth_state(
+            rec,
+            params,
+            mesh,
+            faces,
+            vnormals,
+            vg_vel,
+            motion,
+            eval_f,
+            step_dfra,
+        )
+        return ParticleState {
+            index: rec.index,
+            co: bs.0,
+            vel: bs.1,
+            rot: bs.2,
+            ave: bs.3,
+            size: rec.size,
+            time: rec.time,
+            dietime: rec.dietime,
+            lifetime: rec.lifetime,
+            alive: if is_dead { PARS_DEAD } else { PARS_ALIVE },
+            unexist: false,
+            face: bs.4,
+            fuv: rec.fuv,
+        }
+    }
+
+    let bs0 = birth_state(
+        rec,
+        params,
+        mesh,
+        faces,
+        vnormals,
+        vg_vel,
+        motion,
+        rec.time,
+        step_dfra,
+    )
+    let co = bs0.0
+    let vel = bs0.1
+    let rot = bs0.2
+    let ave = bs0.3
+    let poly = bs0.4
+    let target = if is_dead { rec.dietime } else { frame }
+    let pa_mass = if (params.flag & PART_SIZEMASS) != 0i64 {
+        std.f32.max(params.mass * rec.size, 1e-6f32)
+    } else {
+        params.mass
+    }
+    let inv_mass = 1.0f32 / pa_mass
+    let cur = rec.time
+    let prev_co: Option<math.Vec3> = .None
+    let step_id = std.f32.floor(cur * params.subframes.to_f32()).to_u32()
+    let p_idx = rec.index.to_u32()
+    if cur < target {
+        // Align first step to the next subframe boundary, matching Blender's dynamics_step.
+        let next_boundary = (std.f32.floor(cur / step_dfra) + 1.0f32) * step_dfra
+        let first_end = std.f32.min(next_boundary, target)
+        let dfra = first_end - cur
+        if dfra > 1e-6f32 {
+            step_particle(
+                params,
+                mut co,
+                mut vel,
+                mut rot,
+                mut ave,
+                mut prev_co,
+                rec.size,
+                inv_mass,
+                dfra,
+                p_idx,
+                step_id,
+            )
+            cur = first_end
+            step_id = std.u32.wrapping_add(step_id, 1u32)
+        }
+        while cur + step_dfra <= target + 1e-6f32 {
+            let dfra = std.f32.min(target - cur, step_dfra)
+            step_particle(
+                params,
+                mut co,
+                mut vel,
+                mut rot,
+                mut ave,
+                mut prev_co,
+                rec.size,
+                inv_mass,
+                dfra,
+                p_idx,
+                step_id,
+            )
+            cur += dfra
+            step_id = std.u32.wrapping_add(step_id, 1u32)
+            if target - cur <= 1e-6f32 {
+                break
+            }
+        }
+        if target - cur > 1e-6f32 {
+            step_particle(
+                params,
+                mut co,
+                mut vel,
+                mut rot,
+                mut ave,
+                mut prev_co,
+                rec.size,
+                inv_mass,
+                target - cur,
+                p_idx,
+                step_id,
+            )
+        }
+    }
+    return ParticleState {
+        index: rec.index,
+        co: co,
+        vel: vel,
+        rot: rot,
+        ave: ave,
+        size: rec.size,
+        time: rec.time,
+        dietime: rec.dietime,
+        lifetime: rec.lifetime,
+        alive: if is_dead { PARS_DEAD } else { PARS_ALIVE },
+        unexist: false,
+        face: poly,
+        fuv: rec.fuv,
+    }
+}
+
+/// Evaluate all emitter particles at `frame` in world space.
+/// Priority: valid `PTCache` (embedded or disk `.bphys`) -> saved `ParticleData`
+/// at matching `psys.cfra` -> deterministic sequential Blender 5.3 simulation.
+pub fn evaluate_emitter(
+    file: ba_blend.Blend,
+    dir_opt: Option<str>,
+    owner: ba_blend.Object,
+    system: ba_blend.Value,
+    part: ba_blend.Value,
+    mesh: ba_blend.Mesh,
+    emitter_world: math.Mat4,
+    worlds: Map<u64, math.Mat4>,
+    frame: f32,
+) -> Vec<ParticleState> needs { std.sys.Fs } {
+    let params = parse_sim_params(file, system, part, worlds)
+    let faces = build_tess_faces(mesh)
+    let vnormals = build_vertex_normals(mesh, faces.view_of())
+    let vg_density = vgroup_weights(mesh, system, PSYS_VG_DENSITY)
+    let vg_vel = vgroup_weights(mesh, system, PSYS_VG_VEL)
+    let vg_size = vgroup_weights(mesh, system, PSYS_VG_SIZE)
+    let births = load_or_distribute_births(
+        system,
+        part,
+        params,
+        mesh,
+        faces.view_of(),
+        vnormals.view_of(),
+        vg_density,
+        vg_size,
+    )
+    if births.is_empty() {
+        return Vec.new<ParticleState>()
+    }
+    let cached = read_from_ptcache(
+        system,
+        owner,
+        dir_opt,
+        params,
+        births.view_of(),
+        faces.view_of(),
+        frame,
+    )
+    match move cached {
+        .Some(c) => {
+            return c
+        }
+        .None => {}
+    }
+    let saved = try_saved_particle_states(system, params, faces.view_of(), frame)
+    match move saved {
+        .Some(s) => {
+            return s
+        }
+        .None => {}
+    }
+    let fmin_i = std.f32.floor(std.f32.min(params.sta, frame)).to_i32()
+    let f_min = std.i32.saturating_sub(fmin_i, 1i32)
+    let f_max = std.f32.ceil(std.f32.max(params.end, frame)).to_i32()
+    let motion = EmitterMotion.new(file, owner.old, f_min, f_max, emitter_world)
+    if births.len() >= 256u64 {
+        let out = Vec.with_capacity<ParticleState>(births.len())
+        let i = 0u64
+        while i < births.len() {
+            let rec = births[i]
+            out.push(simulate_one(
+                rec,
+                params,
+                mesh,
+                faces.view_of(),
+                vnormals.view_of(),
+                vg_vel,
+                motion,
+                frame,
+            ))
+            i += 1u64
+        }
+        return out
+    }
+    let out = Vec.with_capacity<ParticleState>(births.len())
+    let i = 0u64
+    while i < births.len() {
+        let rec = births[i]
+        out.push(simulate_one(
+            rec,
+            params,
+            mesh,
+            faces.view_of(),
+            vnormals.view_of(),
+            vg_vel,
+            motion,
+            frame,
+        ))
+        i += 1u64
+    }
+    return out
+}
+
+/// Evaluate world-space trajectory curves for an emitter system with
+/// `ren_as == PART_DRAW_PATH`. Each returned entry is `(points, radii, face, fuv)`.
+pub fn evaluate_emitter_trajectories(
+    file: ba_blend.Blend,
+    owner: ba_blend.Object,
+    system: ba_blend.Value,
+    part: ba_blend.Value,
+    mesh: ba_blend.Mesh,
+    emitter_world: math.Mat4,
+    worlds: Map<u64, math.Mat4>,
+    segments: u64,
+) -> Vec<(Vec<math.Vec3>, Vec<f32>, u64, [f32; 4])> {
+    let params = parse_sim_params(file, system, part, worlds)
+    let faces = build_tess_faces(mesh)
+    let vnormals = build_vertex_normals(mesh, faces.view_of())
+    let vg_density = vgroup_weights(mesh, system, PSYS_VG_DENSITY)
+    let vg_vel = vgroup_weights(mesh, system, PSYS_VG_VEL)
+    let vg_size = vgroup_weights(mesh, system, PSYS_VG_SIZE)
+    let births = load_or_distribute_births(
+        system,
+        part,
+        params,
+        mesh,
+        faces.view_of(),
+        vnormals.view_of(),
+        vg_density,
+        vg_size,
+    )
+    if births.is_empty() || segments == 0u64 {
+        return Vec.new<(Vec<math.Vec3>, Vec<f32>, u64, [f32; 4])>()
+    }
+    let path_start = std.f32.clamp(
+        float_or(part, "path_start", 0.0f32),
+        0.0f32,
+        1.0f32,
+    )
+    let path_end = std.f32.clamp(
+        float_or(part, "path_end", 1.0f32),
+        path_start,
+        1.0f32,
+    )
+    let rad_scale = std.f32.max(
+        float_or(part, "rad_scale", 0.01f32),
+        0.0f32,
+    ) * 0.5f32
+    let rad_root = std.f32.max(
+        float_or(part, "rad_root", 1.0f32) * rad_scale,
+        0.0f32,
+    )
+    let rad_tip = std.f32.max(
+        float_or(part, "rad_tip", 0.0f32) * rad_scale,
+        0.0f32,
+    )
+    let shape = float_or(part, "shape", 0.0f32)
+    let close_tip = (int_or(part, "shape_flag", 1i64) & 1i64) != 0i64
+    let f_min = std.i32.saturating_sub(
+        std.f32.floor(params.sta).to_i32(),
+        1i32,
+    )
+    let f_max = std.f32.ceil(params.end + params.lifetime).to_i32()
+    let motion = EmitterMotion.new(file, owner.old, f_min, f_max, emitter_world)
+    let step_dfra = 1.0f32 / params.subframes.to_f32()
+    let out = Vec.new<(Vec<math.Vec3>, Vec<f32>, u64, [f32; 4])>()
+    let bi = 0u64
+    while bi < births.len() {
+        let rec = births[bi]
+        bi += 1u64
+        if rec.unexist || rec.lifetime <= 0.0f32 || path_end <= path_start {
+            continue
+        }
+        let bs = birth_state(
+            rec,
+            params,
+            mesh,
+            faces.view_of(),
+            vnormals.view_of(),
+            vg_vel,
+            motion,
+            rec.time,
+            step_dfra,
+        )
+        let co = bs.0
+        let vel = bs.1
+        let rot = bs.2
+        let ave = bs.3
+        let poly = bs.4
+        let pa_mass = if (params.flag & PART_SIZEMASS) != 0i64 {
+            std.f32.max(params.mass * rec.size, 1e-6f32)
+        } else {
+            params.mass
+        }
+        let inv_mass = 1.0f32 / pa_mass
+        let cur = rec.time
+        let prev_co: Option<math.Vec3> = .None
+        let step_id = std.f32.floor(cur * params.subframes.to_f32()).to_u32()
+        let p_idx = rec.index.to_u32()
+        let pts = Vec.with_capacity<math.Vec3>(segments + 1u64)
+        let rads = Vec.with_capacity<f32>(segments + 1u64)
+        let ok = true
+        let k = 0u64
+        while k <= segments {
+            let u = k.to_f32() / segments.to_f32()
+            let frac = path_start + (path_end - path_start) * u
+            let target = rec.time + rec.lifetime * frac
+            if params.phystype != PART_PHYS_NO {
+                while cur + 1e-6f32 < target {
+                    let dfra = std.f32.min(target - cur, step_dfra)
+                    step_particle(
+                        params,
+                        mut co,
+                        mut vel,
+                        mut rot,
+                        mut ave,
+                        mut prev_co,
+                        rec.size,
+                        inv_mass,
+                        dfra,
+                        p_idx,
+                        step_id,
+                    )
+                    cur += dfra
+                    step_id = std.u32.wrapping_add(step_id, 1u32)
+                }
+            }
+            if !co.is_finite() {
+                ok = false
+                break
+            }
+            pts.push(co)
+            let r = ba_blend.shape_radius(shape, rad_root, rad_tip, u)
+            let rr = if close_tip && k == segments { 0.0f32 } else { r }
+            rads.push(std.f32.max(rr, 0.0f32))
+            k += 1u64
+        }
+        if ok {
+            out.push((pts, rads, poly, rec.fuv))
+        }
+    }
+    return out
+}

@@ -1,0 +1,352 @@
+/// Clean-room procedural gradient noise for Blender `mathutils.noise`
+/// primitives (`noise`, `turbulence`, `fractal`, and legacy turbulence).
+///
+/// Lattice gradients are selected by deterministic wrapping integer hashing,
+/// blended with cubic or quintic fades, and bounded to standard signed or
+/// unsigned noise ranges.
+namespace ba_core.anim
+
+@derive(Copy, Eq, Show)
+pub enum NoiseBasis {
+    Blender
+    PerlinOriginal
+    PerlinNew
+    CellNoise
+}
+
+pub fn NoiseBasis.default() -> NoiseBasis {
+    .PerlinOriginal
+}
+
+pub fn NoiseBasis.parse(name: str) -> Option<NoiseBasis> {
+    match name {
+        "BLENDER" => .Some(.Blender),
+        "PERLIN_ORIGINAL" => .Some(.PerlinOriginal),
+        "PERLIN_NEW" => .Some(.PerlinNew),
+        "CELLNOISE" => .Some(.CellNoise),
+        _ => .None,
+    }
+}
+
+@inline
+priv fn adn_lerp(t: f32, a: f32, b: f32) -> f32 {
+    a + t * (b - a)
+}
+
+@inline
+priv fn adn_npfade(t: f32) -> f32 {
+    t * t * t * (t * (t * 6.0f32 - 15.0f32) + 10.0f32)
+}
+
+@inline
+@overflow(wrap)
+priv fn adn_lattice_hash(ix: u32, iy: u32, iz: u32) -> u64 {
+    let x = ba_core.wrap_mul_u64(ix.to_u64(), 0x9e37_79b9_7f4a_7c15u64)
+    let y = ba_core.wrap_mul_u64(iy.to_u64(), 0xc2b2_ae3d_27d4_eb4fu64)
+    let z = ba_core.wrap_mul_u64(iz.to_u64(), 0x165a_0b7b_9e37_79b9u64)
+    std.hash.mix64(ba_core.wrap_add_u64(ba_core.wrap_add_u64(x, y), z))
+}
+
+@inline
+@overflow(wrap)
+priv fn adn_grad_dot(hash_val: u64, x: f32, y: f32, z: f32) -> f32 {
+    let h = (hash_val & 15u64).to_u32()
+    let u: f32 = if h < 8u32 { x } else { y }
+    let v_raw: f32 = if h < 4u32 {
+        y
+    } else if h == 12u32 || h == 14u32 {
+        x
+    } else {
+        z
+    }
+    let uu: f32 = if (h & 1u32) == 0u32 { u } else { -u }
+    let vv: f32 = if (h & 2u32) == 0u32 { v_raw } else { -v_raw }
+    0.70710677f32 * (uu + vv)
+}
+
+@overflow(wrap)
+priv fn adn_new_perlin(x: f32, y: f32, z: f32) -> f32 {
+    let sx = if std.f32.is_finite(x) { x } else { 0.0f32 }
+    let sy = if std.f32.is_finite(y) { y } else { 0.0f32 }
+    let sz = if std.f32.is_finite(z) { z } else { 0.0f32 }
+    let fx = sx.floor()
+    let fy = sy.floor()
+    let fz = sz.floor()
+    let xi = std.i32.cast_unsigned(std.f32.to_i32_sat(fx))
+    let yi = std.i32.cast_unsigned(std.f32.to_i32_sat(fy))
+    let zi = std.i32.cast_unsigned(std.f32.to_i32_sat(fz))
+    let x1 = ba_core.wrap_add_u32(xi, 1u32)
+    let y1 = ba_core.wrap_add_u32(yi, 1u32)
+    let z1 = ba_core.wrap_add_u32(zi, 1u32)
+    let xr = sx - fx
+    let yr = sy - fy
+    let zr = sz - fz
+    let u = adn_npfade(xr)
+    let v = adn_npfade(yr)
+    let w = adn_npfade(zr)
+    let aa = adn_lattice_hash(xi, yi, zi)
+    let ba = adn_lattice_hash(x1, yi, zi)
+    let ab = adn_lattice_hash(xi, y1, zi)
+    let bb = adn_lattice_hash(x1, y1, zi)
+    let aa1 = adn_lattice_hash(xi, yi, z1)
+    let ba1 = adn_lattice_hash(x1, yi, z1)
+    let ab1 = adn_lattice_hash(xi, y1, z1)
+    let bb1 = adn_lattice_hash(x1, y1, z1)
+    let value = adn_lerp(
+        w,
+        adn_lerp(
+            v,
+            adn_lerp(u, adn_grad_dot(aa, xr, yr, zr), adn_grad_dot(ba, xr - 1.0f32, yr, zr)),
+            adn_lerp(
+                u,
+                adn_grad_dot(ab, xr, yr - 1.0f32, zr),
+                adn_grad_dot(bb, xr - 1.0f32, yr - 1.0f32, zr),
+            ),
+        ),
+        adn_lerp(
+            v,
+            adn_lerp(
+                u,
+                adn_grad_dot(aa1, xr, yr, zr - 1.0f32),
+                adn_grad_dot(ba1, xr - 1.0f32, yr, zr - 1.0f32),
+            ),
+            adn_lerp(
+                u,
+                adn_grad_dot(ab1, xr, yr - 1.0f32, zr - 1.0f32),
+                adn_grad_dot(bb1, xr - 1.0f32, yr - 1.0f32, zr - 1.0f32),
+            ),
+        ),
+    )
+    std.f32.clamp(value, -1.0f32, 1.0f32)
+}
+
+@overflow(wrap)
+priv fn adn_perlin_setup(val: f32) -> (u32, u32, f32, f32) {
+    let t = if std.f32.is_finite(val) { val } else { 0.0f32 }
+    let f = std.f32.floor(t)
+    let i = std.f32.to_i32_sat(f)
+    let b0 = std.i32.cast_unsigned(i)
+    let b1 = ba_core.wrap_add_u32(b0, 1u32)
+    let r0 = t - f
+    (b0, b1, r0, r0 - 1.0f32)
+}
+
+@inline
+priv fn adn_surve(t: f32) -> f32 {
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+@overflow(wrap)
+priv fn adn_org_perlin(x: f32, y: f32, z: f32) -> f32 {
+    let (bx0, bx1, rx0, rx1) = adn_perlin_setup(x)
+    let (by0, by1, ry0, ry1) = adn_perlin_setup(y)
+    let (bz0, bz1, rz0, rz1) = adn_perlin_setup(z)
+    let sx = adn_surve(rx0)
+    let sy = adn_surve(ry0)
+    let sz = adn_surve(rz0)
+    let a0 = adn_lerp(
+        sx,
+        adn_grad_dot(adn_lattice_hash(bx0, by0, bz0), rx0, ry0, rz0),
+        adn_grad_dot(adn_lattice_hash(bx1, by0, bz0), rx1, ry0, rz0),
+    )
+    let b0 = adn_lerp(
+        sx,
+        adn_grad_dot(adn_lattice_hash(bx0, by1, bz0), rx0, ry1, rz0),
+        adn_grad_dot(adn_lattice_hash(bx1, by1, bz0), rx1, ry1, rz0),
+    )
+    let c = adn_lerp(sy, a0, b0)
+    let a1 = adn_lerp(
+        sx,
+        adn_grad_dot(adn_lattice_hash(bx0, by0, bz1), rx0, ry0, rz1),
+        adn_grad_dot(adn_lattice_hash(bx1, by0, bz1), rx1, ry0, rz1),
+    )
+    let b1 = adn_lerp(
+        sx,
+        adn_grad_dot(adn_lattice_hash(bx0, by1, bz1), rx0, ry1, rz1),
+        adn_grad_dot(adn_lattice_hash(bx1, by1, bz1), rx1, ry1, rz1),
+    )
+    let d = adn_lerp(sy, a1, b1)
+    std.f32.clamp(1.5f32 * adn_lerp(sz, c, d), -1.0f32, 1.0f32)
+}
+
+@overflow(wrap)
+priv fn adn_org_blender_noise(x: f32, y: f32, z: f32) -> f32 {
+    let sx = if std.f32.is_finite(x) { x } else { 0.0f32 }
+    let sy = if std.f32.is_finite(y) { y } else { 0.0f32 }
+    let sz = if std.f32.is_finite(z) { z } else { 0.0f32 }
+    let fx = sx.floor()
+    let fy = sy.floor()
+    let fz = sz.floor()
+    let ox = sx - fx
+    let oy = sy - fy
+    let oz = sz - fz
+    let ix = std.i32.cast_unsigned(std.f32.to_i32_sat(fx))
+    let iy = std.i32.cast_unsigned(std.f32.to_i32_sat(fy))
+    let iz = std.i32.cast_unsigned(std.f32.to_i32_sat(fz))
+    let ix1 = ba_core.wrap_add_u32(ix, 1u32)
+    let iy1 = ba_core.wrap_add_u32(iy, 1u32)
+    let iz1 = ba_core.wrap_add_u32(iz, 1u32)
+    let jx = ox - 1.0f32
+    let jy = oy - 1.0f32
+    let jz = oz - 1.0f32
+    let cn1 = 1.0f32 - 3.0f32 * ox * ox + 2.0f32 * ox * ox * ox
+    let cn2 = 1.0f32 - 3.0f32 * oy * oy + 2.0f32 * oy * oy * oy
+    let cn3 = 1.0f32 - 3.0f32 * oz * oz + 2.0f32 * oz * oz * oz
+    let cn4 = 1.0f32 - 3.0f32 * jx * jx - 2.0f32 * jx * jx * jx
+    let cn5 = 1.0f32 - 3.0f32 * jy * jy - 2.0f32 * jy * jy * jy
+    let cn6 = 1.0f32 - 3.0f32 * jz * jz - 2.0f32 * jz * jz * jz
+    let n = 0.5f32
+    n += cn1 * cn2 * cn3 * adn_grad_dot(adn_lattice_hash(ix, iy, iz), ox, oy, oz)
+    n += cn1 * cn2 * cn6 * adn_grad_dot(adn_lattice_hash(ix, iy, iz1), ox, oy, jz)
+    n += cn1 * cn5 * cn3 * adn_grad_dot(adn_lattice_hash(ix, iy1, iz), ox, jy, oz)
+    n += cn1 * cn5 * cn6 * adn_grad_dot(adn_lattice_hash(ix, iy1, iz1), ox, jy, jz)
+    n += cn4 * cn2 * cn3 * adn_grad_dot(adn_lattice_hash(ix1, iy, iz), jx, oy, oz)
+    n += cn4 * cn2 * cn6 * adn_grad_dot(adn_lattice_hash(ix1, iy, iz1), jx, oy, jz)
+    n += cn4 * cn5 * cn3 * adn_grad_dot(adn_lattice_hash(ix1, iy1, iz), jx, jy, oz)
+    n += cn4 * cn5 * cn6 * adn_grad_dot(adn_lattice_hash(ix1, iy1, iz1), jx, jy, jz)
+    std.f32.clamp(n, 0.0f32, 1.0f32)
+}
+
+@overflow(wrap)
+priv fn adn_cell_noise_u(x: f32, y: f32, z: f32) -> f32 {
+    let xr = (x + 0.000_001f32) * 1.000_01f32
+    let yr = (y + 0.000_001f32) * 1.000_01f32
+    let zr = (z + 0.000_001f32) * 1.000_01f32
+    let xi = std.i32.cast_unsigned(std.f32.to_i32_sat(xr.floor()))
+    let yi = std.i32.cast_unsigned(std.f32.to_i32_sat(yr.floor()))
+    let zi = std.i32.cast_unsigned(std.f32.to_i32_sat(zr.floor()))
+    let n0 = ba_core.wrap_add_u32(xi, ba_core.wrap_mul_u32(yi, 1301u32))
+    let n1 = ba_core.wrap_add_u32(n0, ba_core.wrap_mul_u32(zi, 314_159u32))
+    let n = n1 ^ (n1 << 13u32)
+    let inner = ba_core.wrap_add_u32(ba_core.wrap_mul_u32(ba_core.wrap_mul_u32(n, n), 15_731u32), 789_221u32)
+    let m = ba_core.wrap_add_u32(ba_core.wrap_mul_u32(n, inner), 1_376_312_589u32)
+    m.to_f32() / 4_294_967_296.0f32
+}
+
+/// Unsigned generic noise in `[0, 1]` for the chosen basis.
+pub fn generic_noise_u(x: f32, y: f32, z: f32, basis: NoiseBasis) -> f32 {
+    let u: f32 = match basis {
+        .PerlinOriginal => 0.5f32 + 0.5f32 * adn_org_perlin(x, y, z),
+        .PerlinNew => 0.5f32 + 0.5f32 * adn_new_perlin(x, y, z),
+        .CellNoise => adn_cell_noise_u(x, y, z),
+        .Blender => adn_org_blender_noise(x + 1.0f32, y + 1.0f32, z + 1.0f32),
+    }
+    std.f32.clamp(u, 0.0f32, 1.0f32)
+}
+
+priv fn adn_signed_noise(x: f32, y: f32, z: f32, basis: NoiseBasis) -> f32 {
+    let s: f32 = match basis {
+        .PerlinOriginal => adn_org_perlin(x, y, z),
+        .PerlinNew => adn_new_perlin(x, y, z),
+        .CellNoise => 2.0f32 * adn_cell_noise_u(x, y, z) - 1.0f32,
+        .Blender => 2.0f32 * adn_org_blender_noise(x, y, z) - 1.0f32,
+    }
+    std.f32.clamp(s, -1.0f32, 1.0f32)
+}
+
+/// `mathutils.noise.noise(position, noise_basis=...)`.
+pub fn noise(v: [f32; 3], basis: NoiseBasis) -> f64 {
+    (2.0f32 * generic_noise_u(v[0], v[1], v[2], basis) - 1.0f32).to_f64()
+}
+
+/// `mathutils.noise.turbulence(position, octaves, hard, basis, amp_scale, freq_scale)`.
+pub fn turbulence(
+    v: [f32; 3],
+    octaves: i32,
+    hard: bool,
+    basis: NoiseBasis,
+    amp_scale: f32,
+    freq_scale: f32,
+) -> f64 {
+    let x = v[0]
+    let y = v[1]
+    let z = v[2]
+    let amp = 1.0f32
+    let out = 2.0f32 * generic_noise_u(x, y, z, basis) - 1.0f32
+    if hard {
+        out = out.abs()
+    }
+    let i: i32 = 1i32
+    while i < octaves {
+        amp = amp * amp_scale
+        x = x * freq_scale
+        y = y * freq_scale
+        z = z * freq_scale
+        let t = amp * (2.0f32 * generic_noise_u(x, y, z, basis) - 1.0f32)
+        if hard {
+            t = t.abs()
+        }
+        out = out + t
+        i += 1i32
+    }
+    out.to_f64()
+}
+
+/// `mathutils.noise.fractal(position, h, lacunarity, octaves, basis)`.
+pub fn fractal(v: [f32; 3], h: f32, lacunarity: f32, octaves: f32, basis: NoiseBasis) -> f64 {
+    let x = v[0]
+    let y = v[1]
+    let z = v[2]
+    let value = 0.0f32
+    let pwr = 1.0f32
+    let pw_hl = std.f32.pow(lacunarity, -h)
+    let whole = octaves.to_i32()
+    let i: i32 = 0i32
+    while i < whole {
+        value = value + adn_signed_noise(x, y, z, basis) * pwr
+        pwr = pwr * pw_hl
+        x = x * lacunarity
+        y = y * lacunarity
+        z = z * lacunarity
+        i += 1i32
+    }
+    let rmd = octaves - octaves.floor()
+    if rmd != 0.0f32 {
+        value = value + rmd * adn_signed_noise(x, y, z, basis) * pwr
+    }
+    value.to_f64()
+}
+
+/// Legacy `FMod_Noise` turbulence (uses the `Blender` basis).
+pub fn legacy_fmod_turbulence(size: f32, x: f32, y: f32, z: f32, oct: i32) -> f32 {
+    let inv: f32 = if size != 0.0f32 { 1.0f32 / size } else { 1.0f32 }
+    let xr = x * inv
+    let yr = y * inv
+    let zr = z * inv
+    let sum = 0.0f32
+    let amp = 1.0f32
+    let fscale = 1.0f32
+    let i: i32 = 0i32
+    while i <= oct {
+        let t = adn_org_blender_noise(fscale * xr + 1.0f32, fscale * yr + 1.0f32, fscale * zr + 1.0f32)
+        sum = sum + t * amp
+        amp = amp * 0.5f32
+        fscale = fscale * 2.0f32
+        if i == oct {
+            break
+        }
+        i += 1i32
+    }
+    let e: i32 = if oct > 0i32 { oct } else { 0i32 }
+    let div = 2.0f32 - ba_core.powi_f32(0.5f32, e)
+    if div != 0.0f32 { sum / div } else { sum }
+}
+
+// Process-global atomic slot holding the xorshift state; slots 16..63 are free.
+priv const adn_RNG_SLOT: u32 = 63u32
+priv const adn_RNG_SEED: u64 = 0x9e37_79b9_7f4a_7c15u64
+
+/// `mathutils.noise.random()` returning a float in `[0, 1)`.
+@overflow(wrap)
+pub fn random() -> f64 needs { ba_core.CoreOs } {
+    let x = ba_core.CoreOs.slot_load(adn_RNG_SLOT)
+    if x == 0u64 {
+        x = adn_RNG_SEED
+    }
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    ba_core.CoreOs.slot_store(adn_RNG_SLOT, x)
+    let hi = (x >> 32u64).to_u32()
+    (hi.to_f32() / 4_294_967_296.0f32).to_f64()
+}

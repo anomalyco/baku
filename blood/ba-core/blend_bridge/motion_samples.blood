@@ -1,0 +1,1583 @@
+namespace ba_core.blend_bridge.motion_samples
+
+// Saved-frame shutter motion for transform and deformation animation.
+// The surface hook runs before BSG1 entities and meshes exist, so bind by a
+// content-addressed BAMOT001 asset payload consumed by the worker.
+
+// Cycles Object::MAX_MOTION_STEPS is 129 (2^7 intervals + the endpoint).
+priv const MOTION_EXPONENT: u64 = 7u64
+priv const MAGIC: [u8; 8] = [66u8, 65u8, 77u8, 79u8, 84u8, 48u8, 48u8, 49u8]
+priv const GEOMETRY: [u8; 16] = [1u8; 16]
+
+priv struct Record {
+    name: str
+    center: [f32; 12]
+    transform: Option<Vec<[f32; 12]>>
+    deform: Option<(u32, Vec<f32>)>
+    normals: Vec<f32>
+    // Triangle corners per step, or zero for one normal per vertex.
+    corners: u32
+    stride: u8
+}
+
+priv struct Frame {
+    transforms: Map<u64, [f32; 12]>
+    deform: Map<u64, Vec<[f32; 3]>>
+}
+
+priv struct PackedDeform {
+    vertices: u32
+    positions: Vec<f32>
+    corners: u32
+    normals: Vec<f32>
+}
+
+priv fn temp_id(old: u64) -> [u8; 16] {
+    let id: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        id[i] = ((old >> (i * 8u64)) & 0xffu64).to_u8()
+        i += 1u64
+    }
+    id[8u64] = 0x42u8
+    id
+}
+
+priv fn finite(value: f32) -> bool {
+    return std.f32.is_finite(value)
+}
+
+priv fn mn_affine_finite(a: [f32; 12]) -> bool {
+    let i: u64 = 0u64
+    while i < 12u64 {
+        if !std.f32.is_finite(a[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    return true
+}
+
+priv fn mn_affine_eq(a: [f32; 12], b: [f32; 12]) -> bool {
+    let i: u64 = 0u64
+    while i < 12u64 {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    return true
+}
+
+priv fn mn_triples_eq(a: [[f32; 3]], b: [[f32; 3]]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i][0] != b[i][0] || a[i][1] != b[i][1] || a[i][2] != b[i][2] {
+            return false
+        }
+        i += 1u64
+    }
+    return true
+}
+
+priv fn mn_triples_finite(a: [[f32; 3]]) -> bool {
+    let i: u64 = 0u64
+    while i < a.len() {
+        if !std.f32.is_finite(a[i][0]) || !std.f32.is_finite(a[i][1]) || !std.f32.is_finite(a[i][2]) {
+            return false
+        }
+        i += 1u64
+    }
+    return true
+}
+
+priv fn mn_i32s_eq(a: [i32], b: [i32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    return true
+}
+
+priv fn mn_indices_range_eq(a: [[u32; 3]], b: [[u32; 3]], start: u64, end: u64) -> bool {
+    if start > end || end > a.len() || end > b.len() {
+        return false
+    }
+    let i: u64 = start
+    while i < end {
+        if a[i][0] != b[i][0] || a[i][1] != b[i][1] || a[i][2] != b[i][2] {
+            return false
+        }
+        i += 1u64
+    }
+    return true
+}
+
+priv fn mn_u32_try(v: u64) -> Option<u32> {
+    if v <= std.u32.MAX.to_u64() {
+        return .Some(v.to_u32())
+    }
+    return .None
+}
+
+priv fn determinant(r0: [f32; 12], r1: [f32; 12], r2: [f32; 12]) -> f64 {
+    let a = r0[0u64].to_f64()
+    let b = r0[1u64].to_f64()
+    let c = r0[2u64].to_f64()
+    let d = r1[4u64].to_f64()
+    let e = r1[5u64].to_f64()
+    let f = r1[6u64].to_f64()
+    let g = r2[8u64].to_f64()
+    let h = r2[9u64].to_f64()
+    let i = r2[10u64].to_f64()
+    return a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+}
+
+pub fn certifies(a: [f32; 12], b: [f32; 12]) -> bool {
+    let start = determinant(a, a, a)
+    let end = determinant(b, b, b)
+    let first = determinant(b, a, a) + determinant(a, b, a) + determinant(a, a, b)
+    let second = determinant(a, b, b) + determinant(b, a, b) + determinant(b, b, a)
+    let sign: f64 = if start < 0.0f64 { -1.0f64 } else { 1.0f64 }
+    return end * sign > 0.0f64 && first * sign >= 0.0f64 && second * sign >= 0.0f64
+}
+
+priv fn deform_positions(
+    file: ba_blend.Blend,
+    object: ba_blend.Object,
+    frame: f32,
+    skins: Map<u64, Vec<[f32; 3]>>,
+    computed: ba_core.dom.frame_data.DeformSample,
+) -> Option<Vec<[f32; 3]>> needs { std.sys.Fs, ba_core.CoreOs } {
+    if object.ty != ba_blend.ObjectType.Mesh {
+        return .None
+    }
+    let computed_opt = computed.lookup(object.old)
+    if computed_opt is .Some(points) {
+        let all_hidden = true
+        let mi: u64 = 0u64
+        while mi < object.modifiers.len() {
+            if object.modifiers[mi].show_render {
+                all_hidden = false
+                break
+            }
+            mi += 1u64
+        }
+        if all_hidden {
+            return .Some(points.clone())
+        }
+        // The worker refits the evaluated surface, so carry the moved cage
+        // through the same stack the still frame used.
+        let mesh_res = file.mesh(object.data)
+        if mesh_res is .Err(_) {
+            return .None
+        }
+        let .Ok(mesh) = mesh_res else {
+            return .None
+        }
+        if mesh.positions.len() != points.len() {
+            return .None
+        }
+        mesh.positions = points.clone()
+        mesh.normals.clear()
+        mesh.custom_normals = .None
+        let slot_count = if object.material_slots.len() > 0u64 { object.material_slots.len() } else { 1u64 }
+        let slots: Vec<[u8; 16]> = Vec.filled(slot_count, GEOMETRY)
+        let budget: u64 = std.u64.MAX
+        let lowered = ba_core.blend_bridge.eval.lower(
+            file,
+            mut mesh,
+            object,
+            slots,
+            .None,
+            mut budget,
+        )
+        let lowered_res = match lowered {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        return .Some(lowered_res.positions)
+    }
+    let first_idx: Option<u64> = .None
+    let active_count: u64 = 0u64
+    let mi2: u64 = 0u64
+    while mi2 < object.modifiers.len() {
+        if object.modifiers[mi2].show_render {
+            if active_count == 0u64 {
+                first_idx = .Some(mi2)
+            }
+            active_count += 1u64
+        }
+        mi2 += 1u64
+    }
+    if first_idx is .Some(fi) && object.modifiers[fi].kind == "ARMATURE" && active_count == 1u64 {
+        return skins.lookup(object.old)
+    }
+    if first_idx is .Some(_) {
+        return .None
+    }
+    let value_opt = file.get(object.data)
+    if value_opt is .None {
+        return .None
+    }
+    let .Some(value) = value_opt else {
+        return .None
+    }
+    if value.ty != "Mesh" || value.ptr("key") == 0u64 {
+        return .None
+    }
+    let mesh_res2 = file.mesh(object.data)
+    if mesh_res2 is .Err(_) {
+        return .None
+    }
+    let .Ok(mesh2) = mesh_res2 else {
+        return .None
+    }
+    let pos_res = ba_core.blend_bridge.shapes.positions(file, mesh2, frame)
+    return match pos_res {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn sample_frame(
+    file: ba_blend.Blend,
+    dir: str,
+    membership: Option<Set<u64>>,
+    frame: f32,
+    raw: [ba_blend.Object],
+    computed: ba_core.dom.frame_data.DeformSample,
+) -> Result<Frame, ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    let objects = raw.to_vec()
+    let influences = ba_core.blend_bridge.animation.sample(file, mut objects, frame)
+    let rig_sample = ba_core.blend_bridge.rigs.evaluate_pose(file, dir, objects, frame)
+    let scene = ba_core.scene.default_scene()
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        let object = objects[oi]
+        let skipped = false
+        if membership is .Some(mset) {
+            if !mset.contains(object.old) {
+                skipped = true
+            }
+        }
+        if skipped {
+            oi += 1u64
+            continue
+        }
+        let id = temp_id(object.old)
+        let entity = ba_scene_graph.Entity.new(id)
+        entity.transform = ba_core.blend_bridge.world_transform(object)
+        if ba_core.mat4_from_affine12(entity.transform).determinant() == 0.0f32 {
+            entity.transform = ba_scene_graph.IDENTITY
+            let i: u64 = 0u64
+            while i < 3u64 {
+                entity.transform[i * 4u64 + 3u64] = object.matrix_world[3u64][i]
+                i += 1u64
+            }
+        }
+        let is_mesh = object.ty == ba_blend.ObjectType.Mesh
+        let has_geometry = false
+        if rig_sample.linked.contains(object.data) {
+            has_geometry = true
+        }
+        if !has_geometry {
+            if file.get(object.data) is .Some(value) {
+                if value.ty == "Mesh" {
+                    has_geometry = true
+                }
+            }
+        }
+        if is_mesh && has_geometry {
+            entity.geometry = GEOMETRY
+        }
+        scene.entities.insert(ba_core.id_key(id), move entity)
+        oi += 1u64
+    }
+    ba_core.blend_bridge.constraints.apply(
+        file,
+        mut scene,
+        rig_sample.poses,
+        influences,
+        { v => temp_id(v) },
+    )
+    let transforms = Map.new<u64, [f32; 12]>()
+    let deform = Map.new<u64, Vec<[f32; 3]>>()
+    let oi2: u64 = 0u64
+    while oi2 < objects.len() {
+        let object = objects[oi2]
+        let skipped = false
+        if membership is .Some(mset) {
+            if !mset.contains(object.old) {
+                skipped = true
+            }
+        }
+        if skipped {
+            oi2 += 1u64
+            continue
+        }
+        let eid = temp_id(object.old)
+        if scene.entities.get_view(ba_core.id_key(eid)) is .Some(entity) {
+            transforms.insert(object.old, entity.transform)
+        }
+        let deform_opt = deform_positions(file, object, frame, rig_sample.skins, computed)
+        if deform_opt is .Some(positions) {
+            deform.insert(object.old, move positions)
+        }
+        oi2 += 1u64
+    }
+    return .Ok(Frame { transforms: transforms, deform: deform })
+}
+
+priv fn put_f32(mut out: Vec<u8>, value: f32) {
+    let bits: u32 = if value == 0.0f32 { 0u32 } else { std.f32.to_bits(value) }
+    out.push_u32_le(bits)
+}
+
+priv fn put_affine(mut out: Vec<u8>, affine: [f32; 12]) {
+    let i: u64 = 0u64
+    while i < 12u64 {
+        put_f32(mut out, affine[i])
+        i += 1u64
+    }
+}
+
+pub fn sample_offsets(shutter: [f32; 2], steps: u64) -> Vec<f32> {
+    let open = shutter[0u64]
+    let close = shutter[1u64]
+    let clamped: u64 = if steps < 1u64 { 1u64 } else if steps > MOTION_EXPONENT { MOTION_EXPONENT } else { steps }
+    let last: u64 = 1u64 << clamped
+    let out = Vec.with_capacity<f32>(last + 1u64)
+    let i: u64 = 0u64
+    while i <= last {
+        if i == 0u64 {
+            out.push(open)
+        } else if i == last {
+            out.push(close)
+        } else {
+            out.push(open + (close - open) * (i.to_f32() / last.to_f32()))
+        }
+        i += 1u64
+    }
+    return out
+}
+
+// Cycles otherwise derives off-center normals by averaging triangles.
+// Blender recomputes angle-weighted normals from the original polygons.
+// Without a moving corner stream Cycles also discards the static corner
+// normals of a flat or split mesh and shades it as one smooth surface.
+pub fn normals(
+    file: ba_blend.Blend,
+    object: ba_blend.Object,
+    positions: [Vec<[f32; 3]>],
+    center: u64,
+    limit: u64,
+) -> Option<(u32, Vec<f32>)> {
+    let mesh_res = file.mesh(object.data)
+    if mesh_res is .Err(_) {
+        return .None
+    }
+    let .Ok(mesh) = mesh_res else {
+        return .None
+    }
+    return normals_for_mesh(mut mesh, positions, center, limit, false)
+}
+
+priv fn normals_lower(
+    mut mesh: ba_blend.Mesh,
+    points: [[f32; 3]],
+    move slots: Vec<[u8; 16]>,
+) -> Option<ba_scene_graph.Mesh> {
+    mesh.positions = points.to_vec()
+    let res = ba_core.blend_bridge.geometry.lower(mesh, move slots)
+    return match res {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn normals_for_mesh(
+    mut mesh: ba_blend.Mesh,
+    positions: [Vec<[f32; 3]>],
+    center: u64,
+    limit: u64,
+    preserve_custom: bool,
+) -> Option<(u32, Vec<f32>)> {
+    if positions.len() == 0u64 {
+        return .None
+    }
+    if mesh.positions.len() != positions[0u64].len() {
+        return .None
+    }
+    let n1 = ba_core.checked_mul_u64(mesh.positions.len(), positions.len())
+    if n1 is .None {
+        return .None
+    }
+    let .Some(v1) = n1 else {
+        return .None
+    }
+    let n2 = ba_core.checked_mul_u64(v1, 12u64)
+    if n2 is .None {
+        return .None
+    }
+    let .Some(v2) = n2 else {
+        return .None
+    }
+    if v2 > limit {
+        return .None
+    }
+    if preserve_custom && mesh.custom_normals is .Some(_) {
+        let slots_ref: Vec<[u8; 16]> = Vec.filled(1u64, GEOMETRY)
+        let ref_res = ba_core.blend_bridge.geometry.lower(mesh, move slots_ref)
+        if ref_res is .Err(_) {
+            return .None
+        }
+        let .Ok(reference) = ref_res else {
+            return .None
+        }
+        let expected = if reference.corner_normals {
+            let e_opt = ba_core.checked_mul_u64(reference.indices.len(), 3u64)
+            if e_opt is .None {
+                return .None
+            }
+            let .Some(ev) = e_opt else {
+                return .None
+            }
+            ev
+        } else {
+            positions[center].len()
+        }
+        if reference.normals.len() != expected {
+            return .None
+        }
+        let l1 = ba_core.checked_mul_u64(expected, positions.len())
+        if l1 is .None {
+            return .None
+        }
+        let .Some(lv1) = l1 else {
+            return .None
+        }
+        let l2 = ba_core.checked_mul_u64(lv1, 12u64)
+        if l2 is .None {
+            return .None
+        }
+        let .Some(lv2) = l2 else {
+            return .None
+        }
+        if lv2 > limit {
+            return .None
+        }
+        let r1 = ba_core.checked_mul_u64(expected, positions.len())
+        if r1 is .None {
+            return .None
+        }
+        let .Some(rv1) = r1 else {
+            return .None
+        }
+        let r2 = ba_core.checked_mul_u64(rv1, 3u64)
+        if r2 is .None {
+            return .None
+        }
+        let .Some(cap) = r2 else {
+            return .None
+        }
+        let values = Vec.with_capacity<f32>(cap)
+        let fi: u64 = 0u64
+        while fi < positions.len() {
+            let ni: u64 = 0u64
+            while ni < reference.normals.len() {
+                let nrm = reference.normals[ni]
+                values.push(nrm[0u64])
+                values.push(nrm[1u64])
+                values.push(nrm[2u64])
+                ni += 1u64
+            }
+            fi += 1u64
+        }
+        let corners: u32 = if reference.corner_normals {
+            let c_opt = mn_u32_try(expected)
+            if c_opt is .None {
+                return .None
+            }
+            let .Some(cv) = c_opt else {
+                return .None
+            }
+            cv
+        } else {
+            0u32
+        }
+        return .Some((corners, values))
+    }
+    mesh.normals.clear()
+    mesh.custom_normals = .None
+    let offsets = mesh.face_offsets.clone()
+    let corner_verts = mesh.corner_verts.clone()
+    let slots0: Vec<[u8; 16]> = Vec.filled(1u64, GEOMETRY)
+    let ref_res0 = normals_lower(mut mesh, positions[center], move slots0)
+    if ref_res0 is .None {
+        return .None
+    }
+    let .Some(reference) = ref_res0 else {
+        return .None
+    }
+    let corner = reference.corner_normals
+    let expected = if corner {
+        let e_opt = ba_core.checked_mul_u64(reference.indices.len(), 3u64)
+        if e_opt is .None {
+            return .None
+        }
+        let .Some(ev) = e_opt else {
+            return .None
+        }
+        ev
+    } else {
+        positions[center].len()
+    }
+    if reference.normals.len() != expected {
+        return .None
+    }
+    let l1 = ba_core.checked_mul_u64(expected, positions.len())
+    if l1 is .None {
+        return .None
+    }
+    let .Some(lv1) = l1 else {
+        return .None
+    }
+    let l2 = ba_core.checked_mul_u64(lv1, 12u64)
+    if l2 is .None {
+        return .None
+    }
+    let .Some(lv2) = l2 else {
+        return .None
+    }
+    if lv2 > limit {
+        return .None
+    }
+    let vertices: u64 = if corner { positions[center].len() } else { 0u64 }
+    let stamp = Vec.filled<u64>(vertices, 0u64)
+    let first = Vec.filled<[f32; 3]>(vertices, [0.0f32, 0.0f32, 0.0f32])
+    let faces = Vec.new<(u64, bool)>()
+    if corner {
+        let fi: u64 = 0u64
+        while fi + 1u64 < offsets.len() {
+            let p0_raw = offsets[fi].to_i64()
+            let p1_raw = offsets[fi + 1u64].to_i64()
+            if p0_raw < 0i64 || p1_raw < 0i64 {
+                return .None
+            }
+            let p0 = p0_raw.to_u64()
+            let p1 = p1_raw.to_u64()
+            if p0 > p1 || p1 > corner_verts.len() {
+                return .None
+            }
+            let repeated = false
+            let vi: u64 = p0
+            while vi < p1 {
+                let vertex = corner_verts[vi]
+                if vertex < 0i32 {
+                    return .None
+                }
+                let slot_idx = vertex.to_u64()
+                if slot_idx >= vertices {
+                    return .None
+                }
+                if stamp[slot_idx] == fi + 1u64 {
+                    repeated = true
+                }
+                stamp[slot_idx] = fi + 1u64
+                vi += 1u64
+            }
+            let face_len = p1 - p0
+            if face_len < 2u64 {
+                return .None
+            }
+            faces.push((face_len - 2u64, repeated))
+            fi += 1u64
+        }
+    }
+    let generation_init = faces.len()
+    let generation = generation_init
+    let r1 = ba_core.checked_mul_u64(expected, positions.len())
+    if r1 is .None {
+        return .None
+    }
+    let .Some(rv1) = r1 else {
+        return .None
+    }
+    let r2 = ba_core.checked_mul_u64(rv1, 3u64)
+    if r2 is .None {
+        return .None
+    }
+    let .Some(cap) = r2 else {
+        return .None
+    }
+    let values = Vec.with_capacity<f32>(cap)
+    let pi: u64 = 0u64
+    while pi < positions.len() {
+        let slots_loop: Vec<[u8; 16]> = Vec.filled(1u64, GEOMETRY)
+        let low_res = normals_lower(mut mesh, positions[pi], move slots_loop)
+        if low_res is .None {
+            return .None
+        }
+        let .Some(lowered) = low_res else {
+            return .None
+        }
+        if lowered.corner_normals != corner
+            || lowered.normals.len() != expected
+            || lowered.indices.len() != reference.indices.len()
+        {
+            return .None
+        }
+        if !corner || mn_indices_range_eq(lowered.indices.view_of(), reference.indices.view_of(), 0u64, lowered.indices.len()) {
+            let li: u64 = 0u64
+            while li < lowered.normals.len() {
+                let nrm = lowered.normals[li]
+                values.push(nrm[0u64])
+                values.push(nrm[1u64])
+                values.push(nrm[2u64])
+                li += 1u64
+            }
+            pi += 1u64
+            continue
+        }
+        // A corner stream is indexed by triangle, and a deforming quad may
+        // change its diagonal. A loop normal belongs to the polygon corner,
+        // so look it up by vertex inside the same polygon's triangles.
+        let start = 0u64
+        let fi2: u64 = 0u64
+        while fi2 < faces.len() {
+            let count = faces[fi2].0
+            let repeated = faces[fi2].1
+            let end_opt = ba_core.checked_add_u64(start, count)
+            if end_opt is .None {
+                return .None
+            }
+            let .Some(end) = end_opt else {
+                return .None
+            }
+            if lowered.indices.len() < end || reference.indices.len() < end {
+                return .None
+            }
+            if mn_indices_range_eq(lowered.indices.view_of(), reference.indices.view_of(), start, end) {
+                let ns_opt = ba_core.checked_mul_u64(start, 3u64)
+                let ne_opt = ba_core.checked_mul_u64(end, 3u64)
+                if ns_opt is .None || ne_opt is .None {
+                    return .None
+                }
+                let .Some(ns) = ns_opt else {
+                    return .None
+                }
+                let .Some(ne) = ne_opt else {
+                    return .None
+                }
+                if ne > lowered.normals.len() {
+                    return .None
+                }
+                let j: u64 = ns
+                while j < ne {
+                    let nrm = lowered.normals[j]
+                    values.push(nrm[0u64])
+                    values.push(nrm[1u64])
+                    values.push(nrm[2u64])
+                    j += 1u64
+                }
+                start = end
+                fi2 += 1u64
+                continue
+            }
+            // Two corners on one vertex cannot be told apart by vertex.
+            if repeated {
+                return .None
+            }
+            // The first corner that carries each vertex in this polygon.
+            if generation == std.u64.MAX {
+                return .None
+            }
+            generation += 1u64
+            let t: u64 = start
+            while t < end {
+                let tri = lowered.indices[t]
+                let k: u64 = 0u64
+                while k < 3u64 {
+                    let vertex = tri[k].to_u64()
+                    if vertex >= vertices {
+                        return .None
+                    }
+                    if stamp[vertex] != generation {
+                        stamp[vertex] = generation
+                        first[vertex] = lowered.normals[t * 3u64 + k]
+                    }
+                    k += 1u64
+                }
+                t += 1u64
+            }
+            let t2: u64 = start
+            while t2 < end {
+                let tri = reference.indices[t2]
+                let k2: u64 = 0u64
+                while k2 < 3u64 {
+                    let vertex = tri[k2].to_u64()
+                    if vertex >= vertices {
+                        return .None
+                    }
+                    if stamp[vertex] != generation {
+                        return .None
+                    }
+                    values.push(first[vertex][0u64])
+                    values.push(first[vertex][1u64])
+                    values.push(first[vertex][2u64])
+                    k2 += 1u64
+                }
+                t2 += 1u64
+            }
+            start = end
+            fi2 += 1u64
+        }
+        pi += 1u64
+    }
+    let corners2: u32 = if corner {
+        let c_opt = mn_u32_try(expected)
+        if c_opt is .None {
+            return .None
+        }
+        let .Some(cv) = c_opt else {
+            return .None
+        }
+        cv
+    } else {
+        0u32
+    }
+    return .Some((corners2, values))
+}
+
+priv fn is_solo_seq_cache(object: ba_blend.Object) -> bool {
+    if object.ty != ba_blend.ObjectType.Mesh {
+        return false
+    }
+    let count = 0u64
+    let first_ok = false
+    let mi: u64 = 0u64
+    while mi < object.modifiers.len() {
+        let m = object.modifiers[mi]
+        if m.show_render && !ba_core.blend_bridge.eval.skip_in_stack(m.kind) {
+            if count == 0u64 {
+                if m.kind == "MESH_SEQUENCE_CACHE" {
+                    first_ok = true
+                }
+            }
+            count += 1u64
+        }
+        mi += 1u64
+    }
+    return count == 1u64 && first_ok
+}
+
+priv fn integrate_velocity_steps(
+    center: [[f32; 3]],
+    velocities: [[f32; 3]],
+    step_times_sec: [f32],
+) -> Option<Vec<Vec<[f32; 3]>>> {
+    if center.len() == 0u64 || velocities.len() != center.len() {
+        return .None
+    }
+    let any_moving = false
+    let vi: u64 = 0u64
+    while vi < velocities.len() {
+        let v = velocities[vi]
+        if std.f32.is_finite(v[0u64]) && v[0u64] != 0.0f32 {
+            any_moving = true
+        }
+        if std.f32.is_finite(v[1u64]) && v[1u64] != 0.0f32 {
+            any_moving = true
+        }
+        if std.f32.is_finite(v[2u64]) && v[2u64] != 0.0f32 {
+            any_moving = true
+        }
+        vi += 1u64
+    }
+    if !any_moving {
+        return .None
+    }
+    let out = Vec.with_capacity<Vec<[f32; 3]>>(step_times_sec.len())
+    let ti: u64 = 0u64
+    while ti < step_times_sec.len() {
+        let dt = step_times_sec[ti]
+        if dt == 0.0f32 {
+            out.push(center.to_vec())
+            ti += 1u64
+            continue
+        }
+        let pts = Vec.with_capacity<[f32; 3]>(center.len())
+        let i: u64 = 0u64
+        while i < center.len() {
+            let p = center[i]
+            let v = velocities[i]
+            let q: [f32; 3] = [
+                p[0u64] + v[0u64] * dt,
+                p[1u64] + v[1u64] * dt,
+                p[2u64] + v[2u64] * dt,
+            ]
+            if !finite(q[0u64]) || !finite(q[1u64]) || !finite(q[2u64]) {
+                return .None
+            }
+            pts.push(q)
+            i += 1u64
+        }
+        out.push(pts)
+        ti += 1u64
+    }
+    return .Some(out)
+}
+
+priv fn seq_pack(
+    steps: [Vec<[f32; 3]>],
+    corners: u32,
+    move shading: Vec<f32>,
+) -> Result<PackedDeform, ba_core.Error> {
+    let vertices = steps[0u64].len()
+    let c1 = ba_core.checked_mul_u64(steps.len(), vertices)
+    if c1 is .None {
+        return .Err(ba_core.err("motion vertex count overflow"))
+    }
+    let .Some(v1) = c1 else {
+        return .Err(ba_core.err("motion vertex count overflow"))
+    }
+    let c2 = ba_core.checked_mul_u64(v1, 3u64)
+    if c2 is .None {
+        return .Err(ba_core.err("motion vertex count overflow"))
+    }
+    let .Some(cap) = c2 else {
+        return .Err(ba_core.err("motion vertex count overflow"))
+    }
+    let flat = Vec.with_capacity<f32>(cap)
+    let si: u64 = 0u64
+    while si < steps.len() {
+        let pts = steps[si]
+        let pi: u64 = 0u64
+        while pi < pts.len() {
+            let p = pts[pi]
+            flat.push(p[0u64])
+            flat.push(p[1u64])
+            flat.push(p[2u64])
+            pi += 1u64
+        }
+        si += 1u64
+    }
+    let v_opt = mn_u32_try(vertices)
+    if v_opt is .None {
+        return .Err(ba_core.err("motion vertex count overflow"))
+    }
+    let .Some(vcount) = v_opt else {
+        return .Err(ba_core.err("motion vertex count overflow"))
+    }
+    return .Ok(PackedDeform {
+        vertices: vcount,
+        positions: flat,
+        corners: corners,
+        normals: shading,
+    })
+}
+
+priv fn seq_cache_deform(
+    file: ba_blend.Blend,
+    dir: str,
+    object: ba_blend.Object,
+    base_frame: f32,
+    step_rel_frames: [f32],
+    step_times_sec: [f32],
+    center_idx: u64,
+) -> Result<Option<PackedDeform>, ba_core.Error> needs { std.sys.Fs } {
+    let center_out_opt = ba_core.blend_bridge.cache_geometry.stage_sequence_cache_for_object(
+        file,
+        dir,
+        object,
+        base_frame.to_f64(),
+    )
+    if center_out_opt is .None {
+        return .Ok(.None)
+    }
+    let .Some(center_out) = center_out_opt else {
+        return .Ok(.None)
+    }
+    match center_out {
+        .FullMesh(staged) => {
+            if staged.mesh.positions.is_empty() {
+                return .Ok(.None)
+            }
+            let sampled: Option<Vec<Vec<[f32; 3]>>> = .None
+            let used_velocity = false
+            if !staged.topology_varying {
+                let steps = Vec.with_capacity<Vec<[f32; 3]>>(step_rel_frames.len())
+                let all_same_topo = true
+                let differs = false
+                let i: u64 = 0u64
+                while i < step_rel_frames.len() {
+                    let rel = step_rel_frames[i]
+                    if i == center_idx {
+                        steps.push(staged.mesh.positions.clone())
+                        i += 1u64
+                        continue
+                    }
+                    let out_opt = ba_core.blend_bridge.cache_geometry.stage_sequence_cache_for_object(
+                        file,
+                        dir,
+                        object,
+                        (base_frame + rel).to_f64(),
+                    )
+                    let other_ok = false
+                    match out_opt {
+                        .Some(outcome) => {
+                            match outcome {
+                                .FullMesh(other) => {
+                                    if other.mesh.positions.len() == staged.mesh.positions.len()
+                                        && mn_i32s_eq(other.mesh.face_offsets.view_of(), staged.mesh.face_offsets.view_of())
+                                        && mn_i32s_eq(other.mesh.corner_verts.view_of(), staged.mesh.corner_verts.view_of())
+                                        && mn_triples_finite(other.mesh.positions.view_of())
+                                    {
+                                        if !mn_triples_eq(other.mesh.positions.view_of(), staged.mesh.positions.view_of()) {
+                                            differs = true
+                                        }
+                                        steps.push(other.mesh.positions)
+                                        other_ok = true
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                    if !other_ok {
+                        all_same_topo = false
+                        break
+                    }
+                    i += 1u64
+                }
+                if all_same_topo && differs {
+                    sampled = .Some(steps)
+                }
+            }
+            if sampled is .None && staged.velocities is .Some(vels) {
+                let steps_opt = integrate_velocity_steps(
+                    staged.mesh.positions.view_of(),
+                    vels,
+                    step_times_sec,
+                )
+                match steps_opt {
+                    .Some(steps2) => {
+                        sampled = .Some(steps2)
+                        used_velocity = true
+                    }
+                    .None => {}
+                }
+            }
+            if sampled is .None {
+                return .Ok(.None)
+            }
+            let .Some(steps3) = sampled else {
+                return .Ok(.None)
+            }
+            let norm_opt = normals_for_mesh(
+                mut staged.mesh,
+                steps3.view_of(),
+                center_idx,
+                std.u64.MAX,
+                used_velocity,
+            )
+            let corners_n: u32 = 0u32
+            let shading_n = Vec.new<f32>()
+            match norm_opt {
+                .Some(pair) => {
+                    corners_n = pair.0
+                    shading_n = pair.1
+                }
+                .None => {}
+            }
+            let packed = seq_pack(steps3.view_of(), corners_n, move shading_n)?
+            return .Ok(.Some(packed))
+        }
+        .Positions(center_pts) => {
+            if center_pts.is_empty() {
+                return .Ok(.None)
+            }
+            let steps = Vec.with_capacity<Vec<[f32; 3]>>(step_rel_frames.len())
+            let differs = false
+            let i: u64 = 0u64
+            while i < step_rel_frames.len() {
+                let rel = step_rel_frames[i]
+                if i == center_idx {
+                    steps.push(center_pts.clone())
+                    i += 1u64
+                    continue
+                }
+                let out_opt = ba_core.blend_bridge.cache_geometry.stage_sequence_cache_for_object(
+                    file,
+                    dir,
+                    object,
+                    (base_frame + rel).to_f64(),
+                )
+                let matched = false
+                match out_opt {
+                    .Some(outcome) => {
+                        match outcome {
+                            .Positions(pts) => {
+                                if pts.len() == center_pts.len()
+                                    && mn_triples_finite(pts.view_of())
+                                {
+                                    if !mn_triples_eq(pts.view_of(), center_pts.view_of()) {
+                                        differs = true
+                                    }
+                                    steps.push(pts)
+                                    matched = true
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    .None => {}
+                }
+                if !matched {
+                    return .Ok(.None)
+                }
+                i += 1u64
+            }
+            if !differs {
+                return .Ok(.None)
+            }
+            let norm_opt = normals(file, object, steps.view_of(), center_idx, std.u64.MAX)
+            let corners_n: u32 = 0u32
+            let shading_n = Vec.new<f32>()
+            match norm_opt {
+                .Some(pair) => {
+                    corners_n = pair.0
+                    shading_n = pair.1
+                }
+                .None => {}
+            }
+            let packed = seq_pack(steps.view_of(), corners_n, move shading_n)?
+            return .Ok(.Some(packed))
+        }
+        .Warn(_) => return .Ok(.None),
+        .Disabled => return .Ok(.None),
+    }
+    return .Ok(.None)
+}
+
+pub fn import(
+    file: ba_blend.Blend,
+    mut scene: ba_scene_graph.Scene,
+    dir: str,
+) -> Result<(), ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    let shutter = scene.render.shutter
+    let open = shutter[0u64]
+    let close = shutter[1u64]
+    if !(std.f32.is_finite(open) && std.f32.is_finite(close))
+        || open == close
+        || !(open <= 0.0f32 && close >= 0.0f32)
+    {
+        return .Ok(())
+    }
+    let has_magic = false
+    let asset_values = scene.assets.map.values_view()
+    let avi: u64 = 0u64
+    while avi < asset_values.len() {
+        if std.bytes.starts_with(asset_values[avi].view_of(), MAGIC) {
+            has_magic = true
+            break
+        }
+        avi += 1u64
+    }
+    if has_magic {
+        return .Ok(())
+    }
+    let has_solo = false
+    let all_objs = file.objects()
+    let oi_any: u64 = 0u64
+    while oi_any < all_objs.len() {
+        if is_solo_seq_cache(all_objs[oi_any]) {
+            has_solo = true
+            break
+        }
+        oi_any += 1u64
+    }
+    if file.actions().len() == 0u64
+        && !ba_core.dom.frame_data.has_bindings(file)
+        && !has_solo
+    {
+        return .Ok(())
+    }
+    let fps_num = scene.fps[0u64]
+    let fps_den = scene.fps[1u64]
+    if fps_num == 0u32 || fps_den == 0u32 {
+        return .Ok(())
+    }
+    let source: Option<ba_blend.Value> = .None
+    let globs = file.ids("GLOB")
+    if globs.len() > 0u64 {
+        if globs[0u64].follow("curscene") is .Some(value) {
+            if value.ty == "Scene" {
+                source = .Some(value)
+            }
+        }
+    }
+    if source is .None {
+        let scs = file.ids("SC")
+        if scs.len() > 0u64 {
+            source = .Some(scs[0u64])
+        }
+    }
+    let membership: Option<Set<u64>> = .None
+    if source is .Some(src) {
+        membership = ba_core.blend_bridge.members(src)
+    }
+    let subframe: f32 = 0.0f32
+    if source is .Some(src2) {
+        subframe = src2.float("r.subframe")
+    }
+    let base_frame = scene.frame.to_f32() + subframe
+    let options = Map.new<u64, (bool, bool, u64)>()
+    let steps_max: u64 = 1u64
+    let ob_ids = file.ids("OB")
+    let obi: u64 = 0u64
+    while obi < ob_ids.len() {
+        let o = ob_ids[obi]
+        let group_opt = ba_core.blend_bridge.light_settings.properties(o, "cycles")
+        if group_opt is .Some(group) {
+            let motion_steps_opt = ba_core.blend_bridge.light_settings.number(.Some(group), "motion_steps")
+            let motion_steps: f32 = 1.0f32
+            if motion_steps_opt is .Some(ms) {
+                motion_steps = ms
+            }
+            let steps_val = std.f32.to_u64(motion_steps)
+            let enabled = true
+            let mb_opt = ba_core.blend_bridge.light_settings.number(.Some(group), "use_motion_blur")
+            if mb_opt is .Some(mb) {
+                if mb == 0.0f32 {
+                    enabled = false
+                }
+            }
+            let deform_enabled = true
+            let dm_opt = ba_core.blend_bridge.light_settings.number(.Some(group), "use_deform_motion")
+            if dm_opt is .Some(dm) {
+                if dm == 0.0f32 {
+                    deform_enabled = false
+                }
+            }
+            let cls: u64 = if steps_val < 1u64 { 1u64 } else if steps_val > MOTION_EXPONENT { MOTION_EXPONENT } else { steps_val }
+            options.insert(o.old, (enabled, deform_enabled, cls))
+            if enabled && cls > steps_max {
+                steps_max = cls
+            }
+        }
+        obi += 1u64
+    }
+    let relative = sample_offsets([open, close], steps_max)
+    let seconds_per_frame = fps_den.to_f32() / fps_num.to_f32()
+    let times = Vec.with_capacity<f32>(relative.len())
+    let ri: u64 = 0u64
+    while ri < relative.len() {
+        times.push(relative[ri] * seconds_per_frame)
+        ri += 1u64
+    }
+    let times_valid = true
+    let ti: u64 = 0u64
+    while ti < times.len() {
+        if !finite(times[ti]) {
+            times_valid = false
+            break
+        }
+        if ti > 0u64 && times[ti - 1u64] >= times[ti] {
+            times_valid = false
+            break
+        }
+        ti += 1u64
+    }
+    let has_zero = false
+    let zi: u64 = 0u64
+    while zi < times.len() {
+        if times[zi] == 0.0f32 {
+            has_zero = true
+            break
+        }
+        zi += 1u64
+    }
+    if !times_valid || !has_zero {
+        return .Ok(())
+    }
+    let zero: u64 = 0u64
+    let zi2: u64 = 0u64
+    while zi2 < times.len() {
+        if times[zi2] == 0.0f32 {
+            zero = zi2
+            break
+        }
+        zi2 += 1u64
+    }
+    let objects = file.objects()
+    let names = ba_core.blend_bridge.rigs.ObjectNames.from_file(file)
+    let cameras = Set.new<u64>()
+    let cams = file.cameras()
+    let ci: u64 = 0u64
+    while ci < cams.len() {
+        let _ = cameras.insert(cams[ci].old)
+        ci += 1u64
+    }
+    let moments = Vec.with_capacity<f32>(relative.len())
+    let mi: u64 = 0u64
+    while mi < relative.len() {
+        moments.push(base_frame + relative[mi])
+        mi += 1u64
+    }
+    let computed = match ba_core.dom.frame_data.sample(file, moments) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_core.err(ba_core.dom.ShimError.format(e))),
+    }
+    let frames = Vec.with_capacity<Frame>(moments.len())
+    let fi: u64 = 0u64
+    while fi < moments.len() {
+        let frame_res = sample_frame(
+            file,
+            dir,
+            membership,
+            moments[fi],
+            objects,
+            computed[fi],
+        )
+        match frame_res {
+            .Ok(fr) => frames.push(fr),
+            .Err(e) => return .Err(e),
+        }
+        fi += 1u64
+    }
+    let samples_u32 = times.len().to_u32()
+    let records = Vec.new<Record>()
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        let object = objects[oi]
+        let skip = false
+        if !names.unique(file, object.name, object.old) {
+            skip = true
+        }
+        if membership is .Some(mset) {
+            if !mset.contains(object.old) {
+                skip = true
+            }
+        }
+        if skip {
+            oi += 1u64
+            continue
+        }
+        let enabled = true
+        let deform_enabled = true
+        let object_steps: u64 = 1u64
+        if options.lookup(object.old) is .Some(opt) {
+            enabled = opt.0
+            deform_enabled = opt.1
+            object_steps = opt.2
+        }
+        if !enabled {
+            oi += 1u64
+            continue
+        }
+        let supported = match object.ty {
+            .Mesh => true,
+            .Curve => true,
+            .Surface => true,
+            .Font => true,
+            .Metaball => true,
+            .Curves => true,
+            .PointCloud => true,
+            .Camera => cameras.contains(object.data),
+            _ => false,
+        }
+        if !supported {
+            oi += 1u64
+            continue
+        }
+        let center_opt = frames[zero].transforms.lookup(object.old)
+        if center_opt is .None {
+            oi += 1u64
+            continue
+        }
+        let .Some(center) = center_opt else {
+            oi += 1u64
+            continue
+        }
+        let stride: u64 = 1u64 << (steps_max - object_steps)
+        let sample_len = if frames.len() == 0u64 { 0u64 } else { 1u64 + (frames.len() - 1u64) / stride }
+        let affines = Vec.with_capacity<[f32; 12]>(sample_len)
+        let valid = true
+        let fi2: u64 = 0u64
+        while fi2 < frames.len() {
+            let tf_opt = frames[fi2].transforms.lookup(object.old)
+            if tf_opt is .None {
+                valid = false
+                break
+            }
+            let .Some(affine) = tf_opt else {
+                valid = false
+                break
+            }
+            if !mn_affine_finite(affine) {
+                valid = false
+                break
+            }
+            affines.push(affine)
+            fi2 += stride
+        }
+        if !valid {
+            oi += 1u64
+            continue
+        }
+        let moving = false
+        let ai: u64 = 0u64
+        while ai < affines.len() {
+            if !mn_affine_eq(affines[ai], center) {
+                moving = true
+                break
+            }
+            ai += 1u64
+        }
+        let transform: Option<Vec<[f32; 12]>> = .None
+        if moving {
+            let certified = true
+            let wi: u64 = 1u64
+            while wi < affines.len() {
+                if !certifies(affines[wi - 1u64], affines[wi]) {
+                    certified = false
+                    break
+                }
+                wi += 1u64
+            }
+            let all_nonzero = true
+            let di: u64 = 0u64
+            while di < affines.len() {
+                if determinant(affines[di], affines[di], affines[di]) == 0.0f64 {
+                    all_nonzero = false
+                    break
+                }
+                di += 1u64
+            }
+            if certified && all_nonzero {
+                transform = .Some(affines)
+            }
+        }
+        let deform: Option<(u32, Vec<f32>)> = .None
+        let shading = Vec.new<f32>()
+        let corners: u32 = 0u32
+        let handled_deform = false
+        if deform_enabled {
+            let center_pos_opt = frames[zero].deform.lookup(object.old)
+            if center_pos_opt is .Some(center_positions) {
+                if !center_positions.is_empty() {
+                    handled_deform = true
+                    let samples_positions = Vec.with_capacity<Vec<[f32; 3]>>(sample_len)
+                    let differs = false
+                    let all_valid = true
+                    let fi3: u64 = 0u64
+                    while fi3 < frames.len() {
+                        let pos_opt = frames[fi3].deform.lookup(object.old)
+                        if pos_opt is .None {
+                            all_valid = false
+                            break
+                        }
+                        let .Some(positions) = pos_opt else {
+                            all_valid = false
+                            break
+                        }
+                        if positions.len() != center_positions.len() || !mn_triples_finite(positions.view_of()) {
+                            all_valid = false
+                            break
+                        }
+                        if !mn_triples_eq(positions.view_of(), center_positions.view_of()) {
+                            differs = true
+                        }
+                        samples_positions.push(positions)
+                        fi3 += stride
+                    }
+                    if all_valid && differs {
+                        let vertices = center_positions.len()
+                        let c1 = ba_core.checked_mul_u64(samples_positions.len(), vertices)
+                        if c1 is .None {
+                            return .Err(ba_core.err("motion vertex count overflow"))
+                        }
+                        let .Some(v1) = c1 else {
+                            return .Err(ba_core.err("motion vertex count overflow"))
+                        }
+                        let c2 = ba_core.checked_mul_u64(v1, 3u64)
+                        if c2 is .None {
+                            return .Err(ba_core.err("motion vertex count overflow"))
+                        }
+                        let .Some(cap) = c2 else {
+                            return .Err(ba_core.err("motion vertex count overflow"))
+                        }
+                        let flat = Vec.with_capacity<f32>(cap)
+                        let norm_opt = normals(file, object, samples_positions.view_of(), zero / stride, std.u64.MAX)
+                        if norm_opt is .Some(pair) {
+                            corners = pair.0
+                            shading = pair.1
+                        }
+                        let si: u64 = 0u64
+                        while si < samples_positions.len() {
+                            let positions = samples_positions[si]
+                            let pi: u64 = 0u64
+                            while pi < positions.len() {
+                                let point = positions[pi]
+                                flat.push(point[0u64])
+                                flat.push(point[1u64])
+                                flat.push(point[2u64])
+                                pi += 1u64
+                            }
+                            si += 1u64
+                        }
+                        let v_opt = mn_u32_try(vertices)
+                        if v_opt is .None {
+                            return .Err(ba_core.err("motion vertex count overflow"))
+                        }
+                        let .Some(vcount) = v_opt else {
+                            return .Err(ba_core.err("motion vertex count overflow"))
+                        }
+                        deform = .Some((vcount, flat))
+                    }
+                }
+            }
+        }
+        if !handled_deform && deform_enabled && is_solo_seq_cache(object) {
+            let step_rel = Vec.with_capacity<f32>(sample_len)
+            let li: u64 = 0u64
+            while li < relative.len() {
+                step_rel.push(relative[li])
+                li += stride
+            }
+            let step_times = Vec.with_capacity<f32>(sample_len)
+            let ti2: u64 = 0u64
+            while ti2 < times.len() {
+                step_times.push(times[ti2])
+                ti2 += stride
+            }
+            let packed_opt = seq_cache_deform(
+                file,
+                dir,
+                object,
+                base_frame,
+                step_rel,
+                step_times,
+                zero / stride,
+            )?
+            match packed_opt {
+                .Some(packed) => {
+                    let p_vertices = packed.vertices
+                    let p_corners = packed.corners
+                    let p_normals = packed.normals
+                    let p_positions = packed.positions
+                    deform = .Some((p_vertices, p_positions))
+                    corners = p_corners
+                    shading = p_normals
+                }
+                .None => {}
+            }
+        }
+        if transform is .None && deform is .None {
+            oi += 1u64
+            continue
+        }
+        records.push(Record {
+            name: object.name.clone(),
+            normals: shading,
+            corners: corners,
+            stride: stride.to_u8(),
+            center: center,
+            transform: transform,
+            deform: deform,
+        })
+        oi += 1u64
+    }
+    if records.len() == 0u64 {
+        return .Ok(())
+    }
+    let payload = Vec.new<u8>()
+    payload.push_bytes(MAGIC)
+    payload.push_u32_le(scene.frame.to_u32())
+    put_f32(mut payload, subframe)
+    payload.push_u32_le(samples_u32)
+    let ti3: u64 = 0u64
+    while ti3 < times.len() {
+        put_f32(mut payload, times[ti3])
+        ti3 += 1u64
+    }
+    let rec_len_opt = mn_u32_try(records.len())
+    if rec_len_opt is .None {
+        return .Err(ba_core.err("motion record count overflow"))
+    }
+    let .Some(rec_len) = rec_len_opt else {
+        return .Err(ba_core.err("motion record count overflow"))
+    }
+    payload.push_u32_le(rec_len)
+    let rj: u64 = 0u64
+    while rj < records.len() {
+        let rec = records[rj]
+        let name = rec.name
+        let normals_vec = rec.normals
+        let corners_v = rec.corners
+        let stride_v = rec.stride
+        let center_v = rec.center
+        let transform_opt = rec.transform
+        let deform_opt = rec.deform
+        let name_len_opt = mn_u32_try(name.len())
+        if name_len_opt is .None {
+            return .Err(ba_core.err("motion record name overflow"))
+        }
+        let .Some(name_len) = name_len_opt else {
+            return .Err(ba_core.err("motion record name overflow"))
+        }
+        payload.push_u32_le(name_len)
+        payload.push_str(name)
+        let has_transform = transform_opt is .Some(_)
+        let has_deform = deform_opt is .Some(_)
+        let flags: u8 = (if has_transform { 1u8 } else { 0u8 }) | ((if has_deform { 1u8 } else { 0u8 }) << 1u8)
+        let flags2: u8 = flags
+            | (if normals_vec.len() > 0u64 { 4u8 } else { 0u8 })
+            | (if corners_v != 0u32 { 8u8 } else { 0u8 })
+        payload.push(flags2)
+        payload.push(stride_v)
+        put_affine(mut payload, center_v)
+        if transform_opt is .Some(affines_r) {
+            let ai2: u64 = 0u64
+            while ai2 < affines_r.len() {
+                put_affine(mut payload, affines_r[ai2])
+                ai2 += 1u64
+            }
+        }
+        if deform_opt is .Some(drec) {
+            let vertices = drec.0
+            let positions = drec.1
+            payload.push_u32_le(vertices)
+            let pi2: u64 = 0u64
+            while pi2 < positions.len() {
+                put_f32(mut payload, positions[pi2])
+                pi2 += 1u64
+            }
+            if corners_v != 0u32 {
+                payload.push_u32_le(corners_v)
+            }
+            let ni: u64 = 0u64
+            while ni < normals_vec.len() {
+                put_f32(mut payload, normals_vec[ni])
+                ni += 1u64
+            }
+        }
+        rj += 1u64
+    }
+    let hash = ba_scene_graph.slab_hash(13u16, 1u16, 1u32, payload.len(), payload.view_of())
+    let id = ba_core.id_from_slice(hash, 0u64)
+    scene.assets.insert(id, move payload)
+    return .Ok(())
+}

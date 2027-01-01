@@ -1,0 +1,300 @@
+namespace ba_core.blend_bridge.displace_image
+
+// Blender 5.3 `MOD_displace.cc` evaluator for packed image textures and
+// vertex-group-masked normal/axis displacement.
+
+pub const DIR_X: i64 = 0i64
+pub const DIR_Y: i64 = 1i64
+pub const DIR_Z: i64 = 2i64
+pub const DIR_NORMAL: i64 = 3i64
+
+pub const MAP_LOCAL: i64 = 0i64
+pub const MAP_UV: i64 = 3i64
+
+pub const INVERT_VGROUP: i64 = 1i64
+
+pub fn packed_image_bytes(image: ba_blend.Value) -> Option<[u8]> from { image } {
+    let pf_opt: Option<ba_blend.Value> = .None
+    let packed = image.list("packedfiles")
+    if packed.len() > 0u64 {
+        let item_old = packed[0].old
+        let .Some(item) = image.get(item_old) else {
+            return .None
+        }
+        let pf_old = item.ptr("packedfile")
+        if pf_old != 0u64 {
+            pf_opt = image.get(pf_old)
+        }
+    }
+    if pf_opt is .None {
+        pf_opt = image.follow("packedfile")
+    }
+    let .Some(pf) = pf_opt else {
+        return .None
+    }
+    let size_i = pf.int("size")
+    if size_i < 0i64 {
+        return .None
+    }
+    let size = size_i.to_u64()
+    let data_old = pf.ptr("data")
+    let .Some(data_block) = image.file.local_data_raw(pf.start, data_old) else {
+        return .None
+    }
+    let data = image.file.payload_raw(data_block)
+    if size > data.len() {
+        return .None
+    }
+    .Some(data[0u64..size])
+}
+
+priv fn di_lum(img: ba_core.img_io.Rgba8Image, x: u32, y: u32) -> f32 {
+    let idx = (y.to_u64() * img.width.to_u64() + x.to_u64()) * 4u64
+    let r = img.pixels[idx].to_f32() / 255.0f32
+    let g = img.pixels[idx + 1u64].to_f32() / 255.0f32
+    let b = img.pixels[idx + 2u64].to_f32() / 255.0f32
+    0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
+}
+
+pub fn sample_image_intensity(img: ba_core.img_io.Rgba8Image, u_in: f32, v_in: f32, extend: bool) -> f32 {
+    let w = img.width
+    let h = img.height
+    if w == 0u32 || h == 0u32 {
+        return 0.0f32
+    }
+    let u = if extend { std.f32.clamp(u_in, 0.0f32, 1.0f32) } else { std.f32.rem_euclid(u_in, 1.0f32) }
+    let v = if extend { std.f32.clamp(v_in, 0.0f32, 1.0f32) } else { std.f32.rem_euclid(v_in, 1.0f32) }
+    // Image buffer in `image` crate has row 0 at top; Blender UV v=0 is bottom.
+    let fx = std.f32.clamp(u * w.to_f32() - 0.5f32, 0.0f32, (w - 1u32).to_f32())
+    let fy = std.f32.clamp((1.0f32 - v) * h.to_f32() - 0.5f32, 0.0f32, (h - 1u32).to_f32())
+    let x0 = std.f32.floor(fx).to_u32()
+    let y0 = std.f32.floor(fy).to_u32()
+    let x1 = if x0 >= w - 1u32 { w - 1u32 } else { x0 + 1u32 }
+    let y1 = if y0 >= h - 1u32 { h - 1u32 } else { y0 + 1u32 }
+    let tx = fx - x0.to_f32()
+    let ty = fy - y0.to_f32()
+    let c00 = di_lum(img, x0, y0)
+    let c10 = di_lum(img, x1, y0)
+    let c01 = di_lum(img, x0, y1)
+    let c11 = di_lum(img, x1, y1)
+    let c0 = c00 + (c10 - c00) * tx
+    let c1 = c01 + (c11 - c01) * tx
+    c0 + (c1 - c0) * ty
+}
+
+priv fn di_group_weight(weights: Vec<Vec<(u32, f32)>>, i: u64, g: u32) -> f32 {
+    if i >= weights.len() {
+        return 0.0f32
+    }
+    let list = weights[i]
+    for k in 0u64..list.len() {
+        if list[k].0 == g {
+            return list[k].1
+        }
+    }
+    0.0f32
+}
+
+pub fn apply(file: ba_blend.Blend, old: u64, mesh: ba_blend.Mesh) -> Option<ba_blend.Mesh> {
+    let .Some(raw) = file.get(old) else {
+        return .None
+    }
+    if raw.ty != "DisplaceModifierData" {
+        return .None
+    }
+    let direction = raw.int("direction")
+    let texmapping = raw.int("texmapping")
+    let space = raw.int("space")
+    let dir_ok = direction == DIR_X || direction == DIR_Y || direction == DIR_Z || direction == DIR_NORMAL
+    let map_ok = texmapping == MAP_LOCAL || texmapping == MAP_UV
+    if !dir_ok || !map_ok || space != 0i64 {
+        return .None
+    }
+    let strength_orig = raw.float("strength")
+    let midlevel = raw.float("midlevel")
+    if !std.f32.is_finite(strength_orig) || !std.f32.is_finite(midlevel) {
+        return .None
+    }
+    let verts_num = mesh.positions.len()
+    if verts_num == 0u64 {
+        return .Some(mesh.clone())
+    }
+
+    let has_img = false
+    let img = ba_core.img_io.Rgba8Image {}
+    let tex_extend = false
+    let tex_bright = 1.0f32
+    let tex_contrast = 1.0f32
+    if raw.ptr("texture") != 0u64 {
+        let .Some(tex) = raw.follow("texture") else {
+            return .None
+        }
+        if tex.ty != "Tex" {
+            return .None
+        }
+        if tex.int("type") != 8i64 || tex.int("use_nodes") != 0i64 {
+            return .None
+        }
+        let .Some(ima) = tex.follow("ima") else {
+            return .None
+        }
+        if ima.ty != "Image" {
+            return .None
+        }
+        let .Some(bytes) = packed_image_bytes(ima) else {
+            return .None
+        }
+        let .Ok(decoded) = ba_core.img_io.decode_rgba8(bytes) else {
+            return .None
+        }
+        img = decoded
+        has_img = true
+        tex_extend = tex.int("extend") == 1i64
+        tex_bright = tex.float("bright")
+        tex_contrast = tex.float("contrast")
+    }
+
+    let has_uvs = false
+    let vert_uvs = Vec.filled<[f32; 2]>(verts_num, [0.0f32, 0.0f32])
+    if texmapping == MAP_UV {
+        let uv_name = raw.string("uvlayer_name")
+        let layer_index: Option<u64> = .None
+        if uv_name.is_empty() {
+            if mesh.uv_maps.len() > 0u64 {
+                layer_index = .Some(0u64)
+            }
+        } else {
+            let found = false
+            for i in 0u64..mesh.uv_maps.len() {
+                if mesh.uv_maps[i].name == uv_name {
+                    layer_index = .Some(i)
+                    found = true
+                    break
+                }
+            }
+            if !found && mesh.uv_maps.len() > 0u64 {
+                layer_index = .Some(0u64)
+            }
+        }
+        let use_layer = false
+        let layer_idx = 0u64
+        if layer_index is .Some(li) && mesh.uv_maps[li].values.len() == mesh.corner_verts.len() {
+            use_layer = true
+            layer_idx = li
+        } else if mesh.uvs.len() != mesh.corner_verts.len() {
+            return .None
+        }
+        let sum = Vec.filled<[f32; 2]>(verts_num, [0.0f32, 0.0f32])
+        let cnt = Vec.filled<u32>(verts_num, 0u32)
+        for ci in 0u64..mesh.corner_verts.len() {
+            let vi = mesh.corner_verts[ci]
+            if vi < 0i32 {
+                return .None
+            }
+            let u = vi.to_u64()
+            if u < verts_num {
+                let uv = if use_layer { mesh.uv_maps[layer_idx].values[ci] } else { mesh.uvs[ci] }
+                sum[u][0] = sum[u][0] + uv[0]
+                sum[u][1] = sum[u][1] + uv[1]
+                cnt[u] = cnt[u] + 1u32
+            }
+        }
+        for si in 0u64..verts_num {
+            let c = cnt[si]
+            if c > 1u32 {
+                let cf = c.to_f32()
+                sum[si][0] = sum[si][0] / cf
+                sum[si][1] = sum[si][1] / cf
+            }
+        }
+        vert_uvs = sum
+        has_uvs = true
+    }
+
+    let has_normals = false
+    let vert_normals = Vec.filled<[f32; 3]>(verts_num, [0.0f32, 0.0f32, 0.0f32])
+    if direction == DIR_NORMAL {
+        if mesh.normals.len() == verts_num {
+            vert_normals = mesh.normals.clone()
+            has_normals = true
+        } else {
+            let smooth = mesh.clone()
+            smooth.sharp_face.clear()
+            smooth.sharp_edge.clear()
+            smooth.custom_normals = .None
+            let slots: Vec<[u8; 16]> = [[1u8; 16]].to_vec()
+            let lowered_res = ba_core.blend_bridge.geometry.lower(smooth, move slots)
+            let .Ok(lowered) = lowered_res else {
+                return .None
+            }
+            if lowered.normals.len() != verts_num {
+                return .None
+            }
+            vert_normals = lowered.normals
+            has_normals = true
+        }
+    }
+
+    let defgrp_name = raw.string("defgrp_name")
+    let invert_vg = (raw.int("flag") & INVERT_VGROUP) != 0i64
+    let group_idx: Option<u32> = .None
+    if !defgrp_name.is_empty() {
+        for gi in 0u64..mesh.vertex_groups.len() {
+            if mesh.vertex_groups[gi] == defgrp_name {
+                if gi <= 4294967295u64 {
+                    group_idx = .Some(gi.to_u32())
+                }
+                break
+            }
+        }
+    }
+    let use_dvert = group_idx is .Some(_) && !mesh.weights.is_empty()
+
+    let out = mesh.clone()
+    out.normals.clear()
+    out.custom_normals = .None
+
+    for i in 0u64..out.positions.len() {
+        let p = out.positions[i]
+        let weight = 1.0f32
+        let skip = false
+        if use_dvert && group_idx is .Some(g) {
+            let raw_w = di_group_weight(out.weights, i, g)
+            weight = if invert_vg { 1.0f32 - raw_w } else { raw_w }
+            if weight == 0.0f32 {
+                skip = true
+            }
+        }
+        if skip {
+            continue
+        }
+        let tin = if has_img {
+            let u = if has_uvs { vert_uvs[i][0] } else { (p[0] + 1.0f32) * 0.5f32 }
+            let v = if has_uvs { vert_uvs[i][1] } else { (p[1] + 1.0f32) * 0.5f32 }
+            let raw_i = sample_image_intensity(img, u, v, tex_extend)
+            ((raw_i - 0.5f32) * tex_contrast + 0.5f32) * tex_bright
+        } else {
+            1.0f32
+        }
+        let delta0 = (tin - midlevel) * (strength_orig * weight)
+        let delta = if std.f32.is_finite(delta0) { delta0 } else { 0.0f32 }
+        let dir = if direction == DIR_X {
+            math.Vec3.X
+        } else if direction == DIR_Y {
+            math.Vec3.Y
+        } else if direction == DIR_Z {
+            math.Vec3.Z
+        } else {
+            if !has_normals {
+                return .None
+            }
+            ba_core.v3_arr(vert_normals[i])
+        }
+        let next_p = ba_core.v3_arr(p).add(dir.scale(delta))
+        if !math.Vec3.is_finite(next_p) {
+            return .None
+        }
+        out.positions[i] = [next_p.x, next_p.y, next_p.z]
+    }
+    .Some(out)
+}

@@ -1,0 +1,2116 @@
+//! Native .blend library access: listing, append/link/override loading and
+//! reopen-loss reporting. This replaces the shim's ba_library_json on the
+//! native DOM and writes through ba_blend.linker_merge.
+
+namespace ba_core.dom
+
+priv const dlb_LINK_COUNT: u64 = 34u64
+priv const dlb_LINK_CODES: [str; 34] = [
+    "SC", "OB", "ME", "CU", "CV", "MB", "LA", "CA", "TE", "IM", "BR", "LT", "AR", "AC", "NT", "MA", "WO",
+    "GR", "SN", "WS", "PL", "PA", "PC", "PT", "CF", "TX", "SO", "SP", "MC", "MS", "LS", "VF", "GP", "VO"
+]
+priv const dlb_LINK_PLURALS: [str; 34] = [
+    "scenes", "objects", "meshes", "curves", "hair_curves", "metaballs", "lights", "cameras", "textures",
+    "images", "brushes", "lattices", "armatures", "actions", "node_groups", "materials", "worlds",
+    "collections", "screens", "workspaces", "palettes", "particles", "particle_settings", "pointclouds",
+    "cache_files", "texts", "sounds", "speakers", "movieclips", "masks", "linestyles", "fonts",
+    "grease_pencils", "volumes"
+]
+
+priv fn dlb_plural_for_code(code: str) -> Option<str> {
+    let i = 0u64
+    while i < dlb_LINK_COUNT {
+        if dlb_LINK_CODES[i] == code {
+            return .Some(dlb_LINK_PLURALS[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn dlb_code_for_plural(plural: str) -> Option<str> {
+    let i = 0u64
+    while i < dlb_LINK_COUNT {
+        if dlb_LINK_PLURALS[i] == plural {
+            return .Some(dlb_LINK_CODES[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn dlb_linkable_plurals() -> str {
+    let parts = Vec.with_capacity<str>(dlb_LINK_COUNT)
+    let i = 0u64
+    while i < dlb_LINK_COUNT {
+        parts.push(dlb_LINK_PLURALS[i].clone())
+        i += 1u64
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn dlb_unknown_type(name: str) -> ShimError {
+    ShimError.invalid("Unknown data-block type '${name}'; one of: ${dlb_linkable_plurals()}")
+}
+
+priv fn dlb_io_library_error(path: str) -> ShimError {
+    ShimError.io("Cannot read .blend library: ${path}")
+}
+
+priv fn dlb_read_library(path: str) -> Result<Vec<u8>, ShimError> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(dlb_io_library_error(path))
+    }
+}
+
+priv fn dlb_parse_library_owned(move bytes: Vec<u8>, path: str) -> Result<ba_blend.BlendOwned, ShimError> {
+    match ba_blend.BlendOwned.parse(bytes.view_of()) {
+        .Ok(v) => .Ok(v)
+        .Err(_e) => .Err(dlb_io_library_error(path))
+    }
+}
+
+priv fn dlb_current_dir() -> str needs { std.sys.Fs } {
+    let res: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(".")
+    match res {
+        .Ok(p) => p
+        .Err(_e) => ""
+    }
+}
+
+priv fn dlb_parent_or_dot(path: str) -> str {
+    match ba_core.path_parent(path) {
+        .Some(p) => if p.is_empty() { "." } else { p }
+        .None => "."
+    }
+}
+
+priv fn dlb_components(path: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = path.len()
+    if n == 0u64 {
+        return out
+    }
+    let flavor = std.path.host_flavor()
+    let windows = flavor is std.path.PathFlavor.Windows
+    let i = 0u64
+    if windows {
+        let b0 = path.byte(0u64)
+        let b1: u8 = if n > 1u64 { path.byte(1u64) } else { 0u8 }
+        let sep0 = std.path.is_sep_in(flavor, b0)
+        let sep1 = std.path.is_sep_in(flavor, b1)
+        if sep0 && sep1 {
+            i = 2u64
+            let ss = i
+            while i < n && !std.path.is_sep_in(flavor, path.byte(i)) {
+                i += 1u64
+            }
+            let server = path[ss..i].clone()
+            if i < n && std.path.is_sep_in(flavor, path.byte(i)) {
+                i += 1u64
+            }
+            let shs = i
+            while i < n && !std.path.is_sep_in(flavor, path.byte(i)) {
+                i += 1u64
+            }
+            let share = path[shs..i].clone()
+            out.push("//${server}/${share}")
+            out.push("\\")
+            if i < n && std.path.is_sep_in(flavor, path.byte(i)) {
+                i += 1u64
+            }
+        } else if n >= 2u64 && b1 == 58u8 && ((b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8)) {
+            out.push(path[0u64..2u64].clone())
+            i = 2u64
+            if i < n && std.path.is_sep_in(flavor, path.byte(i)) {
+                out.push("\\")
+                i += 1u64
+            }
+        } else if sep0 {
+            out.push("\\")
+            i = 1u64
+        }
+    } else {
+        if path.byte(0u64) == 47u8 {
+            out.push("/")
+            i = 1u64
+        }
+    }
+    while i < n {
+        while i < n && std.path.is_sep_in(flavor, path.byte(i)) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && !std.path.is_sep_in(flavor, path.byte(i)) {
+            i += 1u64
+        }
+        let seg = path[start..i].clone()
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        out.push(move seg)
+    }
+    out
+}
+
+priv fn dlb_is_rootish(c: str, windows: bool) -> bool {
+    if c == "/" || c == "\\" {
+        return true
+    }
+    if !windows {
+        return false
+    }
+    if c.len() >= 2u64 && c.byte(0u64) == 47u8 && c.byte(1u64) == 47u8 {
+        return true
+    }
+    c.len() == 2u64 && c.byte(1u64) == 58u8 && ((c.byte(0u64) >= 65u8 && c.byte(0u64) <= 90u8) || (c.byte(0u64) >= 97u8 && c.byte(0u64) <= 122u8))
+}
+
+priv fn dlb_join_components(parts: Vec<str>, flavor: std.path.PathFlavor) -> str {
+    if parts.len() == 0u64 {
+        return ""
+    }
+    let windows = flavor is std.path.PathFlavor.Windows
+    if !windows {
+        if parts[0u64] == "/" {
+            if parts.len() == 1u64 {
+                return "/"
+            }
+            let rest = Vec.with_capacity<str>(parts.len() - 1u64)
+            let i = 1u64
+            while i < parts.len() {
+                rest.push(parts[i].clone())
+                i += 1u64
+            }
+            let joined = std.text.join(rest, "/")
+            return "/${joined}"
+        }
+        return std.text.join(parts, "/")
+    }
+    let out: str = ""
+    let i = 0u64
+    while i < parts.len() {
+        let comp = parts[i].clone()
+        if comp == "\\" {
+            if out.is_empty() {
+                out.push("\\")
+            } else {
+                let last = out.byte(out.len() - 1u64)
+                if last != 92u8 && last != 47u8 {
+                    out.push("\\")
+                }
+            }
+        } else if out.is_empty() {
+            out.push(comp)
+        } else if comp.len() >= 2u64 && comp.byte(0u64) == 47u8 && comp.byte(1u64) == 47u8 && out.len() == 0u64 {
+            out.push(comp)
+        } else {
+            let last = out.byte(out.len() - 1u64)
+            if last == 92u8 || last == 47u8 {
+                out.push(comp)
+            } else if last == 58u8 && out.len() == 2u64 {
+                out.push(comp)
+            } else {
+                out.push("\\")
+                out.push(comp)
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn dlb_lexical_normalize(path: str) -> str {
+    let flavor = std.path.host_flavor()
+    let windows = flavor is std.path.PathFlavor.Windows
+    let comps = dlb_components(path)
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < comps.len() {
+        let comp = comps[i].clone()
+        if comp == ".." {
+            let can_pop = out.len() > 0u64
+            if can_pop {
+                let last = out[out.len() - 1u64].clone()
+                if last == ".." || dlb_is_rootish(last, windows) {
+                    can_pop = false
+                }
+            }
+            if can_pop {
+                out.truncate(out.len() - 1u64)
+            } else {
+                let has_root = out.len() > 0u64 && dlb_is_rootish(out[0u64], windows) && out[0u64] != "C:"
+                let only_prefix = out.len() == 1u64 && dlb_is_rootish(out[0u64], windows) && out[0u64].len() == 2u64 && out[0u64].byte(1u64) == 58u8
+                if !has_root && !only_prefix {
+                    out.push("..")
+                }
+            }
+        } else {
+            out.push(comp.clone())
+        }
+        i += 1u64
+    }
+    dlb_join_components(out, flavor)
+}
+
+priv fn dlb_absolute_path(document: str, raw: str) -> str needs { std.sys.Fs } {
+    let joined: str = ""
+    if raw.starts_with("//") {
+        let rest = raw[2u64..].clone()
+        let dir: str = if document.is_empty() {
+            dlb_current_dir()
+        } else {
+            match ba_core.path_parent(document) {
+                .Some(p) => p
+                .None => ""
+            }
+        }
+        joined = ba_core.path_join(dir, rest)
+    } else if ba_core.path_is_abs(raw) {
+        joined = raw.clone()
+    } else {
+        joined = ba_core.path_join(dlb_current_dir(), raw)
+    }
+    dlb_lexical_normalize(joined)
+}
+
+priv fn dlb_storage_path(document: str, absolute: str, relative: bool) -> str {
+    if !relative {
+        return absolute.clone()
+    }
+    if document.is_empty() {
+        return absolute.clone()
+    }
+    let base_dir: str = match ba_core.path_parent(document) {
+        .Some(p) => p
+        .None => ""
+    }
+    let norm_base = dlb_lexical_normalize(base_dir)
+    let base_parts = dlb_components(norm_base)
+    let target_parts = dlb_components(absolute)
+    let same_first = (base_parts.len() == 0u64 && target_parts.len() == 0u64)
+        || (base_parts.len() > 0u64 && target_parts.len() > 0u64 && base_parts[0u64] == target_parts[0u64])
+    if !same_first {
+        return absolute.clone()
+    }
+    let common = 0u64
+    while common < base_parts.len() && common < target_parts.len() && base_parts[common] == target_parts[common] {
+        common += 1u64
+    }
+    let parts = Vec.new<str>()
+    let bi = common
+    while bi < base_parts.len() {
+        parts.push("..")
+        bi += 1u64
+    }
+    let ti = common
+    while ti < target_parts.len() {
+        parts.push(target_parts[ti].clone())
+        ti += 1u64
+    }
+    if parts.is_empty() {
+        return "//."
+    }
+    let joined = std.text.join(parts, "/")
+    "//${joined}"
+}
+
+priv fn dlb_stored_library_path(document: str, stored: str) -> str needs { std.sys.Fs } {
+    if stored.starts_with("//") {
+        dlb_absolute_path(document, stored)
+    } else if ba_core.path_is_abs(stored) {
+        dlb_lexical_normalize(stored)
+    } else if stored.is_empty() {
+        ""
+    } else {
+        dlb_absolute_path(document, stored)
+    }
+}
+
+priv fn dlb_asset_json(plural: str, name: str, meta: ba_blend.LinkEntry) -> std.json.Value {
+    let tag_items = Vec.with_capacity<std.json.Value>(meta.tags.len())
+    let ti = 0u64
+    while ti < meta.tags.len() {
+        tag_items.push(ba_core.j_str(meta.tags[ti]))
+        ti += 1u64
+    }
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(8u64)
+    pairs.push(("type", ba_core.j_str(plural)))
+    pairs.push(("name", ba_core.j_str(name)))
+    pairs.push(("description", ba_core.j_str(meta.description)))
+    pairs.push(("author", ba_core.j_str(meta.author)))
+    pairs.push(("license", ba_core.j_str(meta.license)))
+    pairs.push(("catalog_id", ba_core.j_str(meta.catalog_id)))
+    pairs.push(("catalog", ba_core.j_str(meta.catalog)))
+    pairs.push(("tags", ba_core.j_arr(move tag_items)))
+    ba_core.j_obj(move pairs)
+}
+
+priv fn dlb_payload_object(payload: str) -> Result<std.json.Value, ShimError> {
+    try {
+        let value = std.json.Value.parse(payload)?
+        if value.is_object() {
+            .Ok(value)
+        } else {
+            .Ok(ba_core.j_obj_empty())
+        }
+    } catch {
+        e => .Err(ShimError.from_json(e))
+    }
+}
+
+priv fn dlb_opt_bytes_eq(a: Option<[u8]>, b: Option<[u8]>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y
+            .None => false
+        }
+        .None => b is .None
+    }
+}
+
+priv fn dlb_f32_3_eq(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0u64] == b[0u64] && a[1u64] == b[1u64] && a[2u64] == b[2u64]
+}
+
+priv fn dlb_f32_4_eq(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0u64] == b[0u64] && a[1u64] == b[1u64] && a[2u64] == b[2u64] && a[3u64] == b[3u64]
+}
+
+priv fn dlb_idprop_rna_path(name: str) -> str {
+    let out = std.text.Builder.with_capacity(name.len() + 4u64)
+    out.push_str("[\"")
+    for ch in name.chars() {
+        let cp: u32 = ch
+        if cp == 92u32 || cp == 34u32 {
+            let _ = out.push_scalar(92u32)
+        }
+        let _ = out.push_scalar(cp)
+    }
+    out.push_str("\"]")
+    out.finish()
+}
+
+priv fn dlb_idprop_equals(a: ba_blend.Value, b: ba_blend.Value) -> bool {
+    let ta = a.int("type")
+    if ta != b.int("type") {
+        return false
+    }
+    if ta == 0i64 {
+        return dlb_opt_bytes_eq(a.data_bytes("data.pointer"), b.data_bytes("data.pointer"))
+    }
+    if ta == 1i64 || ta == 2i64 || ta == 10i64 {
+        return a.int("data.val") == b.int("data.val")
+    }
+    if ta == 8i64 {
+        return a.int("data.val") == b.int("data.val") && a.int("data.val2") == b.int("data.val2")
+    }
+    if ta == 5i64 {
+        return a.int("len") == b.int("len")
+            && a.int("subtype") == b.int("subtype")
+            && dlb_opt_bytes_eq(a.data_bytes("data.pointer"), b.data_bytes("data.pointer"))
+    }
+    if ta == 6i64 {
+        let am = std.BTreeMap.new<str, ba_blend.Value>()
+        let a_items = a.list("data.group")
+        let ai = 0u64
+        while ai < a_items.len() {
+            am.insert(a_items[ai].string("name"), a_items[ai])
+            ai += 1u64
+        }
+        let bm = std.BTreeMap.new<str, ba_blend.Value>()
+        let b_items = b.list("data.group")
+        let bi = 0u64
+        while bi < b_items.len() {
+            bm.insert(b_items[bi].string("name"), b_items[bi])
+            bi += 1u64
+        }
+        if am.len() != bm.len() {
+            return false
+        }
+        let entries = am.entries_cloned()
+        for entry in move entries {
+            let k = entry.0
+            let av = entry.1
+            match bm.get_cloned(k) {
+                .Some(bv) => {
+                    if !dlb_idprop_equals(av, bv) {
+                        return false
+                    }
+                }
+                .None => return false
+            }
+        }
+        return true
+    }
+    if ta == 9i64 {
+        return a.ptr("data.pointer") == b.ptr("data.pointer")
+    }
+    a.int("data.val") == b.int("data.val")
+}
+
+priv fn dlb_id_has_animation_for_path(id: ba_blend.Value, rna_path: str) -> bool {
+    let .Some(adt) = id.follow("adt") else {
+        return false
+    }
+    let drvs = adt.list("drivers")
+    let di = 0u64
+    while di < drvs.len() {
+        if drvs[di].string("rna_path") == rna_path {
+            return true
+        }
+        di += 1u64
+    }
+    if adt.follow("action") is .Some(action) {
+        let curves = action.list("curves")
+        let ci = 0u64
+        while ci < curves.len() {
+            if curves[ci].string("rna_path") == rna_path {
+                return true
+            }
+            ci += 1u64
+        }
+        let layers = action.array("layer_array")
+        let li = 0u64
+        while li < layers.len() {
+            let strips = layers[li].array("strip_array")
+            let si = 0u64
+            while si < strips.len() {
+                let bags = strips[si].array("channelbag_array")
+                let bi = 0u64
+                while bi < bags.len() {
+                    let fcs = bags[bi].array("fcurve_array")
+                    let fi = 0u64
+                    while fi < fcs.len() {
+                        if fcs[fi].string("rna_path") == rna_path {
+                            return true
+                        }
+                        fi += 1u64
+                    }
+                    bi += 1u64
+                }
+                si += 1u64
+            }
+            li += 1u64
+        }
+    }
+    false
+}
+
+priv fn dlb_collect_reset_custom_props(
+    owner_id: ba_blend.Value,
+    local_group: Option<ba_blend.Value>,
+    ref_group: Option<ba_blend.Value>,
+    prefix: str,
+    mut out: Vec<str>,
+) {
+    let .Some(local) = local_group else {
+        return
+    }
+    let props = local.list("data.group")
+    let pi = 0u64
+    while pi < props.len() {
+        let prop = props[pi]
+        pi += 1u64
+        let name = prop.string("name")
+        if name.is_empty() || name == "_RNA_UI" {
+            continue
+        }
+        let path = "${prefix}${dlb_idprop_rna_path(name)}"
+        let ref_prop: Option<ba_blend.Value> = .None
+        if ref_group is .Some(rg) {
+            let rprops = rg.list("data.group")
+            let ri = 0u64
+            while ri < rprops.len() {
+                if rprops[ri].string("name") == name {
+                    ref_prop = .Some(rprops[ri])
+                    break
+                }
+                ri += 1u64
+            }
+        }
+        if ref_prop is .Some(rp) {
+            let overridable = (prop.int("flag") & 2i64) != 0i64
+            if overridable
+                || dlb_idprop_equals(prop, rp)
+                || dlb_id_has_animation_for_path(owner_id, path)
+            {
+                continue
+            }
+        }
+        out.push(path)
+    }
+}
+
+priv fn dlb_parse_u64_opt(s: str) -> Option<u64> {
+    try {
+        .Some(std.text.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+priv fn dlb_collect_stale_operations(
+    code: str,
+    id: ba_blend.Value,
+    over: ba_blend.Value,
+    mut out: Vec<str>,
+) {
+    let material_op = Map.new<u64, u64>()
+    let link_op = Map.new<u64, u64>()
+    let props = over.list("properties")
+    let oi = 0u64
+    while oi < props.len() {
+        let prop = props[oi]
+        let rna_path = prop.string("rna_path")
+        if code == "OB" {
+            if ba_core.str_strip_prefix(rna_path, "material_slots[") is .Some(rest) {
+                if ba_core.str_split_once(rest, "].") is .Some(parts) {
+                    let idx_str = parts.0
+                    let field = parts.1
+                    if dlb_parse_u64_opt(idx_str) is .Some(slot) {
+                        if field == "material" {
+                            material_op.insert(slot, oi)
+                        } else if field == "link" {
+                            link_op.insert(slot, oi)
+                        }
+                    }
+                }
+            }
+        }
+        if prop.int("rna_prop_type") == 8i64 {
+            let ops = prop.list("operations")
+            let opi = 0u64
+            while opi < ops.len() {
+                let op = ops[opi]
+                opi += 1u64
+                let flag = op.int("flag")
+                let local_id = op.ptr("subitem_local_id")
+                if (flag & 16i64) == 0i64 || (flag & 8i64) != 0i64 || local_id == 0u64 {
+                    continue
+                }
+                let current_id = dlb_resolve_collection_item_id(code, id, rna_path, op)
+                if current_id is .Some(actual) {
+                    if actual != local_id {
+                        out.push(rna_path.clone())
+                        break
+                    }
+                }
+            }
+        }
+        oi += 1u64
+    }
+    if code == "OB" {
+        let totcol_i = id.int("totcol")
+        let totcol = if totcol_i > 0i64 { totcol_i.to_u64() } else { 0u64 }
+        let matbits = id.data_bytes("matbits")
+        let stale_slots = Vec.new<u64>()
+        let entries = link_op.entries()
+        let ei = 0u64
+        while ei < entries.len() {
+            let slot = entries[ei].0
+            let link_order = entries[ei].1
+            ei += 1u64
+            let mat_order_opt = material_op.lookup(slot)
+            if mat_order_opt is .Some(mat_order) {
+                let linked_to_ob = if matbits is .Some(bits) {
+                    slot < bits.len() && bits[slot] != 0u8
+                } else {
+                    false
+                }
+                if mat_order < link_order && slot < totcol && linked_to_ob {
+                    stale_slots.push(slot)
+                }
+            }
+        }
+        stale_slots.sort()
+        let si = 0u64
+        while si < stale_slots.len() {
+            out.push("material_slots[${stale_slots[si]}].material")
+            si += 1u64
+        }
+    }
+}
+
+priv fn dlb_resolve_collection_item_id(
+    code: str,
+    id: ba_blend.Value,
+    rna_path: str,
+    op: ba_blend.Value,
+) -> Option<u64> {
+    if rna_path == "materials" && (code == "ME" || code == "CU" || code == "MB") {
+        let totcol_i = id.int("totcol")
+        let totcol = if totcol_i > 0i64 { totcol_i.to_u64() } else { 0u64 }
+        let .Some(mat_bytes) = id.data_bytes("mat") else {
+            return .None
+        }
+        let chunks = mat_bytes.len() / 8u64
+        let idx = op.int("subitem_local_index")
+        if idx >= 0i64 {
+            let i = idx.to_u64()
+            if i < totcol && i < chunks {
+                return .Some(std.bytes.load_u64_le(mat_bytes, i * 8u64))
+            }
+        } else {
+            let wanted = op.string("subitem_local_name")
+            if !wanted.is_empty() {
+                let i = 0u64
+                while i < totcol {
+                    if i >= chunks {
+                        break
+                    }
+                    let ptr = std.bytes.load_u64_le(mat_bytes, i * 8u64)
+                    if ptr != 0u64 {
+                        if id.get(ptr) is .Some(mat) {
+                            if mat.id_name() == wanted {
+                                return .Some(ptr)
+                            }
+                        }
+                    }
+                    i += 1u64
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn dlb_plural_name_singular(plural: str) -> str {
+    if plural == "collections" {
+        return "Collection"
+    }
+    if plural == "objects" {
+        return "Object"
+    }
+    if plural == "meshes" {
+        return "Mesh"
+    }
+    if plural == "materials" {
+        return "Material"
+    }
+    if plural == "node_groups" {
+        return "NodeTree"
+    }
+    if plural == "armatures" {
+        return "Armature"
+    }
+    if plural == "actions" {
+        return "Action"
+    }
+    if plural == "images" {
+        return "Image"
+    }
+    if plural == "worlds" {
+        return "World"
+    }
+    if plural == "texts" {
+        return "Text"
+    }
+    if plural == "scenes" {
+        return "Scene"
+    }
+    "ID"
+}
+
+priv fn dlb_local_named(file: ba_blend.Blend, code: str, name: str) -> Option<u64> {
+    let ids = ba_blend.Blend.ids(file, code)
+    let i = 0u64
+    while i < ids.len() {
+        let v = ids[i]
+        if v.id_name() == name && v.ptr("id.lib") == 0u64 && v.ptr("id.override_library") == 0u64 {
+            return .Some(v.old)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn dlb_scene_membership(file: ba_blend.Blend) -> (Set<u64>, Set<u64>) {
+    let objects = Set.new<u64>()
+    let collections = Set.new<u64>()
+    let scenes = ba_blend.Blend.ids(file, "SC")
+    let si = 0u64
+    while si < scenes.len() {
+        let scene = scenes[si]
+        si += 1u64
+        if scene.field("master_collection") is .Some(_) {
+            let root_opt = scene.follow("master_collection")
+            if root_opt is .Some(root) {
+                let pending = Vec.new<ba_blend.Value>()
+                pending.push(root)
+                let visited = Set.new<u64>()
+                let block_count = ba_blend.Blend.blocks_vec(file).len()
+                let budget0 = std.u64.saturating_mul(block_count, 2u64)
+                let budget = if budget0 < 64u64 { 64u64 } else { budget0 }
+                while pending.len() > 0u64 {
+                    let collection_opt = pending.try_pop()
+                    let .Some(collection) = collection_opt else {
+                        break
+                    }
+                    if budget == 0u64 || !visited.insert(collection.old) {
+                        continue
+                    }
+                    budget -= 1u64
+                    let _ = collections.insert(collection.old)
+                    let links = collection.list("gobject")
+                    let li = 0u64
+                    while li < links.len() {
+                        let object = links[li].ptr("ob")
+                        if object != 0u64 {
+                            let _ = objects.insert(object)
+                        }
+                        li += 1u64
+                    }
+                    let children = collection.list("children")
+                    let ci = 0u64
+                    while ci < children.len() {
+                        let child = children[ci]
+                        ci += 1u64
+                        let child_opt: Option<ba_blend.Value> = match child.follow("collection") {
+                            .Some(c) => .Some(c)
+                            .None => file.get(child.ptr("collection"))
+                        }
+                        if child_opt is .Some(c) {
+                            pending.push(c)
+                        }
+                    }
+                }
+            }
+        } else if scene.field("base") is .Some(_) {
+            let bases = scene.list("base")
+            let bi = 0u64
+            while bi < bases.len() {
+                let object = bases[bi].ptr("object")
+                if object != 0u64 {
+                    let _ = objects.insert(object)
+                }
+                bi += 1u64
+            }
+        }
+    }
+    (objects, collections)
+}
+
+priv struct dlb_Request {
+    plural: str
+    code: str
+    name: str
+    resolution: dlb_Resolution
+    root: Option<u64>
+}
+
+@derive(Copy, Eq, Show)
+priv enum dlb_Resolution {
+    Missing,
+    Reused,
+    Merge(u64),
+}
+
+priv struct dlb_Root {
+    old: u64
+    code: str
+}
+
+@derive(Eq, Hash, Show)
+priv struct dlb_LibKey {
+    code: str
+    name: str
+}
+
+@derive(Copy, Eq, Show)
+priv struct dlb_IndexSlot {
+    old: u64
+    asset: bool
+    local: bool
+}
+
+priv struct dlb_OverrideGroup {
+    root: u64
+    reference: u64
+    entries: Vec<(u64, i64, str, str, i64)>
+}
+
+priv fn dlb_list_library(engine: NativeEngine, payload: std.json.Value) -> Result<str, ShimError> needs { std.sys.Fs } {
+    let raw_path: str = match ba_core.j_get_str(payload, "path") {
+        .Some(s) => s
+        .None => ""
+    }
+    let path = dlb_absolute_path(engine.file_path(), raw_path)
+    let assets_only = match ba_core.j_get_bool(payload, "assets_only") {
+        .Some(b) => b
+        .None => false
+    }
+    let only_types = Set.new<str>()
+    let types_opt = ba_core.j_get(payload, "types")
+    if types_opt is .Some(tv) {
+        if tv.is_array() {
+            let types = ba_core.j_as_vec(tv)
+            let ti = 0u64
+            while ti < types.len() {
+                let value = types[ti]
+                ti += 1u64
+                if value.as_str() is .Some(name) {
+                    let code_opt = dlb_code_for_plural(name)
+                    let .Some(code) = code_opt else {
+                        return .Err(dlb_unknown_type(name))
+                    }
+                    let _ = only_types.insert(code)
+                }
+            }
+        }
+    }
+    let bytes = dlb_read_library(path)?
+    let source_owned = dlb_parse_library_owned(move bytes, path)?
+    let file = ba_blend.BlendOwned.as_view(source_owned)
+    let version = file.header.version
+    let datablocks = std.BTreeMap.new<str, Vec<str>>()
+    let assets = Vec.new<std.json.Value>()
+    let total = 0u64
+    let asset_total = 0u64
+    let entries = ba_blend.linker_inspect(file, false)
+    for entry in move entries {
+        let code = entry.code.clone()
+        let plural_opt = dlb_plural_for_code(code)
+        let .Some(plural) = plural_opt else {
+            continue
+        }
+        if !only_types.is_empty() && !only_types.contains_str(code) {
+            continue
+        }
+        if assets_only && !entry.asset {
+            continue
+        }
+        let names = match datablocks.get_cloned(plural) {
+            .Some(v) => v
+            .None => Vec.new<str>()
+        }
+        names.push(entry.name.clone())
+        datablocks.insert(plural.clone(), move names)
+        total += 1u64
+        if entry.asset {
+            assets.push(dlb_asset_json(plural, entry.name, entry))
+            asset_total += 1u64
+        }
+    }
+    let db_entries = datablocks.entries_cloned()
+    let block_pairs = Vec.with_capacity<(str, std.json.Value)>(db_entries.len())
+    for entry in move db_entries {
+        let plural = entry.0
+        let names = entry.1
+        block_pairs.push((move plural, ba_core.j_str_arr(names.view_of())))
+    }
+    let version_items = Vec.new<std.json.Value>()
+    version_items.push(ba_core.j_u64((version / 100u16).to_u64()))
+    version_items.push(ba_core.j_u64((version % 100u16).to_u64()))
+    version_items.push(ba_core.j_u64(0u64))
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(6u64)
+    pairs.push(("path", ba_core.j_str(path)))
+    pairs.push(("version", ba_core.j_arr(move version_items)))
+    pairs.push(("datablocks", ba_core.j_obj(move block_pairs)))
+    pairs.push(("assets", ba_core.j_arr(move assets)))
+    pairs.push(("datablock_count", ba_core.j_u64(total)))
+    pairs.push(("asset_count", ba_core.j_u64(asset_total)))
+    .Ok(ba_core.j_encode(ba_core.j_obj(move pairs)))
+}
+
+priv fn dlb_load_library(mut engine: NativeEngine, payload: std.json.Value) -> Result<str, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let raw_path: str = match ba_core.j_get_str(payload, "path") {
+        .Some(s) => s
+        .None => ""
+    }
+    let document_path = engine.file_path()
+    let path = dlb_absolute_path(document_path, raw_path)
+    if !document_path.is_empty() {
+        let own = dlb_absolute_path("", document_path)
+        let candidate = if ba_core.path_is_abs(path) {
+            path.clone()
+        } else {
+            dlb_absolute_path("", path)
+        }
+        let canonical = false
+        let doc_canon: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(document_path)
+        if doc_canon is .Ok(c1) {
+            let lib_canon: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(path)
+            if lib_canon is .Ok(c2) {
+                if c1 == c2 {
+                    canonical = true
+                }
+            }
+        }
+        if own == candidate || canonical {
+            return .Err(ShimError.invalid("'${path}': cannot use current file as library"))
+        }
+    }
+    let link = match ba_core.j_get_bool(payload, "link") {
+        .Some(b) => b
+        .None => false
+    }
+    let make_override = match ba_core.j_get_bool(payload, "override") {
+        .Some(b) => b
+        .None => false
+    }
+    let relative = match ba_core.j_get_bool(payload, "relative") {
+        .Some(b) => b
+        .None => false
+    }
+    let assets_only = match ba_core.j_get_bool(payload, "assets_only") {
+        .Some(b) => b
+        .None => false
+    }
+    let reuse_local = match ba_core.j_get_bool(payload, "reuse_local") {
+        .Some(b) => b
+        .None => false
+    }
+    if make_override && !link {
+        return .Err(ShimError.invalid("override needs link: an appended data-block is local already"))
+    }
+    let selection_opt = ba_core.j_get(payload, "datablocks")
+    let .Some(selection) = selection_opt else {
+        return .Err(ShimError.invalid("datablocks required: names per bpy.data collection, e.g. {\"objects\": [\"Hero\"]}"))
+    }
+    if !selection.is_object() {
+        return .Err(ShimError.invalid("datablocks required: names per bpy.data collection, e.g. {\"objects\": [\"Hero\"]}"))
+    }
+    let sel_entries = ba_core.j_as_entries(selection)
+    sel_entries.sort_by { a, b => a.0.cmp(b.0) }
+    let requests = Vec.new<dlb_Request>()
+    for pair in move sel_entries {
+        let plural = pair.0
+        let listed = pair.1
+        let code_opt = dlb_code_for_plural(plural)
+        let .Some(code) = code_opt else {
+            return .Err(dlb_unknown_type(plural))
+        }
+        if !listed.is_array() {
+            return .Err(ShimError.invalid("datablocks.${plural} must be an array of names"))
+        }
+        let names = ba_core.j_as_vec(listed)
+        let ni = 0u64
+        while ni < names.len() {
+            let value = names[ni]
+            ni += 1u64
+            if value.as_str() is .Some(name) {
+                requests.push(dlb_Request {
+                    plural: plural.clone()
+                    code: code.clone()
+                    name: name.clone()
+                    resolution: dlb_Resolution.Missing
+                    root: .None
+                })
+            }
+        }
+    }
+    if requests.is_empty() {
+        return .Err(ShimError.invalid("No data-block names to load"))
+    }
+    let bytes = dlb_read_library(path)?
+    let source_owned = dlb_parse_library_owned(move bytes, path)?
+    let source = ba_blend.BlendOwned.as_view(source_owned)
+    let index = Map.new<dlb_LibKey, dlb_IndexSlot>()
+    let src_entries = ba_blend.linker_inspect(source, false)
+    for entry in move src_entries {
+        let raw_code = entry.code.clone()
+        let linkable = dlb_plural_for_code(raw_code)
+        if linkable is .None {
+            continue
+        }
+        let local = entry.library == 0u64
+        let slot = dlb_IndexSlot {
+            old: entry.old
+            asset: entry.asset
+            local: local
+        }
+        let key = dlb_LibKey {
+            code: raw_code.clone()
+            name: entry.name.clone()
+        }
+        match index.lookup(key) {
+            .Some(old_slot) => {
+                if local && !old_slot.local {
+                    index.insert(key, slot)
+                }
+            }
+            .None => index.insert(key, slot)
+        }
+    }
+    let roots = Vec.new<dlb_Root>()
+    let root_index = Map.new<u64, u64>()
+    let qi = 0u64
+    while qi < requests.len() {
+        let code = requests[qi].code.clone()
+        let name = requests[qi].name.clone()
+        qi += 1u64
+        let key = dlb_LibKey {
+            code: code.clone()
+            name: name.clone()
+        }
+        let slot_opt = index.lookup(key)
+        let .Some(slot) = slot_opt else {
+            continue
+        }
+        if assets_only && !slot.asset {
+            continue
+        }
+        if reuse_local && !link && !make_override {
+            if dlb_local_named(engine.document(), code, name) is .Some(existing) {
+                requests[qi - 1u64].resolution = dlb_Resolution.Reused
+                requests[qi - 1u64].root = .Some(existing)
+                continue
+            }
+        }
+        let root_pos: u64 = match root_index.lookup(slot.old) {
+            .Some(pos) => pos
+            .None => {
+                let pos = roots.len()
+                roots.push(dlb_Root {
+                    old: slot.old
+                    code: code.clone()
+                })
+                root_index.insert(slot.old, pos)
+                pos
+            }
+        }
+        requests[qi - 1u64].resolution = dlb_Resolution.Merge(root_pos)
+    }
+    let unordered_roots = Vec.with_capacity<u64>(roots.len())
+    let ri = 0u64
+    while ri < roots.len() {
+        unordered_roots.push(roots[ri].old)
+        ri += 1u64
+    }
+    let merged_roots = Vec.new<u64>()
+    if !unordered_roots.is_empty() {
+        let mode: ba_blend.LinkMode = if make_override {
+            ba_blend.LinkMode.Override
+        } else if link {
+            ba_blend.LinkMode.Link
+        } else {
+            ba_blend.LinkMode.Append
+        }
+        let stored_path = dlb_storage_path(document_path, path, relative)
+        let merged = lift_blend(ba_blend.linker_merge_with(
+            engine.document(),
+            source,
+            path,
+            stored_path,
+            unordered_roots.view_of(),
+            mode,
+            { nested =>
+                let read_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(nested)
+                match read_res {
+                    .Ok(b) => .Ok(b)
+                    .Err(e) => .Err(ba_blend.err_io(std.sys.IoKind.message(e.kind)))
+                }
+            },
+        ))?
+        let mi = 0u64
+        while mi < merged.roots.len() {
+            merged_roots.push(merged.roots[mi])
+            mi += 1u64
+        }
+        let linked_kinds = Vec.with_capacity<(u64, str)>(merged_roots.len())
+        let lki = 0u64
+        while lki < merged_roots.len() {
+            let code: str = if lki < roots.len() { roots[lki].code.clone() } else { "" }
+            linked_kinds.push((merged_roots[lki], code))
+            lki += 1u64
+        }
+        engine.transaction { mut staged => {
+            staged.replace_bytes(merged.bytes.clone())?
+            if make_override {
+                let scene = staged.active_scene()?
+                let master_opt = staged.ptr(scene, "master_collection")?
+                let .Some(master) = master_opt else {
+                    return .Err(ShimError.missing("scene has no master collection"))
+                }
+                let oi = 0u64
+                while oi < linked_kinds.len() {
+                    let old = linked_kinds[oi].0
+                    let code = linked_kinds[oi].1
+                    oi += 1u64
+                    let handle = staged.handle(Key.id(old))?
+                    if code == "GR" {
+                        staged.link_child(master, handle)?
+                    } else if code == "OB" {
+                        staged.link_object(master, handle)?
+                    }
+                }
+            }
+            .Ok(())
+        }}?
+    }
+    let ri2 = 0u64
+    while ri2 < requests.len() {
+        match requests[ri2].resolution {
+            .Merge(index_val) => {
+                if index_val >= merged_roots.len() {
+                    return .Err(ShimError.unsupported("library merge omitted a requested root"))
+                }
+                requests[ri2].root = .Some(merged_roots[index_val])
+            }
+            _ => {}
+        }
+        ri2 += 1u64
+    }
+    let file = engine.document()
+    let membership = dlb_scene_membership(file)
+    let in_scene_objects = membership.0
+    let in_scene_collections = membership.1
+    let datablocks = std.BTreeMap.new<str, Vec<str>>()
+    let missing = Vec.new<std.json.Value>()
+    let shadowed = Vec.new<std.json.Value>()
+    let not_in_scene = Vec.new<std.json.Value>()
+    let loaded = Vec.new<(str, str, u64, str)>()
+    let qi2 = 0u64
+    while qi2 < requests.len() {
+        let plural = requests[qi2].plural.clone()
+        let code = requests[qi2].code.clone()
+        let req_name = requests[qi2].name.clone()
+        let root_opt = requests[qi2].root
+        qi2 += 1u64
+        let root_old = match root_opt {
+            .Some(v) => v
+            .None => {
+                let mp = Vec.with_capacity<(str, std.json.Value)>(2u64)
+                mp.push(("type", ba_core.j_str(plural)))
+                mp.push(("name", ba_core.j_str(req_name)))
+                missing.push(ba_core.j_obj(move mp))
+                continue
+            }
+        }
+        let name: str = match file.get(root_old) {
+            .Some(value) => value.id_name()
+            .None => req_name.clone()
+        }
+        let names = match datablocks.get_cloned(plural) {
+            .Some(v) => v
+            .None => Vec.new<str>()
+        }
+        names.push(name.clone())
+        datablocks.insert(plural.clone(), move names)
+        loaded.push((plural, code, root_old, name))
+    }
+    let li = 0u64
+    while li < loaded.len() {
+        let plural = loaded[li].0.clone()
+        let code = loaded[li].1.clone()
+        let old = loaded[li].2
+        let name = loaded[li].3.clone()
+        li += 1u64
+        let ids = ba_blend.Blend.ids(file, code)
+        let is_shadow = false
+        let vi = 0u64
+        while vi < ids.len() {
+            if ids[vi].old != old && ids[vi].id_name() == name {
+                is_shadow = true
+                break
+            }
+            vi += 1u64
+        }
+        if is_shadow {
+            let mp = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            mp.push(("type", ba_core.j_str(plural)))
+            mp.push(("name", ba_core.j_str(name)))
+            shadowed.push(ba_core.j_obj(move mp))
+        }
+        let outside = if code == "GR" {
+            !in_scene_collections.contains(old)
+        } else if code == "OB" {
+            !in_scene_objects.contains(old)
+        } else {
+            false
+        }
+        if outside {
+            let mp = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            mp.push(("type", ba_core.j_str(plural)))
+            mp.push(("name", ba_core.j_str(name)))
+            not_in_scene.push(ba_core.j_obj(move mp))
+        }
+    }
+    let lib_ids = ba_blend.Blend.ids(file, "LI")
+    let libraries = Vec.with_capacity<str>(lib_ids.len())
+    let lii = 0u64
+    while lii < lib_ids.len() {
+        let value = lib_ids[lii]
+        lii += 1u64
+        let stored = if value.field("filepath") is .Some(_) {
+            value.string("filepath")
+        } else {
+            value.string("name")
+        }
+        libraries.push(dlb_stored_library_path(document_path, stored))
+    }
+    let db_entries = datablocks.entries_cloned()
+    let block_pairs = Vec.with_capacity<(str, std.json.Value)>(db_entries.len())
+    for entry in move db_entries {
+        let plural = entry.0
+        let names = entry.1
+        block_pairs.push((move plural, ba_core.j_str_arr(names.view_of())))
+    }
+    let missing_count = missing.len()
+    let loaded_count = loaded.len()
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(10u64)
+    pairs.push(("path", ba_core.j_str(path)))
+    pairs.push(("link", ba_core.j_bool(link)))
+    pairs.push(("override", ba_core.j_bool(make_override)))
+    pairs.push(("datablocks", ba_core.j_obj(move block_pairs)))
+    pairs.push(("loaded_count", ba_core.j_u64(loaded_count)))
+    pairs.push(("missing", ba_core.j_arr(move missing)))
+    pairs.push(("missing_count", ba_core.j_u64(missing_count)))
+    pairs.push(("shadowed", ba_core.j_arr(move shadowed)))
+    pairs.push(("not_in_scene", ba_core.j_arr(move not_in_scene)))
+    pairs.push(("libraries", ba_core.j_str_arr(libraries.view_of())))
+    .Ok(ba_core.j_encode(ba_core.j_obj(move pairs)))
+}
+
+priv fn dlb_reopen_losses(engine: NativeEngine, payload: std.json.Value) -> Result<str, ShimError> needs { std.sys.Fs } {
+    let limit = match ba_core.j_get_u64(payload, "limit") {
+        .Some(n) => n
+        .None => 3u64
+    }
+    let file = engine.document()
+    let document_path = engine.file_path()
+    let out_pairs = Vec.new<(str, std.json.Value)>()
+    let override_groups = Vec.new<dlb_OverrideGroup>()
+    let ci = 0u64
+    while ci < dlb_LINK_COUNT {
+        let code = dlb_LINK_CODES[ci].clone()
+        ci += 1u64
+        let vals = ba_blend.Blend.ids(file, code)
+        let vi = 0u64
+        while vi < vals.len() {
+            let value = vals[vi]
+            vi += 1u64
+            if value.ptr("id.lib") != 0u64 {
+                continue
+            }
+            let over_opt = value.follow("id.override_library")
+            let .Some(over) = over_opt else {
+                continue
+            }
+            let reference = over.ptr("reference")
+            let root = over.ptr("hierarchy_root")
+            if reference == 0u64 {
+                continue
+            }
+            let plural = match dlb_plural_for_code(code) {
+                .Some(p) => p
+                .None => "other"
+            }
+            let name = value.id_name()
+            let uid = value.int("id.session_uid")
+            let users = value.int("id.us")
+            let gidx_opt: Option<u64> = .None
+            let gi = 0u64
+            while gi < override_groups.len() {
+                if override_groups[gi].root == root && override_groups[gi].reference == reference {
+                    gidx_opt = .Some(gi)
+                    break
+                }
+                gi += 1u64
+            }
+            let gidx = match gidx_opt {
+                .Some(g) => g
+                .None => {
+                    override_groups.push(dlb_OverrideGroup {
+                        root: root
+                        reference: reference
+                        entries: Vec.new()
+                    })
+                    override_groups.len() - 1u64
+                }
+            }
+            override_groups[gidx].entries.push((value.old, uid, name, plural, users))
+        }
+    }
+    let copies = Vec.new<(str, str, str)>()
+    let copy_olds = Set.new<u64>()
+    let gi = 0u64
+    while gi < override_groups.len() {
+        let entries = override_groups[gi].entries.clone()
+        gi += 1u64
+        let used = false
+        let ei = 0u64
+        while ei < entries.len() {
+            if entries[ei].4 > 0i64 {
+                used = true
+                break
+            }
+            ei += 1u64
+        }
+        let active_n = 0u64
+        let ei2 = 0u64
+        while ei2 < entries.len() {
+            if !used || entries[ei2].4 > 0i64 {
+                active_n += 1u64
+            }
+            ei2 += 1u64
+        }
+        if active_n < 2u64 {
+            continue
+        }
+        let kept_idx = 0u64
+        let kept_set = false
+        let ei3 = 0u64
+        while ei3 < entries.len() {
+            let active = !used || entries[ei3].4 > 0i64
+            if active {
+                if !kept_set || entries[ei3].1 < entries[kept_idx].1 {
+                    kept_idx = ei3
+                    kept_set = true
+                }
+            }
+            ei3 += 1u64
+        }
+        let kept_old = entries[kept_idx].0
+        let kept_name = entries[kept_idx].2.clone()
+        let ei4 = 0u64
+        while ei4 < entries.len() {
+            let active = !used || entries[ei4].4 > 0i64
+            if active && entries[ei4].0 != kept_old {
+                copies.push((entries[ei4].3.clone(), entries[ei4].2.clone(), kept_name.clone()))
+                let _ = copy_olds.insert(entries[ei4].0)
+            }
+            ei4 += 1u64
+        }
+    }
+    if !copies.is_empty() {
+        let total = copies.len()
+        let items = Vec.new<std.json.Value>()
+        let k = 0u64
+        while k < copies.len() && k < limit {
+            let plural = copies[k].0.clone()
+            let name = copies[k].1.clone()
+            let copy_of = copies[k].2.clone()
+            let mp = Vec.with_capacity<(str, std.json.Value)>(4u64)
+            mp.push(("type", ba_core.j_str(dlb_plural_name_singular(plural))))
+            mp.push(("collection", ba_core.j_str(plural)))
+            mp.push(("name", ba_core.j_str(name)))
+            mp.push(("copy_of", ba_core.j_str(copy_of)))
+            items.push(ba_core.j_obj(move mp))
+            k += 1u64
+        }
+        let inner = Vec.with_capacity<(str, std.json.Value)>(2u64)
+        inner.push(("total", ba_core.j_u64(total)))
+        inner.push(("items", ba_core.j_arr(move items)))
+        out_pairs.push(("override_copies", ba_core.j_obj(move inner)))
+    }
+    let base_dir = dlb_parent_or_dot(document_path)
+    let resolved_graph: Option<ba_blend.LinkedGraph> = .None
+    let resolved_files = Vec.new<ba_blend.BlendOwned>()
+    let libs = ba_blend.Blend.libraries(file)
+    if libs.len() > 0u64 {
+        let resolved = ba_blend.resolve_file_libraries(file, base_dir)
+        if resolved is .Some(pair) {
+            resolved_graph = .Some(pair.0)
+            resolved_files = pair.1
+        }
+    }
+    let lib_view: ba_blend.Blend = file
+    let prop_losses = Vec.new<(str, str, str)>()
+    let stale_losses = Vec.new<(str, str, str)>()
+    let ci2 = 0u64
+    while ci2 < dlb_LINK_COUNT {
+        let code = dlb_LINK_CODES[ci2].clone()
+        ci2 += 1u64
+        let plural = match dlb_plural_for_code(code) {
+            .Some(p) => p
+            .None => "other"
+        }
+        let vals = ba_blend.Blend.ids(file, code)
+        let vi = 0u64
+        while vi < vals.len() {
+            let value = vals[vi]
+            vi += 1u64
+            if value.ptr("id.lib") != 0u64 || copy_olds.contains(value.old) {
+                continue
+            }
+            let over_opt = value.follow("id.override_library")
+            let .Some(over) = over_opt else {
+                continue
+            }
+            let reference_old = over.ptr("reference")
+            if reference_old == 0u64 {
+                continue
+            }
+            let name = value.id_name()
+            let ref_value: Option<ba_blend.Value> = .None
+            if resolved_graph is .Some(graph) {
+                if ba_blend.LinkedGraph.id(graph, 0u64, reference_old) is .Some(info) {
+                    if info.original is .Some(loc) {
+                        if loc.file < resolved_files.len() {
+                            lib_view = ba_blend.BlendOwned.as_view(resolved_files[loc.file])
+                            if ba_blend.Blend.get(lib_view, loc.old) is .Some(v) {
+                                ref_value = .Some(v)
+                            }
+                        }
+                    }
+                }
+            }
+            if ref_value is .None {
+                let fallback = value.get(reference_old)
+                if fallback is .Some(v) {
+                    ref_value = .Some(v)
+                }
+            }
+            let ref_props: Option<ba_blend.Value> = match ref_value {
+                .Some(rv) => rv.follow("id.properties")
+                .None => .None
+            }
+            let dropped_props = Vec.new<str>()
+            dlb_collect_reset_custom_props(value, value.follow("id.properties"), ref_props, "", mut dropped_props)
+            if code == "OB" {
+                if value.follow("pose") is .Some(pose) {
+                    let ref_pose: Option<ba_blend.Value> = match ref_value {
+                        .Some(rv) => rv.follow("pose")
+                        .None => .None
+                    }
+                    let chans = pose.list("chanbase")
+                    let pi = 0u64
+                    while pi < chans.len() {
+                        let pchan = chans[pi]
+                        pi += 1u64
+                        let bname = pchan.string("name")
+                        let ref_pchan: Option<ba_blend.Value> = .None
+                        if ref_pose is .Some(rp) {
+                            let rchans = rp.list("chanbase")
+                            let rci = 0u64
+                            while rci < rchans.len() {
+                                if rchans[rci].string("name") == bname {
+                                    ref_pchan = .Some(rchans[rci])
+                                    break
+                                }
+                                rci += 1u64
+                            }
+                        }
+                        let esc_b = std.text.Builder.with_capacity(bname.len())
+                        for ch in bname.chars() {
+                            let cp: u32 = ch
+                            if cp == 92u32 || cp == 34u32 {
+                                let _ = esc_b.push_scalar(92u32)
+                            }
+                            let _ = esc_b.push_scalar(cp)
+                        }
+                        let esc = esc_b.finish()
+                        let prefix = "pose.bones[\"${esc}\"]"
+                        let ref_prop_group: Option<ba_blend.Value> = match ref_pchan {
+                            .Some(c) => c.follow("prop")
+                            .None => .None
+                        }
+                        dlb_collect_reset_custom_props(
+                            value,
+                            pchan.follow("prop"),
+                            ref_prop_group,
+                            prefix,
+                            mut dropped_props,
+                        )
+                    }
+                }
+            }
+            for prop_path in move dropped_props {
+                prop_losses.push((plural.clone(), name.clone(), prop_path))
+            }
+            let stale = Vec.new<str>()
+            dlb_collect_stale_operations(code, value, over, mut stale)
+            for stale_path in move stale {
+                stale_losses.push((plural.clone(), name.clone(), stale_path))
+            }
+        }
+    }
+    if !prop_losses.is_empty() {
+        let total = prop_losses.len()
+        let items = Vec.new<std.json.Value>()
+        let k = 0u64
+        while k < prop_losses.len() && k < limit {
+            let plural = prop_losses[k].0.clone()
+            let name = prop_losses[k].1.clone()
+            let prop_path = prop_losses[k].2.clone()
+            let mp = Vec.with_capacity<(str, std.json.Value)>(4u64)
+            mp.push(("type", ba_core.j_str(dlb_plural_name_singular(plural))))
+            mp.push(("collection", ba_core.j_str(plural)))
+            mp.push(("name", ba_core.j_str(name)))
+            mp.push(("property", ba_core.j_str(prop_path)))
+            items.push(ba_core.j_obj(move mp))
+            k += 1u64
+        }
+        let inner = Vec.with_capacity<(str, std.json.Value)>(2u64)
+        inner.push(("total", ba_core.j_u64(total)))
+        inner.push(("items", ba_core.j_arr(move items)))
+        out_pairs.push(("override_properties", ba_core.j_obj(move inner)))
+    }
+    if !stale_losses.is_empty() {
+        let total = stale_losses.len()
+        let items = Vec.new<std.json.Value>()
+        let k = 0u64
+        while k < stale_losses.len() && k < limit {
+            let plural = stale_losses[k].0.clone()
+            let name = stale_losses[k].1.clone()
+            let prop_path = stale_losses[k].2.clone()
+            let mp = Vec.with_capacity<(str, std.json.Value)>(4u64)
+            mp.push(("type", ba_core.j_str(dlb_plural_name_singular(plural))))
+            mp.push(("collection", ba_core.j_str(plural)))
+            mp.push(("name", ba_core.j_str(name)))
+            mp.push(("property", ba_core.j_str(prop_path)))
+            items.push(ba_core.j_obj(move mp))
+            k += 1u64
+        }
+        let inner = Vec.with_capacity<(str, std.json.Value)>(2u64)
+        inner.push(("total", ba_core.j_u64(total)))
+        inner.push(("items", ba_core.j_arr(move items)))
+        out_pairs.push(("override_stale_operations", ba_core.j_obj(move inner)))
+    }
+    let used_libraries = Set.new<u64>()
+    let codes = Vec.new<str>()
+    let blocks = ba_blend.Blend.blocks_vec(file)
+    let bi = 0u64
+    while bi < blocks.len() {
+        let block = blocks[bi]
+        bi += 1u64
+        if ba_blend.bl_code_eq(block.code, 68u8, 65u8, 84u8, 65u8) {
+            continue
+        }
+        if block.code[2u64] != 0u8 || block.code[3u64] != 0u8 {
+            continue
+        }
+        let cb = Vec.with_capacity<u8>(2u64)
+        cb.push_byte(block.code[0u64])
+        cb.push_byte(block.code[1u64])
+        let code = std.text.from_utf8_lossy(cb.view_of())
+        let seen = false
+        let cj = 0u64
+        while cj < codes.len() {
+            if codes[cj] == code {
+                seen = true
+                break
+            }
+            cj += 1u64
+        }
+        if !seen {
+            codes.push(code)
+        }
+    }
+    let cidx = 0u64
+    while cidx < codes.len() {
+        let code = codes[cidx].clone()
+        cidx += 1u64
+        let vals = ba_blend.Blend.ids(file, code)
+        let vi = 0u64
+        while vi < vals.len() {
+            let value = vals[vi]
+            vi += 1u64
+            let is_id = value.ty == "ID"
+            let lib: u64 = 0u64
+            let users: i64 = 0i64
+            if is_id {
+                lib = value.ptr("lib")
+                users = value.int("us")
+            } else {
+                let id_opt = value.field("id")
+                let ok = false
+                if id_opt is .Some(idv) {
+                    if idv.ty == "ID" {
+                        lib = idv.ptr("lib")
+                        users = idv.int("us")
+                        ok = true
+                    }
+                }
+                if !ok {
+                    continue
+                }
+            }
+            if lib != 0u64 && (is_id || users > 0i64) {
+                let _ = used_libraries.insert(lib)
+            }
+        }
+    }
+    let missing_libraries = Vec.new<std.json.Value>()
+    let total_missing = 0u64
+    let lib_ids = ba_blend.Blend.ids(file, "LI")
+    let lii = 0u64
+    while lii < lib_ids.len() {
+        let library = lib_ids[lii]
+        lii += 1u64
+        if !used_libraries.contains(library.old) {
+            continue
+        }
+        let stored = if library.field("filepath") is .Some(_) {
+            library.string("filepath")
+        } else {
+            library.string("name")
+        }
+        let resolved = dlb_stored_library_path(document_path, stored)
+        if resolved.is_empty() {
+            continue
+        }
+        let exists = try {
+            std.sys.Fs.exists(resolved)?
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if exists {
+            continue
+        }
+        total_missing += 1u64
+        if missing_libraries.len() < limit {
+            let name: str = match ba_core.path_file_name(resolved) {
+                .Some(nm) => nm
+                .None => library.id_name()
+            }
+            let mp = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            mp.push(("name", ba_core.j_str(name)))
+            mp.push(("filepath", ba_core.j_str(resolved)))
+            missing_libraries.push(ba_core.j_obj(move mp))
+        }
+    }
+    if total_missing > 0u64 {
+        let inner = Vec.with_capacity<(str, std.json.Value)>(2u64)
+        inner.push(("total", ba_core.j_u64(total_missing)))
+        inner.push(("items", ba_core.j_arr(move missing_libraries)))
+        out_pairs.push(("missing_libraries", ba_core.j_obj(move inner)))
+    }
+    .Ok(ba_core.j_encode(ba_core.j_obj(move out_pairs)))
+}
+
+priv fn dlb_check_override_path(
+    mut missing: Vec<str>,
+    existing: Set<str>,
+    rna_path: str,
+    differs: bool,
+) {
+    if differs && !existing.contains_str(rna_path) {
+        missing.push(rna_path.clone())
+    }
+}
+
+pub fn NativeEngine.synthesize_override_operations(mut eng: NativeEngine) -> Result<u64, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let to_add = Vec.new<(u64, u64, Vec<str>)>()
+    {
+        let file = eng.document()
+        let li_ids = ba_blend.Blend.ids(file, "LI")
+        if li_ids.len() == 0u64 {
+            return .Ok(0u64)
+        }
+        let doc_path = eng.file_path()
+        let base_dir = dlb_parent_or_dot(doc_path)
+        let resolved_graph: Option<ba_blend.LinkedGraph> = .None
+        let resolved_files = Vec.new<ba_blend.BlendOwned>()
+        let resolved = ba_blend.resolve_file_libraries(file, base_dir)
+        if resolved is .Some(pair) {
+            resolved_graph = .Some(pair.0)
+            resolved_files = pair.1
+        }
+        let lib_view: ba_blend.Blend = file
+        let ci = 0u64
+        while ci < dlb_LINK_COUNT {
+            let code = dlb_LINK_CODES[ci].clone()
+            ci += 1u64
+            let vals = ba_blend.Blend.ids(file, code)
+            let vi = 0u64
+            while vi < vals.len() {
+                let value = vals[vi]
+                vi += 1u64
+                if value.ptr("id.lib") != 0u64 {
+                    continue
+                }
+                let over_opt = value.follow("id.override_library")
+                let .Some(over) = over_opt else {
+                    continue
+                }
+                let ref_old = over.ptr("reference")
+                if ref_old == 0u64 {
+                    continue
+                }
+                let ref_value: Option<ba_blend.Value> = .None
+                if resolved_graph is .Some(graph) {
+                    if ba_blend.LinkedGraph.id(graph, 0u64, ref_old) is .Some(info) {
+                        if info.original is .Some(loc) {
+                            if loc.file < resolved_files.len() {
+                                lib_view = ba_blend.BlendOwned.as_view(resolved_files[loc.file])
+                                if ba_blend.Blend.get(lib_view, loc.old) is .Some(v) {
+                                    ref_value = .Some(v)
+                                }
+                            }
+                        }
+                    }
+                }
+                let .Some(ref_val) = ref_value else {
+                    continue
+                }
+                let existing = Set.new<str>()
+                let props = over.list("properties")
+                let pi = 0u64
+                while pi < props.len() {
+                    let _ = existing.insert(props[pi].string("rna_path"))
+                    pi += 1u64
+                }
+                let missing_paths = Vec.new<str>()
+                if code == "OB" {
+                    dlb_check_override_path(
+                        mut missing_paths,
+                        existing,
+                        "location",
+                        !dlb_f32_3_eq(value.floats3("loc"), ref_val.floats3("loc")),
+                    )
+                    dlb_check_override_path(
+                        mut missing_paths,
+                        existing,
+                        "rotation_euler",
+                        !dlb_f32_3_eq(value.floats3("rot"), ref_val.floats3("rot")),
+                    )
+                    dlb_check_override_path(
+                        mut missing_paths,
+                        existing,
+                        "rotation_quaternion",
+                        !dlb_f32_4_eq(value.floats4("quat"), ref_val.floats4("quat")),
+                    )
+                    let sc_field: str = if value.field("scale") is .Some(_) {
+                        "scale"
+                    } else {
+                        "size"
+                    }
+                    dlb_check_override_path(
+                        mut missing_paths,
+                        existing,
+                        "scale",
+                        !dlb_f32_3_eq(value.floats3(sc_field), ref_val.floats3(sc_field)),
+                    )
+                    let vf: str = if value.field("visibility_flag") is .Some(_) {
+                        "visibility_flag"
+                    } else {
+                        "restrictflag"
+                    }
+                    dlb_check_override_path(
+                        mut missing_paths,
+                        existing,
+                        "hide_viewport",
+                        (value.int(vf) & 1i64) != (ref_val.int(vf) & 1i64),
+                    )
+                    dlb_check_override_path(
+                        mut missing_paths,
+                        existing,
+                        "hide_render",
+                        (value.int(vf) & 4i64) != (ref_val.int(vf) & 4i64),
+                    )
+                } else if code == "MA" {
+                    dlb_check_override_path(
+                        mut missing_paths,
+                        existing,
+                        "roughness",
+                        value.float("roughness") != ref_val.float("roughness"),
+                    )
+                    dlb_check_override_path(
+                        mut missing_paths,
+                        existing,
+                        "metallic",
+                        value.float("metallic") != ref_val.float("metallic"),
+                    )
+                    let dc_diff = value.float("r") != ref_val.float("r")
+                        || value.float("g") != ref_val.float("g")
+                        || value.float("b") != ref_val.float("b")
+                        || value.float("a") != ref_val.float("a")
+                    dlb_check_override_path(mut missing_paths, existing, "diffuse_color", dc_diff)
+                } else if code == "CA" {
+                    dlb_check_override_path(
+                        mut missing_paths,
+                        existing,
+                        "lens",
+                        value.float("lens") != ref_val.float("lens"),
+                    )
+                    dlb_check_override_path(
+                        mut missing_paths,
+                        existing,
+                        "ortho_scale",
+                        value.float("ortho_scale") != ref_val.float("ortho_scale"),
+                    )
+                } else if code == "LA" {
+                    dlb_check_override_path(
+                        mut missing_paths,
+                        existing,
+                        "energy",
+                        value.float("energy") != ref_val.float("energy"),
+                    )
+                    let color_diff = value.float("r") != ref_val.float("r")
+                        || value.float("g") != ref_val.float("g")
+                        || value.float("b") != ref_val.float("b")
+                    dlb_check_override_path(mut missing_paths, existing, "color", color_diff)
+                }
+                let local_props_opt = value.follow("id.properties")
+                let ref_props_opt = ref_val.follow("id.properties")
+                if local_props_opt is .Some(local_grp) {
+                    if ref_props_opt is .Some(ref_grp) {
+                        let lprops = local_grp.list("data.group")
+                        let lpi = 0u64
+                        while lpi < lprops.len() {
+                            let prop = lprops[lpi]
+                            lpi += 1u64
+                            let pname = prop.string("name")
+                            if pname.is_empty() || pname == "_RNA_UI" {
+                                continue
+                            }
+                            if (prop.int("flag") & 2i64) == 0i64 {
+                                continue
+                            }
+                            let ref_prop: Option<ba_blend.Value> = .None
+                            let rprops = ref_grp.list("data.group")
+                            let rpi = 0u64
+                            while rpi < rprops.len() {
+                                if rprops[rpi].string("name") == pname {
+                                    ref_prop = .Some(rprops[rpi])
+                                    break
+                                }
+                                rpi += 1u64
+                            }
+                            if ref_prop is .Some(rp) {
+                                if !dlb_idprop_equals(prop, rp) {
+                                    let path = dlb_idprop_rna_path(pname)
+                                    if !existing.contains_str(path) {
+                                        missing_paths.push(path)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !missing_paths.is_empty() {
+                    to_add.push((value.old, over.old, missing_paths))
+                }
+            }
+        }
+    }
+    if to_add.is_empty() {
+        return .Ok(0u64)
+    }
+    let total = 0u64
+    let ti = 0u64
+    while ti < to_add.len() {
+        total += to_add[ti].2.len()
+        ti += 1u64
+    }
+    eng.edit { mut e => {
+        let dna = e.owned.dna
+        if dna.find("IDOverrideLibraryProperty") is .None
+            || dna.find("IDOverrideLibraryPropertyOperation") is .None
+        {
+            return .Ok(())
+        }
+        let ti2 = 0u64
+        while ti2 < to_add.len() {
+            let owner = to_add[ti2].0
+            let over_old = to_add[ti2].1
+            let paths = to_add[ti2].2
+            let over_key = Key.data(owner, over_old)
+            let pi = 0u64
+            while pi < paths.len() {
+                let rna_path = paths[pi]
+                pi += 1u64
+                let raw_path = Vec.with_capacity<u8>(rna_path.len() + 1u64)
+                raw_path.push_str(rna_path)
+                raw_path.push_byte(0u8)
+                let path_block = e.raw(owner, raw_path.view_of())?
+                let prop = e.add(owner, "IDOverrideLibraryProperty", 1u64)?
+                e.ptr(prop, "rna_path", path_block.old)?
+                let op = e.add(owner, "IDOverrideLibraryPropertyOperation", 1u64)?
+                e.int(op, "operation", 2i64)?
+                e.int(op, "subitem_reference_index", -1i64)?
+                e.int(op, "subitem_local_index", -1i64)?
+                e.push(prop, "operations", op)?
+                e.push(over_key, "properties", prop)?
+            }
+            ti2 += 1u64
+        }
+        .Ok(())
+    }}?
+    .Ok(total)
+}
+
+pub fn NativeEngine.library_json(
+    mut eng: NativeEngine,
+    op: str,
+    payload: str,
+) -> Result<str, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let payload_obj = dlb_payload_object(payload)?
+    if op == "list" {
+        return dlb_list_library(eng, payload_obj)
+    }
+    if op == "load" {
+        return dlb_load_library(mut eng, payload_obj)
+    }
+    if op == "reopen_losses" {
+        return dlb_reopen_losses(eng, payload_obj)
+    }
+    .Err(ShimError.invalid("Unknown library op: ${op}"))
+}
+
+pub fn NativeEngine.load_ids(
+    mut eng: NativeEngine,
+    source: ba_blend.Blend,
+    path: str,
+    roots: [u64],
+    mode: ba_blend.LinkMode,
+) -> Result<Vec<Handle>, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let merged = lift_blend(ba_blend.linker_merge(eng.document(), source, path, roots, mode))?
+    return eng.transaction { mut engine => {
+        engine.replace_bytes(merged.bytes.clone())?
+        let handles = Vec.with_capacity<Handle>(merged.roots.len())
+        let i = 0u64
+        while i < merged.roots.len() {
+            let handle = engine.handle(Key.id(merged.roots[i]))?
+            handles.push(handle)
+            i += 1u64
+        }
+        .Ok(handles)
+    }}
+}
+
+pub fn NativeEngine.load_ids_with_source_path(
+    mut eng: NativeEngine,
+    source: ba_blend.Blend,
+    source_path: str,
+    stored_path: str,
+    roots: [u64],
+    mode: ba_blend.LinkMode,
+) -> Result<Vec<Handle>, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let merged = lift_blend(ba_blend.linker_merge_with(
+        eng.document(),
+        source,
+        source_path,
+        stored_path,
+        roots,
+        mode,
+        { nested =>
+            let read_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(nested)
+            match read_res {
+                .Ok(b) => .Ok(b)
+                .Err(e) => .Err(ba_blend.err_io(std.sys.IoKind.message(e.kind)))
+            }
+        },
+    ))?
+    return eng.transaction { mut engine => {
+        engine.replace_bytes(merged.bytes.clone())?
+        let handles = Vec.with_capacity<Handle>(merged.roots.len())
+        let i = 0u64
+        while i < merged.roots.len() {
+            let handle = engine.handle(Key.id(merged.roots[i]))?
+            handles.push(handle)
+            i += 1u64
+        }
+        .Ok(handles)
+    }}
+}
+
+pub fn NativeEngine.library_read_action_names(
+    eng: NativeEngine,
+    filepath: str,
+) -> Result<std.json.Value, ShimError> needs { std.sys.Fs } {
+    let path = dlb_absolute_path(eng.file_path(), filepath)
+    let bytes = dlb_read_library(path)?
+    let source_owned = dlb_parse_library_owned(move bytes, path)?
+    let source = ba_blend.BlendOwned.as_view(source_owned)
+    let entries = ba_blend.linker_inspect(source, false)
+    let names = Vec.new<std.json.Value>()
+    for entry in move entries {
+        if entry.code == "AC" {
+            let mp = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            mp.push(("name", ba_core.j_str(entry.name)))
+            mp.push(("is_asset", ba_core.j_bool(entry.asset)))
+            names.push(ba_core.j_obj(move mp))
+        }
+    }
+    .Ok(ba_core.j_arr(move names))
+}
+
+pub fn NativeEngine.library_append_single_action(
+    mut eng: NativeEngine,
+    filepath: str,
+    name: str,
+) -> Result<str, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let path = dlb_absolute_path(eng.file_path(), filepath)
+    let bytes = dlb_read_library(path)?
+    let source_owned = dlb_parse_library_owned(move bytes, path)?
+    let source = ba_blend.BlendOwned.as_view(source_owned)
+    let ac_ids = ba_blend.Blend.ids(source, "AC")
+    let found: Option<u64> = .None
+    let best_linked = false
+    let ai = 0u64
+    while ai < ac_ids.len() {
+        let v = ac_ids[ai]
+        ai += 1u64
+        if v.id_name() == name {
+            let linked = v.ptr("id.lib") != 0u64
+            if found is .None || (best_linked && !linked) {
+                found = .Some(v.old)
+                best_linked = linked
+            }
+        }
+    }
+    let .Some(old) = found else {
+        return .Err(ShimError.missing(name))
+    }
+    let merged = lift_blend(ba_blend.linker_merge_with(
+        eng.document(),
+        source,
+        path,
+        path,
+        [old],
+        ba_blend.LinkMode.Append,
+        { nested =>
+            let read_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(nested)
+            match read_res {
+                .Ok(b) => .Ok(b)
+                .Err(e) => .Err(ba_blend.err_io(std.sys.IoKind.message(e.kind)))
+            }
+        },
+    ))?
+    if merged.roots.len() == 0u64 {
+        return .Err(ShimError.unsupported("library merge omitted the action root"))
+    }
+    let root = merged.roots[0u64]
+    let imported = eng.transaction { mut engine => {
+        engine.replace_bytes(merged.bytes.clone())?
+        engine.handle(Key.id(root))
+    }}?
+    let value = eng.value(imported)?
+    .Ok(value.id_name())
+}
+
+pub fn NativeEngine.library_write_action(
+    eng: NativeEngine,
+    name: str,
+    filepath: str,
+) -> Result<(), ShimError> needs { std.sys.Fs } {
+    let path = dlb_absolute_path(eng.file_path(), filepath)
+    let action = eng.find(Kind.Action, name)?
+    let action_old = action.old()
+    let source = eng.document()
+    let h = source.header
+    let empty = lift_blend(ba_blend.Header.encode(h))?
+    let blocks = ba_blend.Blend.blocks_vec(source)
+    let bi = 0u64
+    while bi < blocks.len() {
+        let b = blocks[bi]
+        bi += 1u64
+        if ba_blend.bl_code_eq(b.code, 68u8, 78u8, 65u8, 49u8)
+            || ba_blend.bl_code_eq(b.code, 69u8, 78u8, 68u8, 66u8)
+        {
+            let encoded = lift_blend(ba_blend.Block.encode(b, h))?
+            empty.push_bytes(encoded.view_of())
+            let payload = ba_blend.Blend.payload_raw(source, b)
+            empty.push_bytes(payload)
+        }
+    }
+    let base_owned = lift_blend(ba_blend.BlendOwned.parse(empty.view_of()))?
+    let base = ba_blend.BlendOwned.as_view(base_owned)
+    let merged = lift_blend(ba_blend.linker_merge(base, source, "", [action_old], ba_blend.LinkMode.Append))?
+    try {
+        std.sys.Fs.write_atomic(path, merged.bytes.view_of())?
+    } catch {
+        e => return .Err(ShimError.from_io(e))
+    }
+    .Ok(())
+}

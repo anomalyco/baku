@@ -1,0 +1,393 @@
+namespace ba_core.blend_bridge.textures
+
+// Procedural texture nodes (noise, wave, voronoi, brick, checker, gradient, white noise).
+
+priv fn integer(storage: Option<ba_blend.Value>, name: str, default: i64) -> i64 {
+    let .Some(value) = storage else {
+        return default
+    }
+    match value.field(name) {
+        .Some(field) => field.int(""),
+        .None => default
+    }
+}
+
+priv fn real(storage: Option<ba_blend.Value>, name: str, default: f32) -> f32 {
+    let .Some(value) = storage else {
+        return default
+    }
+    match value.field(name) {
+        .Some(field) => field.float(""),
+        .None => default
+    }
+}
+
+pub fn describe(file: ba_blend.Blend, n: ba_blend.Node) -> Option<ba_core.blend_bridge.surface.Definition> {
+    match n.idname.clone() {
+        "ShaderNodeTexNoise" => {
+            let .Some(node_val) = file.get(n.old) else {
+                return .None
+            }
+            let .Some(storage) = node_val.follow("storage") else {
+                return .None
+            }
+            let dimensions: str = match integer(.Some(storage), "dimensions", 3i64) {
+                1i64 => "1D",
+                2i64 => "2D",
+                3i64 => "3D",
+                4i64 => "4D",
+                _ => return .None
+            }
+            let noise_type: str = match integer(.Some(storage), "type", 1i64) {
+                0i64 => "multifractal",
+                1i64 => "fBM",
+                2i64 => "hybrid_multifractal",
+                3i64 => "ridged_multifractal",
+                4i64 => "hetero_terrain",
+                _ => return .None
+            }
+            return .Some(ba_core.blend_bridge.surface.Definition.new("noise_texture")
+                .input("Vector", "vector")
+                .input("W", "w")
+                .input("Scale", "scale")
+                .input("Detail", "detail")
+                .input("Roughness", "roughness")
+                .input("Lacunarity", "lacunarity")
+                .input("Offset", "offset")
+                .input("Gain", "gain")
+                .input("Distortion", "distortion")
+                .param("dimensions", ba_scene_graph.ShaderValue.Enum(dimensions))
+                .param("type", ba_scene_graph.ShaderValue.Enum(noise_type))
+                .param("use_normalize", ba_scene_graph.ShaderValue.Bool(integer(.Some(storage), "normalize", 1i64) != 0i64))
+                .out("Factor", "fac")
+                .out("Color", "color"))
+        }
+        "ShaderNodeTexWave" => {
+            let storage: Option<ba_blend.Value> = if file.get(n.old) is .Some(value) {
+                if value.follow("storage") is .Some(s) {
+                    .Some(s)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            let wave_type: str = match integer(storage, "wave_type", 0i64) {
+                0i64 => "bands",
+                1i64 => "rings",
+                _ => return .None
+            }
+            let bands_direction: str = match integer(storage, "bands_direction", 0i64) {
+                0i64 => "x",
+                1i64 => "y",
+                2i64 => "z",
+                3i64 => "diagonal",
+                _ => return .None
+            }
+            let rings_direction: str = match integer(storage, "rings_direction", 0i64) {
+                0i64 => "x",
+                1i64 => "y",
+                2i64 => "z",
+                3i64 => "spherical",
+                _ => return .None
+            }
+            let profile: str = match integer(storage, "wave_profile", 0i64) {
+                0i64 => "sine",
+                1i64 => "saw",
+                2i64 => "tri",
+                _ => return .None
+            }
+            return .Some(ba_core.blend_bridge.surface.Definition.new("wave_texture")
+                .input("Vector", "vector")
+                .input("Scale", "scale")
+                .input("Distortion", "distortion")
+                .input("Detail", "detail")
+                .input("Detail Scale", "detail_scale")
+                .input("Detail Roughness", "detail_roughness")
+                .input("Phase Offset", "phase")
+                .param("wave_type", ba_scene_graph.ShaderValue.Enum(wave_type))
+                .param("bands_direction", ba_scene_graph.ShaderValue.Enum(bands_direction))
+                .param("rings_direction", ba_scene_graph.ShaderValue.Enum(rings_direction))
+                .param("profile", ba_scene_graph.ShaderValue.Enum(profile))
+                .out("Color", "color")
+                .out("Factor", "fac"))
+        }
+        "ShaderNodeTexVoronoi" => {
+            let storage: Option<ba_blend.Value> = if file.get(n.old) is .Some(value) {
+                if value.follow("storage") is .Some(s) {
+                    .Some(s)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            let dimensions: str = match integer(storage, "dimensions", 3i64) {
+                1i64 => "1D",
+                2i64 => "2D",
+                3i64 => "3D",
+                4i64 => "4D",
+                _ => return .None
+            }
+            let feature: str = match integer(storage, "feature", 0i64) {
+                0i64 => "f1",
+                1i64 => "f2",
+                2i64 => "smooth_f1",
+                3i64 => "distance_to_edge",
+                4i64 => "n_sphere_radius",
+                _ => return .None
+            }
+            let metric: str = match integer(storage, "distance", 0i64) {
+                0i64 => "euclidean",
+                1i64 => "manhattan",
+                2i64 => "chebychev",
+                3i64 => "minkowski",
+                _ => return .None
+            }
+            return .Some(ba_core.blend_bridge.surface.Definition.new("voronoi_texture")
+                .input("Vector", "vector")
+                .input("W", "w")
+                .input("Scale", "scale")
+                .input("Detail", "detail")
+                .input("Roughness", "roughness")
+                .input("Lacunarity", "lacunarity")
+                .input("Smoothness", "smoothness")
+                .input("Exponent", "exponent")
+                .input("Randomness", "randomness")
+                .param("dimensions", ba_scene_graph.ShaderValue.Enum(dimensions))
+                .param("feature", ba_scene_graph.ShaderValue.Enum(feature))
+                .param("metric", ba_scene_graph.ShaderValue.Enum(metric))
+                .param("use_normalize", ba_scene_graph.ShaderValue.Bool(integer(storage, "normalize", 0i64) != 0i64))
+                .out("Distance", "distance")
+                .out("Color", "color")
+                .out("Position", "position")
+                .out("W", "w")
+                .out("Radius", "radius"))
+        }
+        "ShaderNodeTexBrick" => {
+            let storage: Option<ba_blend.Value> = if file.get(n.old) is .Some(value) {
+                if value.follow("storage") is .Some(s) {
+                    .Some(s)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            return .Some(ba_core.blend_bridge.surface.Definition.new("brick_texture")
+                .input("Vector", "vector")
+                .input("Color1", "color1")
+                .input("Color2", "color2")
+                .input("Mortar", "mortar")
+                .input("Scale", "scale")
+                .input("Mortar Size", "mortar_size")
+                .input("Mortar Smooth", "mortar_smooth")
+                .input("Bias", "bias")
+                .input("Brick Width", "brick_width")
+                .input("Row Height", "row_height")
+                .param("offset", ba_scene_graph.ShaderValue.F32(real(storage, "offset", 0.5f32)))
+                .param("squash", ba_scene_graph.ShaderValue.F32(real(storage, "squash", 1.0f32)))
+                .param("offset_frequency", ba_scene_graph.ShaderValue.I32(integer(storage, "offset_freq", 2i64).to_i32()))
+                .param("squash_frequency", ba_scene_graph.ShaderValue.I32(integer(storage, "squash_freq", 2i64).to_i32()))
+                .out("Color", "color")
+                .out("Factor", "fac"))
+        }
+        "ShaderNodeTexChecker" => {
+            return .Some(ba_core.blend_bridge.surface.Definition.new("checker_texture")
+                .input("Vector", "vector")
+                .input("Color1", "color1")
+                .input("Color2", "color2")
+                .input("Scale", "scale")
+                .out("Color", "color")
+                .out("Factor", "fac"))
+        }
+        "ShaderNodeTexGradient" => {
+            let storage: Option<ba_blend.Value> = if file.get(n.old) is .Some(value) {
+                if value.follow("storage") is .Some(s) {
+                    .Some(s)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            let gradient_type: str = match integer(storage, "gradient_type", 0i64) {
+                0i64 => "linear",
+                1i64 => "quadratic",
+                2i64 => "easing",
+                3i64 => "diagonal",
+                4i64 => "radial",
+                5i64 => "quadratic_sphere",
+                6i64 => "spherical",
+                _ => return .None
+            }
+            return .Some(ba_core.blend_bridge.surface.Definition.new("gradient_texture")
+                .input("Vector", "vector")
+                .param("gradient_type", ba_scene_graph.ShaderValue.Enum(gradient_type))
+                .out("Color", "color")
+                .out("Factor", "fac"))
+        }
+        "ShaderNodeTexGabor" => {
+            let storage: Option<ba_blend.Value> = if file.get(n.old) is .Some(value) {
+                if value.follow("storage") is .Some(s) {
+                    .Some(s)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            let gabor_type: str = match integer(storage, "type", 0i64) {
+                0i64 => "2D",
+                1i64 => "3D",
+                _ => return .None
+            }
+            return .Some(ba_core.blend_bridge.surface.Definition.new("gabor_texture")
+                .input("Vector", "vector")
+                .input("Scale", "scale")
+                .input("Frequency", "frequency")
+                .input("Anisotropy", "anisotropy")
+                .input("Orientation 2D", "orientation_2d")
+                .input("Orientation 3D", "orientation_3d")
+                .param("type", ba_scene_graph.ShaderValue.Enum(gabor_type))
+                .out("Value", "value")
+                .out("Phase", "phase")
+                .out("Intensity", "intensity"))
+        }
+        "ShaderNodeTexMagic" => {
+            let storage: Option<ba_blend.Value> = if file.get(n.old) is .Some(value) {
+                if value.follow("storage") is .Some(s) {
+                    .Some(s)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            let raw_depth = integer(storage, "depth", 2i64)
+            let depth: i32 = if raw_depth < 0i64 {
+                0i32
+            } else if raw_depth > 10i64 {
+                10i32
+            } else {
+                raw_depth.to_i32()
+            }
+            return .Some(ba_core.blend_bridge.surface.Definition.new("magic_texture")
+                .input("Vector", "vector")
+                .input("Scale", "scale")
+                .input("Distortion", "distortion")
+                .param("depth", ba_scene_graph.ShaderValue.I32(depth))
+                .out("Color", "color")
+                .out("Factor", "fac"))
+        }
+        "ShaderNodeTexWhiteNoise" => {
+            let dimensions: str = match n.custom1.to_i32() {
+                1i32 => "1D",
+                2i32 => "2D",
+                3i32 => "3D",
+                4i32 => "4D",
+                _ => return .None
+            }
+            return .Some(ba_core.blend_bridge.surface.Definition.new("white_noise_texture")
+                .input("Vector", "vector")
+                .input("W", "w")
+                .param("dimensions", ba_scene_graph.ShaderValue.Enum(dimensions))
+                .out("Value", "value")
+                .out("Color", "color"))
+        }
+        _ => return .None
+    }
+    return .None
+}
+
+pub fn tex_ies(
+    file: ba_blend.Blend,
+    n: ba_blend.Node,
+    mut scene: ba_scene_graph.Scene,
+    base: str,
+) -> Option<ba_core.blend_bridge.surface.Definition> needs { std.sys.Fs } {
+    let .Some(node_val) = file.get(n.old) else {
+        return .None
+    }
+    let .Some(storage) = node_val.follow("storage") else {
+        return .None
+    }
+    let mode = storage.int("mode")
+    let content = Vec.new<u8>()
+    if mode == 0i64 {
+        if file.get(n.id) is .Some(text) {
+            if text.ty_eq("Text") {
+                let lines = text.list("lines")
+                let li: u64 = 0u64
+                while li < lines.len() {
+                    let line = lines[li]
+                    let raw_len = line.int("len")
+                    if raw_len < 0i64 {
+                        return .None
+                    }
+                    let len = raw_len.to_u64()
+                    if len > 0u64 {
+                        let .Some(line_data) = line.data_bytes("line") else {
+                            return .None
+                        }
+                        if line_data.len() < len {
+                            return .None
+                        }
+                        content.push_bytes(line_data[0u64..len])
+                    }
+                    content.push_byte(10u8)
+                    li += 1u64
+                }
+            }
+        }
+    } else if mode == 1i64 {
+        let raw = storage.string("filepath")
+        let resolved: str = if ba_core.str_strip_prefix(raw, "//") is .Some(rel) {
+            ba_core.path_join(base, rel)
+        } else {
+            raw
+        }
+        // Cycles treats an unreadable IES file as empty content. Keep
+        // lease bytes beside the document; anything else is unreadable.
+        let root_res = ba_core.fs_resolve(base)
+        let .Ok(root) = root_res else {
+            return .None
+        }
+        let canon_opt: Option<str> = match ba_core.fs_resolve(resolved) {
+            .Ok(p) => .Some(p),
+            .Err(_) => .None
+        }
+        if canon_opt is .Some(path) {
+            if ba_core.path_is_under(path, root) {
+                let file_ok: bool = match ba_core.fs_is_file(path) {
+                    .Ok(v) => v,
+                    .Err(_) => false
+                }
+                if file_ok {
+                    match ba_core.fs_read(path) {
+                        .Ok(data) => {
+                            content = data
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            }
+        }
+    } else {
+        return .None
+    }
+    let data = Vec.new<u8>()
+    data.push_bytes(b"BAIES001")
+    data.push_bytes(content.view_of())
+    let parts = Vec.new<Vec<u8>>()
+    parts.push(move data)
+    let hash_res = ba_core.lift_bsg(ba_scene_graph.AssetIndex.intern_encoded(mut scene.assets, parts))
+    let .Ok(hash) = hash_res else {
+        return .None
+    }
+    return .Some(ba_core.blend_bridge.surface.Definition.new("ies_light")
+        .param("ies", ba_scene_graph.ShaderValue.Asset(hash))
+        .input("Vector", "vector")
+        .input("Strength", "strength")
+        .out("Factor", "fac"))
+}

@@ -1,0 +1,2562 @@
+namespace ba_core.blend_bridge.grease_pencil
+
+// --- Subdivision / smoothing / modifier drawing rewrites ---
+
+pub fn subdivide_drawing(src: ba_blend.GpDrawing, mask: [bool], simple: bool, level: u32) -> ba_blend.GpDrawing {
+    let cur = src.clone()
+    let lv: u32 = 0u32
+    while lv < level {
+        let offs = Vec.new<u64>()
+        offs.push(0u64)
+        let next = ba_blend.GpDrawing {
+            old: cur.old
+            curve_offsets: move offs
+            positions: Vec.new<[f32; 3]>()
+            radii: Vec.new<f32>()
+            opacities: Vec.new<f32>()
+            vertex_colors: Vec.new<[f32; 4]>()
+            rotations: Vec.new<f32>()
+            miter_angles: Vec.new<f32>()
+            weights: Vec.new<Vec<(u32, f32)>>()
+            handle_left: .None
+            handle_right: .None
+            curve_types: cur.curve_types.clone()
+            resolutions: cur.resolutions.clone()
+            cyclic: cur.cyclic.clone()
+            material_indices: cur.material_indices.clone()
+            fill_colors: cur.fill_colors.clone()
+            fill_opacities: cur.fill_opacities.clone()
+            fill_ids: cur.fill_ids.clone()
+            has_fill_id_attr: cur.has_fill_id_attr
+            hide_stroke: cur.hide_stroke.clone()
+            has_hide_stroke_attr: cur.has_hide_stroke_attr
+            is_fill_guide: cur.is_fill_guide.clone()
+            init_times: cur.init_times.clone()
+            start_caps: cur.start_caps.clone()
+            end_caps: cur.end_caps.clone()
+            aspect_ratios: cur.aspect_ratios.clone()
+            softness: cur.softness.clone()
+            u_scales: cur.u_scales.clone()
+            u_translations: cur.u_translations.clone()
+            uv_rotations: cur.uv_rotations.clone()
+            uv_translations: cur.uv_translations.clone()
+            uv_scales: cur.uv_scales.clone()
+        }
+        let has_w = cur.weights.len() == cur.point_count()
+        let c: u64 = 0u64
+        while c < mask.len() {
+            let ok = mask[c]
+            let range = cur.curve_range(c)
+            let start = range.0
+            let end = range.1
+            let n = end - start
+            let cyc = cur.cyclic[c] && n > 2u64
+            if !ok || n < 2u64 {
+                let p = start
+                while p < end {
+                    gpb_push_point_copy(cur, p, has_w, mut next)
+                    p += 1u64
+                }
+                next.curve_offsets.push(next.positions.len())
+                c += 1u64
+                continue
+            }
+            let segs = if cyc { n } else { n - 1u64 }
+            let i: u64 = 0u64
+            while i < n {
+                let p = start + i
+                let pv = ba_core.v3_arr(cur.positions[p])
+                let pos = pv
+                if !simple && (cyc || (i > 0u64 && i + 1u64 < n)) {
+                    let prev = start + if i == 0u64 { n - 1u64 } else { i - 1u64 }
+                    let nxt = start + if i + 1u64 == n { 0u64 } else { i + 1u64 }
+                    let prev_v = ba_core.v3_arr(cur.positions[prev])
+                    let nxt_v = ba_core.v3_arr(cur.positions[nxt])
+                    let p_new = prev_v.scale(0.125f32).add(pv.scale(0.75f32)).add(nxt_v.scale(0.125f32))
+                    pos = p_new
+                }
+                next.positions.push([pos.x, pos.y, pos.z])
+                next.radii.push(cur.radii[p])
+                next.opacities.push(cur.opacities[p])
+                next.vertex_colors.push(cur.vertex_colors[p])
+                next.rotations.push(cur.rotations[p])
+                next.miter_angles.push(cur.miter_angles[p])
+                if has_w {
+                    let w = match cur.weights.get_cloned(p) {
+                        .Some(v) => v
+                        .None => Vec.new<(u32, f32)>()
+                    }
+                    next.weights.push(move w)
+                }
+                if i < segs {
+                    let q = start + (i + 1u64) % n
+                    gpb_push_point_lerp(cur, p, q, 0.5f32, has_w, mut next)
+                }
+                i += 1u64
+            }
+            next.curve_offsets.push(next.positions.len())
+            c += 1u64
+        }
+        cur = next
+        lv += 1u32
+    }
+    cur
+}
+
+priv fn gpb_push_point_copy(src: ba_blend.GpDrawing, p: u64, has_w: bool, mut dst: ba_blend.GpDrawing) {
+    dst.positions.push(src.positions[p])
+    dst.radii.push(src.radii[p])
+    dst.opacities.push(src.opacities[p])
+    dst.vertex_colors.push(src.vertex_colors[p])
+    dst.rotations.push(src.rotations[p])
+    dst.miter_angles.push(src.miter_angles[p])
+    if has_w {
+        let w = match src.weights.get_cloned(p) {
+            .Some(v) => v
+            .None => Vec.new<(u32, f32)>()
+        }
+        dst.weights.push(move w)
+    }
+}
+
+priv fn gpb_lerp(x: f32, y: f32, t: f32) -> f32 {
+    x + (y - x) * t
+}
+
+priv fn gpb_push_point_lerp(src: ba_blend.GpDrawing, a: u64, b: u64, t: f32, has_w: bool, mut dst: ba_blend.GpDrawing) {
+    let pa = src.positions[a]
+    let pb = src.positions[b]
+    dst.positions.push([
+        gpb_lerp(pa[0], pb[0], t)
+        gpb_lerp(pa[1], pb[1], t)
+        gpb_lerp(pa[2], pb[2], t)
+    ])
+    dst.radii.push(gpb_lerp(src.radii[a], src.radii[b], t))
+    dst.opacities.push(gpb_lerp(src.opacities[a], src.opacities[b], t))
+    let ca = src.vertex_colors[a]
+    let cb = src.vertex_colors[b]
+    dst.vertex_colors.push([
+        gpb_lerp(ca[0], cb[0], t)
+        gpb_lerp(ca[1], cb[1], t)
+        gpb_lerp(ca[2], cb[2], t)
+        gpb_lerp(ca[3], cb[3], t)
+    ])
+    dst.rotations.push(gpb_lerp(src.rotations[a], src.rotations[b], t))
+    dst.miter_angles.push(gpb_lerp(src.miter_angles[a], src.miter_angles[b], t))
+    if has_w {
+        let merged = std.BTreeMap.new<u32, f32>()
+        match src.weights.get_view(a) {
+            .Some(wa) => {
+                let i = 0u64
+                while i < wa.len() {
+                    let id = wa[i].0
+                    let w = wa[i].1
+                    let prev = match merged.get_cloned(id) {
+                        .Some(v) => v
+                        .None => 0.0f32
+                    }
+                    merged.insert(id, prev + w * (1.0f32 - t))
+                    i += 1u64
+                }
+            }
+            .None => {}
+        }
+        match src.weights.get_view(b) {
+            .Some(wb) => {
+                let i = 0u64
+                while i < wb.len() {
+                    let id = wb[i].0
+                    let w = wb[i].1
+                    let prev = match merged.get_cloned(id) {
+                        .Some(v) => v
+                        .None => 0.0f32
+                    }
+                    merged.insert(id, prev + w * t)
+                    i += 1u64
+                }
+            }
+            .None => {}
+        }
+        let entries = merged.entries_cloned()
+        dst.weights.push(move entries)
+    }
+}
+
+priv fn gpb_smooth_f32(mut slice: Vec<f32>, start: u64, end: u64, weights: [f32], cyc: bool, smooth_ends: bool, k: f32) {
+    let n = end - start
+    if n < 3u64 {
+        return
+    }
+    let orig = Vec.with_capacity<f32>(n)
+    let i = 0u64
+    while i < n {
+        orig.push(slice[start + i])
+        i += 1u64
+    }
+    let i = 0u64
+    while i < n {
+        if !cyc && !smooth_ends && (i == 0u64 || i + 1u64 == n) {
+            i += 1u64
+            continue
+        }
+        let prev = if i == 0u64 {
+            if cyc { orig[n - 1u64] } else { orig[0u64] }
+        } else {
+            orig[i - 1u64]
+        }
+        let next = if i + 1u64 == n {
+            if cyc { orig[0u64] } else { orig[n - 1u64] }
+        } else {
+            orig[i + 1u64]
+        }
+        let avg = 0.5f32 * (prev + next)
+        let val = orig[i] + (avg - orig[i]) * (k * weights[start + i])
+        let dst = slice.view_of_mut()
+        dst[start + i] = val
+        i += 1u64
+    }
+}
+
+priv fn gpb_smooth_v3(mut slice: Vec<[f32; 3]>, start: u64, end: u64, weights: [f32], cyc: bool, smooth_ends: bool, k: f32) {
+    let n = end - start
+    if n < 3u64 {
+        return
+    }
+    let orig = Vec.with_capacity<[f32; 3]>(n)
+    let i = 0u64
+    while i < n {
+        orig.push(slice[start + i])
+        i += 1u64
+    }
+    let i = 0u64
+    while i < n {
+        if !cyc && !smooth_ends && (i == 0u64 || i + 1u64 == n) {
+            i += 1u64
+            continue
+        }
+        let prev = if i == 0u64 {
+            if cyc { orig[n - 1u64] } else { orig[0u64] }
+        } else {
+            orig[i - 1u64]
+        }
+        let next = if i + 1u64 == n {
+            if cyc { orig[0u64] } else { orig[n - 1u64] }
+        } else {
+            orig[i + 1u64]
+        }
+        let f = k * weights[start + i]
+        let oi = orig[i]
+        let val = [
+            oi[0] + (0.5f32 * (prev[0] + next[0]) - oi[0]) * f
+            oi[1] + (0.5f32 * (prev[1] + next[1]) - oi[1]) * f
+            oi[2] + (0.5f32 * (prev[2] + next[2]) - oi[2]) * f
+        ]
+        let dst = slice.view_of_mut()
+        dst[start + i] = val
+        i += 1u64
+    }
+}
+
+pub fn smooth_drawing(
+    mut d: ba_blend.GpDrawing,
+    mask: [bool],
+    weights: [f32],
+    mod_loc: bool,
+    mod_str: bool,
+    mod_thick: bool,
+    mod_uv: bool,
+    keep_shape: bool,
+    smooth_ends: bool,
+    factor: f32,
+    iterations: u64,
+) {
+    let lambda = std.f32.clamp(factor, 0.0f32, 1.0f32) * 0.5f32
+    let mu = -lambda * 1.02f32
+    let c: u64 = 0u64
+    while c < mask.len() {
+        let ok = mask[c]
+        if ok {
+            let range = d.curve_range(c)
+            let start = range.0
+            let end = range.1
+            let cyc = d.cyclic[c] && (end - start) > 2u64
+            let it: u64 = 0u64
+            while it < iterations {
+                if mod_loc {
+                    gpb_smooth_v3(mut d.positions, start, end, weights, cyc, smooth_ends, lambda)
+                    if keep_shape {
+                        gpb_smooth_v3(mut d.positions, start, end, weights, cyc, smooth_ends, mu)
+                    }
+                }
+                if mod_str {
+                    gpb_smooth_f32(mut d.opacities, start, end, weights, cyc, smooth_ends, lambda)
+                }
+                if mod_thick {
+                    gpb_smooth_f32(mut d.radii, start, end, weights, cyc, smooth_ends, lambda)
+                }
+                if mod_uv {
+                    gpb_smooth_f32(mut d.rotations, start, end, weights, cyc, smooth_ends, lambda)
+                }
+                it += 1u64
+            }
+        }
+        c += 1u64
+    }
+}
+
+priv fn gpb_append_transformed_curves(
+    mut d: ba_blend.GpDrawing,
+    src_curves: [u64],
+    xf: math.Mat4,
+    mat_override: Option<i32>,
+    fill_id_offset: i32,
+) {
+    let has_w = d.weights.len() == d.point_count()
+    let has_hl = false
+    if d.handle_left is .Some(v) {
+        has_hl = v.len() == d.point_count()
+    }
+    let has_hr = false
+    if d.handle_right is .Some(v) {
+        has_hr = v.len() == d.point_count()
+    }
+    let hlv = Vec.with_capacity<[f32; 3]>(d.point_count())
+    if has_hl {
+        if d.handle_left is .Some(v) {
+            let hi = 0u64
+            while hi < v.len() {
+                let hv = v[hi]
+                hlv.push(hv)
+                hi += 1u64
+            }
+        }
+    }
+    let hrv = Vec.with_capacity<[f32; 3]>(d.point_count())
+    if has_hr {
+        if d.handle_right is .Some(v) {
+            let hi = 0u64
+            while hi < v.len() {
+                let hv = v[hi]
+                hrv.push(hv)
+                hi += 1u64
+            }
+        }
+    }
+    let scale_fac = math.Mat3.from_mat4(xf).mul_vec3(math.Vec3.splat(FRAC_1_SQRT_3)).length()
+    let si: u64 = 0u64
+    while si < src_curves.len() {
+        let c = src_curves[si]
+        let range = d.curve_range(c)
+        let start = range.0
+        let end = range.1
+        let p = start
+        while p < end {
+            let pos_v = xf.transform_point3(ba_core.v3_arr(d.positions[p]))
+            let pos = [pos_v.x, pos_v.y, pos_v.z]
+            let rad = std.f32.max(d.radii[p] * scale_fac, 0.0f32)
+            let op = d.opacities[p]
+            let vc = d.vertex_colors[p]
+            let rot = d.rotations[p]
+            let ma = d.miter_angles[p]
+            d.positions.push(pos)
+            d.radii.push(rad)
+            d.opacities.push(op)
+            d.vertex_colors.push(vc)
+            d.rotations.push(rot)
+            d.miter_angles.push(ma)
+            if has_w {
+                let w = match d.weights.get_cloned(p) {
+                    .Some(v) => v
+                    .None => Vec.new<(u32, f32)>()
+                }
+                d.weights.push(move w)
+            }
+            if has_hl {
+                let hv = xf.transform_point3(ba_core.v3_arr(hlv[p]))
+                hlv.push([hv.x, hv.y, hv.z])
+            }
+            if has_hr {
+                let hv = xf.transform_point3(ba_core.v3_arr(hrv[p]))
+                hrv.push([hv.x, hv.y, hv.z])
+            }
+            p += 1u64
+        }
+        d.curve_offsets.push(d.positions.len())
+        let ct = d.curve_types[c]
+        let res = d.resolutions[c]
+        let cyc = d.cyclic[c]
+        let mi = match mat_override {
+            .Some(v) => v
+            .None => d.material_indices[c]
+        }
+        let fc = d.fill_colors[c]
+        let fo = d.fill_opacities[c]
+        let fid = if d.fill_ids[c] != 0i32 {
+            std.i32.saturating_add(d.fill_ids[c], fill_id_offset)
+        } else {
+            0i32
+        }
+        let hs = d.hide_stroke[c]
+        let fg = d.is_fill_guide[c]
+        let it = d.init_times[c]
+        let sc = d.start_caps[c]
+        let ec = d.end_caps[c]
+        let ar = d.aspect_ratios[c]
+        let sf = d.softness[c]
+        let us = d.u_scales[c]
+        let ut = d.u_translations[c]
+        let uvr = d.uv_rotations[c]
+        let uvt = d.uv_translations[c]
+        let uvs = d.uv_scales[c]
+        d.curve_types.push(ct)
+        d.resolutions.push(res)
+        d.cyclic.push(cyc)
+        d.material_indices.push(mi)
+        d.fill_colors.push(fc)
+        d.fill_opacities.push(fo)
+        d.fill_ids.push(fid)
+        d.hide_stroke.push(hs)
+        d.is_fill_guide.push(fg)
+        d.init_times.push(it)
+        d.start_caps.push(sc)
+        d.end_caps.push(ec)
+        d.aspect_ratios.push(ar)
+        d.softness.push(sf)
+        d.u_scales.push(us)
+        d.u_translations.push(ut)
+        d.uv_rotations.push(uvr)
+        d.uv_translations.push(uvt)
+        d.uv_scales.push(uvs)
+        si += 1u64
+    }
+    if has_hl {
+        d.handle_left = .Some(move hlv)
+    }
+    if has_hr {
+        d.handle_right = .Some(move hrv)
+    }
+}
+
+priv fn gpb_max_fill_id(d: ba_blend.GpDrawing) -> i32 {
+    let m = 0i32
+    let i = 0u64
+    while i < d.fill_ids.len() {
+        let v = d.fill_ids[i]
+        if v > m {
+            m = v
+        }
+        i += 1u64
+    }
+    m
+}
+
+priv fn gpb_rand01(base_seed: u32, elem: u64, k: u32) -> f32 {
+    let mix = ba_core.wrap_add_u32(ba_core.wrap_mul_u32(elem.to_u32(), 31u32), k)
+    let seed = ba_core.wrap_add_u32(base_seed, mix)
+    bli_hash_int_01(seed) * 2.0f32 - 1.0f32
+}
+
+pub fn apply_array(
+    o: ba_blend.Object,
+    mod_name: str,
+    mut d: ba_blend.GpDrawing,
+    mask: [bool],
+    count: u64,
+    use_offset: bool,
+    use_relative: bool,
+    use_ob_offset: bool,
+    uniform_random_scale: bool,
+    offset: [f32; 3],
+    shift: [f32; 3],
+    rnd_offset: [f32; 3],
+    rnd_rot: [f32; 3],
+    rnd_scale: [f32; 3],
+    seed: i32,
+    mat_rpl: i32,
+    target_ob: u64,
+    ob_world: math.Mat4,
+    worlds: Map<u64, math.Mat4>,
+) {
+    let selected = Vec.new<u64>()
+    let fi: u64 = 0u64
+    while fi < mask.len() {
+        if mask[fi] {
+            selected.push(fi)
+        }
+        fi += 1u64
+    }
+    if selected.is_empty() {
+        return
+    }
+    let size = if use_relative {
+        let mn = math.Vec3.splat(std.f32.INFINITY)
+        let mx = math.Vec3.splat(std.f32.NEG_INFINITY)
+        let si: u64 = 0u64
+        while si < selected.len() {
+            let c = selected[si]
+            let range = d.curve_range(c)
+            let p = range.0
+            while p < range.1 {
+                let v = ba_core.v3_arr(d.positions[p])
+                mn = mn.min(v)
+                mx = mx.max(v)
+                p += 1u64
+            }
+            si += 1u64
+        }
+        if mn.is_finite() && mx.is_finite() {
+            mx.sub(mn).max(math.Vec3.splat(0.01f32))
+        } else {
+            math.Vec3.ZERO
+        }
+    } else {
+        math.Vec3.ZERO
+    }
+    let has_ob = use_ob_offset && target_ob != 0u64 && (worlds.lookup(target_ob) is .Some(_))
+    let ob_mat = if has_ob {
+        match worlds.lookup(target_ob) {
+            .Some(tw) => ba_core.mat4_inverse_or_id(ob_world).mul(tw)
+            .None => math.Mat4.IDENTITY
+        }
+    } else {
+        math.Mat4.IDENTITY
+    }
+    let has_rand = rnd_offset[0] != 0.0f32 || rnd_offset[1] != 0.0f32 || rnd_offset[2] != 0.0f32
+        || rnd_rot[0] != 0.0f32 || rnd_rot[1] != 0.0f32 || rnd_rot[2] != 0.0f32
+        || rnd_scale[0] != 0.0f32 || rnd_scale[1] != 0.0f32 || rnd_scale[2] != 0.0f32
+    let base_seed = ba_core.wrap_add_u32(
+        ba_core.wrap_add_u32(seed.to_u32(), bli_hash_string(o.name)),
+        bli_hash_string(mod_name),
+    )
+    let max_fid = gpb_max_fill_id(d) + 1i32
+    let mat_override: Option<i32> = if mat_rpl > 0i32 {
+        .Some(mat_rpl - 1i32)
+    } else {
+        .None
+    }
+    let current = math.Mat4.IDENTITY
+    let elem: u64 = 1u64
+    while elem < count {
+        let step = math.Mat4.IDENTITY
+        if use_offset {
+            step = math.Mat4.from_translation(ba_core.v3_arr(offset).scale(elem.to_f32()))
+        }
+        if has_ob {
+            current = current.mul(ob_mat)
+            if use_offset {
+                current = math.Mat4.from_translation(ba_core.v3_arr(offset)).mul(current)
+            }
+        } else {
+            current = step
+        }
+        let xf = current
+        if use_relative {
+            let rel = size.mul(ba_core.v3_arr(shift)).scale(elem.to_f32())
+            xf.w_axis = xf.w_axis.add(rel.extend(0.0f32))
+        }
+        if has_rand {
+            let rs = if uniform_random_scale {
+                let s = gpb_rand01(base_seed, elem, 6u32)
+                [
+                    1.0f32 + rnd_scale[0] * s
+                    1.0f32 + rnd_scale[1] * s
+                    1.0f32 + rnd_scale[2] * s
+                ]
+            } else {
+                [
+                    1.0f32 + rnd_scale[0] * gpb_rand01(base_seed, elem, 6u32)
+                    1.0f32 + rnd_scale[1] * gpb_rand01(base_seed, elem, 7u32)
+                    1.0f32 + rnd_scale[2] * gpb_rand01(base_seed, elem, 8u32)
+                ]
+            }
+            let loc = [
+                rnd_offset[0] * gpb_rand01(base_seed, elem, 0u32)
+                rnd_offset[1] * gpb_rand01(base_seed, elem, 1u32)
+                rnd_offset[2] * gpb_rand01(base_seed, elem, 2u32)
+            ]
+            let rot = [
+                rnd_rot[0] * gpb_rand01(base_seed, elem, 3u32)
+                rnd_rot[1] * gpb_rand01(base_seed, elem, 4u32)
+                rnd_rot[2] * gpb_rand01(base_seed, elem, 5u32)
+            ]
+            xf = xf.mul(gpa_loc_rot_scale(loc, rot, rs))
+        }
+        gpb_append_transformed_curves(
+            mut d,
+            selected.view_of(),
+            xf,
+            mat_override,
+            std.i32.saturating_mul(max_fid, elem.to_i32()),
+        )
+        elem += 1u64
+    }
+}
+
+pub fn apply_mirror(
+    mut d: ba_blend.GpDrawing,
+    mask: [bool],
+    mirror_ob: u64,
+    axes: [bool; 3],
+    ob_world: math.Mat4,
+    worlds: Map<u64, math.Mat4>,
+) {
+    let selected = Vec.new<u64>()
+    let fi: u64 = 0u64
+    while fi < mask.len() {
+        if mask[fi] {
+            selected.push(fi)
+        }
+        fi += 1u64
+    }
+    if selected.is_empty() {
+        return
+    }
+    let has_mir = false
+    let from_m = math.Mat4.IDENTITY
+    let to_m = math.Mat4.IDENTITY
+    if mirror_ob != 0u64 {
+        match worlds.lookup(mirror_ob) {
+            .Some(mw) => {
+                if std.f32.abs(mw.determinant()) > 1e-12f32 {
+                    has_mir = true
+                    from_m = ba_core.mat4_inverse_or_id(ob_world).mul(mw)
+                    to_m = ba_core.mat4_inverse_or_id(mw).mul(ob_world)
+                }
+            }
+            .None => {}
+        }
+    }
+    let axis: u64 = 0u64
+    while axis < 3u64 {
+        let enabled = axes[axis]
+        if !enabled {
+            axis += 1u64
+            continue
+        }
+        let s: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+        s[axis] = -1.0f32
+        let flip = math.Mat4.from_scale(ba_core.v3_arr(s))
+        let xf = if has_mir { from_m.mul(flip).mul(to_m) } else { flip }
+        let before = d.curve_count()
+        let max_fid = gpb_max_fill_id(d) + 1i32
+        gpb_append_transformed_curves(mut d, selected.view_of(), xf, .None, max_fid)
+        let after = d.curve_count()
+        let k = before
+        while k < after {
+            selected.push(k)
+            k += 1u64
+        }
+        axis += 1u64
+    }
+}
+
+pub fn apply_armature(
+    blend: ba_blend.Blend,
+    gp: ba_blend.GreasePencil,
+    mut d: ba_blend.GpDrawing,
+    mask: [bool],
+    inf_weights: [f32],
+    arm_old: u64,
+    ob_world: math.Mat4,
+    worlds: Map<u64, math.Mat4>,
+    poses: Map<u64, ba_core.blend_bridge.rigs.Pose>,
+) {
+    if d.weights.len() != d.point_count() || gp.vertex_group_names.is_empty() {
+        return
+    }
+    let arm_ob = match blend.get(arm_old) {
+        .Some(v) => v
+        .None => return
+    }
+    let arm_data = arm_ob.ptr("data")
+    let arms = blend.armatures()
+    let armature_opt: Option<ba_blend.Armature> = .None
+    let ai: u64 = 0u64
+    while ai < arms.len() {
+        if arms[ai].old == arm_data {
+            armature_opt = arms.get_cloned(ai)
+            break
+        }
+        ai += 1u64
+    }
+    let .Some(armature) = armature_opt else {
+        return
+    }
+    let arm_world = math.Mat4.IDENTITY
+    let have_arm_world = false
+    if worlds.lookup(arm_old) is .Some(v) {
+        arm_world = v
+        have_arm_world = true
+    }
+    if !have_arm_world {
+        if poses.get_view(arm_old) is .Some(p) {
+            arm_world = p.world
+            have_arm_world = true
+        }
+    }
+    if !have_arm_world {
+        match blend.object_world(arm_old) {
+            .Some(m) => arm_world = ba_core.mat4_from_cols_arr(m)
+            .None => {}
+        }
+    }
+    if std.f32.abs(arm_world.determinant()) < 1e-12f32 {
+        return
+    }
+    let ob_to_arm = ba_core.mat4_inverse_or_id(arm_world).mul(ob_world)
+    let arm_to_ob = ba_core.mat4_inverse_or_id(ob_world).mul(arm_world)
+
+    let group_mats = Vec.with_capacity<Option<math.Mat4>>(gp.vertex_group_names.len())
+    let gi: u64 = 0u64
+    while gi < gp.vertex_group_names.len() {
+        let name = gp.vertex_group_names[gi]
+        let mat_opt: Option<math.Mat4> = .None
+        if armature.bone(name) is .Some(bone) {
+            if (bone.flag & 4096i32) == 0i32 {
+                let rest = ba_core.mat4_from_cols_arr(bone.rest)
+                if std.f32.abs(rest.determinant()) >= 1e-12f32 {
+                    if gpa_bone_pose_matrix(blend, arm_old, name, poses) is .Some(pose_mat) {
+                        let delta = pose_mat.mul(ba_core.mat4_inverse_or_id(rest))
+                        mat_opt = .Some(arm_to_ob.mul(delta).mul(ob_to_arm))
+                    }
+                }
+            }
+        }
+        group_mats.push(mat_opt)
+        gi += 1u64
+    }
+    let any_group = false
+    let gj: u64 = 0u64
+    while gj < group_mats.len() {
+        if group_mats[gj] is .Some(_) {
+            any_group = true
+            break
+        }
+        gj += 1u64
+    }
+    if !any_group {
+        return
+    }
+
+    let c: u64 = 0u64
+    while c < mask.len() {
+        let ok = mask[c]
+        if ok {
+            let range = d.curve_range(c)
+            let p = range.0
+            while p < range.1 {
+                let iw = std.f32.clamp(inf_weights[p], 0.0f32, 1.0f32)
+                if iw > 0.0f32 {
+                    let orig = ba_core.v3_arr(d.positions[p])
+                    let accum = math.Vec3.ZERO
+                    let total_w = 0.0f32
+                    match d.weights.get_view(p) {
+                        .Some(wp) => {
+                            let k = 0u64
+                            while k < wp.len() {
+                                let gid = wp[k].0
+                                let w = wp[k].1
+                                if w > 0.0f32 {
+                                    let gu = gid.to_u64()
+                                    if gu < group_mats.len() {
+                                        if group_mats[gu] is .Some(bm) {
+                                            accum = accum.add(bm.transform_point3(orig).scale(w))
+                                            total_w += w
+                                        }
+                                    }
+                                }
+                                k += 1u64
+                            }
+                        }
+                        .None => {}
+                    }
+                    if total_w > 1e-8f32 {
+                        let skinned = accum.div(math.Vec3.splat(total_w))
+                        let blended = orig.lerp(skinned, iw)
+                        let dst = d.positions.view_of_mut()
+                        dst[p] = [blended.x, blended.y, blended.z]
+                    }
+                }
+                p += 1u64
+            }
+        }
+        c += 1u64
+    }
+}
+
+// --- Curve-type evaluation (Poly / Catmull-Rom / Bezier) ---
+
+pub fn evaluate_curve_types(src: ba_blend.GpDrawing) -> ba_blend.GpDrawing {
+    let needs_eval = false
+    let ci: u64 = 0u64
+    while ci < src.curve_types.len() {
+        let t = src.curve_types[ci]
+        if t == ba_blend.CURVE_TYPE_CATMULL_ROM || t == ba_blend.CURVE_TYPE_BEZIER {
+            needs_eval = true
+            break
+        }
+        ci += 1u64
+    }
+    if !needs_eval {
+        return src.clone()
+    }
+    let offs = Vec.new<u64>()
+    offs.push(0u64)
+    let out = ba_blend.GpDrawing {
+        old: src.old
+        curve_offsets: move offs
+        positions: Vec.new<[f32; 3]>()
+        radii: Vec.new<f32>()
+        opacities: Vec.new<f32>()
+        vertex_colors: Vec.new<[f32; 4]>()
+        rotations: Vec.new<f32>()
+        miter_angles: Vec.new<f32>()
+        weights: Vec.new<Vec<(u32, f32)>>()
+        handle_left: .None
+        handle_right: .None
+        curve_types: Vec.filled<i8>(src.curve_count(), 1i8)
+        resolutions: src.resolutions.clone()
+        cyclic: src.cyclic.clone()
+        material_indices: src.material_indices.clone()
+        fill_colors: src.fill_colors.clone()
+        fill_opacities: src.fill_opacities.clone()
+        fill_ids: src.fill_ids.clone()
+        has_fill_id_attr: src.has_fill_id_attr
+        hide_stroke: src.hide_stroke.clone()
+        has_hide_stroke_attr: src.has_hide_stroke_attr
+        is_fill_guide: src.is_fill_guide.clone()
+        init_times: src.init_times.clone()
+        start_caps: src.start_caps.clone()
+        end_caps: src.end_caps.clone()
+        aspect_ratios: src.aspect_ratios.clone()
+        softness: src.softness.clone()
+        u_scales: src.u_scales.clone()
+        u_translations: src.u_translations.clone()
+        uv_rotations: src.uv_rotations.clone()
+        uv_translations: src.uv_translations.clone()
+        uv_scales: src.uv_scales.clone()
+    }
+    let c: u64 = 0u64
+    while c < src.curve_count() {
+        let range = src.curve_range(c)
+        let start = range.0
+        let end = range.1
+        let n = end - start
+        let ct = src.curve_types[c]
+        let res_i = if src.resolutions[c] > 1i32 { src.resolutions[c] } else { 1i32 }
+        let res = res_i.to_u64()
+        let cyc = src.cyclic[c] && n > 2u64
+        if n < 2u64 || res <= 1u64 || (ct != ba_blend.CURVE_TYPE_CATMULL_ROM && ct != ba_blend.CURVE_TYPE_BEZIER) {
+            let p = start
+            while p < end {
+                gpb_push_point_copy(src, p, false, mut out)
+                p += 1u64
+            }
+            out.curve_offsets.push(out.positions.len())
+            c += 1u64
+            continue
+        }
+        let segs = if cyc { n } else { n - 1u64 }
+        if ct == ba_blend.CURVE_TYPE_CATMULL_ROM {
+            let s: u64 = 0u64
+            while s < segs {
+                let p0 = gpb_catmull_pt(src, start, n, cyc, s.to_i64() - 1i64)
+                let p1 = gpb_catmull_pt(src, start, n, cyc, s.to_i64())
+                let p2 = gpb_catmull_pt(src, start, n, cyc, s.to_i64() + 1i64)
+                let p3 = gpb_catmull_pt(src, start, n, cyc, s.to_i64() + 2i64)
+                let a = start + s
+                let b = start + (s + 1u64) % n
+                let k: u64 = 0u64
+                while k < res {
+                    let t = k.to_f32() / res.to_f32()
+                    gpb_push_point_lerp(src, a, b, t, false, mut out)
+                    let pos = gpb_catmull_rom(p0, p1, p2, p3, t)
+                    let idx = out.positions.len() - 1u64
+                    let dst = out.positions.view_of_mut()
+                    dst[idx] = [pos.x, pos.y, pos.z]
+                    k += 1u64
+                }
+                s += 1u64
+            }
+            if !cyc {
+                gpb_push_point_copy(src, end - 1u64, false, mut out)
+            }
+        } else {
+            let done = false
+            if src.handle_left is .Some(hl) {
+                if src.handle_right is .Some(hr) {
+                    let s: u64 = 0u64
+                    while s < segs {
+                        let a = start + s
+                        let b = start + (s + 1u64) % n
+                        let p0 = ba_core.v3_arr(src.positions[a])
+                        let p1 = ba_core.v3_arr(hr[a])
+                        let p2 = ba_core.v3_arr(hl[b])
+                        let p3 = ba_core.v3_arr(src.positions[b])
+                        let k: u64 = 0u64
+                        while k < res {
+                            let t = k.to_f32() / res.to_f32()
+                            let u = 1.0f32 - t
+                            let pos = p0.scale(u * u * u)
+                                .add(p1.scale(3.0f32 * u * u * t))
+                                .add(p2.scale(3.0f32 * u * t * t))
+                                .add(p3.scale(t * t * t))
+                            gpb_push_point_lerp(src, a, b, t, false, mut out)
+                            let idx = out.positions.len() - 1u64
+                            let dst = out.positions.view_of_mut()
+                            dst[idx] = [pos.x, pos.y, pos.z]
+                            k += 1u64
+                        }
+                        s += 1u64
+                    }
+                    if !cyc {
+                        gpb_push_point_copy(src, end - 1u64, false, mut out)
+                    }
+                    done = true
+                }
+            }
+            if !done {
+                let p = start
+                while p < end {
+                    gpb_push_point_copy(src, p, false, mut out)
+                    p += 1u64
+                }
+            }
+        }
+        out.curve_offsets.push(out.positions.len())
+        c += 1u64
+    }
+    out
+}
+
+priv fn gpb_catmull_pt(src: ba_blend.GpDrawing, start: u64, n: u64, cyc: bool, idx: i64) -> math.Vec3 {
+    let i: u64 = if cyc {
+        ba_core.rem_euclid_i64(idx, n.to_i64()).to_u64()
+    } else {
+        let hi = n.to_i64() - 1i64
+        if idx < 0i64 {
+            0u64
+        } else if idx > hi {
+            hi.to_u64()
+        } else {
+            idx.to_u64()
+        }
+    }
+    ba_core.v3_arr(src.positions[start + i])
+}
+
+priv fn gpb_catmull_rom(p0: math.Vec3, p1: math.Vec3, p2: math.Vec3, p3: math.Vec3, t: f32) -> math.Vec3 {
+    let t2 = t * t
+    let t3 = t2 * t
+    let a = p1.scale(2.0f32)
+    let b = p2.sub(p0).scale(t)
+    let c = p0.scale(2.0f32).sub(p1.scale(5.0f32)).add(p2.scale(4.0f32)).sub(p3).scale(t2)
+    let d = p1.scale(3.0f32).sub(p0).sub(p2.scale(3.0f32)).add(p3).scale(t3)
+    a.add(b).add(c).add(d).scale(0.5f32)
+}
+
+// --- Layer triangulation (fills + camera-facing ribbons) ---
+
+pub fn triangulate_layer(
+    d: ba_blend.GpDrawing,
+    al: ActiveLayer,
+    styles: [ba_blend.GpMaterialStyle],
+    use_attr_sf: bool,
+    stroke_order_3d: bool,
+    base_slot: u64,
+    depth_step: f32,
+    ob_world: math.Mat4,
+    radius_world_scale: f32,
+    cam: CameraView,
+) -> LayerMesh {
+    let out = LayerMesh {
+        positions: Vec.new<[f32; 3]>()
+        normals: Vec.new<[f32; 3]>()
+        colors: Vec.new<[f32; 4]>()
+        vert_uvs: Vec.new<[f32; 2]>()
+        indices: Vec.new<[u32; 3]>()
+        tri_shader: Vec.new<u64>()
+        shaders: Vec.new<GpShaderSpec>()
+    }
+    let layer_to_world = ob_world.mul(al.layer_to_ob)
+    let layer_opacity = al.lyr.opacity
+    let blend_mode = al.lyr.blend_mode
+    let use_lights = al.use_lights
+
+    let ob_pts = Vec.with_capacity<math.Vec3>(d.positions.len())
+    let world_pts = Vec.with_capacity<math.Vec3>(d.positions.len())
+    let pi: u64 = 0u64
+    while pi < d.positions.len() {
+        let p = ba_core.v3_arr(d.positions[pi])
+        ob_pts.push(al.layer_to_ob.transform_point3(p))
+        world_pts.push(layer_to_world.transform_point3(p))
+        pi += 1u64
+    }
+
+    let fill_groups = Map.new<i32, Vec<u64>>()
+    let rendered_fill_ids = Set.new<i32>()
+    if use_attr_sf || d.has_fill_id_attr {
+        let c: u64 = 0u64
+        while c < d.curve_count() {
+            let fid = d.fill_ids[c]
+            if fid != 0i32 && !d.is_fill_guide[c] {
+                fill_groups.push_entry(fid, c)
+            }
+            c += 1u64
+        }
+    }
+
+    if styles.len() == 0u64 {
+        return out
+    }
+    let c: u64 = 0u64
+    while c < d.curve_count() {
+        let range = d.curve_range(c)
+        let start = range.0
+        let end = range.1
+        if start == end || d.is_fill_guide[c] {
+            c += 1u64
+            continue
+        }
+        let mi = if d.material_indices[c] > 0i32 { d.material_indices[c].to_u64() } else { 0u64 }
+        let max_idx = styles.len() - 1u64
+        let mat_idx = if mi < max_idx { mi } else { max_idx }
+        let style = styles[mat_idx]
+        if style.hide {
+            c += 1u64
+            continue
+        }
+
+        let show_stroke = false
+        let fill_curves: Option<Vec<u64>> = .None
+        if use_attr_sf {
+            show_stroke = !d.hide_stroke[c]
+            let fid = d.fill_ids[c]
+            if fid != 0i32 && rendered_fill_ids.insert(fid) {
+                fill_curves = fill_groups.lookup(fid)
+            } else {
+                fill_curves = .None
+            }
+        } else {
+            show_stroke = style.show_stroke && !d.hide_stroke[c]
+            if d.has_fill_id_attr {
+                let fid = d.fill_ids[c]
+                if fid != 0i32 && rendered_fill_ids.insert(fid) {
+                    fill_curves = fill_groups.lookup(fid)
+                } else {
+                    fill_curves = .None
+                }
+            } else if style.show_fill {
+                let one = Vec.new<u64>()
+                one.push(c)
+                fill_curves = .Some(move one)
+            } else {
+                fill_curves = .None
+            }
+        }
+
+        let fill_slot = base_slot + c * 2u64
+        let stroke_slot = fill_slot + 1u64
+
+        match fill_curves {
+            .Some(curves) => {
+                let offset = if stroke_order_3d {
+                    0.0f32
+                } else {
+                    fill_slot.to_f32() * depth_step
+                }
+                gpb_emit_fill(
+                    d,
+                    c,
+                    curves.view_of(),
+                    ob_pts.view_of(),
+                    world_pts.view_of(),
+                    style,
+                    layer_opacity,
+                    use_lights,
+                    blend_mode,
+                    offset,
+                    cam,
+                    mut out,
+                )
+            }
+            .None => {}
+        }
+
+        if show_stroke {
+            let offset = if stroke_order_3d {
+                std.f32.max(depth_step, 1e-5f32)
+            } else {
+                stroke_slot.to_f32() * depth_step
+            }
+            gpb_emit_stroke(
+                d,
+                c,
+                world_pts.view_of()[start..end],
+                style,
+                layer_opacity,
+                use_lights,
+                blend_mode,
+                radius_world_scale,
+                offset,
+                cam,
+                mut out,
+            )
+        }
+        c += 1u64
+    }
+
+    out
+}
+
+priv fn gpb_apply_depth_offset(p: math.Vec3, offset: f32, cam: CameraView) -> math.Vec3 {
+    if offset == 0.0f32 {
+        return p
+    }
+    let to_cam = cam.to_camera(p)
+    let clamped = if cam.ortho {
+        offset
+    } else {
+        std.f32.min(offset, cam.distance(p) * 0.5f32)
+    }
+    p.add(to_cam.scale(clamped))
+}
+
+pub fn mix_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let k = std.f32.clamp(t, 0.0f32, 1.0f32)
+    [
+        a[0] + (b[0] - a[0]) * k
+        a[1] + (b[1] - a[1]) * k
+        a[2] + (b[2] - a[2]) * k
+    ]
+}
+
+priv fn gpb_default_ramp(fill_rgba: [f32; 4], mix_rgba: [f32; 4]) -> ba_blend.ColorRamp {
+    let stops = Vec.with_capacity<ba_blend.RampStop>(2u64)
+    stops.push(ba_blend.RampStop { position: 0.0f32, pos: 0.0f32, color: fill_rgba })
+    stops.push(ba_blend.RampStop { position: 1.0f32, pos: 1.0f32, color: mix_rgba })
+    ba_blend.ColorRamp {
+        old: 0u64
+        name: ""
+        storage_old: 0u64
+        interpolation: 0u8
+        hue_interpolation: 0u8
+        color_mode: 0u8
+        active: 0u64
+        stops: move stops
+    }
+}
+
+priv fn gpb_emit_fill(
+    d: ba_blend.GpDrawing,
+    first_curve: u64,
+    curves: [u64],
+    ob_pts: [math.Vec3],
+    world_pts: [math.Vec3],
+    style: ba_blend.GpMaterialStyle,
+    layer_opacity: f32,
+    use_lights: bool,
+    blend_mode: ba_blend.GpBlendMode,
+    depth_offset: f32,
+    cam: CameraView,
+    mut out: LayerMesh,
+) {
+    let fill_a0 = if style.fill_style == ba_blend.GpFillStyle.Gradient {
+        1.0f32
+    } else {
+        style.fill_rgba[3]
+    }
+    let f_op = d.fill_opacities[first_curve]
+    let fill_a = fill_a0 * f_op
+    if f_op > 1.0f32 {
+        fill_a = fill_a + (f_op - 1.0f32)
+    }
+    let alpha = std.f32.clamp(std.f32.clamp(fill_a, 0.0f32, 1.0f32) * layer_opacity, 0.0f32, 1.0f32)
+    if alpha <= 1e-6f32 {
+        return
+    }
+
+    let fc = if style.fill_holdout {
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    } else {
+        d.fill_colors[first_curve]
+    }
+    let rgb = mix_rgb(
+        [style.fill_rgba[0], style.fill_rgba[1], style.fill_rgba[2]],
+        [fc[0], fc[1], fc[2]],
+        fc[3],
+    )
+    let rgba = [rgb[0], rgb[1], rgb[2], alpha]
+
+    let kind = GpShaderKind.Solid
+    let can_be_opaque = true
+    if style.fill_style == ba_blend.GpFillStyle.Texture && style.fill_image != 0u64 {
+        kind = GpShaderKind.Textured {
+            image_old: style.fill_image
+            mix_tex_bits: canon_bits(1.0f32 - style.mix_factor)
+            clamp: style.tex_clamp
+        }
+        can_be_opaque = false
+    } else if style.fill_style == ba_blend.GpFillStyle.Gradient {
+        let ramp = gpb_default_ramp(style.fill_rgba, style.mix_rgba)
+        if style.gradient is .Some(r) {
+            if !r.stops.is_empty() {
+                ramp = r.clone()
+            }
+        }
+        let ramp_opaque = true
+        let si: u64 = 0u64
+        while si < ramp.stops.len() {
+            if ramp.stops[si].color[3] < OPAQUE_EPS {
+                ramp_opaque = false
+                break
+            }
+            si += 1u64
+        }
+        kind = GpShaderKind.Gradient {
+            radial: style.gradient_type == ba_blend.GpGradientType.Radial
+            ramp: move ramp
+        }
+        can_be_opaque = ramp_opaque
+    }
+    let opaque = can_be_opaque && alpha >= OPAQUE_EPS && blend_mode == ba_blend.GpBlendMode.Regular
+    let shader_idx = out.intern_shader(GpShaderSpec.new(use_lights, opaque, blend_mode, kind))
+
+    let rings = Vec.with_capacity<Vec<u64>>(curves.len())
+    let ci: u64 = 0u64
+    while ci < curves.len() {
+        let r = d.curve_range(curves[ci])
+        if r.1 - r.0 >= 3u64 {
+            let ring = Vec.with_capacity<u64>(r.1 - r.0)
+            let p = r.0
+            while p < r.1 {
+                ring.push(p)
+                p += 1u64
+            }
+            rings.push(move ring)
+        }
+        ci += 1u64
+    }
+    if rings.is_empty() {
+        return
+    }
+
+    let tri_verts: Vec<u64> = Vec.new<u64>()
+    let tris: Vec<[u64; 3]> = Vec.new<[u64; 3]>()
+    if rings.len() == 1u64 {
+        let ring = match rings.get_cloned(0u64) {
+            .Some(v) => v
+            .None => return
+        }
+        let local_tris = Vec.new<[u64; 3]>()
+        match ba_blend.tri_triangles(
+            ring.len(),
+            { i => {
+                let wp = world_pts[ring[i]]
+                [wp.x, wp.y, wp.z]
+            } },
+            mut local_tris,
+        ) {
+            .Ok(()) => {}
+            .Err(_e) => { return }
+        }
+        tri_verts = ring.clone()
+        tris = local_tris
+    } else {
+        let (tv, ts) = gpb_triangulate_multi_contour(rings.view_of(), world_pts)
+        tri_verts = tv
+        tris = ts
+    }
+    if tris.is_empty() {
+        return
+    }
+
+    let first_range = d.curve_range(first_curve)
+    let (uv_origin, uv_u, uv_v) = gpb_fill_uv_basis(ob_pts[first_range.0..first_range.1])
+    let curve_uv_rot = d.uv_rotations[first_curve]
+    let curve_uv_tr = d.uv_translations[first_curve]
+    let curve_uv_sc = d.uv_scales[first_curve]
+    let (mat_rs, mat_ofs) = gpb_gp_uv_transform(style.texture_offset, style.texture_scale, style.texture_angle)
+
+    let emitted = Vec.with_capacity<u32>(tri_verts.len())
+    let ti: u64 = 0u64
+    while ti < tri_verts.len() {
+        let pi = tri_verts[ti]
+        let wp = gpb_apply_depth_offset(world_pts[pi], depth_offset, cam)
+        let n = cam.to_camera(wp)
+        let rel = ob_pts[pi].sub(uv_origin)
+        let u0 = rel.dot(uv_u) * curve_uv_sc[0] + curve_uv_tr[0]
+        let v0 = rel.dot(uv_v) * curve_uv_sc[1] + curve_uv_tr[1]
+        let u = u0
+        let v = v0
+        if curve_uv_rot != 0.0f32 {
+            let (s, c) = std.f32.sin_cos(curve_uv_rot)
+            u = u0 * c - v0 * s
+            v = u0 * s + v0 * c
+        }
+        let uv = [
+            mat_rs[0][0] * u + mat_rs[1][0] * v + mat_ofs[0]
+            mat_rs[0][1] * u + mat_rs[1][1] * v + mat_ofs[1]
+        ]
+        emitted.push(out.push_vert(wp, n, rgba, uv))
+        ti += 1u64
+    }
+
+    let tri_i: u64 = 0u64
+    while tri_i < tris.len() {
+        let tri = tris[tri_i]
+        let a = tri[0]
+        let b = tri[1]
+        let c = tri[2]
+        let pa = world_pts[tri_verts[a]]
+        let to_cam = cam.to_camera(pa)
+        out.push_tri(emitted[a], emitted[b], emitted[c], to_cam, shader_idx)
+        tri_i += 1u64
+    }
+}
+
+priv fn gpb_normalize_or(v: math.Vec3, fallback: math.Vec3) -> math.Vec3 {
+    match math.Vec3.try_normalize(v) {
+        .Some(n) => n
+        .None => fallback
+    }
+}
+
+priv fn gpb_fill_uv_basis(pts: [math.Vec3]) -> (math.Vec3, math.Vec3, math.Vec3) {
+    if pts.is_empty() {
+        return (math.Vec3.ZERO, math.Vec3.X, math.Vec3.Z)
+    }
+    let mn = math.Vec3.splat(std.f32.INFINITY)
+    let mx = math.Vec3.splat(std.f32.NEG_INFINITY)
+    let i = 0u64
+    while i < pts.len() {
+        let p = pts[i]
+        mn = mn.min(p)
+        mx = mx.max(p)
+        i += 1u64
+    }
+    let center = mn.add(mx).scale(0.5f32)
+    let raw = Vec.with_capacity<[f32; 3]>(pts.len())
+    let ri: u64 = 0u64
+    while ri < pts.len() {
+        let p = pts[ri]
+        raw.push([p.x, p.y, p.z])
+        ri += 1u64
+    }
+    let n = curve_plane_normal(raw.view_of())
+    let u = if pts.len() >= 2u64 && pts[1u64].sub(pts[0u64]).length_sq() > 1e-12f32 {
+        let delta = pts[1u64].sub(pts[0u64])
+        let t = gpb_normalize_or(delta, math.Vec3.X)
+        gpb_normalize_or(t.sub(n.scale(t.dot(n))), math.Vec3.X)
+    } else {
+        let up = if std.f32.abs(n.z) < 0.9f32 { math.Vec3.Z } else { math.Vec3.X }
+        gpb_normalize_or(up.cross(n), math.Vec3.X)
+    }
+    let v = gpb_normalize_or(n.cross(u), math.Vec3.Z)
+    (center, u, v)
+}
+
+priv fn gpb_gp_uv_transform(ofs: [f32; 2], scale: [f32; 2], rot: f32) -> ([[f32; 2]; 2], [f32; 2]) {
+    let sx = if std.f32.abs(scale[0]) > 1e-6f32 {
+        1.0f32 / scale[0]
+    } else {
+        1.0f32
+    }
+    let sy = if std.f32.abs(scale[1]) > 1e-6f32 {
+        1.0f32 / scale[1]
+    } else {
+        1.0f32
+    }
+    let m = math.Mat4.from_translation(math.Vec3.new(0.5f32, 0.5f32, 0.0f32))
+        .mul(math.Mat4.from_scale(math.Vec3.new(sx, sy, 1.0f32)))
+        .mul(math.Mat4.from_rotation_z(-rot))
+        .mul(math.Mat4.from_translation(math.Vec3.new(ofs[0], ofs[1], 0.0f32)))
+    let cols = ba_core.mat4_to_cols_arr(m)
+    (
+        [[cols[0u64][0u64], cols[0u64][1u64]], [cols[1u64][0u64], cols[1u64][1u64]]],
+        [cols[3u64][0u64], cols[3u64][1u64]],
+    )
+}
+
+priv fn gpb_total_cmp_f32(a: f32, b: f32) -> Ordering {
+    let ab = std.f32.to_bits(a)
+    let bb = std.f32.to_bits(b)
+    let ak = if (ab & 0x8000_0000u32) != 0u32 { ab ^ 0xffff_ffffu32 } else { ab | 0x8000_0000u32 }
+    let bk = if (bb & 0x8000_0000u32) != 0u32 { bb ^ 0xffff_ffffu32 } else { bb | 0x8000_0000u32 }
+    if ak < bk {
+        return Ordering.Less
+    }
+    if ak > bk {
+        return Ordering.Greater
+    }
+    Ordering.Equal
+}
+
+priv fn gpb_proj_point(world_pts: [math.Vec3], origin: math.Vec3, u_axis: math.Vec3, v_axis: math.Vec3, pi: u64) -> math.Vec2 {
+    let d = world_pts[pi].sub(origin)
+    math.Vec2.new(d.dot(u_axis), d.dot(v_axis))
+}
+
+priv fn gpb_triangulate_multi_contour(rings: [Vec<u64>], world_pts: [math.Vec3]) -> (Vec<u64>, Vec<[u64; 3]>) {
+    let best_n = math.Vec3.NEG_Y
+    let best_area = -1.0f32
+    let ri: u64 = 0u64
+    while ri < rings.len() {
+        let area = math.Vec3.ZERO
+        let ring_len = rings[ri].len()
+        let o = world_pts[rings[ri][0u64]]
+        let i: u64 = 1u64
+        while i + 1u64 < ring_len {
+            let va = world_pts[rings[ri][i]].sub(o)
+            let vb = world_pts[rings[ri][i + 1u64]].sub(o)
+            area = area.add(va.cross(vb))
+            i += 1u64
+        }
+        let l = area.length()
+        if l > best_area {
+            best_area = l
+            if l > 1e-12f32 {
+                best_n = area.div(math.Vec3.splat(l))
+            }
+        }
+        ri += 1u64
+    }
+    let ref_up = if std.f32.abs(best_n.z) < 0.9f32 {
+        math.Vec3.Z
+    } else {
+        math.Vec3.X
+    }
+    let u_axis = gpb_normalize_or(ref_up.cross(best_n), math.Vec3.X)
+    let v_axis = gpb_normalize_or(best_n.cross(u_axis), math.Vec3.Z)
+    let origin = world_pts[rings[0u64][0u64]]
+
+    let proj_pts = Vec.new<(u64, math.Vec2)>()
+    let proj_off = Vec.new<(u64, u64)>()
+    let rj: u64 = 0u64
+    while rj < rings.len() {
+        let s = proj_pts.len()
+        let k: u64 = 0u64
+        while k < rings[rj].len() {
+            let pi = rings[rj][k]
+            let pv = gpb_proj_point(world_pts, origin, u_axis, v_axis, pi)
+            proj_pts.push((pi, pv))
+            k += 1u64
+        }
+        let e = proj_pts.len()
+        proj_off.push((s, e))
+        rj += 1u64
+    }
+
+    let depths = Vec.filled<u64>(proj_off.len(), 0u64)
+    let i: u64 = 0u64
+    while i < proj_off.len() {
+        let off_i = proj_off[i]
+        let sample = proj_pts[off_i.0].1
+        let d = 0u64
+        let j: u64 = 0u64
+        while j < proj_off.len() {
+            if i != j {
+                let off_j = proj_off[j]
+                if gpb_point_in_ring_2d(sample, proj_pts.view_of()[off_j.0..off_j.1]) {
+                    d += 1u64
+                }
+            }
+            j += 1u64
+        }
+        {
+            let dst = depths.view_of_mut()
+            dst[i] = d
+        }
+        i += 1u64
+    }
+
+    let out_verts = Vec.new<u64>()
+    let out_tris = Vec.new<[u64; 3]>()
+    let oi: u64 = 0u64
+    while oi < proj_off.len() {
+        if (depths[oi] % 2u64) != 0u64 {
+            oi += 1u64
+            continue
+        }
+        let off_oi = proj_off[oi]
+        let outer = Vec.with_capacity<(u64, math.Vec2)>(off_oi.1 - off_oi.0)
+        let k: u64 = off_oi.0
+        while k < off_oi.1 {
+            let pr = proj_pts[k]
+            outer.push((pr.0, pr.1))
+            k += 1u64
+        }
+        if gpb_signed_area_2d(outer.view_of()) < 0.0f32 {
+            outer.reverse()
+        }
+        let holes = Vec.new<Vec<(u64, math.Vec2)>>()
+        let hi: u64 = 0u64
+        while hi < proj_off.len() {
+            if depths[hi] == depths[oi] + 1u64 {
+                let off_hi = proj_off[hi]
+                let first_pt = proj_pts[off_hi.0].1
+                if gpb_point_in_ring_2d(first_pt, outer.view_of()) {
+                    let h = Vec.with_capacity<(u64, math.Vec2)>(off_hi.1 - off_hi.0)
+                    let k2: u64 = off_hi.0
+                    while k2 < off_hi.1 {
+                        let pr = proj_pts[k2]
+                        h.push((pr.0, pr.1))
+                        k2 += 1u64
+                    }
+                    if gpb_signed_area_2d(h.view_of()) > 0.0f32 {
+                        h.reverse()
+                    }
+                    holes.push(move h)
+                }
+            }
+            hi += 1u64
+        }
+        holes.sort_by { a, b => {
+            let ax = std.f32.NEG_INFINITY
+            let ai = 0u64
+            while ai < a.len() {
+                let x = a[ai].1.x
+                if x > ax {
+                    ax = x
+                }
+                ai += 1u64
+            }
+            let bx = std.f32.NEG_INFINITY
+            let bi = 0u64
+            while bi < b.len() {
+                let x = b[bi].1.x
+                if x > bx {
+                    bx = x
+                }
+                bi += 1u64
+            }
+            gpb_total_cmp_f32(bx, ax)
+        } }
+        for hole in move holes {
+            outer = gpb_bridge_hole_into_outer(move outer, hole.view_of())
+        }
+        let local = gpb_ear_clip_bridged_2d(outer.view_of())
+        if !local.is_empty() {
+            let base = out_verts.len()
+            let k3: u64 = 0u64
+            while k3 < outer.len() {
+                out_verts.push(outer[k3].0)
+                k3 += 1u64
+            }
+            let ti: u64 = 0u64
+            while ti < local.len() {
+                let t = local[ti]
+                out_tris.push([base + t[0], base + t[1], base + t[2]])
+                ti += 1u64
+            }
+        }
+        oi += 1u64
+    }
+
+    (out_verts, out_tris)
+}
+
+priv fn gpb_poly_pt(poly: [(u64, math.Vec2)], i: u64) -> [f64; 2] {
+    [poly[i].1.x.to_f64(), poly[i].1.y.to_f64()]
+}
+
+priv fn gpb_cross_2d_f64(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+priv fn gpb_same_2d(a: [f64; 2], b: [f64; 2]) -> bool {
+    std.f64.abs(a[0] - b[0]) <= 1e-12f64 && std.f64.abs(a[1] - b[1]) <= 1e-12f64
+}
+
+priv fn gpb_ear_clip_bridged_2d(poly: [(u64, math.Vec2)]) -> Vec<[u64; 3]> {
+    let count = poly.len()
+    if count < 3u64 {
+        return Vec.new<[u64; 3]>()
+    }
+    let ring = Vec.new<u64>()
+    let i = 0u64
+    while i < count {
+        let pa = gpb_poly_pt(poly, i)
+        let pb = gpb_poly_pt(poly, (i + 1u64) % count)
+        if !gpb_same_2d(pa, pb) {
+            ring.push(i)
+        }
+        i += 1u64
+    }
+    let cap = if ring.len() > 2u64 { ring.len() - 2u64 } else { 0u64 }
+    let out = Vec.with_capacity<[u64; 3]>(cap)
+    let cursor = 0u64
+    while ring.len() > 3u64 {
+        let n = ring.len()
+        let ear: Option<u64> = .None
+        let fallback: Option<u64> = .None
+        let j: u64 = 0u64
+        while j < n {
+            let idx = (cursor + j) % n
+            let a = ring[(idx + n - 1u64) % n]
+            let b = ring[idx]
+            let c = ring[(idx + 1u64) % n]
+            let pa = gpb_poly_pt(poly, a)
+            let pb = gpb_poly_pt(poly, b)
+            let pc = gpb_poly_pt(poly, c)
+            let w = gpb_cross_2d_f64(pa, pb, pc)
+            if w <= 1e-12f64 {
+                if std.f64.abs(w) <= 1e-12f64 && fallback is .None {
+                    fallback = .Some(idx)
+                }
+                j += 1u64
+                continue
+            }
+            let occupied = false
+            let rk: u64 = 0u64
+            while rk < ring.len() {
+                let q = ring[rk]
+                rk += 1u64
+                if q == a || q == b || q == c {
+                    continue
+                }
+                let pq = gpb_poly_pt(poly, q)
+                if gpb_same_2d(pq, pa) || gpb_same_2d(pq, pb) || gpb_same_2d(pq, pc) {
+                    continue
+                }
+                if gpb_cross_2d_f64(pa, pb, pq) >= -1e-12f64
+                    && gpb_cross_2d_f64(pb, pc, pq) >= -1e-12f64
+                    && gpb_cross_2d_f64(pc, pa, pq) >= -1e-12f64 {
+                    occupied = true
+                    break
+                }
+            }
+            if !occupied {
+                ear = .Some(idx)
+                break
+            }
+            j += 1u64
+        }
+        let idx = match ear {
+            .Some(v) => v
+            .None => match fallback {
+                .Some(v) => v
+                .None => cursor % n
+            }
+        }
+        let a = ring[(idx + n - 1u64) % n]
+        let b = ring[idx]
+        let c = ring[(idx + 1u64) % n]
+        if gpb_cross_2d_f64(gpb_poly_pt(poly, a), gpb_poly_pt(poly, b), gpb_poly_pt(poly, c)) > 1e-12f64 {
+            out.push([a, b, c])
+        }
+        let next_ring = Vec.with_capacity<u64>(n - 1u64)
+        let rk: u64 = 0u64
+        while rk < ring.len() {
+            if rk != idx {
+                next_ring.push(ring[rk])
+            }
+            rk += 1u64
+        }
+        ring = next_ring
+        cursor = idx % (n - 1u64)
+    }
+    if ring.len() == 3u64 {
+        let a = ring[0u64]
+        let b = ring[1u64]
+        let c = ring[2u64]
+        if gpb_cross_2d_f64(gpb_poly_pt(poly, a), gpb_poly_pt(poly, b), gpb_poly_pt(poly, c)) > 1e-12f64 {
+            out.push([a, b, c])
+        }
+    }
+    out
+}
+
+priv fn gpb_signed_area_2d(ring: [(u64, math.Vec2)]) -> f32 {
+    let n = ring.len()
+    let a = 0.0f32
+    let i = 0u64
+    while i < n {
+        let p = ring[i].1
+        let q = ring[(i + 1u64) % n].1
+        a += p.x * q.y - q.x * p.y
+        i += 1u64
+    }
+    0.5f32 * a
+}
+
+priv fn gpb_point_in_ring_2d(pt: math.Vec2, ring: [(u64, math.Vec2)]) -> bool {
+    let inside = false
+    let n = ring.len()
+    if n == 0u64 {
+        return false
+    }
+    let j = n - 1u64
+    let i = 0u64
+    while i < n {
+        let pi = ring[i].1
+        let pj = ring[j].1
+        if (pi.y > pt.y) != (pj.y > pt.y) {
+            let x_int = (pj.x - pi.x) * (pt.y - pi.y) / (pj.y - pi.y) + pi.x
+            if pt.x < x_int {
+                inside = !inside
+            }
+        }
+        j = i
+        i += 1u64
+    }
+    inside
+}
+
+priv fn gpb_bridge_hole_into_outer(move outer: Vec<(u64, math.Vec2)>, hole: [(u64, math.Vec2)]) -> Vec<(u64, math.Vec2)> {
+    if outer.is_empty() || hole.is_empty() {
+        return outer
+    }
+    let h_idx = 0u64
+    let hi: u64 = 1u64
+    while hi < hole.len() {
+        let cmp = gpb_total_cmp_f32(hole[hi].1.x, hole[h_idx].1.x)
+        if cmp == Ordering.Greater || cmp == Ordering.Equal {
+            h_idx = hi
+        }
+        hi += 1u64
+    }
+    let m = hole[h_idx].1
+    let n = outer.len()
+    let best_x = std.f32.INFINITY
+    let best_edge: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        let a = outer[i].1
+        let b = outer[(i + 1u64) % n].1
+        if (a.y <= m.y && b.y >= m.y) || (b.y <= m.y && a.y >= m.y) {
+            if std.f32.abs(b.y - a.y) < 1e-12f32 {
+                i += 1u64
+                continue
+            }
+            let t = (m.y - a.y) / (b.y - a.y)
+            let x = a.x + t * (b.x - a.x)
+            if x >= m.x - 1e-6f32 && x < best_x {
+                best_x = x
+                best_edge = .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    let ei = match best_edge {
+        .Some(v) => v
+        .None => return outer
+    }
+    let a = outer[ei].1
+    let b = outer[(ei + 1u64) % n].1
+    let p_idx0 = if a.x >= b.x { ei } else { (ei + 1u64) % n }
+    let isect = math.Vec2.new(best_x, m.y)
+    let p = outer[p_idx0].1
+
+    let min_tan = std.f32.INFINITY
+    let p_idx = p_idx0
+    let i: u64 = 0u64
+    while i < outer.len() {
+        let r = outer[i].1
+        let skip = i == p_idx0 || r.x < m.x || r.x > p.x
+        if !skip {
+            if gpb_point_in_tri_2d(r, m, isect, p) {
+                let tan = std.f32.abs(r.y - m.y) / std.f32.max(r.x - m.x, 1e-9f32)
+                if tan < min_tan {
+                    min_tan = tan
+                    p_idx = i
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    let spliced = Vec.with_capacity<(u64, math.Vec2)>(outer.len() + hole.len() + 2u64)
+    let k1: u64 = 0u64
+    while k1 <= p_idx {
+        let pr = outer[k1]
+        spliced.push((pr.0, pr.1))
+        k1 += 1u64
+    }
+    let k2: u64 = 0u64
+    while k2 <= hole.len() {
+        let pr = hole[(h_idx + k2) % hole.len()]
+        spliced.push((pr.0, pr.1))
+        k2 += 1u64
+    }
+    let k3: u64 = p_idx
+    while k3 < outer.len() {
+        let pr = outer[k3]
+        spliced.push((pr.0, pr.1))
+        k3 += 1u64
+    }
+    spliced
+}
+
+priv fn gpb_edge_2d(u: math.Vec2, v: math.Vec2, w: math.Vec2) -> f32 {
+    (u.x - w.x) * (v.y - w.y) - (v.x - w.x) * (u.y - w.y)
+}
+
+priv fn gpb_point_in_tri_2d(p: math.Vec2, a: math.Vec2, b: math.Vec2, c: math.Vec2) -> bool {
+    let d1 = gpb_edge_2d(p, a, b)
+    let d2 = gpb_edge_2d(p, b, c)
+    let d3 = gpb_edge_2d(p, c, a)
+    let has_neg = d1 < 0.0f32 || d2 < 0.0f32 || d3 < 0.0f32
+    let has_pos = d1 > 0.0f32 || d2 > 0.0f32 || d3 > 0.0f32
+    !(has_neg && has_pos)
+}
+
+priv struct GpbStrokePt {
+    pos: math.Vec3
+    radius: f32
+    color: [f32; 4]
+    rotation: f32
+    miter_angle: f32
+    u: f32
+}
+
+priv fn gpb_emit_stroke(
+    d: ba_blend.GpDrawing,
+    curve: u64,
+    world_slice: [math.Vec3],
+    style: ba_blend.GpMaterialStyle,
+    layer_opacity: f32,
+    use_lights: bool,
+    blend_mode: ba_blend.GpBlendMode,
+    radius_world_scale: f32,
+    depth_offset: f32,
+    cam: CameraView,
+    mut out: LayerMesh,
+) {
+    if style.stroke_rgba[3] * layer_opacity <= 1e-6f32 {
+        return
+    }
+    let range = d.curve_range(curve)
+    let rstart = range.0
+    let rend = range.1
+    let u_scale = d.u_scales[curve]
+    let u_trans = d.u_translations[curve]
+    let mat_u_scale = if style.mode == ba_blend.GpMaterialMode.Line {
+        500.0f32 / std.f32.max(style.texture_pixsize, 1e-4f32)
+    } else {
+        1.0f32
+    }
+
+    let pts = Vec.with_capacity<GpbStrokePt>(rend - rstart)
+    let accum_len = 0.0f32
+    let all_opaque = true
+    let any_visible = false
+    let i: u64 = 0u64
+    while i < rend - rstart {
+        let p_idx = rstart + i
+        let pos = gpb_apply_depth_offset(world_slice[i], depth_offset, cam)
+        let radius = std.f32.max(d.radii[p_idx], 0.0f32) * radius_world_scale
+        let vc = if style.stroke_holdout {
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        } else {
+            d.vertex_colors[p_idx]
+        }
+        let rgb = mix_rgb(
+            [style.stroke_rgba[0], style.stroke_rgba[1], style.stroke_rgba[2]],
+            [vc[0], vc[1], vc[2]],
+            vc[3],
+        )
+        let alpha = std.f32.clamp(
+            style.stroke_rgba[3] * std.f32.clamp(d.opacities[p_idx], 0.0f32, 1.0f32) * layer_opacity,
+            0.0f32,
+            1.0f32,
+        )
+        if alpha > 1e-6f32 && radius > 1e-8f32 {
+            any_visible = true
+        }
+        if alpha < OPAQUE_EPS {
+            all_opaque = false
+        }
+        let dup = false
+        if pts.len() > 0u64 {
+            let last = pts.len() - 1u64
+            let dist = {
+                let prev = pts[last]
+                pos.sub(prev.pos).length()
+            }
+            if dist < 1e-7f32 {
+                let upos = {
+                    let prev = pts[last]
+                    prev.pos
+                }
+                let urad = {
+                    let prev = pts[last]
+                    std.f32.max(prev.radius, radius)
+                }
+                let ucolor = {
+                    let prev = pts[last]
+                    prev.color
+                }
+                let urot = {
+                    let prev = pts[last]
+                    prev.rotation
+                }
+                let umiter = {
+                    let prev = pts[last]
+                    prev.miter_angle
+                }
+                let uu = {
+                    let prev = pts[last]
+                    prev.u
+                }
+                let dst = pts.view_of_mut()
+                dst[last] = GpbStrokePt {
+                    pos: upos
+                    radius: urad
+                    color: ucolor
+                    rotation: urot
+                    miter_angle: umiter
+                    u: uu
+                }
+                dup = true
+            } else {
+                accum_len += dist
+            }
+        }
+        if dup {
+            i += 1u64
+            continue
+        }
+        pts.push(GpbStrokePt {
+            pos: pos
+            radius: radius
+            color: [rgb[0], rgb[1], rgb[2], alpha]
+            rotation: d.rotations[p_idx]
+            miter_angle: d.miter_angles[p_idx]
+            u: (accum_len * u_scale + u_trans) * mat_u_scale
+        })
+        i += 1u64
+    }
+    if !any_visible || pts.is_empty() {
+        return
+    }
+
+    let kind = GpShaderKind.Solid
+    let can_be_opaque = true
+    if style.stroke_style == ba_blend.GpStrokeStyle.Texture && style.stroke_image != 0u64 {
+        kind = GpShaderKind.Textured {
+            image_old: style.stroke_image
+            mix_tex_bits: canon_bits(1.0f32 - style.mix_stroke_factor)
+            clamp: false
+        }
+        can_be_opaque = false
+    }
+    let opaque = can_be_opaque && all_opaque && blend_mode == ba_blend.GpBlendMode.Regular
+    let shader_idx = out.intern_shader(GpShaderSpec.new(use_lights, opaque, blend_mode, kind))
+
+    let aspect = std.f32.clamp(d.aspect_ratios[curve], 0.01f32, 100.0f32)
+    if style.mode == ba_blend.GpMaterialMode.Dot || style.mode == ba_blend.GpMaterialMode.Square {
+        let is_dot = style.mode == ba_blend.GpMaterialMode.Dot
+        let pi: u64 = 0u64
+        while pi < pts.len() {
+            let pt = pts[pi]
+            if pt.radius > 1e-8f32 && pt.color[3] > 1e-6f32 {
+                gpb_emit_point_stamp(pt, is_dot, aspect, pt.rotation + style.alignment_rotation, cam, shader_idx, mut out)
+            }
+            pi += 1u64
+        }
+        return
+    }
+
+    let start_cap = d.start_caps[curve]
+    let end_cap = d.end_caps[curve]
+    if pts.len() == 1u64 {
+        gpb_emit_point_stamp(
+            pts[0u64],
+            start_cap == ba_blend.GpCapType.Round,
+            aspect,
+            pts[0u64].rotation,
+            cam,
+            shader_idx,
+            mut out,
+        )
+        return
+    }
+
+    let cyclic = d.cyclic[curve] && pts.len() > 2u64
+    if cyclic {
+        let last = pts.len() - 1u64
+        if pts[0u64].pos.sub(pts[last].pos).length() < 1e-7f32 {
+            let new_len = pts.len() - 1u64
+            pts.truncate(new_len)
+        }
+    }
+    cyclic = cyclic && pts.len() > 2u64
+    let n = pts.len()
+    let seg_count = if cyclic { n } else { n - 1u64 }
+
+    let seg_t = Vec.with_capacity<math.Vec3>(seg_count)
+    let seg_n = Vec.with_capacity<math.Vec3>(seg_count)
+    let seg_len = Vec.with_capacity<f32>(seg_count)
+    let seg_v = Vec.with_capacity<math.Vec3>(seg_count)
+    let s: u64 = 0u64
+    while s < seg_count {
+        let a = pts[s].pos
+        let b = pts[(s + 1u64) % n].pos
+        let delta = b.sub(a)
+        let len = delta.length()
+        let t = delta.div(math.Vec3.splat(std.f32.max(len, 1e-12f32)))
+        let v = cam.to_camera(a.add(b).scale(0.5f32))
+        let side0 = t.cross(v)
+        let side = if side0.length_sq() < 1e-10f32 {
+            let side1 = t.cross(cam.up)
+            if side1.length_sq() < 1e-10f32 {
+                cam.right
+            } else {
+                side1
+            }
+        } else {
+            side0
+        }
+        seg_t.push(t)
+        seg_n.push(gpb_normalize_or(side, cam.right))
+        seg_len.push(len)
+        seg_v.push(v)
+        s += 1u64
+    }
+
+    let start_l = Vec.filled<math.Vec3>(seg_count, math.Vec3.ZERO)
+    let start_r = Vec.filled<math.Vec3>(seg_count, math.Vec3.ZERO)
+    let end_l = Vec.filled<math.Vec3>(seg_count, math.Vec3.ZERO)
+    let end_r = Vec.filled<math.Vec3>(seg_count, math.Vec3.ZERO)
+    let s: u64 = 0u64
+    while s < seg_count {
+        let a = pts[s]
+        let b = pts[(s + 1u64) % n]
+        let an = seg_n[s]
+        {
+            let dst = start_l.view_of_mut()
+            dst[s] = a.pos.sub(an.scale(a.radius))
+        }
+        {
+            let dst = start_r.view_of_mut()
+            dst[s] = a.pos.add(an.scale(a.radius))
+        }
+        {
+            let dst = end_l.view_of_mut()
+            dst[s] = b.pos.sub(an.scale(b.radius))
+        }
+        {
+            let dst = end_r.view_of_mut()
+            dst[s] = b.pos.add(an.scale(b.radius))
+        }
+        s += 1u64
+    }
+
+    let join_start = if cyclic { 0u64 } else { 1u64 }
+    let join_end = if cyclic { n } else { n - 1u64 }
+    let i = join_start
+    while i < join_end {
+        let pt = pts[i]
+        let s0 = if i == 0u64 { seg_count - 1u64 } else { i - 1u64 }
+        let s1 = i % seg_count
+        if pt.radius > 1e-8f32 {
+            let v = cam.to_camera(pt.pos)
+            let t0 = seg_t[s0]
+            let t1 = seg_t[s1]
+            let n0 = seg_n[s0]
+            let n1 = seg_n[s1]
+            let turn = t0.cross(t1).dot(v)
+            let dot_n = std.f32.clamp(n0.dot(n1), -1.0f32, 1.0f32)
+            if dot_n <= 0.9999f32 {
+                let outer_sign = if turn >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+                let inner_sign = -outer_sign
+                let sum_n = n0.add(n1)
+                let anchor = pt.pos
+                let outer0 = pt.pos.add(n0.scale(outer_sign * pt.radius))
+                let outer1 = pt.pos.add(n1.scale(outer_sign * pt.radius))
+                if sum_n.length_sq() > 1e-6f32 {
+                    let m = gpb_normalize_or(sum_n, n0)
+                    let cos_half = std.f32.abs(m.dot(n0))
+                    let o0 = pt.pos.add(n0.scale(outer_sign * pt.radius))
+                    let o1 = pt.pos.add(n1.scale(outer_sign * pt.radius))
+                    outer0 = o0
+                    outer1 = o1
+                    if cos_half > 0.25f32 {
+                        let raw_len = pt.radius / cos_half
+                        let max_len = std.f32.hypot(0.5f32 * std.f32.min(seg_len[s0], seg_len[s1]), pt.radius)
+                        let inner_pt = pt.pos.add(m.scale(inner_sign * std.f32.min(raw_len, max_len)))
+                        if turn >= 0.0f32 {
+                            {
+                                let dst = end_l.view_of_mut()
+                                dst[s0] = inner_pt
+                            }
+                            {
+                                let dst = start_l.view_of_mut()
+                                dst[s1] = inner_pt
+                            }
+                        } else {
+                            {
+                                let dst = end_r.view_of_mut()
+                                dst[s0] = inner_pt
+                            }
+                            {
+                                let dst = start_r.view_of_mut()
+                                dst[s1] = inner_pt
+                            }
+                        }
+                        anchor = inner_pt
+                    }
+                }
+
+                let uv_outer = if turn >= 0.0f32 { 1.0f32 } else { 0.0f32 }
+                let same_anchor = anchor.x == pt.pos.x && anchor.y == pt.pos.y && anchor.z == pt.pos.z
+                let uv_anchor = if same_anchor { 0.5f32 } else { 1.0f32 - uv_outer }
+                let va = out.push_vert(anchor, v, pt.color, [pt.u, uv_anchor])
+
+                let angle = std.f32.acos(dot_n)
+                if pt.miter_angle <= 1e-4f32 {
+                    let steps_raw = std.f32.ceil(angle / (ba_core.PI_F32 / 8.0f32)).to_u64()
+                    let steps = if steps_raw < 1u64 { 1u64 } else if steps_raw > 16u64 { 16u64 } else { steps_raw }
+                    let d0 = n0.scale(outer_sign)
+                    let d1 = n1.scale(outer_sign)
+                    let sin_a = std.f32.sin(angle)
+                    let prev_v = out.push_vert(outer0, v, pt.color, [pt.u, uv_outer])
+                    let k: u64 = 1u64
+                    while k <= steps {
+                        let frac = k.to_f32() / steps.to_f32()
+                        let dir = if k == steps {
+                            d1
+                        } else if sin_a > 1e-4f32 {
+                            d0.scale(std.f32.sin((1.0f32 - frac) * angle))
+                                .add(d1.scale(std.f32.sin(frac * angle)))
+                                .div(math.Vec3.splat(sin_a))
+                        } else {
+                            gpb_normalize_or(math.Vec3.lerp(d0, d1, frac), d0)
+                        }
+                        let cur_p = pt.pos.add(dir.scale(pt.radius))
+                        let cur_v = out.push_vert(cur_p, v, pt.color, [pt.u, uv_outer])
+                        out.push_tri(va, prev_v, cur_v, v, shader_idx)
+                        prev_v = cur_v
+                        k += 1u64
+                    }
+                } else {
+                    let interior_angle = std.f32.acos(std.f32.clamp(t0.neg().dot(t1), -1.0f32, 1.0f32))
+                    let use_miter = pt.miter_angle < ba_core.PI_F32 - 1e-3f32
+                        && interior_angle >= pt.miter_angle
+                        && sum_n.length_sq() > 1e-6f32
+                    let v0 = out.push_vert(outer0, v, pt.color, [pt.u, uv_outer])
+                    let v1 = out.push_vert(outer1, v, pt.color, [pt.u, uv_outer])
+                    if use_miter {
+                        let m = gpb_normalize_or(sum_n, n0)
+                        let cos_half = std.f32.abs(m.dot(n0))
+                        if cos_half > 0.1f32 {
+                            let mp = pt.pos.add(m.scale(outer_sign * (pt.radius / cos_half)))
+                            let vm = out.push_vert(mp, v, pt.color, [pt.u, uv_outer])
+                            out.push_tri(va, v0, vm, v, shader_idx)
+                            out.push_tri(va, vm, v1, v, shader_idx)
+                        } else {
+                            out.push_tri(va, v0, v1, v, shader_idx)
+                        }
+                    } else {
+                        out.push_tri(va, v0, v1, v, shader_idx)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    let s: u64 = 0u64
+    while s < seg_count {
+        let a = pts[s]
+        let b = pts[(s + 1u64) % n]
+        if a.radius > 1e-8f32 || b.radius > 1e-8f32 {
+            let va_n = cam.to_camera(a.pos)
+            let vb_n = cam.to_camera(b.pos)
+            let u_b = if cyclic && s + 1u64 == n {
+                a.u + seg_len[s] * u_scale * mat_u_scale
+            } else {
+                b.u
+            }
+            let i0 = out.push_vert(start_l[s], va_n, a.color, [a.u, 0.0f32])
+            let i1 = out.push_vert(start_r[s], va_n, a.color, [a.u, 1.0f32])
+            let i2 = out.push_vert(end_r[s], vb_n, b.color, [u_b, 1.0f32])
+            let i3 = out.push_vert(end_l[s], vb_n, b.color, [u_b, 0.0f32])
+            let v = seg_v[s]
+            out.push_tri(i0, i1, i2, v, shader_idx)
+            out.push_tri(i0, i2, i3, v, shader_idx)
+        }
+        s += 1u64
+    }
+
+    if !cyclic {
+        if start_cap == ba_blend.GpCapType.Round && pts[0u64].radius > 1e-8f32 {
+            gpb_emit_round_cap(pts[0u64], seg_t[0u64].neg(), seg_n[0u64], cam, shader_idx, mut out)
+        }
+        let last = n - 1u64
+        if end_cap == ba_blend.GpCapType.Round && pts[last].radius > 1e-8f32 {
+            gpb_emit_round_cap(
+                pts[last],
+                seg_t[seg_count - 1u64],
+                seg_n[seg_count - 1u64],
+                cam,
+                shader_idx,
+                mut out,
+            )
+        }
+    }
+}
+
+priv fn gpb_emit_round_cap(
+    pt: GpbStrokePt,
+    out_dir: math.Vec3,
+    side: math.Vec3,
+    cam: CameraView,
+    shader_idx: u64,
+    mut out: LayerMesh,
+) {
+    let v = cam.to_camera(pt.pos)
+    let fwd0 = gpb_normalize_or(v.cross(side), out_dir)
+    let fwd = if fwd0.dot(out_dir) >= 0.0f32 { fwd0 } else { fwd0.neg() }
+    let center = out.push_vert(pt.pos, v, pt.color, [pt.u, 0.5f32])
+    let prev = out.push_vert(pt.pos.sub(side.scale(pt.radius)), v, pt.color, [pt.u, 0.0f32])
+    let k: u64 = 1u64
+    while k <= CAP_SEGMENTS {
+        let theta = ba_core.PI_F32 * (k.to_f32() / CAP_SEGMENTS.to_f32())
+        let (s, c) = std.f32.sin_cos(theta)
+        let dir = side.neg().scale(c).add(fwd.scale(s))
+        let uv_v = 0.5f32 - 0.5f32 * c
+        let cur = out.push_vert(pt.pos.add(dir.scale(pt.radius)), v, pt.color, [pt.u, uv_v])
+        out.push_tri(center, prev, cur, v, shader_idx)
+        prev = cur
+        k += 1u64
+    }
+}
+
+priv fn gpb_emit_point_stamp(
+    pt: GpbStrokePt,
+    is_dot: bool,
+    aspect: f32,
+    angle: f32,
+    cam: CameraView,
+    shader_idx: u64,
+    mut out: LayerMesh,
+) {
+    let v = cam.to_camera(pt.pos)
+    let base_r = gpb_normalize_or(cam.up.cross(v), cam.right)
+    let base_u = gpb_normalize_or(v.cross(base_r), cam.up)
+    let (s, c) = std.f32.sin_cos(angle)
+    let rx = base_r.scale(c).add(base_u.scale(s)).scale(pt.radius)
+    let ry = base_r.scale(-s).add(base_u.scale(c)).scale(pt.radius / std.f32.max(aspect, 0.01f32))
+    if is_dot {
+        let center = out.push_vert(pt.pos, v, pt.color, [0.5f32, 0.5f32])
+        let ring = Vec.with_capacity<u32>(DOT_SEGMENTS)
+        let k: u64 = 0u64
+        while k < DOT_SEGMENTS {
+            let a = ba_core.TAU_F32 * (k.to_f32() / DOT_SEGMENTS.to_f32())
+            let (sa, ca) = std.f32.sin_cos(a)
+            let p = pt.pos.add(rx.scale(ca)).add(ry.scale(sa))
+            ring.push(out.push_vert(p, v, pt.color, [0.5f32 + 0.5f32 * ca, 0.5f32 + 0.5f32 * sa]))
+            k += 1u64
+        }
+        let k: u64 = 0u64
+        while k < DOT_SEGMENTS {
+            out.push_tri(center, ring[k], ring[(k + 1u64) % DOT_SEGMENTS], v, shader_idx)
+            k += 1u64
+        }
+    } else {
+        let i0 = out.push_vert(pt.pos.sub(rx).sub(ry), v, pt.color, [0.0f32, 0.0f32])
+        let i1 = out.push_vert(pt.pos.add(rx).sub(ry), v, pt.color, [1.0f32, 0.0f32])
+        let i2 = out.push_vert(pt.pos.add(rx).add(ry), v, pt.color, [1.0f32, 1.0f32])
+        let i3 = out.push_vert(pt.pos.sub(rx).add(ry), v, pt.color, [0.0f32, 1.0f32])
+        out.push_tri(i0, i1, i2, v, shader_idx)
+        out.push_tri(i0, i2, i3, v, shader_idx)
+    }
+}
+
+pub fn curve_plane_normal(pts: [[f32; 3]]) -> math.Vec3 {
+    if pts.len() >= 3u64 {
+        let o = ba_core.v3_arr(pts[0u64])
+        let n = math.Vec3.ZERO
+        let i: u64 = 1u64
+        while i + 1u64 < pts.len() {
+            let va = ba_core.v3_arr(pts[i]).sub(o)
+            let vb = ba_core.v3_arr(pts[i + 1u64]).sub(o)
+            n = n.add(va.cross(vb))
+            i += 1u64
+        }
+        if n.length_sq() > 1e-12f32 {
+            return gpb_normalize_or(n, math.Vec3.NEG_Y)
+        }
+    }
+    if pts.len() >= 2u64 {
+        let delta = ba_core.v3_arr(pts[pts.len() - 1u64]).sub(ba_core.v3_arr(pts[0u64]))
+        let t = gpb_normalize_or(delta, math.Vec3.X)
+        if std.f32.abs(t.y) < 0.9f32 {
+            return math.Vec3.NEG_Y
+        }
+        return math.Vec3.Z
+    }
+    math.Vec3.NEG_Y
+}
+
+// --- Deterministic Blender-style hashes ---
+
+@overflow(wrap)
+pub fn bli_hash_string(s: str) -> u32 {
+    let h: u32 = 5381u32
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        h = h * 33u32 + b.to_u32()
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+pub fn bli_hash_int_01(k0: u32) -> f32 {
+    let k = k0
+    k = (k + (k << 15u32)) ^ 0xffff_ffffu32
+    k = k ^ (k >> 12u32)
+    k = k + (k << 2u32)
+    k = k ^ (k >> 4u32)
+    k = k * 2057u32
+    k = k ^ (k >> 16u32)
+    (k.to_f64() / 4_294_967_296.0f64).to_f32()
+}
+
+priv fn gpb_halton(index0: u32, base: u32) -> f64 {
+    let index = index0
+    let f = 1.0f64
+    let r = 0.0f64
+    let b = base.to_f64()
+    while index > 0u32 {
+        f = f / b
+        r = r + f * (index % base).to_f64()
+        index = index / base
+    }
+    r
+}
+
+pub fn halton_3d(index: u32) -> [f64; 3] {
+    [gpb_halton(index, 2u32), gpb_halton(index, 3u32), gpb_halton(index, 7u32)]
+}
+
+// --- Cycles shader graph construction ---
+
+priv struct GpbGraphBuilder {
+    nodes: Vec<(u32, ba_scene_graph.ShaderNode)>
+    links: Vec<ba_scene_graph.ShaderLink>
+    next_id: u32
+}
+
+priv fn gpb_gb_add(mut b: GpbGraphBuilder, ty: str, move params: Map<str, ba_scene_graph.ShaderValue>) -> u32 {
+    let id = b.next_id
+    b.next_id = ba_core.wrap_add_u32(b.next_id, 1u32)
+    let node = ba_scene_graph.ShaderNode { ty: ty.clone(), params: move params }
+    b.nodes.push((id, node))
+    id
+}
+
+priv fn gpb_gb_link(mut b: GpbGraphBuilder, src: u32, out_name: str, dst: u32, inlet: str) {
+    let link = ba_scene_graph.ShaderLink {
+        src: src
+        out: out_name.clone()
+        dst: dst
+        inlet: inlet.clone()
+    }
+    b.links.push(link)
+}
+
+priv fn gpb_gb_finish(move b: GpbGraphBuilder) -> ba_scene_graph.MaterialGraph {
+    ba_scene_graph.MaterialGraph { nodes: move b.nodes, links: move b.links }
+}
+
+pub fn build_gp_shader(
+    blend: ba_blend.Blend,
+    dir: str,
+    mut scene: ba_scene_graph.Scene,
+    spec: GpShaderSpec,
+    mut warnings: Vec<str>,
+) -> Result<ba_scene_graph.MaterialGraph, ba_core.Error> needs { std.sys.Fs } {
+    let gb = GpbGraphBuilder {
+        nodes: Vec.new<(u32, ba_scene_graph.ShaderNode)>()
+        links: Vec.new<ba_scene_graph.ShaderLink>()
+        next_id: 1u32
+    }
+
+    let p = Map.new<str, ba_scene_graph.ShaderValue>()
+    p.insert("attribute", ba_scene_graph.ShaderValue.Str(GP_COLOR_ATTR.clone()))
+    let attr = gpb_gb_add(mut gb, "attribute", move p)
+    let col_src_id: u32 = attr
+    let col_src_out: str = "color"
+    let alpha_src_id: u32 = attr
+    let alpha_src_out: str = "alpha"
+
+    let kind = spec.kind.clone()
+    match kind {
+        .Solid => {}
+        .Textured { image_old, mix_tex_bits, clamp } => {
+            match ba_core.blend_bridge.image.texture(blend, dir, image_old, mut scene.assets) {
+                .Ok(hash) => {
+                    let space_raw: str = match blend.get(image_old) {
+                        .Some(v) => v.string("colorspace_settings.name")
+                        .None => ""
+                    }
+                    let space: str = if space_raw == "" {
+                        "sRGB"
+                    } else if space_raw == "Non-Color" || space_raw == "Non-Colour" || space_raw == "Non-Color Data" {
+                        "Non-Color"
+                    } else if space_raw == "Linear" {
+                        "Linear Rec.709"
+                    } else {
+                        space_raw.clone()
+                    }
+                    let alpha_sel: i64 = match blend.get(image_old) {
+                        .Some(v) => v.int("alpha_mode")
+                        .None => -1i64
+                    }
+                    let alpha_type: str = if alpha_sel == 0i64 {
+                        "straight"
+                    } else if alpha_sel == 1i64 {
+                        "premul"
+                    } else {
+                        "auto"
+                    }
+                    let p_tc = Map.new<str, ba_scene_graph.ShaderValue>()
+                    let tc = gpb_gb_add(mut gb, "texture_coordinate", move p_tc)
+                    let ext: str = if clamp { "clamp" } else { "periodic" }
+                    let p_tex = Map.new<str, ba_scene_graph.ShaderValue>()
+                    p_tex.insert("filename", ba_scene_graph.ShaderValue.Asset(hash))
+                    p_tex.insert("colorspace", ba_scene_graph.ShaderValue.Str(space.clone()))
+                    p_tex.insert("alpha_type", ba_scene_graph.ShaderValue.Enum(alpha_type.clone()))
+                    p_tex.insert("extension", ba_scene_graph.ShaderValue.Enum(ext.clone()))
+                    let tex = gpb_gb_add(mut gb, "image_texture", move p_tex)
+                    gpb_gb_link(mut gb, tc, "UV", tex, "vector")
+                    let mix_tex = std.f32.clamp(std.f32.from_bits(mix_tex_bits), 0.0f32, 1.0f32)
+                    let p_mix = Map.new<str, ba_scene_graph.ShaderValue>()
+                    p_mix.insert("blend_type", ba_scene_graph.ShaderValue.Enum("mix"))
+                    p_mix.insert("fac", ba_scene_graph.ShaderValue.F32(mix_tex))
+                    p_mix.insert("use_clamp", ba_scene_graph.ShaderValue.Bool(true))
+                    let mix_c = gpb_gb_add(mut gb, "mix_color", move p_mix)
+                    gpb_gb_link(mut gb, col_src_id, col_src_out, mix_c, "a")
+                    gpb_gb_link(mut gb, tex, "color", mix_c, "b")
+                    let p_mul = Map.new<str, ba_scene_graph.ShaderValue>()
+                    p_mul.insert("math_type", ba_scene_graph.ShaderValue.Enum("multiply"))
+                    p_mul.insert("use_clamp", ba_scene_graph.ShaderValue.Bool(true))
+                    let mul_a = gpb_gb_add(mut gb, "math", move p_mul)
+                    gpb_gb_link(mut gb, alpha_src_id, alpha_src_out, mul_a, "value1")
+                    gpb_gb_link(mut gb, tex, "alpha", mul_a, "value2")
+                    col_src_id = mix_c
+                    col_src_out = "color"
+                    alpha_src_id = mul_a
+                    alpha_src_out = "value"
+                }
+                .Err(err) => {
+                    warnings.push("Grease Pencil texture image ${image_old} failed to load: ${ba_core.Error.format(err)}")
+                }
+            }
+        }
+        .Gradient { radial, ramp: band } => {
+            let p_tc = Map.new<str, ba_scene_graph.ShaderValue>()
+            let tc = gpb_gb_add(mut gb, "texture_coordinate", move p_tc)
+            let fac_id: u32 = 0u32
+            let fac_out: str = ""
+            if radial {
+                let p_ma = Map.new<str, ba_scene_graph.ShaderValue>()
+                p_ma.insert("math_type", ba_scene_graph.ShaderValue.Enum("multiply_add"))
+                p_ma.insert("vector2", ba_scene_graph.ShaderValue.F3([2.0f32, 2.0f32, 0.0f32]))
+                p_ma.insert("vector3", ba_scene_graph.ShaderValue.F3([-1.0f32, -1.0f32, 0.0f32]))
+                let ma = gpb_gb_add(mut gb, "vector_math", move p_ma)
+                gpb_gb_link(mut gb, tc, "UV", ma, "vector1")
+                let p_len = Map.new<str, ba_scene_graph.ShaderValue>()
+                p_len.insert("math_type", ba_scene_graph.ShaderValue.Enum("length"))
+                let len_n = gpb_gb_add(mut gb, "vector_math", move p_len)
+                gpb_gb_link(mut gb, ma, "vector", len_n, "vector1")
+                let p_cl = Map.new<str, ba_scene_graph.ShaderValue>()
+                p_cl.insert("math_type", ba_scene_graph.ShaderValue.Enum("minimum"))
+                p_cl.insert("value2", ba_scene_graph.ShaderValue.F32(1.0f32))
+                p_cl.insert("use_clamp", ba_scene_graph.ShaderValue.Bool(true))
+                let cl = gpb_gb_add(mut gb, "math", move p_cl)
+                gpb_gb_link(mut gb, len_n, "value", cl, "value1")
+                fac_id = cl
+                fac_out = "value"
+            } else {
+                let p_grad = Map.new<str, ba_scene_graph.ShaderValue>()
+                p_grad.insert("gradient_type", ba_scene_graph.ShaderValue.Enum("linear"))
+                let grad = gpb_gb_add(mut gb, "gradient_texture", move p_grad)
+                gpb_gb_link(mut gb, tc, "UV", grad, "vector")
+                fac_id = grad
+                fac_out = "fac"
+            }
+            let ramp_val = ba_core.blend_bridge.ramp.ramp(mut scene, band)?
+            let p_rr = Map.new<str, ba_scene_graph.ShaderValue>()
+            p_rr.insert("color_ramp", ramp_val)
+            p_rr.insert("interpolate", ba_scene_graph.ShaderValue.Bool(ba_core.blend_bridge.ramp.interpolate(band)))
+            let rr = gpb_gb_add(mut gb, "rgb_ramp", move p_rr)
+            gpb_gb_link(mut gb, fac_id, fac_out, rr, "fac")
+            let p_mul = Map.new<str, ba_scene_graph.ShaderValue>()
+            p_mul.insert("math_type", ba_scene_graph.ShaderValue.Enum("multiply"))
+            p_mul.insert("use_clamp", ba_scene_graph.ShaderValue.Bool(true))
+            let mul_a = gpb_gb_add(mut gb, "math", move p_mul)
+            gpb_gb_link(mut gb, alpha_src_id, alpha_src_out, mul_a, "value1")
+            gpb_gb_link(mut gb, rr, "alpha", mul_a, "value2")
+            col_src_id = rr
+            col_src_out = "color"
+            alpha_src_id = mul_a
+            alpha_src_out = "value"
+        }
+    }
+
+    if spec.blend_mode == ba_blend.GpBlendMode.Add && !spec.use_lights {
+        let p_em = Map.new<str, ba_scene_graph.ShaderValue>()
+        let em = gpb_gb_add(mut gb, "emission", move p_em)
+        gpb_gb_link(mut gb, col_src_id, col_src_out, em, "color")
+        gpb_gb_link(mut gb, alpha_src_id, alpha_src_out, em, "strength")
+        let p_tr = Map.new<str, ba_scene_graph.ShaderValue>()
+        p_tr.insert("color", ba_scene_graph.ShaderValue.F3([1.0f32, 1.0f32, 1.0f32]))
+        let tr = gpb_gb_add(mut gb, "transparent_bsdf", move p_tr)
+        let p_add = Map.new<str, ba_scene_graph.ShaderValue>()
+        let add = gpb_gb_add(mut gb, "add_closure", move p_add)
+        gpb_gb_link(mut gb, tr, "BSDF", add, "closure1")
+        gpb_gb_link(mut gb, em, "emission", add, "closure2")
+        gpb_gb_link(mut gb, add, "closure", 0u32, "surface")
+    } else if spec.blend_mode == ba_blend.GpBlendMode.Multiply && !spec.use_lights {
+        let p_mix = Map.new<str, ba_scene_graph.ShaderValue>()
+        p_mix.insert("blend_type", ba_scene_graph.ShaderValue.Enum("mix"))
+        p_mix.insert("a", ba_scene_graph.ShaderValue.F3([1.0f32, 1.0f32, 1.0f32]))
+        p_mix.insert("use_clamp", ba_scene_graph.ShaderValue.Bool(true))
+        let mix_c = gpb_gb_add(mut gb, "mix_color", move p_mix)
+        gpb_gb_link(mut gb, col_src_id, col_src_out, mix_c, "b")
+        gpb_gb_link(mut gb, alpha_src_id, alpha_src_out, mix_c, "fac")
+        let p_tr = Map.new<str, ba_scene_graph.ShaderValue>()
+        let tr = gpb_gb_add(mut gb, "transparent_bsdf", move p_tr)
+        gpb_gb_link(mut gb, mix_c, "result", tr, "color")
+        gpb_gb_link(mut gb, tr, "BSDF", 0u32, "surface")
+    } else {
+        let surf_id: u32 = 0u32
+        let surf_out: str = ""
+        if spec.use_lights {
+            let p_diff = Map.new<str, ba_scene_graph.ShaderValue>()
+            p_diff.insert("roughness", ba_scene_graph.ShaderValue.F32(0.0f32))
+            let diff = gpb_gb_add(mut gb, "diffuse_bsdf", move p_diff)
+            gpb_gb_link(mut gb, col_src_id, col_src_out, diff, "color")
+            surf_id = diff
+            surf_out = "BSDF"
+        } else {
+            let p_em = Map.new<str, ba_scene_graph.ShaderValue>()
+            p_em.insert("strength", ba_scene_graph.ShaderValue.F32(1.0f32))
+            let em = gpb_gb_add(mut gb, "emission", move p_em)
+            gpb_gb_link(mut gb, col_src_id, col_src_out, em, "color")
+            surf_id = em
+            surf_out = "emission"
+        }
+        if spec.opaque {
+            gpb_gb_link(mut gb, surf_id, surf_out, 0u32, "surface")
+        } else {
+            let p_tr = Map.new<str, ba_scene_graph.ShaderValue>()
+            p_tr.insert("color", ba_scene_graph.ShaderValue.F3([1.0f32, 1.0f32, 1.0f32]))
+            let tr = gpb_gb_add(mut gb, "transparent_bsdf", move p_tr)
+            let p_mix = Map.new<str, ba_scene_graph.ShaderValue>()
+            let mix = gpb_gb_add(mut gb, "mix_closure", move p_mix)
+            gpb_gb_link(mut gb, tr, "BSDF", mix, "closure1")
+            gpb_gb_link(mut gb, surf_id, surf_out, mix, "closure2")
+            gpb_gb_link(mut gb, alpha_src_id, alpha_src_out, mix, "fac")
+            gpb_gb_link(mut gb, mix, "closure", 0u32, "surface")
+        }
+    }
+
+    .Ok(gpb_gb_finish(move gb))
+}

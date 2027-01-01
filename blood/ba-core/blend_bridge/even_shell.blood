@@ -1,0 +1,318 @@
+//! CPU evaluation of Solidify's even-thickness mode (MOD_SOLIDIFY_EVEN).
+//!
+//! Matches Blender's MOD_solidify_extrude.cc even-offset angle weighting while
+//! reusing the engine Solidify pass for topology, rim, materials and UVs.
+namespace ba_core.blend_bridge.even_shell
+
+const SMALL_NUMBER: f32 = 1e-8f32
+
+priv fn normalize(v: math.Vec3) -> math.Vec3 {
+    let d = math.Vec3.dot(v, v)
+    if d > 1e-35f32 {
+        return v.scale(1.0f32 / std.f32.sqrt(d))
+    }
+    math.Vec3.ZERO
+}
+
+priv fn safe_asinf(a: f32) -> f32 {
+    std.f32.asin(std.f32.clamp(a, -1.0f32, 1.0f32))
+}
+
+priv fn safe_acos_approx(x: f32) -> f32 {
+    let f = std.f32.abs(x)
+    let m = if f < 1.0f32 { 1.0f32 - (1.0f32 - f) } else { 1.0f32 }
+    let a = std.f32.sqrt(1.0f32 - m)
+        * (ba_core.FRAC_PI_2_F32
+            + m * (-0.213_300_99f32 + m * (0.077_980_48f32 + m * -0.021_640_95f32)))
+    if x < 0.0f32 { std.f32.PI - a } else { a }
+}
+
+priv fn angle_normalized(a: math.Vec3, b: math.Vec3) -> f32 {
+    if math.Vec3.dot(a, b) >= 0.0f32 {
+        2.0f32 * safe_asinf(math.Vec3.sub(a, b).length() * 0.5f32)
+    } else {
+        std.f32.PI - 2.0f32 * safe_asinf(math.Vec3.add(a, b).length() * 0.5f32)
+    }
+}
+
+priv fn newell_normal(points: [math.Vec3], face: [u32]) -> math.Vec3 {
+    let n = math.Vec3.ZERO
+    if face.is_empty() {
+        return math.Vec3.Z
+    }
+    let last = face[face.len() - 1u64]
+    let prev0 = points[last.to_u64()]
+    let prev = prev0
+    let i = 0u64
+    while i < face.len() {
+        let index = face[i]
+        let curr = points[index.to_u64()]
+        n.x += (prev.y - curr.y) * (prev.z + curr.z)
+        n.y += (prev.z - curr.z) * (prev.x + curr.x)
+        n.z += (prev.x - curr.x) * (prev.y + curr.y)
+        prev = curr
+        i += 1u64
+    }
+    let nn = normalize(n)
+    if nn == math.Vec3.ZERO { math.Vec3.Z } else { nn }
+}
+
+priv fn vertex_normals(
+    points: [math.Vec3],
+    topology: ba_core.geonodes.Topology,
+    face_normals: [math.Vec3],
+) -> Vec<math.Vec3> {
+    let normals = Vec.filled<math.Vec3>(points.len(), math.Vec3.ZERO)
+    let incident = Vec.filled<bool>(points.len(), false)
+    let faces = topology.faces()
+    let face_index = 0u64
+    while face_index < faces.len() {
+        let face = faces[face_index]
+        let normal = face_normals[face_index]
+        let len = face.len()
+        let i = 0u64
+        while i < len {
+            let v = face[i].to_u64()
+            let prev = face[(i + len - 1u64) % len].to_u64()
+            let next = face[(i + 1u64) % len].to_u64()
+            let dir_prev = normalize(math.Vec3.sub(points[prev], points[v]))
+            let dir_next = normalize(math.Vec3.sub(points[next], points[v]))
+            let factor = safe_acos_approx(math.Vec3.dot(dir_prev, dir_next))
+            normals[v] = normals[v].add(normal.scale(factor))
+            incident[v] = true
+            i += 1u64
+        }
+        face_index += 1u64
+    }
+    let j = 0u64
+    while j < normals.len() {
+        normals[j] = if incident[j] {
+            normalize(normals[j])
+        } else {
+            normalize(points[j])
+        }
+        j += 1u64
+    }
+    normals
+}
+
+priv struct QualityEdge {
+    key: ba_core.U32Pair
+    sum: math.Vec3
+    count: u64
+}
+
+// Blender's high quality solidify normal sums edge bisectors weighted
+// by the fold angle. Coplanar interior edges contribute nothing; an
+// open edge contributes its sole face normal. Preserve edge encounter
+// order so that cancellation does not depend on the hash seed.
+priv fn quality_normals(
+    topo: ba_core.geonodes.Topology,
+    faces: [math.Vec3],
+    mut normals: [math.Vec3],
+) {
+    let indices: Map<ba_core.U32Pair, u64> = Map.new<ba_core.U32Pair, u64>()
+    let edges = Vec.new<QualityEdge>()
+    let topo_faces = topo.faces()
+    let limit = if topo_faces.len() < faces.len() { topo_faces.len() } else { faces.len() }
+    let fi = 0u64
+    while fi < limit {
+        let face = topo_faces[fi]
+        let normal = faces[fi]
+        let len = face.len()
+        let ci = 0u64
+        while ci < len {
+            let a = face[ci]
+            let b = face[(ci + 1u64) % len]
+            let lo = if a < b { a } else { b }
+            let hi = if a < b { b } else { a }
+            let edge_key = ba_core.U32Pair { a: lo, b: hi }
+            let idx_opt = indices.lookup(edge_key)
+            let idx = match idx_opt {
+                .Some(v) => v,
+                .None => {
+                    let new_idx = edges.len()
+                    edges.push(QualityEdge { key: edge_key, sum: math.Vec3.ZERO, count: 0u64 })
+                    indices.insert(edge_key, new_idx)
+                    new_idx
+                }
+            }
+            edges[idx].sum = edges[idx].sum.add(normal)
+            edges[idx].count += 1u64
+            ci += 1u64
+        }
+        fi += 1u64
+    }
+    let weighted = Vec.filled<math.Vec3>(normals.len(), math.Vec3.ZERO)
+    let ei = 0u64
+    while ei < edges.len() {
+        let count = edges[ei].count
+        let sum = edges[ei].sum
+        if count == 1u64 {
+            let value = sum
+            weighted[edges[ei].key.a.to_u64()] = weighted[edges[ei].key.a.to_u64()].add(value)
+            weighted[edges[ei].key.b.to_u64()] = weighted[edges[ei].key.b.to_u64()].add(value)
+        } else if count == 2u64 {
+            let angle = 2.0f32 * std.f32.INV_PI * std.f32.acos(std.f32.min(0.5f32 * sum.length(), 1.0f32))
+            let value = normalize(sum).scale(angle)
+            weighted[edges[ei].key.a.to_u64()] = weighted[edges[ei].key.a.to_u64()].add(value)
+            weighted[edges[ei].key.b.to_u64()] = weighted[edges[ei].key.b.to_u64()].add(value)
+        }
+        ei += 1u64
+    }
+    let i = 0u64
+    while i < normals.len() {
+        let n_opt = math.Vec3.try_normalize(weighted[i])
+        if n_opt is .Some(n) {
+            normals[i] = n
+        }
+        i += 1u64
+    }
+}
+
+priv fn shell_distance(a: math.Vec3, b: math.Vec3) -> f32 {
+    let angle_cos = std.f32.abs(math.Vec3.dot(a, b))
+    if angle_cos < SMALL_NUMBER {
+        1.0f32
+    } else {
+        1.0f32 / angle_cos
+    }
+}
+
+pub fn apply(
+    engine: ba_core.geonodes.Engine,
+    cage: ba_core.geonodes.Mesh,
+    op: ba_core.geonodes.Solidify,
+) -> Result<ba_core.geonodes.Mesh, ba_core.Error> {
+    apply_with_flip(engine, cage, op, false)
+}
+
+pub fn apply_with_flip(
+    engine: ba_core.geonodes.Engine,
+    cage: ba_core.geonodes.Mesh,
+    op: ba_core.geonodes.Solidify,
+    flip: bool,
+) -> Result<ba_core.geonodes.Mesh, ba_core.Error> {
+    offset_shell(engine, cage, op, flip, true, false)
+}
+
+pub fn offset_shell(
+    engine: ba_core.geonodes.Engine,
+    cage: ba_core.geonodes.Mesh,
+    op: ba_core.geonodes.Solidify,
+    flip: bool,
+    even: bool,
+    quality: bool,
+) -> Result<ba_core.geonodes.Mesh, ba_core.Error> {
+    let base = if flip {
+        ba_core.geonodes.Solidify.apply_flipped(op, engine, cage)?
+    } else {
+        ba_core.geonodes.Solidify.apply(op, engine, cage)?
+    }
+    let v = cage.vertex_count()
+    if v == 0u64 {
+        return .Ok(base)
+    }
+    ba_core.ensure(
+        v <= std.u64.MAX / 2u64 && base.vertex_count() == v * 2u64,
+        "solidify vertex count mismatch"
+    )?
+    let positions = ba_core.geonodes.Engine.download(engine, cage.positions)?
+    ba_core.ensure(positions.len() == v, "positions length mismatch")?
+    let points = Vec.with_capacity<math.Vec3>(positions.len())
+    let pi = 0u64
+    while pi < positions.len() {
+        points.push(positions[pi].truncate())
+        pi += 1u64
+    }
+
+    let ofs_orig = -(((-op.offset + 1.0f32) * 0.5f32) * op.thickness)
+    let ofs_new = op.thickness + ofs_orig
+    ba_core.ensure(
+        std.f32.is_finite(ofs_orig) && std.f32.is_finite(ofs_new),
+        "solidify shell offset overflow"
+    )?
+
+    let topology_faces = cage.topology.faces()
+    let face_normals = Vec.with_capacity<math.Vec3>(topology_faces.len())
+    let fni = 0u64
+    while fni < topology_faces.len() {
+        face_normals.push(newell_normal(points.view_of(), topology_faces[fni].view_of()))
+        fni += 1u64
+    }
+    let vert_normals = vertex_normals(points.view_of(), cage.topology, face_normals.view_of())
+    if quality {
+        quality_normals(cage.topology, face_normals.view_of(), mut vert_normals)
+    }
+
+    let scales: Vec<f32> = if !even {
+        Vec.filled<f32>(v, 1.0f32)
+    } else {
+        let vert_angles = Vec.filled<f32>(v, 0.0f32)
+        let vert_accum = Vec.filled<f32>(v, 0.0f32)
+        let faces = cage.topology.faces()
+        let face_index = 0u64
+        while face_index < faces.len() {
+            let face = faces[face_index]
+            let face_normal = face_normals[face_index]
+            let len = face.len()
+            ba_core.ensure(len >= 3u64, "invalid solidify face")?
+            let i_curr = len - 1u64
+            let i_next = 0u64
+            let nor_prev = normalize(
+                math.Vec3.sub(points[face[i_curr - 1u64].to_u64()], points[face[i_curr].to_u64()])
+            )
+            while i_next < len {
+                let nor_next = normalize(
+                    math.Vec3.sub(points[face[i_curr].to_u64()], points[face[i_next].to_u64()])
+                )
+                let angle = std.f32.max(angle_normalized(nor_prev, nor_next), std.f32.EPSILON)
+                let vidx = face[i_curr].to_u64()
+                vert_accum[vidx] += angle
+                vert_angles[vidx] += shell_distance(vert_normals[vidx], face_normal) * angle
+                nor_prev = nor_next
+                i_curr = i_next
+                i_next += 1u64
+            }
+            face_index += 1u64
+        }
+        let out = Vec.with_capacity<f32>(v)
+        let si = 0u64
+        while si < v {
+            if vert_accum[si] != 0.0f32 {
+                out.push(vert_angles[si] / vert_accum[si])
+            } else {
+                out.push(0.0f32)
+            }
+            si += 1u64
+        }
+        out
+    }
+    let (first_offset, second_offset) = if flip {
+        if ofs_new >= ofs_orig { (ofs_orig, ofs_new) } else { (ofs_new, ofs_orig) }
+    } else {
+        if ofs_new >= ofs_orig { (ofs_new, ofs_orig) } else { (ofs_orig, ofs_new) }
+    }
+    let output = Vec.with_capacity<math.Vec4>(v * 2u64)
+    let i0 = 0u64
+    while i0 < v {
+        let p = points[i0].add(vert_normals[i0].scale(first_offset * scales[i0]))
+        output.push(p.extend(1.0f32))
+        i0 += 1u64
+    }
+    let i1 = 0u64
+    while i1 < v {
+        let p = points[i1].add(vert_normals[i1].scale(second_offset * scales[i1]))
+        output.push(p.extend(1.0f32))
+        i1 += 1u64
+    }
+    let positions_buf = ba_core.geonodes.Engine.upload(engine, output.view_of())?
+    ba_core.geonodes.Mesh.from_parts(
+        engine,
+        positions_buf,
+        base.uvs.view_of(),
+        base.topology.clone(),
+        base.materials.view_of(),
+        base.smooth.view_of(),
+    )
+}

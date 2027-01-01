@@ -1,0 +1,1196 @@
+namespace ba_core.anim
+
+// Blender 5.3 layered Action and NLA evaluation.
+//
+// Layered actions are evaluated through their layers, keyframe strips and
+// per-slot channel bags, mirroring animrig::evaluate_action(). NLA stacks
+// mirror Blender's anim_sys NLA evaluation for action clips: track/strip
+// selection and extrapolation, time mapping, influence blending, and the
+// active-action track layered on top of the stack.
+//
+// Channels are scalar (RNA path, array index) values. The map is seeded from
+// the caller's base values; channels evaluated by animation replace their base
+// entry. For NLA channel defaults, supplied base values are used when present
+// (with proportional properties defaulting to 1.0 instead of 0.0).
+
+/// Evaluated scalar animation channel key.
+@derive(Eq, Hash, Show)
+pub struct ChannelKey {
+    pub path: str
+    pub index: u32
+}
+
+impl Ord for ChannelKey {
+    fn cmp(a: ChannelKey, b: ChannelKey) -> Ordering {
+        let c = a.path.cmp(b.path)
+        if c is Ordering.Less { return Ordering.Less }
+        if c is Ordering.Greater { return Ordering.Greater }
+        if a.index < b.index { return Ordering.Less }
+        if a.index > b.index { return Ordering.Greater }
+        return Ordering.Equal
+    }
+    fn unordered(_v: ChannelKey) -> bool { false }
+}
+
+pub fn ChannelKey.new(path: str, index: u32) -> ChannelKey {
+    return ChannelKey { path: path.clone(), index: index }
+}
+
+/// Evaluated scalar animation channels keyed by RNA path and array index.
+pub struct Values {
+    pub map: std.BTreeMap<ChannelKey, f32>
+}
+
+pub fn Values.new() -> Values {
+    return Values { map: std.BTreeMap.new<ChannelKey, f32>() }
+}
+
+pub fn Values.len(v: Values) -> u64 {
+    return v.map.len()
+}
+
+pub fn Values.is_empty(v: Values) -> bool {
+    return v.map.is_empty()
+}
+
+pub fn Values.contains(v: Values, key: ChannelKey) -> bool {
+    return v.map.contains(key)
+}
+
+pub fn Values.contains_key(v: Values, key: ChannelKey) -> bool {
+    return v.map.contains(key)
+}
+
+pub fn Values.get(v: Values, key: ChannelKey) -> Option<f32> {
+    return v.map.get_cloned(key)
+}
+
+pub fn Values.get_cloned(v: Values, key: ChannelKey) -> Option<f32> {
+    return v.map.get_cloned(key)
+}
+
+pub fn Values.get_view(v: Values, key: ChannelKey) -> Option<view f32> from { v } {
+    return v.map.get_view(key)
+}
+
+pub fn Values.insert(mut v: Values, move key: ChannelKey, value: f32) {
+    v.map.insert(move key, value)
+}
+
+pub fn Values.remove(mut v: Values, key: ChannelKey) -> Option<f32> {
+    return v.map.remove(key)
+}
+
+pub fn Values.entries(v: Values) -> Vec<(ChannelKey, f32)> {
+    return v.map.entries_cloned()
+}
+
+pub fn Values.entries_cloned(v: Values) -> Vec<(ChannelKey, f32)> {
+    return v.map.entries_cloned()
+}
+
+pub fn Values.keys(v: Values) -> Vec<ChannelKey> {
+    return v.map.keys_cloned()
+}
+
+pub fn Values.keys_cloned(v: Values) -> Vec<ChannelKey> {
+    return v.map.keys_cloned()
+}
+
+priv const AAC_FCURVE_MUTED: i32 = 16i32
+
+// AnimData flags (eAnimData_Flag).
+priv const AAC_ADT_NLA_SOLO_TRACK: i32 = 1i32
+priv const AAC_ADT_NLA_EVAL_OFF: i32 = 2i32
+priv const AAC_ADT_NLA_EDIT_ON: i32 = 4i32
+priv const AAC_ADT_NLA_EDIT_NOMAP: i32 = 8i32
+
+// NlaTrack flags (eNlaTrack_Flag).
+priv const AAC_NLATRACK_MUTED: i32 = 4i32
+priv const AAC_NLATRACK_SOLO: i32 = 8i32
+priv const AAC_NLATRACK_DISABLED: i32 = 1024i32
+
+// NlaStrip flags (eNlaStrip_Flag).
+priv const AAC_NLASTRIP_FLAG_ACTIVE: i32 = 1i32
+priv const AAC_NLASTRIP_FLAG_USR_INFLUENCE: i32 = 32i32
+priv const AAC_NLASTRIP_FLAG_USR_TIME: i32 = 64i32
+priv const AAC_NLASTRIP_FLAG_SYNC_LENGTH: i32 = 512i32
+priv const AAC_NLASTRIP_FLAG_REVERSE: i32 = 2048i32
+priv const AAC_NLASTRIP_FLAG_MUTED: i32 = 4096i32
+priv const AAC_NLASTRIP_FLAG_NO_TIME_MAP: i32 = 536870912i32
+
+// eNlaStrip_Blend_Mode.
+priv const AAC_NLASTRIP_MODE_REPLACE: i32 = 0i32
+priv const AAC_NLASTRIP_MODE_ADD: i32 = 1i32
+priv const AAC_NLASTRIP_MODE_SUBTRACT: i32 = 2i32
+priv const AAC_NLASTRIP_MODE_MULTIPLY: i32 = 3i32
+priv const AAC_NLASTRIP_MODE_COMBINE: i32 = 4i32
+
+// eNlaStrip_Extrapolate_Mode.
+priv const AAC_NLASTRIP_EXTEND_HOLD: i32 = 0i32
+priv const AAC_NLASTRIP_EXTEND_HOLD_FORWARD: i32 = 1i32
+priv const AAC_NLASTRIP_EXTEND_NOTHING: i32 = 2i32
+
+// Layer::MixMode.
+priv const AAC_LAYER_MIX_REPLACE: i32 = 0i32
+priv const AAC_LAYER_MIX_OFFSET: i32 = 1i32
+priv const AAC_LAYER_MIX_ADD: i32 = 2i32
+priv const AAC_LAYER_MIX_SUBTRACT: i32 = 3i32
+priv const AAC_LAYER_MIX_MULTIPLY: i32 = 4i32
+
+priv const AAC_MINAFRAMEF: f32 = -1048574.0f32
+priv const AAC_MAXFRAMEF: f32 = 1048574.0f32
+
+/// Read AnimData from an ID block (or directly from an AnimData block).
+pub fn anim_data(owner: ba_blend.Value) -> Option<ba_blend.AnimData> {
+    return ba_blend.rig_anim_data(owner)
+}
+
+/// Evaluate all animation on an ID: its NLA stack and active action, or the
+/// active action alone when no NLA tracks exist (or NLA evaluation is off).
+pub fn evaluate(
+    data: ba_blend.AnimData,
+    actions: [ba_blend.Action],
+    frame: f32,
+    base: Values,
+) -> Result<Values, ba_core.Error> {
+    return evaluate_with(data, actions, frame, base, Stacks.new())
+}
+
+/// [`evaluate`] with the value F-Modifier stacks of the evaluated curves.
+pub fn evaluate_with(
+    data: ba_blend.AnimData,
+    actions: [ba_blend.Action],
+    frame: f32,
+    base: Values,
+    stacks: Stacks,
+) -> Result<Values, ba_core.Error> {
+    ba_core.ensure(std.f32.is_finite(frame), "non-finite animation frame")?
+    ba_core.ensure(aac_nla_data_finite(data), "nonfinite NLA data")?
+    let nla_enabled = !data.tracks.is_empty()
+        && !aac_has_flag(data.flags, AAC_ADT_NLA_EVAL_OFF)
+    if !nla_enabled {
+        if data.action == 0u64 {
+            return .Ok(base.clone())
+        }
+        let action = aac_find_action(actions, data.action)?
+        return aac_action_values(action, data.slot_handle, frame, base, stacks)
+    }
+    return aac_evaluate_nla(data, actions, frame, base, stacks)
+}
+
+/// Evaluate one layered action slot at frame, overlaid on base.
+pub fn evaluate_action(
+    action: ba_blend.Action,
+    slot: i32,
+    frame: f32,
+    base: Values,
+) -> Result<Values, ba_core.Error> {
+    return aac_action_values(action, slot, frame, base, Stacks.new())
+}
+
+priv fn aac_nla_strip_finite(s: ba_blend.NlaStrip) -> bool {
+    return std.f32.is_finite(s.influence)
+        && std.f32.is_finite(s.start)
+        && std.f32.is_finite(s.end)
+        && std.f32.is_finite(s.scale)
+        && std.f32.is_finite(s.repeat)
+        && std.f32.is_finite(s.actstart)
+        && std.f32.is_finite(s.actend)
+        && std.f32.is_finite(s.blend_in)
+        && std.f32.is_finite(s.blend_out)
+}
+
+priv fn aac_nla_data_finite(data: ba_blend.AnimData) -> bool {
+    if !std.f32.is_finite(data.influence) {
+        return false
+    }
+    for track in data.tracks {
+        for s in track.strips {
+            if !aac_nla_strip_finite(s) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+priv fn aac_action_values(
+    action: ba_blend.Action,
+    slot: i32,
+    frame: f32,
+    base: Values,
+    stacks: Stacks,
+) -> Result<Values, ba_core.Error> {
+    ba_core.ensure(std.f32.is_finite(frame), "non-finite animation frame")?
+    let layers_ok = true
+    let li = 0u64
+    while li < action.layers.len() {
+        if !std.f32.is_finite(action.layers[li].influence) {
+            layers_ok = false
+            break
+        }
+        li += 1u64
+    }
+    ba_core.ensure(layers_ok, "nonfinite layer influence")?
+    let evaluated = aac_evaluate_layers(action, slot, frame, stacks)?
+    let values = base.clone()
+    let entries = evaluated.entries_cloned()
+    for entry in move entries {
+        let key = entry.0
+        let value = entry.1
+        values.insert(move key, value)
+    }
+    let check = values.entries_cloned()
+    for entry in move check {
+        if !std.f32.is_finite(entry.1) {
+            return ba_core.bail("nonfinite animation result")
+        }
+    }
+    return .Ok(values)
+}
+
+priv fn aac_find_action(
+    actions: [ba_blend.Action],
+    old: u64,
+) -> Result<view ba_blend.Action, ba_core.Error> from { actions } {
+    if actions.len() >= 16u64 {
+        let lo = 0u64
+        let hi = actions.len()
+        while lo < hi {
+            let mid = lo + ((hi - lo) / 2u64)
+            if actions[mid].old < old {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        if lo < actions.len() && actions[lo].old == old {
+            return .Ok(actions[lo])
+        }
+    }
+    let i = 0u64
+    while i < actions.len() {
+        if actions[i].old == old {
+            return .Ok(actions[i])
+        }
+        i += 1u64
+    }
+    return ba_core.bail("missing action")
+}
+
+priv fn aac_has_flag(flags: i32, mask: i32) -> bool {
+    return (flags & mask) != 0i32
+}
+
+priv fn aac_equalf(a: f32, b: f32) -> bool {
+    return std.f32.abs(a - b) < std.f32.EPSILON
+}
+
+priv fn aac_curve_key(curve: ba_blend.FCurve) -> ChannelKey {
+    let index = if curve.array_index < 0i32 {
+        0u32
+    } else {
+        curve.array_index.to_u32()
+    }
+    return ChannelKey { path: curve.rna_path.clone(), index: index }
+}
+
+priv fn aac_evaluatable(curve: ba_blend.FCurve, stacks: Stacks) -> bool {
+    return !curve.rna_path.is_empty()
+        && !aac_has_flag(curve.flag, AAC_FCURVE_MUTED)
+        && (!curve.keyframes.is_empty() || stacks.map.contains(curve.old))
+}
+
+priv fn aac_curve_value(
+    curve: ba_blend.FCurve,
+    frame: f32,
+    stacks: Stacks,
+) -> Result<f32, ba_core.Error> {
+    if stacks.map.get_view(curve.old) is .Some(stack) {
+        return ModifierStack.evaluate(stack, curve, frame)
+    }
+    return fcurve_evaluate(curve, frame)
+}
+
+priv fn aac_evaluate_fcurves(
+    curves: [ba_blend.FCurve],
+    frame: f32,
+    stacks: Stacks,
+) -> Result<Values, ba_core.Error> {
+    let values = Values.new()
+    for curve in curves {
+        if !aac_evaluatable(curve, stacks) {
+            continue
+        }
+        let value = aac_curve_value(curve, frame, stacks)?
+        let ckey = aac_curve_key(curve)
+        values.insert(move ckey, value)
+    }
+    let check = values.entries_cloned()
+    for entry in move check {
+        if !std.f32.is_finite(entry.1) {
+            return ba_core.bail("nonfinite animation result")
+        }
+    }
+    return .Ok(values)
+}
+
+// -------------------------------------------------------------------------
+// Layered Actions
+// -------------------------------------------------------------------------
+
+priv fn aac_evaluate_layers(
+    action: ba_blend.Action,
+    slot: i32,
+    frame: f32,
+    stacks: Stacks,
+) -> Result<Values, ba_core.Error> {
+    if slot == 0i32 {
+        return .Ok(Values.new())
+    }
+    let result = Values.new()
+    let li = 0u64
+    while li < action.layers.len() {
+        let layer = match action.layers.get_view(li) {
+            .Some(l) => l
+            .None => {
+                li += 1u64
+                continue
+            }
+        }
+        if layer.influence <= 0.0f32 {
+            li += 1u64
+            continue
+        }
+        let layer_result = aac_evaluate_layer(layer, slot, frame, stacks)?
+        if layer_result.is_empty() {
+            li += 1u64
+            continue
+        }
+        if result.is_empty() {
+            // No previous result: use this layer as-is, ignoring influence.
+            result = layer_result
+            li += 1u64
+            continue
+        }
+        aac_blend_layer_results(mut result, layer_result, layer.influence, layer.mix_mode)
+        li += 1u64
+    }
+    return .Ok(result)
+}
+
+priv fn aac_evaluate_layer(
+    layer: ba_blend.ActionLayer,
+    slot: i32,
+    frame: f32,
+    stacks: Stacks,
+) -> Result<Values, ba_core.Error> {
+    let weak_result = Values.new()
+    for strip in layer.strips {
+        if strip.strip_type != 0i8 {
+            continue
+        }
+        if !(strip.frame_start <= frame && frame <= strip.frame_end) {
+            continue
+        }
+        let bi = 0u64
+        while bi < strip.channelbags.len() {
+            if strip.channelbags.get_view(bi) is .Some(bag) {
+                if bag.slot_handle == slot {
+                    let strip_result = aac_evaluate_fcurves(
+                        bag.fcurves.view_of(),
+                        frame - strip.frame_offset,
+                        stacks,
+                    )?
+                    if strip_result.is_empty() {
+                        break
+                    }
+                    // A result from the last frame of a strip is weak; keep looking for a
+                    // strong result from a following overlapping strip.
+                    if strip.frame_end == frame {
+                        weak_result = strip_result
+                        break
+                    }
+                    return .Ok(strip_result)
+                }
+            }
+            bi += 1u64
+        }
+    }
+    return .Ok(weak_result)
+}
+
+priv fn aac_blend_layer_results(
+    mut result: Values,
+    layer_result: Values,
+    influence: f32,
+    mix_mode: i32,
+) {
+    let entries = layer_result.entries_cloned()
+    for entry in move entries {
+        let key = entry.0
+        let value = entry.1
+        match result.get(key) {
+            .None => {
+                result.insert(move key, value * influence)
+            }
+            .Some(last) => {
+                let blended = if mix_mode == AAC_LAYER_MIX_REPLACE {
+                    value * influence
+                } else if mix_mode == AAC_LAYER_MIX_OFFSET {
+                    influence * (1.0f32 - value) + last * value
+                } else if mix_mode == AAC_LAYER_MIX_ADD {
+                    last + value * influence
+                } else if mix_mode == AAC_LAYER_MIX_SUBTRACT {
+                    last - value * influence
+                } else if mix_mode == AAC_LAYER_MIX_MULTIPLY {
+                    last * (value * influence)
+                } else {
+                    last
+                }
+                result.insert(move key, blended)
+            }
+        }
+    }
+}
+
+// -------------------------------------------------------------------------
+// NLA Evaluation
+// -------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum AacSide {
+    Within
+    Before
+    After
+}
+
+@derive(Copy)
+priv struct aac_selected_strip {
+    action: u64
+    slot_handle: i32
+    blend_mode: i32
+    influence: f32
+    strip_time: f32
+}
+
+priv fn aac_evaluate_nla(
+    data: ba_blend.AnimData,
+    actions: [ba_blend.Action],
+    frame: f32,
+    base: Values,
+    stacks: Stacks,
+) -> Result<Values, ba_core.Error> {
+    let tweaking = aac_has_flag(data.flags, AAC_ADT_NLA_EDIT_ON)
+    let tweaked_track: Option<u64> = .None
+    if tweaking {
+        let ti = 0u64
+        while ti < data.tracks.len() {
+            if aac_has_flag(data.tracks[ti].flags, AAC_NLATRACK_DISABLED) {
+                tweaked_track = .Some(ti)
+                break
+            }
+            ti += 1u64
+        }
+    }
+    let soloing = aac_has_flag(data.flags, AAC_ADT_NLA_SOLO_TRACK)
+
+    let has_strips = false
+    let selected = Vec.new<aac_selected_strip>()
+    let index = 0u64
+    while index < data.tracks.len() {
+        let track = match data.tracks.get_view(index) {
+            .Some(t) => t
+            .None => {
+                index += 1u64
+                continue
+            }
+        }
+        let is_tweaked = match tweaked_track {
+            .Some(ti) => ti == index
+            .None => false
+        }
+        if !aac_track_evaluatable(data, track, is_tweaked) {
+            index += 1u64
+            continue
+        }
+        if !track.strips.is_empty() {
+            has_strips = true
+        }
+        if is_tweaked {
+            match aac_tweaked_strip(data, actions, track)? {
+                .Some(tw) => {
+                    let one = Vec.new<ba_blend.NlaStrip>()
+                    one.push(tw)
+                    match aac_select_strip(one.view_of(), frame) {
+                        .Some(strip) => selected.push(strip)
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        } else {
+            match aac_select_strip(track.strips.view_of(), frame) {
+                .Some(strip) => selected.push(strip)
+                .None => {}
+            }
+        }
+        index += 1u64
+    }
+
+    if aac_is_action_track_evaluated_without_nla(data, has_strips) {
+        let action = aac_find_action(actions, data.action)?
+        return aac_action_values(action, data.slot_handle, frame, base, stacks)
+    }
+
+    // The active Action is appended as the top-most NLA strip, unless soloing
+    // or tweaking (where the tweaked strip above stands in for it).
+    if !tweaking && !soloing && data.action != 0u64 {
+        let action = aac_find_action(actions, data.action)?
+        let range = aac_action_key_range(action)
+        let actstart = range.0
+        let actend = range.1
+        let action_strip = ba_blend.NlaStrip {
+            action: data.action
+            slot_handle: data.slot_handle
+            start: actstart
+            end: actend
+            actstart: actstart
+            actend: actend
+            repeat: 1.0f32
+            scale: 1.0f32
+            influence: data.influence
+            blend_mode: data.blend_mode
+            extend_mode: data.extend_mode
+            flags: AAC_NLASTRIP_FLAG_USR_INFLUENCE | AAC_NLASTRIP_FLAG_NO_TIME_MAP
+            blend_in: 0.0f32
+            blend_out: 0.0f32
+        }
+        let one = Vec.new<ba_blend.NlaStrip>()
+        one.push(action_strip)
+        match aac_select_strip(one.view_of(), frame) {
+            .Some(strip) => selected.push(strip)
+            .None => {}
+        }
+    }
+
+    let domain = std.BTreeSet.new<ChannelKey>()
+    aac_collect_domain(data, actions, mut domain)?
+
+    let snapshot = Values.new()
+    for strip in move selected {
+        let action = aac_find_action(actions, strip.action)?
+        let upper = Values.new()
+        for curve in aac_nla_slot_fcurves(action, strip.slot_handle) {
+            if !aac_evaluatable(curve, stacks) {
+                continue
+            }
+            let value = aac_curve_value(curve, strip.strip_time, stacks)?
+            let ckey = aac_curve_key(curve)
+            upper.insert(move ckey, value)
+        }
+        if strip.blend_mode == AAC_NLASTRIP_MODE_COMBINE {
+            aac_combine_rotations(
+                mut snapshot,
+                mut upper,
+                mut domain,
+                base,
+                strip.influence,
+            )
+        }
+        let upper_entries = upper.entries_cloned()
+        for entry in move upper_entries {
+            let key = entry.0
+            let upper_value = entry.1
+            let default = aac_base_default(base, key)
+            let lower = match snapshot.get(key) {
+                .Some(v) => v
+                .None => default
+            }
+            let blended = aac_blend_nla(
+                strip.blend_mode,
+                lower,
+                upper_value,
+                strip.influence,
+                key,
+                default,
+            )
+            snapshot.insert(move key, blended)
+        }
+    }
+
+    let values = base.clone()
+    let domain_list = domain.to_vec_cloned()
+    for key in move domain_list {
+        let value = match snapshot.get(key) {
+            .Some(v) => v
+            .None => aac_base_default(base, key)
+        }
+        values.insert(move key, value)
+    }
+    // Drop only non-finite channels (e.g. NLA COMBINE on negative scale with
+    // fractional influence) so sibling channels on the same ID still evaluate.
+    let drop_keys = Vec.new<ChannelKey>()
+    let value_entries = values.entries_cloned()
+    for entry in move value_entries {
+        if !std.f32.is_finite(entry.1) {
+            drop_keys.push(entry.0)
+        }
+    }
+    for key in move drop_keys {
+        let _ = values.remove(key)
+    }
+    return .Ok(values)
+}
+
+priv fn aac_track_enabled(data: ba_blend.AnimData, track: ba_blend.NlaTrack) -> bool {
+    if aac_has_flag(data.flags, AAC_ADT_NLA_SOLO_TRACK) {
+        return aac_has_flag(track.flags, AAC_NLATRACK_SOLO)
+    }
+    return !aac_has_flag(track.flags, AAC_NLATRACK_MUTED)
+}
+
+priv fn aac_track_evaluatable(
+    data: ba_blend.AnimData,
+    track: ba_blend.NlaTrack,
+    tweaked: bool,
+) -> bool {
+    if aac_has_flag(track.flags, AAC_NLATRACK_DISABLED) && !tweaked {
+        return false
+    }
+    return aac_track_enabled(data, track)
+}
+
+priv fn aac_is_action_track_evaluated_without_nla(
+    data: ba_blend.AnimData,
+    has_strips: bool,
+) -> bool {
+    return data.action != 0u64
+        && !has_strips
+        && !aac_has_flag(data.flags, AAC_ADT_NLA_SOLO_TRACK | AAC_ADT_NLA_EDIT_ON)
+}
+
+priv fn aac_tweaked_strip(
+    data: ba_blend.AnimData,
+    actions: [ba_blend.Action],
+    track: ba_blend.NlaTrack,
+) -> Result<Option<ba_blend.NlaStrip>, ba_core.Error> {
+    let found_index: Option<u64> = .None
+    let i = 0u64
+    while i < track.strips.len() {
+        if track.strips.get_view(i) is .Some(strip) {
+            if aac_has_flag(strip.flags, AAC_NLASTRIP_FLAG_ACTIVE) {
+                found_index = .Some(i)
+                break
+            }
+        }
+        i += 1u64
+    }
+    if found_index is .None {
+        let j = 0u64
+        while j < track.strips.len() {
+            if track.strips.get_view(j) is .Some(strip) {
+                if strip.action == data.action && strip.slot_handle == data.slot_handle {
+                    found_index = .Some(j)
+                    break
+                }
+            }
+            j += 1u64
+        }
+    }
+    let strip_opt: Option<ba_blend.NlaStrip> = match found_index {
+        .Some(idx) => track.strips.get_cloned(idx)
+        .None => Option.None
+    }
+    let strip = match strip_opt {
+        .Some(s) => s
+        .None => return .Ok(.None)
+    }
+    let tweaked = strip.clone()
+    if aac_has_flag(tweaked.flags, AAC_NLASTRIP_FLAG_SYNC_LENGTH) {
+        let ai = 0u64
+        while ai < actions.len() {
+            if actions[ai].old == tweaked.action {
+                let action = actions[ai]
+                let previous_actstart = tweaked.actstart
+                let range = aac_action_slot_key_range(action, tweaked.slot_handle)
+                tweaked.actstart = range.0
+                tweaked.actend = range.1
+                if tweaked.actend <= tweaked.actstart {
+                    tweaked.actend = tweaked.actstart + 1.0f32
+                }
+                tweaked.start = tweaked.start
+                    + (tweaked.actstart - previous_actstart) * tweaked.scale
+                let mapping = tweaked.scale * tweaked.repeat
+                if !aac_equalf(mapping, 0.0f32) {
+                    let act_length = if tweaked.actend <= tweaked.actstart {
+                        1.0f32
+                    } else {
+                        tweaked.actend - tweaked.actstart
+                    }
+                    tweaked.end = act_length * mapping + tweaked.start
+                }
+                break
+            }
+            ai += 1u64
+        }
+    }
+    let in_place = !aac_has_flag(data.flags, AAC_ADT_NLA_EDIT_NOMAP)
+        && !aac_has_flag(tweaked.flags, AAC_NLASTRIP_FLAG_USR_TIME)
+    if !in_place {
+        tweaked.extend_mode = AAC_NLASTRIP_EXTEND_HOLD
+        tweaked.flags = tweaked.flags | AAC_NLASTRIP_FLAG_NO_TIME_MAP
+    }
+    return .Ok(.Some(tweaked))
+}
+
+priv fn aac_collect_domain(
+    data: ba_blend.AnimData,
+    actions: [ba_blend.Action],
+    mut domain: std.BTreeSet<ChannelKey>,
+) -> Result<(), ba_core.Error> {
+    if !aac_has_flag(data.flags, AAC_ADT_NLA_EDIT_ON) && data.action != 0u64 {
+        let action = aac_find_action(actions, data.action)?
+        aac_add_action_domain(action, data.slot_handle, mut domain)
+    }
+    for track in data.tracks {
+        if !aac_track_enabled(data, track) {
+            continue
+        }
+        for strip in track.strips {
+            if strip.action == 0u64 {
+                continue
+            }
+            let action = aac_find_action(actions, strip.action)?
+            aac_add_action_domain(action, strip.slot_handle, mut domain)
+        }
+    }
+    return .Ok(())
+}
+
+priv fn aac_add_action_domain(
+    action: ba_blend.Action,
+    slot: i32,
+    mut domain: std.BTreeSet<ChannelKey>,
+) {
+    for curve in aac_nla_slot_fcurves(action, slot) {
+        if !curve.rna_path.is_empty()
+            && !aac_has_flag(curve.flag, AAC_FCURVE_MUTED)
+            && !curve.keyframes.is_empty()
+        {
+            domain.insert(aac_curve_key(curve))
+        }
+    }
+}
+
+/// Channel bag lookup used by the NLA code: the first channel bag for a slot
+/// across the action's layers and strips (Blender's fcurves_for_action_slot).
+priv fn aac_nla_slot_fcurves(
+    action: ba_blend.Action,
+    slot: i32,
+) -> [ba_blend.FCurve] from { action } {
+    if slot == 0i32 {
+        return action.fcurves.view_of()[0u64..0u64]
+    }
+    for layer in action.layers {
+        for strip in layer.strips {
+            if strip.strip_type != 0i8 {
+                continue
+            }
+            for bag in strip.channelbags {
+                if bag.slot_handle == slot {
+                    return bag.fcurves.view_of()
+                }
+            }
+        }
+    }
+    return action.fcurves.view_of()[0u64..0u64]
+}
+
+priv fn aac_select_strip(
+    strips: [ba_blend.NlaStrip],
+    frame: f32,
+) -> Option<aac_selected_strip> {
+    if strips.len() == 0u64 {
+        return .None
+    }
+
+    let chosen_index: Option<u64> = .None
+    let chosen_side = AacSide.Within
+    let index = 0u64
+    while index < strips.len() {
+        let strip = strips[index]
+        let in_range = strip.start <= frame && frame <= strip.end
+        if aac_has_flag(strip.flags, AAC_NLASTRIP_FLAG_NO_TIME_MAP) {
+            if strip.extend_mode == AAC_NLASTRIP_EXTEND_HOLD {
+                in_range = true
+            } else if strip.extend_mode == AAC_NLASTRIP_EXTEND_HOLD_FORWARD {
+                in_range = frame >= strip.start
+            }
+        }
+        if in_range {
+            chosen_index = .Some(index)
+            chosen_side = AacSide.Within
+            break
+        }
+        if frame < strip.start {
+            if index == 0u64 {
+                if strip.extend_mode == AAC_NLASTRIP_EXTEND_HOLD {
+                    chosen_index = .Some(index)
+                    chosen_side = AacSide.Before
+                }
+            } else if strips[index - 1u64].extend_mode != AAC_NLASTRIP_EXTEND_NOTHING {
+                chosen_index = .Some(index - 1u64)
+                chosen_side = AacSide.After
+            }
+            break
+        }
+        if frame > strip.end && index + 1u64 == strips.len() {
+            if strip.extend_mode != AAC_NLASTRIP_EXTEND_NOTHING {
+                chosen_index = .Some(index)
+                chosen_side = AacSide.After
+            }
+            break
+        }
+        index += 1u64
+    }
+
+    let chosen = match chosen_index {
+        .Some(i) => i
+        .None => return .None
+    }
+    let strip = strips[chosen]
+    if aac_has_flag(strip.flags, AAC_NLASTRIP_FLAG_MUTED) {
+        return .None
+    }
+    let cframe = match chosen_side {
+        .Within => frame
+        .Before => strip.start
+        .After => strip.end
+    }
+    let influence = if aac_has_flag(strip.flags, AAC_NLASTRIP_FLAG_USR_INFLUENCE) {
+        strip.influence
+    } else {
+        aac_nla_strip_influence(strip, cframe)
+    }
+    if influence <= 0.0f32 {
+        return .None
+    }
+    let strip_time = if aac_has_flag(strip.flags, AAC_NLASTRIP_FLAG_NO_TIME_MAP) {
+        cframe
+    } else {
+        // Strip-local F-Curves and the stored strip_time field are not part of
+        // the snapshot, so time mapping is always analytic.
+        aac_nla_strip_time(strip, cframe)
+    }
+    if strip.action == 0u64 {
+        return .None
+    }
+    return .Some(aac_selected_strip {
+        action: strip.action
+        slot_handle: strip.slot_handle
+        blend_mode: strip.blend_mode
+        influence: influence
+        strip_time: strip_time
+    })
+}
+
+priv fn aac_nla_strip_influence(strip: ba_blend.NlaStrip, cframe: f32) -> f32 {
+    let blend_in = std.f32.abs(strip.blend_in)
+    let blend_out = std.f32.abs(strip.blend_out)
+    if !aac_equalf(blend_in, 0.0f32) && cframe <= strip.start + blend_in {
+        return std.f32.abs(cframe - strip.start) / blend_in
+    }
+    if !aac_equalf(blend_out, 0.0f32) && cframe >= strip.end - blend_out {
+        return std.f32.abs(strip.end - cframe) / blend_out
+    }
+    return 1.0f32
+}
+
+priv fn aac_nla_strip_time(strip: ba_blend.NlaStrip, frame: f32) -> f32 {
+    let repeat = if aac_equalf(strip.repeat, 0.0f32) {
+        1.0f32
+    } else {
+        strip.repeat
+    }
+    let scale_raw = if aac_equalf(strip.scale, 0.0f32) {
+        1.0f32
+    } else {
+        strip.scale
+    }
+    let scale = std.f32.abs(scale_raw)
+    let act_length = if strip.actend <= strip.actstart {
+        1.0f32
+    } else {
+        strip.actend - strip.actstart
+    }
+
+    if aac_has_flag(strip.flags, AAC_NLASTRIP_FLAG_REVERSE) {
+        if aac_equalf(frame, strip.end) && aac_equalf(repeat, std.f32.floor(repeat)) {
+            return strip.actstart
+        }
+        return strip.actend - ((frame - strip.start) % (act_length * scale)) / scale
+    }
+    if aac_equalf(frame, strip.end) && aac_equalf(repeat, std.f32.floor(repeat)) {
+        return strip.actend
+    }
+    return strip.actstart + ((frame - strip.start) % (act_length * scale)) / scale
+}
+
+@derive(Copy)
+priv enum AacMixMode {
+    Add
+    Multiply
+    Quaternion
+    AxisAngle
+}
+
+/// RNA property mix mode as detected by Blender's NLA code.
+priv fn aac_property_mix_mode(path: str) -> AacMixMode {
+    let last_start = 0u64
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 46u8 {
+            last_start = i + 1u64
+            break
+        }
+    }
+    let last = path[last_start..path.len()]
+    if last == "scale"
+        || last == "delta_scale"
+        || last == "custom_shape_scale_xyz"
+        || last == "bbone_scalein"
+        || last == "bbone_scaleout"
+    {
+        return .Multiply
+    }
+    if last == "rotation_quaternion" || last == "delta_rotation_quaternion" {
+        return .Quaternion
+    }
+    if last == "rotation_axis_angle" || last == "delta_rotation_axis_angle" {
+        return .AxisAngle
+    }
+    return .Add
+}
+
+priv fn aac_base_default(base: Values, key: ChannelKey) -> f32 {
+    let mode = aac_property_mix_mode(key.path)
+    let fallback = 0.0f32
+    if mode is AacMixMode.Multiply {
+        fallback = 1.0f32
+    } else if mode is AacMixMode.Quaternion && key.index == 0u32 {
+        fallback = 1.0f32
+    } else if key.path == "lens" {
+        fallback = 50.0f32
+    } else if key.path == "sensor_width" {
+        fallback = 36.0f32
+    } else if key.path == "sensor_height" {
+        fallback = 24.0f32
+    } else if key.path == "clip_start" {
+        fallback = 0.1f32
+    } else if key.path == "clip_end" {
+        fallback = 1000.0f32
+    } else if key.path == "ortho_scale" {
+        fallback = 6.0f32
+    } else if key.path == "energy" {
+        fallback = 10.0f32
+    } else if key.path == "spot_size" {
+        fallback = std.f32.PI / 4.0f32
+    } else if key.path == "spot_blend" {
+        fallback = 0.15f32
+    } else if key.path == "temperature" {
+        fallback = 6500.0f32
+    } else if key.path.ends_with(".influence") {
+        fallback = 1.0f32
+    }
+    let value = match base.get(key) {
+        .Some(v) => v
+        .None => fallback
+    }
+    if mode is AacMixMode.Multiply && aac_equalf(value, 0.0f32) {
+        value = 1.0f32
+    }
+    return value
+}
+
+priv fn aac_normalized_quat(v: [f32; 4]) -> math.Quat {
+    let q = math.Quat.from_xyzw(v[1u64], v[2u64], v[3u64], v[0u64])
+    if math.Quat.length_sq(q) > 0.0f32 {
+        match math.Quat.try_normalize(q) {
+            .Some(n) => return n
+            .None => return math.Quat.IDENTITY
+        }
+    }
+    return math.Quat.IDENTITY
+}
+
+/// NLA COMBINE accumulates rotations as lower * upper^influence. Scalar
+/// addition changes both the rotation axis and the norm for partial tracks.
+priv fn aac_combine_rotations(
+    mut snapshot: Values,
+    mut upper: Values,
+    mut domain: std.BTreeSet<ChannelKey>,
+    base: Values,
+    influence: f32,
+) {
+    let paths = std.BTreeSet.new<str>()
+    let keys = upper.keys_cloned()
+    for key in move keys {
+        if aac_property_mix_mode(key.path) is AacMixMode.Quaternion {
+            paths.insert(key.path)
+        }
+    }
+    let path_list = paths.to_vec_cloned()
+    for path in move path_list {
+        let lower = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let strip = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let i = 0u64
+        while i < 4u64 {
+            let key = ChannelKey { path: path.clone(), index: i.to_u32() }
+            lower[i] = match snapshot.get(key) {
+                .Some(v) => v
+                .None => aac_base_default(base, key)
+            }
+            strip[i] = match upper.remove(key) {
+                .Some(v) => v
+                .None => aac_base_default(base, key)
+            }
+            i += 1u64
+        }
+        let q = aac_normalized_quat(strip)
+        let angle = influence * std.f32.acos(std.f32.clamp(q.w, -1.0f32, 1.0f32))
+        let sc = std.f32.sin_cos(angle)
+        let sin = sc.0
+        let cos = sc.1
+        let xyz = math.Vec3.scale(
+            math.Vec3.normalize_or_zero(math.Vec3.new(q.x, q.y, q.z)),
+            sin,
+        )
+        let result = math.Quat.mul(
+            aac_normalized_quat(lower),
+            math.Quat.from_xyzw(xyz.x, xyz.y, xyz.z, cos),
+        )
+        let vals = [result.w, result.x, result.y, result.z]
+        let ci = 0u64
+        while ci < 4u64 {
+            let dkey = ChannelKey { path: path.clone(), index: ci.to_u32() }
+            domain.insert(move dkey)
+            let skey = ChannelKey { path: path.clone(), index: ci.to_u32() }
+            snapshot.insert(move skey, vals[ci])
+            ci += 1u64
+        }
+    }
+}
+
+priv fn aac_blend_nla(
+    blend_mode: i32,
+    lower: f32,
+    upper: f32,
+    influence: f32,
+    key: ChannelKey,
+    base: f32,
+) -> f32 {
+    if aac_equalf(influence, 0.0f32) {
+        return lower
+    }
+    if blend_mode == AAC_NLASTRIP_MODE_ADD {
+        return lower + (upper * influence)
+    }
+    if blend_mode == AAC_NLASTRIP_MODE_SUBTRACT {
+        return lower - (upper * influence)
+    }
+    if blend_mode == AAC_NLASTRIP_MODE_MULTIPLY {
+        return influence * (lower * upper) + (1.0f32 - influence) * lower
+    }
+    if blend_mode == AAC_NLASTRIP_MODE_COMBINE {
+        let mode = aac_property_mix_mode(key.path)
+        if mode is AacMixMode.Multiply {
+            let b = if aac_equalf(base, 0.0f32) { 1.0f32 } else { base }
+            return lower * std.f32.pow(upper / b, influence)
+        }
+        return lower + (upper - base) * influence
+    }
+    // REPLACE and unknown blend modes fall back to linear interpolation.
+    return lower * (1.0f32 - influence) + (upper * influence)
+}
+
+// -------------------------------------------------------------------------
+// Action Key Range
+// -------------------------------------------------------------------------
+
+priv fn aac_include_curve_range(
+    curve: ba_blend.FCurve,
+    include_modifiers: bool,
+    mut min: f32,
+    mut max: f32,
+    mut found: bool,
+) {
+    if !curve.keyframes.is_empty() {
+        let first = curve.keyframes[0u64]
+        let last = curve.keyframes[curve.keyframes.len() - 1u64]
+        min = std.f32.min(min, first.frame)
+        max = std.f32.max(max, last.frame)
+        found = true
+    }
+    if include_modifiers {
+        if curve.cycles is .Some(cycles) {
+            if cycles.before_mode != 0i32 {
+                min = AAC_MINAFRAMEF
+            }
+            if cycles.after_mode != 0i32 {
+                max = AAC_MAXFRAMEF
+            }
+            found = true
+        }
+    }
+}
+
+priv fn aac_finish_range(min: f32, max: f32, found: bool) -> (f32, f32) {
+    if found {
+        return (std.f32.max(min, AAC_MINAFRAMEF), std.f32.min(max, AAC_MAXFRAMEF))
+    }
+    return (0.0f32, 0.0f32)
+}
+
+priv fn aac_key_range(curves: [ba_blend.FCurve], include_modifiers: bool) -> (f32, f32) {
+    let min = 999999999.0f32
+    let max = -999999999.0f32
+    let found = false
+    for curve in curves {
+        aac_include_curve_range(curve, include_modifiers, mut min, mut max, mut found)
+    }
+    return aac_finish_range(min, max, found)
+}
+
+/// Frame range of all keys in the action (all layers, strips, slots and
+/// bags), including modifier extents, with a non-zero length ensured.
+priv fn aac_action_key_range(action: ba_blend.Action) -> (f32, f32) {
+    let min = 999999999.0f32
+    let max = -999999999.0f32
+    let found = false
+    for layer in action.layers {
+        for strip in layer.strips {
+            if strip.strip_type != 0i8 {
+                continue
+            }
+            for bag in strip.channelbags {
+                for curve in bag.fcurves {
+                    aac_include_curve_range(curve, true, mut min, mut max, mut found)
+                }
+            }
+        }
+    }
+    let range = aac_finish_range(min, max, found)
+    let start = range.0
+    let end = range.1
+    if end <= start {
+        end = start + 1.0f32
+    }
+    return (start, end)
+}
+
+priv fn aac_action_slot_key_range(action: ba_blend.Action, slot: i32) -> (f32, f32) {
+    return aac_key_range(aac_nla_slot_fcurves(action, slot), false)
+}

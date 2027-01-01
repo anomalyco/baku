@@ -1,0 +1,352 @@
+/// OpenEXR RLE, ZIP/ZIPS, and PXR24 block codecs (compression codes 1, 2, 3, and 5).
+namespace ba_core.exr
+
+/// Reorders a raw block into even/odd byte halves, then applies the OpenEXR ZIP predictor.
+priv fn zip_reorder_predict(input: [u8]) -> Vec<u8> fails { Error } {
+    let n: u64 = input.len()
+    let out: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    if n == 0u64 { return out }
+    let half: u64 = match checked_add(n, 1u64) {
+        .Some(v) => v / 2u64,
+        .None => fail Error.Overflow,
+    }
+    let i: u64 = 0u64
+    while i < n {
+        out[i / 2u64] = input[i]
+        i += 2u64
+    }
+    i = 1u64
+    while i < n {
+        out[half + i / 2u64] = input[i]
+        i += 2u64
+    }
+    let prev: u8 = out[0]
+    let j: u64 = 1u64
+    while j < n {
+        let cur: u8 = out[j]
+        out[j] = ((cur.to_u32() + 384u32 - prev.to_u32()) & 0xffu32).to_u8()
+        prev = cur
+        j += 1u64
+    }
+    out
+}
+
+/// Reverses the OpenEXR ZIP predictor, then deinterleaves the even/odd byte halves.
+priv fn zip_unpredict_unreorder(input: [u8]) -> Vec<u8> fails { Error } {
+    let n: u64 = input.len()
+    let out: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    if n == 0u64 { return out }
+    let half: u64 = match checked_add(n, 1u64) {
+        .Some(v) => v / 2u64,
+        .None => fail Error.Overflow,
+    }
+    let prev: u8 = input[0]
+    out[0] = prev
+    let j: u64 = 1u64
+    while j < n {
+        let value: u8 = ((prev.to_u32() + input[j].to_u32() + 128u32) & 0xffu32).to_u8()
+        prev = value
+        if j < half {
+            out[j * 2u64] = value
+        } else {
+            out[(j - half) * 2u64 + 1u64] = value
+        }
+        j += 1u64
+    }
+    out
+}
+
+/// OpenEXR RLE (code 1): ZIP reorder/predictor followed by signed-control byte RLE.
+priv fn rle_compress(input: [u8]) -> Vec<u8> fails { Error } {
+    let tmp: Vec<u8> = zip_reorder_predict(input)?
+    let n: u64 = tmp.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n + n / 64u64 + 2u64)
+    let in_pos: u64 = 0u64
+    while in_pos < n {
+        let run_len: u64 = 1u64
+        while in_pos + run_len < n && tmp[in_pos + run_len] == tmp[in_pos] && run_len < 128u64 {
+            run_len += 1u64
+        }
+        if run_len >= 3u64 {
+            out.push((run_len - 1u64).to_u8())
+            out.push(tmp[in_pos])
+            in_pos += run_len
+        } else {
+            let lit_end: u64 = in_pos + 1u64
+            while lit_end < n && lit_end - in_pos < 127u64 {
+                let triple: bool = lit_end + 2u64 < n
+                    && tmp[lit_end] == tmp[lit_end + 1u64]
+                    && tmp[lit_end] == tmp[lit_end + 2u64]
+                if triple { break }
+                lit_end += 1u64
+            }
+            let lit_len: u64 = lit_end - in_pos
+            out.push((256u64 - lit_len).to_u8())
+            let k: u64 = in_pos
+            while k < lit_end {
+                out.push(tmp[k])
+                k += 1u64
+            }
+            in_pos = lit_end
+        }
+    }
+    out
+}
+
+/// Expands OpenEXR RLE, then reverses the predictor and reorder to the expected raw size.
+priv fn rle_decompress(input: [u8], raw_size: u64) -> Vec<u8> fails { Error } {
+    if input.len() == 0u64 {
+        if raw_size == 0u64 { return Vec.new<u8>() }
+        fail Error.Truncated
+    }
+    match checked_mul(input.len(), 128u64) {
+        .Some(max_possible) => if raw_size > max_possible { fail Error.CompressedSize },
+        .None => {},
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw_size)
+    let at: u64 = 0u64
+    while at < input.len() {
+        let control: u8 = input[at]
+        at += 1u64
+        if control < 128u8 {
+            let count: u64 = control.to_u64() + 1u64
+            if at >= input.len() { fail Error.Truncated }
+            let value: u8 = input[at]
+            at += 1u64
+            if out.len() + count > raw_size { fail Error.CompressedSize }
+            let k: u64 = 0u64
+            while k < count {
+                out.push(value)
+                k += 1u64
+            }
+        } else {
+            let count: u64 = 256u64 - control.to_u64()
+            if count > input.len() - at { fail Error.Truncated }
+            if out.len() + count > raw_size { fail Error.CompressedSize }
+            let end: u64 = at + count
+            while at < end {
+                out.push(input[at])
+                at += 1u64
+            }
+        }
+    }
+    if out.len() != raw_size { fail Error.Truncated }
+    zip_unpredict_unreorder(out.view_of())?
+}
+
+/// OpenEXR ZIP/ZIPS (codes 2 and 3): ZIP reorder/predictor followed by zlib.
+priv fn zip_compress(input: [u8]) -> Vec<u8> fails { Error } {
+    let tmp: Vec<u8> = zip_reorder_predict(input)?
+    zlib_compress(tmp.view_of())
+}
+
+/// Inflates a ZIP/ZIPS block to exactly `raw_size` bytes, then reverses reorder/predictor.
+priv fn zip_decompress(input: [u8], raw_size: u64) -> Vec<u8> fails { Error } {
+    let tmp: Vec<u8> = zlib_decompress(input, raw_size)?
+    zip_unpredict_unreorder(tmp.view_of())?
+}
+
+/// Bytes per sample in a PXR24 stream: Float is reduced to 24 bits, Half and Uint are exact.
+priv fn pxr24_reduced_bytes(t: PixelType) -> u64 {
+    match t {
+        .Uint => 4u64,
+        .Half => 2u64,
+        .Float => 3u64,
+    }
+}
+
+/// Expected inflated PXR24 stream length for one block (reduced sample widths).
+priv fn pxr24_stream_size(channels: [Channel], width: u32, height: u32) -> u64 fails { Error } {
+    let w: u64 = width.to_u64()
+    let per_line: u64 = 0u64
+    for c in channels {
+        let one = match checked_mul(w, pxr24_reduced_bytes(c.pixel_type)) {
+            .Some(v) => v,
+            .None => fail Error.Overflow,
+        }
+        per_line = match checked_add(per_line, one) {
+            .Some(v) => v,
+            .None => fail Error.Overflow,
+        }
+    }
+    match checked_mul(per_line, height.to_u64()) {
+        .Some(v) => v,
+        .None => fail Error.Overflow,
+    }
+}
+
+priv fn pxr24_reject_subsampled(channels: [Channel]) fails { Error } {
+    for c in channels {
+        if c.is_subsampled() { fail Error.Unsupported }
+    }
+}
+
+/// Rounds IEEE-754 binary32 bits to the 24-bit PXR24 format (1 sign, 8 exponent, 15 mantissa)
+/// with round-to-nearest-even, preserving infinities, NaN payloads, and signed zero.
+priv fn pxr24_f32_bits_to_code(bits: u32) -> u32 {
+    let sign: u32 = (bits & 0x8000_0000u32) >> 8u32
+    let exp: u32 = bits & 0x7f80_0000u32
+    let mant: u32 = bits & 0x007f_ffffu32
+    let magnitude: u32 = exp | mant
+    let code: u32 = if exp == 0x7f80_0000u32 {
+        if mant != 0u32 {
+            let kept: u32 = mant >> 8u32
+            let payload: u32 = if kept == 0u32 { 1u32 } else { kept }
+            (exp >> 8u32) | payload
+        } else {
+            exp >> 8u32
+        }
+    } else {
+        let lsb: u32 = (magnitude >> 8u32) & 1u32
+        let rounded: u32 = (magnitude + 0x7fu32 + lsb) >> 8u32
+        if rounded >= 0x007f_8000u32 {
+            magnitude >> 8u32
+        } else {
+            rounded
+        }
+    }
+    sign | code
+}
+
+/// PXR24 (code 5): per scanline/channel horizontal deltas in MSB-first byte planes, zlib.
+priv fn pxr24_compress(input: [u8], channels: [Channel], width: u32, height: u32) -> Vec<u8> fails { Error } {
+    pxr24_reject_subsampled(channels)?
+    let raw_size: u64 = block_raw_size(channels, width, height)?
+    if input.len() != raw_size { fail Error.Malformed }
+    let stream_size: u64 = pxr24_stream_size(channels, width, height)?
+    let out: Vec<u8> = Vec.filled<u8>(stream_size, 0u8)
+    let w: u64 = width.to_u64()
+    let rows: u64 = height.to_u64()
+    let in_pos: u64 = 0u64
+    let stream_pos: u64 = 0u64
+    let row: u64 = 0u64
+    while row < rows {
+        for c in channels {
+            let base: u64 = stream_pos
+            match c.pixel_type {
+                .Uint => {
+                    let prev: u32 = 0u32
+                    let x: u64 = 0u64
+                    while x < w {
+                        let pixel: u32 = std.bytes.load_u32_le(input, in_pos)
+                        in_pos += 4u64
+                        let diff: u32 = ((pixel.to_u64() + 4_294_967_296u64 - prev.to_u64()) & 4_294_967_295u64).to_u32()
+                        prev = pixel
+                        out[base + x] = ((diff >> 24u32) & 0xffu32).to_u8()
+                        out[base + w + x] = ((diff >> 16u32) & 0xffu32).to_u8()
+                        out[base + 2u64 * w + x] = ((diff >> 8u32) & 0xffu32).to_u8()
+                        out[base + 3u64 * w + x] = (diff & 0xffu32).to_u8()
+                        x += 1u64
+                    }
+                    stream_pos += 4u64 * w
+                },
+                .Half => {
+                    let prev: u32 = 0u32
+                    let x: u64 = 0u64
+                    while x < w {
+                        let bits: u16 = std.bytes.load_u16_le(input, in_pos)
+                        in_pos += 2u64
+                        let pixel: u32 = bits.to_u32()
+                        let diff: u32 = ((pixel.to_u64() + 65_536u64 - prev.to_u64()) & 65_535u64).to_u32()
+                        prev = pixel
+                        out[base + x] = ((diff >> 8u32) & 0xffu32).to_u8()
+                        out[base + w + x] = (diff & 0xffu32).to_u8()
+                        x += 1u64
+                    }
+                    stream_pos += 2u64 * w
+                },
+                .Float => {
+                    let prev: u32 = 0u32
+                    let x: u64 = 0u64
+                    while x < w {
+                        let bits: u32 = std.bytes.load_u32_le(input, in_pos)
+                        in_pos += 4u64
+                        let pixel: u32 = pxr24_f32_bits_to_code(bits)
+                        let diff: u32 = ((pixel.to_u64() + 16_777_216u64 - prev.to_u64()) & 16_777_215u64).to_u32()
+                        prev = pixel
+                        out[base + x] = ((diff >> 16u32) & 0xffu32).to_u8()
+                        out[base + w + x] = ((diff >> 8u32) & 0xffu32).to_u8()
+                        out[base + 2u64 * w + x] = (diff & 0xffu32).to_u8()
+                        x += 1u64
+                    }
+                    stream_pos += 3u64 * w
+                },
+            }
+        }
+        row += 1u64
+    }
+    zlib_compress(out.view_of())
+}
+
+/// Decodes a PXR24 block, expanding 24-bit float codes into binary32 with zero low bytes.
+priv fn pxr24_decompress(input: [u8], channels: [Channel], width: u32, height: u32) -> Vec<u8> fails { Error } {
+    pxr24_reject_subsampled(channels)?
+    let raw_size: u64 = block_raw_size(channels, width, height)?
+    let stream_size: u64 = pxr24_stream_size(channels, width, height)?
+    let data: Vec<u8> = zlib_decompress(input, stream_size)?
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw_size)
+    let w: u64 = width.to_u64()
+    let rows: u64 = height.to_u64()
+    let stream_pos: u64 = 0u64
+    let row: u64 = 0u64
+    while row < rows {
+        for c in channels {
+            let base: u64 = stream_pos
+            match c.pixel_type {
+                .Uint => {
+                    let acc: u32 = 0u32
+                    let x: u64 = 0u64
+                    while x < w {
+                        let b0: u32 = data[base + x].to_u32()
+                        let b1: u32 = data[base + w + x].to_u32()
+                        let b2: u32 = data[base + 2u64 * w + x].to_u32()
+                        let b3: u32 = data[base + 3u64 * w + x].to_u32()
+                        let diff: u32 = (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+                        acc = ((acc.to_u64() + diff.to_u64()) & 4_294_967_295u64).to_u32()
+                        out.push((acc & 0xffu32).to_u8())
+                        out.push(((acc >> 8u32) & 0xffu32).to_u8())
+                        out.push(((acc >> 16u32) & 0xffu32).to_u8())
+                        out.push(((acc >> 24u32) & 0xffu32).to_u8())
+                        x += 1u64
+                    }
+                    stream_pos += 4u64 * w
+                },
+                .Half => {
+                    let acc: u32 = 0u32
+                    let x: u64 = 0u64
+                    while x < w {
+                        let b0: u32 = data[base + x].to_u32()
+                        let b1: u32 = data[base + w + x].to_u32()
+                        let diff: u32 = (b0 << 8u32) | b1
+                        acc = ((acc.to_u64() + diff.to_u64()) & 65_535u64).to_u32()
+                        out.push((acc & 0xffu32).to_u8())
+                        out.push(((acc >> 8u32) & 0xffu32).to_u8())
+                        x += 1u64
+                    }
+                    stream_pos += 2u64 * w
+                },
+                .Float => {
+                    let acc: u32 = 0u32
+                    let x: u64 = 0u64
+                    while x < w {
+                        let b0: u32 = data[base + x].to_u32()
+                        let b1: u32 = data[base + w + x].to_u32()
+                        let b2: u32 = data[base + 2u64 * w + x].to_u32()
+                        let diff: u32 = (b0 << 16u32) | (b1 << 8u32) | b2
+                        acc = ((acc.to_u64() + diff.to_u64()) & 4_294_967_295u64).to_u32()
+                        let code: u32 = acc & 0x00ff_ffffu32
+                        out.push(0u8)
+                        out.push((code & 0xffu32).to_u8())
+                        out.push(((code >> 8u32) & 0xffu32).to_u8())
+                        out.push(((code >> 16u32) & 0xffu32).to_u8())
+                        x += 1u64
+                    }
+                    stream_pos += 3u64 * w
+                },
+            }
+        }
+        row += 1u64
+    }
+    if stream_pos != stream_size { fail Error.CompressedSize }
+    out
+}

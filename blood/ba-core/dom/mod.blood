@@ -1,0 +1,3415 @@
+namespace ba_core.dom
+
+//! One authoring document for session, asset, mesh and script adapters.
+//!
+//! An edit constructs a candidate SDNA stream and evaluates it before publishing
+//! either half. Handles name a block *and* its lifetime, never a byte offset.
+//! A checkpoint pins the original bytes and the evaluated graph together.
+
+pub const INSTANCE_PROTO_PROP: str = "baku_instance_proto"
+pub const INSTANCE_MESH_PROP: str = "baku_instance_mesh"
+
+pub fn generation() -> u64 {
+    return ba_core.next_id()
+}
+
+pub fn empty_snapshot() -> Result<ba_scene_graph.Snapshot, ShimError> {
+    let scene = ba_core.scene.default_scene()
+    match ba_scene_graph.Scene.build(scene) {
+        .Ok(snap) => return .Ok(snap)
+        .Err(err) => return .Err(ShimError.from_bsg(err))
+    }
+}
+
+/// Cached direct members of one collection: (link address, object address)
+/// and (link address, child collection address) in list order, plus O(1)
+/// indexes by object and link for edits and membership queries.
+pub struct CollectionData {
+    pub links: Vec<(u64, u64)>
+    pub children: Vec<(u64, u64)>
+    pub objects: Vec<u64>
+    pub object_set: Set<u64>
+    pub by_object: Map<u64, Vec<u64>>
+    pub link_pos: Map<u64, u64>
+}
+
+pub fn CollectionData.new() -> CollectionData {
+    return CollectionData {
+        links: Vec.new<(u64, u64)>(),
+        children: Vec.new<(u64, u64)>(),
+        objects: Vec.new<u64>(),
+        object_set: Set.new<u64>(),
+        by_object: Map.new<u64, Vec<u64>>(),
+        link_pos: Map.new<u64, u64>(),
+    }
+}
+
+pub fn CollectionData.default() -> CollectionData {
+    return CollectionData.new()
+}
+
+pub fn CollectionData.object_links(c: CollectionData, object: u64) -> Vec<u64> {
+    match c.by_object.lookup(object) {
+        .Some(links) => return links
+        .None => return Vec.new<u64>()
+    }
+}
+
+pub fn CollectionData.add_link(mut d: CollectionData, link: u64, object: u64) {
+    d.link_pos.insert(link, d.links.len())
+    d.links.push((link, object))
+    let idx = d.by_object.ensure(object, Vec.new<u64>())
+    d.by_object.push_at(idx, link)
+    if d.object_set.insert(object) {
+        d.objects.push(object)
+    }
+}
+
+pub fn CollectionData.remove_link(mut d: CollectionData, link: u64, object: u64) {
+    match d.link_pos.remove(link) {
+        .Some(pos) => {
+            if pos < d.links.len() {
+                let last = d.links.len() - 1u64
+                if pos != last {
+                    d.links[pos] = d.links[last]
+                }
+                d.links.truncate(last)
+            }
+            if pos < d.links.len() {
+                let moved = d.links[pos]
+                d.link_pos.insert(moved.0, pos)
+            }
+        }
+        .None => {}
+    }
+    let remove_object = false
+    match d.by_object.lookup(object) {
+        .Some(old_links) => {
+            let kept = Vec.new<u64>()
+            for old in old_links {
+                if old != link {
+                    kept.push(old)
+                }
+            }
+            if kept.is_empty() {
+                let _ = d.by_object.remove(object)
+                remove_object = true
+            } else {
+                d.by_object.insert(object, move kept)
+            }
+        }
+        .None => {}
+    }
+    if remove_object {
+        if d.object_set.remove(object) {
+            if d.objects.len() > 0u64 && d.objects[d.objects.len() - 1u64] == object {
+                d.objects.truncate(d.objects.len() - 1u64)
+            } else {
+                let found = false
+                let pos = 0u64
+                let i = 0u64
+                while i < d.objects.len() {
+                    if d.objects[i] == object {
+                        found = true
+                        pos = i
+                        break
+                    }
+                    i += 1u64
+                }
+                if found {
+                    let kept = Vec.with_capacity<u64>(d.objects.len() - 1u64)
+                    let j = 0u64
+                    while j < d.objects.len() {
+                        if j != pos {
+                            kept.push(d.objects[j])
+                        }
+                        j += 1u64
+                    }
+                    d.objects = kept
+                }
+            }
+        }
+    }
+}
+
+/// Cached object bases of one view layer: object address -> base addresses.
+pub struct ViewData {
+    pub bases: Map<u64, Vec<u64>>
+}
+
+pub fn ViewData.new() -> ViewData {
+    return ViewData { bases: Map.new<u64, Vec<u64>>() }
+}
+
+pub fn ViewData.default() -> ViewData {
+    return ViewData.new()
+}
+
+pub fn ViewData.contains_object(v: ViewData, object: u64) -> bool {
+    return v.bases.contains(object)
+}
+
+pub fn ViewData.bases_for(v: ViewData, object: u64) -> Vec<u64> {
+    match v.bases.lookup(object) {
+        .Some(bases) => return bases
+        .None => return Vec.new<u64>()
+    }
+}
+
+pub struct DomCache {
+    pub collections: Map<Key, CollectionData>
+    pub views: Map<Key, ViewData>
+    pub object_collections: Map<u64, Vec<u64>>
+}
+
+pub fn DomCache.new() -> DomCache {
+    return DomCache {
+        collections: Map.new<Key, CollectionData>(),
+        views: Map.new<Key, ViewData>(),
+        object_collections: Map.new<u64, Vec<u64>>(),
+    }
+}
+
+pub fn DomCache.default() -> DomCache {
+    return DomCache.new()
+}
+
+pub fn DomCache.reset(mut c: DomCache) {
+    c.collections.clear()
+    c.views.clear()
+    c.object_collections.clear()
+}
+
+pub fn DomCache.object_collections(c: DomCache, old: u64) -> Option<Vec<u64>> {
+    return c.object_collections.lookup(old)
+}
+
+pub fn DomCache.classify_key(file: ba_blend.Blend, key: Key) -> u8 {
+    let value = match key.value(file) {
+        .Ok(v) => v
+        .Err(_) => return 0u8
+    }
+    match value.ty {
+        "Collection" => return 1u8
+        "ViewLayer" => return 2u8
+        "Object" => return 3u8
+        _ => return 0u8
+    }
+}
+
+pub fn DomCache.apply_edit(
+    mut c: DomCache,
+    ops: [CacheOp],
+    changed: [Key],
+    deleted: [Key],
+    old_file: ba_blend.Blend,
+    _new_file: ba_blend.Blend,
+) {
+    let changed_kinds = Vec.new<(Key, u8)>()
+    let i = 0u64
+    while i < changed.len() {
+        let k = changed[i]
+        let kind = DomCache.classify_key(old_file, k)
+        if kind == 1u8 || kind == 2u8 {
+            changed_kinds.push((k, kind))
+        }
+        i += 1u64
+    }
+    let deleted_kinds = Vec.new<(Key, u8)>()
+    let j = 0u64
+    while j < deleted.len() {
+        let k = deleted[j]
+        let kind = DomCache.classify_key(old_file, k)
+        if kind != 0u8 {
+            deleted_kinds.push((k, kind))
+        }
+        j += 1u64
+    }
+    c.apply_edit_classified(ops, changed_kinds.view_of(), deleted_kinds.view_of())
+}
+
+pub fn DomCache.apply_edit_classified(
+    mut c: DomCache,
+    ops: [CacheOp],
+    changed: [(Key, u8)],
+    deleted: [(Key, u8)],
+) {
+    if ops.len() == 0u64 && changed.len() == 0u64 && deleted.len() == 0u64 {
+        return
+    }
+    let handled = Set.new<Key>()
+    let oi = 0u64
+    while oi < ops.len() {
+        let op = ops[oi]
+        oi += 1u64
+        match op {
+            .ObjectCreated { old } => {
+                c.object_collections.insert(old, Vec.new<u64>())
+            }
+            .ObjectDeleted { old } => {
+                let _ = c.object_collections.remove(old)
+            }
+            .CollectionLinkAdded { collection, link, object } => {
+                let _ = handled.insert(collection)
+                match c.collections.lookup(collection) {
+                    .Some(entry) => {
+                        let updated = entry
+                        updated.add_link(link, object)
+                        c.collections.insert(collection, move updated)
+                    }
+                    .None => {}
+                }
+                match c.object_collections.lookup(object) {
+                    .Some(list) => {
+                        let updated = list
+                        updated.push(collection.old)
+                        c.object_collections.insert(object, move updated)
+                    }
+                    .None => {}
+                }
+            }
+            .CollectionLinkRemoved { collection, link, object } => {
+                let _ = handled.insert(collection)
+                match c.collections.lookup(collection) {
+                    .Some(entry) => {
+                        let updated = entry
+                        updated.remove_link(link, object)
+                        c.collections.insert(collection, move updated)
+                    }
+                    .None => {}
+                }
+                match c.object_collections.lookup(object) {
+                    .Some(list) => {
+                        let removed_first = false
+                        let kept = Vec.new<u64>()
+                        for item in list {
+                            if !removed_first && item == collection.old {
+                                removed_first = true
+                            } else {
+                                kept.push(item)
+                            }
+                        }
+                        c.object_collections.insert(object, move kept)
+                    }
+                    .None => {}
+                }
+            }
+            .CollectionChildAdded { collection, link, child } => {
+                let _ = handled.insert(collection)
+                match c.collections.lookup(collection) {
+                    .Some(entry) => {
+                        let updated = entry
+                        updated.children.push((link, child))
+                        c.collections.insert(collection, move updated)
+                    }
+                    .None => {}
+                }
+            }
+            .CollectionChildRemoved { collection, link, child } => {
+                let _ = handled.insert(collection)
+                match c.collections.lookup(collection) {
+                    .Some(entry) => {
+                        let updated = entry
+                        let kept = Vec.new<(u64, u64)>()
+                        for pair in updated.children {
+                            if !(pair.0 == link && pair.1 == child) {
+                                kept.push(pair)
+                            }
+                        }
+                        updated.children = move kept
+                        c.collections.insert(collection, move updated)
+                    }
+                    .None => {}
+                }
+            }
+            .ViewBaseAdded { view_layer, base, object } => {
+                let _ = handled.insert(view_layer)
+                match c.views.lookup(view_layer) {
+                    .Some(entry) => {
+                        let updated = entry
+                        let bases = match updated.bases.lookup(object) {
+                            .Some(list) => list
+                            .None => Vec.new<u64>()
+                        }
+                        bases.push(base)
+                        updated.bases.insert(object, move bases)
+                        c.views.insert(view_layer, move updated)
+                    }
+                    .None => {}
+                }
+            }
+            .ViewBaseRemoved { view_layer, base, object } => {
+                let _ = handled.insert(view_layer)
+                match c.views.lookup(view_layer) {
+                    .Some(entry) => {
+                        let updated = entry
+                        match updated.bases.lookup(object) {
+                            .Some(list) => {
+                                let kept = Vec.new<u64>()
+                                for item in list {
+                                    if item != base {
+                                        kept.push(item)
+                                    }
+                                }
+                                if kept.is_empty() {
+                                    let _ = updated.bases.remove(object)
+                                } else {
+                                    updated.bases.insert(object, move kept)
+                                }
+                            }
+                            .None => {}
+                        }
+                        c.views.insert(view_layer, move updated)
+                    }
+                    .None => {}
+                }
+            }
+            .CollectionDeleted { key } => {
+                let _ = c.collections.remove(key)
+                c.object_collections.clear()
+            }
+        }
+    }
+    let ci = 0u64
+    while ci < changed.len() {
+        let pair = changed[ci]
+        let key = pair.0
+        let kind = pair.1
+        ci += 1u64
+        if handled.contains(key) {
+            continue
+        }
+        if kind == 1u8 {
+            let _ = c.collections.remove(key)
+            c.object_collections.clear()
+        } else if kind == 2u8 {
+            let _ = c.views.remove(key)
+        }
+    }
+    let di = 0u64
+    while di < deleted.len() {
+        let pair = deleted[di]
+        let key = pair.0
+        let kind = pair.1
+        di += 1u64
+        if kind == 1u8 {
+            let _ = c.collections.remove(key)
+            c.object_collections.clear()
+        } else if kind == 2u8 {
+            let _ = c.views.remove(key)
+        } else if kind == 3u8 {
+            let _ = c.object_collections.remove(key.old)
+        }
+    }
+}
+
+pub struct LazyDoc {
+    pub published: u64
+    pub flushed: bool
+}
+
+pub fn LazyDoc.new() -> LazyDoc {
+    return LazyDoc { published: 0u64, flushed: false }
+}
+
+pub fn LazyDoc.default() -> LazyDoc {
+    return LazyDoc.new()
+}
+
+pub fn scan_collection(value: ba_blend.Value) -> CollectionData {
+    let data = CollectionData.new()
+    for link in value.list("gobject") {
+        let old = link.old
+        let object = link.ptr("ob")
+        if object != 0u64 {
+            data.add_link(old, object)
+        } else {
+            data.link_pos.insert(old, data.links.len())
+            data.links.push((old, 0u64))
+        }
+    }
+    let children = Vec.new<(u64, u64)>()
+    for link in value.list("children") {
+        children.push((link.old, link.ptr("collection")))
+    }
+    data.children = move children
+    return data
+}
+
+pub fn scan_view(value: ba_blend.Value) -> ViewData {
+    let data = ViewData.new()
+    for base in value.list("object_bases") {
+        let object = base.ptr("object")
+        if object != 0u64 {
+            let list = match data.bases.lookup(object) {
+                .Some(v) => v
+                .None => Vec.new<u64>()
+            }
+            list.push(base.old)
+            data.bases.insert(object, move list)
+        }
+    }
+    return data
+}
+
+pub fn collection_data(
+    cache: Option<DomCache>,
+    key: Key,
+    value: ba_blend.Value,
+) -> CollectionData {
+    match cache {
+        .Some(c) => match c.collections.lookup(key) {
+            .Some(data) => return data
+            .None => {}
+        }
+        .None => {}
+    }
+    return scan_collection(value)
+}
+
+pub fn view_data(
+    cache: Option<DomCache>,
+    key: Key,
+    value: ba_blend.Value,
+) -> ViewData {
+    match cache {
+        .Some(c) => match c.views.lookup(key) {
+            .Some(data) => return data
+            .None => {}
+        }
+        .None => {}
+    }
+    return scan_view(value)
+}
+
+pub struct PendingStudioProp {
+    pub target: Handle
+    pub key: str
+    pub value: str
+}
+
+pub fn PendingStudioProp.new(target: Handle, key: str, value: str) -> PendingStudioProp {
+    return PendingStudioProp { target: target, key: key.clone(), value: value.clone() }
+}
+
+pub struct PendingBindAction {
+    pub owner: Handle
+    pub action: Handle
+    pub slot: i32
+    pub need_adt: bool
+}
+
+@derive(Copy)
+pub struct PendingLink {
+    pub collection: Key
+    pub scene: Key
+    pub object: u64
+}
+
+pub struct Document {
+    pub file: ba_core.blend_bridge.BlendSidecar
+    pub authored: Option<ba_blend.BlendOwned>
+    pub pending_frame: Option<i32>
+    pub pending_bind: Option<PendingBindAction>
+    pub pending_studio_props: Vec<PendingStudioProp>
+    pub evaluated: Option<ba_core.blend_bridge.BlendSidecar>
+    pub graph: ba_scene_graph.Snapshot
+    pub pending_writes: Vec<ba_core.dom.drivers.PendingAnimWrite>
+    pub stacks: Map<Key, ba_core.dom.eval.StackHook>
+    pub original: Option<Vec<u8>>
+    pub path: str
+    pub generation: u64
+    pub doc_generation: u64
+    pub lifetimes: Map<Key, u64>
+    pub object_ids: Option<Map<str, [u8; 16]>>
+    pub users_cache: Option<Map<u64, i64>>
+    pub dirty_images: Set<u64>
+    pub ephemeral_packed: Set<u64>
+    pub eval_cache: ba_core.blend_bridge.EvalCache
+    pub authored_rev: u64
+    pub plan_rev: u64
+    pub id_table_rev: u64
+    pub denoise_use_gpu_override: Option<bool>
+    pub cache: DomCache
+    pub next_addr: u64
+    pub dirty: bool
+    pub lazy: LazyDoc
+}
+
+pub fn next_authored_rev() -> u64 {
+    return ba_core.next_id()
+}
+
+pub fn keys(file: ba_blend.Blend) -> Vec<Key> {
+    let out = Vec.new<Key>()
+    let owner = 0u64
+    let blocks = file.blocks_vec()
+    let i = 0u64
+    while i < blocks.len() {
+        let b = blocks[i]
+        if !std.bytes.eq(b.code, b"DATA") {
+            owner = b.old
+        }
+        if b.old != 0u64 && b.sdna != 0u64 {
+            if std.bytes.eq(b.code, b"DATA") {
+                out.push(Key.data(owner, b.old))
+            } else {
+                out.push(Key.id(b.old))
+            }
+        }
+        i += 1u64
+    }
+    return out
+}
+
+pub fn scene(file: ba_blend.Blend) -> Option<ba_blend.Value> from { file } {
+    let globals = file.ids("GLOB")
+    if globals.len() > 0u64 {
+        let g = globals[0u64]
+        let cur_old = g.ptr("curscene")
+        match file.get(cur_old) {
+            .Some(v) => if v.ty == "Scene" { return .Some(v) }
+            .None => {}
+        }
+    }
+    let scenes = file.ids("SC")
+    if scenes.len() > 0u64 {
+        return .Some(scenes[0u64])
+    }
+    return .None
+}
+
+pub fn next_address(file: ba_blend.Blend) -> u64 {
+    let blocks = file.blocks_vec()
+    let max = 0u64
+    let i = 0u64
+    while i < blocks.len() {
+        if blocks[i].old > max {
+            max = blocks[i].old
+        }
+        i += 1u64
+    }
+    let next = ba_core.sat_add_u64(ba_core.sat_add_u64(max, 0x1000u64), 7u64) & ~7u64
+    let at_least = ba_core.sat_add_u64(max, 8u64)
+    if next > at_least {
+        return next
+    }
+    return at_least
+}
+
+priv fn dm_parent_opt(path: str) -> Option<str> {
+    if path.is_empty() {
+        return .None
+    }
+    match ba_core.path_parent(path) {
+        .Some(p) => return .Some(p)
+        .None => return .None
+    }
+}
+
+priv fn dm_sidecar_key(ns: [u8; 16], domain: [u8], addr: u64) -> [u8; 16] {
+    let h = std.hash.Blake3.new()
+    h.update(ns)
+    h.update(domain)
+    let le: [u8; 8] = [0u8; 8]
+    let i = 0u64
+    while i < 8u64 {
+        let shift = i * 8u64
+        le[i] = ((addr >> shift) & 0xffu64).to_u8()
+        i += 1u64
+    }
+    h.update(le)
+    let digest = h.finish()
+    let out: [u8; 16] = [0u8; 16]
+    let j = 0u64
+    while j < 16u64 {
+        out[j] = digest[j]
+        j += 1u64
+    }
+    return out
+}
+
+pub fn Document.parse(bytes: [u8], path: str, previous: Option<Document>) -> Result<Document, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let on_disk = previous is .None
+    return Document.parse_from(bytes, path, previous, on_disk)
+}
+
+/// `on_disk` means `path` is the stream itself. A restore copy keeps the
+/// document path for `//` references but is read from another file.
+pub fn Document.parse_from(
+    bytes: [u8],
+    path: str,
+    previous: Option<Document>,
+    on_disk: bool,
+) -> Result<Document, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let ns_in: Option<[u8; 16]> = .None
+    let document_id: Option<[u8; 16]> = .None
+    if previous is .Some(doc) {
+        ns_in = .Some(doc.file.ns())
+        document_id = .Some(doc.file.document_id())
+    }
+    return Document.parse_with_identity(bytes, path, previous, on_disk, ns_in, document_id)
+}
+
+/// A freshly parsed stream with a cached schema and snapshot. Each document
+/// owns its editable stream so name/ID indexes never alias between engines.
+pub fn Document.decouple_sidecar(cached: ba_core.blend_bridge.BlendSidecar) -> Result<ba_core.blend_bridge.BlendSidecar, ShimError> {
+    let source_bytes = cached.blend().bytes
+    let blend = match ba_blend.BlendOwned.parse_with_limit(source_bytes, std.u64.MAX) {
+        .Ok(v) => v
+        .Err(e) => return .Err(ShimError.from_blend(e))
+    }
+    let built = ba_core.blend_bridge.BlendSidecar.from_parts(
+        blend,
+        cached.ns(),
+        cached.document_id(),
+        cached.original(),
+    )
+    let with_orig = ba_core.blend_bridge.BlendSidecar.with_original(
+        built,
+        cached.original(),
+        cached.warnings(),
+    )
+    return .Ok(ba_core.blend_bridge.BlendSidecar.with_dir(with_orig, cached.dir()))
+}
+
+pub fn Document.parse_with_identity(
+    bytes: [u8],
+    path: str,
+    previous: Option<Document>,
+    on_disk: bool,
+    ns_in: Option<[u8; 16]>,
+    document_id: Option<[u8; 16]>,
+) -> Result<Document, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    return Document.parse_with_identity_and_cache(
+        bytes,
+        path,
+        previous,
+        on_disk,
+        ns_in,
+        document_id,
+        Option<ba_core.blend_bridge.EvalCache>.None,
+    )
+}
+
+pub fn Document.parse_with_identity_and_cache(
+    bytes: [u8],
+    path: str,
+    previous: Option<Document>,
+    _on_disk: bool,
+    ns_in: Option<[u8; 16]>,
+    document_id: Option<[u8; 16]>,
+    reuse_cache: Option<ba_core.blend_bridge.EvalCache>,
+) -> Result<Document, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let authored_rev = next_authored_rev()
+    let plan_rev = authored_rev
+    let id_table_rev = authored_rev
+    let eval_cache: ba_core.blend_bridge.EvalCache = match reuse_cache {
+        .Some(c) => c.clone()
+        .None => {
+            let cache_new = ba_core.blend_bridge.EvalCache.new()
+            if previous is .Some(doc) {
+                cache_new = doc.eval_cache.clone()
+            }
+            cache_new
+        }
+    }
+    let authored = match ba_blend.BlendOwned.parse_with_limit(bytes, std.u64.MAX) {
+        .Ok(v) => v
+        .Err(e) => return .Err(ShimError.from_blend(e))
+    }
+    let original: Option<Vec<u8>> = if !std.bytes.starts_with(bytes, b"BLENDER") {
+        .Some(bytes.to_vec())
+    } else {
+        .None
+    }
+    return Document.from_parsed_blend_with_revs(
+        move authored,
+        original,
+        path,
+        previous,
+        ns_in,
+        document_id,
+        move eval_cache,
+        authored_rev,
+        plan_rev,
+        id_table_rev,
+    )
+}
+
+pub fn Document.lower_parsed_blend(
+    move authored: ba_blend.BlendOwned,
+    path: str,
+    ns_in: Option<[u8; 16]>,
+    document_id: Option<[u8; 16]>,
+    mut cache: Option<ba_core.blend_bridge.EvalCache>,
+    authored_rev: u64,
+    decouple_for_cache: bool,
+) -> Result<(ba_core.blend_bridge.BlendSidecar, Option<ba_core.blend_bridge.BlendSidecar>, ba_scene_graph.Snapshot, Option<ba_core.blend_bridge.BlendSidecar>), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let denoise_use_gpu_override: Option<bool> = if cache is .Some(c) {
+        c.denoise_use_gpu_override
+    } else {
+        Option<bool>.None
+    }
+    return Document.lower_parsed_blend_with_denoise(
+        move authored,
+        path,
+        ns_in,
+        document_id,
+        mut cache,
+        authored_rev,
+        decouple_for_cache,
+        denoise_use_gpu_override,
+    )
+}
+
+pub fn Document.lower_parsed_blend_with_denoise(
+    move authored: ba_blend.BlendOwned,
+    path: str,
+    ns_in: Option<[u8; 16]>,
+    document_id: Option<[u8; 16]>,
+    mut cache: Option<ba_core.blend_bridge.EvalCache>,
+    authored_rev: u64,
+    decouple_for_cache: bool,
+    denoise_use_gpu_override: Option<bool>,
+) -> Result<(ba_core.blend_bridge.BlendSidecar, Option<ba_core.blend_bridge.BlendSidecar>, ba_scene_graph.Snapshot, Option<ba_core.blend_bridge.BlendSidecar>), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let authored_view = ba_blend.BlendOwned.as_view(authored)
+    let patches = match ba_core.dom.eval.compute_channel_patches_blend(
+        authored_view,
+        Option<Vec<([u8; 2], u64)>>.None,
+        Option<(Vec<ba_blend.Action>, ba_core.anim.Stacks)>.None,
+    ) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let ids = ba_core.blend_bridge.derive_identity(authored_view, ns_in, document_id)
+    let ns = ids.0
+    let doc_id = ids.1
+    match patches {
+        .Some(patched) => {
+            let lowered = match ba_core.dom.eval.lower_blend_rev_with_denoise(
+                move patched,
+                path,
+                .Some(ns),
+                .Some(doc_id),
+                mut cache,
+                .Some(authored_rev),
+                denoise_use_gpu_override,
+            ) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let sampled = lowered.0
+            let graph = lowered.1
+            let original = sampled.original()
+            let file = ba_core.blend_bridge.BlendSidecar.unlowered(
+                authored,
+                ns,
+                doc_id,
+                original,
+            )
+            return .Ok((file, .Some(sampled), graph, Option<ba_core.blend_bridge.BlendSidecar>.None))
+        }
+        .None => {
+            let lowered = match ba_core.dom.eval.lower_blend_rev_with_denoise(
+                move authored,
+                path,
+                .Some(ns),
+                .Some(doc_id),
+                mut cache,
+                .Some(authored_rev),
+                denoise_use_gpu_override,
+            ) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let sidecar = lowered.0
+            let graph = lowered.1
+            if decouple_for_cache {
+                let decoupled = match Document.decouple_sidecar(sidecar) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                return .Ok((decoupled, Option<ba_core.blend_bridge.BlendSidecar>.None, graph, .Some(sidecar)))
+            }
+            return .Ok((sidecar, Option<ba_core.blend_bridge.BlendSidecar>.None, graph, Option<ba_core.blend_bridge.BlendSidecar>.None))
+        }
+    }
+}
+
+pub fn Document.from_parsed_blend(
+    move authored: ba_blend.BlendOwned,
+    original: Option<Vec<u8>>,
+    path: str,
+    previous: Option<Document>,
+    ns_in: Option<[u8; 16]>,
+    document_id: Option<[u8; 16]>,
+    reuse_cache: Option<ba_core.blend_bridge.EvalCache>,
+) -> Result<Document, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let inherited_override: Option<bool> = if previous is .Some(doc) {
+        doc.denoise_use_gpu_override
+    } else {
+        Option<bool>.None
+    }
+    return Document.from_parsed_blend_with_denoise(
+        move authored,
+        original,
+        path,
+        previous,
+        ns_in,
+        document_id,
+        reuse_cache,
+        inherited_override,
+    )
+}
+
+pub fn Document.from_parsed_blend_with_denoise(
+    move authored: ba_blend.BlendOwned,
+    original: Option<Vec<u8>>,
+    path: str,
+    previous: Option<Document>,
+    ns_in: Option<[u8; 16]>,
+    document_id: Option<[u8; 16]>,
+    reuse_cache: Option<ba_core.blend_bridge.EvalCache>,
+    denoise_use_gpu_override: Option<bool>,
+) -> Result<Document, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let authored_rev = next_authored_rev()
+    let eval_cache: ba_core.blend_bridge.EvalCache = match reuse_cache {
+        .Some(c) => c.clone()
+        .None => {
+            let cache_new = ba_core.blend_bridge.EvalCache.new()
+            if previous is .Some(doc) {
+                cache_new = doc.eval_cache.clone()
+            }
+            cache_new
+        }
+    }
+    eval_cache.denoise_use_gpu_override = denoise_use_gpu_override
+    let doc_res = Document.from_parsed_blend_with_revs(
+        move authored,
+        original,
+        path,
+        previous,
+        ns_in,
+        document_id,
+        move eval_cache,
+        authored_rev,
+        authored_rev,
+        authored_rev,
+    )
+    let doc = match doc_res {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    doc.denoise_use_gpu_override = denoise_use_gpu_override
+    return .Ok(doc)
+}
+
+pub fn Document.from_parsed_blend_with_revs(
+    move authored: ba_blend.BlendOwned,
+    original: Option<Vec<u8>>,
+    path: str,
+    previous: Option<Document>,
+    ns_in: Option<[u8; 16]>,
+    document_id: Option<[u8; 16]>,
+    move eval_cache: ba_core.blend_bridge.EvalCache,
+    authored_rev: u64,
+    plan_rev: u64,
+    id_table_rev: u64,
+) -> Result<Document, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let cache_opt: Option<ba_core.blend_bridge.EvalCache> = .Some(eval_cache)
+    let lowered = match Document.lower_parsed_blend(
+        move authored,
+        path,
+        ns_in,
+        document_id,
+        mut cache_opt,
+        authored_rev,
+        false,
+    ) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let updated_cache: ba_core.blend_bridge.EvalCache = match cache_opt {
+        .Some(c) => c
+        .None => ba_core.blend_bridge.EvalCache.new()
+    }
+    let inherited_override = updated_cache.denoise_use_gpu_override
+    let file = lowered.0
+    let evaluated = lowered.1
+    let graph = lowered.2
+    let doc_res = Document.finish_parsed(
+        move file,
+        move evaluated,
+        graph,
+        original,
+        path,
+        previous,
+        updated_cache,
+        authored_rev,
+        plan_rev,
+        id_table_rev,
+    )
+    let doc = match doc_res {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    doc.denoise_use_gpu_override = inherited_override
+    return .Ok(doc)
+}
+
+pub fn Document.finish_parsed(
+    move file: ba_core.blend_bridge.BlendSidecar,
+    move evaluated: Option<ba_core.blend_bridge.BlendSidecar>,
+    graph: ba_scene_graph.Snapshot,
+    original: Option<Vec<u8>>,
+    path: str,
+    previous: Option<Document>,
+    eval_cache: ba_core.blend_bridge.EvalCache,
+    authored_rev: u64,
+    plan_rev: u64,
+    id_table_rev: u64,
+) -> Result<Document, ShimError> {
+    let fresh = generation()
+    let block_count = file.blend().blocks_vec().len()
+    let lifetimes = Map.with_capacity<Key, u64>(block_count)
+    let pending_writes: Vec<ba_core.dom.drivers.PendingAnimWrite> = Vec.new<ba_core.dom.drivers.PendingAnimWrite>()
+    let stacks: Map<Key, ba_core.dom.eval.StackHook> = Map.new<Key, ba_core.dom.eval.StackHook>()
+    let dirty_images: Set<u64> = Set.new<u64>()
+    let ephemeral_packed: Set<u64> = Set.new<u64>()
+    let doc_gen = fresh
+    if previous is .Some(prev_doc) {
+        for key in keys(file.blend()) {
+            let lifetime = match prev_doc.lifetimes.lookup(key) {
+                .Some(v) => v
+                .None => fresh
+            }
+            lifetimes.insert(key, lifetime)
+        }
+        pending_writes = prev_doc.pending_writes.clone()
+        stacks = prev_doc.stacks.clone()
+        dirty_images = prev_doc.dirty_images.clone()
+        ephemeral_packed = prev_doc.ephemeral_packed.clone()
+        doc_gen = prev_doc.generation
+    } else {
+        for key in keys(file.blend()) {
+            lifetimes.insert(key, fresh)
+        }
+    }
+    let next_addr = next_address(file.blend())
+    let doc = Document {
+        authored: Option<ba_blend.BlendOwned>.None,
+        pending_frame: Option<i32>.None,
+        pending_bind: Option<PendingBindAction>.None,
+        pending_studio_props: Vec.new<PendingStudioProp>(),
+        evaluated: evaluated,
+        pending_writes: pending_writes,
+        stacks: stacks,
+        file: file,
+        graph: graph.clone(),
+        original: original.clone(),
+        path: path.clone(),
+        generation: doc_gen,
+        doc_generation: fresh,
+        lifetimes: lifetimes,
+        object_ids: Option<Map<str, [u8; 16]>>.None,
+        users_cache: Option<Map<u64, i64>>.None,
+        dirty_images: dirty_images,
+        ephemeral_packed: ephemeral_packed,
+        eval_cache: eval_cache.clone(),
+        authored_rev: authored_rev,
+        plan_rev: plan_rev,
+        id_table_rev: id_table_rev,
+        denoise_use_gpu_override: Option<bool>.None,
+        next_addr: next_addr,
+        cache: DomCache.new(),
+        dirty: false,
+        lazy: LazyDoc.new(),
+    }
+    match ba_core.dom.Document.apply_stacks_only(mut doc) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    doc.object_ids = .None
+    doc.users_cache = .None
+    return .Ok(doc)
+}
+
+pub fn Document.blend(d: Document) -> ba_blend.Blend from { d } {
+    match std.Option.view_of(d.authored) {
+        .Some(a) => return ba_blend.BlendOwned.as_view(a)
+        .None => {}
+    }
+    return ba_blend.BlendOwned.as_view(d.file.blend_owned)
+}
+
+pub fn Document.id_users(d: Document, old: u64) -> i64 {
+    if d.users_cache is .Some(cached) {
+        match cached.lookup(old) {
+            .Some(v) => return v
+            .None => return 0i64
+        }
+    }
+    let map = ba_core.dom.compute_id_users(Document.blend(d))
+    match map.lookup(old) {
+        .Some(v) => return v
+        .None => return 0i64
+    }
+}
+
+pub fn Document.frame(d: Document) -> i32 {
+    if d.pending_frame is .Some(f) {
+        return f
+    }
+    match scene(Document.blend(d)) {
+        .Some(v) => return v.int("r.cfra").to_i32()
+        .None => return 1i32
+    }
+}
+
+priv fn dm_object_entity_map(
+    blend: ba_blend.Blend,
+    ns: [u8; 16],
+    graph: ba_scene_graph.Snapshot,
+) -> Map<str, [u8; 16]> {
+    let out = Map.new<str, [u8; 16]>()
+    for ob in blend.ids("OB") {
+        let ob_name = ob.id_name()
+        if out.contains_str(ob_name) {
+            continue
+        }
+        let id = dm_sidecar_key(ns, b"OB", ob.old)
+        if graph.entity(id) is .Some(_) {
+            out.insert(ob_name, id)
+        }
+    }
+    return out
+}
+
+pub fn Document.object_entity_id(mut d: Document, name: str) -> Option<[u8; 16]> {
+    if d.object_ids is .None {
+        let graph = d.graph.clone()
+        let map = match d.evaluated {
+            .Some(sc) => {
+                let ns = sc.ns
+                let bv = ba_blend.BlendOwned.as_view(sc.blend_owned)
+                dm_object_entity_map(bv, ns, graph)
+            }
+            .None => {
+                let ns = d.file.ns
+                let bv = ba_blend.BlendOwned.as_view(d.file.blend_owned)
+                dm_object_entity_map(bv, ns, graph)
+            }
+        }
+        d.object_ids = .Some(map)
+    }
+    match d.object_ids {
+        .Some(cached) => return cached.lookup(name)
+        .None => return .None
+    }
+}
+
+pub fn Document.clear_caches(mut d: Document) {
+    d.cache.reset()
+}
+
+pub fn Document.collection_data(
+    d: Document,
+    key: Key,
+    value: ba_blend.Value,
+) -> CollectionData {
+    let _ = key
+    return scan_collection(value)
+}
+
+pub fn Document.parse_edit(
+    move finished: FinishedEdit,
+    previous: Document,
+    preserve_authored_rev: bool,
+    preserve_plan_rev: bool,
+) -> Result<Document, ShimError> {
+    let doc = previous.clone()
+    match Document.apply_edit_in_place(mut doc, move finished, preserve_authored_rev, preserve_plan_rev) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    return .Ok(doc)
+}
+
+/// Apply a finished Edit in O(|delta|) time.
+pub fn Document.apply_edit_in_place(
+    mut d: Document,
+    move finished: FinishedEdit,
+    preserve_authored_rev: bool,
+    preserve_plan_rev: bool,
+) -> Result<(), ShimError> {
+    let empty_graph = match empty_snapshot() {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if d.authored is .Some(_) {
+        let authored_opt = d.authored.clone()
+        d.authored = .None
+        match authored_opt {
+            .Some(authored) => {
+                let ns_id = d.file.ns()
+                let doc_id = d.file.document_id()
+                d.file = ba_core.blend_bridge.BlendSidecar.from_parts(
+                    authored,
+                    ns_id,
+                    doc_id,
+                    empty_graph.clone(),
+                )
+            }
+            .None => {}
+        }
+    }
+    let added_keys = finished.added.clone()
+    let deleted_keys = finished.deleted.clone()
+    let changed_keys = finished.changed_keys.clone()
+    let ops = finished.ops.clone()
+    let next_addr = finished.next_addr
+    let deleted_ids_meta = Vec.new<(u64, Option<([u8; 4], str)>, Vec<u64>)>()
+    let changed_ids_meta = Vec.new<(u64, [u8; 4], str)>()
+    let changed_kinds = Vec.new<(Key, u8)>()
+    let deleted_kinds = Vec.new<(Key, u8)>()
+    {
+        let prev_blend = d.file.blend()
+        let di = 0u64
+        while di < deleted_keys.len() {
+            let key = deleted_keys[di]
+            di += 1u64
+            if key.is_data() {
+                continue
+            }
+            let owned = prev_blend.owned_data_olds(key.old)
+            let info: Option<([u8; 4], str)> = match prev_blend.id_block_meta(key.old) {
+                .Some(meta) => match prev_blend.get(key.old) {
+                    .Some(v) => .Some((meta.code, v.id_name()))
+                    .None => .None
+                }
+                .None => .None
+            }
+            deleted_ids_meta.push((key.old, info, owned))
+        }
+        let ci = 0u64
+        while ci < changed_keys.len() {
+            let key = changed_keys[ci]
+            ci += 1u64
+            if key.is_data() {
+                continue
+            }
+            match prev_blend.id_block_meta(key.old) {
+                .Some(meta) => match prev_blend.get(key.old) {
+                    .Some(v) => changed_ids_meta.push((key.old, meta.code, v.id_name()))
+                    .None => {}
+                }
+                .None => {}
+            }
+        }
+        let ck = 0u64
+        while ck < changed_keys.len() {
+            let k = changed_keys[ck]
+            ck += 1u64
+            let kind = DomCache.classify_key(prev_blend, k)
+            if kind == 1u8 || kind == 2u8 {
+                changed_kinds.push((k, kind))
+            }
+        }
+        let dk = 0u64
+        while dk < deleted_keys.len() {
+            let k = deleted_keys[dk]
+            dk += 1u64
+            let kind = DomCache.classify_key(prev_blend, k)
+            if kind != 0u8 {
+                deleted_kinds.push((k, kind))
+            }
+        }
+    }
+    d.lazy = LazyDoc.new()
+    d.evaluated = .None
+    match d.file.apply_delta_unlowered(move finished.delta, empty_graph.clone()) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(ShimError.from_blend(e))
+    }
+    let id_table_changed = false
+    {
+        let new_blend = d.file.blend()
+        let ai = 0u64
+        while ai < added_keys.len() {
+            let key = added_keys[ai]
+            ai += 1u64
+            if key.is_data() {
+                continue
+            }
+            if new_blend.id_block_meta(key.old) is .Some(_) && new_blend.get(key.old) is .Some(_) {
+                id_table_changed = true
+            }
+        }
+        let di2 = 0u64
+        while di2 < deleted_ids_meta.len() {
+            let info = deleted_ids_meta[di2].1
+            di2 += 1u64
+            if info is .Some(_) {
+                id_table_changed = true
+            }
+        }
+        let ci2 = 0u64
+        while ci2 < changed_ids_meta.len() {
+            let old = changed_ids_meta[ci2].0
+            let old_name = changed_ids_meta[ci2].2.clone()
+            ci2 += 1u64
+            match new_blend.get(old) {
+                .Some(new_value) => {
+                    let new_name = new_value.id_name()
+                    if old_name != new_name {
+                        id_table_changed = true
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    d.cache.apply_edit_classified(ops.view_of(), changed_kinds.view_of(), deleted_kinds.view_of())
+    if added_keys.len() > 0u64 || deleted_keys.len() > 0u64 {
+        let dl = 0u64
+        while dl < deleted_keys.len() {
+            let key = deleted_keys[dl]
+            dl += 1u64
+            if key.is_data() {
+                let _ = d.lifetimes.remove(key)
+            }
+        }
+        let dm = 0u64
+        while dm < deleted_ids_meta.len() {
+            let id_old = deleted_ids_meta[dm].0
+            let owned = deleted_ids_meta[dm].2.clone()
+            dm += 1u64
+            let _ = d.lifetimes.remove(Key.id(id_old))
+            for data_old in owned {
+                let _ = d.lifetimes.remove(Key.data(id_old, data_old))
+            }
+        }
+        let fresh = generation()
+        let al = 0u64
+        while al < added_keys.len() {
+            let key = added_keys[al]
+            d.lifetimes.insert(key, fresh)
+            al += 1u64
+        }
+    }
+    d.pending_frame = Option<i32>.None
+    d.pending_bind = Option<PendingBindAction>.None
+    d.pending_studio_props.clear()
+    d.doc_generation = generation()
+    d.graph = empty_graph
+    d.original = Option<Vec<u8>>.None
+    d.object_ids = Option<Map<str, [u8; 16]>>.None
+    d.users_cache = Option<Map<u64, i64>>.None
+    if !preserve_authored_rev {
+        d.authored_rev = next_authored_rev()
+    }
+    if !preserve_plan_rev {
+        d.plan_rev = next_authored_rev()
+    }
+    if id_table_changed {
+        d.id_table_rev = next_authored_rev()
+    }
+    d.next_addr = next_addr
+    d.dirty = true
+    return .Ok(())
+}
+
+pub fn Document.parse_arbitrary(move bytes: Vec<u8>, previous: Document) -> Result<Document, ShimError> {
+    let original: Option<Vec<u8>> = if !std.bytes.starts_with(bytes.view_of(), b"BLENDER") {
+        .Some(bytes.clone())
+    } else {
+        .None
+    }
+    let owned = match ba_blend.BlendOwned.parse_with_limit(bytes.view_of(), std.u64.MAX) {
+        .Ok(v) => v
+        .Err(e) => return .Err(ShimError.from_blend(e))
+    }
+    let fresh = generation()
+    let block_count = owned.layout.blocks.len()
+    let lifetimes = Map.with_capacity<Key, u64>(block_count)
+    let next_addr = {
+        let bv = ba_blend.BlendOwned.as_view(owned)
+        for key in keys(bv) {
+            let lifetime = match previous.lifetimes.lookup(key) {
+                .Some(v) => v
+                .None => fresh
+            }
+            lifetimes.insert(key, lifetime)
+        }
+        next_address(bv)
+    }
+    let empty_graph = match empty_snapshot() {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let sidecar = ba_core.blend_bridge.BlendSidecar.from_parts(
+        owned,
+        previous.file.ns(),
+        previous.file.document_id(),
+        empty_graph.clone(),
+    )
+    return .Ok(Document {
+        authored: Option<ba_blend.BlendOwned>.None,
+        pending_frame: Option<i32>.None,
+        pending_bind: Option<PendingBindAction>.None,
+        pending_studio_props: Vec.new<PendingStudioProp>(),
+        doc_generation: fresh,
+        evaluated: Option<ba_core.blend_bridge.BlendSidecar>.None,
+        pending_writes: previous.pending_writes.clone(),
+        stacks: previous.stacks.clone(),
+        file: sidecar,
+        graph: empty_graph,
+        original: original,
+        path: previous.path.clone(),
+        generation: previous.generation,
+        lifetimes: lifetimes,
+        object_ids: Option<Map<str, [u8; 16]>>.None,
+        users_cache: Option<Map<u64, i64>>.None,
+        dirty_images: previous.dirty_images.clone(),
+        ephemeral_packed: previous.ephemeral_packed.clone(),
+        eval_cache: previous.eval_cache.clone(),
+        authored_rev: next_authored_rev(),
+        plan_rev: next_authored_rev(),
+        id_table_rev: next_authored_rev(),
+        denoise_use_gpu_override: previous.denoise_use_gpu_override,
+        cache: DomCache.new(),
+        next_addr: next_addr,
+        dirty: true,
+        lazy: LazyDoc.new(),
+    })
+}
+
+pub fn Document.flush_document(d: Document) -> Result<Document, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let doc = d.clone()
+    doc.lazy = LazyDoc.new()
+    doc.dirty = false
+    doc.evaluated = .None
+    doc.object_ids = .None
+    doc.users_cache = .None
+    let cache_opt: Option<ba_core.blend_bridge.EvalCache> = .Some(d.eval_cache.clone())
+    let cache_taken: Option<ba_core.blend_bridge.EvalCache> = std.mem.take(mut cache_opt)
+    match cache_taken {
+        .Some(c) => {
+            c.denoise_use_gpu_override = d.denoise_use_gpu_override
+            cache_opt = .Some(move c)
+        }
+        .None => {}
+    }
+    let adt_owners = ba_core.blend_bridge.EvalCache.adt_owners_for_rev(d.eval_cache, d.plan_rev)
+    let cached_actions = ba_core.blend_bridge.EvalCache.actions_for_rev(d.eval_cache, d.plan_rev)
+    let patches_opt = ba_core.dom.eval.compute_channel_patches_blend(
+        d.file.blend(),
+        adt_owners,
+        cached_actions,
+    )?
+    match move patches_opt {
+        .Some(patched) => {
+            let lowered = ba_core.dom.eval.lower_blend_rev_with_denoise(
+                move patched,
+                d.path.clone(),
+                .Some(d.file.ns()),
+                .Some(d.file.document_id()),
+                mut cache_opt,
+                .Some(d.plan_rev),
+                d.denoise_use_gpu_override,
+            )?
+            let sampled = lowered.0
+            let graph = lowered.1
+            let updated = d.file.with_original_and_polygons(graph.clone(), sampled.warnings(), sampled.lazy_polygons()).with_dir(sampled.dir())
+            doc.file = move updated
+            doc.graph = move graph
+            doc.evaluated = .Some(move sampled)
+        }
+        .None => {
+            let lowered = ba_core.dom.eval.lower_existing_sidecar_rev_with_denoise(
+                d.file.clone(),
+                d.path.clone(),
+                mut cache_opt,
+                .Some(d.plan_rev),
+                d.denoise_use_gpu_override,
+            )?
+            doc.file = lowered.0
+            doc.graph = lowered.1
+        }
+    }
+    if cache_opt is .Some(c) {
+        doc.eval_cache = c.clone()
+    }
+    match ba_core.dom.Document.apply_stacks_only(mut doc) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    return .Ok(doc)
+}
+
+pub fn Document.bytes(d: Document) -> Result<Vec<u8>, ShimError> {
+    if d.authored is .Some(a) {
+        let bv = ba_blend.BlendOwned.as_view(a)
+        return ba_core.dom.lift_blend(bv.to_raw_bytes())
+    }
+    match d.original {
+        .Some(orig) => return .Ok(orig.clone())
+        .None => {}
+    }
+    let bv = d.file.blend()
+    return ba_core.dom.lift_blend(bv.to_raw_bytes())
+}
+
+pub fn Document.exact_save_eq(a: Document, b: Document) -> bool {
+    let a_orig: Option<Vec<u8>> = if a.authored is .None { a.original.clone() } else { .None }
+    let b_orig: Option<Vec<u8>> = if b.authored is .None { b.original.clone() } else { .None }
+    match (a_orig, b_orig) {
+        (.Some(ao), .Some(bo)) => {
+            return ba_core.bytes_eq(ao.view_of(), bo.view_of())
+        }
+        (.Some(ao), .None) => {
+            let bb = Document.blend(b)
+            return bb.bytes_eq(ao.view_of())
+        }
+        (.None, .Some(bo)) => {
+            let ab = Document.blend(a)
+            return ab.bytes_eq(bo.view_of())
+        }
+        (.None, .None) => {
+            return blends_equal(Document.blend(a), Document.blend(b))
+        }
+    }
+}
+
+pub struct Checkpoint {
+    pub document: Document
+    pub store_head: ba_scene_graph.Snapshot
+    pub evaluated: Option<ba_scene_graph.Snapshot>
+}
+
+pub fn Checkpoint.exact_save(c: Checkpoint) -> Vec<u8> {
+    match Document.bytes(c.document) {
+        .Ok(v) => return v
+        .Err(_) => return Vec.new<u8>()
+    }
+}
+
+pub fn Checkpoint.doc_generation(c: Checkpoint) -> u64 {
+    return c.document.doc_generation
+}
+
+pub fn Checkpoint.document(c: Checkpoint) -> ba_blend.Blend from { c } {
+    match std.Option.view_of(c.document.authored) {
+        .Some(a) => return ba_blend.BlendOwned.as_view(a)
+        .None => {}
+    }
+    return ba_blend.BlendOwned.as_view(c.document.file.blend_owned)
+}
+
+pub fn Checkpoint.snapshot(mut c: Checkpoint) -> ba_scene_graph.Snapshot needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    match c.evaluated {
+        .Some(snap) => return snap.clone()
+        .None => {}
+    }
+    if c.document.dirty {
+        match Document.flush_document(c.document) {
+            .Ok(flushed) => {
+                let graph = flushed.graph.clone()
+                c.evaluated = .Some(graph.clone())
+                return graph
+            }
+            .Err(_) => {}
+        }
+    }
+    return c.store_head.clone()
+}
+
+pub struct Diff {
+    pub authored_changed: bool
+    pub added_slabs: Vec<[u8; 32]>
+    pub removed_slabs: Vec<[u8; 32]>
+}
+
+pub struct NativeEngine {
+    pub doc: Document
+    pub store: ba_core.store.SceneStore
+    pub epochs: ba_core.dom.epochs.Epochs
+    pub renderer: Option<ba_core.cycles_live.LiveRenderer>
+    pub shader_limits: ba_core.shader_limits.Ledger
+    pub preview_cache: ba_core.dom.render.PreviewMeshCache
+    pub cancel: ba_core.dom.render.RenderCancel
+    pub gpu: bool
+    pub defer_eval: bool
+    pub temp: Option<str>
+    pub in_transaction: bool
+    pub transaction_base: Option<Document>
+    pub transaction_edits: u64
+    pub transaction_created: Option<u64>
+    pub transaction_pending_link: Option<PendingLink>
+    pub defer_eval_depth: u64
+    pub preserve_plan_rev_depth: u64
+    pub frame_eval_active: bool
+}
+
+pub fn NativeEngine.new() -> Result<NativeEngine, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let spec_bytes = match ResetSpec.encode(ResetSpec.default()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    return NativeEngine.from_bytes(spec_bytes.view_of())
+}
+
+pub fn NativeEngine.init_default(gpu: bool) -> Result<NativeEngine, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let eng = match NativeEngine.new() {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    eng.gpu = gpu
+    return .Ok(eng)
+}
+
+pub fn NativeEngine.from_bytes(bytes: [u8]) -> Result<NativeEngine, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    return NativeEngine.load(bytes, "")
+}
+
+pub fn NativeEngine.open(path: str) -> Result<NativeEngine, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let parsed = match read_and_parse_blend(path) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let parsed_authored = parsed.0
+    let parsed_original = parsed.1
+    let reloaded = match reload_linked_libraries(move parsed_authored, move parsed_original, path) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let reloaded_authored = reloaded.0
+    let reloaded_original = reloaded.1
+    let doc = match Document.from_parsed_blend(
+        move reloaded_authored,
+        reloaded_original,
+        path.clone(),
+        Option<Document>.None,
+        Option<[u8; 16]>.None,
+        Option<[u8; 16]>.None,
+        Option<ba_core.blend_bridge.EvalCache>.None,
+    ) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    return .Ok(NativeEngine.from_document(move doc))
+}
+
+pub fn NativeEngine.open_at(path: str, frame: Option<i32>) -> Result<NativeEngine, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if frame is .None {
+        return NativeEngine.open(path)
+    }
+    let frame_val = match frame {
+        .Some(f) => f
+        .None => return NativeEngine.open(path)
+    }
+    if frame_val < -1_048_574i32 || frame_val > 1_048_574i32 {
+        return .Err(ShimError.range("frame outside scene limits"))
+    }
+    let parsed = match read_and_parse_blend(path) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let parsed_authored = parsed.0
+    let parsed_original = parsed.1
+    let reloaded = match reload_linked_libraries(move parsed_authored, move parsed_original, path) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let authored = reloaded.0
+    let original = reloaded.1
+    let current = {
+        let bv = ba_blend.BlendOwned.as_view(authored)
+        match scene(bv) {
+            .Some(v) => v.int("r.cfra").to_i32()
+            .None => 1i32
+        }
+    }
+    if current != frame_val {
+        let target_old = {
+            let bv = ba_blend.BlendOwned.as_view(authored)
+            match scene(bv) {
+                .Some(v) => v.old
+                .None => return .Err(ShimError.missing("no scene"))
+            }
+        }
+        let editor = Edit.new(ba_blend.BlendOwned.as_view(authored))
+        match editor.int(Key.id(target_old), "r.cfra", frame_val.to_i64()) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+        let finished = match editor.finish_meta() {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        match ba_blend.BlendOwned.apply_delta(mut authored, move finished.delta) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(ShimError.from_blend(e))
+        }
+        original = Option<Vec<u8>>.None
+    }
+    let doc = match Document.from_parsed_blend(
+        move authored,
+        original,
+        path.clone(),
+        Option<Document>.None,
+        Option<[u8; 16]>.None,
+        Option<[u8; 16]>.None,
+        Option<ba_core.blend_bridge.EvalCache>.None,
+    ) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    return .Ok(NativeEngine.from_document(move doc))
+}
+
+pub fn NativeEngine.load(bytes: [u8], path: str) -> Result<NativeEngine, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let doc = match Document.parse(bytes, path, Option<Document>.None) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    return .Ok(NativeEngine.from_document(move doc))
+}
+
+pub fn NativeEngine.from_document(move doc: Document) -> NativeEngine {
+    let graph = doc.graph.clone()
+    return NativeEngine {
+        doc: doc,
+        store: ba_core.store.SceneStore.new(graph),
+        epochs: ba_core.dom.epochs.Epochs.new(),
+        renderer: Option<ba_core.cycles_live.LiveRenderer>.None,
+        shader_limits: ba_core.shader_limits.Ledger {},
+        preview_cache: ba_core.dom.render.PreviewMeshCache.new(),
+        cancel: ba_core.dom.render.RenderCancel.new(),
+        gpu: false,
+        defer_eval: false,
+        temp: Option<str>.None,
+        in_transaction: false,
+        transaction_base: Option<Document>.None,
+        transaction_edits: 0u64,
+        transaction_created: Option<u64>.None,
+        transaction_pending_link: Option<PendingLink>.None,
+        defer_eval_depth: 0u64,
+        preserve_plan_rev_depth: 0u64,
+        frame_eval_active: false,
+    }
+}
+
+pub fn NativeEngine.has_live_observers(eng: NativeEngine) -> bool {
+    let renderer_quiet = match eng.renderer {
+        .Some(live) => ba_core.cycles_live.LiveRenderer.is_explicit_only(live)
+        .None => true
+    }
+    if !renderer_quiet {
+        return true
+    }
+    return eng.epochs.readers.len() > 0u64
+}
+
+pub fn NativeEngine.document(eng: NativeEngine) -> ba_blend.Blend from { eng } {
+    match std.Option.view_of(eng.doc.authored) {
+        .Some(a) => return ba_blend.BlendOwned.as_view(a)
+        .None => {}
+    }
+    return ba_blend.BlendOwned.as_view(eng.doc.file.blend_owned)
+}
+
+/// The document with the current frame's animated channels and drivers applied.
+pub fn NativeEngine.evaluated_document(eng: NativeEngine) -> ba_blend.Blend from { eng } {
+    match std.Option.view_of(eng.doc.evaluated) {
+        .Some(sc) => return ba_blend.BlendOwned.as_view(sc.blend_owned)
+        .None => {}
+    }
+    return ba_blend.BlendOwned.as_view(eng.doc.file.blend_owned)
+}
+
+/// Run a batch of authored SDNA edits without re-running CPU mesh deformation on
+/// every intermediate edit.
+pub fn NativeEngine.with_deferred_eval<T>(
+    mut eng: NativeEngine,
+    run: (mut NativeEngine) -> Result<T, ShimError>,
+) -> Result<T, ShimError> {
+    let prev = std.mem.replace(mut eng.defer_eval, true)
+    let out = run(mut eng)
+    eng.defer_eval = prev
+    return out
+}
+
+/// O(1) stage of scene frame seek for interactive scrubbing.
+pub fn NativeEngine.stage_deferred_frame(mut eng: NativeEngine, frame: i32) -> Result<(), ShimError> {
+    if frame < -1_048_574i32 || frame > 1_048_574i32 {
+        return .Err(ShimError.range("frame outside scene limits"))
+    }
+    let scene_h = match NativeEngine.active_scene(eng) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    match NativeEngine.writable(eng, scene_h) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    eng.doc.pending_frame = .Some(frame)
+    eng.doc.doc_generation = generation()
+    return .Ok(())
+}
+
+/// O(1) stage of active studio action + frame switch.
+pub fn NativeEngine.stage_deferred_bind_action_at_frame(
+    mut eng: NativeEngine,
+    owner: Handle,
+    action: Handle,
+    slot: i32,
+    frame: i32,
+    need_adt: bool,
+) -> Result<(), ShimError> {
+    if frame < -1_048_574i32 || frame > 1_048_574i32 {
+        return .Err(ShimError.range("frame outside scene limits"))
+    }
+    let action_val = match NativeEngine.value(eng, action) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if action_val.ty != "bAction" {
+        return .Err(ShimError.invalid("expected an action"))
+    }
+    let scene_h = match NativeEngine.active_scene(eng) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    match NativeEngine.writable(eng, owner) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    match NativeEngine.writable(eng, scene_h) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    eng.doc.pending_bind = .Some(PendingBindAction {
+        owner: owner,
+        action: action,
+        slot: slot,
+        need_adt: need_adt,
+    })
+    eng.doc.pending_frame = .Some(frame)
+    eng.doc.doc_generation = generation()
+    return .Ok(())
+}
+
+pub fn NativeEngine.stage_deferred_idprop_string(mut eng: NativeEngine, target: Handle, key: str, value: str) {
+    let found = false
+    let i = 0u64
+    while i < eng.doc.pending_studio_props.len() {
+        if eng.doc.pending_studio_props[i].target == target && eng.doc.pending_studio_props[i].key == key {
+            eng.doc.pending_studio_props[i].value = value.clone()
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if !found {
+        eng.doc.pending_studio_props.push(PendingStudioProp {
+            target: target,
+            key: key.clone(),
+            value: value.clone(),
+        })
+    }
+    eng.doc.doc_generation = generation()
+}
+
+/// Bind owner's AnimData.action + slot and set active scene frame in one single SDNA edit.
+pub fn NativeEngine.bind_action_at_frame(
+    mut eng: NativeEngine,
+    owner: Handle,
+    action: Handle,
+    slot: i32,
+    frame: i32,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let owner_val = match NativeEngine.value(eng, owner) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let adt_opt = owner_val.follow("adt")
+    let .Some(adt) = adt_opt else {
+        return .Err(ShimError.missing("the ID has no animation data"))
+    }
+    if adt.ty != "AnimData" {
+        return .Err(ShimError.missing("the ID has no animation data"))
+    }
+    let action_val = match NativeEngine.value(eng, action) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if action_val.ty != "bAction" {
+        return .Err(ShimError.invalid("expected an action"))
+    }
+    let slot_field: str = if adt.field("slot_handle") is .Some(_) {
+        "slot_handle"
+    } else {
+        "action_slot_handle"
+    }
+    let adt_key = Key.data(owner.key.owner, adt.old)
+    let action_addr = action.old()
+    let scene_h = match NativeEngine.active_scene(eng) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    match NativeEngine.writable(eng, owner) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    match NativeEngine.writable(eng, scene_h) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    return NativeEngine.edit(mut eng, { mut e => {
+        e.ptr(adt_key, "action", action_addr)?
+        e.int(adt_key, slot_field, slot.to_i64())?
+        e.int(scene_h.key, "r.cfra", frame.to_i64())?
+        match e.value(scene_h.key) {
+            .Ok(scene_val) => {
+                if scene_val.field("r.subframe") is .Some(_) {
+                    e.floats(scene_h.key, "r.subframe", [0.0f32])?
+                }
+            }
+            .Err(err) => return .Err(err)
+        }
+        return .Ok(())
+    }})
+}
+
+pub fn NativeEngine.has_deferred_eval(eng: NativeEngine) -> bool {
+    return eng.doc.dirty
+        || eng.doc.authored is .Some(_)
+        || eng.doc.pending_frame is .Some(_)
+        || eng.doc.pending_bind is .Some(_)
+        || eng.doc.pending_studio_props.len() > 0u64
+}
+
+pub fn NativeEngine.refresh_frame_data(mut eng: NativeEngine) -> Result<(), ShimError> {
+    if eng.frame_eval_active || !ba_core.dom.frame_data.has_bindings(NativeEngine.document(eng)) {
+        return .Ok(())
+    }
+    return .Ok(())
+}
+
+pub fn NativeEngine.sync_frame_metadata(mut eng: NativeEngine) -> Result<(), ShimError> {
+    if eng.frame_eval_active || !ba_core.dom.frame_data.has_bindings(NativeEngine.document(eng)) {
+        return .Ok(())
+    }
+    return .Ok(())
+}
+
+pub fn NativeEngine.flush_deferred_eval(mut eng: NativeEngine) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let pending_bind = eng.doc.pending_bind.clone()
+    let pending_frame = eng.doc.pending_frame
+    let props = std.mem.take(mut eng.doc.pending_studio_props)
+    eng.doc.pending_bind = .None
+    eng.doc.pending_frame = .None
+    if pending_bind is .Some(_) || pending_frame is .Some(_) || props.len() > 0u64 {
+        let prev = std.mem.replace(mut eng.defer_eval, true)
+        match pending_bind {
+            .Some(pb) => {
+                if pb.need_adt {
+                    let _ = NativeEngine.animation_data_create(mut eng, pb.owner)
+                }
+                let f = match pending_frame {
+                    .Some(fv) => fv
+                    .None => Document.frame(eng.doc)
+                }
+                let _ = NativeEngine.bind_action_at_frame(mut eng, pb.owner, pb.action, pb.slot, f)
+            }
+            .None => match pending_frame {
+                .Some(f) => {
+                    let _ = NativeEngine.frame_set(mut eng, f)
+                }
+                .None => {}
+            }
+        }
+        for p in props {
+            let key_owned = p.key.clone()
+            let value_owned = p.value.clone()
+            let _ = NativeEngine.idprop_set(mut eng, p.target, key_owned, ba_core.j_str(value_owned))
+        }
+        eng.defer_eval = prev
+    }
+    match NativeEngine.refresh_frame_data(mut eng) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    if eng.doc.authored is .Some(_) {
+        let authored_opt = eng.doc.authored.clone()
+        eng.doc.authored = .None
+        match authored_opt {
+            .Some(authored) => {
+                let doc = match Document.from_parsed_blend(
+                    move authored,
+                    Option<Vec<u8>>.None,
+                    eng.doc.path.clone(),
+                    .Some(eng.doc.clone()),
+                    .Some(eng.doc.file.ns()),
+                    .Some(eng.doc.file.document_id()),
+                    Option<ba_core.blend_bridge.EvalCache>.None,
+                ) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                if eng.in_transaction {
+                    eng.doc = doc
+                    return .Ok(())
+                }
+                let graph = doc.graph.clone()
+                return NativeEngine.publish(mut eng, move doc, graph)
+            }
+            .None => {}
+        }
+    }
+    if eng.doc.dirty {
+        let flushed = match Document.flush_document(eng.doc) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if eng.in_transaction {
+            eng.doc = flushed
+            return .Ok(())
+        }
+        let graph = flushed.graph.clone()
+        if graph.root() != eng.store.head().root() {
+            return NativeEngine.publish(mut eng, move flushed, graph)
+        } else {
+            eng.doc = flushed
+        }
+    }
+    return .Ok(())
+}
+
+pub fn NativeEngine.exact_save(mut eng: NativeEngine) -> Result<Vec<u8>, ShimError> {
+    return Document.bytes(eng.doc)
+}
+
+pub fn NativeEngine.snapshot_cached(eng: NativeEngine) -> ba_scene_graph.Snapshot {
+    return eng.doc.graph.clone()
+}
+
+pub fn NativeEngine.snapshot(mut eng: NativeEngine) -> Result<ba_scene_graph.Snapshot, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if eng.doc.dirty {
+        let flushed = match Document.flush_document(eng.doc) {
+            .Ok(v) => v
+            .Err(_) => return .Ok(eng.store.head())
+        }
+        let published = false
+        if !eng.in_transaction && eng.doc.lazy.published == 0u64 {
+            match NativeEngine.publish_deferred(mut eng, flushed.graph.clone()) {
+                .Ok(true) => {
+                    eng.doc.lazy.published = 1u64
+                    published = true
+                }
+                .Ok(false) => { published = eng.store.head().root() == flushed.graph.root() }
+                .Err(_) => { published = eng.store.head().root() == flushed.graph.root() }
+            }
+        } else {
+            published = eng.store.head().root() == flushed.graph.root()
+        }
+        if published {
+            return .Ok(eng.store.head())
+        }
+        return .Ok(flushed.graph)
+    }
+    if eng.in_transaction {
+        return .Ok(eng.doc.graph.clone())
+    }
+    return .Ok(eng.store.head())
+}
+
+pub fn NativeEngine.flush(mut eng: NativeEngine) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    return NativeEngine.flush_deferred_eval(mut eng)
+}
+
+pub fn NativeEngine.publish_deferred(
+    mut eng: NativeEngine,
+    graph: ba_scene_graph.Snapshot,
+) -> Result<bool, ShimError> {
+    return ba_core.dom.epochs.Epochs.publish_deferred(mut eng.epochs, mut eng.store, graph)
+}
+
+pub fn NativeEngine.publish(
+    mut eng: NativeEngine,
+    move doc: Document,
+    graph: ba_scene_graph.Snapshot,
+) -> Result<(), ShimError> needs { std.sys.Fs } {
+    match ba_core.dom.epochs.Epochs.publish(mut eng.epochs, mut eng.store, graph) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    match eng.renderer {
+        .Some(live) => {
+            let live_copy = live
+            ba_core.cycles_live.LiveRenderer.reattach(mut live_copy, eng.store)
+        }
+        .None => {}
+    }
+    let out_doc = doc
+    out_doc.graph = eng.store.head()
+    eng.doc = out_doc
+    return .Ok(())
+}
+
+pub fn NativeEngine.subscribe(mut eng: NativeEngine, name: str) -> ba_core.dom.epochs.Subscription needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if eng.doc.dirty {
+        match Document.flush_document(eng.doc) {
+            .Ok(flushed) => {
+                let graph = flushed.graph.clone()
+                if graph.root() != eng.store.head().root() {
+                    match NativeEngine.publish(mut eng, move flushed, graph) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                } else {
+                    eng.doc = flushed
+                    eng.doc.graph = eng.store.head()
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    return ba_core.dom.epochs.Epochs.subscribe(mut eng.epochs, eng.store, name)
+}
+
+pub fn NativeEngine.eval_cache_stats(eng: NativeEngine) -> (u64, u64) {
+    return (
+        ba_core.blend_bridge.EvalCache.hits(eng.doc.eval_cache),
+        ba_core.blend_bridge.EvalCache.misses(eng.doc.eval_cache)
+    )
+}
+
+priv fn dm_doc_warnings(d: Document) -> Vec<str> {
+    match d.evaluated {
+        .Some(sc) => return sc.warnings()
+        .None => return d.file.warnings()
+    }
+}
+
+pub fn NativeEngine.warnings(mut eng: NativeEngine) -> Vec<str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if eng.doc.dirty {
+        match Document.flush_document(eng.doc) {
+            .Ok(flushed) => {
+                return dm_doc_warnings(flushed)
+            }
+            .Err(_) => {}
+        }
+    }
+    return dm_doc_warnings(eng.doc)
+}
+
+pub fn NativeEngine.object_entity_id(mut eng: NativeEngine, name: str) -> Option<[u8; 16]> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if eng.doc.dirty {
+        match Document.flush_document(eng.doc) {
+            .Ok(flushed) => return ba_core.dom.Document.object_entity_id(mut flushed, name)
+            .Err(_) => {}
+        }
+    }
+    return ba_core.dom.Document.object_entity_id(mut eng.doc, name)
+}
+
+pub fn NativeEngine.doc_generation(eng: NativeEngine) -> u64 {
+    return eng.doc.doc_generation
+}
+
+pub fn NativeEngine.checkpoint(eng: NativeEngine) -> Checkpoint {
+    let store_head = eng.store.head()
+    let evaluated: Option<ba_scene_graph.Snapshot> = if !eng.doc.dirty {
+        .Some(store_head.clone())
+    } else {
+        .None
+    }
+    return Checkpoint {
+        document: eng.doc.clone(),
+        store_head: store_head,
+        evaluated: evaluated,
+    }
+}
+
+pub fn NativeEngine.exact_save_eq(eng: NativeEngine, checkpoint: Checkpoint) -> bool {
+    return Document.exact_save_eq(eng.doc, checkpoint.document)
+}
+
+pub fn NativeEngine.diff(mut eng: NativeEngine, mut checkpoint: Checkpoint) -> Diff needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let now = match NativeEngine.snapshot(mut eng) {
+        .Ok(v) => v
+        .Err(_) => eng.store.head()
+    }
+    let before = Checkpoint.snapshot(mut checkpoint)
+    let authored_changed = if !NativeEngine.has_deferred_eval(eng) && eng.doc.doc_generation == checkpoint.document.doc_generation {
+        false
+    } else {
+        !NativeEngine.exact_save_eq(eng, checkpoint)
+    }
+    let added = now.diff(before)
+    let removed = before.diff(now)
+    return Diff {
+        authored_changed: authored_changed,
+        added_slabs: added,
+        removed_slabs: removed,
+    }
+}
+
+pub fn NativeEngine.restore(mut eng: NativeEngine, mut checkpoint: Checkpoint) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let reset_dom = eng.doc.doc_generation != checkpoint.document.doc_generation
+    if reset_dom {
+        ba_core.dom.DomCache.reset(mut eng.doc.cache)
+        ba_core.dom.DomCache.reset(mut checkpoint.document.cache)
+        ba_core.blend_bridge.EvalCache.clear(mut eng.doc.eval_cache)
+        ba_core.blend_bridge.EvalCache.clear(mut checkpoint.document.eval_cache)
+    }
+    if !NativeEngine.has_live_observers(eng) {
+        let head = if checkpoint.document.dirty {
+            checkpoint.store_head.clone()
+        } else {
+            Checkpoint.snapshot(mut checkpoint)
+        }
+        eng.store = ba_core.store.SceneStore.new(head.clone())
+        match eng.renderer {
+            .Some(live) => {
+                let live_copy = live
+                ba_core.cycles_live.LiveRenderer.reattach(mut live_copy, eng.store)
+            }
+            .None => {}
+        }
+        eng.doc = checkpoint.document.clone()
+        eng.epochs = ba_core.dom.epochs.Epochs.new()
+        return .Ok(())
+    }
+    let doc = if checkpoint.document.dirty {
+        match Document.flush_document(checkpoint.document) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        checkpoint.document.clone()
+    }
+    let snap = Checkpoint.snapshot(mut checkpoint)
+    return NativeEngine.publish(mut eng, move doc, snap)
+}
+
+/// Keep intermediate states private, even from live render subscribers.
+pub fn NativeEngine.transaction<T>(
+    mut eng: NativeEngine,
+    run: (mut NativeEngine) -> Result<T, ShimError>,
+) -> Result<T, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if !NativeEngine.has_live_observers(eng) {
+        let backup = eng.doc.clone()
+        backup.lazy = LazyDoc.new()
+        let outer_transaction = eng.in_transaction
+        let outer_base = eng.transaction_base.clone()
+        eng.transaction_base = .None
+        let outer_edits = std.mem.replace(mut eng.transaction_edits, 0u64)
+        let outer_created = eng.transaction_created
+        eng.transaction_created = .None
+        let outer_pending = eng.transaction_pending_link
+        eng.transaction_pending_link = .None
+        eng.in_transaction = true
+        eng.transaction_base = .Some(backup.clone())
+        let outcome = run(mut eng)
+        eng.in_transaction = outer_transaction
+        eng.transaction_base = outer_base
+        eng.transaction_edits = outer_edits
+        eng.transaction_created = outer_created
+        match outcome {
+            .Ok(value) => {
+                match NativeEngine.materialize_pending_link(mut eng) {
+                    .Ok(_) => {}
+                    .Err(error) => {
+                        eng.transaction_pending_link = Option<PendingLink>.None
+                        eng.transaction_pending_link = outer_pending
+                        eng.doc = backup
+                        Document.clear_caches(mut eng.doc)
+                        return .Err(error)
+                    }
+                }
+                eng.transaction_pending_link = outer_pending
+                if !eng.doc.dirty {
+                    if eng.doc.graph.root() == eng.store.head().root() {
+                        eng.doc.graph = eng.store.head()
+                    } else if !outer_transaction {
+                        let doc = eng.doc.clone()
+                        let graph = doc.graph.clone()
+                        match NativeEngine.publish(mut eng, move doc, graph) {
+                            .Ok(_) => {}
+                            .Err(error) => {
+                                eng.doc = backup
+                                Document.clear_caches(mut eng.doc)
+                                return .Err(error)
+                            }
+                        }
+                    }
+                }
+                return .Ok(value)
+            }
+            .Err(error) => {
+                eng.transaction_pending_link = outer_pending
+                eng.doc = backup
+                Document.clear_caches(mut eng.doc)
+                return .Err(error)
+            }
+        }
+    }
+    let base_snap = match NativeEngine.snapshot(mut eng) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let staged = NativeEngine {
+        doc: eng.doc.clone(),
+        store: ba_core.store.SceneStore.new(base_snap),
+        renderer: Option<ba_core.cycles_live.LiveRenderer>.None,
+        shader_limits: ba_core.shader_limits.Ledger {},
+        preview_cache: ba_core.dom.render.PreviewMeshCache.new(),
+        cancel: ba_core.dom.render.RenderCancel.new(),
+        epochs: ba_core.dom.epochs.Epochs.new(),
+        gpu: eng.gpu,
+        defer_eval: eng.defer_eval,
+        temp: Option<str>.None,
+        in_transaction: true,
+        transaction_base: Option<Document>.None,
+        transaction_edits: 0u64,
+        transaction_created: Option<u64>.None,
+        transaction_pending_link: Option<PendingLink>.None,
+        defer_eval_depth: 0u64,
+        preserve_plan_rev_depth: 0u64,
+        frame_eval_active: false,
+    }
+    staged.doc.lazy = LazyDoc.new()
+    let result = match run(mut staged) {
+        .Ok(v) => v
+        .Err(e) => {
+            Document.clear_caches(mut eng.doc)
+            return .Err(e)
+        }
+    }
+    let changed = !blends_equal(Document.blend(staged.doc), Document.blend(eng.doc))
+    if changed {
+        let doc = if staged.doc.dirty {
+            match Document.flush_document(staged.doc) {
+                .Ok(v) => v
+                .Err(e) => {
+                    Document.clear_caches(mut eng.doc)
+                    return .Err(e)
+                }
+            }
+        } else {
+            staged.doc.clone()
+        }
+        let graph = doc.graph.clone()
+        match NativeEngine.publish(mut eng, move doc, graph) {
+            .Ok(_) => {}
+            .Err(e) => {
+                Document.clear_caches(mut eng.doc)
+                return .Err(e)
+            }
+        }
+    } else {
+        eng.doc = staged.doc
+    }
+    return .Ok(result)
+}
+
+pub fn NativeEngine.replace_bytes(mut eng: NativeEngine, move bytes: Vec<u8>) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if Document.blend(eng.doc).bytes_eq(bytes.view_of()) {
+        return .Ok(())
+    }
+    if eng.defer_eval {
+        let parsed = match ba_blend.BlendOwned.parse_with_limit(bytes.view_of(), std.u64.MAX) {
+            .Ok(v) => v
+            .Err(e) => return .Err(ShimError.from_blend(e))
+        }
+        let fresh = generation()
+        let block_count = parsed.layout.blocks.len()
+        let lifetimes = Map.with_capacity<Key, u64>(block_count)
+        {
+            let bv = ba_blend.BlendOwned.as_view(parsed)
+            for key in keys(bv) {
+                let lifetime = match eng.doc.lifetimes.lookup(key) {
+                    .Some(v) => v
+                    .None => fresh
+                }
+                lifetimes.insert(key, lifetime)
+            }
+        }
+        eng.doc.authored = .Some(parsed)
+        eng.doc.original = Option<Vec<u8>>.None
+        eng.doc.doc_generation = fresh
+        eng.doc.lifetimes = lifetimes
+        return .Ok(())
+    }
+    let lazy = eng.in_transaction || !NativeEngine.has_live_observers(eng)
+    let doc = match Document.parse_arbitrary(move bytes, eng.doc) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if lazy {
+        eng.doc = doc
+        return .Ok(())
+    }
+    let flushed = match Document.flush_document(doc) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let graph = flushed.graph.clone()
+    return NativeEngine.publish(mut eng, move flushed, graph)
+}
+
+pub fn NativeEngine.begin_edit(eng: NativeEngine) -> Edit {
+    let owned = match std.Option.view_of(eng.doc.authored) {
+        .Some(a) => a.to_owned()
+        .None => eng.doc.file.blend_owned.clone()
+    }
+    return Edit.from_owned(move owned, eng.doc.cache, eng.doc.next_addr)
+}
+
+pub fn NativeEngine.edit<T>(
+    mut eng: NativeEngine,
+    stage: (mut Edit) -> Result<T, ShimError>,
+) -> Result<T, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    return NativeEngine.edit_with_revs(mut eng, false, false, stage)
+}
+
+pub fn NativeEngine.with_preserved_plan_rev<T>(
+    mut eng: NativeEngine,
+    run: (mut NativeEngine) -> Result<T, ShimError>,
+) -> Result<T, ShimError> {
+    eng.preserve_plan_rev_depth = ba_core.sat_add_u64(eng.preserve_plan_rev_depth, 1u64)
+    let outcome = run(mut eng)
+    eng.preserve_plan_rev_depth = ba_core.sat_sub_u64(eng.preserve_plan_rev_depth, 1u64)
+    return outcome
+}
+
+pub fn NativeEngine.edit_with_revs<T>(
+    mut eng: NativeEngine,
+    preserve_authored_rev: bool,
+    preserve_plan_rev: bool,
+    stage: (mut Edit) -> Result<T, ShimError>,
+) -> Result<T, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if eng.transaction_pending_link is .Some(_) {
+        match NativeEngine.materialize_pending_link(mut eng) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    let from_authored = eng.doc.authored is .Some(_)
+    let taken = if from_authored {
+        match std.mem.replace(mut eng.doc.authored, Option<ba_blend.BlendOwned>.None) {
+            .Some(a) => a
+            .None => ded_empty_blend_owned()
+        }
+    } else {
+        std.mem.replace(mut eng.doc.file.blend_owned, ded_empty_blend_owned())
+    }
+    let editor = Edit.from_owned(move taken, eng.doc.cache, eng.doc.next_addr)
+    let stage_res = stage(mut editor)
+    let fin_res: Result<FinishedEdit, ShimError> = if stage_res is .Ok(_) {
+        editor.finish_meta()
+    } else {
+        .Err(ShimError.invalid("edit aborted"))
+    }
+    let restored = Edit.into_owned(move editor)
+    if from_authored {
+        eng.doc.authored = .Some(move restored)
+    } else {
+        eng.doc.file.blend_owned = move restored
+    }
+    let result = match stage_res {
+        .Ok(v) => v
+        .Err(error) => return .Err(error)
+    }
+    let finished = match fin_res {
+        .Ok(v) => v
+        .Err(error) => return .Err(error)
+    }
+    if finished.delta.is_empty() {
+        return .Ok(result)
+    }
+    match NativeEngine.apply_finished_edit(mut eng, move finished, preserve_authored_rev, preserve_plan_rev) {
+        .Ok(_) => {}
+        .Err(error) => return .Err(error)
+    }
+    return .Ok(result)
+}
+
+pub fn NativeEngine.apply_finished_edit(
+    mut eng: NativeEngine,
+    move finished: FinishedEdit,
+    preserve_authored_rev: bool,
+    preserve_plan_rev: bool,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    return dm_apply_finished(mut eng, move finished, preserve_authored_rev, preserve_plan_rev)
+}
+
+priv fn dm_apply_finished(
+    mut eng: NativeEngine,
+    move finished: FinishedEdit,
+    preserve_authored_rev: bool,
+    preserve_plan_rev: bool,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if finished.delta.is_empty() {
+        return .Ok(())
+    }
+    let in_transaction = eng.in_transaction
+    let live = NativeEngine.has_live_observers(eng)
+    let lazy_safe = finished.lazy_safe
+    let defer = eng.defer_eval_depth > 0u64 || ((eng.defer_eval || in_transaction || !live) && lazy_safe)
+    let preserve_auth = preserve_authored_rev || eng.frame_eval_active
+    let preserve_plan = preserve_plan_rev || eng.preserve_plan_rev_depth > 0u64
+    if defer {
+        match Document.apply_edit_in_place(mut eng.doc, move finished, preserve_auth, preserve_plan) {
+            .Ok(_) => {}
+            .Err(error) => return .Err(error)
+        }
+        if in_transaction {
+            eng.transaction_edits = ba_core.sat_add_u64(eng.transaction_edits, 1u64)
+        }
+        return .Ok(())
+    }
+    let backup = eng.doc.clone()
+    match Document.apply_edit_in_place(mut eng.doc, move finished, preserve_auth, preserve_plan) {
+        .Ok(_) => {}
+        .Err(error) => {
+            eng.doc = backup
+            Document.clear_caches(mut eng.doc)
+            return .Err(error)
+        }
+    }
+    let flushed = match Document.flush_document(eng.doc) {
+        .Ok(v) => v
+        .Err(error) => {
+            eng.doc = backup
+            Document.clear_caches(mut eng.doc)
+            return .Err(error)
+        }
+    }
+    if in_transaction {
+        eng.transaction_edits = ba_core.sat_add_u64(eng.transaction_edits, 1u64)
+        eng.doc = flushed
+        return .Ok(())
+    }
+    let graph = flushed.graph.clone()
+    match NativeEngine.publish(mut eng, move flushed, graph) {
+        .Ok(_) => {}
+        .Err(error) => {
+            eng.doc = backup
+            Document.clear_caches(mut eng.doc)
+            return .Err(error)
+        }
+    }
+    return .Ok(())
+}
+
+/// Stage DOM edits without eagerly flushing scene evaluation.
+pub fn NativeEngine.defer_edit_no_flush<T>(
+    mut eng: NativeEngine,
+    run: (mut NativeEngine) -> Result<T, ShimError>,
+) -> Result<T, ShimError> {
+    eng.defer_eval_depth = ba_core.sat_add_u64(eng.defer_eval_depth, 1u64)
+    let outcome = run(mut eng)
+    eng.defer_eval_depth = ba_core.sat_sub_u64(eng.defer_eval_depth, 1u64)
+    return outcome
+}
+
+/// Flush any deferred edits and publish the evaluated snapshot.
+pub fn NativeEngine.flush_deferred(mut eng: NativeEngine) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    match NativeEngine.refresh_frame_data(mut eng) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    if eng.doc.dirty {
+        let flushed = match Document.flush_document(eng.doc) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if eng.in_transaction {
+            eng.doc = flushed
+        } else {
+            let graph = flushed.graph.clone()
+            return NativeEngine.publish(mut eng, move flushed, graph)
+        }
+    }
+    return .Ok(())
+}
+
+/// Batch a sequence of DOM edits and run evaluation once when the outermost batch finishes.
+pub fn NativeEngine.defer_evaluation<T>(
+    mut eng: NativeEngine,
+    run: (mut NativeEngine) -> Result<T, ShimError>,
+) -> Result<T, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    eng.defer_eval_depth = ba_core.sat_add_u64(eng.defer_eval_depth, 1u64)
+    let outcome = run(mut eng)
+    eng.defer_eval_depth = ba_core.sat_sub_u64(eng.defer_eval_depth, 1u64)
+    let value = match outcome {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if eng.defer_eval_depth == 0u64 && eng.doc.dirty {
+        let flushed = match Document.flush_document(eng.doc) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if eng.in_transaction {
+            eng.doc = flushed
+        } else {
+            let graph = flushed.graph.clone()
+            match NativeEngine.publish(mut eng, move flushed, graph) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+    }
+    return .Ok(value)
+}
+
+pub fn NativeEngine.frame(eng: NativeEngine) -> i32 {
+    return Document.frame(eng.doc)
+}
+
+pub fn NativeEngine.subframe(eng: NativeEngine) -> f32 {
+    match scene(eng.doc.file.blend()) {
+        .Some(v) => return v.float("r.subframe")
+        .None => return 0.0f32
+    }
+}
+
+/// Monotonic revision bumped on every non-frame scene mutation, open, or reset.
+pub fn NativeEngine.authored_rev(eng: NativeEngine) -> u64 {
+    return eng.doc.authored_rev
+}
+
+/// Whether the document has unflushed edits pending evaluation.
+pub fn NativeEngine.is_dirty(eng: NativeEngine) -> bool {
+    return eng.doc.dirty
+}
+
+/// Set or clear an ephemeral render-time override for cycles.denoising_use_gpu.
+pub fn NativeEngine.set_denoise_use_gpu_override(mut eng: NativeEngine, value: Option<bool>) -> Option<bool> {
+    let prev = eng.doc.denoise_use_gpu_override
+    if prev != value {
+        eng.doc.denoise_use_gpu_override = value
+        eng.doc.eval_cache.denoise_use_gpu_override = value
+        eng.doc.dirty = true
+        eng.doc.lazy = LazyDoc.new()
+    }
+    return prev
+}
+
+pub fn NativeEngine.frame_set(mut eng: NativeEngine, frame: i32) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    return NativeEngine.frame_set_subframe(mut eng, frame, 0.0f32)
+}
+
+pub fn NativeEngine.frame_set_subframe(
+    mut eng: NativeEngine,
+    frame: i32,
+    subframe: f32,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if !std.f32.is_finite(subframe) {
+        return .Err(ShimError.value("non-finite subframe"))
+    }
+    if !(subframe >= 0.0f32 && subframe <= 1.0f32) {
+        return .Err(ShimError.range("subframe outside 0..1"))
+    }
+    if frame < -1_048_574i32 || frame > 1_048_574i32 {
+        return .Err(ShimError.range("frame outside scene limits"))
+    }
+    let scene_h = match NativeEngine.active_scene(eng) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    match NativeEngine.writable(eng, scene_h) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let moved = NativeEngine.frame(eng) != frame || std.f32.to_bits(NativeEngine.subframe(eng)) != std.f32.to_bits(subframe)
+    if eng.frame_eval_active || !ba_core.dom.frame_data.has_bindings(NativeEngine.document(eng)) {
+        return dm_seek_frame(mut eng, scene_h, frame, subframe, moved)
+    }
+    let before = eng.doc.clone()
+    let outcome = NativeEngine.defer_edit_no_flush(mut eng, { mut engine =>
+        match dm_seek_frame(mut engine, scene_h, frame, subframe, moved) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+        return NativeEngine.refresh_frame_data(mut engine)
+    })
+    match outcome {
+        .Ok(_) => {}
+        .Err(error) => {
+            eng.doc = before
+            Document.clear_caches(mut eng.doc)
+            return .Err(error)
+        }
+    }
+    if eng.defer_eval_depth == 0u64
+        && !eng.defer_eval
+        && !eng.in_transaction
+        && NativeEngine.has_live_observers(eng)
+    {
+        return NativeEngine.flush_deferred(mut eng)
+    }
+    return .Ok(())
+}
+
+priv fn dm_seek_frame(
+    mut eng: NativeEngine,
+    scene_h: Handle,
+    frame: i32,
+    subframe: f32,
+    moved: bool,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if !moved {
+        return .Ok(())
+    }
+    return NativeEngine.edit_with_revs(mut eng, true, true, { mut e => {
+        e.int(scene_h.key, "r.cfra", frame.to_i64())?
+        match e.value(scene_h.key) {
+            .Ok(scene_val) => {
+                if scene_val.field("r.subframe") is .Some(_) {
+                    e.floats(scene_h.key, "r.subframe", [subframe])?
+                }
+            }
+            .Err(err) => return .Err(err)
+        }
+        return .Ok(())
+    }})
+}
+
+pub fn NativeEngine.scene_set_frame(mut eng: NativeEngine, frame: i32) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    return NativeEngine.frame_set(mut eng, frame)
+}
+
+pub fn NativeEngine.depsgraph_update(mut eng: NativeEngine) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let was_dirty = eng.doc.dirty
+    match NativeEngine.flush_deferred_eval(mut eng) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    if was_dirty {
+        return .Ok(())
+    }
+    let doc = match ba_core.dom.Document.reevaluated(mut eng.doc) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let head = match NativeEngine.snapshot(mut eng) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if doc.graph.root() != head.root() {
+        let graph = doc.graph.clone()
+        return NativeEngine.publish(mut eng, move doc, graph)
+    }
+    ba_core.blend_bridge.EvalCache.adopt_snapshot_if_same_root(mut eng.doc.eval_cache, head)
+    return .Ok(())
+}
+
+pub fn NativeEngine.handle(eng: NativeEngine, key: Key) -> Result<Handle, ShimError> {
+    match eng.doc.lifetimes.lookup(key) {
+        .Some(gen_val) => return .Ok(Handle { key: key, generation: gen_val })
+        .None => return .Err(ShimError.removed("unknown handle"))
+    }
+}
+
+priv fn dm_find_block(b: ba_blend.BlendOwned, owner_old: u64, old: u64, is_data: bool) -> Result<ba_blend.Block, ShimError> {
+    let file = ba_blend.BlendOwned.as_view(b)
+    let .Some(ob) = file.global_raw(owner_old) else {
+        return .Err(ShimError.removed("missing owning ID"))
+    }
+    if !is_data {
+        return .Ok(ob)
+    }
+    let .Some(db) = file.local_data_raw(ob.start, old) else {
+        return .Err(ShimError.removed("missing owned DATA"))
+    }
+    .Ok(db)
+}
+
+priv fn dm_owned_payload(b: ba_blend.BlendOwned, raw_start: u64, len: u64) -> [u8] from { b } {
+    if (raw_start & ba_blend.OVERLAY_START_BIT) != 0u64 {
+        let slot = raw_start & 0x7fff_ffff_ffff_ffffu64
+        if slot < b.overlay.added.len() {
+            if b.overlay.added[slot] is .Some(entry) {
+                return entry.payload.view_of()
+            }
+        }
+        return []
+    }
+    if b.overlay.base_overrides.get_view(raw_start) is .Some(data_v) {
+        if data_v.len() == len {
+            return data_v.view_of()
+        }
+    }
+    let end = if raw_start > std.u64.MAX - len { std.u64.MAX } else { raw_start + len }
+    if raw_start <= b.bytes.len() && end <= b.bytes.len() {
+        return b.bytes.view_of()[raw_start..end]
+    }
+    []
+}
+
+priv fn dm_owned_value(b: ba_blend.BlendOwned, owner_old: u64, old: u64, is_data: bool) -> Result<ba_blend.Value, ShimError> from { b } {
+    let blk = dm_find_block(b, owner_old, old, is_data)?
+    if blk.sdna == 0u64 {
+        return .Err(ShimError.removed("missing SDNA record"))
+    }
+    let .Some(st) = b.dna.structure(blk.sdna) else {
+        return .Err(ShimError.removed("missing SDNA struct"))
+    }
+    let payload = dm_owned_payload(b, blk.start, blk.len)
+    if payload.len() < st.size {
+        return .Err(ShimError.removed("truncated SDNA record"))
+    }
+    .Ok(ba_blend.Value {
+        file: ba_blend.BlendOwned.as_view(b),
+        old: blk.old,
+        start: blk.start,
+        offset: 0u64,
+        data: payload[0u64..st.size],
+        ty: st.name,
+        count: 1u64,
+        pointer: false,
+    })
+}
+
+pub fn NativeEngine.value(eng: NativeEngine, h: Handle) -> Result<ba_blend.Value, ShimError> from { eng } {
+    let cur = match NativeEngine.handle(eng, h.key) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if cur != h {
+        return .Err(ShimError.removed("stale handle"))
+    }
+    let owner_old: u64 = h.key.owner
+    let old: u64 = h.key.old
+    let is_data: bool = h.key.data
+    match std.Option.view_of(eng.doc.authored) {
+        .Some(a) => return dm_owned_value(a, owner_old, old, is_data)
+        .None => return dm_owned_value(eng.doc.file.blend_owned, owner_old, old, is_data)
+    }
+}
+
+pub fn NativeEngine.kind(eng: NativeEngine, h: Handle) -> Result<Kind, ShimError> {
+    let val = match NativeEngine.value(eng, h) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    return .Ok(Kind.from_type(val.ty_str()))
+}
+
+pub fn NativeEngine.writable(eng: NativeEngine, h: Handle) -> Result<(), ShimError> {
+    match NativeEngine.value(eng, h) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let owner = match Key.id(h.key.owner).value(NativeEngine.document(eng)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if owner.ty == "ID" || owner.ptr("id.lib") != 0u64 {
+        return .Err(ShimError.linked("linked datablock: create a local override first"))
+    }
+    return .Ok(())
+}
+
+pub fn NativeEngine.items(eng: NativeEngine, kind: Kind) -> Vec<Handle> {
+    let out = Vec.new<Handle>()
+    if kind.code().is_empty() {
+        return out
+    }
+    let blend = NativeEngine.document(eng)
+    for v in blend.ids(kind.code()) {
+        match NativeEngine.handle(eng, Key.id(v.old)) {
+            .Ok(h) => out.push(h)
+            .Err(_) => {}
+        }
+    }
+    return out
+}
+
+pub fn NativeEngine.find(eng: NativeEngine, kind: Kind, name: str) -> Result<Handle, ShimError> {
+    let blend = NativeEngine.document(eng)
+    let found = false
+    let best_old = 0u64
+    let best_linked = false
+    for v in blend.ids(kind.code()) {
+        if v.id_name() == name {
+            let linked = v.ptr("id.lib") != 0u64
+            if !found || (best_linked && !linked) {
+                found = true
+                best_old = v.old
+                best_linked = linked
+            }
+        }
+    }
+    if !found {
+        return .Err(ShimError.missing("missing ${kind.code()} ${name}"))
+    }
+    return NativeEngine.handle(eng, Key.id(best_old))
+}
+
+pub fn NativeEngine.active_scene(eng: NativeEngine) -> Result<Handle, ShimError> {
+    match scene(NativeEngine.document(eng)) {
+        .Some(v) => return NativeEngine.handle(eng, Key.id(v.old))
+        .None => return .Err(ShimError.missing("no scene"))
+    }
+}
+
+pub fn NativeEngine.view_layer(eng: NativeEngine) -> Result<Handle, ShimError> {
+    let scene_h = match NativeEngine.active_scene(eng) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let sc = match NativeEngine.value(eng, scene_h) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let active = {
+        let globs = NativeEngine.document(eng).ids("GLOB")
+        if globs.len() > 0u64 {
+            globs[0u64].ptr("cur_view_layer")
+        } else {
+            0u64
+        }
+    }
+    let layers = sc.list("view_layers")
+    let chosen: Option<ba_blend.Value> = .None
+    for l in layers {
+        if l.old == active {
+            chosen = .Some(l)
+            break
+        }
+    }
+    if chosen is .None && layers.len() > 0u64 {
+        chosen = .Some(layers[0u64])
+    }
+    let .Some(vl) = chosen else {
+        return .Err(ShimError.missing("no view layer"))
+    }
+    return NativeEngine.handle(eng, Key.data(sc.old, vl.old))
+}
+
+pub fn NativeEngine.active_object(eng: NativeEngine) -> Option<Handle> {
+    let layer_h = match NativeEngine.view_layer(eng) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let layer_val = match NativeEngine.value(eng, layer_h) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let base_opt = layer_val.follow("basact")
+    let .Some(base) = base_opt else {
+        return .None
+    }
+    match NativeEngine.handle(eng, Key.id(base.ptr("object"))) {
+        .Ok(v) => return .Some(v)
+        .Err(_) => return .None
+    }
+}
+
+pub fn NativeEngine.selected_objects(eng: NativeEngine) -> Result<Vec<Handle>, ShimError> {
+    let layer_h = match NativeEngine.view_layer(eng) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let layer_val = match NativeEngine.value(eng, layer_h) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let out = Vec.new<Handle>()
+    for b in layer_val.list("object_bases") {
+        if b.int("flag") & 1i64 != 0i64 {
+            match NativeEngine.handle(eng, Key.id(b.ptr("object"))) {
+                .Ok(h) => out.push(h)
+                .Err(e) => return .Err(e)
+            }
+        }
+    }
+    return .Ok(out)
+}
+
+pub fn NativeEngine.select(
+    mut eng: NativeEngine,
+    selected: [Handle],
+    active: Option<Handle>,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let layer_h = match NativeEngine.view_layer(eng) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    match NativeEngine.writable(eng, layer_h) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let wanted = Set.new<u64>()
+    let si = 0u64
+    while si < selected.len() {
+        let h = selected[si]
+        si += 1u64
+        match NativeEngine.kind(eng, h) {
+            .Ok(k) => if k != Kind.Object { return .Err(ShimError.value("expected an object")) }
+            .Err(e) => return .Err(e)
+        }
+        let _ = wanted.insert(h.old())
+    }
+    if active is .Some(ah) {
+        match NativeEngine.kind(eng, ah) {
+            .Ok(k) => if k != Kind.Object { return .Err(ShimError.value("expected an object")) }
+            .Err(e) => return .Err(e)
+        }
+    }
+    return NativeEngine.edit(mut eng, { mut e => {
+        let current = 0u64
+        let bases = Vec.new<(u64, u64, i64)>()
+        match e.value(layer_h.key) {
+            .Ok(v) => {
+                for base in v.list("object_bases") {
+                    bases.push((base.old, base.ptr("object"), base.int("flag")))
+                }
+            }
+            .Err(err) => return .Err(err)
+        }
+        for pair in bases {
+            let base_old = pair.0
+            let object = pair.1
+            let old_flag = pair.2
+            if active is .Some(ah2) {
+                if ah2.old() == object {
+                    current = base_old
+                }
+            }
+            let bit = if wanted.remove(object) { 1i64 } else { 0i64 }
+            let flag = (old_flag & ~1i64) | bit
+            e.int(Key.data(layer_h.key.owner, base_old), "flag", flag)?
+        }
+        let active_missing = active is .Some(_) && current == 0u64
+        if wanted.len() > 0u64 || active_missing {
+            return .Err(ShimError.missing("object outside view layer"))
+        }
+        return e.ptr(layer_h.key, "basact", current)
+    }})
+}
+
+pub fn NativeEngine.reset(mut eng: NativeEngine, spec: ResetSpec) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let spec_bytes = match ResetSpec.encode(spec) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let next = match NativeEngine.from_bytes(spec_bytes.view_of()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    ba_core.blend_bridge.EvalCache.clear(mut eng.doc.eval_cache)
+    ba_core.dom.NativeEngine.stop_renderer(mut eng)
+    let head = next.store.head()
+    return NativeEngine.publish(mut eng, move next.doc, head)
+}
+
+pub fn NativeEngine.file_reset(mut eng: NativeEngine, width: i32, height: i32, samples: i32, fps: i32) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    return NativeEngine.reset(mut eng, ResetSpec {
+        width: width,
+        height: height,
+        samples: samples,
+        fps: fps,
+        factory: false,
+    })
+}
+
+pub fn NativeEngine.file_open(mut eng: NativeEngine, path: str) -> Result<i32, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let next = match NativeEngine.open(path) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let count = Document.blend(next.doc).ids("OB").len().to_i32()
+    ba_core.blend_bridge.EvalCache.clear(mut eng.doc.eval_cache)
+    ba_core.dom.NativeEngine.stop_renderer(mut eng)
+    let head = next.store.head()
+    match NativeEngine.publish(mut eng, move next.doc, head) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    return .Ok(count)
+}
+
+pub fn NativeEngine.file_open_copy(mut eng: NativeEngine, path: str) -> Result<i32, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    return dm_open_copy(mut eng, path, Option<str>.None, true)
+}
+
+/// Read back what file_save_exact wrote. Linked libraries stay as the copy holds them.
+pub fn NativeEngine.file_open_exact(mut eng: NativeEngine, path: str) -> Result<i32, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    return dm_open_copy(mut eng, path, Option<str>.None, false)
+}
+
+pub fn NativeEngine.file_open_copy_with_home(
+    mut eng: NativeEngine,
+    path: str,
+    document_path: Option<str>,
+) -> Result<i32, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    return dm_open_copy(mut eng, path, document_path, true)
+}
+
+priv fn dm_open_copy(
+    mut eng: NativeEngine,
+    path: str,
+    document_path: Option<str>,
+    reload_libraries: bool,
+) -> Result<i32, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let parsed = match read_and_parse_blend(path) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let authored = parsed.0
+    let original = parsed.1
+    let home: str = match document_path {
+        .Some(p) => if p.is_empty() { eng.doc.path.clone() } else { p.clone() }
+        .None => eng.doc.path.clone()
+    }
+    if home.is_empty() {
+        let globals = ba_blend.BlendOwned.as_view(authored).ids("GLOB")
+        if globals.len() > 0u64 {
+            home = globals[0u64].string("filename")
+        }
+    }
+    let reloaded = if reload_libraries {
+        let reload_base: str = if home.is_empty() { path.clone() } else { home.clone() }
+        match reload_linked_libraries(move authored, move original, reload_base) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        (authored, original)
+    }
+    let reloaded_authored = reloaded.0
+    let reloaded_original = reloaded.1
+    let doc = match Document.from_parsed_blend(
+        move reloaded_authored,
+        reloaded_original,
+        home,
+        Option<Document>.None,
+        .Some(eng.doc.file.ns()),
+        .Some(eng.doc.file.document_id()),
+        .Some(eng.doc.eval_cache.clone()),
+    ) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let count = doc.file.blend().ids("OB").len().to_i32()
+    let graph = doc.graph.clone()
+    match NativeEngine.publish(mut eng, move doc, graph) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    return .Ok(count)
+}
+
+pub fn NativeEngine.file_generation(eng: NativeEngine) -> u64 {
+    return eng.doc.generation
+}
+
+pub fn NativeEngine.file_path(eng: NativeEngine) -> str {
+    return eng.doc.path.clone()
+}
+
+pub fn NativeEngine.file_set_filepath(mut eng: NativeEngine, path: Option<str>) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let new_path: str = match path {
+        .Some(p) => {
+            if ba_core.str_has_nul(p) {
+                return .Err(ShimError.value("NUL in file path"))
+            }
+            p.clone()
+        }
+        .None => ""
+    }
+    let moved = dm_parent_opt(new_path) != dm_parent_opt(eng.doc.path)
+    eng.doc.path = new_path.clone()
+    if moved {
+        let source_owned: ba_blend.BlendOwned = match eng.doc.authored {
+            .Some(a) => a.clone()
+            .None => eng.doc.file.blend_owned.clone()
+        }
+        let doc_res = Document.from_parsed_blend(
+            move source_owned,
+            Option<Vec<u8>>.None,
+            eng.doc.path.clone(),
+            .Some(eng.doc.clone()),
+            .Some(eng.doc.file.ns()),
+            .Some(eng.doc.file.document_id()),
+            Option<ba_core.blend_bridge.EvalCache>.None,
+        )
+        match doc_res {
+            .Ok(doc0) => {
+                let doc = doc0
+                let head = match NativeEngine.snapshot(mut eng) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                if doc.graph.root() != head.root() {
+                    doc.original = eng.doc.original.clone()
+                    let graph = doc.graph.clone()
+                    match NativeEngine.publish(mut eng, move doc, graph) {
+                        .Ok(_) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                } else {
+                    ba_core.blend_bridge.EvalCache.adopt_snapshot_if_same_root(mut eng.doc.eval_cache, head)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    return .Ok(())
+}
+
+pub fn NativeEngine.file_save_exact_bytes(eng: NativeEngine, _path: str) -> Result<Vec<u8>, ShimError> {
+    let blend = NativeEngine.document(eng)
+    return ba_core.dom.lift_blend(blend.to_bytes(ba_blend.Compression.Raw))
+}
+
+pub fn NativeEngine.file_save_exact_against(eng: NativeEngine, _path: str, _base: [u8]) -> Result<Vec<u8>, ShimError> {
+    let blend = NativeEngine.document(eng)
+    return ba_core.dom.lift_blend(blend.to_raw_bytes())
+}
+
+pub fn NativeEngine.file_save_exact(eng: NativeEngine, path: str) -> Result<u64, ShimError> needs { std.sys.Fs } {
+    return write_blend_file(path, NativeEngine.document(eng))
+}
+
+pub fn NativeEngine.file_save(mut eng: NativeEngine, path: str, copy: bool, compress: bool) -> Result<u64, ShimError> needs { std.sys.Fs, std.sys.Env } {
+    match NativeEngine.sync_frame_metadata(mut eng) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let len: u64 = if compress {
+        let bytes = match ba_core.dom.lift_blend(NativeEngine.document(eng).to_bytes(ba_blend.Compression.Zstd)) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        match write_file(path, bytes.view_of()) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        match write_blend_file(path, NativeEngine.document(eng)) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    }
+    if !copy {
+        eng.doc.path = path.clone()
+    }
+    return .Ok(len)
+}
+
+pub fn NativeEngine.save(mut eng: NativeEngine, path: str) -> Result<u64, ShimError> needs { std.sys.Fs, std.sys.Env } {
+    match NativeEngine.sync_frame_metadata(mut eng) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let len: u64 = if eng.doc.authored is .None && eng.doc.original is .Some(_) {
+        let bytes = match Document.bytes(eng.doc) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        match write_file(path, bytes.view_of()) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        match write_blend_file(path, NativeEngine.document(eng)) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    }
+    eng.doc.path = path.clone()
+    return .Ok(len)
+}
+
+pub fn NativeEngine.version(_eng: NativeEngine) -> str {
+    return "5.3.0"
+}
+
+pub fn NativeEngine.tempdir_session(mut eng: NativeEngine) -> Result<str, ShimError> needs { ba_core.CoreOs, std.sys.Env } {
+    if eng.temp is .Some(p) {
+        return .Ok(p.clone())
+    }
+    let prefix = ba_core.path_join(ba_core.path_temp_dir(), "baku-session-")
+    let dir = match ba_core.os_mkdtemp(prefix) {
+        .Ok(p) => p
+        .Err(e) => return .Err(ShimError.from_core(e))
+    }
+    eng.temp = .Some(dir.clone())
+    return .Ok(dir)
+}
+
+/// Release engine-owned external resources: stop any live Cycles worker
+/// process, remove the temporary session directory, and retire the
+/// cancellation box.
+pub fn NativeEngine.close(mut eng: NativeEngine) needs { ba_core.CoreOs, std.sys.Fs } {
+    let old = std.mem.take(mut eng.renderer)
+    match old {
+        .Some(live) => {
+            let live_local = live
+            ba_core.cycles_live.LiveRenderer.shutdown(mut live_local)
+        }
+        .None => {}
+    }
+    let temp_opt = std.mem.take(mut eng.temp)
+    match temp_opt {
+        .Some(dir) => {
+            let _ = ba_core.fs_remove_tree(dir)
+        }
+        .None => {}
+    }
+    ba_core.dom.render.RenderCancel.destroy(eng.cancel)
+}
+
+pub fn reload_linked_libraries(
+    move authored: ba_blend.BlendOwned,
+    move original: Option<Vec<u8>>,
+    doc_path: str,
+) -> Result<(ba_blend.BlendOwned, Option<Vec<u8>>), ShimError> needs { std.sys.Fs } {
+    let reloaded: Option<Vec<u8>> = {
+        let bv = ba_blend.BlendOwned.as_view(authored)
+        if bv.libraries().len() > 0u64 {
+            match ba_core.dom.lift_blend(ba_blend.linker_reload_libraries(bv, doc_path)) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+        } else {
+            Option<Vec<u8>>.None
+        }
+    }
+    match reloaded {
+        .Some(bytes) => {
+            let parsed = match ba_blend.BlendOwned.parse_with_limit(bytes.view_of(), std.u64.MAX) {
+                .Ok(v) => v
+                .Err(e) => return .Err(ShimError.from_blend(e))
+            }
+            return .Ok((parsed, Option<Vec<u8>>.None))
+        }
+        .None => {}
+    }
+    return .Ok((move authored, move original))
+}
+
+pub fn read_and_parse_blend(path: str) -> Result<(ba_blend.BlendOwned, Option<Vec<u8>>), ShimError> needs { std.sys.Fs } {
+    let mapped_res = match ba_core.blend_bridge.open_mapped_blend(path, { bytes => strip_fluid_trailer(bytes).len() }) {
+        .Ok(v) => v
+        .Err(e) => return .Err(ShimError.from_core(e))
+    }
+    match mapped_res {
+        .Some(mapped) => {
+            let parsed = match ba_blend.BlendOwned.parse_with_limit(mapped.view_of(), std.u64.MAX) {
+                .Ok(v) => v
+                .Err(e) => return .Err(ShimError.from_blend(e))
+            }
+            return .Ok((parsed, Option<Vec<u8>>.None))
+        }
+        .None => {}
+    }
+    let raw = match ba_core.fs_read(path) {
+        .Ok(v) => v
+        .Err(e) => return .Err(ShimError.io(ba_core.Error.format(e)))
+    }
+    let stripped_len = strip_fluid_trailer(raw.view_of()).len()
+    raw.truncate(stripped_len)
+    if std.bytes.starts_with(raw.view_of(), b"BLENDER") {
+        let parsed = match ba_blend.BlendOwned.parse_with_limit(raw.view_of(), std.u64.MAX) {
+            .Ok(v) => v
+            .Err(e) => return .Err(ShimError.from_blend(e))
+        }
+        return .Ok((parsed, Option<Vec<u8>>.None))
+    }
+    let parsed = match ba_blend.BlendOwned.parse_with_limit(raw.view_of(), std.u64.MAX) {
+        .Ok(v) => v
+        .Err(e) => return .Err(ShimError.from_blend(e))
+    }
+    return .Ok((parsed, .Some(raw)))
+}
+
+pub fn blends_equal(a: ba_blend.Blend, b: ba_blend.Blend) -> bool {
+    let a_bytes = match a.to_raw_bytes() {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    let b_bytes = match b.to_raw_bytes() {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    return ba_core.bytes_eq(a_bytes.view_of(), b_bytes.view_of())
+}
+
+pub fn write_blend_file(path: str, blend: ba_blend.Blend) -> Result<u64, ShimError> needs { std.sys.Fs } {
+    let bytes = match ba_core.dom.lift_blend(blend.to_raw_bytes()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let len = bytes.len()
+    let _ = try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+    } catch {
+        e => return .Err(ShimError.from_io(e))
+    }
+    return .Ok(len)
+}
+
+pub fn write_file(path: str, bytes: [u8]) -> Result<u64, ShimError> needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        e => return .Err(ShimError.from_io(e))
+    }
+    return .Ok(bytes.len())
+}
+
+pub fn strip_fluid_trailer(bytes: [u8]) -> [u8] from { bytes } {
+    if bytes.len() >= 12u64 && ba_core.bytes_eq(bytes[bytes.len() - 8u64..bytes.len()], b"BASIM001") {
+        let end = bytes.len() - 12u64
+        let len = ba_core.load_u32_le(bytes, end).to_u64()
+        if len < 12u64 || len > end {
+            return bytes
+        }
+        let body_start = end - len
+        let version = ba_core.load_u32_le(bytes, body_start)
+        let blend = ba_core.load_u64_le(bytes, body_start + 4u64)
+        // BASIM001 version 1 = sim tracks only; version 2 = VERSION_WITH_ACTORS.
+        if (version == 1u32 || version == 2u32) && blend <= body_start {
+            return bytes[0u64..blend]
+        }
+        return bytes
+    }
+    if bytes.len() < 12u64 || !ba_core.bytes_eq(bytes[bytes.len() - 8u64..bytes.len()], b"BAFLUID1") {
+        return bytes
+    }
+    let end = bytes.len() - 12u64
+    let len = ba_core.load_u32_le(bytes, end).to_u64()
+    if len > end {
+        return bytes
+    }
+    let body_start = end - len
+    let doc = try {
+        std.json.Doc.parse_bytes(bytes[body_start..end])?
+    } catch {
+        std.json.Bad { .. } => return bytes
+    }
+    let root = doc.root()
+    let node_opt = root.get("blend")
+    let blend: u64 = match node_opt {
+        .Some(node) => match node.as_u64() {
+            .Some(v) => v
+            .None => return bytes
+        }
+        .None => return bytes
+    }
+    if blend <= body_start {
+        return bytes[0u64..blend]
+    }
+    return bytes
+}

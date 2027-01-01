@@ -1,0 +1,632 @@
+/// Typed geometry DAG: node graph compilation, socket evaluation, fields,
+/// face point streams, instances and primitive settings.
+namespace ba_core.geonodes
+
+// ---------------------------------------------------------------------------
+// field.rs expression tree
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum CompareOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+@derive(Copy, Eq, Show)
+pub enum Axis {
+    X
+    Y
+    Z
+}
+
+pub enum Field {
+    Position
+    Normal
+    Index
+    Float(f32)
+    Vector(math.Vec3)
+    Bool(bool)
+    Add(Field, Field)
+    Subtract(Field, Field)
+    Multiply(Field, Field)
+    Divide(Field, Field)
+    Min(Field, Field)
+    Max(Field, Field)
+    Clamp(Field, Field, Field)
+    CombineXYZ(Field, Field, Field)
+    SeparateXYZ(Field, Axis)
+    Dot(Field, Field)
+    Cross(Field, Field)
+    Normalize(Field)
+    Length(Field)
+    Absolute(Field)
+    Sine(Field)
+    Cosine(Field)
+    MapRange {
+        value: Field
+        from_min: Field
+        from_max: Field
+        to_min: Field
+        to_max: Field
+        clamp: bool
+    }
+    MapRangeSmooth {
+        value: Field
+        from_min: Field
+        from_max: Field
+        to_min: Field
+        to_max: Field
+        smoother: bool
+    }
+    ColorRamp {
+        fac: Field
+        stops: Vec<(f32, math.Vec3)>
+    }
+    Noise3D {
+        position: Field
+        detail: u32
+        roughness: f32
+    }
+    Voronoi3D {
+        position: Field
+    }
+    Compare {
+        a: Field
+        b: Field
+        op: CompareOp
+    }
+    Select {
+        condition: Field
+        if_true: Field
+        if_false: Field
+    }
+}
+
+// ---------------------------------------------------------------------------
+// face_points.rs
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct FacePoint {
+    pub weights: math.Vec3
+    pub id: u32
+}
+
+priv fn gng_pair(x: u32, y: u32) -> u32 {
+    let init = 0xdeadbf04u32
+    finalize(
+        ba_core.wrap_add_u32(init, x),
+        ba_core.wrap_add_u32(init, y),
+        init
+    )
+}
+
+priv fn gng_triple(keys: [u32; 3]) -> u32 {
+    let base = 0xdeadbf08u32
+    finalize(
+        ba_core.wrap_add_u32(base, keys[0u64]),
+        ba_core.wrap_add_u32(base, keys[1u64]),
+        ba_core.wrap_add_u32(base, keys[2u64])
+    )
+}
+
+@overflow(wrap)
+priv fn gng_lcg_next(state: u64) -> u64 {
+    (state * 0x5deece66du64 + 11u64) & 0xffff_ffff_ffffu64
+}
+
+priv fn gng_lcg_f32(state: u64) -> f32 {
+    (state >> 17u64).to_f32() / 2147483648.0f32
+}
+
+pub fn FacePoint.random_vector(p: FacePoint, seed: u32) -> math.Vec3 {
+    let r = gng_triple([seed, p.id, 0u32]).to_f32() / 4294967296.0f32
+    let g = gng_triple([seed, p.id, 1u32]).to_f32() / 4294967296.0f32
+    let b = gng_triple([seed, p.id, 2u32]).to_f32() / 4294967296.0f32
+    math.Vec3.new(r, g, b)
+}
+
+/// Random-mode distribution over an evaluated triangle. Blender rounds
+/// density per triangle, then consumes that same stream in barycentric
+/// pairs. The exact float bits of each pair are part of the point ID.
+pub fn face_points(index: u32, seed: u32, expected: f32) -> Option<Vec<FacePoint>> {
+    if !(expected >= 0.0f32 && expected < 4294967296.0f32) {
+        return .None
+    }
+    let hash = gng_pair(index, ba_core.wrap_mul_u32(seed, 5383843u32))
+    let state0: u64 = (hash.to_u64() << 16u64) | 0x330eu64
+    let state1 = gng_lcg_next(state0)
+    let first_draw = gng_lcg_f32(state1)
+    let base_count = expected.to_u64()
+    let count = if expected.fract() > first_draw { base_count + 1u64 } else { base_count }
+    let out = Vec.with_capacity<FacePoint>(count)
+    let state = state1
+    let i = 0u64
+    while i < count {
+        state = gng_lcg_next(state)
+        let x0 = gng_lcg_f32(state)
+        state = gng_lcg_next(state)
+        let y0 = gng_lcg_f32(state)
+        let x = x0
+        let y = y0
+        if x + y > 1.0f32 {
+            x = 1.0f32 - x
+            y = 1.0f32 - y
+        }
+        let weights = math.Vec3.new(x, y, 1.0f32 - x - y)
+        let id = gng_pair(
+            gng_triple([weights.x.to_bits(), weights.y.to_bits(), weights.z.to_bits()]),
+            index
+        )
+        out.push(FacePoint { weights: weights, id: id })
+        i += 1u64
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// scatter.rs settings
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct DistributePoints {
+    pub count: u32
+    pub seed: u32
+    pub min_distance: f32
+}
+
+// ---------------------------------------------------------------------------
+// instances.rs types
+// ---------------------------------------------------------------------------
+
+/// A compact batch of rigid/affine instance transforms referencing a shared prototype.
+pub struct Instances {
+    pub transforms: Vec<math.Mat4>
+    pub prototype: Mesh
+    priv normal_matrix: math.Mat4
+}
+
+// ---------------------------------------------------------------------------
+// primitives.rs types
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub enum MeshPrimitive {
+    Cube {
+        size: math.Vec3
+    }
+    Grid {
+        vertices: [u32; 2]
+        size: math.Vec2
+    }
+    UVSphere {
+        segments: u32
+        rings: u32
+        radius: f32
+    }
+    IcoSphere {
+        subdivisions: u32
+        radius: f32
+    }
+    Cylinder {
+        vertices: u32
+        radius: f32
+        depth: f32
+    }
+    Cone {
+        vertices: u32
+        radius_bottom: f32
+        radius_top: f32
+        depth: f32
+    }
+    Torus {
+        major_segments: u32
+        minor_segments: u32
+        major_radius: f32
+        minor_radius: f32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// mod.rs node graph
+// ---------------------------------------------------------------------------
+
+pub enum Node {
+    Input(Mesh)
+    MeshPrimitive(MeshPrimitive)
+    Modifier {
+        input: u64
+        modifier: Modifier
+    }
+    TransformGeometry {
+        input: u64
+        transform: math.Mat4
+    }
+    SetPosition {
+        input: u64
+        position: Field
+        offset: Field
+        selection: Field
+    }
+    SubdivideMesh {
+        input: u64
+        levels: u32
+    }
+    ExtrudeMesh {
+        input: u64
+        offset: math.Vec3
+    }
+    DistributePointsOnFaces {
+        input: u64
+        settings: DistributePoints
+    }
+    InstanceOnPoints {
+        points: u64
+        prototype: u64
+        transform: math.Mat4
+    }
+    RealizeInstances {
+        input: u64
+    }
+    JoinGeometry(Vec<u64>)
+    MergeByDistance {
+        input: u64
+        distance: f32
+    }
+    SetShadeSmooth {
+        input: u64
+        smooth: bool
+    }
+    SetMaterial {
+        input: u64
+        material: u32
+    }
+}
+
+pub enum SocketValue {
+    Mesh(Mesh)
+    Instances(Instances)
+}
+
+pub fn SocketValue.mesh(s: SocketValue) -> Result<Mesh, ba_core.Error> {
+    match s {
+        .Mesh(m) => .Ok(m.clone()),
+        .Instances(_) => ba_core.bail("mesh socket required")
+    }
+}
+
+pub struct NodeGraph {
+    pub nodes: Vec<Node>
+    pub output: u64
+}
+
+pub fn NodeGraph.new() -> NodeGraph {
+    NodeGraph { nodes: Vec.new<Node>(), output: 0u64 }
+}
+
+pub fn NodeGraph.default() -> NodeGraph {
+    NodeGraph.new()
+}
+
+/// A validated execution schedule, reusable across frames.
+pub struct CompiledGraph {
+    priv nodes: Vec<Node>
+    priv output: u64
+    priv order: Vec<u64>
+    priv host: Vec<bool>
+    priv users: Vec<u64>
+}
+
+priv fn gng_node_inputs(n: Node) -> Vec<u64> {
+    match n {
+        .Input(_) | .MeshPrimitive(_) => Vec.new<u64>()
+        .InstanceOnPoints { points, prototype, .. } => {
+            let v = Vec.with_capacity<u64>(2u64)
+            v.push(points)
+            v.push(prototype)
+            v
+        }
+        .JoinGeometry(ids) => {
+            let v = Vec.with_capacity<u64>(ids.len())
+            let i = 0u64
+            while i < ids.len() {
+                v.push(ids[i])
+                i += 1u64
+            }
+            v
+        }
+        .Modifier { input, .. } | .TransformGeometry { input, .. } | .SetPosition { input, .. } | .SubdivideMesh { input, .. } | .ExtrudeMesh { input, .. } | .DistributePointsOnFaces { input, .. } | .RealizeInstances { input } | .MergeByDistance { input, .. } | .SetShadeSmooth { input, .. } | .SetMaterial { input, .. } => {
+            let v = Vec.with_capacity<u64>(1u64)
+            v.push(input)
+            v
+        }
+    }
+}
+
+priv fn gng_node_needs_host(n: Node, terminal: bool) -> bool {
+    match n {
+        .Modifier { modifier, .. } => Modifier.needs_host(modifier)
+        .DistributePointsOnFaces { settings, .. } => {
+            !terminal && settings.min_distance > 0.0f32
+        }
+        .MergeByDistance { .. } => !terminal
+        _ => false
+    }
+}
+
+priv fn gng_mesh_input(
+    e: Engine,
+    values: [Option<SocketValue>],
+    id: u64,
+) -> Result<Mesh, ba_core.Error> {
+    let v = match values[id] {
+        .Some(v) => v
+        .None => return ba_core.bail("missing socket ${id}")
+    }
+    match v {
+        .Mesh(m) => m.resident(e)
+        .Instances(_) => ba_core.bail("mesh socket required")
+    }
+}
+
+priv fn gng_node_run(
+    n: Node,
+    e: Engine,
+    values: [Option<SocketValue>],
+) -> Result<SocketValue, ba_core.Error> {
+    match n {
+        .Input(m) => .Ok(SocketValue.Mesh(m.resident(e)?))
+        .MeshPrimitive(p) => .Ok(SocketValue.Mesh(MeshPrimitive.build(p, e)?))
+        .Modifier { input, modifier } => {
+            let m = gng_mesh_input(e, values, input)?
+            let out = Modifier.apply(modifier, e, m)?
+            .Ok(SocketValue.Mesh(out))
+        }
+        .TransformGeometry { input, transform } => {
+            let m = gng_mesh_input(e, values, input)?
+            let out = gngo_transform_mesh(e, m, transform)?
+            .Ok(SocketValue.Mesh(out))
+        }
+        .SetPosition { input, position, offset, selection } => {
+            let m = gng_mesh_input(e, values, input)?
+            let out = set_position(e, m, position, offset, selection)?
+            .Ok(SocketValue.Mesh(out))
+        }
+        .SubdivideMesh { input, levels } => {
+            let m = gng_mesh_input(e, values, input)?
+            let op = Subsurf { levels: levels, simple: true }
+            let out = op.apply(e, m)?
+            .Ok(SocketValue.Mesh(out))
+        }
+        .ExtrudeMesh { input, offset } => {
+            let m = gng_mesh_input(e, values, input)?
+            let out = Solidify.extrude(e, m, offset)?
+            .Ok(SocketValue.Mesh(out))
+        }
+        .DistributePointsOnFaces { input, settings } => {
+            let m = gng_mesh_input(e, values, input)?
+            let out = DistributePoints.apply(settings, e, m)?
+            .Ok(SocketValue.Mesh(out))
+        }
+        .InstanceOnPoints { points, prototype, transform } => {
+            let pm = gng_mesh_input(e, values, points)?
+            let prm = gng_mesh_input(e, values, prototype)?
+            let inst = instance_on_points(e, pm, prm, transform)?
+            .Ok(SocketValue.Instances(inst))
+        }
+        .RealizeInstances { input } => {
+            let v = match values[input] {
+                .Some(v) => v
+                .None => return ba_core.bail("missing socket ${input}")
+            }
+            match v {
+                .Instances(instances) => {
+                    let out = realize(e, instances)?
+                    .Ok(SocketValue.Mesh(out))
+                }
+                .Mesh(_) => ba_core.bail("expected instance socket")
+            }
+        }
+        .JoinGeometry(inputs) => {
+            let meshes = Vec.with_capacity<Mesh>(inputs.len())
+            let i = 0u64
+            while i < inputs.len() {
+                meshes.push(gng_mesh_input(e, values, inputs[i])?)
+                i += 1u64
+            }
+            let out = join(e, meshes.view_of())?
+            .Ok(SocketValue.Mesh(out))
+        }
+        .MergeByDistance { input, distance } => {
+            let m = gng_mesh_input(e, values, input)?
+            let out = merge_by_distance(e, m, distance)?
+            .Ok(SocketValue.Mesh(out))
+        }
+        .SetShadeSmooth { input, smooth } => {
+            let m = gng_mesh_input(e, values, input)?
+            let face_count = m.topology.face_count()
+            let value = if smooth { 1u32 } else { 0u32 }
+            m.smooth = e.filled(face_count, value)?
+            .Ok(SocketValue.Mesh(m))
+        }
+        .SetMaterial { input, material } => {
+            let m = gng_mesh_input(e, values, input)?
+            let face_count = m.topology.face_count()
+            m.materials = e.filled(face_count, material)?
+            .Ok(SocketValue.Mesh(m))
+        }
+    }
+}
+
+pub fn NodeGraph.compile(g: NodeGraph) -> Result<CompiledGraph, ba_core.Error> {
+    let n = g.nodes.len()
+    ba_core.ensure(g.output < n, "invalid output")?
+    let children = Vec.with_capacity<Vec<u64>>(n)
+    let k = 0u64
+    while k < n {
+        children.push(Vec.new<u64>())
+        k += 1u64
+    }
+    let pending = Vec.filled<u64>(n, 0u64)
+    let ready = Vec.new<u64>()
+    let id = 0u64
+    while id < n {
+        let node = g.nodes[id]
+        match node {
+            .JoinGeometry(v) => {
+                ba_core.ensure(!v.is_empty(), "no join inputs")?
+            }
+            _ => {}
+        }
+        let ins = gng_node_inputs(node)
+        let ii = 0u64
+        while ii < ins.len() {
+            let src = ins[ii]
+            ba_core.ensure(src < n, "invalid link ${src} -> ${id}")?
+            let node_realize = match node {
+                .RealizeInstances { .. } => true
+                _ => false
+            }
+            let src_instances = match g.nodes[src] {
+                .InstanceOnPoints { .. } => true
+                _ => false
+            }
+            ba_core.ensure(
+                node_realize == src_instances,
+                "socket type mismatch ${src} -> ${id}"
+            )?
+            children[src].push(id)
+            pending[id] = pending[id] + 1u64
+            ii += 1u64
+        }
+        if pending[id] == 0u64 {
+            ready.push(id)
+        }
+        id += 1u64
+    }
+    let order = Vec.with_capacity<u64>(n)
+    let head = 0u64
+    while head < ready.len() {
+        let cur = ready[head]
+        head += 1u64
+        order.push(cur)
+        let kids = children[cur]
+        let ki = 0u64
+        while ki < kids.len() {
+            let child = kids[ki]
+            pending[child] = pending[child] - 1u64
+            if pending[child] == 0u64 {
+                ready.push(child)
+            }
+            ki += 1u64
+        }
+    }
+    ba_core.ensure(order.len() == n, "cyclic node graph")?
+    let users = Vec.filled<u64>(n, 0u64)
+    let host = Vec.filled<bool>(n, false)
+    users[g.output] = 1u64
+    let oi = order.len()
+    while oi > 0u64 {
+        oi -= 1u64
+        let cur = order[oi]
+        if users[cur] == 0u64 {
+            continue
+        }
+        let needs = gng_node_needs_host(g.nodes[cur], cur == g.output)
+        if needs {
+            host[cur] = true
+        }
+        let ins = gng_node_inputs(g.nodes[cur])
+        let ii = 0u64
+        while ii < ins.len() {
+            let src = ins[ii]
+            users[src] = users[src] + 1u64
+            if host[cur] {
+                host[src] = true
+            }
+            ii += 1u64
+        }
+    }
+    let filtered = Vec.with_capacity<u64>(order.len())
+    let fi = 0u64
+    while fi < order.len() {
+        let cur = order[fi]
+        if users[cur] > 0u64 {
+            filtered.push(cur)
+        }
+        fi += 1u64
+    }
+    .Ok(CompiledGraph {
+        nodes: g.nodes.clone()
+        output: g.output
+        order: filtered
+        host: host
+        users: users
+    })
+}
+
+pub fn NodeGraph.evaluate(g: NodeGraph, e: Engine) -> Result<SocketValue, ba_core.Error> {
+    let compiled = NodeGraph.compile(g)?
+    CompiledGraph.evaluate(compiled, e)
+}
+
+pub fn CompiledGraph.host_nodes(c: CompiledGraph) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i = 0u64
+    while i < c.order.len() {
+        let id = c.order[i]
+        if c.host[id] {
+            out.push(id)
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn CompiledGraph.evaluate(c: CompiledGraph, e: Engine) -> Result<SocketValue, ba_core.Error> {
+    let n = c.nodes.len()
+    let values = Vec.with_capacity<Option<SocketValue>>(n)
+    let k = 0u64
+    while k < n {
+        values.push(Option<SocketValue>.None)
+        k += 1u64
+    }
+    let users = c.users.clone()
+    let host_engine = Engine.cpu()
+    let oi = 0u64
+    while oi < c.order.len() {
+        let id = c.order[oi]
+        let node = c.nodes[id]
+        let backend = if c.host[id] {
+            host_engine
+        } else {
+            e
+        }
+        let val = gng_node_run(node, backend, values.view_of())?
+        values[id] = Option<SocketValue>.Some(val)
+        let ins = gng_node_inputs(node)
+        let ii = 0u64
+        while ii < ins.len() {
+            let src = ins[ii]
+            users[src] = users[src] - 1u64
+            if users[src] == 0u64 {
+                values[src] = Option<SocketValue>.None
+            }
+            ii += 1u64
+        }
+        oi += 1u64
+    }
+    let out_opt = values[c.output].clone()
+    let value = match out_opt {
+        .Some(v) => v
+        .None => return ba_core.bail("missing output")
+    }
+    match value {
+        .Mesh(m) => .Ok(SocketValue.Mesh(m.resident(e)?))
+        .Instances(inst) => .Ok(SocketValue.Instances(inst))
+    }
+}

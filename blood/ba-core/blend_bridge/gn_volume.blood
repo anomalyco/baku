@@ -1,0 +1,1747 @@
+//! Volume, Fog Grid, and SDF Grid Geometry Nodes matching Blender 5.3.
+//!
+//! Uses flat contiguous voxel arrays and a zero-map dual-contouring /
+//! Surface Nets mesher that emits watertight, outward-oriented quad meshes
+//! matching OpenVDB's volumeToMesh bounds and isosurface thresholds.
+
+namespace ba_core.blend_bridge.gn_volume
+
+/// A 3D scalar voxel grid (either fog/density or signed distance field).
+///
+/// Voxel (x, y, z) in 0..dims[0], 0..dims[1], 0..dims[2] corresponds to
+/// integer index-space coordinate (origin_ijk[0] + x, origin_ijk[1] + y, origin_ijk[2] + z)
+/// and world-space position transform * Vec3(ix, iy, iz).
+@derive(Eq)
+pub struct FloatGrid {
+    pub dims: [u64; 3] = [0u64, 0u64, 0u64]
+    pub origin_ijk: [i32; 3] = [0i32, 0i32, 0i32]
+    pub transform: math.Mat4 = math.Mat4.IDENTITY
+    pub background: f32 = 0.0f32
+    pub is_sdf: bool = false
+    pub values: Vec<f32> = []
+    pub active: Vec<bool> = []
+}
+
+/// Volume geometry component holding named scalar grids.
+@derive(Eq)
+pub struct VolumeGeo {
+    pub grids: Vec<(str, FloatGrid)> = []
+}
+
+priv fn gnv_max_i32(a: i32, b: i32) -> i32 {
+    if a > b { return a }
+    b
+}
+
+priv fn gnv_clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    x
+}
+
+priv fn gnv_empty_geo() -> ba_core.blend_bridge.mesh_nodes.Geo {
+    ba_core.blend_bridge.mesh_nodes.Geo {
+        positions: Vec.new<[f32; 3]>()
+        edges: Vec.new<[i32; 2]>()
+        corner_verts: Vec.new<i32>()
+        corner_edges: Vec.new<i32>()
+        face_offsets: Vec.new<i32>()
+        attrs: Vec.new<ba_core.blend_bridge.mesh_nodes.Attr>()
+        groups: Vec.new<str>()
+        weights: Vec.new<Vec<(u32, f32)>>()
+        materials: Vec.new<u64>()
+        complete: false
+        unmodeled: Vec.new<str>()
+        active_uv: .None
+        source: false
+        custom_normals: false
+        cloud: false
+        instances: .None
+        curves: .None
+        volume: .None
+    }
+}
+
+pub fn FloatGrid.empty(voxel_size: f32, background: f32, is_sdf: bool) -> FloatGrid {
+    let vs: f32 = if std.f32.is_finite(voxel_size) && voxel_size > 0.0f32 {
+        voxel_size
+    } else {
+        1.0f32
+    }
+    FloatGrid {
+        dims: [0u64, 0u64, 0u64]
+        origin_ijk: [0i32, 0i32, 0i32]
+        transform: math.Mat4.from_scale(math.Vec3.splat(vs))
+        background: background
+        is_sdf: is_sdf
+        values: Vec.new<f32>()
+        active: Vec.new<bool>()
+    }
+}
+
+pub fn FloatGrid.is_empty(g: FloatGrid) -> bool {
+    g.dims[0] == 0u64 || g.dims[1] == 0u64 || g.dims[2] == 0u64
+}
+
+pub fn FloatGrid.len(g: FloatGrid) -> u64 {
+    g.values.len()
+}
+
+pub fn FloatGrid.idx(g: FloatGrid, x: u64, y: u64, z: u64) -> u64 {
+    (z * g.dims[1] + y) * g.dims[0] + x
+}
+
+pub fn FloatGrid.get_ijk(g: FloatGrid, ix: i32, iy: i32, iz: i32) -> f32 {
+    let x = ix - g.origin_ijk[0]
+    let y = iy - g.origin_ijk[1]
+    let z = iz - g.origin_ijk[2]
+    if x < 0i32
+        || y < 0i32
+        || z < 0i32
+        || x.to_u64() >= g.dims[0]
+        || y.to_u64() >= g.dims[1]
+        || z.to_u64() >= g.dims[2]
+    {
+        return g.background
+    }
+    g.values[g.idx(x.to_u64(), y.to_u64(), z.to_u64())]
+}
+
+pub fn FloatGrid.voxel_size_approx(g: FloatGrid) -> f32 {
+    let sx = g.transform.x_axis.truncate().length()
+    let sy = g.transform.y_axis.truncate().length()
+    let sz = g.transform.z_axis.truncate().length()
+    let avg = (sx + sy + sz) / 3.0f32
+    if std.f32.is_finite(avg) && avg > 1.0e-8f32 {
+        return avg
+    }
+    1.0f32
+}
+
+pub fn FloatGrid.index_to_world(g: FloatGrid, p: math.Vec3) -> math.Vec3 {
+    g.transform.transform_point3(p)
+}
+
+pub fn FloatGrid.world_bounds(g: FloatGrid) -> Option<(math.Vec3, math.Vec3)> {
+    if g.is_empty() {
+        return .None
+    }
+    let lo: [f32; 3] = [
+        g.origin_ijk[0].to_f32(),
+        g.origin_ijk[1].to_f32(),
+        g.origin_ijk[2].to_f32(),
+    ]
+    let hi: [f32; 3] = [
+        (g.origin_ijk[0] + g.dims[0].to_i32() - 1i32).to_f32(),
+        (g.origin_ijk[1] + g.dims[1].to_i32() - 1i32).to_f32(),
+        (g.origin_ijk[2] + g.dims[2].to_i32() - 1i32).to_f32(),
+    ]
+    let mn = math.Vec3.splat(std.f32.INFINITY)
+    let mx = math.Vec3.splat(std.f32.NEG_INFINITY)
+    let mask: u64 = 0u64
+    while mask < 8u64 {
+        let px: f32 = if (mask & 1u64) == 0u64 { lo[0] } else { hi[0] }
+        let py: f32 = if (mask & 2u64) == 0u64 { lo[1] } else { hi[1] }
+        let pz: f32 = if (mask & 4u64) == 0u64 { lo[2] } else { hi[2] }
+        let p = math.Vec3.new(px, py, pz)
+        let w = g.index_to_world(p)
+        mn = math.Vec3.min(mn, w)
+        mx = math.Vec3.max(mx, w)
+        mask += 1u64
+    }
+    .Some((mn, mx))
+}
+
+/// Sample in world space using interp:
+/// 0 = Nearest, 1 = Trilinear, 2 = Triquadratic, 3 = Tricubic.
+pub fn FloatGrid.sample_world(g: FloatGrid, inv_transform: math.Mat4, pos: [f32; 3], interp: i32) -> f32 {
+    if g.is_empty() {
+        return g.background
+    }
+    let p = inv_transform.transform_point3(math.Vec3.new(pos[0], pos[1], pos[2]))
+    g.sample_index_space(p, interp)
+}
+
+pub fn FloatGrid.sample_index_space(g: FloatGrid, p: math.Vec3, interp: i32) -> f32 {
+    if interp == 0i32 {
+        return g.get_ijk(
+            std.f32.round(p.x).to_i32(),
+            std.f32.round(p.y).to_i32(),
+            std.f32.round(p.z).to_i32(),
+        )
+    }
+    if interp == 1i32 {
+        let x0 = std.f32.floor(p.x).to_i32()
+        let y0 = std.f32.floor(p.y).to_i32()
+        let z0 = std.f32.floor(p.z).to_i32()
+        let fx = p.x - x0.to_f32()
+        let fy = p.y - y0.to_f32()
+        let fz = p.z - z0.to_f32()
+        let c000 = g.get_ijk(x0, y0, z0)
+        let c100 = g.get_ijk(x0 + 1i32, y0, z0)
+        let c010 = g.get_ijk(x0, y0 + 1i32, z0)
+        let c110 = g.get_ijk(x0 + 1i32, y0 + 1i32, z0)
+        let c001 = g.get_ijk(x0, y0, z0 + 1i32)
+        let c101 = g.get_ijk(x0 + 1i32, y0, z0 + 1i32)
+        let c011 = g.get_ijk(x0, y0 + 1i32, z0 + 1i32)
+        let c111 = g.get_ijk(x0 + 1i32, y0 + 1i32, z0 + 1i32)
+        let c00 = c000 + (c100 - c000) * fx
+        let c10 = c010 + (c110 - c010) * fx
+        let c01 = c001 + (c101 - c001) * fx
+        let c11 = c011 + (c111 - c011) * fx
+        let c0 = c00 + (c10 - c00) * fy
+        let c1 = c01 + (c11 - c01) * fy
+        return c0 + (c1 - c0) * fz
+    }
+    if interp == 2i32 {
+        // Quadratic B-spline (3x3x3)
+        let cx = std.f32.round(p.x).to_i32()
+        let cy = std.f32.round(p.y).to_i32()
+        let cz = std.f32.round(p.z).to_i32()
+        let tx = p.x - cx.to_f32()
+        let ty = p.y - cy.to_f32()
+        let tz = p.z - cz.to_f32()
+        let wx: [f32; 3] = [
+            0.5f32 * (0.5f32 - tx) * (0.5f32 - tx),
+            0.75f32 - tx * tx,
+            0.5f32 * (0.5f32 + tx) * (0.5f32 + tx),
+        ]
+        let wy: [f32; 3] = [
+            0.5f32 * (0.5f32 - ty) * (0.5f32 - ty),
+            0.75f32 - ty * ty,
+            0.5f32 * (0.5f32 + ty) * (0.5f32 + ty),
+        ]
+        let wz: [f32; 3] = [
+            0.5f32 * (0.5f32 - tz) * (0.5f32 - tz),
+            0.75f32 - tz * tz,
+            0.5f32 * (0.5f32 + tz) * (0.5f32 + tz),
+        ]
+        let sum = 0.0f32
+        let kz: u64 = 0u64
+        while kz < 3u64 {
+            let wzv = wz[kz]
+            let ky: u64 = 0u64
+            while ky < 3u64 {
+                let wyv = wy[ky]
+                let wzy = wzv * wyv
+                let kx: u64 = 0u64
+                while kx < 3u64 {
+                    let wxv = wx[kx]
+                    sum += wzy
+                        * wxv
+                        * g.get_ijk(
+                            cx + kx.to_i32() - 1i32,
+                            cy + ky.to_i32() - 1i32,
+                            cz + kz.to_i32() - 1i32,
+                        )
+                    kx += 1u64
+                }
+                ky += 1u64
+            }
+            kz += 1u64
+        }
+        return sum
+    }
+    // Catmull-Rom tricubic (4x4x4)
+    let x0 = std.f32.floor(p.x).to_i32()
+    let y0 = std.f32.floor(p.y).to_i32()
+    let z0 = std.f32.floor(p.z).to_i32()
+    let tx = p.x - x0.to_f32()
+    let ty = p.y - y0.to_f32()
+    let tz = p.z - z0.to_f32()
+    let tx2 = tx * tx
+    let tx3 = tx2 * tx
+    let wx: [f32; 4] = [
+        -0.5f32 * tx + tx2 - 0.5f32 * tx3,
+        1.0f32 - 2.5f32 * tx2 + 1.5f32 * tx3,
+        0.5f32 * tx + 2.0f32 * tx2 - 1.5f32 * tx3,
+        -0.5f32 * tx2 + 0.5f32 * tx3,
+    ]
+    let ty2 = ty * ty
+    let ty3 = ty2 * ty
+    let wy: [f32; 4] = [
+        -0.5f32 * ty + ty2 - 0.5f32 * ty3,
+        1.0f32 - 2.5f32 * ty2 + 1.5f32 * ty3,
+        0.5f32 * ty + 2.0f32 * ty2 - 1.5f32 * ty3,
+        -0.5f32 * ty2 + 0.5f32 * ty3,
+    ]
+    let tz2 = tz * tz
+    let tz3 = tz2 * tz
+    let wz: [f32; 4] = [
+        -0.5f32 * tz + tz2 - 0.5f32 * tz3,
+        1.0f32 - 2.5f32 * tz2 + 1.5f32 * tz3,
+        0.5f32 * tz + 2.0f32 * tz2 - 1.5f32 * tz3,
+        -0.5f32 * tz2 + 0.5f32 * tz3,
+    ]
+    let sum = 0.0f32
+    let kz: u64 = 0u64
+    while kz < 4u64 {
+        let wzv = wz[kz]
+        let ky: u64 = 0u64
+        while ky < 4u64 {
+            let wyv = wy[ky]
+            let wzy = wzv * wyv
+            let kx: u64 = 0u64
+            while kx < 4u64 {
+                let wxv = wx[kx]
+                sum += wzy
+                    * wxv
+                    * g.get_ijk(
+                        x0 + kx.to_i32() - 1i32,
+                        y0 + ky.to_i32() - 1i32,
+                        z0 + kz.to_i32() - 1i32,
+                    )
+                kx += 1u64
+            }
+            ky += 1u64
+        }
+        kz += 1u64
+    }
+    sum
+}
+
+pub fn VolumeGeo.default() -> VolumeGeo {
+    VolumeGeo {}
+}
+
+pub fn VolumeGeo.single(name: str, grid: FloatGrid) -> VolumeGeo {
+    let grids = Vec.with_capacity<(str, FloatGrid)>(1u64)
+    grids.push((name.clone(), grid.clone()))
+    VolumeGeo { grids: grids }
+}
+
+pub fn VolumeGeo.get(v: VolumeGeo, name: str) -> Option<FloatGrid> {
+    let i: u64 = 0u64
+    while i < v.grids.len() {
+        if v.grids[i].0 == name {
+            return .Some(v.grids[i].1.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn VolumeGeo.insert(mut v: VolumeGeo, name: str, grid: FloatGrid) {
+    let i: u64 = 0u64
+    while i < v.grids.len() {
+        if v.grids[i].0 == name {
+            v.grids[i].1 = grid.clone()
+            return
+        }
+        i += 1u64
+    }
+    v.grids.push((name.clone(), grid.clone()))
+}
+
+pub fn VolumeGeo.remove(mut v: VolumeGeo, name: str) -> Option<FloatGrid> {
+    let pos_opt: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < v.grids.len() {
+        if v.grids[i].0 == name {
+            pos_opt = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let .Some(pos) = pos_opt else {
+        return .None
+    }
+    let out = Vec.with_capacity<(str, FloatGrid)>(v.grids.len() - 1u64)
+    let removed: Option<FloatGrid> = .None
+    let j: u64 = 0u64
+    while j < v.grids.len() {
+        if j == pos {
+            removed = .Some(v.grids[j].1.clone())
+        } else {
+            out.push((v.grids[j].0.clone(), v.grids[j].1.clone()))
+        }
+        j += 1u64
+    }
+    v.grids = out
+    removed
+}
+
+pub fn VolumeGeo.total_voxels(v: VolumeGeo) -> u64 {
+    let total = 0u64
+    let i: u64 = 0u64
+    while i < v.grids.len() {
+        total += v.grids[i].1.len()
+        i += 1u64
+    }
+    total
+}
+
+pub fn VolumeGeo.join(parts: [VolumeGeo]) -> VolumeGeo {
+    let out = VolumeGeo.default()
+    let p: u64 = 0u64
+    while p < parts.len() {
+        let i: u64 = 0u64
+        while i < parts[p].grids.len() {
+            out.grids.push((parts[p].grids[i].0.clone(), parts[p].grids[i].1.clone()))
+            i += 1u64
+        }
+        p += 1u64
+    }
+    out
+}
+
+priv fn checked_grid_len(dims: [u64; 3], mut budget: u64) -> Result<u64, ba_core.Error> {
+    let p = match ba_core.checked_mul_u64(dims[0], dims[1]) {
+        .Some(v) => v
+        .None => return .Err(ba_core.err("volume grid dimensions overflow"))
+    }
+    let total = match ba_core.checked_mul_u64(p, dims[2]) {
+        .Some(v) => v
+        .None => return .Err(ba_core.err("volume grid dimensions overflow"))
+    }
+    ba_core.blend_bridge.eval.charge(mut budget, total)?
+    .Ok(total)
+}
+
+priv fn build_surface_tree(geo: ba_core.blend_bridge.mesh_nodes.Geo) -> Result<Option<ba_core.blend_bridge.mesh_nodes.SurfaceTree>, ba_core.Error> {
+    if geo.positions.is_empty() || geo.face_count() == 0u64 {
+        return .Ok(.None)
+    }
+    let tris = Vec.with_capacity<[u32; 3]>(geo.face_count() * 2u64)
+    let face_tris = Vec.new<[u64; 3]>()
+    let f: u64 = 0u64
+    while f < geo.face_count() {
+        let start = geo.face_offsets[f].to_u64()
+        let end = geo.face_offsets[f + 1u64].to_u64()
+        let verts = geo.corner_verts.view_of()[start..end]
+        if verts.len() == 3u64 {
+            tris.push([verts[0u64].to_u32(), verts[1u64].to_u32(), verts[2u64].to_u32()])
+        } else {
+            let tres: Result<(), ba_core.Error> = ba_core.triangulate.triangles(verts.len(), { i => geo.positions[verts[i].to_u64()] }, mut face_tris)
+            tres?
+            let ti: u64 = 0u64
+            while ti < face_tris.len() {
+                let tri = face_tris[ti]
+                tris.push([verts[tri[0u64]].to_u32(), verts[tri[1u64]].to_u32(), verts[tri[2u64]].to_u32()])
+                ti += 1u64
+            }
+        }
+        f += 1u64
+    }
+    .Ok(ba_core.blend_bridge.mesh_nodes.SurfaceTree.from_triangles(geo.positions.clone(), tris))
+}
+
+priv fn mesh_bounds(positions: [[f32; 3]]) -> Option<([f32; 3], [f32; 3])> {
+    if positions.is_empty() {
+        return .None
+    }
+    let mn: [f32; 3] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let mx: [f32; 3] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    let i: u64 = 0u64
+    while i < positions.len() {
+        let p = positions[i]
+        if std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && std.f32.is_finite(p[2]) {
+            let k: u64 = 0u64
+            while k < 3u64 {
+                mn[k] = std.f32.min(mn[k], p[k])
+                mx[k] = std.f32.max(mx[k], p[k])
+                k += 1u64
+            }
+        }
+        i += 1u64
+    }
+    if std.f32.is_finite(mn[0]) {
+        return .Some((mn, mx))
+    }
+    .None
+}
+
+priv fn resolve_voxel_size(
+    mn: [f32; 3],
+    mx: [f32; 3],
+    res_mode: i32,
+    voxel_size: f32,
+    voxel_amount: f32,
+) -> Result<f32, ba_core.Error> {
+    let vs = 0.0f32
+    if res_mode == 1i32 {
+        // Size
+        vs = voxel_size
+    } else {
+        // Amount
+        let max_ext = std.f32.max(
+            std.f32.max(mx[0] - mn[0], mx[1] - mn[1]),
+            mx[2] - mn[2],
+        )
+        if !(voxel_amount > 0.0f32 && std.f32.is_finite(voxel_amount)) {
+            return .Err(ba_core.err("invalid voxel amount"))
+        }
+        if max_ext <= 1.0e-8f32 {
+            return .Ok(0.0f32)
+        }
+        vs = max_ext / voxel_amount
+    }
+    if !(std.f32.is_finite(vs) && vs > 1.0e-6f32) {
+        return .Err(ba_core.err("invalid voxel size"))
+    }
+    .Ok(vs)
+}
+
+/// Convert a mesh to a narrow-band signed distance grid (GeometryNodeMeshToSDFGrid).
+pub fn mesh_to_sdf_grid(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    voxel_size: f32,
+    band_width_voxels: i32,
+    mut budget: u64,
+) -> Result<FloatGrid, ba_core.Error> {
+    if !(std.f32.is_finite(voxel_size) && voxel_size > 1.0e-6f32) {
+        return .Err(ba_core.err("invalid SDF voxel size"))
+    }
+    let band_vox = gnv_max_i32(band_width_voxels, 1i32)
+    let half_width = band_vox.to_f32() * voxel_size
+    let bounds_opt = mesh_bounds(geo.positions.view_of())
+    let .Some(bounds) = bounds_opt else {
+        return .Ok(FloatGrid.empty(voxel_size, half_width, true))
+    }
+    let mn = bounds.0
+    let mx = bounds.1
+    let tree_opt = build_surface_tree(geo)?
+    let .Some(tree) = tree_opt else {
+        return .Ok(FloatGrid.empty(voxel_size, half_width, true))
+    }
+    let pad = band_vox + 1i32
+    let ox = std.f32.floor(mn[0] / voxel_size).to_i32() - pad
+    let oy = std.f32.floor(mn[1] / voxel_size).to_i32() - pad
+    let oz = std.f32.floor(mn[2] / voxel_size).to_i32() - pad
+    let hx = std.f32.ceil(mx[0] / voxel_size).to_i32() + pad
+    let hy = std.f32.ceil(mx[1] / voxel_size).to_i32() + pad
+    let hz = std.f32.ceil(mx[2] / voxel_size).to_i32() + pad
+    let dims: [u64; 3] = [
+        gnv_max_i32(hx - ox + 1i32, 1i32).to_u64(),
+        gnv_max_i32(hy - oy + 1i32, 1i32).to_u64(),
+        gnv_max_i32(hz - oz + 1i32, 1i32).to_u64(),
+    ]
+    let total = checked_grid_len(dims, mut budget)?
+    let nx = dims[0]
+    let ny = dims[1]
+    let slice_len = dims[0] * dims[1]
+    let values = Vec.filled(total, half_width)
+    let active = Vec.filled(total, false)
+
+    let z: u64 = 0u64
+    while z < dims[2] {
+        let wz = (oz + z.to_i32()).to_f32() * voxel_size
+        let y: u64 = 0u64
+        while y < ny {
+            let wy = (oy + y.to_i32()).to_f32() * voxel_size
+            let row = y * nx
+            let x: u64 = 0u64
+            while x < nx {
+                let wx = (ox + x.to_i32()).to_f32() * voxel_size
+                let p: [f32; 3] = [wx, wy, wz]
+                let dist_opt = tree.nearest(p)
+                let dist = match dist_opt {
+                    .Some(c) => c.distance
+                    .None => half_width
+                }
+                let inside = tree.is_inside(p)
+                let signed = if inside { -dist } else { dist }
+                let clamped = std.f32.clamp(signed, -half_width, half_width)
+                let idx = z * slice_len + row + x
+                values[idx] = clamped
+                active[idx] = dist <= half_width
+                x += 1u64
+            }
+            y += 1u64
+        }
+        z += 1u64
+    }
+
+    .Ok(FloatGrid {
+        dims: dims
+        origin_ijk: [ox, oy, oz]
+        transform: math.Mat4.from_scale(math.Vec3.splat(voxel_size))
+        background: half_width
+        is_sdf: true
+        values: values
+        active: active
+    })
+}
+
+/// Convert a mesh to a fog density grid (GeometryNodeMeshToDensityGrid).
+pub fn mesh_to_density_grid(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    density: f32,
+    voxel_size: f32,
+    gradient_width: f32,
+    mut budget: u64,
+) -> Result<FloatGrid, ba_core.Error> {
+    if density <= 0.0f32 {
+        return .Ok(FloatGrid.empty(std.f32.max(voxel_size, 1.0e-3f32), 0.0f32, false))
+    }
+    let gw = std.f32.max(gradient_width, voxel_size)
+    let band_vox = gnv_max_i32(std.f32.ceil(gw / voxel_size).to_i32(), 2i32)
+    let sdf = mesh_to_sdf_grid(geo, voxel_size, band_vox, mut budget)?
+    let inv_gw = 1.0f32 / std.f32.max(gw, 1.0e-6f32)
+    let i: u64 = 0u64
+    while i < sdf.values.len() {
+        let v = sdf.values[i]
+        if v < 0.0f32 {
+            let t = std.f32.clamp((-v) * inv_gw, 0.0f32, 1.0f32)
+            let nv = t * density
+            sdf.values[i] = nv
+            sdf.active[i] = nv > 0.0f32
+        } else {
+            sdf.values[i] = 0.0f32
+            sdf.active[i] = false
+        }
+        i += 1u64
+    }
+    sdf.background = 0.0f32
+    sdf.is_sdf = false
+    .Ok(sdf)
+}
+
+/// GeometryNodeMeshToVolume.
+pub fn mesh_to_volume(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    density: f32,
+    res_mode: i32,
+    voxel_size: f32,
+    voxel_amount: f32,
+    interior_band_width: f32,
+    mut budget: u64,
+) -> Result<VolumeGeo, ba_core.Error> {
+    let bounds_opt = mesh_bounds(geo.positions.view_of())
+    let .Some(bounds) = bounds_opt else {
+        return .Ok(VolumeGeo.default())
+    }
+    let mn = bounds.0
+    let mx = bounds.1
+    if density <= 0.0f32 || geo.face_count() == 0u64 {
+        return .Ok(VolumeGeo.default())
+    }
+    let vs = resolve_voxel_size(mn, mx, res_mode, voxel_size, voxel_amount)?
+    if vs <= 0.0f32 {
+        return .Ok(VolumeGeo.default())
+    }
+    let band = std.f32.max(interior_band_width, vs)
+    let grid = mesh_to_density_grid(geo, density, vs, band, mut budget)?
+    .Ok(VolumeGeo.single("density", grid))
+}
+
+/// GeometryNodePointsToSDFGrid.
+pub fn points_to_sdf_grid(
+    positions: [[f32; 3]],
+    radii: [f32],
+    voxel_size: f32,
+    mut budget: u64,
+) -> Result<FloatGrid, ba_core.Error> {
+    if !(std.f32.is_finite(voxel_size) && voxel_size > 1.0e-6f32) {
+        return .Err(ba_core.err("invalid SDF voxel size"))
+    }
+    let half_width = 3.0f32 * voxel_size
+    if positions.is_empty() {
+        return .Ok(FloatGrid.empty(voxel_size, half_width, true))
+    }
+    let mn: [f32; 3] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let mx: [f32; 3] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    let any = false
+    let i: u64 = 0u64
+    while i < positions.len() {
+        let p = positions[i]
+        let r: f32 = if i < radii.len() { radii[i] } else { 0.0f32 }
+        if r <= 0.0f32
+            || !std.f32.is_finite(p[0])
+            || !std.f32.is_finite(p[1])
+            || !std.f32.is_finite(p[2])
+            || !std.f32.is_finite(r)
+        {
+            i += 1u64
+            continue
+        }
+        any = true
+        let k: u64 = 0u64
+        while k < 3u64 {
+            mn[k] = std.f32.min(mn[k], p[k] - r)
+            mx[k] = std.f32.max(mx[k], p[k] + r)
+            k += 1u64
+        }
+        i += 1u64
+    }
+    if !any {
+        return .Ok(FloatGrid.empty(voxel_size, half_width, true))
+    }
+    let pad = 4i32
+    let ox = std.f32.floor(mn[0] / voxel_size).to_i32() - pad
+    let oy = std.f32.floor(mn[1] / voxel_size).to_i32() - pad
+    let oz = std.f32.floor(mn[2] / voxel_size).to_i32() - pad
+    let hx = std.f32.ceil(mx[0] / voxel_size).to_i32() + pad
+    let hy = std.f32.ceil(mx[1] / voxel_size).to_i32() + pad
+    let hz = std.f32.ceil(mx[2] / voxel_size).to_i32() + pad
+    let dims: [u64; 3] = [
+        gnv_max_i32(hx - ox + 1i32, 1i32).to_u64(),
+        gnv_max_i32(hy - oy + 1i32, 1i32).to_u64(),
+        gnv_max_i32(hz - oz + 1i32, 1i32).to_u64(),
+    ]
+    let total = checked_grid_len(dims, mut budget)?
+    let values = Vec.filled(total, half_width)
+    let active = Vec.filled(total, false)
+    let nx = dims[0]
+    let ny = dims[1]
+    let nz = dims[2]
+
+    // Splat each sphere's narrow-band AABB directly into the flat grid.
+    let i2: u64 = 0u64
+    while i2 < positions.len() {
+        let p = positions[i2]
+        let r: f32 = if i2 < radii.len() { radii[i2] } else { 0.0f32 }
+        if r <= 0.0f32
+            || !std.f32.is_finite(p[0])
+            || !std.f32.is_finite(p[1])
+            || !std.f32.is_finite(p[2])
+            || !std.f32.is_finite(r)
+        {
+            i2 += 1u64
+            continue
+        }
+        let reach = r + half_width
+        let xmax0 = (nx - 1u64).to_i32()
+        let ymax0 = (ny - 1u64).to_i32()
+        let zmax0 = (nz - 1u64).to_i32()
+        let x0 = gnv_clamp_i32(
+            std.f32.floor((p[0] - reach) / voxel_size).to_i32() - ox,
+            0i32,
+            xmax0,
+        ).to_u64()
+        let x1 = gnv_clamp_i32(
+            std.f32.ceil((p[0] + reach) / voxel_size).to_i32() - ox,
+            0i32,
+            xmax0,
+        ).to_u64()
+        let y0 = gnv_clamp_i32(
+            std.f32.floor((p[1] - reach) / voxel_size).to_i32() - oy,
+            0i32,
+            ymax0,
+        ).to_u64()
+        let y1 = gnv_clamp_i32(
+            std.f32.ceil((p[1] + reach) / voxel_size).to_i32() - oy,
+            0i32,
+            ymax0,
+        ).to_u64()
+        let z0 = gnv_clamp_i32(
+            std.f32.floor((p[2] - reach) / voxel_size).to_i32() - oz,
+            0i32,
+            zmax0,
+        ).to_u64()
+        let z1 = gnv_clamp_i32(
+            std.f32.ceil((p[2] + reach) / voxel_size).to_i32() - oz,
+            0i32,
+            zmax0,
+        ).to_u64()
+        let z: u64 = z0
+        while z <= z1 {
+            let dz = (oz + z.to_i32()).to_f32() * voxel_size - p[2]
+            let y: u64 = y0
+            while y <= y1 {
+                let dy = (oy + y.to_i32()).to_f32() * voxel_size - p[1]
+                let dyz2 = dy * dy + dz * dz
+                let base = (z * ny + y) * nx
+                let x: u64 = x0
+                while x <= x1 {
+                    let dx = (ox + x.to_i32()).to_f32() * voxel_size - p[0]
+                    let d = std.f32.sqrt(dx * dx + dyz2) - r
+                    let idx = base + x
+                    if d < values[idx] {
+                        values[idx] = std.f32.max(d, -half_width)
+                        active[idx] = std.f32.abs(d) <= half_width
+                    }
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            z += 1u64
+        }
+        i2 += 1u64
+    }
+
+    .Ok(FloatGrid {
+        dims: dims
+        origin_ijk: [ox, oy, oz]
+        transform: math.Mat4.from_scale(math.Vec3.splat(voxel_size))
+        background: half_width
+        is_sdf: true
+        values: values
+        active: active
+    })
+}
+
+/// GeometryNodePointsToVolume.
+pub fn points_to_volume(
+    positions: [[f32; 3]],
+    radii: [f32],
+    density: f32,
+    res_mode: i32,
+    voxel_size: f32,
+    voxel_amount: f32,
+    mut budget: u64,
+) -> Result<VolumeGeo, ba_core.Error> {
+    if positions.is_empty() || density <= 0.0f32 {
+        return .Ok(VolumeGeo.default())
+    }
+    let mn: [f32; 3] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let mx: [f32; 3] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    let any = false
+    let i: u64 = 0u64
+    while i < positions.len() {
+        let p = positions[i]
+        let r: f32 = if i < radii.len() { radii[i] } else { 0.0f32 }
+        if r <= 0.0f32
+            || !std.f32.is_finite(p[0])
+            || !std.f32.is_finite(p[1])
+            || !std.f32.is_finite(p[2])
+            || !std.f32.is_finite(r)
+        {
+            i += 1u64
+            continue
+        }
+        any = true
+        let k: u64 = 0u64
+        while k < 3u64 {
+            mn[k] = std.f32.min(mn[k], p[k] - r)
+            mx[k] = std.f32.max(mx[k], p[k] + r)
+            k += 1u64
+        }
+        i += 1u64
+    }
+    if !any {
+        return .Ok(VolumeGeo.default())
+    }
+    let vs = resolve_voxel_size(mn, mx, res_mode, voxel_size, voxel_amount)?
+    if vs <= 0.0f32 {
+        return .Ok(VolumeGeo.default())
+    }
+    let sdf = points_to_sdf_grid(positions, radii, vs, mut budget)?
+    let inv_vs = 1.0f32 / (2.0f32 * vs)
+    let j: u64 = 0u64
+    while j < sdf.values.len() {
+        let v = sdf.values[j]
+        if v < 0.0f32 {
+            let t = std.f32.clamp((-v) * inv_vs, 0.0f32, 1.0f32)
+            let nv = t * density
+            sdf.values[j] = nv
+            sdf.active[j] = nv > 0.0f32
+        } else {
+            sdf.values[j] = 0.0f32
+            sdf.active[j] = false
+        }
+        j += 1u64
+    }
+    sdf.background = 0.0f32
+    sdf.is_sdf = false
+    .Ok(VolumeGeo.single("density", sdf))
+}
+
+/// Build the voxel-center positions and FloatGrid metadata for GeometryNodeVolumeCube.
+pub fn volume_cube_coords(
+    min: [f32; 3],
+    max: [f32; 3],
+    res: [u64; 3],
+    mut budget: u64,
+) -> Result<(Vec<[f32; 3]>, math.Mat4), ba_core.Error> {
+    let total = checked_grid_len(res, mut budget)?
+    let denx = (if res[0] > 1u64 { res[0] } else { 1u64 }).to_f32()
+    let deny = (if res[1] > 1u64 { res[1] } else { 1u64 }).to_f32()
+    let denz = (if res[2] > 1u64 { res[2] } else { 1u64 }).to_f32()
+    let sx = (max[0] - min[0]) / denx
+    let sy = (max[1] - min[1]) / deny
+    let sz = (max[2] - min[2]) / denz
+    let origin = math.Vec3.new(min[0] + 0.5f32 * sx, min[1] + 0.5f32 * sy, min[2] + 0.5f32 * sz)
+    let transform = math.Mat4.from_translation(origin).mul(
+        math.Mat4.from_scale(math.Vec3.new(sx, sy, sz)),
+    )
+    let coords = Vec.with_capacity<[f32; 3]>(total)
+    let z: u64 = 0u64
+    while z < res[2] {
+        let wz = origin.z + z.to_f32() * sz
+        let y: u64 = 0u64
+        while y < res[1] {
+            let wy = origin.y + y.to_f32() * sy
+            let x: u64 = 0u64
+            while x < res[0] {
+                coords.push([origin.x + x.to_f32() * sx, wy, wz])
+                x += 1u64
+            }
+            y += 1u64
+        }
+        z += 1u64
+    }
+    .Ok((coords, transform))
+}
+
+/// GeometryNodeSetGridBackground.
+pub fn set_grid_background(
+    grid: FloatGrid,
+    background: f32,
+    update_inactive: bool,
+) -> FloatGrid {
+    let out = grid.clone()
+    let old_bg = out.background
+    out.background = background
+    if update_inactive {
+        let n = if out.values.len() < out.active.len() { out.values.len() } else { out.active.len() }
+        let i: u64 = 0u64
+        while i < n {
+            let v = out.values[i]
+            let act = out.active[i]
+            if !act || std.f32.abs(v - old_bg) <= 1.0e-7f32 {
+                out.values[i] = background
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// GeometryNodeSDFGridOffset: positive distance expands the surface (sdf - distance).
+pub fn sdf_grid_offset(grid: FloatGrid, distance: f32) -> FloatGrid {
+    let out = grid.clone()
+    let i: u64 = 0u64
+    while i < out.values.len() {
+        out.values[i] -= distance
+        i += 1u64
+    }
+    out.background -= distance
+    out.is_sdf = true
+    out
+}
+
+priv fn gnv_mat4_inverse(m: math.Mat4) -> math.Mat4 {
+    match m.try_inverse() {
+        .Some(v) => v
+        .None => math.Mat4.from_cols(
+            math.Vec4.splat(std.f32.NAN),
+            math.Vec4.splat(std.f32.NAN),
+            math.Vec4.splat(std.f32.NAN),
+            math.Vec4.splat(std.f32.NAN),
+        )
+    }
+}
+
+/// GeometryNodeSDFGridBoolean: 0 = INTERSECT, 1 = UNION, 2 = DIFFERENCE.
+pub fn sdf_grid_boolean(
+    op: i32,
+    grids: [FloatGrid],
+    mut budget: u64,
+) -> Result<FloatGrid, ba_core.Error> {
+    if grids.is_empty() {
+        return .Ok(FloatGrid.empty(1.0f32, 1.0f32, true))
+    }
+    if grids.len() == 1u64 {
+        return .Ok(grids[0].clone())
+    }
+    let vs = std.f32.INFINITY
+    let i: u64 = 0u64
+    while i < grids.len() {
+        if !grids[i].is_empty() {
+            vs = std.f32.min(vs, grids[i].voxel_size_approx())
+        }
+        i += 1u64
+    }
+    if !std.f32.is_finite(vs) {
+        return .Ok(grids[0].clone())
+    }
+    let mn = math.Vec3.splat(std.f32.INFINITY)
+    let mx = math.Vec3.splat(std.f32.NEG_INFINITY)
+    let gi0: u64 = 0u64
+    while gi0 < grids.len() {
+        let wb = grids[gi0].world_bounds()
+        if wb is .Some(bounds) {
+            mn = math.Vec3.min(mn, bounds.0)
+            mx = math.Vec3.max(mx, bounds.1)
+        }
+        gi0 += 1u64
+    }
+    let bg = 3.0f32 * vs
+    let gi1: u64 = 0u64
+    while gi1 < grids.len() {
+        bg = std.f32.max(bg, std.f32.abs(grids[gi1].background))
+        gi1 += 1u64
+    }
+    let ox = std.f32.floor(mn.x / vs).to_i32() - 1i32
+    let oy = std.f32.floor(mn.y / vs).to_i32() - 1i32
+    let oz = std.f32.floor(mn.z / vs).to_i32() - 1i32
+    let hx = std.f32.ceil(mx.x / vs).to_i32() + 1i32
+    let hy = std.f32.ceil(mx.y / vs).to_i32() + 1i32
+    let hz = std.f32.ceil(mx.z / vs).to_i32() + 1i32
+    let dims: [u64; 3] = [
+        gnv_max_i32(hx - ox + 1i32, 1i32).to_u64(),
+        gnv_max_i32(hy - oy + 1i32, 1i32).to_u64(),
+        gnv_max_i32(hz - oz + 1i32, 1i32).to_u64(),
+    ]
+    let total = checked_grid_len(dims, mut budget)?
+    let invs = Vec.with_capacity<math.Mat4>(grids.len())
+    let ii: u64 = 0u64
+    while ii < grids.len() {
+        invs.push(gnv_mat4_inverse(grids[ii].transform))
+        ii += 1u64
+    }
+    let nx = dims[0]
+    let ny = dims[1]
+    let slice_len = nx * ny
+    let values = Vec.filled(total, bg)
+    let active = Vec.filled(total, false)
+
+    let z: u64 = 0u64
+    while z < dims[2] {
+        let wz = (oz + z.to_i32()).to_f32() * vs
+        let y: u64 = 0u64
+        while y < ny {
+            let wy = (oy + y.to_i32()).to_f32() * vs
+            let row = y * nx
+            let x: u64 = 0u64
+            while x < nx {
+                let wp: [f32; 3] = [(ox + x.to_i32()).to_f32() * vs, wy, wz]
+                let acc = grids[0].sample_world(invs[0], wp, 1i32)
+                let gi: u64 = 1u64
+                while gi < grids.len() {
+                    let b = grids[gi].sample_world(invs[gi], wp, 1i32)
+                    if op == 0i32 {
+                        acc = std.f32.max(acc, b)
+                    } else if op == 1i32 {
+                        acc = std.f32.min(acc, b)
+                    } else {
+                        acc = std.f32.max(acc, -b)
+                    }
+                    gi += 1u64
+                }
+                let idx = z * slice_len + row + x
+                values[idx] = acc
+                active[idx] = std.f32.abs(acc) < bg
+                x += 1u64
+            }
+            y += 1u64
+        }
+        z += 1u64
+    }
+
+    .Ok(FloatGrid {
+        dims: dims
+        origin_ijk: [ox, oy, oz]
+        transform: math.Mat4.from_scale(math.Vec3.splat(vs))
+        background: bg
+        is_sdf: true
+        values: values
+        active: active
+    })
+}
+
+/// Narrow-band SDF box-mean filter (GeometryNodeSDFGridMean).
+pub fn sdf_grid_mean(grid: FloatGrid, width: i32, iterations: i32) -> FloatGrid {
+    if grid.is_empty() || iterations <= 0i32 || width <= 0i32 {
+        return grid.clone()
+    }
+    let r = gnv_max_i32(width, 1i32)
+    let cur = grid.clone()
+    let nx = cur.dims[0]
+    let ny = cur.dims[1]
+    let ox = cur.origin_ijk[0]
+    let oy = cur.origin_ijk[1]
+    let oz = cur.origin_ijk[2]
+    let slice_len = nx * ny
+    let side = (2i32 * r + 1i32).to_f32()
+    let inv = 1.0f32 / (side * side * side)
+    let iter: i32 = 0i32
+    while iter < iterations {
+        let next = cur.values.clone()
+        let z: u64 = 0u64
+        while z < cur.dims[2] {
+            let iz = oz + z.to_i32()
+            let y: u64 = 0u64
+            while y < ny {
+                let iy = oy + y.to_i32()
+                let row = y * nx
+                let x: u64 = 0u64
+                while x < nx {
+                    let ix = ox + x.to_i32()
+                    let s = 0.0f32
+                    let dz = -r
+                    while dz <= r {
+                        let dy = -r
+                        while dy <= r {
+                            let dx = -r
+                            while dx <= r {
+                                s += cur.get_ijk(ix + dx, iy + dy, iz + dz)
+                                dx += 1i32
+                            }
+                            dy += 1i32
+                        }
+                        dz += 1i32
+                    }
+                    next[z * slice_len + row + x] = s * inv
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            z += 1u64
+        }
+        cur.values = next
+        iter += 1i32
+    }
+    cur
+}
+
+priv fn gnv_total_key_f32(x: f32) -> u32 {
+    let bits = std.f32.to_bits(x)
+    if (bits & 0x80000000u32) != 0u32 {
+        return ~bits
+    }
+    bits ^ 0x80000000u32
+}
+
+priv fn gnv_total_cmp_f32(a: f32, b: f32) -> std.Ordering {
+    let ka = gnv_total_key_f32(a)
+    let kb = gnv_total_key_f32(b)
+    if ka < kb { return std.Ordering.Less }
+    if ka > kb { return std.Ordering.Greater }
+    std.Ordering.Equal
+}
+
+/// Narrow-band SDF median filter (GeometryNodeSDFGridMedian).
+pub fn sdf_grid_median(grid: FloatGrid, width: i32, iterations: i32) -> FloatGrid {
+    if grid.is_empty() || iterations <= 0i32 || width <= 0i32 {
+        return grid.clone()
+    }
+    let r = gnv_max_i32(width, 1i32)
+    let cur = grid.clone()
+    let nx = cur.dims[0]
+    let ny = cur.dims[1]
+    let ox = cur.origin_ijk[0]
+    let oy = cur.origin_ijk[1]
+    let oz = cur.origin_ijk[2]
+    let slice_len = nx * ny
+    let side_i = 2i32 * r + 1i32
+    let cap = (side_i * side_i * side_i).to_u64()
+    let iter: i32 = 0i32
+    while iter < iterations {
+        let next = cur.values.clone()
+        let z: u64 = 0u64
+        while z < cur.dims[2] {
+            let buf = Vec.with_capacity<f32>(cap)
+            let iz = oz + z.to_i32()
+            let y: u64 = 0u64
+            while y < ny {
+                let iy = oy + y.to_i32()
+                let row = y * nx
+                let x: u64 = 0u64
+                while x < nx {
+                    let ix = ox + x.to_i32()
+                    buf.clear()
+                    let dz = -r
+                    while dz <= r {
+                        let dy = -r
+                        while dy <= r {
+                            let dx = -r
+                            while dx <= r {
+                                buf.push(cur.get_ijk(ix + dx, iy + dy, iz + dz))
+                                dx += 1i32
+                            }
+                            dy += 1i32
+                        }
+                        dz += 1i32
+                    }
+                    buf.sort_by { a, b => gnv_total_cmp_f32(a, b) }
+                    let mid = buf.len() / 2u64
+                    next[z * slice_len + row + x] = buf[mid]
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            z += 1u64
+        }
+        cur.values = next
+        iter += 1i32
+    }
+    cur
+}
+
+/// Narrow-band SDF Laplacian / mean-curvature / fillet smoothing.
+/// mode: 0 = Laplacian, 1 = MeanCurvature, 2 = Fillet (only smooth concave/negative-laplacian).
+pub fn sdf_grid_smooth(grid: FloatGrid, iterations: i32, mode: u8) -> FloatGrid {
+    if grid.is_empty() || iterations <= 0i32 {
+        return grid.clone()
+    }
+    let cur = grid.clone()
+    let nx = cur.dims[0]
+    let ny = cur.dims[1]
+    let ox = cur.origin_ijk[0]
+    let oy = cur.origin_ijk[1]
+    let oz = cur.origin_ijk[2]
+    let slice_len = nx * ny
+    let iter: i32 = 0i32
+    while iter < iterations {
+        let next = cur.values.clone()
+        let z: u64 = 0u64
+        while z < cur.dims[2] {
+            let iz = oz + z.to_i32()
+            let y: u64 = 0u64
+            while y < ny {
+                let iy = oy + y.to_i32()
+                let row = y * nx
+                let x: u64 = 0u64
+                while x < nx {
+                    let ix = ox + x.to_i32()
+                    let c = cur.get_ijk(ix, iy, iz)
+                    let lap = cur.get_ijk(ix - 1i32, iy, iz)
+                        + cur.get_ijk(ix + 1i32, iy, iz)
+                        + cur.get_ijk(ix, iy - 1i32, iz)
+                        + cur.get_ijk(ix, iy + 1i32, iz)
+                        + cur.get_ijk(ix, iy, iz - 1i32)
+                        + cur.get_ijk(ix, iy, iz + 1i32)
+                        - 6.0f32 * c
+                    let delta: f32 = if mode == 2u8 {
+                        std.f32.min(lap * (1.0f32 / 12.0f32), 0.0f32)
+                    } else {
+                        lap * (1.0f32 / 12.0f32)
+                    }
+                    next[z * slice_len + row + x] = c + delta
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            z += 1u64
+        }
+        cur.values = next
+        iter += 1i32
+    }
+    cur
+}
+
+/// Resample a grid to a new uniform voxel size.
+priv fn resample_grid(grid: FloatGrid, voxel_size: f32, mut budget: u64) -> Result<FloatGrid, ba_core.Error> {
+    let bounds_opt = grid.world_bounds()
+    let .Some(bounds) = bounds_opt else {
+        return .Ok(grid.clone())
+    }
+    let mn = bounds.0
+    let mx = bounds.1
+    let ox = std.f32.floor(mn.x / voxel_size).to_i32() - 1i32
+    let oy = std.f32.floor(mn.y / voxel_size).to_i32() - 1i32
+    let oz = std.f32.floor(mn.z / voxel_size).to_i32() - 1i32
+    let hx = std.f32.ceil(mx.x / voxel_size).to_i32() + 1i32
+    let hy = std.f32.ceil(mx.y / voxel_size).to_i32() + 1i32
+    let hz = std.f32.ceil(mx.z / voxel_size).to_i32() + 1i32
+    let dims: [u64; 3] = [
+        gnv_max_i32(hx - ox + 1i32, 1i32).to_u64(),
+        gnv_max_i32(hy - oy + 1i32, 1i32).to_u64(),
+        gnv_max_i32(hz - oz + 1i32, 1i32).to_u64(),
+    ]
+    let total = checked_grid_len(dims, mut budget)?
+    let inv = gnv_mat4_inverse(grid.transform)
+    let nx = dims[0]
+    let ny = dims[1]
+    let slice_len = nx * ny
+    let values = Vec.filled(total, grid.background)
+    let active = Vec.filled(total, false)
+    let z: u64 = 0u64
+    while z < dims[2] {
+        let wz = (oz + z.to_i32()).to_f32() * voxel_size
+        let y: u64 = 0u64
+        while y < ny {
+            let wy = (oy + y.to_i32()).to_f32() * voxel_size
+            let row = y * nx
+            let x: u64 = 0u64
+            while x < nx {
+                let v = grid.sample_world(
+                    inv,
+                    [(ox + x.to_i32()).to_f32() * voxel_size, wy, wz],
+                    1i32,
+                )
+                let idx = z * slice_len + row + x
+                values[idx] = v
+                active[idx] = std.f32.abs(v - grid.background) > 1.0e-7f32
+                x += 1u64
+            }
+            y += 1u64
+        }
+        z += 1u64
+    }
+    .Ok(FloatGrid {
+        dims: dims
+        origin_ijk: [ox, oy, oz]
+        transform: math.Mat4.from_scale(math.Vec3.splat(voxel_size))
+        background: grid.background
+        is_sdf: grid.is_sdf
+        values: values
+        active: active
+    })
+}
+
+priv const CUBE_CORNERS: [[i32; 3]; 8] = [
+    [0i32, 0i32, 0i32],
+    [1i32, 0i32, 0i32],
+    [0i32, 1i32, 0i32],
+    [1i32, 1i32, 0i32],
+    [0i32, 0i32, 1i32],
+    [1i32, 0i32, 1i32],
+    [0i32, 1i32, 1i32],
+    [1i32, 1i32, 1i32],
+]
+
+priv const CUBE_EDGES: [[u64; 2]; 12] = [
+    [0u64, 1u64], [2u64, 3u64], [4u64, 5u64], [6u64, 7u64], // X
+    [0u64, 2u64], [1u64, 3u64], [4u64, 6u64], [5u64, 7u64], // Y
+    [0u64, 4u64], [1u64, 5u64], [2u64, 6u64], [3u64, 7u64], // Z
+]
+
+priv fn gnv_is_inside(v: f32, threshold: f32, inside_less: bool) -> bool {
+    if inside_less {
+        return v < threshold
+    }
+    v >= threshold
+}
+
+priv fn gnv_sample_corner(grid: FloatGrid, x: i32, y: i32, z: i32) -> f32 {
+    let nx = grid.dims[0].to_i32()
+    let ny = grid.dims[1].to_i32()
+    let nz = grid.dims[2].to_i32()
+    if x < 0i32 || y < 0i32 || z < 0i32 || x >= nx || y >= ny || z >= nz {
+        return grid.background
+    }
+    grid.values[grid.idx(x.to_u64(), y.to_u64(), z.to_u64())]
+}
+
+priv fn gnv_cell_vertex(
+    cell_vert: [i32],
+    cx: u64,
+    cy: u64,
+    cz: u64,
+    cx_n: u64,
+    cy_n: u64,
+) -> i32 {
+    cell_vert[(cz * cy_n + cy) * cx_n + cx]
+}
+
+priv fn gnv_push_quad(
+    q: [i32; 4],
+    flip: bool,
+    flip_det: bool,
+    mut corner_verts: Vec<i32>,
+    mut face_offsets: Vec<i32>,
+) {
+    let qq = q
+    if qq[0] < 0i32 || qq[1] < 0i32 || qq[2] < 0i32 || qq[3] < 0i32 {
+        return
+    }
+    if flip != flip_det {
+        let tmp = qq[1]
+        qq[1] = qq[3]
+        qq[3] = tmp
+    }
+    corner_verts.push(qq[0])
+    corner_verts.push(qq[1])
+    corner_verts.push(qq[2])
+    corner_verts.push(qq[3])
+    face_offsets.push(corner_verts.len().to_i32())
+}
+
+/// Extract a watertight, outward-oriented quad mesh from grid at threshold
+/// using Surface Nets (dual contouring with edge-crossing centroid placement).
+///
+/// Works for both SDF grids (inside: v < threshold) and fog/density grids
+/// (inside: v >= threshold).
+pub fn grid_to_mesh(
+    grid: FloatGrid,
+    threshold: f32,
+    _adaptivity: f32,
+    mut budget: u64,
+) -> Result<ba_core.blend_bridge.mesh_nodes.Geo, ba_core.Error> {
+    if grid.is_empty() || !std.f32.is_finite(threshold) {
+        return .Ok(gnv_empty_geo())
+    }
+    let nx = grid.dims[0]
+    let ny = grid.dims[1]
+    let nz = grid.dims[2]
+    let ox = grid.origin_ijk[0]
+    let oy = grid.origin_ijk[1]
+    let oz = grid.origin_ijk[2]
+    // Pad by 1 background voxel on every side: cells span -1..nx (count nx+1).
+    let cx_n = nx + 1u64
+    let cy_n = ny + 1u64
+    let cz_n = nz + 1u64
+    let cell_count = checked_grid_len([cx_n, cy_n, cz_n], mut budget)?
+
+    let inside_less = if grid.is_sdf {
+        true
+    } else {
+        grid.background > threshold
+    }
+
+    // Pass 1: find active cells and their dual vertices.
+    let slice_verts: Vec<Vec<(u64, [f32; 3])>> = Vec.with_capacity<Vec<(u64, [f32; 3])>>(cz_n)
+    let cz: u64 = 0u64
+    while cz < cz_n {
+        let gz = cz.to_i32() - 1i32
+        let local: Vec<(u64, [f32; 3])> = Vec.new<(u64, [f32; 3])>()
+        let cy: u64 = 0u64
+        while cy < cy_n {
+            let gy = cy.to_i32() - 1i32
+            let cx: u64 = 0u64
+            while cx < cx_n {
+                let gx = cx.to_i32() - 1i32
+                let vals: [f32; 8] = [0.0f32; 8]
+                let mask = 0u8
+                let i: u64 = 0u64
+                while i < 8u64 {
+                    let c = CUBE_CORNERS[i]
+                    let v = gnv_sample_corner(grid, gx + c[0], gy + c[1], gz + c[2])
+                    vals[i] = v
+                    if gnv_is_inside(v, threshold, inside_less) {
+                        mask = mask | (1u8 << i.to_u8())
+                    }
+                    i += 1u64
+                }
+                if mask == 0u8 || mask == 255u8 {
+                    cx += 1u64
+                    continue
+                }
+                let sum = math.Vec3.ZERO
+                let hits = 0u32
+                let e: u64 = 0u64
+                while e < 12u64 {
+                    let edge = CUBE_EDGES[e]
+                    let a = edge[0]
+                    let b = edge[1]
+                    let ia = (mask & (1u8 << a.to_u8())) != 0u8
+                    let ib = (mask & (1u8 << b.to_u8())) != 0u8
+                    if ia == ib {
+                        e += 1u64
+                        continue
+                    }
+                    let va = vals[a]
+                    let vb = vals[b]
+                    let denom = vb - va
+                    let t: f32 = if std.f32.abs(denom) > 1.0e-12f32 {
+                        std.f32.clamp((threshold - va) / denom, 0.0f32, 1.0f32)
+                    } else {
+                        0.5f32
+                    }
+                    let ca = CUBE_CORNERS[a]
+                    let cb = CUBE_CORNERS[b]
+                    sum.x += ca[0].to_f32() + (cb[0] - ca[0]).to_f32() * t
+                    sum.y += ca[1].to_f32() + (cb[1] - ca[1]).to_f32() * t
+                    sum.z += ca[2].to_f32() + (cb[2] - ca[2]).to_f32() * t
+                    hits += 1u32
+                    e += 1u64
+                }
+                let avg: math.Vec3 = if hits > 0u32 {
+                    sum.div(math.Vec3.splat(hits.to_f32()))
+                } else {
+                    math.Vec3.splat(0.5f32)
+                }
+                let idx_pos = math.Vec3.new(
+                    (ox + gx).to_f32() + avg.x,
+                    (oy + gy).to_f32() + avg.y,
+                    (oz + gz).to_f32() + avg.z,
+                )
+                let wp_v = grid.index_to_world(idx_pos)
+                let wp: [f32; 3] = [wp_v.x, wp_v.y, wp_v.z]
+                local.push(((cz * cy_n + cy) * cx_n + cx, wp))
+                cx += 1u64
+            }
+            cy += 1u64
+        }
+        slice_verts.push(local)
+        cz += 1u64
+    }
+
+    let total_verts = 0u64
+    let svi0: u64 = 0u64
+    while svi0 < slice_verts.len() {
+        total_verts += slice_verts[svi0].len()
+        svi0 += 1u64
+    }
+    if total_verts == 0u64 {
+        return .Ok(gnv_empty_geo())
+    }
+    ba_core.blend_bridge.eval.charge(mut budget, total_verts)?
+    let cell_vert = Vec.filled(cell_count, -1i32)
+    let positions = Vec.with_capacity<[f32; 3]>(total_verts)
+    let svi1: u64 = 0u64
+    while svi1 < slice_verts.len() {
+        let pi: u64 = 0u64
+        while pi < slice_verts[svi1].len() {
+            let ci = slice_verts[svi1][pi].0
+            let pos = slice_verts[svi1][pi].1
+            cell_vert[ci] = positions.len().to_i32()
+            positions.push(pos)
+            pi += 1u64
+        }
+        svi1 += 1u64
+    }
+
+    // Pass 2: emit quads for each sign-changing grid edge shared by 4 cells.
+    let flip_det = grid.transform.determinant() < 0.0f32
+    let corner_verts = Vec.with_capacity<i32>(total_verts * 4u64)
+    let face_offsets = Vec.with_capacity<i32>(total_verts + 1u64)
+    face_offsets.push(0i32)
+
+    let cz2: u64 = 0u64
+    while cz2 < cz_n {
+        let gz = cz2.to_i32() - 1i32
+        let cy: u64 = 0u64
+        while cy < cy_n {
+            let gy = cy.to_i32() - 1i32
+            let cx: u64 = 0u64
+            while cx < cx_n {
+                let gx = cx.to_i32() - 1i32
+                let s0 = gnv_is_inside(gnv_sample_corner(grid, gx, gy, gz), threshold, inside_less)
+                // Edge along +X: (gx,gy,gz) -> (gx+1,gy,gz), shared by (cx, cy-1..=cy, cz-1..=cz)
+                if cy > 0u64 && cz2 > 0u64 {
+                    let sx = gnv_is_inside(gnv_sample_corner(grid, gx + 1i32, gy, gz), threshold, inside_less)
+                    if s0 != sx {
+                        let q: [i32; 4] = [
+                            gnv_cell_vertex(cell_vert.view_of(), cx, cy - 1u64, cz2 - 1u64, cx_n, cy_n),
+                            gnv_cell_vertex(cell_vert.view_of(), cx, cy, cz2 - 1u64, cx_n, cy_n),
+                            gnv_cell_vertex(cell_vert.view_of(), cx, cy, cz2, cx_n, cy_n),
+                            gnv_cell_vertex(cell_vert.view_of(), cx, cy - 1u64, cz2, cx_n, cy_n),
+                        ]
+                        // Normal of q points +X when s0 is inside (sx outside).
+                        gnv_push_quad(q, !s0, flip_det, mut corner_verts, mut face_offsets)
+                    }
+                }
+                // Edge along +Y: (gx,gy,gz) -> (gx,gy+1,gz), shared by (cx-1..=cx, cy, cz-1..=cz)
+                if cx > 0u64 && cz2 > 0u64 {
+                    let sy = gnv_is_inside(gnv_sample_corner(grid, gx, gy + 1i32, gz), threshold, inside_less)
+                    if s0 != sy {
+                        let q: [i32; 4] = [
+                            gnv_cell_vertex(cell_vert.view_of(), cx - 1u64, cy, cz2 - 1u64, cx_n, cy_n),
+                            gnv_cell_vertex(cell_vert.view_of(), cx - 1u64, cy, cz2, cx_n, cy_n),
+                            gnv_cell_vertex(cell_vert.view_of(), cx, cy, cz2, cx_n, cy_n),
+                            gnv_cell_vertex(cell_vert.view_of(), cx, cy, cz2 - 1u64, cx_n, cy_n),
+                        ]
+                        // Normal of q points +Y when s0 is inside.
+                        gnv_push_quad(q, !s0, flip_det, mut corner_verts, mut face_offsets)
+                    }
+                }
+                // Edge along +Z: (gx,gy,gz) -> (gx,gy,gz+1), shared by (cx-1..=cx, cy-1..=cy, cz)
+                if cx > 0u64 && cy > 0u64 {
+                    let sz = gnv_is_inside(gnv_sample_corner(grid, gx, gy, gz + 1i32), threshold, inside_less)
+                    if s0 != sz {
+                        let q: [i32; 4] = [
+                            gnv_cell_vertex(cell_vert.view_of(), cx - 1u64, cy - 1u64, cz2, cx_n, cy_n),
+                            gnv_cell_vertex(cell_vert.view_of(), cx, cy - 1u64, cz2, cx_n, cy_n),
+                            gnv_cell_vertex(cell_vert.view_of(), cx, cy, cz2, cx_n, cy_n),
+                            gnv_cell_vertex(cell_vert.view_of(), cx - 1u64, cy, cz2, cx_n, cy_n),
+                        ]
+                        // Normal of q points +Z when s0 is inside.
+                        gnv_push_quad(q, !s0, flip_det, mut corner_verts, mut face_offsets)
+                    }
+                }
+                cx += 1u64
+            }
+            cy += 1u64
+        }
+        cz2 += 1u64
+    }
+
+    if corner_verts.is_empty() {
+        return .Ok(gnv_empty_geo())
+    }
+    let (edges, corner_edges) = build_edges_from_faces(corner_verts.view_of(), face_offsets.view_of())
+    let geo = ba_core.blend_bridge.mesh_nodes.Geo {
+        positions: positions
+        edges: edges
+        corner_verts: corner_verts
+        corner_edges: corner_edges
+        face_offsets: face_offsets
+        complete: true
+        ..gnv_empty_geo()
+    }
+    geo.check()?
+    .Ok(geo)
+}
+
+pub fn build_edges_from_faces(
+    corner_verts: [i32],
+    face_offsets: [i32],
+) -> (Vec<[i32; 2]>, Vec<i32>) {
+    let edges = Vec.with_capacity<[i32; 2]>(corner_verts.len() / 2u64 + 4u64)
+    let corner_edges = Vec.filled(corner_verts.len(), 0i32)
+    let map: Map<u64, i32> = Map.with_capacity<u64, i32>(corner_verts.len() / 2u64 + 4u64)
+    let wi: u64 = 0u64
+    while wi + 1u64 < face_offsets.len() {
+        let start = face_offsets[wi].to_u64()
+        let end = face_offsets[wi + 1u64].to_u64()
+        let c: u64 = start
+        while c < end {
+            let next = if c + 1u64 == end { start } else { c + 1u64 }
+            let a = corner_verts[c]
+            let b = corner_verts[next]
+            let lo = if a < b { a } else { b }
+            let hi = if a < b { b } else { a }
+            let key = ((lo.to_u32().to_u64()) << 32u64) | (hi.to_u32().to_u64())
+            let e = match map.get_cloned(key) {
+                .Some(v) => v
+                .None => {
+                    let id = edges.len().to_i32()
+                    edges.push([lo, hi])
+                    map.insert(key, id)
+                    id
+                }
+            }
+            corner_edges[c] = e
+            c += 1u64
+        }
+        wi += 1u64
+    }
+    (edges, corner_edges)
+}
+
+/// GeometryNodeVolumeToMesh.
+/// res_mode: 0 = Grid, 1 = Amount, 2 = Size.
+pub fn volume_to_mesh(
+    vol: VolumeGeo,
+    res_mode: i32,
+    voxel_size: f32,
+    voxel_amount: f32,
+    threshold: f32,
+    adaptivity: f32,
+    mut budget: u64,
+) -> Result<ba_core.blend_bridge.mesh_nodes.Geo, ba_core.Error> {
+    if vol.grids.is_empty() {
+        return .Ok(gnv_empty_geo())
+    }
+    let parts: Vec<ba_core.blend_bridge.mesh_nodes.Geo> = Vec.new<ba_core.blend_bridge.mesh_nodes.Geo>()
+    let gi: u64 = 0u64
+    while gi < vol.grids.len() {
+        if vol.grids[gi].1.is_empty() {
+            gi += 1u64
+            continue
+        }
+        let mesh: ba_core.blend_bridge.mesh_nodes.Geo = if res_mode == 0i32 {
+            grid_to_mesh(vol.grids[gi].1, threshold, adaptivity, mut budget)?
+        } else if res_mode == 1i32 || res_mode == 2i32 {
+            let wb = vol.grids[gi].1.world_bounds()
+            let .Some(bounds) = wb else {
+                gi += 1u64
+                continue
+            }
+            let mn = bounds.0
+            let mx = bounds.1
+            let mn_arr: [f32; 3] = [mn.x, mn.y, mn.z]
+            let mx_arr: [f32; 3] = [mx.x, mx.y, mx.z]
+            let mode_i: i32 = if res_mode == 2i32 { 1i32 } else { 0i32 }
+            let vs = resolve_voxel_size(mn_arr, mx_arr, mode_i, voxel_size, voxel_amount)?
+            if vs <= 0.0f32 {
+                gi += 1u64
+                continue
+            }
+            let resampled = resample_grid(vol.grids[gi].1, vs, mut budget)?
+            grid_to_mesh(resampled, threshold, adaptivity, mut budget)?
+        } else {
+            return .Err(ba_core.err("unsupported volume to mesh resolution mode"))
+        }
+        if !mesh.positions.is_empty() {
+            parts.push(mesh)
+        }
+        gi += 1u64
+    }
+    if parts.is_empty() {
+        return .Ok(gnv_empty_geo())
+    }
+    if parts.len() == 1u64 {
+        return .Ok(parts[0].clone())
+    }
+    ba_core.blend_bridge.mesh_nodes.Geo.join(parts.view_of(), mut budget)
+}
+
+/// GeometryNodeGridToPoints: converts active voxels to a point cloud with
+/// anonymous attributes for Value, X, Y, Z, Is Tile, Extent.
+pub fn grid_to_points(
+    grid: FloatGrid,
+    anon_prefix: str,
+    mut budget: u64,
+) -> Result<ba_core.blend_bridge.mesh_nodes.Geo, ba_core.Error> {
+    if grid.is_empty() {
+        return .Ok(gnv_empty_geo())
+    }
+    let nx = grid.dims[0]
+    let ny = grid.dims[1]
+    let nz = grid.dims[2]
+    let ox = grid.origin_ijk[0]
+    let oy = grid.origin_ijk[1]
+    let oz = grid.origin_ijk[2]
+    let positions = Vec.new<[f32; 3]>()
+    let vals = Vec.new<f32>()
+    let xs = Vec.new<i32>()
+    let ys = Vec.new<i32>()
+    let zs = Vec.new<i32>()
+    let z: u64 = 0u64
+    while z < nz {
+        let y: u64 = 0u64
+        while y < ny {
+            let x: u64 = 0u64
+            while x < nx {
+                let i = grid.idx(x, y, z)
+                if grid.active[i] {
+                    let ix = ox + x.to_i32()
+                    let iy = oy + y.to_i32()
+                    let iz = oz + z.to_i32()
+                    let wv = grid.index_to_world(
+                        math.Vec3.new(ix.to_f32(), iy.to_f32(), iz.to_f32()),
+                    )
+                    positions.push([wv.x, wv.y, wv.z])
+                    vals.push(grid.values[i])
+                    xs.push(ix)
+                    ys.push(iy)
+                    zs.push(iz)
+                }
+                x += 1u64
+            }
+            y += 1u64
+        }
+        z += 1u64
+    }
+    let n = positions.len()
+    ba_core.blend_bridge.eval.charge(mut budget, n)?
+    let attrs = Vec.with_capacity<ba_core.blend_bridge.mesh_nodes.Attr>(6u64)
+    attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+        name: "${anon_prefix}Value"
+        domain: ba_core.blend_bridge.mesh_nodes.Domain.Point
+        data: ba_core.blend_bridge.mesh_nodes.Data.Float(vals)
+        storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+    })
+    attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+        name: "${anon_prefix}X"
+        domain: ba_core.blend_bridge.mesh_nodes.Domain.Point
+        data: ba_core.blend_bridge.mesh_nodes.Data.Int(xs)
+        storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+    })
+    attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+        name: "${anon_prefix}Y"
+        domain: ba_core.blend_bridge.mesh_nodes.Domain.Point
+        data: ba_core.blend_bridge.mesh_nodes.Data.Int(ys)
+        storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+    })
+    attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+        name: "${anon_prefix}Z"
+        domain: ba_core.blend_bridge.mesh_nodes.Domain.Point
+        data: ba_core.blend_bridge.mesh_nodes.Data.Int(zs)
+        storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+    })
+    attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+        name: "${anon_prefix}Is Tile"
+        domain: ba_core.blend_bridge.mesh_nodes.Domain.Point
+        data: ba_core.blend_bridge.mesh_nodes.Data.Bool(Vec.filled(n, false))
+        storage: ba_core.blend_bridge.mesh_nodes.Storage.Single
+    })
+    attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+        name: "${anon_prefix}Extent"
+        domain: ba_core.blend_bridge.mesh_nodes.Domain.Point
+        data: ba_core.blend_bridge.mesh_nodes.Data.Int(Vec.filled(n, 1i32))
+        storage: ba_core.blend_bridge.mesh_nodes.Storage.Single
+    })
+    .Ok(ba_core.blend_bridge.mesh_nodes.Geo {
+        positions: positions
+        cloud: true
+        attrs: attrs
+        complete: true
+        ..gnv_empty_geo()
+    })
+}

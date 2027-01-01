@@ -1,0 +1,1491 @@
+/// Behavioral tests for deterministic workbench preview rasterization:
+/// Slang shader emission, CPU rasterizer invariants, compute-dispatch CPU
+/// parity, and real Vulkan GPU parity/cache behavior.
+namespace ba_core.t_preview_raster
+
+priv fn tpr_u8_abs_diff(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn tpr_absdiff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn tpr_px_same(a: [u8; 4], b: [u8; 4]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+priv fn tpr_b01(b: bool) -> str {
+    if b { return "1" }
+    "0"
+}
+
+priv fn tpr_f32_str(x: f32) -> str {
+    if std.f32.is_nan(x) { return "nan" }
+    if !std.f32.is_finite(x) {
+        if x > 0.0f32 { return "+inf" }
+        return "-inf"
+    }
+    std.text.fmt_f32_fixed(x, 9u64)
+}
+
+priv fn tpr_rgb_same(a: [u8; 4], b: [u8; 4]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+}
+
+priv fn tpr_depth_close(a: f32, b: f32, tol: f32) -> bool {
+    let a_inf = a == std.f32.INFINITY
+    let b_inf = b == std.f32.INFINITY
+    if a_inf || b_inf {
+        return a_inf && b_inf
+    }
+    if std.f32.is_nan(a) || std.f32.is_nan(b) {
+        return std.f32.is_nan(a) && std.f32.is_nan(b)
+    }
+    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= tol
+}
+
+priv fn tpr_key(seed: str) -> ba_core.preview_raster.MeshKey {
+    let bs: Vec<u8> = std.bytes.of_str(seed)
+    ba_core.preview_raster.MeshKey.new(ba_core.blake3_32(bs.view_of()))
+}
+
+priv fn tpr_t(x: f32, y: f32, z: f32) -> math.Mat4 {
+    math.Mat4.from_translation(math.Vec3.new(x, y, z))
+}
+
+priv fn tpr_rot_y(angle: f32) -> math.Mat4 {
+    math.Mat4.from_rotation_y(angle)
+}
+
+priv fn tpr_affine_t(x: f32, y: f32, z: f32) -> [f32; 12] {
+    [1.0f32, 0.0f32, 0.0f32, x, 0.0f32, 1.0f32, 0.0f32, y, 0.0f32, 0.0f32, 1.0f32, z]
+}
+
+priv fn tpr_settings(
+    w: u64,
+    h: u64,
+    preset: ba_core.preview_raster.Preset,
+    shading: ba_core.preview_raster.Shading,
+    ssaa: bool,
+    bg_alpha: u8,
+) -> ba_core.preview_raster.Settings {
+    ba_core.preview_raster.Settings {
+        width: w,
+        height: h,
+        preset: preset,
+        shading: shading,
+        background: [48u8, 50u8, 55u8, bg_alpha],
+        clay: [215u8, 210u8, 202u8],
+        ink: [14u8, 15u8, 17u8],
+        ssaa: ssaa,
+    }
+}
+
+priv fn tpr_persp_camera() -> ba_core.preview_raster.Camera {
+    ba_core.preview_raster.Camera {
+        eye: math.Vec3.new(0.0f32, 0.0f32, 5.0f32),
+        target: math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        up: math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        projection: ba_core.preview_raster.Projection.Perspective { vertical_fov: 0.7853982f32 },
+        near: 0.01f32,
+        far: 100.0f32,
+        shift: math.Vec2.new(0.0f32, 0.0f32),
+        pixel_aspect: 1.0f32,
+    }
+}
+
+priv fn tpr_persp_shift(shift: math.Vec2) -> ba_core.preview_raster.Camera {
+    ba_core.preview_raster.Camera {
+        eye: math.Vec3.new(0.0f32, 0.0f32, 5.0f32),
+        target: math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        up: math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        projection: ba_core.preview_raster.Projection.Perspective { vertical_fov: 0.7853982f32 },
+        near: 0.01f32,
+        far: 100.0f32,
+        shift: shift,
+        pixel_aspect: 1.0f32,
+    }
+}
+
+priv fn tpr_ortho_camera(height: f32) -> ba_core.preview_raster.Camera {
+    ba_core.preview_raster.Camera {
+        eye: math.Vec3.new(0.0f32, 0.0f32, 5.0f32),
+        target: math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        up: math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        projection: ba_core.preview_raster.Projection.Orthographic { height: height },
+        near: 0.01f32,
+        far: 100.0f32,
+        shift: math.Vec2.new(0.0f32, 0.0f32),
+        pixel_aspect: 1.0f32,
+    }
+}
+
+priv fn tpr_cross_near_camera() -> ba_core.preview_raster.Camera {
+    ba_core.preview_raster.Camera {
+        eye: math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        target: math.Vec3.new(0.0f32, 0.0f32, -1.0f32),
+        up: math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        projection: ba_core.preview_raster.Projection.Perspective { vertical_fov: 1.0471976f32 },
+        near: 0.5f32,
+        far: 100.0f32,
+        shift: math.Vec2.new(0.0f32, 0.0f32),
+        pixel_aspect: 1.0f32,
+    }
+}
+
+priv fn tpr_clay_front() -> [u8; 4] {
+    [167u8, 163u8, 157u8, 255u8]
+}
+
+priv fn tpr_cube_mesh(seed: str, half: f32, smooth: bool) -> ba_core.preview_raster.PreparedMesh fails { ba_core.Error } {
+    let h = half
+    let positions: Vec<[f32; 3]> = Vec.with_capacity(8u64)
+    positions.push([-h, -h, -h])
+    positions.push([h, -h, -h])
+    positions.push([h, h, -h])
+    positions.push([-h, h, -h])
+    positions.push([-h, -h, h])
+    positions.push([h, -h, h])
+    positions.push([h, h, h])
+    positions.push([-h, h, h])
+    let indices: Vec<[u32; 3]> = Vec.with_capacity(12u64)
+    indices.push([4u32, 5u32, 6u32])
+    indices.push([4u32, 6u32, 7u32])
+    indices.push([1u32, 0u32, 3u32])
+    indices.push([1u32, 3u32, 2u32])
+    indices.push([5u32, 1u32, 2u32])
+    indices.push([5u32, 2u32, 6u32])
+    indices.push([0u32, 4u32, 7u32])
+    indices.push([0u32, 7u32, 3u32])
+    indices.push([7u32, 6u32, 2u32])
+    indices.push([7u32, 2u32, 3u32])
+    indices.push([0u32, 1u32, 5u32])
+    indices.push([0u32, 5u32, 4u32])
+    let base_flag: u8 = ba_core.preview_raster.TRI_WIRE_ALL
+    let flag: u8 = if smooth { base_flag | ba_core.preview_raster.TRI_SMOOTH } else { base_flag }
+    let flags: Vec<u8> = Vec.with_capacity(12u64)
+    let i = 0u64
+    while i < 12u64 {
+        flags.push(flag)
+        i = i + 1u64
+    }
+    ba_core.preview_raster.PreparedMesh.from_raw_triangles(tpr_key(seed), move positions, move indices, move flags)?
+}
+
+priv fn tpr_near_tri_mesh(seed: str, all_near: bool) -> ba_core.preview_raster.PreparedMesh fails { ba_core.Error } {
+    let positions: Vec<[f32; 3]> = Vec.with_capacity(3u64)
+    positions.push([-1.0f32, -1.0f32, -0.25f32])
+    positions.push([1.0f32, -1.0f32, -0.25f32])
+    if all_near {
+        positions.push([0.0f32, 1.0f32, -0.25f32])
+    } else {
+        positions.push([0.0f32, 1.0f32, -1.0f32])
+    }
+    let indices: Vec<[u32; 3]> = Vec.with_capacity(1u64)
+    indices.push([0u32, 1u32, 2u32])
+    let flags: Vec<u8> = Vec.with_capacity(1u64)
+    flags.push(ba_core.preview_raster.TRI_WIRE_ALL)
+    ba_core.preview_raster.PreparedMesh.from_raw_triangles(tpr_key(seed), move positions, move indices, move flags)?
+}
+
+priv fn tpr_scene_one(move mesh: ba_core.preview_raster.PreparedMesh, transform: math.Mat4) -> ba_core.preview_raster.PreparedScene {
+    let s = ba_core.preview_raster.PreparedScene.new()
+    let idx = s.add_mesh(move mesh)
+    let _ = s.add_instance_at(idx, transform, false)
+    s
+}
+
+priv fn tpr_cube_scene(seed: str, half: f32, smooth: bool, transform: math.Mat4) -> ba_core.preview_raster.PreparedScene fails { ba_core.Error } {
+    let mesh = tpr_cube_mesh(seed, half, smooth)?
+    tpr_scene_one(move mesh, transform)
+}
+
+priv fn tpr_cloud_scene(
+    seed_mesh: str,
+    seed_cloud: str,
+    half: f32,
+    smooth: bool,
+    mode: u64,
+) -> ba_core.preview_raster.PreparedScene fails { ba_core.Error } {
+    let mesh = tpr_cube_mesh(seed_mesh, half, smooth)?
+    let transforms: Vec<[f32; 12]> = Vec.with_capacity(2u64)
+    let colors: Option<Vec<[f32; 4]>> = match mode {
+        1u64 => {
+            transforms.push(tpr_affine_t(1000.0f32, 0.0f32, 0.0f32))
+            .None
+        }
+        2u64 => {
+            transforms.push(tpr_affine_t(0.0f32, 0.0f32, 0.0f32))
+            let cs: Vec<[f32; 4]> = Vec.with_capacity(1u64)
+            cs.push([1.0f32, 0.0f32, 0.0f32, 1.0f32])
+            .Some(move cs)
+        }
+        _ => {
+            transforms.push(tpr_affine_t(0.0f32, 0.0f32, 0.0f32))
+            transforms.push(tpr_affine_t(1000.0f32, 0.0f32, 0.0f32))
+            .None
+        }
+    }
+    let scene = ba_core.preview_raster.PreparedScene.new()
+    scene.instance_clouds.push(ba_core.preview_raster.InstanceCloud {
+        key: tpr_key(seed_cloud),
+        mesh: move mesh,
+        parent: math.Mat4.IDENTITY,
+        transforms: move transforms,
+        colors: move colors,
+    })
+    scene
+}
+
+priv fn tpr_point_scene(seed: str, mode: u64) -> ba_core.preview_raster.PreparedScene fails { ba_core.Error } {
+    let pts: Vec<[f32; 4]> = Vec.with_capacity(3u64)
+    let colors: Option<Vec<[f32; 4]>> = match mode {
+        1u64 => {
+            pts.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+            .None
+        }
+        2u64 => {
+            pts.push([1000.0f32, 0.0f32, 0.0f32, 0.5f32])
+            .None
+        }
+        3u64 => {
+            pts.push([0.0f32, 0.0f32, 0.0f32, 0.5f32])
+            let cs: Vec<[f32; 4]> = Vec.with_capacity(1u64)
+            cs.push([1.0f32, 0.0f32, 0.0f32, 1.0f32])
+            .Some(move cs)
+        }
+        4u64 => {
+            pts.push([0.8f32, 0.0f32, 0.0f32, 0.5f32])
+            .None
+        }
+        _ => {
+            pts.push([0.0f32, 0.0f32, 0.0f32, 0.5f32])
+            pts.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+            pts.push([1000.0f32, 0.0f32, 0.0f32, 0.5f32])
+            .None
+        }
+    }
+    let scene = ba_core.preview_raster.PreparedScene.new()
+    scene.point_clouds.push(ba_core.preview_raster.PointCloud {
+        key: tpr_key(seed),
+        parent: math.Mat4.IDENTITY,
+        points: move pts,
+        colors: move colors,
+    })
+    scene
+}
+
+priv struct TprMask {
+    coverage: u64 = 0u64,
+    sum_x: u64 = 0u64,
+    sum_y: u64 = 0u64,
+    min_x: u64 = 0u64,
+    max_x: u64 = 0u64,
+    min_y: u64 = 0u64,
+    max_y: u64 = 0u64,
+}
+
+priv fn tpr_mask(frame: ba_core.preview_raster.Frame, bg: [u8; 4]) -> TprMask {
+    let m = TprMask {
+        coverage: 0u64,
+        sum_x: 0u64,
+        sum_y: 0u64,
+        min_x: frame.width,
+        max_x: 0u64,
+        min_y: frame.height,
+        max_y: 0u64,
+    }
+    let y = 0u64
+    while y < frame.height {
+        let x = 0u64
+        while x < frame.width {
+            let px = frame.rgba[y * frame.width + x]
+            if !tpr_px_same(px, bg) {
+                if m.coverage == 0u64 {
+                    m.min_x = x
+                    m.max_x = x
+                    m.min_y = y
+                    m.max_y = y
+                } else {
+                    if x < m.min_x { m.min_x = x }
+                    if x > m.max_x { m.max_x = x }
+                    if y < m.min_y { m.min_y = y }
+                    if y > m.max_y { m.max_y = y }
+                }
+                m.coverage = m.coverage + 1u64
+                m.sum_x = m.sum_x + x
+                m.sum_y = m.sum_y + y
+            }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    m
+}
+
+priv fn tpr_mask_cx(m: TprMask) -> f32 {
+    if m.coverage == 0u64 { return 0.0f32 }
+    m.sum_x.to_f32() / m.coverage.to_f32()
+}
+
+priv fn tpr_mask_cy(m: TprMask) -> f32 {
+    if m.coverage == 0u64 { return 0.0f32 }
+    m.sum_y.to_f32() / m.coverage.to_f32()
+}
+
+priv fn tpr_mask_width(m: TprMask) -> u64 {
+    m.max_x - m.min_x + 1u64
+}
+
+priv fn tpr_mask_height(m: TprMask) -> u64 {
+    m.max_y - m.min_y + 1u64
+}
+
+priv fn tpr_distinct(frame: ba_core.preview_raster.Frame, bg: [u8; 4]) -> u64 {
+    let seen = Set.new<u32>()
+    let i = 0u64
+    while i < frame.rgba.len() {
+        let px = frame.rgba[i]
+        if !tpr_px_same(px, bg) {
+            let _ = seen.insert(ba_core.preview_raster.prd_encode_rgba_le(px))
+        }
+        i = i + 1u64
+    }
+    seen.len()
+}
+
+priv fn tpr_count_color(frame: ba_core.preview_raster.Frame, target: [u8; 4]) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < frame.rgba.len() {
+        if tpr_px_same(frame.rgba[i], target) {
+            n = n + 1u64
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+priv fn tpr_count_alpha_range(frame: ba_core.preview_raster.Frame, lo: u8, hi: u8) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < frame.rgba.len() {
+        let a = frame.rgba[i][3]
+        if a >= lo && a <= hi {
+            n = n + 1u64
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+priv fn tpr_partial_alpha_valid(frame: ba_core.preview_raster.Frame) -> bool {
+    let i = 0u64
+    while i < frame.rgba.len() {
+        let a = frame.rgba[i][3]
+        if a > 0u8 && a < 255u8 {
+            if !(a == 64u8 || a == 128u8 || a == 191u8) {
+                return false
+            }
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn tpr_count_nonbg_bad_rgb(frame: ba_core.preview_raster.Frame, bg: [u8; 4], want: [u8; 4]) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < frame.rgba.len() {
+        let px = frame.rgba[i]
+        if !tpr_px_same(px, bg) && !tpr_rgb_same(px, want) {
+            n = n + 1u64
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+priv fn tpr_all_depth_inf(frame: ba_core.preview_raster.Frame) -> bool {
+    let i = 0u64
+    while i < frame.depth.len() {
+        if frame.depth[i] != std.f32.INFINITY {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn tpr_min_finite_depth(frame: ba_core.preview_raster.Frame) -> f32 {
+    let m = std.f32.INFINITY
+    let i = 0u64
+    while i < frame.depth.len() {
+        let d = frame.depth[i]
+        if std.f32.is_finite(d) && d < m {
+            m = d
+        }
+        i = i + 1u64
+    }
+    m
+}
+
+priv fn tpr_frames_exact(a: ba_core.preview_raster.Frame, b: ba_core.preview_raster.Frame) -> bool {
+    if a.width != b.width || a.height != b.height {
+        return false
+    }
+    if a.rgba.len() != b.rgba.len() || a.depth.len() != b.depth.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.rgba.len() {
+        if !tpr_px_same(a.rgba[i], b.rgba[i]) {
+            return false
+        }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < a.depth.len() {
+        if std.f32.to_bits(a.depth[j]) != std.f32.to_bits(b.depth[j]) {
+            return false
+        }
+        j = j + 1u64
+    }
+    true
+}
+
+priv fn tpr_assert_frames_close(
+    name: str,
+    a: ba_core.preview_raster.Frame,
+    b: ba_core.preview_raster.Frame,
+    rgba_tol: u8,
+    depth_tol: f32,
+) needs { std.sys.Stdio } {
+    assert a.width == b.width && a.height == b.height
+    assert a.rgba.len() == b.rgba.len() && a.depth.len() == b.depth.len()
+    let ok = true
+    let diff_count = 0u64
+    let max_rgba_delta = 0u64
+    let max_depth_delta = 0.0f32
+    let depth_inf_mismatch = 0u64
+    let shown = 0u64
+    let i = 0u64
+    while i < a.rgba.len() {
+        let pa = a.rgba[i]
+        let pb = b.rgba[i]
+        let d0 = tpr_u8_abs_diff(pa[0], pb[0])
+        let d1 = tpr_u8_abs_diff(pa[1], pb[1])
+        let d2 = tpr_u8_abs_diff(pa[2], pb[2])
+        let d3 = tpr_u8_abs_diff(pa[3], pb[3])
+        let pmax = d0
+        if d1 > pmax { pmax = d1 }
+        if d2 > pmax { pmax = d2 }
+        if d3 > pmax { pmax = d3 }
+        let rbad = pmax > rgba_tol
+        let dbad = !tpr_depth_close(a.depth[i], b.depth[i], depth_tol)
+        if rbad || dbad {
+            ok = false
+            diff_count = diff_count + 1u64
+            if pmax.to_u64() > max_rgba_delta {
+                max_rgba_delta = pmax.to_u64()
+            }
+            let da = a.depth[i]
+            let db = b.depth[i]
+            let afin = std.f32.is_finite(da)
+            let bfin = std.f32.is_finite(db)
+            if afin && bfin {
+                let dd = std.f32.abs(da - db)
+                if dd > max_depth_delta {
+                    max_depth_delta = dd
+                }
+            } else {
+                if afin != bfin {
+                    depth_inf_mismatch = depth_inf_mismatch + 1u64
+                }
+            }
+            if shown < 3u64 {
+                let x = i % a.width
+                let y = i / a.width
+                std.sys.Stdio.eprintln("GPU PARITY DIFF ${name} px${shown} at (${x},${y}) idx=${i} gpu=(${pa[0].to_u64()},${pa[1].to_u64()},${pa[2].to_u64()},${pa[3].to_u64()}) cpu=(${pb[0].to_u64()},${pb[1].to_u64()},${pb[2].to_u64()},${pb[3].to_u64()}) gpu_depth=${tpr_f32_str(da)} cpu_depth=${tpr_f32_str(db)} rgba_bad=${tpr_b01(rbad)} depth_bad=${tpr_b01(dbad)}")
+                shown = shown + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("GPU PARITY FAIL ${name} diff_pixels=${diff_count}/${a.rgba.len()} max_rgba_delta=${max_rgba_delta} max_depth_delta=${tpr_f32_str(max_depth_delta)} depth_inf_mismatch=${depth_inf_mismatch}")
+    }
+    assert ok
+}
+
+priv fn tpr_count_rgba_diff(a: ba_core.preview_raster.Frame, b: ba_core.preview_raster.Frame) -> u64 {
+    assert a.width == b.width && a.height == b.height
+    assert a.rgba.len() == b.rgba.len()
+    let n = 0u64
+    let i = 0u64
+    while i < a.rgba.len() {
+        if !tpr_px_same(a.rgba[i], b.rgba[i]) {
+            n = n + 1u64
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+priv fn tpr_assert_masks_close(
+    a: ba_core.preview_raster.Frame,
+    b: ba_core.preview_raster.Frame,
+    bg: [u8; 4],
+    cov_tol: u64,
+    edge_tol: u64,
+    centroid_tol: f32,
+) {
+    let ma = tpr_mask(a, bg)
+    let mb = tpr_mask(b, bg)
+    assert ma.coverage > 0u64 && mb.coverage > 0u64
+    assert tpr_absdiff_u64(ma.coverage, mb.coverage) <= cov_tol
+    assert tpr_absdiff_u64(ma.min_x, mb.min_x) <= edge_tol
+    assert tpr_absdiff_u64(ma.max_x, mb.max_x) <= edge_tol
+    assert tpr_absdiff_u64(ma.min_y, mb.min_y) <= edge_tol
+    assert tpr_absdiff_u64(ma.max_y, mb.max_y) <= edge_tol
+    assert std.f32.abs(tpr_mask_cx(ma) - tpr_mask_cx(mb)) <= centroid_tol
+    assert std.f32.abs(tpr_mask_cy(ma) - tpr_mask_cy(mb)) <= centroid_tol
+}
+
+priv fn tpr_assert_common_close(
+    a: ba_core.preview_raster.Frame,
+    b: ba_core.preview_raster.Frame,
+    bg: [u8; 4],
+    rgba_tol: u8,
+    depth_tol: f32,
+) {
+    assert a.width == b.width && a.height == b.height
+    assert a.rgba.len() == b.rgba.len() && a.depth.len() == b.depth.len()
+    let common = 0u64
+    let bad = 0u64
+    let i = 0u64
+    while i < a.rgba.len() {
+        let pa = a.rgba[i]
+        let pb = b.rgba[i]
+        if !tpr_px_same(pa, bg) && !tpr_px_same(pb, bg) {
+            common = common + 1u64
+            if tpr_u8_abs_diff(pa[0], pb[0]) > rgba_tol ||
+                tpr_u8_abs_diff(pa[1], pb[1]) > rgba_tol ||
+                tpr_u8_abs_diff(pa[2], pb[2]) > rgba_tol ||
+                tpr_u8_abs_diff(pa[3], pb[3]) > rgba_tol {
+                bad = bad + 1u64
+            }
+            if !tpr_depth_close(a.depth[i], b.depth[i], depth_tol) {
+                bad = bad + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    assert common > 0u64
+    assert bad == 0u64
+}
+
+priv struct TprAudit {
+    far_visible: u64 = 0u64,
+    bad: u64 = 0u64,
+}
+
+priv fn tpr_audit_occlusion(
+    near: ba_core.preview_raster.Frame,
+    far: ba_core.preview_raster.Frame,
+    comb: ba_core.preview_raster.Frame,
+    bg: [u8; 4],
+) -> TprAudit {
+    let a = TprAudit { far_visible: 0u64, bad: 0u64 }
+    let i = 0u64
+    while i < near.rgba.len() {
+        if !tpr_px_same(near.rgba[i], bg) {
+            if !tpr_px_same(comb.rgba[i], near.rgba[i]) {
+                a.bad = a.bad + 1u64
+            }
+            if !tpr_depth_close(comb.depth[i], near.depth[i], 0.0001f32) {
+                a.bad = a.bad + 1u64
+            }
+        } else {
+            if !tpr_px_same(far.rgba[i], bg) {
+                a.far_visible = a.far_visible + 1u64
+            }
+            if !tpr_px_same(comb.rgba[i], far.rgba[i]) {
+                a.bad = a.bad + 1u64
+            }
+            if !tpr_depth_close(comb.depth[i], far.depth[i], 0.0001f32) {
+                a.bad = a.bad + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    a
+}
+
+priv fn tpr_two_cube_combined_scene() -> ba_core.preview_raster.PreparedScene fails { ba_core.Error } {
+    let near_xf = tpr_t(0.0f32, 0.0f32, 1.0f32)
+    let far_xf = math.Mat4.mul(tpr_t(0.0f32, 0.0f32, -1.0f32), tpr_rot_y(0.5235988f32))
+    let comb = ba_core.preview_raster.PreparedScene.new()
+    let nm = tpr_cube_mesh("near_cube", 0.5f32, false)?
+    let ni = comb.add_mesh(move nm)
+    let _ = comb.add_instance_at(ni, near_xf, false)
+    let fm = tpr_cube_mesh("far_cube", 1.0f32, false)?
+    let fi = comb.add_mesh(move fm)
+    let _ = comb.add_instance_at(fi, far_xf, false)
+    comb
+}
+
+priv fn tpr_is_lower_hex(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    let i = 0u64
+    while i < 64u64 {
+        let b = s.byte(i)
+        let digit = b >= 48u8 && b <= 57u8
+        let letter = b >= 97u8 && b <= 102u8
+        if !(digit || letter) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn tpr_rehash(src: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(src)
+    std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+}
+
+priv fn tpr_write_text(path: str, text: str) -> Result<(), ba_core.Error> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        std.sys.IoError { .. } => { return ba_core.bail("failed to write shader output") }
+    }
+    .Ok(())
+}
+
+priv fn tpr_ensure_dir(path: str) -> Result<(), ba_core.Error> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { .. } => { return ba_core.bail("failed to create shader output directory") }
+    }
+    .Ok(())
+}
+
+priv fn tpr_read_text(path: str) -> Result<str, ba_core.Error> needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => { return ba_core.bail("failed to read shader output") }
+        std.Malformed { .. } => { return ba_core.bail("shader output is not valid utf8") }
+    }
+    .Ok(text)
+}
+
+priv fn tpr_emit_has(items: Vec<(str, str, str)>, want: str) -> bool {
+    let i = 0u64
+    while i < items.len() {
+        if items[i].0 == want {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn tpr_emit_same(a: Vec<(str, str, str)>, b: Vec<(str, str, str)>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i].0 != b[i].0 || a[i].1 != b[i].1 || a[i].2 != b[i].2 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn tpr_validate_emit(
+    items: Vec<(str, str, str)>,
+    expect_len: u64,
+    emit_dir: Option<str>,
+) -> Result<(), ba_core.Error> needs { std.sys.Fs } {
+    assert items.len() == expect_len
+    let i = 0u64
+    while i < items.len() {
+        let name = items[i].0
+        let src = items[i].1
+        let hash = items[i].2
+        assert name.len() > 0u64
+        assert src.len() > 0u64
+        assert tpr_is_lower_hex(hash)
+        assert tpr_rehash(src) == hash
+        let j = 0u64
+        while j < i {
+            assert items[j].0 != name
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    match emit_dir {
+        .Some(dir) => {
+            if dir.len() == 0u64 {
+                return .Ok(())
+            }
+            tpr_write_emit_files(items, dir)?
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+priv fn tpr_write_emit_files(items: Vec<(str, str, str)>, dir: str) -> Result<(), ba_core.Error> needs { std.sys.Fs } {
+    tpr_ensure_dir(dir)?
+    let i = 0u64
+    while i < items.len() {
+        let name = items[i].0
+        let src = items[i].1
+        let hash = items[i].2
+        let slang_path = ba_core.path_join(dir, "${name}.slang")
+        let hash_path = ba_core.path_join(dir, "${name}.hash")
+        tpr_write_text(slang_path, src)?
+        tpr_write_text(hash_path, hash)?
+        let back_src = tpr_read_text(slang_path)?
+        let back_hash = tpr_read_text(hash_path)?
+        assert back_src == src
+        assert back_hash == hash
+        assert tpr_rehash(back_src) == back_hash
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+priv fn tpr_case_settings(c: u64) -> ba_core.preview_raster.Settings {
+    match c {
+        2u64 => tpr_settings(64u64, 64u64, .Workbench, .Flat, false, 255u8)
+        3u64 => tpr_settings(64u64, 64u64, .Workbench, .Smooth, false, 255u8)
+        4u64 => tpr_settings(64u64, 64u64, .Workbench, .Matcap, false, 255u8)
+        5u64 => tpr_settings(64u64, 64u64, .Wireframe, .Clay, false, 255u8)
+        6u64 => tpr_settings(64u64, 64u64, .Workbench, .Clay, true, 0u8)
+        7u64 => tpr_settings(64u64, 64u64, .Wireframe, .Clay, true, 0u8)
+        9u64 => tpr_settings(64u64, 64u64, .Wireframe, .Clay, false, 255u8)
+        11u64 => tpr_settings(64u64, 64u64, .Wireframe, .Clay, false, 255u8)
+        _ => tpr_settings(64u64, 64u64, .Workbench, .Clay, false, 255u8)
+    }
+}
+
+priv fn tpr_case_camera(c: u64) -> ba_core.preview_raster.Camera {
+    if c == 8u64 || c == 9u64 {
+        return tpr_ortho_camera(6.0f32)
+    }
+    if c == 14u64 {
+        return tpr_cross_near_camera()
+    }
+    tpr_persp_camera()
+}
+
+priv fn tpr_case_scene(c: u64) -> ba_core.preview_raster.PreparedScene fails { ba_core.Error } {
+    match c {
+        1u64 => tpr_cube_scene("case_cube_smooth", 1.0f32, true, math.Mat4.IDENTITY)?
+        10u64 => {
+            let oct = ba_core.preview_raster.unit_octahedron_mesh()
+            tpr_scene_one(move oct, math.Mat4.IDENTITY)
+        }
+        11u64 => {
+            let oct = ba_core.preview_raster.unit_octahedron_mesh()
+            tpr_scene_one(move oct, math.Mat4.IDENTITY)
+        }
+        12u64 => tpr_cloud_scene("case_cloud_mesh", "case_cloud_key", 1.0f32, false, 0u64)?
+        13u64 => tpr_point_scene("case_point_key", 0u64)?
+        14u64 => {
+            let mesh = tpr_near_tri_mesh("case_clip_mesh", false)?
+            tpr_scene_one(move mesh, math.Mat4.IDENTITY)
+        }
+        15u64 => tpr_cloud_scene("case_cloud_red_mesh", "case_cloud_red_key", 1.0f32, false, 2u64)?
+        16u64 => tpr_point_scene("case_point_red_key", 3u64)?
+        _ => tpr_cube_scene("case_cube", 1.0f32, false, math.Mat4.IDENTITY)?
+    }
+}
+
+priv fn tpr_require_gpu() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("BAKU_REQUIRE_GPU") {
+        .Some(s) => s == "1" || std.text.eq_ignore_ascii_case(s, "true")
+        .None => false
+    }
+}
+
+priv fn tpr_gpu_parity_all() -> Result<(), ba_core.Error> needs { graphics.gpu.Gpu, std.sys.Stdio } fails { ba_core.Error } {
+    assert ba_core.preview_raster.gpu_available()
+    assert ba_core.preview_raster.kernel_hash("clear").len() > 0u64
+    let state = ba_core.preview_raster.GpuPreviewState.new()?
+    defer state.destroy()
+    let c = 0u64
+    while c <= 16u64 {
+        let scene = tpr_case_scene(c)?
+        let cam = tpr_case_camera(c)
+        let settings = tpr_case_settings(c)
+        let disp = ba_core.preview_raster.render_scene_dispatch_cpu(scene, cam, settings)?
+        let gpu = state.render(scene, cam, settings)?
+        tpr_assert_frames_close("case_${c}", gpu, disp, 1u8, 0.0001f32)
+        c = c + 1u64
+    }
+    let scene2 = tpr_case_scene(0u64)?
+    let cam2 = tpr_case_camera(0u64)
+    let settings2 = tpr_case_settings(0u64)
+    let disp2 = ba_core.preview_raster.render_scene_dispatch_cpu(scene2, cam2, settings2)?
+    let gpu2 = ba_core.preview_raster.render_scene_gpu(scene2, cam2, settings2)?
+    tpr_assert_frames_close("case_0_direct", gpu2, disp2, 1u8, 0.0001f32)
+    .Ok(())
+}
+
+priv fn tpr_gpu_cache_test() -> Result<(), ba_core.Error> needs { graphics.gpu.Gpu } fails { ba_core.Error } {
+    assert ba_core.preview_raster.gpu_available()
+    assert ba_core.preview_raster.kernel_hash("clear").len() > 0u64
+    let state = ba_core.preview_raster.GpuPreviewState.new()?
+    defer state.destroy()
+    let st0 = state.stats()
+    assert st0.uploads == 0u64 && st0.hits == 0u64 && st0.frames == 0u64 && st0.cached_meshes == 0u64
+    let scene = tpr_case_scene(0u64)?
+    let cam = tpr_case_camera(0u64)
+    let settings = tpr_case_settings(0u64)
+    let f1 = state.render(scene, cam, settings)?
+    let st1 = state.stats()
+    assert st1.uploads == 1u64 && st1.hits == 0u64 && st1.frames == 1u64 && st1.cached_meshes == 1u64
+    let f2 = state.render(scene, cam, settings)?
+    let st2 = state.stats()
+    assert st2.uploads == 1u64 && st2.hits == 1u64 && st2.frames == 2u64 && st2.cached_meshes == 1u64
+    assert tpr_frames_exact(f1, f2)
+    state.clear_cache()
+    let st3 = state.stats()
+    assert st3.cached_meshes == 0u64
+    assert st3.uploads == 1u64 && st3.hits == 1u64 && st3.frames == 2u64
+    let f3 = state.render(scene, cam, settings)?
+    let st4 = state.stats()
+    assert st4.uploads == 2u64 && st4.hits == 1u64 && st4.frames == 3u64 && st4.cached_meshes == 1u64
+    assert tpr_frames_exact(f1, f3)
+    .Ok(())
+}
+
+test "shader_sources emit slang" {
+    provide { std.sys.Host } {
+        let preview = ba_core.preview_raster.emit_all_slang()
+        let comp = ba_core.compositor.emit_comp_slang()
+        let emit_dir = std.sys.Env.var("BAKU_EMIT_SLANG_DIR")
+        tpr_validate_emit(preview, 19u64, emit_dir)?
+        tpr_validate_emit(comp, 6u64, emit_dir)?
+        assert tpr_emit_has(preview, "clear")
+        assert tpr_emit_has(preview, "raster_shade")
+        assert tpr_emit_has(preview, "resolve_ssaa2x2")
+        assert tpr_emit_has(comp, "comp_mix")
+        assert tpr_emit_has(comp, "comp_alpha_over")
+        let preview2 = ba_core.preview_raster.emit_all_slang()
+        let comp2 = ba_core.compositor.emit_comp_slang()
+        assert tpr_emit_same(preview, preview2)
+        assert tpr_emit_same(comp, comp2)
+    }
+}
+
+test "cpu raster cube workbench clay flat smooth matcap" {
+    let cam = tpr_persp_camera()
+    let st_clay = tpr_settings(64u64, 64u64, .Workbench, .Clay, false, 255u8)
+    let st_flat = tpr_settings(64u64, 64u64, .Workbench, .Flat, false, 255u8)
+    let st_smooth = tpr_settings(64u64, 64u64, .Workbench, .Smooth, false, 255u8)
+    let st_matcap = tpr_settings(64u64, 64u64, .Workbench, .Matcap, false, 255u8)
+    let clay_front = tpr_clay_front()
+    let bg = st_clay.background
+    let scene_flat = tpr_cube_scene("shade_cube", 1.0f32, false, math.Mat4.IDENTITY)?
+    let scene_smooth = tpr_cube_scene("shade_cube", 1.0f32, true, math.Mat4.IDENTITY)?
+
+    let clay = ba_core.preview_raster.render_scene_cpu(scene_flat, cam, st_clay)?
+    assert clay.width == 64u64 && clay.height == 64u64
+    assert clay.rgba.len() == 4096u64 && clay.depth.len() == 4096u64
+    let center = 32u64 * 64u64 + 32u64
+    assert tpr_px_same(clay.rgba[center], clay_front)
+    assert std.f32.abs(clay.depth[center] - 4.0f32) <= 0.0001f32
+    assert tpr_px_same(clay.rgba[0u64], bg)
+    assert clay.depth[0u64] == std.f32.INFINITY
+    let mclay = tpr_mask(clay, bg)
+    assert mclay.coverage > 900u64 && mclay.coverage < 1900u64
+    assert tpr_mask_width(mclay) > 35u64 && tpr_mask_width(mclay) < 43u64
+    assert tpr_mask_height(mclay) > 35u64 && tpr_mask_height(mclay) < 43u64
+    assert tpr_distinct(clay, bg) == 1u64
+    assert tpr_count_color(clay, bg) == 4096u64 - mclay.coverage
+
+    let flat = ba_core.preview_raster.render_scene_cpu(scene_flat, cam, st_flat)?
+    assert tpr_frames_exact(clay, flat)
+
+    let smooth_clay = ba_core.preview_raster.render_scene_cpu(scene_smooth, cam, st_clay)?
+    let msmooth = tpr_mask(smooth_clay, bg)
+    assert tpr_absdiff_u64(mclay.coverage, msmooth.coverage) <= 2u64
+    assert tpr_distinct(smooth_clay, bg) > 4u64
+    assert tpr_count_rgba_diff(clay, smooth_clay) > 100u64
+    assert smooth_clay.rgba[center][3] == 255u8
+
+    let forced_smooth = ba_core.preview_raster.render_scene_cpu(scene_flat, cam, st_smooth)?
+    assert tpr_frames_exact(smooth_clay, forced_smooth)
+
+    let forced_flat = ba_core.preview_raster.render_scene_cpu(scene_smooth, cam, st_flat)?
+    assert tpr_frames_exact(flat, forced_flat)
+
+    let matcap = ba_core.preview_raster.render_scene_cpu(scene_flat, cam, st_matcap)?
+    let want_mc = ba_core.preview_raster.prd_shade_settings(math.Vec3.new(0.0f32, 0.0f32, 1.0f32), st_matcap)
+    assert tpr_px_same(matcap.rgba[center], want_mc)
+    assert matcap.rgba[center][0] > clay.rgba[center][0] + 2u8
+    assert matcap.rgba[center][1] > clay.rgba[center][1] + 2u8
+    assert matcap.rgba[center][2] > clay.rgba[center][2] + 2u8
+    assert tpr_distinct(matcap, bg) == 1u64
+    assert tpr_absdiff_u64(tpr_mask(matcap, bg).coverage, mclay.coverage) <= 2u64
+    assert std.f32.abs(matcap.depth[center] - 4.0f32) <= 0.0001f32
+
+    let smooth_matcap = ba_core.preview_raster.render_scene_cpu(scene_smooth, cam, st_matcap)?
+    assert tpr_distinct(smooth_matcap, bg) > 4u64
+    assert tpr_count_rgba_diff(smooth_clay, smooth_matcap) > 100u64
+}
+
+test "cpu raster octahedron workbench and wireframe ssaa" {
+    let cam = tpr_persp_camera()
+    let st_wb = tpr_settings(64u64, 64u64, .Workbench, .Clay, false, 255u8)
+    let st_wf = tpr_settings(64u64, 64u64, .Wireframe, .Clay, false, 255u8)
+    let st_wb_ss = tpr_settings(64u64, 64u64, .Workbench, .Clay, true, 0u8)
+    let st_wf_ss = tpr_settings(64u64, 64u64, .Wireframe, .Clay, true, 0u8)
+    let bg = st_wb.background
+    let ink = [14u8, 15u8, 17u8, 255u8]
+    let oct = ba_core.preview_raster.unit_octahedron_mesh()
+    let scene = tpr_scene_one(move oct, math.Mat4.IDENTITY)
+
+    let wb = ba_core.preview_raster.render_scene_cpu(scene, cam, st_wb)?
+    let center = 32u64 * 64u64 + 32u64
+    let mwb = tpr_mask(wb, bg)
+    assert mwb.coverage > 250u64 && mwb.coverage < 900u64
+    assert wb.rgba[center][3] == 255u8
+    assert wb.depth[center] > 3.85f32 && wb.depth[center] < 4.25f32
+    assert tpr_px_same(wb.rgba[0u64], bg)
+    assert wb.depth[0u64] == std.f32.INFINITY
+    assert tpr_distinct(wb, bg) > 2u64
+    assert tpr_count_color(wb, ink) == 0u64
+
+    let wf = ba_core.preview_raster.render_scene_cpu(scene, cam, st_wf)?
+    let mwf = tpr_mask(wf, bg)
+    assert tpr_absdiff_u64(mwb.coverage, mwf.coverage) <= 20u64
+    assert tpr_count_color(wf, ink) > 0u64
+    assert tpr_count_color(wf, bg) == tpr_count_color(wb, bg)
+
+    let wb_ss = ba_core.preview_raster.render_scene_cpu(scene, cam, st_wb_ss)?
+    let partial_ss = tpr_count_alpha_range(wb_ss, 1u8, 254u8)
+    assert partial_ss > 0u64
+    assert tpr_partial_alpha_valid(wb_ss)
+    assert tpr_count_alpha_range(wb_ss, 255u8, 255u8) > 50u64
+    assert tpr_px_same(wb_ss.rgba[0u64], [48u8, 50u8, 55u8, 0u8])
+    assert tpr_count_alpha_range(wb_ss, 0u8, 0u8) > 1000u64
+    assert tpr_count_rgba_diff(wb, wb_ss) > 0u64
+
+    let wf_ss = ba_core.preview_raster.render_scene_cpu(scene, cam, st_wf_ss)?
+    assert tpr_count_color(wf_ss, ink) > 0u64
+    assert tpr_count_alpha_range(wf_ss, 1u8, 254u8) > 0u64
+    assert tpr_partial_alpha_valid(wf_ss)
+    assert tpr_count_rgba_diff(wb_ss, wf_ss) > 0u64
+}
+
+test "cpu raster wireframe ink edges honor ink and clay settings" {
+    let cam = tpr_persp_camera()
+    let st_wb = tpr_settings(64u64, 64u64, .Workbench, .Clay, false, 255u8)
+    let st_wf = tpr_settings(64u64, 64u64, .Wireframe, .Clay, false, 255u8)
+    let st_custom = tpr_settings(64u64, 64u64, .Wireframe, .Clay, false, 255u8)
+    st_custom.ink = [200u8, 30u8, 40u8]
+    let bg = st_wb.background
+    let default_ink = [14u8, 15u8, 17u8, 255u8]
+    let clay_front = tpr_clay_front()
+    let scene = tpr_cube_scene("wf_cube", 1.0f32, false, math.Mat4.IDENTITY)?
+    let center = 32u64 * 64u64 + 32u64
+
+    let wb = ba_core.preview_raster.render_scene_cpu(scene, cam, st_wb)?
+    assert tpr_count_color(wb, default_ink) == 0u64
+    assert tpr_px_same(wb.rgba[center], clay_front)
+    let wf = ba_core.preview_raster.render_scene_cpu(scene, cam, st_wf)?
+    let mwb = tpr_mask(wb, bg)
+    let mwf = tpr_mask(wf, bg)
+    assert tpr_absdiff_u64(mwb.coverage, mwf.coverage) <= 2u64
+    assert tpr_count_color(wf, default_ink) > 20u64
+    assert tpr_px_same(wf.rgba[center], default_ink)
+    assert tpr_count_color(wf, clay_front) > 100u64
+
+    let custom = ba_core.preview_raster.render_scene_cpu(scene, cam, st_custom)?
+    assert tpr_count_color(custom, [200u8, 30u8, 40u8, 255u8]) > 20u64
+    assert tpr_count_color(custom, default_ink) == 0u64
+    assert tpr_px_same(custom.rgba[center], [200u8, 30u8, 40u8, 255u8])
+    assert tpr_absdiff_u64(mwb.coverage, tpr_mask(custom, bg).coverage) <= 2u64
+}
+
+test "cpu raster perspective and orthographic projection" {
+    let persp = tpr_persp_camera()
+    let ortho = tpr_ortho_camera(6.0f32)
+    let st = tpr_settings(64u64, 64u64, .Workbench, .Clay, false, 255u8)
+    let bg = st.background
+    let clay_front = tpr_clay_front()
+    let center = 32u64 * 64u64 + 32u64
+    let far_scene = tpr_cube_scene("proj_cube", 1.0f32, false, math.Mat4.IDENTITY)?
+    let near_scene = tpr_cube_scene("proj_cube", 1.0f32, false, tpr_t(0.0f32, 0.0f32, 1.0f32))?
+
+    let p0 = ba_core.preview_raster.render_scene_cpu(far_scene, persp, st)?
+    let o0 = ba_core.preview_raster.render_scene_cpu(far_scene, ortho, st)?
+    let p1 = ba_core.preview_raster.render_scene_cpu(near_scene, persp, st)?
+    let o1 = ba_core.preview_raster.render_scene_cpu(near_scene, ortho, st)?
+
+    assert std.f32.abs(p0.depth[center] - 4.0f32) <= 0.0001f32
+    assert std.f32.abs(o0.depth[center] - 4.0f32) <= 0.0001f32
+    assert tpr_px_same(p0.rgba[center], clay_front)
+    assert tpr_px_same(o0.rgba[center], clay_front)
+    let mp0 = tpr_mask(p0, bg)
+    let mo0 = tpr_mask(o0, bg)
+    let mp1 = tpr_mask(p1, bg)
+    let mo1 = tpr_mask(o1, bg)
+    assert mp0.coverage > 900u64 && mp0.coverage < 1900u64
+    assert mo0.coverage > 300u64 && mo0.coverage < 700u64
+    assert mp0.coverage > mo0.coverage * 2u64
+
+    assert tpr_absdiff_u64(mo0.coverage, mo1.coverage) <= 1u64
+    assert mo0.min_x == mo1.min_x && mo0.max_x == mo1.max_x
+    assert mo0.min_y == mo1.min_y && mo0.max_y == mo1.max_y
+    assert std.f32.abs(o1.depth[center] - 3.0f32) <= 0.0001f32
+    assert tpr_px_same(o1.rgba[center], clay_front)
+
+    assert mp1.coverage > mp0.coverage + 200u64
+    assert std.f32.abs(p1.depth[center] - 3.0f32) <= 0.0001f32
+    assert tpr_px_same(p1.rgba[center], clay_front)
+    assert p0.depth[0u64] == std.f32.INFINITY && o0.depth[0u64] == std.f32.INFINITY
+}
+
+test "cpu raster near plane clipping" {
+    let cam = tpr_cross_near_camera()
+    let st = tpr_settings(64u64, 64u64, .Workbench, .Clay, false, 255u8)
+    let bg = st.background
+    let center = 32u64 * 64u64 + 32u64
+    let clip_mesh = tpr_near_tri_mesh("near_clip", false)?
+    let clipped_scene = tpr_scene_one(move clip_mesh, math.Mat4.IDENTITY)
+    let clipped = ba_core.preview_raster.render_scene_cpu(clipped_scene, cam, st)?
+    let mclip = tpr_mask(clipped, bg)
+    assert clipped.rgba[center][3] == 255u8
+    assert clipped.depth[center] >= 0.5f32 - 0.001f32
+    assert std.f32.abs(clipped.depth[center] - 0.6228f32) < 0.05f32
+    assert mclip.coverage > 100u64
+    assert tpr_min_finite_depth(clipped) >= 0.5f32 - 0.001f32
+    assert tpr_px_same(clipped.rgba[0u64], bg)
+    let all_mesh = tpr_near_tri_mesh("near_all", true)?
+    let all_scene = tpr_scene_one(move all_mesh, math.Mat4.IDENTITY)
+    let hidden = ba_core.preview_raster.render_scene_cpu(all_scene, cam, st)?
+    assert tpr_mask(hidden, bg).coverage == 0u64
+    assert tpr_all_depth_inf(hidden)
+    assert tpr_count_color(hidden, bg) == 4096u64
+}
+
+test "cpu raster depth ordering exact axial depth" {
+    let cam = tpr_persp_camera()
+    let st = tpr_settings(64u64, 64u64, .Workbench, .Clay, false, 255u8)
+    let bg = st.background
+    let center = 32u64 * 64u64 + 32u64
+    let clay_front = tpr_clay_front()
+    let near_xf = tpr_t(0.0f32, 0.0f32, 1.0f32)
+    let far_xf = math.Mat4.mul(tpr_t(0.0f32, 0.0f32, -1.0f32), tpr_rot_y(0.5235988f32))
+    let near_scene = tpr_cube_scene("near_cube", 0.5f32, false, near_xf)?
+    let far_scene = tpr_cube_scene("far_cube", 1.0f32, false, far_xf)?
+    let comb_scene = tpr_two_cube_combined_scene()?
+    let near_only = ba_core.preview_raster.render_scene_cpu(near_scene, cam, st)?
+    let far_only = ba_core.preview_raster.render_scene_cpu(far_scene, cam, st)?
+    let comb = ba_core.preview_raster.render_scene_cpu(comb_scene, cam, st)?
+    assert tpr_px_same(near_only.rgba[center], clay_front)
+    assert std.f32.abs(near_only.depth[center] - 3.5f32) <= 0.0001f32
+    assert far_only.rgba[center][3] == 255u8
+    assert !tpr_rgb_same(far_only.rgba[center], clay_front)
+    assert far_only.depth[center] > 4.0f32
+    assert tpr_px_same(comb.rgba[center], near_only.rgba[center])
+    assert std.f32.abs(comb.depth[center] - 3.5f32) <= 0.0001f32
+    let audit = tpr_audit_occlusion(near_only, far_only, comb, bg)
+    assert audit.far_visible > 40u64
+    assert audit.bad == 0u64
+}
+
+test "cpu raster sensor shift moves silhouette" {
+    let cam0 = tpr_persp_camera()
+    let cam_x = tpr_persp_shift(math.Vec2.new(0.2f32, 0.0f32))
+    let cam_xn = tpr_persp_shift(math.Vec2.new(-0.2f32, 0.0f32))
+    let cam_y = tpr_persp_shift(math.Vec2.new(0.0f32, 0.2f32))
+    let st = tpr_settings(64u64, 64u64, .Workbench, .Clay, false, 255u8)
+    let bg = st.background
+    let scene = tpr_cube_scene("shift_cube", 0.5f32, false, math.Mat4.IDENTITY)?
+    let f0 = ba_core.preview_raster.render_scene_cpu(scene, cam0, st)?
+    let fx = ba_core.preview_raster.render_scene_cpu(scene, cam_x, st)?
+    let fxn = ba_core.preview_raster.render_scene_cpu(scene, cam_xn, st)?
+    let fy = ba_core.preview_raster.render_scene_cpu(scene, cam_y, st)?
+    let m0 = tpr_mask(f0, bg)
+    assert m0.coverage > 150u64 && m0.coverage < 450u64
+    let mx = tpr_mask(fx, bg)
+    let mxn = tpr_mask(fxn, bg)
+    let my = tpr_mask(fy, bg)
+    assert tpr_absdiff_u64(m0.coverage, mx.coverage) <= 20u64
+    assert tpr_absdiff_u64(m0.coverage, mxn.coverage) <= 20u64
+    assert tpr_absdiff_u64(m0.coverage, my.coverage) <= 20u64
+    assert std.f32.abs((tpr_mask_cx(m0) - tpr_mask_cx(mx)) - 12.8f32) <= 1.5f32
+    assert std.f32.abs((tpr_mask_cx(mxn) - tpr_mask_cx(m0)) - 12.8f32) <= 1.5f32
+    assert std.f32.abs((tpr_mask_cy(my) - tpr_mask_cy(m0)) - 12.8f32) <= 1.5f32
+    assert tpr_absdiff_u64(tpr_mask_width(m0), tpr_mask_width(mx)) <= 1u64
+    assert tpr_absdiff_u64(tpr_mask_height(m0), tpr_mask_height(my)) <= 1u64
+}
+
+test "cpu raster transparent film alpha and ssaa resolve" {
+    let cam = tpr_persp_camera()
+    let st1 = tpr_settings(64u64, 64u64, .Workbench, .Clay, false, 0u8)
+    let st2 = tpr_settings(64u64, 64u64, .Workbench, .Clay, true, 0u8)
+    let st3 = tpr_settings(64u64, 64u64, .Workbench, .Clay, true, 255u8)
+    let bg0 = [48u8, 50u8, 55u8, 0u8]
+    let clay_front = tpr_clay_front()
+    let scene = tpr_cube_scene("alpha_cube", 1.0f32, false, math.Mat4.IDENTITY)?
+    let center = 32u64 * 64u64 + 32u64
+    let f1 = ba_core.preview_raster.render_scene_cpu(scene, cam, st1)?
+    let f2 = ba_core.preview_raster.render_scene_cpu(scene, cam, st2)?
+    assert tpr_px_same(f1.rgba[0u64], bg0)
+    assert f1.rgba[center][3] == 255u8 && tpr_rgb_same(f1.rgba[center], clay_front)
+    assert tpr_count_alpha_range(f1, 1u8, 254u8) == 0u64
+    assert tpr_count_alpha_range(f1, 255u8, 255u8) > 500u64
+    assert tpr_count_alpha_range(f1, 0u8, 0u8) > 2000u64
+    assert tpr_px_same(f2.rgba[0u64], bg0)
+    assert f2.rgba[center][3] == 255u8 && tpr_rgb_same(f2.rgba[center], clay_front)
+    assert tpr_count_alpha_range(f2, 1u8, 254u8) > 0u64
+    assert tpr_partial_alpha_valid(f2)
+    assert tpr_count_alpha_range(f2, 255u8, 255u8) > 500u64
+    assert tpr_count_alpha_range(f2, 0u8, 0u8) > 1000u64
+    assert tpr_count_nonbg_bad_rgb(f2, bg0, clay_front) == 0u64
+    assert tpr_count_rgba_diff(f1, f2) > 0u64
+    let (n1, sw1, sh1) = ba_core.preview_raster.prm_pixels(64u64, 64u64, true)?
+    let (n2, sw2, sh2) = ba_core.preview_raster.prm_pixels(64u64, 64u64, false)?
+    assert n1 == 4096u64 && sw1 == 128u64 && sh1 == 128u64
+    assert n2 == 4096u64 && sw2 == 64u64 && sh2 == 64u64
+    let f3 = ba_core.preview_raster.render_scene_cpu(scene, cam, st3)?
+    assert tpr_count_alpha_range(f3, 255u8, 255u8) == 4096u64
+}
+
+test "cpu raster instance cloud visibility and culling" {
+    let cam = tpr_persp_camera()
+    let st = tpr_settings(64u64, 64u64, .Workbench, .Clay, false, 255u8)
+    let bg = st.background
+    let center = 32u64 * 64u64 + 32u64
+    let clay_front = tpr_clay_front()
+    let cloud_scene = tpr_cloud_scene("cloud_mesh", "cloud_key", 1.0f32, false, 0u64)?
+    let cloud = ba_core.preview_raster.render_scene_cpu(cloud_scene, cam, st)?
+    let single_scene = tpr_cube_scene("cloud_mesh", 1.0f32, false, math.Mat4.IDENTITY)?
+    let single = ba_core.preview_raster.render_scene_cpu(single_scene, cam, st)?
+    assert tpr_frames_exact(cloud, single)
+    assert tpr_px_same(cloud.rgba[center], clay_front)
+    assert std.f32.abs(cloud.depth[center] - 4.0f32) <= 0.0001f32
+    let far_scene = tpr_cloud_scene("cloud_mesh", "cloud_key", 1.0f32, false, 1u64)?
+    let far_frame = ba_core.preview_raster.render_scene_cpu(far_scene, cam, st)?
+    assert tpr_mask(far_frame, bg).coverage == 0u64
+    assert tpr_all_depth_inf(far_frame)
+    assert tpr_count_color(far_frame, bg) == 4096u64
+}
+
+test "cpu raster point cloud splats and skips" {
+    let cam = tpr_persp_camera()
+    let st = tpr_settings(64u64, 64u64, .Workbench, .Clay, false, 255u8)
+    let bg = st.background
+    let center = 32u64 * 64u64 + 32u64
+    let scene = tpr_point_scene("point_key", 0u64)?
+    let f = ba_core.preview_raster.render_scene_cpu(scene, cam, st)?
+    let m = tpr_mask(f, bg)
+    assert m.coverage > 60u64 && m.coverage < 320u64
+    assert f.rgba[center][3] == 255u8
+    assert f.depth[center] > 4.3f32 && f.depth[center] < 4.7f32
+    assert tpr_px_same(f.rgba[0u64], bg)
+    assert f.depth[0u64] == std.f32.INFINITY
+    let zero_scene = tpr_point_scene("point_zero", 1u64)?
+    let zf = ba_core.preview_raster.render_scene_cpu(zero_scene, cam, st)?
+    assert tpr_mask(zf, bg).coverage == 0u64
+    assert tpr_all_depth_inf(zf)
+    let far_scene = tpr_point_scene("point_far", 2u64)?
+    let ff = ba_core.preview_raster.render_scene_cpu(far_scene, cam, st)?
+    assert tpr_mask(ff, bg).coverage == 0u64
+    let shifted_scene = tpr_point_scene("point_shift", 4u64)?
+    let sf = ba_core.preview_raster.render_scene_cpu(shifted_scene, cam, st)?
+    let ms = tpr_mask(sf, bg)
+    assert ms.coverage > 60u64
+    let dx = tpr_mask_cx(ms) - tpr_mask_cx(m)
+    assert dx > 8.0f32 && dx < 16.0f32
+}
+
+test "cpu raster determinism options and backend" {
+    let ids: Vec<u64> = Vec.with_capacity(7u64)
+    ids.push(0u64)
+    ids.push(4u64)
+    ids.push(5u64)
+    ids.push(6u64)
+    ids.push(10u64)
+    ids.push(12u64)
+    ids.push(13u64)
+    let i = 0u64
+    while i < ids.len() {
+        let c = ids[i]
+        let scene = tpr_case_scene(c)?
+        let cam = tpr_case_camera(c)
+        let st = tpr_case_settings(c)
+        let a = ba_core.preview_raster.render_scene_cpu(scene, cam, st)?
+        let b = ba_core.preview_raster.render_scene_cpu(scene, cam, st)?
+        assert tpr_frames_exact(a, b)
+        i = i + 1u64
+    }
+    let scene = tpr_case_scene(0u64)?
+    let cam = tpr_case_camera(0u64)
+    let st = tpr_case_settings(0u64)
+    let a = ba_core.preview_raster.render_scene_cpu(scene, cam, st)?
+    let b = ba_core.preview_raster.render_scene(scene, cam, st)?
+    assert tpr_frames_exact(a, b)
+    let (bframe, backend) = ba_core.preview_raster.render_scene_with_backend(scene, cam, st)?
+    assert backend == ba_core.preview_raster.Backend.Cpu
+    assert tpr_frames_exact(a, bframe)
+    let nodepth = ba_core.preview_raster.render_scene_cpu_opts(scene, cam, st, false)?
+    assert nodepth.depth.len() == 0u64
+    assert nodepth.rgba.len() == a.rgba.len()
+    let j = 0u64
+    while j < a.rgba.len() {
+        assert tpr_px_same(nodepth.rgba[j], a.rgba[j])
+        j = j + 1u64
+    }
+    let withdepth = ba_core.preview_raster.render_scene_cpu_opts(scene, cam, st, true)?
+    assert tpr_frames_exact(a, withdepth)
+}
+
+test "dispatch_cpu matches cpu silhouette shading and depth" {
+    let ids: Vec<u64> = Vec.with_capacity(6u64)
+    ids.push(0u64)
+    ids.push(1u64)
+    ids.push(2u64)
+    ids.push(3u64)
+    ids.push(4u64)
+    ids.push(8u64)
+    let center = 32u64 * 64u64 + 32u64
+    let clay_front = tpr_clay_front()
+    let i = 0u64
+    while i < ids.len() {
+        let c = ids[i]
+        let scene = tpr_case_scene(c)?
+        let cam = tpr_case_camera(c)
+        let st = tpr_case_settings(c)
+        let bg = st.background
+        let cpu = ba_core.preview_raster.render_scene_cpu(scene, cam, st)?
+        let disp = ba_core.preview_raster.render_scene_dispatch_cpu(scene, cam, st)?
+        assert cpu.width == disp.width && cpu.height == disp.height
+        tpr_assert_masks_close(cpu, disp, bg, 20u64, 2u64, 1.0f32)
+        tpr_assert_common_close(cpu, disp, bg, 4u8, 0.003f32)
+        let pxd = disp.rgba[center]
+        let depd = disp.depth[center]
+        let cube_clay = c == 0u64 || c == 2u64 || c == 8u64
+        assert !cube_clay || tpr_px_same(pxd, clay_front)
+        assert !cube_clay || std.f32.abs(depd - 4.0f32) <= 0.001f32
+        let smooth_case = c == 1u64 || c == 3u64
+        assert !smooth_case || pxd[3] == 255u8
+        assert !smooth_case || tpr_distinct(disp, bg) > 4u64
+        assert c != 4u64 || pxd[0] > 168u8
+        assert c != 4u64 || pxd[3] == 255u8
+        i = i + 1u64
+    }
+    let oct_scene = tpr_case_scene(10u64)?
+    let oct_cam = tpr_case_camera(10u64)
+    let oct_st = tpr_case_settings(10u64)
+    let oct_disp = ba_core.preview_raster.render_scene_dispatch_cpu(oct_scene, oct_cam, oct_st)?
+    let moct = tpr_mask(oct_disp, oct_st.background)
+    assert moct.coverage > 250u64 && moct.coverage < 900u64
+    assert oct_disp.rgba[center][3] == 255u8
+    assert oct_disp.depth[center] > 3.85f32 && oct_disp.depth[center] < 4.25f32
+    assert tpr_distinct(oct_disp, oct_st.background) > 2u64
+}
+
+test "dispatch_cpu wireframe and 2x2 ssaa" {
+    let ids: Vec<u64> = Vec.with_capacity(3u64)
+    ids.push(5u64)
+    ids.push(6u64)
+    ids.push(7u64)
+    let center = 32u64 * 64u64 + 32u64
+    let clay_front = tpr_clay_front()
+    let ink = [14u8, 15u8, 17u8, 255u8]
+    let i = 0u64
+    while i < ids.len() {
+        let c = ids[i]
+        let scene = tpr_case_scene(c)?
+        let cam = tpr_case_camera(c)
+        let st = tpr_case_settings(c)
+        let bg = st.background
+        let cpu = ba_core.preview_raster.render_scene_cpu(scene, cam, st)?
+        let disp = ba_core.preview_raster.render_scene_dispatch_cpu(scene, cam, st)?
+        tpr_assert_masks_close(cpu, disp, bg, 20u64, 2u64, 1.0f32)
+        tpr_assert_common_close(cpu, disp, bg, 4u8, 0.003f32)
+        assert c == 5u64 || c == 7u64 || tpr_px_same(disp.rgba[center], clay_front)
+        assert !(c == 5u64 || c == 7u64) || tpr_px_same(disp.rgba[center], ink)
+        assert c != 5u64 || tpr_count_color(disp, ink) > 20u64
+        assert c != 5u64 || tpr_count_alpha_range(disp, 1u8, 254u8) == 0u64
+        assert c != 6u64 || tpr_count_alpha_range(disp, 1u8, 254u8) > 0u64
+        assert c != 6u64 || tpr_partial_alpha_valid(disp)
+        assert c != 6u64 || tpr_count_nonbg_bad_rgb(disp, bg, clay_front) == 0u64
+        assert c != 7u64 || tpr_count_color(disp, ink) > 0u64
+        assert c != 7u64 || tpr_count_alpha_range(disp, 1u8, 254u8) > 0u64
+        assert c != 7u64 || tpr_partial_alpha_valid(disp)
+        i = i + 1u64
+    }
+    let wb_scene = tpr_case_scene(0u64)?
+    let wb_cam = tpr_case_camera(0u64)
+    let wb_st = tpr_case_settings(0u64)
+    let wb = ba_core.preview_raster.render_scene_dispatch_cpu(wb_scene, wb_cam, wb_st)?
+    assert tpr_count_color(wb, ink) == 0u64
+}
+
+test "dispatch_cpu instance cloud point cloud and near clipping" {
+    let center = 32u64 * 64u64 + 32u64
+    let clay_front = tpr_clay_front()
+    let st = tpr_case_settings(12u64)
+    let cam = tpr_case_camera(12u64)
+    let bg = st.background
+    let cloud_scene = tpr_case_scene(12u64)?
+    let cloud = ba_core.preview_raster.render_scene_dispatch_cpu(cloud_scene, cam, st)?
+    let single_scene = tpr_cube_scene("case_cloud_mesh", 1.0f32, false, math.Mat4.IDENTITY)?
+    let single = ba_core.preview_raster.render_scene_dispatch_cpu(single_scene, cam, st)?
+    tpr_assert_masks_close(cloud, single, bg, 8u64, 1u64, 0.5f32)
+    tpr_assert_common_close(cloud, single, bg, 2u8, 0.001f32)
+    assert tpr_px_same(cloud.rgba[center], clay_front)
+    assert std.f32.abs(cloud.depth[center] - 4.0f32) <= 0.001f32
+    let far_scene = tpr_cloud_scene("case_cloud_mesh", "case_cloud_far_key", 1.0f32, false, 1u64)?
+    let far_only = ba_core.preview_raster.render_scene_dispatch_cpu(far_scene, cam, st)?
+    assert tpr_mask(far_only, bg).coverage == 0u64
+    assert tpr_all_depth_inf(far_only)
+
+    let cst = tpr_case_settings(15u64)
+    let ccam = tpr_case_camera(15u64)
+    let csc = tpr_case_scene(15u64)?
+    let cframe = ba_core.preview_raster.render_scene_dispatch_cpu(csc, ccam, cst)?
+    let cpx = cframe.rgba[center]
+    assert cpx[3] == 255u8 && cpx[0] > 180u8 && cpx[1] < 80u8 && cpx[2] < 80u8
+    assert std.f32.abs(cframe.depth[center] - 4.0f32) <= 0.001f32
+
+    let pst = tpr_case_settings(13u64)
+    let pcam = tpr_case_camera(13u64)
+    let pframe = ba_core.preview_raster.render_scene_dispatch_cpu(tpr_case_scene(13u64)?, pcam, pst)?
+    let pmask = tpr_mask(pframe, pst.background)
+    assert pframe.rgba[center][3] == 255u8
+    assert pframe.depth[center] > 4.4f32 && pframe.depth[center] < 4.6f32
+    assert std.f32.abs(pframe.depth[center] - 4.5077f32) <= 0.06f32
+    assert pmask.coverage > 120u64 && pmask.coverage < 360u64
+    assert std.f32.abs(tpr_mask_cx(pmask) - 32.0f32) < 1.0f32
+    assert std.f32.abs(tpr_mask_cy(pmask) - 32.0f32) < 1.0f32
+    let pw = (pmask.max_x - pmask.min_x).to_f32()
+    let ph = (pmask.max_y - pmask.min_y).to_f32()
+    assert std.f32.abs(pw - ph) <= 2.0f32
+    let pz = ba_core.preview_raster.render_scene_dispatch_cpu(tpr_point_scene("case_point_zero", 1u64)?, pcam, pst)?
+    assert tpr_mask(pz, pst.background).coverage == 0u64
+    let pf = ba_core.preview_raster.render_scene_dispatch_cpu(tpr_point_scene("case_point_far", 2u64)?, pcam, pst)?
+    assert tpr_mask(pf, pst.background).coverage == 0u64
+    let redst = tpr_case_settings(16u64)
+    let redcam = tpr_case_camera(16u64)
+    let redp = ba_core.preview_raster.render_scene_dispatch_cpu(tpr_case_scene(16u64)?, redcam, redst)?
+    let rp = redp.rgba[center]
+    assert rp[3] == 255u8 && rp[0] > 180u8 && rp[1] < 80u8 && rp[2] < 80u8
+
+    let clipst = tpr_case_settings(14u64)
+    let clipcam = tpr_case_camera(14u64)
+    let clipscene = tpr_case_scene(14u64)?
+    let clip = ba_core.preview_raster.render_scene_dispatch_cpu(clipscene, clipcam, clipst)?
+    assert clip.rgba[center][3] == 255u8
+    assert clip.depth[center] >= 0.5f32 - 0.001f32
+    assert std.f32.abs(clip.depth[center] - 0.6228f32) < 0.05f32
+    assert tpr_min_finite_depth(clip) >= 0.5f32 - 0.001f32
+    let clipcpu = ba_core.preview_raster.render_scene_cpu(clipscene, clipcam, clipst)?
+    assert tpr_mask(clipcpu, clipst.background).coverage > 100u64
+    tpr_assert_masks_close(clipcpu, clip, clipst.background, 12u64, 2u64, 1.0f32)
+
+    let empty_scene = ba_core.preview_raster.PreparedScene.new()
+    let empty = ba_core.preview_raster.render_scene_dispatch_cpu(empty_scene, cam, st)?
+    assert tpr_mask(empty, bg).coverage == 0u64
+    assert tpr_all_depth_inf(empty)
+    assert tpr_count_color(empty, bg) == 4096u64
+}
+
+test "dispatch_cpu determinism" {
+    let scene = tpr_case_scene(0u64)?
+    let cam = tpr_case_camera(0u64)
+    let st = tpr_case_settings(0u64)
+    let a = ba_core.preview_raster.render_scene_dispatch_cpu(scene, cam, st)?
+    let b = ba_core.preview_raster.render_scene_dispatch_cpu(scene, cam, st)?
+    assert tpr_frames_exact(a, b)
+    let s2 = tpr_case_scene(12u64)?
+    let cam2 = tpr_case_camera(12u64)
+    let st2 = tpr_case_settings(12u64)
+    let a2 = ba_core.preview_raster.render_scene_dispatch_cpu(s2, cam2, st2)?
+    let b2 = ba_core.preview_raster.render_scene_dispatch_cpu(s2, cam2, st2)?
+    assert tpr_frames_exact(a2, b2)
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu preview parity across workbench wireframe ssaa ortho clouds" {
+    let require_gpu = provide { std.sys.SystemEnv } { tpr_require_gpu() }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_core.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_available() }
+    }
+    assert !require_gpu || ok
+    if !ok {
+        return
+    }
+    let _ = provide { std.sys.Host, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_core.VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan } {
+            tpr_gpu_parity_all()?
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu preview cache hits on same mesh key and clears" {
+    let require_gpu = provide { std.sys.SystemEnv } { tpr_require_gpu() }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_core.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_available() }
+    }
+    assert !require_gpu || ok
+    if !ok {
+        return
+    }
+    let _ = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_core.VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan } {
+            tpr_gpu_cache_test()?
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu preview parity on Metal" {
+    let require_gpu = provide { std.sys.SystemEnv } { tpr_require_gpu() }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    assert !require_gpu || ok
+    if !ok {
+        return
+    }
+    let _ = provide { std.sys.Host, graphics.gpu_runtime.Metal } {
+        tpr_gpu_parity_all()?
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu preview cache on Metal" {
+    let require_gpu = provide { std.sys.SystemEnv } { tpr_require_gpu() }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    assert !require_gpu || ok
+    if !ok {
+        return
+    }
+    let _ = provide { std.sys.Host, graphics.gpu_runtime.Metal } {
+        tpr_gpu_cache_test()?
+    }
+}

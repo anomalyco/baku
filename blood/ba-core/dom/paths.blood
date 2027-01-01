@@ -1,0 +1,3488 @@
+//! RNA paths, pointer navigation and data-block collections over the native DOM.
+//!
+//! Paths follow Blender's RNA syntax (dotted properties, subscripts, quoted
+//! keys) and the short `D`/`C` and `bpy.data`/`bpy.context` roots used by
+//! script adapters. Handle traversal resolves IDs, owned records, pointer
+//! properties and ListBase/pointer-array collections; scalar and inline
+//! properties are read and written through `NativeEngine::get_json` and
+//! `set_json`.
+
+namespace ba_core.dom
+
+// FileGlobal.fileflags bit G_FILE_AUTOPACK from Blender's BKE_blender.h.
+priv const dpt_G_FILE_AUTOPACK: i64 = 2i64
+
+/// One parsed RNA path component.
+priv enum dpt_Step {
+    Field(str)
+    Index(i64)
+    Key(str)
+}
+
+priv enum dpt_Root {
+    Data
+    Context
+    Scene
+}
+
+priv enum dpt_Leaf {
+    Handle(Handle)
+    Pointer(Handle, str)
+    Property(Handle, Vec<dpt_Step>)
+    DataProperty(str, Vec<dpt_Step>)
+}
+
+@derive(Copy, Eq)
+priv enum dpt_KindSet {
+    Object
+    World
+    Collection
+    Scene
+    Action
+    NodeTree
+    Image
+    Node
+    Bone
+    CacheFile
+}
+
+priv enum dpt_TargetCheck {
+    Kinds(dpt_KindSet)
+    ObjectData
+    AnyId
+    SdnaType(str)
+}
+
+priv struct dpt_PointerWrite {
+    field: str
+    check: dpt_TargetCheck
+    parent_cycle: bool
+}
+
+@derive(Copy)
+priv enum dpt_Location {
+    Handle(Handle)
+    Data
+    Context
+}
+
+/// Data-block collections exposed by `bpy.data`, in Blender's order.
+priv fn dpt_data_collections() -> Vec<(str, str, Option<Kind>)> {
+    let out = Vec.with_capacity<(str, str, Option<Kind>)>(36u64)
+    out.push(("scenes", "SC", Option<Kind>.Some(Kind.Scene)))
+    out.push(("objects", "OB", Option<Kind>.Some(Kind.Object)))
+    out.push(("meshes", "ME", Option<Kind>.Some(Kind.Mesh)))
+    out.push(("curves", "CU", Option<Kind>.None))
+    out.push(("hair_curves", "CV", Option<Kind>.None))
+    out.push(("metaballs", "MB", Option<Kind>.None))
+    out.push(("lights", "LA", Option<Kind>.Some(Kind.Light)))
+    out.push(("cameras", "CA", Option<Kind>.Some(Kind.Camera)))
+    out.push(("textures", "TE", Option<Kind>.None))
+    out.push(("images", "IM", Option<Kind>.Some(Kind.Image)))
+    out.push(("brushes", "BR", Option<Kind>.None))
+    out.push(("lattices", "LT", Option<Kind>.None))
+    out.push(("armatures", "AR", Option<Kind>.Some(Kind.Armature)))
+    out.push(("actions", "AC", Option<Kind>.Some(Kind.Action)))
+    out.push(("node_groups", "NT", Option<Kind>.Some(Kind.ShaderNodeTree)))
+    out.push(("materials", "MA", Option<Kind>.Some(Kind.Material)))
+    out.push(("worlds", "WO", Option<Kind>.Some(Kind.World)))
+    out.push(("collections", "GR", Option<Kind>.Some(Kind.Collection)))
+    out.push(("screens", "SR", Option<Kind>.None))
+    out.push(("workspaces", "WS", Option<Kind>.None))
+    out.push(("palettes", "PL", Option<Kind>.None))
+    out.push(("paint_curves", "PC", Option<Kind>.None))
+    out.push(("cache_files", "CF", Option<Kind>.None))
+    out.push(("texts", "TX", Option<Kind>.Some(Kind.Text)))
+    out.push(("sounds", "SO", Option<Kind>.None))
+    out.push(("speakers", "SP", Option<Kind>.None))
+    out.push(("movieclips", "MC", Option<Kind>.None))
+    out.push(("masks", "MS", Option<Kind>.None))
+    out.push(("freestyle_lines", "LS", Option<Kind>.None))
+    out.push(("particles", "PS", Option<Kind>.None))
+    out.push(("lightprobes", "LP", Option<Kind>.None))
+    out.push(("grease_pencils", "GP", Option<Kind>.None))
+    out.push(("volumes", "VO", Option<Kind>.Some(Kind.Volume)))
+    out.push(("pointclouds", "PT", Option<Kind>.Some(Kind.PointCloud)))
+    out.push(("fonts", "VF", Option<Kind>.Some(Kind.Font)))
+    out.push(("libraries", "LI", Option<Kind>.Some(Kind.Library)))
+    out
+}
+
+priv fn dpt_is_ascii_whitespace(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8
+}
+
+priv fn dpt_is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn dpt_hex_u64(value: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out: str = "0x"
+    let started = false
+    let shift: i64 = 60i64
+    while shift >= 0i64 {
+        let nibble = (value >> shift.to_u64()) & 15u64
+        if nibble != 0u64 || started || shift == 0i64 {
+            started = true
+            let n = nibble
+            let piece = digits[n..n + 1u64].clone()
+            out.push(piece)
+        }
+        shift -= 4i64
+    }
+    out
+}
+
+priv fn dpt_kind_debug(kind: Kind) -> str {
+    match kind {
+        Kind.Scene => "Scene"
+        Kind.Object => "Object"
+        Kind.Mesh => "Mesh"
+        Kind.Material => "Material"
+        Kind.ShaderNodeTree => "ShaderNodeTree"
+        Kind.Camera => "Camera"
+        Kind.Light => "Light"
+        Kind.Collection => "Collection"
+        Kind.Armature => "Armature"
+        Kind.Action => "Action"
+        Kind.ActionSlot => "ActionSlot"
+        Kind.FCurve => "FCurve"
+        Kind.Modifier => "Modifier"
+        Kind.Constraint => "Constraint"
+        Kind.Image => "Image"
+        Kind.World => "World"
+        Kind.Text => "Text"
+        Kind.Font => "Font"
+        Kind.Volume => "Volume"
+        Kind.CacheFile => "CacheFile"
+        Kind.Curves => "Curves"
+        Kind.PointCloud => "PointCloud"
+        Kind.ShapeKey => "ShapeKey"
+        Kind.KeyBlock => "KeyBlock"
+        Kind.TimeMarker => "TimeMarker"
+        Kind.VertexGroup => "VertexGroup"
+        Kind.SoftBody => "SoftBody"
+        Kind.ToolSettings => "ToolSettings"
+        Kind.IDProperty => "IDProperty"
+        Kind.Library => "Library"
+        Kind.Node => "Node"
+        Kind.Socket => "Socket"
+        Kind.Bone => "Bone"
+        Kind.Other => "Other"
+    }
+}
+
+priv fn dpt_parse_path(path: str) -> Result<Vec<dpt_Step>, ShimError> {
+    let steps = Vec.new<dpt_Step>()
+    let i = 0u64
+    while i < path.len() {
+        if path.byte(i) == 91u8 {
+            let pair = dpt_parse_subscript(path, i)?
+            steps.push(pair.0)
+            i = pair.1
+        } else if path.byte(i) == 46u8 {
+            return .Err(ShimError.invalid("unexpected '.' in RNA path '${path}'"))
+        } else {
+            let start = i
+            while i < path.len() && path.byte(i) != 46u8 && path.byte(i) != 91u8 {
+                i += 1u64
+            }
+            if start == i {
+                return .Err(ShimError.invalid("empty property name in RNA path '${path}'"))
+            }
+            if !std.text.is_char_boundary(path, start) || !std.text.is_char_boundary(path, i) {
+                return .Err(ShimError.invalid("invalid RNA path '${path}'"))
+            }
+            let name = path[start..i].clone()
+            if name.trim() != name || name.len() == 0u64 {
+                return .Err(ShimError.invalid("invalid property name in RNA path '${path}'"))
+            }
+            steps.push(dpt_Step.Field(name))
+            if i < path.len() && path.byte(i) != 46u8 && path.byte(i) != 91u8 {
+                return .Err(ShimError.invalid("unexpected character in RNA path '${path}'"))
+            }
+        }
+        if i < path.len() && path.byte(i) == 46u8 {
+            i += 1u64
+            if i == path.len() {
+                return .Err(ShimError.invalid("trailing '.' in RNA path '${path}'"))
+            }
+        }
+    }
+    if steps.len() == 0u64 {
+        return .Err(ShimError.invalid("empty RNA path"))
+    }
+    .Ok(steps)
+}
+
+priv fn dpt_parse_subscript(path: str, open: u64) -> Result<(dpt_Step, u64), ShimError> {
+    let i = open + 1u64
+    while i < path.len() && dpt_is_ascii_whitespace(path.byte(i)) {
+        i += 1u64
+    }
+    if i >= path.len() {
+        return .Err(ShimError.invalid("unterminated subscript in RNA path '${path}'"))
+    }
+    let step: dpt_Step = if path.byte(i) == 34u8 || path.byte(i) == 39u8 {
+        let quote = path.byte(i)
+        i += 1u64
+        let out: str = ""
+        let closed = false
+        while i < path.len() {
+            let b = path.byte(i)
+            if b == quote {
+                i += 1u64
+                closed = true
+                break
+            }
+            if b == 92u8 {
+                i += 1u64
+                if i >= path.len() {
+                    return .Err(ShimError.invalid("unterminated escape in RNA path '${path}'"))
+                }
+                let esc = path.byte(i)
+                if esc == 34u8 {
+                    out.push("\"")
+                    i += 1u64
+                } else if esc == 39u8 {
+                    out.push("'")
+                    i += 1u64
+                } else if esc == 92u8 {
+                    out.push("\\")
+                    i += 1u64
+                } else if esc == 110u8 {
+                    out.push("\n")
+                    i += 1u64
+                } else if esc == 114u8 {
+                    out.push("\r")
+                    i += 1u64
+                } else if esc == 116u8 {
+                    out.push("\t")
+                    i += 1u64
+                } else {
+                    if !std.text.is_char_boundary(path, i) {
+                        return .Err(ShimError.invalid("invalid escape in RNA path '${path}'"))
+                    }
+                    let dec = std.text.decode_char(path, i)
+                    let scalar: u32 = dec.c
+                    std.text.push_scalar(mut out, scalar)
+                    i += dec.len
+                }
+            } else {
+                let dec = std.text.decode_char(path, i)
+                let scalar: u32 = dec.c
+                std.text.push_scalar(mut out, scalar)
+                i += dec.len
+            }
+        }
+        if !closed {
+            return .Err(ShimError.invalid("unterminated quoted key in RNA path '${path}'"))
+        }
+        dpt_Step.Key(out)
+    } else {
+        let start = i
+        if path.byte(i) == 43u8 || path.byte(i) == 45u8 {
+            i += 1u64
+        }
+        let digits = i
+        while i < path.len() && dpt_is_ascii_digit(path.byte(i)) {
+            i += 1u64
+        }
+        if digits == i {
+            return .Err(ShimError.invalid("invalid subscript in RNA path '${path}'"))
+        }
+        let number = match ba_core.parse_i64(path[start..i]) {
+            .Ok(n) => n
+            .Err(_e) => return .Err(ShimError.invalid("subscript out of range in RNA path '${path}'")),
+        }
+        dpt_Step.Index(number)
+    }
+    while i < path.len() && dpt_is_ascii_whitespace(path.byte(i)) {
+        i += 1u64
+    }
+    if i >= path.len() || path.byte(i) != 93u8 {
+        return .Err(ShimError.invalid("expected ']' in RNA path '${path}'"))
+    }
+    .Ok((step, i + 1u64))
+}
+
+priv fn dpt_main_collection(name: str) -> Option<(str, Option<Kind>)> {
+    let items = dpt_data_collections()
+    let i = 0u64
+    while i < items.len() {
+        if items[i].0 == name {
+            let code = items[i].1.clone()
+            let kind = items[i].2
+            return .Some((code, kind))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn dpt_split_root(steps: [dpt_Step]) -> (dpt_Root, u64) {
+    if steps.len() == 0u64 {
+        return (dpt_Root.Data, 0u64)
+    }
+    let first = match steps[0] {
+        .Field(name) => name
+        _ => return (dpt_Root.Data, 0u64),
+    }
+    if first == "D" {
+        return (dpt_Root.Data, 1u64)
+    }
+    if first == "C" {
+        return (dpt_Root.Context, 1u64)
+    }
+    if first == "data" {
+        return (dpt_Root.Data, 1u64)
+    }
+    if first == "scene" {
+        return (dpt_Root.Scene, 1u64)
+    }
+    if first == "bpy" {
+        if steps.len() > 1u64 {
+            match steps[1] {
+                .Field(second) => {
+                    if second == "data" {
+                        return (dpt_Root.Data, 2u64)
+                    }
+                    if second == "context" {
+                        return (dpt_Root.Context, 2u64)
+                    }
+                }
+                _ => {}
+            }
+        }
+        return (dpt_Root.Data, 0u64)
+    }
+    (dpt_Root.Data, 0u64)
+}
+
+priv fn dpt_is_scalar_ty(ty: str) -> bool {
+    if ty == "char" || ty == "uchar" || ty == "short" || ty == "ushort" || ty == "int"
+        || ty == "uint" || ty == "float" || ty == "double" || ty == "int8_t"
+        || ty == "int16_t" || ty == "int32_t" || ty == "int64_t" || ty == "uint8_t"
+        || ty == "uint16_t" || ty == "uint32_t" || ty == "uint64_t" || ty == "bool"
+        || ty == "long" || ty == "ulong"
+    {
+        return true
+    }
+    false
+}
+
+priv fn dpt_push_candidate(mut out: Vec<str>, name: str) {
+    if name.len() == 0u64 {
+        return
+    }
+    let i = 0u64
+    while i < out.len() {
+        if out[i] == name {
+            return
+        }
+        i += 1u64
+    }
+    out.push(name.clone())
+}
+
+priv fn dpt_pointer_candidates(v: ba_blend.Value, key: str) -> Vec<str> {
+    let ty = v.ty_str()
+    let out = Vec.new<str>()
+    if ty == "Scene" {
+        if key == "collection" {
+            dpt_push_candidate(mut out, "master_collection")
+        } else if key == "node_tree" {
+            dpt_push_candidate(mut out, "nodetree")
+        } else if key == "tool_settings" {
+            dpt_push_candidate(mut out, "toolsettings")
+        }
+    } else if ty == "Object" {
+        if key == "soft_body" {
+            dpt_push_candidate(mut out, "soft")
+        }
+    } else if ty == "Key" {
+        if key == "reference_key" {
+            dpt_push_candidate(mut out, "refkey")
+        } else if key == "user" {
+            dpt_push_candidate(mut out, "from")
+        }
+    } else if ty == "Material" {
+        if key == "node_tree" {
+            dpt_push_candidate(mut out, "nodetree")
+        }
+    } else if ty == "Lamp" {
+        if key == "node_tree" {
+            dpt_push_candidate(mut out, "nodetree")
+        }
+    } else if ty == "World" {
+        if key == "node_tree" {
+            dpt_push_candidate(mut out, "nodetree")
+        }
+    } else if ty == "Camera" {
+        if key == "focus_object" {
+            dpt_push_candidate(mut out, "dof.focus_object")
+        }
+    } else if ty == "bNode" {
+        if key == "image" || key == "object" || key == "node_tree" {
+            dpt_push_candidate(mut out, "id")
+        }
+    } else if ty == "ViewLayer" {
+        if key == "active_layer_collection" {
+            dpt_push_candidate(mut out, "active_collection")
+        }
+    }
+    if key == "animation_data" {
+        dpt_push_candidate(mut out, "adt")
+    } else if key == "node_tree" {
+        dpt_push_candidate(mut out, "nodetree")
+        dpt_push_candidate(mut out, "node_tree")
+    } else if key == "collection" {
+        dpt_push_candidate(mut out, "master_collection")
+    } else if key == "instance_collection" {
+        dpt_push_candidate(mut out, "instance_collection")
+        dpt_push_candidate(mut out, "dup_group")
+        dpt_push_candidate(mut out, "dupli_group")
+    } else if key == "shape_keys" {
+        dpt_push_candidate(mut out, "key")
+    } else if key == "focus_object" {
+        dpt_push_candidate(mut out, "dof.focus_object")
+    } else if key == "mirror_object" {
+        dpt_push_candidate(mut out, "mirror_ob")
+    } else if key == "offset_object" {
+        dpt_push_candidate(mut out, "offset_ob")
+    } else if key == "curve_object" {
+        dpt_push_candidate(mut out, "curve_ob")
+    } else if key == "receiver_collection" {
+        dpt_push_candidate(mut out, "receiver_collection")
+        dpt_push_candidate(mut out, "light_linking.receiver_collection")
+    } else if key == "blocker_collection" {
+        dpt_push_candidate(mut out, "blocker_collection")
+        dpt_push_candidate(mut out, "light_linking.blocker_collection")
+    } else if key == "object" && ty == "bNode" {
+        dpt_push_candidate(mut out, "id")
+    } else if key == "render.bake.cage_object" && ty == "Scene" {
+        dpt_push_candidate(mut out, "r.bake.cage_object")
+    }
+    dpt_push_candidate(mut out, key)
+    out
+}
+
+priv fn dpt_split_last_dot(candidate: str) -> (str, str) {
+    let dot_pos: i64 = -1i64
+    let i = 0u64
+    while i < candidate.len() {
+        if candidate.byte(i) == 46u8 {
+            dot_pos = i.to_i64()
+        }
+        i += 1u64
+    }
+    if dot_pos < 0i64 {
+        return ("", candidate.clone())
+    }
+    let at = dot_pos.to_u64()
+    let prefix = candidate[0u64..at].clone()
+    let leaf = candidate[at + 1u64..candidate.len()].clone()
+    (prefix, leaf)
+}
+
+priv fn dpt_pointer_field_name(v: ba_blend.Value, key: str) -> Option<str> {
+    let ty = v.ty_str()
+    if ty == "bNodeSocket" && key == "default_value" {
+        return .None
+    }
+    if ty == "bConstraint" && (key == "target" || key == "pole_target") {
+        let data_field: str = if key == "pole_target" { "poletar" } else { "tar" }
+        let data_old = v.ptr("data")
+        if data_old != 0u64 {
+            match v.get(data_old) {
+                .Some(data) => {
+                    match data.field(data_field) {
+                        .Some(field) => {
+                            if field.ty == "Object" {
+                                return .Some(key.clone())
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        return .None
+    }
+    if ty == "Object"
+        && (key == "receiver_collection" || key == "blocker_collection")
+        && v.field(key) is .None
+        && v.field("light_linking") is .Some(_)
+    {
+        return .Some(key.clone())
+    }
+    let pointer_size = v.file.header.pointer_size
+    let dna = v.file.dna
+    let candidates = dpt_pointer_candidates(v, key)
+    let ci = 0u64
+    while ci < candidates.len() {
+        let candidate = candidates[ci].clone()
+        ci += 1u64
+        let field_opt = v.field(candidate)
+        if field_opt is .None {
+            continue
+        }
+        let field = match field_opt {
+            .Some(f) => f
+            .None => continue,
+        }
+        let parts = dpt_split_last_dot(candidate)
+        let prefix = parts.0
+        let leaf = parts.1
+        let pointer = match v.field(prefix) {
+            .Some(parent) => {
+                let pty = parent.ty_str()
+                match dna.find(pty) {
+                    .Some(sdna_idx) => match dna.field(sdna_idx, leaf) {
+                        .Some(f) => f.pointer && f.count == 1u64
+                        .None => false,
+                    }
+                    .None => false,
+                }
+            }
+            .None => false,
+        }
+        if pointer && field.data.len() == pointer_size && !dpt_is_scalar_ty(field.ty) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+priv fn dpt_kind_set_kind(set: dpt_KindSet) -> Kind {
+    match set {
+        .Object => Kind.Object
+        .World => Kind.World
+        .Collection => Kind.Collection
+        .Scene => Kind.Scene
+        .Action => Kind.Action
+        .NodeTree => Kind.ShaderNodeTree
+        .Image => Kind.Image
+        .Node => Kind.Node
+        .Bone => Kind.Bone
+        .CacheFile => Kind.CacheFile
+    }
+}
+
+priv fn dpt_target_check_is_object_data(check: dpt_TargetCheck) -> bool {
+    match check {
+        .ObjectData => true
+        _ => false,
+    }
+}
+
+priv fn dpt_kinds_check(set: dpt_KindSet) -> Option<(dpt_TargetCheck, bool)> {
+    .Some((dpt_TargetCheck.Kinds(set), false))
+}
+
+priv fn dpt_pointer_write_check(ty: str, key: str) -> Option<(dpt_TargetCheck, bool)> {
+    match ty {
+        "Scene" => match key {
+            "camera" => dpt_kinds_check(dpt_KindSet.Object)
+            "world" => dpt_kinds_check(dpt_KindSet.World)
+            "collection" | "master_collection" => .None
+            "set" => dpt_kinds_check(dpt_KindSet.Scene)
+            "compositing_node_group" | "node_tree" | "nodetree" => dpt_kinds_check(dpt_KindSet.NodeTree)
+            "render.bake.cage_object" | "r.bake.cage_object" => dpt_kinds_check(dpt_KindSet.Object)
+            _ => .None,
+        },
+        "Object" => match key {
+            "data" => .Some((dpt_TargetCheck.ObjectData, false))
+            "parent" => .Some((dpt_TargetCheck.Kinds(dpt_KindSet.Object), true))
+            "instance_collection" => dpt_kinds_check(dpt_KindSet.Collection)
+            "proxy" | "proxy_group" | "track" => dpt_kinds_check(dpt_KindSet.Object)
+            "poselib" => dpt_kinds_check(dpt_KindSet.Action)
+            "receiver_collection" | "blocker_collection"
+            | "light_linking.receiver_collection" | "light_linking.blocker_collection" => {
+                dpt_kinds_check(dpt_KindSet.Collection)
+            }
+            _ => .None,
+        },
+        "Camera" => match key {
+            "focus_object" | "dof.focus_object" => dpt_kinds_check(dpt_KindSet.Object)
+            _ => .None,
+        },
+        "Material" => match key {
+            "node_tree" | "nodetree" => dpt_kinds_check(dpt_KindSet.NodeTree)
+            _ => .None,
+        },
+        "Lamp" | "World" => match key {
+            "node_tree" | "nodetree" => dpt_kinds_check(dpt_KindSet.NodeTree)
+            _ => .None,
+        },
+        "bNode" => match key {
+            "id" => .Some((dpt_TargetCheck.AnyId, false))
+            "image" => dpt_kinds_check(dpt_KindSet.Image)
+            "object" => dpt_kinds_check(dpt_KindSet.Object)
+            "node_tree" => dpt_kinds_check(dpt_KindSet.NodeTree)
+            "parent" => .Some((dpt_TargetCheck.Kinds(dpt_KindSet.Node), true))
+            _ => .None,
+        },
+        "AnimData" => match key {
+            "action" | "tmpact" => dpt_kinds_check(dpt_KindSet.Action)
+            _ => .None,
+        },
+        "NlaStrip" => match key {
+            "act" | "action" => dpt_kinds_check(dpt_KindSet.Action)
+            _ => .None,
+        },
+        "Bone" => match key {
+            "parent" => .Some((dpt_TargetCheck.Kinds(dpt_KindSet.Bone), true))
+            _ => .None,
+        },
+        _ => {
+            if ty.ends_with("ModifierData") {
+                match key {
+                    "object" | "target" => dpt_kinds_check(dpt_KindSet.Object)
+                    "mirror_object" | "mirror_ob" => dpt_kinds_check(dpt_KindSet.Object)
+                    "offset_object" | "offset_ob" => dpt_kinds_check(dpt_KindSet.Object)
+                    "start_cap" | "end_cap" | "curve_object" | "curve_ob" | "cage_object" => {
+                        dpt_kinds_check(dpt_KindSet.Object)
+                    }
+                    "node_group" => dpt_kinds_check(dpt_KindSet.NodeTree)
+                    "cache_file" => dpt_kinds_check(dpt_KindSet.CacheFile)
+                    _ => .None,
+                }
+            } else if ty == "bConstraint" {
+                match key {
+                    "space_object" => dpt_kinds_check(dpt_KindSet.Object)
+                    "target" | "pole_target" => dpt_kinds_check(dpt_KindSet.Object)
+                    _ => .None,
+                }
+            } else if ty == "LightLinking" {
+                match key {
+                    "receiver_collection" | "blocker_collection" => dpt_kinds_check(dpt_KindSet.Collection)
+                    _ => .None,
+                }
+            } else if ty == "TimeMarker" {
+                match key {
+                    "camera" => dpt_kinds_check(dpt_KindSet.Object)
+                    _ => .None,
+                }
+            } else if ty == "SoftBody" {
+                match key {
+                    "collision_collection" | "collision_group" => dpt_kinds_check(dpt_KindSet.Collection)
+                    _ => .None,
+                }
+            } else if ty == "ViewLayer" {
+                match key {
+                    "active_layer_collection" | "active_collection" => {
+                        .Some((dpt_TargetCheck.SdnaType("LayerCollection"), false))
+                    }
+                    _ => .None,
+                }
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn dpt_pointer_write_spec(v: ba_blend.Value, key: str) -> Option<dpt_PointerWrite> {
+    let ty = v.ty_str()
+    let pair_opt = dpt_pointer_write_check(ty, key)
+    if pair_opt is .None {
+        return .None
+    }
+    let pair = match pair_opt {
+        .Some(p) => p
+        .None => return .None,
+    }
+    let field_opt = dpt_pointer_field_name(v, key)
+    if field_opt is .None {
+        return .None
+    }
+    let field = match field_opt {
+        .Some(f) => f
+        .None => return .None,
+    }
+    .Some(dpt_PointerWrite {
+        field: field,
+        check: pair.0,
+        parent_cycle: pair.1,
+    })
+}
+
+priv fn dpt_resolve_index(index: i64, len: u64) -> Result<u64, ShimError> {
+    if len > std.i64.MAX.to_u64() {
+        return .Err(ShimError.range("collection is too large to index"))
+    }
+    let len_i = len.to_i64()
+    let adjusted: i64 = if index < 0i64 {
+        match ba_core.checked_add_i64(len_i, index) {
+            .Some(v) => v
+            .None => return .Err(ShimError.range("collection is too large to index")),
+        }
+    } else {
+        index
+    }
+    if adjusted < 0i64 || adjusted >= len_i {
+        return .Err(ShimError.range("index ${index} is out of range for ${len} items"))
+    }
+    .Ok(adjusted.to_u64())
+}
+
+priv fn dpt_steps_from(steps: [dpt_Step], from: u64) -> Vec<dpt_Step> {
+    let out = Vec.with_capacity<dpt_Step>(steps.len() - from)
+    let i = from
+    while i < steps.len() {
+        out.push(steps[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn dpt_format_steps(steps: [dpt_Step]) -> str {
+    let out: str = ""
+    let i = 0u64
+    while i < steps.len() {
+        match steps[i] {
+            .Field(name) => {
+                if i > 0u64 {
+                    out.push(".")
+                }
+                out.push(name)
+            }
+            .Index(index) => {
+                out.push("[")
+                out.push("${index}")
+                out.push("]")
+            }
+            .Key(name) => {
+                out.push("[\"")
+                let escaped = std.text.Builder.new()
+                for ch in std.text.chars(name) {
+                    let code: u32 = ch
+                    if code == 92u32 || code == 34u32 {
+                        let _ = escaped.push_scalar(92u32)
+                    }
+                    escaped.push_char(ch)
+                }
+                out.push(escaped.to_str())
+                out.push("\"]")
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn dpt_steps_are_fields(steps: [dpt_Step]) -> Option<str> {
+    let out: str = ""
+    let i = 0u64
+    while i < steps.len() {
+        let name_opt: Option<str> = match steps[i] {
+            .Field(name) => Option<str>.Some(name.clone())
+            _ => .None,
+        }
+        if name_opt is .None {
+            return .None
+        }
+        let name = match name_opt {
+            .Some(n) => n
+            .None => return .None,
+        }
+        if i > 0u64 {
+            out.push(".")
+        }
+        out.push(name)
+        i += 1u64
+    }
+    if out.len() == 0u64 {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn dpt_pointer_values(v: ba_blend.Value, field: str, count_field: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let raw = v.int(count_field)
+    if raw <= 0i64 {
+        return out
+    }
+    let count = raw.to_u64()
+    let pointers = v.pointers(field)
+    let i = 0u64
+    while i < pointers.len() && i < count {
+        if pointers[i] != 0u64 {
+            out.push(pointers[i])
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn dpt_bl_code_is_data(code: [u8; 4]) -> bool {
+    code[0u64] == 68u8 && code[1u64] == 65u8 && code[2u64] == 84u8 && code[3u64] == 65u8
+}
+
+priv fn dpt_owner_of_data(file: ba_blend.Blend, old: u64) -> Option<u64> {
+    let owner = 0u64
+    for block in file.blocks_vec() {
+        if !dpt_bl_code_is_data(block.code) {
+            owner = block.old
+        } else if block.old == old {
+            return .Some(owner)
+        }
+    }
+    .None
+}
+
+priv fn dpt_kind_from_code(code: str) -> Option<Kind> {
+    match code {
+        "SC" => .Some(Kind.Scene)
+        "OB" => .Some(Kind.Object)
+        "ME" => .Some(Kind.Mesh)
+        "MA" => .Some(Kind.Material)
+        "NT" => .Some(Kind.ShaderNodeTree)
+        "CA" => .Some(Kind.Camera)
+        "LA" => .Some(Kind.Light)
+        "GR" => .Some(Kind.Collection)
+        "AR" => .Some(Kind.Armature)
+        "AC" => .Some(Kind.Action)
+        "IM" => .Some(Kind.Image)
+        "WO" => .Some(Kind.World)
+        "TX" => .Some(Kind.Text)
+        "VF" => .Some(Kind.Font)
+        "VO" => .Some(Kind.Volume)
+        "LI" => .Some(Kind.Library)
+        _ => .None,
+    }
+}
+
+priv fn dpt_kind_from_pair(a: u8, b: u8) -> Option<Kind> {
+    if a >= 128u8 || b >= 128u8 {
+        return .None
+    }
+    let code: str = ""
+    std.text.push_byte(mut code, a)
+    std.text.push_byte(mut code, b)
+    dpt_kind_from_code(code)
+}
+
+priv fn dpt_fold_get(move value: std.json.Value, steps: [dpt_Step]) -> Result<std.json.Value, ShimError> {
+    let current = value
+    let i = 0u64
+    while i < steps.len() {
+        match steps[i] {
+            .Field(key) => {
+                if !current.is_object() {
+                    return .Err(ShimError.invalid("expected an object for property '${key}'"))
+                }
+                let found = ba_core.j_get(current, key)
+                if found is .None {
+                    return .Err(ShimError.missing("missing property '${key}'"))
+                }
+                current = match found {
+                    .Some(v) => v
+                    .None => return .Err(ShimError.missing("missing property '${key}'")),
+                }
+            }
+            .Key(key) => {
+                if !current.is_object() {
+                    return .Err(ShimError.invalid("expected an object for property '${key}'"))
+                }
+                let found = ba_core.j_get(current, key)
+                if found is .None {
+                    return .Err(ShimError.missing("missing property '${key}'"))
+                }
+                current = match found {
+                    .Some(v) => v
+                    .None => return .Err(ShimError.missing("missing property '${key}'")),
+                }
+            }
+            .Index(index) => {
+                if !current.is_array() {
+                    return .Err(ShimError.invalid("expected an array for index ${index}"))
+                }
+                let array = ba_core.j_as_vec(current)
+                let resolved = dpt_resolve_index(index, array.len())?
+                current = array[resolved].clone()
+            }
+        }
+        i += 1u64
+    }
+    .Ok(current)
+}
+
+priv fn dpt_fold_set_key(
+    move value: std.json.Value,
+    key: str,
+    steps: [dpt_Step],
+    move new_value: std.json.Value,
+) -> Result<std.json.Value, ShimError> {
+    if !value.is_object() {
+        return .Err(ShimError.invalid("expected an object for property '${key}'"))
+    }
+    if steps.len() == 1u64 {
+        ba_core.j_set(mut value, key, move new_value)
+        return .Ok(value)
+    }
+    let child_opt = ba_core.j_get(value, key)
+    if child_opt is .None {
+        return .Err(ShimError.missing("missing property '${key}'"))
+    }
+    let child = match child_opt {
+        .Some(c) => c
+        .None => return .Err(ShimError.missing("missing property '${key}'")),
+    }
+    let updated = dpt_fold_set(move child, steps[1u64..steps.len()], move new_value)?
+    ba_core.j_set(mut value, key, move updated)
+    .Ok(value)
+}
+
+priv fn dpt_fold_set_index(
+    move value: std.json.Value,
+    index: i64,
+    steps: [dpt_Step],
+    move new_value: std.json.Value,
+) -> Result<std.json.Value, ShimError> {
+    if !value.is_array() {
+        return .Err(ShimError.invalid("expected an array for index ${index}"))
+    }
+    let items = ba_core.j_as_vec(value)
+    let resolved = dpt_resolve_index(index, items.len())?
+    let updated: std.json.Value = if steps.len() == 1u64 {
+        new_value
+    } else {
+        let child = items[resolved].clone()
+        dpt_fold_set(move child, steps[1u64..steps.len()], move new_value)?
+    }
+    let out = Vec.with_capacity<std.json.Value>(items.len())
+    let i = 0u64
+    while i < items.len() {
+        if i == resolved {
+            out.push(updated.clone())
+        } else {
+            out.push(items[i].clone())
+        }
+        i += 1u64
+    }
+    .Ok(ba_core.j_arr(move out))
+}
+
+priv fn dpt_fold_set(
+    move value: std.json.Value,
+    steps: [dpt_Step],
+    move new_value: std.json.Value,
+) -> Result<std.json.Value, ShimError> {
+    if steps.len() == 0u64 {
+        return .Ok(new_value)
+    }
+    match steps[0] {
+        .Field(key) => dpt_fold_set_key(move value, key, steps, move new_value),
+        .Key(key) => dpt_fold_set_key(move value, key, steps, move new_value),
+        .Index(index) => dpt_fold_set_index(move value, index, steps, move new_value),
+    }
+}
+
+priv fn dpt_object_data_code(object_type: i64) -> Result<str, ShimError> {
+    match object_type {
+        0i64 => .Err(ShimError.value("Empty objects have no data-block")),
+        1i64 => .Ok("ME"),
+        2i64 | 3i64 | 4i64 => .Ok("CU"),
+        5i64 => .Ok("MB"),
+        10i64 => .Ok("LA"),
+        11i64 => .Ok("CA"),
+        12i64 => .Ok("SP"),
+        13i64 => .Ok("LP"),
+        22i64 => .Ok("LT"),
+        25i64 => .Ok("AR"),
+        26i64 | 30i64 => .Ok("GP"),
+        27i64 => .Ok("CV"),
+        28i64 => .Ok("PT"),
+        29i64 => .Ok("VS"),
+        other => .Err(ShimError.unsupported("object type ${other} has no supported data-block kind")),
+    }
+}
+
+priv fn dpt_handle_name_json(eng: NativeEngine, h: Handle) -> Result<std.json.Value, ShimError> {
+    let value = eng.value(h)?
+    let is_id = {
+        let doc = eng.document()
+        doc.id_block_meta(h.old()) is .Some(_)
+    }
+    if is_id {
+        let name = value.id_name()
+        if name.len() == 0u64 {
+            return .Ok(std.json.Value.Null)
+        }
+        return .Ok(ba_core.j_str(name))
+    }
+    for field in ["name", "identifier", "modifier.name", "idname"] {
+        if value.field(field) is .Some(_) {
+            let name = value.string(field)
+            if name.len() > 0u64 {
+                return .Ok(ba_core.j_str(name))
+            }
+        }
+    }
+    .Ok(std.json.Value.Null)
+}
+
+priv fn dpt_pointer_name_json(eng: NativeEngine, h: Handle, key: str) -> Result<std.json.Value, ShimError> {
+    let target = match eng.ptr(h, key)? {
+        .Some(t) => t
+        .None => return .Ok(std.json.Value.Null),
+    }
+    let target_value = eng.value(target)?
+    let is_id = {
+        let doc = eng.document()
+        doc.id_block_meta(target.old()) is .Some(_)
+    }
+    if is_id || target_value.field("id.name") is .Some(_) {
+        let name = target_value.id_name()
+        if name.len() == 0u64 {
+            return .Ok(std.json.Value.Null)
+        }
+        return .Ok(ba_core.j_str(name))
+    }
+    match dpt_handle_name_json(eng, target)? {
+        .Str { value: name } => return .Ok(ba_core.j_str(name)),
+        _ => {}
+    }
+    match eng.handle(Key.id(target.owner())) {
+        .Ok(owner_handle) => {
+            let owner_value = eng.value(owner_handle)?
+            let name = owner_value.id_name()
+            if name.len() > 0u64 {
+                return .Ok(ba_core.j_str(name))
+            }
+        }
+        .Err(_e) => {}
+    }
+    let ty = target_value.ty_str()
+    if ty.len() == 0u64 {
+        return .Ok(std.json.Value.Null)
+    }
+    .Ok(ba_core.j_str(ty))
+}
+
+priv fn dpt_item_matches_name(eng: NativeEngine, h: Handle, wanted: str) -> Result<bool, ShimError> {
+    let value = eng.value(h)?
+    let is_id = {
+        let doc = eng.document()
+        doc.id_block_meta(h.old()) is .Some(_)
+    }
+    if is_id && value.id_name() == wanted {
+        return .Ok(true)
+    }
+    for field in ["name", "identifier", "idname", "modifier.name", "id.name"] {
+        if value.field(field) is .Some(_) && value.string(field) == wanted {
+            return .Ok(true)
+        }
+    }
+    .Ok(value.ty == "bNode" && value.string("label") == wanted)
+}
+
+priv fn dpt_get_dna_json(eng: NativeEngine, handle: Handle, path: str) -> Result<Option<std.json.Value>, ShimError> {
+    let value = eng.value(handle)?
+    let field_opt = value.field(path)
+    if field_opt is .None {
+        return .Ok(.None)
+    }
+    let field = match field_opt {
+        .Some(f) => f
+        .None => return .Ok(.None),
+    }
+    let ty = field.ty_str()
+    if ty == "char" {
+        if field.data.len() <= 1u64 {
+            return .Ok(.None)
+        }
+        let text = value.string(path)
+        return .Ok(.Some(ba_core.j_str(text)))
+    }
+    let pointer_size = value.file.header.pointer_size
+    let pointer = field.data.len() == pointer_size && !dpt_is_scalar_ty(ty)
+    if pointer {
+        return .Ok(.None)
+    }
+    let floats = ty == "float" || ty == "double"
+    let integers = ty == "uchar" || ty == "short" || ty == "ushort" || ty == "int"
+        || ty == "uint" || ty == "int8_t" || ty == "int16_t" || ty == "int32_t"
+        || ty == "int64_t" || ty == "uint8_t" || ty == "uint16_t" || ty == "uint32_t"
+        || ty == "uint64_t" || ty == "bool"
+    if !floats && !integers {
+        return .Ok(.None)
+    }
+    let items = Vec.new<std.json.Value>()
+    let index = 0u64
+    while field.at(index) is .Some(element) {
+        if floats {
+            let f = element.float("")
+            if std.f32.is_finite(f) {
+                items.push(ba_core.j_f32(f))
+            } else {
+                items.push(ba_core.j_f32(0.0f32))
+            }
+        } else {
+            items.push(ba_core.j_i64(element.int("")))
+        }
+        index += 1u64
+    }
+    if items.len() == 0u64 {
+        return .Ok(.None)
+    }
+    if items.len() == 1u64 {
+        return .Ok(.Some(items[0u64].clone()))
+    }
+    .Ok(.Some(ba_core.j_arr(move items)))
+}
+
+priv fn dpt_select_main_collection(eng: NativeEngine, name: str, selected: dpt_Step) -> Result<Handle, ShimError> {
+    let coll_opt = dpt_main_collection(name)
+    if coll_opt is .None {
+        return .Err(ShimError.missing("unknown data collection"))
+    }
+    let coll = match coll_opt {
+        .Some(c) => c
+        .None => return .Err(ShimError.missing("unknown data collection")),
+    }
+    let kind = coll.1
+    let code = coll.0
+    match selected {
+        .Index(index) => {
+            let handles = Vec.new<Handle>()
+            if kind is .Some(k) {
+                let items = eng.items(k)
+                let i = 0u64
+                while i < items.len() {
+                    handles.push(items[i])
+                    i += 1u64
+                }
+            } else {
+                let doc = eng.document()
+                for v in doc.ids(code) {
+                    match eng.handle(Key.id(v.old)) {
+                        .Ok(h) => handles.push(h),
+                        .Err(_e) => {}
+                    }
+                }
+            }
+            let resolved = dpt_resolve_index(index, handles.len())?
+            .Ok(handles[resolved])
+        }
+        .Key(wanted) => match dpt_find_code_by_name(eng, code, wanted) {
+            .Ok(h) => .Ok(h),
+            .Err(_e) => .Err(ShimError.missing("${name} has no item named ${std.text.fmt_quoted(wanted)}")),
+        },
+        .Field(_) => .Err(ShimError.invalid("${name} needs an index or key")),
+    }
+}
+
+priv fn dpt_select_item(eng: NativeEngine, items: [Handle], step: dpt_Step, what: str) -> Result<Handle, ShimError> {
+    match step {
+        .Index(index) => {
+            let resolved = dpt_resolve_index(index, items.len())?
+            .Ok(items[resolved])
+        }
+        .Key(wanted) => {
+            let i = 0u64
+            while i < items.len() {
+                if dpt_item_matches_name(eng, items[i], wanted)? {
+                    return .Ok(items[i])
+                }
+                i += 1u64
+            }
+            .Err(ShimError.missing("${what} has no item named ${std.text.fmt_quoted(wanted)}"))
+        }
+        .Field(_) => .Err(ShimError.invalid("${what} needs an index or key")),
+    }
+}
+
+priv fn dpt_resolve_leaf(eng: NativeEngine, steps: [dpt_Step]) -> Result<dpt_Leaf, ShimError> {
+    let root_pair = dpt_split_root(steps)
+    let root = root_pair.0
+    let pos = root_pair.1
+    let location: dpt_Location = match root {
+        .Scene => {
+            let handle = eng.active_scene()?
+            if pos >= steps.len() {
+                return .Ok(dpt_Leaf.Handle(handle))
+            }
+            dpt_Location.Handle(handle)
+        }
+        .Data => dpt_Location.Data
+        .Context => dpt_Location.Context
+    }
+    if pos >= steps.len() {
+        match location {
+            .Handle(handle) => return .Ok(dpt_Leaf.Handle(handle))
+            _ => return .Err(ShimError.invalid("RNA path names a root, not a handle")),
+        }
+    }
+    while true {
+        match location {
+            .Data => {
+                if pos >= steps.len() {
+                    return .Err(ShimError.invalid("incomplete RNA path"))
+                }
+                let name = match steps[pos] {
+                    .Field(n) => n.clone()
+                    _ => return .Err(ShimError.invalid("expected a data collection name")),
+                }
+                if dpt_main_collection(name) is .Some(_) {
+                    if pos + 1u64 >= steps.len() {
+                        return .Err(ShimError.invalid("data collection '${name}' needs an index or key"))
+                    }
+                    let selected_step = steps[pos + 1u64].clone()
+                    let handle = dpt_select_main_collection(eng, name, selected_step)?
+                    pos += 2u64
+                    if pos >= steps.len() {
+                        return .Ok(dpt_Leaf.Handle(handle))
+                    }
+                    location = dpt_Location.Handle(handle)
+                } else {
+                    let rest = dpt_steps_from(steps, pos + 1u64)
+                    return .Ok(dpt_Leaf.DataProperty(name, rest))
+                }
+            }
+            .Context => {
+                if pos >= steps.len() {
+                    return .Err(ShimError.invalid("incomplete context path"))
+                }
+                let key = match steps[pos] {
+                    .Field(k) => k
+                    _ => return .Err(ShimError.invalid("expected a context property")),
+                }
+                if key == "blend_data" || key == "data" {
+                    pos += 1u64
+                    location = dpt_Location.Data
+                    if pos >= steps.len() {
+                        return .Err(ShimError.invalid("context data root is not a handle"))
+                    }
+                    continue
+                }
+                if key == "selected_objects" {
+                    if pos + 1u64 >= steps.len() {
+                        return .Err(ShimError.invalid("selected_objects needs an index or key"))
+                    }
+                    let items = eng.selected_objects()?
+                    let selected_step = steps[pos + 1u64].clone()
+                    let handle = dpt_select_item(eng, items.view_of(), selected_step, "selected_objects")?
+                    pos += 2u64
+                    if pos >= steps.len() {
+                        return .Ok(dpt_Leaf.Handle(handle))
+                    }
+                    location = dpt_Location.Handle(handle)
+                    continue
+                }
+                let next: Handle = if key == "scene" {
+                    eng.active_scene()?
+                } else if key == "active_object" || key == "object" {
+                    match eng.active_object() {
+                        .Some(h) => h
+                        .None => return .Err(ShimError.missing("context has no active object")),
+                    }
+                } else if key == "camera" {
+                    let scene = eng.active_scene()?
+                    match eng.ptr(scene, "camera")? {
+                        .Some(h) => h
+                        .None => return .Err(ShimError.missing("active scene has no camera")),
+                    }
+                } else if key == "world" {
+                    let scene = eng.active_scene()?
+                    match eng.ptr(scene, "world")? {
+                        .Some(h) => h
+                        .None => return .Err(ShimError.missing("active scene has no world")),
+                    }
+                } else if key == "collection" {
+                    let scene = eng.active_scene()?
+                    match eng.ptr(scene, "collection")? {
+                        .Some(h) => h
+                        .None => return .Err(ShimError.missing("active scene has no collection")),
+                    }
+                } else if key == "view_layer" {
+                    eng.view_layer()?
+                } else {
+                    return .Err(ShimError.missing("context has no property '${key}'"))
+                }
+                pos += 1u64
+                if pos >= steps.len() {
+                    return .Ok(dpt_Leaf.Handle(next))
+                }
+                location = dpt_Location.Handle(next)
+            }
+            .Handle(initial) => {
+                let handle = initial
+                while pos < steps.len() {
+                    match steps[pos] {
+                        .Field(key) => {
+                            let value_ty = eng.value(handle)?.ty_str()
+                            let is_slot_list = (key == "material_slots" && value_ty == "Object")
+                                || (key == "materials" && value_ty == "Mesh")
+                            let next_is_subscript = if pos + 1u64 < steps.len() {
+                                match steps[pos + 1u64] {
+                                    .Index(_) => true
+                                    .Key(_) => true
+                                    _ => false,
+                                }
+                            } else {
+                                false
+                            }
+                            if is_slot_list && next_is_subscript {
+                                let selected_step = steps[pos + 1u64].clone()
+                                let slot_opt = dpt_select_material_slot(eng, handle, selected_step)?
+                                if slot_opt is .None {
+                                    return .Err(ShimError.missing("material slot in '${key}' is empty"))
+                                }
+                                let slot = match slot_opt {
+                                    .Some(s) => s
+                                    .None => return .Err(ShimError.missing("material slot in '${key}' is empty")),
+                                }
+                                handle = slot
+                                pos += 2u64
+                                if pos < steps.len() {
+                                    match steps[pos] {
+                                        .Field(field) => {
+                                            if field == "material" {
+                                                pos += 1u64
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                continue
+                            }
+                            if next_is_subscript {
+                                let items_opt = dpt_collection_items_opt(eng, handle, key)?
+                                if items_opt is .Some(items) {
+                                    let items_vec = match items_opt {
+                                        .Some(v) => v
+                                        .None => Vec.new<Handle>(),
+                                    }
+                                    let selected_step = steps[pos + 1u64].clone()
+                                    let selected = dpt_select_item(eng, items_vec.view_of(), selected_step, key)?
+                                    handle = selected
+                                    pos += 2u64
+                                    continue
+                                }
+                            }
+                            let matched = false
+                            let prefix: str = ""
+                            let j = pos
+                            while j < steps.len() && j - pos < 6u64 {
+                                let part = match steps[j] {
+                                    .Field(p) => p
+                                    _ => break,
+                                }
+                                if prefix.len() > 0u64 {
+                                    prefix.push(".")
+                                }
+                                prefix.push(part)
+                                let is_pointer = {
+                                    let v = eng.value(handle)?
+                                    dpt_pointer_field_name(v, prefix) is .Some(_)
+                                }
+                                if is_pointer {
+                                    if j + 1u64 == steps.len() {
+                                        return .Ok(dpt_Leaf.Pointer(handle, prefix))
+                                    }
+                                    let target_opt = eng.ptr(handle, prefix)?
+                                    if target_opt is .None {
+                                        return .Err(ShimError.missing("null pointer '${prefix}' in RNA path"))
+                                    }
+                                    let target = match target_opt {
+                                        .Some(t) => t
+                                        .None => return .Err(ShimError.missing("null pointer '${prefix}' in RNA path")),
+                                    }
+                                    handle = target
+                                    pos = j + 1u64
+                                    matched = true
+                                    break
+                                }
+                                j += 1u64
+                            }
+                            if matched {
+                                continue
+                            }
+                            let rest = dpt_steps_from(steps, pos)
+                            return .Ok(dpt_Leaf.Property(handle, rest))
+                        }
+                        .Key(_) => {
+                            // obj["custom"] reaches ID properties through
+                            // paths_get_property_json/paths_set_property_json.
+                            let rest = dpt_steps_from(steps, pos)
+                            return .Ok(dpt_Leaf.Property(handle, rest))
+                        }
+                        .Index(_) => {
+                            return .Err(ShimError.invalid("cannot index a struct handle directly"))
+                        }
+                    }
+                }
+                return .Ok(dpt_Leaf.Handle(handle))
+            }
+        }
+    }
+    .Err(ShimError.invalid("incomplete RNA path"))
+}
+priv fn dpt_get_property_json(eng: NativeEngine, handle: Handle, steps: [dpt_Step]) -> Result<std.json.Value, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let first_is_field = if steps.len() > 0u64 {
+        match steps[0] {
+            .Field(_) => true
+            _ => false,
+        }
+    } else {
+        false
+    }
+    if !first_is_field {
+        if steps.len() > 0u64 {
+            match steps[0] {
+                .Key(key) => {
+                    let value = eng.idprop_get(handle, key)?
+                    let rest = dpt_steps_from(steps, 1u64)
+                    return dpt_fold_get(move value, rest.view_of())
+                }
+                _ => {}
+            }
+        }
+        return .Err(ShimError.invalid("empty property path"))
+    }
+    let field_count = 0u64
+    while field_count < steps.len() {
+        match steps[field_count] {
+            .Field(_) => field_count += 1u64
+            _ => break,
+        }
+    }
+    let base: str = ""
+    let fi = 0u64
+    while fi < field_count {
+        let name = match steps[fi] {
+            .Field(n) => n
+            _ => "",
+        }
+        if fi > 0u64 {
+            base.push(".")
+        }
+        base.push(name)
+        fi += 1u64
+    }
+    let value_result = eng.get_json(handle, base)
+    let value: std.json.Value = match value_result {
+        .Ok(v) => v,
+        .Err(error) => {
+            let items_opt = dpt_collection_items_opt(eng, handle, base)?
+            if items_opt is .Some(items) {
+                let names = Vec.with_capacity<std.json.Value>(items.len())
+                let index = 0u64
+                while index < items.len() {
+                    match dpt_handle_name_json(eng, items[index])? {
+                        .Str { value: name } => names.push(ba_core.j_str(name)),
+                        _ => names.push(ba_core.j_u64(index)),
+                    }
+                    index += 1u64
+                }
+                ba_core.j_arr(move names)
+            } else {
+                let dna_opt = dpt_get_dna_json(eng, handle, base)?
+                if dna_opt is .Some(dv) {
+                    dv
+                } else {
+                    return .Err(error)
+                }
+            }
+        }
+    }
+    dpt_fold_get(move value, steps[field_count..steps.len()])
+}
+
+priv fn dpt_set_property_json(
+    mut eng: NativeEngine,
+    handle: Handle,
+    steps: [dpt_Step],
+    move value: std.json.Value,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let first_is_field = if steps.len() > 0u64 {
+        match steps[0] {
+            .Field(_) => true
+            _ => false,
+        }
+    } else {
+        false
+    }
+    if !first_is_field {
+        if steps.len() > 0u64 {
+            match steps[0] {
+                .Key(key) => {
+                    if steps.len() == 1u64 {
+                        let v1 = value.clone()
+                        return eng.idprop_set(handle, key, move v1)
+                    }
+                    let current = eng.idprop_get(handle, key)?
+                    let v2 = value.clone()
+                    let updated = dpt_fold_set(move current, steps[1u64..steps.len()], move v2)?
+                    return eng.idprop_set(handle, key, move updated)
+                }
+                _ => {}
+            }
+        }
+        return .Err(ShimError.invalid("empty property path"))
+    }
+    let field_count = 0u64
+    while field_count < steps.len() {
+        match steps[field_count] {
+            .Field(_) => field_count += 1u64
+            _ => break,
+        }
+    }
+    let base: str = ""
+    let fi = 0u64
+    while fi < field_count {
+        let name = match steps[fi] {
+            .Field(n) => n
+            _ => "",
+        }
+        if fi > 0u64 {
+            base.push(".")
+        }
+        base.push(name)
+        fi += 1u64
+    }
+    if field_count == steps.len() {
+        let v1 = value.clone()
+        return eng.set_json(handle, base, move v1)
+    }
+    let current = eng.get_json(handle, base)?
+    let index_opt: Option<i32> = .None
+    if current.is_array() && steps.len() - field_count == 1u64 {
+        match steps[field_count] {
+            .Index(index) => {
+                let len = current.len()
+                match dpt_resolve_index(index, len) {
+                    .Ok(resolved) => {
+                        if resolved <= std.i32.MAX.to_u64() {
+                            index_opt = Option<i32>.Some(resolved.to_i32())
+                        }
+                    }
+                    .Err(_e) => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let updated = dpt_fold_set(move current, steps[field_count..steps.len()], move value)?
+    eng.set_json_indexed(handle, base, move updated, index_opt)
+}
+
+priv fn dpt_data_property_json(eng: NativeEngine, name: str) -> Result<std.json.Value, ShimError> {
+    if name == "filepath" {
+        let p = eng.file_path()
+        return .Ok(ba_core.j_str(p))
+    }
+    if name == "use_autopack" {
+        return .Ok(ba_core.j_bool(dpt_use_autopack(eng)))
+    }
+    if name == "is_saved" {
+        let p = eng.file_path()
+        return .Ok(ba_core.j_bool(p.len() > 0u64))
+    }
+    if name == "version" {
+        let version = eng.version()
+        let parts = version.split(".")
+        let major: Option<u64> = if parts.len() > 0u64 {
+            match ba_core.parse_u64(parts[0]) {
+                .Ok(v) => .Some(v)
+                .Err(_e) => .None,
+            }
+        } else {
+            .None
+        }
+        let minor: Option<u64> = if parts.len() > 1u64 {
+            match ba_core.parse_u64(parts[1]) {
+                .Ok(v) => .Some(v)
+                .Err(_e) => .None,
+            }
+        } else {
+            .None
+        }
+        let patch: Option<u64> = if parts.len() > 2u64 {
+            match ba_core.parse_u64(parts[2]) {
+                .Ok(v) => .Some(v)
+                .Err(_e) => .None,
+            }
+        } else {
+            .None
+        }
+        match major {
+            .Some(a) => match minor {
+                .Some(b) => match patch {
+                    .Some(c) => return .Ok(ba_core.j_u64_arr([a, b, c])),
+                    .None => {}
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+        return .Err(ShimError.unsupported("invalid engine version string"))
+    }
+    .Err(ShimError.missing("bpy.data has no property '${name}'"))
+}
+
+priv fn dpt_set_data_property(mut eng: NativeEngine, name: str, move value: std.json.Value) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if name == "filepath" {
+        let opt_path: Option<str> = match value {
+            .Str { value: path } => Option<str>.Some(path),
+            .Null => Option<str>.None,
+            _ => return .Err(ShimError.value("data.filepath expects a string or null")),
+        }
+        return eng.file_set_filepath(opt_path)
+    }
+    if name == "use_autopack" {
+        let flag_opt = value.as_bool()
+        if flag_opt is .None {
+            return .Err(ShimError.value("data.use_autopack expects a boolean"))
+        }
+        let flag = match flag_opt {
+            .Some(b) => b
+            .None => return .Err(ShimError.value("data.use_autopack expects a boolean")),
+        }
+        return dpt_set_use_autopack(mut eng, flag)
+    }
+    if name == "is_saved" || name == "version" {
+        return .Err(ShimError.read_only("bpy.data.${name} is read-only"))
+    }
+    .Err(ShimError.missing("bpy.data has no property '${name}'"))
+}
+
+priv fn dpt_use_autopack(eng: NativeEngine) -> bool {
+    let doc = eng.document()
+    let globs = doc.ids("GLOB")
+    if globs.len() == 0u64 {
+        return false
+    }
+    let glob = globs[0u64]
+    (glob.int("fileflags") & dpt_G_FILE_AUTOPACK) != 0i64
+}
+
+priv fn dpt_set_use_autopack(mut eng: NativeEngine, enabled: bool) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let old: u64 = 0u64
+    let current: i64 = 0i64
+    {
+        let doc = eng.document()
+        let globs = doc.ids("GLOB")
+        if globs.len() == 0u64 {
+            return .Err(ShimError.missing("no FileGlobal"))
+        }
+        let glob = globs[0u64]
+        old = glob.old
+        current = glob.int("fileflags")
+    }
+    let next = if enabled { current | dpt_G_FILE_AUTOPACK } else { current & ~dpt_G_FILE_AUTOPACK }
+    eng.edit { mut e => {
+        e.int(Key.id(old), "fileflags", next)?
+        .Ok(())
+    }}
+}
+
+priv fn dpt_pointer_target_handle(eng: NativeEngine, owner: u64, address: u64) -> Result<Handle, ShimError> {
+    match eng.handle(Key.data(owner, address)) {
+        .Ok(handle) => return .Ok(handle)
+        .Err(_e) => {}
+    }
+    match eng.handle(Key.id(address)) {
+        .Ok(handle) => return .Ok(handle)
+        .Err(_e) => {}
+    }
+    let found_opt = {
+        let doc = eng.document()
+        dpt_owner_of_data(doc, address)
+    }
+    if found_opt is .Some(found) {
+        match eng.handle(Key.data(found, address)) {
+            .Ok(handle) => return .Ok(handle)
+            .Err(_e) => {}
+        }
+    }
+    .Err(ShimError.missing("pointer target ${dpt_hex_u64(address)} does not exist"))
+}
+
+priv fn dpt_is_id_handle(eng: NativeEngine, h: Handle) -> Result<bool, ShimError> {
+    if h.owner() != h.old() {
+        return .Ok(false)
+    }
+    let doc = eng.document()
+    .Ok(doc.id_block_meta(h.old()) is .Some(_))
+}
+
+priv fn dpt_effective_kind(eng: NativeEngine, h: Handle) -> Result<Kind, ShimError> {
+    let value = eng.value(h)?
+    let kind = Kind.from_type(value.ty_str())
+    if kind != Kind.Other {
+        return .Ok(kind)
+    }
+    let block_meta = {
+        let doc = eng.document()
+        doc.id_block_meta(h.old())
+    }
+    if block_meta is .Some(block) {
+        let pair_kind = dpt_kind_from_pair(block.code[0u64], block.code[1u64])
+        if pair_kind is .Some(k) {
+            return .Ok(k)
+        }
+    }
+    if value.ty == "ID" || value.field("id.name") is .Some(_) {
+        let raw = value.string("id.name")
+        if raw.len() >= 2u64 && std.text.is_char_boundary(raw, 2u64) {
+            let code = raw[0u64..2u64]
+            let code_kind = dpt_kind_from_code(code)
+            if code_kind is .Some(k) {
+                return .Ok(k)
+            }
+        }
+    }
+    .Ok(Kind.Other)
+}
+
+priv fn dpt_validate_pointer_target(
+    eng: NativeEngine,
+    source: Handle,
+    target: Handle,
+    check: dpt_TargetCheck,
+) -> Result<(), ShimError> {
+    match check {
+        .Kinds(set) => {
+            let kind = dpt_effective_kind(eng, target)?
+            let expected = dpt_kind_set_kind(set)
+            if kind != expected {
+                return .Err(ShimError.value("pointer expects ${dpt_kind_debug(expected)}, got ${dpt_kind_debug(kind)}"))
+            }
+        }
+        .AnyId => {
+            if !dpt_is_id_handle(eng, target)? {
+                return .Err(ShimError.value("pointer property expects a datablock ID"))
+            }
+        }
+        .SdnaType(expected) => {
+            let got = eng.value(target)?.ty_str()
+            if got != expected {
+                return .Err(ShimError.value("pointer expects ${expected}, got ${got}"))
+            }
+        }
+        .ObjectData => {
+            if !dpt_is_id_handle(eng, target)? {
+                return .Err(ShimError.value("Object.data expects a datablock ID"))
+            }
+            let object_type = eng.value(source)?.int("type")
+            let code = dpt_object_data_code(object_type)?
+            let block_meta = {
+                let doc = eng.document()
+                doc.block_meta(target.old())
+            }
+            if block_meta is .None {
+                return .Err(ShimError.missing("missing target block"))
+            }
+            let block = match block_meta {
+                .Some(b) => b
+                .None => return .Err(ShimError.missing("missing target block")),
+            }
+            let c0 = code.byte(0u64)
+            let c1 = code.byte(1u64)
+            if block.code[0u64] != c0 || block.code[1u64] != c1 {
+                return .Err(ShimError.value("Object.data expects a ${code} datablock"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn dpt_parent_would_cycle(eng: NativeEngine, h: Handle, target: Handle) -> Result<bool, ShimError> {
+    let current: Option<Handle> = .Some(target)
+    let seen = Set.new<Key>()
+    let depth = 0u64
+    while current is .Some(node) {
+        if node.key == h.key {
+            return .Ok(true)
+        }
+        if !seen.insert(node.key) || depth >= 4096u64 {
+            return .Err(ShimError.value("existing parent chain has a cycle"))
+        }
+        depth += 1u64
+        let next_opt = match eng.ptr(node, "parent") {
+            .Ok(v) => v
+            .Err(_e) => Option<Handle>.None,
+        }
+        current = next_opt
+    }
+    .Ok(false)
+}
+
+priv fn dpt_pointer_target_by_name(
+    eng: NativeEngine,
+    source: Handle,
+    spec: dpt_PointerWrite,
+    name: str,
+) -> Result<Handle, ShimError> {
+    match spec.check {
+        .Kinds(set) => {
+            let kind = dpt_kind_set_kind(set)
+            match eng.find(kind, name) {
+                .Ok(handle) => return .Ok(handle)
+                .Err(_e) => {}
+            }
+            .Err(ShimError.missing("no datablock named ${std.text.fmt_quoted(name)} for this pointer"))
+        }
+        .AnyId => dpt_find_any_id(eng, name),
+        .SdnaType(expected) => {
+            .Err(ShimError.value("pointer to ${expected} cannot be resolved by string ${std.text.fmt_quoted(name)}"))
+        }
+        .ObjectData => {
+            let object_type = eng.value(source)?.int("type")
+            let code = dpt_object_data_code(object_type)?
+            dpt_find_code_by_name(eng, code, name)
+        }
+    }
+}
+
+priv fn dpt_find_code_by_name(eng: NativeEngine, code: str, name: str) -> Result<Handle, ShimError> {
+    let doc = eng.document()
+    let linked: Option<u64> = .None
+    for value in doc.ids(code) {
+        if value.id_name() != name {
+            continue
+        }
+        if value.ptr("id.lib") == 0u64 {
+            return eng.handle(Key.id(value.old))
+        }
+        if linked is .None {
+            linked = .Some(value.old)
+        }
+    }
+    if linked is .Some(old) {
+        return eng.handle(Key.id(old))
+    }
+    .Err(ShimError.missing("no ${code} datablock named ${std.text.fmt_quoted(name)}"))
+}
+
+priv fn dpt_find_any_id(eng: NativeEngine, name: str) -> Result<Handle, ShimError> {
+    let doc = eng.document()
+    let linked: Option<u64> = .None
+    let items = dpt_data_collections()
+    let ci = 0u64
+    while ci < items.len() {
+        let code = items[ci].1.clone()
+        ci += 1u64
+        for value in doc.ids(code) {
+            if value.id_name() != name {
+                continue
+            }
+            if value.ptr("id.lib") == 0u64 {
+                return eng.handle(Key.id(value.old))
+            }
+            if linked is .None {
+                linked = .Some(value.old)
+            }
+        }
+    }
+    if linked is .Some(old) {
+        return eng.handle(Key.id(old))
+    }
+    .Err(ShimError.missing("no datablock named ${std.text.fmt_quoted(name)}"))
+}
+
+priv fn dpt_collection_items_opt(eng: NativeEngine, h: Handle, key: str) -> Result<Option<Vec<Handle>>, ShimError> {
+    let ty = eng.value(h)?.ty_str()
+    if ty == "Scene" {
+        if key == "objects" {
+            return .Ok(.Some(dpt_scene_objects(eng, h)?))
+        }
+        if key == "view_layers" {
+            return .Ok(.Some(dpt_list_handles(eng, h, "view_layers")?))
+        }
+        if key == "markers" || key == "timeline_markers" {
+            return .Ok(.Some(dpt_list_handles(eng, h, "markers")?))
+        }
+        return .Ok(.None)
+    }
+    if ty == "Collection" || ty == "Group" {
+        if key == "objects" {
+            return .Ok(.Some(dpt_collection_objects(eng, h)?))
+        }
+        if key == "all_objects" {
+            let v = eng.value(h)?
+            return .Ok(.Some(dpt_collection_tree_objects(eng, v)?))
+        }
+        if key == "children" {
+            return .Ok(.Some(dpt_collection_children(eng, h)?))
+        }
+        return .Ok(.None)
+    }
+    if ty == "LayerCollection" {
+        if key == "children" {
+            return .Ok(.Some(dpt_list_handles(eng, h, "layer_collections")?))
+        }
+        return .Ok(.None)
+    }
+    if ty == "Object" || ty == "bPoseChannel" {
+        if key == "modifiers" && ty == "Object" {
+            return .Ok(.Some(dpt_list_handles(eng, h, "modifiers")?))
+        }
+        if key == "constraints" {
+            return .Ok(.Some(dpt_list_handles(eng, h, "constraints")?))
+        }
+        if ty == "Object" && key == "vertex_groups" {
+            let defbase = dpt_list_handles(eng, h, "defbase")?
+            if defbase.len() > 0u64 {
+                return .Ok(.Some(defbase))
+            }
+            let data_old: Option<u64> = {
+                let v = eng.value(h)?
+                match v.follow("data") {
+                    .Some(d) => {
+                        if d.ty == "Mesh" && d.field("vertex_group_names") is .Some(_) {
+                            .Some(d.old)
+                        } else {
+                            .None
+                        }
+                    }
+                    .None => .None,
+                }
+            }
+            if data_old is .Some(old) {
+                let mesh_h = eng.handle(Key.id(old))?
+                return .Ok(.Some(dpt_list_handles(eng, mesh_h, "vertex_group_names")?))
+            }
+            return .Ok(.Some(defbase))
+        }
+        if ty == "Object" && (key == "particles_systems" || key == "particlesystem") {
+            return .Ok(.Some(dpt_list_handles(eng, h, "particlesystem")?))
+        }
+        if ty == "Object" && key == "hooks" {
+            return .Ok(.Some(dpt_list_handles(eng, h, "hooks")?))
+        }
+        if ty == "Object" && key == "children" {
+            return .Ok(.Some(dpt_object_children(eng, h)?))
+        }
+        if ty == "Object" && key == "material_slots" {
+            return .Ok(.Some(dpt_material_slot_handles(eng, h)?))
+        }
+        return .Ok(.None)
+    }
+    if ty == "Mesh" || ty == "Curves" || ty == "Volume" || ty == "PointCloud" {
+        if key == "materials" {
+            return .Ok(.Some(dpt_material_slot_handles(eng, h)?))
+        }
+        if ty == "Mesh" && key == "vertex_group_names" {
+            return .Ok(.Some(dpt_list_handles(eng, h, "vertex_group_names")?))
+        }
+        return .Ok(.None)
+    }
+    if ty == "bNodeTree" {
+        if key == "nodes" || key == "links" || key == "inputs" || key == "outputs" {
+            return .Ok(.Some(dpt_list_handles(eng, h, key)?))
+        }
+        return .Ok(.None)
+    }
+    if ty == "bNode" {
+        if key == "inputs" || key == "outputs" {
+            return .Ok(.Some(dpt_list_handles(eng, h, key)?))
+        }
+        return .Ok(.None)
+    }
+    if ty == "bAction" {
+        if key == "fcurves" {
+            return .Ok(.Some(dpt_action_fcurves(eng, h)?))
+        }
+        if key == "slots" {
+            return .Ok(.Some(dpt_pointer_array_handles(eng, h, "slot_array", "slot_array_num")?))
+        }
+        if key == "layers" {
+            return .Ok(.Some(dpt_pointer_array_handles(eng, h, "layer_array", "layer_array_num")?))
+        }
+        if key == "strips" {
+            return .Ok(.Some(dpt_action_strips(eng, h)?))
+        }
+        if key == "channelbags" {
+            return .Ok(.Some(dpt_action_channelbags(eng, h)?))
+        }
+        return .Ok(.None)
+    }
+    if ty == "ActionLayer" {
+        if key == "strips" {
+            return .Ok(.Some(dpt_pointer_array_handles(eng, h, "strip_array", "strip_array_num")?))
+        }
+        return .Ok(.None)
+    }
+    if ty == "ActionStrip" {
+        if key == "channelbags" {
+            return .Ok(.Some(dpt_action_strip_channelbags(eng, h)?))
+        }
+        return .Ok(.None)
+    }
+    if ty == "ActionChannelBag" {
+        if key == "fcurves" {
+            return .Ok(.Some(dpt_pointer_array_handles(eng, h, "fcurve_array", "fcurve_array_num")?))
+        }
+        if key == "groups" {
+            return .Ok(.Some(dpt_pointer_array_handles(eng, h, "group_array", "group_array_num")?))
+        }
+        return .Ok(.None)
+    }
+    if ty == "FCurve" {
+        if key == "modifiers" {
+            return .Ok(.Some(dpt_list_handles(eng, h, "modifiers")?))
+        }
+        return .Ok(.None)
+    }
+    if ty == "AnimData" {
+        if key == "drivers" {
+            return .Ok(.Some(dpt_list_handles(eng, h, "drivers")?))
+        }
+        if key == "nla_tracks" {
+            return .Ok(.Some(dpt_list_handles(eng, h, "nla_tracks")?))
+        }
+        return .Ok(.None)
+    }
+    if ty == "NlaTrack" {
+        if key == "strips" {
+            return .Ok(.Some(dpt_list_handles(eng, h, "strips")?))
+        }
+        return .Ok(.None)
+    }
+    if ty == "NlaStrip" {
+        if key == "fcurves" || key == "modifiers" || key == "strips" {
+            return .Ok(.Some(dpt_list_handles(eng, h, key)?))
+        }
+        return .Ok(.None)
+    }
+    if ty == "bPose" {
+        if key == "bones" || key == "chanbase" {
+            return .Ok(.Some(dpt_list_handles(eng, h, "chanbase")?))
+        }
+        return .Ok(.None)
+    }
+    if ty == "bArmature" {
+        if key == "bonebase" {
+            return .Ok(.Some(dpt_list_handles(eng, h, "bonebase")?))
+        }
+        if key == "bones" || key == "edit_bones" {
+            return .Ok(.Some(dpt_all_bones(eng, h)?))
+        }
+        return .Ok(.None)
+    }
+    if ty == "Bone" {
+        if key == "childbase" || key == "children" {
+            return .Ok(.Some(dpt_list_handles(eng, h, "childbase")?))
+        }
+        return .Ok(.None)
+    }
+    if ty == "Key" {
+        if key == "key_blocks" || key == "block" {
+            return .Ok(.Some(dpt_list_handles(eng, h, "block")?))
+        }
+        return .Ok(.None)
+    }
+    .Ok(.None)
+}
+
+priv fn dpt_list_handles(eng: NativeEngine, h: Handle, field: str) -> Result<Vec<Handle>, ShimError> {
+    let value = eng.value(h)?
+    let owner = h.owner()
+    let out = Vec.new<Handle>()
+    let seen = Set.new<u64>()
+    for item in value.list(field) {
+        let old = item.old
+        if old == 0u64 || !seen.insert(old) {
+            continue
+        }
+        out.push(dpt_owned_data_handle(eng, owner, old)?)
+    }
+    .Ok(out)
+}
+
+priv fn dpt_owned_data_handle(eng: NativeEngine, owner: u64, old: u64) -> Result<Handle, ShimError> {
+    match eng.handle(Key.data(owner, old)) {
+        .Ok(handle) => return .Ok(handle)
+        .Err(_e) => {}
+    }
+    let found_opt = {
+        let doc = eng.document()
+        dpt_owner_of_data(doc, old)
+    }
+    if found_opt is .Some(found) {
+        match eng.handle(Key.data(found, old)) {
+            .Ok(handle) => return .Ok(handle)
+            .Err(_e) => {}
+        }
+    }
+    let is_id = {
+        let doc = eng.document()
+        doc.id_block_meta(old) is .Some(_)
+    }
+    if is_id {
+        return eng.handle(Key.id(old))
+    }
+    .Err(ShimError.missing("collection item ${dpt_hex_u64(old)} does not exist"))
+}
+
+priv fn dpt_pointer_array_handles(
+    eng: NativeEngine,
+    h: Handle,
+    field: str,
+    count_field: str,
+) -> Result<Vec<Handle>, ShimError> {
+    let value = eng.value(h)?
+    let owner = h.owner()
+    let out = Vec.new<Handle>()
+    let olds = dpt_pointer_values(value, field, count_field)
+    let i = 0u64
+    while i < olds.len() {
+        out.push(dpt_pointer_target_handle(eng, owner, olds[i])?)
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dpt_scene_objects(eng: NativeEngine, h: Handle) -> Result<Vec<Handle>, ShimError> {
+    let value = eng.value(h)?
+    let master = value.ptr("master_collection")
+    if master == 0u64 {
+        return .Ok(eng.items(Kind.Object))
+    }
+    let master_opt = value.get(master)
+    if master_opt is .Some(master_value) {
+        return dpt_collection_tree_objects(eng, master_value)
+    }
+    .Ok(Vec.new<Handle>())
+}
+
+priv fn dpt_collection_tree_objects(eng: NativeEngine, root: ba_blend.Value) -> Result<Vec<Handle>, ShimError> {
+    let seen_collections = Set.new<u64>()
+    let seen_objects = Set.new<u64>()
+    let out = Vec.new<Handle>()
+    let stack = Vec.new<ba_blend.Value>()
+    stack.push(root)
+    while stack.try_pop() is .Some(collection) {
+        let collection_old = collection.old
+        if !seen_collections.insert(collection_old) {
+            continue
+        }
+        for link in collection.list("gobject") {
+            let object = link.ptr("ob")
+            if object != 0u64 && seen_objects.insert(object) {
+                out.push(eng.handle(Key.id(object))?)
+            }
+        }
+        let children = Vec.new<ba_blend.Value>()
+        for link in collection.list("children") {
+            let child = link.ptr("collection")
+            if child != 0u64 {
+                match collection.get(child) {
+                    .Some(child_value) => children.push(child_value),
+                    .None => {}
+                }
+            }
+        }
+        let ci = children.len()
+        while ci > 0u64 {
+            ci -= 1u64
+            stack.push(children[ci])
+        }
+    }
+    .Ok(out)
+}
+
+priv fn dpt_collection_objects(eng: NativeEngine, h: Handle) -> Result<Vec<Handle>, ShimError> {
+    let value = eng.value(h)?
+    let data = eng.doc.collection_data(h.key, value)
+    let out = Vec.with_capacity<Handle>(data.objects.len())
+    let i = 0u64
+    while i < data.objects.len() {
+        let object = data.objects[i]
+        if object != 0u64 {
+            out.push(eng.handle(Key.id(object))?)
+        }
+        i += 1u64
+    }
+    let pending_opt = eng.transaction_pending_link
+    if pending_opt is .Some(pending) {
+        if pending.collection.old == h.old() && !data.objects.contains(pending.object) {
+            out.push(eng.handle(Key.id(pending.object))?)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn dpt_collection_children(eng: NativeEngine, h: Handle) -> Result<Vec<Handle>, ShimError> {
+    let value = eng.value(h)?
+    let data = eng.doc.collection_data(h.key, value)
+    let out = Vec.new<Handle>()
+    let seen = Set.new<u64>()
+    let i = 0u64
+    while i < data.children.len() {
+        let child = data.children[i].1
+        if child != 0u64 && seen.insert(child) {
+            out.push(eng.handle(Key.id(child))?)
+        }
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dpt_object_children(eng: NativeEngine, h: Handle) -> Result<Vec<Handle>, ShimError> {
+    let old = h.old()
+    let out = Vec.new<Handle>()
+    let doc = eng.document()
+    for value in doc.ids("OB") {
+        if value.ptr("parent") == old {
+            out.push(eng.handle(Key.id(value.old))?)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn dpt_material_slot_handles(eng: NativeEngine, h: Handle) -> Result<Vec<Handle>, ShimError> {
+    let slots = eng.material_slots(h)?
+    let out = Vec.new<Handle>()
+    let i = 0u64
+    while i < slots.len() {
+        let slot_opt = slots[i]
+        if slot_opt is .Some(handle) {
+            out.push(handle)
+        }
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dpt_select_material_slot(eng: NativeEngine, h: Handle, step: dpt_Step) -> Result<Option<Handle>, ShimError> {
+    let slots = eng.material_slots(h)?
+    match step {
+        .Index(index) => {
+            let resolved = dpt_resolve_index(index, slots.len())?
+            let picked = slots[resolved]
+            match picked {
+                .Some(handle) => .Ok(.Some(handle))
+                .None => .Ok(.None),
+            }
+        }
+        .Key(wanted) => {
+            let i = 0u64
+            while i < slots.len() {
+                let slot_opt = slots[i]
+                if slot_opt is .Some(slot) {
+                    if dpt_item_matches_name(eng, slot, wanted)? {
+                        return .Ok(.Some(slot))
+                    }
+                }
+                i += 1u64
+            }
+            .Ok(.None)
+        }
+        .Field(_) => .Err(ShimError.invalid("material_slots needs an index or key")),
+    }
+}
+
+priv fn dpt_action_fcurves(eng: NativeEngine, h: Handle) -> Result<Vec<Handle>, ShimError> {
+    let owner = h.owner()
+    let out = Vec.new<Handle>()
+    let seen = Set.new<Key>()
+    let curves = dpt_list_handles(eng, h, "curves")?
+    let ci = 0u64
+    while ci < curves.len() {
+        let handle = curves[ci]
+        if seen.insert(handle.key) {
+            out.push(handle)
+        }
+        ci += 1u64
+    }
+    let olds = Vec.new<u64>()
+    {
+        let doc = eng.document()
+        match doc.get(h.old()) {
+            .Some(action) => {
+                let layers = dpt_pointer_values(action, "layer_array", "layer_array_num")
+                let strip_data = dpt_pointer_values(
+                    action,
+                    "strip_keyframe_data_array",
+                    "strip_keyframe_data_array_num",
+                )
+                let li = 0u64
+                while li < layers.len() {
+                    let layer_old = layers[li]
+                    li += 1u64
+                    if action.get(layer_old) is .None {
+                        continue
+                    }
+                    let layer = match action.get(layer_old) {
+                        .Some(v) => v
+                        .None => continue,
+                    }
+                    let strips = dpt_pointer_values(layer, "strip_array", "strip_array_num")
+                    let si = 0u64
+                    while si < strips.len() {
+                        let strip_old = strips[si]
+                        si += 1u64
+                        if action.get(strip_old) is .None {
+                            continue
+                        }
+                        let strip = match action.get(strip_old) {
+                            .Some(v) => v
+                            .None => continue,
+                        }
+                        let data_index = strip.int("data_index")
+                        if data_index < 0i64 {
+                            continue
+                        }
+                        let index = data_index.to_u64()
+                        if index >= strip_data.len() {
+                            continue
+                        }
+                        let strip_data_old = strip_data[index]
+                        if action.get(strip_data_old) is .None {
+                            continue
+                        }
+                        let strip_data_value = match action.get(strip_data_old) {
+                            .Some(v) => v
+                            .None => continue,
+                        }
+                        let bags = dpt_pointer_values(
+                            strip_data_value,
+                            "channelbag_array",
+                            "channelbag_array_num",
+                        )
+                        let bi = 0u64
+                        while bi < bags.len() {
+                            let bag_old = bags[bi]
+                            bi += 1u64
+                            if action.get(bag_old) is .None {
+                                continue
+                            }
+                            let bag = match action.get(bag_old) {
+                                .Some(v) => v
+                                .None => continue,
+                            }
+                            let fcs = dpt_pointer_values(bag, "fcurve_array", "fcurve_array_num")
+                            let fi = 0u64
+                            while fi < fcs.len() {
+                                olds.push(fcs[fi])
+                                fi += 1u64
+                            }
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    let oi = 0u64
+    while oi < olds.len() {
+        let handle = dpt_owned_data_handle(eng, owner, olds[oi])?
+        if seen.insert(handle.key) {
+            out.push(handle)
+        }
+        oi += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dpt_action_strips(eng: NativeEngine, h: Handle) -> Result<Vec<Handle>, ShimError> {
+    let out = Vec.new<Handle>()
+    let seen = Set.new<Key>()
+    let layers = eng.collection_items(h, "layers")?
+    let li = 0u64
+    while li < layers.len() {
+        let layer = layers[li]
+        li += 1u64
+        let strips = eng.collection_items(layer, "strips")?
+        let si = 0u64
+        while si < strips.len() {
+            let strip = strips[si]
+            si += 1u64
+            if seen.insert(strip.key) {
+                out.push(strip)
+            }
+        }
+    }
+    .Ok(out)
+}
+
+priv fn dpt_action_channelbags(eng: NativeEngine, h: Handle) -> Result<Vec<Handle>, ShimError> {
+    let out = Vec.new<Handle>()
+    let seen = Set.new<Key>()
+    let strips = dpt_action_strips(eng, h)?
+    let si = 0u64
+    while si < strips.len() {
+        let strip = strips[si]
+        si += 1u64
+        let bags = eng.collection_items(strip, "channelbags")?
+        let bi = 0u64
+        while bi < bags.len() {
+            let bag = bags[bi]
+            bi += 1u64
+            if seen.insert(bag.key) {
+                out.push(bag)
+            }
+        }
+    }
+    .Ok(out)
+}
+
+priv fn dpt_action_strip_channelbags(eng: NativeEngine, h: Handle) -> Result<Vec<Handle>, ShimError> {
+    let action_old = h.owner()
+    let doc = eng.document()
+    let action_opt = doc.get(action_old)
+    if action_opt is .None {
+        return .Ok(Vec.new<Handle>())
+    }
+    let action = match action_opt {
+        .Some(a) => a
+        .None => return .Ok(Vec.new<Handle>()),
+    }
+    let strip = eng.value(h)?
+    let data_index = strip.int("data_index")
+    if data_index < 0i64 {
+        return .Ok(Vec.new<Handle>())
+    }
+    let index = data_index.to_u64()
+    let strip_data = dpt_pointer_values(
+        action,
+        "strip_keyframe_data_array",
+        "strip_keyframe_data_array_num",
+    )
+    if index >= strip_data.len() {
+        return .Ok(Vec.new<Handle>())
+    }
+    let strip_data_old = strip_data[index]
+    let strip_data_opt = action.get(strip_data_old)
+    if strip_data_opt is .None {
+        return .Ok(Vec.new<Handle>())
+    }
+    let strip_data_value = match strip_data_opt {
+        .Some(v) => v
+        .None => return .Ok(Vec.new<Handle>()),
+    }
+    let out = Vec.new<Handle>()
+    let olds = dpt_pointer_values(strip_data_value, "channelbag_array", "channelbag_array_num")
+    let i = 0u64
+    while i < olds.len() {
+        out.push(dpt_owned_data_handle(eng, action_old, olds[i])?)
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn dpt_all_bones(eng: NativeEngine, h: Handle) -> Result<Vec<Handle>, ShimError> {
+    let out = Vec.new<Handle>()
+    let seen = Set.new<Key>()
+    let stack = Vec.new<Handle>()
+    let base = eng.collection_items(h, "bonebase")?
+    let bi = base.len()
+    while bi > 0u64 {
+        bi -= 1u64
+        stack.push(base[bi])
+    }
+    while stack.try_pop() is .Some(bone) {
+        if !seen.insert(bone.key) {
+            continue
+        }
+        out.push(bone)
+        let children = eng.collection_items(bone, "childbase")?
+        let ci = children.len()
+        while ci > 0u64 {
+            ci -= 1u64
+            stack.push(children[ci])
+        }
+    }
+    .Ok(out)
+}
+
+priv fn dpt_components(path: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = path.len()
+    if n == 0u64 {
+        return out
+    }
+    let flavor = std.path.host_flavor()
+    let windows = flavor is std.path.PathFlavor.Windows
+    let i = 0u64
+    if windows {
+        let b0 = path.byte(0u64)
+        let b1: u8 = if n > 1u64 { path.byte(1u64) } else { 0u8 }
+        let sep0 = std.path.is_sep_in(flavor, b0)
+        let sep1 = std.path.is_sep_in(flavor, b1)
+        if sep0 && sep1 {
+            i = 2u64
+            let ss = i
+            while i < n && !std.path.is_sep_in(flavor, path.byte(i)) {
+                i += 1u64
+            }
+            let server = path[ss..i].clone()
+            if i < n && std.path.is_sep_in(flavor, path.byte(i)) {
+                i += 1u64
+            }
+            let shs = i
+            while i < n && !std.path.is_sep_in(flavor, path.byte(i)) {
+                i += 1u64
+            }
+            let share = path[shs..i].clone()
+            out.push("//${server}/${share}")
+            out.push("\\")
+            if i < n && std.path.is_sep_in(flavor, path.byte(i)) {
+                i += 1u64
+            }
+        } else if n >= 2u64 && b1 == 58u8
+            && ((b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8))
+        {
+            out.push(path[0u64..2u64].clone())
+            i = 2u64
+            if i < n && std.path.is_sep_in(flavor, path.byte(i)) {
+                out.push("\\")
+                i += 1u64
+            }
+        } else if sep0 {
+            out.push("\\")
+            i = 1u64
+        }
+    } else {
+        if path.byte(0u64) == 47u8 {
+            out.push("/")
+            i = 1u64
+        }
+    }
+    while i < n {
+        while i < n && std.path.is_sep_in(flavor, path.byte(i)) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && !std.path.is_sep_in(flavor, path.byte(i)) {
+            i += 1u64
+        }
+        let seg = path[start..i].clone()
+        if seg.len() == 0u64 || seg == "." {
+            continue
+        }
+        out.push(move seg)
+    }
+    out
+}
+
+priv fn dpt_is_rootish(c: str, windows: bool) -> bool {
+    if c == "/" || c == "\\" {
+        return true
+    }
+    if !windows {
+        return false
+    }
+    if c.len() >= 2u64 && c.byte(0u64) == 47u8 && c.byte(1u64) == 47u8 {
+        return true
+    }
+    c.len() == 2u64 && c.byte(1u64) == 58u8
+        && ((c.byte(0u64) >= 65u8 && c.byte(0u64) <= 90u8)
+            || (c.byte(0u64) >= 97u8 && c.byte(0u64) <= 122u8))
+}
+
+priv fn dpt_join_components(parts: Vec<str>, flavor: std.path.PathFlavor) -> str {
+    if parts.len() == 0u64 {
+        return ""
+    }
+    let windows = flavor is std.path.PathFlavor.Windows
+    if !windows {
+        if parts[0u64] == "/" {
+            if parts.len() == 1u64 {
+                return "/"
+            }
+            let rest = Vec.with_capacity<str>(parts.len() - 1u64)
+            let i = 1u64
+            while i < parts.len() {
+                rest.push(parts[i].clone())
+                i += 1u64
+            }
+            let joined = std.text.join(rest, "/")
+            return "/${joined}"
+        }
+        return std.text.join(parts, "/")
+    }
+    let out: str = ""
+    let i = 0u64
+    while i < parts.len() {
+        let comp = parts[i].clone()
+        if comp == "\\" {
+            if out.is_empty() {
+                out.push("\\")
+            } else {
+                let last = out.byte(out.len() - 1u64)
+                if last != 92u8 && last != 47u8 {
+                    out.push("\\")
+                }
+            }
+        } else if out.is_empty() {
+            out.push(comp)
+        } else if comp.len() >= 2u64 && comp.byte(0u64) == 47u8 && comp.byte(1u64) == 47u8 && out.len() == 0u64 {
+            out.push(comp)
+        } else {
+            let last = out.byte(out.len() - 1u64)
+            if last == 92u8 || last == 47u8 {
+                out.push(comp)
+            } else if last == 58u8 && out.len() == 2u64 {
+                out.push(comp)
+            } else {
+                out.push("\\")
+                out.push(comp)
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn dpt_clean_lexical_path(path: str) -> str {
+    let flavor = std.path.host_flavor()
+    let windows = flavor is std.path.PathFlavor.Windows
+    let comps = dpt_components(path)
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < comps.len() {
+        let comp = comps[i].clone()
+        if comp == ".." {
+            if out.len() == 0u64 {
+                out.push("..")
+            } else {
+                let last = out[out.len() - 1u64]
+                if dpt_is_rootish(last, windows) {
+                    out.push("..")
+                } else {
+                    out.truncate(out.len() - 1u64)
+                }
+            }
+        } else {
+            out.push(comp)
+        }
+        i += 1u64
+    }
+    dpt_join_components(out, flavor)
+}
+
+priv fn dpt_remap_blender_relative(
+    stored: str,
+    from_dir: str,
+    to_dir: str,
+) -> Option<str> {
+    if !stored.starts_with("//") {
+        return .None
+    }
+    let rel = stored[2u64..stored.len()].clone()
+    let joined = ba_core.path_join(from_dir, rel)
+    let abs = dpt_clean_lexical_path(joined)
+    let from_comps = dpt_components(to_dir)
+    let to_comps = dpt_components(abs)
+    let common = 0u64
+    while common < from_comps.len()
+        && common < to_comps.len()
+        && from_comps[common] == to_comps[common]
+    {
+        common += 1u64
+    }
+    if common == 0u64 {
+        return .Some(abs)
+    }
+    let parts = Vec.new<str>()
+    let i = common
+    while i < from_comps.len() {
+        parts.push("..")
+        i += 1u64
+    }
+    let j = common
+    while j < to_comps.len() {
+        parts.push(to_comps[j].clone())
+        j += 1u64
+    }
+    if parts.len() == 0u64 {
+        return .Some("//")
+    }
+    let joined_parts = std.text.join(parts, "/")
+    .Some("//${joined_parts}")
+}
+
+priv fn dpt_consider_edit(
+    mut edits: Vec<(Key, str, str)>,
+    key: Key,
+    field: str,
+    stored: str,
+    from_norm: str,
+    to_norm: str,
+) {
+    match dpt_remap_blender_relative(stored, from_norm, to_norm) {
+        .Some(remapped) => {
+            if remapped != stored {
+                edits.push((key, field.clone(), remapped))
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn dpt_resolve_external(raw: str, base_dir: Option<str>) -> Option<str> {
+    if raw.len() == 0u64 {
+        return .None
+    }
+    if raw.starts_with("//") {
+        let dir = match base_dir {
+            .Some(d) => d.clone()
+            .None => return .None,
+        }
+        let rel = raw[2u64..raw.len()].clone()
+        let joined = ba_core.path_join(dir, rel)
+        return .Some(dpt_clean_lexical_path(joined))
+    }
+    .Some(raw.clone())
+}
+/// Read an RNA path as JSON, matching the legacy ba_rna_get_json.
+pub fn NativeEngine.rna_get_json(eng: NativeEngine, path: str) -> Result<str, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let steps = dpt_parse_path(path)?
+    let leaf = dpt_resolve_leaf(eng, steps.view_of())?
+    match leaf {
+        .Handle(handle) => {
+            let value = dpt_handle_name_json(eng, handle)?
+            .Ok(ba_core.j_encode(value))
+        }
+        .Pointer(handle, key) => {
+            let value = dpt_pointer_name_json(eng, handle, key)?
+            .Ok(ba_core.j_encode(value))
+        }
+        .Property(handle, psteps) => {
+            let value = dpt_get_property_json(eng, handle, psteps.view_of())?
+            .Ok(ba_core.j_encode(value))
+        }
+        .DataProperty(name, rest) => {
+            let base = dpt_data_property_json(eng, name)?
+            let value = dpt_fold_get(move base, rest.view_of())?
+            .Ok(ba_core.j_encode(value))
+        }
+    }
+}
+
+/// Set an RNA path from JSON, matching the legacy ba_rna_set_any_json.
+pub fn NativeEngine.rna_set_any_json(
+    mut eng: NativeEngine,
+    path: str,
+    value_json: str,
+) -> Result<str, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let steps = dpt_parse_path(path)?
+    let value: std.json.Value = match ba_core.j_parse(value_json) {
+        .Ok(v) => v
+        .Err(error) => {
+            return .Err(ShimError.value("Invalid value_json: ${ba_core.Error.format(error)}"))
+        }
+    }
+    let leaf = dpt_resolve_leaf(eng, steps.view_of())?
+    let previous: std.json.Value = match eng.rna_get_json(path) {
+        .Ok(raw) => match ba_core.j_parse(raw) {
+            .Ok(v) => v
+            .Err(_e) => std.json.Value.Null,
+        }
+        .Err(_e) => std.json.Value.Null,
+    }
+    let written: std.json.Value = match leaf {
+        .Handle(_handle) => {
+            return .Err(ShimError.read_only("cannot assign to a datablock handle directly"))
+        }
+        .Pointer(handle, key) => {
+            let spec_opt = {
+                let v = eng.value(handle)?
+                dpt_pointer_write_spec(v, key)
+            }
+            if spec_opt is .Some(spec) {
+                match value.clone() {
+                    .Null => eng.set_ptr(handle, key, Option<Handle>.None)?
+                    .Str { value: name } => {
+                        let target = dpt_pointer_target_by_name(eng, handle, spec, name)?
+                        eng.set_ptr(handle, key, Option<Handle>.Some(target))?
+                    }
+                    _ => {
+                        return .Err(ShimError.value("pointer property '${key}' expects a datablock name or null"))
+                    }
+                }
+                value.clone()
+            } else {
+                eng.writable(handle)?
+                eng.check_driven(handle, key)?
+                let vcopy = value.clone()
+                eng.set_json(handle, key, move vcopy)?
+                value.clone()
+            }
+        }
+        .Property(handle, psteps) => {
+            eng.writable(handle)?
+            let relative = dpt_format_steps(psteps.view_of())
+            eng.check_driven(handle, relative)?
+            let fields_opt = dpt_steps_are_fields(psteps.view_of())
+            let matched = false
+            if fields_opt is .Some(key) {
+                let spec_opt = {
+                    let v = eng.value(handle)?
+                    dpt_pointer_write_spec(v, key)
+                }
+                if spec_opt is .Some(spec) {
+                    matched = true
+                    match value.clone() {
+                        .Null => eng.set_ptr(handle, key, Option<Handle>.None)?
+                        .Str { value: name } => {
+                            let target = dpt_pointer_target_by_name(eng, handle, spec, name)?
+                            eng.set_ptr(handle, key, Option<Handle>.Some(target))?
+                        }
+                        _ => {
+                            return .Err(ShimError.value("pointer property '${key}' expects a datablock name or null"))
+                        }
+                    }
+                }
+            }
+            if matched {
+                value.clone()
+            } else {
+                let vcopy = value.clone()
+                dpt_set_property_json(mut eng, handle, psteps.view_of(), move vcopy)?
+                value.clone()
+            }
+        }
+        .DataProperty(name, rest) => {
+            if rest.len() > 0u64 {
+                return .Err(ShimError.unsupported("cannot write nested data property '${name}'"))
+            }
+            let vcopy = value.clone()
+            dpt_set_data_property(mut eng, name, move vcopy)?
+            value.clone()
+        }
+    }
+    let after: std.json.Value = match eng.rna_get_json(path) {
+        .Ok(raw) => match ba_core.j_parse(raw) {
+            .Ok(v) => v
+            .Err(_e) => written.clone(),
+        }
+        .Err(_e) => written.clone(),
+    }
+    let changed = !ba_core.j_eq(previous, after)
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+    pairs.push(("ok", ba_core.j_bool(true)))
+    pairs.push(("previous", previous))
+    pairs.push(("value", after))
+    pairs.push(("changed", ba_core.j_bool(changed)))
+    .Ok(ba_core.j_encode(ba_core.j_obj(move pairs)))
+}
+
+pub fn NativeEngine.rna_set_f64(mut eng: NativeEngine, path: str, value: f64) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if !std.f64.is_finite(value) {
+        return .Err(ShimError.value("non-finite float value"))
+    }
+    let encoded = ba_core.j_encode(ba_core.j_f64(value))
+    eng.rna_set_any_json(path, encoded)?
+    .Ok(())
+}
+
+pub fn NativeEngine.rna_set_i32(mut eng: NativeEngine, path: str, value: i32) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let encoded = ba_core.j_encode(ba_core.j_i32(value))
+    eng.rna_set_any_json(path, encoded)?
+    .Ok(())
+}
+
+pub fn NativeEngine.rna_set_bool(mut eng: NativeEngine, path: str, value: bool) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let encoded: str = if value { "true" } else { "false" }
+    eng.rna_set_any_json(path, encoded)?
+    .Ok(())
+}
+
+pub fn NativeEngine.rna_set_str(mut eng: NativeEngine, path: str, value: str) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let encoded = ba_core.j_escape_str(value)
+    eng.rna_set_any_json(path, encoded)?
+    .Ok(())
+}
+
+pub fn NativeEngine.rna_set_f32_array(mut eng: NativeEngine, path: str, values: [f32]) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    for value in values {
+        if !std.f32.is_finite(value) {
+            return .Err(ShimError.value("non-finite float array value"))
+        }
+    }
+    let encoded = ba_core.j_encode(ba_core.j_f32_arr(values))
+    eng.rna_set_any_json(path, encoded)?
+    .Ok(())
+}
+
+/// Resolve a path to the datablock or owned record it names.
+pub fn NativeEngine.resolve(eng: NativeEngine, path: str) -> Result<Handle, ShimError> {
+    let steps = dpt_parse_path(path)?
+    let leaf = dpt_resolve_leaf(eng, steps.view_of())?
+    match leaf {
+        .Handle(handle) => .Ok(handle),
+        .Pointer(handle, key) => {
+            let target_opt = eng.ptr(handle, key)?
+            match target_opt {
+                .Some(h) => .Ok(h)
+                .None => .Err(ShimError.missing("pointer '${key}' in path '${path}' is null")),
+            }
+        }
+        .Property(_h, _s) => .Err(ShimError.missing("RNA path '${path}' does not name a handle")),
+        .DataProperty(_n, _r) => .Err(ShimError.missing("RNA path '${path}' does not name a handle")),
+    }
+}
+
+/// Follow a pointer property from a handle; a null pointer is None.
+pub fn NativeEngine.ptr(eng: NativeEngine, h: Handle, key: str) -> Result<Option<Handle>, ShimError> {
+    let value = eng.value(h)?
+    if value.ty == "bConstraint" && (key == "target" || key == "pole_target") {
+        let data_field: str = if key == "pole_target" { "poletar" } else { "tar" }
+        let data_old = value.ptr("data")
+        if data_old == 0u64 {
+            return .Ok(.None)
+        }
+        let data_handle = eng.handle(Key.data(h.owner(), data_old))?
+        let data_value = eng.value(data_handle)?
+        if data_value.field(data_field) is .None {
+            return .Ok(.None)
+        }
+        let address = data_value.ptr(data_field)
+        if address == 0u64 {
+            return .Ok(.None)
+        }
+        return .Ok(.Some(dpt_pointer_target_handle(eng, h.owner(), address)?))
+    }
+    if value.ty == "Object"
+        && (key == "receiver_collection" || key == "blocker_collection")
+        && value.field(key) is .None
+        && value.field("light_linking") is .Some(_)
+    {
+        let light_linking = value.ptr("light_linking")
+        if light_linking == 0u64 {
+            return .Ok(.None)
+        }
+        let link_handle = eng.handle(Key.data(h.owner(), light_linking))?
+        let link = eng.value(link_handle)?
+        let address = link.ptr(key)
+        if address == 0u64 {
+            return .Ok(.None)
+        }
+        return .Ok(.Some(dpt_pointer_target_handle(eng, h.owner(), address)?))
+    }
+    if value.ty == "ViewLayer" && key == "layer_collection" {
+        let collections = value.list("layer_collections")
+        if collections.len() == 0u64 {
+            return .Ok(.None)
+        }
+        let first = collections[0u64]
+        return .Ok(.Some(eng.handle(Key.data(h.owner(), first.old))?))
+    }
+    if value.ty == "ViewLayer" && key == "active_layer_collection" {
+        let addr = value.ptr("active_collection")
+        if addr != 0u64 {
+            return .Ok(.Some(dpt_pointer_target_handle(eng, h.owner(), addr)?))
+        }
+        let collections = value.list("layer_collections")
+        if collections.len() == 0u64 {
+            return .Ok(.None)
+        }
+        let first = collections[0u64]
+        return .Ok(.Some(eng.handle(Key.data(h.owner(), first.old))?))
+    }
+    let field_opt = dpt_pointer_field_name(value, key)
+    if field_opt is .None {
+        let ty = value.ty_str()
+        return .Err(ShimError.missing("${ty} has no pointer property '${key}'"))
+    }
+    let field = match field_opt {
+        .Some(f) => f
+        .None => return .Err(ShimError.missing("missing pointer property '${key}'")),
+    }
+    let address = value.ptr(field)
+    if address == 0u64 {
+        return .Ok(.None)
+    }
+    .Ok(.Some(dpt_pointer_target_handle(eng, h.owner(), address)?))
+}
+
+/// Set or clear a pointer property with type, cycle, linked and driver checks.
+pub fn NativeEngine.set_ptr(
+    mut eng: NativeEngine,
+    h: Handle,
+    key: str,
+    target: Option<Handle>,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let spec_opt = {
+        let value = eng.value(h)?
+        dpt_pointer_write_spec(value, key)
+    }
+    if spec_opt is .None {
+        let ty = eng.value(h)?.ty_str()
+        return .Err(ShimError.read_only("${ty}.${key} is not a writable pointer property"))
+    }
+    let spec = match spec_opt {
+        .Some(s) => s
+        .None => {
+            let ty = eng.value(h)?.ty_str()
+            return .Err(ShimError.read_only("${ty}.${key} is not a writable pointer property"))
+        }
+    }
+    eng.writable(h)?
+    eng.check_driven(h, key)?
+    let check_is_object_data = dpt_target_check_is_object_data(spec.check)
+    if target is .Some(t) {
+        eng.value(t)?
+        dpt_validate_pointer_target(eng, h, t, spec.check)?
+        if t.key == h.key {
+            return .Err(ShimError.value("a pointer cannot point at itself"))
+        }
+        if spec.parent_cycle && dpt_parent_would_cycle(eng, h, t)? {
+            return .Err(ShimError.value("pointer would create a parent cycle"))
+        }
+    }
+    let value_ty = eng.value(h)?.ty_str()
+    if target is .None && check_is_object_data && eng.value(h)?.int("type") != 0i64 {
+        return .Err(ShimError.value("only Empty objects may clear Object.data"))
+    }
+    let direct_collection = {
+        if value_ty != "Object" || !(key == "receiver_collection" || key == "blocker_collection") {
+            false
+        } else {
+            let v = eng.value(h)?
+            v.field(key) is .None
+        }
+    }
+    let constraint_data: Option<(Key, str)> = if value_ty == "bConstraint"
+        && (key == "target" || key == "pole_target")
+    {
+        let data_old = eng.value(h)?.ptr("data")
+        if data_old == 0u64 {
+            return .Err(ShimError.missing("constraint has no typed data"))
+        }
+        let data_field: str = if key == "pole_target" { "poletar" } else { "tar" }
+        Option<(Key, str)>.Some((Key.data(h.owner(), data_old), data_field))
+    } else {
+        Option<(Key, str)>.None
+    }
+    let new_mesh: Option<u64> = if value_ty == "Object" && key == "data" {
+        match target {
+            .Some(t) => {
+                if eng.value(t)?.ty == "Mesh" {
+                    Option<u64>.Some(t.old())
+                } else {
+                    Option<u64>.None
+                }
+            }
+            .None => Option<u64>.None,
+        }
+    } else {
+        Option<u64>.None
+    }
+    let key_owner = h.key
+    let address: u64 = match target {
+        .Some(t) => t.old()
+        .None => 0u64,
+    }
+    if constraint_data is .Some(pair) {
+        let data_key = pair.0
+        let data_field2 = pair.1
+        return eng.edit { mut e => e.ptr(data_key, data_field2, address) }
+    }
+    if direct_collection {
+        let owner = h.owner()
+        let field = key.clone()
+        return eng.edit { mut e => {
+            let light_linking = e.value(key_owner)?.ptr("light_linking")
+            let link_key: Key = if light_linking == 0u64 {
+                if address == 0u64 {
+                    return .Ok(())
+                }
+                let link = e.add(owner, "LightLinking", 1u64)?
+                e.ptr(key_owner, "light_linking", link.old)?
+                link
+            } else {
+                Key.data(owner, light_linking)
+            }
+            e.ptr(link_key, field, address)
+        }}
+    }
+    let field = spec.field.clone()
+    let old_address = eng.value(h)?.ptr(field)
+    let update_object_data_users = check_is_object_data && old_address != address
+    let preserve_plan = value_ty == "Scene" && key == "camera"
+    let reset_parent = value_ty == "Object" && key == "parent"
+    let e = eng.begin_edit()
+    e.ptr(key_owner, field, address)?
+    if reset_parent {
+        let has_parentinv = false
+        let old_partype: Option<i64> = .None
+        let has_parsubstr = false
+        match e.value(key_owner) {
+            .Ok(value) => {
+                has_parentinv = value.field("parentinv") is .Some(_)
+                if value.field("partype") is .Some(_) {
+                    old_partype = Option<i64>.Some(value.int("partype"))
+                }
+                has_parsubstr = value.field("parsubstr") is .Some(_)
+            }
+            .Err(_e) => {}
+        }
+        if has_parentinv {
+            let ident4: [f32; 16] = [
+                1.0f32, 0.0f32, 0.0f32, 0.0f32,
+                0.0f32, 1.0f32, 0.0f32, 0.0f32,
+                0.0f32, 0.0f32, 1.0f32, 0.0f32,
+                0.0f32, 0.0f32, 0.0f32, 1.0f32,
+            ]
+            e.floats(key_owner, "parentinv", ident4)?
+        }
+        if old_partype is .Some(old) {
+            // PAROBJECT = 0; preserve any high bits, matching properties.rs parent_type MaskedEnum("partype", 15, ...).
+            e.int(key_owner, "partype", old & ~15i64)?
+        }
+        if has_parsubstr {
+            e.string(key_owner, "parsubstr", "")?
+        }
+    }
+    if update_object_data_users {
+        if old_address != 0u64 {
+            let old_key = Key.id(old_address)
+            let old_us_opt: Option<i64> = .None
+            match e.value(old_key) {
+                .Ok(old_val) => {
+                    if old_val.field("id.us") is .Some(_) {
+                        let min_us: i64 = if (old_val.int("id.flag") & 512i64) != 0i64 { 1i64 } else { 0i64 }
+                        let next_us = std.num.max(
+                            std.i64.saturating_sub(old_val.int("id.us"), 1i64),
+                            min_us,
+                        )
+                        old_us_opt = Option<i64>.Some(next_us)
+                    }
+                }
+                .Err(_e) => {}
+            }
+            if old_us_opt is .Some(us) {
+                e.int(old_key, "id.us", us)?
+            }
+        }
+        if address != 0u64 {
+            let new_key = Key.id(address)
+            let new_us_opt: Option<i64> = .None
+            match e.value(new_key) {
+                .Ok(new_val) => {
+                    if new_val.field("id.us") is .Some(_) {
+                        let next_us = std.i64.saturating_add(new_val.int("id.us"), 1i64)
+                        new_us_opt = Option<i64>.Some(next_us)
+                    }
+                }
+                .Err(_e) => {}
+            }
+            if new_us_opt is .Some(us) {
+                e.int(new_key, "id.us", us)?
+            }
+        }
+    }
+    if new_mesh is .Some(mesh_id) {
+        sync_object_to_mesh(mut e, key_owner.old, mesh_id)?
+    }
+    let fin = e.finish_meta()?
+    eng.apply_finished_edit(move fin, false, preserve_plan)?
+    if value_ty == "bNode" && key == "node_tree" && target is .Some(_) {
+        eng.sync_group_node_sockets(h, target)?
+    }
+    .Ok(())
+}
+
+/// List the handles in a collection property, including nested lists and
+/// pointer arrays (objects, collections, nodes, sockets, modifiers, F-Curves).
+pub fn NativeEngine.collection_items(eng: NativeEngine, h: Handle, key: str) -> Result<Vec<Handle>, ShimError> {
+    let ty = eng.value(h)?.ty_str()
+    let items_opt = dpt_collection_items_opt(eng, h, key)?
+    match items_opt {
+        .Some(items) => .Ok(items)
+        .None => .Err(ShimError.missing("${ty} has no collection property '${key}'")),
+    }
+}
+
+pub fn NativeEngine.use_autopack(eng: NativeEngine) -> bool {
+    dpt_use_autopack(eng)
+}
+
+pub fn NativeEngine.set_use_autopack(mut eng: NativeEngine, enabled: bool) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    dpt_set_use_autopack(mut eng, enabled)
+}
+
+/// Remap every `//...` Blender-relative filepath stored in datablocks from `from_dir`
+/// to `to_dir` (`BLO_WRITE_PATH_REMAP_RELATIVE` parity for Save-As / Save-Copy).
+pub fn NativeEngine.remap_relative_paths(
+    mut eng: NativeEngine,
+    from_dir: str,
+    to_dir: str,
+) -> Result<u64, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let from_norm = dpt_clean_lexical_path(from_dir)
+    let to_norm = dpt_clean_lexical_path(to_dir)
+    if from_norm.len() == 0u64 || to_norm.len() == 0u64 || from_norm == to_norm {
+        return .Ok(0u64)
+    }
+    let edits = Vec.new<(Key, str, str)>()
+    {
+        let file = eng.document()
+        for im in file.ids("IM") {
+            if im.ptr("id.lib") != 0u64 {
+                continue
+            }
+            let owner = im.old
+            if im.field("filepath") is .Some(_) {
+                let stored = im.string("filepath")
+                dpt_consider_edit(mut edits, Key.id(owner), "filepath", stored, from_norm, to_norm)
+            } else if im.field("name") is .Some(_) {
+                let stored = im.string("name")
+                dpt_consider_edit(mut edits, Key.id(owner), "name", stored, from_norm, to_norm)
+            }
+            for pf in im.list("packedfiles") {
+                if pf.field("filepath") is .Some(_) {
+                    let stored = pf.string("filepath")
+                    dpt_consider_edit(
+                        mut edits,
+                        Key.data(owner, pf.old),
+                        "filepath",
+                        stored,
+                        from_norm,
+                        to_norm,
+                    )
+                }
+            }
+        }
+        for code in ["VO", "VF", "SO", "CF", "TX"] {
+            for id in file.ids(code) {
+                if id.ptr("id.lib") != 0u64 {
+                    continue
+                }
+                if id.field("filepath") is .Some(_) {
+                    let stored = id.string("filepath")
+                    dpt_consider_edit(mut edits, Key.id(id.old), "filepath", stored, from_norm, to_norm)
+                }
+            }
+        }
+        for mc in file.ids("MC") {
+            if mc.ptr("id.lib") != 0u64 {
+                continue
+            }
+            if mc.field("filepath") is .Some(_) {
+                let stored = mc.string("filepath")
+                dpt_consider_edit(mut edits, Key.id(mc.old), "filepath", stored, from_norm, to_norm)
+            } else if mc.field("name") is .Some(_) {
+                let stored = mc.string("name")
+                dpt_consider_edit(mut edits, Key.id(mc.old), "name", stored, from_norm, to_norm)
+            }
+        }
+        for li in file.ids("LI") {
+            if li.field("filepath") is .Some(_) {
+                let stored = li.string("filepath")
+                dpt_consider_edit(mut edits, Key.id(li.old), "filepath", stored, from_norm, to_norm)
+            }
+            if li.field("name") is .Some(_) {
+                let stored = li.string("name")
+                dpt_consider_edit(mut edits, Key.id(li.old), "name", stored, from_norm, to_norm)
+            }
+        }
+        for sc in file.ids("SC") {
+            if sc.ptr("id.lib") != 0u64 {
+                continue
+            }
+            if sc.field("r.pic") is .Some(_) {
+                let stored = sc.string("r.pic")
+                dpt_consider_edit(mut edits, Key.id(sc.old), "r.pic", stored, from_norm, to_norm)
+            }
+        }
+        for ob in file.ids("OB") {
+            if ob.ptr("id.lib") != 0u64 {
+                continue
+            }
+            let owner = ob.old
+            for md in ob.list("modifiers") {
+                if md.field("filepath") is .Some(_) {
+                    let stored = md.string("filepath")
+                    dpt_consider_edit(
+                        mut edits,
+                        Key.data(owner, md.old),
+                        "filepath",
+                        stored,
+                        from_norm,
+                        to_norm,
+                    )
+                }
+                match md.follow("domain") {
+                    .Some(domain) => {
+                        if domain.field("cache_directory") is .Some(_) {
+                            let stored = domain.string("cache_directory")
+                            dpt_consider_edit(
+                                mut edits,
+                                Key.data(owner, domain.old),
+                                "cache_directory",
+                                stored,
+                                from_norm,
+                                to_norm,
+                            )
+                        }
+                    }
+                    .None => {}
+                }
+                match md.follow("point_cache") {
+                    .Some(pc) => {
+                        if pc.field("filepath") is .Some(_) {
+                            let stored = pc.string("filepath")
+                            dpt_consider_edit(
+                                mut edits,
+                                Key.data(owner, pc.old),
+                                "filepath",
+                                stored,
+                                from_norm,
+                                to_norm,
+                            )
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    if edits.len() == 0u64 {
+        return .Ok(0u64)
+    }
+    let count = edits.len()
+    eng.edit { mut e => {
+        let i = 0u64
+        while i < edits.len() {
+            let key = edits[i].0
+            let field = edits[i].1.clone()
+            let value = edits[i].2.clone()
+            let cap_opt: Option<u64> = {
+                match e.value(key) {
+                    .Ok(v) => match v.field(field) {
+                        .Some(f) => Option<u64>.Some(f.data.len()),
+                        .None => Option<u64>.None,
+                    },
+                    .Err(_e) => Option<u64>.None,
+                }
+            }
+            let cap: u64 = match cap_opt {
+                .Some(c) => c
+                .None => 0u64,
+            }
+            if cap > 1u64 && value.len() < cap {
+                e.string(key, field, value)?
+            }
+            i += 1u64
+        }
+        .Ok(())
+    }}?
+    .Ok(count)
+}
+
+/// Pack all external unpacked files (images, fonts, sounds) into the document
+/// when `D.use_autopack` (`G_FILE_AUTOPACK`) is enabled.
+pub fn NativeEngine.pack_all_external(mut eng: NativeEngine) -> Result<u64, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let doc_path = eng.doc.path.clone()
+    let base_dir: Option<str> = match ba_core.path_parent(doc_path) {
+        .Some(p) => {
+            if p.len() > 0u64 {
+                Option<str>.Some(p)
+            } else {
+                Option<str>.None
+            }
+        }
+        .None => Option<str>.None,
+    }
+    let packed = 0u64
+    let image_handles = eng.items(Kind.Image)
+    let ii = 0u64
+    while ii < image_handles.len() {
+        let handle = image_handles[ii]
+        ii += 1u64
+        let packed_opt = eng.image_packed_bytes(handle)?
+        if packed_opt is .Some(_) {
+            continue
+        }
+        let source: i64 = 0i64
+        let filepath: str = ""
+        let is_linked = false
+        {
+            let v = eng.value(handle)?
+            if v.field("filepath") is .Some(_) {
+                filepath = v.string("filepath")
+            } else {
+                filepath = v.string("name")
+            }
+            source = v.int("source")
+            is_linked = v.ptr("id.lib") != 0u64
+        }
+        if is_linked || source == 4i64 || filepath.len() == 0u64 {
+            continue
+        }
+        let disk_opt = dpt_resolve_external(filepath, base_dir)
+        if disk_opt is .None {
+            continue
+        }
+        let disk_path = match disk_opt {
+            .Some(p) => p
+            .None => continue,
+        }
+        let read_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(disk_path)
+        let bytes = match read_res {
+            .Ok(b) => b
+            .Err(_e) => continue,
+        }
+        eng.set_image_packed_bytes(handle, bytes.view_of())?
+        packed += 1u64
+    }
+    let generic_packs = Vec.new<(u64, Vec<u8>)>()
+    {
+        let file = eng.document()
+        for code in ["VF", "SO"] {
+            for id in file.ids(code) {
+                if id.ptr("id.lib") != 0u64 || id.ptr("packedfile") != 0u64 {
+                    continue
+                }
+                let fp = id.string("filepath")
+                let disk_opt = dpt_resolve_external(fp, base_dir)
+                if disk_opt is .None {
+                    continue
+                }
+                let disk_path = match disk_opt {
+                    .Some(p) => p
+                    .None => continue,
+                }
+                let read_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(disk_path)
+                match read_res {
+                    .Ok(bytes) => {
+                        if bytes.len() <= std.i32.MAX.to_u64() {
+                            generic_packs.push((id.old, bytes))
+                        }
+                    }
+                    .Err(_e) => {}
+                }
+            }
+        }
+    }
+    if generic_packs.len() > 0u64 {
+        let count = generic_packs.len()
+        eng.edit { mut e => {
+            let i = 0u64
+            while i < generic_packs.len() {
+                let owner = generic_packs[i].0
+                let bytes = generic_packs[i].1.clone()
+                let raw_old: u64 = if bytes.len() == 0u64 {
+                    0u64
+                } else {
+                    let raw_key = e.raw(owner, bytes.view_of())?
+                    raw_key.old
+                }
+                let pf = e.add(owner, "PackedFile", 1u64)?
+                e.int(pf, "size", bytes.len().to_i64())?
+                e.int(pf, "seek", 0i64)?
+                e.ptr(pf, "data", raw_old)?
+                e.ptr(Key.id(owner), "packedfile", pf.old)?
+                i += 1u64
+            }
+            .Ok(())
+        }}?
+        packed += count
+    }
+    .Ok(packed)
+}

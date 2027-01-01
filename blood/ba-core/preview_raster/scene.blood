@@ -1,0 +1,1174 @@
+/// Contiguous, cached, instanceable preview geometry.
+namespace ba_core.preview_raster
+
+/// Content-addressed (or unique monotonic) identity for a `PreparedMesh`.
+@derive(Copy, Eq, Hash, Show)
+pub struct MeshKey {
+    pub hash: [u8; 32] = [0u8; 32]
+}
+
+pub fn MeshKey.new(h: [u8; 32]) -> MeshKey {
+    MeshKey { hash: h }
+}
+
+/// Convert to the shared scene-graph hash key for `Map`/`Set` lookups.
+pub fn MeshKey.to_key(k: MeshKey) -> ba_scene_graph.HashKey32 {
+    ba_scene_graph.h_to_key(k.hash)
+}
+
+/// Rebuild a `MeshKey` from a shared scene-graph hash key.
+pub fn MeshKey.from_key(key: ba_scene_graph.HashKey32) -> MeshKey {
+    MeshKey { hash: ba_scene_graph.key_to_h(key) }
+}
+
+/// Allocate a process-unique key for an ephemeral `bmesh::Mesh` without hashing its buffers.
+pub fn MeshKey.fresh_bmesh() -> MeshKey {
+    let id = std.sync.next_unique_id()
+    let bytes: [u8; 32] = [0u8; 32]
+    let tag: [u8; 16] = [66u8, 65u8, 75u8, 85u8, 95u8, 80u8, 77u8, 69u8, 83u8, 72u8, 95u8, 66u8, 77u8, 69u8, 83u8, 72u8]
+    let i = 0u64
+    while i < 16u64 {
+        bytes[i] = tag[i]
+        i = i + 1u64
+    }
+    ba_core.store_u64_le(mut bytes, 16u64, id)
+    MeshKey { hash: bytes }
+}
+
+/// Authored polygon edge opposite vertex 0 (edge `1 -> 2`).
+pub const TRI_WIRE_0: u8 = 1u8
+/// Authored polygon edge opposite vertex 1 (edge `2 -> 0`).
+pub const TRI_WIRE_1: u8 = 2u8
+/// Authored polygon edge opposite vertex 2 (edge `0 -> 1`).
+pub const TRI_WIRE_2: u8 = 4u8
+/// Authored face smooth-shading flag.
+pub const TRI_SMOOTH: u8 = 8u8
+/// All three authored polygon edges.
+pub const TRI_WIRE_ALL: u8 = 7u8
+
+/// Fixed-point scale for deterministic normal accumulation.
+/// 30 fractional bits exceed `f32`'s 24-bit significand while allowing
+/// billions of incident faces per vertex without overflowing `i64`.
+priv const PRS_NORMAL_FP_SCALE: f64 = 1073741824.0
+priv const PRS_PAR_NORMAL_THRESHOLD: u64 = 8192u64
+
+/// Validated, triangulated, contiguous mesh ready for CPU or GPU preview
+/// rasterization. Normals are computed eagerly and cached.
+pub struct PreparedMesh {
+    pub key: MeshKey = MeshKey {}
+    pub positions: Vec<[f32; 3]> = []
+    pub indices: Vec<[u32; 3]> = []
+    pub tri_flags: Vec<u8> = []
+    pub has_smooth: bool = false
+    pub has_flat: bool = false
+    pub bounds_min: math.Vec3 = math.Vec3.ZERO
+    pub bounds_max: math.Vec3 = math.Vec3.ZERO
+    pub smooth_normals: Vec<[f32; 3]> = []
+    pub face_normals: Vec<[f32; 3]> = []
+}
+
+/// One placed instance of a `PreparedMesh` in world space.
+pub struct Instance {
+    /// Index into `PreparedScene::meshes`.
+    pub mesh_idx: u64 = 0u64
+    /// Key of the referenced mesh.
+    pub mesh_key: MeshKey = MeshKey {}
+    /// Local-to-world transform.
+    pub transform: math.Mat4 = math.Mat4.IDENTITY
+    /// `true` when `det(transform.3x3) < 0`.
+    pub flipped: bool = false
+}
+
+pub fn Instance.new(mesh_idx: u64, mesh_key: MeshKey, transform: math.Mat4, flipped: bool) -> Instance {
+    Instance { mesh_idx, mesh_key, transform, flipped }
+}
+
+/// A bulk cloud of instances of one `PreparedMesh` prototype.
+pub struct InstanceCloud {
+    pub key: MeshKey = MeshKey {}
+    pub mesh: PreparedMesh = PreparedMesh {}
+    /// Local-to-world transform of the owning cloud entity.
+    pub parent: math.Mat4 = math.Mat4.IDENTITY
+    /// Local-space row-major 3x4 affine matrices, one per instance.
+    pub transforms: Vec<[f32; 12]> = []
+    /// Optional linear RGBA per instance.
+    pub colors: Option<Vec<[f32; 4]>> = .None
+}
+
+/// A native point cloud rendered as analytic ray-sphere splats.
+pub struct PointCloud {
+    pub key: MeshKey = MeshKey {}
+    pub parent: math.Mat4 = math.Mat4.IDENTITY
+    /// Local-space `[x, y, z, radius]` per point. Points with `radius <= 0.0` are skipped.
+    pub points: Vec<[f32; 4]> = []
+    /// Optional linear RGBA per point; `None` uses `Settings::clay`.
+    pub colors: Option<Vec<[f32; 4]>> = .None
+}
+
+/// A set of instanced `PreparedMesh` objects ready to render.
+pub struct PreparedScene {
+    /// Deduplicated meshes referenced by `instances`.
+    pub meshes: Vec<PreparedMesh> = []
+    /// Key-to-index lookup for `meshes`.
+    pub mesh_lookup: Map<ba_scene_graph.HashKey32, u64> = Map.new()
+    pub instances: Vec<Instance> = []
+    pub instance_clouds: Vec<InstanceCloud> = []
+    pub point_clouds: Vec<PointCloud> = []
+}
+
+pub fn PreparedScene.new() -> PreparedScene {
+    PreparedScene {
+        meshes: Vec.new(),
+        mesh_lookup: Map.new(),
+        instances: Vec.new(),
+        instance_clouds: Vec.new(),
+        point_clouds: Vec.new(),
+    }
+}
+
+pub fn PreparedScene.default() -> PreparedScene {
+    PreparedScene.new()
+}
+
+/// Add a mesh to the scene's mesh table, reusing an identical key when present.
+pub fn PreparedScene.add_mesh(mut s: PreparedScene, move mesh: PreparedMesh) -> u64 {
+    let k = mesh.key.to_key()
+    let existing = s.mesh_lookup.lookup(k)
+    if existing is .Some(idx) {
+        return idx
+    }
+    let idx = s.meshes.len()
+    s.meshes.push(move mesh)
+    s.mesh_lookup.insert(k, idx)
+    idx
+}
+
+/// Look up a mesh index by key.
+pub fn PreparedScene.find_mesh(s: PreparedScene, key: MeshKey) -> Option<u64> {
+    s.mesh_lookup.lookup(key.to_key())
+}
+
+/// Add an instance referring to an existing mesh table entry.
+pub fn PreparedScene.add_instance_at(mut s: PreparedScene, mesh_idx: u64, transform: math.Mat4, flipped: bool) -> Option<u64> {
+    if mesh_idx >= s.meshes.len() {
+        return .None
+    }
+    let key = s.meshes[mesh_idx].key
+    let idx = s.instances.len()
+    s.instances.push(Instance { mesh_idx, mesh_key: key, transform, flipped })
+    .Some(idx)
+}
+
+/// Add a mesh and one identity-transformed instance in one call.
+pub fn PreparedScene.from_mesh(move mesh: PreparedMesh) -> PreparedScene {
+    let s = PreparedScene.new()
+    let idx = s.add_mesh(move mesh)
+    let key = s.meshes[idx].key
+    s.instances.push(Instance { mesh_idx: idx, mesh_key: key, transform: math.Mat4.IDENTITY, flipped: false })
+    s
+}
+
+/// Add a mesh (deduplicated by key) and an instance using it.
+pub fn PreparedScene.add_instance(mut s: PreparedScene, move mesh: PreparedMesh, transform: math.Mat4, flipped: bool) -> u64 {
+    let idx = s.add_mesh(move mesh)
+    let key = s.meshes[idx].key
+    let inst_idx = s.instances.len()
+    s.instances.push(Instance { mesh_idx: idx, mesh_key: key, transform, flipped })
+    inst_idx
+}
+
+/// Add an instance for a mesh already registered under `key`.
+pub fn PreparedScene.add_instance_key(mut s: PreparedScene, key: MeshKey, transform: math.Mat4, flipped: bool) -> Option<u64> {
+    let .Some(idx) = s.find_mesh(key) else {
+        return .None
+    }
+    let inst_idx = s.instances.len()
+    s.instances.push(Instance { mesh_idx: idx, mesh_key: key, transform, flipped })
+    .Some(inst_idx)
+}
+
+/// Total number of point-cloud points in the scene.
+pub fn PreparedScene.point_count(s: PreparedScene) -> u64 {
+    let total = 0u64
+    for c in s.point_clouds {
+        total = ba_core.sat_add_u64(total, c.points.len())
+    }
+    total
+}
+
+/// Total number of instanced triangles in the scene.
+pub fn PreparedScene.triangle_count(s: PreparedScene) -> u64 {
+    let instanced = 0u64
+    for inst in s.instances {
+        if inst.mesh_idx < s.meshes.len() {
+            instanced = ba_core.sat_add_u64(instanced, s.meshes[inst.mesh_idx].indices.len())
+        }
+    }
+    let clouds = 0u64
+    for c in s.instance_clouds {
+        let tris = c.mesh.indices.len()
+        if c.transforms.len() > 0u64 && tris > 0u64 {
+            let prod = match ba_core.checked_mul_u64(tris, c.transforms.len()) {
+                .Some(v) => v
+                .None => std.u64.MAX
+            }
+            clouds = ba_core.sat_add_u64(clouds, prod)
+        }
+    }
+    ba_core.sat_add_u64(instanced, clouds)
+}
+
+/// Convert a local-space row-major 3x4 affine matrix to a column-major `Mat4`.
+pub fn prs_affine_row_major_to_mat4(m: [f32; 12]) -> math.Mat4 {
+    math.Mat4.from_cols(
+        math.Vec4.new(m[0], m[4], m[8], 0.0f32),
+        math.Vec4.new(m[1], m[5], m[9], 0.0f32),
+        math.Vec4.new(m[2], m[6], m[10], 0.0f32),
+        math.Vec4.new(m[3], m[7], m[11], 1.0f32),
+    )
+}
+
+pub fn prs_vec3_to_arr(v: math.Vec3) -> [f32; 3] {
+    [v.x, v.y, v.z]
+}
+
+pub fn prs_vec3_from_arr(a: [f32; 3]) -> math.Vec3 {
+    math.Vec3.new(a[0], a[1], a[2])
+}
+
+/// Cached flat-shaded unit octahedron used for native point clouds.
+pub fn unit_octahedron_mesh() -> PreparedMesh {
+    let positions: Vec<[f32; 3]> = Vec.with_capacity(6u64)
+    positions.push([1.0f32, 0.0f32, 0.0f32])
+    positions.push([-1.0f32, 0.0f32, 0.0f32])
+    positions.push([0.0f32, 1.0f32, 0.0f32])
+    positions.push([0.0f32, -1.0f32, 0.0f32])
+    positions.push([0.0f32, 0.0f32, 1.0f32])
+    positions.push([0.0f32, 0.0f32, -1.0f32])
+    let indices: Vec<[u32; 3]> = Vec.with_capacity(8u64)
+    indices.push([0u32, 2u32, 4u32])
+    indices.push([0u32, 4u32, 3u32])
+    indices.push([1u32, 4u32, 2u32])
+    indices.push([1u32, 3u32, 4u32])
+    indices.push([0u32, 5u32, 2u32])
+    indices.push([0u32, 3u32, 5u32])
+    indices.push([1u32, 2u32, 5u32])
+    indices.push([1u32, 5u32, 3u32])
+    let tri_flags: Vec<u8> = Vec.with_capacity(8u64)
+    let fi = 0u64
+    while fi < 8u64 {
+        tri_flags.push(TRI_WIRE_ALL)
+        fi = fi + 1u64
+    }
+    let key = MeshKey.new(ba_core.blake3_32(b"BAKU_PMESH_OCTAHEDRON_V1"))
+    prs_finish_mesh(key, move positions, move indices, move tri_flags, false, true, math.Vec3.splat(-1.0f32), math.Vec3.splat(1.0f32))
+}
+
+/// Exact Blender-compatible quad diagonal test.
+pub fn prs_quad_flip(p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3]) -> bool {
+    let origin = math.DVec3.new(p0[0].to_f64(), p0[1].to_f64(), p0[2].to_f64())
+    let b = math.DVec3.new(p1[0].to_f64(), p1[1].to_f64(), p1[2].to_f64()).sub(origin)
+    let c = math.DVec3.new(p2[0].to_f64(), p2[1].to_f64(), p2[2].to_f64()).sub(origin)
+    let d = math.DVec3.new(p3[0].to_f64(), p3[1].to_f64(), p3[2].to_f64()).sub(origin)
+    let left = b.cross(c)
+    let right = c.cross(d)
+    if left.dot(right) < 0.0f64 {
+        return true
+    }
+    let left_zero = left.x == 0.0f64 && left.y == 0.0f64 && left.z == 0.0f64
+    let right_zero = right.x == 0.0f64 && right.y == 0.0f64 && right.z == 0.0f64
+    if left_zero || right_zero {
+        let lhs = b.cross(d).dot(c.sub(b).cross(d.sub(b)))
+        if lhs > 0.0f64 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn prs_is_adjacent_corner(u: u64, v: u64, count: u64) -> bool {
+    ((u + 1u64) % count) == v || ((v + 1u64) % count) == u
+}
+
+pub fn prs_ngon_tri_wire_flags(tri: [u64; 3], count: u64) -> u8 {
+    let flags = 0u8
+    if prs_is_adjacent_corner(tri[1], tri[2], count) {
+        flags = flags | TRI_WIRE_0
+    }
+    if prs_is_adjacent_corner(tri[2], tri[0], count) {
+        flags = flags | TRI_WIRE_1
+    }
+    if prs_is_adjacent_corner(tri[0], tri[1], count) {
+        flags = flags | TRI_WIRE_2
+    }
+    flags
+}
+
+/// Validate a single `bmesh::Face` without allocating a set per face.
+pub fn prs_validate_face(f: ba_core.bmesh.Face, vert_count: u64, mut scratch: Set<u64>) -> bool {
+    let count = f.corners.len()
+    if count < 3u64 {
+        return false
+    }
+    if count == 3u64 {
+        let c0 = f.corners[0u64]
+        let c1 = f.corners[1u64]
+        let c2 = f.corners[2u64]
+        let v0 = c0.vertex
+        let v1 = c1.vertex
+        let v2 = c2.vertex
+        return v0 < vert_count && v1 < vert_count && v2 < vert_count &&
+            v0 != v1 && v1 != v2 && v0 != v2 &&
+            c0.uv.is_finite() && c1.uv.is_finite() && c2.uv.is_finite()
+    }
+    if count == 4u64 {
+        let c0 = f.corners[0u64]
+        let c1 = f.corners[1u64]
+        let c2 = f.corners[2u64]
+        let c3 = f.corners[3u64]
+        let v0 = c0.vertex
+        let v1 = c1.vertex
+        let v2 = c2.vertex
+        let v3 = c3.vertex
+        return v0 < vert_count && v1 < vert_count && v2 < vert_count && v3 < vert_count &&
+            v0 != v1 && v0 != v2 && v0 != v3 &&
+            v1 != v2 && v1 != v3 && v2 != v3 &&
+            c0.uv.is_finite() && c1.uv.is_finite() && c2.uv.is_finite() && c3.uv.is_finite()
+    }
+    if count <= 16u64 {
+        let i = 0u64
+        while i < count {
+            let ci = f.corners[i]
+            if ci.vertex >= vert_count || !ci.uv.is_finite() {
+                return false
+            }
+            let j = 0u64
+            while j < i {
+                if ci.vertex == f.corners[j].vertex {
+                    return false
+                }
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+        return true
+    }
+    scratch.clear()
+    let i = 0u64
+    while i < count {
+        let ci = f.corners[i]
+        if ci.vertex >= vert_count || !ci.uv.is_finite() || !scratch.insert(ci.vertex) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Validate `bmesh::Mesh::edges` (bounds, non-self-loop, no duplicates).
+pub fn prs_validate_edges(edges: [[u64; 2]], vert_count: u64) -> Result<(), ba_core.Error> {
+    if edges.len() == 0u64 {
+        return .Ok(())
+    }
+    let seen: Set<ba_core.U64Pair> = Set.with_capacity(edges.len())
+    let i = 0u64
+    while i < edges.len() {
+        let e = edges[i]
+        let a = e[0]
+        let b = e[1]
+        if !(a < vert_count && b < vert_count && a != b) {
+            return ba_core.bail("invalid or duplicate edge")
+        }
+        let key = ba_core.U64Pair.ordered(a, b)
+        if !seen.insert(key) {
+            return ba_core.bail("invalid or duplicate edge")
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+pub fn prs_validate_and_bounds(positions: [[f32; 3]]) -> Result<(math.Vec3, math.Vec3), ba_core.Error> {
+    if positions.len() == 0u64 {
+        return .Ok((math.Vec3.ZERO, math.Vec3.ZERO))
+    }
+    let lo = math.Vec3.splat(std.f32.INFINITY)
+    let hi = math.Vec3.splat(std.f32.NEG_INFINITY)
+    let i = 0u64
+    while i < positions.len() {
+        let raw = positions[i]
+        let p = math.Vec3.new(raw[0], raw[1], raw[2])
+        if !p.is_finite() {
+            return ba_core.bail("nonfinite position")
+        }
+        lo = lo.min(p)
+        hi = hi.max(p)
+        i = i + 1u64
+    }
+    .Ok((lo, hi))
+}
+
+@overflow(wrap)
+priv fn prs_add_i64_wrap(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+priv fn prs_fixed_component(v: f32) -> i64 {
+    (v.to_f64() * PRS_NORMAL_FP_SCALE).round().to_i64()
+}
+
+priv fn prs_finalize_fixed(x: i64, y: i64, z: i64) -> [f32; 3] {
+    let xf = x.to_f64()
+    let yf = y.to_f64()
+    let zf = z.to_f64()
+    let len_sq = xf * xf + yf * yf + zf * zf
+    if len_sq > 0.0f64 {
+        let inv = 1.0f64 / len_sq.sqrt()
+        return [(xf * inv).to_f32(), (yf * inv).to_f32(), (zf * inv).to_f32()]
+    }
+    [0.0f32, 0.0f32, 0.0f32]
+}
+
+/// Local-space unit (or zero) angle-weighted smooth vertex normals.
+pub fn prs_smooth_normals(positions: [[f32; 3]], indices: [[u32; 3]]) -> Vec<[f32; 3]> {
+    let n = positions.len()
+    if indices.len() < PRS_PAR_NORMAL_THRESHOLD {
+        let acc: Vec<math.Vec3> = Vec.with_capacity(n)
+        let zi = 0u64
+        while zi < n {
+            acc.push(math.Vec3.ZERO)
+            zi = zi + 1u64
+        }
+        let ti = 0u64
+        while ti < indices.len() {
+            let tri = indices[ti]
+            let ia = tri[0].to_u64()
+            let ib = tri[1].to_u64()
+            let ic = tri[2].to_u64()
+            let pa = prs_vec3_from_arr(positions[ia])
+            let pb = prs_vec3_from_arr(positions[ib])
+            let pc = prs_vec3_from_arr(positions[ic])
+            let fnorm = pb.sub(pa).cross(pc.sub(pa)).normalize_or_zero()
+            if !(fnorm.x == 0.0f32 && fnorm.y == 0.0f32 && fnorm.z == 0.0f32) {
+                let e01 = pb.sub(pa).normalize_or_zero()
+                let e12 = pc.sub(pb).normalize_or_zero()
+                let e20 = pa.sub(pc).normalize_or_zero()
+                let a0 = e20.neg().dot(e01).clamp(-1.0f32, 1.0f32).acos()
+                let a1 = e01.neg().dot(e12).clamp(-1.0f32, 1.0f32).acos()
+                let a2 = e12.neg().dot(e20).clamp(-1.0f32, 1.0f32).acos()
+                acc[ia] = acc[ia].add(fnorm.scale(a0))
+                acc[ib] = acc[ib].add(fnorm.scale(a1))
+                acc[ic] = acc[ic].add(fnorm.scale(a2))
+            }
+            ti = ti + 1u64
+        }
+        let out: Vec<[f32; 3]> = Vec.with_capacity(n)
+        let i = 0u64
+        while i < n {
+            out.push(prs_vec3_to_arr(acc[i].normalize_or_zero()))
+            i = i + 1u64
+        }
+        return out
+    }
+    let ax = Vec.filled(n, 0i64)
+    let ay = Vec.filled(n, 0i64)
+    let az = Vec.filled(n, 0i64)
+    let ti = 0u64
+    while ti < indices.len() {
+        let tri = indices[ti]
+        let ia = tri[0].to_u64()
+        let ib = tri[1].to_u64()
+        let ic = tri[2].to_u64()
+        let pa = prs_vec3_from_arr(positions[ia])
+        let pb = prs_vec3_from_arr(positions[ib])
+        let pc = prs_vec3_from_arr(positions[ic])
+        let fnorm = pb.sub(pa).cross(pc.sub(pa)).normalize_or_zero()
+        if !(fnorm.x == 0.0f32 && fnorm.y == 0.0f32 && fnorm.z == 0.0f32) {
+            let e01 = pb.sub(pa).normalize_or_zero()
+            let e12 = pc.sub(pb).normalize_or_zero()
+            let e20 = pa.sub(pc).normalize_or_zero()
+            let a0 = e20.neg().dot(e01).clamp(-1.0f32, 1.0f32).acos()
+            let a1 = e01.neg().dot(e12).clamp(-1.0f32, 1.0f32).acos()
+            let a2 = e12.neg().dot(e20).clamp(-1.0f32, 1.0f32).acos()
+            let v0 = fnorm.scale(a0)
+            let v1 = fnorm.scale(a1)
+            let v2 = fnorm.scale(a2)
+            ax[ia] = prs_add_i64_wrap(ax[ia], prs_fixed_component(v0.x))
+            ay[ia] = prs_add_i64_wrap(ay[ia], prs_fixed_component(v0.y))
+            az[ia] = prs_add_i64_wrap(az[ia], prs_fixed_component(v0.z))
+            ax[ib] = prs_add_i64_wrap(ax[ib], prs_fixed_component(v1.x))
+            ay[ib] = prs_add_i64_wrap(ay[ib], prs_fixed_component(v1.y))
+            az[ib] = prs_add_i64_wrap(az[ib], prs_fixed_component(v1.z))
+            ax[ic] = prs_add_i64_wrap(ax[ic], prs_fixed_component(v2.x))
+            ay[ic] = prs_add_i64_wrap(ay[ic], prs_fixed_component(v2.y))
+            az[ic] = prs_add_i64_wrap(az[ic], prs_fixed_component(v2.z))
+        }
+        ti = ti + 1u64
+    }
+    let out: Vec<[f32; 3]> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        out.push(prs_finalize_fixed(ax[i], ay[i], az[i]))
+        i = i + 1u64
+    }
+    out
+}
+
+/// Local-space unit (or zero) per-triangle face normals.
+pub fn prs_face_normals(positions: [[f32; 3]], indices: [[u32; 3]]) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = Vec.with_capacity(indices.len())
+    let ti = 0u64
+    while ti < indices.len() {
+        let tri = indices[ti]
+        let pa = prs_vec3_from_arr(positions[tri[0].to_u64()])
+        let pb = prs_vec3_from_arr(positions[tri[1].to_u64()])
+        let pc = prs_vec3_from_arr(positions[tri[2].to_u64()])
+        out.push(prs_vec3_to_arr(pb.sub(pa).cross(pc.sub(pa)).normalize_or_zero()))
+        ti = ti + 1u64
+    }
+    out
+}
+
+/// Fast inline polygon area vector matching `Face::area`.
+pub fn prs_face_area(f: ba_core.bmesh.Face, positions: [math.Vec3]) -> math.Vec3 {
+    let corners = f.corners
+    let count = corners.len()
+    if count == 3u64 {
+        let p0 = positions[corners[0u64].vertex]
+        let p1 = positions[corners[1u64].vertex]
+        let p2 = positions[corners[2u64].vertex]
+        return p1.sub(p0).cross(p2.sub(p0))
+    }
+    if count == 4u64 {
+        let p0 = positions[corners[0u64].vertex]
+        let p1 = positions[corners[1u64].vertex]
+        let p2 = positions[corners[2u64].vertex]
+        let p3 = positions[corners[3u64].vertex]
+        let b = p1.sub(p0)
+        let c = p2.sub(p0)
+        let d = p3.sub(p0)
+        return b.cross(c).add(c.cross(d))
+    }
+    let origin = positions[corners[0u64].vertex]
+    let sum = math.Vec3.ZERO
+    let i = 0u64
+    while i < count {
+        let a = positions[corners[i].vertex]
+        let b = positions[corners[(i + 1u64) % count].vertex]
+        sum = sum.add(a.sub(origin).cross(b.sub(origin)))
+        i = i + 1u64
+    }
+    sum
+}
+
+/// Validate all faces of `mesh` while computing deterministic angle-weighted
+/// smooth vertex normals directly transformed into view space.
+pub fn prs_bmesh_view_smooth_normals_validated(mesh: ba_core.bmesh.Mesh, world_to_view: math.Mat4) -> Result<Vec<math.Vec3>, ba_core.Error> {
+    let n = mesh.positions.len()
+    let positions = mesh.positions
+    if mesh.faces.len() < PRS_PAR_NORMAL_THRESHOLD {
+        let normals: Vec<math.Vec3> = Vec.with_capacity(n)
+        let zi = 0u64
+        while zi < n {
+            normals.push(math.Vec3.ZERO)
+            zi = zi + 1u64
+        }
+        let scratch: Set<u64> = Set.new()
+        for face in mesh.faces {
+            if !prs_validate_face(face, n, mut scratch) {
+                return ba_core.bail("invalid face")
+            }
+            let count = face.corners.len()
+            let fnorm = prs_face_area(face, positions).normalize_or_zero()
+            if fnorm.x == 0.0f32 && fnorm.y == 0.0f32 && fnorm.z == 0.0f32 {
+                continue
+            }
+            let i = 0u64
+            while i < count {
+                let prev = positions[face.corners[(i + count - 1u64) % count].vertex]
+                let curr = positions[face.corners[i].vertex]
+                let next = positions[face.corners[(i + 1u64) % count].vertex]
+                let e1 = prev.sub(curr).normalize_or_zero()
+                let e2 = next.sub(curr).normalize_or_zero()
+                let angle = e1.dot(e2).clamp(-1.0f32, 1.0f32).acos()
+                let v = face.corners[i].vertex
+                normals[v] = normals[v].add(fnorm.scale(angle))
+                i = i + 1u64
+            }
+        }
+        let i = 0u64
+        while i < n {
+            normals[i] = world_to_view.transform_vector3(normals[i].normalize_or_zero())
+            i = i + 1u64
+        }
+        return .Ok(normals)
+    }
+    let ax = Vec.filled(n, 0i64)
+    let ay = Vec.filled(n, 0i64)
+    let az = Vec.filled(n, 0i64)
+    let scratch: Set<u64> = Set.new()
+    for face in mesh.faces {
+        if !prs_validate_face(face, n, mut scratch) {
+            return ba_core.bail("invalid face")
+        }
+        let count = face.corners.len()
+        let fnorm = prs_face_area(face, positions).normalize_or_zero()
+        if fnorm.x == 0.0f32 && fnorm.y == 0.0f32 && fnorm.z == 0.0f32 {
+            continue
+        }
+        if count == 3u64 {
+            let i0 = face.corners[0u64].vertex
+            let i1 = face.corners[1u64].vertex
+            let i2 = face.corners[2u64].vertex
+            let p0 = positions[i0]
+            let p1 = positions[i1]
+            let p2 = positions[i2]
+            let e01 = p1.sub(p0).normalize_or_zero()
+            let e12 = p2.sub(p1).normalize_or_zero()
+            let e20 = p0.sub(p2).normalize_or_zero()
+            let a0 = e20.neg().dot(e01).clamp(-1.0f32, 1.0f32).acos()
+            let a1 = e01.neg().dot(e12).clamp(-1.0f32, 1.0f32).acos()
+            let a2 = e12.neg().dot(e20).clamp(-1.0f32, 1.0f32).acos()
+            prs_add_fixed_normal(mut ax, mut ay, mut az, i0, fnorm.scale(a0))
+            prs_add_fixed_normal(mut ax, mut ay, mut az, i1, fnorm.scale(a1))
+            prs_add_fixed_normal(mut ax, mut ay, mut az, i2, fnorm.scale(a2))
+        } else if count == 4u64 {
+            let i0 = face.corners[0u64].vertex
+            let i1 = face.corners[1u64].vertex
+            let i2 = face.corners[2u64].vertex
+            let i3 = face.corners[3u64].vertex
+            let p0 = positions[i0]
+            let p1 = positions[i1]
+            let p2 = positions[i2]
+            let p3 = positions[i3]
+            let e01 = p1.sub(p0).normalize_or_zero()
+            let e12 = p2.sub(p1).normalize_or_zero()
+            let e23 = p3.sub(p2).normalize_or_zero()
+            let e30 = p0.sub(p3).normalize_or_zero()
+            let a0 = e30.neg().dot(e01).clamp(-1.0f32, 1.0f32).acos()
+            let a1 = e01.neg().dot(e12).clamp(-1.0f32, 1.0f32).acos()
+            let a2 = e12.neg().dot(e23).clamp(-1.0f32, 1.0f32).acos()
+            let a3 = e23.neg().dot(e30).clamp(-1.0f32, 1.0f32).acos()
+            prs_add_fixed_normal(mut ax, mut ay, mut az, i0, fnorm.scale(a0))
+            prs_add_fixed_normal(mut ax, mut ay, mut az, i1, fnorm.scale(a1))
+            prs_add_fixed_normal(mut ax, mut ay, mut az, i2, fnorm.scale(a2))
+            prs_add_fixed_normal(mut ax, mut ay, mut az, i3, fnorm.scale(a3))
+        } else {
+            let i = 0u64
+            while i < count {
+                let prev = positions[face.corners[(i + count - 1u64) % count].vertex]
+                let curr = positions[face.corners[i].vertex]
+                let next = positions[face.corners[(i + 1u64) % count].vertex]
+                let e1 = prev.sub(curr).normalize_or_zero()
+                let e2 = next.sub(curr).normalize_or_zero()
+                let angle = e1.dot(e2).clamp(-1.0f32, 1.0f32).acos()
+                prs_add_fixed_normal(mut ax, mut ay, mut az, face.corners[i].vertex, fnorm.scale(angle))
+                i = i + 1u64
+            }
+        }
+    }
+    let normals: Vec<math.Vec3> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let nv = prs_vec3_from_arr(prs_finalize_fixed(ax[i], ay[i], az[i]))
+        normals.push(world_to_view.transform_vector3(nv))
+        i = i + 1u64
+    }
+    .Ok(normals)
+}
+
+priv fn prs_add_fixed_normal(mut ax: Vec<i64>, mut ay: Vec<i64>, mut az: Vec<i64>, idx: u64, v: math.Vec3) {
+    ax[idx] = prs_add_i64_wrap(ax[idx], prs_fixed_component(v.x))
+    ay[idx] = prs_add_i64_wrap(ay[idx], prs_fixed_component(v.y))
+    az[idx] = prs_add_i64_wrap(az[idx], prs_fixed_component(v.z))
+}
+
+/// Validate corner indices of a polygon from evaluated offsets.
+pub fn prs_poly_corners_valid(verts: [i32], vert_count: u64, mut scratch: Set<u64>) -> bool {
+    let count = verts.len()
+    if count < 3u64 {
+        return false
+    }
+    if count == 3u64 {
+        if verts[0u64] < 0i32 || verts[1u64] < 0i32 || verts[2u64] < 0i32 {
+            return false
+        }
+        let v0 = verts[0u64].to_u64()
+        let v1 = verts[1u64].to_u64()
+        let v2 = verts[2u64].to_u64()
+        return v0 < vert_count && v1 < vert_count && v2 < vert_count && v0 != v1 && v1 != v2 && v0 != v2
+    }
+    if count == 4u64 {
+        let i = 0u64
+        while i < 4u64 {
+            if verts[i] < 0i32 {
+                return false
+            }
+            i = i + 1u64
+        }
+        let v0 = verts[0u64].to_u64()
+        let v1 = verts[1u64].to_u64()
+        let v2 = verts[2u64].to_u64()
+        let v3 = verts[3u64].to_u64()
+        return v0 < vert_count && v1 < vert_count && v2 < vert_count && v3 < vert_count &&
+            v0 != v1 && v0 != v2 && v0 != v3 && v1 != v2 && v1 != v3 && v2 != v3
+    }
+    if count <= 16u64 {
+        let i = 0u64
+        while i < count {
+            if verts[i] < 0i32 {
+                return false
+            }
+            let vi = verts[i].to_u64()
+            if vi >= vert_count {
+                return false
+            }
+            let j = 0u64
+            while j < i {
+                if verts[i] == verts[j] {
+                    return false
+                }
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+        return true
+    }
+    scratch.clear()
+    let i = 0u64
+    while i < count {
+        if verts[i] < 0i32 {
+            return false
+        }
+        let vi = verts[i].to_u64()
+        if vi >= vert_count || !scratch.insert(vi) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn prs_tri_pos(points: [[f32; 3]], i: u64) -> math.DVec3 {
+    let p = points[i]
+    math.DVec3.new(p[0].to_f64(), p[1].to_f64(), p[2].to_f64())
+}
+
+priv fn prs_tri_proj(points: [[f32; 3]], i: u64, axis: u32) -> math.DVec2 {
+    let p = points[i]
+    if axis == 0u32 {
+        math.DVec2.new(p[1].to_f64(), p[2].to_f64())
+    } else if axis == 1u32 {
+        math.DVec2.new(p[2].to_f64(), p[0].to_f64())
+    } else {
+        math.DVec2.new(p[0].to_f64(), p[1].to_f64())
+    }
+}
+
+priv fn prs_tri_turn(points: [[f32; 3]], a: u64, b: u64, c: u64, axis: u32, orientation: f64) -> f64 {
+    let pa = prs_tri_proj(points, a, axis)
+    let pb = prs_tri_proj(points, b, axis)
+    let pc = prs_tri_proj(points, c, axis)
+    let ab = pb.sub(pa)
+    let ac = pc.sub(pa)
+    (ab.x * ac.y - ab.y * ac.x) * orientation
+}
+
+/// Non-strict Blender-compatible polygon triangulation in corner space.
+pub fn prs_triangulate(count: u64, points: [[f32; 3]], mut output: Vec<[u64; 3]>) -> Result<(), ba_core.Error> {
+    output.clear()
+    if count < 3u64 {
+        return ba_core.bail("invalid polygon")
+    }
+    if count == 3u64 {
+        output.push([0u64, 1u64, 2u64])
+        return .Ok(())
+    }
+    let origin = prs_tri_pos(points, 0u64)
+    if count == 4u64 {
+        let b = prs_tri_pos(points, 1u64).sub(origin)
+        let c = prs_tri_pos(points, 2u64).sub(origin)
+        let d = prs_tri_pos(points, 3u64).sub(origin)
+        let left = b.cross(c)
+        let right = c.cross(d)
+        let left_zero = left.x == 0.0f64 && left.y == 0.0f64 && left.z == 0.0f64
+        let right_zero = right.x == 0.0f64 && right.y == 0.0f64 && right.z == 0.0f64
+        let flip = left.dot(right) < 0.0f64 || ((left_zero || right_zero) && b.cross(d).dot(c.sub(b).cross(d.sub(b))) > 0.0f64)
+        if flip {
+            output.push([0u64, 1u64, 3u64])
+            output.push([1u64, 2u64, 3u64])
+        } else {
+            output.push([0u64, 1u64, 2u64])
+            output.push([0u64, 2u64, 3u64])
+        }
+        return .Ok(())
+    }
+    let area = math.DVec3.ZERO
+    let i = 1u64
+    while i + 1u64 < count {
+        let a = prs_tri_pos(points, i).sub(origin)
+        let b = prs_tri_pos(points, i + 1u64).sub(origin)
+        area = area.add(a.cross(b))
+        i = i + 1u64
+    }
+    let aabs = area.x.abs()
+    let babs = area.y.abs()
+    let cabs = area.z.abs()
+    let axis: u32 = if aabs >= babs && aabs >= cabs { 0u32 } else if babs >= cabs { 1u32 } else { 2u32 }
+    let area_axis = if axis == 0u32 { area.x } else if axis == 1u32 { area.y } else { area.z }
+    if area_axis == 0.0f64 {
+        let k = 1u64
+        while k + 1u64 < count {
+            output.push([0u64, k, k + 1u64])
+            k = k + 1u64
+        }
+        return .Ok(())
+    }
+    let orientation = if area_axis > 0.0f64 { 1.0f64 } else { -1.0f64 }
+    let convex = true
+    let ci = 0u64
+    while ci < count {
+        if !(prs_tri_turn(points, ci, (ci + 1u64) % count, (ci + 2u64) % count, axis, orientation) > 0.0f64) {
+            convex = false
+            break
+        }
+        ci = ci + 1u64
+    }
+    if convex {
+        let ci2 = 2u64
+        while ci2 < count {
+            if !(prs_tri_turn(points, 0u64, 1u64, ci2, axis, orientation) > 0.0f64) {
+                convex = false
+                break
+            }
+            ci2 = ci2 + 1u64
+        }
+    }
+    if convex {
+        let ci3 = 1u64
+        while ci3 + 1u64 < count {
+            if !(prs_tri_turn(points, 0u64, ci3, ci3 + 1u64, axis, orientation) > 0.0f64) {
+                convex = false
+                break
+            }
+            ci3 = ci3 + 1u64
+        }
+    }
+    if convex {
+        let k = 1u64
+        while k + 1u64 < count {
+            output.push([0u64, k, k + 1u64])
+            k = k + 1u64
+        }
+        return .Ok(())
+    }
+    let ring: Vec<u64> = Vec.with_capacity(count)
+    let ri = 0u64
+    while ri < count {
+        ring.push(ri)
+        ri = ri + 1u64
+    }
+    let cursor = 0u64
+    while ring.len() > 3u64 {
+        let n = ring.len()
+        let ear: Option<u64> = .None
+        let flat: Option<u64> = .None
+        let offset = 0u64
+        while offset < n && ear is .None {
+            let index = (cursor + offset) % n
+            let ia = ring[(index + n - 1u64) % n]
+            let ib = ring[index]
+            let ic = ring[(index + 1u64) % n]
+            let winding = prs_tri_turn(points, ia, ib, ic, axis, orientation)
+            if winding <= 0.0f64 {
+                if winding == 0.0f64 && flat is .None {
+                    flat = .Some(index)
+                }
+                offset = offset + 1u64
+                continue
+            }
+            let contains = false
+            let pi = 0u64
+            while pi < n {
+                let p = ring[pi]
+                let pp = prs_tri_proj(points, p, axis)
+                let pa = prs_tri_proj(points, ia, axis)
+                let pb = prs_tri_proj(points, ib, axis)
+                let pc = prs_tri_proj(points, ic, axis)
+                let diff = !(pp.x == pa.x && pp.y == pa.y) && !(pp.x == pb.x && pp.y == pb.y) && !(pp.x == pc.x && pp.y == pc.y)
+                if diff &&
+                    prs_tri_turn(points, ia, ib, p, axis, orientation) >= 0.0f64 &&
+                    prs_tri_turn(points, ib, ic, p, axis, orientation) >= 0.0f64 &&
+                    prs_tri_turn(points, ic, ia, p, axis, orientation) >= 0.0f64 {
+                    contains = true
+                    break
+                }
+                pi = pi + 1u64
+            }
+            if !contains {
+                ear = .Some(index)
+            }
+            offset = offset + 1u64
+        }
+        let pick = match ear {
+            .Some(v) => v
+            .None => match flat {
+                .Some(v) => v
+                .None => cursor
+            }
+        }
+        let prev = ring[(pick + n - 1u64) % n]
+        let next = ring[(pick + 1u64) % n]
+        output.push([prev, ring[pick], next])
+        let k = pick
+        while k + 1u64 < n {
+            ring[k] = ring[k + 1u64]
+            k = k + 1u64
+        }
+        ring.truncate(n - 1u64)
+        cursor = pick % (n - 1u64)
+    }
+    output.push([ring[0u64], ring[1u64], ring[2u64]])
+    .Ok(())
+}
+
+priv fn prs_finish_mesh(key: MeshKey, move positions: Vec<[f32; 3]>, move indices: Vec<[u32; 3]>, move tri_flags: Vec<u8>, has_smooth: bool, has_flat: bool, bounds_min: math.Vec3, bounds_max: math.Vec3) -> PreparedMesh {
+    let smooth = prs_smooth_normals(positions.view_of(), indices.view_of())
+    let face = prs_face_normals(positions.view_of(), indices.view_of())
+    PreparedMesh {
+        key,
+        positions,
+        indices,
+        tri_flags,
+        has_smooth,
+        has_flat,
+        bounds_min,
+        bounds_max,
+        smooth_normals: smooth,
+        face_normals: face,
+    }
+}
+
+/// Validate and triangulate a `bmesh::Mesh` into contiguous preview buffers.
+pub fn PreparedMesh.from_bmesh(mesh: ba_core.bmesh.Mesh) -> Result<PreparedMesh, ba_core.Error> {
+    let n = mesh.positions.len()
+    if n > std.u32.MAX.to_u64() {
+        return ba_core.bail("vertex count exceeds u32")
+    }
+    prs_validate_edges(mesh.edges, n)?
+    let positions: Vec<[f32; 3]> = Vec.with_capacity(n)
+    for p in mesh.positions {
+        positions.push([p.x, p.y, p.z])
+    }
+    let (bounds_min, bounds_max) = prs_validate_and_bounds(positions.view_of())?
+    let indices: Vec<[u32; 3]> = Vec.with_capacity(mesh.faces.len() * 2u64)
+    let tri_flags: Vec<u8> = Vec.with_capacity(mesh.faces.len() * 2u64)
+    let has_smooth = false
+    let has_flat = false
+    let scratch_set: Set<u64> = Set.new()
+    let scratch_tris: Vec<[u64; 3]> = Vec.new()
+    for f in mesh.faces {
+        if !prs_validate_face(f, n, mut scratch_set) {
+            return ba_core.bail("invalid face")
+        }
+        let smooth_bit: u8 = if f.smooth {
+            has_smooth = true
+            TRI_SMOOTH
+        } else {
+            has_flat = true
+            0u8
+        }
+        let count = f.corners.len()
+        if count == 3u64 {
+            indices.push([f.corners[0u64].vertex.to_u32(), f.corners[1u64].vertex.to_u32(), f.corners[2u64].vertex.to_u32()])
+            tri_flags.push(TRI_WIRE_ALL | smooth_bit)
+        } else if count == 4u64 {
+            let v0 = f.corners[0u64].vertex
+            let v1 = f.corners[1u64].vertex
+            let v2 = f.corners[2u64].vertex
+            let v3 = f.corners[3u64].vertex
+            if prs_quad_flip(positions[v0], positions[v1], positions[v2], positions[v3]) {
+                indices.push([v0.to_u32(), v1.to_u32(), v3.to_u32()])
+                tri_flags.push(TRI_WIRE_1 | TRI_WIRE_2 | smooth_bit)
+                indices.push([v1.to_u32(), v2.to_u32(), v3.to_u32()])
+                tri_flags.push(TRI_WIRE_0 | TRI_WIRE_2 | smooth_bit)
+            } else {
+                indices.push([v0.to_u32(), v1.to_u32(), v2.to_u32()])
+                tri_flags.push(TRI_WIRE_0 | TRI_WIRE_2 | smooth_bit)
+                indices.push([v0.to_u32(), v2.to_u32(), v3.to_u32()])
+                tri_flags.push(TRI_WIRE_0 | TRI_WIRE_1 | smooth_bit)
+            }
+        } else {
+            let poly: Vec<[f32; 3]> = Vec.with_capacity(count)
+            let i = 0u64
+            while i < count {
+                poly.push(positions[f.corners[i].vertex])
+                i = i + 1u64
+            }
+            prs_triangulate(count, poly.view_of(), mut scratch_tris)?
+            for tri in scratch_tris {
+                indices.push([f.corners[tri[0u64]].vertex.to_u32(), f.corners[tri[1u64]].vertex.to_u32(), f.corners[tri[2u64]].vertex.to_u32()])
+                tri_flags.push(prs_ngon_tri_wire_flags(tri, count) | smooth_bit)
+            }
+        }
+    }
+    .Ok(prs_finish_mesh(MeshKey.fresh_bmesh(), move positions, move indices, move tri_flags, has_smooth, has_flat, bounds_min, bounds_max))
+}
+
+/// Build directly from validated triangle streams without a `bmesh::Mesh`.
+pub fn PreparedMesh.from_raw_triangles(key: MeshKey, move positions: Vec<[f32; 3]>, move indices: Vec<[u32; 3]>, move tri_flags: Vec<u8>) -> Result<PreparedMesh, ba_core.Error> {
+    if indices.len() != tri_flags.len() {
+        return ba_core.bail("triangle indices and flags length mismatch")
+    }
+    let n = positions.len()
+    if n > std.u32.MAX.to_u64() {
+        return ba_core.bail("vertex count exceeds u32")
+    }
+    let (bounds_min, bounds_max) = prs_validate_and_bounds(positions.view_of())?
+    let n_u32 = n.to_u32()
+    let has_smooth = false
+    let has_flat = false
+    let i = 0u64
+    while i < indices.len() {
+        let tri = indices[i]
+        let f = tri_flags[i]
+        if tri[0] >= n_u32 || tri[1] >= n_u32 || tri[2] >= n_u32 {
+            return ba_core.bail("BSG1 mesh index out of range")
+        }
+        if f & TRI_SMOOTH != 0u8 {
+            has_smooth = true
+        } else {
+            has_flat = true
+        }
+        i = i + 1u64
+    }
+    .Ok(prs_finish_mesh(key, move positions, move indices, move tri_flags, has_smooth, has_flat, bounds_min, bounds_max))
+}
+
+/// Build directly from evaluated polygon offsets and corner vertices.
+pub fn PreparedMesh.from_polygons(key: MeshKey, move positions: Vec<[f32; 3]>, face_offsets: [i32], corner_verts: [i32], sharp_face: [bool], material_indices: [i32], slot_volume: [bool], slot_count: u64) -> Result<PreparedMesh, ba_core.Error> {
+    let n = positions.len()
+    if n > std.u32.MAX.to_u64() {
+        return ba_core.bail("vertex count exceeds u32")
+    }
+    let (bounds_min, bounds_max) = prs_validate_and_bounds(positions.view_of())?
+    let face_count = ba_core.sat_sub_u64(face_offsets.len(), 1u64)
+    let last_slot = ba_core.sat_sub_u64(slot_count, 1u64)
+    let indices: Vec<[u32; 3]> = Vec.with_capacity(face_count * 2u64)
+    let tri_flags: Vec<u8> = Vec.with_capacity(face_count * 2u64)
+    let has_smooth = false
+    let has_flat = false
+    let scratch_set: Set<u64> = Set.new()
+    let scratch_tris: Vec<[u64; 3]> = Vec.new()
+    let face_idx = 0u64
+    while face_idx < face_count {
+        let start_raw = face_offsets[face_idx]
+        if start_raw < 0i32 {
+            face_idx = face_idx + 1u64
+            continue
+        }
+        let end_raw = face_offsets[face_idx + 1u64]
+        if end_raw < 0i32 {
+            face_idx = face_idx + 1u64
+            continue
+        }
+        let start = start_raw.to_u64()
+        let end = end_raw.to_u64()
+        if end < start + 3u64 || end > corner_verts.len() {
+            face_idx = face_idx + 1u64
+            continue
+        }
+        let mat_raw = if face_idx < material_indices.len() { material_indices[face_idx] } else { 0i32 }
+        let mat_nonneg = if mat_raw > 0i32 { mat_raw.to_u64() } else { 0u64 }
+        let material = if mat_nonneg < last_slot { mat_nonneg } else { last_slot }
+        let is_vol = if material < slot_volume.len() { slot_volume[material] } else { false }
+        if is_vol {
+            face_idx = face_idx + 1u64
+            continue
+        }
+        let verts = corner_verts[start..end]
+        if !prs_poly_corners_valid(verts, n, mut scratch_set) {
+            face_idx = face_idx + 1u64
+            continue
+        }
+        let smooth = if face_idx < sharp_face.len() { !sharp_face[face_idx] } else { true }
+        let smooth_bit: u8 = if smooth {
+            has_smooth = true
+            TRI_SMOOTH
+        } else {
+            has_flat = true
+            0u8
+        }
+        let count = verts.len()
+        if count == 3u64 {
+            indices.push([verts[0u64].to_u32(), verts[1u64].to_u32(), verts[2u64].to_u32()])
+            tri_flags.push(TRI_WIRE_ALL | smooth_bit)
+        } else if count == 4u64 {
+            let v0 = verts[0u64].to_u64()
+            let v1 = verts[1u64].to_u64()
+            let v2 = verts[2u64].to_u64()
+            let v3 = verts[3u64].to_u64()
+            if prs_quad_flip(positions[v0], positions[v1], positions[v2], positions[v3]) {
+                indices.push([v0.to_u32(), v1.to_u32(), v3.to_u32()])
+                tri_flags.push(TRI_WIRE_1 | TRI_WIRE_2 | smooth_bit)
+                indices.push([v1.to_u32(), v2.to_u32(), v3.to_u32()])
+                tri_flags.push(TRI_WIRE_0 | TRI_WIRE_2 | smooth_bit)
+            } else {
+                indices.push([v0.to_u32(), v1.to_u32(), v2.to_u32()])
+                tri_flags.push(TRI_WIRE_0 | TRI_WIRE_2 | smooth_bit)
+                indices.push([v0.to_u32(), v2.to_u32(), v3.to_u32()])
+                tri_flags.push(TRI_WIRE_0 | TRI_WIRE_1 | smooth_bit)
+            }
+        } else {
+            let poly: Vec<[f32; 3]> = Vec.with_capacity(count)
+            let i = 0u64
+            while i < count {
+                poly.push(positions[verts[i].to_u64()])
+                i = i + 1u64
+            }
+            prs_triangulate(count, poly.view_of(), mut scratch_tris)?
+            for tri in scratch_tris {
+                indices.push([verts[tri[0u64]].to_u32(), verts[tri[1u64]].to_u32(), verts[tri[2u64]].to_u32()])
+                tri_flags.push(prs_ngon_tri_wire_flags(tri, count) | smooth_bit)
+            }
+        }
+        face_idx = face_idx + 1u64
+    }
+    .Ok(prs_finish_mesh(key, move positions, move indices, move tri_flags, has_smooth, has_flat, bounds_min, bounds_max))
+}
+
+/// Local-space unit (or zero) angle-weighted smooth vertex normals view.
+pub fn PreparedMesh.smooth_normals(m: PreparedMesh) -> [[f32; 3]] from { m } {
+    m.smooth_normals.view_of()
+}
+
+/// Local-space unit (or zero) per-triangle face normals view.
+pub fn PreparedMesh.face_normals(m: PreparedMesh) -> [[f32; 3]] from { m } {
+    m.face_normals.view_of()
+}
+
+/// Recompute cached normals when a raw-constructed mesh left them empty.
+pub fn PreparedMesh.ensure_normals(mut m: PreparedMesh) {
+    if m.smooth_normals.len() == 0u64 && m.positions.len() > 0u64 {
+        let calc = prs_smooth_normals(m.positions.view_of(), m.indices.view_of())
+        m.smooth_normals = calc
+    }
+    if m.face_normals.len() == 0u64 && m.indices.len() > 0u64 {
+        let calc = prs_face_normals(m.positions.view_of(), m.indices.view_of())
+        m.face_normals = calc
+    }
+}
+
+pub fn PreparedMesh.ensure_smooth_normals(mut m: PreparedMesh) {
+    if m.smooth_normals.len() == 0u64 && m.positions.len() > 0u64 {
+        let calc = prs_smooth_normals(m.positions.view_of(), m.indices.view_of())
+        m.smooth_normals = calc
+    }
+}
+
+pub fn PreparedMesh.ensure_face_normals(mut m: PreparedMesh) {
+    if m.face_normals.len() == 0u64 && m.indices.len() > 0u64 {
+        let calc = prs_face_normals(m.positions.view_of(), m.indices.view_of())
+        m.face_normals = calc
+    }
+}

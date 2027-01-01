@@ -1,0 +1,276 @@
+/// Decoding for Blender's Transformation pose constraint (kind 19).
+///
+/// `ba_blend.Constraint` does not carry the type-specific fields of
+/// `bTransformConstraint`, so the binder reads the raw constraint data block
+/// alongside the typed snapshot.
+namespace ba_core.anim
+
+/// Blender constraint type code for the Transformation constraint.
+pub const TRANSFORM_CONSTRAINT_KIND: i32 = 19i32
+
+/// Type-specific fields of `bTransformConstraint`.
+pub struct TransformConstraint {
+    /// Source component: 0 location, 1 rotation, 2 scale.
+    pub r#from: i32 = 0i32
+    /// Destination component: 0 location, 1 rotation, 2 scale.
+    pub to: i32 = 0i32
+    /// Target axis copied to each owner axis.
+    pub map: [u64; 3] = [0u64, 1u64, 2u64]
+    /// Extrapolate outside the source range instead of clamping.
+    pub expo: bool = false
+    /// Source rotation mode (driver target rotation modes 0..=10).
+    pub from_rotation_mode: i32 = 0i32
+    /// Output Euler order override (0 auto, 1..=6 Euler orders).
+    pub to_euler_order: i32 = 0i32
+    /// Location mixing: 0 add, 1 replace.
+    pub mix_mode_loc: i32 = 0i32
+    /// Rotation mixing: 0 add, 1 replace, 2 before, 3 after.
+    pub mix_mode_rot: i32 = 0i32
+    /// Scale mixing: 0 replace, 1 multiply.
+    pub mix_mode_scale: i32 = 0i32
+    pub from_min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub from_max: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub to_min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub to_max: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub from_min_rot: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub from_max_rot: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub to_min_rot: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub to_max_rot: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub from_min_scale: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    pub from_max_scale: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    pub to_min_scale: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    pub to_max_scale: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+}
+
+pub fn TransformConstraint.default() -> TransformConstraint {
+    TransformConstraint {}
+}
+
+/// One decoded Transform constraint in pose-channel order.
+pub struct TransformConstraintDecoded {
+    /// Serialized target Object address from `bTransformConstraint.tar`.
+    pub target: u64 = 0u64
+    /// Target bone or object name.
+    pub subtarget: str = ""
+    pub transform: TransformConstraint = TransformConstraint {}
+}
+
+priv fn atc_int_value(field: ba_blend.Value, what: str) -> Result<i32, ba_core.Error> {
+    let ty = field.ty
+    let len = field.data.len()
+    let type_ok = ty == "char" || ty == "uchar" || ty == "short" || ty == "ushort" || ty == "int"
+    let len_ok = len == 1u64 || len == 2u64 || len == 4u64
+    ba_core.ensure(type_ok && len_ok, "invalid transform constraint field ${what}")?
+    let value = field.int("")
+    ba_core.ensure(
+        value >= -2147483648i64 && value <= 2147483647i64,
+        "invalid transform constraint field ${what}",
+    )?
+    .Ok(value.to_i32())
+}
+
+priv fn atc_int_field(data: ba_blend.Value, name: str) -> Result<i32, ba_core.Error> {
+    let .Some(field) = data.field(name) else {
+        return ba_core.bail("missing transform constraint field ${name}")
+    }
+    atc_int_value(field, name)
+}
+
+priv fn atc_float3_field(data: ba_blend.Value, name: str) -> Result<[f32; 3], ba_core.Error> {
+    let .Some(field) = data.field(name) else {
+        return ba_core.bail("missing transform constraint field ${name}")
+    }
+    ba_core.ensure(
+        field.ty == "float" && field.data.len() == 12u64,
+        "invalid transform constraint field ${name}",
+    )?
+    let values = data.floats3(name)
+    let i = 0u64
+    while i < 3u64 {
+        ba_core.ensure(
+            std.f32.is_finite(values[i]),
+            "non-finite transform constraint field ${name}",
+        )?
+        i += 1u64
+    }
+    .Ok(values)
+}
+
+/// Decode all Transformation constraints of a pose, aligned with `pose.channels`
+/// and each channel's constraint list. Non-Transform constraints map to `None`.
+pub fn transform_constraint_decode_pose(
+    owner: ba_blend.Value,
+    pose: ba_blend.Pose,
+) -> Result<Vec<Vec<Option<TransformConstraintDecoded>>>, ba_core.Error> {
+    let any = false
+    let ci = 0u64
+    while ci < pose.channels.len() {
+        let .Some(ch) = pose.channels.get_view(ci) else {
+            return ba_core.bail("missing pose channel")
+        }
+        let k = 0u64
+        while k < ch.constraints.len() {
+            let .Some(c) = ch.constraints.get_view(k) else {
+                return ba_core.bail("missing pose constraint")
+            }
+            if c.kind == TRANSFORM_CONSTRAINT_KIND {
+                any = true
+            }
+            k += 1u64
+        }
+        ci += 1u64
+    }
+    if !any {
+        return .Ok(Vec.new<Vec<Option<TransformConstraintDecoded>>>())
+    }
+    let .Some(pose_raw) = owner.follow("pose") else {
+        return ba_core.bail("missing pose block for constraint decoding")
+    }
+    ba_core.ensure(pose_raw.ty == "bPose", "not a pose block")?
+    let raw_channels = pose_raw.list("chanbase")
+    ba_core.ensure(raw_channels.len() == pose.channels.len(), "pose channel list mismatch")?
+    let out: Vec<Vec<Option<TransformConstraintDecoded>>> = Vec.with_capacity(pose.channels.len())
+    let ci2 = 0u64
+    while ci2 < raw_channels.len() {
+        let raw_channel = raw_channels[ci2]
+        let .Some(ch) = pose.channels.get_view(ci2) else {
+            return ba_core.bail("missing pose channel")
+        }
+        ba_core.ensure(raw_channel.string("name") == ch.name, "pose channel order mismatch")?
+        let raw_constraints = raw_channel.list("constraints")
+        ba_core.ensure(
+            raw_constraints.len() == ch.constraints.len(),
+            "constraint list mismatch for ${ch.name}",
+        )?
+        let row: Vec<Option<TransformConstraintDecoded>> = Vec.with_capacity(ch.constraints.len())
+        let j = 0u64
+        while j < raw_constraints.len() {
+            let .Some(c_view) = ch.constraints.get_view(j) else {
+                return ba_core.bail("missing pose constraint")
+            }
+            let c = c_view.clone()
+            let raw = raw_constraints[j]
+            if c.kind == TRANSFORM_CONSTRAINT_KIND && c.flags & (4i32 | 512i32) == 0i32 {
+                row.push(.Some(atc_decode_one(raw, c)?))
+            } else {
+                row.push(.None)
+            }
+            j += 1u64
+        }
+        out.push(row)
+        ci2 += 1u64
+    }
+    .Ok(out)
+}
+
+/// Alias for `transform_constraint_decode_pose`.
+pub fn decode_transform_constraint_pose(
+    owner: ba_blend.Value,
+    pose: ba_blend.Pose,
+) -> Result<Vec<Vec<Option<TransformConstraintDecoded>>>, ba_core.Error> {
+    transform_constraint_decode_pose(owner, pose)
+}
+
+/// Decode a single raw Transformation constraint block.
+pub fn decode_transform_constraint(
+    raw: ba_blend.Value,
+    c: ba_blend.Constraint,
+) -> Result<TransformConstraintDecoded, ba_core.Error> {
+    atc_decode_one(raw, c)
+}
+
+priv fn atc_decode_one(
+    raw: ba_blend.Value,
+    c: ba_blend.Constraint,
+) -> Result<TransformConstraintDecoded, ba_core.Error> {
+    ba_core.ensure(c.kind == TRANSFORM_CONSTRAINT_KIND, "not a Transformation constraint")?
+    if raw.field("data") is .None {
+        return ba_core.bail("missing transform constraint data pointer")
+    }
+    let .Some(data) = raw.follow("data") else {
+        return ba_core.bail("missing transform constraint data")
+    }
+    ba_core.ensure(data.ty == "bTransformConstraint", "wrong data type")?
+    ba_core.ensure(
+        data.field("tar").is_some() && data.field("subtarget").is_some(),
+        "missing transform constraint target",
+    )?
+    let from_val = atc_int_field(data, "from")?
+    let to = atc_int_field(data, "to")?
+    ba_core.ensure(from_val >= 0i32 && from_val <= 2i32, "invalid transform from ${from_val}")?
+    ba_core.ensure(to >= 0i32 && to <= 2i32, "invalid transform to ${to}")?
+    let .Some(map_field) = data.field("map") else {
+        return ba_core.bail("missing transform constraint field map")
+    }
+    let map_ty = map_field.ty
+    ba_core.ensure(
+        (map_ty == "char" || map_ty == "uchar") && map_field.data.len() == 3u64,
+        "invalid transform constraint field map",
+    )?
+    let map = [0u64, 0u64, 0u64]
+    let i = 0u64
+    while i < 3u64 {
+        let .Some(elem) = map_field.at(i) else {
+            return ba_core.bail("missing transform constraint map element")
+        }
+        let value = atc_int_value(elem, "map")?
+        ba_core.ensure(value >= 0i32 && value <= 2i32, "invalid transform map ${value}")?
+        map[i] = value.to_u64()
+        i += 1u64
+    }
+    let expo = atc_int_field(data, "expo")?
+    ba_core.ensure(expo >= 0i32 && expo <= 1i32, "invalid transform expo ${expo}")?
+    let from_rotation_mode = atc_int_field(data, "from_rotation_mode")?
+    ba_core.ensure(
+        from_rotation_mode >= 0i32 && from_rotation_mode <= 10i32,
+        "invalid transform source rotation mode ${from_rotation_mode}",
+    )?
+    let to_euler_order = atc_int_field(data, "to_euler_order")?
+    ba_core.ensure(
+        to_euler_order >= 0i32 && to_euler_order <= 6i32,
+        "invalid transform output euler order ${to_euler_order}",
+    )?
+    let mix_mode_loc = atc_int_field(data, "mix_mode_loc")?
+    ba_core.ensure(
+        mix_mode_loc >= 0i32 && mix_mode_loc <= 1i32,
+        "invalid transform location mix mode ${mix_mode_loc}",
+    )?
+    let mix_mode_rot = atc_int_field(data, "mix_mode_rot")?
+    ba_core.ensure(
+        mix_mode_rot >= 0i32 && mix_mode_rot <= 3i32,
+        "invalid transform rotation mix mode ${mix_mode_rot}",
+    )?
+    let mix_mode_scale = atc_int_field(data, "mix_mode_scale")?
+    ba_core.ensure(
+        mix_mode_scale >= 0i32 && mix_mode_scale <= 1i32,
+        "invalid transform scale mix mode ${mix_mode_scale}",
+    )?
+    let decoded = TransformConstraintDecoded {
+        target: data.ptr("tar"),
+        subtarget: data.string("subtarget").clone(),
+        transform: TransformConstraint {
+            r#from: from_val,
+            to: to,
+            map: map,
+            expo: expo != 0i32,
+            from_rotation_mode: from_rotation_mode,
+            to_euler_order: to_euler_order,
+            mix_mode_loc: mix_mode_loc,
+            mix_mode_rot: mix_mode_rot,
+            mix_mode_scale: mix_mode_scale,
+            from_min: atc_float3_field(data, "from_min")?,
+            from_max: atc_float3_field(data, "from_max")?,
+            to_min: atc_float3_field(data, "to_min")?,
+            to_max: atc_float3_field(data, "to_max")?,
+            from_min_rot: atc_float3_field(data, "from_min_rot")?,
+            from_max_rot: atc_float3_field(data, "from_max_rot")?,
+            to_min_rot: atc_float3_field(data, "to_min_rot")?,
+            to_max_rot: atc_float3_field(data, "to_max_rot")?,
+            from_min_scale: atc_float3_field(data, "from_min_scale")?,
+            from_max_scale: atc_float3_field(data, "from_max_scale")?,
+            to_min_scale: atc_float3_field(data, "to_min_scale")?,
+            to_max_scale: atc_float3_field(data, "to_max_scale")?,
+        },
+    }
+    .Ok(decoded)
+}

@@ -1,0 +1,495 @@
+namespace ba_core.blend_bridge.meshdeform_geometry
+
+// Blender 5.3 MOD_meshdeform.cc evaluator for bound static and dynamic
+// Mesh Deform cages (bindcagecos, bindinfluences/bindoffsets,
+// bindweights legacy fallback, and dyngrid/dyninfluences/dynverts).
+
+priv const INVERT_VGROUP: i64 = 1i64
+priv const DYNAMIC_BIND: i64 = 2i64
+priv const MIN_INFLUENCE: f32 = 0.00001f32
+
+priv fn invert(m: math.Mat4) -> Option<math.Mat4> {
+    let det = m.determinant()
+    if !std.f32.is_finite(det) || det == 0.0f32 {
+        return .None
+    }
+    let .Some(inv) = m.try_inverse() else {
+        return .None
+    }
+    if math.Mat4.is_finite(inv) {
+        return .Some(inv)
+    }
+    .None
+}
+
+priv fn mdef_world(file: ba_blend.Blend, nodes: ba_core.blend_bridge.nodes_mesh.NodesContext, old: u64) -> Option<math.Mat4> {
+    if nodes.worlds.lookup(old) is .Some(m) {
+        return .Some(m)
+    }
+    let .Some(w) = file.object_world(old) else {
+        return .None
+    }
+    .Some(ba_core.mat4_from_cols_arr(w))
+}
+
+priv fn mdef_weight(weights: Vec<Vec<(u32, f32)>>, index: u64, g: u32) -> f32 {
+    if index >= weights.len() {
+        return 0.0f32
+    }
+    let list = weights[index]
+    for k in 0u64..list.len() {
+        if list[k].0 == g {
+            return list[k].1
+        }
+    }
+    0.0f32
+}
+
+priv fn mdef_read_f32(endian: ba_blend.Endian, bytes: [u8], off: u64) -> Option<f32> {
+    let .Some(end) = ba_core.checked_add_u64(off, 4u64) else {
+        return .None
+    }
+    if end > bytes.len() {
+        return .None
+    }
+    let b: [u8; 4] = [bytes[off], bytes[off + 1u64], bytes[off + 2u64], bytes[off + 3u64]]
+    .Some(ba_blend.Endian.f32(endian, b))
+}
+
+priv fn mdef_read_i32(endian: ba_blend.Endian, bytes: [u8], off: u64) -> Option<i32> {
+    let .Some(end) = ba_core.checked_add_u64(off, 4u64) else {
+        return .None
+    }
+    if end > bytes.len() {
+        return .None
+    }
+    let b: [u8; 4] = [bytes[off], bytes[off + 1u64], bytes[off + 2u64], bytes[off + 3u64]]
+    .Some(ba_blend.Endian.u32(endian, b).to_i32())
+}
+
+priv fn mdef_charge(mut remaining: u64, cost: u64) -> bool {
+    match ba_core.blend_bridge.eval.charge(mut remaining, cost) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+pub fn apply(
+    file: ba_blend.Blend,
+    owner: ba_blend.Object,
+    old: u64,
+    mesh: ba_blend.Mesh,
+    mut remaining: u64,
+    mut nodes: ba_core.blend_bridge.nodes_mesh.NodesContext
+) -> Option<ba_blend.Mesh> needs { std.sys.Fs, ba_core.CoreOs } {
+    let .Some(raw) = file.get(old) else {
+        return .None
+    }
+    if raw.ty != "MeshDeformModifierData" {
+        return .None
+    }
+    let target_old = raw.ptr("object")
+    if target_old == 0u64 || target_old == owner.old {
+        return .Some(mesh.clone())
+    }
+    let target_opt: Option<ba_blend.Object> = .None
+    for oi in 0u64..nodes.objects.len() {
+        if nodes.objects[oi].old == target_old {
+            target_opt = .Some(nodes.objects[oi].clone())
+            break
+        }
+    }
+    let target_obj: ba_blend.Object = if target_opt is .Some(o) {
+        o
+    } else {
+        let .Some(o) = file.object(target_old) else {
+            return .None
+        }
+        o
+    }
+    if target_obj.ty != ba_blend.ObjectType.Mesh {
+        return .None
+    }
+    let .Some(bindcage_bytes) = raw.data_bytes("bindcagecos") else {
+        return .Some(mesh.clone())
+    }
+    let vn_a = raw.int("verts_num")
+    let vn_b = raw.int("totvert")
+    let vn_raw = if vn_a > vn_b { vn_a } else { vn_b }
+    if vn_raw < 0i64 {
+        return .None
+    }
+    let verts_num = vn_raw.to_u64()
+    let cn_a = raw.int("cage_verts_num")
+    let cn_b = raw.int("totcagevert")
+    let cn_raw = if cn_a > cn_b { cn_a } else { cn_b }
+    if cn_raw < 0i64 {
+        return .None
+    }
+    let cage_verts_num = cn_raw.to_u64()
+    if verts_num != mesh.positions.len() {
+        return .Some(mesh.clone())
+    }
+    let .Some(cage_need) = ba_core.checked_mul_u64(cage_verts_num, 12u64) else {
+        return .None
+    }
+    if bindcage_bytes.len() < cage_need {
+        return .None
+    }
+
+    let target_mesh = match ba_core.blend_bridge.eval.target_mesh(file, target_old, mut remaining, mut nodes) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if target_mesh.positions.len() != cage_verts_num {
+        return .Some(mesh.clone())
+    }
+
+    let .Some(owner_world) = mdef_world(file, nodes, owner.old) else {
+        return .None
+    }
+    let .Some(target_world) = mdef_world(file, nodes, target_old) else {
+        return .None
+    }
+    let .Some(imat) = invert(target_world) else {
+        return .None
+    }
+    let cagemat = math.Mat4.mul(imat, owner_world)
+    let bindmat = ba_core.mat4_from_cols16(raw.floats16("bindmat"))
+    if !math.Mat4.is_finite(bindmat) {
+        return .None
+    }
+    let cmat = math.Mat4.mul(bindmat, cagemat)
+    let .Some(iobmat) = invert(cmat) else {
+        return .None
+    }
+    let icagemat = ba_core.mat3_from_mat4(iobmat)
+
+    let endian = raw.file.header.endian
+    let dco: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(cage_verts_num)
+    for a in 0u64..target_mesh.positions.len() {
+        let .Some(bx) = mdef_read_f32(endian, bindcage_bytes, a * 12u64) else {
+            return .None
+        }
+        let .Some(by) = mdef_read_f32(endian, bindcage_bytes, a * 12u64 + 4u64) else {
+            return .None
+        }
+        let .Some(bz) = mdef_read_f32(endian, bindcage_bytes, a * 12u64 + 8u64) else {
+            return .None
+        }
+        let co = bindmat.transform_point3(ba_core.v3_arr(target_mesh.positions[a]))
+        let delta = co.sub(math.Vec3.new(bx, by, bz))
+        if !math.Vec3.is_finite(delta) {
+            return .None
+        }
+        dco.push(delta)
+    }
+
+    let flag = raw.int("flag")
+    let invert_vg = (flag & INVERT_VGROUP) != 0i64
+    let dynamic = (flag & DYNAMIC_BIND) != 0i64
+    let defgrp_name = raw.string("defgrp_name")
+    let group_idx: Option<u32> = .None
+    if !defgrp_name.is_empty() {
+        for gi in 0u64..mesh.vertex_groups.len() {
+            if mesh.vertex_groups[gi] == defgrp_name {
+                if gi <= 4294967295u64 {
+                    group_idx = .Some(gi.to_u32())
+                }
+                break
+            }
+        }
+    }
+    if !defgrp_name.is_empty() && group_idx is .None && invert_vg {
+        // Missing group with invert_vgroup behaves as fac = 1.0 in Blender only when dvert is null;
+        // when dvert is non-null and defgrp_index == -1, MOD_get_vgroup sets dvert = nullptr.
+        let _keep_flag = flag
+    }
+
+    let out = mesh.clone()
+    out.normals.clear()
+    out.custom_normals = .None
+
+    if dynamic {
+        let .Some(dynverts_bytes) = raw.data_bytes("dynverts") else {
+            return .None
+        }
+        let .Some(dyngrid_bytes) = raw.data_bytes("dyngrid") else {
+            return .None
+        }
+        let .Some(dyninf_bytes) = raw.data_bytes("dyninfluences") else {
+            return .None
+        }
+        let size_raw = raw.int("dyngridsize")
+        if size_raw < -2147483648i64 || size_raw > 2147483647i64 {
+            return .None
+        }
+        let size = size_raw.to_i32()
+        if size <= 0i32 {
+            return .None
+        }
+        let size_u = size.to_u64()
+        let .Some(sq) = ba_core.checked_mul_u64(size_u, size_u) else {
+            return .None
+        }
+        let .Some(total_cells) = ba_core.checked_mul_u64(sq, size_u) else {
+            return .None
+        }
+        let .Some(dv_need) = ba_core.checked_mul_u64(verts_num, 4u64) else {
+            return .None
+        }
+        let .Some(dg_need) = ba_core.checked_mul_u64(total_cells, 8u64) else {
+            return .None
+        }
+        if dynverts_bytes.len() < dv_need || dyngrid_bytes.len() < dg_need {
+            return .None
+        }
+        let cellmin = ba_core.v3_arr(raw.floats3("dyncellmin"))
+        let cellwidth = raw.float("dyncellwidth")
+        if !math.Vec3.is_finite(cellmin) || !std.f32.is_finite(cellwidth) || cellwidth <= 0.0f32 {
+            return .None
+        }
+        let charge_cost = std.u64.saturating_mul(verts_num, 8u64)
+        if !mdef_charge(mut remaining, charge_cost) {
+            return .None
+        }
+        let max_i = size - 1i32
+        for iter in 0u64..out.positions.len() {
+            let .Some(flag_i) = mdef_read_i32(endian, dynverts_bytes, iter * 4u64) else {
+                return .None
+            }
+            if flag_i == 0i32 {
+                continue
+            }
+            let fac = 1.0f32
+            if group_idx is .Some(g) {
+                let w = mdef_weight(out.weights, iter, g)
+                fac = if invert_vg { 1.0f32 - w } else { w }
+                if fac <= 0.0f32 {
+                    continue
+                }
+            }
+            let p3 = cagemat.transform_point3(ba_core.v3_arr(out.positions[iter]))
+            let gridvec = p3.sub(cellmin).sub(math.Vec3.splat(cellwidth * 0.5f32)).div(math.Vec3.splat(cellwidth))
+            let ix = gridvec.x.to_i32()
+            let iy = gridvec.y.to_i32()
+            let iz = gridvec.z.to_i32()
+            let dx = gridvec.x - ix.to_f32()
+            let dy = gridvec.y - iy.to_f32()
+            let dz = gridvec.z - iz.to_f32()
+            let co = math.Vec3.ZERO
+            let totweight = 0.0f32
+            for corner in 0u64..8u64 {
+                let x_raw = if (corner & 1u64) != 0u64 { ix + 1i32 } else { ix }
+                let wx = if (corner & 1u64) != 0u64 { dx } else { 1.0f32 - dx }
+                let y_raw = if (corner & 2u64) != 0u64 { iy + 1i32 } else { iy }
+                let wy = if (corner & 2u64) != 0u64 { dy } else { 1.0f32 - dy }
+                let z_raw = if (corner & 4u64) != 0u64 { iz + 1i32 } else { iz }
+                let wz = if (corner & 4u64) != 0u64 { dz } else { 1.0f32 - dz }
+                let x = if x_raw < 0i32 { 0i32 } else if x_raw > max_i { max_i } else { x_raw }
+                let y = if y_raw < 0i32 { 0i32 } else if y_raw > max_i { max_i } else { y_raw }
+                let z = if z_raw < 0i32 { 0i32 } else if z_raw > max_i { max_i } else { z_raw }
+                let xu = x.to_u64()
+                let yu = y.to_u64()
+                let zu = z.to_u64()
+                let cell_idx = xu + yu * size_u + zu * size_u * size_u
+                let weight = wx * wy * wz
+                let .Some(cell_off_i) = mdef_read_i32(endian, dyngrid_bytes, cell_idx * 8u64) else {
+                    return .None
+                }
+                if cell_off_i < 0i32 {
+                    return .None
+                }
+                let cell_off = cell_off_i.to_u64()
+                let .Some(cell_num_i) = mdef_read_i32(endian, dyngrid_bytes, cell_idx * 8u64 + 4u64) else {
+                    return .None
+                }
+                if cell_num_i < 0i32 {
+                    return .None
+                }
+                let cell_num = cell_num_i.to_u64()
+                for j in 0u64..cell_num {
+                    let .Some(added) = ba_core.checked_add_u64(cell_off, j) else {
+                        return .None
+                    }
+                    let .Some(inf_byte) = ba_core.checked_mul_u64(added, 8u64) else {
+                        return .None
+                    }
+                    let .Some(v_idx_i) = mdef_read_i32(endian, dyninf_bytes, inf_byte) else {
+                        return .None
+                    }
+                    if v_idx_i < 0i32 {
+                        return .None
+                    }
+                    let v_idx = v_idx_i.to_u64()
+                    let .Some(inf_w_off) = ba_core.checked_add_u64(inf_byte, 4u64) else {
+                        return .None
+                    }
+                    let .Some(inf_w) = mdef_read_f32(endian, dyninf_bytes, inf_w_off) else {
+                        return .None
+                    }
+                    if v_idx >= dco.len() {
+                        return .None
+                    }
+                    let cw = weight * inf_w
+                    co = co.add(dco[v_idx].scale(cw))
+                    totweight += cw
+                }
+            }
+            if totweight > 0.0f32 {
+                let delta = math.Mat3.mul_vec3(icagemat, co.scale(fac / totweight))
+                let updated = math.Vec3.add(ba_core.v3_arr(out.positions[iter]), delta)
+                if !math.Vec3.is_finite(updated) {
+                    return .None
+                }
+                out.positions[iter] = [updated.x, updated.y, updated.z]
+            }
+        }
+        return .Some(out)
+    }
+
+    let off_opt = raw.data_bytes("bindoffsets")
+    let inf_opt = raw.data_bytes("bindinfluences")
+    if off_opt is .Some(off_bytes) {
+        if inf_opt is .Some(inf_bytes) {
+            let .Some(vp1) = ba_core.checked_add_u64(verts_num, 1u64) else {
+                return .None
+            }
+            let .Some(off_need) = ba_core.checked_mul_u64(vp1, 4u64) else {
+                return .None
+            }
+            if off_bytes.len() < off_need {
+                return .None
+            }
+            let .Some(inf_elems) = ba_core.checked_add_u64(inf_bytes.len() / 8u64, verts_num) else {
+                return .None
+            }
+            if !mdef_charge(mut remaining, inf_elems) {
+                return .None
+            }
+            for iter in 0u64..out.positions.len() {
+                let fac = 1.0f32
+                if group_idx is .Some(g) {
+                    let w = mdef_weight(out.weights, iter, g)
+                    fac = if invert_vg { 1.0f32 - w } else { w }
+                    if fac <= 0.0f32 {
+                        continue
+                    }
+                }
+                let .Some(start_i) = mdef_read_i32(endian, off_bytes, iter * 4u64) else {
+                    return .None
+                }
+                if start_i < 0i32 {
+                    return .None
+                }
+                let start = start_i.to_u64()
+                let .Some(end_i) = mdef_read_i32(endian, off_bytes, (iter + 1u64) * 4u64) else {
+                    return .None
+                }
+                if end_i < 0i32 {
+                    return .None
+                }
+                let end = end_i.to_u64()
+                if start > end {
+                    return .None
+                }
+                let .Some(end8) = ba_core.checked_mul_u64(end, 8u64) else {
+                    return .None
+                }
+                if end8 > inf_bytes.len() {
+                    return .None
+                }
+                let co = math.Vec3.ZERO
+                let totweight = 0.0f32
+                for a in start..end {
+                    let a8 = a * 8u64
+                    let .Some(v_idx_i) = mdef_read_i32(endian, inf_bytes, a8) else {
+                        return .None
+                    }
+                    if v_idx_i < 0i32 {
+                        return .None
+                    }
+                    let v_idx = v_idx_i.to_u64()
+                    let .Some(w) = mdef_read_f32(endian, inf_bytes, a8 + 4u64) else {
+                        return .None
+                    }
+                    if v_idx >= dco.len() {
+                        return .None
+                    }
+                    co = co.add(dco[v_idx].scale(w))
+                    totweight += w
+                }
+                if totweight > 0.0f32 {
+                    let delta = math.Mat3.mul_vec3(icagemat, co.scale(fac / totweight))
+                    let updated = math.Vec3.add(ba_core.v3_arr(out.positions[iter]), delta)
+                    if !math.Vec3.is_finite(updated) {
+                        return .None
+                    }
+                    out.positions[iter] = [updated.x, updated.y, updated.z]
+                }
+            }
+            return .Some(out)
+        }
+    }
+
+    // Legacy pre-compact bindweights matrix fallback (BKE_modifier_mdef_compact_influences).
+    let .Some(bw_bytes) = raw.data_bytes("bindweights") else {
+        return .None
+    }
+    let .Some(total_bw) = ba_core.checked_mul_u64(verts_num, cage_verts_num) else {
+        return .None
+    }
+    let .Some(bw_need) = ba_core.checked_mul_u64(total_bw, 4u64) else {
+        return .None
+    }
+    if bw_bytes.len() < bw_need {
+        return .None
+    }
+    if !mdef_charge(mut remaining, total_bw) {
+        return .None
+    }
+    for iter in 0u64..out.positions.len() {
+        let fac = 1.0f32
+        if group_idx is .Some(g) {
+            let w = mdef_weight(out.weights, iter, g)
+            fac = if invert_vg { 1.0f32 - w } else { w }
+            if fac <= 0.0f32 {
+                continue
+            }
+        }
+        let row_base = iter * cage_verts_num
+        let tot = 0.0f32
+        for a in 0u64..cage_verts_num {
+            let .Some(w) = mdef_read_f32(endian, bw_bytes, (row_base + a) * 4u64) else {
+                return .None
+            }
+            if w > MIN_INFLUENCE {
+                tot += w
+            }
+        }
+        if tot <= 0.0f32 {
+            continue
+        }
+        let co = math.Vec3.ZERO
+        let totweight = 0.0f32
+        for a in 0u64..dco.len() {
+            let .Some(w) = mdef_read_f32(endian, bw_bytes, (row_base + a) * 4u64) else {
+                return .None
+            }
+            if w > MIN_INFLUENCE {
+                let nw = w / tot
+                co = co.add(dco[a].scale(nw))
+                totweight += nw
+            }
+        }
+        if totweight > 0.0f32 {
+            let delta = math.Mat3.mul_vec3(icagemat, co.scale(fac / totweight))
+            let updated = math.Vec3.add(ba_core.v3_arr(out.positions[iter]), delta)
+            if !math.Vec3.is_finite(updated) {
+                return .None
+            }
+            out.positions[iter] = [updated.x, updated.y, updated.z]
+        }
+    }
+    .Some(out)
+}

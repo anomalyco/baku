@@ -1,0 +1,2499 @@
+namespace ba_core.blend_bridge.grease_pencil
+
+//! Blender 5.3 Grease Pencil v3 (OB_GREASE_PENCIL / ID_GP) evaluation,
+//! modifier stack, held-frame caching, and shared evaluation helpers.
+
+pub const GP_COLOR_ATTR: str = "gp_color"
+pub const FRAC_1_SQRT_3: f32 = 0.577_350_26f32
+pub const CAP_SEGMENTS: u64 = 10u64
+pub const DOT_SEGMENTS: u64 = 16u64
+pub const OPAQUE_EPS: f32 = 1.0f32 - 1e-5f32
+
+@derive(Copy, Eq, Hash, Show)
+pub struct GpMeshKey {
+    pub old: u64
+    pub hash: ba_scene_graph.HashKey32
+}
+
+@derive(Copy, Eq, Show)
+pub struct GpCacheStats {
+    pub drawing_hits: u64 = 0u64
+    pub drawing_misses: u64 = 0u64
+    pub mesh_hits: u64 = 0u64
+    pub mesh_misses: u64 = 0u64
+}
+
+pub fn GpCacheStats.default() -> GpCacheStats {
+    return GpCacheStats {}
+}
+
+/// Held-frame and drawing-decode cache with explicit ownership.
+pub struct GpCache {
+    pub document_id: Option<[u8; 16]>
+    pub drawings: Map<ba_core.U64Pair, ba_blend.GpDrawing>
+    pub meshes: Map<GpMeshKey, CachedGpOutput>
+    pub stats: GpCacheStats
+}
+
+pub fn GpCache.default() -> GpCache {
+    return GpCache {
+        document_id: .None,
+        drawings: Map.new<ba_core.U64Pair, ba_blend.GpDrawing>(),
+        meshes: Map.new<GpMeshKey, CachedGpOutput>(),
+        stats: GpCacheStats {},
+    }
+}
+
+/// Snapshot the Grease Pencil v3 cache counters.
+pub fn cache_stats(cache: GpCache) -> GpCacheStats {
+    return cache.stats
+}
+
+pub fn GpCache.cache_stats(cache: GpCache) -> GpCacheStats {
+    return cache.stats
+}
+
+priv fn gpa_ensure_cache_doc(mut cache: GpCache, document_id: [u8; 16]) {
+    let same = false
+    if cache.document_id is .Some(cur) {
+        if cur == document_id {
+            same = true
+        }
+    }
+    if !same {
+        cache.document_id = .Some(document_id)
+        cache.drawings.clear()
+        cache.meshes.clear()
+    }
+}
+
+priv fn gpa_get_or_decode_drawing(
+    blend: ba_blend.Blend,
+    document_id: [u8; 16],
+    gp: ba_blend.GreasePencil,
+    drawing_index: u64,
+    mut cache: GpCache,
+) -> Option<ba_blend.GpDrawing> {
+    gpa_ensure_cache_doc(mut cache, document_id)
+    let dkey = ba_core.U64Pair { a: gp.old, b: drawing_index }
+    let hit = cache.drawings.lookup(dkey)
+    if hit is .Some(found) {
+        cache.stats.drawing_hits = cache.stats.drawing_hits + 1u64
+        return .Some(found)
+    }
+    cache.stats.drawing_misses = cache.stats.drawing_misses + 1u64
+    let decoded_opt = gp.decode_drawing(blend, drawing_index)
+    if decoded_opt is .None {
+        return .None
+    }
+    let .Some(decoded) = decoded_opt else {
+        return .None
+    }
+    gpa_ensure_cache_doc(mut cache, document_id)
+    let ret = decoded.clone()
+    cache.drawings.insert(dkey, move decoded)
+    return .Some(ret)
+}
+
+pub enum GpShaderKind {
+    Solid,
+    Textured {
+        image_old: u64,
+        mix_tex_bits: u32,
+        clamp: bool,
+    },
+    Gradient {
+        radial: bool,
+        ramp: ba_blend.ColorRamp,
+    },
+}
+
+pub struct GpShaderSpec {
+    pub use_lights: bool
+    pub opaque: bool
+    pub blend_mode: ba_blend.GpBlendMode
+    pub kind: GpShaderKind
+    pub digest: u64
+}
+
+@overflow(wrap)
+pub fn GpShaderSpec.new(use_lights: bool, opaque: bool, blend_mode: ba_blend.GpBlendMode, kind: GpShaderKind) -> GpShaderSpec {
+    let h = std.hash.Blake3.new()
+    let head: [u8; 3] = [gpa_bool_u8(use_lights), gpa_bool_u8(opaque), gpa_blend_mode_u8(blend_mode)]
+    h.update(head)
+    match kind.clone() {
+        .Solid => {
+            let tag: [u8; 1] = [0u8]
+            h.update(tag)
+        }
+        .Textured { image_old, mix_tex_bits, clamp } => {
+            let tag: [u8; 1] = [1u8]
+            h.update(tag)
+            h.update(gpa_u64_le(image_old))
+            h.update(gpa_u32_le(mix_tex_bits))
+            let cb: [u8; 1] = [gpa_bool_u8(clamp)]
+            h.update(cb)
+        }
+        .Gradient { radial, ramp } => {
+            let tag: [u8; 2] = [2u8, gpa_bool_u8(radial)]
+            h.update(tag)
+            let modes: [u8; 3] = [ramp.interpolation, ramp.hue_interpolation, ramp.color_mode]
+            h.update(modes)
+            h.update(gpa_u32_le(ramp.stops.len().to_u32()))
+            for si in 0u64..ramp.stops.len() {
+                let st = ramp.stops[si]
+                h.update(gpa_u32_le(std.f32.to_bits(st.pos)))
+                for k in 0u64..4u64 {
+                    h.update(gpa_u32_le(std.f32.to_bits(st.color[k])))
+                }
+            }
+        }
+    }
+    let fin = h.finish()
+    let digest = std.bytes.load_u64_le(fin, 0u64)
+    return GpShaderSpec {
+        use_lights: use_lights,
+        opaque: opaque,
+        blend_mode: blend_mode,
+        kind: kind.clone(),
+        digest: digest,
+    }
+}
+
+pub fn GpShaderSpec.needs_uv(s: GpShaderSpec) -> bool {
+    match s.kind.clone() {
+        .Solid => return false
+        _ => return true
+    }
+}
+
+pub struct CachedGpOutput {
+    pub positions: Vec<[f32; 3]>
+    pub indices: Vec<[u32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub uv: Vec<[f32; 2]>
+    pub tri_material: Vec<u32>
+    pub color_bytes: Vec<u8>
+    pub shaders: Vec<GpShaderSpec>
+}
+
+pub struct CameraView {
+    pub pos: math.Vec3
+    pub forward: math.Vec3
+    pub right: math.Vec3
+    pub up: math.Vec3
+    pub ortho: bool
+}
+
+pub fn CameraView.from_scene(scene: ba_scene_graph.Scene) -> CameraView {
+    let cam_id = scene.render.camera
+    if !gpa_id_is_zero(cam_id) {
+        let ent_opt = scene.entities.get_view(ba_core.id_key(cam_id))
+        if ent_opt is .Some(ent) {
+            let m = ba_core.blend_bridge.matrix(ent.transform)
+            let pos = m.transform_point3(math.Vec3.ZERO)
+            let forward = gpa_normalize_or(m.transform_vector3(math.Vec3.NEG_Z), math.Vec3.Y)
+            let right = gpa_normalize_or(m.transform_vector3(math.Vec3.X), math.Vec3.X)
+            let up = gpa_normalize_or(m.transform_vector3(math.Vec3.Y), math.Vec3.Z)
+            let ortho = false
+            let cam_opt = scene.cameras.get_view(ba_core.id_key(cam_id))
+            if cam_opt is .Some(c) {
+                if c.projection == 2u32 {
+                    ortho = true
+                }
+            }
+            return CameraView {
+                pos: pos,
+                forward: forward,
+                right: right,
+                up: up,
+                ortho: ortho,
+            }
+        }
+    }
+    return CameraView {
+        pos: math.Vec3.new(0.0f32, -10.0f32, 0.0f32),
+        forward: math.Vec3.Y,
+        right: math.Vec3.X,
+        up: math.Vec3.Z,
+        ortho: false,
+    }
+}
+
+pub fn CameraView.to_camera(cam: CameraView, world_pos: math.Vec3) -> math.Vec3 {
+    if cam.ortho {
+        return cam.forward.neg()
+    }
+    let d = cam.pos.sub(world_pos)
+    return gpa_normalize_or(d, cam.forward.neg())
+}
+
+pub fn CameraView.distance(cam: CameraView, world_pos: math.Vec3) -> f32 {
+    if cam.ortho {
+        return 10.0f32
+    }
+    let d = cam.pos.sub(world_pos).length()
+    return std.f32.max(d, 1e-4f32)
+}
+
+pub fn CameraView.hash_into(cam: CameraView, mut h: std.hash.Blake3) {
+    gpa_hash_vec3_canon(mut h, cam.pos)
+    gpa_hash_vec3_canon(mut h, cam.forward)
+    gpa_hash_vec3_canon(mut h, cam.right)
+    gpa_hash_vec3_canon(mut h, cam.up)
+    let ob: [u8; 1] = [gpa_bool_u8(cam.ortho)]
+    h.update(ob)
+}
+
+pub fn canon_bits(v: f32) -> u32 {
+    if v == 0.0f32 {
+        return 0u32
+    }
+    return std.f32.to_bits(v)
+}
+
+pub fn hash_mat4(mut h: std.hash.Blake3, m: math.Mat4) {
+    gpa_hash_vec4_canon(mut h, m.x_axis)
+    gpa_hash_vec4_canon(mut h, m.y_axis)
+    gpa_hash_vec4_canon(mut h, m.z_axis)
+    gpa_hash_vec4_canon(mut h, m.w_axis)
+}
+
+pub fn stage(
+    blend: ba_blend.Blend,
+    dir: str,
+    mut scene: ba_scene_graph.Scene,
+    objects: [ba_blend.Object],
+    membership: Option<Set<u64>>,
+    worlds: Map<u64, math.Mat4>,
+    poses: Map<u64, ba_core.blend_bridge.rigs.Pose>,
+    document_id: [u8; 16],
+    ns: [u8; 16],
+    frame: f32,
+    mut used_meshes: Set<ba_scene_graph.IdKey16>,
+    mut warnings: Vec<str>,
+) -> Result<(), ba_core.Error> needs { std.sys.Fs } {
+    let cache = GpCache.default()
+    return stage_with_cache(
+        blend,
+        dir,
+        mut scene,
+        objects,
+        membership,
+        worlds,
+        poses,
+        document_id,
+        ns,
+        frame,
+        mut cache,
+        mut used_meshes,
+        mut warnings,
+    )
+}
+
+pub fn stage_with_cache(
+    blend: ba_blend.Blend,
+    dir: str,
+    mut scene: ba_scene_graph.Scene,
+    objects: [ba_blend.Object],
+    membership: Option<Set<u64>>,
+    worlds: Map<u64, math.Mat4>,
+    poses: Map<u64, ba_core.blend_bridge.rigs.Pose>,
+    document_id: [u8; 16],
+    ns: [u8; 16],
+    frame: f32,
+    mut cache: GpCache,
+    mut used_meshes: Set<ba_scene_graph.IdKey16>,
+    mut warnings: Vec<str>,
+) -> Result<(), ba_core.Error> needs { std.sys.Fs } {
+    if blend.evaluation != ba_blend.InstanceMode.Render {
+        return .Ok(())
+    }
+    let any_gp = false
+    for oi in 0u64..objects.len() {
+        if objects[oi].ty == ba_blend.ObjectType.GreasePencil {
+            any_gp = true
+            break
+        }
+    }
+    if !any_gp {
+        return .Ok(())
+    }
+
+    let cam = CameraView.from_scene(scene)
+    let scene_frame = std.f32.floor(frame).to_i32()
+    let sr = gpa_scene_frame_range(blend)
+    let scene_sfra = sr.0
+    let scene_efra = sr.1
+
+    for oi in 0u64..objects.len() {
+        let o = objects[oi]
+        if o.ty != ba_blend.ObjectType.GreasePencil {
+            continue
+        }
+        if membership is .Some(ids) {
+            if !ids.contains(o.old) {
+                continue
+            }
+        }
+        let ent_id = ba_core.blend_bridge.key(ns, b"OB", o.old)
+        let ent_key = ba_core.id_key(ent_id)
+        let vis_opt: Option<u32> = match scene.entities.get_view(ent_key) {
+            .Some(e) => Option.Some(e.visibility),
+            .None => .None,
+        }
+        if vis_opt is .None {
+            continue
+        }
+        let .Some(ent_vis) = vis_opt else {
+            continue
+        }
+        if ent_vis == 0u32 {
+            continue
+        }
+        let gp_opt = blend.grease_pencil(o.data)
+        if gp_opt is .None {
+            continue
+        }
+        let .Some(gp) = gp_opt else {
+            continue
+        }
+        let ob_world = match worlds.lookup(o.old) {
+            .Some(w) => w,
+            .None => ba_core.mat4_from_cols_arr(o.matrix_world),
+        }
+        if !math.Mat4.is_finite(ob_world) || std.f32.abs(math.Mat4.determinant(ob_world)) < 1e-12f32 {
+            continue
+        }
+        let ob_use_lights = false
+        let ob_val_opt = blend.get(o.old)
+        if ob_val_opt is .Some(v) {
+            if (v.int("dtx") & ba_blend.OB_USE_GPENCIL_LIGHTS) != 0i64 {
+                ob_use_lights = true
+            }
+        }
+
+        let (slot_mats, styles) = gpa_collect_object_styles(blend, o, gp)
+        let all_mods = ba_blend.read_gp_modifiers(blend, o.old)
+        let modifiers = Vec.with_capacity<ba_blend.GpModifier>(all_mods.len())
+        for mi in 0u64..all_mods.len() {
+            if all_mods[mi].show_render {
+                modifiers.push(all_mods[mi].clone())
+            }
+        }
+
+        let active_by_name = Map.with_capacity<str, bool>(gp.layers.len())
+        let layer_frames = Vec.with_capacity<Option<(i32, u64)>>(gp.layers.len())
+        for li in 0u64..gp.layers.len() {
+            let lyr = gp.layers[li].clone()
+            let eval_frame = gpa_remap_layer_frame(gp, lyr, modifiers.view_of(), scene_frame, scene_sfra, scene_efra)
+            let resolved_opt: Option<(i32, u64)> = .None
+            let at_opt = lyr.frame_at(eval_frame)
+            if at_opt is .Some(pair) {
+                let fr = pair.1
+                if fr.drawing_index >= 0i32 {
+                    let didx = fr.drawing_index.to_u64()
+                    if didx < gp.drawing_ptrs.len() {
+                        resolved_opt = .Some((pair.0, didx))
+                    }
+                }
+            }
+            let has_active = resolved_opt is .Some(_)
+            active_by_name.insert(lyr.name.clone(), has_active)
+            layer_frames.push(resolved_opt)
+        }
+
+        let active_layers = Vec.new<ActiveLayer>()
+        for li in 0u64..gp.layers.len() {
+            let lyr = gp.layers[li].clone()
+            if !lyr.visible || lyr.opacity <= 0.0f32 {
+                continue
+            }
+            let res_opt = layer_frames[li]
+            if res_opt is .None {
+                continue
+            }
+            let .Some(res) = res_opt else {
+                continue
+            }
+            let start_frame = res.0
+            let drawing_index = res.1
+            if lyr.use_masks && gpa_is_masked_out_by_empty_masks(lyr, active_by_name) {
+                continue
+            }
+            let layer_to_ob = gpa_layer_to_object_space(lyr, ob_world, worlds, poses, blend)
+            if !math.Mat4.is_finite(layer_to_ob) {
+                continue
+            }
+            let use_lights = ob_use_lights && lyr.use_lights
+            active_layers.push(ActiveLayer {
+                lyr: lyr.clone(),
+                start_frame: start_frame,
+                drawing_index: drawing_index,
+                layer_to_ob: layer_to_ob,
+                use_lights: use_lights,
+            })
+        }
+
+        if active_layers.is_empty() {
+            gpa_clear_entity(mut scene, ent_key)
+            continue
+        }
+
+        let eval_hash = gpa_compute_eval_hash(
+            blend,
+            o,
+            gp,
+            active_layers.view_of(),
+            modifiers.view_of(),
+            slot_mats.view_of(),
+            styles.view_of(),
+            ob_world,
+            cam,
+            worlds,
+            poses,
+            frame,
+        )
+        let mesh_key = GpMeshKey { old: o.old, hash: ba_core.hash_key(eval_hash) }
+        let cached_opt = cache.meshes.lookup(mesh_key)
+        let output: CachedGpOutput = match cached_opt {
+            .Some(hit) => {
+                cache.stats.mesh_hits = cache.stats.mesh_hits + 1u64
+                hit
+            }
+            .None => {
+                cache.stats.mesh_misses = cache.stats.mesh_misses + 1u64
+                let built = gpa_build_gp_object(
+                    blend,
+                    document_id,
+                    o,
+                    gp,
+                    active_layers.view_of(),
+                    modifiers.view_of(),
+                    slot_mats.view_of(),
+                    styles.view_of(),
+                    ob_world,
+                    cam,
+                    worlds,
+                    poses,
+                    frame,
+                    mut cache,
+                )
+                let stored = built.clone()
+                cache.meshes.insert(mesh_key, move stored)
+                built
+            }
+        }
+
+        if output.indices.is_empty() || output.positions.is_empty() {
+            gpa_clear_entity(mut scene, ent_key)
+            continue
+        }
+
+        let slots = Vec.with_capacity<[u8; 16]>(output.shaders.len())
+        for si in 0u64..output.shaders.len() {
+            let spec = output.shaders[si].clone()
+            let mat_id = ba_core.blend_bridge.key(ns, b"GPMA", spec.digest)
+            let mat_key = ba_core.id_key(mat_id)
+            if !scene.materials.contains(mat_key) {
+                let graph = build_gp_shader(blend, dir, mut scene, spec, mut warnings)?
+                scene.materials.insert(mat_key, move graph)
+            }
+            slots.push(mat_id)
+        }
+
+        let attr_name = ba_core.lift_bsg(scene.resources.string(GP_COLOR_ATTR))?
+        let attr_data = ba_core.lift_bsg(scene.resources.raw(8u16, move output.color_bytes.clone()))?
+        let attrs = Vec.new<ba_scene_graph.Attribute>()
+        attrs.push(ba_scene_graph.Attribute {
+            name: attr_name,
+            domain: 1u16,
+            format: 8u16,
+            semantic: 0u16,
+            flags: 0u16,
+            count: output.positions.len(),
+            data: attr_data,
+        })
+
+        let mesh_id = ba_core.blend_bridge.key(ns, b"GP", o.old)
+        let mesh_id_key = ba_core.id_key(mesh_id)
+        let tri_count = output.indices.len()
+        let scene_mesh = ba_scene_graph.Mesh {
+            positions: output.positions.clone(),
+            indices: output.indices.clone(),
+            normals: output.normals.clone(),
+            corner_normals: false,
+            uv: output.uv.clone(),
+            tri_material: output.tri_material.clone(),
+            tri_flags: Vec.filled<u8>(tri_count, 0u8),
+            attrs: attrs,
+            slots: slots,
+            author_topology: ba_scene_graph.h_null(),
+            deform: ba_scene_graph.h_null(),
+        }
+        scene.meshes.insert(mesh_id_key, move scene_mesh)
+        used_meshes.insert(mesh_id_key)
+
+        let ent_opt = scene.entities.get_cloned(ent_key)
+        match ent_opt {
+            .Some(ent) => {
+                let upd = ent
+                upd.geometry = mesh_id
+                upd.visibility = upd.visibility & 1u32
+                let _old = scene.entities.replace(ent_key, move upd)
+            }
+            .None => {}
+        }
+    }
+
+    return .Ok(())
+}
+
+pub struct ActiveLayer {
+    pub lyr: ba_blend.GpLayer
+    pub start_frame: i32
+    pub drawing_index: u64
+    pub layer_to_ob: math.Mat4
+    pub use_lights: bool
+}
+
+priv fn gpa_scene_frame_range(blend: ba_blend.Blend) -> (i32, i32) {
+    let sc_opt: Option<ba_blend.Value> = .None
+    let globs = blend.ids("GLOB")
+    if globs.len() > 0u64 {
+        let cur_opt = globs[0u64].follow("curscene")
+        if cur_opt is .Some(sc) {
+            if sc.ty == "Scene" {
+                sc_opt = .Some(sc)
+            }
+        }
+    }
+    if sc_opt is .None {
+        let scs = blend.ids("SC")
+        if scs.len() > 0u64 {
+            sc_opt = .Some(scs[0u64])
+        }
+    }
+    if sc_opt is .None {
+        return (1i32, 250i32)
+    }
+    let .Some(sc) = sc_opt else {
+        return (1i32, 250i32)
+    }
+    let sfra = sc.int("r.sfra").to_i32()
+    let efra = sc.int("r.efra").to_i32()
+    if efra >= sfra {
+        return (sfra, efra)
+    }
+    return (1i32, 250i32)
+}
+
+priv fn gpa_is_masked_out_by_empty_masks(lyr: ba_blend.GpLayer, active_by_name: Map<str, bool>) -> bool {
+    let has_positive_mask = false
+    let any_positive_active = false
+    for mi in 0u64..lyr.masks.len() {
+        let mask = lyr.masks[mi]
+        if mask.hide || mask.invert {
+            continue
+        }
+        has_positive_mask = true
+        let active_opt = active_by_name.lookup_str(mask.layer_name)
+        if active_opt is .Some(active) {
+            if active {
+                any_positive_active = true
+                break
+            }
+        }
+    }
+    return has_positive_mask && !any_positive_active
+}
+
+priv fn gpa_collect_object_styles(
+    blend: ba_blend.Blend,
+    o: ba_blend.Object,
+    gp: ba_blend.GreasePencil,
+) -> (Vec<u64>, Vec<ba_blend.GpMaterialStyle>) {
+    let count = o.material_slots.len()
+    if gp.materials.len() > count {
+        count = gp.materials.len()
+    }
+    if count == 0u64 {
+        let mats = Vec.new<u64>()
+        mats.push(0u64)
+        let styles = Vec.new<ba_blend.GpMaterialStyle>()
+        styles.push(ba_blend.GpMaterialStyle.default())
+        return (mats, styles)
+    }
+    let mats = Vec.with_capacity<u64>(count)
+    let styles = Vec.with_capacity<ba_blend.GpMaterialStyle>(count)
+    for i in 0u64..count {
+        let mat_old = 0u64
+        let have_mat = false
+        if i < o.material_slots.len() {
+            let mval = o.material_slots[i].material
+            if mval != 0u64 {
+                mat_old = mval
+                have_mat = true
+            }
+        }
+        if !have_mat && i < gp.materials.len() {
+            mat_old = gp.materials[i]
+        }
+        let style_opt = ba_blend.read_material_gp_style(blend, mat_old)
+        let style = match style_opt {
+            .Some(s) => s,
+            .None => ba_blend.GpMaterialStyle.default(),
+        }
+        mats.push(mat_old)
+        styles.push(move style)
+    }
+    return (mats, styles)
+}
+
+priv fn gpa_euler_xyz_mat4(rot: [f32; 3]) -> math.Mat4 {
+    let qz = math.Quat.from_rotation_z(rot[2])
+    let qy = math.Quat.from_rotation_y(rot[1])
+    let qx = math.Quat.from_rotation_x(rot[0])
+    let q = math.Quat.mul(math.Quat.mul(qz, qy), qx)
+    return math.Mat4.from_quat(q)
+}
+
+priv fn gpa_loc_rot_scale(loc: [f32; 3], rot: [f32; 3], scale: [f32; 3]) -> math.Mat4 {
+    let t = math.Mat4.from_translation(ba_core.v3_arr(loc))
+    let r = gpa_euler_xyz_mat4(rot)
+    let s = math.Mat4.from_scale(ba_core.v3_arr(scale))
+    return math.Mat4.mul(math.Mat4.mul(t, r), s)
+}
+
+priv fn gpa_layer_to_object_space(
+    lyr: ba_blend.GpLayer,
+    ob_world: math.Mat4,
+    worlds: Map<u64, math.Mat4>,
+    poses: Map<u64, ba_core.blend_bridge.rigs.Pose>,
+    blend: ba_blend.Blend,
+) -> math.Mat4 {
+    let local = gpa_loc_rot_scale(lyr.translation, lyr.rotation, lyr.scale)
+    if lyr.parent == 0u64 {
+        return local
+    }
+    let pw_opt = worlds.lookup(lyr.parent)
+    let parent_world: math.Mat4 = match pw_opt {
+        .Some(w) => w
+        .None => match blend.object_world(lyr.parent) {
+            .Some(m) => ba_core.mat4_from_cols_arr(m)
+            .None => math.Mat4.IDENTITY
+        }
+    }
+    let parent_to_world: math.Mat4 = parent_world
+    if !lyr.parent_bone.is_empty() {
+        let pose_opt = gpa_bone_pose_matrix(blend, lyr.parent, lyr.parent_bone, poses)
+        if pose_opt is .Some(pose_mat) {
+            parent_to_world = math.Mat4.mul(parent_world, pose_mat)
+        }
+    }
+    let parent_inv = ba_core.mat4_from_cols_arr(lyr.parent_inv)
+    let a = math.Mat4.mul(gpa_inv_mat4(ob_world), parent_to_world)
+    let b = math.Mat4.mul(a, parent_inv)
+    return math.Mat4.mul(b, local)
+}
+
+priv fn gpa_bone_pose_matrix(
+    blend: ba_blend.Blend,
+    arm_old: u64,
+    bone_name: str,
+    poses: Map<u64, ba_core.blend_bridge.rigs.Pose>,
+) -> Option<math.Mat4> {
+    let pose_opt = poses.get_view(arm_old)
+    if pose_opt is .Some(pose) {
+        let entry_opt = pose.bones.get_view_str(bone_name)
+        if entry_opt is .Some(entry) {
+            return .Some(entry.0)
+        }
+    }
+    let arm_opt = blend.get(arm_old)
+    if arm_opt is .None {
+        return .None
+    }
+    let .Some(arm_ob) = arm_opt else {
+        return .None
+    }
+    let pose_v_opt = arm_ob.follow("pose")
+    if pose_v_opt is .None {
+        return .None
+    }
+    let .Some(pose_v) = pose_v_opt else {
+        return .None
+    }
+    let chans = pose_v.list("chanbase")
+    let ch_opt: Option<ba_blend.Value> = .None
+    for ci in 0u64..chans.len() {
+        if chans[ci].string("name") == bone_name {
+            ch_opt = .Some(chans[ci])
+            break
+        }
+    }
+    if ch_opt is .None {
+        return .None
+    }
+    let .Some(ch) = ch_opt else {
+        return .None
+    }
+    let flat = ch.floats16("pose_mat")
+    let all_fin = true
+    let all_zero = true
+    for fi in 0u64..16u64 {
+        if !std.f32.is_finite(flat[fi]) {
+            all_fin = false
+        }
+        if flat[fi] != 0.0f32 {
+            all_zero = false
+        }
+    }
+    if !all_fin || all_zero {
+        return .None
+    }
+    return .Some(ba_core.mat4_from_cols16(flat))
+}
+
+priv fn gpa_compute_eval_hash(
+    blend: ba_blend.Blend,
+    o: ba_blend.Object,
+    gp: ba_blend.GreasePencil,
+    active_layers: [ActiveLayer],
+    modifiers: [ba_blend.GpModifier],
+    slot_mats: [u64],
+    styles: [ba_blend.GpMaterialStyle],
+    ob_world: math.Mat4,
+    cam: CameraView,
+    worlds: Map<u64, math.Mat4>,
+    poses: Map<u64, ba_core.blend_bridge.rigs.Pose>,
+    frame: f32,
+) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    h.update(gpa_u64_le(o.old))
+    h.update(gpa_u64_le(gp.old))
+    h.update(gpa_u32_le(gp.flag))
+    h.update(gpa_u32_le(gp.file_version.0))
+    h.update(gpa_i64_le(gp.file_version.1))
+    hash_mat4(mut h, ob_world)
+    cam.hash_into(mut h)
+
+    h.update(gpa_u32_le(active_layers.len().to_u32()))
+    for ai in 0u64..active_layers.len() {
+        let lyr_idx = active_layers[ai].lyr.index
+        let drawing_index = active_layers[ai].drawing_index
+        h.update(gpa_u32_le(lyr_idx.to_u32()))
+        h.update(gpa_u32_le(drawing_index.to_u32()))
+        h.update(gpa_u64_le(gp.drawing_ptrs[drawing_index]))
+        let flags: [u8; 2] = [
+            gpa_bool_u8(active_layers[ai].use_lights),
+            gpa_blend_mode_u8(active_layers[ai].lyr.blend_mode),
+        ]
+        h.update(flags)
+        h.update(gpa_u32_le(canon_bits(active_layers[ai].lyr.opacity)))
+        h.update(gpa_u32_le(canon_bits(active_layers[ai].lyr.radius_offset)))
+        for k in 0u64..4u64 {
+            h.update(gpa_u32_le(canon_bits(active_layers[ai].lyr.tint_color[k])))
+        }
+        hash_mat4(mut h, active_layers[ai].layer_to_ob)
+    }
+
+    h.update(gpa_u32_le(slot_mats.len().to_u32()))
+    let nslot = std.num.min(slot_mats.len(), styles.len())
+    for si in 0u64..nslot {
+        let m_old = slot_mats[si]
+        let s = styles[si].clone()
+        h.update(gpa_u64_le(m_old))
+        h.update(gpa_i32_le(s.flag))
+        h.update(gpa_u64_le(s.stroke_image))
+        h.update(gpa_u64_le(s.fill_image))
+        let smodes: [u8; 4] = [
+            gpa_stroke_style_u8(s.stroke_style),
+            gpa_fill_style_u8(s.fill_style),
+            gpa_gradient_type_u8(s.gradient_type),
+            gpa_material_mode_u8(s.mode),
+        ]
+        h.update(smodes)
+        for k in 0u64..4u64 {
+            h.update(gpa_u32_le(canon_bits(s.stroke_rgba[k])))
+        }
+        for k in 0u64..4u64 {
+            h.update(gpa_u32_le(canon_bits(s.fill_rgba[k])))
+        }
+        for k in 0u64..4u64 {
+            h.update(gpa_u32_le(canon_bits(s.mix_rgba[k])))
+        }
+        let vals: [f32; 9] = [
+            s.mix_factor,
+            s.mix_stroke_factor,
+            s.texture_angle,
+            s.texture_scale[0u64],
+            s.texture_scale[1u64],
+            s.texture_offset[0u64],
+            s.texture_offset[1u64],
+            s.texture_pixsize,
+            s.alignment_rotation,
+        ]
+        for vi in 0u64..9u64 {
+            h.update(gpa_u32_le(canon_bits(vals[vi])))
+        }
+        if s.gradient is .Some(g) {
+            let gm: [u8; 3] = [g.interpolation, g.hue_interpolation, g.color_mode]
+            h.update(gm)
+            for sti in 0u64..g.stops.len() {
+                let st = g.stops[sti]
+                h.update(gpa_u32_le(canon_bits(st.pos)))
+                for k in 0u64..4u64 {
+                    h.update(gpa_u32_le(canon_bits(st.color[k])))
+                }
+            }
+        }
+    }
+
+    h.update(gpa_u32_le(modifiers.len().to_u32()))
+    for mi in 0u64..modifiers.len() {
+        let m = modifiers[mi].clone()
+        h.update(gpa_u64_le(m.old))
+        gpa_hash_modifier_kind(mut h, m.kind.clone())
+        gpa_hash_influence(mut h, m.influence)
+        match m.kind.clone() {
+            .Noise { use_random, noise_mode, step, .. } => {
+                if use_random {
+                    if noise_mode == 1i16 {
+                        for ai in 0u64..active_layers.len() {
+                            h.update(gpa_i32_le(active_layers[ai].start_frame))
+                        }
+                    } else {
+                        let sden = if step < 1i32 { 1i32 } else { step }
+                        let bucket = std.f32.floor(frame / sden.to_f32()).to_i32()
+                        h.update(gpa_i32_le(bucket))
+                    }
+                }
+            }
+            .Array { object, .. } => {
+                if object != 0u64 {
+                    let w_opt = worlds.lookup(object)
+                    if w_opt is .Some(w) {
+                        hash_mat4(mut h, w)
+                    }
+                }
+            }
+            .Mirror { object, .. } => {
+                if object != 0u64 {
+                    let w_opt = worlds.lookup(object)
+                    if w_opt is .Some(w) {
+                        hash_mat4(mut h, w)
+                    }
+                }
+            }
+            .Tint { object, .. } => {
+                if object != 0u64 {
+                    let w_opt = worlds.lookup(object)
+                    if w_opt is .Some(w) {
+                        hash_mat4(mut h, w)
+                    }
+                }
+            }
+            .Lattice { object, .. } => {
+                if object != 0u64 {
+                    let w_opt = worlds.lookup(object)
+                    if w_opt is .Some(w) {
+                        hash_mat4(mut h, w)
+                    }
+                    let lat_opt = blend.get(object)
+                    if lat_opt is .Some(lat_ob) {
+                        let data = lat_ob.ptr("data")
+                        let latt_opt = blend.get(data)
+                        if latt_opt is .Some(lat) {
+                            let def_opt = lat.data_bytes("def")
+                            if def_opt is .Some(def_bytes) {
+                                h.update(def_bytes)
+                            }
+                        }
+                    }
+                }
+            }
+            .Armature { object, .. } => {
+                if object != 0u64 {
+                    let w_opt = worlds.lookup(object)
+                    if w_opt is .Some(w) {
+                        hash_mat4(mut h, w)
+                    }
+                    let pose_opt = poses.get_view(object)
+                    if pose_opt is .Some(pose) {
+                        hash_mat4(mut h, pose.world)
+                        let names = pose.bones.keys()
+                        names.sort()
+                        for ni in 0u64..names.len() {
+                            let nm = names[ni].clone()
+                            h.update(std.bytes.of_str(nm))
+                            let entry_opt = pose.bones.lookup_str(nm)
+                            if entry_opt is .Some(pair) {
+                                hash_mat4(mut h, pair.0)
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    return h.finish()
+}
+
+priv fn gpa_remap_layer_frame(
+    gp: ba_blend.GreasePencil,
+    lyr: ba_blend.GpLayer,
+    modifiers: [ba_blend.GpModifier],
+    scene_frame: i32,
+    scene_sfra: i32,
+    scene_efra: i32,
+) -> i32 {
+    let cur = scene_frame
+    for mi in 0u64..modifiers.len() {
+        let m = modifiers[mi].clone()
+        match m.kind.clone() {
+            .Time { keep_loop, custom_range, offset, frame_scale, mode, sfra, efra, segments } => {
+                if !gpa_layer_matches_influence(gp, lyr, m.influence) {
+                    continue
+                }
+                if mode == 2i32 {
+                    cur = offset
+                    continue
+                }
+                let range_start: i32 = if custom_range { sfra } else { scene_sfra }
+                let range_end: i32 = if custom_range {
+                    if efra > sfra { efra } else { sfra }
+                } else {
+                    if scene_efra > scene_sfra { scene_efra } else { scene_sfra }
+                }
+                let local = std.f32.floor(cur.to_f32() * frame_scale + offset.to_f32()).to_i32()
+                if mode == 4i32 && segments.len() > 0u64 {
+                    cur = gpa_remap_time_chain(local, range_start, keep_loop, segments)
+                    continue
+                }
+                let span = range_end - range_start + 1i32
+                let len = if span > 1i32 { span } else { 1i32 }
+                let rel = local - range_start
+                if mode == 0i32 {
+                    if keep_loop {
+                        cur = range_start + gpa_i32_rem_euclid(rel, len)
+                    } else {
+                        cur = std.num.clamp(local, range_start, range_end)
+                    }
+                } else if mode == 1i32 {
+                    if keep_loop {
+                        cur = range_end - gpa_i32_rem_euclid(rel, len)
+                    } else {
+                        cur = std.num.clamp(range_end - rel, range_start, range_end)
+                    }
+                } else if mode == 3i32 {
+                    if len <= 1i32 {
+                        cur = range_start
+                    } else {
+                        let period = (len - 1i32) * 2i32
+                        let p = if keep_loop {
+                            gpa_i32_rem_euclid(rel, period)
+                        } else {
+                            std.num.clamp(rel, 0i32, period)
+                        }
+                        if p < len {
+                            cur = range_start + p
+                        } else {
+                            cur = range_end - (p - (len - 1i32))
+                        }
+                    }
+                } else {
+                    cur = local
+                }
+            }
+            _ => {}
+        }
+    }
+    return cur
+}
+
+priv fn gpa_remap_time_chain(
+    local: i32,
+    base_start: i32,
+    keep_loop: bool,
+    segments: [ba_blend.GpTimeSegment],
+) -> i32 {
+    let total: i64 = 0i64
+    for si in 0u64..segments.len() {
+        let seg = segments[si]
+        let len = std.i32.abs(seg.end - seg.start).to_i64() + 1i64
+        let unit = if seg.mode == 2i32 && len > 1i64 { (len - 1i64) * 2i64 } else { len }
+        let rep = if seg.repeat < 1i32 { 1i64 } else { seg.repeat.to_i64() }
+        total = total + unit * rep
+    }
+    if total <= 0i64 {
+        return local
+    }
+    let rel = local.to_i64() - base_start.to_i64()
+    let pos_start = if keep_loop {
+        gpa_i64_rem_euclid(rel, total)
+    } else {
+        std.num.clamp(rel, 0i64, total - 1i64)
+    }
+    let pos = pos_start
+    for si in 0u64..segments.len() {
+        let seg = segments[si]
+        let s = if seg.start < seg.end { seg.start } else { seg.end }
+        let e = if seg.start > seg.end { seg.start } else { seg.end }
+        let len = e.to_i64() - s.to_i64() + 1i64
+        let unit = if seg.mode == 2i32 && len > 1i64 { (len - 1i64) * 2i64 } else { len }
+        let rep = if seg.repeat < 1i32 { 1i64 } else { seg.repeat.to_i64() }
+        let span = unit * rep
+        if pos < span {
+            let p = pos % unit
+            if seg.mode == 1i32 {
+                return e - p.to_i32()
+            }
+            if seg.mode == 2i32 && p >= len {
+                return e - (p - (len - 1i64)).to_i32()
+            }
+            return s + p.to_i32()
+        }
+        pos = pos - span
+    }
+    return local
+}
+
+priv fn gpa_layer_matches_influence(gp: ba_blend.GreasePencil, lyr: ba_blend.GpLayer, inf: ba_blend.GpInfluence) -> bool {
+    if !inf.layer_name.is_empty() {
+        let matched = false
+        if inf.use_layer_group() {
+            matched = gp.layer_in_group(lyr, inf.layer_name)
+        } else {
+            matched = lyr.name == inf.layer_name
+        }
+        if matched == inf.invert_layer() {
+            return false
+        }
+    }
+    if inf.use_layer_pass() {
+        let matched = lyr.pass_index == inf.layer_pass
+        if matched == inf.invert_layer_pass() {
+            return false
+        }
+    }
+    return true
+}
+
+priv fn gpa_curve_matches_influence(
+    mat_idx: i32,
+    slot_mats: [u64],
+    styles: [ba_blend.GpMaterialStyle],
+    inf: ba_blend.GpInfluence,
+) -> bool {
+    let max_slot = if slot_mats.len() > 0u64 { slot_mats.len() - 1u64 } else { 0u64 }
+    let mpos = if mat_idx > 0i32 { mat_idx } else { 0i32 }
+    let idx = std.num.min(mpos.to_u64(), max_slot)
+    if inf.material != 0u64 {
+        let slot_val = if idx < slot_mats.len() { slot_mats[idx] } else { 0u64 }
+        let matched = slot_val == inf.material
+        if matched == inf.invert_material() {
+            return false
+        }
+    }
+    if inf.use_material_pass() {
+        let pass = if idx < styles.len() { styles[idx].pass_index.to_i32() } else { 0i32 }
+        let matched = pass == inf.material_pass
+        if matched == inf.invert_material_pass() {
+            return false
+        }
+    }
+    return true
+}
+
+priv fn gpa_point_influence_weights(
+    drawing: ba_blend.GpDrawing,
+    vgroup_names: [str],
+    inf: ba_blend.GpInfluence,
+) -> Vec<f32> {
+    let n = drawing.point_count()
+    if inf.vertex_group_name.is_empty() {
+        return Vec.filled<f32>(n, 1.0f32)
+    }
+    let group_idx: Option<u64> = .None
+    for i in 0u64..vgroup_names.len() {
+        if vgroup_names[i] == inf.vertex_group_name {
+            group_idx = .Some(i)
+            break
+        }
+    }
+    let invert = inf.invert_vertex_group()
+    if group_idx is .None {
+        return Vec.filled<f32>(n, if invert { 1.0f32 } else { 0.0f32 })
+    }
+    let .Some(gi) = group_idx else {
+        return Vec.filled<f32>(n, 0.0f32)
+    }
+    if drawing.weights.len() != n {
+        return Vec.filled<f32>(n, if invert { 1.0f32 } else { 0.0f32 })
+    }
+    let out = Vec.with_capacity<f32>(n)
+    let gid = gi.to_u32()
+    for pi in 0u64..n {
+        let raw = 0.0f32
+        let wlen = drawing.weights[pi].len()
+        for wi in 0u64..wlen {
+            let pair = drawing.weights[pi][wi]
+            if pair.0 == gid {
+                raw = std.f32.clamp(pair.1, 0.0f32, 1.0f32)
+                break
+            }
+        }
+        if invert {
+            out.push(1.0f32 - raw)
+        } else {
+            out.push(raw)
+        }
+    }
+    return out
+}
+
+pub struct LayerMesh {
+    pub positions: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub colors: Vec<[f32; 4]>
+    pub vert_uvs: Vec<[f32; 2]>
+    pub indices: Vec<[u32; 3]>
+    pub tri_shader: Vec<u64>
+    pub shaders: Vec<GpShaderSpec>
+}
+
+pub fn LayerMesh.default() -> LayerMesh {
+    return LayerMesh {
+        positions: Vec.new<[f32; 3]>(),
+        normals: Vec.new<[f32; 3]>(),
+        colors: Vec.new<[f32; 4]>(),
+        vert_uvs: Vec.new<[f32; 2]>(),
+        indices: Vec.new<[u32; 3]>(),
+        tri_shader: Vec.new<u64>(),
+        shaders: Vec.new<GpShaderSpec>(),
+    }
+}
+
+pub fn LayerMesh.intern_shader(mut s: LayerMesh, spec: GpShaderSpec) -> u64 {
+    let found: Option<u64> = .None
+    for i in 0u64..s.shaders.len() {
+        if s.shaders[i].digest == spec.digest {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(idx) {
+        return idx
+    }
+    let idx = s.shaders.len()
+    s.shaders.push(spec.clone())
+    return idx
+}
+
+pub fn LayerMesh.push_vert(mut s: LayerMesh, pos: math.Vec3, normal: math.Vec3, color: [f32; 4], uv: [f32; 2]) -> u32 {
+    let idx = s.positions.len().to_u32()
+    s.positions.push(gpa_v3_to_arr(pos))
+    s.normals.push(gpa_v3_to_arr(normal))
+    s.colors.push(color)
+    s.vert_uvs.push(uv)
+    return idx
+}
+
+pub fn LayerMesh.push_tri(mut s: LayerMesh, a: u32, b: u32, c: u32, to_cam: math.Vec3, shader: u64) {
+    let pa = ba_core.v3_arr(s.positions[a.to_u64()])
+    let pb = ba_core.v3_arr(s.positions[b.to_u64()])
+    let pc = ba_core.v3_arr(s.positions[c.to_u64()])
+    let cross = pb.sub(pa).cross(pc.sub(pa))
+    if cross.length_sq() <= 1e-24f32 || !math.Vec3.is_finite(cross) {
+        return
+    }
+    if cross.dot(to_cam) >= 0.0f32 {
+        s.indices.push([a, b, c])
+    } else {
+        s.indices.push([a, c, b])
+    }
+    s.tri_shader.push(shader)
+}
+
+priv fn gpa_build_gp_object(
+    blend: ba_blend.Blend,
+    document_id: [u8; 16],
+    o: ba_blend.Object,
+    gp: ba_blend.GreasePencil,
+    active_layers: [ActiveLayer],
+    modifiers: [ba_blend.GpModifier],
+    slot_mats: [u64],
+    styles: [ba_blend.GpMaterialStyle],
+    ob_world: math.Mat4,
+    cam: CameraView,
+    worlds: Map<u64, math.Mat4>,
+    poses: Map<u64, ba_core.blend_bridge.rigs.Pose>,
+    frame: f32,
+    mut cache: GpCache,
+) -> CachedGpOutput {
+    let decoded = Vec.with_capacity<Option<ba_blend.GpDrawing>>(active_layers.len())
+    for ai in 0u64..active_layers.len() {
+        let dopt = gpa_get_or_decode_drawing(blend, document_id, gp, active_layers[ai].drawing_index, mut cache)
+        decoded.push(dopt)
+    }
+
+    let evaluated_drawings = Vec.with_capacity<ba_blend.GpDrawing>(active_layers.len())
+    let evaluated_ok = Vec.with_capacity<bool>(active_layers.len())
+    for ai in 0u64..active_layers.len() {
+        let base_opt = decoded[ai].clone()
+        if base_opt is .None {
+            evaluated_drawings.push(ba_blend.GpDrawing.default())
+            evaluated_ok.push(false)
+            continue
+        }
+        let .Some(base) = base_opt else {
+            evaluated_drawings.push(ba_blend.GpDrawing.default())
+            evaluated_ok.push(false)
+            continue
+        }
+        if base.is_empty() {
+            evaluated_drawings.push(ba_blend.GpDrawing.default())
+            evaluated_ok.push(false)
+            continue
+        }
+        let d = base
+        gpa_apply_layer_attributes(mut d, active_layers[ai].lyr)
+        let became_empty = false
+        for mi in 0u64..modifiers.len() {
+            let m = modifiers[mi].clone()
+            let is_time = match m.kind.clone() {
+                .Time { .. } => true
+                _ => false,
+            }
+            if is_time {
+                continue
+            }
+            if !gpa_layer_matches_influence(gp, active_layers[ai].lyr, m.influence) {
+                continue
+            }
+            gpa_apply_modifier(
+                blend,
+                o,
+                gp,
+                active_layers[ai].lyr,
+                active_layers[ai].start_frame,
+                m,
+                mut d,
+                slot_mats,
+                styles,
+                ob_world,
+                worlds,
+                poses,
+                frame,
+            )
+            if d.is_empty() {
+                became_empty = true
+                break
+            }
+        }
+        if became_empty {
+            evaluated_drawings.push(ba_blend.GpDrawing.default())
+            evaluated_ok.push(false)
+            continue
+        }
+        let evaluated = evaluate_curve_types(d)
+        if evaluated.is_empty() {
+            evaluated_ok.push(false)
+        } else {
+            evaluated_ok.push(true)
+        }
+        evaluated_drawings.push(evaluated)
+    }
+
+    let base_slots = Vec.with_capacity<u64>(active_layers.len())
+    let total_slots = 0u64
+    for ai in 0u64..active_layers.len() {
+        base_slots.push(total_slots)
+        if evaluated_ok[ai] {
+            total_slots = total_slots + evaluated_drawings[ai].curve_count() * 2u64
+        }
+    }
+    let ob_origin = ob_world.transform_point3(math.Vec3.ZERO)
+    let ref_dist = cam.distance(ob_origin)
+    let depth_step: f32 = if total_slots == 0u64 {
+        0.0f32
+    } else {
+        let ideal = std.f32.max(ref_dist * 1e-4f32, 1e-5f32)
+        let max_total = ref_dist * 0.01f32
+        if ideal * total_slots.to_f32() > max_total {
+            std.f32.max(max_total / total_slots.to_f32(), 1e-6f32)
+        } else {
+            ideal
+        }
+    }
+
+    let ob_world_inv = gpa_inv_mat4(ob_world)
+    let ob_linear = math.Mat3.from_mat4(ob_world)
+    let splat_v = math.Mat3.mul_vec3(ob_linear, math.Vec3.splat(FRAC_1_SQRT_3))
+    let radius_world_scale = splat_v.length()
+    let normal_to_local = math.Mat3.transpose(ob_linear)
+    let use_attr_sf = gp.uses_attribute_stroke_fill()
+
+    let layer_meshes = Vec.with_capacity<LayerMesh>(active_layers.len())
+    for ai in 0u64..active_layers.len() {
+        if !evaluated_ok[ai] {
+            layer_meshes.push(LayerMesh.default())
+            continue
+        }
+        let lm = triangulate_layer(
+            evaluated_drawings[ai],
+            active_layers[ai],
+            styles,
+            use_attr_sf,
+            gp.stroke_order_3d,
+            base_slots[ai],
+            depth_step,
+            ob_world,
+            radius_world_scale,
+            cam,
+        )
+        for pi in 0u64..lm.positions.len() {
+            let pt = ob_world_inv.transform_point3(ba_core.v3_arr(lm.positions[pi]))
+            lm.positions[pi] = gpa_v3_to_arr(pt)
+        }
+        for ni in 0u64..lm.normals.len() {
+            let nn = math.Mat3.mul_vec3(normal_to_local, ba_core.v3_arr(lm.normals[ni]))
+            let nrm = gpa_normalize_or(nn, math.Vec3.NEG_Y)
+            lm.normals[ni] = gpa_v3_to_arr(nrm)
+        }
+        layer_meshes.push(move lm)
+    }
+
+    let total_verts = 0u64
+    let total_tris = 0u64
+    for li in 0u64..layer_meshes.len() {
+        total_verts = total_verts + layer_meshes[li].positions.len()
+        total_tris = total_tris + layer_meshes[li].indices.len()
+    }
+    let positions = Vec.with_capacity<[f32; 3]>(total_verts)
+    let normals = Vec.with_capacity<[f32; 3]>(total_verts)
+    let color_bytes = Vec.with_capacity<u8>(total_verts * 16u64)
+    let indices = Vec.with_capacity<[u32; 3]>(total_tris)
+    let tri_material = Vec.with_capacity<u32>(total_tris)
+    let shaders = Vec.new<GpShaderSpec>()
+    let needs_uv = false
+    for li in 0u64..layer_meshes.len() {
+        for si in 0u64..layer_meshes[li].shaders.len() {
+            if layer_meshes[li].shaders[si].needs_uv() {
+                needs_uv = true
+                break
+            }
+        }
+        if needs_uv {
+            break
+        }
+    }
+    let uv = if needs_uv {
+        Vec.with_capacity<[f32; 2]>(total_tris * 3u64)
+    } else {
+        Vec.new<[f32; 2]>()
+    }
+
+    while layer_meshes.len() > 0u64 {
+        let lm_opt = layer_meshes.try_remove(0u64)
+        if lm_opt is .None {
+            break
+        }
+        let .Some(lm) = lm_opt else {
+            break
+        }
+        if lm.indices.is_empty() {
+            continue
+        }
+        let remap = Vec.with_capacity<u32>(lm.shaders.len())
+        for si in 0u64..lm.shaders.len() {
+            let spec = lm.shaders[si].clone()
+            let found: Option<u64> = .None
+            for ei in 0u64..shaders.len() {
+                if shaders[ei].digest == spec.digest {
+                    found = .Some(ei)
+                    break
+                }
+            }
+            let idx: u64 = if found is .Some(i) {
+                i
+            } else {
+                let new_idx = shaders.len()
+                shaders.push(spec)
+                new_idx
+            }
+            remap.push(idx.to_u32())
+        }
+        let v_base = positions.len().to_u32()
+        for pi in 0u64..lm.positions.len() {
+            positions.push(lm.positions[pi])
+        }
+        for ni in 0u64..lm.normals.len() {
+            normals.push(lm.normals[ni])
+        }
+        for ci in 0u64..lm.colors.len() {
+            let rgba = lm.colors[ci]
+            for k in 0u64..4u64 {
+                let c = rgba[k]
+                let v = if std.f32.is_finite(c) { c } else { 0.0f32 }
+                color_bytes.push_bytes(ba_core.blend_bridge.geometry.color_bytes(v))
+            }
+        }
+        for ii in 0u64..lm.indices.len() {
+            let tri = lm.indices[ii]
+            let sh = lm.tri_shader[ii]
+            indices.push([v_base + tri[0u64], v_base + tri[1u64], v_base + tri[2u64]])
+            tri_material.push(remap[sh])
+            if needs_uv {
+                uv.push(lm.vert_uvs[tri[0u64].to_u64()])
+                uv.push(lm.vert_uvs[tri[1u64].to_u64()])
+                uv.push(lm.vert_uvs[tri[2u64].to_u64()])
+            }
+        }
+    }
+
+    return CachedGpOutput {
+        positions: positions,
+        indices: indices,
+        normals: normals,
+        uv: uv,
+        tri_material: tri_material,
+        color_bytes: color_bytes,
+        shaders: shaders,
+    }
+}
+
+priv fn gpa_apply_layer_attributes(mut d: ba_blend.GpDrawing, lyr: ba_blend.GpLayer) {
+    if lyr.radius_offset != 0.0f32 {
+        for ri in 0u64..d.radii.len() {
+            d.radii[ri] = std.f32.max(d.radii[ri] + lyr.radius_offset, 0.0f32)
+        }
+    }
+    let tint = lyr.tint_color
+    if tint[3] > 0.0f32 {
+        let t = std.f32.clamp(tint[3], 0.0f32, 1.0f32)
+        for ci in 0u64..d.vertex_colors.len() {
+            for k in 0u64..4u64 {
+                d.vertex_colors[ci][k] = d.vertex_colors[ci][k] * (1.0f32 - t) + tint[k] * t
+            }
+        }
+        for ci in 0u64..d.fill_colors.len() {
+            for k in 0u64..4u64 {
+                d.fill_colors[ci][k] = d.fill_colors[ci][k] * (1.0f32 - t) + tint[k] * t
+            }
+        }
+    }
+}
+
+priv fn gpa_style_index(d: ba_blend.GpDrawing, styles: [ba_blend.GpMaterialStyle], c: u64) -> u64 {
+    let max_i = if styles.len() > 0u64 { styles.len() - 1u64 } else { 0u64 }
+    let midx = d.material_indices[c]
+    let mpos = if midx > 0i32 { midx } else { 0i32 }
+    return std.num.min(mpos.to_u64(), max_i)
+}
+
+priv fn gpa_base_col(input: [f32; 4], mat_col: [f32; 4]) -> [f32; 4] {
+    if input[3] == 0.0f32 && mat_col[3] > 0.0f32 {
+        return mat_col
+    }
+    return input
+}
+
+priv fn gpa_tint_gc(ramp_opt: Option<ba_blend.ColorRamp>, color: [f32; 3], gf: f32) -> [f32; 4] {
+    if ramp_opt is .Some(r) {
+        return ba_core.blend_bridge.ramp.evaluate(r, gf)
+    }
+    return [color[0], color[1], color[2], 1.0f32]
+}
+
+priv fn gpa_apply_modifier(
+    blend: ba_blend.Blend,
+    o: ba_blend.Object,
+    gp: ba_blend.GreasePencil,
+    lyr: ba_blend.GpLayer,
+    start_frame: i32,
+    m: ba_blend.GpModifier,
+    mut d: ba_blend.GpDrawing,
+    slot_mats: [u64],
+    styles: [ba_blend.GpMaterialStyle],
+    ob_world: math.Mat4,
+    worlds: Map<u64, math.Mat4>,
+    poses: Map<u64, ba_core.blend_bridge.rigs.Pose>,
+    frame: f32,
+) {
+    let curve_count = d.curve_count()
+    let mask = Vec.with_capacity<bool>(curve_count)
+    for ci in 0u64..curve_count {
+        mask.push(gpa_curve_matches_influence(d.material_indices[ci], slot_mats, styles, m.influence))
+    }
+    let any_mask = false
+    for mi in 0u64..mask.len() {
+        if mask[mi] {
+            any_mask = true
+            break
+        }
+    }
+    if !any_mask {
+        return
+    }
+    let weights = gpa_point_influence_weights(d, gp.vertex_group_names.view_of(), m.influence)
+
+    match m.kind.clone() {
+        .Opacity {
+            use_weight_as_factor,
+            use_uniform_opacity,
+            color_mode,
+            color_factor,
+            hardness_factor,
+        } => {
+            if color_mode == ba_blend.GpColorMode.Stroke || color_mode == ba_blend.GpColorMode.Both {
+                for c in 0u64..mask.len() {
+                    if !mask[c] {
+                        continue
+                    }
+                    let range = d.curve_range(c)
+                    for p in range.0..range.1 {
+                        let w = weights[p]
+                        if w <= 0.0f32 {
+                            continue
+                        }
+                        if use_uniform_opacity {
+                            d.opacities[p] = std.f32.clamp(color_factor, 0.0f32, 1.0f32)
+                        } else if use_weight_as_factor {
+                            d.opacities[p] = std.f32.clamp(w, 0.0f32, 1.0f32)
+                        } else {
+                            d.opacities[p] = std.f32.clamp(d.opacities[p] + (color_factor - 1.0f32) * w, 0.0f32, 1.0f32)
+                        }
+                    }
+                }
+            }
+            if color_mode == ba_blend.GpColorMode.Fill || color_mode == ba_blend.GpColorMode.Both {
+                for c in 0u64..mask.len() {
+                    if !mask[c] {
+                        continue
+                    }
+                    let range = d.curve_range(c)
+                    let w = if range.0 < range.1 { weights[range.0] } else { 0.0f32 }
+                    if use_weight_as_factor {
+                        let sw = if range.0 >= range.1 || w <= 0.0f32 { 1.0f32 } else { w }
+                        d.fill_opacities[c] = std.f32.clamp(sw, 0.0f32, 1.0f32)
+                    } else if range.0 < range.1 && w > 0.0f32 {
+                        d.fill_opacities[c] = std.f32.clamp(color_factor * w, 0.0f32, 1.0f32)
+                    }
+                }
+            }
+            if color_mode == ba_blend.GpColorMode.Hardness {
+                for c in 0u64..mask.len() {
+                    if mask[c] {
+                        d.softness[c] = std.f32.clamp(1.0f32 - (1.0f32 - d.softness[c]) * hardness_factor, 0.0f32, 1.0f32)
+                    }
+                }
+            }
+        }
+        .Thickness {
+            normalize,
+            weight_factor,
+            thickness_fac,
+            thickness,
+        } => {
+            for c in 0u64..mask.len() {
+                if !mask[c] {
+                    continue
+                }
+                let range = d.curve_range(c)
+                for p in range.0..range.1 {
+                    let w = weights[p]
+                    if w <= 0.0f32 {
+                        continue
+                    }
+                    if !normalize && weight_factor {
+                        d.radii[p] = std.f32.max(d.radii[p] * w, 0.0f32)
+                        continue
+                    }
+                    let target = if normalize { thickness } else { d.radii[p] * thickness_fac }
+                    d.radii[p] = std.f32.max(d.radii[p] + (target - d.radii[p]) * w, 0.0f32)
+                }
+            }
+        }
+        .Offset {
+            uniform_random_scale,
+            offset_mode,
+            loc,
+            rot,
+            scale,
+            stroke_loc,
+            stroke_rot,
+            stroke_scale,
+            seed,
+            stroke_step,
+            stroke_start_offset,
+        } => {
+            let has_global = !gpa_zero3(loc) || !gpa_zero3(rot) || !gpa_zero3(scale)
+            let has_stroke = !gpa_zero3(stroke_loc) || !gpa_zero3(stroke_rot) || !gpa_zero3(stroke_scale)
+            if !has_global && !has_stroke {
+                return
+            }
+            let base_seed = gpa_make_seed(seed, o.name, m.name)
+            let rand_offset = bli_hash_int_01(base_seed)
+            for c in 0u64..mask.len() {
+                if !mask[c] {
+                    continue
+                }
+                let lf: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                let rf: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                let sf: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                if offset_mode == 0i32 {
+                    let r = halton_3d(c.to_u32())
+                    lf[0u64] = gpa_offset_chan(0.0f32, r[0u64], rand_offset)
+                    lf[1u64] = gpa_offset_chan(0.0f32, r[1u64], rand_offset)
+                    lf[2u64] = gpa_offset_chan(0.0f32, r[2u64], rand_offset)
+                    rf[0u64] = gpa_offset_chan(1.0f32, r[0u64], rand_offset)
+                    rf[1u64] = gpa_offset_chan(1.0f32, r[1u64], rand_offset)
+                    rf[2u64] = gpa_offset_chan(1.0f32, r[2u64], rand_offset)
+                    if uniform_random_scale {
+                        let s0 = gpa_offset_chan(2.0f32, r[0u64], rand_offset)
+                        sf[0u64] = s0
+                        sf[1u64] = s0
+                        sf[2u64] = s0
+                    } else {
+                        sf[0u64] = gpa_offset_chan(2.0f32, r[0u64], rand_offset)
+                        sf[1u64] = gpa_offset_chan(2.0f32, r[1u64], rand_offset)
+                        sf[2u64] = gpa_offset_chan(2.0f32, r[2u64], rand_offset)
+                    }
+                } else if offset_mode == 1i32 {
+                    let f = lyr.index.to_f32()
+                    lf[0u64] = f
+                    lf[1u64] = f
+                    lf[2u64] = f
+                    rf[0u64] = f
+                    rf[1u64] = f
+                    rf[2u64] = f
+                    sf[0u64] = f
+                    sf[1u64] = f
+                    sf[2u64] = f
+                } else if offset_mode == 2i32 {
+                    let midx = d.material_indices[c]
+                    let mpos = if midx > 0i32 { midx } else { 0i32 }
+                    let f = mpos.to_f32()
+                    lf[0u64] = f
+                    lf[1u64] = f
+                    lf[2u64] = f
+                    rf[0u64] = f
+                    rf[1u64] = f
+                    rf[2u64] = f
+                    sf[0u64] = f
+                    sf[1u64] = f
+                    sf[2u64] = f
+                } else {
+                    let step = if stroke_step < 1i32 { 1i32 } else { stroke_step }
+                    let f = ((c.to_i32() + stroke_start_offset) / step).to_f32()
+                    lf[0u64] = f
+                    lf[1u64] = f
+                    lf[2u64] = f
+                    rf[0u64] = f
+                    rf[1u64] = f
+                    rf[2u64] = f
+                    sf[0u64] = f
+                    sf[1u64] = f
+                    sf[2u64] = f
+                }
+                let range = d.curve_range(c)
+                for p in range.0..range.1 {
+                    let w = weights[p]
+                    let pos = ba_core.v3_arr(d.positions[p])
+                    if has_stroke {
+                        let mat = gpa_loc_rot_scale(
+                            [
+                                stroke_loc[0u64] * lf[0u64] * w,
+                                stroke_loc[1u64] * lf[1u64] * w,
+                                stroke_loc[2u64] * lf[2u64] * w,
+                            ],
+                            [
+                                stroke_rot[0u64] * rf[0u64] * w,
+                                stroke_rot[1u64] * rf[1u64] * w,
+                                stroke_rot[2u64] * rf[2u64] * w,
+                            ],
+                            [
+                                1.0f32 + stroke_scale[0u64] * sf[0u64] * w,
+                                1.0f32 + stroke_scale[1u64] * sf[1u64] * w,
+                                1.0f32 + stroke_scale[2u64] * sf[2u64] * w,
+                            ],
+                        )
+                        pos = mat.transform_point3(pos)
+                    }
+                    if has_global {
+                        let sc: [f32; 3] = [
+                            1.0f32 + scale[0u64] * w,
+                            1.0f32 + scale[1u64] * w,
+                            1.0f32 + scale[2u64] * w,
+                        ]
+                        let mat = gpa_loc_rot_scale(
+                            [loc[0u64] * w, loc[1u64] * w, loc[2u64] * w],
+                            [rot[0u64] * w, rot[1u64] * w, rot[2u64] * w],
+                            sc,
+                        )
+                        pos = mat.transform_point3(pos)
+                        let unit_scale = (std.f32.abs(sc[0u64]) + std.f32.abs(sc[1u64]) + std.f32.abs(sc[2u64])) / 3.0f32
+                        d.radii[p] = std.f32.max(d.radii[p] * unit_scale, 0.0f32)
+                    }
+                    d.positions[p] = gpa_v3_to_arr(pos)
+                }
+            }
+        }
+        .Noise {
+            use_random,
+            factor,
+            factor_strength,
+            factor_thickness,
+            factor_uvs,
+            noise_scale,
+            noise_offset,
+            noise_mode,
+            step,
+            seed,
+            ..
+        } => {
+            let ns = std.f32.clamp(noise_scale, 0.0f32, 1.0f32)
+            let base_seed0 = gpa_make_seed(seed, o.name, m.name)
+            let active_seed = if use_random {
+                let delta = if noise_mode == 1i16 {
+                    start_frame
+                } else {
+                    let sden = if step < 1i32 { 1i32 } else { step }
+                    std.f32.floor(frame / sden.to_f32()).to_i32()
+                }
+                gpa_seed_add_i32(base_seed0, delta)
+            } else {
+                base_seed0
+            }
+            let off_floor_f = std.f32.floor(noise_offset)
+            let off_floor = off_floor_f.to_i32()
+            let off_fract = noise_offset - off_floor_f
+            for c in 0u64..mask.len() {
+                if !mask[c] {
+                    continue
+                }
+                let range = d.curve_range(c)
+                let n = range.1 - range.0
+                if n == 0u64 {
+                    continue
+                }
+                let table_len = std.f32.ceil(n.to_f32() * ns).to_u64() + 2u64
+                let cyc = d.cyclic[c] && n > 2u64
+                if factor > 0.0f32 && n >= 2u64 {
+                    let plane_n = curve_plane_normal(d.positions.view_of()[range.0..range.1])
+                    let orig = Vec.with_capacity<math.Vec3>(n)
+                    for oi in 0u64..n {
+                        orig.push(ba_core.v3_arr(d.positions[range.0 + oi]))
+                    }
+                    let s = gpa_seed_add_u32(gpa_seed_add_u32(active_seed, 2u32), c.to_u32())
+                    for i in 0u64..n {
+                        let p = range.0 + i
+                        let prev: math.Vec3 = if i == 0u64 {
+                            if cyc { orig[n - 1u64] } else { orig[0u64] }
+                        } else {
+                            orig[i - 1u64]
+                        }
+                        let next: math.Vec3 = if i + 1u64 == n {
+                            if cyc { orig[0u64] } else { orig[n - 1u64] }
+                        } else {
+                            orig[i + 1u64]
+                        }
+                        let tangent = gpa_normalize_or(next.sub(prev), math.Vec3.X)
+                        let binormal = tangent.cross(plane_n).normalize_or_zero()
+                        let nv = gpa_sample_noise(table_len, s, i, ns, off_floor, off_fract) * 2.0f32 - 1.0f32
+                        let shifted = orig[i].add(binormal.scale(nv * weights[p] * factor * 0.1f32))
+                        d.positions[p] = gpa_v3_to_arr(shifted)
+                    }
+                }
+                if factor_thickness > 0.0f32 {
+                    let s = gpa_seed_add_u32(active_seed, c.to_u32())
+                    for i in 0u64..n {
+                        let p = range.0 + i
+                        let nv = gpa_sample_noise(table_len, s, i, ns, off_floor, off_fract) * 2.0f32 - 1.0f32
+                        d.radii[p] = std.f32.max(d.radii[p] * (1.0f32 + nv * weights[p] * factor_thickness), 0.0f32)
+                    }
+                }
+                if factor_strength > 0.0f32 {
+                    let s = gpa_seed_add_u32(gpa_seed_add_u32(active_seed, 3u32), c.to_u32())
+                    for i in 0u64..n {
+                        let p = range.0 + i
+                        let nv = gpa_sample_noise(table_len, s, i, ns, off_floor, off_fract)
+                        d.opacities[p] = std.f32.clamp(d.opacities[p] * (1.0f32 - nv * weights[p] * factor_strength), 0.0f32, 1.0f32)
+                    }
+                }
+                if factor_uvs > 0.0f32 {
+                    let s = gpa_seed_add_u32(gpa_seed_add_u32(active_seed, 4u32), c.to_u32())
+                    for i in 0u64..n {
+                        let p = range.0 + i
+                        let nv = gpa_sample_noise(table_len, s, i, ns, off_floor, off_fract) * 2.0f32 - 1.0f32
+                        d.rotations[p] = d.rotations[p] + nv * weights[p] * factor_uvs * std.f32.PI
+                    }
+                }
+            }
+        }
+        .Subdiv { simple, level } => {
+            if level > 0i32 {
+                let newd = subdivide_drawing(d, mask.view_of(), simple, level.to_u32())
+                let _old = std.mem.replace(mut d, move newd)
+            }
+        }
+        .Smooth {
+            mod_location,
+            mod_strength,
+            mod_thickness,
+            mod_uv,
+            keep_shape,
+            smooth_ends,
+            factor,
+            step,
+        } => {
+            if step > 0i32 && factor > 0.0f32 {
+                smooth_drawing(
+                    mut d,
+                    mask.view_of(),
+                    weights.view_of(),
+                    mod_location,
+                    mod_strength,
+                    mod_thickness,
+                    mod_uv,
+                    keep_shape,
+                    smooth_ends,
+                    factor,
+                    step.to_u64(),
+                )
+            }
+        }
+        .Array {
+            object,
+            count,
+            use_offset,
+            use_relative,
+            use_ob_offset,
+            uniform_random_scale,
+            offset,
+            shift,
+            rnd_offset,
+            rnd_rot,
+            rnd_scale,
+            seed,
+            mat_rpl,
+        } => {
+            if count > 1i32 {
+                apply_array(
+                    o,
+                    m.name,
+                    mut d,
+                    mask.view_of(),
+                    count.to_u64(),
+                    use_offset,
+                    use_relative,
+                    use_ob_offset,
+                    uniform_random_scale,
+                    offset,
+                    shift,
+                    rnd_offset,
+                    rnd_rot,
+                    rnd_scale,
+                    seed,
+                    mat_rpl,
+                    object,
+                    ob_world,
+                    worlds,
+                )
+            }
+        }
+        .Mirror { object, axes } => {
+            apply_mirror(mut d, mask.view_of(), object, axes, ob_world, worlds)
+        }
+        .Armature { object, deformflag } => {
+            if object != 0u64 && (deformflag & 1i16) != 0i16 {
+                apply_armature(blend, gp, mut d, mask.view_of(), weights.view_of(), object, ob_world, worlds, poses)
+            }
+        }
+        .Lattice { object, strength } => {
+            if object != 0u64 {
+                let lat_world_opt: Option<math.Mat4> = .None
+                let w_opt = worlds.lookup(object)
+                if w_opt is .Some(w) {
+                    lat_world_opt = .Some(w)
+                } else {
+                    let ow_opt = blend.object_world(object)
+                    if ow_opt is .Some(wm) {
+                        lat_world_opt = .Some(ba_core.mat4_from_cols_arr(wm))
+                    }
+                }
+                if lat_world_opt is .Some(lat_world) {
+                    let deformed_opt = ba_core.blend_bridge.lattice_geometry.deform_points(
+                        blend,
+                        object,
+                        d.positions.view_of(),
+                        .Some(weights.view_of()),
+                        strength,
+                        ob_world,
+                        lat_world,
+                        poses,
+                    )
+                    if deformed_opt is .Some(deformed) {
+                        for c in 0u64..mask.len() {
+                            if mask[c] {
+                                let range = d.curve_range(c)
+                                for p in range.0..range.1 {
+                                    d.positions[p] = deformed[p]
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Tint {
+            use_weight_as_factor,
+            color_mode,
+            gradient_mode,
+            factor,
+            radius,
+            color,
+            object,
+            color_ramp,
+        } => {
+            let grad_mat_opt: Option<math.Mat4> = .None
+            if gradient_mode {
+                if object == 0u64 {
+                    return
+                }
+                let target_opt: Option<math.Mat4> = .None
+                let tw_opt = worlds.lookup(object)
+                if tw_opt is .Some(w) {
+                    target_opt = .Some(w)
+                } else {
+                    let ow_opt = blend.object_world(object)
+                    if ow_opt is .Some(wm) {
+                        target_opt = .Some(ba_core.mat4_from_cols_arr(wm))
+                    }
+                }
+                if target_opt is .None {
+                    return
+                }
+                let .Some(target_world) = target_opt else {
+                    return
+                }
+                if std.f32.abs(math.Mat4.determinant(target_world)) < 1e-12f32 {
+                    return
+                }
+                grad_mat_opt = .Some(math.Mat4.mul(gpa_inv_mat4(target_world), ob_world))
+            }
+            if color_mode == ba_blend.GpColorMode.Stroke || color_mode == ba_blend.GpColorMode.Both {
+                for c in 0u64..mask.len() {
+                    if !mask[c] {
+                        continue
+                    }
+                    let idx = gpa_style_index(d, styles, c)
+                    let mat_col = styles[idx].stroke_rgba
+                    let range = d.curve_range(c)
+                    for p in range.0..range.1 {
+                        let w = weights[p]
+                        let pf = if use_weight_as_factor { w } else { factor * w }
+                        let inp = gpa_base_col(d.vertex_colors[p], mat_col)
+                        if grad_mat_opt is .Some(gm) {
+                            let gp_pos = gm.transform_point3(ba_core.v3_arr(d.positions[p]))
+                            let gf = if radius > 1e-6f32 {
+                                std.f32.clamp(gp_pos.length() / radius, 0.0f32, 1.0f32)
+                            } else {
+                                0.0f32
+                            }
+                            let gc = gpa_tint_gc(color_ramp, color, gf)
+                            let t = std.f32.clamp(factor * gc[3], 0.0f32, 1.0f32)
+                            d.vertex_colors[p] = [
+                                inp[0u64] + (gc[0u64] - inp[0u64]) * t,
+                                inp[1u64] + (gc[1u64] - inp[1u64]) * t,
+                                inp[2u64] + (gc[2u64] - inp[2u64]) * t,
+                                std.f32.clamp(pf, 0.0f32, 1.0f32),
+                            ]
+                        } else {
+                            let t = std.f32.clamp(pf, 0.0f32, 1.0f32)
+                            d.vertex_colors[p] = [
+                                inp[0u64] + (color[0u64] - inp[0u64]) * t,
+                                inp[1u64] + (color[1u64] - inp[1u64]) * t,
+                                inp[2u64] + (color[2u64] - inp[2u64]) * t,
+                                inp[3u64],
+                            ]
+                        }
+                    }
+                }
+            }
+            if color_mode == ba_blend.GpColorMode.Fill || color_mode == ba_blend.GpColorMode.Both {
+                for c in 0u64..mask.len() {
+                    if !mask[c] {
+                        continue
+                    }
+                    let range = d.curve_range(c)
+                    if range.0 >= range.1 {
+                        continue
+                    }
+                    let first = range.0
+                    let idx = gpa_style_index(d, styles, c)
+                    let mat_col = styles[idx].fill_rgba
+                    let w = weights[first]
+                    let pf = if use_weight_as_factor { w } else { factor * w }
+                    let inp = gpa_base_col(d.fill_colors[c], mat_col)
+                    if grad_mat_opt is .Some(gm) {
+                        let gp_pos = gm.transform_point3(ba_core.v3_arr(d.positions[first]))
+                        let gf = if radius > 1e-6f32 {
+                            std.f32.clamp(gp_pos.length() / radius, 0.0f32, 1.0f32)
+                        } else {
+                            0.0f32
+                        }
+                        let gc = gpa_tint_gc(color_ramp, color, gf)
+                        let t = std.f32.clamp(factor * gc[3], 0.0f32, 1.0f32)
+                        d.fill_colors[c] = [
+                            inp[0u64] + (gc[0u64] - inp[0u64]) * t,
+                            inp[1u64] + (gc[1u64] - inp[1u64]) * t,
+                            inp[2u64] + (gc[2u64] - inp[2u64]) * t,
+                            std.f32.clamp(pf, 0.0f32, 1.0f32),
+                        ]
+                    } else {
+                        let t = std.f32.clamp(pf, 0.0f32, 1.0f32)
+                        d.fill_colors[c] = [
+                            inp[0u64] + (color[0u64] - inp[0u64]) * t,
+                            inp[1u64] + (color[1u64] - inp[1u64]) * t,
+                            inp[2u64] + (color[2u64] - inp[2u64]) * t,
+                            inp[3u64],
+                        ]
+                    }
+                }
+            }
+        }
+
+        .Time { .. } => {}
+    }
+}
+
+priv fn gpa_bool_u8(b: bool) -> u8 {
+    if b {
+        return 1u8
+    }
+    return 0u8
+}
+
+priv fn gpa_blend_mode_u8(v: ba_blend.GpBlendMode) -> u8 {
+    match v {
+        .Regular => return 0u8
+        .HardLight => return 1u8
+        .Add => return 2u8
+        .Subtract => return 3u8
+        .Multiply => return 4u8
+        .Divide => return 5u8
+    }
+}
+
+priv fn gpa_color_mode_u8(v: ba_blend.GpColorMode) -> u8 {
+    match v {
+        .Stroke => return 0u8
+        .Fill => return 1u8
+        .Both => return 2u8
+        .Hardness => return 3u8
+    }
+}
+
+priv fn gpa_stroke_style_u8(v: ba_blend.GpStrokeStyle) -> u8 {
+    match v {
+        .Solid => return 0u8
+        .Texture => return 1u8
+    }
+}
+
+priv fn gpa_fill_style_u8(v: ba_blend.GpFillStyle) -> u8 {
+    match v {
+        .Solid => return 0u8
+        .Gradient => return 1u8
+        .Checker => return 2u8
+        .Texture => return 3u8
+    }
+}
+
+priv fn gpa_gradient_type_u8(v: ba_blend.GpGradientType) -> u8 {
+    match v {
+        .Linear => return 0u8
+        .Radial => return 1u8
+    }
+}
+
+priv fn gpa_material_mode_u8(v: ba_blend.GpMaterialMode) -> u8 {
+    match v {
+        .Line => return 0u8
+        .Dot => return 1u8
+        .Square => return 2u8
+    }
+}
+
+priv fn gpa_u32_le(v: u32) -> [u8; 4] {
+    let out: [u8; 4] = [0u8; 4]
+    ba_core.store_u32_le(mut out, 0u64, v)
+    return out
+}
+
+priv fn gpa_u64_le(v: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0u8; 8]
+    ba_core.store_u64_le(mut out, 0u64, v)
+    return out
+}
+
+priv fn gpa_i32_le(v: i32) -> [u8; 4] {
+    return gpa_u32_le(v.to_u32())
+}
+
+priv fn gpa_i64_le(v: i64) -> [u8; 8] {
+    return gpa_u64_le(v.to_u64())
+}
+
+priv fn gpa_id_is_zero(id: [u8; 16]) -> bool {
+    for i in 0u64..16u64 {
+        if id[i] != 0u8 {
+            return false
+        }
+    }
+    return true
+}
+
+priv fn gpa_hash_f32(mut h: std.hash.Blake3, v: f32) {
+    h.update(gpa_u32_le(canon_bits(v)))
+}
+
+priv fn gpa_hash_vec3_canon(mut h: std.hash.Blake3, v: math.Vec3) {
+    gpa_hash_f32(mut h, v.x)
+    gpa_hash_f32(mut h, v.y)
+    gpa_hash_f32(mut h, v.z)
+}
+
+priv fn gpa_hash_vec4_canon(mut h: std.hash.Blake3, v: math.Vec4) {
+    gpa_hash_f32(mut h, v.x)
+    gpa_hash_f32(mut h, v.y)
+    gpa_hash_f32(mut h, v.z)
+    gpa_hash_f32(mut h, v.w)
+}
+
+priv fn gpa_hash_f32_3(mut h: std.hash.Blake3, a: [f32; 3]) {
+    gpa_hash_f32(mut h, a[0u64])
+    gpa_hash_f32(mut h, a[1u64])
+    gpa_hash_f32(mut h, a[2u64])
+}
+
+@overflow(wrap)
+priv fn gpa_hash_modifier_kind(mut h: std.hash.Blake3, kind: ba_blend.GpModifierKind) {
+    match kind.clone() {
+        .Opacity {
+            use_weight_as_factor,
+            use_uniform_opacity,
+            color_mode,
+            color_factor,
+            hardness_factor,
+        } => {
+            h.update([0u8])
+            h.update([gpa_bool_u8(use_weight_as_factor), gpa_bool_u8(use_uniform_opacity), gpa_color_mode_u8(color_mode)])
+            gpa_hash_f32(mut h, color_factor)
+            gpa_hash_f32(mut h, hardness_factor)
+        }
+        .Thickness {
+            normalize,
+            weight_factor,
+            thickness_fac,
+            thickness,
+        } => {
+            h.update([1u8])
+            h.update([gpa_bool_u8(normalize), gpa_bool_u8(weight_factor)])
+            gpa_hash_f32(mut h, thickness_fac)
+            gpa_hash_f32(mut h, thickness)
+        }
+        .Offset {
+            uniform_random_scale,
+            offset_mode,
+            loc,
+            rot,
+            scale,
+            stroke_loc,
+            stroke_rot,
+            stroke_scale,
+            seed,
+            stroke_step,
+            stroke_start_offset,
+        } => {
+            h.update([2u8])
+            h.update([gpa_bool_u8(uniform_random_scale)])
+            h.update(gpa_i32_le(offset_mode))
+            gpa_hash_f32_3(mut h, loc)
+            gpa_hash_f32_3(mut h, rot)
+            gpa_hash_f32_3(mut h, scale)
+            gpa_hash_f32_3(mut h, stroke_loc)
+            gpa_hash_f32_3(mut h, stroke_rot)
+            gpa_hash_f32_3(mut h, stroke_scale)
+            h.update(gpa_i32_le(seed))
+            h.update(gpa_i32_le(stroke_step))
+            h.update(gpa_i32_le(stroke_start_offset))
+        }
+        .Noise {
+            use_random,
+            full_stroke,
+            factor,
+            factor_strength,
+            factor_thickness,
+            factor_uvs,
+            noise_scale,
+            noise_offset,
+            noise_mode,
+            step,
+            seed,
+        } => {
+            h.update([3u8])
+            h.update([gpa_bool_u8(use_random), gpa_bool_u8(full_stroke)])
+            gpa_hash_f32(mut h, factor)
+            gpa_hash_f32(mut h, factor_strength)
+            gpa_hash_f32(mut h, factor_thickness)
+            gpa_hash_f32(mut h, factor_uvs)
+            gpa_hash_f32(mut h, noise_scale)
+            gpa_hash_f32(mut h, noise_offset)
+            h.update(gpa_i32_le(noise_mode.to_i32()))
+            h.update(gpa_i32_le(step))
+            h.update(gpa_i32_le(seed))
+        }
+        .Subdiv { simple, level } => {
+            h.update([4u8])
+            h.update([gpa_bool_u8(simple)])
+            h.update(gpa_i32_le(level))
+        }
+        .Smooth {
+            mod_location,
+            mod_strength,
+            mod_thickness,
+            mod_uv,
+            keep_shape,
+            smooth_ends,
+            factor,
+            step,
+        } => {
+            h.update([5u8])
+            h.update([
+                gpa_bool_u8(mod_location),
+                gpa_bool_u8(mod_strength),
+                gpa_bool_u8(mod_thickness),
+                gpa_bool_u8(mod_uv),
+                gpa_bool_u8(keep_shape),
+                gpa_bool_u8(smooth_ends),
+            ])
+            gpa_hash_f32(mut h, factor)
+            h.update(gpa_i32_le(step))
+        }
+        .Array {
+            object,
+            count,
+            use_offset,
+            use_relative,
+            use_ob_offset,
+            uniform_random_scale,
+            offset,
+            shift,
+            rnd_offset,
+            rnd_rot,
+            rnd_scale,
+            seed,
+            mat_rpl,
+        } => {
+            h.update([6u8])
+            h.update(gpa_u64_le(object))
+            h.update(gpa_i32_le(count))
+            h.update([
+                gpa_bool_u8(use_offset),
+                gpa_bool_u8(use_relative),
+                gpa_bool_u8(use_ob_offset),
+                gpa_bool_u8(uniform_random_scale),
+            ])
+            gpa_hash_f32_3(mut h, offset)
+            gpa_hash_f32_3(mut h, shift)
+            gpa_hash_f32_3(mut h, rnd_offset)
+            gpa_hash_f32_3(mut h, rnd_rot)
+            gpa_hash_f32_3(mut h, rnd_scale)
+            h.update(gpa_i32_le(seed))
+            h.update(gpa_i32_le(mat_rpl))
+        }
+        .Mirror { object, axes } => {
+            h.update([7u8])
+            h.update(gpa_u64_le(object))
+            h.update([gpa_bool_u8(axes[0u64]), gpa_bool_u8(axes[1u64]), gpa_bool_u8(axes[2u64])])
+        }
+        .Armature { object, deformflag } => {
+            h.update([8u8])
+            h.update(gpa_u64_le(object))
+            h.update(gpa_i32_le(deformflag.to_i32()))
+        }
+        .Lattice { object, strength } => {
+            h.update([9u8])
+            h.update(gpa_u64_le(object))
+            gpa_hash_f32(mut h, strength)
+        }
+        .Tint {
+            use_weight_as_factor,
+            color_mode,
+            gradient_mode,
+            factor,
+            radius,
+            color,
+            object,
+            color_ramp,
+        } => {
+            h.update([10u8])
+            h.update([gpa_bool_u8(use_weight_as_factor), gpa_color_mode_u8(color_mode), gpa_bool_u8(gradient_mode)])
+            gpa_hash_f32(mut h, factor)
+            gpa_hash_f32(mut h, radius)
+            gpa_hash_f32_3(mut h, color)
+            h.update(gpa_u64_le(object))
+            if color_ramp is .Some(r) {
+                h.update([1u8])
+                h.update([r.interpolation, r.hue_interpolation, r.color_mode])
+                h.update(gpa_u32_le(r.stops.len().to_u32()))
+                for si in 0u64..r.stops.len() {
+                    let st = r.stops[si]
+                    gpa_hash_f32(mut h, st.pos)
+                    gpa_hash_f32(mut h, st.color[0u64])
+                    gpa_hash_f32(mut h, st.color[1u64])
+                    gpa_hash_f32(mut h, st.color[2u64])
+                    gpa_hash_f32(mut h, st.color[3u64])
+                }
+            } else {
+                h.update([0u8])
+            }
+        }
+        .Time {
+            keep_loop,
+            custom_range,
+            offset,
+            frame_scale,
+            mode,
+            sfra,
+            efra,
+            segments,
+        } => {
+            h.update([11u8])
+            h.update([gpa_bool_u8(keep_loop), gpa_bool_u8(custom_range)])
+            h.update(gpa_i32_le(offset))
+            gpa_hash_f32(mut h, frame_scale)
+            h.update(gpa_i32_le(mode))
+            h.update(gpa_i32_le(sfra))
+            h.update(gpa_i32_le(efra))
+            for si in 0u64..segments.len() {
+                let seg = segments[si]
+                h.update(gpa_i32_le(seg.start))
+                h.update(gpa_i32_le(seg.end))
+                h.update(gpa_i32_le(seg.mode))
+                h.update(gpa_i32_le(seg.repeat))
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn gpa_hash_influence(mut h: std.hash.Blake3, inf: ba_blend.GpInfluence) {
+    h.update(gpa_i32_le(inf.flag))
+    h.update(std.bytes.of_str(inf.layer_name))
+    h.update(gpa_u64_le(inf.material))
+    h.update(gpa_i32_le(inf.layer_pass))
+    h.update(gpa_i32_le(inf.material_pass))
+    h.update(std.bytes.of_str(inf.vertex_group_name))
+}
+
+priv fn gpa_v3_to_arr(v: math.Vec3) -> [f32; 3] {
+    return [v.x, v.y, v.z]
+}
+
+priv fn gpa_zero3(a: [f32; 3]) -> bool {
+    return a[0u64] == 0.0f32 && a[1u64] == 0.0f32 && a[2u64] == 0.0f32
+}
+
+priv fn gpa_normalize_or(v: math.Vec3, fallback: math.Vec3) -> math.Vec3 {
+    match math.Vec3.try_normalize(v) {
+        .Some(n) => return n
+        .None => return fallback
+    }
+}
+
+priv fn gpa_inv_mat4(m: math.Mat4) -> math.Mat4 {
+    match math.Mat4.try_inverse(m) {
+        .Some(v) => return v
+        .None => return math.Mat4.IDENTITY
+    }
+}
+
+priv fn gpa_clear_entity(mut scene: ba_scene_graph.Scene, ent_key: ba_scene_graph.IdKey16) {
+    let ent_opt = scene.entities.get_cloned(ent_key)
+    match ent_opt {
+        .Some(ent) => {
+            let upd = ent
+            upd.geometry = [0u8; 16]
+            upd.visibility = 0u32
+            let _old = scene.entities.replace(ent_key, move upd)
+        }
+        .None => {}
+    }
+}
+
+priv fn gpa_i32_rem_euclid(x: i32, rhs: i32) -> i32 {
+    let m = x % rhs
+    if m < 0i32 {
+        return m + rhs
+    }
+    return m
+}
+
+priv fn gpa_i64_rem_euclid(x: i64, rhs: i64) -> i64 {
+    let m = x % rhs
+    if m < 0i64 {
+        return m + rhs
+    }
+    return m
+}
+
+@overflow(wrap)
+priv fn gpa_make_seed(seed: i32, ob_name: str, mod_name: str) -> u32 {
+    let s = seed.to_u32()
+    let a = std.u32.wrapping_add(s, bli_hash_string(ob_name))
+    return std.u32.wrapping_add(a, bli_hash_string(mod_name))
+}
+
+@overflow(wrap)
+priv fn gpa_seed_add_u32(base: u32, delta: u32) -> u32 {
+    return std.u32.wrapping_add(base, delta)
+}
+
+@overflow(wrap)
+priv fn gpa_seed_add_i32(base: u32, delta: i32) -> u32 {
+    return std.u32.wrapping_add(base, delta.to_u32())
+}
+
+@overflow(wrap)
+priv fn gpa_noise_hash(s: u32, i: u64, off_floor: i32) -> f32 {
+    let idx = (i.to_i32() + off_floor).to_u32()
+    let k = std.u32.wrapping_add(s, idx)
+    let m = std.u32.wrapping_mul(k, 2_654_435_761u32)
+    return bli_hash_int_01(m)
+}
+
+@overflow(wrap)
+priv fn gpa_sample_noise(len: u64, s: u32, idx: u64, ns: f32, off_floor: i32, off_fract: f32) -> f32 {
+    let v = idx.to_f32() * ns + off_fract
+    let vf = std.f32.floor(v)
+    let max_i = if len > 0u64 { len - 1u64 } else { 0u64 }
+    let i0 = std.num.min(vf.to_u64(), max_i)
+    let i1 = std.num.min(std.f32.ceil(v).to_u64(), max_i)
+    let f = v - vf
+    let a = gpa_noise_hash(s, i0, off_floor)
+    let b = gpa_noise_hash(s, i1, off_floor)
+    return a + (b - a) * f
+}
+
+priv fn gpa_offset_chan(ch: f32, rv: f64, rand_offset: f32) -> f32 {
+    let x = (rv.to_f32() * 2.0f32 - 1.0f32 + rand_offset) % 1.0f32
+    let s = std.f32.sin(x * 12.9898f32 + ch * 78.233f32)
+    return (s * 43_758.547f32) % 1.0f32
+}

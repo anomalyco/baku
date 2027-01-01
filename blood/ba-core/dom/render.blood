@@ -1,0 +1,2607 @@
+namespace ba_core.dom.render
+
+//! Both preview and production rendering consume the published graph. A
+//! renderer subscribes to that same store and survives ordinary edits.
+//! Mirrors crates/ba-core/src/dom/render.rs (2162 lines, tests live in
+//! render_tests.blood).
+
+// ---------------------------------------------------------------------------
+// Cancellation token
+// ---------------------------------------------------------------------------
+
+priv struct DrCancelCell {
+    value: u64 = 0u64
+}
+
+/// Sendable job-cancellation token. A cancellation affects only calls already
+/// in flight on this engine, including the interval between progressive frames.
+@derive(Copy, Eq)
+pub struct RenderCancel {
+    pub handle: u64 = 0u64
+}
+
+pub fn RenderCancel.new() -> RenderCancel {
+    RenderCancel {
+        handle: std.hot.box_new_shared<DrCancelCell>(DrCancelCell { value: 0u64 }),
+    }
+}
+
+pub fn RenderCancel.default() -> RenderCancel {
+    RenderCancel.new()
+}
+
+pub fn RenderCancel.cancel(c: RenderCancel) {
+    if c.handle == 0u64 {
+        return
+    }
+    loop {
+        match std.hot.try_box_claim<DrCancelCell>(c.handle) {
+            .Claimed { value: cell } => {
+                let st = cell
+                st.value = ba_core.wrap_add_u64(st.value, 1u64)
+                let _ = std.hot.try_box_put<DrCancelCell>(c.handle, move st)
+                return
+            }
+            .Busy => {}
+            .Invalid => return
+        }
+    }
+}
+
+pub fn RenderCancel.counter(c: RenderCancel) -> u64 {
+    if c.handle == 0u64 {
+        return 0u64
+    }
+    loop {
+        match std.hot.try_box_claim<DrCancelCell>(c.handle) {
+            .Claimed { value: cell } => {
+                let st = cell
+                let value = st.value
+                let _ = std.hot.try_box_put<DrCancelCell>(c.handle, move st)
+                return value
+            }
+            .Busy => {}
+            .Invalid => return 0u64
+        }
+    }
+}
+
+/// Retire the cancellation box. Subsequent cancel/counter calls on stale
+/// copies observe an invalid handle and return without trapping.
+pub fn RenderCancel.destroy(c: RenderCancel) {
+    if c.handle == 0u64 {
+        return
+    }
+    let _ = std.hot.try_box_drop<DrCancelCell>(c.handle)
+}
+
+// ---------------------------------------------------------------------------
+// RenderOutput
+// ---------------------------------------------------------------------------
+
+/// One rendered image and its metadata, ready for the native render pipeline
+/// and PNG output.
+pub struct RenderOutput {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    /// Top-left first, straight sRGB RGBA8.
+    pub rgba: Vec<u8> = []
+    /// Positive axial camera depth, or infinity for background. Empty for
+    /// Cycles frames, whose worker output is not a depth raster.
+    pub depth: Vec<f32> = []
+    /// Scene-linear RGBA float pixels when the engine produced them.
+    pub linear: Vec<[f32; 4]> = []
+    pub frame: i32 = 0i32
+    pub revision: u64 = 0u64
+    pub samples: u32 = 0u32
+    pub render_ms: f64 = 0.0f64
+    pub elapsed_ms: f64 = 0.0f64
+    pub engine: str = ""
+    /// Actual backend (`Cpu` or `Gpu`) that produced a preview raster frame;
+    /// `None` for non-preview engines (e.g. Cycles).
+    pub preview_backend: Option<ba_core.preview_raster.Backend> = .None
+}
+
+priv fn dr_frame_rgba_bytes(frame: ba_core.preview_raster.Frame) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(frame.rgba.len() * 4u64)
+    let i = 0u64
+    while i < frame.rgba.len() {
+        let px = frame.rgba[i]
+        out.push(px[0u64])
+        out.push(px[1u64])
+        out.push(px[2u64])
+        out.push(px[3u64])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn dr_render_output_from_preview(
+    move frame: ba_core.preview_raster.Frame,
+    backend: ba_core.preview_raster.Backend,
+    snapshot: ba_scene_graph.Snapshot,
+    preset: ba_core.preview_raster.Preset,
+    elapsed_ms: f64,
+) -> RenderOutput {
+    let rgba = dr_frame_rgba_bytes(frame)
+    let root = snapshot.root_record()
+    let out_w = frame.width.to_u32()
+    let out_h = frame.height.to_u32()
+    let depth = frame.depth
+    let engine_name: str = match preset {
+        .Workbench => "workbench"
+        .Wireframe => "wireframe"
+    }
+    RenderOutput {
+        width: out_w
+        height: out_h
+        rgba: move rgba
+        depth: depth
+        linear: []
+        frame: root.frame
+        revision: snapshot.revision()
+        samples: 0u32
+        render_ms: elapsed_ms
+        elapsed_ms: elapsed_ms
+        engine: move engine_name
+        preview_backend: .Some(backend)
+    }
+}
+
+priv fn dr_render_output_from_live(
+    move frame: ba_core.cycles_live.LiveFrame,
+    snapshot: ba_scene_graph.Snapshot,
+    elapsed_ms: f64,
+) -> RenderOutput {
+    let render_ms: f64 = if std.f64.is_finite(frame.elapsed_ms) && frame.elapsed_ms >= 0.0f64 {
+        frame.elapsed_ms
+    } else {
+        elapsed_ms
+    }
+    let root = snapshot.root_record()
+    let width = frame.width
+    let height = frame.height
+    let rgba8 = frame.rgba8
+    let linear = frame.linear
+    let samples_done = frame.samples_done
+    RenderOutput {
+        width: width
+        height: height
+        rgba: rgba8
+        depth: []
+        linear: linear
+        frame: root.frame
+        revision: snapshot.revision()
+        samples: samples_done
+        render_ms: render_ms
+        elapsed_ms: elapsed_ms
+        engine: "CYCLES"
+        preview_backend: .None
+    }
+}
+
+/// The top-left RGBA8 pixels.
+pub fn RenderOutput.rgba8(r: RenderOutput) -> [u8] from { r } {
+    return r.rgba.view_of()
+}
+
+/// Alias for `RenderOutput.rgba8`.
+pub fn RenderOutput.pixels(r: RenderOutput) -> [u8] from { r } {
+    return r.rgba.view_of()
+}
+
+pub fn RenderOutput.pixel_count(r: RenderOutput) -> u64 {
+    return r.width.to_u64() * r.height.to_u64()
+}
+
+priv fn dr_check_raster(r: RenderOutput) -> Result<(), ba_core.dom.ShimError> {
+    let pixels = match ba_core.checked_mul_u64(r.width.to_u64(), r.height.to_u64()) {
+        .Some(v) => v
+        .None => return .Err(ba_core.dom.ShimError.value("render output dimensions overflow"))
+    }
+    let expected = match ba_core.checked_mul_u64(pixels, 4u64) {
+        .Some(v) => v
+        .None => return .Err(ba_core.dom.ShimError.value("render output dimensions overflow"))
+    }
+    if r.width == 0u32 || r.height == 0u32 || r.rgba.len() != expected {
+        return .Err(ba_core.dom.ShimError.value("render output is ${r.width}x${r.height} with ${r.rgba.len()} RGBA bytes, expected ${expected}"))
+    }
+    .Ok(())
+}
+
+/// Encode this frame as an 8-bit RGBA PNG.
+pub fn RenderOutput.to_png(r: RenderOutput) -> Result<Vec<u8>, ba_core.dom.ShimError> {
+    dr_check_raster(r)?
+    match ba_core.img_io.encode_png_rgba8(r.width, r.height, r.rgba.view_of()) {
+        .Ok(png) => .Ok(png)
+        .Err(e) => .Err(ba_core.dom.ShimError.value("Could not encode PNG: ${ba_core.Error.format(e)}"))
+    }
+}
+
+/// Write an RGBA PNG to `path`, returning the number of bytes written.
+pub fn RenderOutput.write_png(r: RenderOutput, path: str) -> Result<u64, ba_core.dom.ShimError> needs { std.sys.Fs } {
+    let bytes = dr_render_output_to_png(r)?
+    match ba_core.fs_write(path, bytes.view_of()) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(ba_core.dom.ShimError.from_core(e))
+    }
+    .Ok(bytes.len())
+}
+
+/// Alias for `RenderOutput.write_png`.
+pub fn RenderOutput.save_png(r: RenderOutput, path: str) -> Result<u64, ba_core.dom.ShimError> needs { std.sys.Fs } {
+    return dr_render_output_write_png(r, path)
+}
+
+priv fn dr_render_output_to_png(r: RenderOutput) -> Result<Vec<u8>, ba_core.dom.ShimError> {
+    return RenderOutput.to_png(r)
+}
+
+priv fn dr_render_output_write_png(r: RenderOutput, path: str) -> Result<u64, ba_core.dom.ShimError> needs { std.sys.Fs } {
+    return RenderOutput.write_png(r, path)
+}
+
+// ---------------------------------------------------------------------------
+// Preview mesh cache
+// ---------------------------------------------------------------------------
+
+pub struct CachedPreviewMesh {
+    pub mesh: ba_core.preview_raster.PreparedMesh = ba_core.preview_raster.PreparedMesh {}
+    pub last_gen: u64 = 0u64
+}
+
+pub struct CachedPolyDigest {
+    pub poly: ba_core.blend_bridge.PreviewPolygons = ba_core.blend_bridge.PreviewPolygons {
+        vertex_count: 0u64
+        face_offsets: []
+        corner_verts: []
+        sharp_face: []
+        material_indices: []
+    }
+    pub digest: [u8; 32] = [0u8; 32]
+    pub last_gen: u64 = 0u64
+}
+
+pub struct CachedInstanceCloud {
+    pub entity: [u8; 16] = [0u8; 16]
+    pub geometry: [u8; 16] = [0u8; 16]
+    pub transforms: Vec<[f32; 12]> = []
+    pub colors: Option<Vec<[f32; 4]>> = .None
+    pub last_gen: u64 = 0u64
+}
+
+pub struct CachedPointCloud {
+    pub entity: [u8; 16] = [0u8; 16]
+    pub material: [u8; 16] = [0u8; 16]
+    pub flags: u32 = 0u32
+    pub points: Vec<[f32; 4]> = []
+    pub colors: Option<Vec<[f32; 4]>> = .None
+    pub last_gen: u64 = 0u64
+}
+
+/// Persistent content-addressed cache of `preview_raster.PreparedMesh`
+/// keyed by BSG1 `MeshRecord` CAS hashes, volume-only slot mask, and optional
+/// `PreviewPolygons` content digest, plus decoded `BAINST01`/`BAPCLD02`
+/// cloud payloads keyed by the asset slab's content hash. Prunes entries
+/// unused for more than two scene generations so a scene of any size stays
+/// 100% cached without leaking stale edits.
+pub struct PreviewMeshCache {
+    pub entries: Map<ba_core.preview_raster.MeshKey, CachedPreviewMesh> = Map.new<ba_core.preview_raster.MeshKey, CachedPreviewMesh>()
+    pub poly_digests: Map<ba_scene_graph.IdKey16, CachedPolyDigest> = Map.new<ba_scene_graph.IdKey16, CachedPolyDigest>()
+    pub instance_clouds: Map<ba_core.preview_raster.MeshKey, CachedInstanceCloud> = Map.new<ba_core.preview_raster.MeshKey, CachedInstanceCloud>()
+    pub point_clouds: Map<ba_core.preview_raster.MeshKey, CachedPointCloud> = Map.new<ba_core.preview_raster.MeshKey, CachedPointCloud>()
+    pub generation: u64 = 0u64
+    pub hits: u64 = 0u64
+    pub misses: u64 = 0u64
+}
+
+pub fn PreviewMeshCache.new() -> PreviewMeshCache {
+    PreviewMeshCache {
+        entries: Map.new<ba_core.preview_raster.MeshKey, CachedPreviewMesh>()
+        poly_digests: Map.new<ba_scene_graph.IdKey16, CachedPolyDigest>()
+        instance_clouds: Map.new<ba_core.preview_raster.MeshKey, CachedInstanceCloud>()
+        point_clouds: Map.new<ba_core.preview_raster.MeshKey, CachedPointCloud>()
+        generation: 0u64
+        hits: 0u64
+        misses: 0u64
+    }
+}
+
+pub fn PreviewMeshCache.default() -> PreviewMeshCache {
+    return PreviewMeshCache.new()
+}
+
+priv fn dr_polygons_vec_i32_equal(a: [i32], b: [i32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn dr_polygons_vec_bool_equal(a: [bool], b: [bool]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn dr_polygons_equal(a: ba_core.blend_bridge.PreviewPolygons, b: ba_core.blend_bridge.PreviewPolygons) -> bool {
+    return a.vertex_count == b.vertex_count
+        && dr_polygons_vec_i32_equal(a.face_offsets.view_of(), b.face_offsets.view_of())
+        && dr_polygons_vec_i32_equal(a.corner_verts.view_of(), b.corner_verts.view_of())
+        && dr_polygons_vec_bool_equal(a.sharp_face.view_of(), b.sharp_face.view_of())
+        && dr_polygons_vec_i32_equal(a.material_indices.view_of(), b.material_indices.view_of())
+}
+
+pub fn PreviewMeshCache.poly_digest(
+    mut cache: PreviewMeshCache,
+    geometry: [u8; 16],
+    poly: ba_core.blend_bridge.PreviewPolygons,
+    frame_gen: u64,
+) -> [u8; 32] {
+    let key = ba_core.id_key(geometry)
+    let existing = cache.poly_digests.get_cloned(key)
+    if existing is .Some(entry) {
+        if dr_polygons_equal(entry.poly, poly) {
+            let d = entry.digest
+            cache.poly_digests.insert(key, CachedPolyDigest {
+                poly: entry.poly
+                digest: d
+                last_gen: frame_gen
+            })
+            return d
+        }
+    }
+    let digest = dr_hash_preview_polygons(poly)
+    cache.poly_digests.insert(key, CachedPolyDigest {
+        poly: poly.clone()
+        digest: digest
+        last_gen: frame_gen
+    })
+    digest
+}
+
+pub fn PreviewMeshCache.begin_frame(mut cache: PreviewMeshCache) -> u64 {
+    cache.generation = ba_core.wrap_add_u64(cache.generation, 1u64)
+    return cache.generation
+}
+
+pub fn PreviewMeshCache.get(mut cache: PreviewMeshCache, key: ba_core.preview_raster.MeshKey, frame_gen: u64) -> Option<ba_core.preview_raster.PreparedMesh> {
+    let idx = cache.entries.index_of_opt(key)
+    let .Some(i) = idx else {
+        return .None
+    }
+    cache.entries.with_value_mut(i, { mut e => {
+        e.last_gen = frame_gen
+    }})
+    cache.hits = ba_core.wrap_add_u64(cache.hits, 1u64)
+    match cache.entries.get_cloned(key) {
+        .Some(entry) => .Some(entry.mesh)
+        .None => .None
+    }
+}
+
+pub fn PreviewMeshCache.insert(
+    mut cache: PreviewMeshCache,
+    key: ba_core.preview_raster.MeshKey,
+    mesh: ba_core.preview_raster.PreparedMesh,
+    frame_gen: u64,
+) {
+    cache.misses = ba_core.wrap_add_u64(cache.misses, 1u64)
+    cache.entries.insert(key, CachedPreviewMesh {
+        mesh: mesh.clone()
+        last_gen: frame_gen
+    })
+}
+
+pub fn PreviewMeshCache.get_instance_cloud(mut cache: PreviewMeshCache, key: ba_core.preview_raster.MeshKey, frame_gen: u64) -> Option<CachedInstanceCloud> {
+    let idx = cache.instance_clouds.index_of_opt(key)
+    let .Some(i) = idx else {
+        return .None
+    }
+    cache.instance_clouds.with_value_mut(i, { mut e => {
+        e.last_gen = frame_gen
+    }})
+    return cache.instance_clouds.get_cloned(key)
+}
+
+pub fn PreviewMeshCache.insert_instance_cloud(
+    mut cache: PreviewMeshCache,
+    key: ba_core.preview_raster.MeshKey,
+    entry: CachedInstanceCloud,
+) {
+    cache.instance_clouds.insert(key, entry.clone())
+}
+
+pub fn PreviewMeshCache.get_point_cloud(mut cache: PreviewMeshCache, key: ba_core.preview_raster.MeshKey, frame_gen: u64) -> Option<CachedPointCloud> {
+    let idx = cache.point_clouds.index_of_opt(key)
+    let .Some(i) = idx else {
+        return .None
+    }
+    cache.point_clouds.with_value_mut(i, { mut e => {
+        e.last_gen = frame_gen
+    }})
+    return cache.point_clouds.get_cloned(key)
+}
+
+pub fn PreviewMeshCache.insert_point_cloud(mut cache: PreviewMeshCache, key: ba_core.preview_raster.MeshKey, entry: CachedPointCloud) {
+    cache.point_clouds.insert(key, entry.clone())
+}
+
+pub fn PreviewMeshCache.end_frame(mut cache: PreviewMeshCache, frame_gen: u64) {
+    let e_old = cache.entries.entries()
+    let e_new = Map.new<ba_core.preview_raster.MeshKey, CachedPreviewMesh>()
+    for pair in move e_old {
+        if ba_core.wrap_sub_u64(frame_gen, pair.1.last_gen) <= 2u64 {
+            e_new.insert(pair.0, pair.1)
+        }
+    }
+    cache.entries = move e_new
+
+    let p_old = cache.poly_digests.entries()
+    let p_new = Map.new<ba_scene_graph.IdKey16, CachedPolyDigest>()
+    for pair in move p_old {
+        if ba_core.wrap_sub_u64(frame_gen, pair.1.last_gen) <= 2u64 {
+            p_new.insert(pair.0, pair.1)
+        }
+    }
+    cache.poly_digests = move p_new
+
+    let ic_old = cache.instance_clouds.entries()
+    let ic_new = Map.new<ba_core.preview_raster.MeshKey, CachedInstanceCloud>()
+    for pair in move ic_old {
+        if ba_core.wrap_sub_u64(frame_gen, pair.1.last_gen) <= 2u64 {
+            ic_new.insert(pair.0, pair.1)
+        }
+    }
+    cache.instance_clouds = move ic_new
+
+    let pc_old = cache.point_clouds.entries()
+    let pc_new = Map.new<ba_core.preview_raster.MeshKey, CachedPointCloud>()
+    for pair in move pc_old {
+        if ba_core.wrap_sub_u64(frame_gen, pair.1.last_gen) <= 2u64 {
+            pc_new.insert(pair.0, pair.1)
+        }
+    }
+    cache.point_clouds = move pc_new
+}
+
+pub fn PreviewMeshCache.clear(mut cache: PreviewMeshCache) {
+    cache.entries = Map.new<ba_core.preview_raster.MeshKey, CachedPreviewMesh>()
+    cache.poly_digests = Map.new<ba_scene_graph.IdKey16, CachedPolyDigest>()
+    cache.instance_clouds = Map.new<ba_core.preview_raster.MeshKey, CachedInstanceCloud>()
+    cache.point_clouds = Map.new<ba_core.preview_raster.MeshKey, CachedPointCloud>()
+}
+
+pub fn PreviewMeshCache.stats(cache: PreviewMeshCache) -> (u64, u64) {
+    return (cache.hits, cache.misses)
+}
+
+priv const DR_PREVIEW_CACHE_RESERVING: u64 = 18446744073709551615u64
+
+priv fn dr_standalone_cache_handle() -> Result<u64, ba_core.Error> needs { ba_core.CoreOs } {
+    loop {
+        let cur = ba_core.os_slot_load(ba_core.COS_SLOT_PREVIEW_MESH_CACHE)?
+        if cur == DR_PREVIEW_CACHE_RESERVING {
+            ba_core.os_sleep_ms(0u64)
+            continue
+        }
+        if cur != 0u64 {
+            return .Ok(cur)
+        }
+        let won = ba_core.os_slot_cas(ba_core.COS_SLOT_PREVIEW_MESH_CACHE, 0u64, DR_PREVIEW_CACHE_RESERVING)?
+        if !won {
+            continue
+        }
+        let cache = PreviewMeshCache.new()
+        match move std.hot.try_box_new_shared<PreviewMeshCache>(move cache) {
+            .Ok(h) => {
+                match ba_core.os_slot_store(ba_core.COS_SLOT_PREVIEW_MESH_CACHE, h) {
+                    .Ok(_) => return .Ok(h)
+                    .Err(e) => {
+                        let _ = std.hot.try_box_drop<PreviewMeshCache>(h)
+                        let _ = ba_core.os_slot_store(ba_core.COS_SLOT_PREVIEW_MESH_CACHE, 0u64)
+                        return .Err(e)
+                    }
+                }
+            }
+            .Err(_cache) => {
+                let _ = ba_core.os_slot_store(ba_core.COS_SLOT_PREVIEW_MESH_CACHE, 0u64)
+                return .Err(ba_core.err("preview mesh cache allocation failed"))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hashing, mesh keys, affine helpers
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn dr_hash_preview_polygons(poly: ba_core.blend_bridge.PreviewPolygons) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    h.update(b"BAKU_PPOLY_V1")
+
+    let len_buf = Vec.with_capacity<u8>(8u64)
+    len_buf.push_u64_le(poly.vertex_count)
+    h.update(len_buf.view_of())
+
+    let off_buf = Vec.with_capacity<u8>(8u64)
+    off_buf.push_u64_le(poly.face_offsets.len())
+    h.update(off_buf.view_of())
+    let off_bytes = Vec.with_capacity<u8>(poly.face_offsets.len() * 4u64)
+    let oi = 0u64
+    while oi < poly.face_offsets.len() {
+        off_bytes.push_u32_le(poly.face_offsets[oi].to_u32())
+        oi = oi + 1u64
+    }
+    h.update(off_bytes.view_of())
+
+    let cv_len = Vec.with_capacity<u8>(8u64)
+    cv_len.push_u64_le(poly.corner_verts.len())
+    h.update(cv_len.view_of())
+    let cv_bytes = Vec.with_capacity<u8>(poly.corner_verts.len() * 4u64)
+    let ci = 0u64
+    while ci < poly.corner_verts.len() {
+        cv_bytes.push_u32_le(poly.corner_verts[ci].to_u32())
+        ci = ci + 1u64
+    }
+    h.update(cv_bytes.view_of())
+
+    let mi_len = Vec.with_capacity<u8>(8u64)
+    mi_len.push_u64_le(poly.material_indices.len())
+    h.update(mi_len.view_of())
+    let mi_bytes = Vec.with_capacity<u8>(poly.material_indices.len() * 4u64)
+    let mi = 0u64
+    while mi < poly.material_indices.len() {
+        mi_bytes.push_u32_le(poly.material_indices[mi].to_u32())
+        mi = mi + 1u64
+    }
+    h.update(mi_bytes.view_of())
+
+    let sf_len = Vec.with_capacity<u8>(8u64)
+    sf_len.push_u64_le(poly.sharp_face.len())
+    h.update(sf_len.view_of())
+    let start = 0u64
+    while start < poly.sharp_face.len() {
+        let chunk_len = std.num.min(64u64, poly.sharp_face.len() - start)
+        let bits = 0u64
+        let i = 0u64
+        while i < chunk_len {
+            if poly.sharp_face[start + i] {
+                bits = bits | (1u64 << i)
+            }
+            i = i + 1u64
+        }
+        let word = Vec.with_capacity<u8>(8u64)
+        word.push_u64_le(bits)
+        h.update(word.view_of())
+        start = start + 64u64
+    }
+    return h.finish()
+}
+
+@overflow(wrap)
+priv fn dr_preview_mesh_key(
+    record: ba_scene_graph.MeshRecord,
+    slot_volume: [bool],
+    poly_digest: Option<[u8; 32]>,
+) -> ba_core.preview_raster.MeshKey {
+    let h = std.hash.Blake3.new()
+    h.update(b"BAKU_PMESH_BSG1")
+    h.update(record.positions)
+    h.update(record.indices)
+    h.update(record.tri_material)
+    h.update(record.tri_flags)
+    h.update(record.slots)
+    h.update(record.author_topology)
+
+    let len_buf = Vec.with_capacity<u8>(8u64)
+    len_buf.push_u64_le(slot_volume.len())
+    h.update(len_buf.view_of())
+    let start = 0u64
+    while start < slot_volume.len() {
+        let chunk_len = std.num.min(64u64, slot_volume.len() - start)
+        let bits = 0u64
+        let i = 0u64
+        while i < chunk_len {
+            if slot_volume[start + i] {
+                bits = bits | (1u64 << i)
+            }
+            i = i + 1u64
+        }
+        let word = Vec.with_capacity<u8>(8u64)
+        word.push_u64_le(bits)
+        h.update(word.view_of())
+        start = start + 64u64
+    }
+
+    match poly_digest {
+        .Some(d) => {
+            let flag: [u8; 1] = [1u8]
+            h.update(flag)
+            h.update(d)
+        }
+        .None => {
+            let flag: [u8; 1] = [0u8]
+            h.update(flag)
+        }
+    }
+    return ba_core.preview_raster.MeshKey.new(h.finish())
+}
+
+priv fn dr_affine_to_mat4(a: [f32; 12]) -> math.Mat4 {
+    return math.Mat4.from_cols(
+        math.Vec4.new(a[0u64], a[4u64], a[8u64], 0.0f32),
+        math.Vec4.new(a[1u64], a[5u64], a[9u64], 0.0f32),
+        math.Vec4.new(a[2u64], a[6u64], a[10u64], 0.0f32),
+        math.Vec4.new(a[3u64], a[7u64], a[11u64], 1.0f32),
+    )
+}
+
+priv fn dr_transform_point(affine: [f32; 12], point: [f32; 3]) -> math.Vec3 {
+    let x = point[0u64]
+    let y = point[1u64]
+    let z = point[2u64]
+    return math.Vec3.new(
+        affine[0u64] * x + affine[1u64] * y + affine[2u64] * z + affine[3u64],
+        affine[4u64] * x + affine[5u64] * y + affine[6u64] * z + affine[7u64],
+        affine[8u64] * x + affine[9u64] * y + affine[10u64] * z + affine[11u64],
+    )
+}
+
+priv fn dr_affine_columns(affine: [f32; 12]) -> [math.Vec3; 3] {
+    return [
+        math.Vec3.new(affine[0u64], affine[4u64], affine[8u64]),
+        math.Vec3.new(affine[1u64], affine[5u64], affine[9u64]),
+        math.Vec3.new(affine[2u64], affine[6u64], affine[10u64]),
+    ]
+}
+
+priv fn dr_affine_is_finite(affine: [f32; 12]) -> bool {
+    let i = 0u64
+    while i < 12u64 {
+        if !std.f32.is_finite(affine[i]) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn dr_decode_f32_rows12(bytes: [u8]) -> Vec<[f32; 12]> {
+    let row_bytes = 48u64
+    let count = bytes.len() / row_bytes
+    let out = Vec.with_capacity<[f32; 12]>(count)
+    let i = 0u64
+    while i < count {
+        let b = i * row_bytes
+        out.push([
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, b)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, b + 4u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, b + 8u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, b + 12u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, b + 16u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, b + 20u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, b + 24u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, b + 28u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, b + 32u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, b + 36u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, b + 40u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, b + 44u64)),
+        ])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn dr_decode_f32_rows4(bytes: [u8]) -> Vec<[f32; 4]> {
+    let row_bytes = 16u64
+    let count = bytes.len() / row_bytes
+    let out = Vec.with_capacity<[f32; 4]>(count)
+    let i = 0u64
+    while i < count {
+        let b = i * row_bytes
+        out.push([
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, b)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, b + 4u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, b + 8u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, b + 12u64)),
+        ])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn dr_decode_f32_rows3(bytes: [u8]) -> Vec<[f32; 3]> {
+    let row_bytes = 12u64
+    let count = bytes.len() / row_bytes
+    let out = Vec.with_capacity<[f32; 3]>(count)
+    let i = 0u64
+    while i < count {
+        let b = i * row_bytes
+        out.push([
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, b)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, b + 4u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, b + 8u64)),
+        ])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn dr_decode_point_cloud_colors(bytes: [u8], components: u64, count: u64) -> Option<Vec<[f32; 4]>> {
+    if components == 4u64 {
+        let colors = dr_decode_f32_rows4(bytes)
+        if colors.len() == count {
+            return .Some(colors)
+        }
+        return .None
+    }
+    if components == 3u64 {
+        let rgb = dr_decode_f32_rows3(bytes)
+        if rgb.len() != count {
+            return .None
+        }
+        let colors = Vec.with_capacity<[f32; 4]>(count)
+        let i = 0u64
+        while i < count {
+            let c = rgb[i]
+            colors.push([c[0u64], c[1u64], c[2u64], 1.0f32])
+            i = i + 1u64
+        }
+        return .Some(colors)
+    }
+    .None
+}
+
+priv fn dr_decode_bsg_positions(raw: [[u8; 12]]) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(raw.len())
+    let i = 0u64
+    while i < raw.len() {
+        let row = raw[i]
+        out.push([
+            std.f32.from_bits(std.bytes.load_u32_le(row, 0u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(row, 4u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(row, 8u64)),
+        ])
+        i = i + 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Preview scene construction
+// ---------------------------------------------------------------------------
+
+priv fn dr_build_prepared_mesh(
+    key: ba_core.preview_raster.MeshKey,
+    mv: ba_scene_graph.MeshView,
+    move poly: Option<ba_core.blend_bridge.PreviewPolygons>,
+    slot_volume: Vec<bool>,
+    slot_count: u64,
+) -> Result<ba_core.preview_raster.PreparedMesh, ba_core.dom.ShimError> {
+    let positions = dr_decode_bsg_positions(mv.positions.view_of())
+    if poly is .Some(p) {
+        let face_offsets = p.face_offsets.clone()
+        let corner_verts = p.corner_verts.clone()
+        let sharp_face = p.sharp_face.clone()
+        let material_indices = p.material_indices.clone()
+        match ba_core.dom.lift_core(ba_core.preview_raster.PreparedMesh.from_polygons(
+            key,
+            positions.clone(),
+            face_offsets.view_of(),
+            corner_verts.view_of(),
+            sharp_face.view_of(),
+            material_indices.view_of(),
+            slot_volume.view_of(),
+            slot_count,
+        )) {
+            .Ok(mesh) => return .Ok(mesh)
+            .Err(e) => return .Err(ba_core.dom.ShimError.value(e.message))
+        }
+    }
+
+    let n_verts = positions.len().to_u32()
+    let n_tris = mv.indices.len()
+    let any_vol = slot_volume.contains(true)
+    let wire_all = ba_core.preview_raster.TRI_WIRE_0 | ba_core.preview_raster.TRI_WIRE_1 | ba_core.preview_raster.TRI_WIRE_2
+    let indices = Vec.with_capacity<[u32; 3]>(n_tris)
+    let tri_flags = Vec.with_capacity<u8>(n_tris)
+    let tri = 0u64
+    while tri < mv.indices.len() {
+        let row = mv.indices[tri]
+        let a = std.bytes.load_u32_le(row, 0u64)
+        let b = std.bytes.load_u32_le(row, 4u64)
+        let c = std.bytes.load_u32_le(row, 8u64)
+        if a >= n_verts || b >= n_verts || c >= n_verts {
+            return .Err(ba_core.dom.ShimError.value("BSG1 mesh index out of range"))
+        }
+        if a == b || b == c || a == c {
+            tri = tri + 1u64
+            continue
+        }
+        if any_vol {
+            let material: u32 = match mv.tri_material.get_cloned(tri) {
+                .Some(mrow) => std.bytes.load_u32_le(mrow, 0u64)
+                .None => 0u32
+            }
+            let vol = match slot_volume.get_cloned(material.to_u64()) {
+                .Some(v) => v
+                .None => false
+            }
+            if vol {
+                tri = tri + 1u64
+                continue
+            }
+        }
+        let smooth: bool = match mv.tri_flags.get_cloned(tri) {
+            .Some(flag) => (flag & 1u8) != 0u8
+            .None => true
+        }
+        indices.push([a, b, c])
+        if smooth {
+            tri_flags.push(wire_all | ba_core.preview_raster.TRI_SMOOTH)
+        } else {
+            tri_flags.push(wire_all)
+        }
+        tri = tri + 1u64
+    }
+    match ba_core.dom.lift_core(ba_core.preview_raster.PreparedMesh.from_raw_triangles(key, move positions, move indices, move tri_flags)) {
+        .Ok(mesh) => .Ok(mesh)
+        .Err(e) => .Err(ba_core.dom.ShimError.value(e.message))
+    }
+}
+
+priv fn dr_is_volume_cached(
+    snapshot: ba_scene_graph.Snapshot,
+    mut volume_cache: Map<ba_scene_graph.IdKey16, bool>,
+    mat_id: [u8; 16],
+) -> bool {
+    let key = ba_core.id_key(mat_id)
+    match volume_cache.get_cloned(key) {
+        .Some(v) => return v
+        .None => {}
+    }
+    let val = dr_is_volume_only_material(snapshot, mat_id)
+    volume_cache.insert(key, val)
+    return val
+}
+
+priv fn dr_opt_poly_map(move opt: Option<Map<ba_scene_graph.IdKey16, ba_core.blend_bridge.PreviewPolygons>>) -> Map<ba_scene_graph.IdKey16, ba_core.blend_bridge.PreviewPolygons> {
+    match opt {
+        .Some(m) => m
+        .None => Map.new<ba_scene_graph.IdKey16, ba_core.blend_bridge.PreviewPolygons>()
+    }
+}
+
+priv fn dr_cached_preview_mesh(
+    snapshot: ba_scene_graph.Snapshot,
+    mesh_entity: ba_scene_graph.Entity,
+    geometry: [u8; 16],
+    poly_map: Map<ba_scene_graph.IdKey16, ba_core.blend_bridge.PreviewPolygons>,
+    mut cache: PreviewMeshCache,
+    frame_gen: u64,
+    mut volume_cache: Map<ba_scene_graph.IdKey16, bool>,
+) -> Result<Option<ba_core.preview_raster.PreparedMesh>, ba_core.dom.ShimError> {
+    let mv = match snapshot.mesh_view(geometry) {
+        .Some(v) => v
+        .None => return .Ok(.None)
+    }
+    if mv.positions.is_empty() || mv.indices.is_empty() {
+        return .Ok(.None)
+    }
+    let slots = dr_entity_slot_ids(snapshot, mesh_entity, mv.slots.view_of())
+    let slot_volume = Vec.with_capacity<bool>(slots.len())
+    let si = 0u64
+    while si < slots.len() {
+        let vol = dr_is_volume_cached(snapshot, mut volume_cache, slots[si])
+        slot_volume.push(vol)
+        si = si + 1u64
+    }
+    if !slot_volume.is_empty() && slot_volume.contains(false) == false {
+        return .Ok(.None)
+    }
+    let poly_opt: Option<ba_core.blend_bridge.PreviewPolygons> = .None
+    if poly_map.get_cloned(ba_core.id_key(geometry)) is .Some(owned) {
+        if owned.vertex_count == mv.positions.len() && owned.face_offsets.len() >= 2u64 {
+            poly_opt = .Some(owned)
+        }
+    }
+    let poly_copy = poly_opt.clone()
+    let poly_digest_opt: Option<[u8; 32]> = if poly_copy is .Some(pv) {
+        .Some(PreviewMeshCache.poly_digest(mut cache, geometry, pv, frame_gen))
+    } else {
+        .None
+    }
+    let key = dr_preview_mesh_key(mv.record, slot_volume.view_of(), poly_digest_opt)
+    let mesh: ba_core.preview_raster.PreparedMesh = match PreviewMeshCache.get(mut cache, key, frame_gen) {
+        .Some(m) => m
+        .None => {
+            let built = dr_build_prepared_mesh(key, mv, move poly_opt, slot_volume, slots.len())?
+            PreviewMeshCache.insert(mut cache, key, built, frame_gen)
+            built
+        }
+    }
+    if mesh.indices.is_empty() {
+        return .Ok(.None)
+    }
+    .Ok(.Some(mesh))
+}
+
+priv fn dr_preview_scene_with_map(
+    snapshot: ba_scene_graph.Snapshot,
+    poly_map: Map<ba_scene_graph.IdKey16, ba_core.blend_bridge.PreviewPolygons>,
+    mut cache: PreviewMeshCache,
+) -> Result<ba_core.preview_raster.PreparedScene, ba_core.dom.ShimError> {
+    let frame_gen = PreviewMeshCache.begin_frame(mut cache)
+    let volume_cache = Map.new<ba_scene_graph.IdKey16, bool>()
+    let root = snapshot.root_record()
+    let asset_hashes: Vec<(ba_scene_graph.IdKey16, [u8; 32])> = match snapshot.directory_hashes(root.assets) {
+        .Ok(dir) => dir.entries()
+        .Err(_e) => Vec.new<(ba_scene_graph.IdKey16, [u8; 32])>()
+    }
+    let instance_cloud_entities = std.Set.new<ba_scene_graph.IdKey16>()
+    let ai = 0u64
+    while ai < asset_hashes.len() {
+        let asset_hash = asset_hashes[ai].1
+        match snapshot.bytes(asset_hash) {
+            .Some(data) => {
+                if ba_core.bytes_starts_with(data.view_of(), b"BAINST01") && data.len() >= 40u64 {
+                    let entity = ba_core.id_from_slice(data.view_of(), 8u64)
+                    let _ = instance_cloud_entities.insert(ba_core.id_key(entity))
+                }
+            }
+            .None => {}
+        }
+        ai = ai + 1u64
+    }
+
+    let scene = ba_core.preview_raster.PreparedScene.default()
+    let ents = ba_core.scene.entities(snapshot)
+    for entity in move ents {
+        if (entity.visibility & 1u32) == 0u32
+            || ba_scene_graph.id_is_zero(entity.geometry)
+            || instance_cloud_entities.contains(ba_core.id_key(entity.id))
+        {
+            continue
+        }
+        let mesh = match dr_cached_preview_mesh(
+            snapshot,
+            entity,
+            entity.geometry,
+            poly_map,
+            mut cache,
+            frame_gen,
+            mut volume_cache,
+        ) {
+            .Ok(.Some(m)) => m
+            .Ok(.None) => continue
+            .Err(e) => return .Err(e)
+        }
+        if !dr_affine_is_finite(entity.transform) {
+            return .Err(ba_core.dom.ShimError.value("non-finite BSG1 mesh position"))
+        }
+        let columns = dr_affine_columns(entity.transform)
+        let flipped = columns[0u64].dot(columns[1u64].cross(columns[2u64])) < 0.0f32
+        let _ = ba_core.preview_raster.PreparedScene.add_instance(
+            mut scene,
+            move mesh,
+            dr_affine_to_mat4(entity.transform),
+            flipped,
+        )
+    }
+
+    let ii = 0u64
+    while ii < asset_hashes.len() {
+        let asset_hash = asset_hashes[ii].1
+        let key = ba_core.preview_raster.MeshKey.new(asset_hash)
+        let data = match snapshot.bytes(asset_hash) {
+            .Some(d) => d
+            .None => {
+                ii = ii + 1u64
+                continue
+            }
+        }
+        if ba_core.bytes_starts_with(data.view_of(), b"BAINST01") {
+            let cached = PreviewMeshCache.get_instance_cloud(mut cache, key, frame_gen)
+            let (entity_id, geometry, transforms, colors) = if cached is .Some(entry) {
+                (entry.entity, entry.geometry, entry.transforms, entry.colors)
+            } else {
+                let cloud = match ba_core.blend_bridge.pointcloud_instances.decode_bainst01(data.view_of()) {
+                    .Some(c) => c
+                    .None => {
+                        ii = ii + 1u64
+                        continue
+                    }
+                }
+                let cloud_count = cloud.count
+                let ent = cloud.entity
+                let geom = cloud.geometry
+                let tr = dr_decode_f32_rows12(cloud.transforms_le)
+                if tr.len() != cloud_count || tr.is_empty() {
+                    ii = ii + 1u64
+                    continue
+                }
+                let cols: Option<Vec<[f32; 4]>> = match cloud.colors_le {
+                    .Some(bytes) => .Some(dr_decode_f32_rows4(bytes))
+                    .None => .None
+                }
+                let cols_check = cols.clone()
+                if cols_check is .Some(c) && c.len() != cloud_count {
+                    ii = ii + 1u64
+                    continue
+                }
+                PreviewMeshCache.insert_instance_cloud(mut cache, key, CachedInstanceCloud {
+                    entity: ent
+                    geometry: geom
+                    transforms: tr.clone()
+                    colors: cols.clone()
+                    last_gen: frame_gen
+                })
+                (ent, geom, tr, cols)
+            }
+            let cloud_entity = match snapshot.entity(entity_id) {
+                .Some(e) => e
+                .None => {
+                    ii = ii + 1u64
+                    continue
+                }
+            }
+            if (cloud_entity.visibility & 1u32) == 0u32 {
+                ii = ii + 1u64
+                continue
+            }
+            if !dr_affine_is_finite(cloud_entity.transform) {
+                return .Err(ba_core.dom.ShimError.value("non-finite BSG1 mesh position"))
+            }
+            let mesh = match dr_cached_preview_mesh(
+                snapshot,
+                cloud_entity,
+                geometry,
+                poly_map,
+                mut cache,
+                frame_gen,
+                mut volume_cache,
+            ) {
+                .Ok(.Some(m)) => m
+                .Ok(.None) => {
+                    ii = ii + 1u64
+                    continue
+                }
+                .Err(e) => return .Err(e)
+            }
+            scene.instance_clouds.push(ba_core.preview_raster.InstanceCloud {
+                key: key
+                mesh: move mesh
+                parent: dr_affine_to_mat4(cloud_entity.transform)
+                transforms: transforms
+                colors: colors
+            })
+        } else if ba_core.bytes_starts_with(data.view_of(), b"BAPCLD02") {
+            let cached = PreviewMeshCache.get_point_cloud(mut cache, key, frame_gen)
+            let (entity_id, material, flags, points, colors) = if cached is .Some(entry) {
+                (entry.entity, entry.material, entry.flags, entry.points, entry.colors)
+            } else {
+                let pc = match ba_core.blend_bridge.pointcloud_instances.decode_bapcld02(data.view_of()) {
+                    .Some(p) => p
+                    .None => {
+                        ii = ii + 1u64
+                        continue
+                    }
+                }
+                let pts = dr_decode_f32_rows4(pc.points_le)
+                if pts.len() != pc.count {
+                    ii = ii + 1u64
+                    continue
+                }
+                let mut_attr_opt = false
+                let attr_idx: u64 = 0u64
+                let ai2 = 0u64
+                while ai2 < pc.attrs.len() {
+                    let attr = pc.attrs[ai2]
+                    if attr.name == "color" && (attr.components == 3u32 || attr.components == 4u32) {
+                        attr_idx = ai2
+                        mut_attr_opt = true
+                        break
+                    }
+                    ai2 = ai2 + 1u64
+                }
+                let cols: Option<Vec<[f32; 4]>> = if mut_attr_opt {
+                    let attr = pc.attrs[attr_idx]
+                    dr_decode_point_cloud_colors(attr.values_le, attr.components.to_u64(), pc.count)
+                } else {
+                    .None
+                }
+                let ent = pc.entity
+                let mat = pc.material
+                let fl = pc.flags
+                PreviewMeshCache.insert_point_cloud(mut cache, key, CachedPointCloud {
+                    entity: ent
+                    material: mat
+                    flags: fl
+                    points: pts.clone()
+                    colors: cols.clone()
+                    last_gen: frame_gen
+                })
+                (ent, mat, fl, pts, cols)
+            }
+            let cloud_entity = match snapshot.entity(entity_id) {
+                .Some(e) => e
+                .None => {
+                    ii = ii + 1u64
+                    continue
+                }
+            }
+            if (cloud_entity.visibility & 1u32) == 0u32 || dr_is_volume_cached(snapshot, mut volume_cache, material) {
+                ii = ii + 1u64
+                continue
+            }
+            if !dr_affine_is_finite(cloud_entity.transform) {
+                return .Err(ba_core.dom.ShimError.value("non-finite BSG1 mesh position"))
+            }
+            let parent: math.Mat4 = if (flags & 1u32) != 0u32 {
+                math.Mat4.IDENTITY
+            } else {
+                dr_affine_to_mat4(cloud_entity.transform)
+            }
+            scene.point_clouds.push(ba_core.preview_raster.PointCloud {
+                key: key
+                parent: parent
+                points: points
+                colors: colors
+            })
+        }
+        ii = ii + 1u64
+    }
+
+    PreviewMeshCache.end_frame(mut cache, frame_gen)
+    .Ok(scene)
+}
+
+// ---------------------------------------------------------------------------
+// Preview frame rendering
+// ---------------------------------------------------------------------------
+
+priv fn dr_snapshot_camera(snapshot: ba_scene_graph.Snapshot, width: u32, height: u32) -> Result<ba_core.preview_raster.Camera, ba_core.dom.ShimError> {
+    let settings = snapshot.render_settings()
+    let root = snapshot.root_record()
+    let camera_id: [u8; 16] = if snapshot.camera(settings.camera) is .Some(_) {
+        settings.camera
+    } else {
+        let cam_ids = ba_core.scene.ids(snapshot, root.cameras)
+        if cam_ids.is_empty() {
+            return .Err(ba_core.dom.ShimError.value("The scene has no active camera"))
+        }
+        cam_ids[0u64]
+    }
+    let camera = match snapshot.camera(camera_id) {
+        .Some(c) => c
+        .None => return .Err(ba_core.dom.ShimError.value("The scene has no active camera"))
+    }
+    let entity = match snapshot.entity(camera.entity) {
+        .Some(e) => e
+        .None => match snapshot.entity(camera_id) {
+            .Some(e2) => e2
+            .None => return .Err(ba_core.dom.ShimError.value("The scene camera object is missing"))
+        }
+    }
+    let affine = entity.transform
+    if !dr_affine_is_finite(affine) {
+        return .Err(ba_core.dom.ShimError.value("The scene camera has a non-finite transform"))
+    }
+    let columns = dr_affine_columns(affine)
+    let eye = math.Vec3.new(affine[3u64], affine[7u64], affine[11u64])
+    let forward = columns[2u64].neg().normalize_or_zero()
+    let up = columns[1u64].normalize_or_zero()
+    if forward.length_sq() <= 1e-12f32
+        || up.length_sq() <= 1e-12f32
+        || forward.cross(up).length_sq() <= 1e-12f32
+    {
+        return .Err(ba_core.dom.ShimError.value("The scene camera has an invalid basis"))
+    }
+    let target = eye.add(forward)
+    let near: f32 = if std.f32.is_finite(camera.near) && camera.near > 0.0f32 {
+        camera.near
+    } else {
+        0.01f32
+    }
+    let far: f32 = if std.f32.is_finite(camera.far) && camera.far > near {
+        camera.far
+    } else {
+        near + 1000.0f32
+    }
+    let aspect_x: f32 = if std.f32.is_finite(settings.aspect[0u64]) && settings.aspect[0u64] > 0.0f32 {
+        settings.aspect[0u64]
+    } else {
+        1.0f32
+    }
+    let aspect_y: f32 = if std.f32.is_finite(settings.aspect[1u64]) && settings.aspect[1u64] > 0.0f32 {
+        settings.aspect[1u64]
+    } else {
+        1.0f32
+    }
+    let pixel_w = width.to_f32() * aspect_x
+    let pixel_h = height.to_f32() * aspect_y
+    let aspect = pixel_w / pixel_h
+    if !std.f32.is_finite(aspect) || aspect <= 0.0f32 {
+        return .Err(ba_core.dom.ShimError.value("invalid render aspect"))
+    }
+    if camera.fit > 2u32 {
+        return .Err(ba_core.dom.ShimError.value("invalid camera sensor_fit"))
+    }
+    let horizontal = camera.fit == 1u32 || (camera.fit == 0u32 && pixel_w >= pixel_h)
+    let viewfac: f32 = if horizontal { pixel_w } else { pixel_h }
+    let projection: ba_core.preview_raster.Projection = match camera.projection {
+        1u32 => {
+            if !std.f32.is_finite(camera.lens_mm)
+                || camera.lens_mm <= 0.0f32
+                || !std.f32.is_finite(camera.sensor_x_mm)
+                || camera.sensor_x_mm <= 0.0f32
+                || !std.f32.is_finite(camera.sensor_y_mm)
+                || camera.sensor_y_mm <= 0.0f32
+            {
+                return .Err(ba_core.dom.ShimError.value("invalid perspective camera optics"))
+            }
+            let sensor: f32 = if camera.fit == 2u32 {
+                camera.sensor_y_mm
+            } else {
+                camera.sensor_x_mm
+            }
+            let tangent = sensor / (2.0f32 * camera.lens_mm)
+            let vertical_tangent: f32 = if horizontal {
+                tangent / aspect
+            } else {
+                tangent
+            }
+            let fov = 2.0f32 * std.f32.atan(vertical_tangent)
+            if !std.f32.is_finite(fov) || fov <= 0.0f32 || fov >= std.f32.PI {
+                return .Err(ba_core.dom.ShimError.value("invalid perspective camera field of view"))
+            }
+            .Perspective { vertical_fov: fov }
+        }
+        2u32 => {
+            if !std.f32.is_finite(camera.ortho_scale) || camera.ortho_scale <= 0.0f32 {
+                return .Err(ba_core.dom.ShimError.value("invalid orthographic camera scale"))
+            }
+            // Blender BKE_camera_params_compute_viewplane:
+            // pixsize = ortho_scale / viewfac; full height = pixel_h * pixsize.
+            let extent = camera.ortho_scale * (pixel_h / viewfac)
+            .Orthographic { height: extent }
+        }
+        other => {
+            return .Err(ba_core.dom.ShimError.value("Unsupported BSG1 camera projection ${other}"))
+        }
+    }
+    let shift_x: f32 = if std.f32.is_finite(camera.shift_x) {
+        camera.shift_x * (viewfac / pixel_w)
+    } else {
+        0.0f32
+    }
+    let shift_y: f32 = if std.f32.is_finite(camera.shift_y) {
+        camera.shift_y * (viewfac / pixel_h)
+    } else {
+        0.0f32
+    }
+    .Ok(ba_core.preview_raster.Camera {
+        eye: eye
+        target: target
+        up: up
+        projection: projection
+        near: near
+        far: far
+        shift: math.Vec2.new(shift_x, shift_y)
+        pixel_aspect: aspect_x / aspect_y
+    })
+}
+
+priv fn dr_preview_frame_cpu_with_map(
+    snapshot: ba_scene_graph.Snapshot,
+    move poly_map: Option<Map<ba_scene_graph.IdKey16, ba_core.blend_bridge.PreviewPolygons>>,
+    mut cache: PreviewMeshCache,
+    settings: ba_core.preview_raster.Settings,
+    need_depth: bool,
+) -> Result<(ba_core.preview_raster.Frame, ba_core.preview_raster.Backend), ba_core.dom.ShimError> {
+    let polys = dr_opt_poly_map(move poly_map)
+    let camera = dr_snapshot_camera(snapshot, settings.width.to_u32(), settings.height.to_u32())?
+    let scene = dr_preview_scene_with_map(snapshot, polys, mut cache)?
+    let pair = match ba_core.dom.lift_core(ba_core.preview_raster.render_scene_with_backend_opts(scene, camera, settings, need_depth)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    return .Ok((pair.0, pair.1))
+}
+
+priv fn dr_preview_frame_with_map(
+    snapshot: ba_scene_graph.Snapshot,
+    move poly_map: Option<Map<ba_scene_graph.IdKey16, ba_core.blend_bridge.PreviewPolygons>>,
+    mut cache: PreviewMeshCache,
+    settings: ba_core.preview_raster.Settings,
+    device: ba_core.preview_raster.Device,
+    need_depth: bool,
+) -> Result<(ba_core.preview_raster.Frame, ba_core.preview_raster.Backend), ba_core.dom.ShimError> needs { graphics.gpu.Gpu } {
+    let polys = dr_opt_poly_map(move poly_map)
+    let camera = dr_snapshot_camera(snapshot, settings.width.to_u32(), settings.height.to_u32())?
+    let scene = dr_preview_scene_with_map(snapshot, polys, mut cache)?
+    match device {
+        .Cpu => {
+            let pair = match ba_core.dom.lift_core(ba_core.preview_raster.render_scene_with_backend_opts(scene, camera, settings, need_depth)) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            .Ok((pair.0, .Cpu))
+        }
+        .Gpu => {
+            let frame = match ba_core.dom.lift_core(ba_core.preview_raster.render_scene_gpu(scene, camera, settings)) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if !need_depth {
+                frame.depth = Vec.new<f32>()
+            }
+            .Ok((frame, .Gpu))
+        }
+        .Auto => {
+            if ba_core.preview_raster.gpu_available() {
+                match ba_core.dom.lift_core(ba_core.preview_raster.render_scene_gpu(scene, camera, settings)) {
+                    .Ok(frame) => {
+                        if !need_depth {
+                            frame.depth = Vec.new<f32>()
+                        }
+                        return .Ok((frame, .Gpu))
+                    }
+                    .Err(_gpu_err) => {}
+                }
+            }
+            let frame = match ba_core.dom.lift_core(ba_core.preview_raster.render_scene_cpu_opts(scene, camera, settings, need_depth)) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            .Ok((frame, .Cpu))
+        }
+    }
+}
+
+priv fn dr_parse_preview_mode(mode: str) -> Result<ba_core.preview_raster.Preset, ba_core.dom.ShimError> {
+    let trimmed = std.text.trim(mode)
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower == "workbench" || lower == "solid" {
+        return .Ok(.Workbench)
+    }
+    if lower == "wireframe" {
+        return .Ok(.Wireframe)
+    }
+    .Err(ba_core.dom.ShimError.invalid("Unknown preview preset '${lower}'"))
+}
+
+/// Render a preview raster directly from a BSG1 snapshot with explicit
+/// settings and optional depth output (deterministic CPU path; GPU callers use
+/// `render_preview_raster_gpu_with_options`).
+pub fn render_preview_raster_with_options(
+    snapshot: ba_scene_graph.Snapshot,
+    settings: ba_core.preview_raster.Settings,
+    _device: ba_core.preview_raster.Device,
+    need_depth: bool,
+) -> Result<RenderOutput, ba_core.dom.ShimError> needs { ba_core.CoreOs } {
+    let started = ba_core.os_monotonic_ns()
+    let preset = settings.preset
+    let handle = match dr_standalone_cache_handle() {
+        .Ok(h) => h
+        .Err(e) => return .Err(ba_core.dom.ShimError.from_core(e))
+    }
+    let pair_opt = std.hot.try_with_box_mut<PreviewMeshCache, Result<(ba_core.preview_raster.Frame, ba_core.preview_raster.Backend), ba_core.dom.ShimError>>(handle, { mut cache => {
+        let no_polys: Option<Map<ba_scene_graph.IdKey16, ba_core.blend_bridge.PreviewPolygons>> = .None
+        dr_preview_frame_cpu_with_map(snapshot, move no_polys, mut cache, settings, need_depth)
+    }})
+    let pair = match pair_opt {
+        .Some(res) => res
+        .None => {
+            let local_cache = PreviewMeshCache.new()
+            let no_polys: Option<Map<ba_scene_graph.IdKey16, ba_core.blend_bridge.PreviewPolygons>> = .None
+            dr_preview_frame_cpu_with_map(snapshot, move no_polys, mut local_cache, settings, need_depth)
+        }
+    }
+    match pair {
+        .Ok(p) => {
+            let elapsed_ms = dr_elapsed_ms(started)
+            .Ok(dr_render_output_from_preview(move p.0, p.1, snapshot, preset, elapsed_ms))
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Render a preview raster with GPU auto-selection (falls back to CPU inside
+/// `preview_raster.render_scene_auto` when no GPU adapter is available).
+pub fn render_preview_raster_gpu_with_options(
+    snapshot: ba_scene_graph.Snapshot,
+    settings: ba_core.preview_raster.Settings,
+    device: ba_core.preview_raster.Device,
+    need_depth: bool,
+) -> Result<RenderOutput, ba_core.dom.ShimError> needs { graphics.gpu.Gpu, ba_core.CoreOs } {
+    let started = ba_core.os_monotonic_ns()
+    let preset = settings.preset
+    let handle = match dr_standalone_cache_handle() {
+        .Ok(h) => h
+        .Err(e) => return .Err(ba_core.dom.ShimError.from_core(e))
+    }
+    let pair_opt = std.hot.try_with_box_mut<PreviewMeshCache, Result<(ba_core.preview_raster.Frame, ba_core.preview_raster.Backend), ba_core.dom.ShimError>>(handle, { mut cache =>
+        dr_preview_frame_gpu_free(snapshot, settings, device, need_depth, mut cache)
+    })
+    let pair = match pair_opt {
+        .Some(res) => res
+        .None => {
+            let local_cache = PreviewMeshCache.new()
+            dr_preview_frame_gpu_free(snapshot, settings, device, need_depth, mut local_cache)
+        }
+    }
+    match pair {
+        .Ok(p) => {
+            let elapsed_ms = dr_elapsed_ms(started)
+            .Ok(dr_render_output_from_preview(move p.0, p.1, snapshot, preset, elapsed_ms))
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn dr_preview_frame_gpu_free(
+    snapshot: ba_scene_graph.Snapshot,
+    settings: ba_core.preview_raster.Settings,
+    device: ba_core.preview_raster.Device,
+    need_depth: bool,
+    mut cache: PreviewMeshCache,
+) -> Result<(ba_core.preview_raster.Frame, ba_core.preview_raster.Backend), ba_core.dom.ShimError> needs { graphics.gpu.Gpu } {
+    let empty_polys = Map.new<ba_scene_graph.IdKey16, ba_core.blend_bridge.PreviewPolygons>()
+    let camera = dr_snapshot_camera(snapshot, settings.width.to_u32(), settings.height.to_u32())?
+    let scene = dr_preview_scene_with_map(snapshot, empty_polys, mut cache)?
+    if device is .Cpu {
+        let cpu = match ba_core.dom.lift_core(ba_core.preview_raster.render_scene_with_backend_opts(scene, camera, settings, need_depth)) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        return .Ok((cpu.0, .Cpu))
+    }
+    let available = ba_core.preview_raster.gpu_available()
+    let frame = match ba_core.dom.lift_core(ba_core.preview_raster.render_scene_auto(scene, camera, settings)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if !need_depth {
+        frame.depth = Vec.new<f32>()
+    }
+    if available {
+        return .Ok((frame, .Gpu))
+    }
+    .Ok((frame, .Cpu))
+}
+
+/// Render a preview raster directly from a BSG1 snapshot (deterministic CPU).
+pub fn render_preview_raster(
+    snapshot: ba_scene_graph.Snapshot,
+    mode: str,
+    width: u32,
+    height: u32,
+) -> Result<RenderOutput, ba_core.dom.ShimError> needs { ba_core.CoreOs } {
+    let preset = dr_parse_preview_mode(mode)?
+    let settings = ba_core.preview_raster.Settings.default()
+    settings.width = width.to_u64()
+    settings.height = height.to_u64()
+    settings.preset = preset
+    return dr_render_preview_raster_with_options_cpu(snapshot, settings, true)
+}
+
+priv fn dr_render_preview_raster_with_options_cpu(
+    snapshot: ba_scene_graph.Snapshot,
+    settings: ba_core.preview_raster.Settings,
+    need_depth: bool,
+) -> Result<RenderOutput, ba_core.dom.ShimError> needs { ba_core.CoreOs } {
+    return render_preview_raster_with_options(snapshot, settings, .Cpu, need_depth)
+}
+
+priv fn dr_elapsed_ms(started_ns: u64) -> f64 needs { ba_core.CoreOs } {
+    let now = ba_core.os_monotonic_ns()
+    let diff: u64 = if now >= started_ns { now - started_ns } else { 0u64 }
+    return diff.to_f64() / 1000000.0f64
+}
+
+// ---------------------------------------------------------------------------
+// NativeEngine render / lifecycle methods
+// ---------------------------------------------------------------------------
+
+pub fn ba_core.dom.NativeEngine.gpu_enabled(eng: ba_core.dom.NativeEngine) -> bool {
+    return eng.gpu
+}
+
+/// Lazily toggle GPU capability for this engine (used when a GPU-capable
+/// daemon started with lazy GPU init executes an explicit GPU render).
+pub fn ba_core.dom.NativeEngine.set_gpu_enabled(mut eng: ba_core.dom.NativeEngine, enabled: bool) {
+    eng.gpu = enabled
+}
+
+pub fn ba_core.dom.NativeEngine.gpu_info_json(eng: ba_core.dom.NativeEngine) -> Result<str, ba_core.dom.ShimError> {
+    let device_opt: Option<str> = match eng.renderer {
+        .Some(live) => {
+            let cfg = ba_core.cycles_live.LiveRenderer.config(live)
+            .Some(cfg.device)
+        }
+        .None => .None
+    }
+    let device_text: str = "lazy"
+    let device_json: str = "null"
+    match device_opt {
+        .Some(d) => {
+            device_text = d
+            device_json = "\"${device_text}\""
+        }
+        .None => {
+            device_text = "lazy"
+            device_json = "null"
+        }
+    }
+    let backend: str = if !eng.gpu {
+        "NONE"
+    } else {
+        device_text
+    }
+    let enabled_text: str = if eng.gpu { "true" } else { "false" }
+    return .Ok("{\"backend\":\"${backend}\",\"device\":${device_json},\"enabled\":${enabled_text}}")
+}
+
+priv fn dr_shutdown_renderer(mut eng: ba_core.dom.NativeEngine) needs { ba_core.CoreOs, std.sys.Fs } {
+    let old = std.mem.take(mut eng.renderer)
+    match old {
+        .Some(live) => {
+            let live_local = live
+            ba_core.cycles_live.LiveRenderer.shutdown(mut live_local)
+        }
+        .None => {}
+    }
+}
+
+pub fn ba_core.dom.NativeEngine.gpu_release(mut eng: ba_core.dom.NativeEngine) -> Result<(), ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Fs } {
+    dr_shutdown_renderer(mut eng)
+    PreviewMeshCache.clear(mut eng.preview_cache)
+    // The GPU preview state is per-frame in the pure-Blood backend, so there
+    // is no retained idle GPU buffer cache to release here.
+    .Ok(())
+}
+
+/// Return `(hits, misses)` for this engine's persistent preview mesh cache.
+pub fn ba_core.dom.NativeEngine.preview_cache_stats(eng: ba_core.dom.NativeEngine) -> (u64, u64) {
+    return PreviewMeshCache.stats(eng.preview_cache)
+}
+
+pub fn ba_core.dom.NativeEngine.release_gpu(mut eng: ba_core.dom.NativeEngine) -> Result<(), ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Fs } {
+    return eng.gpu_release()
+}
+
+pub fn ba_core.dom.NativeEngine.renderer_running(eng: ba_core.dom.NativeEngine) -> bool {
+    match eng.renderer {
+        .Some(live) => !ba_core.cycles_live.LiveRenderer.is_closed(live)
+        .None => false
+    }
+}
+
+pub fn ba_core.dom.NativeEngine.renderer_pid(eng: ba_core.dom.NativeEngine) -> Option<u32> {
+    match eng.renderer {
+        .Some(live) => ba_core.cycles_live.LiveRenderer.worker_pid(live)
+        .None => .None
+    }
+}
+
+pub fn ba_core.dom.NativeEngine.stop_renderer(mut eng: ba_core.dom.NativeEngine) needs { ba_core.CoreOs, std.sys.Fs } {
+    let _ = eng.gpu_release()
+}
+
+pub fn ba_core.dom.NativeEngine.render_cancel(eng: ba_core.dom.NativeEngine) {
+    RenderCancel.cancel(eng.cancel)
+}
+
+pub fn ba_core.dom.NativeEngine.cancel_render(eng: ba_core.dom.NativeEngine) {
+    eng.render_cancel()
+}
+
+pub fn ba_core.dom.NativeEngine.cancel_token(eng: ba_core.dom.NativeEngine) -> RenderCancel {
+    return RenderCancel { handle: eng.cancel.handle }
+}
+
+/// Whether `PreviewPolygons` have been lazily materialized for the current
+/// document sidecar.
+pub fn ba_core.dom.NativeEngine.has_preview_polygons_loaded(mut eng: ba_core.dom.NativeEngine) -> bool {
+    if ba_core.blend_bridge.BlendSidecar.has_polygons_loaded(eng.doc.file) {
+        return true
+    }
+    if ba_core.blend_bridge.EvalCache.has_polygons_loaded(eng.doc.eval_cache) {
+        return true
+    }
+    let ev = std.mem.take(mut eng.doc.evaluated)
+    match ev {
+        .Some(sc) => {
+            let loaded = ba_core.blend_bridge.BlendSidecar.has_polygons_loaded(sc)
+            eng.doc.evaluated = .Some(sc)
+            return loaded
+        }
+        .None => false
+    }
+}
+
+/// `(retained_graph_meshes, cached_mesh_metadata_entries)` in this engine's
+/// lowering cache. `retained_graph_meshes` is always 0.
+pub fn ba_core.dom.NativeEngine.eval_cache_mesh_counts(eng: ba_core.dom.NativeEngine) -> (u64, u64) {
+    return ba_core.blend_bridge.EvalCache.cached_mesh_counts(eng.doc.eval_cache)
+}
+
+/// Metadata bytes retained per mesh in this engine's lowering cache
+/// (excluding BSG1 `Snapshot` slabs).
+pub fn ba_core.dom.NativeEngine.eval_cache_mesh_metadata_bytes(eng: ba_core.dom.NativeEngine) -> u64 {
+    return ba_core.blend_bridge.EvalCache.cached_mesh_metadata_bytes(eng.doc.eval_cache)
+}
+
+pub fn ba_core.dom.NativeEngine.schema_describe(_eng: ba_core.dom.NativeEngine, params: std.json.Value) -> Result<std.json.Value, ba_core.engine_abi.CommandError> needs { ba_core.CoreOs } {
+    return ba_core.schema_oracle.describe(params)
+}
+
+pub fn ba_core.dom.NativeEngine.schema_describe_with_poll(
+    _eng: ba_core.dom.NativeEngine,
+    params: std.json.Value,
+    poll: str -> Option<str>,
+) -> Result<std.json.Value, ba_core.engine_abi.CommandError> needs { ba_core.CoreOs } {
+    return ba_core.schema_oracle.describe_with_poll(params, poll)
+}
+
+pub fn ba_core.dom.NativeEngine.schema_search(_eng: ba_core.dom.NativeEngine, params: std.json.Value) -> Result<std.json.Value, ba_core.engine_abi.CommandError> needs { ba_core.CoreOs } {
+    return ba_core.schema_oracle.search(params)
+}
+
+/// Extract the active scene's full Blender 5.3 color-management settings
+/// (display device, view transform, look, exposure, gamma, white balance,
+/// and curve mapping).
+pub fn ba_core.dom.NativeEngine.scene_color_settings(eng: ba_core.dom.NativeEngine) -> ba_core.blend_bridge.world_settings.SceneColorSettings {
+    return ba_core.blend_bridge.extract_color_settings(eng.doc.file.blend())
+}
+
+priv fn dr_polygon_map(mut eng: ba_core.dom.NativeEngine) -> Option<Map<ba_scene_graph.IdKey16, ba_core.blend_bridge.PreviewPolygons>> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let ev = std.mem.take(mut eng.doc.evaluated)
+    match ev {
+        .Some(sc) => {
+            let sc_local = sc
+            let map = ba_core.blend_bridge.BlendSidecar.polygons_map(mut sc_local)
+            eng.doc.evaluated = .Some(sc_local)
+            .Some(map)
+        }
+        .None => .Some(ba_core.blend_bridge.BlendSidecar.polygons_map(mut eng.doc.file))
+    }
+}
+
+priv fn dr_engine_snapshot_and_polys(mut eng: ba_core.dom.NativeEngine) -> (ba_scene_graph.Snapshot, Option<Map<ba_scene_graph.IdKey16, ba_core.blend_bridge.PreviewPolygons>>) needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if eng.doc.dirty {
+        match eng.flush() {
+            .Ok(_) => {}
+            .Err(_flush_err) => {}
+        }
+    }
+    let snapshot = eng.snapshot_cached()
+    let map = dr_polygon_map(mut eng)
+    return (snapshot, map)
+}
+
+/// Build the world-space preview mesh preserving authored/evaluated polygon
+/// boundaries (quads and n-gons) so wireframe inking never draws internal
+/// triangulation diagonals.
+pub fn ba_core.dom.NativeEngine.preview_mesh_polygons(mut eng: ba_core.dom.NativeEngine) -> Result<ba_core.bmesh.Mesh, ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let (snap, polys) = dr_engine_snapshot_and_polys(mut eng)
+    return dr_preview_mesh_inner(snap, dr_opt_poly_map(move polys))
+}
+
+/// Fast zero-allocation check for whether the active scene has an enabled
+/// compositor node tree (`compositor_effects`, `compositing_node_group`,
+/// or legacy `nodetree` with `use_nodes`).
+pub fn ba_core.dom.NativeEngine.has_active_compositor(eng: ba_core.dom.NativeEngine) -> bool {
+    let scene = match eng.active_scene() {
+        .Ok(h) => h
+        .Err(_e) => return false
+    }
+    let val = match eng.value(scene) {
+        .Ok(v) => v
+        .Err(_e) => return false
+    }
+    return ba_core.compositor.scene_has_active_compositor(val)
+}
+
+/// Extract the active scene's compositor node graph, or `None` when
+/// compositing is disabled or no compositor tree is bound.
+pub fn ba_core.dom.NativeEngine.scene_compositor(eng: ba_core.dom.NativeEngine) -> Option<ba_core.compositor.CompositorGraph> {
+    let scene = match eng.active_scene() {
+        .Ok(h) => h
+        .Err(_e) => return .None
+    }
+    let val = match eng.value(scene) {
+        .Ok(v) => v
+        .Err(_e) => return .None
+    }
+    let fp = eng.file_path()
+    let path: Option<str> = if !fp.is_empty() {
+        .Some(fp)
+    } else {
+        .None
+    }
+    let blend = eng.document()
+    return ba_core.compositor.extract_scene_compositor(blend, val, path)
+}
+
+priv fn dr_default_preview_device(eng: ba_core.dom.NativeEngine) -> ba_core.preview_raster.Device {
+    if eng.gpu {
+        return .Auto
+    }
+    return .Cpu
+}
+
+pub fn ba_core.dom.NativeEngine.render_preview(
+    mut eng: ba_core.dom.NativeEngine,
+    settings: ba_core.preview_raster.Settings,
+) -> Result<ba_core.preview_raster.Frame, ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, graphics.gpu.Gpu } {
+    let device = dr_default_preview_device(eng)
+    return eng.render_preview_with_device(settings, device)
+}
+
+pub fn ba_core.dom.NativeEngine.render_preview_with_device(
+    mut eng: ba_core.dom.NativeEngine,
+    settings: ba_core.preview_raster.Settings,
+    device: ba_core.preview_raster.Device,
+) -> Result<ba_core.preview_raster.Frame, ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, graphics.gpu.Gpu } {
+    let (snap, polys) = dr_engine_snapshot_and_polys(mut eng)
+    let frame_pair = dr_preview_frame_with_map(snap, move polys, mut eng.preview_cache, settings, device, true)?
+    return .Ok(frame_pair.0)
+}
+
+/// Preview with the output metadata and helpers needed by render.frame.
+pub fn ba_core.dom.NativeEngine.render_preview_output(
+    mut eng: ba_core.dom.NativeEngine,
+    settings: ba_core.preview_raster.Settings,
+) -> Result<RenderOutput, ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, graphics.gpu.Gpu } {
+    let device = dr_default_preview_device(eng)
+    return eng.render_preview_output_opts(settings, device, true)
+}
+
+pub fn ba_core.dom.NativeEngine.render_preview_output_with_device(
+    mut eng: ba_core.dom.NativeEngine,
+    settings: ba_core.preview_raster.Settings,
+    device: ba_core.preview_raster.Device,
+) -> Result<RenderOutput, ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, graphics.gpu.Gpu } {
+    return eng.render_preview_output_opts(settings, device, true)
+}
+
+pub fn ba_core.dom.NativeEngine.render_preview_output_opts(
+    mut eng: ba_core.dom.NativeEngine,
+    settings: ba_core.preview_raster.Settings,
+    device: ba_core.preview_raster.Device,
+    need_depth: bool,
+) -> Result<RenderOutput, ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, graphics.gpu.Gpu } {
+    let started = ba_core.os_monotonic_ns()
+    let (snap, polys) = dr_engine_snapshot_and_polys(mut eng)
+    let preset = settings.preset
+    let frame_pair = dr_preview_frame_with_map(snap, move polys, mut eng.preview_cache, settings, device, need_depth)?
+    let elapsed_ms = dr_elapsed_ms(started)
+    return .Ok(dr_render_output_from_preview(move frame_pair.0, frame_pair.1, snap, preset, elapsed_ms))
+}
+
+pub fn ba_core.dom.NativeEngine.render_preview_named(
+    mut eng: ba_core.dom.NativeEngine,
+    mode: str,
+    width: u32,
+    height: u32,
+) -> Result<RenderOutput, ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, graphics.gpu.Gpu } {
+    let preset = dr_parse_preview_mode(mode)?
+    let settings = ba_core.preview_raster.Settings.default()
+    settings.width = width.to_u64()
+    settings.height = height.to_u64()
+    settings.preset = preset
+    return eng.render_preview_output(settings)
+}
+
+pub fn ba_core.dom.NativeEngine.render_workbench(
+    mut eng: ba_core.dom.NativeEngine,
+    width: u32,
+    height: u32,
+) -> Result<RenderOutput, ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, graphics.gpu.Gpu } {
+    return eng.render_preview_named("workbench", width, height)
+}
+
+pub fn ba_core.dom.NativeEngine.render_wireframe(
+    mut eng: ba_core.dom.NativeEngine,
+    width: u32,
+    height: u32,
+) -> Result<RenderOutput, ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, graphics.gpu.Gpu } {
+    return eng.render_preview_named("wireframe", width, height)
+}
+
+pub fn ba_core.dom.NativeEngine.live_renderer(
+    mut eng: ba_core.dom.NativeEngine,
+    config: ba_core.cycles_live.LiveConfig,
+) -> Result<ba_core.cycles_live.LiveRenderer, ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, std.sys.Process, ba_core.CoreOs } {
+    if !eng.gpu && !std.text.eq_ignore_ascii_case(config.device, "CPU") {
+        return .Err(ba_core.dom.ShimError.invalid("GPU rendering is disabled for this session"))
+    }
+    let compatible: bool = match eng.renderer {
+        .Some(live) => match ba_core.cycles_live.LiveRenderer.is_compatible(live, config) {
+            .Ok(v) => v
+            .Err(_e) => false
+        }
+        .None => false
+    }
+    if !compatible {
+        let started = match ba_core.dom.lift_core(ba_core.cycles_live.LiveRenderer.start(eng.store, config)) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        dr_shutdown_renderer(mut eng)
+        eng.renderer = .Some(started)
+    }
+    if eng.renderer is .Some(live) {
+        return .Ok(live)
+    }
+    .Err(ba_core.dom.ShimError.internal("live renderer missing after start"))
+}
+
+priv fn dr_noop_while(mut eng: ba_core.dom.NativeEngine) -> Result<(), ba_core.dom.ShimError> {
+    let _ = eng.gpu
+    .Ok(())
+}
+
+priv fn dr_render_cycles_inner(
+    mut eng: ba_core.dom.NativeEngine,
+    snapshot: ba_scene_graph.Snapshot,
+    config: ba_core.cycles_live.LiveConfig,
+    timeout: std.time.Duration,
+    started_ns: u64,
+    cancelled: () -> bool,
+    progress: (ba_core.cycles_live.LiveFrame) -> (),
+    while_rendering: (mut ba_core.dom.NativeEngine) -> Result<(), ba_core.dom.ShimError>,
+) -> Result<ba_core.cycles_live.LiveFrame, ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, ba_core.CoreOs } {
+    if !eng.gpu && !std.text.eq_ignore_ascii_case(config.device, "CPU") {
+        return .Err(ba_core.dom.ShimError.invalid("GPU rendering is disabled for this session"))
+    }
+    if config.samples.is_empty() {
+        return .Err(ba_core.dom.ShimError.value("missing sample milestone"))
+    }
+    let target: u32 = match config.samples.get_cloned(config.samples.len() - 1u64) {
+        .Some(v) => v
+        .None => return .Err(ba_core.dom.ShimError.value("missing sample milestone"))
+    }
+    let compatible: bool = match eng.renderer {
+        .Some(live) => match ba_core.cycles_live.LiveRenderer.is_compatible(live, config) {
+            .Ok(v) => v
+            .Err(_e) => false
+        }
+        .None => false
+    }
+    if !compatible {
+        let started_idle = match ba_core.dom.lift_core(ba_core.cycles_live.LiveRenderer.start_idle(eng.store, config)) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        dr_shutdown_renderer(mut eng)
+        eng.renderer = .Some(started_idle)
+    }
+    let rendered = snapshot.clone()
+    let live_opt = std.mem.take(mut eng.renderer)
+    let request_res: Result<u64, ba_core.dom.ShimError> = match live_opt {
+        .Some(live) => {
+            let live_local = live
+            let submitted = ba_core.dom.lift_core(ba_core.cycles_live.LiveRenderer.submit_render_with_linear(
+                mut live_local,
+                snapshot,
+                config.width,
+                config.height,
+                config.samples,
+                config.denoise,
+                config.need_linear,
+            ))
+            eng.renderer = .Some(live_local)
+            submitted
+        }
+        .None => .Err(ba_core.dom.ShimError.internal("live renderer missing after start"))
+    }
+    let request_id: u64 = request_res?
+    while_rendering(mut eng)?
+    let cancel = RenderCancel { handle: eng.cancel.handle }
+    let cancel_start = RenderCancel.counter(cancel)
+    let end_ns: u64 = if timeout.ns < 0i64 {
+        started_ns
+    } else {
+        match ba_core.checked_add_u64(started_ns, timeout.ns.to_u64()) {
+            .Some(v) => v
+            .None => std.u64.MAX
+        }
+    }
+    let result: Result<ba_core.cycles_live.LiveFrame, ba_core.dom.ShimError> = {
+        let out: Result<ba_core.cycles_live.LiveFrame, ba_core.dom.ShimError> = .Err(ba_core.dom.ShimError.internal("render loop did not finish"))
+        let done = false
+        while !done {
+            if cancel_start != RenderCancel.counter(cancel) || cancelled() {
+                out = .Err(ba_core.dom.ShimError.invalid("The render was cancelled"))
+                done = true
+                break
+            }
+            let now = ba_core.os_monotonic_ns()
+            let left: u64 = if now >= end_ns { 0u64 } else { end_ns - now }
+            if left == 0u64 {
+                out = .Err(ba_core.dom.ShimError.invalid("live frame timed out"))
+                done = true
+                break
+            }
+            let wait_ns = std.num.min(left, 50_000_000u64)
+            let recv = match eng.renderer {
+                .Some(live) => ba_core.cycles_live.LiveRenderer.recv_request_timeout(live, request_id, std.time.nanos(wait_ns))
+                .None => return .Err(ba_core.dom.ShimError.internal("live renderer missing during render"))
+            }
+            match recv {
+                .Ok(frame) => {
+                    progress(frame)
+                    if frame.samples_done >= target {
+                        out = .Ok(frame)
+                        done = true
+                        break
+                    }
+                }
+                .Err(error) => {
+                    let message = ba_core.Error.format(error)
+                    if message == "timed out waiting for live frame" {
+                        // keep waiting until the deadline, cancellation, or a frame
+                    } else {
+                        out = .Err(ba_core.dom.ShimError.from_core(error))
+                        done = true
+                        break
+                    }
+                }
+            }
+        }
+        out
+    }
+    match result {
+        .Ok(frame) => {
+            let live_opt = std.mem.take(mut eng.renderer)
+            match live_opt {
+                .Some(live) => {
+                    let live_local = live
+                    let notices = ba_core.cycles_live.LiveRenderer.take_shader_limits(mut live_local)
+                    let worker = ba_core.cycles_live.LiveRenderer.binary(live_local)
+                    eng.renderer = .Some(live_local)
+                    ba_core.shader_limits.Ledger.observe(mut eng.shader_limits, notices, worker, rendered)
+                }
+                .None => {}
+            }
+            return .Ok(frame)
+        }
+        .Err(error) => {
+            let cancelled_error = error.message == "The render was cancelled"
+            let closed = match eng.renderer {
+                .Some(live) => ba_core.cycles_live.LiveRenderer.is_closed(live)
+                .None => false
+            }
+            if closed || !cancelled_error {
+                dr_shutdown_renderer(mut eng)
+            }
+            return .Err(error)
+        }
+    }
+}
+
+/// Wait for the final milestone of a render of the current snapshot.
+pub fn ba_core.dom.NativeEngine.render_cycles(
+    mut eng: ba_core.dom.NativeEngine,
+    config: ba_core.cycles_live.LiveConfig,
+    timeout: std.time.Duration,
+    progress: (ba_core.cycles_live.LiveFrame) -> (),
+) -> Result<ba_core.cycles_live.LiveFrame, ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, ba_core.CoreOs } {
+    let started = ba_core.os_monotonic_ns()
+    let snapshot = match eng.snapshot() {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    return dr_render_cycles_inner(
+        mut eng,
+        snapshot,
+        config,
+        timeout,
+        started,
+        { => false },
+        progress,
+        { mut e => dr_noop_while(mut e) },
+    )
+}
+
+/// Convenience wrapper around `NativeEngine.render_cycles` returning
+/// encoded output metadata and pixels.
+pub fn ba_core.dom.NativeEngine.render_cycles_output(
+    mut eng: ba_core.dom.NativeEngine,
+    config: ba_core.cycles_live.LiveConfig,
+    timeout: std.time.Duration,
+    progress: (ba_core.cycles_live.LiveFrame) -> (),
+) -> Result<RenderOutput, ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, ba_core.CoreOs } {
+    return eng.render_cycles_output_cancellable(config, timeout, { => false }, progress)
+}
+
+/// Like `NativeEngine.render_cycles_output`, also polling `cancelled` on each
+/// wait slice.
+pub fn ba_core.dom.NativeEngine.render_cycles_output_cancellable(
+    mut eng: ba_core.dom.NativeEngine,
+    config: ba_core.cycles_live.LiveConfig,
+    timeout: std.time.Duration,
+    cancelled: () -> bool,
+    progress: (ba_core.cycles_live.LiveFrame) -> (),
+) -> Result<RenderOutput, ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, ba_core.CoreOs } {
+    let started = ba_core.os_monotonic_ns()
+    let snapshot = match eng.snapshot() {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let frame = dr_render_cycles_inner(
+        mut eng,
+        snapshot,
+        config,
+        timeout,
+        started,
+        cancelled,
+        progress,
+        { mut e => dr_noop_while(mut e) },
+    )?
+    let elapsed_ms = dr_elapsed_ms(started)
+    return .Ok(dr_render_output_from_live(move frame, snapshot, elapsed_ms))
+}
+
+/// Submit `snapshot` to the persistent Cycles worker, immediately invoke
+/// `while_rendering(self)` on the CPU (for example to evaluate frame N+1
+/// while the GPU path-traces frame N), then wait for `snapshot` to finish.
+pub fn ba_core.dom.NativeEngine.render_cycles_snapshot_overlapping(
+    mut eng: ba_core.dom.NativeEngine,
+    snapshot: ba_scene_graph.Snapshot,
+    config: ba_core.cycles_live.LiveConfig,
+    timeout: std.time.Duration,
+    cancelled: () -> bool,
+    progress: (ba_core.cycles_live.LiveFrame) -> (),
+    while_rendering: (mut ba_core.dom.NativeEngine) -> Result<(), ba_core.dom.ShimError>,
+) -> Result<RenderOutput, ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, ba_core.CoreOs } {
+    let started = ba_core.os_monotonic_ns()
+    let frame = dr_render_cycles_inner(
+        mut eng,
+        snapshot,
+        config,
+        timeout,
+        started,
+        cancelled,
+        progress,
+        while_rendering,
+    )?
+    let elapsed_ms = dr_elapsed_ms(started)
+    return .Ok(dr_render_output_from_live(move frame, snapshot, elapsed_ms))
+}
+
+/// Render one-shot Cycles AOV passes via `ba-cycles-worker --aovs` and
+/// return the raw OpenEXR bytes containing all requested pass channels.
+pub fn ba_core.dom.NativeEngine.render_cycles_aov_exr(
+    mut eng: ba_core.dom.NativeEngine,
+    worker: str,
+    width: u32,
+    height: u32,
+    samples: u32,
+    device: str,
+    denoise: bool,
+    aovs: [str],
+) -> Result<Vec<u8>, ba_core.dom.ShimError> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ba_core.CoreOs } {
+    if aovs.len() == 0u64 {
+        return .Err(ba_core.dom.ShimError.invalid("at least one AOV pass is required"))
+    }
+    if !eng.gpu && !std.text.eq_ignore_ascii_case(device, "CPU") {
+        return .Err(ba_core.dom.ShimError.invalid("GPU rendering is disabled for this session"))
+    }
+    let snapshot = match eng.snapshot() {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let scene = match ba_core.scene.rebuild(snapshot) {
+        .Ok(v) => v
+        .Err(e) => return .Err(ba_core.dom.ShimError.from_core(e))
+    }
+    scene.render.width = width
+    scene.render.height = height
+    scene.render.samples = std.num.max(samples, 1u32)
+    let built = match scene.build() {
+        .Ok(v) => v
+        .Err(e) => return .Err(ba_core.dom.ShimError.value("AOV snapshot build failed: ${ba_scene_graph.BsgError.format(e)}"))
+    }
+    let staged = match ba_core.dom.lift_core(ba_core.cycles_live.StagedInput.create(built)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let prefix = ba_core.path_join(ba_core.path_temp_dir(), "ba-render-aovs-")
+    let dir = match ba_core.dom.lift_core(ba_core.os_mkdtemp(prefix)) {
+        .Ok(v) => v
+        .Err(e) => {
+            ba_core.cycles_live.StagedInput.cleanup(staged)
+            return .Err(e)
+        }
+    }
+    let out_exr = ba_core.path_join(dir, "aovs.exr")
+    let joined = std.text.join(aovs.to_vec(), ",")
+    let argv = Vec.with_capacity<str>(16u64)
+    argv.push("--scene")
+    argv.push(staged.bsg.clone())
+    argv.push("--arena")
+    argv.push(staged.arena.clone())
+    argv.push("--device")
+    argv.push(device.clone())
+    argv.push("--aovs")
+    argv.push(joined)
+    argv.push("--out-exr")
+    argv.push(out_exr.clone())
+    if denoise {
+        argv.push("--oidn")
+    }
+    let env_delta = Vec.with_capacity<str>(8u64)
+    env_delta.push("TMPDIR=${dir}")
+    env_delta.push("TEMP=${dir}")
+    env_delta.push("TMP=${dir}")
+    env_delta.push("LD_LIBRARY_PATH")
+    env_delta.push("DYLD_LIBRARY_PATH")
+    let keep_fds = Vec.new<i32>()
+    let capture = match ba_core.os_proc_run_capture(worker, argv, env_delta, "", keep_fds) {
+        .Ok(c) => c
+        .Err(e) => {
+            ba_core.cycles_live.StagedInput.cleanup(staged)
+            let _ = ba_core.fs_remove_tree(dir)
+            return .Err(ba_core.dom.ShimError.from_core(e))
+        }
+    }
+    ba_core.cycles_live.StagedInput.cleanup(staged)
+    if capture.code != 0i32 {
+        let stderr_text = ba_core.str_from_utf8_lossy(capture.stderr.view_of())
+        let trimmed = std.text.trim(stderr_text)
+        let _ = ba_core.fs_remove_tree(dir)
+        return .Err(ba_core.dom.ShimError.value("ba-cycles-worker --aovs failed: ${trimmed}"))
+    }
+    ba_core.shader_limits.Ledger.observe_stderr(mut eng.shader_limits, capture.stderr.view_of(), snapshot, worker)
+    match ba_core.fs_read(out_exr) {
+        .Ok(bytes) => {
+            let _ = ba_core.fs_remove_tree(dir)
+            .Ok(bytes)
+        }
+        .Err(e) => {
+            let _ = ba_core.fs_remove_tree(dir)
+            .Err(ba_core.dom.ShimError.from_core(e))
+        }
+    }
+}
+
+/// Warnings for materials over a fixed Cycles shader limit in the renders since the last
+/// call (see `ba_core.shader_limits`).
+pub fn ba_core.dom.NativeEngine.take_shader_limit_warnings(mut eng: ba_core.dom.NativeEngine) -> Vec<str> {
+    let names = dr_material_names(mut eng)
+    return ba_core.shader_limits.Ledger.take_warnings(mut eng.shader_limits, { => names.clone() })
+}
+
+/// The same for the current scene when another machine renders it.
+pub fn ba_core.dom.NativeEngine.remote_shader_limit_warnings(
+    mut eng: ba_core.dom.NativeEngine,
+    worker: str,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ba_core.CoreOs } {
+    let snapshot = match eng.snapshot() {
+        .Ok(v) => v
+        .Err(_e) => return Vec.new<str>()
+    }
+    ba_core.shader_limits.Ledger.check(mut eng.shader_limits, snapshot, worker)
+    return eng.take_shader_limit_warnings()
+}
+
+/// Material names by their ID in `NativeEngine.snapshot`.
+pub fn ba_core.dom.NativeEngine.material_names(mut eng: ba_core.dom.NativeEngine) -> Map<ba_scene_graph.IdKey16, str> {
+    return dr_material_names(mut eng)
+}
+
+priv fn dr_material_names(mut eng: ba_core.dom.NativeEngine) -> Map<ba_scene_graph.IdKey16, str> {
+    let out = Map.new<ba_scene_graph.IdKey16, str>()
+    let base = ba_core.blend_bridge.BlendSidecar.material_names(eng.doc.file)
+    let bi = 0u64
+    while bi < base.len() {
+        let pair = base[bi]
+        out.insert(ba_core.id_key(pair.0), pair.1.clone())
+        bi = bi + 1u64
+    }
+    let ev = std.mem.take(mut eng.doc.evaluated)
+    match ev {
+        .Some(sc) => {
+            let names = ba_core.blend_bridge.BlendSidecar.material_names(sc)
+            let ni = 0u64
+            while ni < names.len() {
+                let pair = names[ni]
+                out.insert(ba_core.id_key(pair.0), pair.1.clone())
+                ni = ni + 1u64
+            }
+            eng.doc.evaluated = .Some(sc)
+        }
+        .None => {}
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Material/volume detection and preview mesh
+// ---------------------------------------------------------------------------
+
+/// True when a BSG1 material graph contains only Cycles volume closures
+/// (`BACL0001` / `BACL0002` with kind 1..=3: absorption, scatter, principled
+/// volume) and no surface shader, such as a fog/haze domain box.
+priv fn dr_is_volume_only_material(snapshot: ba_scene_graph.Snapshot, material_id: [u8; 16]) -> bool {
+    if ba_scene_graph.id_is_zero(material_id) {
+        return false
+    }
+    let graph = match snapshot.material(material_id) {
+        .Some(g) => g
+        .None => return false
+    }
+    let root_src_opt: Option<u32> = .None
+    let li = 0u64
+    while li < graph.links.len() {
+        let link = graph.links[li]
+        if link.dst == 0u32 && link.inlet == "surface" {
+            root_src_opt = .Some(link.src)
+            break
+        }
+        li = li + 1u64
+    }
+    let root_src = match root_src_opt {
+        .Some(v) => v
+        .None => return false
+    }
+    let stack = Vec.with_capacity<u32>(16u64)
+    stack.push(root_src)
+    let seen = std.Set.new<u32>()
+    let saw_volume = false
+    loop {
+        let node_opt = stack.try_pop()
+        if node_opt is .None {
+            break
+        }
+        let .Some(node_id) = node_opt else {
+            break
+        }
+        if !seen.insert(node_id) {
+            continue
+        }
+        let node_ty: str = match dr_graph_node(graph, node_id) {
+            .Some(n) => n.ty
+            .None => return false
+        }
+        if node_ty == "add_closure" || node_ty == "mix_closure" {
+            let pushed = false
+            let lj = 0u64
+            while lj < graph.links.len() {
+                let link = graph.links[lj]
+                if link.dst == node_id && (link.inlet == "closure1" || link.inlet == "closure2") {
+                    stack.push(link.src)
+                    pushed = true
+                }
+                lj = lj + 1u64
+            }
+            if !pushed {
+                return false
+            }
+        } else if node_ty == "emission" {
+            if dr_emission_volume_marker(snapshot, graph, node_id) {
+                saw_volume = true
+            } else {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    return saw_volume
+}
+
+priv fn dr_graph_node(graph: ba_scene_graph.MaterialGraph, id: u32) -> Option<ba_scene_graph.ShaderNode> {
+    let i = 0u64
+    while i < graph.nodes.len() {
+        let pair = graph.nodes[i]
+        if pair.0 == id {
+            return .Some(pair.1.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dr_emission_volume_marker(
+    snapshot: ba_scene_graph.Snapshot,
+    graph: ba_scene_graph.MaterialGraph,
+    node_id: u32,
+) -> bool {
+    let src_opt: Option<u32> = .None
+    let li = 0u64
+    while li < graph.links.len() {
+        let link = graph.links[li]
+        if link.dst == node_id && link.inlet == "color" {
+            src_opt = .Some(link.src)
+            break
+        }
+        li = li + 1u64
+    }
+    let src_id = match src_opt {
+        .Some(v) => v
+        .None => return false
+    }
+    let tex = match dr_graph_node(graph, src_id) {
+        .Some(n) => n
+        .None => return false
+    }
+    let val_opt: Option<ba_scene_graph.ShaderValue> = match tex.params.get_cloned_str("filename") {
+        .Some(v) => .Some(v)
+        .None => tex.params.get_cloned_str("image")
+    }
+    let asset_hash: Option<[u8; 32]> = match val_opt {
+        .Some(value) => match value {
+            .Asset(h) => .Some(h)
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some(h) = asset_hash else {
+        return false
+    }
+    let bytes_opt: Option<Vec<u8>> = match snapshot.bytes(h) {
+        .Some(b) => .Some(b)
+        .None => {
+            let first = ba_core.id_from_slice(h, 0u64)
+            snapshot.asset(first)
+        }
+    }
+    let .Some(bytes) = bytes_opt else {
+        return false
+    }
+    if bytes.len() < 12u64 {
+        return false
+    }
+    let is_marker_magic = ba_core.bytes_starts_with(bytes.view_of(), b"BACL0001")
+        || ba_core.bytes_starts_with(bytes.view_of(), b"BACL0002")
+    if !is_marker_magic {
+        return false
+    }
+    let kind = std.bytes.load_u32_le(bytes.view_of(), 8u64)
+    return kind >= 1u32 && kind <= 3u32
+}
+
+priv fn dr_entity_slot_ids(
+    snapshot: ba_scene_graph.Snapshot,
+    entity: ba_scene_graph.Entity,
+    mesh_slots: [[u8; 16]],
+) -> Vec<[u8; 16]> {
+    if !ba_scene_graph.h_is_null(entity.override_slots) {
+        match snapshot.bytes(entity.override_slots) {
+            .Some(bytes) => {
+                let count = bytes.len() / 16u64
+                let out = Vec.with_capacity<[u8; 16]>(count)
+                let i = 0u64
+                while i < count {
+                    let slot = ba_core.id_from_slice(bytes.view_of(), i * 16u64)
+                    if !ba_scene_graph.id_is_zero(slot) {
+                        out.push(slot)
+                    } else {
+                        if i < mesh_slots.len() {
+                            out.push(mesh_slots[i])
+                        } else {
+                            out.push([0u8; 16])
+                        }
+                    }
+                    i = i + 1u64
+                }
+                return out
+            }
+            .None => {}
+        }
+    }
+    return mesh_slots.to_vec()
+}
+
+priv fn dr_preview_mesh_inner(
+    snapshot: ba_scene_graph.Snapshot,
+    poly_map: Map<ba_scene_graph.IdKey16, ba_core.blend_bridge.PreviewPolygons>,
+) -> Result<ba_core.bmesh.Mesh, ba_core.dom.ShimError> {
+    let mesh = ba_core.bmesh.Mesh {}
+    let volume_cache = Map.new<ba_scene_graph.IdKey16, bool>()
+    let ents = ba_core.scene.entities(snapshot)
+    for entity in move ents {
+        // Bit 0 is camera ray visibility. Camera-hidden and indirect_only
+        // objects have bit 0 clear even when diffuse/glossy/shadow bits are set.
+        if (entity.visibility & 1u32) == 0u32 || ba_scene_graph.id_is_zero(entity.geometry) {
+            continue
+        }
+        let mv = match snapshot.mesh_view(entity.geometry) {
+            .Some(v) => v
+            .None => continue
+        }
+        if mv.positions.is_empty() || mv.indices.is_empty() {
+            continue
+        }
+        let slots = dr_entity_slot_ids(snapshot, entity, mv.slots.view_of())
+        let slot_volume = Vec.with_capacity<bool>(slots.len())
+        let si = 0u64
+        while si < slots.len() {
+            slot_volume.push(dr_is_volume_cached(snapshot, mut volume_cache, slots[si]))
+            si = si + 1u64
+        }
+        if !slot_volume.is_empty() && !slot_volume.contains(false) {
+            continue
+        }
+        let base = mesh.positions.len()
+        let index = 0u64
+        while index < mv.positions.len() {
+            let position = match ba_scene_graph.MeshView.position(mv, index) {
+                .Some(p) => p
+                .None => return .Err(ba_core.dom.ShimError.value("invalid BSG1 mesh position stream"))
+            }
+            let world = dr_transform_point(entity.transform, position)
+            if !world.is_finite() {
+                return .Err(ba_core.dom.ShimError.value("non-finite BSG1 mesh position"))
+            }
+            mesh.positions.push(world)
+            index = index + 1u64
+        }
+        let columns = dr_affine_columns(entity.transform)
+        let reflected = columns[0u64].dot(columns[1u64].cross(columns[2u64])) < 0.0f32
+        let poly_opt: Option<ba_core.blend_bridge.PreviewPolygons> = .None
+        if poly_map.get_cloned(ba_core.id_key(entity.geometry)) is .Some(owned) {
+            if owned.vertex_count == mv.positions.len() && owned.face_offsets.len() >= 2u64 {
+                poly_opt = .Some(owned)
+            }
+        }
+        if poly_opt is .Some(poly) {
+            let last_slot: u64 = if slots.len() > 0u64 { slots.len() - 1u64 } else { 0u64 }
+            let face_count = poly.face_offsets.len() - 1u64
+            let face_idx = 0u64
+            while face_idx < face_count {
+                let start_i = poly.face_offsets[face_idx]
+                if start_i < 0i32 {
+                    face_idx = face_idx + 1u64
+                    continue
+                }
+                let end_i = poly.face_offsets[face_idx + 1u64]
+                if end_i < 0i32 {
+                    face_idx = face_idx + 1u64
+                    continue
+                }
+                let start = start_i.to_u64()
+                let end = end_i.to_u64()
+                if end < start + 3u64 || end > poly.corner_verts.len() {
+                    face_idx = face_idx + 1u64
+                    continue
+                }
+                let mat_raw: i32 = match poly.material_indices.get_cloned(face_idx) {
+                    .Some(v) => v
+                    .None => 0i32
+                }
+                let mat_pos: u64 = if mat_raw > 0i32 { mat_raw.to_u64() } else { 0u64 }
+                let material_u64 = std.num.min(mat_pos, last_slot)
+                let material = material_u64.to_u32()
+                let vol = match slot_volume.get_cloned(material_u64) {
+                    .Some(v) => v
+                    .None => false
+                }
+                if vol {
+                    face_idx = face_idx + 1u64
+                    continue
+                }
+                let corners = Vec.with_capacity<ba_core.bmesh.Corner>(end - start)
+                let valid = true
+                let vs = poly.corner_verts.slice(start, end)
+                let vi = 0u64
+                while vi < vs.len() {
+                    let v = vs[vi]
+                    if v < 0i32 {
+                        valid = false
+                        break
+                    }
+                    let v_idx = v.to_u64()
+                    if v_idx >= mv.positions.len() {
+                        valid = false
+                        break
+                    }
+                    corners.push(ba_core.bmesh.Corner {
+                        vertex: base + v_idx
+                        uv: math.Vec2.ZERO
+                    })
+                    vi = vi + 1u64
+                }
+                if !valid || corners.len() < 3u64 {
+                    face_idx = face_idx + 1u64
+                    continue
+                }
+                if reflected {
+                    corners.reverse()
+                }
+                let smooth: bool = match poly.sharp_face.get_cloned(face_idx) {
+                    .Some(sharp) => !sharp
+                    .None => true
+                }
+                mesh.faces.push(ba_core.bmesh.Face {
+                    corners: corners
+                    material: material
+                    smooth: smooth
+                })
+                face_idx = face_idx + 1u64
+            }
+            continue
+        }
+        let tri = 0u64
+        while tri < mv.indices.len() {
+            let tri_opt = ba_scene_graph.MeshView.triangle(mv, tri)
+            if tri_opt is .None {
+                return .Err(ba_core.dom.ShimError.value("invalid BSG1 mesh triangle stream"))
+            }
+            let .Some(abc) = tri_opt else {
+                return .Err(ba_core.dom.ShimError.value("invalid BSG1 mesh triangle stream"))
+            }
+            let a = abc[0u64]
+            let b = abc[1u64]
+            let c = abc[2u64]
+            let i1: u32 = if reflected { c } else { b }
+            let i2: u32 = if reflected { b } else { c }
+            if i1.to_u64() >= mv.positions.len() || i2.to_u64() >= mv.positions.len() || a.to_u64() >= mv.positions.len() {
+                return .Err(ba_core.dom.ShimError.value("BSG1 mesh index out of range"))
+            }
+            let ia = base + a.to_u64()
+            let ib = base + i1.to_u64()
+            let ic = base + i2.to_u64()
+            if ia == ib || ib == ic || ia == ic {
+                tri = tri + 1u64
+                continue
+            }
+            let material: u32 = match mv.tri_material.get_cloned(tri) {
+                .Some(row) => std.bytes.load_u32_le(row, 0u64)
+                .None => 0u32
+            }
+            let vol = match slot_volume.get_cloned(material.to_u64()) {
+                .Some(v) => v
+                .None => false
+            }
+            if vol {
+                tri = tri + 1u64
+                continue
+            }
+            let smooth: bool = match mv.tri_flags.get_cloned(tri) {
+                .Some(flag) => (flag & 1u8) != 0u8
+                .None => true
+            }
+            let corners = Vec.with_capacity<ba_core.bmesh.Corner>(3u64)
+            corners.push(ba_core.bmesh.Corner { vertex: ia, uv: math.Vec2.ZERO })
+            corners.push(ba_core.bmesh.Corner { vertex: ib, uv: math.Vec2.ZERO })
+            corners.push(ba_core.bmesh.Corner { vertex: ic, uv: math.Vec2.ZERO })
+            mesh.faces.push(ba_core.bmesh.Face {
+                corners: corners
+                material: material
+                smooth: smooth
+            })
+            tri = tri + 1u64
+        }
+    }
+    .Ok(mesh)
+}
+
+/// Convert the visible BSG1 mesh instances of `snapshot` into a bmesh for
+/// deterministic preview rasterization. Instances are already world-space.
+pub fn preview_mesh(snapshot: ba_scene_graph.Snapshot) -> Result<ba_core.bmesh.Mesh, ba_core.dom.ShimError> {
+    let empty_polys = Map.new<ba_scene_graph.IdKey16, ba_core.blend_bridge.PreviewPolygons>()
+    return dr_preview_mesh_inner(snapshot, empty_polys)
+}

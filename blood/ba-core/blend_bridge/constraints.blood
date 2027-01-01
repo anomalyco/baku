@@ -1,0 +1,1231 @@
+//! Saved-frame world constraints for mesh leaves. Applying a partial stack,
+//! reusing an unevaluated constrained target, or moving a parent without
+//! recomputing its children would give a different space to later operations.
+namespace ba_core.blend_bridge.constraints
+
+priv const KIND_DIST_LIMIT: i32 = 14i32
+priv const KIND_FLOOR: i32 = 16i32
+priv const KIND_TRANSFORM: i32 = 19i32
+priv const SPACE_WORLD: i32 = 0i32
+priv const SPACE_LOCAL: i32 = 1i32
+priv const SPACE_POSE: i32 = 2i32
+priv const CONSTRAINT_DISABLE: i32 = 4i32
+priv const CONSTRAINT_OFF: i32 = 512i32
+priv const LIMITDIST_USESOFT: i32 = 1i32
+
+pub fn apply(
+    blend: ba_blend.Blend,
+    mut scene: ba_scene_graph.Scene,
+    rigs: Map<u64, ba_core.blend_bridge.rigs.Pose>,
+    sampled: ba_core.blend_bridge.animation.Influences,
+    id: (u64) -> [u8; 16],
+) needs { ba_core.CoreOs } {
+    let unposed = solve(blend, mut scene, rigs, sampled, id)
+    // Collection copies take the poses their Empty and prototype have after
+    // this stage. An unresolved stack leaves no evaluated pose to copy.
+    ba_core.blend_bridge.collection_geometry.instances(blend, mut scene, id, { old => !unposed.contains(old) })
+}
+
+/// Evaluate the stacks in place and return the objects left authored.
+pub fn solve(
+    blend: ba_blend.Blend,
+    mut scene: ba_scene_graph.Scene,
+    rigs: Map<u64, ba_core.blend_bridge.rigs.Pose>,
+    sampled: ba_core.blend_bridge.animation.Influences,
+    id: (u64) -> [u8; 16],
+) -> Set<u64> {
+    let parent_of = Map.new<u64, u64>()
+    let targets = Map.new<u64, Vec<u64>>()
+    let active = Set.new<u64>()
+    // Camera Track-To for the active render camera is evaluated by
+    // camera_light.stage_camera (BACAM001) so its
+    // constraint.cc.vectomat rounding stays bit-identical. Its authored
+    // scene transform must stay untouched; every other camera solves normally.
+    let tracked_camera = ba_core.blend_bridge.camera_light.tracked_camera(blend)
+    // An Empty that instances a collection positions renderable copies.
+    let instancers = Set.new<u64>()
+    let all_objects = blend.ids("OB")
+    let fi0 = 0u64
+    while fi0 < all_objects.len() {
+        let v = all_objects[fi0]
+        let inst = true
+        if v.int("type") != 0i64 {
+            inst = false
+        }
+        if inst {
+            let transflag = v.int("transflag").to_i16()
+            if (transflag & (1i16 << 8i16)) == 0i16 {
+                inst = false
+            }
+        }
+        if inst {
+            let instance_type: i32 = if v.field("instance_type") is .Some(_) {
+                v.int("instance_type").to_i32()
+            } else {
+                -1i32
+            }
+            if !(instance_type < 0i32 || instance_type == 3i32) {
+                inst = false
+            }
+        }
+        if inst {
+            let has_ptr = false
+            let names: [str; 3] = ["instance_collection", "dup_group", "dupli_group"]
+            let ni = 0u64
+            while ni < 3u64 {
+                if v.ptr(names[ni]) != 0u64 {
+                    has_ptr = true
+                    break
+                }
+                ni += 1u64
+            }
+            if !has_ptr {
+                inst = false
+            }
+        }
+        if inst {
+            instancers.insert(v.old)
+        }
+        fi0 += 1u64
+    }
+    let oi0 = 0u64
+    while oi0 < all_objects.len() {
+        let object = all_objects[oi0]
+        let old = object.old
+        let parent = object.ptr("parent")
+        if parent != 0u64 {
+            parent_of.insert(old, parent)
+        }
+        if object.ptr("constraints.first") != 0u64 {
+            let list_opt = constraint_targets(object)
+            if list_opt is .Some(list) {
+                targets.insert(old, move list)
+            }
+        }
+        if scene.entities.contains(ba_core.id_key(id(old))) || instancers.contains(old) {
+            active.insert(old)
+        }
+        oi0 += 1u64
+    }
+    // Pull in parents and constraint targets so they are evaluated before
+    // their dependents, including constrained helpers above render meshes.
+    let stack = Vec.new<u64>()
+    let initial_active = active.items()
+    let ai0 = 0u64
+    while ai0 < initial_active.len() {
+        stack.push(initial_active[ai0])
+        ai0 += 1u64
+    }
+    while stack.len() > 0u64 {
+        let popped = stack.try_pop()
+        let old = match popped {
+            .Some(v) => v,
+            .None => break,
+        }
+        let parent_opt = parent_of.get_cloned(old)
+        if parent_opt is .Some(parent) {
+            if scene.entities.contains(ba_core.id_key(id(parent))) {
+                if active.insert(parent) {
+                    stack.push(parent)
+                }
+            }
+        }
+        let list_opt = targets.get_view(old)
+        if list_opt is .Some(list) {
+            let li = 0u64
+            while li < list.len() {
+                let target = list[li]
+                if target != 0u64 && scene.entities.contains(ba_core.id_key(id(target))) {
+                    if active.insert(target) {
+                        stack.push(target)
+                    }
+                }
+                li += 1u64
+            }
+        }
+    }
+    let initial = Map.new<u64, math.Mat4>()
+    let active_items0 = active.items()
+    let ii0 = 0u64
+    while ii0 < active_items0.len() {
+        let old = active_items0[ii0]
+        let ent_opt = scene.entities.get_view(ba_core.id_key(id(old)))
+        if ent_opt is .Some(entity) {
+            initial.insert(old, ba_core.mat4_from_affine12(entity.transform))
+        }
+        ii0 += 1u64
+    }
+    let needs = Map.new<u64, Vec<u64>>()
+    let ni0 = 0u64
+    while ni0 < active_items0.len() {
+        let old = active_items0[ni0]
+        let dependencies = Vec.new<u64>()
+        let parent_opt = parent_of.get_cloned(old)
+        if parent_opt is .Some(parent) {
+            if parent != 0u64 && active.contains(parent) {
+                dependencies.push(parent)
+            }
+        }
+        let list_opt = targets.get_view(old)
+        if list_opt is .Some(list) {
+            let li = 0u64
+            while li < list.len() {
+                let target = list[li]
+                if target != 0u64 && active.contains(target) {
+                    dependencies.push(target)
+                }
+                li += 1u64
+            }
+        }
+        needs.insert(old, move dependencies)
+        ni0 += 1u64
+    }
+    let dependents = Map.new<u64, Vec<u64>>()
+    let indegree = Map.new<u64, u64>()
+    let di0 = 0u64
+    while di0 < active_items0.len() {
+        let old = active_items0[di0]
+        let unique = Set.new<u64>()
+        let count = 0u64
+        let deps_opt = needs.get_view(old)
+        if deps_opt is .Some(deps) {
+            let di = 0u64
+            while di < deps.len() {
+                let dependency = deps[di]
+                if unique.insert(dependency) {
+                    count += 1u64
+                    let existing = dependents.get_cloned(dependency)
+                    match existing {
+                        .Some(list) => {
+                            list.push(old)
+                            dependents.insert(dependency, move list)
+                        }
+                        .None => {
+                            let list = Vec.new<u64>()
+                            list.push(old)
+                            dependents.insert(dependency, move list)
+                        }
+                    }
+                }
+                di += 1u64
+            }
+        }
+        indegree.insert(old, count)
+        di0 += 1u64
+    }
+    let order = Vec.with_capacity<u64>(active.len())
+    let ready = Vec.new<u64>()
+    let ri0 = 0u64
+    while ri0 < active_items0.len() {
+        let old = active_items0[ri0]
+        let ind_opt = indegree.get_cloned(old)
+        let is_zero = match ind_opt {
+            .Some(v) => v == 0u64,
+            .None => false,
+        }
+        if is_zero {
+            ready.push(old)
+        }
+        ri0 += 1u64
+    }
+    while ready.len() > 0u64 {
+        let popped = ready.try_pop()
+        let old = match popped {
+            .Some(v) => v,
+            .None => break,
+        }
+        order.push(old)
+        let next_opt = dependents.get_view(old)
+        if next_opt is .Some(next) {
+            let ni = 0u64
+            while ni < next.len() {
+                let child = next[ni]
+                let rem_opt = indegree.get_cloned(child)
+                if rem_opt is .Some(remaining) {
+                    let dec = remaining - 1u64
+                    indegree.insert(child, dec)
+                    if dec == 0u64 {
+                        ready.push(child)
+                    }
+                }
+                ni += 1u64
+            }
+        }
+    }
+    // Nodes left with remaining dependencies form parent, bone-parent or
+    // constraint cycles. Leave their saved transforms untouched.
+    let valid = Map.new<u64, bool>()
+    let oi1 = 0u64
+    while oi1 < order.len() {
+        let old = order[oi1]
+        oi1 += 1u64
+        let obj_opt = blend.get(old)
+        if obj_opt is .None {
+            continue
+        }
+        let .Some(object) = obj_opt else {
+            continue
+        }
+        let orig_opt = initial.get_cloned(old)
+        if orig_opt is .None {
+            continue
+        }
+        let .Some(original) = orig_opt else {
+            continue
+        }
+        // Only the active render camera staged through BACAM001 keeps its
+        // authored transform; other cameras use the normal parent/bone/constraint path.
+        let tracked_match = match tracked_camera {
+            .Some(tc) => tc == old,
+            .None => false,
+        }
+        if object.int("type") == 11i64 && tracked_match {
+            valid.insert(old, true)
+            continue
+        }
+        let key = id(old)
+        let parent_old_num = parent_of.get_cloned(old)
+        let parent = match parent_old_num {
+            .Some(p) => p,
+            .None => 0u64,
+        }
+        // A child can inherit only a completely evaluated parent. A
+        // failed constraint invalidates the dependency, not just the
+        // local delta; leave the entire dependent subtree authored.
+        if parent != 0u64 && !valid_is_true(valid, parent) {
+            valid.insert(old, false)
+            continue
+        }
+        let parsub = object.string("parsubstr")
+        let bone_parented = parent != 0u64
+            && ((object.int("partype") & 15i64) == 7i64)
+            && !parsub.is_empty()
+        let parent_old: Option<math.Mat4> = .None
+        if parent != 0u64 && active.contains(parent) {
+            let po = initial.get_cloned(parent)
+            if po is .Some(m) {
+                parent_old = .Some(m)
+            }
+        }
+        let parent_now: Option<math.Mat4> = .None
+        if parent != 0u64 && active.contains(parent) {
+            let ent_opt = scene.entities.get_view(ba_core.id_key(id(parent)))
+            if ent_opt is .Some(entity) {
+                parent_now = .Some(ba_core.mat4_from_affine12(entity.transform))
+            }
+        }
+        let shift: Option<math.Mat4> = .None
+        if parent_old is .Some(before)
+            && parent_now is .Some(now)
+            && now != before
+        {
+            if std.f32.abs(math.Mat4.determinant(before)) > 1.0e-20f32 {
+                match before.try_inverse() {
+                    .Some(inv) => {
+                        shift = .Some(now.mul(inv))
+                    }
+                    .None => {
+                        valid.insert(old, false)
+                        continue
+                    }
+                }
+            } else {
+                valid.insert(old, false)
+                continue
+            }
+        }
+        let pose = original
+        if bone_parented {
+            let .Some(before) = parent_old else {
+                valid.insert(old, false)
+                continue
+            }
+            if math.Mat4.determinant(before) == 0.0f32 {
+                valid.insert(old, false)
+                continue
+            }
+            let rig_opt = rigs.get_view(parent)
+            if rig_opt is .None {
+                valid.insert(old, false)
+                continue
+            }
+            let .Some(rig) = rig_opt else {
+                valid.insert(old, false)
+                continue
+            }
+            let bone_name = parsub
+            let entry_opt = rig.bones.get_view_str(bone_name)
+            if entry_opt is .None {
+                valid.insert(old, false)
+                continue
+            }
+            let .Some(entry) = entry_opt else {
+                valid.insert(old, false)
+                continue
+            }
+            let bone_pose: math.Mat4 = entry.0
+            let bone_len: f32 = entry.1
+            let subversion: i64 = 0i64
+            let globs = blend.ids("GLOB")
+            if globs.len() > 0u64 {
+                subversion = globs[0u64].int("subversion")
+            }
+            let version_ok = blend.header.version > 502u16
+                || (blend.header.version == 502u16 && subversion >= 35i64)
+            let head_tail: f32 = if version_ok
+                && object.field("parent_bone_head_tail_factor").is_some()
+            {
+                object.float("parent_bone_head_tail_factor")
+            } else {
+                1.0f32
+            }
+            let rest_found = false
+            let relative = false
+            let rest_m: math.Mat4 = math.Mat4.IDENTITY
+            let pv_opt = blend.get(parent)
+            if pv_opt is .Some(pv) {
+                let arm_old = pv.ptr("data")
+                let arms = blend.armatures()
+                let arm_done = false
+                let ai = 0u64
+                while ai < arms.len() && !arm_done {
+                    let arm_opt = arms.get_cloned(ai)
+                    if arm_opt is .Some(arm) {
+                        if arm.old == arm_old {
+                            arm_done = true
+                            let bi = 0u64
+                            while bi < arm.bones.len() {
+                                let b_opt = arm.bones.get_view(bi)
+                                if b_opt is .Some(rb) {
+                                    if rb.name == bone_name {
+                                        rest_found = true
+                                        relative = (rb.flag & (1i32 << 23i32)) != 0i32
+                                        rest_m = ba_core.mat4_from_cols_arr(rb.rest)
+                                        break
+                                    }
+                                }
+                                bi += 1u64
+                            }
+                        }
+                    }
+                    ai += 1u64
+                }
+            }
+            let frame = scene.frame.to_f32() + scene.subframe
+            let pl_opt = ba_core.blend_bridge.animation.parent_local(blend, object, frame)
+            if pl_opt is .Some(parent_local) {
+                let used_rest = false
+                let bone_local: math.Mat4 = math.Mat4.IDENTITY
+                if relative && rest_found {
+                    if std.f32.abs(math.Mat4.determinant(rest_m)) > 1.0e-20f32 {
+                        match rest_m.try_inverse() {
+                            .Some(rest_inv) => {
+                                bone_local = bone_pose.mul(rest_inv)
+                                used_rest = true
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                if !used_rest {
+                    let trans = math.Mat4.from_translation(
+                        math.Vec3.new(0.0f32, bone_len * head_tail, 0.0f32)
+                    )
+                    bone_local = bone_pose.mul(trans)
+                }
+                pose = rig.world.mul(bone_local).mul(parent_local)
+            } else {
+                match before.try_inverse() {
+                    .Some(parent_inv) => {
+                        pose = bone_parented_initial(
+                            rig.world,
+                            bone_pose,
+                            bone_len * head_tail,
+                            parent_inv,
+                            original,
+                        )
+                    }
+                    .None => {
+                        valid.insert(old, false)
+                        continue
+                    }
+                }
+            }
+            if shift is .Some(sh) {
+                pose = math.Mat4.mul(sh, pose)
+            }
+        } else if shift is .Some(sh) {
+            pose = math.Mat4.mul(sh, original)
+        }
+        let ok = true
+        if object.ptr("constraints.first") != 0u64 {
+            let cres = ba_blend.pose_constraints(object)
+            match cres {
+                .Err(_e) => {
+                    ok = false
+                }
+                .Ok(constraints) => {
+                    let raw_values = object.list("constraints")
+                    if raw_values.len() != constraints.len() {
+                        ok = false
+                    } else {
+                        let inf_map: Map<str, f32> = match sampled.get_cloned(old) {
+                            .Some(m) => m,
+                            .None => Map.new<str, f32>(),
+                        }
+                        let owner_basis = object_local_basis(
+                            blend,
+                            scene,
+                            id,
+                            parent_of,
+                            initial,
+                            old,
+                            bone_parented,
+                        )
+                        let rot_raw = object.int("rotmode")
+                        let rot_order: i32 = if rot_raw >= -2147483648i64
+                            && rot_raw <= 2147483647i64
+                        {
+                            rot_raw.to_i32()
+                        } else {
+                            1i32
+                        }
+                        match evaluate(
+                            constraints.view_of(),
+                            raw_values.view_of(),
+                            inf_map,
+                            mut pose,
+                            owner_basis,
+                            rot_order,
+                            { c, rv => {
+                                let result: Option<Option<math.Mat4>> = if c.kind == KIND_DIST_LIMIT
+                                    || c.kind == KIND_FLOOR
+                                    || c.kind == KIND_TRANSFORM
+                                {
+                                    match rv.follow("data") {
+                                        .Some(data) => {
+                                            let target = data.ptr("tar")
+                                            let subtarget = data.string("subtarget")
+                                            resolve_target_in_space(
+                                                blend,
+                                                scene,
+                                                rigs,
+                                                id,
+                                                parent_of,
+                                                initial,
+                                                valid,
+                                                target,
+                                                subtarget,
+                                                c.head_tail,
+                                                c.target_space,
+                                            )
+                                        }
+                                        .None => {
+                                            let none_result: Option<Option<math.Mat4>> = .None
+                                            none_result
+                                        }
+                                    }
+                                } else {
+                                    resolve_target_in_space(
+                                        blend,
+                                        scene,
+                                        rigs,
+                                        id,
+                                        parent_of,
+                                        initial,
+                                        valid,
+                                        c.target,
+                                        c.subtarget,
+                                        c.head_tail,
+                                        c.target_space,
+                                    )
+                                }
+                                result
+                            } },
+                        ) {
+                            .Some(solved_pose) => {
+                                if solved_pose.is_finite()
+                                    && solved_pose.determinant() != 0.0f32
+                                {
+                                    pose = solved_pose
+                                } else {
+                                    ok = false
+                                }
+                            }
+                            .None => {
+                                ok = false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let solved_ok = ok && pose.is_finite() && pose.determinant() != 0.0f32
+        if solved_ok && pose != original {
+            let affine = ba_core.mat4_to_affine12(pose)
+            let ek = ba_core.id_key(key)
+            let ent_opt = scene.entities.remove(ek)
+            match ent_opt {
+                .Some(ent) => {
+                    ent.transform = affine
+                    scene.entities.insert(ek, move ent)
+                }
+                .None => {}
+            }
+        }
+        valid.insert(old, solved_ok)
+    }
+    let unposed = Set.new<u64>()
+    let final_active = active.items()
+    let fi = 0u64
+    while fi < final_active.len() {
+        let old = final_active[fi]
+        if !valid_is_true(valid, old) {
+            unposed.insert(old)
+        }
+        fi += 1u64
+    }
+    return unposed
+}
+
+pub fn constraint_targets(object: ba_blend.Value) -> Option<Vec<u64>> {
+    let constraints = match ba_blend.pose_constraints(object) {
+        .Ok(c) => c,
+        .Err(_e) => return .None,
+    }
+    let raw = object.list("constraints")
+    if raw.len() != constraints.len() {
+        return .None
+    }
+    let out = Vec.with_capacity<u64>(constraints.len())
+    let i = 0u64
+    while i < constraints.len() {
+        let c = constraints[i]
+        let target: u64 = if c.kind == KIND_DIST_LIMIT
+            || c.kind == KIND_FLOOR
+            || c.kind == KIND_TRANSFORM
+        {
+            let data_opt = raw[i].follow("data")
+            match data_opt {
+                .Some(data) => data.ptr("tar"),
+                .None => 0u64,
+            }
+        } else {
+            c.target
+        }
+        out.push(target)
+        i += 1u64
+    }
+    return .Some(out)
+}
+
+pub fn bone_parented_initial(
+    armature_world: math.Mat4,
+    bone_pose: math.Mat4,
+    bone_length: f32,
+    authored_parent_world_inv: math.Mat4,
+    initial: math.Mat4,
+) -> math.Mat4 {
+    let trans = math.Mat4.from_translation(math.Vec3.new(0.0f32, bone_length, 0.0f32))
+    return armature_world
+        .mul(bone_pose)
+        .mul(trans)
+        .mul(authored_parent_world_inv)
+        .mul(initial)
+}
+
+/// Resolve a constraint target to world space. None fails closed when a
+/// referenced object or bone cannot be evaluated in its authored space.
+priv fn resolve_target(
+    scene: ba_scene_graph.Scene,
+    rigs: Map<u64, ba_core.blend_bridge.rigs.Pose>,
+    id: (u64) -> [u8; 16],
+    initial: Map<u64, math.Mat4>,
+    valid: Map<u64, bool>,
+    target: u64,
+    subtarget: str,
+    head_tail: f32,
+) -> Option<Option<math.Mat4>> {
+    if target == 0u64 {
+        return .Some(Option<math.Mat4>.None)
+    }
+    if !valid_is_true(valid, target) {
+        return .None
+    }
+    if !subtarget.is_empty() {
+        let rig_opt = rigs.get_view(target)
+        if rig_opt is .None {
+            return .None
+        }
+        let .Some(rig) = rig_opt else {
+            return .None
+        }
+        let entry_opt = rig.bones.get_view_str(subtarget)
+        if entry_opt is .None {
+            return .None
+        }
+        let .Some(entry) = entry_opt else {
+            return .None
+        }
+        let bone: math.Mat4 = entry.0
+        let length: f32 = entry.1
+        let local = bone
+        if head_tail != 0.0f32 {
+            let trans = math.Mat4.from_translation(
+                math.Vec3.new(0.0f32, length * head_tail, 0.0f32)
+            )
+            local = local.mul(trans)
+        }
+        let world = rig.world.mul(local)
+        let before_opt = initial.get_cloned(target)
+        if before_opt is .Some(before) {
+            let ent_opt = scene.entities.get_view(ba_core.id_key(id(target)))
+            if ent_opt is .Some(entity) {
+                let now = ba_core.mat4_from_affine12(entity.transform)
+                if now != before
+                    && std.f32.abs(math.Mat4.determinant(before)) > 1.0e-20f32
+                {
+                    match before.try_inverse() {
+                        .Some(inv) => {
+                            world = now.mul(inv).mul(world)
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        return .Some(.Some(world))
+    }
+    let ent_opt = scene.entities.get_view(ba_core.id_key(id(target)))
+    if ent_opt is .None {
+        return .None
+    }
+    let .Some(entity) = ent_opt else {
+        return .None
+    }
+    return .Some(.Some(ba_core.mat4_from_affine12(entity.transform)))
+}
+
+/// Object world-to-local basis matrix diff_mat from BKE_constraint_mat_convertspace
+/// (keep_scale = false), such that local = diff_mat.inverse() * world and
+/// world = diff_mat * local.
+priv fn object_local_basis(
+    blend: ba_blend.Blend,
+    scene: ba_scene_graph.Scene,
+    id: (u64) -> [u8; 16],
+    parent_of: Map<u64, u64>,
+    initial: Map<u64, math.Mat4>,
+    old: u64,
+    bone_parented: bool,
+) -> Option<math.Mat4> {
+    if bone_parented {
+        return .None
+    }
+    let obj_opt = blend.get(old)
+    if obj_opt is .None {
+        return .None
+    }
+    let .Some(object) = obj_opt else {
+        return .None
+    }
+    let parent_opt = parent_of.get_cloned(old)
+    let parent = match parent_opt {
+        .Some(p) => p,
+        .None => 0u64,
+    }
+    if parent != 0u64 {
+        if (object.int("partype") & 15i64) != 0i64 {
+            return .None
+        }
+        let ent_opt = scene.entities.get_view(ba_core.id_key(id(parent)))
+        if ent_opt is .None {
+            return .None
+        }
+        let .Some(entity) = ent_opt else {
+            return .None
+        }
+        let parent_now = ba_core.mat4_from_affine12(entity.transform)
+        let pinv_opt = read_parentinv(object)
+        if pinv_opt is .None {
+            return .None
+        }
+        let .Some(pinv) = pinv_opt else {
+            return .None
+        }
+        let diff = parent_now.mul(pinv)
+        if diff.is_finite()
+            && std.f32.abs(math.Mat4.determinant(diff)) > 1.0e-20f32
+        {
+            return .Some(diff)
+        }
+        return .None
+    }
+    let orig_opt = initial.get_cloned(old)
+    if orig_opt is .None {
+        return .None
+    }
+    let .Some(orig) = orig_opt else {
+        return .None
+    }
+    let xl_opt = math.Vec4.truncate(orig.x_axis).try_normalize()
+    let x = match xl_opt {
+        .Some(v) => v,
+        .None => math.Vec3.X,
+    }
+    let yl_opt = math.Vec4.truncate(orig.y_axis).try_normalize()
+    let y = match yl_opt {
+        .Some(v) => v,
+        .None => math.Vec3.Y,
+    }
+    let zl_opt = math.Vec4.truncate(orig.z_axis).try_normalize()
+    let z = match zl_opt {
+        .Some(v) => v,
+        .None => math.Vec3.Z,
+    }
+    let diff = math.Mat4.from_cols(
+        math.Vec3.extend(x, 0.0f32),
+        math.Vec3.extend(y, 0.0f32),
+        math.Vec3.extend(z, 0.0f32),
+        math.Vec4.W,
+    )
+    if diff.is_finite()
+        && std.f32.abs(math.Mat4.determinant(diff)) > 1.0e-20f32
+    {
+        return .Some(diff)
+    }
+    return .None
+}
+
+priv fn read_parentinv(object: ba_blend.Value) -> Option<math.Mat4> {
+    let field_opt = object.field("parentinv")
+    if field_opt is .None {
+        return .None
+    }
+    let .Some(field) = field_opt else {
+        return .None
+    }
+    if field.data.len() != 64u64 {
+        return .None
+    }
+    let vals = field.floats16("")
+    let all_finite = true
+    let i = 0u64
+    while i < 16u64 {
+        if !std.f32.is_finite(vals[i]) {
+            all_finite = false
+            break
+        }
+        i += 1u64
+    }
+    if !all_finite {
+        return .None
+    }
+    return .Some(ba_core.mat4_from_cols16(vals))
+}
+
+priv fn resolve_target_in_space(
+    blend: ba_blend.Blend,
+    scene: ba_scene_graph.Scene,
+    rigs: Map<u64, ba_core.blend_bridge.rigs.Pose>,
+    id: (u64) -> [u8; 16],
+    parent_of: Map<u64, u64>,
+    initial: Map<u64, math.Mat4>,
+    valid: Map<u64, bool>,
+    target: u64,
+    subtarget: str,
+    head_tail: f32,
+    target_space: i32,
+) -> Option<Option<math.Mat4>> {
+    if target == 0u64 {
+        return .Some(Option<math.Mat4>.None)
+    }
+    if !subtarget.is_empty() && target_space == SPACE_POSE {
+        if !valid_is_true(valid, target) {
+            return .None
+        }
+        let rig_opt = rigs.get_view(target)
+        if rig_opt is .None {
+            return .None
+        }
+        let .Some(rig) = rig_opt else {
+            return .None
+        }
+        let entry_opt = rig.bones.get_view_str(subtarget)
+        if entry_opt is .None {
+            return .None
+        }
+        let .Some(entry) = entry_opt else {
+            return .None
+        }
+        let bone: math.Mat4 = entry.0
+        let length: f32 = entry.1
+        let local = bone
+        if head_tail != 0.0f32 {
+            let trans = math.Mat4.from_translation(
+                math.Vec3.new(0.0f32, length * head_tail, 0.0f32)
+            )
+            local = local.mul(trans)
+        }
+        if local.is_finite() {
+            return .Some(.Some(local))
+        }
+        return .None
+    }
+    let outer_opt = resolve_target(
+        scene,
+        rigs,
+        id,
+        initial,
+        valid,
+        target,
+        subtarget,
+        head_tail,
+    )
+    if outer_opt is .None {
+        return .None
+    }
+    let .Some(inner_opt) = outer_opt else {
+        return .None
+    }
+    if inner_opt is .None {
+        return .None
+    }
+    let .Some(world) = inner_opt else {
+        return .None
+    }
+    if target_space == SPACE_WORLD {
+        return .Some(.Some(world))
+    }
+    if target_space == SPACE_LOCAL && subtarget.is_empty() {
+        let target_obj_opt = blend.get(target)
+        if target_obj_opt is .None {
+            return .None
+        }
+        let .Some(target_ob) = target_obj_opt else {
+            return .None
+        }
+        let tp_opt = parent_of.get_cloned(target)
+        let tp = match tp_opt {
+            .Some(p) => p,
+            .None => 0u64,
+        }
+        let bone_par = tp != 0u64
+            && ((target_ob.int("partype") & 15i64) == 7i64)
+            && !target_ob.string("parsubstr").is_empty()
+        let basis_opt = object_local_basis(
+            blend,
+            scene,
+            id,
+            parent_of,
+            initial,
+            target,
+            bone_par,
+        )
+        if basis_opt is .None {
+            return .None
+        }
+        let .Some(basis) = basis_opt else {
+            return .None
+        }
+        let inv_opt = basis.try_inverse()
+        if inv_opt is .None {
+            return .None
+        }
+        let .Some(inv) = inv_opt else {
+            return .None
+        }
+        let local = inv.mul(world)
+        if local.is_finite() {
+            return .Some(.Some(local))
+        }
+        return .None
+    }
+    return .None
+}
+
+priv fn floor_constraint(
+    c: ba_blend.Constraint,
+    raw: ba_blend.Value,
+    owner: math.Mat4,
+    target: Option<math.Mat4>,
+) -> Option<math.Mat4> {
+    if target is .None {
+        return .Some(owner)
+    }
+    let .Some(target_m) = target else {
+        return .Some(owner)
+    }
+    let data_opt = raw.follow("data")
+    if data_opt is .None {
+        return .None
+    }
+    let .Some(data) = data_opt else {
+        return .None
+    }
+    let axis_raw = data.int("minmaxflag")
+    if axis_raw < -2147483648i64 || axis_raw > 2147483647i64 {
+        return .None
+    }
+    let axis = axis_raw.to_i32()
+    let offset = data.float("offset")
+    let flag_raw = data.int("flag")
+    if flag_raw < -2147483648i64 || flag_raw > 2147483647i64 {
+        return .None
+    }
+    let flag = flag_raw.to_i32()
+    if !std.f32.is_finite(offset) {
+        return .None
+    }
+    let floor = ba_core.anim.RigConstraintData.Floor {
+        axis: axis,
+        offset: offset,
+        flag: flag,
+    }
+    let dummy_owner = ba_core.anim.RigConstraintOwner.dummy()
+    let no_actions: [ba_blend.Action] = []
+    let solved = match ba_core.anim.RigConstraintData.evaluate(
+        floor,
+        no_actions,
+        dummy_owner,
+        owner,
+        .Some(target_m),
+    ) {
+        .Ok(v) => v,
+        .Err(_e) => return .None,
+    }
+    if c.influence < 1.0f32 {
+        let c_blend = c.clone()
+        c_blend.kind = ba_blend.COPY_TRANSFORMS
+        c_blend.data_flags = 0i32
+        let out = match ba_core.anim.constraint_apply(c_blend, owner, .Some(solved)) {
+            .Ok(v) => v,
+            .Err(_e) => return .None,
+        }
+        return .Some(out)
+    }
+    return .Some(solved)
+}
+
+priv fn evaluate(
+    constraints: [ba_blend.Constraint],
+    raw: [ba_blend.Value],
+    influences: Map<str, f32>,
+    mut pose: math.Mat4,
+    owner_basis: Option<math.Mat4>,
+    owner_rotation_order: i32,
+    resolve: (ba_blend.Constraint, ba_blend.Value) -> Option<Option<math.Mat4>>,
+) -> Option<math.Mat4> {
+    let i = 0u64
+    while i < constraints.len() && i < raw.len() {
+        let rv = raw[i]
+        let c = constraints[i].clone()
+        let inf_opt = influences.get_cloned(c.name)
+        if inf_opt is .Some(influence) {
+            if !std.f32.is_finite(influence)
+                || !(influence >= 0.0f32 && influence <= 1.0f32)
+            {
+                return .None
+            }
+            c.influence = influence
+        }
+        if (c.flags & (CONSTRAINT_DISABLE | CONSTRAINT_OFF)) != 0i32
+            || c.influence <= 0.0f32
+        {
+            i += 1u64
+            continue
+        }
+        if !std.f32.is_finite(c.influence) || c.influence > 1.0f32 {
+            return .None
+        }
+        let owner_in_space: math.Mat4 = if c.owner_space == SPACE_WORLD {
+            pose
+        } else if c.owner_space == SPACE_LOCAL {
+            let .Some(basis) = owner_basis else {
+                return .None
+            }
+            let inv_opt = basis.try_inverse()
+            if inv_opt is .None {
+                return .None
+            }
+            let .Some(inv) = inv_opt else {
+                return .None
+            }
+            inv.mul(pose)
+        } else {
+            return .None
+        }
+        let target_outer = resolve(c, rv)
+        if target_outer is .None {
+            return .None
+        }
+        let .Some(target) = target_outer else {
+            return .None
+        }
+        let solved_in_space: math.Mat4 = if c.kind == KIND_DIST_LIMIT {
+            let dl_opt = distance_limit(c, rv, owner_in_space, target)
+            if dl_opt is .None {
+                return .None
+            }
+            let .Some(v) = dl_opt else {
+                return .None
+            }
+            v
+        } else if c.kind == KIND_FLOOR {
+            let fl_opt = floor_constraint(c, rv, owner_in_space, target)
+            if fl_opt is .None {
+                return .None
+            }
+            let .Some(v) = fl_opt else {
+                return .None
+            }
+            v
+        } else if c.kind == KIND_TRANSFORM {
+            let decoded = match ba_core.anim.decode_transform_constraint(rv, c) {
+                .Ok(v) => v,
+                .Err(_e) => return .None,
+            }
+            match ba_core.anim.constraint_apply_with_transform(
+                c,
+                owner_in_space,
+                target,
+                .Some(decoded.transform),
+                owner_rotation_order,
+            ) {
+                .Ok(v) => v,
+                .Err(_e) => return .None,
+            }
+        } else {
+            match ba_core.anim.constraint_apply(c, owner_in_space, target) {
+                .Ok(v) => v,
+                .Err(_e) => return .None,
+            }
+        }
+        pose = if c.owner_space == SPACE_WORLD {
+            solved_in_space
+        } else if c.owner_space == SPACE_LOCAL {
+            let .Some(basis2) = owner_basis else {
+                return .None
+            }
+            basis2.mul(solved_in_space)
+        } else {
+            return .None
+        }
+        if !pose.is_finite() {
+            return .None
+        }
+        i += 1u64
+    }
+    return .Some(pose)
+}
+
+priv fn distance_limit(
+    c: ba_blend.Constraint,
+    raw: ba_blend.Value,
+    pose: math.Mat4,
+    target: Option<math.Mat4>,
+) -> Option<math.Mat4> {
+    let data_opt = raw.follow("data")
+    if data_opt is .None {
+        return .None
+    }
+    let .Some(data) = data_opt else {
+        return .None
+    }
+    return apply_distance_limit(
+        pose,
+        target,
+        data.int("flag"),
+        data.int("mode"),
+        data.float("dist"),
+        data.float("soft"),
+        c.influence,
+    )
+}
+
+priv fn apply_distance_limit(
+    pose: math.Mat4,
+    target: Option<math.Mat4>,
+    flags: i64,
+    mode: i64,
+    distance: f32,
+    soft: f32,
+    influence: f32,
+) -> Option<math.Mat4> {
+    if !(mode >= 0i64 && mode <= 2i64)
+        || !std.f32.is_finite(distance)
+        || distance < 0.0f32
+        || !std.f32.is_finite(soft)
+        || soft < 0.0f32
+        || !std.f32.is_finite(influence)
+        || !(influence >= 0.0f32 && influence <= 1.0f32)
+    {
+        return .None
+    }
+    if target is .None {
+        return .Some(pose)
+    }
+    let .Some(target_m) = target else {
+        return .Some(pose)
+    }
+    let center = math.Vec4.truncate(target_m.w_axis)
+    let offset = math.Vec3.sub(math.Vec4.truncate(pose.w_axis), center)
+    let dist = offset.length()
+    if distance == 0.0f32 {
+        return .Some(pose)
+    }
+    let sfac = 1.0f32
+    let clamp = false
+    if mode == 0i64 {
+        if dist >= distance {
+            clamp = true
+            if dist != 0.0f32 {
+                sfac = distance / dist
+            }
+        } else if soft > 0.0f32
+            && (flags & LIMITDIST_USESOFT.to_i64()) != 0i64
+            && dist >= distance - soft
+        {
+            sfac = soft * (1.0f32 - std.f32.exp(-(dist - distance) / soft)) + distance
+            if dist != 0.0f32 {
+                sfac /= dist
+            }
+            clamp = true
+        }
+    } else if mode == 1i64 {
+        if dist <= distance {
+            clamp = true
+            if dist != 0.0f32 {
+                sfac = distance / dist
+            }
+        }
+    } else {
+        if dist != distance {
+            clamp = true
+            if dist != 0.0f32 {
+                sfac = distance / dist
+            }
+        }
+    }
+    let solved = pose
+    if clamp {
+        let location = math.Vec3.add(center, math.Vec3.scale(offset, sfac))
+        solved.w_axis = math.Vec3.extend(location, pose.w_axis.w)
+    }
+    if influence < 1.0f32 {
+        let p_loc = math.Vec4.truncate(pose.w_axis)
+        let s_loc = math.Vec4.truncate(solved.w_axis)
+        let location = math.Vec3.lerp(p_loc, s_loc, influence)
+        let blended = pose
+        blended.w_axis = math.Vec3.extend(location, pose.w_axis.w)
+        return .Some(blended)
+    }
+    return .Some(solved)
+}
+
+priv fn valid_is_true(valid: Map<u64, bool>, key: u64) -> bool {
+    let v_opt = valid.get_cloned(key)
+    match v_opt {
+        .Some(v) => v,
+        .None => false,
+    }
+}

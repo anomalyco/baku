@@ -1,0 +1,781 @@
+/// Armature skinning: LBS, dual quaternion skinning and fused deform plans.
+namespace ba_core.geonodes
+
+pub struct Armature {
+    pub bones: Vec<math.Mat4>
+    pub weights: Vec<Vec<(u32, f32)>>
+    pub dual_quaternion: bool
+}
+
+pub struct ArmatureWeights {
+    priv indices: Vec<u32>
+    priv weights: Vec<f32>
+    priv counts: Vec<u32>
+    priv stride: u64
+    priv vertex_count: u64
+    priv required_bones: u64
+}
+
+pub struct ArmaturePalette {
+    priv bones: Vec<math.Mat4>
+    priv bone_count: u64
+    priv required_bones: u64
+}
+
+pub fn ArmaturePalette.update(mut slf: ArmaturePalette, _e: Engine, bones: [math.Mat4]) -> Result<(), ba_core.Error> {
+    if bones.len() != slf.bone_count {
+        return ba_core.bail("armature: palette expects ${slf.bone_count} bone matrices, got ${bones.len()}")
+    }
+    gnma_validate_bones(bones, slf.required_bones)?
+    slf.bones.clear()
+    let i = 0u64
+    while i < bones.len() {
+        slf.bones.push(bones[i])
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn gnma_validate_bones(bones: [math.Mat4], required_bones: u64) -> Result<(), ba_core.Error> {
+    if bones.len() < required_bones {
+        return ba_core.bail("armature: ${bones.len()} bone matrices supplied but ${required_bones} required")
+    }
+    let i = 0u64
+    while i < bones.len() {
+        if !bones[i].is_finite() {
+            return ba_core.bail("armature: bone ${i} matrix is not finite")
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+pub fn Armature.prepare_weights(slf: Armature, _e: Engine, vertex_count: u64) -> Result<ArmatureWeights, ba_core.Error> {
+    if slf.weights.len() != vertex_count {
+        return ba_core.bail("armature: weights length ${slf.weights.len()} does not match vertex count ${vertex_count}")
+    }
+    gnmt_check_size(vertex_count)?
+
+    let stride = 0u64
+    let required_bones = 0u64
+    let vi = 0u64
+    while vi < slf.weights.len() {
+        let influences = slf.weights[vi]
+        let positive = 0u64
+        let sum = 0.0f32
+        let k = 0u64
+        while k < influences.len() {
+            let bone = influences[k].0
+            let weight = influences[k].1
+            if !(weight.is_finite() && weight >= 0.0f32) {
+                return ba_core.bail("armature: weight at vertex ${vi} must be finite and non-negative")
+            }
+            let bi = bone.to_u64()
+            if bi >= slf.bones.len() {
+                return ba_core.bail("armature: bone index ${bone} at vertex ${vi} out of range (${slf.bones.len()} bones)")
+            }
+            if weight > 0.0f32 {
+                positive += 1u64
+                sum += weight
+                if bi + 1u64 > required_bones {
+                    required_bones = bi + 1u64
+                }
+            }
+            k += 1u64
+        }
+        if !sum.is_finite() {
+            return ba_core.bail("armature: weight sum overflow")
+        }
+        if sum > 1.0e-4f32 && positive > 0u64 {
+            if positive > stride {
+                stride = positive
+            }
+        }
+        vi += 1u64
+    }
+
+    let flat = match ba_core.checked_mul_u64(vertex_count, stride) {
+        .Some(v) => v
+        .None => return ba_core.bail("armature: weight buffer size overflow")
+    }
+    if flat > 0u64 {
+        gnmt_check_size(flat)?
+    }
+
+    let indices: Vec<u32> = Vec.filled(flat, 0u32)
+    let flat_weights: Vec<f32> = Vec.filled(flat, 0.0f32)
+    let counts: Vec<u32> = Vec.filled(vertex_count, 0u32)
+    let vi2 = 0u64
+    while vi2 < slf.weights.len() {
+        let influences = slf.weights[vi2]
+        let sum = 0.0f32
+        let k = 0u64
+        while k < influences.len() {
+            let weight = influences[k].1
+            if weight > 0.0f32 {
+                sum += weight
+            }
+            k += 1u64
+        }
+        if sum > 1.0e-4f32 {
+            let inv_sum = 1.0f32 / sum
+            let base = vi2 * stride
+            let slot = 0u64
+            let j = 0u64
+            while j < influences.len() {
+                let bone = influences[j].0
+                let weight = influences[j].1
+                if weight > 0.0f32 {
+                    indices[base + slot] = bone
+                    flat_weights[base + slot] = weight * inv_sum
+                    slot += 1u64
+                }
+                j += 1u64
+            }
+            counts[vi2] = slot.to_u32()
+        }
+        vi2 += 1u64
+    }
+
+    .Ok(ArmatureWeights {
+        indices: indices
+        weights: flat_weights
+        counts: counts
+        stride: stride
+        vertex_count: vertex_count
+        required_bones: required_bones
+    })
+}
+
+priv fn gnma_validate_weights(slf: Armature, m: Mesh, weights: ArmatureWeights) -> Result<u64, ba_core.Error> {
+    let n = m.positions.len()
+    if weights.vertex_count != n {
+        return ba_core.bail("armature: prepared weights vertex count ${weights.vertex_count} does not match mesh count ${n}")
+    }
+    if m.positions.len() != n || m.normals.len() != n {
+        return ba_core.bail("armature: mesh position/normal length mismatch")
+    }
+    gnma_validate_bones(slf.bones, weights.required_bones)?
+    gnmt_check_size(n)?
+    .Ok(n)
+}
+
+pub fn Armature.apply_with_weights(
+    slf: Armature,
+    e: Engine,
+    m: Mesh,
+    weights: ArmatureWeights,
+) -> Result<Mesh, ba_core.Error> {
+    let n = gnma_validate_weights(slf, m, weights)?
+    if n == 0u64 || weights.stride == 0u64 {
+        return .Ok(m.clone())
+    }
+    gnma_apply_cpu(slf, e, m, weights)
+}
+
+pub fn Armature.apply(slf: Armature, e: Engine, m: Mesh) -> Result<Mesh, ba_core.Error> {
+    let weights = slf.prepare_weights(e, m.positions.len())?
+    slf.apply_with_weights(e, m, weights)
+}
+
+@derive(Copy)
+priv struct gnma_NormalMat {
+    c0: math.Vec3
+    c1: math.Vec3
+    c2: math.Vec3
+    inv_det: f32
+    valid: bool
+}
+
+priv fn gnma_normal_matrix_precomp(m: math.Mat4) -> gnma_NormalMat {
+    let a0 = math.Vec3.new(m.x_axis.x, m.x_axis.y, m.x_axis.z)
+    let a1 = math.Vec3.new(m.y_axis.x, m.y_axis.y, m.y_axis.z)
+    let a2 = math.Vec3.new(m.z_axis.x, m.z_axis.y, m.z_axis.z)
+    let c0 = a1.cross(a2)
+    let c1 = a2.cross(a0)
+    let c2 = a0.cross(a1)
+    let det = a0.dot(c0)
+    if det.abs() > 1.0e-8f32 {
+        gnma_NormalMat { c0: c0, c1: c1, c2: c2, inv_det: 1.0f32 / det, valid: true }
+    } else {
+        gnma_NormalMat { c0: math.Vec3.ZERO, c1: math.Vec3.ZERO, c2: math.Vec3.ZERO, inv_det: 0.0f32, valid: false }
+    }
+}
+
+priv fn gnma_normal_apply(nm: gnma_NormalMat, n: math.Vec3) -> math.Vec3 {
+    if nm.valid {
+        let r = nm.c0.scale(n.x).add(nm.c1.scale(n.y)).add(nm.c2.scale(n.z)).scale(nm.inv_det)
+        let unit = gnma_safe_normalize(r)
+        if unit.length_sq() > 0.5f32 {
+            return unit
+        }
+    }
+    n
+}
+
+priv fn gnma_safe_normalize(v: math.Vec3) -> math.Vec3 {
+    let l2 = v.length_sq()
+    if l2 > 1.0e-16f32 {
+        v.scale(1.0f32 / l2.sqrt())
+    } else {
+        math.Vec3.ZERO
+    }
+}
+
+priv fn gnma_qmul(a: math.Vec4, b: math.Vec4) -> math.Vec4 {
+    math.Vec4.new(
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    )
+}
+
+priv fn gnma_qconj(q: math.Vec4) -> math.Vec4 {
+    math.Vec4.new(-q.x, -q.y, -q.z, q.w)
+}
+
+priv fn gnma_qrot(q: math.Vec4, v: math.Vec3) -> math.Vec3 {
+    let u = math.Vec3.new(q.x, q.y, q.z)
+    v.add(u.cross(u.cross(v).add(v.scale(q.w))).scale(2.0f32))
+}
+
+priv fn gnma_quat_from_mat(m: math.Mat4) -> math.Vec4 {
+    let raw_x = math.Vec3.new(m.x_axis.x, m.x_axis.y, m.x_axis.z)
+    let raw_y = math.Vec3.new(m.y_axis.x, m.y_axis.y, m.y_axis.z)
+    let raw_z = math.Vec3.new(m.z_axis.x, m.z_axis.y, m.z_axis.z)
+    let x = gnma_safe_normalize(raw_x)
+    if x.length_sq() < 0.5f32 {
+        return math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    }
+    let y = gnma_safe_normalize(raw_y.sub(x.scale(x.dot(raw_y))))
+    if y.length_sq() < 0.5f32 {
+        return math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    }
+    let z0 = gnma_safe_normalize(raw_z.sub(x.scale(x.dot(raw_z))).sub(y.scale(y.dot(raw_z))))
+    if z0.length_sq() < 0.5f32 {
+        return math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    }
+    let z = if x.cross(y).dot(z0) < 0.0f32 { z0.neg() } else { z0 }
+
+    let tr = x.x + y.y + z.z
+    let q = if tr > 0.0f32 {
+        let s = std.f32.max(tr + 1.0f32, 1.0e-8f32).sqrt() * 2.0f32
+        math.Vec4.new((y.z - z.y) / s, (z.x - x.z) / s, (x.y - y.x) / s, 0.25f32 * s)
+    } else if x.x > y.y && x.x > z.z {
+        let s = std.f32.max(1.0f32 + x.x - y.y - z.z, 1.0e-8f32).sqrt() * 2.0f32
+        math.Vec4.new(0.25f32 * s, (y.x + x.y) / s, (z.x + x.z) / s, (y.z - z.y) / s)
+    } else if y.y > z.z {
+        let s = std.f32.max(1.0f32 + y.y - x.x - z.z, 1.0e-8f32).sqrt() * 2.0f32
+        math.Vec4.new((y.x + x.y) / s, 0.25f32 * s, (z.y + y.z) / s, (z.x - x.z) / s)
+    } else {
+        let s = std.f32.max(1.0f32 + z.z - x.x - y.y, 1.0e-8f32).sqrt() * 2.0f32
+        math.Vec4.new((z.x + x.z) / s, (z.y + y.z) / s, 0.25f32 * s, (x.y - y.x) / s)
+    }
+    let l = q.length()
+    if l > 1.0e-8f32 {
+        q.scale(1.0f32 / l)
+    } else {
+        math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    }
+}
+
+priv fn gnma_row3(m: math.Mat4) -> math.Vec4 {
+    math.Vec4.new(m.x_axis.w, m.y_axis.w, m.z_axis.w, m.w_axis.w)
+}
+
+priv fn gnma_apply_cpu(
+    slf: Armature,
+    _e: Engine,
+    m: Mesh,
+    weights: ArmatureWeights,
+) -> Result<Mesh, ba_core.Error> {
+    let n = weights.vertex_count
+    let positions = m.positions.clone()
+    let normals = m.normals.clone()
+    let indices = weights.indices.clone()
+    let flat_weights = weights.weights.clone()
+    let counts = weights.counts.clone()
+    if positions.len() != n || normals.len() != n {
+        return ba_core.bail("armature: mesh attribute length mismatch")
+    }
+
+    let normal_mats: Vec<gnma_NormalMat> = Vec.with_capacity(slf.bones.len())
+    let dual_quats: Vec<(math.Vec4, math.Vec4)> = Vec.with_capacity(if slf.dual_quaternion { slf.bones.len() } else { 0u64 })
+    let bi_loop = 0u64
+    while bi_loop < slf.bones.len() {
+        let bone = slf.bones[bi_loop]
+        normal_mats.push(gnma_normal_matrix_precomp(bone))
+        if slf.dual_quaternion {
+            let q = gnma_quat_from_mat(bone)
+            let t = math.Vec3.new(bone.w_axis.x, bone.w_axis.y, bone.w_axis.z)
+            let d = gnma_qmul(math.Vec4.new(t.x * 0.5f32, t.y * 0.5f32, t.z * 0.5f32, 0.0f32), q)
+            dual_quats.push((q, d))
+        }
+        bi_loop += 1u64
+    }
+
+    let out_positions: Vec<math.Vec4> = Vec.with_capacity(n)
+    let out_normals: Vec<math.Vec4> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let p = positions[i].truncate()
+        let nrm = normals[i].truncate()
+        let cnt = std.num.min(counts[i].to_u64(), weights.stride)
+        if cnt == 0u64 {
+            out_positions.push(math.Vec4.new(p.x, p.y, p.z, 1.0f32))
+            out_normals.push(math.Vec4.new(nrm.x, nrm.y, nrm.z, 0.0f32))
+            i += 1u64
+            continue
+        }
+        let base = i * weights.stride
+        let lbs_p = math.Vec3.ZERO
+        let lbs_n = math.Vec3.ZERO
+        let dq_real = math.Vec4.ZERO
+        let dq_dual = math.Vec4.ZERO
+        let q_reference = math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        let has_reference = false
+
+        let k = 0u64
+        while k < cnt {
+            let offset = base + k
+            let bi = indices[offset].to_u64()
+            let weight = flat_weights[offset]
+            if bi >= slf.bones.len() {
+                return ba_core.bail("armature: bone index ${bi} out of range during apply")
+            }
+            let bone = slf.bones[bi]
+            let transformed = bone.mul_vec4(math.Vec4.new(p.x, p.y, p.z, 1.0f32))
+            lbs_p = lbs_p.add(transformed.truncate().scale(weight))
+            lbs_n = lbs_n.add(gnma_normal_apply(normal_mats[bi], nrm).scale(weight))
+
+            if slf.dual_quaternion {
+                let qq = dual_quats[bi].0
+                let t = transformed.truncate().sub(gnma_qrot(qq, p))
+                let dd = gnma_qmul(math.Vec4.new(t.x * 0.5f32, t.y * 0.5f32, t.z * 0.5f32, 0.0f32), qq)
+                if !has_reference {
+                    q_reference = qq
+                    has_reference = true
+                }
+                let aligned_q = qq
+                let aligned_d = dd
+                if q_reference.dot(aligned_q) < 0.0f32 {
+                    aligned_q = aligned_q.neg()
+                    aligned_d = aligned_d.neg()
+                }
+                dq_real = dq_real.add(aligned_q.scale(weight))
+                dq_dual = dq_dual.add(aligned_d.scale(weight))
+            }
+            k += 1u64
+        }
+
+        let out_p = p
+        let out_n = nrm
+        let lbs_norm = gnma_safe_normalize(lbs_n)
+        let fallback_n = if lbs_norm.length_sq() > 0.5f32 { lbs_norm } else { nrm }
+
+        if slf.dual_quaternion {
+            let real_len2 = dq_real.length_sq()
+            if real_len2 > 1.0e-12f32 {
+                let inv_len = 1.0f32 / real_len2.sqrt()
+                let real_part = dq_real.scale(inv_len)
+                let dual_orth = dq_dual.sub(dq_real.scale(dq_real.dot(dq_dual) / real_len2))
+                let dual_part = dual_orth.scale(inv_len)
+                let trans_q = gnma_qmul(dual_part, gnma_qconj(real_part))
+                out_p = gnma_qrot(real_part, p).add(trans_q.truncate().scale(2.0f32))
+                let rotated_n = gnma_safe_normalize(gnma_qrot(real_part, nrm))
+                out_n = if rotated_n.length_sq() > 0.5f32 { rotated_n } else { fallback_n }
+            } else {
+                out_p = lbs_p
+                out_n = fallback_n
+            }
+        } else {
+            out_p = lbs_p
+            out_n = fallback_n
+        }
+
+        out_positions.push(math.Vec4.new(out_p.x, out_p.y, out_p.z, 1.0f32))
+        out_normals.push(math.Vec4.new(out_n.x, out_n.y, out_n.z, 0.0f32))
+        i += 1u64
+    }
+
+    .Ok(Mesh {
+        positions: out_positions
+        normals: out_normals
+        uvs: m.uvs.clone()
+        topology: m.topology.clone()
+        indices: m.indices.clone()
+        face_offsets: m.face_offsets.clone()
+        materials: m.materials.clone()
+        smooth: m.smooth.clone()
+    })
+}
+
+pub struct DeformProgram {
+    priv mesh: Mesh
+    priv basis: Vec<math.Vec4>
+    priv deltas: Vec<math.Vec4>
+    priv indices: Vec<u32>
+    priv weights: Vec<f32>
+    priv counts: Vec<u32>
+    priv mask: Vec<f32>
+    priv stride: u64
+    priv rest: Vec<(math.Mat4, math.Mat4)>
+    priv vertex_count: u64
+    priv bone_count: u64
+    priv required_bones: u64
+    priv shape_count: u64
+    priv dual_quaternion: bool
+}
+
+pub fn Armature.prepare_deform(
+    slf: Armature,
+    e: Engine,
+    mesh: Mesh,
+    deltas: [Vec<math.Vec3>],
+) -> Result<DeformProgram, ba_core.Error> {
+    slf.prepare_deform_masked(e, mesh, deltas, .None)
+}
+
+pub fn Armature.prepare_deform_masked(
+    slf: Armature,
+    e: Engine,
+    mesh: Mesh,
+    deltas: [Vec<math.Vec3>],
+    mask: Option<ba_core.anim.ArmatureMask>,
+) -> Result<DeformProgram, ba_core.Error> {
+    if e.is_recording() {
+        return ba_core.bail("cannot nest prepared deformation graphs")
+    }
+    gnmt_mesh_validate(mesh)?
+    let vertex_count = mesh.positions.len()
+    gnmt_check_size(vertex_count)?
+    let shape_count = deltas.len()
+    if shape_count > 4294967295u64 {
+        return ba_core.bail("armature: too many shape keys")
+    }
+    let total = match ba_core.checked_mul_u64(vertex_count, shape_count) {
+        .Some(v) => v
+        .None => return ba_core.bail("armature: shape key buffer size overflow")
+    }
+    if total > 4294967295u64 {
+        return ba_core.bail("armature: shape key data exceeds GPU index range")
+    }
+    gnmt_check_size(shape_count)?
+    gnmt_check_size(total)?
+    gnma_validate_palette(slf.bones, 0u64)?
+    let flat_deltas: Vec<math.Vec4> = Vec.with_capacity(total)
+    let key = 0u64
+    while key < deltas.len() {
+        let delta = deltas[key]
+        if delta.len() != vertex_count {
+            return ba_core.bail("armature: shape key ${key} has ${delta.len()} deltas, expected ${vertex_count}")
+        }
+        let vertex = 0u64
+        while vertex < delta.len() {
+            let d = delta[vertex]
+            if !d.is_finite() {
+                return ba_core.bail("armature: shape key ${key} delta at vertex ${vertex} is not finite")
+            }
+            flat_deltas.push(math.Vec4.new(d.x, d.y, d.z, 0.0f32))
+            vertex += 1u64
+        }
+        key += 1u64
+    }
+
+    let mesh_store = mesh.clone()
+    let weights = slf.prepare_weights(e, vertex_count)?
+    let mask_out: Vec<f32> = Vec.new()
+    match mask {
+        .Some(mk) => {
+            if mk.weights.len() != vertex_count {
+                return ba_core.bail("invalid armature mask")
+            }
+            let i = 0u64
+            while i < mk.weights.len() {
+                let raw = mk.weights[i]
+                if !raw.is_finite() {
+                    return ba_core.bail("invalid armature mask")
+                }
+                if mk.invert {
+                    mask_out.push(1.0f32 - raw)
+                } else {
+                    mask_out.push(raw)
+                }
+                i += 1u64
+            }
+        }
+        .None => {}
+    }
+    let required_bones = weights.required_bones
+    let bone_count = slf.bones.len()
+    gnma_validate_bones(slf.bones, required_bones)?
+
+    let basis = mesh_store.positions.clone()
+    let indices = weights.indices.clone()
+    let flat_weights = weights.weights.clone()
+    let counts = weights.counts.clone()
+    if !slf.dual_quaternion {
+        let vertex = 0u64
+        while vertex < slf.weights.len() {
+            if counts[vertex] != 0u32 {
+                let influences = slf.weights[vertex]
+                let stride = weights.stride
+                let slot = 0u64
+                let j = 0u64
+                while j < influences.len() && slot < stride {
+                    let w = influences[j].1
+                    if w > 0.0f32 {
+                        flat_weights[vertex * stride + slot] = w
+                        slot += 1u64
+                    }
+                    j += 1u64
+                }
+            }
+            vertex += 1u64
+        }
+    }
+
+    .Ok(DeformProgram {
+        mesh: mesh_store
+        basis: basis
+        deltas: flat_deltas
+        indices: indices
+        weights: flat_weights
+        counts: counts
+        mask: mask_out
+        stride: weights.stride
+        rest: Vec.new<(math.Mat4, math.Mat4)>()
+        vertex_count: vertex_count
+        bone_count: bone_count
+        required_bones: required_bones
+        shape_count: shape_count
+        dual_quaternion: slf.dual_quaternion
+    })
+}
+
+priv fn gnma_validate_palette(bones: [math.Mat4], required: u64) -> Result<(), ba_core.Error> {
+    gnma_validate_bones(bones, required)?
+    let i = 0u64
+    while i < bones.len() {
+        let diff = gnma_row3(bones[i]).sub(math.Vec4.W).abs()
+        let maxd = std.f32.max(std.f32.max(diff.x, diff.y), std.f32.max(diff.z, diff.w))
+        if !(maxd <= 1.0e-5f32) {
+            return ba_core.bail("armature requires affine transforms")
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn gnma_pack(
+    bones: [math.Mat4],
+    rest: [(math.Mat4, math.Mat4)],
+    pre: math.Mat4,
+    post: math.Mat4,
+) -> Vec<math.Mat4> {
+    let packed: Vec<math.Mat4> = Vec.with_capacity(bones.len() + 2u64)
+    let i = 0u64
+    while i < bones.len() {
+        let m = bones[i]
+        let base = if i < rest.len() { rest[i].0 } else { math.Mat4.IDENTITY }
+        let inverse = if i < rest.len() { rest[i].1 } else { math.Mat4.IDENTITY }
+        let posed = m.mul(base)
+        let y = posed.y_axis.truncate().normalize_or_zero()
+        let z = posed.x_axis.truncate().cross(y).normalize_or_zero()
+        let x = y.cross(z)
+        let rigid = math.Mat4.from_cols(x.extend(0.0f32), y.extend(0.0f32), z.extend(0.0f32), math.Vec4.W).mul(inverse)
+        let q0 = gnma_quat_from_mat(rigid)
+        let q = if q0.w < 0.0f32 { q0.neg() } else { q0 }
+        packed.push(math.Mat4.from_cols(
+            math.Vec4.new(m.x_axis.x, m.x_axis.y, m.x_axis.z, q.x),
+            math.Vec4.new(m.y_axis.x, m.y_axis.y, m.y_axis.z, q.y),
+            math.Vec4.new(m.z_axis.x, m.z_axis.y, m.z_axis.z, q.z),
+            math.Vec4.new(m.w_axis.x, m.w_axis.y, m.w_axis.z, q.w),
+        ))
+        i += 1u64
+    }
+    packed.push(pre)
+    packed.push(post)
+    packed
+}
+
+pub fn DeformProgram.bind_rest(mut slf: DeformProgram, rest: [math.Mat4]) {
+    if slf.dual_quaternion {
+        slf.rest.clear()
+        let i = 0u64
+        while i < rest.len() {
+            let m = rest[i]
+            let inv = match ba_core.mat4_try_inverse(m) {
+                .Some(v) => v
+                .None => math.Mat4.IDENTITY
+            }
+            slf.rest.push((m, inv))
+            i += 1u64
+        }
+    }
+}
+
+pub fn DeformProgram.run(
+    slf: DeformProgram,
+    e: Engine,
+    bones: [math.Mat4],
+    coefficients: [f32],
+) -> Result<Mesh, ba_core.Error> {
+    slf.run_in_space(e, bones, coefficients, math.Mat4.IDENTITY, math.Mat4.IDENTITY)
+}
+
+pub fn DeformProgram.run_in_space(
+    slf: DeformProgram,
+    e: Engine,
+    bones: [math.Mat4],
+    coefficients: [f32],
+    pre: math.Mat4,
+    post: math.Mat4,
+) -> Result<Mesh, ba_core.Error> {
+    if e.is_recording() {
+        return ba_core.bail("cannot submit deformation during graph recording")
+    }
+    if bones.len() != slf.bone_count {
+        return ba_core.bail("armature: deform program expects ${slf.bone_count} bone matrices, got ${bones.len()}")
+    }
+    gnma_validate_palette(bones, slf.required_bones)?
+    if !(pre.is_finite() && post.is_finite()) {
+        return ba_core.bail("nonfinite armature space")
+    }
+    if coefficients.len() != slf.shape_count {
+        return ba_core.bail("armature: deform program expects ${slf.shape_count} shape coefficients, got ${coefficients.len()}")
+    }
+    let ci = 0u64
+    while ci < coefficients.len() {
+        if !coefficients[ci].is_finite() {
+            return ba_core.bail("armature: shape coefficient ${ci} is not finite")
+        }
+        ci += 1u64
+    }
+
+    let run_bones: Vec<math.Mat4> = if slf.dual_quaternion {
+        gnma_pack(bones, slf.rest, pre, post)
+    } else {
+        bones.to_vec()
+    }
+    let has_spaces = !slf.dual_quaternion
+    gnma_run_cpu(
+        slf.mesh,
+        slf.basis,
+        slf.deltas,
+        slf.indices,
+        slf.weights,
+        slf.counts,
+        slf.mask,
+        slf.stride,
+        run_bones,
+        coefficients,
+        has_spaces,
+        pre,
+        post,
+    )
+}
+
+priv fn gnma_transform_point(m: math.Mat4, p: math.Vec3) -> math.Vec3 {
+    let linear = math.Vec3.ZERO
+        .add(m.x_axis.truncate().scale(p.x))
+        .add(m.y_axis.truncate().scale(p.y))
+    linear.add(m.z_axis.truncate().scale(p.z)).add(m.w_axis.truncate())
+}
+
+priv fn gnma_run_cpu(
+    plan_mesh: Mesh,
+    basis: [math.Vec4],
+    deltas: [math.Vec4],
+    indices: [u32],
+    weights: [f32],
+    counts: [u32],
+    mask: [f32],
+    stride: u64,
+    bones: [math.Mat4],
+    coefficients: [f32],
+    has_spaces: bool,
+    pre: math.Mat4,
+    post: math.Mat4,
+) -> Result<Mesh, ba_core.Error> {
+    let n = basis.len()
+    if !mask.is_empty() && mask.len() != n {
+        return ba_core.bail("armature: prepared mask length ${mask.len()} does not match vertex count ${n}")
+    }
+    let out_positions: Vec<math.Vec4> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let p = basis[i].truncate()
+        let key = 0u64
+        while key < coefficients.len() {
+            let d = deltas[key * n + i].truncate()
+            p = p.add(d.scale(coefficients[key]))
+            key += 1u64
+        }
+        let rest_p = p
+        let cnt = std.num.min(counts[i].to_u64(), stride)
+        let armature_weight = if i < mask.len() { mask[i] } else { 1.0f32 }
+        let base = i * stride
+        if has_spaces {
+            if armature_weight != 0.0f32 {
+                let co = gnma_transform_point(pre, p)
+                let delta = math.Vec3.ZERO
+                let contrib = 0.0f32
+                let offset = base
+                while offset < base + cnt {
+                    let weight = weights[offset]
+                    let bone = bones[indices[offset].to_u64()]
+                    delta = delta.add(gnma_transform_point(bone, co).sub(co).scale(weight))
+                    contrib += weight
+                    offset += 1u64
+                }
+                let co2 = if contrib > 1.0e-4f32 {
+                    co.add(delta.scale(armature_weight / contrib))
+                } else {
+                    co
+                }
+                p = gnma_transform_point(post, co2)
+            }
+        } else if cnt > 0u64 && armature_weight != 0.0f32 {
+            let lbs_p = math.Vec3.ZERO
+            let dq_real = math.Vec4.ZERO
+            let dq_dual = math.Vec4.ZERO
+            p = bones[bones.len() - 2u64].transform_point3(p)
+            let k = 0u64
+            while k < cnt {
+                let offset = base + k
+                let bi = indices[offset].to_u64()
+                let weight = weights[offset]
+                let bone = bones[bi]
+                let transformed = bone.mul_vec4(math.Vec4.new(p.x, p.y, p.z, 1.0f32))
+                lbs_p = lbs_p.add(transformed.truncate().scale(weight))
+                let q = gnma_row3(bone)
+                let t = transformed.truncate().sub(gnma_qrot(q, p))
+                let d = gnma_qmul(math.Vec4.new(t.x * 0.5f32, t.y * 0.5f32, t.z * 0.5f32, 0.0f32), q)
+                let signed = if dq_real.dot(q) < 0.0f32 { -weight } else { weight }
+                dq_real = dq_real.add(q.scale(signed))
+                dq_dual = dq_dual.add(d.scale(signed))
+                k += 1u64
+            }
+            let real_len2 = dq_real.length_sq()
+            if real_len2 > 1.0e-12f32 {
+                let inv_len = 1.0f32 / real_len2.sqrt()
+                let real_part = dq_real.scale(inv_len)
+                let dual_orth = dq_dual.sub(dq_real.scale(dq_real.dot(dq_dual) / real_len2))
+                let dual_part = dual_orth.scale(inv_len)
+                let trans_q = gnma_qmul(dual_part, gnma_qconj(real_part))
+                p = gnma_qrot(real_part, p).add(trans_q.truncate().scale(2.0f32))
+            } else {
+                p = lbs_p
+            }
+            p = bones[bones.len() - 1u64].transform_point3(p)
+            if armature_weight != 1.0f32 {
+                p = rest_p.add(p.sub(rest_p).scale(armature_weight))
+            }
+        }
+        out_positions.push(math.Vec4.new(p.x, p.y, p.z, 1.0f32))
+        i += 1u64
+    }
+    gnmt_mesh_with_positions(plan_mesh, out_positions)
+}

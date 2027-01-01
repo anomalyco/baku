@@ -1,0 +1,2054 @@
+
+namespace ba_core.blend_bridge.bevel_construct
+
+// Per-vertex setup, offset clamping and the BM_mesh_bevel driver with the
+// modifier's edge tagging.
+
+@derive(Copy)
+priv struct ProfilePt {
+    x: f32,
+    y: f32,
+    h1: u8,
+    h2: u8,
+    h1_loc: [f32; 2],
+    h2_loc: [f32; 2],
+}
+
+priv struct BcCall {
+    j: u64,
+    sucs: Vec<u32>,
+    next_suc: u64,
+    bestj: u64,
+    save_path: Vec<u32>,
+}
+
+priv fn forward_diff_bezier(q0: f32, q1: f32, q2: f32, q3: f32, it: u64) -> Vec<f32> {
+    let f1 = it.to_f32()
+    let rt0 = q0
+    let rt1 = 3.0f32 * (q1 - q0) / f1
+    let f2 = f1 * f1
+    let rt2 = 3.0f32 * (q0 - 2.0f32 * q1 + q2) / f2
+    let f3 = f2 * f1
+    let rt3 = (q3 - q0 + 3.0f32 * (q1 - q2)) / f3
+    let a0 = rt0
+    let a1 = rt1 + rt2 + rt3
+    let a2 = 2.0f32 * rt2 + 6.0f32 * rt3
+    let a3 = 6.0f32 * rt3
+    let out = Vec.with_capacity<f32>(it + 1u64)
+    let step = 0u64
+    while step <= it {
+        out.push(a0)
+        a0 = a0 + a1
+        a1 = a1 + a2
+        a2 = a2 + a3
+        step += 1u64
+    }
+    out
+}
+
+priv fn calc_path_handles(mut path: [ProfilePt]) {
+    let n = path.len()
+    let i = 0u64
+    while i < n {
+        let p = path[i]
+        if p.h1 == 0u8 && p.h2 == 0u8 {
+            i += 1u64
+            continue
+        }
+        let pt = [p.x, p.y]
+        let prev = if i == 0u64 {
+            [2.0f32 * pt[0] - path[1u64].x, 2.0f32 * pt[1u64] - path[1u64].y]
+        } else {
+            [path[i - 1u64].x, path[i - 1u64].y]
+        }
+        let next = if i + 1u64 == n {
+            [2.0f32 * pt[0] - path[n - 2u64].x, 2.0f32 * pt[1u64] - path[n - 2u64].y]
+        } else {
+            [path[i + 1u64].x, path[i + 1u64].y]
+        }
+        let da = [pt[0] - prev[0], pt[1] - prev[1]]
+        let db = [next[0] - pt[0], next[1] - pt[1]]
+        let len_a = std.f32.sqrt(da[0] * da[0] + da[1] * da[1])
+        let len_b = std.f32.sqrt(db[0] * db[0] + db[1] * db[1])
+        let la_norm = if len_a == 0.0f32 { 1.0f32 } else { len_a }
+        let lb_norm = if len_b == 0.0f32 { 1.0f32 } else { len_b }
+        if p.h1 == 1u8 || p.h2 == 1u8 {
+            let tvec = [db[0] / lb_norm + da[0] / la_norm, db[1] / lb_norm + da[1] / la_norm]
+            let len = std.f32.sqrt(tvec[0] * tvec[0] + tvec[1] * tvec[1]) * 2.5614f32
+            if len != 0.0f32 {
+                if p.h1 == 1u8 {
+                    let la = la_norm / len
+                    path[i].h1_loc = [pt[0] - la * tvec[0], pt[1] - la * tvec[1]]
+                }
+                if p.h2 == 1u8 {
+                    let lb = lb_norm / len
+                    path[i].h2_loc = [pt[0] + lb * tvec[0], pt[1] + lb * tvec[1]]
+                }
+            }
+        }
+        if p.h1 == 2u8 {
+            path[i].h1_loc = [pt[0] - da[0] / 3.0f32, pt[1] - da[1] / 3.0f32]
+        }
+        if p.h2 == 2u8 {
+            path[i].h2_loc = [pt[0] + db[0] / 3.0f32, pt[1] + db[1] / 3.0f32]
+        }
+        i += 1u64
+    }
+}
+
+priv fn angle_v2(a: [f32; 2], b: [f32; 2]) -> f32 {
+    let la = std.f32.sqrt(a[0] * a[0] + a[1] * a[1])
+    let lb = std.f32.sqrt(b[0] * b[0] + b[1] * b[1])
+    if la == 0.0f32 || lb == 0.0f32 {
+        return 0.0f32
+    }
+    let na = [a[0] / la, a[1] / la]
+    let nb = [b[0] / lb, b[1] / lb]
+    std.f32.acos(std.f32.clamp(na[0] * nb[0] + na[1] * nb[1], -1.0f32, 1.0f32))
+}
+
+priv fn create_profile_samples(
+    mut path: [ProfilePt],
+    n_segments: u64,
+    sample_straight: bool,
+) -> Vec<[f32; 2]> {
+    let totedges = path.len() - 1u64
+    calc_path_handles(mut path)
+    let curve_sorted = Vec.with_capacity<(u64, f32)>(totedges)
+    let ci = 0u64
+    while ci < totedges {
+        let s_v = [path[ci].h2_loc[0] - path[ci].x, path[ci].h2_loc[1] - path[ci].y]
+        let e_v = [
+            path[ci + 1u64].x - path[ci + 1u64].h1_loc[0],
+            path[ci + 1u64].y - path[ci + 1u64].h1_loc[1],
+        ]
+        curve_sorted.push((ci, angle_v2(s_v, e_v)))
+        ci += 1u64
+    }
+    curve_sorted.sort_by { a, b => ba_core.cmp_f32(b.1, a.1) }
+
+    let n_samples = Vec.filled<u64>(totedges, 0u64)
+    let n_left = if n_segments >= totedges {
+        if sample_straight {
+            let n_common = n_segments / totedges
+            let si = 0u64
+            while si < totedges {
+                n_samples[si] = n_common
+                si += 1u64
+            }
+            n_segments % totedges
+        } else {
+            let n_curved = 0u64
+            let ci2 = 0u64
+            while ci2 < totedges {
+                if path[ci2].h2 != 2u8 || path[ci2 + 1u64].h1 != 2u8 {
+                    n_curved += 1u64
+                }
+                ci2 += 1u64
+            }
+            let curved_count = if n_curved == 0u64 { totedges } else { n_curved }
+            let left = n_segments - (totedges - curved_count)
+            let n_common = left / curved_count
+            if n_common > 0u64 {
+                let si2 = 0u64
+                while si2 < totedges {
+                    let is_curved = path[si2].h2 != 2u8 || path[si2 + 1u64].h1 != 2u8
+                    if is_curved || curved_count == totedges {
+                        n_samples[si2] = n_samples[si2] + n_common
+                    } else {
+                        n_samples[si2] = 1u64
+                    }
+                    si2 += 1u64
+                }
+            }
+            left - n_common * curved_count
+        }
+    } else {
+        n_segments
+    }
+    let take_count = if n_left < curve_sorted.len() { n_left } else { curve_sorted.len() }
+    let ti = 0u64
+    while ti < take_count {
+        let edge_idx = curve_sorted[ti].0
+        n_samples[edge_idx] = n_samples[edge_idx] + 1u64
+        ti += 1u64
+    }
+
+    let out = Vec.filled<[f32; 2]>(n_segments + 1u64, [0.0f32, 0.0f32])
+    let i_sample = 0u64
+    let ei = 0u64
+    while ei < totedges {
+        let ns = n_samples[ei]
+        if ns > 0u64 {
+            let xs = forward_diff_bezier(
+                path[ei].x,
+                path[ei].h2_loc[0],
+                path[ei + 1u64].h1_loc[0],
+                path[ei + 1u64].x,
+                ns,
+            )
+            let ys = forward_diff_bezier(
+                path[ei].y,
+                path[ei].h2_loc[1],
+                path[ei + 1u64].h1_loc[1],
+                path[ei + 1u64].y,
+                ns,
+            )
+            let k = 0u64
+            while k <= ns {
+                out[i_sample + k] = [xs[k], ys[k]]
+                k += 1u64
+            }
+            i_sample += ns
+        }
+        ei += 1u64
+    }
+    out
+}
+
+priv fn dist2(a: [f32; 2], b: [f32; 2]) -> f32 {
+    let dx = b[0] - a[0]
+    let dy = b[1] - a[1]
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+priv fn sample_curve_profile(
+    cp: ba_blend.Value,
+    n_segments: u64,
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    let raw_path_len = cp.int("path_len")
+    if raw_path_len < 0i64 {
+        return .None
+    }
+    let path_len = raw_path_len.to_u64()
+    if path_len < 2u64 || n_segments == 0u64 {
+        return .None
+    }
+    let pts_raw = cp.array("path")
+    if pts_raw.len() < path_len {
+        return .None
+    }
+    let path = Vec.with_capacity<ProfilePt>(path_len)
+    let pi = 0u64
+    while pi < path_len {
+        let pt = pts_raw[pi]
+        let x = pt.float("x")
+        let y = pt.float("y")
+        let h1 = pt.int("h1").to_u8()
+        let h2 = pt.int("h2").to_u8()
+        let h1_loc = pt.floats2("h1_loc")
+        let h2_loc = pt.floats2("h2_loc")
+        if !std.f32.is_finite(x)
+            || !std.f32.is_finite(y)
+            || !std.f32.is_finite(h1_loc[0])
+            || !std.f32.is_finite(h1_loc[1])
+            || !std.f32.is_finite(h2_loc[0])
+            || !std.f32.is_finite(h2_loc[1])
+        {
+            return .None
+        }
+        path.push(ProfilePt {
+            x: x,
+            y: y,
+            h1: h1,
+            h2: h2,
+            h1_loc: h1_loc,
+            h2_loc: h2_loc,
+        })
+        pi += 1u64
+    }
+    let flag = cp.int("flag")
+    let even_lengths = (flag & 8i64) != 0i64
+    let straight_edges = (flag & 4i64) != 0i64
+    let pts = Vec.new<[f32; 2]>()
+    if even_lengths {
+        // PROF_TABLE_MAX = 512 in curveprofile.cc:29.
+        let n_table_raw = (path_len - 1u64) * 16u64 + 1u64
+        let n_table = if n_table_raw < 1u64 {
+            1u64
+        } else if n_table_raw > 512u64 {
+            512u64
+        } else {
+            n_table_raw
+        }
+        let table = if n_table > 1u64 {
+            create_profile_samples(mut path, n_table - 1u64, false)
+        } else {
+            Vec.filled<[f32; 2]>(2u64, [0.0f32, 1.0f32])
+        }
+        table[n_table - 1u64] = [0.0f32, 1.0f32]
+        let total_len = 0.0f32
+        let di = 0u64
+        while di < n_table - 1u64 {
+            total_len = total_len + dist2(table[di], table[di + 1u64])
+            di += 1u64
+        }
+        let seg_len = total_len / n_segments.to_f32()
+        let out = Vec.filled<[f32; 2]>(n_segments + 1u64, [0.0f32, 0.0f32])
+        out[0u64] = table[0u64]
+        out[n_segments] = table[n_table - 1u64]
+        if total_len > 0.0f32 {
+            let d_next = dist2(table[0u64], table[1u64])
+            let d_prev = 0.0f32
+            let i_tab = 0u64
+            let seg_left = seg_len
+            let item_i = 1u64
+            while item_i < n_segments {
+                while d_next < seg_left && i_tab + 2u64 < n_table {
+                    seg_left = seg_left - d_next
+                    i_tab += 1u64
+                    d_next = dist2(table[i_tab], table[i_tab + 1u64])
+                    d_prev = 0.0f32
+                }
+                let denom = d_prev + d_next
+                let fac = if denom > 0.0f32 {
+                    std.f32.clamp((d_prev + seg_left) / denom, 0.0f32, 1.0f32)
+                } else {
+                    0.0f32
+                }
+                out[item_i] = [
+                    table[i_tab][0] + (table[i_tab + 1u64][0] - table[i_tab][0]) * fac,
+                    table[i_tab][1] + (table[i_tab + 1u64][1] - table[i_tab][1]) * fac,
+                ]
+                d_next = d_next - seg_left
+                d_prev = d_prev + seg_left
+                seg_left = seg_len
+                item_i += 1u64
+            }
+        }
+        let oi = 0u64
+        while oi < out.len() {
+            pts.push(out[oi])
+            oi += 1u64
+        }
+    } else {
+        let sampled = create_profile_samples(mut path, n_segments, straight_edges)
+        let oi2 = 0u64
+        while oi2 < sampled.len() {
+            pts.push(sampled[oi2])
+            oi2 += 1u64
+        }
+    }
+    let xvals = Vec.with_capacity<f64>(n_segments + 1u64)
+    let yvals = Vec.with_capacity<f64>(n_segments + 1u64)
+    let pi2 = 0u64
+    while pi2 < pts.len() {
+        let p = pts[pi2]
+        xvals.push(p[1].to_f64())
+        yvals.push(p[0].to_f64())
+        pi2 += 1u64
+    }
+    .Some((xvals, yvals))
+}
+
+priv fn next_power_of_two_u64(x: u64) -> u64 {
+    if x <= 1u64 {
+        return 1u64
+    }
+    let n = x - 1u64
+    n = n | (n >> 32u32)
+    n = n | (n >> 16u32)
+    n = n | (n >> 8u32)
+    n = n | (n >> 4u32)
+    n = n | (n >> 2u32)
+    n = n | (n >> 1u32)
+    n + 1u64
+}
+
+pub fn ba_core.blend_bridge.bm_bevel.Params.decode_with_extra(
+    raw: ba_blend.Value,
+    material_slots: u64,
+) -> Option<(ba_core.blend_bridge.bm_bevel.Params, ba_core.blend_bridge.bm_bevel.ExtraParams)> {
+    let flags = raw.int("flags").to_u16()
+    let miter_outer = match raw.int("miter_outer") {
+        0i64 => ba_core.blend_bridge.bm_bevel.Miter.Sharp,
+        1i64 => ba_core.blend_bridge.bm_bevel.Miter.Patch,
+        2i64 => ba_core.blend_bridge.bm_bevel.Miter.Arc,
+        _ => return .None,
+    }
+    let miter_inner = match raw.int("miter_inner") {
+        0i64 => ba_core.blend_bridge.bm_bevel.Miter.Sharp,
+        2i64 => ba_core.blend_bridge.bm_bevel.Miter.Arc,
+        _ => return .None,
+    }
+    let profile_type = raw.int("profile_type")
+    let affect_type = if raw.field("affect_type") is .Some(_) {
+        raw.int("affect_type")
+    } else {
+        1i64
+    }
+    let spread = if raw.field("spread") is .Some(_) {
+        raw.float("spread")
+    } else {
+        0.1f32
+    }
+    let face_str_mode = raw.int("face_str_mode")
+    if (affect_type != 0i64 && affect_type != 1i64)
+        || (profile_type != 0i64 && profile_type != 1i64)
+        || raw.int("vmesh_method") != 0i64
+        || face_str_mode < 0i64
+        || face_str_mode > 3i64
+        || raw.int("edge_flags") != 0i64
+    {
+        return .None
+    }
+    let offset = raw.float("value")
+    let profile = raw.float("profile")
+    let segments = raw.int("res")
+    let offset_ok = offset > 0.0f32 && std.f32.is_finite(offset) && (profile_type == 1i64 || (profile >= 0.0f32 && profile <= 1.0f32))
+    if !offset_ok
+        || segments > 1000i64
+        || !std.f32.is_finite(spread)
+        || !std.f32.is_finite(raw.float("bevel_angle"))
+    {
+        return .None
+    }
+    let lim_flags = raw.int("lim_flags")
+    let use_vgroup = lim_flags == 32i64
+    let affect_vertices = affect_type == 0i64
+    let limit = match lim_flags {
+        0i64 => ba_core.blend_bridge.bm_bevel.Limit.None,
+        8i64 => {
+            if affect_vertices {
+                ba_core.blend_bridge.bm_bevel.Limit.None
+            } else {
+                ba_core.blend_bridge.bm_bevel.Limit.Angle(raw.float("bevel_angle"))
+            }
+        }
+        16i64 | 32i64 => ba_core.blend_bridge.bm_bevel.Limit.Weight,
+        _ => return .None,
+    }
+    if segments < 0i64 {
+        return .None
+    }
+    let seg_raw = segments.to_u64()
+    let seg = if seg_raw < 1u64 { 1u64 } else { seg_raw }
+    let offset_type = match raw.int("val_flags") {
+        0i64 => ba_core.blend_bridge.bm_bevel.OffsetType.Offset,
+        1i64 => ba_core.blend_bridge.bm_bevel.OffsetType.Width,
+        2i64 => ba_core.blend_bridge.bm_bevel.OffsetType.Depth,
+        _ => return .None,
+    }
+    let custom_profile: Option<ba_core.blend_bridge.bm_bevel.CustomSpacing> = .None
+    if profile_type == 1i64 {
+        let cp = match raw.follow("custom_profile") {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if !cp.ty_eq("CurveProfile") {
+            return .None
+        }
+        if seg <= 1u64 {
+            custom_profile = .Some(ba_core.blend_bridge.bm_bevel.CustomSpacing {
+                xvals: Vec.new<f64>(),
+                yvals: Vec.new<f64>(),
+                xvals_2: Vec.new<f64>(),
+                yvals_2: Vec.new<f64>(),
+            })
+        } else {
+            let seg_2_raw = next_power_of_two_u64(seg)
+            let seg_2 = if seg_2_raw < 4u64 { 4u64 } else { seg_2_raw }
+            let first_sample = match sample_curve_profile(cp, seg) {
+                .Some(pair) => pair,
+                .None => return .None,
+            }
+            let xvals = first_sample.0
+            let yvals = first_sample.1
+            let xvals_2 = Vec.new<f64>()
+            let yvals_2 = Vec.new<f64>()
+            if seg_2 == seg {
+                let xk = 0u64
+                while xk < xvals.len() {
+                    xvals_2.push(xvals[xk])
+                    xk += 1u64
+                }
+                let yk = 0u64
+                while yk < yvals.len() {
+                    yvals_2.push(yvals[yk])
+                    yk += 1u64
+                }
+            } else {
+                let second_sample = match sample_curve_profile(cp, seg_2) {
+                    .Some(pair) => pair,
+                    .None => return .None,
+                }
+                let xk2 = 0u64
+                while xk2 < second_sample.0.len() {
+                    xvals_2.push(second_sample.0[xk2])
+                    xk2 += 1u64
+                }
+                let yk2 = 0u64
+                while yk2 < second_sample.1.len() {
+                    yvals_2.push(second_sample.1[yk2])
+                    yk2 += 1u64
+                }
+            }
+            custom_profile = .Some(ba_core.blend_bridge.bm_bevel.CustomSpacing {
+                xvals: xvals,
+                yvals: yvals,
+                xvals_2: xvals_2,
+                yvals_2: yvals_2,
+            })
+        }
+    }
+    if material_slots > 2147483647u64 {
+        return .None
+    }
+    let max_mat = material_slots.to_i32() - 1i32
+    let mut_mat = raw.int("mat").to_i32()
+    let mat_nr = if mut_mat < -1i32 {
+        -1i32
+    } else if mut_mat > max_mat {
+        max_mat
+    } else {
+        mut_mat
+    }
+    let vgroup_name = if use_vgroup { raw.string("defgrp_name") } else { "" }
+    return .Some((
+        ba_core.blend_bridge.bm_bevel.Params {
+            offset: raw.float("value"),
+            offset_type: offset_type,
+            seg: seg,
+            profile: raw.float("profile"),
+            limit: limit,
+            limit_offset: (flags & 8192u16) == 0u16,
+            loop_slide: (flags & 16384u16) == 0u16,
+            mat_nr: mat_nr,
+            miter_outer: miter_outer,
+            miter_inner: miter_inner,
+            spread: spread,
+        },
+        ba_core.blend_bridge.bm_bevel.ExtraParams {
+            custom_profile: custom_profile,
+            harden_normals: (flags & 32768u16) != 0u16,
+            affect_vertices: affect_vertices,
+            face_str_mode: face_str_mode.to_u8(),
+            use_vgroup: use_vgroup,
+            vgroup_name: vgroup_name,
+            invert_vgroup: (flags & 4u16) != 0u16,
+            vert_weights: .None,
+        },
+    ))
+}
+
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.edge_face_angle(
+    s: ba_core.blend_bridge.bm_bevel.Bevel,
+    e: ba_core.blend_bridge.bm_bevel.EdgeHalf,
+) -> f32 {
+    if e.fprev != ba_core.blend_bridge.bm_bevel.NIL && e.fnext != ba_core.blend_bridge.bm_bevel.NIL {
+        std.f32.PI - ba_core.blend_bridge.bm_bevel.angle_normalized(s.fno(e.fprev), s.fno(e.fnext))
+    } else {
+        0.0f32
+    }
+}
+
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.contig_ldata_across_edge(
+    s: ba_core.blend_bridge.bm_bevel.Bevel,
+    e: u32,
+    f1: u32,
+    f2: u32,
+) -> bool {
+    if s.bm.uv.len() == 0u64 {
+        return true
+    }
+    let loops = s.bm.loops_of_edge(e)
+    if loops.len() != 2u64 {
+        return false
+    }
+    let lef1 = loops[0u64]
+    let lef2 = loops[1u64]
+    if s.bm.loops.items[lef1.to_u64()].f == f2 {
+        let tmp = lef1
+        lef1 = lef2
+        lef2 = tmp
+    }
+    if s.bm.loops.items[lef1.to_u64()].f != f1 || s.bm.loops.items[lef2.to_u64()].f != f2 {
+        return false
+    }
+    if s.bm.loops.items[lef1.to_u64()].v == s.bm.loops.items[lef2.to_u64()].v {
+        return false
+    }
+    let next2 = s.bm.loops.items[lef2.to_u64()].next
+    let next1 = s.bm.loops.items[lef1.to_u64()].next
+    let li = 0u64
+    while li < s.bm.uv.len() {
+        let layer = s.bm.uv[li]
+        let a1 = layer[lef1.to_u64()]
+        let b1 = layer[next2.to_u64()]
+        let d0 = a1[0] - b1[0]
+        let d1 = a1[1] - b1[1]
+        if !(d0 * d0 + d1 * d1 < 0.00001f32) {
+            return false
+        }
+        let a2 = layer[next1.to_u64()]
+        let b2 = layer[lef2.to_u64()]
+        let e0 = a2[0] - b2[0]
+        let e1 = a2[1] - b2[1]
+        if !(e0 * e0 + e1 * e1 < 0.00001f32) {
+            return false
+        }
+        li += 1u64
+    }
+    true
+}
+
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.math_layer_info_init(mut s: ba_core.blend_bridge.bm_bevel.Bevel) {
+    if s.bm.uv.len() == 0u64 || s.p.seg % 2u64 == 0u64 {
+        return
+    }
+    let totface = s.bm.faces.len()
+    let face_component = Vec.filled<u32>(totface, 4294967295u32)
+    let in_stack = Vec.filled<bool>(totface, false)
+    let current = 0u32
+    let f = 0u64
+    while f < totface {
+        if face_component[f] != 4294967295u32 || in_stack[f] {
+            f += 1u64
+            continue
+        }
+        let stack = Vec.new<u32>()
+        stack.push(f.to_u32())
+        in_stack[f] = true
+        while stack.len() > 0u64 {
+            let bmf = match stack.try_pop() {
+                .Some(v) => v,
+                .None => break,
+            }
+            in_stack[bmf.to_u64()] = false
+            if face_component[bmf.to_u64()] != 4294967295u32 {
+                continue
+            }
+            face_component[bmf.to_u64()] = current
+            let f_loops = s.bm.loops_of_face(bmf)
+            let fli = 0u64
+            while fli < f_loops.len() {
+                let l = f_loops[fli]
+                let bme = s.bm.loops.items[l.to_u64()].e
+                let e_loops = s.bm.loops_of_edge(bme)
+                let eli = 0u64
+                while eli < e_loops.len() {
+                    let lo = e_loops[eli]
+                    let other = s.bm.loops.items[lo.to_u64()].f
+                    if other != bmf
+                        && face_component[other.to_u64()] == 4294967295u32
+                        && !in_stack[other.to_u64()]
+                    {
+                        if s.contig_ldata_across_edge(bme, bmf, other) {
+                            stack.push(other)
+                            in_stack[other.to_u64()] = true
+                        }
+                    }
+                    eli += 1u64
+                }
+                fli += 1u64
+            }
+        }
+        current = current + 1u32
+        f += 1u64
+    }
+    if current > 1u32 {
+        let top_z = -1.0e30f32
+        let top = 0u32
+        let bot_z = 1.0e30f32
+        let bot = 0u32
+        let fi = 0u64
+        while fi < totface {
+            let component = face_component[fi]
+            let fz = s.face_center_bounds(fi.to_u32())[2]
+            if fz > top_z {
+                top_z = fz
+                top = component
+            }
+            if fz < bot_z {
+                bot_z = fz
+                bot = component
+            }
+            fi += 1u64
+        }
+        let first = face_component[0u64]
+        if first != top {
+            let si = 0u64
+            while si < face_component.len() {
+                let c = face_component[si]
+                if c == first {
+                    face_component[si] = top
+                } else if c == top {
+                    face_component[si] = first
+                }
+                si += 1u64
+            }
+        }
+        if bot != top {
+            if bot == 0u32 {
+                bot = top
+            }
+            let second = face_component[1u64]
+            if second != bot {
+                let si2 = 0u64
+                while si2 < face_component.len() {
+                    let c = face_component[si2]
+                    if c == second {
+                        face_component[si2] = bot
+                    } else if c == bot {
+                        face_component[si2] = second
+                    }
+                    si2 += 1u64
+                }
+            }
+        }
+    }
+    s.face_component = face_component
+}
+
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.edges_face_connected_at_vert(
+    s: ba_core.blend_bridge.bm_bevel.Bevel,
+    bme1: u32,
+    bme2: u32,
+) -> bool {
+    let loops = s.bm.loops_of_edge(bme1)
+    let li = 0u64
+    while li < loops.len() {
+        let l = loops[li]
+        let lp_prev = s.bm.loops.items[l.to_u64()].prev
+        let lp_next = s.bm.loops.items[l.to_u64()].next
+        if s.bm.loops.items[lp_prev.to_u64()].e == bme2
+            || s.bm.loops.items[lp_next.to_u64()].e == bme2
+        {
+            return true
+        }
+        li += 1u64
+    }
+    false
+}
+
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.spend(
+    mut s: ba_core.blend_bridge.bm_bevel.Bevel,
+    cost: u64,
+) -> Option<()> {
+    let paid = if cost < s.paid { cost } else { s.paid }
+    s.paid -= paid
+    let rest = cost - paid
+    let charged: Result<(), ba_core.Error> = ba_core.blend_bridge.eval.charge(mut s.remaining, rest)
+    match charged {
+        .Ok(_) => .Some(()),
+        .Err(_) => .None,
+    }
+}
+
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.bevel_edge_order_extend(
+    mut s: ba_core.blend_bridge.bm_bevel.Bevel,
+    v: u32,
+    mut edges: [u32],
+    mut tag: Map<u32, bool>,
+    i: u64,
+) -> Option<u64> {
+    let calls = Vec.new<BcCall>()
+    let has_enter = true
+    let enter_j = i
+    while true {
+        if has_enter {
+            has_enter = false
+            let j = enter_j
+            let sp = s.spend(1u64)
+            if sp is .None {
+                return .None
+            }
+            let bme = edges[j]
+            let sucs = Vec.new<u32>()
+            let loops = s.bm.loops_of_edge(bme)
+            let li = 0u64
+            while li < loops.len() {
+                let l = loops[li]
+                let lp_v = s.bm.loops.items[l.to_u64()].v
+                let lp_prev = s.bm.loops.items[l.to_u64()].prev
+                let lp_next = s.bm.loops.items[l.to_u64()].next
+                let bme2 = if lp_v == v {
+                    s.bm.loops.items[lp_prev.to_u64()].e
+                } else {
+                    s.bm.loops.items[lp_next.to_u64()].e
+                }
+                if !tag.lookup(bme2).unwrap_or(false) {
+                    sucs.push(bme2)
+                }
+                li += 1u64
+            }
+            calls.push(BcCall {
+                j: j,
+                sucs: sucs,
+                next_suc: 0u64,
+                bestj: j,
+                save_path: Vec.new<u32>(),
+            })
+        }
+        if calls.len() == 0u64 {
+            return .None
+        }
+        let ci = calls.len() - 1u64
+        let cj = calls[ci].j
+        let found_next = false
+        let nextbme = 0u32
+        if cj + 1u64 < edges.len() && calls[ci].next_suc < calls[ci].sucs.len() {
+            nextbme = calls[ci].sucs[calls[ci].next_suc]
+            calls[ci].next_suc += 1u64
+            found_next = true
+        }
+        if found_next {
+            edges[cj + 1u64] = nextbme
+            tag.insert(nextbme, true)
+            has_enter = true
+            enter_j = cj + 1u64
+            continue
+        }
+        let done = match calls.try_pop() {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        let dj = done.j
+        let count = if done.bestj >= dj + 1u64 { done.bestj - dj } else { 0u64 }
+        let save_len = done.save_path.len()
+        let n_restore = if count < save_len { count } else { save_len }
+        let rk = 0u64
+        while rk < n_restore {
+            let saved = done.save_path[rk]
+            edges[dj + 1u64 + rk] = saved
+            tag.insert(saved, true)
+            rk += 1u64
+        }
+        let tryj = done.bestj
+        if calls.len() == 0u64 {
+            return .Some(tryj)
+        }
+        let pi = calls.len() - 1u64
+        let pj = calls[pi].j
+        let connected = if tryj == calls[pi].bestj {
+            s.edges_face_connected_at_vert(edges[tryj], edges[0u64])
+        } else {
+            false
+        }
+        if tryj > calls[pi].bestj || connected {
+            calls[pi].bestj = tryj
+            let path = Vec.new<u32>()
+            if tryj >= pj + 1u64 {
+                let q = pj + 1u64
+                while q <= tryj {
+                    path.push(edges[q])
+                    q += 1u64
+                }
+            }
+            calls[pi].save_path = path
+        }
+        if tryj >= pj + 1u64 {
+            let q2 = pj + 1u64
+            while q2 <= tryj {
+                let e = edges[q2]
+                tag.insert(e, false)
+                edges[q2] = ba_core.blend_bridge.bm_bevel.NIL
+                q2 += 1u64
+            }
+        }
+        let sp2 = s.spend(tryj - pj)
+        if sp2 is .None {
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.fast_bevel_edge_order(
+    s: ba_core.blend_bridge.bm_bevel.Bevel,
+    v: u32,
+    mut edges: [u32],
+    mut tag: Map<u32, bool>,
+    disk: [u32],
+) -> bool {
+    let bme = edges[0u64]
+    if s.bm.edges.items[bme.to_u64()].l == ba_core.blend_bridge.bm_bevel.NIL {
+        return false
+    }
+    let _ = v
+    let i = 1u64
+    while i < edges.len() {
+        let num_shared_face = 0u64
+        let first_suc = ba_core.blend_bridge.bm_bevel.NIL
+        let di = 0u64
+        while di < disk.len() {
+            let bme2 = disk[di]
+            if !tag.lookup(bme2).unwrap_or(false) {
+                let loops = s.bm.loops_of_edge(bme2)
+                let li = 0u64
+                while li < loops.len() {
+                    let l = loops[li]
+                    let f = s.bm.loops.items[l.to_u64()].f
+                    if s.bm.face_edge_share_loop(f, bme) != ba_core.blend_bridge.bm_bevel.NIL {
+                        num_shared_face += 1u64
+                        if first_suc == ba_core.blend_bridge.bm_bevel.NIL {
+                            first_suc = bme2
+                        }
+                    }
+                    li += 1u64
+                }
+            }
+            if num_shared_face >= 3u64 {
+                break
+            }
+            di += 1u64
+        }
+        if num_shared_face == 1u64 || (i == 1u64 && num_shared_face == 2u64) {
+            bme = first_suc
+            edges[i] = bme
+            tag.insert(bme, true)
+        } else {
+            let ek = 1u64
+            while ek < i {
+                let e = edges[ek]
+                tag.insert(e, false)
+                edges[ek] = ba_core.blend_bridge.bm_bevel.NIL
+                ek += 1u64
+            }
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.bevel_vert_construct(
+    mut s: ba_core.blend_bridge.bm_bevel.Bevel,
+    v: u32,
+) -> Option<Option<u64>> {
+    let disk = s.bm.edges_of_vert(v)
+    let tag = Map.new<u32, bool>()
+    let nsel = 0u64
+    let tot_edges = 0u64
+    let first_bme = ba_core.blend_bridge.bm_bevel.NIL
+    let di = 0u64
+    while di < disk.len() {
+        let bme = disk[di]
+        let face_count = s.bm.edge_face_count(bme)
+        if s.bm.edges.items[bme.to_u64()].tag {
+            nsel += 1u64
+            if first_bme == ba_core.blend_bridge.bm_bevel.NIL {
+                first_bme = bme
+            }
+        }
+        if face_count == 1u64 {
+            first_bme = bme
+        }
+        if face_count > 0u64 {
+            tot_edges += 1u64
+        } else {
+            // Wire edges need bevel_reattach_wires.
+            return .None
+        }
+        di += 1u64
+    }
+    if first_bme == ba_core.blend_bridge.bm_bevel.NIL {
+        first_bme = s.bm.verts.items[v.to_u64()].e
+    }
+    if nsel == 0u64 && !s.extra.affect_vertices {
+        s.bm.verts.items[v.to_u64()].tag = false
+        return .Some(.None)
+    }
+    let ntot = tot_edges
+    if ntot < 2u64 {
+        return .None
+    }
+    let edges = Vec.filled<u32>(ntot, ba_core.blend_bridge.bm_bevel.NIL)
+    let i = 0u64
+    while true {
+        edges[i] = first_bme
+        tag.insert(first_bme, true)
+        if i == 0u64 && s.fast_bevel_edge_order(v, mut edges, mut tag, disk.view_of()) {
+            break
+        }
+        let ext = match s.bevel_edge_order_extend(v, mut edges, mut tag, i) {
+            .Some(val) => val,
+            .None => return .None,
+        }
+        i = ext + 1u64
+        if i >= ntot {
+            break
+        }
+        first_bme = ba_core.blend_bridge.bm_bevel.NIL
+        let di2 = 0u64
+        while di2 < disk.len() {
+            let bme = disk[di2]
+            if !tag.lookup(bme).unwrap_or(false) {
+                if first_bme == ba_core.blend_bridge.bm_bevel.NIL {
+                    first_bme = bme
+                }
+                if s.bm.edge_face_count(bme) == 1u64 {
+                    first_bme = bme
+                    break
+                }
+            }
+            di2 += 1u64
+        }
+        if first_bme == ba_core.blend_bridge.bm_bevel.NIL {
+            return .None
+        }
+    }
+    let fprev = Vec.filled<u32>(ntot, ba_core.blend_bridge.bm_bevel.NIL)
+    let fnext = Vec.filled<u32>(ntot, ba_core.blend_bridge.bm_bevel.NIL)
+    let fi = 0u64
+    while fi < ntot {
+        let i2 = if fi == ntot - 1u64 { 0u64 } else { fi + 1u64 }
+        if fnext[fi] == ba_core.blend_bridge.bm_bevel.NIL && fprev[i2] == ba_core.blend_bridge.bm_bevel.NIL {
+            let bme = edges[fi]
+            let bme2 = edges[i2]
+            let bestf = ba_core.blend_bridge.bm_bevel.NIL
+            let loops = s.bm.loops_of_edge(bme)
+            let li = 0u64
+            while li < loops.len() {
+                let l = loops[li]
+                let lp_prev = s.bm.loops.items[l.to_u64()].prev
+                let lp_next = s.bm.loops.items[l.to_u64()].next
+                let lp_v = s.bm.loops.items[l.to_u64()].v
+                let lp_f = s.bm.loops.items[l.to_u64()].f
+                if (s.bm.loops.items[lp_prev.to_u64()].e == bme2
+                    || s.bm.loops.items[lp_next.to_u64()].e == bme2)
+                    && (bestf == ba_core.blend_bridge.bm_bevel.NIL || lp_v == v)
+                {
+                    bestf = lp_f
+                }
+                if bestf != ba_core.blend_bridge.bm_bevel.NIL {
+                    fnext[fi] = bestf
+                    fprev[i2] = bestf
+                }
+                li += 1u64
+            }
+        }
+        fi += 1u64
+    }
+    let first = s.eh.len()
+    let ei = 0u64
+    while ei < ntot {
+        let bme = edges[ei]
+        let is_bev = s.bm.edges.items[bme.to_u64()].tag
+        let seg = if is_bev { s.p.seg } else { 0u64 }
+        let ends = s.ends(bme)
+        s.eh.push(ba_core.blend_bridge.bm_bevel.EdgeHalf {
+            next: 0u64,
+            prev: 0u64,
+            e: bme,
+            fprev: fprev[ei],
+            fnext: fnext[ei],
+            leftv: ba_core.blend_bridge.bm_bevel.NONE,
+            rightv: ba_core.blend_bridge.bm_bevel.NONE,
+            profile_index: 0u64,
+            seg: seg,
+            offset_l: 0.0f32,
+            offset_r: 0.0f32,
+            offset_l_spec: 0.0f32,
+            offset_r_spec: 0.0f32,
+            is_bev: is_bev,
+            is_rev: ends[1u64] == v,
+            is_seam: false,
+        })
+        ei += 1u64
+    }
+    if ntot > 1u64 {
+        let ccw_test_sum = 0i32
+        let ci = 0u64
+        while ci < ntot {
+            let f = s.eh[first + ci].fnext
+            if f != ba_core.blend_bridge.bm_bevel.NIL {
+                let la = s.bm.face_edge_share_loop(f, s.eh[first + ci].e)
+                let next_i = (ci + 1u64) % ntot
+                let lb = s.bm.face_edge_share_loop(f, s.eh[first + next_i].e)
+                if la != ba_core.blend_bridge.bm_bevel.NIL && lb != ba_core.blend_bridge.bm_bevel.NIL {
+                    if s.bm.loops.items[lb.to_u64()].next == la {
+                        ccw_test_sum += 1i32
+                    } else {
+                        ccw_test_sum -= 1i32
+                    }
+                }
+            }
+            ci += 1u64
+        }
+        if ccw_test_sum < 0i32 {
+            let si = 0u64
+            while si < ntot / 2u64 {
+                let ia = first + si
+                let ib = first + ntot - si - 1u64
+                std.Vec.swap(mut s.eh, ia, ib)
+                let tmp_a = s.eh[ia].fprev
+                s.eh[ia].fprev = s.eh[ia].fnext
+                s.eh[ia].fnext = tmp_a
+                let tmp_b = s.eh[ib].fprev
+                s.eh[ib].fprev = s.eh[ib].fnext
+                s.eh[ib].fnext = tmp_b
+                si += 1u64
+            }
+            if ntot % 2u64 == 1u64 {
+                let im = first + ntot / 2u64
+                let tmp_m = s.eh[im].fprev
+                s.eh[im].fprev = s.eh[im].fnext
+                s.eh[im].fnext = tmp_m
+            }
+        }
+    }
+    let ui = 0u64
+    while ui < ntot {
+        let at = first + ui
+        s.eh[at].next = first + (ui + 1u64) % ntot
+        s.eh[at].prev = first + (ui + ntot - 1u64) % ntot
+        let e_e = s.eh[at].e
+        let e_is_bev = s.eh[at].is_bev
+        let e_fprev = s.eh[at].fprev
+        let e_fnext = s.eh[at].fnext
+        let spec = 0.0f32
+        if e_is_bev {
+            match s.p.offset_type {
+                .Offset => {
+                    spec = s.p.offset
+                }
+                .Width => {
+                    let angle_half = s.edge_face_angle(s.eh[at]) / 2.0f32
+                    let z = std.f32.abs(std.f32.sin(2.0f32 * angle_half))
+                    if z < ba_core.blend_bridge.bm_bevel.EPSILON {
+                        spec = 0.01f32 * s.p.offset
+                    } else {
+                        spec = s.p.offset / z
+                    }
+                }
+                .Depth => {
+                    let angle_half = s.edge_face_angle(s.eh[at]) / 2.0f32
+                    let z = std.f32.abs(std.f32.cos(angle_half))
+                    if z < ba_core.blend_bridge.bm_bevel.EPSILON {
+                        spec = 0.01f32 * s.p.offset
+                    } else {
+                        spec = s.p.offset / z
+                    }
+                }
+            }
+            match s.p.limit {
+                .Weight => {
+                    spec = spec * s.bm.edges.items[e_e.to_u64()].weight
+                }
+                _ => {}
+            }
+        }
+        let is_seam = if e_fprev != ba_core.blend_bridge.bm_bevel.NIL
+            && e_fnext != ba_core.blend_bridge.bm_bevel.NIL
+        {
+            !s.contig_ldata_across_edge(e_e, e_fprev, e_fnext)
+        } else {
+            true
+        }
+        s.eh[at].offset_l_spec = spec
+        s.eh[at].offset_r_spec = spec
+        s.eh[at].offset_l = spec
+        s.eh[at].offset_r = spec
+        s.eh[at].is_seam = is_seam
+        ui += 1u64
+    }
+    let bv = s.bvs.len()
+    s.bvs.push(ba_core.blend_bridge.bm_bevel.BevVert {
+        v: v,
+        edgecount: ntot,
+        selcount: nsel,
+        any_seam: false,
+        edges: first,
+        vmesh: ba_core.blend_bridge.bm_bevel.VMesh {
+            mesh: Vec.new<ba_core.blend_bridge.bm_bevel.NewVert>(),
+            boundstart: ba_core.blend_bridge.bm_bevel.NONE,
+            count: 0u64,
+            seg: s.p.seg,
+            kind: ba_core.blend_bridge.bm_bevel.MeshKind.None,
+        },
+    })
+    s.vert_hash.insert(v, bv)
+    .Some(.Some(bv))
+}
+
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.angle3(
+    s: ba_core.blend_bridge.bm_bevel.Bevel,
+    a: u32,
+    b: u32,
+    c: u32,
+) -> f32 {
+    let vec1 = ba_core.blend_bridge.bm_bevel.normalized(
+        ba_core.blend_bridge.bm_bevel.sub(s.co(b), s.co(a)),
+    )
+    let vec2 = ba_core.blend_bridge.bm_bevel.normalized(
+        ba_core.blend_bridge.bm_bevel.sub(s.co(b), s.co(c)),
+    )
+    ba_core.blend_bridge.bm_bevel.angle_normalized(vec1, vec2)
+}
+
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.edge_length(
+    s: ba_core.blend_bridge.bm_bevel.Bevel,
+    e: u32,
+) -> f32 {
+    let ends = s.ends(e)
+    let a = ends[0u64]
+    let b = ends[1u64]
+    ba_core.blend_bridge.bm_bevel.dist(s.co(a), s.co(b))
+}
+
+priv fn safe_divide_f32(a: f32, b: f32) -> f32 {
+    if b != 0.0f32 {
+        a / b
+    } else {
+        0.0f32
+    }
+}
+
+priv fn bevel_slide(
+    s: ba_core.blend_bridge.bm_bevel.Bevel,
+    lp_in: u32,
+    th: f32,
+    forward: bool,
+) -> f32 {
+    let lp = lp_in
+    let side_slide = 0.0f32
+    let exterior_angle = 0.0f32
+    let first = true
+    while exterior_angle < 0.0001f32 {
+        if first {
+            exterior_angle = std.f32.PI - th
+            first = false
+        } else if forward {
+            lp = s.bm.loops.items[lp.to_u64()].next
+            let p = s.bm.loops.items[lp.to_u64()].prev
+            let n = s.bm.loops.items[lp.to_u64()].next
+            exterior_angle = exterior_angle
+                + std.f32.PI
+                - s.angle3(
+                    s.bm.loops.items[p.to_u64()].v,
+                    s.bm.loops.items[lp.to_u64()].v,
+                    s.bm.loops.items[n.to_u64()].v,
+                )
+        } else {
+            lp = s.bm.loops.items[lp.to_u64()].prev
+            let n = s.bm.loops.items[lp.to_u64()].next
+            let nn = s.bm.loops.items[n.to_u64()].next
+            exterior_angle = exterior_angle
+                + std.f32.PI
+                - s.angle3(
+                    s.bm.loops.items[lp.to_u64()].v,
+                    s.bm.loops.items[n.to_u64()].v,
+                    s.bm.loops.items[nn.to_u64()].v,
+                )
+        }
+        side_slide = side_slide
+            + s.edge_length(s.bm.loops.items[lp.to_u64()].e)
+                * std.f32.sin(exterior_angle)
+    }
+    side_slide
+}
+
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.geometry_collide_offset(
+    s: ba_core.blend_bridge.bm_bevel.Bevel,
+    eb: u64,
+) -> f32 {
+    let no_collide_offset = (s.p.offset.to_f64() + 1000000.0f64).to_f32()
+    let limit = no_collide_offset
+    if s.p.offset == 0.0f32 {
+        return no_collide_offset
+    }
+    let kb = s.eh[eb].offset_l_spec
+    let ea = s.eh[eb].next
+    let ka = s.eh[ea].offset_r_spec
+    let eb_e = s.eh[eb].e
+    let b_ends = s.ends(eb_e)
+    let eb_is_rev = s.eh[eb].is_rev
+    let vb = if eb_is_rev { b_ends[1u64] } else { b_ends[0u64] }
+    let vc = if eb_is_rev { b_ends[0u64] } else { b_ends[1u64] }
+    let ea_e = s.eh[ea].e
+    let a_ends = s.ends(ea_e)
+    let va = if s.eh[ea].is_rev { a_ends[0u64] } else { a_ends[1u64] }
+    let kc = 0.0f32
+    let vd = 0u32
+    let ec_edge = ba_core.blend_bridge.bm_bevel.NIL
+    let other = s.find_other_end_edge_half(eb)
+    match other {
+        .Some(pair) => {
+            let ebother = pair.0
+            let bvc = pair.1
+            let ec_prev = s.eh[ebother].prev
+            let ec_e = s.eh[ec_prev].e
+            let ec_is_rev = s.eh[ec_prev].is_rev
+            vc = s.bvs[bvc].v
+            kc = s.eh[ec_prev].offset_l_spec
+            let c_ends = s.ends(ec_e)
+            vd = if ec_is_rev { c_ends[0u64] } else { c_ends[1u64] }
+            ec_edge = ec_e
+        }
+        .None => {
+            kc = 0.0f32
+            ec_edge = ba_core.blend_bridge.bm_bevel.NIL
+            if s.eh[eb].fnext == ba_core.blend_bridge.bm_bevel.NIL {
+                return no_collide_offset
+            }
+            let lb = s.bm.face_edge_share_loop(s.eh[eb].fnext, eb_e)
+            if lb == ba_core.blend_bridge.bm_bevel.NIL {
+                return no_collide_offset
+            }
+            let lbn = s.bm.loops.items[lb.to_u64()].next
+            if s.bm.loops.items[lbn.to_u64()].v == vc {
+                let nn = s.bm.loops.items[lbn.to_u64()].next
+                vd = s.bm.loops.items[nn.to_u64()].v
+            } else if s.bm.loops.items[lb.to_u64()].v == vc {
+                let pp = s.bm.loops.items[lb.to_u64()].prev
+                vd = s.bm.loops.items[pp.to_u64()].v
+            } else {
+                return no_collide_offset
+            }
+        }
+    }
+    if ea_e == eb_e || ec_edge == eb_e {
+        return no_collide_offset
+    }
+    let th1 = s.angle3(va, vb, vc)
+    let th2 = s.angle3(vb, vc, vd)
+    let sin1 = std.f32.sin(th1)
+    let sin2 = std.f32.sin(th2)
+    let cos1 = std.f32.cos(th1)
+    let cos2 = std.f32.cos(th2)
+    let projected_raw = safe_divide_f32(ka + cos1 * kb, sin1) + safe_divide_f32(kc + cos2 * kb, sin2)
+    let projected = projected_raw
+    if projected > ba_core.blend_bridge.bm_bevel.EPSILON {
+        let p2 = s.p.offset * (ba_core.blend_bridge.bm_bevel.dist(s.co(vb), s.co(vc)) / projected)
+        if p2 > ba_core.blend_bridge.bm_bevel.EPSILON {
+            limit = p2
+        }
+    }
+    let kb_scaled = kb
+    if kb_scaled > std.f32.EPSILON && (ka == 0.0f32 || kc == 0.0f32) {
+        let kb_inv = s.p.offset / kb_scaled
+        if ka == 0.0f32 {
+            let la = s.bm.face_edge_share_loop(s.eh[eb].fnext, ea_e)
+            if la != ba_core.blend_bridge.bm_bevel.NIL {
+                let cand = bevel_slide(s, la, th1, false) * kb_inv
+                if cand < limit {
+                    limit = cand
+                }
+            }
+        }
+        if kc == 0.0f32 {
+            let lc = s.bm.face_edge_share_loop(s.eh[eb].fnext, eb_e)
+            if lc != ba_core.blend_bridge.bm_bevel.NIL {
+                let lc_next = s.bm.loops.items[lc.to_u64()].next
+                let cand2 = bevel_slide(s, lc_next, th2, true) * kb_inv
+                if cand2 < limit {
+                    limit = cand2
+                }
+            }
+        }
+    }
+    limit
+}
+
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.tagged_bevverts(
+    s: ba_core.blend_bridge.bm_bevel.Bevel,
+) -> Vec<(u32, u64)> {
+    let out = Vec.new<(u32, u64)>()
+    let n = s.bm.verts.len()
+    let i = 0u64
+    while i < n {
+        if s.bm.verts.alive[i] && s.bm.verts.items[i].tag {
+            match s.vert_hash.lookup(i.to_u32()) {
+                .Some(bv) => out.push((i.to_u32(), bv)),
+                .None => {}
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn bevel_vertex_weight(
+    s: ba_core.blend_bridge.bm_bevel.Bevel,
+    v: u32,
+) -> f32 {
+    if !s.bm.verts.items[v.to_u64()].tag {
+        return 0.0f32
+    }
+    if s.extra.vert_weights is .Some(w) {
+        let idx = v.to_u64()
+        if idx < w.len() {
+            return w[idx]
+        }
+    }
+    1.0f32
+}
+
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.bevel_limit_offset(mut s: ba_core.blend_bridge.bm_bevel.Bevel) {
+    let limited_offset = s.p.offset
+    let bvs = s.tagged_bevverts()
+    if s.extra.affect_vertices {
+        let bi = 0u64
+        while bi < bvs.len() {
+            let v = bvs[bi].0
+            let bv = bvs[bi].1
+            let w1 = bevel_vertex_weight(s, v)
+            let b_edges = s.bvs[bv].edges
+            let b_edgecount = s.bvs[bv].edgecount
+            let eh = b_edges
+            while eh < b_edges + b_edgecount {
+                let bme = s.eh[eh].e
+                let ends = s.ends(bme)
+                let a = ends[0u64]
+                let c = ends[1u64]
+                let other_v = if a == v { c } else { a }
+                let w2 = bevel_vertex_weight(s, other_v)
+                let denom = w1 + w2
+                if denom > ba_core.blend_bridge.bm_bevel.EPSILON {
+                    let len = s.edge_length(bme)
+                    let cand = len / denom
+                    if cand < limited_offset {
+                        limited_offset = cand
+                    }
+                }
+                eh += 1u64
+            }
+            bi += 1u64
+        }
+    } else {
+        let bi2 = 0u64
+        while bi2 < bvs.len() {
+            let bv = bvs[bi2].1
+            let b_edges = s.bvs[bv].edges
+            let b_edgecount = s.bvs[bv].edgecount
+            let eh = b_edges
+            while eh < b_edges + b_edgecount {
+                let cand = s.geometry_collide_offset(eh)
+                if cand < limited_offset {
+                    limited_offset = cand
+                }
+                eh += 1u64
+            }
+            bi2 += 1u64
+        }
+    }
+    if limited_offset < s.p.offset {
+        let offset_factor = limited_offset / s.p.offset
+        let bi3 = 0u64
+        while bi3 < bvs.len() {
+            let bv = bvs[bi3].1
+            let first = s.bvs[bv].edges
+            let count = s.bvs[bv].edgecount
+            let k = first
+            while k < first + count {
+                s.eh[k].offset_l_spec = s.eh[k].offset_l_spec * offset_factor
+                s.eh[k].offset_r_spec = s.eh[k].offset_r_spec * offset_factor
+                s.eh[k].offset_l = s.eh[k].offset_l * offset_factor
+                s.eh[k].offset_r = s.eh[k].offset_r * offset_factor
+                k += 1u64
+            }
+            bi3 += 1u64
+        }
+        s.p.offset = limited_offset
+    }
+}
+
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.run(
+    mut s: ba_core.blend_bridge.bm_bevel.Bevel,
+) -> Option<()> {
+    s.set_profile_spacing()
+    s.math_layer_info_init()
+    let original_verts = s.bm.verts.len().to_u32()
+    let v = 0u64
+    while v < original_verts.to_u64() {
+        if !s.bm.verts.items[v].tag {
+            v += 1u64
+            continue
+        }
+        let bv = match s.bevel_vert_construct(v.to_u32()) {
+            .Some(inner) => inner,
+            .None => return .None,
+        }
+        if !s.p.limit_offset {
+            match bv {
+                .Some(b) => {
+                    s.build_boundary(b, true)
+                    s.determine_uv_vert_connectivity(v.to_u32())
+                }
+                .None => {}
+            }
+        }
+        v += 1u64
+    }
+    if s.p.limit_offset {
+        s.bevel_limit_offset()
+        let bvs0 = s.tagged_bevverts()
+        let bi0 = 0u64
+        while bi0 < bvs0.len() {
+            let v2 = bvs0[bi0].0
+            let bv2 = bvs0[bi0].1
+            s.build_boundary(bv2, true)
+            s.determine_uv_vert_connectivity(v2)
+            bi0 += 1u64
+        }
+    }
+    if s.offset_adjust && !s.extra.affect_vertices {
+        s.adjust_offsets()
+    }
+    let bvs = s.tagged_bevverts()
+    let bi = 0u64
+    while bi < bvs.len() {
+        let bv = bvs[bi].1
+        let vm_seg = s.bvs[bv].vmesh.seg
+        let vm_count = s.bvs[bv].vmesh.count
+        let ring = vm_seg / 2u64 + 1u64
+        let r1 = match ba_core.checked_mul_u64(ring, vm_seg + 1u64) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        let grid = match ba_core.checked_mul_u64(r1, vm_count) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        let sp = s.spend(grid)
+        if sp is .None {
+            return .None
+        }
+        s.build_vmesh(bv)
+        bi += 1u64
+    }
+    let e = 0u64
+    while e < s.bm.edges.len() {
+        if s.bm.edges.alive[e] && s.bm.edges.items[e].tag {
+            s.bevel_build_edge_polygons(e.to_u32())
+        }
+        e += 1u64
+    }
+    let rebuilt = Vec.new<u32>()
+    let is_rebuilt = Vec.filled<bool>(s.bm.faces.len(), false)
+    let bi2 = 0u64
+    while bi2 < bvs.len() {
+        let v3 = bvs[bi2].0
+        let vert_loops = s.bm.loops_of_vert(v3)
+        let faces = Vec.new<u32>()
+        let li = 0u64
+        while li < vert_loops.len() {
+            let l = vert_loops[li]
+            faces.push(s.bm.loops.items[l.to_u64()].f)
+            li += 1u64
+        }
+        let fk = 0u64
+        while fk < faces.len() {
+            let f = faces[fk]
+            if !is_rebuilt[f.to_u64()] && s.bev_rebuild_polygon(f) {
+                is_rebuilt[f.to_u64()] = true
+                rebuilt.push(f)
+            }
+            fk += 1u64
+        }
+        bi2 += 1u64
+    }
+    let rk = 0u64
+    while rk < rebuilt.len() {
+        s.bm.face_kill(rebuilt[rk])
+        rk += 1u64
+    }
+    let bi3 = 0u64
+    while bi3 < bvs.len() {
+        let v4 = bvs[bi3].0
+        let mi = 0u64
+        while mi < s.uv_vert_maps.len() {
+            let _ = s.uv_vert_maps[mi].remove(v4)
+            mi += 1u64
+        }
+        s.bm.vert_kill(v4)
+        bi3 += 1u64
+    }
+    s.bevel_merge_uvs()
+    .Some(())
+}
+
+pub fn apply_with_extra(
+    mesh: ba_blend.Mesh,
+    params: ba_core.blend_bridge.bm_bevel.Params,
+    extra: ba_core.blend_bridge.bm_bevel.ExtraParams,
+    edge_weights: Option<[f32]>,
+    selected: Option<[bool]>,
+    paid: u64,
+    mut remaining: u64,
+) -> Option<ba_blend.Mesh> {
+    let result = apply_with_extra_and_strength(
+        mesh,
+        params,
+        extra,
+        edge_weights,
+        selected,
+        Option<[i32]>.None,
+        paid,
+        mut remaining,
+    )
+    match result {
+        .Some((out_mesh, _)) => .Some(out_mesh),
+        .None => .None,
+    }
+}
+
+pub fn apply_with_extra_and_strength(
+    mesh: ba_blend.Mesh,
+    params: ba_core.blend_bridge.bm_bevel.Params,
+    extra: ba_core.blend_bridge.bm_bevel.ExtraParams,
+    edge_weights: Option<[f32]>,
+    selected: Option<[bool]>,
+    prior_strength: Option<[i32]>,
+    paid: u64,
+    mut remaining: u64,
+) -> Option<(ba_blend.Mesh, Option<Vec<i32>>)> {
+    let p = params.clone()
+    let extra = extra.clone()
+    if mesh.positions.len() == 0u64
+        || mesh.edges.len() == 0u64
+        || p.seg == 0u64
+        || p.seg > 1000u64
+        || !(p.offset > 0.0f32 && std.f32.is_finite(p.offset))
+        || !(extra.custom_profile is .Some(_)
+            || (p.profile >= 0.0f32 && p.profile <= 1.0f32))
+        || !std.f32.is_finite(p.spread)
+        || mesh.colors.len() != 0u64
+    {
+        return .None
+    }
+    match p.miter_inner {
+        .Patch => return .None,
+        _ => {}
+    }
+    match p.limit {
+        .Angle(angle) => {
+            if !std.f32.is_finite(angle) {
+                return .None
+            }
+        }
+        _ => {}
+    }
+    if edge_weights is .Some(w) {
+        let wi = 0u64
+        while wi < w.len() {
+            if !std.f32.is_finite(w[wi]) {
+                return .None
+            }
+            wi += 1u64
+        }
+    }
+    if extra.vert_weights is .Some(vw) {
+        if vw.len() != mesh.positions.len() {
+            return .None
+        }
+        let vi = 0u64
+        while vi < vw.len() {
+            if !std.f32.is_finite(vw[vi]) {
+                return .None
+            }
+            vi += 1u64
+        }
+    }
+    if selected is .Some(flags) {
+        if flags.len() != mesh.face_count() {
+            return .None
+        }
+    }
+    let pi = 0u64
+    while pi < mesh.positions.len() {
+        let pos = mesh.positions[pi]
+        if !std.f32.is_finite(pos[0])
+            || !std.f32.is_finite(pos[1])
+            || !std.f32.is_finite(pos[2])
+        {
+            return .None
+        }
+        pi += 1u64
+    }
+    let ui = 0u64
+    while ui < mesh.uvs.len() {
+        let uv = mesh.uvs[ui]
+        if !std.f32.is_finite(uv[0]) || !std.f32.is_finite(uv[1]) {
+            return .None
+        }
+        ui += 1u64
+    }
+    let li = 0u64
+    while li < mesh.uv_maps.len() {
+        let vals = mesh.uv_maps[li].values.view_of()
+        let vi2 = 0u64
+        while vi2 < vals.len() {
+            let uv = vals[vi2]
+            if !std.f32.is_finite(uv[0]) || !std.f32.is_finite(uv[1]) {
+                return .None
+            }
+            vi2 += 1u64
+        }
+        li += 1u64
+    }
+    let pro_super_r_raw = if p.profile <= 0.0f32 {
+        ba_core.blend_bridge.bm_bevel.PRO_SQUARE_IN_R
+    } else if p.profile >= 0.9999f32 {
+        ba_core.blend_bridge.bm_bevel.PRO_SQUARE_R
+    } else {
+        let r = -std.f32.ln(2.0f32) / std.f32.ln(std.f32.sqrt(p.profile))
+        if !std.f32.is_finite(r) || r > ba_core.blend_bridge.bm_bevel.PRO_SQUARE_R {
+            ba_core.blend_bridge.bm_bevel.PRO_SQUARE_R
+        } else if r < 1.0e-4f32 {
+            ba_core.blend_bridge.bm_bevel.PRO_SQUARE_IN_R
+        } else {
+            r
+        }
+    }
+    let pro_super_r = pro_super_r_raw
+    if std.f32.abs(pro_super_r - ba_core.blend_bridge.bm_bevel.PRO_CIRCLE_R) < 1.0e-4f32 {
+        pro_super_r = ba_core.blend_bridge.bm_bevel.PRO_CIRCLE_R
+    } else if std.f32.abs(pro_super_r - ba_core.blend_bridge.bm_bevel.PRO_LINE_R) < 1.0e-4f32 {
+        pro_super_r = ba_core.blend_bridge.bm_bevel.PRO_LINE_R
+    }
+    let layers = Vec.new<u64>()
+    let lmi = 0u64
+    while lmi < mesh.uv_maps.len() {
+        if mesh.uv_maps[lmi].values.len() == mesh.corner_verts.len() {
+            layers.push(lmi)
+        }
+        lmi += 1u64
+    }
+    if layers.len() != mesh.uv_maps.len()
+        || mesh.float2_attributes.len() != mesh.uv_maps.len()
+    {
+        return .None
+    }
+    let fai = 0u64
+    while fai < mesh.uv_maps.len() {
+        if mesh.float2_attributes[fai].name != mesh.uv_maps[fai].name {
+            return .None
+        }
+        fai += 1u64
+    }
+    let values = Vec.new<Vec<[f32; 2]>>()
+    let lvi = 0u64
+    while lvi < layers.len() {
+        let src = mesh.uv_maps[layers[lvi]].values.view_of()
+        let dst = Vec.with_capacity<[f32; 2]>(src.len())
+        let k = 0u64
+        while k < src.len() {
+            dst.push(src[k])
+            k += 1u64
+        }
+        values.push(dst)
+        lvi += 1u64
+    }
+    // A generated cage carries the active map alone, without a named layer.
+    if values.len() == 0u64 && mesh.uvs.len() != 0u64 {
+        if mesh.uvs.len() != mesh.corner_verts.len() {
+            return .None
+        }
+        let src_uv = mesh.uvs.view_of()
+        let dst_uv = Vec.with_capacity<[f32; 2]>(src_uv.len())
+        let ku = 0u64
+        while ku < src_uv.len() {
+            dst_uv.push(src_uv[ku])
+            ku += 1u64
+        }
+        values.push(dst_uv)
+    }
+    let vert_normals = match ba_core.blend_bridge.weighted_geometry.vertex_normals(mesh) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let bm = match ba_core.blend_bridge.bevel_bmesh.BMesh.from_mesh(
+        mesh,
+        vert_normals.view_of(),
+        values.view_of(),
+    ) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if edge_weights is .Some(weights) {
+        if weights.len() != mesh.edges.len() {
+            return .None
+        }
+        let ei = 0u64
+        while ei < weights.len() {
+            bm.edges.items[ei].weight = weights[ei]
+            ei += 1u64
+        }
+    }
+    let threshold = match p.limit {
+        .Angle(angle) => std.f32.cos(angle + 0.000000175f32),
+        _ => 0.0f32,
+    }
+    if extra.affect_vertices {
+        let vi3 = 0u64
+        while vi3 < bm.verts.len() {
+            let tagged = match p.limit {
+                .Weight => {
+                    if extra.vert_weights is .Some(w) {
+                        w[vi3] > 0.0f32
+                    } else {
+                        false
+                    }
+                }
+                ba_core.blend_bridge.bm_bevel.Limit.None | .Angle(_) => true,
+            }
+            if tagged {
+                bm.verts.items[vi3].tag = true
+            }
+            vi3 += 1u64
+        }
+    } else {
+        let ei2 = 0u64
+        while ei2 < bm.edges.len() {
+            let loops = bm.loops_of_edge(ei2.to_u32())
+            if loops.len() == 2u64 {
+                let tagged = match p.limit {
+                    .Angle(_) => {
+                        let lf0 = bm.loops.items[loops[0u64].to_u64()].f
+                        let lf1 = bm.loops.items[loops[1u64].to_u64()].f
+                        let no0 = bm.faces.items[lf0.to_u64()].no
+                        let no1 = bm.faces.items[lf1.to_u64()].no
+                        ba_core.blend_bridge.bm_bevel.dot(no0, no1) < threshold
+                    }
+                    .Weight => {
+                        (edge_weights is .Some(_)) && bm.edges.items[ei2].weight != 0.0f32
+                    }
+                    ba_core.blend_bridge.bm_bevel.Limit.None => true,
+                }
+                if tagged {
+                    bm.edges.items[ei2].tag = true
+                    let ev = bm.edges.items[ei2].v
+                    let vk = 0u64
+                    while vk < 2u64 {
+                        bm.verts.items[ev[vk].to_u64()].tag = true
+                        vk += 1u64
+                    }
+                }
+            }
+            ei2 += 1u64
+        }
+    }
+    // A face with a nonzero normal whose boundary folds back along one of
+    // its edges (a zero corner angle) is declined; zero-normal faces and
+    // tiny positive angles follow the offset_meet epsilon rules directly.
+    let fk = 0u64
+    while fk < bm.faces.len() {
+        let face_loops = bm.loops_of_face(fk.to_u32())
+        let verts = Vec.with_capacity<u32>(face_loops.len())
+        let fli = 0u64
+        while fli < face_loops.len() {
+            let l = face_loops[fli]
+            verts.push(bm.loops.items[l.to_u64()].v)
+            fli += 1u64
+        }
+        let any_tagged = false
+        let vi4 = 0u64
+        while vi4 < verts.len() {
+            if bm.verts.items[verts[vi4].to_u64()].tag {
+                any_tagged = true
+                break
+            }
+            vi4 += 1u64
+        }
+        let no = bm.faces.items[fk].no
+        if !any_tagged || (no[0] == 0.0f32 && no[1] == 0.0f32 && no[2] == 0.0f32) {
+            fk += 1u64
+            continue
+        }
+        let co = Vec.with_capacity<[f32; 3]>(verts.len())
+        let vi5 = 0u64
+        while vi5 < verts.len() {
+            co.push(bm.verts.items[verts[vi5].to_u64()].co)
+            vi5 += 1u64
+        }
+        let folded = false
+        let cn = co.len()
+        let ck = 0u64
+        while ck < cn {
+            let p0 = co[ck]
+            let v0 = co[(ck + 1u64) % cn]
+            let q0 = co[(ck + 2u64) % cn]
+            let a0 = ba_core.blend_bridge.bm_bevel.sub(p0, v0)
+            let b0 = ba_core.blend_bridge.bm_bevel.sub(q0, v0)
+            if ba_core.blend_bridge.bm_bevel.angle(a0, b0) < std.f32.EPSILON {
+                folded = true
+                break
+            }
+            ck += 1u64
+        }
+        if folded {
+            return .None
+        }
+        fk += 1u64
+    }
+    let uv_layers = bm.uv.len()
+    let uv_vert_maps = Vec.with_capacity<Map<u32, Vec<Vec<u32>>>>(uv_layers)
+    let mi = 0u64
+    while mi < uv_layers {
+        uv_vert_maps.push(Map.new<u32, Vec<Vec<u32>>>())
+        mi += 1u64
+    }
+    let selected_vec = Vec.new<bool>()
+    if selected is .Some(flags) {
+        let si = 0u64
+        while si < flags.len() {
+            selected_vec.push(flags[si])
+            si += 1u64
+        }
+    }
+    let bevel = ba_core.blend_bridge.bm_bevel.Bevel {
+        bm: bm,
+        p: p,
+        extra: extra,
+        pro_super_r: pro_super_r,
+        offset_adjust: true,
+        eh: Vec.new<ba_core.blend_bridge.bm_bevel.EdgeHalf>(),
+        bnd: Vec.new<ba_core.blend_bridge.bm_bevel.BoundVert>(),
+        bvs: Vec.new<ba_core.blend_bridge.bm_bevel.BevVert>(),
+        vert_hash: Map.new<u32, u64>(),
+        spacing: ba_core.blend_bridge.bm_bevel.ProfileSpacing {},
+        face_component: Vec.new<u32>(),
+        uv_faces: Map.new<u32, u32>(),
+        uv_vert_maps: uv_vert_maps,
+        selected: selected_vec,
+        paid: paid,
+        remaining: remaining,
+    }
+    let done = bevel.run()
+    // The work stays charged when the bevel declines.
+    remaining = bevel.remaining
+    if done is .None {
+        return .None
+    }
+    let had_custom_normals = false
+    if mesh.custom_normals is .Some(cn2) {
+        match cn2 {
+            .Encoded { domain: _, values: vals } => {
+                let all_zero = true
+                let zi = 0u64
+                while zi < vals.len() {
+                    let pair = vals[zi]
+                    if pair[0] != 0i16 || pair[1] != 0i16 {
+                        all_zero = false
+                        break
+                    }
+                    zi += 1u64
+                }
+                had_custom_normals = !all_zero
+            }
+            _ => {
+                had_custom_normals = true
+            }
+        }
+    }
+    bevel.harden_normals(had_custom_normals)
+    let face_str_mode = bevel.extra.face_str_mode
+    let out_strength: Option<Vec<i32>> = .None
+    if face_str_mode != 0u8 {
+        let strengths = Vec.new<i32>()
+        let slot = 0u64
+        while slot < bevel.bm.faces.items.len() {
+            if bevel.bm.faces.alive[slot] {
+                let f_index = bevel.bm.faces.items[slot].index
+                let f_fkind = bevel.bm.faces.items[slot].fkind
+                let mut_prev = ba_core.blend_bridge.weighted_geometry.FACE_STRENGTH_MEDIUM
+                if prior_strength is .Some(s_list) {
+                    let idx = f_index.to_u64()
+                    if idx < s_list.len() {
+                        mut_prev = s_list[idx]
+                    }
+                }
+                let strength = match f_fkind {
+                    3u8 => ba_core.blend_bridge.weighted_geometry.FACE_STRENGTH_WEAK,
+                    2u8 => ba_core.blend_bridge.weighted_geometry.FACE_STRENGTH_MEDIUM,
+                    1u8 => {
+                        if face_str_mode >= 2u8 {
+                            ba_core.blend_bridge.weighted_geometry.FACE_STRENGTH_STRONG
+                        } else {
+                            mut_prev
+                        }
+                    }
+                    0u8 => {
+                        if face_str_mode == 3u8 {
+                            ba_core.blend_bridge.weighted_geometry.FACE_STRENGTH_STRONG
+                        } else {
+                            mut_prev
+                        }
+                    }
+                    _ => mut_prev,
+                }
+                strengths.push(strength)
+            }
+            slot += 1u64
+        }
+        out_strength = .Some(strengths)
+    }
+    let out = bevel.bm.to_mesh(mesh, layers.view_of())
+    if bevel.extra.harden_normals && bevel.p.offset != 0.0f32 {
+        let custom = Vec.with_capacity<Option<[f32; 3]>>(out.corner_verts.len())
+        let slot2 = 0u64
+        while slot2 < bevel.bm.faces.items.len() {
+            if bevel.bm.faces.alive[slot2] {
+                let l0 = bevel.bm.faces.items[slot2].l_first
+                let flen = bevel.bm.faces.items[slot2].len
+                let lk = 0u64
+                while lk < flen.to_u64() {
+                    custom.push(bevel.bm.loops.items[l0.to_u64()].custom_no)
+                    l0 = bevel.bm.loops.items[l0.to_u64()].next
+                    lk += 1u64
+                }
+            }
+            slot2 += 1u64
+        }
+        let resolved_result = ba_core.blend_bridge.geometry.roundtrip_fan_normals(
+            out,
+            custom.view_of(),
+        )
+        if resolved_result is .Ok(resolved) {
+            out.custom_normals = .Some(ba_blend.CustomNormals.Float {
+                domain: ba_blend.MeshDomain.Corner,
+                values: resolved,
+            })
+        }
+    }
+    let all_finite = true
+    let pi2 = 0u64
+    while pi2 < out.positions.len() {
+        let pos = out.positions[pi2]
+        if !std.f32.is_finite(pos[0])
+            || !std.f32.is_finite(pos[1])
+            || !std.f32.is_finite(pos[2])
+        {
+            all_finite = false
+            break
+        }
+        pi2 += 1u64
+    }
+    if all_finite {
+        let ui2 = 0u64
+        while ui2 < out.uvs.len() {
+            let uv = out.uvs[ui2]
+            if !std.f32.is_finite(uv[0]) || !std.f32.is_finite(uv[1]) {
+                all_finite = false
+                break
+            }
+            ui2 += 1u64
+        }
+    }
+    if all_finite {
+        let li2 = 0u64
+        while li2 < out.uv_maps.len() {
+            let vals = out.uv_maps[li2].values.view_of()
+            let vi6 = 0u64
+            while vi6 < vals.len() {
+                let uv = vals[vi6]
+                if !std.f32.is_finite(uv[0]) || !std.f32.is_finite(uv[1]) {
+                    all_finite = false
+                    break
+                }
+                vi6 += 1u64
+            }
+            if !all_finite {
+                break
+            }
+            li2 += 1u64
+        }
+    }
+    if all_finite {
+        .Some((out, out_strength))
+    } else {
+        .None
+    }
+}

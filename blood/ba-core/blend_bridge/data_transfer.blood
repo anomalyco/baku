@@ -1,0 +1,3113 @@
+namespace ba_core.blend_bridge.data_transfer
+
+//! Blender 5.3 MOD_datatransfer.cc live evaluator (DataTransferModifierData).
+//!
+//! Transfers vertex-group weights, face-corner UV layers, face-corner custom
+//! split normals, polygon smooth/sharp flags, and polygon material indices
+//! from a source mesh object using Blender's spatial remapping, coordinate
+//! transforms, distance cutoffs, vertex-group masking, and mix modes.
+
+// DataTransferModifierFlag (DNA_modifier_types.h)
+priv const MOD_DATATRANSFER_OBSRC_TRANSFORM: i64 = 1i64 << 0i64
+priv const MOD_DATATRANSFER_MAP_MAXDIST: i64 = 1i64 << 1i64
+priv const MOD_DATATRANSFER_INVERT_VGROUP: i64 = 1i64 << 2i64
+priv const MOD_DATATRANSFER_UI_MASK: i64 = (1i64 << 28i64) | (1i64 << 29i64) | (1i64 << 30i64) | (1i64 << 31i64)
+priv const KNOWN_FLAGS_MASK: i64 = MOD_DATATRANSFER_OBSRC_TRANSFORM | MOD_DATATRANSFER_MAP_MAXDIST | MOD_DATATRANSFER_INVERT_VGROUP | MOD_DATATRANSFER_UI_MASK
+
+// eDTType (DNA_modifier_enums.h)
+priv const DT_TYPE_MDEFORMVERT: u32 = 1u32 << 0u32
+priv const DT_TYPE_LNOR: u32 = 1u32 << 17u32
+priv const DT_TYPE_UV: u32 = 1u32 << 24u32
+priv const DT_TYPE_SHARP_FACE: u32 = 1u32 << 25u32
+priv const DT_TYPE_MPOLY: u32 = 1u32 << 30u32
+priv const SUPPORTED_DT_TYPES: u32 = DT_TYPE_MDEFORMVERT | DT_TYPE_LNOR | DT_TYPE_UV | DT_TYPE_SHARP_FACE | DT_TYPE_MPOLY
+
+// eDTMultilayerIndex
+priv const DT_MULTILAYER_INDEX_MDEFORMVERT: u64 = 0u64
+priv const DT_MULTILAYER_INDEX_UV: u64 = 3u64
+
+// eDTLayersSrc / eDTLayersDst
+priv const DT_LAYERS_ACTIVE_SRC: i32 = -1i32
+priv const DT_LAYERS_ALL_SRC: i32 = -2i32
+priv const DT_LAYERS_VGROUP_SRC_BONE_SELECT: i32 = 0i32 - ((1i32 << 8i32) | 1i32)
+priv const DT_LAYERS_VGROUP_SRC_BONE_DEFORM: i32 = 0i32 - ((1i32 << 8i32) | 2i32)
+
+priv const DT_LAYERS_ACTIVE_DST: i32 = -1i32
+priv const DT_LAYERS_NAME_DST: i32 = -2i32
+priv const DT_LAYERS_INDEX_DST: i32 = -3i32
+
+// eMRemapMode (DNA_modifier_enums.h)
+priv const MREMAP_MODE_TOPOLOGY: i64 = (1i64 << 24i64) | (1i64 << 25i64) | (1i64 << 26i64) | (1i64 << 27i64)
+
+priv const MREMAP_MODE_VERT_NEAREST: i64 = (1i64 << 24i64) | (1i64 << 4i64) | (1i64 << 8i64)
+priv const MREMAP_MODE_VERT_EDGE_NEAREST: i64 = (1i64 << 24i64) | (1i64 << 5i64) | (1i64 << 8i64)
+priv const MREMAP_MODE_VERT_EDGEINTERP_NEAREST: i64 = (1i64 << 24i64) | (1i64 << 5i64) | (1i64 << 8i64) | (1i64 << 10i64)
+priv const MREMAP_MODE_VERT_FACE_NEAREST: i64 = (1i64 << 24i64) | (1i64 << 7i64) | (1i64 << 8i64)
+priv const MREMAP_MODE_VERT_POLYINTERP_NEAREST: i64 = (1i64 << 24i64) | (1i64 << 7i64) | (1i64 << 8i64) | (1i64 << 10i64)
+priv const MREMAP_MODE_VERT_POLYINTERP_VNORPROJ: i64 = (1i64 << 24i64) | (1i64 << 7i64) | (1i64 << 9i64) | (1i64 << 10i64)
+
+priv const MREMAP_MODE_LOOP_NEAREST_LOOPNOR: i64 = (1i64 << 26i64) | (1i64 << 6i64) | (1i64 << 4i64) | (1i64 << 8i64) | (1i64 << 11i64)
+priv const MREMAP_MODE_LOOP_NEAREST_POLYNOR: i64 = (1i64 << 26i64) | (1i64 << 7i64) | (1i64 << 4i64) | (1i64 << 8i64) | (1i64 << 11i64)
+priv const MREMAP_MODE_LOOP_POLY_NEAREST: i64 = (1i64 << 26i64) | (1i64 << 7i64) | (1i64 << 8i64)
+priv const MREMAP_MODE_LOOP_POLYINTERP_NEAREST: i64 = (1i64 << 26i64) | (1i64 << 7i64) | (1i64 << 8i64) | (1i64 << 10i64)
+priv const MREMAP_MODE_LOOP_POLYINTERP_LNORPROJ: i64 = (1i64 << 26i64) | (1i64 << 7i64) | (1i64 << 9i64) | (1i64 << 10i64)
+
+priv const MREMAP_MODE_POLY_NEAREST: i64 = (1i64 << 27i64) | (1i64 << 7i64) | (1i64 << 8i64)
+priv const MREMAP_MODE_POLY_NOR: i64 = (1i64 << 27i64) | (1i64 << 7i64) | (1i64 << 11i64)
+priv const MREMAP_MODE_POLY_POLYINTERP_PNORPROJ: i64 = (1i64 << 27i64) | (1i64 << 7i64) | (1i64 << 9i64) | (1i64 << 10i64)
+
+// eCDTMixMode (DNA_modifier_enums.h)
+priv const CDT_MIX_NOMIX: i64 = -1i64
+priv const CDT_MIX_TRANSFER: i64 = 0i64
+priv const CDT_MIX_REPLACE_ABOVE_THRESHOLD: i64 = 1i64
+priv const CDT_MIX_REPLACE_BELOW_THRESHOLD: i64 = 2i64
+priv const CDT_MIX_MIX: i64 = 16i64
+priv const CDT_MIX_ADD: i64 = 17i64
+priv const CDT_MIX_SUB: i64 = 18i64
+priv const CDT_MIX_MUL: i64 = 19i64
+
+priv const BONE_SELECTED: i32 = 1i32 << 0i32
+priv const BONE_NO_DEFORM: i32 = 1i32 << 12i32
+priv const POSE_SELECTED: i64 = 1i64 << 6i64
+
+priv fn dt_min_u64(a: u64, b: u64) -> u64 {
+    if a < b { return a }
+    b
+}
+
+priv fn dt_max_u64(a: u64, b: u64) -> u64 {
+    if a > b { return a }
+    b
+}
+
+priv fn dt_max_i32(a: i32, b: i32) -> i32 {
+    if a > b { return a }
+    b
+}
+
+priv fn dt_total_key(x: f64) -> u64 {
+    let bits = std.f64.to_bits(x)
+    if (bits & 0x8000000000000000u64) != 0u64 {
+        return ~bits
+    }
+    bits ^ 0x8000000000000000u64
+}
+
+priv fn dt_total_cmp(a: f64, b: f64) -> Ordering {
+    let ka = dt_total_key(a)
+    let kb = dt_total_key(b)
+    if ka < kb {
+        return .Less
+    }
+    if ka > kb {
+        return .Greater
+    }
+    .Equal
+}
+
+priv struct Settings {
+    source_old: u64
+    data_types: u32
+    vmap_mode: i64
+    lmap_mode: i64
+    pmap_mode: i64
+    max_distance: Option<f64>
+    layers_select_src: [i32; 5]
+    layers_select_dst: [i32; 5]
+    mix_mode: i64
+    mix_factor: f32
+    defgrp_name: str
+    use_object_transform: bool
+    invert_vgroup: bool
+}
+
+priv fn dt_mix_mode_valid(mix_mode: i64) -> bool {
+    if mix_mode == CDT_MIX_NOMIX { return true }
+    if mix_mode == CDT_MIX_TRANSFER { return true }
+    if mix_mode == CDT_MIX_REPLACE_ABOVE_THRESHOLD { return true }
+    if mix_mode == CDT_MIX_REPLACE_BELOW_THRESHOLD { return true }
+    if mix_mode == CDT_MIX_MIX { return true }
+    if mix_mode == CDT_MIX_ADD { return true }
+    if mix_mode == CDT_MIX_SUB { return true }
+    if mix_mode == CDT_MIX_MUL { return true }
+    false
+}
+
+priv fn dt_vmap_valid(mode: i64) -> bool {
+    if mode == MREMAP_MODE_TOPOLOGY { return true }
+    if mode == MREMAP_MODE_VERT_NEAREST { return true }
+    if mode == MREMAP_MODE_VERT_EDGE_NEAREST { return true }
+    if mode == MREMAP_MODE_VERT_EDGEINTERP_NEAREST { return true }
+    if mode == MREMAP_MODE_VERT_FACE_NEAREST { return true }
+    if mode == MREMAP_MODE_VERT_POLYINTERP_NEAREST { return true }
+    if mode == MREMAP_MODE_VERT_POLYINTERP_VNORPROJ { return true }
+    false
+}
+
+priv fn dt_lmap_valid(mode: i64) -> bool {
+    if mode == MREMAP_MODE_TOPOLOGY { return true }
+    if mode == MREMAP_MODE_LOOP_NEAREST_LOOPNOR { return true }
+    if mode == MREMAP_MODE_LOOP_NEAREST_POLYNOR { return true }
+    if mode == MREMAP_MODE_LOOP_POLY_NEAREST { return true }
+    if mode == MREMAP_MODE_LOOP_POLYINTERP_NEAREST { return true }
+    if mode == MREMAP_MODE_LOOP_POLYINTERP_LNORPROJ { return true }
+    false
+}
+
+priv fn dt_pmap_valid(mode: i64) -> bool {
+    if mode == MREMAP_MODE_TOPOLOGY { return true }
+    if mode == MREMAP_MODE_POLY_NEAREST { return true }
+    if mode == MREMAP_MODE_POLY_NOR { return true }
+    if mode == MREMAP_MODE_POLY_POLYINTERP_PNORPROJ { return true }
+    false
+}
+
+priv fn dt_read_arr5(raw: ba_blend.Value, name: str, default: i32) -> [i32; 5] {
+    let arr: [i32; 5] = [default, default, default, default, default]
+    if raw.field(name) is .Some(f) {
+        let slot = 0u64
+        while slot < 5u64 {
+            if f.at(slot) is .Some(elem) {
+                arr[slot] = elem.int("").to_i32()
+            }
+            slot += 1u64
+        }
+    }
+    arr
+}
+
+priv fn decode(raw: ba_blend.Value) -> Option<Settings> {
+    if raw.ty != "DataTransferModifierData" {
+        return .None
+    }
+    let data_types = raw.int("data_types").to_i32().to_u32()
+    if (data_types & (~SUPPORTED_DT_TYPES)) != 0u32 {
+        return .None
+    }
+    let flags_u32 = raw.int("flags").to_i32().to_u32()
+    if (flags_u32.to_i64() & (~KNOWN_FLAGS_MASK)) != 0i64 {
+        return .None
+    }
+    let map_max_distance = raw.float("map_max_distance")
+    let map_ray_radius = raw.float("map_ray_radius")
+    let islands_precision = raw.float("islands_precision")
+    let mix_factor = raw.float("mix_factor")
+    if !std.f32.is_finite(map_max_distance) || !std.f32.is_finite(map_ray_radius) || !std.f32.is_finite(islands_precision) || !std.f32.is_finite(mix_factor) {
+        return .None
+    }
+    let use_max_distance = (flags_u32.to_i64() & MOD_DATATRANSFER_MAP_MAXDIST) != 0i64
+    if use_max_distance && map_max_distance < 0.0f32 {
+        return .None
+    }
+    let mix_mode = raw.int("mix_mode")
+    if !dt_mix_mode_valid(mix_mode) {
+        return .None
+    }
+    let vmap_mode = raw.int("vmap_mode")
+    let lmap_mode = raw.int("lmap_mode")
+    let pmap_mode = raw.int("pmap_mode")
+    if (data_types & DT_TYPE_MDEFORMVERT) != 0u32 && !dt_vmap_valid(vmap_mode) {
+        return .None
+    }
+    if (data_types & (DT_TYPE_UV | DT_TYPE_LNOR)) != 0u32 && !dt_lmap_valid(lmap_mode) {
+        return .None
+    }
+    if (data_types & (DT_TYPE_SHARP_FACE | DT_TYPE_MPOLY)) != 0u32 && !dt_pmap_valid(pmap_mode) {
+        return .None
+    }
+    let max_distance: Option<f64> = if use_max_distance { .Some(map_max_distance.to_f64()) } else { .None }
+    .Some(Settings {
+        source_old: raw.ptr("ob_source"),
+        data_types: data_types,
+        vmap_mode: vmap_mode,
+        lmap_mode: lmap_mode,
+        pmap_mode: pmap_mode,
+        max_distance: max_distance,
+        layers_select_src: dt_read_arr5(raw, "layers_select_src", DT_LAYERS_ALL_SRC),
+        layers_select_dst: dt_read_arr5(raw, "layers_select_dst", DT_LAYERS_NAME_DST),
+        mix_mode: mix_mode,
+        mix_factor: std.f32.clamp(mix_factor, 0.0f32, 1.0f32),
+        defgrp_name: raw.string("defgrp_name").clone(),
+        use_object_transform: (flags_u32.to_i64() & MOD_DATATRANSFER_OBSRC_TRANSFORM) != 0i64,
+        invert_vgroup: (flags_u32.to_i64() & MOD_DATATRANSFER_INVERT_VGROUP) != 0i64,
+    })
+}
+
+/// SpaceTransform matching Blender's BLI_SPACE_TRANSFORM_SETUP(&data, ob_dst, ob_src).
+priv struct SpaceXform {
+    enabled: bool
+    local2target: math.Mat4
+    dir2target: math.Mat3
+    normal2local: math.Mat3
+}
+
+priv fn SpaceXform.identity() -> SpaceXform {
+    SpaceXform {
+        enabled: false
+        local2target: math.Mat4.IDENTITY
+        dir2target: math.Mat3.IDENTITY
+        normal2local: math.Mat3.IDENTITY
+    }
+}
+
+priv fn SpaceXform.from_worlds(owner_world: math.Mat4, target_world: math.Mat4) -> Option<SpaceXform> {
+    if !math.Mat4.is_finite(owner_world) || !math.Mat4.is_finite(target_world) {
+        return .None
+    }
+    if math.Mat4.determinant(owner_world) == 0.0f32 || math.Mat4.determinant(target_world) == 0.0f32 {
+        return .None
+    }
+    let target_inv = match math.Mat4.try_inverse(target_world) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let local2target = target_inv.mul(owner_world)
+    if !math.Mat4.is_finite(local2target) {
+        return .None
+    }
+    let dir2target = math.Mat3.from_mat4(local2target)
+    // BLI_space_transform_invert_normal multiplies by (Mat3(local2target))^T,
+    // which equals ((Mat3(target2local))^-1)^T (exact covector transform).
+    let normal2local = math.Mat3.transpose(dir2target)
+    .Some(SpaceXform {
+        enabled: true
+        local2target: local2target
+        dir2target: dir2target
+        normal2local: normal2local
+    })
+}
+
+priv fn SpaceXform.point_to_src(s: SpaceXform, p: [f32; 3]) -> [f64; 3] {
+    let v: math.Vec3 = if s.enabled {
+        math.Mat4.transform_point3(s.local2target, ba_core.v3_arr(p))
+    } else {
+        ba_core.v3_arr(p)
+    }
+    [v.x.to_f64(), v.y.to_f64(), v.z.to_f64()]
+}
+
+priv fn SpaceXform.dir_to_src(s: SpaceXform, n: [f32; 3]) -> [f64; 3] {
+    let v: math.Vec3 = if s.enabled {
+        math.Mat3.mul_vec3(s.dir2target, ba_core.v3_arr(n)).normalize_or_zero()
+    } else {
+        ba_core.v3_arr(n).normalize_or_zero()
+    }
+    [v.x.to_f64(), v.y.to_f64(), v.z.to_f64()]
+}
+
+priv fn SpaceXform.normal_to_dst(s: SpaceXform, n_src: math.Vec3) -> math.Vec3 {
+    if s.enabled {
+        return math.Mat3.mul_vec3(s.normal2local, n_src).normalize_or_zero()
+    }
+    n_src.normalize_or_zero()
+}
+
+priv fn validate_mesh(m: ba_blend.Mesh) -> bool {
+    let pi = 0u64
+    while pi < m.positions.len() {
+        let p = m.positions[pi]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return false
+        }
+        pi += 1u64
+    }
+    if m.face_offsets.is_empty() {
+        if !m.corner_verts.is_empty() {
+            return false
+        }
+    } else {
+        if m.face_offsets[0] != 0i32 {
+            return false
+        }
+        let last = m.face_offsets[m.face_offsets.len() - 1u64]
+        if last < 0i32 || last.to_u64() != m.corner_verts.len() {
+            return false
+        }
+        let wi = 0u64
+        while wi + 1u64 < m.face_offsets.len() {
+            let w0 = m.face_offsets[wi]
+            let w1 = m.face_offsets[wi + 1u64]
+            if w0 < 0i32 || w1 < w0 || (w1 - w0) < 3i32 {
+                return false
+            }
+            wi += 1u64
+        }
+    }
+    let nverts = m.positions.len()
+    let ci = 0u64
+    while ci < m.corner_verts.len() {
+        let v = m.corner_verts[ci]
+        if v < 0i32 || v.to_u64() >= nverts {
+            return false
+        }
+        ci += 1u64
+    }
+    let ei = 0u64
+    while ei < m.edges.len() {
+        let e = m.edges[ei]
+        let a = e[0]
+        let b = e[1]
+        if a < 0i32 || b < 0i32 || a.to_u64() >= nverts || b.to_u64() >= nverts {
+            return false
+        }
+        ei += 1u64
+    }
+    true
+}
+
+/// Remapped source elements for one destination element.
+/// Most modes map to 1..=3 elements; inline storage avoids heap allocation per element.
+@derive(Copy)
+priv enum RemapEntry {
+    None
+    One(u64)
+    Two([u64; 2], [f32; 2])
+    Three([u64; 3], [f32; 3])
+}
+
+priv fn RemapEntry.as_slices(e: RemapEntry) -> ([u64; 3], [f32; 3], u64) {
+    match e {
+        .None => return ([0u64, 0u64, 0u64], [0.0f32, 0.0f32, 0.0f32], 0u64)
+        .One(idx) => return ([idx, 0u64, 0u64], [1.0f32, 0.0f32, 0.0f32], 1u64)
+        .Two(idx, w) => return ([idx[0], idx[1], 0u64], [w[0], w[1], 0.0f32], 2u64)
+        .Three(idx, w) => return ([idx[0], idx[1], idx[2]], [w[0], w[1], w[2]], 3u64)
+    }
+}
+
+@derive(Copy)
+priv struct SrcTri {
+    verts: [u64; 3]
+    corners: [u64; 3]
+    face: u64
+}
+
+priv struct SrcSurface {
+    positions_f64: Vec<[f64; 3]>
+    tris: Vec<SrcTri>
+    bvh: ba_core.dom.geom.TriBvh
+}
+
+priv fn SrcSurface.build(mesh: ba_blend.Mesh) -> Option<SrcSurface> {
+    let positions_f64 = Vec.with_capacity<[f64; 3]>(mesh.positions.len())
+    let pi = 0u64
+    while pi < mesh.positions.len() {
+        let p = mesh.positions[pi]
+        positions_f64.push([p[0].to_f64(), p[1].to_f64(), p[2].to_f64()])
+        pi += 1u64
+    }
+    let tris = Vec.new<SrcTri>()
+    let tri_indices = Vec.new<[u32; 3]>()
+    let local = Vec.new<[u64; 3]>()
+    let exact = true
+    let face = 0u64
+    while face < mesh.face_count() {
+        let start = mesh.face_offsets[face].to_u64()
+        let end = mesh.face_offsets[face + 1u64].to_u64()
+        let verts_len = end - start
+        local.clear()
+        let done = false
+        if exact {
+            if ba_core.blend_bridge.corner_tris.corner_tris(verts_len, { i => mesh.positions[mesh.corner_verts[start + i].to_u64()] }, mut local) {
+                done = true
+            } else {
+                exact = false
+            }
+        }
+        if !done {
+            match ba_core.triangulate.triangles(verts_len, { i => mesh.positions[mesh.corner_verts[start + i].to_u64()] }, mut local) {
+                .Ok(_) => {}
+                .Err(_) => return .None
+            }
+        }
+        let ti = 0u64
+        while ti < local.len() {
+            let t = local[ti]
+            let v0 = mesh.corner_verts[start + t[0]].to_u64()
+            let v1 = mesh.corner_verts[start + t[1]].to_u64()
+            let v2 = mesh.corner_verts[start + t[2]].to_u64()
+            if v0 != v1 && v1 != v2 && v0 != v2 {
+                tris.push(SrcTri {
+                    verts: [v0, v1, v2]
+                    corners: [start + t[0], start + t[1], start + t[2]]
+                    face: face
+                })
+                tri_indices.push([v0.to_u32(), v1.to_u32(), v2.to_u32()])
+            }
+            ti += 1u64
+        }
+        face += 1u64
+    }
+    let bvh = ba_core.dom.geom.TriBvh.build(positions_f64.view_of(), tri_indices.view_of())
+    .Some(SrcSurface {
+        positions_f64: positions_f64
+        tris: tris
+        bvh: bvh
+    })
+}
+
+priv fn SrcSurface.closest(s: SrcSurface, p: [f64; 3], max_dist: Option<f64>) -> Option<(SrcTri, ba_core.dom.geom.PointHit)> {
+    let .Some(hit) = ba_core.dom.geom.TriBvh.closest_point(s.bvh, p) else {
+        return .None
+    }
+    if max_dist is .Some(limit) {
+        if hit.distance > limit {
+            return .None
+        }
+    }
+    let tri = match s.tris.get_cloned(hit.triangle.to_u64()) {
+        .Some(v) => v
+        .None => return .None
+    }
+    .Some((tri, hit))
+}
+
+/// Bidirectional raycast (+dir and -dir) matching mesh_remap_bvhtree_query_raycast.
+priv fn SrcSurface.raycast_bidir(s: SrcSurface, origin: [f64; 3], dir: [f64; 3], max_dist: Option<f64>) -> Option<(SrcTri, ba_core.dom.geom.RayHit)> {
+    let len_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]
+    if !std.f64.is_finite(len_sq) || len_sq <= 1e-24f64 {
+        return .None
+    }
+    let inv_len = 1.0f64 / std.f64.sqrt(len_sq)
+    let unit = [dir[0] * inv_len, dir[1] * inv_len, dir[2] * inv_len]
+    let limit = if max_dist is .Some(v) { v } else { std.f64.INFINITY }
+    let pos_hit = ba_core.dom.geom.TriBvh.raycast(s.bvh, origin, unit, limit)
+    let neg_limit: f64 = if pos_hit is .Some(h) { h.t } else { limit }
+    let neg_hit = ba_core.dom.geom.TriBvh.raycast(s.bvh, origin, [0.0f64 - unit[0], 0.0f64 - unit[1], 0.0f64 - unit[2]], neg_limit)
+    let chosen: ba_core.dom.geom.RayHit = if pos_hit is .Some(p) && neg_hit is .Some(n) {
+        if n.t < p.t { n } else { p }
+    } else if pos_hit is .Some(p) {
+        p
+    } else if neg_hit is .Some(n) {
+        n
+    } else {
+        return .None
+    }
+    if chosen.t > limit {
+        return .None
+    }
+    let tri = match s.tris.get_cloned(chosen.triangle.to_u64()) {
+        .Some(v) => v
+        .None => return .None
+    }
+    .Some((tri, chosen))
+}
+
+priv fn SrcSurface.barycentric(s: SrcSurface, tri: SrcTri, p: [f64; 3]) -> [f32; 3] {
+    return clamped_barycentric(p, s.positions_f64[tri.verts[0]], s.positions_f64[tri.verts[1]], s.positions_f64[tri.verts[2]])
+}
+
+priv fn cb_sub3(u: [f64; 3], v: [f64; 3]) -> [f64; 3] {
+    [u[0] - v[0], u[1] - v[1], u[2] - v[2]]
+}
+
+priv fn cb_dot3(u: [f64; 3], v: [f64; 3]) -> f64 {
+    u[0] * v[0] + u[1] * v[1] + u[2] * v[2]
+}
+
+priv fn cb_cross3(u: [f64; 3], v: [f64; 3]) -> [f64; 3] {
+    [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+}
+
+priv fn cb_seg_proj(p: [f64; 3], s: [f64; 3], e: [f64; 3]) -> (f64, f64) {
+    let se = cb_sub3(e, s)
+    let l2 = cb_dot3(se, se)
+    let t: f64 = if l2 > 0.0f64 {
+        std.f64.clamp(cb_dot3(cb_sub3(p, s), se) / l2, 0.0f64, 1.0f64)
+    } else {
+        0.0f64
+    }
+    let q = [s[0] + se[0] * t, s[1] + se[1] * t, s[2] + se[2] * t]
+    let dq = cb_sub3(p, q)
+    (cb_dot3(dq, dq), t)
+}
+
+/// Exact clamped barycentric coordinates (w0, w1, w2) in [0, 1] with w0 + w1 + w2 == 1.
+priv fn clamped_barycentric(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f32; 3] {
+    let ab = cb_sub3(b, a)
+    let ac = cb_sub3(c, a)
+    let ap = cb_sub3(p, a)
+    let n = cb_cross3(ab, ac)
+    let nn = cb_dot3(n, n)
+    let wide = nn > 1e-12f64 * cb_dot3(ab, ab) * cb_dot3(ac, ac)
+
+    if wide {
+        let d1 = cb_dot3(ab, ap)
+        let d2 = cb_dot3(ac, ap)
+        if d1 <= 0.0f64 && d2 <= 0.0f64 {
+            return [1.0f32, 0.0f32, 0.0f32]
+        }
+        let bp = cb_sub3(p, b)
+        let d3 = cb_dot3(ab, bp)
+        let d4 = cb_dot3(ac, bp)
+        if d3 >= 0.0f64 && d4 <= d3 {
+            return [0.0f32, 1.0f32, 0.0f32]
+        }
+        let cp = cb_sub3(p, c)
+        let d5 = cb_dot3(ab, cp)
+        let d6 = cb_dot3(ac, cp)
+        if d6 >= 0.0f64 && d5 <= d6 {
+            return [0.0f32, 0.0f32, 1.0f32]
+        }
+        let vc = d1 * d4 - d3 * d2
+        if vc <= 0.0f64 && d1 >= 0.0f64 && d3 <= 0.0f64 && (d1 - d3) > 0.0f64 {
+            let vv = std.f64.clamp(d1 / (d1 - d3), 0.0f64, 1.0f64).to_f32()
+            return [1.0f32 - vv, vv, 0.0f32]
+        }
+        let vb = d5 * d2 - d1 * d6
+        if vb <= 0.0f64 && d2 >= 0.0f64 && d6 <= 0.0f64 && (d2 - d6) > 0.0f64 {
+            let ww = std.f64.clamp(d2 / (d2 - d6), 0.0f64, 1.0f64).to_f32()
+            return [1.0f32 - ww, 0.0f32, ww]
+        }
+        let va = d3 * d6 - d5 * d4
+        let edge_bc = (d4 - d3) + (d5 - d6)
+        if va <= 0.0f64 && (d4 - d3) >= 0.0f64 && (d5 - d6) >= 0.0f64 && edge_bc > 0.0f64 {
+            let ww = std.f64.clamp((d4 - d3) / edge_bc, 0.0f64, 1.0f64).to_f32()
+            return [0.0f32, 1.0f32 - ww, ww]
+        }
+        let denom = va + vb + vc
+        if denom > 0.0f64 && std.f64.is_finite(denom) {
+            let v = std.f64.clamp(vb / denom, 0.0f64, 1.0f64)
+            let w = std.f64.clamp(vc / denom, 0.0f64, 1.0f64)
+            if v + w > 1.0f64 {
+                let ss = v + w
+                v = v / ss
+                w = w / ss
+            }
+            let u = std.f64.clamp(1.0f64 - v - w, 0.0f64, 1.0f64)
+            return [u.to_f32(), v.to_f32(), w.to_f32()]
+        }
+    }
+
+    // Thin or collinear triangle fallback: project onto the closest edge.
+    let abp = cb_seg_proj(p, a, b)
+    let bcp = cb_seg_proj(p, b, c)
+    let cap = cb_seg_proj(p, c, a)
+    let dab = abp.0
+    let tab = abp.1
+    let dbc = bcp.0
+    let tbc = bcp.1
+    let dca = cap.0
+    let tca = cap.1
+    if dab <= dbc && dab <= dca {
+        let t = tab.to_f32()
+        return [1.0f32 - t, t, 0.0f32]
+    } else if dbc <= dca {
+        let t = tbc.to_f32()
+        return [0.0f32, 1.0f32 - t, t]
+    } else {
+        let t = tca.to_f32()
+        return [t, 0.0f32, 1.0f32 - t]
+    }
+}
+
+// Fast AABB BVH over 3D points for O(log V) nearest-vertex lookups.
+priv const POINT_LEAF: u64 = 8u64
+
+@derive(Copy)
+priv struct BoxNode {
+    min: [f64; 3]
+    max: [f64; 3]
+    first: u32
+    second: u32
+    leaf: bool
+}
+
+priv struct PointBvh {
+    order: Vec<u64>
+    pts: Vec<[f64; 3]>
+    nodes: Vec<BoxNode>
+}
+
+priv fn dt_point_split_node(
+    mut nodes: Vec<BoxNode>,
+    mut order: Vec<u64>,
+    start: u64,
+    end: u64,
+    pts: [[f64; 3]],
+) -> u32 {
+    let min: [f64; 3] = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+    let max: [f64; 3] = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+    let oi = start
+    while oi < end {
+        let idx = order[oi]
+        let p = pts[idx]
+        let k = 0u64
+        while k < 3u64 {
+            min[k] = std.f64.min(min[k], p[k])
+            max[k] = std.f64.max(max[k], p[k])
+            k += 1u64
+        }
+        oi += 1u64
+    }
+    let slot = nodes.len().to_u32()
+    nodes.push(BoxNode {
+        min: min
+        max: max
+        first: start.to_u32()
+        second: end.to_u32()
+        leaf: true
+    })
+    if end - start > POINT_LEAF {
+        let ext = [max[0] - min[0], max[1] - min[1], max[2] - min[2]]
+        let axis: u64 = if ext[0] >= ext[1] && ext[0] >= ext[2] {
+            0u64
+        } else if ext[1] >= ext[2] {
+            1u64
+        } else {
+            2u64
+        }
+        let mid = start + (end - start) / 2u64
+        let tmp = Vec.with_capacity<u64>(end - start)
+        let k = start
+        while k < end {
+            tmp.push(order[k])
+            k += 1u64
+        }
+        tmp.sort_by { a, b => dt_total_cmp(pts[a][axis], pts[b][axis]).then(a.cmp(b)) }
+        let j = 0u64
+        while j < tmp.len() {
+            order[start + j] = tmp[j]
+            j += 1u64
+        }
+        let left = dt_point_split_node(mut nodes, mut order, start, mid, pts)
+        let right = dt_point_split_node(mut nodes, mut order, mid, end, pts)
+        nodes[slot.to_u64()].first = left
+        nodes[slot.to_u64()].second = right
+        nodes[slot.to_u64()].leaf = false
+    }
+    slot
+}
+
+priv fn PointBvh.build(positions: [[f32; 3]]) -> PointBvh {
+    let pts = Vec.with_capacity<[f64; 3]>(positions.len())
+    let i = 0u64
+    while i < positions.len() {
+        let p = positions[i]
+        pts.push([p[0].to_f64(), p[1].to_f64(), p[2].to_f64()])
+        i += 1u64
+    }
+    let order = Vec.with_capacity<u64>(pts.len())
+    i = 0u64
+    while i < pts.len() {
+        order.push(i)
+        i += 1u64
+    }
+    let nodes = Vec.new<BoxNode>()
+    if !pts.is_empty() {
+        let _ = dt_point_split_node(mut nodes, mut order, 0u64, pts.len(), pts.view_of())
+    }
+    PointBvh { order: order, pts: pts, nodes: nodes }
+}
+
+priv fn PointBvh.nearest(s: PointBvh, query: [f64; 3], max_dist: Option<f64>) -> Option<(u64, f64)> {
+    if s.nodes.is_empty() {
+        return .None
+    }
+    let root = s.nodes[0]
+    let best_d2 = if max_dist is .Some(d) { d * d } else { std.f64.INFINITY }
+    let best_idx = std.u64.MAX
+    let root_d2 = aabb_dist2(query, root.min, root.max)
+    if root_d2 > best_d2 {
+        return .None
+    }
+    let stack = Vec.new<(u32, f64)>()
+    stack.push((0u32, root_d2))
+    while stack.try_pop() is .Some(item) {
+        let node_idx = item.0
+        let bound_d2 = item.1
+        if bound_d2 > best_d2 {
+            continue
+        }
+        let node = s.nodes[node_idx.to_u64()]
+        if node.leaf {
+            let oi = node.first.to_u64()
+            while oi < node.second.to_u64() {
+                let v_idx = s.order[oi]
+                let p = s.pts[v_idx]
+                let dx = query[0] - p[0]
+                let dy = query[1] - p[1]
+                let dz = query[2] - p[2]
+                let d2 = dx * dx + dy * dy + dz * dz
+                if d2 < best_d2 || (d2 == best_d2 && v_idx < best_idx) {
+                    best_d2 = d2
+                    best_idx = v_idx
+                }
+                oi += 1u64
+            }
+        } else {
+            let c0 = node.first
+            let c1 = node.second
+            let n0 = s.nodes[c0.to_u64()]
+            let n1 = s.nodes[c1.to_u64()]
+            let d0 = aabb_dist2(query, n0.min, n0.max)
+            let d1 = aabb_dist2(query, n1.min, n1.max)
+            if d0 <= d1 {
+                if d1 <= best_d2 {
+                    stack.push((c1, d1))
+                }
+                if d0 <= best_d2 {
+                    stack.push((c0, d0))
+                }
+            } else {
+                if d0 <= best_d2 {
+                    stack.push((c0, d0))
+                }
+                if d1 <= best_d2 {
+                    stack.push((c1, d1))
+                }
+            }
+        }
+    }
+    if best_idx != std.u64.MAX {
+        return .Some((best_idx, std.f64.sqrt(best_d2)))
+    }
+    .None
+}
+
+priv struct EdgeBvh {
+    edges: Vec<[u64; 2]>
+    pts: Vec<[f64; 3]>
+    order: Vec<u64>
+    nodes: Vec<BoxNode>
+}
+
+priv fn dt_edge_mid_key(edges: [[u64; 2]], pts: [[f64; 3]], idx: u64, axis: u64) -> f64 {
+    let ed = edges[idx]
+    return 0.5f64 * (pts[ed[0]][axis] + pts[ed[1]][axis])
+}
+
+priv fn dt_edge_split_node(
+    mut nodes: Vec<BoxNode>,
+    mut order: Vec<u64>,
+    start: u64,
+    end: u64,
+    edges: [[u64; 2]],
+    pts: [[f64; 3]],
+) -> u32 {
+    let min: [f64; 3] = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+    let max: [f64; 3] = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+    let cmin: [f64; 3] = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+    let cmax: [f64; 3] = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+    let oi = start
+    while oi < end {
+        let eidx = order[oi]
+        let ed = edges[eidx]
+        let pa = pts[ed[0]]
+        let pb = pts[ed[1]]
+        let k = 0u64
+        while k < 3u64 {
+            let lo = if pa[k] < pb[k] { pa[k] } else { pb[k] }
+            let hi = if pa[k] > pb[k] { pa[k] } else { pb[k] }
+            min[k] = std.f64.min(min[k], lo)
+            max[k] = std.f64.max(max[k], hi)
+            let mid_k = 0.5f64 * (pa[k] + pb[k])
+            cmin[k] = std.f64.min(cmin[k], mid_k)
+            cmax[k] = std.f64.max(cmax[k], mid_k)
+            k += 1u64
+        }
+        oi += 1u64
+    }
+    let slot = nodes.len().to_u32()
+    nodes.push(BoxNode {
+        min: min
+        max: max
+        first: start.to_u32()
+        second: end.to_u32()
+        leaf: true
+    })
+    if end - start > POINT_LEAF {
+        let ext = [cmax[0] - cmin[0], cmax[1] - cmin[1], cmax[2] - cmin[2]]
+        let axis: u64 = if ext[0] >= ext[1] && ext[0] >= ext[2] {
+            0u64
+        } else if ext[1] >= ext[2] {
+            1u64
+        } else {
+            2u64
+        }
+        let mid = start + (end - start) / 2u64
+        let tmp = Vec.with_capacity<u64>(end - start)
+        let k = start
+        while k < end {
+            tmp.push(order[k])
+            k += 1u64
+        }
+        tmp.sort_by { a, b => dt_total_cmp(dt_edge_mid_key(edges, pts, a, axis), dt_edge_mid_key(edges, pts, b, axis)).then(a.cmp(b)) }
+        let j = 0u64
+        while j < tmp.len() {
+            order[start + j] = tmp[j]
+            j += 1u64
+        }
+        let left = dt_edge_split_node(mut nodes, mut order, start, mid, edges, pts)
+        let right = dt_edge_split_node(mut nodes, mut order, mid, end, edges, pts)
+        nodes[slot.to_u64()].first = left
+        nodes[slot.to_u64()].second = right
+        nodes[slot.to_u64()].leaf = false
+    }
+    slot
+}
+
+priv fn EdgeBvh.build(mesh: ba_blend.Mesh) -> EdgeBvh {
+    let pts = Vec.with_capacity<[f64; 3]>(mesh.positions.len())
+    let pi = 0u64
+    while pi < mesh.positions.len() {
+        let p = mesh.positions[pi]
+        pts.push([p[0].to_f64(), p[1].to_f64(), p[2].to_f64()])
+        pi += 1u64
+    }
+    let edges = Vec.new<[u64; 2]>()
+    if !mesh.edges.is_empty() {
+        let ei = 0u64
+        while ei < mesh.edges.len() {
+            let e = mesh.edges[ei]
+            edges.push([e[0].to_u64(), e[1].to_u64()])
+            ei += 1u64
+        }
+    } else {
+        let seen = Set.new<ba_core.U64Pair>()
+        let wi = 0u64
+        while wi + 1u64 < mesh.face_offsets.len() {
+            let s = mesh.face_offsets[wi].to_u64()
+            let e = mesh.face_offsets[wi + 1u64].to_u64()
+            let c = s
+            while c < e {
+                let a = mesh.corner_verts[c].to_u64()
+                let b_idx = if c + 1u64 == e { s } else { c + 1u64 }
+                let b = mesh.corner_verts[b_idx].to_u64()
+                let lo = if a < b { a } else { b }
+                let hi = if a > b { a } else { b }
+                if seen.insert(ba_core.U64Pair { a: lo, b: hi }) {
+                    edges.push([a, b])
+                }
+                c += 1u64
+            }
+            wi += 1u64
+        }
+    }
+    let order = Vec.with_capacity<u64>(edges.len())
+    let oi = 0u64
+    while oi < edges.len() {
+        order.push(oi)
+        oi += 1u64
+    }
+    let nodes = Vec.new<BoxNode>()
+    if !edges.is_empty() {
+        let _ = dt_edge_split_node(mut nodes, mut order, 0u64, edges.len(), edges.view_of(), pts.view_of())
+    }
+    EdgeBvh { edges: edges, pts: pts, order: order, nodes: nodes }
+}
+
+priv fn EdgeBvh.nearest(s: EdgeBvh, query: [f64; 3], max_dist: Option<f64>) -> Option<([u64; 2], f32)> {
+    if s.nodes.is_empty() {
+        return .None
+    }
+    let root = s.nodes[0]
+    let best_d2 = if max_dist is .Some(d) { d * d } else { std.f64.INFINITY }
+    let best_e = std.u64.MAX
+    let best_t = 0.0f64
+    let root_d2 = aabb_dist2(query, root.min, root.max)
+    if root_d2 > best_d2 {
+        return .None
+    }
+    let stack = Vec.new<(u32, f64)>()
+    stack.push((0u32, root_d2))
+    while stack.try_pop() is .Some(item) {
+        let node_idx = item.0
+        let bound_d2 = item.1
+        if bound_d2 > best_d2 {
+            continue
+        }
+        let node = s.nodes[node_idx.to_u64()]
+        if node.leaf {
+            let oi = node.first.to_u64()
+            while oi < node.second.to_u64() {
+                let e_idx = s.order[oi]
+                let ed = s.edges[e_idx]
+                let pa = s.pts[ed[0]]
+                let pb = s.pts[ed[1]]
+                let ab = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]]
+                let l2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2]
+                let t: f64 = if l2 > 0.0f64 {
+                    std.f64.clamp(((query[0] - pa[0]) * ab[0] + (query[1] - pa[1]) * ab[1] + (query[2] - pa[2]) * ab[2]) / l2, 0.0f64, 1.0f64)
+                } else {
+                    0.0f64
+                }
+                let dx = query[0] - (pa[0] + ab[0] * t)
+                let dy = query[1] - (pa[1] + ab[1] * t)
+                let dz = query[2] - (pa[2] + ab[2] * t)
+                let d2 = dx * dx + dy * dy + dz * dz
+                if d2 < best_d2 || (d2 == best_d2 && e_idx < best_e) {
+                    best_d2 = d2
+                    best_e = e_idx
+                    best_t = t
+                }
+                oi += 1u64
+            }
+        } else {
+            let c0 = node.first
+            let c1 = node.second
+            let n0 = s.nodes[c0.to_u64()]
+            let n1 = s.nodes[c1.to_u64()]
+            let d0 = aabb_dist2(query, n0.min, n0.max)
+            let d1 = aabb_dist2(query, n1.min, n1.max)
+            if d0 <= d1 {
+                if d1 <= best_d2 {
+                    stack.push((c1, d1))
+                }
+                if d0 <= best_d2 {
+                    stack.push((c0, d0))
+                }
+            } else {
+                if d0 <= best_d2 {
+                    stack.push((c0, d0))
+                }
+                if d1 <= best_d2 {
+                    stack.push((c1, d1))
+                }
+            }
+        }
+    }
+    if best_e != std.u64.MAX {
+        return .Some((s.edges[best_e], best_t.to_f32()))
+    }
+    .None
+}
+
+priv fn aabb_dist2(p: [f64; 3], min: [f64; 3], max: [f64; 3]) -> f64 {
+    let sum = 0.0f64
+    let k = 0u64
+    while k < 3u64 {
+        let d = std.f64.max(std.f64.max(min[k] - p[k], p[k] - max[k]), 0.0f64)
+        sum += d * d
+        k += 1u64
+    }
+    sum
+}
+
+priv fn corner_angle(dot: f32) -> f32 {
+    let m = 1.0f32 - (1.0f32 - std.f32.min(std.f32.abs(dot), 1.0f32))
+    let angle = std.f32.sqrt(1.0f32 - m) * (ba_core.FRAC_PI_2_F32 + m * (-0.213_300_99f32 + m * (0.077_980_48f32 - m * 0.021_640_95f32)))
+    if dot < 0.0f32 { return ba_core.PI_F32 - angle }
+    angle
+}
+
+priv fn compute_vertex_normals(mesh: ba_blend.Mesh, face_normals: [[f32; 3]]) -> Vec<[f32; 3]> {
+    if mesh.normals.len() == mesh.positions.len() {
+        return mesh.normals.clone()
+    }
+    let nverts = mesh.positions.len()
+    let sums = Vec.filled<math.Vec3>(nverts, math.Vec3.ZERO)
+    let used = Vec.filled<bool>(nverts, false)
+    let face = 0u64
+    while face + 1u64 < mesh.face_offsets.len() {
+        let start = mesh.face_offsets[face].to_u64()
+        let end = mesh.face_offsets[face + 1u64].to_u64()
+        let verts_len = end - start
+        let fnor = ba_core.v3_arr(face_normals[face])
+        let i = 0u64
+        while i < verts_len {
+            let idx = mesh.corner_verts[start + i].to_u64()
+            let p = ba_core.v3_arr(mesh.positions[idx])
+            let prev_idx = mesh.corner_verts[start + ((i + verts_len - 1u64) % verts_len)].to_u64()
+            let next_idx = mesh.corner_verts[start + ((i + 1u64) % verts_len)].to_u64()
+            let prev = ba_core.v3_arr(mesh.positions[prev_idx])
+            let next = ba_core.v3_arr(mesh.positions[next_idx])
+            let d_prev = prev.sub(p).normalize_or_zero()
+            let d_next = next.sub(p).normalize_or_zero()
+            let angle = corner_angle(d_prev.dot(d_next))
+            used[idx] = true
+            sums[idx] = sums[idx].add(fnor.scale(angle))
+            i += 1u64
+        }
+        face += 1u64
+    }
+    let out = Vec.with_capacity<[f32; 3]>(nverts)
+    let idx = 0u64
+    while idx < nverts {
+        let n: math.Vec3 = if used[idx] {
+            sums[idx].normalize_or_zero()
+        } else {
+            ba_core.v3_arr(mesh.positions[idx]).normalize_or_zero()
+        }
+        if n.length_sq() > 0.0f32 {
+            out.push([n.x, n.y, n.z])
+        } else {
+            out.push([0.0f32, 0.0f32, 1.0f32])
+        }
+        idx += 1u64
+    }
+    out
+}
+
+/// Resolve accurate face-corner normals for a mesh, respecting custom normals,
+/// sharp_face, and sharp_edge fans.
+priv fn compute_corner_normals(mesh: ba_blend.Mesh, face_normals: [[f32; 3]]) -> Option<Vec<[f32; 3]>> {
+    let corners = mesh.corner_verts.len()
+    let faces = mesh.face_count()
+    if corners == 0u64 {
+        return .Some(Vec.new<[f32; 3]>())
+    }
+    if mesh.custom_normals is .Some(custom) {
+        match custom {
+            .Float { domain, values } => {
+                if domain == ba_blend.MeshDomain.Corner && values.len() == corners {
+                    let out = Vec.with_capacity<[f32; 3]>(corners)
+                    let f = 0u64
+                    while f + 1u64 < mesh.face_offsets.len() {
+                        let w0 = mesh.face_offsets[f].to_u64()
+                        let w1 = mesh.face_offsets[f + 1u64].to_u64()
+                        let fallback = ba_core.v3_arr(face_normals[f])
+                        let ci = w0
+                        while ci < w1 {
+                            let vv = ba_core.v3_arr(values[ci]).normalize_or_zero()
+                            if vv.length_sq() > 0.0f32 {
+                                out.push([vv.x, vv.y, vv.z])
+                            } else {
+                                out.push([fallback.x, fallback.y, fallback.z])
+                            }
+                            ci += 1u64
+                        }
+                        f += 1u64
+                    }
+                    return .Some(out)
+                } else if domain == ba_blend.MeshDomain.Face && values.len() == faces {
+                    let out = Vec.filled<[f32; 3]>(corners, [0.0f32; 3])
+                    let f = 0u64
+                    while f + 1u64 < mesh.face_offsets.len() {
+                        let w0 = mesh.face_offsets[f].to_u64()
+                        let w1 = mesh.face_offsets[f + 1u64].to_u64()
+                        let vv = ba_core.v3_arr(values[f]).normalize_or_zero()
+                        let nn: [f32; 3] = if vv.length_sq() > 0.0f32 {
+                            [vv.x, vv.y, vv.z]
+                        } else {
+                            face_normals[f]
+                        }
+                        let ci = w0
+                        while ci < w1 {
+                            out[ci] = nn
+                            ci += 1u64
+                        }
+                        f += 1u64
+                    }
+                    return .Some(out)
+                } else if domain == ba_blend.MeshDomain.Point && values.len() == mesh.positions.len() {
+                    let out = Vec.with_capacity<[f32; 3]>(corners)
+                    let ci = 0u64
+                    while ci < corners {
+                        let v_idx = mesh.corner_verts[ci].to_u64()
+                        let vv = ba_core.v3_arr(values[v_idx]).normalize_or_zero()
+                        if vv.length_sq() > 0.0f32 {
+                            out.push([vv.x, vv.y, vv.z])
+                        } else {
+                            out.push([0.0f32, 0.0f32, 1.0f32])
+                        }
+                        ci += 1u64
+                    }
+                    return .Some(out)
+                } else {
+                    return .None
+                }
+            }
+            .Encoded { domain, values } => {
+                let any_nonzero = false
+                let pi0 = 0u64
+                while pi0 < values.len() {
+                    let p = values[pi0]
+                    if p[0] != 0i16 || p[1] != 0i16 {
+                        any_nonzero = true
+                        break
+                    }
+                    pi0 += 1u64
+                }
+                if domain == ba_blend.MeshDomain.Corner && values.len() == corners {
+                    if any_nonzero {
+                        return fan_normals_ensured(mesh, face_normals, .Some(values.view_of()))
+                    }
+                } else if !any_nonzero {
+                    // all-zero pairs are no-ops
+                } else {
+                    return .None
+                }
+            }
+        }
+    }
+
+    let any_flat = false
+    let any_smooth = false
+    let f = 0u64
+    while f < faces {
+        let is_sharp = if f < mesh.sharp_face.len() && mesh.sharp_face[f] { true } else { false }
+        if is_sharp { any_flat = true }
+        if !is_sharp { any_smooth = true }
+        f += 1u64
+    }
+    if any_flat && !any_smooth {
+        let out = Vec.filled<[f32; 3]>(corners, [0.0f32; 3])
+        let fi = 0u64
+        while fi + 1u64 < mesh.face_offsets.len() {
+            let w0 = mesh.face_offsets[fi].to_u64()
+            let w1 = mesh.face_offsets[fi + 1u64].to_u64()
+            let nn = face_normals[fi]
+            let ci = w0
+            while ci < w1 {
+                out[ci] = nn
+                ci += 1u64
+            }
+            fi += 1u64
+        }
+        return .Some(out)
+    }
+    let has_sharp_edge = false
+    let sei = 0u64
+    while sei < mesh.sharp_edge.len() {
+        if mesh.sharp_edge[sei] {
+            has_sharp_edge = true
+            break
+        }
+        sei += 1u64
+    }
+    if has_sharp_edge || any_flat {
+        return fan_normals_ensured(mesh, face_normals, .None)
+    }
+    let vnormals = compute_vertex_normals(mesh, face_normals)
+    let out = Vec.with_capacity<[f32; 3]>(corners)
+    let ci = 0u64
+    while ci < corners {
+        let v = mesh.corner_verts[ci].to_u64()
+        out.push(vnormals[v])
+        ci += 1u64
+    }
+    .Some(out)
+}
+
+priv fn fan_normals_ensured(mesh: ba_blend.Mesh, face_normals: [[f32; 3]], pairs: Option<[[i16; 2]]>) -> Option<Vec<[f32; 3]>> {
+    if mesh.corner_edges.len() == mesh.corner_verts.len() {
+        match ba_core.blend_bridge.geometry.fan_normals(mesh, face_normals, pairs) {
+            .Ok(v) => return .Some(v)
+            .Err(_) => return .None
+        }
+    }
+    let tmp = ba_blend.Mesh.empty()
+    tmp.positions = mesh.positions.clone()
+    tmp.edges = mesh.edges.clone()
+    tmp.corner_verts = mesh.corner_verts.clone()
+    tmp.corner_edges = mesh.corner_edges.clone()
+    tmp.face_offsets = mesh.face_offsets.clone()
+    tmp.sharp_face = mesh.sharp_face.clone()
+    tmp.sharp_edge = mesh.sharp_edge.clone()
+    match ba_core.blend_bridge.stack_geometry.edges(mut tmp) {
+        .Ok(_) => {}
+        .Err(_) => return .None
+    }
+    match ba_core.blend_bridge.geometry.fan_normals(tmp, face_normals, pairs) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn face_center(positions: [[f32; 3]], verts: [i32]) -> [f32; 3] {
+    if verts.is_empty() {
+        return [0.0f32; 3]
+    }
+    let sum = math.Vec3.ZERO
+    let i = 0u64
+    while i < verts.len() {
+        let v = verts[i].to_u64()
+        sum = sum.add(ba_core.v3_arr(positions[v]))
+        i += 1u64
+    }
+    let c = sum.scale(1.0f32 / verts.len().to_f32())
+    [c.x, c.y, c.z]
+}
+
+// Build vertex remap table (BKE_mesh_remap_calc_verts_from_mesh).
+priv fn remap_vertices(
+    mode: i64,
+    xform: SpaceXform,
+    max_dist: Option<f64>,
+    dst: ba_blend.Mesh,
+    src: ba_blend.Mesh,
+    src_surface: Option<SrcSurface>,
+) -> Vec<RemapEntry> {
+    let dst_n = dst.positions.len()
+    let src_n = src.positions.len()
+    let out = Vec.filled<RemapEntry>(dst_n, RemapEntry.None)
+    if dst_n == 0u64 || src_n == 0u64 {
+        return out
+    }
+    match mode {
+        m if m == MREMAP_MODE_TOPOLOGY => {
+            if dst_n == src_n {
+                let i = 0u64
+                while i < dst_n {
+                    out[i] = RemapEntry.One(i)
+                    i += 1u64
+                }
+            }
+        }
+        m if m == MREMAP_MODE_VERT_NEAREST => {
+            let bvh = PointBvh.build(src.positions.view_of())
+            let i = 0u64
+            while i < dst_n {
+                let p = dst.positions[i]
+                let q = SpaceXform.point_to_src(xform, p)
+                if PointBvh.nearest(bvh, q, max_dist) is .Some(found) {
+                    out[i] = RemapEntry.One(found.0)
+                }
+                i += 1u64
+            }
+        }
+        m if m == MREMAP_MODE_VERT_EDGE_NEAREST || m == MREMAP_MODE_VERT_EDGEINTERP_NEAREST => {
+            let ebvh = EdgeBvh.build(src)
+            if ebvh.edges.is_empty() {
+                return out
+            }
+            let i = 0u64
+            while i < dst_n {
+                let p = dst.positions[i]
+                let q = SpaceXform.point_to_src(xform, p)
+                if EdgeBvh.nearest(ebvh, q, max_dist) is .Some(found) {
+                    let ed = found.0
+                    let t = found.1
+                    let v0 = ed[0]
+                    let v1 = ed[1]
+                    if mode == MREMAP_MODE_VERT_EDGE_NEAREST {
+                        let pick = if t > 0.5f32 { v1 } else { v0 }
+                        out[i] = RemapEntry.One(pick)
+                    } else {
+                        out[i] = RemapEntry.Two([v0, v1], [1.0f32 - t, t])
+                    }
+                }
+                i += 1u64
+            }
+        }
+        m if m == MREMAP_MODE_VERT_FACE_NEAREST => {
+            let .Some(surface) = src_surface else {
+                return out
+            }
+            if src.face_count() == 0u64 {
+                return out
+            }
+            let i = 0u64
+            while i < dst_n {
+                let p = dst.positions[i]
+                let q = SpaceXform.point_to_src(xform, p)
+                if SrcSurface.closest(surface, q, max_dist) is .Some(found) {
+                    let tri = found.0
+                    let hit = found.1
+                    let start = src.face_offsets[tri.face].to_u64()
+                    let end = src.face_offsets[tri.face + 1u64].to_u64()
+                    let best_v = tri.verts[0]
+                    let best_d2 = std.f64.INFINITY
+                    let ci = start
+                    while ci < end {
+                        let cv = src.corner_verts[ci]
+                        let vp = surface.positions_f64[cv.to_u64()]
+                        let dx = hit.point[0] - vp[0]
+                        let dy = hit.point[1] - vp[1]
+                        let dz = hit.point[2] - vp[2]
+                        let d2 = dx * dx + dy * dy + dz * dz
+                        if d2 < best_d2 {
+                            best_d2 = d2
+                            best_v = cv.to_u64()
+                        }
+                        ci += 1u64
+                    }
+                    out[i] = RemapEntry.One(best_v)
+                }
+                i += 1u64
+            }
+        }
+        m if m == MREMAP_MODE_VERT_POLYINTERP_NEAREST => {
+            let .Some(surface) = src_surface else {
+                return out
+            }
+            if src.face_count() == 0u64 {
+                return out
+            }
+            let i = 0u64
+            while i < dst_n {
+                let p = dst.positions[i]
+                let q = SpaceXform.point_to_src(xform, p)
+                if SrcSurface.closest(surface, q, max_dist) is .Some(found) {
+                    let tri = found.0
+                    let hit = found.1
+                    let w = SrcSurface.barycentric(surface, tri, hit.point)
+                    out[i] = RemapEntry.Three(tri.verts, w)
+                }
+                i += 1u64
+            }
+        }
+        m if m == MREMAP_MODE_VERT_POLYINTERP_VNORPROJ => {
+            let .Some(surface) = src_surface else {
+                return out
+            }
+            if src.face_count() == 0u64 {
+                return out
+            }
+            let dst_fnors = ba_core.blend_bridge.geometry.face_normals(dst, 1u64)
+            let dst_vnors = compute_vertex_normals(dst, dst_fnors.view_of())
+            let i = 0u64
+            while i < dst_n {
+                let p = dst.positions[i]
+                let origin = SpaceXform.point_to_src(xform, p)
+                let dir = SpaceXform.dir_to_src(xform, dst_vnors[i])
+                if SrcSurface.raycast_bidir(surface, origin, dir, max_dist) is .Some(found) {
+                    let tri = found.0
+                    let hit = found.1
+                    let w = SrcSurface.barycentric(surface, tri, hit.point)
+                    out[i] = RemapEntry.Three(tri.verts, w)
+                }
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+// Build loop/corner remap table (BKE_mesh_remap_calc_loops_from_mesh).
+priv fn remap_loops(
+    mode: i64,
+    xform: SpaceXform,
+    max_dist: Option<f64>,
+    dst: ba_blend.Mesh,
+    src: ba_blend.Mesh,
+    src_surface: Option<SrcSurface>,
+    src_fnors: [[f32; 3]],
+    src_lnors: Option<[[f32; 3]]>,
+    dst_fnors: [[f32; 3]],
+    dst_lnors: Option<[[f32; 3]]>,
+) -> Vec<RemapEntry> {
+    let dst_n = dst.corner_verts.len()
+    let src_n = src.corner_verts.len()
+    let out = Vec.filled<RemapEntry>(dst_n, RemapEntry.None)
+    if dst_n == 0u64 || src_n == 0u64 {
+        return out
+    }
+    match mode {
+        m if m == MREMAP_MODE_TOPOLOGY => {
+            if dst_n == src_n {
+                let i = 0u64
+                while i < dst_n {
+                    out[i] = RemapEntry.One(i)
+                    i += 1u64
+                }
+            }
+        }
+        m if m == MREMAP_MODE_LOOP_NEAREST_POLYNOR || m == MREMAP_MODE_LOOP_NEAREST_LOOPNOR => {
+            let pbvh = PointBvh.build(src.positions.view_of())
+            let src_faces = src.face_count()
+            let src_face_of_corner = Vec.filled<u64>(src_n, 0u64)
+            let vert_to_corners = Vec.with_capacity<Vec<u64>>(src.positions.len())
+            let vert_to_faces = Vec.with_capacity<Vec<u64>>(src.positions.len())
+            let vi = 0u64
+            while vi < src.positions.len() {
+                vert_to_corners.push(Vec.new<u64>())
+                vert_to_faces.push(Vec.new<u64>())
+                vi += 1u64
+            }
+            let src_face_centers = Vec.with_capacity<[f32; 3]>(src_faces)
+            let f = 0u64
+            while f < src_faces {
+                let s = src.face_offsets[f].to_u64()
+                let e = src.face_offsets[f + 1u64].to_u64()
+                let fc_i = s
+                while fc_i < e {
+                    src_face_of_corner[fc_i] = f
+                    fc_i += 1u64
+                }
+                src_face_centers.push(face_center(src.positions.view_of(), src.corner_verts[s..e]))
+                let c = s
+                while c < e {
+                    let v = src.corner_verts[c].to_u64()
+                    vert_to_corners[v].push(c)
+                    let list_len = vert_to_faces[v].len()
+                    if list_len == 0u64 || vert_to_faces[v][list_len - 1u64] != f {
+                        vert_to_faces[v].push(f)
+                    }
+                    c += 1u64
+                }
+                f += 1u64
+            }
+            let fn_count = dt_min_u64(dst_fnors.len(), dst.face_count())
+            let f_dst = 0u64
+            while f_dst < fn_count {
+                let dst_fnor = dst_fnors[f_dst]
+                let s_dst = dst.face_offsets[f_dst].to_u64()
+                let e_dst = dst.face_offsets[f_dst + 1u64].to_u64()
+                let d0 = SpaceXform.dir_to_src(xform, dst_fnor)
+                let pnor_dst_src = math.Vec3.new(d0[0].to_f32(), d0[1].to_f32(), d0[2].to_f32())
+                let pcent_dst_in_src: Option<math.Vec3> = .None
+                let c_dst = s_dst
+                while c_dst < e_dst {
+                    let v_dst = dst.corner_verts[c_dst].to_u64()
+                    let q = SpaceXform.point_to_src(xform, dst.positions[v_dst])
+                    let nearest_opt = PointBvh.nearest(pbvh, q, max_dist)
+                    if nearest_opt is .None {
+                        c_dst += 1u64
+                        continue
+                    }
+                    let v_src = (match nearest_opt { .Some(v) => v.0, .None => 0u64 })
+                    if mode == MREMAP_MODE_LOOP_NEAREST_LOOPNOR {
+                        let .Some(slnors) = src_lnors else {
+                            c_dst += 1u64
+                            continue
+                        }
+                        let .Some(dlnors) = dst_lnors else {
+                            c_dst += 1u64
+                            continue
+                        }
+                        let dd = SpaceXform.dir_to_src(xform, dlnors[c_dst])
+                        let lnor_dst_src = math.Vec3.new(dd[0].to_f32(), dd[1].to_f32(), dd[2].to_f32())
+                        let best_dot = -2.0f32
+                        let best_d2 = std.f32.INFINITY
+                        let best_c: Option<u64> = .None
+                        let ci = 0u64
+                        while ci < vert_to_corners[v_src].len() {
+                            let c_src = vert_to_corners[v_src][ci]
+                            let dot = ba_core.v3_arr(slnors[c_src]).dot(lnor_dst_src)
+                            if dot > best_dot - 1e-6f32 {
+                                if pcent_dst_in_src is .None {
+                                    let fc = face_center(dst.positions.view_of(), dst.corner_verts[s_dst..e_dst])
+                                    let p64 = SpaceXform.point_to_src(xform, fc)
+                                    pcent_dst_in_src = .Some(math.Vec3.new(p64[0].to_f32(), p64[1].to_f32(), p64[2].to_f32()))
+                                }
+                                let pcent = match pcent_dst_in_src { .Some(v) => v, .None => math.Vec3.ZERO }
+                                let f_src = src_face_of_corner[c_src]
+                                let d2 = pcent.distance_sq(ba_core.v3_arr(src_face_centers[f_src]))
+                                if dot > best_dot + 1e-6f32 || d2 < best_d2 {
+                                    best_dot = dot
+                                    best_d2 = d2
+                                    best_c = .Some(c_src)
+                                }
+                            }
+                            ci += 1u64
+                        }
+                        if best_c is .Some(chosen) {
+                            out[c_dst] = RemapEntry.One(chosen)
+                        }
+                    } else {
+                        let best_dot = -2.0f32
+                        let best_d2 = std.f32.INFINITY
+                        let best_f: Option<u64> = .None
+                        let fi = 0u64
+                        while fi < vert_to_faces[v_src].len() {
+                            let f_src = vert_to_faces[v_src][fi]
+                            let dot = ba_core.v3_arr(src_fnors[f_src]).dot(pnor_dst_src)
+                            if dot > best_dot - 1e-6f32 {
+                                if pcent_dst_in_src is .None {
+                                    let fc = face_center(dst.positions.view_of(), dst.corner_verts[s_dst..e_dst])
+                                    let p64 = SpaceXform.point_to_src(xform, fc)
+                                    pcent_dst_in_src = .Some(math.Vec3.new(p64[0].to_f32(), p64[1].to_f32(), p64[2].to_f32()))
+                                }
+                                let pcent = match pcent_dst_in_src { .Some(v) => v, .None => math.Vec3.ZERO }
+                                let d2 = pcent.distance_sq(ba_core.v3_arr(src_face_centers[f_src]))
+                                if dot > best_dot + 1e-6f32 || d2 < best_d2 {
+                                    best_dot = dot
+                                    best_d2 = d2
+                                    best_f = .Some(f_src)
+                                }
+                            }
+                            fi += 1u64
+                        }
+                        if best_f is .Some(f_src) {
+                            let fs = src.face_offsets[f_src].to_u64()
+                            let fe = src.face_offsets[f_src + 1u64].to_u64()
+                            let c_src = fs
+                            while c_src < fe {
+                                if src.corner_verts[c_src].to_u64() == v_src {
+                                    out[c_dst] = RemapEntry.One(c_src)
+                                    break
+                                }
+                                c_src += 1u64
+                            }
+                        }
+                    }
+                    c_dst += 1u64
+                }
+                f_dst += 1u64
+            }
+        }
+        m if m == MREMAP_MODE_LOOP_POLY_NEAREST => {
+            let .Some(surface) = src_surface else {
+                return out
+            }
+            let c_dst = 0u64
+            while c_dst < dst.corner_verts.len() {
+                let v_dst = dst.corner_verts[c_dst].to_u64()
+                let q = SpaceXform.point_to_src(xform, dst.positions[v_dst])
+                if SrcSurface.closest(surface, q, max_dist) is .Some(found) {
+                    let tri = found.0
+                    let hit = found.1
+                    let fs = src.face_offsets[tri.face].to_u64()
+                    let fe = src.face_offsets[tri.face + 1u64].to_u64()
+                    let best_c = tri.corners[0]
+                    let best_d2 = std.f64.INFINITY
+                    let c_src = fs
+                    while c_src < fe {
+                        let vp = surface.positions_f64[src.corner_verts[c_src].to_u64()]
+                        let dx = hit.point[0] - vp[0]
+                        let dy = hit.point[1] - vp[1]
+                        let dz = hit.point[2] - vp[2]
+                        let d2 = dx * dx + dy * dy + dz * dz
+                        if d2 < best_d2 {
+                            best_d2 = d2
+                            best_c = c_src
+                        }
+                        c_src += 1u64
+                    }
+                    out[c_dst] = RemapEntry.One(best_c)
+                }
+                c_dst += 1u64
+            }
+        }
+        m if m == MREMAP_MODE_LOOP_POLYINTERP_NEAREST => {
+            let .Some(surface) = src_surface else {
+                return out
+            }
+            let c_dst = 0u64
+            while c_dst < dst.corner_verts.len() {
+                let v_dst = dst.corner_verts[c_dst].to_u64()
+                let q = SpaceXform.point_to_src(xform, dst.positions[v_dst])
+                if SrcSurface.closest(surface, q, max_dist) is .Some(found) {
+                    let tri = found.0
+                    let hit = found.1
+                    let w = SrcSurface.barycentric(surface, tri, hit.point)
+                    out[c_dst] = RemapEntry.Three(tri.corners, w)
+                }
+                c_dst += 1u64
+            }
+        }
+        m if m == MREMAP_MODE_LOOP_POLYINTERP_LNORPROJ => {
+            let .Some(surface) = src_surface else {
+                return out
+            }
+            let .Some(dlnors) = dst_lnors else {
+                return out
+            }
+            let c_dst = 0u64
+            while c_dst < dst.corner_verts.len() {
+                let v_dst = dst.corner_verts[c_dst].to_u64()
+                let origin = SpaceXform.point_to_src(xform, dst.positions[v_dst])
+                let dir = SpaceXform.dir_to_src(xform, dlnors[c_dst])
+                if SrcSurface.raycast_bidir(surface, origin, dir, max_dist) is .Some(found) {
+                    let tri = found.0
+                    let hit = found.1
+                    let w = SrcSurface.barycentric(surface, tri, hit.point)
+                    out[c_dst] = RemapEntry.Three(tri.corners, w)
+                }
+                c_dst += 1u64
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+// Build polygon/face remap table (BKE_mesh_remap_calc_faces_from_mesh).
+priv fn remap_polys(
+    mode: i64,
+    xform: SpaceXform,
+    max_dist: Option<f64>,
+    dst: ba_blend.Mesh,
+    src: ba_blend.Mesh,
+    src_surface: Option<SrcSurface>,
+    dst_fnors: [[f32; 3]],
+) -> Vec<RemapEntry> {
+    let dst_faces = dst.face_count()
+    let src_faces = src.face_count()
+    let out = Vec.filled<RemapEntry>(dst_faces, RemapEntry.None)
+    if dst_faces == 0u64 || src_faces == 0u64 {
+        return out
+    }
+    match mode {
+        m if m == MREMAP_MODE_TOPOLOGY => {
+            if dst_faces == src_faces {
+                let f = 0u64
+                while f < dst_faces {
+                    out[f] = RemapEntry.One(f)
+                    f += 1u64
+                }
+            }
+        }
+        m if m == MREMAP_MODE_POLY_NEAREST => {
+            let .Some(surface) = src_surface else {
+                return out
+            }
+            let f_dst = 0u64
+            while f_dst < dst_faces {
+                let s = dst.face_offsets[f_dst].to_u64()
+                let e = dst.face_offsets[f_dst + 1u64].to_u64()
+                let fc = face_center(dst.positions.view_of(), dst.corner_verts[s..e])
+                let q = SpaceXform.point_to_src(xform, fc)
+                if SrcSurface.closest(surface, q, max_dist) is .Some(found) {
+                    out[f_dst] = RemapEntry.One(found.0.face)
+                }
+                f_dst += 1u64
+            }
+        }
+        m if m == MREMAP_MODE_POLY_NOR || m == MREMAP_MODE_POLY_POLYINTERP_PNORPROJ => {
+            let .Some(surface) = src_surface else {
+                return out
+            }
+            let f_dst = 0u64
+            while f_dst < dst_faces {
+                let s = dst.face_offsets[f_dst].to_u64()
+                let e = dst.face_offsets[f_dst + 1u64].to_u64()
+                let fc = face_center(dst.positions.view_of(), dst.corner_verts[s..e])
+                let origin = SpaceXform.point_to_src(xform, fc)
+                let dir = SpaceXform.dir_to_src(xform, dst_fnors[f_dst])
+                if SrcSurface.raycast_bidir(surface, origin, dir, max_dist) is .Some(found) {
+                    out[f_dst] = RemapEntry.One(found.0.face)
+                }
+                f_dst += 1u64
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Blender data_transfer_interp_float_do (data_transfer.cc).
+priv fn interp_float_do(mix_mode: i64, val_dst: f32, val_src: f32, mix_factor: f32) -> f32 {
+    if mix_mode == CDT_MIX_NOMIX {
+        return val_src
+    }
+    if (mix_mode == CDT_MIX_REPLACE_ABOVE_THRESHOLD && val_dst < mix_factor) || (mix_mode == CDT_MIX_REPLACE_BELOW_THRESHOLD && val_dst > mix_factor) {
+        return val_dst
+    }
+    if mix_mode == CDT_MIX_REPLACE_ABOVE_THRESHOLD || mix_mode == CDT_MIX_REPLACE_BELOW_THRESHOLD {
+        return val_src
+    }
+    let val_ret: f32 = if mix_mode == CDT_MIX_MIX {
+        (val_dst + val_src) * 0.5f32
+    } else if mix_mode == CDT_MIX_ADD {
+        val_dst + val_src
+    } else if mix_mode == CDT_MIX_SUB {
+        val_dst - val_src
+    } else if mix_mode == CDT_MIX_MUL {
+        val_dst * val_src
+    } else {
+        val_src
+    }
+    val_dst + (val_ret - val_dst) * mix_factor
+}
+
+priv fn dt_any_orthonormal_vector(v: math.Vec3) -> math.Vec3 {
+    let sign: f32 = if std.f32.is_nan(v.z) {
+        std.f32.NAN
+    } else {
+        std.f32.copysign(1.0f32, v.z)
+    }
+    let a = -1.0f32 / (sign + v.z)
+    let b = v.x * v.y * a
+    math.Vec3.new(b, sign + v.y * v.y * a, -v.y)
+}
+
+priv fn dt_slerp_pair(u: math.Vec3, v: math.Vec3, f: f32) -> Option<math.Vec3> {
+    let cosom = std.f32.clamp(u.dot(v), -1.0f32, 1.0f32)
+    if cosom < -1.0f32 + std.f32.EPSILON {
+        return .None
+    }
+    let omega: f32 = if cosom < 0.9999f32 { std.f32.acos(cosom) } else { 0.0f32 }
+    let sinom: f32 = if cosom < 0.9999f32 { std.f32.sin(omega) } else { 0.0f32 }
+    let use_slerp = cosom < 0.9999f32 && std.f32.abs(sinom) > 1e-12f32
+    let w0: f32 = if use_slerp { std.f32.sin((1.0f32 - f) * omega) / sinom } else { 1.0f32 - f }
+    let w1: f32 = if use_slerp { std.f32.sin(f * omega) / sinom } else { f }
+    let out = u.scale(w0).add(v.scale(w1)).normalize_or_zero()
+    if out.length_sq() > 0.0f32 {
+        return .Some(out)
+    }
+    .None
+}
+
+/// Blender interp_v3_v3v3_slerp_safe (math_vector.cc).
+priv fn slerp_unit_safe(a: math.Vec3, b: math.Vec3, t: f32) -> math.Vec3 {
+    if t <= 0.0f32 {
+        return a
+    }
+    if t >= 1.0f32 {
+        return b
+    }
+    if dt_slerp_pair(a, b, t) is .Some(res) {
+        return res
+    }
+    let ortho = dt_any_orthonormal_vector(a)
+    if t < 0.5f32 {
+        match dt_slerp_pair(a, ortho, t * 2.0f32) {
+            .Some(v) => return v
+            .None => return a
+        }
+    } else {
+        match dt_slerp_pair(ortho, b, (t - 0.5f32) * 2.0f32) {
+            .Some(v) => return v
+            .None => return b
+        }
+    }
+}
+
+/// Blender layerCopyValue_normal (customdata.cc).
+priv fn mix_normal(dst: math.Vec3, src: math.Vec3, mix_mode: i64, mix_factor: f32) -> math.Vec3 {
+    if mix_mode == CDT_MIX_NOMIX || mix_mode == CDT_MIX_REPLACE_ABOVE_THRESHOLD || mix_mode == CDT_MIX_REPLACE_BELOW_THRESHOLD {
+        if mix_factor <= 0.0f32 && mix_mode != CDT_MIX_NOMIX {
+            return dst
+        }
+        return src
+    }
+    let candidate: math.Vec3 = if mix_mode == CDT_MIX_MIX || mix_mode == CDT_MIX_ADD {
+        dst.add(src).normalize_or_zero()
+    } else if mix_mode == CDT_MIX_SUB {
+        dst.sub(src).normalize_or_zero()
+    } else if mix_mode == CDT_MIX_MUL {
+        dst.mul(src).normalize_or_zero()
+    } else {
+        src
+    }
+    let target: math.Vec3 = if candidate.length_sq() > 0.0f32 {
+        candidate
+    } else {
+        dst
+    }
+    slerp_unit_safe(dst, target, mix_factor)
+}
+
+/// Extract per-vertex mask weights (BKE_defvert_extract_vgroup_to_vertweights).
+priv fn extract_vert_mask(mesh: ba_blend.Mesh, defgrp_name: str, invert: bool) -> Option<Vec<f32>> {
+    if defgrp_name.is_empty() {
+        return .None
+    }
+    let found_idx: Option<u64> = .None
+    let gi = 0u64
+    while gi < mesh.vertex_groups.len() {
+        if mesh.vertex_groups[gi] == defgrp_name {
+            found_idx = .Some(gi)
+            break
+        }
+        gi += 1u64
+    }
+    let .Some(vg_idx_raw) = found_idx else {
+        return .None
+    }
+    let vg_idx = vg_idx_raw.to_u32()
+    let n = mesh.positions.len()
+    let out = Vec.with_capacity<f32>(n)
+    let v = 0u64
+    while v < n {
+        let w = 0.0f32
+        let have = false
+        if v < mesh.weights.len() {
+            let list_len = mesh.weights[v].len()
+            let li = 0u64
+            while li < list_len {
+                let item = mesh.weights[v][li]
+                if item.0 == vg_idx {
+                    w = item.1
+                    have = true
+                    break
+                }
+                li += 1u64
+            }
+        }
+        let ww = if have { w } else { 0.0f32 }
+        if invert {
+            out.push(1.0f32 - ww)
+        } else {
+            out.push(ww)
+        }
+        v += 1u64
+    }
+    .Some(out)
+}
+
+priv fn unique_layer_name(existing: [str], base_in: str) -> str {
+    let base = if base_in.is_empty() { "Group" } else { base_in }
+    let found = false
+    let ei = 0u64
+    while ei < existing.len() {
+        if existing[ei] == base {
+            found = true
+            break
+        }
+        ei += 1u64
+    }
+    if !found {
+        return base.clone()
+    }
+    let i = 1u64
+    while i < 100_000u64 {
+        let candidate: str = if i < 10u64 {
+            "${base}.00${i}"
+        } else if i < 100u64 {
+            "${base}.0${i}"
+        } else {
+            "${base}.${i}"
+        }
+        let hit = false
+        let ej = 0u64
+        while ej < existing.len() {
+            if existing[ej] == candidate {
+                hit = true
+                break
+            }
+            ej += 1u64
+        }
+        if !hit {
+            return candidate
+        }
+        i += 1u64
+    }
+    base.clone()
+}
+
+priv fn object_vgroup_names(file: ba_blend.Blend, obj_old: u64, mesh: ba_blend.Mesh) -> Vec<str> {
+    if !mesh.vertex_groups.is_empty() {
+        return mesh.vertex_groups.clone()
+    }
+    let out = Vec.new<str>()
+    if file.get(obj_old) is .Some(o) {
+        let defs = o.list("defbase")
+        let di = 0u64
+        while di < defs.len() {
+            out.push(defs[di].string("name").clone())
+            di += 1u64
+        }
+    }
+    out
+}
+
+priv fn active_vgroup_index(file: ba_blend.Blend, obj_old: u64, mesh_old: u64, count: u64) -> Option<u64> {
+    if count == 0u64 {
+        return .None
+    }
+    let mesh_act = 0i64
+    if file.get(mesh_old) is .Some(m) {
+        mesh_act = m.int("vertex_group_active_index")
+    }
+    if mesh_act > 0i64 && mesh_act.to_u64() <= count {
+        return .Some((mesh_act - 1i64).to_u64())
+    }
+    let obj_act = 0i64
+    if file.get(obj_old) is .Some(o) {
+        obj_act = o.int("actdef")
+    }
+    if obj_act > 0i64 && obj_act.to_u64() <= count {
+        return .Some((obj_act - 1i64).to_u64())
+    }
+    .Some(0u64)
+}
+
+/// Collect deform or selected bone names for BONE_DEFORM / BONE_SELECT on ob_src.
+priv fn source_bone_vgroup_set(file: ba_blend.Blend, src_obj: ba_blend.Object, selected_only: bool) -> Set<str> {
+    let arm_olds = Vec.new<u64>()
+    let mi = 0u64
+    while mi < src_obj.modifiers.len() {
+        let m = src_obj.modifiers[mi]
+        if m.kind == "ARMATURE" {
+            if file.get(m.old) is .Some(raw) {
+                if (raw.int("modifier.mode") & 1i64) == 0i64 && !m.show_render {
+                    mi += 1u64
+                    continue
+                }
+                let arm_ob = raw.ptr("object")
+                if arm_ob != 0u64 && !arm_olds.contains(arm_ob) {
+                    arm_olds.push(arm_ob)
+                }
+            }
+        }
+        mi += 1u64
+    }
+    if src_obj.parent_old != 0u64 && file.get(src_obj.old) is .Some(raw_ob) {
+        if (raw_ob.int("partype") & 15i64) == 4i64 && !arm_olds.contains(src_obj.parent_old) {
+            arm_olds.push(src_obj.parent_old)
+        }
+    }
+
+    let armatures = Map.new<u64, ba_blend.Armature>()
+    let arms = file.armatures()
+    let ai = 0u64
+    while ai < arms.len() {
+        let a = arms[ai].clone()
+        armatures.insert(a.old, a)
+        ai += 1u64
+    }
+    let names = Set.new<str>()
+    let oi = 0u64
+    while oi < arm_olds.len() {
+        let arm_ob_old = arm_olds[oi]
+        if file.get(arm_ob_old) is .Some(arm_ob) {
+            if arm_ob.ty == "Object" {
+                let arm_data_old = arm_ob.ptr("data")
+                if armatures.lookup(arm_data_old) is .Some(arm) {
+                    if selected_only {
+                        let pose_selected = Map.new<str, bool>()
+                        if arm_ob.follow("pose") is .Some(pose) {
+                            let chans = pose.list("chanbase")
+                            let pi = 0u64
+                            while pi < chans.len() {
+                                let pchan = chans[pi]
+                                let pname = pchan.string("name")
+                                let is_sel = (pchan.int("flag") & POSE_SELECTED) != 0i64 || (pchan.field("selectflag") is .Some(_) && pchan.int("selectflag") != 0i64)
+                                if is_sel {
+                                    pose_selected.insert(pname.clone(), true)
+                                }
+                                pi += 1u64
+                            }
+                        }
+                        let bi = 0u64
+                        while bi < arm.bones.len() {
+                            let bone = arm.bones[bi]
+                            let pose_ok = pose_selected.lookup_str(bone.name) ?? false
+                            if (bone.flag & BONE_SELECTED) != 0i32 || pose_ok {
+                                names.insert(bone.name.clone())
+                            }
+                            bi += 1u64
+                        }
+                        // In Blender BKE_object_pose_armature_get uses the first pose armature only.
+                        break
+                    } else {
+                        let bi = 0u64
+                        while bi < arm.bones.len() {
+                            let bone = arm.bones[bi]
+                            if (bone.flag & BONE_NO_DEFORM) == 0i32 {
+                                names.insert(bone.name.clone())
+                            }
+                            bi += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        oi += 1u64
+    }
+    names
+}
+
+priv fn transfer_vgroups(
+    file: ba_blend.Blend,
+    owner: ba_blend.Object,
+    target: ba_blend.Object,
+    src_mesh: ba_blend.Mesh,
+    mut out: ba_blend.Mesh,
+    vmap: [RemapEntry],
+    vert_mask: Option<Vec<f32>>,
+    settings: Settings,
+) {
+    let src_groups = object_vgroup_names(file, target.old, src_mesh)
+    if src_groups.is_empty() || out.positions.is_empty() {
+        return
+    }
+    let fromlayers = settings.layers_select_src[DT_MULTILAYER_INDEX_MDEFORMVERT]
+    let tolayers = settings.layers_select_dst[DT_MULTILAYER_INDEX_MDEFORMVERT]
+
+    let selected_src = Vec.new<u64>()
+    if fromlayers == DT_LAYERS_ALL_SRC {
+        let i = 0u64
+        while i < src_groups.len() {
+            selected_src.push(i)
+            i += 1u64
+        }
+    } else if fromlayers == DT_LAYERS_ACTIVE_SRC {
+        if active_vgroup_index(file, target.old, src_mesh.old, src_groups.len()) is .Some(act) {
+            selected_src.push(act)
+        }
+    } else if fromlayers == DT_LAYERS_VGROUP_SRC_BONE_SELECT {
+        let bones = source_bone_vgroup_set(file, target, true)
+        let i = 0u64
+        while i < src_groups.len() {
+            if bones.contains_str(src_groups[i]) {
+                selected_src.push(i)
+            }
+            i += 1u64
+        }
+    } else if fromlayers == DT_LAYERS_VGROUP_SRC_BONE_DEFORM {
+        let bones = source_bone_vgroup_set(file, target, false)
+        let i = 0u64
+        while i < src_groups.len() {
+            if bones.contains_str(src_groups[i]) {
+                selected_src.push(i)
+            }
+            i += 1u64
+        }
+    } else if fromlayers >= 0i32 {
+        let idx = fromlayers.to_u64()
+        if idx < src_groups.len() {
+            selected_src.push(idx)
+        } else {
+            return
+        }
+    } else {
+        return
+    }
+
+    if out.weights.len() != out.positions.len() {
+        if out.weights.len() < out.positions.len() {
+            while out.weights.len() < out.positions.len() {
+                out.weights.push(Vec.new<(u32, f32)>())
+            }
+        } else {
+            out.weights.truncate(out.positions.len())
+        }
+    }
+    if selected_src.is_empty() {
+        return
+    }
+
+    let single_src = fromlayers == DT_LAYERS_ACTIVE_SRC || fromlayers >= 0i32
+    let layer_pairs = Vec.with_capacity<(u32, u32)>(selected_src.len())
+
+    if single_src {
+        let idx_src = selected_src[0]
+        let idx_dst: u64 = match tolayers {
+            DT_LAYERS_NAME_DST => {
+                let name = src_groups[idx_src]
+                let found: Option<u64> = .None
+                let gi = 0u64
+                while gi < out.vertex_groups.len() {
+                    if out.vertex_groups[gi] == name {
+                        found = .Some(gi)
+                        break
+                    }
+                    gi += 1u64
+                }
+                match found {
+                    .Some(pos) => pos
+                    .None => {
+                        out.vertex_groups.push(name.clone())
+                        out.vertex_groups.len() - 1u64
+                    }
+                }
+            }
+            DT_LAYERS_INDEX_DST => {
+                while out.vertex_groups.len() <= idx_src {
+                    let k = out.vertex_groups.len()
+                    let base = if k < src_groups.len() { src_groups[k] } else { "Group" }
+                    let name = unique_layer_name(out.vertex_groups.view_of(), base)
+                    out.vertex_groups.push(name)
+                }
+                idx_src
+            }
+            DT_LAYERS_ACTIVE_DST => {
+                if active_vgroup_index(file, owner.old, out.old, out.vertex_groups.len()) is .Some(act) {
+                    act
+                } else {
+                    out.vertex_groups.push(src_groups[idx_src].clone())
+                    out.vertex_groups.len() - 1u64
+                }
+            }
+            dst_idx if dst_idx >= 0i32 => {
+                let target_idx = dst_idx.to_u64()
+                while out.vertex_groups.len() <= target_idx {
+                    let k = out.vertex_groups.len()
+                    let base = if k < src_groups.len() { src_groups[k] } else { "Group" }
+                    let name = unique_layer_name(out.vertex_groups.view_of(), base)
+                    out.vertex_groups.push(name)
+                }
+                target_idx
+            }
+            _ => return
+        }
+        if idx_src <= std.u32.MAX.to_u64() && idx_dst <= std.u32.MAX.to_u64() {
+            layer_pairs.push((idx_src.to_u32(), idx_dst.to_u32()))
+        }
+    } else {
+        if tolayers == DT_LAYERS_NAME_DST {
+            let si = 0u64
+            while si < selected_src.len() {
+                let idx_src = selected_src[si]
+                let name = src_groups[idx_src]
+                let found: Option<u64> = .None
+                let gi = 0u64
+                while gi < out.vertex_groups.len() {
+                    if out.vertex_groups[gi] == name {
+                        found = .Some(gi)
+                        break
+                    }
+                    gi += 1u64
+                }
+                let idx_dst = match found {
+                    .Some(pos) => pos
+                    .None => {
+                        out.vertex_groups.push(name.clone())
+                        out.vertex_groups.len() - 1u64
+                    }
+                }
+                if idx_src <= std.u32.MAX.to_u64() && idx_dst <= std.u32.MAX.to_u64() {
+                    layer_pairs.push((idx_src.to_u32(), idx_dst.to_u32()))
+                }
+                si += 1u64
+            }
+        } else if tolayers == DT_LAYERS_INDEX_DST {
+            let max_src = 0u64
+            let si = 0u64
+            while si < selected_src.len() {
+                if selected_src[si] > max_src {
+                    max_src = selected_src[si]
+                }
+                si += 1u64
+            }
+            while out.vertex_groups.len() <= max_src {
+                let k = out.vertex_groups.len()
+                let base = if k < src_groups.len() { src_groups[k] } else { "Group" }
+                let name = unique_layer_name(out.vertex_groups.view_of(), base)
+                out.vertex_groups.push(name)
+            }
+            si = 0u64
+            while si < selected_src.len() {
+                let idx_src = selected_src[si]
+                if idx_src <= std.u32.MAX.to_u64() {
+                    let s32 = idx_src.to_u32()
+                    layer_pairs.push((s32, s32))
+                }
+                si += 1u64
+            }
+        } else {
+            return
+        }
+    }
+
+    // Transfer weights per mapped layer pair (vgroups_datatransfer_interp).
+    let li = 0u64
+    while li < layer_pairs.len() {
+        let idx_src = layer_pairs[li].0
+        let idx_dst = layer_pairs[li].1
+        let v_dst = 0u64
+        while v_dst < vmap.len() {
+            let entry = vmap[v_dst]
+            let parts = RemapEntry.as_slices(entry)
+            let indices = parts.0
+            let weights = parts.1
+            let count = parts.2
+            if count == 0u64 {
+                v_dst += 1u64
+                continue
+            }
+            let mask_w = match vert_mask { .Some(m) => m[v_dst], .None => 1.0f32 }
+            let factor = settings.mix_factor * mask_w
+            let weight_src = 0.0f32
+            let has_dw_sources = false
+            let k = 0u64
+            while k < count {
+                let v_src = indices[k]
+                let w_interp = weights[k]
+                if v_src < src_mesh.weights.len() {
+                    let list_len = src_mesh.weights[v_src].len()
+                    let si = 0u64
+                    while si < list_len {
+                        let item = src_mesh.weights[v_src][si]
+                        if item.0 == idx_src {
+                            weight_src += item.1 * w_interp
+                            has_dw_sources = true
+                            break
+                        }
+                        si += 1u64
+                    }
+                }
+                k += 1u64
+            }
+
+            let dst_pos: Option<u64> = .None
+            let dl = out.weights[v_dst].len()
+            let di = 0u64
+            while di < dl {
+                if out.weights[v_dst][di].0 == idx_dst {
+                    dst_pos = .Some(di)
+                    break
+                }
+                di += 1u64
+            }
+            let skip_entry = false
+            let weight_dst = 0.0f32
+            if dst_pos is .Some(pos) {
+                weight_dst = out.weights[v_dst][pos].1
+            } else if settings.mix_mode == CDT_MIX_REPLACE_ABOVE_THRESHOLD {
+                skip_entry = true
+            } else {
+                weight_dst = 0.0f32
+            }
+            if skip_entry {
+                v_dst += 1u64
+                continue
+            }
+
+            let mixed = std.f32.clamp(interp_float_do(settings.mix_mode, weight_dst, weight_src, factor), 0.0f32, 1.0f32)
+            if !has_dw_sources {
+                if dst_pos is .Some(pos) {
+                    out.weights[v_dst][pos] = (idx_dst, mixed)
+                }
+            } else if dst_pos is .Some(pos) {
+                out.weights[v_dst][pos] = (idx_dst, mixed)
+            } else {
+                out.weights[v_dst].push((idx_dst, mixed))
+            }
+            v_dst += 1u64
+        }
+        li += 1u64
+    }
+}
+
+priv struct UvLayer {
+    name: str
+    values: Vec<[f32; 2]>
+}
+
+priv fn collect_uv_layers(file: ba_blend.Blend, mesh: ba_blend.Mesh) -> (Vec<UvLayer>, Option<u64>) {
+    let corners = mesh.corner_verts.len()
+    let layers = Vec.new<UvLayer>()
+    let active: Option<u64> = .None
+    let ui = 0u64
+    while ui < mesh.uv_maps.len() {
+        let attr = mesh.uv_maps[ui]
+        if attr.domain == ba_blend.MeshDomain.Corner && attr.values.len() == corners {
+            if active is .None {
+                let is_active = mesh.active_uv_index is .Some(ai) && ai == ui
+                if is_active {
+                    active = .Some(layers.len())
+                }
+            }
+            layers.push(UvLayer {
+                name: attr.name.clone()
+                values: attr.values.clone()
+            })
+        }
+        ui += 1u64
+    }
+    if layers.is_empty() && mesh.uvs.len() == corners && corners > 0u64 {
+        active = .Some(0u64)
+        layers.push(UvLayer {
+            name: "UVMap"
+            values: mesh.uvs.clone()
+        })
+    }
+    if active is .None && !layers.is_empty() {
+        if file.get(mesh.old) is .Some(id) {
+            if id.ty == "Mesh" {
+                let act_name = id.string("active_uv_map_attribute")
+                let def_name = id.string("default_uv_map_attribute")
+                let li = 0u64
+                while li < layers.len() {
+                    if !act_name.is_empty() && layers[li].name == act_name {
+                        active = .Some(li)
+                        break
+                    }
+                    li += 1u64
+                }
+                if active is .None {
+                    let lj = 0u64
+                    while lj < layers.len() {
+                        if !def_name.is_empty() && layers[lj].name == def_name {
+                            active = .Some(lj)
+                            break
+                        }
+                        lj += 1u64
+                    }
+                }
+            }
+        }
+        if active is .None {
+            let lk = 0u64
+            while lk < layers.len() {
+                if layers[lk].name == "UVMap" {
+                    active = .Some(lk)
+                    break
+                }
+                lk += 1u64
+            }
+            if active is .None {
+                active = .Some(0u64)
+            }
+        }
+    }
+    (layers, active)
+}
+
+priv fn transfer_uvs(
+    file: ba_blend.Blend,
+    src_mesh: ba_blend.Mesh,
+    mut out: ba_blend.Mesh,
+    lmap: [RemapEntry],
+    loop_mask: Option<Vec<f32>>,
+    settings: Settings,
+) {
+    let dst_corners = out.corner_verts.len()
+    if dst_corners == 0u64 || src_mesh.corner_verts.is_empty() {
+        return
+    }
+    let src_pair = collect_uv_layers(file, src_mesh)
+    let src_layers = src_pair.0
+    let src_active = src_pair.1
+    if src_layers.is_empty() {
+        return
+    }
+    let dst_pair = collect_uv_layers(file, out)
+    let dst_layers = dst_pair.0
+    let dst_active = dst_pair.1
+    let fromlayers = settings.layers_select_src[DT_MULTILAYER_INDEX_UV]
+    let tolayers = settings.layers_select_dst[DT_MULTILAYER_INDEX_UV]
+
+    let selected_src = Vec.new<u64>()
+    if fromlayers == DT_LAYERS_ALL_SRC {
+        let i = 0u64
+        while i < src_layers.len() {
+            selected_src.push(i)
+            i += 1u64
+        }
+    } else if fromlayers == DT_LAYERS_ACTIVE_SRC {
+        if src_active is .Some(a) {
+            selected_src.push(a)
+        }
+    } else if fromlayers >= 0i32 {
+        let idx = fromlayers.to_u64()
+        if idx < src_layers.len() {
+            selected_src.push(idx)
+        } else {
+            return
+        }
+    } else {
+        return
+    }
+    if selected_src.is_empty() {
+        return
+    }
+
+    let single_src = fromlayers == DT_LAYERS_ACTIVE_SRC || fromlayers >= 0i32
+    let pairs = Vec.new<(u64, u64)>()
+
+    if single_src {
+        let idx_src = selected_src[0]
+        let idx_dst: u64 = match tolayers {
+            DT_LAYERS_NAME_DST => {
+                let name = src_layers[idx_src].name
+                let found: Option<u64> = .None
+                let li = 0u64
+                while li < dst_layers.len() {
+                    if dst_layers[li].name == name {
+                        found = .Some(li)
+                        break
+                    }
+                    li += 1u64
+                }
+                match found {
+                    .Some(pos) => pos
+                    .None => {
+                        dst_layers.push(UvLayer {
+                            name: name.clone()
+                            values: Vec.filled<[f32; 2]>(dst_corners, [0.0f32, 0.0f32])
+                        })
+                        dst_layers.len() - 1u64
+                    }
+                }
+            }
+            DT_LAYERS_INDEX_DST => {
+                while dst_layers.len() <= idx_src {
+                    let k = dst_layers.len()
+                    let existing = Vec.with_capacity<str>(dst_layers.len())
+                    let ei = 0u64
+                    while ei < dst_layers.len() {
+                        existing.push(dst_layers[ei].name.clone())
+                        ei += 1u64
+                    }
+                    let base = if k < src_layers.len() { src_layers[k].name } else { "UVMap" }
+                    dst_layers.push(UvLayer {
+                        name: unique_layer_name(existing.view_of(), base)
+                        values: Vec.filled<[f32; 2]>(dst_corners, [0.0f32, 0.0f32])
+                    })
+                }
+                idx_src
+            }
+            DT_LAYERS_ACTIVE_DST => {
+                if dst_active is .Some(act) {
+                    act
+                } else {
+                    dst_layers.push(UvLayer {
+                        name: src_layers[idx_src].name.clone()
+                        values: Vec.filled<[f32; 2]>(dst_corners, [0.0f32, 0.0f32])
+                    })
+                    let pos = dst_layers.len() - 1u64
+                    dst_active = .Some(pos)
+                    pos
+                }
+            }
+            dst_idx if dst_idx >= 0i32 => {
+                let target_idx = dst_idx.to_u64()
+                while dst_layers.len() <= target_idx {
+                    let k = dst_layers.len()
+                    let existing = Vec.with_capacity<str>(dst_layers.len())
+                    let ei = 0u64
+                    while ei < dst_layers.len() {
+                        existing.push(dst_layers[ei].name.clone())
+                        ei += 1u64
+                    }
+                    let base = if k < src_layers.len() { src_layers[k].name } else { "UVMap" }
+                    dst_layers.push(UvLayer {
+                        name: unique_layer_name(existing.view_of(), base)
+                        values: Vec.filled<[f32; 2]>(dst_corners, [0.0f32, 0.0f32])
+                    })
+                }
+                target_idx
+            }
+            _ => return
+        }
+        pairs.push((idx_src, idx_dst))
+    } else {
+        if tolayers == DT_LAYERS_NAME_DST {
+            let si = 0u64
+            while si < selected_src.len() {
+                let idx_src = selected_src[si]
+                let name = src_layers[idx_src].name
+                let found: Option<u64> = .None
+                let li = 0u64
+                while li < dst_layers.len() {
+                    if dst_layers[li].name == name {
+                        found = .Some(li)
+                        break
+                    }
+                    li += 1u64
+                }
+                let idx_dst = match found {
+                    .Some(pos) => pos
+                    .None => {
+                        dst_layers.push(UvLayer {
+                            name: name.clone()
+                            values: Vec.filled<[f32; 2]>(dst_corners, [0.0f32, 0.0f32])
+                        })
+                        dst_layers.len() - 1u64
+                    }
+                }
+                pairs.push((idx_src, idx_dst))
+                si += 1u64
+            }
+        } else if tolayers == DT_LAYERS_INDEX_DST {
+            let max_src = 0u64
+            let si = 0u64
+            while si < selected_src.len() {
+                if selected_src[si] > max_src {
+                    max_src = selected_src[si]
+                }
+                si += 1u64
+            }
+            while dst_layers.len() <= max_src {
+                let k = dst_layers.len()
+                let existing = Vec.with_capacity<str>(dst_layers.len())
+                let ei = 0u64
+                while ei < dst_layers.len() {
+                    existing.push(dst_layers[ei].name.clone())
+                    ei += 1u64
+                }
+                let base = if k < src_layers.len() { src_layers[k].name } else { "UVMap" }
+                dst_layers.push(UvLayer {
+                    name: unique_layer_name(existing.view_of(), base)
+                    values: Vec.filled<[f32; 2]>(dst_corners, [0.0f32, 0.0f32])
+                })
+            }
+            si = 0u64
+            while si < selected_src.len() {
+                let idx_src = selected_src[si]
+                pairs.push((idx_src, idx_src))
+                si += 1u64
+            }
+        } else {
+            return
+        }
+    }
+
+    let pi = 0u64
+    while pi < pairs.len() {
+        let idx_src = pairs[pi].0
+        let idx_dst = pairs[pi].1
+        let c_dst = 0u64
+        while c_dst < lmap.len() {
+            let entry = lmap[c_dst]
+            let parts = RemapEntry.as_slices(entry)
+            let indices = parts.0
+            let weights = parts.1
+            let count = parts.2
+            if count == 0u64 {
+                c_dst += 1u64
+                continue
+            }
+            let mask_w = match loop_mask { .Some(m) => m[c_dst], .None => 1.0f32 }
+            let factor = settings.mix_factor * mask_w
+            let uv_src = math.Vec2.ZERO
+            let k = 0u64
+            while k < count {
+                let c_src = indices[k]
+                let w = weights[k]
+                uv_src = uv_src.add(ba_core.v2_arr(src_layers[idx_src].values[c_src]).scale(w))
+                k += 1u64
+            }
+            let uv_dst = ba_core.v2_arr(dst_layers[idx_dst].values[c_dst])
+            let mixed: math.Vec2 = if settings.mix_mode == CDT_MIX_NOMIX {
+                uv_src
+            } else if settings.mix_mode == CDT_MIX_MIX || settings.mix_mode == CDT_MIX_ADD || settings.mix_mode == CDT_MIX_SUB || settings.mix_mode == CDT_MIX_MUL || settings.mix_mode == CDT_MIX_REPLACE_ABOVE_THRESHOLD || settings.mix_mode == CDT_MIX_REPLACE_BELOW_THRESHOLD {
+                math.Vec2.new(
+                    interp_float_do(settings.mix_mode, uv_dst.x, uv_src.x, factor),
+                    interp_float_do(settings.mix_mode, uv_dst.y, uv_src.y, factor)
+                )
+            } else {
+                uv_dst.lerp(uv_src, factor)
+            }
+            dst_layers[idx_dst].values[c_dst] = [mixed.x, mixed.y]
+            c_dst += 1u64
+        }
+        pi += 1u64
+    }
+
+    // transfer_active_uv_map_string: when destination had no active UV map,
+    // match source's active UV map name if present, else pick the first UV map.
+    if dst_active is .None && !dst_layers.is_empty() {
+        let chosen: Option<u64> = .None
+        if src_active is .Some(sa) {
+            let sname = src_layers[sa].name
+            let li = 0u64
+            while li < dst_layers.len() {
+                if dst_layers[li].name == sname {
+                    chosen = .Some(li)
+                    break
+                }
+                li += 1u64
+            }
+        }
+        if chosen is .None {
+            dst_active = .Some(0u64)
+        } else {
+            dst_active = chosen
+        }
+    }
+
+    // Commit updated UV maps back to out.uv_maps, out.float2_attributes, and out.uvs.
+    let non_corner_f2 = Vec.new<ba_blend.Float2Attribute>()
+    let fi = 0u64
+    while fi < out.float2_attributes.len() {
+        let a = out.float2_attributes[fi].clone()
+        if a.domain != ba_blend.MeshDomain.Corner {
+            non_corner_f2.push(a)
+        }
+        fi += 1u64
+    }
+    out.uv_maps.clear()
+    out.float2_attributes = non_corner_f2
+    let li = 0u64
+    while li < dst_layers.len() {
+        let layer_name = dst_layers[li].name.clone()
+        let layer_values = dst_layers[li].values.clone()
+        let attr = ba_blend.Float2Attribute {
+            name: layer_name
+            domain: ba_blend.MeshDomain.Corner
+            values: layer_values
+        }
+        out.uv_maps.push(attr.clone())
+        out.float2_attributes.push(attr)
+        li += 1u64
+    }
+    if dst_active is .Some(act) {
+        if act < out.uv_maps.len() {
+            out.uvs = out.uv_maps[act].values.clone()
+            out.active_uv_index = .Some(act)
+        }
+    }
+}
+
+priv fn transfer_custom_normals(
+    xform: SpaceXform,
+    src_lnors: [[f32; 3]],
+    dst_lnors_init: [[f32; 3]],
+    mut out: ba_blend.Mesh,
+    lmap: [RemapEntry],
+    loop_mask: Option<Vec<f32>>,
+    settings: Settings,
+) {
+    let corners = out.corner_verts.len()
+    if corners == 0u64 || src_lnors.is_empty() || dst_lnors_init.len() != corners {
+        return
+    }
+    let dst_normals = Vec.with_capacity<[f32; 3]>(corners)
+    let ni = 0u64
+    while ni < corners {
+        dst_normals.push(dst_lnors_init[ni])
+        ni += 1u64
+    }
+    let c_dst = 0u64
+    while c_dst < lmap.len() {
+        let entry = lmap[c_dst]
+        let parts = RemapEntry.as_slices(entry)
+        let indices = parts.0
+        let weights = parts.1
+        let count = parts.2
+        if count == 0u64 {
+            c_dst += 1u64
+            continue
+        }
+        let mask_w = match loop_mask { .Some(m) => m[c_dst], .None => 1.0f32 }
+        let factor = settings.mix_factor * mask_w
+        let accum = math.Vec3.ZERO
+        let k = 0u64
+        while k < count {
+            let c_src = indices[k]
+            let w = weights[k]
+            accum = accum.add(ba_core.v3_arr(src_lnors[c_src]).scale(w))
+            k += 1u64
+        }
+        let src_unit = accum.normalize_or_zero()
+        if src_unit.length_sq() == 0.0f32 {
+            c_dst += 1u64
+            continue
+        }
+        let in_dst = SpaceXform.normal_to_dst(xform, src_unit)
+        if in_dst.length_sq() == 0.0f32 {
+            c_dst += 1u64
+            continue
+        }
+        let cur_dst = ba_core.v3_arr(dst_normals[c_dst]).normalize_or_zero()
+        let base_dst: math.Vec3 = if cur_dst.length_sq() > 0.0f32 {
+            cur_dst
+        } else {
+            in_dst
+        }
+        let mixed = mix_normal(base_dst, in_dst, settings.mix_mode, factor).normalize_or_zero()
+        if mixed.length_sq() > 0.0f32 {
+            dst_normals[c_dst] = [mixed.x, mixed.y, mixed.z]
+        }
+        c_dst += 1u64
+    }
+    out.custom_normals = .Some(ba_blend.CustomNormals.Float {
+        domain: ba_blend.MeshDomain.Corner
+        values: dst_normals
+    })
+}
+
+priv fn mix_bool(mix_mode: i64, dst_val: bool, src_val: bool, factor: f32, masked_out: bool) -> bool {
+    if masked_out {
+        return dst_val
+    }
+    if mix_mode == CDT_MIX_NOMIX {
+        return src_val
+    }
+    if mix_mode == CDT_MIX_REPLACE_ABOVE_THRESHOLD {
+        if dst_val {
+            return src_val
+        }
+        return dst_val
+    }
+    if mix_mode == CDT_MIX_REPLACE_BELOW_THRESHOLD {
+        if !dst_val {
+            return src_val
+        }
+        return dst_val
+    }
+    let d = if dst_val { 1.0f32 } else { 0.0f32 }
+    let s = if src_val { 1.0f32 } else { 0.0f32 }
+    interp_float_do(mix_mode, d, s, factor) >= 0.5f32
+}
+
+priv fn transfer_sharp_face(
+    src_mesh: ba_blend.Mesh,
+    mut out: ba_blend.Mesh,
+    pmap: [RemapEntry],
+    face_mask: Option<Vec<f32>>,
+    settings: Settings,
+) {
+    let dst_faces = out.face_count()
+    if dst_faces == 0u64 || src_mesh.face_count() == 0u64 {
+        return
+    }
+    if out.sharp_face.len() != dst_faces {
+        if out.sharp_face.len() < dst_faces {
+            while out.sharp_face.len() < dst_faces {
+                out.sharp_face.push(false)
+            }
+        } else {
+            out.sharp_face.truncate(dst_faces)
+        }
+    }
+    let f_dst = 0u64
+    while f_dst < pmap.len() {
+        let entry = pmap[f_dst]
+        let parts = RemapEntry.as_slices(entry)
+        let indices = parts.0
+        let weights = parts.1
+        let count = parts.2
+        if count == 0u64 {
+            f_dst += 1u64
+            continue
+        }
+        let has_mask = face_mask is .Some(_)
+        let mask_w = match face_mask { .Some(m) => m[f_dst], .None => 1.0f32 }
+        let factor = settings.mix_factor * mask_w
+        let masked_out = has_mask && mask_w <= 0.0f32
+        let src_sharp = false
+        let k = 0u64
+        while k < count {
+            let f_src = indices[k]
+            let w = weights[k]
+            if w > 0.0f32 && f_src < src_mesh.sharp_face.len() && src_mesh.sharp_face[f_src] {
+                src_sharp = true
+            }
+            k += 1u64
+        }
+        let cur = out.sharp_face[f_dst]
+        out.sharp_face[f_dst] = mix_bool(settings.mix_mode, cur, src_sharp, factor, masked_out)
+        f_dst += 1u64
+    }
+}
+
+priv fn transfer_materials(
+    src_mesh: ba_blend.Mesh,
+    mut out: ba_blend.Mesh,
+    pmap: [RemapEntry],
+    face_mask: Option<Vec<f32>>,
+    settings: Settings,
+) {
+    let dst_faces = out.face_count()
+    if dst_faces == 0u64 || src_mesh.face_count() == 0u64 {
+        return
+    }
+    if out.material_indices.len() != dst_faces {
+        if out.material_indices.len() < dst_faces {
+            while out.material_indices.len() < dst_faces {
+                out.material_indices.push(0i32)
+            }
+        } else {
+            out.material_indices.truncate(dst_faces)
+        }
+    }
+    let f_dst = 0u64
+    while f_dst < pmap.len() {
+        let entry = pmap[f_dst]
+        let parts = RemapEntry.as_slices(entry)
+        let indices = parts.0
+        let weights = parts.1
+        let count = parts.2
+        if count == 0u64 {
+            f_dst += 1u64
+            continue
+        }
+        let mask_w = match face_mask { .Some(m) => m[f_dst], .None => 1.0f32 }
+        let factor = settings.mix_factor * mask_w
+        if face_mask is .Some(_) && mask_w <= 0.0f32 {
+            f_dst += 1u64
+            continue
+        }
+        // Generic non-interpolated data picks highest-weighted source polygon.
+        let best_idx = indices[0]
+        let best_w = weights[0]
+        let k = 1u64
+        while k < count {
+            let f_src = indices[k]
+            let w = weights[k]
+            if w > best_w {
+                best_w = w
+                best_idx = f_src
+            }
+            k += 1u64
+        }
+        let src_mat_raw = if best_idx < src_mesh.material_indices.len() { src_mesh.material_indices[best_idx] } else { 0i32 }
+        let src_mat = dt_max_i32(src_mat_raw, 0i32)
+        let dst_mat = dt_max_i32(out.material_indices[f_dst], 0i32)
+        let next_mat: i32 = if settings.mix_mode == CDT_MIX_NOMIX {
+            src_mat
+        } else if settings.mix_mode == CDT_MIX_TRANSFER {
+            if factor >= 0.5f32 { src_mat } else { dst_mat }
+        } else if settings.mix_mode == CDT_MIX_REPLACE_ABOVE_THRESHOLD {
+            if dst_mat.to_f32() >= factor { src_mat } else { dst_mat }
+        } else if settings.mix_mode == CDT_MIX_REPLACE_BELOW_THRESHOLD {
+            if dst_mat.to_f32() <= factor { src_mat } else { dst_mat }
+        } else {
+            let r = interp_float_do(settings.mix_mode, dst_mat.to_f32(), src_mat.to_f32(), factor)
+            let rounded = std.f32.round(r)
+            let maxed = std.f32.max(rounded, 0.0f32)
+            maxed.to_i32()
+        }
+        out.material_indices[f_dst] = next_mat
+        f_dst += 1u64
+    }
+}
+
+/// Evaluate a DATA_TRANSFER modifier on mesh.
+pub fn apply(
+    file: ba_blend.Blend,
+    owner: ba_blend.Object,
+    old: u64,
+    mesh: ba_blend.Mesh,
+    mut remaining: u64,
+    mut nodes: ba_core.blend_bridge.nodes_mesh.NodesContext,
+) -> Option<ba_blend.Mesh> needs { std.sys.Fs, ba_core.CoreOs } {
+    let .Some(raw) = file.get(old) else {
+        return .None
+    }
+    let .Some(settings) = decode(raw) else {
+        return .None
+    }
+    if settings.source_old == 0u64 {
+        // Unset source object: modifier is disabled in Blender (is_disabled).
+        return .Some(mesh.clone())
+    }
+    if settings.source_old == owner.old {
+        return .None
+    }
+    let .Some(target) = file.object(settings.source_old) else {
+        return .None
+    }
+    if target.ty != ba_blend.ObjectType.Mesh {
+        return .Some(mesh.clone())
+    }
+    if settings.data_types == 0u32 {
+        return .Some(mesh.clone())
+    }
+    if !validate_mesh(mesh) {
+        return .None
+    }
+
+    let xform: SpaceXform = if settings.use_object_transform {
+        let owner_world: math.Mat4 = if nodes.worlds.lookup(owner.old) is .Some(m) {
+            m
+        } else {
+            let .Some(w) = file.object_world(owner.old) else {
+                return .None
+            }
+            ba_core.mat4_from_cols_arr(w)
+        }
+        let target_world: math.Mat4 = if nodes.worlds.lookup(target.old) is .Some(m) {
+            m
+        } else {
+            let .Some(w) = file.object_world(target.old) else {
+                return .None
+            }
+            ba_core.mat4_from_cols_arr(w)
+        }
+        match SpaceXform.from_worlds(owner_world, target_world) {
+            .Some(v) => v
+            .None => return .None
+        }
+    } else {
+        SpaceXform.identity()
+    }
+
+    let .Some(target_data) = file.get(target.data) else {
+        return .None
+    }
+    if target_data.ty != "Mesh" {
+        return .None
+    }
+    let src_has_stack = false
+    let mi = 0u64
+    while mi < target.modifiers.len() {
+        let m = target.modifiers[mi]
+        if m.show_render && !ba_core.blend_bridge.eval.skip_in_stack(m.kind) {
+            src_has_stack = true
+            break
+        }
+        mi += 1u64
+    }
+    if target_data.ptr("key") != 0u64 {
+        src_has_stack = true
+    }
+    let src_mesh: ba_blend.Mesh = if src_has_stack {
+        match ba_core.blend_bridge.eval.target_mesh(file, settings.source_old, mut remaining, mut nodes) {
+            .Ok(v) => v
+            .Err(_) => return .None
+        }
+    } else {
+        let vn_a = target_data.int("verts_num")
+        let vn_b = target_data.int("totvert")
+        let vn_max = if vn_a > vn_b { vn_a } else { vn_b }
+        if vn_max < 0i64 {
+            return .None
+        }
+        let points = vn_max.to_u64()
+        let cn_a = target_data.int("corners_num")
+        let cn_b = target_data.int("totloop")
+        let cn_max = if cn_a > cn_b { cn_a } else { cn_b }
+        if cn_max < 0i64 {
+            return .None
+        }
+        let corners = cn_max.to_u64()
+        let dst_work = dt_max_u64(mesh.positions.len(), mesh.corner_verts.len())
+        let .Some(sum1) = ba_core.checked_add_u64(points, corners) else {
+            return .None
+        }
+        let .Some(work) = ba_core.checked_add_u64(sum1, dst_work) else {
+            return .None
+        }
+        match ba_core.blend_bridge.eval.charge(mut remaining, work) {
+            .Ok(_) => {}
+            .Err(_) => return .None
+        }
+        match file.mesh(target.data) {
+            .Ok(v) => v
+            .Err(_) => return .None
+        }
+    }
+
+    if !validate_mesh(src_mesh) {
+        return .None
+    }
+
+    let want_vgroups = (settings.data_types & DT_TYPE_MDEFORMVERT) != 0u32
+    let want_uv = (settings.data_types & DT_TYPE_UV) != 0u32
+    let want_lnor = (settings.data_types & DT_TYPE_LNOR) != 0u32
+    let want_sharp = (settings.data_types & DT_TYPE_SHARP_FACE) != 0u32
+    let want_mat = (settings.data_types & DT_TYPE_MPOLY) != 0u32
+
+    let need_surface = (want_vgroups && (settings.vmap_mode == MREMAP_MODE_VERT_FACE_NEAREST || settings.vmap_mode == MREMAP_MODE_VERT_POLYINTERP_NEAREST || settings.vmap_mode == MREMAP_MODE_VERT_POLYINTERP_VNORPROJ)) || ((want_uv || want_lnor) && (settings.lmap_mode == MREMAP_MODE_LOOP_POLY_NEAREST || settings.lmap_mode == MREMAP_MODE_LOOP_POLYINTERP_NEAREST || settings.lmap_mode == MREMAP_MODE_LOOP_POLYINTERP_LNORPROJ)) || ((want_sharp || want_mat) && settings.pmap_mode != MREMAP_MODE_TOPOLOGY)
+
+    let src_surface: Option<SrcSurface> = .None
+    if need_surface && src_mesh.face_count() > 0u64 {
+        match SrcSurface.build(src_mesh) {
+            .Some(v) => src_surface = .Some(v)
+            .None => return .None
+        }
+    }
+
+    // Extract per-vertex mask weights BEFORE mutating out.weights so transferring
+    // into the masking vertex group itself uses the pre-transfer mask weights, matching Blender.
+    let vert_mask = extract_vert_mask(mesh, settings.defgrp_name, settings.invert_vgroup)
+    let loop_mask: Option<Vec<f32>> = .None
+    if (want_uv || want_lnor) && vert_mask is .Some(vm) {
+        let lm = Vec.with_capacity<f32>(mesh.corner_verts.len())
+        let ci = 0u64
+        while ci < mesh.corner_verts.len() {
+            let v = mesh.corner_verts[ci].to_u64()
+            lm.push(vm[v])
+            ci += 1u64
+        }
+        loop_mask = .Some(lm)
+    }
+    let face_mask: Option<Vec<f32>> = .None
+    if (want_sharp || want_mat) && vert_mask is .Some(vm) {
+        let fm = Vec.with_capacity<f32>(mesh.face_count())
+        let f = 0u64
+        while f < mesh.face_count() {
+            let s = mesh.face_offsets[f].to_u64()
+            let e = mesh.face_offsets[f + 1u64].to_u64()
+            let sum = 0.0f32
+            let ci = s
+            while ci < e {
+                sum += vm[mesh.corner_verts[ci].to_u64()]
+                ci += 1u64
+            }
+            fm.push(sum / (e - s).to_f32())
+            f += 1u64
+        }
+        face_mask = .Some(fm)
+    }
+
+    let out = mesh.clone()
+
+    if want_vgroups {
+        let vmap = remap_vertices(settings.vmap_mode, xform, settings.max_distance, mesh, src_mesh, src_surface)
+        transfer_vgroups(file, owner, target, src_mesh, mut out, vmap.view_of(), vert_mask, settings)
+    }
+
+    if want_uv || want_lnor {
+        let need_fnors = settings.lmap_mode == MREMAP_MODE_LOOP_NEAREST_POLYNOR || settings.lmap_mode == MREMAP_MODE_LOOP_NEAREST_LOOPNOR || want_lnor || settings.lmap_mode == MREMAP_MODE_LOOP_POLYINTERP_LNORPROJ
+        let src_fnors = if need_fnors {
+            ba_core.blend_bridge.geometry.face_normals(src_mesh, 1u64)
+        } else {
+            Vec.new<[f32; 3]>()
+        }
+        let dst_fnors = if need_fnors {
+            ba_core.blend_bridge.geometry.face_normals(mesh, 1u64)
+        } else {
+            Vec.new<[f32; 3]>()
+        }
+        let src_lnors: Option<Vec<[f32; 3]>> = .None
+        if want_lnor || settings.lmap_mode == MREMAP_MODE_LOOP_NEAREST_LOOPNOR {
+            match compute_corner_normals(src_mesh, src_fnors.view_of()) {
+                .Some(v) => src_lnors = .Some(v)
+                .None => return .None
+            }
+        }
+        let dst_lnors: Option<Vec<[f32; 3]>> = .None
+        if want_lnor || settings.lmap_mode == MREMAP_MODE_LOOP_NEAREST_LOOPNOR || settings.lmap_mode == MREMAP_MODE_LOOP_POLYINTERP_LNORPROJ {
+            match compute_corner_normals(mesh, dst_fnors.view_of()) {
+                .Some(v) => dst_lnors = .Some(v)
+                .None => return .None
+            }
+        }
+        let src_lnors_v: Option<[[f32; 3]]> = .None
+        if src_lnors is .Some(v) {
+            src_lnors_v = .Some(v.view_of())
+        }
+        let dst_lnors_v: Option<[[f32; 3]]> = .None
+        if dst_lnors is .Some(v) {
+            dst_lnors_v = .Some(v.view_of())
+        }
+
+        let lmap = remap_loops(
+            settings.lmap_mode,
+            xform,
+            settings.max_distance,
+            mesh,
+            src_mesh,
+            src_surface,
+            src_fnors.view_of(),
+            src_lnors_v,
+            dst_fnors.view_of(),
+            dst_lnors_v,
+        )
+
+        if want_lnor && src_lnors is .Some(slnors) && dst_lnors is .Some(dlnors) {
+            transfer_custom_normals(xform, slnors.view_of(), dlnors.view_of(), mut out, lmap.view_of(), loop_mask, settings)
+        }
+        if want_uv {
+            transfer_uvs(file, src_mesh, mut out, lmap.view_of(), loop_mask, settings)
+        }
+    }
+
+    if want_sharp || want_mat {
+        // If out carries tangent-space encoded custom normals that were not replaced by
+        // DT_TYPE_LNOR, resolve them into explicit corner float normals before mutating
+        // sharp_face so changing face smoothness does not corrupt existing split fans.
+        let needs_resolve = false
+        if want_sharp && !want_lnor {
+            if out.custom_normals is .Some(cn) {
+                match cn {
+                    .Encoded { domain, values } => {
+                        if domain == ba_blend.MeshDomain.Corner {
+                            let pi0 = 0u64
+                            while pi0 < values.len() {
+                                let p = values[pi0]
+                                if p[0] != 0i16 || p[1] != 0i16 {
+                                    needs_resolve = true
+                                    break
+                                }
+                                pi0 += 1u64
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if needs_resolve {
+            let fnors = ba_core.blend_bridge.geometry.face_normals(out, 1u64)
+            match compute_corner_normals(out, fnors.view_of()) {
+                .Some(resolved) => {
+                    out.custom_normals = .Some(ba_blend.CustomNormals.Float {
+                        domain: ba_blend.MeshDomain.Corner
+                        values: resolved
+                    })
+                }
+                .None => return .None
+            }
+        }
+
+        let dst_fnors = if settings.pmap_mode == MREMAP_MODE_POLY_NOR || settings.pmap_mode == MREMAP_MODE_POLY_POLYINTERP_PNORPROJ {
+            ba_core.blend_bridge.geometry.face_normals(mesh, 1u64)
+        } else {
+            Vec.new<[f32; 3]>()
+        }
+        let pmap = remap_polys(settings.pmap_mode, xform, settings.max_distance, mesh, src_mesh, src_surface, dst_fnors.view_of())
+        if want_sharp {
+            transfer_sharp_face(src_mesh, mut out, pmap.view_of(), face_mask, settings)
+        }
+        if want_mat {
+            transfer_materials(src_mesh, mut out, pmap.view_of(), face_mask, settings)
+        }
+    }
+
+    .Some(out)
+}
+
+
+

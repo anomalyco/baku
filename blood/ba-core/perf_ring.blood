@@ -1,0 +1,1187 @@
+/// Zero-JSON binary flight recorder (`BPRF` v1 `.bperf`).
+///
+/// Each process keeps an in-memory 4 MiB lock-free ring buffer (65,536 fixed
+/// 64-byte binary span records, zero syscalls and zero allocations on the hot
+/// path) and flushes raw binary `BPRF\x01\x00\x00\x00` batches to
+/// `<runtime>/logs/perf-<role>-<session>-<pid>.bperf` on shutdown, explicit
+/// dump, or automatic anomaly trigger.
+namespace ba_core.perf_ring
+
+/// Magic bytes of a `.bperf` binary flight-recorder stream.
+pub const BPRF_MAGIC: [u8; 4] = [66u8, 80u8, 82u8, 70u8]
+
+/// Format version (`1` -> `BPRF\x01\x00\x00\x00`).
+pub const BPRF_VERSION: u32 = 1u32
+
+/// Fixed byte width of every `BperfHeader` and every `PerfSpan`.
+pub const RECORD_BYTES: u64 = 64u64
+
+/// Number of spans in the per-process 4 MiB ring.
+pub const RING_CAPACITY: u64 = 65_536u64
+priv const RING_MASK: u64 = 65_535u64
+
+/// Anomaly lookback window flushed automatically (5 seconds in nanoseconds).
+pub const ANOMALY_WINDOW_NS: u64 = 5_000_000_000u64
+
+/// Minimum cooldown between automatic anomaly disk dumps (1 second).
+priv const ANOMALY_COOLDOWN_NS: u64 = 1_000_000_000u64
+
+/// Anomaly thresholds in microseconds.
+pub const THRESHOLD_FRAME_US: u32 = 33_000u32
+pub const THRESHOLD_INPUT_PHOTON_US: u32 = 50_000u32
+pub const THRESHOLD_ACTION_US: u32 = 100_000u32
+
+/// Span flags (`PerfSpan::flags`).
+pub const FLAG_ANOMALY: u8 = 1u8
+pub const FLAG_CACHE_HIT: u8 = 2u8
+pub const FLAG_ERROR: u8 = 4u8
+pub const FLAG_COALESCED: u8 = 8u8
+pub const FLAG_REGION_FD: u8 = 16u8
+pub const FLAG_POOL_SLOT: u8 = 32u8
+
+/// Global atomic slot id for the process-wide flight recorder.
+pub const SLOT_PERF_RING: u32 = 0u32
+priv const SLOT_RESERVING: u64 = 18446744073709551615u64
+
+/// Canonical process roles.
+@derive(Copy, Eq, Hash, Show)
+pub enum PerfRole {
+    Ui
+    Daemon
+    CyclesWorker
+    Farm
+}
+
+pub fn PerfRole.as_u8(r: PerfRole) -> u8 {
+    match r {
+        .Ui => 1u8
+        .Daemon => 2u8
+        .CyclesWorker => 3u8
+        .Farm => 4u8
+    }
+}
+
+pub fn PerfRole.from_u8(raw: u8) -> Option<PerfRole> {
+    match raw {
+        1u8 => .Some(PerfRole.Ui)
+        2u8 => .Some(PerfRole.Daemon)
+        3u8 => .Some(PerfRole.CyclesWorker)
+        4u8 => .Some(PerfRole.Farm)
+        _ => .None
+    }
+}
+
+pub fn PerfRole.slug(r: PerfRole) -> str {
+    match r {
+        .Ui => "ui"
+        .Daemon => "daemon"
+        .CyclesWorker => "cycles-worker"
+        .Farm => "farm"
+    }
+}
+
+impl Ord for PerfRole {
+    fn cmp(a: PerfRole, b: PerfRole) -> Ordering {
+        let av: u8 = a.as_u8()
+        let bv: u8 = b.as_u8()
+        if av < bv { return Ordering.Less }
+        if av > bv { return Ordering.Greater }
+        Ordering.Equal
+    }
+    fn unordered(_v: PerfRole) -> bool { false }
+}
+
+/// Reason a `.bperf` batch was flushed to disk.
+@derive(Copy, Eq, Hash, Show)
+pub enum FlushTrigger {
+    Shutdown
+    Explicit
+    AnomalyFrame33Ms
+    AnomalyInput50Ms
+    AnomalyAction100Ms
+}
+
+pub fn FlushTrigger.as_u8(t: FlushTrigger) -> u8 {
+    match t {
+        .Shutdown => 0u8
+        .Explicit => 1u8
+        .AnomalyFrame33Ms => 2u8
+        .AnomalyInput50Ms => 3u8
+        .AnomalyAction100Ms => 4u8
+    }
+}
+
+pub fn FlushTrigger.from_u8(raw: u8) -> Option<FlushTrigger> {
+    match raw {
+        0u8 => .Some(FlushTrigger.Shutdown)
+        1u8 => .Some(FlushTrigger.Explicit)
+        2u8 => .Some(FlushTrigger.AnomalyFrame33Ms)
+        3u8 => .Some(FlushTrigger.AnomalyInput50Ms)
+        4u8 => .Some(FlushTrigger.AnomalyAction100Ms)
+        _ => .None
+    }
+}
+
+pub fn FlushTrigger.as_str(t: FlushTrigger) -> str {
+    match t {
+        .Shutdown => "shutdown"
+        .Explicit => "explicit"
+        .AnomalyFrame33Ms => "anomaly_frame_gt_33ms"
+        .AnomalyInput50Ms => "anomaly_input_gt_50ms"
+        .AnomalyAction100Ms => "anomaly_action_gt_100ms"
+    }
+}
+
+/// Canonical `u16` span kind identifiers shared across modules.
+pub const KIND_UI_FRAME: u16 = 0x0101u16
+pub const KIND_UI_MODE_SWITCH: u16 = 0x0102u16
+pub const KIND_UI_CLIP_SELECT: u16 = 0x0103u16
+pub const KIND_UI_PLAYBACK_FRAME: u16 = 0x0104u16
+pub const KIND_UI_DRAG_HANDLE: u16 = 0x0105u16
+pub const KIND_UI_BKU2_RX: u16 = 0x0106u16
+pub const KIND_UI_BKU2_TX: u16 = 0x0107u16
+pub const KIND_UI_GPU_UPLOAD: u16 = 0x0108u16
+pub const KIND_UI_BMOT_DECODE: u16 = 0x0109u16
+
+pub const KIND_DAEMON_ACTION: u16 = 0x0201u16
+pub const KIND_DAEMON_IK_SOLVE: u16 = 0x0202u16
+pub const KIND_DAEMON_BMOT_CHUNK: u16 = 0x0203u16
+pub const KIND_DAEMON_BSG1_PUBLISH: u16 = 0x0204u16
+pub const KIND_DAEMON_GET_BLOBS: u16 = 0x0205u16
+pub const KIND_DAEMON_EXT_PANEL: u16 = 0x0206u16
+pub const KIND_DAEMON_EXT_OVERLAY: u16 = 0x0207u16
+pub const KIND_DAEMON_EXT_INVOKE: u16 = 0x0208u16
+pub const KIND_DAEMON_CLIP_SELECT: u16 = 0x0209u16
+
+pub const KIND_CYCLES_PROGRESSIVE_PASS: u16 = 0x0301u16
+pub const KIND_FARM_QUIC_STREAM: u16 = 0x0401u16
+
+pub fn kinds_name(kind: u16) -> str {
+    match kind {
+        0x0101u16 => "ui.frame"
+        0x0102u16 => "ui.mode_switch"
+        0x0103u16 => "ui.clip_select"
+        0x0104u16 => "ui.playback_frame"
+        0x0105u16 => "ui.drag_handle"
+        0x0106u16 => "ui.bku2_rx"
+        0x0107u16 => "ui.bku2_tx"
+        0x0108u16 => "ui.gpu_upload"
+        0x0109u16 => "ui.bmot_decode"
+        0x0201u16 => "daemon.action"
+        0x0202u16 => "daemon.ik_solve"
+        0x0203u16 => "daemon.bmot_chunk"
+        0x0204u16 => "daemon.bsg1_publish"
+        0x0205u16 => "daemon.get_blobs"
+        0x0206u16 => "daemon.ext_panel"
+        0x0207u16 => "daemon.ext_overlay"
+        0x0208u16 => "daemon.ext_invoke"
+        0x0209u16 => "daemon.clip_select"
+        0x0301u16 => "cycles.progressive_pass"
+        0x0401u16 => "farm.quic_stream"
+        _ => "custom.span"
+    }
+}
+
+pub fn kinds_anomaly_threshold_us(kind: u16) -> Option<(u32, FlushTrigger)> {
+    match kind {
+        0x0101u16 | 0x0104u16 => .Some((THRESHOLD_FRAME_US, FlushTrigger.AnomalyFrame33Ms))
+        0x0105u16 => .Some((THRESHOLD_INPUT_PHOTON_US, FlushTrigger.AnomalyInput50Ms))
+        0x0201u16 | 0x0208u16 | 0x0209u16 => .Some((THRESHOLD_ACTION_US, FlushTrigger.AnomalyAction100Ms))
+        _ => .None
+    }
+}
+
+/// Fixed 64-byte binary span struct.
+///
+/// Exact packed little-endian byte layout:
+/// - `[0..8]`   `trace_id: u64`
+/// - `[8..16]`  `req_id: u64`
+/// - `[16..24]` `start_mono_ns: u64`
+/// - `[24..28]` `dur_us: u32`
+/// - `[28..32]` `bytes: u32`
+/// - `[32..34]` `kind: u16`
+/// - `[34]`     `role: u8`
+/// - `[35]`     `flags: u8`
+/// - `[36..40]` `arg0: u32`
+/// - `[40..44]` `arg1: u32`
+/// - `[44..64]` `aux: [u8; 20]`
+@derive(Copy, Eq)
+pub struct PerfSpan {
+    pub trace_id: u64
+    pub req_id: u64
+    pub start_mono_ns: u64
+    pub dur_us: u32
+    pub bytes: u32
+    pub kind: u16
+    pub role: u8
+    pub flags: u8
+    pub arg0: u32
+    pub arg1: u32
+    pub aux: [u8; 20]
+}
+
+pub fn PerfSpan.default() -> PerfSpan {
+    PerfSpan {
+        trace_id: 0u64
+        req_id: 0u64
+        start_mono_ns: 0u64
+        dur_us: 0u32
+        bytes: 0u32
+        kind: 0u16
+        role: 2u8
+        flags: 0u8
+        arg0: 0u32
+        arg1: 0u32
+        aux: [0u8; 20]
+    }
+}
+
+pub fn PerfSpan.with_aux_str(r: PerfSpan, label: str) -> PerfSpan {
+    let out: PerfSpan = r
+    out.aux = encode_fixed_str_20(label)
+    out
+}
+
+pub fn PerfSpan.aux_str(r: PerfSpan) -> str {
+    decode_fixed_str(r.aux)
+}
+
+pub fn PerfSpan.to_bytes(s: PerfSpan) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    ba_core.store_u64_le(mut out, 0u64, s.trace_id)
+    ba_core.store_u64_le(mut out, 8u64, s.req_id)
+    ba_core.store_u64_le(mut out, 16u64, s.start_mono_ns)
+    ba_core.store_u32_le(mut out, 24u64, s.dur_us)
+    ba_core.store_u32_le(mut out, 28u64, s.bytes)
+    out[32u64] = (s.kind & 255u16).to_u8()
+    out[33u64] = (s.kind >> 8u16).to_u8()
+    out[34u64] = s.role
+    out[35u64] = s.flags
+    ba_core.store_u32_le(mut out, 36u64, s.arg0)
+    ba_core.store_u32_le(mut out, 40u64, s.arg1)
+    let i: u64 = 0u64
+    while i < 20u64 {
+        out[44u64 + i] = s.aux[i]
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn PerfSpan.from_bytes(b: [u8; 64]) -> PerfSpan {
+    let aux: [u8; 20] = [0u8; 20]
+    let i: u64 = 0u64
+    while i < 20u64 {
+        aux[i] = b[44u64 + i]
+        i = i + 1u64
+    }
+    PerfSpan {
+        trace_id: ba_core.load_u64_le(b, 0u64)
+        req_id: ba_core.load_u64_le(b, 8u64)
+        start_mono_ns: ba_core.load_u64_le(b, 16u64)
+        dur_us: ba_core.load_u32_le(b, 24u64)
+        bytes: ba_core.load_u32_le(b, 28u64)
+        kind: ba_core.load_u16_le(b, 32u64)
+        role: b[34u64]
+        flags: b[35u64]
+        arg0: ba_core.load_u32_le(b, 36u64)
+        arg1: ba_core.load_u32_le(b, 40u64)
+        aux: aux
+    }
+}
+
+priv fn perf_span_to_words(s: PerfSpan) -> [u64; 8] {
+    let b: [u8; 64] = s.to_bytes()
+    let out: [u64; 8] = [0u64; 8]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out[i] = ba_core.load_u64_le(b, i * 8u64)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn perf_span_from_words(w: [u64; 8]) -> PerfSpan {
+    let b: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        ba_core.store_u64_le(mut b, i * 8u64, w[i])
+        i = i + 1u64
+    }
+    PerfSpan.from_bytes(b)
+}
+
+/// Fixed 64-byte batch header preceding a slice of `span_count` 64-byte `PerfSpan`s.
+@derive(Copy, Eq)
+pub struct BperfHeader {
+    pub version: u32
+    pub role: PerfRole
+    pub trigger: FlushTrigger
+    pub pid: u32
+    pub wall_epoch_ns: u64
+    pub mono_base_ns: u64
+    pub span_count: u64
+    pub dropped_spans: u64
+    pub session_tag: [u8; 16]
+}
+
+pub fn BperfHeader.session_str(h: BperfHeader) -> str {
+    decode_fixed_str(h.session_tag)
+}
+
+pub fn BperfHeader.to_bytes(h: BperfHeader) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    out[0u64] = BPRF_MAGIC[0u64]
+    out[1u64] = BPRF_MAGIC[1u64]
+    out[2u64] = BPRF_MAGIC[2u64]
+    out[3u64] = BPRF_MAGIC[3u64]
+    ba_core.store_u32_le(mut out, 4u64, h.version)
+    out[8u64] = h.role.as_u8()
+    out[9u64] = h.trigger.as_u8()
+    out[10u64] = 0u8
+    out[11u64] = 0u8
+    ba_core.store_u32_le(mut out, 12u64, h.pid)
+    ba_core.store_u64_le(mut out, 16u64, h.wall_epoch_ns)
+    ba_core.store_u64_le(mut out, 24u64, h.mono_base_ns)
+    ba_core.store_u64_le(mut out, 32u64, h.span_count)
+    ba_core.store_u64_le(mut out, 40u64, h.dropped_spans)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[48u64 + i] = h.session_tag[i]
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn BperfHeader.from_bytes(b: [u8; 64]) -> Result<BperfHeader, ba_core.Error> {
+    if b[0u64] != 66u8 || b[1u64] != 80u8 || b[2u64] != 82u8 || b[3u64] != 70u8 {
+        return .Err(ba_core.err("invalid BPRF magic"))
+    }
+    let version = ba_core.load_u32_le(b, 4u64)
+    if version != BPRF_VERSION {
+        return .Err(ba_core.err("unsupported BPRF version ${version}"))
+    }
+    let role = match PerfRole.from_u8(b[8u64]) {
+        .Some(v) => v
+        .None => return .Err(ba_core.err("unknown BPRF role ${b[8u64]}"))
+    }
+    let trigger = match FlushTrigger.from_u8(b[9u64]) {
+        .Some(v) => v
+        .None => return .Err(ba_core.err("unknown BPRF trigger ${b[9u64]}"))
+    }
+    if ba_core.load_u16_le(b, 10u64) != 0u16 {
+        return .Err(ba_core.err("non-zero BPRF header reserved bytes"))
+    }
+    let session_tag: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        session_tag[i] = b[48u64 + i]
+        i = i + 1u64
+    }
+    .Ok(BperfHeader {
+        version: version
+        role: role
+        trigger: trigger
+        pid: ba_core.load_u32_le(b, 12u64)
+        wall_epoch_ns: ba_core.load_u64_le(b, 16u64)
+        mono_base_ns: ba_core.load_u64_le(b, 24u64)
+        span_count: ba_core.load_u64_le(b, 32u64)
+        dropped_spans: ba_core.load_u64_le(b, 40u64)
+        session_tag: session_tag
+    })
+}
+
+/// Decoded batch from a `.bperf` file.
+@derive(Eq)
+pub struct BperfBatch {
+    pub header: BperfHeader
+    pub spans: Vec<PerfSpan>
+}
+
+priv struct Slot {
+    stamp: std.sync.Atomic<u64>
+    words: Vec<std.sync.Atomic<u64>>
+}
+
+priv fn perf_slot_empty() -> Slot {
+    let words = Vec.with_capacity<std.sync.Atomic<u64>>(8u64)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        words.push(std.sync.Atomic.new<u64>(0u64))
+        i = i + 1u64
+    }
+    Slot {
+        stamp: std.sync.Atomic.new<u64>(0u64)
+        words: words
+    }
+}
+
+priv struct OutputConfig {
+    runtime_dir: str
+    session: str
+}
+
+priv struct ClaimedRing {
+    raw: u64
+    ring: PerfRing
+}
+
+/// Lock-free 65,536-entry (4 MiB payload) binary span ring buffer.
+pub struct PerfRing {
+    origin_mono_ns: u64
+    wall_origin_ns: u64
+    role: std.sync.Atomic<u8>
+    write_seq: std.sync.Atomic<u64>
+    flushed_seq: std.sync.Atomic<u64>
+    last_anomaly_ns: std.sync.Atomic<u64>
+    dumping: std.sync.Atomic<bool>
+    flush_lock: std.sync.Atomic<u64>
+    slots: Vec<Slot>
+    config: Option<OutputConfig>
+    pid: u32
+}
+
+priv fn atomic_load_u64(a: std.sync.Atomic<u64>, order: std.sync.Ordering) -> u64 {
+    a.load(order)
+}
+
+priv fn atomic_store_u64(a: std.sync.Atomic<u64>, val: u64, order: std.sync.Ordering) {
+    a.store(val, order)
+}
+
+@overflow(wrap)
+priv fn ring_odd(seq: u64) -> u64 {
+    (seq << 1u64) | 1u64
+}
+
+@overflow(wrap)
+priv fn ring_even(seq: u64) -> u64 {
+    (seq + 1u64) << 1u64
+}
+
+pub fn PerfRing.new(role: PerfRole) -> PerfRing needs { std.sys.Clock, std.sys.Process } {
+    let slots = Vec.with_capacity<Slot>(RING_CAPACITY)
+    let i: u64 = 0u64
+    while i < RING_CAPACITY {
+        slots.push(perf_slot_empty())
+        i = i + 1u64
+    }
+    let wall = std.sys.Clock.wall()
+    let wall_origin_ns: u64 = if wall.ns > 0i64 { wall.ns.to_u64() } else { 0u64 }
+    PerfRing {
+        origin_mono_ns: std.sys.Clock.now()
+        wall_origin_ns: wall_origin_ns
+        role: std.sync.Atomic.new<u8>(role.as_u8())
+        write_seq: std.sync.Atomic.new<u64>(0u64)
+        flushed_seq: std.sync.Atomic.new<u64>(0u64)
+        last_anomaly_ns: std.sync.Atomic.new<u64>(0u64)
+        dumping: std.sync.Atomic.new<bool>(false)
+        flush_lock: std.sync.Atomic.new<u64>(0u64)
+        slots: slots
+        config: Option<OutputConfig>.None
+        pid: std.sys.Process.pid()
+    }
+}
+
+/// Monotonic nanoseconds since process ring creation.
+@inline
+pub fn PerfRing.mono_ns(r: PerfRing) -> u64 needs { std.sys.Clock } {
+    ba_core.sat_sub_u64(std.sys.Clock.now(), r.origin_mono_ns)
+}
+
+/// Configure the `<runtime>/logs/perf-<role>-<session>-<pid>.bperf` destination.
+pub fn PerfRing.configure(mut r: PerfRing, role: PerfRole, runtime_dir: str, session: str) {
+    r.role.store(role.as_u8(), std.sync.Ordering.Relaxed)
+    let clean = sanitize_session(session)
+    r.config = .Some(OutputConfig {
+        runtime_dir: runtime_dir.clone()
+        session: clean
+    })
+}
+
+pub fn PerfRing.role(r: PerfRing) -> PerfRole {
+    match PerfRole.from_u8(r.role.load(std.sync.Ordering.Relaxed)) {
+        .Some(v) => v
+        .None => PerfRole.Daemon
+    }
+}
+
+pub fn PerfRing.output_path(r: PerfRing) -> Option<str> {
+    match ring_output_details(r) {
+        .Some(pair) => .Some(pair.0)
+        .None => .None
+    }
+}
+
+priv fn ring_output_details(r: PerfRing) -> Option<(str, str)> {
+    if r.config is .Some(cfg) {
+        let role = r.role()
+        let logs = ba_core.path_join(cfg.runtime_dir, "logs")
+        let leaf = "perf-${role.slug()}-${cfg.session}-${r.pid}.bperf"
+        return .Some((ba_core.path_join(logs, leaf), cfg.session.clone()))
+    }
+    .None
+}
+
+/// Record a span into the lock-free ring.
+/// Automatically triggers a rate-limited 5-second raw `.bperf` dump on latency anomalies.
+@inline
+pub fn PerfRing.record(r: PerfRing, span: PerfSpan) -> Result<(), ba_core.Error> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let s: PerfSpan = span
+    if s.role == 0u8 {
+        s.role = r.role.load(std.sync.Ordering.Relaxed)
+    }
+    if s.start_mono_ns == 0u64 {
+        let now = r.mono_ns()
+        s.start_mono_ns = ba_core.sat_sub_u64(now, s.dur_us.to_u64() * 1000u64)
+    }
+    let anomaly_trigger: Option<FlushTrigger> = match kinds_anomaly_threshold_us(s.kind) {
+        .Some(pair) => {
+            let limit: u32 = pair.0
+            let trig: FlushTrigger = pair.1
+            if s.dur_us > limit {
+                s.flags = s.flags | FLAG_ANOMALY
+                .Some(trig)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+
+    let seq = r.write_seq.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    let slot = match r.slots.get_view(seq & RING_MASK) {
+        .Some(v) => v
+        .None => return .Err(ba_core.err("perf ring slot index out of range"))
+    }
+    let odd = ring_odd(seq)
+    let even = ring_even(seq)
+    atomic_store_u64(slot.stamp, odd, std.sync.Ordering.Release)
+    let words: [u64; 8] = perf_span_to_words(s)
+    let words_ok = true
+    let wi: u64 = 0u64
+    while wi < 8u64 {
+        match slot.words.get_view(wi) {
+            .Some(wv) => {
+                atomic_store_u64(wv, words[wi], std.sync.Ordering.Relaxed)
+            }
+            .None => {
+                words_ok = false
+                break
+            }
+        }
+        wi = wi + 1u64
+    }
+    if !words_ok {
+        return .Err(ba_core.err("perf ring slot word index out of range"))
+    }
+    atomic_store_u64(slot.stamp, even, std.sync.Ordering.Release)
+
+    match anomaly_trigger {
+        .Some(trigger) => r.maybe_flush_anomaly(trigger)
+        .None => .Ok(())
+    }
+}
+
+priv fn PerfRing.maybe_flush_anomaly(r: PerfRing, trigger: FlushTrigger) -> Result<(), ba_core.Error> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let now = r.mono_ns()
+    let prev = r.last_anomaly_ns.load(std.sync.Ordering.Relaxed)
+    if prev != 0u64 && ba_core.sat_sub_u64(now, prev) < ANOMALY_COOLDOWN_NS {
+        return .Ok(())
+    }
+    let won = r.dumping.compare_exchange(false, true, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed)
+    if !won.1 {
+        return .Ok(())
+    }
+    r.last_anomaly_ns.store(now, std.sync.Ordering.Relaxed)
+    let cutoff = ba_core.sat_sub_u64(now, ANOMALY_WINDOW_NS)
+    let res = r.flush_window(trigger, .Some(cutoff))
+    r.dumping.store(false, std.sync.Ordering.Release)
+    match res {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Snapshot consistent spans currently in the ring since `flushed_seq` (or within `min_mono_ns`).
+pub fn PerfRing.drain_snapshot(r: PerfRing, min_mono_ns: Option<u64>, advance_cursor: bool) -> (Vec<PerfSpan>, u64) {
+    let head = r.write_seq.load(std.sync.Ordering.Acquire)
+    let oldest_available = ba_core.sat_sub_u64(head, RING_CAPACITY)
+    let prev_flushed = r.flushed_seq.load(std.sync.Ordering.Acquire)
+    let start_seq: u64 = if min_mono_ns is .Some(_) {
+        oldest_available
+    } else if prev_flushed > oldest_available {
+        prev_flushed
+    } else {
+        oldest_available
+    }
+    let dropped = ba_core.sat_sub_u64(oldest_available, prev_flushed)
+    if advance_cursor {
+        let cur: u64 = r.flushed_seq.load(std.sync.Ordering.Acquire)
+        if cur < head {
+            loop {
+                let res = r.flushed_seq.compare_exchange(cur, head, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+                if res.1 {
+                    break
+                }
+                cur = res.0
+                if cur >= head {
+                    break
+                }
+            }
+        }
+    }
+    let out = Vec.with_capacity<PerfSpan>(ba_core.sat_sub_u64(head, start_seq))
+    let seq: u64 = start_seq
+    while seq < head {
+        let slot = match r.slots.get_view(seq & RING_MASK) {
+            .Some(v) => v
+            .None => {
+                seq = seq + 1u64
+                continue
+            }
+        }
+        let expected_even = ring_even(seq)
+        let s1 = atomic_load_u64(slot.stamp, std.sync.Ordering.Acquire)
+        if s1 != expected_even {
+            seq = seq + 1u64
+            continue
+        }
+        let words: [u64; 8] = [0u64; 8]
+        let words_ok = true
+        let i: u64 = 0u64
+        while i < 8u64 {
+            match slot.words.get_view(i) {
+                .Some(wv) => {
+                    words[i] = atomic_load_u64(wv, std.sync.Ordering.Relaxed)
+                }
+                .None => {
+                    words_ok = false
+                    break
+                }
+            }
+            i = i + 1u64
+        }
+        if !words_ok {
+            seq = seq + 1u64
+            continue
+        }
+        let s2 = atomic_load_u64(slot.stamp, std.sync.Ordering.Acquire)
+        if s2 != expected_even {
+            seq = seq + 1u64
+            continue
+        }
+        let span = perf_span_from_words(words)
+        if min_mono_ns is .Some(min_ns) && span.start_mono_ns < min_ns {
+            seq = seq + 1u64
+            continue
+        }
+        out.push(span)
+        seq = seq + 1u64
+    }
+    (out, dropped)
+}
+
+priv fn ring_flush_lock_acquire(r: PerfRing) {
+    loop {
+        let res = r.flush_lock.compare_exchange(0u64, 1u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed)
+        if res.1 {
+            break
+        }
+    }
+}
+
+/// Flush unread spans (or 5 s anomaly window) to the configured `.bperf` file.
+pub fn PerfRing.flush(r: PerfRing, trigger: FlushTrigger) -> Result<Option<str>, ba_core.Error> needs { std.sys.Fs, std.sys.Process } {
+    r.flush_window(trigger, Option<u64>.None)
+}
+
+pub fn PerfRing.flush_window(r: PerfRing, trigger: FlushTrigger, min_mono_ns: Option<u64>) -> Result<Option<str>, ba_core.Error> needs { std.sys.Fs, std.sys.Process } {
+    ring_flush_lock_acquire(r)
+    let res = ring_flush_locked(r, trigger, min_mono_ns)
+    r.flush_lock.store(0u64, std.sync.Ordering.Release)
+    res
+}
+
+priv fn ring_flush_locked(r: PerfRing, trigger: FlushTrigger, min_mono_ns: Option<u64>) -> Result<Option<str>, ba_core.Error> needs { std.sys.Fs, std.sys.Process } {
+    let pair: (str, str) = match ring_output_details(r) {
+        .Some(p) => p
+        .None => return .Ok(Option<str>.None)
+    }
+    let path: str = pair.0
+    let session: str = pair.1
+    let advance: bool = min_mono_ns is .None
+    let snap = r.drain_snapshot(min_mono_ns, advance)
+    let spans: Vec<PerfSpan> = snap.0
+    let dropped: u64 = snap.1
+    if spans.is_empty() && trigger != FlushTrigger.Explicit && trigger != FlushTrigger.Shutdown {
+        return .Ok(.Some(path))
+    }
+    write_batch_to_path(
+        path,
+        r.role(),
+        trigger,
+        session,
+        r.wall_origin_ns,
+        0u64,
+        dropped,
+        spans
+    )?
+    .Ok(.Some(path))
+}
+
+/// Append one `BPRF` v1 batch header + raw 64-byte spans to `path`.
+pub fn write_batch_to_path(
+    path: str,
+    role: PerfRole,
+    trigger: FlushTrigger,
+    session: str,
+    wall_epoch_ns: u64,
+    mono_base_ns: u64,
+    dropped_spans: u64,
+    spans: [PerfSpan],
+) -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Process } {
+    if ba_core.path_parent(path) is .Some(parent) {
+        if parent.len() > 0u64 {
+            ba_core.fs_mkdir_all(parent)?
+        }
+    }
+    let header = BperfHeader {
+        version: BPRF_VERSION
+        role: role
+        trigger: trigger
+        pid: std.sys.Process.pid()
+        wall_epoch_ns: wall_epoch_ns
+        mono_base_ns: mono_base_ns
+        span_count: spans.len()
+        dropped_spans: dropped_spans
+        session_tag: encode_fixed_str_16(session)
+    }
+    let buf = Vec.with_capacity<u8>(RECORD_BYTES * (1u64 + spans.len()))
+    let hb: [u8; 64] = header.to_bytes()
+    buf.push_bytes(hb)
+    let i: u64 = 0u64
+    while i < spans.len() {
+        let sb: [u8; 64] = spans[i].to_bytes()
+        buf.push_bytes(sb)
+        i = i + 1u64
+    }
+    let fd_res: Result<std.os.Fd, ba_core.Error> = try {
+        .Ok(std.sys.Fs.open(path, std.sys.OpenHow.Append)?)
+    } catch {
+        e => .Err(ba_core.from_io(e))
+    }
+    let fd = match fd_res {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let wres: Result<(), ba_core.Error> = try {
+        .Ok(std.sys.Fs.write_all(fd, buf.view_of())?)
+    } catch {
+        e => .Err(ba_core.from_io(e))
+    }
+    let cres: Result<(), ba_core.Error> = try {
+        .Ok(std.sys.Fs.close(move fd)?)
+    } catch {
+        e => .Err(ba_core.from_io(e))
+    }
+    match wres {
+        .Err(e) => return .Err(e)
+        .Ok(_) => {}
+    }
+    cres
+}
+
+priv fn read_record_at(bytes: [u8], at: u64) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < RECORD_BYTES {
+        out[i] = bytes[at + i]
+        i = i + 1u64
+    }
+    out
+}
+
+/// Read all `BPRF` v1 batches from a `.bperf` byte slice.
+pub fn decode_bperf_bytes(bytes: [u8]) -> Result<Vec<BperfBatch>, ba_core.Error> {
+    let total = bytes.len()
+    if total % RECORD_BYTES != 0u64 {
+        return .Err(ba_core.err("corrupt .bperf length ${total} (not a multiple of 64 bytes)"))
+    }
+    let batches = Vec.new<BperfBatch>()
+    let at: u64 = 0u64
+    while at < total {
+        let hdr_bytes = read_record_at(bytes, at)
+        let header = BperfHeader.from_bytes(hdr_bytes)?
+        at = at + RECORD_BYTES
+        let count: u64 = header.span_count
+        let need: u64 = match ba_core.checked_mul_u64(count, RECORD_BYTES) {
+            .Some(v) => v
+            .None => return .Err(ba_core.err("BPRF span byte overflow"))
+        }
+        if total - at < need {
+            return .Err(ba_core.err("truncated BPRF span slice"))
+        }
+        let spans = Vec.with_capacity<PerfSpan>(count)
+        let i: u64 = 0u64
+        while i < count {
+            let sarr = read_record_at(bytes, at + i * RECORD_BYTES)
+            spans.push(PerfSpan.from_bytes(sarr))
+            i = i + 1u64
+        }
+        at = at + need
+        batches.push(BperfBatch { header: header, spans: spans })
+    }
+    .Ok(batches)
+}
+
+/// Read all `BPRF` v1 batches from a `.bperf` file on disk.
+pub fn read_bperf_file(path: str) -> Result<Vec<BperfBatch>, ba_core.Error> needs { std.sys.Fs } {
+    let bytes = ba_core.fs_read(path)?
+    decode_bperf_bytes(bytes)
+}
+
+priv fn perf_ring_slot_handle() -> Result<u64, ba_core.Error> needs { ba_core.CoreOs, std.sys.Clock, std.sys.Process } {
+    loop {
+        let cur = ba_core.os_slot_load(SLOT_PERF_RING)?
+        if cur == SLOT_RESERVING {
+            ba_core.os_sleep_ms(0u64)
+            continue
+        }
+        if cur != 0u64 {
+            return .Ok(cur)
+        }
+        let won = ba_core.os_slot_cas(SLOT_PERF_RING, 0u64, SLOT_RESERVING)?
+        if !won {
+            continue
+        }
+        let ring = PerfRing.new(PerfRole.Daemon)
+        match move std.hot.try_box_new_shared<PerfRing>(move ring) {
+            .Ok(h) => {
+                match ba_core.os_slot_store(SLOT_PERF_RING, h) {
+                    .Ok(_) => return .Ok(h)
+                    .Err(e) => {
+                        let _ = std.hot.try_box_drop<PerfRing>(h)
+                        let _ = ba_core.os_slot_store(SLOT_PERF_RING, 0u64)
+                        return .Err(e)
+                    }
+                }
+            }
+            .Err(_back) => {
+                let _ = ba_core.os_slot_store(SLOT_PERF_RING, 0u64)
+                return .Err(ba_core.err("failed to allocate global perf ring box"))
+            }
+        }
+    }
+}
+
+pub fn global_ring_handle() -> Result<u64, ba_core.Error> needs { ba_core.CoreOs, std.sys.Clock, std.sys.Process } {
+    perf_ring_slot_handle()
+}
+
+pub fn global_init() -> Result<(), ba_core.Error> needs { ba_core.CoreOs, std.sys.Clock, std.sys.Process } {
+    let _h = perf_ring_slot_handle()?
+    .Ok(())
+}
+
+pub fn global_release() -> Result<(), ba_core.Error> needs { ba_core.CoreOs } {
+    let cur = ba_core.os_slot_load(SLOT_PERF_RING)?
+    if cur == 0u64 || cur == SLOT_RESERVING {
+        return .Ok(())
+    }
+    let won = ba_core.os_slot_cas(SLOT_PERF_RING, cur, 0u64)?
+    if !won {
+        return .Err(ba_core.err("perf ring global slot changed during release"))
+    }
+    if !std.hot.try_box_drop<PerfRing>(cur) {
+        return .Err(ba_core.err("perf ring global box could not be dropped"))
+    }
+    .Ok(())
+}
+
+priv fn claim_global_ring() -> Result<ClaimedRing, ba_core.Error> needs { ba_core.CoreOs, std.sys.Clock, std.sys.Process } {
+    let raw = perf_ring_slot_handle()?
+    loop {
+        match std.hot.try_box_claim<PerfRing>(raw) {
+            .Claimed { value: v } => return .Ok(ClaimedRing { raw: raw, ring: v })
+            .Busy => ba_core.os_sleep_ms(0u64)
+            .Invalid => return .Err(ba_core.err("perf ring global box is invalid"))
+        }
+    }
+}
+
+pub fn global_configure(role: PerfRole, runtime_dir: str, session: str) -> Result<(), ba_core.Error> needs { ba_core.CoreOs, std.sys.Clock, std.sys.Process } {
+    let got = claim_global_ring()?
+    let raw = got.raw
+    let ring = got.ring
+    ring.configure(role, runtime_dir, session)
+    std.hot.box_put<PerfRing>(raw, move ring)
+    .Ok(())
+}
+
+pub fn global_role() -> Result<PerfRole, ba_core.Error> needs { ba_core.CoreOs, std.sys.Clock, std.sys.Process } {
+    let got = claim_global_ring()?
+    let raw = got.raw
+    let ring = got.ring
+    let res = ring.role()
+    std.hot.box_put<PerfRing>(raw, move ring)
+    .Ok(res)
+}
+
+pub fn global_output_path() -> Result<Option<str>, ba_core.Error> needs { ba_core.CoreOs, std.sys.Clock, std.sys.Process } {
+    let got = claim_global_ring()?
+    let raw = got.raw
+    let ring = got.ring
+    let res = ring.output_path()
+    std.hot.box_put<PerfRing>(raw, move ring)
+    .Ok(res)
+}
+
+pub fn global_mono_ns() -> Result<u64, ba_core.Error> needs { ba_core.CoreOs, std.sys.Clock, std.sys.Process } {
+    let got = claim_global_ring()?
+    let raw = got.raw
+    let ring = got.ring
+    let res = ring.mono_ns()
+    std.hot.box_put<PerfRing>(raw, move ring)
+    .Ok(res)
+}
+
+pub fn global_record(span: PerfSpan) -> Result<(), ba_core.Error> needs { ba_core.CoreOs, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let got = claim_global_ring()?
+    let raw = got.raw
+    let ring = got.ring
+    let res = ring.record(span)
+    std.hot.box_put<PerfRing>(raw, move ring)
+    res
+}
+
+pub fn global_drain_snapshot(min_mono_ns: Option<u64>, advance_cursor: bool) -> Result<(Vec<PerfSpan>, u64), ba_core.Error> needs { ba_core.CoreOs, std.sys.Clock, std.sys.Process } {
+    let got = claim_global_ring()?
+    let raw = got.raw
+    let ring = got.ring
+    let res = ring.drain_snapshot(min_mono_ns, advance_cursor)
+    std.hot.box_put<PerfRing>(raw, move ring)
+    .Ok(res)
+}
+
+pub fn global_flush(trigger: FlushTrigger) -> Result<Option<str>, ba_core.Error> needs { ba_core.CoreOs, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let got = claim_global_ring()?
+    let raw = got.raw
+    let ring = got.ring
+    let res = ring.flush(trigger)
+    std.hot.box_put<PerfRing>(raw, move ring)
+    res
+}
+
+pub fn global_flush_window(trigger: FlushTrigger, min_mono_ns: Option<u64>) -> Result<Option<str>, ba_core.Error> needs { ba_core.CoreOs, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let got = claim_global_ring()?
+    let raw = got.raw
+    let ring = got.ring
+    let res = ring.flush_window(trigger, min_mono_ns)
+    std.hot.box_put<PerfRing>(raw, move ring)
+    res
+}
+
+/// Span timer helper that records into the global ring when finished.
+@derive(Copy, Eq)
+pub struct SpanGuard {
+    priv trace_id: u64
+    priv req_id: u64
+    priv start_mono_ns: u64
+    priv kind: u16
+    priv flags: u8
+    priv bytes: u32
+    priv arg0: u32
+    priv arg1: u32
+    priv aux: [u8; 20]
+}
+
+@inline
+pub fn SpanGuard.start(kind: u16, trace_id: u64, req_id: u64) -> Result<SpanGuard, ba_core.Error> needs { ba_core.CoreOs, std.sys.Clock, std.sys.Process } {
+    let now = global_mono_ns()?
+    .Ok(SpanGuard {
+        trace_id: trace_id
+        req_id: req_id
+        start_mono_ns: now
+        kind: kind
+        flags: 0u8
+        bytes: 0u32
+        arg0: 0u32
+        arg1: 0u32
+        aux: [0u8; 20]
+    })
+}
+
+@inline
+pub fn SpanGuard.start_on(ring: PerfRing, kind: u16, trace_id: u64, req_id: u64) -> SpanGuard needs { std.sys.Clock } {
+    SpanGuard {
+        trace_id: trace_id
+        req_id: req_id
+        start_mono_ns: ring.mono_ns()
+        kind: kind
+        flags: 0u8
+        bytes: 0u32
+        arg0: 0u32
+        arg1: 0u32
+        aux: [0u8; 20]
+    }
+}
+
+@inline
+pub fn SpanGuard.set_bytes(mut g: SpanGuard, bytes: u32) {
+    g.bytes = bytes
+}
+
+@inline
+pub fn SpanGuard.add_flags(mut g: SpanGuard, flags: u8) {
+    g.flags = g.flags | flags
+}
+
+@inline
+pub fn SpanGuard.set_args(mut g: SpanGuard, arg0: u32, arg1: u32) {
+    g.arg0 = arg0
+    g.arg1 = arg1
+}
+
+@inline
+pub fn SpanGuard.set_label(mut g: SpanGuard, label: str) {
+    g.aux = encode_fixed_str_20(label)
+}
+
+pub fn SpanGuard.finish_global(g: SpanGuard) -> Result<(), ba_core.Error> needs { ba_core.CoreOs, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let end = global_mono_ns()?
+    let dur_ns = ba_core.sat_sub_u64(end, g.start_mono_ns)
+    let dur_us_u64 = dur_ns / 1000u64
+    let dur_us: u32 = if dur_us_u64 > 4294967295u64 { 4294967295u32 } else { dur_us_u64.to_u32() }
+    global_record(PerfSpan {
+        trace_id: g.trace_id
+        req_id: g.req_id
+        start_mono_ns: g.start_mono_ns
+        dur_us: dur_us
+        bytes: g.bytes
+        kind: g.kind
+        role: 0u8
+        flags: g.flags
+        arg0: g.arg0
+        arg1: g.arg1
+        aux: g.aux
+    })
+}
+
+pub fn SpanGuard.finish_on(ring: PerfRing, g: SpanGuard) -> Result<(), ba_core.Error> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let end = ring.mono_ns()
+    let dur_ns = ba_core.sat_sub_u64(end, g.start_mono_ns)
+    let dur_us_u64 = dur_ns / 1000u64
+    let dur_us: u32 = if dur_us_u64 > 4294967295u64 { 4294967295u32 } else { dur_us_u64.to_u32() }
+    ring.record(PerfSpan {
+        trace_id: g.trace_id
+        req_id: g.req_id
+        start_mono_ns: g.start_mono_ns
+        dur_us: dur_us
+        bytes: g.bytes
+        kind: g.kind
+        role: 0u8
+        flags: g.flags
+        arg0: g.arg0
+        arg1: g.arg1
+        aux: g.aux
+    })
+}
+
+pub fn SpanGuard.finish(g: SpanGuard) -> Result<(), ba_core.Error> needs { ba_core.CoreOs, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    g.finish_global()
+}
+
+/// Generate a fresh non-zero 64-bit `trace_id`.
+pub fn next_trace_id() -> u64 needs { std.sys.Process } {
+    let seed = std.sync.next_unique_id()
+    let pid = std.sys.Process.pid().to_u64()
+    let mixed = perf_trace_mix(seed, pid)
+    if mixed == 0u64 { 1u64 } else { mixed }
+}
+
+@overflow(wrap)
+priv fn perf_trace_mix(seed: u64, pid: u64) -> u64 {
+    let a: u64 = seed * 0x9E37_79B9_7F4A_7C15u64
+    let b: u64 = pid << 32u64
+    a + b
+}
+
+priv fn sanitize_session(raw: str) -> str {
+    let out = std.text.Builder.new()
+    let count: u64 = 0u64
+    for c in std.text.chars(raw) {
+        if count >= 32u64 {
+            break
+        }
+        let ch: u32 = c
+        if (ch >= 48u32 && ch <= 57u32) || (ch >= 65u32 && ch <= 90u32) || (ch >= 97u32 && ch <= 122u32) || ch == 45u32 || ch == 95u32 {
+            out.push_byte(ch.to_u8())
+        } else {
+            out.push_byte(95u8)
+        }
+        count = count + 1u64
+    }
+    let s = out.to_str()
+    if s.len() == 0u64 {
+        return "default"
+    }
+    s
+}
+
+priv fn encode_prefix_len(bytes: [u8], cap: u64) -> u64 {
+    let n: u64 = if bytes.len() < cap { bytes.len() } else { cap }
+    while n > 0u64 && !std.bytes.is_valid_utf8_range(bytes, 0u64, n) {
+        n = n - 1u64
+    }
+    n
+}
+
+pub fn encode_fixed_str_16(s: str) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let raw = std.bytes.of_str(s)
+    let bytes = raw.view_of()
+    let n = encode_prefix_len(bytes, 16u64)
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = bytes[i]
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn encode_fixed_str_20(s: str) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    let raw = std.bytes.of_str(s)
+    let bytes = raw.view_of()
+    let n = encode_prefix_len(bytes, 20u64)
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = bytes[i]
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn decode_fixed_str(bytes: [u8]) -> str {
+    let end = bytes.len()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 0u8 {
+            end = i
+            break
+        }
+        i = i + 1u64
+    }
+    if end == 0u64 {
+        return ""
+    }
+    let decoded: Result<str, std.Malformed> = try {
+        .Ok(std.text.from_utf8_slice(bytes[0u64..end])?)
+    } catch {
+        e => .Err(e)
+    }
+    match decoded {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}

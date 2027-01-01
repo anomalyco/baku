@@ -1,0 +1,406 @@
+/// Closed, outward-wound manifold primitives and polygon extrusion.
+namespace ba_core.csg
+
+priv const PRIMITIVE_TAU: f64 = 6.283_185_307_179_586
+
+priv fn primitive_signed_area(polygon: [Vec2]) -> f64 {
+    let n = polygon.len()
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    while i < n {
+        let a: Vec2 = polygon[i]
+        let b: Vec2 = polygon[(i + 1) % n]
+        sum += a.x * b.y - a.y * b.x
+        i += 1
+    }
+    sum * 0.5
+}
+
+priv fn primitive_on_segment(a: Vec2, b: Vec2, p: Vec2) -> bool {
+    let min_x = std.f64.min(a.x, b.x)
+    let max_x = std.f64.max(a.x, b.x)
+    let min_y = std.f64.min(a.y, b.y)
+    let max_y = std.f64.max(a.y, b.y)
+    p.x >= min_x && p.x <= max_x && p.y >= min_y && p.y <= max_y
+}
+
+priv fn primitive_segments_intersect(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    let o1 = orient2d(a, b, c)
+    let o2 = orient2d(a, b, d)
+    let o3 = orient2d(c, d, a)
+    let o4 = orient2d(c, d, b)
+    if o1 == 0 && primitive_on_segment(a, b, c) { return true }
+    if o2 == 0 && primitive_on_segment(a, b, d) { return true }
+    if o3 == 0 && primitive_on_segment(c, d, a) { return true }
+    if o4 == 0 && primitive_on_segment(c, d, b) { return true }
+    let straddle_ab = (o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)
+    let straddle_cd = (o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0)
+    straddle_ab && straddle_cd
+}
+
+priv fn primitive_simple_polygon(polygon: [Vec2]) -> bool {
+    let n = polygon.len()
+    let i: u64 = 0
+    while i < n {
+        let prev = polygon[(i + n - 1) % n]
+        let cur = polygon[i]
+        let next = polygon[(i + 1) % n]
+        if orient2d(prev, cur, next) == 0 {
+            let dot = (cur.x - prev.x) * (next.x - cur.x) + (cur.y - prev.y) * (next.y - cur.y)
+            if dot < 0.0 { return false }
+        }
+        let a = cur
+        let b = next
+        let j: u64 = 0
+        while j < n {
+            if j != i && j != (i + 1) % n && i != (j + 1) % n {
+                let c = polygon[j]
+                let d = polygon[(j + 1) % n]
+                if primitive_segments_intersect(a, b, c, d) { return false }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn primitive_cap_has_other_vertex(
+    polygon: [Vec2],
+    ring: [u32],
+    skip0: u64,
+    skip1: u64,
+    skip2: u64,
+    pa: Vec2,
+    pb: Vec2,
+    pc: Vec2,
+) -> bool {
+    let m = ring.len()
+    let i: u64 = 0
+    while i < m {
+        if i != skip0 && i != skip1 && i != skip2 {
+            let q: Vec2 = polygon[ring[i].to_u64()]
+            if orient2d(pa, pb, q) >= 0 && orient2d(pb, pc, q) >= 0 && orient2d(pc, pa, q) >= 0 {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn primitive_triangulate_cap(polygon: [Vec2]) -> Option<Vec<[u32; 3]>> {
+    let n = polygon.len()
+    if n < 3 { return .None }
+    let ring: Vec<u32> = Vec.new()
+    let init: u64 = 0
+    while init < n {
+        ring.push(init.to_u32())
+        init += 1
+    }
+    let out: Vec<[u32; 3]> = Vec.new()
+    while ring.len() > 3 {
+        let m = ring.len()
+        let ear: Option<u64> = .None
+        let i: u64 = 0
+        while i < m {
+            let prev_i = (i + m - 1) % m
+            let next_i = (i + 1) % m
+            let ia: u32 = ring[prev_i]
+            let ib: u32 = ring[i]
+            let ic: u32 = ring[next_i]
+            let pa: Vec2 = polygon[ia.to_u64()]
+            let pb: Vec2 = polygon[ib.to_u64()]
+            let pc: Vec2 = polygon[ic.to_u64()]
+            if orient2d(pa, pb, pc) > 0 &&
+                !primitive_cap_has_other_vertex(polygon, ring.view_of(), prev_i, i, next_i, pa, pb, pc) {
+                ear = .Some(i)
+                break
+            }
+            i += 1
+        }
+        let .Some(ei) = ear else { return .None }
+        let prev_i = (ei + m - 1) % m
+        let next_i = (ei + 1) % m
+        let ia: u32 = ring[prev_i]
+        let ib: u32 = ring[ei]
+        let ic: u32 = ring[next_i]
+        out.push([ia, ib, ic])
+        let next_ring: Vec<u32> = Vec.new()
+        let k: u64 = 0
+        while k < m {
+            if k != ei { next_ring.push(ring[k]) }
+            k += 1
+        }
+        ring = move next_ring
+    }
+    let a: u32 = ring[0]
+    let b: u32 = ring[1]
+    let c: u32 = ring[2]
+    if orient2d(polygon[a.to_u64()], polygon[b.to_u64()], polygon[c.to_u64()]) <= 0 {
+        return .None
+    }
+    out.push([a, b, c])
+    .Some(out)
+}
+
+/// Axis-aligned box centered at the origin with full extents `size`.
+pub fn box_mesh(size: Vec3) -> Mesh fails { Error } {
+    if !size.is_finite() { fail Error.NonFinite }
+    if size.x <= 0.0 || size.y <= 0.0 || size.z <= 0.0 { fail Error.InvalidPrimitive }
+    let hx = size.x * 0.5
+    let hy = size.y * 0.5
+    let hz = size.z * 0.5
+    let positions: Vec<Vec3> = Vec.new()
+    positions.push(Vec3.new(-hx, -hy, -hz))
+    positions.push(Vec3.new(hx, -hy, -hz))
+    positions.push(Vec3.new(hx, hy, -hz))
+    positions.push(Vec3.new(-hx, hy, -hz))
+    positions.push(Vec3.new(-hx, -hy, hz))
+    positions.push(Vec3.new(hx, -hy, hz))
+    positions.push(Vec3.new(hx, hy, hz))
+    positions.push(Vec3.new(-hx, hy, hz))
+    let triangles: Vec<[u32; 3]> = Vec.new()
+    triangles.push([4, 5, 6])
+    triangles.push([4, 6, 7])
+    triangles.push([0, 3, 2])
+    triangles.push([0, 2, 1])
+    triangles.push([1, 6, 5])
+    triangles.push([1, 2, 6])
+    triangles.push([0, 7, 3])
+    triangles.push([0, 4, 7])
+    triangles.push([3, 7, 6])
+    triangles.push([3, 6, 2])
+    triangles.push([0, 1, 5])
+    triangles.push([0, 5, 4])
+    Mesh { positions, triangles }
+}
+
+/// Cube centered at the origin with edge length `size`.
+pub fn cube(size: f64) -> Mesh fails { Error } {
+    box_mesh(Vec3.splat(size))?
+}
+
+/// UV sphere centered at the origin with poles on the Y axis.
+pub fn sphere(radius: f64, stacks: u32, slices: u32) -> Mesh fails { Error } {
+    if !std.f64.is_finite(radius) { fail Error.NonFinite }
+    if radius <= 0.0 || stacks < 2 || slices < 3 { fail Error.InvalidPrimitive }
+    let ns = stacks.to_u64()
+    let nl = slices.to_u64()
+    let positions: Vec<Vec3> = Vec.new()
+    positions.push(Vec3.new(0.0, radius, 0.0))
+    positions.push(Vec3.new(0.0, -radius, 0.0))
+    let i: u64 = 1
+    while i < ns {
+        let phi = std.f64.PI * i.to_f64() / ns.to_f64()
+        let y = radius * std.f64.cos(phi)
+        let ring_radius = radius * std.f64.sin(phi)
+        let j: u64 = 0
+        while j < nl {
+            let theta = PRIMITIVE_TAU * j.to_f64() / nl.to_f64()
+            positions.push(Vec3.new(ring_radius * std.f64.cos(theta), y, ring_radius * std.f64.sin(theta)))
+            j += 1
+        }
+        i += 1
+    }
+    let triangles: Vec<[u32; 3]> = Vec.new()
+    let first_ring: u64 = 2
+    let j: u64 = 0
+    while j < nl {
+        let jn = (j + 1) % nl
+        let a = (first_ring + j).to_u32()
+        let b = (first_ring + jn).to_u32()
+        triangles.push([0, b, a])
+        j += 1
+    }
+    let band: u64 = 1
+    while band + 1 < ns {
+        let upper = 2 + (band - 1) * nl
+        let lower = 2 + band * nl
+        let j: u64 = 0
+        while j < nl {
+            let jn = (j + 1) % nl
+            let u0 = (upper + j).to_u32()
+            let u1 = (upper + jn).to_u32()
+            let l0 = (lower + j).to_u32()
+            let l1 = (lower + jn).to_u32()
+            triangles.push([u0, u1, l1])
+            triangles.push([u0, l1, l0])
+            j += 1
+        }
+        band += 1
+    }
+    let last_ring = 2 + (ns - 2) * nl
+    let j2: u64 = 0
+    while j2 < nl {
+        let jn = (j2 + 1) % nl
+        let a = (last_ring + j2).to_u32()
+        let b = (last_ring + jn).to_u32()
+        triangles.push([1, a, b])
+        j2 += 1
+    }
+    Mesh { positions, triangles }
+}
+
+/// Stage cylinder along the Y axis centered at the origin.
+pub fn cylinder(radius: f64, height: f64, segments: u32) -> Mesh fails { Error } {
+    if !std.f64.is_finite(radius) || !std.f64.is_finite(height) { fail Error.NonFinite }
+    if radius <= 0.0 || height <= 0.0 || segments < 3 { fail Error.InvalidPrimitive }
+    let n = segments.to_u64()
+    let half = height * 0.5
+    let positions: Vec<Vec3> = Vec.new()
+    positions.push(Vec3.new(0.0, half, 0.0))
+    positions.push(Vec3.new(0.0, -half, 0.0))
+    let j: u64 = 0
+    while j < n {
+        let theta = PRIMITIVE_TAU * j.to_f64() / n.to_f64()
+        positions.push(Vec3.new(radius * std.f64.cos(theta), half, radius * std.f64.sin(theta)))
+        j += 1
+    }
+    let j2: u64 = 0
+    while j2 < n {
+        let theta = PRIMITIVE_TAU * j2.to_f64() / n.to_f64()
+        positions.push(Vec3.new(radius * std.f64.cos(theta), -half, radius * std.f64.sin(theta)))
+        j2 += 1
+    }
+    let triangles: Vec<[u32; 3]> = Vec.new()
+    let top_base: u64 = 2
+    let bottom_base: u64 = 2 + n
+    let j3: u64 = 0
+    while j3 < n {
+        let jn = (j3 + 1) % n
+        let tj = (top_base + j3).to_u32()
+        let tjn = (top_base + jn).to_u32()
+        let bj = (bottom_base + j3).to_u32()
+        let bjn = (bottom_base + jn).to_u32()
+        triangles.push([0, tjn, tj])
+        triangles.push([1, bj, bjn])
+        triangles.push([tj, tjn, bjn])
+        triangles.push([tj, bjn, bj])
+        j3 += 1
+    }
+    Mesh { positions, triangles }
+}
+
+/// Cone with a circular base at `-height/2` and its apex at `+height/2` on the Y axis.
+pub fn cone(radius: f64, height: f64, segments: u32) -> Mesh fails { Error } {
+    if !std.f64.is_finite(radius) || !std.f64.is_finite(height) { fail Error.NonFinite }
+    if radius <= 0.0 || height <= 0.0 || segments < 3 { fail Error.InvalidPrimitive }
+    let n = segments.to_u64()
+    let half = height * 0.5
+    let positions: Vec<Vec3> = Vec.new()
+    positions.push(Vec3.new(0.0, half, 0.0))
+    positions.push(Vec3.new(0.0, -half, 0.0))
+    let j: u64 = 0
+    while j < n {
+        let theta = PRIMITIVE_TAU * j.to_f64() / n.to_f64()
+        positions.push(Vec3.new(radius * std.f64.cos(theta), -half, radius * std.f64.sin(theta)))
+        j += 1
+    }
+    let triangles: Vec<[u32; 3]> = Vec.new()
+    let base: u64 = 2
+    let j2: u64 = 0
+    while j2 < n {
+        let jn = (j2 + 1) % n
+        let pj = (base + j2).to_u32()
+        let pjn = (base + jn).to_u32()
+        triangles.push([1, pj, pjn])
+        triangles.push([0, pjn, pj])
+        j2 += 1
+    }
+    Mesh { positions, triangles }
+}
+
+/// Regular tetrahedron centered at the origin with edge length `size`.
+pub fn tetrahedron(size: f64) -> Mesh fails { Error } {
+    if !std.f64.is_finite(size) { fail Error.NonFinite }
+    if size <= 0.0 { fail Error.InvalidPrimitive }
+    let a = size / (2.0 * std.f64.sqrt(2.0))
+    let positions: Vec<Vec3> = Vec.new()
+    positions.push(Vec3.new(a, a, a))
+    positions.push(Vec3.new(a, -a, -a))
+    positions.push(Vec3.new(-a, a, -a))
+    positions.push(Vec3.new(-a, -a, a))
+    let triangles: Vec<[u32; 3]> = Vec.new()
+    triangles.push([0, 1, 2])
+    triangles.push([0, 3, 1])
+    triangles.push([0, 2, 3])
+    triangles.push([1, 3, 2])
+    Mesh { positions, triangles }
+}
+
+/// Extrudes a simple XY polygon along `+Z` from `z = 0` to `z = height`.
+pub fn extrude(polygon: [Vec2], height: f64) -> Mesh fails { Error } {
+    let n = polygon.len()
+    let i: u64 = 0
+    while i < n {
+        if !polygon[i].is_finite() { fail Error.NonFinite }
+        i += 1
+    }
+    if !std.f64.is_finite(height) { fail Error.NonFinite }
+    if height <= 0.0 { fail Error.InvalidPrimitive }
+    if n < 3 { fail Error.InvalidPolygon }
+    let j: u64 = 0
+    while j < n {
+        let a: Vec2 = polygon[j]
+        let b: Vec2 = polygon[(j + 1) % n]
+        if a.x == b.x && a.y == b.y { fail Error.InvalidPolygon }
+        j += 1
+    }
+    let area = primitive_signed_area(polygon)
+    if area == 0.0 { fail Error.InvalidPolygon }
+    let pts: Vec<Vec2> = Vec.new()
+    if area > 0.0 {
+        let k: u64 = 0
+        while k < n {
+            pts.push(polygon[k])
+            k += 1
+        }
+    } else {
+        let k: u64 = 0
+        while k < n {
+            pts.push(polygon[n - 1 - k])
+            k += 1
+        }
+    }
+    let points = pts.view_of()
+    if !primitive_simple_polygon(points) { fail Error.InvalidPolygon }
+    let .Some(cap) = primitive_triangulate_cap(points) else { fail Error.InvalidPolygon }
+    let positions: Vec<Vec3> = Vec.new()
+    let p0: u64 = 0
+    while p0 < n {
+        let p: Vec2 = points[p0]
+        positions.push(Vec3.new(p.x, p.y, 0.0))
+        p0 += 1
+    }
+    let p1: u64 = 0
+    while p1 < n {
+        let p: Vec2 = points[p1]
+        positions.push(Vec3.new(p.x, p.y, height))
+        p1 += 1
+    }
+    let n32 = n.to_u32()
+    let triangles: Vec<[u32; 3]> = Vec.new()
+    let c: u64 = 0
+    while c < cap.len() {
+        let tri: [u32; 3] = cap[c]
+        let a = tri[0]
+        let b = tri[1]
+        let cc = tri[2]
+        triangles.push([a, cc, b])
+        triangles.push([a + n32, b + n32, cc + n32])
+        c += 1
+    }
+    let e: u64 = 0
+    while e < n {
+        let en = (e + 1) % n
+        let bi = e.to_u32()
+        let bj = en.to_u32()
+        let ti = (n + e).to_u32()
+        let tj = (n + en).to_u32()
+        triangles.push([bi, bj, tj])
+        triangles.push([bi, tj, ti])
+        e += 1
+    }
+    Mesh { positions, triangles }
+}

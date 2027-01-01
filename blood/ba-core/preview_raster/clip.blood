@@ -1,0 +1,590 @@
+/// Vertex transform, AABB frustum culling, 6-bit outcode clipping, and
+/// triangle setup into deterministic `TriChunk`s.
+namespace ba_core.preview_raster
+
+priv const PRC_OUT_NEAR: u8 = 1u8
+priv const PRC_OUT_FAR: u8 = 2u8
+priv const PRC_OUT_LEFT: u8 = 4u8
+priv const PRC_OUT_RIGHT: u8 = 8u8
+priv const PRC_OUT_BOTTOM: u8 = 16u8
+priv const PRC_OUT_TOP: u8 = 32u8
+
+priv const PRC_PAR_FACE_THRESHOLD: u64 = 8192u64
+priv const PRC_FACE_CHUNK_SIZE: u64 = 4096u64
+
+/// Transformed vertex (32 bytes, 2 per cache line).
+@derive(Copy)
+priv struct ProjVert {
+    priv p: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    priv xy: [f32; 2] = [0.0f32, 0.0f32]
+    priv z: f32 = 0.0f32
+    priv inv_w: f32 = 0.0f32
+    priv code: u8 = 0u8
+}
+
+@derive(Copy)
+priv struct ClipVert {
+    priv p: math.Vec3 = math.Vec3.ZERO
+    priv normal: math.Vec3 = math.Vec3.ZERO
+    /// True only for incoming edges of the authored polygon.
+    priv wire: bool = false
+}
+
+pub fn prc_outcode(p: math.Vec3, w: f32, near: f32, far: f32) -> u8 {
+    let c = 0u8
+    if p.z < near {
+        c = c | PRC_OUT_NEAR
+    }
+    if p.z > far {
+        c = c | PRC_OUT_FAR
+    }
+    if p.x < -w {
+        c = c | PRC_OUT_LEFT
+    }
+    if p.x > w {
+        c = c | PRC_OUT_RIGHT
+    }
+    if p.y < -w {
+        c = c | PRC_OUT_BOTTOM
+    }
+    if p.y > w {
+        c = c | PRC_OUT_TOP
+    }
+    c
+}
+
+pub fn prc_transform_clip(local_to_view: math.Mat4, view: View, p: math.Vec3) -> math.Vec3 {
+    let vp = local_to_view.transform_point3(p)
+    let z = -vp.z
+    let w = if view.perspective { z } else { 1.0f32 }
+    math.Vec3.new(
+        vp.x * view.scale.x - view.shift_ndc.x * w,
+        vp.y * view.scale.y - view.shift_ndc.y * w,
+        z,
+    )
+}
+
+pub fn prc_make_proj_vert(p: math.Vec3, view: View, all_inside: bool) -> Result<ProjVert, ba_core.Error> {
+    if !p.is_finite() {
+        return ba_core.bail("projection overflow")
+    }
+    let w = if view.perspective { p.z } else { 1.0f32 }
+    let code = if all_inside {
+        0u8
+    } else {
+        prc_outcode(p, w, view.near, view.far)
+    }
+    if code == 0u8 {
+        let inv_w = if view.perspective { 1.0f32 / p.z } else { 1.0f32 }
+        let xy: [f32; 2] = [
+            (1.0f32 + p.x * inv_w) * view.half.x,
+            (1.0f32 - p.y * inv_w) * view.half.y,
+        ]
+        let z = if view.perspective { inv_w } else { -p.z }
+        return .Ok(ProjVert {
+            p: [p.x, p.y, p.z],
+            xy,
+            z,
+            inv_w,
+            code: 0u8,
+        })
+    }
+    .Ok(ProjVert {
+        p: [p.x, p.y, p.z],
+        xy: [0.0f32, 0.0f32],
+        z: 0.0f32,
+        inv_w: 0.0f32,
+        code,
+    })
+}
+
+/// Returns `None` if the AABB is completely outside the frustum, or
+/// `Some(all_inside)` where `all_inside` is `true` only when all 8 corners are
+/// strictly inside with a small rounding margin.
+pub fn prc_cull_aabb(bounds_min: math.Vec3, bounds_max: math.Vec3, local_to_view: math.Mat4, view: View) -> Option<bool> {
+    let xs: [f32; 2] = [bounds_min.x, bounds_max.x]
+    let ys: [f32; 2] = [bounds_min.y, bounds_max.y]
+    let zs: [f32; 2] = [bounds_min.z, bounds_max.z]
+    let and_code = 63u8
+    let strict_inside = true
+    let near_in = view.near * 1.001f32
+    let far_in = view.far * 0.999f32
+    let ix = 0u64
+    while ix < 2u64 {
+        let x = xs[ix]
+        let iy = 0u64
+        while iy < 2u64 {
+            let y = ys[iy]
+            let iz = 0u64
+            while iz < 2u64 {
+                let z = zs[iz]
+                let p = prc_transform_clip(local_to_view, view, math.Vec3.new(x, y, z))
+                if !p.is_finite() {
+                    return .Some(false)
+                }
+                let w = if view.perspective { p.z } else { 1.0f32 }
+                let c = prc_outcode(p, w, view.near, view.far)
+                and_code = and_code & c
+                if c != 0u8 || p.z <= near_in || p.z >= far_in || p.x.abs() >= w * 0.999f32 || p.y.abs() >= w * 0.999f32 {
+                    strict_inside = false
+                }
+                iz = iz + 1u64
+            }
+            iy = iy + 1u64
+        }
+        ix = ix + 1u64
+    }
+    if and_code != 0u8 {
+        .None
+    } else {
+        .Some(strict_inside)
+    }
+}
+
+priv fn prc_plane_distance(plane: u8, p: math.Vec3, view: View) -> f32 {
+    if plane == PRC_OUT_NEAR {
+        p.z - view.near
+    } else if plane == PRC_OUT_FAR {
+        view.far - p.z
+    } else if plane == PRC_OUT_LEFT {
+        view.w(p) + p.x
+    } else if plane == PRC_OUT_RIGHT {
+        view.w(p) - p.x
+    } else if plane == PRC_OUT_BOTTOM {
+        view.w(p) + p.y
+    } else if plane == PRC_OUT_TOP {
+        view.w(p) - p.y
+    } else {
+        0.0f32
+    }
+}
+
+pub fn prc_clip_plane(poly: [ClipVert; 10], len: u64, mut out: [ClipVert; 10], plane: u8, view: View) -> u64 {
+    if len == 0u64 {
+        return 0u64
+    }
+    let a = ClipVert { p: poly[len - 1u64].p, normal: poly[len - 1u64].normal, wire: poly[len - 1u64].wire }
+    let da = prc_plane_distance(plane, a.p, view)
+    let out_len = 0u64
+    let i = 0u64
+    while i < len {
+        let b = ClipVert { p: poly[i].p, normal: poly[i].normal, wire: poly[i].wire }
+        let db = prc_plane_distance(plane, b.p, view)
+        if (da >= 0.0f32) != (db >= 0.0f32) {
+            let t = da / (da - db)
+            out[out_len] = ClipVert {
+                p: a.p.lerp(b.p, t),
+                normal: a.normal.lerp(b.normal, t),
+                wire: da >= 0.0f32 && b.wire,
+            }
+            out_len = out_len + 1u64
+        }
+        if db >= 0.0f32 {
+            out[out_len] = b
+            out_len = out_len + 1u64
+        }
+        a = b
+        da = db
+        i = i + 1u64
+    }
+    out_len
+}
+
+pub fn prc_emit_triangle(v0: ProjVert, v1: ProjVert, v2: ProjVert, wire_flags: u8, smooth: bool, n0: math.Vec3, n1: math.Vec3, n2: math.Vec3, flat_n: math.Vec3, view: View, grid: TileGrid, s: Settings, mut out: TriChunk) {
+    let c0 = v0.code
+    let c1 = v1.code
+    let c2 = v2.code
+    if (c0 & c1 & c2) != 0u8 {
+        return
+    }
+    let or_code = c0 | c1 | c2
+    if or_code == 0u8 {
+        let xy: [math.Vec2; 3] = [
+            math.Vec2.new(v0.xy[0], v0.xy[1]),
+            math.Vec2.new(v1.xy[0], v1.xy[1]),
+            math.Vec2.new(v2.xy[0], v2.xy[1]),
+        ]
+        let z: [f32; 3] = [v0.z, v1.z, v2.z]
+        let wire: [bool; 3] = [
+            wire_flags & TRI_WIRE_0 != 0u8,
+            wire_flags & TRI_WIRE_1 != 0u8,
+            wire_flags & TRI_WIRE_2 != 0u8,
+        ]
+        let smooth_ns: Option<[math.Vec3; 3]> = if smooth {
+            .Some([n0.scale(v0.inv_w), n1.scale(v1.inv_w), n2.scale(v2.inv_w)])
+        } else {
+            .None
+        }
+        out.push_tri(xy, z, flat_n, smooth_ns, wire, grid, s)
+        return
+    }
+    let a: [ClipVert; 10] = [ClipVert { p: math.Vec3.ZERO, normal: math.Vec3.ZERO, wire: false }; 10]
+    let b: [ClipVert; 10] = [ClipVert { p: math.Vec3.ZERO, normal: math.Vec3.ZERO, wire: false }; 10]
+    a[0] = ClipVert {
+        p: math.Vec3.new(v0.p[0], v0.p[1], v0.p[2]),
+        normal: if smooth { n0 } else { flat_n },
+        wire: wire_flags & TRI_WIRE_1 != 0u8,
+    }
+    a[1] = ClipVert {
+        p: math.Vec3.new(v1.p[0], v1.p[1], v1.p[2]),
+        normal: if smooth { n1 } else { flat_n },
+        wire: wire_flags & TRI_WIRE_2 != 0u8,
+    }
+    a[2] = ClipVert {
+        p: math.Vec3.new(v2.p[0], v2.p[1], v2.p[2]),
+        normal: if smooth { n2 } else { flat_n },
+        wire: wire_flags & TRI_WIRE_0 != 0u8,
+    }
+    let len = 3u64
+    if or_code & PRC_OUT_NEAR != 0u8 {
+        len = prc_clip_plane(a, len, mut b, PRC_OUT_NEAR, view)
+        a = b
+    }
+    if len >= 3u64 && (or_code & PRC_OUT_FAR != 0u8) {
+        len = prc_clip_plane(a, len, mut b, PRC_OUT_FAR, view)
+        a = b
+    }
+    if len >= 3u64 && (or_code & PRC_OUT_LEFT != 0u8) {
+        len = prc_clip_plane(a, len, mut b, PRC_OUT_LEFT, view)
+        a = b
+    }
+    if len >= 3u64 && (or_code & PRC_OUT_RIGHT != 0u8) {
+        len = prc_clip_plane(a, len, mut b, PRC_OUT_RIGHT, view)
+        a = b
+    }
+    if len >= 3u64 && (or_code & PRC_OUT_BOTTOM != 0u8) {
+        len = prc_clip_plane(a, len, mut b, PRC_OUT_BOTTOM, view)
+        a = b
+    }
+    if len >= 3u64 && (or_code & PRC_OUT_TOP != 0u8) {
+        len = prc_clip_plane(a, len, mut b, PRC_OUT_TOP, view)
+        a = b
+    }
+    if len < 3u64 {
+        return
+    }
+    let j = 2u64
+    while j < len {
+        let q0 = ClipVert { p: a[0u64].p, normal: a[0u64].normal, wire: a[0u64].wire }
+        let q1 = ClipVert { p: a[j - 1u64].p, normal: a[j - 1u64].normal, wire: a[j - 1u64].wire }
+        let q2 = ClipVert { p: a[j].p, normal: a[j].normal, wire: a[j].wire }
+        let xy: [math.Vec2; 3] = [view.project(q0.p), view.project(q1.p), view.project(q2.p)]
+        let z: [f32; 3] = [
+            if view.perspective { 1.0f32 / q0.p.z } else { -q0.p.z },
+            if view.perspective { 1.0f32 / q1.p.z } else { -q1.p.z },
+            if view.perspective { 1.0f32 / q2.p.z } else { -q2.p.z },
+        ]
+        let wire: [bool; 3] = [
+            q2.wire,
+            j + 1u64 == len && q0.wire,
+            j == 2u64 && q1.wire,
+        ]
+        let smooth_ns: Option<[math.Vec3; 3]> = if smooth {
+            .Some([
+                q0.normal.div(math.Vec3.splat(view.w(q0.p))),
+                q1.normal.div(math.Vec3.splat(view.w(q1.p))),
+                q2.normal.div(math.Vec3.splat(view.w(q2.p))),
+            ])
+        } else {
+            .None
+        }
+        out.push_tri(xy, z, flat_n, smooth_ns, wire, grid, s)
+        j = j + 1u64
+    }
+}
+
+priv fn prc_mat3_neg(m: math.Mat3) -> math.Mat3 {
+    math.Mat3.from_cols(m.x_axis.neg(), m.y_axis.neg(), m.z_axis.neg())
+}
+
+pub fn prc_normal_matrix(local_to_view: math.Mat4, flipped: bool) -> (math.Mat3, bool) {
+    let m3 = math.Mat3.from_mat4(local_to_view)
+    let det = m3.determinant()
+    let nm = m3
+    if det.is_finite() && det.abs() > 0.00000000000000000001f32 {
+        nm = match m3.try_inverse() {
+            .Some(inv) => inv.transpose()
+            .None => m3
+        }
+    }
+    if flipped {
+        nm = prc_mat3_neg(nm)
+    }
+    let is_unit = (nm.x_axis.length_sq() - 1.0f32).abs() < 0.0001f32 &&
+        (nm.y_axis.length_sq() - 1.0f32).abs() < 0.0001f32 &&
+        (nm.z_axis.length_sq() - 1.0f32).abs() < 0.0001f32
+    (nm, is_unit)
+}
+
+priv fn prc_vec4_eq(a: math.Vec4, b: math.Vec4) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w
+}
+
+pub fn prc_mat4_eq(a: math.Mat4, b: math.Mat4) -> bool {
+    prc_vec4_eq(a.x_axis, b.x_axis) && prc_vec4_eq(a.y_axis, b.y_axis) &&
+        prc_vec4_eq(a.z_axis, b.z_axis) && prc_vec4_eq(a.w_axis, b.w_axis)
+}
+
+pub fn prc_prepare_instance(mesh: PreparedMesh, transform: math.Mat4, flipped: bool, view: View, s: Settings, grid: TileGrid, mut out_chunks: Vec<TriChunk>) -> Result<(), ba_core.Error> {
+    if mesh.positions.is_empty() || mesh.indices.is_empty() {
+        return .Ok(())
+    }
+    let is_identity = prc_mat4_eq(transform, math.Mat4.IDENTITY)
+    let local_to_view = if is_identity {
+        view.world_to_view
+    } else {
+        view.world_to_view.mul(transform)
+    }
+    if !local_to_view.is_finite() {
+        return ba_core.bail("projection overflow")
+    }
+    let .Some(all_inside) = prc_cull_aabb(mesh.bounds_min, mesh.bounds_max, local_to_view, view) else {
+        return .Ok(())
+    }
+    let need_smooth = s.shading == Shading.Smooth || (s.shading != Shading.Flat && mesh.has_smooth)
+    let nm = math.Mat3.IDENTITY
+    let nm_unit = true
+    if is_identity && !flipped {
+        nm = math.Mat3.from_mat4(view.world_to_view)
+        nm_unit = true
+    } else {
+        let pair = prc_normal_matrix(local_to_view, flipped)
+        nm = pair.0
+        nm_unit = pair.1
+    }
+    let n_verts = mesh.positions.len()
+    let verts: Vec<ProjVert> = Vec.with_capacity(n_verts)
+    let vsmooth: Vec<math.Vec3> = if need_smooth { Vec.with_capacity(n_verts) } else { Vec.new() }
+    let vi = 0u64
+    while vi < n_verts {
+        let raw = mesh.positions[vi]
+        let p = prc_transform_clip(local_to_view, view, math.Vec3.new(raw[0], raw[1], raw[2]))
+        verts.push(prc_make_proj_vert(p, view, all_inside)?)
+        if need_smooth {
+            let sn = mesh.smooth_normals[vi]
+            let vn = nm.mul_vec3(math.Vec3.new(sn[0], sn[1], sn[2]))
+            if nm_unit {
+                vsmooth.push(vn)
+            } else {
+                vsmooth.push(vn.normalize_or_zero())
+            }
+        }
+        vi = vi + 1u64
+    }
+    let wire = s.preset == Preset.Wireframe
+    let force_smooth = s.shading == Shading.Smooth
+    let force_flat = s.shading == Shading.Flat
+    let n_tris = mesh.indices.len()
+    let half_tris = n_tris / 2u64
+    let cap_hint = if half_tris > 64u64 { half_tris } else { 64u64 }
+    let chunk = TriChunk.new(grid, cap_hint, wire, need_smooth)
+    let ti = 0u64
+    while ti < n_tris {
+        let tri = mesh.indices[ti]
+        let i0 = tri[0].to_u64()
+        let i1 = tri[1].to_u64()
+        let i2 = tri[2].to_u64()
+        if !all_inside && (verts[i0].code & verts[i1].code & verts[i2].code) != 0u8 {
+            ti = ti + 1u64
+            continue
+        }
+        let flags = mesh.tri_flags[ti]
+        let smooth = force_smooth || (!force_flat && (flags & TRI_SMOOTH != 0u8))
+        if smooth {
+            prc_emit_triangle(verts[i0], verts[i1], verts[i2], flags, true, vsmooth[i0], vsmooth[i1], vsmooth[i2], math.Vec3.ZERO, view, grid, s, mut chunk)
+        } else {
+            let fr = mesh.face_normals[ti]
+            let fn_view = nm.mul_vec3(math.Vec3.new(fr[0], fr[1], fr[2]))
+            prc_emit_triangle(verts[i0], verts[i1], verts[i2], flags, false, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO, fn_view, view, grid, s, mut chunk)
+        }
+        ti = ti + 1u64
+    }
+    out_chunks.push(chunk)
+    .Ok(())
+}
+
+priv fn prc_chunk_count(n: u64) -> u64 {
+    if n == 0u64 {
+        0u64
+    } else if n >= 12288u64 {
+        ba_core.div_ceil_u64(n, 8192u64)
+    } else {
+        1u64
+    }
+}
+
+priv fn prc_sat_mul_u64(a: u64, b: u64) -> u64 {
+    match ba_core.checked_mul_u64(a, b) {
+        .Some(v) => v
+        .None => std.u64.MAX
+    }
+}
+
+/// Transform, cull, clip, and set up all instances of a `PreparedScene`.
+pub fn prc_prepare_scene(scene: PreparedScene, view: View, s: Settings, sample_w: u64, sample_h: u64) -> Result<(Vec<TriChunk>, TileGrid), ba_core.Error> {
+    let est_chunks = 0u64
+    for inst in scene.instances {
+        if inst.mesh_idx < scene.meshes.len() {
+            est_chunks = ba_core.sat_add_u64(est_chunks, prc_chunk_count(scene.meshes[inst.mesh_idx].indices.len()))
+        }
+    }
+    for cloud in scene.instance_clouds {
+        let cc = prc_chunk_count(cloud.mesh.indices.len())
+        est_chunks = ba_core.sat_add_u64(est_chunks, prc_sat_mul_u64(cc, cloud.transforms.len()))
+    }
+    for cloud in scene.point_clouds {
+        est_chunks = ba_core.sat_add_u64(est_chunks, cloud.points.len())
+    }
+    let grid = TileGrid.new(sample_w, sample_h, est_chunks)
+    let chunks: Vec<TriChunk> = Vec.with_capacity(est_chunks)
+    for inst in scene.instances {
+        if inst.mesh_idx < scene.meshes.len() {
+            prc_prepare_instance(scene.meshes[inst.mesh_idx], inst.transform, inst.flipped, view, s, grid, mut chunks)?
+        }
+    }
+    for cloud in scene.instance_clouds {
+        if cloud.transforms.is_empty() {
+            continue
+        }
+        for m in cloud.transforms {
+            let transform = cloud.parent.mul(prs_affine_row_major_to_mat4(m))
+            let flipped = math.Mat3.from_mat4(transform).determinant() < 0.0f32
+            prc_prepare_instance(cloud.mesh, transform, flipped, view, s, grid, mut chunks)?
+        }
+    }
+    if !scene.point_clouds.is_empty() {
+        let octahedron = unit_octahedron_mesh()
+        for cloud in scene.point_clouds {
+            let parent = cloud.parent
+            let parent_flipped = math.Mat3.from_mat4(parent).determinant() < 0.0f32
+            for p in cloud.points {
+                if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite() && p[3].is_finite()) || p[3] <= 0.0f32 {
+                    continue
+                }
+                let transform = parent.mul(math.Mat4.from_scale_rotation_translation(
+                    math.Vec3.splat(p[3]),
+                    math.Quat.IDENTITY,
+                    math.Vec3.new(p[0], p[1], p[2]),
+                ))
+                prc_prepare_instance(octahedron, transform, parent_flipped, view, s, grid, mut chunks)?
+            }
+        }
+    }
+    .Ok((chunks, grid))
+}
+
+priv fn prc_emit_face_tri(verts: [ProjVert], view_smooth: [math.Vec3], i0: u64, i1: u64, i2: u64, wf: u8, smooth: bool, flat_n: math.Vec3, view: View, grid: TileGrid, s: Settings, mut chunk: TriChunk) {
+    if (verts[i0].code & verts[i1].code & verts[i2].code) != 0u8 {
+        return
+    }
+    if smooth {
+        prc_emit_triangle(verts[i0], verts[i1], verts[i2], wf, true, view_smooth[i0], view_smooth[i1], view_smooth[i2], math.Vec3.ZERO, view, grid, s, mut chunk)
+    } else {
+        prc_emit_triangle(verts[i0], verts[i1], verts[i2], wf, false, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO, flat_n, view, grid, s, mut chunk)
+    }
+}
+
+pub fn prc_process_bmesh_faces(faces: [ba_core.bmesh.Face], positions: [math.Vec3], verts: [ProjVert], view_smooth: [math.Vec3], already_validated: bool, view: View, grid: TileGrid, s: Settings) -> Result<TriChunk, ba_core.Error> {
+    let n = positions.len()
+    let wire = s.preset == Preset.Wireframe
+    let force_smooth = s.shading == Shading.Smooth
+    let force_flat = s.shading == Shading.Flat
+    let chunk = TriChunk.new(grid, faces.len(), wire, !view_smooth.is_empty())
+    let scratch_set: Set<u64> = Set.new()
+    let scratch_tris: Vec<[u64; 3]> = Vec.new()
+    let w2v = view.world_to_view
+    for f in faces {
+        if !already_validated {
+            if !prs_validate_face(f, n, mut scratch_set) {
+                return ba_core.bail("invalid face")
+            }
+        }
+        let smooth = force_smooth || (!force_flat && f.smooth)
+        let count = f.corners.len()
+        let flat_n = if smooth { math.Vec3.ZERO } else { w2v.transform_vector3(prs_face_area(f, positions)) }
+        if count == 3u64 {
+            prc_emit_face_tri(verts, view_smooth, f.corners[0u64].vertex, f.corners[1u64].vertex, f.corners[2u64].vertex, TRI_WIRE_ALL, smooth, flat_n, view, grid, s, mut chunk)
+        } else if count == 4u64 {
+            let i0 = f.corners[0u64].vertex
+            let i1 = f.corners[1u64].vertex
+            let i2 = f.corners[2u64].vertex
+            let i3 = f.corners[3u64].vertex
+            if (verts[i0].code & verts[i1].code & verts[i2].code & verts[i3].code) != 0u8 {
+                continue
+            }
+            let p0: [f32; 3] = [positions[i0].x, positions[i0].y, positions[i0].z]
+            let p1: [f32; 3] = [positions[i1].x, positions[i1].y, positions[i1].z]
+            let p2: [f32; 3] = [positions[i2].x, positions[i2].y, positions[i2].z]
+            let p3: [f32; 3] = [positions[i3].x, positions[i3].y, positions[i3].z]
+            if prs_quad_flip(p0, p1, p2, p3) {
+                prc_emit_face_tri(verts, view_smooth, i0, i1, i3, TRI_WIRE_1 | TRI_WIRE_2, smooth, flat_n, view, grid, s, mut chunk)
+                prc_emit_face_tri(verts, view_smooth, i1, i2, i3, TRI_WIRE_0 | TRI_WIRE_2, smooth, flat_n, view, grid, s, mut chunk)
+            } else {
+                prc_emit_face_tri(verts, view_smooth, i0, i1, i2, TRI_WIRE_0 | TRI_WIRE_2, smooth, flat_n, view, grid, s, mut chunk)
+                prc_emit_face_tri(verts, view_smooth, i0, i2, i3, TRI_WIRE_0 | TRI_WIRE_1, smooth, flat_n, view, grid, s, mut chunk)
+            }
+        } else {
+            let poly: Vec<[f32; 3]> = Vec.with_capacity(count)
+            let pi = 0u64
+            while pi < count {
+                let v = positions[f.corners[pi].vertex]
+                poly.push([v.x, v.y, v.z])
+                pi = pi + 1u64
+            }
+            prs_triangulate(count, poly.view_of(), mut scratch_tris)?
+            for tri in scratch_tris {
+                let wf = prs_ngon_tri_wire_flags(tri, count)
+                prc_emit_face_tri(verts, view_smooth, f.corners[tri[0u64]].vertex, f.corners[tri[1u64]].vertex, f.corners[tri[2u64]].vertex, wf, smooth, flat_n, view, grid, s, mut chunk)
+            }
+        }
+    }
+    .Ok(chunk)
+}
+
+/// Direct fast path for `render(&Mesh, ...)`: validates, transforms,
+/// triangulates, clips, and sets up triangles without an intermediate `PreparedMesh`.
+pub fn prc_prepare_bmesh(mesh: ba_core.bmesh.Mesh, view: View, s: Settings, sample_w: u64, sample_h: u64) -> Result<(Vec<TriChunk>, TileGrid), ba_core.Error> {
+    let n = mesh.positions.len()
+    prs_validate_edges(mesh.edges, n)?
+    let w2v = view.world_to_view
+    let verts: Vec<ProjVert> = Vec.with_capacity(n)
+    for p in mesh.positions {
+        if !p.is_finite() {
+            return ba_core.bail("nonfinite position")
+        }
+        verts.push(prc_make_proj_vert(prc_transform_clip(w2v, view, p), view, false)?)
+    }
+    let n_faces = mesh.faces.len()
+    let any_smooth = s.shading == Shading.Smooth
+    if !any_smooth && s.shading != Shading.Flat {
+        for f in mesh.faces {
+            if f.smooth {
+                any_smooth = true
+                break
+            }
+        }
+    }
+    let need_smooth = any_smooth
+    let view_smooth: Vec<math.Vec3> = if need_smooth {
+        prs_bmesh_view_smooth_normals_validated(mesh, w2v)?
+    } else {
+        Vec.new()
+    }
+    let already_validated = need_smooth
+    let est_chunks = if n_faces == 0u64 {
+        0u64
+    } else if n_faces >= PRC_PAR_FACE_THRESHOLD {
+        ba_core.div_ceil_u64(n_faces, PRC_FACE_CHUNK_SIZE)
+    } else {
+        1u64
+    }
+    let grid = TileGrid.new(sample_w, sample_h, est_chunks)
+    if n_faces == 0u64 {
+        let chunks: Vec<TriChunk> = Vec.new()
+        return .Ok((chunks, grid))
+    }
+    let chunk = prc_process_bmesh_faces(mesh.faces, mesh.positions, verts, view_smooth, already_validated, view, grid, s)?
+    let chunks: Vec<TriChunk> = Vec.with_capacity(1u64)
+    chunks.push(chunk)
+    .Ok((chunks, grid))
+}

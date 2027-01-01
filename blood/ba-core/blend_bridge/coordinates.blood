@@ -1,0 +1,1089 @@
+namespace ba_core.blend_bridge.coordinates
+
+// Coordinates, normals, vectors and context input nodes.
+
+priv fn from_blend_matrix(m: [[f32; 4]; 4]) -> math.Mat4 {
+    return math.Mat4.from_cols(
+        math.Vec4.new(m[0u64][0u64], m[0u64][1u64], m[0u64][2u64], 0.0f32),
+        math.Vec4.new(m[1u64][0u64], m[1u64][1u64], m[1u64][2u64], 0.0f32),
+        math.Vec4.new(m[2u64][0u64], m[2u64][1u64], m[2u64][2u64], 0.0f32),
+        math.Vec4.new(m[3u64][0u64], m[3u64][1u64], m[3u64][2u64], 1.0f32),
+    )
+}
+
+priv fn target_object_matrix(
+    file: ba_blend.Blend,
+    n: ba_blend.Node,
+    worlds: Option<Map<u64, math.Mat4>>,
+) -> Option<math.Mat4> {
+    if n.custom1 != 0i16 {
+        return .None
+    }
+    let name: Option<str> = .None
+    if ba_blend.Node.get_tex_coord(n) is .Some(c) {
+        if c.object_name is .Some(on) {
+            if !on.is_empty() {
+                name = .Some(on.clone())
+            }
+        }
+    }
+    let id: u64 = if n.id != 0u64 {
+        n.id
+    } else {
+        let obj_id: u64 = 0u64
+        if ba_blend.Node.get_tex_coord(n) is .Some(c) {
+            if c.object is .Some(o) {
+                obj_id = o
+            }
+        }
+        obj_id
+    }
+    if id == 0u64 && name is .None {
+        return .None
+    }
+    if id != 0u64 {
+        if worlds is .Some(w) {
+            if w.lookup(id) is .Some(matrix) {
+                return .Some(matrix)
+            }
+        }
+        if file.object_world(id) is .Some(matrix) {
+            return .Some(from_blend_matrix(matrix))
+        }
+    }
+    if name is .Some(target_name) {
+        let objects = file.objects()
+        let oi: u64 = 0u64
+        while oi < objects.len() {
+            let object = objects[oi]
+            if object.name == target_name {
+                if worlds is .Some(w) {
+                    if w.lookup(object.old) is .Some(matrix) {
+                        return .Some(matrix)
+                    }
+                }
+                if file.object_world(object.old) is .Some(matrix) {
+                    return .Some(from_blend_matrix(matrix))
+                }
+            }
+            oi += 1u64
+        }
+    }
+    return .None
+}
+
+priv fn active_scene(file: ba_blend.Blend) -> Option<ba_blend.Value> from { file } {
+    let globs = file.ids("GLOB")
+    if globs.len() > 0u64 {
+        let cur_old = globs[0u64].ptr("curscene")
+        if cur_old != 0u64 {
+            if file.get(cur_old) is .Some(scene) {
+                if scene.ty_eq("Scene") {
+                    return file.get(cur_old)
+                }
+            }
+        }
+    }
+    let scenes = file.ids("SC")
+    if scenes.len() > 0u64 {
+        let scene_old = scenes[0u64].old
+        return file.get(scene_old)
+    }
+    return .None
+}
+
+priv fn active_view_layer(
+    file: ba_blend.Blend,
+    scene: ba_blend.Value,
+) -> Option<ba_blend.Value> from { file, scene } {
+    let active: u64 = 0u64
+    let globs = file.ids("GLOB")
+    if globs.len() > 0u64 {
+        active = globs[0u64].ptr("cur_view_layer")
+    }
+    let layers = scene.list("view_layers")
+    let i: u64 = 0u64
+    while i < layers.len() {
+        let lyr_old = layers[i].old
+        if active != 0u64 && lyr_old == active {
+            return scene.get(lyr_old)
+        }
+        i += 1u64
+    }
+    if layers.len() > 0u64 {
+        let first_old = layers[0u64].old
+        return scene.get(first_old)
+    }
+    return .None
+}
+
+priv fn property_member(id: ba_blend.Value, name: str) -> Option<ba_blend.Value> from { id } {
+    let paths: [str; 4] = ["id.properties", "id_properties", "id.system_properties", "system_properties"]
+    let pi: u64 = 0u64
+    while pi < 4u64 {
+        if id.follow(paths[pi]) is .Some(root) {
+            if root.ty_eq("IDProperty") && root.int("type") == 6i64 {
+                let items = root.list("data.group")
+                let ii: u64 = 0u64
+                while ii < items.len() {
+                    let property = items[ii]
+                    if property.ty_eq("IDProperty") && property.string("name") == name {
+                        let property_old = property.old
+                        return id.get(property_old)
+                    }
+                    ii += 1u64
+                }
+            }
+        }
+        pi += 1u64
+    }
+    return .None
+}
+
+priv fn idprop_rgba(item: ba_blend.Value) -> Option<[f32; 4]> {
+    let endian = item.file.header.endian
+    let kind = item.int("type")
+    if kind == 1i64 || kind == 10i64 {
+        let value = item.int("data.val").to_f32()
+        return .Some([value, value, value, 1.0f32])
+    }
+    if kind == 2i64 {
+        let value = item.float("data.val")
+        return .Some([value, value, value, 1.0f32])
+    }
+    if kind == 8i64 {
+        let .Some(low) = item.field("data.val") else {
+            return .None
+        }
+        let .Some(high) = item.field("data.val2") else {
+            return .None
+        }
+        let combined = Vec.new<u8>()
+        combined.push_bytes(low.data)
+        combined.push_bytes(high.data)
+        if combined.len() != 8u64 {
+            return .None
+        }
+        let raw: [u8; 8] = [
+            combined[0u64], combined[1u64], combined[2u64], combined[3u64],
+            combined[4u64], combined[5u64], combined[6u64], combined[7u64],
+        ]
+        let value = std.f64.from_bits(endian.u64(raw)).to_f32()
+        return .Some([value, value, value, 1.0f32])
+    }
+    if kind == 5i64 {
+        let subtype = item.int("subtype")
+        let len_i = item.int("len")
+        if len_i < 1i64 || len_i > 4i64 {
+            return .None
+        }
+        let len = len_i.to_u64()
+        let .Some(bytes) = item.data_bytes("data.pointer") else {
+            return .None
+        }
+        let out = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        if subtype == 1i64 {
+            let need = len * 4u64
+            if bytes.len() < need {
+                return .None
+            }
+            let i: u64 = 0u64
+            while i < len {
+                let o = i * 4u64
+                let raw: [u8; 4] = [bytes[o], bytes[o + 1u64], bytes[o + 2u64], bytes[o + 3u64]]
+                out[i] = endian.u32(raw).to_i32().to_f32()
+                i += 1u64
+            }
+            return .Some(out)
+        }
+        if subtype == 2i64 {
+            let need = len * 4u64
+            if bytes.len() < need {
+                return .None
+            }
+            let i: u64 = 0u64
+            while i < len {
+                let o = i * 4u64
+                let raw: [u8; 4] = [bytes[o], bytes[o + 1u64], bytes[o + 2u64], bytes[o + 3u64]]
+                out[i] = endian.f32(raw)
+                i += 1u64
+            }
+            return .Some(out)
+        }
+        if subtype == 8i64 {
+            let need = len * 8u64
+            if bytes.len() < need {
+                return .None
+            }
+            let i: u64 = 0u64
+            while i < len {
+                let o = i * 8u64
+                let raw: [u8; 8] = [
+                    bytes[o], bytes[o + 1u64], bytes[o + 2u64], bytes[o + 3u64],
+                    bytes[o + 4u64], bytes[o + 5u64], bytes[o + 6u64], bytes[o + 7u64],
+                ]
+                out[i] = std.f64.from_bits(endian.u64(raw)).to_f32()
+                i += 1u64
+            }
+            return .Some(out)
+        }
+        return .None
+    }
+    return .None
+}
+
+priv fn value_at_field(
+    file: ba_blend.Blend,
+    old: u64,
+    start: u64,
+    base_offset: u64,
+    field: ba_blend.Field,
+) -> Option<ba_blend.Value> from { file } {
+    let .Some(b) = file.resolve_raw(start, old) else {
+        return .None
+    }
+    let payload = file.payload_by_raw_start(b.start, b.len)
+    if base_offset > payload.len() || field.offset > payload.len() - base_offset {
+        return .None
+    }
+    let off = base_offset + field.offset
+    if field.size > payload.len() - off {
+        return .None
+    }
+    let data = payload[off..off + field.size]
+    return .Some(ba_blend.Value {
+        file: file,
+        old: b.old,
+        start: b.start,
+        offset: off,
+        data: data,
+        ty: file.dna.type_name(field.ty),
+        count: field.count,
+        pointer: field.pointer,
+    })
+}
+
+priv fn resolve_segments(
+    file: ba_blend.Blend,
+    value: ba_blend.Value,
+    path: str,
+    prefix_id: bool,
+) -> Option<(ba_blend.Value, ba_blend.Field)> from { file, value } {
+    let dna = file.dna
+    let current = value
+    let segments = std.text.split(path, ".")
+    if segments.len() == 0u64 {
+        return .None
+    }
+    let si: u64 = 0u64
+    while si < segments.len() {
+        if segments[si].is_empty() {
+            return .None
+        }
+        si += 1u64
+    }
+    if prefix_id {
+        let .Some(id_sdna) = dna.find(current.ty) else {
+            return .None
+        }
+        let .Some(id_field) = dna.field(id_sdna, "id") else {
+            return .None
+        }
+        if id_field.pointer {
+            let .Some(next) = current.follow("id") else {
+                return .None
+            }
+            current = next
+        } else {
+            let .Some(next) = current.field("id") else {
+                return .None
+            }
+            current = next
+        }
+    }
+    let index: u64 = 0u64
+    while index < segments.len() {
+        let .Some(sdna) = dna.find(current.ty) else {
+            return .None
+        }
+        let .Some(field) = dna.field(sdna, segments[index]) else {
+            return .None
+        }
+        if index + 1u64 == segments.len() {
+            if field.pointer {
+                return .None
+            }
+            let .Some(fv) = value_at_field(file, current.old, current.start, current.offset, field) else {
+                return .None
+            }
+            return .Some((fv, field))
+        }
+        if field.pointer {
+            let .Some(next) = current.follow(segments[index]) else {
+                return .None
+            }
+            current = next
+        } else {
+            let .Some(next) = current.field(segments[index]) else {
+                return .None
+            }
+            current = next
+        }
+        index += 1u64
+    }
+    return .None
+}
+
+priv fn resolve_path(
+    file: ba_blend.Blend,
+    value: ba_blend.Value,
+    path: str,
+) -> Option<(ba_blend.Value, ba_blend.Field)> from { file, value } {
+    if resolve_segments(file, value, path, false) is .Some(found) {
+        return .Some(found)
+    }
+    return .None
+}
+
+priv fn find_field(
+    file: ba_blend.Blend,
+    id: ba_blend.Value,
+    path: str,
+) -> Option<(ba_blend.Value, ba_blend.Field)> from { file, id } {
+    if resolve_segments(file, id, path, false) is .Some(found) {
+        return .Some(found)
+    }
+    if !id.ty_eq("ID") && !std.text.starts_with(path, "id.") {
+        if resolve_segments(file, id, path, true) is .Some(found_alt) {
+            return .Some(found_alt)
+        }
+    }
+    return .None
+}
+
+priv fn scalar_f32(
+    value: ba_blend.Value,
+    ty_name: str,
+    endian: ba_blend.Endian,
+) -> Option<f32> {
+    if ty_name == "float" {
+        let bytes = value.data
+        if bytes.len() != 4u64 {
+            return .None
+        }
+        let raw: [u8; 4] = [bytes[0u64], bytes[1u64], bytes[2u64], bytes[3u64]]
+        return .Some(endian.f32(raw))
+    }
+    if ty_name == "double" {
+        let bytes = value.data
+        if bytes.len() != 8u64 {
+            return .None
+        }
+        let raw: [u8; 8] = [
+            bytes[0u64], bytes[1u64], bytes[2u64], bytes[3u64],
+            bytes[4u64], bytes[5u64], bytes[6u64], bytes[7u64],
+        ]
+        return .Some(std.f64.from_bits(endian.u64(raw)).to_f32())
+    }
+    if ty_name == "bool" || ty_name == "char" || ty_name == "uchar" || ty_name == "int" || ty_name == "short" || ty_name == "ushort" || ty_name == "uint" || ty_name == "int8_t" || ty_name == "uint8_t" || ty_name == "int16_t" || ty_name == "uint16_t" || ty_name == "int32_t" || ty_name == "uint32_t" || ty_name == "int64_t" || ty_name == "uint64_t" {
+        return .Some(value.int("").to_f32())
+    }
+    return .None
+}
+
+priv fn is_integer_array_ty(ty_name: str) -> bool {
+    if ty_name == "int" || ty_name == "short" || ty_name == "ushort" || ty_name == "uint" || ty_name == "int8_t" || ty_name == "uint8_t" || ty_name == "int16_t" || ty_name == "uint16_t" || ty_name == "int32_t" || ty_name == "uint32_t" || ty_name == "int64_t" || ty_name == "uint64_t" {
+        return true
+    }
+    return false
+}
+
+priv fn field_rgba(
+    file: ba_blend.Blend,
+    value: ba_blend.Value,
+    field: ba_blend.Field,
+) -> Option<[f32; 4]> {
+    let dna = file.dna
+    let array = std.text.contains(dna.field_name(field), "[")
+    let ty_name = dna.type_name(field.ty)
+    let endian = value.file.header.endian
+    if array {
+        if field.count < 1u64 || field.count > 4u64 {
+            return .None
+        }
+        let out = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        if ty_name == "float" {
+            let need = field.count * 4u64
+            let bytes = value.data
+            if bytes.len() < need {
+                return .None
+            }
+            let i: u64 = 0u64
+            while i < field.count {
+                let o = i * 4u64
+                let raw: [u8; 4] = [bytes[o], bytes[o + 1u64], bytes[o + 2u64], bytes[o + 3u64]]
+                out[i] = endian.f32(raw)
+                i += 1u64
+            }
+            return .Some(out)
+        }
+        if ty_name == "double" {
+            let need = field.count * 8u64
+            let bytes = value.data
+            if bytes.len() < need {
+                return .None
+            }
+            let i: u64 = 0u64
+            while i < field.count {
+                let o = i * 8u64
+                let raw: [u8; 8] = [
+                    bytes[o], bytes[o + 1u64], bytes[o + 2u64], bytes[o + 3u64],
+                    bytes[o + 4u64], bytes[o + 5u64], bytes[o + 6u64], bytes[o + 7u64],
+                ]
+                out[i] = std.f64.from_bits(endian.u64(raw)).to_f32()
+                i += 1u64
+            }
+            return .Some(out)
+        }
+        if is_integer_array_ty(ty_name) {
+            let i: u64 = 0u64
+            while i < field.count {
+                let .Some(item) = value.at(i) else {
+                    return .None
+                }
+                out[i] = item.int("").to_f32()
+                i += 1u64
+            }
+            return .Some(out)
+        }
+        return .None
+    }
+    let scalar = scalar_f32(value, ty_name, endian)
+    let .Some(v) = scalar else {
+        return .None
+    }
+    return .Some([v, v, v, 1.0f32])
+}
+
+priv fn rna_sdna_paths(ty: str, name: str) -> Option<Vec<str>> {
+    if ty == "Scene" {
+        let out = Vec.with_capacity<str>(1u64)
+        if name == "frame_current" {
+            out.push("r.cfra")
+        } else if name == "frame_start" {
+            out.push("r.sfra")
+        } else if name == "frame_end" {
+            out.push("r.efra")
+        } else if name == "frame_step" {
+            out.push("r.frame_step")
+        } else if name == "frame_subframe" {
+            out.push("r.subframe")
+        } else if name == "render.resolution_x" {
+            out.push("r.xsch")
+        } else if name == "render.resolution_y" {
+            out.push("r.ysch")
+        } else if name == "render.resolution_percentage" {
+            out.push("r.size")
+        } else if name == "render.fps" {
+            out.push("r.frs_sec")
+        } else if name == "render.fps_base" {
+            out.push("r.frs_sec_base")
+        } else if name == "render.pixel_aspect_x" {
+            out.push("r.xasp")
+        } else if name == "render.pixel_aspect_y" {
+            out.push("r.yasp")
+        } else if name == "render.border_min_x" {
+            out.push("r.border.xmin")
+        } else if name == "render.border_max_x" {
+            out.push("r.border.xmax")
+        } else if name == "render.border_min_y" {
+            out.push("r.border.ymin")
+        } else if name == "render.border_max_y" {
+            out.push("r.border.ymax")
+        } else if name == "render.frame_map_old" {
+            out.push("r.framapto")
+        } else if name == "render.frame_map_new" {
+            out.push("r.images")
+        } else if name == "render.image_settings.quality" {
+            out.push("r.im_format.quality")
+        } else if name == "render.image_settings.compression" {
+            out.push("r.im_format.compress")
+        } else if name == "render.dither_intensity" {
+            out.push("r.dither_intensity")
+        } else if name == "eevee.taa_render_samples" {
+            out.push("eevee.taa_render_samples")
+        } else if name == "view_settings.exposure" {
+            out.push("view_settings.exposure")
+        } else if name == "view_settings.gamma" {
+            out.push("view_settings.gamma")
+        } else if name == "unit_settings.scale_length" {
+            out.push("unit.scale_length")
+        } else {
+            return .None
+        }
+        return .Some(move out)
+    }
+    if ty == "World" {
+        if name == "color" {
+            let out = Vec.with_capacity<str>(3u64)
+            out.push("horr")
+            out.push("horg")
+            out.push("horb")
+            return .Some(move out)
+        }
+        return .None
+    }
+    return .None
+}
+
+priv fn sdna_field_rgba(
+    file: ba_blend.Blend,
+    id: ba_blend.Value,
+    name: str,
+) -> Option<[f32; 4]> {
+    let paths_opt = rna_sdna_paths(id.ty, name)
+    if paths_opt is .Some(paths) {
+        if paths.len() == 1u64 {
+            let .Some(found) = find_field(file, id, paths[0u64]) else {
+                return .None
+            }
+            return field_rgba(file, found.0, found.1)
+        }
+        let out = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        let slot: u64 = 0u64
+        while slot < paths.len() {
+            if slot >= 4u64 {
+                break
+            }
+            let .Some(found) = find_field(file, id, paths[slot]) else {
+                return .None
+            }
+            let dna = file.dna
+            let full_name = dna.field_name(found.1)
+            if found.1.pointer || std.text.contains(full_name, "[") {
+                return .None
+            }
+            let scalar = scalar_f32(found.0, dna.type_name(found.1.ty), found.0.file.header.endian)
+            let .Some(v) = scalar else {
+                return .None
+            }
+            out[slot] = v
+            slot += 1u64
+        }
+        return .Some(out)
+    }
+    let .Some(found) = find_field(file, id, name) else {
+        return .None
+    }
+    return field_rgba(file, found.0, found.1)
+}
+
+priv fn find_rgba_property(
+    file: ba_blend.Blend,
+    id: ba_blend.Value,
+    name: str,
+) -> Option<[f32; 4]> {
+    if property_member(id, name) is .Some(property) {
+        return idprop_rgba(property)
+    }
+    return sdna_field_rgba(file, id, name)
+}
+
+priv fn view_layer_rgba(file: ba_blend.Blend, name: str) -> [f32; 4] {
+    let scene_opt = active_scene(file)
+    let .Some(scene) = scene_opt else {
+        return [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    if active_view_layer(file, scene) is .Some(lyr) {
+        if find_rgba_property(file, lyr, name) is .Some(rgba) {
+            return rgba
+        }
+    }
+    if find_rgba_property(file, scene, name) is .Some(rgba) {
+        return rgba
+    }
+    if scene.follow("world") is .Some(world) {
+        if world.ty_eq("World") {
+            if find_rgba_property(file, world, name) is .Some(rgba) {
+                return rgba
+            }
+        }
+    }
+    return [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+priv fn attribute_definition(name: str, missing: [f32; 3], missing_alpha: f32) -> ba_core.blend_bridge.surface.Definition {
+    return ba_core.blend_bridge.surface.Definition.new("attribute")
+        .param("attribute", ba_scene_graph.ShaderValue.Str(name.clone()))
+        .param("missing", ba_scene_graph.ShaderValue.F3([missing[0u64], missing[1u64], missing[2u64]]))
+        .param("missing_alpha", ba_scene_graph.ShaderValue.F32(missing_alpha))
+        .out("Color", "color")
+        .out("Alpha", "alpha")
+        .out("Vector", "vector")
+        .out("Fac", "fac")
+}
+
+priv fn property_flag(root: ba_blend.Value) -> bool {
+    if !root.ty_eq("IDProperty") || root.int("type") != 6i64 {
+        return false
+    }
+    let items = root.list("data.group")
+    let i: u64 = 0u64
+    while i < items.len() {
+        let prop = items[i]
+        if prop.ty_eq("IDProperty") && prop.string("name") == "use_object_space" {
+            let ty = prop.int("type")
+            if ty == 1i64 || ty == 10i64 {
+                return prop.int("data.val") != 0i64
+            }
+            if ty == 2i64 {
+                return prop.float("data.val") != 0.0f32
+            }
+            return false
+        }
+        i += 1u64
+    }
+    return false
+}
+
+pub fn describe(
+    file: ba_blend.Blend,
+    n: ba_blend.Node,
+    worlds: Option<Map<u64, math.Mat4>>,
+) -> Option<ba_core.blend_bridge.surface.Definition> {
+    match n.idname.clone() {
+        "ShaderNodeAttribute" => {
+            let .Some(node_val) = file.get(n.old) else {
+                return .None
+            }
+            let .Some(storage) = node_val.follow("storage") else {
+                return .None
+            }
+            let name = storage.string("name")
+            if name.is_empty() {
+                return .None
+            }
+            let storage_kind = storage.int("type")
+            if storage_kind == 0i64 {
+                return .Some(ba_core.blend_bridge.surface.Definition.new("attribute")
+                    .param("attribute", ba_scene_graph.ShaderValue.Str(name.clone()))
+                    .out("Color", "color")
+                    .out("Alpha", "alpha")
+                    .out("Vector", "vector")
+                    .out("Fac", "fac"))
+            }
+            if storage_kind == 1i64 {
+                return .Some(attribute_definition(".cycles.obj.${name}", [0.0f32, 0.0f32, 0.0f32], 0.0f32))
+            }
+            if storage_kind == 2i64 {
+                return .Some(attribute_definition(".cycles.inst.${name}", [0.0f32, 0.0f32, 0.0f32], 0.0f32))
+            }
+            if storage_kind == 3i64 {
+                let rgba = view_layer_rgba(file, name)
+                return .Some(attribute_definition(".cycles.view_layer.${name}", [rgba[0u64], rgba[1u64], rgba[2u64]], rgba[3u64]))
+            }
+            return .None
+        }
+        "ShaderNodeAmbientOcclusion" => {
+            let samples: i32 = if n.custom1 == 0i16 {
+                16i32
+            } else {
+                let raw = n.custom1.to_i32()
+                if raw < 1i32 {
+                    1i32
+                } else if raw > 128i32 {
+                    128i32
+                } else {
+                    raw
+                }
+            }
+            return .Some(ba_core.blend_bridge.surface.Definition.new("ambient_occlusion")
+                .input("Color", "color")
+                .input("Distance", "distance")
+                .input("Normal", "normal")
+                .param("samples", ba_scene_graph.ShaderValue.I32(samples))
+                .param("inside", ba_scene_graph.ShaderValue.Bool((n.custom2.to_i64() & 1i64) != 0i64))
+                .param("only_local", ba_scene_graph.ShaderValue.Bool((n.custom2.to_i64() & 2i64) != 0i64))
+                .out("Color", "color")
+                .out("AO", "ao"))
+        }
+        "ShaderNodeBevel" => {
+            let samples: i32 = if n.custom1 == 0i16 {
+                4i32
+            } else {
+                let raw = n.custom1.to_i32()
+                if raw < 1i32 {
+                    1i32
+                } else if raw > 128i32 {
+                    128i32
+                } else {
+                    raw
+                }
+            }
+            return .Some(ba_core.blend_bridge.surface.Definition.new("bevel")
+                .input("Radius", "radius")
+                .input("Normal", "normal")
+                .param("samples", ba_scene_graph.ShaderValue.I32(samples))
+                .out("Normal", "bevel"))
+        }
+        "ShaderNodeMapping" => {
+            let mapping_type_i: i32 = if ba_blend.Node.get_mapping(n) is .Some(mapping) {
+                mapping.mapping_type
+            } else {
+                n.custom1.to_i32()
+            }
+            let mapping_type: str = match mapping_type_i {
+                0i32 => "point",
+                1i32 => "texture",
+                2i32 => "vector",
+                3i32 => "normal",
+                _ => return .None
+            }
+            return .Some(ba_core.blend_bridge.surface.Definition.new("mapping")
+                .input("Vector", "vector")
+                .input("Location", "location")
+                .input("Rotation", "rotation")
+                .input("Scale", "scale")
+                .param("mapping_type", ba_scene_graph.ShaderValue.Enum(mapping_type))
+                .out("Vector", "vector"))
+        }
+        "ShaderNodeTexCoord" => {
+            let from_dupli = n.custom1 != 0i16
+            let def = ba_core.blend_bridge.surface.Definition.new("texture_coordinate")
+                .param("from_dupli", ba_scene_graph.ShaderValue.Bool(from_dupli))
+                .out("Generated", "generated")
+                .out("Normal", "normal")
+                .out("UV", "UV")
+                .out("Object", "object")
+                .out("Camera", "camera")
+                .out("Window", "window")
+                .out("Reflection", "reflection")
+            let matrix_opt = target_object_matrix(file, n, worlds)
+            if matrix_opt is .Some(matrix) {
+                let xa = matrix.x_axis.truncate()
+                let ya = matrix.y_axis.truncate()
+                let za = matrix.z_axis.truncate()
+                let ta = matrix.w_axis.truncate()
+                def = def
+                    .param("use_transform", ba_scene_graph.ShaderValue.Bool(true))
+                    .param("ob_tfm_x", ba_scene_graph.ShaderValue.F3([xa.x, xa.y, xa.z]))
+                    .param("ob_tfm_y", ba_scene_graph.ShaderValue.F3([ya.x, ya.y, ya.z]))
+                    .param("ob_tfm_z", ba_scene_graph.ShaderValue.F3([za.x, za.y, za.z]))
+                    .param("ob_tfm_t", ba_scene_graph.ShaderValue.F3([ta.x, ta.y, ta.z]))
+            }
+            return .Some(def)
+        }
+        "ShaderNodeUVMap" => {
+            return .Some(ba_core.blend_bridge.surface.Definition.new("texture_coordinate")
+                .param("from_dupli", ba_scene_graph.ShaderValue.Bool(n.custom1 != 0i16))
+                .out("UV", "UV"))
+        }
+        "ShaderNodeNormalMap" => {
+            let storage: Option<ba_blend.Value> = if file.get(n.old) is .Some(value) {
+                if value.follow("storage") is .Some(s) {
+                    .Some(s)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            let space_code: i64 = if storage is .Some(value) {
+                match value.field("space") {
+                    .Some(f) => f.int(""),
+                    .None => 0i64
+                }
+            } else {
+                0i64
+            }
+            let convention_code: i64 = if storage is .Some(value) {
+                match value.field("convention") {
+                    .Some(f) => f.int(""),
+                    .None => 0i64
+                }
+            } else {
+                0i64
+            }
+            let base_code: i64 = if storage is .Some(value) {
+                match value.field("base") {
+                    .Some(f) => f.int(""),
+                    .None => 1i64
+                }
+            } else {
+                1i64
+            }
+            let space: str = match space_code {
+                0i64 => "tangent",
+                1i64 => "object",
+                2i64 => "world",
+                3i64 => "blender_object",
+                4i64 => "blender_world",
+                _ => return .None
+            }
+            let convention: str = match convention_code {
+                0i64 => "opengl",
+                1i64 => "directx",
+                _ => return .None
+            }
+            let base: str = match base_code {
+                0i64 => "original",
+                1i64 => "displaced",
+                _ => return .None
+            }
+            let uv_map: str = if storage is .Some(value) {
+                value.string("uv_map")
+            } else {
+                ""
+            }
+            let def = ba_core.blend_bridge.surface.Definition.new("normal_map")
+                .input("Strength", "strength")
+                .input("Color", "color")
+                .param("space", ba_scene_graph.ShaderValue.Enum(space))
+                .param("convention", ba_scene_graph.ShaderValue.Enum(convention))
+                .param("base", ba_scene_graph.ShaderValue.Enum(base))
+                .out("Normal", "normal")
+            if !uv_map.is_empty() {
+                def = def.param("attribute", ba_scene_graph.ShaderValue.Str(".cycles.uv.${uv_map}"))
+            }
+            return .Some(def)
+        }
+        "ShaderNodeBump" => {
+            let invert: bool = if ba_blend.Node.get_bump(n) is .Some(bump) {
+                bump.invert
+            } else {
+                n.custom1 != 0i16
+            }
+            let use_object_space: bool = if file.get(n.old) is .Some(value) {
+                let found = false
+                if (value.int("custom1") & 2i64) != 0i64 || value.int("custom2") != 0i64 {
+                    found = true
+                }
+                if !found {
+                    if value.follow("storage") is .Some(storage) {
+                        if storage.field("use_object_space") is .Some(f) {
+                            if f.int("") != 0i64 {
+                                found = true
+                            }
+                        }
+                    }
+                }
+                if !found {
+                    if value.field("use_object_space") is .Some(f) {
+                        if f.int("") != 0i64 {
+                            found = true
+                        }
+                    }
+                }
+                if !found {
+                    let roots = Vec.new<ba_blend.Value>()
+                    let paths: [str; 2] = ["id.properties", "id.system_properties"]
+                    let pi: u64 = 0u64
+                    while pi < 2u64 {
+                        if value.follow(paths[pi]) is .Some(root) {
+                            roots.push(root)
+                        }
+                        pi += 1u64
+                    }
+                    if value.follow("id") is .Some(id_val) {
+                        let paths2: [str; 2] = ["properties", "system_properties"]
+                        let pj: u64 = 0u64
+                        while pj < 2u64 {
+                            if id_val.follow(paths2[pj]) is .Some(root) {
+                                roots.push(root)
+                            }
+                            pj += 1u64
+                        }
+                    }
+                    let ri: u64 = 0u64
+                    while ri < roots.len() {
+                        if property_flag(roots[ri]) {
+                            found = true
+                            break
+                        }
+                        ri += 1u64
+                    }
+                }
+                found
+            } else {
+                false
+            }
+            return .Some(ba_core.blend_bridge.surface.Definition.new("bump")
+                .input("Strength", "strength")
+                .input("Distance", "distance")
+                .input("Filter Width", "filter_width")
+                .input("Height", "height")
+                .input("Normal", "normal")
+                .param("invert", ba_scene_graph.ShaderValue.Bool(invert))
+                .param("use_object_space", ba_scene_graph.ShaderValue.Bool(use_object_space))
+                .out("Normal", "normal"))
+        }
+        "ShaderNodeFresnel" => {
+            return .Some(ba_core.blend_bridge.surface.Definition.new("fresnel")
+                .input("IOR", "IOR")
+                .input("Normal", "normal")
+                .out("Fac", "fac"))
+        }
+        "ShaderNodeLayerWeight" => {
+            return .Some(ba_core.blend_bridge.surface.Definition.new("layer_weight")
+                .input("Blend", "blend")
+                .input("Normal", "normal")
+                .out("Fresnel", "fresnel")
+                .out("Facing", "facing"))
+        }
+        "ShaderNodeNewGeometry" => {
+            return .Some(ba_core.blend_bridge.surface.Definition.new("geometry")
+                .out("Position", "position")
+                .out("Normal", "normal")
+                .out("Tangent", "tangent")
+                .out("True Normal", "true_normal")
+                .out("Incoming", "incoming")
+                .out("Parametric", "parametric")
+                .out("Backfacing", "backfacing"))
+        }
+        "ShaderNodeLightPath" => {
+            return .Some(ba_core.blend_bridge.surface.Definition.new("light_path")
+                .out("Is Camera Ray", "is_camera_ray")
+                .out("Is Shadow Ray", "is_shadow_ray")
+                .out("Is Diffuse Ray", "is_diffuse_ray")
+                .out("Is Glossy Ray", "is_glossy_ray")
+                .out("Is Singular Ray", "is_singular_ray")
+                .out("Is Reflection Ray", "is_reflection_ray")
+                .out("Is Transmission Ray", "is_transmission_ray")
+                .out("Is Volume Scatter Ray", "is_volume_scatter_ray")
+                .out("Ray Length", "ray_length")
+                .out("Ray Depth", "ray_depth")
+                .out("Diffuse Depth", "diffuse_depth")
+                .out("Glossy Depth", "glossy_depth")
+                .out("Transparent Depth", "transparent_depth")
+                .out("Transmission Depth", "transmission_depth")
+                .out("Portal Depth", "portal_depth"))
+        }
+        "ShaderNodeCameraData" => {
+            return .Some(ba_core.blend_bridge.surface.Definition.new("camera_info")
+                .out("View Vector", "view_vector")
+                .out("View Z Depth", "view_z_depth")
+                .out("View Distance", "view_distance"))
+        }
+        "ShaderNodeHairInfo" => {
+            return .Some(ba_core.blend_bridge.surface.Definition.new("hair_info")
+                .out("Is Strand", "is_strand")
+                .out("Intercept", "intercept")
+                .out("Length", "size")
+                .out("Thickness", "thickness")
+                .out("Tangent Normal", "tangent_normal")
+                .out("Random", "index"))
+        }
+        "ShaderNodeObjectInfo" => {
+            return .Some(ba_core.blend_bridge.surface.Definition.new("object_info")
+                .out("Location", "location")
+                .out("Color", "color")
+                .out("Alpha", "alpha")
+                .out("Object Index", "object_index")
+                .out("Material Index", "material_index")
+                .out("Random", "random"))
+        }
+        "ShaderNodeParticleInfo" => {
+            return .Some(ba_core.blend_bridge.surface.Definition.new("particle_info")
+                .out("Age", "age")
+                .out("Angular Velocity", "angular_velocity")
+                .out("Index", "index")
+                .out("Lifetime", "lifetime")
+                .out("Location", "location")
+                .out("Random", "random")
+                .out("Size", "size")
+                .out("Velocity", "velocity"))
+        }
+        "ShaderNodeVectorTransform" => {
+            let storage: Option<ba_blend.Value> = if file.get(n.old) is .Some(v) {
+                if v.follow("storage") is .Some(s) {
+                    .Some(s)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            let tt_code: i64 = if storage is .Some(s) {
+                s.int("type")
+            } else {
+                0i64
+            }
+            let transform_type: str = match tt_code {
+                0i64 => "vector",
+                1i64 => "point",
+                2i64 => "normal",
+                _ => return .None
+            }
+            let from_code: i64 = if storage is .Some(s) {
+                s.int("convert_from")
+            } else {
+                0i64
+            }
+            let to_code: i64 = if storage is .Some(s) {
+                s.int("convert_to")
+            } else {
+                1i64
+            }
+            let convert_from: str = match from_code {
+                0i64 => "world",
+                1i64 => "object",
+                2i64 => "camera",
+                _ => return .None
+            }
+            let convert_to: str = match to_code {
+                0i64 => "world",
+                1i64 => "object",
+                2i64 => "camera",
+                _ => return .None
+            }
+            return .Some(ba_core.blend_bridge.surface.Definition.new("vector_transform")
+                .input("Vector", "vector")
+                .param("transform_type", ba_scene_graph.ShaderValue.Enum(transform_type))
+                .param("convert_from", ba_scene_graph.ShaderValue.Enum(convert_from))
+                .param("convert_to", ba_scene_graph.ShaderValue.Enum(convert_to))
+                .out("Vector", "vector"))
+        }
+        "ShaderNodeDisplacement" => {
+            let space: str = if n.custom1 == 1i16 {
+                "object"
+            } else {
+                "world"
+            }
+            return .Some(ba_core.blend_bridge.surface.Definition.new("displacement")
+                .input("Height", "height")
+                .input("Midlevel", "midlevel")
+                .input("Scale", "scale")
+                .input("Normal", "normal")
+                .param("space", ba_scene_graph.ShaderValue.Enum(space))
+                .out("Displacement", "displacement"))
+        }
+        "ShaderNodeVectorDisplacement" => {
+            let space: str = match n.custom1 {
+                0i16 => "tangent",
+                1i16 => "object",
+                2i16 => "world",
+                _ => return .None
+            }
+            return .Some(ba_core.blend_bridge.surface.Definition.new("vector_displacement")
+                .input("Vector", "vector")
+                .input("Midlevel", "midlevel")
+                .input("Scale", "scale")
+                .param("space", ba_scene_graph.ShaderValue.Enum(space))
+                .out("Displacement", "displacement"))
+        }
+        "ShaderNodeNormal" => {
+            let direction: [f32; 3] = if ba_blend.Node.output(n, "Normal") is .Some(socket) {
+                ba_blend.Socket.vector(socket)
+            } else {
+                [0.0f32, 0.0f32, 1.0f32]
+            }
+            return .Some(ba_core.blend_bridge.surface.Definition.new("normal")
+                .param("direction", ba_scene_graph.ShaderValue.F3(direction))
+                .input("Normal", "normal")
+                .out("Dot", "dot")
+                .out("Normal", "normal"))
+        }
+        _ => return .None
+    }
+    return .None
+}

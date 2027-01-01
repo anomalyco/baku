@@ -1,0 +1,534 @@
+namespace ba_core.blend_bridge.bevel_profile
+
+// Profile parameters, superellipse spacing and profile points of
+// `bmesh_bevel.cc`.
+
+priv const SQRT_2_F64: f64 = 1.414_213_562_373_095_1
+
+priv const CIRCLE_FULLNESS: [f32; 11] = [0.0, 0.559, 0.642, 0.551, 0.646, 0.624, 0.646, 0.619, 0.647, 0.639, 0.647]
+
+/// make_unit_square_map: the matrix taking the unit square to the sheared
+/// parallelogram va, vmid, vb; None when the parallelogram is degenerate.
+pub fn make_unit_square_map(va: [f32; 3], vmid: [f32; 3], vb: [f32; 3]) -> Option<[[f32; 4]; 4]> {
+    let va_vmid = ba_core.blend_bridge.bm_bevel.sub(vmid, va)
+    let vb_vmid = ba_core.blend_bridge.bm_bevel.sub(vmid, vb)
+    if ba_core.blend_bridge.bm_bevel.is_zero(va_vmid) || ba_core.blend_bridge.bm_bevel.is_zero(vb_vmid) {
+        return .None
+    }
+    if std.f32.abs(ba_core.blend_bridge.bm_bevel.angle(va_vmid, vb_vmid) - std.f32.PI) <= ba_core.blend_bridge.bm_bevel.EPSILON_ANG {
+        return .None
+    }
+    let vo = ba_core.blend_bridge.bm_bevel.sub(va, vb_vmid)
+    let vddir = ba_core.blend_bridge.bm_bevel.normalized(ba_core.blend_bridge.bm_bevel.cross(vb_vmid, va_vmid))
+    let vd = ba_core.blend_bridge.bm_bevel.add(vo, vddir)
+    let c0 = ba_core.blend_bridge.bm_bevel.sub(vmid, va)
+    let c1 = ba_core.blend_bridge.bm_bevel.sub(vmid, vb)
+    let c2 = ba_core.blend_bridge.bm_bevel.sub(ba_core.blend_bridge.bm_bevel.sub(ba_core.blend_bridge.bm_bevel.add(vmid, vd), va), vb)
+    let c3 = ba_core.blend_bridge.bm_bevel.sub(ba_core.blend_bridge.bm_bevel.add(va, vb), vmid)
+    .Some([
+        [c0[0], c0[1], c0[2], 0.0f32],
+        [c1[0], c1[1], c1[2], 0.0f32],
+        [c2[0], c2[1], c2[2], 0.0f32],
+        [c3[0], c3[1], c3[2], 1.0f32],
+    ])
+}
+
+priv fn cube_col(a: [f32; 3], b: [f32; 3], c: [f32; 3], vd: [f32; 3], sign: f32) -> [f32; 4] {
+    let v = ba_core.blend_bridge.bm_bevel.mul(
+        ba_core.blend_bridge.bm_bevel.add(
+            ba_core.blend_bridge.bm_bevel.sub(
+                ba_core.blend_bridge.bm_bevel.sub(a, b),
+                c,
+            ),
+            ba_core.blend_bridge.bm_bevel.mul(vd, sign),
+        ),
+        0.5,
+    )
+    [v[0], v[1], v[2], 0.0f32]
+}
+
+/// make_unit_cube_map: (1,0,0), (0,1,0), (0,0,1), (1,1,1) to va, vb, vc, vd.
+pub fn make_unit_cube_map(va: [f32; 3], vb: [f32; 3], vc: [f32; 3], vd: [f32; 3]) -> [[f32; 4]; 4] {
+    let last = ba_core.blend_bridge.bm_bevel.mul(
+        ba_core.blend_bridge.bm_bevel.sub(
+            ba_core.blend_bridge.bm_bevel.add(
+                ba_core.blend_bridge.bm_bevel.add(va, vb),
+                vc,
+            ),
+            vd,
+        ),
+        0.5,
+    )
+    [
+        cube_col(va, vb, vc, vd, 1.0),
+        cube_col(vb, va, vc, vd, 1.0),
+        cube_col(vc, va, vb, vd, 1.0),
+        [last[0], last[1], last[2], 1.0f32],
+    ]
+}
+
+priv fn superellipse_co(x: f64, r: f32, rbig: bool) -> f64 {
+    let rf = r.to_f64()
+    if rbig {
+        std.f64.pow(1.0 - std.f64.pow(x, rf), 1.0 / rf)
+    } else {
+        1.0 - std.f64.pow(1.0 - std.f64.pow(1.0 - x, rf), 1.0 / rf)
+    }
+}
+
+priv fn hypot(dx: f64, dy: f64) -> f64 {
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+/// find_superellipse_chord_endpoint: Illinois false position, ten steps.
+priv fn find_superellipse_chord_endpoint(x0: f64, dtarget: f64, r: f32, rbig: bool) -> f64 {
+    let y0 = superellipse_co(x0, r, rbig)
+    let tol = 1e-13
+    let xmin = std.f64.min(x0 + SQRT_2_F64 / 2.0 * dtarget, 1.0)
+    let xmax = std.f64.min(x0 + dtarget, 1.0)
+    let ymin = superellipse_co(xmin, r, rbig)
+    let ymax = superellipse_co(xmax, r, rbig)
+    let dmaxerr = hypot(xmax - x0, ymax - y0) - dtarget
+    let dminerr = hypot(xmin - x0, ymin - y0) - dtarget
+    let xnew = xmax - dmaxerr * (xmax - xmin) / (dmaxerr - dminerr)
+    let lastupdated_upper = true
+    for _ in 0..10 {
+        let ynew = superellipse_co(xnew, r, rbig)
+        let dnewerr = hypot(xnew - x0, ynew - y0) - dtarget
+        if std.f64.abs(dnewerr) < tol {
+            break
+        }
+        if dnewerr < 0.0 {
+            xmin = xnew
+            dminerr = dnewerr
+            xnew = if !lastupdated_upper {
+                (dmaxerr / 2.0 * xmin - dminerr * xmax) / (dmaxerr / 2.0 - dminerr)
+            } else {
+                xmax - dmaxerr * (xmax - xmin) / (dmaxerr - dminerr)
+            }
+            lastupdated_upper = false
+        } else {
+            xmax = xnew
+            dmaxerr = dnewerr
+            xnew = if lastupdated_upper {
+                (dmaxerr * xmin - dminerr / 2.0 * xmax) / (dmaxerr - dminerr / 2.0)
+            } else {
+                xmax - dmaxerr * (xmax - xmin) / (dmaxerr - dminerr)
+            }
+            lastupdated_upper = true
+        }
+    }
+    xnew
+}
+
+/// find_even_superellipse_chords: equal chords in the first quadrant.
+pub fn find_even_superellipse_chords(n: u64, r: f32) -> (Vec<f64>, Vec<f64>) {
+    let xvals: Vec<f64> = Vec.filled<f64>(n + 1, 0.0f64)
+    let yvals: Vec<f64> = Vec.filled<f64>(n + 1, 0.0f64)
+    let seg_odd = n % 2 == 1
+    let n2 = n / 2
+    if r == ba_core.blend_bridge.bm_bevel.PRO_LINE_R {
+        for i in 0..=n {
+            xvals[i] = i.to_f64() / n.to_f64()
+            yvals[i] = 1.0 - i.to_f64() / n.to_f64()
+        }
+        return (xvals, yvals)
+    }
+    if r == ba_core.blend_bridge.bm_bevel.PRO_CIRCLE_R {
+        let temp = ba_core.FRAC_PI_2_F64 / n.to_f64()
+        for i in 0..=n {
+            xvals[i] = std.f64.sin(i.to_f64() * temp)
+            yvals[i] = std.f64.cos(i.to_f64() * temp)
+        }
+        return (xvals, yvals)
+    }
+    if r == ba_core.blend_bridge.bm_bevel.PRO_SQUARE_IN_R || r == ba_core.blend_bridge.bm_bevel.PRO_SQUARE_R {
+        let temp = if seg_odd {
+            1.0 / (n2.to_f64() + SQRT_2_F64 / 2.0)
+        } else {
+            1.0 / n2.to_f64()
+        }
+        for i in 0..=n2 {
+            if r == ba_core.blend_bridge.bm_bevel.PRO_SQUARE_IN_R {
+                xvals[i] = 0.0
+                yvals[i] = 1.0 - i.to_f64() * temp
+            } else {
+                xvals[i] = i.to_f64() * temp
+                yvals[i] = 1.0
+            }
+            xvals[n - i] = yvals[i]
+            yvals[n - i] = xvals[i]
+        }
+        return (xvals, yvals)
+    }
+    let imax = n / 2 + n % 2 - 1u64
+    let rbig = r > 1.0
+    let mx = if rbig {
+        std.f64.pow(0.5, 1.0 / r.to_f64())
+    } else {
+        1.0 - std.f64.pow(0.5, 1.0 / r.to_f64())
+    }
+    for i in 0..=imax {
+        xvals[i] = i.to_f64() * mx / n.to_f64() * 2.0
+        yvals[i] = superellipse_co(xvals[i], r, rbig)
+    }
+    yvals[0] = 1.0
+    // Blender's precision test never succeeds, so all ten passes run.
+    for _ in 0..10 {
+        let sum = 0.0
+        for i in 0..imax {
+            sum += hypot(xvals[i + 1] - xvals[i], yvals[i + 1] - yvals[i])
+        }
+        let davg = if seg_odd {
+            sum += SQRT_2_F64 / 2.0 * (yvals[imax] - xvals[imax])
+            sum / (imax.to_f64() + 0.5)
+        } else {
+            sum += hypot(xvals[imax] - mx, yvals[imax] - mx)
+            sum / (imax.to_f64() + 1.0)
+        }
+        for i in 1..=imax {
+            xvals[i] = find_superellipse_chord_endpoint(xvals[i - 1], davg, r, rbig)
+            yvals[i] = superellipse_co(xvals[i], r, rbig)
+        }
+    }
+    if !seg_odd {
+        xvals[imax + 1] = mx
+        yvals[imax + 1] = mx
+    }
+    for i in (imax + 1)..=n {
+        yvals[i] = xvals[n - i]
+        xvals[i] = yvals[n - i]
+    }
+    if !rbig {
+        for i in 0..=n {
+            let temp = xvals[i]
+            xvals[i] = 1.0 - yvals[i]
+            yvals[i] = 1.0 - temp
+        }
+    }
+    (xvals, yvals)
+}
+
+/// snap_to_superellipsoid for the round profiles (no square special case).
+pub fn snap_to_superellipsoid(co: [f32; 3], r: f32) -> [f32; 3] {
+    if r == ba_core.blend_bridge.bm_bevel.PRO_CIRCLE_R {
+        return ba_core.blend_bridge.bm_bevel.normalized(co)
+    }
+    let a = std.f32.max(co[0], 0.0)
+    let b = std.f32.max(co[1], 0.0)
+    let c = std.f32.max(co[2], 0.0)
+    let rinv = 1.0 / r
+    if a == 0.0 {
+        if b == 0.0 {
+            [0.0f32, 0.0f32, std.f32.pow(c, rinv)]
+        } else {
+            let y = std.f32.pow(1.0 / (1.0 + std.f32.pow(c / b, r)), rinv)
+            [0.0, y, c * y / b]
+        }
+    } else {
+        let x = std.f32.pow(1.0 / (1.0 + std.f32.pow(b / a, r) + std.f32.pow(c / a, r)), rinv)
+        [x, b * x / a, c * x / a]
+    }
+}
+
+/// set_profile_spacing and find_profile_fullness.
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.set_profile_spacing(mut s: ba_core.blend_bridge.bm_bevel.Bevel) {
+    let seg = s.p.seg
+    if seg <= 1 {
+        return
+    }
+    let seg_2 = 4u64
+    while seg_2 < seg {
+        seg_2 = seg_2 * 2u64
+    }
+    s.spacing.seg_2 = seg_2
+    let custom = s.extra.custom_profile.clone()
+    if custom is .Some(c) {
+        s.spacing.xvals = c.xvals.clone()
+        s.spacing.yvals = c.yvals.clone()
+        if seg_2 != seg {
+            s.spacing.xvals_2 = c.xvals_2.clone()
+            s.spacing.yvals_2 = c.yvals_2.clone()
+        }
+    } else {
+        if seg_2 != seg {
+            let (xv2, yv2) = find_even_superellipse_chords(seg_2, s.pro_super_r)
+            s.spacing.xvals_2 = xv2
+            s.spacing.yvals_2 = yv2
+        }
+        let (xv, yv) = find_even_superellipse_chords(seg, s.pro_super_r)
+        s.spacing.xvals = xv
+        s.spacing.yvals = yv
+    }
+    s.spacing.fullness = if s.pro_super_r == ba_core.blend_bridge.bm_bevel.PRO_LINE_R {
+        0.0
+    } else if s.pro_super_r == ba_core.blend_bridge.bm_bevel.PRO_CIRCLE_R && seg <= 11 {
+        CIRCLE_FULLNESS[seg - 1]
+    } else if seg % 2 == 0 {
+        2.4506f32 * s.p.profile - 0.00000300f32 * seg.to_f32() - 0.6266f32
+    } else {
+        2.3635f32 * s.p.profile + 0.000152f32 * seg.to_f32() - 0.6060f32
+    }
+}
+
+/// set_profile_params: start, middle, end and projection of one profile.
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.set_profile_params(mut s: ba_core.blend_bridge.bm_bevel.Bevel, bv: u64, bndv: u64) {
+    let do_linear_interp = true
+    let e = s.bnd[bndv].ebev
+    let start = s.bnd[bndv].co
+    let end = s.bnd[s.bnd[bndv].next].co
+    let bvco = s.co(s.bvs[bv].v)
+    let pro = std.mem.take(mut s.bnd[bndv].profile)
+    if e != ba_core.blend_bridge.bm_bevel.NONE {
+        do_linear_interp = false
+        pro.super_r = s.pro_super_r
+        let bme = s.eh[e].e
+        let ends_bme = s.ends(bme)
+        let v1 = ends_bme[0]
+        let v2 = ends_bme[1]
+        pro.proj_dir = ba_core.blend_bridge.bm_bevel.sub(s.co(v1), s.co(v2))
+        if s.eh[e].is_rev {
+            pro.proj_dir = ba_core.blend_bridge.bm_bevel.mul(pro.proj_dir, -1.0)
+        }
+        let _ = ba_core.blend_bridge.bm_bevel.normalize(mut pro.proj_dir)
+        pro.middle = s.project_to_edge(bme, start, end)
+        pro.start = start
+        pro.end = end
+        let d1 = ba_core.blend_bridge.bm_bevel.normalized(ba_core.blend_bridge.bm_bevel.sub(pro.middle, start))
+        let d2 = ba_core.blend_bridge.bm_bevel.normalized(ba_core.blend_bridge.bm_bevel.sub(pro.middle, end))
+        pro.plane_no = ba_core.blend_bridge.bm_bevel.normalized(ba_core.blend_bridge.bm_bevel.cross(d1, d2))
+        if ba_core.blend_bridge.bm_bevel.nearly_parallel(d1, d2) {
+            pro.middle = bvco
+            let prev = s.eh[e].prev
+            let next = s.eh[e].next
+            if s.eh[prev].is_bev && s.eh[next].is_bev && s.bvs[bv].selcount >= 3 {
+                let ends_prev = s.ends(s.eh[prev].e)
+                let p1 = ends_prev[0]
+                let p2 = ends_prev[1]
+                let ends_next = s.ends(s.eh[next].e)
+                let n1 = ends_next[0]
+                let n2 = ends_next[1]
+                let d3 = ba_core.blend_bridge.bm_bevel.normalized(ba_core.blend_bridge.bm_bevel.sub(s.co(p1), s.co(p2)))
+                let d4 = ba_core.blend_bridge.bm_bevel.normalized(ba_core.blend_bridge.bm_bevel.sub(s.co(n1), s.co(n2)))
+                if ba_core.blend_bridge.bm_bevel.nearly_parallel(d3, d4) {
+                    pro.middle = ba_core.blend_bridge.bm_bevel.mid(start, end)
+                    do_linear_interp = true
+                } else {
+                    let isect = ba_core.blend_bridge.bm_bevel.isect_line_line(start, ba_core.blend_bridge.bm_bevel.add(start, d3), end, ba_core.blend_bridge.bm_bevel.add(end, d4))
+                    let kind = isect.0
+                    let meetco = isect.1
+                    if kind != 0 {
+                        pro.middle = meetco
+                    } else {
+                        pro.middle = ba_core.blend_bridge.bm_bevel.mid(start, end)
+                        do_linear_interp = true
+                    }
+                }
+            }
+            pro.end = end
+            d1 = ba_core.blend_bridge.bm_bevel.normalized(ba_core.blend_bridge.bm_bevel.sub(pro.middle, start))
+            d2 = ba_core.blend_bridge.bm_bevel.normalized(ba_core.blend_bridge.bm_bevel.sub(pro.middle, end))
+            pro.plane_no = ba_core.blend_bridge.bm_bevel.normalized(ba_core.blend_bridge.bm_bevel.cross(d1, d2))
+            if ba_core.blend_bridge.bm_bevel.nearly_parallel(d1, d2) {
+                do_linear_interp = true
+            } else {
+                pro.plane_co = bvco
+                pro.proj_dir = pro.plane_no
+            }
+        }
+        pro.plane_co = start
+    } else if s.extra.affect_vertices {
+        pro.start = start
+        pro.end = end
+        pro.middle = bvco
+        pro.super_r = s.pro_super_r
+        let d1 = ba_core.blend_bridge.bm_bevel.normalized(ba_core.blend_bridge.bm_bevel.sub(bvco, start))
+        let d2 = ba_core.blend_bridge.bm_bevel.normalized(ba_core.blend_bridge.bm_bevel.sub(bvco, end))
+        pro.plane_no = ba_core.blend_bridge.bm_bevel.normalized(ba_core.blend_bridge.bm_bevel.cross(d1, d2))
+        pro.plane_co = bvco
+        pro.proj_dir = [0.0f32, 0.0f32, 0.0f32]
+        do_linear_interp = ba_core.blend_bridge.bm_bevel.nearly_parallel(d1, d2)
+    } else if s.bnd[bndv].is_arc_start {
+        pro.start = start
+        pro.end = end
+        pro.super_r = ba_core.blend_bridge.bm_bevel.PRO_CIRCLE_R
+        pro.plane_co = [0.0f32, 0.0f32, 0.0f32]
+        pro.plane_no = [0.0f32, 0.0f32, 0.0f32]
+        pro.proj_dir = [0.0f32, 0.0f32, 0.0f32]
+        do_linear_interp = false
+    }
+    if do_linear_interp {
+        pro.super_r = ba_core.blend_bridge.bm_bevel.PRO_LINE_R
+        pro.start = start
+        pro.end = end
+        pro.middle = ba_core.blend_bridge.bm_bevel.mid(start, end)
+        pro.plane_co = [0.0f32, 0.0f32, 0.0f32]
+        pro.plane_no = [0.0f32, 0.0f32, 0.0f32]
+        pro.proj_dir = [0.0f32, 0.0f32, 0.0f32]
+    }
+    s.bnd[bndv].profile = pro
+}
+
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.move_profile_plane(mut s: ba_core.blend_bridge.bm_bevel.Bevel, bndv: u64, bmvert: u32) {
+    let vco = s.co(bmvert)
+    let proj_dir = s.bnd[bndv].profile.proj_dir
+    if ba_core.blend_bridge.bm_bevel.is_zero(proj_dir) {
+        return
+    }
+    let d1 = ba_core.blend_bridge.bm_bevel.normalized(ba_core.blend_bridge.bm_bevel.sub(vco, s.bnd[bndv].profile.start))
+    let d2 = ba_core.blend_bridge.bm_bevel.normalized(ba_core.blend_bridge.bm_bevel.sub(vco, s.bnd[bndv].profile.end))
+    let no = ba_core.blend_bridge.bm_bevel.cross(d1, d2)
+    let no2 = ba_core.blend_bridge.bm_bevel.cross(d1, proj_dir)
+    let no3 = ba_core.blend_bridge.bm_bevel.cross(d2, proj_dir)
+    let l1 = ba_core.blend_bridge.bm_bevel.normalize(mut no)
+    let l2 = ba_core.blend_bridge.bm_bevel.normalize(mut no2)
+    let l3 = ba_core.blend_bridge.bm_bevel.normalize(mut no3)
+    if l1 > ba_core.blend_bridge.bm_bevel.EPSILON_BIG
+        && l2 > ba_core.blend_bridge.bm_bevel.EPSILON_BIG
+        && l3 > ba_core.blend_bridge.bm_bevel.EPSILON_BIG
+    {
+        let dot2 = ba_core.blend_bridge.bm_bevel.dot(no, no2)
+        let dot3 = ba_core.blend_bridge.bm_bevel.dot(no, no3)
+        if std.f32.abs(dot2) < 1.0 - ba_core.blend_bridge.bm_bevel.EPSILON_BIG
+            && std.f32.abs(dot3) < 1.0 - ba_core.blend_bridge.bm_bevel.EPSILON_BIG
+        {
+            s.bnd[bndv].profile.plane_no = no
+        }
+    }
+    s.bnd[bndv].profile.special_params = true
+}
+
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.move_weld_profile_planes(mut s: ba_core.blend_bridge.bm_bevel.Bevel, bv: u64, bndv1: u64, bndv2: u64) {
+    let dir1 = s.bnd[bndv1].profile.proj_dir
+    let dir2 = s.bnd[bndv2].profile.proj_dir
+    if ba_core.blend_bridge.bm_bevel.is_zero(dir1) || ba_core.blend_bridge.bm_bevel.is_zero(dir2) {
+        return
+    }
+    let vco = s.co(s.bvs[bv].v)
+    let d1 = ba_core.blend_bridge.bm_bevel.sub(vco, s.bnd[bndv1].co)
+    let d2 = ba_core.blend_bridge.bm_bevel.sub(vco, s.bnd[bndv2].co)
+    let no = ba_core.blend_bridge.bm_bevel.cross(d1, d2)
+    let l1 = ba_core.blend_bridge.bm_bevel.normalize(mut no)
+    let no2 = ba_core.blend_bridge.bm_bevel.cross(d1, dir1)
+    let l2 = ba_core.blend_bridge.bm_bevel.normalize(mut no2)
+    let no3 = ba_core.blend_bridge.bm_bevel.cross(d2, dir2)
+    let l3 = ba_core.blend_bridge.bm_bevel.normalize(mut no3)
+    if l1 != 0.0 && (l2 != 0.0 || l3 != 0.0) {
+        let dot1 = std.f32.abs(ba_core.blend_bridge.bm_bevel.dot(no, no2))
+        let dot2 = std.f32.abs(ba_core.blend_bridge.bm_bevel.dot(no, no3))
+        if std.f32.abs(dot1 - 1.0) > ba_core.blend_bridge.bm_bevel.EPSILON {
+            s.bnd[bndv1].profile.plane_no = no
+        }
+        if std.f32.abs(dot2 - 1.0) > ba_core.blend_bridge.bm_bevel.EPSILON {
+            s.bnd[bndv2].profile.plane_no = no
+        }
+    }
+    s.bnd[bndv1].profile.special_params = true
+    s.bnd[bndv2].profile.special_params = true
+}
+
+/// get_profile_point: point i of nseg along the profile.
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.get_profile_point(s: ba_core.blend_bridge.bm_bevel.Bevel, pro: ba_core.blend_bridge.bm_bevel.Profile, i: u64, nseg: u64) -> [f32; 3] {
+    if s.p.seg == 1 {
+        if i == 0 { pro.start } else { pro.end }
+    } else if nseg == s.p.seg {
+        pro.prof_co[i]
+    } else {
+        pro.prof_co_2[i * (s.spacing.seg_2 / nseg)]
+    }
+}
+
+priv fn calculate_profile_segments(
+    pro: ba_core.blend_bridge.bm_bevel.Profile,
+    map: Option<[[f32; 4]; 4]>,
+    reversed: bool,
+    ns: u64,
+    xvals: [f64],
+    yvals: [f64],
+) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(ns + 1)
+    for k in 0..=ns {
+        let co = if k == 0 {
+            pro.start
+        } else if k == ns {
+            pro.end
+        } else if map is .Some(m) {
+            let p = if reversed {
+                [yvals[ns - k].to_f32(), xvals[ns - k].to_f32(), 0.0f32]
+            } else {
+                [xvals[k].to_f32(), yvals[k].to_f32(), 0.0f32]
+            }
+            ba_core.blend_bridge.bm_bevel.mul_m4_v3(m, p)
+        } else {
+            ba_core.blend_bridge.bm_bevel.interp(pro.start, pro.end, k.to_f32() / ns.to_f32())
+        }
+        let out_co = if ba_core.blend_bridge.bm_bevel.is_zero(pro.proj_dir) {
+            co
+        } else {
+            match ba_core.blend_bridge.bm_bevel.isect_line_plane(
+                co,
+                ba_core.blend_bridge.bm_bevel.add(co, pro.proj_dir),
+                pro.plane_co,
+                pro.plane_no,
+            ) {
+                .Some(v) => v,
+                .None => co,
+            }
+        }
+        out.push(out_co)
+    }
+    out
+}
+
+/// calculate_profile: the seg + 1 (and seg_2 + 1) points of a profile.
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.calculate_profile(s: ba_core.blend_bridge.bm_bevel.Bevel, bndv: u64, mut pro: ba_core.blend_bridge.bm_bevel.Profile) {
+    if s.p.seg == 1 {
+        return
+    }
+    let custom = s.extra.custom_profile is .Some(_)
+    let reversed = custom && s.bnd[bndv].ebev != ba_core.blend_bridge.bm_bevel.NONE && s.eh[s.bnd[bndv].ebev].is_rev
+    let map: Option<[[f32; 4]; 4]> = if !custom && pro.super_r == ba_core.blend_bridge.bm_bevel.PRO_LINE_R {
+        .None
+    } else {
+        make_unit_square_map(pro.start, pro.middle, pro.end)
+    }
+    let prof_co = calculate_profile_segments(
+        pro,
+        map,
+        reversed,
+        s.p.seg,
+        s.spacing.xvals,
+        s.spacing.yvals,
+    )
+    pro.prof_co = prof_co
+    if s.p.seg != s.spacing.seg_2 {
+        let prof_co_2 = calculate_profile_segments(
+            pro,
+            map,
+            reversed,
+            s.spacing.seg_2,
+            s.spacing.xvals_2,
+            s.spacing.yvals_2,
+        )
+        pro.prof_co_2 = prof_co_2
+    } else {
+        pro.prof_co_2 = pro.prof_co.clone()
+    }
+}
+
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.calculate_vm_profiles(mut s: ba_core.blend_bridge.bm_bevel.Bevel, bv: u64) {
+    let start = s.bvs[bv].vmesh.boundstart
+    let bndv = start
+    loop {
+        if !s.bnd[bndv].profile.special_params {
+            s.set_profile_params(bv, bndv)
+        }
+        let pro = std.mem.take(mut s.bnd[bndv].profile)
+        s.calculate_profile(bndv, mut pro)
+        s.bnd[bndv].profile = pro
+        bndv = s.bnd[bndv].next
+        if bndv == start {
+            break
+        }
+    }
+}

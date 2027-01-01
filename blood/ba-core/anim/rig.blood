@@ -1,0 +1,1764 @@
+namespace ba_core.anim
+
+// Bridge from owned SDNA snapshots to the streams consumed by skinning.
+// Parsing, group remapping and rest inverses happen once at bind time.
+
+priv fn arg_err(msg: str) -> ba_core.Error {
+    return ba_core.err(msg)
+}
+
+priv fn arg_values_new() -> Values {
+    return Values.new()
+}
+
+priv fn arg_u64_pair(file: u64, old: u64) -> ba_core.U64Pair {
+    return ba_core.U64Pair { a: file, b: old }
+}
+
+@derive(Copy, Eq)
+priv struct arg_FileKeyCmp {
+    len: u64
+    hash: u64
+}
+
+priv struct arg_Scope {
+    ids: Map<ba_core.U64Pair, u64>
+    files: Vec<arg_FileKeyCmp>
+    actions: Vec<ba_blend.Action>
+    stacks: Stacks
+    curves: Set<u64>
+}
+
+priv fn arg_scope_default() -> arg_Scope {
+    return arg_Scope {
+        ids: Map.new<ba_core.U64Pair, u64>()
+        files: Vec.new<arg_FileKeyCmp>()
+        actions: Vec.new<ba_blend.Action>()
+        stacks: Stacks.new()
+        curves: Set.new<u64>()
+    }
+}
+
+priv fn arg_bytes_hash(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        h = ba_core.wrap_mul_u64(h ^ bytes[i].to_u64(), 1099511628211u64)
+        i += 1u64
+    }
+    return h
+}
+
+priv fn arg_blend_bytes_eq(a: [u8], b: [u8]) -> bool {
+    return ba_core.bytes_eq(a, b)
+}
+
+priv fn arg_file_index(files: [ba_blend.Blend], file: ba_blend.Blend) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < files.len() {
+        if arg_blend_bytes_eq(files[i].bytes, file.bytes) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+priv fn arg_scope_id(mut scope: arg_Scope, v: ba_blend.Value) -> u64 {
+    let fkey = arg_FileKeyCmp { len: v.file.bytes.len(), hash: arg_bytes_hash(v.file.bytes) }
+    let ord: u64 = std.u64.MAX
+    let fi: u64 = 0u64
+    while fi < scope.files.len() {
+        if scope.files[fi].len == fkey.len && scope.files[fi].hash == fkey.hash {
+            ord = fi
+            break
+        }
+        fi += 1u64
+    }
+    if ord == std.u64.MAX {
+        ord = scope.files.len()
+        scope.files.push(fkey)
+    }
+    let key = arg_u64_pair(ord, v.old)
+    if scope.ids.lookup(key) is .Some(id) {
+        return id
+    }
+    let next = scope.ids.len() + 1u64
+    scope.ids.insert(key, next)
+    return next
+}
+
+priv fn arg_scope_anim_source(
+    mut scope: arg_Scope,
+    owner: ba_blend.Value,
+    pointer: u64,
+    resolve: (ba_blend.Value) -> Result<ba_blend.Value, ba_core.Error> from { resolve },
+) -> Result<u64, ba_core.Error> {
+    let .Some(raw) = owner.file.get(pointer) else {
+        return .Err(arg_err("missing animation source"))
+    }
+    let resolved = resolve(raw)?
+    let id = arg_scope_id(mut scope, resolved)
+    let exists = false
+    let ai: u64 = 0u64
+    while ai < scope.actions.len() {
+        if scope.actions[ai].old == id {
+            exists = true
+            break
+        }
+        ai += 1u64
+    }
+    if !exists {
+        let .Some(raw_action) = ba_blend.rig_action(resolved) else {
+            return .Err(arg_err("expected linked action"))
+        }
+        let action = raw_action
+        action.old = id
+        let curves = action.all_fcurves()
+        for curve in curves {
+            let stack_opt = modifier_stack(resolved.file, curve)
+            let fresh = scope.curves.insert(curve.old)
+            let has_stack = stack_opt is .Some(_)
+            if !(fresh || (!has_stack && !Stacks.contains(scope.stacks, curve.old))) {
+                return .Err(arg_err("ambiguous F-Modifier owner"))
+            }
+            if stack_opt is .Some(stack) {
+                Stacks.insert(mut scope.stacks, curve.old, stack)
+            }
+        }
+        scope.actions.push(action)
+    }
+    return .Ok(id)
+}
+
+priv fn arg_scope_animation(
+    mut scope: arg_Scope,
+    owner: ba_blend.Value,
+    resolve: (ba_blend.Value) -> Result<ba_blend.Value, ba_core.Error> from { resolve },
+) -> Result<Option<ba_blend.AnimData>, ba_core.Error> {
+    let .Some(data) = ba_blend.rig_anim_data(owner) else {
+        return .Ok(.None)
+    }
+    if data.action != 0u64 {
+        data.action = arg_scope_anim_source(mut scope, owner, data.action, resolve)?
+    }
+    let ti: u64 = 0u64
+    while ti < data.tracks.len() {
+        let si: u64 = 0u64
+        while si < data.tracks[ti].strips.len() {
+            let pointer = data.tracks[ti].strips[si].action
+            if pointer != 0u64 {
+                let new_id = arg_scope_anim_source(mut scope, owner, pointer, resolve)?
+                data.tracks[ti].strips[si].action = new_id
+            }
+            si += 1u64
+        }
+        ti += 1u64
+    }
+    return .Ok(.Some(data))
+}
+
+priv fn arg_i64_to_i32_wrap(x: i64) -> i32 {
+    let lo = x & 4294967295i64
+    if lo >= 2147483648i64 {
+        return (lo - 4294967296i64).to_i32()
+    }
+    return lo.to_i32()
+}
+
+priv fn arg_transform(v: ba_blend.Value, delta: bool) -> Transform {
+    let quat_name = if delta { "dquat" } else { "quat" }
+    let loc_name = if delta { "dloc" } else { "loc" }
+    let rot_name = if delta { "drot" } else { "rot" }
+    let axis_name = if delta { "drotAxis" } else { "rotAxis" }
+    let angle_name = if delta { "drotAngle" } else { "rotAngle" }
+    let scale_name = if delta {
+        "dscale"
+    } else if v.field("scale") is .Some(_) {
+        "scale"
+    } else {
+        "size"
+    }
+    let quat = v.floats4(quat_name)
+    let loc = v.floats3(loc_name)
+    let rot = v.floats3(rot_name)
+    let axis = v.floats3(axis_name)
+    let scale = v.floats3(scale_name)
+    return Transform {
+        location: ba_core.v3_arr(loc)
+        rotation_mode: arg_i64_to_i32_wrap(v.int("rotmode"))
+        rotation_euler: ba_core.v3_arr(rot)
+        rotation_quaternion: ba_core.quat_from_wxyz(quat)
+        axis: ba_core.v3_arr(axis)
+        angle: v.float(angle_name)
+        scale: ba_core.v3_arr(scale)
+    }
+}
+
+priv fn arg_m4_inverse_glam(m: math.Mat4) -> math.Mat4 {
+    match math.Mat4.try_inverse(m) {
+        .Some(v) => return v
+        .None => return math.Mat4.ZERO
+    }
+}
+
+priv fn arg_object_local(obj: arg_Object, values: Values) -> Result<math.Mat4, ba_core.Error> {
+    let t = object_transform(values, obj.base)?
+    t.location = t.location.add(obj.delta.location)
+    t.scale = t.scale.mul(obj.delta.scale)
+    let delta_transform = Transform {
+        location: math.Vec3.ZERO
+        scale: math.Vec3.ONE
+        ..obj.delta.clone()
+    }
+    let delta = Transform.matrix(delta_transform)?
+    let m = Transform.matrix(t)?
+    let result = delta.mul(m)
+    return .Ok(math.Mat4.from_cols(result.x_axis, result.y_axis, result.z_axis, m.w_axis))
+}
+
+/// Immutable deformation streams in mesh coordinates.
+pub struct Skin {
+    pub name: str = ""
+    pub basis: Vec<math.Vec3> = []
+    pub deltas: Vec<Vec<math.Vec3>> = []
+    pub indices: Vec<u32> = []
+    pub face_offsets: Vec<u32> = []
+    pub weights: Vec<Vec<(u32, f32)>> = []
+    pub dual_quaternion: bool = false
+    pub mask: Option<ArmatureMask> = .None
+    priv bind: math.Mat4 = math.Mat4.IDENTITY
+    priv object: u64 = 0u64
+    priv keys: Option<ba_blend.ShapeKeys> = .None
+    priv animation: Option<ba_blend.AnimData> = .None
+}
+
+priv fn arg_indices(src: [i32]) -> Result<Vec<u32>, ba_core.Error> {
+    let out = Vec.with_capacity<u32>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        let x = src[i]
+        if x < 0i32 {
+            return .Err(arg_err("negative mesh index"))
+        }
+        out.push(x.to_u32())
+        i += 1u64
+    }
+    return .Ok(out)
+}
+
+/// Legacy files store the vertex group names on the Object (Object.defbase);
+/// Blender migrates them onto the Mesh when reading.
+priv fn arg_group_names(object: ba_blend.Value, mesh: ba_blend.Mesh) -> Vec<str> {
+    if mesh.vertex_groups.len() != 0u64 {
+        return mesh.vertex_groups.clone()
+    }
+    let out = Vec.new<str>()
+    for group in object.list("defbase") {
+        out.push(group.string("name").clone())
+    }
+    return out
+}
+
+priv fn arg_scalar4(bytes: [u8], at: u64) -> Result<[u8; 4], ba_core.Error> {
+    let end_opt = ba_blend.bl_checked_add(at, 4u64)
+    let .Some(end) = end_opt else {
+        return .Err(arg_err("mesh weight offset overflow"))
+    }
+    if at > bytes.len() || end > bytes.len() {
+        return .Err(arg_err("truncated vertex weights"))
+    }
+    return .Ok([bytes[at], bytes[at + 1u64], bytes[at + 2u64], bytes[at + 3u64]])
+}
+
+priv fn arg_scalar8(bytes: [u8], at: u64) -> Result<[u8; 8], ba_core.Error> {
+    let end_opt = ba_blend.bl_checked_add(at, 8u64)
+    let .Some(end) = end_opt else {
+        return .Err(arg_err("mesh weight offset overflow"))
+    }
+    if at > bytes.len() || end > bytes.len() {
+        return .Err(arg_err("truncated vertex weights"))
+    }
+    return .Ok([
+        bytes[at],
+        bytes[at + 1u64],
+        bytes[at + 2u64],
+        bytes[at + 3u64],
+        bytes[at + 4u64],
+        bytes[at + 5u64],
+        bytes[at + 6u64],
+        bytes[at + 7u64],
+    ])
+}
+
+/// Vertex weights of a legacy mesh whose dvert pointer sits in the Mesh
+/// block instead of a CustomData layer.
+priv fn arg_legacy_weights(
+    data: ba_blend.Value,
+    count: u64,
+) -> Result<Vec<Vec<(u32, f32)>>, ba_core.Error> {
+    let .Some(bytes) = data.data_bytes("dvert") else {
+        let empty = Vec.new<Vec<(u32, f32)>>()
+        let z: u64 = 0u64
+        while z < count {
+            empty.push(Vec.new<(u32, f32)>())
+            z += 1u64
+        }
+        return .Ok(empty)
+    }
+    let header = data.file.header
+    let endian = header.endian
+    let pointer = header.pointer_size
+    let stride_opt = ba_blend.bl_checked_add(pointer, 8u64)
+    let .Some(stride) = stride_opt else {
+        return .Err(arg_err("mesh weight stride"))
+    }
+    let need_opt = ba_blend.bl_checked_mul(count, stride)
+    let .Some(need) = need_opt else {
+        return .Err(arg_err("mesh weight size"))
+    }
+    if bytes.len() < need {
+        return .Err(arg_err("truncated vertex weights"))
+    }
+    let weights = Vec.with_capacity<Vec<(u32, f32)>>(count)
+    let vertex: u64 = 0u64
+    while vertex < count {
+        let base_opt = ba_blend.bl_checked_mul(vertex, stride)
+        let .Some(base) = base_opt else {
+            return .Err(arg_err("mesh weight offset overflow"))
+        }
+        let dw = if pointer == 4u64 {
+            let raw = ba_blend.Endian.u32(endian, arg_scalar4(bytes, base)?)
+            raw.to_u64()
+        } else if pointer == 8u64 {
+            ba_blend.Endian.u64(endian, arg_scalar8(bytes, base)?)
+        } else {
+            return .Err(arg_err("invalid pointer size"))
+        }
+        let tw_at_opt = ba_blend.bl_checked_add(base, pointer)
+        let .Some(tw_at) = tw_at_opt else {
+            return .Err(arg_err("mesh weight offset overflow"))
+        }
+        let tw_raw = ba_blend.Endian.u32(endian, arg_scalar4(bytes, tw_at)?)
+        let totweight_i32 = arg_i64_to_i32_wrap(tw_raw.to_i64())
+        if totweight_i32 < 0i32 {
+            return .Err(arg_err("negative vertex weight count"))
+        }
+        let totweight = totweight_i32.to_u64()
+        if totweight == 0u64 {
+            weights.push(Vec.new<(u32, f32)>())
+            vertex += 1u64
+            continue
+        }
+        if dw == 0u64 {
+            return .Err(arg_err("missing vertex weights"))
+        }
+        let block_opt = ba_blend.Blend.local_data_raw(data.file, data.start, dw)
+        let .Some(block) = block_opt else {
+            return .Err(arg_err("missing vertex weights block"))
+        }
+        let payload = ba_blend.Blend.payload_raw(data.file, block)
+        let entry_need_opt = ba_blend.bl_checked_mul(totweight, 8u64)
+        let .Some(entry_need) = entry_need_opt else {
+            return .Err(arg_err("vertex weight size"))
+        }
+        if payload.len() < entry_need {
+            return .Err(arg_err("truncated vertex weights"))
+        }
+        let entries = Vec.with_capacity<(u32, f32)>(totweight)
+        let index: u64 = 0u64
+        while index < totweight {
+            let at_opt = ba_blend.bl_checked_mul(index, 8u64)
+            let .Some(at) = at_opt else {
+                return .Err(arg_err("vertex weight offset"))
+            }
+            let group = ba_blend.Endian.u32(endian, arg_scalar4(payload, at)?)
+            let weight = ba_blend.Endian.f32(endian, arg_scalar4(payload, at + 4u64)?)
+            entries.push((group, weight))
+            index += 1u64
+        }
+        weights.push(entries)
+        vertex += 1u64
+    }
+    return .Ok(weights)
+}
+
+priv fn arg_mapped_weight(map: [Option<u64>], group: u32) -> Option<u64> {
+    let index = group.to_u64()
+    if index < map.len() {
+        return map[index]
+    }
+    return .None
+}
+
+/// Resolve per-vertex group weights to the deforming bones of pose.
+priv fn arg_bone_weights(
+    pose: PosePlan,
+    groups: [str],
+    source: [Vec<(u32, f32)>],
+    count: u64,
+) -> Result<Vec<Vec<(u32, f32)>>, ba_core.Error> {
+    let names = PosePlan.names(pose)
+    let arm = PosePlan.armature(pose)
+    let map = Vec.with_capacity<Option<u64>>(groups.len())
+    for g in groups {
+        let entry: Option<u64> = .None
+        if names.lookup_str(g) is .Some(i) {
+            if (arm.bones[i].flag & (1 << 12)) == 0i32 {
+                entry = .Some(i)
+            }
+        }
+        map.push(entry)
+    }
+    let weights = Vec.with_capacity<Vec<(u32, f32)>>(count)
+    let vi: u64 = 0u64
+    while vi < source.len() {
+        let vertex = source[vi]
+        let mapped = Vec.with_capacity<(u32, f32)>(vertex.len())
+        for pair in vertex {
+            let group = pair.0
+            let w = pair.1
+            if !(std.f32.is_finite(w) && w >= 0.0f32) {
+                return .Err(arg_err("invalid vertex weight"))
+            }
+            if arg_mapped_weight(map, group) is .Some(i) {
+                mapped.push((i.to_u32(), w))
+            }
+        }
+        let sum: f32 = 0.0f32
+        let mi: u64 = 0u64
+        while mi < mapped.len() {
+            sum += mapped[mi].1
+            mi += 1u64
+        }
+        if !std.f32.is_finite(sum) {
+            return .Err(arg_err("vertex weight sum overflow"))
+        }
+        if sum <= 1e-4f32 {
+            mapped.clear()
+        }
+        weights.push(mapped)
+        vi += 1u64
+    }
+    while weights.len() < count {
+        weights.push(Vec.new<(u32, f32)>())
+    }
+    if weights.len() > count {
+        weights.truncate(count)
+    }
+    return .Ok(weights)
+}
+
+priv fn arg_near(x: f32, y: f32) -> bool {
+    return std.f32.abs(x - y) <= 1e-4f32 * std.f32.max(std.f32.abs(y), 1.0f32)
+}
+
+priv fn arg_near3(u: math.Vec3, v: math.Vec3) -> bool {
+    return arg_near(u.x, v.x) && arg_near(u.y, v.y) && arg_near(u.z, v.z)
+}
+
+priv fn arg_near4(u: math.Quat, v: math.Quat) -> bool {
+    return arg_near(u.x, v.x) && arg_near(u.y, v.y) && arg_near(u.z, v.z) && arg_near(u.w, v.w)
+}
+
+priv fn arg_same_channel(a: Transform, b: Transform) -> bool {
+    return a.rotation_mode == b.rotation_mode
+        && arg_near3(a.location, b.location)
+        && arg_near3(a.rotation_euler, b.rotation_euler)
+        && arg_near4(a.rotation_quaternion, b.rotation_quaternion)
+        && arg_near3(a.axis, b.axis)
+        && arg_near(a.angle, b.angle)
+        && arg_near3(a.scale, b.scale)
+}
+
+priv fn arg_skin_read(
+    mut scope: arg_Scope,
+    object: ba_blend.Value,
+    armature: u64,
+    pose: PosePlan,
+    resolve: (ba_blend.Value) -> Result<ba_blend.Value, ba_core.Error> from { resolve },
+) -> Result<Skin, ba_core.Error> {
+    let modifier: Option<ba_blend.Value> = .None
+    for m in object.list("modifiers") {
+        if m.ty_eq("ArmatureModifierData") {
+            if m.follow("object") is .Some(target) {
+                let resolved = resolve(target)?
+                let target_id = arg_scope_id(mut scope, resolved)
+                if target_id == armature {
+                    modifier = .Some(m)
+                    break
+                }
+            }
+        }
+    }
+    let .Some(modifier) = modifier else {
+        return .Err(arg_err("no matching armature modifier"))
+    }
+    let flags = modifier.int("deformflag")
+    if (flags & 1i64) == 0i64 {
+        return .Err(arg_err("armature requires vertex groups"))
+    }
+    let .Some(mesh_data_raw) = object.follow("data") else {
+        return .Err(arg_err("missing skinned mesh"))
+    }
+    let data = resolve(mesh_data_raw)?
+    let mesh = match ba_blend.Blend.mesh(data.file, data.old) {
+        .Ok(v) => v
+        .Err(e) => return .Err(ba_core.from_blend(e))
+    }
+    let invert_raw = flags & ARM_DEF_INVERT_VGROUP.to_i64()
+    let mask = modifier_mask(
+        mesh,
+        modifier.string("defgrp_name"),
+        invert_raw != 0i64,
+    )?
+    let groups = arg_group_names(object, mesh)
+    let source_weights: Vec<Vec<(u32, f32)>> = if mesh.weights.len() == mesh.positions.len()
+        && mesh.weights.len() != 0u64 {
+        mesh.weights.clone()
+    } else if mesh.positions.len() == 0u64 {
+        Vec.new<Vec<(u32, f32)>>()
+    } else {
+        arg_legacy_weights(data, mesh.positions.len())?
+    }
+    let weights = arg_bone_weights(pose, groups, source_weights, mesh.positions.len())?
+    let keys: Option<ba_blend.ShapeKeys> = .None
+    let animation: Option<ba_blend.AnimData> = .None
+    if data.ptr("key") != 0u64 {
+        let .Some(key_raw) = data.follow("key") else {
+            return .Err(arg_err("missing linked shape key"))
+        }
+        let key = resolve(key_raw)?
+        keys = shape_keys(key)?
+        animation = arg_scope_animation(mut scope, key, resolve)?
+    }
+    let basis = Vec.new<math.Vec3>()
+    let deltas = Vec.new<Vec<math.Vec3>>()
+    if keys is .Some(_) {
+        let k_snap = match keys.clone() {
+            .Some(v) => v
+            .None => ba_blend.ShapeKeys {
+                old: 0u64
+                name: ""
+                relative: false
+                time: 0.0f32
+                basis: 0u64
+                blocks: Vec.new<ba_blend.KeyBlock>()
+            }
+        }
+        let shapes = prepare(k_snap, mesh)?
+        let k_orig = match keys.clone() {
+            .Some(v) => v
+            .None => ba_blend.ShapeKeys {
+                old: 0u64
+                name: ""
+                relative: false
+                time: 0.0f32
+                basis: 0u64
+                blocks: Vec.new<ba_blend.KeyBlock>()
+            }
+        }
+        let bi: u64 = 0u64
+        while bi < k_orig.blocks.len() {
+            k_orig.blocks[bi].positions = Vec.new<[f32; 3]>()
+            bi += 1u64
+        }
+        keys = .Some(k_orig)
+        basis = shapes.basis.clone()
+        deltas = shapes.deltas.clone()
+    } else {
+        for p in mesh.positions {
+            basis.push(math.Vec3.new(p[0], p[1], p[2]))
+        }
+    }
+    let indices = arg_indices(mesh.corner_verts)?
+    let face_offsets: Vec<u32> = if mesh.face_offsets.len() == 0u64
+        && mesh.corner_verts.len() == 0u64 {
+        let single = Vec.with_capacity<u32>(1u64)
+        single.push(0u32)
+        single
+    } else {
+        arg_indices(mesh.face_offsets)?
+    }
+    let name = object.id_name().clone()
+    let object_id = arg_scope_id(mut scope, object)
+    return .Ok(Skin {
+        name: name
+        basis: basis
+        deltas: deltas
+        indices: indices
+        face_offsets: face_offsets
+        weights: weights
+        dual_quaternion: (flags & 4i64) != 0i64
+        mask: mask
+        bind: math.Mat4.IDENTITY
+        object: object_id
+        keys: keys
+        animation: animation
+    })
+}
+
+priv fn arg_skin_coefficients(
+    skin: Skin,
+    actions: [ba_blend.Action],
+    stacks: Stacks,
+    frame: f32,
+) -> Result<Vec<f32>, ba_core.Error> {
+    if skin.keys is .None {
+        return .Ok(Vec.new<f32>())
+    }
+    let keys = match skin.keys.clone() {
+        .Some(v) => v
+        .None => ba_blend.ShapeKeys {
+            old: 0u64
+            name: ""
+            relative: false
+            time: 0.0f32
+            basis: 0u64
+            blocks: Vec.new<ba_blend.KeyBlock>()
+        }
+    }
+    let weights = Vec.with_capacity<f32>(keys.blocks.len())
+    let bi: u64 = 0u64
+    while bi < keys.blocks.len() {
+        weights.push(keys.blocks[bi].value)
+        bi += 1u64
+    }
+    let time = keys.time
+    if skin.animation is .Some(_) {
+        let data = match skin.animation.clone() {
+            .Some(v) => v
+            .None => ba_blend.AnimData {}
+        }
+        let values = evaluate_with(
+            data,
+            actions,
+            frame,
+            arg_values_new(),
+            stacks,
+        )?
+        apply_shapes(values, keys, mut weights, mut time)?
+    }
+    return coefficients(keys, weights, time)
+}
+
+pub struct Rig {
+    priv external: arg_Sources
+    priv id: u64
+    priv pose: PosePlan
+    priv objects: Vec<arg_Object>
+    priv drivers: Option<Drivers>
+    priv actions: Vec<ba_blend.Action>
+    priv stacks: Stacks
+    priv dense: Option<DensePose>
+    priv segments: Segments
+    priv skins: Vec<Skin>
+    priv saved_frame: Option<f32>
+    priv drivers_failed: bool
+}
+
+pub struct SkinFrame {
+    /// Bone deformations are blended in armature space, as in Blender,
+    /// before transforming the result back to mesh space.
+    pub to_armature: math.Mat4 = math.Mat4.IDENTITY
+    pub to_mesh: math.Mat4 = math.Mat4.IDENTITY
+    pub palette: Vec<math.Mat4> = []
+    pub coefficients: Vec<f32> = []
+}
+
+pub struct Frame {
+    pub world: math.Mat4 = math.Mat4.IDENTITY
+    /// Matrices indexed like Rig.pose().armature().bones, in armature space.
+    pub bones: Vec<math.Mat4> = []
+    pub skins: Vec<SkinFrame> = []
+}
+
+priv fn arg_find_local_object(file: ba_blend.Blend, name: str) -> Option<ba_blend.Value> from { file } {
+    let obs = ba_blend.Blend.ids(file, "OB")
+    let best: Option<ba_blend.Value> = .None
+    let best_key = true
+    let i: u64 = 0u64
+    while i < obs.len() {
+        let o = obs[i]
+        if o.id_name() == name {
+            let key = o.ptr("id.lib") != 0u64
+            if best is .None {
+                best = .Some(o)
+                best_key = key
+            } else if !key && best_key {
+                best = .Some(o)
+                best_key = key
+            }
+        }
+        i += 1u64
+    }
+    return best
+}
+
+priv fn arg_find_linked_object(file: ba_blend.Blend, name: str) -> Option<ba_blend.Value> from { file } {
+    let linked = ba_blend.Blend.linked_ids(file)
+    let i: u64 = 0u64
+    while i < linked.len() {
+        let id = linked[i]
+        if id.code == "OB" && id.name == name {
+            return ba_blend.Blend.get(file, id.old)
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+priv fn arg_find_object(
+    file: ba_blend.Blend,
+    name: str,
+) -> Result<ba_blend.Value, ba_core.Error> from { file } {
+    let raw_opt: Option<ba_blend.Value> = .None
+    if arg_find_local_object(file, name) is .Some(v) {
+        raw_opt = .Some(v)
+    }
+    if raw_opt is .None {
+        if arg_find_linked_object(file, name) is .Some(v) {
+            raw_opt = .Some(v)
+        }
+    }
+    let .Some(raw) = raw_opt else {
+        return .Err(arg_err("missing object ${name}"))
+    }
+    return .Ok(raw)
+}
+
+priv fn arg_find_objects(
+    file: ba_blend.Blend,
+    names: [str],
+) -> Result<Vec<ba_blend.Value>, ba_core.Error> from { file } {
+    let out = Vec.with_capacity<ba_blend.Value>(names.len())
+    let i: u64 = 0u64
+    while i < names.len() {
+        let v = arg_find_object(file, names[i])?
+        out.push(v)
+        i += 1u64
+    }
+    return .Ok(out)
+}
+
+priv fn arg_values_at_olds(
+    file: ba_blend.Blend,
+    olds: [u64],
+) -> Result<Vec<ba_blend.Value>, ba_core.Error> from { file } {
+    let out = Vec.with_capacity<ba_blend.Value>(olds.len())
+    let i: u64 = 0u64
+    while i < olds.len() {
+        match ba_blend.Blend.get(file, olds[i]) {
+            .Some(v) => out.push(v)
+            .None => return .Err(arg_err("missing target ID"))
+        }
+        i += 1u64
+    }
+    return .Ok(out)
+}
+
+priv struct arg_Object {
+    id: u64
+    parent: u64
+    parent_inverse: math.Mat4
+    base: Transform
+    delta: Transform
+    animation: Option<ba_blend.AnimData>
+    drivers: Option<Drivers>
+    drivers_failed: bool
+}
+
+priv struct arg_Bound {
+    pose: PosePlan
+    external: arg_Sources
+    target_olds: Vec<u64>
+}
+
+priv fn arg_bind_attempt(
+    mut scope: arg_Scope,
+    owner: ba_blend.Value,
+    source_in: ba_blend.Pose,
+    armature: ba_blend.Armature,
+    id: u64,
+    saved: Option<Saved>,
+    resolve: (ba_blend.Value) -> Result<ba_blend.Value, ba_core.Error> from { resolve },
+    allow_external: bool,
+) -> Result<arg_Bound, ba_core.Error> needs { ba_core.CoreOs } {
+    let source = source_in.clone()
+    let decoded_t = transform_constraint_decode_pose(owner, source)?
+    let transforms = Vec.with_capacity<Vec<Option<TransformConstraint>>>(decoded_t.len())
+    let ci: u64 = 0u64
+    while ci < decoded_t.len() && ci < source.channels.len() {
+        let row = decoded_t[ci].clone()
+        let chan_len = source.channels[ci].constraints.len()
+        let out_row = Vec.with_capacity<Option<TransformConstraint>>(chan_len)
+        let cj: u64 = 0u64
+        while cj < row.len() && cj < chan_len {
+            let item_opt = row[cj].clone()
+            if item_opt is .Some(item) {
+                source.channels[ci].constraints[cj].target = item.target
+                source.channels[ci].constraints[cj].subtarget = item.subtarget.clone()
+                out_row.push(.Some(item.transform.clone()))
+            } else {
+                out_row.push(.None)
+            }
+            cj += 1u64
+        }
+        transforms.push(out_row)
+        ci += 1u64
+    }
+    let decoded_s = stretch_to_decode_pose(owner, source)?
+    let stretches = Vec.with_capacity<Vec<Option<StretchTo>>>(decoded_s.len())
+    let si: u64 = 0u64
+    while si < decoded_s.len() && si < source.channels.len() {
+        let row = decoded_s[si].clone()
+        let chan_len = source.channels[si].constraints.len()
+        let out_row = Vec.with_capacity<Option<StretchTo>>(chan_len)
+        let sj: u64 = 0u64
+        while sj < row.len() && sj < chan_len {
+            let item_opt = row[sj].clone()
+            if item_opt is .Some(item) {
+                source.channels[si].constraints[sj].target = item.target
+                source.channels[si].constraints[sj].subtarget = item.subtarget.clone()
+                out_row.push(.Some(item.stretch))
+            } else {
+                out_row.push(.None)
+            }
+            sj += 1u64
+        }
+        stretches.push(out_row)
+        si += 1u64
+    }
+    let constraint_actions = Vec.new<ba_blend.Action>()
+    let decoded_r = rig_constraint_decode_pose(owner, source, resolve, mut constraint_actions)?
+    let extras = Vec.with_capacity<Vec<Option<RigConstraintData>>>(decoded_r.len())
+    let ri: u64 = 0u64
+    while ri < decoded_r.len() && ri < source.channels.len() {
+        let row = decoded_r[ri].clone()
+        let chan_len = source.channels[ri].constraints.len()
+        let out_row = Vec.with_capacity<Option<RigConstraintData>>(chan_len)
+        let rj: u64 = 0u64
+        while rj < row.len() && rj < chan_len {
+            let item_opt = row[rj].clone()
+            if item_opt is .Some(item) {
+                source.channels[ri].constraints[rj].target = item.target
+                source.channels[ri].constraints[rj].subtarget = item.subtarget.clone()
+                out_row.push(.Some(item.data.clone()))
+            } else {
+                out_row.push(.None)
+            }
+            rj += 1u64
+        }
+        extras.push(out_row)
+        ri += 1u64
+    }
+    let target_olds = Vec.new<u64>()
+    let external = arg_Sources.default()
+    let oci: u64 = 0u64
+    while oci < source.channels.len() {
+        let ocj: u64 = 0u64
+        while ocj < source.channels[oci].constraints.len() {
+            let c = source.channels[oci].constraints[ocj].clone()
+            if (c.flags & 516i32) != 0i32 {
+                ocj += 1u64
+                continue
+            }
+            if c.target != 0u64 && c.subtarget.len() != 0u64 && allow_external {
+                let .Some(raw_target) = owner.file.get(c.target) else {
+                    return .Err(arg_err("missing target ID"))
+                }
+                let obj = resolve(raw_target)?
+                let target = arg_scope_id(mut scope, obj)
+                if target != id {
+                    let c_tmp = c.clone()
+                    c_tmp.target = target
+                    arg_Sources.bind(mut external, obj, mut c_tmp, resolve)?
+                    source.channels[oci].constraints[ocj] = c_tmp
+                    ocj += 1u64
+                    continue
+                }
+            }
+            if c.target != 0u64 {
+                let .Some(raw_target) = owner.file.get(c.target) else {
+                    return .Err(arg_err("missing target ID"))
+                }
+                let obj = resolve(raw_target)?
+                source.channels[oci].constraints[ocj].target = arg_scope_id(mut scope, obj)
+                target_olds.push(c.target)
+            }
+            if c.pole_target != 0u64 {
+                let .Some(raw_pole) = owner.file.get(c.pole_target) else {
+                    return .Err(arg_err("missing target ID"))
+                }
+                let obj = resolve(raw_pole)?
+                source.channels[oci].constraints[ocj].pole_target = arg_scope_id(mut scope, obj)
+                target_olds.push(c.pole_target)
+            }
+            ocj += 1u64
+        }
+        oci += 1u64
+    }
+    let extras_struct = Extras { data: extras, actions: constraint_actions }
+    let pose = PosePlan.new_with_decoded(
+        armature,
+        id,
+        source,
+        transforms,
+        stretches,
+        .Some(extras_struct),
+        saved,
+    )?
+    return .Ok(arg_Bound { pose: pose, external: external, target_olds: target_olds })
+}
+
+priv fn arg_linked_resolve(
+    value: ba_blend.Value,
+    graph: ba_blend.LinkedGraph,
+    files: [ba_blend.Blend],
+    source: ba_blend.Blend,
+    overrides: Map<ba_core.U64Pair, Option<u64>>,
+) -> Result<ba_blend.Value, ba_core.Error> from { files, source } {
+    let file_idx_opt = arg_file_index(files, value.file)
+    let .Some(file_idx) = file_idx_opt else {
+        return .Err(arg_err("unknown source library"))
+    }
+    let from: u64 = 0u64
+    let old: u64 = 0u64
+    if value.ty_eq("ID") {
+        let id_opt = ba_blend.LinkedGraph.id(graph, file_idx, value.old)
+        let .Some(id_info) = id_opt else {
+            return .Err(arg_err("unresolved rig data link"))
+        }
+        let loc_opt = id_info.original.clone()
+        let .Some(loc) = loc_opt else {
+            return .Err(arg_err("unresolved rig data link"))
+        }
+        from = loc.file
+        old = loc.old
+    } else {
+        from = file_idx
+        old = value.old
+    }
+    let key = arg_u64_pair(from, old)
+    let cand_opt = overrides.lookup(key)
+    if cand_opt is .Some(candidate) {
+        let .Some(local_old) = candidate else {
+            return .Err(arg_err("ambiguous linked rig override"))
+        }
+        let lv_opt = ba_blend.Blend.get(source, local_old)
+        let .Some(lv) = lv_opt else {
+            return .Err(arg_err("missing local override"))
+        }
+        if !lv.ty_eq("ID") {
+            return .Ok(lv)
+        }
+        return .Err(arg_err("missing local override"))
+    }
+    if from >= files.len() {
+        return .Err(arg_err("missing linked data"))
+    }
+    let target_opt = ba_blend.Blend.get(files[from], old)
+    let .Some(target) = target_opt else {
+        return .Err(arg_err("missing linked data"))
+    }
+    if target.id_name() != value.id_name() {
+        return .Err(arg_err("linked data mismatch"))
+    }
+    return .Ok(target)
+}
+
+priv fn arg_bind_ready(
+    mut scope: arg_Scope,
+    owner: ba_blend.Value,
+    source_in: ba_blend.Pose,
+    armature: ba_blend.Armature,
+    id: u64,
+    saved: Option<Saved>,
+    resolve: (ba_blend.Value) -> Result<ba_blend.Value, ba_core.Error> from { resolve },
+    allow_external: bool,
+) -> Result<arg_Bound, ba_core.Error> needs { ba_core.CoreOs } {
+    match arg_bind_attempt(
+        mut scope,
+        owner,
+        source_in,
+        armature,
+        id,
+        saved,
+        resolve,
+        allow_external,
+    ) {
+        .Ok(b) => return .Ok(b)
+        .Err(error) => {
+            if saved is .Some(saved_val) {
+                match PosePlan.from_saved(
+                    armature,
+                    source_in,
+                    saved_val,
+                ) {
+                    .Ok(saved_pose) => return .Ok(arg_Bound {
+                        pose: saved_pose,
+                        external: arg_Sources.default(),
+                        target_olds: Vec.new<u64>(),
+                    })
+                    .Err(e) => return .Err(arg_err("${error.message}: ${e.message}"))
+                }
+            }
+            return .Err(error)
+        }
+    }
+}
+
+/// Bind the named armature and skinned objects. Object parents and constraint
+/// targets are included transitively. No source bytes are retained.
+pub fn Rig.read(
+    file: ba_blend.Blend,
+    name: str,
+    meshes: [str],
+) -> Result<Rig, ba_core.Error> needs { ba_core.CoreOs } {
+    return Rig.bind_resolved(file, name, meshes, { v =>
+        match file.resolve_raw(v.start, v.old) {
+            .Some(b) => match ba_blend.Value.from_raw(file, b, 0u64) {
+                .Some(rv) => .Ok(rv)
+                .None => .Err(arg_err("missing rig record"))
+            }
+            .None => match file.get(v.old) {
+                .Some(rv) => .Ok(rv)
+                .None => .Err(arg_err("missing rig record"))
+            }
+        }
+    }, true)
+}
+
+/// Resolve a root object's file and follow its data links. files must be
+/// indexed by the graph's FileIds. A local override owns the pose and
+/// animation; its linked armature can live in a different library.
+pub fn Rig.read_linked(
+    graph: ba_blend.LinkedGraph,
+    files: [ba_blend.Blend],
+    name: str,
+    meshes: [str],
+) -> Result<Rig, ba_core.Error> needs { ba_core.CoreOs } {
+    let .Some(original_id) = ba_blend.LinkedGraph.find_id_by_name(graph, 0u64, "OB", name) else {
+        return .Err(arg_err("unresolved rig object"))
+    }
+    let .Some(original) = original_id.original.clone() else {
+        return .Err(arg_err("unresolved rig object"))
+    }
+    if original.file >= files.len() {
+        return .Err(arg_err("missing rig library"))
+    }
+    let source = files[original.file]
+    let .Some(object) = ba_blend.Blend.get(source, original.old) else {
+        return .Err(arg_err("missing rig ID"))
+    }
+    if !(object.ty_eq("Object") && object.id_name() == name) {
+        return .Err(arg_err("rig library mismatch"))
+    }
+    let root: Option<u64> = .None
+    if ba_blend.LinkedGraph.id(graph, original.file, original.old) is .Some(id_info) {
+        let ov_opt = id_info.override_library.clone()
+        if ov_opt is .Some(over) {
+            root = .Some(over.hierarchy_root.pointer)
+        }
+    }
+    let overrides = Map.new<ba_core.U64Pair, Option<u64>>()
+    for local in ba_blend.LinkedGraph.local_overrides(graph, original.file) {
+        let over_opt = local.override_library.clone()
+        if over_opt is .Some(over) {
+            if root != .Some(over.hierarchy_root.pointer) {
+                continue
+            }
+            let ref_opt = over.reference.original.clone()
+            if ref_opt is .Some(reference) {
+                let key = arg_u64_pair(reference.file, reference.old)
+                if overrides.contains(key) {
+                    overrides.insert(key, .None)
+                } else {
+                    overrides.insert(key, .Some(local.old))
+                }
+            }
+        }
+    }
+    return Rig.read_resolved(source, name, meshes, { value =>
+        arg_linked_resolve(value, graph, files, source, overrides)
+    })
+}
+
+/// Bind local overrides to linked armature, mesh and action datablocks.
+/// Resolve ID placeholders to their source values; preserve full local
+/// objects (including local override channels and parenting).
+pub fn Rig.read_resolved(
+    file: ba_blend.Blend,
+    name: str,
+    meshes: [str],
+    resolve: (ba_blend.Value) -> Result<ba_blend.Value, ba_core.Error> from { resolve },
+) -> Result<Rig, ba_core.Error> needs { ba_core.CoreOs } {
+    return Rig.bind_resolved(file, name, meshes, resolve, true)
+}
+
+pub fn Rig.bind_resolved(
+    file: ba_blend.Blend,
+    name: str,
+    meshes: [str],
+    resolve: (ba_blend.Value) -> Result<ba_blend.Value, ba_core.Error> from { resolve },
+    allow_external: bool,
+) -> Result<Rig, ba_core.Error> needs { ba_core.CoreOs } {
+    let scope = arg_scope_default()
+    let owner_raw = arg_find_object(file, name)?
+    let owner = resolve(owner_raw)?
+    let id = arg_scope_id(mut scope, owner)
+    let .Some(data_raw) = owner.follow("data") else {
+        return .Err(arg_err("missing armature ID"))
+    }
+    let data = resolve(data_raw)?
+    let armature: Option<ba_blend.Armature> = .None
+    let armatures = ba_blend.Blend.armatures(data.file)
+    let ai: u64 = 0u64
+    while ai < armatures.len() {
+        if armatures[ai].old == data.old {
+            armature = .Some(armatures[ai].clone())
+            break
+        }
+        ai += 1u64
+    }
+    let .Some(armature_val) = armature else {
+        return .Err(arg_err("missing armature data"))
+    }
+    let .Some(source_pose) = pose(owner)? else {
+        return .Err(arg_err("missing pose"))
+    }
+    let saved_read = Saved.read(owner, source_pose, { old =>
+        let v_opt = ba_blend.Blend.get(owner.file, old)
+        match v_opt {
+            .None => false
+            .Some(v0) => match resolve(v0) {
+                .Ok(v) => arg_blend_bytes_eq(v.file.bytes, owner.file.bytes) && v.old == owner.old
+                .Err(_e) => false
+            }
+        }
+    })
+    let saved_opt: Option<Saved> = .None
+    match saved_read {
+        .Ok(v) => saved_opt = .Some(v)
+        .Err(_e) => saved_opt = .None
+    }
+    let ready = arg_bind_ready(
+        mut scope,
+        owner,
+        source_pose,
+        armature_val,
+        id,
+        saved_opt,
+        resolve,
+        allow_external,
+    )?
+    let pose_plan = ready.pose
+    let external = ready.external
+    let target_olds = ready.target_olds
+    let required = Vec.new<ba_blend.Value>()
+    required.push(owner)
+    let target_raws = arg_values_at_olds(owner.file, target_olds)?
+    let toi2: u64 = 0u64
+    while toi2 < target_raws.len() {
+        let obj = resolve(target_raws[toi2])?
+        required.push(obj)
+        toi2 += 1u64
+    }
+    let skins = Vec.new<Skin>()
+    let mesh_raws = arg_find_objects(file, meshes)?
+    let mi: u64 = 0u64
+    while mi < mesh_raws.len() {
+        let mesh_name = meshes[mi]
+        let obj = resolve(mesh_raws[mi])?
+        required.push(obj)
+        let skin_res = arg_skin_read(mut scope, obj, id, pose_plan, resolve)
+        match skin_res {
+            .Ok(s) => skins.push(s)
+            .Err(e) => return .Err(arg_err("binding ${mesh_name}: ${e.message}"))
+        }
+        mi += 1u64
+    }
+    let objects = Vec.new<arg_Object>()
+    let done = Set.new<u64>()
+    for required_object in required {
+        let current: Option<ba_blend.Value> = .Some(required_object)
+        let path = Vec.new<arg_Object>()
+        while current is .Some(v) {
+            let object_id = arg_scope_id(mut scope, v)
+            if done.contains(object_id) {
+                break
+            }
+            if !v.ty_eq("Object") {
+                return .Err(arg_err("expected object parent or target"))
+            }
+            let cyclic_parent = false
+            let pi: u64 = 0u64
+            while pi < path.len() {
+                if path[pi].id == object_id {
+                    cyclic_parent = true
+                }
+                pi += 1u64
+            }
+            if cyclic_parent {
+                return .Err(arg_err("cyclic object parenting"))
+            }
+            if v.ptr("parent") == 0u64 {
+                current = .None
+            } else {
+                let .Some(parent_raw) = v.follow("parent") else {
+                    return .Err(arg_err("missing parent"))
+                }
+                let parent_resolved = resolve(parent_raw)?
+                current = .Some(parent_resolved)
+            }
+            let drivers_failed = false
+            let drivers_opt: Option<Drivers> = .None
+            if object_id != id {
+                let dr_res = Drivers.read(v)
+                match dr_res {
+                    .Ok(d) => drivers_opt = .Some(d)
+                    .Err(_e) => {
+                        drivers_failed = true
+                        drivers_opt = .None
+                    }
+                }
+            }
+            let parent_id: u64 = 0u64
+            if current is .Some(parent) {
+                parent_id = arg_scope_id(mut scope, parent)
+            }
+            let parent_inverse = ba_core.mat4_from_cols16(v.floats16("parentinv"))
+            let base = arg_transform(v, false)
+            let delta = arg_transform(v, true)
+            let animation = arg_scope_animation(mut scope, v, resolve)?
+            path.push(arg_Object {
+                id: object_id
+                parent: parent_id
+                parent_inverse: parent_inverse
+                base: base
+                delta: delta
+                animation: animation
+                drivers: drivers_opt
+                drivers_failed: drivers_failed
+            })
+        }
+        let rpi = path.len()
+        while rpi > 0u64 {
+            rpi -= 1u64
+            let obj = path[rpi].clone()
+            done.insert(obj.id)
+            objects.push(obj)
+        }
+    }
+    let actions = scope.actions.clone()
+    let stacks = scope.stacks.clone()
+    let drivers: Option<Drivers> = .None
+    let owner_drivers_failed = false
+    let dres = Drivers.read(owner)
+    match dres {
+        .Ok(d) => drivers = .Some(d)
+        .Err(e) => {
+            if PosePlan.saved_only(pose_plan) {
+                drivers = .None
+                owner_drivers_failed = true
+            } else {
+                return .Err(e)
+            }
+        }
+    }
+    let dense: Option<DensePose> = .None
+    let stacks_empty = Stacks.len(stacks) == 0u64
+    let drivers_ok = if drivers is .Some(d) {
+        !Drivers.reads_animation(d)
+    } else {
+        true
+    }
+    if stacks_empty && drivers_ok {
+        let oi: u64 = 0u64
+        while oi < objects.len() {
+            if objects[oi].id == id {
+                if objects[oi].animation is .Some(_) {
+                    let anim_data = match objects[oi].animation.clone() {
+                        .Some(v) => v
+                        .None => ba_blend.AnimData {}
+                    }
+                    dense = DensePose.bind(anim_data, actions, pose_plan)
+                }
+                break
+            }
+            oi += 1u64
+        }
+    }
+    let segments = Segments.new(PosePlan.armature(pose_plan), data, owner)?
+    if Segments.enabled(segments) {
+        let world = Map.new<u64, math.Mat4>()
+        let oi: u64 = 0u64
+        while oi < objects.len() {
+            let obj = objects[oi].clone()
+            let local = arg_object_local(obj, arg_values_new())?
+            let w = if obj.parent == 0u64 {
+                local
+            } else {
+                let .Some(parent_w) = world.lookup(obj.parent) else {
+                    return .Err(arg_err("missing bind parent"))
+                }
+                parent_w.mul(obj.parent_inverse).mul(local)
+            }
+            world.insert(obj.id, w)
+            oi += 1u64
+        }
+        let .Some(rig_mat) = world.lookup(id) else {
+            return .Err(arg_err("missing armature bind transform"))
+        }
+        if !(std.f32.abs(rig_mat.determinant()) > 1e-20f32) {
+            return .Err(arg_err("singular armature bind transform"))
+        }
+        let rig_inv = arg_m4_inverse_glam(rig_mat)
+        let si: u64 = 0u64
+        while si < skins.len() {
+            let .Some(mesh_mat) = world.lookup(skins[si].object) else {
+                return .Err(arg_err("missing skin bind transform"))
+            }
+            skins[si].bind = rig_inv.mul(mesh_mat)
+            let weights_tmp = skins[si].weights.clone()
+            let basis_tmp = skins[si].basis.clone()
+            Segments.split(
+                segments,
+                PosePlan.armature(pose_plan),
+                skins[si].bind,
+                basis_tmp,
+                mut weights_tmp,
+            )
+            skins[si].weights = weights_tmp
+            si += 1u64
+        }
+    }
+    let saved_frame: Option<f32> = .None
+    let globs = ba_blend.Blend.ids(file, "GLOB")
+    let scene_opt: Option<ba_blend.Value> = .None
+    if globs.len() != 0u64 {
+        let g = globs[0u64]
+        if g.follow("curscene") is .Some(scene) {
+            if scene.ty_eq("Scene") {
+                scene_opt = .Some(scene)
+            }
+        }
+    }
+    if scene_opt is .None {
+        let scs = ba_blend.Blend.ids(file, "SC")
+        if scs.len() != 0u64 {
+            scene_opt = .Some(scs[0u64])
+        }
+    }
+    if scene_opt is .Some(scene) {
+        let cfra = arg_i64_to_i32_wrap(scene.int("r.cfra"))
+        saved_frame = .Some(cfra.to_f32() + scene.float("r.subframe"))
+    }
+    let drivers_failed = owner_drivers_failed
+    let di: u64 = 0u64
+    while di < objects.len() {
+        if objects[di].drivers_failed {
+            drivers_failed = true
+        }
+        di += 1u64
+    }
+    return .Ok(Rig {
+        external: external
+        id: id
+        pose: pose_plan
+        objects: objects
+        drivers: drivers
+        actions: actions
+        stacks: stacks
+        dense: dense
+        segments: segments
+        skins: skins
+        saved_frame: saved_frame
+        drivers_failed: drivers_failed
+    })
+}
+
+/// Whether a driver of the armature or an object it reaches could not
+/// be read.
+pub fn Rig.drivers_unsupported(r: Rig) -> bool {
+    return r.drivers_failed
+}
+
+pub fn Rig.pose(r: Rig) -> view PosePlan from { r } {
+    return r.pose
+}
+
+/// Palette order includes deformation rings for segmented bones.
+pub fn Rig.palette_rest(r: Rig) -> [math.Mat4] from { r } {
+    return Segments.rest(r.segments)
+}
+
+pub fn Rig.skins(r: Rig) -> [Skin] from { r } {
+    return r.skins
+}
+
+/// Palette weights for vertices that are not the bound mesh of skin
+/// index but are deformed like it: groups resolve to deforming bones
+/// and segmented bones split at positions, as the skin's own weights.
+pub fn Rig.bind_weights(
+    r: Rig,
+    index: u64,
+    groups: [str],
+    weights: [Vec<(u32, f32)>],
+    positions: [math.Vec3],
+) -> Result<Vec<Vec<(u32, f32)>>, ba_core.Error> {
+    let .Some(skin) = r.skins.get_view(index) else {
+        return .Err(arg_err("missing skin"))
+    }
+    if !(weights.len() <= positions.len()) {
+        return .Err(arg_err("vertex weight count"))
+    }
+    let out = arg_bone_weights(r.pose, groups, weights, positions.len())?
+    if Segments.enabled(r.segments) {
+        Segments.split(
+            r.segments,
+            PosePlan.armature(r.pose),
+            skin.bind,
+            positions,
+            mut out,
+        )
+    }
+    return .Ok(out)
+}
+
+pub fn Rig.evaluate(r: Rig, frame: f32) -> Result<Frame, ba_core.Error> needs { ba_core.CoreOs } {
+    let rotations = Vec.new<(u64, math.Quat)>()
+    return Rig.evaluate_pose(r, frame, rotations)
+}
+
+priv fn arg_quat_is_normalized(q: math.Quat) -> bool {
+    return std.f32.abs(math.Quat.length_sq(q) - 1.0f32) <= 2e-4f32
+}
+
+/// Local quaternion overrides are applied after action sampling and before constraints.
+pub fn Rig.evaluate_pose(
+    r: Rig,
+    frame: f32,
+    rotations: [(u64, math.Quat)],
+) -> Result<Frame, ba_core.Error> needs { ba_core.CoreOs } {
+    if !std.f32.is_finite(frame) {
+        return .Err(arg_err("invalid frame"))
+    }
+    let objects = Map.with_capacity<u64, ObjectSpace>(r.objects.len())
+    let rig_values = arg_values_new()
+    let channels = PosePlan.channels(r.pose).to_vec()
+    let oi: u64 = 0u64
+    while oi < r.objects.len() {
+        let obj_id = r.objects[oi].id
+        let parent_id = r.objects[oi].parent
+        let dense_hit = false
+        if obj_id == r.id {
+            if r.dense is .Some(d) {
+                if DensePose.sample(d, frame, mut channels) {
+                    dense_hit = true
+                }
+            }
+        }
+        let values = if dense_hit {
+            arg_values_new()
+        } else {
+            if r.objects[oi].animation is .Some(_) {
+                let anim_data = match r.objects[oi].animation.clone() {
+                    .Some(v) => v
+                    .None => ba_blend.AnimData {}
+                }
+                evaluate_with(
+                    anim_data,
+                    r.actions,
+                    frame,
+                    arg_values_new(),
+                    r.stacks,
+                )?
+            } else {
+                arg_values_new()
+            }
+        }
+        if obj_id == r.id {
+            if r.drivers is .Some(drv) {
+                if Drivers.needs_pose(drv) {
+                    apply_pose(values, PosePlan.names(r.pose), mut channels)?
+                }
+                if Drivers.needs_pose(drv) {
+                    let pose_ctx: Option<(PosePlan, [Transform])> = .Some((r.pose.clone(), channels.view_of()))
+                    Drivers.evaluate_with_pose(drv, frame, mut values, pose_ctx)?
+                } else {
+                    Drivers.evaluate(drv, frame, mut values)?
+                }
+                apply_pose(values, PosePlan.names(r.pose), mut channels)?
+            }
+        } else if r.objects[oi].drivers is .Some(drv) {
+            Drivers.evaluate(drv, frame, mut values)?
+        }
+        let local = arg_object_local(r.objects[oi], values)?
+        if obj_id == r.id {
+            rig_values = values
+        }
+        let world = if parent_id == 0u64 {
+            local
+        } else {
+            let .Some(parent_obj) = objects.lookup(parent_id) else {
+                return .Err(arg_err("missing parent"))
+            }
+            parent_obj.world.mul(r.objects[oi].parent_inverse).mul(local)
+        }
+        if !math.Mat4.is_finite(world) {
+            return .Err(arg_err("invalid object transform"))
+        }
+        let local_space = if parent_id == 0u64 {
+            let axes = math.Mat3.from_cols(
+                local.x_axis.truncate().normalize_or_zero(),
+                local.y_axis.truncate().normalize_or_zero(),
+                local.z_axis.truncate().normalize_or_zero(),
+            )
+            if std.f32.abs(axes.determinant()) > 1e-20f32 {
+                let inv_axes = match math.Mat3.try_inverse(axes) {
+                    .Some(v) => v
+                    .None => math.Mat3.IDENTITY
+                }
+                math.Mat4.from_mat3(inv_axes).mul(world)
+            } else {
+                local
+            }
+        } else {
+            local
+        }
+        objects.insert(obj_id, ObjectSpace { world: world, local: local_space })
+        oi += 1u64
+    }
+    if rotations.len() != 0u64 {
+        apply_pose(rig_values, PosePlan.names(r.pose), mut channels)?
+        let ri: u64 = 0u64
+        while ri < rotations.len() {
+            let pair = rotations[ri]
+            let i = pair.0
+            let q = pair.1
+            if i >= channels.len() {
+                return .Err(arg_err("unknown bone"))
+            }
+            if !arg_quat_is_normalized(q) {
+                return .Err(arg_err("invalid bone rotation"))
+            }
+            let ch = channels[i].clone()
+            ch.rotation_mode = 0i32
+            ch.rotation_quaternion = q
+            channels[i] = ch
+            ri += 1u64
+        }
+    }
+    arg_Sources.sample(r.external, frame, mut objects)?
+    let .Some(rig_obj) = objects.lookup(r.id) else {
+        return .Err(arg_err("missing rig"))
+    }
+    let world = rig_obj.world
+    let saved_ready = false
+    if r.saved_frame is .Some(sf) {
+        if sf == frame {
+            let stored = PosePlan.channels(r.pose)
+            if stored.len() == channels.len() {
+                let same = true
+                let ci: u64 = 0u64
+                while ci < channels.len() {
+                    if !arg_same_channel(channels[ci], stored[ci]) {
+                        same = false
+                        break
+                    }
+                    ci += 1u64
+                }
+                if same {
+                    saved_ready = true
+                }
+            }
+        }
+    }
+    let bones = Vec.new<math.Mat4>()
+    let arm = PosePlan.armature(r.pose)
+    if (arm.flag & 1i32) != 0i32 {
+        let bi: u64 = 0u64
+        while bi < arm.bones.len() {
+            bones.push(ba_core.mat4_from_cols_arr(arm.bones[bi].rest))
+            bi += 1u64
+        }
+    } else if PosePlan.saved_only(r.pose) {
+        if !saved_ready {
+            return .Err(arg_err("saved pose is stale"))
+        }
+        let .Some(saved) = PosePlan.saved_matrices(r.pose) else {
+            return .Err(arg_err("missing saved pose"))
+        }
+        bones = saved
+    } else {
+        let eval_res = PosePlan.evaluate(
+            r.pose,
+            channels,
+            world,
+            objects,
+            rig_values,
+        )
+        match eval_res {
+            .Ok(b) => bones = b
+            .Err(error) => {
+                let saved_opt = PosePlan.saved_matrices(r.pose)
+                if saved_opt is .Some(saved) && saved_ready {
+                    bones = saved
+                } else {
+                    return .Err(error)
+                }
+            }
+        }
+    }
+    let deform = Segments.matrices(
+        r.segments,
+        PosePlan.armature(r.pose),
+        bones,
+        rig_values,
+    )?
+    let out_skins = Vec.with_capacity<SkinFrame>(r.skins.len())
+    let si: u64 = 0u64
+    while si < r.skins.len() {
+        let skin = r.skins[si].clone()
+        let .Some(mesh_obj) = objects.lookup(skin.object) else {
+            return .Err(arg_err("missing skin"))
+        }
+        let mesh_mat = mesh_obj.world
+        if !(std.f32.abs(mesh_mat.determinant()) > 1e-20f32) {
+            return .Err(arg_err("singular mesh transform"))
+        }
+        let spaces: Option<(math.Mat4, math.Mat4)> = .None
+        if math.Mat4.try_inverse(mesh_mat) is .Some(inv_mesh) {
+            let post_candidate = inv_mesh.mul(world)
+            if math.Mat4.try_inverse(post_candidate) is .Some(inv_post) {
+                spaces = .Some((inv_post, post_candidate))
+            }
+        }
+        let pre = math.Mat4.IDENTITY
+        let post_mat = math.Mat4.IDENTITY
+        if spaces is .Some(pair) {
+            pre = pair.0
+            post_mat = pair.1
+        } else {
+            pre = arg_m4_inverse_glam(world).mul(mesh_mat)
+            post_mat = arg_m4_inverse_glam(mesh_mat).mul(world)
+        }
+        let coeffs = arg_skin_coefficients(skin, r.actions, r.stacks, frame)?
+        out_skins.push(SkinFrame {
+            to_armature: pre
+            to_mesh: post_mat
+            palette: deform.clone()
+            coefficients: coeffs
+        })
+        si += 1u64
+    }
+    return .Ok(Frame { world: world, bones: bones, skins: out_skins })
+}
+
+// External Copy targets bind once. The external pose is sampled at the
+// identical time, in its own armature space. It does not share bone IDs,
+// rest matrices or animation slots with the owner.
+
+priv const arg_KIND_STRETCH_TO: i32 = 15i32
+priv const arg_KIND_TRANSFORM_CONSTRAINT: i32 = 19i32
+
+@derive(Copy)
+priv struct arg_Target {
+    proxy: u64 = 0u64
+    bone: u64 = 0u64
+    space: i32 = 0i32
+    head_tail: f32 = 0.0f32
+}
+
+priv struct arg_Source {
+    rig: Rig
+    targets: Vec<arg_Target> = []
+}
+
+priv struct arg_Sources {
+    rigs: Map<u64, arg_Source>
+    count: u64
+}
+
+priv fn arg_Sources.default() -> arg_Sources {
+    return arg_Sources { rigs: Map.new<u64, arg_Source>(), count: 0u64 }
+}
+
+priv fn arg_Sources.bind(
+    mut s: arg_Sources,
+    object: ba_blend.Value,
+    mut c: ba_blend.Constraint,
+    resolve: (ba_blend.Value) -> Result<ba_blend.Value, ba_core.Error> from { resolve },
+) -> Result<(), ba_core.Error> needs { ba_core.CoreOs } {
+    let supported_kind = c.kind == ba_blend.COPY_LOCATION ||
+        c.kind == ba_blend.COPY_ROTATION ||
+        c.kind == ba_blend.COPY_SCALE ||
+        c.kind == ba_blend.COPY_TRANSFORMS ||
+        c.kind == arg_KIND_STRETCH_TO ||
+        c.kind == arg_KIND_TRANSFORM_CONSTRAINT
+    if !(supported_kind && c.target_space >= 0i32 && c.target_space <= 2i32) {
+        return .Err(arg_err("unsupported external bone target"))
+    }
+    let target_key = c.target
+    if !s.rigs.contains(target_key) {
+        // One level only: never recurse through a dependency cycle.
+        let rig = Rig.bind_resolved(object.file, object.id_name(), [], resolve, false)?
+        s.rigs.insert(target_key, arg_Source { rig: rig, targets: [] })
+    }
+    let .Some(source) = s.rigs.remove(target_key) else {
+        return .Err(arg_err("missing source armature"))
+    }
+    let .Some(bone) = source.rig.pose().names().lookup_str(c.subtarget) else {
+        return .Err(arg_err("missing external bone"))
+    }
+    // Scope allocates real object IDs up from 1; temporary constraint targets
+    // count down from u64.MAX.
+    let proxy = std.u64.MAX - s.count
+    s.count += 1u64
+    source.targets.push(arg_Target {
+        proxy: proxy
+        bone: bone
+        space: c.target_space
+        head_tail: c.head_tail
+    })
+    c.target = proxy
+    c.head_tail = 0.0f32
+    c.subtarget = ""
+    s.rigs.insert(target_key, source)
+    return .Ok(())
+}
+
+priv fn arg_Sources.sample(
+    s: arg_Sources,
+    frame: f32,
+    mut objects: Map<u64, ObjectSpace>,
+) -> Result<(), ba_core.Error> needs { ba_core.CoreOs } {
+    let values = s.rigs.values_view()
+    let ki: u64 = 0u64
+    while ki < values.len() {
+        let source = values[ki]
+        let sample = source.rig.evaluate(frame)?
+        let armature = source.rig.pose().armature()
+        let ti: u64 = 0u64
+        while ti < source.targets.len() {
+            let target = source.targets[ti]
+            let i = target.bone
+            let m = sample.bones[i]
+            let offset = m.y_axis.scale(target.head_tail * armature.bones[i].length)
+            m.w_axis = m.w_axis.add(offset)
+            let value: math.Mat4 = match target.space {
+                0i32 => sample.world.mul(m)
+                1i32 => convert_local(armature, i, sample.bones, m, true)?
+                _ => m
+            }
+            if !math.Mat4.is_finite(value) {
+                return .Err(arg_err("invalid external pose"))
+            }
+            objects.insert(target.proxy, ObjectSpace { world: value, local: value })
+            ti += 1u64
+        }
+        ki += 1u64
+    }
+    return .Ok(())
+}

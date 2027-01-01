@@ -1,0 +1,365 @@
+//! Fresh Blender 5.3 documents for `session.reset`.
+//!
+//! The writer profile always emits a camera and a point light. An empty reset
+//! returns a document with no scene objects at all, while a factory reset adds
+//! the default Cube mesh beside Camera and Light. Both carry the requested
+//! render resolution, EEVEE samples and frame rate.
+
+namespace ba_core.dom
+
+priv const drs_MIN_SIZE: i32 = 4i32
+priv const drs_MAX_SIZE: i32 = 65536i32
+priv const drs_MIN_SAMPLES: i32 = 1i32
+priv const drs_MAX_SAMPLES: i32 = 16777216i32
+priv const drs_MIN_FPS: i32 = 1i32
+priv const drs_MAX_FPS: i32 = 32767i32
+
+/// Parameters of a fresh authoring document.
+@derive(Copy, Eq, Hash, Show)
+pub struct ResetSpec {
+    pub width: i32
+    pub height: i32
+    pub samples: i32
+    pub fps: i32
+    pub factory: bool
+}
+
+/// The documented `session.reset` defaults, producing an empty scene.
+pub fn ResetSpec.default() -> ResetSpec {
+    return ResetSpec {
+        width: 1920i32,
+        height: 1080i32,
+        samples: 16i32,
+        fps: 24i32,
+        factory: false,
+    }
+}
+
+pub fn ResetSpec.encode(s: ResetSpec) -> Result<Vec<u8>, ShimError> {
+    s.drs_validate()?
+    return drs_encode_uncached(s)
+}
+
+priv fn ResetSpec.drs_validate(s: ResetSpec) -> Result<(), ShimError> {
+    if !(s.width >= drs_MIN_SIZE && s.width <= drs_MAX_SIZE) {
+        return .Err(ShimError.range("width must be between ${drs_MIN_SIZE} and ${drs_MAX_SIZE}"))
+    }
+    if !(s.height >= drs_MIN_SIZE && s.height <= drs_MAX_SIZE) {
+        return .Err(ShimError.range("height must be between ${drs_MIN_SIZE} and ${drs_MAX_SIZE}"))
+    }
+    if !(s.samples >= drs_MIN_SAMPLES && s.samples <= drs_MAX_SAMPLES) {
+        return .Err(ShimError.range("samples must be between ${drs_MIN_SAMPLES} and ${drs_MAX_SAMPLES}"))
+    }
+    if !(s.fps >= drs_MIN_FPS && s.fps <= drs_MAX_FPS) {
+        return .Err(ShimError.range("fps must be between ${drs_MIN_FPS} and ${drs_MAX_FPS}"))
+    }
+    return .Ok(())
+}
+
+priv struct DrsClear {
+    parent_old: u64
+    list: str
+    is_view_layer: bool
+    items: Vec<u64>
+}
+
+priv struct DrsPrep {
+    scene_old: u64
+    sc: Key
+    has_bake: bool
+    clears: Vec<DrsClear>
+    camera_keys: Vec<Key>
+    delete_keys: Vec<Key>
+}
+
+priv fn drs_field_offset(dna: ba_blend.Dna, ty: str, path: str) -> Option<u64> {
+    let parts = path.split(".")
+    let root_opt = dna.find(ty)
+    if root_opt is .None {
+        return .None
+    }
+    let .Some(root) = root_opt else {
+        return .None
+    }
+    let cur = root
+    let start = 0u64
+    let pi = 0u64
+    while pi < parts.len() {
+        let name = parts[pi]
+        let field_opt = dna.field(cur, name)
+        if field_opt is .None {
+            return .None
+        }
+        let .Some(field) = field_opt else {
+            return .None
+        }
+        start += field.offset
+        if pi + 1u64 == parts.len() {
+            return .Some(start)
+        }
+        if field.pointer {
+            return .None
+        }
+        let next_opt = dna.find(dna.type_name(field.ty))
+        if next_opt is .None {
+            return .None
+        }
+        let .Some(next) = next_opt else {
+            return .None
+        }
+        cur = next
+        pi += 1u64
+    }
+    return .None
+}
+
+priv fn drs_clear_spec(parent: ba_blend.Value, list: str) -> DrsClear {
+    let items = Vec.new<u64>()
+    for item in parent.list(list) {
+        items.push(item.old)
+    }
+    return DrsClear {
+        parent_old: parent.old,
+        list: list.clone(),
+        is_view_layer: parent.ty == "ViewLayer",
+        items: items,
+    }
+}
+
+priv fn drs_prepare(file: ba_blend.Blend, factory: bool) -> Result<DrsPrep, ShimError> {
+    let scenes = file.ids("SC")
+    if scenes.is_empty() {
+        return .Err(ShimError.missing("reset scene"))
+    }
+    let scene = scenes[0u64]
+    let scene_old = scene.old
+    let sc = Key.id(scene_old)
+    let has_bake: bool = file.dna.find("BakeData") is .Some(_) && scene.int("r.bake.pass_filter") == 0i64
+    let clears = Vec.new<DrsClear>()
+    let camera_keys = Vec.new<Key>()
+    let delete_keys = Vec.new<Key>()
+    if !factory {
+        let master = match scene.follow("master_collection") {
+            .Some(v) => v,
+            .None => return .Err(ShimError.missing("reset master collection")),
+        }
+        clears.push(drs_clear_spec(master, "gobject"))
+        let views = scene.list("view_layers")
+        let vi = 0u64
+        while vi < views.len() {
+            clears.push(drs_clear_spec(views[vi], "object_bases"))
+            vi += 1u64
+        }
+        let screens_sn = file.ids("SN")
+        let screens_sr = file.ids("SR")
+        let si = 0u64
+        while si < screens_sn.len() {
+            let screen = screens_sn[si]
+            let screen_old_v = screen.old
+            let areas = screen.list("areabase")
+            let ai = 0u64
+            while ai < areas.len() {
+                let spaces = areas[ai].list("spacedata")
+                let pi = 0u64
+                while pi < spaces.len() {
+                    let space = spaces[pi]
+                    if space.ty == "View3D" {
+                        camera_keys.push(Key.data(screen_old_v, space.old))
+                    }
+                    pi += 1u64
+                }
+                ai += 1u64
+            }
+            si += 1u64
+        }
+        si = 0u64
+        while si < screens_sr.len() {
+            let screen = screens_sr[si]
+            let screen_old_v = screen.old
+            let areas = screen.list("areabase")
+            let ai = 0u64
+            while ai < areas.len() {
+                let spaces = areas[ai].list("spacedata")
+                let pi = 0u64
+                while pi < spaces.len() {
+                    let space = spaces[pi]
+                    if space.ty == "View3D" {
+                        camera_keys.push(Key.data(screen_old_v, space.old))
+                    }
+                    pi += 1u64
+                }
+                ai += 1u64
+            }
+            si += 1u64
+        }
+        let codes = ["OB", "CA", "LA"]
+        for code in codes {
+            for id in file.ids(code) {
+                delete_keys.push(Key.id(id.old))
+            }
+        }
+    }
+    return .Ok(DrsPrep {
+        scene_old: scene_old,
+        sc: sc,
+        has_bake: has_bake,
+        clears: clears,
+        camera_keys: camera_keys,
+        delete_keys: delete_keys,
+    })
+}
+
+priv fn drs_encode_uncached(s: ResetSpec) -> Result<Vec<u8>, ShimError> {
+    let scene = ba_blend.WriterScene.default()
+    if s.factory {
+        scene.meshes.push(ba_blend.WriterMeshObject {
+            name: "Cube",
+            geometry: drs_cube(),
+            ..ba_blend.WriterMeshObject.default()
+        })
+    }
+    let bytes = match ba_blend.WriterScene.encode(scene, ba_blend.Compression.Raw) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ShimError.from_blend(e)),
+    }
+    let owned = match ba_blend.BlendOwned.parse_with_limit(bytes.view_of(), std.u64.MAX) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ShimError.from_blend(e)),
+    }
+    return drs_build(move owned, s)
+}
+
+priv fn drs_build(move owned: ba_blend.BlendOwned, s: ResetSpec) -> Result<Vec<u8>, ShimError> {
+    let prep = drs_prepare(ba_blend.BlendOwned.as_view(owned), s.factory)?
+    let scene_old = prep.scene_old
+    let sc = prep.sc
+    let has_bake = prep.has_bake
+    let clears = prep.clears.clone()
+    let camera_keys = prep.camera_keys.clone()
+    let delete_keys = prep.delete_keys.clone()
+    let ed = Edit.new(ba_blend.BlendOwned.as_view(owned))
+    ed.int(sc, "r.xsch", s.width.to_i64())?
+    ed.int(sc, "r.ysch", s.height.to_i64())?
+    ed.int(sc, "r.size", 100i64)?
+    ed.int(sc, "r.frs_sec", s.fps.to_i64())?
+    ed.int(sc, "eevee.taa_render_samples", s.samples.to_i64())?
+    ed.int(sc, "r.frs_sec_base", std.f32.to_bits(1.0f32).to_i64())?
+    if has_bake {
+        ed.int(sc, "r.bake.margin", 16i64)?
+        ed.int(sc, "r.bake.width", 512i64)?
+        ed.int(sc, "r.bake.height", 512i64)?
+        ed.int(sc, "r.bake.flag", 1i64)?
+        ed.int(sc, "r.bake.pass_filter", 478i64)?
+        ed.int(sc, "r.bake.normal_space", 3i64)?
+        ed.int(sc, "r.bake.displacement_space", 2i64)?
+        let swizzle_off = drs_field_offset(ed.owned.dna, "Scene", "r.bake.normal_swizzle")
+        if swizzle_off is .Some(off) {
+            let sw_idx = ed.ensure_changed(sc)?
+            if off + 3u64 <= ed.changed[sw_idx].1.len() {
+                ed.changed[sw_idx].1[off] = 0u8
+                ed.changed[sw_idx].1[off + 1u64] = 1u8
+                ed.changed[sw_idx].1[off + 2u64] = 2u8
+            }
+        }
+        ed.string(sc, "r.bake.filepath", "//")?
+    }
+    if !s.factory {
+        for clear in move clears {
+            drs_clear_list(mut ed, scene_old, clear.parent_old, clear.list, clear.is_view_layer, clear.items)?
+        }
+        ed.ptr(sc, "camera", 0u64)?
+        for camera_key in camera_keys {
+            ed.ptr(camera_key, "camera", 0u64)?
+        }
+        for delete_key in delete_keys {
+            ed.delete(delete_key)?
+        }
+    }
+    return ed.finish()
+}
+
+priv fn drs_clear_list(
+    mut e: Edit,
+    scene_old: u64,
+    parent_old: u64,
+    list: str,
+    is_view_layer: bool,
+    items: Vec<u64>,
+) -> Result<(), ShimError> {
+    let key = Key.data(scene_old, parent_old)
+    let ii = 0u64
+    while ii < items.len() {
+        e.delete(Key.data(scene_old, items[ii]))?
+        ii += 1u64
+    }
+    let first = "${list}.first"
+    let last = "${list}.last"
+    e.ptr(key, first, 0u64)?
+    e.ptr(key, last, 0u64)?
+    if is_view_layer {
+        e.ptr(key, "basact", 0u64)?
+    }
+    return .Ok(())
+}
+
+priv fn drs_cube() -> ba_blend.WriterGeometry {
+    let positions = Vec.with_capacity<[f32; 3]>(8u64)
+    for z in [-1.0f32, 1.0f32] {
+        for y in [-1.0f32, 1.0f32] {
+            for x in [-1.0f32, 1.0f32] {
+                positions.push([x, y, z])
+            }
+        }
+    }
+    let edges = Vec.with_capacity<[i32; 2]>(12u64)
+    edges.push([0i32, 1i32])
+    edges.push([1i32, 3i32])
+    edges.push([3i32, 2i32])
+    edges.push([2i32, 0i32])
+    edges.push([4i32, 5i32])
+    edges.push([5i32, 7i32])
+    edges.push([7i32, 6i32])
+    edges.push([6i32, 4i32])
+    edges.push([0i32, 4i32])
+    edges.push([1i32, 5i32])
+    edges.push([2i32, 6i32])
+    edges.push([3i32, 7i32])
+    let faces: [[i32; 4]; 6] = [
+        [0i32, 2i32, 3i32, 1i32],
+        [4i32, 5i32, 7i32, 6i32],
+        [0i32, 1i32, 5i32, 4i32],
+        [2i32, 6i32, 7i32, 3i32],
+        [0i32, 4i32, 6i32, 2i32],
+        [1i32, 3i32, 7i32, 5i32],
+    ]
+    let corner_verts = Vec.with_capacity<i32>(24u64)
+    let uvs = Vec.with_capacity<[f32; 2]>(24u64)
+    let fi = 0u64
+    while fi < 6u64 {
+        let face = faces[fi]
+        let ci = 0u64
+        while ci < 4u64 {
+            corner_verts.push(face[ci])
+            ci += 1u64
+        }
+        uvs.push([0.0f32, 0.0f32])
+        uvs.push([1.0f32, 0.0f32])
+        uvs.push([1.0f32, 1.0f32])
+        uvs.push([0.0f32, 1.0f32])
+        fi += 1u64
+    }
+    let face_offsets = Vec.with_capacity<i32>(7u64)
+    let oi = 0u64
+    while oi < 7u64 {
+        face_offsets.push((oi * 4u64).to_i32())
+        oi += 1u64
+    }
+    return ba_blend.WriterGeometry {
+        positions: positions,
+        edges: edges,
+        face_offsets: face_offsets,
+        corner_verts: corner_verts,
+        uvs: uvs,
+        material_indices: Vec.new<i32>(),
+    }
+}

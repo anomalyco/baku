@@ -1,0 +1,2170 @@
+/// Color, blending, curve, ramp, tone-mapping, and color-space compositor nodes
+/// matching Blender 5.3's exact CPU compositor math.
+namespace ba_core.compositor
+
+// ---------------------------------------------------------------------------
+// Local value helpers (private, prefixed cc_)
+// ---------------------------------------------------------------------------
+
+priv fn cc_luma(c: [f32; 4]) -> f32 {
+    c[0] * 0.2126f32 + c[1] * 0.7152f32 + c[2] * 0.0722f32
+}
+
+priv fn cc_safe_div(a: f32, b: f32) -> f32 {
+    if b != 0.0f32 { a / b } else { 0.0f32 }
+}
+
+priv fn cc_lerp(a: f32, b: f32, t: f32) -> f32 {
+    a * (1.0f32 - t) + b * t
+}
+
+priv fn cc_lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let inv: f32 = 1.0f32 - t
+    [
+        a[0] * inv + b[0] * t,
+        a[1] * inv + b[1] * t,
+        a[2] * inv + b[2] * t,
+        a[3] * inv + b[3] * t,
+    ]
+}
+
+priv fn cc_srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.0f32 {
+        0.0f32
+    } else if c <= 0.04045f32 {
+        c / 12.92f32
+    } else {
+        std.f32.pow((c + 0.055f32) / 1.055f32, 2.4f32)
+    }
+}
+
+priv fn cc_linear_to_srgb(c: f32) -> f32 {
+    if c <= 0.0f32 {
+        0.0f32
+    } else if c <= 0.003_130_8f32 {
+        c * 12.92f32
+    } else {
+        1.055f32 * std.f32.pow(c, 1.0f32 / 2.4f32) - 0.055f32
+    }
+}
+
+priv fn cc_dims(v: CompValue) -> Option<(u64, u64)> {
+    match v {
+        .Image(img) => .Some((img.width, img.height)),
+        _ => .None,
+    }
+}
+
+priv fn cc_map1(a: CompValue, f: ([f32; 4]) -> [f32; 4]) -> CompValue {
+    match a {
+        .Image(img) => {
+            let w = img.width
+            let h = img.height
+            let out = FloatImage.new(w, h)
+            let y: u64 = 0u64
+            while y < h {
+                let base = y * w
+                let x: u64 = 0u64
+                while x < w {
+                    out.pixels[base + x] = f(img.pixels[base + x])
+                    x = x + 1u64
+                }
+                y = y + 1u64
+            }
+            CompValue.image(move out)
+        }
+        _ => CompValue.color(f(a.as_single())),
+    }
+}
+
+priv fn cc_map2(a: CompValue, b: CompValue, f: ([f32; 4], [f32; 4]) -> [f32; 4]) -> CompValue {
+    let dims: Option<(u64, u64)> = cc_dims(a)
+    if dims is .None {
+        dims = cc_dims(b)
+    }
+    let d = match dims {
+        .Some(v) => v,
+        .None => return CompValue.color(f(a.as_single(), b.as_single())),
+    }
+    let w = d.0
+    let h = d.1
+    let out = FloatImage.new(w, h)
+    let y: u64 = 0u64
+    while y < h {
+        let base = y * w
+        let x: u64 = 0u64
+        while x < w {
+            out.pixels[base + x] = f(a.at(x, y, w, h), b.at(x, y, w, h))
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    CompValue.image(move out)
+}
+
+priv fn cc_map3(
+    a: CompValue,
+    b: CompValue,
+    c: CompValue,
+    f: ([f32; 4], [f32; 4], [f32; 4]) -> [f32; 4],
+) -> CompValue {
+    let dims: Option<(u64, u64)> = cc_dims(a)
+    if dims is .None {
+        dims = cc_dims(b)
+    }
+    if dims is .None {
+        dims = cc_dims(c)
+    }
+    let d = match dims {
+        .Some(v) => v,
+        .None => return CompValue.color(f(a.as_single(), b.as_single(), c.as_single())),
+    }
+    let w = d.0
+    let h = d.1
+    let out = FloatImage.new(w, h)
+    let y: u64 = 0u64
+    while y < h {
+        let base = y * w
+        let x: u64 = 0u64
+        while x < w {
+            out.pixels[base + x] = f(a.at(x, y, w, h), b.at(x, y, w, h), c.at(x, y, w, h))
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    CompValue.image(move out)
+}
+
+// ---------------------------------------------------------------------------
+// RGB <-> HSV / HSL / YCbCr / YUV
+// ---------------------------------------------------------------------------
+
+pub fn rgb_to_hsv(r: f32, g: f32, b: f32) -> [f32; 3] {
+    let cmax: f32 = std.f32.max(std.f32.max(r, g), b)
+    let cmin: f32 = std.f32.min(std.f32.min(r, g), b)
+    let v: f32 = cmax
+    let d: f32 = cmax - cmin
+    if cmax == 0.0f32 || d == 0.0f32 {
+        return [0.0f32, 0.0f32, v]
+    }
+    let s: f32 = d / cmax
+    let h0: f32 = if r == cmax {
+        (g - b) / d
+    } else if g == cmax {
+        2.0f32 + (b - r) / d
+    } else {
+        4.0f32 + (r - g) / d
+    }
+    let h1: f32 = h0 / 6.0f32
+    let h: f32 = if h1 < 0.0f32 { h1 + 1.0f32 } else { h1 }
+    [h, s, v]
+}
+
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
+    if s == 0.0f32 {
+        return [v, v, v]
+    }
+    let hh0: f32 = (h - std.f32.floor(h)) * 6.0f32
+    let hh: f32 = if hh0 >= 6.0f32 { 0.0f32 } else { hh0 }
+    let i: i32 = std.f32.floor(hh).to_i32()
+    let f: f32 = hh - i.to_f32()
+    let p: f32 = v * (1.0f32 - s)
+    let q: f32 = v * (1.0f32 - s * f)
+    let t: f32 = v * (1.0f32 - s * (1.0f32 - f))
+    match i {
+        0 => [v, t, p],
+        1 => [q, v, p],
+        2 => [p, v, t],
+        3 => [p, q, v],
+        4 => [t, p, v],
+        _ => [v, p, q],
+    }
+}
+
+pub fn rgb_to_hsl(r: f32, g: f32, b: f32) -> [f32; 3] {
+    let cmax: f32 = std.f32.max(std.f32.max(r, g), b)
+    let cmin: f32 = std.f32.min(std.f32.min(r, g), b)
+    let l: f32 = std.f32.min((cmax + cmin) * 0.5f32, 1.0f32)
+    if cmax == cmin {
+        return [0.0f32, 0.0f32, l]
+    }
+    let d: f32 = cmax - cmin
+    let s: f32 = if l > 0.5f32 {
+        cc_safe_div(d, 2.0f32 - cmax - cmin)
+    } else {
+        cc_safe_div(d, cmax + cmin)
+    }
+    let h0: f32 = if cmax == r {
+        (g - b) / d + if g < b { 6.0f32 } else { 0.0f32 }
+    } else if cmax == g {
+        (b - r) / d + 2.0f32
+    } else {
+        (r - g) / d + 4.0f32
+    }
+    let h: f32 = h0 / 6.0f32
+    [h, s, l]
+}
+
+pub fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
+    let hh: f32 = h - std.f32.floor(h)
+    let x: f32 = 6.0f32 * hh
+    let nr: f32 = std.f32.clamp(std.f32.abs(x - 3.0f32) - 1.0f32, 0.0f32, 1.0f32)
+    let ng: f32 = std.f32.clamp(2.0f32 - std.f32.abs(x - 2.0f32), 0.0f32, 1.0f32)
+    let nb: f32 = std.f32.clamp(2.0f32 - std.f32.abs(x - 4.0f32), 0.0f32, 1.0f32)
+    let chroma: f32 = (1.0f32 - std.f32.abs(2.0f32 * l - 1.0f32)) * s
+    [
+        (nr - 0.5f32) * chroma + l,
+        (ng - 0.5f32) * chroma + l,
+        (nb - 0.5f32) * chroma + l,
+    ]
+}
+
+/// Blender rgb_to_ycc (normalized 0..1 output). mode: 0 = ITU 601, 1 = ITU 709, 2 = JFIF.
+pub fn rgb_to_ycc(r: f32, g: f32, b: f32, mode: u8) -> [f32; 3] {
+    let sr: f32 = r * 255.0f32
+    let sg: f32 = g * 255.0f32
+    let sb: f32 = b * 255.0f32
+    let res: [f32; 3] = match mode {
+        0u8 => [
+            (0.257f32 * sr) + (0.504f32 * sg) + (0.098f32 * sb) + 16.0f32,
+            (-0.148f32 * sr) - (0.291f32 * sg) + (0.439f32 * sb) + 128.0f32,
+            (0.439f32 * sr) - (0.368f32 * sg) - (0.071f32 * sb) + 128.0f32,
+        ],
+        1u8 => [
+            (0.183f32 * sr) + (0.614f32 * sg) + (0.062f32 * sb) + 16.0f32,
+            (-0.101f32 * sr) - (0.338f32 * sg) + (0.439f32 * sb) + 128.0f32,
+            (0.439f32 * sr) - (0.399f32 * sg) - (0.040f32 * sb) + 128.0f32,
+        ],
+        _ => [
+            (0.299f32 * sr) + (0.587f32 * sg) + (0.114f32 * sb),
+            (-0.168_74f32 * sr) - (0.331_26f32 * sg) + (0.5f32 * sb) + 128.0f32,
+            (0.5f32 * sr) - (0.418_69f32 * sg) - (0.081_31f32 * sb) + 128.0f32,
+        ],
+    }
+    [res[0u64] / 255.0f32, res[1u64] / 255.0f32, res[2u64] / 255.0f32]
+}
+
+/// Blender ycc_to_rgb (normalized 0..1 input).
+pub fn ycc_to_rgb(y: f32, cb: f32, cr: f32, mode: u8) -> [f32; 3] {
+    let sy: f32 = y * 255.0f32
+    let scb: f32 = cb * 255.0f32 - 128.0f32
+    let scr: f32 = cr * 255.0f32 - 128.0f32
+    let res: [f32; 3] = match mode {
+        0u8 => {
+            let yy: f32 = 1.164f32 * (sy - 16.0f32)
+            [
+                yy + 1.596f32 * scr,
+                yy - 0.813f32 * scr - 0.392f32 * scb,
+                yy + 2.017f32 * scb,
+            ]
+        }
+        1u8 => {
+            let yy: f32 = 1.164f32 * (sy - 16.0f32)
+            [
+                yy + 1.793f32 * scr,
+                yy - 0.534f32 * scr - 0.213f32 * scb,
+                yy + 2.115f32 * scb,
+            ]
+        }
+        _ => [
+            sy + 1.402f32 * scr,
+            sy - 0.344_14f32 * scb - 0.714_14f32 * scr,
+            sy + 1.772f32 * scb,
+        ],
+    }
+    [res[0u64] / 255.0f32, res[1u64] / 255.0f32, res[2u64] / 255.0f32]
+}
+
+pub fn rgb_to_yuv(r: f32, g: f32, b: f32) -> [f32; 3] {
+    [
+        0.299f32 * r + 0.587f32 * g + 0.114f32 * b,
+        -0.147f32 * r - 0.289f32 * g + 0.436f32 * b,
+        0.615f32 * r - 0.515f32 * g - 0.100f32 * b,
+    ]
+}
+
+pub fn yuv_to_rgb(y: f32, u: f32, v: f32) -> [f32; 3] {
+    [
+        y + 1.140f32 * v,
+        y - 0.394f32 * u - 0.581f32 * v,
+        y + 2.032f32 * u,
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Mix / Blend Modes (matches BKE ramp_blend + ShaderNodeMix)
+// ---------------------------------------------------------------------------
+
+/// Blend mode matching Blender's MA_RAMP_* enum values (plus HardLight).
+@derive(Copy, Eq, Hash, Show)
+pub enum BlendMode {
+    Mix
+    Add
+    Multiply
+    Subtract
+    Screen
+    Divide
+    Difference
+    Darken
+    Lighten
+    Overlay
+    Dodge
+    Burn
+    Hue
+    Saturation
+    Value
+    Color
+    SoftLight
+    LinearLight
+    Exclusion
+    HardLight
+}
+
+pub fn BlendMode.default() -> BlendMode {
+    BlendMode.Mix
+}
+
+impl std.Default for BlendMode {
+    fn default() -> BlendMode {
+        BlendMode.Mix
+    }
+}
+
+pub fn BlendMode.from_i32(v: i32) -> BlendMode {
+    match v {
+        1 => BlendMode.Add,
+        2 => BlendMode.Multiply,
+        3 => BlendMode.Subtract,
+        4 => BlendMode.Screen,
+        5 => BlendMode.Divide,
+        6 => BlendMode.Difference,
+        7 => BlendMode.Darken,
+        8 => BlendMode.Lighten,
+        9 => BlendMode.Overlay,
+        10 => BlendMode.Dodge,
+        11 => BlendMode.Burn,
+        12 => BlendMode.Hue,
+        13 => BlendMode.Saturation,
+        14 => BlendMode.Value,
+        15 => BlendMode.Color,
+        16 => BlendMode.SoftLight,
+        17 => BlendMode.LinearLight,
+        18 => BlendMode.Exclusion,
+        19 => BlendMode.HardLight,
+        _ => BlendMode.Mix,
+    }
+}
+
+/// Exact Blender ramp_blend on a single RGBA pixel.
+pub fn blend_rgba(mode: BlendMode, a: [f32; 4], b: [f32; 4], fac: f32) -> [f32; 4] {
+    let facm: f32 = 1.0f32 - fac
+    let r = a
+    match mode {
+        BlendMode.Mix => {
+            r[0] = facm * a[0] + fac * b[0]
+            r[1] = facm * a[1] + fac * b[1]
+            r[2] = facm * a[2] + fac * b[2]
+            r[3] = facm * a[3] + fac * b[3]
+        }
+        BlendMode.Add => {
+            let i: u64 = 0u64
+            while i < 3u64 {
+                r[i] = r[i] + fac * b[i]
+                i = i + 1u64
+            }
+        }
+        BlendMode.Multiply => {
+            let i: u64 = 0u64
+            while i < 3u64 {
+                r[i] = r[i] * (facm + fac * b[i])
+                i = i + 1u64
+            }
+        }
+        BlendMode.Subtract => {
+            let i: u64 = 0u64
+            while i < 3u64 {
+                r[i] = r[i] - fac * b[i]
+                i = i + 1u64
+            }
+        }
+        BlendMode.Screen => {
+            let i: u64 = 0u64
+            while i < 3u64 {
+                r[i] = 1.0f32 - (facm + fac * (1.0f32 - b[i])) * (1.0f32 - a[i])
+                i = i + 1u64
+            }
+        }
+        BlendMode.Divide => {
+            let i: u64 = 0u64
+            while i < 3u64 {
+                if b[i] != 0.0f32 {
+                    r[i] = facm * a[i] + fac * (a[i] / b[i])
+                }
+                i = i + 1u64
+            }
+        }
+        BlendMode.Difference => {
+            let i: u64 = 0u64
+            while i < 3u64 {
+                r[i] = facm * a[i] + fac * std.f32.abs(a[i] - b[i])
+                i = i + 1u64
+            }
+        }
+        BlendMode.Exclusion => {
+            let i: u64 = 0u64
+            while i < 3u64 {
+                r[i] = std.f32.max(
+                    facm * a[i] + fac * (a[i] + b[i] - 2.0f32 * a[i] * b[i]),
+                    0.0f32,
+                )
+                i = i + 1u64
+            }
+        }
+        BlendMode.Darken => {
+            let i: u64 = 0u64
+            while i < 3u64 {
+                r[i] = std.f32.min(a[i], b[i]) * fac + a[i] * facm
+                i = i + 1u64
+            }
+        }
+        BlendMode.Lighten => {
+            let i: u64 = 0u64
+            while i < 3u64 {
+                r[i] = std.f32.max(a[i], b[i]) * fac + a[i] * facm
+                i = i + 1u64
+            }
+        }
+        BlendMode.Overlay => {
+            let i: u64 = 0u64
+            while i < 3u64 {
+                r[i] = if a[i] < 0.5f32 {
+                    a[i] * (facm + 2.0f32 * fac * b[i])
+                } else {
+                    1.0f32 - (facm + 2.0f32 * fac * (1.0f32 - b[i])) * (1.0f32 - a[i])
+                }
+                i = i + 1u64
+            }
+        }
+        BlendMode.HardLight => {
+            let i: u64 = 0u64
+            while i < 3u64 {
+                let hl: f32 = if b[i] < 0.5f32 {
+                    2.0f32 * a[i] * b[i]
+                } else {
+                    1.0f32 - 2.0f32 * (1.0f32 - a[i]) * (1.0f32 - b[i])
+                }
+                r[i] = facm * a[i] + fac * hl
+                i = i + 1u64
+            }
+        }
+        BlendMode.Dodge => {
+            let i: u64 = 0u64
+            while i < 3u64 {
+                if a[i] != 0.0f32 {
+                    let denom: f32 = 1.0f32 - fac * b[i]
+                    r[i] = if denom <= 0.0f32 {
+                        1.0f32
+                    } else {
+                        std.f32.min(a[i] / denom, 1.0f32)
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+        BlendMode.Burn => {
+            let i: u64 = 0u64
+            while i < 3u64 {
+                let denom: f32 = facm + fac * b[i]
+                r[i] = if denom <= 0.0f32 {
+                    0.0f32
+                } else {
+                    std.f32.clamp(1.0f32 - (1.0f32 - a[i]) / denom, 0.0f32, 1.0f32)
+                }
+                i = i + 1u64
+            }
+        }
+        BlendMode.Hue => {
+            let hsv_b = rgb_to_hsv(b[0], b[1], b[2])
+            let ch = hsv_b[0]
+            let cs = hsv_b[1]
+            if cs != 0.0f32 {
+                let hsv_a = rgb_to_hsv(a[0], a[1], a[2])
+                let tmp = hsv_to_rgb(ch, hsv_a[1], hsv_a[2])
+                let i: u64 = 0u64
+                while i < 3u64 {
+                    r[i] = facm * a[i] + fac * tmp[i]
+                    i = i + 1u64
+                }
+            }
+        }
+        BlendMode.Saturation => {
+            let hsv_a = rgb_to_hsv(a[0], a[1], a[2])
+            let rh = hsv_a[0]
+            let rs = hsv_a[1]
+            let rv = hsv_a[2]
+            if rs != 0.0f32 {
+                let hsv_b = rgb_to_hsv(b[0], b[1], b[2])
+                let cs = hsv_b[1]
+                let tmp = hsv_to_rgb(rh, facm * rs + fac * cs, rv)
+                r[0] = tmp[0]
+                r[1] = tmp[1]
+                r[2] = tmp[2]
+            }
+        }
+        BlendMode.Value => {
+            let hsv_a = rgb_to_hsv(a[0], a[1], a[2])
+            let rh = hsv_a[0]
+            let rs = hsv_a[1]
+            let rv = hsv_a[2]
+            let hsv_b = rgb_to_hsv(b[0], b[1], b[2])
+            let cv = hsv_b[2]
+            let tmp = hsv_to_rgb(rh, rs, facm * rv + fac * cv)
+            r[0] = tmp[0]
+            r[1] = tmp[1]
+            r[2] = tmp[2]
+        }
+        BlendMode.Color => {
+            let hsv_b = rgb_to_hsv(b[0], b[1], b[2])
+            let ch = hsv_b[0]
+            let cs = hsv_b[1]
+            if cs != 0.0f32 {
+                let hsv_a = rgb_to_hsv(a[0], a[1], a[2])
+                let rv = hsv_a[2]
+                let tmp = hsv_to_rgb(ch, cs, rv)
+                let i: u64 = 0u64
+                while i < 3u64 {
+                    r[i] = facm * a[i] + fac * tmp[i]
+                    i = i + 1u64
+                }
+            }
+        }
+        BlendMode.SoftLight => {
+            let i: u64 = 0u64
+            while i < 3u64 {
+                let scr: f32 = 1.0f32 - (1.0f32 - b[i]) * (1.0f32 - a[i])
+                r[i] = facm * a[i] + fac * ((1.0f32 - a[i]) * b[i] * a[i] + a[i] * scr)
+                i = i + 1u64
+            }
+        }
+        BlendMode.LinearLight => {
+            let i: u64 = 0u64
+            while i < 3u64 {
+                r[i] = if b[i] > 0.5f32 {
+                    a[i] + fac * (2.0f32 * (b[i] - 0.5f32))
+                } else {
+                    a[i] + fac * (2.0f32 * b[i] - 1.0f32)
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    r
+}
+
+pub fn eval_mix_color(
+    fac: CompValue,
+    a: CompValue,
+    b: CompValue,
+    mode: BlendMode,
+    use_alpha: bool,
+    clamp_factor: bool,
+    clamp_result: bool,
+    preserve_a_alpha: bool,
+) -> CompValue {
+    cc_map3(a, b, fac, { pa, pb, pf => {
+        let f0: f32 = pf[0]
+        let f: f32 = if clamp_factor { std.f32.clamp(f0, 0.0f32, 1.0f32) } else { f0 }
+        let ff: f32 = if use_alpha { f * pb[3] } else { f }
+        let out = blend_rgba(mode, pa, pb, ff)
+        if preserve_a_alpha {
+            out[3] = pa[3]
+        }
+        if clamp_result {
+            out[0] = std.f32.clamp(out[0], 0.0f32, 1.0f32)
+            out[1] = std.f32.clamp(out[1], 0.0f32, 1.0f32)
+            out[2] = std.f32.clamp(out[2], 0.0f32, 1.0f32)
+            out[3] = std.f32.clamp(out[3], 0.0f32, 1.0f32)
+        }
+        out
+    } })
+}
+
+pub fn eval_mix_float(
+    fac: CompValue,
+    a: CompValue,
+    b: CompValue,
+    clamp_factor: bool,
+) -> CompValue {
+    cc_map3(a, b, fac, { pa, pb, pf => {
+        let f: f32 = if clamp_factor {
+            std.f32.clamp(pf[0], 0.0f32, 1.0f32)
+        } else {
+            pf[0]
+        }
+        let v: f32 = cc_lerp(pa[0], pb[0], f)
+        [v, v, v, 1.0f32]
+    } })
+}
+
+pub fn eval_mix_vector(
+    fac: CompValue,
+    a: CompValue,
+    b: CompValue,
+    non_uniform: bool,
+    clamp_factor: bool,
+) -> CompValue {
+    cc_map3(a, b, fac, { pa, pb, pf => {
+        let fx: f32 = if clamp_factor {
+            std.f32.clamp(pf[0], 0.0f32, 1.0f32)
+        } else {
+            pf[0]
+        }
+        let fy: f32 = if non_uniform {
+            if clamp_factor {
+                std.f32.clamp(pf[1], 0.0f32, 1.0f32)
+            } else {
+                pf[1]
+            }
+        } else {
+            fx
+        }
+        let fz: f32 = if non_uniform {
+            if clamp_factor {
+                std.f32.clamp(pf[2], 0.0f32, 1.0f32)
+            } else {
+                pf[2]
+            }
+        } else {
+            fx
+        }
+        [
+            cc_lerp(pa[0], pb[0], fx),
+            cc_lerp(pa[1], pb[1], fy),
+            cc_lerp(pa[2], pb[2], fz),
+            0.0f32,
+        ]
+    } })
+}
+
+// ---------------------------------------------------------------------------
+// Alpha Over & Alpha Convert
+// ---------------------------------------------------------------------------
+
+/// op_type: 0 = Over, 1 = Disjoint Over, 2 = Conjoint Over.
+pub fn eval_alpha_over(
+    bg: CompValue,
+    fg: CompValue,
+    fac: CompValue,
+    op_type: i32,
+    straight_alpha: bool,
+) -> CompValue {
+    cc_map3(bg, fg, fac, { b, f, pf => {
+        let factor: f32 = pf[0]
+        let fa: f32 = std.f32.clamp(f[3], 0.0f32, 1.0f32)
+        let fc: [f32; 4] = if straight_alpha {
+            [f[0] * fa, f[1] * fa, f[2] * fa, fa]
+        } else {
+            f
+        }
+        let ba: f32 = std.f32.clamp(b[3], 0.0f32, 1.0f32)
+        let mixed: [f32; 4] = if op_type == 1i32 {
+            if fa + ba < 1.0f32 {
+                [fc[0] + b[0], fc[1] + b[1], fc[2] + b[2], fc[3] + b[3]]
+            } else {
+                let inv: f32 = 1.0f32 - fa
+                [
+                    fc[0] + cc_safe_div(b[0], ba) * inv,
+                    fc[1] + cc_safe_div(b[1], ba) * inv,
+                    fc[2] + cc_safe_div(b[2], ba) * inv,
+                    fc[3] + cc_safe_div(b[3], ba) * inv,
+                ]
+            }
+        } else if op_type == 2i32 {
+            if fa > ba {
+                fc
+            } else {
+                let inv: f32 = 1.0f32 - cc_safe_div(fa, ba)
+                [
+                    fc[0] + b[0] * inv,
+                    fc[1] + b[1] * inv,
+                    fc[2] + b[2] * inv,
+                    fc[3] + b[3] * inv,
+                ]
+            }
+        } else {
+            let inv: f32 = 1.0f32 - fa
+            [
+                fc[0] + b[0] * inv,
+                fc[1] + b[1] * inv,
+                fc[2] + b[2] * inv,
+                fc[3] + b[3] * inv,
+            ]
+        }
+        cc_lerp4(b, mixed, factor)
+    } })
+}
+
+/// mode: 0 = Premultiply (Straight to Premul), 1 = Unpremultiply (Premul to Straight).
+pub fn eval_alpha_convert(img: CompValue, mode: i32) -> CompValue {
+    cc_map1(img, { c => {
+        if mode == 1i32 {
+            if c[3] == 0.0f32 || c[3] == 1.0f32 {
+                c
+            } else {
+                let inv: f32 = 1.0f32 / c[3]
+                [c[0] * inv, c[1] * inv, c[2] * inv, c[3]]
+            }
+        } else {
+            [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]]
+        }
+    } })
+}
+
+// ---------------------------------------------------------------------------
+// Color Balance (LGG, ASC CDL, Whitepoint)
+// ---------------------------------------------------------------------------
+
+priv fn cc_lgg_pixel(
+    c: [f32; 4],
+    f: f32,
+    bl: f32,
+    cl: [f32; 4],
+    bg: f32,
+    cg: [f32; 4],
+    bn: f32,
+    cn: [f32; 4],
+) -> [f32; 4] {
+    let t: f32 = std.f32.min(f, 1.0f32)
+    let out: [f32; 3] = [0.0f32; 3]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let lift: f32 = bl + cl[i]
+        let lift_b: f32 = (c[i] - 1.0f32) * (2.0f32 - lift) + 1.0f32
+        let gain: f32 = bn * cn[i]
+        let gain_b: f32 = std.f32.max(lift_b * gain, 0.0f32)
+        let gamma: f32 = std.f32.max(bg * cg[i], 1e-6f32)
+        let gamma_b: f32 = std.f32.pow(gain_b, 1.0f32 / gamma)
+        out[i] = cc_lerp(c[i], gamma_b, t)
+        i = i + 1u64
+    }
+    [out[0], out[1], out[2], c[3]]
+}
+
+pub fn eval_color_balance_lgg(
+    img: CompValue,
+    fac: CompValue,
+    base_lift: CompValue,
+    col_lift: CompValue,
+    base_gamma: CompValue,
+    col_gamma: CompValue,
+    base_gain: CompValue,
+    col_gain: CompValue,
+) -> CompValue {
+    if fac.is_single()
+        && base_lift.is_single()
+        && col_lift.is_single()
+        && base_gamma.is_single()
+        && col_gamma.is_single()
+        && base_gain.is_single()
+        && col_gain.is_single()
+    {
+        let f = fac.as_f32()
+        let bl = base_lift.as_f32()
+        let cl = col_lift.as_single()
+        let bg = base_gamma.as_f32()
+        let cg = col_gamma.as_single()
+        let bn = base_gain.as_f32()
+        let cn = col_gain.as_single()
+        return cc_map1(img, { c => cc_lgg_pixel(c, f, bl, cl, bg, cg, bn, cn) })
+    }
+    let dims: Option<(u64, u64)> = cc_dims(img)
+    if dims is .None { dims = cc_dims(fac) }
+    if dims is .None { dims = cc_dims(base_lift) }
+    if dims is .None { dims = cc_dims(col_lift) }
+    if dims is .None { dims = cc_dims(base_gamma) }
+    if dims is .None { dims = cc_dims(col_gamma) }
+    if dims is .None { dims = cc_dims(base_gain) }
+    if dims is .None { dims = cc_dims(col_gain) }
+    let d = match dims {
+        .Some(v) => v,
+        .None => return CompValue.color(cc_lgg_pixel(
+            img.as_single(),
+            fac.as_f32(),
+            base_lift.as_f32(),
+            col_lift.as_single(),
+            base_gamma.as_f32(),
+            col_gamma.as_single(),
+            base_gain.as_f32(),
+            col_gain.as_single(),
+        )),
+    }
+    let w = d.0
+    let h = d.1
+    let out = FloatImage.new(w, h)
+    let y: u64 = 0u64
+    while y < h {
+        let base = y * w
+        let x: u64 = 0u64
+        while x < w {
+            out.pixels[base + x] = cc_lgg_pixel(
+                img.at(x, y, w, h),
+                fac.at(x, y, w, h)[0],
+                base_lift.at(x, y, w, h)[0],
+                col_lift.at(x, y, w, h),
+                base_gamma.at(x, y, w, h)[0],
+                col_gamma.at(x, y, w, h),
+                base_gain.at(x, y, w, h)[0],
+                col_gain.at(x, y, w, h),
+            )
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    CompValue.image(move out)
+}
+
+priv fn cc_cdl_pixel(
+    c: [f32; 4],
+    f: f32,
+    bo: f32,
+    co: [f32; 4],
+    bp: f32,
+    cp: [f32; 4],
+    bs: f32,
+    cs: [f32; 4],
+) -> [f32; 4] {
+    let t: f32 = std.f32.min(f, 1.0f32)
+    let out: [f32; 3] = [0.0f32; 3]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let slope: f32 = bs * cs[i]
+        let offset: f32 = bo + co[i]
+        let power: f32 = bp * cp[i]
+        let v: f32 = std.f32.pow(std.f32.max(c[i] * slope + offset, 0.0f32), power)
+        out[i] = cc_lerp(c[i], v, t)
+        i = i + 1u64
+    }
+    [out[0], out[1], out[2], c[3]]
+}
+
+pub fn eval_color_balance_cdl(
+    img: CompValue,
+    fac: CompValue,
+    base_offset: CompValue,
+    col_offset: CompValue,
+    base_power: CompValue,
+    col_power: CompValue,
+    base_slope: CompValue,
+    col_slope: CompValue,
+) -> CompValue {
+    if fac.is_single()
+        && base_offset.is_single()
+        && col_offset.is_single()
+        && base_power.is_single()
+        && col_power.is_single()
+        && base_slope.is_single()
+        && col_slope.is_single()
+    {
+        let f = fac.as_f32()
+        let bo = base_offset.as_f32()
+        let co = col_offset.as_single()
+        let bp = base_power.as_f32()
+        let cp = col_power.as_single()
+        let bs = base_slope.as_f32()
+        let cs = col_slope.as_single()
+        return cc_map1(img, { c => cc_cdl_pixel(c, f, bo, co, bp, cp, bs, cs) })
+    }
+    let dims: Option<(u64, u64)> = cc_dims(img)
+    if dims is .None { dims = cc_dims(fac) }
+    if dims is .None { dims = cc_dims(base_offset) }
+    if dims is .None { dims = cc_dims(col_offset) }
+    if dims is .None { dims = cc_dims(base_power) }
+    if dims is .None { dims = cc_dims(col_power) }
+    if dims is .None { dims = cc_dims(base_slope) }
+    if dims is .None { dims = cc_dims(col_slope) }
+    let d = match dims {
+        .Some(v) => v,
+        .None => return CompValue.color(cc_cdl_pixel(
+            img.as_single(),
+            fac.as_f32(),
+            base_offset.as_f32(),
+            col_offset.as_single(),
+            base_power.as_f32(),
+            col_power.as_single(),
+            base_slope.as_f32(),
+            col_slope.as_single(),
+        )),
+    }
+    let w = d.0
+    let h = d.1
+    let out = FloatImage.new(w, h)
+    let y: u64 = 0u64
+    while y < h {
+        let base = y * w
+        let x: u64 = 0u64
+        while x < w {
+            out.pixels[base + x] = cc_cdl_pixel(
+                img.at(x, y, w, h),
+                fac.at(x, y, w, h)[0],
+                base_offset.at(x, y, w, h)[0],
+                col_offset.at(x, y, w, h),
+                base_power.at(x, y, w, h)[0],
+                col_power.at(x, y, w, h),
+                base_slope.at(x, y, w, h)[0],
+                col_slope.at(x, y, w, h),
+            )
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    CompValue.image(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Whitepoint matrix helpers
+// ---------------------------------------------------------------------------
+
+priv fn cc_mat_mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let out: [[f64; 3]; 3] = [[0.0f64; 3]; 3]
+    let r: u64 = 0u64
+    while r < 3u64 {
+        let c: u64 = 0u64
+        while c < 3u64 {
+            out[r][c] = a[r][0u64] * b[0u64][c] + a[r][1u64] * b[1u64][c] + a[r][2u64] * b[2u64][c]
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    out
+}
+
+priv fn cc_mat_vec(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0u64][0u64] * v[0u64] + m[0u64][1u64] * v[1u64] + m[0u64][2u64] * v[2u64],
+        m[1u64][0u64] * v[0u64] + m[1u64][1u64] * v[1u64] + m[1u64][2u64] * v[2u64],
+        m[2u64][0u64] * v[0u64] + m[2u64][1u64] * v[1u64] + m[2u64][2u64] * v[2u64],
+    ]
+}
+
+priv fn cc_cof(m: [[f64; 3]; 3], r: u64, c: u64) -> f64 {
+    let r1: u64 = (r + 1u64) % 3u64
+    let r2: u64 = (r + 2u64) % 3u64
+    let c1: u64 = (c + 1u64) % 3u64
+    let c2: u64 = (c + 2u64) % 3u64
+    m[r1][c1] * m[r2][c2] - m[r1][c2] * m[r2][c1]
+}
+
+priv fn cc_mat_inv(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let det: f64 = m[0u64][0u64] * cc_cof(m, 0u64, 0u64)
+        + m[0u64][1u64] * cc_cof(m, 0u64, 1u64)
+        + m[0u64][2u64] * cc_cof(m, 0u64, 2u64)
+    let out: [[f64; 3]; 3] = [[0.0f64; 3]; 3]
+    let r: u64 = 0u64
+    while r < 3u64 {
+        let c: u64 = 0u64
+        while c < 3u64 {
+            out[r][c] = cc_cof(m, c, r) / det
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    out
+}
+
+priv fn cc_bradford_adapt(src_xyz: [f64; 3], dst_xyz: [f64; 3]) -> [[f64; 3]; 3] {
+    let bradford: [[f64; 3]; 3] = [
+        [0.8951f64, 0.2664f64, -0.1614f64],
+        [-0.7502f64, 1.7135f64, 0.0367f64],
+        [0.0389f64, -0.0685f64, 1.0296f64],
+    ]
+    let s: [f64; 3] = cc_mat_vec(bradford, src_xyz)
+    let d: [f64; 3] = cc_mat_vec(bradford, dst_xyz)
+    let scale: [[f64; 3]; 3] = [
+        [d[0u64] / s[0u64], 0.0f64, 0.0f64],
+        [0.0f64, d[1u64] / s[1u64], 0.0f64],
+        [0.0f64, 0.0f64, d[2u64] / s[2u64]],
+    ]
+    cc_mat_mul(cc_mat_inv(bradford), cc_mat_mul(scale, bradford))
+}
+
+priv fn cc_mat_f32(m: [[f64; 3]; 3]) -> [[f32; 3]; 3] {
+    let out: [[f32; 3]; 3] = [[0.0f32; 3]; 3]
+    let r: u64 = 0u64
+    while r < 3u64 {
+        let c: u64 = 0u64
+        while c < 3u64 {
+            out[r][c] = m[r][c].to_f32()
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    out
+}
+
+priv fn cc_mul_mat3_f32(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0u64][0u64] * v[0u64] + m[0u64][1u64] * v[1u64] + m[0u64][2u64] * v[2u64],
+        m[1u64][0u64] * v[0u64] + m[1u64][1u64] * v[1u64] + m[1u64][2u64] * v[2u64],
+        m[2u64][0u64] * v[0u64] + m[2u64][1u64] * v[1u64] + m[2u64][2u64] * v[2u64],
+    ]
+}
+
+priv fn cc_whitepoint_from_temp_tint(temp: f64, tint: f64) -> [f64; 3] {
+    // Kang et al. Planckian locus approximation + CIE 1960 uv tint offset.
+    let t: f64 = std.f64.clamp(temp, 1667.0f64, 25000.0f64)
+    let x: f64 = if t <= 4000.0f64 {
+        -0.266_123_9e9f64 / (t * t * t) - 0.234_358_9e6f64 / (t * t) + 0.877_695_6e3f64 / t + 0.179_910f64
+    } else {
+        -3.025_846_9e9f64 / (t * t * t) + 2.107_037_9e6f64 / (t * t) + 0.222_634_7e3f64 / t + 0.240_390f64
+    }
+    let y: f64 = if t <= 2222.0f64 {
+        -1.106_381_4f64 * x * x * x - 1.348_110_20f64 * x * x + 2.185_558_32f64 * x - 0.202_196_83f64
+    } else if t <= 4000.0f64 {
+        -0.954_947_6f64 * x * x * x - 1.374_185_93f64 * x * x + 2.091_370_15f64 * x - 0.167_488_67f64
+    } else {
+        3.081_758_0f64 * x * x * x - 5.873_386_70f64 * x * x + 3.751_810_7f64 * x - 0.370_014_83f64
+    }
+    let denom: f64 = -2.0f64 * x + 12.0f64 * y + 3.0f64
+    let u: f64 = 4.0f64 * x / denom
+    let v: f64 = 6.0f64 * y / denom + (tint - 10.0f64) * 0.000_3f64
+    let d2: f64 = 2.0f64 * u - 8.0f64 * v + 4.0f64
+    let xx: f64 = std.f64.clamp(3.0f64 * u / d2, 1e-4f64, 0.99f64)
+    let yy: f64 = std.f64.clamp(2.0f64 * v / d2, 1e-4f64, 0.99f64)
+    [xx / yy, 1.0f64, (1.0f64 - xx - yy) / yy]
+}
+
+pub fn eval_color_balance_whitepoint(
+    img: CompValue,
+    fac: CompValue,
+    in_temp: f32,
+    in_tint: f32,
+    out_temp: f32,
+    out_tint: f32,
+) -> CompValue {
+    let xyz_to_rec709: [[f64; 3]; 3] = [
+        [3.240_969_9f64, -1.537_383_2f64, -0.498_610_8f64],
+        [-0.969_243_6f64, 1.875_967_5f64, 0.041_555_1f64],
+        [0.055_630_1f64, -0.203_977_0f64, 1.056_971_5f64],
+    ]
+    let src: [f64; 3] = cc_whitepoint_from_temp_tint(in_temp.to_f64(), in_tint.to_f64())
+    let dst: [f64; 3] = cc_whitepoint_from_temp_tint(out_temp.to_f64(), out_tint.to_f64())
+    let adapt: [[f64; 3]; 3] = cc_bradford_adapt(src, dst)
+    let rec709_to_xyz: [[f64; 3]; 3] = cc_mat_inv(xyz_to_rec709)
+    let m: [[f32; 3]; 3] = cc_mat_f32(cc_mat_mul(xyz_to_rec709, cc_mat_mul(adapt, rec709_to_xyz)))
+    cc_map2(img, fac, { c, pf => {
+        let t: f32 = std.f32.min(pf[0], 1.0f32)
+        let b = cc_mul_mat3_f32(m, [c[0], c[1], c[2]])
+        [
+            cc_lerp(c[0], b[0], t),
+            cc_lerp(c[1], b[1], t),
+            cc_lerp(c[2], b[2], t),
+            c[3],
+        ]
+    } })
+}
+
+// ---------------------------------------------------------------------------
+// HSV, Bright/Contrast, Exposure, Gamma, Invert, Posterize, Set Alpha, RGB->BW
+// ---------------------------------------------------------------------------
+
+priv fn cc_hue_sat_pixel(c: [f32; 4], h: f32, s: f32, v: f32, f: f32) -> [f32; 4] {
+    let hsv = rgb_to_hsv(c[0], c[1], c[2])
+    let nh: f32 = hsv[0] + h + 0.5f32
+    let hh: f32 = nh - std.f32.floor(nh)
+    let ss: f32 = hsv[1] * s
+    let vv: f32 = hsv[2] * v
+    let rgb = hsv_to_rgb(hh, ss, vv)
+    [
+        cc_lerp(c[0], std.f32.max(rgb[0], 0.0f32), f),
+        cc_lerp(c[1], std.f32.max(rgb[1], 0.0f32), f),
+        cc_lerp(c[2], std.f32.max(rgb[2], 0.0f32), f),
+        c[3],
+    ]
+}
+
+pub fn eval_hue_sat(
+    img: CompValue,
+    hue: CompValue,
+    sat: CompValue,
+    val: CompValue,
+    fac: CompValue,
+) -> CompValue {
+    if hue.is_single() && sat.is_single() && val.is_single() && fac.is_single() {
+        let h = hue.as_f32()
+        let s = sat.as_f32()
+        let v = val.as_f32()
+        let f = fac.as_f32()
+        return cc_map1(img, { c => cc_hue_sat_pixel(c, h, s, v, f) })
+    }
+    let dims: Option<(u64, u64)> = cc_dims(img)
+    if dims is .None { dims = cc_dims(hue) }
+    if dims is .None { dims = cc_dims(sat) }
+    if dims is .None { dims = cc_dims(val) }
+    if dims is .None { dims = cc_dims(fac) }
+    let d = match dims {
+        .Some(v) => v,
+        .None => return CompValue.color(cc_hue_sat_pixel(
+            img.as_single(),
+            hue.as_f32(),
+            sat.as_f32(),
+            val.as_f32(),
+            fac.as_f32(),
+        )),
+    }
+    let w = d.0
+    let h = d.1
+    let out = FloatImage.new(w, h)
+    let y: u64 = 0u64
+    while y < h {
+        let base = y * w
+        let x: u64 = 0u64
+        while x < w {
+            out.pixels[base + x] = cc_hue_sat_pixel(
+                img.at(x, y, w, h),
+                hue.at(x, y, w, h)[0],
+                sat.at(x, y, w, h)[0],
+                val.at(x, y, w, h)[0],
+                fac.at(x, y, w, h)[0],
+            )
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    CompValue.image(move out)
+}
+
+pub fn eval_bright_contrast(
+    img: CompValue,
+    bright: CompValue,
+    contrast: CompValue,
+) -> CompValue {
+    cc_map3(img, bright, contrast, { c, pb, pc => {
+        let scaled_b: f32 = pb[0] / 100.0f32
+        let delta0: f32 = pc[0] / 200.0f32
+        let mo: (f32, f32) = if pc[0] > 0.0f32 {
+            let m: f32 = 1.0f32 / std.f32.max(1.0f32 - delta0 * 2.0f32, std.f32.EPSILON)
+            (m, m * (scaled_b - delta0))
+        } else {
+            let delta: f32 = -delta0
+            let m: f32 = std.f32.max(1.0f32 - delta * 2.0f32, 0.0f32)
+            (m, m * scaled_b + delta)
+        }
+        let mult: f32 = mo.0
+        let offset: f32 = mo.1
+        [
+            c[0] * mult + offset,
+            c[1] * mult + offset,
+            c[2] * mult + offset,
+            c[3],
+        ]
+    } })
+}
+
+pub fn eval_exposure(img: CompValue, exposure: CompValue) -> CompValue {
+    if exposure.is_single() {
+        let scale: f32 = std.f32.exp2(exposure.as_f32())
+        return cc_map1(img, { c => [c[0] * scale, c[1] * scale, c[2] * scale, c[3]] })
+    }
+    cc_map2(img, exposure, { c, pe => {
+        let scale: f32 = std.f32.exp2(pe[0])
+        [c[0] * scale, c[1] * scale, c[2] * scale, c[3]]
+    } })
+}
+
+pub fn eval_gamma(img: CompValue, gamma: CompValue) -> CompValue {
+    cc_map2(img, gamma, { c, pg => {
+        let g: f32 = pg[0]
+        let r: f32 = if c[0] > 0.0f32 { std.f32.pow(c[0], g) } else { c[0] }
+        let gg: f32 = if c[1] > 0.0f32 { std.f32.pow(c[1], g) } else { c[1] }
+        let b: f32 = if c[2] > 0.0f32 { std.f32.pow(c[2], g) } else { c[2] }
+        [r, gg, b, c[3]]
+    } })
+}
+
+pub fn eval_invert(
+    img: CompValue,
+    fac: CompValue,
+    invert_color: bool,
+    invert_alpha: bool,
+) -> CompValue {
+    cc_map2(img, fac, { c, pf => {
+        let f: f32 = pf[0]
+        let inv: [f32; 4] = [
+            if invert_color { 1.0f32 - c[0] } else { c[0] },
+            if invert_color { 1.0f32 - c[1] } else { c[1] },
+            if invert_color { 1.0f32 - c[2] } else { c[2] },
+            if invert_alpha { 1.0f32 - c[3] } else { c[3] },
+        ]
+        cc_lerp4(c, inv, f)
+    } })
+}
+
+pub fn eval_posterize(img: CompValue, steps: CompValue) -> CompValue {
+    cc_map2(img, steps, { c, ps => {
+        let s: f32 = std.f32.clamp(ps[0], 2.0f32, 1024.0f32)
+        [
+            std.f32.floor(c[0] * s) / s,
+            std.f32.floor(c[1] * s) / s,
+            std.f32.floor(c[2] * s) / s,
+            c[3],
+        ]
+    } })
+}
+
+/// mode: 0 = Apply Mask (multiply RGBA by alpha), 1 = Replace Alpha.
+pub fn eval_set_alpha(img: CompValue, alpha: CompValue, mode: i32) -> CompValue {
+    cc_map2(img, alpha, { c, pa => {
+        let a: f32 = pa[0]
+        if mode == 1i32 {
+            [c[0], c[1], c[2], a]
+        } else {
+            [c[0] * a, c[1] * a, c[2] * a, c[3] * a]
+        }
+    } })
+}
+
+pub fn eval_rgb_to_bw(img: CompValue) -> CompValue {
+    cc_map1(img, { c => {
+        let l: f32 = cc_luma(c)
+        [l, l, l, 1.0f32]
+    } })
+}
+
+// ---------------------------------------------------------------------------
+// Separate / Combine Color
+// ---------------------------------------------------------------------------
+
+/// mode: 0=RGB, 1=HSV, 2=HSL, 3=YCbCr, 4=YUV.
+pub fn eval_separate_color(img: CompValue, mode: u8, ycc_mode: u8) -> [CompValue; 4] {
+    let tmp = cc_map1(img, { c => {
+        let xyz: [f32; 3] = if mode == 1u8 {
+            rgb_to_hsv(c[0], c[1], c[2])
+        } else if mode == 2u8 {
+            rgb_to_hsl(c[0], c[1], c[2])
+        } else if mode == 3u8 {
+            rgb_to_ycc(c[0], c[1], c[2], ycc_mode)
+        } else if mode == 4u8 {
+            rgb_to_yuv(c[0], c[1], c[2])
+        } else {
+            [c[0], c[1], c[2]]
+        }
+        [xyz[0], xyz[1], xyz[2], c[3]]
+    } })
+    [
+        cc_map1(tmp, { p => [p[0], p[0], p[0], 1.0f32] }),
+        cc_map1(tmp, { p => [p[1], p[1], p[1], 1.0f32] }),
+        cc_map1(tmp, { p => [p[2], p[2], p[2], 1.0f32] }),
+        cc_map1(tmp, { p => [p[3], p[3], p[3], 1.0f32] }),
+    ]
+}
+
+priv fn cc_combine_pixel(x: f32, y: f32, z: f32, alpha: f32, mode: u8, ycc_mode: u8) -> [f32; 4] {
+    let rgb: [f32; 3] = if mode == 1u8 {
+        hsv_to_rgb(x, y, z)
+    } else if mode == 2u8 {
+        hsl_to_rgb(x, y, z)
+    } else if mode == 3u8 {
+        ycc_to_rgb(x, y, z, ycc_mode)
+    } else if mode == 4u8 {
+        yuv_to_rgb(x, y, z)
+    } else {
+        [x, y, z]
+    }
+    [rgb[0], rgb[1], rgb[2], alpha]
+}
+
+pub fn eval_combine_color(
+    c0: CompValue,
+    c1: CompValue,
+    c2: CompValue,
+    a: CompValue,
+    mode: u8,
+    ycc_mode: u8,
+) -> CompValue {
+    let dims: Option<(u64, u64)> = cc_dims(c0)
+    if dims is .None { dims = cc_dims(c1) }
+    if dims is .None { dims = cc_dims(c2) }
+    if dims is .None { dims = cc_dims(a) }
+    let d = match dims {
+        .Some(v) => v,
+        .None => return CompValue.color(cc_combine_pixel(
+            c0.as_f32(), c1.as_f32(), c2.as_f32(), a.as_f32(), mode, ycc_mode,
+        )),
+    }
+    let w = d.0
+    let h = d.1
+    let out = FloatImage.new(w, h)
+    let y: u64 = 0u64
+    while y < h {
+        let base = y * w
+        let x: u64 = 0u64
+        while x < w {
+            out.pixels[base + x] = cc_combine_pixel(
+                c0.at(x, y, w, h)[0],
+                c1.at(x, y, w, h)[0],
+                c2.at(x, y, w, h)[0],
+                a.at(x, y, w, h)[0],
+                mode,
+                ycc_mode,
+            )
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    CompValue.image(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Tone Map (Reinhard Simple 2002 & Reinhard/Devlin Photoreceptor 2005)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct ToneMapParams {
+    /// 0 = Rh Simple, 1 = R/D Photoreceptor.
+    pub kind: i32
+    pub key: f32
+    pub balance: f32
+    pub gamma: f32
+    pub intensity: f32
+    pub contrast: f32
+    pub light_adaptation: f32
+    pub chromatic_adaptation: f32
+}
+
+pub fn eval_tone_map(img: CompValue, p: ToneMapParams) -> CompValue {
+    if img.is_single() {
+        return img.clone()
+    }
+    let src = match img {
+        .Image(s) => s,
+        _ => { return img.clone() },
+    }
+    if src.is_empty() {
+        return img.clone()
+    }
+    let n: u64 = src.pixels.len()
+    let sum_log_luma: f64 = 0.0f64
+    let min_luma: f32 = std.f32.INFINITY
+    let max_luma: f32 = std.f32.NEG_INFINITY
+    let sum_r: f64 = 0.0f64
+    let sum_g: f64 = 0.0f64
+    let sum_b: f64 = 0.0f64
+    let idx: u64 = 0u64
+    while idx < n {
+        let c = src.pixels[idx]
+        let l: f32 = std.f32.max(cc_luma(c), 0.0f32)
+        let ll: f64 = std.f64.ln(std.f64.max(l.to_f64(), 1e-5f64))
+        sum_log_luma = sum_log_luma + ll
+        min_luma = std.f32.min(min_luma, l)
+        max_luma = std.f32.max(max_luma, l)
+        sum_r = sum_r + c[0].to_f64()
+        sum_g = sum_g + c[1].to_f64()
+        sum_b = sum_b + c[2].to_f64()
+        idx = idx + 1u64
+    }
+    let nf: f64 = n.to_f64()
+    let avg_log_luma: f32 = (sum_log_luma / nf).to_f32()
+    if p.kind == 1i32 {
+        let mean_col: [f32; 4] = [
+            (sum_r / nf).to_f32(),
+            (sum_g / nf).to_f32(),
+            (sum_b / nf).to_f32(),
+            1.0f32,
+        ]
+        let mean_luma: f32 = cc_luma(mean_col)
+        let ca: f32 = std.f32.clamp(p.chromatic_adaptation, 0.0f32, 1.0f32)
+        let la: f32 = std.f32.clamp(p.light_adaptation, 0.0f32, 1.0f32)
+        let global_adapt: [f32; 3] = [
+            cc_lerp(mean_luma, mean_col[0], ca),
+            cc_lerp(mean_luma, mean_col[1], ca),
+            cc_lerp(mean_luma, mean_col[2], ca),
+        ]
+        let intensity: f32 = std.f32.exp(-p.intensity)
+        let contrast: f32 = if p.contrast > 0.0f32 {
+            p.contrast
+        } else {
+            let log_max: f32 = std.f32.ln(std.f32.max(max_luma, 1e-5f32))
+            let log_min: f32 = std.f32.ln(std.f32.max(min_luma, 1e-5f32))
+            let denom: f32 = log_max - log_min
+            let k: f32 = if std.f32.abs(denom) > 1e-6f32 {
+                (log_max - avg_log_luma) / denom
+            } else {
+                0.5f32
+            }
+            0.3f32 + 0.7f32 * std.f32.pow(std.f32.max(k, 0.0f32), 1.4f32)
+        }
+        cc_map1(img, { c => {
+            let l: f32 = cc_luma(c)
+            let out: [f32; 3] = [0.0f32; 3]
+            let i: u64 = 0u64
+            while i < 3u64 {
+                let local: f32 = cc_lerp(l, c[i], ca)
+                let adapt: f32 = cc_lerp(global_adapt[i], local, la)
+                let semi: f32 = std.f32.pow(std.f32.max(intensity * adapt, 0.0f32), contrast)
+                out[i] = cc_safe_div(c[i], c[i] + semi)
+                i = i + 1u64
+            }
+            [out[0], out[1], out[2], c[3]]
+        } })
+    } else {
+        let geom_mean: f32 = std.f32.exp(avg_log_luma)
+        let luma_scale: f32 = if geom_mean != 0.0f32 {
+            std.f32.max(p.key, 0.0f32) / geom_mean
+        } else {
+            0.0f32
+        }
+        let blend: f32 = std.f32.max(p.balance, 0.0f32)
+        let inv_gamma: f32 = if p.gamma > 0.0f32 { 1.0f32 / p.gamma } else { 0.0f32 }
+        cc_map1(img, { c => {
+            let out: [f32; 3] = [0.0f32; 3]
+            let i: u64 = 0u64
+            while i < 3u64 {
+                let sc: f32 = c[i] * luma_scale
+                let tm0: f32 = cc_safe_div(sc, blend + sc)
+                let tm: f32 = if inv_gamma != 0.0f32 {
+                    std.f32.pow(std.f32.max(tm0, 0.0f32), inv_gamma)
+                } else {
+                    tm0
+                }
+                out[i] = tm
+                i = i + 1u64
+            }
+            [out[0], out[1], out[2], c[3]]
+        } })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CurveMapping (RGB Curves / Float Curve / Vector Curve)
+// ---------------------------------------------------------------------------
+
+/// One baked 1D Blender CurveMap channel matching BKE_curvemapping_evaluateF.
+pub struct BakedCurve {
+    pub lo: f32
+    pub hi: f32
+    pub left: f32
+    pub right: f32
+    pub lut: [f32; 257]
+}
+
+pub fn BakedCurve.default() -> BakedCurve {
+    let lut: [f32; 257] = [0.0f32; 257]
+    let i: u64 = 0u64
+    while i < 257u64 {
+        lut[i] = i.to_f32() / 256.0f32
+        i = i + 1u64
+    }
+    BakedCurve { lo: 0.0f32, hi: 1.0f32, left: 1.0f32, right: 1.0f32, lut: lut }
+}
+
+impl std.Default for BakedCurve {
+    fn default() -> BakedCurve {
+        BakedCurve.default()
+    }
+}
+
+priv fn cc_slope(v: math.Vec2, extend: bool) -> f32 {
+    if !extend || v.x == 0.0f32 {
+        0.0f32
+    } else {
+        v.y / v.x
+    }
+}
+
+pub fn BakedCurve.bake(points: [(math.Vec2, i64)], clip: [f32; 2], extend: bool) -> Option<BakedCurve> {
+    let n: u64 = points.len()
+    if n < 2u64 {
+        return .None
+    }
+    let chk: u64 = 0u64
+    while chk < n {
+        if !points[chk].0.is_finite() {
+            return .None
+        }
+        chk = chk + 1u64
+    }
+    let ord: u64 = 1u64
+    while ord < n {
+        if points[ord - 1u64].0.x > points[ord].0.x {
+            return .None
+        }
+        ord = ord + 1u64
+    }
+    let lo: f32 = std.f32.min(clip[0u64], points[0u64].0.x)
+    let hi: f32 = std.f32.max(clip[1u64], points[n - 1u64].0.x)
+    if hi <= lo || !std.f32.is_finite(hi - lo) {
+        return .None
+    }
+    let handles: Vec<[math.Vec2; 3]> = Vec.with_capacity<[math.Vec2; 3]>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let p: math.Vec2 = points[i].0
+        let flags: i64 = points[i].1
+        let a: math.Vec2 = if i > 0u64 {
+            p.sub(points[i - 1u64].0)
+        } else {
+            points[1u64].0.sub(p)
+        }
+        let b: math.Vec2 = if i + 1u64 < n {
+            points[i + 1u64].0.sub(p)
+        } else {
+            a
+        }
+        let dir: math.Vec2 = a.normalize_or_zero()
+            .add(b.normalize_or_zero())
+            .normalize_or_zero()
+            .div(math.Vec2.splat(2.5614f32))
+        let left0: math.Vec2 = if (flags & 2i64) != 0i64 {
+            p.sub(a.div(math.Vec2.splat(3.0f32)))
+        } else {
+            p.sub(dir.scale(a.length()))
+        }
+        let right0: math.Vec2 = if (flags & 2i64) != 0i64 {
+            p.add(b.div(math.Vec2.splat(3.0f32)))
+        } else {
+            p.add(dir.scale(b.length()))
+        }
+        let left: math.Vec2 = left0
+        let right: math.Vec2 = right0
+        if (flags & 6i64) == 4i64 && i > 0u64 && i + 1u64 < n {
+            if a.y * b.y <= 0.0f32 {
+                left.y = p.y
+                right.y = p.y
+            } else {
+                left.y = std.f32.clamp(
+                    left.y,
+                    std.f32.min(p.y, points[i - 1u64].0.y),
+                    std.f32.max(p.y, points[i - 1u64].0.y),
+                )
+                right.y = std.f32.clamp(
+                    right.y,
+                    std.f32.min(p.y, points[i + 1u64].0.y),
+                    std.f32.max(p.y, points[i + 1u64].0.y),
+                )
+            }
+        }
+        handles.push([left, p, right])
+        i = i + 1u64
+    }
+    if n > 2u64 {
+        let pairs: [(u64, u64, u64); 2] = [(0u64, 1u64, 2u64), (n - 1u64, n - 2u64, 0u64)]
+        let t: u64 = 0u64
+        while t < 2u64 {
+            let pi: u64 = pairs[t].0
+            let pj: u64 = pairs[t].1
+            let side: u64 = pairs[t].2
+            if (points[pi].1 & 6i64) != 0i64 {
+                // Skipped: handle-marked endpoint keeps its handles.
+                t = t + 1u64
+            } else {
+                let p: math.Vec2 = points[pi].0
+                let v0: math.Vec2 = handles[pj][2u64 - side].sub(p)
+                let v: math.Vec2 = if pi == 0u64 {
+                    math.Vec2.new(std.f32.max(v0.x, 0.0f32), v0.y)
+                } else {
+                    math.Vec2.new(std.f32.min(v0.x, 0.0f32), v0.y)
+                }
+                if v.length() > std.f32.EPSILON {
+                    let vv: math.Vec2 = v.scale(handles[pi][side].distance(p) / v.length())
+                    let row: [math.Vec2; 3] = handles[pi]
+                    row[side] = p.add(vv)
+                    row[2u64 - side] = p.sub(vv)
+                    handles[pi] = row
+                }
+                t = t + 1u64
+            }
+        }
+    }
+    let left: f32 = cc_slope(handles[0u64][0u64].sub(points[0u64].0), extend)
+    let right: f32 = cc_slope(handles[n - 1u64][2u64].sub(points[n - 1u64].0), extend)
+    let samples: Vec<math.Vec2> = Vec.with_capacity<math.Vec2>((n - 1u64) * 32u64)
+    let pi: u64 = 0u64
+    while pi + 1u64 < n {
+        let p: math.Vec2 = handles[pi][1u64]
+        let a0: math.Vec2 = handles[pi][2u64]
+        let b0: math.Vec2 = handles[pi + 1u64][0u64]
+        let q: math.Vec2 = handles[pi + 1u64][1u64]
+        let a: math.Vec2 = a0
+        let b: math.Vec2 = b0
+        let width: f32 = q.x - p.x
+        let extent: f32 = std.f32.abs(a.x - p.x) + std.f32.abs(b.x - q.x)
+        if extent > width && extent > 0.0f32 {
+            let scalew: f32 = width / extent
+            a = p.add(a.sub(p).scale(scalew))
+            b = q.add(b.sub(q).scale(scalew))
+        }
+        let d1: math.Vec2 = a.sub(p).scale(3.0f32).div(math.Vec2.splat(31.0f32))
+        let d2: math.Vec2 = p.sub(a.scale(2.0f32)).add(b)
+            .scale(3.0f32)
+            .div(math.Vec2.splat(31.0f32 * 31.0f32))
+        let d3: math.Vec2 = q.sub(p).add(a.sub(b).scale(3.0f32))
+            .div(math.Vec2.splat(31.0f32 * 31.0f32 * 31.0f32))
+        let pos: math.Vec2 = p
+        let step: math.Vec2 = d1.add(d2).add(d3)
+        let delta: math.Vec2 = d2.scale(2.0f32).add(d3.scale(6.0f32))
+        let si: u64 = 0u64
+        while si < 32u64 {
+            samples.push(pos)
+            pos = pos.add(step)
+            step = step.add(delta)
+            delta = delta.add(d3.scale(6.0f32))
+            si = si + 1u64
+        }
+        pi = pi + 1u64
+    }
+    let lut: [f32; 257] = [0.0f32; 257]
+    let j: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 257u64 {
+        let x: f32 = lo + (hi - lo) / 256.0f32 * i.to_f32()
+        while j + 1u64 < samples.len() && samples[j].x <= x {
+            j = j + 1u64
+        }
+        let b: math.Vec2 = samples[j]
+        if j == 0u64 || x >= b.x {
+            if std.f32.abs(x - b.x) < 1e-6f32 {
+                lut[i] = b.y
+            } else {
+                let sl: f32 = if j == 0u64 { left } else { right }
+                lut[i] = b.y + (x - b.x) * sl
+            }
+        } else {
+            let a: math.Vec2 = samples[j - 1u64]
+            let t: f32 = if b.x == a.x { 0.0f32 } else { (x - a.x) / (b.x - a.x) }
+            lut[i] = a.y * (1.0f32 - t) + b.y * t
+        }
+        i = i + 1u64
+    }
+    return .Some(BakedCurve { lo: lo, hi: hi, left: left, right: right, lut: lut })
+}
+
+pub fn BakedCurve.eval(curve: BakedCurve, x: f32) -> f32 {
+    if x <= curve.lo {
+        return curve.lut[0u64] + (x - curve.lo) * curve.left
+    }
+    if x >= curve.hi {
+        return curve.lut[256u64] + (x - curve.hi) * curve.right
+    }
+    let f: f32 = (x - curve.lo) * (256.0f32 / (curve.hi - curve.lo))
+    let i: u64 = std.num.min(f.to_u64(), 255u64)
+    curve.lut[i] + (curve.lut[i + 1u64] - curve.lut[i]) * (f - i.to_f32())
+}
+
+/// Baked 4-channel CurveMapping (R, G, B, Combined).
+pub struct BakedCurveMapping {
+    pub channels: [BakedCurve; 4]
+    pub film_like: bool
+    pub use_clip: bool
+    pub clip_min_y: f32
+    pub clip_max_y: f32
+}
+
+pub fn BakedCurveMapping.default() -> BakedCurveMapping {
+    BakedCurveMapping {
+        channels: [
+            BakedCurve.default(),
+            BakedCurve.default(),
+            BakedCurve.default(),
+            BakedCurve.default(),
+        ],
+        film_like: false,
+        use_clip: false,
+        clip_min_y: 0.0f32,
+        clip_max_y: 0.0f32,
+    }
+}
+
+impl std.Default for BakedCurveMapping {
+    fn default() -> BakedCurveMapping {
+        BakedCurveMapping.default()
+    }
+}
+
+priv fn cc_sort3_indices(a: f32, b: f32, c: f32) -> (u64, u64, u64) {
+    let idx: [u64; 3] = [0u64, 1u64, 2u64]
+    let v: [f32; 3] = [a, b, c]
+    if v[idx[0u64]] > v[idx[1u64]] {
+        let tmp = idx[0u64]
+        idx[0u64] = idx[1u64]
+        idx[1u64] = tmp
+    }
+    if v[idx[1u64]] > v[idx[2u64]] {
+        let tmp = idx[1u64]
+        idx[1u64] = idx[2u64]
+        idx[2u64] = tmp
+    }
+    if v[idx[0u64]] > v[idx[1u64]] {
+        let tmp = idx[0u64]
+        idx[0u64] = idx[1u64]
+        idx[1u64] = tmp
+    }
+    (idx[0u64], idx[1u64], idx[2u64])
+}
+
+/// Evaluate matching BKE_curvemapping_evaluate_premulRGBF_ex (RGB then C).
+pub fn BakedCurveMapping.eval_rgb(
+    curves: BakedCurveMapping,
+    rgb: [f32; 3],
+    black: [f32; 3],
+    white: [f32; 3],
+) -> [f32; 3] {
+    let s: [f32; 3] = [0.0f32; 3]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let bw: f32 = if white[i] != black[i] {
+            1.0f32 / (white[i] - black[i])
+        } else {
+            0.0f32
+        }
+        s[i] = (rgb[i] - black[i]) * bw
+        i = i + 1u64
+    }
+    if curves.film_like {
+        let r: f32 = s[0u64]
+        let g: f32 = s[1u64]
+        let b: f32 = s[2u64]
+        let sorted = cc_sort3_indices(r, g, b)
+        let i_min: u64 = sorted.0
+        let i_mid: u64 = sorted.1
+        let i_max: u64 = sorted.2
+        let vmin: f32 = s[i_min]
+        let vmid: f32 = s[i_mid]
+        let vmax: f32 = s[i_max]
+        let out: [f32; 3] = [0.0f32; 3]
+        let omax: f32 = curves.channels[3u64].eval(vmax)
+        let omin: f32 = curves.channels[3u64].eval(vmin)
+        out[i_max] = omax
+        out[i_min] = omin
+        out[i_mid] = if vmax > vmin {
+            omin + (omax - omin) * (vmid - vmin) / (vmax - vmin)
+        } else {
+            omin
+        }
+        return out
+    }
+    [
+        curves.channels[3u64].eval(curves.channels[0u64].eval(s[0u64])),
+        curves.channels[3u64].eval(curves.channels[1u64].eval(s[1u64])),
+        curves.channels[3u64].eval(curves.channels[2u64].eval(s[2u64])),
+    ]
+}
+
+priv fn cc_rgb_curves_pixel(
+    c: [f32; 4],
+    f: f32,
+    bl: [f32; 4],
+    wh: [f32; 4],
+    curves: BakedCurveMapping,
+) -> [f32; 4] {
+    let t: f32 = std.f32.clamp(f, 0.0f32, 1.0f32)
+    let res: [f32; 3] = curves.eval_rgb([c[0], c[1], c[2]], [bl[0], bl[1], bl[2]], [wh[0], wh[1], wh[2]])
+    [
+        cc_lerp(c[0], res[0], t),
+        cc_lerp(c[1], res[1], t),
+        cc_lerp(c[2], res[2], t),
+        c[3],
+    ]
+}
+
+pub fn eval_rgb_curves(
+    img: CompValue,
+    fac: CompValue,
+    black: CompValue,
+    white: CompValue,
+    curves: BakedCurveMapping,
+) -> CompValue {
+    if fac.is_single() && black.is_single() && white.is_single() {
+        let f = fac.as_f32()
+        let bl = black.as_single()
+        let wh = white.as_single()
+        return cc_map1(img, { c => cc_rgb_curves_pixel(c, f, bl, wh, curves) })
+    }
+    let dims0: Option<(u64, u64)> = cc_dims(img)
+    let dims1: Option<(u64, u64)> = cc_dims(fac)
+    let dims2: Option<(u64, u64)> = cc_dims(black)
+    let dims3: Option<(u64, u64)> = cc_dims(white)
+    let d = match dims0 {
+        .Some(v) => v,
+        .None => match dims1 {
+            .Some(v) => v,
+            .None => match dims2 {
+                .Some(v) => v,
+                .None => match dims3 {
+                    .Some(v) => v,
+                    .None => return CompValue.color(cc_rgb_curves_pixel(
+                        img.as_single(),
+                        fac.as_f32(),
+                        black.as_single(),
+                        white.as_single(),
+                        curves,
+                    )),
+                },
+            },
+        },
+    }
+    let w = d.0
+    let h = d.1
+    let out = FloatImage.new(w, h)
+    let y: u64 = 0u64
+    while y < h {
+        let base = y * w
+        let x: u64 = 0u64
+        while x < w {
+            out.pixels[base + x] = cc_rgb_curves_pixel(
+                img.at(x, y, w, h),
+                fac.at(x, y, w, h)[0],
+                black.at(x, y, w, h),
+                white.at(x, y, w, h),
+                curves,
+            )
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    CompValue.image(move out)
+}
+
+pub fn eval_float_curve(val: CompValue, fac: CompValue, curve: BakedCurve) -> CompValue {
+    cc_map2(val, fac, { v, f => {
+        let t: f32 = std.f32.clamp(f[0], 0.0f32, 1.0f32)
+        let out: f32 = cc_lerp(v[0], curve.eval(v[0]), t)
+        [out, out, out, 1.0f32]
+    } })
+}
+
+pub fn eval_vector_curve(
+    vec: CompValue,
+    fac: CompValue,
+    curves: BakedCurveMapping,
+) -> CompValue {
+    cc_map2(vec, fac, { v, f => {
+        let t: f32 = std.f32.clamp(f[0], 0.0f32, 1.0f32)
+        [
+            cc_lerp(v[0], curves.channels[0u64].eval(v[0]), t),
+            cc_lerp(v[1], curves.channels[1u64].eval(v[1]), t),
+            cc_lerp(v[2], curves.channels[2u64].eval(v[2]), t),
+            0.0f32,
+        ]
+    } })
+}
+
+// ---------------------------------------------------------------------------
+// Color Ramp (matches BKE_colorband_evaluate)
+// ---------------------------------------------------------------------------
+
+pub struct ColorRampData {
+    pub stops: Vec<(f32, [f32; 4])>
+    pub interpolation: u8
+    pub hue_interpolation: u8
+    pub color_mode: u8
+}
+
+pub fn ColorRampData.default() -> ColorRampData {
+    let stops: Vec<(f32, [f32; 4])> = Vec.new<(f32, [f32; 4])>()
+    stops.push((0.0f32, [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+    stops.push((1.0f32, [1.0f32, 1.0f32, 1.0f32, 1.0f32]))
+    ColorRampData {
+        stops: stops,
+        interpolation: 0u8,
+        hue_interpolation: 0u8,
+        color_mode: 0u8,
+    }
+}
+
+impl std.Default for ColorRampData {
+    fn default() -> ColorRampData {
+        ColorRampData.default()
+    }
+}
+
+priv fn cc_hmod(h: f32) -> f32 {
+    if h < 1.0f32 { h } else { h - 1.0f32 }
+}
+
+priv fn cc_hue_interp(mode: u8, mfac: f32, fac: f32, h1_in: f32, h2_in: f32) -> f32 {
+    let h1: f32 = cc_hmod(h1_in)
+    let h2: f32 = cc_hmod(h2_in)
+    let delta: f32 = h2 - h1
+    let wrap: bool = match mode {
+        0u8 => std.f32.abs(delta) > 0.5f32,
+        1u8 => std.f32.abs(delta) < 0.5f32,
+        2u8 => delta > 0.0f32,
+        3u8 => delta < 0.0f32,
+        _ => false,
+    }
+    if !wrap {
+        mfac * h1 + fac * h2
+    } else if delta >= 0.0f32 {
+        cc_hmod(mfac * (h1 + 1.0f32) + fac * h2)
+    } else {
+        cc_hmod(mfac * h1 + fac * (h2 + 1.0f32))
+    }
+}
+
+pub fn ColorRampData.eval(ramp: ColorRampData, x: f32) -> [f32; 4] {
+    let stops = ramp.stops
+    if stops.len() == 0u64 {
+        return [x, x, x, 1.0f32]
+    }
+    let tot: u64 = stops.len()
+    if tot == 1u64 {
+        return stops[0u64].1
+    }
+    let ipotype: u8 = if ramp.color_mode == 0u8 { ramp.interpolation } else { 0u8 }
+    let is_flat: bool = ipotype == 0u8 || ipotype == 1u8 || ipotype == 4u8
+    if x <= stops[0u64].0 && is_flat {
+        return stops[0u64].1
+    }
+    let lo_i: u64 = 0u64
+    let hi_i: u64 = tot
+    while lo_i < hi_i {
+        let mid: u64 = lo_i + (hi_i - lo_i) / 2u64
+        if stops[mid].0 <= x {
+            lo_i = mid + 1u64
+        } else {
+            hi_i = mid
+        }
+    }
+    let a: u64 = lo_i
+    let right: (f32, [f32; 4]) = stops[std.num.min(a, tot - 1u64)]
+    let left: (f32, [f32; 4]) = stops[if a == 0u64 { 0u64 } else { a - 1u64 }]
+    if a == tot {
+        if is_flat {
+            return left.1
+        }
+        right.0 = 1.0f32
+    } else if a == 0u64 {
+        left.0 = 0.0f32
+    }
+    if ipotype == 4u8 {
+        return left.1
+    }
+    let fac0: f32 = if left.0 != right.0 {
+        (x - right.0) / (left.0 - right.0)
+    } else if a != tot {
+        0.0f32
+    } else {
+        1.0f32
+    }
+    let fac: f32 = fac0
+    if ipotype == 2u8 || ipotype == 3u8 {
+        let next: (f32, [f32; 4]) = if a >= tot - 1u64 { right } else { stops[a + 1u64] }
+        let prev: (f32, [f32; 4]) = if a < 2u64 { left } else { stops[a - 2u64] }
+        let f: f32 = std.f32.clamp(fac, 0.0f32, 1.0f32)
+        let t2: f32 = f * f
+        let t3: f32 = t2 * f
+        let w: [f32; 4] = if ipotype == 3u8 {
+            let fc: f32 = 0.71f32
+            [
+                -fc * t3 + 2.0f32 * fc * t2 - fc * f,
+                (2.0f32 - fc) * t3 + (fc - 3.0f32) * t2 + 1.0f32,
+                (fc - 2.0f32) * t3 + (3.0f32 - 2.0f32 * fc) * t2 + fc * f,
+                fc * t3 - fc * t2,
+            ]
+        } else {
+            [
+                -t3 / 6.0f32 + 0.5f32 * t2 - 0.5f32 * f + 1.0f32 / 6.0f32,
+                0.5f32 * t3 - t2 + 2.0f32 / 3.0f32,
+                -0.5f32 * t3 + 0.5f32 * t2 + 0.5f32 * f + 1.0f32 / 6.0f32,
+                t3 / 6.0f32,
+            ]
+        }
+        let out: [f32; 4] = [0.0f32; 4]
+        let i: u64 = 0u64
+        while i < 4u64 {
+            out[i] = std.f32.clamp(
+                w[3u64] * prev.1[i] + w[2u64] * left.1[i] + w[1u64] * right.1[i] + w[0u64] * next.1[i],
+                0.0f32,
+                1.0f32,
+            )
+            i = i + 1u64
+        }
+        return out
+    }
+    let fac_out: f32 = if ipotype == 1u8 {
+        let fac2: f32 = fac * fac
+        3.0f32 * fac2 - 2.0f32 * fac2 * fac
+    } else {
+        fac
+    }
+    let mfac: f32 = 1.0f32 - fac_out
+    if ramp.color_mode == 1u8 || ramp.color_mode == 2u8 {
+        let c1: [f32; 3] = if ramp.color_mode == 1u8 {
+            rgb_to_hsv(right.1[0u64], right.1[1u64], right.1[2u64])
+        } else {
+            rgb_to_hsl(right.1[0u64], right.1[1u64], right.1[2u64])
+        }
+        let c2: [f32; 3] = if ramp.color_mode == 1u8 {
+            rgb_to_hsv(left.1[0u64], left.1[1u64], left.1[2u64])
+        } else {
+            rgb_to_hsl(left.1[0u64], left.1[1u64], left.1[2u64])
+        }
+        let h: f32 = cc_hue_interp(ramp.hue_interpolation, mfac, fac_out, c1[0u64], c2[0u64])
+        let s: f32 = mfac * c1[1u64] + fac_out * c2[1u64]
+        let v: f32 = mfac * c1[2u64] + fac_out * c2[2u64]
+        let rgb: [f32; 3] = if ramp.color_mode == 1u8 {
+            hsv_to_rgb(h, s, v)
+        } else {
+            hsl_to_rgb(h, s, v)
+        }
+        [rgb[0u64], rgb[1u64], rgb[2u64], mfac * right.1[3u64] + fac_out * left.1[3u64]]
+    } else {
+        let out: [f32; 4] = [0.0f32; 4]
+        let i: u64 = 0u64
+        while i < 4u64 {
+            out[i] = mfac * right.1[i] + fac_out * left.1[i]
+            i = i + 1u64
+        }
+        out
+    }
+}
+
+pub fn eval_color_ramp(fac: CompValue, ramp: ColorRampData) -> (CompValue, CompValue) {
+    let col = cc_map1(fac, { p => ramp.eval(p[0]) })
+    let alpha = cc_map1(col, { p => [p[3], p[3], p[3], 1.0f32] })
+    (col, alpha)
+}
+
+// ---------------------------------------------------------------------------
+// Convert Color Space (Blender 5.3 OCIO spaces)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum CcTransfer {
+    Linear
+    Srgb
+    FilmicLog
+    AgxLog
+}
+
+priv fn cc_parse_color_space(name: str) -> ([[f64; 3]; 3], CcTransfer) {
+    let xyz_to_rec709: [[f64; 3]; 3] = [
+        [3.240_969_9f64, -1.537_383_2f64, -0.498_610_8f64],
+        [-0.969_243_6f64, 1.875_967_5f64, 0.041_555_1f64],
+        [0.055_630_1f64, -0.203_977_0f64, 1.056_971_5f64],
+    ]
+    let xyz_to_rec2020: [[f64; 3]; 3] = [
+        [1.716_651_2f64, -0.355_670_8f64, -0.253_366_3f64],
+        [-0.666_684_4f64, 1.616_481_2f64, 0.015_768_5f64],
+        [0.017_639_9f64, -0.042_770_6f64, 0.942_103_1f64],
+    ]
+    let xyz_to_p3d65: [[f64; 3]; 3] = [
+        [2.493_496_9f64, -0.931_383_6f64, -0.402_710_8f64],
+        [-0.829_489_0f64, 1.762_664_1f64, 0.023_624_7f64],
+        [0.035_845_8f64, -0.076_172_4f64, 0.956_884_5f64],
+    ]
+    let xyz_to_egamut: [[f64; 3]; 3] = [
+        [1.525_052_8f64, -0.315_913_5f64, -0.122_658_3f64],
+        [-0.509_152_6f64, 1.333_327_4f64, 0.138_284_4f64],
+        [0.095_715_3f64, 0.050_897_4f64, 0.787_955_8f64],
+    ]
+    let ap0_to_xyz_d60: [[f64; 3]; 3] = [
+        [0.952_552_395_9f64, 0.0f64, 0.000_093_678_6f64],
+        [0.343_966_449_8f64, 0.728_166_096_6f64, -0.072_132_546_4f64],
+        [0.0f64, 0.0f64, 1.008_825_184_4f64],
+    ]
+    let ap1_to_xyz_d60: [[f64; 3]; 3] = [
+        [0.662_454_181_1f64, 0.134_004_206_5f64, 0.156_187_687_0f64],
+        [0.272_228_716_8f64, 0.674_081_765_8f64, 0.053_689_517_4f64],
+        [-0.005_574_649_5f64, 0.004_060_733_5f64, 1.010_339_100_3f64],
+    ]
+    let identity: [[f64; 3]; 3] = [
+        [1.0f64, 0.0f64, 0.0f64],
+        [0.0f64, 1.0f64, 0.0f64],
+        [0.0f64, 0.0f64, 1.0f64],
+    ]
+    let d60_xyz: [f64; 3] = [
+        0.32168f64 / 0.33767f64,
+        1.0f64,
+        (1.0f64 - 0.32168f64 - 0.33767f64) / 0.33767f64,
+    ]
+    let d65_xyz: [f64; 3] = [
+        0.3127f64 / 0.3290f64,
+        1.0f64,
+        (1.0f64 - 0.3127f64 - 0.3290f64) / 0.3290f64,
+    ]
+    let d60_to_d65: [[f64; 3]; 3] = cc_bradford_adapt(d60_xyz, d65_xyz)
+    let k: str = ba_core.str_ascii_lower(std.text.trim(name))
+    match k {
+        "srgb" | "srgb_rec709_display" | "srgb_texture" => (cc_mat_inv(xyz_to_rec709), CcTransfer.Srgb),
+        "linear rec.2020" | "lin_rec2020" | "lin_rec2020_scene" => {
+            (cc_mat_inv(xyz_to_rec2020), CcTransfer.Linear)
+        }
+        "display p3" | "srgb_p3d65_display" => (cc_mat_inv(xyz_to_p3d65), CcTransfer.Srgb),
+        "linear display p3" | "lin_p3d65" | "lin_p3d65_scene" => {
+            (cc_mat_inv(xyz_to_p3d65), CcTransfer.Linear)
+        }
+        "linear filmlight e-gamut" => (cc_mat_inv(xyz_to_egamut), CcTransfer.Linear),
+        "aces2065-1" | "lin_ap0_scene" => (cc_mat_mul(d60_to_d65, ap0_to_xyz_d60), CcTransfer.Linear),
+        "acescg" | "lin_ap1_scene" => (cc_mat_mul(d60_to_d65, ap1_to_xyz_d60), CcTransfer.Linear),
+        "linear cie-xyz d65" | "lin_ciexyzd65_scene" | "xyz" | "xyz d65" => {
+            (identity, CcTransfer.Linear)
+        }
+        "filmic log" => (cc_mat_inv(xyz_to_rec709), CcTransfer.FilmicLog),
+        "agx log" => (cc_mat_inv(xyz_to_rec2020), CcTransfer.AgxLog),
+        _ => (cc_mat_inv(xyz_to_rec709), CcTransfer.Linear),
+    }
+}
+
+priv fn cc_decode_transfer(v: f32, tr: CcTransfer) -> f32 {
+    match tr {
+        CcTransfer.Linear => v,
+        CcTransfer.Srgb => cc_srgb_to_linear(v),
+        CcTransfer.FilmicLog => {
+            let lo: f32 = -12.473_931f32
+            let hi: f32 = 4.026_068_8f32
+            std.f32.exp2(v * (hi - lo) + lo)
+        }
+        CcTransfer.AgxLog => {
+            let lo: f32 = -12.473_93f32
+            let hi: f32 = 12.526_069f32
+            std.f32.exp2(v * (hi - lo) + lo)
+        }
+    }
+}
+
+priv fn cc_encode_transfer(v: f32, tr: CcTransfer) -> f32 {
+    match tr {
+        CcTransfer.Linear => v,
+        CcTransfer.Srgb => cc_linear_to_srgb(v),
+        CcTransfer.FilmicLog => {
+            let lo: f32 = -12.473_931f32
+            let hi: f32 = 4.026_068_8f32
+            std.f32.clamp((std.f32.log2(std.f32.max(v, 1e-10f32)) - lo) / (hi - lo), 0.0f32, 1.0f32)
+        }
+        CcTransfer.AgxLog => {
+            let lo: f32 = -12.473_93f32
+            let hi: f32 = 12.526_069f32
+            std.f32.clamp((std.f32.log2(std.f32.max(v, 1e-10f32)) - lo) / (hi - lo), 0.0f32, 1.0f32)
+        }
+    }
+}
+
+pub fn eval_convert_color_space(img: CompValue, from: str, to: str) -> CompValue {
+    let fl: str = ba_core.str_ascii_lower(std.text.trim(from))
+    let tl: str = ba_core.str_ascii_lower(std.text.trim(to))
+    if fl == tl || fl == "non-color" || fl == "raw" || tl == "non-color" || tl == "raw" {
+        return img.clone()
+    }
+    let fdot = cc_parse_color_space(from)
+    let tdot = cc_parse_color_space(to)
+    let from_to_xyz = fdot.0
+    let from_tr = fdot.1
+    let to_to_xyz = tdot.0
+    let to_tr = tdot.1
+    let m: [[f32; 3]; 3] = cc_mat_f32(cc_mat_mul(cc_mat_inv(to_to_xyz), from_to_xyz))
+    cc_map1(img, { c => {
+        let lin: [f32; 3] = [
+            cc_decode_transfer(c[0], from_tr),
+            cc_decode_transfer(c[1], from_tr),
+            cc_decode_transfer(c[2], from_tr),
+        ]
+        let conv: [f32; 3] = cc_mul_mat3_f32(m, lin)
+        [
+            cc_encode_transfer(conv[0], to_tr),
+            cc_encode_transfer(conv[1], to_tr),
+            cc_encode_transfer(conv[2], to_tr),
+            c[3],
+        ]
+    } })
+}

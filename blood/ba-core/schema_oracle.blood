@@ -1,0 +1,1341 @@
+namespace ba_core.schema_oracle
+
+// Frozen Blender 5.3.0 schema oracle: native operators, RNA structs, node
+// sockets, modifiers and constraints. Describes are full command results keyed
+// by explicit kind; operator polls describe the live session. A live DOM can
+// override just the poll.
+
+priv const SO_KIND_STRUCT: str = "struct"
+priv const SO_KIND_OPERATOR: str = "operator"
+priv const SO_KIND_SHADER_NODE: str = "shader_node"
+priv const SO_KIND_GEOMETRY_NODE: str = "geometry_node"
+priv const SO_KIND_COMPOSITOR_NODE: str = "compositor_node"
+priv const SO_KIND_FUNCTION_NODE: str = "function_node"
+priv const SO_KIND_MODIFIER: str = "modifier"
+priv const SO_KIND_CONSTRAINT: str = "constraint"
+priv const SO_KINDS_LIST: str = "struct, operator, shader_node, geometry_node, compositor_node, function_node, modifier, constraint"
+priv const SO_DESCRIPTION_PREVIEW: u64 = 240u64
+priv const SO_SOCKET_PREVIEW: u64 = 8u64
+
+@derive(Copy, Eq, Show)
+priv struct SoSpan {
+    priv start: u64
+    priv end: u64
+}
+
+priv struct SoRawStruct {
+    priv name: str
+    priv description: str
+}
+
+priv struct SoRawOperator {
+    priv name: str
+    priv description: str
+    priv headless_safe: bool
+}
+
+priv struct SoRawNode {
+    priv kind: str
+    priv inputs: Vec<str>
+    priv outputs: Vec<str>
+}
+
+priv struct SoRawIndex {
+    priv blender_version: str
+    priv structs: std.BTreeMap<str, SoRawStruct>
+    priv operators: std.BTreeMap<str, SoRawOperator>
+    priv nodes: std.BTreeMap<str, SoRawNode>
+    priv modifiers: std.BTreeSet<str>
+    priv constraints: std.BTreeSet<str>
+}
+
+priv struct SoEntry {
+    priv kind: str
+    priv id: str
+    priv name: str
+    priv description: str
+    priv id_lower: str
+    priv name_lower: str
+    priv haystack: str
+    priv headless_safe: Option<bool>
+    priv inputs: Vec<str>
+    priv outputs: Vec<str>
+}
+
+priv struct SoOracleIndex {
+    priv blender_version: str
+    priv entries: Vec<SoEntry>
+    priv operators: std.BTreeMap<str, SoRawOperator>
+    priv nodes: std.BTreeMap<str, SoRawNode>
+    priv structs: std.BTreeMap<str, SoRawStruct>
+    priv modifiers: std.BTreeSet<str>
+    priv constraints: std.BTreeSet<str>
+    priv postings: Map<u32, Vec<u32>>
+}
+
+@derive(Copy)
+priv struct SoRanked {
+    priv score: f64
+    priv idx: u32
+}
+
+priv struct SoSearchQuery {
+    priv query: str
+    priv category: str
+    priv tokens: Vec<str>
+    priv headless_only: bool
+    priv limit: u64
+}
+
+priv struct SoDescribeQuery {
+    priv identifier: str
+    priv requested_kind: Option<str>
+}
+
+pub struct Oracle {
+    priv index: SoOracleIndex
+    priv raw: Vec<u8>
+    priv describes: std.BTreeMap<str, SoSpan>
+}
+
+priv fn so_bad(expected: str) -> std.json.Bad {
+    std.json.Bad { at: 0u64, field: Option.None, expected: expected.clone(), found: std.json.Token.Other }
+}
+
+priv fn so_is_node_kind(kind: str) -> bool {
+    kind == SO_KIND_SHADER_NODE || kind == SO_KIND_GEOMETRY_NODE || kind == SO_KIND_COMPOSITOR_NODE || kind == SO_KIND_FUNCTION_NODE
+}
+
+priv fn so_is_all_kind(kind: str) -> bool {
+    kind == SO_KIND_STRUCT || kind == SO_KIND_OPERATOR || so_is_node_kind(kind) || kind == SO_KIND_MODIFIER || kind == SO_KIND_CONSTRAINT
+}
+
+priv fn so_node_kind_static(kind: str) -> str {
+    if kind == SO_KIND_SHADER_NODE {
+        return SO_KIND_SHADER_NODE.clone()
+    }
+    if kind == SO_KIND_GEOMETRY_NODE {
+        return SO_KIND_GEOMETRY_NODE.clone()
+    }
+    if kind == SO_KIND_COMPOSITOR_NODE {
+        return SO_KIND_COMPOSITOR_NODE.clone()
+    }
+    if kind == SO_KIND_FUNCTION_NODE {
+        return SO_KIND_FUNCTION_NODE.clone()
+    }
+    SO_KIND_STRUCT.clone()
+}
+
+priv fn so_all_kinds_hint() -> str {
+    let hint: str = "Use one of: "
+    hint.push(SO_KINDS_LIST)
+    hint
+}
+
+priv fn so_cmd_internal(e: ba_core.Error) -> ba_core.engine_abi.CommandError {
+    ba_core.engine_abi.CommandError.new(ba_core.engine_abi.ErrorCode.InternalError, e.message)
+}
+
+priv fn so_bad_kind_error() -> ba_core.engine_abi.CommandError {
+    ba_core.engine_abi.CommandError.new(ba_core.engine_abi.ErrorCode.ValidationError, "kind must be one of the schema oracle kinds").with_hint(so_all_kinds_hint())
+}
+
+@overflow(wrap)
+priv fn so_trigram_at(s: str, at: u64) -> u32 {
+    let b0: u32 = s.byte(at).to_u32()
+    let b1: u32 = s.byte(at + 1u64).to_u32()
+    let b2: u32 = s.byte(at + 2u64).to_u32()
+    ((b0 << 16u32) | (b1 << 8u32)) | b2
+}
+
+priv fn so_parse_value(bs: [u8]) -> Result<std.json.Value, ba_core.Error> {
+    let out: Result<std.json.Value, ba_core.Error> = try {
+        Result.Ok(std.json.Value.parse_bytes(bs)?)
+    } catch {
+        e => Result.Err(ba_core.from_json(e))
+    }
+    out
+}
+
+priv fn so_decompress_embed() -> Result<Vec<u8>, ba_core.Error> {
+    let frame = ba_core.base64_decode(EMBED_ORACLE_ZST_B64)?
+    let out: Result<Vec<u8>, ba_core.Error> = try {
+        Result.Ok(std.compress.zstd.decompress(frame.view_of(), std.u64.MAX)?)
+    } catch {
+        e => Result.Err(ba_core.from_zstd(e))
+    }
+    out
+}
+
+priv fn so_field_str_or(c: std.json.Cursor, key: str, fallback: str) -> str fails { std.json.Bad } {
+    let value: str = fallback.clone()
+    let field = c.get_field(key)?
+    if field is .Some(fc) {
+        value = fc.as_str()?
+    }
+    value
+}
+
+priv fn so_field_bool_or(c: std.json.Cursor, key: str, fallback: bool) -> bool fails { std.json.Bad } {
+    let value: bool = fallback
+    let field = c.get_field(key)?
+    if field is .Some(fc) {
+        value = fc.as_bool()?
+    }
+    value
+}
+
+priv fn so_field_str_vec(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let out = Vec.new<str>()
+    let field = c.get_field(key)?
+    if field is .Some(ac) {
+        if !(ac.kind()? is std.json.Kind.Array) {
+            fail so_bad(key)
+        }
+        let cur = ac
+        while true {
+            let e = cur.next_elem()?
+            if e is .Some(ec) {
+                out.push(ec.as_str()?)
+            } else {
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn so_field_str_set(c: std.json.Cursor, key: str) -> std.BTreeSet<str> fails { std.json.Bad } {
+    let out = std.BTreeSet.new<str>()
+    let field = c.get_field(key)?
+    if field is .Some(ac) {
+        if !(ac.kind()? is std.json.Kind.Array) {
+            fail so_bad(key)
+        }
+        let cur = ac
+        while true {
+            let e = cur.next_elem()?
+            if e is .Some(ec) {
+                let _ = out.insert(ec.as_str()?)
+            } else {
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn so_parse_raw_struct(c: std.json.Cursor) -> SoRawStruct fails { std.json.Bad } {
+    let name = so_field_str_or(c, "name", "")?
+    let description = so_field_str_or(c, "description", "")?
+    SoRawStruct { name: name, description: description }
+}
+
+priv fn so_parse_raw_operator(c: std.json.Cursor) -> SoRawOperator fails { std.json.Bad } {
+    let name = so_field_str_or(c, "name", "")?
+    let description = so_field_str_or(c, "description", "")?
+    let headless_safe = so_field_bool_or(c, "headless_safe", false)?
+    SoRawOperator { name: name, description: description, headless_safe: headless_safe }
+}
+
+priv fn so_parse_raw_node(c: std.json.Cursor) -> SoRawNode fails { std.json.Bad } {
+    let kind = so_field_str_or(c, "kind", "")?
+    let inputs = so_field_str_vec(c, "inputs")?
+    let outputs = so_field_str_vec(c, "outputs")?
+    SoRawNode { kind: kind, inputs: inputs, outputs: outputs }
+}
+
+priv fn so_parse_structs_field(c: std.json.Cursor, key: str) -> std.BTreeMap<str, SoRawStruct> fails { std.json.Bad } {
+    let out = std.BTreeMap.new<str, SoRawStruct>()
+    let field = c.get_field(key)?
+    if field is .Some(mc) {
+        if !(mc.kind()? is std.json.Kind.Object) {
+            fail so_bad(key)
+        }
+        let cur = mc
+        while true {
+            let nf = cur.next_field()?
+            if nf is .Some(fld) {
+                let k = fld.key_str()?
+                out.insert(k, so_parse_raw_struct(fld.value)?)
+            } else {
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn so_parse_operators_field(c: std.json.Cursor, key: str) -> std.BTreeMap<str, SoRawOperator> fails { std.json.Bad } {
+    let out = std.BTreeMap.new<str, SoRawOperator>()
+    let field = c.get_field(key)?
+    if field is .Some(mc) {
+        if !(mc.kind()? is std.json.Kind.Object) {
+            fail so_bad(key)
+        }
+        let cur = mc
+        while true {
+            let nf = cur.next_field()?
+            if nf is .Some(fld) {
+                let k = fld.key_str()?
+                out.insert(k, so_parse_raw_operator(fld.value)?)
+            } else {
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn so_parse_nodes_field(c: std.json.Cursor, key: str) -> std.BTreeMap<str, SoRawNode> fails { std.json.Bad } {
+    let out = std.BTreeMap.new<str, SoRawNode>()
+    let field = c.get_field(key)?
+    if field is .Some(mc) {
+        if !(mc.kind()? is std.json.Kind.Object) {
+            fail so_bad(key)
+        }
+        let cur = mc
+        while true {
+            let nf = cur.next_field()?
+            if nf is .Some(fld) {
+                let k = fld.key_str()?
+                out.insert(k, so_parse_raw_node(fld.value)?)
+            } else {
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn so_default_raw_index() -> SoRawIndex {
+    SoRawIndex {
+        blender_version: ""
+        structs: std.BTreeMap.new<str, SoRawStruct>()
+        operators: std.BTreeMap.new<str, SoRawOperator>()
+        nodes: std.BTreeMap.new<str, SoRawNode>()
+        modifiers: std.BTreeSet.new<str>()
+        constraints: std.BTreeSet.new<str>()
+    }
+}
+
+priv fn so_parse_raw_index(c: std.json.Cursor) -> SoRawIndex fails { std.json.Bad } {
+    let version = so_field_str_or(c, "blender_version", "")?
+    let structs = so_parse_structs_field(c, "structs")?
+    let operators = so_parse_operators_field(c, "operators")?
+    let nodes = so_parse_nodes_field(c, "nodes")?
+    let modifiers = so_field_str_set(c, "modifiers")?
+    let constraints = so_field_str_set(c, "constraints")?
+    SoRawIndex { blender_version: version, structs: structs, operators: operators, nodes: nodes, modifiers: modifiers, constraints: constraints }
+}
+
+priv fn so_build_postings(entries: [SoEntry]) -> Map<u32, Vec<u32>> {
+    let postings = Map.new<u32, Vec<u32>>()
+    let idx: u64 = 0u64
+    while idx < entries.len() {
+        let hay = entries[idx].haystack
+        let n = hay.len()
+        if n >= 3u64 {
+            let last = n - 3u64
+            let at: u64 = 0u64
+            while at <= last {
+                let key = so_trigram_at(hay, at)
+                std.Map.push_entry(mut postings, key, idx.to_u32())
+                at = at + 1u64
+            }
+        }
+        idx = idx + 1u64
+    }
+    postings
+}
+
+priv fn so_build_index(move raw: SoRawIndex) -> SoOracleIndex {
+    let entries = Vec.with_capacity<SoEntry>(raw.structs.len() + raw.operators.len())
+    let struct_pairs = raw.structs.entries_cloned()
+    for pair in move struct_pairs {
+        let id = pair.0
+        let info = pair.1
+        let kind: str = if raw.nodes.get_view(id) is .Some(node) {
+            so_node_kind_static(node.kind)
+        } else if raw.modifiers.contains(id) {
+            SO_KIND_MODIFIER.clone()
+        } else if raw.constraints.contains(id) {
+            SO_KIND_CONSTRAINT.clone()
+        } else {
+            SO_KIND_STRUCT.clone()
+        }
+        let inputs = Vec.new<str>()
+        let outputs = Vec.new<str>()
+        if raw.nodes.get_view(id) is .Some(node) {
+            let vi: u64 = 0u64
+            while vi < node.inputs.len() {
+                inputs.push(node.inputs[vi].clone())
+                vi = vi + 1u64
+            }
+            let vo: u64 = 0u64
+            while vo < node.outputs.len() {
+                outputs.push(node.outputs[vo].clone())
+                vo = vo + 1u64
+            }
+        }
+        let nm = info.name
+        let desc = info.description
+        let id_lower = std.text.lower(id)
+        let name_lower = std.text.lower(nm)
+        let hay: str = id.clone()
+        hay.push(" ")
+        hay.push(nm)
+        hay.push(" ")
+        hay.push(desc)
+        let haystack = std.text.lower(hay)
+        entries.push(SoEntry {
+            kind: kind
+            id: id
+            name: nm
+            description: desc
+            id_lower: id_lower
+            name_lower: name_lower
+            haystack: haystack
+            headless_safe: .None
+            inputs: inputs
+            outputs: outputs
+        })
+    }
+    let op_pairs = raw.operators.entries_cloned()
+    for pair in move op_pairs {
+        let id = pair.0
+        let info = pair.1
+        let nm = info.name
+        let desc = info.description
+        let headless_safe = info.headless_safe
+        let id_lower = std.text.lower(id)
+        let name_lower = std.text.lower(nm)
+        let hay: str = id.clone()
+        hay.push(" ")
+        hay.push(nm)
+        hay.push(" ")
+        hay.push(desc)
+        let haystack = std.text.lower(hay)
+        entries.push(SoEntry {
+            kind: SO_KIND_OPERATOR.clone()
+            id: id
+            name: nm
+            description: desc
+            id_lower: id_lower
+            name_lower: name_lower
+            haystack: haystack
+            headless_safe: .Some(headless_safe)
+            inputs: Vec.new<str>()
+            outputs: Vec.new<str>()
+        })
+    }
+    let postings = so_build_postings(entries.view_of())
+    SoOracleIndex {
+        blender_version: raw.blender_version
+        entries: entries
+        operators: raw.operators
+        nodes: raw.nodes
+        structs: raw.structs
+        modifiers: raw.modifiers
+        constraints: raw.constraints
+        postings: postings
+    }
+}
+
+priv fn so_build_oracle_inner(move raw: Vec<u8>) -> Oracle fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw.view_of())
+    let desc = root.field("describes")?
+    let describes = std.BTreeMap.new<str, SoSpan>()
+    let dcur = desc
+    while true {
+        let f = dcur.next_field()?
+        if f is .Some(fld) {
+            let end = dcur.offset()
+            let vraw = fld.value.raw()?
+            let start = end - vraw.len()
+            let key = fld.key_str()?
+            describes.insert(key, SoSpan { start: start, end: end })
+        } else {
+            break
+        }
+    }
+    let raw_index: SoRawIndex = if (root.get_field("index")?) is .Some(ic) {
+        so_parse_raw_index(ic)?
+    } else {
+        so_default_raw_index()
+    }
+    let index = so_build_index(move raw_index)
+    Oracle { index: index, raw: raw, describes: describes }
+}
+
+pub fn Oracle.load() -> Result<Oracle, ba_core.Error> {
+    let raw = so_decompress_embed()?
+    let out: Result<Oracle, ba_core.Error> = try {
+        Result.Ok(so_build_oracle_inner(move raw)?)
+    } catch {
+        e => Result.Err(ba_core.from_json(e))
+    }
+    out
+}
+
+pub fn Oracle.entries(o: Oracle) -> Result<Vec<(str, std.json.Value)>, ba_core.Error> {
+    let pairs = o.describes.entries_cloned()
+    let out = Vec.with_capacity<(str, std.json.Value)>(pairs.len())
+    let j: u64 = 0u64
+    while j < pairs.len() {
+        let key = pairs[j].0.clone()
+        let sp = SoSpan { start: pairs[j].1.start, end: pairs[j].1.end }
+        let val = so_parse_value(o.raw.view_of()[sp.start..sp.end])?
+        out.push((key, val))
+        j = j + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn Oracle.lookup(o: Oracle, kind: str, id: str) -> Result<Option<std.json.Value>, ba_core.Error> {
+    let key: str = kind.clone()
+    key.push(":")
+    key.push(id)
+    if o.describes.get_view(key) is .Some(sp) {
+        let val = so_parse_value(o.raw.view_of()[sp.start..sp.end])?
+        return .Ok(.Some(val))
+    }
+    .Ok(.None)
+}
+
+pub fn Oracle.struct_count(o: Oracle) -> u64 {
+    o.index.structs.len()
+}
+
+pub fn Oracle.operator_count(o: Oracle) -> u64 {
+    o.index.operators.len()
+}
+
+pub fn Oracle.node_count(o: Oracle) -> u64 {
+    o.index.nodes.len()
+}
+
+pub fn Oracle.describes_count(o: Oracle) -> u64 {
+    o.describes.len()
+}
+
+pub fn Oracle.blender_version(o: Oracle) -> str {
+    o.index.blender_version.clone()
+}
+
+pub fn Oracle.index(o: Oracle) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("blender_version", ba_core.j_str(o.index.blender_version))
+    obj.push("structs", ba_core.j_u64(o.index.structs.len()))
+    obj.push("operators", ba_core.j_u64(o.index.operators.len()))
+    obj.push("nodes", ba_core.j_u64(o.index.nodes.len()))
+    obj.push("modifiers", ba_core.j_u64(o.index.modifiers.len()))
+    obj.push("constraints", ba_core.j_u64(o.index.constraints.len()))
+    obj.push("entries", ba_core.j_u64(o.index.entries.len()))
+    obj.push("describes", ba_core.j_u64(o.describes.len()))
+    obj.finish()
+}
+
+pub fn Oracle.list(o: Oracle, kind: Option<str>) -> Vec<(str, str)> {
+    o.index.pool_for(kind)
+}
+
+pub fn Oracle.search_with_meta(o: Oracle, params: std.json.Value, build_ms: f64, cached: bool) -> Result<std.json.Value, ba_core.engine_abi.CommandError> {
+    let q = so_prepare_search(params)?
+    .Ok(so_run_search(o, q, build_ms, cached))
+}
+
+pub fn Oracle.search(o: Oracle, params: std.json.Value) -> Result<std.json.Value, ba_core.engine_abi.CommandError> {
+    o.search_with_meta(params, 0.0f64, true)
+}
+
+pub fn Oracle.describe(o: Oracle, params: std.json.Value) -> Result<std.json.Value, ba_core.engine_abi.CommandError> {
+    let q = so_prepare_describe(params)?
+    so_run_describe(o, q)
+}
+
+pub fn Oracle.describe_with_poll(o: Oracle, params: std.json.Value, poll: str -> Option<str>) -> Result<std.json.Value, ba_core.engine_abi.CommandError> {
+    let q = so_prepare_describe(params)?
+    let result = so_run_describe(o, q)?
+    so_apply_poll(mut result, poll)?
+    .Ok(result)
+}
+
+priv fn SoOracleIndex.pool_for(i: SoOracleIndex, kind: Option<str>) -> Vec<(str, str)> {
+    let pool = Vec.new<(str, str)>()
+    if kind is .Some(k) {
+        if k == SO_KIND_OPERATOR {
+            let ids = i.operators.keys_cloned()
+            let j: u64 = 0u64
+            while j < ids.len() {
+                pool.push((ids[j].clone(), SO_KIND_OPERATOR.clone()))
+                j = j + 1u64
+            }
+            return pool
+        }
+        if so_is_node_kind(k) {
+            let node_kind = k.clone()
+            let ids = i.nodes.keys_cloned()
+            let j: u64 = 0u64
+            while j < ids.len() {
+                if i.nodes.get_view(ids[j]) is .Some(node) {
+                    if node.kind == node_kind {
+                        pool.push((ids[j].clone(), so_node_kind_static(node_kind)))
+                    }
+                }
+                j = j + 1u64
+            }
+            return pool
+        }
+        if k == SO_KIND_MODIFIER {
+            let ids = i.modifiers.to_vec_cloned()
+            let j: u64 = 0u64
+            while j < ids.len() {
+                pool.push((ids[j].clone(), SO_KIND_MODIFIER.clone()))
+                j = j + 1u64
+            }
+            return pool
+        }
+        if k == SO_KIND_CONSTRAINT {
+            let ids = i.constraints.to_vec_cloned()
+            let j: u64 = 0u64
+            while j < ids.len() {
+                pool.push((ids[j].clone(), SO_KIND_CONSTRAINT.clone()))
+                j = j + 1u64
+            }
+            return pool
+        }
+        if k == SO_KIND_STRUCT {
+            let ids = i.structs.keys_cloned()
+            let j: u64 = 0u64
+            while j < ids.len() {
+                pool.push((ids[j].clone(), SO_KIND_STRUCT.clone()))
+                j = j + 1u64
+            }
+            return pool
+        }
+    }
+    let op_ids = i.operators.keys_cloned()
+    let oi: u64 = 0u64
+    while oi < op_ids.len() {
+        pool.push((op_ids[oi].clone(), SO_KIND_OPERATOR.clone()))
+        oi = oi + 1u64
+    }
+    let node_ids = i.nodes.keys_cloned()
+    let ni: u64 = 0u64
+    while ni < node_ids.len() {
+        if i.nodes.get_view(node_ids[ni]) is .Some(node) {
+            pool.push((node_ids[ni].clone(), so_node_kind_static(node.kind)))
+        }
+        ni = ni + 1u64
+    }
+    let mod_ids = i.modifiers.to_vec_cloned()
+    let mi: u64 = 0u64
+    while mi < mod_ids.len() {
+        pool.push((mod_ids[mi].clone(), SO_KIND_MODIFIER.clone()))
+        mi = mi + 1u64
+    }
+    let con_ids = i.constraints.to_vec_cloned()
+    let ci: u64 = 0u64
+    while ci < con_ids.len() {
+        pool.push((con_ids[ci].clone(), SO_KIND_CONSTRAINT.clone()))
+        ci = ci + 1u64
+    }
+    let struct_ids = i.structs.keys_cloned()
+    let si: u64 = 0u64
+    while si < struct_ids.len() {
+        pool.push((struct_ids[si].clone(), SO_KIND_STRUCT.clone()))
+        si = si + 1u64
+    }
+    pool
+}
+
+priv fn SoOracleIndex.resolve(i: SoOracleIndex, identifier: str, kind: Option<str>) -> Option<(str, str)> {
+    let pool = i.pool_for(kind)
+    let j: u64 = 0u64
+    while j < pool.len() {
+        let id = pool[j].0.clone()
+        if id == identifier {
+            return .Some((id, pool[j].1.clone()))
+        }
+        j = j + 1u64
+    }
+    let lowered = std.text.lower(identifier)
+    let matches = Vec.new<(str, str, u64)>()
+    let k: u64 = 0u64
+    while k < pool.len() {
+        let id = pool[k].0.clone()
+        if std.text.lower(id) == lowered {
+            matches.push((id, pool[k].1.clone(), k))
+        }
+        k = k + 1u64
+    }
+    matches.sort_by { a, b =>
+        if a.0.len() < b.0.len() {
+            Ordering.Less
+        } else if a.0.len() > b.0.len() {
+            Ordering.Greater
+        } else if a.0 != b.0 {
+            std.text.cmp(a.0, b.0)
+        } else if a.2 < b.2 {
+            Ordering.Less
+        } else if a.2 > b.2 {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    if matches.is_empty() {
+        return .None
+    }
+    let first = matches[0].0.clone()
+    let first_kind = matches[0].1.clone()
+    .Some((first, first_kind))
+}
+
+priv fn so_levenshtein(a: str, b: str) -> u64 {
+    let av = Vec.new<u32>()
+    for c in std.text.chars(a) {
+        let u: u32 = c
+        av.push(u)
+    }
+    let bv = Vec.new<u32>()
+    for c in std.text.chars(b) {
+        let u: u32 = c
+        bv.push(u)
+    }
+    if av.is_empty() {
+        return bv.len()
+    }
+    if bv.is_empty() {
+        return av.len()
+    }
+    let prev = Vec.with_capacity<u64>(bv.len() + 1u64)
+    let cur = Vec.with_capacity<u64>(bv.len() + 1u64)
+    let j: u64 = 0u64
+    while j <= bv.len() {
+        prev.push(j)
+        cur.push(0u64)
+        j = j + 1u64
+    }
+    let i: u64 = 0u64
+    while i < av.len() {
+        cur[0] = i + 1u64
+        let k: u64 = 0u64
+        while k < bv.len() {
+            let cost: u64 = if av[i] != bv[k] { 1u64 } else { 0u64 }
+            let d1 = prev[k + 1u64] + 1u64
+            let d2 = cur[k] + 1u64
+            let d3 = prev[k] + cost
+            cur[k + 1u64] = std.num.min(d1, std.num.min(d2, d3))
+            k = k + 1u64
+        }
+        std.mem.swap(mut prev, mut cur)
+        i = i + 1u64
+    }
+    prev[bv.len()]
+}
+
+priv fn SoOracleIndex.suggestions(i: SoOracleIndex, identifier: str, kind: Option<str>) -> Vec<str> {
+    let pool = i.pool_for(kind)
+    let lowered = std.text.lower(identifier)
+    let threshold_raw = std.text.char_count(identifier) / 2u64
+    let threshold: u64 = if threshold_raw < 3u64 { 3u64 } else { threshold_raw }
+    let scored = Vec.new<(u64, str)>()
+    let j: u64 = 0u64
+    while j < pool.len() {
+        let id = pool[j].0.clone()
+        let candidate = std.text.lower(id)
+        let distance: u64 = if candidate == lowered {
+            0u64
+        } else if candidate.contains(lowered) || lowered.contains(candidate) {
+            1u64
+        } else {
+            so_levenshtein(lowered, candidate)
+        }
+        if distance <= threshold {
+            scored.push((distance, id))
+        }
+        j = j + 1u64
+    }
+    scored.sort_by { a, b =>
+        if a.0 < b.0 {
+            Ordering.Less
+        } else if a.0 > b.0 {
+            Ordering.Greater
+        } else if a.1.len() < b.1.len() {
+            Ordering.Less
+        } else if a.1.len() > b.1.len() {
+            Ordering.Greater
+        } else {
+            std.text.cmp(a.1, b.1)
+        }
+    }
+    let out = Vec.new<str>()
+    let k: u64 = 0u64
+    while k < scored.len() && k < 8u64 {
+        out.push(scored[k].1.clone())
+        k = k + 1u64
+    }
+    out
+}
+
+priv fn SoOracleIndex.not_found(i: SoOracleIndex, identifier: str, kind: Option<str>) -> ba_core.engine_abi.CommandError {
+    let detected: str = ""
+    let has_detected = false
+    match i.resolve(identifier, Option.None) {
+        .Some(pair) => {
+            detected = pair.1
+            has_detected = true
+        }
+        .None => {}
+    }
+    let suggestions = i.suggestions(identifier, kind)
+    let kind_label: str = if kind is .Some(k) { k.clone() } else { "API item" }
+    let message: str = if has_detected {
+        "No $kind_label named '$identifier' (it exists as a $detected)"
+    } else {
+        "No $kind_label named '$identifier'"
+    }
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("id", ba_core.j_str(identifier)))
+    if kind is .Some(k) {
+        pairs.push(("kind", ba_core.j_str(k)))
+    } else {
+        pairs.push(("kind", ba_core.j_null()))
+    }
+    if has_detected {
+        pairs.push(("detected_kind", ba_core.j_str(detected)))
+    } else {
+        pairs.push(("detected_kind", ba_core.j_null()))
+    }
+    pairs.push(("suggestions", ba_core.j_str_arr(suggestions.view_of())))
+    ba_core.engine_abi.CommandError.new(ba_core.engine_abi.ErrorCode.NotFound, message).with_hint("Call schema.search first to discover exact identifiers, then schema.describe.").with_details(ba_core.j_obj(move pairs))
+}
+
+priv fn SoOracleIndex.candidates(i: SoOracleIndex, tokens: [str]) -> Vec<u32> {
+    let used_postings = false
+    let has_best = false
+    let best_key: u32 = 0u32
+    let best_len: u64 = 0u64
+    let ti: u64 = 0u64
+    while ti < tokens.len() {
+        let token = tokens[ti]
+        let n = token.len()
+        if n >= 3u64 {
+            let last = n - 3u64
+            let at: u64 = 0u64
+            while at <= last {
+                let key = so_trigram_at(token, at)
+                if i.postings.get_view(key) is .Some(list) {
+                    used_postings = true
+                    let l = list.len()
+                    if !has_best || l < best_len {
+                        best_key = key
+                        best_len = l
+                        has_best = true
+                    }
+                } else {
+                    return Vec.new<u32>()
+                }
+                at = at + 1u64
+            }
+        }
+        ti = ti + 1u64
+    }
+    if used_postings && has_best {
+        let out = Vec.with_capacity<u32>(best_len)
+        if i.postings.get_view(best_key) is .Some(list) {
+            let j: u64 = 0u64
+            while j < list.len() {
+                out.push(list[j])
+                j = j + 1u64
+            }
+        }
+        return out
+    }
+    let out = Vec.with_capacity<u32>(i.entries.len())
+    let k: u64 = 0u64
+    while k < i.entries.len() {
+        out.push(k.to_u32())
+        k = k + 1u64
+    }
+    out
+}
+
+priv fn so_join_tokens(tokens: [str]) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        if i > 0u64 {
+            out.push(" ")
+        }
+        out.push(tokens[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn so_dot_token(token: str) -> str {
+    let out: str = "."
+    out.push(token)
+    out
+}
+
+priv fn so_score_entry(entry: SoEntry, query_lower: str, tokens: [str]) -> Option<f64> {
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        if !entry.haystack.contains(tokens[i]) {
+            return .None
+        }
+        i = i + 1u64
+    }
+    let identifier = entry.id_lower
+    let name = entry.name_lower
+    let score: f64 = if identifier == query_lower {
+        1000.0f64
+    } else if identifier.starts_with(query_lower) {
+        850.0f64
+    } else if name == query_lower {
+        800.0f64
+    } else if name.starts_with(query_lower) {
+        720.0f64
+    } else if identifier.contains(query_lower) {
+        600.0f64
+    } else if name.contains(query_lower) {
+        520.0f64
+    } else {
+        260.0f64
+    }
+    let total: f64 = score
+    let ti: u64 = 0u64
+    while ti < tokens.len() {
+        let token = tokens[ti]
+        if identifier == token || identifier.ends_with(so_dot_token(token)) {
+            total = total + 60.0f64
+        } else if identifier.starts_with(token) {
+            total = total + 45.0f64
+        } else if identifier.contains(token) {
+            total = total + 15.0f64
+        }
+        if name.starts_with(token) {
+            total = total + 30.0f64
+        } else if name.contains(token) {
+            total = total + 12.0f64
+        }
+        ti = ti + 1u64
+    }
+    .Some(total - identifier.len().to_f64() * 0.01f64)
+}
+
+priv fn so_description_preview(description: str) -> str {
+    if std.text.char_count(description) <= SO_DESCRIPTION_PREVIEW {
+        return description.clone()
+    }
+    let out = std.text.Builder.new()
+    let count: u64 = 0u64
+    for c in std.text.chars(description) {
+        if count >= SO_DESCRIPTION_PREVIEW - 3u64 {
+            break
+        }
+        out.push_char(c)
+        count = count + 1u64
+    }
+    let trimmed = std.text.trim_end(out.to_str())
+    let res: str = trimmed.clone()
+    res.push("...")
+    res
+}
+
+priv fn so_search_item(entry: SoEntry) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("kind", ba_core.j_str(entry.kind))
+    obj.push("id", ba_core.j_str(entry.id))
+    obj.push("name", ba_core.j_str(entry.name))
+    obj.push("description", ba_core.j_str(so_description_preview(entry.description)))
+    if entry.kind == SO_KIND_OPERATOR {
+        let hs: bool = false
+        if entry.headless_safe is .Some(v) {
+            hs = v
+        }
+        obj.push("headless_safe", ba_core.j_bool(hs))
+    } else if so_is_node_kind(entry.kind) {
+        let inputs = Vec.new<std.json.Value>()
+        let i: u64 = 0u64
+        while i < entry.inputs.len() && i < SO_SOCKET_PREVIEW {
+            inputs.push(ba_core.j_str(entry.inputs[i]))
+            i = i + 1u64
+        }
+        let outputs = Vec.new<std.json.Value>()
+        let k: u64 = 0u64
+        while k < entry.outputs.len() && k < SO_SOCKET_PREVIEW {
+            outputs.push(ba_core.j_str(entry.outputs[k]))
+            k = k + 1u64
+        }
+        let sockets = std.json.object()
+        sockets.push("inputs", ba_core.j_arr(move inputs))
+        sockets.push("outputs", ba_core.j_arr(move outputs))
+        obj.push("sockets_preview", sockets.finish())
+    }
+    obj.finish()
+}
+
+priv fn so_tokenize(query: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = std.text.Builder.new()
+    for c in std.text.chars(query) {
+        if std.text.is_alphanumeric(c) {
+            cur.push_char(c)
+        } else if !cur.is_empty() {
+            out.push(std.text.lower(cur.to_str()))
+            cur.clear()
+        }
+    }
+    if !cur.is_empty() {
+        out.push(std.text.lower(cur.to_str()))
+    }
+    out
+}
+
+priv fn so_cmp_ranked(entries: [SoEntry], a: SoRanked, b: SoRanked) -> Ordering {
+    let a_nan = std.f64.is_nan(a.score)
+    let b_nan = std.f64.is_nan(b.score)
+    if !a_nan && !b_nan {
+        if b.score > a.score {
+            return Ordering.Greater
+        }
+        if b.score < a.score {
+            return Ordering.Less
+        }
+    }
+    let ai = a.idx.to_u64()
+    let bi = b.idx.to_u64()
+    let alen = entries[ai].id.len()
+    let blen = entries[bi].id.len()
+    if alen < blen {
+        return Ordering.Less
+    }
+    if alen > blen {
+        return Ordering.Greater
+    }
+    std.text.cmp(entries[ai].id, entries[bi].id)
+}
+
+priv fn SoOracleIndex.search(i: SoOracleIndex, tokens: [str], category: str, headless_only: bool, limit: u64) -> (u64, Vec<std.json.Value>) {
+    let query_lower = so_join_tokens(tokens)
+    let candidates = i.candidates(tokens)
+    let ranked = Vec.new<SoRanked>()
+    let ci: u64 = 0u64
+    while ci < candidates.len() {
+        let idx = candidates[ci]
+        let entry = i.entries[idx.to_u64()]
+        let eligible = true
+        if category != "all" && entry.kind != category {
+            eligible = false
+        }
+        if headless_only && entry.kind == SO_KIND_OPERATOR {
+            let hs: bool = false
+            if entry.headless_safe is .Some(v) {
+                hs = v
+            }
+            if !hs {
+                eligible = false
+            }
+        }
+        if eligible {
+            if so_score_entry(entry, query_lower, tokens) is .Some(score) {
+                ranked.push(SoRanked { score: score, idx: idx })
+            }
+        }
+        ci = ci + 1u64
+    }
+    ranked.sort_by { a, b => so_cmp_ranked(i.entries.view_of(), a, b) }
+    let total = ranked.len()
+    let items = Vec.new<std.json.Value>()
+    let k: u64 = 0u64
+    while k < ranked.len() && k < limit {
+        let entry = i.entries[ranked[k].idx.to_u64()]
+        items.push(so_search_item(entry))
+        k = k + 1u64
+    }
+    (total, items)
+}
+
+priv fn so_param_str_or(params: std.json.Value, key: str, fallback: str) -> str {
+    if params.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return s
+        }
+    }
+    fallback.clone()
+}
+
+priv fn so_param_bool(params: std.json.Value, key: str, fallback: bool) -> bool {
+    if params.get_view(key) is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            return b
+        }
+    }
+    fallback
+}
+
+pub fn search_limit(params: std.json.Value) -> Result<u64, ba_core.engine_abi.CommandError> {
+    if params.get_view("limit") is .Some(lv) {
+        if lv.is_null() {
+            return .Ok(20u64)
+        }
+        if lv.as_u64() is .Some(n) {
+            if n >= 1u64 && n <= 100u64 {
+                return .Ok(n)
+            }
+        }
+        return .Err(ba_core.engine_abi.CommandError.new(ba_core.engine_abi.ErrorCode.ValidationError, "limit must be an integer between 1 and 100").with_hint("Start with the default 20; raise it only when you need a broader survey."))
+    }
+    .Ok(20u64)
+}
+
+priv fn so_prepare_search(params: std.json.Value) -> Result<SoSearchQuery, ba_core.engine_abi.CommandError> {
+    let query = so_param_str_or(params, "query", "")
+    let tokens = so_tokenize(query)
+    if tokens.is_empty() {
+        return .Err(ba_core.engine_abi.CommandError.new(ba_core.engine_abi.ErrorCode.ValidationError, "query must contain at least one letter or digit").with_hint("Example: {\"query\": \"Principled\"} or {\"query\": \"displace\", \"category\": \"modifier\"}."))
+    }
+    let category = so_param_str_or(params, "category", "all")
+    if category != "all" && !so_is_all_kind(category) {
+        return .Err(ba_core.engine_abi.CommandError.new(ba_core.engine_abi.ErrorCode.ValidationError, "Unknown category '$category'").with_hint(so_all_kinds_hint()))
+    }
+    let headless_only = so_param_bool(params, "headless_only", false)
+    let limit = search_limit(params)?
+    .Ok(SoSearchQuery { query: query, category: category, tokens: tokens, headless_only: headless_only, limit: limit })
+}
+
+priv fn so_prepare_describe(params: std.json.Value) -> Result<SoDescribeQuery, ba_core.engine_abi.CommandError> {
+    let identifier = so_param_str_or(params, "id", "")
+    if std.text.trim(identifier).is_empty() {
+        return .Err(ba_core.engine_abi.CommandError.new(ba_core.engine_abi.ErrorCode.ValidationError, "id must be a non-empty RNA struct, operator, node, modifier or constraint identifier").with_hint("Use schema.search to find one, e.g. {\"id\": \"ShaderNodeBsdfPrincipled\"}."))
+    }
+    let requested_kind: Option<str> = .None
+    if params.get_view("kind") is .Some(kv) {
+        if !kv.is_null() {
+            if kv.as_str() is .Some(k) {
+                if so_is_all_kind(k) {
+                    requested_kind = .Some(k)
+                } else {
+                    return .Err(so_bad_kind_error())
+                }
+            } else {
+                return .Err(so_bad_kind_error())
+            }
+        }
+    }
+    .Ok(SoDescribeQuery { identifier: identifier, requested_kind: requested_kind })
+}
+
+priv fn so_run_describe(o: Oracle, q: SoDescribeQuery) -> Result<std.json.Value, ba_core.engine_abi.CommandError> {
+    if q.requested_kind is .Some(kind) {
+        match o.lookup(kind, q.identifier) {
+            .Ok(.Some(payload)) => return .Ok(payload)
+            .Ok(.None) => {}
+            .Err(e) => return .Err(so_cmd_internal(e))
+        }
+    }
+    let resolved = match o.index.resolve(q.identifier, q.requested_kind) {
+        .Some(p) => p
+        .None => return .Err(o.index.not_found(q.identifier, q.requested_kind))
+    }
+    let resolved_id = resolved.0
+    let kind = resolved.1
+    match o.lookup(kind, resolved_id) {
+        .Ok(.Some(payload)) => .Ok(payload)
+        .Ok(.None) => .Err(so_cmd_internal(ba_core.err("complete schema missing describe payload")))
+        .Err(e) => .Err(so_cmd_internal(e))
+    }
+}
+
+priv fn so_run_search(o: Oracle, q: SoSearchQuery, build_ms: f64, cached: bool) -> std.json.Value {
+    let result = o.index.search(q.tokens.view_of(), q.category, q.headless_only, q.limit)
+    let total = result.0
+    let items = result.1
+    let rounded = std.f64.round(build_ms * 1000.0f64) / 1000.0f64
+    let obj = std.json.object()
+    obj.push("query", ba_core.j_str(q.query))
+    obj.push("category", ba_core.j_str(q.category))
+    obj.push("total_matches", ba_core.j_u64(total))
+    obj.push("index_build_ms", ba_core.j_f64(rounded))
+    obj.push("index_cached", ba_core.j_bool(cached))
+    obj.push("blender_version", ba_core.j_str(o.index.blender_version))
+    obj.push("items", ba_core.j_arr(move items))
+    obj.finish()
+}
+
+priv fn so_apply_poll(mut result: std.json.Value, poll: str -> Option<str>) -> Result<(), ba_core.engine_abi.CommandError> {
+    let is_operator = false
+    if result.get_view("kind") is .Some(kv) {
+        if kv.as_str() is .Some(ks) {
+            if ks == SO_KIND_OPERATOR {
+                is_operator = true
+            }
+        }
+    }
+    if is_operator && result.get_view("dispatch").is_some() {
+        let id: str = ""
+        let has_id = false
+        if result.get_view("id") is .Some(iv) {
+            if iv.as_str() is .Some(ids) {
+                id = ids
+                has_id = true
+            }
+        }
+        if !has_id {
+            return .Err(ba_core.engine_abi.CommandError.new(ba_core.engine_abi.ErrorCode.InternalError, "native operator payload has no string id"))
+        }
+        let poll_error = poll(id)
+        let pv: std.json.Value = if poll_error is .Some(e) {
+            ba_core.j_str(e)
+        } else {
+            ba_core.j_null()
+        }
+        ba_core.j_set(mut result, "poll_error", move pv)
+    }
+    .Ok(())
+}
+
+priv fn so_oracle_handle_meta() -> Result<(u64, f64, bool), ba_core.Error> needs { ba_core.CoreOs } {
+    let slot = ba_core.os_slot_load(ba_core.COS_SLOT_SCHEMA_ORACLE)?
+    if slot != 0u64 {
+        return .Ok((slot, 0.0f64, true))
+    }
+    let start = ba_core.os_monotonic_ns()
+    let built = Oracle.load()?
+    let end = ba_core.os_monotonic_ns()
+    let elapsed_ns = ba_core.sat_sub_u64(end, start)
+    let elapsed_ms = elapsed_ns.to_f64() / 1000000.0f64
+    let boxed = std.hot.try_box_new_shared<Oracle>(move built)
+    let handle: u64 = match boxed {
+        .Ok(h) => h
+        .Err(_) => return .Err(ba_core.err("schema oracle cache allocation failed"))
+    }
+    let won = ba_core.os_slot_cas(ba_core.COS_SLOT_SCHEMA_ORACLE, 0u64, handle)?
+    if won {
+        return .Ok((handle, elapsed_ms, false))
+    }
+    let _ = std.hot.try_box_drop<Oracle>(handle)
+    let winner = ba_core.os_slot_load(ba_core.COS_SLOT_SCHEMA_ORACLE)?
+    if winner == 0u64 {
+        return .Err(ba_core.err("schema oracle cache slot was cleared"))
+    }
+    .Ok((winner, 0.0f64, true))
+}
+
+pub fn oracle_handle() -> Result<u64, ba_core.Error> needs { ba_core.CoreOs } {
+    let meta = so_oracle_handle_meta()?
+    .Ok(meta.0)
+}
+
+pub fn search(params: std.json.Value) -> Result<std.json.Value, ba_core.engine_abi.CommandError> needs { ba_core.CoreOs } {
+    let q = so_prepare_search(params)?
+    match so_oracle_handle_meta() {
+        .Err(e) => .Err(so_cmd_internal(e))
+        .Ok(m) => {
+            let handle = m.0
+            let build_ms = m.1
+            let cached = m.2
+            let out = std.hot.try_with_box<Oracle, std.json.Value>(handle, { o => so_run_search(o, q, build_ms, cached) })
+            match out {
+                .Some(v) => .Ok(v)
+                .None => .Err(so_cmd_internal(ba_core.err("schema oracle cache is unavailable")))
+            }
+        }
+    }
+}
+
+pub fn describe(params: std.json.Value) -> Result<std.json.Value, ba_core.engine_abi.CommandError> needs { ba_core.CoreOs } {
+    let q = so_prepare_describe(params)?
+    match so_oracle_handle_meta() {
+        .Err(e) => .Err(so_cmd_internal(e))
+        .Ok(m) => {
+            let handle = m.0
+            let out = std.hot.try_with_box<Oracle, Result<std.json.Value, ba_core.engine_abi.CommandError>>(handle, { o => so_run_describe(o, q) })
+            match out {
+                .Some(r) => r
+                .None => .Err(so_cmd_internal(ba_core.err("schema oracle cache is unavailable")))
+            }
+        }
+    }
+}
+
+pub fn describe_with_poll(params: std.json.Value, poll: str -> Option<str>) -> Result<std.json.Value, ba_core.engine_abi.CommandError> needs { ba_core.CoreOs } {
+    let q = so_prepare_describe(params)?
+    let meta = so_oracle_handle_meta()
+    match meta {
+        .Err(e) => .Err(so_cmd_internal(e))
+        .Ok(m) => {
+            let handle = m.0
+            let out = std.hot.try_with_box<Oracle, Result<std.json.Value, ba_core.engine_abi.CommandError>>(handle, { o => so_run_describe(o, q) })
+            let described = match out {
+                .Some(r) => r?
+                .None => return .Err(so_cmd_internal(ba_core.err("schema oracle cache is unavailable")))
+            }
+            so_apply_poll(mut described, poll)?
+            .Ok(described)
+        }
+    }
+}
+
+pub fn entries() -> Result<Vec<(str, std.json.Value)>, ba_core.Error> needs { ba_core.CoreOs } {
+    let handle = oracle_handle()?
+    let out = std.hot.try_with_box<Oracle, Result<Vec<(str, std.json.Value)>, ba_core.Error>>(handle, { o => o.entries() })
+    match out {
+        .Some(r) => r
+        .None => .Err(ba_core.err("schema oracle cache is unavailable"))
+    }
+}
+
+pub fn lookup(kind: str, id: str) -> Result<Option<std.json.Value>, ba_core.Error> needs { ba_core.CoreOs } {
+    let handle = oracle_handle()?
+    let out = std.hot.try_with_box<Oracle, Result<Option<std.json.Value>, ba_core.Error>>(handle, { o => o.lookup(kind, id) })
+    match out {
+        .Some(r) => r
+        .None => .Err(ba_core.err("schema oracle cache is unavailable"))
+    }
+}
+
+pub fn index() -> Result<std.json.Value, ba_core.Error> needs { ba_core.CoreOs } {
+    let handle = oracle_handle()?
+    let out = std.hot.try_with_box<Oracle, std.json.Value>(handle, { o => o.index() })
+    match out {
+        .Some(v) => .Ok(v)
+        .None => .Err(ba_core.err("schema oracle cache is unavailable"))
+    }
+}
+
+pub fn list(kind: Option<str>) -> Result<Vec<(str, str)>, ba_core.Error> needs { ba_core.CoreOs } {
+    let handle = oracle_handle()?
+    let out = std.hot.try_with_box<Oracle, Vec<(str, str)>>(handle, { o => o.list(kind) })
+    match out {
+        .Some(v) => .Ok(v)
+        .None => .Err(ba_core.err("schema oracle cache is unavailable"))
+    }
+}
+
+pub fn struct_count() -> Result<u64, ba_core.Error> needs { ba_core.CoreOs } {
+    let handle = oracle_handle()?
+    let out = std.hot.try_with_box<Oracle, u64>(handle, { o => o.struct_count() })
+    match out {
+        .Some(v) => .Ok(v)
+        .None => .Err(ba_core.err("schema oracle cache is unavailable"))
+    }
+}
+
+pub fn oracle_struct_count() -> Result<u64, ba_core.Error> needs { ba_core.CoreOs } {
+    struct_count()
+}
+
+pub fn blender_version() -> Result<str, ba_core.Error> needs { ba_core.CoreOs } {
+    let handle = oracle_handle()?
+    let out = std.hot.try_with_box<Oracle, str>(handle, { o => o.blender_version() })
+    match out {
+        .Some(v) => .Ok(v)
+        .None => .Err(ba_core.err("schema oracle cache is unavailable"))
+    }
+}

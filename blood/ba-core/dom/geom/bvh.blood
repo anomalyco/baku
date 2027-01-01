@@ -1,0 +1,1415 @@
+//! Triangle bounding-volume hierarchy: closest points, intersections and rays.
+//!
+//! Everything is double precision. Distances are exact up to rounding: every query prunes
+//! with bounding boxes only and decides on the triangles themselves.
+//!
+//! Two notions of contact are kept apart. Triangles *meet* when they share a point, which is
+//! what a zero distance means. Surfaces *cross* when one passes through the other: each
+//! triangle has corners strictly on both sides of the other's plane and they share a segment
+//! of positive length. Touching, a shared edge or corner and coplanar overlap are meetings
+//! but not crossings; intersects, intersecting_pairs and intersection_segments report
+//! crossings.
+
+namespace ba_core.dom.geom
+
+priv const gb_LEAF_SIZE: u64 = 4u64
+
+/// Ray directions for the containment vote: unrelated to each other and to the axes.
+priv const gb_DIRECTIONS: [[f64; 3]; 7] = [
+    [0.537_729_1, 0.291_613_7, 0.791_084_3],
+    [-0.613_352_9, 0.741_203_1, 0.272_911_7],
+    [0.303_547_1, -0.867_219_3, 0.394_872_9],
+    [-0.223_106_7, -0.412_739_1, -0.883_102_9],
+    [0.881_094_3, 0.127_351_9, -0.455_472_1],
+    [-0.707_915_3, -0.318_297_7, 0.630_517_9],
+    [0.136_172_9, 0.655_738_1, -0.742_601_3],
+]
+
+/// How close to a triangle's border (in barycentric units) a containment ray may pass
+/// before its count is distrusted.
+priv const gb_BORDER: f64 = 1e-9
+
+/// Below this squared sine of the corner angle at the first corner, a triangle is thin: the
+/// area terms that sort a point into the regions of closest_point_on_triangle are small
+/// differences of large products and lose their digits.
+priv const gb_THIN: f64 = 1e-6
+
+/// Below this squared sine, a thin triangle has no normal to speak of and is its edges.
+priv const gb_FLAT: f64 = 1e-16
+
+@derive(Copy)
+priv struct gb_Node {
+    min: [f64; 3]
+    max: [f64; 3]
+    /// A leaf holds triangles `first..second`; an inner node has children `first`, `second`.
+    first: u32
+    second: u32
+    leaf: bool
+}
+
+/// A hierarchy over a triangle soup.
+pub struct TriBvh {
+    /// The kept triangles, leaf by leaf.
+    tris: Vec<[[f64; 3]; 3]>
+    /// The input index of each kept triangle.
+    ids: Vec<u32>
+    /// Where each input triangle is in `tris`; maximum u32 for a skipped one.
+    slots: Vec<u32>
+    nodes: Vec<gb_Node>
+}
+
+/// The closest point of a surface to a query point.
+@derive(Copy, Eq, Show)
+pub struct PointHit {
+    /// The closest point on the surface.
+    pub point: [f64; 3]
+    /// Its distance from the query point.
+    pub distance: f64
+    /// Index of the triangle in the list the hierarchy was built from.
+    pub triangle: u32
+}
+
+/// Where a ray meets a surface.
+@derive(Copy, Eq, Show)
+pub struct RayHit {
+    /// Ray parameter: `point = origin + t * dir`, a distance when `dir` has unit length.
+    pub t: f64
+    /// Where the ray meets the triangle.
+    pub point: [f64; 3]
+    /// Index of the triangle in the list the hierarchy was built from.
+    pub triangle: u32
+    /// The triangle's unit normal by its winding (not turned towards the ray).
+    pub normal: [f64; 3]
+}
+
+/// The closest points of two surfaces.
+@derive(Copy, Eq, Show)
+pub struct PairHit {
+    /// The distance between the surfaces; 0 when they meet.
+    pub distance: f64
+    /// The closest point on the first surface.
+    pub point_a: [f64; 3]
+    /// The closest point on the second surface.
+    pub point_b: [f64; 3]
+    /// Index of the first surface's triangle in the list its hierarchy was built from.
+    pub tri_a: u32
+    /// Index of the second surface's triangle in the list its hierarchy was built from.
+    pub tri_b: u32
+}
+
+priv fn gb_total_key(x: f64) -> u64 {
+    let bits = std.f64.to_bits(x)
+    if (bits & 0x8000000000000000u64) != 0u64 {
+        return ~bits
+    }
+    bits ^ 0x8000000000000000u64
+}
+
+priv fn gb_total_cmp(a: f64, b: f64) -> Ordering {
+    let ka = gb_total_key(a)
+    let kb = gb_total_key(b)
+    if ka < kb {
+        return .Less
+    }
+    if ka > kb {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn gb_dist2(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let d = sub(a, b)
+    dot(d, d)
+}
+
+priv fn gb_tri_bounds(tri: [[f64; 3]; 3]) -> ([f64; 3], [f64; 3]) {
+    let min = tri[0u64]
+    let max = tri[0u64]
+    let ti = 1u64
+    while ti < 3u64 {
+        let p = tri[ti]
+        let i = 0u64
+        while i < 3u64 {
+            min[i] = std.f64.min(min[i], p[i])
+            max[i] = std.f64.max(max[i], p[i])
+            i = i + 1u64
+        }
+        ti = ti + 1u64
+    }
+    (min, max)
+}
+
+priv fn gb_point_box_dist2(p: [f64; 3], min: [f64; 3], max: [f64; 3]) -> f64 {
+    let total = 0.0f64
+    let i = 0u64
+    while i < 3u64 {
+        let d = std.f64.max(std.f64.max(min[i] - p[i], p[i] - max[i]), 0.0f64)
+        total = total + d * d
+        i = i + 1u64
+    }
+    total
+}
+
+priv fn gb_box_box_dist2(a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3])) -> f64 {
+    let total = 0.0f64
+    let i = 0u64
+    while i < 3u64 {
+        let d = std.f64.max(std.f64.max(b.0[i] - a.1[i], a.0[i] - b.1[i]), 0.0f64)
+        total = total + d * d
+        i = i + 1u64
+    }
+    total
+}
+
+priv fn gb_boxes_touch(a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3])) -> bool {
+    (a.0[0u64] <= b.1[0u64] && b.0[0u64] <= a.1[0u64])
+        && (a.0[1u64] <= b.1[1u64] && b.0[1u64] <= a.1[1u64])
+        && (a.0[2u64] <= b.1[2u64] && b.0[2u64] <= a.1[2u64])
+}
+
+/// The range of ray parameters within `0..=t_max` inside a box, widened by a rounding
+/// margin so that a hit on the box's own boundary is never lost.
+priv fn gb_ray_box(origin: [f64; 3], dir: [f64; 3], t_max: f64, min: [f64; 3], max: [f64; 3]) -> Option<f64> {
+    let t0 = 0.0f64
+    let t1 = t_max
+    let i = 0u64
+    while i < 3u64 {
+        if dir[i] == 0.0f64 {
+            if origin[i] < min[i] || origin[i] > max[i] {
+                return .None
+            }
+            i = i + 1u64
+            continue
+        }
+        let a = (min[i] - origin[i]) / dir[i]
+        let b = (max[i] - origin[i]) / dir[i]
+        let near = if a <= b { a } else { b }
+        let far = if a <= b { b } else { a }
+        let margin = 1e-12f64 * (1.0f64 + std.f64.max(std.f64.abs(near), std.f64.abs(far)))
+        t0 = std.f64.max(t0, near - margin)
+        t1 = std.f64.min(t1, far + margin)
+        if t0 > t1 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    .Some(t0)
+}
+
+/// The largest coordinate of `points`, sign aside.
+priv fn gb_magnitude(points: [[f64; 3]]) -> f64 {
+    let most = 0.0f64
+    let pi = 0u64
+    while pi < points.len() {
+        let p = points[pi]
+        let i = 0u64
+        while i < 3u64 {
+            most = std.f64.max(most, std.f64.abs(p[i]))
+            i = i + 1u64
+        }
+        pi = pi + 1u64
+    }
+    most
+}
+
+/// The factor that brings coordinates of magnitude `extent` near one, when they are too
+/// large or too small to square: a power of two, which scales without rounding. `None`
+/// when they can be squared as they are, or cannot be scaled at all.
+priv fn gb_rescale(extent: f64) -> Option<f64> {
+    if extent == 0.0f64 || !std.f64.is_finite(extent) || (extent >= 1e-50f64 && extent < 1e50f64) {
+        return .None
+    }
+    // Within the exponents whose power of two and its inverse are both finite.
+    let exponent = std.f64.clamp(std.f64.floor(std.f64.log2(extent)), -1022.0f64, 1023.0f64).to_i32()
+    .Some(std.f64.pow(2.0f64, (-exponent).to_f64()))
+}
+
+/// Whether a triangle has area: a normal that is not zero. The normal of a triangle too
+/// small to square is taken with its edges at a magnitude of one.
+priv fn gb_has_area(tri: [[f64; 3]; 3]) -> bool {
+    let ab = sub(tri[1u64], tri[0u64])
+    let ac = sub(tri[2u64], tri[0u64])
+    let normal = cross(ab, ac)
+    if dot(normal, normal) > 0.0f64 {
+        return true
+    }
+    let m = gb_magnitude([ab, ac])
+    if m <= 0.0f64 {
+        return false
+    }
+    let scaled_ab = [ab[0u64] / m, ab[1u64] / m, ab[2u64] / m]
+    let scaled_ac = [ac[0u64] / m, ac[1u64] / m, ac[2u64] / m]
+    let n2 = cross(scaled_ab, scaled_ac)
+    dot(n2, n2) > 0.0f64
+}
+
+priv fn gb_scaled_tri(tri: [[f64; 3]; 3], k: f64) -> [[f64; 3]; 3] {
+    let out = [[0.0f64; 3]; 3]
+    let i = 0u64
+    while i < 3u64 {
+        out[i] = scale(tri[i], k)
+        i = i + 1u64
+    }
+    out
+}
+
+/// The point of segment `a`-`b` closest to `p`.
+pub fn closest_point_on_segment(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    match gb_rescale(gb_magnitude([p, a, b])) {
+        .None => gb_plain_point_on_segment(p, a, b),
+        .Some(k) => scale(
+            gb_plain_point_on_segment(scale(p, k), scale(a, k), scale(b, k)),
+            1.0f64 / k,
+        ),
+    }
+}
+
+priv fn gb_plain_point_on_segment(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    let ab = sub(b, a)
+    let len2 = dot(ab, ab)
+    if len2 > 0.0f64 {
+        lerp(a, b, std.f64.clamp(dot(sub(p, a), ab) / len2, 0.0f64, 1.0f64))
+    } else {
+        a
+    }
+}
+
+/// The closest point of a thin triangle with normal `n`. A point over the inside is dropped
+/// along the normal, whose direction survives where the region tests do not; any other
+/// point, and every point of a triangle too flat for a normal, is closest to an edge. The
+/// answer is off by no more than about 1e-8 of the triangle's size.
+priv fn gb_plain_point_on_thin_triangle(p: [f64; 3], tri: [[f64; 3]; 3], n: [f64; 3]) -> [f64; 3] {
+    let a = tri[0u64]
+    let b = tri[1u64]
+    let c = tri[2u64]
+    let ab = sub(b, a)
+    let ac = sub(c, a)
+    let ap = sub(p, a)
+    let nn = dot(n, n)
+    if nn > gb_FLAT * dot(ab, ab) * dot(ac, ac) {
+        let wb = dot(cross(ap, ac), n) / nn
+        let wc = dot(cross(ab, ap), n) / nn
+        if wb >= 0.0f64 && wc >= 0.0f64 && wb + wc <= 1.0f64 {
+            return add(a, add(scale(ab, wb), scale(ac, wc)))
+        }
+    }
+    let best_d = std.f64.INFINITY
+    let best_q = a
+    let s = 0u64
+    while s < 3u64 {
+        let ea = if s == 0u64 { a } else if s == 1u64 { b } else { c }
+        let eb = if s == 0u64 { b } else if s == 1u64 { c } else { a }
+        let q = gb_plain_point_on_segment(p, ea, eb)
+        let d = gb_dist2(p, q)
+        if d < best_d {
+            best_d = d
+            best_q = q
+        }
+        s = s + 1u64
+    }
+    best_q
+}
+
+/// The point of a triangle closest to `p`. A triangle with corners on one line, or within
+/// rounding of one, is treated as its edges.
+pub fn closest_point_on_triangle(p: [f64; 3], tri: [[f64; 3]; 3]) -> [f64; 3] {
+    match gb_rescale(gb_magnitude([p, tri[0u64], tri[1u64], tri[2u64]])) {
+        .None => gb_plain_point_on_triangle(p, tri),
+        .Some(k) => scale(
+            gb_plain_point_on_triangle(scale(p, k), gb_scaled_tri(tri, k)),
+            1.0f64 / k,
+        ),
+    }
+}
+
+priv fn gb_plain_point_on_triangle(p: [f64; 3], tri: [[f64; 3]; 3]) -> [f64; 3] {
+    let a = tri[0u64]
+    let b = tri[1u64]
+    let c = tri[2u64]
+    let ab = sub(b, a)
+    let ac = sub(c, a)
+    let ap = sub(p, a)
+    let n = cross(ab, ac)
+    // A normal that is not a number is not wide either.
+    let wide = dot(n, n) > gb_THIN * dot(ab, ab) * dot(ac, ac)
+    if !wide {
+        return gb_plain_point_on_thin_triangle(p, tri, n)
+    }
+    let d1 = dot(ab, ap)
+    let d2 = dot(ac, ap)
+    if d1 <= 0.0f64 && d2 <= 0.0f64 {
+        return a
+    }
+    let bp = sub(p, b)
+    let d3 = dot(ab, bp)
+    let d4 = dot(ac, bp)
+    if d3 >= 0.0f64 && d4 <= d3 {
+        return b
+    }
+    let cp = sub(p, c)
+    let d5 = dot(ab, cp)
+    let d6 = dot(ac, cp)
+    if d6 >= 0.0f64 && d5 <= d6 {
+        return c
+    }
+    let vc = d1 * d4 - d3 * d2
+    let vb = d5 * d2 - d1 * d6
+    let va = d3 * d6 - d5 * d4
+    let q: [f64; 3] = if vc <= 0.0f64 && d1 >= 0.0f64 && d3 <= 0.0f64 {
+        lerp(a, b, d1 / (d1 - d3))
+    } else if vb <= 0.0f64 && d2 >= 0.0f64 && d6 <= 0.0f64 {
+        lerp(a, c, d2 / (d2 - d6))
+    } else if va <= 0.0f64 && (d4 - d3) >= 0.0f64 && (d5 - d6) >= 0.0f64 {
+        lerp(b, c, (d4 - d3) / ((d4 - d3) + (d5 - d6)))
+    } else {
+        let sum = va + vb + vc
+        add(a, add(scale(ab, vb / sum), scale(ac, vc / sum)))
+    }
+    if std.f64.is_finite(q[0u64]) && std.f64.is_finite(q[1u64]) && std.f64.is_finite(q[2u64]) {
+        return q
+    }
+    gb_plain_point_on_thin_triangle(p, tri, [0.0f64; 3])
+}
+
+/// The closest points of segments `p1`-`q1` and `p2`-`q2`, one on each.
+pub fn segment_segment_closest(p1: [f64; 3], q1: [f64; 3], p2: [f64; 3], q2: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    match gb_rescale(gb_magnitude([p1, q1, p2, q2])) {
+        .None => gb_plain_segment_pair(p1, q1, p2, q2),
+        .Some(k) => {
+            let pair = gb_plain_segment_pair(scale(p1, k), scale(q1, k), scale(p2, k), scale(q2, k))
+            (scale(pair.0, 1.0f64 / k), scale(pair.1, 1.0f64 / k))
+        }
+    }
+}
+
+priv fn gb_plain_segment_pair(p1: [f64; 3], q1: [f64; 3], p2: [f64; 3], q2: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let d1 = sub(q1, p1)
+    let d2 = sub(q2, p2)
+    let r = sub(p1, p2)
+    let a = dot(d1, d1)
+    let e = dot(d2, d2)
+    let f = dot(d2, r)
+    if a <= 0.0f64 && e <= 0.0f64 {
+        return (p1, p2)
+    }
+    if a <= 0.0f64 {
+        return (p1, lerp(p2, q2, std.f64.clamp(f / e, 0.0f64, 1.0f64)))
+    }
+    let c = dot(d1, r)
+    if e <= 0.0f64 {
+        return (lerp(p1, q1, std.f64.clamp(-c / a, 0.0f64, 1.0f64)), p2)
+    }
+    let b = dot(d1, d2)
+    let denom = a * e - b * b
+    let s = if denom > 0.0f64 {
+        std.f64.clamp((b * f - c * e) / denom, 0.0f64, 1.0f64)
+    } else {
+        0.0f64
+    }
+    let t = std.f64.clamp((b * s + f) / e, 0.0f64, 1.0f64)
+    // Each point is then moved to the closest point to the other, which settles the clamped
+    // cases and takes the cancellation out of nearly parallel ones.
+    let step = 0u64
+    while step < 2u64 {
+        s = std.f64.clamp((b * t - c) / a, 0.0f64, 1.0f64)
+        t = std.f64.clamp((b * s + f) / e, 0.0f64, 1.0f64)
+        step = step + 1u64
+    }
+    (lerp(p1, q1, s), lerp(p2, q2, t))
+}
+
+/// Möller-Trumbore without the range checks: the ray parameter and the barycentric weights
+/// of the second and third corner where the ray's line meets the triangle's plane.
+priv fn gb_ray_plane(origin: [f64; 3], dir: [f64; 3], tri: [[f64; 3]; 3]) -> Option<(f64, f64, f64)> {
+    let place = gb_rescale(gb_magnitude([origin, tri[0u64], tri[1u64], tri[2u64]]))
+    let aim = gb_rescale(gb_magnitude([dir]))
+    if place is .None && aim is .None {
+        return gb_plain_ray_plane(origin, dir, tri)
+    }
+    // The places and the direction are scaled apart: the weights are those of the scaled
+    // ray, and its parameter counts scaled directions along scaled places.
+    let places = place ?? 1.0f64
+    let aims = aim ?? 1.0f64
+    let scaled = gb_scaled_tri(tri, places)
+    let hit = match gb_plain_ray_plane(scale(origin, places), scale(dir, aims), scaled) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some((hit.0 * aims / places, hit.1, hit.2))
+}
+
+priv fn gb_plain_ray_plane(origin: [f64; 3], dir: [f64; 3], tri: [[f64; 3]; 3]) -> Option<(f64, f64, f64)> {
+    let e1 = sub(tri[1u64], tri[0u64])
+    let e2 = sub(tri[2u64], tri[0u64])
+    let h = cross(dir, e2)
+    let det = dot(e1, h)
+    let parallel = 1e-30f64 * dot(e1, e1) * dot(e2, e2) * dot(dir, dir)
+    if det * det <= parallel || !std.f64.is_finite(det) {
+        return .None
+    }
+    let s = sub(origin, tri[0u64])
+    let q = cross(s, e1)
+    .Some((dot(e2, q) / det, dot(s, h) / det, dot(dir, q) / det))
+}
+
+/// Where the ray `origin + t * dir`, `t >= 0`, meets a triangle: `(t, u, v)` with `u` and
+/// `v` the barycentric weights of the second and third corner. Both faces are hit, borders
+/// included; a ray parallel to the triangle misses.
+pub fn ray_triangle(origin: [f64; 3], dir: [f64; 3], tri: [[f64; 3]; 3]) -> Option<(f64, f64, f64)> {
+    let hit = match gb_ray_plane(origin, dir, tri) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let (t, u, v) = hit
+    if t >= 0.0f64 && u >= 0.0f64 && v >= 0.0f64 && u + v <= 1.0f64 {
+        return .Some(hit)
+    }
+    .None
+}
+
+/// The part of a triangle lying in the plane of `other`, whose normal is `n`, as a segment
+/// (a point when only a corner is in the plane), and whether the triangle has corners
+/// strictly on both sides. `None` when the triangle misses the plane or lies in it. A corner
+/// the two triangles share is in the plane whatever rounding says, so that neighbours in one
+/// mesh meet along their common edge or corner and nowhere else.
+priv fn gb_plane_cut(tri: [[f64; 3]; 3], other: [[f64; 3]; 3], n: [f64; 3]) -> Option<([ [f64; 3]; 2 ], bool)> {
+    let d = [0.0f64; 3]
+    let i = 0u64
+    while i < 3u64 {
+        let p = tri[i]
+        let shared = (p[0u64] == other[0u64][0u64] && p[1u64] == other[0u64][1u64] && p[2u64] == other[0u64][2u64])
+            || (p[0u64] == other[1u64][0u64] && p[1u64] == other[1u64][1u64] && p[2u64] == other[1u64][2u64])
+            || (p[0u64] == other[2u64][0u64] && p[1u64] == other[2u64][1u64] && p[2u64] == other[2u64][2u64])
+        if shared {
+            d[i] = 0.0f64
+        } else {
+            d[i] = dot(n, sub(p, other[0u64]))
+        }
+        i = i + 1u64
+    }
+    let above = d[0u64] > 0.0f64 || d[1u64] > 0.0f64 || d[2u64] > 0.0f64
+    let below = d[0u64] < 0.0f64 || d[1u64] < 0.0f64 || d[2u64] < 0.0f64
+    let on = (if d[0u64] == 0.0f64 { 1u64 } else { 0u64 }) + (if d[1u64] == 0.0f64 { 1u64 } else { 0u64 }) + (if d[2u64] == 0.0f64 { 1u64 } else { 0u64 })
+    if on == 3u64 || (on == 0u64 && !(above && below)) {
+        return .None
+    }
+    let points = [[0.0f64; 3]; 2]
+    let count = 0u64
+    let i = 0u64
+    while i < 3u64 {
+        let j = (i + 1u64) % 3u64
+        let point: Option<[f64; 3]> = if d[i] == 0.0f64 {
+            Option<[f64; 3]>.Some(tri[i])
+        } else if d[j] != 0.0f64 && ((d[i] > 0.0f64) != (d[j] > 0.0f64)) {
+            Option<[f64; 3]>.Some(lerp(tri[i], tri[j], d[i] / (d[i] - d[j])))
+        } else {
+            Option<[f64; 3]>.None
+        }
+        if point is .Some(p) {
+            if count < 2u64 {
+                points[count] = p
+                count = count + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    if count == 0u64 {
+        return .None
+    }
+    if count == 1u64 {
+        return .Some(([points[0u64], points[0u64]], false))
+    }
+    .Some((points, above && below))
+}
+
+/// The factor for a pair of triangles (gb_rescale).
+priv fn gb_rescale_pair(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> Option<f64> {
+    gb_rescale(gb_magnitude([a[0u64], a[1u64], a[2u64], b[0u64], b[1u64], b[2u64]]))
+}
+
+/// The segment two triangles share and whether they cross there.
+priv fn gb_contact(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> Option<([[f64; 3]; 2], bool)> {
+    match gb_rescale_pair(a, b) {
+        .None => gb_plain_contact(a, b),
+        .Some(k) => {
+            let res = match gb_plain_contact(gb_scaled_tri(a, k), gb_scaled_tri(b, k)) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let seg = res.0
+            .Some(([scale(seg[0u64], 1.0f64 / k), scale(seg[1u64], 1.0f64 / k)], res.1))
+        }
+    }
+}
+
+priv fn gb_plain_contact(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> Option<([[f64; 3]; 2], bool)> {
+    let na = cross(sub(a[1u64], a[0u64]), sub(a[2u64], a[0u64]))
+    let nb = cross(sub(b[1u64], b[0u64]), sub(b[2u64], b[0u64]))
+    let cut_a = match gb_plane_cut(a, b, nb) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let cut_b = match gb_plane_cut(b, a, na) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let in_b = cut_a.0
+    let a_straddles = cut_a.1
+    let in_a = cut_b.0
+    let b_straddles = cut_b.1
+    let line = cross(na, nb)
+    if line[0u64] == 0.0f64 && line[1u64] == 0.0f64 && line[2u64] == 0.0f64 {
+        return .None
+    }
+    let a0 = in_b[0u64]
+    let a1 = in_b[1u64]
+    if dot(line, sub(a0, in_b[0u64])) > dot(line, sub(a1, in_b[0u64])) {
+        let tmp = a0
+        a0 = a1
+        a1 = tmp
+    }
+    let b0 = in_a[0u64]
+    let b1 = in_a[1u64]
+    if dot(line, sub(b0, in_b[0u64])) > dot(line, sub(b1, in_b[0u64])) {
+        let tmp = b0
+        b0 = b1
+        b1 = tmp
+    }
+    let along_a0 = dot(line, sub(a0, in_b[0u64]))
+    let along_a1 = dot(line, sub(a1, in_b[0u64]))
+    let along_b0 = dot(line, sub(b0, in_b[0u64]))
+    let along_b1 = dot(line, sub(b1, in_b[0u64]))
+    let lo = if along_a0 >= along_b0 { a0 } else { b0 }
+    let hi = if along_a1 <= along_b1 { a1 } else { b1 }
+    let t0 = dot(line, sub(lo, in_b[0u64]))
+    let t1 = dot(line, sub(hi, in_b[0u64]))
+    if t0 > t1 || std.f64.is_nan(t0) || std.f64.is_nan(t1) {
+        return .None
+    }
+    .Some(([lo, hi], a_straddles && b_straddles && t1 > t0))
+}
+
+/// The segment two triangles share where their planes cross, touching included: the ends
+/// coincide when they meet in a single point. `None` for triangles that do not meet and for
+/// coplanar or parallel ones, whose overlap is not a segment. A corner is on the side of a
+/// plane its signed distance says, without a tolerance: in the plane only at exactly zero,
+/// or when it is a corner of the other triangle too.
+pub fn tri_tri_intersection(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> Option<[[f64; 3]; 2]> {
+    match gb_contact(a, b) {
+        .Some(v) => .Some(v.0),
+        .None => .None,
+    }
+}
+
+/// The segment along which two triangles cross: as tri_tri_intersection, but `None`
+/// unless each triangle has corners strictly on both sides of the other's plane and the
+/// segment has length.
+pub fn tri_tri_crossing(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> Option<[[f64; 3]; 2]> {
+    match gb_contact(a, b) {
+        .Some(v) => {
+            if v.1 {
+                .Some(v.0)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// The distance between two triangles and a closest point on each. Triangles that meet are
+/// at distance 0 with both points at one shared point; otherwise the minimum is taken over
+/// the six corner-triangle and nine edge-edge pairs, where it always lies. Coplanar
+/// overlapping triangles come out at rounding distance of zero.
+pub fn tri_tri_distance(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> (f64, [f64; 3], [f64; 3]) {
+    match gb_rescale_pair(a, b) {
+        .None => gb_plain_tri_tri_distance(a, b),
+        .Some(k) => {
+            let res = gb_plain_tri_tri_distance(gb_scaled_tri(a, k), gb_scaled_tri(b, k))
+            (res.0 / k, scale(res.1, 1.0f64 / k), scale(res.2, 1.0f64 / k))
+        }
+    }
+}
+
+priv fn gb_plain_tri_tri_distance(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> (f64, [f64; 3], [f64; 3]) {
+    if gb_plain_contact(a, b) is .Some(v) {
+        let seg = v.0
+        let shared = lerp(seg[0u64], seg[1u64], 0.5f64)
+        return (0.0f64, shared, shared)
+    }
+    let best_d = std.f64.INFINITY
+    let best_a = a[0u64]
+    let best_b = b[0u64]
+    let i = 0u64
+    while i < 3u64 {
+        let qa = gb_plain_point_on_triangle(a[i], b)
+        let d1 = gb_dist2(a[i], qa)
+        if d1 < best_d {
+            best_d = d1
+            best_a = a[i]
+            best_b = qa
+        }
+        let qb = gb_plain_point_on_triangle(b[i], a)
+        let d2 = gb_dist2(qb, b[i])
+        if d2 < best_d {
+            best_d = d2
+            best_a = qb
+            best_b = b[i]
+        }
+        i = i + 1u64
+    }
+    let i = 0u64
+    while i < 3u64 {
+        let j = 0u64
+        while j < 3u64 {
+            let pair = gb_plain_segment_pair(a[i], a[(i + 1u64) % 3u64], b[j], b[(j + 1u64) % 3u64])
+            let d = gb_dist2(pair.0, pair.1)
+            if d < best_d {
+                best_d = d
+                best_a = pair.0
+                best_b = pair.1
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    (std.f64.sqrt(best_d), best_a, best_b)
+}
+
+/// The unit normal of a triangle by its winding. Edges whose product is not a number, or
+/// is nothing, are taken at a magnitude of one.
+priv fn gb_unit_normal(tri: [[f64; 3]; 3]) -> [f64; 3] {
+    let ab = sub(tri[1u64], tri[0u64])
+    let ac = sub(tri[2u64], tri[0u64])
+    let normal = cross(ab, ac)
+    let m = gb_magnitude([ab, ac])
+    let usable = (normal[0u64] != 0.0f64 || normal[1u64] != 0.0f64 || normal[2u64] != 0.0f64)
+        && std.f64.is_finite(normal[0u64]) && std.f64.is_finite(normal[1u64]) && std.f64.is_finite(normal[2u64])
+    if usable || m == 0.0f64 || !std.f64.is_finite(m) {
+        return normalize(normal)
+    }
+    let sab = [ab[0u64] / m, ab[1u64] / m, ab[2u64] / m]
+    let sac = [ac[0u64] / m, ac[1u64] / m, ac[2u64] / m]
+    normalize(cross(sab, sac))
+}
+
+/// Builds the hierarchy over `triangles`, which index `positions`. Triangles with an
+/// index out of range, a non-finite corner or no area are left out; hits still name
+/// triangles by their index in `triangles`.
+pub fn TriBvh.build(positions: [[f64; 3]], triangles: [[u32; 3]]) -> TriBvh {
+    let kept_ids = Vec.with_capacity<u32>(triangles.len())
+    let kept_tris = Vec.with_capacity<[[f64; 3]; 3]>(triangles.len())
+    let i = 0u64
+    while i < triangles.len() {
+        let tri = triangles[i]
+        let ok = true
+        let corners = [[0.0f64; 3]; 3]
+        let k = 0u64
+        while k < 3u64 {
+            let idx = tri[k].to_u64()
+            if idx >= positions.len() {
+                ok = false
+                break
+            }
+            corners[k] = positions[idx]
+            k = k + 1u64
+        }
+        if ok {
+            let a = corners[0u64]
+            let b = corners[1u64]
+            let c = corners[2u64]
+            let finite = std.f64.is_finite(a[0u64]) && std.f64.is_finite(a[1u64]) && std.f64.is_finite(a[2u64])
+                && std.f64.is_finite(b[0u64]) && std.f64.is_finite(b[1u64]) && std.f64.is_finite(b[2u64])
+                && std.f64.is_finite(c[0u64]) && std.f64.is_finite(c[1u64]) && std.f64.is_finite(c[2u64])
+            if finite && gb_has_area(corners) {
+                kept_ids.push(i.to_u32())
+                kept_tris.push(corners)
+            }
+        }
+        i = i + 1u64
+    }
+    let centroids = Vec.with_capacity<[f64; 3]>(kept_tris.len())
+    for t in kept_tris {
+        centroids.push(scale(add(add(t[0u64], t[1u64]), t[2u64]), 1.0f64 / 3.0f64))
+    }
+    let order = Vec.with_capacity<u32>(kept_ids.len())
+    let oi = 0u64
+    while oi < kept_ids.len() {
+        order.push(oi.to_u32())
+        oi = oi + 1u64
+    }
+    let nodes = Vec.new<gb_Node>()
+    if kept_ids.len() > 0u64 {
+        gb_split(mut nodes, mut order, 0u64, kept_ids.len(), kept_tris, centroids)
+    }
+    let ids = Vec.with_capacity<u32>(order.len())
+    let tris = Vec.with_capacity<[[f64; 3]; 3]>(order.len())
+    for idx in order {
+        let ki = idx.to_u64()
+        ids.push(kept_ids[ki])
+        tris.push(kept_tris[ki])
+    }
+    let slots = Vec.filled<u32>(triangles.len(), std.u32.MAX)
+    let slot = 0u64
+    while slot < ids.len() {
+        slots[ids[slot].to_u64()] = slot.to_u32()
+        slot = slot + 1u64
+    }
+    TriBvh {
+        tris: tris,
+        ids: ids,
+        slots: slots,
+        nodes: nodes,
+    }
+}
+
+/// The same hierarchy with every coordinate multiplied by `k`.
+priv fn TriBvh.scaled(b: TriBvh, k: f64) -> TriBvh {
+    let tris = Vec.with_capacity<[[f64; 3]; 3]>(b.tris.len())
+    for tri in b.tris {
+        tris.push(gb_scaled_tri(tri, k))
+    }
+    let ids = b.ids.clone()
+    let slots = b.slots.clone()
+    let nodes = Vec.with_capacity<gb_Node>(b.nodes.len())
+    for node in b.nodes {
+        nodes.push(gb_Node {
+            min: scale(node.min, k),
+            max: scale(node.max, k),
+            first: node.first,
+            second: node.second,
+            leaf: node.leaf,
+        })
+    }
+    TriBvh {
+        tris: tris,
+        ids: ids,
+        slots: slots,
+        nodes: nodes,
+    }
+}
+
+/// The number of triangles kept.
+pub fn TriBvh.len(b: TriBvh) -> u64 {
+    b.tris.len()
+}
+
+/// Whether no triangle was kept.
+pub fn TriBvh.is_empty(b: TriBvh) -> bool {
+    b.tris.is_empty()
+}
+
+/// The bounding box of the kept triangles.
+pub fn TriBvh.bounds(b: TriBvh) -> Option<([f64; 3], [f64; 3])> {
+    if b.nodes.is_empty() {
+        return .None
+    }
+    let root = b.nodes[0u64]
+    .Some((root.min, root.max))
+}
+
+/// The corners of input triangle `i`; `None` when it was left out.
+pub fn TriBvh.triangle(b: TriBvh, i: u32) -> Option<[[f64; 3]; 3]> {
+    let idx = i.to_u64()
+    if idx >= b.slots.len() {
+        return .None
+    }
+    let slot = b.slots[idx].to_u64()
+    if slot >= b.tris.len() {
+        return .None
+    }
+    .Some(b.tris[slot])
+}
+
+priv fn TriBvh.node_box(b: TriBvh, node: u32) -> ([f64; 3], [f64; 3]) {
+    let n = b.nodes[node.to_u64()]
+    (n.min, n.max)
+}
+
+/// The point of the surface closest to `p`; `None` for an empty hierarchy.
+pub fn TriBvh.closest_point(b: TriBvh, p: [f64; 3]) -> Option<PointHit> {
+    if b.nodes.is_empty() {
+        return .None
+    }
+    let root = b.nodes[0u64]
+    let k_opt = gb_rescale(gb_magnitude([p, root.min, root.max]))
+    let k = k_opt ?? 1.0f64
+    let hit = match b.closest_point_at(scale(p, k), k) {
+        .Some(h) => h,
+        .None => return .None,
+    }
+    if k_opt is .Some(kv) {
+        return .Some(PointHit {
+            point: scale(hit.point, 1.0f64 / kv),
+            distance: hit.distance / kv,
+            triangle: hit.triangle,
+        })
+    }
+    .Some(hit)
+}
+
+/// closest_point with every corner of the hierarchy read scaled by `k`.
+priv fn TriBvh.closest_point_at(b: TriBvh, p: [f64; 3], k: f64) -> Option<PointHit> {
+    if b.nodes.is_empty() {
+        return .None
+    }
+    let root = b.nodes[0u64]
+    let best_d = std.f64.INFINITY
+    let best_p = [0.0f64; 3]
+    let best_slot = 0u64
+    let stack = Vec.new<(u32, f64)>()
+    stack.push((0u32, gb_point_box_dist2(p, scale(root.min, k), scale(root.max, k))))
+    while stack.len() > 0u64 {
+        let top = stack.len() - 1u64
+        let item = match stack.get_cloned(top) {
+            .Some(v) => v,
+            .None => break,
+        }
+        stack.truncate(top)
+        let index = item.0
+        let bound = item.1
+        if bound >= best_d {
+            continue
+        }
+        let node = b.nodes[index.to_u64()]
+        if node.leaf {
+            let first = node.first.to_u64()
+            let end = node.second.to_u64()
+            let slot = first
+            while slot < end {
+                let tri = b.tris[slot]
+                let q = closest_point_on_triangle(p, gb_scaled_tri(tri, k))
+                let d = gb_dist2(p, q)
+                if d < best_d {
+                    best_d = d
+                    best_p = q
+                    best_slot = slot
+                }
+                slot = slot + 1u64
+            }
+            continue
+        }
+        let c0 = b.node_box(node.first)
+        let c1 = b.node_box(node.second)
+        let d0 = gb_point_box_dist2(p, scale(c0.0, k), scale(c0.1, k))
+        let d1 = gb_point_box_dist2(p, scale(c1.0, k), scale(c1.1, k))
+        if d0 < d1 {
+            stack.push((node.second, d1))
+            stack.push((node.first, d0))
+        } else {
+            stack.push((node.first, d0))
+            stack.push((node.second, d1))
+        }
+    }
+    if !std.f64.is_finite(best_d) {
+        return .None
+    }
+    .Some(PointHit {
+        point: best_p,
+        distance: std.f64.sqrt(best_d),
+        triangle: b.ids[best_slot],
+    })
+}
+
+/// Calls with the slot of every triangle whose box the ray reaches within `t_max`.
+priv fn TriBvh.along_ray_slots(b: TriBvh, origin: [f64; 3], dir: [f64; 3], t_max: f64, mut out: Vec<u64>) {
+    if b.nodes.is_empty() {
+        return
+    }
+    let root = b.nodes[0u64]
+    let enter = match gb_ray_box(origin, dir, t_max, root.min, root.max) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let stack = Vec.new<(u32, f64)>()
+    stack.push((0u32, enter))
+    while stack.len() > 0u64 {
+        let top = stack.len() - 1u64
+        let item = match stack.get_cloned(top) {
+            .Some(v) => v,
+            .None => break,
+        }
+        stack.truncate(top)
+        let index = item.0
+        let en = item.1
+        if en > t_max {
+            continue
+        }
+        let node = b.nodes[index.to_u64()]
+        if node.leaf {
+            let slot = node.first.to_u64()
+            while slot < node.second.to_u64() {
+                out.push(slot)
+                slot = slot + 1u64
+            }
+            continue
+        }
+        let c0 = b.node_box(node.first)
+        let c1 = b.node_box(node.second)
+        let e0 = gb_ray_box(origin, dir, t_max, c0.0, c0.1)
+        let e1 = gb_ray_box(origin, dir, t_max, c1.0, c1.1)
+        if e0 is .Some(v0) {
+            if e1 is .Some(v1) {
+                if v0 < v1 {
+                    stack.push((node.second, v1))
+                    stack.push((node.first, v0))
+                } else {
+                    stack.push((node.first, v0))
+                    stack.push((node.second, v1))
+                }
+            } else {
+                stack.push((node.first, v0))
+            }
+        } else if e1 is .Some(v1) {
+            stack.push((node.second, v1))
+        }
+    }
+}
+
+priv fn TriBvh.ray_hit(b: TriBvh, origin: [f64; 3], dir: [f64; 3], slot: u64, t: f64) -> RayHit {
+    RayHit {
+        t: t,
+        point: add(origin, scale(dir, t)),
+        triangle: b.ids[slot],
+        normal: gb_unit_normal(b.tris[slot]),
+    }
+}
+
+/// The first triangle the ray `origin + t * dir` meets with `0 <= t <= t_max`. Both
+/// faces are hit; of several triangles at the same `t` the lowest index is reported.
+pub fn TriBvh.raycast(b: TriBvh, origin: [f64; 3], dir: [f64; 3], t_max: f64) -> Option<RayHit> {
+    let slots = Vec.new<u64>()
+    b.along_ray_slots(origin, dir, t_max, mut slots)
+    let best_t = t_max
+    let best_slot = std.u64.MAX
+    for slot in slots {
+        let hit = ray_triangle(origin, dir, b.tris[slot])
+        if hit is .Some(v) {
+            let t = v.0
+            let first = best_slot == std.u64.MAX || b.ids[slot] < b.ids[best_slot]
+            if t < best_t || (t == best_t && first) {
+                best_t = t
+                best_slot = slot
+            }
+        }
+    }
+    if best_slot == std.u64.MAX {
+        return .None
+    }
+    .Some(b.ray_hit(origin, dir, best_slot, best_t))
+}
+
+/// Every triangle the ray meets with `0 <= t <= t_max`, nearest first. A ray through a
+/// shared edge or corner reports each triangle it touches.
+pub fn TriBvh.raycast_all(b: TriBvh, origin: [f64; 3], dir: [f64; 3], t_max: f64) -> Vec<RayHit> {
+    let slots = Vec.new<u64>()
+    b.along_ray_slots(origin, dir, t_max, mut slots)
+    let hits = Vec.new<RayHit>()
+    for slot in slots {
+        let hit = ray_triangle(origin, dir, b.tris[slot])
+        if hit is .Some(v) {
+            let t = v.0
+            if t <= t_max {
+                hits.push(b.ray_hit(origin, dir, slot, t))
+            }
+        }
+    }
+    hits.sort_by { a, c => gb_total_cmp(a.t, c.t).then(a.triangle.cmp(c.triangle)) }
+    hits
+}
+
+/// How many triangles a ray from `origin` passes through, and whether the count can be
+/// trusted: it cannot when the ray starts on a triangle, runs along one or passes
+/// through a border, where a crossing may be counted twice or not at all.
+priv fn TriBvh.crossings(b: TriBvh, origin: [f64; 3], dir: [f64; 3]) -> (u64, bool) {
+    let count = 0u64
+    let clean = true
+    let bounds = b.bounds() ?? ([0.0f64; 3], [0.0f64; 3])
+    // The margin at the start of the ray is told against the surface's reach where
+    // that is of a magnitude of one.
+    let k = gb_rescale(gb_magnitude([origin, bounds.0, bounds.1])) ?? 1.0f64
+    let start = gb_BORDER * (1.0f64 + distance(bounds.0, bounds.1) * k) / k
+    let slots = Vec.new<u64>()
+    b.along_ray_slots(origin, dir, std.f64.INFINITY, mut slots)
+    for slot in slots {
+        let hit = gb_ray_plane(origin, dir, b.tris[slot])
+        if hit is .Some(v) {
+            let t = v.0
+            let u = v.1
+            let vv = v.2
+            let inside = std.f64.min(std.f64.min(u, vv), 1.0f64 - u - vv)
+            if inside < -gb_BORDER || t < -start {
+                continue
+            }
+            if inside <= gb_BORDER || t <= start {
+                clean = false
+            }
+            if inside >= 0.0f64 && t >= 0.0f64 {
+                count = count + 1u64
+            }
+        } else {
+            clean = false
+        }
+    }
+    (count, clean)
+}
+
+/// Whether `p` is inside a closed surface, by the parity of the triangles a ray from `p`
+/// passes through. Rays in a few fixed directions vote, those that graze an edge or a
+/// corner only when no other is left, so shared edges are not counted twice. A point on
+/// the surface itself, or a surface with holes, has no dependable answer.
+pub fn TriBvh.contains(b: TriBvh, p: [f64; 3]) -> bool {
+    let bounds = match b.bounds() {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let min = bounds.0
+    let max = bounds.1
+    if p[0u64] < min[0u64] || p[0u64] > max[0u64] || p[1u64] < min[1u64] || p[1u64] > max[1u64] || p[2u64] < min[2u64] || p[2u64] > max[2u64] {
+        return false
+    }
+    let trusted0 = 0u64
+    let trusted1 = 0u64
+    let doubtful0 = 0u64
+    let doubtful1 = 0u64
+    let di = 0u64
+    while di < 7u64 {
+        let res = b.crossings(p, gb_DIRECTIONS[di])
+        let count = res.0
+        let clean = res.1
+        if clean {
+            if (count % 2u64) == 0u64 {
+                trusted0 = trusted0 + 1u64
+            } else {
+                trusted1 = trusted1 + 1u64
+            }
+        } else {
+            if (count % 2u64) == 0u64 {
+                doubtful0 = doubtful0 + 1u64
+            } else {
+                doubtful1 = doubtful1 + 1u64
+            }
+        }
+        if trusted0 + trusted1 == 3u64 {
+            break
+        }
+        di = di + 1u64
+    }
+    if trusted0 + trusted1 > 0u64 {
+        return trusted1 > trusted0
+    }
+    doubtful1 > doubtful0
+}
+
+priv fn gb_split(
+    mut nodes: Vec<gb_Node>,
+    mut order: Vec<u32>,
+    start: u64,
+    end: u64,
+    kept: Vec<[[f64; 3]; 3]>,
+    centroids: Vec<[f64; 3]>,
+) -> u32 {
+    let min = [std.f64.INFINITY; 3]
+    let max = [std.f64.NEG_INFINITY; 3]
+    let lo = [std.f64.INFINITY; 3]
+    let hi = [std.f64.NEG_INFINITY; 3]
+    let oi = start
+    while oi < end {
+        let idx = order[oi].to_u64()
+        let tb = gb_tri_bounds(kept[idx])
+        let centroid = centroids[idx]
+        let axis = 0u64
+        while axis < 3u64 {
+            min[axis] = std.f64.min(min[axis], tb.0[axis])
+            max[axis] = std.f64.max(max[axis], tb.1[axis])
+            lo[axis] = std.f64.min(lo[axis], centroid[axis])
+            hi[axis] = std.f64.max(hi[axis], centroid[axis])
+            axis = axis + 1u64
+        }
+        oi = oi + 1u64
+    }
+    let index = nodes.len()
+    nodes.push(gb_Node {
+        min: min,
+        max: max,
+        first: start.to_u32(),
+        second: end.to_u32(),
+        leaf: true,
+    })
+    if end - start > gb_LEAF_SIZE {
+        let extent = sub(hi, lo)
+        let axis = 0u64
+        if extent[1u64] > extent[axis] {
+            axis = 1u64
+        }
+        if extent[2u64] > extent[axis] {
+            axis = 2u64
+        }
+        let mid = start + (end - start) / 2u64
+        let tmp = Vec.with_capacity<u32>(end - start)
+        let k = start
+        while k < end {
+            tmp.push(order[k])
+            k = k + 1u64
+        }
+        tmp.sort_by { a, b => gb_total_cmp(centroids[a.to_u64()][axis], centroids[b.to_u64()][axis]).then(a.cmp(b)) }
+        let k = 0u64
+        while k < tmp.len() {
+            order[start + k] = tmp[k]
+            k = k + 1u64
+        }
+        let first = gb_split(mut nodes, mut order, start, mid, kept, centroids)
+        let second = gb_split(mut nodes, mut order, mid, end, kept, centroids)
+        nodes[index] = gb_Node {
+            min: min,
+            max: max,
+            first: first,
+            second: second,
+            leaf: false,
+        }
+    }
+    index.to_u32()
+}
+
+/// Which of two nodes to open: the one that is not a leaf, or the larger.
+priv fn gb_opens_first(a: gb_Node, b: gb_Node) -> bool {
+    !a.leaf && (b.leaf || gb_dist2(a.min, a.max) >= gb_dist2(b.min, b.max))
+}
+
+/// An upper bound for the distance between two surfaces, from walking between closest
+/// points a few times.
+priv fn gb_seed_pair(a: TriBvh, b: TriBvh) -> Option<(u64, u64)> {
+    if a.tris.is_empty() {
+        return .None
+    }
+    let point = a.tris[0u64][0u64]
+    let pair: Option<(u64, u64)> = .None
+    let i = 0u64
+    while i < 3u64 {
+        let on_b = match b.closest_point(point) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let on_a = match a.closest_point(on_b.point) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        point = on_a.point
+        pair = .Some((a.slots[on_a.triangle.to_u64()].to_u64(), b.slots[on_b.triangle.to_u64()].to_u64()))
+        i = i + 1u64
+    }
+    pair
+}
+
+/// The closest points of two surfaces: the exact minimum distance between any triangle of
+/// `a` and any of `b`, found by descending both hierarchies and discarding pairs of boxes
+/// farther apart than the best pair so far. The distance is 0, with both points at one
+/// shared point, when any two triangles meet. `None` when either surface is empty.
+pub fn closest_pair(a: TriBvh, b: TriBvh) -> Option<PairHit> {
+    if a.nodes.is_empty() || b.nodes.is_empty() {
+        return .None
+    }
+    let root_a = a.nodes[0u64]
+    let root_b = b.nodes[0u64]
+    let k_opt = gb_rescale(gb_magnitude([root_a.min, root_a.max, root_b.min, root_b.max]))
+    if k_opt is .Some(k) {
+        let sa = a.scaled(k)
+        let sb = b.scaled(k)
+        let hit = match closest_pair(sa, sb) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        return .Some(PairHit {
+            distance: hit.distance / k,
+            point_a: scale(hit.point_a, 1.0f64 / k),
+            point_b: scale(hit.point_b, 1.0f64 / k),
+            tri_a: hit.tri_a,
+            tri_b: hit.tri_b,
+        })
+    }
+    let seed = match gb_seed_pair(a, b) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let slot_a = seed.0
+    let slot_b = seed.1
+    let first = tri_tri_distance(a.tris[slot_a], b.tris[slot_b])
+    let best_d2 = first.0 * first.0
+    let best_d = first.0
+    let best_pa = first.1
+    let best_pb = first.2
+    let best_sa = slot_a
+    let best_sb = slot_b
+    let stack = Vec.new<(u32, u32, f64)>()
+    stack.push((0u32, 0u32, gb_box_box_dist2(a.node_box(0u32), b.node_box(0u32))))
+    while stack.len() > 0u64 {
+        let top = stack.len() - 1u64
+        let item = match stack.get_cloned(top) {
+            .Some(v) => v,
+            .None => break,
+        }
+        stack.truncate(top)
+        let index_a = item.0
+        let index_b = item.1
+        let bound = item.2
+        if best_d2 <= 0.0f64 {
+            break
+        }
+        if bound >= best_d2 {
+            continue
+        }
+        let node_a = a.nodes[index_a.to_u64()]
+        let node_b = b.nodes[index_b.to_u64()]
+        if node_a.leaf && node_b.leaf {
+            let first_a = node_a.first.to_u64()
+            let end_a = node_a.second.to_u64()
+            let first_b = node_b.first.to_u64()
+            let end_b = node_b.second.to_u64()
+            let sa = first_a
+            while sa < end_a {
+                let tri_a = a.tris[sa]
+                let box_a = gb_tri_bounds(tri_a)
+                let sb = first_b
+                while sb < end_b {
+                    let tri_b = b.tris[sb]
+                    if gb_box_box_dist2(box_a, gb_tri_bounds(tri_b)) >= best_d2 {
+                        sb = sb + 1u64
+                        continue
+                    }
+                    let res = tri_tri_distance(tri_a, tri_b)
+                    if res.0 * res.0 < best_d2 {
+                        best_d2 = res.0 * res.0
+                        best_d = res.0
+                        best_pa = res.1
+                        best_pb = res.2
+                        best_sa = sa
+                        best_sb = sb
+                    }
+                    sb = sb + 1u64
+                }
+                sa = sa + 1u64
+            }
+            continue
+        }
+        if gb_opens_first(node_a, node_b) {
+            let d0 = gb_box_box_dist2(a.node_box(node_a.first), b.node_box(index_b))
+            let d1 = gb_box_box_dist2(a.node_box(node_a.second), b.node_box(index_b))
+            if d0 < d1 {
+                stack.push((node_a.second, index_b, d1))
+                stack.push((node_a.first, index_b, d0))
+            } else {
+                stack.push((node_a.first, index_b, d0))
+                stack.push((node_a.second, index_b, d1))
+            }
+        } else {
+            let d0 = gb_box_box_dist2(a.node_box(index_a), b.node_box(node_b.first))
+            let d1 = gb_box_box_dist2(a.node_box(index_a), b.node_box(node_b.second))
+            if d0 < d1 {
+                stack.push((index_a, node_b.second, d1))
+                stack.push((index_a, node_b.first, d0))
+            } else {
+                stack.push((index_a, node_b.first, d0))
+                stack.push((index_a, node_b.second, d1))
+            }
+        }
+    }
+    .Some(PairHit {
+        distance: best_d,
+        point_a: best_pa,
+        point_b: best_pb,
+        tri_a: a.ids[best_sa],
+        tri_b: b.ids[best_sb],
+    })
+}
+
+@derive(Copy)
+priv struct gb_Crossing {
+    tri_a: u32
+    tri_b: u32
+    segment: [[f64; 3]; 2]
+}
+
+/// Collect crossing triangle pairs and their shared segments, at most `limit` when it is
+/// nonzero; stops as soon as the limit is reached.
+priv fn gb_crossings(a: TriBvh, b: TriBvh, limit: u64) -> Vec<gb_Crossing> {
+    let found = Vec.new<gb_Crossing>()
+    if a.is_empty() || b.is_empty() {
+        return found
+    }
+    let stack = Vec.new<(u32, u32)>()
+    stack.push((0u32, 0u32))
+    let stop = false
+    while stack.len() > 0u64 && !stop {
+        let top = stack.len() - 1u64
+        let item = match stack.get_cloned(top) {
+            .Some(v) => v,
+            .None => break,
+        }
+        stack.truncate(top)
+        let index_a = item.0
+        let index_b = item.1
+        if !gb_boxes_touch(a.node_box(index_a), b.node_box(index_b)) {
+            continue
+        }
+        let node_a = a.nodes[index_a.to_u64()]
+        let node_b = b.nodes[index_b.to_u64()]
+        if node_a.leaf && node_b.leaf {
+            let sa = node_a.first.to_u64()
+            while sa < node_a.second.to_u64() && !stop {
+                let sb = node_b.first.to_u64()
+                while sb < node_b.second.to_u64() && !stop {
+                    let crossed = tri_tri_crossing(a.tris[sa], b.tris[sb])
+                    if crossed is .Some(seg) {
+                        found.push(gb_Crossing {
+                            tri_a: a.ids[sa],
+                            tri_b: b.ids[sb],
+                            segment: seg,
+                        })
+                        if limit > 0u64 && found.len() >= limit {
+                            stop = true
+                        }
+                    }
+                    sb = sb + 1u64
+                }
+                sa = sa + 1u64
+            }
+        } else if gb_opens_first(node_a, node_b) {
+            stack.push((node_a.first, index_b))
+            stack.push((node_a.second, index_b))
+        } else {
+            stack.push((index_a, node_b.first))
+            stack.push((index_a, node_b.second))
+        }
+    }
+    found
+}
+
+/// Whether the two surfaces cross anywhere. Surfaces that only touch, overlap in coplanar
+/// faces or lie one inside the other do not.
+pub fn intersects(a: TriBvh, b: TriBvh) -> bool {
+    !intersecting_pairs(a, b, 1u64).is_empty()
+}
+
+/// Up to `limit` pairs of crossing triangles (index in `a`, index in `b`), sorted.
+pub fn intersecting_pairs(a: TriBvh, b: TriBvh, limit: u64) -> Vec<(u32, u32)> {
+    let pairs = Vec.new<(u32, u32)>()
+    if limit > 0u64 {
+        for c in gb_crossings(a, b, limit) {
+            pairs.push((c.tri_a, c.tri_b))
+        }
+    }
+    pairs.sort_by { x, y => x.0.cmp(y.0).then(x.1.cmp(y.1)) }
+    pairs
+}
+
+/// The segments along which triangles of the two surfaces cross, one per crossing pair.
+/// Together they trace the curves where the surfaces intersect.
+pub fn intersection_segments(a: TriBvh, b: TriBvh) -> Vec<[[f64; 3]; 2]> {
+    let found = gb_crossings(a, b, 0u64)
+    found.sort_by { x, y => x.tri_a.cmp(y.tri_a).then(x.tri_b.cmp(y.tri_b)) }
+    let out = Vec.new<[[f64; 3]; 2]>()
+    for c in found {
+        out.push(c.segment)
+    }
+    out
+}

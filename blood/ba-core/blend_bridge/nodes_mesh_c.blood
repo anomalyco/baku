@@ -1,0 +1,4505 @@
+namespace ba_core.blend_bridge.nodes_mesh
+
+//! Geometry Nodes interpreter for mesh graphs that carry attributes: zone and
+//! node evaluation, plus the modifier entry points (part C).
+
+priv enum nmc_PreIn {
+    Data(ba_core.blend_bridge.mesh_nodes.Data)
+    Const(Value)
+}
+
+priv fn nmc_hex_u64(x: u64) -> str {
+    if x == 0u64 {
+        return "0"
+    }
+    let digits = "0123456789abcdef"
+    let shift: u64 = 60u64
+    let started = false
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let nib: u8 = ((x >> shift) & 0xfu64).to_u8()
+        if nib != 0u8 || started {
+            started = true
+            let b = digits.byte(nib.to_u64())
+            if b < 128u8 {
+                out.push_byte(b)
+            }
+        }
+        if i + 1u64 < 16u64 {
+            shift = shift - 4u64
+        }
+        i += 1u64
+    }
+    return out
+}
+
+priv fn nmc_anon_prefix(frame: u64, node_old: u64) -> str {
+    return ".anon.${frame}.${nmc_hex_u64(node_old)}."
+}
+
+priv fn nmc_anon(frame: u64, node_old: u64, id: str) -> str {
+    return ".anon.${frame}.${nmc_hex_u64(node_old)}.${id}"
+}
+
+priv fn nmc_parse_i32_or(s: str, fallback: i32) -> i32 {
+    match ba_core.parse_i32(s) {
+        .Ok(v) => return v
+        .Err(_) => return fallback
+    }
+}
+
+priv fn nmc_total_cmp_f32(a: f32, b: f32) -> Ordering {
+    let ab = a.to_bits().to_i32()
+    let bb = b.to_bits().to_i32()
+    let ao = if ab < 0i32 { ab ^ 0x7fff_ffffi32 } else { ab }
+    let bo = if bb < 0i32 { bb ^ 0x7fff_ffffi32 } else { bb }
+    if ao < bo {
+        return .Less
+    }
+    if ao > bo {
+        return .Greater
+    }
+    return .Equal
+}
+
+priv fn nmc_done(geo: ba_core.blend_bridge.mesh_nodes.Geo) -> Result<Value, ba_core.Error> {
+    return .Ok(Value.Geo(.Some(geo.clone())))
+}
+
+priv fn nmc_field(f: Field) -> Result<Value, ba_core.Error> {
+    return .Ok(Value.Field(f.clone()))
+}
+
+priv fn nmc_data_extend(move col_in: ba_core.blend_bridge.mesh_nodes.Data, move chunk: ba_core.blend_bridge.mesh_nodes.Data) -> ba_core.blend_bridge.mesh_nodes.Data {
+    match col_in {
+        .Bool(v) => {
+            match chunk {
+                .Bool(m) => {
+                    std.Vec.append_move(mut v, move m)
+                }
+                _ => {}
+            }
+            return ba_core.blend_bridge.mesh_nodes.Data.Bool(v)
+        }
+        .Int(v) => {
+            match chunk {
+                .Int(m) => {
+                    std.Vec.append_move(mut v, move m)
+                }
+                _ => {}
+            }
+            return ba_core.blend_bridge.mesh_nodes.Data.Int(v)
+        }
+        .Float(v) => {
+            match chunk {
+                .Float(m) => {
+                    std.Vec.append_move(mut v, move m)
+                }
+                _ => {}
+            }
+            return ba_core.blend_bridge.mesh_nodes.Data.Float(v)
+        }
+        .Vector(v) => {
+            match chunk {
+                .Vector(m) => {
+                    std.Vec.append_move(mut v, move m)
+                }
+                _ => {}
+            }
+            return ba_core.blend_bridge.mesh_nodes.Data.Vector(v)
+        }
+        .Color(v) => {
+            match chunk {
+                .Color(m) => {
+                    std.Vec.append_move(mut v, move m)
+                }
+                _ => {}
+            }
+            return ba_core.blend_bridge.mesh_nodes.Data.Color(v)
+        }
+    }
+}
+
+pub fn Interp.menu_input(mut s: Interp, frame: u64, node: u64, ids: [str]) -> Result<i32, ba_core.Error> {
+    let tree = s.frames[frame].tree.clone()
+    let socket = find_input(tree.nodes[node], ids)?
+    match s.input(frame, node, socket)? {
+        .Menu(v) => return .Ok(v)
+        .Field(f) => match s.constant(convert(f, ba_core.blend_bridge.mesh_nodes.Kind.Int))? {
+            .Int(v) => return .Ok(v)
+            _ => return .Err(ba_core.err("expected menu integer"))
+        }
+        _ => return .Err(ba_core.err("expected menu input"))
+    }
+}
+
+pub fn Interp.grid_input(mut s: Interp, frame: u64, node: u64, ids: [str]) -> Result<Option<ba_core.blend_bridge.gn_volume.FloatGrid>, ba_core.Error> {
+    let tree = s.frames[frame].tree.clone()
+    let socket = find_input(tree.nodes[node], ids)?
+    match s.input(frame, node, socket)? {
+        .Grid(g) => return .Ok(g)
+        .Field(_) => return .Ok(.None)
+        _ => return .Err(ba_core.err("expected grid input"))
+    }
+}
+
+pub fn Interp.const_f32(mut s: Interp, frame: u64, node: u64, ids: [str]) -> Result<f32, ba_core.Error> {
+    let f = convert(s.field(frame, node, ids)?, ba_core.blend_bridge.mesh_nodes.Kind.Float)
+    match s.constant(f)? {
+        .Float(v) => return .Ok(v)
+        _ => return .Err(ba_core.err("expected constant float"))
+    }
+}
+
+pub fn Interp.const_i32(mut s: Interp, frame: u64, node: u64, ids: [str]) -> Result<i32, ba_core.Error> {
+    let f = convert(s.field(frame, node, ids)?, ba_core.blend_bridge.mesh_nodes.Kind.Int)
+    match s.constant(f)? {
+        .Int(v) => return .Ok(v)
+        _ => return .Err(ba_core.err("expected constant int"))
+    }
+}
+
+pub fn Interp.const_bool(mut s: Interp, frame: u64, node: u64, ids: [str]) -> Result<bool, ba_core.Error> {
+    let f = convert(s.field(frame, node, ids)?, ba_core.blend_bridge.mesh_nodes.Kind.Bool)
+    match s.constant(f)? {
+        .Bool(v) => return .Ok(v)
+        _ => return .Err(ba_core.err("expected constant bool"))
+    }
+}
+
+pub fn Interp.const_vec3(mut s: Interp, frame: u64, node: u64, ids: [str]) -> Result<[f32; 3], ba_core.Error> {
+    let f = convert(s.field(frame, node, ids)?, ba_core.blend_bridge.mesh_nodes.Kind.Vector)
+    match s.constant(f)? {
+        .Vector(v) => return .Ok(v)
+        _ => return .Err(ba_core.err("expected constant vector"))
+    }
+}
+
+pub fn Interp.const_rot(mut s: Interp, frame: u64, node: u64, ids: [str]) -> Result<math.Quat, ba_core.Error> {
+    let tree = s.frames[frame].tree.clone()
+    let socket = find_input(tree.nodes[node], ids)?
+    match s.input(frame, node, socket)? {
+        .Rotation(q) => return .Ok(q)
+        .Field(f) => {
+            let v = convert(f, ba_core.blend_bridge.mesh_nodes.Kind.Vector)
+            match s.constant(v)? {
+                .Vector(e) => return .Ok(math.Quat.from_euler(math.EulerRot.Xyz, e[0u64], e[1u64], e[2u64]))
+                _ => return .Err(ba_core.err("expected rotation"))
+            }
+        }
+        _ => return .Err(ba_core.err("expected rotation"))
+    }
+}
+
+pub fn Interp.const_mat(mut s: Interp, frame: u64, node: u64, ids: [str]) -> Result<math.Mat4, ba_core.Error> {
+    let tree = s.frames[frame].tree.clone()
+    let socket = find_input(tree.nodes[node], ids)?
+    match s.input(frame, node, socket)? {
+        .Matrix(m) => return .Ok(m)
+        .Rotation(q) => return .Ok(math.Mat4.from_quat(q))
+        _ => return .Err(ba_core.err("expected matrix"))
+    }
+}
+
+pub fn Interp.multi_inputs(mut s: Interp, frame: u64, node: u64, ids: [str]) -> Result<Vec<Value>, ba_core.Error> {
+    let tree = s.frames[frame].tree.clone()
+    let socket = find_input(tree.nodes[node], ids)?
+    let links: Vec<ba_blend.Link> = match tree.links_to.lookup(socket.old) {
+        .Some(v) => v
+        .None => Vec.new<ba_blend.Link>()
+    }
+    let asked = s.missing.len()
+    let out = Vec.with_capacity<Value>(links.len())
+    let i: u64 = 0u64
+    while i < links.len() {
+        let link = links[i]
+        let .Some(src) = tree.by_old.lookup(link.from_node) else {
+            return .Err(ba_core.err("dangling link"))
+        }
+        match s.output(frame, src, link.from_socket) {
+            .Ok(v) => out.push(v)
+            .Err(_) => {}
+        }
+        i += 1u64
+    }
+    if s.missing.len() != asked {
+        return .Err(ba_core.err("input not evaluated yet"))
+    }
+    return .Ok(out)
+}
+
+pub fn Interp.eval_bools(mut s: Interp, geo: ba_core.blend_bridge.mesh_nodes.Geo, domain: ba_core.blend_bridge.mesh_nodes.Domain, field: Field) -> Result<Vec<bool>, ba_core.Error> {
+    let f = convert(field, ba_core.blend_bridge.mesh_nodes.Kind.Bool)
+    let d = evaluate_field(geo, domain, f, mut s.remaining)?
+    return .Ok(bools(d)?.to_vec())
+}
+
+pub fn Interp.eval_floats(mut s: Interp, geo: ba_core.blend_bridge.mesh_nodes.Geo, domain: ba_core.blend_bridge.mesh_nodes.Domain, field: Field) -> Result<Vec<f32>, ba_core.Error> {
+    let f = convert(field, ba_core.blend_bridge.mesh_nodes.Kind.Float)
+    let d = evaluate_field(geo, domain, f, mut s.remaining)?
+    return .Ok(floats(d)?.to_vec())
+}
+
+pub fn Interp.eval_ints(mut s: Interp, geo: ba_core.blend_bridge.mesh_nodes.Geo, domain: ba_core.blend_bridge.mesh_nodes.Domain, field: Field) -> Result<Vec<i32>, ba_core.Error> {
+    let f = convert(field, ba_core.blend_bridge.mesh_nodes.Kind.Int)
+    let d = evaluate_field(geo, domain, f, mut s.remaining)?
+    return .Ok(ints(d)?.to_vec())
+}
+
+pub fn Interp.eval_vecs(mut s: Interp, geo: ba_core.blend_bridge.mesh_nodes.Geo, domain: ba_core.blend_bridge.mesh_nodes.Domain, field: Field) -> Result<Vec<[f32; 3]>, ba_core.Error> {
+    let f = convert(field, ba_core.blend_bridge.mesh_nodes.Kind.Vector)
+    let d = evaluate_field(geo, domain, f, mut s.remaining)?
+    return .Ok(vectors(d)?.to_vec())
+}
+
+pub fn Interp.fold_value(mut s: Interp, v: Value) -> Result<Value, ba_core.Error> {
+    if v is .Field(f) {
+        if is_const(f) {
+            let sc = s.constant(f)?
+            let c = Field.Const(sc)
+            s.register(c)
+            return .Ok(Value.Field(c))
+        }
+    }
+    return .Ok(v.clone())
+}
+
+pub fn Interp.value_to_sim_item(mut s: Interp, v: Value) -> Result<ba_core.blend_bridge.gn_zones.SimItem, ba_core.Error> {
+    match v {
+        .Geo(g) => return .Ok(ba_core.blend_bridge.gn_zones.SimItem.Geo(g.clone()))
+        .Field(f) => {
+            let sc = s.constant(f)?
+            return .Ok(ba_core.blend_bridge.gn_zones.SimItem.Scalar(sc))
+        }
+        .Rotation(q) => return .Ok(ba_core.blend_bridge.gn_zones.SimItem.Rotation(q))
+        .Matrix(m) => return .Ok(ba_core.blend_bridge.gn_zones.SimItem.Matrix(m))
+        .Material(m) => return .Ok(ba_core.blend_bridge.gn_zones.SimItem.Material(m))
+        .Object(o) => return .Ok(ba_core.blend_bridge.gn_zones.SimItem.Object(o))
+        .Text(t) => return .Ok(ba_core.blend_bridge.gn_zones.SimItem.Text(t.clone()))
+        .Menu(m) => return .Ok(ba_core.blend_bridge.gn_zones.SimItem.Menu(m))
+        .Grid(g) => return .Ok(ba_core.blend_bridge.gn_zones.SimItem.Grid(g.clone()))
+    }
+}
+
+pub fn Interp.sim_item_to_value(mut s: Interp, item: ba_core.blend_bridge.gn_zones.SimItem) -> Value {
+    match item {
+        .Geo(g) => return Value.Geo(g.clone())
+        .Scalar(sc) => {
+            let f = Field.Const(sc)
+            s.register(f)
+            return Value.Field(f)
+        }
+        .Rotation(q) => return Value.Rotation(q)
+        .Matrix(m) => return Value.Matrix(m)
+        .Material(m) => return Value.Material(m)
+        .Object(o) => return Value.Object(o)
+        .Text(t) => return Value.Text(t.clone())
+        .Menu(m) => return Value.Menu(m)
+        .Grid(g) => return Value.Grid(g.clone())
+    }
+}
+
+pub fn Interp.find_zone_input(
+    s: Interp,
+    tree: Tree,
+    out_index: u64,
+    input_idname: str,
+    storage_ty: str,
+) -> Result<u64, ba_core.Error> {
+    let out_ident = tree.nodes[out_index].identifier.to_i64()
+    let i: u64 = 0u64
+    while i < tree.nodes.len() {
+        let n = tree.nodes[i].clone()
+        if n.idname == input_idname {
+            match s.storage_int(n, storage_ty, "output_node_id") {
+                .Ok(v) => {
+                    if v == out_ident {
+                        return .Ok(i)
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        i += 1u64
+    }
+    return .Err(ba_core.err("unpaired ${input_idname} for output identifier ${out_ident}"))
+}
+
+pub fn Interp.tree_edges(tree: Tree) -> Vec<(u64, u64)> {
+    let edges = Vec.new<(u64, u64)>()
+    let links_maps = tree.links_to.values()
+    let mi: u64 = 0u64
+    while mi < links_maps.len() {
+        let links = links_maps[mi]
+        let li: u64 = 0u64
+        while li < links.len() {
+            let l = links[li]
+            let u_opt = tree.by_old.lookup(l.from_node)
+            let v_opt = tree.by_old.lookup(l.to_node)
+            if u_opt is .Some(u) && v_opt is .Some(v) {
+                edges.push((u, v))
+            }
+            li += 1u64
+        }
+        mi += 1u64
+    }
+    return edges
+}
+
+pub fn Interp.make_zone_frame(
+    mut s: Interp,
+    outer: u64,
+    input_node: u64,
+    move inside: Set<u64>,
+    move bindings: Map<u64, Value>,
+) -> u64 {
+    s.frame_count += 1u64
+    let id = s.frame_count
+    let depth = s.frames[outer].depth
+    let tree = s.frames[outer].tree.clone()
+    let parent = s.frames[outer].parent
+    s.frames.push(Frame {
+        id: id
+        depth: depth
+        tree: tree
+        parent: parent
+        zone: .Some(ZoneScope {
+            input_node: input_node
+            inside: inside
+            outer: outer
+            bindings: bindings
+        })
+    })
+    return id
+}
+
+priv fn nmc_empty_tree() -> Tree {
+    return Tree {
+        old: 0u64
+        nodes: Vec.new<ba_blend.Node>()
+        by_old: Map.new<u64, u64>()
+        links_to: Map.new<u64, Vec<ba_blend.Link>>()
+        output: .None
+    }
+}
+
+pub fn Interp.purge_frame_memo(mut s: Interp, frame_id: u64) -> Set<u64> {
+    let keys = s.memo.keys()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i]
+        if k.0 == frame_id {
+            let _ = s.memo.remove(k)
+        }
+        i += 1u64
+    }
+    let ci: u64 = frame_id + 1u64
+    while ci < s.frames.len() {
+        if s.frames[ci].zone is .None && s.frames[ci].parent is .Some(pp) {
+            if pp.0 == frame_id {
+                s.frames[ci].parent = .None
+                s.frames[ci].tree = nmc_empty_tree()
+            }
+        }
+        ci += 1u64
+    }
+    if frame_id < s.frames.len() {
+        let zone_opt = std.mem.replace(mut s.frames[frame_id].zone, Option<ZoneScope>.None)
+        s.frames[frame_id].tree = nmc_empty_tree()
+        let .Some(zone) = zone_opt else {
+            return Set.new<u64>()
+        }
+        return std.mem.replace(mut zone.inside, Set.new<u64>())
+    }
+    return Set.new<u64>()
+}
+
+pub fn Interp.eval_repeat_zone(
+    mut s: Interp,
+    frame: u64,
+    out_index: u64,
+    requested: ba_blend.Socket,
+) -> Result<Value, ba_core.Error> needs { ba_core.CoreOs, std.sys.Fs } {
+    let tree = s.frames[frame].tree.clone()
+    let in_index = s.find_zone_input(tree, out_index, "GeometryNodeRepeatInput", "NodeGeometryRepeatInput")?
+    let in_node = tree.nodes[in_index].clone()
+    let out_node = tree.nodes[out_index].clone()
+    let item_ids = Vec.new<str>()
+    let ii: u64 = 0u64
+    while ii < out_node.inputs.len() {
+        let sock = out_node.inputs[ii]
+        if sock.identifier.starts_with("Item_") && sock.idname != "NodeSocketVirtual" {
+            item_ids.push(sock.identifier.clone())
+        }
+        ii += 1u64
+    }
+    let iter_sock = find_input(in_node, ["Iterations"])?
+    let in_socks = Vec.with_capacity<ba_blend.Socket>(item_ids.len())
+    let si: u64 = 0u64
+    while si < item_ids.len() {
+        in_socks.push(find_input(in_node, [item_ids[si].clone()])?)
+        si += 1u64
+    }
+    let out_in_socks = Vec.with_capacity<ba_blend.Socket>(item_ids.len())
+    let oi: u64 = 0u64
+    while oi < item_ids.len() {
+        out_in_socks.push(find_input(out_node, [item_ids[oi].clone()])?)
+        oi += 1u64
+    }
+    let in_out_iter_old: Option<u64> = .None
+    let a: u64 = 0u64
+    while a < in_node.outputs.len() {
+        let os = in_node.outputs[a]
+        if named(os, "Iteration") {
+            in_out_iter_old = .Some(os.old)
+            break
+        }
+        a += 1u64
+    }
+    let in_out_item_olds = Vec.with_capacity<u64>(item_ids.len())
+    let b: u64 = 0u64
+    while b < item_ids.len() {
+        let id = item_ids[b]
+        let found: Option<u64> = .None
+        let c: u64 = 0u64
+        while c < in_node.outputs.len() {
+            let os = in_node.outputs[c]
+            if os.identifier == id {
+                found = .Some(os.old)
+                break
+            }
+            c += 1u64
+        }
+        let .Some(old) = found else {
+            return .Err(ba_core.err("missing repeat input output socket"))
+        }
+        in_out_item_olds.push(old)
+        b += 1u64
+    }
+    let out_out_item_olds = Vec.with_capacity<u64>(item_ids.len())
+    let d: u64 = 0u64
+    while d < item_ids.len() {
+        let id = item_ids[d]
+        let found: Option<u64> = .None
+        let c: u64 = 0u64
+        while c < out_node.outputs.len() {
+            let os = out_node.outputs[c]
+            if os.identifier == id {
+                found = .Some(os.old)
+                break
+            }
+            c += 1u64
+        }
+        let .Some(old) = found else {
+            return .Err(ba_core.err("missing repeat output socket"))
+        }
+        out_out_item_olds.push(old)
+        d += 1u64
+    }
+    let iter_val = s.drive_input(frame, in_index, iter_sock)?
+    let iterations: u64 = 0u64
+    match iter_val {
+        .Field(f) => {
+            match s.constant(convert(f, ba_core.blend_bridge.mesh_nodes.Kind.Int))? {
+                .Int(v) => {
+                    let iters = if v > 0i32 { v } else { 0i32 }
+                    iterations = iters.to_u64()
+                }
+                _ => return .Err(ba_core.err("expected integer repeat iterations"))
+            }
+        }
+        _ => return .Err(ba_core.err("expected integer repeat iterations"))
+    }
+    let state = Vec.with_capacity<Value>(in_socks.len())
+    let si2: u64 = 0u64
+    while si2 < in_socks.len() {
+        let sock = in_socks[si2].clone()
+        let v = s.drive_input(frame, in_index, sock)?
+        state.push(s.fold_value(v)?)
+        si2 += 1u64
+    }
+    let edges = Interp.tree_edges(tree)
+    let inside = ba_core.blend_bridge.gn_zones.zone_interior_nodes(
+        tree.nodes.len(),
+        in_index,
+        out_index,
+        edges.view_of(),
+        [],
+    )
+    let it_i: u64 = 0u64
+    while it_i < iterations {
+        ba_core.blend_bridge.eval.charge(mut s.remaining, 1u64)?
+        let bindings = Map.with_capacity<u64, Value>(state.len() + 1u64)
+        if in_out_iter_old is .Some(old) {
+            let f = Field.Const(Scalar.Int(it_i.to_i32()))
+            s.register(f)
+            bindings.insert(old, Value.Field(f))
+        }
+        let zi: u64 = 0u64
+        while zi < in_out_item_olds.len() && zi < state.len() {
+            bindings.insert(in_out_item_olds[zi], state[zi].clone())
+            zi += 1u64
+        }
+        let iter_frame = s.make_zone_frame(frame, in_index, move inside, move bindings)
+        let next_state = Vec.with_capacity<Value>(out_in_socks.len())
+        let oi2: u64 = 0u64
+        while oi2 < out_in_socks.len() {
+            let sock = out_in_socks[oi2].clone()
+            let v = s.drive_input(iter_frame, out_index, sock)?
+            next_state.push(s.fold_value(v)?)
+            oi2 += 1u64
+        }
+        inside = s.purge_frame_memo(iter_frame)
+        state = next_state
+        it_i += 1u64
+    }
+    let result: Option<Value> = .None
+    let oi3: u64 = 0u64
+    while oi3 < out_out_item_olds.len() && oi3 < state.len() {
+        let old = out_out_item_olds[oi3]
+        let val = state[oi3].clone()
+        let reg_f: Option<Field> = match val {
+            .Field(f) => .Some(f.clone())
+            _ => .None
+        }
+        if reg_f is .Some(fr) {
+            s.register(fr)
+        }
+        if old == requested.old {
+            result = .Some(val.clone())
+        }
+        s.memo.insert((frame, old), val.clone())
+        oi3 += 1u64
+    }
+    let .Some(res) = result else {
+        return .Err(ba_core.err("missing repeat output result"))
+    }
+    return .Ok(res)
+}
+
+pub fn Interp.eval_simulation_zone(
+    mut s: Interp,
+    frame: u64,
+    out_index: u64,
+    requested: ba_blend.Socket,
+) -> Result<Value, ba_core.Error> needs { ba_core.CoreOs, std.sys.Fs } {
+    let tree = s.frames[frame].tree.clone()
+    let in_index = s.find_zone_input(
+        tree,
+        out_index,
+        "GeometryNodeSimulationInput",
+        "NodeGeometrySimulationInput",
+    )?
+    let in_node = tree.nodes[in_index].clone()
+    let out_node = tree.nodes[out_index].clone()
+    let out_old = out_node.old
+    let item_ids = Vec.new<str>()
+    let ii: u64 = 0u64
+    while ii < out_node.inputs.len() {
+        let sock = out_node.inputs[ii]
+        if sock.identifier.starts_with("Item_") && sock.idname != "NodeSocketVirtual" {
+            item_ids.push(sock.identifier.clone())
+        }
+        ii += 1u64
+    }
+    let in_socks = Vec.with_capacity<ba_blend.Socket>(item_ids.len())
+    let si: u64 = 0u64
+    while si < item_ids.len() {
+        in_socks.push(find_input(in_node, [item_ids[si].clone()])?)
+        si += 1u64
+    }
+    let out_in_socks = Vec.with_capacity<ba_blend.Socket>(item_ids.len())
+    let oi: u64 = 0u64
+    while oi < item_ids.len() {
+        out_in_socks.push(find_input(out_node, [item_ids[oi].clone()])?)
+        oi += 1u64
+    }
+    let skip_sock_opt: Option<ba_blend.Socket> = match find_input(out_node, ["Skip"]) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+    let dt_old: Option<u64> = .None
+    let a: u64 = 0u64
+    while a < in_node.outputs.len() {
+        let os = in_node.outputs[a]
+        if named(os, "Delta Time") {
+            dt_old = .Some(os.old)
+            break
+        }
+        a += 1u64
+    }
+    let in_out_item_olds = Vec.with_capacity<u64>(item_ids.len())
+    let b: u64 = 0u64
+    while b < item_ids.len() {
+        let id = item_ids[b]
+        let found: Option<u64> = .None
+        let c: u64 = 0u64
+        while c < in_node.outputs.len() {
+            let os = in_node.outputs[c]
+            if os.identifier == id {
+                found = .Some(os.old)
+                break
+            }
+            c += 1u64
+        }
+        let .Some(old) = found else {
+            return .Err(ba_core.err("missing simulation input output socket"))
+        }
+        in_out_item_olds.push(old)
+        b += 1u64
+    }
+    let out_out_item_olds = Vec.with_capacity<u64>(item_ids.len())
+    let d: u64 = 0u64
+    while d < item_ids.len() {
+        let id = item_ids[d]
+        let found: Option<u64> = .None
+        let c: u64 = 0u64
+        while c < out_node.outputs.len() {
+            let os = out_node.outputs[c]
+            if os.identifier == id {
+                found = .Some(os.old)
+                break
+            }
+            c += 1u64
+        }
+        let .Some(old) = found else {
+            return .Err(ba_core.err("missing simulation output socket"))
+        }
+        out_out_item_olds.push(old)
+        d += 1u64
+    }
+    let saved_timing = s.timing
+    let start_frame = saved_timing.start_frame
+    let target_frame = saved_timing.current_frame.floor().to_i32()
+    let key = (s.self_object, tree.old, out_old)
+    let ctx_opt = std.mem.take(mut s.context)
+    let cached: Option<(i32, Vec<ba_core.blend_bridge.gn_zones.SimItem>)> = .None
+    match ctx_opt {
+        .Some(ctx) => {
+            let prep = ctx.sim_cache.prepare(key, start_frame, target_frame)
+            s.context = .Some(ctx)
+            cached = prep
+        }
+        .None => {}
+    }
+    let edges = Interp.tree_edges(tree)
+    let scene_time_seeds = Vec.new<u64>()
+    let ni: u64 = 0u64
+    while ni < tree.nodes.len() {
+        if tree.nodes[ni].idname == "GeometryNodeInputSceneTime" {
+            scene_time_seeds.push(ni)
+        }
+        ni += 1u64
+    }
+    let inside = ba_core.blend_bridge.gn_zones.zone_interior_nodes(
+        tree.nodes.len(),
+        in_index,
+        out_index,
+        edges.view_of(),
+        scene_time_seeds.view_of(),
+    )
+    let state = Vec.with_capacity<Value>(in_socks.len())
+    let first_step: i32 = 0i32
+    if cached is .Some(pair) {
+        let cf = pair.0
+        let items = pair.1
+        let ii2: u64 = 0u64
+        while ii2 < items.len() {
+            state.push(s.sim_item_to_value(items[ii2]))
+            ii2 += 1u64
+        }
+        first_step = cf + 1i32
+    } else {
+        s.timing.current_frame = start_frame.to_f32()
+        let si2: u64 = 0u64
+        while si2 < in_socks.len() {
+            let sock = in_socks[si2].clone()
+            let v = s.drive_input(frame, in_index, sock)?
+            state.push(s.fold_value(v)?)
+            si2 += 1u64
+        }
+        first_step = start_frame
+    }
+    let end_step = if target_frame > start_frame { target_frame } else { start_frame }
+    let step_frame = first_step
+    while step_frame <= end_step {
+        ba_core.blend_bridge.eval.charge(mut s.remaining, 1u64)?
+        s.timing.current_frame = step_frame.to_f32()
+        let dt = if step_frame <= start_frame { 0.0f32 } else { saved_timing.delta_time() }
+        let bindings = Map.with_capacity<u64, Value>(state.len() + 1u64)
+        if dt_old is .Some(old) {
+            let f = Field.Const(Scalar.Float(dt))
+            s.register(f)
+            bindings.insert(old, Value.Field(f))
+        }
+        let zi: u64 = 0u64
+        while zi < in_out_item_olds.len() && zi < state.len() {
+            bindings.insert(in_out_item_olds[zi], state[zi].clone())
+            zi += 1u64
+        }
+        let iter_frame = s.make_zone_frame(frame, in_index, move inside, move bindings)
+        let skip = false
+        if skip_sock_opt is .Some(ss_old) {
+            let ss = ss_old.clone()
+            let sv = s.drive_input(iter_frame, out_index, ss)?
+            match sv {
+                .Field(f) => {
+                    match s.constant(convert(f, ba_core.blend_bridge.mesh_nodes.Kind.Bool))? {
+                        .Bool(v) => skip = v
+                        _ => skip = false
+                    }
+                }
+                _ => skip = false
+            }
+        }
+        if !skip {
+            let next_state = Vec.with_capacity<Value>(out_in_socks.len())
+            let oi2: u64 = 0u64
+            while oi2 < out_in_socks.len() {
+                let sock = out_in_socks[oi2].clone()
+                let v = s.drive_input(iter_frame, out_index, sock)?
+                next_state.push(s.fold_value(v)?)
+                oi2 += 1u64
+            }
+            state = next_state
+        }
+        inside = s.purge_frame_memo(iter_frame)
+        let ctx_opt2 = std.mem.take(mut s.context)
+        match ctx_opt2 {
+            .Some(ctx) => {
+                let items = Vec.with_capacity<ba_core.blend_bridge.gn_zones.SimItem>(state.len())
+                let all_ok = true
+                let si3: u64 = 0u64
+                while si3 < state.len() {
+                    match s.value_to_sim_item(state[si3].clone()) {
+                        .Ok(it) => items.push(it)
+                        .Err(_) => {
+                            all_ok = false
+                            break
+                        }
+                    }
+                    si3 += 1u64
+                }
+                if all_ok {
+                    ctx.sim_cache.store(key, step_frame, move items)
+                }
+                s.context = .Some(ctx)
+            }
+            .None => {}
+        }
+        step_frame += 1i32
+    }
+    s.timing = saved_timing
+    let result: Option<Value> = .None
+    let oi3: u64 = 0u64
+    while oi3 < out_out_item_olds.len() && oi3 < state.len() {
+        let old = out_out_item_olds[oi3]
+        let val = state[oi3].clone()
+        let reg_f: Option<Field> = match val {
+            .Field(f) => .Some(f.clone())
+            _ => .None
+        }
+        if reg_f is .Some(fr) {
+            s.register(fr)
+        }
+        if old == requested.old {
+            result = .Some(val.clone())
+        }
+        s.memo.insert((frame, old), val.clone())
+        oi3 += 1u64
+    }
+    let .Some(res) = result else {
+        return .Err(ba_core.err("missing simulation output result"))
+    }
+    return .Ok(res)
+}
+
+pub fn Interp.eval_foreach_zone(
+    mut s: Interp,
+    frame: u64,
+    out_index: u64,
+    requested: ba_blend.Socket,
+) -> Result<Value, ba_core.Error> needs { ba_core.CoreOs, std.sys.Fs } {
+    let tree = s.frames[frame].tree.clone()
+    let in_index = s.find_zone_input(
+        tree,
+        out_index,
+        "GeometryNodeForeachGeometryElementInput",
+        "NodeGeometryForeachGeometryElementInput",
+    )?
+    let in_node = tree.nodes[in_index].clone()
+    let out_node = tree.nodes[out_index].clone()
+    let domain = attr_domain_from_i64(s.storage_int(
+        out_node,
+        "NodeGeometryForeachGeometryElementOutput",
+        "domain",
+    )?)?
+    let geo_sock = find_input(in_node, ["Geometry"])?
+    let sel_sock = find_input(in_node, ["Selection"])?
+    let in_items = Vec.with_capacity<ba_blend.Socket>(in_node.inputs.len())
+    let ii: u64 = 0u64
+    while ii < in_node.inputs.len() {
+        let sock = in_node.inputs[ii]
+        if sock.identifier.starts_with("Input_") && sock.idname != "NodeSocketVirtual" {
+            in_items.push(sock.clone())
+        }
+        ii += 1u64
+    }
+    let in_out_index_old: Option<u64> = .None
+    let in_out_elem_old: Option<u64> = .None
+    let a: u64 = 0u64
+    while a < in_node.outputs.len() {
+        let os = in_node.outputs[a]
+        if named(os, "Index") {
+            in_out_index_old = .Some(os.old)
+        }
+        if named(os, "Element") {
+            in_out_elem_old = .Some(os.old)
+        }
+        a += 1u64
+    }
+    let elem_linked = false
+    if in_out_elem_old is .Some(old) {
+        let link_maps = tree.links_to.values()
+        let lm: u64 = 0u64
+        while lm < link_maps.len() && !elem_linked {
+            let links = link_maps[lm]
+            let li: u64 = 0u64
+            while li < links.len() {
+                if links[li].from_socket == old {
+                    elem_linked = true
+                    break
+                }
+                li += 1u64
+            }
+            lm += 1u64
+        }
+    }
+    let in_out_item_olds = Vec.with_capacity<u64>(in_items.len())
+    let b: u64 = 0u64
+    while b < in_items.len() {
+        let s_ident = in_items[b].identifier.clone()
+        let found: Option<u64> = .None
+        let c: u64 = 0u64
+        while c < in_node.outputs.len() {
+            let o = in_node.outputs[c]
+            if o.identifier == s_ident {
+                found = .Some(o.old)
+                break
+            }
+            c += 1u64
+        }
+        let .Some(old) = found else {
+            return .Err(ba_core.err("missing foreach input item output"))
+        }
+        in_out_item_olds.push(old)
+        b += 1u64
+    }
+    let main_in = Vec.with_capacity<ba_blend.Socket>(out_node.inputs.len())
+    let gen_in = Vec.with_capacity<ba_blend.Socket>(out_node.inputs.len())
+    let oi: u64 = 0u64
+    while oi < out_node.inputs.len() {
+        let sock = out_node.inputs[oi]
+        if sock.identifier.starts_with("Main_") && sock.idname != "NodeSocketVirtual" {
+            main_in.push(sock.clone())
+        }
+        if sock.identifier.starts_with("Generation_") && sock.idname != "NodeSocketVirtual" {
+            gen_in.push(sock.clone())
+        }
+        oi += 1u64
+    }
+    let out_sockets = out_node.outputs.clone()
+    let out_node_old = out_node.old
+    let geo_val = s.drive_input(frame, in_index, geo_sock)?
+    let .Geo(src_geo_opt) = geo_val else {
+        return .Err(ba_core.err("expected foreach geometry"))
+    }
+    let .Some(src_geo) = src_geo_opt else {
+        let res: Option<Value> = .None
+        let si: u64 = 0u64
+        while si < out_sockets.len() {
+            let os = out_sockets[si].clone()
+            if os.idname != "NodeSocketVirtual" {
+                let v_opt: Option<Value> = .None
+                if is_geometry(os) {
+                    v_opt = .Some(Value.Geo(.None))
+                } else {
+                    let k_opt = socket_kind(os)
+                    if k_opt is .Some(k) {
+                        let sc: Scalar = Scalar.Bool(false)
+                        if k == ba_core.blend_bridge.mesh_nodes.Kind.Bool {
+                            sc = Scalar.Bool(false)
+                        } else if k == ba_core.blend_bridge.mesh_nodes.Kind.Int {
+                            sc = Scalar.Int(0i32)
+                        } else if k == ba_core.blend_bridge.mesh_nodes.Kind.Float {
+                            sc = Scalar.Float(0.0f32)
+                        } else if k == ba_core.blend_bridge.mesh_nodes.Kind.Vector {
+                            sc = Scalar.Vector([0.0f32; 3])
+                        } else {
+                            sc = Scalar.Color([0.0f32; 4])
+                        }
+                        v_opt = .Some(Value.Field(Field.Const(sc)))
+                    }
+                }
+                if v_opt is .Some(v) {
+                    if os.old == requested.old {
+                        res = .Some(v.clone())
+                    }
+                    s.memo.insert((frame, os.old), v.clone())
+                }
+            }
+            si += 1u64
+        }
+        let .Some(r) = res else {
+            return .Err(ba_core.err("missing foreach output"))
+        }
+        return .Ok(r)
+    }
+    let sel_val = s.drive_input(frame, in_index, sel_sock)?
+    let .Field(sel_field) = sel_val else {
+        return .Err(ba_core.err("expected foreach selection field"))
+    }
+    let count = src_geo.domain_size(domain)
+    let selection = s.eval_bools(src_geo, domain, sel_field)?
+    let pre_inputs = Vec.with_capacity<nmc_PreIn>(in_items.len())
+    let pi: u64 = 0u64
+    while pi < in_items.len() {
+        let sock = in_items[pi].clone()
+        let v = s.drive_input(frame, in_index, sock)?
+        match v {
+            .Field(f) => {
+                let d = evaluate_field(src_geo, domain, f, mut s.remaining)?
+                pre_inputs.push(nmc_PreIn.Data(d))
+            }
+            other => pre_inputs.push(nmc_PreIn.Const(other))
+        }
+        pi += 1u64
+    }
+    let edges = Interp.tree_edges(tree)
+    let inside = ba_core.blend_bridge.gn_zones.zone_interior_nodes(
+        tree.nodes.len(),
+        in_index,
+        out_index,
+        edges.view_of(),
+        [],
+    )
+    let main_in_len = main_in.len()
+    let main_ids = Vec.with_capacity<str>(main_in_len)
+    let main_kinds = Vec.with_capacity<ba_core.blend_bridge.mesh_nodes.Kind>(main_in_len)
+    let main_present = Vec.with_capacity<bool>(main_in_len)
+    let main_bool_cols = Vec.with_capacity<Vec<bool>>(main_in_len)
+    let main_int_cols = Vec.with_capacity<Vec<i32>>(main_in_len)
+    let main_float_cols = Vec.with_capacity<Vec<f32>>(main_in_len)
+    let main_vec_cols = Vec.with_capacity<Vec<[f32; 3]>>(main_in_len)
+    let main_col_cols = Vec.with_capacity<Vec<[f32; 4]>>(main_in_len)
+    let mi: u64 = 0u64
+    while mi < main_in_len {
+        let sock = main_in[mi]
+        main_ids.push(sock.identifier.clone())
+        main_bool_cols.push(Vec.new<bool>())
+        main_int_cols.push(Vec.new<i32>())
+        main_float_cols.push(Vec.new<f32>())
+        main_vec_cols.push(Vec.new<[f32; 3]>())
+        main_col_cols.push(Vec.new<[f32; 4]>())
+        let k_opt = socket_kind(sock)
+        if k_opt is .Some(k) {
+            main_present.push(true)
+            main_kinds.push(k)
+            if k == ba_core.blend_bridge.mesh_nodes.Kind.Bool {
+                main_bool_cols[mi] = Vec.filled<bool>(count, false)
+            } else if k == ba_core.blend_bridge.mesh_nodes.Kind.Int {
+                main_int_cols[mi] = Vec.filled<i32>(count, 0i32)
+            } else if k == ba_core.blend_bridge.mesh_nodes.Kind.Float {
+                main_float_cols[mi] = Vec.filled<f32>(count, 0.0f32)
+            } else if k == ba_core.blend_bridge.mesh_nodes.Kind.Vector {
+                main_vec_cols[mi] = Vec.filled<[f32; 3]>(count, [0.0f32; 3])
+            } else {
+                main_col_cols[mi] = Vec.filled<[f32; 4]>(count, [0.0f32; 4])
+            }
+        } else {
+            main_present.push(false)
+            main_kinds.push(ba_core.blend_bridge.mesh_nodes.Kind.Float)
+        }
+        mi += 1u64
+    }
+    let gen_geos = Vec.filled<Vec<ba_core.blend_bridge.mesh_nodes.Geo>>(gen_in.len(), Vec.new<ba_core.blend_bridge.mesh_nodes.Geo>())
+    let gen_field_vals = Vec.filled<Vec<(u64, Scalar)>>(gen_in.len(), Vec.new<(u64, Scalar)>())
+    let elem_i: u64 = 0u64
+    while elem_i < count {
+        if !selection[elem_i] {
+            elem_i += 1u64
+            continue
+        }
+        ba_core.blend_bridge.eval.charge(mut s.remaining, 1u64)?
+        let bindings = Map.with_capacity<u64, Value>(in_items.len() + 2u64)
+        if in_out_index_old is .Some(old) {
+            let f = Field.Const(Scalar.Int(elem_i.to_i32()))
+            s.register(f)
+            bindings.insert(old, Value.Field(f))
+        }
+        if in_out_elem_old is .Some(old) {
+            let eg: Option<ba_core.blend_bridge.mesh_nodes.Geo> = .None
+            if elem_linked {
+                eg = .Some(ba_core.blend_bridge.gn_mesh_ops.extract_single_element(src_geo, domain, elem_i)?)
+            } else {
+                eg = .None
+            }
+            bindings.insert(old, Value.Geo(eg))
+        }
+        let zi: u64 = 0u64
+        while zi < in_out_item_olds.len() && zi < pre_inputs.len() {
+            let old = in_out_item_olds[zi]
+            let val: Value = Value.Geo(.None)
+            match pre_inputs[zi] {
+                .Const(v) => val = v.clone()
+                .Data(d) => {
+                    let sc: Scalar = Scalar.Bool(false)
+                    match d {
+                        .Bool(v) => sc = Scalar.Bool(v[elem_i])
+                        .Int(v) => sc = Scalar.Int(v[elem_i])
+                        .Float(v) => sc = Scalar.Float(v[elem_i])
+                        .Vector(v) => sc = Scalar.Vector(v[elem_i])
+                        .Color(v) => sc = Scalar.Color(v[elem_i])
+                    }
+                    let f = Field.Const(sc)
+                    s.register(f)
+                    val = Value.Field(f)
+                }
+            }
+            bindings.insert(old, val)
+            zi += 1u64
+        }
+        let iter_frame = s.make_zone_frame(frame, in_index, move inside, move bindings)
+        let mi2: u64 = 0u64
+        while mi2 < main_in.len() {
+            let sock = main_in[mi2].clone()
+            let v = s.drive_input(iter_frame, out_index, sock)?
+            if v is .Field(f) {
+                if mi2 < main_present.len() && main_present[mi2] {
+                    let kind = main_kinds[mi2]
+                    let sc = s.constant(convert(f, kind))?
+                    if kind == ba_core.blend_bridge.mesh_nodes.Kind.Bool {
+                        if sc is .Bool(x) {
+                            main_bool_cols[mi2][elem_i] = x
+                        }
+                    } else if kind == ba_core.blend_bridge.mesh_nodes.Kind.Int {
+                        if sc is .Int(x) {
+                            main_int_cols[mi2][elem_i] = x
+                        }
+                    } else if kind == ba_core.blend_bridge.mesh_nodes.Kind.Float {
+                        if sc is .Float(x) {
+                            main_float_cols[mi2][elem_i] = x
+                        }
+                    } else if kind == ba_core.blend_bridge.mesh_nodes.Kind.Vector {
+                        if sc is .Vector(x) {
+                            main_vec_cols[mi2][elem_i] = x
+                        }
+                    } else {
+                        if sc is .Color(x) {
+                            main_col_cols[mi2][elem_i] = x
+                        }
+                    }
+                }
+            }
+            mi2 += 1u64
+        }
+        let iter_gen_len: u64 = 0u64
+        let gi: u64 = 0u64
+        while gi < gen_in.len() {
+            let sock = gen_in[gi].clone()
+            let v = s.drive_input(iter_frame, out_index, sock)?
+            if is_geometry(sock) {
+                match v {
+                    .Geo(gopt) => {
+                        if gopt is .Some(g) {
+                            iter_gen_len = g.domain_size(ba_core.blend_bridge.mesh_nodes.Domain.Point)
+                            gen_geos[gi].push(g.clone())
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                let k_opt = socket_kind(sock)
+                if k_opt is .Some(k) {
+                    match v {
+                        .Field(f) => {
+                            if is_const(f) {
+                                let sc = s.constant(convert(f, k))?
+                                gen_field_vals[gi].push((iter_gen_len, sc))
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            gi += 1u64
+        }
+        inside = s.purge_frame_memo(iter_frame)
+        elem_i += 1u64
+    }
+    let main_geo = src_geo.clone()
+    let mi3: u64 = 0u64
+    while mi3 < main_present.len() {
+        if main_present[mi3] {
+            let kind = main_kinds[mi3]
+            let col: ba_core.blend_bridge.mesh_nodes.Data = ba_core.blend_bridge.mesh_nodes.Data.Bool(Vec.new<bool>())
+            if kind == ba_core.blend_bridge.mesh_nodes.Kind.Bool {
+                col = ba_core.blend_bridge.mesh_nodes.Data.Bool(main_bool_cols[mi3].clone())
+            } else if kind == ba_core.blend_bridge.mesh_nodes.Kind.Int {
+                col = ba_core.blend_bridge.mesh_nodes.Data.Int(main_int_cols[mi3].clone())
+            } else if kind == ba_core.blend_bridge.mesh_nodes.Kind.Float {
+                col = ba_core.blend_bridge.mesh_nodes.Data.Float(main_float_cols[mi3].clone())
+            } else if kind == ba_core.blend_bridge.mesh_nodes.Kind.Vector {
+                col = ba_core.blend_bridge.mesh_nodes.Data.Vector(main_vec_cols[mi3].clone())
+            } else {
+                col = ba_core.blend_bridge.mesh_nodes.Data.Color(main_col_cols[mi3].clone())
+            }
+            set_geo_attr(
+                mut main_geo,
+                nmc_anon(frame, out_node_old, main_ids[mi3]),
+                domain,
+                col,
+                ba_core.blend_bridge.mesh_nodes.Storage.Array,
+            )
+        }
+        mi3 += 1u64
+    }
+    let joined_gens = Vec.with_capacity<Option<ba_core.blend_bridge.mesh_nodes.Geo>>(gen_in.len())
+    let gi2: u64 = 0u64
+    while gi2 < gen_in.len() {
+        let sock = gen_in[gi2]
+        if is_geometry(sock) {
+            let plen = gen_geos[gi2].len()
+            if plen == 0u64 {
+                joined_gens.push(.None)
+            } else if plen == 1u64 {
+                joined_gens.push(.Some(gen_geos[gi2][0u64].clone()))
+            } else {
+                let joined = ba_core.blend_bridge.mesh_nodes.Geo.join(
+                    gen_geos[gi2].view_of(),
+                    mut s.remaining,
+                )?
+                joined_gens.push(.Some(joined))
+            }
+        } else {
+            joined_gens.push(.None)
+        }
+        gi2 += 1u64
+    }
+    let first_geo_idx: Option<u64> = .None
+    let q: u64 = 0u64
+    while q < gen_in.len() {
+        if is_geometry(gen_in[q]) {
+            first_geo_idx = .Some(q)
+            break
+        }
+        q += 1u64
+    }
+    if first_geo_idx is .Some(fgi) {
+        if fgi < joined_gens.len() && joined_gens[fgi] is .Some(gg_old) {
+            let gg = gg_old.clone()
+            let np = gg.domain_size(ba_core.blend_bridge.mesh_nodes.Domain.Point)
+            let gi3: u64 = 0u64
+            while gi3 < gen_in.len() {
+                let sock = gen_in[gi3]
+                if !is_geometry(sock) {
+                    let k_opt = socket_kind(sock)
+                    if k_opt is .Some(k) {
+                        let col = ba_core.blend_bridge.mesh_nodes.Data.zeros(k, 0u64)
+                        let vals = gen_field_vals[gi3]
+                        let vi: u64 = 0u64
+                        while vi < vals.len() {
+                            let n = vals[vi].0
+                            let sc = vals[vi].1
+                            let chunk: ba_core.blend_bridge.mesh_nodes.Data = ba_core.blend_bridge.mesh_nodes.Data.Bool(Vec.new<bool>())
+                            match sc {
+                                .Bool(x) => chunk = ba_core.blend_bridge.mesh_nodes.Data.Bool(Vec.filled<bool>(n, x))
+                                .Int(x) => chunk = ba_core.blend_bridge.mesh_nodes.Data.Int(Vec.filled<i32>(n, x))
+                                .Float(x) => chunk = ba_core.blend_bridge.mesh_nodes.Data.Float(Vec.filled<f32>(n, x))
+                                .Vector(x) => chunk = ba_core.blend_bridge.mesh_nodes.Data.Vector(Vec.filled<[f32; 3]>(n, x))
+                                .Color(x) => chunk = ba_core.blend_bridge.mesh_nodes.Data.Color(Vec.filled<[f32; 4]>(n, x))
+                            }
+                            col = nmc_data_extend(move col, move chunk)
+                            vi += 1u64
+                        }
+                        if col.len() == np {
+                            set_geo_attr(
+                                mut gg,
+                                nmc_anon(frame, out_node_old, sock.identifier),
+                                ba_core.blend_bridge.mesh_nodes.Domain.Point,
+                                col,
+                                ba_core.blend_bridge.mesh_nodes.Storage.Array,
+                            )
+                        }
+                    }
+                }
+                gi3 += 1u64
+            }
+            joined_gens[fgi] = .Some(gg)
+        }
+    }
+    let result: Option<Value> = .None
+    let osi: u64 = 0u64
+    while osi < out_sockets.len() {
+        let os = out_sockets[osi].clone()
+        if os.idname != "NodeSocketVirtual" {
+            let v_opt: Option<Value> = .None
+            if os.identifier == "Geometry" {
+                v_opt = .Some(Value.Geo(.Some(main_geo.clone())))
+            } else if os.identifier.starts_with("Main_") {
+                let k_opt = socket_kind(os)
+                let .Some(k) = k_opt else {
+                    return .Err(ba_core.err("unsupported foreach main type"))
+                }
+                let f = Field.Attribute(nmc_anon(frame, out_node_old, os.identifier), k)
+                s.register(f)
+                v_opt = .Some(Value.Field(f))
+            } else {
+                let gi_opt: Option<u64> = .None
+                let fi: u64 = 0u64
+                while fi < gen_in.len() {
+                    if gen_in[fi].identifier == os.identifier {
+                        gi_opt = .Some(fi)
+                        break
+                    }
+                    fi += 1u64
+                }
+                if gi_opt is .Some(gi) {
+                    if is_geometry(os) {
+                        v_opt = .Some(Value.Geo(joined_gens[gi].clone()))
+                    } else {
+                        let k_opt = socket_kind(os)
+                        let .Some(k) = k_opt else {
+                            return .Err(ba_core.err("unsupported foreach gen type"))
+                        }
+                        let f = Field.Attribute(nmc_anon(frame, out_node_old, os.identifier), k)
+                        s.register(f)
+                        v_opt = .Some(Value.Field(f))
+                    }
+                }
+            }
+            if v_opt is .Some(val) {
+                if os.old == requested.old {
+                    result = .Some(val.clone())
+                }
+                s.memo.insert((frame, os.old), val.clone())
+            }
+        }
+        osi += 1u64
+    }
+    let .Some(res) = result else {
+        return .Err(ba_core.err("missing foreach output result"))
+    }
+    return .Ok(res)
+}
+
+priv fn nmc_quat_to_euler_xyz(q: math.Quat) -> [f32; 3] {
+    let m = math.Quat.to_mat3(q)
+    let r00: f32 = m.x_axis.x
+    let r01: f32 = m.y_axis.x
+    let r02: f32 = m.z_axis.x
+    let r11: f32 = m.y_axis.y
+    let r12: f32 = m.z_axis.y
+    let r21: f32 = m.y_axis.z
+    let r22: f32 = m.z_axis.z
+    let sb: f32 = std.f32.clamp(r02, -1.0f32, 1.0f32)
+    let b: f32 = std.f32.asin(sb)
+    let cb: f32 = std.f32.cos(b)
+    if std.f32.abs(cb) > 1.0e-6f32 {
+        let a: f32 = std.f32.atan2(-r12, r22)
+        let c: f32 = std.f32.atan2(-r01, r00)
+        return [a, b, c]
+    }
+    let a2: f32 = std.f32.atan2(r21, r11)
+    return [a2, b, 0.0f32]
+}
+
+pub fn Interp.nmc_float_or(
+    mut s: Interp,
+    frame: u64,
+    index: u64,
+    id: str,
+    default: f32,
+) -> Result<Field, ba_core.Error> {
+    let tree = s.frames[frame].tree.clone()
+    let node = tree.nodes[index].clone()
+    match find_input(node, [id.clone()]) {
+        .Ok(sock) => {
+            let linked = false
+            match tree.links_to.lookup(sock.old) {
+                .Some(l) => {
+                    if l.len() > 0u64 {
+                        linked = true
+                    }
+                }
+                .None => {}
+            }
+            if linked {
+                return s.field(frame, index, [id.clone()])
+            }
+            match sock.default {
+                .Float(v) => return .Ok(Field.Const(Scalar.Float(v)))
+                _ => return .Ok(Field.Const(Scalar.Float(default)))
+            }
+        }
+        .Err(_) => return .Ok(Field.Const(Scalar.Float(default)))
+    }
+}
+
+priv fn nmc_keep_attr(n: str, pat: str, mode: i32) -> bool {
+    if n.starts_with(".") {
+        return true
+    }
+    if mode == 1i32 {
+        return !ba_core.blend_bridge.gn_mesh_ops.wildcard_match(pat, n)
+    }
+    return n != pat
+}
+
+priv fn nmc_stat_1d(mut vals: Vec<f32>, out: ba_blend.Socket) -> f32 {
+    if vals.len() == 0u64 {
+        return 0.0f32
+    }
+    let n = vals.len().to_f32()
+    let sum = 0.0f32
+    let i: u64 = 0u64
+    while i < vals.len() {
+        sum += vals[i]
+        i += 1u64
+    }
+    let mean = sum / n
+    let mn = std.f32.INFINITY
+    let mx = std.f32.NEG_INFINITY
+    let j: u64 = 0u64
+    while j < vals.len() {
+        let v = vals[j]
+        if v < mn {
+            mn = v
+        }
+        if v > mx {
+            mx = v
+        }
+        j += 1u64
+    }
+    let var_sum = 0.0f32
+    let k: u64 = 0u64
+    while k < vals.len() {
+        let d = vals[k] - mean
+        var_sum += d * d
+        k += 1u64
+    }
+    let var = var_sum / n
+    if named(out, "Mean") {
+        return mean
+    }
+    if named(out, "Sum") {
+        return sum
+    }
+    if named(out, "Min") {
+        return mn
+    }
+    if named(out, "Max") {
+        return mx
+    }
+    if named(out, "Range") {
+        return mx - mn
+    }
+    if named(out, "Variance") {
+        return var
+    }
+    if named(out, "Standard Deviation") {
+        return std.f32.sqrt(var)
+    }
+    vals.sort_by({ a, b => nmc_total_cmp_f32(a, b) })
+    let m = vals.len() / 2u64
+    if vals.len() % 2u64 == 1u64 {
+        return vals[m]
+    }
+    return 0.5f32 * (vals[m - 1u64] + vals[m])
+}
+
+priv fn nmc_iota_i32(n: u64) -> Vec<i32> {
+    let out = Vec.with_capacity<i32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(i.to_i32())
+        i += 1u64
+    }
+    return out
+}
+
+pub fn Interp.extended_node(
+    mut s: Interp,
+    frame: u64,
+    index: u64,
+    out: ba_blend.Socket,
+) -> Result<Value, ba_core.Error> needs { ba_core.CoreOs, std.sys.Fs } {
+    let tree = s.frames[frame].tree.clone()
+    let node = tree.nodes[index].clone()
+    let anon_prefix = nmc_anon_prefix(frame, node.old)
+    match node.idname {
+        // === Control-Flow Zones ===
+        "GeometryNodeRepeatOutput" => return s.eval_repeat_zone(frame, index, out),
+        "GeometryNodeSimulationOutput" => return s.eval_simulation_zone(frame, index, out),
+        "GeometryNodeForeachGeometryElementOutput" => return s.eval_foreach_zone(frame, index, out),
+        "GeometryNodeRepeatInput" | "GeometryNodeSimulationInput" | "GeometryNodeForeachGeometryElementInput" => {
+            return .Err(ba_core.err("zone input ${node.idname} evaluated outside its zone"))
+        }
+        // === Menu Switch ===
+        "GeometryNodeMenuSwitch" => {
+            let menu_val = s.menu_input(frame, index, ["Menu"])?
+            if named(out, "Output") {
+                let target_id = "Item_${menu_val}"
+                let sock_opt: Option<ba_blend.Socket> = .None
+                let i: u64 = 0u64
+                while i < node.inputs.len() {
+                    let sk = node.inputs[i].clone()
+                    if sk.identifier == target_id {
+                        sock_opt = .Some(sk)
+                        break
+                    }
+                    i += 1u64
+                }
+                if sock_opt is .None {
+                    let j: u64 = 0u64
+                    while j < node.inputs.len() {
+                        let sk = node.inputs[j].clone()
+                        if sk.identifier.starts_with("Item_") {
+                            sock_opt = .Some(sk)
+                            break
+                        }
+                        j += 1u64
+                    }
+                }
+                let .Some(sock) = sock_opt else {
+                    return .Err(ba_core.err("missing menu switch item"))
+                }
+                return s.input(frame, index, sock)
+            }
+            if out.identifier.starts_with("Item_") {
+                let rest = out.identifier[5u64..].clone()
+                let id = nmc_parse_i32_or(rest, -1i32)
+                return nmc_field(Field.Const(Scalar.Bool(id == menu_val)))
+            }
+            return .Err(ba_core.err("unsupported menu switch output"))
+        }
+        // === Textures, Curves, ColorRamp, VectorRotate ===
+        "ShaderNodeTexVoronoi" => {
+            let dim = s.storage_int(node, "NodeTexVoronoi", "dimensions")?.to_u64()
+            let feature = s.storage_int(node, "NodeTexVoronoi", "feature")?.to_i32()
+            let metric = s.storage_int(node, "NodeTexVoronoi", "distance")?.to_i32()
+            let normalize = s.storage_int(node, "NodeTexVoronoi", "normalize")? != 0i64
+            let out_kind: VoronoiOutKind = VoronoiOutKind.Distance
+            if named(out, "Color") {
+                out_kind = VoronoiOutKind.Color
+            } else if named(out, "Position") {
+                out_kind = VoronoiOutKind.Position
+            } else if named(out, "W") {
+                out_kind = VoronoiOutKind.W
+            } else if named(out, "Radius") {
+                out_kind = VoronoiOutKind.Radius
+            } else {
+                out_kind = VoronoiOutKind.Distance
+            }
+            let vector: Field = Field.Position
+            if dim == 1u64 {
+                vector = Field.Const(Scalar.Vector([0.0f32; 3]))
+            } else {
+                vector = s.field_or(frame, index, "Vector", Field.Position)?
+            }
+            let w = s.nmc_float_or(frame, index, "W", 0.0f32)?
+            let scale = s.nmc_float_or(frame, index, "Scale", 5.0f32)?
+            let detail = s.nmc_float_or(frame, index, "Detail", 0.0f32)?
+            let roughness = s.nmc_float_or(frame, index, "Roughness", 0.5f32)?
+            let lacunarity = s.nmc_float_or(frame, index, "Lacunarity", 2.0f32)?
+            let smoothness = s.nmc_float_or(frame, index, "Smoothness", 1.0f32)?
+            let exponent = s.nmc_float_or(frame, index, "Exponent", 0.5f32)?
+            let randomness = s.nmc_float_or(frame, index, "Randomness", 1.0f32)?
+            let dims = if dim < 1u64 { 1u64 } else if dim > 4u64 { 4u64 } else { dim }
+            return nmc_field(Field.Voronoi {
+                dimensions: dims
+                feature: feature
+                metric: metric
+                normalize: normalize
+                out: out_kind
+                vector: vector
+                w: w
+                scale: scale
+                detail: detail
+                roughness: roughness
+                lacunarity: lacunarity
+                smoothness: smoothness
+                exponent: exponent
+                randomness: randomness
+            })
+        }
+        "ShaderNodeTexWave" => {
+            let wave_type = s.storage_int(node, "NodeTexWave", "wave_type")?.to_i32()
+            let bands_dir = s.storage_int(node, "NodeTexWave", "bands_direction")?.to_i32()
+            let rings_dir = s.storage_int(node, "NodeTexWave", "rings_direction")?.to_i32()
+            let profile = s.storage_int(node, "NodeTexWave", "wave_profile")?.to_i32()
+            let vector = s.field_or(frame, index, "Vector", Field.Position)?
+            let scale = s.nmc_float_or(frame, index, "Scale", 5.0f32)?
+            let distortion = s.nmc_float_or(frame, index, "Distortion", 0.0f32)?
+            let detail = s.nmc_float_or(frame, index, "Detail", 2.0f32)?
+            let detail_scale = s.nmc_float_or(frame, index, "Detail Scale", 1.0f32)?
+            let detail_roughness = s.nmc_float_or(frame, index, "Detail Roughness", 0.5f32)?
+            let phase = s.nmc_float_or(frame, index, "Phase Offset", 0.0f32)?
+            return nmc_field(Field.Wave {
+                wave_type: wave_type
+                bands_dir: bands_dir
+                rings_dir: rings_dir
+                profile: profile
+                as_color: named(out, "Color")
+                vector: vector
+                scale: scale
+                distortion: distortion
+                detail: detail
+                detail_scale: detail_scale
+                detail_roughness: detail_roughness
+                phase: phase
+            })
+        }
+        "ShaderNodeFloatCurve" => {
+            let curve = ba_core.blend_bridge.gn_textures.FloatCurve.from_node(s.file, node.old)?
+            let factor = s.field(frame, index, ["Factor"])?
+            let value = s.field(frame, index, ["Value"])?
+            return nmc_field(Field.FloatCurve {
+                curve: curve
+                factor: factor
+                value: value
+            })
+        }
+        "ShaderNodeValToRGB" => {
+            let .Some(band) = node.color_ramp.clone() else {
+                return .Err(ba_core.err("missing ColorRamp storage"))
+            }
+            let ramp = ba_core.blend_bridge.ramp.PreparedRamp.new(band)
+            let fac = s.field(frame, index, ["Fac"])?
+            return nmc_field(Field.ColorRamp {
+                ramp: ramp
+                fac: fac
+                alpha_only: named(out, "Alpha")
+            })
+        }
+        "ShaderNodeVectorRotate" => {
+            let vector = s.field(frame, index, ["Vector"])?
+            let center = s.field(frame, index, ["Center"])?
+            let axis = s.field(frame, index, ["Axis"])?
+            let angle = s.field(frame, index, ["Angle"])?
+            let rotation = s.field(frame, index, ["Rotation"])?
+            return nmc_field(Field.VectorRotate {
+                rot_type: node.custom1.to_i32()
+                invert: node.custom2 != 0i16
+                vector: vector
+                center: center
+                axis: axis
+                angle: angle
+                rotation: rotation
+            })
+        }
+        // === Rotation & Matrix Function Nodes ===
+        "FunctionNodeEulerToRotation" => {
+            let e = s.const_vec3(frame, index, ["Euler"])?
+            return .Ok(Value.Rotation(math.Quat.from_euler(math.EulerRot.Xyz, e[0u64], e[1u64], e[2u64])))
+        }
+        "FunctionNodeRotationToEuler" => {
+            let q = s.const_rot(frame, index, ["Rotation"])?
+            let e = nmc_quat_to_euler_xyz(q)
+            return nmc_field(Field.Const(Scalar.Vector([e[0u64], e[1u64], e[2u64]])))
+        }
+        "FunctionNodeAxisAngleToRotation" => {
+            let ax = ba_core.v3_arr(s.const_vec3(frame, index, ["Axis"])?)
+            let ang = s.const_f32(frame, index, ["Angle"])?
+            let q: math.Quat = math.Quat.IDENTITY
+            if math.Vec3.length_sq(ax) > 1.0e-12f32 {
+                q = math.Quat.from_axis_angle(math.Vec3.normalize_or_zero(ax), ang)
+            } else {
+                q = math.Quat.IDENTITY
+            }
+            return .Ok(Value.Rotation(q))
+        }
+        "FunctionNodeRotateRotation" => {
+            let r = s.const_rot(frame, index, ["Rotation"])?
+            let by = s.const_rot(frame, index, ["Rotate By"])?
+            let q: math.Quat = math.Quat.IDENTITY
+            if node.custom1 == 1i16 {
+                q = math.Quat.mul(r, by)
+            } else {
+                q = math.Quat.mul(by, r)
+            }
+            return .Ok(Value.Rotation(q))
+        }
+        "FunctionNodeInvertRotation" => {
+            return .Ok(Value.Rotation(math.Quat.inverse(s.const_rot(frame, index, ["Rotation"])?)))
+        }
+        "FunctionNodeAlignRotationToVector" => {
+            let r = s.const_rot(frame, index, ["Rotation"])?
+            let fac = std.f32.clamp(s.const_f32(frame, index, ["Factor"])?, 0.0f32, 1.0f32)
+            let target = ba_core.v3_arr(s.const_vec3(frame, index, ["Vector"])?)
+            if math.Vec3.length_sq(target) < 1.0e-12f32 {
+                return .Ok(Value.Rotation(r))
+            }
+            let local_axis: math.Vec3 = math.Vec3.X
+            if node.custom1 == 0i16 {
+                local_axis = math.Vec3.X
+            } else if node.custom1 == 1i16 {
+                local_axis = math.Vec3.Y
+            } else {
+                local_axis = math.Vec3.Z
+            }
+            let cur = math.Quat.mul_vec3(r, local_axis)
+            let delta = math.Quat.from_rotation_arc(cur, math.Vec3.normalize_or_zero(target))
+            return .Ok(Value.Rotation(math.Quat.slerp(r, math.Quat.mul(delta, r), fac)))
+        }
+        "FunctionNodeCombineTransform" => {
+            let t = ba_core.v3_arr(s.const_vec3(frame, index, ["Translation"])?)
+            let r = s.const_rot(frame, index, ["Rotation"])?
+            let sc = ba_core.v3_arr(s.const_vec3(frame, index, ["Scale"])?)
+            return .Ok(Value.Matrix(math.Mat4.from_scale_rotation_translation(sc, r, t)))
+        }
+        "FunctionNodeSeparateTransform" => {
+            let m = s.const_mat(frame, index, ["Transform"])?
+            let tr = ba_core.mat4_to_scale_rotation_translation(m)
+            let sc = tr.0
+            let r = tr.1
+            let t = tr.2
+            if named(out, "Translation") {
+                return nmc_field(Field.Const(Scalar.Vector([t.x, t.y, t.z])))
+            }
+            if named(out, "Rotation") {
+                return .Ok(Value.Rotation(r))
+            }
+            return nmc_field(Field.Const(Scalar.Vector([sc.x, sc.y, sc.z])))
+        }
+        "FunctionNodeTransformPoint" => {
+            let mat = s.const_mat(frame, index, ["Transform"])?
+            let vector = s.field(frame, index, ["Vector"])?
+            return nmc_field(Field.TransformVec {
+                mat: mat
+                is_direction: false
+                vector: vector
+            })
+        }
+        "FunctionNodeTransformDirection" => {
+            let mat = s.const_mat(frame, index, ["Transform"])?
+            let vector = s.field(frame, index, ["Direction"])?
+            return nmc_field(Field.TransformVec {
+                mat: mat
+                is_direction: true
+                vector: vector
+            })
+        }
+        "FunctionNodeMatrixMultiply" => {
+            let a = s.const_mat(frame, index, ["Matrix"])?
+            let b = s.const_mat(frame, index, ["Matrix_001"])?
+            return .Ok(Value.Matrix(math.Mat4.mul(a, b)))
+        }
+        "FunctionNodeInvertMatrix" => {
+            let m = s.const_mat(frame, index, ["Matrix"])?
+            let inv_ok = std.f32.abs(math.Mat4.determinant(m)) > 1.0e-12f32
+            if named(out, "Invertible") {
+                return nmc_field(Field.Const(Scalar.Bool(inv_ok)))
+            }
+            if inv_ok {
+                match math.Mat4.try_inverse(m) {
+                    .Some(inv) => return .Ok(Value.Matrix(inv))
+                    .None => return .Ok(Value.Matrix(math.Mat4.IDENTITY))
+                }
+            }
+            return .Ok(Value.Matrix(math.Mat4.IDENTITY))
+        }
+        // === Input & Field Evaluation Nodes ===
+        "GeometryNodeInputID" => return nmc_field(Field.IdOrIndex),
+        "GeometryNodeInputSceneTime" => {
+            let v: f32 = 0.0f32
+            if named(out, "Seconds") {
+                v = s.timing.current_frame / std.f32.max(s.timing.fps, 1.0e-6f32)
+            } else {
+                v = s.timing.current_frame
+            }
+            return nmc_field(Field.Const(Scalar.Float(v)))
+        }
+        "GeometryNodeInputShadeSmooth" => return nmc_field(Field.ShadeSmooth),
+        "GeometryNodeInputEdgeSmooth" => return nmc_field(Field.EdgeSmooth),
+        "GeometryNodeInputMeshEdgeAngle" => {
+            return nmc_field(Field.EdgeAngle { signed: named(out, "Signed Angle") })
+        }
+        "GeometryNodeInputMeshFaceArea" => return nmc_field(Field.FaceArea),
+        "GeometryNodeInputMeshIsland" => {
+            return nmc_field(Field.MeshIsland { count_only: named(out, "Island Count") })
+        }
+        "GeometryNodeInputMaterialIndex" => return nmc_field(Field.MaterialIndex),
+        "GeometryNodeSplineParameter" => {
+            if named(out, "Factor") {
+                return nmc_field(Field.SplineFactor)
+            }
+            if named(out, "Length") {
+                return nmc_field(Field.SplineLengthParam)
+            }
+            return nmc_field(Field.SplineIndex)
+        }
+        "GeometryNodeSplineLength" => {
+            if named(out, "Point Count") {
+                return nmc_field(Field.SplinePointCount)
+            }
+            return nmc_field(Field.SplineTotalLength)
+        }
+        "GeometryNodeCurveLength" => {
+            let total = 0.0f32
+            let geo_opt = s.geo(frame, index, ["Curve"])?
+            if geo_opt is .Some(g) {
+                if g.curves is .Some(c) {
+                    let evals = c.evaluate_all()
+                    let i: u64 = 0u64
+                    while i < evals.len() {
+                        total += evals[i].total_length
+                        i += 1u64
+                    }
+                }
+            }
+            return nmc_field(Field.Const(Scalar.Float(total)))
+        }
+        "GeometryNodeInputTangent" => return nmc_field(Field.CurveTangent),
+        "GeometryNodeInputRadius" => return nmc_field(Field.CurveRadius),
+        "GeometryNodeInputCurveTilt" => return nmc_field(Field.CurveTilt),
+        "GeometryNodeInputSplineCyclic" => return nmc_field(Field.SplineCyclic),
+        "GeometryNodeInputSplineResolution" => return nmc_field(Field.SplineResolution),
+        "GeometryNodeCurveEndpointSelection" => {
+            let start = s.field(frame, index, ["Start Size"])?
+            let end = s.field(frame, index, ["End Size"])?
+            return nmc_field(Field.EndpointSelection { start: start, end: end })
+        }
+        "GeometryNodeCurveOfPoint" => {
+            let pi = s.field_or(frame, index, "Point Index", Field.Index)?
+            return nmc_field(Field.CurveOfPoint {
+                point_index: pi
+                index_in_curve: named(out, "Index in Curve")
+            })
+        }
+        "GeometryNodePointsOfCurve" => {
+            let ci = s.field_or(frame, index, "Curve Index", Field.Index)?
+            let si = s.field(frame, index, ["Sort Index"])?
+            return nmc_field(Field.PointsOfCurve {
+                curve_index: ci
+                sort_index: si
+                total: named(out, "Total")
+            })
+        }
+        "GeometryNodeSampleCurve" => {
+            let mode = s.storage_int(node, "NodeGeometryCurveSample", "mode")?
+            let value_kind: ba_core.blend_bridge.mesh_nodes.Kind = ba_core.blend_bridge.mesh_nodes.Kind.Float
+            match cd_data_type_to_kind(s.storage_int(node, "NodeGeometryCurveSample", "data_type")?) {
+                .Ok(k) => value_kind = k
+                .Err(_) => value_kind = ba_core.blend_bridge.mesh_nodes.Kind.Float
+            }
+            let out_kind: SampleCurveOut = SampleCurveOut.Value
+            if named(out, "Position") {
+                out_kind = SampleCurveOut.Position
+            } else if named(out, "Tangent") {
+                out_kind = SampleCurveOut.Tangent
+            } else if named(out, "Normal") {
+                out_kind = SampleCurveOut.Normal
+            } else {
+                out_kind = SampleCurveOut.Value
+            }
+            let curves_geo = s.geo(frame, index, ["Curves"])?
+            let param: Field = Field.Position
+            if mode == 1i64 {
+                param = s.field(frame, index, ["Length"])?
+            } else {
+                param = s.field(frame, index, ["Factor"])?
+            }
+            let curve_index = s.field(frame, index, ["Curve Index"])?
+            let evals = Vec.new<ba_core.blend_bridge.gn_curves.EvalSpline>()
+            let values: Option<ba_core.blend_bridge.mesh_nodes.Data> = .None
+            if curves_geo is .Some(g) {
+                if g.curves is .Some(c) {
+                    evals = c.evaluate_all()
+                    if out_kind == SampleCurveOut.Value {
+                        let vf = convert(s.field(frame, index, ["Value"])?, value_kind)
+                        values = .Some(evaluate_field(g, ba_core.blend_bridge.mesh_nodes.Domain.Point, vf, mut s.remaining)?)
+                    }
+                }
+            }
+            return nmc_field(Field.SampleCurve {
+                evals: evals
+                values: values
+                value_kind: value_kind
+                by_length: mode == 1i64
+                out: out_kind
+                param: param
+                curve_index: curve_index
+            })
+        }
+        "GeometryNodeRaycast" => {
+            let attr_kind: ba_core.blend_bridge.mesh_nodes.Kind = ba_core.blend_bridge.mesh_nodes.Kind.Float
+            match cd_data_type_to_kind(s.storage_int(node, "NodeGeometryRaycast", "data_type")?) {
+                .Ok(k) => attr_kind = k
+                .Err(_) => attr_kind = ba_core.blend_bridge.mesh_nodes.Kind.Float
+            }
+            let nearest = false
+            match s.menu_input(frame, index, ["Interpolation"]) {
+                .Ok(v) => {
+                    if v == 1i32 {
+                        nearest = true
+                    }
+                }
+                .Err(_) => {}
+            }
+            let out_kind: RaycastOut = RaycastOut.Attribute
+            if named(out, "Is Hit") {
+                out_kind = RaycastOut.IsHit
+            } else if named(out, "Hit Position") {
+                out_kind = RaycastOut.HitPosition
+            } else if named(out, "Hit Normal") {
+                out_kind = RaycastOut.HitNormal
+            } else if named(out, "Hit Distance") {
+                out_kind = RaycastOut.HitDistance
+            } else {
+                out_kind = RaycastOut.Attribute
+            }
+            let target = s.geo(frame, index, ["Target Geometry"])?
+            let source = s.field_or(frame, index, "Source Position", Field.Position)?
+            let direction = s.field(frame, index, ["Ray Direction"])?
+            let length = s.field(frame, index, ["Ray Length"])?
+            let stree: Option<ba_core.blend_bridge.mesh_nodes.SurfaceTree> = .None
+            let attr_values: Option<ba_core.blend_bridge.mesh_nodes.Data> = .None
+            if target is .Some(g) {
+                if !g.positions.is_empty() && g.face_count() > 0u64 {
+                    match s.surface_tree(g) {
+                        .Ok(t) => stree = .Some(t)
+                        .Err(_) => stree = .None
+                    }
+                    if out_kind == RaycastOut.Attribute {
+                        let af = convert(s.field(frame, index, ["Attribute"])?, attr_kind)
+                        attr_values = .Some(evaluate_field(g, ba_core.blend_bridge.mesh_nodes.Domain.Point, af, mut s.remaining)?)
+                    }
+                }
+            }
+            return nmc_field(Field.Raycast {
+                tree: stree
+                attr_values: attr_values
+                attr_kind: attr_kind
+                nearest: nearest
+                out: out_kind
+                source: source
+                direction: direction
+                length: length
+            })
+        }
+        "GeometryNodeAccumulateField" => {
+            let kind = cd_data_type_to_kind(s.storage_int(node, "NodeAccumulateField", "data_type")?)?
+            let domain = attr_domain_from_i64(s.storage_int(node, "NodeAccumulateField", "domain")?)?
+            let out_kind: AccumOut = AccumOut.Total
+            if named(out, "Leading") {
+                out_kind = AccumOut.Leading
+            } else if named(out, "Trailing") {
+                out_kind = AccumOut.Trailing
+            } else {
+                out_kind = AccumOut.Total
+            }
+            let value = convert(s.field(frame, index, ["Value"])?, kind)
+            let group_index = convert(s.field(frame, index, ["Group Index"])?, ba_core.blend_bridge.mesh_nodes.Kind.Int)
+            return nmc_field(Field.Accumulate {
+                kind: kind
+                domain: domain
+                out: out_kind
+                value: value
+                group_index: group_index
+            })
+        }
+        "GeometryNodeFieldAtIndex" => {
+            let domain = attr_domain_from_i64(node.custom1.to_i32().to_i64())?
+            let kind = cd_data_type_to_kind(node.custom2.to_i32().to_i64())?
+            let value = convert(s.field(frame, index, ["Value"])?, kind)
+            let idx = convert(s.field(frame, index, ["Index"])?, ba_core.blend_bridge.mesh_nodes.Kind.Int)
+            return nmc_field(Field.AtIndex {
+                domain: domain
+                value: value
+                index: idx
+            })
+        }
+        "GeometryNodeFieldOnDomain" => {
+            let domain = attr_domain_from_i64(node.custom1.to_i32().to_i64())?
+            let kind = cd_data_type_to_kind(node.custom2.to_i32().to_i64())?
+            let value = convert(s.field(frame, index, ["Value"])?, kind)
+            return nmc_field(Field.OnDomain { domain: domain, value: value })
+        }
+        "GeometryNodeCaptureAttribute" => {
+            let domain = attr_domain_from_i64(s.storage_int(node, "NodeGeometryAttributeCapture", "domain")?)?
+            let out_val_socks = Vec.new<ba_blend.Socket>()
+            let oi: u64 = 0u64
+            while oi < node.outputs.len() {
+                let sk = node.outputs[oi]
+                if sk.idname != "NodeSocketVirtual" && sk.identifier != "Geometry" && sk.identifier != "Selection" {
+                    out_val_socks.push(sk.clone())
+                }
+                oi += 1u64
+            }
+            let in_val_socks = Vec.new<ba_blend.Socket>()
+            let ii: u64 = 0u64
+            while ii < node.inputs.len() {
+                let sk = node.inputs[ii]
+                if sk.idname != "NodeSocketVirtual" && sk.identifier != "Geometry" && sk.identifier != "Selection" {
+                    in_val_socks.push(sk.clone())
+                }
+                ii += 1u64
+            }
+            if named(out, "Selection") {
+                return nmc_field(Field.Attribute(nmc_anon(frame, node.old, "Selection"), ba_core.blend_bridge.mesh_nodes.Kind.Bool))
+            }
+            if !named(out, "Geometry") {
+                let k_opt = socket_kind(out)
+                let .Some(k) = k_opt else {
+                    return .Err(ba_core.err("unsupported capture attribute type"))
+                }
+                return nmc_field(Field.Attribute(nmc_anon(frame, node.old, out.identifier), k))
+            }
+            let geo_opt = s.geo(frame, index, ["Geometry"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let sel_field: Option<Field> = .None
+            match find_input(node, ["Selection"]) {
+                .Ok(_) => {
+                    sel_field = .Some(s.field(frame, index, ["Selection"])?)
+                }
+                .Err(_) => {}
+            }
+            let sel: Vec<bool> = Vec.new<bool>()
+            if sel_field is .Some(sf) {
+                sel = s.eval_bools(geo, domain, sf)?
+            } else {
+                sel = Vec.filled<bool>(geo.domain_size(domain), true)
+            }
+            let captured_cols = Vec.with_capacity<(str, ba_core.blend_bridge.mesh_nodes.Data)>(in_val_socks.len())
+            let ci: u64 = 0u64
+            while ci < in_val_socks.len() && ci < out_val_socks.len() {
+                let osock = out_val_socks[ci].clone()
+                let isock = in_val_socks[ci].clone()
+                let k_opt = socket_kind(osock)
+                if k_opt is .Some(k) {
+                    let in_val = s.input(frame, index, isock)?
+                    match move in_val {
+                        .Field(f) => {
+                            let cf = convert(f, k)
+                            let data = evaluate_field(geo, domain, cf, mut s.remaining)?
+                            let all_true = true
+                            let si: u64 = 0u64
+                            while si < sel.len() {
+                                if !sel[si] {
+                                    all_true = false
+                                    break
+                                }
+                                si += 1u64
+                            }
+                            let masked: ba_core.blend_bridge.mesh_nodes.Data = ba_core.blend_bridge.mesh_nodes.Data.Bool(Vec.new<bool>())
+                            if all_true {
+                                masked = data.clone()
+                            } else {
+                                let zeros = ba_core.blend_bridge.mesh_nodes.Data.zeros(k, data.len())
+                                masked = select(sel.view_of(), data, zeros)
+                            }
+                            captured_cols.push((nmc_anon(frame, node.old, osock.identifier), masked))
+                        }
+                        _ => {}
+                    }
+                }
+                ci += 1u64
+            }
+            let out_geo = geo.clone()
+            set_geo_attr(
+                mut out_geo,
+                nmc_anon(frame, node.old, "Selection"),
+                domain,
+                ba_core.blend_bridge.mesh_nodes.Data.Bool(sel),
+                ba_core.blend_bridge.mesh_nodes.Storage.Array,
+            )
+            let cj: u64 = 0u64
+            while cj < captured_cols.len() {
+                let name = captured_cols[cj].0.clone()
+                let data = captured_cols[cj].1.clone()
+                set_geo_attr(
+                    mut out_geo,
+                    name,
+                    domain,
+                    data,
+                    ba_core.blend_bridge.mesh_nodes.Storage.Array,
+                )
+                cj += 1u64
+            }
+            return nmc_done(out_geo)
+        }
+        "GeometryNodeRemoveAttribute" => {
+            let geo_opt = s.geo(frame, index, ["Geometry"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let mode_opt = s.menu_input(frame, index, ["Pattern Mode"])
+            let mode = match mode_opt {
+                .Ok(v) => v
+                .Err(_) => 0i32
+            }
+            let pat = s.text(frame, index, "Name")?
+            let out_geo = geo.clone()
+            let kept = Vec.with_capacity<ba_core.blend_bridge.mesh_nodes.Attr>(out_geo.attrs.len())
+            let ai: u64 = 0u64
+            while ai < out_geo.attrs.len() {
+                let attr = out_geo.attrs[ai].clone()
+                if nmc_keep_attr(attr.name, pat, mode) {
+                    kept.push(attr)
+                }
+                ai += 1u64
+            }
+            out_geo.attrs = kept
+            if out_geo.curves is .Some(_) {
+                let c_opt = std.mem.replace(mut out_geo.curves, .None)
+                match move c_opt {
+                    .Some(c) => {
+                        let keptc = Vec.with_capacity<ba_core.blend_bridge.mesh_nodes.Attr>(c.attrs.len())
+                        let cai: u64 = 0u64
+                        while cai < c.attrs.len() {
+                            let attr = c.attrs[cai].clone()
+                            if nmc_keep_attr(attr.name, pat, mode) {
+                                keptc.push(attr)
+                            }
+                            cai += 1u64
+                        }
+                        c.attrs = keptc
+                        out_geo.curves = .Some(c)
+                    }
+                    .None => {}
+                }
+            }
+            if out_geo.instances is .Some(_) {
+                let i_opt = std.mem.replace(mut out_geo.instances, .None)
+                match move i_opt {
+                    .Some(inst) => {
+                        let kepti = Vec.with_capacity<ba_core.blend_bridge.mesh_nodes.Attr>(inst.attrs.len())
+                        let iai: u64 = 0u64
+                        while iai < inst.attrs.len() {
+                            let attr = inst.attrs[iai].clone()
+                            if nmc_keep_attr(attr.name, pat, mode) {
+                                kepti.push(attr)
+                            }
+                            iai += 1u64
+                        }
+                        inst.attrs = kepti
+                        out_geo.instances = .Some(inst)
+                    }
+                    .None => {}
+                }
+            }
+            return nmc_done(out_geo)
+        }
+        "GeometryNodeAttributeStatistic" => {
+            let kind = cd_data_type_to_kind(node.custom1.to_i32().to_i64())?
+            let domain = attr_domain_from_i64(node.custom2.to_i32().to_i64())?
+            let geo_opt = s.geo(frame, index, ["Geometry"])?
+            let .Some(geo) = geo_opt else {
+                if kind == ba_core.blend_bridge.mesh_nodes.Kind.Vector {
+                    return nmc_field(Field.Const(Scalar.Vector([0.0f32; 3])))
+                }
+                return nmc_field(Field.Const(Scalar.Float(0.0f32)))
+            }
+            let sel_f = s.field(frame, index, ["Selection"])?
+            let attr_f = convert(s.field(frame, index, ["Attribute"])?, kind)
+            let sel = s.eval_bools(geo, domain, sel_f)?
+            if kind == ba_core.blend_bridge.mesh_nodes.Kind.Vector {
+                let vs = s.eval_vecs(geo, domain, attr_f)?
+                let res: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                let kk: u64 = 0u64
+                while kk < 3u64 {
+                    let col = Vec.new<f32>()
+                    let vi: u64 = 0u64
+                    while vi < vs.len() && vi < sel.len() {
+                        if sel[vi] {
+                            col.push(vs[vi][kk])
+                        }
+                        vi += 1u64
+                    }
+                    res[kk] = nmc_stat_1d(mut col, out)
+                    kk += 1u64
+                }
+                return nmc_field(Field.Const(Scalar.Vector(res)))
+            }
+            let vs = s.eval_floats(geo, domain, attr_f)?
+            let col = Vec.new<f32>()
+            let vi: u64 = 0u64
+            while vi < vs.len() && vi < sel.len() {
+                if sel[vi] {
+                    col.push(vs[vi])
+                }
+                vi += 1u64
+            }
+            return nmc_field(Field.Const(Scalar.Float(nmc_stat_1d(mut col, out))))
+        }
+        "GeometryNodeSetID" => {
+            let geo_opt = s.geo(frame, index, ["Geometry"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let sel_f = s.field(frame, index, ["Selection"])?
+            let id_f = s.field_or(frame, index, "ID", Field.Index)?
+            let sel = s.eval_bools(geo, ba_core.blend_bridge.mesh_nodes.Domain.Point, sel_f)?
+            let ids = s.eval_ints(geo, ba_core.blend_bridge.mesh_nodes.Domain.Point, id_f)?
+            let out_geo = geo.clone()
+            let cur = Vec.new<i32>()
+            if out_geo.attr("id") is .Some(a) {
+                if a.domain == ba_core.blend_bridge.mesh_nodes.Domain.Point {
+                    match a.data.convert(ba_core.blend_bridge.mesh_nodes.Kind.Int) {
+                        .Int(v) => {
+                            let vi: u64 = 0u64
+                            while vi < v.len() {
+                                cur.push(v[vi])
+                                vi += 1u64
+                            }
+                        }
+                        _ => {
+                            cur = nmc_iota_i32(ids.len())
+                        }
+                    }
+                } else {
+                    cur = nmc_iota_i32(ids.len())
+                }
+            } else {
+                cur = nmc_iota_i32(ids.len())
+            }
+            let lim = if cur.len() < ids.len() { cur.len() } else { ids.len() }
+            let i: u64 = 0u64
+            while i < lim {
+                if sel[i] {
+                    cur[i] = ids[i]
+                }
+                i += 1u64
+            }
+            set_geo_attr(
+                mut out_geo,
+                "id",
+                ba_core.blend_bridge.mesh_nodes.Domain.Point,
+                ba_core.blend_bridge.mesh_nodes.Data.Int(cur),
+                ba_core.blend_bridge.mesh_nodes.Storage.Array,
+            )
+            return nmc_done(out_geo)
+        }
+        "GeometryNodeSetMaterialIndex" => {
+            let geo_opt = s.geo(frame, index, ["Geometry"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let sel_f = s.field(frame, index, ["Selection"])?
+            let mi_f = s.field(frame, index, ["Material Index"])?
+            let sel = s.eval_bools(geo, ba_core.blend_bridge.mesh_nodes.Domain.Face, sel_f)?
+            let mis = s.eval_ints(geo, ba_core.blend_bridge.mesh_nodes.Domain.Face, mi_f)?
+            let out_geo = geo.clone()
+            let cur = Vec.new<i32>()
+            if out_geo.attr("material_index") is .Some(a) {
+                if a.domain == ba_core.blend_bridge.mesh_nodes.Domain.Face {
+                    if a.data is .Int(v) {
+                        let vi: u64 = 0u64
+                        while vi < v.len() {
+                            cur.push(v[vi])
+                            vi += 1u64
+                        }
+                    } else {
+                        cur = Vec.filled<i32>(out_geo.face_count(), 0i32)
+                    }
+                } else {
+                    cur = Vec.filled<i32>(out_geo.face_count(), 0i32)
+                }
+            } else {
+                cur = Vec.filled<i32>(out_geo.face_count(), 0i32)
+            }
+            let i: u64 = 0u64
+            while i < cur.len() {
+                if sel[i] {
+                    cur[i] = if mis[i] > 0i32 { mis[i] } else { 0i32 }
+                }
+                i += 1u64
+            }
+            set_geo_attr(
+                mut out_geo,
+                "material_index",
+                ba_core.blend_bridge.mesh_nodes.Domain.Face,
+                ba_core.blend_bridge.mesh_nodes.Data.Int(cur),
+                ba_core.blend_bridge.mesh_nodes.Storage.Array,
+            )
+            return nmc_done(out_geo)
+        }
+        // === Mesh Operations & Primitives ===
+        "GeometryNodeTransform" => {
+            let geo_opt = s.geo(frame, index, ["Geometry"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let mode: i32 = 0i32
+            match s.menu_input(frame, index, ["Mode"]) {
+                .Ok(v) => mode = v
+                .Err(_) => mode = 0i32
+            }
+            let mat: math.Mat4 = math.Mat4.IDENTITY
+            if mode == 1i32 {
+                mat = s.const_mat(frame, index, ["Transform"])?
+            } else {
+                let t = ba_core.v3_arr(s.const_vec3(frame, index, ["Translation"])?)
+                let r = s.const_rot(frame, index, ["Rotation"])?
+                let sc = ba_core.v3_arr(s.const_vec3(frame, index, ["Scale"])?)
+                mat = math.Mat4.from_scale_rotation_translation(sc, r, t)
+            }
+            let out_geo = geo.clone()
+            ba_core.blend_bridge.gn_mesh_ops.transform_geo(mut out_geo, mat)
+            return nmc_done(out_geo)
+        }
+        "GeometryNodeSplitEdges" => {
+            let geo_opt = s.geo(frame, index, ["Mesh"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let sel_f = s.field(frame, index, ["Selection"])?
+            let sel = s.eval_bools(geo, ba_core.blend_bridge.mesh_nodes.Domain.Edge, sel_f)?
+            return nmc_done(ba_core.blend_bridge.gn_mesh_ops.split_edges(geo, sel.view_of())?)
+        }
+        "GeometryNodeDualMesh" => {
+            let geo_opt = s.geo(frame, index, ["Mesh"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let keep = s.const_bool(frame, index, ["Keep Boundaries"])?
+            return nmc_done(ba_core.blend_bridge.gn_mesh_ops.dual_mesh(geo, keep)?)
+        }
+        "GeometryNodeScaleElements" => {
+            let geo_opt = s.geo(frame, index, ["Geometry"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let domain = attr_domain_from_i64(node.custom1.to_i32().to_i64())?
+            let sel_f = s.field(frame, index, ["Selection"])?
+            let sc_f = s.field(frame, index, ["Scale"])?
+            let ctr_f = s.field_or(frame, index, "Center", Field.Position)?
+            let mode: i32 = 0i32
+            match s.menu_input(frame, index, ["Scale Mode"]) {
+                .Ok(v) => mode = v
+                .Err(_) => mode = 0i32
+            }
+            let ax_f = s.field(frame, index, ["Axis"])?
+            let sel = s.eval_bools(geo, domain, sel_f)?
+            let sc = s.eval_floats(geo, domain, sc_f)?
+            let ctr = s.eval_vecs(geo, domain, ctr_f)?
+            let ax = s.eval_vecs(geo, domain, ax_f)?
+            let out_geo = geo.clone()
+            ba_core.blend_bridge.gn_mesh_ops.scale_elements(
+                mut out_geo,
+                domain,
+                sel.view_of(),
+                sc.view_of(),
+                ctr.view_of(),
+                mode == 1i32,
+                ax.view_of(),
+            )?
+            return nmc_done(out_geo)
+        }
+        "GeometryNodeMeshBoolean" => {
+            if named(out, "Intersecting Edges") {
+                return nmc_field(Field.Const(Scalar.Bool(false)))
+            }
+            let op = node.custom1.to_i32()
+            let m1: Option<ba_core.blend_bridge.mesh_nodes.Geo> = .None
+            if op == 2i32 {
+                m1 = s.geo(frame, index, ["Mesh 1"])?
+            } else {
+                m1 = .None
+            }
+            let m2_vals = s.multi_inputs(frame, index, ["Mesh 2"])?
+            let m2 = Vec.with_capacity<ba_core.blend_bridge.mesh_nodes.Geo>(m2_vals.len())
+            let mi: u64 = 0u64
+            while mi < m2_vals.len() {
+                match m2_vals[mi] {
+                    .Geo(gopt) => {
+                        if gopt is .Some(g) {
+                            m2.push(g.clone())
+                        }
+                    }
+                    _ => {}
+                }
+                mi += 1u64
+            }
+            let res = ba_core.blend_bridge.gn_mesh_ops.mesh_boolean(op, m1, m2.view_of())?
+            if res.positions.is_empty() {
+                return .Ok(Value.Geo(.None))
+            }
+            return nmc_done(res)
+        }
+        "GeometryNodeTriangulate" => {
+            let geo_opt = s.geo(frame, index, ["Mesh"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let sel_f = s.field(frame, index, ["Selection"])?
+            let sel = s.eval_bools(geo, ba_core.blend_bridge.mesh_nodes.Domain.Face, sel_f)?
+            return nmc_done(ba_core.blend_bridge.gn_mesh_ops.triangulate_mesh(geo, sel.view_of())?)
+        }
+        "GeometryNodeDuplicateElements" => {
+            let dup_name = nmc_anon(frame, node.old, "Duplicate Index")
+            if named(out, "Duplicate Index") {
+                return nmc_field(Field.Attribute(dup_name, ba_core.blend_bridge.mesh_nodes.Kind.Int))
+            }
+            let geo_opt = s.geo(frame, index, ["Geometry"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let domain = attr_domain_from_i64(s.storage_int(node, "NodeGeometryDuplicateElements", "domain")?)?
+            let sel_f = s.field(frame, index, ["Selection"])?
+            let amt_f = s.field(frame, index, ["Amount"])?
+            let sel = s.eval_bools(geo, domain, sel_f)?
+            let amt = s.eval_ints(geo, domain, amt_f)?
+            return nmc_done(ba_core.blend_bridge.gn_mesh_ops.duplicate_elements(
+                geo,
+                domain,
+                sel.view_of(),
+                amt.view_of(),
+                dup_name,
+                mut s.remaining,
+            )?)
+        }
+        "GeometryNodeBoundBox" => {
+            let geo_opt = s.geo(frame, index, ["Geometry"])?
+            let .Some(geo) = geo_opt else {
+                if named(out, "Bounding Box") {
+                    return .Ok(Value.Geo(.None))
+                }
+                return nmc_field(Field.Const(Scalar.Vector([0.0f32; 3])))
+            }
+            let use_r: bool = false
+            match s.const_bool(frame, index, ["Use Radius"]) {
+                .Ok(v) => use_r = v
+                .Err(_) => use_r = true
+            }
+            let box = ba_core.blend_bridge.gn_mesh_ops.bound_box(geo, use_r)?
+            let bgeo = box.0
+            let mn = box.1
+            let mx = box.2
+            if named(out, "Min") {
+                return nmc_field(Field.Const(Scalar.Vector(mn)))
+            }
+            if named(out, "Max") {
+                return nmc_field(Field.Const(Scalar.Vector(mx)))
+            }
+            return nmc_done(bgeo)
+        }
+        "GeometryNodeSeparateComponents" => {
+            let geo_opt = s.geo(frame, index, ["Geometry"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            if named(out, "Mesh") {
+                if geo.cloud || geo.positions.is_empty() {
+                    return .Ok(Value.Geo(.None))
+                }
+                let m = geo.clone()
+                m.curves = .None
+                m.volume = .None
+                m.instances = .None
+                return nmc_done(m)
+            }
+            if named(out, "Curve") {
+                if geo.curves is .Some(c) {
+                    if !c.is_empty() {
+                        return nmc_done(ba_core.blend_bridge.gn_mesh_ops.geo_from_curves(c.clone()))
+                    }
+                }
+                return .Ok(Value.Geo(.None))
+            }
+            if named(out, "Point Cloud") {
+                if geo.cloud && !geo.positions.is_empty() {
+                    let p = geo.clone()
+                    p.curves = .None
+                    p.volume = .None
+                    p.instances = .None
+                    return nmc_done(p)
+                }
+                return .Ok(Value.Geo(.None))
+            }
+            if named(out, "Volume") {
+                if geo.volume is .Some(v) {
+                    if !v.grids.is_empty() {
+                        let g = ba_core.blend_bridge.mesh_nodes.Geo.default()
+                        g.volume = .Some(v.clone())
+                        g.complete = true
+                        return nmc_done(g)
+                    }
+                }
+                return .Ok(Value.Geo(.None))
+            }
+            if named(out, "Instances") {
+                if geo.instances is .Some(i) {
+                    if !i.handles.is_empty() {
+                        let g = ba_core.blend_bridge.mesh_nodes.Geo.default()
+                        g.instances = .Some(i.clone())
+                        g.complete = true
+                        return nmc_done(g)
+                    }
+                }
+                return .Ok(Value.Geo(.None))
+            }
+            return .Ok(Value.Geo(.None))
+        }
+        "GeometryNodeSetMeshNormal" => {
+            let geo_opt = s.geo(frame, index, ["Mesh"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let mode = node.custom1.to_i32()
+            let out_geo = geo.clone()
+            if mode == 0i32 {
+                let rem: bool = false
+                match s.const_bool(frame, index, ["Remove Custom"]) {
+                    .Ok(v) => rem = v
+                    .Err(_) => rem = false
+                }
+                if rem {
+                    out_geo.custom_normals = false
+                    let kept = Vec.new<ba_core.blend_bridge.mesh_nodes.Attr>()
+                    let ai: u64 = 0u64
+                    while ai < out_geo.attrs.len() {
+                        let attr = out_geo.attrs[ai].clone()
+                        if attr.name != ba_core.blend_bridge.gn_mesh_ops.CUSTOM_NORMAL_ATTR {
+                            kept.push(attr)
+                        }
+                        ai += 1u64
+                    }
+                    out_geo.attrs = kept
+                }
+                match s.field(frame, index, ["Edge Sharpness"]) {
+                    .Ok(ef) => {
+                        let es = s.eval_bools(geo, ba_core.blend_bridge.mesh_nodes.Domain.Edge, ef)?
+                        set_geo_attr(
+                            mut out_geo,
+                            "sharp_edge",
+                            ba_core.blend_bridge.mesh_nodes.Domain.Edge,
+                            ba_core.blend_bridge.mesh_nodes.Data.Bool(es),
+                            ba_core.blend_bridge.mesh_nodes.Storage.Array,
+                        )
+                    }
+                    .Err(_) => {}
+                }
+                match s.field(frame, index, ["Face Sharpness"]) {
+                    .Ok(ff) => {
+                        let fs = s.eval_bools(geo, ba_core.blend_bridge.mesh_nodes.Domain.Face, ff)?
+                        set_geo_attr(
+                            mut out_geo,
+                            "sharp_face",
+                            ba_core.blend_bridge.mesh_nodes.Domain.Face,
+                            ba_core.blend_bridge.mesh_nodes.Data.Bool(fs),
+                            ba_core.blend_bridge.mesh_nodes.Storage.Array,
+                        )
+                    }
+                    .Err(_) => {}
+                }
+            } else {
+                let domain = attr_domain_from_i64(node.custom2.to_i32().to_i64())?
+                let nf = s.field(frame, index, ["Custom Normal"])?
+                let ev = s.eval_vecs(geo, domain, nf)?
+                let ns = Vec.with_capacity<[f32; 3]>(ev.len())
+                let ni: u64 = 0u64
+                while ni < ev.len() {
+                    ns.push(ba_core.blend_bridge.mesh_nodes.normalize(ev[ni]))
+                    ni += 1u64
+                }
+                out_geo.custom_normals = true
+                set_geo_attr(
+                    mut out_geo,
+                    ba_core.blend_bridge.gn_mesh_ops.CUSTOM_NORMAL_ATTR,
+                    domain,
+                    ba_core.blend_bridge.mesh_nodes.Data.Vector(ns),
+                    ba_core.blend_bridge.mesh_nodes.Storage.Array,
+                )
+            }
+            return nmc_done(out_geo)
+        }
+        "GeometryNodeMeshCube" => {
+            let uv_name = nmc_anon(frame, node.old, "UV Map")
+            if named(out, "UV Map") {
+                return nmc_field(Field.Attribute(uv_name, ba_core.blend_bridge.mesh_nodes.Kind.Vector))
+            }
+            let size = s.const_vec3(frame, index, ["Size"])?
+            let vx = s.const_i32(frame, index, ["Vertices X"])?
+            let vy = s.const_i32(frame, index, ["Vertices Y"])?
+            let vz = s.const_i32(frame, index, ["Vertices Z"])?
+            return nmc_done(ba_core.blend_bridge.gn_mesh_ops.mesh_cube(size, vx, vy, vz, .Some(uv_name))?)
+        }
+        "GeometryNodeMeshGrid" => {
+            let uv_name = nmc_anon(frame, node.old, "UV Map")
+            if named(out, "UV Map") {
+                return nmc_field(Field.Attribute(uv_name, ba_core.blend_bridge.mesh_nodes.Kind.Vector))
+            }
+            let sx = s.const_f32(frame, index, ["Size X"])?
+            let sy = s.const_f32(frame, index, ["Size Y"])?
+            let vx = s.const_i32(frame, index, ["Vertices X"])?
+            let vy = s.const_i32(frame, index, ["Vertices Y"])?
+            return nmc_done(ba_core.blend_bridge.gn_mesh_ops.mesh_grid(sx, sy, vx, vy, .Some(uv_name)))
+        }
+        "GeometryNodeMeshLine" => {
+            let mode = s.storage_int(node, "NodeGeometryMeshLine", "mode")?
+            let cm = s.storage_int(node, "NodeGeometryMeshLine", "count_mode")?
+            let count = s.const_i32(frame, index, ["Count"])?
+            let res = s.const_f32(frame, index, ["Resolution"])?
+            let start = s.const_vec3(frame, index, ["Start Location"])?
+            let offset = s.const_vec3(frame, index, ["Offset"])?
+            return nmc_done(ba_core.blend_bridge.gn_mesh_ops.mesh_line(mode, cm, count, res, start, offset))
+        }
+        "GeometryNodeMeshCircle" => {
+            let ft = s.storage_int(node, "NodeGeometryMeshCircle", "fill_type")?
+            let v = s.const_i32(frame, index, ["Vertices"])?
+            let r = s.const_f32(frame, index, ["Radius"])?
+            return nmc_done(ba_core.blend_bridge.gn_mesh_ops.mesh_circle(v, r, ft))
+        }
+        "GeometryNodeMeshCylinder" => {
+            if named(out, "Top") || named(out, "Side") || named(out, "Bottom") {
+                return nmc_field(Field.Attribute(nmc_anon(frame, node.old, out.name), ba_core.blend_bridge.mesh_nodes.Kind.Bool))
+            }
+            if named(out, "UV Map") {
+                return nmc_field(Field.Const(Scalar.Vector([0.0f32; 3])))
+            }
+            let ft = s.storage_int(node, "NodeGeometryMeshCylinder", "fill_type")?
+            let v = s.const_i32(frame, index, ["Vertices"])?
+            let ss = s.const_i32(frame, index, ["Side Segments"])?
+            let r = s.const_f32(frame, index, ["Radius"])?
+            let d = s.const_f32(frame, index, ["Depth"])?
+            return nmc_done(ba_core.blend_bridge.gn_mesh_ops.mesh_cone(v, ss, r, r, d, ft, .Some(anon_prefix)))
+        }
+        "GeometryNodeMeshCone" => {
+            if named(out, "Top") || named(out, "Side") || named(out, "Bottom") {
+                return nmc_field(Field.Attribute(nmc_anon(frame, node.old, out.name), ba_core.blend_bridge.mesh_nodes.Kind.Bool))
+            }
+            if named(out, "UV Map") {
+                return nmc_field(Field.Const(Scalar.Vector([0.0f32; 3])))
+            }
+            let ft = s.storage_int(node, "NodeGeometryMeshCone", "fill_type")?
+            let v = s.const_i32(frame, index, ["Vertices"])?
+            let ss = s.const_i32(frame, index, ["Side Segments"])?
+            let rt = s.const_f32(frame, index, ["Radius Top"])?
+            let rb = s.const_f32(frame, index, ["Radius Bottom"])?
+            let d = s.const_f32(frame, index, ["Depth"])?
+            return nmc_done(ba_core.blend_bridge.gn_mesh_ops.mesh_cone(v, ss, rt, rb, d, ft, .Some(anon_prefix)))
+        }
+        "GeometryNodeMeshIcoSphere" => {
+            if named(out, "UV Map") {
+                return nmc_field(Field.Const(Scalar.Vector([0.0f32; 3])))
+            }
+            let r = s.const_f32(frame, index, ["Radius"])?
+            let sub = s.const_i32(frame, index, ["Subdivisions"])?
+            return nmc_done(ba_core.blend_bridge.gn_mesh_ops.mesh_ico_sphere(r, sub))
+        }
+        "GeometryNodePoints" => {
+            let cv = s.const_i32(frame, index, ["Count"])?
+            let count = (if cv > 0i32 { cv } else { 0i32 }).to_u64()
+            if count == 0u64 {
+                return .Ok(Value.Geo(.None))
+            }
+            ba_core.blend_bridge.eval.charge(mut s.remaining, count)?
+            let dummy = ba_core.blend_bridge.mesh_nodes.Geo {
+                positions: Vec.filled<[f32; 3]>(count, [0.0f32; 3])
+                cloud: true
+                complete: true
+                ..ba_core.blend_bridge.mesh_nodes.Geo.default()
+            }
+            let pf = s.field(frame, index, ["Position"])?
+            let rf = s.field(frame, index, ["Radius"])?
+            let positions = s.eval_vecs(dummy, ba_core.blend_bridge.mesh_nodes.Domain.Point, pf)?
+            let radii = s.eval_floats(dummy, ba_core.blend_bridge.mesh_nodes.Domain.Point, rf)?
+            let g = ba_core.blend_bridge.mesh_nodes.Geo {
+                positions: positions
+                cloud: true
+                complete: true
+                ..ba_core.blend_bridge.mesh_nodes.Geo.default()
+            }
+            set_geo_attr(
+                mut g,
+                "radius",
+                ba_core.blend_bridge.mesh_nodes.Domain.Point,
+                ba_core.blend_bridge.mesh_nodes.Data.Float(radii),
+                ba_core.blend_bridge.mesh_nodes.Storage.Array,
+            )
+            return nmc_done(g)
+        }
+        "GeometryNodeMeshToPoints" => {
+            let geo_opt = s.geo(frame, index, ["Mesh"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let mode = s.storage_int(node, "NodeGeometryMeshToPoints", "mode")?
+            let domain = attr_domain_from_i64(mode)?
+            let sf = s.field(frame, index, ["Selection"])?
+            let pf = s.field_or(frame, index, "Position", Field.Position)?
+            let rf = s.field(frame, index, ["Radius"])?
+            let sel = s.eval_bools(geo, domain, sf)?
+            let pos = s.eval_vecs(geo, domain, pf)?
+            let rad = s.eval_floats(geo, domain, rf)?
+            let positions = Vec.new<[f32; 3]>()
+            let radii = Vec.new<f32>()
+            let i: u64 = 0u64
+            while i < sel.len() {
+                if sel[i] {
+                    positions.push(pos[i])
+                    radii.push(rad[i])
+                }
+                i += 1u64
+            }
+            if positions.is_empty() {
+                return .Ok(Value.Geo(.None))
+            }
+            let g = ba_core.blend_bridge.mesh_nodes.Geo {
+                positions: positions
+                cloud: true
+                complete: true
+                ..ba_core.blend_bridge.mesh_nodes.Geo.default()
+            }
+            set_geo_attr(
+                mut g,
+                "radius",
+                ba_core.blend_bridge.mesh_nodes.Domain.Point,
+                ba_core.blend_bridge.mesh_nodes.Data.Float(radii),
+                ba_core.blend_bridge.mesh_nodes.Storage.Array,
+            )
+            return nmc_done(g)
+        }
+        // === Instance Transforms ===
+        "GeometryNodeTranslateInstances" => {
+            let geo_opt = s.geo(frame, index, ["Instances"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            if geo.instances.is_none() {
+                return .Ok(Value.Geo(.Some(geo.clone())))
+            }
+            let sf = s.field(frame, index, ["Selection"])?
+            let tf = s.field(frame, index, ["Translation"])?
+            let lf = s.field(frame, index, ["Local Space"])?
+            let sel = s.eval_bools(geo, ba_core.blend_bridge.mesh_nodes.Domain.Instance, sf)?
+            let tr = s.eval_vecs(geo, ba_core.blend_bridge.mesh_nodes.Domain.Instance, tf)?
+            let loc = s.eval_bools(geo, ba_core.blend_bridge.mesh_nodes.Domain.Instance, lf)?
+            let out_geo = geo.clone()
+            if out_geo.instances is .Some(inst_old) {
+                let inst = inst_old.clone()
+                ba_core.blend_bridge.gn_mesh_ops.translate_instances(
+                    mut inst,
+                    sel.view_of(),
+                    tr.view_of(),
+                    loc.view_of(),
+                )
+                out_geo.instances = .Some(inst)
+            }
+            return nmc_done(out_geo)
+        }
+        "GeometryNodeRotateInstances" => {
+            let geo_opt = s.geo(frame, index, ["Instances"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            if geo.instances.is_none() {
+                return .Ok(Value.Geo(.Some(geo.clone())))
+            }
+            let n = geo.domain_size(ba_core.blend_bridge.mesh_nodes.Domain.Instance)
+            let sf = s.field(frame, index, ["Selection"])?
+            let pf = s.field(frame, index, ["Pivot Point"])?
+            let lf = s.field(frame, index, ["Local Space"])?
+            let rsock = find_input(node, ["Rotation"])?
+            let rots = Vec.new<math.Quat>()
+            let rsock_val = s.input(frame, index, rsock)?
+            match move rsock_val {
+                .Rotation(q) => {
+                    let ri: u64 = 0u64
+                    while ri < n {
+                        rots.push(q)
+                        ri += 1u64
+                    }
+                }
+                .Field(f) => {
+                    let ev = s.eval_vecs(geo, ba_core.blend_bridge.mesh_nodes.Domain.Instance, f)?
+                    let ri: u64 = 0u64
+                    while ri < ev.len() {
+                        let e = ev[ri]
+                        rots.push(math.Quat.from_euler(math.EulerRot.Xyz, e[0u64], e[1u64], e[2u64]))
+                        ri += 1u64
+                    }
+                }
+                _ => return .Err(ba_core.err("expected rotation input"))
+            }
+            let sel = s.eval_bools(geo, ba_core.blend_bridge.mesh_nodes.Domain.Instance, sf)?
+            let piv = s.eval_vecs(geo, ba_core.blend_bridge.mesh_nodes.Domain.Instance, pf)?
+            let loc = s.eval_bools(geo, ba_core.blend_bridge.mesh_nodes.Domain.Instance, lf)?
+            let out_geo = geo.clone()
+            if out_geo.instances is .Some(inst_old) {
+                let inst = inst_old.clone()
+                ba_core.blend_bridge.gn_mesh_ops.rotate_instances(
+                    mut inst,
+                    sel.view_of(),
+                    rots.view_of(),
+                    piv.view_of(),
+                    loc.view_of(),
+                )
+                out_geo.instances = .Some(inst)
+            }
+            return nmc_done(out_geo)
+        }
+        "GeometryNodeScaleInstances" => {
+            let geo_opt = s.geo(frame, index, ["Instances"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            if geo.instances.is_none() {
+                return .Ok(Value.Geo(.Some(geo.clone())))
+            }
+            let sf = s.field(frame, index, ["Selection"])?
+            let scf = s.field(frame, index, ["Scale"])?
+            let cf = s.field(frame, index, ["Center"])?
+            let lf = s.field(frame, index, ["Local Space"])?
+            let sel = s.eval_bools(geo, ba_core.blend_bridge.mesh_nodes.Domain.Instance, sf)?
+            let sc = s.eval_vecs(geo, ba_core.blend_bridge.mesh_nodes.Domain.Instance, scf)?
+            let ctr = s.eval_vecs(geo, ba_core.blend_bridge.mesh_nodes.Domain.Instance, cf)?
+            let loc = s.eval_bools(geo, ba_core.blend_bridge.mesh_nodes.Domain.Instance, lf)?
+            let out_geo = geo.clone()
+            if out_geo.instances is .Some(inst_old) {
+                let inst = inst_old.clone()
+                ba_core.blend_bridge.gn_mesh_ops.scale_instances(
+                    mut inst,
+                    sel.view_of(),
+                    sc.view_of(),
+                    ctr.view_of(),
+                    loc.view_of(),
+                )
+                out_geo.instances = .Some(inst)
+            }
+            return nmc_done(out_geo)
+        }
+        // === Curves & Hair Grooming ===
+        "GeometryNodeCurvePrimitiveLine" => {
+            let mode = s.storage_int(node, "NodeGeometryCurvePrimitiveLine", "mode")?
+            let start = s.const_vec3(frame, index, ["Start"])?
+            let end = s.const_vec3(frame, index, ["End"])?
+            let dir = s.const_vec3(frame, index, ["Direction"])?
+            let len = s.const_f32(frame, index, ["Length"])?
+            return nmc_done(ba_core.blend_bridge.gn_mesh_ops.geo_from_curves(
+                ba_core.blend_bridge.gn_curves.curve_line(mode, start, end, dir, len),
+            ))
+        }
+        "GeometryNodeCurvePrimitiveCircle" => {
+            let mode = s.storage_int(node, "NodeGeometryCurvePrimitiveCircle", "mode")?
+            let res = s.const_i32(frame, index, ["Resolution"])?
+            let rad = s.const_f32(frame, index, ["Radius"])?
+            let p1 = s.const_vec3(frame, index, ["Point 1"])?
+            let p2 = s.const_vec3(frame, index, ["Point 2"])?
+            let p3 = s.const_vec3(frame, index, ["Point 3"])?
+            let cc = ba_core.blend_bridge.gn_curves.curve_circle(mode, res, rad, p1, p2, p3)
+            let c = cc.0
+            let center = cc.1
+            if named(out, "Center") {
+                return nmc_field(Field.Const(Scalar.Vector(center)))
+            }
+            return nmc_done(ba_core.blend_bridge.gn_mesh_ops.geo_from_curves(c))
+        }
+        "GeometryNodeCurvePrimitiveBezierSegment" => {
+            let mode = s.storage_int(node, "NodeGeometryCurvePrimitiveBezierSegment", "mode")?
+            let res = s.const_i32(frame, index, ["Resolution"])?
+            let st = s.const_vec3(frame, index, ["Start"])?
+            let sh = s.const_vec3(frame, index, ["Start Handle"])?
+            let eh = s.const_vec3(frame, index, ["End Handle"])?
+            let en = s.const_vec3(frame, index, ["End"])?
+            return nmc_done(ba_core.blend_bridge.gn_mesh_ops.geo_from_curves(
+                ba_core.blend_bridge.gn_curves.curve_bezier_segment(mode, res, st, sh, eh, en),
+            ))
+        }
+        "GeometryNodeCurveQuadraticBezier" => {
+            let res = s.const_i32(frame, index, ["Resolution"])?
+            let st = s.const_vec3(frame, index, ["Start"])?
+            let mid = s.const_vec3(frame, index, ["Middle"])?
+            let en = s.const_vec3(frame, index, ["End"])?
+            return nmc_done(ba_core.blend_bridge.gn_mesh_ops.geo_from_curves(
+                ba_core.blend_bridge.gn_curves.curve_quadratic_bezier(res, st, mid, en),
+            ))
+        }
+        "GeometryNodeCurveToMesh" => {
+            let geo_opt = s.geo(frame, index, ["Curve"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let curves_opt = geo.curves.clone()
+            let .Some(curves) = curves_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let prof_geo = s.geo(frame, index, ["Profile Curve"])?
+            let prof: Option<ba_core.blend_bridge.gn_curves.CurvesGeo> = .None
+            if prof_geo is .Some(pg) {
+                if pg.curves is .Some(pc) {
+                    prof = .Some(pc.clone())
+                }
+            }
+            let sc_f = s.nmc_float_or(frame, index, "Scale", 1.0f32)?
+            let scales = s.eval_floats(geo, ba_core.blend_bridge.mesh_nodes.Domain.Point, sc_f)?
+            let fill_caps: bool = false
+            match s.const_bool(frame, index, ["Fill Caps"]) {
+                .Ok(v) => fill_caps = v
+                .Err(_) => fill_caps = false
+            }
+            let miter: bool = false
+            match s.const_bool(frame, index, ["Miter Scale"]) {
+                .Ok(v) => miter = v
+                .Err(_) => miter = false
+            }
+            let miter_lim: f32 = 0.0f32
+            match s.const_f32(frame, index, ["Miter Scale Limit"]) {
+                .Ok(v) => miter_lim = v
+                .Err(_) => miter_lim = 2.3561945f32
+            }
+            let mesh = ba_core.blend_bridge.gn_curves.curve_to_mesh(
+                curves,
+                prof,
+                scales.view_of(),
+                fill_caps,
+                miter,
+                miter_lim,
+                mut s.remaining,
+            )?
+            if mesh.positions.is_empty() {
+                return .Ok(Value.Geo(.None))
+            }
+            return nmc_done(mesh)
+        }
+        "GeometryNodeMeshToCurve" => {
+            let geo_opt = s.geo(frame, index, ["Mesh"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let mode = node.custom1.to_i32()
+            let dom: ba_core.blend_bridge.mesh_nodes.Domain = ba_core.blend_bridge.mesh_nodes.Domain.Face
+            if mode == 1i32 {
+                dom = ba_core.blend_bridge.mesh_nodes.Domain.Face
+            } else {
+                dom = ba_core.blend_bridge.mesh_nodes.Domain.Edge
+            }
+            let sf = s.field(frame, index, ["Selection"])?
+            let sel = s.eval_bools(geo, dom, sf)?
+            let c = ba_core.blend_bridge.gn_curves.mesh_to_curve(geo, mode, sel.view_of())
+            if c.is_empty() {
+                return .Ok(Value.Geo(.None))
+            }
+            return nmc_done(ba_core.blend_bridge.gn_mesh_ops.geo_from_curves(c))
+        }
+        "GeometryNodeResampleCurve" => {
+            let geo_opt = s.geo(frame, index, ["Curve"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let curves_opt = geo.curves.clone()
+            let .Some(curves) = curves_opt else {
+                return .Ok(Value.Geo(.Some(geo.clone())))
+            }
+            let mode: i32 = 0i32
+            match s.menu_input(frame, index, ["Mode"]) {
+                .Ok(v) => mode = v
+                .Err(_) => {
+                    match s.storage_int(node, "NodeGeometryCurveResample", "mode") {
+                        .Ok(v) => mode = v.to_i32()
+                        .Err(_) => mode = 0i32
+                    }
+                }
+            }
+            let keep_last: bool = false
+            match s.storage_int(node, "NodeGeometryCurveResample", "keep_last_segment") {
+                .Ok(v) => keep_last = v != 0i64
+                .Err(_) => keep_last = true
+            }
+            let sf = s.field(frame, index, ["Selection"])?
+            let cf = s.field(frame, index, ["Count"])?
+            let lf = s.field(frame, index, ["Length"])?
+            let sel = s.eval_bools(geo, ba_core.blend_bridge.mesh_nodes.Domain.Curve, sf)?
+            let counts = s.eval_ints(geo, ba_core.blend_bridge.mesh_nodes.Domain.Curve, cf)?
+            let lengths = s.eval_floats(geo, ba_core.blend_bridge.mesh_nodes.Domain.Curve, lf)?
+            let out_geo = geo.clone()
+            out_geo.curves = .Some(ba_core.blend_bridge.gn_curves.resample_curve(
+                curves,
+                sel.view_of(),
+                mode,
+                counts.view_of(),
+                lengths.view_of(),
+                keep_last,
+            ))
+            return nmc_done(out_geo)
+        }
+        "GeometryNodeTrimCurve" => {
+            let geo_opt = s.geo(frame, index, ["Curve"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let curves_opt = geo.curves.clone()
+            let .Some(curves) = curves_opt else {
+                return .Ok(Value.Geo(.Some(geo.clone())))
+            }
+            let mode = s.storage_int(node, "NodeGeometryCurveTrim", "mode")?
+            let sf = s.field(frame, index, ["Selection"])?
+            let st_id: str = ""
+            let en_id: str = ""
+            if mode == 1i64 {
+                st_id = "Start_001"
+                en_id = "End_001"
+            } else {
+                st_id = "Start"
+                en_id = "End"
+            }
+            let st_f = s.field(frame, index, [st_id, "Start"])?
+            let en_f = s.field(frame, index, [en_id, "End"])?
+            let sel = s.eval_bools(geo, ba_core.blend_bridge.mesh_nodes.Domain.Curve, sf)?
+            let starts = s.eval_floats(geo, ba_core.blend_bridge.mesh_nodes.Domain.Curve, st_f)?
+            let ends = s.eval_floats(geo, ba_core.blend_bridge.mesh_nodes.Domain.Curve, en_f)?
+            let out_geo = geo.clone()
+            out_geo.curves = .Some(ba_core.blend_bridge.gn_curves.trim_curve(
+                curves,
+                sel.view_of(),
+                mode,
+                starts.view_of(),
+                ends.view_of(),
+            ))
+            return nmc_done(out_geo)
+        }
+        "GeometryNodeSetCurveRadius" => {
+            let geo_opt = s.geo(frame, index, ["Curve"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            if geo.curves.is_none() {
+                return .Ok(Value.Geo(.Some(geo.clone())))
+            }
+            let sf = s.field(frame, index, ["Selection"])?
+            let rf = s.field(frame, index, ["Radius"])?
+            let sel = s.eval_bools(geo, ba_core.blend_bridge.mesh_nodes.Domain.Point, sf)?
+            let rad = s.eval_floats(geo, ba_core.blend_bridge.mesh_nodes.Domain.Point, rf)?
+            let out_geo = geo.clone()
+            let c_opt = std.mem.replace(mut out_geo.curves, .None)
+            match move c_opt {
+                .Some(c) => {
+                    let n = if c.radii.len() < rad.len() { c.radii.len() } else { rad.len() }
+                    let i: u64 = 0u64
+                    while i < n {
+                        if sel[i] {
+                            c.radii[i] = std.f32.max(rad[i], 0.0f32)
+                        }
+                        i += 1u64
+                    }
+                    out_geo.curves = .Some(c)
+                }
+                .None => {}
+            }
+            return nmc_done(out_geo)
+        }
+        "GeometryNodeSetCurveTilt" => {
+            let geo_opt = s.geo(frame, index, ["Curve"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            if geo.curves.is_none() {
+                return .Ok(Value.Geo(.Some(geo.clone())))
+            }
+            let sf = s.field(frame, index, ["Selection"])?
+            let tf = s.field(frame, index, ["Tilt"])?
+            let sel = s.eval_bools(geo, ba_core.blend_bridge.mesh_nodes.Domain.Point, sf)?
+            let tlt = s.eval_floats(geo, ba_core.blend_bridge.mesh_nodes.Domain.Point, tf)?
+            let out_geo = geo.clone()
+            let c_opt = std.mem.replace(mut out_geo.curves, .None)
+            match move c_opt {
+                .Some(c) => {
+                    let n = if c.tilts.len() < tlt.len() { c.tilts.len() } else { tlt.len() }
+                    let i: u64 = 0u64
+                    while i < n {
+                        if sel[i] {
+                            c.tilts[i] = tlt[i]
+                        }
+                        i += 1u64
+                    }
+                    out_geo.curves = .Some(c)
+                }
+                .None => {}
+            }
+            return nmc_done(out_geo)
+        }
+        "GeometryNodeCurveSplineType" => {
+            let geo_opt = s.geo(frame, index, ["Curve"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            if geo.curves.is_none() {
+                return .Ok(Value.Geo(.Some(geo.clone())))
+            }
+            let ty = ba_core.blend_bridge.gn_curves.CurveType.from_i64(
+                s.storage_int(node, "NodeGeometryCurveSplineType", "spline_type")?,
+            )
+            let sf = s.field(frame, index, ["Selection"])?
+            let sel = s.eval_bools(geo, ba_core.blend_bridge.mesh_nodes.Domain.Curve, sf)?
+            let out_geo = geo.clone()
+            let c_opt = std.mem.replace(mut out_geo.curves, .None)
+            match move c_opt {
+                .Some(c) => {
+                    if ty == ba_core.blend_bridge.gn_curves.CurveType.Bezier {
+                        c.ensure_handles()
+                    }
+                    let i: u64 = 0u64
+                    while i < c.curve_types.len() {
+                        if i < sel.len() && sel[i] {
+                            c.curve_types[i] = ty
+                        }
+                        i += 1u64
+                    }
+                    out_geo.curves = .Some(c)
+                }
+                .None => {}
+            }
+            return nmc_done(out_geo)
+        }
+        "GeometryNodeSetCurveNormal" => {
+            let geo_opt = s.geo(frame, index, ["Curve"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            if geo.curves.is_none() {
+                return .Ok(Value.Geo(.Some(geo.clone())))
+            }
+            let mode_v: i32 = 0i32
+            match s.menu_input(frame, index, ["Mode"]) {
+                .Ok(v) => mode_v = v
+                .Err(_) => mode_v = 0i32
+            }
+            let mode = ba_core.blend_bridge.gn_curves.NormalMode.from_i32(mode_v)
+            let sf = s.field(frame, index, ["Selection"])?
+            let sel = s.eval_bools(geo, ba_core.blend_bridge.mesh_nodes.Domain.Curve, sf)?
+            let custom: Option<Vec<[f32; 3]>> = .None
+            if mode == ba_core.blend_bridge.gn_curves.NormalMode.Free {
+                let nf = s.field(frame, index, ["Normal"])?
+                custom = .Some(s.eval_vecs(geo, ba_core.blend_bridge.mesh_nodes.Domain.Point, nf)?)
+            }
+            let out_geo = geo.clone()
+            let c_opt = std.mem.replace(mut out_geo.curves, .None)
+            match move c_opt {
+                .Some(c) => {
+                    if custom is .Some(cn) {
+                        if c.custom_normals.len() != c.positions.len() {
+                            c.custom_normals = Vec.filled<[f32; 3]>(c.positions.len(), [0.0f32, 0.0f32, 1.0f32])
+                        }
+                        let ci: u64 = 0u64
+                        while ci < c.curve_count() {
+                            if ci < sel.len() && sel[ci] {
+                                let range = c.range(ci)
+                                let p = range.0
+                                while p < range.1 {
+                                    c.custom_normals[p] = ba_core.blend_bridge.mesh_nodes.normalize(cn[p])
+                                    p += 1u64
+                                }
+                            }
+                            ci += 1u64
+                        }
+                    }
+                    let ci2: u64 = 0u64
+                    while ci2 < c.normal_modes.len() {
+                        if ci2 < sel.len() && sel[ci2] {
+                            c.normal_modes[ci2] = mode
+                        }
+                        ci2 += 1u64
+                    }
+                    out_geo.curves = .Some(c)
+                }
+                .None => {}
+            }
+            return nmc_done(out_geo)
+        }
+        "GeometryNodeSetSplineCyclic" => {
+            let geo_opt = s.geo(frame, index, ["Geometry"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            if geo.curves.is_none() {
+                return .Ok(Value.Geo(.Some(geo.clone())))
+            }
+            let sf = s.field(frame, index, ["Selection"])?
+            let cf = s.field(frame, index, ["Cyclic"])?
+            let sel = s.eval_bools(geo, ba_core.blend_bridge.mesh_nodes.Domain.Curve, sf)?
+            let cyc = s.eval_bools(geo, ba_core.blend_bridge.mesh_nodes.Domain.Curve, cf)?
+            let out_geo = geo.clone()
+            let c_opt = std.mem.replace(mut out_geo.curves, .None)
+            match move c_opt {
+                .Some(c) => {
+                    let i: u64 = 0u64
+                    while i < c.cyclic.len() {
+                        if sel[i] {
+                            c.cyclic[i] = cyc[i]
+                        }
+                        i += 1u64
+                    }
+                    out_geo.curves = .Some(c)
+                }
+                .None => {}
+            }
+            return nmc_done(out_geo)
+        }
+        "GeometryNodeSetSplineResolution" => {
+            let geo_opt = s.geo(frame, index, ["Geometry"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            if geo.curves.is_none() {
+                return .Ok(Value.Geo(.Some(geo.clone())))
+            }
+            let sf = s.field(frame, index, ["Selection"])?
+            let rf = s.field(frame, index, ["Resolution"])?
+            let sel = s.eval_bools(geo, ba_core.blend_bridge.mesh_nodes.Domain.Curve, sf)?
+            let res = s.eval_ints(geo, ba_core.blend_bridge.mesh_nodes.Domain.Curve, rf)?
+            let out_geo = geo.clone()
+            let c_opt = std.mem.replace(mut out_geo.curves, .None)
+            match move c_opt {
+                .Some(c) => {
+                    let i: u64 = 0u64
+                    while i < c.resolution.len() {
+                        if sel[i] {
+                            c.resolution[i] = if res[i] > 1i32 { res[i] } else { 1i32 }
+                        }
+                        i += 1u64
+                    }
+                    out_geo.curves = .Some(c)
+                }
+                .None => {}
+            }
+            return nmc_done(out_geo)
+        }
+        "GeometryNodeReverseCurve" => {
+            let geo_opt = s.geo(frame, index, ["Curve"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            if geo.curves.is_none() {
+                return .Ok(Value.Geo(.Some(geo.clone())))
+            }
+            let sf = s.field(frame, index, ["Selection"])?
+            let sel = s.eval_bools(geo, ba_core.blend_bridge.mesh_nodes.Domain.Curve, sf)?
+            let out_geo = geo.clone()
+            let c_opt = std.mem.replace(mut out_geo.curves, .None)
+            match move c_opt {
+                .Some(c) => {
+                    ba_core.blend_bridge.gn_curves.reverse_curve(mut c, sel.view_of())
+                    out_geo.curves = .Some(c)
+                }
+                .None => {}
+            }
+            return nmc_done(out_geo)
+        }
+        "GeometryNodeSubdivideCurve" => {
+            let geo_opt = s.geo(frame, index, ["Curve"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let curves_opt = geo.curves.clone()
+            let .Some(curves) = curves_opt else {
+                return .Ok(Value.Geo(.Some(geo.clone())))
+            }
+            let cf = s.field(frame, index, ["Cuts"])?
+            let cuts = s.eval_ints(geo, ba_core.blend_bridge.mesh_nodes.Domain.Point, cf)?
+            let out_geo = geo.clone()
+            out_geo.curves = .Some(ba_core.blend_bridge.gn_curves.subdivide_curve(curves, cuts.view_of()))
+            return nmc_done(out_geo)
+        }
+        "GeometryNodeCurveToPoints" => {
+            if named(out, "Tangent") || named(out, "Normal") {
+                return nmc_field(Field.Attribute(nmc_anon(frame, node.old, out.name), ba_core.blend_bridge.mesh_nodes.Kind.Vector))
+            }
+            if named(out, "Rotation") {
+                return .Ok(Value.Rotation(math.Quat.IDENTITY))
+            }
+            let geo_opt = s.geo(frame, index, ["Curve"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let curves_opt = geo.curves.clone()
+            let .Some(curves) = curves_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let mode = s.storage_int(node, "NodeGeometryCurveToPoints", "mode")?.to_i32()
+            let cf = s.field(frame, index, ["Count"])?
+            let lf = s.field(frame, index, ["Length"])?
+            let counts = s.eval_ints(geo, ba_core.blend_bridge.mesh_nodes.Domain.Curve, cf)?
+            let lengths = s.eval_floats(geo, ba_core.blend_bridge.mesh_nodes.Domain.Curve, lf)?
+            return nmc_done(ba_core.blend_bridge.gn_curves.curve_to_points(
+                curves,
+                mode,
+                counts.view_of(),
+                lengths.view_of(),
+                anon_prefix,
+            ))
+        }
+        "GeometryNodeFillCurve" => {
+            let geo_opt = s.geo(frame, index, ["Curve"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let curves_opt = geo.curves.clone()
+            let .Some(curves) = curves_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let mode: i32 = 0i32
+            match s.menu_input(frame, index, ["Mode"]) {
+                .Ok(v) => mode = v
+                .Err(_) => mode = 0i32
+            }
+            return nmc_done(ba_core.blend_bridge.gn_curves.fill_curve(curves, mode)?)
+        }
+        "GeometryNodePointsToCurves" => {
+            let geo_opt = s.geo(frame, index, ["Points"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let gf = s.field(frame, index, ["Curve Group ID"])?
+            let wf = s.field(frame, index, ["Weight"])?
+            let groups = s.eval_ints(geo, ba_core.blend_bridge.mesh_nodes.Domain.Point, gf)?
+            let weights = s.eval_floats(geo, ba_core.blend_bridge.mesh_nodes.Domain.Point, wf)?
+            return nmc_done(ba_core.blend_bridge.gn_mesh_ops.geo_from_curves(
+                ba_core.blend_bridge.gn_curves.points_to_curves(
+                    geo.positions.view_of(),
+                    groups.view_of(),
+                    weights.view_of(),
+                ),
+            ))
+        }
+        "GeometryNodeInterpolateCurves" => {
+            let ci_name = nmc_anon(frame, node.old, "Closest Index")
+            let cw_name = nmc_anon(frame, node.old, "Closest Weight")
+            if named(out, "Closest Index") {
+                return nmc_field(Field.Attribute(ci_name, ba_core.blend_bridge.mesh_nodes.Kind.Int))
+            }
+            if named(out, "Closest Weight") {
+                return nmc_field(Field.Attribute(cw_name, ba_core.blend_bridge.mesh_nodes.Kind.Float))
+            }
+            let ggeo_opt = s.geo(frame, index, ["Guide Curves"])?
+            let .Some(ggeo) = ggeo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let guides_opt = ggeo.curves.clone()
+            let .Some(guides) = guides_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let pgeo_opt = s.geo(frame, index, ["Points"])?
+            let .Some(pgeo) = pgeo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let guf = s.field(frame, index, ["Guide Up"])?
+            let ggf = s.field(frame, index, ["Guide Group ID"])?
+            let puf = s.field(frame, index, ["Point Up"])?
+            let pgf = s.field(frame, index, ["Point Group ID"])?
+            let max_n = s.const_i32(frame, index, ["Max Neighbors"])?
+            let gu = s.eval_vecs(ggeo, ba_core.blend_bridge.mesh_nodes.Domain.Curve, guf)?
+            let gg = s.eval_ints(ggeo, ba_core.blend_bridge.mesh_nodes.Domain.Curve, ggf)?
+            let pu = s.eval_vecs(pgeo, ba_core.blend_bridge.mesh_nodes.Domain.Point, puf)?
+            let pg = s.eval_ints(pgeo, ba_core.blend_bridge.mesh_nodes.Domain.Point, pgf)?
+            let res = ba_core.blend_bridge.gn_curves.interpolate_curves(
+                guides,
+                gu.view_of(),
+                gg.view_of(),
+                pgeo.positions.view_of(),
+                pu.view_of(),
+                pg.view_of(),
+                max_n,
+                ci_name,
+                cw_name,
+            )
+            if res.is_empty() {
+                return .Ok(Value.Geo(.None))
+            }
+            return nmc_done(ba_core.blend_bridge.gn_mesh_ops.geo_from_curves(res))
+        }
+        "GeometryNodeDeformCurvesOnSurface" => {
+            let geo_opt = s.geo(frame, index, ["Curves"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let curves_opt = geo.curves.clone()
+            let .Some(curves) = curves_opt else {
+                return .Ok(Value.Geo(.Some(geo.clone())))
+            }
+            if curves.surface_object == 0u64 {
+                return .Ok(Value.Geo(.Some(geo.clone())))
+            }
+            let out_geo = geo.clone()
+            let surf_obj_opt = s.file.get(curves.surface_object)
+            if surf_obj_opt is .Some(surf_obj) {
+                let rest_res = ba_core.lift_blend(s.file.mesh(surf_obj.ptr("data")))
+                match rest_res {
+                    .Ok(rest_mesh) => {
+                        let uv_opt: Option<Vec<[f32; 2]>> = .None
+                        let ui: u64 = 0u64
+                        while ui < rest_mesh.uv_maps.len() {
+                            if rest_mesh.uv_maps[ui].name == curves.surface_uv_map {
+                                uv_opt = .Some(rest_mesh.uv_maps[ui].values.clone())
+                                break
+                            }
+                            ui += 1u64
+                        }
+                        let uv_vals: Vec<[f32; 2]> = Vec.new<[f32; 2]>()
+                        if uv_opt is .Some(v) {
+                            uv_vals = v
+                        } else {
+                            uv_vals = rest_mesh.uvs.clone()
+                        }
+                        let deformed_opt: Option<Vec<[f32; 3]>> = .None
+                        if s.context is .Some(ctx) {
+                            deformed_opt = ctx.skins.lookup(curves.surface_object)
+                        }
+                        let deformed_pos: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+                        if deformed_opt is .Some(dp) {
+                            deformed_pos = dp
+                        } else {
+                            deformed_pos = rest_mesh.positions.clone()
+                        }
+                        let c_opt = std.mem.replace(mut out_geo.curves, .None)
+                        match move c_opt {
+                            .Some(c) => {
+                                ba_core.blend_bridge.gn_curves.deform_curves_on_surface(
+                                    mut c,
+                                    rest_mesh.positions.view_of(),
+                                    deformed_pos.view_of(),
+                                    rest_mesh.corner_verts.view_of(),
+                                    rest_mesh.face_offsets.view_of(),
+                                    uv_vals.view_of(),
+                                )
+                                out_geo.curves = .Some(c)
+                            }
+                            .None => {}
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+            return nmc_done(out_geo)
+        }
+        // === Volumes, SDF & Grids ===
+        "GeometryNodeMeshToVolume" => {
+            let geo_opt = s.geo(frame, index, ["Mesh"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let density = s.const_f32(frame, index, ["Density"])?
+            let mode: i32 = 0i32
+            match s.menu_input(frame, index, ["Resolution Mode"]) {
+                .Ok(v) => mode = v
+                .Err(_) => mode = 0i32
+            }
+            let vs = s.const_f32(frame, index, ["Voxel Size"])?
+            let va = s.const_f32(frame, index, ["Voxel Amount"])?
+            let band = s.const_f32(frame, index, ["Interior Band Width"])?
+            let vol = ba_core.blend_bridge.gn_volume.mesh_to_volume(
+                geo,
+                density,
+                mode,
+                vs,
+                va,
+                band,
+                mut s.remaining,
+            )?
+            let g = ba_core.blend_bridge.mesh_nodes.Geo.default()
+            g.volume = .Some(vol)
+            g.complete = true
+            return nmc_done(g)
+        }
+        "GeometryNodePointsToVolume" => {
+            let geo_opt = s.geo(frame, index, ["Points"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let density = s.const_f32(frame, index, ["Density"])?
+            let mode: i32 = 0i32
+            match s.menu_input(frame, index, ["Resolution Mode"]) {
+                .Ok(v) => mode = v
+                .Err(_) => mode = 0i32
+            }
+            let vs = s.const_f32(frame, index, ["Voxel Size"])?
+            let va = s.const_f32(frame, index, ["Voxel Amount"])?
+            let rf = s.field(frame, index, ["Radius"])?
+            let radii = s.eval_floats(geo, ba_core.blend_bridge.mesh_nodes.Domain.Point, rf)?
+            let vol = ba_core.blend_bridge.gn_volume.points_to_volume(
+                geo.positions.view_of(),
+                radii.view_of(),
+                density,
+                mode,
+                vs,
+                va,
+                mut s.remaining,
+            )?
+            let g = ba_core.blend_bridge.mesh_nodes.Geo.default()
+            g.volume = .Some(vol)
+            g.complete = true
+            return nmc_done(g)
+        }
+        "GeometryNodeVolumeToMesh" => {
+            let geo_opt = s.geo(frame, index, ["Volume"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let vol_opt = geo.volume.clone()
+            let .Some(vol) = vol_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let mode: i32 = 0i32
+            match s.menu_input(frame, index, ["Resolution Mode"]) {
+                .Ok(v) => mode = v
+                .Err(_) => mode = 0i32
+            }
+            let vs = s.const_f32(frame, index, ["Voxel Size"])?
+            let va = s.const_f32(frame, index, ["Voxel Amount"])?
+            let thresh = s.const_f32(frame, index, ["Threshold"])?
+            let adapt = s.const_f32(frame, index, ["Adaptivity"])?
+            let mesh = ba_core.blend_bridge.gn_volume.volume_to_mesh(
+                vol,
+                mode,
+                vs,
+                va,
+                thresh,
+                adapt,
+                mut s.remaining,
+            )?
+            if mesh.positions.is_empty() {
+                return .Ok(Value.Geo(.None))
+            }
+            return nmc_done(mesh)
+        }
+        "GeometryNodeVolumeCube" => {
+            let df = s.field(frame, index, ["Density"])?
+            let bg = s.const_f32(frame, index, ["Background"])?
+            let mn = s.const_vec3(frame, index, ["Min"])?
+            let mx = s.const_vec3(frame, index, ["Max"])?
+            let rxv = s.const_i32(frame, index, ["Resolution X"])?
+            let ryv = s.const_i32(frame, index, ["Resolution Y"])?
+            let rzv = s.const_i32(frame, index, ["Resolution Z"])?
+            let rx = (if rxv > 2i32 { rxv } else { 2i32 }).to_u64()
+            let ry = (if ryv > 2i32 { ryv } else { 2i32 }).to_u64()
+            let rz = (if rzv > 2i32 { rzv } else { 2i32 }).to_u64()
+            let coords_tr = ba_core.blend_bridge.gn_volume.volume_cube_coords(
+                mn,
+                mx,
+                [rx, ry, rz],
+                mut s.remaining,
+            )?
+            let coords = coords_tr.0
+            let transform = coords_tr.1
+            let sample_geo = ba_core.blend_bridge.mesh_nodes.Geo {
+                positions: coords
+                cloud: true
+                complete: true
+                ..ba_core.blend_bridge.mesh_nodes.Geo.default()
+            }
+            let values = s.eval_floats(sample_geo, ba_core.blend_bridge.mesh_nodes.Domain.Point, df)?
+            let active = Vec.with_capacity<bool>(values.len())
+            let vi: u64 = 0u64
+            while vi < values.len() {
+                active.push(std.f32.abs(values[vi] - bg) > 1.0e-7f32)
+                vi += 1u64
+            }
+            let grid = ba_core.blend_bridge.gn_volume.FloatGrid {
+                dims: [rx, ry, rz]
+                origin_ijk: [0i32, 0i32, 0i32]
+                transform: transform
+                background: bg
+                is_sdf: false
+                values: values
+                active: active
+            }
+            let g = ba_core.blend_bridge.mesh_nodes.Geo.default()
+            g.volume = .Some(ba_core.blend_bridge.gn_volume.VolumeGeo.single("density", grid))
+            g.complete = true
+            return nmc_done(g)
+        }
+        "GeometryNodeMeshToSDFGrid" => {
+            let geo_opt = s.geo(frame, index, ["Mesh"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Grid(.None))
+            }
+            let vs = s.const_f32(frame, index, ["Voxel Size"])?
+            let bw = s.const_i32(frame, index, ["Band Width"])?
+            let g = ba_core.blend_bridge.gn_volume.mesh_to_sdf_grid(geo, vs, bw, mut s.remaining)?
+            return .Ok(Value.Grid(.Some(g)))
+        }
+        "GeometryNodeMeshToDensityGrid" => {
+            let geo_opt = s.geo(frame, index, ["Mesh"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Grid(.None))
+            }
+            let d = s.const_f32(frame, index, ["Density"])?
+            let vs = s.const_f32(frame, index, ["Voxel Size"])?
+            let gw = s.const_f32(frame, index, ["Gradient Width"])?
+            let g = ba_core.blend_bridge.gn_volume.mesh_to_density_grid(geo, d, vs, gw, mut s.remaining)?
+            return .Ok(Value.Grid(.Some(g)))
+        }
+        "GeometryNodePointsToSDFGrid" => {
+            let geo_opt = s.geo(frame, index, ["Points"])?
+            let .Some(geo) = geo_opt else {
+                return .Ok(Value.Grid(.None))
+            }
+            let rf = s.field(frame, index, ["Radius"])?
+            let radii = s.eval_floats(geo, ba_core.blend_bridge.mesh_nodes.Domain.Point, rf)?
+            let vs = s.const_f32(frame, index, ["Voxel Size"])?
+            let g = ba_core.blend_bridge.gn_volume.points_to_sdf_grid(
+                geo.positions.view_of(),
+                radii.view_of(),
+                vs,
+                mut s.remaining,
+            )?
+            return .Ok(Value.Grid(.Some(g)))
+        }
+        "GeometryNodeGridToMesh" => {
+            let grid_opt = s.grid_input(frame, index, ["Grid"])?
+            let .Some(grid) = grid_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            let thresh = s.const_f32(frame, index, ["Threshold"])?
+            let adapt = s.const_f32(frame, index, ["Adaptivity"])?
+            let mesh = ba_core.blend_bridge.gn_volume.grid_to_mesh(grid, thresh, adapt, mut s.remaining)?
+            if mesh.positions.is_empty() {
+                return .Ok(Value.Geo(.None))
+            }
+            return nmc_done(mesh)
+        }
+        "GeometryNodeGridToPoints" => {
+            if !named(out, "Points") {
+                let k: ba_core.blend_bridge.mesh_nodes.Kind = ba_core.blend_bridge.mesh_nodes.Kind.Float
+                match socket_kind(out) {
+                    .Some(kk) => k = kk
+                    .None => k = ba_core.blend_bridge.mesh_nodes.Kind.Float
+                }
+                return nmc_field(Field.Attribute(nmc_anon(frame, node.old, out.name), k))
+            }
+            let grid_opt = s.grid_input(frame, index, ["Grid"])?
+            let .Some(grid) = grid_opt else {
+                return .Ok(Value.Geo(.None))
+            }
+            return nmc_done(ba_core.blend_bridge.gn_volume.grid_to_points(grid, anon_prefix, mut s.remaining)?)
+        }
+        "GeometryNodeSetGridBackground" => {
+            let grid_opt = s.grid_input(frame, index, ["Grid"])?
+            let .Some(grid) = grid_opt else {
+                return .Ok(Value.Grid(.None))
+            }
+            let bg = s.const_f32(frame, index, ["Background"])?
+            let upd: bool = false
+            match s.const_bool(frame, index, ["Update Inactive"]) {
+                .Ok(v) => upd = v
+                .Err(_) => upd = false
+            }
+            return .Ok(Value.Grid(.Some(ba_core.blend_bridge.gn_volume.set_grid_background(grid, bg, upd))))
+        }
+        "GeometryNodeSetGridTransform" => {
+            let mat = s.const_mat(frame, index, ["Transform"])?
+            let valid = std.f32.abs(math.Mat4.determinant(mat)) > 1.0e-12f32
+            if named(out, "Is Valid") {
+                return nmc_field(Field.Const(Scalar.Bool(valid)))
+            }
+            let grid_opt = s.grid_input(frame, index, ["Grid"])?
+            let .Some(grid) = grid_opt else {
+                return .Ok(Value.Grid(.None))
+            }
+            let g = grid.clone()
+            if valid {
+                g.transform = mat
+            }
+            return .Ok(Value.Grid(.Some(g)))
+        }
+        "GeometryNodeGridInfo" => {
+            let grid_opt = s.grid_input(frame, index, ["Grid"])?
+            if named(out, "Transform") {
+                let m: math.Mat4 = math.Mat4.IDENTITY
+                if grid_opt is .Some(g) {
+                    m = g.transform
+                } else {
+                    m = math.Mat4.IDENTITY
+                }
+                return .Ok(Value.Matrix(m))
+            }
+            let b: f32 = 0.0f32
+            if grid_opt is .Some(g) {
+                b = g.background
+            } else {
+                b = 0.0f32
+            }
+            return nmc_field(Field.Const(Scalar.Float(b)))
+        }
+        "GeometryNodeGetNamedGrid" => {
+            let geo_opt = s.geo(frame, index, ["Volume"])?
+            let name = s.text(frame, index, "Name")?
+            let remove: bool = false
+            match s.const_bool(frame, index, ["Remove"]) {
+                .Ok(v) => remove = v
+                .Err(_) => remove = false
+            }
+            if named(out, "Grid") {
+                let g: Option<ba_core.blend_bridge.gn_volume.FloatGrid> = .None
+                if geo_opt is .Some(gg) {
+                    if gg.volume is .Some(v) {
+                        g = v.get(name)
+                    }
+                }
+                return .Ok(Value.Grid(g))
+            }
+            if geo_opt is .Some(gg) {
+                if remove {
+                    let copy = gg.clone()
+                    if copy.volume is .Some(_) {
+                        let v_opt = std.mem.replace(mut copy.volume, .None)
+                        match move v_opt {
+                            .Some(v) => {
+                                let _ = v.remove(name)
+                                copy.volume = .Some(v)
+                            }
+                            .None => {}
+                        }
+                    }
+                    return nmc_done(copy)
+                }
+                return .Ok(Value.Geo(.Some(gg)))
+            }
+            return .Ok(Value.Geo(.None))
+        }
+        "GeometryNodeStoreNamedGrid" => {
+            let geo_opt = s.geo(frame, index, ["Volume"])?
+            let out_geo: ba_core.blend_bridge.mesh_nodes.Geo = ba_core.blend_bridge.mesh_nodes.Geo.default()
+            if geo_opt is .Some(g) {
+                out_geo = g.clone()
+            } else {
+                let g = ba_core.blend_bridge.mesh_nodes.Geo.default()
+                g.complete = true
+                out_geo = g
+            }
+            let name = s.text(frame, index, "Name")?
+            let grid_opt = s.grid_input(frame, index, ["Grid"])?
+            if grid_opt is .Some(grid) {
+                if !name.is_empty() {
+                    if out_geo.volume is .None {
+                        out_geo.volume = .Some(ba_core.blend_bridge.gn_volume.VolumeGeo.default())
+                    }
+                    if out_geo.volume is .Some(v_old) {
+                        let v = v_old.clone()
+                        ba_core.blend_bridge.gn_volume.VolumeGeo.insert(mut v, name, grid)
+                        out_geo.volume = .Some(v)
+                    }
+                }
+            }
+            return nmc_done(out_geo)
+        }
+        "GeometryNodeSampleGrid" => {
+            let grid_opt = s.grid_input(frame, index, ["Grid"])?
+            let position = s.field_or(frame, index, "Position", Field.Position)?
+            let interp: i32 = 1i32
+            match s.menu_input(frame, index, ["Interpolation"]) {
+                .Ok(v) => interp = v
+                .Err(_) => interp = 1i32
+            }
+            return nmc_field(Field.SampleGrid {
+                grid: grid_opt
+                interp: interp
+                position: position
+            })
+        }
+        "GeometryNodeSampleGridIndex" => {
+            let grid_opt = s.grid_input(frame, index, ["Grid"])?
+            let x = s.field(frame, index, ["X"])?
+            let y = s.field(frame, index, ["Y"])?
+            let z = s.field(frame, index, ["Z"])?
+            return nmc_field(Field.SampleGridIndex {
+                grid: grid_opt
+                x: x
+                y: y
+                z: z
+            })
+        }
+        "GeometryNodeSDFGridBoolean" => {
+            let op = node.custom1.to_i32()
+            let rcs = Vec.new<ba_core.blend_bridge.gn_volume.FloatGrid>()
+            if op == 2i32 {
+                let g1_opt = s.grid_input(frame, index, ["Grid 1"])?
+                if g1_opt is .Some(g1) {
+                    rcs.push(g1)
+                }
+            }
+            let m2_vals = s.multi_inputs(frame, index, ["Grid 2"])?
+            let vi: u64 = 0u64
+            while vi < m2_vals.len() {
+                match m2_vals[vi] {
+                    .Grid(gopt) => {
+                        if gopt is .Some(g) {
+                            rcs.push(g.clone())
+                        }
+                    }
+                    _ => {}
+                }
+                vi += 1u64
+            }
+            if rcs.is_empty() {
+                return .Ok(Value.Grid(.None))
+            }
+            let res = ba_core.blend_bridge.gn_volume.sdf_grid_boolean(op, rcs.view_of(), mut s.remaining)?
+            return .Ok(Value.Grid(.Some(res)))
+        }
+        "GeometryNodeSDFGridOffset" => {
+            let grid_opt = s.grid_input(frame, index, ["Grid"])?
+            let .Some(grid) = grid_opt else {
+                return .Ok(Value.Grid(.None))
+            }
+            let dist = s.const_f32(frame, index, ["Distance"])?
+            return .Ok(Value.Grid(.Some(ba_core.blend_bridge.gn_volume.sdf_grid_offset(grid, dist))))
+        }
+        "GeometryNodeSDFGridMean" => {
+            let grid_opt = s.grid_input(frame, index, ["Grid"])?
+            let .Some(grid) = grid_opt else {
+                return .Ok(Value.Grid(.None))
+            }
+            let w = s.const_i32(frame, index, ["Width"])?
+            let it = s.const_i32(frame, index, ["Iterations"])?
+            return .Ok(Value.Grid(.Some(ba_core.blend_bridge.gn_volume.sdf_grid_mean(grid, w, it))))
+        }
+        "GeometryNodeSDFGridMedian" => {
+            let grid_opt = s.grid_input(frame, index, ["Grid"])?
+            let .Some(grid) = grid_opt else {
+                return .Ok(Value.Grid(.None))
+            }
+            let w = s.const_i32(frame, index, ["Width"])?
+            let it = s.const_i32(frame, index, ["Iterations"])?
+            return .Ok(Value.Grid(.Some(ba_core.blend_bridge.gn_volume.sdf_grid_median(grid, w, it))))
+        }
+        "GeometryNodeSDFGridLaplacian" => {
+            let grid_opt = s.grid_input(frame, index, ["Grid"])?
+            let .Some(grid) = grid_opt else {
+                return .Ok(Value.Grid(.None))
+            }
+            let it = s.const_i32(frame, index, ["Iterations"])?
+            return .Ok(Value.Grid(.Some(ba_core.blend_bridge.gn_volume.sdf_grid_smooth(grid, it, 0u8))))
+        }
+        "GeometryNodeSDFGridMeanCurvature" => {
+            let grid_opt = s.grid_input(frame, index, ["Grid"])?
+            let .Some(grid) = grid_opt else {
+                return .Ok(Value.Grid(.None))
+            }
+            let it = s.const_i32(frame, index, ["Iterations"])?
+            return .Ok(Value.Grid(.Some(ba_core.blend_bridge.gn_volume.sdf_grid_smooth(grid, it, 1u8))))
+        }
+        "GeometryNodeSDFGridFillet" => {
+            let grid_opt = s.grid_input(frame, index, ["Grid"])?
+            let .Some(grid) = grid_opt else {
+                return .Ok(Value.Grid(.None))
+            }
+            let it = s.const_i32(frame, index, ["Iterations"])?
+            return .Ok(Value.Grid(.Some(ba_core.blend_bridge.gn_volume.sdf_grid_smooth(grid, it, 2u8))))
+        }
+        _ => return .Err(ba_core.err("unsupported node ${node.idname}"))
+    }
+}
+
+pub fn geo_normals_are_point(geo: ba_core.blend_bridge.mesh_nodes.Geo) -> bool {
+    let sharp_faces = false
+    if geo.attr("sharp_face") is .Some(attr) {
+        if attr.data is .Bool(v) {
+            let any = false
+            let i: u64 = 0u64
+            while i < v.len() {
+                if v[i] {
+                    any = true
+                    break
+                }
+                i += 1u64
+            }
+            sharp_faces = any
+        } else {
+            sharp_faces = true
+        }
+    }
+    let sharp_edges = false
+    if geo.attr("sharp_edge") is .Some(attr) {
+        if attr.data is .Bool(v) {
+            let any = false
+            let i: u64 = 0u64
+            while i < v.len() {
+                if v[i] {
+                    any = true
+                    break
+                }
+                i += 1u64
+            }
+            sharp_edges = any
+        } else {
+            sharp_edges = true
+        }
+    }
+    return !sharp_faces && !sharp_edges
+}
+
+pub fn geo_from_render(
+    mesh: ba_scene_graph.Mesh,
+    transform: Option<math.Mat4>,
+) -> Result<ba_core.blend_bridge.mesh_nodes.Geo, ba_core.Error> {
+    ba_core.ensure(!mesh.corner_normals, "unsupported corner normals target")?
+    let positions = Vec.with_capacity<[f32; 3]>(mesh.positions.len())
+    let pi: u64 = 0u64
+    while pi < mesh.positions.len() {
+        let p = mesh.positions[pi]
+        if transform is .Some(m) {
+            let v = math.Mat4.transform_point3(m, ba_core.v3_arr(p))
+            positions.push([v.x, v.y, v.z])
+        } else {
+            positions.push(p)
+        }
+        pi += 1u64
+    }
+    let corner_verts = Vec.with_capacity<i32>(mesh.indices.len() * 3u64)
+    let corner_edges = Vec.with_capacity<i32>(mesh.indices.len() * 3u64)
+    let edges = Vec.new<[i32; 2]>()
+    let edge_map = Map.new<(i32, i32), i32>()
+    let face_offsets = Vec.with_capacity<i32>(mesh.indices.len() + 1u64)
+    face_offsets.push(0i32)
+    let ti: u64 = 0u64
+    while ti < mesh.indices.len() {
+        let tri = mesh.indices[ti]
+        let t0 = tri[0u64].to_i32()
+        let t1 = tri[1u64].to_i32()
+        let t2 = tri[2u64].to_i32()
+        let arr: [i32; 3] = [t0, t1, t2]
+        corner_verts.push(t0)
+        corner_verts.push(t1)
+        corner_verts.push(t2)
+        let ci: u64 = 0u64
+        while ci < 3u64 {
+            let a = arr[ci]
+            let b = arr[(ci + 1u64) % 3u64]
+            let key: (i32, i32) = (0i32, 0i32)
+            if a < b {
+                key = (a, b)
+            } else {
+                key = (b, a)
+            }
+            let edge: i32 = 0i32
+            match edge_map.lookup(key) {
+                .Some(e) => edge = e
+                .None => {
+                    edge = edges.len().to_i32()
+                    edges.push([key.0, key.1])
+                    edge_map.insert(key, edge)
+                }
+            }
+            corner_edges.push(edge)
+            ci += 1u64
+        }
+        face_offsets.push(corner_verts.len().to_i32())
+        ti += 1u64
+    }
+    return .Ok(ba_core.blend_bridge.mesh_nodes.Geo {
+        positions: positions
+        edges: edges
+        corner_verts: corner_verts
+        corner_edges: corner_edges
+        face_offsets: face_offsets
+        ..ba_core.blend_bridge.mesh_nodes.Geo.default()
+    })
+}
+
+pub fn captured(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    name: str,
+    domain: ba_core.blend_bridge.mesh_nodes.Domain,
+    kind: ba_core.blend_bridge.mesh_nodes.Kind,
+    constant: bool,
+    full: bool,
+    evaluated: ba_core.blend_bridge.mesh_nodes.Storage,
+) -> ba_core.blend_bridge.mesh_nodes.Storage {
+    if !full {
+        return ba_core.blend_bridge.mesh_nodes.Storage.Array
+    }
+    if constant {
+        return ba_core.blend_bridge.mesh_nodes.Storage.Single
+    }
+    if evaluated == ba_core.blend_bridge.mesh_nodes.Storage.Array {
+        return ba_core.blend_bridge.mesh_nodes.Storage.Array
+    }
+    if geo.attr(name) is .Some(attr) {
+        if attr.domain == domain && attr.data.kind() == kind {
+            if attr.storage == ba_core.blend_bridge.mesh_nodes.Storage.Unsure {
+                return ba_core.blend_bridge.mesh_nodes.Storage.Unsure
+            }
+            return evaluated
+        }
+        return ba_core.blend_bridge.mesh_nodes.Storage.Array
+    }
+    if geo.complete {
+        return ba_core.blend_bridge.mesh_nodes.Storage.Array
+    }
+    return ba_core.blend_bridge.mesh_nodes.Storage.Unsure
+}
+
+pub fn select(
+    selection: [bool],
+    new_data: ba_core.blend_bridge.mesh_nodes.Data,
+    old_data: ba_core.blend_bridge.mesh_nodes.Data,
+) -> ba_core.blend_bridge.mesh_nodes.Data {
+    match new_data {
+        .Bool(n) => {
+            if old_data is .Bool(o) {
+                let out = Vec.with_capacity<bool>(selection.len())
+                let i: u64 = 0u64
+                while i < selection.len() {
+                    if selection[i] {
+                        out.push(n[i])
+                    } else {
+                        out.push(o[i])
+                    }
+                    i += 1u64
+                }
+                return ba_core.blend_bridge.mesh_nodes.Data.Bool(out)
+            }
+            assert false
+            return ba_core.blend_bridge.mesh_nodes.Data.Bool(Vec.new<bool>())
+        }
+        .Int(n) => {
+            if old_data is .Int(o) {
+                let out = Vec.with_capacity<i32>(selection.len())
+                let i: u64 = 0u64
+                while i < selection.len() {
+                    if selection[i] {
+                        out.push(n[i])
+                    } else {
+                        out.push(o[i])
+                    }
+                    i += 1u64
+                }
+                return ba_core.blend_bridge.mesh_nodes.Data.Int(out)
+            }
+            assert false
+            return ba_core.blend_bridge.mesh_nodes.Data.Int(Vec.new<i32>())
+        }
+        .Float(n) => {
+            if old_data is .Float(o) {
+                let out = Vec.with_capacity<f32>(selection.len())
+                let i: u64 = 0u64
+                while i < selection.len() {
+                    if selection[i] {
+                        out.push(n[i])
+                    } else {
+                        out.push(o[i])
+                    }
+                    i += 1u64
+                }
+                return ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+            }
+            assert false
+            return ba_core.blend_bridge.mesh_nodes.Data.Float(Vec.new<f32>())
+        }
+        .Vector(n) => {
+            if old_data is .Vector(o) {
+                let out = Vec.with_capacity<[f32; 3]>(selection.len())
+                let i: u64 = 0u64
+                while i < selection.len() {
+                    if selection[i] {
+                        out.push(n[i])
+                    } else {
+                        out.push(o[i])
+                    }
+                    i += 1u64
+                }
+                return ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+            }
+            assert false
+            return ba_core.blend_bridge.mesh_nodes.Data.Vector(Vec.new<[f32; 3]>())
+        }
+        .Color(n) => {
+            if old_data is .Color(o) {
+                let out = Vec.with_capacity<[f32; 4]>(selection.len())
+                let i: u64 = 0u64
+                while i < selection.len() {
+                    if selection[i] {
+                        out.push(n[i])
+                    } else {
+                        out.push(o[i])
+                    }
+                    i += 1u64
+                }
+                return ba_core.blend_bridge.mesh_nodes.Data.Color(out)
+            }
+            assert false
+            return ba_core.blend_bridge.mesh_nodes.Data.Color(Vec.new<[f32; 4]>())
+        }
+    }
+}
+
+pub fn saved_frame(file: ba_blend.Blend) -> Result<f32, ba_core.Error> {
+    let globs = file.ids("GLOB")
+    let scenes = file.ids("SC")
+    let scene_opt: Option<ba_blend.Value> = .None
+    if globs.len() > 0u64 {
+        let g = globs[0u64]
+        if g.follow("curscene") is .Some(cs) {
+            if cs.ty_eq("Scene") {
+                scene_opt = .Some(cs)
+            }
+        }
+    }
+    if scene_opt is .None && scenes.len() > 0u64 {
+        scene_opt = .Some(scenes[0u64])
+    }
+    let .Some(scene) = scene_opt else {
+        return .Err(ba_core.err("missing scene"))
+    }
+    return .Ok(scene.int("r.cfra").to_i32().to_f32() + scene.float("r.subframe"))
+}
+
+priv fn nmc_modifier_group(file: ba_blend.Blend, modifier: u64) -> Option<u64> {
+    let .Some(v) = file.get(modifier) else {
+        return .None
+    }
+    let group = v.ptr("node_group")
+    if group != 0u64 {
+        return .Some(group)
+    }
+    return .None
+}
+
+priv fn nmc_mesh_materials(file: ba_blend.Blend, mesh: u64) -> Result<Vec<u64>, ba_core.Error> {
+    let .Some(value) = file.get(mesh) else {
+        return .Err(ba_core.err("missing mesh data"))
+    }
+    if !value.ty_eq("Mesh") {
+        return .Err(ba_core.err("missing mesh data"))
+    }
+    let totcol = value.int("totcol")
+    if totcol < 0i64 {
+        return .Err(ba_core.err("material slot count"))
+    }
+    let count = totcol.to_u64()
+    let materials = value.pointers("mat")
+    if materials.len() < count {
+        return .Err(ba_core.err("truncated material slots"))
+    }
+    materials.truncate(count)
+    return .Ok(materials)
+}
+
+pub fn slot_materials(data: [u64], object: [(bool, u64)]) -> Vec<u64> {
+    let n1 = data.len()
+    let n2 = object.len()
+    let n = if n1 > n2 { n1 } else { n2 }
+    let out = Vec.with_capacity<u64>(n)
+    let slot: u64 = 0u64
+    while slot < n {
+        let got = false
+        let local_mat = 0u64
+        if slot < object.len() {
+            let entry = object[slot]
+            if entry.0 && entry.1 != 0u64 {
+                local_mat = entry.1
+                got = true
+            }
+        }
+        if got {
+            out.push(local_mat)
+        } else if slot < data.len() {
+            out.push(data[slot])
+        } else {
+            out.push(0u64)
+        }
+        slot += 1u64
+    }
+    return out
+}
+
+pub enum Input {
+    Mesh(ba_blend.Mesh, Option<ba_blend.Mesh>)
+    Geo(ba_core.blend_bridge.mesh_nodes.Geo)
+}
+
+priv fn nmc_evaluate_run(
+    file: ba_blend.Blend,
+    group: u64,
+    input: Input,
+    mut remaining: u64,
+    context: Option<NodesContext>,
+    self_object: u64,
+) -> Result<ba_core.blend_bridge.mesh_nodes.Geo, ba_core.Error> needs { ba_core.CoreOs, std.sys.Fs } {
+    let input_geo: ba_core.blend_bridge.mesh_nodes.Geo = ba_core.blend_bridge.mesh_nodes.Geo.default()
+    match input {
+        .Mesh(mesh, stored) => {
+            let authored = stored.is_none()
+            let materials = nmc_mesh_materials(file, mesh.old)?
+            if stored is .Some(stored_mesh) {
+                let ga = ba_core.lift_blend(file.generic_attributes(stored_mesh))?
+                let attrs = ga.0
+                let last = if materials.len() > 0u64 { materials.len() - 1u64 } else { 0u64 }
+                let ai: u64 = 0u64
+                while ai < attrs.len() {
+                    let attr = attrs[ai]
+                    if attr.name == "material_index" {
+                        match attr.values {
+                            .Int { values: vals } => {
+                                let vi: u64 = 0u64
+                                while vi < vals.len() {
+                                    let index = vals[vi]
+                                    if index < 0i32 {
+                                        return .Err(ba_core.err("unsupported input material slots"))
+                                    }
+                                    if index.to_u64() > last {
+                                        return .Err(ba_core.err("unsupported input material slots"))
+                                    }
+                                    vi += 1u64
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    ai += 1u64
+                }
+            }
+            let maxmat = if materials.len() > 0u64 { materials.len() } else { 1u64 }
+            let mi: u64 = 0u64
+            while mi < mesh.material_indices.len() {
+                let index = mesh.material_indices[mi]
+                if index < 0i32 {
+                    return .Err(ba_core.err("unsupported input material slots"))
+                }
+                if index.to_u64() >= maxmat {
+                    return .Err(ba_core.err("unsupported input material slots"))
+                }
+                mi += 1u64
+            }
+            let geo = ba_core.blend_bridge.mesh_nodes.Geo.from_mesh(
+                file,
+                mesh,
+                materials.view_of(),
+                authored,
+            )?
+            geo.source = true
+            input_geo = geo
+        }
+        .Geo(g) => input_geo = g.clone()
+    }
+    return evaluate_group_in(
+        file,
+        .None,
+        group,
+        input_geo,
+        mut remaining,
+        context,
+        self_object,
+    )
+}
+
+pub fn evaluate(
+    file: ba_blend.Blend,
+    modifier: u64,
+    input: Input,
+    mut remaining: u64,
+    context: Option<NodesContext>,
+    self_object: u64,
+) -> Option<Result<ba_core.blend_bridge.mesh_nodes.Geo, ba_core.Error>> needs { ba_core.CoreOs, std.sys.Fs } {
+    let .Some(group) = nmc_modifier_group(file, modifier) else {
+        return .None
+    }
+    return .Some(nmc_evaluate_run(
+        file,
+        group,
+        input,
+        mut remaining,
+        context,
+        self_object,
+    ))
+}
+
+pub fn evaluate_group(
+    file: ba_blend.Blend,
+    synthetic: Option<Synthetic>,
+    group: u64,
+    input: ba_core.blend_bridge.mesh_nodes.Geo,
+    mut remaining: u64,
+) -> Result<ba_core.blend_bridge.mesh_nodes.Geo, ba_core.Error> needs { ba_core.CoreOs, std.sys.Fs } {
+    return evaluate_group_in(file, synthetic, group, input, mut remaining, .None, 0u64)
+}
+
+pub fn evaluate_group_in(
+    file: ba_blend.Blend,
+    synthetic: Option<Synthetic>,
+    group: u64,
+    input: ba_core.blend_bridge.mesh_nodes.Geo,
+    mut remaining: u64,
+    context: Option<NodesContext>,
+    self_object: u64,
+) -> Result<ba_core.blend_bridge.mesh_nodes.Geo, ba_core.Error> needs { ba_core.CoreOs, std.sys.Fs } {
+    ba_core.blend_bridge.eval.charge(mut remaining, input.size())?
+    let timing: ba_core.blend_bridge.gn_zones.SceneTiming = match context {
+        .Some(c) => match c.timing_override {
+            .Some(t) => t
+            .None => ba_core.blend_bridge.gn_zones.SceneTiming.from_blend(file)
+        }
+        .None => ba_core.blend_bridge.gn_zones.SceneTiming.from_blend(file)
+    }
+    let interp = Interp {
+        file: file
+        trees: Map.new<u64, Tree>()
+        frames: Vec.new<Frame>()
+        frame_count: 0u64
+        memo: Map.new<(u64, u64), Value>()
+        visiting: Set.new<(u64, u64)>()
+        input: .Some(input.clone())
+        remaining: remaining
+        normals: Normals.default()
+        heights: Map.new<u64, (u64, bool, Field)>()
+        missing: Vec.new<(u64, u64, u64)>()
+        synthetic: synthetic.clone()
+        context: context.clone()
+        self_object: self_object
+        timing: timing
+    }
+    let tree = interp.tree(group)?
+    let output_opt = tree.output
+    let .Some(output) = output_opt else {
+        return .Err(ba_core.err("group without output"))
+    }
+    let node = tree.nodes[output].clone()
+    ba_core.ensure((node.flag & NODE_MUTED) == 0i32, "unsupported modifier outputs")?
+    let ji: u64 = 1u64
+    while ji < node.inputs.len() {
+        if node.inputs[ji].idname != "NodeSocketVirtual" {
+            return .Err(ba_core.err("unsupported modifier outputs"))
+        }
+        ji += 1u64
+    }
+    let sock_opt: Option<ba_blend.Socket> = if node.inputs.len() > 0u64 {
+        let s0 = node.inputs[0u64].clone()
+        if is_geometry(s0) {
+            .Some(s0)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some(socket) = sock_opt else {
+        return .Err(ba_core.err("group output without geometry"))
+    }
+    interp.frames.push(Frame {
+        id: 0u64
+        depth: 0u64
+        tree: tree.clone()
+        parent: .None
+        zone: .None
+    })
+    let res = interp.drive_input(0u64, output, socket)?
+    let .Geo(geo_opt) = res else {
+        return .Err(ba_core.err("group output without geometry"))
+    }
+    let geo: ba_core.blend_bridge.mesh_nodes.Geo = ba_core.blend_bridge.mesh_nodes.Geo.default()
+    match geo_opt {
+        .Some(g) => geo = g
+        .None => geo = ba_core.blend_bridge.mesh_nodes.Geo.default()
+    }
+    let kept = Vec.new<ba_core.blend_bridge.mesh_nodes.Attr>()
+    let ai: u64 = 0u64
+    while ai < geo.attrs.len() {
+        let attr = geo.attrs[ai].clone()
+        if !attr.name.starts_with(".anon.") {
+            kept.push(attr)
+        }
+        ai += 1u64
+    }
+    geo.attrs = kept
+    remaining = ba_core.sat_add_u64(interp.remaining, interp.normals.charged)
+    return .Ok(geo)
+}
+
+pub fn lower(
+    file: ba_blend.Blend,
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    object: ba_blend.Object,
+    source: ba_blend.Mesh,
+) -> Result<ba_blend.Mesh, ba_core.Error> {
+    let slots = Vec.with_capacity<u64>(object.material_slots.len())
+    let si: u64 = 0u64
+    while si < object.material_slots.len() {
+        slots.push(object.material_slots[si].material)
+        si += 1u64
+    }
+    let own_opt: Option<u64> = .None
+    if file.get(object.old) is .Some(value) {
+        let totcol = value.int("totcol")
+        if totcol >= 0i64 {
+            let count = totcol.to_u64()
+            if count <= object.material_slots.len() {
+                own_opt = .Some(count)
+            }
+        }
+    }
+    let .Some(own) = own_opt else {
+        return .Err(ba_core.err("object material slots"))
+    }
+    let own_pairs = Vec.with_capacity<(bool, u64)>(own)
+    let oi: u64 = 0u64
+    while oi < own {
+        let slot = object.material_slots[oi]
+        own_pairs.push((slot.linked_to_object, slot.material))
+        oi += 1u64
+    }
+    let gmats = slot_materials(geo.materials.view_of(), own_pairs.view_of())
+    let mesh = geo.to_mesh(gmats.view_of(), slots.view_of())?
+    mesh.old = source.old
+    mesh.name = source.name.clone()
+    let missing_other = false
+    let fi: u64 = 0u64
+    while fi < source.float2_attributes.len() {
+        if source.float2_attributes[fi].domain == ba_blend.MeshDomain.Other {
+            missing_other = true
+            break
+        }
+        fi += 1u64
+    }
+    if !missing_other {
+        let ci: u64 = 0u64
+        while ci < source.colors.len() {
+            if source.colors[ci].domain == ba_blend.MeshDomain.Other {
+                missing_other = true
+                break
+            }
+            ci += 1u64
+        }
+    }
+    if missing_other {
+        ba_core.ensure(geo.source, "unsupported attribute propagation")?
+        ba_core.ensure(
+            mesh.positions.len() == source.positions.len(),
+            "unsupported attribute propagation",
+        )?
+        ba_core.ensure(mesh.corner_verts == source.corner_verts, "unsupported attribute propagation")?
+        ba_core.ensure(mesh.face_offsets == source.face_offsets, "unsupported attribute propagation")?
+        mesh.uvs = source.uvs.clone()
+        mesh.uv_maps = source.uv_maps.clone()
+        mesh.float2_attributes = source.float2_attributes.clone()
+        mesh.colors = source.colors.clone()
+    }
+    return .Ok(mesh)
+}
+
+priv fn nmc_push_mat(mut out: Vec<u64>, id: u64) {
+    if !out.contains(id) {
+        out.push(id)
+    }
+}
+
+pub fn materials(file: ba_blend.Blend, modifier: u64) -> Option<Vec<u64>> {
+    let .Some(group0) = nmc_modifier_group(file, modifier) else {
+        return .None
+    }
+    let pending = Vec.new<u64>()
+    pending.push(group0)
+    let seen = Set.new<u64>()
+    let seen_objects = Set.new<u64>()
+    let out = Vec.new<u64>()
+    while pending.len() > 0u64 {
+        if pending.len() == 0u64 {
+            break
+        }
+        let old = pending.pop() ?? 0u64
+        if !seen.insert(old) {
+            continue
+        }
+        let group_opt = file.get(old)
+        let .Some(group_val) = group_opt else {
+            return .None
+        }
+        if !group_val.ty_eq("bNodeTree") {
+            return .None
+        }
+        let tree = ba_blend.NodeTree.from_value(group_val)
+        if tree.tree_type != 3i32 {
+            return .None
+        }
+        let ni: u64 = 0u64
+        while ni < tree.nodes.len() {
+            let node = tree.nodes[ni].clone()
+            let supported = false
+            let su: u64 = 0u64
+            while su < SUPPORTED.len() {
+                if SUPPORTED[su] == node.idname {
+                    supported = true
+                    break
+                }
+                su += 1u64
+            }
+            if !supported {
+                return .None
+            }
+            let visit = false
+            if node.idname == "GeometryNodeGroup" {
+                if node.id != 0u64 {
+                    pending.push(node.id)
+                }
+                visit = true
+            } else if node.idname == "GeometryNodeSetMaterial"
+                || node.idname == "GeometryNodeObjectInfo"
+                || node.idname == "GeometryNodeSwitch"
+                || node.idname == "GeometryNodeIndexSwitch"
+                || node.idname == "GeometryNodeMenuSwitch"
+            {
+                visit = true
+            }
+            if !visit {
+                ni += 1u64
+                continue
+            }
+            let hs: u64 = 0u64
+            while hs < node.inputs.len() {
+                let socket = node.inputs[hs]
+                match socket.default {
+                    .Material(id) => {
+                        if id != 0u64 {
+                            nmc_push_mat(mut out, id)
+                        }
+                    }
+                    .Object(obj_id) => {
+                        if obj_id != 0u64 && seen_objects.insert(obj_id) {
+                            let target_opt = file.get(obj_id)
+                            if target_opt is .Some(target) {
+                                if target.ty_eq("Object") && target.int("type") == 1i64 {
+                                    nmc_push_mat(mut out, 0u64)
+                                    let mats = target.pointers("mat")
+                                    let mi: u64 = 0u64
+                                    while mi < mats.len() {
+                                        if mats[mi] != 0u64 {
+                                            nmc_push_mat(mut out, mats[mi])
+                                        }
+                                        mi += 1u64
+                                    }
+                                    if target.follow("data") is .Some(data) {
+                                        let dm = data.pointers("mat")
+                                        let di: u64 = 0u64
+                                        while di < dm.len() {
+                                            if dm[di] != 0u64 {
+                                                nmc_push_mat(mut out, dm[di])
+                                            }
+                                            di += 1u64
+                                        }
+                                    }
+                                    let mods = target.list("modifiers")
+                                    let moi: u64 = 0u64
+                                    while moi < mods.len() {
+                                        let ng = mods[moi].ptr("node_group")
+                                        if ng != 0u64 {
+                                            pending.push(ng)
+                                        }
+                                        moi += 1u64
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                hs += 1u64
+            }
+            ni += 1u64
+        }
+    }
+    return .Some(out)
+}

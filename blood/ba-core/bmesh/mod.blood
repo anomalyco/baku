@@ -1,0 +1,691 @@
+/// Indexed polygon editing for `mesh.bmesh_ops`. The caller admits operations
+/// against ba-spec. Edges retain input order; newly created edges follow
+/// first loop use. Seams live on corners, not on shared positions.
+namespace ba_core.bmesh
+
+/// An ordered pair of vertex indices, matching Rust's sorted `Edge` key.
+pub fn key(a: u64, b: u64) -> ba_core.U64Pair {
+    ba_core.U64Pair.ordered(a, b)
+}
+
+@derive(Copy, Eq)
+pub struct Corner {
+    pub vertex: u64 = 0u64
+    pub uv: math.Vec2 = math.Vec2.ZERO
+}
+
+@derive(Eq)
+pub struct Face {
+    pub corners: Vec<Corner> = []
+    pub material: u32 = 0u32
+    pub smooth: bool = false
+}
+
+@derive(Eq)
+pub struct Mesh {
+    pub positions: Vec<math.Vec3> = []
+    /// Includes loose edges. Omitted polygon edges are inferred at entry.
+    pub edges: Vec<[u64; 2]> = []
+    pub faces: Vec<Face> = []
+    /// Preserved & interpolated CustomData/AttributeStorage layers, vertex groups, and shape keys.
+    pub attrs: MeshAttrs = MeshAttrs {}
+}
+
+impl Default for Mesh {
+    fn default() -> Mesh {
+        Mesh {}
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Domain {
+    Vert,
+    Edge,
+    Face,
+}
+
+pub struct Selection {
+    pub domain: Domain,
+    pub ids: std.BTreeSet<u64>,
+}
+
+priv fn bmm_domain_rank(d: Domain) -> u64 {
+    match d {
+        .Vert => 0u64,
+        .Edge => 1u64,
+        .Face => 2u64,
+    }
+}
+
+priv fn bmm_need_u64(o: Option<u64>, msg: str) -> Result<u64, ba_core.Error> {
+    match o {
+        .Some(v) => .Ok(v),
+        .None => .Err(ba_core.err(msg)),
+    }
+}
+
+priv fn bmm_op_display(op: std.json.Value) -> str {
+    match ba_core.j_get(op, "op") {
+        .Some(v) => ba_core.j_encode(v),
+        .None => "null",
+    }
+}
+
+pub fn Face.new(vertices: [u64]) -> Face {
+    let corners: Vec<Corner> = Vec.with_capacity(vertices.len())
+    for v in vertices {
+        corners.push(Corner { vertex: v, uv: math.Vec2.ZERO })
+    }
+    return Face { corners: corners, material: 0u32, smooth: false }
+}
+
+pub fn Face.child(f: Face, corners: [Corner]) -> Face {
+    let cs: Vec<Corner> = Vec.with_capacity(corners.len())
+    for c in corners {
+        cs.push(c)
+    }
+    return Face { corners: cs, material: f.material, smooth: f.smooth }
+}
+
+pub fn Face.pairs(f: Face) -> Vec<(Corner, Corner)> {
+    let n: u64 = f.corners.len()
+    let out: Vec<(Corner, Corner)> = Vec.with_capacity(n)
+    if n == 0u64 {
+        return out
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let a: Corner = f.corners[i]
+        let b: Corner = f.corners[(i + 1u64) % n]
+        out.push((a, b))
+        i = i + 1u64
+    }
+    return out
+}
+
+pub fn Face.area(f: Face, p: [math.Vec3]) -> math.Vec3 {
+    let origin: math.Vec3 = p[f.corners[0u64].vertex]
+    let n: u64 = f.corners.len()
+    let sum: math.Vec3 = math.Vec3.ZERO
+    let i: u64 = 0u64
+    while i < n {
+        let a: Corner = f.corners[i]
+        let b: Corner = f.corners[(i + 1u64) % n]
+        let da: math.Vec3 = p[a.vertex].sub(origin)
+        let db: math.Vec3 = p[b.vertex].sub(origin)
+        sum = sum.add(math.Vec3.cross(da, db))
+        i = i + 1u64
+    }
+    return sum
+}
+
+pub fn number(op: std.json.Value, name: str, default: f32) -> f32 {
+    match ba_core.j_get_f64(op, name) {
+        .Some(x) => x.to_f32(),
+        .None => default,
+    }
+}
+
+pub fn vector(op: std.json.Value, name: str, default: math.Vec3) -> Result<math.Vec3, ba_core.Error> {
+    let v: std.json.Value = match ba_core.j_get(op, name) {
+        .Some(x) => x,
+        .None => return .Ok(default),
+    }
+    if name == "scale" {
+        match v.as_f64() {
+            .Some(x) => return .Ok(math.Vec3.splat(x.to_f32())),
+            .None => {}
+        }
+    }
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 {
+                return .Err(ba_core.err("invalid vector"))
+            }
+            let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            let i: u64 = 0u64
+            while i < 3u64 {
+                let el = items[i]
+                match el.as_f64() {
+                    .Some(x) => {
+                        out[i] = x.to_f32()
+                    }
+                    .None => return .Err(ba_core.err("invalid vector")),
+                }
+                i = i + 1u64
+            }
+            return .Ok(math.Vec3.new(out[0u64], out[1u64], out[2u64]))
+        }
+        _ => return .Err(ba_core.err("invalid vector")),
+    }
+}
+
+// The command validator also accepts integral JS numbers (e.g. 2.0).
+pub fn integer(value: std.json.Value) -> Result<i64, ba_core.Error> {
+    match value.as_i64() {
+        .Some(n) => return .Ok(n),
+        .None => {}
+    }
+    let n: f64 = match value.as_f64() {
+        .Some(x) => x,
+        .None => return .Err(ba_core.err("expected integer")),
+    }
+    let lo: f64 = -9223372036854775808.0f64
+    let hi: f64 = 9223372036854775808.0f64
+    if !(std.f64.fract(n) == 0.0f64 && n >= lo && n < hi) {
+        return .Err(ba_core.err("invalid integer"))
+    }
+    return .Ok(n.to_i64())
+}
+
+pub fn seed(op: std.json.Value) -> Result<u32, ba_core.Error> {
+    match ba_core.j_get(op, "seed") {
+        .Some(v) => {
+            let n: i64 = integer(v)?
+            return .Ok(n.to_u32())
+        }
+        .None => return .Ok(0u32),
+    }
+}
+
+pub fn count(op: std.json.Value, name: str, default: u64, max: u64) -> Result<u64, ba_core.Error> {
+    let n: i64 = match ba_core.j_get(op, name) {
+        .Some(v) => integer(v)?,
+        .None => default.to_i64(),
+    }
+    let max_i: i64 = max.to_i64()
+    if !(n >= 1i64 && n <= max_i) {
+        return .Err(ba_core.err("invalid ${name}"))
+    }
+    return .Ok(n.to_u64())
+}
+
+pub fn positive_count(op: std.json.Value, name: str, default: u64) -> Result<u64, ba_core.Error> {
+    let n: i64 = match ba_core.j_get(op, name) {
+        .Some(v) => integer(v)?,
+        .None => default.to_i64(),
+    }
+    if n < 1i64 {
+        return .Err(ba_core.err("invalid ${name}"))
+    }
+    return .Ok(n.to_u64())
+}
+
+pub fn flag(op: std.json.Value, name: str, default: bool) -> bool {
+    match ba_core.j_get_bool(op, name) {
+        .Some(b) => b,
+        .None => default,
+    }
+}
+
+pub fn Mesh.apply(mesh: Mesh, ops: [std.json.Value]) -> Result<Mesh, ba_core.Error> {
+    if ops.is_empty() {
+        return .Err(ba_core.err("expected at least one mesh operation"))
+    }
+    let out: Mesh = mesh.clone()
+    out.validate()?
+    let empty: std.BTreeSet<ba_core.U64Pair> = std.BTreeSet.new<ba_core.U64Pair>()
+    out.rebuild(empty)
+    let i: u64 = 0u64
+    while i < ops.len() {
+        let op = ops[i]
+        let step_res: Result<(), ba_core.Error> = match out.step(op) {
+            .Ok(_) => out.validate(),
+            .Err(e) => .Err(e),
+        }
+        match step_res {
+            .Ok(_) => {}
+            .Err(e) => return .Err(ba_core.ctx(e, "ops[${i}] ${bmm_op_display(op)}")),
+        }
+        i = i + 1u64
+    }
+    return .Ok(out)
+}
+
+pub fn Mesh.validate(mesh: Mesh) -> Result<(), ba_core.Error> {
+    let n: u64 = mesh.positions.len()
+    let max: u64 = 2147483647u64
+    let corners: u64 = 0u64
+    for f in mesh.faces {
+        let len: u64 = f.corners.len()
+        corners = match ba_core.checked_add_u64(corners, len) {
+            .Some(v) => v,
+            .None => return .Err(ba_core.err("mesh corner count overflow")),
+        }
+    }
+    if !(n <= max && mesh.faces.len() <= max && mesh.edges.len() <= max && corners <= max) {
+        return .Err(ba_core.err("mesh exceeds 32-bit index range"))
+    }
+    for p in mesh.positions {
+        if !math.Vec3.is_finite(p) {
+            return .Err(ba_core.err("nonfinite position"))
+        }
+    }
+    let edges: std.BTreeSet<ba_core.U64Pair> = std.BTreeSet.new<ba_core.U64Pair>()
+    for e in mesh.edges {
+        let a: u64 = e[0u64]
+        let b: u64 = e[1u64]
+        if !(a < n && b < n && a != b) {
+            return .Err(ba_core.err("invalid or duplicate edge"))
+        }
+        if !edges.insert(key(a, b)) {
+            return .Err(ba_core.err("invalid or duplicate edge"))
+        }
+    }
+    for f in mesh.faces {
+        if f.corners.len() < 3u64 {
+            return .Err(ba_core.err("invalid face"))
+        }
+        let used: std.BTreeSet<u64> = std.BTreeSet.new<u64>()
+        for c in f.corners {
+            if !(c.vertex < n) {
+                return .Err(ba_core.err("invalid face"))
+            }
+            if !used.insert(c.vertex) {
+                return .Err(ba_core.err("invalid face"))
+            }
+            if !math.Vec2.is_finite(c.uv) {
+                return .Err(ba_core.err("invalid face"))
+            }
+        }
+    }
+    return .Ok(())
+}
+
+pub fn Mesh.face_edges(mesh: Mesh) -> std.BTreeSet<ba_core.U64Pair> {
+    let out: std.BTreeSet<ba_core.U64Pair> = std.BTreeSet.new<ba_core.U64Pair>()
+    for f in mesh.faces {
+        let n: u64 = f.corners.len()
+        if n == 0u64 {
+            continue
+        }
+        let i: u64 = 0u64
+        while i < n {
+            let a: Corner = f.corners[i]
+            let b: Corner = f.corners[(i + 1u64) % n]
+            out.insert(key(a.vertex, b.vertex))
+            i = i + 1u64
+        }
+    }
+    return out
+}
+
+pub fn Mesh.rebuild(mut mesh: Mesh, old: std.BTreeSet<ba_core.U64Pair>) {
+    let now: std.BTreeSet<ba_core.U64Pair> = mesh.face_edges()
+    let seen: std.BTreeSet<ba_core.U64Pair> = std.BTreeSet.new<ba_core.U64Pair>()
+    let kept: Vec<[u64; 2]> = Vec.with_capacity(mesh.edges.len())
+    let ei: u64 = 0u64
+    while ei < mesh.edges.len() {
+        let e: [u64; 2] = mesh.edges[ei]
+        let k: ba_core.U64Pair = key(e[0u64], e[1u64])
+        if (!old.contains(k) || now.contains(k)) && seen.insert(k) {
+            kept.push(e)
+        }
+        ei = ei + 1u64
+    }
+    mesh.edges = kept
+    let fi: u64 = 0u64
+    while fi < mesh.faces.len() {
+        let n: u64 = mesh.faces[fi].corners.len()
+        if n == 0u64 {
+            fi = fi + 1u64
+            continue
+        }
+        let j: u64 = 0u64
+        while j < n {
+            let a: Corner = mesh.faces[fi].corners[j]
+            let b: Corner = mesh.faces[fi].corners[(j + 1u64) % n]
+            let k: ba_core.U64Pair = key(a.vertex, b.vertex)
+            if seen.insert(k) {
+                mesh.edges.push([a.vertex, b.vertex])
+            }
+            j = j + 1u64
+        }
+        fi = fi + 1u64
+    }
+}
+
+pub fn Mesh.add_copy(mut mesh: Mesh, src: u64, p: math.Vec3) -> u64 {
+    mesh.positions.push(p)
+    mesh.attrs.push_vert_copy(src)
+    return mesh.positions.len() - 1u64
+}
+
+pub fn Mesh.add_lerp(mut mesh: Mesh, a: u64, b: u64, t: f32, p: math.Vec3) -> u64 {
+    mesh.positions.push(p)
+    mesh.attrs.push_vert_lerp(a, b, t)
+    return mesh.positions.len() - 1u64
+}
+
+pub fn Mesh.add_bary(mut mesh: Mesh, sources: [(u64, f32)], p: math.Vec3) -> u64 {
+    mesh.positions.push(p)
+    mesh.attrs.push_vert_bary(sources)
+    return mesh.positions.len() - 1u64
+}
+
+pub fn Mesh.select(mesh: Mesh, op: std.json.Value, want: Domain) -> Result<Selection, ba_core.Error> {
+    let domain: Domain = want
+    let list_items: Option<Vec<std.json.Value>> = .None
+    match ba_core.j_get(op, "selection") {
+        .None => {}
+        .Some(sel) => {
+            let is_all: bool = match sel {
+                .Str { value } => value == "all",
+                _ => false,
+            }
+            if !is_all {
+                if !std.json.Value.is_object(sel) {
+                    return .Err(ba_core.err("invalid selection"))
+                }
+                let keys: Vec<str> = ba_core.j_keys(sel)
+                if keys.len() != 1u64 {
+                    return .Err(ba_core.err("one selection domain required"))
+                }
+                let kind: str = keys[0u64].clone()
+                domain = match kind {
+                    "verts" => Domain.Vert,
+                    "edges" => Domain.Edge,
+                    "faces" => Domain.Face,
+                    "indices" => want,
+                    _ => return .Err(ba_core.err("invalid domain")),
+                }
+                let entries: Vec<(str, std.json.Value)> = ba_core.j_as_entries(sel)
+                let vals: std.json.Value = entries[0u64].1.clone()
+                if !std.json.Value.is_array(vals) {
+                    return .Err(ba_core.err("selection indices"))
+                }
+                list_items = .Some(ba_core.j_as_vec(vals))
+            }
+        }
+    }
+    let n: u64 = match domain {
+        .Vert => mesh.positions.len(),
+        .Edge => mesh.edges.len(),
+        .Face => mesh.faces.len(),
+    }
+    let ids: std.BTreeSet<u64> = std.BTreeSet.new<u64>()
+    match list_items {
+        .Some(items) => {
+            let k: u64 = 0u64
+            while k < items.len() {
+                let id = items[k]
+                let idx_i: i64 = integer(id)?
+                let i: u64 = if idx_i < 0i64 {
+                    return .Err(ba_core.err("negative selection index"))
+                } else {
+                    idx_i.to_u64()
+                }
+                if i >= n {
+                    return .Err(ba_core.err("index ${i} outside 0..${n}"))
+                }
+                ids.insert(i)
+                k = k + 1u64
+            }
+        }
+        .None => {
+            let k: u64 = 0u64
+            while k < n {
+                ids.insert(k)
+                k = k + 1u64
+            }
+        }
+    }
+    let is_extrude: bool = match ba_core.j_get_str(op, "op") {
+        .Some(v) => v == "extrude",
+        .None => false,
+    }
+    if is_extrude {
+        return .Ok(Selection { domain: domain, ids: ids })
+    }
+    if bmm_domain_rank(domain) < bmm_domain_rank(want) {
+        return .Err(ba_core.err("selection cannot map upward"))
+    }
+    if domain == Domain.Face && want != domain {
+        let edges: std.BTreeSet<ba_core.U64Pair> = mesh.face_edges_for(ids)
+        let new_ids: std.BTreeSet<u64> = std.BTreeSet.new<u64>()
+        let ei: u64 = 0u64
+        while ei < mesh.edges.len() {
+            let e: [u64; 2] = mesh.edges[ei]
+            if edges.contains(key(e[0u64], e[1u64])) {
+                new_ids.insert(ei)
+            }
+            ei = ei + 1u64
+        }
+        ids = new_ids
+        domain = Domain.Edge
+    }
+    if domain == Domain.Edge && want == Domain.Vert {
+        let new_ids: std.BTreeSet<u64> = std.BTreeSet.new<u64>()
+        let id_list: Vec<u64> = ids.to_vec_cloned()
+        for id in id_list {
+            let e: [u64; 2] = mesh.edges[id]
+            new_ids.insert(e[0u64])
+            new_ids.insert(e[1u64])
+        }
+        ids = new_ids
+    }
+    return .Ok(Selection { domain: want, ids: ids })
+}
+
+pub fn Mesh.face_edges_for(mesh: Mesh, ids: std.BTreeSet<u64>) -> std.BTreeSet<ba_core.U64Pair> {
+    let out: std.BTreeSet<ba_core.U64Pair> = std.BTreeSet.new<ba_core.U64Pair>()
+    let id_list: Vec<u64> = ids.to_vec_cloned()
+    for id in id_list {
+        let f: Face = mesh.faces[id]
+        let n: u64 = f.corners.len()
+        if n == 0u64 {
+            continue
+        }
+        let j: u64 = 0u64
+        while j < n {
+            let a: Corner = f.corners[j]
+            let b: Corner = f.corners[(j + 1u64) % n]
+            out.insert(key(a.vertex, b.vertex))
+            j = j + 1u64
+        }
+    }
+    return out
+}
+
+pub fn Mesh.check_growth(mesh: Mesh, name: str, op: std.json.Value, sel: Selection) -> Result<(), ba_core.Error> {
+    let faces: u64 = mesh.faces.len()
+    let verts: u64 = mesh.positions.len()
+    let max: u64 = 2147483647u64
+    let id_list: Vec<u64> = sel.ids.to_vec_cloned()
+    let ids_len: u64 = sel.ids.len()
+    match name {
+        "subdivide" => {
+            let cuts: u64 = positive_count(op, "cuts", 1u64)?
+            let n: u64 = bmm_need_u64(ba_core.checked_add_u64(cuts, 1u64), "subdivision cuts overflow")?
+            let extra: u64 = bmm_need_u64(ba_core.checked_mul_u64(ids_len, n - 1u64), "subdivision vertex count overflow")?
+            verts = bmm_need_u64(ba_core.checked_add_u64(verts, extra), "subdivision vertex count overflow")?
+            let edges: std.BTreeSet<ba_core.U64Pair> = std.BTreeSet.new<ba_core.U64Pair>()
+            for id in id_list {
+                let e: [u64; 2] = mesh.edges[id]
+                edges.insert(key(e[0u64], e[1u64]))
+            }
+            for f in mesh.faces {
+                let len: u64 = f.corners.len()
+                let cut_edges: u64 = 0u64
+                if len > 0u64 {
+                    let j: u64 = 0u64
+                    while j < len {
+                        let a: Corner = f.corners[j]
+                        let b: Corner = f.corners[(j + 1u64) % len]
+                        if edges.contains(key(a.vertex, b.vertex)) {
+                            cut_edges = cut_edges + 1u64
+                        }
+                        j = j + 1u64
+                    }
+                }
+                if cut_edges == 0u64 {
+                    continue
+                }
+                if cut_edges == len && len <= 4u64 && flag(op, "use_grid_fill", true) {
+                    let grid_faces: u64 = match ba_core.checked_mul_u64(n, n) {
+                        .Some(x) => bmm_need_u64(ba_core.checked_sub_u64(x, 1u64), "subdivision face count overflow")?,
+                        .None => return .Err(ba_core.err("subdivision face count overflow")),
+                    }
+                    faces = bmm_need_u64(ba_core.checked_add_u64(faces, grid_faces), "subdivision face count overflow")?
+                    let added: u64 = if len == 4u64 {
+                        let a: u64 = bmm_need_u64(ba_core.checked_sub_u64(n, 1u64), "subdivision vertex count overflow")?
+                        bmm_need_u64(ba_core.checked_mul_u64(a, a), "subdivision vertex count overflow")?
+                    } else {
+                        let a: u64 = bmm_need_u64(ba_core.checked_sub_u64(n, 1u64), "subdivision vertex count overflow")?
+                        let b: u64 = bmm_need_u64(ba_core.checked_sub_u64(n, 2u64), "subdivision vertex count overflow")?
+                        let m: u64 = bmm_need_u64(ba_core.checked_mul_u64(a, b), "subdivision vertex count overflow")?
+                        m / 2u64
+                    }
+                    verts = bmm_need_u64(ba_core.checked_add_u64(verts, added), "subdivision vertex count overflow")?
+                } else {
+                    let m: u64 = bmm_need_u64(ba_core.checked_mul_u64(cut_edges, n - 1u64), "subdivision face count overflow")?
+                    let sum: u64 = bmm_need_u64(ba_core.checked_add_u64(len, m), "subdivision face count overflow")?
+                    let added: u64 = bmm_need_u64(ba_core.checked_sub_u64(sum, 1u64), "subdivision face count overflow")?
+                    faces = bmm_need_u64(ba_core.checked_add_u64(faces, added), "subdivision face count overflow")?
+                    verts = bmm_need_u64(ba_core.checked_add_u64(verts, 1u64), "subdivision vertex count overflow")?
+                }
+            }
+        }
+        "bevel" => {
+            let n: u64 = count(op, "segments", 2u64, 32u64)?
+            let n1: u64 = bmm_need_u64(ba_core.checked_add_u64(n, 1u64), "bevel segment count overflow")?
+            let n2: u64 = bmm_need_u64(ba_core.checked_add_u64(n, 2u64), "bevel segment count overflow")?
+            if sel.domain == Domain.Edge {
+                let added_faces: u64 = bmm_need_u64(ba_core.checked_mul_u64(ids_len, n2), "bevel face count overflow")?
+                faces = bmm_need_u64(ba_core.checked_add_u64(faces, added_faces), "bevel face count overflow")?
+                let added_verts: u64 = bmm_need_u64(ba_core.checked_mul_u64(ids_len, n1), "bevel vertex count overflow")?
+                let added_verts2: u64 = bmm_need_u64(ba_core.checked_mul_u64(added_verts, 2u64), "bevel vertex count overflow")?
+                verts = bmm_need_u64(ba_core.checked_add_u64(verts, added_verts2), "bevel vertex count overflow")?
+            } else {
+                let degree: u64 = 0u64
+                for f in mesh.faces {
+                    for c in f.corners {
+                        if sel.ids.contains(c.vertex) {
+                            degree = degree + 1u64
+                        }
+                    }
+                }
+                let added: u64 = bmm_need_u64(ba_core.checked_mul_u64(degree, n1), "bevel vertex count overflow")?
+                verts = bmm_need_u64(ba_core.checked_add_u64(verts, added), "bevel vertex count overflow")?
+                faces = bmm_need_u64(ba_core.checked_add_u64(faces, ids_len), "bevel face count overflow")?
+            }
+        }
+        "triangulate" => {
+            let added_sum: u64 = 0u64
+            for i in id_list {
+                let len: u64 = mesh.faces[i].corners.len()
+                let part: u64 = bmm_need_u64(ba_core.checked_sub_u64(len, 3u64), "triangulate face count overflow")?
+                added_sum = bmm_need_u64(ba_core.checked_add_u64(added_sum, part), "triangulate face count overflow")?
+            }
+            faces = bmm_need_u64(ba_core.checked_add_u64(faces, added_sum), "triangulate face count overflow")?
+        }
+        _ => {
+            if sel.domain == Domain.Face {
+                let loops: u64 = 0u64
+                for i in id_list {
+                    let len: u64 = mesh.faces[i].corners.len()
+                    loops = bmm_need_u64(ba_core.checked_add_u64(loops, len), "face loop count overflow")?
+                }
+                faces = bmm_need_u64(ba_core.checked_add_u64(faces, loops), "face count overflow")?
+                faces = bmm_need_u64(ba_core.checked_add_u64(faces, ids_len), "face count overflow")?
+                verts = bmm_need_u64(ba_core.checked_add_u64(verts, loops), "vertex count overflow")?
+            } else {
+                faces = bmm_need_u64(ba_core.checked_add_u64(faces, ids_len), "face count overflow")?
+                let added: u64 = bmm_need_u64(ba_core.checked_mul_u64(ids_len, 2u64), "vertex count overflow")?
+                verts = bmm_need_u64(ba_core.checked_add_u64(verts, added), "vertex count overflow")?
+            }
+        }
+    }
+    if !(faces <= max && verts <= max) {
+        return .Err(ba_core.err("${name} exceeds 32-bit index range"))
+    }
+    return .Ok(())
+}
+
+pub fn Mesh.step(mut mesh: Mesh, op: std.json.Value) -> Result<(), ba_core.Error> {
+    let name: str = match ba_core.j_get_str(op, "op") {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("missing op")),
+    }
+    let domain: Domain = match name {
+        "extrude" | "inset" | "set_smooth_shading" | "triangulate" | "recalc_normals" => Domain.Face,
+        "bevel" => {
+            let affect_vertices: bool = match ba_core.j_get_str(op, "affect") {
+                .Some(v) => v == "VERTICES",
+                .None => false,
+            }
+            if affect_vertices { Domain.Vert } else { Domain.Edge }
+        }
+        "subdivide" => Domain.Edge,
+        "merge_by_distance" | "smooth" | "noise_displace" | "scale_verts" | "transform" | "gaussian_deform" => Domain.Vert,
+        _ => return .Err(ba_core.err("unknown bmesh op ${name}")),
+    }
+    let sel: Selection = mesh.select(op, domain)?
+    if sel.ids.is_empty() {
+        return .Ok(())
+    }
+    if name == "subdivide" || name == "bevel" || name == "inset" || name == "extrude" || name == "triangulate" {
+        mesh.check_growth(name, op, sel)?
+    }
+    match name {
+        "set_smooth_shading" => {
+            let smooth: bool = flag(op, "smooth", true)
+            let id_list: Vec<u64> = sel.ids.to_vec_cloned()
+            for i in id_list {
+                mesh.faces[i].smooth = smooth
+            }
+        }
+        "recalc_normals" => {
+            mesh.orient(sel.ids)?
+        }
+        "merge_by_distance" => {
+            mesh.weld(sel.ids, number(op, "distance", 0.0001f32))?
+        }
+        "extrude" | "inset" | "subdivide" | "triangulate" | "bevel" => {
+            let old: std.BTreeSet<ba_core.U64Pair> = mesh.face_edges()
+            let loose: Vec<bool> = mesh.loose()
+            match name {
+                "subdivide" => mesh.subdivide(op, sel.ids)?,
+                "triangulate" => mesh.triangulate(op, sel.ids)?,
+                "bevel" => mesh.bevel(op, sel)?,
+                _ => mesh.region(op, sel)?,
+            }
+            mesh.rebuild(old)
+            mesh.remove_unused(move loose)
+        }
+        _ => mesh.deform(name, op, sel.ids)?,
+    }
+    return .Ok(())
+}
+
+pub fn Mesh.normals(mesh: Mesh) -> Vec<math.Vec3> {
+    let normals: Vec<math.Vec3> = Vec.filled<math.Vec3>(mesh.positions.len(), math.Vec3.ZERO)
+    for face in mesh.faces {
+        let n: u64 = face.corners.len()
+        if n < 3u64 {
+            continue
+        }
+        let fnorm: math.Vec3 = math.Vec3.normalize_or_zero(face.area(mesh.positions))
+        if fnorm == math.Vec3.ZERO {
+            continue
+        }
+        let i: u64 = 0u64
+        while i < n {
+            let prev: math.Vec3 = mesh.positions[face.corners[(i + n - 1u64) % n].vertex]
+            let curr: math.Vec3 = mesh.positions[face.corners[i].vertex]
+            let next: math.Vec3 = mesh.positions[face.corners[(i + 1u64) % n].vertex]
+            let e1: math.Vec3 = math.Vec3.normalize_or_zero(prev.sub(curr))
+            let e2: math.Vec3 = math.Vec3.normalize_or_zero(next.sub(curr))
+            let angle: f32 = std.f32.acos(std.f32.clamp(math.Vec3.dot(e1, e2), -1.0f32, 1.0f32))
+            let idx: u64 = face.corners[i].vertex
+            normals[idx] = normals[idx].add(fnorm.scale(angle))
+            i = i + 1u64
+        }
+    }
+    let k: u64 = 0u64
+    while k < normals.len() {
+        normals[k] = math.Vec3.normalize_or_zero(normals[k])
+        k = k + 1u64
+    }
+    return normals
+}

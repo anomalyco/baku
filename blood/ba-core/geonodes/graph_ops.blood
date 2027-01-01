@@ -1,0 +1,1659 @@
+/// CPU implementation of density, fields, instances, primitives, scatter, transform and weld.
+namespace ba_core.geonodes
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn gngo_lcg_next(state: u64) -> u64 {
+    (state * 0x5deece66du64 + 11u64) & 0xffff_ffff_ffffu64
+}
+
+priv fn gngo_lcg_f32(state: u64) -> f32 {
+    (state >> 17u64).to_f32() / 2147483648.0f32
+}
+
+priv fn gngo_point_mesh(
+    e: Engine,
+    move positions: Vec<math.Vec4>,
+    move normals: Vec<math.Vec4>,
+    move uvs: Vec<math.Vec2>,
+) -> Result<Mesh, ba_core.Error> {
+    let topology = Topology.default()
+    let indices = e.upload(topology.indices)?
+    let face_offsets = e.upload(topology.face_offsets)?
+    let materials = e.alloc_u32(0u64)?
+    let smooth = e.alloc_u32(0u64)?
+    .Ok(Mesh {
+        positions: positions
+        normals: normals
+        uvs: uvs
+        topology: topology
+        indices: indices
+        face_offsets: face_offsets
+        materials: materials
+        smooth: smooth
+    })
+}
+
+priv fn gngo_empty_point_mesh(e: Engine) -> Result<Mesh, ba_core.Error> {
+    let positions = e.alloc_v4(0u64)?
+    let normals = e.alloc_v4(0u64)?
+    let uvs = e.alloc_v2(0u64)?
+    gngo_point_mesh(e, move positions, move normals, move uvs)
+}
+
+// ---------------------------------------------------------------------------
+// density.rs
+// ---------------------------------------------------------------------------
+
+pub struct DensityBatch {
+    pub points: Mesh
+    priv generated: Vec<u32>
+}
+
+pub fn DensityBatch.check_count(b: DensityBatch, e: Engine) -> Result<(), ba_core.Error> {
+    let _e = e
+    let actual = b.generated[0u64].to_u64()
+    ba_core.ensure(
+        actual == b.points.vertex_count(),
+        "generated ${actual} points for capacity ${b.points.vertex_count()}"
+    )?
+    .Ok(())
+}
+
+/// Evaluate a density on triangles or convex polygons with a fixed budget.
+/// The count is retained on device. Check it after the last fixed-count node.
+pub fn scatter_density(
+    e: Engine,
+    m: Mesh,
+    density: f32,
+    seed: u32,
+    capacity: u32,
+) -> Result<DensityBatch, ba_core.Error> {
+    m.validate()?
+    ba_core.ensure(density.is_finite() && density >= 0.0f32, "invalid density")?
+    let n = capacity.to_u64()
+    check_size(n)?
+    let tris = Vec.new<[u32; 4]>()
+    let seed_mul = ba_core.wrap_mul_u32(seed, 5383843u32)
+    for face in m.topology.faces() {
+        let fi = 1u64
+        while fi + 1u64 < face.len() {
+            let init = 0xdeadbf04u32
+            let tri_idx = (tris.len() & 0xffff_ffffu64).to_u32()
+            let hash = finalize(
+                ba_core.wrap_add_u32(init, tri_idx),
+                ba_core.wrap_add_u32(init, seed_mul),
+                init,
+            )
+            tris.push([face[0u64], face[fi], face[fi + 1u64], hash])
+            fi += 1u64
+        }
+    }
+    check_size(tris.len())?
+    ba_core.ensure(
+        n > 0u64 && !tris.is_empty(),
+        "density scatter requires faces and a positive capacity"
+    )?
+
+    let src = m.positions
+    let normals = m.normals
+    let p = Vec.filled<math.Vec4>(n, math.Vec4.ZERO)
+    let normal = Vec.filled<math.Vec4>(n, math.Vec4.ZERO)
+    let total = 0u64
+    let ti = 0u64
+    while ti < tris.len() {
+        let t = tris[ti]
+        let a = t[0u64].to_u64()
+        let b = t[1u64].to_u64()
+        let c = t[2u64].to_u64()
+        let state0: u64 = (t[3u64].to_u64() << 16u64) | 0x330eu64
+        let state = gngo_lcg_next(state0)
+        let first_draw = gngo_lcg_f32(state)
+        let pb = src[b].truncate()
+        let pc = src[c].truncate()
+        let area = src[a].truncate().sub(pb).cross(pb.sub(pc)).length() * 0.5f32
+        let expected = area * density
+        let inc: u64 = if expected.fract() > first_draw { 1u64 } else { 0u64 }
+        let amount = ba_core.sat_add_u64(expected.to_u64(), inc)
+        let end_raw = ba_core.sat_add_u64(total, amount)
+        let n_plus_one = n + 1u64
+        let end = if end_raw < n_plus_one { end_raw } else { n_plus_one }
+        let limit = if end < n { end } else { n }
+        let i = total
+        while i < limit {
+            state = gngo_lcg_next(state)
+            let x_in = gngo_lcg_f32(state)
+            state = gngo_lcg_next(state)
+            let y_in = gngo_lcg_f32(state)
+            let x = x_in
+            let y = y_in
+            if x + y > 1.0f32 {
+                x = 1.0f32 - x
+                y = 1.0f32 - y
+            }
+            let z = 1.0f32 - x - y
+            let pos = src[a].scale(x).add(src[b].scale(y)).add(src[c].scale(z))
+            p[i] = pos.truncate().extend(1.0f32)
+            let nrm = normals[a].scale(x).add(normals[b].scale(y)).add(normals[c].scale(z))
+            normal[i] = nrm.normalize_or_zero()
+            i += 1u64
+        }
+        total = end
+        ti += 1u64
+    }
+    let uv = Vec.filled<math.Vec2>(n, math.Vec2.ZERO)
+    let gen_val = (total & 0xffff_ffffu64).to_u32()
+    let gen_vec = Vec.with_capacity<u32>(1u64)
+    gen_vec.push(gen_val)
+    let generated = e.upload_owned(move gen_vec)?
+    let points = gngo_point_mesh(e, move p, move normal, move uv)?
+    .Ok(DensityBatch { points: points, generated: generated })
+}
+
+// ---------------------------------------------------------------------------
+// field.rs
+// ---------------------------------------------------------------------------
+
+priv struct gngo_CpuCtx {
+    position: math.Vec3
+    normal: math.Vec3
+    index: u32
+}
+
+priv fn gngo_div_guard(a: f32, b: f32) -> f32 {
+    if std.f32.abs(b) > 1.0e-12f32 {
+        a / b
+    } else {
+        0.0f32
+    }
+}
+
+priv fn gngo_finite(v: math.Vec3) -> math.Vec3 {
+    let x = if std.f32.is_finite(v.x) { v.x } else { 0.0f32 }
+    let y = if std.f32.is_finite(v.y) { v.y } else { 0.0f32 }
+    let z = if std.f32.is_finite(v.z) { v.z } else { 0.0f32 }
+    math.Vec3.new(x, y, z)
+}
+
+priv fn gngo_validate_field(f: Field) -> Result<(), ba_core.Error> {
+    match f {
+        .Position => .Ok(())
+        .Normal => .Ok(())
+        .Index => .Ok(())
+        .Float(v) => ba_core.ensure(std.f32.is_finite(v), "field float must be finite")
+        .Vector(v) => ba_core.ensure(v.is_finite(), "field vector must be finite")
+        .Bool(_) => .Ok(())
+        .Dot(a, b) | .Cross(a, b) | .Add(a, b) | .Subtract(a, b) | .Multiply(a, b) | .Divide(a, b) | .Min(a, b) | .Max(a, b) | .Compare { a, b, .. } => {
+            gngo_validate_field(a)?
+            gngo_validate_field(b)?
+            .Ok(())
+        }
+        .Clamp(a, b, c) | .CombineXYZ(a, b, c) => {
+            gngo_validate_field(a)?
+            gngo_validate_field(b)?
+            gngo_validate_field(c)?
+            .Ok(())
+        }
+        .Normalize(v) | .Length(v) | .Absolute(v) | .Sine(v) | .Cosine(v) | .SeparateXYZ(v, _) | .Voronoi3D { position: v } => {
+            gngo_validate_field(v)
+        }
+        .MapRange { value, from_min, from_max, to_min, to_max, .. } | .MapRangeSmooth { value, from_min, from_max, to_min, to_max, .. } => {
+            gngo_validate_field(value)?
+            gngo_validate_field(from_min)?
+            gngo_validate_field(from_max)?
+            gngo_validate_field(to_min)?
+            gngo_validate_field(to_max)?
+            .Ok(())
+        }
+        .ColorRamp { fac, stops } => {
+            gngo_validate_field(fac)?
+            if stops.is_empty() || stops.len() > 32u64 {
+                return ba_core.bail("color ramp requires 1..=32 stops")
+            }
+            let all_ok = true
+            let i = 0u64
+            while i < stops.len() {
+                let p = stops[i].0
+                let c = stops[i].1
+                if !std.f32.is_finite(p) || !c.is_finite() {
+                    all_ok = false
+                }
+                i += 1u64
+            }
+            ba_core.ensure(all_ok, "color ramp stops must be finite")?
+            let ordered = true
+            let j = 1u64
+            while j < stops.len() {
+                if stops[j - 1u64].0 > stops[j].0 {
+                    ordered = false
+                }
+                j += 1u64
+            }
+            ba_core.ensure(ordered, "color ramp stops must be ordered by position")?
+            .Ok(())
+        }
+        .Noise3D { position, detail: _, roughness } => {
+            ba_core.ensure(
+                roughness >= 0.0f32 && roughness <= 1.0f32,
+                "roughness must be in 0..=1"
+            )?
+            gngo_validate_field(position)
+        }
+        .Select { condition, if_true, if_false } => {
+            gngo_validate_field(condition)?
+            gngo_validate_field(if_true)?
+            gngo_validate_field(if_false)?
+            .Ok(())
+        }
+    }
+}
+
+priv fn gngo_eval_field(f: Field, ctx: gngo_CpuCtx) -> math.Vec3 {
+    let result = match f {
+        .Position => ctx.position
+        .Normal => ctx.normal
+        .Index => math.Vec3.splat(ctx.index.to_f32())
+        .Float(v) => math.Vec3.splat(v)
+        .Vector(v) => v
+        .Bool(b) => math.Vec3.splat(if b { 1.0f32 } else { 0.0f32 })
+        .Add(a, b) => gngo_eval_field(a, ctx).add(gngo_eval_field(b, ctx))
+        .Subtract(a, b) => gngo_eval_field(a, ctx).sub(gngo_eval_field(b, ctx))
+        .Multiply(a, b) => gngo_eval_field(a, ctx).mul(gngo_eval_field(b, ctx))
+        .Divide(a, b) => {
+            let av = gngo_eval_field(a, ctx)
+            let bv = gngo_eval_field(b, ctx)
+            math.Vec3.new(
+                gngo_div_guard(av.x, bv.x),
+                gngo_div_guard(av.y, bv.y),
+                gngo_div_guard(av.z, bv.z)
+            )
+        }
+        .Min(a, b) => gngo_eval_field(a, ctx).min(gngo_eval_field(b, ctx))
+        .Max(a, b) => gngo_eval_field(a, ctx).max(gngo_eval_field(b, ctx))
+        .Clamp(a, b, c) => gngo_eval_field(a, ctx).max(gngo_eval_field(b, ctx)).min(gngo_eval_field(c, ctx))
+        .CombineXYZ(x, y, z) => math.Vec3.new(
+            gngo_eval_field(x, ctx).x,
+            gngo_eval_field(y, ctx).x,
+            gngo_eval_field(z, ctx).x
+        )
+        .SeparateXYZ(v, axis) => {
+            let av = gngo_eval_field(v, ctx)
+            let comp = match axis {
+                .X => av.x
+                .Y => av.y
+                .Z => av.z
+            }
+            math.Vec3.splat(comp)
+        }
+        .Dot(a, b) => math.Vec3.splat(gngo_eval_field(a, ctx).dot(gngo_eval_field(b, ctx)))
+        .Cross(a, b) => gngo_eval_field(a, ctx).cross(gngo_eval_field(b, ctx))
+        .Length(a) => math.Vec3.splat(gngo_eval_field(a, ctx).length())
+        .Normalize(a) => gngo_eval_field(a, ctx).normalize_or_zero()
+        .Absolute(a) => gngo_eval_field(a, ctx).abs()
+        .Sine(a) => {
+            let v = gngo_eval_field(a, ctx)
+            math.Vec3.new(std.f32.sin(v.x), std.f32.sin(v.y), std.f32.sin(v.z))
+        }
+        .Cosine(a) => {
+            let v = gngo_eval_field(a, ctx)
+            math.Vec3.new(std.f32.cos(v.x), std.f32.cos(v.y), std.f32.cos(v.z))
+        }
+        .MapRange { value, from_min, from_max, to_min, to_max, clamp } => {
+            let v = gngo_eval_field(value, ctx).x
+            let fmin = gngo_eval_field(from_min, ctx).x
+            let fmax = gngo_eval_field(from_max, ctx).x
+            let tmin = gngo_eval_field(to_min, ctx).x
+            let tmax = gngo_eval_field(to_max, ctx).x
+            let denom = fmax - fmin
+            let t0 = if std.f32.abs(denom) > 1.0e-12f32 {
+                (v - fmin) / denom
+            } else {
+                0.0f32
+            }
+            let t = if clamp { std.f32.clamp(t0, 0.0f32, 1.0f32) } else { t0 }
+            math.Vec3.splat(tmin + t * (tmax - tmin))
+        }
+        .MapRangeSmooth { value, from_min, from_max, to_min, to_max, smoother } => {
+            let v = gngo_eval_field(value, ctx).x
+            let fmin = gngo_eval_field(from_min, ctx).x
+            let fmax = gngo_eval_field(from_max, ctx).x
+            let tmin = gngo_eval_field(to_min, ctx).x
+            let tmax = gngo_eval_field(to_max, ctx).x
+            let denom = fmax - fmin
+            let raw = if std.f32.abs(denom) > 1.0e-12f32 {
+                (v - fmin) / denom
+            } else {
+                0.0f32
+            }
+            let t = std.f32.clamp(raw, 0.0f32, 1.0f32)
+            let factor = if smoother {
+                t * t * t * (t * (t * 6.0f32 - 15.0f32) + 10.0f32)
+            } else {
+                (3.0f32 - 2.0f32 * t) * (t * t)
+            }
+            math.Vec3.splat(tmin + factor * (tmax - tmin))
+        }
+        .ColorRamp { fac, stops } => {
+            let t = std.f32.clamp(gngo_eval_field(fac, ctx).x, 0.0f32, 1.0f32)
+            let color = stops[0u64].1
+            let i = 1u64
+            while i < stops.len() {
+                let a_p = stops[i - 1u64].0
+                let a_c = stops[i - 1u64].1
+                let b_p = stops[i].0
+                let b_c = stops[i].1
+                if t >= a_p {
+                    let denom = b_p - a_p
+                    let ff = if std.f32.abs(denom) > 1.0e-12f32 {
+                        std.f32.clamp((t - a_p) / denom, 0.0f32, 1.0f32)
+                    } else {
+                        0.0f32
+                    }
+                    color = a_c.lerp(b_c, ff)
+                }
+                i += 1u64
+            }
+            color
+        }
+        .Noise3D { position, detail, roughness } => {
+            let p = gngo_eval_field(position, ctx)
+            let capped = if detail > 15u32 { 15u32 } else { detail }
+            math.Vec3.splat(noise3d(p, capped, roughness))
+        }
+        .Voronoi3D { position } => {
+            let p = gngo_eval_field(position, ctx)
+            math.Vec3.splat(voronoi3d(p))
+        }
+        .Compare { a, b, op } => {
+            let av = gngo_eval_field(a, ctx).x
+            let bv = gngo_eval_field(b, ctx).x
+            let cond = match op {
+                .Eq => av == bv
+                .Ne => av != bv
+                .Lt => av < bv
+                .Le => av <= bv
+                .Gt => av > bv
+                .Ge => av >= bv
+            }
+            math.Vec3.splat(if cond { 1.0f32 } else { 0.0f32 })
+        }
+        .Select { condition, if_true, if_false } => {
+            if gngo_eval_field(condition, ctx).x != 0.0f32 {
+                gngo_eval_field(if_true, ctx)
+            } else {
+                gngo_eval_field(if_false, ctx)
+            }
+        }
+    }
+    gngo_finite(result)
+}
+
+pub fn set_position(
+    e: Engine,
+    m: Mesh,
+    position: Field,
+    offset: Field,
+    selection: Field,
+) -> Result<Mesh, ba_core.Error> {
+    gngo_validate_field(position)?
+    gngo_validate_field(offset)?
+    gngo_validate_field(selection)?
+    let n = m.vertex_count()
+    if n == 0u64 {
+        return .Ok(m.clone())
+    }
+    check_size(n)?
+    let positions = m.positions
+    ba_core.ensure(
+        positions.len() == n,
+        "position buffer length does not match vertex count"
+    )?
+    let normals = m.normals
+    ba_core.ensure(
+        normals.len() == n,
+        "normal buffer length does not match vertex count"
+    )?
+    let result = Vec.with_capacity<math.Vec4>(n)
+    let i = 0u64
+    while i < n {
+        let p4 = positions[i]
+        let orig = p4.truncate()
+        let n4 = normals[i]
+        let ctx = gngo_CpuCtx {
+            position: orig
+            normal: n4.truncate()
+            index: (i & 0xffff_ffffu64).to_u32()
+        }
+        let pos = gngo_eval_field(position, ctx)
+        let off = gngo_eval_field(offset, ctx)
+        let sel = gngo_eval_field(selection, ctx).x != 0.0f32
+        let p = if sel { gngo_finite(pos.add(off)) } else { orig }
+        result.push(math.Vec4.new(p.x, p.y, p.z, 1.0f32))
+        i += 1u64
+    }
+    Mesh.with_positions(m, e, result.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// instances.rs
+// ---------------------------------------------------------------------------
+
+priv fn gngo_normal_matrix_for(transform: math.Mat4) -> math.Mat4 {
+    let linear = math.Mat3.from_mat4(transform)
+    let determinant = linear.determinant()
+    if std.f32.is_finite(determinant) && std.f32.abs(determinant) > 1.0e-12f32 {
+        match linear.try_inverse() {
+            .Some(inv) => math.Mat4.from_mat3(inv.transpose())
+            .None => math.Mat4.from_mat3(linear)
+        }
+    } else {
+        math.Mat4.from_mat3(linear)
+    }
+}
+
+/// Inverting an affine matrix can round the homogeneous row by a few ulps.
+priv fn gngo_affine(mut m: math.Mat4) -> Result<math.Mat4, ba_core.Error> {
+    let row3 = math.Vec4.new(m.x_axis.w, m.y_axis.w, m.z_axis.w, m.w_axis.w)
+    let diff = row3.sub(math.Vec4.W).abs()
+    let close = diff.x <= 1.0e-5f32 && diff.y <= 1.0e-5f32 && diff.z <= 1.0e-5f32 && diff.w <= 1.0e-5f32
+    if !m.is_finite() || !close {
+        return ba_core.bail("expected finite affine matrix")
+    }
+    m.x_axis.w = 0.0f32
+    m.y_axis.w = 0.0f32
+    m.z_axis.w = 0.0f32
+    m.w_axis.w = 1.0f32
+    .Ok(m)
+}
+
+/// Instance the prototype at every vertex of points, using transform as the
+/// prototype's local transform. The per-instance matrix is T(point) * transform.
+pub fn instance_on_points(
+    e: Engine,
+    points: Mesh,
+    prototype: Mesh,
+    transform: math.Mat4,
+) -> Result<Instances, ba_core.Error> {
+    let transform_owned = transform
+    let transform = gngo_affine(mut transform_owned)?
+    let points = points.resident(e)?
+    let prototype = prototype.resident(e)?
+    let count = points.vertex_count()
+    check_size(count)?
+    let normal_matrix = gngo_normal_matrix_for(transform)
+    ba_core.ensure(
+        prototype.normals.len() == prototype.vertex_count(),
+        "prototype normals length does not match vertex count"
+    )?
+    ba_core.ensure(
+        prototype.uvs.len() == prototype.vertex_count(),
+        "prototype uvs length does not match vertex count"
+    )?
+
+    let source_points = points.positions
+    let data = Vec.with_capacity<math.Mat4>(count)
+    let i = 0u64
+    while i < count {
+        let point = source_points[i]
+        let placement = math.Mat4.from_translation(math.Vec3.new(point.x, point.y, point.z))
+        data.push(placement.mul(transform))
+        i += 1u64
+    }
+    let transforms = e.upload_owned(move data)?
+    .Ok(Instances {
+        transforms: transforms
+        prototype: prototype
+        normal_matrix: normal_matrix
+    })
+}
+
+priv fn gngo_plan_realized_topology(
+    prototype: Mesh,
+    count: u64,
+    flip: bool,
+) -> Result<Topology, ba_core.Error> {
+    let topo = prototype.topology
+    let total = match ba_core.checked_mul_u64(topo.indices.len(), count) {
+        .Some(v) => v
+        .None => return ba_core.bail("realization size overflow")
+    }
+    check_size(total)?
+    let face_mul = match ba_core.checked_mul_u64(topo.face_count(), count) {
+        .Some(v) => v
+        .None => return ba_core.bail("realization face count overflow")
+    }
+    let face_total = match ba_core.checked_add_u64(face_mul, 1u64) {
+        .Some(v) => v
+        .None => return ba_core.bail("realization face count overflow")
+    }
+    check_size(face_mul)?
+    let indices = Vec.with_capacity<u32>(total)
+    let face_offsets = Vec.with_capacity<u32>(face_total)
+    face_offsets.push(0u32)
+    let local = topo.indices.clone()
+    if flip {
+        let fi = 0u64
+        while fi < topo.face_count() {
+            let lo = topo.face_offsets[fi].to_u64()
+            let hi0 = topo.face_offsets[fi + 1u64].to_u64()
+            if lo < hi0 {
+                let hi = hi0 - 1u64
+                let a = lo
+                let b = hi
+                while a < b {
+                    let tmp = local[a]
+                    local[a] = local[b]
+                    local[b] = tmp
+                    a += 1u64
+                    b -= 1u64
+                }
+            }
+            fi += 1u64
+        }
+    }
+    let i = 0u64
+    while i < count {
+        let offset = indices.len()
+        let base = (i * prototype.vertex_count()) & 0xffff_ffffu64
+        let k = 0u64
+        while k < local.len() {
+            indices.push(local[k] + base.to_u32())
+            k += 1u64
+        }
+        let fo = 1u64
+        while fo < topo.face_offsets.len() {
+            face_offsets.push(topo.face_offsets[fo] + offset.to_u32())
+            fo += 1u64
+        }
+        i += 1u64
+    }
+    .Ok(Topology { indices: indices, face_offsets: face_offsets })
+}
+
+/// Materialize all instances into one mesh.
+pub fn realize(e: Engine, instances: Instances) -> Result<Mesh, ba_core.Error> {
+    let prototype = instances.prototype
+    let count = instances.transforms.len()
+    let proto_v = prototype.vertex_count()
+    check_size(count)?
+
+    if count == 0u64 || proto_v == 0u64 {
+        let empty_positions: Vec<math.Vec3> = Vec.new<math.Vec3>()
+        let empty_uvs: Vec<math.Vec2> = Vec.new<math.Vec2>()
+        return Mesh.new(e, empty_positions.view_of(), Topology.default(), empty_uvs.view_of())
+    }
+
+    let total_vertices = match ba_core.checked_mul_u64(proto_v, count) {
+        .Some(v) => v
+        .None => return ba_core.bail("instance realization vertex count overflow")
+    }
+    check_size(total_vertices)?
+    ba_core.ensure(
+        prototype.positions.len() == proto_v &&
+            prototype.normals.len() == proto_v &&
+            prototype.uvs.len() == proto_v,
+        "prototype vertex attributes are not full length"
+    )?
+    let proto_faces = prototype.topology.face_count()
+    let total_faces = match ba_core.checked_mul_u64(proto_faces, count) {
+        .Some(v) => v
+        .None => return ba_core.bail("instance realization face count overflow")
+    }
+    check_size(total_faces)?
+    ba_core.ensure(
+        prototype.materials.len() == proto_faces && prototype.smooth.len() == proto_faces,
+        "prototype face attributes are not full length"
+    )?
+    prototype.validate()?
+    let det = instances.normal_matrix.determinant()
+    let topology = gngo_plan_realized_topology(prototype, count, det < 0.0f32)?
+
+    let transforms = instances.transforms
+    ba_core.ensure(
+        transforms.len() == count,
+        "instance transform count mismatch"
+    )?
+    let source_positions = prototype.positions
+    let source_normals = prototype.normals
+    let source_uvs = prototype.uvs
+    ba_core.ensure(
+        source_positions.len() == proto_v &&
+            source_normals.len() == proto_v &&
+            source_uvs.len() == proto_v,
+        "prototype vertex attribute buffers are not full length"
+    )?
+
+    let linear_normal = math.Mat3.from_mat4(instances.normal_matrix)
+    let out_positions = Vec.with_capacity<math.Vec4>(total_vertices)
+    let out_normals = Vec.with_capacity<math.Vec4>(total_vertices)
+    let out_uvs = Vec.with_capacity<math.Vec2>(total_vertices)
+    let ti = 0u64
+    while ti < count {
+        let transform = transforms[ti]
+        let local = 0u64
+        while local < proto_v {
+            let source_position = source_positions[local]
+            let world_position = math.Mat4.mul_vec4(
+                transform,
+                math.Vec4.new(source_position.x, source_position.y, source_position.z, 1.0f32)
+            )
+            out_positions.push(math.Vec4.new(world_position.x, world_position.y, world_position.z, 1.0f32))
+            let source_normal = source_normals[local]
+            let normal0 = math.Mat3.mul_vec3(
+                linear_normal,
+                math.Vec3.new(source_normal.x, source_normal.y, source_normal.z)
+            )
+            let normal = if normal0.length_sq() > 1.0e-24f32 {
+                normal0.normalize_or_zero()
+            } else {
+                math.Vec3.ZERO
+            }
+            out_normals.push(math.Vec4.new(normal.x, normal.y, normal.z, 0.0f32))
+            out_uvs.push(source_uvs[local])
+            local += 1u64
+        }
+        ti += 1u64
+    }
+
+    let out_materials = Vec.with_capacity<u32>(total_faces)
+    let out_smooth = Vec.with_capacity<u32>(total_faces)
+    if total_faces > 0u64 {
+        let source_materials = prototype.materials
+        let source_smooth = prototype.smooth
+        ba_core.ensure(
+            source_materials.len() == proto_faces && source_smooth.len() == proto_faces,
+            "prototype face attribute buffers are not full length"
+        )?
+        let c = 0u64
+        while c < count {
+            let j = 0u64
+            while j < proto_faces {
+                out_materials.push(source_materials[j])
+                out_smooth.push(source_smooth[j])
+                j += 1u64
+            }
+            c += 1u64
+        }
+    }
+
+    let positions = e.upload_owned(move out_positions)?
+    let normals = e.upload_owned(move out_normals)?
+    let uvs = e.upload_owned(move out_uvs)?
+    let materials = e.upload_owned(move out_materials)?
+    let smooth = e.upload_owned(move out_smooth)?
+    let index_buf = e.upload(topology.indices)?
+    let offset_buf = e.upload(topology.face_offsets)?
+    .Ok(Mesh {
+        positions: positions
+        normals: normals
+        uvs: uvs
+        topology: topology
+        indices: index_buf
+        face_offsets: offset_buf
+        materials: materials
+        smooth: smooth
+    })
+}
+
+// ---------------------------------------------------------------------------
+// primitives.rs
+// ---------------------------------------------------------------------------
+
+priv const gngo_PHI: f32 = 1.618033988749895f32
+
+priv fn gngo_circle(i: u32, n: u32) -> math.Vec2 {
+    let angle = ba_core.TAU_F32 * (i.to_f32() / n.to_f32())
+    let sc = std.f32.sin_cos(angle)
+    math.Vec2.new(sc.1, sc.0)
+}
+
+priv fn gngo_ico_vertices() -> [[f32; 3]; 12] {
+    [
+        [-1.0f32, gngo_PHI, 0.0f32],
+        [1.0f32, gngo_PHI, 0.0f32],
+        [-1.0f32, -gngo_PHI, 0.0f32],
+        [1.0f32, -gngo_PHI, 0.0f32],
+        [0.0f32, -1.0f32, gngo_PHI],
+        [0.0f32, 1.0f32, gngo_PHI],
+        [0.0f32, -1.0f32, -gngo_PHI],
+        [0.0f32, 1.0f32, -gngo_PHI],
+        [gngo_PHI, 0.0f32, -1.0f32],
+        [gngo_PHI, 0.0f32, 1.0f32],
+        [-gngo_PHI, 0.0f32, -1.0f32],
+        [-gngo_PHI, 0.0f32, 1.0f32]
+    ]
+}
+
+priv fn gngo_ico_faces() -> [[u32; 3]; 20] {
+    [
+        [0u32, 11u32, 5u32],
+        [0u32, 5u32, 1u32],
+        [0u32, 1u32, 7u32],
+        [0u32, 7u32, 10u32],
+        [0u32, 10u32, 11u32],
+        [1u32, 5u32, 9u32],
+        [5u32, 11u32, 4u32],
+        [11u32, 10u32, 2u32],
+        [10u32, 7u32, 6u32],
+        [7u32, 1u32, 8u32],
+        [3u32, 9u32, 4u32],
+        [3u32, 4u32, 2u32],
+        [3u32, 2u32, 6u32],
+        [3u32, 6u32, 8u32],
+        [3u32, 8u32, 9u32],
+        [4u32, 9u32, 5u32],
+        [2u32, 4u32, 11u32],
+        [6u32, 2u32, 10u32],
+        [8u32, 6u32, 7u32],
+        [9u32, 8u32, 1u32]
+    ]
+}
+
+priv fn gngo_ico_midpoint(
+    mut p: Vec<math.Vec3>,
+    mut cache: Map<ba_core.U32Pair, u32>,
+    a: u32,
+    b: u32,
+) -> u32 {
+    let key = ba_core.U32Pair.ordered(a, b)
+    match cache.lookup(key) {
+        .Some(v) => return v
+        .None => {}
+    }
+    let va = p[a.to_u64()]
+    let vb = p[b.to_u64()]
+    p.push(va.add(vb).normalize_or_zero())
+    let idx = ((p.len() - 1u64) & 0xffff_ffffu64).to_u32()
+    cache.insert(key, idx)
+    idx
+}
+
+priv fn gngo_positive(x: f32) -> bool {
+    std.f32.is_finite(x) && x > 0.0f32
+}
+
+priv fn gngo_min_element3(v: math.Vec3) -> f32 {
+    std.f32.min(v.x, std.f32.min(v.y, v.z))
+}
+
+priv fn gngo_min_element2(v: math.Vec2) -> f32 {
+    std.f32.min(v.x, v.y)
+}
+
+priv fn gngo_build_revolve(
+    e: Engine,
+    kind: MeshPrimitive,
+    mut p: Vec<math.Vec3>,
+    mut uv: Vec<math.Vec2>,
+    mut t: Topology,
+) -> Result<Mesh, ba_core.Error> {
+    let n: u32 = match kind {
+        .Cone { vertices, .. } => vertices
+        .UVSphere { segments, .. } => segments
+        _ => 0u32
+    }
+    let rings: u32 = match kind {
+        .Cone { .. } => 1u32
+        .UVSphere { rings, .. } => rings
+        _ => 0u32
+    }
+    ba_core.ensure(n >= 3u32, "need at least three segments")?
+    let vertex_total = match ba_core.checked_mul_u64(n.to_u64(), rings.to_u64() + 1u64) {
+        .Some(v) => v
+        .None => return ba_core.bail("element count exceeds the u32 index range")
+    }
+    check_size(vertex_total)?
+    let prev: Option<(u32, bool)> = .None
+    let iu = 0u64
+    while iu <= rings.to_u64() {
+        let i = iu.to_u32()
+        let prof = match kind {
+            .Cone { radius_bottom, radius_top, depth, .. } => {
+                if i == 0u32 {
+                    (radius_bottom, -depth * 0.5f32)
+                } else {
+                    (radius_top, depth * 0.5f32)
+                }
+            }
+            .UVSphere { radius, .. } => {
+                let sc = std.f32.sin_cos(ba_core.PI_F32 * (i.to_f32() / rings.to_f32()))
+                let s = sc.0
+                let c = sc.1
+                let r = if i == 0u32 || i == rings { 0.0f32 } else { s * radius }
+                (r, -c * radius)
+            }
+            _ => (0.0f32, 0.0f32)
+        }
+        let radius = prof.0
+        let z = prof.1
+        let start = (p.len() & 0xffff_ffffu64).to_u32()
+        let pole = radius == 0.0f32
+        let count_j: u32 = if pole { 1u32 } else { n }
+        let ju = 0u64
+        while ju < count_j.to_u64() {
+            let j = ju.to_u32()
+            let q = gngo_circle(j, n).scale(radius)
+            p.push(q.extend(z))
+            uv.push(math.Vec2.new(j.to_f32() / n.to_f32(), i.to_f32() / rings.to_f32()))
+            ju += 1u64
+        }
+        match prev {
+            .Some(pair) => {
+                let base = pair.0
+                let prev_pole = pair.1
+                let j = 0u64
+                while j < n.to_u64() {
+                    let k = ((j + 1u64) % n.to_u64()).to_u32()
+                    if prev_pole {
+                        t.push([base, start + k, start + j.to_u32()])
+                    } else if pole {
+                        t.push([base + j.to_u32(), base + k, start])
+                    } else {
+                        t.push([base + j.to_u32(), base + k, start + k, start + j.to_u32()])
+                    }
+                    j += 1u64
+                }
+            }
+            .None => {}
+        }
+        if !pole && (i == 0u32 || i == rings) {
+            let cap = Vec.with_capacity<u32>(n.to_u64())
+            let j = 0u64
+            while j < n.to_u64() {
+                cap.push(start + j.to_u32())
+                j += 1u64
+            }
+            if i == 0u32 {
+                let a = 0u64
+                let b = if cap.len() > 0u64 { cap.len() - 1u64 } else { 0u64 }
+                while a < b {
+                    let tmp = cap[a]
+                    cap[a] = cap[b]
+                    cap[b] = tmp
+                    a += 1u64
+                    b -= 1u64
+                }
+            }
+            t.push(cap.view_of())
+        }
+        prev = .Some((start, pole))
+        iu += 1u64
+    }
+    Mesh.new(e, p.view_of(), t, uv.view_of())
+}
+
+pub fn MeshPrimitive.build(p: MeshPrimitive, e: Engine) -> Result<Mesh, ba_core.Error> {
+    let positions = Vec.new<math.Vec3>()
+    let uv = Vec.new<math.Vec2>()
+    let t = Topology.default()
+    match p {
+        .Cube { size } => {
+            ba_core.ensure(
+                size.is_finite() && gngo_min_element3(size) > 0.0f32,
+                "invalid cube size"
+            )?
+            let i = 0u64
+            while i < 8u64 {
+                let xyz = math.Vec3.new(
+                    (i & 1u64).to_f32(),
+                    ((i >> 1u64) & 1u64).to_f32(),
+                    ((i >> 2u64) & 1u64).to_f32()
+                )
+                positions.push(xyz.sub(math.Vec3.splat(0.5f32)).mul(size))
+                uv.push(xyz.truncate())
+                i += 1u64
+            }
+            let faces: [[u32; 4]; 6] = [
+                [0u32, 2u32, 3u32, 1u32],
+                [0u32, 1u32, 5u32, 4u32],
+                [4u32, 5u32, 7u32, 6u32],
+                [2u32, 6u32, 7u32, 3u32],
+                [0u32, 4u32, 6u32, 2u32],
+                [1u32, 3u32, 7u32, 5u32]
+            ]
+            let fi = 0u64
+            while fi < 6u64 {
+                t.push(faces[fi])
+                fi += 1u64
+            }
+        }
+        .Grid { vertices, size } => {
+            let nx = vertices[0u64]
+            let ny = vertices[1u64]
+            ba_core.ensure(
+                nx >= 2u32 && ny >= 2u32 && size.is_finite() && gngo_min_element2(size) > 0.0f32,
+                "invalid grid"
+            )?
+            check_size(nx.to_u64() * ny.to_u64())?
+            let steps = math.Vec2.new((nx - 1u32).to_f32(), (ny - 1u32).to_f32())
+            let x = 0u32
+            while x < nx {
+                let y = 0u32
+                while y < ny {
+                    let ij = math.Vec2.new(x.to_f32(), y.to_f32())
+                    positions.push(ij.sub(steps.scale(0.5f32)).mul(size.div(steps)).extend(0.0f32))
+                    uv.push(ij.div(steps))
+                    if x + 1u32 < nx && y + 1u32 < ny {
+                        let a = x * ny + y
+                        t.push([a, a + ny, a + ny + 1u32, a + 1u32])
+                    }
+                    y += 1u32
+                }
+                x += 1u32
+            }
+        }
+        .IcoSphere { subdivisions, radius } => {
+            ba_core.ensure(
+                subdivisions >= 1u32 && subdivisions <= 9u32 && gngo_positive(radius),
+                "invalid icosphere"
+            )?
+            let ico_v = gngo_ico_vertices()
+            let vi = 0u64
+            while vi < 12u64 {
+                let vv = ico_v[vi]
+                positions.push(math.Vec3.new(vv[0], vv[1], vv[2]).normalize_or_zero())
+                vi += 1u64
+            }
+            let ico_f = gngo_ico_faces()
+            let faces = Vec.with_capacity<[u32; 3]>(20u64)
+            let fi = 0u64
+            while fi < 20u64 {
+                faces.push(ico_f[fi])
+                fi += 1u64
+            }
+            let level = 1u32
+            while level < subdivisions {
+                let cache = Map.new<ba_core.U32Pair, u32>()
+                let next = Vec.with_capacity<[u32; 3]>(faces.len() * 4u64)
+                let k = 0u64
+                while k < faces.len() {
+                    let f = faces[k]
+                    let a = f[0u64]
+                    let b = f[1u64]
+                    let c = f[2u64]
+                    let x = gngo_ico_midpoint(mut positions, mut cache, a, b)
+                    let y = gngo_ico_midpoint(mut positions, mut cache, b, c)
+                    let z = gngo_ico_midpoint(mut positions, mut cache, c, a)
+                    next.push([a, x, z])
+                    next.push([b, y, x])
+                    next.push([c, z, y])
+                    next.push([x, y, z])
+                    k += 1u64
+                }
+                faces = next
+                level += 1u32
+            }
+            let vn = 0u64
+            while vn < positions.len() {
+                let v = positions[vn]
+                uv.push(math.Vec2.new(
+                    std.f32.atan2(v.y, v.x) / ba_core.TAU_F32 + 0.5f32,
+                    std.f32.asin(v.z) / ba_core.PI_F32 + 0.5f32
+                ))
+                positions[vn] = v.scale(radius)
+                vn += 1u64
+            }
+            let fk = 0u64
+            while fk < faces.len() {
+                t.push(faces[fk])
+                fk += 1u64
+            }
+        }
+        .Torus { major_segments, minor_segments, major_radius, minor_radius } => {
+            let n = major_segments
+            let m = minor_segments
+            let r = major_radius
+            let h = minor_radius
+            ba_core.ensure(
+                n >= 3u32 && m >= 3u32 && gngo_positive(r) && gngo_positive(h) && h < r,
+                "invalid torus"
+            )?
+            check_size(n.to_u64() * m.to_u64())?
+            let i = 0u32
+            while i < n {
+                let j = 0u32
+                while j < m {
+                    let q = gngo_circle(j, m).scale(h)
+                    positions.push(gngo_circle(i, n).scale(r + q.x).extend(q.y))
+                    uv.push(math.Vec2.new(i.to_f32() / n.to_f32(), j.to_f32() / m.to_f32()))
+                    let a = i * m
+                    let b = ((i + 1u32) % n) * m
+                    let k = (j + 1u32) % m
+                    t.push([a + j, b + j, b + k, a + k])
+                    j += 1u32
+                }
+                i += 1u32
+            }
+        }
+        .Cylinder { vertices, radius, depth } => {
+            let cone = MeshPrimitive.Cone {
+                vertices: vertices
+                radius_bottom: radius
+                radius_top: radius
+                depth: depth
+            }
+            return MeshPrimitive.build(cone, e)
+        }
+        .Cone { vertices, radius_bottom, radius_top, depth } => {
+            ba_core.ensure(
+                std.f32.is_finite(radius_bottom) &&
+                    std.f32.is_finite(radius_top) &&
+                    radius_bottom >= 0.0f32 &&
+                    radius_top >= 0.0f32 &&
+                    std.f32.max(radius_bottom, radius_top) > 0.0f32 &&
+                    gngo_positive(depth),
+                "invalid cone"
+            )?
+            ba_core.ensure(vertices >= 3u32, "need at least three segments")?
+            return gngo_build_revolve(e, p, mut positions, mut uv, mut t)
+        }
+        .UVSphere { segments, rings, radius } => {
+            ba_core.ensure(rings >= 2u32 && gngo_positive(radius), "invalid sphere")?
+            ba_core.ensure(segments >= 3u32, "need at least three segments")?
+            return gngo_build_revolve(e, p, mut positions, mut uv, mut t)
+        }
+    }
+    Mesh.new(e, positions.view_of(), t, uv.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// scatter.rs
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn gngo_hash_u32(v_in: u32) -> u32 {
+    let v = v_in
+    v = v ^ (v >> 16u32)
+    v = v * 0x7feb352du32
+    v = v ^ (v >> 15u32)
+    v = v * 0x846ca68bu32
+    v ^ (v >> 16u32)
+}
+
+@overflow(wrap)
+priv fn gngo_rand_f32(seed: u32, slot: u32, attempt: u32, stream: u32) -> f32 {
+    let h0 = seed ^ (slot * 0x9e3779b9u32) ^ (attempt * 0x85ebca6bu32)
+    let h1 = gngo_hash_u32(h0)
+    let h2 = gngo_hash_u32(h1 ^ (stream * 0xc2b2ae35u32))
+    (h2 >> 8u32).to_f32() * 5.9604645e-8f32
+}
+
+priv fn gngo_tri_area_cpu(a: math.Vec3, b: math.Vec3, c: math.Vec3) -> f32 {
+    0.5f32 * b.sub(a).cross(c.sub(a)).length()
+}
+
+priv fn gngo_sample_cpu(
+    positions: [math.Vec4],
+    normals: [math.Vec4],
+    indices: [u32],
+    offsets: [u32],
+    cdf: [f32],
+    r1: f32,
+    r2: f32,
+    r3: f32,
+    r4: f32,
+) -> Option<(math.Vec3, math.Vec3)> {
+    if offsets.len() == 0u64 {
+        return .None
+    }
+    let face_count = offsets.len() - 1u64
+    if face_count == 0u64 {
+        return .None
+    }
+    let total = cdf[face_count - 1u64]
+    if total <= 1.0e-20f32 {
+        return .Some((positions[indices[0u64].to_u64()].truncate(), math.Vec3.Z))
+    }
+    let sample_key0 = r1 * total
+    let sample_key = if sample_key0 >= total { total * 0.999999f32 } else { sample_key0 }
+    let lo0 = 0u64
+    let hi0 = face_count - 1u64
+    let lo = lo0
+    let hi = hi0
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if cdf[mid] <= sample_key {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let face = lo
+    let prev = if face == 0u64 { 0.0f32 } else { cdf[face - 1u64] }
+    let face_area = cdf[face] - prev
+    let start = offsets[face].to_u64()
+    let end = offsets[face + 1u64].to_u64()
+    if end < start + 3u64 {
+        return .None
+    }
+    let vert_count = end - start
+    let i0 = indices[start].to_u64()
+    let p0 = positions[i0].truncate()
+    let i1_0 = indices[start + 1u64].to_u64()
+    let i2_0 = indices[start + 2u64].to_u64()
+    let i1 = i1_0
+    let i2 = i2_0
+    let accum = 0.0f32
+    let local_sample_key = r2 * face_area
+    let j = 1u64
+    while j + 1u64 < vert_count {
+        let ib = indices[start + j].to_u64()
+        let ic = indices[start + j + 1u64].to_u64()
+        accum = accum + gngo_tri_area_cpu(p0, positions[ib].truncate(), positions[ic].truncate())
+        i1 = ib
+        i2 = ic
+        if accum > local_sample_key || j + 2u64 == vert_count {
+            break
+        }
+        j += 1u64
+    }
+    let p1 = positions[i1].truncate()
+    let p2 = positions[i2].truncate()
+    let su = std.f32.sqrt(std.f32.clamp(r3, 0.0f32, 1.0f32))
+    let sv = std.f32.clamp(r4, 0.0f32, 1.0f32)
+    let b0 = 1.0f32 - su
+    let b1 = su * (1.0f32 - sv)
+    let b2 = su * sv
+    let pos = p0.scale(b0).add(p1.scale(b1)).add(p2.scale(b2))
+    let n0 = normals[i0].truncate()
+    let n1 = normals[i1].truncate()
+    let n2 = normals[i2].truncate()
+    let n0v = n0.scale(b0).add(n1.scale(b1)).add(n2.scale(b2))
+    let n = n0v
+    if n.length_sq() < 1.0e-12f32 {
+        n = p1.sub(p0).cross(p2.sub(p0))
+    }
+    if n.length_sq() < 1.0e-12f32 {
+        n = math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+    }
+    .Some((pos, n.normalize_or_zero()))
+}
+
+pub fn DistributePoints.apply(p: DistributePoints, e: Engine, m: Mesh) -> Result<Mesh, ba_core.Error> {
+    check_size(p.count.to_u64())?
+    ba_core.ensure(
+        std.f32.is_finite(p.min_distance) && p.min_distance >= 0.0f32,
+        "min_distance must be finite and nonnegative"
+    )?
+    if p.count == 0u32 {
+        return gngo_empty_point_mesh(e)
+    }
+    let face_count = m.topology.face_count()
+    ba_core.ensure(face_count > 0u64, "scatter requires a mesh with faces")?
+    ba_core.ensure(
+        m.topology.face_offsets.len() == face_count + 1u64,
+        "invalid topology face offsets"
+    )?
+    ba_core.ensure(
+        m.indices.len() == m.topology.indices.len(),
+        "index buffer length mismatch"
+    )?
+    ba_core.ensure(
+        m.face_offsets.len() == face_count + 1u64,
+        "face offset buffer length mismatch"
+    )?
+    ba_core.ensure(
+        m.normals.len() == m.positions.len(),
+        "normal length mismatch"
+    )?
+    for face in m.topology.faces() {
+        ba_core.ensure(face.len() >= 3u64, "faces must have at least three vertices")?
+        for idx in face {
+            ba_core.ensure(
+                idx.to_u64() < m.positions.len(),
+                "face index out of bounds"
+            )?
+        }
+    }
+    check_size(face_count)?
+
+    if p.min_distance > 0.0f32 {
+        let candidates = DistributePoints {
+            count: p.count
+            seed: p.seed
+            min_distance: 0.0f32
+        }
+        let c = DistributePoints.apply(candidates, e, m)?
+        return merge_by_distance(e, c, p.min_distance)
+    }
+    gngo_scatter_cpu(p, e, m)
+}
+
+priv fn gngo_scatter_cpu(p: DistributePoints, e: Engine, m: Mesh) -> Result<Mesh, ba_core.Error> {
+    let positions = m.positions
+    let normals = m.normals
+    let indices = m.topology.indices
+    let offsets = m.topology.face_offsets
+    let face_count = m.topology.face_count()
+    let cdf = Vec.filled<f32>(face_count, 0.0f32)
+    let accum = 0.0f32
+    let f = 0u64
+    while f < face_count {
+        let start = offsets[f].to_u64()
+        let end = offsets[f + 1u64].to_u64()
+        if end >= start + 3u64 {
+            let p0 = positions[indices[start].to_u64()].truncate()
+            let vert_count = end - start
+            let j = 1u64
+            while j + 1u64 < vert_count {
+                let ib = indices[start + j].to_u64()
+                let ic = indices[start + j + 1u64].to_u64()
+                accum = accum + gngo_tri_area_cpu(p0, positions[ib].truncate(), positions[ic].truncate())
+                j += 1u64
+            }
+        }
+        cdf[f] = accum
+        f += 1u64
+    }
+
+    let count = p.count.to_u64()
+    let out_pos = Vec.filled<math.Vec4>(count, math.Vec4.ZERO)
+    let out_norm = Vec.filled<math.Vec4>(count, math.Vec4.new(0.0f32, 0.0f32, 1.0f32, 0.0f32))
+    let i = 0u64
+    while i < count {
+        let slot = (i & 0xffff_ffffu64).to_u32()
+        let r1 = gngo_rand_f32(p.seed, slot, 0u32, 1u32)
+        let r2 = gngo_rand_f32(p.seed, slot, 0u32, 2u32)
+        let r3 = gngo_rand_f32(p.seed, slot, 0u32, 3u32)
+        let r4 = gngo_rand_f32(p.seed, slot, 0u32, 4u32)
+        match gngo_sample_cpu(positions, normals, indices, offsets, cdf, r1, r2, r3, r4) {
+            .Some(sample) => {
+                let pos = sample.0
+                let nrm = sample.1
+                out_pos[i] = math.Vec4.new(pos.x, pos.y, pos.z, 1.0f32)
+                out_norm[i] = math.Vec4.new(nrm.x, nrm.y, nrm.z, 0.0f32)
+            }
+            .None => return ba_core.bail("failed to sample surface")
+        }
+        i += 1u64
+    }
+    let out_uv = Vec.filled<math.Vec2>(count, math.Vec2.ZERO)
+    let pbuf = e.upload_owned(move out_pos)?
+    let nbuf = e.upload_owned(move out_norm)?
+    let ubuf = e.upload_owned(move out_uv)?
+    gngo_point_mesh(e, move pbuf, move nbuf, move ubuf)
+}
+
+// ---------------------------------------------------------------------------
+// transform.rs
+// ---------------------------------------------------------------------------
+
+priv fn gngo_reverse_topology(topology: Topology) -> Topology {
+    let indices = Vec.with_capacity<u32>(topology.indices.len())
+    let fi = 0u64
+    while fi < topology.face_count() {
+        let start = topology.face_offsets[fi].to_u64()
+        let end = topology.face_offsets[fi + 1u64].to_u64()
+        let k = end
+        while k > start {
+            k -= 1u64
+            indices.push(topology.indices[k])
+        }
+        fi += 1u64
+    }
+    Topology { indices: indices, face_offsets: topology.face_offsets.clone() }
+}
+
+pub fn transform(e: Engine, m: Mesh, xf: math.Mat4) -> Result<Mesh, ba_core.Error> {
+    gngo_transform_mesh(e, m, xf)
+}
+
+priv fn gngo_transform_mesh(e: Engine, m: Mesh, xf: math.Mat4) -> Result<Mesh, ba_core.Error> {
+    m.validate()?
+    let xf_owned = xf
+    let transform = gngo_affine(mut xf_owned)?
+    let result = m.clone()
+    if transform.determinant() < 0.0f32 {
+        result.topology = gngo_reverse_topology(m.topology)
+        let idx_buf = e.upload(result.topology.indices)?
+        result.indices = idx_buf
+    }
+    let normal_matrix = gngo_normal_matrix_for(transform)
+    let n = m.vertex_count()
+    let positions = Vec.with_capacity<math.Vec4>(n)
+    let p = 0u64
+    while p < n {
+        positions.push(math.Mat4.mul_vec4(transform, m.positions[p]))
+        p += 1u64
+    }
+    let normals = Vec.with_capacity<math.Vec4>(n)
+    let ni = 0u64
+    while ni < n {
+        normals.push(math.Mat4.mul_vec4(normal_matrix, m.normals[ni]).normalize_or_zero())
+        ni += 1u64
+    }
+    result.positions = e.upload_owned(move positions)?
+    result.normals = e.upload_owned(move normals)?
+    .Ok(result)
+}
+
+pub fn join(e: Engine, meshes: [Mesh]) -> Result<Mesh, ba_core.Error> {
+    let total_vertices = 0u64
+    let total_faces = 0u64
+    let total_indices = 0u64
+
+    let mi = 0u64
+    while mi < meshes.len() {
+        let m = meshes[mi]
+        let vc = m.positions.len()
+        if m.normals.len() != vc || m.uvs.len() != vc {
+            return ba_core.bail("join: vertex buffer lengths do not match")
+        }
+        let fc = m.topology.face_count()
+        if m.materials.len() != fc || m.smooth.len() != fc {
+            return ba_core.bail("join: face attribute lengths do not match face count")
+        }
+        total_vertices = match ba_core.checked_add_u64(total_vertices, vc) {
+            .Some(v) => v
+            .None => return ba_core.bail("join: vertex count overflow")
+        }
+        total_faces = match ba_core.checked_add_u64(total_faces, fc) {
+            .Some(v) => v
+            .None => return ba_core.bail("join: face count overflow")
+        }
+        total_indices = match ba_core.checked_add_u64(total_indices, m.topology.indices.len()) {
+            .Some(v) => v
+            .None => return ba_core.bail("join: index count overflow")
+        }
+        mi += 1u64
+    }
+
+    check_size(total_vertices)?
+    check_size(total_faces)?
+    check_size(total_indices)?
+
+    if total_vertices == 0u64 {
+        if total_faces != 0u64 || total_indices != 0u64 {
+            return ba_core.bail("join: faces reference no vertices")
+        }
+        let empty_positions: Vec<math.Vec3> = Vec.new<math.Vec3>()
+        let empty_uvs: Vec<math.Vec2> = Vec.new<math.Vec2>()
+        return Mesh.new(e, empty_positions.view_of(), Topology.default(), empty_uvs.view_of())
+    }
+
+    let indices = Vec.with_capacity<u32>(total_indices)
+    let face_offsets = Vec.with_capacity<u32>(total_faces + 1u64)
+    face_offsets.push(0u32)
+    let vertex_base = 0u64
+    let index_base = 0u64
+    let mj = 0u64
+    while mj < meshes.len() {
+        let m = meshes[mj]
+        let vc = m.positions.len()
+        let ii = 0u64
+        while ii < m.topology.indices.len() {
+            let idx = m.topology.indices[ii]
+            let local = idx.to_u64()
+            if local >= vc {
+                return ba_core.bail("join: topology index out of range")
+            }
+            let sum = match ba_core.checked_add_u64(vertex_base, local) {
+                .Some(v) => v
+                .None => return ba_core.bail("join: vertex index overflow")
+            }
+            if sum > 4294967295u64 {
+                return ba_core.bail("join: vertex index overflow")
+            }
+            indices.push(sum.to_u32())
+            ii += 1u64
+        }
+        let oi = 1u64
+        while oi < m.topology.face_offsets.len() {
+            let off = m.topology.face_offsets[oi].to_u64()
+            let sum = match ba_core.checked_add_u64(index_base, off) {
+                .Some(v) => v
+                .None => return ba_core.bail("join: face offset overflow")
+            }
+            if sum > 4294967295u64 {
+                return ba_core.bail("join: face offset overflow")
+            }
+            face_offsets.push(sum.to_u32())
+            oi += 1u64
+        }
+        vertex_base = vertex_base + vc
+        index_base = index_base + m.topology.indices.len()
+        mj += 1u64
+    }
+    let topology = Topology { indices: indices, face_offsets: face_offsets }
+
+    let positions = Vec.with_capacity<math.Vec4>(total_vertices)
+    let normals = Vec.with_capacity<math.Vec4>(total_vertices)
+    let uvs = Vec.with_capacity<math.Vec2>(total_vertices)
+    let materials = Vec.with_capacity<u32>(total_faces)
+    let smooth = Vec.with_capacity<u32>(total_faces)
+    let mc = 0u64
+    while mc < meshes.len() {
+        let m = meshes[mc]
+        let vi = 0u64
+        while vi < m.positions.len() {
+            positions.push(m.positions[vi])
+            normals.push(m.normals[vi])
+            uvs.push(m.uvs[vi])
+            vi += 1u64
+        }
+        let fi = 0u64
+        while fi < m.materials.len() {
+            materials.push(m.materials[fi])
+            smooth.push(m.smooth[fi])
+            fi += 1u64
+        }
+        mc += 1u64
+    }
+    let index_buf = e.upload(topology.indices)?
+    let offset_buf = e.upload(topology.face_offsets)?
+    .Ok(Mesh {
+        positions: positions
+        normals: normals
+        uvs: uvs
+        topology: topology
+        indices: index_buf
+        face_offsets: offset_buf
+        materials: materials
+        smooth: smooth
+    })
+}
+
+// ---------------------------------------------------------------------------
+// weld.rs
+// ---------------------------------------------------------------------------
+
+priv fn gngo_cpu_weld_representatives(
+    positions: [math.Vec4],
+    distance: f32,
+) -> Result<Vec<u32>, ba_core.Error> {
+    let n = positions.len()
+    let cells = Map.new<ba_core.I32Triple, Vec<u32>>()
+    let i = 0u64
+    while i < n {
+        let p = positions[i]
+        let cx = std.f32.floor(p.x / distance).to_i32()
+        let cy = std.f32.floor(p.y / distance).to_i32()
+        let cz = std.f32.floor(p.z / distance).to_i32()
+        let key = ba_core.I32Triple { a: cx, b: cy, c: cz }
+        cells.push_entry(key, (i & 0xffff_ffffu64).to_u32())
+        i += 1u64
+    }
+
+    let dist2 = distance * distance
+    let reps = Vec.filled<u32>(n, 0u32)
+    let vi = 0u64
+    while vi < n {
+        let p = positions[vi]
+        let cx = std.f32.floor(p.x / distance).to_i32()
+        let cy = std.f32.floor(p.y / distance).to_i32()
+        let cz = std.f32.floor(p.z / distance).to_i32()
+        let best = (vi & 0xffff_ffffu64).to_u32()
+        let done = false
+        let dz = -1i32
+        while dz <= 1i32 && !done {
+            let dy = -1i32
+            while dy <= 1i32 && !done {
+                let dx = -1i32
+                while dx <= 1i32 && !done {
+                    let key = ba_core.I32Triple {
+                        a: ba_core.wrap_add_i32(cx, dx)
+                        b: ba_core.wrap_add_i32(cy, dy)
+                        c: ba_core.wrap_add_i32(cz, dz)
+                    }
+                    match cells.get_view(key) {
+                        .Some(list) => {
+                            let lj = 0u64
+                            while lj < list.len() {
+                                let j = list[lj]
+                                if j >= best {
+                                    break
+                                }
+                                let q = positions[j.to_u64()]
+                                let ox = q.x - p.x
+                                let oy = q.y - p.y
+                                let oz = q.z - p.z
+                                if ox * ox + oy * oy + oz * oz <= dist2 {
+                                    best = j
+                                    if best == 0u32 {
+                                        done = true
+                                        break
+                                    }
+                                }
+                                lj += 1u64
+                            }
+                        }
+                        .None => {}
+                    }
+                    dx += 1i32
+                }
+                dy += 1i32
+            }
+            dz += 1i32
+        }
+        reps[vi] = best
+        vi += 1u64
+    }
+    .Ok(reps)
+}
+
+pub fn merge_by_distance(e: Engine, m: Mesh, distance: f32) -> Result<Mesh, ba_core.Error> {
+    ba_core.ensure(
+        std.f32.is_finite(distance) && distance >= 0.0f32,
+        "merge_by_distance requires a finite non-negative distance"
+    )?
+    if distance == 0.0f32 {
+        return .Ok(m.clone())
+    }
+    let n = m.positions.len()
+    if n == 0u64 {
+        return .Ok(m.clone())
+    }
+    ba_core.ensure(n <= 4294967295u64, "too many vertices to weld")?
+    check_size(n)?
+    ba_core.ensure(
+        m.uvs.len() == n,
+        "uv buffer length does not match vertex count"
+    )?
+
+    let raw_representatives = gngo_cpu_weld_representatives(m.positions, distance)?
+    ba_core.ensure(
+        raw_representatives.len() == n,
+        "weld representative map length mismatch"
+    )?
+
+    let canonical = raw_representatives
+    let ci = 0u64
+    while ci < n {
+        let r = canonical[ci].to_u64()
+        ba_core.ensure(r < n, "weld representative out of range")?
+        if r < ci {
+            canonical[ci] = canonical[r]
+        } else {
+            ba_core.ensure(r == ci, "weld representative must not exceed vertex index")?
+            canonical[ci] = (ci & 0xffff_ffffu64).to_u32()
+        }
+        ci += 1u64
+    }
+
+    let representative_ids = Vec.new<u32>()
+    let ri = 0u64
+    while ri < n {
+        if canonical[ri].to_u64() == ri {
+            representative_ids.push((ri & 0xffff_ffffu64).to_u32())
+        }
+        ri += 1u64
+    }
+    check_size(representative_ids.len())?
+
+    let new_index = Vec.filled<u32>(n, 0xffffffffu32)
+    let ni = 0u64
+    while ni < representative_ids.len() {
+        ba_core.ensure(ni < 4294967295u64, "welded vertex count exceeds u32")?
+        let old = representative_ids[ni].to_u64()
+        new_index[old] = (ni & 0xffff_ffffu64).to_u32()
+        ni += 1u64
+    }
+
+    let new_positions = gather(e, m.positions, representative_ids)?
+    let new_uvs = gather(e, m.uvs, representative_ids)?
+    let face_count = m.topology.face_count()
+    ba_core.ensure(
+        m.materials.len() == face_count,
+        "materials buffer length does not match face count"
+    )?
+    ba_core.ensure(
+        m.smooth.len() == face_count,
+        "smooth buffer length does not match face count"
+    )?
+
+    let indices = Vec.new<u32>()
+    let face_offsets = Vec.with_capacity<u32>(1u64)
+    face_offsets.push(0u32)
+    let faces = Vec.with_capacity<u32>(face_count)
+    let face_list = m.topology.faces()
+    let fi = 0u64
+    while fi < face_list.len() {
+        let face = face_list[fi]
+        let mapped = Vec.with_capacity<u32>(face.len())
+        let j = 0u64
+        while j < face.len() {
+            let vi = face[j].to_u64()
+            ba_core.ensure(vi < n, "face index out of range")?
+            let root = canonical[vi].to_u64()
+            ba_core.ensure(root < n, "welded root out of range")?
+            let mapped_idx = new_index[root]
+            ba_core.ensure(mapped_idx != 0xffffffffu32, "missing welded vertex mapping")?
+            if !mapped.contains(mapped_idx) {
+                mapped.push(mapped_idx)
+            }
+            j += 1u64
+        }
+        if mapped.len() >= 3u64 {
+            let end = match ba_core.checked_add_u64(indices.len(), mapped.len()) {
+                .Some(v) => v
+                .None => return ba_core.bail("welded topology length overflow")
+            }
+            ba_core.ensure(end <= 4294967295u64, "welded topology exceeds u32 index range")?
+            let k = 0u64
+            while k < mapped.len() {
+                indices.push(mapped[k])
+                k += 1u64
+            }
+            face_offsets.push(end.to_u32())
+            faces.push((fi & 0xffff_ffffu64).to_u32())
+        }
+        fi += 1u64
+    }
+    let new_materials = gather(e, m.materials, faces)?
+    let new_smooth = gather(e, m.smooth, faces)?
+    let output = Mesh.from_parts(
+        e,
+        new_positions,
+        new_uvs,
+        Topology { indices: indices, face_offsets: face_offsets },
+        new_materials,
+        new_smooth
+    )?
+    if face_count == 0u64 {
+        output.normals = gather(e, m.normals, representative_ids)?
+    }
+    .Ok(output)
+}

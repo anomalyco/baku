@@ -1,0 +1,733 @@
+namespace ba_core.blend_bridge.world_settings
+
+// Scene-level settings associated with the active Blender 5.0+ world.
+
+/// Runs `run` with `value` as the denoise GPU override. The reference
+/// implementation stores the override in a thread-local; here it is an
+/// explicit closure parameter, and `extract_color_settings` stays pure.
+pub fn with_denoise_use_gpu_override<T: ?Discard>(value: Option<bool>, run: Option<bool> -> T) -> T {
+    run(value)
+}
+
+priv fn ws_active_scene(file: ba_blend.Blend) -> Option<ba_blend.Value> from { file } {
+    let globs = file.ids("GLOB")
+    if globs.len() > 0u64 {
+        let g0 = globs[0u64]
+        if g0.follow("curscene") is .Some(v) {
+            if v.ty == "Scene" {
+                return file.get(v.old)
+            }
+        }
+    }
+    let scs = file.ids("SC")
+    if scs.len() > 0u64 {
+        return file.get(scs[0u64].old)
+    }
+    .None
+}
+
+// Add-on settings reside in ID.system_properties (or ID.properties) in 5.x.
+// Value.list() detects malformed cyclic IDProperty lists.
+priv fn group(id: ba_blend.Value, name: str) -> Option<ba_blend.Value> from { id } {
+    let fields: [str; 2] = ["id.system_properties", "id.properties"]
+    let fi: u64 = 0u64
+    while fi < 2u64 {
+        if id.follow(fields[fi]) is .Some(root) {
+            if root.ty == "IDProperty" && root.int("type") == 6i64 {
+                let items = root.list("data.group")
+                let ii: u64 = 0u64
+                while ii < items.len() {
+                    let p = items[ii]
+                    if p.ty == "IDProperty" && p.int("type") == 6i64 && p.string("name") == name {
+                        return id.file.get(p.old)
+                    }
+                    ii += 1u64
+                }
+            }
+        }
+        fi += 1u64
+    }
+    .None
+}
+
+priv fn property(group: Option<ba_blend.Value>, name: str) -> Option<f32> {
+    let .Some(g) = group else {
+        return .None
+    }
+    let items = g.list("data.group")
+    let found: Option<ba_blend.Value> = .None
+    let ii: u64 = 0u64
+    while ii < items.len() {
+        let p = items[ii]
+        if p.ty == "IDProperty" && p.string("name") == name {
+            found = .Some(p)
+            break
+        }
+        ii += 1u64
+    }
+    let .Some(p) = found else {
+        return .None
+    }
+    let ty = p.int("type")
+    let v: f32 = 0.0f32
+    if ty == 1i64 || ty == 10i64 {
+        v = p.int("data.val").to_f32()
+    } else if ty == 2i64 {
+        v = p.float("data.val")
+    } else if ty == 8i64 {
+        let .Some(fa) = p.field("data.val") else {
+            return .None
+        }
+        let .Some(fb) = p.field("data.val2") else {
+            return .None
+        }
+        let raw = Vec.new<u8>()
+        raw.push_bytes(fa.data)
+        raw.push_bytes(fb.data)
+        if raw.len() != 8u64 {
+            return .None
+        }
+        let bits = std.bytes.load_u64_le(raw.view_of(), 0u64)
+        v = std.f64.from_bits(bits).to_f32()
+    } else {
+        return .None
+    }
+    if std.f32.is_finite(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+/// Complete Blender 5.3 color-management view settings extracted from a scene,
+/// including display device, view transform, look, exposure, gamma, white
+/// balance, and baked `BAVIEW01` curve mapping.
+@derive(Eq, Show)
+pub struct SceneColorSettings {
+    pub display: str = "sRGB"
+    pub view: str = "AgX"
+    pub look: str = "None"
+    pub exposure: f32 = 0.0f32
+    pub gamma: f32 = 1.0f32
+    pub use_curve_mapping: bool = false
+    pub use_white_balance: bool = false
+    pub white_balance_temperature: f32 = 6500.0f32
+    pub white_balance_tint: f32 = 10.0f32
+    pub view_curves_baview01: Option<Vec<u8>> = .None
+}
+
+pub fn SceneColorSettings.default() -> SceneColorSettings {
+    SceneColorSettings {}
+}
+
+/// Extract full Blender 5.3 color-management settings from the active scene.
+pub fn extract_color_settings(file: ba_blend.Blend) -> SceneColorSettings {
+    let out = SceneColorSettings.default()
+    let .Some(source) = ws_active_scene(file) else {
+        return out
+    }
+    let display: str = ""
+    if source.field("display_settings") is .Some(d) {
+        display = d.string("display_device")
+    }
+    if !display.is_empty() {
+        out.display = display.clone()
+    }
+    if source.field("view_settings") is .Some(settings) {
+        let vt = settings.string("view_transform")
+        let transform: str = if vt == "Default" { "Standard" } else { vt }
+        if !transform.is_empty() {
+            out.view = transform.clone()
+        }
+        let look = settings.string("look")
+        if look.is_empty() {
+            out.look = "None"
+        } else {
+            out.look = look.clone()
+        }
+        let exposure = settings.float("exposure")
+        if std.f32.is_finite(exposure) {
+            out.exposure = exposure
+        }
+        let gamma = settings.float("gamma")
+        if gamma > 0.0f32 && std.f32.is_finite(gamma) {
+            out.gamma = gamma
+        }
+        let flag = settings.int("flag")
+        out.use_curve_mapping = (flag & 1i64) != 0i64
+        out.use_white_balance = (flag & 4i64) != 0i64
+        if settings.field("temperature") is .Some(temp_field) {
+            let temp = temp_field.float("")
+            if std.f32.is_finite(temp) && temp > 0.0f32 {
+                out.white_balance_temperature = temp
+            }
+        }
+        if settings.field("tint") is .Some(tint_field) {
+            let tint = tint_field.float("")
+            if std.f32.is_finite(tint) {
+                out.white_balance_tint = tint
+            }
+        }
+        if out.use_curve_mapping {
+            out.view_curves_baview01 = ba_core.blend_bridge.world_view.bake_bytes(file)
+        }
+    }
+    out
+}
+
+priv fn ws_view(mut scene: ba_scene_graph.Scene, settings: ba_blend.Value) -> Result<(), ba_core.Error> {
+    let vt = settings.string("view_transform")
+    let transform: str = if vt == "Default" { "Standard" } else { vt }
+    if !transform.is_empty() {
+        scene.color.view = ba_core.lift_bsg(scene.resources.string(transform))?
+    }
+    let look = settings.string("look")
+    if look.is_empty() || look == "None" {
+        scene.color.look = ba_scene_graph.h_null()
+    } else {
+        scene.color.look = ba_core.lift_bsg(scene.resources.string(look))?
+    }
+    let exposure = settings.float("exposure")
+    if std.f32.is_finite(exposure) {
+        scene.color.exposure = exposure
+    }
+    let gamma = settings.float("gamma")
+    if gamma > 0.0f32 && std.f32.is_finite(gamma) {
+        scene.color.gamma = gamma
+    }
+    .Ok(())
+}
+
+pub fn interval(enabled: bool, width: f32, position: i64) -> [f32; 2] {
+    if !enabled || !(std.f32.is_finite(width) && width >= 0.0f32) {
+        return [0.0f32, 0.0f32]
+    }
+    if position == 1i64 {
+        return [0.0f32, width]
+    }
+    if position == 2i64 {
+        return [-width, 0.0f32]
+    }
+    [-0.5f32 * width, 0.5f32 * width]
+}
+
+pub struct IntegratorProfile {
+    pub total: u32
+    pub diffuse: u32
+    pub glossy: u32
+    pub transmission: u32
+    pub transparent: u32
+    pub volume: u32
+    pub direct: f32
+    pub indirect: f32
+    pub blur: f32
+    pub exposure: f32
+    pub light_tree: u32
+    pub alphamode: u32
+    pub world_mis: u32
+    pub map_resolution: u32
+    pub fast_gi: u32
+    pub ao_bounces: u32
+    pub fast_gi_method: u32
+    pub ao_energy: f32
+    pub ao_distance: f32
+}
+
+priv fn ws_f32_to_u32(v: f32) -> u32 {
+    if std.f32.is_nan(v) {
+        return 0u32
+    }
+    if v <= 0.0f32 {
+        return 0u32
+    }
+    if v >= 4294967295.0f32 {
+        return 4294967295u32
+    }
+    v.to_u32()
+}
+
+priv fn ws_f32_to_u8(v: f32) -> u8 {
+    if std.f32.is_nan(v) {
+        return 0u8
+    }
+    if v <= 0.0f32 {
+        return 0u8
+    }
+    if v >= 255.0f32 {
+        return 255u8
+    }
+    v.to_u8()
+}
+
+priv fn ws_nonneg(cycles: str -> Option<f32>, name: str, default: f32) -> f32 {
+    if cycles(name) is .Some(v) {
+        if std.f32.is_finite(v) && v >= 0.0f32 {
+            return v
+        }
+    }
+    default
+}
+
+priv fn ws_bounces(cycles: str -> Option<f32>, name: str, default: f32) -> u32 {
+    if cycles(name) is .Some(v) {
+        if std.f32.is_finite(v) && v >= 0.0f32 && v < 2147483648.0f32 {
+            return ws_f32_to_u32(v)
+        }
+    }
+    ws_f32_to_u32(default)
+}
+
+pub fn integrator_profile(
+    cycles: str -> Option<f32>,
+    world_cycles: str -> Option<f32>,
+    world_ao: Option<(Option<f32>, Option<f32>)>,
+    alphamode: i64,
+) -> IntegratorProfile {
+    let sampling: f32 = 1.0f32
+    if world_cycles("sampling_method") is .Some(v) {
+        if v >= 0.0f32 && v <= 2.0f32 {
+            sampling = v
+        }
+    }
+    let map_resolution: u32 = 0u32
+    if sampling == 2.0f32 {
+        map_resolution = 1024u32
+        if world_cycles("sample_map_resolution") is .Some(v) {
+            if std.f32.is_finite(v) && v >= 4.0f32 {
+                let w = ws_f32_to_u32(v)
+                let wi = w.to_i64()
+                if (wi + 1i64) * (wi / 2i64) <= 2147483647i64 {
+                    map_resolution = w
+                }
+            }
+        }
+    }
+    let direct = ws_nonneg(cycles, "sample_clamp_direct", 0.0f32)
+    let indirect = ws_nonneg(cycles, "sample_clamp_indirect", 10.0f32)
+    let blur = ws_nonneg(cycles, "blur_glossy", 1.0f32)
+    let volume = ws_bounces(cycles, "volume_bounces", 0.0f32)
+    let fast_gi: bool = false
+    if cycles("use_fast_gi") is .Some(v) {
+        fast_gi = v != 0.0f32
+    }
+    let ao_bounces: u32 = 1u32
+    if cycles("ao_bounces_render") is .Some(v) {
+        if std.f32.is_finite(v) && v >= 0.0f32 && v < 2147483648.0f32 {
+            ao_bounces = ws_f32_to_u32(v)
+        }
+    }
+    let fast_gi_method: u32 = 0u32
+    if cycles("fast_gi_method") is .Some(v) {
+        if v == 0.0f32 || v == 1.0f32 {
+            fast_gi_method = ws_f32_to_u32(v)
+        }
+    }
+    let ao_energy: f32 = 0.0f32
+    let ao_distance: f32 = 10.0f32
+    if world_ao is .Some(pair) {
+        ao_energy = 1.0f32
+        ao_distance = 10.0f32
+        if pair.0 is .Some(e) {
+            if std.f32.is_finite(e) && e >= 0.0f32 && e <= 2147483648.0f32 {
+                ao_energy = e
+            }
+        }
+        if pair.1 is .Some(d) {
+            if std.f32.is_finite(d) && d >= 0.0f32 {
+                ao_distance = d
+            }
+        }
+    }
+    let light_tree: u32 = 1u32
+    if cycles("use_light_tree") is .Some(v) {
+        if v != 0.0f32 {
+            light_tree = 1u32
+        } else {
+            light_tree = 0u32
+        }
+    }
+    let am: u32 = if (alphamode & 1i64) != 0i64 { 1u32 } else { 0u32 }
+    let world_mis: u32 = if sampling != 0.0f32 { 1u32 } else { 0u32 }
+    let fast_gi_u: u32 = if fast_gi { 1u32 } else { 0u32 }
+    IntegratorProfile {
+        total: ws_bounces(cycles, "max_bounces", 12.0f32)
+        diffuse: ws_bounces(cycles, "diffuse_bounces", 4.0f32)
+        glossy: ws_bounces(cycles, "glossy_bounces", 4.0f32)
+        transmission: ws_bounces(cycles, "transmission_bounces", 12.0f32)
+        transparent: ws_bounces(cycles, "transparent_max_bounces", 8.0f32)
+        volume: volume
+        direct: direct
+        indirect: indirect
+        blur: blur
+        exposure: ws_nonneg(cycles, "film_exposure", 1.0f32)
+        light_tree: light_tree
+        alphamode: am
+        world_mis: world_mis
+        map_resolution: map_resolution
+        fast_gi: fast_gi_u
+        ao_bounces: ao_bounces
+        fast_gi_method: fast_gi_method
+        ao_energy: ao_energy
+        ao_distance: ao_distance
+    }
+}
+
+priv fn ws_canon(v: f32) -> f32 {
+    if v == 0.0f32 {
+        return 0.0f32
+    }
+    v
+}
+
+priv fn ws_flag(cycles: Option<ba_blend.Value>, name: str, default_on: bool, bit: u32) -> u32 {
+    let on: bool = default_on
+    if property(cycles, name) is .Some(v) {
+        on = v != 0.0f32
+    }
+    let bitv: u32 = if on { 1u32 } else { 0u32 }
+    bitv << bit
+}
+
+pub fn apply(file: ba_blend.Blend, mut scene: ba_scene_graph.Scene) -> Result<(), ba_core.Error> {
+    apply_with_denoise_use_gpu_override(file, mut scene, .None)
+}
+
+pub fn apply_with_denoise_use_gpu_override(
+    file: ba_blend.Blend,
+    mut scene: ba_scene_graph.Scene,
+    denoise_use_gpu_override: Option<bool>,
+) -> Result<(), ba_core.Error> {
+    if std.text.contains(scene.provenance, "\ncycles-v1 ") {
+        return .Ok(())
+    }
+    let .Some(source) = ws_active_scene(file) else {
+        return .Ok(())
+    }
+    let display: str = ""
+    if source.field("display_settings") is .Some(d) {
+        display = d.string("display_device")
+    }
+    if !display.is_empty() {
+        scene.color.display = ba_core.lift_bsg(scene.resources.string(display))?
+    }
+    if source.field("view_settings") is .Some(settings) {
+        ws_view(mut scene, settings)?
+    }
+    let world: Option<ba_blend.Value> = source.follow("world")
+    let visibility: Option<ba_blend.Value> = .None
+    if world is .Some(w) {
+        visibility = group(w, "cycles_visibility")
+    }
+    let vis_keys: [str; 5] = ["camera", "diffuse", "glossy", "transmission", "scatter"]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        if property(visibility, vis_keys[i]) is .Some(pv) {
+            if pv == 0.0f32 {
+                scene.world.visibility = scene.world.visibility & (4294967295u32 ^ (1u32 << i.to_u32()))
+            }
+        }
+        i += 1u64
+    }
+    // `blurfac` is the serialized name, even in 5.3 (dna_rename_defs.h).
+    scene.render.shutter = interval(
+        (source.int("r.mode") & (1i64 << 14i64)) != 0i64,
+        source.float("r.blurfac"),
+        source.int("r.motion_blur_position"),
+    )
+    let cycles = group(source, "cycles")
+    let world_cycles: Option<ba_blend.Value> = .None
+    if world is .Some(w) {
+        world_cycles = group(w, "cycles")
+    }
+    let world_ao: Option<(Option<f32>, Option<f32>)> = .None
+    if world is .Some(w) {
+        let energy: Option<f32> = .None
+        if w.field("aoenergy") is .Some(_) {
+            energy = .Some(w.float("aoenergy"))
+        }
+        let distance: Option<f32> = .None
+        if w.field("aodist") is .Some(_) {
+            distance = .Some(w.float("aodist"))
+        }
+        world_ao = .Some((energy, distance))
+    }
+    let profile = integrator_profile(
+        { name => property(cycles, name) },
+        { name => property(world_cycles, name) },
+        world_ao,
+        source.int("r.alphamode"),
+    )
+    scene.provenance.push("\ncycles-v1 ${profile.total} ${profile.diffuse} ${profile.glossy} ${profile.transmission} ${profile.transparent} ${profile.volume} ${profile.direct} ${profile.indirect} ${profile.blur} ${profile.exposure} ${profile.light_tree} ${profile.alphamode} ${profile.world_mis} ${profile.map_resolution} ${profile.fast_gi} ${profile.ao_bounces} ${profile.fast_gi_method} ${profile.ao_energy} ${profile.ao_distance}")
+    let flags: u32 = ws_flag(cycles, "use_adaptive_sampling", true, 0u32)
+    flags = flags | ws_flag(cycles, "use_pixel_jitter", false, 1u32)
+    flags = flags | ws_flag(cycles, "auto_scrambling_distance", false, 2u32)
+    flags = flags | ws_flag(cycles, "film_transparent_glass", false, 3u32)
+    flags = flags | ws_flag(cycles, "use_animated_seed", false, 4u32)
+    let adaptive_threshold: f32 = 0.01f32
+    if property(cycles, "adaptive_threshold") is .Some(v) {
+        if std.f32.is_finite(v) && v >= 0.0f32 {
+            adaptive_threshold = v
+        }
+    }
+    let adaptive_min_samples: u32 = 0u32
+    if property(cycles, "adaptive_min_samples") is .Some(v) {
+        if std.f32.is_finite(v) && v >= 0.0f32 && v <= 2147483648.0f32 {
+            adaptive_min_samples = ws_f32_to_u32(v)
+        }
+    }
+    if adaptive_min_samples > 2147483647u32 {
+        adaptive_min_samples = 2147483647u32
+    }
+    let min_bounce: u32 = 0u32
+    if property(cycles, "min_light_bounces") is .Some(v) {
+        if std.f32.is_finite(v) && v >= 0.0f32 && v < 2147483648.0f32 {
+            min_bounce = ws_f32_to_u32(v)
+        }
+    }
+    let transparent_min_bounce: u32 = 0u32
+    if property(cycles, "min_transparent_bounces") is .Some(v) {
+        if std.f32.is_finite(v) && v >= 0.0f32 && v < 2147483648.0f32 {
+            transparent_min_bounce = ws_f32_to_u32(v)
+        }
+    }
+    let sampling_pattern: u32 = 5u32
+    if property(cycles, "sampling_pattern") is .Some(v) {
+        if v >= 0.0f32 && v <= 5.0f32 {
+            sampling_pattern = ws_f32_to_u32(v)
+        }
+    }
+    let scrambling_distance: f32 = 1.0f32
+    if property(cycles, "scrambling_distance") is .Some(v) {
+        if std.f32.is_finite(v) && v >= 0.0f32 {
+            scrambling_distance = v
+        }
+    }
+    let film_transparent_roughness: f32 = 0.1f32
+    if property(cycles, "film_transparent_roughness") is .Some(v) {
+        if std.f32.is_finite(v) && v >= 0.0f32 {
+            film_transparent_roughness = v
+        }
+    }
+    let denoiser_type: u32 = 0u32
+    if property(cycles, "denoiser") is .Some(v) {
+        let n = ws_f32_to_u32(v)
+        if n == 0u32 || n == 2u32 || n == 4u32 || n == 8u32 {
+            denoiser_type = n
+        }
+    }
+    let denoise_use_gpu: u8 = 0u8
+    if denoise_use_gpu_override is .Some(ov) {
+        if ov {
+            denoise_use_gpu = 2u8
+        } else {
+            denoise_use_gpu = 1u8
+        }
+    } else {
+        if property(cycles, "denoising_use_gpu") is .Some(v) {
+            if v == 0.0f32 {
+                denoise_use_gpu = 1u8
+            } else {
+                denoise_use_gpu = 2u8
+            }
+        }
+    }
+    let denoiser_prefilter: u8 = 3u8
+    if property(cycles, "denoising_prefilter") is .Some(v) {
+        if v >= 1.0f32 && v <= 3.0f32 {
+            denoiser_prefilter = ws_f32_to_u8(v)
+        }
+    }
+    let denoiser_quality: u8 = 1u8
+    if property(cycles, "denoising_quality") is .Some(v) {
+        if v >= 1.0f32 && v <= 3.0f32 {
+            denoiser_quality = ws_f32_to_u8(v)
+        }
+    }
+    let denoiser_input_passes: u8 = 3u8
+    if property(cycles, "denoising_input_passes") is .Some(v) {
+        if v >= 1.0f32 && v <= 3.0f32 {
+            denoiser_input_passes = ws_f32_to_u8(v)
+        }
+    }
+    let dither_intensity: f32 = 1.0f32
+    if source.field("r.dither_intensity") is .Some(f) {
+        let v = f.float("")
+        if std.f32.is_finite(v) && v >= 0.0f32 {
+            dither_intensity = v
+        }
+    }
+    let pixel_aspect_x: f32 = 1.0f32
+    if source.field("r.xasp") is .Some(f) {
+        let v = f.float("")
+        if std.f32.is_finite(v) && v > 0.0f32 {
+            pixel_aspect_x = v
+        }
+    }
+    let pixel_aspect_y: f32 = 1.0f32
+    if source.field("r.yasp") is .Some(f) {
+        let v = f.float("")
+        if std.f32.is_finite(v) && v > 0.0f32 {
+            pixel_aspect_y = v
+        }
+    }
+    let world_use_shadows: bool = true
+    if property(world_cycles, "use_shadows") is .Some(v) {
+        world_use_shadows = v != 0.0f32
+    }
+    let world_use_caustics: bool = false
+    if property(world_cycles, "is_caustics_light") is .Some(v) {
+        world_use_caustics = v != 0.0f32
+    }
+    let world_max_bounces: u32 = 1024u32
+    if property(world_cycles, "max_bounces") is .Some(v) {
+        if std.f32.is_finite(v) && v >= 0.0f32 && v.to_f64() < 2147483647.0f64 {
+            world_max_bounces = ws_f32_to_u32(v)
+        }
+    }
+    let cam_data: Option<ba_blend.Value> = .None
+    if source.follow("camera") is .Some(ob) {
+        if ob.follow("data") is .Some(d) {
+            if d.ty == "Camera" {
+                cam_data = .Some(d)
+            }
+        }
+    }
+    let cam_is_pano: bool = false
+    if cam_data is .Some(c) {
+        cam_is_pano = c.int("type") == 2i64
+    }
+    let pano_type: u8 = 0u8
+    if cam_is_pano {
+        let pt: i64 = 2i64
+        if cam_data is .Some(c) {
+            if c.field("panorama_type") is .Some(f) {
+                let pv = f.int("")
+                if pv >= 0i64 && pv <= 6i64 {
+                    pt = pv
+                }
+            }
+        }
+        pano_type = pt.to_u8()
+    }
+    let fisheye_fov: f32 = std.f32.PI
+    if cam_data is .Some(c) {
+        if c.field("fisheye_fov") is .Some(f) {
+            let v = f.float("")
+            if std.f32.is_finite(v) && v > 0.0f32 {
+                fisheye_fov = v
+            }
+        }
+    }
+    let fisheye_lens: f32 = 10.5f32
+    if cam_data is .Some(c) {
+        if c.field("fisheye_lens") is .Some(f) {
+            let v = f.float("")
+            if std.f32.is_finite(v) && v > 0.0f32 {
+                fisheye_lens = v
+            }
+        }
+    }
+    let need_v2: bool = false
+    if ws_canon(pixel_aspect_x) != 1.0f32 {
+        need_v2 = true
+    }
+    if ws_canon(pixel_aspect_y) != 1.0f32 {
+        need_v2 = true
+    }
+    if !world_use_shadows {
+        need_v2 = true
+    }
+    if world_use_caustics {
+        need_v2 = true
+    }
+    if world_max_bounces != 1024u32 {
+        need_v2 = true
+    }
+    if cam_is_pano {
+        need_v2 = true
+    }
+    let display_device: str = if display == "sRGB" { "" } else { display }
+    let defaults: bool = true
+    if need_v2 {
+        defaults = false
+    }
+    if flags != 0u32 {
+        defaults = false
+    }
+    if ws_canon(adaptive_threshold) != 0.01f32 {
+        defaults = false
+    }
+    if adaptive_min_samples != 0u32 {
+        defaults = false
+    }
+    if min_bounce != 0u32 {
+        defaults = false
+    }
+    if transparent_min_bounce != 0u32 {
+        defaults = false
+    }
+    if !(sampling_pattern == 1u32 || sampling_pattern == 2u32) {
+        defaults = false
+    }
+    if ws_canon(scrambling_distance) != 1.0f32 {
+        defaults = false
+    }
+    if ws_canon(film_transparent_roughness) != 0.1f32 {
+        defaults = false
+    }
+    if denoiser_type != 0u32 {
+        defaults = false
+    }
+    if denoise_use_gpu != 0u8 {
+        defaults = false
+    }
+    if denoiser_prefilter != 3u8 {
+        defaults = false
+    }
+    if denoiser_quality != 1u8 {
+        defaults = false
+    }
+    if denoiser_input_passes != 3u8 {
+        defaults = false
+    }
+    if ws_canon(dither_intensity) != 0.0f32 {
+        defaults = false
+    }
+    if !display_device.is_empty() {
+        defaults = false
+    }
+    if !defaults {
+        let data = Vec.new<u8>()
+        data.push_bytes(b"BACYC001")
+        data.push_u32_le(if need_v2 { 2u32 } else { 1u32 })
+        data.push_u32_le(flags)
+        ba_core.push_f32_le(mut data, ws_canon(adaptive_threshold))
+        data.push_u32_le(adaptive_min_samples)
+        data.push_u32_le(min_bounce)
+        data.push_u32_le(transparent_min_bounce)
+        data.push_u32_le(sampling_pattern)
+        ba_core.push_f32_le(mut data, ws_canon(scrambling_distance))
+        ba_core.push_f32_le(mut data, ws_canon(film_transparent_roughness))
+        data.push_u32_le(denoiser_type)
+        data.push(denoise_use_gpu)
+        data.push(denoiser_prefilter)
+        data.push(denoiser_quality)
+        data.push(denoiser_input_passes)
+        ba_core.push_f32_le(mut data, ws_canon(dither_intensity))
+        data.push_u32_le(display_device.len().to_u32())
+        data.push_str(display_device)
+        if need_v2 {
+            ba_core.push_f32_le(mut data, ws_canon(pixel_aspect_x))
+            ba_core.push_f32_le(mut data, ws_canon(pixel_aspect_y))
+            let world_flags: u8 = (if world_use_shadows { 1u8 } else { 0u8 }) | ((if world_use_caustics { 1u8 } else { 0u8 }) << 1u8)
+            data.push(world_flags)
+            data.push_u32_le(world_max_bounces)
+            data.push(if cam_is_pano { 1u8 } else { 0u8 })
+            data.push(pano_type)
+            ba_core.push_f32_le(mut data, ws_canon(fisheye_fov))
+            ba_core.push_f32_le(mut data, ws_canon(fisheye_lens))
+        }
+        let hash = ba_scene_graph.slab_hash(13u16, 1u16, 1u32, data.len(), data.view_of())
+        scene.assets.insert(ba_core.id_from_slice(hash, 0u64), move data)
+    }
+    .Ok(())
+}

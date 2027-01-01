@@ -1,0 +1,1562 @@
+//! Animation keyframe authoring, F-Curve access, NLA layers and RNA path helpers.
+//!
+//! Keyframes live in the authored SDNA document as layered Blender 5.3
+//! actions (slot, layer, keyframe strip, strip data, channel bag, F-Curve and
+//! BezTriple array), with a fallback for legacy `bAction.curves` lists.
+
+namespace ba_core.dom
+
+priv fn dab_contains_nul(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn dab_path_invalid(path: str) -> bool {
+    path.is_empty() || dab_contains_nul(path)
+}
+
+
+priv fn dab_hex(value: u64) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    out.push("0x")
+    let started = false
+    let shift: i64 = 60i64
+    while shift >= 0i64 {
+        let nib = (value >> shift.to_u64()) & 15u64
+        if nib != 0u64 || started || shift == 0i64 {
+            let idx = nib
+            out.push(digits[idx..idx + 1u64].clone())
+            started = true
+        }
+        shift -= 4i64
+    }
+    out
+}
+
+priv fn dab_new_key_data(frame: f32, value: f32) -> daa_KeyData {
+    daa_KeyData {
+        frame: frame,
+        value: value,
+        handle_left: [frame - 1.0f32, value],
+        handle_right: [frame + 1.0f32, value],
+        interpolation: 2u8,
+        handle_left_type: 4u8,
+        handle_right_type: 4u8,
+        f1: 1u8,
+        f2: 1u8,
+        f3: 1u8,
+        easing: 0u8,
+        back: 1.70158f32,
+        amplitude: 0.8f32,
+        period: 4.1f32,
+    }
+}
+
+priv fn dab_linear_key(frame: f32, value: f32) -> daa_KeyData {
+    let key = dab_new_key_data(frame, value)
+    key.interpolation = 1u8
+    key
+}
+
+priv fn dab_frame_f32(eng: NativeEngine, frame: Option<f64>) -> Result<f32, ShimError> {
+    let raw: f64 = match frame {
+        .Some(v) => v
+        .None => eng.frame().to_f64()
+    }
+    if !std.f64.is_finite(raw) {
+        return .Err(ShimError.value("non-finite keyframe frame"))
+    }
+    let f = raw.to_f32()
+    if !std.f32.is_finite(f) {
+        return .Err(ShimError.range("keyframe frame outside range"))
+    }
+    .Ok(f)
+}
+
+priv fn dab_read_property_components(
+    eng: NativeEngine,
+    h: Handle,
+    path: str,
+    index: i32,
+) -> Result<Vec<(i32, f32)>, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let values = eng.property_values(h, path)?
+    if values.is_empty() {
+        return .Err(ShimError.missing("property \"${path}\""))
+    }
+    let vi = 0u64
+    while vi < values.len() {
+        if !std.f32.is_finite(values[vi]) {
+            return .Err(ShimError.value("non-finite property \"${path}\""))
+        }
+        vi += 1u64
+    }
+    if index < -1i32 {
+        return .Err(ShimError.range("invalid array index ${index}"))
+    }
+    if index == -1i32 {
+        let out = Vec.with_capacity<(i32, f32)>(values.len())
+        let i = 0u64
+        while i < values.len() {
+            out.push((i.to_i32(), values[i]))
+            i += 1u64
+        }
+        return .Ok(out)
+    }
+    let want = index.to_u64()
+    if want >= values.len() {
+        return .Err(ShimError.range("array index ${index} out of range"))
+    }
+    let out = Vec.new<(i32, f32)>()
+    out.push((index, values[want]))
+    .Ok(out)
+}
+
+priv fn dab_read_bezt_f32(bytes: [u8], off: u64, endian: ba_blend.Endian) -> Result<f32, ShimError> {
+    if off > bytes.len() || bytes.len() - off < 4u64 {
+        return .Err(ShimError.invalid("truncated BezTriple"))
+    }
+    let chunk: [u8; 4] = [bytes[off], bytes[off + 1u64], bytes[off + 2u64], bytes[off + 3u64]]
+    .Ok(std.f32.from_bits(ba_blend.Endian.u32(endian, chunk)))
+}
+
+priv fn dab_total_key_f32(x: f32) -> u32 {
+    let bits = std.f32.to_bits(x)
+    if (bits & 0x80000000u32) != 0u32 {
+        return ~bits
+    }
+    bits ^ 0x80000000u32
+}
+
+priv fn dab_total_cmp_f32(a: f32, b: f32) -> Ordering {
+    let ka = dab_total_key_f32(a)
+    let kb = dab_total_key_f32(b)
+    if ka < kb {
+        return .Less
+    }
+    if ka > kb {
+        return .Greater
+    }
+    .Equal
+}
+
+pub fn NativeEngine.keyframe_insert(
+    mut eng: NativeEngine,
+    h: Handle,
+    path: str,
+    index: i32,
+    frame: Option<f64>,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if dab_path_invalid(path) {
+        return .Err(ShimError.value("invalid animation data path"))
+    }
+    eng.writable(h)?
+    eng.check_driven(h, path)?
+    let frame_f = dab_frame_f32(eng, frame)?
+    let targets = dab_read_property_components(eng, h, path, index)?
+    let owner = eng.animation_owner(h, path)?
+    let action_path = owner.action_path.clone()
+    return eng.edit { mut e =>
+        let container = dab_prepared_container(mut e, owner)?
+        for pair in targets {
+            let array_index = pair.0
+            let value = pair.1
+            daa_upsert_curve(mut e, mut container, action_path, array_index, frame_f, value)?
+        }
+        daa_finalize_container(mut e, container)?
+        .Ok(())
+    }
+}
+
+pub fn NativeEngine.keyframes_insert(
+    mut eng: NativeEngine,
+    h: Handle,
+    path: str,
+    keys: [(f64, Vec<f32>)],
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if dab_path_invalid(path) {
+        return .Err(ShimError.value("invalid animation data path"))
+    }
+    eng.writable(h)?
+    eng.check_driven(h, path)?
+    let width = eng.property_values(h, path)?.len()
+    if width == 0u64 {
+        return .Err(ShimError.missing("property \"${path}\""))
+    }
+    let frames = Vec.with_capacity<f32>(keys.len())
+    let ki = 0u64
+    while ki < keys.len() {
+        let frame_v = keys[ki].0
+        let values = keys[ki].1
+        if values.len() != width {
+            return .Err(ShimError.value("property \"${path}\" has ${width} component(s), a key has ${values.len()}"))
+        }
+        let vi = 0u64
+        while vi < values.len() {
+            if !std.f32.is_finite(values[vi]) {
+                return .Err(ShimError.value("non-finite key of \"${path}\""))
+            }
+            vi += 1u64
+        }
+        let f = dab_frame_f32(eng, .Some(frame_v))?
+        if frames.len() > 0u64 && frames[frames.len() - 1u64] >= f {
+            return .Err(ShimError.value("keyframes must rise strictly"))
+        }
+        frames.push(f)
+        ki += 1u64
+    }
+    if frames.is_empty() {
+        return .Ok(())
+    }
+    let owner = eng.animation_owner(h, path)?
+    let action_path = owner.action_path.clone()
+    let components = Vec.with_capacity<Vec<(f32, f32)>>(width)
+    let component = 0u64
+    while component < width {
+        let series = Vec.with_capacity<(f32, f32)>(frames.len())
+        let fi = 0u64
+        while fi < frames.len() {
+            let values = keys[fi].1
+            series.push((frames[fi], values[component]))
+            fi += 1u64
+        }
+        components.push(series)
+        component += 1u64
+    }
+    return eng.edit { mut e =>
+        let container = dab_prepared_container(mut e, owner)?
+        let ci = 0u64
+        while ci < components.len() {
+            let series = components[ci]
+            daa_upsert_curve_keys(mut e, mut container, action_path, ci.to_i32(), series.view_of(), false)?
+            ci += 1u64
+        }
+        daa_finalize_container(mut e, container)?
+        .Ok(())
+    }
+}
+
+pub fn NativeEngine.keyframes_insert_batch(
+    mut eng: NativeEngine,
+    h: Handle,
+    channels: [(str, Vec<(f64, Vec<f32>)>)],
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    return eng.write_keyframes(h, channels, false)
+}
+
+pub fn NativeEngine.keyframes_replace(
+    mut eng: NativeEngine,
+    h: Handle,
+    channels: [(str, Vec<(f64, Vec<f32>)>)],
+    repeat: bool,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    return eng.transaction { mut engine =>
+        engine.write_keyframes(h, channels, true)?
+        let bound = match engine.bound_action(h)? {
+            .Some(pair) => pair
+            .None => return .Ok(())
+        }
+        let action_handle = bound.handle
+        let slot = bound.slot
+        let owner = action_handle.owner()
+        let parsed_opt = {
+            let value = engine.value(action_handle)?
+            ba_blend.rig_action(value)
+        }
+        let parsed = match parsed_opt {
+            .Some(a) => a
+            .None => return .Err(ShimError.invalid("invalid action data"))
+        }
+        let curves = Vec.new<u64>()
+        for curve in parsed.slot_fcurves(slot) {
+            let matched = false
+            for channel in channels {
+                if channel.0 == curve.rna_path {
+                    matched = true
+                    break
+                }
+            }
+            if matched {
+                curves.push(curve.old)
+            }
+        }
+        return engine.edit { mut e =>
+            let ci = 0u64
+            while ci < curves.len() {
+                daa_set_repeating(mut e, owner, curves[ci], repeat)?
+                ci += 1u64
+            }
+            .Ok(())
+        }
+    }
+}
+
+priv fn NativeEngine.write_keyframes(
+    mut eng: NativeEngine,
+    h: Handle,
+    channels: [(str, Vec<(f64, Vec<f32>)>)],
+    replace: bool,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if channels.is_empty() {
+        return .Ok(())
+    }
+    eng.writable(h)?
+    let first_owner: Option<daa_AnimOwner> = .None
+    let prepared = Vec.with_capacity<(str, Vec<Vec<(f32, f32)>>)>(channels.len())
+    let is_id_owner = {
+        let id_value = eng.value(h)?
+        match id_value.field("id.name") {
+            .Some(_) => true
+            .None => false
+        }
+    }
+    let has_drivers = {
+        let id_value = eng.value(h)?
+        match id_value.follow("adt") {
+            .Some(adt) => !adt.list("drivers").is_empty()
+            .None => false
+        }
+    }
+    let ci = 0u64
+    while ci < channels.len() {
+        let path = channels[ci].0
+        let keys = channels[ci].1
+        ci += 1u64
+        if keys.is_empty() {
+            continue
+        }
+        if dab_path_invalid(path) {
+            return .Err(ShimError.value("invalid animation data path"))
+        }
+        if has_drivers {
+            eng.check_driven(h, path)?
+        }
+        let width: u64 = if is_id_owner && path.starts_with("pose.bones[") {
+            if path.ends_with("].location") || path.ends_with("].scale") || path.ends_with("].rotation_euler") {
+                3u64
+            } else if path.ends_with("].rotation_quaternion") {
+                4u64
+            } else {
+                eng.property_values(h, path)?.len()
+            }
+        } else if is_id_owner && path.starts_with("key_blocks[") && path.ends_with("].value") {
+            1u64
+        } else {
+            eng.property_values(h, path)?.len()
+        }
+        if width == 0u64 {
+            return .Err(ShimError.missing("property \"${path}\""))
+        }
+        let frames = Vec.with_capacity<f32>(keys.len())
+        let ki = 0u64
+        while ki < keys.len() {
+            let frame_v = keys[ki].0
+            let values = keys[ki].1
+            if values.len() != width {
+                return .Err(ShimError.value("property \"${path}\" has ${width} component(s), a key has ${values.len()}"))
+            }
+            let vi = 0u64
+            while vi < values.len() {
+                if !std.f32.is_finite(values[vi]) {
+                    return .Err(ShimError.value("non-finite key of \"${path}\""))
+                }
+                vi += 1u64
+            }
+            let f = dab_frame_f32(eng, .Some(frame_v))?
+            if frames.len() > 0u64 && frames[frames.len() - 1u64] >= f {
+                return .Err(ShimError.value("keyframes must rise strictly"))
+            }
+            frames.push(f)
+            ki += 1u64
+        }
+        let action_path: str = if first_owner is .None {
+            let owner = eng.animation_owner(h, path)?
+            let ap = owner.action_path.clone()
+            first_owner = .Some(owner)
+            ap
+        } else if is_id_owner {
+            path.clone()
+        } else {
+            let owner = eng.animation_owner(h, path)?
+            owner.action_path.clone()
+        }
+        let components = Vec.with_capacity<Vec<(f32, f32)>>(width)
+        let component = 0u64
+        while component < width {
+            let series = Vec.with_capacity<(f32, f32)>(frames.len())
+            let fi = 0u64
+            while fi < frames.len() {
+                let values = keys[fi].1
+                series.push((frames[fi], values[component]))
+                fi += 1u64
+            }
+            components.push(series)
+            component += 1u64
+        }
+        prepared.push((action_path, components))
+    }
+    let owner = match first_owner {
+        .Some(o) => o
+        .None => return .Ok(())
+    }
+    return eng.edit { mut e =>
+        let container = dab_prepared_container(mut e, owner)?
+        if container.curves.is_empty() {
+            let pi = 0u64
+            while pi < prepared.len() {
+                let action_path = prepared[pi].0.clone()
+                let components = prepared[pi].1
+                let ai = 0u64
+                while ai < components.len() {
+                    let series = components[ai]
+                    let key_data = Vec.with_capacity<daa_KeyData>(series.len())
+                    let si = 0u64
+                    while si < series.len() {
+                        key_data.push(dab_linear_key(series[si].0, series[si].1))
+                        si += 1u64
+                    }
+                    let curve = daa_create_fcurve(mut e, container.namespace_owner, action_path, ai.to_i32(), key_data.view_of())?
+                    if !container.layered {
+                        e.push(container.owner_key, "curves", curve.key)?
+                    }
+                    let spec = daa_CurveSpec {
+                        addr: curve.key.old,
+                        path_old: curve.path_old,
+                        bezt_old: curve.bezt_old,
+                        path: action_path.clone(),
+                        array_index: ai.to_i32(),
+                        keys: key_data,
+                    }
+                    container.curves.push(spec)
+                    ai += 1u64
+                }
+                pi += 1u64
+            }
+        } else {
+            let pi = 0u64
+            while pi < prepared.len() {
+                let action_path = prepared[pi].0.clone()
+                let components = prepared[pi].1
+                let ai = 0u64
+                while ai < components.len() {
+                    let series = components[ai]
+                    daa_upsert_curve_keys(mut e, mut container, action_path, ai.to_i32(), series.view_of(), replace)?
+                    ai += 1u64
+                }
+                pi += 1u64
+            }
+        }
+        daa_finalize_container(mut e, container)?
+        .Ok(())
+    }
+}
+
+pub fn NativeEngine.keyframes_insert_frame_batch(
+    mut eng: NativeEngine,
+    h: Handle,
+    frame: f64,
+    channels: [(str, Vec<f32>)],
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if channels.is_empty() {
+        return .Ok(())
+    }
+    eng.writable(h)?
+    let frame_f = dab_frame_f32(eng, .Some(frame))?
+    let first_path = channels[0u64].0.clone()
+    let first_owner = eng.animation_owner(h, first_path)?
+    let prepared = Vec.with_capacity<(str, Vec<f32>)>(channels.len())
+    for channel in channels {
+        let path = channel.0
+        let values = channel.1
+        if dab_path_invalid(path) {
+            return .Err(ShimError.value("invalid animation data path"))
+        }
+        if values.is_empty() {
+            return .Err(ShimError.value("invalid key values for \"${path}\""))
+        }
+        let vi = 0u64
+        while vi < values.len() {
+            if !std.f32.is_finite(values[vi]) {
+                return .Err(ShimError.value("invalid key values for \"${path}\""))
+            }
+            vi += 1u64
+        }
+        let owner = eng.animation_owner(h, path)?
+        prepared.push((owner.action_path, values.clone()))
+    }
+    return eng.edit { mut e =>
+        let container = dab_prepared_container(mut e, first_owner)?
+        let pi = 0u64
+        while pi < prepared.len() {
+            let action_path = prepared[pi].0.clone()
+            let values = prepared[pi].1
+            let vi = 0u64
+            while vi < values.len() {
+                daa_upsert_curve(mut e, mut container, action_path, vi.to_i32(), frame_f, values[vi])?
+                vi += 1u64
+            }
+            pi += 1u64
+        }
+        daa_finalize_container(mut e, container)?
+        .Ok(())
+    }
+}
+
+pub fn NativeEngine.keyframe_delete(
+    mut eng: NativeEngine,
+    h: Handle,
+    path: str,
+    index: i32,
+    frame: Option<f64>,
+) -> Result<bool, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if dab_path_invalid(path) {
+        return .Err(ShimError.value("invalid animation data path"))
+    }
+    if index < -1i32 {
+        return .Err(ShimError.range("invalid array index ${index}"))
+    }
+    eng.writable(h)?
+    eng.check_driven(h, path)?
+    let frame_f = dab_frame_f32(eng, frame)?
+    let owner = eng.animation_owner(h, path)?
+    let action_path = owner.action_path.clone()
+    return eng.edit { mut e =>
+        let existing = dab_existing_container(e.file(), owner)?
+        let container = match existing {
+            .Some(c) => c
+            .None => return .Ok(false)
+        }
+        let removed = daa_delete_keys(mut e, mut container, action_path, index, frame_f)?
+        if removed {
+            daa_finalize_container(mut e, container)?
+        }
+        .Ok(removed)
+    }
+}
+
+pub fn NativeEngine.animation_data_create(mut eng: NativeEngine, h: Handle) -> Result<Handle, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let existing: u64 = {
+        let v = eng.value(h)?
+        let type_name = v.ty.clone()
+        match v.field("adt") {
+            .None => return .Err(ShimError.unsupported("${type_name} has no animation data"))
+            .Some(_) => {}
+        }
+        v.ptr("adt")
+    }
+    let owner = h.owner()
+    if existing != 0u64 {
+        return eng.handle(Key.data(owner, existing))
+    }
+    eng.writable(h)?
+    let target_key = h.key
+    let adt_old = eng.edit { mut e =>
+        let adt = e.add(owner, "AnimData", 1u64)?
+        if daa_has_field(e.file(), "AnimData", "act_influence") {
+            e.floats(adt, "act_influence", [1.0f32])?
+        }
+        e.ptr(target_key, "adt", adt.old)?
+        .Ok(adt.old)
+    }?
+    eng.handle(Key.data(owner, adt_old))
+}
+
+pub fn NativeEngine.animation_data_set_blend_mode(
+    mut eng: NativeEngine,
+    h: Handle,
+    blend_mode: i32,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let adt = eng.animation_data_create(h)?
+    let key = adt.key
+    let value = blend_mode.to_i64()
+    return eng.edit { mut e =>
+        if daa_has_field(e.file(), "AnimData", "act_blendmode") {
+            e.int(key, "act_blendmode", value)?
+        }
+        .Ok(())
+    }
+}
+
+pub fn NativeEngine.upsert_nla_layer(
+    mut eng: NativeEngine,
+    obj: u64,
+    layer_name: str,
+    combine: bool,
+    first_frame: f32,
+    last_frame: f32,
+    channels: [(str, Vec<(f64, Vec<f32>)>)],
+) -> Result<u64, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if layer_name.is_empty() || layer_name.len() > 63u64 || dab_contains_nul(layer_name) {
+        return .Err(ShimError.value("invalid NLA layer name"))
+    }
+    if !std.f32.is_finite(first_frame) || !std.f32.is_finite(last_frame) || last_frame < first_frame {
+        return .Err(ShimError.value("invalid NLA layer frame range"))
+    }
+    let object = eng.handle(Key.id(obj))?
+    let is_object = {
+        let v = eng.value(object)?
+        v.ty == "Object"
+    }
+    if !is_object {
+        return .Err(ShimError.invalid("expected an Object"))
+    }
+    eng.writable(object)?
+    let prepared = Vec.with_capacity<(str, Vec<Vec<(f32, f32)>>)>(channels.len())
+    let ci = 0u64
+    while ci < channels.len() {
+        let path = channels[ci].0
+        let keys = channels[ci].1
+        ci += 1u64
+        if dab_path_invalid(path) {
+            return .Err(ShimError.value("invalid animation data path"))
+        }
+        if keys.is_empty() {
+            continue
+        }
+        let width = keys[0u64].1.len()
+        if width == 0u64 {
+            return .Err(ShimError.value("channel \"${path}\" has no components"))
+        }
+        let frames = Vec.with_capacity<f32>(keys.len())
+        let ki = 0u64
+        while ki < keys.len() {
+            let frame_v = keys[ki].0
+            let values = keys[ki].1
+            if values.len() != width {
+                return .Err(ShimError.value("channel \"${path}\" has ${width} component(s), a key has ${values.len()}"))
+            }
+            let vi = 0u64
+            while vi < values.len() {
+                if !std.f32.is_finite(values[vi]) {
+                    return .Err(ShimError.value("non-finite key of \"${path}\""))
+                }
+                vi += 1u64
+            }
+            let f = dab_frame_f32(eng, .Some(frame_v))?
+            if frames.len() > 0u64 && frames[frames.len() - 1u64] >= f {
+                return .Err(ShimError.value("keyframes must rise strictly"))
+            }
+            frames.push(f)
+            ki += 1u64
+        }
+        let components = Vec.with_capacity<Vec<(f32, f32)>>(width)
+        let component = 0u64
+        while component < width {
+            let series = Vec.with_capacity<(f32, f32)>(frames.len())
+            let fi = 0u64
+            while fi < frames.len() {
+                let values = keys[fi].1
+                series.push((frames[fi], values[component]))
+                fi += 1u64
+            }
+            components.push(series)
+            component += 1u64
+        }
+        prepared.push((path.clone(), components))
+    }
+    let first_frame_f = dab_frame_f32(eng, .Some(first_frame.to_f64()))?
+    let last_frame_f = dab_frame_f32(eng, .Some(last_frame.to_f64()))?
+    let blend_mode: i64 = if combine { 4i64 } else { 0i64 }
+    let layer_name_owned = layer_name.clone()
+    return eng.transaction { mut engine =>
+        let object = engine.handle(Key.id(obj))?
+        let adt = engine.animation_data_create(object)?
+        let adt_old = adt.old()
+        let adt_key = Key.data(obj, adt_old)
+        let existing: Option<(u64, u64, i32)> = .None
+        {
+            let adt_value = engine.value(adt)?
+            let tracks = adt_value.list("nla_tracks")
+            let stop = false
+            for track in tracks {
+                if stop {
+                    break
+                }
+                let strips = track.list("strips")
+                for strip in strips {
+                    if strip.ty == "NlaStrip" && strip.string("name") == layer_name_owned {
+                        existing = .Some((strip.old, strip.ptr("act"), strip.int("action_slot_handle").to_i32()))
+                        stop = true
+                        break
+                    }
+                }
+            }
+        }
+        let existing_action: u64 = 0u64
+        let slot_hint: i32 = 0i32
+        match existing.clone() {
+            .Some(triple) => {
+                let act = triple.1
+                let slot = triple.2
+                if act != 0u64 {
+                    let has_slots = {
+                        let act_opt = engine.document().get(act)
+                        match act_opt {
+                            .Some(av) => match ba_blend.rig_action(av) {
+                                .Some(parsed_act) => !parsed_act.slots.is_empty()
+                                .None => false
+                            }
+                            .None => false
+                        }
+                    }
+                    if has_slots {
+                        existing_action = act
+                        slot_hint = slot
+                    }
+                }
+            }
+            .None => {}
+        }
+        let owner = engine.animation_owner(object, "location")?
+        let action_old = engine.edit { mut e =>
+            let action_arg: Option<u64> = if existing_action != 0u64 { .Some(existing_action) } else { .None }
+            let container = dab_prepare_unbound_action_container(mut e, owner, action_arg, slot_hint)?
+            if existing_action != 0u64 {
+                let old_curves = container.curves
+                container.curves = Vec.new<daa_CurveSpec>()
+                let oi = 0u64
+                while oi < old_curves.len() {
+                    daa_delete_curve_blocks(
+                        mut e,
+                        container.namespace_owner,
+                        container.layered,
+                        false,
+                        old_curves[oi].addr,
+                        old_curves[oi].bezt_old,
+                        old_curves[oi].path_old,
+                    )?
+                    oi += 1u64
+                }
+                daa_finalize_container(mut e, container)?
+            }
+            let pi = 0u64
+            while pi < prepared.len() {
+                let path = prepared[pi].0.clone()
+                let components = prepared[pi].1
+                let ci = 0u64
+                while ci < components.len() {
+                    let series = components[ci]
+                    daa_upsert_curve_keys(mut e, mut container, path, ci.to_i32(), series.view_of(), true)?
+                    ci += 1u64
+                }
+                pi += 1u64
+            }
+            daa_finalize_container(mut e, container)?
+            .Ok(container.namespace_owner)
+        }?
+        let slot_info = {
+            let doc = engine.document()
+            let action_value = match doc.get(action_old) {
+                .Some(v) => {
+                    if v.ty == "bAction" {
+                        v
+                    } else {
+                        return .Err(ShimError.missing("new NLA action is missing"))
+                    }
+                }
+                .None => return .Err(ShimError.missing("new NLA action is missing"))
+            }
+            let parsed = match ba_blend.rig_action(action_value) {
+                .Some(p) => p
+                .None => return .Err(ShimError.invalid("invalid NLA action block"))
+            }
+            match parsed.slot(slot_hint) {
+                .Some(s) => (s.handle, s.name.clone())
+                .None => {
+                    if parsed.slots.is_empty() {
+                        return .Err(ShimError.invalid("NLA action has no slot"))
+                    }
+                    (parsed.slots[0u64].handle, parsed.slots[0u64].name.clone())
+                }
+            }
+        }
+        let slot_handle = slot_info.0
+        let slot_name = slot_info.1
+        let existing_strip: Option<u64> = match existing.clone() {
+            .Some(triple) => .Some(triple.0)
+            .None => .None
+        }
+        let end: f32 = if last_frame_f > first_frame_f {
+            last_frame_f
+        } else {
+            first_frame_f + 1.0f32
+        }
+        return engine.edit { mut e =>
+            let strip_old: u64 = match existing_strip {
+                .Some(s) => s
+                .None => {
+                    let track_index = {
+                        let v = e.value(adt_key)?
+                        v.list("nla_tracks").len().to_i64()
+                    }
+                    let track = e.add(obj, "NlaTrack", 1u64)?
+                    if daa_has_field(e.file(), "NlaTrack", "flag") {
+                        e.int(track, "flag", 0i64)?
+                    }
+                    if daa_has_field(e.file(), "NlaTrack", "index") {
+                        e.int(track, "index", track_index)?
+                    }
+                    if daa_has_field(e.file(), "NlaTrack", "name") {
+                        e.string(track, "name", layer_name_owned)?
+                    }
+                    e.push(adt_key, "nla_tracks", track)?
+                    let strip = e.add(obj, "NlaStrip", 1u64)?
+                    if daa_has_field(e.file(), "NlaStrip", "name") {
+                        e.string(strip, "name", layer_name_owned)?
+                    }
+                    e.push(track, "strips", strip)?
+                    strip.old
+                }
+            }
+            let strip_key = Key.data(obj, strip_old)
+            e.ptr(strip_key, "act", action_old)?
+            let slot_field = if daa_has_field(e.file(), "NlaStrip", "action_slot_handle") {
+                "action_slot_handle"
+            } else {
+                "slot_handle"
+            }
+            e.int(strip_key, slot_field, slot_handle.to_i64())?
+            if daa_has_field(e.file(), "NlaStrip", "action_slot_name") {
+                e.string(strip_key, "action_slot_name", slot_name)?
+            }
+            let float_fields = [
+                ("influence", 1.0f32),
+                ("strip_time", 0.0f32),
+                ("start", first_frame_f),
+                ("end", end),
+                ("actstart", first_frame_f),
+                ("actend", end),
+                ("repeat", 1.0f32),
+                ("scale", 1.0f32),
+                ("blendin", 0.0f32),
+                ("blendout", 0.0f32),
+            ]
+            for pair in float_fields {
+                if daa_has_field(e.file(), "NlaStrip", pair.0) {
+                    e.floats(strip_key, pair.0, [pair.1])?
+                }
+            }
+            let int_fields = [
+                ("blendmode", blend_mode),
+                ("extendmode", 1i64),
+                ("type", 0i64),
+                ("flag", 0i64),
+            ]
+            for pair in int_fields {
+                if daa_has_field(e.file(), "NlaStrip", pair.0) {
+                    e.int(strip_key, pair.0, pair.1)?
+                }
+            }
+            .Ok(strip_old)
+        }
+    }
+}
+
+pub fn NativeEngine.action_fcurve_ensure_for_datablock(
+    mut eng: NativeEngine,
+    action: Handle,
+    datablock: Handle,
+    path: str,
+    index: i32,
+) -> Result<Handle, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let action_is_action = {
+        let v = eng.value(action)?
+        v.ty == "bAction"
+    }
+    if !action_is_action {
+        return .Err(ShimError.invalid("expected an Action"))
+    }
+    if dab_path_invalid(path) {
+        return .Err(ShimError.value("invalid animation data path"))
+    }
+    let array_index: i32 = if index > 0i32 { index } else { 0i32 }
+    eng.writable(action)?
+    let owner = eng.animation_owner(datablock, path)?
+    let bind_datablock = owner.action_old == action.old()
+    owner.action_old = action.old()
+    if !bind_datablock {
+        owner.adt_old = 0u64
+        owner.slot_handle = 0i32
+    } else {
+        eng.writable(datablock)?
+    }
+    let action_path = owner.action_path.clone()
+    let action_owner = action.old()
+    let curve_old = eng.edit { mut e =>
+        let container = if bind_datablock {
+            dab_prepared_container(mut e, owner)?
+        } else {
+            let saved_target = owner.target_key
+            let saved_adt = {
+                let v = e.value(saved_target)?
+                v.ptr("adt")
+            }
+            let c = dab_prepared_container(mut e, owner)?
+            if saved_adt == 0u64 {
+                let now_adt = {
+                    let v = e.value(saved_target)?
+                    v.ptr("adt")
+                }
+                if now_adt != 0u64 {
+                    let _ = e.ptr(saved_target, "adt", 0u64)
+                    let _ = e.delete(Key.data(owner.namespace_owner, now_adt))
+                }
+            }
+            c
+        }
+        let ci = 0u64
+        while ci < container.curves.len() {
+            if container.curves[ci].path == action_path && container.curves[ci].array_index == array_index {
+                return .Ok(container.curves[ci].addr)
+            }
+            ci += 1u64
+        }
+        let path_field = daa_fcurve_path_field(e.file())?
+        let curve = e.add(container.namespace_owner, "FCurve", 1u64)?
+        let path_old = daa_write_text_field(mut e, container.namespace_owner, curve, "FCurve", path_field, action_path)?
+        e.ptr(curve, "bezt", 0u64)?
+        e.int(curve, "totvert", 0i64)?
+        e.int(curve, "array_index", array_index.to_i64())?
+        if daa_has_field(e.file(), "FCurve", "flag") {
+            e.int(curve, "flag", 7i64)?
+        }
+        if daa_has_field(e.file(), "FCurve", "auto_smoothing") {
+            e.int(curve, "auto_smoothing", 1i64)?
+        }
+        if !container.layered {
+            e.push(container.owner_key, "curves", curve)?
+        }
+        let spec = daa_CurveSpec {
+            addr: curve.old,
+            path_old: path_old,
+            bezt_old: 0u64,
+            path: action_path.clone(),
+            array_index: array_index,
+            keys: Vec.new<daa_KeyData>(),
+        }
+        container.curves.push(spec)
+        daa_finalize_container(mut e, container)?
+        .Ok(curve.old)
+    }?
+    eng.handle(Key.data(action_owner, curve_old))
+}
+
+pub fn NativeEngine.fcurve_keyframe_count(eng: NativeEngine, curve: Handle) -> Result<u64, ShimError> {
+    let v = eng.value(curve)?
+    if v.ty != "FCurve" {
+        return .Err(ShimError.invalid("expected an FCurve"))
+    }
+    let raw = v.int("totvert")
+    if raw > 0i64 {
+        return .Ok(raw.to_u64())
+    }
+    .Ok(0u64)
+}
+
+pub fn NativeEngine.fcurve_keyframe_points_add(
+    mut eng: NativeEngine,
+    curve: Handle,
+    count: u64,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let curve_meta = {
+        let v = eng.value(curve)?
+        if v.ty != "FCurve" {
+            return .Err(ShimError.invalid("expected an FCurve"))
+        }
+        let raw = v.int("totvert")
+        let existing_v = if raw > 0i64 { raw.to_u64() } else { 0u64 }
+        (existing_v, v.ptr("bezt"))
+    }
+    let existing: u64 = curve_meta.0
+    let old_bezt: u64 = curve_meta.1
+    eng.writable(curve)?
+    if count == 0u64 {
+        return .Ok(())
+    }
+    let total = match ba_core.checked_add_u64(existing, count) {
+        .Some(v) => v
+        .None => return .Err(ShimError.range("invalid keyframe count"))
+    }
+    let owner = curve.owner()
+    let curve_key = curve.key
+    return eng.edit { mut e =>
+        let layout = daa_bez_layout(e.file())?
+        let endian = e.owned.header.endian
+        let new_block = e.add(owner, "BezTriple", total)?
+        let old_bytes: Option<Vec<u8>> = .None
+        if old_bezt != 0u64 && existing > 0u64 {
+            let want = match ba_core.checked_mul_u64(existing, layout.size) {
+                .Some(v) => v
+                .None => return .Err(ShimError.range("keyframe array overflow"))
+            }
+            match e.bytes(Key.data(owner, old_bezt)) {
+                .Ok(b) => {
+                    if want <= b.len() {
+                        let slice = b[0u64..want]
+                        old_bytes = .Some(slice.to_vec())
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        {
+            let dst = e.bytes_mut(new_block)?
+            let copy_n: u64 = match old_bytes {
+                .Some(src) => {
+                    let k = 0u64
+                    while k < src.len() {
+                        dst[k] = src[k]
+                        k += 1u64
+                    }
+                    existing
+                }
+                .None => 0u64
+            }
+            let i = copy_n
+            while i < total {
+                let base = i * layout.size
+                let key = dab_new_key_data(0.0f32, 0.0f32)
+                let coords = [
+                    key.handle_left[0],
+                    key.handle_left[1],
+                    0.0f32,
+                    key.frame,
+                    key.value,
+                    0.0f32,
+                    key.handle_right[0],
+                    key.handle_right[1],
+                    0.0f32,
+                ]
+                let j = 0u64
+                while j < 9u64 {
+                    daa_put_f32(mut dst, base + layout.vec.offset + j * 4u64, coords[j], endian)?
+                    j += 1u64
+                }
+                daa_put_optional_uint(mut dst, base, layout.ipo, key.interpolation.to_u64(), endian)?
+                daa_put_optional_uint(mut dst, base, layout.h1, key.handle_left_type.to_u64(), endian)?
+                daa_put_optional_uint(mut dst, base, layout.h2, key.handle_right_type.to_u64(), endian)?
+                daa_put_optional_uint(mut dst, base, layout.f1, key.f1.to_u64(), endian)?
+                daa_put_optional_uint(mut dst, base, layout.f2, key.f2.to_u64(), endian)?
+                daa_put_optional_uint(mut dst, base, layout.f3, key.f3.to_u64(), endian)?
+                i += 1u64
+            }
+        }
+        e.ptr(curve_key, "bezt", new_block.old)?
+        e.int(curve_key, "totvert", total.to_i64())?
+        if old_bezt != 0u64 {
+            let _ = e.delete(Key.data(owner, old_bezt))
+        }
+        .Ok(())
+    }
+}
+
+pub fn NativeEngine.fcurve_keyframe_points_get_co(eng: NativeEngine, curve: Handle) -> Result<Vec<f32>, ShimError> {
+    let v = eng.value(curve)?
+    if v.ty != "FCurve" {
+        return .Err(ShimError.invalid("expected an FCurve"))
+    }
+    let raw = v.int("totvert")
+    let total = if raw > 0i64 { raw.to_u64() } else { 0u64 }
+    if total == 0u64 {
+        return .Ok(Vec.new<f32>())
+    }
+    let doc = eng.document()
+    let layout = daa_bez_layout(doc)?
+    let endian = doc.header.endian
+    let bytes = match v.data_bytes("bezt") {
+        .Some(b) => b
+        .None => return .Err(ShimError.missing("FCurve has no BezTriple block"))
+    }
+    let total2 = match ba_core.checked_mul_u64(total, 2u64) {
+        .Some(v) => v
+        .None => return .Err(ShimError.range("keyframe array overflow"))
+    }
+    let out = Vec.with_capacity<f32>(total2)
+    let i = 0u64
+    while i < total {
+        let base = i * layout.size + layout.vec.offset
+        out.push(dab_read_bezt_f32(bytes, base + 12u64, endian)?)
+        out.push(dab_read_bezt_f32(bytes, base + 16u64, endian)?)
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+pub fn NativeEngine.fcurve_keyframe_points_set_co(
+    mut eng: NativeEngine,
+    curve: Handle,
+    co: [f32],
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let curve_meta = {
+        let v = eng.value(curve)?
+        if v.ty != "FCurve" {
+            return .Err(ShimError.invalid("expected an FCurve"))
+        }
+        let raw = v.int("totvert")
+        let total_v = if raw > 0i64 { raw.to_u64() } else { 0u64 }
+        (total_v, v.ptr("bezt"))
+    }
+    let total: u64 = curve_meta.0
+    let bezt_old: u64 = curve_meta.1
+    eng.writable(curve)?
+    let expected = match ba_core.checked_mul_u64(total, 2u64) {
+        .Some(v) => v
+        .None => return .Err(ShimError.range("keyframe array overflow"))
+    }
+    if co.len() != expected {
+        return .Err(ShimError.value("foreach_set('co'): expected ${expected} floats, got ${co.len()}"))
+    }
+    let ci = 0u64
+    while ci < co.len() {
+        if !std.f32.is_finite(co[ci]) {
+            return .Err(ShimError.value("non-finite keyframe coordinate"))
+        }
+        ci += 1u64
+    }
+    if total == 0u64 {
+        return .Ok(())
+    }
+    if bezt_old == 0u64 {
+        return .Err(ShimError.missing("FCurve has no BezTriple block"))
+    }
+    let owner = curve.owner()
+    let bezt_key = Key.data(owner, bezt_old)
+    let co_owned = co.to_vec()
+    return eng.edit { mut e =>
+        let layout = daa_bez_layout(e.file())?
+        let endian = e.owned.header.endian
+        let dst = e.bytes_mut(bezt_key)?
+        let i = 0u64
+        while i < total {
+            let frame = co_owned[i * 2u64]
+            let val = co_owned[i * 2u64 + 1u64]
+            let base = i * layout.size + layout.vec.offset
+            let coords = [
+                frame - 1.0f32 / 3.0f32,
+                val,
+                0.0f32,
+                frame,
+                val,
+                0.0f32,
+                frame + 1.0f32 / 3.0f32,
+                val,
+                0.0f32,
+            ]
+            let j = 0u64
+            while j < 9u64 {
+                daa_put_f32(mut dst, base + j * 4u64, coords[j], endian)?
+                j += 1u64
+            }
+            i += 1u64
+        }
+        .Ok(())
+    }
+}
+
+pub fn NativeEngine.fcurve_update(mut eng: NativeEngine, curve: Handle) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let curve_meta = {
+        let v = eng.value(curve)?
+        if v.ty != "FCurve" {
+            return .Err(ShimError.invalid("expected an FCurve"))
+        }
+        let raw = v.int("totvert")
+        let total_v = if raw > 0i64 { raw.to_u64() } else { 0u64 }
+        (total_v, v.ptr("bezt"))
+    }
+    let total: u64 = curve_meta.0
+    let bezt_old: u64 = curve_meta.1
+    eng.writable(curve)?
+    if total <= 1u64 {
+        return .Ok(())
+    }
+    if bezt_old == 0u64 {
+        return .Ok(())
+    }
+    let owner = curve.owner()
+    let bezt_key = Key.data(owner, bezt_old)
+    return eng.edit { mut e =>
+        let layout = daa_bez_layout(e.file())?
+        let endian = e.owned.header.endian
+        let dst = e.bytes_mut(bezt_key)?
+        let rows = Vec.with_capacity<(f32, Vec<u8>)>(total)
+        let i = 0u64
+        while i < total {
+            let start = i * layout.size
+            let row = dst[start..start + layout.size].to_vec()
+            let frame = dab_read_bezt_f32(row.view_of(), layout.vec.offset + 12u64, endian)?
+            rows.push((frame, row))
+            i += 1u64
+        }
+        rows.sort_by { a, b => dab_total_cmp_f32(a.0, b.0) }
+        let ri = 0u64
+        while ri < rows.len() {
+            let start = ri * layout.size
+            let row = rows[ri].1
+            let k = 0u64
+            while k < layout.size {
+                dst[start + k] = row[k]
+                k += 1u64
+            }
+            ri += 1u64
+        }
+        let keys = Vec.with_capacity<daa_KeyData>(total)
+        let i2 = 0u64
+        while i2 < total {
+            let base = i2 * layout.size + layout.vec.offset
+            let hl = [dab_read_bezt_f32(dst, base, endian)?, dab_read_bezt_f32(dst, base + 4u64, endian)?]
+            let frame = dab_read_bezt_f32(dst, base + 12u64, endian)?
+            let value = dab_read_bezt_f32(dst, base + 16u64, endian)?
+            let hr = [dab_read_bezt_f32(dst, base + 24u64, endian)?, dab_read_bezt_f32(dst, base + 28u64, endian)?]
+            let kd = dab_new_key_data(frame, value)
+            kd.handle_left = hl
+            kd.handle_right = hr
+            keys.push(kd)
+            i2 += 1u64
+        }
+        let i3 = 0u64
+        while i3 < total {
+            match daa_compute_key_handles(keys.view_of(), i3) {
+                .Ok(pair) => {
+                    let left = pair.0
+                    let right = pair.1
+                    let base = i3 * layout.size + layout.vec.offset
+                    daa_put_f32(mut dst, base, left[0], endian)?
+                    daa_put_f32(mut dst, base + 4u64, left[1], endian)?
+                    daa_put_f32(mut dst, base + 24u64, right[0], endian)?
+                    daa_put_f32(mut dst, base + 28u64, right[1], endian)?
+                }
+                .Err(_) => {}
+            }
+            i3 += 1u64
+        }
+        .Ok(())
+    }
+}
+
+priv fn dab_attach_adt(
+    mut e: Edit,
+    owner: daa_AnimOwner,
+    action_old: u64,
+    slot_handle: i32,
+) -> Result<(), ShimError> {
+    let new_adt = owner.adt_old == 0u64
+    let adt_key: Key = if owner.adt_old != 0u64 {
+        Key.data(owner.namespace_owner, owner.adt_old)
+    } else {
+        let adt = e.add(owner.namespace_owner, "AnimData", 1u64)?
+        e.ptr(owner.target_key, "adt", adt.old)?
+        adt
+    }
+    e.ptr(adt_key, "action", action_old)?
+    let slot_field: str = if daa_has_field(e.file(), "AnimData", "slot_handle") {
+        "slot_handle"
+    } else if daa_has_field(e.file(), "AnimData", "action_slot_handle") {
+        "action_slot_handle"
+    } else {
+        return .Err(ShimError.unsupported("AnimData has no slot handle"))
+    }
+    e.int(adt_key, slot_field, slot_handle.to_i64())?
+    if new_adt && daa_has_field(e.file(), "AnimData", "act_influence") {
+        e.floats(adt_key, "act_influence", [1.0f32])?
+    }
+    if daa_has_field(e.file(), "AnimData", "slot_name") {
+        let slot_name: str = {
+            let found_name: str = ""
+            let found = false
+            match e.file().get(action_old) {
+                .Some(act) => {
+                    let ptrs = act.pointers("slot_array")
+                    let pi = 0u64
+                    while pi < ptrs.len() && !found {
+                        let p = ptrs[pi]
+                        match e.file().get(p) {
+                            .Some(sv) => {
+                                if sv.int("handle") == slot_handle.to_i64() {
+                                    found_name = sv.string("name").clone()
+                                    found = true
+                                }
+                            }
+                            .None => {}
+                        }
+                        pi += 1u64
+                    }
+                }
+                .None => {}
+            }
+            if found_name.is_empty() {
+                "${owner.code}${owner.owner_name}"
+            } else {
+                found_name
+            }
+        }
+        let _ = daa_write_text_field(mut e, owner.namespace_owner, adt_key, "AnimData", "slot_name", slot_name)
+    }
+    .Ok(())
+}
+
+priv fn dab_prepared_container(mut e: Edit, owner: daa_AnimOwner) -> Result<daa_Container, ShimError> {
+    let file = e.file()
+    let supported = daa_layered_supported(file)
+    if owner.action_old != 0u64 {
+        let action_value = match file.get(owner.action_old) {
+            .Some(v) => {
+                if v.ty == "bAction" {
+                    v
+                } else {
+                    return .Err(ShimError.missing("missing action ${dab_hex(owner.action_old)}"))
+                }
+            }
+            .None => return .Err(ShimError.missing("missing action ${dab_hex(owner.action_old)}"))
+        }
+        let parsed = match ba_blend.rig_action(action_value) {
+            .Some(p) => p
+            .None => return .Err(ShimError.invalid("invalid action block"))
+        }
+        let use_layered = !parsed.layers.is_empty() || (parsed.fcurves.is_empty() && supported)
+        if !use_layered {
+            let path_field = daa_fcurve_path_field(file)?
+            let curves = Vec.new<daa_CurveSpec>()
+            let fi = 0u64
+            while fi < parsed.fcurves.len() {
+                let curve = parsed.fcurves[fi].clone()
+                curves.push(daa_curve_spec_from_file(action_value, curve, path_field))
+                fi += 1u64
+            }
+            dab_attach_adt(mut e, owner, owner.action_old, owner.slot_handle)?
+            return .Ok(daa_Container {
+                namespace_owner: owner.action_old,
+                owner_key: Key.id(owner.action_old),
+                layered: false,
+                curves: curves,
+                alias_curves: Set.new<u64>(),
+            })
+        }
+        if !supported {
+            return .Err(ShimError.unsupported("layered actions are not supported by this blend schema"))
+        }
+        let plan = daa_plan_layered(file, .Some(owner.action_old), owner.slot_handle, owner.code, owner.owner_name)?
+        return dab_prepare_layered(mut e, owner, plan)
+    }
+    if supported {
+        let plan = daa_plan_layered(file, .None, 0i32, owner.code, owner.owner_name)?
+        return dab_prepare_layered(mut e, owner, plan)
+    }
+    let has_idroot = daa_has_field(file, "bAction", "idroot")
+    let name = unique_name(file, Kind.Action, "${owner.owner_name}Action")?
+    let action = e.add_id(Kind.Action, name)?
+    if has_idroot {
+        e.int(action, "idroot", owner.idtype.to_i64())?
+    }
+    dab_attach_adt(mut e, owner, action.old, 0i32)?
+    .Ok(daa_Container {
+        namespace_owner: action.old,
+        owner_key: action,
+        layered: false,
+        curves: Vec.new<daa_CurveSpec>(),
+        alias_curves: Set.new<u64>(),
+    })
+}
+
+priv fn dab_prepare_layered(
+    mut e: Edit,
+    owner: daa_AnimOwner,
+    plan: daa_LayeredPlan,
+) -> Result<daa_Container, ShimError> {
+    dab_prepare_layered_with(mut e, owner, plan, true)
+}
+
+priv fn dab_prepare_layered_with(
+    mut e: Edit,
+    owner: daa_AnimOwner,
+    plan: daa_LayeredPlan,
+    attach: bool,
+) -> Result<daa_Container, ShimError> {
+    let action_key: Key = if plan.action_is_new {
+        let name = unique_name(e.file(), Kind.Action, "${owner.owner_name}Action")?
+        let key = e.add_id(Kind.Action, name)?
+        if daa_has_field(e.file(), "bAction", "idroot") {
+            e.int(key, "idroot", owner.idtype.to_i64())?
+        }
+        if daa_has_field(e.file(), "bAction", "last_slot_handle") {
+            e.int(key, "last_slot_handle", 0i64)?
+        }
+        key
+    } else {
+        Key.id(plan.action_old)
+    }
+    let action_old = action_key.old
+    if plan.idroot == 0i32 && daa_has_field(e.file(), "bAction", "idroot") {
+        e.int(action_key, "idroot", owner.idtype.to_i64())?
+    }
+    let chosen_slot_opt = plan.chosen_slot
+    let slot_handle: i32 = if chosen_slot_opt is .Some(slot) {
+        slot.handle
+    } else {
+        let handle: i32 = if plan.new_slot_handle > 1i32 { plan.new_slot_handle } else { 1i32 }
+        let slot = e.add(action_old, "ActionSlot", 1u64)?
+        let name_field = daa_slot_name_field(e.file())
+        let slot_name = "${owner.code}${owner.owner_name}"
+        let _ = daa_write_text_field(mut e, action_old, slot, "ActionSlot", name_field, slot_name)?
+        if daa_has_field(e.file(), "ActionSlot", "idtype") {
+            e.int(slot, "idtype", owner.idtype.to_i64())?
+        }
+        e.int(slot, "handle", handle.to_i64())?
+        if daa_has_field(e.file(), "ActionSlot", "slot_flags") {
+            e.int(slot, "slot_flags", 1i64)?
+        } else if daa_has_field(e.file(), "ActionSlot", "flag") {
+            e.int(slot, "flag", 1i64)?
+        }
+        let addrs = plan.slot_addrs.clone()
+        addrs.push(slot.old)
+        daa_write_ptr_array(mut e, action_old, action_key, "slot_array", "slot_array_num", addrs.view_of())?
+        handle
+    }
+    if daa_has_field(e.file(), "bAction", "last_slot_handle") {
+        let last = std.num.max(plan.last_slot_handle, slot_handle)
+        e.int(action_key, "last_slot_handle", last.to_i64())?
+    }
+    let chosen_layer_opt = plan.chosen_layer.clone()
+    let layer_info: (Key, Vec<u64>) = if chosen_layer_opt is .Some(chosen) {
+        (Key.data(action_old, chosen.0), chosen.1.clone())
+    } else {
+        let layer = e.add(action_old, "ActionLayer", 1u64)?
+        if daa_has_field(e.file(), "ActionLayer", "name") {
+            let _ = daa_write_text_field(mut e, action_old, layer, "ActionLayer", "name", "Layer")?
+        }
+        if daa_has_field(e.file(), "ActionLayer", "influence") {
+            e.floats(layer, "influence", [1.0f32])?
+        }
+        let addrs = plan.layer_addrs.clone()
+        addrs.push(layer.old)
+        daa_write_ptr_array(mut e, action_old, action_key, "layer_array", "layer_array_num", addrs.view_of())?
+        (layer, Vec.new<u64>())
+    }
+    let layer_key: Key = layer_info.0
+    let layer_strips: Vec<u64> = layer_info.1.clone()
+    let chosen_strip_opt = plan.chosen_strip.clone()
+    let strip_info: (Key, Vec<u64>) = if chosen_strip_opt is .Some(strip) {
+        let _strip_key = Key.data(action_old, strip.old)
+        (Key.data(action_old, strip.strip_data_old), strip.channelbag_addrs.clone())
+    } else {
+        let data_index = plan.strip_data_addrs.len().to_i32()
+        let strip = e.add(action_old, "ActionStrip", 1u64)?
+        e.int(strip, "strip_type", 0i64)?
+        e.int(strip, "data_index", data_index.to_i64())?
+        if daa_has_field(e.file(), "ActionStrip", "frame_start") {
+            e.floats(strip, "frame_start", [daa_DEFAULT_FRAME_START])?
+        }
+        if daa_has_field(e.file(), "ActionStrip", "frame_end") {
+            e.floats(strip, "frame_end", [daa_DEFAULT_FRAME_END])?
+        }
+        if daa_has_field(e.file(), "ActionStrip", "frame_offset") {
+            e.floats(strip, "frame_offset", [0.0f32])?
+        }
+        let strip_addrs = layer_strips
+        strip_addrs.push(strip.old)
+        daa_write_ptr_array(mut e, action_old, layer_key, "strip_array", "strip_array_num", strip_addrs.view_of())?
+        let strip_data = e.add(action_old, "ActionStripKeyframeData", 1u64)?
+        let data_addrs = plan.strip_data_addrs.clone()
+        data_addrs.push(strip_data.old)
+        daa_write_ptr_array(mut e, action_old, action_key, "strip_keyframe_data_array", "strip_keyframe_data_array_num", data_addrs.view_of())?
+        (strip_data, Vec.new<u64>())
+    }
+    let strip_data_key: Key = strip_info.0
+    let channelbag_addrs: Vec<u64> = strip_info.1.clone()
+    let bag_info: (Key, Vec<daa_CurveSpec>) = if plan.chosen_bag is .Some(bag_old) {
+        (Key.data(action_old, bag_old), plan.curves.clone())
+    } else {
+        let bag = e.add(action_old, "ActionChannelBag", 1u64)?
+        e.int(bag, "slot_handle", slot_handle.to_i64())?
+        let addrs = channelbag_addrs
+        addrs.push(bag.old)
+        daa_write_ptr_array(mut e, action_old, strip_data_key, "channelbag_array", "channelbag_array_num", addrs.view_of())?
+        (bag, Vec.new<daa_CurveSpec>())
+    }
+    let bag_key: Key = bag_info.0
+    let curves: Vec<daa_CurveSpec> = bag_info.1.clone()
+    if attach {
+        dab_attach_adt(mut e, owner, action_old, slot_handle)?
+    }
+    .Ok(daa_Container {
+        namespace_owner: action_old,
+        owner_key: bag_key,
+        layered: true,
+        curves: curves,
+        alias_curves: plan.alias_curves.clone(),
+    })
+}
+
+priv fn dab_prepare_unbound_action_container(
+    mut e: Edit,
+    owner: daa_AnimOwner,
+    action_old: Option<u64>,
+    slot_hint: i32,
+) -> Result<daa_Container, ShimError> {
+    if !daa_layered_supported(e.file()) {
+        return .Err(ShimError.unsupported("layered actions are not supported by this blend schema"))
+    }
+    let plan = daa_plan_layered(e.file(), action_old, slot_hint, owner.code, owner.owner_name)?
+    dab_prepare_layered_with(mut e, owner, plan, false)
+}
+
+priv fn dab_existing_container(file: ba_blend.Blend, owner: daa_AnimOwner) -> Result<Option<daa_Container>, ShimError> {
+    if owner.action_old == 0u64 {
+        return .Ok(.None)
+    }
+    let action_value = match file.get(owner.action_old) {
+        .Some(v) => {
+            if v.ty == "bAction" {
+                v
+            } else {
+                return .Err(ShimError.missing("missing action ${dab_hex(owner.action_old)}"))
+            }
+        }
+        .None => return .Err(ShimError.missing("missing action ${dab_hex(owner.action_old)}"))
+    }
+    let parsed = match ba_blend.rig_action(action_value) {
+        .Some(p) => p
+        .None => return .Err(ShimError.invalid("invalid action block"))
+    }
+    let path_field = daa_fcurve_path_field(file)?
+    if parsed.layers.is_empty() && !parsed.fcurves.is_empty() {
+        let curves = Vec.new<daa_CurveSpec>()
+        let fi = 0u64
+        while fi < parsed.fcurves.len() {
+            let curve = parsed.fcurves[fi].clone()
+            curves.push(daa_curve_spec_from_file(action_value, curve, path_field))
+            fi += 1u64
+        }
+        return .Ok(.Some(daa_Container {
+            namespace_owner: owner.action_old,
+            owner_key: Key.id(owner.action_old),
+            layered: false,
+            curves: curves,
+            alias_curves: Set.new<u64>(),
+        }))
+    }
+    if parsed.layers.is_empty() {
+        return .Ok(.None)
+    }
+    if !daa_layered_supported(file) {
+        return .Ok(.None)
+    }
+    let plan = daa_plan_layered(file, .Some(owner.action_old), owner.slot_handle, owner.code, owner.owner_name)?
+    let bag_old = match plan.chosen_bag {
+        .Some(b) => b
+        .None => return .Ok(.None)
+    }
+    .Ok(.Some(daa_Container {
+        namespace_owner: owner.action_old,
+        owner_key: Key.data(owner.action_old, bag_old),
+        layered: true,
+        curves: plan.curves.clone(),
+        alias_curves: plan.alias_curves.clone(),
+    }))
+}
+

@@ -1,0 +1,180 @@
+namespace ba_core.blend_bridge.gn_drivers
+
+//! Node-group drivers whose evaluated values are already stored on the
+//! node socket defaults. A group with any other animation, or a driver
+//! whose target no longer matches its stored default, is declined.
+
+priv fn property_name(path: str) -> Option<str> {
+    let .Some(p) = ba_core.str_strip_prefix(path, "[\"") else {
+        return .None
+    }
+    return ba_core.str_strip_suffix(p, "\"]")
+}
+
+priv fn gnd_u32_of(pv: ba_blend.Value, endian: ba_blend.Endian, field: str) -> Option<u32> {
+    let .Some(f) = pv.field(field) else {
+        return .None
+    }
+    let bytes = f.data
+    if bytes.len() < 4u64 {
+        return .None
+    }
+    let arr: [u8; 4] = [bytes[0u64], bytes[1u64], bytes[2u64], bytes[3u64]]
+    return .Some(ba_blend.Endian.u32(endian, arr))
+}
+
+priv fn idprop(id: ba_blend.Value, name: str) -> Option<f64> {
+    let .Some(root) = id.follow("id.properties") else {
+        return .None
+    }
+    let .Some(group) = root.field("data.group") else {
+        return .None
+    }
+    let .Some(first) = group.follow("first") else {
+        return .None
+    }
+    let prop: Option<ba_blend.Value> = .Some(first)
+    while prop is .Some(_) {
+        let .Some(pv) = prop else {
+            break
+        }
+        if pv.string("name") == name {
+            let endian = pv.file.header.endian
+            match pv.int("type") {
+                1i64 => return .Some(pv.int("data.val").to_i32().to_f64())
+                2i64 => {
+                    let .Some(bits) = gnd_u32_of(pv, endian, "data.val") else {
+                        return .None
+                    }
+                    return .Some(std.f32.from_bits(bits).to_f64())
+                }
+                8i64 => {
+                    let .Some(lo_bits) = gnd_u32_of(pv, endian, "data.val") else {
+                        return .None
+                    }
+                    let .Some(hi_bits) = gnd_u32_of(pv, endian, "data.val2") else {
+                        return .None
+                    }
+                    let bits = (hi_bits.to_u64() << 32u64) | lo_bits.to_u64()
+                    return .Some(std.f64.from_bits(bits))
+                }
+                10i64 => {
+                    if pv.int("data.val") != 0i64 {
+                        return .Some(1.0f64)
+                    }
+                    return .Some(0.0f64)
+                }
+                _ => return .None
+            }
+        }
+        prop = pv.follow("next")
+    }
+    return .None
+}
+
+priv fn parse_data_path(path: str) -> Option<(str, u64)> {
+    let .Some(rest0) = ba_core.str_strip_prefix(path, "nodes[\"") else {
+        return .None
+    }
+    let .Some(end0) = ba_core.str_find(rest0, "\"]") else {
+        return .None
+    }
+    let name: str = rest0[0u64..end0].clone()
+    let rest0_tail: str = rest0[end0 + 2u64..].clone()
+    let .Some(rest1) = ba_core.str_strip_prefix(rest0_tail, ".inputs[") else {
+        return .None
+    }
+    let .Some(end1) = ba_core.str_find(rest1, "]") else {
+        return .None
+    }
+    let index_text: str = rest1[0u64..end1].clone()
+    let index = match ba_core.parse_u64(index_text) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let rest1_tail: str = rest1[end1 + 1u64..].clone()
+    if ba_core.str_strip_prefix(rest1_tail, ".default_value") is .None {
+        return .None
+    }
+    return .Some((name, index))
+}
+
+pub fn validate(
+    file: ba_blend.Blend,
+    group: ba_blend.Value,
+    tree: ba_blend.NodeTree,
+) -> Result<(), ba_core.Error> {
+    let _ = file
+    let .Some(adt) = group.follow("adt") else {
+        return .Ok(())
+    }
+    ba_core.ensure(adt.ty_eq("AnimData") && adt.ptr("action") == 0u64 && adt.ptr("tmpact") == 0u64, "animated node group")?
+    ba_core.ensure(adt.list("nla_tracks").len() == 0u64, "animated node group")?
+    for fc in adt.list("drivers") {
+        let path = fc.string("rna_path")
+        let parsed = parse_data_path(path)
+        let .Some(pair) = parsed else {
+            return ba_core.bail("animated node group")
+        }
+        let (node_name, input_index) = pair
+        ba_core.ensure(fc.int("array_index") == 0i64, "animated node group")?
+        let .Some(driver) = fc.follow("driver") else {
+            return ba_core.bail("animated node group")
+        }
+        ba_core.ensure(driver.int("type") == 1i64, "animated node group")?
+        let expr = std.text.trim(driver.string("expression"))
+        let vars = driver.list("variables")
+        if vars.len() != 1u64 {
+            return ba_core.bail("animated node group")
+        }
+        let var = vars[0u64]
+        let value: f32 = if var.string("name") == expr {
+            ba_core.ensure(var.int("type") == 0i64 && var.int("num_targets") == 1i64, "animated node group")?
+            let target_opt: Option<ba_blend.Value> = match var.field("targets") {
+                .Some(t) => t.at(0u64)
+                .None => .None
+            }
+            let .Some(target) = target_opt else {
+                return ba_core.bail("animated node group")
+            }
+            let .Some(prop) = property_name(target.string("rna_path")) else {
+                return ba_core.bail("animated node group")
+            }
+            let .Some(id) = target.follow("id") else {
+                return ba_core.bail("animated node group")
+            }
+            let .Some(v) = idprop(id, prop) else {
+                return ba_core.bail("animated node group")
+            }
+            v.to_f32()
+        } else {
+            match ba_core.parse_f32(expr) {
+                .Ok(v) => v
+                .Err(_) => return ba_core.bail("animated node group")
+            }
+        }
+        let node_idx: Option<u64> = .None
+        let ni = 0u64
+        while ni < tree.nodes.len() {
+            if tree.nodes[ni].name == node_name {
+                node_idx = .Some(ni)
+                break
+            }
+            ni += 1u64
+        }
+        let .Some(node_i) = node_idx else {
+            return ba_core.bail("animated node group")
+        }
+        let .Some(socket) = tree.nodes[node_i].inputs.get_view(input_index) else {
+            return ba_core.bail("animated node group")
+        }
+        let matches = match socket.default.clone() {
+            .Float(v) => std.f32.abs(v - value) <= 1.0e-5f32
+            .Int(v) => v == value.to_i32()
+            .Bool(v) => v == (value != 0.0f32)
+            _ => false
+        }
+        ba_core.ensure(matches, "animated node group")?
+    }
+    return .Ok(())
+}

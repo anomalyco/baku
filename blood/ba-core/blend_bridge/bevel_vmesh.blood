@@ -1,0 +1,988 @@
+namespace ba_core.blend_bridge.bevel_vmesh
+
+// The M_ADJ vertex mesh of `bmesh_bevel.cc`: canonical indexing, cubic
+// subdivision, interpolation to the segment count and the cube-corner and
+// pipe special cases.
+
+priv const FRAC_PI_4_F64: f64 = 0.785_398_163_397_448_3
+
+pub fn ba_core.blend_bridge.bm_bevel.VMesh.new_adj(count: u64, seg: u64, bounds: u64) -> ba_core.blend_bridge.bm_bevel.VMesh {
+    let n = count * (1u64 + seg / 2u64) * (1u64 + seg)
+    ba_core.blend_bridge.bm_bevel.VMesh {
+        mesh: Vec.filled<ba_core.blend_bridge.bm_bevel.NewVert>(n, ba_core.blend_bridge.bm_bevel.NewVert {
+            v: ba_core.blend_bridge.bm_bevel.NIL,
+            co: [0.0f32, 0.0f32, 0.0f32],
+        }),
+        boundstart: bounds,
+        count: count,
+        seg: seg,
+        kind: ba_core.blend_bridge.bm_bevel.MeshKind.Adj,
+    }
+}
+
+/// mesh_vert_canon: the stored vertex that (i, j, k) is equivalent to.
+pub fn ba_core.blend_bridge.bm_bevel.VMesh.canon(s: ba_core.blend_bridge.bm_bevel.VMesh, i: u64, j: u64, k: u64) -> u64 {
+    let n = s.count
+    let ns = s.seg
+    let ns2 = ns / 2
+    let odd = ns % 2
+    if odd == 0 && j == ns2 && k == ns2 {
+        s.at(0, j, k)
+    } else if j < ns2 + odd && k <= ns2 {
+        s.at(i, j, k)
+    } else if k <= ns2 {
+        s.at((i + n - 1) % n, k, ns - j)
+    } else {
+        s.at((i + 1) % n, ns - k, j)
+    }
+}
+
+pub fn ba_core.blend_bridge.bm_bevel.VMesh.is_canon(s: ba_core.blend_bridge.bm_bevel.VMesh, i: u64, j: u64, k: u64) -> bool {
+    let ns2 = s.seg / 2
+    if s.seg % 2 == 1 {
+        j <= ns2 && k <= ns2
+    } else {
+        (j < ns2 && k <= ns2) || (j == ns2 && k == ns2 && i == 0)
+    }
+}
+
+pub fn ba_core.blend_bridge.bm_bevel.VMesh.copy_equiv_verts(mut s: ba_core.blend_bridge.bm_bevel.VMesh) {
+    let ns = s.seg
+    for i in 0..s.count {
+        for j in 0..=(ns / 2) {
+            for k in 0..=ns {
+                if !s.is_canon(i, j, k) {
+                    let srcvert: ba_core.blend_bridge.bm_bevel.NewVert = s.mesh[s.canon(i, j, k)]
+                    let to = s.at(i, j, k)
+                    s.mesh[to] = srcvert
+                }
+            }
+        }
+    }
+}
+
+priv fn ba_core.blend_bridge.bm_bevel.VMesh.center(s: ba_core.blend_bridge.bm_bevel.VMesh) -> [f32; 3] {
+    let ns2 = s.seg / 2
+    if s.seg % 2 == 1 {
+        let cent = [0.0f32, 0.0f32, 0.0f32]
+        for i in 0..s.count {
+            cent = ba_core.blend_bridge.bm_bevel.add(cent, s.mesh[s.at(i, ns2, ns2)].co)
+        }
+        ba_core.blend_bridge.bm_bevel.mul(cent, 1.0 / s.count.to_f32())
+    } else {
+        s.mesh[s.at(0, ns2, ns2)].co
+    }
+}
+
+priv fn ba_core.blend_bridge.bm_bevel.VMesh.co(s: ba_core.blend_bridge.bm_bevel.VMesh, i: u64, j: u64, k: u64) -> [f32; 3] {
+    s.mesh[s.at(i, j, k)].co
+}
+
+priv fn ba_core.blend_bridge.bm_bevel.VMesh.canon_co(s: ba_core.blend_bridge.bm_bevel.VMesh, i: u64, j: u64, k: u64) -> [f32; 3] {
+    s.mesh[s.canon(i, j, k)].co
+}
+
+priv fn ba_core.blend_bridge.bm_bevel.VMesh.set(mut s: ba_core.blend_bridge.bm_bevel.VMesh, i: u64, j: u64, k: u64, co: [f32; 3]) {
+    let at = s.at(i, j, k)
+    s.mesh[at].co = co
+}
+
+priv fn ba_core.blend_bridge.bm_bevel.VMesh.fill_fracs(s: ba_core.blend_bridge.bm_bevel.VMesh, i: u64) -> Vec<f32> {
+    let ns = s.seg
+    let frac: Vec<f32> = Vec.filled<f32>(ns + 1, 0.0f32)
+    let total = 0.0f32
+    for k in 0..ns {
+        total += ba_core.blend_bridge.bm_bevel.dist(s.co(i, 0, k), s.co(i, 0, k + 1))
+        frac[k + 1] = total
+    }
+    if total > 0.0 {
+        let k: u64 = 1u64
+        while k <= ns {
+            let fv = frac[k]
+            frac[k] = fv / total
+            k += 1u64
+        }
+    } else {
+        frac[ns] = 1.0
+    }
+    frac
+}
+
+priv fn avg4(a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]) -> [f32; 3] {
+    ba_core.blend_bridge.bm_bevel.mul(
+        ba_core.blend_bridge.bm_bevel.add(
+            ba_core.blend_bridge.bm_bevel.add(
+                ba_core.blend_bridge.bm_bevel.add(a, b),
+                c,
+            ),
+            d,
+        ),
+        0.25,
+    )
+}
+
+priv fn sabin_gamma(n: u64) -> f32 {
+    if n <= 2 {
+        0.0f32
+    } else if n == 3 {
+        0.065_247_58f32
+    } else if n == 4 {
+        0.25f32
+    } else if n == 5 {
+        0.401_983_44f32
+    } else if n == 6 {
+        0.523_423_25f32
+    } else {
+        let k = std.f64.cos(std.f64.PI / n.to_f64())
+        let k2 = k * k
+        let k4 = k2 * k2
+        let k6 = k4 * k2
+        let y_base = std.f64.sqrt(3.0f64) * std.f64.sqrt(64.0f64 * k6 - 144.0f64 * k4 + 135.0f64 * k2 - 27.0f64) + 9.0f64 * k
+        let y = std.f64.pow(y_base, 1.0f64 / 3.0f64)
+        let x = 0.480749856769136f64 * y - (0.231120424783545f64 * (12.0f64 * k2 - 9.0f64)) / y
+        ((k * x + 2.0f64 * k2 - 1.0f64) / (x * x * (k * x + 1.0f64))).to_f32()
+    }
+}
+
+priv fn interp_range(frac: [f32], n: u64, f: f32) -> (u64, f32) {
+    for i in 0..n {
+        if f <= frac[i + 1] {
+            let rest0 = f - frac[i]
+            let rest = if rest0 == 0.0 {
+                0.0f32
+            } else {
+                rest0 / (frac[i + 1] - frac[i])
+            }
+            if i == n - 1 && rest == 1.0 {
+                return (n, 0.0f32)
+            }
+            return (i, rest)
+        }
+    }
+    (n, 0.0f32)
+}
+
+priv fn aff_elem(m: [[f32; 4]; 4], c: u64, r: u64) -> f64 {
+    m[c][r].to_f64()
+}
+
+priv fn invert_affine(m: [[f32; 4]; 4]) -> Option<[[f32; 4]; 4]> {
+    let det = aff_elem(m, 0, 0) * (aff_elem(m, 1, 1) * aff_elem(m, 2, 2) - aff_elem(m, 2, 1) * aff_elem(m, 1, 2))
+        - aff_elem(m, 1, 0) * (aff_elem(m, 0, 1) * aff_elem(m, 2, 2) - aff_elem(m, 2, 1) * aff_elem(m, 0, 2))
+        + aff_elem(m, 2, 0) * (aff_elem(m, 0, 1) * aff_elem(m, 1, 2) - aff_elem(m, 1, 1) * aff_elem(m, 0, 2))
+    if det == 0.0f64 || !std.f64.is_finite(det) {
+        return .None
+    }
+    let out: [[f32; 4]; 4] = [[0.0f32; 4]; 4]
+    let inv: [[f64; 3]; 3] = [[0.0f64; 3]; 3]
+    for c in 0..3u64 {
+        for r in 0..3u64 {
+            let c1 = (r + 1u64) % 3u64
+            let c2 = (r + 2u64) % 3u64
+            let r1 = (c + 1u64) % 3u64
+            let r2 = (c + 2u64) % 3u64
+            inv[c][r] = (aff_elem(m, c1, r1) * aff_elem(m, c2, r2) - aff_elem(m, c1, r2) * aff_elem(m, c2, r1)) / det
+            out[c][r] = inv[c][r].to_f32()
+        }
+    }
+    for r in 0..3u64 {
+        out[3][r] = (-(inv[0][r] * aff_elem(m, 3, 0) + inv[1][r] * aff_elem(m, 3, 1) + inv[2][r] * aff_elem(m, 3, 2))).to_f32()
+    }
+    out[3][3] = 1.0
+    .Some(out)
+}
+
+/// fill_profile_fracs: cumulative arc lengths along one profile.
+priv fn ba_core.blend_bridge.bm_bevel.Bevel.fill_profile_fracs(s: ba_core.blend_bridge.bm_bevel.Bevel, bndv: u64, ns: u64) -> Vec<f32> {
+    let frac: Vec<f32> = Vec.filled<f32>(ns + 1, 0.0f32)
+    let total = 0.0f32
+    let co = s.bnd[bndv].co
+    for k in 0..ns {
+        let nextco = s.get_profile_point(s.bnd[bndv].profile, k + 1, ns)
+        total += ba_core.blend_bridge.bm_bevel.dist(co, nextco)
+        frac[k + 1] = total
+        co = nextco
+    }
+    if total > 0.0 {
+        let k: u64 = 1u64
+        while k <= ns {
+            let fv = frac[k]
+            frac[k] = fv / total
+            k += 1u64
+        }
+    } else {
+        frac[ns] = 1.0
+    }
+    frac
+}
+
+/// interp_vmesh: resample a power-of-two vmesh to nseg profile segments.
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.interp_vmesh(s: ba_core.blend_bridge.bm_bevel.Bevel, vm_in: ba_core.blend_bridge.bm_bevel.VMesh, nseg: u64) -> ba_core.blend_bridge.bm_bevel.VMesh {
+    let n_bndv = vm_in.count
+    let ns_in = vm_in.seg
+    let nseg2 = nseg / 2
+    let odd = nseg % 2
+    let vm_out = ba_core.blend_bridge.bm_bevel.VMesh.new_adj(n_bndv, nseg, vm_in.boundstart)
+    let prev_frac = vm_in.fill_fracs(n_bndv - 1)
+    let bndv = vm_in.boundstart
+    let prev_new_frac = s.fill_profile_fracs(s.bnd[bndv].prev, nseg)
+    for i in 0..n_bndv {
+        let frac = vm_in.fill_fracs(i)
+        let new_frac = s.fill_profile_fracs(bndv, nseg)
+        for j in 0..(nseg2 + odd) {
+            for k in 0..(nseg2 + 1) {
+                let fraction = new_frac[k]
+                let ir1 = interp_range(frac, ns_in, fraction)
+                let k_in = ir1.0
+                let restk = ir1.1
+                let ir2 = interp_range(prev_frac, ns_in, prev_new_frac[nseg - j])
+                let k_in_prev = ir2.0
+                let restkprev = ir2.1
+                let j_in = ns_in - k_in_prev
+                let restj = -restkprev
+                if restj > -ba_core.blend_bridge.bm_bevel.EPSILON {
+                    restj = 0.0
+                } else {
+                    j_in -= 1u64
+                    restj += 1.0
+                }
+                let co = if restj < ba_core.blend_bridge.bm_bevel.EPSILON && restk < ba_core.blend_bridge.bm_bevel.EPSILON {
+                    vm_in.canon_co(i, j_in, k_in)
+                } else {
+                    let j0inc = if !(restj < ba_core.blend_bridge.bm_bevel.EPSILON || j_in == ns_in) { 1u64 } else { 0u64 }
+                    let k0inc = if !(restk < ba_core.blend_bridge.bm_bevel.EPSILON || k_in == ns_in) { 1u64 } else { 0u64 }
+                    let q0 = vm_in.canon_co(i, j_in, k_in)
+                    let q1 = vm_in.canon_co(i, j_in, k_in + k0inc)
+                    let q2 = vm_in.canon_co(i, j_in + j0inc, k_in + k0inc)
+                    let q3 = vm_in.canon_co(i, j_in + j0inc, k_in)
+                    let u = restk
+                    let v = restj
+                    let res0 = ba_core.blend_bridge.bm_bevel.mul(q0, (1.0 - u) * (1.0 - v))
+                    let res1 = ba_core.blend_bridge.bm_bevel.add(res0, ba_core.blend_bridge.bm_bevel.mul(q1, u * (1.0 - v)))
+                    let res2 = ba_core.blend_bridge.bm_bevel.add(res1, ba_core.blend_bridge.bm_bevel.mul(q2, u * v))
+                    ba_core.blend_bridge.bm_bevel.add(res2, ba_core.blend_bridge.bm_bevel.mul(q3, (1.0 - u) * v))
+                }
+                vm_out.set(i, j, k, co)
+            }
+        }
+        bndv = s.bnd[bndv].next
+        prev_frac = frac
+        prev_new_frac = new_frac
+    }
+    if odd == 0 {
+        vm_out.set(0, nseg2, nseg2, vm_in.center())
+    }
+    vm_out.copy_equiv_verts()
+    vm_out
+}
+
+priv fn smooth_v3(co: [f32; 3], co1: [f32; 3], co2: [f32; 3]) -> [f32; 3] {
+    let acc = ba_core.blend_bridge.bm_bevel.madd(
+        ba_core.blend_bridge.bm_bevel.add(co1, co2),
+        co,
+        -2.0,
+    )
+    ba_core.blend_bridge.bm_bevel.madd(co, acc, -1.0 / 6.0)
+}
+
+/// cubic_subdiv: one Catmull-Clark step with Levin's boundary rules.
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.cubic_subdiv(s: ba_core.blend_bridge.bm_bevel.Bevel, mut vm_in: ba_core.blend_bridge.bm_bevel.VMesh) -> ba_core.blend_bridge.bm_bevel.VMesh {
+    let n_boundary = vm_in.count
+    let ns_in = vm_in.seg
+    let ns_in2 = ns_in / 2
+    let ns_out = 2u64 * ns_in
+    let vm_out = ba_core.blend_bridge.bm_bevel.VMesh.new_adj(n_boundary, ns_out, vm_in.boundstart)
+    for i in 0..n_boundary {
+        vm_out.set(i, 0, 0, vm_in.co(i, 0, 0))
+        for k in 1..ns_in {
+            let co = smooth_v3(
+                vm_in.co(i, 0, k),
+                vm_in.co(i, 0, k - 1),
+                vm_in.co(i, 0, k + 1),
+            )
+            let at = vm_out.canon(i, 0, 2u64 * k)
+            vm_out.mesh[at].co = co
+        }
+    }
+    let bndv = vm_out.boundstart
+    for i in 0..n_boundary {
+        let k = 1u64
+        while k < ns_out {
+            let co0 = s.get_profile_point(s.bnd[bndv].profile, k, ns_out)
+            let co = smooth_v3(
+                co0,
+                vm_out.canon_co(i, 0, k - 1),
+                vm_out.canon_co(i, 0, k + 1),
+            )
+            let at = vm_out.canon(i, 0, k)
+            vm_out.mesh[at].co = co
+            k += 2u64
+        }
+        bndv = s.bnd[bndv].next
+    }
+    vm_out.copy_equiv_verts()
+    for i in 0..n_boundary {
+        for k in 0..ns_in {
+            vm_in.set(i, 0, k, vm_out.co(i, 0, 2u64 * k))
+        }
+    }
+    vm_in.copy_equiv_verts()
+    for i in 0..n_boundary {
+        for j in 0..ns_in2 {
+            for k in 0..ns_in2 {
+                let co = avg4(
+                    vm_in.co(i, j, k),
+                    vm_in.co(i, j, k + 1),
+                    vm_in.co(i, j + 1, k),
+                    vm_in.co(i, j + 1, k + 1),
+                )
+                vm_out.set(i, 2u64 * j + 1, 2u64 * k + 1, co)
+            }
+        }
+    }
+    for i in 0..n_boundary {
+        for j in 0..ns_in2 {
+            for k in 1..=ns_in2 {
+                let co = avg4(
+                    vm_in.co(i, j, k),
+                    vm_in.co(i, j + 1, k),
+                    vm_out.canon_co(i, 2u64 * j + 1, 2u64 * k - 1),
+                    vm_out.canon_co(i, 2u64 * j + 1, 2u64 * k + 1),
+                )
+                vm_out.set(i, 2u64 * j + 1, 2u64 * k, co)
+            }
+        }
+    }
+    for i in 0..n_boundary {
+        for j in 1..ns_in2 {
+            for k in 0..ns_in2 {
+                let co = avg4(
+                    vm_in.co(i, j, k),
+                    vm_in.co(i, j, k + 1),
+                    vm_out.canon_co(i, 2u64 * j - 1, 2u64 * k + 1),
+                    vm_out.canon_co(i, 2u64 * j + 1, 2u64 * k + 1),
+                )
+                vm_out.set(i, 2u64 * j, 2u64 * k + 1, co)
+            }
+        }
+    }
+    let gamma = 0.25f32
+    let beta = -gamma
+    for i in 0..n_boundary {
+        for j in 1..ns_in2 {
+            for k in 1..=ns_in2 {
+                let co1 = avg4(
+                    vm_out.canon_co(i, 2u64 * j, 2u64 * k - 1),
+                    vm_out.canon_co(i, 2u64 * j, 2u64 * k + 1),
+                    vm_out.canon_co(i, 2u64 * j - 1, 2u64 * k),
+                    vm_out.canon_co(i, 2u64 * j + 1, 2u64 * k),
+                )
+                let co2 = avg4(
+                    vm_out.canon_co(i, 2u64 * j - 1, 2u64 * k - 1),
+                    vm_out.canon_co(i, 2u64 * j + 1, 2u64 * k - 1),
+                    vm_out.canon_co(i, 2u64 * j - 1, 2u64 * k + 1),
+                    vm_out.canon_co(i, 2u64 * j + 1, 2u64 * k + 1),
+                )
+                let co = ba_core.blend_bridge.bm_bevel.madd(
+                    ba_core.blend_bridge.bm_bevel.madd(co1, co2, beta),
+                    vm_in.co(i, j, k),
+                    gamma,
+                )
+                vm_out.set(i, 2u64 * j, 2u64 * k, co)
+            }
+        }
+    }
+    vm_out.copy_equiv_verts()
+    let gamma2 = sabin_gamma(n_boundary)
+    let beta2 = -gamma2
+    let co1_acc = [0.0f32, 0.0f32, 0.0f32]
+    let co2_acc = [0.0f32, 0.0f32, 0.0f32]
+    for i in 0..n_boundary {
+        co1_acc = ba_core.blend_bridge.bm_bevel.add(co1_acc, vm_out.co(i, ns_in, ns_in - 1))
+        co2_acc = ba_core.blend_bridge.bm_bevel.add(co2_acc, vm_out.co(i, ns_in - 1, ns_in - 1))
+        co2_acc = ba_core.blend_bridge.bm_bevel.add(co2_acc, vm_out.co(i, ns_in - 1, ns_in + 1))
+    }
+    let co_a = ba_core.blend_bridge.bm_bevel.mul(co1_acc, 1.0 / n_boundary.to_f32())
+    let co_b = ba_core.blend_bridge.bm_bevel.madd(co_a, co2_acc, beta2 / (2.0 * n_boundary.to_f32()))
+    let co_final = ba_core.blend_bridge.bm_bevel.madd(co_b, vm_in.co(0, ns_in2, ns_in2), gamma2)
+    for i in 0..n_boundary {
+        vm_out.set(i, ns_in, ns_in, co_final)
+    }
+    let bndv2 = vm_out.boundstart
+    for i in 0..n_boundary {
+        let inext = (i + 1u64) % n_boundary
+        for k in 0..=ns_out {
+            let co = s.get_profile_point(s.bnd[bndv2].profile, k, ns_out)
+            vm_out.set(i, 0, k, co)
+            if k >= ns_in && k < ns_out {
+                vm_out.set(inext, ns_out - k, 0, co)
+            }
+        }
+        bndv2 = s.bnd[bndv2].next
+    }
+    vm_out
+}
+
+/// make_cube_corner_adj_vmesh: the unit sphere octant pattern.
+priv fn ba_core.blend_bridge.bm_bevel.Bevel.make_cube_corner_adj_vmesh(mut s: ba_core.blend_bridge.bm_bevel.Bevel) -> ba_core.blend_bridge.bm_bevel.VMesh {
+    let nseg = s.p.seg
+    let r = s.pro_super_r
+    if s.extra.custom_profile is .None {
+        if r == ba_core.blend_bridge.bm_bevel.PRO_SQUARE_R {
+            return s.make_cube_corner_square(nseg)
+        }
+        if r == ba_core.blend_bridge.bm_bevel.PRO_SQUARE_IN_R {
+            return s.make_cube_corner_square_in(nseg)
+        }
+    }
+    let vm0 = ba_core.blend_bridge.bm_bevel.VMesh.new_adj(3u64, 2u64, ba_core.blend_bridge.bm_bevel.NONE)
+    vm0.count = 0u64
+    for i in 0..3u64 {
+        let co = [0.0f32, 0.0f32, 0.0f32]
+        co[i] = 1.0
+        let _ = ba_core.blend_bridge.bm_bevel.Bevel.add_new_bound_vert(mut s.bnd, mut vm0, co)
+    }
+    let bndv = vm0.boundstart
+    for i in 0..3u64 {
+        let coc = [0.0f32, 0.0f32, 0.0f32]
+        coc[i] = 1.0
+        coc[(i + 1u64) % 3u64] = 1.0
+        let next = s.bnd[bndv].next
+        let start = s.bnd[bndv].co
+        let end = s.bnd[next].co
+        let pro = std.mem.take(mut s.bnd[bndv].profile)
+        pro.super_r = r
+        pro.start = start
+        pro.end = end
+        pro.middle = coc
+        pro.plane_co = start
+        pro.plane_no = ba_core.blend_bridge.bm_bevel.cross(start, end)
+        pro.proj_dir = pro.plane_no
+        s.calculate_profile(bndv, mut pro)
+        vm0.set(i, 0, 0, start)
+        vm0.set(i, 0, 1, s.get_profile_point(pro, 1u64, 2u64))
+        s.bnd[bndv].profile = pro
+        bndv = next
+    }
+    let co_base = (1.0f64 / std.f64.sqrt(3.0f64)).to_f32()
+    let co = [co_base, co_base, co_base]
+    if nseg > 2 {
+        if r > 1.5 {
+            co = ba_core.blend_bridge.bm_bevel.mul(co, 1.4)
+        } else if r < 0.75 {
+            co = ba_core.blend_bridge.bm_bevel.mul(co, 0.6)
+        }
+    }
+    vm0.set(0, 1, 1, co)
+    vm0.copy_equiv_verts()
+    let vm1 = vm0
+    while vm1.seg < nseg {
+        let vm_next = s.cubic_subdiv(mut vm1)
+        vm1 = vm_next
+    }
+    if vm1.seg != nseg {
+        let vm_next = s.interp_vmesh(vm1, nseg)
+        vm1 = vm_next
+    }
+    for v in mut vm1.mesh {
+        v.co = ba_core.blend_bridge.bevel_profile.snap_to_superellipsoid(v.co, r)
+    }
+    vm1
+}
+
+/// Special case for cube corner with r == PRO_SQUARE_R (straight sides).
+priv fn ba_core.blend_bridge.bm_bevel.Bevel.make_cube_corner_square(mut s: ba_core.blend_bridge.bm_bevel.Bevel, nseg: u64) -> ba_core.blend_bridge.bm_bevel.VMesh {
+    let ns2 = nseg / 2
+    let vm = ba_core.blend_bridge.bm_bevel.VMesh.new_adj(3u64, nseg, ba_core.blend_bridge.bm_bevel.NONE)
+    vm.count = 0u64
+    for i in 0..3u64 {
+        let co = [0.0f32, 0.0f32, 0.0f32]
+        co[i] = 1.0
+        let _ = ba_core.blend_bridge.bm_bevel.Bevel.add_new_bound_vert(mut s.bnd, mut vm, co)
+    }
+    for i in 0..3u64 {
+        for j in 0..=ns2 {
+            for k in 0..=ns2 {
+                if !vm.is_canon(i, j, k) {
+                    continue
+                }
+                let co = [0.0f32, 0.0f32, 0.0f32]
+                co[i] = 1.0
+                co[(i + 1u64) % 3u64] = k.to_f32() * 2.0 / nseg.to_f32()
+                co[(i + 2u64) % 3u64] = j.to_f32() * 2.0 / nseg.to_f32()
+                vm.set(i, j, k, co)
+            }
+        }
+    }
+    vm.copy_equiv_verts()
+    vm
+}
+
+/// Special case for cube corner with r == PRO_SQUARE_IN_R (inward sides).
+priv fn ba_core.blend_bridge.bm_bevel.Bevel.make_cube_corner_square_in(mut s: ba_core.blend_bridge.bm_bevel.Bevel, nseg: u64) -> ba_core.blend_bridge.bm_bevel.VMesh {
+    let ns2 = nseg / 2
+    let odd = nseg % 2
+    let vm = ba_core.blend_bridge.bm_bevel.VMesh.new_adj(3u64, nseg, ba_core.blend_bridge.bm_bevel.NONE)
+    vm.count = 0u64
+    for i in 0..3u64 {
+        let co = [0.0f32, 0.0f32, 0.0f32]
+        co[i] = 1.0
+        let _ = ba_core.blend_bridge.bm_bevel.Bevel.add_new_bound_vert(mut s.bnd, mut vm, co)
+    }
+    let b = if odd != 0 {
+        2.0 / (2.0 * ns2.to_f32() + ba_core.SQRT_2_F32)
+    } else {
+        2.0 / nseg.to_f32()
+    }
+    for i in 0..3u64 {
+        for k in 0..=ns2 {
+            let f = 1.0 - k.to_f32() * b
+            let co = [0.0f32, 0.0f32, 0.0f32]
+            co[i] = f
+            vm.set(i, 0, k, co)
+            let co2 = [0.0f32, 0.0f32, 0.0f32]
+            co2[(i + 1u64) % 3u64] = f
+            vm.set(i, 0, nseg - k, co2)
+        }
+    }
+    vm
+}
+
+priv fn ba_core.blend_bridge.bm_bevel.Bevel.edge_face_angle_signed(s: ba_core.blend_bridge.bm_bevel.Bevel, e: u32) -> f32 {
+    let loops = s.bm.loops_of_edge(e)
+    if loops.len() != 2 {
+        return 0.0
+    }
+    let l1i = loops[0].to_u64()
+    let l2i = loops[1].to_u64()
+    let l1_f = s.bm.loops.items[l1i].f
+    let l1_v = s.bm.loops.items[l1i].v
+    let l1_next = s.bm.loops.items[l1i].next
+    let l2_f = s.bm.loops.items[l2i].f
+    let n1 = s.fno(l1_f)
+    let n2 = s.fno(l2_f)
+    let a = ba_core.blend_bridge.bm_bevel.angle_normalized(n1, n2)
+    let convex = if n1 == n2 {
+        true
+    } else {
+        let next = s.bm.loops.items[l1_next.to_u64()].v
+        ba_core.blend_bridge.bm_bevel.dot(
+            ba_core.blend_bridge.bm_bevel.sub(s.co(next), s.co(l1_v)),
+            ba_core.blend_bridge.bm_bevel.cross(n1, n2),
+        ) > 0.0
+    }
+    if convex { a } else { -a }
+}
+
+/// tri_corner_test: 1 for a cube-like corner, 0 for a near one, else -1.
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.tri_corner_test(s: ba_core.blend_bridge.bm_bevel.Bevel, bv: u64) -> i32 {
+    // The superellipse snapping of this case is not helpful with custom
+    // profiles enabled, and vertex bevels never use it.
+    if s.extra.affect_vertices || (s.extra.custom_profile is .Some(_)) {
+        return -1i32
+    }
+    if s.bvs[bv].vmesh.count != 3 {
+        return 0i32
+    }
+    let in_plane_e = 0u64
+    let offset = s.eh[s.bvs[bv].edges].offset_l
+    let totang = 0.0f32
+    let edges_start = s.bvs[bv].edges
+    let edgecount = s.bvs[bv].edgecount
+    for e in edges_start..(edges_start + edgecount) {
+        let ang = s.edge_face_angle_signed(s.eh[e].e)
+        let absang = std.f32.abs(ang)
+        if absang.to_f64() <= FRAC_PI_4_F64 {
+            in_plane_e += 1u64
+        } else if absang >= 3.0f32 * ba_core.FRAC_PI_4_F32 {
+            return -1i32
+        }
+        if s.eh[e].is_bev && std.f32.abs(s.eh[e].offset_l - offset) > ba_core.blend_bridge.bm_bevel.EPSILON {
+            return -1i32
+        }
+        totang += ang
+    }
+    if in_plane_e + 3u64 != edgecount {
+        return -1i32
+    }
+    let angdiff = std.f32.abs(std.f32.abs(totang) - 3.0f32 * ba_core.FRAC_PI_2_F32)
+    let square_angdiff = s.pro_super_r == ba_core.blend_bridge.bm_bevel.PRO_SQUARE_R && angdiff > std.f32.PI / 16.0f32
+    if square_angdiff || angdiff.to_f64() > FRAC_PI_4_F64 {
+        return -1i32
+    }
+    if edgecount != 3 || s.bvs[bv].selcount != 3 {
+        return 0i32
+    }
+    1i32
+}
+
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.tri_corner_adj_vmesh(mut s: ba_core.blend_bridge.bm_bevel.Bevel, bv: u64) -> ba_core.blend_bridge.bm_bevel.VMesh {
+    let b0 = s.bvs[bv].vmesh.boundstart
+    let b1 = s.bnd[b0].next
+    let b2 = s.bnd[b1].next
+    let mat = ba_core.blend_bridge.bevel_profile.make_unit_cube_map(
+        s.bnd[b0].co,
+        s.bnd[b1].co,
+        s.bnd[b2].co,
+        s.co(s.bvs[bv].v),
+    )
+    let vm = s.make_cube_corner_adj_vmesh()
+    for v in mut vm.mesh {
+        v.co = ba_core.blend_bridge.bm_bevel.mul_m4_v3(mat, v.co)
+    }
+    vm
+}
+
+/// adj_vmesh: the vertex mesh bounded by the profiles around bv.
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.adj_vmesh(mut s: ba_core.blend_bridge.bm_bevel.Bevel, bv: u64) -> ba_core.blend_bridge.bm_bevel.VMesh {
+    let n_bndv = s.bvs[bv].vmesh.count
+    if n_bndv == 3
+        && !s.extra.affect_vertices
+        && s.tri_corner_test(bv) != -1
+        && s.pro_super_r != ba_core.blend_bridge.bm_bevel.PRO_SQUARE_IN_R
+    {
+        return s.tri_corner_adj_vmesh(bv)
+    }
+    let nseg = s.bvs[bv].vmesh.seg
+    let vm0 = ba_core.blend_bridge.bm_bevel.VMesh.new_adj(n_bndv, 2u64, s.bvs[bv].vmesh.boundstart)
+    let bndv = vm0.boundstart
+    let boundverts_center = [0.0f32, 0.0f32, 0.0f32]
+    for i in 0..n_bndv {
+        vm0.set(i, 0, 0, s.bnd[bndv].co)
+        vm0.set(i, 0, 1, s.get_profile_point(s.bnd[bndv].profile, 1u64, 2u64))
+        boundverts_center = ba_core.blend_bridge.bm_bevel.add(boundverts_center, s.bnd[bndv].co)
+        bndv = s.bnd[bndv].next
+    }
+    boundverts_center = ba_core.blend_bridge.bm_bevel.mul(boundverts_center, 1.0 / n_bndv.to_f32())
+    let original_vertex = s.co(s.bvs[bv].v)
+    let center_direction = ba_core.blend_bridge.bm_bevel.sub(original_vertex, boundverts_center)
+    let center = if ba_core.blend_bridge.bm_bevel.len_sq(center_direction) > ba_core.blend_bridge.bm_bevel.EPSILON_SQ {
+        ba_core.blend_bridge.bm_bevel.madd(boundverts_center, center_direction, s.spacing.fullness)
+    } else {
+        boundverts_center
+    }
+    vm0.set(0, 1, 1, center)
+    vm0.copy_equiv_verts()
+    let vm1 = vm0
+    loop {
+        let vm_next = s.cubic_subdiv(mut vm1)
+        vm1 = vm_next
+        if vm1.seg >= nseg {
+            break
+        }
+    }
+    if vm1.seg != nseg {
+        let vm_next = s.interp_vmesh(vm1, nseg)
+        vm1 = vm_next
+    }
+    vm1
+}
+
+/// square_out_adj_vmesh: the profile-1 corner mesh for 3+ beveled edges
+/// and an even segment count; the straight profile lies on the original
+/// corner's faces and edges.
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.square_out_adj_vmesh(s: ba_core.blend_bridge.bm_bevel.Bevel, bv: u64) -> ba_core.blend_bridge.bm_bevel.VMesh {
+    let n_bndv = s.bvs[bv].vmesh.count
+    let ns = s.bvs[bv].vmesh.seg
+    let ns2 = ns / 2
+    let odd = ns % 2
+    let ns2inv = 1.0 / ns2.to_f32()
+    let vm = ba_core.blend_bridge.bm_bevel.VMesh.new_adj(n_bndv, ns, s.bvs[bv].vmesh.boundstart)
+    let stride = ns2 + 1
+    let centerline: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(n_bndv * stride, [0.0f32; 3])
+    let cset: Vec<bool> = Vec.filled<bool>(n_bndv, false)
+    let vco = s.co(s.bvs[bv].v)
+
+    // Find where each offset line meets the adjacent edges, keeping the
+    // point closest to the original vertex.
+    let bndv = vm.boundstart
+    let i = 0u64
+    while i < n_bndv {
+        let bndco = s.bnd[bndv].co
+        let e1 = s.bnd[bndv].efirst
+        let e2 = s.bnd[bndv].elast
+        let ang_kind = if e1 != ba_core.blend_bridge.bm_bevel.NONE && e2 != ba_core.blend_bridge.bm_bevel.NONE {
+            s.edges_angle_kind(e1, e2, s.bvs[bv].v)
+        } else {
+            ba_core.blend_bridge.bm_bevel.AngleKind.Straight
+        }
+        if s.bnd[bndv].is_patch_start {
+            let next = s.bnd[bndv].next
+            centerline[i * stride] = ba_core.blend_bridge.bm_bevel.mid(bndco, s.bnd[next].co)
+            cset[i] = true
+            bndv = next
+            i += 1u64
+            let next2 = s.bnd[bndv].next
+            centerline[i * stride] = ba_core.blend_bridge.bm_bevel.mid(s.bnd[bndv].co, s.bnd[next2].co)
+            cset[i] = true
+            bndv = next2
+            i += 1u64
+        } else if s.bnd[bndv].is_arc_start {
+            centerline[i * stride] = s.bnd[bndv].profile.middle
+            bndv = s.bnd[bndv].next
+            cset[i] = true
+            i += 1u64
+        } else if ang_kind == ba_core.blend_bridge.bm_bevel.AngleKind.Smaller {
+            let ends1 = s.ends(s.eh[e1].e)
+            let a1 = ends1[0]
+            let b1 = ends1[1]
+            let ends2 = s.ends(s.eh[e2].e)
+            let a2 = ends2[0]
+            let b2 = ends2[1]
+            let p1 = s.co(a1)
+            let q1 = s.co(b1)
+            let p2 = s.co(a2)
+            let q2 = s.co(b2)
+            let dir1 = ba_core.blend_bridge.bm_bevel.sub(p1, q1)
+            let dir2 = ba_core.blend_bridge.bm_bevel.sub(p2, q2)
+            let co1 = ba_core.blend_bridge.bm_bevel.add(bndco, dir1)
+            let co2 = ba_core.blend_bridge.bm_bevel.add(bndco, dir2)
+            let isc1 = ba_core.blend_bridge.bm_bevel.isect_line_line(p1, q1, bndco, co2)
+            let v1co = isc1.1
+            let v1set = isc1.0 != 0
+            let isc2 = ba_core.blend_bridge.bm_bevel.isect_line_line(p2, q2, bndco, co1)
+            let v2co = isc2.1
+            let v2set = isc2.0 != 0
+            let iprev = if i == 0 { n_bndv - 1 } else { i - 1 }
+            if v2set {
+                if cset[i] {
+                    let cur = centerline[i * stride]
+                    if ba_core.blend_bridge.bm_bevel.len_sq(ba_core.blend_bridge.bm_bevel.sub(cur, vco))
+                        > ba_core.blend_bridge.bm_bevel.len_sq(ba_core.blend_bridge.bm_bevel.sub(v2co, vco))
+                    {
+                        centerline[i * stride] = v2co
+                    }
+                } else {
+                    centerline[i * stride] = v2co
+                    cset[i] = true
+                }
+            }
+            if v1set {
+                if cset[iprev] {
+                    let cur = centerline[iprev * stride]
+                    if ba_core.blend_bridge.bm_bevel.len_sq(ba_core.blend_bridge.bm_bevel.sub(cur, vco))
+                        > ba_core.blend_bridge.bm_bevel.len_sq(ba_core.blend_bridge.bm_bevel.sub(v1co, vco))
+                    {
+                        centerline[iprev * stride] = v1co
+                    }
+                } else {
+                    centerline[iprev * stride] = v1co
+                    cset[iprev] = true
+                }
+            }
+        }
+        bndv = s.bnd[bndv].next
+        i += 1u64
+    }
+    // Fill any centerline points not set by the first pass.
+    let bndv2 = vm.boundstart
+    for i in 0..n_bndv {
+        if !cset[i] {
+            let next = s.bnd[bndv2].next
+            let prev = s.bnd[bndv2].prev
+            let e1 = s.bnd[next].efirst
+            let co1 = s.bnd[bndv2].co
+            let co2 = s.bnd[next].co
+            if e1 != ba_core.blend_bridge.bm_bevel.NONE {
+                let ends = s.ends(s.eh[e1].e)
+                let a = ends[0]
+                let b = ends[1]
+                let pa = s.co(a)
+                let pb = s.co(b)
+                if s.bnd[prev].is_arc_start && s.bnd[next].is_arc_start {
+                    let meet = ba_core.blend_bridge.bm_bevel.isect_line_line(pa, pb, co1, co2)
+                    if meet.0 != 0 {
+                        centerline[i * stride] = meet.1
+                        cset[i] = true
+                    }
+                } else if s.bnd[prev].is_arc_start {
+                    centerline[i * stride] = ba_core.blend_bridge.bm_bevel.closest_to_line_segment(co1, pa, pb)
+                    cset[i] = true
+                } else {
+                    centerline[i * stride] = ba_core.blend_bridge.bm_bevel.closest_to_line_segment(co2, pa, pb)
+                    cset[i] = true
+                }
+            }
+            if !cset[i] {
+                centerline[i * stride] = ba_core.blend_bridge.bm_bevel.mid(co1, co2)
+                cset[i] = true
+            }
+        }
+        bndv2 = s.bnd[bndv2].next
+    }
+    // Interpolate the rest of each centerline toward the original vertex.
+    let bndv3 = vm.boundstart
+    let co1p = [0.0f32, 0.0f32, 0.0f32]
+    let ns2inv_odd = ns2inv
+    for i in 0..n_bndv {
+        if odd != 0 {
+            let next = s.bnd[bndv3].next
+            let ang = 0.5 * ba_core.blend_bridge.bm_bevel.angle(
+                ba_core.blend_bridge.bm_bevel.sub(s.bnd[bndv3].co, co1p),
+                ba_core.blend_bridge.bm_bevel.sub(s.bnd[next].co, co1p),
+            )
+            let finalfrac = if ang > ba_core.blend_bridge.bm_bevel.SMALL_ANG {
+                std.f32.min(0.5 / std.f32.sin(ang), 0.8)
+            } else {
+                0.8
+            }
+            ns2inv_odd = 1.0 / (ns2.to_f32() + finalfrac)
+        }
+        let base = i * stride
+        co1p = centerline[base]
+        for j in 1..=ns2 {
+            centerline[base + j] = ba_core.blend_bridge.bm_bevel.interp(co1p, vco, j.to_f32() * ns2inv_odd)
+        }
+        bndv3 = s.bnd[bndv3].next
+    }
+    // Edge and mid/near-mid line coordinates.
+    let bndv4 = vm.boundstart
+    for i in 0..n_bndv {
+        let co1 = s.bnd[bndv4].co
+        let iprev = if i == 0 { n_bndv - 1 } else { i - 1 }
+        let co2 = centerline[iprev * stride]
+        for j in 0..(ns2 + odd) {
+            vm.set(i, j, 0, ba_core.blend_bridge.bm_bevel.interp(co1, co2, j.to_f32() * ns2inv_odd))
+        }
+        let co2cur = centerline[i * stride]
+        for k in 1..=ns2 {
+            vm.set(i, 0, k, ba_core.blend_bridge.bm_bevel.interp(co1, co2cur, k.to_f32() * ns2inv_odd))
+        }
+        bndv4 = s.bnd[bndv4].next
+    }
+    if odd == 0 {
+        vm.set(0, ns2, ns2, vco)
+    }
+    vm.copy_equiv_verts()
+    // Interior points: intersections of the edge and centerline rays.
+    for i in 0..n_bndv {
+        let im1 = if i == 0 { n_bndv - 1 } else { i - 1 }
+        for j in 1..(ns2 + odd) {
+            for k in 1..=ns2 {
+                let p1 = vm.co(i, 0, k)
+                let p2 = centerline[im1 * stride + k]
+                let p3 = vm.co(i, j, 0)
+                let p4 = centerline[i * stride + j]
+                let meet = ba_core.blend_bridge.bm_bevel.isect_line_line(p1, p2, p3, p4)
+                let co = if meet.0 == 0 {
+                    ba_core.blend_bridge.bm_bevel.interp(p1, p2, j.to_f32() * ns2inv_odd)
+                } else if meet.0 == 1 {
+                    meet.1
+                } else {
+                    ba_core.blend_bridge.bm_bevel.mid(meet.1, meet.2)
+                }
+                vm.set(i, j, k, co)
+            }
+        }
+    }
+    vm.copy_equiv_verts()
+    vm
+}
+
+/// pipe_test: the BoundVert starting a pipe (two beveled edges in line).
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.pipe_test(s: ba_core.blend_bridge.bm_bevel.Bevel, bv: u64) -> u64 {
+    let cnt = s.bvs[bv].vmesh.count
+    let sel = s.bvs[bv].selcount
+    if cnt < 3u64 || cnt > 4u64 || sel < 3u64 || sel > 4u64 {
+        return ba_core.blend_bridge.bm_bevel.NONE
+    }
+    let vert = s.bvs[bv].v
+    let vco = s.co(vert)
+    let epipe = ba_core.blend_bridge.bm_bevel.NONE
+    let dir1 = [0.0f32, 0.0f32, 0.0f32]
+    let boundstart = s.bvs[bv].vmesh.boundstart
+    let v1 = boundstart
+    loop {
+        let v2 = s.bnd[v1].next
+        let v3 = s.bnd[v2].next
+        let e1 = s.bnd[v1].ebev
+        let e2 = s.bnd[v2].ebev
+        let e3 = s.bnd[v3].ebev
+        if e1 != ba_core.blend_bridge.bm_bevel.NONE && e2 != ba_core.blend_bridge.bm_bevel.NONE && e3 != ba_core.blend_bridge.bm_bevel.NONE {
+            dir1 = ba_core.blend_bridge.bm_bevel.normalized(ba_core.blend_bridge.bm_bevel.sub(vco, s.other_co(e1, vert)))
+            let dir3 = ba_core.blend_bridge.bm_bevel.normalized(ba_core.blend_bridge.bm_bevel.sub(s.other_co(e3, vert), vco))
+            if ba_core.blend_bridge.bm_bevel.angle_normalized(dir1, dir3) < ba_core.blend_bridge.bm_bevel.EPSILON_ANG {
+                epipe = e1
+                break
+            }
+        }
+        v1 = s.bnd[v1].next
+        if v1 == boundstart {
+            break
+        }
+    }
+    if epipe == ba_core.blend_bridge.bm_bevel.NONE {
+        return ba_core.blend_bridge.bm_bevel.NONE
+    }
+    let edges_start = s.bvs[bv].edges
+    let edgecount = s.bvs[bv].edgecount
+    for e in edges_start..(edges_start + edgecount) {
+        let fnext = s.eh[e].fnext
+        if fnext != ba_core.blend_bridge.bm_bevel.NIL
+            && std.f32.abs(ba_core.blend_bridge.bm_bevel.dot(dir1, s.fno(fnext))) > ba_core.blend_bridge.bm_bevel.EPSILON_BIG
+        {
+            return ba_core.blend_bridge.bm_bevel.NONE
+        }
+    }
+    v1
+}
+
+priv fn pipe_to_plane(pt: [f32; 3], edir: [f32; 3], d: f32) -> [f32; 3] {
+    ba_core.blend_bridge.bm_bevel.madd(
+        pt,
+        edir,
+        -(ba_core.blend_bridge.bm_bevel.dot(pt, edir) + d) / ba_core.blend_bridge.bm_bevel.len_sq(edir),
+    )
+}
+
+priv fn ba_core.blend_bridge.bm_bevel.Bevel.snap_to_pipe_profile(s: ba_core.blend_bridge.bm_bevel.Bevel, vpipe: u64, co: [f32; 3]) -> [f32; 3] {
+    let p_start = s.bnd[vpipe].profile.start
+    let p_end = s.bnd[vpipe].profile.end
+    let p_middle = s.bnd[vpipe].profile.middle
+    let super_r = s.bnd[vpipe].profile.super_r
+    let proj_ebev = s.bnd[vpipe].ebev
+    if std.f32.abs(p_start[0] - p_end[0]).to_f64() <= ba_core.blend_bridge.bm_bevel.EPSILON_D
+        && std.f32.abs(p_start[1] - p_end[1]).to_f64() <= ba_core.blend_bridge.bm_bevel.EPSILON_D
+        && std.f32.abs(p_start[2] - p_end[2]).to_f64() <= ba_core.blend_bridge.bm_bevel.EPSILON_D
+    {
+        return p_start
+    }
+    let ends = s.ends(s.eh[proj_ebev].e)
+    let v1 = ends[0]
+    let v2 = ends[1]
+    let edir = ba_core.blend_bridge.bm_bevel.sub(s.co(v1), s.co(v2))
+    let d = -ba_core.blend_bridge.bm_bevel.dot(edir, co)
+    let start_plane = pipe_to_plane(p_start, edir, d)
+    let end_plane = pipe_to_plane(p_end, edir, d)
+    let middle_plane = pipe_to_plane(p_middle, edir, d)
+    let map = ba_core.blend_bridge.bevel_profile.make_unit_square_map(start_plane, middle_plane, end_plane)
+    if map is .Some(m) {
+        let minv = invert_affine(m)
+        if minv is .Some(mi) {
+            let p = ba_core.blend_bridge.bevel_profile.snap_to_superellipsoid(
+                ba_core.blend_bridge.bm_bevel.mul_m4_v3(mi, co),
+                super_r,
+            )
+            return ba_core.blend_bridge.bm_bevel.mul_m4_v3(m, p)
+        }
+    }
+    ba_core.blend_bridge.bm_bevel.closest_to_line_segment(co, start_plane, end_plane)
+}
+
+/// pipe_adj_vmesh: an ADJ mesh with its interior snapped to the pipe.
+pub fn ba_core.blend_bridge.bm_bevel.Bevel.pipe_adj_vmesh(mut s: ba_core.blend_bridge.bm_bevel.Bevel, bv: u64, vpipe: u64) -> ba_core.blend_bridge.bm_bevel.VMesh {
+    let vm = s.adj_vmesh(bv)
+    let n_bndv = s.bvs[bv].vmesh.count
+    let half_ns = s.bvs[bv].vmesh.seg / 2
+    for i in 0..n_bndv {
+        for j in 1..=half_ns {
+            for k in 0..=half_ns {
+                if vm.is_canon(i, j, k) {
+                    let co = s.snap_to_pipe_profile(vpipe, vm.co(i, j, k))
+                    vm.set(i, j, k, co)
+                }
+            }
+        }
+    }
+    vm
+}

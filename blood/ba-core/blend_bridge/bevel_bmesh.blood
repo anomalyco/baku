@@ -1,0 +1,968 @@
+//! BMesh element pools and adjacency cycles with Blender's allocation,
+//! iteration and Mesh conversion order. Freed slots are reused last-in
+//! first-out, as in BLI_mempool, and iteration walks slots in address order.
+namespace ba_core.blend_bridge.bevel_bmesh
+
+pub const NIL: u32 = std.u32.MAX
+
+@derive(Copy)
+pub struct Vert {
+    pub co: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub no: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub e: u32 = 0u32
+    pub tag: bool = false
+    pub src: u32 = 0u32
+}
+
+@derive(Copy)
+pub struct Edge {
+    pub v: [u32; 2] = [0u32, 0u32]
+    // [end][0] is the previous and [end][1] the next edge around that end.
+    pub disk: [[u32; 2]; 2] = [[0u32, 0u32], [0u32, 0u32]]
+    pub l: u32 = 0u32
+    pub tag: bool = false
+    pub smooth: bool = false
+    pub seam: bool = false
+    pub weight: f32 = 0.0f32
+}
+
+@derive(Copy)
+pub struct Loop {
+    pub v: u32 = 0u32
+    pub e: u32 = 0u32
+    pub f: u32 = 0u32
+    pub next: u32 = 0u32
+    pub prev: u32 = 0u32
+    pub radial_next: u32 = 0u32
+    pub radial_prev: u32 = 0u32
+    pub long_tag: bool = false
+    pub custom_no: Option<[f32; 3]> = .None
+}
+
+@derive(Copy)
+pub struct Face {
+    pub l_first: u32 = 0u32
+    pub len: u32 = 0u32
+    pub no: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub mat: i32 = 0i32
+    pub smooth: bool = false
+    pub index: u32 = 0u32
+    pub fkind: u8 = 0u8
+}
+
+pub struct Pool<T> {
+    pub items: Vec<T>
+    pub alive: Vec<bool>
+    priv free: Vec<u32>
+}
+
+pub fn Pool.new<T>() -> Pool<T> {
+    Pool<T> {
+        items: Vec.new<T>()
+        alive: Vec.new<bool>()
+        free: Vec.new<u32>()
+    }
+}
+
+priv fn Pool.alloc<T: std.Storable>(mut p: Pool<T>, move item: T) -> u32 {
+    if p.free.len() > 0u64 {
+        match p.free.try_pop() {
+            .Some(slot) => {
+                let slot_u = slot.to_u64()
+                let _ = std.mem.replace(mut p.items[slot_u], move item)
+                p.alive[slot_u] = true
+                return slot
+            }
+            .None => {}
+        }
+    }
+    p.items.push(move item)
+    p.alive.push(true)
+    (p.items.len() - 1u64).to_u32()
+}
+
+priv fn Pool.release<T>(mut p: Pool<T>, slot: u32) {
+    p.alive[slot.to_u64()] = false
+    p.free.push(slot)
+}
+
+pub fn Pool.len<T>(p: Pool<T>) -> u64 {
+    p.items.len()
+}
+
+pub struct BMesh {
+    pub verts: Pool<Vert>
+    pub edges: Pool<Edge>
+    pub faces: Pool<Face>
+    pub loops: Pool<Loop>
+    // One value per loop slot for every corner float2 layer.
+    pub uv: Vec<Vec<[f32; 2]>>
+}
+
+pub fn normalize(mut v: [f32; 3]) -> f32 {
+    let d = v[0u64] * v[0u64] + v[1u64] * v[1u64] + v[2u64] * v[2u64]
+    if d > 1.0e-35f32 {
+        let dd = std.f32.sqrt(d)
+        let s = 1.0f32 / dd
+        v[0u64] = v[0u64] * s
+        v[1u64] = v[1u64] * s
+        v[2u64] = v[2u64] * s
+        return dd
+    } else {
+        v[0u64] = 0.0f32
+        v[1u64] = 0.0f32
+        v[2u64] = 0.0f32
+        return 0.0f32
+    }
+}
+
+pub fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    return [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64],
+    ]
+}
+
+pub fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    return [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]]
+}
+
+priv fn face_normal(co: [[f32; 3]]) -> [f32; 3] {
+    if co.len() == 3u64 {
+        let n = cross(sub(co[0u64], co[1u64]), sub(co[1u64], co[2u64]))
+        let _ = normalize(mut n)
+        return n
+    }
+    if co.len() == 4u64 {
+        let n = cross(sub(co[0u64], co[2u64]), sub(co[1u64], co[3u64]))
+        let _ = normalize(mut n)
+        return n
+    }
+    let n = [0.0f32, 0.0f32, 0.0f32]
+    let prev = co[co.len() - 1u64]
+    for idx in 0u64..co.len() {
+        let cur = co[idx]
+        n[0u64] += (prev[1u64] - cur[1u64]) * (prev[2u64] + cur[2u64])
+        n[1u64] += (prev[2u64] - cur[2u64]) * (prev[0u64] + cur[0u64])
+        n[2u64] += (prev[0u64] - cur[0u64]) * (prev[1u64] + cur[1u64])
+        prev = cur
+    }
+    if normalize(mut n) == 0.0f32 {
+        n[2u64] = 1.0f32
+    }
+    return n
+}
+
+/// BM_mesh_bm_from_me: verts, edges and faces in Mesh order.
+pub fn BMesh.from_mesh(
+    mesh: ba_blend.Mesh,
+    vert_normals: [[f32; 3]],
+    layers: [Vec<[f32; 2]>],
+) -> Option<BMesh> {
+    let uv0 = Vec.with_capacity<Vec<[f32; 2]>>(layers.len())
+    let li = 0u64
+    while li < layers.len() {
+        uv0.push(Vec.new<[f32; 2]>())
+        li += 1u64
+    }
+    let bm = BMesh {
+        verts: Pool.new<Vert>()
+        edges: Pool.new<Edge>()
+        faces: Pool.new<Face>()
+        loops: Pool.new<Loop>()
+        uv: move uv0
+    }
+    let nv = mesh.positions.len()
+    let vi = 0u64
+    while vi < nv {
+        let co = mesh.positions[vi]
+        let _ = bm.verts.alloc(Vert {
+            co: co
+            no: vert_normals[vi]
+            e: NIL
+            tag: false
+            src: vi.to_u32()
+        })
+        vi += 1u64
+    }
+    let pairs = Set.with_capacity<ba_core.U32Pair>(mesh.edges.len())
+    let ei = 0u64
+    while ei < mesh.edges.len() {
+        let edge = mesh.edges[ei]
+        let a = edge[0u64].to_u32()
+        let b = edge[1u64].to_u32()
+        if a.to_u64() >= nv || b.to_u64() >= nv || a == b {
+            return .None
+        }
+        let key = ba_core.U32Pair.ordered(a, b)
+        if !pairs.insert(key) {
+            return .None
+        }
+        let e = bm.edge_create(a, b)
+        let sharp = match mesh.sharp_edge.get_cloned(ei) {
+            .Some(x) => x
+            .None => false
+        }
+        bm.edges.items[e.to_u64()].smooth = !sharp
+        ei += 1u64
+    }
+    if mesh.corner_edges.len() != mesh.corner_verts.len() {
+        return .None
+    }
+    let verts = Vec.new<u32>()
+    let edges = Vec.new<u32>()
+    let corner_of = Vec.filled<u64>(nv, std.u64.MAX)
+    let fi = 0u64
+    while fi + 1u64 < mesh.face_offsets.len() {
+        let range_start = mesh.face_offsets[fi].to_u64()
+        let range_end = mesh.face_offsets[fi + 1u64].to_u64()
+        verts.clear()
+        edges.clear()
+        let c = range_start
+        while c < range_end {
+            let v_i = match mesh.corner_verts.get_cloned(c) {
+                .Some(x) => x
+                .None => return .None
+            }
+            let e_i = match mesh.corner_edges.get_cloned(c) {
+                .Some(x) => x
+                .None => return .None
+            }
+            let v = v_i.to_u32()
+            let e = e_i.to_u32()
+            if v.to_u64() >= nv || e.to_u64() >= bm.edges.len() {
+                return .None
+            }
+            verts.push(v)
+            edges.push(e)
+            c += 1u64
+        }
+        if verts.len() < 3u64 {
+            return .None
+        }
+        // Every corner edge joins its corner to the next one, and a face
+        // visits a vertex once; the cycles below rely on both.
+        let k = 0u64
+        while k < verts.len() {
+            let v = verts[k]
+            let e = edges[k]
+            let next = verts[(k + 1u64) % verts.len()]
+            let ends = bm.edges.items[e.to_u64()].v
+            let joins = (ends[0u64] == v && ends[1u64] == next)
+                || (ends[0u64] == next && ends[1u64] == v)
+            if !joins || corner_of[v.to_u64()] == fi {
+                return .None
+            }
+            corner_of[v.to_u64()] = fi
+            k += 1u64
+        }
+        let f = bm.face_create(verts.view_of(), edges.view_of())
+        let co = Vec.with_capacity<[f32; 3]>(verts.len())
+        let ci = 0u64
+        while ci < verts.len() {
+            co.push(mesh.positions[verts[ci].to_u64()])
+            ci += 1u64
+        }
+        bm.faces.items[f.to_u64()].no = face_normal(co.view_of())
+        bm.faces.items[f.to_u64()].mat = match mesh.material_indices.get_cloned(fi) {
+            .Some(x) => x
+            .None => 0i32
+        }
+        let smooth_face = match mesh.sharp_face.get_cloned(fi) {
+            .Some(x) => x
+            .None => false
+        }
+        bm.faces.items[f.to_u64()].smooth = !smooth_face
+        bm.faces.items[f.to_u64()].index = fi.to_u32()
+        let cur_l = bm.faces.items[f.to_u64()].l_first
+        let c2 = range_start
+        while c2 < range_end {
+            let layer = 0u64
+            while layer < layers.len() {
+                bm.set_uv(layer, cur_l, layers[layer][c2])
+                layer += 1u64
+            }
+            cur_l = bm.loops.items[cur_l.to_u64()].next
+            c2 += 1u64
+        }
+        fi += 1u64
+    }
+    .Some(bm)
+}
+
+/// BM_mesh_bm_to_me: every pool in slot order, loops from each l_first.
+pub fn BMesh.to_mesh(s: BMesh, src: ba_blend.Mesh, layers: [u64]) -> ba_blend.Mesh {
+    let out = ba_blend.Mesh.empty()
+    out.old = src.old
+    out.name = src.name.clone()
+    // Weights are not interpolated onto the new vertices, so a
+    // weighted mesh hands on no groups at all: a modifier below
+    // that names one declines.
+    let has_weights = false
+    let wi = 0u64
+    while wi < src.weights.len() {
+        if !src.weights[wi].is_empty() {
+            has_weights = true
+        }
+        wi += 1u64
+    }
+    if has_weights {
+        out.vertex_groups = Vec.new<str>()
+    } else {
+        out.vertex_groups = src.vertex_groups.clone()
+    }
+    out.face_offsets = Vec.new<i32>()
+    out.face_offsets.push(0i32)
+    let vert_index = Vec.filled<u32>(s.verts.len(), NIL)
+    let slot = 0u64
+    while slot < s.verts.len() {
+        if s.verts.alive[slot] {
+            vert_index[slot] = out.positions.len().to_u32()
+            out.positions.push(s.verts.items[slot].co)
+        }
+        slot += 1u64
+    }
+    let edge_index = Vec.filled<u32>(s.edges.len(), NIL)
+    let any_sharp = false
+    let ei = 0u64
+    while ei < s.edges.len() {
+        if s.edges.alive[ei] {
+            let e = s.edges.items[ei]
+            edge_index[ei] = out.edges.len().to_u32()
+            out.edges.push([
+                vert_index[e.v[0u64].to_u64()].to_i32(),
+                vert_index[e.v[1u64].to_u64()].to_i32(),
+            ])
+            out.sharp_edge.push(!e.smooth)
+            if !e.smooth {
+                any_sharp = true
+            }
+        }
+        ei += 1u64
+    }
+    if !any_sharp {
+        out.sharp_edge.clear()
+    }
+    let any_custom_no = false
+    let fslot = 0u64
+    while fslot < s.faces.items.len() {
+        if s.faces.alive[fslot] {
+            let f = s.faces.items[fslot]
+            if !any_custom_no {
+                let l = f.l_first
+                let k = 0u32
+                while k < f.len {
+                    if s.loops.items[l.to_u64()].custom_no is .Some(_) {
+                        any_custom_no = true
+                    }
+                    l = s.loops.items[l.to_u64()].next
+                    k += 1u32
+                }
+            }
+        }
+        fslot += 1u64
+    }
+    let corner_normals = Vec.new<[f32; 3]>()
+    let uv = Vec.with_capacity<Vec<[f32; 2]>>(s.uv.len())
+    let ul = 0u64
+    while ul < s.uv.len() {
+        uv.push(Vec.new<[f32; 2]>())
+        ul += 1u64
+    }
+    let face_slot = 0u64
+    while face_slot < s.faces.items.len() {
+        if !s.faces.alive[face_slot] {
+            face_slot += 1u64
+            continue
+        }
+        let f = s.faces.items[face_slot]
+        let l = f.l_first
+        let k = 0u32
+        while k < f.len {
+            let lp = s.loops.items[l.to_u64()]
+            out.corner_verts.push(vert_index[lp.v.to_u64()].to_i32())
+            out.corner_edges.push(edge_index[lp.e.to_u64()].to_i32())
+            if any_custom_no {
+                match lp.custom_no {
+                    .Some(cn) => corner_normals.push(cn)
+                    .None => corner_normals.push(f.no)
+                }
+            }
+            let li = 0u64
+            while li < uv.len() {
+                uv[li].push(s.uv[li][l.to_u64()])
+                li += 1u64
+            }
+            l = lp.next
+            k += 1u32
+        }
+        out.face_offsets.push(out.corner_verts.len().to_i32())
+        out.material_indices.push(f.mat)
+        out.sharp_face.push(!f.smooth)
+        face_slot += 1u64
+    }
+    if any_custom_no {
+        out.custom_normals = .Some(ba_blend.CustomNormals.Float {
+            domain: ba_blend.MeshDomain.Corner
+            values: move corner_normals
+        })
+    }
+    if layers.len() == 0u64 {
+        // A generated cage carries only the active map.
+        if uv.len() > 0u64 {
+            match uv.try_pop() {
+                .Some(values) => {
+                    out.uvs = values
+                }
+                .None => {}
+            }
+        }
+        return out
+    }
+    let count = if uv.len() < layers.len() { uv.len() } else { layers.len() }
+    let li2 = 0u64
+    while li2 < count {
+        let values: Vec<[f32; 2]> = std.mem.take(mut uv[li2])
+        let layer = layers[li2]
+        let source = src.uv_maps[layer]
+        let same = source.values.len() == src.uvs.len()
+        if same {
+            let ci = 0u64
+            while ci < src.uvs.len() {
+                if source.values[ci] != src.uvs[ci] {
+                    same = false
+                    break
+                }
+                ci += 1u64
+            }
+        }
+        if same {
+            out.uvs = values.clone()
+        }
+        out.uv_maps.push(ba_blend.Float2Attribute {
+            name: source.name.clone()
+            domain: source.domain
+            values: move values
+        })
+        li2 += 1u64
+    }
+    out.float2_attributes = out.uv_maps.clone()
+    out
+}
+
+pub fn BMesh.set_uv(mut s: BMesh, layer: u64, l: u32, value: [f32; 2]) {
+    let li = l.to_u64()
+    while s.uv[layer].len() <= li {
+        s.uv[layer].push([0.0f32, 0.0f32])
+    }
+    s.uv[layer][li] = value
+}
+
+pub fn BMesh.vert_create(mut s: BMesh, co: [f32; 3], example: u32) -> u32 {
+    let no = [0.0f32, 0.0f32, 0.0f32]
+    let src = NIL
+    if example != NIL {
+        no = s.verts.items[example.to_u64()].no
+        src = s.verts.items[example.to_u64()].src
+    }
+    s.verts.alloc(Vert {
+        co: co
+        no: no
+        e: NIL
+        tag: false
+        src: src
+    })
+}
+
+priv fn BMesh.disk_side(s: BMesh, e: u32, v: u32) -> u64 {
+    if s.edges.items[e.to_u64()].v[1u64] == v {
+        1u64
+    } else {
+        0u64
+    }
+}
+
+pub fn BMesh.disk_next(s: BMesh, e: u32, v: u32) -> u32 {
+    let side = s.disk_side(e, v)
+    s.edges.items[e.to_u64()].disk[side][1u64]
+}
+
+priv fn BMesh.disk_append(mut s: BMesh, e: u32, v: u32) {
+    let side = s.disk_side(e, v)
+    let first = s.verts.items[v.to_u64()].e
+    if first == NIL {
+        s.verts.items[v.to_u64()].e = e
+        s.edges.items[e.to_u64()].disk[side] = [e, e]
+    } else {
+        let first_side = s.disk_side(first, v)
+        let last = s.edges.items[first.to_u64()].disk[first_side][0u64]
+        s.edges.items[e.to_u64()].disk[side] = [last, first]
+        s.edges.items[first.to_u64()].disk[first_side][0u64] = e
+        let last_side = s.disk_side(last, v)
+        s.edges.items[last.to_u64()].disk[last_side][1u64] = e
+    }
+}
+
+priv fn BMesh.disk_remove(mut s: BMesh, e: u32, v: u32) {
+    let side = s.disk_side(e, v)
+    let pair = s.edges.items[e.to_u64()].disk[side]
+    let prev = pair[0u64]
+    let next = pair[1u64]
+    let prev_side = s.disk_side(prev, v)
+    s.edges.items[prev.to_u64()].disk[prev_side][1u64] = next
+    let next_side = s.disk_side(next, v)
+    s.edges.items[next.to_u64()].disk[next_side][0u64] = prev
+    if s.verts.items[v.to_u64()].e == e {
+        if next != e {
+            s.verts.items[v.to_u64()].e = next
+        } else {
+            s.verts.items[v.to_u64()].e = NIL
+        }
+    }
+}
+
+pub fn BMesh.edge_exists(s: BMesh, a: u32, b: u32) -> u32 {
+    let first = s.verts.items[a.to_u64()].e
+    if first == NIL || s.verts.items[b.to_u64()].e == NIL {
+        return NIL
+    }
+    let e = first
+    loop {
+        let ends = s.edges.items[e.to_u64()].v
+        if ends[0u64] == b || ends[1u64] == b {
+            return e
+        }
+        e = s.disk_next(e, a)
+        if e == first {
+            return NIL
+        }
+    }
+}
+
+pub fn BMesh.edge_create(mut s: BMesh, a: u32, b: u32) -> u32 {
+    let e = s.edges.alloc(Edge {
+        v: [a, b]
+        disk: [[NIL, NIL], [NIL, NIL]]
+        l: NIL
+        tag: false
+        smooth: true
+        seam: false
+        weight: 0.0f32
+    })
+    s.disk_append(e, a)
+    s.disk_append(e, b)
+    e
+}
+
+priv fn BMesh.radial_append(mut s: BMesh, e: u32, l: u32) {
+    let first = s.edges.items[e.to_u64()].l
+    if first == NIL {
+        s.loops.items[l.to_u64()].radial_next = l
+        s.loops.items[l.to_u64()].radial_prev = l
+    } else {
+        let next = s.loops.items[first.to_u64()].radial_next
+        s.loops.items[l.to_u64()].radial_prev = first
+        s.loops.items[l.to_u64()].radial_next = next
+        s.loops.items[next.to_u64()].radial_prev = l
+        s.loops.items[first.to_u64()].radial_next = l
+    }
+    s.edges.items[e.to_u64()].l = l
+}
+
+priv fn BMesh.radial_remove(mut s: BMesh, e: u32, l: u32) {
+    let next = s.loops.items[l.to_u64()].radial_next
+    let prev = s.loops.items[l.to_u64()].radial_prev
+    if next != l {
+        if s.edges.items[e.to_u64()].l == l {
+            s.edges.items[e.to_u64()].l = next
+        }
+        s.loops.items[next.to_u64()].radial_prev = prev
+        s.loops.items[prev.to_u64()].radial_next = next
+    } else {
+        s.edges.items[e.to_u64()].l = NIL
+    }
+}
+
+/// BM_face_create with one edge per vertex, edge i joining verts i and i + 1.
+pub fn BMesh.face_create(mut s: BMesh, verts: [u32], edges: [u32]) -> u32 {
+    let f = s.faces.alloc(Face {
+        l_first: NIL
+        len: verts.len().to_u32()
+        no: [0.0f32, 0.0f32, 0.0f32]
+        mat: 0i32
+        smooth: false
+        index: NIL
+        fkind: 0u8
+    })
+    let first = NIL
+    let last = NIL
+    let n = if verts.len() < edges.len() { verts.len() } else { edges.len() }
+    let i = 0u64
+    while i < n {
+        let v = verts[i]
+        let e = edges[i]
+        let l = s.loops.alloc(Loop {
+            v: v
+            e: e
+            f: f
+            next: NIL
+            prev: last
+            radial_next: NIL
+            radial_prev: NIL
+            long_tag: false
+            custom_no: .None
+        })
+        let layer = 0u64
+        while layer < s.uv.len() {
+            let li = l.to_u64()
+            while s.uv[layer].len() <= li {
+                s.uv[layer].push([0.0f32, 0.0f32])
+            }
+            s.uv[layer][li] = [0.0f32, 0.0f32]
+            layer += 1u64
+        }
+        s.radial_append(e, l)
+        if first == NIL {
+            first = l
+        } else {
+            s.loops.items[last.to_u64()].next = l
+        }
+        last = l
+        i += 1u64
+    }
+    s.loops.items[first.to_u64()].prev = last
+    s.loops.items[last.to_u64()].next = first
+    s.faces.items[f.to_u64()].l_first = first
+    f
+}
+
+/// BM_face_create_verts with create_edges: missing edges are made from
+/// the pair before each vertex, starting with the closing edge.
+pub fn BMesh.face_create_verts(mut s: BMesh, verts: [u32]) -> u32 {
+    let len = verts.len()
+    let edges = Vec.filled<u32>(len, NIL)
+    let prev = len - 1u64
+    for i in 0u64..len {
+        let e0 = s.edge_exists(verts[prev], verts[i])
+        let e = if e0 == NIL {
+            s.edge_create(verts[prev], verts[i])
+        } else {
+            e0
+        }
+        edges[prev] = e
+        prev = i
+    }
+    s.face_create(verts, edges.view_of())
+}
+
+/// BM_face_split through bmesh_kernel_split_face_make_edge: a new edge
+/// between the verts of two loops of f; returns the new face and its
+/// loop on that edge.
+pub fn BMesh.face_split(mut s: BMesh, f: u32, l_v1: u32, l_v2: u32) -> (u32, u32) {
+    let v1 = s.loops.items[l_v1.to_u64()].v
+    let v2 = s.loops.items[l_v2.to_u64()].v
+    let e = s.edge_create(v1, v2)
+    let face0 = s.faces.items[f.to_u64()]
+    let face = Face {
+        l_first: NIL
+        len: 0u32
+        no: face0.no
+        mat: face0.mat
+        smooth: face0.smooth
+        index: NIL
+        fkind: face0.fkind
+    }
+    let f2 = s.faces.alloc(face)
+    let l_f1 = s.loops.alloc(Loop {
+        v: v2
+        e: e
+        f: f
+        next: NIL
+        prev: NIL
+        radial_next: NIL
+        radial_prev: NIL
+        long_tag: false
+        custom_no: .None
+    })
+    let layer = 0u64
+    while layer < s.uv.len() {
+        let value = s.uv[layer][l_v2.to_u64()]
+        s.set_uv(layer, l_f1, value)
+        layer += 1u64
+    }
+    let l_f2 = s.loops.alloc(Loop {
+        v: v1
+        e: e
+        f: f2
+        next: NIL
+        prev: NIL
+        radial_next: NIL
+        radial_prev: NIL
+        long_tag: false
+        custom_no: .None
+    })
+    let layer2 = 0u64
+    while layer2 < s.uv.len() {
+        let value = s.uv[layer2][l_v1.to_u64()]
+        s.set_uv(layer2, l_f2, value)
+        layer2 += 1u64
+    }
+    let prev2 = s.loops.items[l_v2.to_u64()].prev
+    let prev1 = s.loops.items[l_v1.to_u64()].prev
+    s.loops.items[l_f1.to_u64()].prev = prev2
+    s.loops.items[l_f2.to_u64()].prev = prev1
+    s.loops.items[prev2.to_u64()].next = l_f1
+    s.loops.items[prev1.to_u64()].next = l_f2
+    s.loops.items[l_f1.to_u64()].next = l_v1
+    s.loops.items[l_f2.to_u64()].next = l_v2
+    s.loops.items[l_v1.to_u64()].prev = l_f1
+    s.loops.items[l_v2.to_u64()].prev = l_f2
+    let old_first = s.faces.items[f.to_u64()].l_first
+    let first_loop_f1 = false
+    let l = l_f1
+    while true {
+        if l == old_first {
+            first_loop_f1 = true
+        }
+        l = s.loops.items[l.to_u64()].next
+        if l == l_f1 {
+            break
+        }
+    }
+    if first_loop_f1 {
+        let new_first = if s.loops.items[old_first.to_u64()].prev == l_f1 {
+            s.loops.items[l_f2.to_u64()].prev
+        } else if s.loops.items[old_first.to_u64()].next == l_f1 {
+            s.loops.items[l_f2.to_u64()].next
+        } else {
+            l_f2
+        }
+        s.faces.items[f2.to_u64()].l_first = new_first
+    } else {
+        s.faces.items[f2.to_u64()].l_first = old_first
+        let new_first = if s.loops.items[old_first.to_u64()].prev == l_f2 {
+            s.loops.items[l_f1.to_u64()].prev
+        } else if s.loops.items[old_first.to_u64()].next == l_f2 {
+            s.loops.items[l_f1.to_u64()].next
+        } else {
+            l_f1
+        }
+        s.faces.items[f.to_u64()].l_first = new_first
+    }
+    let pair = 0u64
+    while pair < 2u64 {
+        let face_id = if pair == 0u64 { f2 } else { f }
+        let start = if pair == 0u64 { l_f2 } else { l_f1 }
+        let len = 0u32
+        let ll = start
+        while true {
+            s.loops.items[ll.to_u64()].f = face_id
+            len += 1u32
+            ll = s.loops.items[ll.to_u64()].next
+            if ll == start {
+                break
+            }
+        }
+        s.faces.items[face_id.to_u64()].len = len
+        pair += 1u64
+    }
+    s.radial_append(e, l_f1)
+    s.radial_append(e, l_f2)
+    (f2, l_f2)
+}
+
+pub fn BMesh.face_kill(mut s: BMesh, f: u32) {
+    let first = s.faces.items[f.to_u64()].l_first
+    let l = first
+    while true {
+        let next = s.loops.items[l.to_u64()].next
+        let e = s.loops.items[l.to_u64()].e
+        s.radial_remove(e, l)
+        s.loops.release(l)
+        l = next
+        if l == first {
+            break
+        }
+    }
+    s.faces.release(f)
+}
+
+pub fn BMesh.edge_kill(mut s: BMesh, e: u32) {
+    while s.edges.items[e.to_u64()].l != NIL {
+        let l = s.edges.items[e.to_u64()].l
+        let f = s.loops.items[l.to_u64()].f
+        s.face_kill(f)
+    }
+    let ends = s.edges.items[e.to_u64()].v
+    let a = ends[0u64]
+    let b = ends[1u64]
+    s.disk_remove(e, a)
+    s.disk_remove(e, b)
+    s.edges.release(e)
+}
+
+pub fn BMesh.vert_kill(mut s: BMesh, v: u32) {
+    while s.verts.items[v.to_u64()].e != NIL {
+        let e = s.verts.items[v.to_u64()].e
+        s.edge_kill(e)
+    }
+    s.verts.release(v)
+}
+
+pub fn BMesh.edge_other_vert(s: BMesh, e: u32, v: u32) -> u32 {
+    let ends = s.edges.items[e.to_u64()].v
+    let a = ends[0u64]
+    let b = ends[1u64]
+    if a == v {
+        b
+    } else {
+        a
+    }
+}
+
+/// BM_EDGES_OF_VERT.
+pub fn BMesh.edges_of_vert(s: BMesh, v: u32) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let first = s.verts.items[v.to_u64()].e
+    if first == NIL {
+        return out
+    }
+    let e = first
+    loop {
+        out.push(e)
+        e = s.disk_next(e, v)
+        if e == first {
+            return out
+        }
+    }
+}
+
+/// BM_LOOPS_OF_EDGE and, through each loop's face, BM_FACES_OF_EDGE.
+pub fn BMesh.loops_of_edge(s: BMesh, e: u32) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let first = s.edges.items[e.to_u64()].l
+    if first == NIL {
+        return out
+    }
+    let l = first
+    loop {
+        out.push(l)
+        l = s.loops.items[l.to_u64()].radial_next
+        if l == first {
+            return out
+        }
+    }
+}
+
+/// BM_LOOPS_OF_VERT: the disk cycle from the first edge whose face loop
+/// starts at v, each edge's radial loops that start at v.
+pub fn BMesh.loops_of_vert(s: BMesh, v: u32) -> Vec<u32> {
+    let disk = s.edges_of_vert(v)
+    let found = false
+    let with_face = 0u32
+    for e in disk.view_of() {
+        if s.edges.items[e.to_u64()].l != NIL {
+            with_face = e
+            found = true
+            break
+        }
+    }
+    if !found {
+        return Vec.new<u32>()
+    }
+    // bmesh_disk_faceloop_find_first: the walk around the first edge
+    // starts at this loop, around the others at their own first loop.
+    let l = s.edges.items[with_face.to_u64()].l
+    let l_first = if s.loops.items[l.to_u64()].v == v {
+        l
+    } else {
+        s.loops.items[l.to_u64()].next
+    }
+    let first = s.loops.items[l_first.to_u64()].e
+    let start = 0u64
+    let fi = 0u64
+    while fi < disk.len() {
+        if disk[fi] == first {
+            start = fi
+            break
+        }
+        fi += 1u64
+    }
+    let out = Vec.new<u32>()
+    let i = 0u64
+    while i < disk.len() {
+        let e = disk[(start + i) % disk.len()]
+        let begin = if i == 0u64 {
+            l_first
+        } else {
+            s.edges.items[e.to_u64()].l
+        }
+        let l2 = begin
+        while l2 != NIL {
+            if s.loops.items[l2.to_u64()].v == v {
+                out.push(l2)
+            }
+            l2 = s.loops.items[l2.to_u64()].radial_next
+            if l2 == begin {
+                break
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn BMesh.loops_of_face(s: BMesh, f: u32) -> Vec<u32> {
+    let lf = s.faces.items[f.to_u64()].len
+    let out = Vec.with_capacity<u32>(lf.to_u64())
+    let l = s.faces.items[f.to_u64()].l_first
+    let k = 0u32
+    while k < lf {
+        out.push(l)
+        l = s.loops.items[l.to_u64()].next
+        k += 1u32
+    }
+    out
+}
+
+pub fn BMesh.edge_face_count(s: BMesh, e: u32) -> u64 {
+    let first = s.edges.items[e.to_u64()].l
+    let l = first
+    let count = 0u64
+    while l != NIL {
+        count += 1u64
+        l = s.loops.items[l.to_u64()].radial_next
+        if l == first {
+            break
+        }
+    }
+    count
+}
+
+/// BM_face_vert_share_loop.
+pub fn BMesh.face_vert_share_loop(s: BMesh, f: u32, v: u32) -> u32 {
+    let loops = s.loops_of_face(f)
+    for l in loops.view_of() {
+        if s.loops.items[l.to_u64()].v == v {
+            return l
+        }
+    }
+    NIL
+}
+
+/// BM_face_edge_share_loop.
+pub fn BMesh.face_edge_share_loop(s: BMesh, f: u32, e: u32) -> u32 {
+    let first = s.edges.items[e.to_u64()].l
+    let l = first
+    while l != NIL {
+        if s.loops.items[l.to_u64()].f == f {
+            return l
+        }
+        l = s.loops.items[l.to_u64()].radial_next
+        if l == first {
+            break
+        }
+    }
+    NIL
+}

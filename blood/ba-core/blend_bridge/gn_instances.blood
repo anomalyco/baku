@@ -1,0 +1,1017 @@
+namespace ba_core.blend_bridge.gn_instances
+
+//! Instance on Points and Realize Instances over the interpreter's
+//! geometry model, following `node_geo_instance_on_points.cc` and
+//! `realize_instances.cc` for the mesh realization path.
+
+priv fn gi_empty_geo() -> ba_core.blend_bridge.mesh_nodes.Geo {
+    ba_core.blend_bridge.mesh_nodes.Geo {
+        positions: Vec.new<[f32; 3]>()
+        edges: Vec.new<[i32; 2]>()
+        corner_verts: Vec.new<i32>()
+        corner_edges: Vec.new<i32>()
+        face_offsets: Vec.new<i32>()
+        attrs: Vec.new<ba_core.blend_bridge.mesh_nodes.Attr>()
+        groups: Vec.new<str>()
+        weights: Vec.new<Vec<(u32, f32)>>()
+        materials: Vec.new<u64>()
+        complete: false
+        unmodeled: Vec.new<str>()
+        active_uv: .None
+        source: false
+        custom_normals: false
+        cloud: false
+        instances: .None
+        curves: .None
+        volume: .None
+    }
+}
+
+priv fn is_mesh_builtin(name: str) -> bool {
+    return name == "position"
+        || name == "material_index"
+        || name == ".edge_verts"
+        || name == ".corner_vert"
+        || name == ".corner_edge"
+        || name == "sharp_face"
+        || name == "sharp_edge"
+}
+
+priv fn is_pointcloud_builtin(name: str) -> bool {
+    return name == "position" || name == "radius"
+}
+
+priv fn is_instance_builtin(name: str) -> bool {
+    return name == "instance_transform" || name == ".reference_index"
+}
+
+priv fn is_source_builtin(geo: ba_core.blend_bridge.mesh_nodes.Geo, name: str) -> bool {
+    if geo.cloud {
+        return is_pointcloud_builtin(name)
+    }
+    return is_mesh_builtin(name)
+}
+
+pub struct InstanceInput {
+    pub selection: [bool]
+    pub pick: [bool]
+    pub indices: [i32]
+    pub rotation: math.Quat
+    pub scale: [[f32; 3]]
+    pub instance: Option<ba_core.blend_bridge.mesh_nodes.Geo>
+}
+
+priv struct Task {
+    priv mesh: u64
+    priv transform: math.Mat4
+    priv instance: u64
+    priv id: u32
+}
+
+priv struct MeshField {
+    priv data: ba_core.blend_bridge.mesh_nodes.Data
+    priv single: bool
+}
+
+/// `add_instances_from_component` for a point cloud or mesh point domain.
+pub fn instance_on_points(
+    points: ba_core.blend_bridge.mesh_nodes.Geo,
+    input: InstanceInput
+) -> Result<ba_core.blend_bridge.mesh_nodes.Geo, ba_core.Error> {
+    ba_core.ensure(points.instances is .None, "unsupported instance on instances")?
+    let selected = Vec.new<u64>()
+    let si = 0u64
+    while si < input.selection.len() {
+        if input.selection[si] {
+            selected.push(si)
+        }
+        si += 1u64
+    }
+    if selected.is_empty() {
+        return .Ok(gi_empty_geo())
+    }
+    let instance_ok = false
+    if input.instance is .Some(geo) {
+        ba_core.ensure(
+            geo.instances is .None && !geo.cloud,
+            "unsupported instance reference geometry"
+        )?
+        // UV/color layers are carried as `.ba_uv.*` / `.ba_col_*` attributes.
+        instance_ok = true
+    }
+    let any_pick = false
+    let pi = 0u64
+    while pi < selected.len() {
+        if input.pick[selected[pi]] {
+            any_pick = true
+            break
+        }
+        pi += 1u64
+    }
+    if any_pick && instance_ok {
+        // The source instance has no nested instances: pick resolves to the
+        // empty reference for every point.
+    }
+    let full_handle = 0i32
+    let handles = Vec.with_capacity<i32>(selected.len())
+    let transforms = Vec.with_capacity<math.Mat4>(selected.len())
+    let i = 0u64
+    while i < selected.len() {
+        let idx = selected[i]
+        let position = points.positions[idx]
+        let scale = input.scale[idx]
+        let m = math.Mat4.from_scale_rotation_translation(
+            ba_core.v3_arr(scale),
+            input.rotation,
+            ba_core.v3_arr(position),
+        )
+        transforms.push(m)
+        handles.push(if input.pick[idx] { -1i32 } else { full_handle })
+        i += 1u64
+    }
+    let count = selected.len()
+    let attrs = Vec.new<ba_core.blend_bridge.mesh_nodes.Attr>()
+    let ai = 0u64
+    while ai < points.attrs.len() {
+        let attr = points.attrs[ai]
+        let skip = attr.name == "position" || attr.name == ".reference_index"
+        let source_builtin = is_source_builtin(points, attr.name) && !is_instance_builtin(attr.name)
+        let instance_builtin = is_instance_builtin(attr.name)
+        if !skip && !source_builtin && !instance_builtin {
+            let paired: Option<(ba_core.blend_bridge.mesh_nodes.Data, ba_core.blend_bridge.mesh_nodes.Storage)> = if attr.domain == .Point {
+                .Some((attr.data.clone(), attr.storage))
+            } else {
+                match points.read_attr(attr, .Point) {
+                    .Ok(pair) => .Some(pair)
+                    .Err(_) => .None
+                }
+            }
+            if paired is .Some(pair) {
+                let data = pair.0
+                let storage = pair.1
+                let out: (ba_core.blend_bridge.mesh_nodes.Data, ba_core.blend_bridge.mesh_nodes.Storage) = if storage == .Single {
+                    (
+                        fill_data(data.kind(), data, count),
+                        .Single,
+                    )
+                } else {
+                    (data.gather(selected.view_of()), .Array)
+                }
+                attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                    name: attr.name.clone()
+                    domain: .Point
+                    data: out.0
+                    storage: out.1
+                })
+            }
+        }
+        ai += 1u64
+    }
+    let references = Vec.with_capacity<Option<ba_core.blend_bridge.mesh_nodes.Geo>>(1u64)
+    references.push(input.instance.clone())
+    let geo = gi_empty_geo()
+    geo.instances = .Some(ba_core.blend_bridge.mesh_nodes.Instances {
+        references: references
+        handles: handles
+        transforms: transforms
+        attrs: attrs
+    })
+    geo.complete = true
+    return .Ok(geo)
+}
+
+priv fn domain_priority(domain: ba_core.blend_bridge.mesh_nodes.Domain) -> u8 {
+    match domain {
+        .Point => return 4u8
+        .Edge => return 3u8
+        .Corner => return 2u8
+        .Face => return 1u8
+        .Curve | .Instance => return 0u8
+    }
+}
+
+priv fn kind_complexity(kind: ba_core.blend_bridge.mesh_nodes.Kind) -> u8 {
+    match kind {
+        .Bool => return 0u8
+        .Int => return 1u8
+        .Float => return 2u8
+        .Vector => return 3u8
+        .Color => return 4u8
+    }
+}
+
+priv fn domain_size(geo: ba_core.blend_bridge.mesh_nodes.Geo, domain: ba_core.blend_bridge.mesh_nodes.Domain) -> u64 {
+    return geo.domain_size(domain)
+}
+
+priv fn scalar_of(data: ba_core.blend_bridge.mesh_nodes.Data, idx: u64) -> ba_core.blend_bridge.mesh_nodes.Data {
+    match data {
+        .Bool(v) => {
+            let out = Vec.new<bool>()
+            out.push(v[idx])
+            return ba_core.blend_bridge.mesh_nodes.Data.Bool(out)
+        }
+        .Int(v) => {
+            let out = Vec.new<i32>()
+            out.push(v[idx])
+            return ba_core.blend_bridge.mesh_nodes.Data.Int(out)
+        }
+        .Float(v) => {
+            let out = Vec.new<f32>()
+            out.push(v[idx])
+            return ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+        }
+        .Vector(v) => {
+            let out = Vec.new<[f32; 3]>()
+            out.push(v[idx])
+            return ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+        }
+        .Color(v) => {
+            let out = Vec.new<[f32; 4]>()
+            out.push(v[idx])
+            return ba_core.blend_bridge.mesh_nodes.Data.Color(out)
+        }
+    }
+}
+
+priv fn zeros(kind: ba_core.blend_bridge.mesh_nodes.Kind, n: u64) -> ba_core.blend_bridge.mesh_nodes.Data {
+    return ba_core.blend_bridge.mesh_nodes.Data.zeros(kind, n)
+}
+
+priv fn fill_data(
+    kind: ba_core.blend_bridge.mesh_nodes.Kind,
+    value: ba_core.blend_bridge.mesh_nodes.Data,
+    n: u64,
+) -> ba_core.blend_bridge.mesh_nodes.Data {
+    match kind {
+        .Bool => {
+            let v = false
+            match value {
+                .Bool(x) => {
+                    if x.len() > 0u64 {
+                        v = x[0]
+                    }
+                }
+                _ => {}
+            }
+            return ba_core.blend_bridge.mesh_nodes.Data.Bool(Vec.filled<bool>(n, v))
+        }
+        .Int => {
+            let v = 0i32
+            match value {
+                .Int(x) => {
+                    if x.len() > 0u64 {
+                        v = x[0]
+                    }
+                }
+                _ => {}
+            }
+            return ba_core.blend_bridge.mesh_nodes.Data.Int(Vec.filled<i32>(n, v))
+        }
+        .Float => {
+            let v = 0.0f32
+            match value {
+                .Float(x) => {
+                    if x.len() > 0u64 {
+                        v = x[0]
+                    }
+                }
+                _ => {}
+            }
+            return ba_core.blend_bridge.mesh_nodes.Data.Float(Vec.filled<f32>(n, v))
+        }
+        .Vector => {
+            let v: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            match value {
+                .Vector(x) => {
+                    if x.len() > 0u64 {
+                        v = x[0]
+                    }
+                }
+                _ => {}
+            }
+            return ba_core.blend_bridge.mesh_nodes.Data.Vector(Vec.filled<[f32; 3]>(n, v))
+        }
+        .Color => {
+            let v: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            match value {
+                .Color(x) => {
+                    if x.len() > 0u64 {
+                        v = x[0]
+                    }
+                }
+                _ => {}
+            }
+            return ba_core.blend_bridge.mesh_nodes.Data.Color(Vec.filled<[f32; 4]>(n, v))
+        }
+    }
+}
+
+priv fn first_equal(a: ba_core.blend_bridge.mesh_nodes.Data, b: ba_core.blend_bridge.mesh_nodes.Data) -> bool {
+    let av = scalar_of(a, 0u64)
+    let bv = scalar_of(b, 0u64)
+    return av == bv
+}
+
+priv fn copy_slice(
+    mut dst: ba_core.blend_bridge.mesh_nodes.Data,
+    at: u64,
+    src: ba_core.blend_bridge.mesh_nodes.Data,
+) {
+    let updated: ba_core.blend_bridge.mesh_nodes.Data = match dst {
+        .Bool(d) => {
+            let out = d.clone()
+            match src {
+                .Bool(s) => {
+                    let i = 0u64
+                    while i < s.len() {
+                        out[at + i] = s[i]
+                        i += 1u64
+                    }
+                }
+                _ => assert false
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Bool(out)
+        }
+        .Int(d) => {
+            let out = d.clone()
+            match src {
+                .Int(s) => {
+                    let i = 0u64
+                    while i < s.len() {
+                        out[at + i] = s[i]
+                        i += 1u64
+                    }
+                }
+                _ => assert false
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Int(out)
+        }
+        .Float(d) => {
+            let out = d.clone()
+            match src {
+                .Float(s) => {
+                    let i = 0u64
+                    while i < s.len() {
+                        out[at + i] = s[i]
+                        i += 1u64
+                    }
+                }
+                _ => assert false
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+        }
+        .Vector(d) => {
+            let out = d.clone()
+            match src {
+                .Vector(s) => {
+                    let i = 0u64
+                    while i < s.len() {
+                        out[at + i] = s[i]
+                        i += 1u64
+                    }
+                }
+                _ => assert false
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+        }
+        .Color(d) => {
+            let out = d.clone()
+            match src {
+                .Color(s) => {
+                    let i = 0u64
+                    while i < s.len() {
+                        out[at + i] = s[i]
+                        i += 1u64
+                    }
+                }
+                _ => assert false
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Color(out)
+        }
+    }
+    dst = updated
+}
+
+priv fn fill_slice(
+    mut dst: ba_core.blend_bridge.mesh_nodes.Data,
+    at: u64,
+    value: ba_core.blend_bridge.mesh_nodes.Data,
+) {
+    let updated: ba_core.blend_bridge.mesh_nodes.Data = match dst {
+        .Bool(d) => {
+            let out = d.clone()
+            let v = false
+            match value {
+                .Bool(x) => {
+                    if x.len() > 0u64 {
+                        v = x[0]
+                    }
+                }
+                _ => {}
+            }
+            let i = at
+            while i < out.len() {
+                out[i] = v
+                i += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Bool(out)
+        }
+        .Int(d) => {
+            let out = d.clone()
+            let v = 0i32
+            match value {
+                .Int(x) => {
+                    if x.len() > 0u64 {
+                        v = x[0]
+                    }
+                }
+                _ => {}
+            }
+            let i = at
+            while i < out.len() {
+                out[i] = v
+                i += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Int(out)
+        }
+        .Float(d) => {
+            let out = d.clone()
+            let v = 0.0f32
+            match value {
+                .Float(x) => {
+                    if x.len() > 0u64 {
+                        v = x[0]
+                    }
+                }
+                _ => {}
+            }
+            let i = at
+            while i < out.len() {
+                out[i] = v
+                i += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+        }
+        .Vector(d) => {
+            let out = d.clone()
+            let v: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            match value {
+                .Vector(x) => {
+                    if x.len() > 0u64 {
+                        v = x[0]
+                    }
+                }
+                _ => {}
+            }
+            let i = at
+            while i < out.len() {
+                out[i] = v
+                i += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+        }
+        .Color(d) => {
+            let out = d.clone()
+            let v: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            match value {
+                .Color(x) => {
+                    if x.len() > 0u64 {
+                        v = x[0]
+                    }
+                }
+                _ => {}
+            }
+            let i = at
+            while i < out.len() {
+                out[i] = v
+                i += 1u64
+            }
+            ba_core.blend_bridge.mesh_nodes.Data.Color(out)
+        }
+    }
+    dst = updated
+}
+
+priv fn add_merged(
+    mut merged: Vec<(str, ba_core.blend_bridge.mesh_nodes.Domain, ba_core.blend_bridge.mesh_nodes.Kind)>,
+    name: str,
+    domain: ba_core.blend_bridge.mesh_nodes.Domain,
+    kind: ba_core.blend_bridge.mesh_nodes.Kind,
+) {
+    let mi = 0u64
+    while mi < merged.len() {
+        if merged[mi].0 == name {
+            let old_domain = merged[mi].1
+            let old_kind = merged[mi].2
+            if domain_priority(domain) > domain_priority(old_domain) {
+                merged[mi].1 = domain
+            }
+            if kind_complexity(kind) > kind_complexity(old_kind) {
+                merged[mi].2 = kind
+            }
+            return
+        }
+        mi += 1u64
+    }
+    merged.push((name.clone(), domain, kind))
+}
+
+priv fn domain_index(d: ba_core.blend_bridge.mesh_nodes.Domain) -> u64 {
+    match d {
+        .Point => return 0u64
+        .Edge => return 1u64
+        .Face => return 2u64
+        .Corner => return 3u64
+        .Curve | .Instance => return 0u64
+    }
+}
+
+priv fn fallback(
+    instances: ba_core.blend_bridge.mesh_nodes.Instances,
+    inst: u64,
+    name: str,
+    kind: ba_core.blend_bridge.mesh_nodes.Kind,
+) -> Option<ba_core.blend_bridge.mesh_nodes.Data> {
+    let i = 0u64
+    while i < instances.attrs.len() {
+        if instances.attrs[i].name == name {
+            let v = scalar_of(instances.attrs[i].data, inst)
+            if v.kind() == kind {
+                return .Some(v)
+            }
+            return .Some(v.convert(kind))
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+/// Realize the mesh instances of an instances component; selection and
+/// depth are already resolved to all instances at every level.
+pub fn realize_instances(
+    instances: ba_core.blend_bridge.mesh_nodes.Instances
+) -> Result<ba_core.blend_bridge.mesh_nodes.Geo, ba_core.Error> {
+    // Only pure instance references to meshes. Nested instances and point
+    // clouds are outside the modelled subset.
+    let ri = 0u64
+    while ri < instances.references.len() {
+        if instances.references[ri] is .Some(geo) {
+            ba_core.ensure(
+                geo.instances is .None,
+                "unsupported nested instance realization"
+            )?
+            ba_core.ensure(!geo.cloud, "unsupported point cloud realization")?
+            ba_core.ensure(
+                geo.unmodeled.is_empty(),
+                "unsupported instance reference layers"
+            )?
+            ba_core.ensure(
+                geo.weights.is_empty() && geo.groups.is_empty(),
+                "unsupported instance vertex groups"
+            )?
+        }
+        ri += 1u64
+    }
+    // Unique referenced meshes in reference order. References are owned,
+    // so each Some entry contributes its geometry row.
+    let unique = Vec.new<ba_core.blend_bridge.mesh_nodes.Geo>()
+    let ref_to_unique = Vec.with_capacity<Option<u64>>(instances.references.len())
+    let rj = 0u64
+    while rj < instances.references.len() {
+        if instances.references[rj] is .Some(geo) {
+            let idx = unique.len()
+            unique.push(geo.clone())
+            ref_to_unique.push(.Some(idx))
+        } else {
+            ref_to_unique.push(.None)
+        }
+        rj += 1u64
+    }
+    let create_id = false
+    let merged = Vec.new<(str, ba_core.blend_bridge.mesh_nodes.Domain, ba_core.blend_bridge.mesh_nodes.Kind)>()
+    let ai0 = 0u64
+    while ai0 < instances.attrs.len() {
+        let attr = instances.attrs[ai0]
+        if attr.name != "instance_transform" && attr.name != ".reference_index" {
+            add_merged(mut merged, attr.name, .Point, attr.data.kind())
+        }
+        ai0 += 1u64
+    }
+    let mi0 = 0u64
+    while mi0 < unique.len() {
+        let mesh = unique[mi0]
+        let ai1 = 0u64
+        while ai1 < mesh.attrs.len() {
+            let attr = mesh.attrs[ai1]
+            add_merged(mut merged, attr.name, attr.domain, attr.data.kind())
+            ai1 += 1u64
+        }
+        mi0 += 1u64
+    }
+    let ordered = Vec.new<(str, ba_core.blend_bridge.mesh_nodes.Domain, ba_core.blend_bridge.mesh_nodes.Kind)>()
+    let create_material_index = false
+    let mi1 = 0u64
+    while mi1 < merged.len() {
+        let name = merged[mi1].0.clone()
+        let domain = merged[mi1].1
+        let kind = merged[mi1].2
+        let skip_name = name == "position"
+            || name == ".edge_verts"
+            || name == ".corner_vert"
+            || name == ".corner_edge"
+            || name == "custom_normal"
+        if !skip_name {
+            if name == "id" {
+                create_id = true
+            } else if name == "material_index" {
+                create_material_index = true
+            } else {
+                ordered.push((name, domain, kind))
+            }
+        }
+        mi1 += 1u64
+    }
+    let stored_ids: Option<Vec<i32>> = .None
+    let id_i = 0u64
+    while id_i < instances.attrs.len() {
+        if instances.attrs[id_i].name == "id" {
+            if instances.attrs[id_i].data is .Int(v) {
+                stored_ids = .Some(v.clone())
+            }
+            break
+        }
+        id_i += 1u64
+    }
+    let tasks = Vec.new<Task>()
+    let i = 0u64
+    while i < instances.handles.len() {
+        let h = instances.handles[i]
+        if h >= 0i32 {
+            let hh = h.to_u64()
+            if hh < ref_to_unique.len() {
+                let slot = ref_to_unique[hh]
+                if slot is .Some(idx) {
+                    let mesh = unique[idx]
+                    if !mesh.positions.is_empty() {
+                        let local_id = 0u32
+                        if create_id {
+                            if stored_ids is .Some(ids) {
+                                local_id = ids[i].to_u32()
+                            } else {
+                                local_id = i.to_u32()
+                            }
+                        }
+                        let id = 0u32
+                        if create_id {
+                            id = ba_core.blend_bridge.node_noise.hash2(0u32, local_id)
+                        }
+                        tasks.push(Task {
+                            mesh: idx
+                            transform: instances.transforms[i]
+                            instance: i
+                            id: id
+                        })
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if tasks.is_empty() {
+        return .Ok(gi_empty_geo())
+    }
+    // Per mesh attribute data adapted to the ordered domain/kind.
+    let mesh_fields = Vec.with_capacity<Vec<Option<MeshField>>>(unique.len())
+    let mf = 0u64
+    while mf < unique.len() {
+        let mesh = unique[mf]
+        let row = Vec.with_capacity<Option<MeshField>>(ordered.len())
+        let oi = 0u64
+        while oi < ordered.len() {
+            let name = ordered[oi].0
+            let domain = ordered[oi].1
+            let kind = ordered[oi].2
+            match mesh.attr(name) {
+                .Some(attr) => {
+                    let single = attr.storage == .Single
+                    let pair = match mesh.read_attr(attr, domain) {
+                        .Ok(p) => p
+                        .Err(e) => return .Err(ba_core.ctx(e, "realize attribute ${name}"))
+                    }
+                    let d = pair.0
+                    let converted: ba_core.blend_bridge.mesh_nodes.Data = if d.kind() != kind {
+                        d.convert(kind)
+                    } else {
+                        d
+                    }
+                    row.push(.Some(MeshField { data: converted, single: single }))
+                }
+                .None => row.push(.None)
+            }
+            oi += 1u64
+        }
+        mesh_fields.push(row)
+        mf += 1u64
+    }
+    let dst_domain_size: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let ti0 = 0u64
+    while ti0 < tasks.len() {
+        let mesh = unique[tasks[ti0].mesh]
+        dst_domain_size[0] += domain_size(mesh, .Point)
+        dst_domain_size[1] += domain_size(mesh, .Edge)
+        dst_domain_size[2] += domain_size(mesh, .Face)
+        dst_domain_size[3] += domain_size(mesh, .Corner)
+        ti0 += 1u64
+    }
+    // Attributes.
+    let out_attrs = Vec.new<ba_core.blend_bridge.mesh_nodes.Attr>()
+    if create_id {
+        let data = Vec.with_capacity<i32>(dst_domain_size[0])
+        let ti = 0u64
+        while ti < tasks.len() {
+            let mesh = unique[tasks[ti].mesh]
+            let stored: Option<Vec<i32>> = .None
+            match mesh.attr("id") {
+                .Some(attr) => {
+                    if attr.domain == .Point {
+                        if attr.data is .Int(v) {
+                            stored = .Some(v.clone())
+                        }
+                    }
+                }
+                .None => {}
+            }
+            let vi = 0u64
+            while vi < mesh.positions.len() {
+                let seed = vi.to_u32()
+                if stored is .Some(v) {
+                    seed = v[vi].to_u32()
+                }
+                data.push(ba_core.blend_bridge.node_noise.hash2(tasks[ti].id, seed).to_i32())
+                vi += 1u64
+            }
+            ti += 1u64
+        }
+        out_attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+            name: "id"
+            domain: .Point
+            data: ba_core.blend_bridge.mesh_nodes.Data.Int(data)
+            storage: .Array
+        })
+    }
+    let attr_i = 0u64
+    while attr_i < ordered.len() {
+        let name = ordered[attr_i].0
+        let domain = ordered[attr_i].1
+        let kind = ordered[attr_i].2
+        let total = dst_domain_size[domain_index(domain)]
+        // Try the single-value output path.
+        let all_single = true
+        let first: Option<ba_core.blend_bridge.mesh_nodes.Data> = .None
+        let all_equal = true
+        let ti = 0u64
+        while ti < tasks.len() {
+            let entry = mesh_fields[tasks[ti].mesh][attr_i]
+            let value: ba_core.blend_bridge.mesh_nodes.Data = match entry {
+                .Some(field) => {
+                    if field.single {
+                        if field.data.len() == 0u64 {
+                            zeros(kind, 1u64)
+                        } else {
+                            scalar_of(field.data, 0u64)
+                        }
+                    } else {
+                        all_single = false
+                        break
+                    }
+                }
+                .None => {
+                    match fallback(instances, tasks[ti].instance, name, kind) {
+                        .Some(v) => v
+                        .None => zeros(kind, 1u64)
+                    }
+                }
+            }
+            if first is .Some(f) {
+                if !first_equal(f, value) {
+                    all_equal = false
+                }
+            } else {
+                first = .Some(value)
+            }
+            ti += 1u64
+        }
+        if all_single && all_equal {
+            let v: ba_core.blend_bridge.mesh_nodes.Data = match first {
+                .Some(f) => f
+                .None => zeros(kind, 1u64)
+            }
+            out_attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                name: name.clone()
+                domain: domain
+                data: fill_data(kind, v, total)
+                storage: .Single
+            })
+        } else {
+            let data = zeros(kind, total)
+            let at = 0u64
+            let ti2 = 0u64
+            while ti2 < tasks.len() {
+                let mesh = unique[tasks[ti2].mesh]
+                let len = domain_size(mesh, domain)
+                let entry2 = mesh_fields[tasks[ti2].mesh][attr_i]
+                match entry2 {
+                    .Some(field) => {
+                        let src: ba_core.blend_bridge.mesh_nodes.Data = if field.data.len() == len {
+                            field.data.clone()
+                        } else if field.data.len() == 1u64 {
+                            fill_data(kind, field.data, len)
+                        } else {
+                            // A single storage attribute usually carries the full domain.
+                            fill_data(kind, scalar_of(field.data, 0u64), len)
+                        }
+                        copy_slice(mut data, at, src)
+                    }
+                    .None => {
+                        let value: ba_core.blend_bridge.mesh_nodes.Data = match fallback(instances, tasks[ti2].instance, name, kind) {
+                            .Some(v) => v
+                            .None => zeros(kind, 1u64)
+                        }
+                        let slice = zeros(kind, len)
+                        fill_slice(mut slice, 0u64, value)
+                        copy_slice(mut data, at, slice)
+                    }
+                }
+                at += len
+                ti2 += 1u64
+            }
+            out_attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                name: name.clone()
+                domain: domain
+                data: data
+                storage: .Array
+            })
+        }
+        attr_i += 1u64
+    }
+    // Materials and material_index.
+    let unique_materials = Vec.new<u64>()
+    let mesh_slot_maps = Vec.with_capacity<Vec<u64>>(unique.len())
+    let mi2 = 0u64
+    while mi2 < unique.len() {
+        let mesh = unique[mi2]
+        let slots = Vec.new<u64>()
+        if mesh.materials.is_empty() {
+            slots.push(0u64)
+        } else {
+            let mi3 = 0u64
+            while mi3 < mesh.materials.len() {
+                slots.push(mesh.materials[mi3])
+                mi3 += 1u64
+            }
+        }
+        let map = Vec.with_capacity<u64>(slots.len())
+        let si2 = 0u64
+        while si2 < slots.len() {
+            let id = slots[si2]
+            let pos = unique_materials.len()
+            let found = false
+            let ui = 0u64
+            while ui < unique_materials.len() {
+                if unique_materials[ui] == id {
+                    pos = ui
+                    found = true
+                    break
+                }
+                ui += 1u64
+            }
+            if !found {
+                unique_materials.push(id)
+            }
+            map.push(pos)
+            si2 += 1u64
+        }
+        mesh_slot_maps.push(map)
+        mi2 += 1u64
+    }
+    let all_default = unique_materials.len() == 1u64 && unique_materials[0] == 0u64
+    let materials = Vec.new<u64>()
+    if !all_default {
+        let ui2 = 0u64
+        while ui2 < unique_materials.len() {
+            materials.push(unique_materials[ui2])
+            ui2 += 1u64
+        }
+    }
+    if create_material_index || unique_materials.len() > 1u64 {
+        let data = Vec.with_capacity<i32>(dst_domain_size[2])
+        let ti3 = 0u64
+        while ti3 < tasks.len() {
+            let mesh = unique[tasks[ti3].mesh]
+            let map = mesh_slot_maps[tasks[ti3].mesh]
+            let faces = mesh.face_count()
+            let src_indices = Vec.filled<i32>(faces, 0i32)
+            match mesh.attr("material_index") {
+                .Some(attr) => {
+                    if attr.domain == .Face {
+                        if attr.data is .Int(v) {
+                            src_indices = v.clone()
+                        }
+                    }
+                }
+                .None => {}
+            }
+            let si3 = 0u64
+            while si3 < src_indices.len() {
+                let src = src_indices[si3]
+                let mapped = 0u64
+                if mesh.materials.is_empty() {
+                    if map.len() > 0u64 {
+                        mapped = map[0]
+                    }
+                } else if src >= 0i32 && src.to_u64() < mesh.materials.len() {
+                    mapped = map[src.to_u64()]
+                } else {
+                    if map.len() > 0u64 {
+                        mapped = map[0]
+                    }
+                }
+                data.push(mapped.to_i32())
+                si3 += 1u64
+            }
+            ti3 += 1u64
+        }
+        out_attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+            name: "material_index"
+            domain: .Face
+            data: ba_core.blend_bridge.mesh_nodes.Data.Int(data)
+            storage: .Array
+        })
+    }
+    // Topology.
+    let positions = Vec.with_capacity<[f32; 3]>(dst_domain_size[0])
+    let edges = Vec.with_capacity<[i32; 2]>(dst_domain_size[1])
+    let corner_verts = Vec.with_capacity<i32>(dst_domain_size[3])
+    let corner_edges = Vec.with_capacity<i32>(dst_domain_size[3])
+    let face_offsets = Vec.new<i32>()
+    let corners_total = 0i32
+    let ti4 = 0u64
+    while ti4 < tasks.len() {
+        let mesh = unique[tasks[ti4].mesh]
+        let vert_off = positions.len().to_i32()
+        let edge_off = edges.len().to_i32()
+        let pi0 = 0u64
+        while pi0 < mesh.positions.len() {
+            let v = math.Mat4.transform_point3(
+                tasks[ti4].transform,
+                ba_core.v3_arr(mesh.positions[pi0]),
+            )
+            positions.push([v.x, v.y, v.z])
+            pi0 += 1u64
+        }
+        let ei = 0u64
+        while ei < mesh.edges.len() {
+            let e = mesh.edges[ei]
+            edges.push([e[0] + vert_off, e[1] + vert_off])
+            ei += 1u64
+        }
+        let cvi = 0u64
+        while cvi < mesh.corner_verts.len() {
+            corner_verts.push(mesh.corner_verts[cvi] + vert_off)
+            cvi += 1u64
+        }
+        let cei = 0u64
+        while cei < mesh.corner_edges.len() {
+            corner_edges.push(mesh.corner_edges[cei] + edge_off)
+            cei += 1u64
+        }
+        if !mesh.face_offsets.is_empty() {
+            if face_offsets.is_empty() {
+                face_offsets.push(0i32)
+            }
+            let fi = 0u64
+            while fi + 1u64 < mesh.face_offsets.len() {
+                corners_total += mesh.face_offsets[fi + 1u64] - mesh.face_offsets[fi]
+                face_offsets.push(corners_total)
+                fi += 1u64
+            }
+            // Note: mesh.face_offsets is already cumulative local; pair spans
+            // are added above.
+        }
+        ti4 += 1u64
+    }
+    let geo = gi_empty_geo()
+    geo.positions = positions
+    geo.edges = edges
+    geo.corner_verts = corner_verts
+    geo.corner_edges = corner_edges
+    geo.face_offsets = face_offsets
+    geo.attrs = out_attrs
+    geo.materials = materials
+    geo.complete = true
+    geo.source = false
+    geo.check()?
+    return .Ok(geo)
+}
+

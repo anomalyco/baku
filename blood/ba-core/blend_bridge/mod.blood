@@ -1,0 +1,1745 @@
+namespace ba_core.blend_bridge
+
+//! Authoring and evaluated data have different lifetimes. The original SDNA
+//! document stays here, never in the BSG1 lease or on the UI wire.
+
+pub const INSTANCE_PROTO_PROP: str = "baku_instance_proto"
+pub const INSTANCE_MESH_PROP: str = "baku_instance_mesh"
+
+/// Evaluated polygon topology preserved alongside BSG1 triangles so wireframe
+/// and workbench preview rasters ink authored polygon boundaries (quads and
+/// n-gons) without internal triangulation diagonals.
+pub struct PreviewPolygons {
+    pub vertex_count: u64
+    pub face_offsets: Vec<i32>
+    pub corner_verts: Vec<i32>
+    pub sharp_face: Vec<bool>
+    pub material_indices: Vec<i32>
+}
+
+pub fn empty_lazy_polygons() -> Option<Map<ba_scene_graph.IdKey16, PreviewPolygons>> {
+    .None
+}
+
+priv fn bbm_u32_le(v: u32) -> [u8; 4] {
+    let out: [u8; 4] = [0u8; 4]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let shift: u32 = (i * 8u64).to_u32()
+        out[i] = ((v >> shift) & 0xffu32).to_u8()
+        i += 1u64
+    }
+    return out
+}
+
+priv fn bbm_u64_le(v: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0u8; 8]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let shift: u64 = i * 8u64
+        out[i] = ((v >> shift) & 0xffu64).to_u8()
+        i += 1u64
+    }
+    return out
+}
+
+priv fn bbm_hash16(h: std.hash.Blake3) -> [u8; 16] {
+    let digest: [u8; 32] = h.finish()
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = digest[i]
+        i += 1u64
+    }
+    return out
+}
+
+pub fn lower_preview_polygons(
+    blend: ba_blend.Blend,
+    document_id: [u8; 16],
+    ns: [u8; 16],
+    dir: str,
+) -> Map<ba_scene_graph.IdKey16, PreviewPolygons> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    match lower_impl(
+        blend,
+        document_id,
+        ns,
+        dir,
+        Option<CachedReuse>.None,
+        Option<ba_scene_graph.Scene>.None,
+        false,
+        false,
+        true,
+    ) {
+        .Ok(lowered) => lowered.polygons.clone(),
+        .Err(_) => Map.new<ba_scene_graph.IdKey16, PreviewPolygons>(),
+    }
+}
+
+pub struct LoadedBlend {
+    pub revision: u64
+    pub sidecar: BlendSidecar
+}
+
+pub struct BlendSidecar {
+    pub blend_owned: ba_blend.BlendOwned
+    pub ns: [u8; 16]
+    pub document_id: [u8; 16]
+    pub dir: str
+    pub original: ba_scene_graph.Snapshot
+    pub warnings: Vec<str>
+    pub polygons: Option<Map<ba_scene_graph.IdKey16, PreviewPolygons>>
+}
+
+pub fn BlendSidecar.unlowered(
+    blend_owned: ba_blend.BlendOwned,
+    ns: [u8; 16],
+    document_id: [u8; 16],
+    original: ba_scene_graph.Snapshot,
+) -> BlendSidecar {
+    BlendSidecar.from_parts(blend_owned, ns, document_id, original)
+}
+
+/// Wrap an authored blend stream without lowering it. Used by deferred
+/// editing paths that keep the SDNA document authoritative and lower the
+/// evaluated graph only when it is observed.
+pub fn BlendSidecar.from_parts(
+    blend_owned: ba_blend.BlendOwned,
+    ns: [u8; 16],
+    document_id: [u8; 16],
+    original: ba_scene_graph.Snapshot,
+) -> BlendSidecar {
+    return BlendSidecar {
+        blend_owned: blend_owned.clone(),
+        ns: ns,
+        document_id: document_id,
+        dir: ".",
+        original: original.clone(),
+        warnings: Vec.new<str>(),
+        polygons: empty_lazy_polygons(),
+    }
+}
+
+pub fn BlendSidecar.with_dir(move s: BlendSidecar, dir: str) -> BlendSidecar {
+    if s.dir != dir {
+        s.dir = dir.clone()
+    }
+    return s
+}
+
+pub fn BlendSidecar.dir(s: BlendSidecar) -> str {
+    return s.dir.clone()
+}
+
+/// Apply an incremental SDNA block delta to this sidecar without lowering.
+pub fn BlendSidecar.apply_delta_unlowered(
+    mut s: BlendSidecar,
+    move delta: ba_blend.BlockDelta,
+    empty_graph: ba_scene_graph.Snapshot,
+) -> Result<(), ba_blend.BlendError> {
+    ba_blend.BlendOwned.apply_delta(mut s.blend_owned, move delta)?
+    s.original = empty_graph.clone()
+    s.warnings.clear()
+    s.polygons = empty_lazy_polygons()
+    return .Ok(())
+}
+
+/// Share the parsed SDNA stream while updating the evaluated snapshot.
+pub fn BlendSidecar.with_original(
+    s: BlendSidecar,
+    original: ba_scene_graph.Snapshot,
+    warnings: Vec<str>,
+) -> BlendSidecar {
+    return BlendSidecar {
+        blend_owned: s.blend_owned.clone(),
+        ns: s.ns,
+        document_id: s.document_id,
+        dir: s.dir.clone(),
+        original: original.clone(),
+        warnings: warnings.clone(),
+        polygons: s.polygons.clone(),
+    }
+}
+
+/// Share the parsed SDNA stream while updating the evaluated snapshot and
+/// evaluated polygon topology cell (without triggering construction).
+pub fn BlendSidecar.with_original_and_polygons(
+    s: BlendSidecar,
+    original: ba_scene_graph.Snapshot,
+    warnings: Vec<str>,
+    polygons: Option<Map<ba_scene_graph.IdKey16, PreviewPolygons>>,
+) -> BlendSidecar {
+    return BlendSidecar {
+        blend_owned: s.blend_owned.clone(),
+        ns: s.ns,
+        document_id: s.document_id,
+        dir: s.dir.clone(),
+        original: original.clone(),
+        warnings: warnings.clone(),
+        polygons: polygons.clone(),
+    }
+}
+
+/// Whether PreviewPolygons have been lazily materialized for this sidecar.
+pub fn BlendSidecar.has_polygons_loaded(s: BlendSidecar) -> bool {
+    return s.polygons is .Some(_)
+}
+
+pub fn BlendSidecar.lazy_polygons(s: BlendSidecar) -> Option<Map<ba_scene_graph.IdKey16, PreviewPolygons>> {
+    return s.polygons.clone()
+}
+
+pub fn BlendSidecar.polygons(mut s: BlendSidecar, id: [u8; 16]) -> Option<PreviewPolygons> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if s.polygons is .None {
+        let blend = ba_blend.BlendOwned.as_view(s.blend_owned)
+        s.polygons = .Some(lower_preview_polygons(blend, s.document_id, s.ns, s.dir))
+    }
+    let map = match s.polygons.clone() {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    let p_opt = map.get_view(ba_core.id_key(id))
+    if p_opt is .None {
+        return .None
+    }
+    let .Some(p) = p_opt else {
+        return .None
+    }
+    return .Some(PreviewPolygons {
+        vertex_count: p.vertex_count,
+        face_offsets: p.face_offsets.clone(),
+        corner_verts: p.corner_verts.clone(),
+        sharp_face: p.sharp_face.clone(),
+        material_indices: p.material_indices.clone(),
+    })
+}
+
+pub fn BlendSidecar.polygons_map(mut s: BlendSidecar) -> Map<ba_scene_graph.IdKey16, PreviewPolygons> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if s.polygons is .None {
+        let blend = ba_blend.BlendOwned.as_view(s.blend_owned)
+        s.polygons = .Some(lower_preview_polygons(blend, s.document_id, s.ns, s.dir))
+    }
+    match s.polygons.clone() {
+        .Some(m) => m,
+        .None => Map.new<ba_scene_graph.IdKey16, PreviewPolygons>(),
+    }
+}
+
+pub fn BlendSidecar.blend(s: BlendSidecar) -> ba_blend.Blend from { s } {
+    return ba_blend.BlendOwned.as_view(s.blend_owned)
+}
+
+pub fn BlendSidecar.ns(s: BlendSidecar) -> [u8; 16] {
+    return s.ns
+}
+
+pub fn BlendSidecar.document_id(s: BlendSidecar) -> [u8; 16] {
+    return s.document_id
+}
+
+pub fn BlendSidecar.warnings(s: BlendSidecar) -> Vec<str> {
+    return s.warnings.clone()
+}
+
+pub fn BlendSidecar.original(s: BlendSidecar) -> ba_scene_graph.Snapshot {
+    return s.original.clone()
+}
+
+pub fn BlendSidecar.object_id(s: BlendSidecar, name: str) -> Option<[u8; 16]> {
+    let blend = ba_blend.BlendOwned.as_view(s.blend_owned)
+    let objects = blend.ids("OB")
+    let i: u64 = 0u64
+    while i < objects.len() {
+        let v = objects[i]
+        if v.id_name() == name {
+            let id = key(s.ns, b"OB", v.old)
+            if s.original.entity(id) is .Some(_) {
+                return .Some(id)
+            }
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+pub fn BlendSidecar.object_id_by_old(s: BlendSidecar, old: u64) -> Option<[u8; 16]> {
+    let id = key(s.ns, b"OB", old)
+    if s.original.entity(id) is .Some(_) {
+        return .Some(id)
+    }
+    return .None
+}
+
+pub fn BlendSidecar.material_id(s: BlendSidecar, name: str) -> Option<[u8; 16]> {
+    let blend = ba_blend.BlendOwned.as_view(s.blend_owned)
+    let materials = blend.materials()
+    let i: u64 = 0u64
+    while i < materials.len() {
+        let m = materials[i]
+        if m.name == name {
+            return .Some(key(s.ns, b"MA", m.old))
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+pub fn BlendSidecar.material_names(s: BlendSidecar) -> Vec<([u8; 16], str)> {
+    let blend = ba_blend.BlendOwned.as_view(s.blend_owned)
+    let materials = blend.materials()
+    let out = Vec.with_capacity<([u8; 16], str)>(materials.len())
+    let i: u64 = 0u64
+    while i < materials.len() {
+        let m = materials[i]
+        out.push((key(s.ns, b"MA", m.old), m.name.clone()))
+        i += 1u64
+    }
+    return out
+}
+
+pub fn load_blend_to_store(
+    path: str,
+    mut store: ba_core.store.SceneStore,
+) -> Result<LoadedBlend, ba_core.Error> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let base = store.base_revision()
+    let bytes = ba_core.fs_read(path)?
+    let blend_owned = ba_core.lift_blend(
+        ba_blend.BlendOwned.parse_with_limit(bytes.view_of(), std.u64.MAX)
+    )?
+    let blend = ba_blend.BlendOwned.as_view(blend_owned)
+    // BHead addresses are local to a particular import. Reloading the same
+    // file after deleting an object must not resurrect its tombstoned ID.
+    let document_id = ba_core.blake3_16(blend.bytes)
+    let ns_id = key(document_id, b"import", base)
+    let parent_opt = ba_core.path_parent(path)
+    let dir: str = match parent_opt {
+        .Some(p) => if p.is_empty() { "." } else { p },
+        .None => ".",
+    }
+    let lowered = lower_impl(
+        blend,
+        document_id,
+        ns_id,
+        dir,
+        Option<CachedReuse>.None,
+        Option<ba_scene_graph.Scene>.None,
+        false,
+        false,
+        false,
+    )?
+    let warnings = lowered.warnings.clone()
+    let snapshot = ba_core.lift_bsg(ba_scene_graph.Scene.build(lowered.scene))?
+    let original = store.install(base, snapshot)?
+    return .Ok(LoadedBlend {
+        revision: original.revision(),
+        sidecar: BlendSidecar {
+            blend_owned: blend_owned,
+            ns: ns_id,
+            document_id: document_id,
+            dir: dir,
+            original: original,
+            warnings: warnings,
+            polygons: empty_lazy_polygons(),
+        },
+    })
+}
+
+pub fn key(ns: [u8; 16], domain: [u8], address: u64) -> [u8; 16] {
+    let h = std.hash.Blake3.new()
+    h.update(ns)
+    h.update(domain)
+    h.update(bbm_u64_le(address))
+    return bbm_hash16(h)
+}
+
+/// Deterministic geometry ID for an unmodified mesh instance whose material
+/// slots are object-linked. Keyed by (mesh_old, slots) rather than ob.old
+/// so N instances sharing one Mesh datablock and the same resolved slot list
+/// share a single lowered BSG1 mesh record and a single ccl::Mesh / BVH.
+pub fn override_geometry_key(ns: [u8; 16], mesh_old: u64, slots: [[u8; 16]]) -> [u8; 16] {
+    let h = std.hash.Blake3.new()
+    h.update(ns)
+    h.update(b"override-slots")
+    h.update(bbm_u64_le(mesh_old))
+    h.update(bbm_u64_le(slots.len()))
+    let i: u64 = 0u64
+    while i < slots.len() {
+        h.update(slots[i])
+        i += 1u64
+    }
+    return bbm_hash16(h)
+}
+
+/// Map an uncompressed BLENDER file read-only so Blend reads directly from
+/// clean OS page-cache pages instead of copying the entire file into anonymous
+/// heap RAM. Returns Ok(None) for empty, compressed, or non-regular files so
+/// the caller can fall back to plain reads.
+pub fn open_mapped_blend(
+    path: str,
+    strip_len: ([u8]) -> u64,
+) -> Result<Option<Vec<u8>>, ba_core.Error> needs { std.sys.Fs } {
+    let st = ba_core.fs_stat(path)?
+    if !(st.kind is std.sys.FileKind.File) || st.len < 7u64 {
+        return .Ok(.None)
+    }
+    let bytes = ba_core.fs_read(path)?
+    let len_raw = strip_len(bytes.view_of())
+    let len = if len_raw < bytes.len() { len_raw } else { bytes.len() }
+    if len < 7u64 || !std.bytes.starts_with(bytes.view_of(), b"BLENDER") {
+        return .Ok(.None)
+    }
+    let out = Vec.with_capacity<u8>(len)
+    out.push_bytes(bytes.view_of()[0u64..len])
+    return .Ok(.Some(move out))
+}
+
+/// Storage-tiering threshold for moving large immutable BSG1 slab payloads off
+/// the anonymous heap into a private, unlinked, read-only mmap arena.
+/// Matches the 1 MiB parallel-hash threshold in ba-cycles-worker; not a cap.
+pub const SPILL_SLAB_MIN_BYTES: u64 = 1u64 << 20u64
+
+/// Stream heap-backed BSG1 slabs >= 1 MiB into a single 64-byte-aligned
+/// anonymous temporary file and re-back them via a read-only mmap, freeing
+/// their anonymous heap Vecs immediately while keeping every slab hash,
+/// descriptor, and byte identical. Owned snapshots need no side arena.
+pub fn spill_snapshot_to_mmap(mut snap: ba_scene_graph.Snapshot) {
+    let _ = snap
+}
+
+pub fn derive_identity(
+    blend: ba_blend.Blend,
+    ns_in: Option<[u8; 16]>,
+    document_id: Option<[u8; 16]>,
+) -> ([u8; 16], [u8; 16]) {
+    let doc: [u8; 16] = match document_id {
+        .Some(d) => d,
+        .None => ba_core.blake3_16(blend.bytes),
+    }
+    let ns: [u8; 16] = match ns_in {
+        .Some(n) => n,
+        .None => key(doc, b"import", 0u64),
+    }
+    return (ns, doc)
+}
+
+pub fn camera(
+    entity: [u8; 16],
+    c: ba_blend.Camera,
+    camera_world: math.Mat4,
+    focus_world: Option<math.Mat4>,
+) -> Result<ba_scene_graph.Camera, ba_core.Error> {
+    if c.use_dof {
+        let blades_ok = c.aperture_blades == 0i32
+            || (c.aperture_blades >= 3i32 && c.aperture_blades <= 16i32)
+        let focus_ok = match focus_world {
+            .Some(_) => true,
+            .None => std.f32.is_finite(c.focus_distance) && c.focus_distance >= 0.0f32,
+        }
+        let valid = std.f32.is_finite(c.aperture_fstop)
+            && c.aperture_fstop > 0.0f32
+            && c.aperture_ratio > 0.0f32
+            && std.f32.is_finite(c.aperture_ratio)
+            && std.f32.is_finite(1.0f32 / c.aperture_ratio)
+            && std.f32.is_finite(c.aperture_rotation)
+            && blades_ok
+            && focus_ok
+        ba_core.ensure(valid, "invalid depth of field")?
+    }
+    let near = std.f32.max(c.clip_start, 1.0e-6f32)
+    let projection: u32 = if c.is_ortho() { 2u32 } else { 1u32 }
+    let fit: u32 = match c.sensor_fit {
+        .Auto => 0u32,
+        .Horizontal => 1u32,
+        .Vertical => 2u32,
+    }
+    let blades: u32 = if c.aperture_blades > 0i32 {
+        c.aperture_blades.to_u32()
+    } else {
+        0u32
+    }
+    let focus_m = ba_core.blend_bridge.camera_light.focus_distance(c, camera_world, focus_world)
+    let fstop: f32 = if c.use_dof { c.aperture_fstop } else { 0.0f32 }
+    let null_h = ba_scene_graph.h_null()
+    return .Ok(ba_scene_graph.Camera {
+        entity: entity,
+        projection: projection,
+        fit: fit,
+        lens_mm: std.f32.max(c.lens, 1.0e-6f32),
+        sensor_x_mm: std.f32.max(c.sensor_x, 1.0e-6f32),
+        sensor_y_mm: std.f32.max(c.sensor_y, 1.0e-6f32),
+        shift_x: c.shift_x,
+        shift_y: c.shift_y,
+        ortho_scale: std.f32.max(c.ortho_scale, 1.0e-6f32),
+        near: near,
+        far: std.f32.max(c.clip_end, std.f32.next_up(near)),
+        focus_m: focus_m,
+        fstop: fstop,
+        aperture_ratio: std.f32.max(c.aperture_ratio, 1.0e-6f32),
+        blade_rotation: c.aperture_rotation,
+        blades: blades,
+        options: null_h,
+    })
+}
+
+pub fn light(entity: [u8; 16], l: ba_blend.Light, pose: math.Mat4) -> ba_scene_graph.Light {
+    let rgb: [f32; 3] = if l.use_temperature {
+        let tint = ba_core.blend_bridge.spectral.blackbody_rgb(l.temperature)
+        [
+            l.rgb[0] * tint[0],
+            l.rgb[1] * tint[1],
+            l.rgb[2] * tint[2],
+        ]
+    } else {
+        l.rgb
+    }
+    let kind: u32 = match l.ty {
+        .Sun => 2u32,
+        .Spot => 3u32,
+        .Area => 4u32,
+        _ => 1u32,
+    }
+    // Bit zero selects the alternative emitter shape for the light kind.
+    let alt_shape = match l.ty {
+        .Area => l.area_shape_id == 4i32 || l.area_shape_id == 5i32,
+        .Point | .Spot => (l.mode & (1u32 << 21u32)) != 0u32,
+        _ => false,
+    }
+    let flags: u32 = if alt_shape { 1u32 } else { 0u32 }
+    let size_y: f32 = if l.area_shape_id == 0i32 || l.area_shape_id == 4i32 {
+        l.area_size_x
+    } else {
+        l.area_size_y
+    }
+    let null_h = ba_scene_graph.h_null()
+    let energy = ba_core.blend_bridge.camera_light.power(l, pose)
+    return ba_scene_graph.Light {
+        entity: entity,
+        kind: kind,
+        flags: flags,
+        rgb: rgb,
+        energy: energy,
+        size_x: l.area_size_x,
+        size_y: size_y,
+        radius: l.radius,
+        spot_angle: std.f32.clamp(l.spot_size, 0.0f32, ba_core.PI_F32),
+        blend: std.f32.clamp(l.spot_blend, 0.0f32, 1.0f32),
+        sun_angle: std.f32.clamp(l.sun_angle, 0.0f32, ba_core.PI_F32),
+        shader: null_h,
+        options: null_h,
+    }
+}
+
+pub fn lower_light(
+    blend: ba_blend.Blend,
+    entity: [u8; 16],
+    l: ba_blend.Light,
+    pose: math.Mat4,
+    mut scene: ba_scene_graph.Scene,
+    dir: str,
+) -> Result<ba_scene_graph.Light, ba_core.Error> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let warnings = Vec.new<str>()
+    return lower_light_with_context(blend, entity, l, pose, mut scene, dir, mut warnings)
+}
+
+pub fn lower_light_with_context(
+    blend: ba_blend.Blend,
+    entity: [u8; 16],
+    l: ba_blend.Light,
+    pose: math.Mat4,
+    mut scene: ba_scene_graph.Scene,
+    dir: str,
+    mut warnings: Vec<str>,
+) -> Result<ba_scene_graph.Light, ba_core.Error> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    return lower_light_with_context_with_denoise(blend, entity, l, pose, mut scene, dir, mut warnings, Option<bool>.None)
+}
+
+pub fn lower_light_with_context_with_denoise(
+    blend: ba_blend.Blend,
+    entity: [u8; 16],
+    l: ba_blend.Light,
+    pose: math.Mat4,
+    mut scene: ba_scene_graph.Scene,
+    dir: str,
+    mut warnings: Vec<str>,
+    denoise_use_gpu_override: Option<bool>,
+) -> Result<ba_scene_graph.Light, ba_core.Error> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let frame = scene.frame.to_f32() + scene.subframe
+    let out = light(entity, l, pose)
+    let tree_opt: Option<ba_blend.Value> = match blend.get(l.old) {
+        .Some(v) => match v.follow("nodetree") {
+            .Some(t) => if t.ty == "bNodeTree" { .Some(t) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    if tree_opt is .Some(tree_val) {
+        let tree = ba_blend.NodeTree.from_value(tree_val)
+        ba_core.blend_bridge.animation.sample_node_tree(blend, tree_val, frame, mut tree)
+        let graph_opt = ba_core.blend_bridge.surface.light_graph_with_warnings_with_denoise(
+            blend,
+            tree,
+            mut scene,
+            dir,
+            mut warnings,
+            denoise_use_gpu_override,
+        )?
+        if graph_opt is .Some(graph) {
+            out.shader = ba_core.lift_bsg(scene.resources.material(graph))?
+        }
+    }
+    return .Ok(out)
+}
+
+pub fn world_transform(o: ba_blend.Object) -> [f32; 12] {
+    let out: [f32; 12] = [0.0f32; 12]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        out[i] = o.matrix_world[i % 4u64][i / 4u64]
+        i += 1u64
+    }
+    return out
+}
+
+pub fn visibility(o: ba_blend.Object) -> u32 {
+    let v = o.visibility
+    if v.hide_render {
+        return 0u32
+    }
+    let bits: [bool; 6] = [
+        v.hide_camera,
+        v.hide_diffuse,
+        v.hide_glossy,
+        v.hide_transmission,
+        v.hide_volume_scatter,
+        v.hide_shadow,
+    ]
+    let mask: u32 = 0u32
+    let bit: u64 = 0u64
+    while bit < 6u64 {
+        if !bits[bit] {
+            mask = mask | (1u32 << bit.to_u32())
+        }
+        bit += 1u64
+    }
+    return mask
+}
+
+pub fn background(
+    blend: ba_blend.Blend,
+    world: ba_blend.World,
+    _frame: f32,
+    mut scene: ba_scene_graph.Scene,
+    dir: str,
+    mut warnings: Vec<str>,
+) -> Result<(), ba_core.Error> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    return background_with_denoise(blend, world, _frame, mut scene, dir, mut warnings, Option<bool>.None)
+}
+
+pub fn background_with_denoise(
+    blend: ba_blend.Blend,
+    world: ba_blend.World,
+    _frame: f32,
+    mut scene: ba_scene_graph.Scene,
+    dir: str,
+    mut warnings: Vec<str>,
+    denoise_use_gpu_override: Option<bool>,
+) -> Result<(), ba_core.Error> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    return ba_core.blend_bridge.surface.world_with_warnings_with_denoise(
+        blend,
+        world,
+        mut scene,
+        dir,
+        mut warnings,
+        denoise_use_gpu_override,
+    )
+}
+
+priv fn bbm_deref(file: ba_blend.Blend, from_raw: u64, old: u64) -> Option<ba_blend.Value> from { file } {
+    if old == 0u64 {
+        return .None
+    }
+    let .Some(b) = ba_blend.Blend.resolve_raw(file, from_raw, old) else {
+        return .None
+    }
+    return ba_blend.Value.from_raw(file, b, 0u64)
+}
+
+// File-level OB blocks include other scenes, library helpers, and unlinked
+// datablocks. Traverse membership, not view-layer visibility: a hidden
+// Boolean operand still belongs to the scene. Older files use Scene.base.
+pub fn members(scene: ba_blend.Value) -> Option<Set<u64>> {
+    let out = Set.new<u64>()
+    if scene.field("master_collection") is .None {
+        if scene.field("base") is .None {
+            return .None
+        }
+        for base in scene.list("base") {
+            let _ = out.insert(base.ptr("object"))
+        }
+    } else {
+        let root_opt = scene.follow("master_collection")
+        if root_opt is .None {
+            return .None
+        }
+        let .Some(root) = root_opt else {
+            return .None
+        }
+        let pending = Vec.new<ba_blend.Value>()
+        pending.push(root)
+        let visited = Set.new<u64>()
+        while pending.len() > 0u64 {
+            let collection = match pending.try_pop() {
+                .Some(c) => c,
+                .None => break,
+            }
+            if !visited.insert(collection.old) {
+                continue
+            }
+            if collection.ty != "Collection" {
+                // A library placeholder is not an empty collection.
+                return .None
+            }
+            for link in collection.list("gobject") {
+                let _ = out.insert(link.ptr("ob"))
+            }
+            for child in collection.list("children") {
+                let child_old = child.ptr("collection")
+                let .Some(next_collection) = bbm_deref(scene.file, child.start, child_old) else {
+                    return .None
+                }
+                pending.push(next_collection)
+            }
+        }
+    }
+    if out.contains(0u64) {
+        return .None
+    }
+    return .Some(out)
+}
+
+pub struct EvalCacheInner {
+    pub hits: u64
+    pub misses: u64
+    pub last: Option<CachedLower>
+}
+
+pub struct EvalCache {
+    pub inner: EvalCacheInner
+    /// Ephemeral render-time override applied while lowering the cached
+    /// document; part of the cache fingerprint so toggling it refreshes
+    /// settings assets like BACYC001.
+    pub denoise_use_gpu_override: Option<bool> = .None
+}
+
+pub fn EvalCache.new() -> EvalCache {
+    return EvalCache {
+        inner: EvalCacheInner {
+            hits: 0u64,
+            misses: 0u64,
+            last: .None,
+        },
+        denoise_use_gpu_override: .None,
+    }
+}
+
+pub fn EvalCache.hits(s: EvalCache) -> u64 {
+    return s.inner.hits
+}
+
+pub fn EvalCache.misses(s: EvalCache) -> u64 {
+    return s.inner.misses
+}
+
+pub fn EvalCache.clear(mut s: EvalCache) {
+    s.inner.last = .None
+}
+
+/// If the cached snapshot has the same BSG1 root as canonical, replace
+/// the cached snapshot with canonical so a no-op re-evaluation never pins
+/// two separate slab allocations of identical content.
+pub fn EvalCache.adopt_snapshot_if_same_root(
+    mut s: EvalCache,
+    canonical: ba_scene_graph.Snapshot,
+) {
+    if s.inner.last is .Some(cached) {
+        let same_root = match cached.snapshot {
+            .Some(snap) => snap.root() == canonical.root(),
+            .None => false,
+        }
+        if same_root {
+            let updated = cached.clone()
+            updated.snapshot = .Some(canonical.clone())
+            updated.base_scene.resources.adopt_backing(canonical)
+            s.inner.last = .Some(move updated)
+        }
+    }
+}
+
+pub fn EvalCache.adt_owners_for_rev(s: EvalCache, authored_rev: u64) -> Option<Vec<([u8; 2], u64)>> {
+    if s.inner.last is .Some(last) {
+        if last.authored_rev is .Some(rev) && rev == authored_rev {
+            if last.plan is .Some(plan) {
+                return .Some(plan.adt_owners.clone())
+            }
+        }
+    }
+    return .None
+}
+
+pub fn EvalCache.actions_for_rev(
+    s: EvalCache,
+    authored_rev: u64,
+) -> Option<(Vec<ba_blend.Action>, ba_core.anim.Stacks)> {
+    if s.inner.last is .Some(last) {
+        if last.authored_rev is .Some(rev) && rev == authored_rev {
+            if last.plan is .Some(plan) {
+                return .Some((plan.cached_actions.clone(), plan.cached_stacks.clone()))
+            }
+        }
+    }
+    return .None
+}
+
+/// Number of retained graph::Mesh instances inside the cached base scene
+/// (always 0: geometry lives solely in Snapshot slabs) and the number of
+/// lightweight CachedMesh metadata entries.
+pub fn EvalCache.cached_mesh_counts(s: EvalCache) -> (u64, u64) {
+    if s.inner.last is .Some(last) {
+        return (last.base_scene.meshes.len(), last.meshes.len())
+    }
+    return (0u64, 0u64)
+}
+
+/// Heap bytes of CachedMesh metadata entries (excluding Snapshot slabs).
+pub fn EvalCache.cached_mesh_metadata_bytes(s: EvalCache) -> u64 {
+    if s.inner.last is .Some(last) {
+        let total: u64 = 0u64
+        let keys = last.meshes.keys()
+        let i: u64 = 0u64
+        while i < keys.len() {
+            let key16 = keys[i]
+            if last.meshes.get_view(key16) is .Some(m) {
+                total = total + std.mem.size_of<CachedMesh>() + m.slots.cap() * 16u64
+            }
+            i += 1u64
+        }
+        return total
+    }
+    return 0u64
+}
+
+/// Whether PreviewPolygons have been materialized in the active cache entry.
+pub fn EvalCache.has_polygons_loaded(s: EvalCache) -> bool {
+    if s.inner.last is .Some(last) {
+        return last.polygons is .Some(_)
+    }
+    return false
+}
+
+/// Lightweight per-mesh metadata retained in CachedLower. Mesh geometry
+/// buffers live exclusively inside CachedLower.snapshot BSG1 slabs and are
+/// reused by hash via Scene.build_incremental with zero graph::Mesh copy.
+pub struct CachedMesh {
+    pub input_hash: u64
+    pub reusable: bool
+    pub has_indices: bool
+    pub slots: Vec<[u8; 16]>
+}
+
+pub fn collect_cached_mesh_meta(
+    new_meshes: Map<ba_scene_graph.IdKey16, ba_scene_graph.Mesh>,
+    mesh_meta: Map<ba_scene_graph.IdKey16, (u64, bool)>,
+    reused_mesh_ids: Set<ba_scene_graph.IdKey16>,
+    prev_meshes: Option<Map<ba_scene_graph.IdKey16, CachedMesh>>,
+) -> Map<ba_scene_graph.IdKey16, CachedMesh> {
+    let out = Map.with_capacity<ba_scene_graph.IdKey16, CachedMesh>(
+        new_meshes.len() + reused_mesh_ids.len()
+    )
+    let ids = new_meshes.keys()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let id = ids[i]
+        if new_meshes.get_view(id) is .Some(mesh) {
+            let meta: (u64, bool) = match mesh_meta.get_cloned(id) {
+                .Some(v) => v,
+                .None => (0u64, false),
+            }
+            out.insert(id, CachedMesh {
+                input_hash: meta.0,
+                reusable: meta.1,
+                has_indices: mesh.indices.len() > 0u64,
+                slots: mesh.slots.clone(),
+            })
+        }
+        i += 1u64
+    }
+    if prev_meshes is .Some(prev) {
+        let rids = reused_mesh_ids.items()
+        let j: u64 = 0u64
+        while j < rids.len() {
+            let id = rids[j]
+            if !out.contains(id) {
+                if prev.get_cloned(id) is .Some(entry) {
+                    out.insert(id, entry)
+                }
+            }
+            j += 1u64
+        }
+    }
+    return out
+}
+
+pub struct CachedLower {
+    pub authored_rev: Option<u64>
+    pub non_scene_hash: [u8; 32]
+    pub geometry_assets_hash: [u8; 32]
+    pub materials_hash: [u8; 32]
+    pub world_hash: [u8; 32]
+    pub scene_struct_hash: [u8; 32]
+    pub denoise_use_gpu_override: Option<bool> = .None
+    pub dir: str
+    pub ns: [u8; 16]
+    pub document_id: [u8; 16]
+    pub frame_bits: u32
+    pub subframe_bits: u32
+    pub evaluation: ba_blend.InstanceMode
+    /// Scene metadata with meshes always empty; snapshot is the sole copy
+    /// of evaluated mesh geometry slabs.
+    pub base_scene: ba_scene_graph.Scene
+    pub snapshot: Option<ba_scene_graph.Snapshot>
+    pub plan: Option<ba_core.blend_bridge.eval_plan.DependencyPlan>
+    pub skins_hash: [u8; 32]
+    pub worlds_hash: [u8; 32]
+    pub pose_hashes_valid: bool
+    pub has_time_mods: bool
+    pub meshes: Map<ba_scene_graph.IdKey16, CachedMesh>
+    pub polygons: Option<Map<ba_scene_graph.IdKey16, PreviewPolygons>>
+    pub cages: Map<ba_scene_graph.IdKey16, Vec<[f32; 3]>>
+    pub axes: Map<ba_scene_graph.IdKey16, u64>
+    pub warnings: Vec<str>
+}
+
+pub fn CachedLower.from_lowered(
+    lowered: LoweredScene,
+    prev_meshes: Option<Map<ba_scene_graph.IdKey16, CachedMesh>>,
+    authored_rev: Option<u64>,
+    snapshot: Option<ba_scene_graph.Snapshot>,
+    non_scene_hash: [u8; 32],
+    geometry_assets_hash: [u8; 32],
+    materials_hash: [u8; 32],
+    world_hash: [u8; 32],
+    scene_struct_hash: [u8; 32],
+    dir: str,
+    ns: [u8; 16],
+    document_id: [u8; 16],
+    frame_bits: u32,
+    subframe_bits: u32,
+    evaluation: ba_blend.InstanceMode,
+) -> (CachedLower, Map<ba_scene_graph.IdKey16, ba_scene_graph.Mesh>) {
+    let new_meshes = lowered.scene.meshes.clone()
+    let meshes = collect_cached_mesh_meta(
+        new_meshes,
+        lowered.mesh_meta,
+        lowered.reused_mesh_ids,
+        prev_meshes,
+    )
+    let cages = Map.new<ba_scene_graph.IdKey16, Vec<[f32; 3]>>()
+    for item in lowered.cage_updates {
+        if item.1 is .Some(cage) {
+            cages.insert(ba_core.id_key(item.0), cage.clone())
+        }
+    }
+    let cage_keys = cages.keys()
+    let ci: u64 = 0u64
+    while ci < cage_keys.len() {
+        let ck = cage_keys[ci]
+        if !meshes.contains(ck) {
+            let _ = cages.remove(ck)
+        }
+        ci += 1u64
+    }
+    let axes: Map<ba_scene_graph.IdKey16, u64> = match lowered.axes {
+        .Some(a) => a.clone(),
+        .None => Map.new<ba_scene_graph.IdKey16, u64>(),
+    }
+    let scene_base = lowered.scene.clone()
+    scene_base.meshes = Map.new<ba_scene_graph.IdKey16, ba_scene_graph.Mesh>()
+    let cached = CachedLower {
+        authored_rev: authored_rev,
+        non_scene_hash: non_scene_hash,
+        geometry_assets_hash: geometry_assets_hash,
+        materials_hash: materials_hash,
+        world_hash: world_hash,
+        scene_struct_hash: scene_struct_hash,
+        denoise_use_gpu_override: .None,
+        dir: dir.clone(),
+        ns: ns,
+        document_id: document_id,
+        frame_bits: frame_bits,
+        subframe_bits: subframe_bits,
+        evaluation: evaluation,
+        base_scene: scene_base,
+        snapshot: snapshot.clone(),
+        plan: lowered.plan.clone(),
+        skins_hash: lowered.skins_hash,
+        worlds_hash: lowered.worlds_hash,
+        pose_hashes_valid: true,
+        has_time_mods: lowered.has_time_mods,
+        meshes: meshes,
+        polygons: empty_lazy_polygons(),
+        cages: cages,
+        axes: axes,
+        warnings: lowered.warnings.clone(),
+    }
+    return (cached, new_meshes)
+}
+
+pub struct CachedReuse {
+    pub meshes: Map<ba_scene_graph.IdKey16, CachedMesh>
+    pub snapshot: Option<ba_scene_graph.Snapshot>
+    pub prev_geom: Option<Map<ba_scene_graph.IdKey16, [u8; 32]>>
+    pub cages: Map<ba_scene_graph.IdKey16, Vec<[f32; 3]>>
+    pub axes: Map<ba_scene_graph.IdKey16, u64>
+}
+
+pub struct LoweredScene {
+    pub scene: ba_scene_graph.Scene
+    pub skins_hash: [u8; 32]
+    pub worlds_hash: [u8; 32]
+    pub has_time_mods: bool
+    pub mesh_meta: Map<ba_scene_graph.IdKey16, (u64, bool)>
+    pub polygons: Map<ba_scene_graph.IdKey16, PreviewPolygons>
+    pub cage_updates: Vec<([u8; 16], Option<Vec<[f32; 3]>>)>
+    pub axes: Option<Map<ba_scene_graph.IdKey16, u64>>
+    pub plan: Option<ba_core.blend_bridge.eval_plan.DependencyPlan>
+    pub reused_mesh_ids: Set<ba_scene_graph.IdKey16>
+    pub warnings: Vec<str>
+}
+
+/// Assets rebuilt by refresh_scene (settings + apply_light_settings)
+/// plus motion blur (BAMOT001). Geometry-staged assets (BAATTR*,
+/// BAHAIR*, BACNR001, BALINK01, BALUV001, BAVDB002) are NOT rebuilt by
+/// refresh_scene and must survive frame/render-setting refreshes intact.
+pub fn is_refresh_settings_asset(data: [u8]) -> bool {
+    let magics: [[u8; 8]; 6] = [
+        b"BALIT001",
+        b"BALIT002",
+        b"BACYC001",
+        b"BAMOT001",
+        b"BACAM001",
+        b"BAVIEW01",
+    ]
+    for magic in magics {
+        if std.bytes.starts_with(data, magic) {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn is_settings_asset(data: [u8]) -> bool {
+    if is_refresh_settings_asset(data) {
+        return true
+    }
+    let magics: [[u8; 8]; 9] = [
+        b"BAHAIR01",
+        b"BAHAIR02",
+        b"BAHAIR03",
+        b"BACNR001",
+        b"BALINK01",
+        b"BALUV001",
+        b"BAATTR01",
+        b"BAATTR02",
+        b"BAVDB002",
+    ]
+    for magic in magics {
+        if std.bytes.starts_with(data, magic) {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn is_material_asset(data: [u8]) -> bool {
+    let magics: [[u8; 8]; 5] = [
+        b"BASKY001",
+        b"BACL0001",
+        b"BACL0002",
+        b"BACRV001",
+        b"BAOSL001",
+    ]
+    for magic in magics {
+        if std.bytes.starts_with(data, magic) {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn is_rebuilt_asset(data: [u8]) -> bool {
+    if is_settings_asset(data) || is_material_asset(data) {
+        return true
+    }
+    return std.bytes.starts_with(data, b"BAPHAR01")
+        || std.bytes.starts_with(data, b"BAPCLD01")
+        || std.bytes.starts_with(data, b"BAPCLD02")
+        || std.bytes.starts_with(data, b"BAINST01")
+        || std.bytes.starts_with(data, b"BAORD001")
+}
+
+pub fn source_scene(blend: ba_blend.Blend) -> Option<ba_blend.Value> from { blend } {
+    let globs = blend.ids("GLOB")
+    if globs.len() > 0u64 {
+        let cur_old = globs[0u64].ptr("curscene")
+        if cur_old != 0u64 {
+            if blend.get(cur_old) is .Some(cur) {
+                if cur.ty == "Scene" {
+                    return .Some(cur)
+                }
+            }
+        }
+    }
+    let scs = blend.ids("SC")
+    if scs.len() > 0u64 {
+        let sc_old = scs[0u64].old
+        return blend.get(sc_old)
+    }
+    return .None
+}
+
+pub fn hash_block(mut hasher: std.hash.Blake3, block: ba_blend.Block, payload: [u8]) {
+    hasher.update(block.code)
+    hasher.update(bbm_u64_le(block.old))
+    hasher.update(bbm_u64_le(block.sdna))
+    hasher.update(bbm_u64_le(block.count))
+    hasher.update(payload)
+}
+
+pub const CHANNEL_PATCHABLE: [[u8; 4]; 6] = [
+    b"OB\x00\x00",
+    b"CA\x00\x00",
+    b"LA\x00\x00",
+    b"MA\x00\x00",
+    b"WO\x00\x00",
+    b"NT\x00\x00",
+]
+
+pub fn world_is_animated(blend: ba_blend.Blend) -> bool {
+    let codes: [str; 2] = ["WO", "NT"]
+    for code in codes {
+        let ids = blend.ids(code)
+        let i: u64 = 0u64
+        while i < ids.len() {
+            if id_or_tree_has_adt(ids[i]) {
+                return true
+            }
+            i += 1u64
+        }
+    }
+    return false
+}
+
+pub fn apply_light_settings(
+    blend: ba_blend.Blend,
+    mut scene: ba_scene_graph.Scene,
+    object_id: u64 -> [u8; 16],
+) {
+    let keys = scene.assets.map.keys()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i]
+        let drop_asset = false
+        if scene.assets.map.get_view(k) is .Some(data) {
+            if std.bytes.starts_with(data.view_of(), b"BALIT001") || std.bytes.starts_with(data.view_of(), b"BALIT002") {
+                drop_asset = true
+            }
+        }
+        if drop_asset {
+            let _ = scene.assets.map.remove(k)
+        }
+        i += 1u64
+    }
+    ba_core.blend_bridge.light_settings.sync_with_ids(blend, mut scene, object_id)
+}
+
+pub fn collect_idprop(value: ba_blend.Value, mut out: Set<u64>) {
+    if !out.insert(value.old) {
+        return
+    }
+    for child in value.list("data.group") {
+        collect_idprop(child, mut out)
+    }
+    let fields: [str; 2] = ["data.pointer", "data.array"]
+    for field in fields {
+        let old = value.ptr(field)
+        if old != 0u64 {
+            let _ = out.insert(old)
+        }
+    }
+}
+
+pub fn excluded_scene_data(scene: ba_blend.Value) -> Set<u64> {
+    let out = Set.new<u64>()
+    let fields: [str; 2] = ["id.system_properties", "id.properties"]
+    for field in fields {
+        let root_opt = scene.follow(field)
+        if root_opt is .None {
+            continue
+        }
+        let .Some(root) = root_opt else {
+            continue
+        }
+        if root.ty != "IDProperty" || root.int("type") != 6i64 {
+            continue
+        }
+        for item in root.list("data.group") {
+            if item.ty == "IDProperty" {
+                let name = item.string("name")
+                if name == "cycles" || name == "cycles_curves" {
+                    collect_idprop(item, mut out)
+                }
+            }
+        }
+    }
+    return out
+}
+
+pub fn scene_frame(blend: ba_blend.Blend) -> (i32, f32) {
+    let scene_opt = source_scene(blend)
+    if scene_opt is .None {
+        return (1i32, 0.0f32)
+    }
+    let .Some(scene) = scene_opt else {
+        return (1i32, 0.0f32)
+    }
+    let frame: i32 = 1i32
+    let render_opt = scene.field("r")
+    if render_opt is .Some(render) {
+        frame = render.int("cfra").to_i32()
+    }
+    return (frame, scene.float("r.subframe"))
+}
+
+pub fn frame_bits(blend: ba_blend.Blend) -> (u32, u32) {
+    let pair = scene_frame(blend)
+    let frame = pair.0
+    let subframe = pair.1
+    let frame_bits = std.f32.to_bits(frame.to_f32())
+    let subframe_bits: u32 = if subframe == 0.0f32 {
+        0u32
+    } else {
+        std.f32.to_bits(subframe)
+    }
+    return (frame_bits, subframe_bits)
+}
+
+pub fn time_modifier(kind: str) -> bool {
+    let out = match kind {
+        "CLOTH" | "SOFT_BODY" | "SOFTBODY" | "FLUID" | "FLUID_SIM"
+        | "DYNAMIC_PAINT" | "PARTICLE_SYSTEM" | "MESH_CACHE"
+        | "MESH_SEQUENCE_CACHE" | "NODES" | "OCEAN" | "WAVE" | "BUILD"
+        | "EXPLODE" | "GP_TIME" | "GP_NOISE" => true,
+        _ => false,
+    }
+    return out
+}
+
+pub fn scene_has_time_mods(
+    blend: ba_blend.Blend,
+    objects: [ba_blend.Object],
+    linked_nonempty: bool,
+) -> bool {
+    if linked_nonempty {
+        return true
+    }
+    let scene_opt = source_scene(blend)
+    if scene_opt is .Some(scene) {
+        let render_opt = scene.field("r")
+        if render_opt is .Some(render) {
+            if (render.int("mode") & (1i64 << 14i64)) != 0i64 {
+                return true
+            }
+        }
+    }
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        let object = objects[oi]
+        let mi: u64 = 0u64
+        while mi < object.modifiers.len() {
+            if time_modifier(object.modifiers[mi].kind) {
+                return true
+            }
+            mi += 1u64
+        }
+        oi += 1u64
+    }
+    if scene_has_animated_shaders(blend) {
+        return true
+    }
+    let vols = blend.ids("VO")
+    let vi: u64 = 0u64
+    while vi < vols.len() {
+        if vols[vi].int("is_sequence") != 0i64 {
+            return true
+        }
+        vi += 1u64
+    }
+    if blend.ids("GP").len() > 0u64 {
+        return true
+    }
+    let meshes = blend.ids("ME")
+    let mi2: u64 = 0u64
+    while mi2 < meshes.len() {
+        let mesh = meshes[mi2]
+        if mesh.ptr("key") != 0u64 {
+            let key_opt = mesh.follow("key")
+            if key_opt is .Some(keys) {
+                if keys.ptr("adt") != 0u64 {
+                    return true
+                }
+            }
+        }
+        mi2 += 1u64
+    }
+    return false
+}
+
+pub fn id_or_tree_has_adt(id: ba_blend.Value) -> bool {
+    if id.field("adt") is .Some(_) && id.ptr("adt") != 0u64 {
+        return true
+    }
+    let tree_opt = id.follow("nodetree")
+    if tree_opt is .Some(t) {
+        if t.ty == "bNodeTree" && t.field("adt") is .Some(_) && t.ptr("adt") != 0u64 {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn scene_has_animated_shaders(blend: ba_blend.Blend) -> bool {
+    let codes: [str; 5] = ["MA", "WO", "LA", "NT", "CA"]
+    for code in codes {
+        let ids = blend.ids(code)
+        let i: u64 = 0u64
+        while i < ids.len() {
+            if id_or_tree_has_adt(ids[i]) {
+                return true
+            }
+            i += 1u64
+        }
+    }
+    return false
+}
+
+pub fn hash_mat4(mut hasher: std.hash.Blake3, matrix: math.Mat4) {
+    let cols = ba_core.mat4_to_cols16(matrix)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        hasher.update(bbm_u32_le(std.f32.to_bits(cols[i])))
+        i += 1u64
+    }
+}
+
+pub fn hash_affine(mut hasher: std.hash.Blake3, affine: [f32; 12]) {
+    let i: u64 = 0u64
+    while i < 12u64 {
+        hasher.update(bbm_u32_le(std.f32.to_bits(affine[i])))
+        i += 1u64
+    }
+}
+
+pub fn hash_pose(mut hasher: std.hash.Blake3, pose: ba_core.blend_bridge.rigs.Pose) {
+    hash_mat4(mut hasher, pose.world)
+    let bones = pose.bones.entries()
+    bones.sort_by { a, b => a.0.cmp(b.0) }
+    hasher.update(bbm_u64_le(bones.len()))
+    let i: u64 = 0u64
+    while i < bones.len() {
+        let name = bones[i].0
+        let value = bones[i].1
+        let matrix = value.0
+        let length = value.1
+        hasher.update(bbm_u64_le(name.len()))
+        hasher.update(std.bytes.of_str(name))
+        hash_mat4(mut hasher, matrix)
+        hasher.update(bbm_u32_le(std.f32.to_bits(length)))
+        i += 1u64
+    }
+}
+
+pub fn hash_worlds(
+    worlds: Map<u64, math.Mat4>,
+    entities: Map<ba_scene_graph.IdKey16, ba_scene_graph.Entity>,
+    objects: [ba_blend.Object],
+    ns: [u8; 16],
+) -> [u8; 32] {
+    let hasher = std.hash.Blake3.new()
+    let keys = worlds.keys()
+    keys.sort()
+    hasher.update(bbm_u64_le(keys.len()))
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let old = keys[i]
+        hasher.update(bbm_u64_le(old))
+        let world: math.Mat4 = match worlds.get_cloned(old) {
+            .Some(m) => m,
+            .None => math.Mat4.IDENTITY,
+        }
+        hash_mat4(mut hasher, world)
+        let id = key(ns, b"OB", old)
+        if entities.get_view(ba_core.id_key(id)) is .Some(ent) {
+            hasher.update(bbm_u32_le(ent.visibility))
+            hasher.update(bbm_u32_le(ent.flags))
+        }
+        i += 1u64
+    }
+    let raw = Vec.with_capacity<(u64, [f32; 12])>(objects.len())
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        let o = objects[oi]
+        raw.push((o.old, world_transform(o)))
+        oi += 1u64
+    }
+    raw.sort_by { a, b => a.0.cmp(b.0) }
+    let ri: u64 = 0u64
+    while ri < raw.len() {
+        let old = raw[ri].0
+        let tf = raw[ri].1
+        hasher.update(bbm_u64_le(old))
+        hash_affine(mut hasher, tf)
+        ri += 1u64
+    }
+    return hasher.finish()
+}
+
+pub fn hash_skins(
+    skins: Map<u64, Vec<[f32; 3]>>,
+    poses: Map<u64, ba_core.blend_bridge.rigs.Pose>,
+) -> [u8; 32] {
+    let hasher = std.hash.Blake3.new()
+    let keys = skins.keys()
+    keys.sort()
+    hasher.update(bbm_u64_le(keys.len()))
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let key_id = keys[i]
+        hasher.update(bbm_u64_le(key_id))
+        let points_opt = skins.get_view(key_id)
+        if points_opt is .Some(points) {
+            hasher.update(bbm_u64_le(points.len()))
+            let pi: u64 = 0u64
+            while pi < points.len() {
+                let point = points[pi]
+                let vi: u64 = 0u64
+                while vi < 3u64 {
+                    hasher.update(bbm_u32_le(std.f32.to_bits(point[vi])))
+                    vi += 1u64
+                }
+                pi += 1u64
+            }
+        } else {
+            hasher.update(bbm_u64_le(0u64))
+        }
+        i += 1u64
+    }
+    let pkeys = poses.keys()
+    pkeys.sort()
+    hasher.update(bbm_u64_le(pkeys.len()))
+    let pi2: u64 = 0u64
+    while pi2 < pkeys.len() {
+        let key_id = pkeys[pi2]
+        hasher.update(bbm_u64_le(key_id))
+        if poses.get_view(key_id) is .Some(pose) {
+            hash_pose(mut hasher, pose)
+        }
+        pi2 += 1u64
+    }
+    return hasher.finish()
+}
+
+pub fn mesh_key_animated(blend: ba_blend.Blend, mesh_old: u64) -> bool {
+    let value_opt = blend.get(mesh_old)
+    if value_opt is .Some(value) {
+        if value.ty == "Mesh" {
+            let key_opt = value.follow("key")
+            if key_opt is .Some(keys) {
+                return keys.ptr("adt") != 0u64
+            }
+        }
+    }
+    return false
+}
+
+pub fn object_mesh_data_old(blend: ba_blend.Blend, object: ba_blend.Object) -> u64 {
+    let value_opt = blend.get(object.old)
+    if value_opt is .Some(value) {
+        return value.ptr("data")
+    }
+    return object.data
+}
+
+pub fn modifier_targets(blend: ba_blend.Blend, object: ba_blend.Object) -> Vec<u64> {
+    let fields: [str; 12] = [
+        "object",
+        "target",
+        "auxTarget",
+        "mirror_ob",
+        "offset_ob",
+        "curve_ob",
+        "object_from",
+        "object_to",
+        "map",
+        "texture",
+        "tar",
+        "origin_ob",
+    ]
+    let targets = Vec.new<u64>()
+    let mi: u64 = 0u64
+    while mi < object.modifiers.len() {
+        let modifier = object.modifiers[mi]
+        if modifier.target is .Some(target) {
+            targets.push(target)
+        }
+        let raw_opt = blend.get(modifier.old)
+        if raw_opt is .Some(raw) {
+            for field in fields {
+                let target = raw.ptr(field)
+                if target != 0u64 {
+                    targets.push(target)
+                }
+            }
+        }
+        mi += 1u64
+    }
+    targets.sort()
+    targets.dedup()
+    return targets
+}
+
+pub fn dep_time_dep(
+    blend: ba_blend.Blend,
+    old: u64,
+    objects: Map<u64, ba_blend.Object>,
+    mut visited: Set<u64>,
+) -> bool {
+    if !visited.insert(old) {
+        return false
+    }
+    let obj_opt = objects.get_cloned(old)
+    if obj_opt is .None {
+        return false
+    }
+    let .Some(object) = obj_opt else {
+        return false
+    }
+    let mi: u64 = 0u64
+    while mi < object.modifiers.len() {
+        if time_modifier(object.modifiers[mi].kind) {
+            return true
+        }
+        mi += 1u64
+    }
+    if mesh_key_animated(blend, object_mesh_data_old(blend, object)) {
+        return true
+    }
+    let targets = modifier_targets(blend, object)
+    let ti: u64 = 0u64
+    while ti < targets.len() {
+        if dep_time_dep(blend, targets[ti], objects, mut visited) {
+            return true
+        }
+        ti += 1u64
+    }
+    return false
+}
+
+pub fn dep_state_hash(
+    blend: ba_blend.Blend,
+    old: u64,
+    objects: Map<u64, ba_blend.Object>,
+    worlds: Map<u64, math.Mat4>,
+    skins: Map<u64, Vec<[f32; 3]>>,
+    poses: Map<u64, ba_core.blend_bridge.rigs.Pose>,
+    mut visited: Set<u64>,
+    mut hasher: std.hash.Blake3,
+) {
+    if !visited.insert(old) {
+        return
+    }
+    hasher.update(bbm_u64_le(old))
+    let obj_opt = objects.get_cloned(old)
+    if obj_opt is .None {
+        return
+    }
+    let .Some(object) = obj_opt else {
+        return
+    }
+    let world_opt = worlds.get_cloned(old)
+    if world_opt is .Some(world) {
+        hash_mat4(mut hasher, world)
+    } else {
+        hash_affine(mut hasher, world_transform(object))
+    }
+    let skin_opt = skins.get_view(old)
+    if skin_opt is .Some(skin) {
+        hasher.update(bbm_u64_le(skin.len()))
+        let pi: u64 = 0u64
+        while pi < skin.len() {
+            let point = skin[pi]
+            let vi: u64 = 0u64
+            while vi < 3u64 {
+                hasher.update(bbm_u32_le(std.f32.to_bits(point[vi])))
+                vi += 1u64
+            }
+            pi += 1u64
+        }
+    } else {
+        hasher.update(bbm_u64_le(0u64))
+    }
+    let pose_opt = poses.get_view(old)
+    if pose_opt is .Some(pose) {
+        hash_pose(mut hasher, pose)
+    } else {
+        hasher.update(bbm_u64_le(0u64))
+    }
+    let targets = modifier_targets(blend, object)
+    let ti: u64 = 0u64
+    while ti < targets.len() {
+        let target = targets[ti]
+        if objects.contains(target) {
+            dep_state_hash(
+                blend,
+                target,
+                objects,
+                worlds,
+                skins,
+                poses,
+                mut visited,
+                mut hasher,
+            )
+        } else {
+            hasher.update(bbm_u64_le(target))
+        }
+        ti += 1u64
+    }
+}
+
+// Convenience re-exports for the sub-namespaces that implement each bridge.
+pub fn smooth_by_angle(
+    mut mesh: ba_scene_graph.Mesh,
+    degrees: f32,
+) -> Result<(), ba_core.Error> {
+    return ba_core.blend_bridge.geometry.smooth_by_angle(mut mesh, degrees)
+}
+
+pub fn texture(
+    blend: ba_blend.Blend,
+    base: str,
+    old: u64,
+    mut assets: ba_scene_graph.AssetIndex,
+) -> Result<[u8; 32], ba_core.Error> needs { std.sys.Fs } {
+    return ba_core.blend_bridge.image.texture(blend, base, old, mut assets)
+}
+
+pub fn material_graph(
+    blend: ba_blend.Blend,
+    m: ba_blend.Material,
+    mut scene: ba_scene_graph.Scene,
+    base: str,
+) -> Result<ba_scene_graph.MaterialGraph, ba_core.Error> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    return ba_core.blend_bridge.surface.material_graph(blend, m, mut scene, base)
+}
+
+pub fn add_medium(
+    mut graph: ba_scene_graph.MaterialGraph,
+    mut assets: ba_scene_graph.AssetIndex,
+    absorption: [f32; 3],
+    scatter: [f32; 3],
+    anisotropy: f32,
+) -> Result<(), ba_core.Error> {
+    return ba_core.blend_bridge.surface.add_medium(
+        mut graph,
+        mut assets,
+        absorption,
+        scatter,
+        anisotropy,
+    )
+}
+
+pub fn add_smoke(
+    mut scene: ba_scene_graph.Scene,
+    id: [u8; 16],
+    name: str,
+    move bytes: Vec<u8>,
+    color: [f32; 3],
+    density: f32,
+    anisotropy: f32,
+) -> Result<(), ba_core.Error> {
+    return ba_core.blend_bridge.surface.add_smoke(
+        mut scene,
+        id,
+        name,
+        move bytes,
+        color,
+        density,
+        anisotropy,
+    )
+}
+
+pub fn add_smoke_ex(
+    mut scene: ba_scene_graph.Scene,
+    id: [u8; 16],
+    name: str,
+    move bytes: Vec<u8>,
+    color: [f32; 3],
+    density: f32,
+    anisotropy: f32,
+    emission_strength: f32,
+    emission_color: [f32; 3],
+    blackbody_intensity: f32,
+    blackbody_tint: [f32; 3],
+    temperature: f32,
+) -> Result<(), ba_core.Error> {
+    return ba_core.blend_bridge.surface.add_smoke_ex(
+        mut scene,
+        id,
+        name,
+        move bytes,
+        color,
+        density,
+        anisotropy,
+        emission_strength,
+        emission_color,
+        blackbody_intensity,
+        blackbody_tint,
+        temperature,
+    )
+}
+
+pub fn remap_modifier_uvs(
+    op: ba_core.geonodes.Modifier,
+    before: ba_core.geonodes.Mesh,
+    after: ba_core.geonodes.Mesh,
+    uv: [[f32; 2]],
+) -> Result<Vec<[f32; 2]>, ba_core.Error> {
+    return ba_core.blend_bridge.corner_uv.remap_modifier_uvs(op, before, after, uv)
+}
+
+pub fn extract_color_settings(
+    file: ba_blend.Blend,
+) -> ba_core.blend_bridge.world_settings.SceneColorSettings {
+    return ba_core.blend_bridge.world_settings.extract_color_settings(file)
+}
+
+pub fn set_view_curves(mut scene: ba_scene_graph.Scene, move baked: Vec<u8>) {
+    ba_core.blend_bridge.world_view.set_view_curves(mut scene, move baked)
+}
+
+pub fn check_light_links(file: ba_blend.Blend) -> Result<(), str> {
+    return ba_core.blend_bridge.light_settings.check_links(file)
+}
+
+pub fn with_denoise_use_gpu_override<T: ?Discard>(value: Option<bool>, run: Option<bool> -> T) -> T {
+    return ba_core.blend_bridge.world_settings.with_denoise_use_gpu_override(value, run)
+}

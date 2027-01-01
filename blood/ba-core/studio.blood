@@ -1,0 +1,274 @@
+namespace ba_core.studio
+
+// Project the studio writer's closed authoring subset into script data.
+// The host verifies a full SDNA round-trip before publishing the draft.
+
+pub const IMPORT_SCRIPT: str = r#"
+ba.session.reset();
+for (const material of params.materials) ba.material.create(material);
+for (const item of params.objects) {
+    if(item.mesh) ba.mesh.from_buffers(item.mesh);
+    else if(item.camera) ba.camera.add(item.camera);
+    else ba.light.add(item.light);
+    ba.object.transform(item.transform);
+}
+"#
+
+priv fn studio_socket_float(tree: ba_blend.NodeTree, node: str, field: str) -> Result<f32, ba_core.Error> {
+    let i: u64 = 0u64
+    while i < tree.nodes.len() {
+        let n = tree.nodes[i]
+        if n.idname == node {
+            if n.input(field) is .Some(sock) {
+                return .Ok(sock.float())
+            }
+            return .Err(ba_core.err("missing studio socket"))
+        }
+        i = i + 1u64
+    }
+    .Err(ba_core.err("missing studio socket"))
+}
+
+priv fn studio_f32_3_list(rows: [[f32; 3]]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(rows.len())
+    let i: u64 = 0u64
+    while i < rows.len() {
+        items.push(ba_core.j_f32_3(rows[i]))
+        i = i + 1u64
+    }
+    ba_core.j_arr(move items)
+}
+
+priv fn studio_i32_list(xs: [i32]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        items.push(ba_core.j_i32(xs[i]))
+        i = i + 1u64
+    }
+    ba_core.j_arr(move items)
+}
+
+priv fn studio_face_list(offsets: [i32], corners: [i32]) -> std.json.Value {
+    let faces = Vec.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i + 1u64 < offsets.len() {
+        let start = offsets[i].to_u64()
+        let end = offsets[i + 1u64].to_u64()
+        let face = Vec.with_capacity<std.json.Value>(end - start)
+        let k: u64 = start
+        while k < end {
+            face.push(ba_core.j_i32(corners[k]))
+            k = k + 1u64
+        }
+        faces.push(ba_core.j_arr(move face))
+        i = i + 1u64
+    }
+    ba_core.j_arr(move faces)
+}
+
+priv fn studio_face_offsets_valid(offsets: [i32], corners_len: u64) -> bool {
+    let i: u64 = 0u64
+    while i + 1u64 < offsets.len() {
+        let w0 = offsets[i]
+        let w1 = offsets[i + 1u64]
+        if w0 < 0i32 {
+            return false
+        }
+        if w1 < ba_core.sat_add_i32(w0, 3i32) {
+            return false
+        }
+        if w1.to_u64() > corners_len {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn studio_face_offsets_all_three(offsets: [i32]) -> bool {
+    let i: u64 = 0u64
+    while i + 1u64 < offsets.len() {
+        if offsets[i + 1u64].to_i64() - offsets[i].to_i64() != 3i64 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn import(path: str) -> Result<std.json.Value, ba_core.Error> needs { std.sys.Fs } {
+    let bytes = ba_core.fs_read(path)?
+    let owned = match ba_blend.BlendOwned.parse(bytes.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_core.from_blend(e)),
+    }
+    let blend = ba_blend.BlendOwned.as_view(owned)
+
+    let materials = Vec.new<std.json.Value>()
+    let material_list = blend.materials()
+    for mat in move material_list {
+        let .Some(tree) = mat.get_node_tree() else {
+            return .Err(ba_core.err("missing material nodes"))
+        }
+        let bsdf = match tree.bsdf() {
+            .Some(b) => b,
+            .None => return .Err(ba_core.err("missing Principled BSDF")),
+        }
+        let emission_color: [f32; 4] = bsdf.emission_color
+        let emission_strength: f32 = bsdf.emission_strength
+        let transmission: f32 = bsdf.transmission_weight
+        let noise_scale = studio_socket_float(tree, "ShaderNodeTexNoise", "Scale")?
+        let bump_strength = studio_socket_float(tree, "ShaderNodeBump", "Strength")?
+        let fields = Vec.new<(str, std.json.Value)>()
+        fields.push(("name", ba_core.j_str(mat.name)))
+        fields.push(("base_color", ba_core.j_f32_4([mat.r, mat.g, mat.b, mat.a])))
+        fields.push(("roughness", ba_core.j_f32(mat.roughness)))
+        fields.push(("metallic", ba_core.j_f32(mat.metallic)))
+        fields.push(("emission_color", ba_core.j_f32_3([emission_color[0], emission_color[1], emission_color[2]])))
+        fields.push(("emission_strength", ba_core.j_f32(emission_strength)))
+        fields.push(("transmission", ba_core.j_f32(transmission)))
+        fields.push(("noise_scale", ba_core.j_f32(noise_scale)))
+        fields.push(("bump_strength", ba_core.j_f32(bump_strength)))
+        materials.push(ba_core.j_obj(move fields))
+    }
+
+    let meshes = Map.new<u64, ba_blend.Mesh>()
+    let mesh_results = blend.meshes()
+    for res in move mesh_results {
+        match res {
+            .Ok(m) => {
+                let old = m.old
+                meshes.insert(old, move m)
+            }
+            .Err(e) => return .Err(ba_core.from_blend(e)),
+        }
+    }
+
+    let objects = Vec.new<std.json.Value>()
+    let object_list = blend.objects()
+    for object in move object_list {
+        let oty = object.ty
+        if (oty is .Camera || oty is .Light) && object.hide_render && object.hide_viewport && object.hide_select {
+            continue
+        }
+        let loc: [f32; 3] = object.loc
+        let rot: [f32; 3] = object.rot
+        let scale: [f32; 3] = object.scale
+        let transform_fields = Vec.new<(str, std.json.Value)>()
+        transform_fields.push(("object", ba_core.j_str(object.name)))
+        transform_fields.push(("location", ba_core.j_f32_3(loc)))
+        transform_fields.push(("rotation", ba_core.j_f32_3(rot)))
+        transform_fields.push(("scale", ba_core.j_f32_3(scale)))
+        let item_fields = Vec.new<(str, std.json.Value)>()
+        item_fields.push(("transform", ba_core.j_obj(move transform_fields)))
+        let item = ba_core.j_obj(move item_fields)
+        match oty {
+            .Mesh => {
+                let m = match meshes.get_view(object.data) {
+                    .Some(v) => v,
+                    .None => return .Err(ba_core.err("missing mesh")),
+                }
+                if !studio_face_offsets_valid(m.face_offsets.view_of(), m.corner_verts.len()) {
+                    return .Err(ba_core.err("degenerate polygon"))
+                }
+                let mesh_block = match blend.get(m.old) {
+                    .Some(v) => v,
+                    .None => return .Err(ba_core.err("missing mesh block")),
+                }
+                let dna_attrs = mesh_block.array("attribute_storage.dna_attributes")
+                let has_binding = false
+                for attr in move dna_attrs {
+                    if attr.string("name") == "material_index" {
+                        has_binding = true
+                        break
+                    }
+                }
+                let material_val = ba_core.j_null()
+                if has_binding && m.material_indices.len() > 0u64 {
+                    let idx_raw: i32 = m.material_indices[0u64]
+                    let idx = idx_raw.to_u64()
+                    if idx < object.material_slots.len() {
+                        material_val = ba_core.j_str(object.material_slots[idx].name)
+                    }
+                }
+                let mesh_fields = Vec.new<(str, std.json.Value)>()
+                mesh_fields.push(("name", ba_core.j_str(object.name)))
+                mesh_fields.push(("positions", studio_f32_3_list(m.positions.view_of())))
+                if studio_face_offsets_all_three(m.face_offsets.view_of()) {
+                    mesh_fields.push(("indices", studio_i32_list(m.corner_verts.view_of())))
+                } else {
+                    mesh_fields.push(("faces", studio_face_list(m.face_offsets.view_of(), m.corner_verts.view_of())))
+                }
+                mesh_fields.push(("material", material_val))
+                ba_core.j_set(mut item, "mesh", move ba_core.j_obj(move mesh_fields))
+            }
+            .Light => {
+                let lamp_opt: Option<ba_blend.Light> = .None
+                let light_list = blend.lights()
+                for lamp_item in move light_list {
+                    if lamp_item.old == object.data {
+                        lamp_opt = .Some(lamp_item)
+                        break
+                    }
+                }
+                let lamp = match lamp_opt {
+                    .Some(v) => v,
+                    .None => return .Err(ba_core.err("missing lamp")),
+                }
+                let lamp_ty = lamp.ty
+                let type_str = ba_blend.LightType.as_str(lamp_ty)
+                let size: f32 = match lamp_ty {
+                    .Area => lamp.area_size_x,
+                    .Sun => lamp.sun_angle,
+                    _ => lamp.radius,
+                }
+                let rgb: [f32; 3] = lamp.rgb
+                let light_fields = Vec.new<(str, std.json.Value)>()
+                light_fields.push(("type", ba_core.j_str(type_str)))
+                light_fields.push(("size", ba_core.j_f32(size)))
+                light_fields.push(("color", ba_core.j_f32_3(rgb)))
+                light_fields.push(("energy", ba_core.j_f32(lamp.energy)))
+                ba_core.j_set(mut item, "light", move ba_core.j_obj(move light_fields))
+            }
+            .Camera => {
+                let cam_opt: Option<ba_blend.Camera> = .None
+                let camera_list = blend.cameras()
+                for cam_item in move camera_list {
+                    if cam_item.old == object.data {
+                        cam_opt = .Some(cam_item)
+                        break
+                    }
+                }
+                let camera = match cam_opt {
+                    .Some(v) => v,
+                    .None => return .Err(ba_core.err("missing camera")),
+                }
+                let camera_fields = Vec.new<(str, std.json.Value)>()
+                camera_fields.push(("lens", ba_core.j_f32(camera.lens)))
+                ba_core.j_set(mut item, "camera", move ba_core.j_obj(move camera_fields))
+            }
+            _ => return .Err(ba_core.err("unsupported object ${object.name}")),
+        }
+        objects.push(move item)
+    }
+
+    let root = Vec.new<(str, std.json.Value)>()
+    root.push(("materials", ba_core.j_arr(move materials)))
+    root.push(("objects", ba_core.j_arr(move objects)))
+    .Ok(ba_core.j_obj(move root))
+}
+
+pub fn equivalent(a: str, b: str) -> Result<bool, ba_core.Error> needs { std.sys.Fs } {
+    let bytes_a = ba_core.fs_read(a)?
+    let bytes_b = ba_core.fs_read(b)?
+    let loaded_a = match ba_blend.BlendOwned.parse(bytes_a.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_core.from_blend(e)),
+    }
+    let loaded_b = match ba_blend.BlendOwned.parse(bytes_b.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_core.from_blend(e)),
+    }
+    .Ok(ba_core.bytes_eq(loaded_a.bytes.view_of(), loaded_b.bytes.view_of()))
+}

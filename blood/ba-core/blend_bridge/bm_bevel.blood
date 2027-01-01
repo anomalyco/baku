@@ -1,0 +1,1649 @@
+/// Blender 5.3 `bmesh_bevel.cc` edge bevel as driven by the Bevel modifier
+/// (`MOD_bevel.cc`): boundary construction, width adjustment, superellipse
+/// profiles, vertex meshes and polygon rebuild on BMesh-ordered pools, so the
+/// result has Blender's vertex, edge, face and corner order.
+namespace ba_core.blend_bridge.bm_bevel
+
+pub const EPSILON_D: f64 = 1e-6f64
+pub const EPSILON: f32 = 1e-6f32
+pub const EPSILON_SQ: f32 = 1e-12f32
+pub const EPSILON_BIG: f32 = 1e-4f32
+pub const EPSILON_ANG: f32 = 0.03490658476948738f32
+pub const SMALL_ANG: f32 = 0.1745329350233078f32
+pub const GOOD_ANGLE: f32 = 0.1f32
+pub const MATCH_SPEC_WEIGHT: f64 = 0.2f64
+pub const PRO_SQUARE_R: f32 = 1e4f32
+pub const PRO_CIRCLE_R: f32 = 2.0f32
+pub const PRO_LINE_R: f32 = 1.0f32
+pub const PRO_SQUARE_IN_R: f32 = 0.0f32
+pub const NONE: u64 = std.u64.MAX
+pub const NIL: u32 = 4294967295u32
+
+@derive(Copy, Eq)
+pub enum OffsetType {
+    Offset
+    Width
+    Depth
+}
+
+@derive(Copy, Eq)
+pub enum Miter {
+    Sharp
+    Patch
+    Arc
+}
+
+@derive(Copy, Eq)
+pub enum Limit {
+    None
+    Angle(f32)
+    Weight
+}
+
+pub struct CustomSpacing {
+    pub xvals: Vec<f64>
+    pub yvals: Vec<f64>
+    pub xvals_2: Vec<f64>
+    pub yvals_2: Vec<f64>
+}
+
+pub struct ExtraParams {
+    pub custom_profile: Option<CustomSpacing> = .None
+    pub harden_normals: bool = false
+    pub affect_vertices: bool = false
+    pub face_str_mode: u8 = 0u8
+    pub use_vgroup: bool = false
+    pub vgroup_name: str = ""
+    pub invert_vgroup: bool = false
+    pub vert_weights: Option<Vec<f32>> = .None
+}
+
+impl std.Default for ExtraParams {
+    fn default() -> ExtraParams {
+        return ExtraParams {}
+    }
+}
+
+pub struct Params {
+    pub offset: f32
+    pub offset_type: OffsetType
+    pub seg: u64
+    pub profile: f32
+    pub limit: Limit
+    pub limit_offset: bool
+    pub loop_slide: bool
+    pub mat_nr: i32
+    pub miter_outer: Miter
+    pub miter_inner: Miter
+    pub spread: f32
+}
+
+pub struct EdgeHalf {
+    pub next: u64 = 0u64
+    pub prev: u64 = 0u64
+    pub e: u32 = 0u32
+    pub fprev: u32 = 0u32
+    pub fnext: u32 = 0u32
+    pub leftv: u64 = 0u64
+    pub rightv: u64 = 0u64
+    pub profile_index: u64 = 0u64
+    pub seg: u64 = 0u64
+    pub offset_l: f32 = 0.0f32
+    pub offset_r: f32 = 0.0f32
+    pub offset_l_spec: f32 = 0.0f32
+    pub offset_r_spec: f32 = 0.0f32
+    pub is_bev: bool = false
+    pub is_rev: bool = false
+    pub is_seam: bool = false
+}
+
+impl std.Default for EdgeHalf {
+    fn default() -> EdgeHalf {
+        return EdgeHalf {}
+    }
+}
+
+pub struct Profile {
+    pub super_r: f32 = 0.0f32
+    pub start: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub middle: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub end: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub plane_no: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub plane_co: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub proj_dir: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub prof_co: Vec<[f32; 3]> = []
+    pub prof_co_2: Vec<[f32; 3]> = []
+    pub special_params: bool = false
+}
+
+impl std.Default for Profile {
+    fn default() -> Profile {
+        return Profile {}
+    }
+}
+
+pub struct BoundVert {
+    pub next: u64 = 0u64
+    pub prev: u64 = 0u64
+    pub co: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub v: u32 = 0u32
+    pub efirst: u64 = 0u64
+    pub elast: u64 = 0u64
+    pub eon: u64 = 0u64
+    pub ebev: u64 = 0u64
+    pub index: u64 = 0u64
+    pub sinratio: f32 = 0.0f32
+    pub adjchain: u64 = 0u64
+    pub profile: Profile = Profile {}
+    pub any_seam: bool = false
+    pub visited: bool = false
+    pub is_arc_start: bool = false
+    pub is_patch_start: bool = false
+}
+
+impl std.Default for BoundVert {
+    fn default() -> BoundVert {
+        return BoundVert {}
+    }
+}
+
+@derive(Copy, Eq)
+pub enum MeshKind {
+    None
+    Poly
+    Adj
+    TriFan
+}
+
+@derive(Copy)
+pub struct NewVert {
+    pub v: u32 = 0u32
+    pub co: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+}
+
+impl std.Default for NewVert {
+    fn default() -> NewVert {
+        return NewVert {}
+    }
+}
+
+pub struct VMesh {
+    pub mesh: Vec<NewVert>
+    pub boundstart: u64
+    pub count: u64
+    pub seg: u64
+    pub kind: MeshKind
+}
+
+pub fn VMesh.at(s: VMesh, i: u64, j: u64, k: u64) -> u64 {
+    let nj = s.seg / 2u64 + 1u64
+    let nk = s.seg + 1u64
+    return i * nk * nj + j * nk + k
+}
+
+pub struct BevVert {
+    pub v: u32
+    pub edgecount: u64
+    pub selcount: u64
+    pub any_seam: bool
+    pub edges: u64
+    pub vmesh: VMesh
+}
+
+@derive(Copy, Eq)
+pub enum AngleKind {
+    Smaller
+    Straight
+    Larger
+}
+
+pub struct ProfileSpacing {
+    pub xvals: Vec<f64> = []
+    pub yvals: Vec<f64> = []
+    pub xvals_2: Vec<f64> = []
+    pub yvals_2: Vec<f64> = []
+    pub seg_2: u64 = 0u64
+    pub fullness: f32 = 0.0f32
+}
+
+impl std.Default for ProfileSpacing {
+    fn default() -> ProfileSpacing {
+        return ProfileSpacing {}
+    }
+}
+
+pub struct Bevel {
+    pub bm: ba_core.blend_bridge.bevel_bmesh.BMesh
+    pub p: Params
+    pub extra: ExtraParams
+    pub pro_super_r: f32
+    pub offset_adjust: bool
+    pub eh: Vec<EdgeHalf>
+    pub bnd: Vec<BoundVert>
+    pub bvs: Vec<BevVert>
+    pub vert_hash: Map<u32, u64>
+    pub spacing: ProfileSpacing
+    pub face_component: Vec<u32>
+    pub uv_faces: Map<u32, u32>
+    pub uv_vert_maps: Vec<Map<u32, Vec<Vec<u32>>>>
+    pub selected: Vec<bool>
+    pub paid: u64
+    pub remaining: u64
+}
+
+pub fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    return [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]]
+}
+
+pub fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    return [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64],
+    ]
+}
+
+pub fn normalize(mut v: [f32; 3]) -> f32 {
+    let d = v[0u64] * v[0u64] + v[1u64] * v[1u64] + v[2u64] * v[2u64]
+    if d > 1.0e-35f32 {
+        let dd = std.f32.sqrt(d)
+        let s = 1.0f32 / dd
+        v[0u64] = v[0u64] * s
+        v[1u64] = v[1u64] * s
+        v[2u64] = v[2u64] * s
+        return dd
+    } else {
+        v[0u64] = 0.0f32
+        v[1u64] = 0.0f32
+        v[2u64] = 0.0f32
+        return 0.0f32
+    }
+}
+
+pub fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    return a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64]
+}
+
+pub fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    return [a[0u64] + b[0u64], a[1u64] + b[1u64], a[2u64] + b[2u64]]
+}
+
+pub fn mul(a: [f32; 3], f: f32) -> [f32; 3] {
+    return [a[0u64] * f, a[1u64] * f, a[2u64] * f]
+}
+
+pub fn madd(a: [f32; 3], b: [f32; 3], f: f32) -> [f32; 3] {
+    return [
+        a[0u64] + b[0u64] * f,
+        a[1u64] + b[1u64] * f,
+        a[2u64] + b[2u64] * f,
+    ]
+}
+
+pub fn mid(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    return [
+        0.5f32 * (a[0u64] + b[0u64]),
+        0.5f32 * (a[1u64] + b[1u64]),
+        0.5f32 * (a[2u64] + b[2u64]),
+    ]
+}
+
+pub fn interp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let s = 1.0f32 - t
+    return [
+        s * a[0u64] + t * b[0u64],
+        s * a[1u64] + t * b[1u64],
+        s * a[2u64] + t * b[2u64],
+    ]
+}
+
+pub fn len_sq(a: [f32; 3]) -> f32 {
+    return dot(a, a)
+}
+
+pub fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    return std.f32.sqrt(len_sq(sub(b, a)))
+}
+
+pub fn normalized(a: [f32; 3]) -> [f32; 3] {
+    let v: [f32; 3] = [a[0u64], a[1u64], a[2u64]]
+    normalize(mut v)
+    return v
+}
+
+pub fn is_zero(a: [f32; 3]) -> bool {
+    return a[0u64] == 0.0f32 && a[1u64] == 0.0f32 && a[2u64] == 0.0f32
+}
+
+pub fn safe_asin(x: f32) -> f32 {
+    if x <= -1.0f32 {
+        return -ba_core.FRAC_PI_2_F32
+    } else if x >= 1.0f32 {
+        return ba_core.FRAC_PI_2_F32
+    } else {
+        return std.f32.asin(x)
+    }
+}
+
+pub fn angle_normalized(a: [f32; 3], b: [f32; 3]) -> f32 {
+    if dot(a, b) >= 0.0f32 {
+        return 2.0f32 * safe_asin(dist(a, b) / 2.0f32)
+    } else {
+        return ba_core.PI_F32 - 2.0f32 * safe_asin(dist(a, mul(b, -1.0f32)) / 2.0f32)
+    }
+}
+
+pub fn angle(a: [f32; 3], b: [f32; 3]) -> f32 {
+    return angle_normalized(normalized(a), normalized(b))
+}
+
+pub fn nearly_parallel(a: [f32; 3], b: [f32; 3]) -> bool {
+    let ang = angle(a, b)
+    return std.f32.abs(ang) < EPSILON_ANG || std.f32.abs(ang - ba_core.PI_F32) < EPSILON_ANG
+}
+
+pub fn nearly_parallel_normalized(a: [f32; 3], b: [f32; 3]) -> bool {
+    let cos_eps = std.f32.cos(EPSILON_ANG)
+    return std.f32.abs(std.f32.abs(dot(a, b)) - 1.0f32) <= 1.0f32 - cos_eps
+}
+
+/// isect_line_line_v3: 0 for collinear lines, 1 for one point, 2 for the
+/// nearest points of skew lines.
+pub fn isect_line_line(v1: [f32; 3], v2: [f32; 3], v3: [f32; 3], v4: [f32; 3]) -> (u8, [f32; 3], [f32; 3]) {
+    let c = sub(v3, v1)
+    let a = sub(v2, v1)
+    let b = sub(v4, v3)
+    let ab = cross(a, b)
+    let d = dot(c, ab)
+    let div = dot(ab, ab)
+    if div == 0.0f32 {
+        return (0u8, [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+    }
+    if std.f32.abs(d) <= 0.000001f32 {
+        let cb = cross(c, b)
+        let i1 = add(v1, mul(a, dot(cb, ab) / div))
+        return (1u8, i1, i1)
+    }
+    let n = cross(a, b)
+    let t0 = sub(v1, v3)
+    let t = mul(n, dot(t0, n) / dot(n, n))
+    let v3t = add(v3, t)
+    let v4t = add(v4, t)
+    let c2 = sub(v3t, v1)
+    let b2 = sub(v4t, v3t)
+    let ab2 = cross(a, b2)
+    let cb2 = cross(c2, b2)
+    let i1 = add(v1, mul(a, dot(cb2, ab2) / dot(ab2, ab2)))
+    return (2u8, i1, sub(i1, t))
+}
+
+pub fn isect_line_plane(
+    l1: [f32; 3],
+    l2: [f32; 3],
+    plane_co: [f32; 3],
+    plane_no: [f32; 3],
+) -> Option<[f32; 3]> {
+    let u = sub(l2, l1)
+    let h = sub(l1, plane_co)
+    let d = dot(plane_no, u)
+    if std.f32.abs(d) > std.f32.EPSILON {
+        return .Some(madd(l1, u, -dot(plane_no, h) / d))
+    }
+    return .None
+}
+
+pub fn closest_to_line_segment(p: [f32; 3], l1: [f32; 3], l2: [f32; 3]) -> [f32; 3] {
+    let u = sub(l2, l1)
+    let lambda = dot(u, sub(p, l1)) / dot(u, u)
+    if lambda <= 0.0f32 {
+        return l1
+    } else if lambda >= 1.0f32 {
+        return l2
+    } else {
+        return madd(l1, u, lambda)
+    }
+}
+
+pub fn mul_m4_v3(m: [[f32; 4]; 4], v: [f32; 3]) -> [f32; 3] {
+    return [
+        v[0u64] * m[0u64][0u64] + v[1u64] * m[1u64][0u64] + m[2u64][0u64] * v[2u64] + m[3u64][0u64],
+        v[0u64] * m[0u64][1u64] + v[1u64] * m[1u64][1u64] + m[2u64][1u64] * v[2u64] + m[3u64][1u64],
+        v[0u64] * m[0u64][2u64] + v[1u64] * m[1u64][2u64] + m[2u64][2u64] * v[2u64] + m[3u64][2u64],
+    ]
+}
+
+priv fn solve_usable(x: f64) -> Option<f64> {
+    if x != 0.0f64 && std.f64.is_finite(x) {
+        return .Some(x)
+    }
+    return .None
+}
+
+/// Solve the symmetric system with diagonal `diag` and `off[i]` joining
+/// unknowns i and (i + 1) % n, in O(n). None when it is singular.
+pub fn solve_cyclic_tridiagonal(diag: [f64], off: [f64], move y: Vec<f64>) -> Option<Vec<f64>> {
+    let n = diag.len()
+    if n == 1u64 {
+        let den = match solve_usable(diag[0u64] + 2.0f64 * off[0u64]) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        let out = Vec.new<f64>()
+        out.push(y[0u64] / den)
+        return .Some(move out)
+    }
+    if n == 2u64 {
+        let b = off[0u64] + off[1u64]
+        let det = match solve_usable(diag[0u64] * diag[1u64] - b * b) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        let out = Vec.new<f64>()
+        out.push((y[0u64] * diag[1u64] - b * y[1u64]) / det)
+        out.push((diag[0u64] * y[1u64] - b * y[0u64]) / det)
+        return .Some(move out)
+    }
+    let corner = off[n - 1u64]
+    let gamma = match solve_usable(-diag[0u64]) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let d = Vec.filled<f64>(n, 0.0f64)
+    let zi = 0u64
+    while zi < n {
+        d[zi] = diag[zi]
+        zi += 1u64
+    }
+    let z = Vec.filled<f64>(n, 0.0f64)
+    if corner != 0.0f64 {
+        d[0u64] = d[0u64] - gamma
+        d[n - 1u64] = d[n - 1u64] - corner * corner / gamma
+        z[0u64] = gamma
+        z[n - 1u64] = corner
+    }
+    let upper = Vec.filled<f64>(n, 0.0f64)
+    let pivot0 = match solve_usable(d[0u64]) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    upper[0u64] = off[0u64] / pivot0
+    y[0u64] = y[0u64] / pivot0
+    z[0u64] = z[0u64] / pivot0
+    let pivot = pivot0
+    let k = 1u64
+    while k < n {
+        let lower = off[k - 1u64]
+        let cand = d[k] - lower * upper[k - 1u64]
+        pivot = match solve_usable(cand) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        if k + 1u64 < n {
+            upper[k] = off[k] / pivot
+        } else {
+            upper[k] = 0.0f64
+        }
+        y[k] = (y[k] - lower * y[k - 1u64]) / pivot
+        z[k] = (z[k] - lower * z[k - 1u64]) / pivot
+        k += 1u64
+    }
+    let kr = n - 1u64
+    while kr > 0u64 {
+        kr -= 1u64
+        y[kr] = y[kr] - upper[kr] * y[kr + 1u64]
+        z[kr] = z[kr] - upper[kr] * z[kr + 1u64]
+    }
+    if corner != 0.0f64 {
+        let scale = corner / gamma
+        let num = y[0u64] + scale * y[n - 1u64]
+        let den = match solve_usable(1.0f64 + z[0u64] + scale * z[n - 1u64]) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        let factor = num / den
+        let i = 0u64
+        while i < n {
+            y[i] = y[i] - factor * z[i]
+            i += 1u64
+        }
+    }
+    let i = 0u64
+    while i < n {
+        if !std.f64.is_finite(y[i]) {
+            return .None
+        }
+        i += 1u64
+    }
+    return .Some(move y)
+}
+
+pub fn Bevel.co(s: Bevel, v: u32) -> [f32; 3] {
+    return s.bm.verts.items[v.to_u64()].co
+}
+
+pub fn Bevel.vno(s: Bevel, v: u32) -> [f32; 3] {
+    return s.bm.verts.items[v.to_u64()].no
+}
+
+pub fn Bevel.fno(s: Bevel, f: u32) -> [f32; 3] {
+    return s.bm.faces.items[f.to_u64()].no
+}
+
+pub fn Bevel.ends(s: Bevel, e: u32) -> [u32; 2] {
+    return s.bm.edges.items[e.to_u64()].v
+}
+
+pub fn Bevel.other_co(s: Bevel, eh: u64, v: u32) -> [f32; 3] {
+    return s.co(s.bm.edge_other_vert(s.eh[eh].e, v))
+}
+
+pub fn Bevel.find_edge_half(s: Bevel, bv: u64, e: u32) -> u64 {
+    let first = s.bvs[bv].edges
+    let count = s.bvs[bv].edgecount
+    let i = first
+    let end = first + count
+    while i < end {
+        if s.eh[i].e == e {
+            return i
+        }
+        i += 1u64
+    }
+    return NONE
+}
+
+pub fn Bevel.find_other_end_edge_half(s: Bevel, eh: u64) -> Option<(u64, u64)> {
+    let ends = s.ends(s.eh[eh].e)
+    let v1 = ends[0u64]
+    let v2 = ends[1u64]
+    let keyv: u32 = if s.eh[eh].is_rev { v1 } else { v2 }
+    let bvo = match s.vert_hash.lookup(keyv) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    return .Some((s.find_edge_half(bvo, s.eh[eh].e), bvo))
+}
+
+pub fn Bevel.next_bev(s: Bevel, bv: u64, from: u64) -> u64 {
+    let start = if from == NONE {
+        s.bvs[bv].edges + s.bvs[bv].edgecount - 1u64
+    } else {
+        from
+    }
+    let e = start
+    loop {
+        if s.eh[e].is_bev {
+            return e
+        }
+        e = s.eh[e].next
+        if e == start {
+            return NONE
+        }
+    }
+}
+
+pub fn Bevel.add_new_bound_vert(mut bnd: Vec<BoundVert>, mut vm: VMesh, co: [f32; 3]) -> u64 {
+    let ans = bnd.len()
+    let prof = Profile {
+        super_r: PRO_LINE_R,
+        start: [0.0f32, 0.0f32, 0.0f32],
+        middle: [0.0f32, 0.0f32, 0.0f32],
+        end: [0.0f32, 0.0f32, 0.0f32],
+        plane_no: [0.0f32, 0.0f32, 0.0f32],
+        plane_co: [0.0f32, 0.0f32, 0.0f32],
+        proj_dir: [0.0f32, 0.0f32, 0.0f32],
+        prof_co: Vec.new<[f32; 3]>(),
+        prof_co_2: Vec.new<[f32; 3]>(),
+        special_params: false,
+    }
+    let b = BoundVert {
+        next: 0u64,
+        prev: 0u64,
+        co: co,
+        v: NIL,
+        efirst: NONE,
+        elast: NONE,
+        eon: NONE,
+        ebev: NONE,
+        index: 0u64,
+        sinratio: 1.0f32,
+        adjchain: NONE,
+        profile: prof,
+        any_seam: false,
+        visited: false,
+        is_arc_start: false,
+        is_patch_start: false,
+    }
+    if vm.boundstart == NONE {
+        b.index = 0u64
+        b.next = ans
+        b.prev = ans
+        vm.boundstart = ans
+        bnd.push(move b)
+    } else {
+        let tail = bnd[vm.boundstart].prev
+        b.index = bnd[tail].index + 1u64
+        b.prev = tail
+        b.next = vm.boundstart
+        bnd.push(move b)
+        bnd[tail].next = ans
+        bnd[vm.boundstart].prev = ans
+    }
+    vm.count += 1u64
+    return ans
+}
+
+pub fn Bevel.new_bound_vert(mut s: Bevel, bv: u64, co: [f32; 3]) -> u64 {
+    let ans = s.bnd.len()
+    let prof = Profile {
+        super_r: PRO_LINE_R,
+        start: [0.0f32, 0.0f32, 0.0f32],
+        middle: [0.0f32, 0.0f32, 0.0f32],
+        end: [0.0f32, 0.0f32, 0.0f32],
+        plane_no: [0.0f32, 0.0f32, 0.0f32],
+        plane_co: [0.0f32, 0.0f32, 0.0f32],
+        proj_dir: [0.0f32, 0.0f32, 0.0f32],
+        prof_co: Vec.new<[f32; 3]>(),
+        prof_co_2: Vec.new<[f32; 3]>(),
+        special_params: false,
+    }
+    let b = BoundVert {
+        next: 0u64,
+        prev: 0u64,
+        co: co,
+        v: NIL,
+        efirst: NONE,
+        elast: NONE,
+        eon: NONE,
+        ebev: NONE,
+        index: 0u64,
+        sinratio: 1.0f32,
+        adjchain: NONE,
+        profile: prof,
+        any_seam: false,
+        visited: false,
+        is_arc_start: false,
+        is_patch_start: false,
+    }
+    let boundstart = s.bvs[bv].vmesh.boundstart
+    if boundstart == NONE {
+        b.index = 0u64
+        b.next = ans
+        b.prev = ans
+        s.bvs[bv].vmesh.boundstart = ans
+        s.bnd.push(move b)
+    } else {
+        let tail = s.bnd[boundstart].prev
+        let tail_index = s.bnd[tail].index
+        b.index = tail_index + 1u64
+        b.prev = tail
+        b.next = boundstart
+        s.bnd.push(move b)
+        s.bnd[tail].next = ans
+        s.bnd[boundstart].prev = ans
+    }
+    s.bvs[bv].vmesh.count += 1u64
+    return ans
+}
+
+pub fn Bevel.slide_dist(s: Bevel, e: u64, v: u32, d_in: f32) -> [f32; 3] {
+    let dir = sub(s.co(v), s.other_co(e, v))
+    let len = normalize(mut dir)
+    let d = d_in
+    if d > len {
+        d = len - (50.0f64 * EPSILON_D).to_f32()
+    }
+    return madd(s.co(v), dir, -d)
+}
+
+pub fn Bevel.is_outside_edge(s: Bevel, e: u64, co: [f32; 3]) -> Option<u32> {
+    let ends = s.ends(s.eh[e].e)
+    let v1 = ends[0u64]
+    let v2 = ends[1u64]
+    let l1 = s.co(v1)
+    let u = sub(s.co(v2), l1)
+    let h = sub(co, l1)
+    let lenu = normalize(mut u)
+    let lambda = dot(u, h)
+    if lambda <= -EPSILON_BIG * lenu {
+        return .Some(v1)
+    } else if lambda >= (1.0f32 + EPSILON_BIG) * lenu {
+        return .Some(v2)
+    } else {
+        return .None
+    }
+}
+
+pub fn Bevel.edges_angle_kind(s: Bevel, e1: u64, e2: u64, v: u32) -> AngleKind {
+    let dir1 = normalized(sub(s.co(v), s.other_co(e1, v)))
+    let dir2 = normalized(sub(s.co(v), s.other_co(e2, v)))
+    if nearly_parallel_normalized(dir1, dir2) {
+        return .Straight
+    }
+    let c = normalized(cross(dir1, dir2))
+    let no = if s.eh[e1].fnext != NIL {
+        s.fno(s.eh[e1].fnext)
+    } else if s.eh[e2].fprev != NIL {
+        s.fno(s.eh[e2].fprev)
+    } else {
+        s.vno(v)
+    }
+    if dot(c, no) < 0.0f32 {
+        return .Larger
+    } else {
+        return .Smaller
+    }
+}
+
+pub fn Bevel.point_between_edges(s: Bevel, co: [f32; 3], v: u32, f: u32, e1: u64, e2: u64) -> bool {
+    let dir1 = normalized(sub(s.co(v), s.other_co(e1, v)))
+    let dir2 = normalized(sub(s.co(v), s.other_co(e2, v)))
+    let dirco = normalized(sub(s.co(v), co))
+    let ang11 = angle_normalized(dir1, dir2)
+    let ang1co = angle_normalized(dir1, dirco)
+    let fno = s.fno(f)
+    let ang11_final = if dot(cross(dir1, dir2), fno) < 0.0f32 {
+        ba_core.TAU_F32 - ang11
+    } else {
+        ang11
+    }
+    let ang1co_final = if dot(cross(dir1, dirco), fno) < 0.0f32 {
+        ba_core.TAU_F32 - ang1co
+    } else {
+        ang1co
+    }
+    return ang11_final - ang1co_final > -EPSILON_ANG
+}
+
+/// offset_meet: where the offset lines of e1 (right side) and e2 (left
+/// side) meet around v, e1 preceding e2 in CCW order.
+pub fn Bevel.offset_meet(
+    s: Bevel,
+    e1: u64,
+    e2: u64,
+    v: u32,
+    f_in: u32,
+    edges_between: bool,
+    e_in_plane: u64,
+) -> [f32; 3] {
+    let vco = s.co(v)
+    let dir1 = sub(vco, s.other_co(e1, v))
+    let dir2 = sub(s.other_co(e2, v), vco)
+    let dir1n = if edges_between {
+        sub(s.other_co(s.eh[e1].next, v), vco)
+    } else {
+        [0.0f32, 0.0f32, 0.0f32]
+    }
+    let dir2p = if edges_between {
+        sub(vco, s.other_co(s.eh[e2].prev, v))
+    } else {
+        [0.0f32, 0.0f32, 0.0f32]
+    }
+    let f = f_in
+    let ang = angle(dir1, dir2)
+    let off_r = s.eh[e1].offset_r
+    let off_l = s.eh[e2].offset_l
+    if ang < EPSILON_ANG {
+        let norm_v = if f != NIL {
+            s.fno(f)
+        } else {
+            let n = [0.0f32, 0.0f32, 0.0f32]
+            let fcount = 0u64
+            let eloop = e1
+            while eloop != e2 {
+                if s.eh[eloop].fnext != NIL {
+                    let fv = s.fno(s.eh[eloop].fnext)
+                    n[0u64] = n[0u64] + fv[0u64]
+                    n[1u64] = n[1u64] + fv[1u64]
+                    n[2u64] = n[2u64] + fv[2u64]
+                    fcount += 1u64
+                }
+                eloop = s.eh[eloop].next
+            }
+            if fcount == 0u64 {
+                s.vno(v)
+            } else {
+                mul(n, 1.0f32 / fcount.to_f32())
+            }
+        }
+        dir1 = add(dir1, dir2)
+        let norm_perp1 = normalized(cross(dir1, norm_v))
+        let d = std.f32.max(off_r, off_l) / std.f32.cos(ang / 2.0f32)
+        return madd(vco, norm_perp1, d)
+    }
+    if std.f32.abs(ang - ba_core.PI_F32) < EPSILON_ANG {
+        return s.slide_dist(e2, v, std.f32.max(off_r, off_l))
+    }
+    let norm_v1: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let norm_v2: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    if f != NIL && ang < SMALL_ANG {
+        norm_v1 = s.fno(f)
+        norm_v2 = norm_v1
+    } else if !edges_between {
+        let n0 = normalized(cross(dir2, dir1))
+        let nref = if f != NIL { s.fno(f) } else { s.vno(v) }
+        let n = if dot(n0, nref) < 0.0f32 { mul(n0, -1.0f32) } else { n0 }
+        norm_v1 = n
+        norm_v2 = n
+    } else {
+        let n1_0 = normalized(cross(dir1n, dir1))
+        let f1 = s.eh[e1].fnext
+        let nref1 = if f1 != NIL { s.fno(f1) } else { s.vno(v) }
+        let n1 = if dot(n1_0, nref1) < 0.0f32 { mul(n1_0, -1.0f32) } else { n1_0 }
+        let n2_0 = normalized(cross(dir2, dir2p))
+        let f2 = s.eh[e2].fprev
+        let nref2 = if f2 != NIL { s.fno(f2) } else { s.vno(v) }
+        let n2 = if dot(n2_0, nref2) < 0.0f32 { mul(n2_0, -1.0f32) } else { n2_0 }
+        norm_v1 = n1
+        norm_v2 = n2
+    }
+    let norm_perp1 = normalized(cross(dir1, norm_v1))
+    let norm_perp2 = normalized(cross(dir2, norm_v2))
+    let off1a = madd(vco, norm_perp1, off_r)
+    let off1b = add(off1a, dir1)
+    let off2a = madd(vco, norm_perp2, off_l)
+    let off2b = add(off2a, dir2)
+    let isect = isect_line_line(off1a, off1b, off2a, off2b)
+    let kind = isect.0
+    let meetco = isect.1
+    let isect2 = isect.2
+    if kind == 0u8 {
+        return off1a
+    }
+    if off_r == 0.0f32 {
+        if s.is_outside_edge(e1, meetco) is .Some(closer) {
+            meetco = s.co(closer)
+        }
+    }
+    if off_l == 0.0f32 {
+        if s.is_outside_edge(e2, meetco) is .Some(closer) {
+            meetco = s.co(closer)
+        }
+    }
+    if edges_between && off_r > 0.0f32 && off_l > 0.0f32 {
+        if kind == 2u8 {
+            meetco = mid(meetco, isect2)
+        }
+        let e = e1
+        while e != e2 {
+            let fnext = s.eh[e].fnext
+            let next = s.eh[e].next
+            if fnext == NIL {
+                e = next
+                continue
+            }
+            let no = s.fno(fnext)
+            let side = dot(meetco, no) - dot(no, vco)
+            let dropco = madd(meetco, no, -side)
+            if e_in_plane != NONE {
+                let a = angle(no, s.fno(s.eh[e_in_plane].fnext))
+                if std.f32.abs(a) < SMALL_ANG || std.f32.abs(a - ba_core.PI_F32) < SMALL_ANG {
+                    e = next
+                    continue
+                }
+            }
+            if s.point_between_edges(dropco, v, fnext, e, next) {
+                meetco = dropco
+                break
+            }
+            e = next
+        }
+    }
+    return meetco
+}
+
+/// offset_meet_edge: the meeting point on the zero-offset edge of the
+/// pair, with the angle from e1 to e2 seen from the vertex normal side.
+pub fn Bevel.offset_meet_edge(s: Bevel, e1: u64, e2: u64, v: u32) -> (bool, [f32; 3], f32) {
+    let vco = s.co(v)
+    let dir1 = normalized(sub(s.other_co(e1, v), vco))
+    let dir2 = normalized(sub(s.other_co(e2, v), vco))
+    let ang = angle_normalized(dir1, dir2)
+    if std.f32.abs(ang) < GOOD_ANGLE {
+        return (false, [0.0f32, 0.0f32, 0.0f32], 0.0f32)
+    }
+    if dot(cross(dir1, dir2), s.vno(v)) < 0.0f32 {
+        let ang2 = ba_core.TAU_F32 - ang
+        return (false, [0.0f32, 0.0f32, 0.0f32], ang2)
+    }
+    if std.f32.abs(ang - ba_core.PI_F32) < GOOD_ANGLE {
+        return (false, [0.0f32, 0.0f32, 0.0f32], ang)
+    }
+    let sinang = std.f32.sin(ang)
+    let meetco = if s.eh[e1].offset_r == 0.0f32 {
+        madd(vco, dir1, s.eh[e2].offset_l / sinang)
+    } else {
+        madd(vco, dir2, s.eh[e1].offset_r / sinang)
+    }
+    return (true, meetco, ang)
+}
+
+pub fn Bevel.good_offset_on_edge_between(s: Bevel, e1: u64, e2: u64, emid: u64, v: u32) -> bool {
+    if !s.offset_meet_edge(e1, emid, v).0 {
+        return false
+    }
+    return s.offset_meet_edge(emid, e2, v).0
+}
+
+pub fn Bevel.offset_on_edge_between(
+    s: Bevel,
+    e1: u64,
+    e2: u64,
+    emid: u64,
+    v: u32,
+) -> (bool, [f32; 3], f32) {
+    let r1 = s.offset_meet_edge(e1, emid, v)
+    let r2 = s.offset_meet_edge(emid, e2, v)
+    let ok1 = r1.0
+    let meet1 = r1.1
+    let ang1 = r1.2
+    let ok2 = r2.0
+    let meet2 = r2.1
+    let ang2 = r2.2
+    if ok1 && ok2 {
+        let r = if ang1 == 0.0f32 {
+            1.0f32
+        } else {
+            std.f32.sin(ang2) / std.f32.sin(ang1)
+        }
+        return (true, mid(meet1, meet2), r)
+    } else if ok1 {
+        return (false, meet1, 1.0f32)
+    } else if ok2 {
+        return (false, meet2, 1.0f32)
+    } else {
+        return (false, s.slide_dist(emid, v, s.eh[e1].offset_r), 1.0f32)
+    }
+}
+
+pub fn Bevel.offset_in_plane(s: Bevel, e: u64, plane_no: Option<[f32; 3]>, left: bool) -> [f32; 3] {
+    let eh_e = s.eh[e].e
+    let is_rev = s.eh[e].is_rev
+    let ends = s.ends(eh_e)
+    let v1 = ends[0u64]
+    let v2 = ends[1u64]
+    let v = if is_rev { v2 } else { v1 }
+    let dir = normalized(sub(s.other_co(e, v), s.co(v)))
+    let no: [f32; 3] = if plane_no is .Some(n) {
+        n
+    } else if std.f32.abs(dir[0u64]) < std.f32.abs(dir[1u64]) {
+        [1.0f32, 0.0f32, 0.0f32]
+    } else {
+        [0.0f32, 1.0f32, 0.0f32]
+    }
+    let fdir = normalized(if left { cross(dir, no) } else { cross(no, dir) })
+    let off = if left { s.eh[e].offset_l } else { s.eh[e].offset_r }
+    return madd(s.co(v), fdir, off)
+}
+
+pub fn Bevel.project_to_edge(s: Bevel, e: u32, co_a: [f32; 3], co_b: [f32; 3]) -> [f32; 3] {
+    let ends = s.ends(e)
+    let v1 = ends[0u64]
+    let v2 = ends[1u64]
+    let isect = isect_line_line(s.co(v1), s.co(v2), co_a, co_b)
+    if isect.0 == 0u8 {
+        return s.co(v1)
+    } else {
+        return isect.1
+    }
+}
+
+pub fn Bevel.eh_on_plane(s: Bevel, e: u64) -> bool {
+    let fprev = s.eh[e].fprev
+    let fnext = s.eh[e].fnext
+    if fprev != NIL && fnext != NIL {
+        let d = dot(s.fno(fprev), s.fno(fnext))
+        return std.f32.abs(d + 1.0f32) <= EPSILON_BIG || std.f32.abs(d - 1.0f32) <= EPSILON_BIG
+    }
+    return false
+}
+
+pub fn Bevel.set_bound_vert_seams(mut s: Bevel, bv: u64) {
+    s.bvs[bv].any_seam = false
+    let start = s.bvs[bv].vmesh.boundstart
+    let v = start
+    loop {
+        let any = false
+        let e = s.bnd[v].efirst
+        while e != NONE {
+            if s.eh[e].is_seam {
+                any = true
+            }
+            if e == s.bnd[v].elast {
+                break
+            }
+            e = s.eh[e].next
+        }
+        s.bnd[v].any_seam = any
+        let cur_any = s.bvs[bv].any_seam
+        s.bvs[bv].any_seam = cur_any || any
+        v = s.bnd[v].next
+        if v == start {
+            break
+        }
+    }
+}
+
+pub fn Bevel.place(mut s: Bevel, bv: u64, construct: bool, existing: u64, co: [f32; 3]) -> u64 {
+    if construct {
+        return s.new_bound_vert(bv, co)
+    } else {
+        s.bnd[existing].co = co
+        return existing
+    }
+}
+
+pub fn Bevel.build_boundary_terminal_edge(mut s: Bevel, bv: u64, efirst: u64, construct: bool) {
+    let v = s.bvs[bv].v
+    let e = efirst
+    if s.bvs[bv].edgecount == 2u64 {
+        let a = s.eh[e].fprev
+        let b = s.eh[e].fnext
+        let no: Option<[f32; 3]> = if a != NIL {
+            .Some(s.fno(a))
+        } else if b != NIL {
+            .Some(s.fno(b))
+        } else {
+            .None
+        }
+        let co = s.offset_in_plane(e, no, true)
+        let existing = s.eh[e].leftv
+        let bnd = s.place(bv, construct, existing, co)
+        if construct {
+            s.bnd[bnd].efirst = e
+            s.bnd[bnd].elast = e
+            s.bnd[bnd].ebev = e
+            s.eh[e].leftv = bnd
+        }
+        let a2 = s.eh[e].fnext
+        let b2 = s.eh[e].fprev
+        let no2: Option<[f32; 3]> = if a2 != NIL {
+            .Some(s.fno(a2))
+        } else if b2 != NIL {
+            .Some(s.fno(b2))
+        } else {
+            .None
+        }
+        let co2 = s.offset_in_plane(e, no2, false)
+        let existing2 = s.eh[e].rightv
+        let bnd2 = s.place(bv, construct, existing2, co2)
+        if construct {
+            s.bnd[bnd2].efirst = e
+            s.bnd[bnd2].elast = e
+            s.bnd[bnd2].ebev = e
+            s.eh[e].rightv = bnd2
+        }
+        let next = s.eh[e].next
+        let off_l = s.eh[e].offset_l
+        let co3 = s.slide_dist(next, v, off_l)
+        let existing3 = s.eh[next].leftv
+        let bnd3 = s.place(bv, construct, existing3, co3)
+        if construct {
+            s.bnd[bnd3].efirst = next
+            s.bnd[bnd3].elast = next
+            s.eh[next].leftv = bnd3
+            s.eh[next].rightv = bnd3
+            s.set_bound_vert_seams(bv)
+        }
+    } else {
+        let prev = s.eh[e].prev
+        let fprev_e = s.eh[e].fprev
+        let co = s.offset_meet(prev, e, v, fprev_e, false, NONE)
+        let existing = s.eh[e].leftv
+        let bnd = s.place(bv, construct, existing, co)
+        if construct {
+            s.bnd[bnd].efirst = prev
+            s.bnd[bnd].elast = e
+            s.bnd[bnd].ebev = e
+            s.eh[e].leftv = bnd
+            s.eh[prev].leftv = bnd
+            s.eh[prev].rightv = bnd
+        }
+        e = s.eh[e].next
+        let prev2 = s.eh[e].prev
+        let fprev2 = s.eh[e].fprev
+        let co2 = s.offset_meet(prev2, e, v, fprev2, false, NONE)
+        let existing2 = s.eh[e].leftv
+        let bnd2 = s.place(bv, construct, existing2, co2)
+        if construct {
+            s.bnd[bnd2].efirst = prev2
+            s.bnd[bnd2].elast = e
+            s.eh[e].leftv = bnd2
+            s.eh[e].rightv = bnd2
+            s.eh[prev2].rightv = bnd2
+        }
+        let d0 = s.eh[efirst].offset_l_spec
+        let d = if s.p.profile < 0.25f32 {
+            d0 * std.f32.sqrt(2.0f32)
+        } else {
+            d0
+        }
+        e = s.eh[e].next
+        while s.eh[e].next != efirst {
+            let co3 = s.slide_dist(e, v, d)
+            let existing3 = s.eh[e].leftv
+            let bnd3 = s.place(bv, construct, existing3, co3)
+            if construct {
+                s.bnd[bnd3].efirst = e
+                s.bnd[bnd3].elast = e
+                s.eh[e].leftv = bnd3
+                s.eh[e].rightv = bnd3
+            }
+            e = s.eh[e].next
+        }
+    }
+    if s.bvs[bv].edgecount >= 3u64 {
+        let bndv = s.bvs[bv].vmesh.boundstart
+        s.set_profile_params(bv, bndv)
+        s.move_profile_plane(bndv, v)
+    }
+    if construct {
+        s.set_bound_vert_seams(bv)
+        let count = s.bvs[bv].vmesh.count
+        let edgecount = s.bvs[bv].edgecount
+        let kind = if count == 2u64 && edgecount == 3u64 {
+            MeshKind.None
+        } else if count == 3u64 {
+            MeshKind.TriFan
+        } else {
+            MeshKind.Poly
+        }
+        s.bvs[bv].vmesh.kind = kind
+    }
+}
+
+pub fn Bevel.adjust_miter_coords(mut s: Bevel, bv: u64, emiter: u64) {
+    let v1 = s.eh[emiter].rightv
+    let v3 = if s.p.miter_outer == Miter.Patch {
+        s.bnd[s.bnd[v1].next].next
+    } else {
+        s.bnd[v1].next
+    }
+    let v1prev = s.bnd[v1].prev
+    let v3next = s.bnd[v3].next
+    let co2 = s.bnd[v1].co
+    if s.bnd[v1].is_arc_start {
+        s.bnd[v1].profile.middle = co2
+    }
+    let v = s.bvs[bv].v
+    let edge_dir = normalized(sub(s.co(v), s.other_co(emiter, v)))
+    let d = s.p.offset / (s.p.seg.to_f32() / 2.0f32)
+    let line_p = madd(co2, edge_dir, d)
+    let bnd_prev_co = s.bnd[v1prev].co
+    let co1 = match isect_line_plane(co2, line_p, bnd_prev_co, edge_dir) {
+        .Some(x) => x,
+        .None => line_p,
+    }
+    s.bnd[v1].co = co1
+    let emiter_other = s.bnd[v3].elast
+    let edge_dir2 = normalized(sub(s.co(v), s.other_co(emiter_other, v)))
+    let line_p2 = madd(co2, edge_dir2, d)
+    let bnd_next_co = s.bnd[v3next].co
+    let co3 = match isect_line_plane(co2, line_p2, bnd_next_co, edge_dir2) {
+        .Some(x) => x,
+        .None => [0.0f32, 0.0f32, 0.0f32],
+    }
+    s.bnd[v3].co = co3
+}
+
+pub fn Bevel.adjust_miter_inner_coords(mut s: Bevel, bv: u64, emiter: u64) {
+    let vstart = s.bvs[bv].vmesh.boundstart
+    let bmv = s.bvs[bv].v
+    let v = vstart
+    loop {
+        if s.bnd[v].is_arc_start {
+            let v3 = s.bnd[v].next
+            let e = s.bnd[v].efirst
+            if e != emiter {
+                let co = s.bnd[v].co
+                let dir = normalized(sub(s.other_co(e, bmv), s.co(bmv)))
+                let spread = s.p.spread
+                s.bnd[v].co = madd(co, dir, spread)
+                let e2 = s.bnd[v3].elast
+                let dir2 = normalized(sub(s.other_co(e2, bmv), s.co(bmv)))
+                s.bnd[v3].co = madd(co, dir2, spread)
+            }
+            v = s.bnd[v3].next
+        } else {
+            v = s.bnd[v].next
+        }
+        if v == vstart {
+            break
+        }
+    }
+}
+
+/// build_boundary_vertex_only: one BoundVert per incident edge along that
+/// edge at distance `offset` (scaled by per-vertex weight when present).
+pub fn Bevel.build_boundary_vertex_only(mut s: Bevel, bv: u64, construct: bool) {
+    let v = s.bvs[bv].v
+    let vco = s.co(v)
+    let weight: f32 = 1.0f32
+    if s.extra.vert_weights is .Some(w) {
+        if v.to_u64() < w.len() {
+            weight = w[v.to_u64()]
+        }
+    }
+    let offset = s.p.offset * weight
+    let first = s.bvs[bv].edges
+    let count = s.bvs[bv].edgecount
+    let i = 0u64
+    while i < count {
+        let e = first + i
+        let other = s.other_co(e, v)
+        let dir = normalized(sub(other, vco))
+        let co = madd(vco, dir, offset)
+        if construct {
+            let bndv = s.new_bound_vert(bv, co)
+            s.bnd[bndv].efirst = e
+            s.bnd[bndv].elast = e
+            s.bnd[bndv].eon = e
+            s.bnd[bndv].ebev = NONE
+            s.eh[e].leftv = bndv
+            s.eh[e].rightv = bndv
+        } else {
+            let bndv = s.eh[e].leftv
+            if bndv != NONE {
+                s.bnd[bndv].co = co
+            }
+        }
+        i += 1u64
+    }
+    if construct {
+        s.set_boundvert_indices(bv)
+        let vcount = s.bvs[bv].vmesh.count
+        let vseg = s.bvs[bv].vmesh.seg
+        let kind = if vcount <= 2u64 {
+            MeshKind.None
+        } else if vseg == 1u64 {
+            MeshKind.Poly
+        } else {
+            MeshKind.Adj
+        }
+        s.bvs[bv].vmesh.kind = kind
+    }
+}
+
+pub fn Bevel.set_boundvert_indices(mut s: Bevel, bv: u64) {
+    let start = s.bvs[bv].vmesh.boundstart
+    if start == NONE {
+        return
+    }
+    let cur = start
+    let idx = 0u64
+    loop {
+        s.bnd[cur].index = idx
+        idx += 1u64
+        cur = s.bnd[cur].next
+        if cur == start {
+            break
+        }
+    }
+}
+
+/// build_boundary: the cyclic BoundVert list around one beveled vertex.
+pub fn Bevel.build_boundary(mut s: Bevel, bv: u64, construct: bool) {
+    if s.bvs[bv].edgecount <= 1u64 {
+        return
+    }
+    if s.extra.affect_vertices {
+        s.build_boundary_vertex_only(bv, construct)
+        return
+    }
+    let v = s.bvs[bv].v
+    let efirst = s.next_bev(bv, NONE)
+    if s.bvs[bv].selcount == 1u64 {
+        s.build_boundary_terminal_edge(bv, efirst, construct)
+        return
+    }
+    let miter_outer = if s.bvs[bv].selcount >= 3u64 {
+        s.p.miter_outer
+    } else {
+        Miter.Sharp
+    }
+    let miter_inner = s.p.miter_inner
+    let emiter = NONE
+    let e = efirst
+    loop {
+        let eon = NONE
+        let in_plane = 0u64
+        let not_in_plane = 0u64
+        let enip = NONE
+        let eip = NONE
+        let e2 = s.eh[e].next
+        while !s.eh[e2].is_bev {
+            if s.eh_on_plane(e2) {
+                in_plane += 1u64
+                eip = e2
+            } else {
+                not_in_plane += 1u64
+                enip = e2
+            }
+            e2 = s.eh[e2].next
+        }
+        let r: f32 = 0.0f32
+        let fnext = s.eh[e].fnext
+        let co: [f32; 3] = if in_plane == 0u64 && not_in_plane == 0u64 {
+            s.offset_meet(e, e2, v, fnext, false, NONE)
+        } else if not_in_plane > 0u64 {
+            if s.p.loop_slide && not_in_plane == 1u64 && s.good_offset_on_edge_between(e, e2, enip, v) {
+                let t = s.offset_on_edge_between(e, e2, enip, v)
+                if t.0 {
+                    eon = enip
+                    r = t.2
+                }
+                t.1
+            } else {
+                s.offset_meet(e, e2, v, NIL, true, eip)
+            }
+        } else if s.p.loop_slide && in_plane == 1u64 && s.good_offset_on_edge_between(e, e2, eip, v) {
+            let t = s.offset_on_edge_between(e, e2, eip, v)
+            if t.0 {
+                eon = eip
+                r = t.2
+            }
+            t.1
+        } else {
+            s.offset_meet(e, e2, v, fnext, false, NONE)
+        }
+        let ang_kind = s.edges_angle_kind(e, e2, v)
+        let special = (miter_outer != Miter.Sharp && emiter == NONE && ang_kind == AngleKind.Larger)
+            || (miter_inner != Miter.Sharp && ang_kind == AngleKind.Smaller)
+        let patch = ang_kind == AngleKind.Larger && miter_outer == Miter.Patch
+        if construct {
+            let bndv = s.new_bound_vert(bv, co)
+            s.bnd[bndv].efirst = e
+            s.bnd[bndv].elast = e2
+            s.bnd[bndv].ebev = e2
+            s.bnd[bndv].eon = eon
+            if eon != NONE {
+                s.bnd[bndv].sinratio = r
+            }
+            s.eh[e].rightv = bndv
+            s.eh[e2].leftv = bndv
+            let e3 = s.eh[e].next
+            while e3 != e2 {
+                s.eh[e3].leftv = bndv
+                s.eh[e3].rightv = bndv
+                e3 = s.eh[e3].next
+            }
+            if special {
+                if ang_kind == AngleKind.Larger {
+                    emiter = e
+                }
+                let v1 = bndv
+                s.bnd[v1].ebev = NONE
+                let v2 = if patch {
+                    s.new_bound_vert(bv, co)
+                } else {
+                    NONE
+                }
+                let v3 = s.new_bound_vert(bv, co)
+                s.bnd[v3].ebev = e2
+                s.bnd[v3].efirst = e2
+                s.bnd[v3].elast = e2
+                s.bnd[v3].eon = NONE
+                s.eh[e2].leftv = v3
+                if patch {
+                    s.bnd[v1].is_patch_start = true
+                    let v1_eon = s.bnd[v1].eon
+                    let v1_sinratio = s.bnd[v1].sinratio
+                    s.bnd[v2].eon = v1_eon
+                    s.bnd[v2].sinratio = v1_sinratio
+                    s.bnd[v2].ebev = NONE
+                    s.bnd[v1].eon = NONE
+                    s.bnd[v1].sinratio = 1.0f32
+                    s.bnd[v1].elast = e
+                    if s.eh[e].next == e2 {
+                        s.bnd[v2].efirst = NONE
+                        s.bnd[v2].elast = NONE
+                    } else {
+                        let enext = s.eh[e].next
+                        s.bnd[v2].efirst = enext
+                        let e3b = enext
+                        while e3b != e2 {
+                            s.eh[e3b].leftv = v2
+                            s.eh[e3b].rightv = v2
+                            s.bnd[v2].elast = e3b
+                            e3b = s.eh[e3b].next
+                        }
+                    }
+                } else {
+                    s.bnd[v1].is_arc_start = true
+                    s.bnd[v1].profile.middle = co
+                    if s.eh[e].next == e2 {
+                        let efirst_v1 = s.bnd[v1].efirst
+                        s.bnd[v1].elast = efirst_v1
+                    } else {
+                        let between = in_plane + not_in_plane
+                        let bet2 = between / 2u64
+                        let betodd = between % 2u64 == 1u64
+                        let i = 0u64
+                        let e3c = s.eh[e].next
+                        while e3c != e2 {
+                            s.bnd[v1].elast = e3c
+                            let pseg = s.p.seg
+                            let pidx = if i < bet2 {
+                                0u64
+                            } else if betodd && i == bet2 {
+                                pseg / 2u64
+                            } else {
+                                pseg
+                            }
+                            s.eh[e3c].profile_index = pidx
+                            i += 1u64
+                            e3c = s.eh[e3c].next
+                        }
+                    }
+                }
+            }
+        } else if special {
+            if ang_kind == AngleKind.Larger {
+                emiter = e
+            }
+            let v1 = s.eh[e].rightv
+            let v2 = if patch {
+                s.bnd[v1].next
+            } else {
+                NONE
+            }
+            let v3 = if patch {
+                s.bnd[v2].next
+            } else {
+                s.bnd[v1].next
+            }
+            s.bnd[v1].co = co
+            if v2 != NONE {
+                s.bnd[v2].co = co
+            }
+            s.bnd[v3].co = co
+        } else {
+            let rightv = s.eh[e].rightv
+            s.bnd[rightv].co = co
+        }
+        e = e2
+        if e == efirst {
+            break
+        }
+    }
+    if miter_inner != Miter.Sharp {
+        s.adjust_miter_inner_coords(bv, emiter)
+    }
+    if emiter != NONE {
+        s.adjust_miter_coords(bv, emiter)
+    }
+    if construct {
+        s.set_bound_vert_seams(bv)
+        let seg = s.eh[efirst].seg
+        let vcount = s.bvs[bv].vmesh.count
+        let kind = if vcount == 2u64 {
+            MeshKind.None
+        } else if seg == 1u64 {
+            MeshKind.Poly
+        } else {
+            MeshKind.Adj
+        }
+        s.bvs[bv].vmesh.kind = kind
+    }
+}
+
+/// adjust_the_cycle_or_chain: least squares over one chain or cycle of
+/// on-edge BoundVerts, even widths against (weighted) the spec widths.
+pub fn Bevel.adjust_the_cycle_or_chain(mut s: Bevel, vstart: u64, iscycle: bool) {
+    let chain = Vec.new<u64>()
+    let v = vstart
+    loop {
+        chain.push(v)
+        v = s.bnd[v].adjchain
+        if v == NONE || v == vstart {
+            break
+        }
+    }
+    let np = chain.len()
+    let weight2 = MATCH_SPEC_WEIGHT * MATCH_SPEC_WEIGHT
+    let diag = Vec.filled<f64>(np, 0.0f64)
+    let off = Vec.filled<f64>(np, 0.0f64)
+    let rhs = Vec.filled<f64>(np, 0.0f64)
+    let i = 0u64
+    while i < np {
+        if !(iscycle || i < np - 1u64) {
+            i += 1u64
+            continue
+        }
+        let vv = chain[i]
+        let j = (i + 1u64) % np
+        let next = s.bnd[vv].adjchain
+        let ratio = s.bnd[next].sinratio.to_f64()
+        let c = if iscycle || j < np - 1u64 {
+            ratio
+        } else {
+            1.0f64
+        }
+        diag[i] = diag[i] + 1.0f64 + weight2
+        diag[j] = diag[j] + c * c + weight2 * ratio * ratio
+        off[i] = off[i] - c
+        let efirst_v = s.bnd[vv].efirst
+        let elast_next = s.bnd[next].elast
+        rhs[i] = rhs[i] + weight2 * s.eh[efirst_v].offset_r.to_f64()
+        rhs[j] = rhs[j] + weight2 * ratio * s.eh[elast_next].offset_l.to_f64()
+        i += 1u64
+    }
+    let .Some(x) = solve_cyclic_tridiagonal(diag.view_of(), off.view_of(), move rhs) else {
+        return
+    }
+    let i = 0u64
+    while i < np {
+        let vv = chain[i]
+        let val = x[i]
+        let eleft = s.bnd[vv].elast
+        if iscycle || i < np - 1u64 {
+            let eright = s.bnd[vv].efirst
+            s.eh[eright].offset_r = val.to_f32()
+            if iscycle || vv != vstart {
+                let sinratio = s.bnd[vv].sinratio.to_f64()
+                s.eh[eleft].offset_l = (sinratio * val).to_f32()
+            }
+        } else {
+            s.eh[eleft].offset_l = val.to_f32()
+        }
+        i += 1u64
+    }
+}
+
+/// adjust_offsets: even out widths along chains and cycles of BoundVerts
+/// that slid onto an in-between edge, then rebuild every boundary.
+pub fn Bevel.adjust_offsets(mut s: Bevel) {
+    for slot in 0..s.bm.verts.len() {
+        if !s.bm.verts.alive[slot] || !s.bm.verts.items[slot].tag {
+            continue
+        }
+        let bv = match s.vert_hash.lookup(slot.to_u32()) {
+            .Some(x) => x,
+            .None => continue,
+        }
+        let boundstart = s.bvs[bv].vmesh.boundstart
+        if boundstart == NONE {
+            continue
+        }
+        let vanchor = boundstart
+        loop {
+            if !s.bnd[vanchor].visited && s.bnd[vanchor].eon != NONE {
+                let v = vanchor
+                let vchainstart = vanchor
+                let vchainend = vanchor
+                let iscycle = false
+                let chainlen = 1u64
+                while s.bnd[v].eon != NONE && !s.bnd[v].visited && !iscycle {
+                    s.bnd[v].visited = true
+                    if s.bnd[v].efirst == NONE {
+                        break
+                    }
+                    let efirst_v = s.bnd[v].efirst
+                    let pair_opt = s.find_other_end_edge_half(efirst_v)
+                    if pair_opt is .None {
+                        break
+                    }
+                    let pair = match pair_opt {
+                        .Some(x) => x,
+                        .None => break,
+                    }
+                    let enext = pair.0
+                    let vnext = s.eh[enext].leftv
+                    s.bnd[v].adjchain = vnext
+                    vchainend = vnext
+                    chainlen += 1u64
+                    if s.bnd[vnext].visited {
+                        if vnext != vchainstart {
+                            break
+                        }
+                        s.adjust_the_cycle_or_chain(vchainstart, true)
+                        iscycle = true
+                    }
+                    v = vnext
+                }
+                if !iscycle {
+                    s.bnd[v].adjchain = NONE
+                    v = vchainstart
+                    loop {
+                        s.bnd[v].visited = true
+                        if s.bnd[v].elast == NONE {
+                            break
+                        }
+                        let elast_v = s.bnd[v].elast
+                        let pair_opt = s.find_other_end_edge_half(elast_v)
+                        if pair_opt is .None {
+                            break
+                        }
+                        let pair = match pair_opt {
+                            .Some(x) => x,
+                            .None => break,
+                        }
+                        let enext = pair.0
+                        let vnext = s.eh[enext].rightv
+                        s.bnd[vnext].adjchain = v
+                        chainlen += 1u64
+                        vchainstart = vnext
+                        v = vnext
+                        if s.bnd[v].visited || s.bnd[v].eon == NONE {
+                            break
+                        }
+                    }
+                    if chainlen >= 3u64 && s.bnd[vchainstart].eon == NONE && s.bnd[vchainend].eon == NONE {
+                        s.adjust_the_cycle_or_chain(vchainstart, false)
+                    }
+                }
+            }
+            vanchor = s.bnd[vanchor].next
+            if vanchor == boundstart {
+                break
+            }
+        }
+    }
+    for slot in 0..s.bm.verts.len() {
+        if s.bm.verts.alive[slot] && s.bm.verts.items[slot].tag {
+            match s.vert_hash.lookup(slot.to_u32()) {
+                .Some(bv) => s.build_boundary(bv, false),
+                .None => {}
+            }
+        }
+    }
+}

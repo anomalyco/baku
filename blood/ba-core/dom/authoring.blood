@@ -1,0 +1,2251 @@
+//! Authoring operations on `NativeEngine`: timeline markers, shape keys, hair curves,
+//! empty vertex groups, world & compositor default trees, active node selection,
+//! object bounds/raycast, dirty image tracking/scaling, datablock copy and orphan purge.
+
+namespace ba_core.dom
+
+priv fn dau_write_f32_bytes(endian: ba_blend.Endian, floats: [f32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(floats.len() * 4u64)
+    let i: u64 = 0u64
+    while i < floats.len() {
+        let bits = std.f32.to_bits(floats[i])
+        match endian {
+            .Little => out.push_u32_le(bits)
+            .Big => out.push_u32_be(bits)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn dau_write_i32_bytes(endian: ba_blend.Endian, ints: [i32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(ints.len() * 4u64)
+    let i: u64 = 0u64
+    while i < ints.len() {
+        let bits = ints[i].to_u32()
+        match endian {
+            .Little => out.push_u32_le(bits)
+            .Big => out.push_u32_be(bits)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn dau_read_f32s(endian: ba_blend.Endian, bytes: [u8]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(bytes.len() / 4u64)
+    let i: u64 = 0u64
+    while i + 4u64 <= bytes.len() {
+        let bits = match endian {
+            .Little => std.bytes.load_u32_le(bytes, i)
+            .Big => std.bytes.load_u32_be(bytes, i)
+        }
+        out.push(std.f32.from_bits(bits))
+        i += 4u64
+    }
+    out
+}
+
+priv fn dau_read_uint_slice(endian: ba_blend.Endian, src: [u8]) -> u64 {
+    if src.len() == 4u64 {
+        return match endian {
+            .Little => std.bytes.load_u32_le(src, 0u64).to_u64()
+            .Big => std.bytes.load_u32_be(src, 0u64).to_u64()
+        }
+    }
+    if src.len() == 8u64 {
+        return match endian {
+            .Little => std.bytes.load_u64_le(src, 0u64)
+            .Big => std.bytes.load_u64_be(src, 0u64)
+        }
+    }
+    0u64
+}
+
+priv fn dau_read_uint_at(endian: ba_blend.Endian, src: [u8], at: u64, width: u64) -> u64 {
+    if at > src.len() || width > src.len() - at {
+        return 0u64
+    }
+    return dau_read_uint_slice(endian, src[at..at + width])
+}
+
+priv fn dau_write_uint_slice(endian: ba_blend.Endian, mut dst: [u8], value: u64) -> Result<(), ShimError> {
+    let n = dst.len()
+    if n == 0u64 || n > 8u64 || (n < 8u64 && value >= (1u64 << (8u64 * n))) {
+        return .Err(ShimError.range("value does not fit SDNA field"))
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let shift: u64 = match endian {
+            .Little => i * 8u64
+            .Big => (n - 1u64 - i) * 8u64
+        }
+        dst[i] = ((value >> shift) & 0xffu64).to_u8()
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn dau_write_array_elem_uint(
+    mut e: Edit,
+    key: Key,
+    ty: str,
+    index: u64,
+    field: str,
+    value: u64,
+) -> Result<(), ShimError> {
+    let dna = e.owned.dna
+    let sdna_opt = dna.find(ty)
+    let sdna = match sdna_opt {
+        .Some(v) => v
+        .None => return .Err(ShimError.unsupported("missing SDNA type ${ty}"))
+    }
+    let stride_opt = dna.structure(sdna)
+    let stride = match stride_opt {
+        .Some(st) => st.size
+        .None => return .Err(ShimError.unsupported("missing SDNA struct ${ty}"))
+    }
+    let f_opt = dna.field(sdna, field)
+    let f = match f_opt {
+        .Some(v) => v
+        .None => return .Err(ShimError.missing("missing ${ty}.${field}"))
+    }
+    let offset = f.offset
+    let size = f.size
+    let endian = e.owned.header.endian
+    let start_opt = ba_core.checked_mul_u64(index, stride)
+    let start = match start_opt {
+        .Some(v) => v
+        .None => return .Err(ShimError.range("struct array offset overflow"))
+    }
+    let at_opt = ba_core.checked_add_u64(start, offset)
+    let at = match at_opt {
+        .Some(v) => v
+        .None => return .Err(ShimError.range("struct array offset overflow"))
+    }
+    let end_opt = ba_core.checked_add_u64(at, size)
+    let end = match end_opt {
+        .Some(v) => v
+        .None => return .Err(ShimError.range("struct array offset overflow"))
+    }
+    let dst = e.bytes_mut(key)?
+    if end > dst.len() {
+        return .Err(ShimError.range("struct array field outside block"))
+    }
+    return dau_write_uint_slice(endian, mut dst[at..end], value)
+}
+
+priv fn dau_all_finite(xs: [f32]) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if !std.f32.is_finite(xs[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn dau_points_finite(points: [[f32; 3]]) -> bool {
+    let i: u64 = 0u64
+    while i < points.len() {
+        let p = points[i]
+        if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn dau_name_in_list(existing: [str], name: str) -> bool {
+    let i: u64 = 0u64
+    while i < existing.len() {
+        if existing[i] == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn dau_all_ascii_digits(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn dau_unique_child_name_in(base: str, max_len: u64, existing: [str]) -> str {
+    let trimmed: str = if base.len() > max_len {
+        let end = max_len
+        while end > 0u64 && !std.text.is_char_boundary(base, end) {
+            end -= 1u64
+        }
+        base[0u64..end].clone()
+    } else {
+        base.clone()
+    }
+    if !dau_name_in_list(existing, trimmed) {
+        return trimmed
+    }
+    let stem: str = match ba_core.str_rsplit_once(trimmed, ".") {
+        .Some(parts) => {
+            if !parts.1.is_empty() && dau_all_ascii_digits(parts.1) {
+                parts.0
+            } else {
+                trimmed.clone()
+            }
+        }
+        .None => trimmed.clone()
+    }
+    let n: u64 = 1u64
+    while n < 100000u64 {
+        let suffix = "."
+        std.text.push_u64_pad_start(mut suffix, n, 3u64, std.text.Char(48u32))
+        let keep = max_len.saturating_sub(suffix.len())
+        let end = stem.len()
+        if keep < end {
+            end = keep
+        }
+        while end > 0u64 && !std.text.is_char_boundary(stem, end) {
+            end -= 1u64
+        }
+        let prefix: str = stem[0u64..end].clone()
+        let cand: str = "${prefix}${suffix}"
+        if !dau_name_in_list(existing, cand) {
+            return cand
+        }
+        n += 1u64
+    }
+    trimmed
+}
+
+priv fn dau_shape_mix_points(mut points: Vec<[f32; 3]>, sk: ba_blend.ShapeKeys) {
+    if sk.blocks.is_empty() {
+        return
+    }
+    if sk.blocks[0u64].positions.len() != points.len() {
+        return
+    }
+    let i: u64 = 0u64
+    while i < points.len() {
+        points[i] = sk.blocks[0u64].positions[i]
+        i += 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < sk.blocks.len() {
+        if bi != 0u64 {
+            let muted = sk.blocks[bi].muted
+            let val = sk.blocks[bi].value
+            if !muted && val != 0.0f32 {
+                let rel_idx = sk.blocks.len() - 1u64
+                let blk_rel = sk.blocks[bi].relative
+                if blk_rel < rel_idx {
+                    rel_idx = blk_rel
+                }
+                let blk_len = sk.blocks[bi].positions.len()
+                let rel_len = sk.blocks[rel_idx].positions.len()
+                if blk_len == points.len() && rel_len == points.len() {
+                    let j: u64 = 0u64
+                    while j < points.len() {
+                        let px = points[j]
+                        let bp = sk.blocks[bi].positions[j]
+                        let rp = sk.blocks[rel_idx].positions[j]
+                        points[j] = [
+                            px[0u64] + val * (bp[0u64] - rp[0u64]),
+                            px[1u64] + val * (bp[1u64] - rp[1u64]),
+                            px[2u64] + val * (bp[2u64] - rp[2u64]),
+                        ]
+                        j += 1u64
+                    }
+                }
+            }
+        }
+        bi += 1u64
+    }
+}
+
+priv fn dau_object_local_positions(mut eng: NativeEngine, object: Handle, evaluated: bool) -> Result<Vec<[f32; 3]>, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if eng.value(object)?.ty_str() != "Object" {
+        return .Err(ShimError.invalid("expected an Object"))
+    }
+    if evaluated {
+        let ob_name = eng.value(object)?.id_name()
+        match eng.evaluated_mesh_named(ob_name) {
+            .Ok(mesh) => return .Ok(mesh.positions)
+            .Err(_err) => {}
+        }
+    }
+    let mesh_old_opt: Option<u64> = match eng.value(object)?.follow("data") {
+        .Some(data) => {
+            if data.ty == "Mesh" {
+                .Some(data.old)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+    if mesh_old_opt is .Some(mesh_old) {
+        let mh = eng.handle(Key.id(mesh_old))?
+        let mesh = eng.mesh_read(mh)?
+        return .Ok(mesh.positions)
+    }
+    .Ok(Vec.new<[f32; 3]>())
+}
+
+priv fn dau_ray_tri(
+    orig: math.Vec3,
+    dir: math.Vec3,
+    max_t: f32,
+    a: math.Vec3,
+    b: math.Vec3,
+    c: math.Vec3,
+    face_idx: i32,
+    mut best_t: f32,
+    mut best_n: math.Vec3,
+    mut best_face: i32,
+) {
+    let e1 = b.sub(a)
+    let e2 = c.sub(a)
+    let h = dir.cross(e2)
+    let det = e1.dot(h)
+    if std.f32.abs(det) < 1e-9f32 {
+        return
+    }
+    let inv = 1.0f32 / det
+    let s = orig.sub(a)
+    let u = inv * s.dot(h)
+    if !(u >= 0.0f32 && u <= 1.0f32) {
+        return
+    }
+    let q = s.cross(e1)
+    let v = inv * dir.dot(q)
+    if v < 0.0f32 || u + v > 1.0f32 {
+        return
+    }
+    let t = inv * e2.dot(q)
+    if t >= 0.0f32 && t <= max_t && t < best_t {
+        let n = e1.cross(e2).normalize_or_zero()
+        best_t = t
+        best_n = n
+        best_face = face_idx
+    }
+}
+
+priv fn dau_pointer_walk(
+    dna: ba_blend.Dna,
+    sdna: u64,
+    base: u64,
+    ptr_size: u64,
+    mut out: Vec<(u64, bool)>,
+) {
+    let st_opt = dna.structure(sdna)
+    if st_opt is .Some(st) {
+        let fi: u64 = 0u64
+        while fi < st.fields.len() {
+            let f = st.fields[fi]
+            if f.pointer {
+                let nm = dna.field_name(f)
+                let is_ptr_array = nm.len() >= 2u64 && nm.byte(0u64) == 42u8 && nm.byte(1u64) == 42u8
+                let k: u64 = 0u64
+                while k < f.count {
+                    let off1_opt = ba_core.checked_add_u64(base, f.offset)
+                    if off1_opt is .Some(off1) {
+                        let offk_opt = ba_core.checked_mul_u64(k, ptr_size)
+                        if offk_opt is .Some(offk) {
+                            let off_opt = ba_core.checked_add_u64(off1, offk)
+                            if off_opt is .Some(off) {
+                                out.push((off, is_ptr_array))
+                            }
+                        }
+                    }
+                    k += 1u64
+                }
+            } else {
+                let ty_name = dna.type_name(f.ty)
+                let sub_opt = dna.find(ty_name)
+                if sub_opt is .Some(sub) {
+                    let sub_size = match dna.structure(sub) {
+                        .Some(s) => s.size
+                        .None => 0u64
+                    }
+                    if sub_size > 0u64 {
+                        let k: u64 = 0u64
+                        while k < f.count {
+                            let off1_opt = ba_core.checked_add_u64(base, f.offset)
+                            if off1_opt is .Some(off1) {
+                                let offk_opt = ba_core.checked_mul_u64(k, sub_size)
+                                if offk_opt is .Some(offk) {
+                                    let off_opt = ba_core.checked_add_u64(off1, offk)
+                                    if off_opt is .Some(off) {
+                                        dau_pointer_walk(dna, sub, off, ptr_size, mut out)
+                                    }
+                                }
+                            }
+                            k += 1u64
+                        }
+                    }
+                }
+            }
+            fi += 1u64
+        }
+    }
+}
+
+priv fn dau_pointer_offsets(
+    dna: ba_blend.Dna,
+    sdna: u64,
+    count: u64,
+    ptr_size: u64,
+) -> Vec<(u64, bool)> {
+    let offs = Vec.new<(u64, bool)>()
+    let stride = match dna.structure(sdna) {
+        .Some(st) => st.size
+        .None => 0u64
+    }
+    let c: u64 = 0u64
+    while c < count {
+        let base_opt = ba_core.checked_mul_u64(c, stride)
+        if base_opt is .Some(base) {
+            dau_pointer_walk(dna, sdna, base, ptr_size, mut offs)
+        }
+        c += 1u64
+    }
+    offs
+}
+
+pub fn NativeEngine.set_fcurve_data_path(mut eng: NativeEngine, curve: Handle, path: str) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if eng.value(curve)?.ty_str() != "FCurve" {
+        return .Err(ShimError.invalid("expected an FCurve"))
+    }
+    if path.is_empty() || ba_core.str_has_nul(path) {
+        return .Err(ShimError.value("invalid animation data path"))
+    }
+    let owner = curve.owner()
+    let linked = match eng.document().get(owner) {
+        .Some(owner_val) => owner_val.ptr("id.lib") != 0u64
+        .None => false,
+    }
+    if linked {
+        return .Err(ShimError.linked("cannot edit linked data"))
+    }
+    let raw = std.bytes.of_str(path)
+    raw.push(0u8)
+    let curve_old = curve.old()
+    return eng.edit({ mut e => {
+        let curve_key = Key.data(owner, curve_old)
+        let old_path = e.value(curve_key)?.ptr("rna_path")
+        let key = e.raw(owner, raw.view_of())?
+        e.ptr(curve_key, "rna_path", key.old)?
+        if old_path != 0u64 && old_path != key.old {
+            let _ = e.delete(Key.data(owner, old_path))
+        }
+        .Ok(())
+    }})
+}
+
+// ---- Timeline markers ----
+
+pub fn NativeEngine.timeline_marker_new(mut eng: NativeEngine, scene: Handle, name: str, frame: i32) -> Result<Handle, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if eng.value(scene)?.ty_str() != "Scene" {
+        return .Err(ShimError.invalid("expected a Scene"))
+    }
+    if ba_core.str_has_nul(name) || name.len() >= 64u64 {
+        return .Err(ShimError.value("marker name must be < 64 UTF-8 bytes without NUL"))
+    }
+    eng.writable(scene)?
+    let scene_key = scene.key
+    let name_owned = name.clone()
+    let key = eng.edit({ mut e => {
+        let item = e.add(scene_key.owner, "TimeMarker", 1u64)?
+        e.string(item, "name", name_owned)?
+        e.int(item, "frame", frame.to_i64())?
+        e.int(item, "flag", 1i64)?
+        e.push(scene_key, "markers", item)?
+        .Ok(item)
+    }})?
+    eng.handle(key)
+}
+
+pub fn NativeEngine.timeline_marker_remove(mut eng: NativeEngine, scene: Handle, marker: Handle) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if eng.value(scene)?.ty_str() != "Scene" {
+        return .Err(ShimError.invalid("expected a Scene"))
+    }
+    if eng.value(marker)?.ty_str() != "TimeMarker" {
+        return .Err(ShimError.invalid("expected a TimelineMarker"))
+    }
+    eng.writable(scene)?
+    let found = false
+    for item in eng.collection_items(scene, "timeline_markers")? {
+        if item.key == marker.key && item.generation == marker.generation {
+            found = true
+        }
+    }
+    if !found {
+        return .Err(ShimError.missing("marker does not belong to this scene"))
+    }
+    let scene_key = scene.key
+    let marker_key = marker.key
+    return eng.edit({ mut e => {
+        e.unlink(scene_key, "markers", marker_key)?
+        e.delete(marker_key)
+    }})
+}
+
+pub fn NativeEngine.timeline_markers_clear(mut eng: NativeEngine, scene: Handle) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let markers = eng.collection_items(scene, "timeline_markers")?
+    let i = markers.len()
+    while i > 0u64 {
+        i -= 1u64
+        eng.timeline_marker_remove(scene, markers[i])?
+    }
+    .Ok(())
+}
+
+// ---- Empty vertex group creation ----
+
+pub fn NativeEngine.vertex_group_new(mut eng: NativeEngine, h: Handle, name: str) -> Result<Handle, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let base: str = if name.is_empty() { "Group" } else { name.clone() }
+    if ba_core.str_has_nul(base) || base.len() >= 64u64 {
+        return .Err(ShimError.value("vertex group name must be 1..63 bytes without NUL"))
+    }
+    let obj_ty = eng.value(h)?.ty_str()
+    let target_owner = h.owner()
+    let target_key = h.key
+    let list_field = "defbase"
+    let act_key = h.key
+    let act_field = "actdef"
+    if obj_ty == "Object" {
+        eng.writable(h)?
+        if eng.value(h)?.int("type") != 1i64 {
+            return .Err(ShimError.invalid("only mesh objects hold vertex groups"))
+        }
+        let defbase_nonempty = eng.value(h)?.list("defbase").len() > 0u64
+        if !defbase_nonempty {
+            let mesh_old_opt: Option<u64> = match eng.value(h)?.follow("data") {
+                .Some(mesh_v) => {
+                    if mesh_v.ty == "Mesh" && mesh_v.field("vertex_group_names").is_some() {
+                        .Some(mesh_v.old)
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None,
+            }
+            if mesh_old_opt is .Some(mesh_old) {
+                let mesh_h = eng.handle(Key.id(mesh_old))?
+                eng.writable(mesh_h)?
+                target_owner = mesh_h.owner()
+                target_key = mesh_h.key
+                list_field = "vertex_group_names"
+                act_key = mesh_h.key
+                act_field = "vertex_group_active_index"
+            }
+        }
+    } else if obj_ty == "Mesh" {
+        if eng.value(h)?.field("vertex_group_names").is_none() {
+            return .Err(ShimError.invalid("expected a mesh Object"))
+        }
+        eng.writable(h)?
+        target_owner = h.owner()
+        target_key = h.key
+        list_field = "vertex_group_names"
+        act_key = h.key
+        act_field = "vertex_group_active_index"
+    } else {
+        return .Err(ShimError.invalid("expected a mesh Object"))
+    }
+    let existing_handle = match eng.handle(target_key) {
+        .Ok(v) => v
+        .Err(_err) => h
+    }
+    let existing = Vec.new<str>()
+    for g in eng.value(existing_handle)?.list(list_field) {
+        existing.push(g.string("name"))
+    }
+    let unique = dau_unique_child_name_in(base, 63u64, existing.view_of())
+    let new_count = (existing.len() + 1u64).to_i64()
+    let group_key = eng.edit({ mut e => {
+        let item = e.add(target_owner, "bDeformGroup", 1u64)?
+        e.string(item, "name", unique)?
+        e.push(target_key, list_field, item)?
+        if e.value(act_key)?.field(act_field).is_some() {
+            e.int(act_key, act_field, new_count)?
+        }
+        .Ok(item)
+    }})?
+    eng.handle(group_key)
+}
+
+pub fn NativeEngine.vertex_group_active_index(eng: NativeEngine, object: Handle) -> Result<i32, ShimError> {
+    let v = eng.value(object)?
+    if v.ty != "Object" {
+        return .Err(ShimError.invalid("expected an Object"))
+    }
+    let groups = eng.collection_items(object, "vertex_groups")?
+    if groups.is_empty() {
+        return .Ok(-1i32)
+    }
+    let raw: i64 = if v.list("defbase").len() == 0u64 {
+        match v.follow("data") {
+            .Some(mesh_v) => {
+                if mesh_v.ty == "Mesh" && mesh_v.field("vertex_group_active_index").is_some() {
+                    mesh_v.int("vertex_group_active_index")
+                } else {
+                    v.int("actdef")
+                }
+            }
+            .None => v.int("actdef")
+        }
+    } else {
+        v.int("actdef")
+    }
+    let idx = raw - 1i64
+    let hi = groups.len().to_i64() - 1i64
+    if idx < 0i64 {
+        idx = 0i64
+    } else if idx > hi {
+        idx = hi
+    }
+    .Ok(idx.to_i32())
+}
+
+pub fn NativeEngine.set_vertex_group_active_index(mut eng: NativeEngine, object: Handle, index: i32) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if eng.value(object)?.ty_str() != "Object" {
+        return .Err(ShimError.invalid("expected an Object"))
+    }
+    eng.writable(object)?
+    let groups = eng.collection_items(object, "vertex_groups")?
+    if groups.is_empty() {
+        return .Err(ShimError.range("object has no vertex groups"))
+    }
+    if index < 0i32 || index.to_u64() >= groups.len() {
+        return .Err(ShimError.range("vertex group active_index out of range"))
+    }
+    let one_based = index.to_i64() + 1i64
+    let mesh_key_opt: Option<Key> = .None
+    let defbase_nonempty = eng.value(object)?.list("defbase").len() > 0u64
+    if !defbase_nonempty {
+        let mesh_old_opt: Option<u64> = match eng.value(object)?.follow("data") {
+            .Some(mesh_v) => {
+                if mesh_v.ty == "Mesh" && mesh_v.field("vertex_group_active_index").is_some() {
+                    .Some(mesh_v.old)
+                } else {
+                    .None
+                }
+            }
+            .None => .None,
+        }
+        if mesh_old_opt is .Some(mesh_old) {
+            let mh = eng.handle(Key.id(mesh_old))?
+            eng.writable(mh)?
+            mesh_key_opt = .Some(mh.key)
+        }
+    }
+    let ob_key = object.key
+    return eng.edit({ mut e => {
+        match mesh_key_opt {
+            .Some(mk) => e.int(mk, "vertex_group_active_index", one_based)?
+            .None => {}
+        }
+        if e.value(ob_key)?.field("actdef").is_some() {
+            e.int(ob_key, "actdef", one_based)?
+        }
+        .Ok(())
+    }})
+}
+
+// ---- Shape keys (`Key` + `KeyBlock`) ----
+
+pub fn NativeEngine.shape_key_add(mut eng: NativeEngine, object: Handle, name: str, from_mix: bool) -> Result<Handle, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if eng.value(object)?.ty_str() != "Object" {
+        return .Err(ShimError.invalid("expected an Object"))
+    }
+    eng.writable(object)?
+    let mesh_old_opt: Option<u64> = match eng.value(object)?.follow("data") {
+        .Some(d) => {
+            if d.ty == "Mesh" {
+                .Some(d.old)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+    let .Some(mesh_old) = mesh_old_opt else {
+        return .Err(ShimError.invalid("shape keys require a Mesh object"))
+    }
+    let mesh_h = eng.handle(Key.id(mesh_old))?
+    eng.writable(mesh_h)?
+    let points = eng.mesh_read(mesh_h)?.positions
+    let existing_key_old = eng.value(mesh_h)?.ptr("key")
+    if from_mix && existing_key_old != 0u64 {
+        let sk_read = ba_blend.shape_keys_read(eng.value(mesh_h)?)
+        match sk_read {
+            .Ok(sk_opt) => {
+                match sk_opt {
+                    .Some(sk) => {
+                        if sk.relative && !sk.blocks.is_empty() {
+                            dau_shape_mix_points(mut points, sk)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .Err(_err) => {}
+        }
+    }
+    let endian = eng.document().header.endian
+    let flat = Vec.with_capacity<f32>(points.len() * 3u64)
+    let pi: u64 = 0u64
+    while pi < points.len() {
+        flat.push(points[pi][0u64])
+        flat.push(points[pi][1u64])
+        flat.push(points[pi][2u64])
+        pi += 1u64
+    }
+    let raw_bytes = dau_write_f32_bytes(endian, flat.view_of())
+    let totelem = points.len().to_i64()
+    let requested: str = if name.is_empty() { "Key" } else { name.clone() }
+    let ob_key = object.key
+    let mesh_key = mesh_h.key
+    let kb_key = eng.edit({ mut e => {
+        let key_id: Key = Key.id(0u64)
+        let existing_names = Vec.new<str>()
+        let totkey: u64 = 0u64
+        let uid: i64 = 1i64
+        if existing_key_old != 0u64 {
+            let kid = Key.id(existing_key_old)
+            let kv = e.value(kid)?
+            for b in kv.list("block") {
+                existing_names.push(b.string("name"))
+            }
+            let u = kv.int("uidgen")
+            uid = if u > 1i64 { u } else { 1i64 }
+            totkey = existing_names.len()
+            key_id = kid
+        } else {
+            let kname = unique_name(e.file(), Kind.ShapeKey, "Key")?
+            let k = e.add_id(Kind.ShapeKey, kname)?
+            e.int(k, "elemsize", 12i64)?
+            e.ptr(k, "from", mesh_old)?
+            e.int(k, "type", 1i64)?
+            e.int(k, "uidgen", 1i64)?
+            let has_elemstr = match e.owned.dna.find("Key") {
+                .Some(s) => e.owned.dna.field(s, "elemstr").is_some()
+                .None => false,
+            }
+            if has_elemstr {
+                let (start, end) = e.field_range(k, "elemstr")?
+                if end - start >= 3u64 {
+                    e.write_bytes(k, start, [3u8, 4u8, 0u8])?
+                }
+            }
+            e.ptr(mesh_key, "key", k.old)?
+            key_id = k
+            totkey = 0u64
+            uid = 1i64
+        }
+        let unique_kb = dau_unique_child_name_in(requested, 63u64, existing_names.view_of())
+        let kb = e.add(key_id.old, "KeyBlock", 1u64)?
+        e.string(kb, "name", unique_kb)?
+        e.floats(kb, "pos", [0.1f32 * totkey.to_f32()])?
+        e.floats(kb, "curval", [1.0f32])?
+        e.int(kb, "type", 0i64)?
+        e.int(kb, "relative", 0i64)?
+        e.int(kb, "totelem", totelem)?
+        e.int(kb, "uid", uid)?
+        e.floats(kb, "slidermin", [0.0f32])?
+        e.floats(kb, "slidermax", [1.0f32])?
+        if !raw_bytes.is_empty() {
+            let data = e.raw(key_id.old, raw_bytes.view_of())?
+            e.ptr(kb, "data", data.old)?
+        }
+        e.push(key_id, "block", kb)?
+        if totkey == 0u64 {
+            e.ptr(key_id, "refkey", kb.old)?
+        }
+        e.int(key_id, "totkey", (totkey + 1u64).to_i64())?
+        e.int(key_id, "uidgen", uid + 1i64)?
+        if e.value(ob_key)?.field("shapenr").is_some() {
+            e.int(ob_key, "shapenr", (totkey + 1u64).to_i64())?
+        }
+        .Ok(kb)
+    }})?
+    eng.handle(kb_key)
+}
+
+pub fn NativeEngine.shape_key_remove(mut eng: NativeEngine, object: Handle, key_block: Handle) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if eng.value(object)?.ty_str() != "Object" {
+        return .Err(ShimError.invalid("expected an Object"))
+    }
+    if eng.value(key_block)?.ty_str() != "KeyBlock" {
+        return .Err(ShimError.invalid("expected a ShapeKey"))
+    }
+    eng.writable(object)?
+    let mesh_old_opt: Option<u64> = match eng.value(object)?.follow("data") {
+        .Some(d) => {
+            if d.ty == "Mesh" {
+                .Some(d.old)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+    let .Some(mesh_old) = mesh_old_opt else {
+        return .Err(ShimError.invalid("Object has no Mesh"))
+    }
+    let mesh_h = eng.handle(Key.id(mesh_old))?
+    eng.writable(mesh_h)?
+    let key_old = eng.value(mesh_h)?.ptr("key")
+    if key_old == 0u64 || key_block.owner() != key_old {
+        return .Err(ShimError.missing("ShapeKey does not belong to this object"))
+    }
+    let key_id = Key.id(key_old)
+    let kb_key = key_block.key
+    let mesh_key = mesh_h.key
+    let ob_key = object.key
+    return eng.edit({ mut e => {
+        let blocks = Vec.new<(u64, u64)>()
+        for b in e.value(key_id)?.list("block") {
+            blocks.push((b.old, b.ptr("data")))
+        }
+        let pos = blocks.len()
+        let i: u64 = 0u64
+        while i < blocks.len() {
+            if blocks[i].0 == kb_key.old {
+                pos = i
+                break
+            }
+            i += 1u64
+        }
+        if pos == blocks.len() {
+            return .Err(ShimError.missing("ShapeKey not found"))
+        }
+        let data_old = blocks[pos].1
+        if blocks.len() <= 1u64 {
+            e.ptr(mesh_key, "key", 0u64)?
+            e.delete(key_id)?
+            if e.value(ob_key)?.field("shapenr").is_some() {
+                e.int(ob_key, "shapenr", 0i64)?
+            }
+            return .Ok(())
+        }
+        e.unlink(key_id, "block", kb_key)?
+        if data_old != 0u64 {
+            let dk = Key.data(key_old, data_old)
+            if e.bytes(dk).is_ok() {
+                e.delete(dk)?
+            }
+        }
+        e.delete(kb_key)?
+        let remaining = Vec.new<u64>()
+        let ri: u64 = 0u64
+        while ri < blocks.len() {
+            if blocks[ri].0 != kb_key.old {
+                remaining.push(blocks[ri].0)
+            }
+            ri += 1u64
+        }
+        e.ptr(key_id, "refkey", remaining[0u64])?
+        e.int(key_id, "totkey", remaining.len().to_i64())?
+        let oi: u64 = 0u64
+        while oi < remaining.len() {
+            let other = remaining[oi]
+            let ok = Key.data(key_old, other)
+            let rel = e.value(ok)?.int("relative")
+            if rel.to_u64() == pos {
+                e.int(ok, "relative", 0i64)?
+            } else if rel.to_u64() > pos {
+                e.int(ok, "relative", rel - 1i64)?
+            }
+            oi += 1u64
+        }
+        if e.value(ob_key)?.field("shapenr").is_some() {
+            let cur = e.value(ob_key)?.int("shapenr")
+            let hi = remaining.len().to_i64()
+            let next = if cur < 1i64 {
+                1i64
+            } else if cur > hi {
+                hi
+            } else {
+                cur
+            }
+            e.int(ob_key, "shapenr", next)?
+        }
+        .Ok(())
+    }})
+}
+
+pub fn NativeEngine.shape_key_clear(mut eng: NativeEngine, object: Handle) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if eng.value(object)?.ty_str() != "Object" {
+        return .Err(ShimError.invalid("expected an Object"))
+    }
+    eng.writable(object)?
+    let mesh_old_opt: Option<u64> = match eng.value(object)?.follow("data") {
+        .Some(d) => {
+            if d.ty == "Mesh" {
+                .Some(d.old)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+    let .Some(mesh_old) = mesh_old_opt else {
+        return .Ok(())
+    }
+    let mesh_h = eng.handle(Key.id(mesh_old))?
+    eng.writable(mesh_h)?
+    let key_old = eng.value(mesh_h)?.ptr("key")
+    if key_old == 0u64 {
+        return .Ok(())
+    }
+    let mesh_key = mesh_h.key
+    let ob_key = object.key
+    return eng.edit({ mut e => {
+        e.ptr(mesh_key, "key", 0u64)?
+        e.delete(Key.id(key_old))?
+        if e.value(ob_key)?.field("shapenr").is_some() {
+            e.int(ob_key, "shapenr", 0i64)?
+        }
+        .Ok(())
+    }})
+}
+
+pub fn NativeEngine.key_block_points(eng: NativeEngine, kb: Handle) -> Result<Vec<[f32; 3]>, ShimError> {
+    let v = eng.value(kb)?
+    if v.ty != "KeyBlock" {
+        return .Err(ShimError.invalid("expected a KeyBlock"))
+    }
+    let raw_count = v.int("totelem")
+    let count: u64 = if raw_count > 0i64 { raw_count.to_u64() } else { 0u64 }
+    if count == 0u64 {
+        return .Ok(Vec.new<[f32; 3]>())
+    }
+    let bytes = match v.data_bytes("data") {
+        .Some(b) => b
+        .None => return .Err(ShimError.missing("KeyBlock data"))
+    }
+    let endian = eng.document().header.endian
+    let floats = dau_read_f32s(endian, bytes)
+    let out = Vec.with_capacity<[f32; 3]>(count)
+    let i: u64 = 0u64
+    while i < count && i * 3u64 + 2u64 < floats.len() {
+        out.push([floats[i * 3u64], floats[i * 3u64 + 1u64], floats[i * 3u64 + 2u64]])
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+pub fn NativeEngine.key_block_set_point(mut eng: NativeEngine, kb: Handle, index: u64, co: [f32; 3]) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if !std.f32.is_finite(co[0u64]) || !std.f32.is_finite(co[1u64]) || !std.f32.is_finite(co[2u64]) {
+        return .Err(ShimError.value("non-finite shape key coordinate"))
+    }
+    let pts = eng.key_block_points(kb)?
+    if index >= pts.len() {
+        return .Err(ShimError.range("shape key vertex index out of range"))
+    }
+    pts[index] = co
+    let flat = Vec.with_capacity<f32>(pts.len() * 3u64)
+    let i: u64 = 0u64
+    while i < pts.len() {
+        flat.push(pts[i][0u64])
+        flat.push(pts[i][1u64])
+        flat.push(pts[i][2u64])
+        i += 1u64
+    }
+    return eng.key_block_set_points_flat(kb, flat.view_of())
+}
+
+pub fn NativeEngine.key_block_set_points_flat(mut eng: NativeEngine, kb: Handle, flat: [f32]) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if !dau_all_finite(flat) {
+        return .Err(ShimError.value("non-finite shape key coordinate"))
+    }
+    let v = eng.value(kb)?
+    if v.ty != "KeyBlock" {
+        return .Err(ShimError.invalid("expected a KeyBlock"))
+    }
+    let raw_count = v.int("totelem")
+    let count: u64 = if raw_count > 0i64 { raw_count.to_u64() } else { 0u64 }
+    let expect = match ba_core.checked_mul_u64(count, 3u64) {
+        .Some(x) => x
+        .None => return .Err(ShimError.range("shape key coordinate count overflow"))
+    }
+    if flat.len() != expect {
+        return .Err(ShimError.value("expected ${expect} floats for shape key, got ${flat.len()}"))
+    }
+    let owner_h = eng.handle(Key.id(kb.owner()))?
+    eng.writable(owner_h)?
+    let data_old = v.ptr("data")
+    let endian = eng.document().header.endian
+    let raw = dau_write_f32_bytes(endian, flat)
+    let kb_key = kb.key
+    let key_owner = kb.owner()
+    return eng.edit({ mut e => {
+        if raw.is_empty() {
+            return .Ok(())
+        }
+        if data_old != 0u64 {
+            let dk = Key.data(key_owner, data_old)
+            let dst_res = e.bytes_mut(dk)
+            match dst_res {
+                .Ok(dst) => {
+                    if dst.len() >= raw.len() {
+                        let i: u64 = 0u64
+                        while i < raw.len() {
+                            dst[i] = raw[i]
+                            i += 1u64
+                        }
+                        return .Ok(())
+                    }
+                }
+                .Err(_err) => {}
+            }
+        }
+        let fresh = e.raw(key_owner, raw.view_of())?
+        e.ptr(kb_key, "data", fresh.old)
+    }})
+}
+
+pub fn NativeEngine.key_block_rewrite(
+    mut eng: NativeEngine,
+    kb: Handle,
+    points: [[f32; 3]],
+    relative: Option<u64>,
+    position: Option<f32>,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if !dau_points_finite(points) {
+        return .Err(ShimError.value("non-finite shape key coordinate"))
+    }
+    if position is .Some(p) {
+        if !std.f32.is_finite(p) {
+            return .Err(ShimError.value("non-finite shape key position"))
+        }
+    }
+    let v = eng.value(kb)?
+    if v.ty != "KeyBlock" {
+        return .Err(ShimError.invalid("expected a KeyBlock"))
+    }
+    if points.len() > std.i64.MAX.to_u64() {
+        return .Err(ShimError.range("shape key vertex count overflow"))
+    }
+    let count = points.len().to_i64()
+    let rel_i64: Option<i64> = .None
+    if relative is .Some(r) {
+        if r > std.i64.MAX.to_u64() {
+            return .Err(ShimError.range("shape key relative index overflow"))
+        }
+        rel_i64 = .Some(r.to_i64())
+    }
+    let owner_h = eng.handle(Key.id(kb.owner()))?
+    eng.writable(owner_h)?
+    let data_old = v.ptr("data")
+    let endian = eng.document().header.endian
+    let flat = Vec.with_capacity<f32>(points.len() * 3u64)
+    let pi: u64 = 0u64
+    while pi < points.len() {
+        flat.push(points[pi][0u64])
+        flat.push(points[pi][1u64])
+        flat.push(points[pi][2u64])
+        pi += 1u64
+    }
+    let raw = dau_write_f32_bytes(endian, flat.view_of())
+    let kb_key = kb.key
+    let key_owner = kb.owner()
+    return eng.edit({ mut e => {
+        e.int(kb_key, "totelem", count)?
+        match rel_i64 {
+            .Some(r) => e.int(kb_key, "relative", r)?
+            .None => {}
+        }
+        match position {
+            .Some(p) => e.floats(kb_key, "pos", [p])?
+            .None => {}
+        }
+        if raw.is_empty() {
+            e.ptr(kb_key, "data", 0u64)?
+            if data_old != 0u64 {
+                let dk = Key.data(key_owner, data_old)
+                if e.bytes(dk).is_ok() {
+                    e.delete(dk)?
+                }
+            }
+            return .Ok(())
+        }
+        if data_old != 0u64 {
+            let dk = Key.data(key_owner, data_old)
+            let exact = false
+            match e.bytes(dk) {
+                .Ok(dst) => {
+                    if dst.len() == raw.len() {
+                        exact = true
+                    }
+                }
+                .Err(_err) => {}
+            }
+            if exact {
+                let dst = e.bytes_mut(dk)?
+                let j: u64 = 0u64
+                while j < raw.len() {
+                    dst[j] = raw[j]
+                    j += 1u64
+                }
+                return .Ok(())
+            }
+        }
+        let fresh = e.raw(key_owner, raw.view_of())?
+        e.ptr(kb_key, "data", fresh.old)?
+        if data_old != 0u64 {
+            let dk = Key.data(key_owner, data_old)
+            if e.bytes(dk).is_ok() {
+                e.delete(dk)?
+            }
+        }
+        .Ok(())
+    }})
+}
+
+pub fn NativeEngine.mesh_attach_shape_keys(mut eng: NativeEngine, mesh_h: Handle, key_h: Handle) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if eng.value(mesh_h)?.ty_str() != "Mesh" {
+        return .Err(ShimError.invalid("expected a Mesh"))
+    }
+    if eng.value(key_h)?.ty_str() != "Key" {
+        return .Err(ShimError.invalid("expected a Key"))
+    }
+    eng.writable(mesh_h)?
+    let mesh_key = mesh_h.key
+    let key_old = key_h.old()
+    return eng.edit({ mut e => e.ptr(mesh_key, "key", key_old) })
+}
+
+// ---- Hair Curves (`CV` / `Curves`) ----
+
+pub fn NativeEngine.curves_add(mut eng: NativeEngine, curves: Handle, sizes: [i32]) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if eng.value(curves)?.ty_str() != "Curves" {
+        return .Err(ShimError.invalid("expected Curves"))
+    }
+    eng.writable(curves)?
+    let si: u64 = 0u64
+    while si < sizes.len() {
+        if sizes[si] < 1i32 {
+            return .Err(ShimError.value("each curve requires at least 1 control point"))
+        }
+        si += 1u64
+    }
+    let offsets = Vec.with_capacity<i32>(sizes.len() + 1u64)
+    offsets.push(0i32)
+    let total: i32 = 0i32
+    let oi: u64 = 0u64
+    while oi < sizes.len() {
+        let sum = total.to_i64() + sizes[oi].to_i64()
+        if sum > 2147483647i64 || sum < -2147483648i64 {
+            return .Err(ShimError.range("curve points overflow"))
+        }
+        total = sum.to_i32()
+        offsets.push(total)
+        oi += 1u64
+    }
+    let curve_num = sizes.len().to_i64()
+    let point_num = total.to_i64()
+    let endian = eng.document().header.endian
+    let off_bytes = dau_write_i32_bytes(endian, offsets.view_of())
+    let total_u64 = total.to_i64().to_u64()
+    let pos_len = match ba_core.checked_mul_u64(total_u64, 12u64) {
+        .Some(v) => v
+        .None => return .Err(ShimError.range("curve positions size overflow"))
+    }
+    let pos_bytes = Vec.zeroed_u8(pos_len)
+    let cv_key = curves.key
+    let owner = curves.old()
+    return eng.edit({ mut e => {
+        let off_k = e.raw(owner, off_bytes.view_of())?
+        let has_point_size = e.value(cv_key)?.field("geometry.point_size").is_some()
+        let has_point_num = e.value(cv_key)?.field("geometry.point_num").is_some()
+        let has_curve_size = e.value(cv_key)?.field("geometry.curve_size").is_some()
+        let has_curve_num = e.value(cv_key)?.field("geometry.curve_num").is_some()
+        if has_point_size {
+            e.int(cv_key, "geometry.point_size", point_num)?
+        }
+        if has_point_num {
+            e.int(cv_key, "geometry.point_num", point_num)?
+        }
+        if has_curve_size {
+            e.int(cv_key, "geometry.curve_size", curve_num)?
+        }
+        if has_curve_num {
+            e.int(cv_key, "geometry.curve_num", curve_num)?
+        }
+        e.ptr(cv_key, "geometry.curve_offsets", off_k.old)?
+        let name_k = e.raw(owner, b"position\0")?
+        let data_k_old: u64 = if pos_bytes.is_empty() {
+            0u64
+        } else {
+            let dk = e.raw(owner, pos_bytes.view_of())?
+            dk.old
+        }
+        let arr_k = e.add(owner, "AttributeArray", 1u64)?
+        e.ptr(arr_k, "data", data_k_old)?
+        e.int(arr_k, "size", point_num)?
+        e.int(arr_k, "is_single", 0i64)?
+        let attrs_k = e.add(owner, "Attribute", 1u64)?
+        dau_write_array_elem_uint(mut e, attrs_k, "Attribute", 0u64, "name", name_k.old)?
+        dau_write_array_elem_uint(mut e, attrs_k, "Attribute", 0u64, "data_type", 7u64)?
+        dau_write_array_elem_uint(mut e, attrs_k, "Attribute", 0u64, "domain", 0u64)?
+        dau_write_array_elem_uint(mut e, attrs_k, "Attribute", 0u64, "storage_type", 0u64)?
+        dau_write_array_elem_uint(mut e, attrs_k, "Attribute", 0u64, "data", arr_k.old)?
+        e.ptr(cv_key, "geometry.attribute_storage.dna_attributes", attrs_k.old)?
+        e.int(cv_key, "geometry.attribute_storage.dna_attributes_num", 1i64)?
+        .Ok(())
+    }})
+}
+
+pub fn NativeEngine.curves_point_count(eng: NativeEngine, curves: Handle) -> Result<u64, ShimError> {
+    let v = eng.value(curves)?
+    if v.ty != "Curves" {
+        return .Err(ShimError.invalid("expected Curves"))
+    }
+    let n = if v.field("geometry.point_size").is_some() {
+        v.int("geometry.point_size")
+    } else {
+        v.int("geometry.point_num")
+    }
+    .Ok(if n > 0i64 { n.to_u64() } else { 0u64 })
+}
+
+pub fn NativeEngine.curves_curve_count(eng: NativeEngine, curves: Handle) -> Result<u64, ShimError> {
+    let v = eng.value(curves)?
+    if v.ty != "Curves" {
+        return .Err(ShimError.invalid("expected Curves"))
+    }
+    let n = if v.field("geometry.curve_size").is_some() {
+        v.int("geometry.curve_size")
+    } else {
+        v.int("geometry.curve_num")
+    }
+    .Ok(if n > 0i64 { n.to_u64() } else { 0u64 })
+}
+
+pub fn NativeEngine.curves_attribute_set_floats(
+    mut eng: NativeEngine,
+    curves: Handle,
+    attr_name: str,
+    domain: str,
+    width: u64,
+    values: [f32],
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if !dau_all_finite(values) {
+        return .Err(ShimError.value("non-finite curves attribute float"))
+    }
+    let elem_count: u64 = if domain == "POINT" {
+        eng.curves_point_count(curves)?
+    } else if domain == "CURVE" {
+        eng.curves_curve_count(curves)?
+    } else {
+        return .Err(ShimError.value("Curves domain must be POINT or CURVE"))
+    }
+    let expected = match ba_core.checked_mul_u64(elem_count, width) {
+        .Some(v) => v
+        .None => return .Err(ShimError.range("curves attribute size overflow"))
+    }
+    if values.len() != expected {
+        return .Err(ShimError.value("Curves attribute '${attr_name}' expected ${expected} floats, got ${values.len()}"))
+    }
+    let dtype: u64 = if width == 1u64 {
+        5u64
+    } else if width == 2u64 {
+        6u64
+    } else if width == 3u64 {
+        7u64
+    } else if width == 4u64 {
+        10u64
+    } else {
+        return .Err(ShimError.unsupported("unsupported Curves float width"))
+    }
+    let dom_id: u64 = if domain == "CURVE" { 4u64 } else { 0u64 }
+    eng.writable(curves)?
+    let endian = eng.document().header.endian
+    let raw_bytes = dau_write_f32_bytes(endian, values)
+    let cv_key = curves.key
+    let owner = curves.old()
+    let name_owned = attr_name.clone()
+    return eng.edit({ mut e => {
+        let existing_idx: Option<u64> = .None
+        let old_ptr: u64 = 0u64
+        let old_num: u64 = 0u64
+        let existing_arr: u64 = 0u64
+        let existing_layout: Option<(i64, i64)> = .None
+        {
+            let cv = e.value(cv_key)?
+            let num_raw = cv.int("geometry.attribute_storage.dna_attributes_num")
+            let num: u64 = if num_raw > 0i64 { num_raw.to_u64() } else { 0u64 }
+            old_num = num
+            old_ptr = cv.ptr("geometry.attribute_storage.dna_attributes")
+            let attrs = cv.array("geometry.attribute_storage.dna_attributes")
+            let lim = attrs.len()
+            if num < lim {
+                lim = num
+            }
+            let i: u64 = 0u64
+            while i < lim {
+                let a = attrs[i]
+                if a.string("name") == name_owned {
+                    existing_idx = .Some(i)
+                    existing_arr = a.ptr("data")
+                    if a.int("storage_type") == 0i64 {
+                        existing_layout = .Some((a.int("data_type"), a.int("domain")))
+                    }
+                    break
+                }
+                i += 1u64
+            }
+        }
+        if existing_idx is .Some(_idx0) && existing_arr != 0u64 {
+            let ak = Key.data(owner, existing_arr)
+            let array_size = e.value(ak)?.int("size")
+            let array_single = e.value(ak)?.int("is_single")
+            let stored = e.value(ak)?.ptr("data")
+            let same_layout = array_size == elem_count.to_i64()
+                && array_single == 0i64
+                && existing_layout == .Some((dtype.to_i64(), dom_id.to_i64()))
+            let copied = false
+            if same_layout && stored != 0u64 {
+                let dk = Key.data(owner, stored)
+                let dst_res = e.bytes_mut(dk)
+                match dst_res {
+                    .Ok(dst) => {
+                        if dst.len() == raw_bytes.len() {
+                            let j: u64 = 0u64
+                            while j < raw_bytes.len() {
+                                dst[j] = raw_bytes[j]
+                                j += 1u64
+                            }
+                            copied = true
+                        }
+                    }
+                    .Err(_err) => {}
+                }
+            }
+            if copied {
+                return .Ok(())
+            }
+            if stored != 0u64 {
+                e.delete(Key.data(owner, stored))?
+            }
+        }
+        let data_k_old: u64 = if raw_bytes.is_empty() {
+            0u64
+        } else {
+            let data_k = e.raw(owner, raw_bytes.view_of())?
+            data_k.old
+        }
+        if existing_idx is .Some(idx) && existing_arr != 0u64 && old_ptr != 0u64 {
+            let ak = Key.data(owner, existing_arr)
+            e.ptr(ak, "data", data_k_old)?
+            e.int(ak, "size", elem_count.to_i64())?
+            e.int(ak, "is_single", 0i64)?
+            let attrs_k = Key.data(owner, old_ptr)
+            dau_write_array_elem_uint(mut e, attrs_k, "Attribute", idx, "data_type", dtype)?
+            dau_write_array_elem_uint(mut e, attrs_k, "Attribute", idx, "domain", dom_id)?
+            return .Ok(())
+        }
+        let arr_k = e.add(owner, "AttributeArray", 1u64)?
+        e.ptr(arr_k, "data", data_k_old)?
+        e.int(arr_k, "size", elem_count.to_i64())?
+        e.int(arr_k, "is_single", 0i64)?
+        let cname = std.bytes.of_str(name_owned)
+        cname.push(0u8)
+        let name_k = e.raw(owner, cname.view_of())?
+        let sdna_opt = e.owned.dna.find("Attribute")
+        let sdna = match sdna_opt {
+            .Some(v) => v
+            .None => return .Err(ShimError.missing("Attribute"))
+        }
+        let stride_opt = e.owned.dna.structure(sdna)
+        let stride = match stride_opt {
+            .Some(st) => st.size
+            .None => return .Err(ShimError.missing("Attribute"))
+        }
+        let old_bytes: Vec<u8> = if old_ptr != 0u64 && old_num > 0u64 {
+            match e.bytes(Key.data(owner, old_ptr)) {
+                .Ok(bytes) => bytes.to_vec()
+                .Err(err) => return .Err(err),
+            }
+        } else {
+            Vec.new<u8>()
+        }
+        let new_attrs = e.add(owner, "Attribute", old_num + 1u64)?
+        if !old_bytes.is_empty() {
+            let full_span = match ba_core.checked_mul_u64(old_num, stride) {
+                .Some(v) => v
+                .None => return .Err(ShimError.range("attribute table size overflow"))
+            }
+            let copy_len = old_bytes.len()
+            if full_span < copy_len {
+                copy_len = full_span
+            }
+            let dst = e.bytes_mut(new_attrs)?
+            let j: u64 = 0u64
+            while j < copy_len {
+                dst[j] = old_bytes[j]
+                j += 1u64
+            }
+        }
+        dau_write_array_elem_uint(mut e, new_attrs, "Attribute", old_num, "name", name_k.old)?
+        dau_write_array_elem_uint(mut e, new_attrs, "Attribute", old_num, "data_type", dtype)?
+        dau_write_array_elem_uint(mut e, new_attrs, "Attribute", old_num, "domain", dom_id)?
+        dau_write_array_elem_uint(mut e, new_attrs, "Attribute", old_num, "storage_type", 0u64)?
+        dau_write_array_elem_uint(mut e, new_attrs, "Attribute", old_num, "data", arr_k.old)?
+        e.ptr(cv_key, "geometry.attribute_storage.dna_attributes", new_attrs.old)?
+        e.int(cv_key, "geometry.attribute_storage.dna_attributes_num", (old_num + 1u64).to_i64())?
+        .Ok(())
+    }})
+}
+
+pub fn NativeEngine.curves_attribute_get_floats(
+    eng: NativeEngine,
+    curves: Handle,
+    attr_name: str,
+    width: u64,
+) -> Result<Vec<f32>, ShimError> {
+    let cv = eng.value(curves)?
+    if cv.ty != "Curves" {
+        return .Err(ShimError.invalid("expected Curves"))
+    }
+    let raw_num = cv.int("geometry.attribute_storage.dna_attributes_num")
+    let num: u64 = if raw_num > 0i64 { raw_num.to_u64() } else { 0u64 }
+    let attrs = cv.array("geometry.attribute_storage.dna_attributes")
+    let lim = attrs.len()
+    if num < lim {
+        lim = num
+    }
+    let endian = eng.document().header.endian
+    let i: u64 = 0u64
+    while i < lim {
+        let a = attrs[i]
+        if a.string("name") == attr_name {
+            let arr_ptr = a.ptr("data")
+            match a.get(arr_ptr) {
+                .Some(arr) => {
+                    let raw_size = arr.int("size")
+                    let size: u64 = if raw_size > 0i64 { raw_size.to_u64() } else { 0u64 }
+                    if size == 0u64 {
+                        return .Ok(Vec.new<f32>())
+                    }
+                    let bytes_opt = arr.data_bytes("data")
+                    let bytes = match bytes_opt {
+                        .Some(b) => b
+                        .None => return .Err(ShimError.missing("Curves attribute data"))
+                    }
+                    let out = dau_read_f32s(endian, bytes)
+                    let trunc = match ba_core.checked_mul_u64(size, width) {
+                        .Some(v) => v
+                        .None => return .Err(ShimError.range("curves attribute size overflow"))
+                    }
+                    if out.len() > trunc {
+                        out.truncate(trunc)
+                    }
+                    return .Ok(out)
+                }
+                .None => {}
+            }
+        }
+        i += 1u64
+    }
+    .Err(ShimError.missing("Curves has no attribute '${attr_name}'"))
+}
+
+// ---- World & Scene default node trees + active node ----
+
+pub fn NativeEngine.enable_world_nodes(mut eng: NativeEngine, world: Handle) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if eng.kind(world)? != Kind.World {
+        return .Err(ShimError.value("expected a World"))
+    }
+    eng.writable(world)?
+    let has_tree = eng.value(world)?.ptr("nodetree") != 0u64
+    if has_tree {
+        if eng.value(world)?.field("use_nodes").is_some() {
+            let key = world.key
+            eng.edit({ mut e => e.int(key, "use_nodes", 1i64) })?
+        }
+        return .Ok(())
+    }
+    let rgb: [f32; 4] = {
+        let v = eng.value(world)?
+        [v.float("horr"), v.float("horg"), v.float("horb"), 1.0f32]
+    }
+    let tree = eng.ensure_node_tree(world, "World Nodetree")?
+    let bg = eng.create_node_at(tree, "ShaderNodeBackground", "Background", [10.0f32, 300.0f32])?
+    let col = eng.create_input_socket(bg, "NodeSocketColor", "Color", "Color")?
+    eng.set_socket_color(col, rgb)?
+    let st = eng.create_input_socket(bg, "NodeSocketFloat", "Strength", "Strength")?
+    eng.set_socket_float(st, 1.0f32)?
+    let bg_out = eng.create_output_socket(bg, "NodeSocketShader", "Background", "Background")?
+    let out = eng.create_node_at(tree, "ShaderNodeOutputWorld", "World Output", [300.0f32, 300.0f32])?
+    let surf = eng.create_input_socket(out, "NodeSocketShader", "Surface", "Surface")?
+    let _ = eng.create_input_socket(out, "NodeSocketShader", "Volume", "Volume")?
+    eng.create_link(tree, bg, bg_out, out, surf)?
+    .Ok(())
+}
+
+pub fn NativeEngine.enable_scene_compositor(mut eng: NativeEngine, scene: Handle) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if eng.kind(scene)? != Kind.Scene {
+        return .Err(ShimError.value("expected a Scene"))
+    }
+    eng.writable(scene)?
+    let has_tree = eng.value(scene)?.ptr("nodetree") != 0u64
+    if has_tree {
+        if eng.value(scene)?.field("use_nodes").is_some() {
+            let key = scene.key
+            eng.edit({ mut e => e.int(key, "use_nodes", 1i64) })?
+        }
+        return .Ok(())
+    }
+    let tree = eng.ensure_node_tree(scene, "Compositing Nodetree")?
+    let rl = eng.create_node_at(tree, "CompositorNodeRLayers", "Render Layers", [-200.0f32, 200.0f32])?
+    let rl_img = eng.create_output_socket(rl, "NodeSocketColor", "Image", "Image")?
+    let _ = eng.create_output_socket(rl, "NodeSocketFloat", "Alpha", "Alpha")?
+    let comp = eng.create_node_at(tree, "CompositorNodeComposite", "Composite", [200.0f32, 200.0f32])?
+    let comp_img = eng.create_input_socket(comp, "NodeSocketColor", "Image", "Image")?
+    let _ = eng.create_input_socket(comp, "NodeSocketFloat", "Alpha", "Alpha")?
+    eng.create_link(tree, rl, rl_img, comp, comp_img)?
+    .Ok(())
+}
+
+pub fn NativeEngine.node_tree_active_get(eng: NativeEngine, tree: Handle) -> Result<Option<Handle>, ShimError> {
+    if eng.value(tree)?.ty_str() != "bNodeTree" {
+        return .Err(ShimError.invalid("expected a node tree"))
+    }
+    let nodes = eng.nodes(tree)?
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let n = nodes[i]
+        if (eng.value(n)?.int("flag") & (1i64 << 4i64)) != 0i64 {
+            return .Ok(.Some(n))
+        }
+        i += 1u64
+    }
+    if nodes.is_empty() {
+        return .Ok(.None)
+    }
+    .Ok(.Some(nodes[nodes.len() - 1u64]))
+}
+
+pub fn NativeEngine.node_tree_active_set(mut eng: NativeEngine, tree: Handle, active: Option<Handle>) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if eng.value(tree)?.ty_str() != "bNodeTree" {
+        return .Err(ShimError.invalid("expected a node tree"))
+    }
+    let owner_h = eng.handle(Key.id(tree.owner()))?
+    eng.writable(owner_h)?
+    let nodes = eng.nodes(tree)?
+    if active is .Some(target) {
+        let found = false
+        let fi: u64 = 0u64
+        while fi < nodes.len() {
+            if nodes[fi].key == target.key && nodes[fi].generation == target.generation {
+                found = true
+            }
+            fi += 1u64
+        }
+        if !found {
+            return .Err(ShimError.value("node does not belong to this node tree"))
+        }
+    }
+    let node_keys = Vec.with_capacity<(Key, bool, bool)>(nodes.len())
+    let ni: u64 = 0u64
+    while ni < nodes.len() {
+        let n = nodes[ni]
+        let is_target = false
+        if active is .Some(t) {
+            if t.key == n.key && t.generation == n.generation {
+                is_target = true
+            }
+        }
+        let is_tex = match eng.value(n) {
+            .Ok(v) => std.text.contains(v.string("idname"), "Tex")
+            .Err(_err) => false,
+        }
+        node_keys.push((n.key, is_target, is_tex))
+        ni += 1u64
+    }
+    return eng.edit({ mut e => {
+        let target_is_tex = false
+        let ti: u64 = 0u64
+        while ti < node_keys.len() {
+            if node_keys[ti].1 && node_keys[ti].2 {
+                target_is_tex = true
+            }
+            ti += 1u64
+        }
+        let ki: u64 = 0u64
+        while ki < node_keys.len() {
+            let nk = node_keys[ki].0
+            let is_target = node_keys[ki].1
+            let f = e.value(nk)?.int("flag")
+            if is_target {
+                f = f | (1i64 << 4i64) | 1i64
+                if target_is_tex {
+                    f = f | (1i64 << 5i64)
+                }
+            } else {
+                f = f & ((1i64 << 4i64) ^ -1i64)
+                if target_is_tex {
+                    f = f & ((1i64 << 5i64) ^ -1i64)
+                }
+            }
+            e.int(nk, "flag", f)?
+            ki += 1u64
+        }
+        .Ok(())
+    }})
+}
+
+// ---- EditBone use_deform ----
+
+pub fn NativeEngine.edit_bone_use_deform_get(eng: NativeEngine, bone: Handle) -> Result<bool, ShimError> {
+    let v = eng.value(bone)?
+    if v.ty != "Bone" {
+        return .Err(ShimError.invalid("expected a Bone"))
+    }
+    .Ok((v.int("flag") & (1i64 << 12i64)) == 0i64)
+}
+
+pub fn NativeEngine.edit_bone_use_deform_set(mut eng: NativeEngine, bone: Handle, use_deform: bool) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if eng.value(bone)?.ty_str() != "Bone" {
+        return .Err(ShimError.invalid("expected a Bone"))
+    }
+    let owner_h = eng.handle(Key.id(bone.owner()))?
+    eng.writable(owner_h)?
+    let bk = bone.key
+    return eng.edit({ mut e => {
+        let old = e.value(bk)?.int("flag")
+        let next = if use_deform {
+            old & ((1i64 << 12i64) ^ -1i64)
+        } else {
+            old | (1i64 << 12i64)
+        }
+        e.int(bk, "flag", next)
+    }})
+}
+
+// ---- Object bounds, dimensions and local ray_cast ----
+
+pub fn NativeEngine.object_bound_box(mut eng: NativeEngine, object: Handle, evaluated: bool) -> Result<[[f32; 3]; 8], ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let positions = dau_object_local_positions(mut eng, object, evaluated)?
+    let lo = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let hi = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    let i: u64 = 0u64
+    while i < positions.len() {
+        let p = positions[i]
+        let k: u64 = 0u64
+        while k < 3u64 {
+            lo[k] = std.f32.min(lo[k], p[k])
+            hi[k] = std.f32.max(hi[k], p[k])
+            k += 1u64
+        }
+        i += 1u64
+    }
+    let min: [f32; 3] = if positions.is_empty() { [0.0f32, 0.0f32, 0.0f32] } else { lo }
+    let max: [f32; 3] = if positions.is_empty() { [0.0f32, 0.0f32, 0.0f32] } else { hi }
+    .Ok([
+        [min[0u64], min[1u64], min[2u64]],
+        [min[0u64], min[1u64], max[2u64]],
+        [min[0u64], max[1u64], max[2u64]],
+        [min[0u64], max[1u64], min[2u64]],
+        [max[0u64], min[1u64], min[2u64]],
+        [max[0u64], min[1u64], max[2u64]],
+        [max[0u64], max[1u64], max[2u64]],
+        [max[0u64], max[1u64], min[2u64]],
+    ])
+}
+
+pub fn NativeEngine.object_dimensions(mut eng: NativeEngine, object: Handle, evaluated: bool) -> Result<[f32; 3], ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let bb = eng.object_bound_box(object, evaluated)?
+    let local = [
+        std.f32.max(bb[4u64][0u64] - bb[0u64][0u64], 0.0f32),
+        std.f32.max(bb[2u64][1u64] - bb[0u64][1u64], 0.0f32),
+        std.f32.max(bb[1u64][2u64] - bb[0u64][2u64], 0.0f32),
+    ]
+    let mw = eng.get_json(object, "matrix_world")?
+    let flat: [f32; 16] = [0.0f32; 16]
+    let is_array = false
+    match mw {
+        .List { items } => {
+            is_array = true
+            let n = items.len()
+            if n > 16u64 {
+                n = 16u64
+            }
+            let i: u64 = 0u64
+            while i < n {
+                flat[i] = match items[i].as_f64() {
+                    .Some(v) => v.to_f32()
+                    .None => 0.0f32,
+                }
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+    if !is_array {
+        flat = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let c: u64 = 0u64
+    while c < 3u64 {
+        let b = c * 4u64
+        let len = std.f32.sqrt(flat[b] * flat[b] + flat[b + 1u64] * flat[b + 1u64] + flat[b + 2u64] * flat[b + 2u64])
+        out[c] = local[c] * len
+        c += 1u64
+    }
+    .Ok(out)
+}
+
+pub fn NativeEngine.object_ray_cast(
+    mut eng: NativeEngine,
+    object: Handle,
+    origin: [f32; 3],
+    direction: [f32; 3],
+    distance: f32,
+    evaluated: bool,
+) -> Result<(bool, [f32; 3], [f32; 3], i32), ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if eng.value(object)?.ty_str() != "Object" {
+        return .Err(ShimError.invalid("expected an Object"))
+    }
+    let orig = math.Vec3.new(origin[0u64], origin[1u64], origin[2u64])
+    let dir_raw = math.Vec3.new(direction[0u64], direction[1u64], direction[2u64])
+    let dir_len = dir_raw.length()
+    if !std.f32.is_finite(dir_len) || dir_len < 1e-12f32 {
+        return .Ok((false, [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], -1i32))
+    }
+    let dir = dir_raw.scale(1.0f32 / dir_len)
+    let max_t = distance
+    let best_t = std.f32.INFINITY
+    let best_n = math.Vec3.ZERO
+    let best_face = -1i32
+    let used_evaluated = false
+    if evaluated {
+        let ob_name = eng.value(object)?.id_name()
+        match eng.evaluated_mesh_named(ob_name) {
+            .Ok(mesh) => {
+                used_evaluated = true
+                let fi: u64 = 0u64
+                while fi < mesh.triangles.len() {
+                    let tri = mesh.triangles[fi]
+                    let pa = mesh.positions[tri[0u64].to_u64()]
+                    let pb = mesh.positions[tri[1u64].to_u64()]
+                    let pc = mesh.positions[tri[2u64].to_u64()]
+                    let a = math.Vec3.new(pa[0u64], pa[1u64], pa[2u64])
+                    let b = math.Vec3.new(pb[0u64], pb[1u64], pb[2u64])
+                    let c = math.Vec3.new(pc[0u64], pc[1u64], pc[2u64])
+                    dau_ray_tri(orig, dir, max_t, a, b, c, fi.to_i32(), mut best_t, mut best_n, mut best_face)
+                    fi += 1u64
+                }
+            }
+            .Err(_err) => {}
+        }
+    }
+    if !used_evaluated {
+        let mesh_old_opt: Option<u64> = match eng.value(object)?.follow("data") {
+            .Some(data) => {
+                if data.ty == "Mesh" {
+                    .Some(data.old)
+                } else {
+                    .None
+                }
+            }
+            .None => .None,
+        }
+        if mesh_old_opt is .Some(mesh_old) {
+            let mh = eng.handle(Key.id(mesh_old))?
+            let mesh = eng.mesh_read(mh)?
+            let face_count = mesh.face_count()
+            let fi: u64 = 0u64
+            while fi < face_count {
+                let start = mesh.face_offsets[fi].to_u64()
+                let end = mesh.face_offsets[fi + 1u64].to_u64()
+                if end >= start && end - start >= 3u64 {
+                    let v0i = mesh.corner_verts[start].to_u64()
+                    let v0p = mesh.positions[v0i]
+                    let v0 = math.Vec3.new(v0p[0u64], v0p[1u64], v0p[2u64])
+                    let k: u64 = start + 1u64
+                    while k < end - 1u64 {
+                        let v1i = mesh.corner_verts[k].to_u64()
+                        let v2i = mesh.corner_verts[k + 1u64].to_u64()
+                        let v1p = mesh.positions[v1i]
+                        let v2p = mesh.positions[v2i]
+                        let v1 = math.Vec3.new(v1p[0u64], v1p[1u64], v1p[2u64])
+                        let v2 = math.Vec3.new(v2p[0u64], v2p[1u64], v2p[2u64])
+                        dau_ray_tri(orig, dir, max_t, v0, v1, v2, fi.to_i32(), mut best_t, mut best_n, mut best_face)
+                        k += 1u64
+                    }
+                }
+                fi += 1u64
+            }
+        }
+    }
+    if best_face >= 0i32 {
+        let hit = orig.add(dir.scale(best_t))
+        return .Ok((true, [hit.x, hit.y, hit.z], [best_n.x, best_n.y, best_n.z], best_face))
+    }
+    .Ok((false, [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], -1i32))
+}
+
+// ---- Image dirty / ephemeral-packed state & scaling ----
+
+pub fn NativeEngine.image_mark_painted(mut eng: NativeEngine, image: Handle, was_unpacked: bool) {
+    let old = image.old()
+    eng.doc.authored_rev = next_authored_rev()
+    eng.doc.plan_rev = next_authored_rev()
+    let _ = eng.doc.dirty_images.insert(old)
+    if was_unpacked {
+        let _ = eng.doc.ephemeral_packed.insert(old)
+    }
+}
+
+pub fn NativeEngine.image_clear_dirty(mut eng: NativeEngine, image: Handle, clear_ephemeral: bool) {
+    let old = image.old()
+    eng.doc.authored_rev = next_authored_rev()
+    eng.doc.plan_rev = next_authored_rev()
+    if eng.doc.dirty_images.contains(old) {
+        let _ = eng.doc.dirty_images.remove(old)
+    }
+    if clear_ephemeral && eng.doc.ephemeral_packed.contains(old) {
+        let _ = eng.doc.ephemeral_packed.remove(old)
+    }
+}
+
+pub fn NativeEngine.image_is_dirty(eng: NativeEngine, image: Handle) -> bool {
+    return eng.doc.dirty_images.contains(image.old())
+}
+
+pub fn NativeEngine.image_is_ephemeral_packed(eng: NativeEngine, image: Handle) -> bool {
+    return eng.doc.ephemeral_packed.contains(image.old())
+}
+
+pub fn NativeEngine.has_dirty_images(eng: NativeEngine) -> bool {
+    for h in eng.items(Kind.Image) {
+        if eng.doc.dirty_images.contains(h.old()) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn NativeEngine.image_scale(
+    mut eng: NativeEngine,
+    image: Handle,
+    new_w: u32,
+    new_h: u32,
+    current: ba_core.dom.media.ImagePixels,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if new_w == 0u32 || new_h == 0u32 {
+        return .Err(ShimError.range("invalid image.scale dimensions"))
+    }
+    let pixels = match ba_core.checked_mul_u64(new_w.to_u64(), new_h.to_u64()) {
+        .Some(v) => v
+        .None => return .Err(ShimError.range("image.scale dimensions overflow"))
+    }
+    let out_len = match ba_core.checked_mul_u64(pixels, 4u64) {
+        .Some(v) => v
+        .None => return .Err(ShimError.range("image.scale dimensions overflow"))
+    }
+    eng.writable(image)?
+    let packed_none = match eng.image_packed_bytes(image)? {
+        .None => true
+        .Some(_b) => false,
+    }
+    let was_unpacked = packed_none || eng.image_is_ephemeral_packed(image)
+    let out = Vec.filled<f32>(out_len, 0.0f32)
+    let hmax = current.height.saturating_sub(1u32).to_u64()
+    let wmax = current.width.saturating_sub(1u32).to_u64()
+    let y: u64 = 0u64
+    while y < new_h.to_u64() {
+        let sy = (y * current.height.to_u64()) / new_h.to_u64()
+        if hmax < sy {
+            sy = hmax
+        }
+        let x: u64 = 0u64
+        while x < new_w.to_u64() {
+            let sx = (x * current.width.to_u64()) / new_w.to_u64()
+            if wmax < sx {
+                sx = wmax
+            }
+            let src_i = (sy * current.width.to_u64() + sx) * 4u64
+            let dst_i = (y * new_w.to_u64() + x) * 4u64
+            out[dst_i] = current.rgba[src_i]
+            out[dst_i + 1u64] = current.rgba[src_i + 1u64]
+            out[dst_i + 2u64] = current.rgba[src_i + 2u64]
+            out[dst_i + 3u64] = current.rgba[src_i + 3u64]
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let scaled = ba_core.dom.media.ImagePixels.new(new_w, new_h, move out)?
+    let is_float = (eng.value(image)?.int("gen_flag") & 1i64) != 0i64
+    if !is_float {
+        let ri: u64 = 0u64
+        while ri < scaled.rgba.len() {
+            let v = scaled.rgba[ri]
+            if !(v >= 0.0f32 && v <= 1.0f32) {
+                is_float = true
+                break
+            }
+            ri += 1u64
+        }
+    }
+    let key = image.key
+    eng.edit({ mut e => {
+        if e.value(key)?.field("gen_x").is_some() {
+            e.int(key, "gen_x", new_w.to_i64())?
+        }
+        if e.value(key)?.field("gen_y").is_some() {
+            e.int(key, "gen_y", new_h.to_i64())?
+        }
+        .Ok(())
+    }})?
+    let fmt: str = if is_float { "OPEN_EXR" } else { "PNG" }
+    eng.set_image_pixels_as(image, scaled, fmt)?
+    eng.image_mark_painted(image, was_unpacked)
+    .Ok(())
+}
+
+// ---- ID.copy() and D.orphans_purge() ----
+
+pub fn NativeEngine.copy_id(mut eng: NativeEngine, source: Handle) -> Result<Handle, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let copyable = match eng.value(source) {
+        .Ok(v) => v.field("id.name").is_some() && source.key.old == source.key.owner
+        .Err(err) => return .Err(err),
+    }
+    if !copyable {
+        return .Err(ShimError.invalid("copy() requires a top-level ID data-block"))
+    }
+    let kind = eng.kind(source)?
+    let code = kind.code()
+    if code.is_empty() {
+        return .Err(ShimError.unsupported("cannot copy this ID type"))
+    }
+    let base_name = eng.value(source)?.id_name()
+    let src_old = source.old()
+    let new_key = eng.edit({ mut e => {
+        let unique = unique_name(e.file(), kind, base_name)?
+        let code2 = kind.code()
+        let full_name: str = "${code2}${unique}"
+        let blocks = e.file().blocks_vec()
+        let id_pos_found = false
+        let id_pos: u64 = 0u64
+        let bi: u64 = 0u64
+        while bi < blocks.len() {
+            let b = blocks[bi]
+            if b.code != b"DATA" && b.old == src_old {
+                id_pos = bi
+                id_pos_found = true
+                break
+            }
+            bi += 1u64
+        }
+        if !id_pos_found {
+            return .Err(ShimError.removed("source ID block missing"))
+        }
+        let id_block = blocks[id_pos]
+        let owned_data = Vec.new<ba_blend.Block>()
+        let bi2: u64 = id_pos + 1u64
+        while bi2 < blocks.len() {
+            let b = blocks[bi2]
+            if b.code != b"DATA" {
+                break
+            }
+            owned_data.push(b)
+            bi2 += 1u64
+        }
+        let new_id = e.add_id(kind, unique)?
+        let src_id_bytes = e.file().payload_raw(id_block).to_vec()
+        {
+            let dst = e.bytes_mut(new_id)?
+            if dst.len() != src_id_bytes.len() {
+                return .Err(ShimError.range("invalid ID block payload size"))
+            }
+            let j: u64 = 0u64
+            while j < src_id_bytes.len() {
+                dst[j] = src_id_bytes[j]
+                j += 1u64
+            }
+        }
+        let remap = Map.with_capacity<u64, u64>(owned_data.len() + 1u64)
+        remap.insert(src_old, new_id.old)
+        let cloned_data = Vec.with_capacity<(Key, ba_blend.Block)>(owned_data.len())
+        let oi: u64 = 0u64
+        while oi < owned_data.len() {
+            let b = owned_data[oi]
+            let payload = e.file().payload_raw(b).to_vec()
+            let dk: Key = if b.sdna == 0u64 {
+                e.raw(new_id.old, payload.view_of())?
+            } else {
+                let ty_name: str = match e.owned.dna.structure(b.sdna) {
+                    .Some(st) => st.name.clone(),
+                    .None => return .Err(ShimError.invalid("unknown SDNA index")),
+                }
+                let k = e.add(new_id.old, ty_name, b.count)?
+                {
+                    let dst = e.bytes_mut(k)?
+                    let n = dst.len()
+                    if payload.len() < n {
+                        n = payload.len()
+                    }
+                    let j: u64 = 0u64
+                    while j < n {
+                        dst[j] = payload[j]
+                        j += 1u64
+                    }
+                }
+                k
+            }
+            remap.insert(b.old, dk.old)
+            cloned_data.push((dk, b))
+            oi += 1u64
+        }
+        let ptr_size = e.owned.header.pointer_size
+        let endian = e.owned.header.endian
+        let ptr_array_blocks = Set.new<u64>()
+        let id_offs = dau_pointer_offsets(e.owned.dna, id_block.sdna, id_block.count, ptr_size)
+        {
+            let buf = e.bytes_mut(new_id)?
+            let j: u64 = 0u64
+            while j < id_offs.len() {
+                let off = id_offs[j].0
+                let is_ptr_array = id_offs[j].1
+                let end_opt = ba_core.checked_add_u64(off, ptr_size)
+                if end_opt is .Some(end) {
+                    if end <= buf.len() {
+                        let old_ptr = dau_read_uint_at(endian, buf, off, ptr_size)
+                        if is_ptr_array && old_ptr != 0u64 {
+                            let _ = ptr_array_blocks.insert(old_ptr)
+                        }
+                        if remap.lookup(old_ptr) is .Some(mapped) {
+                            dau_write_uint_slice(endian, mut buf[off..end], mapped)?
+                        }
+                    }
+                }
+                j += 1u64
+            }
+        }
+        let ci: u64 = 0u64
+        while ci < cloned_data.len() {
+            let dk = cloned_data[ci].0
+            let b = cloned_data[ci].1
+            if b.sdna != 0u64 {
+                let offs = dau_pointer_offsets(e.owned.dna, b.sdna, b.count, ptr_size)
+                let buf = e.bytes_mut(dk)?
+                let j: u64 = 0u64
+                while j < offs.len() {
+                    let off = offs[j].0
+                    let is_ptr_array = offs[j].1
+                    let end_opt = ba_core.checked_add_u64(off, ptr_size)
+                    if end_opt is .Some(end) {
+                        if end <= buf.len() {
+                            let old_ptr = dau_read_uint_at(endian, buf, off, ptr_size)
+                            if is_ptr_array && old_ptr != 0u64 {
+                                let _ = ptr_array_blocks.insert(old_ptr)
+                            }
+                            if remap.lookup(old_ptr) is .Some(mapped) {
+                                dau_write_uint_slice(endian, mut buf[off..end], mapped)?
+                            }
+                        }
+                    }
+                    j += 1u64
+                }
+            }
+            ci += 1u64
+        }
+        let ci2: u64 = 0u64
+        while ci2 < cloned_data.len() {
+            let dk = cloned_data[ci2].0
+            let b = cloned_data[ci2].1
+            if b.sdna == 0u64 && ptr_array_blocks.contains(b.old) {
+                let buf = e.bytes_mut(dk)?
+                if ptr_size != 0u64 && buf.len() % ptr_size == 0u64 {
+                    let chunks = buf.len() / ptr_size
+                    let cidx: u64 = 0u64
+                    while cidx < chunks {
+                        let off = cidx * ptr_size
+                        let end = off + ptr_size
+                        let old_ptr = dau_read_uint_at(endian, buf, off, ptr_size)
+                        if old_ptr != 0u64 && old_ptr != src_old {
+                            if remap.lookup(old_ptr) is .Some(mapped) {
+                                dau_write_uint_slice(endian, mut buf[off..end], mapped)?
+                            }
+                        }
+                        cidx += 1u64
+                    }
+                }
+            }
+            ci2 += 1u64
+        }
+        e.string(new_id, "id.name", full_name)?
+        e.ptr(new_id, "id.next", 0u64)?
+        e.ptr(new_id, "id.prev", 0u64)?
+        e.ptr(new_id, "id.lib", 0u64)?
+        let src_flag = match e.value(Key.id(src_old)) {
+            .Ok(v) => v.int("id.flag")
+            .Err(_err) => 0i64,
+        }
+        e.int(new_id, "id.flag", src_flag & ((1i64 << 9i64) ^ -1i64))?
+        let id_sdna_opt = e.owned.dna.find("ID")
+        if id_sdna_opt is .Some(id_sdna) {
+            if e.owned.dna.field(id_sdna, "newid").is_some() {
+                e.ptr(new_id, "id.newid", 0u64)?
+            }
+            if e.owned.dna.field(id_sdna, "orig_id").is_some() {
+                e.ptr(new_id, "id.orig_id", 0u64)?
+            }
+            if e.owned.dna.field(id_sdna, "session_uid").is_some() {
+                e.int(new_id, "id.session_uid", 0i64)?
+            }
+        }
+        e.int(new_id, "id.us", 0i64)?
+        .Ok(new_id)
+    }})?
+    let src_key_ptr: u64 = match eng.value(source) {
+        .Ok(v) => {
+            if v.field("key").is_some() && (v.ty == "Mesh" || v.ty == "Curve" || v.ty == "Lattice") {
+                v.ptr("key")
+            } else {
+                0u64
+            }
+        }
+        .Err(_err) => 0u64,
+    }
+    let nk_owner = new_key.owner
+    let nk_old = new_key.old
+    let nk_data = new_key.data
+    if src_key_ptr != 0u64 {
+        let sk_opt: Option<Handle> = match eng.handle(Key.id(src_key_ptr)) {
+            .Ok(h) => .Some(h)
+            .Err(_err) => .None
+        }
+        if sk_opt is .Some(src_key_h) {
+            let cloned_key = eng.copy_id(src_key_h)?
+            let cloned_key_old = cloned_key.old()
+            let ck_owner = cloned_key.key.owner
+            let ck_old = cloned_key.key.old
+            let ck_data = cloned_key.key.data
+            eng.edit({ mut e => {
+                e.ptr(Key { owner: nk_owner, old: nk_old, data: nk_data }, "key", cloned_key_old)?
+                e.ptr(Key { owner: ck_owner, old: ck_old, data: ck_data }, "from", nk_old)?
+                e.int(Key { owner: ck_owner, old: ck_old, data: ck_data }, "id.us", 1i64)?
+                .Ok(())
+            }})?
+            return eng.handle(Key { owner: nk_owner, old: nk_old, data: nk_data })
+        }
+    }
+    eng.handle(Key { owner: nk_owner, old: nk_old, data: nk_data })
+}
+
+pub fn NativeEngine.orphans_purge(
+    mut eng: NativeEngine,
+    do_local_ids: bool,
+    do_linked_ids: bool,
+    do_recursive: bool,
+) -> Result<u64, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let total_removed: u64 = 0u64
+    while true {
+        let to_delete = Vec.new<u64>()
+        {
+            let file = eng.document()
+            let users = compute_id_users(file)
+            let blocks = file.blocks_vec()
+            let bi: u64 = 0u64
+            while bi < blocks.len() {
+                let b = blocks[bi]
+                let c0 = b.code[0u64]
+                let c1 = b.code[1u64]
+                let skip_code = b.code == b"DATA"
+                    || b.old == 0u64
+                    || b.code[2u64] != 0u8
+                    || b.code[3u64] != 0u8
+                    || (c0 == 83u8 && c1 == 67u8)
+                    || (c0 == 87u8 && c1 == 77u8)
+                    || (c0 == 83u8 && c1 == 82u8)
+                    || (c0 == 87u8 && c1 == 83u8)
+                    || (c0 == 83u8 && c1 == 78u8)
+                if skip_code {
+                    bi += 1u64
+                    continue
+                }
+                let v_opt = file.get(b.old)
+                if v_opt is .Some(v) {
+                    let has_id = false
+                    let linked = false
+                    let fake_user = false
+                    if v.ty == "ID" {
+                        has_id = true
+                        linked = v.ptr("lib") != 0u64
+                        fake_user = (v.int("flag") & 512i64) != 0i64
+                    } else if v.field("id.name").is_some() {
+                        has_id = true
+                        linked = v.ptr("id.lib") != 0u64
+                        fake_user = (v.int("id.flag") & 512i64) != 0i64
+                    }
+                    if has_id {
+                        let count_users = match users.lookup(b.old) {
+                            .Some(n) => n
+                            .None => 0i64,
+                        }
+                        if !fake_user && !(count_users > 0i64) {
+                            if c0 == 76u8 && c1 == 73u8 {
+                                if do_linked_ids {
+                                    to_delete.push(b.old)
+                                }
+                            } else if (linked && do_linked_ids) || (!linked && do_local_ids) {
+                                to_delete.push(b.old)
+                            }
+                        }
+                    }
+                }
+                bi += 1u64
+            }
+        }
+        if to_delete.is_empty() {
+            break
+        }
+        let count = to_delete.len()
+        eng.edit({ mut e => {
+            let gone = Set.new<(u64, u64)>()
+            let gi: u64 = 0u64
+            while gi < to_delete.len() {
+                let old = to_delete[gi]
+                let _ = gone.insert((old, old))
+                gi += 1u64
+            }
+            let di: u64 = 0u64
+            while di < to_delete.len() {
+                let old = to_delete[di]
+                let _ = clear_pointers(mut e, old, gone)?
+                di += 1u64
+            }
+            let xi: u64 = 0u64
+            while xi < to_delete.len() {
+                let old = to_delete[xi]
+                e.delete(Key.id(old))?
+                xi += 1u64
+            }
+            .Ok(())
+        }})?
+        total_removed += count
+        if !do_recursive {
+            break
+        }
+    }
+    .Ok(total_removed)
+}
