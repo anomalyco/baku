@@ -3708,7 +3708,7 @@ priv fn cl_pump_io(mut st: ClState, poll_ms: i64) needs { std.sys.Fs, ba_core.Co
         match st.worker {
             .Some(w) => match ba_core.os_proc_try_wait(w.handle) {
                 .Ok(opt) => match opt {
-                    .Some(code) => if code == 137i32 || code == 9i32 { killed = true },
+                    .Some(code) => if code == 137i32 { killed = true },
                     .None => {},
                 },
                 .Err(_e) => {},

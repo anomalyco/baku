@@ -1613,6 +1613,21 @@ priv fn p2pt_reactor_thread_entry(move init: P2ptReactorInit) -> () needs {
             return
         },
     }
+    if !(std.os.target() is .Wasm) {
+        let sizes: [i32; 4] = [8388608, 4194304, 2097152, 1048576]
+        if ep.udp4 is .Some(s4) {
+            if s4.fd is .Some(fd4) {
+                for sz in sizes { if p2pt_try_setopt_fd(fd4, std.os.SOL_SOCKET, std.os.SO_RCVBUF, sz) { break } }
+                for sz in sizes { if p2pt_try_setopt_fd(fd4, std.os.SOL_SOCKET, std.os.SO_SNDBUF, sz) { break } }
+            }
+        }
+        if ep.udp6 is .Some(s6) {
+            if s6.fd is .Some(fd6) {
+                for sz in sizes { if p2pt_try_setopt_fd(fd6, std.os.SOL_SOCKET, std.os.SO_RCVBUF, sz) { break } }
+                for sz in sizes { if p2pt_try_setopt_fd(fd6, std.os.SOL_SOCKET, std.os.SO_SNDBUF, sz) { break } }
+            }
+        }
+    }
     let iv4 = Vec.new<p2p_core.IpAddr>()
     for o in local_v4 { iv4.push(p2p_core.IpAddr.V4 { octets: o }) }
     if iv4.len() > 0u64 { ep.primary_v4 = iv4[0u64] }

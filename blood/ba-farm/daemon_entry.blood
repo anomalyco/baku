@@ -1141,9 +1141,9 @@ priv fn dentry_write_status_snapshot(runtime_root: str, snapshot_json: str) need
     let _ = try { std.sys.Fs.write_atomic(path, bytes.view_of())? } catch { std.sys.IoError { .. } => {} }
 }
 
-priv fn dentry_refresh_cloud_costs(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, env: DentryEnv) needs { FarmOs, std.sys.Fs, std.sys.Clock } {
+priv fn dentry_refresh_cloud_costs(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, env: DentryEnv, trust_base: str) needs { FarmOs, std.sys.Fs, std.sys.Clock } {
     let cloud_dir = "${env.state_dir}/farm/cloud"
-    let cfg = try { reg_load()? } catch { _ => return }
+    let cfg = try { reg_load_from("${trust_base}/farm/providers")? } catch { _ => return }
     let now_unix = fos_wall_secs().to_u64()
     let hourly: u64 = 0u64
     let spent: u64 = 0u64
@@ -2024,7 +2024,7 @@ priv fn dentry_home_admin_entry(move ctx: DentryHomeAdminCtx) -> () needs { Farm
             let now_pub = fos_now_ms()
             let seq = broker_telemetry_changed(h)
             if now_pub >= last_pub + 1000u64 || seq != last_seq {
-                dentry_refresh_cloud_costs(h, env.clone())
+                dentry_refresh_cloud_costs(h, env.clone(), tpaths.trust_base.clone())
                 last_pub = now_pub
                 last_seq = broker_telemetry_changed(h)
                 dentry_publish_home_status(env.runtime_root.clone(), h)

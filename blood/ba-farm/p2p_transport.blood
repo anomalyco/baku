@@ -148,6 +148,31 @@ pub layer FarmTransport.P2p: FarmTransport needs {
             p2pt_drop_state(move state)
             fail TransportError.new(ik, 0u64, im)
         }
+        if cfg.relay {
+            let wait_deadline = p2p_core.mc_sat_add(std.sys.Clock.now(), 2000000000u64)
+            loop {
+                let ready = std.sync.Shared.with_mutex(state, { g => g.relay_authed })
+                if ready { break }
+                let now = std.sys.Clock.now()
+                if now >= wait_deadline { break }
+                let step = std.sync.Shared.with_mutex(state, { mut g =>
+                    if g.relay_authed {
+                        P2ptWaitStep.Done { n: 1u64 }
+                    } else {
+                        g.bell_waiters += 1u64
+                        P2ptWaitStep.Wait { bell: std.sync.Shared.share(g.bell) }
+                    }
+                })
+                match move step {
+                    .Wait { bell } => {
+                        let wn = p2pt_wait_remaining_ns(std.sys.Clock.now(), wait_deadline)
+                        p2pt_wait_bell(move bell, wn)
+                    },
+                    .Done { n } => { let _ = n; break },
+                    .Fail { .. } => break,
+                }
+            }
+        }
         let item = P2ptHandle.Ep { state: move state, reactor: move reactor_opt }
         match std.hot.try_box_new_shared<P2ptHandle>(move item) {
             .Ok(h) => h,

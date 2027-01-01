@@ -794,8 +794,13 @@ pub fn i_wait_json_field(
 }
 
 pub fn i_lane_broker_pid(l: Lane) -> Option<u32> needs { ChaosOs, std.sys.Env, std.sys.Fs } {
-    let r: Result<Option<u32>, ChaosError> = try proc_broker_for(path_join(l.root_path(), "rt"), "worker-broker.lock", "--farm-worker")
-    match r {
+    let rt = path_join(l.root_path(), "rt")
+    let r1: Result<Option<u32>, ChaosError> = try proc_broker_for(rt.clone(), "broker.lock", "--farm-worker")
+    if r1 is .Ok(.Some(pid)) {
+        return .Some(pid)
+    }
+    let r2: Result<Option<u32>, ChaosError> = try proc_broker_for(rt, "worker-broker.lock", "--farm-worker")
+    match r2 {
         .Ok(v) => v,
         .Err(_) => .None
     }
