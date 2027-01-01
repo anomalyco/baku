@@ -20,7 +20,7 @@ pub fn ba_sup_cp_cb(ctx: u64, op: u32) -> i32 {
 }
 
 // Control-plane hook opcodes (must match crates/ba-core/src/engine_abi/cp_hook.rs
-// and blood/ba_bridge/bridge.blood). Kept here so ba_supervisor builds as a
+// and the pure-Blood command layer). Kept here so ba_supervisor builds as a
 // standalone cdylib without linking libba_ffi.
 pub const CP_NOOP: u32 = 0
 pub const CP_SPEC_ADMIT: u32 = 1

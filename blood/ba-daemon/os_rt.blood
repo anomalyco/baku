@@ -41,7 +41,7 @@ pub extern service Os {
     fn atomic_swap(h: u64, desired: u64) -> u64 = "ba_os_atomic_swap";
     fn atomic_free(h: u64) = "ba_os_atomic_free";
 
-    // Refcounted 32-bit atomics (use atomic32_ptr(h) as cancel_ptr for Rust ba_eng_exec_*)
+    // Refcounted 32-bit atomics (use atomic32_ptr(h) as cancel_ptr for ba_host.eng_exec_*)
     fn atomic32_new(init: u32) -> u64 = "ba_os_atomic32_new";
     fn atomic32_ptr(h: u64) -> u64 = "ba_os_atomic32_ptr";
     fn atomic32_load(h: u64) -> u32 = "ba_os_atomic32_load";

@@ -1,0 +1,1621 @@
+// SPDX-License-Identifier: MIT
+// Live core service layers for ba_host: rendering (ba_core), blend file I/O
+// (ba_blend), scene graph encoding (ba_scene_graph) and frame management
+// (ba_frames).
+namespace ba_host
+
+priv const sc_INFINITE_TIMEOUT_NS: i64 = 9223372036854775807i64
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn sc_jset(mut o: std.json.Value, k: str, val: std.json.Value) {
+    let v: std.json.Value = val.clone()
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+priv fn sc_jpush(mut arr: std.json.Value, val: std.json.Value) {
+    let v: std.json.Value = val.clone()
+    ba_commands.jv.push(mut arr, move v)
+}
+
+priv fn sc_proto_code(c: ba_core.engine_abi.ErrorCode) -> ba_protocol.ErrorCode {
+    match c {
+        .AuthError => .AuthError,
+        .ParseError => .ParseError,
+        .UnknownCommand => .UnknownCommand,
+        .ValidationError => .ValidationError,
+        .NotFound => .NotFound,
+        .InvalidState => .InvalidState,
+        .DriverUnsafe => .DriverUnsafe,
+        .BlenderError => .BlenderError,
+        .JobCancelled => .JobCancelled,
+        .SessionStopping => .SessionStopping,
+        .SessionCapacity => .SessionCapacity,
+        .Timeout => .Timeout,
+        .ScriptError => .ScriptError,
+        .InternalError => .InternalError,
+    }
+}
+
+priv fn sc_core_cmd_err(e: ba_core.engine_abi.CommandError) -> ba_protocol.CommandError {
+    let out: ba_protocol.CommandError = ba_protocol.CommandError.new(sc_proto_code(e.code), e.message.clone())
+    match e.fix_hint {
+        .Some(h) => { out.fix_hint = .Some(h.clone()) },
+        .None => {},
+    }
+    match e.details {
+        .Some(d) => { out.details = .Some(d.clone()) },
+        .None => {},
+    }
+    out
+}
+
+priv fn sc_core_shim(e: ba_core.dom.ShimError) -> ba_commands.dom.ShimError {
+    ba_commands.dom.ShimError.new(e.code, e.kind.clone(), e.message.clone())
+}
+
+priv fn sc_active_frame(e: ba_commands.dom.NativeEngine) -> i32 {
+    if e.doc.scenes.len() == 0u64 {
+        return 1i32
+    }
+    let active = e.doc.active_scene_name
+    let i: u64 = 0u64
+    while i < e.doc.scenes.len() {
+        if e.doc.scenes[i].name == active {
+            return e.doc.scenes[i].frame_current
+        }
+        i = i + 1u64
+    }
+    e.doc.scenes[0].frame_current
+}
+
+priv fn sc_file_len(path: str) -> u64 needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path.clone())?
+        st.len
+    } catch {
+        _ => 0u64,
+    }
+}
+
+priv fn sc_is_dir_fs(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path.clone())?
+        st.kind is std.sys.FileKind.Dir
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn sc_bg_u8(x: f32) -> u8 {
+    let c = std.f32.clamp(x, 0.0f32, 1.0f32)
+    std.f32.round(c * 255.0f32).to_u8()
+}
+
+priv fn sc_backend_label(b: ba_core.preview_raster.Backend) -> str {
+    match b {
+        .Cpu => "Cpu",
+        .Gpu => "Gpu",
+    }
+}
+
+priv fn sc_json_vec3(v: std.json.Value) -> Option<[f64; 3]> {
+    let items = ba_core.j_as_vec(v)
+    if items.len() != 3u64 {
+        return .None
+    }
+    let x = match items[0].as_f64() {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let y = match items[1].as_f64() {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let z = match items[2].as_f64() {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    .Some([x, y, z])
+}
+
+priv fn sc_json_vec4(v: std.json.Value) -> Option<[f64; 4]> {
+    let items = ba_core.j_as_vec(v)
+    if items.len() != 4u64 {
+        return .None
+    }
+    let a = match items[0].as_f64() {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let b = match items[1].as_f64() {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let c = match items[2].as_f64() {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let d = match items[3].as_f64() {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    .Some([a, b, c, d])
+}
+
+priv fn sc_json_vec3_field(v: std.json.Value, key: str) -> Option<[f64; 3]> {
+    match ba_core.j_get(v, key) {
+        .Some(x) => sc_json_vec3(x),
+        .None => .None,
+    }
+}
+
+priv fn sc_json_vec4_field(v: std.json.Value, key: str) -> Option<[f64; 4]> {
+    match ba_core.j_get(v, key) {
+        .Some(x) => sc_json_vec4(x),
+        .None => .None,
+    }
+}
+
+priv fn sc_json_opt_str_field(v: std.json.Value, key: str) -> Option<str> {
+    match ba_core.j_get(v, key) {
+        .Some(x) => {
+            if x.is_null() {
+                .None
+            } else {
+                x.as_str()
+            }
+        },
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CoreSvc render conversions
+// ---------------------------------------------------------------------------
+
+priv fn sc_preview_preset(p: ba_commands.dom.PreviewPreset) -> ba_core.preview_raster.Preset {
+    match p {
+        .Workbench => .Workbench,
+        .Wireframe => .Wireframe,
+        .Solid => .Workbench,
+        .Material => .Workbench,
+    }
+}
+
+priv fn sc_preview_device(d: ba_commands.dom.PreviewDevice, gpu_ok: bool) -> ba_core.preview_raster.Device {
+    match d {
+        .Cpu => .Cpu,
+        .Gpu => {
+            if gpu_ok {
+                .Gpu
+            } else {
+                .Cpu
+            }
+        },
+        .Auto => {
+            if gpu_ok {
+                .Auto
+            } else {
+                .Cpu
+            }
+        },
+    }
+}
+
+priv fn sc_preview_settings(s: ba_commands.dom.PreviewSettings) -> ba_core.preview_raster.Settings {
+    let out = ba_core.preview_raster.Settings.default()
+    out.width = s.width.to_u64()
+    out.height = s.height.to_u64()
+    out.preset = sc_preview_preset(s.preset)
+    out.background = [
+        sc_bg_u8(s.background[0]),
+        sc_bg_u8(s.background[1]),
+        sc_bg_u8(s.background[2]),
+        sc_bg_u8(s.background[3]),
+    ]
+    if s.film_transparent {
+        out.background = [0u8, 0u8, 0u8, 0u8]
+    }
+    out.ssaa = s.samples > 1u32
+    out
+}
+
+priv fn sc_preview_output(core: ba_core.dom.render.RenderOutput) -> ba_commands.dom.RenderOutput {
+    let out = ba_commands.dom.RenderOutput.default_output()
+    out.width = core.width
+    out.height = core.height
+    out.rgba = core.rgba.clone()
+    out.depth = core.depth.clone()
+    out.linear = core.linear.clone()
+    out.frame = core.frame
+    out.revision = core.revision
+    out.samples = core.samples
+    out.render_ms = core.render_ms
+    out.elapsed_ms = core.elapsed_ms
+    out.engine = core.engine.clone()
+    let label = match core.preview_backend {
+        .Some(b) => sc_backend_label(b),
+        .None => "",
+    }
+    out.device = label.clone()
+    out.backend = label
+    out
+}
+
+priv fn sc_cycles_output(core: ba_core.dom.render.RenderOutput, device: str) -> ba_commands.dom.RenderOutput {
+    let out = ba_commands.dom.RenderOutput.default_output()
+    out.width = core.width
+    out.height = core.height
+    out.rgba = core.rgba.clone()
+    out.depth = core.depth.clone()
+    out.linear = core.linear.clone()
+    out.frame = core.frame
+    out.revision = core.revision
+    out.samples = core.samples
+    out.render_ms = core.render_ms
+    out.elapsed_ms = core.elapsed_ms
+    out.engine = if core.engine.len() > 0u64 { core.engine.clone() } else { "CYCLES" }
+    out.device = device.clone()
+    out.backend = "Cycles"
+    out
+}
+
+priv fn sc_live_config(cfg: ba_commands.dom.LiveConfig) -> ba_core.cycles_live.LiveConfig {
+    let spp: u32 = if cfg.samples > 0u32 { cfg.samples } else { 1u32 }
+    let samples = Vec.with_capacity<u32>(1u64)
+    samples.push(spp)
+    let binary: str = if cfg.worker.len() > 0u64 { cfg.worker.clone() } else { "" }
+    let out = ba_core.cycles_live.LiveConfig.new(binary, cfg.width, cfg.height, samples)
+    out.device = if cfg.device.len() > 0u64 { cfg.device.clone() } else { "CPU" }
+    out.denoise = cfg.denoise
+    out.need_linear = true
+    out
+}
+
+priv fn sc_apply_cycles_cfg(mut ce: ba_core.dom.NativeEngine, cfg: ba_commands.dom.LiveConfig)
+    needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let _ = ce.rna_set_i32("scene.render.resolution_x", cfg.width.to_i32())
+    let _ = ce.rna_set_i32("scene.render.resolution_y", cfg.height.to_i32())
+    let _ = ce.rna_set_i32("scene.render.resolution_percentage", 100i32)
+    let _ = ce.rna_set_bool("scene.render.film_transparent", cfg.film_transparent)
+    let _ = ce.rna_set_i32("scene.cycles.seed", cfg.seed)
+    let _ = ce.rna_set_bool("scene.cycles.use_adaptive_sampling", cfg.adaptive_sampling)
+    let _ = ce.rna_set_f64("scene.cycles.adaptive_threshold", cfg.adaptive_threshold.to_f64())
+    if cfg.tile_size > 0i32 {
+        let _ = ce.rna_set_i32("scene.cycles.tile_size", cfg.tile_size)
+    }
+    if cfg.denoiser.len() > 0u64 {
+        let _ = ce.rna_set_str("scene.cycles.denoiser", cfg.denoiser.clone())
+    }
+    match cfg.camera {
+        .Some(cam) => {
+            if cam.len() > 0u64 {
+                let _ = ce.rna_set_str("scene.camera", cam.clone())
+            }
+        },
+        .None => {},
+    }
+    match cfg.border {
+        .Some(b) => {
+            let _ = ce.rna_set_bool("scene.render.use_border", true)
+            let _ = ce.rna_set_bool("scene.render.use_crop_to_border", cfg.crop_to_border)
+            let _ = ce.rna_set_f64("scene.render.border_min_x", b[0].to_f64())
+            let _ = ce.rna_set_f64("scene.render.border_min_y", b[1].to_f64())
+            let _ = ce.rna_set_f64("scene.render.border_max_x", b[2].to_f64())
+            let _ = ce.rna_set_f64("scene.render.border_max_y", b[3].to_f64())
+        },
+        .None => {
+            let _ = ce.rna_set_bool("scene.render.use_border", false)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CoreSvc schemas, sidecar, lasso, compositor
+// ---------------------------------------------------------------------------
+
+priv fn sc_schema_search(query: str, kind_filter: Option<str>, limit: Option<u64>) -> std.json.Value
+    needs { ba_core.CoreOs } {
+    let params = ba_commands.jv.obj()
+    sc_jset(mut params, "query", ba_commands.jv.str_v(query))
+    match kind_filter {
+        .Some(k) => {
+            if k.len() > 0u64 {
+                sc_jset(mut params, "category", ba_commands.jv.str_v(k))
+            }
+        },
+        .None => {},
+    }
+    match limit {
+        .Some(l) => { sc_jset(mut params, "limit", ba_commands.jv.u64_v(l)) },
+        .None => {},
+    }
+    match ba_core.schema_oracle.search(params) {
+        .Ok(v) => v,
+        .Err(_) => {
+            let o = ba_commands.jv.obj()
+            sc_jset(mut o, "query", ba_commands.jv.str_v(query))
+            sc_jset(mut o, "total_matches", ba_commands.jv.u64_v(0u64))
+            let items = ba_commands.jv.arr()
+            sc_jset(mut o, "items", items)
+            o
+        },
+    }
+}
+
+priv fn sc_schema_describe(name: str, kind_filter: Option<str>) -> Option<std.json.Value>
+    needs { ba_core.CoreOs } {
+    let params = ba_commands.jv.obj()
+    sc_jset(mut params, "id", ba_commands.jv.str_v(name))
+    match kind_filter {
+        .Some(k) => {
+            if k.len() > 0u64 {
+                sc_jset(mut params, "kind", ba_commands.jv.str_v(k))
+            }
+        },
+        .None => {},
+    }
+    match ba_core.schema_oracle.describe(params) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn sc_schema_struct_count() -> u64 needs { ba_core.CoreOs } {
+    match ba_core.schema_oracle.struct_count() {
+        .Ok(n) => n,
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn sc_cam_projection(p: ba_commands.svc.types.CamProjection) -> ba_core.cam_sidecar.CamProjection {
+    match p {
+        .Perspective => .Perspective,
+        .Ortho => .Ortho,
+    }
+}
+
+priv fn sc_core_sidecar(s: ba_commands.svc.types.CamSidecar) -> ba_core.cam_sidecar.CamSidecar {
+    let panels = Vec.with_capacity<ba_core.cam_sidecar.CamPanel>(s.panels.len())
+    let i: u64 = 0u64
+    while i < s.panels.len() {
+        let p = s.panels[i].clone()
+        panels.push(ba_core.cam_sidecar.CamPanel {
+            name: p.name.clone(),
+            rect_px: p.rect_px,
+            projection: sc_cam_projection(p.projection),
+            camera_pos: p.camera_pos,
+            forward: p.forward,
+            right: p.right,
+            up: p.up,
+            fov_y_rad: p.fov_y_rad,
+            ortho_scale: p.ortho_scale,
+            view_plane: p.view_plane,
+            near: p.near,
+            far: p.far,
+        })
+        i = i + 1u64
+    }
+    ba_core.cam_sidecar.CamSidecar {
+        version: s.version,
+        width: s.width,
+        height: s.height,
+        scene_path: s.scene_path.clone(),
+        frame: s.frame,
+        panels: panels,
+    }
+}
+
+priv fn sc_write_cam_sidecar(image_path: str, sidecar: ba_commands.svc.types.CamSidecar)
+    -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs } {
+    if sidecar.panels.len() == 0u64 || ba_core.cam_sidecar.is_internal_staging_file(image_path) {
+        return .Ok("")
+    }
+    let target = ba_core.cam_sidecar.cam_sidecar_path(image_path)
+    match ba_core.path_parent(target.clone()) {
+        .Some(parent) => {
+            if parent.len() > 0u64 {
+                try {
+                    std.sys.Fs.make_dir_all(parent.clone())?
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        return .Err(ba_commands.jv.err_val(std.sys.IoKind.message(kind)))
+                    },
+                }
+            }
+        },
+        .None => {},
+    }
+    ba_core.cam_sidecar.write_cam_sidecar(image_path, sc_core_sidecar(sidecar))
+    match ba_core.fs_is_file(target.clone()) {
+        .Ok(true) => .Ok(target),
+        .Ok(false) => .Err(ba_commands.jv.err_val("failed to write camera sidecar")),
+        .Err(err) => .Err(ba_commands.jv.err_val(ba_core.Error.format(err))),
+    }
+}
+
+priv fn sc_lasso_region(reg: ba_commands.svc.types.LassoRegion) -> ba_core.lasso.LassoRegion {
+    match reg {
+        .Polygon { points } => .Polygon(points.clone()),
+        .PolygonPx { points } => .PolygonPx(points.clone()),
+        .Rect { rect } => .Rect(rect),
+    }
+}
+
+priv fn sc_parse_out_str_field(v: std.json.Value, key: str) -> Option<str> {
+    match ba_core.j_get(v, key) {
+        .Some(x) => {
+            if x.is_null() {
+                .None
+            } else {
+                x.as_str()
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn sc_lasso_result_from_json(v: std.json.Value, fallback_frame: i32, fallback_w: u32, fallback_h: u32)
+    -> ba_commands.svc.types.LassoResult {
+    let hit = ba_core.j_get_bool(v, "hit").unwrap_or(false)
+    let rays_cast = ba_core.j_get_u64(v, "rays_cast").unwrap_or(0u64)
+    let hit_count = ba_core.j_get_u64(v, "hit_count").unwrap_or(0u64)
+    let hit_objects = Vec.new<(str, u64)>()
+    match ba_core.j_get(v, "hit_objects") {
+        .Some(hv) => {
+            let arr = ba_core.j_as_vec(hv)
+            let hi: u64 = 0u64
+            while hi < arr.len() {
+                let item = arr[hi].clone()
+                let nm = ba_core.j_get_str(item, "name").unwrap_or("")
+                let cnt = ba_core.j_get_u64(item, "hit_count").unwrap_or(0u64)
+                hit_objects.push((nm, cnt))
+                hi = hi + 1u64
+            }
+        },
+        .None => {},
+    }
+    let center = sc_json_vec3_field(v, "center")
+    let nearest = sc_json_vec3_field(v, "nearest")
+    let normal = sc_json_vec3_field(v, "normal")
+    let mut_bmin: Option<[f64; 3]> = .None
+    let mut_bmax: Option<[f64; 3]> = .None
+    match ba_core.j_get(v, "bbox") {
+        .Some(bv) => {
+            if !bv.is_null() {
+                mut_bmin = sc_json_vec3_field(bv, "min")
+                mut_bmax = sc_json_vec3_field(bv, "max")
+            }
+        },
+        .None => {},
+    }
+    let radius = ba_core.j_get_f64(v, "radius").unwrap_or(0.0f64)
+    let panel = sc_json_opt_str_field(v, "panel")
+    let panels_hit = Vec.new<str>()
+    match ba_core.j_get(v, "panels_hit") {
+        .Some(pv) => {
+            let arr = ba_core.j_as_vec(pv)
+            let pi: u64 = 0u64
+            while pi < arr.len() {
+                match arr[pi].as_str() {
+                    .Some(s) => panels_hit.push(s),
+                    .None => {},
+                }
+                pi = pi + 1u64
+            }
+        },
+        .None => {},
+    }
+    let frame: i32 = match ba_core.j_get_i64(v, "frame") {
+        .Some(n) => n.to_i32(),
+        .None => fallback_frame,
+    }
+    let image = ba_core.j_get_str(v, "image").unwrap_or("")
+    let mut_iw: u32 = fallback_w
+    let mut_ih: u32 = fallback_h
+    match ba_core.j_get(v, "image_size") {
+        .Some(sv) => {
+            let arr = ba_core.j_as_vec(sv)
+            if arr.len() == 2u64 {
+                match arr[0].as_u64() {
+                    .Some(n) => { mut_iw = n.to_u32() },
+                    .None => {},
+                }
+                match arr[1].as_u64() {
+                    .Some(n) => { mut_ih = n.to_u32() },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    let lasso_bbox_px = sc_json_vec4_field(v, "lasso_bbox_px")
+    let lasso_bbox_norm = sc_json_vec4_field(v, "lasso_bbox_norm")
+    let mut_crop_path: Option<str> = .None
+    match ba_core.j_get(v, "crop") {
+        .Some(cv) => {
+            if !cv.is_null() {
+                mut_crop_path = ba_core.j_get_str(cv, "path")
+            }
+        },
+        .None => {},
+    }
+    let mut_out_path = sc_json_opt_str_field(v, "out_path")
+    let agent_prompt = ba_core.j_get_str(v, "agent_prompt").unwrap_or("")
+    let elapsed_ms = ba_core.j_get_f64(v, "elapsed_ms").unwrap_or(0.0f64)
+    ba_commands.svc.types.LassoResult {
+        hit: hit,
+        rays_cast: rays_cast,
+        hit_count: hit_count,
+        hit_objects: hit_objects,
+        center: center,
+        nearest: nearest,
+        normal: normal,
+        bbox_min: mut_bmin,
+        bbox_max: mut_bmax,
+        radius: radius,
+        panel: panel,
+        panels_hit: panels_hit,
+        frame: frame,
+        image: image,
+        image_size: [mut_iw, mut_ih],
+        lasso_bbox_px: lasso_bbox_px,
+        lasso_bbox_norm: lasso_bbox_norm,
+        crop_path: mut_crop_path,
+        out_path: mut_out_path,
+        agent_prompt: agent_prompt,
+        elapsed_ms: elapsed_ms,
+    }
+}
+
+priv fn sc_compositor_format(fmt: ba_core.compositor.FileOutputFormat) -> str {
+    match fmt {
+        .Png => "PNG",
+        .Jpeg => "JPEG",
+        .OpenExr => "OPEN_EXR",
+        .OpenExrMultilayer => "OPEN_EXR_MULTILAYER",
+    }
+}
+
+priv fn sc_compositor_files(out_reqs: [ba_core.compositor.FileOutputRequest]) -> Vec<ba_commands.svc.types.CompositorFileOut>
+    needs { std.sys.Fs } {
+    let files = Vec.new<ba_commands.svc.types.CompositorFileOut>()
+    let i: u64 = 0u64
+    while i < out_reqs.len() {
+        let req = out_reqs[i].clone()
+        if req.slots.len() > 0u64 {
+            let is_multi = match req.format {
+                .OpenExrMultilayer => true,
+                _ => false,
+            }
+            if is_multi {
+                let path = ba_core.compositor.FileOutputRequest.resolve_path(req.clone(), "", req.format)
+                let slot0 = req.slots[0].clone()
+                let name: str = if req.file_name.len() > 0u64 { req.file_name.clone() } else { "Image" }
+                files.push(ba_commands.svc.types.CompositorFileOut {
+                    name: name,
+                    path: path.clone(),
+                    format: "OPEN_EXR_MULTILAYER",
+                    width: slot0.image.width.to_u32(),
+                    height: slot0.image.height.to_u32(),
+                    bytes: sc_file_len(path),
+                })
+            } else {
+                let si: u64 = 0u64
+                while si < req.slots.len() {
+                    let slot = req.slots[si].clone()
+                    let path = ba_core.compositor.FileOutputRequest.resolve_path(req.clone(), slot.name.clone(), slot.format)
+                    let name: str = if slot.name.len() > 0u64 { slot.name.clone() } else { req.file_name.clone() }
+                    files.push(ba_commands.svc.types.CompositorFileOut {
+                        name: name,
+                        path: path.clone(),
+                        format: sc_compositor_format(slot.format),
+                        width: slot.image.width.to_u32(),
+                        height: slot.image.height.to_u32(),
+                        bytes: sc_file_len(path),
+                    })
+                    si = si + 1u64
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    files
+}
+
+priv fn sc_eval_compositor(e: ba_commands.dom.NativeEngine, out: ba_commands.dom.RenderOutput, base_dir: str)
+    -> Result<ba_commands.svc.types.CompositorEvalResp, ba_protocol.CommandError>
+    needs { HostOs, ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let started = std.perf.now_ns()
+    let w = out.width
+    let h = out.height
+    let warnings = Vec.new<str>()
+    let wi: u64 = 0u64
+    while wi < out.warnings.len() {
+        warnings.push(out.warnings[wi].clone())
+        wi = wi + 1u64
+    }
+    let files = Vec.new<ba_commands.svc.types.CompositorFileOut>()
+    let dg = e.doc_gen
+    let ar = e.authored_rev_val
+    let pair = match core_slot_take_synced(e) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(ba_commands.jv.err_internal(msg)),
+    }
+    let handle = pair.0
+    let ce = pair.1
+    let graph_opt = ce.scene_compositor()
+    let mut_res = out
+    match graph_opt {
+        .Some(graph) => {
+            let w64 = w.to_u64()
+            let h64 = h.to_u64()
+            let pixels = w64 * h64
+            let combined: ba_core.compositor.FloatImage = if mut_res.linear.len() == pixels && pixels > 0u64 {
+                ba_core.compositor.FloatImage.from_pixels(w64, h64, mut_res.linear.clone())
+            } else {
+                ba_core.compositor.FloatImage.from_srgb_rgba8(w64, h64, mut_res.rgba.view_of())
+            }
+            let passes = ba_core.compositor.RenderPasses.new(move combined)
+            let ai: u64 = 0u64
+            while ai < mut_res.aovs.len() {
+                let pair_aov = mut_res.aovs[ai].clone()
+                let (aname, data) = pair_aov
+                if data.len() == pixels {
+                    let img = ba_core.compositor.FloatImage.from_scalar(w64, h64, data.view_of())
+                    passes.insert(aname, move img)
+                } else if data.len() == pixels * 4u64 {
+                    let px = Vec.with_capacity<[f32; 4]>(pixels)
+                    let pi: u64 = 0u64
+                    while pi < pixels {
+                        let b = pi * 4u64
+                        px.push([data[b], data[b + 1u64], data[b + 2u64], data[b + 3u64]])
+                        pi = pi + 1u64
+                    }
+                    let img = ba_core.compositor.FloatImage.from_pixels(w64, h64, move px)
+                    passes.insert(aname, move img)
+                }
+                ai = ai + 1u64
+            }
+            let bd: Option<str> = if base_dir.len() > 0u64 { .Some(base_dir.clone()) } else { .None }
+            let ctx = ba_core.compositor.EvalContext {
+                width: w64,
+                height: h64,
+                frame: mut_res.frame,
+                passes: move passes,
+                already_denoised: false,
+                blend_dir: bd,
+                camera: .None,
+            }
+            let result = ba_core.compositor.evaluate_graph(graph, ctx)
+            let rwi: u64 = 0u64
+            while rwi < result.warnings.len() {
+                warnings.push(result.warnings[rwi].clone())
+                rwi = rwi + 1u64
+            }
+            match ba_core.compositor.write_file_outputs_basic(result.file_outputs) {
+                .Ok(_) => {
+                    let built = sc_compositor_files(result.file_outputs)
+                    let bi: u64 = 0u64
+                    while bi < built.len() {
+                        files.push(built[bi].clone())
+                        bi = bi + 1u64
+                    }
+                },
+                .Err(err) => {
+                    if handle != 0u64 {
+                        core_slot_put(handle, move ce, dg, ar)
+                    }
+                    return .Err(ba_commands.jv.err_internal(ba_core.Error.format(err)))
+                },
+            }
+        },
+        .None => {},
+    }
+    if handle != 0u64 {
+        core_slot_put(handle, move ce, dg, ar)
+    }
+    let now = std.perf.now_ns()
+    .Ok(ba_commands.svc.types.CompositorEvalResp {
+        files: files,
+        width: w,
+        height: h,
+        elapsed_ms: ba_commands.jv.ns_to_ms_round2(now - started),
+        warnings: warnings,
+    })
+}
+
+priv fn sc_evaluate_lasso(
+    e: ba_commands.dom.NativeEngine,
+    reg: ba_commands.svc.types.LassoRegion,
+    cam_meta: Option<std.json.Value>,
+    img_w: u32,
+    img_h: u32,
+    margin: f64,
+) -> Result<ba_commands.svc.types.LassoResult, ba_protocol.CommandError>
+    needs { HostOs, ba_core.CoreOs, std.sys.Env, std.sys.Fs, std.sys.FsSys } {
+    let started = std.perf.now_ns()
+    let eval_frame = sc_active_frame(e)
+    let dg = e.doc_gen
+    let ar = e.authored_rev_val
+    let pair = match core_slot_take_synced(e) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(ba_commands.jv.err_internal(msg)),
+    }
+    let handle = pair.0
+    let ce = pair.1
+    let mut_sidecar: Option<ba_core.cam_sidecar.CamSidecar> = .None
+    match cam_meta {
+        .Some(meta) => {
+            match ba_core.cam_sidecar.parse_cam_meta_value(meta, [img_w, img_h]) {
+                .Ok(sc) => { mut_sidecar = .Some(sc) },
+                .Err(msg) => {
+                    if handle != 0u64 {
+                        core_slot_put(handle, move ce, dg, ar)
+                    }
+                    return .Err(ba_commands.jv.err_val(msg))
+                },
+            }
+        },
+        .None => {
+            let snap = match ba_core.dom.NativeEngine.snapshot(mut ce) {
+                .Ok(s) => s,
+                .Err(err) => {
+                    if handle != 0u64 {
+                        core_slot_put(handle, move ce, dg, ar)
+                    }
+                    return .Err(ba_commands.jv.err_val(ba_core.dom.ShimError.format(err)))
+                },
+            }
+            let panel_opt = ba_core.cam_sidecar.panel_from_snapshot(snap, .None, [0u32, 0u32, img_w, img_h])
+            match panel_opt {
+                .Some(panel) => {
+                    let panels = Vec.with_capacity<ba_core.cam_sidecar.CamPanel>(1u64)
+                    panels.push(panel)
+                    mut_sidecar = .Some(ba_core.cam_sidecar.CamSidecar {
+                        version: ba_core.cam_sidecar.CAM_SIDECAR_VERSION,
+                        width: img_w,
+                        height: img_h,
+                        scene_path: .None,
+                        frame: eval_frame,
+                        panels: panels,
+                    })
+                },
+                .None => {
+                    if handle != 0u64 {
+                        core_slot_put(handle, move ce, dg, ar)
+                    }
+                    return .Err(ba_commands.jv.err_val("No camera panel available for spatial.lasso"))
+                },
+            }
+        },
+    }
+    let sidecar = match mut_sidecar {
+        .Some(s) => s,
+        .None => {
+            if handle != 0u64 {
+                core_slot_put(handle, move ce, dg, ar)
+            }
+            return .Err(ba_commands.jv.err_val("No camera panel available for spatial.lasso"))
+        },
+    }
+    let surfaces = match ba_core.lasso.surfaces_from_engine(mut ce, .None, .None) {
+        .Ok(s) => s,
+        .Err(err) => {
+            if handle != 0u64 {
+                core_slot_put(handle, move ce, dg, ar)
+            }
+            return .Err(sc_core_cmd_err(err))
+        },
+    }
+    if handle != 0u64 {
+        core_slot_put(handle, move ce, dg, ar)
+    }
+    let req = ba_core.lasso.LassoRequest {
+        image: "",
+        reg: sc_lasso_region(reg),
+        cam_meta: .None,
+        frame: .None,
+        out_crop: .None,
+        margin: margin,
+        note: .None,
+    }
+    let res = match ba_core.lasso.evaluate_lasso(
+        req,
+        [img_w, img_h],
+        .None,
+        sidecar,
+        eval_frame,
+        mut surfaces,
+        started,
+    ) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(sc_core_cmd_err(err)),
+    }
+    .Ok(sc_lasso_result_from_json(res, eval_frame, img_w, img_h))
+}
+
+// ---------------------------------------------------------------------------
+// CoreSvcLive
+// ---------------------------------------------------------------------------
+
+pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
+    needs {
+        HostOs,
+        ba_core.CoreOs,
+        graphics.gpu.Gpu,
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.FsSys,
+        std.sys.Process,
+        std.sys.Stdio,
+    } {
+    fn render_preview(
+        e: ba_commands.dom.NativeEngine,
+        settings: ba_commands.dom.PreviewSettings,
+        device: ba_commands.dom.PreviewDevice,
+        need_depth: bool,
+    ) -> Result<ba_commands.dom.RenderOutput, ba_commands.dom.ShimError> {
+        let dg = e.doc_gen
+        let ar = e.authored_rev_val
+        let pair = match core_slot_take_synced(e) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(ba_commands.dom.ShimError.io(msg)),
+        }
+        let handle = pair.0
+        let ce = pair.1
+        match settings.camera {
+            .Some(cam) => {
+                if cam.len() > 0u64 {
+                    let _ = ce.rna_set_str("scene.camera", cam.clone())
+                }
+            },
+            .None => {},
+        }
+        let gpu_ok = gpu_available()
+        let core_settings = sc_preview_settings(settings)
+        let core_dev = sc_preview_device(device, gpu_ok)
+        let res = ce.render_preview_output_opts(core_settings, core_dev, need_depth)
+        if handle != 0u64 {
+            core_slot_put(handle, move ce, dg, ar)
+        }
+        match res {
+            .Ok(out) => .Ok(sc_preview_output(out)),
+            .Err(err) => .Err(sc_core_shim(err)),
+        }
+    }
+
+    fn render_cycles(
+        e: ba_commands.dom.NativeEngine,
+        cfg: ba_commands.dom.LiveConfig,
+    ) -> Result<ba_commands.dom.RenderOutput, ba_commands.dom.ShimError> {
+        let dg = e.doc_gen
+        let ar = e.authored_rev_val
+        let device = if cfg.device.len() > 0u64 { cfg.device.clone() } else { "CPU" }
+        let mut_warn = Vec.new<str>()
+        if cfg.view_matrix is .Some(_) || cfg.proj_matrix is .Some(_) {
+            mut_warn.push("live Cycles renders from the scene camera; view/proj matrix override is ignored")
+        }
+        let pair = match core_slot_take_synced(e) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(ba_commands.dom.ShimError.io(msg)),
+        }
+        let handle = pair.0
+        let ce = pair.1
+        sc_apply_cycles_cfg(mut ce, cfg.clone())
+        let core_cfg = sc_live_config(cfg)
+        let timeout = std.time.Duration { ns: sc_INFINITE_TIMEOUT_NS }
+        let res = ce.render_cycles_output_cancellable(core_cfg, timeout, { => false }, { _fr => {} })
+        let limit_warnings = ce.take_shader_limit_warnings()
+        if handle != 0u64 {
+            core_slot_put(handle, move ce, dg, ar)
+        }
+        match res {
+            .Ok(out) => {
+                let conv = sc_cycles_output(out, device)
+                let wi: u64 = 0u64
+                while wi < mut_warn.len() {
+                    conv.warnings.push(mut_warn[wi].clone())
+                    wi = wi + 1u64
+                }
+                let li: u64 = 0u64
+                while li < limit_warnings.len() {
+                    conv.warnings.push(limit_warnings[li].clone())
+                    li = li + 1u64
+                }
+                .Ok(conv)
+            },
+            .Err(err) => .Err(sc_core_shim(err)),
+        }
+    }
+
+    fn render_cycles_aov_exr(
+        e: ba_commands.dom.NativeEngine,
+        worker: str,
+        width: u32,
+        height: u32,
+        samples: u32,
+        device: str,
+        denoise: bool,
+        aovs: [str],
+    ) -> Result<Vec<u8>, ba_commands.dom.ShimError> {
+        let dg = e.doc_gen
+        let ar = e.authored_rev_val
+        let pair = match core_slot_take_synced(e) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(ba_commands.dom.ShimError.io(msg)),
+        }
+        let handle = pair.0
+        let ce = pair.1
+        let res = ce.render_cycles_aov_exr(worker, width, height, samples, device, denoise, aovs)
+        if handle != 0u64 {
+            core_slot_put(handle, move ce, dg, ar)
+        }
+        match res {
+            .Ok(b) => .Ok(b),
+            .Err(err) => .Err(sc_core_shim(err)),
+        }
+    }
+
+    fn discover_cycles_worker() -> Option<str> {
+        match ba_core.cycles_live.discover_worker(Vec.new<str>()) {
+            .Ok(p) => .Some(p),
+            .Err(_) => .None,
+        }
+    }
+
+    fn probe_cycles_devices(gpu_enabled: bool) -> Vec<str> {
+        let out = Vec.new<str>()
+        let worker_opt: Option<str> = match ba_core.cycles_live.discover_worker(Vec.new<str>()) {
+            .Ok(p) => .Some(p),
+            .Err(_) => .None,
+        }
+        match worker_opt {
+            .Some(worker) => {
+                match ba_core.cycles_live.probe_worker_devices(worker) {
+                    .Ok(devs) => {
+                        if gpu_enabled {
+                            let di: u64 = 0u64
+                            while di < devs.len() {
+                                out.push(devs[di].clone())
+                                di = di + 1u64
+                            }
+                        } else {
+                            let di: u64 = 0u64
+                            while di < devs.len() {
+                                if std.text.eq_ignore_ascii_case(devs[di], "CPU") {
+                                    out.push(devs[di].clone())
+                                }
+                                di = di + 1u64
+                            }
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            },
+            .None => {},
+        }
+        if out.len() == 0u64 {
+            out.push("CPU")
+        }
+        out
+    }
+
+    fn release_preview_idle() -> () {
+    }
+
+    fn eval_compositor(
+        e: ba_commands.dom.NativeEngine,
+        out: ba_commands.dom.RenderOutput,
+        base_dir: str,
+    ) -> Result<ba_commands.svc.types.CompositorEvalResp, ba_protocol.CommandError> {
+        sc_eval_compositor(e, out, base_dir)
+    }
+
+    fn schema_search(query: str, kind_filter: Option<str>, limit: Option<u64>) -> std.json.Value {
+        sc_schema_search(query, kind_filter, limit)
+    }
+
+    fn schema_describe(name: str, kind_filter: Option<str>) -> Option<std.json.Value> {
+        sc_schema_describe(name, kind_filter)
+    }
+
+    fn schema_struct_count() -> u64 {
+        sc_schema_struct_count()
+    }
+
+    fn write_cam_sidecar(image_path: str, sidecar: ba_commands.svc.types.CamSidecar)
+        -> Result<str, ba_protocol.CommandError> {
+        sc_write_cam_sidecar(image_path, sidecar)
+    }
+
+    fn is_internal_staging_file(path: str) -> bool {
+        ba_core.cam_sidecar.is_internal_staging_file(path)
+    }
+
+    fn evaluate_lasso(
+        e: ba_commands.dom.NativeEngine,
+        reg: ba_commands.svc.types.LassoRegion,
+        cam_meta: Option<std.json.Value>,
+        img_w: u32,
+        img_h: u32,
+        margin: f64,
+    ) -> Result<ba_commands.svc.types.LassoResult, ba_protocol.CommandError> {
+        sc_evaluate_lasso(e, reg, cam_meta, img_w, img_h, margin)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BlendSvcLive
+// ---------------------------------------------------------------------------
+
+priv fn sc_endian_little(e: ba_blend.Endian) -> bool {
+    match e {
+        .Little => true,
+        .Big => false,
+    }
+}
+
+priv fn sc_code_str(code: [u8; 4]) -> str {
+    let mut_len: u64 = 4u64
+    while mut_len > 0u64 {
+        let b: u8 = code[mut_len - 1u64]
+        if b == 0u8 || b == 32u8 {
+            mut_len = mut_len - 1u64
+        } else {
+            break
+        }
+    }
+    let bs = Vec.with_capacity<u8>(mut_len)
+    let i: u64 = 0u64
+    while i < mut_len {
+        bs.push(code[i])
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(bs.view_of())
+}
+
+priv fn sc_parse_blend_doc(bytes: [u8]) -> Result<ba_commands.dom.BlendDoc, str> {
+    let compressed = ba_blend.comp_is_compressed(bytes)
+    let owned = match ba_blend.BlendOwned.parse(bytes) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(ba_blend.BlendError.format(err)),
+    }
+    let hdr = owned.header
+    let layout_blocks = owned.layout.blocks.clone()
+    let raw = owned.bytes.clone()
+    let raw_view = raw.view_of()
+    let blocks = Vec.with_capacity<ba_commands.dom.BlendBlock>(layout_blocks.len())
+    let i: u64 = 0u64
+    while i < layout_blocks.len() {
+        let b = layout_blocks[i]
+        let code = sc_code_str(b.code)
+        let payload = Vec.with_capacity<u8>(b.len)
+        let start = b.start
+        let end = start + b.len
+        if start <= raw_view.len() && end <= raw_view.len() {
+            payload.push_bytes(raw_view[start..end])
+        }
+        blocks.push(ba_commands.dom.BlendBlock.new(
+            code,
+            b.len,
+            b.old,
+            b.sdna.to_u32(),
+            b.count.to_u32(),
+            payload,
+        ))
+        i = i + 1u64
+    }
+    .Ok(ba_commands.dom.BlendDoc {
+        version: hdr.version.to_u32(),
+        pointer_size: hdr.pointer_size.to_u8(),
+        little_endian: sc_endian_little(hdr.endian),
+        compressed: compressed,
+        blocks: blocks,
+        raw: bytes.to_vec(),
+    })
+}
+
+priv fn sc_inspect_library(path: str) -> Result<std.json.Value, ba_protocol.CommandError>
+    needs { std.sys.Fs } {
+    let bytes = try {
+        std.sys.Fs.read(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err(ba_commands.jv.err_val(std.sys.IoKind.message(kind)))
+        },
+    }
+    let data = bytes.view_of()
+    let o = ba_commands.jv.obj()
+    sc_jset(mut o, "path", ba_commands.jv.str_v(path.clone()))
+    if ba_commands.dom.is_memdoc_bytes(data) {
+        let doc = match ba_commands.dom.decode_memdoc(data) {
+            .Ok(d) => d,
+            .Err(msg) => return .Err(ba_commands.jv.err_val(msg)),
+        }
+        sc_jset(mut o, "format", ba_commands.jv.str_v("memdoc"))
+        let cats = ba_commands.jv.obj()
+        let a = ba_commands.jv.arr()
+        for x in doc.scenes { sc_jpush(mut a, ba_commands.jv.str_v(x.name)) }
+        sc_jset(mut cats, "scenes", a)
+        let a2 = ba_commands.jv.arr()
+        for x in doc.objects { sc_jpush(mut a2, ba_commands.jv.str_v(x.name)) }
+        sc_jset(mut cats, "objects", a2)
+        let a3 = ba_commands.jv.arr()
+        for x in doc.meshes { sc_jpush(mut a3, ba_commands.jv.str_v(x.name)) }
+        sc_jset(mut cats, "meshes", a3)
+        let a4 = ba_commands.jv.arr()
+        for x in doc.materials { sc_jpush(mut a4, ba_commands.jv.str_v(x.name)) }
+        sc_jset(mut cats, "materials", a4)
+        let a5 = ba_commands.jv.arr()
+        for x in doc.cameras { sc_jpush(mut a5, ba_commands.jv.str_v(x.name)) }
+        sc_jset(mut cats, "cameras", a5)
+        let a6 = ba_commands.jv.arr()
+        for x in doc.lights { sc_jpush(mut a6, ba_commands.jv.str_v(x.name)) }
+        sc_jset(mut cats, "lights", a6)
+        let a7 = ba_commands.jv.arr()
+        for x in doc.worlds { sc_jpush(mut a7, ba_commands.jv.str_v(x.name)) }
+        sc_jset(mut cats, "worlds", a7)
+        let a8 = ba_commands.jv.arr()
+        for x in doc.collections { sc_jpush(mut a8, ba_commands.jv.str_v(x.name)) }
+        sc_jset(mut cats, "collections", a8)
+        let a9 = ba_commands.jv.arr()
+        for x in doc.images { sc_jpush(mut a9, ba_commands.jv.str_v(x.name)) }
+        sc_jset(mut cats, "images", a9)
+        let a10 = ba_commands.jv.arr()
+        for x in doc.texts { sc_jpush(mut a10, ba_commands.jv.str_v(x.name)) }
+        sc_jset(mut cats, "texts", a10)
+        let a11 = ba_commands.jv.arr()
+        for x in doc.volumes { sc_jpush(mut a11, ba_commands.jv.str_v(x.name)) }
+        sc_jset(mut cats, "volumes", a11)
+        let a12 = ba_commands.jv.arr()
+        for x in doc.pointclouds { sc_jpush(mut a12, ba_commands.jv.str_v(x.name)) }
+        sc_jset(mut cats, "pointclouds", a12)
+        let a13 = ba_commands.jv.arr()
+        for x in doc.curves { sc_jpush(mut a13, ba_commands.jv.str_v(x.name)) }
+        sc_jset(mut cats, "curves", a13)
+        let a14 = ba_commands.jv.arr()
+        for x in doc.armatures { sc_jpush(mut a14, ba_commands.jv.str_v(x.name)) }
+        sc_jset(mut cats, "armatures", a14)
+        let a15 = ba_commands.jv.arr()
+        for x in doc.actions { sc_jpush(mut a15, ba_commands.jv.str_v(x.name)) }
+        sc_jset(mut cats, "actions", a15)
+        sc_jset(mut o, "categories", cats)
+        return .Ok(o)
+    }
+    let compressed = ba_blend.comp_is_compressed(data)
+    let owned = match ba_blend.BlendOwned.parse(data) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(ba_commands.jv.err_val(ba_blend.BlendError.format(err))),
+    }
+    let hdr = owned.header
+    let layout_blocks = owned.layout.blocks.clone()
+    let libs = ba_blend.Blend.libraries(ba_blend.BlendOwned.as_view(owned))
+    sc_jset(mut o, "format", ba_commands.jv.str_v("blend"))
+    sc_jset(mut o, "version", ba_commands.jv.u32_v(hdr.version.to_u32()))
+    sc_jset(mut o, "pointer_size", ba_commands.jv.u32_v(hdr.pointer_size.to_u32()))
+    sc_jset(mut o, "little_endian", ba_commands.jv.bool_v(sc_endian_little(hdr.endian)))
+    sc_jset(mut o, "compressed", ba_commands.jv.bool_v(compressed))
+    let counts = std.BTreeMap.new<str, u64>()
+    let bi: u64 = 0u64
+    while bi < layout_blocks.len() {
+        let code = sc_code_str(layout_blocks[bi].code)
+        let prev = match counts.get_cloned(code.clone()) {
+            .Some(x) => x,
+            .None => 0u64,
+        }
+        counts.insert(code, prev + 1u64)
+        bi = bi + 1u64
+    }
+    let cats = ba_commands.jv.obj()
+    let entries = counts.entries_cloned()
+    for pair in entries {
+        let (code, count) = pair
+        sc_jset(mut cats, code, ba_commands.jv.u64_v(count))
+    }
+    sc_jset(mut o, "categories", cats)
+    let libs_arr = ba_commands.jv.arr()
+    let li: u64 = 0u64
+    while li < libs.len() {
+        let lib = libs[li].clone()
+        let lo = ba_commands.jv.obj()
+        sc_jset(mut lo, "name", ba_commands.jv.str_v(lib.name.clone()))
+        sc_jset(mut lo, "filepath", ba_commands.jv.str_v(lib.path.clone()))
+        sc_jpush(mut libs_arr, lo)
+        li = li + 1u64
+    }
+    sc_jset(mut o, "libraries", libs_arr)
+    .Ok(o)
+}
+
+priv fn sc_read_catalogs(dir_or_file: str) -> Result<Vec<(str, str, str)>, ba_protocol.CommandError>
+    needs { std.sys.Fs } {
+    let cats = match ba_blend.linker_catalogs(dir_or_file) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(ba_commands.jv.err_val(ba_blend.BlendError.format(err))),
+    }
+    let out = Vec.with_capacity<(str, str, str)>(cats.len())
+    let i: u64 = 0u64
+    while i < cats.len() {
+        let c = cats[i].clone()
+        out.push((c.id.clone(), c.path.clone(), c.simple_name.clone()))
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn sc_resolve_library_path(raw: str, base_file: str) -> str needs { std.sys.Fs } {
+    if raw.len() == 0u64 {
+        return ""
+    }
+    if base_file.len() == 0u64 {
+        return ba_blend.resolve_library_path(.None, raw)
+    }
+    if sc_is_dir_fs(base_file.clone()) {
+        let fake = std.path.join_in(std.path.host_flavor(), base_file.clone(), "__ba_dir__")
+        return ba_blend.resolve_library_path(.Some(fake), raw)
+    }
+    ba_blend.resolve_library_path(.Some(base_file.clone()), raw)
+}
+
+pub layer BlendSvcLive: ba_commands.svc.core.BlendSvc
+    needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    fn parse(bytes: [u8]) -> Result<ba_commands.dom.BlendDoc, str> {
+        sc_parse_blend_doc(bytes)
+    }
+
+    fn inspect_library(path: str) -> Result<std.json.Value, ba_protocol.CommandError> {
+        sc_inspect_library(path)
+    }
+
+    fn read_catalogs(dir_or_file: str) -> Result<Vec<(str, str, str)>, ba_protocol.CommandError> {
+        sc_read_catalogs(dir_or_file)
+    }
+
+    fn resolve_library_path(raw: str, base_file: str) -> str {
+        sc_resolve_library_path(raw, base_file)
+    }
+
+    fn compress_zstd(bytes: [u8]) -> Vec<u8> {
+        match ba_blend.comp_encode(bytes, .Zstd) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<u8>(),
+        }
+    }
+
+    fn decompress_zstd(bytes: [u8]) -> Result<Vec<u8>, str> {
+        match ba_blend.comp_decode_owned(bytes, std.u64.MAX) {
+            .Ok(v) => .Ok(v),
+            .Err(err) => .Err(ba_blend.BlendError.format(err)),
+        }
+    }
+
+    fn has_live_sdna() -> bool {
+        true
+    }
+
+    fn open_engine_blend(bytes: [u8], path: str, gpu: bool) -> Result<ba_commands.dom.NativeEngine, str> {
+        cmd_engine_from_blend_bytes(bytes, path, gpu)
+    }
+
+    fn encode_engine_blend(e: ba_commands.dom.NativeEngine, compress: bool) -> Result<Vec<u8>, str> {
+        encode_cmd_engine_blend(e, compress)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SceneGraphSvcLive (ba_scene_graph)
+// ---------------------------------------------------------------------------
+
+priv fn sc_derive_entity_id(name: str, index: u64) -> [u8; 16] {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str("ba-host/bsg1/entity"))
+    h.update(std.bytes.of_str(name))
+    let ib = Vec.with_capacity<u8>(8u64)
+    ib.push_u64_le(index)
+    h.update(ib.view_of())
+    let digest = h.finish()
+    let id: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        id[i] = digest[i]
+        i = i + 1u64
+    }
+    if ba_scene_graph.id_is_zero(id) {
+        id[0] = 1u8
+    }
+    id
+}
+
+priv fn sc_scene_from_cmd_snapshot(snap: ba_commands.dom.Snapshot)
+    -> Result<ba_scene_graph.Scene, ba_scene_graph.BsgError> {
+    let resources = ba_scene_graph.Resources.new()
+    let linear = match resources.string("scene_linear") {
+        .Ok(h) => h,
+        .Err(_) => ba_scene_graph.h_null(),
+    }
+    let display = match resources.string("sRGB") {
+        .Ok(h) => h,
+        .Err(_) => ba_scene_graph.h_null(),
+    }
+    let view = match resources.string("Standard") {
+        .Ok(h) => h,
+        .Err(_) => ba_scene_graph.h_null(),
+    }
+    let name_ids = std.BTreeMap.new<str, [u8; 16]>()
+    let ids = Vec.with_capacity<[u8; 16]>(snap.entities.len())
+    let i: u64 = 0u64
+    while i < snap.entities.len() {
+        let rec = snap.entities[i].clone()
+        let id: [u8; 16] = if ba_scene_graph.id_is_zero(rec.id) {
+            sc_derive_entity_id(rec.name.clone(), i)
+        } else {
+            rec.id
+        }
+        name_ids.insert(rec.name.clone(), id)
+        ids.push(id)
+        i = i + 1u64
+    }
+    let entities = Map.new<ba_scene_graph.IdKey16, ba_scene_graph.Entity>()
+    let ei: u64 = 0u64
+    while ei < snap.entities.len() {
+        let rec = snap.entities[ei].clone()
+        let id = ids[ei]
+        let e = ba_scene_graph.Entity.new(id)
+        e.visibility = rec.visibility
+        e.flags = rec.flags
+        e.transform = rec.transform
+        if rec.name.len() > 0u64 {
+            match resources.string(rec.name.clone()) {
+                .Ok(h) => { e.name = h },
+                .Err(err) => return .Err(err),
+            }
+        }
+        if rec.parent_name.len() > 0u64 {
+            match name_ids.get_cloned(rec.parent_name.clone()) {
+                .Some(pid) => { e.parent = pid },
+                .None => {},
+            }
+        }
+        entities.insert(ba_scene_graph.id_to_key(id), e)
+        ei = ei + 1u64
+    }
+    let scene = ba_scene_graph.Scene {
+        frame: snap.frame,
+        subframe: snap.subframe,
+        entities: move entities,
+        resources: move resources,
+    }
+    scene.color.linear_space = linear
+    scene.color.display = display
+    scene.color.view = view
+    scene.color.exposure = 0.0f32
+    scene.color.gamma = 1.0f32
+    scene.provenance = "native"
+    .Ok(scene)
+}
+
+priv fn sc_core_arena(snap: ba_scene_graph.Snapshot) -> Vec<u8> {
+    let slabs = snap.slabs()
+    let arena = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < slabs.len() {
+        let bs = slabs[i].bytes.clone()
+        arena.push_bytes(bs.view_of())
+        let len = bs.len()
+        let pad: u64 = if len == 0u64 { 64u64 } else { (64u64 - (len % 64u64)) % 64u64 }
+        let pi: u64 = 0u64
+        while pi < pad {
+            arena.push(0u8)
+            pi = pi + 1u64
+        }
+        i = i + 1u64
+    }
+    arena
+}
+
+priv fn sc_encode_snapshot(snap: ba_commands.dom.Snapshot) -> Vec<u8> {
+    if snap.bsg1_bytes.len() > 0u64 {
+        return snap.bsg1_bytes.clone()
+    }
+    let scene = match sc_scene_from_cmd_snapshot(snap.clone()) {
+        .Ok(s) => s,
+        .Err(_) => return Vec.new<u8>(),
+    }
+    let built = match ba_scene_graph.Scene.build(scene) {
+        .Ok(s) => s,
+        .Err(_) => return Vec.new<u8>(),
+    }
+    let core = match built.with_revision(snap.revision) {
+        .Ok(s) => s,
+        .Err(_) => built,
+    }
+    let desc = core.descriptor()
+    let arena = sc_core_arena(core)
+    let packed: Result<Vec<u8>, ba_farm.FarmError> = try ba_farm.man_bsg_pack(desc.view_of(), arena.view_of())
+    match packed {
+        .Ok(frame) => frame,
+        .Err(_) => desc,
+    }
+}
+
+priv fn sc_validate_bsg1(bytes: [u8]) -> Result<(), str> {
+    let is_frame = bytes.len() >= 24u64
+        && bytes[0u64] == 66u8
+        && bytes[1u64] == 83u8
+        && bytes[2u64] == 71u8
+        && bytes[3u64] == 70u8
+    if is_frame {
+        let dl = std.bytes.load_u64_le(bytes, 8u64)
+        let al = std.bytes.load_u64_le(bytes, 16u64)
+        if dl > bytes.len() - 24u64 {
+            return .Err("BSG1 frame descriptor is truncated")
+        }
+        let prefix = 24u64 + dl
+        if al > bytes.len() - prefix {
+            return .Err("BSG1 frame arena is truncated")
+        }
+        if prefix + al != bytes.len() {
+            return .Err("BSG1 frame length disagrees with its header")
+        }
+        let desc = bytes[24u64..prefix]
+        let arena = bytes[prefix..bytes.len()]
+        let parsed_res = ba_scene_graph.wire_parse(desc)
+        let entries = match parsed_res {
+            .Ok(p) => p.2,
+            .Err(err) => return .Err(ba_scene_graph.BsgError.format(err)),
+        }
+        let offsets = Vec.with_capacity<u64>(entries.len())
+        let lens = Vec.with_capacity<u64>(entries.len())
+        let off: u64 = 0u64
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            let e = entries[ei]
+            let len = e.byte_len
+            offsets.push(off)
+            lens.push(len)
+            let pad: u64 = if len == 0u64 { 64u64 } else { (64u64 - (len % 64u64)) % 64u64 }
+            if len > std.u64.MAX - off {
+                return .Err("BSG1 arena offset overflow")
+            }
+            let next = off + len
+            if pad > std.u64.MAX - next {
+                return .Err("BSG1 arena padding overflow")
+            }
+            off = next + pad
+            ei = ei + 1u64
+        }
+        if off > arena.len() {
+            return .Err("BSG1 arena is truncated")
+        }
+        match ba_scene_graph.validate_packed(desc, arena, offsets.view_of(), lens.view_of()) {
+            .Ok(_) => return .Ok(()),
+            .Err(err) => return .Err(ba_scene_graph.BsgError.format(err)),
+        }
+    }
+    match ba_scene_graph.wire_parse(bytes) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(ba_scene_graph.BsgError.format(err)),
+    }
+}
+
+pub layer SceneGraphSvcLive: ba_commands.svc.core.SceneGraphSvc {
+    fn encode_bsg1(snap: ba_commands.dom.Snapshot) -> Vec<u8> {
+        sc_encode_snapshot(snap)
+    }
+
+    fn validate_bsg1(bytes: [u8]) -> Result<(), str> {
+        sc_validate_bsg1(bytes)
+    }
+
+    fn rebuild_snapshot(mut e: ba_commands.dom.NativeEngine) -> ba_commands.dom.Snapshot {
+        let snap = e.rebuild_snapshot()
+        if snap.bsg1_bytes.len() == 0u64 {
+            let enc = sc_encode_snapshot(snap.clone())
+            snap.bsg1_bytes = enc
+        }
+        snap
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FramesSvcLive (ba_frames)
+// ---------------------------------------------------------------------------
+
+priv fn sc_frames_format(fmt: ba_commands.dom.FrameFormat) -> ba_frames.FrameFormat {
+    match fmt {
+        .Png => .Png,
+        .OpenExr => .OpenExr,
+        .OpenExrMultilayer => .OpenExrMultilayer,
+    }
+}
+
+priv fn sc_sweep_stage_count(dir: str) -> u64 needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(dir.clone())?
+    } catch {
+        _ => return 0u64,
+    }
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        let is_dir = entries[i].kind is std.sys.FileKind.Dir
+        if is_dir && std.text.starts_with(name.clone(), ".ba-render-") {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+pub layer FramesSvcLive: ba_commands.svc.core.FramesSvc
+    needs { ba_frames.FramesOs, std.sys.Fs } {
+    fn frame_path(dir: str, frame: i32, fmt: ba_commands.dom.FrameFormat) -> str {
+        ba_frames.frm_frame_path_for(dir, frame, sc_frames_format(fmt))
+    }
+
+    fn file_hash(path: str) -> Result<str, str> {
+        ba_frames.frm_file_hash(path)
+    }
+
+    fn cache_key(domain: str, payload: [u8]) -> str {
+        ba_frames.frm_key_raw(domain, payload)
+    }
+
+    fn plan_runs(frames: [i32], step: i32, chunk_size: u64) -> Vec<ba_commands.svc.types.FrameRun> {
+        let groups = ba_frames.frm_frame_runs(frames, step, chunk_size)
+        let out = Vec.with_capacity<ba_commands.svc.types.FrameRun>(groups.len())
+        let i: u64 = 0u64
+        while i < groups.len() {
+            let g = groups[i].clone()
+            if g.len() > 0u64 {
+                out.push(ba_commands.svc.types.FrameRun {
+                    start: g[0u64],
+                    end: g[g.len() - 1u64],
+                    step: step,
+                    frames: g.clone(),
+                })
+            }
+            i = i + 1u64
+        }
+        out
+    }
+
+    fn write_atomic(path: str, bytes: [u8]) -> Result<(), str> {
+        ba_frames.frm_atomic_write(path, bytes)
+    }
+
+    fn sweep_temp(dir: str) -> u64 {
+        let before = sc_sweep_stage_count(dir.clone())
+        ba_frames.sweep(dir)
+        before
+    }
+
+    fn delivery_sidecars(dir: str) -> Vec<str> {
+        match ba_frames.delivery_sidecars(dir) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<str>(),
+        }
+    }
+
+    fn verify_frame(path: str, expected_w: u32, expected_h: u32, fmt: ba_commands.dom.FrameFormat)
+        -> Result<(u32, u32, u64), str> {
+        let bytes = try {
+            std.sys.Fs.read(path.clone())?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                return .Err(std.sys.IoKind.message(kind))
+            },
+        }
+        let proof = ba_frames.Frozen.from_digests([expected_w, expected_h], "verify", "verify")
+            .with_format(sc_frames_format(fmt))
+        match ba_frames.verify_frame(proof, 0i32, bytes.view_of()) {
+            .Ok(rcpt) => .Ok((rcpt.stats.width, rcpt.stats.height, rcpt.bytes)),
+            .Err(msg) => .Err(msg),
+        }
+    }
+}

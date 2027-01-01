@@ -1,0 +1,1356 @@
+// SPDX-License-Identifier: MIT
+// Live GPU simulation service layers: rigid, cloth/soft-body and hair.
+// GPU paths call the real ba_*_gpu packages; CPU fallbacks use the packages'
+// CPU solvers (or a local XPBD cloth fallback where the package has none).
+namespace ba_host
+
+// ---------------------------------------------------------------------------
+// Small vector/quaternion helpers (private to this file)
+// ---------------------------------------------------------------------------
+
+priv fn sga_v3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+priv fn sga_v3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn sga_v3_scale(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+priv fn sga_v3_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn sga_v3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn sga_v3_len(a: [f32; 3]) -> f32 {
+    std.f32.sqrt(std.f32.max(sga_v3_dot(a, a), 0.0f32))
+}
+
+priv fn sga_v3_lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+priv fn sga_q_norm(q: [f32; 4]) -> [f32; 4] {
+    let ls = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]
+    if ls <= 1.0e-12f32 {
+        return [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    let inv = 1.0f32 / std.f32.sqrt(ls)
+    [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+}
+
+priv fn sga_q_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let u = [q[0], q[1], q[2]]
+    let s = q[3]
+    let uv = sga_v3_cross(u, v)
+    let uuv = sga_v3_cross(u, uv)
+    let t1 = sga_v3_scale(uv, 2.0f32 * s)
+    let t2 = sga_v3_scale(uuv, 2.0f32)
+    sga_v3_add(sga_v3_add(v, t1), t2)
+}
+
+priv fn sga_norm_key(raw: str) -> str {
+    let out: str = ""
+    let pending_sep: bool = false
+    let prev_lower: bool = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let sep = b == 45u8 || b == 32u8 || b == 46u8 || b == 47u8 || b == 58u8 || b == 92u8
+        if sep {
+            pending_sep = true
+            prev_lower = false
+        } else {
+            let upper = b >= 65u8 && b <= 90u8
+            if out.len() > 0u64 && (pending_sep || (upper && prev_lower)) {
+                std.text.push_byte(mut out, 95u8)
+            }
+            pending_sep = false
+            let lower: u8 = b
+            if upper {
+                lower = b + 32u8
+            }
+            if lower < 128u8 {
+                std.text.push_byte(mut out, lower)
+            }
+            prev_lower = (lower >= 97u8 && lower <= 122u8) || (lower >= 48u8 && lower <= 57u8)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn sga_contains_sub(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if hay.len() < needle.len() {
+        return false
+    }
+    let limit = hay.len() - needle.len() + 1u64
+    let i: u64 = 0u64
+    while i < limit {
+        let j: u64 = 0u64
+        let ok: bool = true
+        while j < needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+            j = j + 1u64
+        }
+        if ok {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Error mapping
+// ---------------------------------------------------------------------------
+
+priv fn sga_rigid_err(e: ba_rigid_gpu.Error) -> ba_protocol.CommandError {
+    let message = e.message.clone()
+    if e.gpu_unavailable {
+        ba_commands.jv.err_state_hint(message, "Use a hardware GPU adapter or the CPU solver.")
+    } else {
+        ba_commands.jv.err_val(message)
+    }
+}
+
+priv fn sga_cloth_err(e: ba_cloth_gpu.Error) -> ba_protocol.CommandError {
+    let message = e.message.clone()
+    if sga_contains_sub(message, "GPU") || sga_contains_sub(message, "VRAM") {
+        ba_commands.jv.err_state_hint(message, "Check the GPU adapter and solver budget.")
+    } else {
+        ba_commands.jv.err_val(message)
+    }
+}
+
+priv fn sga_hair_err(e: ba_hair_gpu.Error) -> ba_protocol.CommandError {
+    match e {
+        .Invalid { message } => ba_commands.jv.err_val(message)
+        .Gpu { message } => ba_commands.jv.err_state_hint(message, "Check the GPU adapter.")
+        .Io { message } => ba_commands.jv.err_state(message)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rigid GPU service
+// ---------------------------------------------------------------------------
+
+priv fn sga_rigid_shape(move s: ba_commands.svc.types.RigidShape) -> ba_rigid_gpu.Shape {
+    match move s {
+        .Sphere { radius } => ba_rigid_gpu.Shape.Sphere { radius: radius }
+        .Box { half } => ba_rigid_gpu.Shape.Box { half: half }
+        .Capsule { radius, half_segment } => ba_rigid_gpu.Shape.Capsule {
+            radius: radius,
+            half_segment: half_segment,
+        }
+        .Hull { vertices, faces } => ba_rigid_gpu.Shape.Hull {
+            vertices: move vertices,
+            faces: move faces,
+        }
+        .Mesh { vertices, faces } => ba_rigid_gpu.Shape.Mesh {
+            vertices: move vertices,
+            faces: move faces,
+        }
+    }
+}
+
+priv fn sga_rigid_bodies(
+    move bodies: Vec<ba_commands.svc.types.RigidBodyIn>,
+) -> Vec<ba_rigid_gpu.Body> {
+    let out = Vec.with_capacity<ba_rigid_gpu.Body>(bodies.len())
+    for b in move bodies {
+        let ba_commands.svc.types.RigidBodyIn {
+            shape,
+            position,
+            rotation,
+            velocity,
+            angular_velocity,
+            mass,
+            friction,
+            restitution,
+            linear_damping,
+            angular_damping,
+            keyframes,
+        } = move b
+        let kfs = Vec.with_capacity<ba_rigid_gpu.Pose>(keyframes.len())
+        for p in move keyframes {
+            kfs.push(ba_rigid_gpu.Pose { position: p.position, rotation: p.rotation })
+        }
+        out.push(ba_rigid_gpu.Body {
+            shape: sga_rigid_shape(move shape),
+            position: position,
+            rotation: rotation,
+            velocity: velocity,
+            angular_velocity: angular_velocity,
+            mass: mass,
+            friction: friction,
+            restitution: restitution,
+            linear_damping: linear_damping,
+            angular_damping: angular_damping,
+            keyframes: move kfs,
+        })
+    }
+    out
+}
+
+priv fn sga_rigid_frames(
+    res: ba_rigid_gpu.SolveResult,
+) -> Vec<Vec<ba_commands.svc.types.RigidPose>> {
+    let out = Vec.with_capacity<Vec<ba_commands.svc.types.RigidPose>>(res.frames)
+    let fi = 0u64
+    while fi < res.frames {
+        let row = Vec.with_capacity<ba_commands.svc.types.RigidPose>(res.bodies)
+        let bi = 0u64
+        while bi < res.bodies {
+            let pose = res.poses[fi * res.bodies + bi]
+            row.push(ba_commands.svc.types.RigidPose {
+                position: pose.position,
+                rotation: pose.rotation,
+            })
+            bi = bi + 1u64
+        }
+        out.push(row)
+        fi = fi + 1u64
+    }
+    out
+}
+
+priv fn sga_rigid_presets() -> Vec<ba_commands.svc.types.RigidPreset> {
+    let presets: Vec<ba_commands.svc.types.RigidPreset> = Vec.new<ba_commands.svc.types.RigidPreset>()
+    presets.push(ba_commands.svc.types.RigidPreset {
+        name: "preview",
+        substeps: 2u32,
+        solver_iters: 4u32,
+        description: "Fast preview (2 substeps, 4 solver iterations)",
+    })
+    presets.push(ba_commands.svc.types.RigidPreset {
+        name: "balanced",
+        substeps: 4u32,
+        solver_iters: 8u32,
+        description: "Balanced quality (4 substeps, 8 solver iterations)",
+    })
+    presets.push(ba_commands.svc.types.RigidPreset {
+        name: "quality",
+        substeps: 8u32,
+        solver_iters: 12u32,
+        description: "High quality (8 substeps, 12 solver iterations)",
+    })
+    presets.push(ba_commands.svc.types.RigidPreset {
+        name: "accurate",
+        substeps: 16u32,
+        solver_iters: 24u32,
+        description: "Maximum accuracy (16 substeps, 24 solver iterations)",
+    })
+    presets
+}
+
+priv fn sga_rigid_solve(
+    req: ba_commands.svc.types.RigidSolveReq,
+) -> Result<ba_commands.svc.types.RigidSolveResp, ba_protocol.CommandError> needs { graphics.gpu.Gpu, std.sys.Env } {
+    let owned = req.clone()
+    let ba_commands.svc.types.RigidSolveReq {
+        bodies,
+        frames,
+        fps,
+        gravity,
+        substeps,
+        iterations,
+        budget_bytes,
+    } = move owned
+    let gbodies = sga_rigid_bodies(move bodies)
+    let settings = ba_rigid_gpu.Settings {
+        frames: frames,
+        fps: fps,
+        gravity: gravity,
+        substeps: substeps,
+        iterations: iterations,
+        budget_bytes: budget_bytes,
+    }
+    let use_gpu = gpu_available()
+    if use_gpu {
+        let res: Result<ba_rigid_gpu.SolveResult, ba_rigid_gpu.Error> = try ba_rigid_gpu.solve(
+            gbodies.view_of(),
+            settings,
+        )
+        match res {
+            .Ok(v) => .Ok(ba_commands.svc.types.RigidSolveResp {
+                frames: sga_rigid_frames(v),
+                backend: "gpu",
+                warnings: Vec.new<str>(),
+            })
+            .Err(e) => .Err(sga_rigid_err(e))
+        }
+    } else {
+        let res: Result<ba_rigid_gpu.SolveResult, ba_rigid_gpu.Error> = try ba_rigid_gpu.solve_cpu(
+            gbodies.view_of(),
+            settings,
+        )
+        match res {
+            .Ok(v) => .Ok(ba_commands.svc.types.RigidSolveResp {
+                frames: sga_rigid_frames(v),
+                backend: "cpu",
+                warnings: Vec.new<str>(),
+            })
+            .Err(e) => .Err(sga_rigid_err(e))
+        }
+    }
+}
+
+pub layer RigidGpuSvcLive: ba_commands.svc.gpu_sim.RigidGpuSvc needs { graphics.gpu.Gpu, std.sys.Env } {
+    fn presets() -> Vec<ba_commands.svc.types.RigidPreset> {
+        sga_rigid_presets()
+    }
+    fn solve(req: ba_commands.svc.types.RigidSolveReq) -> Result<ba_commands.svc.types.RigidSolveResp, ba_protocol.CommandError> {
+        sga_rigid_solve(req)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cloth / soft-body GPU service
+// ---------------------------------------------------------------------------
+
+priv fn sga_cloth_label(name: str) -> str {
+    if name == "cotton_twill" { return "Cotton twill" }
+    if name == "denim" { return "Denim" }
+    if name == "wool_coat" { return "Wool coat" }
+    if name == "silk" { return "Silk" }
+    if name == "leather" { return "Leather" }
+    if name == "jersey" { return "Jersey" }
+    if name == "linen" { return "Linen" }
+    name.clone()
+}
+
+priv fn sga_soft_label(name: str) -> str {
+    if name == "flesh" { return "Flesh" }
+    if name == "muscle" { return "Muscle" }
+    if name == "cushion_foam" { return "Cushion foam" }
+    if name == "silicone_rubber" { return "Silicone rubber" }
+    if name == "jelly" { return "Jelly" }
+    if name == "firm_rubber" { return "Firm rubber" }
+    name.clone()
+}
+
+priv fn sga_cloth_presets() -> Vec<ba_commands.svc.types.ClothPresetInfo> {
+    let all = ba_cloth_gpu.presets()
+    let out = Vec.with_capacity<ba_commands.svc.types.ClothPresetInfo>(all.len())
+    let i = 0u64
+    while i < all.len() {
+        let f = all[i]
+        let label = sga_cloth_label(f.name.clone())
+        let description = "${label}: ${f.kg_m2} kg/m2, stretch ${f.stretch}, shear ${f.shear}, bend ${f.bend}, drag ${f.drag}, lift ${f.lift}, friction ${f.friction}"
+        out.push(ba_commands.svc.types.ClothPresetInfo {
+            name: f.name.clone(),
+            kind: "cloth",
+            description: description,
+        })
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn sga_softbody_presets() -> Vec<ba_commands.svc.types.ClothPresetInfo> {
+    let all = ba_cloth_gpu.softbody.presets()
+    let out = Vec.with_capacity<ba_commands.svc.types.ClothPresetInfo>(all.len())
+    let i = 0u64
+    while i < all.len() {
+        let m = all[i]
+        let label = sga_soft_label(m.name.clone())
+        let description = "${label}: density ${m.density}, Young's modulus ${m.youngs_modulus} Pa, Poisson ${m.poisson_ratio}, damping ${m.damping}, friction ${m.friction}"
+        out.push(ba_commands.svc.types.ClothPresetInfo {
+            name: m.name.clone(),
+            kind: "soft_body",
+            description: description,
+        })
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn sga_cloth_fabric(preset: str) -> (ba_cloth_gpu.Fabric, bool) {
+    let key = sga_norm_key(preset)
+    let canonical = if key == "cotton" {
+        "cotton_twill"
+    } else if key == "wool" {
+        "wool_coat"
+    } else {
+        key.clone()
+    }
+    match ba_cloth_gpu.preset_named(canonical) {
+        .Some(f) => (f, true)
+        .None => (ba_cloth_gpu.preset_at(0u64), false)
+    }
+}
+
+priv fn sga_soft_material(preset: str) -> (ba_cloth_gpu.softbody.Material, bool) {
+    let key = sga_norm_key(preset)
+    let canonical = if key == "foam" {
+        "cushion_foam"
+    } else if key == "silicone" {
+        "silicone_rubber"
+    } else if key == "rubber" {
+        "firm_rubber"
+    } else {
+        key.clone()
+    }
+    match ba_cloth_gpu.softbody.preset_named(canonical) {
+        .Some(m) => {
+            return (m, true)
+        }
+        .None => ()
+    }
+    match ba_cloth_gpu.softbody.preset_named("flesh") {
+        .Some(m) => (m, false)
+        .None => {
+            let all = ba_cloth_gpu.softbody.presets()
+            (all[0].clone(), false)
+        }
+    }
+}
+
+priv fn sga_combine_colliders(
+    move colliders: Vec<ba_commands.svc.types.ClothCollider>,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let pos = Vec.new<[f32; 3]>()
+    let tris = Vec.new<[u32; 3]>()
+    for c in move colliders {
+        let ba_commands.svc.types.ClothCollider {
+            name: _,
+            positions,
+            triangles,
+            friction: _,
+            gap: _,
+        } = move c
+        let base = pos.len()
+        for p in move positions {
+            pos.push(p)
+        }
+        let off = base.to_u32()
+        for t in move triangles {
+            tris.push([t[0] + off, t[1] + off, t[2] + off])
+        }
+    }
+    (pos, tris)
+}
+
+priv fn sga_vels_from_frames(
+    frames: [Vec<[f32; 3]>],
+    fps: f32,
+) -> Vec<Vec<[f32; 3]>> {
+    let out = Vec.with_capacity<Vec<[f32; 3]>>(frames.len())
+    let fi = 0u64
+    while fi < frames.len() {
+        let cur = frames[fi].clone()
+        let row = Vec.with_capacity<[f32; 3]>(cur.len())
+        if fi == 0u64 {
+            let k = 0u64
+            while k < cur.len() {
+                row.push([0.0f32, 0.0f32, 0.0f32])
+                k = k + 1u64
+            }
+        } else {
+            let prev = frames[fi - 1u64].clone()
+            let k = 0u64
+            while k < cur.len() {
+                let a = cur[k]
+                let b = prev[k]
+                row.push([
+                    (a[0] - b[0]) * fps,
+                    (a[1] - b[1]) * fps,
+                    (a[2] - b[2]) * fps,
+                ])
+                k = k + 1u64
+            }
+        }
+        out.push(row)
+        fi = fi + 1u64
+    }
+    out
+}
+
+priv fn sga_max_stretch(
+    rest: [[f32; 3]],
+    triangles: [[u32; 3]],
+    final_pos: [Vec<[f32; 3]>],
+) -> f32 {
+    if final_pos.len() == 0u64 {
+        return 0.0f32
+    }
+    let cur = final_pos[final_pos.len() - 1u64].clone()
+    let worst = 0.0f32
+    let ti = 0u64
+    while ti < triangles.len() {
+        let tri = triangles[ti]
+        let ids = [[tri[0], tri[1]], [tri[1], tri[2]], [tri[2], tri[0]]]
+        let k = 0u64
+        while k < 3u64 {
+            let ia = ids[k][0].to_u64()
+            let ib = ids[k][1].to_u64()
+            if ia < cur.len() && ib < cur.len() {
+                let rest_len = sga_v3_len(sga_v3_sub(rest[ib], rest[ia]))
+                if rest_len > 1.0e-9f32 {
+                    let len = sga_v3_len(sga_v3_sub(cur[ib], cur[ia]))
+                    let st = std.f32.abs((len / rest_len) - 1.0f32)
+                    if st > worst {
+                        worst = st
+                    }
+                }
+            }
+            k = k + 1u64
+        }
+        ti = ti + 1u64
+    }
+    worst
+}
+
+priv fn sga_cloth_settings(
+    req_fps: f32,
+    gravity: [f32; 3],
+    wind: [f32; 3],
+    damping: f32,
+    substeps_in: u32,
+    iterations_in: u32,
+    solid: bool,
+    default_damping: f32,
+) -> ba_cloth_gpu.Settings {
+    let s = ba_cloth_gpu.Settings.default()
+    let fps = if req_fps >= 1.0f32 && req_fps <= 1000.0f32 { req_fps } else { 24.0f32 }
+    let raw_sub = if substeps_in > 0u32 { substeps_in } else { s.substeps }
+    let sub = if raw_sub < 8u32 {
+        8u32
+    } else if raw_sub > 20u32 {
+        20u32
+    } else {
+        raw_sub
+    }
+    let max_it = if solid { 8u32 } else { 2u32 }
+    let raw_it = if iterations_in > 0u32 { iterations_in } else { 1u32 }
+    let it = if raw_it < 1u32 {
+        1u32
+    } else if raw_it > max_it {
+        max_it
+    } else {
+        raw_it
+    }
+    let damp = if damping > 0.0f32 && std.f32.is_finite(damping) { damping } else { default_damping }
+    s.fps = fps
+    s.gravity = gravity
+    s.wind = wind
+    s.damping = damp
+    s.substeps = sub
+    s.iterations = it
+    s
+}
+
+priv fn sga_cloth_solve_gpu(
+    rest: Vec<[f32; 3]>,
+    tris: Vec<[u32; 3]>,
+    pins: Vec<f32>,
+    fabric: ba_cloth_gpu.Fabric,
+    settings: ba_cloth_gpu.Settings,
+    body: Vec<[f32; 3]>,
+    body_tris: Vec<[u32; 3]>,
+    frame_total: u64,
+    fps: f32,
+) -> Result<ba_commands.svc.types.ClothSolveResp, ba_protocol.CommandError> needs { graphics.gpu.Gpu } {
+    let structural = Vec.new<[u32; 2]>()
+    let topo_res: Result<ba_cloth_gpu.Topology, ba_cloth_gpu.Error> = try ba_cloth_gpu.Topology.new(
+        rest.view_of(),
+        tris.view_of(),
+        structural.view_of(),
+        pins.view_of(),
+        fabric,
+    )
+    let topo = match topo_res {
+        .Ok(v) => v
+        .Err(e) => return .Err(sga_cloth_err(e))
+    }
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = ba_cloth_gpu.KernelCache.new()
+    let solver_res: Result<ba_cloth_gpu.Solver, ba_cloth_gpu.Error> = try ba_cloth_gpu.Solver.new(
+        mut runner,
+        mut cache,
+        topo,
+        settings,
+        body.view_of(),
+        body_tris.view_of(),
+    )
+    let solver = match solver_res {
+        .Ok(v) => v
+        .Err(e) => return .Err(sga_cloth_err(e))
+    }
+    let frames_out = Vec.new<Vec<[f32; 3]>>()
+    frames_out.push(rest.clone())
+    let failure: Option<str> = .None
+    let fi = 1u64
+    while fi < frame_total {
+        let attempt: Result<Vec<[f32; 3]>, ba_cloth_gpu.Error> = try ba_cloth_gpu.Solver.advance(
+            mut solver,
+            mut runner,
+            rest.view_of(),
+            body.view_of(),
+        )
+        match attempt {
+            .Ok(p) => frames_out.push(p)
+            .Err(e) => {
+                failure = .Some(e.message.clone())
+                break
+            }
+        }
+        fi = fi + 1u64
+    }
+    let adapter = solver.adapter()
+    ba_cloth_gpu.Solver.destroy(move solver, mut runner)
+    match failure {
+        .Some(msg) => return .Err(sga_cloth_err(ba_cloth_gpu.Error.new(msg)))
+        .None => ()
+    }
+    let max_stretch = sga_max_stretch(rest.view_of(), tris.view_of(), frames_out.view_of())
+    let vels = sga_vels_from_frames(frames_out.view_of(), fps)
+    .Ok(ba_commands.svc.types.ClothSolveResp {
+        frames: frames_out,
+        velocities: vels,
+        backend: adapter,
+        max_stretch: max_stretch,
+        collisions: 0u64,
+        warnings: Vec.new<str>(),
+    })
+}
+
+priv struct sga_ClothEdge {
+    priv sga_a: u32
+    priv sga_b: u32
+    priv sga_rest: f32
+    priv sga_compliance: f32
+}
+
+priv fn sga_edge_key(i: u32, j: u32) -> u64 {
+    let lo = if i < j { i } else { j }
+    let hi = if i < j { j } else { i }
+    (lo.to_u64() << 32u64) | hi.to_u64()
+}
+
+priv fn sga_cloth_solve_cpu(
+    rest: Vec<[f32; 3]>,
+    tris: Vec<[u32; 3]>,
+    pins: Vec<f32>,
+    fabric: ba_cloth_gpu.Fabric,
+    settings: ba_cloth_gpu.Settings,
+    colliders: Vec<ba_commands.svc.types.ClothCollider>,
+    frame_total: u64,
+    fps: f32,
+) -> Result<ba_commands.svc.types.ClothSolveResp, ba_protocol.CommandError> {
+    let n = rest.len()
+    let edges = Vec.new<sga_ClothEdge>()
+    let seen: Map<u64, u64> = Map.new<u64, u64>()
+    let ti = 0u64
+    while ti < tris.len() {
+        let tri = tris[ti]
+        let pairs = [[tri[0], tri[1]], [tri[1], tri[2]], [tri[2], tri[0]]]
+        let k = 0u64
+        while k < 3u64 {
+            let a = pairs[k][0]
+            let b = pairs[k][1]
+            if a != b {
+                let key = sga_edge_key(a, b)
+                if !seen.contains(key) {
+                    seen.insert(key, 1u64)
+                    let ia = a.to_u64()
+                    let ib = b.to_u64()
+                    let rest_len = sga_v3_len(sga_v3_sub(rest[ib], rest[ia]))
+                    edges.push(sga_ClothEdge {
+                        sga_a: a,
+                        sga_b: b,
+                        sga_rest: rest_len,
+                        sga_compliance: fabric.stretch,
+                    })
+                }
+            }
+            k = k + 1u64
+        }
+        ti = ti + 1u64
+    }
+    let pos = rest.clone()
+    let vel = Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+    let prev_pos = rest.clone()
+    let frame_pos = rest.clone()
+    let frames_out = Vec.new<Vec<[f32; 3]>>()
+    let vels_out = Vec.new<Vec<[f32; 3]>>()
+    let collisions = 0u64
+    let fps_use = if settings.fps > 0.0f32 { settings.fps } else { fps }
+    let substeps = settings.substeps.to_u64()
+    let iterations = settings.iterations.to_u64()
+    let dt = 1.0f32 / (fps_use * settings.substeps.to_f32())
+    let drag = fabric.drag
+    let friction = fabric.friction
+    let frame_i = 0u64
+    while frame_i < frame_total {
+        if frame_i == 0u64 {
+            frames_out.push(pos.clone())
+            vels_out.push(Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32]))
+            frame_i = frame_i + 1u64
+            continue
+        }
+        let sub = 0u64
+        while sub < substeps {
+            let i = 0u64
+            while i < n {
+                prev_pos[i] = pos[i]
+                let pin = pins[i]
+                if pin < 0.999f32 {
+                    let wcoef = drag * 0.1f32
+                    let acc = sga_v3_add(settings.gravity, sga_v3_scale(settings.wind, wcoef))
+                    vel[i] = sga_v3_add(vel[i], sga_v3_scale(acc, dt))
+                    let dm = std.f32.max(0.0f32, std.f32.min(1.0f32, 1.0f32 - settings.damping * dt))
+                    vel[i] = sga_v3_scale(vel[i], dm)
+                    pos[i] = sga_v3_add(pos[i], sga_v3_scale(vel[i], dt))
+                }
+                i = i + 1u64
+            }
+            let iter = 0u64
+            while iter < iterations {
+                let ei = 0u64
+                while ei < edges.len() {
+                    let e = edges[ei]
+                    let ia = e.sga_a.to_u64()
+                    let ib = e.sga_b.to_u64()
+                    let wa = if pins[ia] >= 0.999f32 { 0.0f32 } else { 1.0f32 - pins[ia] }
+                    let wb = if pins[ib] >= 0.999f32 { 0.0f32 } else { 1.0f32 - pins[ib] }
+                    let wsum = wa + wb
+                    if wsum > 1.0e-9f32 {
+                        let d = sga_v3_sub(pos[ib], pos[ia])
+                        let len = sga_v3_len(d)
+                        if len > 1.0e-9f32 {
+                            let alpha = e.sga_compliance / (dt * dt)
+                            let diff = (len - e.sga_rest) / len
+                            let corr = diff / (wsum + alpha)
+                            if wa > 0.0f32 {
+                                pos[ia] = sga_v3_add(pos[ia], sga_v3_scale(d, corr * wa))
+                            }
+                            if wb > 0.0f32 {
+                                pos[ib] = sga_v3_sub(pos[ib], sga_v3_scale(d, corr * wb))
+                            }
+                        }
+                    }
+                    ei = ei + 1u64
+                }
+                iter = iter + 1u64
+            }
+            let pi = 0u64
+            while pi < n {
+                let pin = pins[pi]
+                if pin >= 0.999f32 {
+                    pos[pi] = rest[pi]
+                    vel[pi] = [0.0f32, 0.0f32, 0.0f32]
+                } else if pin > 0.0f32 {
+                    pos[pi] = sga_v3_lerp(pos[pi], rest[pi], pin * 0.25f32)
+                }
+                pi = pi + 1u64
+            }
+            let ci = 0u64
+            while ci < colliders.len() {
+                let cr = std.f32.max(colliders[ci].gap, 0.005f32) + 0.02f32
+                let cp_count = colliders[ci].positions.len()
+                let cvi = 0u64
+                while cvi < cp_count {
+                    let cp = colliders[ci].positions[cvi]
+                    let vi = 0u64
+                    while vi < n {
+                        if pins[vi] < 0.999f32 {
+                            let d = sga_v3_sub(pos[vi], cp)
+                            let dsq = sga_v3_dot(d, d)
+                            if dsq < cr * cr && dsq > 1.0e-12f32 {
+                                let dist = std.f32.sqrt(dsq)
+                                let push = (cr - dist) / dist
+                                pos[vi] = sga_v3_add(pos[vi], sga_v3_scale(d, push))
+                                collisions = collisions + 1u64
+                                vel[vi] = sga_v3_scale(vel[vi], std.f32.max(0.0f32, std.f32.min(1.0f32, 1.0f32 - friction)))
+                            }
+                        }
+                        vi = vi + 1u64
+                    }
+                    cvi = cvi + 1u64
+                }
+                ci = ci + 1u64
+            }
+            sub = sub + 1u64
+        }
+        frames_out.push(pos.clone())
+        let vel_frame = Vec.with_capacity<[f32; 3]>(n)
+        let vi2 = 0u64
+        while vi2 < n {
+            let a = pos[vi2]
+            let b = frame_pos[vi2]
+            vel_frame.push([(a[0] - b[0]) * fps_use, (a[1] - b[1]) * fps_use, (a[2] - b[2]) * fps_use])
+            frame_pos[vi2] = a
+            vi2 = vi2 + 1u64
+        }
+        vels_out.push(vel_frame)
+        frame_i = frame_i + 1u64
+    }
+    let max_stretch = sga_max_stretch(rest.view_of(), tris.view_of(), frames_out.view_of())
+    .Ok(ba_commands.svc.types.ClothSolveResp {
+        frames: frames_out,
+        velocities: vels_out,
+        backend: "cpu",
+        max_stretch: max_stretch,
+        collisions: collisions,
+        warnings: Vec.new<str>(),
+    })
+}
+
+priv fn sga_soft_solve_body(
+    rest: Vec<[f32; 3]>,
+    tris: Vec<[u32; 3]>,
+    pins: Vec<f32>,
+    material: ba_cloth_gpu.softbody.Material,
+    settings: ba_cloth_gpu.Settings,
+    body: Vec<[f32; 3]>,
+    body_tris: Vec<[u32; 3]>,
+    frame_total: u64,
+    fps: f32,
+    use_gpu: bool,
+) -> Result<ba_commands.svc.types.ClothSolveResp, ba_protocol.CommandError> needs { graphics.gpu.Gpu } {
+    let cage_res: Result<ba_cloth_gpu.softbody.Cage, ba_cloth_gpu.Error> = try ba_cloth_gpu.softbody.Cage.generate(
+        rest.view_of(),
+        tris.view_of(),
+        6u32,
+    )
+    let cage = match cage_res {
+        .Ok(v) => v
+        .Err(e) => return .Err(sga_cloth_err(e))
+    }
+    let frames_out = Vec.new<Vec<[f32; 3]>>()
+    frames_out.push(rest.clone())
+    let failure: Option<str> = .None
+    let adapter = "cpu"
+    if use_gpu {
+        let runner = graphics.dispatch.gpu.Runner.new()
+        defer runner.destroy()
+        let cache = ba_cloth_gpu.KernelCache.new()
+        let solver_res: Result<ba_cloth_gpu.softbody.SoftSolver, ba_cloth_gpu.Error> = try ba_cloth_gpu.softbody.SoftSolver.new(
+            mut runner,
+            mut cache,
+            cage,
+            rest.view_of(),
+            pins.view_of(),
+            material,
+            settings,
+            body.view_of(),
+            body_tris.view_of(),
+        )
+        let solver = match solver_res {
+            .Ok(v) => v
+            .Err(e) => return .Err(sga_cloth_err(e))
+        }
+        let fi = 1u64
+        while fi < frame_total {
+            let attempt: Result<Vec<[f32; 3]>, ba_cloth_gpu.Error> = try ba_cloth_gpu.softbody.SoftSolver.advance(
+                mut solver,
+                mut runner,
+                mut cache,
+                rest.view_of(),
+                body.view_of(),
+            )
+            match attempt {
+                .Ok(p) => frames_out.push(p)
+                .Err(e) => {
+                    failure = .Some(e.message.clone())
+                    break
+                }
+            }
+            fi = fi + 1u64
+        }
+        adapter = solver.adapter()
+        ba_cloth_gpu.softbody.SoftSolver.destroy(move solver, mut runner, mut cache)
+    } else {
+        let solver_res: Result<ba_cloth_gpu.softbody.SoftSolver, ba_cloth_gpu.Error> = try ba_cloth_gpu.softbody.SoftSolver.new_cpu(
+            cage,
+            rest.view_of(),
+            pins.view_of(),
+            material,
+            settings,
+            0.0f32,
+            body.view_of(),
+            body_tris.view_of(),
+        )
+        let solver = match solver_res {
+            .Ok(v) => v
+            .Err(e) => return .Err(sga_cloth_err(e))
+        }
+        let fi = 1u64
+        while fi < frame_total {
+            let attempt: Result<Vec<[f32; 3]>, ba_cloth_gpu.Error> = try ba_cloth_gpu.softbody.SoftSolver.advance_cpu(
+                mut solver,
+                rest.view_of(),
+                body.view_of(),
+            )
+            match attempt {
+                .Ok(p) => frames_out.push(p)
+                .Err(e) => {
+                    failure = .Some(e.message.clone())
+                    break
+                }
+            }
+            fi = fi + 1u64
+        }
+    }
+    match failure {
+        .Some(msg) => return .Err(sga_cloth_err(ba_cloth_gpu.Error.new(msg)))
+        .None => ()
+    }
+    let max_stretch = sga_max_stretch(rest.view_of(), tris.view_of(), frames_out.view_of())
+    let vels = sga_vels_from_frames(frames_out.view_of(), fps)
+    .Ok(ba_commands.svc.types.ClothSolveResp {
+        frames: frames_out,
+        velocities: vels,
+        backend: adapter,
+        max_stretch: max_stretch,
+        collisions: 0u64,
+        warnings: Vec.new<str>(),
+    })
+}
+
+priv fn sga_cloth_solve(
+    req: ba_commands.svc.types.ClothSolveReq,
+) -> Result<ba_commands.svc.types.ClothSolveResp, ba_protocol.CommandError> needs { graphics.gpu.Gpu, std.sys.Env } {
+    let owned = req.clone()
+    let ba_commands.svc.types.ClothSolveReq {
+        kind,
+        preset,
+        fps,
+        frame_start,
+        frame_end,
+        gravity,
+        wind,
+        damping,
+        substeps,
+        iterations,
+        positions,
+        triangles,
+        pins,
+        colliders,
+        output_dir: _,
+        seed: _,
+    } = move owned
+    let n = positions.len()
+    if triangles.len() > 0u64 {
+        let ti = 0u64
+        while ti < triangles.len() {
+            let tri = triangles[ti]
+            if tri[0].to_u64() >= n || tri[1].to_u64() >= n || tri[2].to_u64() >= n {
+                return .Err(ba_commands.jv.err_val("cloth triangle index out of range"))
+            }
+            ti = ti + 1u64
+        }
+    }
+    if frame_end < frame_start {
+        return .Err(ba_commands.jv.err_val("cloth frame_end must be >= frame_start"))
+    }
+    let frame_span: i64 = frame_end.to_i64() - frame_start.to_i64() + 1i64
+    let frame_total = frame_span.to_u64()
+    let fps_use = if fps >= 1.0f32 && fps <= 1000.0f32 { fps } else { 24.0f32 }
+    let kind_key = sga_norm_key(kind)
+    let is_soft = sga_contains_sub(kind_key, "soft")
+        || sga_contains_sub(kind_key, "solid")
+        || sga_contains_sub(kind_key, "volumetric")
+    let warnings = Vec.new<str>()
+    let (fabric, fabric_known) = sga_cloth_fabric(preset.clone())
+    let (material, soft_known) = sga_soft_material(preset.clone())
+    if is_soft {
+        if !soft_known {
+            warnings.push("unknown cloth/soft-body preset; using cotton_twill/flesh defaults")
+        }
+    } else {
+        if !fabric_known {
+            warnings.push("unknown cloth/soft-body preset; using cotton_twill/flesh defaults")
+        }
+    }
+    let pin_w = Vec.filled<f32>(n, 0.0f32)
+    if pins.len() == n {
+        let pi = 0u64
+        while pi < n {
+            pin_w[pi] = std.f32.max(0.0f32, std.f32.min(1.0f32, pins[pi]))
+            pi = pi + 1u64
+        }
+    } else if pins.len() > 0u64 {
+        warnings.push("cloth pin array length did not match vertex count; using zero pins")
+    }
+    let use_gpu = gpu_available()
+    if is_soft {
+        let default_damp = material.damping
+        let settings = sga_cloth_settings(
+            fps_use,
+            gravity,
+            wind,
+            damping,
+            substeps,
+            iterations,
+            true,
+            default_damp,
+        )
+        let (body, body_tris) = sga_combine_colliders(move colliders)
+        let res = sga_soft_solve_body(
+            positions,
+            triangles,
+            pin_w,
+            material,
+            settings,
+            body,
+            body_tris,
+            frame_total,
+            fps_use,
+            use_gpu,
+        )?
+        res.warnings = warnings
+        .Ok(res)
+    } else if use_gpu && triangles.len() > 0u64 {
+        let settings = sga_cloth_settings(fps_use, gravity, wind, damping, substeps, iterations, false, 0.7f32)
+        let (body, body_tris) = sga_combine_colliders(move colliders)
+        let res = sga_cloth_solve_gpu(
+            positions,
+            triangles,
+            pin_w,
+            fabric,
+            settings,
+            body,
+            body_tris,
+            frame_total,
+            fps_use,
+        )?
+        res.warnings = warnings
+        .Ok(res)
+    } else {
+        let settings = sga_cloth_settings(fps_use, gravity, wind, damping, substeps, iterations, false, 0.7f32)
+        let res = sga_cloth_solve_cpu(
+            positions,
+            triangles,
+            pin_w,
+            fabric,
+            settings,
+            colliders,
+            frame_total,
+            fps_use,
+        )?
+        res.warnings = warnings
+        .Ok(res)
+    }
+}
+
+pub layer ClothGpuSvcLive: ba_commands.svc.gpu_sim.ClothGpuSvc needs { graphics.gpu.Gpu, std.sys.Env } {
+    fn cloth_presets() -> Vec<ba_commands.svc.types.ClothPresetInfo> {
+        sga_cloth_presets()
+    }
+    fn softbody_presets() -> Vec<ba_commands.svc.types.ClothPresetInfo> {
+        sga_softbody_presets()
+    }
+    fn solve(req: ba_commands.svc.types.ClothSolveReq) -> Result<ba_commands.svc.types.ClothSolveResp, ba_protocol.CommandError> {
+        sga_cloth_solve(req)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hair GPU service
+// ---------------------------------------------------------------------------
+
+priv fn sga_hair_settings(
+    fps_in: f32,
+    substeps_in: u32,
+    iterations_in: u32,
+    gravity: [f32; 3],
+    viscosity: f32,
+    air_density: f32,
+    cross_drag: f32,
+    axial_drag: f32,
+    exposure: f32,
+    friction: f32,
+    margin: f32,
+    elastic: bool,
+    coupling: f32,
+) -> ba_hair_gpu.Settings {
+    let s = ba_hair_gpu.Settings.default()
+    s.fps = if fps_in > 0.0f32 { fps_in } else { 24.0f32 }
+    s.substeps = if substeps_in > 0u32 { substeps_in } else { s.substeps }
+    s.iterations = if iterations_in > 0u32 { iterations_in } else { s.iterations }
+    s.gravity = gravity
+    s.viscosity = viscosity
+    s.air_density = air_density
+    s.cross_drag = cross_drag
+    s.axial_drag = axial_drag
+    s.exposure = exposure
+    s.friction = friction
+    s.kinetic = std.f32.min(0.2f32, std.f32.max(friction, 0.0f32))
+    s.margin = margin
+    s.elastic = elastic
+    s.coupling = coupling
+    s
+}
+
+priv fn sga_hair_rest_world(
+    guides: [ba_hair_gpu.Guide],
+    origin: [f32; 3],
+    rotation: [f32; 4],
+) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(guides.len() * 33u64)
+    let rot = sga_q_norm(rotation)
+    let gi = 0u64
+    while gi < guides.len() {
+        let g = guides[gi]
+        let pi = 0u64
+        while pi < 33u64 {
+            let rp = sga_q_rotate(rot, g.points[pi])
+            out.push(sga_v3_add(rp, origin))
+            pi = pi + 1u64
+        }
+        gi = gi + 1u64
+    }
+    out
+}
+
+priv fn sga_hair_groom_settings(
+    settings: ba_hair_gpu.Settings,
+    wind: [f32; 3],
+) -> ba_hair_gpu.GroomSettings {
+    let gs = ba_hair_gpu.GroomSettings.default()
+    gs.fps = settings.fps
+    gs.substeps = settings.substeps
+    gs.iterations = settings.iterations
+    gs.gravity = settings.gravity
+    gs.wind = wind
+    gs.damping = settings.viscosity
+    gs.angular_damping = settings.viscosity
+    gs.air_density = settings.air_density
+    gs.normal_drag = settings.cross_drag
+    gs.tangent_drag = settings.axial_drag
+    gs.margin = settings.margin
+    gs.static_friction = settings.friction
+    gs.kinetic_friction = settings.kinetic
+    gs
+}
+
+priv fn sga_hair_colliders(move spheres: Vec<[f32; 4]>) -> ba_hair_gpu.Colliders {
+    let col = ba_hair_gpu.Colliders.default()
+    for sp in move spheres {
+        if sp[3] > 0.0f32 {
+            col.spheres.push(ba_hair_gpu.SphereCollider.stationary([sp[0], sp[1], sp[2]], sp[3]))
+        }
+    }
+    col
+}
+
+priv fn sga_hair_solve(
+    req: ba_commands.svc.types.HairSolveReq,
+) -> Result<ba_commands.svc.types.HairSolveResp, ba_protocol.CommandError> needs { graphics.gpu.Gpu, std.sys.Env } {
+    let owned = req.clone()
+    let ba_commands.svc.types.HairSolveReq {
+        guides: guides_in,
+        pose_origin,
+        pose_rotation,
+        spheres,
+        wind,
+        fps,
+        frames,
+        substeps,
+        iterations,
+        gravity,
+        viscosity,
+        air_density,
+        cross_drag,
+        axial_drag,
+        exposure,
+        friction,
+        margin,
+        elastic,
+        coupling,
+    } = move owned
+    let n_guides = guides_in.len()
+    let warnings = Vec.new<str>()
+    if n_guides == 0u64 {
+        warnings.push("hair solve requested with zero guides")
+        return .Ok(ba_commands.svc.types.HairSolveResp {
+            frames: Vec.new<Vec<[f32; 3]>>(),
+            point_count: 0u32,
+            frame_count: frames,
+            backend: "cpu",
+            warnings: warnings,
+        })
+    }
+    let guides = Vec.with_capacity<ba_hair_gpu.Guide>(n_guides)
+    for g in move guides_in {
+        let ba_commands.svc.types.HairGuide { points, roll } = move g
+        guides.push(ba_hair_gpu.Guide.new(points, roll))
+    }
+    let n_points = n_guides * 33u64
+    let rot_use = sga_q_norm(pose_rotation)
+    let rest_world = sga_hair_rest_world(guides.view_of(), pose_origin, rot_use)
+    if frames == 0u32 {
+        return .Ok(ba_commands.svc.types.HairSolveResp {
+            frames: Vec.new<Vec<[f32; 3]>>(),
+            point_count: n_points.to_u32(),
+            frame_count: 0u32,
+            backend: "cpu",
+            warnings: warnings,
+        })
+    }
+    let settings = sga_hair_settings(
+        fps,
+        substeps,
+        iterations,
+        gravity,
+        viscosity,
+        air_density,
+        cross_drag,
+        axial_drag,
+        exposure,
+        friction,
+        margin,
+        elastic,
+        coupling,
+    )
+    let use_gpu = gpu_available()
+    let frames_out = Vec.new<Vec<[f32; 3]>>()
+    frames_out.push(rest_world)
+    let adapter = "cpu"
+    if use_gpu {
+        let runner = graphics.dispatch.gpu.Runner.new()
+        defer runner.destroy()
+        let cache = ba_hair_gpu.KernelCache.new()
+        let pose = ba_hair_gpu.Pose {
+            origin: pose_origin,
+            rotation: rot_use,
+            spheres: spheres.clone(),
+            wind: wind,
+        }
+        let solver_res: Result<ba_hair_gpu.Solver, ba_hair_gpu.Error> = try ba_hair_gpu.Solver.new(
+            mut runner,
+            mut cache,
+            guides.view_of(),
+            pose,
+            settings,
+        )
+        let solver = match solver_res {
+            .Ok(v) => v
+            .Err(e) => return .Err(sga_hair_err(e))
+        }
+        let failure: Option<ba_hair_gpu.Error> = .None
+        let fi = 1u32
+        while fi < frames {
+            let attempt: Result<ba_hair_gpu.Frame, ba_hair_gpu.Error> = try ba_hair_gpu.Solver.advance(
+                mut solver,
+                mut runner,
+                pose.clone(),
+            )
+            match attempt {
+                .Ok(fr) => {
+                    let row = Vec.with_capacity<[f32; 3]>(fr.vertices.len())
+                    for v in move fr.vertices {
+                        row.push([v[0], v[1], v[2]])
+                    }
+                    frames_out.push(row)
+                }
+                .Err(e) => {
+                    failure = .Some(e)
+                    break
+                }
+            }
+            fi = fi + 1u32
+        }
+        ba_hair_gpu.Solver.destroy(move solver, mut runner)
+        match failure {
+            .Some(e) => return .Err(sga_hair_err(e))
+            .None => ()
+        }
+        adapter = "gpu"
+    } else {
+        let offsets = Vec.with_capacity<u32>(n_guides + 1u64)
+        let groom_points = Vec.with_capacity<[f32; 3]>(n_points)
+        let radii = Vec.with_capacity<f32>(n_points)
+        offsets.push(0u32)
+        let gi = 0u64
+        while gi < guides.len() {
+            let g = guides[gi]
+            let pi = 0u64
+            while pi < 33u64 {
+                groom_points.push(g.points[pi])
+                radii.push(35.0e-6f32)
+                pi = pi + 1u64
+            }
+            offsets.push(groom_points.len().to_u32())
+            gi = gi + 1u64
+        }
+        let groom_res: Result<ba_hair_gpu.Groom, ba_hair_gpu.Error> = try ba_hair_gpu.Groom.new(
+            move offsets,
+            move groom_points,
+            move radii,
+        )
+        let groom = match groom_res {
+            .Ok(v) => v
+            .Err(e) => return .Err(sga_hair_err(e))
+        }
+        let rigid = ba_hair_gpu.RigidFrame {
+            origin: pose_origin,
+            rotation: rot_use,
+        }
+        let gs = sga_hair_groom_settings(settings, wind)
+        let valid_res: Result<(), ba_hair_gpu.Error> = try ba_hair_gpu.GroomSettings.validate(gs)
+        match valid_res {
+            .Ok(_) => ()
+            .Err(e) => return .Err(sga_hair_err(e))
+        }
+        let slv_res: Result<ba_hair_gpu.CpuGroomSolver, ba_hair_gpu.Error> = try ba_hair_gpu.CpuGroomSolver.new(
+            groom,
+            gs,
+            rigid,
+            .None,
+        )
+        let slv = match slv_res {
+            .Ok(v) => v
+            .Err(e) => return .Err(sga_hair_err(e))
+        }
+        let col = sga_hair_colliders(spheres)
+        let inp = ba_hair_gpu.StepInput.new(move col)
+        inp.rigid = rigid
+        let fi = 1u32
+        while fi < frames {
+            let attempt: Result<ba_hair_gpu.GroomFrame, ba_hair_gpu.Error> = try slv.step(inp)
+            match attempt {
+                .Ok(fr) => frames_out.push(fr.points),
+                .Err(e) => return .Err(sga_hair_err(e))
+            }
+            fi = fi + 1u32
+        }
+    }
+    .Ok(ba_commands.svc.types.HairSolveResp {
+        frames: frames_out,
+        point_count: n_points.to_u32(),
+        frame_count: frames,
+        backend: adapter,
+        warnings: warnings,
+    })
+}
+
+pub layer HairGpuSvcLive: ba_commands.svc.gpu_sim.HairGpuSvc needs { graphics.gpu.Gpu, std.sys.Env } {
+    fn solve(req: ba_commands.svc.types.HairSolveReq) -> Result<ba_commands.svc.types.HairSolveResp, ba_protocol.CommandError> {
+        sga_hair_solve(req)
+    }
+}

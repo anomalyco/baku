@@ -993,7 +993,7 @@ priv fn em_exec_agent_trial(job: TrialJob, env: SuiteEnv) -> EmTrialExec needs {
     }
 }
 
-priv fn em_finish_exec(exec: EmTrialExec, env: SuiteEnv) -> TaskResult needs { std.sys.Host, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+priv fn em_finish_exec(exec: EmTrialExec, env: SuiteEnv) -> TaskResult needs { std.sys.Host, BenchOs, BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
     if !exec.prepared.ok {
         return em_failed_setup_result(
             exec.job,
@@ -1199,7 +1199,7 @@ priv fn em_run_compare(base_p: str, cand_p: str, out_md: Option<str>) -> u8 need
     0u8
 }
 
-priv fn em_run_suite(args: EvalArgs) -> bool needs { std.sys.Host, std.tasks.Tasks, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
+priv fn em_run_suite(args: EvalArgs) -> bool needs { std.sys.Host, std.tasks.Tasks, BenchOs, BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
     let mode: EvalMode = args.mode ?? EvalMode.Agent
     let matrix_cfg: Option<MatrixConfig> = match args.matrix_path {
         .Some(p) => .Some(MatrixConfig.load(p)?),
@@ -1543,7 +1543,7 @@ priv fn em_run_suite(args: EvalArgs) -> bool needs { std.sys.Host, std.tasks.Tas
     card.summary.failed == 0u64
 }
 
-pub fn eval_run(raw: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+pub fn eval_run(raw: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks, BenchOs, BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
     let args = try {
         eval_parse(raw)?
     } catch {

@@ -1,0 +1,2273 @@
+// SPDX-License-Identifier: MIT
+// Pure-Blood --render-worker serve loop (port of crates/ba-host-bridge/src/renderer.rs
+// serve(), Replica, worker probes, output/stall/stream/windows/worker_log).
+namespace ba_host
+
+priv const rw_IDLE_POLL_MS: i32 = 100i32
+priv const rw_WATCH_TICK_NS: u64 = 250000000u64
+priv const rw_ATOMIC_IDLE_STAMP: u32 = 10u32
+
+priv struct rw_Owner {
+    priv session: str,
+    priv lock: str,
+    priv idle_ns: Option<u64>,
+}
+
+priv enum rw_Op {
+    Frame,
+    Preview,
+    Sequence,
+    Sheet,
+    Bake,
+    BakeImage,
+}
+
+priv struct rw_Delta {
+    priv base_revision: u64,
+    priv revision: u64,
+    priv frame: i32,
+    priv subframe: f32,
+    priv routing: Vec<Option<str>>,
+}
+
+priv enum rw_Scene {
+    Exact {
+        revision: u64,
+        digest: u64,
+        routing: Vec<Option<str>>,
+        document_path: Option<str>,
+    },
+    Patch(rw_Delta),
+}
+
+priv struct rw_Task {
+    priv farm_job: Option<str>,
+    priv op: rw_Op,
+    priv params: std.json.Value,
+    priv scene: rw_Scene,
+    priv scratch: str,
+    priv config: ba_protocol.BaConfig,
+    priv frames: Option<(i32, i32)>,
+    priv extensions: Vec<str>,
+    priv metal_tile_cap: Option<i32>,
+}
+
+priv struct rw_Transfer {
+    priv name: str,
+    priv count: u32,
+    priv triangles: u32,
+    priv bounds: [f32; 6],
+    priv bytes: u64,
+    priv device_id: [u8; 16],
+}
+
+priv enum rw_Request {
+    Start(rw_Owner, str, u64),
+    Reserve,
+    Device(str),
+    Execute(rw_Task, std.json.Value),
+    External(rw_Task, std.json.Value, rw_Transfer),
+    Idle,
+}
+
+priv enum rw_Message {
+    Heartbeat,
+    Ready(std.json.Value),
+    Status(std.json.Value),
+    Progress(std.json.Value, Option<std.json.Value>),
+    FramePlan(Vec<i32>),
+    NeedBase,
+    Done(std.json.Value, std.json.Value),
+    Rejected(std.json.Value, std.json.Value),
+    Failed(std.json.Value),
+}
+
+priv enum rw_OutEvent {
+    Working,
+    Close,
+    Frame { bytes: Vec<u8>, keep_active: bool },
+}
+
+priv enum rw_WriterStep {
+    Closed,
+    Heartbeat,
+    Event(rw_OutEvent),
+}
+
+priv struct rw_WriterArg {
+    priv fd: i64,
+    priv rx: std.sync.Receiver<rw_OutEvent>,
+    priv lost: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+priv struct rw_WatchArg {
+    priv fd: i64,
+    priv lost: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv stop: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+priv struct rw_Probe {
+    priv device: str,
+    priv version: str,
+    priv renderer: Option<str>,
+    priv vendor: Option<str>,
+}
+
+priv struct rw_Permit {
+    priv handle: u64,
+}
+
+priv struct rw_Replica {
+    priv worker: str,
+    priv engine: ba_commands.dom.NativeEngine,
+    priv state: ba_commands.state.SessionState,
+    priv config: ba_protocol.BaConfig,
+    priv revision: Option<u64>,
+    priv changed: Option<u64>,
+    priv identity: std.json.Value,
+    priv gpu_info: std.json.Value,
+    priv active_device: str,
+    priv render_data: Option<u64>,
+    priv pressure_read_ns: u64,
+}
+
+priv fn rw_str_bytes(s: str) -> Vec<u8> {
+    let n = s.len()
+    let out = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(s.byte(i))
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn rw_io_msg(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "No such file or directory (os error 2)",
+        .Denied => "Permission denied (os error 13)",
+        .Exists => "File exists (os error 17)",
+        .NotDir => "Not a directory (os error 20)",
+        .IsDir => "Is a directory (os error 21)",
+        .Invalid => "Invalid argument (os error 22)",
+        .NotEmpty => "Directory not empty (os error 39)",
+        .TimedOut => "Timed out",
+        .BrokenPipe => "Broken pipe (os error 32)",
+        .UnexpectedEof => "unexpected end of file",
+        .WouldBlock => "Resource temporarily unavailable (os error 11)",
+        .NotPermitted => "Operation not permitted (os error 1)",
+        .Other { code } => "Operation failed (os error ${code})",
+    }
+}
+
+priv fn rw_keepalive_ns() -> u64 {
+    ba_core.engine_abi.KEEPALIVE_INTERVAL * 1000000u64
+}
+
+priv fn rw_failure(why: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_blender_hint(
+        "GPU render worker: ${why}",
+        "The authoring scene is intact. Retry the render to start a fresh worker.",
+    )
+}
+
+priv fn rw_gpu_unavailable(msg: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_state_hint(
+        msg,
+        "Use a host with a supported GPU and Cycles worker, or render on CPU.",
+    )
+}
+
+priv fn rw_admission_error(msg: str) -> ba_protocol.CommandError {
+    match ba_commands.jv.strip_prefix(msg, "SESSION_CAPACITY:") {
+        .Some(reason) => {
+            let details = ba_commands.jv.obj()
+            ba_commands.jv.set(mut details, "retryable", ba_commands.jv.bool_v(true))
+            ba_commands.jv.err_hint(ba_protocol.ErrorCode.SessionCapacity, reason.trim(), "").with_details(details)
+        },
+        .None => ba_commands.jv.err_internal(msg),
+    }
+}
+
+priv fn rw_encode_frame(v: std.json.Value) -> Result<Vec<u8>, str> {
+    let text = ba_commands.jv.encode(v)
+    let payload = rw_str_bytes(text)
+    let n = payload.len()
+    if n == 0u64 {
+        return .Err("refusing to write an empty frame")
+    }
+    if n > std.u32.MAX.to_u64() {
+        return .Err("frame is ${n} bytes, which does not fit a u32 length prefix")
+    }
+    let out = Vec.with_capacity<u8>(4u64 + n)
+    out.push_u32_be(n.to_u32())
+    out.push_bytes(payload.view_of())
+    .Ok(move out)
+}
+
+priv fn rw_heartbeat_frame() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(15u64)
+    out.push_u32_be(11u32)
+    out.push_bytes(b"\"Heartbeat\"")
+    out
+}
+
+priv fn rw_message_frame(msg: rw_Message) -> Result<(Vec<u8>, bool), str> {
+    match msg {
+        .Heartbeat => .Ok((rw_heartbeat_frame(), true)),
+        .Ready(v) => {
+            let o = ba_commands.jv.obj()
+            ba_commands.jv.set(mut o, "Ready", v.clone())
+            let f = rw_encode_frame(o)?
+            .Ok((move f, false))
+        },
+        .Status(v) => {
+            let o = ba_commands.jv.obj()
+            ba_commands.jv.set(mut o, "Status", v.clone())
+            let f = rw_encode_frame(o)?
+            .Ok((move f, true))
+        },
+        .Progress(p, q) => {
+            let arr = ba_commands.jv.arr()
+            ba_commands.jv.push(mut arr, p.clone())
+            let qv: std.json.Value = match q {
+                .Some(x) => x.clone(),
+                .None => ba_commands.jv.null_v(),
+            }
+            ba_commands.jv.push(mut arr, qv)
+            let o = ba_commands.jv.obj()
+            ba_commands.jv.set(mut o, "Progress", arr)
+            let f = rw_encode_frame(o)?
+            .Ok((move f, true))
+        },
+        .FramePlan(frames) => {
+            let list = ba_commands.jv.i32_list_v(frames)
+            let o = ba_commands.jv.obj()
+            ba_commands.jv.set(mut o, "FramePlan", list)
+            let f = rw_encode_frame(o)?
+            .Ok((move f, true))
+        },
+        .NeedBase => {
+            let v = ba_commands.jv.str_v("NeedBase")
+            let f = rw_encode_frame(v)?
+            .Ok((move f, false))
+        },
+        .Done(value, status) => {
+            let arr = ba_commands.jv.arr()
+            ba_commands.jv.push(mut arr, value.clone())
+            ba_commands.jv.push(mut arr, status.clone())
+            let o = ba_commands.jv.obj()
+            ba_commands.jv.set(mut o, "Done", arr)
+            let f = rw_encode_frame(o)?
+            .Ok((move f, false))
+        },
+        .Rejected(body, status) => {
+            let arr = ba_commands.jv.arr()
+            ba_commands.jv.push(mut arr, body.clone())
+            ba_commands.jv.push(mut arr, status.clone())
+            let o = ba_commands.jv.obj()
+            ba_commands.jv.set(mut o, "Rejected", arr)
+            let f = rw_encode_frame(o)?
+            .Ok((move f, false))
+        },
+        .Failed(body) => {
+            let o = ba_commands.jv.obj()
+            ba_commands.jv.set(mut o, "Failed", body.clone())
+            let f = rw_encode_frame(o)?
+            .Ok((move f, false))
+        },
+    }
+}
+
+priv fn rw_write_all(fd: i64, bytes: [u8]) -> bool needs { std.os.Libc, HostOs } {
+    if std.os.target() is .Windows {
+        return HostOs.win_sock_write_all(fd, bytes) == 0i32
+    }
+    let n = bytes.len()
+    let off = 0u64
+    while off < n {
+        let r: i64 = try {
+            std.os.Libc.write(fd.to_i32(), bytes[off..n])?
+        } catch {
+            _ => { return false }
+        }
+        if r <= 0i64 {
+            return false
+        }
+        off = off + r.to_u64()
+    }
+    true
+}
+
+priv fn rw_read_exact(fd: i64, mut buf: Vec<u8>, need: u64, first_eof_ok: bool) -> Result<(bool, u64), str> needs { std.os.Libc, HostOs } {
+    if std.os.target() is .Windows {
+        let rc = HostOs.win_sock_read_exact(fd, mut buf.slice_mut(0u64, need))
+        if rc == 0i32 {
+            return .Ok((false, need))
+        }
+        if rc == 1i32 && first_eof_ok {
+            return .Ok((true, 0u64))
+        }
+        return .Err("read failed")
+    }
+    let got = 0u64
+    while got < need {
+        let n: i64 = try {
+            let r = std.os.Libc.read(fd.to_i32(), mut buf.slice_mut(got, need - got))?
+            r
+        } catch {
+            _ => { return .Err("read failed") }
+        }
+        if n == 0i64 {
+            if got == 0u64 && first_eof_ok {
+                return .Ok((true, 0u64))
+            }
+            return .Err("unexpected end of file")
+        }
+        if n < 0i64 {
+            return .Err("read failed")
+        }
+        got = got + n.to_u64()
+    }
+    .Ok((false, got))
+}
+
+priv fn rw_read_frame_value(fd: i64) -> Result<Option<std.json.Value>, str> needs { std.os.Libc, HostOs } {
+    let hdr = Vec.filled<u8>(4u64, 0u8)
+    let hr = rw_read_exact(fd, mut hdr, 4u64, true)?
+    if hr.0 {
+        return .Ok(.None)
+    }
+    let declared = std.bytes.load_u32_be(hdr, 0u64).to_u64()
+    if declared == 0u64 {
+        return .Err("invalid frame length 0")
+    }
+    let payload = Vec.filled<u8>(declared, 0u8)
+    let pr = rw_read_exact(fd, mut payload, declared, false)?
+    let _ = pr
+    match ba_commands.jv.parse_bytes(payload.view_of()) {
+        .Ok(v) => .Ok(.Some(move v)),
+        .Err(_) => .Err("invalid JSON frame"),
+    }
+}
+
+priv fn rw_writer_close(move sink: std.sync.Sink<rw_OutEvent>, move th: std.sys.Thread<()>) {
+    let ev = rw_OutEvent.Close
+    let _ = std.sync.Sink.send(sink, move ev)
+    std.sync.Sink.release(move sink)
+    std.sys.Thread.join(move th)
+}
+
+priv fn rw_writer_next(rx: view std.sync.Receiver<rw_OutEvent>, active: bool) -> rw_WriterStep {
+    if active {
+        match std.sync.Receiver.recv_timeout(rx, rw_keepalive_ns()) {
+            .Ok(ev) => .Event(ev.clone()),
+            .Err(.Timeout) => .Heartbeat,
+            .Err(.Closed) => .Closed,
+        }
+    } else {
+        let got = try {
+            let ev = std.sync.Receiver.recv(rx)?
+            ev
+        } catch {
+            _ => { return .Closed }
+        }
+        .Event(move got)
+    }
+}
+
+priv fn rw_writer_entry(move a: rw_WriterArg) needs { std.os.Libc, ba_core.CoreOs, HostOs } {
+    let fd = a.fd
+    let lost = move a.lost
+    let rx = move a.rx
+    defer {
+        if !(std.os.target() is .Windows) {
+            ba_core.CoreOs.fd_close(fd.to_i32())
+        }
+    }
+    defer std.sync.Shared.release_atomic(move lost)
+    let active = true
+    let done = false
+    while !done {
+        let step = rw_writer_next(rx, active)
+        match step {
+            .Closed => { done = true },
+            .Heartbeat => {
+                let f = rw_heartbeat_frame()
+                if !rw_write_all(fd, f.view_of()) {
+                    lost.with { x => std.sync.Atomic.store(x, true, std.sync.Ordering.SeqCst) }
+                    if !(std.os.target() is .Windows) {
+                        let _ = try { std.os.Libc.shutdown(fd.to_i32(), 2i32)? } catch { _ => 0i32 }
+                    }
+                    done = true
+                }
+            },
+            .Event(ev) => {
+                match ev {
+                    .Working => { active = true },
+                    .Close => { done = true },
+                    .Frame { bytes, keep_active } => {
+                        if !keep_active {
+                            active = false
+                        }
+                        if !rw_write_all(fd, bytes.view_of()) {
+                            lost.with { x => std.sync.Atomic.store(x, true, std.sync.Ordering.SeqCst) }
+                            if !(std.os.target() is .Windows) {
+                                let _ = try { std.os.Libc.shutdown(fd.to_i32(), 2i32)? } catch { _ => 0i32 }
+                            }
+                            done = true
+                        }
+                    },
+                }
+            },
+        }
+    }
+    std.sync.Receiver.release(move rx)
+}
+
+priv fn rw_watcher_entry(move a: rw_WatchArg) needs { std.sys.Poll, std.sys.Clock, std.sys.Stdio, HostOs } {
+    let fd = a.fd
+    let lost = move a.lost
+    let stop = move a.stop
+    defer std.sync.Shared.release_atomic(move lost)
+    defer std.sync.Shared.release_atomic(move stop)
+    let stopped = stop.with { x => std.sync.Atomic.load(x, std.sync.Ordering.Acquire) }
+    if stopped { return }
+    if std.os.target() is .Windows {
+        let win_fin = false
+        while !win_fin {
+            let stop_now = stop.with { x => std.sync.Atomic.load(x, std.sync.Ordering.Acquire) }
+            if stop_now { break }
+            let r = HostOs.win_sock_poll_read(fd, (rw_WATCH_TICK_NS / 1000000u64).to_i32())
+            if r < 0i32 {
+                std.sys.Stdio.eprintln("ba-daemon: warning: watching the renderer socket for a lost author failed")
+                break
+            }
+            if r == 0i32 {
+                continue
+            }
+            if (r & 2i32) != 0i32 {
+                let stop2 = stop.with { x => std.sync.Atomic.load(x, std.sync.Ordering.Acquire) }
+                if !stop2 {
+                    lost.with { x => std.sync.Atomic.store(x, true, std.sync.Ordering.SeqCst) }
+                }
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: rw_WATCH_TICK_NS.to_i64() })
+        }
+        return
+    }
+    let poller_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        _ => .None
+    }
+    let .Some(poller) = poller_opt else {
+        std.sys.Stdio.eprintln("ba-daemon: warning: watching the renderer socket for a lost author failed")
+        return
+    }
+    let reg_ok = try {
+        std.sys.Poll.register(mut poller, fd.to_i32(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+        true
+    } catch {
+        _ => false
+    }
+    if !reg_ok {
+        let _ = try { std.sys.Poll.close(mut poller)?; 0i32 } catch { _ => 0i32 }
+        std.sys.Stdio.eprintln("ba-daemon: warning: watching the renderer socket for a lost author failed")
+        return
+    }
+    let out = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let fin = false
+    while !fin {
+        let stop_now = stop.with { x => std.sync.Atomic.load(x, std.sync.Ordering.Acquire) }
+        if stop_now { break }
+        out.clear()
+        let failed = false
+        let n = try {
+            let got = std.sys.Poll.wait(mut poller, mut out, .Some(rw_WATCH_TICK_NS))?
+            got
+        } catch {
+            _ => { failed = true; 0u64 }
+        }
+        if failed {
+            std.sys.Stdio.eprintln("ba-daemon: warning: watching the renderer socket for a lost author failed")
+            break
+        }
+        if n > 0u64 {
+            let closed = false
+            let i: u64 = 0u64
+            while i < out.len() {
+                let ev = out[i]
+                if ev.hangup || ev.error {
+                    closed = true
+                }
+                i = i + 1u64
+            }
+            if closed {
+                let stop2 = stop.with { x => std.sync.Atomic.load(x, std.sync.Ordering.Acquire) }
+                if !stop2 {
+                    lost.with { x => std.sync.Atomic.store(x, true, std.sync.Ordering.SeqCst) }
+                }
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: rw_WATCH_TICK_NS.to_i64() })
+        }
+    }
+    let _ = try { std.sys.Poll.deregister(mut poller, fd.to_i32())?; 0i32 } catch { _ => 0i32 }
+    let _ = try { std.sys.Poll.close(mut poller)?; 0i32 } catch { _ => 0i32 }
+}
+
+priv fn rw_out_send(s: view std.sync.Sink<rw_OutEvent>, ev: rw_OutEvent) -> Result<(), str> {
+    let item = ev.clone()
+    match std.sync.Sink.send(s, move item) {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err("renderer output channel closed"),
+    }
+}
+
+priv fn rw_readable(fd: i64, timeout_ms: i32) -> Result<bool, str> needs { std.sys.Poll, HostOs } {
+    if std.os.target() is .Windows {
+        let r = HostOs.win_sock_poll_read(fd, timeout_ms)
+        if r < 0i32 {
+            return .Err("poll failed")
+        }
+        return .Ok(r > 0i32)
+    }
+    let p = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => { return .Err("poll open failed") }
+    }
+    let reg_ok = try {
+        std.sys.Poll.register(mut p, fd.to_i32(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+        true
+    } catch {
+        _ => false
+    }
+    if !reg_ok {
+        let _ = try { std.sys.Poll.close(mut p)?; 0i32 } catch { _ => 0i32 }
+        return .Err("poll register failed")
+    }
+    let out = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let timeout_ns: u64 = if timeout_ms < 0i32 {
+        std.u64.MAX
+    } else {
+        timeout_ms.to_u64() * 1000000u64
+    }
+    let got = try {
+        let n = std.sys.Poll.wait(mut p, mut out, .Some(timeout_ns))?
+        n
+    } catch {
+        _ => {
+            let _ = try { std.sys.Poll.deregister(mut p, fd.to_i32())?; 0i32 } catch { _ => 0i32 }
+            let _ = try { std.sys.Poll.close(mut p)?; 0i32 } catch { _ => 0i32 }
+            return .Err("poll failed")
+        }
+    }
+    let _ = try { std.sys.Poll.deregister(mut p, fd.to_i32())?; 0i32 } catch { _ => 0i32 }
+    let _ = try { std.sys.Poll.close(mut p)?; 0i32 } catch { _ => 0i32 }
+    .Ok(got > 0u64)
+}
+
+priv fn rw_parse_owner(v: std.json.Value) -> Result<rw_Owner, str> {
+    let session = match ba_commands.jv.str_at(v, "session") {
+        .Some(s) => s,
+        .None => { return .Err("missing field `session`") },
+    }
+    let lock = match ba_commands.jv.str_at(v, "lock") {
+        .Some(s) => s,
+        .None => { return .Err("missing field `lock`") },
+    }
+    let idle_ns: Option<u64> = match ba_commands.jv.get(v.clone(), "idle") {
+        .Some(iv) => {
+            if iv.is_null() {
+                .None
+            } else {
+                let secs = ba_commands.jv.u64_or(iv.clone(), "secs", 0u64)
+                let nanos = ba_commands.jv.u64_or(iv, "nanos", 0u64)
+                .Some(secs.saturating_mul(1000000000u64).saturating_add(nanos))
+            }
+        },
+        .None => .None,
+    }
+    .Ok(rw_Owner { session: session, lock: lock, idle_ns: idle_ns })
+}
+
+priv fn rw_parse_routing(v: std.json.Value) -> Result<Vec<Option<str>>, str> {
+    let items = ba_commands.jv.items(v)
+    let out = Vec.new<Option<str>>()
+    let i: u64 = 0u64
+    while i < items.len() {
+        let item = items[i].clone()
+        if item.is_null() {
+            out.push(.None)
+        } else {
+            match item.as_str() {
+                .Some(s) => out.push(.Some(s.clone())),
+                .None => { return .Err("routing entry must be a string or null") },
+            }
+        }
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn rw_parse_delta(v: std.json.Value) -> Result<rw_Delta, str> {
+    let base_revision = match ba_commands.jv.u64_at(v, "base_revision") {
+        .Some(x) => x,
+        .None => { return .Err("missing field `base_revision`") },
+    }
+    let revision = match ba_commands.jv.u64_at(v, "revision") {
+        .Some(x) => x,
+        .None => { return .Err("missing field `revision`") },
+    }
+    let frame = match ba_commands.jv.i32_at(v, "frame") {
+        .Some(x) => x,
+        .None => { return .Err("missing field `frame`") },
+    }
+    let subframe = ba_commands.jv.f32_or(v.clone(), "subframe", 0.0f32)
+    let routing_v = match ba_commands.jv.get(v, "routing") {
+        .Some(x) => x,
+        .None => { return .Err("missing field `routing`") },
+    }
+    let routing = rw_parse_routing(routing_v)?
+    .Ok(rw_Delta {
+        base_revision: base_revision,
+        revision: revision,
+        frame: frame,
+        subframe: subframe,
+        routing: routing,
+    })
+}
+
+priv fn rw_parse_scene(v: std.json.Value) -> Result<rw_Scene, str> {
+    match ba_commands.jv.get(v.clone(), "Exact") {
+        .Some(ev) => {
+            let revision = match ba_commands.jv.u64_at(ev.clone(), "revision") {
+                .Some(x) => x,
+                .None => { return .Err("missing field `revision`") },
+            }
+            let digest = match ba_commands.jv.u64_at(ev.clone(), "digest") {
+                .Some(x) => x,
+                .None => { return .Err("missing field `digest`") },
+            }
+            let routing_v = match ba_commands.jv.get(ev.clone(), "routing") {
+                .Some(x) => x,
+                .None => { return .Err("missing field `routing`") },
+            }
+            let routing = rw_parse_routing(routing_v)?
+            let doc_path: Option<str> = match ba_commands.jv.str_at(ev, "document_path") {
+                .Some(s) => .Some(s),
+                .None => .None,
+            }
+            return .Ok(rw_Scene.Exact {
+                revision: revision,
+                digest: digest,
+                routing: routing,
+                document_path: doc_path,
+            })
+        },
+        .None => {},
+    }
+    match ba_commands.jv.get(v, "Patch") {
+        .Some(pv) => {
+            let d = rw_parse_delta(pv)?
+            .Ok(rw_Scene.Patch(move d))
+        },
+        .None => .Err("unknown scene variant"),
+    }
+}
+
+priv fn rw_parse_op(s: str) -> Result<rw_Op, str> {
+    if s == "Frame" { return .Ok(rw_Op.Frame) }
+    if s == "Preview" { return .Ok(rw_Op.Preview) }
+    if s == "Sequence" { return .Ok(rw_Op.Sequence) }
+    if s == "Sheet" { return .Ok(rw_Op.Sheet) }
+    if s == "Bake" { return .Ok(rw_Op.Bake) }
+    if s == "BakeImage" { return .Ok(rw_Op.BakeImage) }
+    .Err("unknown render operation `${s}`")
+}
+
+priv fn rw_parse_task(v: std.json.Value) -> Result<rw_Task, str> {
+    let farm_job: Option<str> = match ba_commands.jv.str_at(v.clone(), "farm_job") {
+        .Some(s) => .Some(s),
+        .None => .None,
+    }
+    let op_s = match ba_commands.jv.str_at(v.clone(), "op") {
+        .Some(s) => s,
+        .None => { return .Err("missing field `op`") },
+    }
+    let op = rw_parse_op(op_s)?
+    let params = match ba_commands.jv.get(v.clone(), "params") {
+        .Some(x) => x,
+        .None => { return .Err("missing field `params`") },
+    }
+    let scene_v = match ba_commands.jv.get(v.clone(), "scene") {
+        .Some(x) => x,
+        .None => { return .Err("missing field `scene`") },
+    }
+    let scene = rw_parse_scene(scene_v)?
+    let scratch = match ba_commands.jv.str_at(v.clone(), "scratch") {
+        .Some(s) => s,
+        .None => { return .Err("missing field `scratch`") },
+    }
+    let cfg_v = match ba_commands.jv.get(v.clone(), "config") {
+        .Some(x) => x,
+        .None => { return .Err("missing field `config`") },
+    }
+    let cfg = match ba_protocol.BaConfig.from_json_value(cfg_v) {
+        .Ok(c) => c,
+        .Err(e) => { return .Err("task config: ${e}") },
+    }
+    let frames: Option<(i32, i32)> = match ba_commands.jv.get(v.clone(), "frames") {
+        .Some(fv) => {
+            if fv.is_null() {
+                .None
+            } else {
+                let fitems = ba_commands.jv.items(fv)
+                if fitems.len() < 2u64 {
+                    return .Err("malformed task frames")
+                }
+                let v0 = fitems[0].clone()
+                let v1 = fitems[1].clone()
+                let f0 = match v0.as_i64() {
+                    .Some(x) => x.to_i32(),
+                    .None => 0i32,
+                }
+                let f1 = match v1.as_i64() {
+                    .Some(x) => x.to_i32(),
+                    .None => 0i32,
+                }
+                .Some((f0, f1))
+            }
+        },
+        .None => .None,
+    }
+    let extensions = Vec.new<str>()
+    match ba_commands.jv.get(v.clone(), "extensions") {
+        .Some(ev) => {
+            let eitems = ba_commands.jv.items(ev)
+            let ei: u64 = 0u64
+            while ei < eitems.len() {
+                match eitems[ei].as_str() {
+                    .Some(s) => extensions.push(s.clone()),
+                    .None => {},
+                }
+                ei = ei + 1u64
+            }
+        },
+        .None => {},
+    }
+    let metal_tile_cap: Option<i32> = match ba_commands.jv.i32_at(v, "metal_tile_cap") {
+        .Some(x) => .Some(x),
+        .None => .None,
+    }
+    .Ok(rw_Task {
+        farm_job: farm_job,
+        op: op,
+        params: params,
+        scene: scene,
+        scratch: scratch,
+        config: cfg,
+        frames: frames,
+        extensions: extensions,
+        metal_tile_cap: metal_tile_cap,
+    })
+}
+
+priv fn rw_parse_transfer(v: std.json.Value) -> Result<rw_Transfer, str> {
+    let name = match ba_commands.jv.str_at(v.clone(), "name") {
+        .Some(s) => s,
+        .None => { return .Err("missing transfer name") },
+    }
+    let count = ba_commands.jv.u32_or(v.clone(), "count", 0u32)
+    let triangles = ba_commands.jv.u32_or(v.clone(), "triangles", 0u32)
+    let bytes = ba_commands.jv.u64_or(v.clone(), "bytes", 0u64)
+    let bounds: [f32; 6] = [0.0f32; 6]
+    match ba_commands.jv.get(v.clone(), "bounds") {
+        .Some(bv) => {
+            let items = ba_commands.jv.items(bv)
+            let i: u64 = 0u64
+            while i < items.len() && i < 6u64 {
+                match items[i].as_f64() {
+                    .Some(x) => bounds[i] = x.to_f32(),
+                    .None => {},
+                }
+                i = i + 1u64
+            }
+        },
+        .None => {},
+    }
+    let device_id: [u8; 16] = [0u8; 16]
+    match ba_commands.jv.get(v, "device_id") {
+        .Some(dv) => {
+            let items = ba_commands.jv.items(dv)
+            let i: u64 = 0u64
+            while i < items.len() && i < 16u64 {
+                match items[i].as_i64() {
+                    .Some(x) => device_id[i] = x.to_u8(),
+                    .None => {},
+                }
+                i = i + 1u64
+            }
+        },
+        .None => {},
+    }
+    .Ok(rw_Transfer {
+        name: name,
+        count: count,
+        triangles: triangles,
+        bounds: bounds,
+        bytes: bytes,
+        device_id: device_id,
+    })
+}
+
+priv fn rw_parse_request(v: std.json.Value) -> Result<rw_Request, str> {
+    match v.as_str() {
+        .Some(tag) => {
+            if tag == "Reserve" { return .Ok(rw_Request.Reserve) }
+            if tag == "Idle" { return .Ok(rw_Request.Idle) }
+            return .Err("unknown renderer request `${tag}`")
+        },
+        .None => {},
+    }
+    let entries = ba_commands.jv.entries(v)
+    if entries.len() != 1u64 {
+        return .Err("malformed renderer request object")
+    }
+    let tag = entries[0].0.clone()
+    let body = entries[0].1.clone()
+    if tag == "Start" {
+        let items = ba_commands.jv.items(body)
+        if items.len() < 3u64 {
+            return .Err("malformed Start request")
+        }
+        let owner = rw_parse_owner(items[0].clone())?
+        let device = match items[1].as_str() {
+            .Some(s) => s.clone(),
+            .None => { return .Err("malformed Start device") },
+        }
+        let rss = match items[2].as_u64() {
+            .Some(n) => n,
+            .None => 0u64,
+        }
+        return .Ok(rw_Request.Start(move owner, device, rss))
+    }
+    if tag == "Device" {
+        let device = match body.as_str() {
+            .Some(s) => s.clone(),
+            .None => { return .Err("malformed Device request") },
+        }
+        return .Ok(rw_Request.Device(device))
+    }
+    if tag == "Execute" {
+        let items = ba_commands.jv.items(body)
+        if items.len() < 2u64 {
+            return .Err("malformed Execute request")
+        }
+        let task = rw_parse_task(items[0].clone())?
+        let overrides = match ba_commands.jv.get(items[1].clone(), "overrides") {
+            .Some(x) => x,
+            .None => ba_commands.jv.obj(),
+        }
+        return .Ok(rw_Request.Execute(move task, overrides))
+    }
+    if tag == "External" {
+        let items = ba_commands.jv.items(body)
+        if items.len() < 3u64 {
+            return .Err("malformed External request")
+        }
+        let task = rw_parse_task(items[0].clone())?
+        let overrides = match ba_commands.jv.get(items[1].clone(), "overrides") {
+            .Some(x) => x,
+            .None => ba_commands.jv.obj(),
+        }
+        let transfer = rw_parse_transfer(items[2].clone())?
+        return .Ok(rw_Request.External(move task, overrides, move transfer))
+    }
+    .Err("unknown renderer request `${tag}`")
+}
+
+priv fn rw_exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0u8,
+        .Signal { .. } => false,
+        .Unknown => false,
+    }
+}
+
+priv fn rw_status_text(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exit status: ${code}",
+        .Signal { number } => "signal: ${number}",
+        .Unknown => "unknown status",
+    }
+}
+
+priv fn rw_worker_command(worker: str, args: Vec<str>) -> Result<std.sys.Output, std.sys.IoError>
+    needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.command(worker.clone())
+    let i: u64 = 0u64
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+        i = i + 1u64
+    }
+    let envs = std.sys.Env.vars()
+    let entries = Vec.with_capacity<str>(envs.len())
+    let ei: u64 = 0u64
+    while ei < envs.len() {
+        let key = envs[ei].0.clone()
+        if key != "LD_LIBRARY_PATH" && key != "DYLD_LIBRARY_PATH" {
+            entries.push("${key}=${envs[ei].1}")
+        }
+        ei = ei + 1u64
+    }
+    cmd.env = .Some(entries)
+    let res: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => { return .Err(e) },
+    }
+    .Ok(res)
+}
+
+priv fn rw_probe_candidates(requested: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let up = ba_commands.jv.upper(std.text.trim(requested))
+    if up == "" || up == "AUTO" || up == "CPU" {
+        if std.os.macos() {
+            out.push("METAL")
+        } else {
+            out.push("OPTIX")
+            out.push("CUDA")
+            out.push("HIP")
+        }
+        return out
+    }
+    if up == "METAL" {
+        if std.os.macos() { out.push("METAL") }
+        return out
+    }
+    if up == "OPTIX" {
+        if !std.os.macos() { out.push("OPTIX") }
+        return out
+    }
+    if up == "CUDA" {
+        if !std.os.macos() { out.push("CUDA") }
+        return out
+    }
+    if up == "HIP" {
+        if !std.os.macos() { out.push("HIP") }
+        return out
+    }
+    out
+}
+
+priv fn rw_infer_vendor(renderer: str) -> Option<str> {
+    if std.text.contains(renderer.clone(), "Apple") {
+        return .Some("Apple")
+    }
+    if std.text.contains(renderer.clone(), "NVIDIA") {
+        return .Some("NVIDIA")
+    }
+    if std.text.contains(renderer.clone(), "AMD") || std.text.contains(renderer.clone(), "Radeon") {
+        return .Some("AMD")
+    }
+    if std.text.contains(renderer, "Intel") {
+        return .Some("Intel")
+    }
+    .None
+}
+
+priv fn rw_parse_device_line(text: str) -> Option<str> {
+    let lines = std.text.lines(text.clone())
+    let i = lines.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let trimmed = std.text.trim(lines[i].clone())
+        match ba_commands.jv.strip_prefix(trimmed, "device=") {
+            .Some(rest) => {
+                let desc = match ba_commands.jv.split_once(rest, " id=") {
+                    .Some(pair) => std.text.trim(pair.0).clone(),
+                    .None => std.text.trim(rest).clone(),
+                }
+                if !desc.is_empty() {
+                    return .Some(move desc)
+                }
+            },
+            .None => {},
+        }
+    }
+    .None
+}
+
+priv fn rw_probe_worker_for_device(worker: str, requested: str) -> Result<rw_Probe, ba_protocol.CommandError>
+    needs { std.sys.Process, std.sys.Env } {
+    let candidates = rw_probe_candidates(requested)
+    if candidates.len() == 0u64 {
+        return .Err(rw_gpu_unavailable("Unsupported Cycles compute device '${requested}'"))
+    }
+    let vargs = Vec.with_capacity<str>(2u64)
+    vargs.push("--version")
+    vargs.push("--features")
+    let vout = match rw_worker_command(worker.clone(), vargs) {
+        .Ok(o) => o,
+        .Err(e) => {
+            return .Err(rw_gpu_unavailable("Cycles worker '${worker}' failed to start: ${rw_io_msg(e.kind)}"))
+        },
+    }
+    if !rw_exit_ok(vout.status) {
+        return .Err(rw_gpu_unavailable("Cycles worker '${worker}' exited with ${rw_status_text(vout.status)}: ${std.text.trim(vout.stderr.clone())}"))
+    }
+    let lines = std.text.lines(vout.stdout.clone())
+    let version = ""
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let trimmed = std.text.trim(lines[li].clone())
+        if !trimmed.is_empty() && !std.text.starts_with(trimmed.clone(), "features=") {
+            version = trimmed.clone()
+            break
+        }
+        li = li + 1u64
+    }
+    let has_serve = false
+    li = 0u64
+    while li < lines.len() {
+        let trimmed = std.text.trim(lines[li].clone())
+        match ba_commands.jv.strip_prefix(trimmed, "features=") {
+            .Some(rest) => {
+                let parts = std.text.split(rest.clone(), ",")
+                let pi: u64 = 0u64
+                while pi < parts.len() {
+                    if std.text.trim(parts[pi].clone()) == "serve" {
+                        has_serve = true
+                    }
+                    pi = pi + 1u64
+                }
+            },
+            .None => {},
+        }
+        li = li + 1u64
+    }
+    if version.is_empty() || !has_serve {
+        return .Err(rw_gpu_unavailable("Cycles worker '${worker}' does not report a valid version with 'serve' feature"))
+    }
+    let errors = Vec.new<str>()
+    let ci: u64 = 0u64
+    while ci < candidates.len() {
+        let device = candidates[ci].clone()
+        let args = Vec.with_capacity<str>(4u64)
+        args.push("--serve")
+        args.push("stdio")
+        args.push("--device")
+        args.push(device.clone())
+        let out = match rw_worker_command(worker.clone(), args) {
+            .Ok(o) => o,
+            .Err(e) => {
+                return .Err(rw_gpu_unavailable("Cycles worker '${worker}' failed during ${device} probe: ${rw_io_msg(e.kind)}"))
+            },
+        }
+        if rw_exit_ok(out.status) {
+            let renderer: Option<str> = match rw_parse_device_line(out.stderr.clone()) {
+                .Some(r) => .Some(r),
+                .None => rw_parse_device_line(out.stdout.clone()),
+            }
+            let vendor: Option<str> = match renderer {
+                .Some(r) => rw_infer_vendor(r),
+                .None => .None,
+            }
+            return .Ok(rw_Probe {
+                device: device,
+                version: version,
+                renderer: renderer,
+                vendor: vendor,
+            })
+        }
+        let stderr_trim = std.text.trim(out.stderr.clone())
+        let stdout_trim = std.text.trim(out.stdout.clone())
+        let detail = if stderr_trim.is_empty() { stdout_trim } else { stderr_trim }
+        if detail.is_empty() {
+            errors.push("${device}: exited with ${rw_status_text(out.status)}")
+        } else {
+            errors.push("${device}: ${detail}")
+        }
+        ci = ci + 1u64
+    }
+    let joined = ""
+    let ei: u64 = 0u64
+    while ei < errors.len() {
+        if ei > 0u64 {
+            joined.push("; ")
+        }
+        joined.push(errors[ei].clone())
+        ei = ei + 1u64
+    }
+    .Err(rw_gpu_unavailable("No usable GPU backend for Cycles device '${requested}': ${joined}"))
+}
+
+priv fn rw_validate_worker_path(path: str) -> Option<str> needs { HostOs, ba_core.CoreOs } {
+    if path.is_empty() {
+        return .None
+    }
+    let resolved = match ba_host.canonicalize(path) {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    if ba_core.cycles_live.is_executable_file(resolved.clone()) {
+        return .Some(resolved)
+    }
+    .None
+}
+
+priv fn rw_cycles_worker_from_path(name: str) -> Option<str> needs { std.sys.Env, HostOs, ba_core.CoreOs } {
+    let path_env = match std.sys.Env.var("PATH") {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let parts = std.path.split_paths_in(std.path.host_flavor(), path_env)
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if !parts[i].is_empty() {
+            let cand = ba_commands.path.join(parts[i].clone(), name.clone())
+            match rw_validate_worker_path(cand) {
+                .Some(w) => return .Some(w),
+                .None => {},
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn rw_cycles_worker() -> Result<str, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, HostOs, ba_core.CoreOs } {
+    let keys: [str; 3] = ["BA_CORE_CYCLES_WORKER", "BA_CYCLES_WORKER", "BA_CCL_WORKER"]
+    let ki: u64 = 0u64
+    while ki < 3u64 {
+        let key = keys[ki].clone()
+        match std.sys.Env.var(key.clone()) {
+            .Some(raw) => {
+                if !raw.is_empty() {
+                    let candidate = if !std.text.contains(raw.clone(), "/") && !std.text.contains(raw.clone(), "\\") && !ba_commands.path.exists(raw.clone()) {
+                        match rw_cycles_worker_from_path(raw.clone()) {
+                            .Some(found) => found,
+                            .None => raw.clone(),
+                        }
+                    } else {
+                        raw.clone()
+                    }
+                    match rw_validate_worker_path(candidate) {
+                        .Some(w) => return .Ok(w),
+                        .None => return .Err("${key} points to '${raw}', which does not exist or is not an executable file"),
+                    }
+                }
+            },
+            .None => {},
+        }
+        ki = ki + 1u64
+    }
+    match ba_core.cycles_live.discover_installed_worker(Vec.new<str>()) {
+        .Ok(found) => {
+            match rw_validate_worker_path(found) {
+                .Some(w) => return .Ok(w),
+                .None => {},
+            }
+        },
+        .Err(_) => {},
+    }
+    let home: Option<str> = match std.sys.Env.var("HOME") {
+        .Some(h) => if h.is_empty() { .None } else { .Some(h) },
+        .None => match std.sys.Env.var("USERPROFILE") {
+            .Some(h) => if h.is_empty() { .None } else { .Some(h) },
+            .None => .None,
+        },
+    }
+    match home {
+        .Some(h) => {
+            let p1 = ba_commands.path.join(h, ".local")
+            let p2 = ba_commands.path.join(p1, "share")
+            let p3 = ba_commands.path.join(p2, "baku")
+            let p4 = ba_commands.path.join(p3, "current")
+            let p5 = ba_commands.path.join(p4, "lib")
+            let p6 = ba_commands.path.join(p5, "cycles")
+            let cand = ba_commands.path.join(p6, "ba-cycles-worker")
+            match rw_validate_worker_path(cand) {
+                .Some(w) => return .Ok(w),
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    .Err("Cycles runtime directory not found (expected ba-cycles-worker and colormanagement/config.ocio); set BA_CYCLES_WORKER")
+}
+
+priv fn rw_cp_call(op: u32, input: Vec<u8>) -> Result<(i32, Vec<u8>), str> needs { ba_core.CoreOs } {
+    match ba_core.engine_abi.cp_call(op, input.view_of()) {
+        .Ok(.Some(pair)) => .Ok(pair),
+        .Ok(.None) => .Err("control-plane hook is not installed"),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+priv fn rw_cp_ok(op: u32, input: Vec<u8>) -> Result<Vec<u8>, str> needs { ba_core.CoreOs } {
+    match rw_cp_call(op, input) {
+        .Ok(pair) => {
+            if pair.0 == 0i32 {
+                return .Ok(pair.1)
+            }
+            let msg = std.Vec.into_str_lossy(pair.1)
+            if msg.is_empty() {
+                .Err("control-plane hook op ${op} failed (rc ${pair.0})")
+            } else {
+                .Err(msg)
+            }
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn rw_idle_stamp_ms() -> u64 needs { HostOs, std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let ns = ts.ns
+    let now_ms: u64 = if ns <= 0i64 { 0u64 } else { (ns / 1000000i64).to_u64() }
+    let last = ba_host.atomic_get(rw_ATOMIC_IDLE_STAMP)
+    let next = if now_ms > last { now_ms } else { last.saturating_add(1u64) }
+    let _ = ba_host.atomic_set(rw_ATOMIC_IDLE_STAMP, next)
+    next
+}
+
+priv fn rw_permit_acquire(kind: u8, limit: u64, prefix: str, author_rss: u64) -> Result<rw_Permit, str> needs { ba_core.CoreOs } {
+    if limit > std.u32.MAX.to_u64() {
+        return .Err("residency permit limit exceeds u32::MAX")
+    }
+    let input = Vec.with_capacity<u8>(1u64 + 4u64 + 4u64 + prefix.len() + 8u64)
+    input.push(kind)
+    input.push_u32_le(limit.to_u32())
+    input.push_u32_le(prefix.len().to_u32())
+    input.push_str(prefix)
+    input.push_u64_le(author_rss)
+    let out = rw_cp_ok(ba_core.engine_abi.CP_PERMIT_ACQUIRE, input)?
+    if out.len() != 8u64 {
+        return .Err("truncated CP_PERMIT_ACQUIRE reply")
+    }
+    let handle = std.bytes.load_u64_le(out.view_of(), 0u64)
+    if handle == 0u64 {
+        return .Err("residency permit handle is zero")
+    }
+    .Ok(rw_Permit { handle: handle })
+}
+
+priv fn rw_permit_op(p: rw_Permit, sub: u8, rest: Vec<u8>) -> Result<Vec<u8>, str> needs { ba_core.CoreOs } {
+    let input = Vec.with_capacity<u8>(9u64 + rest.len())
+    input.push_u64_le(p.handle)
+    input.push(sub)
+    input.push_bytes(rest.view_of())
+    rw_cp_ok(ba_core.engine_abi.CP_PERMIT_OP, input)
+}
+
+priv fn rw_permit_requested(p: rw_Permit) -> bool needs { ba_core.CoreOs, std.sys.Stdio } {
+    match rw_permit_op(p, 3u8, Vec.new<u8>()) {
+        .Ok(out) => out.len() > 0u64 && out[0] != 0u8,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("[baku] residency permit request poll: ${e}")
+            false
+        },
+    }
+}
+
+priv fn rw_permit_idle(p: rw_Permit, eligible: bool) needs { ba_core.CoreOs, std.sys.Stdio, HostOs, std.sys.Clock } {
+    let rest = Vec.with_capacity<u8>(9u64)
+    rest.push(if eligible { 1u8 } else { 0u8 })
+    let ms = rw_idle_stamp_ms()
+    rest.push_u64_le(ms)
+    match rw_permit_op(p, 2u8, rest) {
+        .Ok(_) => {},
+        .Err(e) => std.sys.Stdio.eprintln("[baku] could not publish residency state: ${e}"),
+    }
+}
+
+priv fn rw_permit_oldest_idle(p: rw_Permit, limit: u64) -> bool needs { ba_core.CoreOs, std.sys.Stdio } {
+    let _ = limit
+    match rw_permit_op(p, 5u8, Vec.new<u8>()) {
+        .Ok(out) => out.len() > 0u64 && out[0] != 0u8,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("[baku] residency oldest idle: ${e}")
+            false
+        },
+    }
+}
+
+priv fn rw_permit_contended(p: rw_Permit) -> bool needs { ba_core.CoreOs } {
+    match rw_permit_op(p, 9u8, Vec.new<u8>()) {
+        .Ok(out) => out.len() > 0u64 && out[0] != 0u8,
+        .Err(_) => false,
+    }
+}
+
+priv fn rw_permit_release(p: rw_Permit) needs { ba_core.CoreOs } {
+    let _ = rw_permit_op(p, 1u8, Vec.new<u8>())
+}
+
+priv fn rw_memory_rss() -> Option<u64> needs { ba_core.CoreOs } {
+    let input = Vec.with_capacity<u8>(1u64)
+    input.push(1u8)
+    match rw_cp_ok(ba_core.engine_abi.CP_MEMORY_INFO, input) {
+        .Ok(out) => {
+            if out.len() >= 9u64 && out[0] == 1u8 {
+                return .Some(std.bytes.load_u64_le(out.view_of(), 1u64))
+            }
+            .None
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn rw_memory_retire_query(oldest: bool) -> Option<bool> needs { ba_core.CoreOs } {
+    let rss = rw_memory_rss() ?? 0u64
+    let input = Vec.with_capacity<u8>(18u64)
+    input.push(3u8)
+    input.push_u64_le(rss)
+    input.push(if oldest { 1u8 } else { 0u8 })
+    input.push_u64_le(0u64)
+    match rw_cp_ok(ba_core.engine_abi.CP_MEMORY_INFO, input) {
+        .Ok(out) => .Some(out.len() > 0u64 && out[0] != 0u8),
+        .Err(_) => .None,
+    }
+}
+
+priv fn rw_memory_retire(p: rw_Permit, advertised: bool, limit: u64) -> (bool, bool) needs { ba_core.CoreOs, std.sys.Stdio, HostOs, std.sys.Clock } {
+    if rw_memory_retire_query(false) ?? false {
+        return (true, advertised)
+    }
+    if rw_memory_retire_query(true) ?? false {
+        rw_permit_idle(p, true)
+        let adv = true
+        let oldest = rw_permit_oldest_idle(p, limit)
+        return (oldest, adv)
+    }
+    (false, advertised)
+}
+
+priv fn rw_vram_pressure(cfg: ba_protocol.BaConfig) -> Option<u64>
+    needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, ba_supervisor.SupOs, std.sys.Stdio } {
+    if cfg.gpu_slots == 0u64 || !cfg.gpu_slots_for_cpu_renders {
+        // gpu_engine is always true for the render worker
+    }
+    if cfg.gpu_slots == 0u64 {
+        return .None
+    }
+    let root = ba_supervisor.resolve_runtime_root(.None)
+    let prefix = ba_supervisor.gpu_slot_prefix(cfg.clone(), root)
+    let has_free = false
+    let free_mib = 0u64
+    if cfg.gpu_min_free_mib > 0u64 {
+        match ba_commands.engine_os.query_gpu_memory() {
+            .Some(mem) => {
+                has_free = true
+                free_mib = mem.free_mib
+            },
+            .None => {},
+        }
+    }
+    let input = Vec.with_capacity<u8>(4u64 + prefix.len() + 8u64 + 1u64 + 8u64)
+    input.push_u32_le(prefix.len().to_u32())
+    input.push_str(prefix)
+    input.push_u64_le(cfg.gpu_min_free_mib)
+    input.push(if has_free { 1u8 } else { 0u8 })
+    input.push_u64_le(free_mib)
+    match ba_core.engine_abi.cp_call(ba_core.engine_abi.CP_GPU_SLOT_VRAM_PRESSURE, input.view_of()) {
+        .Ok(.Some(pair)) => {
+            if pair.0 != 0i32 { return .None }
+            let out = pair.1
+            if out.len() >= 8u64 {
+                let val = std.bytes.load_u64_le(out.view_of(), 0u64)
+                if val > 0u64 { return .Some(val) }
+                return .None
+            }
+            if out.len() > 0u64 && out[0] != 0u8 { return .Some(1u64) }
+            .None
+        },
+        .Ok(.None) => .None,
+        .Err(_) => .None,
+    }
+}
+
+priv fn rw_idle_holder_register(prefix: str, last_work_ms: u64) -> Result<u64, str> needs { ba_core.CoreOs } {
+    let input = Vec.with_capacity<u8>(4u64 + prefix.len() + 8u64)
+    input.push_u32_le(prefix.len().to_u32())
+    input.push_str(prefix)
+    input.push_u64_le(last_work_ms)
+    let out = rw_cp_ok(ba_core.engine_abi.CP_GPU_SLOT_IDLE_REG, input)?
+    if out.len() != 8u64 {
+        return .Err("truncated CP_GPU_SLOT_IDLE_REG reply")
+    }
+    let handle = std.bytes.load_u64_le(out.view_of(), 0u64)
+    if handle == 0u64 {
+        return .Err("GPU idle holder handle is zero")
+    }
+    .Ok(handle)
+}
+
+priv fn rw_idle_holder_touch(handle: u64, ms: u64) -> Result<(), str> needs { ba_core.CoreOs } {
+    let input = Vec.with_capacity<u8>(17u64)
+    input.push_u64_le(handle)
+    input.push(2u8)
+    input.push_u64_le(ms)
+    let _ = rw_cp_ok(ba_core.engine_abi.CP_GPU_SLOT_IDLE_CHECK, input)?
+    .Ok(())
+}
+
+priv fn rw_idle_holder_longest(handle: u64) -> Result<bool, str> needs { ba_core.CoreOs } {
+    let input = Vec.with_capacity<u8>(9u64)
+    input.push_u64_le(handle)
+    input.push(1u8)
+    let out = rw_cp_ok(ba_core.engine_abi.CP_GPU_SLOT_IDLE_CHECK, input)?
+    .Ok(out.len() > 0u64 && out[0] != 0u8)
+}
+
+priv fn rw_idle_holder_drop(handle: u64) needs { ba_core.CoreOs } {
+    let input = Vec.with_capacity<u8>(8u64)
+    input.push_u64_le(handle)
+    let _ = rw_cp_call(ba_core.engine_abi.CP_GPU_SLOT_IDLE_DROP, input)
+}
+
+priv fn rw_gpu_info_build(engine: ba_commands.dom.NativeEngine, probe: rw_Probe) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let info_str = match engine.gpu_info_json() {
+        .Ok(s) => s,
+        .Err(e) => return .Err(rw_failure(ba_commands.dom.ShimError.to_str(e))),
+    }
+    let info = match ba_commands.jv.parse(info_str) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(rw_failure(e)),
+    }
+    if info.is_object() {
+        ba_commands.jv.set(mut info, "backend", ba_commands.jv.str_v(probe.device.clone()))
+        ba_commands.jv.set(mut info, "device", ba_commands.jv.str_v(probe.device.clone()))
+        ba_commands.jv.set(mut info, "version", ba_commands.jv.str_v(probe.version.clone()))
+        match probe.renderer {
+            .Some(r) => ba_commands.jv.set(mut info, "renderer", ba_commands.jv.str_v(r)),
+            .None => {},
+        }
+        match probe.vendor {
+            .Some(v) => ba_commands.jv.set(mut info, "vendor", ba_commands.jv.str_v(v)),
+            .None => {},
+        }
+    }
+    .Ok(info)
+}
+
+priv fn rw_identity_try(engine: ba_commands.dom.NativeEngine, active_device: str, cfg: ba_protocol.BaConfig) -> Result<std.json.Value, str> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs } {
+    let info_str = match engine.gpu_info_json() {
+        .Ok(s) => s,
+        .Err(e) => { return .Err(ba_commands.dom.ShimError.to_str(e)) },
+    }
+    let info = match ba_commands.jv.parse(info_str) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err("GPU info: ${e}") },
+    }
+    let reported = ba_commands.jv.str_or(info.clone(), "backend", "")
+    let backend = if !engine.gpu_on {
+        "NONE".clone()
+    } else if !active_device.is_empty() {
+        if active_device == "CPU" || active_device == "NONE" {
+            "CPU".clone()
+        } else {
+            active_device.clone()
+        }
+    } else if !reported.is_empty() && reported != "lazy" {
+        reported.clone()
+    } else {
+        "CPU".clone()
+    }
+    let gpu = ba_commands.jv.arr()
+    ba_commands.jv.push(mut gpu, ba_commands.jv.str_v(backend.clone()))
+    ba_commands.jv.push(mut gpu, ba_commands.jv.get_or_null(info.clone(), "vendor"))
+    ba_commands.jv.push(mut gpu, ba_commands.jv.get_or_null(info.clone(), "renderer"))
+    ba_commands.jv.push(mut gpu, ba_commands.jv.get_or_null(info, "version"))
+    let cycles = ba_commands.jv.obj()
+    if backend == "CPU" || backend == "NONE" {
+        ba_commands.jv.set(mut cycles, "compute_device_type", ba_commands.jv.str_v("NONE"))
+        let empty = Vec.new<std.json.Value>()
+        ba_commands.jv.set(mut cycles, "devices", ba_commands.jv.list_v(move empty))
+    } else {
+        ba_commands.jv.set(mut cycles, "compute_device_type", ba_commands.jv.str_v(backend.clone()))
+        let devs = Vec.new<std.json.Value>()
+        devs.push(ba_commands.jv.str_v("${backend}_0"))
+        ba_commands.jv.set(mut cycles, "devices", ba_commands.jv.list_v(move devs))
+    }
+    let driver = match ba_supervisor.gpu_identity() {
+        .Ok(d) => d,
+        .Err(e) => { return .Err(e) },
+    }
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "gpu", gpu)
+    ba_commands.jv.set(mut out, "cycles", cycles)
+    ba_commands.jv.set(mut out, "driver", driver)
+    .Ok(out)
+}
+
+priv fn rw_identity_of(engine: ba_commands.dom.NativeEngine, active_device: str, cfg: ba_protocol.BaConfig) -> std.json.Value
+    needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    match rw_identity_try(engine, active_device, cfg) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("[baku] renderer identity: ${e}")
+            let o = ba_commands.jv.obj()
+            ba_commands.jv.set(mut o, "error", ba_commands.jv.str_v(e))
+            o
+        },
+    }
+}
+
+priv fn rw_gpu_base_state(rep: rw_Replica) -> std.json.Value
+    needs { ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs } {
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "enabled", ba_commands.jv.bool_v(true))
+    ba_commands.jv.set(mut out, "cycles_device", ba_commands.jv.str_v(rep.active_device.clone()))
+    if rep.state.metal_kernel_compile_ms > 0.0 {
+        ba_commands.jv.set(mut out, "cycles_kernels", ba_commands.jv.str_v("ready"))
+    }
+    if rep.gpu_info.is_object() {
+        let entries = ba_commands.jv.entries(rep.gpu_info.clone())
+        let i: u64 = 0u64
+        while i < entries.len() {
+            ba_commands.jv.set(mut out, entries[i].0.clone(), entries[i].1.clone())
+            i = i + 1u64
+        }
+    } else {
+        ba_commands.jv.set(mut out, "backend", ba_commands.jv.str_v("lazy"))
+    }
+    let self_pid = std.sys.Process.pid()
+    match ba_commands.engine_os.process_vram_mib(self_pid) {
+        .Some(mib) => ba_commands.jv.set(mut out, "vram_mib", ba_commands.jv.u64_v(mib)),
+        .None => {},
+    }
+    out
+}
+
+priv fn rw_replica_status(rep: rw_Replica) -> std.json.Value needs { ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs } {
+    let info = rw_gpu_base_state(rep)
+    ba_commands.jv.set(mut info, "identity", rep.identity.clone())
+    match rep.revision {
+        .Some(rev) => {
+            let mirror = ba_commands.jv.obj()
+            ba_commands.jv.set(mut mirror, "revision", ba_commands.jv.u64_v(rev))
+            let ch: std.json.Value = match rep.changed {
+                .Some(c) => ba_commands.jv.u64_v(c),
+                .None => ba_commands.jv.null_v(),
+            }
+            ba_commands.jv.set(mut mirror, "changed_ids", ch)
+            ba_commands.jv.set(mut info, "mirror", mirror)
+        },
+        .None => {},
+    }
+    info
+}
+
+priv fn rw_flag_get(s: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    s.with { x => std.sync.Atomic.load(x, std.sync.Ordering.SeqCst) }
+}
+
+priv fn rw_flag_set(s: view std.sync.Shared<std.sync.Atomic<bool>>) {
+    s.with { x => std.sync.Atomic.store(x, true, std.sync.Ordering.SeqCst) }
+}
+
+priv fn rw_hex16(v: u64) -> str {
+    let out = ""
+    std.text.push_hex_u64(mut out, v, 16u64)
+    out
+}
+
+priv fn rw_engine_routing(e: ba_commands.dom.NativeEngine) -> Vec<Option<str>> {
+    let paths: [str; 8] = [
+        "scene.name",
+        "scene.frame_current",
+        "scene.frame_subframe",
+        "scene.camera.name",
+        "scene.render.engine",
+        "scene.render.resolution_x",
+        "scene.render.resolution_y",
+        "scene.render.resolution_percentage",
+    ]
+    let out = Vec.new<Option<str>>()
+    let i: u64 = 0u64
+    while i < 8u64 {
+        match e.rna_get_json(paths[i].clone()) {
+            .Ok(s) => out.push(.Some(s)),
+            .Err(_) => out.push(.None),
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn rw_reload_mismatch(field: str, expected: std.json.Value, actual: std.json.Value) -> ba_protocol.CommandError {
+    let first = ba_commands.jv.obj()
+    ba_commands.jv.set(mut first, "section", ba_commands.jv.str_v(field.clone()))
+    let details = ba_commands.jv.obj()
+    ba_commands.jv.set(mut details, "reason", ba_commands.jv.str_v("reload_digest_mismatch"))
+    ba_commands.jv.set(mut details, "first_difference", first)
+    ba_commands.jv.set(mut details, "expected", expected.clone())
+    ba_commands.jv.set(mut details, "actual", actual.clone())
+    ba_commands.jv.err_state_hint(
+        "render base differs after load: ${field} changed",
+        "Inspect details.first_difference and run scene.validate. Check the field after save/reopen.",
+    ).with_details(details)
+}
+
+priv fn rw_option_value(o: Option<str>) -> std.json.Value {
+    match o {
+        .Some(s) => ba_commands.jv.str_v(s),
+        .None => ba_commands.jv.null_v(),
+    }
+}
+
+priv fn rw_verify_routing(expected: Vec<Option<str>>, actual: Vec<Option<str>>) -> Result<(), ba_protocol.CommandError> {
+    let fields: [str; 8] = [
+        "scene.name",
+        "scene.frame_current",
+        "scene.frame_subframe",
+        "scene.camera.name",
+        "scene.render.engine",
+        "scene.render.resolution_x",
+        "scene.render.resolution_y",
+        "scene.render.resolution_percentage",
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let e_opt: Option<str> = if i < expected.len() { expected[i].clone() } else { .None }
+        let a_opt: Option<str> = if i < actual.len() { actual[i].clone() } else { .None }
+        if e_opt != a_opt {
+            let ev = rw_option_value(e_opt)
+            let av = rw_option_value(a_opt)
+            return .Err(rw_reload_mismatch(fields[i].clone(), ev, av))
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+priv fn rw_load_worker_config(device: str) -> ba_protocol.BaConfig
+    needs { std.sys.Env, std.sys.Fs } {
+    let path = ba_protocol.BaConfig.config_path()
+    let status = ba_commands.handlers.config.load_status(path)
+    let cfg = status.cfg
+    cfg.cycles_device = device.clone()
+    cfg
+}
+
+priv fn rw_set_device(mut rep: rw_Replica, device: str) -> Result<(), ba_protocol.CommandError>
+    needs {
+        std.sys.Process,
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Stdio,
+        ba_supervisor.SupOs,
+        ba_commands.svc.core.CoreSvc,
+    } {
+    let target = if ba_commands.jv.eq_ci(std.text.trim(device.clone()), "CPU") {
+        "CPU".clone()
+    } else {
+        let probe = rw_probe_worker_for_device(rep.worker.clone(), device.clone())?
+        probe.device.clone()
+    }
+    match ba_commands.render.core.activate_cycles_device(mut rep.engine, rep.config.clone(), .Some(target.clone())) {
+        .Ok(_) => {},
+        .Err(e) => {
+            return .Err(rw_gpu_unavailable("Cycles device '${device}' was rejected: ${e.message}").with_hint(
+                "Use AUTO or CPU, or apply_engine: false to store the preference without activating it.",
+            ))
+        },
+    }
+    rep.config.cycles_device = device.clone()
+    rep.active_device = target
+    rep.identity = rw_identity_of(rep.engine, rep.active_device.clone(), rep.config.clone())
+    .Ok(())
+}
+
+priv fn rw_preview_render(mut rep: rw_Replica, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError>
+    needs {
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Stdio,
+        std.sys.Random,
+        ba_supervisor.SupOs,
+        ba_farm.FarmOs,
+        ba_commands.svc.host.CmdEnv,
+    } {
+    let dummy_e = ba_commands.dom.NativeEngine.empty()
+    let engine = std.mem.replace(mut rep.engine, move dummy_e)
+    let dummy_s = ba_commands.state.SessionState.new_in_path("", "", 0u64)
+    let state = std.mem.replace(mut rep.state, move dummy_s)
+    let dummy_c = ba_protocol.BaConfig.default()
+    let config = std.mem.replace(mut rep.config, move dummy_c)
+    let reg = ba_commands.HandlerRegistry.new()
+    let ctx = ba_commands.state.CommandContext {
+        engine: engine,
+        state: state,
+        config: config,
+        registry: ba_commands.spec_abi.SpecRegistry.load_all(),
+        registered_commands: ba_commands.HandlerRegistry.names(reg),
+    }
+    let settings = ba_commands.render.dispatch.watch_preview_options(params)
+    let outcome = ba_commands.render.dispatch.watch_preview_rgba8(mut ctx, settings)
+    let e2 = std.mem.replace(mut ctx.engine, move ba_commands.dom.NativeEngine.empty())
+    let _old_e = std.mem.replace(mut rep.engine, move e2)
+    let s2 = std.mem.replace(mut ctx.state, move ba_commands.state.SessionState.new_in_path("", "", 0u64))
+    let _old_s = std.mem.replace(mut rep.state, move s2)
+    let c2 = std.mem.replace(mut ctx.config, move ba_protocol.BaConfig.default())
+    let _old_c = std.mem.replace(mut rep.config, move c2)
+    match outcome {
+        .Err(e) => .Err(e),
+        .Ok(pair) => {
+            let w = pair.0
+            let h = pair.1
+            let rgba = pair.2
+            let img = ba_commands.codec.img.Rgba8 {
+                width: w,
+                height: h,
+                data: rgba,
+            }
+            match ba_commands.codec.img.encode_png_rgba8(img) {
+                .Err(msg) => .Err(ba_commands.jv.err_internal(msg)),
+                .Ok(png) => {
+                    let b64 = std.enc.base64_str(png.view_of(), .Standard)
+                    let out = ba_commands.jv.obj()
+                    ba_commands.jv.set(mut out, "png", ba_commands.jv.str_v(b64))
+                    .Ok(out)
+                },
+            }
+        },
+    }
+}
+
+priv fn rw_dispatch_cmd(mut rep: rw_Replica, cmd: str, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError>
+    needs {
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Stdio,
+        std.sys.Random,
+        ba_supervisor.SupOs,
+        ba_farm.FarmOs,
+        ba_commands.svc.host.CmdEnv,
+    } {
+    let reg = ba_commands.HandlerRegistry.new()
+    let specs = ba_commands.spec_abi.SpecRegistry.load_all()
+    ba_commands.HandlerRegistry.dispatch(
+        reg,
+        cmd,
+        params,
+        mut rep.engine,
+        mut rep.state,
+        mut rep.config,
+        specs,
+    )
+}
+
+priv fn rw_execute_bake(mut rep: rw_Replica, op: rw_Op, params: std.json.Value, transfer_dir: str) -> Result<std.json.Value, ba_protocol.CommandError>
+    needs {
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Stdio,
+        std.sys.Random,
+        ba_supervisor.SupOs,
+        ba_farm.FarmOs,
+        ba_commands.svc.host.CmdEnv,
+    } {
+    let dummy_e = ba_commands.dom.NativeEngine.empty()
+    let engine = std.mem.replace(mut rep.engine, move dummy_e)
+    let dummy_s = ba_commands.state.SessionState.new_in_path("", "", 0u64)
+    let state = std.mem.replace(mut rep.state, move dummy_s)
+    let dummy_c = ba_protocol.BaConfig.default()
+    let config = std.mem.replace(mut rep.config, move dummy_c)
+    let reg = ba_commands.HandlerRegistry.new()
+    let ctx = ba_commands.state.CommandContext {
+        engine: engine,
+        state: state,
+        config: config,
+        registry: ba_commands.spec_abi.SpecRegistry.load_all(),
+        registered_commands: ba_commands.HandlerRegistry.names(reg),
+    }
+    let merged = match ba_commands.jv.get(params.clone(), "args") {
+        .Some(args) => args,
+        .None => params.clone(),
+    }
+    let op_name = match op {
+        .Bake => "object.bake",
+        .BakeImage => "object.bake_image",
+        _ => "object.bake",
+    }
+    ba_commands.jv.set(mut merged, "op", ba_commands.jv.str_v(op_name))
+    let outcome = ba_commands.render_bake.execute_worker(mut ctx, merged, transfer_dir)
+    let e2 = std.mem.replace(mut ctx.engine, move ba_commands.dom.NativeEngine.empty())
+    let _old_e = std.mem.replace(mut rep.engine, move e2)
+    let s2 = std.mem.replace(mut ctx.state, move ba_commands.state.SessionState.new_in_path("", "", 0u64))
+    let _old_s = std.mem.replace(mut rep.state, move s2)
+    let c2 = std.mem.replace(mut ctx.config, move ba_protocol.BaConfig.default())
+    let _old_c = std.mem.replace(mut rep.config, move c2)
+    outcome
+}
+
+priv fn rw_render_task(mut rep: rw_Replica, task: rw_Task) -> Result<rw_Message, ba_protocol.CommandError>
+    needs {
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Stdio,
+        std.sys.Random,
+        ba_supervisor.SupOs,
+        ba_farm.FarmOs,
+        ba_commands.svc.host.CmdEnv,
+        ba_commands.svc.core.CoreSvc,
+        ba_core.CoreOs,
+    } {
+    rep.state.scratch_dir = task.scratch.clone()
+    let dir = task.scratch.clone()
+    let task_device = task.config.cycles_device.clone()
+    let rev = 0u64
+    let changes: Option<u64> = .None
+    match task.scene {
+        .Exact { revision, digest, routing, document_path } => {
+            rep.revision = .None
+            let path = ba_commands.path.join(dir.clone(), ".render.blend")
+            let got = match ba_commands.render_executor.staged_digest(path.clone()) {
+                .Ok(d) => d,
+                .Err(msg) => return .Err(rw_failure(msg)),
+            }
+            if got != digest {
+                let ev = ba_commands.jv.str_v(rw_hex16(digest))
+                let av = ba_commands.jv.str_v(rw_hex16(got))
+                return .Err(rw_reload_mismatch(".render.blend", ev, av))
+            }
+            match rep.engine.file_open_copy_with_home(path, document_path) {
+                .Ok(_) => {},
+                .Err(e) => return .Err(rw_failure(ba_commands.dom.ShimError.to_str(e))),
+            }
+            let actual_routing = rw_engine_routing(rep.engine)
+            rw_verify_routing(routing, actual_routing)?
+            rep.state.shot_tiles = ba_commands.shots.TileCache.new()
+            let pixels_dir = ba_commands.path.join(dir.clone(), ".render-pixels")
+            match ba_commands.render_bake.restore_worker(mut rep.engine, pixels_dir) {
+                .Ok(_) => {},
+                .Err(e) => return .Err(e),
+            }
+            rev = revision
+        },
+        .Patch(delta) => {
+            if rep.revision != .Some(delta.base_revision) {
+                rep.revision = .None
+                return .Ok(rw_Message.NeedBase)
+            }
+            match rep.engine.frame_set_subframe(delta.frame, delta.subframe) {
+                .Ok(_) => {},
+                .Err(e) => return .Err(rw_failure(ba_commands.dom.ShimError.to_str(e))),
+            }
+            let actual_routing = rw_engine_routing(rep.engine)
+            match rw_verify_routing(delta.routing.clone(), actual_routing) {
+                .Ok(_) => {},
+                .Err(_) => {
+                    rep.revision = .None
+                    return .Ok(rw_Message.NeedBase)
+                },
+            }
+            rev = delta.revision
+            changes = .Some(1u64)
+        },
+    }
+    rep.revision = .Some(rev)
+    rep.changed = changes
+    if rep.config.cycles_device != task_device {
+        rw_set_device(mut rep, task_device)?
+    }
+    rep.config = task.config.clone()
+    match task.op {
+        .Bake => {
+            rep.revision = .None
+            let transfer_dir = ba_commands.path.join(dir.clone(), ".baked-pixels")
+            let raw = rw_execute_bake(mut rep, task.op.clone(), task.params.clone(), transfer_dir)?
+            let status = rw_replica_status(rep)
+            return .Ok(rw_Message.Done(raw, status))
+        },
+        .BakeImage => {
+            rep.revision = .None
+            let transfer_dir = ba_commands.path.join(dir.clone(), ".baked-pixels")
+            let raw = rw_execute_bake(mut rep, task.op.clone(), task.params.clone(), transfer_dir)?
+            let status = rw_replica_status(rep)
+            return .Ok(rw_Message.Done(raw, status))
+        },
+        _ => {},
+    }
+    rep.state.metal_tile_cap = task.metal_tile_cap
+    let before_revision = rep.engine.snapshot_rev()
+    let result: Result<std.json.Value, ba_protocol.CommandError> = match task.op {
+        .Frame => rw_dispatch_cmd(mut rep, "render.frame", task.params.clone()),
+        .Sequence => rw_dispatch_cmd(mut rep, "render.sequence", task.params.clone()),
+        .Sheet => rw_dispatch_cmd(mut rep, "render.contact_sheet", task.params.clone()),
+        .Preview => rw_preview_render(mut rep, task.params.clone()),
+        _ => .Err(ba_commands.jv.err_internal("unsupported render dispatch")),
+    }
+    if rep.engine.snapshot_rev() != before_revision {
+        rep.revision = .None
+        std.sys.Stdio.eprintln("[baku] render settings changed during rendering; requiring a fresh base")
+    }
+    match result {
+        .Ok(value) => {
+            let status = rw_replica_status(rep)
+            .Ok(rw_Message.Done(value, status))
+        },
+        .Err(e) => {
+            if e.code == ba_protocol.ErrorCode.ValidationError {
+                let body = e.to_body().to_json_value()
+                let status = rw_replica_status(rep)
+                .Ok(rw_Message.Rejected(body, status))
+            } else {
+                rep.revision = .None
+                .Err(e)
+            }
+        },
+    }
+}
+
+priv fn rw_start_replica(device: str, author_rss: u64, lost: view std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(rw_Permit, rw_Replica), ba_protocol.CommandError>
+    needs {
+        HostOs,
+        ba_core.CoreOs,
+        ba_supervisor.SupOs,
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Process,
+        std.sys.Stdio,
+        ba_commands.svc.host.CmdEnv,
+        ba_commands.svc.core.CoreSvc,
+    } {
+    let cfg = rw_load_worker_config(device)
+    let root = ba_supervisor.resolve_runtime_root(.None)
+    let prefix = ba_supervisor.gpu_slot_prefix(cfg.clone(), root)
+    let permit = match rw_permit_acquire(1u8, cfg.max_gpu_sessions, prefix, author_rss) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err(rw_admission_error(msg)),
+    }
+    if rw_flag_get(lost) {
+        rw_permit_release(permit)
+        return .Err(rw_failure("author exited during admission"))
+    }
+    let worker = match rw_cycles_worker() {
+        .Ok(w) => w,
+        .Err(msg) => {
+            rw_permit_release(permit)
+            return .Err(rw_gpu_unavailable(msg))
+        },
+    }
+    let probe = match rw_probe_worker_for_device(worker.clone(), cfg.cycles_device.clone()) {
+        .Ok(p) => p,
+        .Err(e) => {
+            rw_permit_release(permit)
+            return .Err(e)
+        },
+    }
+    let engine = match ba_commands.dom.NativeEngine.init_default(true) {
+        .Ok(e) => e,
+        .Err(e) => {
+            rw_permit_release(permit)
+            return .Err(rw_failure(ba_commands.dom.ShimError.to_str(e)))
+        },
+    }
+    let active_device = if ba_commands.jv.eq_ci(std.text.trim(cfg.cycles_device.clone()), "CPU") {
+        "CPU".clone()
+    } else {
+        probe.device.clone()
+    }
+    match ba_commands.render.core.activate_cycles_device(mut engine, cfg.clone(), .Some(active_device.clone())) {
+        .Ok(_) => {},
+        .Err(e) => {
+            rw_permit_release(permit)
+            return .Err(rw_gpu_unavailable("Cycles device '${active_device}' was rejected: ${e.message}"))
+        },
+    }
+    let info = match rw_gpu_info_build(engine, probe) {
+        .Ok(i) => i,
+        .Err(e) => {
+            rw_permit_release(permit)
+            return .Err(e)
+        },
+    }
+    let state = ba_commands.state.SessionState.new("render")
+    state.render_replica = true
+    let identity = rw_identity_of(engine, active_device.clone(), cfg.clone())
+    let replica = rw_Replica {
+        worker: worker,
+        engine: engine,
+        state: state,
+        config: cfg,
+        revision: .None,
+        changed: .None,
+        identity: identity,
+        gpu_info: info,
+        active_device: active_device,
+        render_data: .None,
+        pressure_read_ns: 0u64,
+    }
+    .Ok((move permit, move replica))
+}
+
+priv fn rw_inherited_fd() -> Result<i64, str> needs { HostOs, ba_core.CoreOs } {
+    if std.os.target() is .Windows {
+        let s = HostOs.win_inherit_socket()
+        if s < 0i64 {
+            return .Err("could not adopt inherited renderer socket")
+        }
+        return .Ok(s)
+    }
+    let fd = ba_core.CoreOs.fd_dup_cloexec(0i32)
+    if fd < 0i32 {
+        return .Err("could not duplicate inherited stdin socket")
+    }
+    .Ok(fd.to_i64())
+}
+
+priv fn rw_inherited_close(fd: i64, close_windows: bool) needs { HostOs, ba_core.CoreOs } {
+    if std.os.target() is .Windows {
+        if close_windows {
+            HostOs.win_sock_close(fd)
+        }
+    } else {
+        let _ = ba_core.CoreOs.fd_close(fd.to_i32())
+    }
+}
+
+pub fn render_worker_serve() -> Result<(), str>
+    needs {
+        std.sys.Threads,
+        std.sys.Poll,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Clock,
+        std.sys.Process,
+        std.sys.Stdio,
+        std.os.Libc,
+        HostOs,
+        ba_core.CoreOs,
+        ba_supervisor.SupOs,
+        ba_farm.FarmOs,
+        ba_commands.svc.host.CmdEnv,
+        ba_commands.svc.core.CoreSvc,
+    } {
+    let input_fd = rw_inherited_fd()?
+    defer rw_inherited_close(input_fd, true)
+    let first_opt = rw_read_frame_value(input_fd)?
+    let .Some(first_val) = first_opt else {
+        return .Err("missing renderer reservation")
+    }
+    let parsed_req = match rw_parse_request(first_val) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let .Start(owner, device, author_rss) = parsed_req else {
+        return .Err("missing renderer reservation")
+    }
+    let lost = std.sync.Shared.new_atomic<bool>(false)
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    let warg = rw_WatchArg {
+        fd: input_fd,
+        lost: std.sync.Shared.share(lost),
+        stop: std.sync.Shared.share(stop),
+    }
+    let watcher_thread = match std.sys.Thread.spawn(move warg, std.sys.Thread.Options { name: .Some("parent-watch"), stack_bytes: .None }, rw_watcher_entry) {
+        .Ok(t) => t,
+        .Err(std.sys.Thread.SpawnError { arg: failed, error }) => {
+            std.sync.Shared.release_atomic(move failed.lost)
+            std.sync.Shared.release_atomic(move failed.stop)
+            std.sync.Shared.release_atomic(move lost)
+            std.sync.Shared.release_atomic(move stop)
+            return .Err("failed to spawn parent watcher: ${rw_io_msg(error.kind)}")
+        },
+    }
+    defer std.sync.Shared.release_atomic(move stop)
+    defer std.sync.Shared.release_atomic(move lost)
+    defer {
+        rw_flag_set(stop)
+        std.sys.Thread.join(move watcher_thread)
+    }
+    let out_fd: i64 = if std.os.target() is .Windows {
+        input_fd
+    } else {
+        let dup_fd = ba_core.CoreOs.fd_dup_cloexec(input_fd.to_i32())
+        if dup_fd < 0i32 {
+            return .Err("could not duplicate renderer socket for output writer")
+        }
+        dup_fd.to_i64()
+    }
+    let ch = std.sync.Channel.new<rw_OutEvent>(16u64)
+    let sink = std.sync.Channel.sink(ch)
+    let rx = std.sync.Channel.with_receiver(ch, { r => std.sync.Receiver.share(r) })
+    std.sync.Channel.release(move ch)
+    let oarg = rw_WriterArg {
+        fd: out_fd,
+        rx: move rx,
+        lost: std.sync.Shared.share(lost),
+    }
+    let writer_thread = match std.sys.Thread.spawn(move oarg, std.sys.Thread.Options { name: .Some("renderer-writer"), stack_bytes: .None }, rw_writer_entry) {
+        .Ok(t) => t,
+        .Err(std.sys.Thread.SpawnError { arg: failed, error }) => {
+            std.sync.Receiver.release(move failed.rx)
+            std.sync.Shared.release_atomic(move failed.lost)
+            std.sync.Sink.release(move sink)
+            rw_inherited_close(failed.fd, false)
+            return .Err("failed to spawn renderer writer: ${rw_io_msg(error.kind)}")
+        },
+    }
+    defer rw_writer_close(move sink, move writer_thread)
+    let started = rw_start_replica(device, author_rss, lost)
+    let (permit, rep) = match started {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            let body = e.to_body().to_json_value()
+            let fr = match rw_message_frame(rw_Message.Failed(body)) {
+                .Ok(p) => p,
+                .Err(em) => return .Err(em),
+            }
+            let _ = rw_out_send(sink, rw_OutEvent.Frame { bytes: fr.0, keep_active: fr.1 })
+            return .Ok(())
+        },
+    }
+    defer rw_permit_release(permit)
+    defer { let _ = ba_host.atomic_set(ba_host.ATOMIC_ENGINE_READY, 0u64) }
+    let _ = ba_host.atomic_set(ba_host.ATOMIC_ENGINE_READY, 1u64)
+    let ready_status = rw_gpu_base_state(rep)
+    let ready_frame = match rw_message_frame(rw_Message.Ready(ready_status)) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    match rw_out_send(sink, rw_OutEvent.Frame { bytes: ready_frame.0, keep_active: ready_frame.1 }) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    let last_ns = std.sys.Clock.now()
+    let ram_check: Option<u64> = .None
+    let working = true
+    let advertised = false
+    loop {
+        if rw_flag_get(lost) {
+            break
+        }
+        let is_readable = match rw_readable(input_fd, rw_IDLE_POLL_MS) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(e),
+        }
+        if !is_readable {
+            if !working {
+                if !advertised {
+                    rw_permit_idle(permit, true)
+                    advertised = true
+                }
+                let idle_ns: u64 = match owner.idle_ns {
+                    .Some(n) => n,
+                    .None => rep.config.idle_shutdown_secs.saturating_mul(1000000000u64),
+                }
+                let now = std.sys.Clock.now()
+                let elapsed = now.saturating_sub(last_ns)
+                let retire = false
+                if rw_permit_requested(permit) {
+                    retire = true
+                } else if idle_ns > 0u64 && elapsed >= idle_ns {
+                    retire = true
+                }
+                if retire {
+                    break
+                }
+                let (ret, adv) = rw_memory_retire(permit, advertised, rep.config.max_gpu_sessions)
+                advertised = adv
+                if ret {
+                    break
+                }
+            }
+            continue
+        }
+        let fopt = match rw_read_frame_value(input_fd) {
+            .Ok(o) => o,
+            .Err(e) => return .Err(e),
+        }
+        let .Some(fval) = fopt else {
+            break
+        }
+        let req = match rw_parse_request(fval) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e),
+        }
+        if req is .Idle {
+            let now = std.sys.Clock.now()
+            last_ns = now
+            working = false
+            let ram_due = match ram_check {
+                .Some(t) => now.saturating_sub(t) >= rw_IDLE_POLL_MS.to_u64() * 1000000u64,
+                .None => true,
+            }
+            if ram_due {
+                ram_check = .Some(now)
+                let (ret, adv) = rw_memory_retire(permit, advertised, rep.config.max_gpu_sessions)
+                advertised = adv
+                if ret {
+                    break
+                }
+            }
+            if !advertised && rw_permit_contended(permit) {
+                rw_permit_idle(permit, true)
+                advertised = true
+            }
+            continue
+        }
+        if advertised {
+            if rw_permit_requested(permit) {
+                break
+            }
+            rw_permit_idle(permit, false)
+            advertised = false
+        }
+        working = true
+        match rw_out_send(sink, rw_OutEvent.Working) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+        let outcome: Result<rw_Message, ba_protocol.CommandError> = match req {
+            .Idle => .Err(ba_commands.jv.err_internal("unexpected idle request")),
+            .Start(_, _, _) => return .Err("unexpected renderer request"),
+            .Reserve => .Ok(rw_Message.Ready(rw_replica_status(rep))),
+            .Device(dev) => {
+                match rw_set_device(mut rep, dev) {
+                    .Ok(_) => .Ok(rw_Message.Ready(rw_replica_status(rep))),
+                    .Err(e) => .Err(e),
+                }
+            },
+            .Execute(task, _overrides) => rw_render_task(mut rep, task),
+            .External(_task, _overrides, _transfer) => {
+                return .Err("external frame transfer needs an SCM_RIGHTS helper")
+            },
+        }
+        let reply = match outcome {
+            .Ok(m) => m,
+            .Err(e) => rw_Message.Failed(e.to_body().to_json_value()),
+        }
+        if rw_flag_get(lost) {
+            break
+        }
+        let frame = match rw_message_frame(reply) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        match rw_out_send(sink, rw_OutEvent.Frame { bytes: frame.0, keep_active: frame.1 }) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(())
+}

@@ -347,9 +347,12 @@ trap cleanup EXIT
 
 if [[ -n "$slang_dir_arg" ]]; then
   slang_dir="$(cd "$slang_dir_arg" && pwd)"
+  fluid_slang_dir="$slang_dir"
 else
   slang_dir="$tmp/slang"
   mkdir -p "$slang_dir"
+  fluid_slang_dir="$tmp/slang_fluid"
+  mkdir -p "$fluid_slang_dir"
 fi
 build_dir="$tmp/build"
 gen_dir="$tmp/gen"
@@ -729,6 +732,8 @@ process_single() {
 }
 
 process_fluid() {
+  local saved_slang_dir="$slang_dir"
+  slang_dir="$fluid_slang_dir"
   local pkg="fluid"
   pkg_bases=()
   pkg_kernels=()
@@ -737,7 +742,7 @@ process_fluid() {
   local bases_file="$tmp/fluid_bases.txt"
   : > "$bases_file"
   local f b grp kname
-  for f in "$slang_dir"/*.slang; do
+  for f in "$fluid_slang_dir"/*.slang; do
     [[ -e "$f" ]] || continue
     b="${f##*/}"
     b="${b%.slang}"
@@ -839,6 +844,7 @@ process_fluid() {
       fi
     done
   fi
+  slang_dir="$saved_slang_dir"
 }
 
 SNOW_CORE_KERNELS=(grid_settle step_advance step_observe couple_step_advance deform_sdf_build_narrow_band contact_accumulate)
@@ -1199,7 +1205,7 @@ if [[ -z "$slang_dir_arg" ]]; then
   if [[ "$pkg_fluid" -eq 1 ]]; then
     (
       cd "$repo_root"
-      BAKU_EMIT_SLANG_DIR="$slang_dir" \
+      BAKU_EMIT_SLANG_DIR="$fluid_slang_dir" \
       BAKU_EMIT_SLANG_GROUP="$group_filter" \
       "$blood_bin" --no-color --frozen test --engine native --show-output \
         blood/ba-fluid-gpu/src/tests/shader_emit_tests.blood -k "shader_sources"

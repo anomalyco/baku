@@ -439,7 +439,7 @@ priv fn df_read_owner_is_daemon(path: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn df_maybe_forward(g: Globals, cmd: str, params: std.json.Value) -> Option<Result<std.json.Value, CliError>>
-    needs { std.sys.Host, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    needs { std.sys.Host, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_core.CoreOs, ba_supervisor.SupOs, ba_commands.svc.host.CmdEnv, std.sys.FsSys, ba_host.HostOs } {
     let after_none = match ba_protocol.json_obj_get(params.clone(), "after") {
         .None => true
         .Some(v) => v.is_null()
@@ -530,14 +530,14 @@ priv fn df_maybe_forward(g: Globals, cmd: str, params: std.json.Value) -> Option
 }
 
 priv fn df_local(g: Globals, params: std.json.Value) -> i32
-    needs { std.sys.Stdio, ba_bridge.Bridge } {
+    needs { std.sys.Stdio, ba_core.CoreOs, std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_commands.svc.host.CmdEnv } {
     let raw = std.json.Value.encode(params)
-    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_VISUAL_DIFF_OP, std.bytes.of_str(raw))
-    if rc != 0 {
-        let msg = ba_bridge.take_err_str()
+    let res = ba_host.visual_diff_op(std.bytes.of_str(raw))
+    if res.0 != 0 {
+        let msg = res.2
         return cli_print_err(cli_err_validation(msg), g.pretty)
     }
-    let out = ba_bridge.take_out_str()
+    let out = std.Vec.into_str_lossy(res.1)
     let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(out)
     match parsed {
         .Ok(v) => {
@@ -550,7 +550,7 @@ priv fn df_local(g: Globals, params: std.json.Value) -> i32
 
 /// Execute `ba spatial.visual_diff` / `ba diff.visual` and return exit status.
 pub fn exec_diff(g: Globals, cmd: str, args: Vec<str>) -> i32
-    needs { std.sys.Host, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    needs { std.sys.Host, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_core.CoreOs, ba_supervisor.SupOs, ba_commands.svc.host.CmdEnv, std.sys.FsSys, ba_host.HostOs } {
     let k: u64 = 0
     while k < args.len() {
         if args[k] == "-h" || args[k] == "--help" {

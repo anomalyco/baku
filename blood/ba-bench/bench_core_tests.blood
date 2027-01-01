@@ -336,7 +336,7 @@ test "look_at_rotation_round_trips" {
 }
 
 test "toy_scene_builds_natively_and_round_trips_custom_props" {
-    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, std.sys.FsSys, ba_ffi.LiveAllOs, ba_ffi.LiveCmdServices, graphics.gpu.Gpu.Sim, ba_supervisor.SupSyms } {
         engine_init_hooks()
         let eng = BenchEngine.init_default(false)?
         defer { eng.close() }
@@ -408,7 +408,7 @@ test "ipc_round_trip_is_clean_and_measured" {
 }
 
 test "workbench_render_dispatch_frame_sheet_and_sequence" {
-    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, std.sys.FsSys, ba_ffi.LiveAllOs, ba_ffi.LiveCmdServices, graphics.gpu.Gpu.Sim, ba_supervisor.SupSyms } {
         engine_init_hooks()
         let td = std.r#test.TempDir.with_prefix("ba_bench_wb_test")?
         let out = std.r#test.TempDir.path(td)
@@ -472,7 +472,7 @@ test "workbench_render_dispatch_frame_sheet_and_sequence" {
 
 @skip("needs GPU; run after training")
 test "gpu_toy_benchmark_smoke" {
-    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, std.sys.FsSys, ba_ffi.LiveAllOs, ba_ffi.LiveCmdServices, graphics.gpu.Gpu.Sim, ba_supervisor.SupSyms } {
         engine_init_hooks()
         let td = std.r#test.TempDir.with_prefix("ba_bench_gpu_smoke")?
         let out = std.r#test.TempDir.path(td)

@@ -122,6 +122,8 @@ farm_commit="$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || true)"
 cc_wrap_dir=""
 build_meta_file="$repo_root/blood/ba-spec/build_meta.blood"
 build_meta_backup=""
+cloud_mock_file="$repo_root/blood/ba-farm/cloud_mock.blood"
+cloud_mock_backup=""
 cleanup() {
   if [[ -n "${build_meta_backup:-}" ]]; then
     if [[ -f "$build_meta_backup" ]]; then
@@ -130,11 +132,18 @@ cleanup() {
     rm -f "$build_meta_backup" "${build_meta_backup}.new"
     build_meta_backup=""
   fi
+  if [[ -n "${cloud_mock_backup:-}" ]]; then
+    if [[ -f "$cloud_mock_backup" ]]; then
+      cp -f "$cloud_mock_backup" "$cloud_mock_file"
+    fi
+    rm -f "$cloud_mock_backup"
+    cloud_mock_backup=""
+  fi
   if [[ -n "${cc_wrap_dir:-}" ]]; then
     rm -rf "$cc_wrap_dir"
   fi
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -336,8 +345,22 @@ if [[ "$need_blood" -eq 1 ]]; then
     ba_entry="ba_cli.main"
     daemon_entry="ba_daemon.main"
     if [[ "$cloud_mock" -eq 1 ]]; then
-      ba_entry="ba_cloud_mock.ba_main"
-      daemon_entry="ba_cloud_mock.daemon_main"
+      [[ -f "$cloud_mock_file" ]] || die "missing $cloud_mock_file"
+      cloud_mock_backup="$(mktemp "${TMPDIR:-/tmp}/baku-cloud-mock.XXXXXX")"
+      cp -f "$cloud_mock_file" "$cloud_mock_backup"
+      cat > "$cloud_mock_file" <<'CMEOF'
+// SPDX-License-Identifier: MIT
+// Temporarily stamped by tools/build-blood-host.sh --cloud-mock (restored on exit).
+namespace ba_farm
+
+pub fn cloud_mock_env_read() -> Option<(str, str)> needs { std.sys.Env, CloudMock } {
+    let name = "BAKU_FARM_MOCK_HTTP"
+    match std.sys.Env.var(name) {
+        .Some(v) => .Some((name.clone(), v)),
+        .None => CloudMock.env(),
+    }
+}
+CMEOF
     fi
 
     echo "[build-blood-host] building $ba_entry -> $out_dir/bin/ba"

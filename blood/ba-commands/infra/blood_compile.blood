@@ -519,8 +519,8 @@ priv fn binary_stamp(p: str) -> (u64, i64) needs { std.sys.Fs } {
     }
 }
 
-priv fn home_dir() -> Option<str> needs { std.sys.Env } {
-    match std.sys.Env.var("HOME") {
+priv fn env_nonempty(key: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
         .Some(v) => {
             if v.len() > 0u64 {
                 return .Some(v.clone())
@@ -528,12 +528,18 @@ priv fn home_dir() -> Option<str> needs { std.sys.Env } {
         }
         .None => (),
     }
-    match std.sys.Env.var("USERPROFILE") {
-        .Some(v) => {
-            if v.len() > 0u64 {
-                return .Some(v.clone())
-            }
-        }
+    .None
+}
+
+priv fn home_dir() -> Option<str> needs { std.sys.Env } {
+    let first = if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }
+    let second = if std.os.target() is .Windows { "HOME" } else { "USERPROFILE" }
+    match env_nonempty(first) {
+        .Some(v) => return .Some(v),
+        .None => (),
+    }
+    match env_nonempty(second) {
+        .Some(v) => return .Some(v),
         .None => (),
     }
     .None
@@ -634,6 +640,21 @@ pub fn find_blood_binary() -> Result<str, BloodToolchainError> needs { std.sys.E
         }
         .None => (),
     }
+    match std.os.target() {
+        .Windows => {
+            match env_nonempty("LOCALAPPDATA") {
+                .Some(local) => {
+                    let blood_dir = ba_commands.path.join3(local, "Programs", "Blood")
+                    let cand = ba_commands.path.join3(blood_dir, "bin", exe)
+                    if is_executable(cand) {
+                        return .Ok(physical_or(cand))
+                    }
+                }
+                .None => (),
+            }
+        }
+        _ => (),
+    }
     match std.sys.Env.var("PATH") {
         .Some(raw_path) => {
             let dirs = ba_commands.path.split_paths(raw_path)
@@ -659,7 +680,7 @@ pub fn find_blood_binary() -> Result<str, BloodToolchainError> needs { std.sys.E
         .None => (),
     }
     .Err(BloodToolchainError {
-        message: "Blood ${EXPECTED_BLOOD_VERSION} compiler not found (searched $$BLOOD, $$BA_BLOOD_BIN, $$PATH, and ~/.local/bin/blood)",
+        message: "Blood ${EXPECTED_BLOOD_VERSION} compiler not found (searched $$BLOOD, $$BA_BLOOD_BIN, $$PATH, ~/.local/share/blood-${EXPECTED_BLOOD_VERSION}, and ~/.local/bin/${exe})",
         fix_hint: blood_version_fix_hint(),
     })
 }
@@ -803,22 +824,50 @@ pub fn ensure_private_blood_cache_dir(runtime_root: str) -> Option<str> needs { 
 }
 
 pub fn load_sdk_files(sdk_dir: str) -> Result<Vec<(str, str)>, str> needs { std.sys.Fs } {
-    if sdk_dir.len() == 0u64 {
-        return .Err("Blood SDK directory is empty")
-    }
     let names = sdk_blood_file_names()
     let out = Vec.with_capacity<(str, str)>(names.len())
+    let embedded: Vec<(str, str)> = Vec.new<(str, str)>()
+    let have_embedded = false
     let i: u64 = 0
     while i < names.len() {
         let name = names[i].clone()
-        let p = ba_commands.path.join(sdk_dir, name)
-        match ba_commands.path.read_text(p) {
-            .Ok(text) => out.push((name, text)),
-            .Err(e) => return .Err("read '${p}': ${e}"),
+        let disk_text: Option<str> = if sdk_dir.len() == 0u64 {
+            .None
+        } else {
+            let p = ba_commands.path.join(sdk_dir, name.clone())
+            match ba_commands.path.read_text(p) {
+                .Ok(text) => .Some(text),
+                .Err(_) => .None,
+            }
         }
+        let content = match disk_text {
+            .Some(text) => text,
+            .None => {
+                if !have_embedded {
+                    embedded = ba_spec.sdk_blood_files()
+                    have_embedded = true
+                }
+                match embedded_sdk_file(embedded.view_of(), name.clone()) {
+                    .Some(text) => text,
+                    .None => return .Err("SDK file '${name}' is missing from disk and the embedded Blood SDK"),
+                }
+            }
+        }
+        out.push((name, content))
         i = i + 1u64
     }
     .Ok(out)
+}
+
+priv fn embedded_sdk_file(files: [(str, str)], name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < files.len() {
+        if eq_str(files[i].0, name) {
+            return .Some(files[i].1.clone())
+        }
+        i = i + 1u64
+    }
+    .None
 }
 
 priv fn read_first_text(cands: Vec<str>) -> Option<str> needs { std.sys.Fs } {
@@ -836,27 +885,43 @@ priv fn read_first_text(cands: Vec<str>) -> Option<str> needs { std.sys.Fs } {
 
 priv fn load_sdk_aux(sdk_dir: str) -> Result<(str, str, str), str> needs { std.sys.Fs } {
     let c_h = Vec.new<str>()
-    c_h.push(ba_commands.path.join3(sdk_dir, "include", "baku.h"))
-    c_h.push(ba_commands.path.join(sdk_dir, "baku.h"))
-    c_h.push(ba_commands.path.normalize(ba_commands.path.join(sdk_dir, "../../crates/ba-ffi/include/baku.h")))
-    c_h.push(ba_commands.path.normalize(ba_commands.path.join(sdk_dir, "../ba-ffi/include/baku.h")))
+    if sdk_dir.len() > 0u64 {
+        c_h.push(ba_commands.path.join3(sdk_dir, "include", "baku.h"))
+        c_h.push(ba_commands.path.join(sdk_dir, "baku.h"))
+        let two_up = ba_commands.path.join3(sdk_dir, "..", "..")
+        let repo_pkg = ba_commands.path.join3(two_up, "crates", "ba-ffi")
+        c_h.push(ba_commands.path.normalize(ba_commands.path.join3(repo_pkg, "include", "baku.h")))
+        let one_up = ba_commands.path.join(sdk_dir, "..")
+        let sibling_pkg = ba_commands.path.join3(one_up, "ba-ffi", "include")
+        c_h.push(ba_commands.path.normalize(ba_commands.path.join(sibling_pkg, "baku.h")))
+    }
     let baku_h = match read_first_text(c_h) {
         .Some(t) => t,
-        .None => return .Err("missing baku.h in Blood SDK '${sdk_dir}'"),
+        .None => {
+            let decoded: Result<str, std.Malformed> = try std.text.from_utf8(ba_spec.baku_h_bytes())
+            match move decoded {
+                .Ok(t) => t,
+                .Err(_) => return .Err("embedded baku.h is not valid UTF-8"),
+            }
+        },
     }
     let c_shim = Vec.new<str>()
-    c_shim.push(ba_commands.path.join3(sdk_dir, "hotload", "hotload_shim.c"))
-    c_shim.push(ba_commands.path.join(sdk_dir, "hotload_shim.c"))
+    if sdk_dir.len() > 0u64 {
+        c_shim.push(ba_commands.path.join3(sdk_dir, "hotload", "hotload_shim.c"))
+        c_shim.push(ba_commands.path.join(sdk_dir, "hotload_shim.c"))
+    }
     let shim_c = match read_first_text(c_shim) {
         .Some(t) => t,
-        .None => return .Err("missing hotload_shim.c in Blood SDK '${sdk_dir}'"),
+        .None => ba_spec.hotload_shim_c(),
     }
     let c_hot = Vec.new<str>()
-    c_hot.push(ba_commands.path.join3(sdk_dir, "hotload", "hotload.blood"))
-    c_hot.push(ba_commands.path.join(sdk_dir, "hotload.blood"))
+    if sdk_dir.len() > 0u64 {
+        c_hot.push(ba_commands.path.join3(sdk_dir, "hotload", "hotload.blood"))
+        c_hot.push(ba_commands.path.join(sdk_dir, "hotload.blood"))
+    }
     let hot = match read_first_text(c_hot) {
         .Some(t) => t,
-        .None => return .Err("missing hotload.blood in Blood SDK '${sdk_dir}'"),
+        .None => ba_spec.hotload_blood(),
     }
     .Ok((baku_h, shim_c, hot))
 }
@@ -879,7 +944,7 @@ pub fn discover_blood_sdk() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.
             let exe = physical_or(exe_raw)
             match ba_commands.path.parent(exe) {
                 .Some(p1) => {
-                    let cand_sibling = ba_commands.path.join(p1, "bindings/blood")
+                    let cand_sibling = ba_commands.path.join3(p1, "bindings", "blood")
                     if ba_commands.path.is_file(ba_commands.path.join(cand_sibling, "baku.blood")) {
                         return .Some(cand_sibling)
                     }
@@ -923,7 +988,7 @@ pub fn discover_blood_sdk() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.
     match home_dir() {
         .Some(home) => {
             let share = ba_commands.path.join3(home, ".local", "share")
-            let cand = ba_commands.path.join3(share, "baku/current", "bindings/blood")
+            let cand = ba_commands.path.join3(ba_commands.path.join3(share, "baku", "current"), "bindings", "blood")
             if ba_commands.path.is_file(ba_commands.path.join(cand, "baku.blood")) {
                 return .Some(cand)
             }
@@ -1724,7 +1789,8 @@ priv fn clean_diagnostics(raw: str, ws_dir: str, display_name: str) -> str {
     let full_user = ba_commands.path.normalize(ba_commands.path.join3(ws_dir, "ba_script", "user_script.blood"))
     let s1 = replace_all(raw, full_user, display_name)
     let s2 = replace_all(s1, "ba_script/user_script.blood", display_name)
-    let s3 = replace_all(s2, "namespace ba_script; ", "")
+    let s2b = replace_all(s2, "ba_script\\user_script.blood", display_name)
+    let s3 = replace_all(s2b, "namespace ba_script; ", "")
     trim_ws(s3)
 }
 
@@ -1770,17 +1836,20 @@ pub fn compile_or_cached(
         .Ok(_) => (),
         .Err(e) => return .Err(ba_commands.jv.err_state_hint(e.message, e.fix_hint)),
     }
+    // Fall back to the embedded Blood SDK when no SDK directory (or an
+    // individual hotload/header file) is present on disk, so standalone,
+    // relocated, render-worker and farm binaries still compile scripts.
     let sdk_dir = match discover_blood_sdk() {
         .Some(p) => p,
-        .None => return .Err(ba_commands.jv.err_state_hint("Blood SDK directory not found (set BAKU_BLOOD_SDK or install the bundled SDK)", "Set BAKU_BLOOD_SDK to the directory containing baku.blood and the other SDK .blood files.")),
+        .None => "",
     }
     let sdk_files = match load_sdk_files(sdk_dir) {
         .Ok(v) => v,
-        .Err(e) => return .Err(ba_commands.jv.err_state_hint(e, "Set BAKU_BLOOD_SDK to a complete Blood SDK directory containing baku.blood and its sibling .blood files.")),
+        .Err(e) => return .Err(ba_commands.jv.err_state_hint(e, "Set BAKU_BLOOD_SDK to a complete Blood SDK directory, or restore the embedded Blood SDK data.")),
     }
     let sdk_aux = match load_sdk_aux(sdk_dir) {
         .Ok(v) => v,
-        .Err(e) => return .Err(ba_commands.jv.err_state_hint(e, "Set BAKU_BLOOD_SDK to a complete Blood SDK directory with hotload/hotload_shim.c, hotload/hotload.blood and baku.h.")),
+        .Err(e) => return .Err(ba_commands.jv.err_state_hint(e, "Set BAKU_BLOOD_SDK to a complete Blood SDK directory with hotload/hotload_shim.c, hotload/hotload.blood and baku.h, or restore the embedded Blood SDK data.")),
     }
     let baku_h = sdk_aux.0
     let shim_c = sdk_aux.1

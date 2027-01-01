@@ -1,0 +1,2754 @@
+// SPDX-License-Identifier: MIT
+// Live ba_host media layers: imaging (ba_imaging), edit (ba_edit) and asset
+// codecs (ufbx_write). Provides the production implementations of
+// ba_commands.svc.media.ImagingSvc, EditSvc and AssetCodecSvc.
+namespace ba_host
+
+// ===========================================================================
+// ImagingSvcLive
+// ===========================================================================
+
+priv fn sm_umin_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn sm_umax_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn sm_round4(x: f64) -> f64 {
+    std.f64.round(x * 10000.0f64) / 10000.0f64
+}
+
+priv fn sm_clamp01(x: f64) -> f64 {
+    if x <= 0.0f64 { 0.0f64 } else if x >= 1.0f64 { 1.0f64 } else { x }
+}
+
+priv fn sm_round_u8(x: f64) -> u8 {
+    if !std.f64.is_finite(x) {
+        if std.f64.is_nan(x) { return 0u8 }
+        if x > 0.0f64 { return 255u8 }
+        return 0u8
+    }
+    std.f64.round(sm_clamp01(x) * 255.0f64).to_u64().to_u8()
+}
+
+priv fn sm_unit_to_u8(v: f64) -> u8 {
+    let c = std.f64.clamp(v, 0.0f64, 1.0f64)
+    let r = std.f64.round(c * 255.0f64)
+    if r <= 0.0f64 { return 0u8 }
+    if r >= 255.0f64 { return 255u8 }
+    r.to_u64().to_u8()
+}
+
+priv fn sm_luma8_f64(r: u8, g: u8, b: u8) -> f64 {
+    (0.2126f64 * r.to_f64() + 0.7152f64 * g.to_f64() + 0.0722f64 * b.to_f64()) / 255.0f64
+}
+
+priv fn sm_im_rgba8(img: ba_commands.codec.img.Rgba8) -> Result<ba_imaging.RgbaImage, str> {
+    let need = std.u64.saturating_mul(std.u64.saturating_mul(img.width.to_u64(), img.height.to_u64()), 4u64)
+    if img.data.len() != need {
+        return .Err("RGBA buffer does not match its dimensions")
+    }
+    .Ok(ba_imaging.RgbaImage { width: img.width, height: img.height, data: img.data.clone() })
+}
+
+priv fn sm_rgba8_of_im(im: ba_imaging.RgbaImage) -> ba_commands.codec.img.Rgba8 {
+    ba_commands.codec.img.Rgba8 { width: im.width, height: im.height, data: im.data.clone() }
+}
+
+priv fn sm_rgb8_of_im(im: ba_imaging.RgbaImage) -> ba_imaging.RgbImage {
+    let count = im.width.to_u64() * im.height.to_u64()
+    let out = Vec.with_capacity<u8>(count * 3u64)
+    let i = 0u64
+    while i < count {
+        let base = i * 4u64
+        out.push(im.data[base])
+        out.push(im.data[base + 1u64])
+        out.push(im.data[base + 2u64])
+        i += 1u64
+    }
+    ba_imaging.RgbImage { width: im.width, height: im.height, data: out }
+}
+
+priv fn sm_rgb8_from_img8(img: ba_commands.codec.img.Rgba8) -> ba_imaging.RgbImage {
+    let count = img.width.to_u64() * img.height.to_u64()
+    let out = Vec.with_capacity<u8>(count * 3u64)
+    let i = 0u64
+    while i < count {
+        let base = i * 4u64
+        out.push(img.data[base])
+        out.push(img.data[base + 1u64])
+        out.push(img.data[base + 2u64])
+        i += 1u64
+    }
+    ba_imaging.RgbImage { width: img.width, height: img.height, data: out }
+}
+
+priv fn sm_decode_rgba8_im(bytes: [u8]) -> Result<ba_imaging.RgbaImage, str> {
+    if ba_imaging.exr_io.is_exr_bytes(bytes) {
+        let r: Result<ba_imaging.exr_io.DecodedExrRgba, ba_imaging.Error> = try ba_imaging.exr_io.read_exr_rgba_from_bytes(bytes, .None)
+        match r {
+            .Ok(dec) => {
+                let rgb = dec.to_srgb_rgba8()
+                return .Ok(rgb)
+            },
+            .Err(e) => { return .Err(e.message) },
+        }
+    }
+    let r: Result<ba_imaging.DecodedImage, ba_imaging.Error> = try ba_imaging.decode_image(bytes)
+    match r {
+        .Ok(di) => {
+            if di.width == 0u32 || di.height == 0u32 {
+                return .Err("image has zero dimensions")
+            }
+            let need = di.width.to_u64() * di.height.to_u64() * 4u64
+            if di.rgba8.len() != need {
+                return .Err("decoded image buffer does not match its dimensions")
+            }
+            .Ok(ba_imaging.RgbaImage { width: di.width, height: di.height, data: di.rgba8 })
+        },
+        .Err(e) => .Err(e.message),
+    }
+}
+
+priv fn sm_decode_rgba8(img_bytes: [u8]) -> Result<ba_commands.codec.img.Rgba8, str> {
+    let dec = sm_decode_rgba8_im(img_bytes)
+    match dec {
+        .Ok(im) => .Ok(sm_rgba8_of_im(im)),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn sm_decode_f32_bytes(bytes: [u8]) -> Result<ba_commands.codec.img.RgbaF32, str> {
+    if ba_imaging.exr_io.is_exr_bytes(bytes) {
+        let r: Result<ba_imaging.exr_io.DecodedExrRgba, ba_imaging.Error> = try ba_imaging.exr_io.read_exr_rgba_from_bytes(bytes, .None)
+        match r {
+            .Ok(dec) => {
+                let n = dec.width.to_u64() * dec.height.to_u64()
+                if dec.pixels.len() != n {
+                    return .Err("EXR pixel buffer does not match its dimensions")
+                }
+                let data = Vec.with_capacity<f32>(n * 4u64)
+                let i = 0u64
+                while i < n {
+                    let p = dec.pixels[i]
+                    data.push(p[0])
+                    data.push(p[1])
+                    data.push(p[2])
+                    data.push(p[3])
+                    i += 1u64
+                }
+                return .Ok(ba_commands.codec.img.RgbaF32 { width: dec.width, height: dec.height, data: data })
+            },
+            .Err(e) => { return .Err(e.message) },
+        }
+    }
+    let dec = sm_decode_rgba8_im(bytes)
+    let im = match dec {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e) },
+    }
+    let n = im.data.len()
+    let data = Vec.with_capacity<f32>(n)
+    let i = 0u64
+    while i < n {
+        data.push(ba_imaging.texture.srgb_to_linear(im.data[i]))
+        i += 1u64
+    }
+    .Ok(ba_commands.codec.img.RgbaF32 { width: im.width, height: im.height, data: data })
+}
+
+priv fn sm_png_encode(img: ba_commands.codec.img.Rgba8, level: u8) -> Result<Vec<u8>, str> {
+    let need = std.u64.saturating_mul(std.u64.saturating_mul(img.width.to_u64(), img.height.to_u64()), 4u64)
+    if img.data.len() != need {
+        return .Err("RGBA buffer does not match its dimensions")
+    }
+    let comp: ba_imaging.PngCompression = if level == 0u8 {
+        ba_imaging.PngCompression.Uncompressed
+    } else if level >= 7u8 {
+        ba_imaging.PngCompression.Best
+    } else if level >= 4u8 {
+        ba_imaging.PngCompression.Default
+    } else {
+        ba_imaging.PngCompression.Fast
+    }
+    let filt: ba_imaging.PngFilter = if level == 0u8 {
+        ba_imaging.PngFilter.None
+    } else {
+        ba_imaging.PngFilter.Adaptive
+    }
+    let r: Result<Vec<u8>, ba_imaging.Error> = try ba_imaging.png_encode_raw(
+        img.width,
+        img.height,
+        8u8,
+        ba_imaging.PngColorType.Rgba,
+        img.data.view_of(),
+        filt,
+        comp,
+        true,
+    )
+    match r {
+        .Ok(b) => .Ok(b),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+priv fn sm_exr_single_encode(img: ba_commands.codec.img.RgbaF32, half: bool, zip: bool) -> Result<Vec<u8>, str> {
+    if img.width == 0u32 || img.height == 0u32 {
+        return .Err("EXR dimensions must be non-zero")
+    }
+    let pixels = img.width.to_u64() * img.height.to_u64()
+    if img.data.len() != pixels * 4u64 {
+        return .Err("RGBA f32 buffer does not match its dimensions")
+    }
+    let rgba = Vec.with_capacity<[f32; 4]>(pixels)
+    let i = 0u64
+    while i < pixels {
+        let b = i * 4u64
+        rgba.push([img.data[b], img.data[b + 1u64], img.data[b + 2u64], img.data[b + 3u64]])
+        i += 1u64
+    }
+    let depth: ba_imaging.exr_io.ExrDepth = if half { .Half } else { .Float }
+    let codec: ba_imaging.exr_io.ExrCodec = if zip { .Zip } else { .None }
+    let opts = ba_imaging.exr_io.ExrOptions {
+        depth: depth,
+        channels: ba_imaging.exr_io.ExrChannels.Rgba,
+        codec: codec,
+        window: ba_imaging.exr_io.ExrWindow.full(img.width, img.height),
+    }
+    let r: Result<Vec<u8>, ba_imaging.Error> = try ba_imaging.exr_io.encode_exr_single(rgba.view_of(), opts)
+    match r {
+        .Ok(b) => .Ok(b),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+priv fn sm_exr_multilayer_encode(exr: ba_commands.codec.img.ExrImage, zip: bool) -> Result<Vec<u8>, str> {
+    if exr.width == 0u32 || exr.height == 0u32 {
+        return .Err("EXR dimensions must be non-zero")
+    }
+    if exr.channels.len() == 0u64 {
+        return .Err("EXR must have at least one channel")
+    }
+    let pixels = exr.width.to_u64() * exr.height.to_u64()
+    let pass_names = Vec.new<str>()
+    let passes = Vec.new<ba_imaging.exr_io.ExrPass>()
+    let all_half = true
+    let ci = 0u64
+    while ci < exr.channels.len() {
+        let ch = exr.channels[ci]
+        let name = ch.name.clone()
+        if name.len() == 0u64 {
+            return .Err("EXR channel name is empty")
+        }
+        if ch.values.len() != pixels {
+            return .Err("EXR channel value count does not match dimensions")
+        }
+        if !ch.half { all_half = false }
+        let dot = name.len()
+        let found_dot = false
+        let k = name.len()
+        while k > 0u64 {
+            k -= 1u64
+            if name.byte(k) == 46u8 {
+                dot = k
+                found_dot = true
+                break
+            }
+        }
+        let pass_name: str = if found_dot { name[0u64..dot] } else { "" }
+        let leaf: str = if found_dot { name[dot + 1u64..name.len()].clone() } else { name.clone() }
+        if leaf.len() == 0u64 {
+            return .Err("EXR channel name is empty")
+        }
+        let pi = sm_find_str_index(pass_names.view_of(), pass_name)
+        let use_pi: u64 = if pi is .Some(v) { v } else {
+            pass_names.push(pass_name.clone())
+            passes.push(ba_imaging.exr_io.ExrPass { name: pass_name.clone(), channels: Vec.new<(str, Vec<f32>)>() })
+            pass_names.len() - 1u64
+        }
+        passes[use_pi].channels.push((leaf.clone(), ch.values.clone()))
+        ci += 1u64
+    }
+    let depth: ba_imaging.exr_io.ExrDepth = if all_half { .Half } else { .Float }
+    let codec: ba_imaging.exr_io.ExrCodec = if zip { .Zip } else { .None }
+    let r: Result<Vec<u8>, ba_imaging.Error> = try ba_imaging.exr_io.encode_exr_multilayer(
+        passes.view_of(),
+        depth,
+        codec,
+        ba_imaging.exr_io.ExrWindow.full(exr.width, exr.height),
+    )
+    match r {
+        .Ok(b) => .Ok(b),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+priv fn sm_find_str_index(xs: [str], needle: str) -> Option<u64> {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sm_tga_encode(img: ba_commands.codec.img.Rgba8) -> Result<Vec<u8>, str> {
+    if img.width == 0u32 || img.height == 0u32 {
+        return .Err("TGA dimensions must be non-zero")
+    }
+    if img.width > 65535u32 || img.height > 65535u32 {
+        return .Err("TGA dimensions exceed 65535")
+    }
+    let need = std.u64.saturating_mul(std.u64.saturating_mul(img.width.to_u64(), img.height.to_u64()), 4u64)
+    if img.data.len() != need {
+        return .Err("RGBA buffer does not match its dimensions")
+    }
+    let out = Vec.with_capacity<u8>(18u64 + need)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(2u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push((img.width & 255u32).to_u8())
+    out.push(((img.width >> 8u32) & 255u32).to_u8())
+    out.push((img.height & 255u32).to_u8())
+    out.push(((img.height >> 8u32) & 255u32).to_u8())
+    out.push(32u8)
+    out.push(0x28u8)
+    let i = 0u64
+    while i < need {
+        out.push(img.data[i + 2u64])
+        out.push(img.data[i + 1u64])
+        out.push(img.data[i])
+        out.push(img.data[i + 3u64])
+        i += 4u64
+    }
+    .Ok(out)
+}
+
+priv fn sm_encode_format_str(img: ba_commands.codec.img.Rgba8, fmt: str) -> Result<Vec<u8>, str> {
+    let up = ba_commands.jv.upper(fmt)
+    if up == "PNG" {
+        let r: Result<Vec<u8>, ba_imaging.Error> = try ba_imaging.encode_png_rgba8(
+            img.width,
+            img.height,
+            img.data.view_of(),
+            ba_imaging.PngChannels.Rgba,
+        )
+        match r {
+            .Ok(b) => return .Ok(b),
+            .Err(e) => return .Err(e.message),
+        }
+    }
+    if up == "OPEN_EXR" || up == "EXR" {
+        let f = ba_commands.codec.img.Rgba8.to_f32_linear(img)
+        return sm_exr_single_encode(f, true, false)
+    }
+    if up == "TIFF" || up == "TIF" {
+        let im = sm_im_rgba8(img)
+        let mv = match im {
+            .Ok(v) => v,
+            .Err(e) => { return .Err(e) },
+        }
+        let r: Result<Vec<u8>, ba_imaging.Error> = try ba_imaging.encode_tiff_rgba8(mv)
+        match r {
+            .Ok(b) => return .Ok(b),
+            .Err(e) => return .Err(e.message),
+        }
+    }
+    if up == "TGA" {
+        return sm_tga_encode(img)
+    }
+    if up == "JPEG" || up == "JPG" {
+        let rgb = sm_rgb8_from_img8(img)
+        let r: Result<Vec<u8>, ba_imaging.Error> = try ba_imaging.encode_jpeg_rgb8(rgb, 90u8)
+        match r {
+            .Ok(b) => return .Ok(b),
+            .Err(e) => return .Err(e.message),
+        }
+    }
+    if up == "WEBP" {
+        let im = sm_im_rgba8(img)
+        let mv = match im {
+            .Ok(v) => v,
+            .Err(e) => { return .Err(e) },
+        }
+        let r: Result<Vec<u8>, ba_imaging.Error> = try ba_imaging.encode_webp_rgba8(mv)
+        match r {
+            .Ok(b) => return .Ok(b),
+            .Err(e) => return .Err(e.message),
+        }
+    }
+    if up == "QOI" {
+        let im = sm_im_rgba8(img)
+        let mv = match im {
+            .Ok(v) => v,
+            .Err(e) => { return .Err(e) },
+        }
+        let r: Result<Vec<u8>, ba_imaging.Error> = try ba_imaging.encode_qoi_rgba8(mv)
+        match r {
+            .Ok(b) => return .Ok(b),
+            .Err(e) => return .Err(e.message),
+        }
+    }
+    .Err("unsupported image format: ${fmt}")
+}
+
+priv fn sm_resize_filter(filter: ba_commands.codec.img.Filter) -> ba_imaging.ResizeFilter {
+    match filter {
+        .Nearest => .Nearest,
+        .Bilinear => .Triangle,
+        .Box => .Triangle,
+        .Lanczos3 => .Lanczos3,
+    }
+}
+
+priv fn sm_resize_rgba8(img: ba_commands.codec.img.Rgba8, w: u32, h: u32, filter: ba_commands.codec.img.Filter) -> Result<ba_commands.codec.img.Rgba8, str> {
+    if img.width == 0u32 || img.height == 0u32 || w == 0u32 || h == 0u32 {
+        return .Err("resize dimensions must be nonzero")
+    }
+    let im = sm_im_rgba8(img)
+    let mv = match im {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e) },
+    }
+    let rf = sm_resize_filter(filter)
+    let r: Result<ba_imaging.RgbaImage, ba_imaging.Error> = try ba_imaging.resize_rgba8(mv, w, h, rf)
+    match r {
+        .Ok(res) => .Ok(sm_rgba8_of_im(res)),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+priv fn sm_stats_rgba8(img: ba_commands.codec.img.Rgba8) -> ba_commands.codec.img.ImageStats {
+    let w = img.width
+    let h = img.height
+    let n64 = w.to_u64() * h.to_u64()
+    if n64 == 0u64 || img.data.len() < 4u64 {
+        return ba_commands.codec.img.ImageStats {
+            width: w, height: h,
+            mean_r: 0.0f64, mean_g: 0.0f64, mean_b: 0.0f64, mean_a: 0.0f64,
+            mean_luma: 0.0f64, min_luma: 0.0f64, max_luma: 0.0f64, std_luma: 0.0f64,
+            clipped_pct: 0.0f64, near_black_pct: 0.0f64, transparent_pct: 0.0f64,
+            is_blank: true, is_all_black: true, has_alpha: false, non_finite: 0u64,
+        }
+    }
+    let n = n64.to_f64()
+    let sum_r = 0.0f64
+    let sum_g = 0.0f64
+    let sum_b = 0.0f64
+    let sum_a = 0.0f64
+    let sum_l = 0.0f64
+    let sum_l2 = 0.0f64
+    let alpha_sum = 0.0f64
+    let alpha_sum2 = 0.0f64
+    let min_l = 1.0f64
+    let max_l = 0.0f64
+    let max_alpha = 0u8
+    let clipped = 0u64
+    let near_black = 0u64
+    let transparent = 0u64
+    let all_black = true
+    let has_alpha = false
+    let i = 0u64
+    while i + 3u64 < img.data.len() {
+        let r = img.data[i]
+        let g = img.data[i + 1u64]
+        let b = img.data[i + 2u64]
+        let a = img.data[i + 3u64]
+        sum_r += r.to_f64() / 255.0f64
+        sum_g += g.to_f64() / 255.0f64
+        sum_b += b.to_f64() / 255.0f64
+        let af = a.to_f64() / 255.0f64
+        sum_a += af
+        alpha_sum += af
+        alpha_sum2 += af * af
+        let l = sm_luma8_f64(r, g, b) * af
+        sum_l += l
+        sum_l2 += l * l
+        if l < min_l { min_l = l }
+        if l > max_l { max_l = l }
+        if l >= 0.995f64 { clipped += 1u64 }
+        if l <= 5.0f64 / 255.0f64 { near_black += 1u64 }
+        if a == 0u8 { transparent += 1u64 }
+        if a > max_alpha { max_alpha = a }
+        if a != 255u8 { has_alpha = true }
+        if r != 0u8 || g != 0u8 || b != 0u8 { all_black = false }
+        i += 4u64
+    }
+    let mean = sum_l / n
+    let variance = std.f64.max(sum_l2 / n - mean * mean, 0.0f64)
+    let std_luma = std.f64.sqrt(variance)
+    let alpha_mean = alpha_sum / n
+    let alpha_std = std.f64.sqrt(std.f64.max(alpha_sum2 / n - alpha_mean * alpha_mean, 0.0f64))
+    let max_alpha_f = max_alpha.to_f64() / 255.0f64
+    let min_visible = 0.002f64
+    let visible_alpha = max_alpha_f >= min_visible
+    let visible_colour = max_l >= min_visible && std_luma >= 1.0e-5f64
+    let varied_alpha = visible_alpha && alpha_std >= 1.0e-5f64
+    let is_blank = max_alpha == 0u8 || !(visible_colour || varied_alpha)
+    ba_commands.codec.img.ImageStats {
+        width: w,
+        height: h,
+        mean_r: sm_round4(sum_r / n),
+        mean_g: sm_round4(sum_g / n),
+        mean_b: sm_round4(sum_b / n),
+        mean_a: sm_round4(sum_a / n),
+        mean_luma: sm_round4(mean),
+        min_luma: sm_round4(min_l),
+        max_luma: sm_round4(max_l),
+        std_luma: sm_round4(std_luma),
+        clipped_pct: std.f64.round(clipped.to_f64() / n * 100.0f64 * 100.0f64) / 100.0f64,
+        near_black_pct: sm_round4(near_black.to_f64() / n * 100.0f64),
+        transparent_pct: sm_round4(transparent.to_f64() / n * 100.0f64),
+        is_blank: is_blank,
+        is_all_black: all_black,
+        has_alpha: has_alpha,
+        non_finite: 0u64,
+    }
+}
+
+priv fn sm_luma_vec_f64(img: ba_commands.codec.img.Rgba8) -> Vec<f64> {
+    let n = img.width.to_u64() * img.height.to_u64()
+    let out = Vec.filled<f64>(n, 0.0f64)
+    let i = 0u64
+    while i < n {
+        let b = i * 4u64
+        out[i] = 0.2126f64 * img.data[b].to_f64() + 0.7152f64 * img.data[b + 1u64].to_f64() + 0.0722f64 * img.data[b + 2u64].to_f64()
+        i += 1u64
+    }
+    out
+}
+
+priv fn sm_stats_f32(img: ba_commands.codec.img.RgbaF32) -> ba_commands.codec.img.ImageStats {
+    let non_finite = 0u64
+    let i = 0u64
+    while i < img.data.len() {
+        if !std.f32.is_finite(img.data[i]) {
+            non_finite += 1u64
+        }
+        i += 1u64
+    }
+    let rgba = ba_commands.codec.img.RgbaF32.to_rgba8_srgb(img)
+    let s = sm_stats_rgba8(rgba)
+    s.non_finite = non_finite
+    s
+}
+
+priv fn sm_diff_rgba8(a: ba_commands.codec.img.Rgba8, b: ba_commands.codec.img.Rgba8, threshold: f64) -> Result<ba_commands.codec.img.DiffStats, str> {
+    if a.width != b.width || a.height != b.height {
+        return .Err("image dimensions differ")
+    }
+    let n64 = a.width.to_u64() * a.height.to_u64()
+    if n64 == 0u64 {
+        return .Ok(ba_commands.codec.img.DiffStats {
+            width: a.width, height: a.height,
+            mae: 0.0f64, rmse: 0.0f64, psnr: std.f64.INFINITY, ssim: 1.0f64, max_delta: 0.0f64,
+            changed_pixels: 0u64, changed_pct: 0.0f64, mean_luma_a: 0.0f64, mean_luma_b: 0.0f64,
+            identical: true,
+        })
+    }
+    let need = n64 * 4u64
+    if a.data.len() < need || b.data.len() < need {
+        return .Err("image pixel buffer size mismatch")
+    }
+    let thr_u8: u8 = if !std.f64.is_finite(threshold) || threshold <= 0.0f64 {
+        0u8
+    } else if threshold >= 255.0f64 {
+        255u8
+    } else {
+        std.f64.floor(threshold).to_u64().to_u8()
+    }
+    let ra = sm_rgb8_from_img8(a.clone())
+    let rb = sm_rgb8_from_img8(b.clone())
+    let r: Result<ba_imaging.stats.Diff, ba_imaging.Error> = try ba_imaging.stats.diff(ra, rb, ba_imaging.stats.Crop.default(), thr_u8)
+    let df = match r {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e.message) },
+    }
+    let samples = n64.to_f64() * 3.0f64
+    let s_sum_a = 0.0f64
+    let s_sum_b = 0.0f64
+    let s_sq_a = 0.0f64
+    let s_sq_b = 0.0f64
+    let s_cross = 0.0f64
+    let luma_a = 0.0f64
+    let luma_b = 0.0f64
+    let p = 0u64
+    while p < n64 {
+        let idx = p * 4u64
+        luma_a += sm_luma8_f64(a.data[idx], a.data[idx + 1u64], a.data[idx + 2u64])
+        luma_b += sm_luma8_f64(b.data[idx], b.data[idx + 1u64], b.data[idx + 2u64])
+        let c = 0u64
+        while c < 3u64 {
+            let va = a.data[idx + c].to_f64()
+            let vb = b.data[idx + c].to_f64()
+            s_sum_a += va
+            s_sum_b += vb
+            s_sq_a += va * va
+            s_sq_b += vb * vb
+            s_cross += va * vb
+            c += 1u64
+        }
+        p += 1u64
+    }
+    let mu_a = s_sum_a / samples
+    let mu_b = s_sum_b / samples
+    let var_a = std.f64.max(s_sq_a / samples - mu_a * mu_a, 0.0f64)
+    let var_b = std.f64.max(s_sq_b / samples - mu_b * mu_b, 0.0f64)
+    let cov = s_cross / samples - mu_a * mu_b
+    let c1 = (0.01f64 * 255.0f64) * (0.01f64 * 255.0f64)
+    let c2 = (0.03f64 * 255.0f64) * (0.03f64 * 255.0f64)
+    let ssim_num = (2.0f64 * mu_a * mu_b + c1) * (2.0f64 * cov + c2)
+    let ssim_den = (mu_a * mu_a + mu_b * mu_b + c1) * (var_a + var_b + c2)
+    let ssim = if ssim_den == 0.0f64 { 1.0f64 } else { ssim_num / ssim_den }
+    let psnr = match df.psnr_db {
+        .Some(v) => v,
+        .None => std.f64.INFINITY,
+    }
+    .Ok(ba_commands.codec.img.DiffStats {
+        width: a.width,
+        height: a.height,
+        mae: df.mae,
+        rmse: df.rmse,
+        psnr: psnr,
+        ssim: ssim,
+        max_delta: df.max_abs_diff.to_f64(),
+        changed_pixels: df.changed_pixels,
+        changed_pct: df.changed_pct,
+        mean_luma_a: luma_a / n64.to_f64(),
+        mean_luma_b: luma_b / n64.to_f64(),
+        identical: df.identical,
+    })
+}
+
+priv fn sm_diff_heatmap(a: ba_commands.codec.img.Rgba8, b: ba_commands.codec.img.Rgba8, gain: f64) -> Result<ba_commands.codec.img.Rgba8, str> {
+    if a.width != b.width || a.height != b.height {
+        return .Err("image dimensions differ")
+    }
+    let need = a.width.to_u64() * a.height.to_u64() * 4u64
+    if a.data.len() < need || b.data.len() < need {
+        return .Err("image pixel buffer size mismatch")
+    }
+    let out_data = Vec.with_capacity<u8>(need)
+    let n64 = a.width.to_u64() * a.height.to_u64()
+    let p = 0u64
+    while p < n64 {
+        let idx = p * 4u64
+        let dr = std.f64.abs(a.data[idx].to_f64() - b.data[idx].to_f64()) / 255.0f64
+        let dg = std.f64.abs(a.data[idx + 1u64].to_f64() - b.data[idx + 1u64].to_f64()) / 255.0f64
+        let db = std.f64.abs(a.data[idx + 2u64].to_f64() - b.data[idx + 2u64].to_f64()) / 255.0f64
+        let d = std.f64.max(dr, std.f64.max(dg, db)) * gain
+        let t = sm_clamp01(d)
+        let rr = 0.0f64
+        let gg = 0.0f64
+        let bb = 0.0f64
+        if t <= 0.5f64 {
+            rr = t * 2.0f64
+            gg = 0.0f64
+            bb = 0.0f64
+        } else if t <= 0.8f64 {
+            rr = 1.0f64
+            gg = (t - 0.5f64) / 0.3f64
+            bb = 0.0f64
+        } else {
+            rr = 1.0f64
+            gg = 1.0f64
+            bb = (t - 0.8f64) / 0.2f64
+        }
+        out_data.push(sm_round_u8(rr))
+        out_data.push(sm_round_u8(gg))
+        out_data.push(sm_round_u8(bb))
+        out_data.push(255u8)
+        p += 1u64
+    }
+    .Ok(ba_commands.codec.img.Rgba8 { width: a.width, height: a.height, data: out_data })
+}
+
+priv fn sm_apply_display_view(img: ba_commands.codec.img.RgbaF32, dv: ba_commands.svc.types.DisplayView) -> ba_commands.codec.img.Rgba8 {
+    let w = img.width
+    let h = img.height
+    let need = w.to_u64() * h.to_u64() * 4u64
+    if img.data.len() < need {
+        return ba_commands.codec.img.Rgba8.new(w, h)
+    }
+    let view_r: Result<ba_imaging.view.DisplayView, ba_imaging.Error> = try ba_imaging.view.DisplayView.with_display(
+        dv.display,
+        dv.view_transform,
+        dv.look,
+        dv.exposure.to_f32(),
+        dv.gamma.to_f32(),
+    )
+    let view = match view_r {
+        .Ok(v) => v,
+        .Err(_) => return ba_commands.codec.img.Rgba8.new(w, h),
+    }
+    let flat = img.data.clone()
+    let flat_view = flat.view_of_mut()
+    let r: Result<(), ba_imaging.Error> = try ba_imaging.view.DisplayView.apply_rgba_associated(view, mut flat_view, false)
+    match r {
+        .Ok(_) => {}
+        .Err(_) => return ba_commands.codec.img.Rgba8.new(w, h),
+    }
+    let pixels = w.to_u64() * h.to_u64()
+    let out = Vec.with_capacity<u8>(need)
+    let i = 0u64
+    while i < pixels {
+        let b = i * 4u64
+        out.push(sm_unit_to_u8(flat[b].to_f64()))
+        out.push(sm_unit_to_u8(flat[b + 1u64].to_f64()))
+        out.push(sm_unit_to_u8(flat[b + 2u64].to_f64()))
+        out.push(sm_unit_to_u8(flat[b + 3u64].to_f64()))
+        i += 1u64
+    }
+    ba_commands.codec.img.Rgba8 { width: w, height: h, data: out }
+}
+
+priv fn sm_align_images(a: ba_commands.codec.img.Rgba8, b: ba_commands.codec.img.Rgba8) -> ba_commands.svc.types.AlignResult {
+    if a.width == 0u32 || a.height == 0u32 || b.width == 0u32 || b.height == 0u32 {
+        return ba_commands.svc.types.AlignResult { dx: 0.0f64, dy: 0.0f64, scale: 1.0f64, rotation_deg: 0.0f64, score: 0.0f64 }
+    }
+    let ra = sm_rgb8_from_img8(a.clone())
+    let rb = sm_rgb8_from_img8(b.clone())
+    let la = ba_imaging.align.Luma.from_rgb8(ra)
+    let lb = ba_imaging.align.Luma.from_rgb8(rb)
+    if a.width == b.width && a.height == b.height {
+        let matches = ba_imaging.align.block_match(la, lb, 4u32, 4u32)
+        let sim = ba_imaging.align.estimate_similarity(la, lb, 4u32, 4u32)
+        let score = 0.0f64
+        if matches.len() > 0u64 {
+            let sum = 0.0f64
+            let i = 0u64
+            while i < matches.len() {
+                let resp = matches[i].response
+                if std.f64.is_finite(resp) {
+                    sum += std.f64.max(resp, 0.0f64)
+                }
+                i += 1u64
+            }
+            score = sum / matches.len().to_f64()
+        }
+        return ba_commands.svc.types.AlignResult {
+            dx: sim.shift[0],
+            dy: sim.shift[1],
+            scale: sim.scale,
+            rotation_deg: sim.rotation_deg,
+            score: score,
+        }
+    }
+    let shift = ba_imaging.align.coarse_shift(la, lb)
+    ba_commands.svc.types.AlignResult { dx: shift[0], dy: shift[1], scale: 1.0f64, rotation_deg: 0.0f64, score: 0.0f64 }
+}
+
+priv fn sm_parse_label_position(pos: str) -> Option<ba_imaging.LabelPosition> {
+    if pos == "" || pos == "above" {
+        return .Some(ba_imaging.LabelPosition.Above)
+    }
+    if pos == "over" { return .Some(ba_imaging.LabelPosition.Over) }
+    if pos == "none" { return .Some(ba_imaging.LabelPosition.None) }
+    .None
+}
+
+priv fn sm_compose_sheet(tiles: [ba_commands.codec.img.TileInput], layout: ba_commands.codec.img.SheetLayout) -> Result<ba_commands.codec.img.ComposedSheet, str> {
+    let n = tiles.len()
+    if n == 0u64 {
+        return .Err("contact sheet requires at least one tile")
+    }
+    if layout.tile_w == 0u32 || layout.tile_h == 0u32 {
+        return .Err("contact sheet cell size must be greater than zero")
+    }
+    let pos_opt = sm_parse_label_position(layout.label_position)
+    let pos = match pos_opt {
+        .Some(p) => p,
+        .None => return .Err("invalid label position"),
+    }
+    let cols64: u64 = if layout.cols == 0u32 {
+        ba_imaging.auto_cols(n)
+    } else {
+        let c = layout.cols.to_u64()
+        if c > n { n } else { c }
+    }
+    if cols64 == 0u64 { return .Err("contact sheet requires at least one column") }
+    let rows64 = (n + cols64 - 1u64) / cols64
+    let lscale: u32 = if layout.label_scale == 0u32 {
+        ba_imaging.auto_label_scale(layout.tile_w, layout.tile_h)
+    } else {
+        layout.label_scale
+    }
+    let has_title = layout.title.len() > 0u64
+    let header64: u64 = if has_title {
+        ba_imaging.title_strip_height(.Some(layout.title.clone()), lscale).to_u64()
+    } else {
+        0u64
+    }
+    let band64: u64 = if pos == ba_imaging.LabelPosition.Above {
+        ba_imaging.label_band_height(pos, lscale).to_u64()
+    } else {
+        0u64
+    }
+    let gutter = layout.gutter.to_u64()
+    let tw = layout.tile_w.to_u64()
+    let th = layout.tile_h.to_u64()
+    let a0 = cols64 * tw
+    let a1 = (cols64 + 1u64) * gutter
+    let width = a0 + a1
+    let row_h = band64 + th
+    let rows_total = rows64 * row_h
+    let margins = (rows64 + 1u64) * gutter
+    let height = header64 + rows_total + margins
+    if width == 0u64 || height == 0u64 || width > 4294967295u64 || height > 4294967295u64 {
+        return .Err("contact sheet dimensions are invalid")
+    }
+    let options = ba_imaging.ContactSheetOptions.default()
+    options.cols = cols64
+    options.border = layout.gutter
+    options.label_scale = lscale
+    options.cell = .Some((layout.tile_w, layout.tile_h))
+    options.background = [layout.bg[0], layout.bg[1], layout.bg[2]]
+    options.draw_labels = pos != ba_imaging.LabelPosition.None
+    options.title = if has_title { .Some(layout.title.clone()) } else { .None }
+    options.label_position = pos
+    options.alpha = layout.bg[3] < 255u8
+    let rgb_tiles = Vec.with_capacity<ba_imaging.RgbTile>(n)
+    let placed_dims = Vec.with_capacity<(u32, u32)>(n)
+    let ti = 0u64
+    while ti < n {
+        let tile_img = tiles[ti].image
+        let tile_w = tile_img.width
+        let tile_h = tile_img.height
+        if tile_w == 0u32 || tile_h == 0u32 {
+            return .Err("tile has an empty size")
+        }
+        let use_w = tile_w
+        let use_h = tile_h
+        let mut_rgb = Vec.with_capacity<u8>(0u64)
+        if layout.fit && (tile_w > layout.tile_w || tile_h > layout.tile_h) {
+            let sx = layout.tile_w.to_f64() / tile_w.to_f64()
+            let sy = layout.tile_h.to_f64() / tile_h.to_f64()
+            let scale = if sx < sy { sx } else { sy }
+            let nw0 = std.f64.round(tile_w.to_f64() * scale).to_u32()
+            let nh0 = std.f64.round(tile_h.to_f64() * scale).to_u32()
+            let nw = if nw0 < 1u32 { 1u32 } else { nw0 }
+            let nh = if nh0 < 1u32 { 1u32 } else { nh0 }
+            let res = sm_resize_rgba8(tile_img, nw, nh, ba_commands.codec.img.Filter.Lanczos3)
+            let ri = match res {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e) },
+            }
+            use_w = ri.width
+            use_h = ri.height
+            let count = use_w.to_u64() * use_h.to_u64()
+            let x = 0u64
+            while x < count {
+                let b = x * 4u64
+                mut_rgb.push(ri.data[b])
+                mut_rgb.push(ri.data[b + 1u64])
+                mut_rgb.push(ri.data[b + 2u64])
+                x += 1u64
+            }
+        } else {
+            if tile_w > layout.tile_w || tile_h > layout.tile_h {
+                return .Err("tile is larger than the contact sheet cell")
+            }
+            let count = tile_w.to_u64() * tile_h.to_u64()
+            let x = 0u64
+            while x < count {
+                let b = x * 4u64
+                mut_rgb.push(tile_img.data[b])
+                mut_rgb.push(tile_img.data[b + 1u64])
+                mut_rgb.push(tile_img.data[b + 2u64])
+                x += 1u64
+            }
+        }
+        let label_opt: Option<str> = if tiles[ti].label.len() > 0u64 { .Some(tiles[ti].label.clone()) } else { .None }
+        rgb_tiles.push(ba_imaging.RgbTile {
+            width: use_w,
+            height: use_h,
+            rgb: mut_rgb,
+            frame: 0i64,
+            label: label_opt,
+            alpha: .None,
+        })
+        placed_dims.push((use_w, use_h))
+        ti += 1u64
+    }
+    let r: Result<ba_imaging.RgbImage, ba_imaging.Error> = try ba_imaging.compose_contact_sheet_image(move rgb_tiles, options)
+    let sheet = match r {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e.message) },
+    }
+    let sw = sheet.width
+    let sh = sheet.height
+    let sbytes = sw.to_u64() * sh.to_u64() * 4u64
+    let img_data = Vec.with_capacity<u8>(sbytes)
+    let sp = sw.to_u64() * sh.to_u64()
+    let si = 0u64
+    while si < sp {
+        let b = si * 3u64
+        img_data.push(sheet.data[b])
+        img_data.push(sheet.data[b + 1u64])
+        img_data.push(sheet.data[b + 2u64])
+        img_data.push(255u8)
+        si += 1u64
+    }
+    let sheet_img = ba_commands.codec.img.Rgba8 { width: sw, height: sh, data: img_data }
+    let rects = Vec.with_capacity<ba_commands.codec.img.Rect>(n)
+    let ri = 0u64
+    while ri < n {
+        let row = ri / cols64
+        let col = ri % cols64
+        let cell_x = gutter + col * (tw + gutter)
+        let band_y = header64 + gutter + row * (band64 + th + gutter)
+        let cell_y = band_y + band64
+        let dw = placed_dims[ri].0.to_u64()
+        let dh = placed_dims[ri].1.to_u64()
+        let px = cell_x + (tw - dw) / 2u64
+        let py = cell_y + (th - dh) / 2u64
+        rects.push(ba_commands.codec.img.Rect { x: px.to_u32(), y: py.to_u32(), w: dw.to_u32(), h: dh.to_u32() })
+        ri += 1u64
+    }
+    .Ok(ba_commands.codec.img.ComposedSheet { image: sheet_img, cols: cols64.to_u32(), rows: rows64.to_u32(), rects: rects })
+}
+
+// ---- texture_op helpers ----
+
+priv fn sm_json_f64(v: std.json.Value) -> Option<f64> {
+    if v.as_f64() is .Some(x) {
+        if std.f64.is_finite(x) { return .Some(x) }
+        return .None
+    }
+    if v.as_u64() is .Some(n) { return .Some(n.to_f64()) }
+    if v.as_i64() is .Some(n) { return .Some(n.to_f64()) }
+    .None
+}
+
+priv fn sm_json_u32(v: std.json.Value) -> Option<u32> {
+    let x = match sm_json_f64(v) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if x < 0.0f64 || x > 4294967295.0f64 || std.f64.floor(x) != x {
+        return .None
+    }
+    .Some(x.to_u32())
+}
+
+priv fn sm_json_list(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    match v {
+        .List { items } => {
+            let xs = std.buf.view_of(items)
+            let out = Vec.with_capacity<std.json.Value>(xs.len())
+            let i = 0u64
+            while i < xs.len() {
+                out.push(xs[i].clone())
+                i += 1u64
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn sm_tex_invalid(msg: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_val_hint(
+        msg,
+        "Check ba describe texture.project, texture.extract or texture.delight. In a script, set root and keep output paths inside it.",
+    )
+}
+
+priv fn sm_tex_read_extra(extras: [(str, Vec<u8>)], views_raw: str, mask_raw: str, requested: str) -> Result<Vec<u8>, ba_imaging.Error> needs { std.sys.Fs } {
+    let i = 0u64
+    while i < extras.len() {
+        let key = extras[i].0
+        if key == "views" && requested == views_raw {
+            return .Ok(extras[i].1.clone())
+        }
+        if key == "mask" && mask_raw.len() > 0u64 && requested == mask_raw {
+            return .Ok(extras[i].1.clone())
+        }
+        if key == requested {
+            return .Ok(extras[i].1.clone())
+        }
+        i += 1u64
+    }
+    let req_base = if ba_imaging.path_file_name(requested) is .Some(n) { n } else { requested.clone() }
+    let j = 0u64
+    while j < extras.len() {
+        let key = extras[j].0
+        let key_base = if ba_imaging.path_file_name(key) is .Some(n) { n } else { key.clone() }
+        if key_base == req_base && req_base.len() > 0u64 {
+            return .Ok(extras[j].1.clone())
+        }
+        j += 1u64
+    }
+    let r: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(requested)
+    match r {
+        .Ok(b) => .Ok(b),
+        .Err(e) => .Err(ba_imaging.io_err(e)),
+    }
+}
+
+priv fn sm_tex_lighting(params: std.json.Value, op_delight: bool) -> Option<ba_imaging.texture.Lighting> {
+    let enabled = op_delight || ba_commands.jv.bool_or(params, "delight", false)
+    if !enabled {
+        return .None
+    }
+    let strength = ba_commands.jv.f32_or(params, "strength", 0.85f32)
+    let spec = ba_commands.jv.f32_or(params, "specular_suppress", 0.6f32)
+    .Some(ba_imaging.texture.Lighting { strength: strength, specular_suppress: spec })
+}
+
+priv fn sm_tex_period(params: std.json.Value, tileable: bool) -> Result<ba_imaging.texture.PeriodHint, ba_protocol.CommandError> {
+    let opt = ba_commands.jv.get(params, "period")
+    let pv = match opt {
+        .Some(v) => v,
+        .None => return .Ok(ba_imaging.texture.PeriodHint.Auto),
+    }
+    if !tileable {
+        return .Err(sm_tex_invalid("period requires tileable: true"))
+    }
+    if pv.as_str() is .Some(s) {
+        if s == "auto" {
+            return .Ok(ba_imaging.texture.PeriodHint.Auto)
+        }
+        return .Err(sm_tex_invalid("expected period as \"auto\", N, or [px_x, px_y]"))
+    }
+    if sm_json_f64(pv) is .Some(n) {
+        if !(n >= 2.0f64 && n <= 4096.0f64) {
+            return .Err(sm_tex_invalid("expected period in 2..=4096"))
+        }
+        return .Ok(ba_imaging.texture.PeriodHint.Fixed([n, n]))
+    }
+    let lst = match sm_json_list(pv) {
+        .Some(v) => v,
+        .None => return .Err(sm_tex_invalid("expected period as \"auto\", N, or [px_x, px_y]")),
+    }
+    if lst.len() != 2u64 {
+        return .Err(sm_tex_invalid("expected period as \"auto\", N, or [px_x, px_y]"))
+    }
+    let x = match sm_json_f64(lst[0]) {
+        .Some(v) => v,
+        .None => return .Err(sm_tex_invalid("expected period[0] in 2..=4096")),
+    }
+    let y = match sm_json_f64(lst[1]) {
+        .Some(v) => v,
+        .None => return .Err(sm_tex_invalid("expected period[1] in 2..=4096")),
+    }
+    if !(x >= 2.0f64 && x <= 4096.0f64) {
+        return .Err(sm_tex_invalid("expected period[0] in 2..=4096"))
+    }
+    if !(y >= 2.0f64 && y <= 4096.0f64) {
+        return .Err(sm_tex_invalid("expected period[1] in 2..=4096"))
+    }
+    .Ok(ba_imaging.texture.PeriodHint.Fixed([x, y]))
+}
+
+priv fn sm_tex_size(params: std.json.Value) -> Result<((u32, u32), bool), ba_protocol.CommandError> {
+    let opt = ba_commands.jv.get(params, "size")
+    let sv = match opt {
+        .Some(v) => v,
+        .None => return .Ok(((1024u32, 1024u32), false)),
+    }
+    let lst_opt = sm_json_list(sv)
+    if lst_opt is .Some(lst) {
+        if lst.len() != 2u64 {
+            return .Err(sm_tex_invalid("expected size as integer or [w, h]"))
+        }
+        let w = match sm_json_u32(lst[0]) {
+            .Some(v) => v,
+            .None => return .Err(sm_tex_invalid("expected an integer for size[0]")),
+        }
+        let h = match sm_json_u32(lst[1]) {
+            .Some(v) => v,
+            .None => return .Err(sm_tex_invalid("expected an integer for size[1]")),
+        }
+        return .Ok(((w, h), true))
+    }
+    let n = match sm_json_u32(sv) {
+        .Some(v) => v,
+        .None => return .Err(sm_tex_invalid("expected an integer for size")),
+    }
+    .Ok(((n, n), false))
+}
+
+priv fn sm_tex_scale(params: std.json.Value) -> Result<Option<f64>, ba_protocol.CommandError> {
+    let mpp = ba_commands.jv.get(params, "meters_per_px")
+    let sp = ba_commands.jv.get(params, "scale_points")
+    if mpp is .Some(_) && sp is .Some(_) {
+        return .Err(sm_tex_invalid("supply at most one of meters_per_px or scale_points"))
+    }
+    if mpp is .Some(v) {
+        let x = match sm_json_f64(v) {
+            .Some(x) => x,
+            .None => return .Err(sm_tex_invalid("expected positive finite meters_per_px")),
+        }
+        if !(x > 0.0f64) {
+            return .Err(sm_tex_invalid("expected positive finite meters_per_px"))
+        }
+        return .Ok(.Some(x))
+    }
+    if sp is .Some(v) {
+        let av = match ba_commands.jv.get(v, "a") {
+            .Some(x) => x,
+            .None => return .Err(sm_tex_invalid("missing scale_points.a")),
+        }
+        let bv = match ba_commands.jv.get(v, "b") {
+            .Some(x) => x,
+            .None => return .Err(sm_tex_invalid("missing scale_points.b")),
+        }
+        let al = match sm_json_list(av) {
+            .Some(x) => x,
+            .None => return .Err(sm_tex_invalid("scale_points.a must be [x, y]")),
+        }
+        let bl = match sm_json_list(bv) {
+            .Some(x) => x,
+            .None => return .Err(sm_tex_invalid("scale_points.b must be [x, y]")),
+        }
+        if al.len() != 2u64 || bl.len() != 2u64 {
+            return .Err(sm_tex_invalid("scale_points a and b must be [x, y]"))
+        }
+        let ax = match sm_json_f64(al[0]) { .Some(x) => x, .None => return .Err(sm_tex_invalid("scale_points coordinates must be finite")) }
+        let ay = match sm_json_f64(al[1]) { .Some(x) => x, .None => return .Err(sm_tex_invalid("scale_points coordinates must be finite")) }
+        let bx = match sm_json_f64(bl[0]) { .Some(x) => x, .None => return .Err(sm_tex_invalid("scale_points coordinates must be finite")) }
+        let by = match sm_json_f64(bl[1]) { .Some(x) => x, .None => return .Err(sm_tex_invalid("scale_points coordinates must be finite")) }
+        let mv = match ba_commands.jv.get(v, "meters") {
+            .Some(x) => match sm_json_f64(x) { .Some(z) => z, .None => return .Err(sm_tex_invalid("expected positive scale_points.meters")) },
+            .None => return .Err(sm_tex_invalid("expected positive scale_points.meters")),
+        }
+        if !(mv > 0.0f64) {
+            return .Err(sm_tex_invalid("expected positive scale_points.meters"))
+        }
+        let dx = bx - ax
+        let dy = by - ay
+        let dist = std.f64.sqrt(dx * dx + dy * dy)
+        if !std.f64.is_finite(dist) || dist <= 1.0e-6f64 {
+            return .Err(sm_tex_invalid("scale_points a and b must be distinct finite points"))
+        }
+        let scale = mv / dist
+        if !std.f64.is_finite(scale) || scale <= 0.0f64 {
+            return .Err(sm_tex_invalid("scale_points physical scale out of finite range"))
+        }
+        return .Ok(.Some(scale))
+    }
+    .Ok(.None)
+}
+
+priv fn sm_tex_meta_f64(mut meta: std.json.Value, key: str, val: f64) {
+    ba_commands.jv.set(mut meta, key, ba_commands.jv.f64_v(val))
+}
+
+priv fn sm_tex_meta_u8(mut meta: std.json.Value, key: str, val: u8) {
+    ba_commands.jv.set(mut meta, key, ba_commands.jv.u64_v(val.to_u64()))
+}
+
+priv fn sm_tex_extract_delight(req: ba_commands.svc.types.TextureOpReq, is_extract: bool) -> Result<ba_commands.svc.types.TextureOpResp, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let pview = req.primary_bytes.view_of()
+    let dec_r: Result<ba_imaging.texture.Decoded, ba_imaging.Error> = try ba_imaging.texture.decode_oriented(pview)
+    let decoded = match dec_r {
+        .Ok(v) => v,
+        .Err(e) => return .Err(sm_tex_invalid(e.message)),
+    }
+    let src_w = decoded.image.width
+    let src_h = decoded.image.height
+    let orientation = decoded.exif_orientation
+    let lighting = sm_tex_lighting(req.params, !is_extract)
+    let tileable = ba_commands.jv.bool_or(req.params, "tileable", false)
+    let meta = ba_commands.jv.obj()
+    sm_tex_meta_u8(mut meta, "exif_orientation", orientation)
+    ba_commands.jv.set(mut meta, "source_size", ba_commands.jv.u32_list_v([src_w, src_h]))
+    let img = decoded.image
+    let out_img = if is_extract {
+        let box_opt = ba_commands.jv.get(req.params, "box")
+        let quad_opt = ba_commands.jv.get(req.params, "quad")
+        let rg: ba_imaging.texture.Region = if box_opt is .Some(bv) && quad_opt is .None {
+            let lst = match sm_json_list(bv) {
+                .Some(v) => v,
+                .None => return .Err(sm_tex_invalid("box must be [x0, y0, x1, y1]")),
+            }
+            if lst.len() != 4u64 {
+                return .Err(sm_tex_invalid("box must be [x0, y0, x1, y1]"))
+            }
+            let x0 = match sm_json_f64(lst[0]) { .Some(v) => v, .None => return .Err(sm_tex_invalid("expected a number for box[0]")) }
+            let y0 = match sm_json_f64(lst[1]) { .Some(v) => v, .None => return .Err(sm_tex_invalid("expected a number for box[1]")) }
+            let x1 = match sm_json_f64(lst[2]) { .Some(v) => v, .None => return .Err(sm_tex_invalid("expected a number for box[2]")) }
+            let y1 = match sm_json_f64(lst[3]) { .Some(v) => v, .None => return .Err(sm_tex_invalid("expected a number for box[3]")) }
+            ba_imaging.texture.Region.Box([x0, y0, x1, y1])
+        } else if box_opt is .None && quad_opt is .Some(qv) {
+            let lst = match sm_json_list(qv) {
+                .Some(v) => v,
+                .None => return .Err(sm_tex_invalid("quad must be 8 numbers")),
+            }
+            if lst.len() != 8u64 {
+                return .Err(sm_tex_invalid("quad must be 8 numbers"))
+            }
+            let vals: [f64; 8] = [0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            let vi = 0u64
+            while vi < 8u64 {
+                vals[vi] = match sm_json_f64(lst[vi]) { .Some(v) => v, .None => return .Err(sm_tex_invalid("quad coordinates must be finite numbers")) }
+                vi += 1u64
+            }
+            ba_imaging.texture.Region.Quad([[vals[0], vals[1]], [vals[2], vals[3]], [vals[4], vals[5]], [vals[6], vals[7]]])
+        } else {
+            return .Err(sm_tex_invalid("supply exactly one box or quad"))
+        }
+        let sz = sm_tex_size(req.params)?
+        let size = sz.0
+        let explicit = sz.1
+        let keep_aspect = ba_commands.jv.bool_or(req.params, "keep_aspect", false)
+        if keep_aspect && explicit {
+            return .Err(sm_tex_invalid("keep_aspect cannot be combined with explicit [w, h] size"))
+        }
+        let period = sm_tex_period(req.params, tileable)?
+        let scale = sm_tex_scale(req.params)?
+        let ex_r: Result<(ba_imaging.RgbaImage, ba_imaging.texture.ExtractMetrics), ba_imaging.Error> = try ba_imaging.texture.extract_region(img, rg, size, keep_aspect)
+        let ex = match ex_r {
+            .Ok(v) => v,
+            .Err(e) => return .Err(sm_tex_invalid(e.message)),
+        }
+        let extracted = ex.0
+        let metrics = ex.1
+        if tileable {
+            let vp: Result<(), ba_imaging.Error> = try ba_imaging.texture.validate_period(period, (extracted.width, extracted.height))
+            match vp {
+                .Ok(_) => {}
+                .Err(e) => return .Err(sm_tex_invalid(e.message)),
+            }
+        }
+        let eimg = extracted
+        if lighting is .Some(settings) {
+            ba_imaging.texture.delight(mut eimg, settings)
+        }
+        let span: [f64; 2] = if tileable {
+            let quilt = ba_imaging.texture.tile_with(mut eimg, period)
+            sm_tex_meta_f64(mut meta, "seam_mae", quilt.seam_mae)
+            quilt.span_scale
+        } else {
+            [1.0f64, 1.0f64]
+        }
+        let mean = ba_imaging.texture.mean_srgb(eimg)
+        ba_commands.jv.set(mut meta, "mean_srgb", ba_commands.jv.f64_list_v([mean[0], mean[1], mean[2]]))
+        ba_commands.jv.set(mut meta, "source_px_per_texel", ba_commands.jv.f64_list_v([
+            metrics.source_px_per_texel[0] * span[0],
+            metrics.source_px_per_texel[1] * span[1],
+        ]))
+        if scale is .Some(sc) {
+            let mx = metrics.source_span[0] * span[0] * sc
+            let my = metrics.source_span[1] * span[1] * sc
+            if !std.f64.is_finite(mx) || !std.f64.is_finite(my) || !(mx > 0.0f64) || !(my > 0.0f64) {
+                return .Err(sm_tex_invalid("tile_size_m out of finite positive range"))
+            }
+            ba_commands.jv.set(mut meta, "tile_size_m", ba_commands.jv.f64_list_v([mx, my]))
+        }
+        eimg
+    } else {
+        let dimg = img
+        if lighting is .Some(settings) {
+            ba_imaging.texture.delight(mut dimg, settings)
+        }
+        dimg
+    }
+    let out_w = out_img.width
+    let out_h = out_img.height
+    ba_commands.jv.set(mut meta, "size", ba_commands.jv.u32_list_v([out_w, out_h]))
+    let pbr = ba_commands.jv.bool_or(req.params, "pbr", false)
+    let maps_r: Result<Vec<(str, Vec<u8>)>, ba_imaging.Error> = try ba_imaging.texture.png_maps(out_img, .None, pbr, tileable)
+    let maps = match maps_r {
+        .Ok(v) => v,
+        .Err(e) => return .Err(sm_tex_invalid(e.message)),
+    }
+    let resp_maps = Vec.with_capacity<(str, Vec<u8>)>(maps.len())
+    let mi = 0u64
+    while mi < maps.len() {
+        resp_maps.push((maps[mi].0.clone(), maps[mi].1.clone()))
+        mi += 1u64
+    }
+    let kind = if is_extract { "extract" } else { "delight" }
+    ba_commands.jv.set(mut meta, "kind", ba_commands.jv.str_v(kind))
+    .Ok(ba_commands.svc.types.TextureOpResp { maps: resp_maps, meta: meta })
+}
+
+priv fn sm_tex_project(req: ba_commands.svc.types.TextureOpReq) -> Result<ba_commands.svc.types.TextureOpResp, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let mesh_raw = ba_commands.jv.str_or(req.params, "mesh", "")
+    let views_raw = ba_commands.jv.str_or(req.params, "views", "")
+    let mask_raw = ba_commands.jv.str_or(req.params, "mask", "")
+    let material_opt = ba_commands.jv.str_at(req.params, "material")
+    let ext = if ba_imaging.path_ext(mesh_raw) is .Some(e) { e } else { "" }
+    let primary = req.primary_bytes.view_of()
+    let extras = req.extra_inputs
+    let mesh_r: Result<ba_imaging.texture.Mesh, ba_imaging.Error> = try ba_imaging.texture.Mesh.from_bytes(ext, primary, material_opt, { p => sm_tex_read_extra(extras.view_of(), views_raw.clone(), mask_raw.clone(), p) })
+    let mesh = match mesh_r {
+        .Ok(v) => v,
+        .Err(e) => return .Err(sm_tex_invalid(e.message)),
+    }
+    let size = ba_commands.jv.u32_or(req.params, "size", 2048u32)
+    let gutter = ba_commands.jv.u32_or(req.params, "gutter", 12u32)
+    let lighting = sm_tex_lighting(req.params, false)
+    let ty = ba_commands.jv.bool_or(req.params, "tileable", false)
+    let pbr = ba_commands.jv.bool_or(req.params, "pbr", false)
+    let mask_opt: Option<str> = if mask_raw.len() > 0u64 { .Some(mask_raw.clone()) } else { .None }
+    let proj_r: Result<ba_imaging.texture.Projection, ba_imaging.Error> = try ba_imaging.texture.project_with(
+        mesh,
+        views_raw.clone(),
+        size,
+        mask_opt,
+        lighting,
+        gutter,
+        { p => sm_tex_read_extra(extras.view_of(), views_raw.clone(), mask_raw.clone(), p) },
+    )
+    let proj = match proj_r {
+        .Ok(v) => v,
+        .Err(e) => return .Err(sm_tex_invalid(e.message)),
+    }
+    let meta = ba_commands.jv.obj()
+    sm_tex_meta_f64(mut meta, "coverage_pct", proj.coverage_pct)
+    if proj.seam_mae is .Some(v) {
+        sm_tex_meta_f64(mut meta, "seam_mae", v)
+    }
+    let img = proj.albedo
+    let out_w = img.width
+    let out_h = img.height
+    ba_commands.jv.set(mut meta, "size", ba_commands.jv.u32_list_v([out_w, out_h]))
+    let maps_r: Result<Vec<(str, Vec<u8>)>, ba_imaging.Error> = try ba_imaging.texture.png_maps(img, .Some(proj.coverage), pbr, ty)
+    let maps = match maps_r {
+        .Ok(v) => v,
+        .Err(e) => return .Err(sm_tex_invalid(e.message)),
+    }
+    let resp_maps = Vec.with_capacity<(str, Vec<u8>)>(maps.len())
+    let mi = 0u64
+    while mi < maps.len() {
+        resp_maps.push((maps[mi].0.clone(), maps[mi].1.clone()))
+        mi += 1u64
+    }
+    ba_commands.jv.set(mut meta, "kind", ba_commands.jv.str_v("project"))
+    .Ok(ba_commands.svc.types.TextureOpResp { maps: resp_maps, meta: meta })
+}
+
+pub layer ImagingSvcLive: ba_commands.svc.media.ImagingSvc needs { std.sys.Fs } {
+    fn decode_rgba8(bytes: [u8]) -> Result<ba_commands.codec.img.Rgba8, str> {
+        sm_decode_rgba8(bytes)
+    }
+
+    fn decode_f32(bytes: [u8]) -> Result<ba_commands.codec.img.RgbaF32, str> {
+        sm_decode_f32_bytes(bytes)
+    }
+
+    fn encode_png(img: ba_commands.codec.img.Rgba8, level: u8) -> Result<Vec<u8>, str> {
+        sm_png_encode(img, level)
+    }
+
+    fn encode_exr(img: ba_commands.codec.img.RgbaF32, half: bool, zip: bool) -> Result<Vec<u8>, str> {
+        sm_exr_single_encode(img, half, zip)
+    }
+
+    fn encode_exr_multilayer(exr: ba_commands.codec.img.ExrImage, zip: bool) -> Result<Vec<u8>, str> {
+        sm_exr_multilayer_encode(exr, zip)
+    }
+
+    fn encode_format(img: ba_commands.codec.img.Rgba8, fmt: str) -> Result<Vec<u8>, str> {
+        sm_encode_format_str(img, fmt)
+    }
+
+    fn resize_rgba8(img: ba_commands.codec.img.Rgba8, w: u32, h: u32, filter: ba_commands.codec.img.Filter) -> Result<ba_commands.codec.img.Rgba8, str> {
+        sm_resize_rgba8(img, w, h, filter)
+    }
+
+    fn resize_bytes(bytes: [u8], w: u32, h: u32, filter: ba_commands.codec.img.Filter, fmt: str) -> Result<Vec<u8>, str> {
+        let dec = sm_decode_rgba8(bytes)
+        let img = match dec {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let res = sm_resize_rgba8(img, w, h, filter)
+        let out = match res {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        sm_encode_format_str(out, fmt)
+    }
+
+    fn stats_rgba8(img: ba_commands.codec.img.Rgba8) -> ba_commands.codec.img.ImageStats {
+        sm_stats_rgba8(img)
+    }
+
+    fn stats_f32(img: ba_commands.codec.img.RgbaF32) -> ba_commands.codec.img.ImageStats {
+        sm_stats_f32(img)
+    }
+
+    fn diff_rgba8(a: ba_commands.codec.img.Rgba8, b: ba_commands.codec.img.Rgba8, threshold: f64) -> Result<ba_commands.codec.img.DiffStats, str> {
+        sm_diff_rgba8(a, b, threshold)
+    }
+
+    fn diff_heatmap(a: ba_commands.codec.img.Rgba8, b: ba_commands.codec.img.Rgba8, gain: f64) -> Result<ba_commands.codec.img.Rgba8, str> {
+        sm_diff_heatmap(a, b, gain)
+    }
+
+    fn compose_sheet(tiles: [ba_commands.codec.img.TileInput], layout: ba_commands.codec.img.SheetLayout) -> Result<ba_commands.codec.img.ComposedSheet, str> {
+        sm_compose_sheet(tiles, layout)
+    }
+
+    fn apply_display_view(img: ba_commands.codec.img.RgbaF32, dv: ba_commands.svc.types.DisplayView) -> ba_commands.codec.img.Rgba8 {
+        sm_apply_display_view(img, dv)
+    }
+
+    fn align_images(a: ba_commands.codec.img.Rgba8, b: ba_commands.codec.img.Rgba8) -> ba_commands.svc.types.AlignResult {
+        sm_align_images(a, b)
+    }
+
+    fn texture_op(req: ba_commands.svc.types.TextureOpReq) -> Result<ba_commands.svc.types.TextureOpResp, ba_protocol.CommandError> {
+        match req.kind {
+            .Delight => sm_tex_extract_delight(req, false),
+            .Extract => sm_tex_extract_delight(req, true),
+            .Project => sm_tex_project(req),
+        }
+    }
+}
+
+// ===========================================================================
+// EditSvcLive
+// ===========================================================================
+
+priv struct sm_LeaseEntry {
+    key: str
+    path: str
+    info: ba_commands.svc.types.EditLease
+    kernel: Option<ba_edit.lineage.EditLease>
+}
+
+priv struct sm_LeaseTable {
+    entries: Vec<sm_LeaseEntry>
+}
+
+priv fn sm_edit_err_state(msg: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_state_hint(msg, "Release the existing lease or acquire with its owner identity.")
+}
+
+priv fn sm_edit_err_internal(msg: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_internal("Edit source: ${msg}")
+}
+
+priv fn sm_scene_find(path: str) -> Result<Option<ba_edit.lineage.Scene>, ba_protocol.CommandError> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } {
+    let r: Result<Option<ba_edit.lineage.Scene>, ba_edit.Error> = try ba_edit.lineage.Scene.find(path)
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(sm_edit_err_internal(e.message)),
+    }
+}
+
+priv fn sm_lease_load() -> sm_LeaseTable needs { HostOs } {
+    let cur = slot_take<sm_LeaseTable>(SLOT_EDIT_LEASES)
+    match cur {
+        .Some(t) => t,
+        .None => sm_LeaseTable { entries: Vec.new<sm_LeaseEntry>() },
+    }
+}
+
+priv fn sm_lease_store(move t: sm_LeaseTable) needs { HostOs } {
+    let _ = slot_put<sm_LeaseTable>(SLOT_EDIT_LEASES, move t)
+}
+
+priv fn sm_lease_find(path: str) -> Option<sm_LeaseEntry> needs { HostOs } {
+    let t = sm_lease_load()
+    let found: Option<sm_LeaseEntry> = .None
+    let i = 0u64
+    while i < t.entries.len() {
+        let e = t.entries[i]
+        if e.key == path || e.path == path {
+            found = .Some(e.clone())
+        }
+        i += 1u64
+    }
+    sm_lease_store(move t)
+    found
+}
+
+priv fn sm_lease_insert(move entry: sm_LeaseEntry) needs { HostOs } {
+    let t = sm_lease_load()
+    let kept = Vec.with_capacity<sm_LeaseEntry>(t.entries.len() + 1u64)
+    let i = 0u64
+    while i < t.entries.len() {
+        let e = t.entries[i]
+        if e.key == entry.key && e.info.owner == entry.info.owner {
+            // replaced below
+        } else {
+            kept.push(e.clone())
+        }
+        i += 1u64
+    }
+    kept.push(move entry)
+    sm_lease_store(sm_LeaseTable { entries: kept })
+}
+
+priv fn sm_lease_remove(path: str, id: str, owner: str) -> Option<sm_LeaseEntry> needs { HostOs } {
+    let t = sm_lease_load()
+    let kept = Vec.with_capacity<sm_LeaseEntry>(t.entries.len())
+    let found: Option<sm_LeaseEntry> = .None
+    let i = 0u64
+    while i < t.entries.len() {
+        let e = t.entries[i]
+        let match_path = e.key == path || e.path == path
+        let match_owner = e.info.owner == owner
+        let match_id = id.len() == 0u64 || e.info.id == id
+        if found is .None && match_path && match_owner && match_id {
+            found = .Some(e.clone())
+        } else {
+            kept.push(e.clone())
+        }
+        i += 1u64
+    }
+    sm_lease_store(sm_LeaseTable { entries: kept })
+    found
+}
+
+priv fn sm_lease_info_of(path: str, scene_path: str, owner: str, read_only: bool) -> ba_commands.svc.types.EditLease needs { ba_edit.EditOs } {
+    let now = ba_edit.os_unix_ms()
+    let seed = ba_commands.jv.fnv1a64_str(0u64, "${path}:${owner}:${now}")
+    let id = "lease-${ba_commands.jv.fmt_u64_pad(seed, 16u64)}"
+    ba_commands.svc.types.EditLease {
+        id: id,
+        path: path.clone(),
+        owner: owner.clone(),
+        acquired_at: now,
+        read_only: read_only,
+    }
+}
+
+priv fn sm_edit_check_lineage(path: str) -> Result<ba_commands.svc.types.LineageStatus, ba_protocol.CommandError> needs { HostOs, std.sys.Fs, ba_edit.EditOs, std.sys.Env } {
+    let found = sm_scene_find(path)?
+    let scene = match found {
+        .Some(s) => s,
+        .None => {
+            return .Ok(ba_commands.svc.types.LineageStatus {
+                managed: false,
+                read_only: false,
+                stale_path: .None,
+                source_path: .None,
+                source_hash: "",
+                lease: .None,
+            })
+        },
+    }
+    let rep_r: Result<std.json.Value, ba_edit.Error> = try scene.check(.None, .None)
+    let report = match rep_r {
+        .Ok(v) => v,
+        .Err(e) => return .Err(sm_edit_err_internal(e.message)),
+    }
+    let canonical = ba_commands.jv.str_at(report, "canonical_path")
+    let blake = ba_commands.jv.str_or(report, "blake3", "")
+    let stale_opt: Option<str> = .None
+    match ba_commands.jv.get(report, "stale_scene") {
+        .Some(st) => {
+            if ba_commands.jv.str_at(st, "canonical") is .Some(c) {
+                stale_opt = .Some(c)
+            }
+        },
+        .None => {}
+    }
+    let read_only = ba_commands.jv.bool_or(report, "read_only", false) || stale_opt is .Some(_)
+    let source_path: Option<str> = if canonical is .Some(c) { canonical } else { .Some(scene.path()) }
+    let lease_opt: Option<ba_commands.svc.types.EditLease> = .None
+    let entry = sm_lease_find(path)
+    match entry {
+        .Some(e) => { lease_opt = .Some(e.info.clone()) },
+        .None => {}
+    }
+    .Ok(ba_commands.svc.types.LineageStatus {
+        managed: true,
+        read_only: read_only,
+        stale_path: stale_opt,
+        source_path: source_path,
+        source_hash: blake,
+        lease: lease_opt,
+    })
+}
+
+priv fn sm_edit_acquire_lease(path: str, owner: str, read_only: bool) -> Result<Option<ba_commands.svc.types.EditLease>, ba_protocol.CommandError> needs { HostOs, std.sys.Fs, ba_edit.EditOs, std.sys.Env } {
+    let found = sm_scene_find(path)?
+    let scene = match found {
+        .Some(s) => s,
+        .None => return .Ok(.None),
+    }
+    let existing = sm_lease_find(path)
+    if existing is .Some(en) {
+        if en.info.owner == owner {
+            if read_only || en.kernel is .Some(_) {
+                return .Ok(.Some(en.info.clone()))
+            }
+        }
+    }
+    let cur: Option<ba_edit.lineage.EditLease> = .None
+    let chk_r: Result<(std.json.Value, Option<ba_edit.lineage.EditLease>), ba_edit.Error> = try scene.checkout(owner, mut cur, read_only)
+    let pair = match chk_r {
+        .Ok(v) => v,
+        .Err(e) => return .Err(sm_edit_err_state(e.message)),
+    }
+    let report = pair.0
+    let kernel_opt = pair.1
+    let eff_ro = read_only || ba_commands.jv.bool_or(report, "read_only", false) || ba_commands.jv.get(report, "stale_scene") is .Some(_)
+    if kernel_opt is .None {
+        let info = sm_lease_info_of(path, scene.path(), owner, eff_ro)
+        return .Ok(.Some(info))
+    }
+    let kernel = match kernel_opt {
+        .Some(k) => k,
+        .None => {
+            let info = sm_lease_info_of(path, scene.path(), owner, eff_ro)
+            return .Ok(.Some(info))
+        },
+    }
+    let info = sm_lease_info_of(path, scene.path(), owner, false)
+    let entry = sm_LeaseEntry { key: path.clone(), path: scene.path(), info: info.clone(), kernel: .Some(kernel) }
+    sm_lease_insert(move entry)
+    .Ok(.Some(info))
+}
+
+priv fn sm_edit_release_lease(lease: ba_commands.svc.types.EditLease) needs { HostOs, ba_edit.EditOs } {
+    let found = sm_lease_remove(lease.path, lease.id, lease.owner)
+    match found {
+        .Some(e) => {
+            match move e.kernel {
+                .Some(k) => {
+                    k.release()
+                },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+}
+
+priv fn sm_edit_record_save(path: str, source_hash: str) -> Result<(), ba_protocol.CommandError> needs { HostOs, std.sys.Fs, ba_edit.EditOs, std.sys.Env } {
+    let found = sm_scene_find(path)?
+    let scene = match found {
+        .Some(s) => s,
+        .None => return .Ok(()),
+    }
+    let bytes_r: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    let bytes = match bytes_r {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_commands.jv.err_io("read", path, e)),
+    }
+    let actual = ba_edit.blake3_hex(bytes.view_of())
+    let r: Result<(), ba_edit.Error> = try scene.rendered(ba_edit.lineage.Inputs.default(), actual)
+    match r {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(sm_edit_err_internal(e.message)),
+    }
+}
+
+priv fn sm_edit_encode_rate(fps: f64) -> Result<ba_edit.time.Rate, ba_protocol.CommandError> {
+    if !std.f64.is_finite(fps) || fps <= 0.0f64 {
+        return .Err(ba_commands.jv.err_val("fps must be positive and finite"))
+    }
+    let ntsc: Option<[u32; 2]> = if std.f64.abs(fps - 23.976f64) < 0.001f64 {
+        .Some([24000u32, 1001u32])
+    } else if std.f64.abs(fps - 29.97f64) < 0.001f64 {
+        .Some([30000u32, 1001u32])
+    } else if std.f64.abs(fps - 59.94f64) < 0.001f64 {
+        .Some([60000u32, 1001u32])
+    } else {
+        .None
+    }
+    if ntsc is .Some(p) {
+        let r: Result<ba_edit.time.Rate, ba_edit.Error> = try ba_edit.time.Rate.new(p[0], p[1])
+        match r {
+            .Ok(v) => return .Ok(v),
+            .Err(e) => return .Err(ba_commands.jv.err_val(e.message)),
+        }
+    }
+    let scaled = std.f64.round(fps * 1000.0f64)
+    if scaled < 1.0f64 || scaled > 4294967295.0f64 {
+        return .Err(ba_commands.jv.err_val("fps is out of range"))
+    }
+    let r: Result<ba_edit.time.Rate, ba_edit.Error> = try ba_edit.time.Rate.new(scaled.to_u32(), 1000u32)
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(ba_commands.jv.err_val(e.message)),
+    }
+}
+
+pub layer EditSvcLive: ba_commands.svc.media.EditSvc needs { HostOs, std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+    fn check_lineage(path: str) -> Result<ba_commands.svc.types.LineageStatus, ba_protocol.CommandError> {
+        sm_edit_check_lineage(path)
+    }
+
+    fn acquire_lease(path: str, owner: str, read_only: bool) -> Result<Option<ba_commands.svc.types.EditLease>, ba_protocol.CommandError> {
+        sm_edit_acquire_lease(path, owner, read_only)
+    }
+
+    fn release_lease(lease: ba_commands.svc.types.EditLease) -> () {
+        sm_edit_release_lease(lease)
+    }
+
+    fn record_save(path: str, source_hash: str) -> Result<(), ba_protocol.CommandError> {
+        sm_edit_record_save(path, source_hash)
+    }
+
+    fn encode_mp4(req: ba_commands.svc.types.EncodeMp4Req) -> Result<ba_commands.svc.types.EncodeMp4Resp, ba_protocol.CommandError> {
+        if req.frame_paths.len() == 0u64 {
+            return .Err(ba_commands.jv.err_val("frames must not be empty"))
+        }
+        if !std.f64.is_finite(req.fps) || req.fps <= 0.0f64 {
+            return .Err(ba_commands.jv.err_val("fps must be positive and finite"))
+        }
+        if req.width == 0u32 || req.height == 0u32 {
+            return .Err(ba_commands.jv.err_val("output width and height must be positive"))
+        }
+        if req.codec == "" {
+            return .Err(ba_commands.jv.err_val("codec must not be empty"))
+        }
+        let nf = req.frame_paths.len()
+        let fi = 0u64
+        while fi < nf {
+            if !ba_commands.path.is_file(req.frame_paths[fi]) {
+                return .Err(ba_commands.jv.err_not_found("frame file not found: ${req.frame_paths[fi]}"))
+            }
+            fi += 1u64
+        }
+        if req.audio_path is .Some(ap) {
+            if !ba_commands.path.is_file(ap) {
+                return .Err(ba_commands.jv.err_not_found("audio file not found: ${ap}"))
+            }
+        }
+        let rate = sm_edit_encode_rate(req.fps)?
+        let codec_l = ba_commands.jv.lower(req.codec)
+        let preset: ba_edit.codec.EncodePreset = if codec_l == "prores" || codec_l == "prores422hq" || codec_l == "mov" {
+            ba_edit.codec.EncodePreset.ProRes
+        } else if codec_l == "master" {
+            ba_edit.codec.EncodePreset.Master
+        } else if codec_l == "social" || codec_l == "web" {
+            ba_edit.codec.EncodePreset.Social
+        } else if codec_l == "h264" || codec_l == "libx264" || codec_l == "avc" || codec_l == "mp4" || codec_l == "preview" || codec_l == "draft" {
+            ba_edit.codec.EncodePreset.Preview
+        } else {
+            return .Err(ba_commands.jv.err_val("unsupported MP4 codec: ${req.codec}"))
+        }
+        let crf_opt: Option<u8> = if req.crf == 0u32 {
+            .None
+        } else if req.crf <= 51u32 {
+            .Some(req.crf.to_u8())
+        } else {
+            return .Err(ba_commands.jv.err_val("CRF must be in 1..=51, got ${req.crf}"))
+        }
+        let tracks = Vec.new<ba_edit.codec.AudioTrack>()
+        if req.audio_path is .Some(ap) {
+            tracks.push(ba_edit.codec.AudioTrack { path: ap.clone(), start_seconds: 0.0f64, gain_db: 0.0f32 })
+        }
+        let opts = ba_edit.codec.SequenceEncodeOptions {
+            rate: rate,
+            preset: preset,
+            crf_override: crf_opt,
+            audio_tracks: tracks,
+        }
+        let enc_r: Result<(), ba_edit.Error> = try ba_edit.codec.encode_frame_paths(req.frame_paths.view_of(), opts, req.out_path.clone())
+        match enc_r {
+            .Ok(_) => {}
+            .Err(e) => return .Err(ba_commands.jv.err_blender_hint("encode_mp4: ${e.message}", "Check that the output path is writable and media codecs are installed.")),
+        }
+        let bytes_len = 0u64
+        match ba_commands.path.stat_follow(req.out_path) {
+            .Ok(st) => { bytes_len = st.len },
+            .Err(_) => {}
+        }
+        .Ok(ba_commands.svc.types.EncodeMp4Resp {
+            path: req.out_path.clone(),
+            bytes: bytes_len,
+            frames: nf,
+            duration_s: nf.to_f64() / req.fps,
+            codec: req.codec.clone(),
+        })
+    }
+
+    fn probe_audio(path: str) -> Result<(f64, u32, u32), ba_protocol.CommandError> {
+        let bytes_r: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+        let bytes = match bytes_r {
+            .Ok(v) => v,
+            .Err(e) => return .Err(ba_commands.jv.err_io("read", path, e)),
+        }
+        let h_r: Result<ba_edit.WavHeader, ba_edit.Error> = try ba_edit.wav_probe_header(bytes.view_of())
+        let h = match h_r {
+            .Ok(v) => v,
+            .Err(e) => return .Err(ba_commands.jv.err_val("invalid WAV file: ${e.message}")),
+        }
+        if h.sample_rate == 0u32 {
+            return .Err(ba_commands.jv.err_val("invalid WAV file: WAV has zero sample rate"))
+        }
+        .Ok((h.frames.to_f64() / h.sample_rate.to_f64(), h.sample_rate, h.channels))
+    }
+}
+
+// ===========================================================================
+// AssetCodecSvcLive
+// ===========================================================================
+
+priv struct sm_FbxTargetNode {
+    target: ba_commands.assets.model.Target
+    node: ufbx_write.Node
+}
+
+priv struct sm_FbxBoneNode {
+    skin: u64
+    joint: u64
+    node: ufbx_write.Node
+    world_yup: ba_commands.math.Mat4
+}
+
+priv struct sm_FbxMorphChan {
+    mesh: u64
+    target: u64
+    chan: ufbx_write.BlendChannel
+}
+
+priv struct sm_FbxVideo {
+    video: ufbx_write.Video
+    file: str
+}
+
+priv fn sm_fbx_err(msg: str) -> ufbx_write.FbxError {
+    ufbx_write.FbxError.new(msg)
+}
+
+priv fn sm_fbx_target_eq(a: ba_commands.assets.model.Target, b: ba_commands.assets.model.Target) -> bool {
+    match a {
+        .Mesh { index: ia } => {
+            match b {
+                .Mesh { index: ib } => ia == ib,
+                _ => false,
+            }
+        },
+        .Camera { index: ia } => {
+            match b {
+                .Camera { index: ib } => ia == ib,
+                _ => false,
+            }
+        },
+        .Light { index: ia } => {
+            match b {
+                .Light { index: ib } => ia == ib,
+                _ => false,
+            }
+        },
+    }
+}
+
+priv fn sm_fbx_find_target_node(nodes: [sm_FbxTargetNode], t: ba_commands.assets.model.Target) -> Option<ufbx_write.Node> {
+    let i = 0u64
+    while i < nodes.len() {
+        if sm_fbx_target_eq(nodes[i].target, t) {
+            return .Some(nodes[i].node)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sm_fbx_find_bone_entry(bones: [sm_FbxBoneNode], skin: u64, joint: u64) -> Option<sm_FbxBoneNode> {
+    let i = 0u64
+    while i < bones.len() {
+        if bones[i].skin == skin && bones[i].joint == joint {
+            return .Some(bones[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sm_fbx_find_bone_node(bones: [sm_FbxBoneNode], skin: u64, joint: u64) -> Option<ufbx_write.Node> {
+    match sm_fbx_find_bone_entry(bones, skin, joint) {
+        .Some(b) => .Some(b.node),
+        .None => .None,
+    }
+}
+
+priv fn sm_fbx_find_morph_chan(chans: [sm_FbxMorphChan], mesh: u64, target: u64) -> Option<ufbx_write.BlendChannel> {
+    let i = 0u64
+    while i < chans.len() {
+        if chans[i].mesh == mesh && chans[i].target == target {
+            return .Some(chans[i].chan)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sm_fbx_phong(mut fbx: ufbx_write.Scene, material: ba_commands.assets.model.Material) -> ufbx_write.Material fails { ufbx_write.FbxError } {
+    let handle = fbx.create_material(ufbx_write.MaterialType.FbxPhong, material.name.clone())
+    let id = handle.id
+    let r = material.base_color[0].to_f64()
+    let g = material.base_color[1].to_f64()
+    let b = material.base_color[2].to_f64()
+    let a = material.base_color[3].to_f64()
+    let er = material.emissive[0].to_f64()
+    let eg = material.emissive[1].to_f64()
+    let eb = material.emissive[2].to_f64()
+    let color = ufbx_write.Vec3.new(r, g, b)
+    let white = ufbx_write.Vec3.new(1.0, 1.0, 1.0)
+    fbx.set_vec3(id, "DiffuseColor", color)?
+    fbx.set_real(id, "DiffuseFactor", 1.0)?
+    fbx.set_vec3(id, "EmissiveColor", ufbx_write.Vec3.new(er, eg, eb))?
+    fbx.set_real(id, "EmissiveFactor", 1.0)?
+    fbx.set_vec3(id, "TransparentColor", white)?
+    fbx.set_real(id, "TransparencyFactor", 1.0 - a)?
+    fbx.add_real(id, "Opacity", ufbx_write.PropType.Number, a)?
+    let shininess = std.f64.pow((1.0 - material.roughness.to_f64()) * 10.0, 2.0)
+    fbx.add_real(id, "Shininess", ufbx_write.PropType.Number, shininess)?
+    fbx.set_real(id, "ShininessExponent", shininess)?
+    fbx.set_vec3(id, "ReflectionColor", color)?
+    fbx.set_real(id, "ReflectionFactor", material.metallic.to_f64())?
+    handle
+}
+
+priv fn sm_fbx_y_up(m: ba_commands.math.Mat4) -> ba_commands.math.Mat4 {
+    ba_commands.assets.model.z_up_to_y_up().mul(m)
+}
+
+priv fn sm_fbx_pose(m: ba_commands.math.Mat4) -> Option<[ufbx_write.Vec3; 3]> {
+    let d = ba_commands.math.Mat4.decompose(m)
+    let t = d.0
+    let q = d.1
+    let s = d.2
+    if !(std.f64.is_finite(t.x) && std.f64.is_finite(t.y) && std.f64.is_finite(t.z)
+        && std.f64.is_finite(s.x) && std.f64.is_finite(s.y) && std.f64.is_finite(s.z)) {
+        return .None
+    }
+    let qn = ba_commands.math.Quat.norm(q)
+    if !(std.f64.is_finite(qn.w) && std.f64.is_finite(qn.x) && std.f64.is_finite(qn.y) && std.f64.is_finite(qn.z)) {
+        return .None
+    }
+    let e = ba_commands.math.Quat.to_euler(qn, "ZYX")
+    let rx = ba_commands.math.rad_to_deg(e.x)
+    let ry = ba_commands.math.rad_to_deg(e.y)
+    let rz = ba_commands.math.rad_to_deg(e.z)
+    if !(std.f64.is_finite(rx) && std.f64.is_finite(ry) && std.f64.is_finite(rz)) {
+        return .None
+    }
+    .Some([
+        ufbx_write.Vec3.new(t.x * 100.0, t.y * 100.0, t.z * 100.0),
+        ufbx_write.Vec3.new(rx, ry, rz),
+        ufbx_write.Vec3.new(s.x, s.y, s.z),
+    ])
+}
+
+priv fn sm_fbx_place(mut fbx: ufbx_write.Scene, node: ufbx_write.Node, m: ba_commands.math.Mat4) -> () fails { ufbx_write.FbxError } {
+    let p_opt = sm_fbx_pose(m)
+    let p = match p_opt {
+        .Some(v) => v,
+        .None => fail sm_fbx_err("an object has a non-finite transform"),
+    }
+    fbx.node_set_translation(node, p[0])
+    fbx.node_set_rotation(node, p[1])
+    fbx.node_set_scaling(node, p[2])
+}
+
+priv fn sm_fbx_camera_axes() -> ba_commands.math.Mat4 {
+    let q = ba_commands.math.Quat.from_axis_angle(ba_commands.math.Vec3.new(0.0f64, 1.0f64, 0.0f64), std.f64.PI * 0.5f64)
+    ba_commands.math.Mat4.from_trs(ba_commands.math.Vec3.zero(), q, ba_commands.math.Vec3.one())
+}
+
+priv fn sm_fbx_light_axes() -> ba_commands.math.Mat4 {
+    let q = ba_commands.math.Quat.from_axis_angle(ba_commands.math.Vec3.new(1.0f64, 0.0f64, 0.0f64), std.f64.PI * 0.5f64)
+    ba_commands.math.Mat4.from_trs(ba_commands.math.Vec3.zero(), q, ba_commands.math.Vec3.one())
+}
+
+priv fn sm_fbx_write_camera(mut fbx: ufbx_write.Scene, camera: ba_commands.assets.model.Camera) -> ufbx_write.Node fails { ufbx_write.FbxError } {
+    let node = fbx.create_node(camera.name.clone())
+    let base = ba_commands.assets.model.matrix(camera.transform)
+    let m = sm_fbx_y_up(base).mul(sm_fbx_camera_axes())
+    sm_fbx_place(mut fbx, node, m)?
+    let id = fbx.create_camera(node, camera.name.clone()).id
+    let mm_to_inch = 1.0f64 / 25.4f64
+    let film_w = 36.0f64
+    let film_h = 24.0f64
+    fbx.set_real(id, "FilmWidth", film_w * mm_to_inch)?
+    fbx.set_real(id, "FilmHeight", film_h * mm_to_inch)?
+    fbx.set_real(id, "FilmAspectRatio", film_w / film_h)?
+    fbx.set_int(id, "AspectRatioMode", 2i32)?
+    fbx.set_real(id, "AspectWidth", film_w)?
+    fbx.set_real(id, "AspectHeight", film_h)?
+    match camera.projection {
+        .Perspective { yfov } => {
+            let yf = yfov.to_f64()
+            let tangent = std.f64.tan(yf * 0.5f64)
+            let across = 2.0f64 * std.f64.atan(tangent * film_w / film_h)
+            fbx.set_int(id, "CameraProjectionType", 0i32)?
+            fbx.set_int(id, "ApertureMode", 3i32)?
+            fbx.set_real(id, "FocalLength", film_h * 0.5f64 / tangent)?
+            fbx.set_real(id, "FieldOfView", ba_commands.math.rad_to_deg(across))?
+            fbx.set_real(id, "FieldOfViewX", ba_commands.math.rad_to_deg(across))?
+            fbx.set_real(id, "FieldOfViewY", ba_commands.math.rad_to_deg(yf))?
+        },
+        .Orthographic { xmag, ymag } => {
+            let xm = if xmag >= ymag { xmag } else { ymag }
+            fbx.set_int(id, "CameraProjectionType", 1i32)?
+            fbx.set_real(id, "OrthoZoom", 2.0f64 * xm.to_f64())?
+        },
+    }
+    fbx.set_real(id, "NearPlane", camera.near.to_f64() * 100.0f64)?
+    if camera.far is .Some(fv) {
+        fbx.set_real(id, "FarPlane", fv.to_f64() * 100.0f64)?
+    }
+    node
+}
+
+priv fn sm_fbx_watts(light: ba_commands.assets.model.Light) -> f64 {
+    let is_sun = match light.kind { .Sun => true, _ => false }
+    let sphere = if is_sun { 1.0f64 } else { 4.0f64 * std.f64.PI }
+    light.intensity.to_f64() * sphere / 683.0f64
+}
+
+priv fn sm_fbx_write_light(mut fbx: ufbx_write.Scene, light: ba_commands.assets.model.Light) -> ufbx_write.Node fails { ufbx_write.FbxError } {
+    let node = fbx.create_node(light.name.clone())
+    let base = ba_commands.assets.model.matrix(light.transform)
+    let m = sm_fbx_y_up(base).mul(sm_fbx_light_axes())
+    sm_fbx_place(mut fbx, node, m)?
+    let handle = fbx.create_light(node, light.name.clone())
+    match light.kind {
+        .Spot { inner: _inner, outer: _outer } => {
+            fbx.light_set_type(handle, .Spot)
+        },
+        .Sun => { fbx.light_set_type(handle, .Directional) },
+        .Point => { fbx.light_set_type(handle, .Point) },
+        .Area => { fbx.light_set_type(handle, .Area) },
+    }
+    fbx.light_set_color(handle, ufbx_write.Vec3.new(light.color[0].to_f64(), light.color[1].to_f64(), light.color[2].to_f64()))
+    fbx.light_set_intensity(handle, sm_fbx_watts(light) * 100.0f64)
+    fbx.light_set_decay(handle, ufbx_write.LightDecay.Quadratic)
+    match light.kind {
+        .Spot { inner, outer } => {
+            fbx.light_set_outer_angle(handle, ba_commands.math.rad_to_deg(outer.to_f64() * 2.0f64))
+            fbx.light_set_inner_angle(handle, ba_commands.math.rad_to_deg(inner.to_f64() * 2.0f64))
+        },
+        _ => {}
+    }
+    node
+}
+
+priv fn sm_fbx_bone_world_mat_zup(joint: ba_commands.assets.model.Joint) -> ba_commands.math.Mat4 {
+    let h = ba_commands.math.Vec3.new(joint.head[0].to_f64(), joint.head[1].to_f64(), joint.head[2].to_f64())
+    let t = ba_commands.math.Vec3.new(joint.tail[0].to_f64(), joint.tail[1].to_f64(), joint.tail[2].to_f64())
+    let dir = ba_commands.math.Vec3.sub(t, h)
+    let dv = math.Vec3.new(dir.x.to_f32(), dir.y.to_f32(), dir.z.to_f32())
+    let rot = ba_anim.retarget.vec_roll_to_mat3(dv, 0.0f32)
+    let c0 = ba_commands.math.Vec4.new(rot.x_axis.x.to_f64(), rot.x_axis.y.to_f64(), rot.x_axis.z.to_f64(), 0.0f64)
+    let c1 = ba_commands.math.Vec4.new(rot.y_axis.x.to_f64(), rot.y_axis.y.to_f64(), rot.y_axis.z.to_f64(), 0.0f64)
+    let c2 = ba_commands.math.Vec4.new(rot.z_axis.x.to_f64(), rot.z_axis.y.to_f64(), rot.z_axis.z.to_f64(), 0.0f64)
+    let c3 = ba_commands.math.Vec4.new(h.x, h.y, h.z, 1.0f64)
+    ba_commands.math.Mat4.from_cols(c0, c1, c2, c3)
+}
+
+priv fn sm_fbx_matrix_cm(m: ba_commands.math.Mat4) -> ufbx_write.Matrix {
+    let cols = ba_commands.math.Mat4.to_cols(m)
+    cols[12u64] = cols[12u64] * 100.0f64
+    cols[13u64] = cols[13u64] * 100.0f64
+    cols[14u64] = cols[14u64] * 100.0f64
+    ufbx_write.Matrix { m: cols }
+}
+
+priv fn sm_fbx_image_ext(bytes: [u8]) -> str {
+    match ba_imaging.guess_image_format(bytes) {
+        .Png => "png",
+        .Jpeg => "jpg",
+        .Webp => "webp",
+        .Qoi => "qoi",
+        .Tiff => "tiff",
+        .Tga => "tga",
+        .Bmp => "bmp",
+        .Gif => "gif",
+        .Ppm => "ppm",
+        .Exr => "exr",
+        .Unknown => "png",
+    }
+}
+
+priv fn sm_fbx_near_angle(angle: f64, before: f64) -> f64 {
+    let turns = std.f64.round((angle - before) / 360.0f64)
+    angle - turns * 360.0f64
+}
+
+priv fn sm_fbx_ticks(frame: f64, fps: f64) -> i64 {
+    std.f64.round(frame / fps * ufbx_write.KTIME_SECOND.to_f64()).to_i64()
+}
+
+priv fn sm_fbx_write_motions(
+    mut fbx: ufbx_write.Scene,
+    model: ba_commands.assets.model.Model,
+    nodes: [sm_FbxTargetNode],
+    bone_nodes: [sm_FbxBoneNode],
+    morph_channels: [sm_FbxMorphChan],
+    fps: f64,
+) -> () fails { ufbx_write.FbxError } {
+    let ai = 0u64
+    while ai < model.animations.len() {
+        let anim_name = model.animations[ai].clone()
+        let has_motion = false
+        let mi = 0u64
+        while mi < model.motions.len() {
+            let mot = model.motions[mi]
+            if mot.animation == ai && sm_fbx_find_target_node(nodes, mot.target) is .Some(_) {
+                has_motion = true
+                break
+            }
+            mi += 1u64
+        }
+        let has_bone = false
+        let bi = 0u64
+        while bi < model.bone_motions.len() {
+            let bm = model.bone_motions[bi]
+            if bm.animation == ai && sm_fbx_find_bone_node(bone_nodes, bm.skin, bm.joint) is .Some(_) {
+                has_bone = true
+                break
+            }
+            bi += 1u64
+        }
+        let has_morph = false
+        let mmi = 0u64
+        while mmi < model.morph_motions.len() {
+            let mm = model.morph_motions[mmi]
+            if mm.animation == ai && sm_fbx_find_morph_chan(morph_channels, mm.mesh, mm.target) is .Some(_) {
+                has_morph = true
+                break
+            }
+            mmi += 1u64
+        }
+        if !has_motion && !has_bone && !has_morph {
+            ai += 1u64
+            continue
+        }
+        let stack = fbx.create_anim_stack(anim_name)
+        let layer = fbx.create_anim_layer(stack, "Layer")
+        let begin = std.f64.INFINITY
+        let end = std.f64.NEG_INFINITY
+        // Object motions
+        let mj = 0u64
+        while mj < model.motions.len() {
+            let mot = model.motions[mj]
+            if mot.animation == ai && sm_fbx_find_target_node(nodes, mot.target) is .Some(_) {
+                let node_opt = sm_fbx_find_target_node(nodes, mot.target)
+                let node = match node_opt {
+                    .Some(v) => v,
+                    .None => { mj += 1u64; continue },
+                }
+                let first = mot.first_frame.to_f64()
+                if first < begin { begin = first }
+                let last = first + mot.transforms.len().to_f64() - 1.0f64
+                if last > end { end = last }
+                let poses = Vec.with_capacity<[ufbx_write.Vec3; 3]>(mot.transforms.len())
+                let prev_rot: Option<ufbx_write.Vec3> = .None
+                let ti = 0u64
+                while ti < mot.transforms.len() {
+                    let base = ba_commands.assets.model.matrix(mot.transforms[ti])
+                    let fm: ba_commands.math.Mat4 = match mot.target {
+                        .Mesh { index: mesh_i } => {
+                            if mesh_i < model.meshes.len() {
+                                let rest = sm_fbx_y_up(model.meshes[mesh_i].matrix())
+                                let inv = match ba_commands.math.Mat4.inv(rest) {
+                                    .Some(v) => v,
+                                    .None => ba_commands.math.Mat4.identity(),
+                                }
+                                sm_fbx_y_up(base).mul(inv)
+                            } else {
+                                sm_fbx_y_up(base)
+                            }
+                        },
+                        .Camera { index: _ } => sm_fbx_y_up(base).mul(sm_fbx_camera_axes()),
+                        .Light { index: _ } => sm_fbx_y_up(base).mul(sm_fbx_light_axes()),
+                    }
+                    let p_opt = sm_fbx_pose(fm)
+                    let p = match p_opt {
+                        .Some(v) => v,
+                        .None => fail sm_fbx_err("an animated object has a non-finite transform"),
+                    }
+                    let r0 = p[1]
+                    let r_final = match prev_rot {
+                        .Some(prev) => ufbx_write.Vec3.new(
+                            sm_fbx_near_angle(r0.x, prev.x),
+                            sm_fbx_near_angle(r0.y, prev.y),
+                            sm_fbx_near_angle(r0.z, prev.z),
+                        ),
+                        .None => r0.clone(),
+                    }
+                    prev_rot = .Some(r_final.clone())
+                    poses.push([p[0].clone(), r_final.clone(), p[2].clone()])
+                    ti += 1u64
+                }
+                let prop_t = fbx.node_animate_translation(node, layer)?
+                let prop_r = fbx.node_animate_rotation(node, layer)?
+                let prop_s = fbx.node_animate_scaling(node, layer)?
+                let props = [prop_t, prop_r, prop_s]
+                let ch = 0u64
+                while ch < 3u64 {
+                    let prop = props[ch]
+                    let pi = 0u64
+                    while pi < poses.len() {
+                        let time = sm_fbx_ticks(first + pi.to_f64(), fps)
+                        fbx.anim_add_keyframe_vec3(prop, time, poses[pi][ch], ufbx_write.KEYFRAME_LINEAR)
+                        pi += 1u64
+                    }
+                    fbx.anim_finish_keyframes(prop)
+                    ch += 1u64
+                }
+            }
+            mj += 1u64
+        }
+        // Skeletal bone motions
+        let bj = 0u64
+        while bj < model.bone_motions.len() {
+            let bm = model.bone_motions[bj]
+            if bm.animation == ai && sm_fbx_find_bone_node(bone_nodes, bm.skin, bm.joint) is .Some(_) {
+                let node_opt = sm_fbx_find_bone_node(bone_nodes, bm.skin, bm.joint)
+                let node = match node_opt {
+                    .Some(v) => v,
+                    .None => { bj += 1u64; continue },
+                }
+                let first = bm.first_frame.to_f64()
+                if first < begin { begin = first }
+                let last = first + bm.transforms.len().to_f64() - 1.0f64
+                if last > end { end = last }
+                let parent_j: Option<u64> = .None
+                if bm.skin < model.skins.len() {
+                    let sk = model.skins[bm.skin]
+                    if bm.joint < sk.joints.len() {
+                        parent_j = sk.joints[bm.joint].parent
+                    }
+                }
+                let poses = Vec.with_capacity<[ufbx_write.Vec3; 3]>(bm.transforms.len())
+                let pose_times = Vec.with_capacity<i64>(bm.transforms.len())
+                let prev_rot: Option<ufbx_write.Vec3> = .None
+                let fi = 0u64
+                while fi < bm.transforms.len() {
+                    let w_yup = sm_fbx_y_up(ba_commands.assets.model.matrix(bm.transforms[fi]))
+                    let parent_yup: ba_commands.math.Mat4 = match parent_j {
+                        .Some(pj) => {
+                            let found = false
+                            let pm = ba_commands.math.Mat4.identity()
+                            let pk = 0u64
+                            while pk < model.bone_motions.len() {
+                                let other = model.bone_motions[pk]
+                                if other.animation == ai && other.skin == bm.skin && other.joint == pj && fi < other.transforms.len() {
+                                    pm = sm_fbx_y_up(ba_commands.assets.model.matrix(other.transforms[fi]))
+                                    found = true
+                                    break
+                                }
+                                pk += 1u64
+                            }
+                            if found {
+                                pm
+                            } else if bm.skin < model.skins.len() && pj < model.skins[bm.skin].joints.len() {
+                                sm_fbx_y_up(sm_fbx_bone_world_mat_zup(model.skins[bm.skin].joints[pj]))
+                            } else {
+                                ba_commands.math.Mat4.identity()
+                            }
+                        },
+                        .None => ba_commands.math.Mat4.identity(),
+                    }
+                    let pinv = match ba_commands.math.Mat4.inv(parent_yup) {
+                        .Some(v) => v,
+                        .None => ba_commands.math.Mat4.identity(),
+                    }
+                    let local = pinv.mul(w_yup)
+                    let p_opt = sm_fbx_pose(local)
+                    match p_opt {
+                        .Some(p) => {
+                            let mut_r = p[1].clone()
+                            match prev_rot {
+                                .Some(prev) => {
+                                    mut_r = ufbx_write.make_euler_continuous_deg(prev, mut_r)
+                                },
+                                .None => {}
+                            }
+                            prev_rot = .Some(mut_r.clone())
+                            poses.push([p[0].clone(), mut_r.clone(), p[2].clone()])
+                            pose_times.push(sm_fbx_ticks(first + fi.to_f64(), fps))
+                        },
+                        .None => {}
+                    }
+                    fi += 1u64
+                }
+                if poses.len() > 0u64 {
+                    let prop_t = fbx.node_animate_translation(node, layer)?
+                    let prop_r = fbx.node_animate_rotation(node, layer)?
+                    let prop_s = fbx.node_animate_scaling(node, layer)?
+                    let props = [prop_t, prop_r, prop_s]
+                    let ch = 0u64
+                    while ch < 3u64 {
+                        let prop = props[ch]
+                        let pi = 0u64
+                        while pi < poses.len() {
+                            fbx.anim_add_keyframe_vec3(prop, pose_times[pi], poses[pi][ch], ufbx_write.KEYFRAME_LINEAR)
+                            pi += 1u64
+                        }
+                        fbx.anim_finish_keyframes(prop)
+                        ch += 1u64
+                    }
+                }
+            }
+            bj += 1u64
+        }
+        // Morph motions
+        let mk = 0u64
+        while mk < model.morph_motions.len() {
+            let mm = model.morph_motions[mk]
+            if mm.animation == ai && sm_fbx_find_morph_chan(morph_channels, mm.mesh, mm.target) is .Some(_) {
+                let chan_opt = sm_fbx_find_morph_chan(morph_channels, mm.mesh, mm.target)
+                let chan = match chan_opt {
+                    .Some(v) => v,
+                    .None => { mk += 1u64; continue },
+                }
+                let first = mm.first_frame.to_f64()
+                if first < begin { begin = first }
+                let last = first + mm.weights.len().to_f64() - 1.0f64
+                if last > end { end = last }
+                let prop = fbx.animate_prop(chan.id, "DeformPercent", layer)?
+                let fi = 0u64
+                while fi < mm.weights.len() {
+                    let time = sm_fbx_ticks(first + fi.to_f64(), fps)
+                    fbx.anim_add_keyframe_real(prop, time, mm.weights[fi].to_f64() * 100.0f64, ufbx_write.KEYFRAME_LINEAR)
+                    fi += 1u64
+                }
+                fbx.anim_finish_keyframes(prop)
+            }
+            mk += 1u64
+        }
+        if std.f64.is_finite(begin) && std.f64.is_finite(end) {
+            fbx.anim_stack_set_time_range(stack, sm_fbx_ticks(begin, fps), sm_fbx_ticks(end, fps))
+        }
+        if ai == 0u64 {
+            fbx.set_active_anim_stack(stack)
+        }
+        ai += 1u64
+    }
+}
+
+priv fn sm_fbx_write_internal(model: ba_commands.assets.model.Model, fps: f64) -> Vec<u8> fails { ufbx_write.FbxError } {
+    if !(std.f64.is_finite(fps) && fps > 0.0f64) {
+        fail sm_fbx_err("the frame rate is not positive")
+    }
+    let fbx = ufbx_write.Scene.new(true)
+    fbx.set_coordinate_axes(ufbx_write.CoordinateAxes {
+        right: ufbx_write.CoordinateAxis.PositiveX,
+        up: ufbx_write.CoordinateAxis.PositiveY,
+        front: ufbx_write.CoordinateAxis.PositiveZ,
+    })
+    fbx.set_unit_scale_factor(1.0f64)
+    let time_mode: ufbx_write.TimeMode = if std.f64.abs(fps - 24.0f64) < 1.0e-3f64 {
+        .Fps24
+    } else if std.f64.abs(fps - 25.0f64) < 1.0e-3f64 {
+        .Pal
+    } else if std.f64.abs(fps - 30.0f64) < 1.0e-3f64 {
+        .Fps30
+    } else if std.f64.abs(fps - 60.0f64) < 1.0e-3f64 {
+        .Fps60
+    } else {
+        .Custom
+    }
+    fbx.set_time_mode(time_mode)
+    if time_mode == ufbx_write.TimeMode.Custom {
+        fbx.set_custom_frame_rate(fps)
+    }
+    fbx.set_save_info("", "Baku", "Baku", "5.3.0")?
+
+    let videos = Vec.with_capacity<sm_FbxVideo>(model.textures.len())
+    let ti = 0u64
+    while ti < model.textures.len() {
+        let texture = model.textures[ti]
+        let ext = sm_fbx_image_ext(texture.bytes.view_of())
+        let lower_name = ba_commands.jv.lower(texture.name)
+        let suffix = ".${ext}"
+        let file: str = if lower_name.ends_with(suffix) {
+            texture.name.clone()
+        } else {
+            "${texture.name}.${ext}"
+        }
+        let video = fbx.create_video(texture.name.clone())
+        fbx.video_set_filename(video, file.clone())
+        fbx.video_set_relative_filename(video, file.clone())
+        fbx.video_set_content(video, texture.bytes.view_of())
+        videos.push(sm_FbxVideo { video: video, file: file })
+        ti += 1u64
+    }
+
+    let materials = Vec.with_capacity<ufbx_write.Material>(model.materials.len())
+    let mi = 0u64
+    while mi < model.materials.len() {
+        let material = model.materials[mi]
+        let handle = sm_fbx_phong(mut fbx, material)?
+        let props: [str; 3] = ["DiffuseColor", "NormalMap", "EmissiveColor"]
+        let imgs: [Option<u64>; 3] = [material.texture, material.normal_texture, material.emissive_texture]
+        let prop_i = 0u64
+        while prop_i < 3u64 {
+            if imgs[prop_i] is .Some(img_idx) {
+                if img_idx < videos.len() {
+                    let vr = videos[img_idx]
+                    let texture = fbx.create_texture("${material.name}_${props[prop_i]}")
+                    fbx.texture_set_video(texture, vr.video)
+                    fbx.texture_set_filename(texture, vr.file.clone())
+                    fbx.texture_set_relative_filename(texture, vr.file.clone())
+                    fbx.material_set_texture(handle, props[prop_i], texture)
+                }
+            }
+            prop_i += 1u64
+        }
+        materials.push(handle)
+        mi += 1u64
+    }
+
+    let neutral: Option<ufbx_write.Material> = .None
+    let to_cm = ba_commands.math.Mat4.from_scale(ba_commands.math.Vec3.new(100.0, 100.0, 100.0)).mul(ba_commands.assets.model.z_up_to_y_up())
+    let nodes = Vec.new<sm_FbxTargetNode>()
+    let bone_nodes = Vec.new<sm_FbxBoneNode>()
+    let morph_channels = Vec.new<sm_FbxMorphChan>()
+
+    // Bones and skins
+    let skin_idx = 0u64
+    while skin_idx < model.skins.len() {
+        let skin = model.skins[skin_idx]
+        let world_mats = Vec.with_capacity<ba_commands.math.Mat4>(skin.joints.len())
+        let ji = 0u64
+        while ji < skin.joints.len() {
+            world_mats.push(sm_fbx_y_up(sm_fbx_bone_world_mat_zup(skin.joints[ji])))
+            ji += 1u64
+        }
+        let created = Vec.with_capacity<ufbx_write.Node>(skin.joints.len())
+        ji = 0u64
+        while ji < skin.joints.len() {
+            let joint = skin.joints[ji]
+            let bnode = fbx.create_node(joint.name.clone())
+            let _ = fbx.create_bone(ufbx_write.BoneType.LimbNode, bnode, joint.name.clone())
+            let parent_w: ba_commands.math.Mat4 = match joint.parent {
+                .Some(pi) => if pi < world_mats.len() { world_mats[pi] } else { ba_commands.math.Mat4.identity() },
+                .None => ba_commands.math.Mat4.identity(),
+            }
+            let pinv = match ba_commands.math.Mat4.inv(parent_w) {
+                .Some(v) => v,
+                .None => ba_commands.math.Mat4.identity(),
+            }
+            let local = pinv.mul(world_mats[ji])
+            sm_fbx_place(mut fbx, bnode, local)?
+            bone_nodes.push(sm_FbxBoneNode { skin: skin_idx, joint: ji, node: bnode, world_yup: world_mats[ji] })
+            created.push(bnode)
+            ji += 1u64
+        }
+        ji = 0u64
+        while ji < skin.joints.len() {
+            let joint = skin.joints[ji]
+            if joint.parent is .Some(pi) {
+                if pi < created.len() && ji < created.len() {
+                    fbx.node_set_parent(created[ji], created[pi])
+                }
+            }
+            ji += 1u64
+        }
+        skin_idx += 1u64
+    }
+
+    // Meshes
+    let mesh_idx = 0u64
+    while mesh_idx < model.meshes.len() {
+        let mesh = model.meshes[mesh_idx].clone()
+        mesh.bake()
+        mesh.apply(to_cm)
+        if mesh.face_count() > 0u64 {
+            let node = fbx.create_node(mesh.name.clone())
+            let data = fbx.create_mesh(mesh.name.clone())
+            let verts = Vec.with_capacity<ufbx_write.Vec3>(mesh.positions.len())
+            let vi = 0u64
+            while vi < mesh.positions.len() {
+                let p = mesh.positions[vi]
+                verts.push(ufbx_write.Vec3.new(p[0].to_f64(), p[1].to_f64(), p[2].to_f64()))
+                vi += 1u64
+            }
+            fbx.mesh_set_vertices(data, verts.view_of())
+            let indices = Vec.with_capacity<i32>(mesh.corners.len())
+            let ci = 0u64
+            while ci < mesh.corners.len() {
+                indices.push(mesh.corners[ci].to_i32())
+                ci += 1u64
+            }
+            let offsets = Vec.with_capacity<i32>(mesh.face_offsets.len())
+            let oi = 0u64
+            while oi < mesh.face_offsets.len() {
+                offsets.push(mesh.face_offsets[oi].to_i32())
+                oi += 1u64
+            }
+            fbx.mesh_set_polygons(data, indices.view_of(), offsets.view_of())?
+            if mesh.normals.len() > 0u64 {
+                let normals = Vec.with_capacity<ufbx_write.Vec3>(mesh.normals.len())
+                let ni = 0u64
+                while ni < mesh.normals.len() {
+                    let p = mesh.normals[ni]
+                    normals.push(ufbx_write.Vec3.new(p[0].to_f64(), p[1].to_f64(), p[2].to_f64()))
+                    ni += 1u64
+                }
+                fbx.mesh_set_normals(data, normals.view_of(), ufbx_write.AttributeMapping.PolygonVertex)
+            }
+            if mesh.uvs.len() > 0u64 {
+                let uvs = Vec.with_capacity<ufbx_write.Vec2>(mesh.uvs.len())
+                let ui = 0u64
+                while ui < mesh.uvs.len() {
+                    let uv = mesh.uvs[ui]
+                    uvs.push(ufbx_write.Vec2.new(uv[0].to_f64(), uv[1].to_f64()))
+                    ui += 1u64
+                }
+                fbx.mesh_set_uvs(data, 0i32, "UVMap", uvs.view_of(), ufbx_write.AttributeMapping.PolygonVertex)
+            }
+            let eui = 0u64
+            while eui < mesh.extra_uvs.len() {
+                let uv_pair = mesh.extra_uvs[eui].clone()
+                let uv_name = uv_pair.0
+                let uv_vals = uv_pair.1
+                if uv_vals.len() == mesh.corners.len() {
+                    let uvs = Vec.with_capacity<ufbx_write.Vec2>(uv_vals.len())
+                    let ui = 0u64
+                    while ui < uv_vals.len() {
+                        let uv = uv_vals[ui]
+                        uvs.push(ufbx_write.Vec2.new(uv[0].to_f64(), uv[1].to_f64()))
+                        ui += 1u64
+                    }
+                    fbx.mesh_set_uvs(data, (eui + 1u64).to_i32(), uv_name, uvs.view_of(), ufbx_write.AttributeMapping.PolygonVertex)
+                }
+                eui += 1u64
+            }
+            let coli = 0u64
+            while coli < mesh.colors.len() {
+                let col_pair = mesh.colors[coli].clone()
+                let col_name = col_pair.0
+                let col_vals = col_pair.1
+                if col_vals.len() == mesh.corners.len() {
+                    let cols = Vec.with_capacity<ufbx_write.Vec4>(col_vals.len())
+                    let cj = 0u64
+                    while cj < col_vals.len() {
+                        let c = col_vals[cj]
+                        cols.push(ufbx_write.Vec4.new(
+                            ba_commands.math.linear_to_srgb(c[0].to_f64()),
+                            ba_commands.math.linear_to_srgb(c[1].to_f64()),
+                            ba_commands.math.linear_to_srgb(c[2].to_f64()),
+                            c[3].to_f64(),
+                        ))
+                        cj += 1u64
+                    }
+                    fbx.mesh_set_colors(data, coli.to_i32(), col_name, cols.view_of(), ufbx_write.AttributeMapping.PolygonVertex)
+                }
+                coli += 1u64
+            }
+            let any_slot = false
+            let sli = 0u64
+            while sli < mesh.slots.len() {
+                if mesh.slots[sli] is .Some(_) { any_slot = true }
+                sli += 1u64
+            }
+            if any_slot {
+                let on_node = Vec.new<(Option<u64>, i32)>()
+                let per_face = Vec.with_capacity<i32>(mesh.face_count())
+                let face = 0u64
+                while face < mesh.face_count() {
+                    let slot_idx = mesh.slot_of(face).to_u64()
+                    let material_opt: Option<u64> = if slot_idx < mesh.slots.len() { mesh.slots[slot_idx] } else { .None }
+                    let next = on_node.len().to_i32()
+                    let found = false
+                    let mapped: i32 = 0i32
+                    let oi = 0u64
+                    while oi < on_node.len() {
+                        if on_node[oi].0 is .Some(prev_slot) && material_opt is .Some(cur_slot) && prev_slot == cur_slot {
+                            mapped = on_node[oi].1
+                            found = true
+                            break
+                        }
+                        if on_node[oi].0 is .None && material_opt is .None {
+                            mapped = on_node[oi].1
+                            found = true
+                            break
+                        }
+                        oi += 1u64
+                    }
+                    let index: i32 = if found {
+                        mapped
+                    } else {
+                        let handle: ufbx_write.Material = match material_opt {
+                            .Some(mat_i) => {
+                                if mat_i >= materials.len() {
+                                    fail sm_fbx_err("mesh '${mesh.name}' names material ${mat_i}, which the file has not got")
+                                }
+                                materials[mat_i]
+                            },
+                            .None => match neutral {
+                                .Some(handle) => handle,
+                                .None => {
+                                    let default_mat = ba_commands.assets.model.Material.default_mat("DefaultMaterial")
+                                    let handle = sm_fbx_phong(mut fbx, default_mat)?
+                                    neutral = .Some(handle)
+                                    handle
+                                },
+                            },
+                        }
+                        fbx.node_set_material(node, next.to_u64(), handle)
+                        on_node.push((material_opt, next))
+                        next
+                    }
+                    per_face.push(index)
+                    face += 1u64
+                }
+                fbx.mesh_set_face_material(data, per_face.view_of())
+            }
+            fbx.mesh_add_instance(data, node)
+            if mesh.skin is .Some(skin_idx_opt) {
+                if skin_idx_opt < model.skins.len() && mesh.weights.len() > 0u64 {
+                    let sk = model.skins[skin_idx_opt]
+                    let deformer = fbx.create_skin_deformer(data, "${mesh.name}_Skin")
+                    fbx.skin_deformer_set_skinning_type(deformer, ufbx_write.SkinningType.Linear)
+                    fbx.skin_deformer_set_mesh_bind_transform(deformer, ufbx_write.Matrix.identity())
+                    let bind_pose = fbx.create_bind_pose("${mesh.name}_BindPose")
+                    fbx.bind_pose_add_node(bind_pose, node, ufbx_write.Matrix.identity())
+                    fbx.skin_deformer_set_bind_pose(deformer, bind_pose)
+                    let per_i = Vec.with_capacity<Vec<i32>>(sk.joints.len())
+                    let per_w = Vec.with_capacity<Vec<f64>>(sk.joints.len())
+                    let pj = 0u64
+                    while pj < sk.joints.len() {
+                        per_i.push(Vec.new<i32>())
+                        per_w.push(Vec.new<f64>())
+                        pj += 1u64
+                    }
+                    let v_idx = 0u64
+                    while v_idx < mesh.weights.len() {
+                        let held = mesh.weights[v_idx]
+                        let hj = 0u64
+                        while hj < held.len() {
+                            let jj = held[hj].0.to_u64()
+                            let wv = held[hj].1
+                            if jj < per_i.len() && wv > 0.0f32 {
+                                per_i[jj].push(v_idx.to_i32())
+                                per_w[jj].push(wv.to_f64())
+                            }
+                            hj += 1u64
+                        }
+                        v_idx += 1u64
+                    }
+                    let ji = 0u64
+                    while ji < sk.joints.len() {
+                        let bone_entry = sm_fbx_find_bone_entry(bone_nodes.view_of(), skin_idx_opt, ji)
+                        match bone_entry {
+                            .Some(be) => {
+                                let link_mat = sm_fbx_matrix_cm(be.world_yup)
+                                fbx.bind_pose_add_node(bind_pose, be.node, link_mat)
+                                if per_i[ji].len() > 0u64 {
+                                    let cluster = fbx.create_skin_cluster(
+                                        deformer,
+                                        be.node,
+                                        "${mesh.name}_${sk.joints[ji].name}",
+                                    )
+                                    fbx.skin_cluster_set_weights(cluster, per_i[ji].view_of(), per_w[ji].view_of())?
+                                    fbx.skin_cluster_set_transform(cluster, ufbx_write.Matrix.identity())
+                                    fbx.skin_cluster_set_link_transform(cluster, link_mat)
+                                }
+                            },
+                            .None => {}
+                        }
+                        ji += 1u64
+                    }
+                }
+            }
+            if mesh.morph_targets.len() > 0u64 {
+                let bdef = fbx.create_blend_deformer(data, "${mesh.name}_BlendShapes")
+                let ti2 = 0u64
+                while ti2 < mesh.morph_targets.len() {
+                    let target = mesh.morph_targets[ti2]
+                    let chan = fbx.create_blend_channel(bdef, target.name.clone())
+                    fbx.blend_channel_set_weight(chan, target.default_weight.to_f64() * 100.0f64)
+                    let shape = fbx.create_blend_shape(target.name.clone())
+                    let indices_out = Vec.new<i32>()
+                    let offsets_out = Vec.new<ufbx_write.Vec3>()
+                    let di = 0u64
+                    while di < target.deltas.len() {
+                        let d = target.deltas[di]
+                        if d[0] != 0.0f32 || d[1] != 0.0f32 || d[2] != 0.0f32 {
+                            indices_out.push(di.to_i32())
+                            offsets_out.push(ufbx_write.Vec3.new(d[0].to_f64(), d[1].to_f64(), d[2].to_f64()))
+                        }
+                        di += 1u64
+                    }
+                    if indices_out.len() > 0u64 {
+                        fbx.blend_shape_set_offsets(shape, indices_out.view_of(), offsets_out.view_of())?
+                    }
+                    fbx.blend_channel_set_shape(chan, shape)
+                    morph_channels.push(sm_FbxMorphChan { mesh: mesh_idx, target: ti2, chan: chan })
+                    ti2 += 1u64
+                }
+            }
+            nodes.push(sm_FbxTargetNode { target: ba_commands.assets.model.Target.Mesh { index: mesh_idx }, node: node })
+        }
+        mesh_idx += 1u64
+    }
+
+    let cam_i = 0u64
+    while cam_i < model.cameras.len() {
+        let cam = model.cameras[cam_i]
+        let node = sm_fbx_write_camera(mut fbx, cam)?
+        nodes.push(sm_FbxTargetNode { target: ba_commands.assets.model.Target.Camera { index: cam_i }, node: node })
+        cam_i += 1u64
+    }
+    let light_i = 0u64
+    while light_i < model.lights.len() {
+        let light = model.lights[light_i]
+        let node = sm_fbx_write_light(mut fbx, light)?
+        nodes.push(sm_FbxTargetNode { target: ba_commands.assets.model.Target.Light { index: light_i }, node: node })
+        light_i += 1u64
+    }
+
+    sm_fbx_write_motions(mut fbx, model, nodes.view_of(), bone_nodes.view_of(), morph_channels.view_of(), fps)?
+    fbx.prepare(false)
+    let fatal = fbx.fatal_error()
+    let errors = fbx.take_errors()
+    match fatal {
+        .Some(err) => fail sm_fbx_err(err),
+        .None => {}
+    }
+    if errors.len() > 0u64 {
+        fail sm_fbx_err(errors[0u64].clone())
+    }
+    let bytes = fbx.save_memory(ufbx_write.FBX_VERSION_7400, false, .Some(ufbx_write.BLENDER_COMPAT_CREATOR))?
+    bytes
+}
+
+pub layer AssetCodecSvcLive: ba_commands.svc.media.AssetCodecSvc {
+    fn draco_available() -> bool {
+        false
+    }
+
+    fn draco_encode(mesh: ba_commands.svc.types.DracoMesh, opts: ba_commands.svc.types.DracoOptions) -> Result<Vec<u8>, ba_protocol.CommandError> {
+        let vc = mesh.positions.len()
+        .Err(ba_commands.jv.err_val_hint(
+            "Draco encoding is not available in AssetCodecSvcLive (vertices=${vc}, pos_bits=${opts.pos_bits})",
+            "Use the meshopt codec for compressed mesh transport, or provide an AssetCodecSvc layer backed by a Draco encoder.",
+        ))
+    }
+
+    fn draco_decode(bytes: [u8]) -> Result<ba_commands.svc.types.DracoMesh, ba_protocol.CommandError> {
+        let bc = bytes.len()
+        .Err(ba_commands.jv.err_val_hint(
+            "Draco decoding is not available in AssetCodecSvcLive (bytes=${bc})",
+            "Use the meshopt codec for compressed mesh transport, or provide an AssetCodecSvc layer backed by a Draco decoder.",
+        ))
+    }
+
+    fn fbx_read(bytes: [u8], name: str, fps: f64) -> Result<ba_commands.assets.model.Model, ba_protocol.CommandError> {
+        ba_commands.assets.fbx.read_at(bytes, name, fps)
+    }
+
+    fn fbx_write(model: ba_commands.assets.model.Model, path: str, fps: f64) -> Result<Vec<u8>, ba_protocol.CommandError> {
+        let _ = path
+        let r: Result<Vec<u8>, ufbx_write.FbxError> = try sm_fbx_write_internal(model, fps)
+        match r {
+            .Ok(bytes) => .Ok(bytes),
+            .Err(e) => .Err(ba_commands.jv.err_internal("fbx write: ${e.message}")),
+        }
+    }
+}

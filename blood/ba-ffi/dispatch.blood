@@ -1,61 +1,145 @@
 // SPDX-License-Identifier: MIT
 // Trap-isolated inner dispatcher for all 345 BaStatus-returning C ABI entrypoints
 // plus ba_set_last_error. Provides the full FfiEnv layer stack (host OS services,
-// std.Unsafe, FfiOs, and the Wave 3 backend service layers) in one place.
+// std.Unsafe, FfiOs, live backends, and hardware GPU when an opcode can use it).
 namespace ba_ffi
 
-@c_fn("ba_ffi_dispatch_inner")
-pub fn ba_ffi_dispatch_inner(op: u32, args: std.ffi.Ptr<u64>) -> i32 {
-    provide {
-        std.Unsafe,
-        std.sys.SystemFs,
-        std.sys.SystemEnv,
-        std.sys.Clock.Live,
-        std.sys.Random.Live,
-        std.sys.SystemStdio,
-        std.sys.SystemProcess,
-        FfiOs,
-        DefaultBackends,
-    } {
-        if op == OP_BA_POISON_HELD {
-            table_poison_held(args.read_at(0u64).to_u32(), args.read_at(1u64).to_u32(), args.read_at(2u64))
-            return BA_OK
-        }
-        if op == OP_BA_TLS_CLEANUP {
-            host_args_drop_box(args.read_at(0u64))
-            reply_drop_box(args.read_at(1u64))
-            failure_site_drop_box(args.read_at(2u64))
-            return BA_OK
-        }
-        if op == OP_BA_SET_LAST_ERROR {
-            impl_ba_set_last_error(args.read_at(0u64), args.read_at(1u64))
-            return BA_OK
-        }
-        // Preserve prior error across a successful ba_scene_set_film_engine restore.
-        if op == OP_BA_SCENE_SET_FILM_ENGINE {
-            let prev_err = last_error_string()
-            let r = try impl_ba_scene_set_film_engine(args.read_at(0u64), args.read_at(1u64), args.read_at(2u64))
-            return match r {
-                .Ok(_) => {
-                    if prev_err.is_empty() { clear_thread_error() } else { set_thread_error(prev_err) }
-                    BA_OK
-                },
-                .Err(e) => {
-                    set_thread_error(e.message)
-                    e.status.code()
-                },
-            }
-        }
-        let res = try dispatch_status_op(op, args)
-        match res {
+priv fn dispatch_needs_hw_gpu(op: u32) -> bool {
+    match op {
+        5u32 | 10u32 | 11u32 | 17u32 | 18u32 | 19u32 | 22u32 | 23u32 | 25u32
+            | 52u32 | 53u32 | 54u32 | 55u32
+            | 62u32 | 63u32 | 64u32 | 65u32 | 66u32 | 67u32 | 68u32 | 69u32
+            | 71u32 | 72u32 | 73u32 | 74u32 | 75u32 | 76u32
+            | 79u32 | 80u32 | 89u32 | 90u32 | 91u32 | 92u32 | 94u32
+            | 97u32 | 98u32 | 99u32 | 102u32 | 103u32
+            | 110u32 | 113u32 | 114u32 | 123u32 | 124u32 | 125u32
+            | 154u32 | 155u32 | 156u32 | 157u32 | 158u32
+            | 166u32 | 167u32 | 168u32 | 169u32 | 170u32 | 186u32
+            | 245u32 | 249u32 | 252u32 | 253u32
+            | 271u32 | 274u32 | 275u32 | 281u32 | 282u32
+            | 285u32 | 286u32 | 287u32 | 288u32 | 289u32 | 290u32 | 291u32 | 292u32
+            | 293u32 | 294u32 | 295u32 | 297u32 | 298u32 | 299u32
+            | 306u32 | 309u32 | 316u32 | 317u32 | 324u32 | 347u32 => true,
+        _ => false,
+    }
+}
+
+priv fn dispatch_inner_body(op: u32, args: std.ffi.Ptr<u64>) -> i32 needs { std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, FfiOs, CoreBackend, SimBackend, MediaBackend, ExtBackend, RenderBackend } {
+    if op == OP_BA_POISON_HELD {
+        table_poison_held(args.read_at(0u64).to_u32(), args.read_at(1u64).to_u32(), args.read_at(2u64))
+        return BA_OK
+    }
+    if op == OP_BA_TLS_CLEANUP {
+        host_args_drop_box(args.read_at(0u64))
+        reply_drop_box(args.read_at(1u64))
+        failure_site_drop_box(args.read_at(2u64))
+        return BA_OK
+    }
+    if op == OP_BA_SET_LAST_ERROR {
+        impl_ba_set_last_error(args.read_at(0u64), args.read_at(1u64))
+        return BA_OK
+    }
+    // Preserve prior error across a successful ba_scene_set_film_engine restore.
+    if op == OP_BA_SCENE_SET_FILM_ENGINE {
+        let prev_err = last_error_string()
+        let r = try impl_ba_scene_set_film_engine(args.read_at(0u64), args.read_at(1u64), args.read_at(2u64))
+        return match r {
             .Ok(_) => {
-                clear_thread_error()
+                if prev_err.is_empty() { clear_thread_error() } else { set_thread_error(prev_err) }
                 BA_OK
             },
             .Err(e) => {
                 set_thread_error(e.message)
                 e.status.code()
             },
+        }
+    }
+    let res = try dispatch_status_op(op, args)
+    match res {
+        .Ok(_) => {
+            clear_thread_error()
+            BA_OK
+        },
+        .Err(e) => {
+            set_thread_error(e.message)
+            e.status.code()
+        },
+    }
+}
+
+@target(os: "macos")
+@c_fn("ba_ffi_dispatch_inner")
+pub fn ba_ffi_dispatch_inner_macos(op: u32, args: std.ffi.Ptr<u64>) -> i32 {
+    if dispatch_needs_hw_gpu(op) {
+        let has_gpu = provide { std.sys.SystemEnv, graphics.gpu_runtime.MetalSys } {
+            !ba_host.gpu_disabled_by_env() && graphics.gpu_runtime.is_metal_device_available()
+        }
+        if has_gpu {
+            provide { std.sys.Host, std.sys.FsSys, std.Unsafe, LiveAllOs, graphics.gpu_runtime.Metal, LiveBackends } {
+                dispatch_inner_body(op, args)
+            }
+        } else {
+            provide { std.sys.Host, std.sys.FsSys, std.Unsafe, LiveAllOs, graphics.gpu.Gpu.Sim, LiveBackends } {
+                dispatch_inner_body(op, args)
+            }
+        }
+    } else {
+        provide { std.sys.Host, std.sys.FsSys, std.Unsafe, LiveAllOs, graphics.gpu.Gpu.Sim, LiveBackends } {
+            dispatch_inner_body(op, args)
+        }
+    }
+}
+
+@target(os: "linux")
+@c_fn("ba_ffi_dispatch_inner")
+pub fn ba_ffi_dispatch_inner_linux(op: u32, args: std.ffi.Ptr<u64>) -> i32 {
+    if dispatch_needs_hw_gpu(op) {
+        let has_gpu = provide { std.sys.SystemEnv, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } {
+                ba_host.vulkan_hw_available()
+            }
+        }
+        if has_gpu {
+            provide { std.sys.Host, std.sys.FsSys, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost, LiveAllOs } {
+                provide { graphics.gpu_runtime.Vulkan, LiveBackends } {
+                    dispatch_inner_body(op, args)
+                }
+            }
+        } else {
+            provide { std.sys.Host, std.sys.FsSys, std.Unsafe, LiveAllOs, graphics.gpu.Gpu.Sim, LiveBackends } {
+                dispatch_inner_body(op, args)
+            }
+        }
+    } else {
+        provide { std.sys.Host, std.sys.FsSys, std.Unsafe, LiveAllOs, graphics.gpu.Gpu.Sim, LiveBackends } {
+            dispatch_inner_body(op, args)
+        }
+    }
+}
+
+@target(os: "windows")
+@c_fn("ba_ffi_dispatch_inner")
+pub fn ba_ffi_dispatch_inner_windows(op: u32, args: std.ffi.Ptr<u64>) -> i32 {
+    if dispatch_needs_hw_gpu(op) {
+        let has_gpu = provide { std.sys.SystemEnv, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } {
+                ba_host.vulkan_hw_available()
+            }
+        }
+        if has_gpu {
+            provide { std.sys.Host, std.sys.FsSys, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost, LiveAllOs } {
+                provide { graphics.gpu_runtime.Vulkan, LiveBackends } {
+                    dispatch_inner_body(op, args)
+                }
+            }
+        } else {
+            provide { std.sys.Host, std.sys.FsSys, std.Unsafe, LiveAllOs, graphics.gpu.Gpu.Sim, LiveBackends } {
+                dispatch_inner_body(op, args)
+            }
+        }
+    } else {
+        provide { std.sys.Host, std.sys.FsSys, std.Unsafe, LiveAllOs, graphics.gpu.Gpu.Sim, LiveBackends } {
+            dispatch_inner_body(op, args)
         }
     }
 }

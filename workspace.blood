@@ -3,7 +3,6 @@ Workspace {
     members: [
         "bindings/blood",
         "bindings/blood/baku_client",
-        "blood/ba_bridge",
         "blood/ba-protocol",
         "blood/ba-spec",
         "blood/ba-ui-rpc",

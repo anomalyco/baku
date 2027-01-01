@@ -2,8 +2,9 @@ Package {
     name: "ba_daemon"
     version: "0.7.5"
     entry: "ba_daemon.main"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
     deps: [
-        Dep { name: "ba_bridge", allow_ffi: true }
         Dep { name: "ba_protocol", caps: [.Env, .Fs, .Clock] }
         Dep { name: "ba_spec" }
         Dep { name: "ba_ui_rpc" }
@@ -12,17 +13,26 @@ Package {
         Dep { name: "ba_farm", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }
+        Dep { name: "ba_host", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler] }
+        Dep { name: "ba_ffi", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler] }
+        Dep { name: "ba_commands", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler] }
+        Dep { name: "ba_core", allow_ffi: true, caps: [.Fs, .Env, .Process, .Stdio, .Clock, .Random, .Scheduler] }
+        Dep { name: "ba_edit", allow_ffi: true, caps: [.Fs, .Env, .Clock, .Random, .Scheduler] }
+        Dep { name: "ba_ext", allow_ffi: true, caps: [.Fs, .Env] }
+        Dep { name: "ba_frames", allow_ffi: true, caps: [.Fs, .Env, .Clock, .Random] }
+        Dep { name: "graphics.gpu", source: .Git { url: "https://github.com/anomalyco/blood-graphics.git", rev: "30a2468380ec06eb528d827286bda33c7566efb8", path: "pkg/gpu" } }
+        Dep { name: "graphics.gpu_runtime", source: .Git { url: "https://github.com/anomalyco/blood-graphics.git", rev: "30a2468380ec06eb528d827286bda33c7566efb8", path: "pkg/gpu_runtime" }, allow_ffi: true }
     ]
     ffi: .Some { value: Ffi {
-        symbols: ["ba_eng_*", "baku_poll_fds", "baku_scm_*", "ba_fos_*", "ba_sos_*", "ba_sup_*", "ba_os_*", "ba_daemon_*"]
+        symbols: ["ba_*", "baku_poll_fds", "baku_scm_*", "@indirect"]
         common: Link {
             c_sources: ["os_rt.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror", "-Wpedantic"]
         }
         macos: Link {
             c_sources: ["os_posix.c"]
-            libs: ["ba_ffi", "objc", "pthread"]
-            frameworks: ["Security", "CoreFoundation", "SystemConfiguration", "Foundation"]
+            libs: ["objc", "pthread"]
+            frameworks: ["Security", "CoreFoundation", "SystemConfiguration", "Foundation", "Metal", "QuartzCore", "IOSurface"]
             ld_flags: [
                 "-Wl,-rpath,@executable_path/../lib"
                 "-Wl,-rpath,@loader_path/../lib"
@@ -30,11 +40,11 @@ Package {
         }
         linux: Link {
             c_sources: ["os_posix.c"]
-            libs: ["ba_ffi", "pthread", "dl", "m"]
+            libs: ["pthread", "dl", "m"]
         }
         windows: Link {
             c_sources: ["os_win32.c"]
-            libs: ["ba_ffi.dll", "advapi32", "bcrypt", "crypt32", "iphlpapi", "kernel32", "ntdll", "ole32", "oleaut32", "propsys", "psapi", "rpcrt4", "user32", "ws2_32", "userenv", "ncrypt", "mswsock", "shell32"]
+            libs: ["advapi32", "bcrypt", "crypt32", "iphlpapi", "kernel32", "ntdll", "ole32", "oleaut32", "propsys", "psapi", "rpcrt4", "user32", "ws2_32", "userenv", "ncrypt", "mswsock", "shell32"]
         }
     } }
 }

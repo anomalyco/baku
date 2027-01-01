@@ -316,7 +316,7 @@ priv fn worker_executable(path: str) -> bool needs { std.sys.Fs, FfiOs } {
     if path.is_empty() { return false }
     let stat_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
     match stat_res {
-        .Ok(st) => if st.kind is .File { is_executable_path(path) } else { false },
+        .Ok(st) => if st.kind is .File || st.kind is .Symlink { is_executable_path(path) } else { false },
         .Err(_) => false,
     }
 }

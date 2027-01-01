@@ -55,7 +55,7 @@ priv fn get_custom_prop(mut eng: BenchEngine, object: str, prop: str) -> f64 nee
 
 // Build a small lit scene: a ring of shaded spheres over a ground plane, a
 // camera framed with computed look-at euler angles, and three point lights.
-pub fn build_toy_scene(mut eng: BenchEngine) -> ToyBuild needs { BenchFfi, BenchOs, ba_bridge.Bridge } fails { BenchError } {
+pub fn build_toy_scene(mut eng: BenchEngine) -> ToyBuild needs { BenchFfi, BenchOs, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
     let notes = Vec.new<str>()
 
     let t = now_mono_ns()

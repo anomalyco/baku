@@ -630,8 +630,7 @@ priv fn updr_tls_send(move s: tls.io.Stream, request: [u8], deadline_ms: u64) ->
 
 priv fn updr_tls_exchange(move fd: std.os.Fd, move config: tls.ClientConfig, seed: [u8; 32],
     request: [u8], deadline_ms: u64, max_bytes: u64, file_fd: i64) -> Result<UpdHttpOut, str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, std.sys.Fs,
-        ba_supervisor.SupOs, tls.Tls } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
     let now_ms = updr_now_ms()
     if now_ms >= deadline_ms {
         std.sys.Net.close_quiet(move fd)
@@ -1092,8 +1091,7 @@ priv fn updr_find_colon(s: str) -> Option<u64> {
 }
 
 priv fn updr_http_exchange(http: UpdHttp, path: str, max_bytes: u64, file_fd: i64) -> Result<UpdHttpOut, str>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
-        std.sys.TlsRoots, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
     let deadline = updr_idle_deadline(updr_now_ms())
     let sn = try { tls.ServerName.parse(updr_HOST)? } catch { _ => { return .Err("TLS server name failed") } }
     let roots = try { tls.TrustStore.system()? } catch { _ => { return .Err("TLS trust store failed") } }
@@ -1126,8 +1124,7 @@ priv fn updr_http_exchange(http: UpdHttp, path: str, max_bytes: u64, file_fd: i6
 }
 
 pub fn updr_http_get(http: UpdHttp, path: str, max_bytes: u64, file_path: str) -> Result<UpdHttpOut, str>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
-        std.sys.TlsRoots, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
     if file_path.len() > 0u64 {
         let open_res = ba_supervisor.sos_open_file_nofollow(file_path.clone(), ba_supervisor.SOS_OPEN_CREATE_NEW, 0o600u32)
         let fd = match open_res {
@@ -1149,8 +1146,7 @@ priv fn updr_wrap_fetch_err(path: str, e: str) -> str {
 }
 
 pub fn updr_fetch_bytes(http: UpdHttp, path: str, max_bytes: u64) -> Result<Vec<u8>, str>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
-        std.sys.TlsRoots, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
     let res = updr_http_get(http, path.clone(), max_bytes, "")
     match res {
         .Ok(out) => .Ok(out.data)
@@ -1159,8 +1155,7 @@ pub fn updr_fetch_bytes(http: UpdHttp, path: str, max_bytes: u64) -> Result<Vec<
 }
 
 pub fn updr_fetch_file(http: UpdHttp, url_path: str, max_bytes: u64, dest: str) -> Result<UpdHttpOut, str>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
-        std.sys.TlsRoots, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
     let res = updr_http_get(http, url_path.clone(), max_bytes, dest)
     match res {
         .Ok(out) => .Ok(out)
@@ -1169,8 +1164,7 @@ pub fn updr_fetch_file(http: UpdHttp, url_path: str, max_bytes: u64, dest: str) 
 }
 
 priv fn updr_copy_target_mem(http: UpdHttp, target: UpdTarget) -> Result<Vec<u8>, str>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
-        std.sys.TlsRoots, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
     let lim = if target.size >= std.u64.MAX { std.u64.MAX } else { target.size + 1u64 }
     let res = updr_fetch_bytes(http, target.url.clone(), lim)
     let data = match res {
@@ -1185,8 +1179,7 @@ priv fn updr_copy_target_mem(http: UpdHttp, target: UpdTarget) -> Result<Vec<u8>
 }
 
 pub fn updr_download(http: UpdHttp, release: UpdRelease, dest: str) -> Result<(), str>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
-        std.sys.TlsRoots, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
     let target = release.archive
     let lim = if target.size >= std.u64.MAX { std.u64.MAX } else { target.size + 1u64 }
     let res = updr_fetch_file(http, target.url.clone(), lim, dest)
@@ -1201,8 +1194,7 @@ pub fn updr_download(http: UpdHttp, release: UpdRelease, dest: str) -> Result<()
 }
 
 pub fn updr_resolve(channel: str, http: UpdHttp) -> Result<UpdRelease, str>
-    needs { ba_bridge.Bridge, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock,
-        std.sys.Random, std.sys.TlsRoots, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
     let plat_res = updr_platform()
     let plat = match plat_res {
         .Ok(p) => p
@@ -1249,7 +1241,7 @@ pub fn updr_resolve(channel: str, http: UpdHttp) -> Result<UpdRelease, str>
         .Ok(d) => d
         .Err(e) => { return .Err(e) }
     }
-    let pem = ba_bridge.rt_static_str(3u8)
+    let pem = rt_static_str(3u8)
     let key_res = updr_parse_spki_pem(pem)
     let key = match key_res {
         .Ok(k) => k

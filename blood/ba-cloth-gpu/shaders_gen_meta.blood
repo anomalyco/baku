@@ -2,4 +2,4 @@
 
 namespace ba_cloth_gpu
 
-pub const GARMENT_REVISION: str = "e0c175df9818ca486e0d82a3f860061d05b30d8fa80384cc0d30a6d193460fd9"
+pub const GARMENT_REVISION: str = "480efee7040c0c9d9354a41eb08c2e8f34ad28f99de0179ba74589bebf077f1e"

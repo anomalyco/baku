@@ -19,7 +19,13 @@
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <afunix.h>
 #include <windows.h>
+#include <io.h>
+#include <fcntl.h>
+#include <intrin.h>
 #else
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -431,7 +437,7 @@ uint32_t ba_hos_read_cancel_u8(uint64_t ptr) {
     if (ptr == 0u) return 0u;
 #if defined(_WIN32)
     volatile char *p = (volatile char *)(uintptr_t)ptr;
-    return (uint32_t)(uint8_t)InterlockedCompareExchange8(p, 0, 0);
+    return (uint32_t)(uint8_t)_InterlockedCompareExchange8(p, 0, 0);
 #else
     const _Atomic uint8_t *p = (const _Atomic uint8_t *)(const void *)(uintptr_t)ptr;
     return (uint32_t)atomic_load_explicit(p, memory_order_acquire);
@@ -761,6 +767,7 @@ static int ba_hos_parse_bsl(const uint8_t *data, size_t len, ba_hos_strv *out, b
     return 0;
 }
 
+#if !defined(_WIN32)
 static int ba_hos_env_override_key(const ba_hos_strv *kv, const char *key, size_t key_len) {
     for (size_t i = 0u; i + 1u < kv->n; i += 2u) {
         const char *k = kv->v[i];
@@ -768,6 +775,7 @@ static int ba_hos_env_override_key(const ba_hos_strv *kv, const char *key, size_
     }
     return 0;
 }
+#endif
 
 /* ---- Platform utility helpers ---- */
 
@@ -3016,3 +3024,124 @@ int64_t ba_hos_stdout_capture_end(void) {
     return total;
 #endif
 }
+
+/* ---- Inherited AF_UNIX renderer socket handoff (Windows) ---- */
+
+#if defined(_WIN32)
+static BOOL CALLBACK ba_hos_wsa_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    WSADATA wd;
+    return WSAStartup(MAKEWORD(2, 2), &wd) == 0 ? TRUE : FALSE;
+}
+
+static int ba_hos_wsa_ready(void) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    if (!InitOnceExecuteOnce(&once, ba_hos_wsa_init, NULL, NULL)) return -1;
+    return 0;
+}
+#endif
+
+int64_t ba_hos_win_inherit_socket(void) {
+#if defined(_WIN32)
+    if (ba_hos_wsa_ready() != 0) return -1;
+    HANDLE in_h = GetStdHandle(STD_INPUT_HANDLE);
+    if (in_h == NULL || in_h == INVALID_HANDLE_VALUE) return -1;
+    WSAPROTOCOL_INFOW info;
+    memset(&info, 0, sizeof(info));
+    uint8_t *raw = (uint8_t *)&info;
+    size_t need = sizeof(info);
+    size_t got = 0u;
+    while (got < need) {
+        DWORD want = (DWORD)((need - got) > 0x7fffffffu ? 0x7fffffffu : (need - got));
+        DWORD n = 0u;
+        if (!ReadFile(in_h, raw + got, want, &n, NULL) || n == 0u) return -1;
+        got += (size_t)n;
+    }
+    if (info.iAddressFamily != AF_UNIX) return -1;
+    SOCKET sock = WSASocketW(
+        info.iAddressFamily, info.iSocketType, info.iProtocol, &info, 0,
+        WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT
+    );
+    if (sock == INVALID_SOCKET) return -1;
+    return (int64_t)(uintptr_t)sock;
+#else
+    return -1;
+#endif
+}
+
+int32_t ba_hos_win_sock_read_exact(int64_t s, uint8_t *dst, size_t len) {
+#if defined(_WIN32)
+    if (s < 0 || (len > 0u && !dst)) return -1;
+    SOCKET sock = (SOCKET)(uintptr_t)s;
+    size_t done = 0u;
+    while (done < len) {
+        int want = (len - done) > 0x7fffffffu ? 0x7fffffff : (int)(len - done);
+        int r = recv(sock, (char *)(dst + done), want, 0);
+        if (r == 0) return done == 0u ? 1 : -1;
+        if (r < 0) {
+            int e = WSAGetLastError();
+            if (e == WSAEINTR) continue;
+            return -1;
+        }
+        done += (size_t)r;
+    }
+    return 0;
+#else
+    (void)s; (void)dst; (void)len;
+    return -1;
+#endif
+}
+
+int32_t ba_hos_win_sock_write_all(int64_t s, const uint8_t *src, size_t len) {
+#if defined(_WIN32)
+    if (s < 0 || (len > 0u && !src)) return -1;
+    SOCKET sock = (SOCKET)(uintptr_t)s;
+    size_t done = 0u;
+    while (done < len) {
+        int want = (len - done) > 0x7fffffffu ? 0x7fffffff : (int)(len - done);
+        int r = send(sock, (const char *)(src + done), want, 0);
+        if (r <= 0) {
+            if (r < 0 && WSAGetLastError() == WSAEINTR) continue;
+            return -1;
+        }
+        done += (size_t)r;
+    }
+    return 0;
+#else
+    (void)s; (void)src; (void)len;
+    return -1;
+#endif
+}
+
+int32_t ba_hos_win_sock_poll_read(int64_t s, int32_t ms) {
+#if defined(_WIN32)
+    if (s < 0) return -1;
+    WSAPOLLFD pfd;
+    pfd.fd = (SOCKET)(uintptr_t)s;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int r = WSAPoll(&pfd, 1, ms);
+    if (r < 0) {
+        if (WSAGetLastError() == WSAEINTR) return 0;
+        return -1;
+    }
+    if (r == 0) return 0;
+    int32_t out = 0;
+    if ((pfd.revents & (POLLIN | POLLRDNORM)) != 0) out |= 1;
+    if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) out |= 2;
+    return out;
+#else
+    (void)s; (void)ms;
+    return -1;
+#endif
+}
+
+void ba_hos_win_sock_close(int64_t s) {
+#if defined(_WIN32)
+    if (s < 0) return;
+    (void)closesocket((SOCKET)(uintptr_t)s);
+#else
+    (void)s;
+#endif
+}
+

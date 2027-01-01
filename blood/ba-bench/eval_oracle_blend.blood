@@ -279,7 +279,7 @@ pub fn check_linked_master_override(
 
 // -- continuity and camera cut ---------------------------------------------------------
 
-priv fn ob_open_engine_for_shot(shot_path: str) -> BenchEngine needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
+priv fn ob_open_engine_for_shot(shot_path: str) -> BenchEngine needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
     let eng = BenchEngine.init_default(false)?
     let open_res: Result<i32, BenchError> = try { .Ok(eng.file_open(shot_path)?) } catch { e => .Err(e) }
     match open_res {
@@ -291,7 +291,7 @@ priv fn ob_open_engine_for_shot(shot_path: str) -> BenchEngine needs { BenchFfi,
     }
 }
 
-priv fn ob_continuity_eval(mut eng: BenchEngine, root_name: str, cut_frame: i32, max_jump_m: f64) -> OracleCheck needs { BenchFfi, ba_bridge.Bridge } fails { BenchError } {
+priv fn ob_continuity_eval(mut eng: BenchEngine, root_name: str, cut_frame: i32, max_jump_m: f64) -> OracleCheck needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
     let fm2 = cut_frame - 2i32
     let fm1 = cut_frame - 1i32
     let fc = cut_frame
@@ -463,7 +463,7 @@ pub fn check_continuity_and_camera_cut(
     root_name: str,
     cut_frame: i32,
     max_jump_m: f64,
-) -> (OracleCheck, OracleCheck) needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+) -> (OracleCheck, OracleCheck) needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
     let eng = try {
         ob_open_engine_for_shot(shot_path)?
     } catch {

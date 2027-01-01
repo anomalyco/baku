@@ -5086,7 +5086,7 @@ priv fn home_cb_thread(move a: HomeCbArg) -> () needs { FarmOs, std.sys.Fs, std.
     }
 }
 
-priv fn home_watch_thread(move a: HomeWatchArg) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport } {
+priv fn home_watch_thread(move a: HomeWatchArg) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmTransport } {
     let HomeWatchArg { h, hub, conn, stop } = move a
     defer watch_hub_release(move hub)
     defer std.sync.Shared.release_mutex(move h)
@@ -5120,7 +5120,7 @@ priv fn home_watch_thread(move a: HomeWatchArg) -> () needs { FarmOs, std.sys.Fs
     }
 }
 
-pub fn home_serve_full(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, mut s: HomeServer, stop: view std.sync.Shared<std.sync.Atomic<bool>>, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, watch: WatchHub, cb: CBBroker) -> () needs { std.sys.Clock, FarmOs, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.Net, FarmTransport, std.sys.Threads } fails { FarmError } {
+pub fn home_serve_full(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, mut s: HomeServer, stop: view std.sync.Shared<std.sync.Atomic<bool>>, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, watch: WatchHub, cb: CBBroker) -> () needs { std.sys.Clock, FarmOs, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.Net, FarmTransport, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { FarmError } {
     if s.endpoint == 0u64 {
         let bound = home_listen(mut s, s.bind.port)?
         let _ = bound

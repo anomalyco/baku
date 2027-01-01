@@ -13,9 +13,8 @@ fn exit_u8(code: i32) -> u8 {
     }
 }
 
-fn print_version() -> i32 needs { ba_bridge.Bridge, std.sys.Stdio } {
-    let _ = rt_version()
-    let v = ba_bridge.take_out_str()
+fn print_version() -> i32 needs { std.sys.Stdio } {
+    let v = ba_spec.version_line()
     cli_print_text(v.clone())
     if !std.text.ends_with(v.clone(), "\n") {
         cli_print_text("\n".clone())
@@ -47,7 +46,7 @@ fn is_service_invocation(inv: Invocation) -> bool {
 }
 
 fn capture_farm_env() -> Result<ba_farm.FarmEnv, ba_farm.FarmError>
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, ba_farm.FarmOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, ba_farm.FarmOs, ba_farm.CloudMock } {
     try {
         let env = ba_farm.cfarm_capture_env()?
         Result.Ok(move env)
@@ -58,110 +57,272 @@ fn capture_farm_env() -> Result<ba_farm.FarmEnv, ba_farm.FarmError>
     }
 }
 
-pub fn main() -> u8 {
-    provide { ba_supervisor.SupOs, ba_supervisor.SupSyms, ba_bridge.Bridge, baku_client.SceneSocket, std.os.Libc, std.sys.Host, std.sys.Threads.Live, ba_farm.FarmOs, crypto.awslc.Sys, crypto.awslc.Live, ba_farm.FarmTransport.P2p, tls.Unaudited } {
-        std.sys.Process.ignore_sigpipe()
-        ba_bridge.Bridge.eng_install_cp_hook(ba_supervisor.cp_hook_tramp_addr(), 0u64)
-        let farm_env_res = capture_farm_env()
-        let farm_env = match farm_env_res {
-            .Ok(e) => e
-            .Err(err) => {
-                std.sys.Stdio.eprintln(ba_farm.FarmError.format(err))
-                return exit_u8(EXIT_FAILURE)
+pub fn cli_args_may_need_gpu(argv: [str]) -> bool {
+    let i: u64 = 0u64
+    let cmd_seen = false
+    let cmd = "".clone()
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "--" {
+            break
+        }
+        if a == "--native" || a == "--native-strict" ||
+            a.starts_with("--native=") || a.starts_with("--native-strict=") {
+            return true
+        }
+        if !cmd_seen {
+            if a == "--session" || a == "--runtime-dir" || a == "--socket" ||
+                a == "--token" || a == "--request-key" || a == "--idle-shutdown" ||
+                a == "--disable-extension" || a == "-s" {
+                i = i + 2u64
+                continue
+            }
+            if !a.starts_with("-") {
+                cmd = a.clone()
+                cmd_seen = true
+                break
             }
         }
-        let argv = std.os.args()
-        if argv.len() == 2u64 && argv[0] == "__cycles_serve" {
-            return exit_u8(exec_cycles_serve(argv[1].clone()))
+        i = i + 1u64
+    }
+    if !cmd_seen || cmd.is_empty() {
+        return false
+    }
+    if cmd == "-V" || cmd == "--version" || cmd == "version" ||
+        cmd == "-h" || cmd == "--help" || cmd == "help" ||
+        cmd == "guide" || cmd == "describe" || cmd == "commands" ||
+        cmd == "search" || cmd == "changelog" || cmd == "update" ||
+        cmd == "daemon" || cmd == "session.list" || cmd == "status" ||
+        cmd == "tasks" || cmd == "mcp" || cmd == "worker" ||
+        cmd == "farm" || cmd == "observe" || cmd == "ext" ||
+        cmd == "image" || cmd == "texture" || cmd == "cloth" ||
+        cmd == "softbody" {
+        return false
+    }
+    true
+}
+
+pub fn run_cli_body() -> u8 needs {
+    std.sys.Host,
+    std.sys.FsSys,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Threads,
+    std.sys.Poll,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    std.sys.Unix,
+    std.sys.Tty,
+    std.os.Libc,
+    baku_client.SceneSocket,
+    ba_host.HostOs,
+    ba_ext.ExtOs,
+    ba_ffi.LiveFarmSyms,
+    ba_core.CoreOs,
+    ba_commands.svc.host.CmdEnv,
+    ba_supervisor.SupOs,
+    ba_supervisor.SupSyms,
+    ba_farm.FarmHost,
+    ba_farm.FarmTransport,
+    ba_farm.FarmOs,
+    ba_farm.CloudMock,
+    ba_edit.EditOs,
+    ba_edit.codec.EditMedia,
+    tls.Tls,
+    graphics.gpu.Gpu
+} {
+    std.sys.Process.ignore_sigpipe()
+    ba_host.install_cp_hook(ba_supervisor.cp_hook_tramp_addr(), 0u64)
+    ba_ffi.install_live_farm_hook()
+    let farm_env_res = capture_farm_env()
+    let farm_env = match farm_env_res {
+        .Ok(e) => e
+        .Err(err) => {
+            std.sys.Stdio.eprintln(ba_farm.FarmError.format(err))
+            return exit_u8(EXIT_FAILURE)
         }
-        if argv.len() == 1u64 && (argv[0] == "-V" || argv[0] == "--version" || argv[0] == "version") {
-            return exit_u8(print_version())
-        }
-        let parsed = match parse_args(argv) {
-            .Ok(p) => p
-            .Err(err) => {
-                if !err.misplaced.is_empty() {
-                    let rc = exec_misplaced_flag(err.misplaced)
-                    return exit_u8(rc)
-                }
-                let rc = cli_print_error(err.code, err.message, err.hint, err.exit_code, false)
+    }
+    let argv = std.os.args()
+    if argv.len() == 2u64 && argv[0] == "__cycles_serve" {
+        return exit_u8(exec_cycles_serve(argv[1].clone()))
+    }
+    if argv.len() == 1u64 && (argv[0] == "-V" || argv[0] == "--version" || argv[0] == "version") {
+        return exit_u8(print_version())
+    }
+    let parsed = match parse_args(argv) {
+        .Ok(p) => p
+        .Err(err) => {
+            if !err.misplaced.is_empty() {
+                let rc = exec_misplaced_flag(err.misplaced)
                 return exit_u8(rc)
             }
+            let rc = cli_print_error(err.code, err.message, err.hint, err.exit_code, false)
+            return exit_u8(rc)
         }
-        let g = parsed.globals
-        let root = cli_runtime_root(g.clone())
-        ba_supervisor.prune_stale_scratch_dirs(root)
-        let init_rc = ba_bridge.rt_call_empty(ba_bridge.RT_CLI_ENGINE_INIT)
-        if init_rc != 0 {
-            let msg = ba_bridge.take_err_str()
+    }
+    let g = parsed.globals
+    let root = cli_runtime_root(g.clone())
+    ba_supervisor.prune_stale_scratch_dirs(root)
+    match ba_host.cli_engine_init() {
+        .Ok(()) => {}
+        .Err(msg) => {
             if !msg.is_empty() {
                 std.sys.Stdio.eprintln(msg)
             }
-            return exit_u8(init_rc)
+            return exit_u8(EXIT_FAILURE)
         }
-        if g.request_key.len() > 0u64 && !is_run_invocation(parsed.invocation) {
-            let error = cli_err_hint(
-                "VALIDATION_ERROR",
-                "--request-key applies to session.open and session.reset",
-                "Pass it with the command it identifies, e.g. ba --request-key open-1 --session shot04 session.reset.",
-            )
-            let rc = cli_print_err(error, g.pretty)
-            return exit_u8(if rc != 0 { rc } else { EXIT_USAGE })
+    }
+    if g.request_key.len() > 0u64 && !is_run_invocation(parsed.invocation) {
+        let error = cli_err_hint(
+            "VALIDATION_ERROR",
+            "--request-key applies to session.open and session.reset",
+            "Pass it with the command it identifies, e.g. ba --request-key open-1 --session shot04 session.reset.",
+        )
+        let rc = cli_print_err(error, g.pretty)
+        return exit_u8(if rc != 0 { rc } else { EXIT_USAGE })
+    }
+    if g.native_strict && is_service_invocation(parsed.invocation) {
+        let error = cli_err("FallbackRequired", "FallbackRequired: service command requires ba-daemon")
+        let o = std.json.object()
+        o.push("reason", .Str { value: "service command requires ba-daemon" })
+        error.details = .Some(o.finish())
+        let rc = cli_print_err(error, g.pretty)
+        return exit_u8(if rc != 0 { rc } else { EXIT_FAILURE })
+    }
+    let g_bsl = globals_to_bsl(g.clone())
+    let code: i32 = match parsed.invocation {
+        .Help => exec_help()
+        .SubHelp(text) => {
+            cli_print_text(text)
+            EXIT_OK
         }
-        if g.native_strict && is_service_invocation(parsed.invocation) {
-            let error = cli_err("FallbackRequired", "FallbackRequired: service command requires ba-daemon")
-            let o = std.json.object()
-            o.push("reason", .Str { value: "service command requires ba-daemon" })
-            error.details = .Some(o.finish())
-            let rc = cli_print_err(error, g.pretty)
-            return exit_u8(if rc != 0 { rc } else { EXIT_FAILURE })
-        }
-        let g_bsl = globals_to_bsl(g.clone())
-        let code: i32 = match parsed.invocation {
-            .Help => exec_help()
-            .SubHelp(text) => {
-                cli_print_text(text)
-                EXIT_OK
+        .Version => print_version()
+        .Guide(args) => exec_guide_registry(g, args)
+        .Describe(args) => {
+            let is_describe = match parsed.command {
+                .Some(c) => c == "describe"
+                .None => false
             }
-            .Version => print_version()
-            .Guide(args) => exec_guide_registry(g, args)
-            .Describe(args) => {
-                let is_describe = match parsed.command {
-                    .Some(c) => c == "describe"
-                    .None => false
-                }
-                if is_describe {
-                    if diff_matches_describe(args.clone()) {
-                        exec_diff_describe(g, args)
-                    } else {
-                        exec_describe(g, args)
-                    }
+            if is_describe {
+                if diff_matches_describe(args.clone()) {
+                    exec_diff_describe(g, args)
                 } else {
-                    exec_guide_registry(g, args)
+                    exec_describe(g, args)
                 }
+            } else {
+                exec_guide_registry(g, args)
             }
-            .Commands(args) => exec_commands(g, args)
-            .Search(args) => exec_search(g, args)
-            .Daemon(args) => exec_daemon(g, args)
-            .SessionList(args) => exec_session_list(g, args)
-            .Observe(args) => exec_observe(g, args)
-            .Extension(args) => exec_extension(g, args)
-            .ClothPresets => exec_cloth_presets(g)
-            .SoftbodyPresets => exec_softbody_presets(g)
-            .Fluid(args) => exec_fluid(g, args)
-            .Worker(args) => ba_farm.cworker_run(farm_env, g_bsl, args)
-            .Mcp(args) => exec_mcp(g, args)
-            .Update(args) => exec_update(g, args)
-            .Changelog(args) => exec_changelog(g, args)
-            .RunScript(args) => exec_run(g, farm_env, args)
-            .Run { cmd, args } => {
-                if cmd == "program.run" {
-                    exec_program_run(g, args)
-                } else {
-                    exec_command(g, farm_env, cmd, args)
+        }
+        .Commands(args) => exec_commands(g, args)
+        .Search(args) => exec_search(g, args)
+        .Daemon(args) => exec_daemon(g, args)
+        .SessionList(args) => exec_session_list(g, args)
+        .Observe(args) => exec_observe(g, args)
+        .Extension(args) => exec_extension(g, args)
+        .ClothPresets => exec_cloth_presets(g)
+        .SoftbodyPresets => exec_softbody_presets(g)
+        .Fluid(args) => exec_fluid(g, args)
+        .Worker(args) => ba_farm.cworker_run(farm_env, g_bsl, args)
+        .Mcp(args) => exec_mcp(g, args)
+        .Update(args) => exec_update(g, args)
+        .Changelog(args) => exec_changelog(g, args)
+        .RunScript(args) => exec_run(g, farm_env, args)
+        .Run { cmd, args } => {
+            if cmd == "program.run" {
+                exec_program_run(g, args)
+            } else {
+                exec_command(g, farm_env, cmd, args)
+            }
+        }
+    }
+    exit_u8(code)
+}
+
+pub extern service CliRoot {
+    fn run_stock() -> i32 = "ba_cli_root_stock";
+}
+
+@target(os: "macos")
+@c_fn("ba_cli_root_stock")
+pub fn ba_cli_root_stock_macos() -> i32 {
+    let argv = provide { std.sys.Host } { std.os.args() }
+    if cli_args_may_need_gpu(argv) {
+        let has_gpu = provide { std.sys.SystemEnv, graphics.gpu_runtime.MetalSys } {
+            !ba_host.gpu_disabled_by_env() && graphics.gpu_runtime.is_metal_device_available()
+        }
+        if has_gpu {
+            provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, baku_client.SceneSocket, ba_supervisor.SupSyms, ba_ffi.LiveAllOs, ba_host.FarmHostLiveEnv, ba_ffi.LiveFarmSyms, ba_farm.CloudMock.Off, crypto.awslc.Sys, crypto.awslc.Live, ba_farm.FarmTransport.P2p, tls.Unaudited, graphics.gpu_runtime.Metal } {
+                provide { ba_ffi.LiveCmdServices } {
+                    return run_cli_body().to_i32()
                 }
             }
         }
-        exit_u8(code)
+    }
+    provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, baku_client.SceneSocket, ba_supervisor.SupSyms, ba_ffi.LiveAllOs, ba_host.FarmHostLiveEnv, ba_ffi.LiveFarmSyms, ba_farm.CloudMock.Off, crypto.awslc.Sys, crypto.awslc.Live, ba_farm.FarmTransport.P2p, tls.Unaudited, graphics.gpu.Gpu.Sim } {
+        provide { ba_ffi.LiveCmdServices } {
+            run_cli_body().to_i32()
+        }
+    }
+}
+
+@target(os: "linux")
+@c_fn("ba_cli_root_stock")
+pub fn ba_cli_root_stock_linux() -> i32 {
+    let argv = provide { std.sys.Host } { std.os.args() }
+    if cli_args_may_need_gpu(argv) {
+        let has_gpu = provide { std.sys.SystemEnv, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } {
+                ba_host.vulkan_hw_available()
+            }
+        }
+        if has_gpu {
+            provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost, baku_client.SceneSocket, ba_supervisor.SupSyms, ba_ffi.LiveAllOs, ba_host.FarmHostLiveEnv, ba_ffi.LiveFarmSyms, ba_farm.CloudMock.Off, crypto.awslc.Sys, crypto.awslc.Live, ba_farm.FarmTransport.P2p, tls.Unaudited } {
+                provide { graphics.gpu_runtime.Vulkan, ba_ffi.LiveCmdServices } {
+                    return run_cli_body().to_i32()
+                }
+            }
+        }
+    }
+    provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, baku_client.SceneSocket, ba_supervisor.SupSyms, ba_ffi.LiveAllOs, ba_host.FarmHostLiveEnv, ba_ffi.LiveFarmSyms, ba_farm.CloudMock.Off, crypto.awslc.Sys, crypto.awslc.Live, ba_farm.FarmTransport.P2p, tls.Unaudited, graphics.gpu.Gpu.Sim } {
+        provide { ba_ffi.LiveCmdServices } {
+            run_cli_body().to_i32()
+        }
+    }
+}
+
+@target(os: "windows")
+@c_fn("ba_cli_root_stock")
+pub fn ba_cli_root_stock_windows() -> i32 {
+    let argv = provide { std.sys.Host } { std.os.args() }
+    if cli_args_may_need_gpu(argv) {
+        let has_gpu = provide { std.sys.SystemEnv, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } {
+                ba_host.vulkan_hw_available()
+            }
+        }
+        if has_gpu {
+            provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost, baku_client.SceneSocket, ba_supervisor.SupSyms, ba_ffi.LiveAllOs, ba_host.FarmHostLiveEnv, ba_ffi.LiveFarmSyms, ba_farm.CloudMock.Off, crypto.awslc.Sys, crypto.awslc.Live, ba_farm.FarmTransport.P2p, tls.Unaudited } {
+                provide { graphics.gpu_runtime.Vulkan, ba_ffi.LiveCmdServices } {
+                    return run_cli_body().to_i32()
+                }
+            }
+        }
+    }
+    provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, std.os.Libc, baku_client.SceneSocket, ba_supervisor.SupSyms, ba_ffi.LiveAllOs, ba_host.FarmHostLiveEnv, ba_ffi.LiveFarmSyms, ba_farm.CloudMock.Off, crypto.awslc.Sys, crypto.awslc.Live, ba_farm.FarmTransport.P2p, tls.Unaudited, graphics.gpu.Gpu.Sim } {
+        provide { ba_ffi.LiveCmdServices } {
+            run_cli_body().to_i32()
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { CliRoot } {
+        exit_u8(CliRoot.run_stock())
     }
 }

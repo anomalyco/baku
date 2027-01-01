@@ -3,21 +3,199 @@ namespace ba_edit.frames
 // Frame proof, cache keys, receipts/manifests/reports, binary codecs, legacy
 // JSON codecs, verification, versions, and the content-addressed store.
 
-pub const RECEIPT_MAGIC: [u8; 8] = b"BAFR0001"
-pub const MANIFEST_MAGIC: [u8; 8] = b"BAFM0001"
-pub const REPORT_MAGIC: [u8; 8] = b"BAFP0001"
-pub const RECEIPT_VERSION: u32 = 1u32
-pub const MANIFEST_VERSION: u32 = 1u32
-pub const REPORT_VERSION: u32 = 1u32
-pub const RECEIPT_BYTES: u64 = 152u64
-pub const RECEIPT_EXT: str = "bfr"
-pub const MANIFEST_FILE: str = "frames.bfm"
-pub const REPORT_FILE: str = "frame-report.bfrp"
+pub const RECEIPT_MAGIC: [u8; 8] = ba_frames.RECEIPT_MAGIC
+pub const MANIFEST_MAGIC: [u8; 8] = ba_frames.MANIFEST_MAGIC
+pub const REPORT_MAGIC: [u8; 8] = ba_frames.REPORT_MAGIC
+pub const RECEIPT_VERSION: u32 = ba_frames.RECEIPT_VERSION
+pub const MANIFEST_VERSION: u32 = ba_frames.MANIFEST_VERSION
+pub const REPORT_VERSION: u32 = ba_frames.REPORT_VERSION
+pub const RECEIPT_BYTES: u64 = ba_frames.RECEIPT_BYTES
+pub const RECEIPT_EXT: str = ba_frames.RECEIPT_EXT
+pub const MANIFEST_FILE: str = ba_frames.MANIFEST_FILE
+pub const REPORT_FILE: str = ba_frames.REPORT_FILE
 
 priv const frm_STAGE_PREFIX: str = ".ba-render-"
 priv const frm_STAGE_OWNER: str = ".ba-stage-v1"
 priv const frm_STAGE_RANDOM: u64 = 16u64
 priv const frm_ALPHABET: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+// ---- ba_frames bridge conversions ----
+
+priv fn frm_bf_format(f: FrameFormat) -> ba_frames.FrameFormat {
+    match f {
+        .Png => .Png
+        .OpenExr => .OpenExr
+        .OpenExrMultilayer => .OpenExrMultilayer
+    }
+}
+
+priv fn frm_from_bf_format(f: ba_frames.FrameFormat) -> FrameFormat {
+    match f {
+        .Png => .Png
+        .OpenExr => .OpenExr
+        .OpenExrMultilayer => .OpenExrMultilayer
+    }
+}
+
+priv fn frm_bf_stats(s: ba_imaging.ImageStats) -> ba_frames.ImageStats {
+    ba_frames.ImageStats {
+        width: s.width,
+        height: s.height,
+        mean_luma: s.mean_luma,
+        min_luma: s.min_luma,
+        max_luma: s.max_luma,
+        std_luma: s.std_luma,
+        clipped_pct: s.clipped_pct,
+        is_blank: s.is_blank,
+    }
+}
+
+priv fn frm_from_bf_stats(s: ba_frames.ImageStats) -> ba_imaging.ImageStats {
+    ba_imaging.ImageStats {
+        width: s.width,
+        height: s.height,
+        mean_luma: s.mean_luma,
+        min_luma: s.min_luma,
+        max_luma: s.max_luma,
+        std_luma: s.std_luma,
+        clipped_pct: s.clipped_pct,
+        is_blank: s.is_blank,
+    }
+}
+
+priv fn frm_bf_receipt(r: Receipt) -> ba_frames.Receipt {
+    ba_frames.Receipt {
+        frame: r.frame,
+        key: r.key.clone(),
+        blob: r.blob.clone(),
+        pixels: r.pixels.clone(),
+        bytes: r.bytes,
+        depth: r.depth,
+        alpha: r.alpha,
+        format: frm_bf_format(r.format),
+        stats: frm_bf_stats(r.stats),
+    }
+}
+
+priv fn frm_from_bf_receipt(r: ba_frames.Receipt) -> Receipt {
+    Receipt {
+        frame: r.frame,
+        key: r.key.clone(),
+        blob: r.blob.clone(),
+        pixels: r.pixels.clone(),
+        bytes: r.bytes,
+        depth: r.depth,
+        alpha: r.alpha,
+        format: frm_from_bf_format(r.format),
+        stats: frm_from_bf_stats(r.stats),
+    }
+}
+
+priv fn frm_bf_frozen(f: Frozen) -> ba_frames.Frozen {
+    let passes = Vec.with_capacity<str>(f.passes.len())
+    let i: u64 = 0u64
+    while i < f.passes.len() {
+        passes.push(f.passes[i].clone())
+        i += 1u64
+    }
+    let mapped = Map.new<i32, str>()
+    for k in f.mapped.keys_view() {
+        let v = f.mapped.lookup(k) ?? ""
+        mapped.insert(k, v.clone())
+    }
+    ba_frames.Frozen {
+        scene: f.scene.clone(),
+        renderer: f.renderer.clone(),
+        size: [f.size[0], f.size[1]],
+        file_format: frm_bf_format(f.file_format),
+        camera: f.camera.clone(),
+        passes: passes,
+        mapped: mapped,
+    }
+}
+
+priv fn frm_from_bf_frozen(f: ba_frames.Frozen) -> Frozen {
+    let passes = Vec.with_capacity<str>(f.passes.len())
+    let i: u64 = 0u64
+    while i < f.passes.len() {
+        passes.push(f.passes[i].clone())
+        i += 1u64
+    }
+    let mapped = Map.new<i32, str>()
+    for k in f.mapped.keys_view() {
+        let v = f.mapped.lookup(k) ?? ""
+        mapped.insert(k, v.clone())
+    }
+    Frozen {
+        scene: f.scene.clone(),
+        renderer: f.renderer.clone(),
+        size: [f.size[0], f.size[1]],
+        file_format: frm_from_bf_format(f.file_format),
+        camera: f.camera.clone(),
+        passes: passes,
+        mapped: mapped,
+    }
+}
+
+priv fn frm_bf_manifest(m: Manifest) -> ba_frames.Manifest {
+    let frames = Vec.with_capacity<ba_frames.Receipt>(m.frames.len())
+    let i: u64 = 0u64
+    while i < m.frames.len() {
+        frames.push(frm_bf_receipt(m.frames[i].clone()))
+        i += 1u64
+    }
+    ba_frames.Manifest {
+        frozen: frm_bf_frozen(m.frozen.clone()),
+        frames: frames,
+    }
+}
+
+priv fn frm_from_bf_manifest(m: ba_frames.Manifest) -> Manifest {
+    let frames = Vec.with_capacity<Receipt>(m.frames.len())
+    let i: u64 = 0u64
+    while i < m.frames.len() {
+        frames.push(frm_from_bf_receipt(m.frames[i].clone()))
+        i += 1u64
+    }
+    Manifest {
+        frozen: frm_from_bf_frozen(m.frozen.clone()),
+        frames: frames,
+    }
+}
+
+priv fn frm_bf_report(r: Report) -> ba_frames.Report {
+    let runs = Vec.with_capacity<[i32; 3]>(r.runs.len())
+    let i: u64 = 0u64
+    while i < r.runs.len() {
+        runs.push(r.runs[i])
+        i += 1u64
+    }
+    ba_frames.Report {
+        requested: r.requested,
+        hit_verified: r.hit_verified,
+        rematerialized: r.rematerialized,
+        rendered: r.rendered,
+        rejected: r.rejected,
+        runs: runs,
+    }
+}
+
+priv fn frm_from_bf_report(r: ba_frames.Report) -> Report {
+    let runs = Vec.with_capacity<[i32; 3]>(r.runs.len())
+    let i: u64 = 0u64
+    while i < r.runs.len() {
+        runs.push(r.runs[i])
+        i += 1u64
+    }
+    Report {
+        requested: r.requested,
+        hit_verified: r.hit_verified,
+        rematerialized: r.rematerialized,
+        rendered: r.rendered,
+        rejected: r.rejected,
+        runs: runs,
+    }
+}
 
 // ---- Output format ----
 
@@ -29,16 +207,10 @@ pub enum FrameFormat {
 }
 
 pub fn FrameFormat.parse(name: str) -> FrameFormat fails { ba_edit.Error } {
-    if name == "PNG" {
-        return .Png
+    match ba_frames.FrameFormat.parse(name.clone()) {
+        .Ok(v) => frm_from_bf_format(v),
+        .Err(e) => fail ba_edit.err(e)
     }
-    if name == "OPEN_EXR" {
-        return .OpenExr
-    }
-    if name == "OPEN_EXR_MULTILAYER" {
-        return .OpenExrMultilayer
-    }
-    fail ba_edit.err("unsupported frame format '${name}'")
 }
 
 pub fn FrameFormat.default() -> FrameFormat {
@@ -46,52 +218,34 @@ pub fn FrameFormat.default() -> FrameFormat {
 }
 
 pub fn FrameFormat.as_str(f: FrameFormat) -> str {
-    match f {
-        .Png => "PNG"
-        .OpenExr => "OPEN_EXR"
-        .OpenExrMultilayer => "OPEN_EXR_MULTILAYER"
-    }
+    ba_frames.FrameFormat.as_str(frm_bf_format(f))
 }
 
 pub fn FrameFormat.extension(f: FrameFormat) -> str {
-    match f {
-        .Png => "png"
-        .OpenExr => "exr"
-        .OpenExrMultilayer => "exr"
-    }
+    ba_frames.FrameFormat.extension(frm_bf_format(f))
 }
 
 pub fn FrameFormat.tag(f: FrameFormat) -> u8 {
-    match f {
-        .Png => 0u8
-        .OpenExr => 1u8
-        .OpenExrMultilayer => 2u8
-    }
+    ba_frames.FrameFormat.tag(frm_bf_format(f))
 }
 
 pub fn FrameFormat.from_tag(tag: u8) -> FrameFormat fails { ba_edit.Error } {
-    if tag == 0u8 {
-        return .Png
+    match ba_frames.FrameFormat.from_tag(tag) {
+        .Ok(v) => frm_from_bf_format(v),
+        .Err(e) => fail ba_edit.err(e)
     }
-    if tag == 1u8 {
-        return .OpenExr
-    }
-    if tag == 2u8 {
-        return .OpenExrMultilayer
-    }
-    fail ba_edit.err("unknown frame format tag ${tag}")
 }
 
 pub fn FrameFormat.is_png(f: FrameFormat) -> bool {
-    f == .Png
+    ba_frames.FrameFormat.is_png(frm_bf_format(f))
 }
 
 pub fn FrameFormat.is_exr(f: FrameFormat) -> bool {
-    f == .OpenExr || f == .OpenExrMultilayer
+    ba_frames.FrameFormat.is_exr(frm_bf_format(f))
 }
 
 pub fn FrameFormat.is_default(f: FrameFormat) -> bool {
-    f == .Png
+    ba_frames.FrameFormat.is_default(frm_bf_format(f))
 }
 
 @derive(Copy, Eq, Show)
@@ -129,42 +283,26 @@ pub fn Frozen.new(
 }
 
 pub fn Frozen.from_digests(size: [u32; 2], scene: str, renderer: str) -> Frozen {
-    Frozen {
-        scene: scene.clone(),
-        renderer: renderer.clone(),
-        size: size,
-        file_format: .Png,
-        camera: .None,
-        passes: Vec.new<str>(),
-        mapped: Map.new<i32, str>(),
-    }
+    frm_from_bf_frozen(ba_frames.Frozen.from_digests(size, scene.clone(), renderer.clone()))
 }
 
 pub fn Frozen.with_format(move f: Frozen, file_format: FrameFormat) -> Frozen {
-    f.file_format = file_format
-    f
+    let bf = ba_frames.Frozen.with_format(move frm_bf_frozen(f), frm_bf_format(file_format))
+    frm_from_bf_frozen(bf)
 }
 
 pub fn Frozen.with_camera(move f: Frozen, camera: Option<str>) -> Frozen {
-    f.camera = camera.clone()
-    f
+    let bf = ba_frames.Frozen.with_camera(move frm_bf_frozen(f), camera.clone())
+    frm_from_bf_frozen(bf)
 }
 
 pub fn Frozen.with_passes(move f: Frozen, passes: [str]) -> Frozen {
-    let sorted = Vec.with_capacity<str>(passes.len())
-    let i: u64 = 0u64
-    while i < passes.len() {
-        sorted.push(passes[i].clone())
-        i += 1u64
-    }
-    sorted.sort()
-    sorted.dedup()
-    f.passes = sorted
-    f
+    let bf = ba_frames.Frozen.with_passes(move frm_bf_frozen(f), passes)
+    frm_from_bf_frozen(bf)
 }
 
 pub fn Frozen.is_legacy_png(f: Frozen) -> bool {
-    f.file_format == .Png && f.camera is .None && f.passes.len() == 0u64
+    ba_frames.Frozen.is_legacy_png(frm_bf_frozen(f))
 }
 
 pub fn Frozen.passes_digest(f: Frozen) -> Option<str> {
@@ -309,15 +447,7 @@ pub struct Receipt {
 }
 
 pub fn Receipt.eq(a: Receipt, b: Receipt) -> bool {
-    a.frame == b.frame
-        && a.key == b.key
-        && a.blob == b.blob
-        && a.pixels == b.pixels
-        && a.bytes == b.bytes
-        && a.depth == b.depth
-        && a.alpha == b.alpha
-        && a.format == b.format
-        && ba_imaging.ImageStats.eq(a.stats, b.stats)
+    ba_frames.fst_receipt_eq(frm_bf_receipt(a), frm_bf_receipt(b))
 }
 
 pub struct Manifest {
@@ -436,80 +566,15 @@ pub fn lock(path: str) -> ba_edit.OsLock needs { ba_edit.EditOs } fails { ba_edi
 }
 
 pub fn path(dir: str, frame: i32) -> str {
-    path_for(dir, frame, .Png)
+    ba_frames.frm_frame_path(dir, frame)
 }
 
 pub fn path_for(dir: str, frame: i32, format: FrameFormat) -> str {
-    let num = frm_frame_num(frame)
-    let ext = FrameFormat.extension(format)
-    let name = "frame_${num}.${ext}"
-    ba_edit.path_join(dir.clone(), name)
-}
-
-priv fn frm_frame_num(frame: i32) -> str {
-    let v = frame.to_i64()
-    let neg = v < 0i64
-    let mag: i64 = if neg { -v } else { v }
-    let digits = "${mag}"
-    let used = if neg { digits.len() + 1u64 } else { digits.len() }
-    let zeros: u64 = if used < 4u64 { 4u64 - used } else { 0u64 }
-    let out = std.text.with_capacity(16u64)
-    if neg {
-        out.push("-")
-    }
-    let i: u64 = 0u64
-    while i < zeros {
-        out.push("0")
-        i += 1u64
-    }
-    out.push(digits)
-    out
+    ba_frames.frm_frame_path_for(dir, frame, frm_bf_format(format))
 }
 
 pub fn runs(frames: [i32], step: i32, limit: u64) -> Vec<Vec<i32>> {
-    let out = Vec.new<Vec<i32>>()
-    let n = frames.len()
-    if n == 0u64 {
-        return out
-    }
-    let chunk: u64 = if limit == 0u64 { 1u64 } else { limit }
-    let current = Vec.new<i32>()
-    let i: u64 = 0u64
-    while i < n {
-        if i == 0u64 {
-            current.push(frames[0])
-        } else {
-            let prev64 = frames[i - 1u64].to_i64()
-            let step64 = step.to_i64()
-            let sum = prev64 + step64
-            let cont = sum >= -2147483648i64 && sum <= 2147483647i64 && sum.to_i32() == frames[i]
-            if !cont {
-                frm_push_chunks(mut out, current.clone(), chunk)
-                current.clear()
-            }
-            current.push(frames[i])
-        }
-        i += 1u64
-    }
-    frm_push_chunks(mut out, current, chunk)
-    out
-}
-
-priv fn frm_push_chunks(mut out: Vec<Vec<i32>>, run: Vec<i32>, chunk: u64) {
-    let n = run.len()
-    let i: u64 = 0u64
-    while i < n {
-        let rem = n - i
-        let take: u64 = if rem < chunk { rem } else { chunk }
-        let part = Vec.with_capacity<i32>(take)
-        let j: u64 = 0u64
-        while j < take {
-            part.push(run[i + j])
-            j += 1u64
-        }
-        out.push(move part)
-        i += take
-    }
+    ba_frames.frm_frame_runs(frames, step, limit)
 }
 
 // ---- Packed key hasher (v2) ----
@@ -610,465 +675,56 @@ pub fn KeyHasher.finish_hex(move h: KeyHasher) -> str {
 
 // ---- Binary codecs ----
 
-priv fn frm_hex_nibble(c: u8) -> u8 fails { ba_edit.Error } {
-    if c >= 48u8 && c <= 57u8 {
-        return c - 48u8
-    }
-    if c >= 97u8 && c <= 102u8 {
-        return c - 97u8 + 10u8
-    }
-    if c >= 65u8 && c <= 70u8 {
-        return c - 65u8 + 10u8
-    }
-    fail ba_edit.err("invalid hex digit in digest")
-}
-
 pub fn hex_to_32(s: str) -> [u8; 32] fails { ba_edit.Error } {
-    if s.len() != 64u64 {
-        fail ba_edit.err("expected 64-char hex digest, got ${s.len()}")
+    match ba_frames.bin_hex_to_32(s.clone()) {
+        .Ok(v) => v,
+        .Err(e) => fail ba_edit.err(e)
     }
-    let out: [u8; 32] = [0u8; 32]
-    let i: u64 = 0u64
-    while i < 32u64 {
-        let hi = frm_hex_nibble(s.byte(i * 2u64))?
-        let lo = frm_hex_nibble(s.byte(i * 2u64 + 1u64))?
-        out[i] = (hi << 4u8) | lo
-        i += 1u64
-    }
-    out
 }
 
 pub fn hex_from_32(bytes: [u8; 32]) -> str {
-    std.enc.hex_32(bytes)
-}
-
-priv struct frm_Reader {
-    pub buf: [u8]
-    pub pos: u64
-}
-
-priv fn frm_reader_new(buf: [u8]) -> frm_Reader from { buf } {
-    frm_Reader { buf: buf, pos: 0u64 }
-}
-
-priv fn frm_r_remaining(r: frm_Reader) -> u64 {
-    if r.pos >= r.buf.len() {
-        return 0u64
-    }
-    r.buf.len() - r.pos
-}
-
-priv fn frm_r_end(r: frm_Reader, n: u64) -> u64 fails { ba_edit.Error } {
-    if n > std.u64.MAX - r.pos {
-        fail ba_edit.err("binary offset overflow")
-    }
-    let end = r.pos + n
-    if end > r.buf.len() {
-        fail ba_edit.err("truncated binary record")
-    }
-    end
-}
-
-priv fn frm_r_u8(mut r: frm_Reader) -> u8 fails { ba_edit.Error } {
-    let end = frm_r_end(r, 1u64)?
-    let v = r.buf[r.pos]
-    r.pos = end
-    v
-}
-
-priv fn frm_r_bool(mut r: frm_Reader) -> bool fails { ba_edit.Error } {
-    let v = frm_r_u8(mut r)?
-    if v == 0u8 {
-        return false
-    }
-    if v == 1u8 {
-        return true
-    }
-    fail ba_edit.err("invalid binary bool ${v}")
-}
-
-priv fn frm_r_i32(mut r: frm_Reader) -> i32 fails { ba_edit.Error } {
-    let end = frm_r_end(r, 4u64)?
-    let v = ba_edit.read_i32_le(r.buf, r.pos)
-    r.pos = end
-    v
-}
-
-priv fn frm_r_u32(mut r: frm_Reader) -> u32 fails { ba_edit.Error } {
-    let end = frm_r_end(r, 4u64)?
-    let v = ba_edit.read_u32_le(r.buf, r.pos)
-    r.pos = end
-    v
-}
-
-priv fn frm_r_u64(mut r: frm_Reader) -> u64 fails { ba_edit.Error } {
-    let end = frm_r_end(r, 8u64)?
-    let v = ba_edit.read_u64_le(r.buf, r.pos)
-    r.pos = end
-    v
-}
-
-priv fn frm_r_f32(mut r: frm_Reader) -> f32 fails { ba_edit.Error } {
-    let bits = frm_r_u32(mut r)?
-    let v = std.f32.from_bits(bits)
-    if !std.f32.is_finite(v) {
-        fail ba_edit.err("non-finite float in binary record")
-    }
-    v
-}
-
-priv fn frm_r_arr8(mut r: frm_Reader) -> [u8; 8] fails { ba_edit.Error } {
-    let out: [u8; 8] = [0u8; 8]
-    let i: u64 = 0u64
-    while i < 8u64 {
-        out[i] = frm_r_u8(mut r)?
-        i += 1u64
-    }
-    out
-}
-
-priv fn frm_r_arr32(mut r: frm_Reader) -> [u8; 32] fails { ba_edit.Error } {
-    let out: [u8; 32] = [0u8; 32]
-    let i: u64 = 0u64
-    while i < 32u64 {
-        out[i] = frm_r_u8(mut r)?
-        i += 1u64
-    }
-    out
-}
-
-priv fn frm_r_str(mut r: frm_Reader) -> str fails { ba_edit.Error } {
-    let n = frm_r_u32(mut r)?.to_u64()
-    let end = frm_r_end(r, n)?
-    let start = r.pos
-    r.pos = end
-    let bs = r.buf[start..end]
-    let parsed = std.text.from_utf8_slice(bs) catch {
-        e => fail ba_edit.err("invalid UTF-8 in binary record")
-    }
-    parsed.clone()
-}
-
-priv fn frm_r_opt_str(mut r: frm_Reader) -> Option<str> fails { ba_edit.Error } {
-    let has = frm_r_bool(mut r)?
-    if has {
-        return .Some(frm_r_str(mut r)?)
-    }
-    .None
-}
-
-priv fn frm_r_finish(r: frm_Reader) -> () fails { ba_edit.Error } {
-    if r.pos == r.buf.len() {
-        return
-    }
-    fail ba_edit.err("trailing bytes in binary record (${r.buf.len()} > ${r.pos})")
-}
-
-priv fn frm_push_arr8(mut out: std.bytes.Bytes, a: [u8; 8]) {
-    let i: u64 = 0u64
-    while i < 8u64 {
-        out.push_byte(a[i])
-        i += 1u64
-    }
-}
-
-priv fn frm_push_arr32(mut out: std.bytes.Bytes, a: [u8; 32]) {
-    let i: u64 = 0u64
-    while i < 32u64 {
-        out.push_byte(a[i])
-        i += 1u64
-    }
-}
-
-priv fn frm_push_str(mut out: std.bytes.Bytes, s: str) -> () fails { ba_edit.Error } {
-    if s.len() > 4294967295u64 {
-        fail ba_edit.err("string exceeds u32 length")
-    }
-    out.push_u32_le(s.len().to_u32())
-    out.push_str(s.clone())
-}
-
-priv fn frm_push_opt_str(mut out: std.bytes.Bytes, s: Option<str>) -> () fails { ba_edit.Error } {
-    match s {
-        .Some(v) => {
-            out.push_byte(1u8)
-            frm_push_str(mut out, v)?
-        },
-        .None => out.push_byte(0u8)
-    }
-}
-
-priv fn frm_write_receipt_into(mut out: std.bytes.Bytes, r: Receipt) -> () fails { ba_edit.Error } {
-    let key = hex_to_32(r.key.clone())?
-    let blob = hex_to_32(r.blob.clone())?
-    let pixels = hex_to_32(r.pixels.clone())?
-    frm_push_arr8(mut out, RECEIPT_MAGIC)
-    out.push_u32_le(RECEIPT_VERSION)
-    out.push_byte(FrameFormat.tag(r.format))
-    out.push_byte(r.depth)
-    out.push_byte(if r.alpha { 1u8 } else { 0u8 })
-    out.push_byte(if r.stats.is_blank { 1u8 } else { 0u8 })
-    out.push_u32_le(r.frame.to_u32())
-    out.push_u64_le(r.bytes)
-    frm_push_arr32(mut out, key)
-    frm_push_arr32(mut out, blob)
-    frm_push_arr32(mut out, pixels)
-    out.push_u32_le(r.stats.width)
-    out.push_u32_le(r.stats.height)
-    let vals: [f32; 5] = [
-        r.stats.mean_luma,
-        r.stats.min_luma,
-        r.stats.max_luma,
-        r.stats.std_luma,
-        r.stats.clipped_pct,
-    ]
-    let i: u64 = 0u64
-    while i < 5u64 {
-        let v = vals[i]
-        if !std.f32.is_finite(v) {
-            fail ba_edit.err("non-finite stat in receipt")
-        }
-        out.push_u32_le(std.f32.to_bits(v))
-        i += 1u64
-    }
-}
-
-priv fn frm_read_receipt_from(mut rd: frm_Reader) -> Receipt fails { ba_edit.Error } {
-    let magic = frm_r_arr8(mut rd)?
-    if magic != RECEIPT_MAGIC {
-        fail ba_edit.err("bad receipt magic")
-    }
-    let ver = frm_r_u32(mut rd)?
-    if ver != RECEIPT_VERSION {
-        fail ba_edit.err("unsupported receipt version ${ver}")
-    }
-    let format = FrameFormat.from_tag(frm_r_u8(mut rd)?)?
-    let depth = frm_r_u8(mut rd)?
-    let alpha = frm_r_bool(mut rd)?
-    let is_blank = frm_r_bool(mut rd)?
-    let frame = frm_r_i32(mut rd)?
-    let bytes = frm_r_u64(mut rd)?
-    let key = hex_from_32(frm_r_arr32(mut rd)?)
-    let blob = hex_from_32(frm_r_arr32(mut rd)?)
-    let pixels = hex_from_32(frm_r_arr32(mut rd)?)
-    let width = frm_r_u32(mut rd)?
-    let height = frm_r_u32(mut rd)?
-    let mean_luma = frm_r_f32(mut rd)?
-    let min_luma = frm_r_f32(mut rd)?
-    let max_luma = frm_r_f32(mut rd)?
-    let std_luma = frm_r_f32(mut rd)?
-    let clipped_pct = frm_r_f32(mut rd)?
-    Receipt {
-        frame: frame,
-        key: key,
-        blob: blob,
-        pixels: pixels,
-        bytes: bytes,
-        depth: depth,
-        alpha: alpha,
-        format: format,
-        stats: ba_imaging.ImageStats {
-            width: width,
-            height: height,
-            mean_luma: mean_luma,
-            min_luma: min_luma,
-            max_luma: max_luma,
-            std_luma: std_luma,
-            clipped_pct: clipped_pct,
-            is_blank: is_blank,
-        },
-    }
+    ba_frames.bin_hex_from_32(bytes)
 }
 
 pub fn encode_receipt(r: Receipt) -> Vec<u8> fails { ba_edit.Error } {
-    let out = std.bytes.Bytes.with_capacity(RECEIPT_BYTES)
-    frm_write_receipt_into(mut out, r)?
-    std.bytes.Bytes.into_vec(move out)
+    match ba_frames.bin_encode_receipt(frm_bf_receipt(r)) {
+        .Ok(v) => v,
+        .Err(e) => fail ba_edit.err(e)
+    }
 }
 
 pub fn decode_receipt(bytes: [u8]) -> Receipt fails { ba_edit.Error } {
-    if bytes.len() != RECEIPT_BYTES {
-        fail ba_edit.err("invalid receipt length")
+    match ba_frames.bin_decode_receipt(bytes) {
+        .Ok(v) => frm_from_bf_receipt(v),
+        .Err(e) => fail ba_edit.err(e)
     }
-    let rd = frm_reader_new(bytes)
-    let r = frm_read_receipt_from(mut rd)?
-    frm_r_finish(rd)?
-    r
 }
 
 pub fn encode_manifest(m: Manifest) -> Vec<u8> fails { ba_edit.Error } {
-    let out = std.bytes.Bytes.with_capacity(128u64)
-    frm_push_arr8(mut out, MANIFEST_MAGIC)
-    out.push_u32_le(MANIFEST_VERSION)
-    frm_push_str(mut out, m.frozen.scene.clone())?
-    frm_push_str(mut out, m.frozen.renderer.clone())?
-    out.push_u32_le(m.frozen.size[0])
-    out.push_u32_le(m.frozen.size[1])
-    out.push_byte(FrameFormat.tag(m.frozen.file_format))
-    frm_push_opt_str(mut out, m.frozen.camera.clone())?
-    if m.frozen.passes.len() > 4294967295u64 {
-        fail ba_edit.err("pass count overflow")
+    match ba_frames.bin_encode_manifest(frm_bf_manifest(m)) {
+        .Ok(v) => v,
+        .Err(e) => fail ba_edit.err(e)
     }
-    out.push_u32_le(m.frozen.passes.len().to_u32())
-    let i: u64 = 0u64
-    while i < m.frozen.passes.len() {
-        frm_push_str(mut out, m.frozen.passes[i].clone())?
-        i += 1u64
-    }
-    if m.frozen.mapped.len() > 4294967295u64 {
-        fail ba_edit.err("mapped count overflow")
-    }
-    out.push_u32_le(m.frozen.mapped.len().to_u32())
-    let sorted = Vec.new<i32>()
-    for k in m.frozen.mapped.keys_view() {
-        sorted.push(k)
-    }
-    sorted.sort()
-    let j: u64 = 0u64
-    while j < sorted.len() {
-        let frame: i32 = sorted[j]
-        out.push_u32_le(frame.to_u32())
-        let hash = m.frozen.mapped.lookup(frame) ?? ""
-        frm_push_str(mut out, hash)?
-        j += 1u64
-    }
-    if m.frames.len() > 4294967295u64 {
-        fail ba_edit.err("frame count overflow")
-    }
-    out.push_u32_le(m.frames.len().to_u32())
-    let k: u64 = 0u64
-    while k < m.frames.len() {
-        frm_write_receipt_into(mut out, m.frames[k].clone())?
-        k += 1u64
-    }
-    std.bytes.Bytes.into_vec(move out)
 }
 
 pub fn decode_manifest(bytes: [u8]) -> Manifest fails { ba_edit.Error } {
-    let rd = frm_reader_new(bytes)
-    let magic = frm_r_arr8(mut rd)?
-    if magic != MANIFEST_MAGIC {
-        fail ba_edit.err("bad manifest magic")
-    }
-    let ver = frm_r_u32(mut rd)?
-    if ver != MANIFEST_VERSION {
-        fail ba_edit.err("unsupported manifest version ${ver}")
-    }
-    let scene = frm_r_str(mut rd)?
-    let renderer = frm_r_str(mut rd)?
-    let size = [frm_r_u32(mut rd)?, frm_r_u32(mut rd)?]
-    let file_format = FrameFormat.from_tag(frm_r_u8(mut rd)?)?
-    let camera = frm_r_opt_str(mut rd)?
-    let pass_count = frm_r_u32(mut rd)?.to_u64()
-    if pass_count > frm_r_remaining(rd) {
-        fail ba_edit.err("truncated pass list")
-    }
-    let passes = Vec.with_capacity<str>(pass_count)
-    let i: u64 = 0u64
-    while i < pass_count {
-        passes.push(frm_r_str(mut rd)?)
-        i += 1u64
-    }
-    let map_count = frm_r_u32(mut rd)?.to_u64()
-    if map_count > frm_r_remaining(rd) / 8u64 {
-        fail ba_edit.err("truncated mapped list")
-    }
-    let mapped = Map.new<i32, str>()
-    let j: u64 = 0u64
-    while j < map_count {
-        let f = frm_r_i32(mut rd)?
-        let h = frm_r_str(mut rd)?
-        if mapped.contains(f) {
-            fail ba_edit.err("duplicate mapped frame ${f}")
-        }
-        mapped.insert(f, h)
-        j += 1u64
-    }
-    let frame_count = frm_r_u32(mut rd)?.to_u64()
-    if frame_count > frm_r_remaining(rd) / RECEIPT_BYTES {
-        fail ba_edit.err("truncated manifest frames")
-    }
-    let frames = Vec.with_capacity<Receipt>(frame_count)
-    let k: u64 = 0u64
-    while k < frame_count {
-        frames.push(frm_read_receipt_from(mut rd)?)
-        k += 1u64
-    }
-    frm_r_finish(rd)?
-    Manifest {
-        frozen: Frozen {
-            scene: scene,
-            renderer: renderer,
-            size: size,
-            file_format: file_format,
-            camera: camera,
-            passes: passes,
-            mapped: mapped,
-        },
-        frames: frames,
+    match ba_frames.bin_decode_manifest(bytes) {
+        .Ok(v) => frm_from_bf_manifest(v),
+        .Err(e) => fail ba_edit.err(e)
     }
 }
 
 pub fn encode_report(r: Report) -> Vec<u8> fails { ba_edit.Error } {
-    let out = std.bytes.Bytes.with_capacity(52u64)
-    frm_push_arr8(mut out, REPORT_MAGIC)
-    out.push_u32_le(REPORT_VERSION)
-    out.push_u64_le(r.requested)
-    out.push_u64_le(r.hit_verified)
-    out.push_u64_le(r.rematerialized)
-    out.push_u64_le(r.rendered)
-    out.push_u64_le(r.rejected)
-    if r.runs.len() > 4294967295u64 {
-        fail ba_edit.err("run count overflow")
+    match ba_frames.bin_encode_report(frm_bf_report(r)) {
+        .Ok(v) => v,
+        .Err(e) => fail ba_edit.err(e)
     }
-    out.push_u32_le(r.runs.len().to_u32())
-    let i: u64 = 0u64
-    while i < r.runs.len() {
-        let tri = r.runs[i]
-        out.push_u32_le(tri[0].to_u32())
-        out.push_u32_le(tri[1].to_u32())
-        out.push_u32_le(tri[2].to_u32())
-        i += 1u64
-    }
-    std.bytes.Bytes.into_vec(move out)
 }
 
 pub fn decode_report(bytes: [u8]) -> Report fails { ba_edit.Error } {
-    let rd = frm_reader_new(bytes)
-    let magic = frm_r_arr8(mut rd)?
-    if magic != REPORT_MAGIC {
-        fail ba_edit.err("bad report magic")
-    }
-    let ver = frm_r_u32(mut rd)?
-    if ver != REPORT_VERSION {
-        fail ba_edit.err("unsupported report version ${ver}")
-    }
-    let requested = frm_r_u64(mut rd)?
-    let hit_verified = frm_r_u64(mut rd)?
-    let rematerialized = frm_r_u64(mut rd)?
-    let rendered = frm_r_u64(mut rd)?
-    let rejected = frm_r_u64(mut rd)?
-    let count = frm_r_u32(mut rd)?.to_u64()
-    if count > frm_r_remaining(rd) / 12u64 {
-        fail ba_edit.err("truncated report runs")
-    }
-    let runs = Vec.with_capacity<[i32; 3]>(count)
-    let i: u64 = 0u64
-    while i < count {
-        let a = frm_r_i32(mut rd)?
-        let b = frm_r_i32(mut rd)?
-        let s = frm_r_i32(mut rd)?
-        runs.push([a, b, s])
-        i += 1u64
-    }
-    frm_r_finish(rd)?
-    Report {
-        requested: requested,
-        hit_verified: hit_verified,
-        rematerialized: rematerialized,
-        rendered: rendered,
-        rejected: rejected,
-        runs: runs,
+    match ba_frames.bin_decode_report(bytes) {
+        .Ok(v) => frm_from_bf_report(v),
+        .Err(e) => fail ba_edit.err(e)
     }
 }
 
@@ -1952,24 +1608,11 @@ pub fn Store.sweep(s: Store) needs { std.sys.Fs, ba_edit.EditOs } {
 }
 
 pub fn Store.blob(s: Store, receipt: Receipt) -> str fails { ba_edit.Error } {
-    let b = receipt.blob.clone()
-    if b.len() != 64u64 {
-        fail ba_edit.err("invalid blob ID")
+    let bs = ba_frames.Store.new(s.root.clone())
+    match bs.blob(frm_bf_receipt(receipt)) {
+        .Ok(v) => v,
+        .Err(e) => fail ba_edit.err(e)
     }
-    let i: u64 = 0u64
-    while i < 64u64 {
-        let c = b.byte(i)
-        let digit = c >= 48u8 && c <= 57u8
-        let lower = c >= 97u8 && c <= 102u8
-        let upper = c >= 65u8 && c <= 70u8
-        if !(digit || lower || upper) {
-            fail ba_edit.err("invalid blob ID")
-        }
-        i += 1u64
-    }
-    let ext = FrameFormat.extension(receipt.format)
-    let blobs = ba_edit.path_join(s.root.clone(), "blobs")
-    ba_edit.path_join(blobs, "${b}.${ext}")
 }
 
 priv fn frm_receipt_path(root: str, proof: Frozen, k: str) -> str {

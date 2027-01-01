@@ -899,7 +899,7 @@ pub fn tex_overlay_event(ctx: u64, slot: [u8], event: [u8], out: u64) -> i32 {
 }
 "##
 
-priv fn deterministic_factory_blend() -> Vec<u8> needs { ba_bridge.Bridge, BenchOs, std.sys.Fs, std.sys.Env } fails { BenchError } {
+priv fn deterministic_factory_blend() -> Vec<u8> needs { ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, BenchOs, std.sys.Fs, std.sys.Env } fails { BenchError } {
     make_factory_blend_bytes()?
 }
 

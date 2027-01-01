@@ -2,9 +2,9 @@ namespace ba_cli
 
 // Pure-Blood port of `crates/ba-cli/src/changelog.rs`.
 
-priv fn chg_load_entries() -> Vec<(str, str)> needs { ba_bridge.Bridge } {
-    let raw = ba_bridge.rt_static_data(2u8)
-    let items = ba_bridge.decode_bsl(raw)
+priv fn chg_load_entries() -> Vec<(str, str)> {
+    let raw = rt_static_data(2u8)
+    let items = ba_host.decode_bsl(raw)
     let out = Vec.with_capacity<(str, str)>(items.len() / 2u64)
     let i: u64 = 0
     while i + 1u64 < items.len() {
@@ -14,9 +14,9 @@ priv fn chg_load_entries() -> Vec<(str, str)> needs { ba_bridge.Bridge } {
     out
 }
 
-priv fn chg_current() -> str needs { ba_bridge.Bridge } {
-    let raw = ba_bridge.rt_static_data(6u8)
-    let items = ba_bridge.decode_bsl(raw)
+priv fn chg_current() -> str {
+    let raw = rt_static_data(6u8)
+    let items = ba_host.decode_bsl(raw)
     if items.is_empty() {
         return "0.0.0".clone()
     }
@@ -108,7 +108,7 @@ priv fn chg_select(
     entries: Vec<(str, str)>,
     versions: Vec<str>,
     args: Vec<str>,
-) -> Result<Vec<(str, str)>, CliError> needs { ba_bridge.Bridge } {
+) -> Result<Vec<(str, str)>, CliError> {
     let flags = Vec.new<str>()
     let i: u64 = 0
     while i < args.len() {
@@ -194,7 +194,7 @@ priv fn chg_select(
 }
 
 pub fn exec_changelog(g: Globals, args: Vec<str>) -> i32
-    needs { ba_bridge.Bridge, std.sys.Stdio }
+    needs { std.sys.Stdio }
 {
     let entries = chg_load_entries()
     let versions = chg_versions(entries)
@@ -271,9 +271,7 @@ pub fn exec_changelog(g: Globals, args: Vec<str>) -> i32
     0
 }
 
-pub fn changelog_between(from_ver: str, to_ver: str) -> Vec<(str, str)>
-    needs { ba_bridge.Bridge }
-{
+pub fn changelog_between(from_ver: str, to_ver: str) -> Vec<(str, str)> {
     let entries = chg_load_entries()
     let previous = match chg_entry_parse(chg_strip_v(from_ver)) {
         .Some(v) => v,

@@ -19,7 +19,7 @@ pub fn bku1_serve_conn(
     ctx: DaemonCtx,
     fd: i32,
     meta: DaemonMeta,
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Random, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+) needs { Os, ba_host.HostOs, std.sys.Stdio, std.sys.Random, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let hdr_raw = match proto_read_exact(ctx, fd, BKU1_ENVELOPE_LEN) {
         .Ok { data } => move data,
         .Eof | .Truncated => {
@@ -173,20 +173,13 @@ priv fn bku1_pack_op_id_body(op: u8, id: u32, body: [u8]) -> Vec<u8> {
     BinWriter.into_vec(move w)
 }
 
-priv fn bku1_reply_host_caps(fd: i32, id: u32) needs { Os, ba_bridge.Bridge } {
-    let rc = ba_bridge.rt_call_empty(ba_bridge.RT_DIRECT_ABI_INFO)
-    if rc != 0 {
-        let err = ba_bridge.take_err_str()
-        let msg = if err.is_empty() { BKU1_ERR_SESSION_DEFAULT } else { err }
-        let _ = proto_write_all(fd, encode_bku1_error(id, msg))
-        return
-    }
-    let info = ba_bridge.take_out_bytes()
+priv fn bku1_reply_host_caps(fd: i32, id: u32) needs { Os, std.sys.Env, std.sys.Process } {
+    let info = ba_host.direct_abi_info_bytes()
     let _ = proto_write_all(fd, encode_host_caps_reply(id, info))
 }
 
 priv fn bku1_make_heartbeat(id: u32) -> Vec<u8> {
-    let arg = ba_bridge.u32_le_bytes(id)
+    let arg = ba_host.u32_le_bytes(id)
     match proto_bku1_encode_hb(arg) {
         .Ok(out) => {
             if !out.is_empty() {
@@ -207,7 +200,7 @@ priv fn bku1_serve_actor_rpc(
     requires_control: u8,
     claims_session: u8,
     packed_call: [u8],
-) needs { Os, ba_bridge.Bridge } {
+) needs { Os, ba_host.HostOs, std.sys.Env, std.sys.Process } {
     let is_program_run = op == OP_PROGRAM_RUN
     let entered = false
     if is_render || is_program_run || requires_control != 0u8 {

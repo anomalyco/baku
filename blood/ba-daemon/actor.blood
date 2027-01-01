@@ -63,52 +63,51 @@ priv const ACTOR_BKU1_REMOTE_SCENE_INFO: u8 = 51
 priv const ACTOR_NS_PER_SEC: u64 = 1000000000
 priv const ACTOR_U64_MAX: u64 = 18446744073709551615
 
-priv fn actor_release_chan(ch: u64) needs { Os } {
+priv fn actor_release_chan(ch: u64) needs { Os, std.sys.Env, std.sys.Process } {
     if ch != 0u64 {
         Os.chan_release(ch)
     }
 }
 
-priv fn actor_close_release_chan(ch: u64) needs { Os } {
+priv fn actor_close_release_chan(ch: u64) needs { Os, std.sys.Env, std.sys.Process } {
     if ch != 0u64 {
         Os.chan_close(ch)
         Os.chan_release(ch)
     }
 }
 
-priv fn actor_release_cancel(cancel_h: u64) needs { Os } {
+priv fn actor_release_cancel(cancel_h: u64) needs { Os, std.sys.Env, std.sys.Process } {
     if cancel_h != 0u64 {
         Os.atomic32_release(cancel_h)
     }
 }
 
-priv fn actor_cancel_ptr(cancel_h: u64) -> u64 needs { Os } {
+priv fn actor_cancel_ptr(cancel_h: u64) -> u64 needs { Os, std.sys.Env, std.sys.Process } {
     if cancel_h == 0u64 { 0u64 } else { Os.atomic32_ptr(cancel_h) }
 }
 
-priv fn actor_is_cancelled(cancel_h: u64) -> bool needs { Os } {
+priv fn actor_is_cancelled(cancel_h: u64) -> bool needs { Os, std.sys.Env, std.sys.Process } {
     cancel_h != 0u64 && Os.atomic32_load(cancel_h) != 0u32
 }
 
-priv fn actor_is_stopping(ctx: DaemonCtx, st: ActorState) -> bool needs { Os } {
+priv fn actor_is_stopping(ctx: DaemonCtx, st: ActorState) -> bool needs { Os, std.sys.Env, std.sys.Process } {
     st.shutdown_requested
         || Os.signal_received() != 0
         || ctx_is_stopping(ctx)
         || ctx_is_shutdown(ctx)
 }
 
-priv fn actor_rt_mark_work() needs { ba_bridge.Bridge } {
-    let _ = ba_bridge.rt_call_empty(ba_bridge.RT_MARK_WORK)
+priv fn actor_rt_mark_work() needs { ba_host.HostOs, std.sys.Env, std.sys.Process } {
+    ba_host.mark_work()
 }
 
-priv fn actor_mark_work(ctx: DaemonCtx) needs { Os, ba_bridge.Bridge } {
+priv fn actor_mark_work(ctx: DaemonCtx) needs { Os, ba_host.HostOs, std.sys.Env, std.sys.Process } {
     ctx_mark_work(ctx)
     actor_rt_mark_work()
 }
 
-priv fn actor_set_engine_ready(ready: bool) needs { ba_bridge.Bridge } {
-    let b = Vec.filled(1u64, if ready { 1u8 } else { 0u8 })
-    let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SET_ENGINE_READY, b)
+priv fn actor_set_engine_ready(ready: bool) needs { ba_host.HostOs, std.sys.Env, std.sys.Process } {
+    ba_host.set_engine_ready(ready)
 }
 
 priv fn actor_flag(flags: u32, bit: u32) -> bool {
@@ -123,19 +122,19 @@ priv fn actor_log_info_enabled(opts: DaemonOptions) -> bool {
     lvl != "error" && lvl != "warn" && lvl != "ERROR" && lvl != "WARN"
 }
 
-priv fn actor_log_info(st: ActorState, msg: str) needs { std.sys.Stdio } {
+priv fn actor_log_info(st: ActorState, msg: str) needs { std.sys.Stdio, std.sys.Env, std.sys.Process } {
     if st.log_info {
         os_log(msg)
     }
 }
 
-priv fn actor_apply_base_flags(ctx: DaemonCtx, mut st: ActorState, flags: u32, set_agent_role: bool) needs { Os } {
-    st.dirty = actor_flag(flags, ba_bridge.FLAG_DIRTY)
-    st.has_snapshots = actor_flag(flags, ba_bridge.FLAG_HAS_SNAPSHOTS)
-    if actor_flag(flags, ba_bridge.FLAG_SHUTDOWN_REQ) {
+priv fn actor_apply_base_flags(ctx: DaemonCtx, mut st: ActorState, flags: u32, set_agent_role: bool) needs { Os, std.sys.Env, std.sys.Process } {
+    st.dirty = actor_flag(flags, ba_host.FLAG_DIRTY)
+    st.has_snapshots = actor_flag(flags, ba_host.FLAG_HAS_SNAPSHOTS)
+    if actor_flag(flags, ba_host.FLAG_SHUTDOWN_REQ) {
         st.shutdown_requested = true
     }
-    if actor_flag(flags, ba_bridge.FLAG_SCENE_CHANGED) {
+    if actor_flag(flags, ba_host.FLAG_SCENE_CHANGED) {
         if set_agent_role {
             Os.atomic_store(ctx.last_actor_role, ACTOR_ROLE_AGENT)
         }
@@ -150,12 +149,12 @@ priv fn actor_root_session_bsl(root: str, session: str) -> Vec<u8> {
     codec_encode_bsl_strs(items)
 }
 
-priv fn actor_transition_free(h: u64) needs { ba_supervisor.SupOs } {
+priv fn actor_transition_free(h: u64) needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Process } {
     if h != 0u64 {
         match ba_supervisor.sos_ht_take(h) {
             .Some(raw) => {
                 if raw.len() >= 8u64 {
-                    let fd_u = ba_bridge.read_u64_le(raw, 0u64)
+                    let fd_u = ba_host.read_u64_le(raw, 0u64)
                     ba_supervisor.file_lock_release(ba_supervisor.FileLock { fd: fd_u.to_i64(), path: "" })
                 }
             },
@@ -164,7 +163,7 @@ priv fn actor_transition_free(h: u64) needs { ba_supervisor.SupOs } {
     }
 }
 
-priv fn actor_transition_lock(root: str, session: str) -> Result<u64, str> needs { ba_supervisor.SupOs, std.sys.Fs } {
+priv fn actor_transition_lock(root: str, session: str) -> Result<u64, str> needs { ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Process } {
     match ba_supervisor.parking_transition_lock(root, session) {
         .Ok(l) => {
             let fd_bytes = codec_u64_le(l.fd.to_u64())
@@ -179,13 +178,13 @@ priv fn actor_transition_lock(root: str, session: str) -> Result<u64, str> needs
     }
 }
 
-priv fn actor_encode_stopping_legacy(has_id: bool, req_id: str) -> Option<Vec<u8>> needs { ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+priv fn actor_encode_stopping_legacy(has_id: bool, req_id: str) -> Option<Vec<u8>> needs { ba_host.HostOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let w = BinWriter.with_capacity(20u64 + req_id.len())
     w.write_bool(has_id)
     w.write_lp_str(if has_id { req_id } else { "" })
     w.write_u64(0u64) // elapsed_ms = 0.0 (IEEE-754)
     let payload = BinWriter.into_vec(move w)
-    match proto_encode_ctrl(ba_bridge.CTRL_STOPPING_ERR, payload) {
+    match proto_encode_ctrl(ba_host.CTRL_STOPPING_ERR, payload) {
         .Ok(out) => .Some(out),
         .Err(_) => .None,
     }
@@ -198,7 +197,7 @@ priv fn actor_encode_legacy_err(
     message: str,
     hint: str,
     reason: str,
-) -> Option<Vec<u8>> needs { ba_bridge.Bridge } {
+) -> Option<Vec<u8>> needs { ba_host.HostOs, std.sys.Env, std.sys.Process } {
     let items = Vec.new<str>()
     items.push(if has_id { "1" } else { "0" })
     items.push(if has_id { req_id.clone() } else { "" })
@@ -215,7 +214,7 @@ priv fn actor_encode_legacy_err(
     }
 }
 
-priv fn actor_encode_bku1_err(req_id: u32, code: str, message: str, hint: str) -> Option<Vec<u8>> needs { ba_bridge.Bridge } {
+priv fn actor_encode_bku1_err(req_id: u32, code: str, message: str, hint: str) -> Option<Vec<u8>> needs { ba_host.HostOs, std.sys.Env, std.sys.Process } {
     let items = Vec.new<str>()
     items.push(code.clone())
     items.push(message.clone())
@@ -231,7 +230,7 @@ priv fn actor_encode_bku1_err(req_id: u32, code: str, message: str, hint: str) -
     }
 }
 
-priv fn actor_extract_legacy_id(raw_req: [u8]) -> (bool, str) needs { ba_bridge.Bridge } {
+priv fn actor_extract_legacy_id(raw_req: [u8]) -> (bool, str) needs { ba_host.HostOs, std.sys.Env, std.sys.Process } {
     if raw_req.is_empty() {
         return (false, "")
     }
@@ -251,7 +250,7 @@ priv fn actor_extract_legacy_id(raw_req: [u8]) -> (bool, str) needs { ba_bridge.
     (has_id, move id)
 }
 
-priv fn actor_send_legacy_stopping(reply_chan: u64, has_id: bool, req_id: str) needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+priv fn actor_send_legacy_stopping(reply_chan: u64, has_id: bool, req_id: str) needs { Os, ba_host.HostOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     if reply_chan == 0u64 {
         return
     }
@@ -266,7 +265,7 @@ priv fn actor_send_legacy_stopping(reply_chan: u64, has_id: bool, req_id: str) n
     }
 }
 
-priv fn actor_send_bku1_stopping(reply_chan: u64, req_id: u32) needs { Os, ba_bridge.Bridge } {
+priv fn actor_send_bku1_stopping(reply_chan: u64, req_id: u32) needs { Os, ba_host.HostOs, std.sys.Env, std.sys.Process } {
     if reply_chan == 0u64 {
         return
     }
@@ -282,7 +281,7 @@ priv fn actor_send_bku1_stopping(reply_chan: u64, req_id: u32) needs { Os, ba_br
     }
 }
 
-priv fn actor_send_err_str(reply_chan: u64, msg: str) needs { Os } {
+priv fn actor_send_err_str(reply_chan: u64, msg: str) needs { Os, std.sys.Env, std.sys.Process } {
     if reply_chan == 0u64 {
         return
     }
@@ -290,7 +289,7 @@ priv fn actor_send_err_str(reply_chan: u64, msg: str) needs { Os } {
     let _ = Os.chan_send(reply_chan, 1u32, 0u64, 0u64, b)
 }
 
-priv fn actor_reply_upgrade(reply_chan: u64, committed: bool) needs { Os } {
+priv fn actor_reply_upgrade(reply_chan: u64, committed: bool) needs { Os, std.sys.Env, std.sys.Process } {
     if reply_chan == 0u64 {
         return
     }
@@ -317,17 +316,18 @@ priv fn actor_take_upgrade(mut st: ActorState) -> Option<PendingUpgrade> {
     .Some(move up)
 }
 
-priv fn actor_decline_upgrade(up_opt: Option<PendingUpgrade>) needs { Os } {
+priv fn actor_decline_upgrade(up_opt: Option<PendingUpgrade>) needs { Os, std.sys.Env, std.sys.Process } {
     if up_opt is .Some(up) {
         actor_close_release_chan(up.reply_chan)
     }
 }
 
-priv fn actor_eng_tick(ctx: DaemonCtx, eng: u64, mut st: ActorState) needs { Os, ba_bridge.Bridge } {
-    if ba_bridge.Bridge.eng_tick(eng) != 0 {
+priv fn actor_eng_tick(ctx: DaemonCtx, eng: u64, mut st: ActorState) needs { Os, ba_host.HostOs, ba_commands.svc.host.CmdEnv, std.sys.Env, std.sys.Process } {
+    let (tick_rc, out, tick_err) = ba_host.eng_tick(eng)
+    let _ = tick_err
+    if tick_rc != 0 {
         return
     }
-    let out = ba_bridge.take_out_bytes()
     let r = BinReader.new(out)
     let .Some(flags) = r.read_u32() else { return }
     let .Some(has_idle) = r.read_bool() else { return }
@@ -341,10 +341,10 @@ priv fn actor_eng_tick(ctx: DaemonCtx, eng: u64, mut st: ActorState) needs { Os,
     Os.atomic_store(ctx.producer_gen, producer_gen)
     ctx_update_runtime_flags(ctx, has_idle, idle_secs, farm_enabled, tasks_enabled)
     actor_apply_base_flags(ctx, mut st, flags, false)
-    if actor_flag(flags, ba_bridge.FLAG_CONFIG_CHANGED) && !config_blob.is_empty() {
+    if actor_flag(flags, ba_host.FLAG_CONFIG_CHANGED) && !config_blob.is_empty() {
         ctx_publish_config(ctx, config_blob)
     }
-    if actor_flag(flags, ba_bridge.FLAG_HAS_STATUS) && !status_blob.is_empty() {
+    if actor_flag(flags, ba_host.FLAG_HAS_STATUS) && !status_blob.is_empty() {
         ctx_publish_status(ctx, status_blob)
     }
 }
@@ -357,7 +357,7 @@ priv fn actor_finish_cmd_out(
     out: [u8],
     set_agent_role: bool,
     reply_chan: u64,
-) needs { Os } {
+) needs { Os, std.sys.Env, std.sys.Process } {
     let r = BinReader.new(out)
     let .Some(flags) = r.read_u32() else {
         actor_send_err_str(reply_chan, "malformed engine command reply")
@@ -399,10 +399,10 @@ priv fn actor_finish_cmd_out(
     Os.atomic_store(ctx.producer_gen, producer_gen)
     ctx_update_runtime_flags(ctx, has_idle, idle_secs, farm_enabled, tasks_enabled)
     actor_apply_base_flags(ctx, mut st, flags, set_agent_role)
-    if actor_flag(flags, ba_bridge.FLAG_CONFIG_CHANGED) && !config_blob.is_empty() {
+    if actor_flag(flags, ba_host.FLAG_CONFIG_CHANGED) && !config_blob.is_empty() {
         ctx_publish_config(ctx, config_blob)
     }
-    if (actor_flag(flags, ba_bridge.FLAG_HAS_STATUS) || !status_blob.is_empty()) && !status_blob.is_empty() {
+    if (actor_flag(flags, ba_host.FLAG_HAS_STATUS) || !status_blob.is_empty()) && !status_blob.is_empty() {
         ctx_publish_status(ctx, status_blob)
     }
     if reply_chan != 0u64 {
@@ -431,7 +431,7 @@ priv fn actor_drain_jobs(
     ctx: DaemonCtx,
     eng: u64,
     mut st: ActorState,
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
+) needs { Os, ba_host.HostOs, ba_commands.svc.host.CmdEnv, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Process } {
     while !actor_is_stopping(ctx, st) {
         let .Some(job) = jobs_take_next() else {
             break
@@ -452,9 +452,8 @@ priv fn actor_drain_jobs(
         let job_bin = BinWriter.into_vec(move w)
 
         let cptr = actor_cancel_ptr(job.cancel_h)
-        let rc = ba_bridge.Bridge.eng_exec_job(eng, job_bin, cptr, Os.progress_tramp_addr(), 0u64)
+        let (rc, out, exec_err) = ba_host.eng_exec_job(eng, job_bin, cptr, Os.progress_tramp_addr(), 0u64)
         if rc == 0 {
-            let out = ba_bridge.take_out_bytes()
             let r = BinReader.new(out)
             let parsed = false
             let outcome: u8 = 1u8
@@ -485,7 +484,7 @@ priv fn actor_drain_jobs(
             if parsed {
                 Os.atomic_store(ctx.producer_gen, producer_gen)
                 actor_apply_base_flags(ctx, mut st, flags, true)
-                if actor_flag(flags, ba_bridge.FLAG_CONFIG_CHANGED) && !config_blob.is_empty() {
+                if actor_flag(flags, ba_host.FLAG_CONFIG_CHANGED) && !config_blob.is_empty() {
                     ctx_publish_config(ctx, config_blob)
                 }
                 if !status_blob.is_empty() {
@@ -497,8 +496,7 @@ priv fn actor_drain_jobs(
                 jobs_finish(ctx, job.id, 1u8, fail)
             }
         } else {
-            let err = ba_bridge.take_err_str()
-            let detail = if err.is_empty() { "ba_eng_exec_job failed" } else { err }
+            let detail = if exec_err.is_empty() { "ba_host.eng_exec_job failed" } else { exec_err }
             let fail = actor_make_job_fail_blob("INTERNAL_ERROR", detail)
             jobs_finish(ctx, job.id, 1u8, fail)
         }
@@ -510,7 +508,7 @@ priv fn actor_drain_jobs(
 
 /// Append `caller_scene_rev` for `Invoke`/`SetFrame` if the sender omitted it,
 /// so `engine_ops.rs` stamps `scene_revision = caller_scene_rev + 1`.
-priv fn actor_prepare_req_bin(ctx: DaemonCtx, req_bin: [u8], work_kind: u8) -> Vec<u8> needs { Os } {
+priv fn actor_prepare_req_bin(ctx: DaemonCtx, req_bin: [u8], work_kind: u8) -> Vec<u8> needs { Os, std.sys.Env, std.sys.Process } {
     if work_kind != ACTOR_WORK_INVOKE && work_kind != ACTOR_WORK_SET_FRAME {
         return slice_to_vec(req_bin)
     }
@@ -536,7 +534,7 @@ priv fn actor_handle_dispatch(
     reply_chan: u64,
     cancel_h: u64,
     data: [u8],
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
+) needs { Os, ba_host.HostOs, ba_commands.svc.host.CmdEnv, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let r = BinReader.new(data)
     let .Some(scene_replace_u8) = r.read_u8() else {
         actor_send_err_str(reply_chan, "malformed MSG_DISPATCH")
@@ -593,15 +591,13 @@ priv fn actor_handle_dispatch(
     let exec_bin = actor_prepare_req_bin(ctx, req_bin, work_kind)
     let cptr = actor_cancel_ptr(cancel_h)
     ctx_set_running(ctx, cmd, req_id, cancel_h)
-    let rc = ba_bridge.Bridge.eng_exec_cmd(eng, exec_bin, cptr)
+    let (rc, out, cmd_err) = ba_host.eng_exec_cmd(eng, exec_bin, cptr)
     ctx_clear_running(ctx)
 
     if rc == 0 {
-        let out = ba_bridge.take_out_bytes()
         actor_finish_cmd_out(ctx, mut st, out, true, reply_chan)
     } else {
-        let err = ba_bridge.take_err_str()
-        let detail = if err.is_empty() { "ba_eng_exec_cmd failed" } else { err }
+        let detail = if cmd_err.is_empty() { "ba_host.eng_exec_cmd failed" } else { cmd_err }
         actor_send_err_str(reply_chan, detail)
     }
 
@@ -620,7 +616,7 @@ priv fn actor_handle_run_blood(
     reply_chan: u64,
     cancel_h: u64,
     data: [u8],
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, ba_supervisor.SupOs } {
+) needs { Os, ba_host.HostOs, ba_ffi.FfiOs, ba_commands.svc.host.CmdEnv, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, ba_supervisor.SupOs, std.sys.Process } {
     let r = BinReader.new(data)
     let .Some(plugin_path) = r.read_lp_str() else {
         actor_send_err_str(reply_chan, "malformed MSG_RUN_BLOOD")
@@ -721,7 +717,7 @@ priv fn actor_handle_bin_rpc(
     reply_chan: u64,
     cancel_h: u64,
     data: [u8],
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env } {
+) needs { Os, ba_host.HostOs, ba_commands.svc.host.CmdEnv, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let r = BinReader.new(data)
     let .Some(op) = r.read_u8() else {
         actor_send_err_str(reply_chan, "malformed MSG_BIN_RPC")
@@ -762,11 +758,10 @@ priv fn actor_handle_bin_rpc(
     let prefixed_body = BinWriter.into_vec(move bw)
     let cptr = actor_cancel_ptr(cancel_h)
     ctx_set_running(ctx, actor_bku1_op_name(op), "", cancel_h)
-    let rc = ba_bridge.Bridge.eng_exec_bku1(eng, op, req_id, prefixed_body, cptr)
+    let (rc, out, bku1_err) = ba_host.eng_exec_bku1(eng, op, req_id, prefixed_body, cptr)
     ctx_clear_running(ctx)
 
     if rc == 0 {
-        let out = ba_bridge.take_out_bytes()
         let or = BinReader.new(out)
         let ok_parse = false
         let flags: u32 = 0u32
@@ -799,8 +794,7 @@ priv fn actor_handle_bin_rpc(
             actor_send_err_str(reply_chan, "malformed engine BKU1 reply")
         }
     } else {
-        let err = ba_bridge.take_err_str()
-        let detail = if err.is_empty() { "ba_eng_exec_bku1 failed" } else { err }
+        let detail = if bku1_err.is_empty() { "ba_host.eng_exec_bku1 failed" } else { bku1_err }
         match actor_encode_bku1_err(req_id, "INTERNAL_ERROR", detail, "") {
             .Some(wire) => {
                 if reply_chan != 0u64 {
@@ -827,7 +821,7 @@ priv fn actor_handle_bku2(
     reply_chan: u64,
     kind_u64: u64,
     payload: [u8],
-) needs { Os, ba_bridge.Bridge } {
+) needs { Os, ba_host.HostOs, ba_ext.ExtOs, ba_commands.svc.host.CmdEnv, std.sys.Env, std.sys.Process } {
     if actor_is_stopping(ctx, st) {
         actor_send_err_str(reply_chan, "Daemon shut down before the request could run")
         actor_release_chan(reply_chan)
@@ -835,7 +829,7 @@ priv fn actor_handle_bku2(
     }
 
     let kind = kind_u64.to_u32()
-    let is_ext_v2 = kind == ba_bridge.BKU2_KIND_EXT_V2
+    let is_ext_v2 = kind == ba_host.BKU2_KIND_EXT_V2
     if is_ext_v2 {
         actor_mark_work(ctx)
     }
@@ -843,7 +837,7 @@ priv fn actor_handle_bku2(
     // For `BKU2_KIND_ACTOR_REQ`, layout starts with `sub: u8 + caller_scene_rev: u64 LE`
     // (bytes 1..9); stamp the live `ctx_scene_rev(ctx)` on the actor thread right before exec.
     let exec_payload = slice_to_vec(payload)
-    if kind == ba_bridge.BKU2_KIND_ACTOR_REQ && exec_payload.len() >= 9u64 {
+    if kind == ba_host.BKU2_KIND_ACTOR_REQ && exec_payload.len() >= 9u64 {
         let rev_bytes = codec_u64_le(ctx_scene_rev(ctx))
         let ri: u64 = 0u64
         while ri < 8u64 {
@@ -851,10 +845,9 @@ priv fn actor_handle_bku2(
             ri = ri + 1u64
         }
     }
-    let rc = ba_bridge.Bridge.eng_exec_bku2(eng, kind, exec_payload)
-    if kind == ba_bridge.BKU2_KIND_ACTOR_REQ {
+    let (rc, out, bku2_err) = ba_host.eng_exec_bku2(eng, kind, exec_payload)
+    if kind == ba_host.BKU2_KIND_ACTOR_REQ {
         if rc == 0 {
-            let out = ba_bridge.take_out_bytes()
             let r = BinReader.new(out)
             let ok_parse = false
             let flags: u32 = 0u32
@@ -876,7 +869,7 @@ priv fn actor_handle_bku2(
             }
             if ok_parse {
                 Os.atomic_store(ctx.producer_gen, producer_gen)
-                if actor_flag(flags, ba_bridge.FLAG_SCENE_CHANGED) {
+                if actor_flag(flags, ba_host.FLAG_SCENE_CHANGED) {
                     Os.atomic_store(ctx.last_actor_role, ACTOR_ROLE_ANIMATOR)
                 }
                 actor_apply_base_flags(ctx, mut st, flags, false)
@@ -890,14 +883,13 @@ priv fn actor_handle_bku2(
                 actor_send_err_str(reply_chan, "malformed engine BKU2 actor reply")
             }
         } else {
-            let err = ba_bridge.take_err_bytes()
+            let err = std.bytes.of_str(bku2_err.clone())
             if reply_chan != 0u64 {
                 let _ = Os.chan_send(reply_chan, 1u32, 0u64, 0u64, err)
             }
         }
     } else if is_ext_v2 {
         if rc == 0 {
-            let out = ba_bridge.take_out_bytes()
             let r = BinReader.new(out)
             let ok_parse = false
             let flags: u32 = 0u32
@@ -918,7 +910,7 @@ priv fn actor_handle_bku2(
                 }
             }
             if ok_parse {
-                if actor_flag(flags, ba_bridge.FLAG_SCENE_CHANGED) {
+                if actor_flag(flags, ba_host.FLAG_SCENE_CHANGED) {
                     Os.atomic_store(ctx.last_actor_role, ACTOR_ROLE_ANIMATOR)
                 }
                 actor_apply_base_flags(ctx, mut st, flags, false)
@@ -933,7 +925,7 @@ priv fn actor_handle_bku2(
                 actor_send_err_str(reply_chan, "malformed engine BKU2 ext_v2 reply")
             }
         } else {
-            let err = ba_bridge.take_err_bytes()
+            let err = std.bytes.of_str(bku2_err.clone())
             if reply_chan != 0u64 {
                 let _ = Os.chan_send(reply_chan, 1u32, 0u64, 0u64, err)
             }
@@ -941,12 +933,11 @@ priv fn actor_handle_bku2(
     } else {
         // BKU2_KIND_GET_BLOB (3) or future raw kinds: rc == 0 -> raw bytes, rc != 0 -> not found / err.
         if rc == 0 {
-            let out = ba_bridge.take_out_bytes()
             if reply_chan != 0u64 {
                 let _ = Os.chan_send(reply_chan, 0u32, 0u64, 0u64, out)
             }
         } else {
-            let err = ba_bridge.take_err_bytes()
+            let err = std.bytes.of_str(bku2_err.clone())
             if reply_chan != 0u64 {
                 let _ = Os.chan_send(reply_chan, 1u32, 0u64, 0u64, err)
             }
@@ -968,7 +959,7 @@ priv fn actor_handle_msg(
     id: u64,
     aux: u64,
     data: [u8],
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env } {
+) needs { Os, ba_host.HostOs, ba_ext.ExtOs, ba_ffi.FfiOs, ba_commands.svc.host.CmdEnv, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Process } {
     if tag == MSG_WAKE {
         return
     }
@@ -1012,7 +1003,7 @@ priv fn actor_handle_msg(
     }
 }
 
-priv fn actor_refuse_queued_msg(tag: u32, id: u64, aux: u64, data: [u8]) needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+priv fn actor_refuse_queued_msg(tag: u32, id: u64, aux: u64, data: [u8]) needs { Os, ba_host.HostOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     if tag == MSG_DISPATCH {
         let r = BinReader.new(data)
         let req_id = ""
@@ -1067,20 +1058,19 @@ priv fn actor_refuse_queued_msg(tag: u32, id: u64, aux: u64, data: [u8]) needs {
     }
 }
 
-priv fn actor_serve_one_observer(ctx: DaemonCtx, eng: u64) needs { Os, ba_bridge.Bridge } {
+priv fn actor_serve_one_observer(ctx: DaemonCtx, eng: u64) needs { Os, ba_host.HostOs, ba_commands.svc.host.CmdEnv, std.sys.Env, std.sys.Process } {
     let .Some(req) = observe_pop() else {
         return
     }
     if !actor_is_cancelled(req.cancel_h) {
         let rev = ctx_scene_rev(ctx)
         let cptr = actor_cancel_ptr(req.cancel_h)
-        let rc = ba_bridge.Bridge.eng_observe(eng, req.read_bin, rev, cptr)
+        let (rc, sample, obs_err) = ba_host.eng_observe(eng, req.read_bin, rev, cptr)
         if req.reply_chan != 0u64 {
             if rc == 0 {
-                let sample = ba_bridge.take_out_bytes()
                 let _ = Os.chan_send(req.reply_chan, 0u32, 0u64, 0u64, sample)
             } else {
-                let err = ba_bridge.take_err_bytes()
+                let err = std.bytes.of_str(obs_err)
                 let _ = Os.chan_send(req.reply_chan, 1u32, 0u64, 0u64, err)
             }
         }
@@ -1091,13 +1081,13 @@ priv fn actor_serve_one_observer(ctx: DaemonCtx, eng: u64) needs { Os, ba_bridge
     actor_release_cancel(req.cancel_h)
 }
 
-priv fn actor_is_idle(ctx: DaemonCtx) -> bool needs { Os } {
+priv fn actor_is_idle(ctx: DaemonCtx) -> bool needs { Os, std.sys.Env, std.sys.Process } {
     Os.atomic_load(ctx.in_flight) == 0u64
         && Os.atomic_load(ctx.ui_subscribers) == 0u64
         && jobs_is_idle()
 }
 
-priv fn actor_idle_limit_secs(ctx: DaemonCtx, opts: DaemonOptions) -> u64 needs { Os } {
+priv fn actor_idle_limit_secs(ctx: DaemonCtx, opts: DaemonOptions) -> u64 needs { Os, std.sys.Env, std.sys.Process } {
     if opts.has_idle_shutdown {
         return opts.idle_shutdown_secs
     }
@@ -1107,7 +1097,7 @@ priv fn actor_idle_limit_secs(ctx: DaemonCtx, opts: DaemonOptions) -> u64 needs 
     0u64
 }
 
-priv fn actor_should_idle_shutdown(ctx: DaemonCtx, opts: DaemonOptions) -> bool needs { Os } {
+priv fn actor_should_idle_shutdown(ctx: DaemonCtx, opts: DaemonOptions) -> bool needs { Os, std.sys.Env, std.sys.Process } {
     let secs = actor_idle_limit_secs(ctx, opts)
     if secs == 0u64 || !actor_is_idle(ctx) {
         return false
@@ -1120,7 +1110,7 @@ priv fn actor_should_idle_shutdown(ctx: DaemonCtx, opts: DaemonOptions) -> bool 
     ctx_idle_elapsed_ns(ctx) >= limit_ns
 }
 
-priv fn actor_unclaimed_expired(ctx: DaemonCtx) -> bool needs { Os } {
+priv fn actor_unclaimed_expired(ctx: DaemonCtx) -> bool needs { Os, std.sys.Env, std.sys.Process } {
     ctx.lease_ns > 0u64
         && ctx_unclaimed_expired(ctx)
         && actor_is_idle(ctx)
@@ -1129,7 +1119,7 @@ priv fn actor_unclaimed_expired(ctx: DaemonCtx) -> bool needs { Os } {
 
 /// Close admission, verify `jobs_is_idle()` under `park_mtx`, and publish
 /// `stop_requested = 1` atomically (matching `server.rs::begin_idle_exit`).
-priv fn actor_try_begin_idle_exit(ctx: DaemonCtx) -> bool needs { Os } {
+priv fn actor_try_begin_idle_exit(ctx: DaemonCtx) -> bool needs { Os, std.sys.Env, std.sys.Process } {
     ctx_begin_idle_exit(ctx)
 }
 
@@ -1141,7 +1131,7 @@ pub fn actor_run(
     opts: DaemonOptions,
     init_dirty: bool,
     config_path: str,
-) -> ActorResult needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env } {
+) -> ActorResult needs { Os, ba_host.HostOs, ba_ext.ExtOs, ba_ffi.FfiOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Process } {
     actor_set_engine_ready(true)
 
     let st = ActorState {
@@ -1313,7 +1303,8 @@ pub fn actor_run(
             cw.write_lp(job_history_bin)
             let save_args = BinWriter.into_vec(move cw)
 
-            let save_rc = ba_bridge.Bridge.eng_checkpoint(eng, ba_bridge.CKPT_SAVE_COMMIT, save_args)
+            let (save_rc, save_out, save_err) = ba_host.eng_checkpoint(eng, ba_host.CKPT_SAVE_COMMIT, save_args)
+            let _ = save_out
             if save_rc == 0 {
                 // A shutdown acknowledged during checkpointing ends this document
                 // instead of leaving a parked copy.
@@ -1347,7 +1338,7 @@ pub fn actor_run(
                 reason = "parked on idle timeout"
                 break
             } else {
-                let err = ba_bridge.take_err_str()
+                let err = if save_err.is_empty() { "checkpoint save failed" } else { save_err }
                 os_log("parking refused: ${err}")
                 actor_transition_free(transition_h)
                 if has_upgrade {

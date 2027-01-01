@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: MIT
+// Full 24/24 live `ba_commands` service bundle, 5/5 live `ba_ffi` backend
+// bundle, and GPU-aware shareable `ba_farm.FarmHost` hook backed by
+// `PluginSvcLive` and all pure-Blood engine/solver packages.
+namespace ba_ffi
+
+/// All 5 live `ba_ffi` backend service layers.
+pub layer LiveBackends = {
+    CoreBackendLive,
+    MediaBackendLive,
+    ExtBackendLive,
+    SimBackendLive,
+    RenderBackendLive,
+}
+
+/// All 24 live `ba_commands` service layers (23 from `ba_host` + `PluginSvcLive`).
+pub layer LiveCmdServices = {
+    ba_host.LiveEngineServicesNoPlugin,
+    PluginSvcLive,
+}
+
+/// All native OS extern services required by `LiveCmdServices` and `LiveBackends`.
+pub layer LiveAllOs = {
+    ba_host.LiveOsServices,
+    FfiOs,
+}
+
+pub shareable extern service LiveFarmSyms {
+    @c_symbol("ba_ffi_farm_hook")
+    fn hook_sym() -> std.ffi.CFn<fn(u64, u32, u64, u64, u64, u64) -> i32>;
+}
+
+/// Install `ba_ffi_farm_hook` as the active `ba_host.FarmHostLive` dispatcher so
+/// farm render-child and remote-run operations execute with all 24 live services
+/// (including `PluginSvcLive`) and real hardware GPU when available.
+pub fn install_live_farm_hook() needs { ba_host.HostOs, LiveFarmSyms } {
+    ba_host.set_farm_hook_override(std.ffi.CFn.raw(LiveFarmSyms.hook_sym()))
+}
+
+@target(os: "macos")
+@c_fn("ba_ffi_farm_hook")
+pub fn ba_ffi_farm_hook_macos(ctx: u64, op: u32, in_ptr: u64, in_len: u64, write_out: u64, write_ctx: u64) -> i32 {
+    let _ = in_ptr
+    let _ = in_len
+    let _ = write_out
+    let _ = write_ctx
+    let has_gpu = provide { std.sys.SystemEnv, graphics.gpu_runtime.MetalSys } {
+        !ba_host.gpu_disabled_by_env() && graphics.gpu_runtime.is_metal_device_available()
+    }
+    if has_gpu {
+        provide { std.sys.Host, std.sys.FsSys, LiveAllOs, graphics.gpu_runtime.Metal, LiveCmdServices } {
+            ba_host.fe_hook_run(ctx, op)
+        }
+    } else {
+        provide { std.sys.Host, std.sys.FsSys, LiveAllOs, graphics.gpu.Gpu.Sim, LiveCmdServices } {
+            ba_host.fe_hook_run(ctx, op)
+        }
+    }
+}
+
+@target(os: "linux")
+@c_fn("ba_ffi_farm_hook")
+pub fn ba_ffi_farm_hook_linux(ctx: u64, op: u32, in_ptr: u64, in_len: u64, write_out: u64, write_ctx: u64) -> i32 {
+    let _ = in_ptr
+    let _ = in_len
+    let _ = write_out
+    let _ = write_ctx
+    let has_gpu = provide { std.sys.SystemEnv, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            ba_host.vulkan_hw_available()
+        }
+    }
+    if has_gpu {
+        provide { std.sys.Host, std.sys.FsSys, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost, LiveAllOs } {
+            provide { graphics.gpu_runtime.Vulkan, LiveCmdServices } {
+                ba_host.fe_hook_run(ctx, op)
+            }
+        }
+    } else {
+        provide { std.sys.Host, std.sys.FsSys, LiveAllOs, graphics.gpu.Gpu.Sim, LiveCmdServices } {
+            ba_host.fe_hook_run(ctx, op)
+        }
+    }
+}
+
+@target(os: "windows")
+@c_fn("ba_ffi_farm_hook")
+pub fn ba_ffi_farm_hook_windows(ctx: u64, op: u32, in_ptr: u64, in_len: u64, write_out: u64, write_ctx: u64) -> i32 {
+    let _ = in_ptr
+    let _ = in_len
+    let _ = write_out
+    let _ = write_ctx
+    let has_gpu = provide { std.sys.SystemEnv, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            ba_host.vulkan_hw_available()
+        }
+    }
+    if has_gpu {
+        provide { std.sys.Host, std.sys.FsSys, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost, LiveAllOs } {
+            provide { graphics.gpu_runtime.Vulkan, LiveCmdServices } {
+                ba_host.fe_hook_run(ctx, op)
+            }
+        }
+    } else {
+        provide { std.sys.Host, std.sys.FsSys, LiveAllOs, graphics.gpu.Gpu.Sim, LiveCmdServices } {
+            ba_host.fe_hook_run(ctx, op)
+        }
+    }
+}

@@ -92,46 +92,46 @@ pub fn extra_kv_set(mut g: Globals, key: str, val: str) {
 pub fn globals_to_bsl(g: Globals) -> Vec<u8> {
     let kv = Vec.new<str>()
     if g.has_session {
-        ba_bridge.push_kv(mut kv, "session", g.session)
+        ba_host.push_kv(mut kv, "session", g.session)
     }
     if !g.runtime_dir.is_empty() {
-        ba_bridge.push_kv(mut kv, "runtime_dir", g.runtime_dir)
+        ba_host.push_kv(mut kv, "runtime_dir", g.runtime_dir)
     }
     if !g.socket.is_empty() {
-        ba_bridge.push_kv(mut kv, "socket", g.socket)
+        ba_host.push_kv(mut kv, "socket", g.socket)
     }
     let explicit_empty_token = match extra_kv_get(g, "has_token") {
         .Some(v) => v == "1"
         .None => false
     }
     if !g.token.is_empty() || explicit_empty_token {
-        ba_bridge.push_kv(mut kv, "token", g.token)
+        ba_host.push_kv(mut kv, "token", g.token)
     }
-    ba_bridge.push_kv(mut kv, "native", bool_flag_str(g.native))
-    ba_bridge.push_kv(mut kv, "native_strict", bool_flag_str(g.native_strict))
-    ba_bridge.push_kv(mut kv, "daemon", bool_flag_str(g.daemon))
-    ba_bridge.push_kv(mut kv, "no_start", bool_flag_str(g.no_start))
-    ba_bridge.push_kv(mut kv, "pretty", bool_flag_str(g.pretty))
-    ba_bridge.push_kv(mut kv, "quiet", bool_flag_str(g.quiet))
+    ba_host.push_kv(mut kv, "native", bool_flag_str(g.native))
+    ba_host.push_kv(mut kv, "native_strict", bool_flag_str(g.native_strict))
+    ba_host.push_kv(mut kv, "daemon", bool_flag_str(g.daemon))
+    ba_host.push_kv(mut kv, "no_start", bool_flag_str(g.no_start))
+    ba_host.push_kv(mut kv, "pretty", bool_flag_str(g.pretty))
+    ba_host.push_kv(mut kv, "quiet", bool_flag_str(g.quiet))
     if !g.request_key.is_empty() {
-        ba_bridge.push_kv(mut kv, "request_key", g.request_key)
+        ba_host.push_kv(mut kv, "request_key", g.request_key)
     }
     if !g.timeout_secs.is_empty() {
-        ba_bridge.push_kv(mut kv, "timeout_secs", g.timeout_secs)
+        ba_host.push_kv(mut kv, "timeout_secs", g.timeout_secs)
     }
     if !g.gpu.is_empty() {
-        ba_bridge.push_kv(mut kv, "gpu", g.gpu)
+        ba_host.push_kv(mut kv, "gpu", g.gpu)
     }
-    ba_bridge.push_kv(mut kv, "no_default_exts", bool_flag_str(g.no_default_exts))
+    ba_host.push_kv(mut kv, "no_default_exts", bool_flag_str(g.no_default_exts))
     for ext in g.disable_exts {
-        ba_bridge.push_kv(mut kv, "disable_ext", ext)
+        ba_host.push_kv(mut kv, "disable_ext", ext)
     }
     let i: u64 = 0
     while i + 1 < g.extra_kv.len() {
-        ba_bridge.push_kv(mut kv, g.extra_kv[i], g.extra_kv[i + 1])
+        ba_host.push_kv(mut kv, g.extra_kv[i], g.extra_kv[i + 1])
         i = i + 2
     }
-    ba_bridge.encode_bsl(kv)
+    ba_host.encode_bsl(kv)
 }
 
 /// Precedence: `--session`, then `$BAKU_SESSION`, then `"default"`.

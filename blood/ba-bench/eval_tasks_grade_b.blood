@@ -1237,7 +1237,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     }
 }
 
-pub fn eval_linked_masters_continuity(ctx: TaskContext) -> Vec<OracleCheck> needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+pub fn eval_linked_masters_continuity(ctx: TaskContext) -> Vec<OracleCheck> needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
     let checks = Vec.new<OracleCheck>()
     let master = path_join2(ctx.work_dir, "assets", "hero.blend")
     let shot_blood = path_join(ctx.work_dir, "shot.blood")

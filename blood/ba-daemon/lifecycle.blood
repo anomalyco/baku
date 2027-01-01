@@ -89,13 +89,6 @@ pub fn lifecycle_unclaimed_lease_ns() -> u64 needs { std.sys.Env } {
     ns
 }
 
-priv fn lc_root_session_bsl(root: str, session: str) -> Vec<u8> {
-    let items = Vec.new<str>()
-    items.push(root.clone())
-    items.push(session.clone())
-    ba_bridge.encode_bsl(items)
-}
-
 priv fn lc_resolve_life_lock_path(root: str, session: str) -> Option<str> {
     let p = ba_supervisor.life_lock_path(root, session)
     if p.is_empty() {
@@ -104,12 +97,12 @@ priv fn lc_resolve_life_lock_path(root: str, session: str) -> Option<str> {
     .Some(move p)
 }
 
-priv fn lc_transition_free(h: u64) needs { ba_supervisor.SupOs } {
+priv fn lc_transition_free(h: u64) needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Process } {
     if h != 0u64 {
         match ba_supervisor.sos_ht_take(h) {
             .Some(raw) => {
                 if raw.len() >= 8u64 {
-                    let fd_u = ba_bridge.read_u64_le(raw, 0u64)
+                    let fd_u = ba_host.read_u64_le(raw, 0u64)
                     ba_supervisor.file_lock_release(ba_supervisor.FileLock { fd: fd_u.to_i64(), path: "" })
                 }
             },
@@ -118,7 +111,7 @@ priv fn lc_transition_free(h: u64) needs { ba_supervisor.SupOs } {
     }
 }
 
-priv fn lc_fd_still_at_path(fd: i32, path: str) -> bool needs { Os } {
+priv fn lc_fd_still_at_path(fd: i32, path: str) -> bool needs { Os, std.sys.Env, std.sys.Process } {
     if fd < 0 {
         return false
     }
@@ -132,14 +125,14 @@ priv fn lc_fd_still_at_path(fd: i32, path: str) -> bool needs { Os } {
 }
 
 /// True while the file at `lock_path` is still the inode locked by this daemon.
-pub fn lifecycle_life_lock_still_held(ctx: DaemonCtx, lock_path: str) -> bool needs { Os } {
+pub fn lifecycle_life_lock_still_held(ctx: DaemonCtx, lock_path: str) -> bool needs { Os, std.sys.Env, std.sys.Process } {
     let fd = ctx_get_life_lock_fd(ctx)
     lc_fd_still_at_path(fd, lock_path)
 }
 
 /// Unlink `lock_path` while still holding the exclusive flock (only if it is still ours),
 /// then unlock and close `fd`.
-priv fn lc_release_life_lock(fd: i32, lock_path: str) needs { Os } {
+priv fn lc_release_life_lock(fd: i32, lock_path: str) needs { Os, std.sys.Env, std.sys.Process } {
     if fd < 0 {
         return
     }
@@ -149,14 +142,8 @@ priv fn lc_release_life_lock(fd: i32, lock_path: str) needs { Os } {
     Os.flock_unlock_close(fd)
 }
 
-priv fn lc_set_engine_ready(ready: bool) needs { ba_bridge.Bridge } {
-    let b = Vec.filled(1u64, if ready { 1u8 } else { 0u8 })
-    let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SET_ENGINE_READY, b)
-}
-
-priv fn lc_err_or(fallback: str) -> str needs { ba_bridge.Bridge } {
-    let err = ba_bridge.take_err_str()
-    if err.is_empty() { fallback.clone() } else { err }
+priv fn lc_set_engine_ready(ready: bool) needs { ba_host.HostOs, std.sys.Env, std.sys.Process } {
+    ba_host.set_engine_ready(ready)
 }
 
 priv fn lc_decode_eng_new(data: [u8]) -> Option<EngNewInfo> {
@@ -212,11 +199,11 @@ priv fn lc_same_stat(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> bool {
     ad == bd && ai == bi
 }
 
-priv fn lc_request_actor_stop(ctx: DaemonCtx) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
+priv fn lc_request_actor_stop(ctx: DaemonCtx) needs { Os, ba_host.HostOs, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Process } {
     Os.atomic_store(ctx.stop_requested, 1u64)
     Os.atomic_store(ctx.shutdown, 1u64)
     jobs_cancel_running("Daemon interrupted by signal")
-    ba_bridge.Bridge.eng_cancel_render(1u32)
+    ba_host.cancel_render(true)
     let _ = os_chan_send_empty(ctx.actor_chan, MSG_STOP, 0u64, 0u64)
     ctx_wake_actor(ctx)
 }
@@ -232,12 +219,12 @@ priv fn lc_abort_startup(
     initial_rss: u64,
     lock_fd: i32,
     lock_path: str,
-) needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+) needs { Os, ba_host.HostOs, ba_commands.svc.host.CmdEnv, ba_core.CoreOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     renderer_shutdown()
     if eng != 0u64 {
-        ba_bridge.Bridge.eng_free(eng)
+        ba_host.eng_free(eng)
     }
-    ba_bridge.Bridge.eng_install_hooks(0u64, 0u64, 0u64)
+    ba_host.install_hooks(0u64, 0u64, 0u64)
     lc_set_engine_ready(false)
     let rss = os_rss_bytes()
     let peak = if rss > initial_rss { rss } else { initial_rss }
@@ -251,7 +238,7 @@ priv fn lc_abort_startup(
 }
 
 /// Watch signals, the session `LifeLock`, and the bound socket's `(dev, ino)`.
-pub fn lifecycle_watcher_thread() needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
+pub fn lifecycle_watcher_thread() needs { Os, ba_host.HostOs, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let ctx = ctx_load()
     let meta = ctx_get_meta(ctx)
     let socket_path = meta.socket_path
@@ -336,13 +323,12 @@ pub fn lifecycle_watcher_thread() needs { Os, ba_bridge.Bridge, std.sys.Stdio, s
 }
 
 /// Run the full `ba-daemon` lifecycle on the main OS thread.
-pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_host.HostOs, ba_ext.ExtOs, ba_ffi.FfiOs, ba_commands.svc.host.CmdEnv, ba_core.CoreOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
     let root = opts.runtime_root.clone()
     let session = opts.session_id.clone()
     let socket_path = opts.socket_path.clone()
     let root_bytes = std.bytes.of_str(root)
     let socket_bytes = std.bytes.of_str(socket_path)
-    let rs_bsl = lc_root_session_bsl(root, session)
 
     // Validate session id and socket path before touching locks or starting the engine.
     // (The supervisor writes the session record; the daemon only validates.)
@@ -368,13 +354,12 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
     }
 
     let _ = Os.install_signals()
-    let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_PERF_RING_CONFIG, rs_bsl)
+    ba_host.perf_ring_config(root.clone(), session.clone())
 
     // 1. Acquire the session LifeLock first; it is released last.
-    ba_supervisor.boot_enter(ba_bridge.BOOT_LOCK)
+    ba_supervisor.boot_enter(ba_host.BOOT_LOCK)
     let .Some(lock_path) = lc_resolve_life_lock_path(root, session) else {
-        let err = lc_err_or("failed to resolve session lock path")
-        std.sys.Stdio.eprintln("daemon error: ${err}")
+        std.sys.Stdio.eprintln("daemon error: failed to resolve session lock path")
         return 1
     }
     let lock_bytes = std.bytes.of_str(lock_path)
@@ -437,20 +422,25 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
     renderer_init(opts)
     observe_init()
     bku2_init()
-    ba_bridge.Bridge.eng_install_hooks(Os.job_tramp_addr(), Os.render_tramp_addr(), 0u64)
+    ba_host.install_hooks(Os.job_tramp_addr(), Os.render_tramp_addr(), 0u64)
 
     // 4. Initialize the opaque EngineBox on the main OS thread.
     let opts_bsl = opts_to_bsl(opts)
-    let eng = ba_bridge.Bridge.eng_new(opts_bsl)
+    let (eng, eng_out) = match ba_host.eng_new(opts_bsl) {
+        .Ok(pair) => pair,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("daemon error: ${err}")
+            lc_abort_startup(0u64, root, session, pid, initial_rss, lock_fd, lock_path)
+            return 1
+        },
+    }
     if eng == 0u64 {
-        let err = lc_err_or("engine initialization failed")
-        std.sys.Stdio.eprintln("daemon error: ${err}")
+        std.sys.Stdio.eprintln("daemon error: engine initialization failed")
         lc_abort_startup(0u64, root, session, pid, initial_rss, lock_fd, lock_path)
         return 1
     }
-    let eng_out = ba_bridge.take_out_bytes()
     let .Some(info) = lc_decode_eng_new(eng_out) else {
-        std.sys.Stdio.eprintln("daemon error: malformed ba_eng_new output")
+        std.sys.Stdio.eprintln("daemon error: malformed engine initialization output")
         lc_abort_startup(eng, root, session, pid, initial_rss, lock_fd, lock_path)
         return 1
     }
@@ -466,13 +456,13 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
     // On any failure, leave the parked checkpoint intact (no CKPT_RESUMED / CKPT_CLOSE).
     if has_restore {
         let empty = Vec.new<u8>()
-        if ba_bridge.Bridge.eng_checkpoint(eng, ba_bridge.CKPT_RESTORE, empty) != 0 {
-            let err = lc_err_or("SESSION_RESTORE_FAILED: checkpoint restore failed")
+        let (restore_rc, restore_out, restore_err) = ba_host.eng_checkpoint(eng, ba_host.CKPT_RESTORE, empty)
+        if restore_rc != 0 {
+            let err = if restore_err.is_empty() { "SESSION_RESTORE_FAILED: checkpoint restore failed" } else { restore_err }
             std.sys.Stdio.eprintln("daemon error: ${err}")
             lc_abort_startup(eng, root, session, pid, initial_rss, lock_fd, lock_path)
             return 1
         }
-        let restore_out = ba_bridge.take_out_bytes()
         let .Some(restored) = lc_decode_ckpt_restore(restore_out) else {
             std.sys.Stdio.eprintln("daemon error: SESSION_RESTORE_FAILED: malformed checkpoint payload")
             lc_abort_startup(eng, root, session, pid, initial_rss, lock_fd, lock_path)
@@ -490,7 +480,7 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
 
     // 6. Bind the Unix socket. On failure (P-BH-2), do NOT unlink socket_path
     // (it may be an existing directory) and do NOT call CKPT_RESUMED or CKPT_CLOSE.
-    ba_supervisor.boot_enter(ba_bridge.BOOT_SOCKET)
+    ba_supervisor.boot_enter(ba_host.BOOT_SOCKET)
     if !lc_fd_still_at_path(lock_fd, lock_path) {
         std.sys.Stdio.eprintln(
             "ba-daemon: the session lock file ${lock_path} was removed or replaced; exiting without touching the session's files"
@@ -555,7 +545,7 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
     ctx_opts_save(opts)
     ctx_publish_config(ctx, config_blob)
     ctx_publish_status(ctx, status_blob)
-    let _ = ba_bridge.rt_call_empty(ba_bridge.RT_MARK_WORK)
+    ba_host.mark_work()
 
     // 9. Spawn and verify both accept and watcher threads BEFORE calling
     // `CKPT_RESUMED` or printing `READY`.
@@ -633,8 +623,8 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
 
     // (2) Stop renderer, free EngineBox on the main thread, then uninstall hooks.
     renderer_shutdown()
-    ba_bridge.Bridge.eng_free(eng)
-    ba_bridge.Bridge.eng_install_hooks(0u64, 0u64, 0u64)
+    ba_host.eng_free(eng)
+    ba_host.install_hooks(0u64, 0u64, 0u64)
 
     // (3) Stop & join THREAD_WATCHER FIRST so nothing rebinds the socket after unlink.
     Os.atomic_store(ctx.watcher_stop, 1u64)

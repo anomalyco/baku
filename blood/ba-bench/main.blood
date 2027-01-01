@@ -12,15 +12,88 @@ namespace ba_bench
 // It measures a synthetic toy scene built natively on `BenchEngine` and, when one is given with
 // `--scene PATH` (or `BA_BENCH_SCENE`), any .blend of your own.
 
+pub shareable extern service BenchRootSyms {
+    fn root_run() -> u8 = "ba_bench_root_run";
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
-        os_ignore_sigpipe()
-        engine_init_hooks()
-        mn_main()
+    provide { BenchRootSyms } {
+        BenchRootSyms.root_run()
     }
 }
 
-priv fn mn_main() -> u8 needs { std.sys.Host, std.tasks.Tasks, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+@target(os: "macos")
+@c_fn("ba_bench_root_run")
+pub fn bench_root_run_macos() -> u8 {
+    let has_gpu = provide { std.sys.SystemEnv, graphics.gpu_runtime.MetalSys } {
+        !ba_host.gpu_disabled_by_env() && graphics.gpu_runtime.is_metal_device_available()
+    }
+    if has_gpu {
+        provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_ffi.LiveAllOs, graphics.gpu_runtime.Metal, ba_ffi.LiveCmdServices, ba_supervisor.SupSyms } {
+            os_ignore_sigpipe()
+            engine_init_hooks()
+            mn_main()
+        }
+    } else {
+        provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_ffi.LiveAllOs, graphics.gpu.Gpu.Sim, ba_ffi.LiveCmdServices, ba_supervisor.SupSyms } {
+            os_ignore_sigpipe()
+            engine_init_hooks()
+            mn_main()
+        }
+    }
+}
+
+@target(os: "linux")
+@c_fn("ba_bench_root_run")
+pub fn bench_root_run_linux() -> u8 {
+    let has_gpu = provide { std.sys.SystemEnv, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            ba_host.vulkan_hw_available()
+        }
+    }
+    if has_gpu {
+        provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, BenchOs, BenchFfi, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost, ba_ffi.LiveAllOs, ba_supervisor.SupSyms } {
+            provide { graphics.gpu_runtime.Vulkan, ba_ffi.LiveCmdServices } {
+                os_ignore_sigpipe()
+                engine_init_hooks()
+                mn_main()
+            }
+        }
+    } else {
+        provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_ffi.LiveAllOs, graphics.gpu.Gpu.Sim, ba_ffi.LiveCmdServices, ba_supervisor.SupSyms } {
+            os_ignore_sigpipe()
+            engine_init_hooks()
+            mn_main()
+        }
+    }
+}
+
+@target(os: "windows")
+@c_fn("ba_bench_root_run")
+pub fn bench_root_run_windows() -> u8 {
+    let has_gpu = provide { std.sys.SystemEnv, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            ba_host.vulkan_hw_available()
+        }
+    }
+    if has_gpu {
+        provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, BenchOs, BenchFfi, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost, ba_ffi.LiveAllOs, ba_supervisor.SupSyms } {
+            provide { graphics.gpu_runtime.Vulkan, ba_ffi.LiveCmdServices } {
+                os_ignore_sigpipe()
+                engine_init_hooks()
+                mn_main()
+            }
+        }
+    } else {
+        provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_ffi.LiveAllOs, graphics.gpu.Gpu.Sim, ba_ffi.LiveCmdServices, ba_supervisor.SupSyms } {
+            os_ignore_sigpipe()
+            engine_init_hooks()
+            mn_main()
+        }
+    }
+}
+
+priv fn mn_main() -> u8 needs { std.sys.Host, std.tasks.Tasks, BenchOs, BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
     let raw = std.os.args()
     if raw.len() > 0u64 && raw[0u64] == "eval" {
         return eval_run(raw.view_of()[1u64..])
@@ -63,7 +136,7 @@ priv fn mn_main() -> u8 needs { std.sys.Host, std.tasks.Tasks, BenchOs, BenchFfi
     code.to_u8()
 }
 
-priv fn mn_run(args: Args, mut capture: ReportWriter) -> i32 needs { std.sys.Host, std.tasks.Tasks, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+priv fn mn_run(args: Args, mut capture: ReportWriter) -> i32 needs { std.sys.Host, std.tasks.Tasks, BenchOs, BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
     let out_dir: str = match args.out_dir {
         .Some(d) => d,
         .None => path_join(fs_temp_dir(), "ba-bench-${os_getpid()}"),

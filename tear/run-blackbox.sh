@@ -128,13 +128,13 @@ if [[ -z "$bin_dir" ]]; then
   [[ -n "${BA_TEAR_BLOOD_BIN:-}" ]] && blood_flag=(--blood "$BA_TEAR_BLOOD_BIN")
   host_out="$engine_target_dir/blood-host"
   echo "[blackbox] no --bin-dir given; building pure-Blood ba and ba-daemon into $host_out..." >&2
-  CARGO_TARGET_DIR="$engine_target_dir" CARGO_LOCKED=true \
+  CARGO_TARGET_DIR="$engine_target_dir" BLOOD_FROZEN=1 \
     "$repo_root/tools/build-blood-host.sh" --out "$host_out" ${blood_flag[@]+"${blood_flag[@]}"}
   bin_dir="$host_out/bin"
   if [[ "$build_cloud_mock" -eq 1 && -z "$cloud_bin_dir" ]]; then
     cloud_out="$engine_target_dir/blood-host-cloud"
     echo "[blackbox] --with-cloud-mock: building pure-Blood cloud-mock host into $cloud_out..." >&2
-    CARGO_TARGET_DIR="$engine_target_dir" CARGO_LOCKED=true \
+    CARGO_TARGET_DIR="$engine_target_dir" BLOOD_FROZEN=1 \
       "$repo_root/tools/build-blood-host.sh" --out "$cloud_out" --cloud-mock ${blood_flag[@]+"${blood_flag[@]}"}
     cloud_bin_dir="$cloud_out/bin"
   fi

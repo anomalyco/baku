@@ -1,0 +1,3892 @@
+// SPDX-License-Identifier: MIT
+// Pure-Blood engine-side BKU2 session execution: actor requests, ExtV2 binary
+// RPC, content-addressed blob store, and live studio IK/drag/timeline sampling.
+// Mirrors crates/ba-host-bridge/src/{bku2_session.rs,bku2_ext.rs,engine_ops.rs}.
+namespace ba_host
+
+// ============================================================================
+// Content-Addressed Blob Store
+// ============================================================================
+
+pub struct BlobCas {
+    blobs: std.BTreeMap<str, Vec<u8>>,
+}
+
+pub fn BlobCas.new() -> BlobCas {
+    BlobCas { blobs: std.BTreeMap.new<str, Vec<u8>>() }
+}
+
+pub fn BlobCas.get(c: BlobCas, hash: [u8; 32]) -> Option<Vec<u8>> {
+    let key = bk_hex32(hash)
+    c.blobs.get_cloned(key)
+}
+
+priv fn bk_cas_insert(mut c: BlobCas, hash: [u8; 32], data: [u8]) {
+    let key = bk_hex32(hash)
+    if !c.blobs.contains(key.clone()) {
+        c.blobs.insert(key, data.to_vec())
+    }
+}
+
+// ============================================================================
+// Actor-Owned Fast-Path Session Cache
+// ============================================================================
+
+priv struct bk_cached_ik_bone {
+    name: str,
+    skel_parent: Option<u64>,
+    ik_parent: Option<u64>,
+    deform_idx: Option<u64>,
+    role: Option<ba_anim.fullbody_ik.HumanoidRole>,
+    rest_head_arm: math.Vec3,
+    rest_rot_arm: math.Mat3,
+    rest_local_pos: [f32; 3],
+    local_pos: [f32; 3],
+    local_rot: [f32; 4],
+    world_pos: [f32; 3],
+    world_rot: [f32; 4],
+    stationary: bool,
+}
+
+priv struct bk_live_ik_session {
+    rig_name: str,
+    actor_name: str,
+    rig_handle: ba_commands.dom.Handle,
+    doc_gen: u64,
+    frame: i32,
+    rig_world: math.Mat4,
+    rig_rot: math.Mat3,
+    rig_rot_inv: math.Mat3,
+    rig_world_inv: math.Mat4,
+    deform_count: u64,
+    floor_z: f32,
+    bones: Vec<bk_cached_ik_bone>,
+    by_name: std.BTreeMap<str, u64>,
+}
+
+priv struct bk_skinned_entry {
+    sig: [u8; 32],
+    mesh: ba_commands.handlers.playback.BsgSplitMesh,
+    skin: ba_commands.handlers.playback.BsgSplitSkin,
+}
+
+pub struct ActorBku2Cache {
+    pub mesh_rest_evals: u64,
+    pub bmot_cache_hits: u64,
+    pub bmot_cache_misses: u64,
+    active_clip_override: Option<str>,
+    skinned_meshes: std.BTreeMap<str, bk_skinned_entry>,
+    rigid_doc_gen: u64,
+    rigid_meshes: std.BTreeMap<str, ba_commands.handlers.playback.BsgSplitMesh>,
+    bmot_chunks: std.BTreeMap<str, Vec<(ba_ui_rpc.ClipChunkRef, Vec<u8>)>>,
+    live_ik: Option<bk_live_ik_session>,
+}
+
+pub fn ActorBku2Cache.new() -> ActorBku2Cache {
+    ActorBku2Cache {
+        mesh_rest_evals: 0u64,
+        bmot_cache_hits: 0u64,
+        bmot_cache_misses: 0u64,
+        active_clip_override: .None,
+        skinned_meshes: std.BTreeMap.new<str, bk_skinned_entry>(),
+        rigid_doc_gen: 0u64,
+        rigid_meshes: std.BTreeMap.new<str, ba_commands.handlers.playback.BsgSplitMesh>(),
+        bmot_chunks: std.BTreeMap.new<str, Vec<(ba_ui_rpc.ClipChunkRef, Vec<u8>)>>(),
+        live_ik: .None,
+    }
+}
+
+priv struct bk_inline {
+    hash: [u8; 32],
+    kind: ba_ui_rpc.BlobKind,
+    data: Vec<u8>,
+}
+
+priv struct bk_scene_sample {
+    rev: u64,
+    body: ba_ui_rpc.SceneStateBody,
+    refs: Vec<ba_ui_rpc.BlobRef>,
+    candidate_inlines: Vec<bk_inline>,
+}
+
+priv struct bk_timeline_sample {
+    rev: u64,
+    body: ba_ui_rpc.AnimTimelineBody,
+    refs: Vec<ba_ui_rpc.BlobRef>,
+    candidate_inlines: Vec<bk_inline>,
+    cache_hit: bool,
+}
+
+priv struct bk_drag_sample {
+    rev: u64,
+    meta: ba_ui_rpc.LiveBonePoseMeta,
+    data: ba_ui_rpc.LiveBonePoseData,
+    committed_timeline: Option<bk_timeline_sample>,
+}
+
+priv struct bk_rev_state {
+    cur: u64,
+    bumped: bool,
+    notify: bool,
+}
+
+priv fn bk_rev_bump(mut rs: bk_rev_state, notify: bool) -> u64 {
+    let next = std.u64.saturating_add(rs.cur, 1u64)
+    rs.cur = next
+    rs.bumped = true
+    if notify {
+        rs.notify = true
+    }
+    next
+}
+
+// ============================================================================
+// Hex + little-endian reader helpers
+// ============================================================================
+
+priv fn bk_hex_byte(mut out: Vec<u8>, b: u8) {
+    let digits = "0123456789abcdef"
+    let hi = (b >> 4u8).to_u64()
+    let lo = (b & 15u8).to_u64()
+    out.push(digits.byte(hi))
+    out.push(digits.byte(lo))
+}
+
+priv fn bk_hex32(h: [u8; 32]) -> str {
+    let out = Vec.with_capacity<u8>(64u64)
+    for i in 0..32u64 {
+        bk_hex_byte(mut out, h[i])
+    }
+    std.Vec.into_str_lossy(move out)
+}
+
+priv fn bk_hex16(h: [u8; 16]) -> str {
+    let out = Vec.with_capacity<u8>(32u64)
+    for i in 0..16u64 {
+        bk_hex_byte(mut out, h[i])
+    }
+    std.Vec.into_str_lossy(move out)
+}
+
+priv struct bk_reader {
+    data: Vec<u8>,
+    pos: u64,
+}
+
+priv fn bk_reader_new(data: [u8]) -> bk_reader {
+    bk_reader { data: data.to_vec(), pos: 0u64 }
+}
+
+priv fn bk_reader_remaining(r: bk_reader) -> u64 {
+    std.u64.saturating_sub(r.data.len(), r.pos)
+}
+
+priv fn bk_reader_take(mut r: bk_reader, n: u64) -> Result<Vec<u8>, str> {
+    let len = r.data.len()
+    let end = r.pos + n
+    if end > len {
+        return .Err("truncated binary payload: need ${n} bytes at offset ${r.pos}, have ${len}")
+    }
+    let out = r.data[r.pos..end].to_vec()
+    r.pos = end
+    .Ok(out)
+}
+
+priv fn bk_reader_u8(mut r: bk_reader) -> Result<u8, str> {
+    let b = bk_reader_take(mut r, 1u64)?
+    .Ok(b[0])
+}
+
+priv fn bk_reader_u16(mut r: bk_reader) -> Result<u16, str> {
+    let b = bk_reader_take(mut r, 2u64)?
+    .Ok(std.bytes.load_u16_le(b.view_of(), 0u64))
+}
+
+priv fn bk_reader_u32(mut r: bk_reader) -> Result<u32, str> {
+    let b = bk_reader_take(mut r, 4u64)?
+    .Ok(std.bytes.load_u32_le(b.view_of(), 0u64))
+}
+
+priv fn bk_reader_i32(mut r: bk_reader) -> Result<i32, str> {
+    let b = bk_reader_take(mut r, 4u64)?
+    .Ok(std.bytes.load_i32_le(b.view_of(), 0u64))
+}
+
+priv fn bk_reader_u64(mut r: bk_reader) -> Result<u64, str> {
+    let b = bk_reader_take(mut r, 8u64)?
+    .Ok(std.bytes.load_u64_le(b.view_of(), 0u64))
+}
+
+priv fn bk_reader_f32(mut r: bk_reader) -> Result<f32, str> {
+    let u = bk_reader_u32(mut r)?
+    .Ok(std.f32.from_bits(u))
+}
+
+priv fn bk_reader_lp(mut r: bk_reader) -> Result<Vec<u8>, str> {
+    let n = bk_reader_u32(mut r)?.to_u64()
+    bk_reader_take(mut r, n)
+}
+
+priv fn bk_reader_lp_str(mut r: bk_reader) -> Result<str, str> {
+    let bytes = bk_reader_lp(mut r)?
+    let parsed: Result<str, std.Malformed> = try std.text.from_utf8(bytes)
+    match parsed {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err("invalid UTF-8"),
+    }
+}
+
+priv fn bk_reader_bsl(mut r: bk_reader) -> Result<Vec<str>, str> {
+    let count = bk_reader_u32(mut r)?.to_u64()
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < count {
+        let s = bk_reader_lp_str(mut r)?
+        out.push(move s)
+        i = i + 1u64
+    }
+    .Ok(move out)
+}
+
+// ============================================================================
+// Math conversion helpers (ba_commands.math <-> math f32)
+// ============================================================================
+
+priv fn bk_m4_cols(m: math.Mat4) -> [f32; 16] {
+    [
+        m.x_axis.x, m.x_axis.y, m.x_axis.z, m.x_axis.w,
+        m.y_axis.x, m.y_axis.y, m.y_axis.z, m.y_axis.w,
+        m.z_axis.x, m.z_axis.y, m.z_axis.z, m.z_axis.w,
+        m.w_axis.x, m.w_axis.y, m.w_axis.z, m.w_axis.w,
+    ]
+}
+
+priv fn bk_m4_from_cols(a: [f32; 16]) -> math.Mat4 {
+    math.Mat4.from_cols(
+        math.Vec4.new(a[0], a[1], a[2], a[3]),
+        math.Vec4.new(a[4], a[5], a[6], a[7]),
+        math.Vec4.new(a[8], a[9], a[10], a[11]),
+        math.Vec4.new(a[12], a[13], a[14], a[15]),
+    )
+}
+
+priv fn bk_m4_from_ba(m: ba_commands.math.Mat4) -> math.Mat4 {
+    let cols = ba_commands.math.Mat4.to_cols_f32(m)
+    bk_m4_from_cols(cols)
+}
+
+priv fn bk_affine_math(a: [f32; 12]) -> math.Mat4 {
+    math.Mat4.from_cols(
+        math.Vec4.new(a[0], a[4], a[8], 0.0f32),
+        math.Vec4.new(a[1], a[5], a[9], 0.0f32),
+        math.Vec4.new(a[2], a[6], a[10], 0.0f32),
+        math.Vec4.new(a[3], a[7], a[11], 1.0f32),
+    )
+}
+
+priv fn bk_ortho_mat3(m: math.Mat3) -> math.Mat3 {
+    let cx = match m.x_axis.try_normalize() {
+        .Some(v) => v,
+        .None => math.Vec3.X,
+    }
+    let cx_dot_y = math.Vec3.scale(cx, math.Vec3.dot(m.y_axis, cx))
+    let cy_raw = math.Vec3.sub(m.y_axis, cx_dot_y)
+    let cy = match cy_raw.try_normalize() {
+        .Some(v) => v,
+        .None => {
+            let alt = if std.f32.abs(cx.z) < 0.9f32 { math.Vec3.Z } else { math.Vec3.Y }
+            let alt_proj = math.Vec3.sub(alt, math.Vec3.scale(cx, math.Vec3.dot(alt, cx)))
+            math.Vec3.normalize_or_zero(alt_proj)
+        },
+    }
+    let cz = math.Vec3.normalize_or_zero(math.Vec3.cross(cx, cy))
+    math.Mat3.from_cols(cx, cy, cz)
+}
+
+priv fn bk_mat4_rot3(m: math.Mat4) -> math.Mat3 {
+    let cols = math.Mat3.from_cols(
+        math.Vec3.new(m.x_axis.x, m.x_axis.y, m.x_axis.z),
+        math.Vec3.new(m.y_axis.x, m.y_axis.y, m.y_axis.z),
+        math.Vec3.new(m.z_axis.x, m.z_axis.y, m.z_axis.z),
+    )
+    bk_ortho_mat3(cols)
+}
+
+priv fn bk_quat_from_mat3(m: math.Mat3) -> math.Quat {
+    let m00 = m.x_axis.x.to_f64()
+    let m01 = m.y_axis.x.to_f64()
+    let m02 = m.z_axis.x.to_f64()
+    let m10 = m.x_axis.y.to_f64()
+    let m11 = m.y_axis.y.to_f64()
+    let m12 = m.z_axis.y.to_f64()
+    let m20 = m.x_axis.z.to_f64()
+    let m21 = m.y_axis.z.to_f64()
+    let m22 = m.z_axis.z.to_f64()
+    let trace = m00 + m11 + m22
+    let w = 0.0f64
+    let x = 0.0f64
+    let y = 0.0f64
+    let z = 0.0f64
+    if trace > 0.0f64 {
+        let s = std.f64.sqrt(trace + 1.0f64) * 2.0f64
+        w = 0.25f64 * s
+        x = (m21 - m12) / s
+        y = (m02 - m20) / s
+        z = (m10 - m01) / s
+    } else if m00 > m11 && m00 > m22 {
+        let s = std.f64.sqrt(1.0f64 + m00 - m11 - m22) * 2.0f64
+        w = (m21 - m12) / s
+        x = 0.25f64 * s
+        y = (m01 + m10) / s
+        z = (m02 + m20) / s
+    } else if m11 > m22 {
+        let s = std.f64.sqrt(1.0f64 + m11 - m00 - m22) * 2.0f64
+        w = (m02 - m20) / s
+        x = (m01 + m10) / s
+        y = 0.25f64 * s
+        z = (m12 + m21) / s
+    } else {
+        let s = std.f64.sqrt(1.0f64 + m22 - m00 - m11) * 2.0f64
+        w = (m10 - m01) / s
+        x = (m02 + m20) / s
+        y = (m12 + m21) / s
+        z = 0.25f64 * s
+    }
+    let q = math.Quat.from_xyzw(x.to_f32(), y.to_f32(), z.to_f32(), w.to_f32())
+    math.Quat.normalize_or_identity(q)
+}
+
+priv fn bk_v3_arr(v: math.Vec3) -> [f32; 3] {
+    [v.x, v.y, v.z]
+}
+
+priv fn bk_v3_from_arr(a: [f32; 3]) -> math.Vec3 {
+    math.Vec3.new(a[0], a[1], a[2])
+}
+
+priv fn bk_q_arr(q: math.Quat) -> [f32; 4] {
+    [q.x, q.y, q.z, q.w]
+}
+
+priv fn bk_q_from_arr(a: [f32; 4]) -> math.Quat {
+    math.Quat.from_xyzw(a[0], a[1], a[2], a[3])
+}
+
+priv fn bk_f32_max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn bk_f32_min(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+priv fn bk_i32_max(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+// ============================================================================
+// Shared -> owned Vec helper
+// ============================================================================
+
+priv fn bk_shared_vec(move sh: std.sync.Shared<Vec<u8>>) -> Vec<u8> {
+    let up = std.sync.Shared.try_unwrap(move sh)
+    match up {
+        .Ok(v) => v,
+        .Err(rest) => {
+            let out = std.sync.Shared.with(rest, { v => v.clone() })
+            std.sync.Shared.release(move rest)
+            out
+        },
+    }
+}
+
+// ============================================================================
+// JSON metadata helpers
+// ============================================================================
+
+priv fn bk_jv_is_list(v: std.json.Value) -> bool {
+    match v {
+        .List { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn bk_jv_key_new(frame: i32) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "frame", ba_commands.jv.i32_v(frame))
+    ba_commands.jv.set(mut o, "author", ba_commands.jv.str_v("animator"))
+    ba_commands.jv.set(mut o, "ease_in", ba_commands.jv.str_v("auto"))
+    ba_commands.jv.set(mut o, "ease_out", ba_commands.jv.str_v("auto"))
+    o
+}
+
+priv fn bk_jv_rig_key_new(frame: i32) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "frame", ba_commands.jv.i32_v(frame))
+    ba_commands.jv.set(mut o, "author", ba_commands.jv.str_v("animator"))
+    ba_commands.jv.set(mut o, "ease_in", ba_commands.jv.i32_v(0i32))
+    ba_commands.jv.set(mut o, "ease_out", ba_commands.jv.i32_v(0i32))
+    o
+}
+
+priv fn bk_jv_track_new(actor: str, clip_name: str, length: i32, fps: f32, looping: bool) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "actor", ba_commands.jv.str_v(actor))
+    ba_commands.jv.set(mut o, "clip", ba_commands.jv.str_v(clip_name))
+    ba_commands.jv.set(mut o, "length", ba_commands.jv.i32_v(length))
+    ba_commands.jv.set(mut o, "fps", ba_commands.jv.f32_v(fps))
+    ba_commands.jv.set(mut o, "loop", ba_commands.jv.bool_v(looping))
+    ba_commands.jv.set(mut o, "keys", ba_commands.jv.arr())
+    ba_commands.jv.set(mut o, "sparkline", ba_commands.jv.arr())
+    o
+}
+
+priv fn bk_jv_track_set_key(mut tr: std.json.Value, frame: i32) {
+    let keys_val = match ba_commands.jv.get(tr, "keys") {
+        .Some(v) => v,
+        .None => ba_commands.jv.arr(),
+    }
+    let items = ba_commands.jv.items(keys_val)
+    let new_keys = ba_commands.jv.arr()
+    let found = false
+    let inserted = false
+    let frame_i64 = frame.to_i64()
+    let i: u64 = 0u64
+    while i < items.len() {
+        let k = items[i].clone()
+        let kf = ba_commands.jv.i64_at(k.clone(), "frame")
+        let is_same = match kf {
+            .Some(f) => f == frame_i64,
+            .None => false,
+        }
+        if is_same {
+            ba_commands.jv.set(mut k, "author", ba_commands.jv.str_v("animator"))
+            ba_commands.jv.push(mut new_keys, k)
+            found = true
+        } else {
+            if !found && !inserted {
+                let greater = match kf {
+                    .Some(f) => f > frame_i64,
+                    .None => false,
+                }
+                if greater {
+                    let nk = bk_jv_key_new(frame)
+                    ba_commands.jv.push(mut new_keys, nk)
+                    inserted = true
+                }
+            }
+            ba_commands.jv.push(mut new_keys, k)
+        }
+        i = i + 1u64
+    }
+    if !found && !inserted {
+        let nk = bk_jv_key_new(frame)
+        ba_commands.jv.push(mut new_keys, nk)
+    }
+    ba_commands.jv.set(mut tr, "keys", new_keys)
+}
+
+priv fn bk_meta_set_key(mut meta: std.json.Value, actor: str, clip_name: str, frame: i32) {
+    let ac = match ba_commands.jv.str_at(meta, "active_clip") {
+        .Some(s) => s,
+        .None => "",
+    }
+    if ac.len() == 0u64 {
+        ba_commands.jv.set(mut meta, "active_clip", ba_commands.jv.str_v(clip_name))
+    }
+    let tracks_val = match ba_commands.jv.get(meta, "tracks") {
+        .Some(v) => v,
+        .None => ba_commands.jv.arr(),
+    }
+    let items = ba_commands.jv.items(tracks_val)
+    let new_tracks = ba_commands.jv.arr()
+    let found = false
+    let i: u64 = 0u64
+    while i < items.len() {
+        let tr = items[i].clone()
+        let a = match ba_commands.jv.str_at(tr, "actor") {
+            .Some(x) => x,
+            .None => "",
+        }
+        let c = match ba_commands.jv.str_at(tr, "clip") {
+            .Some(x) => x,
+            .None => "",
+        }
+        if a == actor && c == clip_name {
+            let tr_owned = tr
+            bk_jv_track_set_key(mut tr_owned, frame)
+            ba_commands.jv.push(mut new_tracks, tr_owned)
+            found = true
+        } else {
+            ba_commands.jv.push(mut new_tracks, tr)
+        }
+        i = i + 1u64
+    }
+    if !found {
+        let tr = bk_jv_track_new(actor, clip_name, 120i32, 60.0f32, true)
+        bk_jv_track_set_key(mut tr, frame)
+        ba_commands.jv.push(mut new_tracks, tr)
+    }
+    ba_commands.jv.set(mut meta, "tracks", new_tracks)
+    ba_commands.jv.set(mut meta, "schema", ba_commands.jv.str_v("baku.anim-timeline/1"))
+}
+
+priv fn bk_meta_set_track(mut meta: std.json.Value, actor: str, clip_name: str, length: i32, fps: f32) {
+    ba_commands.jv.set(mut meta, "schema", ba_commands.jv.str_v("baku.anim-timeline/1"))
+    ba_commands.jv.set(mut meta, "active_clip", ba_commands.jv.str_v(clip_name))
+    let tracks_val = match ba_commands.jv.get(meta, "tracks") {
+        .Some(v) => v,
+        .None => ba_commands.jv.arr(),
+    }
+    let items = ba_commands.jv.items(tracks_val)
+    let new_tracks = ba_commands.jv.arr()
+    let found = false
+    let i: u64 = 0u64
+    while i < items.len() {
+        let tr = items[i].clone()
+        let c = match ba_commands.jv.str_at(tr, "clip") {
+            .Some(x) => x,
+            .None => "",
+        }
+        if c == clip_name {
+            found = true
+        }
+        ba_commands.jv.push(mut new_tracks, tr)
+        i = i + 1u64
+    }
+    if !found {
+        let tr = ba_commands.jv.obj()
+        ba_commands.jv.set(mut tr, "actor", ba_commands.jv.str_v(actor))
+        ba_commands.jv.set(mut tr, "clip", ba_commands.jv.str_v(clip_name))
+        ba_commands.jv.set(mut tr, "length", ba_commands.jv.i32_v(length))
+        ba_commands.jv.set(mut tr, "fps", ba_commands.jv.f32_v(fps))
+        ba_commands.jv.set(mut tr, "loop", ba_commands.jv.bool_v(true))
+        ba_commands.jv.set(mut tr, "keys", ba_commands.jv.arr())
+        ba_commands.jv.set(mut tr, "sparkline", ba_commands.jv.arr())
+        ba_commands.jv.push(mut new_tracks, tr)
+    }
+    ba_commands.jv.set(mut meta, "tracks", new_tracks)
+}
+
+priv fn bk_scene_meta_load(e: ba_commands.dom.NativeEngine, scene_h: ba_commands.dom.Handle) -> std.json.Value {
+    let meta = ba_commands.jv.obj()
+    ba_commands.jv.set(mut meta, "schema", ba_commands.jv.str_v("baku.anim-timeline/1"))
+    ba_commands.jv.set(mut meta, "active_clip", ba_commands.jv.str_v(""))
+    ba_commands.jv.set(mut meta, "tracks", ba_commands.jv.arr())
+    match e.idprop_get(scene_h, "baku_anim_studio") {
+        .Ok(.Str { value: text }) => {
+            match ba_commands.jv.parse(text) {
+                .Ok(v) => {
+                    let ac = match ba_commands.jv.str_at(v, "active_clip") {
+                        .Some(s) => s,
+                        .None => "",
+                    }
+                    ba_commands.jv.set(mut meta, "active_clip", ba_commands.jv.str_v(ac))
+                    let tracks_val = match ba_commands.jv.get(v, "tracks") {
+                        .Some(t) => t,
+                        .None => ba_commands.jv.arr(),
+                    }
+                    let items = ba_commands.jv.items(tracks_val)
+                    let tracks = ba_commands.jv.arr()
+                    let i: u64 = 0u64
+                    while i < items.len() {
+                        let item = items[i].clone()
+                        ba_commands.jv.push(mut tracks, item)
+                        i = i + 1u64
+                    }
+                    ba_commands.jv.set(mut meta, "tracks", tracks)
+                },
+                .Err(_) => {},
+            }
+        },
+        _ => {},
+    }
+    meta
+}
+
+priv fn bk_scene_meta_store(mut e: ba_commands.dom.NativeEngine, scene_h: ba_commands.dom.Handle, meta: std.json.Value) {
+    let text = ba_commands.jv.encode(meta)
+    let _ = e.idprop_set(scene_h, "baku_anim_studio", ba_commands.jv.str_v(text))
+}
+
+priv fn bk_rig_studio_hint(e: ba_commands.dom.NativeEngine, rig_h: ba_commands.dom.Handle, actor_name: str, rig_name: str, clip_arg: str) -> Option<str> {
+    let parsed = match e.idprop_get(rig_h, "baku_anim_studio_v1") {
+        .Ok(.Str { value: text }) => match ba_commands.jv.parse(text) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        },
+        _ => return .None,
+    }
+    let lib = match ba_commands.jv.get(parsed, "library") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let actor_val = match ba_commands.jv.get(lib, actor_name) {
+        .Some(v) => v,
+        .None => match ba_commands.jv.get(lib, rig_name) {
+            .Some(v) => v,
+            .None => return .None,
+        },
+    }
+    let clips = match ba_commands.jv.get(actor_val, "clips") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let clip_val = match ba_commands.jv.get(clips, clip_arg) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let hint = match ba_commands.jv.str_at(clip_val.clone(), "action") {
+        .Some(s) => s,
+        .None => match ba_commands.jv.str_at(clip_val, "actionName") {
+            .Some(s) => s,
+            .None => return .None,
+        },
+    }
+    if hint.len() == 0u64 {
+        return .None
+    }
+    .Some(hint)
+}
+
+priv fn bk_rig_studio_set_active(mut e: ba_commands.dom.NativeEngine, rig_h: ba_commands.dom.Handle, actor_name: str, clip_arg: str) {
+    match e.idprop_get(rig_h, "baku_anim_studio_v1") {
+        .Ok(.Str { value: text }) => {
+            match ba_commands.jv.parse(text) {
+                .Ok(v) => {
+                    if bk_jv_is_object(v) {
+                        let s = v
+                        ba_commands.jv.set(mut s, "activeActor", ba_commands.jv.str_v(actor_name))
+                        ba_commands.jv.set(mut s, "activeClip", ba_commands.jv.str_v(clip_arg))
+                        let enc = ba_commands.jv.encode(s)
+                        let _ = e.idprop_set(rig_h, "baku_anim_studio_v1", ba_commands.jv.str_v(enc))
+                    }
+                },
+                .Err(_) => {},
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn bk_jv_is_object(v: std.json.Value) -> bool {
+    match v {
+        .Object { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn bk_jv_keys_set_animator(keys_arr: std.json.Value, frame: i32) -> std.json.Value {
+    let items = ba_commands.jv.items(keys_arr)
+    let new_keys = ba_commands.jv.arr()
+    let found = false
+    let frame_i64 = frame.to_i64()
+    let i: u64 = 0u64
+    while i < items.len() {
+        let k = items[i].clone()
+        let kf = ba_commands.jv.i64_at(k.clone(), "frame")
+        let is_same = match kf {
+            .Some(f) => f == frame_i64,
+            .None => false,
+        }
+        if is_same {
+            ba_commands.jv.set(mut k, "author", ba_commands.jv.str_v("animator"))
+            ba_commands.jv.push(mut new_keys, k)
+            found = true
+        } else {
+            ba_commands.jv.push(mut new_keys, k)
+        }
+        i = i + 1u64
+    }
+    if !found {
+        let nk = bk_jv_rig_key_new(frame)
+        ba_commands.jv.push(mut new_keys, nk)
+    }
+    new_keys
+}
+
+priv fn bk_rig_studio_record_key(mut e: ba_commands.dom.NativeEngine, rig_h: ba_commands.dom.Handle, actor_name: str, rig_name: str, clip_name: str, frame: i32) {
+    let parsed = match e.idprop_get(rig_h, "baku_anim_studio_v1") {
+        .Ok(.Str { value: text }) => match ba_commands.jv.parse(text) {
+            .Ok(v) => v,
+            .Err(_) => return,
+        },
+        _ => return,
+    }
+    if !bk_jv_is_object(parsed) {
+        return
+    }
+    let lib = match ba_commands.jv.get(parsed, "library") {
+        .Some(v) => v,
+        .None => return,
+    }
+    let actor_key = if ba_commands.jv.has(lib, actor_name) {
+        actor_name.clone()
+    } else if ba_commands.jv.has(lib, rig_name) {
+        rig_name.clone()
+    } else {
+        return
+    }
+    let actor_val = match ba_commands.jv.get(lib, actor_key) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let clips = match ba_commands.jv.get(actor_val, "clips") {
+        .Some(v) => v,
+        .None => return,
+    }
+    let clip_val = match ba_commands.jv.get(clips, clip_name) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let keys_val = match ba_commands.jv.get(clip_val, "keys") {
+        .Some(v) => v,
+        .None => return,
+    }
+    if !bk_jv_is_list(keys_val) {
+        return
+    }
+    let new_keys = bk_jv_keys_set_animator(keys_val, frame)
+    ba_commands.jv.set(mut clip_val, "keys", new_keys)
+    ba_commands.jv.set(mut clips, clip_name, clip_val)
+    ba_commands.jv.set(mut actor_val, "clips", clips)
+    ba_commands.jv.set(mut lib, actor_key, actor_val)
+    ba_commands.jv.set(mut parsed, "library", lib)
+    let enc = ba_commands.jv.encode(parsed)
+    let _ = e.idprop_set(rig_h, "baku_anim_studio_v1", ba_commands.jv.str_v(enc))
+}
+
+priv fn bk_record_animator_key_provenance(mut e: ba_commands.dom.NativeEngine, rig_h: ba_commands.dom.Handle, rig_name: str, actor_name: str, clip_name: str, frame: i32) {
+    match e.active_scene() {
+        .Ok(scene_h) => {
+            let meta = bk_scene_meta_load(e, scene_h)
+            let ac = match ba_commands.jv.str_at(meta, "active_clip") {
+                .Some(s) => s,
+                .None => "",
+            }
+            let mut_meta = meta
+            if ac.len() == 0u64 {
+                ba_commands.jv.set(mut mut_meta, "active_clip", ba_commands.jv.str_v(clip_name))
+            }
+            bk_meta_set_key(mut mut_meta, actor_name, clip_name, frame)
+            bk_scene_meta_store(mut e, scene_h, mut_meta)
+        },
+        .Err(_) => {},
+    }
+    bk_rig_studio_record_key(mut e, rig_h, actor_name, rig_name, clip_name, frame)
+}
+
+// ============================================================================
+// Flags, status blob, BKU2 frame packing
+// ============================================================================
+
+priv fn bk_base_flags(ctx: ba_commands.state.CommandContext) -> u32 {
+    let flags = 0u32
+    if ctx.state.dirty {
+        flags |= ba_host.FLAG_DIRTY
+    }
+    if ctx.state.shutdown_requested {
+        flags |= ba_host.FLAG_SHUTDOWN_REQ
+    }
+    if ctx.state.snapshots.len() > 0u64 {
+        flags |= ba_host.FLAG_HAS_SNAPSHOTS
+    }
+    flags
+}
+
+priv fn bk_capture_status_blob(ctx: ba_commands.state.CommandContext) -> Vec<u8> needs { ba_commands.svc.host.CmdEnv } {
+    let snap = ba_commands.handlers.session.capture_status_snapshot(ctx)
+    let text = ba_commands.jv.encode_sorted(snap)
+    std.bytes.of_str(text)
+}
+
+priv fn bk_encode_envelope(frame: ba_ui_rpc.Bku2Frame) -> Result<Vec<u8>, str> {
+    let payload = frame.encode_payload()?
+    let kind = frame.kind().as_u8()
+    let prio = frame.default_prio()
+    let out = Vec.with_capacity<u8>(6u64 + payload.len())
+    out.push(kind)
+    out.push(prio)
+    ba_host.push_lp(mut out, payload.view_of())
+    .Ok(out)
+}
+
+priv fn bk_pack_state_frame(
+    topic: ba_ui_rpc.Topic,
+    rev: u64,
+    base_rev: u64,
+    acked_seq: u64,
+    trace_id: u64,
+    role: ba_ui_rpc.ActorRole,
+    body: Vec<u8>,
+    refs: Vec<ba_ui_rpc.BlobRef>,
+    candidate_inlines: Vec<bk_inline>,
+    inline_limit: u32,
+) -> Result<Vec<u8>, str> {
+    let limit = inline_limit.to_u64()
+    let inline = Vec.new<ba_ui_rpc.InlineBlob>()
+    let i: u64 = 0u64
+    while i < candidate_inlines.len() {
+        let c = candidate_inlines[i]
+        if c.data.len() <= limit {
+            inline.push(ba_ui_rpc.InlineBlob {
+                hash: c.hash,
+                kind: c.kind,
+                data: c.data.clone(),
+            })
+        }
+        i = i + 1u64
+    }
+    let sf = ba_ui_rpc.StateFrame {
+        topic: topic,
+        rev: rev,
+        base_rev: base_rev,
+        acked_seq: acked_seq,
+        trace_id: trace_id,
+        actor_role: role,
+        superseded: 0u8,
+        body: body.clone(),
+        refs: refs.clone(),
+        inline: inline,
+    }
+    let frame = ba_ui_rpc.Bku2Frame.State { state: sf }
+    bk_encode_envelope(frame)
+}
+
+priv fn bk_pack_scene_sample(s: bk_scene_sample, trace_id: u64, role: ba_ui_rpc.ActorRole, inline_limit: u32) -> Result<Vec<u8>, str> {
+    let body = s.body.encode()?
+    let base_rev = std.u64.saturating_sub(s.rev, 1u64)
+    bk_pack_state_frame(ba_ui_rpc.Topic.Scene, s.rev, base_rev, 0u64, trace_id, role, body, s.refs, s.candidate_inlines, inline_limit)
+}
+
+priv fn bk_pack_timeline_sample(s: bk_timeline_sample, acked_seq: u64, trace_id: u64, role: ba_ui_rpc.ActorRole, inline_limit: u32) -> Result<Vec<u8>, str> {
+    let body = s.body.encode()?
+    let base_rev = std.u64.saturating_sub(s.rev, 1u64)
+    bk_pack_state_frame(ba_ui_rpc.Topic.AnimTimeline, s.rev, base_rev, acked_seq, trace_id, role, body, s.refs, s.candidate_inlines, inline_limit)
+}
+
+// ============================================================================
+// Blob / mesh / chunk helpers
+// ============================================================================
+
+priv fn bk_to_bku2_chunk_ref(c: ba_commands.handlers.playback.ClipChunkRef) -> ba_ui_rpc.ClipChunkRef {
+    ba_ui_rpc.ClipChunkRef {
+        clip: c.clip.clone(),
+        first_frame: c.first_frame,
+        frame_count: c.frame_count,
+        bmot_hash: c.bmot_hash,
+        byte_len: c.byte_len,
+    }
+}
+
+priv struct bk_str_table {
+    strings: Vec<str>,
+    ids: std.BTreeMap<str, u32>,
+}
+
+priv fn bk_str_table_new() -> bk_str_table {
+    bk_str_table {
+        strings: Vec.new<str>(),
+        ids: std.BTreeMap.new<str, u32>(),
+    }
+}
+
+priv fn bk_str_table_intern(mut t: bk_str_table, s: str) -> u32 {
+    match t.ids.get_cloned(s.clone()) {
+        .Some(id) => id,
+        .None => {
+            let id = t.strings.len().to_u32()
+            t.strings.push(s.clone())
+            t.ids.insert(s.clone(), id)
+            id
+        },
+    }
+}
+
+priv fn bk_blob_add(
+    hash: [u8; 32],
+    kind: ba_ui_rpc.BlobKind,
+    data: [u8],
+    mut blobs: BlobCas,
+    mut refs: Vec<ba_ui_rpc.BlobRef>,
+    mut inlines: Vec<bk_inline>,
+    mut seen: std.Set<str>,
+    prio: u8,
+) {
+    if data.len() == 0u64 {
+        return
+    }
+    bk_cas_insert(mut blobs, hash, data)
+    let key = bk_hex32(hash)
+    if !seen.contains_str(key.clone()) {
+        seen.insert(move key)
+        refs.push(ba_ui_rpc.BlobRef {
+            hash: hash,
+            kind: kind,
+            len: data.len(),
+            prio: prio,
+        })
+        inlines.push(bk_inline {
+            hash: hash,
+            kind: kind,
+            data: data.to_vec(),
+        })
+    }
+}
+
+priv fn bk_push_mesh_blobs(
+    split: ba_commands.handlers.playback.BsgSplitMesh,
+    mut blobs: BlobCas,
+    mut refs: Vec<ba_ui_rpc.BlobRef>,
+    mut inlines: Vec<bk_inline>,
+    mut seen: std.Set<str>,
+) -> ba_ui_rpc.BsgMeshRef {
+    bk_blob_add(split.pos_hash, ba_ui_rpc.BlobKind.BsgPositions, split.pos_bytes.view_of(), mut blobs, mut refs, mut inlines, mut seen, ba_ui_rpc.PRIO_BULK)
+    bk_blob_add(split.norm_hash, ba_ui_rpc.BlobKind.BsgNormals, split.norm_bytes.view_of(), mut blobs, mut refs, mut inlines, mut seen, ba_ui_rpc.PRIO_BULK)
+    bk_blob_add(split.idx_hash, ba_ui_rpc.BlobKind.BsgIndices, split.idx_bytes.view_of(), mut blobs, mut refs, mut inlines, mut seen, ba_ui_rpc.PRIO_BULK)
+    let uv_len = match split.uv_bytes.clone() {
+        .Some(uv) => {
+            bk_blob_add(split.uv_hash, ba_ui_rpc.BlobKind.BsgUv, uv.view_of(), mut blobs, mut refs, mut inlines, mut seen, ba_ui_rpc.PRIO_BULK)
+            uv.len().to_u32()
+        },
+        .None => 0u32,
+    }
+    bk_blob_add(split.edge_hash, ba_ui_rpc.BlobKind.BsgEdgeMask, split.edge_bytes.view_of(), mut blobs, mut refs, mut inlines, mut seen, ba_ui_rpc.PRIO_BULK)
+    ba_ui_rpc.BsgMeshRef {
+        mesh_hash: split.mesh_hash,
+        vertices: split.vertices,
+        triangles: split.triangles,
+        pos_hash: split.pos_hash,
+        pos_len: split.pos_bytes.len().to_u32(),
+        norm_hash: split.norm_hash,
+        norm_len: split.norm_bytes.len().to_u32(),
+        idx_hash: split.idx_hash,
+        idx_len: split.idx_bytes.len().to_u32(),
+        uv_hash: split.uv_hash,
+        uv_len: uv_len,
+        edge_hash: split.edge_hash,
+        edge_len: split.edge_bytes.len().to_u32(),
+    }
+}
+
+// ============================================================================
+// Rig discovery + real rig actions/actors
+// ============================================================================
+
+priv fn bk_obj_idx_by_id(doc: ba_commands.dom.MemDoc, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.objects.len() {
+        if doc.objects[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn bk_action_idx_by_id(doc: ba_commands.dom.MemDoc, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.actions.len() {
+        if doc.actions[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn bk_obj_handle(e: ba_commands.dom.NativeEngine, obj_id: u64) -> ba_commands.dom.Handle {
+    ba_commands.dom.Handle {
+        id: obj_id,
+        kind: ba_commands.dom.Kind.Object,
+        generation: e.doc.generation,
+        owner_id: obj_id,
+    }
+}
+
+priv fn bk_actor_name_from_rig(rig_name: str) -> str {
+    match ba_commands.jv.strip_suffix(rig_name, ".Rig") {
+        .Some(s) => s.clone(),
+        .None => rig_name.clone(),
+    }
+}
+
+priv fn bk_rig_of_object(e: ba_commands.dom.NativeEngine, h: ba_commands.dom.Handle) -> Option<(str, u64)> {
+    let oi = match bk_obj_idx_by_id(e.doc, h.id) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let obj = e.doc.objects[oi]
+    let ai = match e.armature_idx_by_id(obj.data_id) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    .Some((obj.name.clone(), e.doc.armatures[ai].id))
+}
+
+priv fn bk_armature_has_mhr_bones(e: ba_commands.dom.NativeEngine, arm_old: u64) -> bool {
+    let i: u64 = 0u64
+    while i < e.doc.armatures.len() {
+        if e.doc.armatures[i].id == arm_old {
+            let arm = e.doc.armatures[i]
+            let has_l_upleg = false
+            let has_c_spine0 = false
+            let has_pelvis = false
+            let has_l_hip = false
+            let bi: u64 = 0u64
+            while bi < arm.bones.len() {
+                let bn = arm.bones[bi].name
+                if bn == "l_upleg" { has_l_upleg = true }
+                if bn == "c_spine0" { has_c_spine0 = true }
+                if bn == "pelvis" { has_pelvis = true }
+                if bn == "l_hip" { has_l_hip = true }
+                bi = bi + 1u64
+            }
+            return (has_l_upleg && has_c_spine0) || (has_pelvis && has_l_hip)
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn bk_resolve_target_rig(e: ba_commands.dom.NativeEngine, requested_actor: Option<str>) -> Result<(ba_commands.dom.Handle, str, str, u64), str> {
+    match requested_actor {
+        .Some(req) => {
+            if req.len() > 0u64 {
+                let cands = Vec.new<str>()
+                cands.push(req.clone())
+                cands.push("${req}.Rig")
+                let ci: u64 = 0u64
+                while ci < cands.len() {
+                    let cand = cands[ci].clone()
+                    match e.find(ba_commands.dom.Kind.Object, cand) {
+                        .Ok(h) => {
+                            match bk_rig_of_object(e, h) {
+                                .Some(pair) => return .Ok((h, pair.0.clone(), bk_actor_name_from_rig(pair.0), pair.1)),
+                                .None => {},
+                            }
+                        },
+                        .Err(_) => {},
+                    }
+                    ci = ci + 1u64
+                }
+            }
+        },
+        .None => {},
+    }
+    match e.active_object() {
+        .Some(active) => {
+            match bk_rig_of_object(e, active) {
+                .Some(pair) => return .Ok((active, pair.0.clone(), bk_actor_name_from_rig(pair.0), pair.1)),
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let fallback: Option<(ba_commands.dom.Handle, str, str, u64)> = .None
+    let oi: u64 = 0u64
+    while oi < e.doc.objects.len() {
+        let obj = e.doc.objects[oi]
+        if obj.data_kind != ba_commands.dom.Kind.Armature && e.armature_idx_by_id(obj.data_id) is .None {
+            oi = oi + 1u64
+            continue
+        }
+        let arm_old = match e.armature_idx_by_id(obj.data_id) {
+            .Some(ai) => e.doc.armatures[ai].id,
+            .None => {
+                oi = oi + 1u64
+                continue
+            },
+        }
+        let h = bk_obj_handle(e, obj.id)
+        let rig_name = obj.name.clone()
+        let actor_name = bk_actor_name_from_rig(rig_name.clone())
+        let has_studio = match e.idprop_get(h, "baku_anim_studio_v1") {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        let is_mhr = bk_armature_has_mhr_bones(e, arm_old)
+        if has_studio || is_mhr {
+            return .Ok((h, rig_name, actor_name, arm_old))
+        }
+        if fallback is .None {
+            fallback = .Some((h, rig_name, actor_name, arm_old))
+        }
+        oi = oi + 1u64
+    }
+    match fallback {
+        .Some(p) => .Ok(p),
+        .None => .Err("scene contains no armature object"),
+    }
+}
+
+priv struct bk_real_rig_action {
+    name: str,
+    length: i32,
+    key_frames: Vec<i32>,
+}
+
+priv fn bk_collect_real_rig_actions(e: ba_commands.dom.NativeEngine, scene_efra: i32) -> Vec<bk_real_rig_action> {
+    let out = Vec.new<bk_real_rig_action>()
+    let ai: u64 = 0u64
+    while ai < e.doc.actions.len() {
+        let act = e.doc.actions[ai].clone()
+        ai = ai + 1u64
+        if act.name.len() == 0u64 {
+            continue
+        }
+        if act.slots.len() > 0u64 {
+            let has_ob_slot = false
+            let si: u64 = 0u64
+            while si < act.slots.len() {
+                let sn = act.slots[si].name
+                if sn.len() == 0u64 || std.text.starts_with(sn, "OB") {
+                    has_ob_slot = true
+                }
+                si = si + 1u64
+            }
+            if !has_ob_slot {
+                continue
+            }
+        }
+        let has_any_curve = false
+        let has_pose_or_obj_curve = false
+        let key_set = std.BTreeMap.new<i32, bool>()
+        let fi: u64 = 0u64
+        while fi < act.fcurves.len() {
+            let fc = act.fcurves[fi].clone()
+            has_any_curve = true
+            let path = fc.data_path
+            if std.text.starts_with(path, "pose.bones[") || path == "location" || path == "rotation_quaternion" || path == "rotation_euler" {
+                has_pose_or_obj_curve = true
+            }
+            let ki: u64 = 0u64
+            while ki < fc.keyframes.len() {
+                let kf = fc.keyframes[ki].frame
+                if std.f32.is_finite(kf) {
+                    let rounded = std.f32.round(kf).to_i32()
+                    key_set.insert(rounded, true)
+                }
+                ki = ki + 1u64
+            }
+            fi = fi + 1u64
+        }
+        if has_any_curve && !has_pose_or_obj_curve {
+            continue
+        }
+        let ks = key_set.keys_cloned()
+        let max_k = if ks.len() == 0u64 {
+            scene_efra
+        } else {
+            ks[ks.len() - 1u64]
+        }
+        let length = if act.frame_end > act.frame_start {
+            let len = std.f32.round(act.frame_end).to_i32() - std.f32.round(act.frame_start).to_i32() + 1i32
+            if len > 1i32 { len } else { 1i32 }
+        } else {
+            if max_k > 1i32 { max_k } else { 1i32 }
+        }
+        out.push(bk_real_rig_action {
+            name: act.name,
+            length: length,
+            key_frames: ks,
+        })
+    }
+    out
+}
+
+priv fn bk_resolve_real_action_for_clip(clip_name: str, actor_name: str, rig_name: str, action_hint: Option<str>, real_actions: Vec<bk_real_rig_action>) -> Option<u64> {
+    let cands = Vec.new<str>()
+    match action_hint {
+        .Some(h) => {
+            if h.len() > 0u64 {
+                cands.push(h.clone())
+            }
+        },
+        .None => {},
+    }
+    cands.push(clip_name.clone())
+    cands.push("BMOT_${actor_name}_${clip_name}")
+    cands.push("${actor_name}.${clip_name}")
+    cands.push("${actor_name}_${clip_name}")
+    cands.push("${rig_name}_${clip_name}")
+    let ci: u64 = 0u64
+    while ci < cands.len() {
+        let cand = cands[ci].clone()
+        if cand.len() > 0u64 {
+            let ri: u64 = 0u64
+            while ri < real_actions.len() {
+                if real_actions[ri].name == cand {
+                    return .Some(ri)
+                }
+                ri = ri + 1u64
+            }
+        }
+        ci = ci + 1u64
+    }
+    .None
+}
+
+priv fn bk_collect_real_rig_actors(e: ba_commands.dom.NativeEngine) -> Vec<(str, str)> {
+    let actors = Vec.new<(str, str)>()
+    let i: u64 = 0u64
+    while i < e.doc.objects.len() {
+        let obj = e.doc.objects[i]
+        let is_arm = obj.data_kind == ba_commands.dom.Kind.Armature || e.armature_idx_by_id(obj.data_id) is .Some(_)
+        if is_arm {
+            let rig_name = obj.name.clone()
+            let actor_name = match ba_commands.jv.strip_suffix(rig_name.clone(), ".Rig") {
+                .Some(s) => s.clone(),
+                .None => match ba_commands.jv.strip_suffix(rig_name.clone(), "_rig") {
+                    .Some(s) => s.clone(),
+                    .None => rig_name.clone(),
+                },
+            }
+            let exists = false
+            let ai: u64 = 0u64
+            while ai < actors.len() {
+                if actors[ai].0 == actor_name {
+                    exists = true
+                }
+                ai = ai + 1u64
+            }
+            if !exists {
+                actors.push((actor_name, rig_name))
+            }
+        }
+        i = i + 1u64
+    }
+    actors
+}
+
+// ============================================================================
+// Timeline track synthesis
+// ============================================================================
+
+priv fn bk_build_timeline_tracks(e: ba_commands.dom.NativeEngine) -> (str, Vec<ba_ui_rpc.Bku2AnimTrack>) {
+    let fps = 24.0f32
+    let scene_efra = 120i32
+    match e.active_scene_data() {
+        .Ok(sc) => {
+            let num = bk_f32_max(sc.render.fps.to_f32(), 1.0f32)
+            let base_raw = sc.render.fps_base
+            let base = if std.f32.is_finite(base_raw) && base_raw > 0.0f32 { base_raw } else { 1.0f32 }
+            fps = num / base
+            scene_efra = bk_i32_max(sc.frame_end, 1i32)
+        },
+        .Err(_) => {},
+    }
+    let real_actions = bk_collect_real_rig_actions(e, scene_efra)
+    let rig_actors = bk_collect_real_rig_actors(e)
+    let primary_actor = if rig_actors.len() > 0u64 { rig_actors[0].0.clone() } else { "Human".clone() }
+    let primary_rig = if rig_actors.len() > 0u64 { rig_actors[0].1.clone() } else { "${primary_actor}.Rig" }
+    let active_clip = ""
+    let tracks_out = Vec.new<ba_ui_rpc.Bku2AnimTrack>()
+    let claimed = std.Set.new<str>()
+    match e.active_scene() {
+        .Ok(scene_h) => {
+            match e.idprop_get(scene_h, "baku_anim_studio") {
+                .Ok(.Str { value: text }) => {
+                    match ba_commands.jv.parse(text) {
+                        .Ok(parsed) => {
+                            let resp = ba_ui_rpc.from_header(parsed)
+                            match resp {
+                                .Ok(r) => {
+                                    match r {
+                                        .AnimKeysList { active_clip: ac, tracks } => {
+                                            match bk_resolve_real_action_for_clip(ac.clone(), primary_actor.clone(), primary_rig.clone(), .None, real_actions) {
+                                                .Some(_) => active_clip = ac.clone(),
+                                                .None => {},
+                                            }
+                                            let ti: u64 = 0u64
+                                            while ti < tracks.len() {
+                                                let tr = tracks[ti].clone()
+                                                let valid_actor = if rig_actors.len() == 0u64 {
+                                                    true
+                                                } else {
+                                                    let any_ok = false
+                                                    let ai: u64 = 0u64
+                                                    while ai < rig_actors.len() {
+                                                        if rig_actors[ai].0 == tr.actor || rig_actors[ai].1 == tr.actor {
+                                                            any_ok = true
+                                                        }
+                                                        ai = ai + 1u64
+                                                    }
+                                                    any_ok
+                                                }
+                                                if valid_actor {
+                                                    match bk_resolve_real_action_for_clip(tr.clip.clone(), tr.actor.clone(), primary_rig.clone(), .None, real_actions) {
+                                                        .Some(ra_idx) => {
+                                                            let ra_name = real_actions[ra_idx].name.clone()
+                                                            let ra_len = real_actions[ra_idx].length
+                                                            claimed.insert(ra_name)
+                                                            let len = if tr.length <= 0i32 { ra_len } else { tr.length }
+                                                            let keys = Vec.with_capacity<ba_ui_rpc.Bku2AnimKey>(tr.keys.len())
+                                                            let ki: u64 = 0u64
+                                                            while ki < tr.keys.len() {
+                                                                let k = tr.keys[ki]
+                                                                keys.push(ba_ui_rpc.Bku2AnimKey {
+                                                                    frame: k.frame,
+                                                                    author: k.author,
+                                                                    ease_in: k.ease_in,
+                                                                    ease_out: k.ease_out,
+                                                                })
+                                                                ki = ki + 1u64
+                                                            }
+                                                            tracks_out.push(ba_ui_rpc.Bku2AnimTrack {
+                                                                actor: tr.actor.clone(),
+                                                                clip: tr.clip.clone(),
+                                                                length: len,
+                                                                fps: tr.fps,
+                                                                looping: tr.looping,
+                                                                keys: keys,
+                                                                sparkline: tr.sparkline.clone(),
+                                                            })
+                                                        },
+                                                        .None => {},
+                                                    }
+                                                }
+                                                ti = ti + 1u64
+                                            }
+                                        },
+                                        _ => {},
+                                    }
+                                },
+                                .Err(_) => {},
+                            }
+                        },
+                        .Err(_) => {},
+                    }
+                },
+                _ => {},
+            }
+        },
+        .Err(_) => {},
+    }
+    let ri: u64 = 0u64
+    while ri < real_actions.len() {
+        let ra = real_actions[ri].clone()
+        if !claimed.contains_str(ra.name.clone()) {
+            let keys = Vec.with_capacity<ba_ui_rpc.Bku2AnimKey>(ra.key_frames.len())
+            let ki: u64 = 0u64
+            while ki < ra.key_frames.len() {
+                keys.push(ba_ui_rpc.Bku2AnimKey {
+                    frame: ra.key_frames[ki],
+                    author: 0u8,
+                    ease_in: 0u8,
+                    ease_out: 0u8,
+                })
+                ki = ki + 1u64
+            }
+            tracks_out.push(ba_ui_rpc.Bku2AnimTrack {
+                actor: primary_actor.clone(),
+                clip: ra.name.clone(),
+                length: ra.length,
+                fps: fps,
+                looping: true,
+                keys: keys,
+                sparkline: Vec.new<f32>(),
+            })
+        }
+        ri = ri + 1u64
+    }
+    if active_clip.len() == 0u64 {
+        match bk_resolve_target_rig(e, .None) {
+            .Ok(pair) => {
+                match e.bound_action(pair.0) {
+                    .Ok(bound_opt) => {
+                        match bound_opt {
+                            .Some(bound) => {
+                                match bk_action_idx_by_id(e.doc, bound.action.id) {
+                                    .Some(ai) => {
+                                        let bname = e.doc.actions[ai].name.clone()
+                                        if bname.len() > 0u64 {
+                                            active_clip = bname
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                            },
+                            .None => {},
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            },
+            .Err(_) => {},
+        }
+        if active_clip.len() == 0u64 && tracks_out.len() > 0u64 {
+            active_clip = tracks_out[0].clip.clone()
+        }
+    }
+    (active_clip, tracks_out)
+}
+
+// ============================================================================
+// Live IK session
+// ============================================================================
+
+priv fn bk_role_is_stance_foot(r: Option<ba_anim.fullbody_ik.HumanoidRole>) -> bool {
+    match r {
+        .Some(role) => {
+            match role {
+                .LFoot | .RFoot => true,
+                _ => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn bk_role_is_any_foot(r: Option<ba_anim.fullbody_ik.HumanoidRole>) -> bool {
+    match r {
+        .Some(role) => {
+            match role {
+                .LFoot | .RFoot | .LToe | .RToe => true,
+                _ => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn bk_role_is_toe_or_foot(r: Option<ba_anim.fullbody_ik.HumanoidRole>) -> bool {
+    match r {
+        .Some(role) => {
+            match role {
+                .LFoot | .RFoot | .LToe | .RToe => true,
+                _ => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn bk_init_live_ik_session(mut e: ba_commands.dom.NativeEngine, requested_actor: Option<str>) -> Result<bk_live_ik_session, str> {
+    let resolved = bk_resolve_target_rig(e, requested_actor)?
+    let rig_handle = resolved.0
+    let rig_name = resolved.1
+    let actor_name = resolved.2
+    let arm_old = resolved.3
+    let _ = e.ensure_object_pose(rig_handle)
+    let frame = e.frame()
+    let doc_gen = e.doc_generation()
+    let ai = match e.armature_idx_by_id(arm_old) {
+        .Some(i) => i,
+        .None => return .Err("missing bArmature for '${rig_name}'"),
+    }
+    let armature = e.doc.armatures[ai].clone()
+    let tbones = Vec.with_capacity<ba_anim.retarget.TargetBone>(armature.bones.len())
+    let bi: u64 = 0u64
+    while bi < armature.bones.len() {
+        let b = armature.bones[bi].clone()
+        let parent: Option<u64> = match b.parent.clone() {
+            .Some(pname) => {
+                let pidx: Option<u64> = .None
+                let j: u64 = 0u64
+                while j < armature.bones.len() {
+                    if armature.bones[j].name == pname {
+                        pidx = .Some(j)
+                        break
+                    }
+                    j = j + 1u64
+                }
+                pidx
+            },
+            .None => .None,
+        }
+        let raw = math.Mat3.from_cols(
+            math.Vec3.new(b.matrix_local[0], b.matrix_local[1], b.matrix_local[2]),
+            math.Vec3.new(b.matrix_local[4], b.matrix_local[5], b.matrix_local[6]),
+            math.Vec3.new(b.matrix_local[8], b.matrix_local[9], b.matrix_local[10]),
+        )
+        tbones.push(ba_anim.retarget.TargetBone {
+            name: b.name.clone(),
+            parent: parent,
+            arm_head: math.Vec3.new(b.head[0], b.head[1], b.head[2]),
+            arm_tail: math.Vec3.new(b.tail[0], b.tail[1], b.tail[2]),
+            rest_rot: bk_ortho_mat3(raw),
+        })
+        bi = bi + 1u64
+    }
+    let skel = ba_anim.retarget.TargetSkeleton.from_bones(move tbones)
+    let deform_indices = Vec.with_capacity<Option<u64>>(armature.bones.len())
+    let deform_count = 0u64
+    let bi2: u64 = 0u64
+    while bi2 < armature.bones.len() {
+        if armature.bones[bi2].use_deform {
+            deform_indices.push(.Some(deform_count))
+            deform_count = deform_count + 1u64
+        } else {
+            deform_indices.push(.None)
+        }
+        bi2 = bi2 + 1u64
+    }
+    let pose = match e.evaluated_bone_matrices(rig_handle) {
+        .Ok(p) => p,
+        .Err(err) => return .Err(err.message),
+    }
+    let rig_world = bk_m4_from_cols(pose.world)
+    let pose_mats = std.BTreeMap.new<str, [f32; 16]>()
+    let pi: u64 = 0u64
+    while pi < pose.bones.len() {
+        let pb = pose.bones[pi]
+        pose_mats.insert(pb.name.clone(), pb.matrix)
+        pi = pi + 1u64
+    }
+    let rig_rot = bk_mat4_rot3(rig_world)
+    let rig_rot_inv = math.Mat3.transpose(rig_rot)
+    let rig_world_inv = match math.Mat4.try_inverse(rig_world) {
+        .Some(m) => m,
+        .None => math.Mat4.IDENTITY,
+    }
+    let has_world = match skel.by_name.lookup_str("body_world") {
+        .Some(_) => {
+            match skel.by_name.lookup_str("root") {
+                .Some(_) => true,
+                .None => match skel.by_name.lookup_str("pelvis") {
+                    .Some(_) => true,
+                    .None => false,
+                },
+            }
+        },
+        .None => false,
+    }
+    let body_world_idx: Option<u64> = if has_world { skel.by_name.lookup_str("body_world") } else { .None }
+    let n = skel.bones.len()
+    let world_pos_vec = Vec.with_capacity<math.Vec3>(n)
+    let world_rot_vec = Vec.with_capacity<math.Quat>(n)
+    let rest_world_pos = Vec.with_capacity<math.Vec3>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let tb_name = skel.bones[i].name.clone()
+        let arm_head = skel.bones[i].arm_head
+        let rest_rot = skel.bones[i].rest_rot
+        let rest_w = math.Mat4.transform_point3(rig_world, arm_head)
+        rest_world_pos.push(rest_w)
+        let pm_opt = pose_mats.get_cloned(tb_name)
+        match pm_opt {
+            .Some(pm) => {
+                let p_arm = bk_m4_from_cols(pm)
+                let q_arm = bk_mat4_rot3(p_arm)
+                let d_arm = math.Mat3.mul(q_arm, math.Mat3.transpose(rest_rot))
+                let d_world_m = math.Mat3.mul(math.Mat3.mul(rig_rot, d_arm), rig_rot_inv)
+                let q_world = math.Quat.normalize_or_identity(bk_quat_from_mat3(d_world_m))
+                let p_world = math.Mat4.transform_point3(rig_world, math.Vec3.new(p_arm.w_axis.x, p_arm.w_axis.y, p_arm.w_axis.z))
+                world_pos_vec.push(p_world)
+                world_rot_vec.push(q_world)
+            },
+            .None => {
+                world_pos_vec.push(rest_w)
+                world_rot_vec.push(math.Quat.IDENTITY)
+            },
+        }
+        i = i + 1u64
+    }
+    let bones = Vec.with_capacity<bk_cached_ik_bone>(n)
+    let by_name = std.BTreeMap.new<str, u64>()
+    let min_foot_z = std.f32.INFINITY
+    let bi3: u64 = 0u64
+    while bi3 < n {
+        let tb_name = skel.bones[bi3].name.clone()
+        let tb_parent = skel.bones[bi3].parent
+        let arm_head = skel.bones[bi3].arm_head
+        let rest_rot = skel.bones[bi3].rest_rot
+        let stationary = match body_world_idx {
+            .Some(bi) => bi == bi3,
+            .None => false,
+        }
+        let ik_parent: Option<u64> = match tb_parent {
+            .Some(p) => {
+                let is_body = match body_world_idx {
+                    .Some(bi) => bi == p,
+                    .None => false,
+                }
+                if is_body { .None } else { .Some(p) }
+            },
+            .None => .None,
+        }
+        let role: Option<ba_anim.fullbody_ik.HumanoidRole> = if stationary {
+            .None
+        } else {
+            ba_anim.fullbody_ik.HumanoidRole.from_bone_name(tb_name.clone())
+        }
+        let any_foot = match role {
+            .Some(r) => {
+                match r {
+                    .LFoot | .RFoot | .LToe | .RToe => true,
+                    _ => false,
+                }
+            },
+            .None => false,
+        }
+        if any_foot {
+            min_foot_z = bk_f32_min(min_foot_z, world_pos_vec[bi3].z)
+        }
+        let rest_local_pos = [0.0f32, 0.0, 0.0]
+        let local_pos = [0.0f32, 0.0, 0.0]
+        let local_rot = [0.0f32, 0.0, 0.0, 1.0]
+        match ik_parent {
+            .Some(p) => {
+                let diff_rest = math.Vec3.sub(rest_world_pos[bi3], rest_world_pos[p])
+                let diff_pos = math.Vec3.sub(world_pos_vec[bi3], world_pos_vec[p])
+                let q_parent_inv = math.Quat.inverse(world_rot_vec[p])
+                let l_pos = math.Quat.mul_vec3(q_parent_inv, diff_pos)
+                let l_rot = math.Quat.normalize_or_identity(math.Quat.mul(q_parent_inv, world_rot_vec[bi3]))
+                rest_local_pos = bk_v3_arr(diff_rest)
+                local_pos = bk_v3_arr(l_pos)
+                local_rot = bk_q_arr(l_rot)
+            },
+            .None => {
+                rest_local_pos = bk_v3_arr(rest_world_pos[bi3])
+                local_pos = bk_v3_arr(world_pos_vec[bi3])
+                local_rot = bk_q_arr(world_rot_vec[bi3])
+            },
+        }
+        by_name.insert(tb_name.clone(), bi3)
+        bones.push(bk_cached_ik_bone {
+            name: tb_name,
+            skel_parent: tb_parent,
+            ik_parent: ik_parent,
+            deform_idx: deform_indices[bi3],
+            role: role,
+            rest_head_arm: arm_head,
+            rest_rot_arm: rest_rot,
+            rest_local_pos: rest_local_pos,
+            local_pos: local_pos,
+            local_rot: local_rot,
+            world_pos: bk_v3_arr(world_pos_vec[bi3]),
+            world_rot: bk_q_arr(world_rot_vec[bi3]),
+            stationary: stationary,
+        })
+        bi3 = bi3 + 1u64
+    }
+    let floor_z = if std.f32.is_finite(min_foot_z) {
+        bk_f32_min(bk_f32_max(min_foot_z, -2.0f32), 0.05f32)
+    } else {
+        0.0f32
+    }
+    .Ok(bk_live_ik_session {
+        rig_name: rig_name,
+        actor_name: actor_name,
+        rig_handle: rig_handle,
+        doc_gen: doc_gen,
+        frame: frame,
+        rig_world: rig_world,
+        rig_rot: rig_rot,
+        rig_rot_inv: rig_rot_inv,
+        rig_world_inv: rig_world_inv,
+        deform_count: deform_count,
+        floor_z: floor_z,
+        bones: bones,
+        by_name: by_name,
+    })
+}
+
+priv fn bk_resolve_ik_handle_bone(ik: bk_live_ik_session, handle_id: str) -> Result<str, str> {
+    match ik.by_name.get_cloned(handle_id.clone()) {
+        .Some(idx) => {
+            if !ik.bones[idx].stationary {
+                return .Ok(ik.bones[idx].name.clone())
+            }
+        },
+        .None => {},
+    }
+    match ba_anim.fullbody_ik.HumanoidRole.from_bone_name(handle_id) {
+        .Some(target_role) => {
+            let i: u64 = 0u64
+            while i < ik.bones.len() {
+                let b = ik.bones[i]
+                if !b.stationary {
+                    match b.role {
+                        .Some(r) => {
+                            if r == target_role {
+                                return .Ok(b.name.clone())
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                i = i + 1u64
+            }
+        },
+        .None => {},
+    }
+    let i2: u64 = 0u64
+    while i2 < ik.bones.len() {
+        let b = ik.bones[i2]
+        if !b.stationary && ba_commands.jv.eq_ci(b.name.clone(), handle_id.clone()) {
+            return .Ok(b.name.clone())
+        }
+        i2 = i2 + 1u64
+    }
+    .Err("unknown IK handle '${handle_id}' on rig '${ik.rig_name}'")
+}
+
+// ============================================================================
+// Studio overlay bytes
+// ============================================================================
+
+priv struct bk_studio_spec {
+    cands: [str; 5],
+    label: str,
+    color: u32,
+    radius: f32,
+}
+
+priv const bk_studio_19: [bk_studio_spec; 19] = [
+    bk_studio_spec { cands: ["root", "pelvis", "hips", "c_hip", "c_pelvis"], label: "Pelvis", color: 0xe8a849u32, radius: 8.5f32 },
+    bk_studio_spec { cands: ["c_spine0", "spine", "spine_01", "", ""], label: "Lower spine", color: 0xe8a849u32, radius: 6.0f32 },
+    bk_studio_spec { cands: ["c_spine3", "c_spine2", "chest", "spine2", "spine_03"], label: "Chest", color: 0xe8a849u32, radius: 7.5f32 },
+    bk_studio_spec { cands: ["c_neck", "neck", "neck_01", "", ""], label: "Neck", color: 0xe8a849u32, radius: 5.5f32 },
+    bk_studio_spec { cands: ["c_head", "head", "head_01", "", ""], label: "Head", color: 0xe8a849u32, radius: 8.5f32 },
+    bk_studio_spec { cands: ["l_clavicle", "clavicle_l", "l_shoulder", "leftshoulder", ""], label: "Left clavicle", color: 0x46c97fu32, radius: 5.5f32 },
+    bk_studio_spec { cands: ["l_uparm", "upperarm_l", "leftarm", "l_upper_arm", ""], label: "Left shoulder", color: 0x46c97fu32, radius: 6.5f32 },
+    bk_studio_spec { cands: ["l_lowarm", "lowerarm_l", "leftforearm", "l_forearm", ""], label: "Left elbow", color: 0x46c97fu32, radius: 6.5f32 },
+    bk_studio_spec { cands: ["l_wrist", "hand_l", "lefthand", "l_hand", ""], label: "Left wrist", color: 0x46c97fu32, radius: 7.0f32 },
+    bk_studio_spec { cands: ["r_clavicle", "clavicle_r", "r_shoulder", "rightshoulder", ""], label: "Right clavicle", color: 0xe5484du32, radius: 5.5f32 },
+    bk_studio_spec { cands: ["r_uparm", "upperarm_r", "rightarm", "r_upper_arm", ""], label: "Right shoulder", color: 0xe5484du32, radius: 6.5f32 },
+    bk_studio_spec { cands: ["r_lowarm", "lowerarm_r", "rightforearm", "r_forearm", ""], label: "Right elbow", color: 0xe5484du32, radius: 6.5f32 },
+    bk_studio_spec { cands: ["r_wrist", "hand_r", "righthand", "r_hand", ""], label: "Right wrist", color: 0xe5484du32, radius: 7.0f32 },
+    bk_studio_spec { cands: ["l_upleg", "thigh_l", "leftupleg", "l_thigh", ""], label: "Left hip", color: 0x46c97fu32, radius: 6.5f32 },
+    bk_studio_spec { cands: ["l_lowleg", "calf_l", "leftleg", "l_shin", ""], label: "Left knee", color: 0x46c97fu32, radius: 6.5f32 },
+    bk_studio_spec { cands: ["l_foot", "l_ankle", "foot_l", "leftfoot", ""], label: "Left ankle", color: 0x46c97fu32, radius: 7.0f32 },
+    bk_studio_spec { cands: ["r_upleg", "thigh_r", "rightupleg", "r_thigh", ""], label: "Right hip", color: 0xe5484du32, radius: 6.5f32 },
+    bk_studio_spec { cands: ["r_lowleg", "calf_r", "rightleg", "r_shin", ""], label: "Right knee", color: 0xe5484du32, radius: 6.5f32 },
+    bk_studio_spec { cands: ["r_foot", "r_ankle", "foot_r", "rightfoot", ""], label: "Right ankle", color: 0xe5484du32, radius: 7.0f32 },
+]
+
+priv fn bk_build_studio_overlay_bytes(ik: bk_live_ik_session, selected_id: Option<str>, gizmo_mode: u8, pinned_ids: std.Set<str>) -> Result<Vec<u8>, str> {
+    let bones_out = Vec.new<ba_ui_rpc.OverlayBone>()
+    let bi: u64 = 0u64
+    while bi < ik.bones.len() {
+        let b = ik.bones[bi]
+        if !b.stationary
+            && !std.text.contains(b.name, "_twist")
+            && !std.text.ends_with(b.name, "_null")
+            && !std.text.ends_with(b.name, "_proc")
+        {
+            match b.skel_parent {
+                .Some(p) => {
+                    let pb = ik.bones[p]
+                    if !pb.stationary {
+                        let dx = b.world_pos[0] - pb.world_pos[0]
+                        let dy = b.world_pos[1] - pb.world_pos[1]
+                        let dz = b.world_pos[2] - pb.world_pos[2]
+                        if (dx * dx + dy * dy + dz * dz) > 1e-8f32 && bones_out.len() < 512u64 {
+                            bones_out.push(ba_ui_rpc.OverlayBone {
+                                a: pb.world_pos,
+                                b: b.world_pos,
+                                color: 0xd4cfc4u32,
+                                width: 1.5f32,
+                            })
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+        bi = bi + 1u64
+    }
+    let handles = Vec.with_capacity<ba_ui_rpc.OverlayHandle>(19u64)
+    let used = std.Set.new<u64>()
+    let si: u64 = 0u64
+    while si < 19u64 {
+        let spec = bk_studio_19[si]
+        let found: Option<u64> = .None
+        let ci: u64 = 0u64
+        while ci < 5u64 {
+            if found is .None {
+                let c = spec.cands[ci]
+                if c.len() > 0u64 {
+                    match ik.by_name.get_cloned(c.clone()) {
+                        .Some(idx) => {
+                            if !used.contains(idx) {
+                                found = .Some(idx)
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+            ci = ci + 1u64
+        }
+        match found {
+            .Some(idx) => {
+                used.insert(idx)
+                let jb = ik.bones[idx]
+                let is_sel = match selected_id {
+                    .Some(s) => s == jb.name,
+                    .None => false,
+                }
+                let pinned = pinned_ids.contains_str(jb.name.clone())
+                handles.push(ba_ui_rpc.OverlayHandle {
+                    id: jb.name.clone(),
+                    label: spec.label.clone(),
+                    pos: jb.world_pos,
+                    rot: jb.world_rot,
+                    color: spec.color,
+                    radius: spec.radius,
+                    pinned: pinned,
+                    selected: is_sel,
+                    gizmo: if is_sel { gizmo_mode } else { 0u8 },
+                })
+            },
+            .None => {},
+        }
+        si = si + 1u64
+    }
+    if handles.len() == 0u64 {
+        let fi: u64 = 0u64
+        while fi < ik.bones.len() {
+            let jb = ik.bones[fi]
+            if !jb.stationary && handles.len() < 19u64 {
+                used.insert(fi)
+                let is_sel = match selected_id {
+                    .Some(s) => s == jb.name,
+                    .None => false,
+                }
+                let pinned = pinned_ids.contains_str(jb.name.clone())
+                handles.push(ba_ui_rpc.OverlayHandle {
+                    id: jb.name.clone(),
+                    label: jb.name.clone(),
+                    pos: jb.world_pos,
+                    rot: jb.world_rot,
+                    color: 0xe8a849u32,
+                    radius: 7.0f32,
+                    pinned: pinned,
+                    selected: is_sel,
+                    gizmo: if is_sel { gizmo_mode } else { 0u8 },
+                })
+            }
+            fi = fi + 1u64
+        }
+    } else {
+        match selected_id {
+            .Some(sel) => {
+                match ik.by_name.get_cloned(sel.clone()) {
+                    .Some(sel_idx) => {
+                        if !used.contains(sel_idx) {
+                            let jb = ik.bones[sel_idx]
+                            let pinned = pinned_ids.contains_str(jb.name.clone())
+                            handles.push(ba_ui_rpc.OverlayHandle {
+                                id: jb.name.clone(),
+                                label: jb.name.clone(),
+                                pos: jb.world_pos,
+                                rot: jb.world_rot,
+                                color: 0xe8a849u32,
+                                radius: 6.5f32,
+                                pinned: pinned,
+                                selected: true,
+                                gizmo: gizmo_mode,
+                            })
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    let resp = ba_ui_rpc.Response.ExtOverlay {
+        show_joints: true,
+        studio_floor: true,
+        bones: bones_out,
+        handles: handles,
+    }
+    match resp.encode_body() {
+        .Ok(b) => .Ok(b),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+// ============================================================================
+// Small comparison / classification helpers
+// ============================================================================
+
+priv fn bk_hash32_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn bk_kind_code(k: str) -> u8 {
+    if k == "MESH" { return 0u8 }
+    if k == "CAMERA" { return 1u8 }
+    if k == "LIGHT" { return 2u8 }
+    if k == "ARMATURE" { return 3u8 }
+    if k == "CURVE" { return 4u8 }
+    if k == "CURVES" { return 5u8 }
+    if k == "EMPTY" { return 6u8 }
+    if k == "FONT" { return 7u8 }
+    if k == "VOLUME" { return 8u8 }
+    9u8
+}
+
+priv fn bk_cam_is_ortho(t: str) -> bool {
+    ba_commands.jv.eq_ci(t, "ORTHO")
+}
+
+priv struct bk_scene_entry {
+    obj_index: u64,
+    kind_code: u8,
+    kind_str: str,
+    name: str,
+}
+
+// ============================================================================
+// ActorBku2Cache: BMOT chunks
+// ============================================================================
+
+priv fn bk_capture_bmot_vec(
+    e: ba_commands.dom.NativeEngine,
+    action_or_clip: Option<str>,
+    chunk_frames: u64,
+) -> Result<(Vec<ba_commands.handlers.playback.ClipChunkRef>, Vec<([u8; 32], Vec<u8>)>), str> needs { ba_commands.svc.host.CmdEnv } {
+    let res = ba_commands.handlers.playback.capture_bmot_chunks(e, action_or_clip, chunk_frames)
+    match move res {
+        .Ok((raw_refs, raw_blobs)) => {
+            let raw_bytes = Vec.with_capacity<([u8; 32], Vec<u8>)>(raw_blobs.len())
+            for p in move raw_blobs {
+                let bytes = bk_shared_vec(move p.1)
+                raw_bytes.push((p.0, bytes))
+            }
+            .Ok((raw_refs, raw_bytes))
+        },
+        .Err(err) => .Err(err.message),
+    }
+}
+
+priv fn ActorBku2Cache.bk_get_or_build_bmot_chunks(
+    mut cache: ActorBku2Cache,
+    e: ba_commands.dom.NativeEngine,
+    mut blobs: BlobCas,
+    action_or_clip: Option<str>,
+    _trace_id: u64,
+    _req_id: u64,
+) -> Result<(str, Vec<ba_ui_rpc.ClipChunkRef>, Vec<bk_inline>, bool), str> needs { ba_commands.svc.host.CmdEnv } {
+    let sig_opt = ba_commands.handlers.playback.clip_cache_signature(e, action_or_clip)
+    let (clip_name, action_name, digest) = match sig_opt {
+        .Some(t) => t,
+        .None => return .Ok(("".clone(), Vec.new<ba_ui_rpc.ClipChunkRef>(), Vec.new<bk_inline>(), true)),
+    }
+    let key = "${action_name}|${bk_hex32(digest)}"
+    let cached_opt = cache.bmot_chunks.get_cloned(key.clone())
+    match cached_opt {
+        .Some(cached) => {
+            cache.bmot_cache_hits = std.u64.wrapping_add(cache.bmot_cache_hits, 1u64)
+            let refs = Vec.with_capacity<ba_ui_rpc.ClipChunkRef>(cached.len())
+            let out_blobs = Vec.with_capacity<bk_inline>(cached.len())
+            let i: u64 = 0u64
+            while i < cached.len() {
+                let orig = cached[i].0.clone()
+                let bytes = cached[i].1.clone()
+                let cref = ba_ui_rpc.ClipChunkRef {
+                    clip: clip_name.clone(),
+                    first_frame: orig.first_frame,
+                    frame_count: orig.frame_count,
+                    bmot_hash: orig.bmot_hash,
+                    byte_len: orig.byte_len,
+                }
+                let hash = cref.bmot_hash
+                bk_cas_insert(mut blobs, hash, bytes.view_of())
+                refs.push(cref)
+                out_blobs.push(bk_inline {
+                    hash: hash,
+                    kind: ba_ui_rpc.BlobKind.BmotChunk96,
+                    data: bytes,
+                })
+                i = i + 1u64
+            }
+            return .Ok((clip_name, refs, out_blobs, true))
+        },
+        .None => {},
+    }
+    cache.bmot_cache_misses = std.u64.wrapping_add(cache.bmot_cache_misses, 1u64)
+    let cap_vec = bk_capture_bmot_vec(e, action_or_clip, ba_commands.handlers.playback.DEFAULT_BMOT_CHUNK_FRAMES)
+    let cap_pair = match cap_vec {
+        .Ok(p) => p,
+        .Err(err) => return .Err(err),
+    }
+    let raw_refs = cap_pair.0
+    let raw_bytes = cap_pair.1
+    let n = if raw_refs.len() < raw_bytes.len() { raw_refs.len() } else { raw_bytes.len() }
+    let stored = Vec.with_capacity<(ba_ui_rpc.ClipChunkRef, Vec<u8>)>(n)
+    let out_refs = Vec.with_capacity<ba_ui_rpc.ClipChunkRef>(n)
+    let out_blobs = Vec.with_capacity<bk_inline>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let r = raw_refs[i].clone()
+        let cref = bk_to_bku2_chunk_ref(r)
+        let h = raw_bytes[i].0
+        let bytes = raw_bytes[i].1.clone()
+        bk_cas_insert(mut blobs, h, bytes.view_of())
+        stored.push((cref.clone(), bytes.clone()))
+        out_refs.push(cref)
+        out_blobs.push(bk_inline {
+            hash: h,
+            kind: ba_ui_rpc.BlobKind.BmotChunk96,
+            data: bytes,
+        })
+        i = i + 1u64
+    }
+    if cache.bmot_chunks.len() >= 128u64 {
+        let _ = cache.bmot_chunks.pop_first()
+    }
+    cache.bmot_chunks.insert(key, stored)
+    .Ok((clip_name, out_refs, out_blobs, false))
+}
+
+// ============================================================================
+// ActorBku2Cache: timeline sampling
+// ============================================================================
+
+priv fn ActorBku2Cache.bk_sample_timeline(
+    mut cache: ActorBku2Cache,
+    mut ctx: ba_commands.state.CommandContext,
+    mut blobs: BlobCas,
+    rev: u64,
+    explicit_clip: Option<str>,
+    trace_id: u64,
+    req_id: u64,
+) -> Result<bk_timeline_sample, str> needs { ba_commands.svc.host.CmdEnv } {
+    let built = bk_build_timeline_tracks(ctx.engine)
+    let active_clip = built.0.clone()
+    let tracks = built.1
+    match cache.active_clip_override.clone() {
+        .Some(ov) => active_clip = ov.clone(),
+        .None => {},
+    }
+    let target_clip: Option<str> = match explicit_clip.clone() {
+        .Some(s) => {
+            if s.len() > 0u64 { .Some(s) } else if active_clip.len() > 0u64 { .Some(active_clip.clone()) } else { .None }
+        },
+        .None => {
+            if active_clip.len() > 0u64 { .Some(active_clip.clone()) } else { .None }
+        },
+    }
+    let built_chunks = cache.bk_get_or_build_bmot_chunks(ctx.engine, mut blobs, target_clip, trace_id, req_id)?
+    let resolved_clip = built_chunks.0.clone()
+    let clip_chunks = built_chunks.1
+    let candidate_inlines = built_chunks.2
+    let cache_hit = built_chunks.3
+    if active_clip.len() == 0u64 {
+        active_clip = resolved_clip.clone()
+    } else {
+        match explicit_clip {
+            .Some(exp) => {
+                if exp.len() > 0u64 {
+                    active_clip = exp.clone()
+                }
+            },
+            .None => {},
+        }
+    }
+    let seen_refs = std.Set.new<str>()
+    let refs = Vec.with_capacity<ba_ui_rpc.BlobRef>(clip_chunks.len())
+    let ci: u64 = 0u64
+    while ci < clip_chunks.len() {
+        let ch = clip_chunks[ci]
+        seen_refs.insert(bk_hex32(ch.bmot_hash))
+        refs.push(ba_ui_rpc.BlobRef {
+            hash: ch.bmot_hash,
+            kind: ba_ui_rpc.BlobKind.BmotChunk96,
+            len: ch.byte_len.to_u64(),
+            prio: ba_ui_rpc.PRIO_INTERACTIVE,
+        })
+        ci = ci + 1u64
+    }
+    let limit_n = if tracks.len() < 16u64 { tracks.len() } else { 16u64 }
+    let ti: u64 = 0u64
+    while ti < limit_n {
+        let tr_clip = tracks[ti].clip.clone()
+        if tr_clip.len() > 0u64 && tr_clip != active_clip {
+            match cache.bk_get_or_build_bmot_chunks(ctx.engine, mut blobs, .Some(tr_clip), trace_id, req_id) {
+                .Ok(extra) => {
+                    let extra_chunks = extra.1
+                    let ei: u64 = 0u64
+                    while ei < extra_chunks.len() {
+                        let ch = extra_chunks[ei].clone()
+                        let key = bk_hex32(ch.bmot_hash)
+                        if !seen_refs.contains_str(key.clone()) {
+                            seen_refs.insert(move key)
+                            refs.push(ba_ui_rpc.BlobRef {
+                                hash: ch.bmot_hash,
+                                kind: ba_ui_rpc.BlobKind.BmotChunk96,
+                                len: ch.byte_len.to_u64(),
+                                prio: ba_ui_rpc.PRIO_OUTPUT,
+                            })
+                        }
+                        ei = ei + 1u64
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+        ti = ti + 1u64
+    }
+    let body = ba_ui_rpc.AnimTimelineBody {
+        active_clip: active_clip,
+        tracks: tracks,
+        clip_chunks: clip_chunks,
+    }
+    .Ok(bk_timeline_sample {
+        rev: rev,
+        body: body,
+        refs: refs,
+        candidate_inlines: candidate_inlines,
+        cache_hit: cache_hit,
+    })
+}
+
+// ============================================================================
+// ActorBku2Cache: scene sampling
+// ============================================================================
+
+priv fn ActorBku2Cache.bk_sample_scene(
+    mut cache: ActorBku2Cache,
+    mut ctx: ba_commands.state.CommandContext,
+    mut blobs: BlobCas,
+    rev: u64,
+    trace_id: u64,
+    req_id: u64,
+) -> Result<bk_scene_sample, str> needs { ba_commands.svc.host.CmdEnv } {
+    let skin_sigs = ba_commands.handlers.playback.skinned_object_signatures(ctx.engine)
+    let rm_keys = cache.skinned_meshes.keys_cloned()
+    let rk: u64 = 0u64
+    while rk < rm_keys.len() {
+        let k = rm_keys[rk].clone()
+        if !skin_sigs.contains(k.clone()) {
+            let _ = cache.skinned_meshes.remove(k)
+        }
+        rk = rk + 1u64
+    }
+    let sig_keys = skin_sigs.keys_cloned()
+    let need_rest_eval = false
+    let si: u64 = 0u64
+    while si < sig_keys.len() {
+        let name = sig_keys[si].clone()
+        match skin_sigs.get_cloned(name.clone()) {
+            .Some(sig) => {
+                match cache.skinned_meshes.get_cloned(name.clone()) {
+                    .Some(entry) => {
+                        if !bk_hash32_eq(entry.sig, sig) {
+                            need_rest_eval = true
+                        }
+                    },
+                    .None => {
+                        need_rest_eval = true
+                    },
+                }
+            },
+            .None => {},
+        }
+        if need_rest_eval {
+            break
+        }
+        si = si + 1u64
+    }
+    if need_rest_eval {
+        let captured_res = ba_commands.handlers.playback.capture_rest_skins(mut ctx.engine)
+        let captured = match captured_res {
+            .Ok(c) => c,
+            .Err(err) => return .Err(err.message),
+        }
+        cache.mesh_rest_evals = std.u64.wrapping_add(cache.mesh_rest_evals, 1u64)
+        let ci: u64 = 0u64
+        while ci < sig_keys.len() {
+            let name = sig_keys[ci].clone()
+            match skin_sigs.get_cloned(name.clone()) {
+                .Some(sig) => {
+                    match captured.get_cloned(name.clone()) {
+                        .Some(pair) => {
+                            cache.skinned_meshes.insert(name, bk_skinned_entry {
+                                sig: sig,
+                                mesh: pair.0,
+                                skin: pair.1,
+                            })
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            ci = ci + 1u64
+        }
+    }
+    let doc_gen = ctx.engine.doc_generation()
+    if cache.rigid_doc_gen != doc_gen {
+        cache.rigid_meshes.clear()
+        cache.rigid_doc_gen = doc_gen
+    }
+    let _ = ctx.engine.flush_deferred_eval()
+    let snap = ctx.engine.snapshot()
+    let scene_h = match ctx.engine.active_scene() {
+        .Ok(h) => h,
+        .Err(err) => return .Err(err.message),
+    }
+    let scene = match ctx.engine.active_scene_data() {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err.message),
+    }
+    let frame = scene.frame_current
+    let frame_start = scene.frame_start
+    let frame_end = scene.frame_end
+    let fps_num = bk_f32_max(scene.render.fps.to_f32(), 1.0f32)
+    let fps_base_raw = scene.render.fps_base
+    let fps_base = if std.f32.is_finite(fps_base_raw) && fps_base_raw > 0.0f32 { fps_base_raw } else { 1.0f32 }
+    let fps = fps_num / fps_base
+    let active_camera_name: Option<str> = match scene.camera {
+        .Some(c) => {
+            if c.len() > 0u64 { .Some(c.clone()) } else { .None }
+        },
+        .None => .None,
+    }
+    let entity_transforms = std.BTreeMap.new<str, math.Mat4>()
+    let ei0: u64 = 0u64
+    while ei0 < snap.entities.len() {
+        let ent = snap.entities[ei0]
+        entity_transforms.insert(ent.name.clone(), bk_affine_math(ent.transform))
+        ei0 = ei0 + 1u64
+    }
+    let membership = ba_commands.handlers.watch.collection_memberships(ctx.engine)
+    let entries = Vec.new<bk_scene_entry>()
+    let oi: u64 = 0u64
+    while oi < ctx.engine.doc.objects.len() {
+        let obj = ctx.engine.doc.objects[oi]
+        let oname = obj.name.clone()
+        if membership.contains(oname.clone()) {
+            let kind_str = if obj.obj_type.len() > 0u64 { obj.obj_type.clone() } else { obj.data_kind.as_str() }
+            entries.push(bk_scene_entry {
+                obj_index: oi,
+                kind_code: bk_kind_code(kind_str.clone()),
+                kind_str: kind_str,
+                name: oname,
+            })
+        }
+        oi = oi + 1u64
+    }
+    let st = bk_str_table_new()
+    let bin_entities = Vec.with_capacity<ba_ui_rpc.Bku2Entity>(entries.len())
+    let i0: u64 = 0u64
+    while i0 < entries.len() {
+        let en = entries[i0]
+        let obj = ctx.engine.doc.objects[en.obj_index]
+        let parent_sid = match obj.parent.clone() {
+            .Some(p) => bk_str_table_intern(mut st, p),
+            .None => std.u32.MAX,
+        }
+        let cols = Vec.new<u32>()
+        match membership.remove(obj.name.clone()) {
+            .Some(list) => {
+                let ci: u64 = 0u64
+                while ci < list.len() {
+                    cols.push(bk_str_table_intern(mut st, list[ci].clone()))
+                    ci = ci + 1u64
+                }
+            },
+            .None => {},
+        }
+        let name_sid = bk_str_table_intern(mut st, obj.name.clone())
+        bin_entities.push(ba_ui_rpc.Bku2Entity {
+            name: name_sid,
+            kind: en.kind_code,
+            parent: parent_sid,
+            collections: cols,
+        })
+        i0 = i0 + 1u64
+    }
+    let eval_cameras = ba_commands.handlers.watch.evaluated_cameras(ctx.engine)
+    let active_cam: Option<ba_ui_rpc.Bku2Camera> = .None
+    let cameras = Vec.new<ba_ui_rpc.Bku2Camera>()
+    let i1: u64 = 0u64
+    while i1 < entries.len() {
+        let en = entries[i1]
+        if en.kind_str == "CAMERA_PLACEHOLDER" {
+            // never matches
+        }
+        if en.kind_str == "CAMERA" {
+            let obj = ctx.engine.doc.objects[en.obj_index]
+            match ctx.engine.camera_idx_by_id(obj.data_id) {
+                .Some(ci) => {
+                    let data = ctx.engine.doc.cameras[ci].clone()
+                    let world = match entity_transforms.get_cloned(en.name.clone()) {
+                        .Some(m) => m,
+                        .None => bk_m4_from_ba(ctx.engine.world_matrix_of(en.name.clone())),
+                    }
+                    let lens = data.lens
+                    let sensor_w = data.sensor_width
+                    let ortho_scale = data.ortho_scale
+                    let is_ortho = bk_cam_is_ortho(data.cam_type.clone())
+                    let clip_start = data.clip_start
+                    let clip_end = data.clip_end
+                    match eval_cameras.get_cloned(en.name.clone()) {
+                        .Some(c) => {
+                            lens = c.lens
+                            sensor_w = c.sensor_width
+                            ortho_scale = c.ortho_scale
+                            is_ortho = bk_cam_is_ortho(c.cam_type.clone())
+                            clip_start = c.clip_start
+                            clip_end = c.clip_end
+                        },
+                        .None => {},
+                    }
+                    let f_lens = bk_f32_max(lens, 1.0f32)
+                    let f_sensor = bk_f32_max(sensor_w, 1.0f32)
+                    let f_ortho = bk_f32_max(ortho_scale, 1e-6f32)
+                    let f_cs = bk_f32_max(clip_start, 1e-6f32)
+                    let f_ce = bk_f32_max(clip_end, f_cs + 1.0f32)
+                    let is_active = match active_camera_name {
+                        .Some(an) => an == en.name,
+                        .None => false,
+                    }
+                    let flags = (if is_ortho { 1u8 } else { 0u8 }) | (if is_active { 2u8 } else { 0u8 })
+                    let name_sid = bk_str_table_intern(mut st, en.name.clone())
+                    let cam = ba_ui_rpc.Bku2Camera {
+                        name: name_sid,
+                        matrix_world: bk_m4_cols(world),
+                        lens_mm: f_lens,
+                        sensor_width_mm: f_sensor,
+                        ortho_scale: f_ortho,
+                        clip_start: f_cs,
+                        clip_end: f_ce,
+                        flags: flags,
+                    }
+                    if is_active {
+                        active_cam = .Some(cam.clone())
+                    }
+                    cameras.push(cam)
+                },
+                .None => {},
+            }
+        }
+        i1 = i1 + 1u64
+    }
+    let has_unskinned_mesh = false
+    let ui: u64 = 0u64
+    while ui < entries.len() {
+        let en = entries[ui]
+        if en.kind_str == "MESH" && !cache.skinned_meshes.contains(en.name.clone()) {
+            has_unskinned_mesh = true
+            break
+        }
+        ui = ui + 1u64
+    }
+    let evaluated = if has_unskinned_mesh {
+        snap.meshes.clone()
+    } else {
+        Vec.new<ba_commands.dom.EvaluatedMesh>()
+    }
+    let eval_by_name = std.BTreeMap.new<str, u64>()
+    let evi: u64 = 0u64
+    while evi < evaluated.len() {
+        eval_by_name.insert(evaluated[evi].name.clone(), evi)
+        evi = evi + 1u64
+    }
+    let bin_objects = Vec.new<ba_ui_rpc.Bku2Object>()
+    let mesh_records = Vec.new<ba_ui_rpc.BsgMeshRef>()
+    let skin_records = Vec.new<ba_ui_rpc.BsgSkinRef>()
+    let emitted_meshes = std.Set.new<str>()
+    let refs = Vec.with_capacity<ba_ui_rpc.BlobRef>(0u64)
+    let inlines = Vec.new<bk_inline>()
+    let seen_blob_hashes = std.Set.new<str>()
+    let i2: u64 = 0u64
+    while i2 < entries.len() {
+        let en = entries[i2]
+        i2 = i2 + 1u64
+        if en.kind_str != "MESH" {
+            continue
+        }
+        let obj = ctx.engine.doc.objects[en.obj_index]
+        if obj.hide_viewport || obj.hide_render {
+            continue
+        }
+        let rgba = obj.color
+        let skinned_opt = cache.skinned_meshes.get_cloned(en.name.clone())
+        match skinned_opt {
+            .Some(skinned) => {
+                let split_mesh = skinned.mesh.clone()
+                let split_skin = skinned.skin.clone()
+                let world = match entity_transforms.get_cloned(en.name.clone()) {
+                    .Some(m) => m,
+                    .None => bk_m4_from_cols(split_skin.bind),
+                }
+                let mh_key = bk_hex32(split_mesh.mesh_hash)
+                if !emitted_meshes.contains_str(mh_key.clone()) {
+                    emitted_meshes.insert(move mh_key)
+                    let mref = bk_push_mesh_blobs(split_mesh, mut blobs, mut refs, mut inlines, mut seen_blob_hashes)
+                    mesh_records.push(mref)
+                }
+                bk_cas_insert(mut blobs, split_skin.skin_hash, split_skin.skin_bytes.view_of())
+                let sk_key = bk_hex32(split_skin.skin_hash)
+                if !seen_blob_hashes.contains_str(sk_key.clone()) {
+                    seen_blob_hashes.insert(move sk_key)
+                    refs.push(ba_ui_rpc.BlobRef {
+                        hash: split_skin.skin_hash,
+                        kind: ba_ui_rpc.BlobKind.BsgSkin,
+                        len: split_skin.skin_bytes.len(),
+                        prio: ba_ui_rpc.PRIO_BULK,
+                    })
+                    inlines.push(bk_inline {
+                        hash: split_skin.skin_hash,
+                        kind: ba_ui_rpc.BlobKind.BsgSkin,
+                        data: split_skin.skin_bytes.clone(),
+                    })
+                }
+                skin_records.push(ba_ui_rpc.BsgSkinRef {
+                    object_name: split_skin.object_name.clone(),
+                    rig_name: split_skin.rig_name.clone(),
+                    mesh_hash: split_skin.mesh_hash,
+                    bone_names: split_skin.bone_names.clone(),
+                    vertices: split_skin.vertices,
+                    bind: split_skin.bind,
+                    mesh_to_rig: split_skin.mesh_to_rig,
+                    preserve_volume: split_skin.preserve_volume,
+                    skin_hash: split_skin.skin_hash,
+                    skin_len: split_skin.skin_bytes.len().to_u32(),
+                })
+                let obj_name_sid = bk_str_table_intern(mut st, en.name.clone())
+                bin_objects.push(ba_ui_rpc.Bku2Object {
+                    name: obj_name_sid,
+                    matrix: .Some(bk_m4_cols(world)),
+                    hash: .Some(split_mesh.mesh_hash),
+                    color: .Some(rgba),
+                    visible: true,
+                    polygons: .Some(split_mesh.triangles),
+                })
+                continue
+            },
+            .None => {},
+        }
+        if !eval_by_name.contains(en.name.clone()) {
+            continue
+        }
+        let ei = match eval_by_name.get_cloned(en.name.clone()) {
+            .Some(x) => x,
+            .None => 0u64,
+        }
+        let eval_mesh = evaluated[ei].clone()
+        if eval_mesh.visibility == 0u32 || eval_mesh.positions.len() == 0u64 || eval_mesh.triangles.len() == 0u64 {
+            continue
+        }
+        let gh = bk_hex16(eval_mesh.geometry)
+        let plen = eval_mesh.positions.len()
+        let tlen = eval_mesh.triangles.len()
+        let rkey = "${en.name}|${gh}|${plen}|${tlen}"
+        let rigid_opt = cache.rigid_meshes.get_cloned(rkey.clone())
+        let split_mesh = match rigid_opt {
+            .Some(cached) => cached,
+            .None => {
+                let authored: Option<ba_commands.dom.MeshData> = if obj.modifiers.len() == 0u64 && obj.data_id != 0u64 {
+                    let found: Option<ba_commands.dom.MeshData> = .None
+                    let mi: u64 = 0u64
+                    while mi < ctx.engine.doc.meshes.len() {
+                        if ctx.engine.doc.meshes[mi].id == obj.data_id {
+                            found = .Some(ctx.engine.doc.meshes[mi].clone())
+                            break
+                        }
+                        mi = mi + 1u64
+                    }
+                    found
+                } else {
+                    .None
+                }
+                let built_res = ba_commands.handlers.playback.split_evaluated_mesh(snap, eval_mesh, authored)
+                let built = match built_res {
+                    .Ok(b) => b,
+                    .Err(err) => return .Err(err.message),
+                }
+                cache.rigid_meshes.insert(rkey, built.clone())
+                built
+            },
+        }
+        let mh_key = bk_hex32(split_mesh.mesh_hash)
+        if !emitted_meshes.contains_str(mh_key.clone()) {
+            emitted_meshes.insert(move mh_key)
+            let mref = bk_push_mesh_blobs(split_mesh, mut blobs, mut refs, mut inlines, mut seen_blob_hashes)
+            mesh_records.push(mref)
+        }
+        let world = bk_affine_math(eval_mesh.transform)
+        let obj_name_sid = bk_str_table_intern(mut st, en.name.clone())
+        bin_objects.push(ba_ui_rpc.Bku2Object {
+            name: obj_name_sid,
+            matrix: .Some(bk_m4_cols(world)),
+            hash: .Some(split_mesh.mesh_hash),
+            color: .Some(rgba),
+            visible: true,
+            polygons: .Some(split_mesh.triangles),
+        })
+    }
+    let blend_path_str = ctx.engine.file_path()
+    let blend_path_sid = bk_str_table_intern(mut st, blend_path_str.clone())
+    let sections_base = 1u32 | 2u32 | 4u32 | 8u32 | 16u32 | 32u32 | 128u32 | 256u32
+    let sections = if cameras.len() > 0u64 { sections_base | 64u32 } else { sections_base }
+    let delta = ba_ui_rpc.Bku2Delta {
+        revision: rev,
+        frame: frame,
+        start: frame_start,
+        end: frame_end,
+        fps: fps,
+        sections: sections,
+        strings: st.strings,
+        camera: active_cam,
+        cameras: cameras,
+        objects: bin_objects,
+        removed: Vec.new<u32>(),
+        entities: bin_entities,
+        blend_path: .Some(blend_path_sid),
+        subscription: .Some(rev),
+        meshes: 0u32,
+    }
+    let ov_clip = cache.active_clip_override.clone()
+    let chunks_res = cache.bk_get_or_build_bmot_chunks(ctx.engine, mut blobs, ov_clip, trace_id, req_id)
+    let built_chunks = match chunks_res {
+        .Ok(x) => x,
+        .Err(err) => return .Err(err),
+    }
+    let active_clip = built_chunks.0
+    let clip_chunks = built_chunks.1
+    let clip_blobs = built_chunks.2
+    let cbi: u64 = 0u64
+    while cbi < clip_blobs.len() {
+        let b = clip_blobs[cbi].clone()
+        let key = bk_hex32(b.hash)
+        if !seen_blob_hashes.contains_str(key.clone()) {
+            seen_blob_hashes.insert(move key)
+            refs.push(ba_ui_rpc.BlobRef {
+                hash: b.hash,
+                kind: b.kind,
+                len: b.data.len(),
+                prio: ba_ui_rpc.PRIO_INTERACTIVE,
+            })
+            inlines.push(b)
+        }
+        cbi = cbi + 1u64
+    }
+    let real_scene_actions = bk_collect_real_rig_actions(ctx.engine, bk_i32_max(frame_end, 1i32))
+    let ra_limit = if real_scene_actions.len() < 16u64 { real_scene_actions.len() } else { 16u64 }
+    let rai: u64 = 0u64
+    while rai < ra_limit {
+        let aname = real_scene_actions[rai].name.clone()
+        if aname != active_clip {
+            match cache.bk_get_or_build_bmot_chunks(ctx.engine, mut blobs, .Some(aname), trace_id, req_id) {
+                .Ok(extra) => {
+                    let extra_chunks = extra.1
+                    let eci: u64 = 0u64
+                    while eci < extra_chunks.len() {
+                        let ch = extra_chunks[eci].clone()
+                        let key = bk_hex32(ch.bmot_hash)
+                        if !seen_blob_hashes.contains_str(key.clone()) {
+                            seen_blob_hashes.insert(move key)
+                            refs.push(ba_ui_rpc.BlobRef {
+                                hash: ch.bmot_hash,
+                                kind: ba_ui_rpc.BlobKind.BmotChunk96,
+                                len: ch.byte_len.to_u64(),
+                                prio: ba_ui_rpc.PRIO_OUTPUT,
+                            })
+                        }
+                        eci = eci + 1u64
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+        rai = rai + 1u64
+    }
+    let body = ba_ui_rpc.SceneStateBody {
+        delta: delta,
+        mesh_records: mesh_records,
+        skin_records: skin_records,
+        active_clip: active_clip,
+        clip_chunks: clip_chunks,
+    }
+    .Ok(bk_scene_sample {
+        rev: rev,
+        body: body,
+        refs: refs,
+        candidate_inlines: inlines,
+    })
+}
+
+// ============================================================================
+// ActorBku2Cache: live IK drag / commit / clip select / overlay
+// ============================================================================
+
+priv fn bk_drag_handle_ik(
+    mut ik: bk_live_ik_session,
+    current_rev: u64,
+    handle_id: str,
+    phase: u8,
+    mode: u8,
+    pos: [f32; 3],
+    rot: [f32; 4],
+    _trace_id: u64,
+    _seq: u64,
+) -> Result<bk_drag_sample, str> {
+    let target_bone = bk_resolve_ik_handle_bone(ik, handle_id)?
+    let target_role: Option<ba_anim.fullbody_ik.HumanoidRole> = match ik.by_name.get_cloned(target_bone.clone()) {
+        .Some(tidx) => ik.bones[tidx].role,
+        .None => .None,
+    }
+    let joints = Vec.with_capacity<ba_anim.fullbody_ik.JointInput>(ik.bones.len())
+    let pins = Vec.new<ba_anim.fullbody_ik.PinConstraint>()
+    let pinned_ids = std.Set.new<str>()
+    let bi: u64 = 0u64
+    while bi < ik.bones.len() {
+        let b = ik.bones[bi]
+        if !b.stationary {
+            let parent_name: Option<str> = match b.ik_parent {
+                .Some(p) => .Some(ik.bones[p].name.clone()),
+                .None => .None,
+            }
+            joints.push(ba_anim.fullbody_ik.JointInput {
+                id: b.name.clone(),
+                parent: parent_name,
+                role: b.role,
+                local_pos: b.local_pos,
+                local_rot: b.local_rot,
+                rest_local_pos: .Some(b.rest_local_pos),
+                rest_local_rot: .Some([0.0f32, 0.0, 0.0, 1.0]),
+            })
+            let is_stance = bk_role_is_stance_foot(b.role)
+            let target_is_foot = bk_role_is_any_foot(target_role)
+            if is_stance && b.name != target_bone && !target_is_foot && std.f32.abs(b.world_pos[2] - ik.floor_z) <= 0.12f32 {
+                pinned_ids.insert(b.name.clone())
+                pins.push(ba_anim.fullbody_ik.PinConstraint {
+                    joint_id: b.name.clone(),
+                    mode: ba_anim.fullbody_ik.PinMode.Floor,
+                    target_pos: b.world_pos,
+                    target_rot: .None,
+                })
+            }
+        }
+        bi = bi + 1u64
+    }
+    let is_rotate = mode == 2u8
+    let drag_mode = if is_rotate {
+        ba_anim.fullbody_ik.DragMode.Rotate
+    } else {
+        ba_anim.fullbody_ik.DragMode.Pull
+    }
+    let drag_opt: Option<ba_anim.fullbody_ik.DragTarget> = if phase == 3u8 {
+        .None
+    } else {
+        .Some(ba_anim.fullbody_ik.DragTarget {
+            joint_id: target_bone.clone(),
+            mode: drag_mode,
+            target_pos: if !is_rotate { .Some(pos) } else { .None },
+            target_rot: if is_rotate { .Some(rot) } else { .None },
+        })
+    }
+    let req = ba_anim.fullbody_ik.FullBodyIkRequest {
+        joints: joints,
+        drag: drag_opt,
+        pins: pins,
+        balance: true,
+        floor_z: ik.floor_z,
+        iterations: 10u64,
+    }
+    let solved_res: Result<ba_anim.fullbody_ik.FullBodyIkResult, ba_anim.AnimError> = try ba_anim.fullbody_ik.solve_fullbody_ik(req)
+    let solved = match solved_res {
+        .Ok(s) => s,
+        .Err(err) => return .Err("IK solve failed: ${err.message}"),
+    }
+    let solve_us_u64 = solved.solve_us
+    let solve_us = if solve_us_u64 > std.u32.MAX.to_u64() { std.u32.MAX } else { solve_us_u64.to_u32() }
+    let ji: u64 = 0u64
+    while ji < solved.joints.len() {
+        let sj = solved.joints[ji]
+        match ik.by_name.get_cloned(sj.id.clone()) {
+            .Some(idx) => {
+                ik.bones[idx].local_pos = sj.local_pos
+                ik.bones[idx].local_rot = sj.local_rot
+                ik.bones[idx].world_pos = sj.world_pos
+                ik.bones[idx].world_rot = sj.world_rot
+            },
+            .None => {},
+        }
+        ji = ji + 1u64
+    }
+    let rig_w_cols = bk_m4_cols(ik.rig_world)
+    let palette = Vec.with_capacity<[f32; 16]>(ik.deform_count + 1u64)
+    let pi: u64 = 0u64
+    while pi < ik.deform_count + 1u64 {
+        palette.push(rig_w_cols)
+        pi = pi + 1u64
+    }
+    let bpi: u64 = 0u64
+    while bpi < ik.bones.len() {
+        let b = ik.bones[bpi]
+        match b.deform_idx {
+            .Some(di) => {
+                let q = math.Quat.normalize_or_identity(bk_q_from_arr(b.world_rot))
+                let d_world = math.Mat3.from_quat(q)
+                let d_arm = math.Mat3.mul(math.Mat3.mul(ik.rig_rot_inv, d_world), ik.rig_rot)
+                let p_arm = math.Mat4.transform_point3(ik.rig_world_inv, bk_v3_from_arr(b.world_pos))
+                let trans = math.Vec3.sub(p_arm, math.Mat3.mul_vec3(d_arm, b.rest_head_arm))
+                let arm_mat = math.Mat4.from_cols(
+                    d_arm.x_axis.extend(0.0f32),
+                    d_arm.y_axis.extend(0.0f32),
+                    d_arm.z_axis.extend(0.0f32),
+                    trans.extend(1.0f32),
+                )
+                let m = math.Mat4.mul(ik.rig_world, arm_mat)
+                palette[di] = bk_m4_cols(m)
+            },
+            .None => {},
+        }
+        bpi = bpi + 1u64
+    }
+    palette[ik.deform_count] = rig_w_cols
+    let gizmo = if is_rotate { 2u8 } else { 1u8 }
+    let overlay_res = bk_build_studio_overlay_bytes(ik, .Some(target_bone.clone()), gizmo, pinned_ids)
+    let overlay_bytes = match overlay_res {
+        .Ok(b) => b,
+        .Err(err) => return .Err(err),
+    }
+    if ik.deform_count > std.u16.MAX.to_u64() {
+        return .Err("too many deform bones")
+    }
+    let meta = ba_ui_rpc.LiveBonePoseMeta {
+        frame: ik.frame,
+        bone_count: ik.deform_count.to_u16(),
+        solve_us: solve_us,
+    }
+    let data = ba_ui_rpc.LiveBonePoseData {
+        rig_world: rig_w_cols,
+        bone_palette: palette,
+        overlay_bytes: overlay_bytes,
+    }
+    .Ok(bk_drag_sample {
+        rev: current_rev,
+        meta: meta,
+        data: data,
+        committed_timeline: .None,
+    })
+}
+
+priv fn ActorBku2Cache.bk_drag_handle(
+    mut cache: ActorBku2Cache,
+    mut ctx: ba_commands.state.CommandContext,
+    current_rev: u64,
+    handle_id: str,
+    phase: u8,
+    mode: u8,
+    pos: [f32; 3],
+    rot: [f32; 4],
+    trace_id: u64,
+    seq: u64,
+) -> Result<bk_drag_sample, str> {
+    let cur_doc_gen = ctx.engine.doc_generation()
+    let cur_frame = ctx.engine.frame()
+    if phase == 3u8 {
+        cache.live_ik = .None
+        let init_res = bk_init_live_ik_session(mut ctx.engine, .None)?
+        cache.live_ik = .Some(init_res)
+    } else {
+        let need_reinit = phase == 0u8 || match cache.live_ik {
+            .None => true,
+            .Some(s) => s.doc_gen != cur_doc_gen || s.frame != cur_frame,
+        }
+        if need_reinit {
+            let init_res = bk_init_live_ik_session(mut ctx.engine, .None)?
+            cache.live_ik = .Some(init_res)
+        }
+    }
+    let ik_opt = std.mem.replace(mut cache.live_ik, .None)
+    let ik = match ik_opt {
+        .Some(x) => x,
+        .None => return .Err("scene contains no armature object"),
+    }
+    let res = bk_drag_handle_ik(mut ik, current_rev, handle_id, phase, mode, pos, rot, trace_id, seq)
+    cache.live_ik = .Some(ik)
+    res
+}
+
+priv fn ActorBku2Cache.bk_commit_drag_end(
+    mut cache: ActorBku2Cache,
+    mut ctx: ba_commands.state.CommandContext,
+    mut blobs: BlobCas,
+    mut rs: bk_rev_state,
+    trace_id: u64,
+    seq: u64,
+) -> Result<bk_timeline_sample, str> needs { ba_commands.svc.host.CmdEnv } {
+    let ik_opt = std.mem.replace(mut cache.live_ik, .None)
+    let ik = match ik_opt {
+        .Some(x) => x,
+        .None => {
+            let rev = bk_rev_bump(mut rs, true)
+            return cache.bk_sample_timeline(mut ctx, mut blobs, rev, .None, trace_id, seq)
+        },
+    }
+    let d_arm_all = Vec.with_capacity<math.Mat3>(ik.bones.len())
+    let p_arm_all = Vec.with_capacity<math.Vec3>(ik.bones.len())
+    let bi: u64 = 0u64
+    while bi < ik.bones.len() {
+        let b = ik.bones[bi]
+        let q = math.Quat.normalize_or_identity(bk_q_from_arr(b.world_rot))
+        let d_w = math.Mat3.from_quat(q)
+        d_arm_all.push(math.Mat3.mul(math.Mat3.mul(ik.rig_rot_inv, d_w), ik.rig_rot))
+        p_arm_all.push(math.Mat4.transform_point3(ik.rig_world_inv, bk_v3_from_arr(b.world_pos)))
+        bi = bi + 1u64
+    }
+    let by_bone = std.BTreeMap.new<str, ([f32; 4], Option<[f32; 3]>)>()
+    let bi2: u64 = 0u64
+    while bi2 < ik.bones.len() {
+        let b = ik.bones[bi2]
+        if !b.stationary {
+            let rel_d = match b.skel_parent {
+                .Some(p) => math.Mat3.mul(math.Mat3.transpose(d_arm_all[p]), d_arm_all[bi2]),
+                .None => d_arm_all[bi2],
+            }
+            let q_chan_m = math.Mat3.mul(math.Mat3.mul(math.Mat3.transpose(b.rest_rot_arm), rel_d), b.rest_rot_arm)
+            let q = math.Quat.normalize_or_identity(bk_quat_from_mat3(q_chan_m))
+            let q_wxyz = [q.w, q.x, q.y, q.z]
+            let loc_opt: Option<[f32; 3]> = if b.ik_parent is .None {
+                let delta_arm = math.Vec3.sub(p_arm_all[bi2], b.rest_head_arm)
+                let loc = math.Mat3.mul_vec3(math.Mat3.transpose(b.rest_rot_arm), delta_arm)
+                .Some(bk_v3_arr(loc))
+            } else {
+                .None
+            }
+            by_bone.insert(b.name.clone(), (q_wxyz, loc_opt))
+        }
+        bi2 = bi2 + 1u64
+    }
+    let rig_handle = ik.rig_handle
+    let rig_name = ik.rig_name.clone()
+    let actor_name = ik.actor_name.clone()
+    let frame_to_key = ik.frame
+    cache.live_ik = .Some(ik)
+    let batch_channels = Vec.new<(str, Vec<f32>)>()
+    let any_pose_changed = false
+    match bk_obj_idx_by_id(ctx.engine.doc, rig_handle.id) {
+        .Some(oi) => {
+            let pbn = ctx.engine.doc.objects[oi].pose_bones.len()
+            let pi: u64 = 0u64
+            while pi < pbn {
+                let bname = ctx.engine.doc.objects[oi].pose_bones[pi].name.clone()
+                match by_bone.get_cloned(bname.clone()) {
+                    .Some(pair) => {
+                        let q_wxyz = pair.0
+                        let loc_opt = pair.1
+                        let old_q = ctx.engine.doc.objects[oi].pose_bones[pi].rotation_quaternion
+                        let q_dot = old_q[0] * q_wxyz[0] + old_q[1] * q_wxyz[1] + old_q[2] * q_wxyz[2] + old_q[3] * q_wxyz[3]
+                        let q_changed = (1.0f32 - std.f32.abs(q_dot)) > 1e-5f32
+                        let l_changed = false
+                        match loc_opt {
+                            .Some(loc) => {
+                                let old_l = ctx.engine.doc.objects[oi].pose_bones[pi].location
+                                if std.f32.abs(old_l[0] - loc[0]) > 1e-4f32
+                                    || std.f32.abs(old_l[1] - loc[1]) > 1e-4f32
+                                    || std.f32.abs(old_l[2] - loc[2]) > 1e-4f32
+                                {
+                                    l_changed = true
+                                    any_pose_changed = true
+                                    ctx.engine.doc.objects[oi].pose_bones[pi].location = loc
+                                    let vals = Vec.with_capacity<f32>(3u64)
+                                    vals.push(loc[0])
+                                    vals.push(loc[1])
+                                    vals.push(loc[2])
+                                    batch_channels.push(("pose.bones[\"${bname}\"].location", vals))
+                                }
+                            },
+                            .None => {},
+                        }
+                        if q_changed || l_changed {
+                            any_pose_changed = true
+                            ctx.engine.doc.objects[oi].pose_bones[pi].rotation_mode = "QUATERNION".clone()
+                            ctx.engine.doc.objects[oi].pose_bones[pi].rotation_quaternion = q_wxyz
+                            let qvals = Vec.with_capacity<f32>(4u64)
+                            qvals.push(q_wxyz[0])
+                            qvals.push(q_wxyz[1])
+                            qvals.push(q_wxyz[2])
+                            qvals.push(q_wxyz[3])
+                            batch_channels.push(("pose.bones[\"${bname}\"].rotation_quaternion", qvals))
+                        }
+                    },
+                    .None => {},
+                }
+                pi = pi + 1u64
+            }
+        },
+        .None => {},
+    }
+    if any_pose_changed {
+        ctx.engine.touch()
+    }
+    let _ = ctx.engine.animation_data_create(rig_handle)
+    let bound = match ctx.engine.bound_action(rig_handle) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(err.message),
+    }
+    let clip_n = match bound {
+        .Some(ba) => match bk_action_idx_by_id(ctx.engine.doc, ba.action.id) {
+            .Some(ai) => ctx.engine.doc.actions[ai].name.clone(),
+            .None => "default".clone(),
+        },
+        .None => {
+            let created_res = ctx.engine.create(ba_commands.dom.Kind.Action, "${actor_name}_pose")
+            let created = match created_res {
+                .Ok(h) => h,
+                .Err(err) => return .Err(err.message),
+            }
+            let name = match bk_action_idx_by_id(ctx.engine.doc, created.id) {
+                .Some(ai) => ctx.engine.doc.actions[ai].name.clone(),
+                .None => "${actor_name}_pose",
+            }
+            match ctx.engine.bind_action(rig_handle, .Some(ba_commands.dom.BoundAction.new(created, 0i32))) {
+                .Ok(()) => {},
+                .Err(err) => return .Err(err.message),
+            }
+            name
+        },
+    }
+    if batch_channels.len() > 0u64 {
+        let channels: Vec<(str, Vec<(f64, Vec<f32>)>)> = Vec.with_capacity(batch_channels.len())
+        let ci: u64 = 0u64
+        while ci < batch_channels.len() {
+            let path = batch_channels[ci].0.clone()
+            let vals = batch_channels[ci].1.clone()
+            let keys = Vec.new<(f64, Vec<f32>)>()
+            keys.push((frame_to_key.to_f64(), vals))
+            channels.push((path, keys))
+            ci = ci + 1u64
+        }
+        let _ = ctx.engine.keyframes_insert_batch(rig_handle, channels)
+    }
+    bk_record_animator_key_provenance(mut ctx.engine, rig_handle, rig_name.clone(), actor_name.clone(), clip_n.clone(), frame_to_key)
+    ba_commands.handlers.watch.mark_scene_write(mut ctx.state)
+    let ik_opt2 = std.mem.replace(mut cache.live_ik, .None)
+    match ik_opt2 {
+        .Some(ik2) => {
+            let ik3 = ik2
+            ik3.doc_gen = ctx.engine.doc_generation()
+            cache.live_ik = .Some(ik3)
+        },
+        .None => {},
+    }
+    let next_rev = bk_rev_bump(mut rs, true)
+    cache.bk_sample_timeline(mut ctx, mut blobs, next_rev, .Some(clip_n), trace_id, seq)
+}
+
+priv fn bk_action_length_fps(doc: ba_commands.dom.MemDoc, action_id: u64) -> (i32, f32) {
+    let len = 120i32
+    let fps = 60.0f32
+    match bk_action_idx_by_id(doc, action_id) {
+        .Some(ai) => {
+            let act = doc.actions[ai].clone()
+            let hi = act.frame_end
+            let fi: u64 = 0u64
+            while fi < act.fcurves.len() {
+                let fc = act.fcurves[fi]
+                let ki: u64 = 0u64
+                while ki < fc.keyframes.len() {
+                    let kf = fc.keyframes[ki].frame
+                    if std.f32.is_finite(kf) && kf > hi {
+                        hi = kf
+                    }
+                    ki = ki + 1u64
+                }
+                fi = fi + 1u64
+            }
+            let l = std.f32.round(hi).to_i32()
+            len = if l > 1i32 { l } else { 1i32 }
+            fps = 60.0f32
+        },
+        .None => {},
+    }
+    (len, fps)
+}
+
+priv fn ActorBku2Cache.bk_clip_select(
+    mut cache: ActorBku2Cache,
+    mut ctx: ba_commands.state.CommandContext,
+    mut blobs: BlobCas,
+    mut rs: bk_rev_state,
+    notify_flag: bool,
+    actor_arg: str,
+    clip_arg: str,
+    trace_id: u64,
+    seq: u64,
+) -> Result<bk_timeline_sample, str> needs { ba_commands.svc.host.CmdEnv } {
+    let req_actor: Option<str> = if actor_arg.len() > 0u64 { .Some(actor_arg.clone()) } else { .None }
+    let resolved = bk_resolve_target_rig(ctx.engine, req_actor)?
+    let rig_handle = resolved.0
+    let rig_name = resolved.1
+    let actor_name = resolved.2
+    let studio_hint = bk_rig_studio_hint(ctx.engine, rig_handle, actor_name.clone(), rig_name.clone(), clip_arg)
+    let candidates = Vec.new<str>()
+    match studio_hint {
+        .Some(h) => {
+            if h.len() > 0u64 {
+                candidates.push(h)
+            }
+        },
+        .None => {},
+    }
+    candidates.push(clip_arg.clone())
+    candidates.push("BMOT_${actor_name}_${clip_arg}")
+    candidates.push("${actor_name}.${clip_arg}")
+    candidates.push("${actor_name}_${clip_arg}")
+    candidates.push("${rig_name}_${clip_arg}")
+    let found_action: Option<(ba_commands.dom.Handle, i32)> = .None
+    let ci: u64 = 0u64
+    while ci < candidates.len() {
+        let cand = candidates[ci].clone()
+        if cand.len() > 0u64 {
+            match ctx.engine.find(ba_commands.dom.Kind.Action, cand) {
+                .Ok(act_h) => {
+                    let slot_h = 0i32
+                    match bk_action_idx_by_id(ctx.engine.doc, act_h.id) {
+                        .Some(ai) => {
+                            let act = ctx.engine.doc.actions[ai].clone()
+                            let ob_slot = "OB${rig_name}"
+                            let found_slot = false
+                            let si: u64 = 0u64
+                            while si < act.slots.len() {
+                                if act.slots[si].name == ob_slot {
+                                    slot_h = act.slots[si].handle
+                                    found_slot = true
+                                    break
+                                }
+                                si = si + 1u64
+                            }
+                            if !found_slot && act.slots.len() > 0u64 {
+                                slot_h = act.slots[0].handle
+                            }
+                        },
+                        .None => {},
+                    }
+                    found_action = .Some((act_h, slot_h))
+                    break
+                },
+                .Err(_) => {},
+            }
+        }
+        ci = ci + 1u64
+    }
+    let action_pair = match found_action {
+        .Some(p) => p,
+        .None => return .Err("unknown clip/action '${clip_arg}'"),
+    }
+    let action_handle = action_pair.0
+    let slot_handle = action_pair.1
+    let _ = ctx.engine.animation_data_create(rig_handle)
+    match ctx.engine.bind_action(rig_handle, .Some(ba_commands.dom.BoundAction.new(action_handle, slot_handle))) {
+        .Ok(()) => {},
+        .Err(err) => return .Err(err.message),
+    }
+    match ctx.engine.frame_set(1i32) {
+        .Ok(()) => {},
+        .Err(err) => return .Err(err.message),
+    }
+    bk_rig_studio_set_active(mut ctx.engine, rig_handle, actor_name.clone(), clip_arg.clone())
+    match ctx.engine.active_scene() {
+        .Ok(scene_h) => {
+            let meta = bk_scene_meta_load(ctx.engine, scene_h)
+            let lf = bk_action_length_fps(ctx.engine.doc, action_handle.id)
+            bk_meta_set_track(mut meta, actor_name.clone(), clip_arg.clone(), lf.0, lf.1)
+            bk_scene_meta_store(mut ctx.engine, scene_h, meta)
+        },
+        .Err(_) => {},
+    }
+    cache.active_clip_override = .Some(clip_arg.clone())
+    cache.live_ik = .None
+    ba_commands.handlers.watch.mark_scene_write(mut ctx.state)
+    let next_rev = bk_rev_bump(mut rs, notify_flag)
+    cache.bk_sample_timeline(mut ctx, mut blobs, next_rev, .Some(clip_arg.clone()), trace_id, seq)
+}
+
+priv fn ActorBku2Cache.bk_native_overlay(
+    mut cache: ActorBku2Cache,
+    mut ctx: ba_commands.state.CommandContext,
+    rev: u64,
+    selection: Vec<str>,
+) -> Result<(u64, Vec<u8>), str> {
+    let cur_doc_gen = ctx.engine.doc_generation()
+    let cur_frame = ctx.engine.frame()
+    let need_reinit = match cache.live_ik {
+        .None => true,
+        .Some(s) => s.doc_gen != cur_doc_gen || s.frame != cur_frame,
+    }
+    if need_reinit {
+        let init_res = bk_init_live_ik_session(mut ctx.engine, .None)?
+        cache.live_ik = .Some(init_res)
+    }
+    let ik_opt = std.mem.replace(mut cache.live_ik, .None)
+    let ik = match ik_opt {
+        .Some(x) => x,
+        .None => return .Err("scene contains no armature object"),
+    }
+    let selected: Option<str> = if selection.len() > 0u64 {
+        let s0 = selection[0].clone()
+        match ba_commands.jv.strip_prefix(s0.clone(), "handle:") {
+            .Some(rest) => .Some(rest.clone()),
+            .None => .Some(s0),
+        }
+    } else {
+        .None
+    }
+    let empty_pins = std.Set.new<str>()
+    let res = bk_build_studio_overlay_bytes(ik, selected, 1u8, empty_pins)
+    cache.live_ik = .Some(ik)
+    match res {
+        .Ok(bytes) => .Ok((rev, bytes)),
+        .Err(err) => .Err(err),
+    }
+}
+
+// ============================================================================
+// Cycles preview
+// ============================================================================
+
+priv fn bk_render_preview_rgba8(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<(u32, u32, Vec<u8>), str> needs { ba_commands.svc.host.CmdEnv } {
+    let samples = match ba_commands.jv.u32_at(params.clone(), "samples") {
+        .Some(n) => n,
+        .None => 4u32,
+    }
+    let _ = samples
+    if ctx.engine.gpu_enabled() && !ba_commands.render_executor.enabled() {
+        let settings = ba_commands.render.dispatch.watch_preview_options(params)
+        let res = ba_commands.render.dispatch.watch_preview_rgba8(mut ctx, settings)
+        return match res {
+            .Ok(pair) => .Ok(pair),
+            .Err(err) => .Err(err.message),
+        }
+    }
+    let disp_res = ba_commands.render_executor.dispatch(mut ctx, ba_commands.svc.types.RenderOp.Preview, params, .None)
+    let result = match disp_res {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err.message),
+    }
+    let png = match ba_commands.jv.str_at(result, "png") {
+        .Some(s) => s,
+        .None => return .Err("no preview"),
+    }
+    let raw_res = ba_commands.jv.base64_decode(png)
+    let raw = match raw_res {
+        .Ok(b) => b,
+        .Err(err) => return .Err(err),
+    }
+    ba_commands.ba_imaging_decode_rgba8(raw.view_of())
+}
+
+// ============================================================================
+// ExtV2 binary RPC
+// ============================================================================
+
+priv struct bk_ext_reply {
+    rev: u64,
+    value: Vec<u8>,
+    state_broadcast: Option<ba_ui_rpc.ExtStateSyncEntry>,
+}
+
+priv enum bk_ext_op {
+    List
+    StateGet { entity: str, slot_id: str }
+    StateSet { entity: str, slot_id: str, bytes: Vec<u8>, ephemeral: bool }
+    OpCall { op_name: str, req: Vec<u8> }
+    PanelV2 { panel_id: str, entity: str }
+    OverlayV2 { overlay_id: str, entity: str, frame: f32, event: Vec<u8> }
+}
+
+priv fn bk_cmd_pair(e: ba_protocol.CommandError) -> (str, str) {
+    (ba_protocol.ErrorCode.as_str(e.code.clone()), e.message.clone())
+}
+
+priv fn bk_ext_error_text(e: ba_ext.NativeExtError) -> str {
+    match e.clone() {
+        .Trapped { target, code, detail } => "extension call '${target}' trapped (code ${code}): ${detail}",
+        other => ba_ext.NativeExtError.format(other),
+    }
+}
+
+priv fn bk_ext_execute(
+    mut ctx: ba_commands.state.CommandContext,
+    reg: ba_ext.NativeExtRegistry,
+    move op: bk_ext_op,
+) -> Result<bk_ext_reply, (str, str)> needs { ba_commands.svc.host.CmdEnv, ba_ext.ExtOs } {
+    if reg.list().len() == 0u64 {
+        let extra = Vec.new<str>()
+        let proj = ctx.state.extensions_project.clone()
+        let _ = reg.discover_and_load(extra.view_of(), proj)
+        let proj2 = ctx.state.extensions_project.clone()
+        let _ = ba_commands.handlers.ext_v2.ensure_discovered(mut ctx, proj2)
+    }
+    match op {
+        .List => {
+            let infos = reg.list()
+            let bytes = ba_ext.encode_ext_list_v2(infos.view_of())
+            .Ok(bk_ext_reply {
+                rev: ctx.state.command_count,
+                value: bytes,
+                state_broadcast: .None,
+            })
+        },
+        .StateGet { entity, slot_id } => {
+            let found = ba_commands.handlers.ext_v2.read_engine_state_slot(ctx.engine, entity, slot_id)
+            let value = match found {
+                .Some(b) => {
+                    let hash = ba_commands.jv.blake3_bytes(b.view_of())
+                    ba_ui_rpc.encode_ext_state_get_reply(true, hash, b.view_of())
+                },
+                .None => {
+                    let zero = [0u8; 32]
+                    let empty = Vec.new<u8>()
+                    ba_ui_rpc.encode_ext_state_get_reply(false, zero, empty.view_of())
+                },
+            }
+            .Ok(bk_ext_reply {
+                rev: ctx.state.command_count,
+                value: value,
+                state_broadcast: .None,
+            })
+        },
+        .StateSet { entity, slot_id, bytes, ephemeral } => {
+            let val_res = reg.validate_state(slot_id.clone(), bytes.view_of())
+            match val_res {
+                .Ok(()) => {},
+                .Err(e) => {
+                    match e {
+                        .NotFound { .. } => {},
+                        other => return .Err(("VALIDATION_ERROR", bk_ext_error_text(other))),
+                    }
+                },
+            }
+            let hash = ba_commands.jv.blake3_bytes(bytes.view_of())
+            let wr = ba_commands.handlers.ext_v2.write_engine_state_slot(mut ctx.engine, entity.clone(), slot_id.clone(), bytes.view_of())
+            match wr {
+                .Ok(()) => {},
+                .Err(err) => return .Err(bk_cmd_pair(err)),
+            }
+            if !ephemeral {
+                ctx.state.dirty = true
+                ctx.state.command_count = std.u64.wrapping_add(ctx.state.command_count, 1u64)
+            }
+            let value = ba_ui_rpc.encode_ext_state_set_reply(hash, bytes.len().to_u32())
+            let entry = ba_ui_rpc.ExtStateSyncEntry {
+                entity: entity.clone(),
+                slot_id: slot_id.clone(),
+                blake3: hash,
+                bytes: bytes,
+            }
+            .Ok(bk_ext_reply {
+                rev: ctx.state.command_count,
+                value: value,
+                state_broadcast: .Some(entry),
+            })
+        },
+        .OpCall { op_name, req } => {
+            let cp = ctx.engine.checkpoint()
+            let call_res = reg.call_op(op_name, ctx.engine.backend_handle, req.view_of())
+            let resp = match call_res {
+                .Ok(r) => r,
+                .Err(e) => {
+                    let _ = ctx.engine.restore(cp)
+                    return .Err(("EXT_CALL_FAILED", bk_ext_error_text(e)))
+                },
+            }
+            if ctx.engine.is_dirty() {
+                let flush_res = ctx.engine.flush_deferred()
+                match flush_res {
+                    .Ok(()) => {},
+                    .Err(err) => {
+                        let _ = ctx.engine.restore(cp)
+                        return .Err(("INTERNAL_ERROR", err.message))
+                    },
+                }
+            }
+            ctx.state.dirty = true
+            ctx.state.command_count = std.u64.wrapping_add(ctx.state.command_count, 1u64)
+            let value = ba_ui_rpc.encode_ext_op_call_reply(resp.view_of())
+            .Ok(bk_ext_reply {
+                rev: ctx.state.command_count,
+                value: value,
+                state_broadcast: .None,
+            })
+        },
+        .PanelV2 { panel_id, entity } => {
+            let mut_slot_bytes = Vec.new<u8>()
+            match reg.slot_id_for_panel(panel_id.clone()) {
+                .Some(sid) => {
+                    match ba_commands.handlers.ext_v2.read_engine_state_slot(ctx.engine, entity.clone(), sid.clone()) {
+                        .Some(b) => {
+                            mut_slot_bytes = b
+                        },
+                        .None => {
+                            match reg.default_state(sid) {
+                                .Ok(b) => {
+                                    mut_slot_bytes = b
+                                },
+                                .Err(_) => {},
+                            }
+                        },
+                    }
+                },
+                .None => {},
+            }
+            let build_res = reg.build_panel(panel_id, mut_slot_bytes.view_of())
+            match build_res {
+                .Ok(bpn2) => .Ok(bk_ext_reply {
+                    rev: ctx.state.command_count,
+                    value: bpn2,
+                    state_broadcast: .None,
+                }),
+                .Err(e) => .Err(("EXT_PANEL_FAILED", bk_ext_error_text(e))),
+            }
+        },
+        .OverlayV2 { overlay_id, entity, frame, event } => {
+            let slot_id_opt = reg.slot_id_for_overlay(overlay_id.clone())
+            let slot_bytes = Vec.new<u8>()
+            match slot_id_opt.clone() {
+                .Some(sid) => {
+                    match ba_commands.handlers.ext_v2.read_engine_state_slot(ctx.engine, entity.clone(), sid.clone()) {
+                        .Some(b) => {
+                            slot_bytes = b
+                        },
+                        .None => {
+                            match reg.default_state(sid) {
+                                .Ok(b) => {
+                                    slot_bytes = b
+                                },
+                                .Err(_) => {},
+                            }
+                        },
+                    }
+                },
+                .None => {},
+            }
+            let updated_state = Vec.new<u8>()
+            let state_broadcast: Option<ba_ui_rpc.ExtStateSyncEntry> = .None
+            if event.len() > 0u64 {
+                let ev_res = reg.overlay_event(overlay_id.clone(), slot_bytes.view_of(), event.view_of())
+                match ev_res {
+                    .Ok(upd) => {
+                        updated_state = upd
+                        if updated_state.len() > 0u64 {
+                            match slot_id_opt.clone() {
+                                .Some(sid) => {
+                                    let wr = ba_commands.handlers.ext_v2.write_engine_state_slot(mut ctx.engine, entity.clone(), sid.clone(), updated_state.view_of())
+                                    match wr {
+                                        .Ok(()) => {},
+                                        .Err(err) => return .Err(bk_cmd_pair(err)),
+                                    }
+                                    let hash = ba_commands.jv.blake3_bytes(updated_state.view_of())
+                                    let entry = ba_ui_rpc.ExtStateSyncEntry {
+                                        entity: entity.clone(),
+                                        slot_id: sid,
+                                        blake3: hash,
+                                        bytes: updated_state.clone(),
+                                    }
+                                    state_broadcast = .Some(entry)
+                                },
+                                .None => {},
+                            }
+                            slot_bytes = updated_state.clone()
+                        }
+                    },
+                    .Err(e) => return .Err(("EXT_OVERLAY_EVENT_FAILED", bk_ext_error_text(e))),
+                }
+            }
+            let bov_res = reg.build_overlay(overlay_id, slot_bytes.view_of(), frame)
+            match bov_res {
+                .Ok(bov1) => {
+                    let value = ba_ui_rpc.encode_ext_overlay_v2_reply(bov1.view_of(), updated_state.view_of())
+                    .Ok(bk_ext_reply {
+                        rev: ctx.state.command_count,
+                        value: value,
+                        state_broadcast: state_broadcast,
+                    })
+                },
+                .Err(e) => .Err(("EXT_OVERLAY_FAILED", bk_ext_error_text(e))),
+            }
+        },
+    }
+}
+
+priv fn bk_ext_run(
+    mut ctx: ba_commands.state.CommandContext,
+    move op: bk_ext_op,
+) -> Result<bk_ext_reply, (str, str)> needs { ba_commands.svc.host.CmdEnv, HostOs, ba_ext.ExtOs } {
+    let reg = ext_reg_take()
+    let res = bk_ext_execute(mut ctx, reg, move op)
+    ext_reg_put(move reg)
+    res
+}
+
+priv fn bk_exec_ext_v2(
+    mut ctx: ba_commands.state.CommandContext,
+    payload: [u8],
+) -> Result<(i32, Vec<u8>), str> needs { ba_commands.svc.host.CmdEnv, HostOs, ba_ext.ExtOs } {
+    let r = bk_reader_new(payload)
+    let sub = bk_reader_u8(mut r)?
+    let op = match sub {
+        0u8 => bk_ext_op.List,
+        1u8 => {
+            let entity = bk_reader_lp_str(mut r)?
+            let slot_id = bk_reader_lp_str(mut r)?
+            bk_ext_op.StateGet { entity: entity, slot_id: slot_id }
+        },
+        2u8 => {
+            let entity = bk_reader_lp_str(mut r)?
+            let slot_id = bk_reader_lp_str(mut r)?
+            let bytes = bk_reader_lp(mut r)?
+            let ephemeral = bk_reader_u8(mut r)? != 0u8
+            bk_ext_op.StateSet { entity: entity, slot_id: slot_id, bytes: bytes, ephemeral: ephemeral }
+        },
+        3u8 => {
+            let op_name = bk_reader_lp_str(mut r)?
+            let req = bk_reader_lp(mut r)?
+            bk_ext_op.OpCall { op_name: op_name, req: req }
+        },
+        4u8 => {
+            let panel_id = bk_reader_lp_str(mut r)?
+            let entity = bk_reader_lp_str(mut r)?
+            bk_ext_op.PanelV2 { panel_id: panel_id, entity: entity }
+        },
+        5u8 => {
+            let overlay_id = bk_reader_lp_str(mut r)?
+            let entity = bk_reader_lp_str(mut r)?
+            let frame = bk_reader_f32(mut r)?
+            let event = bk_reader_lp(mut r)?
+            bk_ext_op.OverlayV2 { overlay_id: overlay_id, entity: entity, frame: frame, event: event }
+        },
+        other => return .Err("unknown ExtV2Rpc sub-op ${other}"),
+    }
+    ba_commands.handlers.session.work_started(mut ctx.state)
+    let before_gen = ctx.state.producer_generation
+    let res = bk_ext_run(mut ctx, move op)
+    ba_commands.handlers.session.work_finished(mut ctx.state)
+    let flags = bk_base_flags(ctx)
+    if ctx.state.producer_generation != before_gen {
+        flags |= ba_host.FLAG_SCENE_CHANGED
+    }
+    let out = Vec.new<u8>()
+    match res {
+        .Ok(reply) => {
+            flags |= ba_host.FLAG_OK
+            let rep = Vec.new<u8>()
+            rep.push_u64_le(reply.rev)
+            ba_host.push_lp(mut rep, reply.value.view_of())
+            let push_bytes = Vec.new<u8>()
+            match reply.state_broadcast {
+                .Some(entry) => {
+                    let entries = Vec.new<ba_ui_rpc.ExtStateSyncEntry>()
+                    entries.push(entry)
+                    let body = ba_ui_rpc.encode_ext_state_sync(entries)
+                    let sf = ba_ui_rpc.StateFrame {
+                        topic: ba_ui_rpc.Topic.ExtState,
+                        rev: reply.rev,
+                        base_rev: std.u64.saturating_sub(reply.rev, 1u64),
+                        acked_seq: 0u64,
+                        trace_id: 0u64,
+                        actor_role: ba_ui_rpc.ActorRole.Agent,
+                        superseded: 0u8,
+                        body: body,
+                        refs: Vec.new<ba_ui_rpc.BlobRef>(),
+                        inline: Vec.new<ba_ui_rpc.InlineBlob>(),
+                    }
+                    let frame = ba_ui_rpc.Bku2Frame.State { state: sf }
+                    push_bytes = bk_encode_envelope(frame)?
+                },
+                .None => {},
+            }
+            out.push_u32_le(flags)
+            out.push(1u8)
+            ba_host.push_lp(mut out, rep.view_of())
+            ba_host.push_lp(mut out, push_bytes.view_of())
+            .Ok((0, out))
+        },
+        .Err(pair) => {
+            let items = Vec.new<str>()
+            items.push(pair.0)
+            items.push(pair.1)
+            let err_bsl = ba_host.encode_bsl(items)
+            out.push_u32_le(flags)
+            out.push(0u8)
+            ba_host.push_lp(mut out, err_bsl.view_of())
+            let empty = Vec.new<u8>()
+            ba_host.push_lp(mut out, empty.view_of())
+            .Ok((0, out))
+        },
+    }
+}
+
+// ============================================================================
+// Actor request dispatcher
+// ============================================================================
+
+priv fn bk_anim_edit_op_allowed(op: str) -> bool {
+    op == "anim.keys.set" || op == "anim.keys.delete" || op == "anim.track.add" || op == "anim.clip.set_length" || op == "anim.clip.set_loop"
+}
+
+priv fn bk_exec_actor_req(
+    mut ctx: ba_commands.state.CommandContext,
+    mut cache: ActorBku2Cache,
+    mut blobs: BlobCas,
+    payload: [u8],
+) -> Result<(i32, Vec<u8>), str> needs { ba_commands.svc.host.CmdEnv } {
+    let r = bk_reader_new(payload)
+    let sub = bk_reader_u8(mut r)?
+    let init_rev = bk_reader_u64(mut r)?
+    let inline_limit = bk_reader_u32(mut r)?
+    let role_u8 = bk_reader_u8(mut r)?
+    let role = match ba_ui_rpc.ActorRole.from_u8(role_u8) {
+        .Some(x) => x,
+        .None => ba_ui_rpc.ActorRole.Agent,
+    }
+    let rs = bk_rev_state { cur: init_rev, bumped: false, notify: false }
+    let reply_body: Result<Vec<u8>, (str, str)> = match sub {
+        0u8 => {
+            let trace_id = bk_reader_u64(mut r)?
+            let req_id = bk_reader_u64(mut r)?
+            let cur_rev = rs.cur
+            match cache.bk_sample_scene(mut ctx, mut blobs, cur_rev, trace_id, req_id) {
+                .Ok(s) => match bk_pack_scene_sample(s, trace_id, role, inline_limit) {
+                    .Ok(b) => .Ok(b),
+                    .Err(e) => .Err(("INTERNAL_ERROR", e)),
+                },
+                .Err(e) => .Err(("INTERNAL_ERROR", e)),
+            }
+        },
+        1u8 => {
+            let trace_id = bk_reader_u64(mut r)?
+            let req_id = bk_reader_u64(mut r)?
+            let cur_rev = rs.cur
+            match cache.bk_sample_timeline(mut ctx, mut blobs, cur_rev, .None, trace_id, req_id) {
+                .Ok(s) => match bk_pack_timeline_sample(s, 0u64, trace_id, role, inline_limit) {
+                    .Ok(b) => .Ok(b),
+                    .Err(e) => .Err(("INTERNAL_ERROR", e)),
+                },
+                .Err(e) => .Err(("INTERNAL_ERROR", e)),
+            }
+        },
+        2u8 => {
+            let frame = bk_reader_i32(mut r)?
+            match ctx.engine.frame_set(frame) {
+                .Ok(()) => {
+                    ba_commands.handlers.watch.mark_scene_write(mut ctx.state)
+                    cache.live_ik = .None
+                    let rev = bk_rev_bump(mut rs, true)
+                    .Ok(ba_host.u64_le_bytes(rev))
+                },
+                .Err(e) => {
+                    let ce = ba_commands.dom.ShimError.to_command_error(e, "")
+                    .Err((ba_protocol.ErrorCode.as_str(ce.code.clone()), ce.message))
+                },
+            }
+        },
+        3u8 => {
+            let handle_id = bk_reader_lp_str(mut r)?
+            let phase = bk_reader_u8(mut r)?
+            let mode = bk_reader_u8(mut r)?
+            let px = bk_reader_f32(mut r)?
+            let py = bk_reader_f32(mut r)?
+            let pz = bk_reader_f32(mut r)?
+            let rx = bk_reader_f32(mut r)?
+            let ry = bk_reader_f32(mut r)?
+            let rz = bk_reader_f32(mut r)?
+            let rw = bk_reader_f32(mut r)?
+            let trace_id = bk_reader_u64(mut r)?
+            let seq = bk_reader_u64(mut r)?
+            let pos = [px, py, pz]
+            let rot = [rx, ry, rz, rw]
+            let d_res = cache.bk_drag_handle(mut ctx, rs.cur, handle_id, phase, mode, pos, rot, trace_id, seq)
+            match d_res {
+                .Ok(d) => {
+                    let meta = d.meta.clone()
+                    let meta_bytes = ba_ui_rpc.LiveBonePoseMeta.to_bytes(meta.clone())
+                    let enc_res = ba_ui_rpc.LiveBonePoseData.encode(d.data, meta.bone_count)
+                    match enc_res {
+                        .Ok(data_bytes) => {
+                            let eph = ba_ui_rpc.Ephemeral {
+                                topic: ba_ui_rpc.Topic.StudioOverlay,
+                                key: 1u32,
+                                seq: seq,
+                                acked_seq: seq,
+                                trace_id: trace_id,
+                                kind: ba_ui_rpc.EphemeralKind.LiveBonePose,
+                                meta: meta_bytes,
+                                payload: ba_ui_rpc.EphemeralPayload.Inline { data: data_bytes },
+                            }
+                            let frame = ba_ui_rpc.Bku2Frame.Ephemeral { eph: eph }
+                            match bk_encode_envelope(frame) {
+                                .Ok(env) => {
+                                    let b = Vec.new<u8>()
+                                    ba_host.push_lp(mut b, env.view_of())
+                                    match d.committed_timeline {
+                                        .Some(tl) => match bk_pack_timeline_sample(tl, seq, trace_id, ba_ui_rpc.ActorRole.Animator, inline_limit) {
+                                            .Ok(tl_env) => {
+                                                ba_host.push_lp(mut b, tl_env.view_of())
+                                                .Ok(b)
+                                            },
+                                            .Err(e) => .Err(("INTERNAL_ERROR", e)),
+                                        },
+                                        .None => {
+                                            let empty = Vec.new<u8>()
+                                            ba_host.push_lp(mut b, empty.view_of())
+                                            .Ok(b)
+                                        },
+                                    }
+                                },
+                                .Err(e) => .Err(("INTERNAL_ERROR", e)),
+                            }
+                        },
+                        .Err(e) => .Err(("INTERNAL_ERROR", e)),
+                    }
+                },
+                .Err(e) => .Err(("INTERNAL_ERROR", e)),
+            }
+        },
+        4u8 => {
+            let trace_id = bk_reader_u64(mut r)?
+            let seq = bk_reader_u64(mut r)?
+            let tl_res = cache.bk_commit_drag_end(mut ctx, mut blobs, mut rs, trace_id, seq)
+            match tl_res {
+                .Ok(tl) => match bk_pack_timeline_sample(tl, seq, trace_id, ba_ui_rpc.ActorRole.Animator, inline_limit) {
+                    .Ok(b) => .Ok(b),
+                    .Err(e) => .Err(("INTERNAL_ERROR", e)),
+                },
+                .Err(e) => .Err(("INTERNAL_ERROR", e)),
+            }
+        },
+        5u8 => {
+            let actor = bk_reader_lp_str(mut r)?
+            let clip = bk_reader_lp_str(mut r)?
+            let trace_id = bk_reader_u64(mut r)?
+            let seq = bk_reader_u64(mut r)?
+            let prev_frame = ctx.engine.frame()
+            let notify_flag = prev_frame != 1i32
+            let tl_res = cache.bk_clip_select(mut ctx, mut blobs, mut rs, notify_flag, actor, clip, trace_id, seq)
+            match tl_res {
+                .Ok(tl) => match bk_pack_timeline_sample(tl, seq, trace_id, ba_ui_rpc.ActorRole.Animator, inline_limit) {
+                    .Ok(b) => .Ok(b),
+                    .Err(e) => .Err(("INTERNAL_ERROR", e)),
+                },
+                .Err(e) => .Err(("INTERNAL_ERROR", e)),
+            }
+        },
+        6u8 => {
+            let selection = bk_reader_bsl(mut r)?
+            let cur_rev = rs.cur
+            match cache.bk_native_overlay(mut ctx, cur_rev, selection) {
+                .Ok(pair) => .Ok(pair.1),
+                .Err(e) => .Err(("INTERNAL_ERROR", e)),
+            }
+        },
+        7u8 => {
+            let _has = bk_reader_u8(mut r)?
+            let _selection = bk_reader_bsl(mut r)?
+            if bk_reader_remaining(r) >= 4u64 {
+                let _ = bk_reader_lp_str(mut r)?
+            }
+            .Err(("EXT_PANEL_ERROR", "v1 JavaScript extensions have been removed; use ba-ext v2 native Blood extensions"))
+        },
+        8u8 => {
+            let operation = bk_reader_lp_str(mut r)?
+            let raw_params = bk_reader_lp(mut r)?
+            let trace_id = bk_reader_u64(mut r)?
+            let seq = bk_reader_u64(mut r)?
+            if !bk_anim_edit_op_allowed(operation.clone()) {
+                .Err(("INVALID_OP", "unknown anim.keys.edit operation '${operation}'"))
+            } else {
+                let params = if raw_params.len() == 0u64 {
+                    ba_commands.jv.obj()
+                } else {
+                    match ba_commands.jv.parse_bytes(raw_params.view_of()) {
+                        .Ok(v) => v,
+                        .Err(e) => return .Err("invalid AnimKeysEdit params: ${e}"),
+                    }
+                }
+                let hr = ba_commands.HandlerRegistry.new()
+                let disp = ba_commands.HandlerRegistry.dispatch_ctx(hr, operation.clone(), params, mut ctx)
+                match disp {
+                    .Ok(val) => {
+                        let rev = bk_rev_bump(mut rs, true)
+                        let bin_res = ba_ui_rpc.BinVal.from_json(val)
+                        match bin_res {
+                            .Ok(bin) => {
+                                match cache.bk_sample_timeline(mut ctx, mut blobs, rev, .None, trace_id, seq) {
+                                    .Ok(tl) => {
+                                        let enc_res = ba_ui_rpc.encode_binval(bin)
+                                        match enc_res {
+                                            .Ok(val_bytes) => {
+                                                match bk_pack_timeline_sample(tl, seq, trace_id, ba_ui_rpc.ActorRole.Animator, inline_limit) {
+                                                    .Ok(tl_env) => {
+                                                        let b = Vec.new<u8>()
+                                                        ba_host.push_lp(mut b, val_bytes.view_of())
+                                                        ba_host.push_lp(mut b, tl_env.view_of())
+                                                        .Ok(b)
+                                                    },
+                                                    .Err(e) => .Err(("INTERNAL_ERROR", e)),
+                                                }
+                                            },
+                                            .Err(e) => .Err(("INTERNAL_ERROR", e.message)),
+                                        }
+                                    },
+                                    .Err(e) => .Err(("INTERNAL_ERROR", e)),
+                                }
+                            },
+                            .Err(e) => .Err(("INTERNAL_ERROR", "BinVal encode: ${e.message}")),
+                        }
+                    },
+                    .Err(err) => .Err((ba_protocol.ErrorCode.as_str(err.code.clone()), err.message)),
+                }
+            }
+        },
+        9u8 => {
+            let include_static = bk_reader_u8(mut r)? != 0u8
+            let top = bk_reader_u32(mut r)?
+            let rig_flag = bk_reader_u8(mut r)? != 0u8
+            let _ = ctx.engine.flush_deferred_eval()
+            let params = ba_commands.jv.obj()
+            ba_commands.jv.set(mut params, "include_static", ba_commands.jv.bool_v(include_static))
+            ba_commands.jv.set(mut params, "top", ba_commands.jv.u32_v(top))
+            ba_commands.jv.set(mut params, "rig", ba_commands.jv.bool_v(rig_flag))
+            let hr = ba_commands.HandlerRegistry.new()
+            let disp = ba_commands.HandlerRegistry.dispatch_ctx(hr, "scene.lint", params, mut ctx)
+            match disp {
+                .Ok(val) => {
+                    let resp_res = ba_ui_rpc.from_header(val)
+                    match resp_res {
+                        .Ok(resp) => {
+                            let body_res = resp.encode_body()
+                            match body_res {
+                                .Ok(bytes) => .Ok(bytes),
+                                .Err(e) => .Err(("INTERNAL_ERROR", "lint body: ${e.message}")),
+                            }
+                        },
+                        .Err(e) => .Err(("INTERNAL_ERROR", "lint encode: ${e.message}")),
+                    }
+                },
+                .Err(err) => .Err((ba_protocol.ErrorCode.as_str(err.code.clone()), err.message)),
+            }
+        },
+        10u8 => {
+            let width = bk_reader_u32(mut r)?
+            let height = bk_reader_u32(mut r)?
+            let max_spp = bk_reader_u16(mut r)?
+            let has_cam = bk_reader_u8(mut r)? != 0u8
+            let cam_s = bk_reader_lp_str(mut r)?
+            let trace_id = bk_reader_u64(mut r)?
+            let seq = bk_reader_u64(mut r)?
+            let _ = trace_id
+            let _ = seq
+            let camera: Option<str> = if has_cam { .Some(cam_s) } else { .None }
+            let _ = ctx.engine.flush_deferred_eval()
+            let params = ba_commands.jv.obj()
+            ba_commands.jv.set(mut params, "width", ba_commands.jv.u32_v(width))
+            ba_commands.jv.set(mut params, "height", ba_commands.jv.u32_v(height))
+            let smp = if max_spp < 1u16 { 1u16 } else { max_spp }
+            ba_commands.jv.set(mut params, "samples", ba_commands.jv.u32_v(smp.to_u32()))
+            match camera {
+                .Some(cam) => ba_commands.jv.set(mut params, "camera", ba_commands.jv.str_v(cam)),
+                .None => {},
+            }
+            let prev_res = bk_render_preview_rgba8(mut ctx, params)
+            match prev_res {
+                .Ok((w, h, rgba)) => {
+                    let b = Vec.new<u8>()
+                    b.push_u32_le(w)
+                    b.push_u32_le(h)
+                    ba_host.push_lp(mut b, rgba.view_of())
+                    .Ok(b)
+                },
+                .Err(e) => .Err(("INTERNAL_ERROR", e)),
+            }
+        },
+        other => return .Err("unknown BKU2 actor sub-op ${other}"),
+    }
+    let flags = bk_base_flags(ctx) | ba_host.FLAG_HAS_STATUS
+    if rs.bumped || rs.notify {
+        flags |= ba_host.FLAG_SCENE_CHANGED
+    }
+    let reply_bytes = Vec.new<u8>()
+    let notify_byte = if rs.notify { 1u8 } else { 0u8 }
+    match reply_body {
+        .Ok(data) => {
+            flags |= ba_host.FLAG_OK
+            reply_bytes.push(1u8)
+            reply_bytes.push_bytes(ba_host.u64_le_bytes(rs.cur))
+            reply_bytes.push(notify_byte)
+            reply_bytes.push_bytes(data)
+        },
+        .Err(pair) => {
+            reply_bytes.push(0u8)
+            reply_bytes.push_bytes(ba_host.u64_le_bytes(rs.cur))
+            reply_bytes.push(notify_byte)
+            ba_host.push_lp_str(mut reply_bytes, pair.0)
+            ba_host.push_lp_str(mut reply_bytes, pair.1)
+        },
+    }
+    let status_blob = bk_capture_status_blob(ctx)
+    let out = Vec.new<u8>()
+    out.push_u32_le(flags)
+    out.push_bytes(ba_host.u64_le_bytes(ctx.state.producer_generation))
+    ba_host.push_lp(mut out, reply_bytes.view_of())
+    ba_host.push_lp(mut out, status_blob.view_of())
+    .Ok((0, out))
+}
+
+// ============================================================================
+// Exported entry points
+// ============================================================================
+
+pub fn bku2_build_ext_list_bytes() -> Vec<u8> {
+    let extensions = Vec.new<ba_ui_rpc.Extension>()
+    let resp = ba_ui_rpc.Response.ExtList { extensions: extensions }
+    match resp.encode_body() {
+        .Ok(b) => b,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+priv fn bk_exec_bku2_inner(
+    mut ctx: ba_commands.state.CommandContext,
+    mut cache: ActorBku2Cache,
+    mut blobs: BlobCas,
+    kind: u32,
+    payload: [u8],
+) -> Result<(i32, Vec<u8>), str> needs { ba_commands.svc.host.CmdEnv, HostOs, ba_ext.ExtOs } {
+    if kind == ba_host.BKU2_KIND_GET_BLOB {
+        if payload.len() != 32u64 {
+            return .Err("BKU2_KIND_GET_BLOB expects 32-byte hash, got ${payload.len()}")
+        }
+        let h = [0u8; 32]
+        let i: u64 = 0u64
+        while i < 32u64 {
+            h[i] = payload[i]
+            i = i + 1u64
+        }
+        match blobs.get(h) {
+            .Some(b) => return .Ok((0, b)),
+            .None => return .Ok((1, Vec.new<u8>())),
+        }
+    }
+    if kind == ba_host.BKU2_KIND_EXT_V2 {
+        return bk_exec_ext_v2(mut ctx, payload)
+    }
+    if kind == ba_host.BKU2_KIND_ACTOR_REQ {
+        return bk_exec_actor_req(mut ctx, mut cache, mut blobs, payload)
+    }
+    .Err("unknown BKU2 kind ${kind}")
+}
+
+pub fn bku2_exec(
+    mut ctx: ba_commands.state.CommandContext,
+    mut cache: ActorBku2Cache,
+    mut blobs: BlobCas,
+    kind: u32,
+    payload: [u8],
+) -> (i32, Vec<u8>, str) needs { ba_commands.svc.host.CmdEnv, HostOs, ba_ext.ExtOs } {
+    match bk_exec_bku2_inner(mut ctx, mut cache, mut blobs, kind, payload) {
+        .Ok(pair) => (pair.0, pair.1, ""),
+        .Err(msg) => (1, Vec.new<u8>(), msg),
+    }
+}

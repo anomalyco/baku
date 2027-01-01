@@ -1,0 +1,455 @@
+// SPDX-License-Identifier: MIT
+// Live PluginSvc layer for ba_ffi: binds the sibling shared libba_ffi so
+// direct Blood plugins dispatch into this host, resolves plugin entries with
+// FfiOs, and runs them against a borrowed SceneState conversion of the
+// command engine with transactional apply-back on success only.
+namespace ba_ffi
+
+priv const lp_ATOMIC_FFI_BOUND: u32 = 30u32
+
+priv fn lp_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn lp_lib_name() -> str needs { ba_host.HostOs } {
+    if std.os.windows() {
+        return "ba_ffi.dll"
+    }
+    let ext = ba_host.dll_extension()
+    "libba_ffi.${ext}"
+}
+
+priv fn lp_add_candidate(mut out: Vec<str>, path: str) {
+    if path.is_empty() {
+        return
+    }
+    for existing in out.view_of() {
+        if existing == path {
+            return
+        }
+    }
+    out.push(path.clone())
+}
+
+priv fn lp_add_dir_candidates(mut out: Vec<str>, dir: str, name: str) {
+    if dir.is_empty() {
+        return
+    }
+    lp_add_candidate(mut out, path_join(dir.clone(), name.clone()))
+    lp_add_candidate(mut out, path_join(path_join(dir.clone(), "lib"), name.clone()))
+    if path_parent(dir.clone()) is .Some(prefix) {
+        lp_add_candidate(mut out, path_join(path_join(prefix.clone(), "lib"), name.clone()))
+        lp_add_candidate(mut out, path_join(prefix.clone(), name.clone()))
+        if path_parent(prefix.clone()) is .Some(root) {
+            lp_add_candidate(mut out, path_join(path_join(path_join(root.clone(), "target"), "release"), name.clone()))
+            lp_add_candidate(mut out, path_join(path_join(path_join(root.clone(), "target"), "debug"), name.clone()))
+        }
+    }
+}
+
+/// Locate and bind the sibling shared libba_ffi.{so,dylib} / ba_ffi.dll (or
+/// the BAKU_FFI_LIB override) so direct Blood plugins forward host dispatch
+/// back into this process. Idempotent.
+pub fn ensure_shared_ffi_bound() -> Result<(), str> needs { FfiOs, ba_host.HostOs, std.sys.Fs, std.sys.Env } {
+    if ba_host.atomic_get(lp_ATOMIC_FFI_BOUND) != 0u64 {
+        return .Ok(())
+    }
+    let name = lp_lib_name()
+    let explicit_env: Option<str> = std.sys.Env.var_non_empty("BAKU_FFI_LIB")
+    let candidates = Vec.new<str>()
+    if explicit_env is .Some(raw) {
+        if !lp_file_exists(raw) {
+            return .Err("BAKU_FFI_LIB points to '${raw}', which does not exist")
+        }
+        lp_add_candidate(mut candidates, raw)
+    }
+    match std.sys.Env.var_non_empty("BAKU_LIB_DIR") {
+        .Some(dir) => {
+            lp_add_candidate(mut candidates, path_join(dir.clone(), name.clone()))
+        }
+        .None => {}
+    }
+    match self_library_path() {
+        .Some(lp) => {
+            if path_file_name(lp.clone()) is .Some(base) {
+                if base == name {
+                    lp_add_candidate(mut candidates, lp.clone())
+                }
+            }
+            if path_parent(lp.clone()) is .Some(parent) {
+                lp_add_dir_candidates(mut candidates, parent, name.clone())
+            }
+        }
+        .None => {}
+    }
+    match ba_host.current_exe() {
+        .Some(exe) => {
+            match ba_host.canonicalize(exe.clone()) {
+                .Some(canon) => {
+                    if path_parent(canon.clone()) is .Some(dir) {
+                        lp_add_dir_candidates(mut candidates, dir, name.clone())
+                    }
+                }
+                .None => {
+                    if path_parent(exe.clone()) is .Some(dir) {
+                        lp_add_dir_candidates(mut candidates, dir, name.clone())
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    match ba_host.current_dir() {
+        .Some(cwd) => {
+            lp_add_dir_candidates(mut candidates, cwd, name.clone())
+        }
+        .None => {}
+    }
+    let last_err = ""
+    let found = false
+    for cand in candidates {
+        if !lp_file_exists(cand) {
+            continue
+        }
+        found = true
+        let rc = FfiOs.bind_shared_lib(std.bytes.of_str(cand.clone()))
+        if rc == 0i32 {
+            let _ = ba_host.atomic_set(lp_ATOMIC_FFI_BOUND, 1u64)
+            return .Ok(())
+        }
+        let detail = last_error_string()
+        last_err = if detail.is_empty() { "bind_shared_lib failed for '${cand}'" } else { detail }
+        if explicit_env is .Some(_) {
+            return .Err(last_err)
+        }
+    }
+    if !found {
+        return .Err("shared '${name}' not found; set BAKU_FFI_LIB to its path")
+    }
+    if last_err.is_empty() {
+        last_err = "failed to bind shared '${name}'"
+    }
+    .Err(last_err)
+}
+
+priv fn lp_ok_payload(stdout_text: str) -> Vec<u8> {
+    let obj = ba_commands.jv.obj()
+    ba_commands.jv.set(mut obj, "ok", ba_commands.jv.bool_v(true))
+    ba_commands.jv.set(mut obj, "stdout", ba_commands.jv.str_v(stdout_text))
+    let b = std.bytes.Bytes.new()
+    b.push_str(ba_commands.jv.encode(obj))
+    b.view_of().to_vec()
+}
+
+priv fn lp_fail_resp(
+    message: str,
+    stdout_text: str,
+    trapped: bool,
+    status: i32,
+) -> ba_commands.svc.types.PluginExecResp {
+    let obj = ba_commands.jv.obj()
+    ba_commands.jv.set(mut obj, "ok", ba_commands.jv.bool_v(false))
+    ba_commands.jv.set(mut obj, "message", ba_commands.jv.str_v(message))
+    ba_commands.jv.set(mut obj, "stdout", ba_commands.jv.str_v(stdout_text))
+    ba_commands.jv.set(mut obj, "trapped", ba_commands.jv.bool_v(trapped))
+    ba_commands.jv.set(mut obj, "status", ba_commands.jv.i32_v(status))
+    let b = std.bytes.Bytes.new()
+    b.push_str(ba_commands.jv.encode(obj))
+    ba_commands.svc.types.PluginExecResp {
+        ok: false,
+        payload: b.view_of().to_vec(),
+        state_bytes: .None,
+        warnings: Vec.new<str>(),
+    }
+}
+
+priv fn lp_trap_message() -> str needs { FfiOs } {
+    let n = FfiOs.plugin_trap_msg_len()
+    if n == 0u64 {
+        return ""
+    }
+    let buf = Vec.filled<u8>(n, 0u8)
+    let got = FfiOs.plugin_trap_msg_copy(mut buf.slice_mut(0u64, n))
+    buf.truncate(got)
+    utf8_lossy(buf.view_of())
+}
+
+priv fn lp_parse_args(payload: std.json.Value) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    let args_val: Option<std.json.Value> = ba_commands.jv.get(payload, "args")
+    match args_val {
+        .Some(v) => {
+            for item in ba_commands.jv.items(v) {
+                if item is .Str { value: s } {
+                    match ba_commands.jv.split_once(s.clone(), "=") {
+                        .Some(pair) => out.push((pair.0.clone(), pair.1.clone())),
+                        .None => out.push((s.clone(), "")),
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn lp_supports_dlopen() -> bool {
+    true
+}
+
+priv fn lp_direct_abi_tag() -> str {
+    let out = ""
+    std.text.push_u64(mut out, ba_spec.direct_abi_tag())
+    out
+}
+
+priv fn lp_exec_plugin(
+    mut e: ba_commands.dom.NativeEngine,
+    req: ba_commands.svc.types.PluginExecReq,
+) -> Result<ba_commands.svc.types.PluginExecResp, ba_protocol.CommandError> needs {
+    FfiOs,
+    ba_host.HostOs,
+    std.sys.Fs,
+    std.sys.Env,
+} {
+    let payload_val: std.json.Value = match ba_commands.jv.parse_bytes(req.payload.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            return .Ok(lp_fail_resp("program.run: malformed plugin request payload", "", false, BA_INVALID_ARGUMENT))
+        },
+    }
+    let plugin_path: str = match ba_commands.jv.str_at(payload_val, "plugin_path") {
+        .Some(s) => if !s.is_empty() { s.clone() } else { req.ext_id.clone() },
+        .None => req.ext_id.clone(),
+    }
+    let cwd: str = ba_commands.jv.str_or(payload_val, "cwd", "")
+    let args = lp_parse_args(payload_val)
+    let is_preloaded = ba_commands.jv.bool_or(payload_val, "preloaded", false)
+    let preloaded_plugin_obj: Option<std.json.Value> = ba_commands.jv.get(payload_val, "preloaded_plugin")
+
+    match ensure_shared_ffi_bound() {
+        .Ok(_) => {},
+        .Err(msg) => {
+            return .Ok(lp_fail_resp("program.run: ${msg}", "", false, BA_ENGINE))
+        },
+    }
+
+    let is_direct = false
+    let entry_fn: u64 = 0u64
+    let thread_enter_fn: u64 = 0u64
+    let thread_leave_fn: u64 = 0u64
+    let cdylib_trap_fn: u64 = 0u64
+    let last_trap_code_fn: u64 = 0u64
+    let last_trap_msg_fn: u64 = 0u64
+
+    if is_preloaded {
+        is_direct = ba_commands.jv.bool_or(payload_val, "preloaded_is_direct", false)
+        entry_fn = ba_commands.jv.u64_or(payload_val, "preloaded_entry_fn", 0u64)
+        thread_enter_fn = ba_commands.jv.u64_or(payload_val, "preloaded_thread_enter_fn", 0u64)
+        thread_leave_fn = ba_commands.jv.u64_or(payload_val, "preloaded_thread_leave_fn", 0u64)
+        cdylib_trap_fn = ba_commands.jv.u64_or(payload_val, "preloaded_cdylib_trap_fn", 0u64)
+        last_trap_code_fn = ba_commands.jv.u64_or(payload_val, "preloaded_last_trap_code_fn", 0u64)
+        last_trap_msg_fn = ba_commands.jv.u64_or(payload_val, "preloaded_last_trap_msg_fn", 0u64)
+        if entry_fn == 0u64 {
+            match preloaded_plugin_obj {
+                .Some(pobj) => {
+                    is_direct = ba_commands.jv.bool_or(pobj, "is_direct", is_direct)
+                    entry_fn = ba_commands.jv.u64_or(pobj, "entry_fn", entry_fn)
+                    thread_enter_fn = ba_commands.jv.u64_or(pobj, "thread_enter_fn", thread_enter_fn)
+                    thread_leave_fn = ba_commands.jv.u64_or(pobj, "thread_leave_fn", thread_leave_fn)
+                    cdylib_trap_fn = ba_commands.jv.u64_or(pobj, "cdylib_trap_fn", cdylib_trap_fn)
+                    last_trap_code_fn = ba_commands.jv.u64_or(pobj, "last_trap_code_fn", last_trap_code_fn)
+                    last_trap_msg_fn = ba_commands.jv.u64_or(pobj, "last_trap_msg_fn", last_trap_msg_fn)
+                }
+                .None => {}
+            }
+        }
+        if entry_fn == 0u64 {
+            return .Ok(lp_fail_resp("preloaded Blood plugin entry_fn is null", "", false, BA_INVALID_ARGUMENT))
+        }
+    } else {
+        let out = Vec.filled<u64>(7u64, 0u64)
+        let rc = FfiOs.plugin_dlopen_resolve(std.bytes.of_str(plugin_path.clone()), mut out.slice_mut(0u64, 7u64))
+        if rc != 0i32 {
+            let detail = last_error_string()
+            let msg = if detail.is_empty() {
+                "dlopen failed for '${plugin_path}'"
+            } else {
+                detail
+            }
+            return .Ok(lp_fail_resp("program.run: ${msg}", "", false, BA_ENGINE))
+        }
+        is_direct = out[0u64] != 0u64
+        entry_fn = out[1u64]
+        thread_enter_fn = out[2u64]
+        thread_leave_fn = out[3u64]
+        cdylib_trap_fn = out[4u64]
+        last_trap_code_fn = out[5u64]
+        last_trap_msg_fn = out[6u64]
+        if entry_fn == 0u64 {
+            return .Ok(lp_fail_resp("compiled Blood library '${plugin_path}' exports neither ba_blood_entry_direct nor ba_blood_entry", "", false, BA_INVALID_ARGUMENT))
+        }
+    }
+
+    let st: SceneState = scene_from_cmd_engine(e)
+    let ins_res: Result<u64, FfiError> = try scene_insert(move st, SCENE_TAG_ENGINE_BORROWED)
+    let scene_handle: u64 = match ins_res {
+        .Ok(h) => h,
+        .Err(err) => {
+            let code = BaStatus.code(err.status)
+            return .Ok(lp_fail_resp("program.run: failed to insert borrowed scene: ${err.message}", "", false, code))
+        },
+    }
+
+    let prev_args = get_host_args()
+    let prev_dir = get_base_dir()
+    set_host_args(move args)
+    if !cwd.is_empty() {
+        set_base_dir(.Some(cwd.clone()))
+    } else {
+        set_base_dir(.None)
+    }
+    defer {
+        set_host_args(move prev_args)
+        set_base_dir(prev_dir)
+    }
+
+    let cap_started = FfiOs.stdout_cap_begin() == 0i32
+    let cap_start_err = if cap_started { "" } else { last_error_string() }
+    let out_ptr = FfiOs.alloc(12u64)
+    let invoke_rc: i32 = 0i32
+    let out_status: i32 = 0i32
+    let out_trapped: i32 = 0i32
+    let out_trap_code: i32 = 0i32
+    if cap_started && out_ptr != 0u64 {
+        invoke_rc = FfiOs.invoke_plugin(
+            if is_direct { 1u32 } else { 0u32 },
+            entry_fn,
+            thread_enter_fn,
+            thread_leave_fn,
+            cdylib_trap_fn,
+            last_trap_code_fn,
+            last_trap_msg_fn,
+            scene_handle,
+            out_ptr,
+            out_ptr + 4u64,
+            out_ptr + 8u64,
+        )
+        let raw = Vec.filled<u8>(12u64, 0u8)
+        FfiOs.copy_from_raw(out_ptr, mut raw.slice_mut(0u64, 12u64))
+        out_status = load_u32_le(raw.view_of(), 0u64).to_i32()
+        out_trapped = load_u32_le(raw.view_of(), 4u64).to_i32()
+        out_trap_code = load_u32_le(raw.view_of(), 8u64).to_i32()
+    }
+    if out_ptr != 0u64 {
+        FfiOs.free(out_ptr)
+    }
+
+    let stdout_text = ""
+    let cap_error = ""
+    if cap_started {
+        if FfiOs.stdout_cap_end() != 0i32 {
+            let detail = last_error_string()
+            cap_error = if detail.is_empty() { "stdout capture restore failed" } else { detail }
+        } else {
+            let n = FfiOs.stdout_cap_len()
+            if n > 0u64 {
+                let sbuf = Vec.filled<u8>(n, 0u8)
+                let got = FfiOs.stdout_cap_copy(mut sbuf.slice_mut(0u64, n))
+                sbuf.truncate(got)
+                stdout_text = utf8_lossy(sbuf.view_of())
+            }
+        }
+    } else {
+        cap_error = if cap_start_err.is_empty() { "stdout capture start failed" } else { cap_start_err }
+    }
+
+    let removed_res: Result<Option<SceneState>, FfiError> = try table_remove_unless_tag<SceneState>(SLOT_SCENES, scene_handle, 0xFFFFFFFFu32, "")
+    let out_scene: Option<SceneState> = match removed_res {
+        .Ok(opt) => opt,
+        .Err(_) => .None,
+    }
+
+    let trapped = out_trapped != 0i32 || out_trap_code != 0i32
+    let effective_status = out_status
+    if effective_status == 0i32 && trapped {
+        effective_status = if out_trap_code != 0i32 { out_trap_code } else { BA_PANIC }
+    }
+
+    let fail_msg = ""
+    if !cap_error.is_empty() {
+        fail_msg = "program.run: ${cap_error}"
+    } else if out_ptr == 0u64 {
+        fail_msg = "program.run: failed to allocate plugin output status"
+    } else if trapped {
+        let tm = lp_trap_message()
+        fail_msg = if tm.is_empty() {
+            "the script stopped on a runtime trap"
+        } else {
+            tm
+        }
+    } else if out_status != 0i32 {
+        let ferr = last_error_string()
+        if ferr.is_empty() {
+            fail_msg = if invoke_rc != 0i32 {
+                "the script stopped with status ${invoke_rc}"
+            } else {
+                "the script stopped with status ${out_status}"
+            }
+        } else {
+            fail_msg = ferr
+        }
+    } else if invoke_rc != 0i32 {
+        let ferr = last_error_string()
+        fail_msg = if ferr.is_empty() {
+            "the script stopped with status ${invoke_rc}"
+        } else {
+            ferr
+        }
+    }
+
+    if !fail_msg.is_empty() {
+        return .Ok(lp_fail_resp(fail_msg, stdout_text, trapped, effective_status))
+    }
+
+    match out_scene {
+        .Some(updated) => {
+            match apply_scene_to_cmd_engine(updated, mut e) {
+                .Ok(_) => {},
+                .Err(err) => {
+                    return .Ok(lp_fail_resp("program.run: failed to apply scene edits: ${err}", stdout_text, false, BA_ENGINE))
+                },
+            }
+        }
+        .None => {
+            return .Ok(lp_fail_resp("program.run: borrowed scene disappeared during plugin execution", stdout_text, false, BA_ENGINE))
+        },
+    }
+
+    .Ok(ba_commands.svc.types.PluginExecResp {
+        ok: true,
+        payload: lp_ok_payload(stdout_text),
+        state_bytes: .None,
+        warnings: Vec.new<str>(),
+    })
+}
+
+pub layer PluginSvcLive: ba_commands.svc.host.PluginSvc needs {
+    FfiOs,
+    ba_host.HostOs,
+    std.sys.Fs,
+    std.sys.Env,
+} {
+    fn supports_dlopen() -> bool {
+        lp_supports_dlopen()
+    }
+    fn direct_abi_tag() -> str {
+        lp_direct_abi_tag()
+    }
+    fn exec_plugin(
+        mut e: ba_commands.dom.NativeEngine,
+        req: ba_commands.svc.types.PluginExecReq,
+    ) -> Result<ba_commands.svc.types.PluginExecResp, ba_protocol.CommandError> {
+        lp_exec_plugin(mut e, req)
+    }
+}

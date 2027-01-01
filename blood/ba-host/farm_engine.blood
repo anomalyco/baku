@@ -1,0 +1,1573 @@
+// SPDX-License-Identifier: MIT
+// Pure-Blood engine primitives for the farm render child and remote-run
+// worker. Handles are opaque non-zero u64 identifiers stored in the ba_host
+// global slot tables (SLOT_RENDER_CHILDREN / SLOT_REMOTE_RUN_CHILDREN).
+namespace ba_host
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+priv const fe_RC_INIT: u8 = 1u8
+priv const fe_RC_OPEN_PROBE: u8 = 2u8
+priv const fe_RC_OPEN_SCENE: u8 = 3u8
+priv const fe_RC_RENDER_UNIT: u8 = 4u8
+priv const fe_RC_FREE: u8 = 5u8
+
+priv const fe_RR_INIT: u8 = 1u8
+priv const fe_RR_EXEC: u8 = 2u8
+priv const fe_RR_FREE: u8 = 3u8
+
+priv const fe_RC_BACKEND_UNAVAILABLE: i32 = 78i32
+priv const fe_RC_METAL_WATCHDOG: i32 = 77i32
+
+priv const fe_REASON_SCENE_INPUT: u8 = 80u8
+priv const fe_REASON_SCENE_OPEN: u8 = 81u8
+priv const fe_REASON_SCENE_INELIGIBLE: u8 = 82u8
+priv const fe_REASON_DEVICE_INIT: u8 = 86u8
+priv const fe_REASON_DEVICE_ACTIVATION: u8 = 87u8
+priv const fe_REASON_KERNELS: u8 = 88u8
+priv const fe_REASON_CYCLES_RENDER: u8 = 89u8
+priv const fe_REASON_FRAME_OUTPUT: u8 = 90u8
+priv const fe_REASON_FRAME_ASSETS: u8 = 91u8
+priv const fe_REASON_RENDER_STATE: u8 = 92u8
+
+priv const fe_EXR_MAGIC: [u8; 4] = [0x76u8, 0x2fu8, 0x31u8, 0x01u8]
+priv const fe_PNG_SIGNATURE: [u8; 8] = [0x89u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+
+priv const fe_OP_RENDER_CHILD: u32 = 1u32
+priv const fe_OP_REMOTE_RUN: u32 = 2u32
+priv const fe_OP_GPU_PROBE: u32 = 3u32
+priv const fe_OP_REMOTE_BUNDLE: u32 = 4u32
+priv const fe_OP_PERF_CONFIG: u32 = 5u32
+priv const fe_OP_PERF_FLUSH: u32 = 6u32
+
+// ---------------------------------------------------------------------------
+// Root trampoline symbol bridge
+// ---------------------------------------------------------------------------
+//
+// ba_farm.FarmHost is declared `shareable`, so its layer may only need
+// shareable services. ba_commands CmdEnv (and std.sys.Env) are non-shareable.
+// FarmHostLive therefore needs only the shareable HostOs extern service plus
+// this shareable symbol token; the root hook below is a needs-free @c_fn that
+// provides CmdEnv/CoreOs itself and dispatches to the exported plain functions.
+
+pub shareable extern service FeFarmSyms {
+    @c_symbol("ba_hos_fe_farm_hook")
+    fn hook_sym() -> std.ffi.CFn<fn(u64, u32, u64, u64, u64, u64) -> i32>;
+}
+
+priv struct fe_CallBox {
+    pub payload: Vec<u8>
+    pub out: Vec<u8>
+    pub err: str
+}
+
+pub const ATOMIC_FARM_HOOK_OVERRIDE: u32 = 29u32
+
+pub fn set_farm_hook_override(fn_addr: u64) needs { HostOs } {
+    let _ = atomic_set(ATOMIC_FARM_HOOK_OVERRIDE, fn_addr)
+}
+
+pub fn fe_invoke_with_addr(addr: u64, op: u32, payload: [u8]) -> (i32, Vec<u8>, str) needs { HostOs } {
+    if addr == 0u64 {
+        return (-1i32, Vec.new<u8>(), "farm engine hook symbol is unavailable".clone())
+    }
+    let req = fe_CallBox {
+        payload: payload.to_vec(),
+        out: Vec.new<u8>(),
+        err: "",
+    }
+    let box_id = match std.hot.try_box_new_shared<fe_CallBox>(move req) {
+        .Ok(id) => id,
+        .Err(_) => return (-1i32, Vec.new<u8>(), "failed to allocate farm engine request".clone()),
+    }
+    let rc = HostOs.call_hook(addr, box_id, op, [])
+    match std.hot.try_box_into_inner<fe_CallBox>(box_id) {
+        .Some(b) => (rc, b.out, b.err),
+        .None => (-1i32, Vec.new<u8>(), "failed to read farm engine response".clone()),
+    }
+}
+
+priv fn fe_invoke_hook(op: u32, payload: [u8]) -> (i32, Vec<u8>, str) needs { HostOs, FeFarmSyms } {
+    let ov = atomic_get(ATOMIC_FARM_HOOK_OVERRIDE)
+    let addr = if ov != 0u64 { ov } else { std.ffi.CFn.raw(FeFarmSyms.hook_sym()) }
+    fe_invoke_with_addr(addr, op, payload)
+}
+
+pub fn fe_hook_run(box_id: u64, op: u32) -> i32
+    needs { HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } {
+    let res = std.hot.try_with_box_mut<fe_CallBox, i32>(box_id, |mut b: fe_CallBox| -> i32 {
+        let payload = b.payload.clone()
+        let pair = fe_dispatch(op, payload.view_of())
+        let (rc, out, err) = pair
+        b.out = move out
+        b.err = move err
+        rc
+    })
+    match res {
+        .Some(rc) => rc,
+        .None => -1i32,
+    }
+}
+
+priv fn fe_dispatch(op: u32, payload: [u8]) -> (i32, Vec<u8>, str)
+    needs { HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } {
+    if op == fe_OP_RENDER_CHILD {
+        return render_child_op(payload)
+    }
+    if op == fe_OP_REMOTE_RUN {
+        return remote_run_op(payload)
+    }
+    if op == fe_OP_GPU_PROBE {
+        return ba_host.gpu_probe_op(payload)
+    }
+    if op == fe_OP_REMOTE_BUNDLE {
+        return ba_host.remote_bundle_op(payload)
+    }
+    if op == fe_OP_PERF_CONFIG {
+        let items = ba_host.decode_bsl(payload)
+        if items.len() < 2u64 {
+            return (-1i32, Vec.new<u8>(), "perf_ring_config requires root and session".clone())
+        }
+        let root = match items.get_cloned(0u64) {
+            .Some(v) => v,
+            .None => return (-1i32, Vec.new<u8>(), "perf_ring_config requires root".clone()),
+        }
+        let session = match items.get_cloned(1u64) {
+            .Some(v) => v,
+            .None => return (-1i32, Vec.new<u8>(), "perf_ring_config requires session".clone()),
+        }
+        ba_host.perf_ring_config(root, session)
+        return (0i32, Vec.new<u8>(), "".clone())
+    }
+    if op == fe_OP_PERF_FLUSH {
+        if payload.len() < 4u64 {
+            return (-1i32, Vec.new<u8>(), "perf_ring_flush requires a trigger".clone())
+        }
+        let trigger = std.bytes.load_u32_le(payload, 0u64)
+        let res = ba_host.perf_ring_flush(trigger)
+        return match res {
+            .Ok(path) => (0i32, std.bytes.of_str(path), "".clone()),
+            .Err(e) => (-1i32, Vec.new<u8>(), e),
+        }
+    }
+    (-1i32, Vec.new<u8>(), "unknown farm host opcode ${op}".clone())
+}
+
+@c_fn("ba_hos_fe_farm_hook")
+pub fn fe_hook_entry(ctx: u64, op: u32, in_ptr: u64, in_len: u64, write_out: u64, write_ctx: u64) -> i32 {
+    let _ = in_ptr
+    let _ = in_len
+    let _ = write_out
+    let _ = write_ctx
+    provide { std.sys.Host, std.sys.FsSys, LiveOsServices, graphics.gpu.Gpu.Sim, LiveEngineServicesNoPlugin, ba_commands.svc.host.PluginSvc.Ref } {
+        fe_hook_run(ctx, op)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Byte / payload helpers
+// ---------------------------------------------------------------------------
+
+priv fn fe_fail(code: i32, msg: str) -> (i32, Vec<u8>, str) {
+    (code, Vec.new<u8>(), msg.clone())
+}
+
+priv fn fe_ts_us() -> u64 needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    if wall.ns <= 0i64 {
+        return 0u64
+    }
+    wall.ns.to_u64() / 1000u64
+}
+
+priv fn fe_io_kind_msg(kind: std.sys.IoKind) -> str {
+    std.sys.IoKind.message(kind)
+}
+
+priv fn fe_decode_device(code: u8) -> Result<ba_farm.Device, str> {
+    match ba_farm.Device.from_u8(code) {
+        .Some(d) => .Ok(d),
+        .None => .Err("invalid device code ${code} in farm engine payload".clone()),
+    }
+}
+
+priv fn fe_decode_product(code: u8) -> Result<ba_farm.Product, str> {
+    if code == 0u8 {
+        return .Ok(.Sequence)
+    }
+    if code == 1u8 {
+        return .Ok(.Tile)
+    }
+    .Err("invalid product code ${code} in farm engine payload".clone())
+}
+
+priv fn fe_read_u8(payload: [u8], pos: u64, what: str) -> Result<(u8, u64), str> {
+    if pos >= payload.len() {
+        return .Err("truncated ${what} field in farm engine payload".clone())
+    }
+    .Ok((payload[pos], pos + 1u64))
+}
+
+priv fn fe_read_bool(payload: [u8], pos: u64, what: str) -> Result<(bool, u64), str> {
+    let pair = fe_read_u8(payload, pos, what)?
+    let raw = pair.0
+    let next = pair.1
+    if raw == 0u8 {
+        return .Ok((false, next))
+    }
+    if raw == 1u8 {
+        return .Ok((true, next))
+    }
+    .Err("invalid ${what} flag ${raw}: expected 0 or 1".clone())
+}
+
+priv fn fe_read_u64(payload: [u8], pos: u64) -> Result<(u64, u64), str> {
+    if pos > payload.len() || payload.len() - pos < 8u64 {
+        return .Err("truncated u64 field in farm engine payload".clone())
+    }
+    .Ok((std.bytes.load_u64_le(payload, pos), pos + 8u64))
+}
+
+priv fn fe_read_str(payload: [u8], pos: u64, what: str) -> Result<(str, u64), str> {
+    if pos > payload.len() || payload.len() - pos < 4u64 {
+        return .Err("invalid ${what} field in farm engine payload: truncated string length".clone())
+    }
+    let n = std.bytes.load_u32_le(payload, pos).to_u64()
+    let start = pos + 4u64
+    if start > payload.len() || payload.len() - start < n {
+        return .Err("invalid ${what} field in farm engine payload: truncated string bytes".clone())
+    }
+    let raw = payload[start..start + n]
+    let parsed: Result<str, std.Malformed> = try std.text.from_utf8_slice(raw)
+    match parsed {
+        .Ok(text) => .Ok((text, start + n)),
+        .Err(_) => .Err("${what} is not valid UTF-8".clone()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frame validation
+// ---------------------------------------------------------------------------
+
+priv fn fe_bytes_eq_prefix(data: [u8], prefix: [u8]) -> bool {
+    if data.len() < prefix.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if data[i] != prefix[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn fe_validate_png(frame: [u8], dims: [u32; 2]) -> Result<(), str> {
+    if !fe_bytes_eq_prefix(frame, fe_PNG_SIGNATURE) || frame.len() < 24u64 {
+        return .Err("render did not return a PNG frame".clone())
+    }
+    if frame[12u64] != 73u8 || frame[13u64] != 72u8 || frame[14u64] != 68u8 || frame[15u64] != 82u8 {
+        return .Err("render did not return a PNG frame".clone())
+    }
+    let chunk_length = std.bytes.load_u32_be(frame, 8u64)
+    if chunk_length != 13u32 {
+        return .Err("PNG IHDR chunk has length ${chunk_length}, expected 13".clone())
+    }
+    let width = std.bytes.load_u32_be(frame, 16u64)
+    let height = std.bytes.load_u32_be(frame, 20u64)
+    if width != dims[0] || height != dims[1] {
+        return .Err("render produced ${width}x${height}, expected ${dims[0]}x${dims[1]}".clone())
+    }
+    .Ok(())
+}
+
+priv fn fe_validate_frame(frame: [u8], dims: [u32; 2], fmt: ba_commands.render.farm.FarmFrameFormat) -> Result<(), str> {
+    if frame.len() == 0u64 {
+        return .Err("render produced an empty frame".clone())
+    }
+    match fmt {
+        .Png => fe_validate_png(frame, dims),
+        .OpenExr => {
+            if !fe_bytes_eq_prefix(frame, fe_EXR_MAGIC) {
+                return .Err("render did not return an OpenEXR frame".clone())
+            }
+            match ba_commands.render_plan.checked_exr(frame, dims, false) {
+                .Ok(_) => .Ok(()),
+                .Err(e) => .Err(e),
+            }
+        },
+        .OpenExrMultilayer => {
+            if !fe_bytes_eq_prefix(frame, fe_EXR_MAGIC) {
+                return .Err("render did not return an OpenEXR frame".clone())
+            }
+            match ba_commands.render_plan.checked_exr(frame, dims, true) {
+                .Ok(_) => .Ok(()),
+                .Err(e) => .Err(e),
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Render backend / format helpers
+// ---------------------------------------------------------------------------
+
+priv fn fe_farm_unit_format(e: ba_commands.dom.NativeEngine, product: ba_farm.Product) -> ba_commands.render.farm.FarmFrameFormat {
+    if product == .Tile {
+        return .Png
+    }
+    match e.rna_get_value("scene.render.image_settings.file_format") {
+        .Ok(.Str { value }) => {
+            if value == "OPEN_EXR" {
+                return .OpenExr
+            }
+            if value == "OPEN_EXR_MULTILAYER" {
+                return .OpenExrMultilayer
+            }
+            .Png
+        },
+        _ => .Png,
+    }
+}
+
+priv fn fe_kernels_state_str(state: ba_commands.state.SessionState) -> str {
+    if state.metal_kernel_compile_ms > 0.0f64 {
+        return "ready".clone()
+    }
+    "none".clone()
+}
+
+priv fn fe_ensure_backend(
+    mut engine: ba_commands.dom.NativeEngine,
+    device: ba_farm.Device,
+    cfg: ba_protocol.BaConfig,
+) -> Result<(), str> needs { ba_commands.svc.core.CoreSvc } {
+    let requested = ba_farm.Device.to_str(device)
+    if device == .Cpu {
+        if engine.gpu_enabled() {
+            return .Err("a CPU recipe cannot run in a GPU-initialised child".clone())
+        }
+        let chosen = match ba_commands.render.core.activate_cycles_device(mut engine, cfg, .Some("CPU".clone())) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("cannot pin Cycles to the CPU: ${ba_protocol.CommandError.format(e)}".clone()),
+        }
+        if chosen != "CPU" {
+            return .Err("Cycles chose ${chosen} for a CPU recipe".clone())
+        }
+        return .Ok(())
+    }
+    if !engine.gpu_enabled() {
+        return .Err("a ${requested} recipe needs a GPU, but the child came up GPU-free".clone())
+    }
+    match engine.rna_set_str("scene.cycles.device", "GPU") {
+        .Ok(_) => {}
+        .Err(err) => return .Err(ba_commands.dom.ShimError.to_str(err)),
+    }
+    let chosen = match ba_commands.render.core.activate_cycles_device(mut engine, cfg, .Some(requested.clone())) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("cannot activate the ${requested} compute backend: ${ba_protocol.CommandError.format(e)}".clone()),
+    }
+    if chosen != requested {
+        return .Err("Cycles chose ${chosen} for a ${requested} recipe".clone())
+    }
+    if engine.cycles_device_active != requested {
+        return .Err("Cycles compute device is not ${requested}".clone())
+    }
+    let enabled = ba_commands.render.core.enabled_cycles_devices(engine)
+    if enabled.len() == 0u64 {
+        return .Err("Cycles has no enabled ${requested} device".clone())
+    }
+    match engine.rna_get_value("scene.cycles.device") {
+        .Ok(.Str { value }) => {
+            if value != "GPU" {
+                return .Err("scene.cycles.device is ${value}, but the recipe is ${requested}".clone())
+            }
+        },
+        _ => {}
+    }
+    .Ok(())
+}
+
+priv fn fe_fail_render(
+    error: ba_protocol.CommandError,
+    probe: bool,
+    device: ba_farm.Device,
+    kernels: str,
+) -> (i32, Vec<u8>, str) {
+    let message = std.text.lower(error.message.clone())
+    let has_backend = false
+    let backends: [str; 7] = ["gpu", "cuda", "optix", "hip", "metal", "oneapi", "cycles"]
+    let i: u64 = 0u64
+    while i < 7u64 {
+        if std.text.contains(message.clone(), backends[i].clone()) {
+            has_backend = true
+        }
+        i = i + 1u64
+    }
+    let kernel = kernels == "failed" || (std.text.contains(message.clone(), "kernel".clone()) && has_backend)
+    let failed = probe && device != .Cpu && error.code == ba_protocol.ErrorCode.BlenderError && kernel
+    let reason: u8 = if kernel {
+        fe_REASON_KERNELS
+    } else if error.code == ba_protocol.ErrorCode.InvalidState {
+        fe_REASON_RENDER_STATE
+    } else {
+        fe_REASON_CYCLES_RENDER
+    }
+    let watchdog = !probe
+        && device == .Metal
+        && ba_commands.render.metal_watchdog.is_metal_watchdog_error(error)
+    let code: i32 = if failed {
+        fe_RC_BACKEND_UNAVAILABLE
+    } else if watchdog {
+        fe_RC_METAL_WATCHDOG
+    } else if probe && device != .Cpu && reason == fe_REASON_KERNELS {
+        fe_RC_BACKEND_UNAVAILABLE
+    } else {
+        reason.to_i32()
+    }
+    let msg = "farm render failed: ${ba_protocol.CommandError.format(error)}"
+    fe_fail(code, msg)
+}
+
+// ---------------------------------------------------------------------------
+// Bundle parsing / linked scene helpers
+// ---------------------------------------------------------------------------
+
+priv fn fe_empty_sim_index() -> ba_commands.farm_abi.sim_bundle.SimIndex {
+    ba_commands.farm_abi.sim_bundle.SimIndex {
+        blend: 0u64,
+        fluid_tracks: Vec.new<ba_commands.farm_abi.sim_bundle.FluidTrack>(),
+        snow_chunks: Vec.new<ba_commands.farm_abi.sim_bundle.SnowChunk>(),
+        snow_tracks: Vec.new<ba_commands.farm_abi.sim_bundle.SnowTrack>(),
+        liquid01_tracks: Vec.new<ba_commands.farm_abi.sim_bundle.Liquid01Track>(),
+        actor_tracks: Vec.new<ba_commands.farm_abi.sim_bundle.ActorTrack>(),
+    }
+}
+
+priv fn fe_input_bundle(bytes: [u8]) -> Result<ba_commands.render_export.fluids.Bundle, str> {
+    let linked = ba_commands.farm_abi.linked_parse(bytes)?
+    let scene_len: u64 = match linked {
+        .Some(idx) => idx.scene_len,
+        .None => bytes.len(),
+    }
+    let scene = bytes[0u64..scene_len]
+    match ba_commands.render_export.fluids.Bundle.parse(scene) {
+        .Ok(.Some(b)) => {
+            b.raw = bytes.to_vec()
+            .Ok(b)
+        },
+        .Ok(.None) => {
+            let owned = bytes.to_vec()
+            .Ok(ba_commands.render_export.fluids.Bundle {
+                raw: move owned,
+                blend_end: scene_len,
+                sim: fe_empty_sim_index(),
+                has_sim: false,
+            })
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn fe_linked_extract(bytes: [u8], root: str) -> Result<(), str> needs { std.sys.Fs } {
+    let files = ba_commands.farm_abi.linked_extract_files(bytes)?
+    let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(root.clone())
+    match mk {
+        .Ok(_) => {}
+        .Err(e) => return .Err("Cannot extract linked scene bundle: ${fe_io_kind_msg(e.kind)}".clone()),
+    }
+    let i: u64 = 0u64
+    while i < files.len() {
+        let item = files.get_cloned(i)
+        i = i + 1u64
+        let pair = match item {
+            .Some(v) => v,
+            .None => return .Err("Cannot extract linked scene bundle: invalid linked file".clone()),
+        }
+        let name = pair.0.clone()
+        let data = pair.1
+        let dst = ba_commands.path.join(root.clone(), name)
+        match ba_commands.path.ensure_parent(dst.clone()) {
+            .Ok(_) => {}
+            .Err(_) => return .Err("Cannot extract linked scene bundle: invalid linked directory".clone()),
+        }
+        match ba_commands.path.write_bytes(dst.clone(), data.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => return .Err("Cannot extract linked scene bundle: ${fe_io_kind_msg(e.kind)}".clone()),
+        }
+    }
+    .Ok(())
+}
+
+priv fn fe_verify_reload(engine: ba_commands.dom.NativeEngine, objects: i32) -> Result<(), str> {
+    if objects <= 0i32 {
+        return .Err("empty scene".clone())
+    }
+    let keys: [str; 3] = ["scene.name", "scene.camera.name", "scene.camera.data.name"]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        match engine.rna_get_value(keys[i].clone()) {
+            .Ok(.Str { value }) => {
+                if value.len() == 0u64 {
+                    return .Err("missing scene or camera".clone())
+                }
+            },
+            .Ok(_) => return .Err("missing scene or camera".clone()),
+            .Err(e) => return .Err(ba_commands.dom.ShimError.to_str(e)),
+        }
+        i = i + 1u64
+    }
+    match engine.rna_get_value("scene.camera.type") {
+        .Ok(.Str { value }) => {
+            if value != "CAMERA" {
+                return .Err("invalid camera".clone())
+            }
+        },
+        .Ok(_) => return .Err("invalid camera".clone()),
+        .Err(e) => return .Err(ba_commands.dom.ShimError.to_str(e)),
+    }
+    .Ok(())
+}
+
+priv fn fe_bundle_recheck(
+    engine: ba_commands.dom.NativeEngine,
+    bundle: ba_commands.render_export.fluids.Bundle,
+    root: Option<str>,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
+    let names = Vec.new<str>()
+    if bundle.has_sim {
+        let sim = bundle.sim
+        let i: u64 = 0u64
+        while i < sim.fluid_tracks.len() {
+            let track = sim.fluid_tracks[i]
+            if track.layer == .Vdb {
+                names.push(track.name.clone())
+            }
+            i = i + 1u64
+        }
+    }
+    let required = match ba_commands.render_export.eligible_rooted(engine, root.clone(), names.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match root {
+        .Some(root_path) => {
+            let idx_opt = ba_commands.farm_abi.linked_parse(bundle.raw.view_of())?
+            let idx = match idx_opt {
+                .Some(v) => v,
+                .None => return .Err("missing_data".clone()),
+            }
+            let provided = std.BTreeSet.new<str>()
+            let i: u64 = 0u64
+            while i < idx.files.len() {
+                let entry = idx.files[i]
+                provided.insert(ba_commands.path.join(root_path.clone(), entry.name.clone()))
+                i = i + 1u64
+            }
+            if provided.len() != required.len() {
+                return .Err("missing_data".clone())
+            }
+            let j: u64 = 0u64
+            while j < required.len() {
+                if !provided.contains(required[j].clone()) {
+                    return .Err("missing_data".clone())
+                }
+                j = j + 1u64
+            }
+            let k: u64 = 0u64
+            while k < idx.files.len() {
+                let entry = idx.files[k]
+                let p = ba_commands.path.join(root_path.clone(), entry.name.clone())
+                if !ba_commands.path.is_file(p) {
+                    return .Err("missing_data".clone())
+                }
+                k = k + 1u64
+            }
+            .Ok(())
+        },
+        .None => .Ok(()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Render child state table
+// ---------------------------------------------------------------------------
+
+priv struct fe_ChildState {
+    pub device: ba_farm.Device
+    pub probe: bool
+    pub retain: bool
+    pub allow_reload: bool
+    pub output_dir: str
+    pub scratch_dir: str
+    pub engine: ba_commands.dom.NativeEngine
+    pub base: Option<ba_commands.render_export.fluids.Bundle>
+    pub slice: Option<ba_commands.render_export.fluids.Bundle>
+}
+
+priv struct fe_ChildTable {
+    pub next: u64
+    pub children: std.BTreeMap<u64, fe_ChildState>
+}
+
+priv fn fe_child_table_ready() needs { HostOs } {
+    if ba_host.slot_is_occupied(SLOT_RENDER_CHILDREN) {
+        return
+    }
+    let table = fe_ChildTable {
+        next: 1u64,
+        children: std.BTreeMap.new<u64, fe_ChildState>(),
+    }
+    let _ = ba_host.slot_put<fe_ChildTable>(SLOT_RENDER_CHILDREN, move table)
+}
+
+priv fn fe_child_init_apply(
+    mut table: fe_ChildTable,
+    device: ba_farm.Device,
+    flags: u8,
+    output_dir: str,
+) -> Result<(i32, Vec<u8>, str), str> needs { ba_commands.svc.host.CmdEnv } {
+    let probe = (flags & 1u8) != 0u8
+    let retain = (flags & 2u8) != 0u8
+    let allow_reload = (flags & 4u8) != 0u8
+    let gpu = device != .Cpu
+    let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(output_dir.clone())
+    match mk {
+        .Ok(_) => {}
+        .Err(e) => return .Err("cannot create render child output dir ${output_dir}: ${fe_io_kind_msg(e.kind)}".clone()),
+    }
+    let engine = match ba_commands.dom.NativeEngine.init_default(gpu) {
+        .Ok(e) => e,
+        .Err(error) => {
+            let emsg = ba_commands.dom.ShimError.to_str(error)
+            if probe && gpu {
+                return .Ok(fe_fail(fe_RC_BACKEND_UNAVAILABLE, "factory probe could not initialize the requested GPU: ${emsg}"))
+            }
+            return .Ok(fe_fail(fe_REASON_DEVICE_INIT.to_i32(), "Cannot initialize Blender on the requested device: ${emsg}"))
+        },
+    }
+    let handle = table.next
+    let next_v = std.u64.wrapping_add(handle, 1u64)
+    let next_safe = if next_v == 0u64 { 1u64 } else { next_v }
+    table.next = next_safe
+    if handle == 0u64 {
+        return .Err("render child handle counter overflow".clone())
+    }
+    let st = fe_ChildState {
+        device: device,
+        probe: probe,
+        retain: retain,
+        allow_reload: allow_reload,
+        output_dir: output_dir.clone(),
+        scratch_dir: "".clone(),
+        engine: move engine,
+        base: .None,
+        slice: .None,
+    }
+    table.children.insert(handle, move st)
+    let out = Vec.new<u8>()
+    out.push_u64_le(handle)
+    .Ok((0i32, out, "".clone()))
+}
+
+priv fn fe_child_open_probe_state(mut state: fe_ChildState) -> (i32, Vec<u8>, str)
+    needs { ba_commands.svc.host.CmdEnv } {
+    let gpu = state.device != .Cpu
+    let cfg = ba_protocol.BaConfig.default()
+    let spec = ba_commands.dom.ResetSpec { width: 64i32, height: 64i32, samples: 1i32, fps: 24i32, factory: true }
+    match state.engine.reset(spec) {
+        .Ok(_) => {}
+        .Err(error) => {
+            let emsg = ba_commands.dom.ShimError.to_str(error)
+            return fe_fail(fe_REASON_DEVICE_INIT.to_i32(), "factory probe scene reset failed: ${emsg}")
+        },
+    }
+    match state.engine.rna_set_str("scene.render.engine", "CYCLES") {
+        .Ok(_) => {}
+        .Err(error) => {
+            let emsg = ba_commands.dom.ShimError.to_str(error)
+            return fe_fail(fe_REASON_DEVICE_INIT.to_i32(), "factory probe scene setup failed: ${emsg}")
+        },
+    }
+    match state.engine.rna_set_str("scene.cycles.device", if gpu { "GPU" } else { "CPU" }) {
+        .Ok(_) => {}
+        .Err(error) => {
+            let emsg = ba_commands.dom.ShimError.to_str(error)
+            return fe_fail(fe_REASON_DEVICE_INIT.to_i32(), "factory probe scene setup failed: ${emsg}")
+        },
+    }
+    match fe_ensure_backend(mut state.engine, state.device, cfg) {
+        .Ok(_) => (0i32, Vec.new<u8>(), "".clone()),
+        .Err(msg) => {
+            let code = if state.probe && gpu {
+                fe_RC_BACKEND_UNAVAILABLE
+            } else {
+                fe_REASON_DEVICE_ACTIVATION.to_i32()
+            }
+            fe_fail(code, "factory probe cannot activate the requested backend: ${msg}")
+        },
+    }
+}
+
+priv fn fe_child_open_probe_apply(mut table: fe_ChildTable, handle: u64) -> Result<(i32, Vec<u8>, str), str>
+    needs { ba_commands.svc.host.CmdEnv } {
+    let item = table.children.remove(handle)
+    let state = match item {
+        .Some(s) => s,
+        .None => return .Err("unknown render child handle ${handle}".clone()),
+    }
+    let result = fe_child_open_probe_state(mut state)
+    table.children.insert(handle, move state)
+    .Ok(result)
+}
+
+priv fn fe_child_open_scene_state(
+    mut state: fe_ChildState,
+    reload: bool,
+    input_path: str,
+    scratch_dir: str,
+    slice_path: str,
+    slice_gen: u64,
+) -> (i32, Vec<u8>, str) needs { ba_commands.svc.host.CmdEnv } {
+    let reload_forbidden = if std.os.macos() {
+        reload && (state.device != .Metal || state.probe)
+    } else {
+        reload
+    }
+    if reload_forbidden {
+        return fe_fail(-1i32, "scene reload is only supported for retained Metal non-probe children".clone())
+    }
+    if reload {
+        state.base = .None
+        state.slice = .None
+    }
+    let bytes = match ba_commands.path.read_bytes(input_path.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return fe_fail(fe_REASON_SCENE_INPUT.to_i32(), "Cannot read or digest the sealed scene bundle: opening ${input_path}: ${fe_io_kind_msg(e.kind)}"),
+    }
+    let bundle = match fe_input_bundle(bytes.view_of()) {
+        .Ok(b) => b,
+        .Err(e) => return fe_fail(fe_REASON_SCENE_INPUT.to_i32(), "Cannot read or digest the sealed scene bundle: ${e}"),
+    }
+    let idx_res = ba_commands.farm_abi.linked_parse(bundle.raw.view_of())
+    let idx_opt = match idx_res {
+        .Ok(v) => v,
+        .Err(e) => return fe_fail(fe_REASON_SCENE_INPUT.to_i32(), "invalid linked scene index: ${e}"),
+    }
+    let root_opt: Option<str> = .None
+    let objects: i32 = 0i32
+    match idx_opt {
+        .Some(idx) => {
+            let root: str = ""
+            if !std.os.windows() {
+                let parent_opt = ba_commands.path.parent(input_path.clone())
+                let parent = match parent_opt {
+                    .Some(p) => p,
+                    .None => return fe_fail(fe_REASON_SCENE_OPEN.to_i32(), "missing sandbox input directory for linked scene".clone()),
+                }
+                root = ba_commands.path.join(parent, "linked")
+            } else {
+                let r = ba_commands.path.join(state.output_dir.clone(), "linked")
+                match fe_linked_extract(bundle.raw.view_of(), r.clone()) {
+                    .Ok(_) => {}
+                    .Err(e) => return fe_fail(fe_REASON_SCENE_OPEN.to_i32(), "Cannot extract linked scene bundle: ${e}"),
+                }
+                root = r
+            }
+            let scene_path = ba_commands.path.join(root.clone(), idx.scene.clone())
+            match state.engine.file_open(scene_path) {
+                .Ok(count) => { objects = count }
+                .Err(error) => {
+                    let emsg = ba_commands.dom.ShimError.to_str(error)
+                    return fe_fail(fe_REASON_SCENE_OPEN.to_i32(), "Cannot open the sealed scene: ${emsg}")
+                },
+            }
+            root_opt = .Some(root)
+        },
+        .None => {
+            match state.engine.file_open_copy_with_home(input_path.clone(), .None) {
+                .Ok(count) => { objects = count }
+                .Err(error) => {
+                    let emsg = ba_commands.dom.ShimError.to_str(error)
+                    return fe_fail(fe_REASON_SCENE_OPEN.to_i32(), "Cannot open the sealed scene: ${emsg}")
+                },
+            }
+        },
+    }
+    match fe_bundle_recheck(state.engine, bundle, root_opt.clone()) {
+        .Ok(_) => {}
+        .Err(e) => return fe_fail(fe_REASON_SCENE_INELIGIBLE.to_i32(), "Reopened scene is not eligible for remote rendering: ${e}"),
+    }
+    match fe_verify_reload(state.engine, objects) {
+        .Ok(_) => {}
+        .Err(e) => return fe_fail(fe_REASON_SCENE_OPEN.to_i32(), "Cannot open the sealed scene: ${e}"),
+    }
+    let cfg = ba_protocol.BaConfig.default()
+    match fe_ensure_backend(mut state.engine, state.device, cfg) {
+        .Ok(_) => {}
+        .Err(msg) => {
+            let code = if state.probe && state.device != .Cpu {
+                fe_RC_BACKEND_UNAVAILABLE
+            } else {
+                fe_REASON_DEVICE_ACTIVATION.to_i32()
+            }
+            return fe_fail(code, "cannot activate the requested render backend: ${msg}")
+        },
+    }
+    state.scratch_dir = scratch_dir.clone()
+    state.base = .Some(move bundle)
+    state.slice = .None
+    if !state.probe && slice_gen != 0u64 {
+        let slice_file: str = if slice_path.len() == 0u64 {
+            match ba_commands.path.parent(input_path.clone()) {
+                .Some(p) => ba_commands.path.join(p, "sim_slice.basim"),
+                .None => "sim_slice.basim".clone(),
+            }
+        } else {
+            slice_path.clone()
+        }
+        let sbytes = match ba_commands.path.read_bytes(slice_file.clone()) {
+            .Ok(v) => v,
+            .Err(e) => return fe_fail(fe_REASON_SCENE_INPUT.to_i32(), "Cannot read or digest the sim slice bundle: opening ${slice_file}: ${fe_io_kind_msg(e.kind)}"),
+        }
+        match fe_input_bundle(sbytes.view_of()) {
+            .Ok(slice) => { state.slice = .Some(move slice) }
+            .Err(e) => return fe_fail(fe_REASON_SCENE_INPUT.to_i32(), "Cannot read or digest the sim slice bundle: ${e}"),
+        }
+    }
+    (0i32, Vec.new<u8>(), "".clone())
+}
+
+priv fn fe_child_open_scene_apply(
+    mut table: fe_ChildTable,
+    handle: u64,
+    reload: bool,
+    input_path: str,
+    scratch_dir: str,
+    slice_path: str,
+    slice_gen: u64,
+) -> Result<(i32, Vec<u8>, str), str> needs { ba_commands.svc.host.CmdEnv } {
+    let item = table.children.remove(handle)
+    let state = match item {
+        .Some(s) => s,
+        .None => return .Err("unknown render child handle ${handle}".clone()),
+    }
+    let result = fe_child_open_scene_state(mut state, reload, input_path, scratch_dir, slice_path, slice_gen)
+    table.children.insert(handle, move state)
+    .Ok(result)
+}
+
+priv fn fe_bind_for_unit(
+    mut state: fe_ChildState,
+    frame: i32,
+    slice_gen: u64,
+) -> Result<Option<ba_commands.render_export.fluids.BoundFrame>, str>
+    needs { std.sys.Process, std.sys.Fs } {
+    if slice_gen != 0u64 {
+        if state.slice is .Some(slice) {
+            match ba_commands.render_export.fluids.Bundle.bind_frame(slice, mut state.engine, frame) {
+                .Ok(bf) => return .Ok(.Some(bf)),
+                .Err(e) => return .Err(ba_protocol.CommandError.format(e)),
+            }
+        }
+    }
+    if state.base is .Some(base) {
+        match ba_commands.render_export.fluids.Bundle.bind_frame(base, mut state.engine, frame) {
+            .Ok(bf) => return .Ok(.Some(bf)),
+            .Err(e) => return .Err(ba_protocol.CommandError.format(e)),
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn fe_render_ctx_attempt(
+    mut ctx: ba_commands.state.CommandContext,
+    recipe: ba_farm.Recipe,
+    unit: ba_farm.Unit,
+    fmt: ba_commands.render.farm.FarmFrameFormat,
+    metal: bool,
+) -> (Result<Vec<u8>, ba_protocol.CommandError>, str)
+    needs { ba_commands.svc.host.CmdEnv } {
+    let no_bundle: Option<ba_commands.render_export.fluids.Bundle> = .None
+    let first = ba_commands.render.farm.render_farm_unit(mut ctx, recipe, unit, fmt, no_bundle)
+    let final_res: Result<(Vec<u8>, std.json.Value), ba_protocol.CommandError> = match first {
+        .Err(e) => {
+            if metal
+                && e.code == ba_protocol.ErrorCode.BlenderError
+                && ba_commands.render.core.is_cold_metal_error(e.message.clone())
+                && !ba_commands.svc.host.JobSvc.is_cancelled()
+            {
+                std.sys.Stdio.eprintln("[baku] ${std.text.trim(e.message.clone())}; retrying Cycles Metal render once")
+                let no_bundle2: Option<ba_commands.render_export.fluids.Bundle> = .None
+                ba_commands.render.farm.render_farm_unit(mut ctx, recipe, unit, fmt, no_bundle2)
+            } else {
+                .Err(e)
+            }
+        },
+        .Ok(v) => .Ok(v),
+    }
+    let kernels = fe_kernels_state_str(ctx.state)
+    match final_res {
+        .Ok(pair) => (.Ok(pair.0), kernels),
+        .Err(e) => (.Err(e), kernels),
+    }
+}
+
+priv fn fe_write_frame_file(path: str, bytes: [u8]) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .Truncate)
+    let fd = match fd_res {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e),
+    }
+    let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes)
+    match wr {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(e)
+        },
+    }
+    let sy: Result<(), std.sys.IoError> = try std.sys.Fs.sync(fd, .Stable)
+    std.sys.Fs.close_quiet(move fd)
+    sy
+}
+
+priv fn fe_child_render_unit_state(
+    mut state: fe_ChildState,
+    recipe: ba_farm.Recipe,
+    unit: ba_farm.Unit,
+    slice_gen: u64,
+    tile_cap: Option<i32>,
+) -> (i32, Vec<u8>, str) needs { ba_commands.svc.host.CmdEnv } {
+    let gpu = recipe.device != .Cpu
+    let probe = state.probe
+    let started_us = fe_ts_us()
+    let bound_opt = match fe_bind_for_unit(mut state, unit.frame, slice_gen) {
+        .Ok(b) => b,
+        .Err(msg) => return fe_fail(fe_REASON_FRAME_ASSETS.to_i32(), "Cannot bind or restore frame assets: ${msg}"),
+    }
+    let expected_format = fe_farm_unit_format(state.engine, recipe.product)
+    let scratch = state.scratch_dir.clone()
+    let fresh_state = ba_commands.state.SessionState.new_in_path("render-child", scratch.clone(), 0u64)
+    let cfg = ba_protocol.BaConfig.default()
+    let specs = ba_commands.spec_abi.SpecRegistry.load_all()
+    let handlers = ba_commands.HandlerRegistry.new()
+    let names = ba_commands.HandlerRegistry.names(handlers)
+    let eng_move = move state.engine
+    let ctx = ba_commands.state.CommandContext.new(move eng_move, move fresh_state, move cfg, move specs, move names)
+    let render_pair = ba_commands.render.metal_watchdog.with_tile_cap(tile_cap, | | -> (Result<Vec<u8>, ba_protocol.CommandError>, str) {
+        fe_render_ctx_attempt(mut ctx, recipe, unit, expected_format, recipe.device == .Metal)
+    })
+    let ba_commands.state.CommandContext { engine: eng_back, state: ctx_state, config: _ctx_cfg, registry: _ctx_reg, registered_commands: _ctx_names } = move ctx
+    state.engine = move eng_back
+    let res_pair = render_pair
+    let res = res_pair.0
+    let kernels = res_pair.1
+    let unbind_err: Option<ba_protocol.CommandError> = .None
+    match bound_opt {
+        .Some(bf) => {
+            match ba_commands.render_export.fluids.BoundFrame.unbind(bf, mut state.engine) {
+                .Ok(_) => {}
+                .Err(e) => { unbind_err = .Some(e) }
+            }
+        },
+        .None => {}
+    }
+    let frame_bytes: Vec<u8> = match res {
+        .Ok(bytes) => bytes,
+        .Err(error) => return fe_fail_render(error, probe, recipe.device, kernels),
+    }
+    match unbind_err {
+        .Some(e) => return fe_fail(fe_REASON_FRAME_ASSETS.to_i32(), "Cannot bind or restore frame assets: ${ba_protocol.CommandError.format(e)}"),
+        .None => {}
+    }
+    if gpu && kernels != "none" && kernels != "ready" {
+        let code = if probe && gpu {
+            fe_RC_BACKEND_UNAVAILABLE
+        } else {
+            fe_REASON_KERNELS.to_i32()
+        }
+        return fe_fail(code, "Cycles kernels failed or are not ready".clone())
+    }
+    let dims_t = match recipe.dimensions() {
+        .Some(d) => d,
+        .None => return fe_fail(fe_REASON_RENDER_STATE.to_i32(), "The farm recipe is not renderable".clone()),
+    }
+    let dims: [u32; 2] = [dims_t.0, dims_t.1]
+    match fe_validate_frame(frame_bytes.view_of(), dims, expected_format) {
+        .Ok(_) => {}
+        .Err(e) => return fe_fail(fe_REASON_FRAME_OUTPUT.to_i32(), "Cannot validate or write the rendered frame: ${e}"),
+    }
+    let frame_path = ba_commands.path.join(state.output_dir.clone(), "frame.png")
+    match fe_write_frame_file(frame_path.clone(), frame_bytes.view_of()) {
+        .Ok(_) => {}
+        .Err(e) => return fe_fail(fe_REASON_FRAME_OUTPUT.to_i32(), "Cannot validate or write the rendered frame: ${fe_io_kind_msg(e.kind)}"),
+    }
+    let ended_us = fe_ts_us()
+    let out = Vec.with_capacity<u8>(33u64)
+    out.push_u64_le(started_us)
+    out.push_u64_le(ended_us)
+    let tag: u8 = match expected_format {
+        .Png => 1u8,
+        .OpenExr => 2u8,
+        .OpenExrMultilayer => 3u8,
+    }
+    out.push_byte(tag)
+    out.push_u32_le(dims[0])
+    out.push_u32_le(dims[1])
+    out.push_u64_le(frame_bytes.len())
+    let _ = ctx_state
+    (0i32, out, "".clone())
+}
+
+priv fn fe_child_render_unit_apply(
+    mut table: fe_ChildTable,
+    handle: u64,
+    recipe: ba_farm.Recipe,
+    unit: ba_farm.Unit,
+    slice_gen: u64,
+    tile_cap: Option<i32>,
+) -> Result<(i32, Vec<u8>, str), str> needs { ba_commands.svc.host.CmdEnv } {
+    let item = table.children.remove(handle)
+    let state = match item {
+        .Some(s) => s,
+        .None => return .Err("unknown render child handle ${handle}".clone()),
+    }
+    let result = fe_child_render_unit_state(mut state, recipe, unit, slice_gen, tile_cap)
+    table.children.insert(handle, move state)
+    .Ok(result)
+}
+
+priv fn fe_child_free_apply(mut table: fe_ChildTable, handle: u64) -> (i32, Vec<u8>, str) {
+    let item = table.children.remove(handle)
+    match item {
+        .Some(_) => (0i32, Vec.new<u8>(), "".clone()),
+        .None => fe_fail(-1i32, "unknown render child handle ${handle}".clone()),
+    }
+}
+
+priv fn fe_render_child_dispatch(payload: [u8]) -> Result<(i32, Vec<u8>, str), str>
+    needs { HostOs, ba_commands.svc.host.CmdEnv } {
+    let sub_pair = fe_read_u8(payload, 0u64, "render child subopcode")?
+    let sub = sub_pair.0
+    let pos = sub_pair.1
+    if sub == fe_RC_INIT {
+        let dpair = fe_read_u8(payload, pos, "device")?
+        pos = dpair.1
+        let device = fe_decode_device(dpair.0)?
+        let fpair = fe_read_u8(payload, pos, "flags")?
+        pos = fpair.1
+        let flags_out = fe_read_str(payload, pos, "output_dir")?
+        let output_dir = flags_out.0
+        pos = flags_out.1
+        if pos != payload.len() {
+            return .Err("trailing bytes after render child init payload".clone())
+        }
+        if output_dir.len() == 0u64 {
+            return .Err("render child init requires a non-empty output_dir".clone())
+        }
+        fe_child_table_ready()
+        let h = ba_host.slot_with<fe_ChildTable, Result<(i32, Vec<u8>, str), str>>(SLOT_RENDER_CHILDREN, |mut table: fe_ChildTable| -> Result<(i32, Vec<u8>, str), str> {
+            fe_child_init_apply(mut table, device, fpair.0, output_dir)
+        })
+        return match h {
+            .Ok(inner) => inner,
+            .Err(e) => .Err(e),
+        }
+    }
+    if sub == fe_RC_OPEN_PROBE {
+        let hpair = fe_read_u64(payload, pos)?
+        let handle = hpair.0
+        pos = hpair.1
+        if pos != payload.len() {
+            return .Err("trailing bytes after render child open_probe payload".clone())
+        }
+        fe_child_table_ready()
+        let h = ba_host.slot_with<fe_ChildTable, Result<(i32, Vec<u8>, str), str>>(SLOT_RENDER_CHILDREN, |mut table: fe_ChildTable| -> Result<(i32, Vec<u8>, str), str> {
+            fe_child_open_probe_apply(mut table, handle)
+        })
+        return match h {
+            .Ok(inner) => inner,
+            .Err(e) => .Err(e),
+        }
+    }
+    if sub == fe_RC_OPEN_SCENE {
+        let hpair = fe_read_u64(payload, pos)?
+        let handle = hpair.0
+        pos = hpair.1
+        let rpair = fe_read_bool(payload, pos, "reload")?
+        let reload = rpair.0
+        pos = rpair.1
+        let ipair = fe_read_str(payload, pos, "input_path")?
+        let input_path = ipair.0
+        pos = ipair.1
+        let spair = fe_read_str(payload, pos, "scratch_dir")?
+        let scratch_dir = spair.0
+        pos = spair.1
+        let slpair = fe_read_str(payload, pos, "slice_path")?
+        let slice_path = slpair.0
+        pos = slpair.1
+        let gpair = fe_read_u64(payload, pos)?
+        let slice_gen = gpair.0
+        pos = gpair.1
+        if pos != payload.len() {
+            return .Err("trailing bytes after render child open_scene payload".clone())
+        }
+        if input_path.len() == 0u64 {
+            return .Err("render child open_scene requires a non-empty input_path".clone())
+        }
+        fe_child_table_ready()
+        let h = ba_host.slot_with<fe_ChildTable, Result<(i32, Vec<u8>, str), str>>(SLOT_RENDER_CHILDREN, |mut table: fe_ChildTable| -> Result<(i32, Vec<u8>, str), str> {
+            fe_child_open_scene_apply(mut table, handle, reload, input_path, scratch_dir, slice_path, slice_gen)
+        })
+        return match h {
+            .Ok(inner) => inner,
+            .Err(e) => .Err(e),
+        }
+    }
+    if sub == fe_RC_RENDER_UNIT {
+        let hpair = fe_read_u64(payload, pos)?
+        let handle = hpair.0
+        pos = hpair.1
+        let gpair = fe_read_u64(payload, pos)?
+        let slice_gen = gpair.0
+        pos = gpair.1
+        let tpair = fe_read_bool(payload, pos, "has_tile_cap")?
+        let has_tile_cap = tpair.0
+        pos = tpair.1
+        let tile_cap: Option<i32> = .None
+        if has_tile_cap {
+            if pos > payload.len() || payload.len() - pos < 4u64 {
+                return .Err("truncated tile_cap field in render child payload".clone())
+            }
+            let cap = std.bytes.load_i32_le(payload, pos)
+            pos = pos + 4u64
+            tile_cap = .Some(cap)
+        }
+        if pos > payload.len() || payload.len() - pos < 30u64 {
+            return .Err("truncated recipe/unit fields in render child payload".clone())
+        }
+        let product = fe_decode_product(payload[pos])?
+        let device = fe_decode_device(payload[pos + 1u64])?
+        let width = std.bytes.load_u32_le(payload, pos + 2u64)
+        let height = std.bytes.load_u32_le(payload, pos + 6u64)
+        let percentage = std.bytes.load_u32_le(payload, pos + 10u64)
+        let samples = std.bytes.load_u32_le(payload, pos + 14u64)
+        let ordinal = std.bytes.load_u32_le(payload, pos + 18u64)
+        let frame = std.bytes.load_i32_le(payload, pos + 22u64)
+        let recipe_index = std.bytes.load_u32_le(payload, pos + 26u64)
+        if payload.len() - pos != 30u64 {
+            return .Err("trailing bytes after render child recipe/unit fields".clone())
+        }
+        let recipe = ba_farm.Recipe {
+            product: product,
+            device: device,
+            width: width,
+            height: height,
+            percentage: percentage,
+            samples: samples,
+        }
+        let unit = ba_farm.Unit {
+            ordinal: ordinal,
+            frame: frame,
+            recipe_index: recipe_index,
+        }
+        fe_child_table_ready()
+        let h = ba_host.slot_with<fe_ChildTable, Result<(i32, Vec<u8>, str), str>>(SLOT_RENDER_CHILDREN, |mut table: fe_ChildTable| -> Result<(i32, Vec<u8>, str), str> {
+            fe_child_render_unit_apply(mut table, handle, recipe, unit, slice_gen, tile_cap)
+        })
+        return match h {
+            .Ok(inner) => inner,
+            .Err(e) => .Err(e),
+        }
+    }
+    if sub == fe_RC_FREE {
+        let hpair = fe_read_u64(payload, pos)?
+        let handle = hpair.0
+        pos = hpair.1
+        if pos != payload.len() {
+            return .Err("trailing bytes after render child free payload".clone())
+        }
+        fe_child_table_ready()
+        let h = ba_host.slot_with<fe_ChildTable, (i32, Vec<u8>, str)>(SLOT_RENDER_CHILDREN, |mut table: fe_ChildTable| -> (i32, Vec<u8>, str) {
+            fe_child_free_apply(mut table, handle)
+        })
+        return match h {
+            .Ok(inner) => .Ok(inner),
+            .Err(e) => .Err(e),
+        }
+    }
+    .Err("unknown render child subopcode ${sub}".clone())
+}
+
+// ---------------------------------------------------------------------------
+// Remote-run worker state table
+// ---------------------------------------------------------------------------
+
+priv struct fe_RemoteState {
+    pub engine: ba_commands.dom.NativeEngine
+    pub session_state: ba_commands.state.SessionState
+    pub config: ba_protocol.BaConfig
+    pub specs: ba_commands.spec_abi.SpecRegistry
+    pub names: Vec<str>
+    pub project_root: str
+    pub runtime_root: Option<str>
+}
+
+priv struct fe_RemoteTable {
+    pub next: u64
+    pub runs: std.BTreeMap<u64, fe_RemoteState>
+}
+
+priv fn fe_remote_table_ready() needs { HostOs } {
+    if ba_host.slot_is_occupied(SLOT_REMOTE_RUN_CHILDREN) {
+        return
+    }
+    let table = fe_RemoteTable {
+        next: 1u64,
+        runs: std.BTreeMap.new<u64, fe_RemoteState>(),
+    }
+    let _ = ba_host.slot_put<fe_RemoteTable>(SLOT_REMOTE_RUN_CHILDREN, move table)
+}
+
+priv fn fe_remote_init_apply(
+    mut table: fe_RemoteTable,
+    device: ba_farm.Device,
+    session_id: str,
+    workspace_root: str,
+    runtime_root: str,
+) -> Result<(i32, Vec<u8>, str), str> needs { ba_commands.svc.host.CmdEnv } {
+    let workspace = workspace_root.clone()
+    let project_root = ba_commands.path.join(workspace.clone(), "project")
+    let scratch_root = ba_commands.path.join(workspace.clone(), "scratch")
+    let mk1: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(project_root.clone())
+    match mk1 {
+        .Ok(_) => {}
+        .Err(e) => return .Err("creating remote-run project dir: ${fe_io_kind_msg(e.kind)}".clone()),
+    }
+    let mk2: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(scratch_root.clone())
+    match mk2 {
+        .Ok(_) => {}
+        .Err(e) => return .Err("creating remote-run scratch dir: ${fe_io_kind_msg(e.kind)}".clone()),
+    }
+    let pid = std.sys.Process.pid().to_u64()
+    let leaf = ba_commands.path.join(scratch_root.clone(), "p-${pid}")
+    let owned = match ba_commands.engine_os.OwnedDir.create(leaf) {
+        .Ok(d) => d,
+        .Err(e) => return .Err("creating remote-run scratch dir: ${e}".clone()),
+    }
+    let gpu = device != .Cpu
+    let engine = match ba_commands.dom.NativeEngine.init_default(gpu) {
+        .Ok(e) => e,
+        .Err(error) => {
+            let emsg = ba_commands.dom.ShimError.to_str(error)
+            return .Err("remote-run engine init failed: ${emsg}".clone())
+        },
+    }
+    let cfg = ba_protocol.BaConfig.default()
+    let state = ba_commands.state.SessionState.in_dir(session_id.clone(), move owned)
+    let handlers = ba_commands.HandlerRegistry.new()
+    let names = ba_commands.HandlerRegistry.names(handlers)
+    let specs = ba_commands.spec_abi.SpecRegistry.load_all()
+    let handle = table.next
+    let next_v = std.u64.wrapping_add(handle, 1u64)
+    let next_safe = if next_v == 0u64 { 1u64 } else { next_v }
+    table.next = next_safe
+    if handle == 0u64 {
+        return .Err("remote run handle counter overflow".clone())
+    }
+    let rr = fe_RemoteState {
+        engine: move engine,
+        session_state: move state,
+        config: move cfg,
+        specs: move specs,
+        names: move names,
+        project_root: move project_root,
+        runtime_root: if runtime_root.len() == 0u64 { .None } else { .Some(runtime_root.clone()) },
+    }
+    table.runs.insert(handle, move rr)
+    let out = Vec.new<u8>()
+    out.push_u64_le(handle)
+    .Ok((0i32, out, "".clone()))
+}
+
+priv fn fe_encode_child_body(resp: ba_commands.farm_abi.remote_run.RemoteRunChildResp) -> Result<Vec<u8>, str> {
+    let frame = match ba_commands.farm_abi.remote_run.encode_child_frame(resp) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e),
+    }
+    let hdr_len = ba_commands.farm_abi.remote_run.CHILD_HEADER_LEN
+    if frame.len() < hdr_len {
+        return .Err("BRRC0001 response frame shorter than its header".clone())
+    }
+    .Ok(frame[hdr_len..frame.len()].to_vec())
+}
+
+priv fn fe_encode_child_error(err: ba_commands.farm_abi.remote_run.RemoteRunErr) -> Result<Vec<u8>, str> {
+    let resp = ba_commands.farm_abi.remote_run.RemoteRunChildResp.Error { err: err.clone() }
+    fe_encode_child_body(resp)
+}
+
+priv fn fe_remote_exec_body(
+    mut rs: fe_RemoteState,
+    bundle_path: str,
+    out_scene_path: str,
+    progress_cb: u64,
+    progress_ctx: u64,
+) -> Result<Vec<u8>, str> needs { ba_commands.svc.host.CmdEnv } {
+    let _ = progress_cb
+    let _ = progress_ctx
+    let unpacked = ba_commands.farm_abi.remote_run.unpack_input_bundle(bundle_path.clone(), rs.project_root.clone())
+    let spec = match unpacked {
+        .Ok(v) => v,
+        .Err(error) => {
+            let msg = "failed to unpack remote-run input bundle: ${error}"
+            let err_body = ba_commands.farm_abi.remote_run.RemoteRunErr {
+                error_code: "IO_ERROR".clone(),
+                message: msg,
+                hint: "Verify input bundle integrity and retry.".clone(),
+                stdout: "".clone(),
+            }
+            return fe_encode_child_error(err_body)
+        },
+    }
+    let eng_move = move rs.engine
+    let st_move = move rs.session_state
+    let cfg_move = move rs.config
+    let specs_move = move rs.specs
+    let names_move = move rs.names
+    let ctx = ba_commands.state.CommandContext.new(move eng_move, move st_move, move cfg_move, move specs_move, move names_move)
+    let result = ba_commands.handlers.remote_run.execute_remote_run_local(mut ctx, spec, rs.project_root.clone(), out_scene_path.clone())
+    let ba_commands.state.CommandContext { engine: eng_back, state: st_back, config: cfg_back, registry: specs_back, registered_commands: names_back } = move ctx
+    rs.engine = move eng_back
+    rs.session_state = move st_back
+    rs.config = move cfg_back
+    rs.specs = move specs_back
+    rs.names = move names_back
+    match result {
+        .Ok(outcome) => {
+            match outcome {
+                .Ok { ok } => {
+                    let ba_farm.RemoteRunOk { pin: pin, stdout: stdout, artifact_hash: artifact_hash, cache_hit: cache_hit, compile_ms: compile_ms, exec_ms: exec_ms, pack_ms: pack_ms, qa_summary: qa_summary } = move ok
+                    let meta = move pin.meta
+                    let resp = ba_commands.farm_abi.remote_run.RemoteRunChildResp.Done {
+                        meta: move meta,
+                        stdout: move stdout,
+                        artifact_hash: move artifact_hash,
+                        cache_hit: cache_hit,
+                        compile_ms: compile_ms,
+                        exec_ms: exec_ms,
+                        pack_ms: pack_ms,
+                        qa_summary: move qa_summary,
+                    }
+                    fe_encode_child_body(resp)
+                },
+                .Err { err } => fe_encode_child_error(err),
+            }
+        },
+        .Err(err) => {
+            let details_opt = err.details.clone()
+            let stdout = match details_opt.clone() {
+                .Some(d) => match ba_commands.jv.str_at(d, "stdout") {
+                    .Some(s) => s.clone(),
+                    .None => "".clone(),
+                },
+                .None => "".clone(),
+            }
+            let blood_code: Option<str> = match details_opt {
+                .Some(d) => ba_commands.jv.str_at(d, "blood_code"),
+                .None => Option<str>.None,
+            }
+            let code = match blood_code {
+                .Some(c) => c.clone(),
+                .None => ba_protocol.ErrorCode.as_str(err.code),
+            }
+            let msg = err.message.clone()
+            let err_body = ba_commands.farm_abi.remote_run.RemoteRunErr {
+                error_code: code,
+                message: msg,
+                hint: match err.fix_hint {
+                    .Some(h) => h.clone(),
+                    .None => "".clone(),
+                },
+                stdout: stdout,
+            }
+            fe_encode_child_error(err_body)
+        },
+    }
+}
+
+priv fn fe_remote_exec_apply(
+    mut table: fe_RemoteTable,
+    handle: u64,
+    bundle_path: str,
+    out_scene_path: str,
+    progress_cb: u64,
+    progress_ctx: u64,
+) -> Result<(i32, Vec<u8>, str), str> needs { ba_commands.svc.host.CmdEnv } {
+    let item = table.runs.remove(handle)
+    let rs = match item {
+        .Some(s) => s,
+        .None => return .Err("unknown remote run handle ${handle}".clone()),
+    }
+    let body_res = fe_remote_exec_body(mut rs, bundle_path, out_scene_path, progress_cb, progress_ctx)
+    table.runs.insert(handle, move rs)
+    match body_res {
+        .Ok(body) => .Ok((0i32, body, "".clone())),
+        .Err(msg) => .Ok(fe_fail(-1i32, msg)),
+    }
+}
+
+priv fn fe_remote_free_apply(mut table: fe_RemoteTable, handle: u64) -> (i32, Vec<u8>, str) {
+    let item = table.runs.remove(handle)
+    match item {
+        .Some(_) => (0i32, Vec.new<u8>(), "".clone()),
+        .None => fe_fail(-1i32, "unknown remote run handle ${handle}".clone()),
+    }
+}
+
+priv fn fe_remote_run_dispatch(payload: [u8]) -> Result<(i32, Vec<u8>, str), str>
+    needs { HostOs, ba_commands.svc.host.CmdEnv } {
+    let sub_pair = fe_read_u8(payload, 0u64, "remote run subopcode")?
+    let sub = sub_pair.0
+    let pos = sub_pair.1
+    if sub == fe_RR_INIT {
+        let dpair = fe_read_u8(payload, pos, "device")?
+        pos = dpair.1
+        let device = fe_decode_device(dpair.0)?
+        let spair = fe_read_str(payload, pos, "session_id")?
+        let session_id = spair.0
+        pos = spair.1
+        let wpair = fe_read_str(payload, pos, "workspace_root")?
+        let workspace_root = wpair.0
+        pos = wpair.1
+        let rpair = fe_read_str(payload, pos, "runtime_root")?
+        let runtime_root = rpair.0
+        pos = rpair.1
+        if pos != payload.len() {
+            return .Err("trailing bytes after remote run init payload".clone())
+        }
+        if workspace_root.len() == 0u64 {
+            return .Err("remote run init requires a non-empty workspace_root".clone())
+        }
+        fe_remote_table_ready()
+        let h = ba_host.slot_with<fe_RemoteTable, Result<(i32, Vec<u8>, str), str>>(SLOT_REMOTE_RUN_CHILDREN, |mut table: fe_RemoteTable| -> Result<(i32, Vec<u8>, str), str> {
+            fe_remote_init_apply(mut table, device, session_id, workspace_root, runtime_root)
+        })
+        return match h {
+            .Ok(inner) => inner,
+            .Err(e) => .Err(e),
+        }
+    }
+    if sub == fe_RR_EXEC {
+        let hpair = fe_read_u64(payload, pos)?
+        let handle = hpair.0
+        pos = hpair.1
+        let bpair = fe_read_str(payload, pos, "bundle_path")?
+        let bundle_path = bpair.0
+        pos = bpair.1
+        let opair = fe_read_str(payload, pos, "out_scene_path")?
+        let out_scene_path = opair.0
+        pos = opair.1
+        let cpair = fe_read_u64(payload, pos)?
+        let progress_cb = cpair.0
+        pos = cpair.1
+        let xpair = fe_read_u64(payload, pos)?
+        let progress_ctx = xpair.0
+        pos = xpair.1
+        if pos != payload.len() {
+            return .Err("trailing bytes after remote run exec payload".clone())
+        }
+        fe_remote_table_ready()
+        let h = ba_host.slot_with<fe_RemoteTable, Result<(i32, Vec<u8>, str), str>>(SLOT_REMOTE_RUN_CHILDREN, |mut table: fe_RemoteTable| -> Result<(i32, Vec<u8>, str), str> {
+            fe_remote_exec_apply(mut table, handle, bundle_path, out_scene_path, progress_cb, progress_ctx)
+        })
+        return match h {
+            .Ok(inner) => inner,
+            .Err(e) => .Err(e),
+        }
+    }
+    if sub == fe_RR_FREE {
+        let hpair = fe_read_u64(payload, pos)?
+        let handle = hpair.0
+        pos = hpair.1
+        if pos != payload.len() {
+            return .Err("trailing bytes after remote run free payload".clone())
+        }
+        fe_remote_table_ready()
+        let h = ba_host.slot_with<fe_RemoteTable, (i32, Vec<u8>, str)>(SLOT_REMOTE_RUN_CHILDREN, |mut table: fe_RemoteTable| -> (i32, Vec<u8>, str) {
+            fe_remote_free_apply(mut table, handle)
+        })
+        return match h {
+            .Ok(inner) => .Ok(inner),
+            .Err(e) => .Err(e),
+        }
+    }
+    .Err("unknown remote run subopcode ${sub}".clone())
+}
+
+// ---------------------------------------------------------------------------
+// Exported operations
+// ---------------------------------------------------------------------------
+
+pub fn render_child_op(payload: [u8]) -> (i32, Vec<u8>, str)
+    needs { HostOs, ba_commands.svc.host.CmdEnv } {
+    match fe_render_child_dispatch(payload) {
+        .Ok(triple) => triple,
+        .Err(msg) => (-1i32, Vec.new<u8>(), msg),
+    }
+}
+
+pub fn remote_run_op(payload: [u8]) -> (i32, Vec<u8>, str)
+    needs { HostOs, ba_commands.svc.host.CmdEnv } {
+    match fe_remote_run_dispatch(payload) {
+        .Ok(triple) => triple,
+        .Err(msg) => (-1i32, Vec.new<u8>(), msg),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ba_farm.FarmHost live layer
+// ---------------------------------------------------------------------------
+
+pub layer FarmHostLive: ba_farm.FarmHost needs { HostOs, FeFarmSyms } {
+    fn render_child_op(payload: [u8]) -> (i32, Vec<u8>, str) {
+        fe_invoke_hook(fe_OP_RENDER_CHILD, payload)
+    }
+
+    fn remote_run_op(payload: [u8]) -> (i32, Vec<u8>, str) {
+        fe_invoke_hook(fe_OP_REMOTE_RUN, payload)
+    }
+
+    fn gpu_probe(payload: [u8]) -> (i32, Vec<u8>, str) {
+        fe_invoke_hook(fe_OP_GPU_PROBE, payload)
+    }
+
+    fn remote_bundle_op(payload: [u8]) -> (i32, Vec<u8>, str) {
+        fe_invoke_hook(fe_OP_REMOTE_BUNDLE, payload)
+    }
+
+    fn perf_ring_config(root: str, session: str) -> () {
+        let items = Vec.new<str>()
+        items.push(root.clone())
+        items.push(session.clone())
+        let payload = ba_host.encode_bsl(items)
+        let _ = fe_invoke_hook(fe_OP_PERF_CONFIG, payload.view_of())
+    }
+
+    fn perf_ring_flush(trigger: u32) -> Result<str, str> {
+        let w = Vec.new<u8>()
+        w.push_u32_le(trigger)
+        let pair = fe_invoke_hook(fe_OP_PERF_FLUSH, w.view_of())
+        let (rc, out, err) = pair
+        if rc != 0i32 {
+            return .Err(err)
+        }
+        .Ok(std.text.from_utf8_lossy(out.view_of()))
+    }
+}
+
+pub layer FarmHostLiveEnv = { FeFarmSyms, FarmHostLive }

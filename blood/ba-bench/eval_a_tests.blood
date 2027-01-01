@@ -770,7 +770,7 @@ test "pass_at_k_and_pass_pow_k_are_exact_and_unbiased" {
 }
 
 test "deterministic_blend_fixture_opens_cleanly" {
-    provide { std.sys.Host, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+    provide { std.sys.Host, BenchOs, BenchFfi, std.sys.FsSys, ba_ffi.LiveAllOs, ba_ffi.LiveCmdServices, graphics.gpu.Gpu.Sim, ba_supervisor.SupSyms } {
         engine_init_hooks()
         let td = std.r#test.TempDir.with_prefix("ba-eval-blend")?
         defer std.r#test.TempDir.close_quiet(move td)

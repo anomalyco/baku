@@ -242,6 +242,8 @@ if (-not $SkipBlood -or -not $SkipLib) {
 
     $buildMetaPath = [IO.Path]::Combine($repoRoot, 'blood', 'ba-spec', 'build_meta.blood')
     $buildMetaBackup = $null
+    $cloudMockPath = [IO.Path]::Combine($repoRoot, 'blood', 'ba-farm', 'cloud_mock.blood')
+    $cloudMockBackup = $null
     $savedLib = $env:LIB
     $savedLibraryPath = $env:LIBRARY_PATH
     try {
@@ -287,8 +289,27 @@ if (-not $SkipBlood -or -not $SkipLib) {
             $dstLib = New-FfiImportLibrary $dstDll $libDir
 
             if (-not $SkipBlood) {
-                $baEntry = if ($CloudMock) { 'ba_cloud_mock.ba_main' } else { 'ba_cli.main' }
-                $daemonEntry = if ($CloudMock) { 'ba_cloud_mock.daemon_main' } else { 'ba_daemon.main' }
+                $baEntry = 'ba_cli.main'
+                $daemonEntry = 'ba_daemon.main'
+                if ($CloudMock) {
+                    if (-not (Test-Path -LiteralPath $cloudMockPath -PathType Leaf)) {
+                        throw "missing $cloudMockPath"
+                    }
+                    $cloudMockBackup = [IO.Path]::GetTempFileName()
+                    Copy-Item -LiteralPath $cloudMockPath -Destination $cloudMockBackup -Force
+                    $cmBody = @(
+                        '// SPDX-License-Identifier: MIT',
+                        'namespace ba_farm',
+                        'pub fn cloud_mock_env_read() -> Option<(str, str)> needs { std.sys.Env, CloudMock } {',
+                        '    let name = "BAKU_FARM_MOCK_HTTP"',
+                        '    match std.sys.Env.var(name) {',
+                        '        .Some(v) => .Some((name.clone(), v)),',
+                        '        .None => CloudMock.env(),',
+                        '    }',
+                        '}'
+                    ) -join "`n"
+                    [IO.File]::WriteAllText($cloudMockPath, $cmBody + "`n", [Text.UTF8Encoding]::new($false))
+                }
                 Write-Output "[build-blood-host] building $baEntry -> $baOut"
                 & $bloodBin @bloodArgs build $baEntry $bloodMode -o $baOut
                 if ($LASTEXITCODE -ne 0) {
@@ -309,6 +330,10 @@ if (-not $SkipBlood -or -not $SkipLib) {
             Remove-Item -LiteralPath $buildMetaBackup -Force -ErrorAction SilentlyContinue
         }
         $env:LIB = $savedLib
+        if ($null -ne $cloudMockBackup -and (Test-Path -LiteralPath $cloudMockBackup -PathType Leaf)) {
+            Copy-Item -LiteralPath $cloudMockBackup -Destination $cloudMockPath -Force
+            Remove-Item -LiteralPath $cloudMockBackup -Force -ErrorAction SilentlyContinue
+        }
         $env:LIBRARY_PATH = $savedLibraryPath
     }
 }

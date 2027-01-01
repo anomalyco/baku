@@ -71,6 +71,12 @@ pub shareable extern service HostOs {
     fn dlerror() -> i32 = "ba_hos_dlerror";
     fn stdout_capture_begin() -> i32 = "ba_hos_stdout_capture_begin";
     fn stdout_capture_end() -> i64 = "ba_hos_stdout_capture_end";
+
+    fn win_inherit_socket() -> i64 = "ba_hos_win_inherit_socket";
+    fn win_sock_read_exact(s: i64, mut dst: [u8]) -> i32 = "ba_hos_win_sock_read_exact";
+    fn win_sock_write_all(s: i64, src: [u8]) -> i32 = "ba_hos_win_sock_write_all";
+    fn win_sock_poll_read(s: i64, ms: i32) -> i32 = "ba_hos_win_sock_poll_read";
+    fn win_sock_close(s: i64) = "ba_hos_win_sock_close";
 }
 
 priv fn host_utf8(buf: Vec<u8>) -> Option<str> {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // BSL1 / packed little-endian binary helpers and shared protocol constants
-// matching blood/ba_bridge/bridge.blood verbatim.
+// shared across the pure-Blood host and daemon.
 namespace ba_host
 
 // --- Result flags returned by engine command/job calls ---

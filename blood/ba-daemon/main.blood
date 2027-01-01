@@ -13,12 +13,16 @@ pub extern service DaemonSyms {
     fn render_cb_sym() -> std.ffi.CFn<fn(u64, u32) -> i32>;
 }
 
+pub extern service DaemonRoot {
+    fn run_stock() -> i32 = "ba_daemon_root_stock";
+}
+
 @c_fn("ba_daemon_thread_entry")
 pub fn ba_daemon_thread_entry(kind: u32, arg: u64) {
     if kind == THREAD_NOOP {
         return
     }
-    provide { std.sys.Host, ba_bridge.Bridge, Os, ba_supervisor.SupOs } {
+    provide { std.sys.Host, std.sys.FsSys, ba_host.LiveOsServices, Os } {
         if kind == THREAD_ACCEPT {
             server_accept_thread(arg)
         } else if kind == THREAD_CONN {
@@ -41,7 +45,7 @@ pub fn ba_daemon_thread_entry(kind: u32, arg: u64) {
 
 @c_fn("ba_daemon_progress_cb")
 pub fn ba_daemon_progress_cb(ctx: u64) {
-    provide { std.sys.Host, ba_bridge.Bridge, Os, ba_supervisor.SupOs } {
+    provide { std.sys.Host, Os } {
         jobs_on_progress_cb(ctx)
     }
 }
@@ -51,7 +55,7 @@ pub fn ba_daemon_job_cb(ctx: u64, op: u32) -> i32 {
     if op == THREAD_NOOP {
         return 0i32
     }
-    provide { std.sys.Host, ba_bridge.Bridge, Os, ba_supervisor.SupOs } {
+    provide { std.sys.Host, std.sys.FsSys, ba_host.LiveOsServices, Os } {
         jobs_on_backend_cb(ctx, op)
     }
 }
@@ -61,22 +65,16 @@ pub fn ba_daemon_render_cb(ctx: u64, op: u32) -> i32 {
     if op == THREAD_NOOP {
         return 0i32
     }
-    provide { std.sys.Host, ba_bridge.Bridge, Os, ba_supervisor.SupOs } {
+    provide { std.sys.Host, std.sys.FsSys, ba_host.LiveOsServices, Os } {
         renderer_on_cb(ctx, op)
     }
 }
 
-priv fn main_daemon_version() -> str needs { ba_bridge.Bridge } {
-    if ba_bridge.rt_call_empty(ba_bridge.RT_DAEMON_VERSION) == 0 {
-        let v = ba_bridge.take_out_str()
-        if !v.is_empty() {
-            return v
-        }
-    }
-    "unknown"
+priv fn main_daemon_version() -> str {
+    ba_spec.BUILD_VERSION
 }
 
-priv fn main_print_usage() needs { ba_bridge.Bridge, Os, std.sys.Stdio } {
+priv fn main_print_usage() needs { Os, std.sys.Stdio, std.sys.Env, std.sys.Process } {
     let ver = main_daemon_version()
     let _ = os_write_stdout(usage_text(ver))
     Os.flush_stdout()
@@ -92,7 +90,38 @@ priv fn main_to_exit_code(rc: i32) -> u8 {
     }
 }
 
-priv fn main_run() -> i32 needs { ba_bridge.Bridge, Os, ba_supervisor.SupOs, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Threads, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Tty, ba_farm.FarmTransport, ba_farm.FarmOs, tls.Tls } {
+priv fn main_run() -> i32 needs {
+    Os,
+    ba_host.HostOs,
+    ba_ext.ExtOs,
+    ba_ffi.FfiOs,
+    ba_core.CoreOs,
+    ba_commands.svc.host.CmdEnv,
+    ba_commands.svc.core.CoreSvc,
+    ba_supervisor.SupOs,
+    ba_farm.FarmHost,
+    ba_farm.FarmTransport,
+    ba_farm.FarmOs,
+    ba_farm.CloudMock,
+    ba_edit.EditOs,
+    ba_edit.codec.EditMedia,
+    tls.Tls,
+    std.os.Libc,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Threads,
+    std.sys.Poll,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    std.sys.Unix,
+    std.sys.Tty,
+} {
     let args = std.os.args()
     if args.len() > 0u64 {
         let first = args[0]
@@ -105,20 +134,21 @@ priv fn main_run() -> i32 needs { ba_bridge.Bridge, Os, ba_supervisor.SupOs, std
         }
     }
 
-    let _ = ba_bridge.rt_call_empty(ba_bridge.RT_SEED_CYCLES_ENV)
+    let _ = ba_host.seed_cycles_env()
     if args.len() > 0u64 && args[0] == "--render-worker" {
-        let rc = ba_bridge.Bridge.eng_render_worker()
-        if rc != 0 {
-            let err = ba_bridge.take_err_str()
-            if !err.is_empty() {
-                std.sys.Stdio.eprintln("render worker: ${err}")
-            }
+        match ba_host.render_worker_serve() {
+            .Ok(()) => return 0,
+            .Err(err) => {
+                if !err.is_empty() {
+                    std.sys.Stdio.eprintln("render worker: ${err}")
+                }
+                return 1
+            },
         }
-        return rc
     }
 
     Os.close_inherited_fds()
-    ba_supervisor.boot_enter(ba_bridge.BOOT_SETUP)
+    ba_supervisor.boot_enter(ba_host.BOOT_SETUP)
 
     let env = read_env()
     let parsed = parse_args(args, env)
@@ -160,19 +190,266 @@ priv fn main_run() -> i32 needs { ba_bridge.Bridge, Os, ba_supervisor.SupOs, std
     lifecycle_serve(opts)
 }
 
+/// Keeps the daemon C ABI callback roots exported.
+pub fn retain_daemon_callbacks() {
+    if false {
+        // The roots are referenced directly from `main`, where Blood permits
+        // calling `@c_fn` functions.
+    }
+}
+
+/// Whether startup arguments may need a real hardware GPU backend.
+pub fn daemon_args_may_need_gpu(args: [str]) -> bool {
+    if args.len() == 0u64 {
+        return true
+    }
+    let first = args[0]
+    if first == "--help" || first == "-h" || first == "--farm-home" {
+        return false
+    }
+    true
+}
+
+pub fn run_daemon_body() -> u8 needs {
+    Os,
+    DaemonSyms,
+    ba_host.HostOs,
+    ba_ext.ExtOs,
+    ba_ffi.FfiOs,
+    ba_ffi.LiveFarmSyms,
+    ba_core.CoreOs,
+    ba_commands.svc.host.CmdEnv,
+    ba_commands.svc.core.CoreSvc,
+    ba_supervisor.SupOs,
+    ba_supervisor.SupSyms,
+    ba_farm.FarmHost,
+    ba_farm.FarmTransport,
+    ba_farm.FarmOs,
+    ba_farm.CloudMock,
+    ba_edit.EditOs,
+    ba_edit.codec.EditMedia,
+    tls.Tls,
+    std.os.Libc,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Threads,
+    std.sys.Poll,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    std.sys.Unix,
+    std.sys.Tty,
+} {
+    ba_host.install_cp_hook(ba_supervisor.cp_hook_tramp_addr(), 0u64)
+    ba_ffi.install_live_farm_hook()
+    Os.set_thread_entry(std.ffi.CFn.raw(DaemonSyms.thread_entry_sym()))
+    Os.set_progress_cb(std.ffi.CFn.raw(DaemonSyms.progress_cb_sym()))
+    Os.set_job_cb(std.ffi.CFn.raw(DaemonSyms.job_cb_sym()))
+    Os.set_render_cb(std.ffi.CFn.raw(DaemonSyms.render_cb_sym()))
+    main_to_exit_code(main_run())
+}
+
+@target(os: "macos")
+@c_fn("ba_daemon_root_stock")
+pub fn daemon_root_stock_macos() -> i32 {
+    let args = provide { std.sys.SystemEnv } {
+        std.os.args()
+    }
+    let may_gpu = daemon_args_may_need_gpu(args)
+    let has_gpu = may_gpu && provide { std.sys.SystemEnv, graphics.gpu_runtime.MetalSys } {
+        !ba_host.gpu_disabled_by_env() && graphics.gpu_runtime.is_metal_device_available()
+    }
+    if has_gpu {
+        provide {
+            std.sys.Host,
+            std.sys.FsSys,
+            std.sys.Threads.Live,
+            std.os.Libc,
+            ba_ffi.LiveAllOs,
+            graphics.gpu_runtime.Metal,
+            ba_ffi.LiveCmdServices,
+            ba_host.FarmHostLiveEnv,
+            ba_ffi.LiveFarmSyms,
+            ba_farm.CloudMock.Off,
+            Os,
+            DaemonSyms,
+            ba_supervisor.SupSyms,
+            crypto.awslc.Sys,
+            crypto.awslc.Live,
+            ba_farm.FarmTransport.P2p,
+            tls.Unaudited,
+        } {
+            run_daemon_body().to_i32()
+        }
+    } else {
+        provide {
+            std.sys.Host,
+            std.sys.FsSys,
+            std.sys.Threads.Live,
+            std.os.Libc,
+            ba_ffi.LiveAllOs,
+            graphics.gpu.Gpu.Sim,
+            ba_ffi.LiveCmdServices,
+            ba_host.FarmHostLiveEnv,
+            ba_ffi.LiveFarmSyms,
+            ba_farm.CloudMock.Off,
+            Os,
+            DaemonSyms,
+            ba_supervisor.SupSyms,
+            crypto.awslc.Sys,
+            crypto.awslc.Live,
+            ba_farm.FarmTransport.P2p,
+            tls.Unaudited,
+        } {
+            run_daemon_body().to_i32()
+        }
+    }
+}
+
+@target(os: "linux")
+@c_fn("ba_daemon_root_stock")
+pub fn daemon_root_stock_linux() -> i32 {
+    let args = provide { std.sys.SystemEnv } {
+        std.os.args()
+    }
+    let may_gpu = daemon_args_may_need_gpu(args)
+    let has_gpu = may_gpu && provide { std.sys.SystemEnv, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            ba_host.vulkan_hw_available()
+        }
+    }
+    if has_gpu {
+        provide {
+            std.sys.Host,
+            std.sys.FsSys,
+            std.sys.Threads.Live,
+            std.os.Libc,
+            std.Unsafe,
+            graphics.gpu_runtime.VkCalls,
+            ba_host.VulkanHost,
+            ba_ffi.LiveAllOs,
+        } {
+            provide {
+                graphics.gpu_runtime.Vulkan,
+                ba_ffi.LiveCmdServices,
+                ba_host.FarmHostLiveEnv,
+                ba_ffi.LiveFarmSyms,
+                ba_farm.CloudMock.Off,
+                Os,
+                DaemonSyms,
+                ba_supervisor.SupSyms,
+                crypto.awslc.Sys,
+                crypto.awslc.Live,
+                ba_farm.FarmTransport.P2p,
+                tls.Unaudited,
+            } {
+                run_daemon_body().to_i32()
+            }
+        }
+    } else {
+        provide {
+            std.sys.Host,
+            std.sys.FsSys,
+            std.sys.Threads.Live,
+            std.os.Libc,
+            ba_ffi.LiveAllOs,
+            graphics.gpu.Gpu.Sim,
+            ba_ffi.LiveCmdServices,
+            ba_host.FarmHostLiveEnv,
+            ba_ffi.LiveFarmSyms,
+            ba_farm.CloudMock.Off,
+            Os,
+            DaemonSyms,
+            ba_supervisor.SupSyms,
+            crypto.awslc.Sys,
+            crypto.awslc.Live,
+            ba_farm.FarmTransport.P2p,
+            tls.Unaudited,
+        } {
+            run_daemon_body().to_i32()
+        }
+    }
+}
+
+@target(os: "windows")
+@c_fn("ba_daemon_root_stock")
+pub fn daemon_root_stock_windows() -> i32 {
+    let args = provide { std.sys.SystemEnv } {
+        std.os.args()
+    }
+    let may_gpu = daemon_args_may_need_gpu(args)
+    let has_gpu = may_gpu && provide { std.sys.SystemEnv, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            ba_host.vulkan_hw_available()
+        }
+    }
+    if has_gpu {
+        provide {
+            std.sys.Host,
+            std.sys.FsSys,
+            std.sys.Threads.Live,
+            std.os.Libc,
+            std.Unsafe,
+            graphics.gpu_runtime.VkCalls,
+            ba_host.VulkanHost,
+            ba_ffi.LiveAllOs,
+        } {
+            provide {
+                graphics.gpu_runtime.Vulkan,
+                ba_ffi.LiveCmdServices,
+                ba_host.FarmHostLiveEnv,
+                ba_ffi.LiveFarmSyms,
+                ba_farm.CloudMock.Off,
+                Os,
+                DaemonSyms,
+                ba_supervisor.SupSyms,
+                crypto.awslc.Sys,
+                crypto.awslc.Live,
+                ba_farm.FarmTransport.P2p,
+                tls.Unaudited,
+            } {
+                run_daemon_body().to_i32()
+            }
+        }
+    } else {
+        provide {
+            std.sys.Host,
+            std.sys.FsSys,
+            std.sys.Threads.Live,
+            std.os.Libc,
+            ba_ffi.LiveAllOs,
+            graphics.gpu.Gpu.Sim,
+            ba_ffi.LiveCmdServices,
+            ba_host.FarmHostLiveEnv,
+            ba_ffi.LiveFarmSyms,
+            ba_farm.CloudMock.Off,
+            Os,
+            DaemonSyms,
+            ba_supervisor.SupSyms,
+            crypto.awslc.Sys,
+            crypto.awslc.Live,
+            ba_farm.FarmTransport.P2p,
+            tls.Unaudited,
+        } {
+            run_daemon_body().to_i32()
+        }
+    }
+}
+
 pub fn main() -> u8 {
+    retain_daemon_callbacks()
     if false {
         ba_daemon_thread_entry(THREAD_NOOP, 0u64)
         ba_daemon_progress_cb(0u64)
         let _ = ba_daemon_job_cb(0u64, THREAD_NOOP)
         let _ = ba_daemon_render_cb(0u64, THREAD_NOOP)
     }
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, ba_bridge.Bridge, Os, DaemonSyms, ba_farm.FarmOs, crypto.awslc.Sys, crypto.awslc.Live, ba_farm.FarmTransport.P2p, tls.Unaudited, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
-        ba_bridge.Bridge.eng_install_cp_hook(ba_supervisor.cp_hook_tramp_addr(), 0u64)
-        Os.set_thread_entry(std.ffi.CFn.raw(DaemonSyms.thread_entry_sym()))
-        Os.set_progress_cb(std.ffi.CFn.raw(DaemonSyms.progress_cb_sym()))
-        Os.set_job_cb(std.ffi.CFn.raw(DaemonSyms.job_cb_sym()))
-        Os.set_render_cb(std.ffi.CFn.raw(DaemonSyms.render_cb_sym()))
-        main_to_exit_code(main_run())
+    provide { DaemonRoot } {
+        main_to_exit_code(DaemonRoot.run_stock())
     }
 }

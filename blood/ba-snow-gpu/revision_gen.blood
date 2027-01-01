@@ -2,4 +2,4 @@
 
 namespace ba_snow_gpu
 
-pub const HOST_SOURCE_HASH: str = "f6cf257d7f5bd4d0fb0a7b7485f71e1186c3c7b540f300618fddf58b30f0cbc2"
+pub const HOST_SOURCE_HASH: str = "d27d73f32c0642ba3729cb2ef6ad70054155636bec5ac25c00a77684e6c4fefa"

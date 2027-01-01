@@ -1,0 +1,1361 @@
+// SPDX-License-Identifier: MIT
+// Live GPU geometry service layers for ba_host: texture baking, voxel remesh
+// and decimation, geometry nodes, and modifier stack evaluation. Hardware GPU
+// paths are selected with ba_host.gpu_available() and fall back to the CPU
+// implementations of the same packages when no hardware adapter is present.
+namespace ba_host
+
+// ---------------------------------------------------------------------------
+// BakeGpuSvcLive
+// ---------------------------------------------------------------------------
+
+pub layer BakeGpuSvcLive: ba_commands.svc.gpu_geom.BakeGpuSvc needs { graphics.gpu.Gpu, std.sys.Env } {
+    fn bake_maps(req: ba_commands.svc.types.BakeMapsReq) -> Result<ba_commands.svc.types.BakeMapsResp, ba_protocol.CommandError> {
+        sgg_bake_maps_live(req)
+    }
+    fn available_gpu() -> bool {
+        ba_host.gpu_available()
+    }
+}
+
+priv fn sgg_bake_err(e: ba_bake_gpu.Error) -> ba_protocol.CommandError {
+    if e.gpu_unavailable {
+        ba_protocol.CommandError.new(.InvalidState, e.message.clone())
+    } else {
+        ba_protocol.CommandError.new(.BlenderError, e.message.clone())
+    }
+}
+
+priv fn sgg_bake_corner(
+    p: [f32; 3],
+    n: [f32; 3],
+    uv: [f32; 2],
+    col: [f32; 3],
+) -> ba_bake_gpu.Corner {
+    ba_bake_gpu.Corner {
+        position: p,
+        normal: n,
+        uv: uv,
+        color: col,
+    }
+}
+
+priv fn sgg_bake_mesh_tris(mesh: ba_commands.svc.types.BakeMesh) -> Vec<ba_bake_gpu.Triangle> {
+    let nt = mesh.triangles.len()
+    let out: Vec<ba_bake_gpu.Triangle> = Vec.with_capacity(nt)
+    let npos = mesh.positions.len()
+    let nnorm = mesh.normals.len()
+    let ncol = mesh.colors.len()
+    let ntri_uv = mesh.tri_uvs.len()
+    let nmat = mesh.material_ids.len()
+    let has_vert_uv = npos > 0u64 && mesh.uvs.len() == npos
+    let ti = 0u64
+    while ti < nt {
+        let t = mesh.triangles[ti]
+        let i0 = t[0].to_u64()
+        let i1 = t[1].to_u64()
+        let i2 = t[2].to_u64()
+        if i0 >= npos || i1 >= npos || i2 >= npos {
+            ti = ti + 1u64
+            continue
+        }
+        let uvs: [[f32; 2]; 3] = if ti < ntri_uv {
+            mesh.tri_uvs[ti]
+        } else if has_vert_uv {
+            [mesh.uvs[i0], mesh.uvs[i1], mesh.uvs[i2]]
+        } else {
+            [[0.0f32, 0.0f32], [0.0f32, 0.0f32], [0.0f32, 0.0f32]]
+        }
+        let n0: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+        let n1: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+        let n2: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+        if i0 < nnorm { n0 = mesh.normals[i0] }
+        if i1 < nnorm { n1 = mesh.normals[i1] }
+        if i2 < nnorm { n2 = mesh.normals[i2] }
+        let c0: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+        let c1: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+        let c2: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+        if i0 < ncol {
+            let cc = mesh.colors[i0]
+            c0 = [cc[0], cc[1], cc[2]]
+        }
+        if i1 < ncol {
+            let cc = mesh.colors[i1]
+            c1 = [cc[0], cc[1], cc[2]]
+        }
+        if i2 < ncol {
+            let cc = mesh.colors[i2]
+            c2 = [cc[0], cc[1], cc[2]]
+        }
+        let mat = if ti < nmat { mesh.material_ids[ti] } else { 0u32 }
+        let k0 = sgg_bake_corner(mesh.positions[i0], n0, uvs[0], c0)
+        let k1 = sgg_bake_corner(mesh.positions[i1], n1, uvs[1], c1)
+        let k2 = sgg_bake_corner(mesh.positions[i2], n2, uvs[2], c2)
+        out.push(sgg_bake_gpu_tri(k0, k1, k2, mat))
+        ti = ti + 1u64
+    }
+    out
+}
+
+priv fn sgg_bake_gpu_tri(
+    c0: ba_bake_gpu.Corner,
+    c1: ba_bake_gpu.Corner,
+    c2: ba_bake_gpu.Corner,
+    material: u32,
+) -> ba_bake_gpu.Triangle {
+    ba_bake_gpu.Triangle {
+        corners: [c0, c1, c2],
+        material: material,
+    }
+}
+
+priv fn sgg_bake_map_kind(name: str, normal_space: str) -> Option<ba_bake_gpu.MapKind> {
+    let k = std.text.lower(name)
+    let ns = std.text.lower(normal_space)
+    if k == "normal" || k == "normal_map" {
+        if ns == "object" || ns == "world" {
+            return .Some(ba_bake_gpu.MapKind.ObjectNormal)
+        }
+        return .Some(ba_bake_gpu.MapKind.Normal)
+    }
+    if k == "object_normal" || k == "object-normal" {
+        return .Some(ba_bake_gpu.MapKind.ObjectNormal)
+    }
+    if k == "bent_normal" || k == "bent-normal" {
+        return .Some(ba_bake_gpu.MapKind.BentNormal)
+    }
+    if k == "ao" || k == "ambient_occlusion" || k == "occlusion" {
+        return .Some(ba_bake_gpu.MapKind.Ao)
+    }
+    if k == "curvature" {
+        return .Some(ba_bake_gpu.MapKind.Curvature)
+    }
+    if k == "thickness" {
+        return .Some(ba_bake_gpu.MapKind.Thickness)
+    }
+    if k == "height" || k == "displacement" {
+        return .Some(ba_bake_gpu.MapKind.Height)
+    }
+    if k == "material_id" || k == "material-id" || k == "materialid" {
+        return .Some(ba_bake_gpu.MapKind.MaterialId)
+    }
+    if k == "color" || k == "vertex_color" || k == "vertex-color" || k == "albedo" || k == "base_color" {
+        return .Some(ba_bake_gpu.MapKind.VertexColor)
+    }
+    .None
+}
+
+priv fn sgg_bake_call(
+    low: [ba_bake_gpu.Triangle],
+    high: Option<[ba_bake_gpu.Triangle]>,
+    cage: Option<[ba_bake_gpu.Triangle]>,
+    settings: ba_bake_gpu.Settings,
+    use_gpu: bool,
+) -> Result<ba_bake_gpu.Bake, ba_bake_gpu.Error> needs { graphics.gpu.Gpu } {
+    if use_gpu {
+        let res: Result<ba_bake_gpu.Bake, ba_bake_gpu.Error> = try ba_bake_gpu.bake(low, high, cage, settings)
+        res
+    } else {
+        let res: Result<ba_bake_gpu.Bake, ba_bake_gpu.Error> = try ba_bake_gpu.bake_cpu(low, high, cage, settings)
+        res
+    }
+}
+
+priv fn sgg_run_bake(
+    move low: Vec<ba_bake_gpu.Triangle>,
+    move high_opt: Option<Vec<ba_bake_gpu.Triangle>>,
+    move cage_opt: Option<Vec<ba_bake_gpu.Triangle>>,
+    move settings: ba_bake_gpu.Settings,
+    use_gpu: bool,
+) -> Result<ba_bake_gpu.Bake, ba_bake_gpu.Error> needs { graphics.gpu.Gpu } {
+    match move high_opt {
+        .None => match move cage_opt {
+            .None => sgg_bake_call(
+                low.view_of(),
+                Option<[ba_bake_gpu.Triangle]>.None,
+                Option<[ba_bake_gpu.Triangle]>.None,
+                settings,
+                use_gpu,
+            ),
+            .Some(cage) => sgg_bake_call(
+                low.view_of(),
+                Option<[ba_bake_gpu.Triangle]>.None,
+                Option<[ba_bake_gpu.Triangle]>.Some(cage.view_of()),
+                settings,
+                use_gpu,
+            ),
+        },
+        .Some(high) => match move cage_opt {
+            .None => sgg_bake_call(
+                low.view_of(),
+                Option<[ba_bake_gpu.Triangle]>.Some(high.view_of()),
+                Option<[ba_bake_gpu.Triangle]>.None,
+                settings,
+                use_gpu,
+            ),
+            .Some(cage) => sgg_bake_call(
+                low.view_of(),
+                Option<[ba_bake_gpu.Triangle]>.Some(high.view_of()),
+                Option<[ba_bake_gpu.Triangle]>.Some(cage.view_of()),
+                settings,
+                use_gpu,
+            ),
+        },
+    }
+}
+
+priv fn sgg_bake_maps_live(req: ba_commands.svc.types.BakeMapsReq) -> Result<ba_commands.svc.types.BakeMapsResp, ba_protocol.CommandError> needs { graphics.gpu.Gpu, std.sys.Env } {
+    let w = req.width
+    let h = req.height
+    if w == 0u32 || h == 0u32 {
+        return .Err(ba_protocol.CommandError.new(.ValidationError, "bake width and height must be > 0"))
+    }
+    if req.low.triangles.len() == 0u64 {
+        return .Err(ba_protocol.CommandError.new(.ValidationError, "low mesh has no triangles"))
+    }
+    let requested_names = req.maps.clone()
+    let n_maps = requested_names.len()
+    if n_maps == 0u64 {
+        return .Err(ba_protocol.CommandError.new(.ValidationError, "choose one or more distinct maps"))
+    }
+    let map_kinds: Vec<ba_bake_gpu.MapKind> = Vec.with_capacity(n_maps)
+    let unique_kinds: Vec<ba_bake_gpu.MapKind> = Vec.new()
+    let mi = 0u64
+    while mi < n_maps {
+        match sgg_bake_map_kind(requested_names[mi], req.normal_space) {
+            .Some(k) => {
+                map_kinds.push(k)
+                let seen = false
+                for u in unique_kinds {
+                    if u == k { seen = true }
+                }
+                if !seen { unique_kinds.push(k) }
+            }
+            .None => {
+                return .Err(ba_protocol.CommandError.new(.ValidationError, "bake_maps: unsupported map kind '${requested_names[mi]}'"))
+            }
+        }
+        mi = mi + 1u64
+    }
+    let low_tris = sgg_bake_mesh_tris(req.low.clone())
+    let high_opt: Option<Vec<ba_bake_gpu.Triangle>> = match req.high.clone() {
+        .Some(hm) => .Some(sgg_bake_mesh_tris(hm)),
+        .None => .None,
+    }
+    let cage_opt: Option<Vec<ba_bake_gpu.Triangle>> = match req.cage.clone() {
+        .Some(cm) => .Some(sgg_bake_mesh_tris(cm)),
+        .None => .None,
+    }
+    if low_tris.len() == 0u64 {
+        return .Err(ba_protocol.CommandError.new(.ValidationError, "low mesh has no triangles"))
+    }
+    let resolution = if w >= h { w } else { h }
+    let base = ba_bake_gpu.Settings.default()
+    let ao_samples = if req.ao_samples == 0u32 { 8u32 } else { req.ao_samples }
+    let ao_distance = if req.ao_distance <= 0.0f32 { req.max_ray_dist } else { req.ao_distance }
+    let sw = std.text.lower(req.swizzle)
+    let directx = sw == "directx" || sw == "dx" || sw == "d3d"
+    let settings = ba_bake_gpu.Settings {
+        resolution: resolution,
+        maps: unique_kinds,
+        format: ba_bake_gpu.Format.Exr32,
+        directx: directx,
+        aa: base.aa,
+        ao_samples: ao_samples,
+        ao_distance: ao_distance,
+        cage_extrusion: req.extrusion,
+        max_ray_distance: req.max_ray_dist,
+        margin_px: req.margin,
+    }
+    let use_gpu = ba_host.gpu_available()
+    let bake_res: Result<ba_bake_gpu.Bake, ba_bake_gpu.Error> = sgg_run_bake(move low_tris, move high_opt, move cage_opt, move settings, use_gpu)
+    let bake = match bake_res {
+        .Ok(b) => b,
+        .Err(e) => return .Err(sgg_bake_err(e)),
+    }
+    let total_px = w.to_u64() * h.to_u64()
+    let res_f = resolution.to_f64()
+    let cov_pct = if res_f > 0.0f64 {
+        (bake.metrics.covered.to_f64() * 100.0f64) / (res_f * res_f)
+    } else {
+        0.0f64
+    }
+    let maps_out: Vec<ba_commands.svc.types.BakedMap> = Vec.with_capacity(n_maps)
+    let mi2 = 0u64
+    while mi2 < n_maps {
+        let kind_name = requested_names[mi2].clone()
+        let mk = map_kinds[mi2]
+        let rgba: Vec<f32> = Vec.with_capacity(total_px * 4u64)
+        let y = 0u32
+        while y < h {
+            let x = 0u32
+            while x < w {
+                match bake.pixel(mk, x, y) {
+                    .Some(c) => {
+                        rgba.push(c[0])
+                        rgba.push(c[1])
+                        rgba.push(c[2])
+                        rgba.push(1.0f32)
+                    }
+                    .None => {
+                        rgba.push(0.0f32)
+                        rgba.push(0.0f32)
+                        rgba.push(0.0f32)
+                        rgba.push(0.0f32)
+                    }
+                }
+                x = x + 1u32
+            }
+            y = y + 1u32
+        }
+        maps_out.push(ba_commands.svc.types.BakedMap {
+            kind: kind_name,
+            width: w,
+            height: h,
+            rgba: rgba,
+            coverage_pct: cov_pct,
+            hit_pct: cov_pct,
+        })
+        mi2 = mi2 + 1u64
+    }
+    let warnings: Vec<str> = Vec.new()
+    if req.high is .None {
+        warnings.push("no high-poly mesh supplied; maps computed from low-poly only")
+    }
+    .Ok(ba_commands.svc.types.BakeMapsResp {
+        maps: maps_out,
+        backend: bake.metrics.adapter.clone(),
+        warnings: warnings,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// RemeshGpuSvcLive
+// ---------------------------------------------------------------------------
+
+pub layer RemeshGpuSvcLive: ba_commands.svc.gpu_geom.RemeshGpuSvc needs { graphics.gpu.Gpu, std.sys.Env } {
+    fn remesh(req: ba_commands.svc.types.RemeshReq) -> Result<ba_commands.svc.types.RemeshResp, ba_protocol.CommandError> {
+        sgg_remesh_live(req)
+    }
+    fn decimate(req: ba_commands.svc.types.DecimateReq) -> Result<ba_commands.svc.types.RemeshResp, ba_protocol.CommandError> {
+        sgg_decimate_live(req)
+    }
+}
+
+priv fn sgg_remesh_err(e: ba_remesh_gpu.Error) -> ba_protocol.CommandError {
+    if e.gpu_unavailable {
+        ba_protocol.CommandError.new(.InvalidState, e.message.clone())
+    } else {
+        ba_protocol.CommandError.new(.BlenderError, e.message.clone())
+    }
+}
+
+priv fn sgg_remesh_mesh_in(mesh: ba_commands.svc.types.TriMesh, uvs_per_corner: bool) -> ba_remesh_gpu.Mesh {
+    let nt = mesh.triangles.len()
+    let npos = mesh.positions.len()
+    let nuv = mesh.uvs.len()
+    let has_corner = nt > 0u64 && nuv == nt * 3u64
+    let has_vert = nt > 0u64 && nuv == npos
+    let src_corner = has_corner && (uvs_per_corner || !has_vert)
+    let src_vert = !src_corner && has_vert
+    let out_uvs: Vec<[[f32; 2]; 3]> = Vec.new()
+    if src_corner {
+        let ti = 0u64
+        while ti < nt {
+            let base = ti * 3u64
+            out_uvs.push([mesh.uvs[base], mesh.uvs[base + 1u64], mesh.uvs[base + 2u64]])
+            ti = ti + 1u64
+        }
+    } else if src_vert {
+        let ti = 0u64
+        while ti < nt {
+            let t = mesh.triangles[ti]
+            let i0 = t[0].to_u64()
+            let i1 = t[1].to_u64()
+            let i2 = t[2].to_u64()
+            if i0 < npos && i1 < npos && i2 < npos {
+                out_uvs.push([mesh.uvs[i0], mesh.uvs[i1], mesh.uvs[i2]])
+            } else {
+                out_uvs.push([[0.0f32, 0.0f32], [0.0f32, 0.0f32], [0.0f32, 0.0f32]])
+            }
+            ti = ti + 1u64
+        }
+    }
+    let out_mats: Vec<u32> = if mesh.material_indices.len() == nt && nt > 0u64 {
+        mesh.material_indices.clone()
+    } else {
+        Vec.new<u32>()
+    }
+    ba_remesh_gpu.Mesh {
+        positions: mesh.positions.clone(),
+        triangles: mesh.triangles.clone(),
+        materials: out_mats,
+        uvs: out_uvs,
+    }
+}
+
+priv fn sgg_v3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn sgg_v3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn sgg_v3_norm(a: [f32; 3]) -> Option<[f32; 3]> {
+    let l = std.f32.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+    if l < 1e-12f32 {
+        return .None
+    }
+    let inv = 1.0f32 / l
+    .Some([a[0] * inv, a[1] * inv, a[2] * inv])
+}
+
+priv fn sgg_recompute_normals(positions: [[f32; 3]], tris: [[u32; 3]]) -> Vec<[f32; 3]> {
+    let n_v = positions.len()
+    let accum: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(n_v, [0.0f32, 0.0f32, 0.0f32])
+    let nt = tris.len()
+    let i = 0u64
+    while i < nt {
+        let t = tris[i]
+        if t[0].to_u64() < n_v && t[1].to_u64() < n_v && t[2].to_u64() < n_v {
+            let p0 = positions[t[0].to_u64()]
+            let p1 = positions[t[1].to_u64()]
+            let p2 = positions[t[2].to_u64()]
+            let n = sgg_v3_cross(sgg_v3_sub(p1, p0), sgg_v3_sub(p2, p0))
+            let a0 = accum[t[0].to_u64()]
+            accum[t[0].to_u64()] = [a0[0] + n[0], a0[1] + n[1], a0[2] + n[2]]
+            let a1 = accum[t[1].to_u64()]
+            accum[t[1].to_u64()] = [a1[0] + n[0], a1[1] + n[1], a1[2] + n[2]]
+            let a2 = accum[t[2].to_u64()]
+            accum[t[2].to_u64()] = [a2[0] + n[0], a2[1] + n[1], a2[2] + n[2]]
+        }
+        i = i + 1u64
+    }
+    let out: Vec<[f32; 3]> = Vec.with_capacity(n_v)
+    i = 0u64
+    while i < n_v {
+        let a = accum[i]
+        match sgg_v3_norm(a) {
+            .Some(nn) => out.push(nn),
+            .None => out.push([0.0f32, 0.0f32, 1.0f32]),
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn sgg_signed_volume_f32(positions: [[f32; 3]], tris: [[u32; 3]]) -> f32 {
+    let acc: f64 = 0.0f64
+    let n = tris.len()
+    let np = positions.len()
+    let i = 0u64
+    while i < n {
+        let t = tris[i]
+        if t[0].to_u64() < np && t[1].to_u64() < np && t[2].to_u64() < np {
+            let a = positions[t[0].to_u64()]
+            let b = positions[t[1].to_u64()]
+            let c = positions[t[2].to_u64()]
+            let ax = a[0].to_f64()
+            let ay = a[1].to_f64()
+            let az = a[2].to_f64()
+            let bx = b[0].to_f64()
+            let by = b[1].to_f64()
+            let bz = b[2].to_f64()
+            let cx = c[0].to_f64()
+            let cy = c[1].to_f64()
+            let cz = c[2].to_f64()
+            acc = acc + (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx))
+        }
+        i = i + 1u64
+    }
+    (acc / 6.0f64).to_f32()
+}
+
+priv fn sgg_smooth_taubin(mut verts: Vec<[f32; 3]>, tris: [[u32; 3]], iters: u32) {
+    let n_v = verts.len()
+    if n_v == 0u64 {
+        return
+    }
+    let nbrs: Vec<Vec<u32>> = Vec.new()
+    let i = 0u64
+    while i < n_v {
+        nbrs.push(Vec.new<u32>())
+        i = i + 1u64
+    }
+    let ti = 0u64
+    let nt = tris.len()
+    while ti < nt {
+        let t = tris[ti]
+        if t[0].to_u64() < n_v && t[1].to_u64() < n_v && t[2].to_u64() < n_v {
+            nbrs[t[0].to_u64()].push(t[1])
+            nbrs[t[0].to_u64()].push(t[2])
+            nbrs[t[1].to_u64()].push(t[0])
+            nbrs[t[1].to_u64()].push(t[2])
+            nbrs[t[2].to_u64()].push(t[0])
+            nbrs[t[2].to_u64()].push(t[1])
+        }
+        ti = ti + 1u64
+    }
+    let iter = 0u32
+    while iter < iters {
+        let next: Vec<[f32; 3]> = Vec.with_capacity(n_v)
+        i = 0u64
+        while i < n_v {
+            let sum = [0.0f32; 3]
+            let cnt = 0u32
+            for nb in nbrs[i] {
+                let p = verts[nb.to_u64()]
+                sum[0] = sum[0] + p[0]
+                sum[1] = sum[1] + p[1]
+                sum[2] = sum[2] + p[2]
+                cnt = cnt + 1u32
+            }
+            let cur = verts[i]
+            if cnt > 0u32 {
+                let inv = 1.0f32 / cnt.to_f32()
+                let avg = [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+                next.push([
+                    cur[0] + 0.5f32 * (avg[0] - cur[0]),
+                    cur[1] + 0.5f32 * (avg[1] - cur[1]),
+                    cur[2] + 0.5f32 * (avg[2] - cur[2]),
+                ])
+            } else {
+                next.push(cur)
+            }
+            i = i + 1u64
+        }
+        verts = next
+        let next2: Vec<[f32; 3]> = Vec.with_capacity(n_v)
+        i = 0u64
+        while i < n_v {
+            let sum = [0.0f32; 3]
+            let cnt = 0u32
+            for nb in nbrs[i] {
+                let p = verts[nb.to_u64()]
+                sum[0] = sum[0] + p[0]
+                sum[1] = sum[1] + p[1]
+                sum[2] = sum[2] + p[2]
+                cnt = cnt + 1u32
+            }
+            let cur = verts[i]
+            if cnt > 0u32 {
+                let inv = 1.0f32 / cnt.to_f32()
+                let avg = [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+                next2.push([
+                    cur[0] - 0.53f32 * (avg[0] - cur[0]),
+                    cur[1] - 0.53f32 * (avg[1] - cur[1]),
+                    cur[2] - 0.53f32 * (avg[2] - cur[2]),
+                ])
+            } else {
+                next2.push(cur)
+            }
+            i = i + 1u64
+        }
+        verts = next2
+        iter = iter + 1u32
+    }
+}
+
+priv fn sgg_remesh_mesh_out(
+    m: ba_remesh_gpu.Mesh,
+    smooth_iters: u32,
+    preserve_volume: bool,
+) -> ba_commands.svc.types.TriMesh {
+    let positions: Vec<[f32; 3]> = m.positions.clone()
+    let triangles: Vec<[u32; 3]> = m.triangles.clone()
+    let npos = positions.len()
+    let nt = triangles.len()
+    let out_uvs: Vec<[f32; 2]> = Vec.new()
+    if m.uvs.len() == nt && nt > 0u64 {
+        let v_uvs = Vec.filled<[f32; 2]>(npos, [0.0f32, 0.0f32])
+        let v_has = Vec.filled<bool>(npos, false)
+        let ti = 0u64
+        while ti < nt {
+            let t = triangles[ti]
+            let corners = m.uvs[ti]
+            let i0 = t[0].to_u64()
+            let i1 = t[1].to_u64()
+            let i2 = t[2].to_u64()
+            if i0 < npos && !v_has[i0] {
+                v_has[i0] = true
+                v_uvs[i0] = corners[0]
+            }
+            if i1 < npos && !v_has[i1] {
+                v_has[i1] = true
+                v_uvs[i1] = corners[1]
+            }
+            if i2 < npos && !v_has[i2] {
+                v_has[i2] = true
+                v_uvs[i2] = corners[2]
+            }
+            ti = ti + 1u64
+        }
+        out_uvs = v_uvs
+    }
+    let out_mats: Vec<u32> = if m.materials.len() == nt && nt > 0u64 {
+        m.materials.clone()
+    } else {
+        Vec.new<u32>()
+    }
+    if smooth_iters > 0u32 {
+        let vol0 = std.f32.abs(sgg_signed_volume_f32(positions.view_of(), triangles.view_of()))
+        sgg_smooth_taubin(mut positions, triangles.view_of(), smooth_iters)
+        if preserve_volume && vol0 > 1.0e-8f32 {
+            let vol1 = std.f32.abs(sgg_signed_volume_f32(positions.view_of(), triangles.view_of()))
+            if vol1 > 1.0e-8f32 {
+                let scale = std.f32.sqrt(vol0 / vol1)
+                let i = 0u64
+                let nv = positions.len()
+                while i < nv {
+                    let p = positions[i]
+                    positions[i] = [p[0] * scale, p[1] * scale, p[2] * scale]
+                    i = i + 1u64
+                }
+            }
+        }
+    }
+    let normals = sgg_recompute_normals(positions.view_of(), triangles.view_of())
+    ba_commands.svc.types.TriMesh {
+        positions: positions,
+        triangles: triangles,
+        normals: normals,
+        uvs: out_uvs,
+        material_indices: out_mats,
+    }
+}
+
+priv fn sgg_remesh_cpu_adapt(
+    move mesh: ba_remesh_gpu.Mesh,
+    adaptivity: f64,
+    preserve_sharp: bool,
+) -> Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> {
+    if !(adaptivity >= 0.0f64 && adaptivity < 1.0f64) {
+        let e = ba_remesh_gpu.err("adaptivity must be in [0, 1)")
+        return .Err(e)
+    }
+    if adaptivity <= 0.0f64 {
+        return .Ok(mesh)
+    }
+    let tris_n = mesh.triangles.len()
+    let pairs = (tris_n / 2u64).to_f64()
+    let scaled = std.f64.round(pairs * (1.0f64 - adaptivity))
+    let retained = if scaled < 2.0f64 { 2u64 } else { scaled.to_u64() }
+    let target = retained * 2u64
+    let cfg = ba_remesh_gpu.Decimate {
+        target_tris: target,
+        preserve_uv_seams: false,
+        preserve_boundaries: true,
+        preserve_sharp: preserve_sharp,
+    }
+    let dec_res: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.decimate_best_effort(mesh, cfg)
+    let dm = match dec_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let chk_res: Result<(), ba_remesh_gpu.Error> = try ba_remesh_gpu.check_closed(dm)
+    match chk_res {
+        .Ok(_) => .Ok(dm),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn sgg_remesh_live(req: ba_commands.svc.types.RemeshReq) -> Result<ba_commands.svc.types.RemeshResp, ba_protocol.CommandError> needs { graphics.gpu.Gpu, std.sys.Env } {
+    let mode = req.mode
+    let mode_l = std.text.lower(mode)
+    let is_voxel = mode_l == "voxel"
+        || mode_l == "voxel_adaptive"
+        || mode_l == "smooth"
+        || mode_l == "dual_contour"
+        || mode_l == "surface_nets"
+        || mode_l == ""
+    if !is_voxel {
+        return .Err(ba_protocol.CommandError.new(.ValidationError, "remesh: unsupported mode (use VOXEL)"))
+    }
+    let pkg_mode = if mode_l == "dual_contour" {
+        ba_remesh_gpu.Mode.DualContour
+    } else {
+        ba_remesh_gpu.Mode.SurfaceNets
+    }
+    let voxel_size = if req.voxel_size <= 0.0f32 { 0.1f32 } else { req.voxel_size }
+    let base = ba_remesh_gpu.Settings.default()
+    let settings = ba_remesh_gpu.Settings {
+        voxel_size: voxel_size,
+        mode: pkg_mode,
+        smooth_radius: base.smooth_radius,
+        transfer_attributes: true,
+        budget_bytes: base.budget_bytes,
+    }
+    let pkg_in = sgg_remesh_mesh_in(req.mesh.clone(), req.uvs_per_corner)
+    let adaptivity = req.adaptivity
+    let use_gpu = ba_host.gpu_available()
+    let res: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = if use_gpu {
+        if adaptivity > 0.0f32 {
+            let ad = adaptivity.to_f64()
+            let r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.remesh_adaptive(pkg_in, settings, ad, req.fix_poles)
+            r
+        } else {
+            let r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.remesh(pkg_in, settings)
+            r
+        }
+    } else {
+        let r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.remesh_cpu(pkg_in, settings)
+        match r {
+            .Ok(m) => sgg_remesh_cpu_adapt(move m, adaptivity.to_f64(), req.fix_poles),
+            .Err(e) => .Err(e),
+        }
+    }
+    let pkg_out = match res {
+        .Ok(m) => m,
+        .Err(e) => return .Err(sgg_remesh_err(e)),
+    }
+    let out = sgg_remesh_mesh_out(pkg_out, req.smooth_iters, req.preserve_volume)
+    let warnings: Vec<str> = Vec.new()
+    if out.positions.len() == 0u64 {
+        warnings.push("voxel remesh produced no vertices; voxel size may be too large")
+    }
+    let backend = if use_gpu { "gpu" } else { "cpu" }
+    .Ok(ba_commands.svc.types.RemeshResp {
+        mesh: out,
+        backend: backend,
+        warnings: warnings,
+    })
+}
+
+priv fn sgg_decimate_live(req: ba_commands.svc.types.DecimateReq) -> Result<ba_commands.svc.types.RemeshResp, ba_protocol.CommandError> {
+    let n_t = req.mesh.triangles.len()
+    if n_t == 0u64 {
+        return .Ok(ba_commands.svc.types.RemeshResp {
+            mesh: req.mesh.clone(),
+            backend: "cpu",
+            warnings: Vec.new(),
+        })
+    }
+    let target: u64 = match req.target_tris {
+        .Some(t) => t,
+        .None => {
+            let r = if req.ratio <= 0.0f32 || req.ratio > 1.0f32 { 1.0f32 } else { req.ratio }
+            (n_t.to_f32() * r).to_u64()
+        }
+    }
+    if target >= n_t {
+        return .Ok(ba_commands.svc.types.RemeshResp {
+            mesh: req.mesh.clone(),
+            backend: "cpu",
+            warnings: Vec.new(),
+        })
+    }
+    let pkg_in = sgg_remesh_mesh_in(req.mesh.clone(), true)
+    let has_uvs = pkg_in.uvs.len() > 0u64
+    let cfg = ba_remesh_gpu.Decimate {
+        target_tris: target,
+        preserve_uv_seams: has_uvs,
+        preserve_boundaries: req.preserve_boundary,
+        preserve_sharp: true,
+    }
+    let dec_res: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.decimate(pkg_in, cfg)
+    let pkg_out = match dec_res {
+        .Ok(m) => m,
+        .Err(e) => return .Err(sgg_remesh_err(e)),
+    }
+    let out = sgg_remesh_mesh_out(pkg_out, 0u32, false)
+    .Ok(ba_commands.svc.types.RemeshResp {
+        mesh: out,
+        backend: "cpu",
+        warnings: Vec.new(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// GeonodesGpuSvcLive
+// ---------------------------------------------------------------------------
+
+pub layer GeonodesGpuSvcLive: ba_commands.svc.gpu_geom.GeonodesGpuSvc needs { graphics.gpu.Gpu, std.sys.Env } {
+    fn evaluate(req: ba_commands.svc.types.GeonodesEvalReq) -> Result<ba_commands.svc.types.GeonodesEvalResp, ba_protocol.CommandError> {
+        sgg_geonodes_live(req)
+    }
+}
+
+priv fn sgg_geonodes_err(e: ba_geonodes_gpu.Error) -> ba_protocol.CommandError {
+    ba_protocol.CommandError.new(.BlenderError, e.message.clone())
+}
+
+priv fn sgg_geonodes_const_texture() -> ba_geonodes_gpu.Texture {
+    let pixels = Vec.with_capacity<f32>(1u64)
+    pixels.push(1.0f32)
+    ba_geonodes_gpu.Texture.Height {
+        size: [1u32, 1u32],
+        pixels: pixels,
+    }
+}
+
+priv fn sgg_geonodes_primitive(
+    kind: str,
+    size: [f32; 3],
+    segments: u32,
+    radius: f32,
+) -> ba_geonodes_gpu.MeshPrimitive {
+    let k = std.text.lower(kind)
+    if k == "plane" || k == "grid" {
+        let seg = if segments < 2u32 { 2u32 } else { segments }
+        return ba_geonodes_gpu.MeshPrimitive.Grid {
+            vertices: [seg, seg],
+            size: ba_geonodes_gpu.Vec2.new(size[0], size[1]),
+        }
+    }
+    if k == "sphere" || k == "uv_sphere" {
+        let seg = if segments < 3u32 { 3u32 } else { segments }
+        let rad = if radius > 0.0f32 { radius } else { size[0] * 0.5f32 }
+        return ba_geonodes_gpu.MeshPrimitive.UVSphere {
+            segments: seg,
+            rings: seg,
+            radius: rad,
+        }
+    }
+    if k == "ico_sphere" || k == "icosphere" {
+        let sub = if segments < 1u32 { 1u32 } else { segments }
+        let rad = if radius > 0.0f32 { radius } else { size[0] * 0.5f32 }
+        return ba_geonodes_gpu.MeshPrimitive.IcoSphere {
+            subdivisions: sub,
+            radius: rad,
+        }
+    }
+    if k == "cylinder" {
+        let seg = if segments < 3u32 { 3u32 } else { segments }
+        let rad = if radius > 0.0f32 { radius } else { size[0] * 0.5f32 }
+        let depth = if size[2] > 0.0f32 { size[2] } else { size[1] }
+        return ba_geonodes_gpu.MeshPrimitive.Cylinder {
+            vertices: seg,
+            radius: rad,
+            depth: depth,
+        }
+    }
+    if k == "cone" {
+        let seg = if segments < 3u32 { 3u32 } else { segments }
+        let rad = if radius > 0.0f32 { radius } else { size[0] * 0.5f32 }
+        let depth = if size[2] > 0.0f32 { size[2] } else { size[1] }
+        return ba_geonodes_gpu.MeshPrimitive.Cone {
+            vertices: seg,
+            radius_bottom: rad,
+            radius_top: 0.0f32,
+            depth: depth,
+        }
+    }
+    if k == "torus" {
+        let seg = if segments < 3u32 { 3u32 } else { segments }
+        let minor = if seg >= 6u32 { seg / 2u32 } else { 3u32 }
+        let major = if radius > 0.0f32 { radius } else { size[0] * 0.5f32 }
+        let tube = size[1] * 0.25f32
+        return ba_geonodes_gpu.MeshPrimitive.Torus {
+            major_segments: seg,
+            minor_segments: minor,
+            major_radius: major,
+            minor_radius: tube,
+        }
+    }
+    ba_geonodes_gpu.MeshPrimitive.Cube {
+        size: ba_geonodes_gpu.Vec3.from_array(size),
+    }
+}
+
+priv fn sgg_geonodes_modifier(
+    kind: str,
+    amount: f32,
+    iterations: u32,
+) -> ba_geonodes_gpu.Modifier {
+    let k = std.text.lower(kind)
+    if k == "subsurf" || k == "subdivision" || k == "subdivide" {
+        return ba_geonodes_gpu.Modifier.Subsurf(ba_geonodes_gpu.Subsurf {
+            levels: iterations,
+            simple: false,
+        })
+    }
+    if k == "mirror" {
+        return ba_geonodes_gpu.Modifier.Mirror(ba_geonodes_gpu.Mirror {
+            axes: [true, false, false],
+            bisect: false,
+            merge: .None,
+        })
+    }
+    if k == "array" {
+        let count = if iterations > 0u32 { iterations } else { 1u32 }
+        return ba_geonodes_gpu.Modifier.Array(ba_geonodes_gpu.Array {
+            count: count,
+            constant: ba_geonodes_gpu.Vec3.ZERO,
+            relative: ba_geonodes_gpu.Vec3.ZERO,
+            object: ba_geonodes_gpu.Mat4.IDENTITY,
+            merge: .None,
+        })
+    }
+    if k == "solidify" {
+        return ba_geonodes_gpu.Modifier.Solidify(ba_geonodes_gpu.Solidify {
+            thickness: amount,
+            offset: 0.0f32,
+            rim: true,
+        })
+    }
+    if k == "bevel" {
+        let seg = if iterations > 0u32 { iterations } else { 1u32 }
+        return ba_geonodes_gpu.Modifier.Bevel(ba_geonodes_gpu.Bevel {
+            width: amount,
+            segments: seg,
+            mode: ba_geonodes_gpu.BevelMode.Edges,
+        })
+    }
+    ba_geonodes_gpu.Modifier.Displace(ba_geonodes_gpu.Displace {
+        texture: sgg_geonodes_const_texture(),
+        direction: ba_geonodes_gpu.Direction.Normal,
+        strength: amount,
+        midlevel: 0.0f32,
+    })
+}
+
+priv fn sgg_geonodes_mesh_area(positions: [[f32; 3]], faces: [Vec<u32>]) -> f32 {
+    let total = 0.0f32
+    let npos = positions.len()
+    let fi = 0u64
+    while fi < faces.len() {
+        let face = faces[fi]
+        let fl = face.len()
+        if fl >= 3u64 {
+            let i0 = face[0].to_u64()
+            if i0 < npos {
+                let p0 = positions[i0]
+                let j = 1u64
+                while j + 1u64 < fl {
+                    let i1 = face[j].to_u64()
+                    let i2 = face[j + 1u64].to_u64()
+                    if i1 < npos && i2 < npos {
+                        let p1 = positions[i1]
+                        let p2 = positions[i2]
+                        let cr = sgg_v3_cross(sgg_v3_sub(p1, p0), sgg_v3_sub(p2, p0))
+                        total = total + 0.5f32 * std.f32.sqrt(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2])
+                    }
+                    j = j + 1u64
+                }
+            }
+        }
+        fi = fi + 1u64
+    }
+    total
+}
+
+priv fn sgg_geonodes_faces_to_topology(faces: [Vec<u32>]) -> Result<ba_geonodes_gpu.Topology, ba_geonodes_gpu.Error> {
+    let topo = ba_geonodes_gpu.Topology.empty()
+    let fi = 0u64
+    while fi < faces.len() {
+        let face = faces[fi]
+        let r: Result<(), ba_geonodes_gpu.Error> = try topo.push(face.view_of())
+        match r {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+        fi = fi + 1u64
+    }
+    .Ok(topo)
+}
+
+priv fn sgg_geonodes_build_graph(req: ba_commands.svc.types.GeonodesEvalReq) -> Result<ba_geonodes_gpu.NodeGraph, ba_geonodes_gpu.Error> {
+    let positions = req.mesh.positions.clone()
+    let faces = req.mesh.faces.clone()
+    let area = sgg_geonodes_mesh_area(positions.view_of(), faces.view_of())
+    let nodes: Vec<ba_geonodes_gpu.Node> = Vec.with_capacity(req.graph.nodes.len())
+    let ni = 0u64
+    while ni < req.graph.nodes.len() {
+        let node = req.graph.nodes[ni].clone()
+        let built: ba_geonodes_gpu.Node = match move node {
+            .InputMesh { source } => {
+                let _ = source
+                let topo_res: Result<ba_geonodes_gpu.Topology, ba_geonodes_gpu.Error> = sgg_geonodes_faces_to_topology(faces.view_of())
+                let topo = match topo_res {
+                    .Ok(t) => t,
+                    .Err(e) => return .Err(e),
+                }
+                let pos3: Vec<ba_geonodes_gpu.Vec3> = Vec.with_capacity(positions.len())
+                let pi = 0u64
+                while pi < positions.len() {
+                    pos3.push(ba_geonodes_gpu.Vec3.from_array(positions[pi]))
+                    pi = pi + 1u64
+                }
+                let uvs: Vec<ba_geonodes_gpu.Vec2> = Vec.new()
+                let mesh_res: Result<ba_geonodes_gpu.Mesh, ba_geonodes_gpu.Error> = try ba_geonodes_gpu.Mesh.new_cpu(pos3.view_of(), topo, uvs.view_of())
+                match mesh_res {
+                    .Ok(m) => ba_geonodes_gpu.Node.Input(m),
+                    .Err(e) => return .Err(e),
+                }
+            }
+            .MeshPrimitive { kind, size, segments, radius } => {
+                ba_geonodes_gpu.Node.MeshPrimitive(sgg_geonodes_primitive(kind, size, segments, radius))
+            }
+            .Modifier { input, kind, amount, iterations } => {
+                ba_geonodes_gpu.Node.Modifier {
+                    input: input.to_u64(),
+                    modifier: sgg_geonodes_modifier(kind, amount, iterations),
+                }
+            }
+            .TransformGeometry { input, matrix } => {
+                ba_geonodes_gpu.Node.TransformGeometry {
+                    input: input.to_u64(),
+                    transform: ba_geonodes_gpu.Mat4.from_cols_array(matrix),
+                }
+            }
+            .SetPosition { input, offset } => {
+                ba_geonodes_gpu.Node.SetPosition {
+                    input: input.to_u64(),
+                    position: ba_geonodes_gpu.FieldExpr.Position,
+                    offset: ba_geonodes_gpu.FieldExpr.Vector(ba_geonodes_gpu.Vec3.from_array(offset)),
+                    selection: ba_geonodes_gpu.FieldExpr.Bool(true),
+                }
+            }
+            .SubdivideMesh { input, levels } => {
+                ba_geonodes_gpu.Node.SubdivideMesh {
+                    input: input.to_u64(),
+                    levels: levels,
+                }
+            }
+            .ExtrudeMesh { input, offset } => {
+                ba_geonodes_gpu.Node.ExtrudeMesh {
+                    input: input.to_u64(),
+                    offset: ba_geonodes_gpu.Vec3.from_array(offset),
+                }
+            }
+            .DistributePointsOnFaces { input, density, min_distance, seed } => {
+                let d = if density > 0.0f32 { density } else { 0.0f32 }
+                let raw = area * d
+                let count = if raw <= 0.0f32 { 0u32 } else { raw.to_u32() }
+                ba_geonodes_gpu.Node.DistributePointsOnFaces {
+                    input: input.to_u64(),
+                    settings: ba_geonodes_gpu.DistributePoints {
+                        count: count,
+                        seed: seed,
+                        min_distance: min_distance,
+                    },
+                }
+            }
+            .InstanceOnPoints { points, prototype, transform } => {
+                ba_geonodes_gpu.Node.InstanceOnPoints {
+                    points: points.to_u64(),
+                    prototype: prototype.to_u64(),
+                    transform: ba_geonodes_gpu.Mat4.from_cols_array(transform),
+                }
+            }
+            .RealizeInstances { input } => {
+                ba_geonodes_gpu.Node.RealizeInstances { input: input.to_u64() }
+            }
+            .JoinGeometry { inputs } => {
+                let ids: Vec<u64> = Vec.with_capacity(inputs.len())
+                let ii = 0u64
+                while ii < inputs.len() {
+                    ids.push(inputs[ii].to_u64())
+                    ii = ii + 1u64
+                }
+                ba_geonodes_gpu.Node.JoinGeometry(ids)
+            }
+            .MergeByDistance { input, distance } => {
+                ba_geonodes_gpu.Node.MergeByDistance {
+                    input: input.to_u64(),
+                    distance: distance,
+                }
+            }
+            .SetShadeSmooth { input, smooth } => {
+                ba_geonodes_gpu.Node.SetShadeSmooth {
+                    input: input.to_u64(),
+                    smooth: smooth,
+                }
+            }
+            .SetMaterial { input, material } => {
+                ba_geonodes_gpu.Node.SetMaterial {
+                    input: input.to_u64(),
+                    material: material,
+                }
+            }
+        }
+        nodes.push(built)
+        ni = ni + 1u64
+    }
+    .Ok(ba_geonodes_gpu.NodeGraph {
+        nodes: nodes,
+        output: req.graph.output.to_u64(),
+    })
+}
+
+priv fn sgg_geonodes_faces_out(topo: ba_geonodes_gpu.Topology) -> Vec<Vec<u32>> {
+    let faces: Vec<Vec<u32>> = Vec.with_capacity(topo.face_count())
+    let fc = topo.face_count()
+    let fi = 0u64
+    while fi < fc {
+        let f = topo.face(fi)
+        let row: Vec<u32> = Vec.with_capacity(f.len())
+        let k = 0u64
+        while k < f.len() {
+            row.push(f[k])
+            k = k + 1u64
+        }
+        faces.push(row)
+        fi = fi + 1u64
+    }
+    faces
+}
+
+priv fn sgg_geonodes_resp_cpu(
+    move sv: ba_geonodes_gpu.SocketValue,
+    adapter: str,
+) -> Result<ba_commands.svc.types.GeonodesEvalResp, ba_protocol.CommandError> {
+    let m = match move sv {
+        .Mesh(m) => m,
+        .Instances(_) => {
+            return .Err(ba_protocol.CommandError.new(.ValidationError, "geometry nodes output is not a mesh"))
+        }
+    }
+    let ba_geonodes_gpu.Mesh {
+        positions: pos_buf,
+        normals: nrm_buf,
+        uvs: _,
+        topology: topo,
+        indices: _,
+        face_offsets: _,
+        materials: _,
+        smooth: _
+    } = move m
+    let pos_res: Result<Vec<ba_geonodes_gpu.Vec4>, ba_geonodes_gpu.Error> = try pos_buf.cpu_vec4()
+    let pos4 = match pos_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(sgg_geonodes_err(e)),
+    }
+    let nrm_res: Result<Vec<ba_geonodes_gpu.Vec4>, ba_geonodes_gpu.Error> = try nrm_buf.cpu_vec4()
+    let nrm4 = match nrm_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(sgg_geonodes_err(e)),
+    }
+    let positions: Vec<[f32; 3]> = Vec.with_capacity(pos4.len())
+    let pi = 0u64
+    while pi < pos4.len() {
+        let p = pos4[pi]
+        positions.push([p.x, p.y, p.z])
+        pi = pi + 1u64
+    }
+    let normals: Vec<[f32; 3]> = Vec.with_capacity(nrm4.len())
+    let ni = 0u64
+    while ni < nrm4.len() {
+        let n = nrm4[ni]
+        normals.push([n.x, n.y, n.z])
+        ni = ni + 1u64
+    }
+    let faces = sgg_geonodes_faces_out(topo)
+    let warnings: Vec<str> = Vec.new()
+    .Ok(ba_commands.svc.types.GeonodesEvalResp {
+        positions: positions,
+        normals: normals,
+        faces: faces,
+        adapter: adapter.clone(),
+        warnings: warnings,
+    })
+}
+
+priv fn sgg_geonodes_resp_gpu(
+    move sv: ba_geonodes_gpu.SocketValue,
+    mut e: ba_geonodes_gpu.Engine,
+    adapter: str,
+) -> Result<ba_commands.svc.types.GeonodesEvalResp, ba_protocol.CommandError> needs { graphics.gpu.Gpu } {
+    let m = match move sv {
+        .Mesh(m) => m,
+        .Instances(_) => {
+            return .Err(ba_protocol.CommandError.new(.ValidationError, "geometry nodes output is not a mesh"))
+        }
+    }
+    let ba_geonodes_gpu.Mesh {
+        positions: pos_buf,
+        normals: nrm_buf,
+        uvs: _,
+        topology: topo,
+        indices: _,
+        face_offsets: _,
+        materials: _,
+        smooth: _
+    } = move m
+    let pos_res: Result<Vec<ba_geonodes_gpu.Vec4>, ba_geonodes_gpu.Error> = try e.download_vec4(pos_buf)
+    let pos4 = match pos_res {
+        .Ok(v) => v,
+        .Err(err) => return .Err(sgg_geonodes_err(err)),
+    }
+    let nrm_res: Result<Vec<ba_geonodes_gpu.Vec4>, ba_geonodes_gpu.Error> = try e.download_vec4(nrm_buf)
+    let nrm4 = match nrm_res {
+        .Ok(v) => v,
+        .Err(err) => return .Err(sgg_geonodes_err(err)),
+    }
+    let positions: Vec<[f32; 3]> = Vec.with_capacity(pos4.len())
+    let pi = 0u64
+    while pi < pos4.len() {
+        let p = pos4[pi]
+        positions.push([p.x, p.y, p.z])
+        pi = pi + 1u64
+    }
+    let normals: Vec<[f32; 3]> = Vec.with_capacity(nrm4.len())
+    let ni = 0u64
+    while ni < nrm4.len() {
+        let n = nrm4[ni]
+        normals.push([n.x, n.y, n.z])
+        ni = ni + 1u64
+    }
+    let faces = sgg_geonodes_faces_out(topo)
+    let warnings: Vec<str> = Vec.new()
+    .Ok(ba_commands.svc.types.GeonodesEvalResp {
+        positions: positions,
+        normals: normals,
+        faces: faces,
+        adapter: adapter.clone(),
+        warnings: warnings,
+    })
+}
+
+priv fn sgg_geonodes_live(req: ba_commands.svc.types.GeonodesEvalReq) -> Result<ba_commands.svc.types.GeonodesEvalResp, ba_protocol.CommandError> needs { graphics.gpu.Gpu, std.sys.Env } {
+    let graph_res: Result<ba_geonodes_gpu.NodeGraph, ba_geonodes_gpu.Error> = sgg_geonodes_build_graph(req)
+    let graph = match graph_res {
+        .Ok(g) => g,
+        .Err(e) => return .Err(sgg_geonodes_err(e)),
+    }
+    if ba_host.gpu_available() {
+        let ere: Result<ba_geonodes_gpu.Engine, ba_geonodes_gpu.Error> = try ba_geonodes_gpu.Engine.gpu()
+        let engine = match ere {
+            .Ok(e) => e,
+            .Err(err) => return .Err(sgg_geonodes_err(err)),
+        }
+        defer { engine.destroy() }
+        let adapter = engine.adapter_name()
+        let sv_res: Result<ba_geonodes_gpu.SocketValue, ba_geonodes_gpu.Error> = try graph.evaluate(mut engine)
+        let sv = match sv_res {
+            .Ok(v) => v,
+            .Err(e) => return .Err(sgg_geonodes_err(e)),
+        }
+        sgg_geonodes_resp_gpu(move sv, mut engine, adapter)
+    } else {
+        let sv_res: Result<ba_geonodes_gpu.SocketValue, ba_geonodes_gpu.Error> = try graph.evaluate_cpu()
+        let sv = match sv_res {
+            .Ok(v) => v,
+            .Err(e) => return .Err(sgg_geonodes_err(e)),
+        }
+        sgg_geonodes_resp_cpu(move sv, "CPU")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EvalGpuSvcLive
+// ---------------------------------------------------------------------------
+
+pub layer EvalGpuSvcLive: ba_commands.svc.gpu_geom.EvalGpuSvc needs { graphics.gpu.Gpu, std.sys.Env } {
+    fn available() -> bool {
+        ba_host.gpu_available()
+    }
+    fn evaluate_stack(req: ba_commands.svc.types.EvalGpuReq) -> Result<ba_commands.svc.types.EvalGpuResp, ba_protocol.CommandError> {
+        sgg_eval_live(req)
+    }
+}
+
+priv fn sgg_eval_err(e: ba_eval_gpu.Error) -> ba_protocol.CommandError {
+    ba_protocol.CommandError.new(.BlenderError, e.message.clone())
+}
+
+priv fn sgg_eval_modifier(m: ba_commands.svc.types.EvalGpuModifier) -> ba_eval_gpu.Modifier {
+    let mv = m.clone()
+    match move mv {
+        .Armature { weights, poses, rig_to_mesh, preserve_volume } => {
+            let poses_out: Vec<Vec<ba_eval_gpu.Mat4>> = Vec.with_capacity(poses.len())
+            let pi = 0u64
+            while pi < poses.len() {
+                let src = poses[pi]
+                let row: Vec<ba_eval_gpu.Mat4> = Vec.with_capacity(src.len())
+                let mi = 0u64
+                while mi < src.len() {
+                    row.push(ba_eval_gpu.Mat4.from_cols_array(src[mi]))
+                    mi = mi + 1u64
+                }
+                poses_out.push(row)
+                pi = pi + 1u64
+            }
+            let rig_out: Vec<ba_eval_gpu.Mat4> = Vec.with_capacity(rig_to_mesh.len())
+            let ri = 0u64
+            while ri < rig_to_mesh.len() {
+                rig_out.push(ba_eval_gpu.Mat4.from_cols_array(rig_to_mesh[ri]))
+                ri = ri + 1u64
+            }
+            ba_eval_gpu.Modifier.Armature {
+                weights: weights,
+                poses: poses_out,
+                rig_to_mesh: rig_out,
+                preserve_volume: preserve_volume,
+            }
+        }
+        .Subsurf { levels, keep_corners, limit } => {
+            ba_eval_gpu.Modifier.Subsurf {
+                levels: levels,
+                keep_corners: keep_corners,
+                limit: limit,
+            }
+        }
+        .Displace { axis, distance } => {
+            ba_eval_gpu.Modifier.Displace {
+                axis: axis,
+                distance: distance,
+            }
+        }
+        .Shrinkwrap { triangles, offset } => {
+            ba_eval_gpu.Modifier.Shrinkwrap {
+                triangles: triangles,
+                offset: offset,
+            }
+        }
+        .Smooth { factor, iterations, axes, corrective, only_smooth } => {
+            ba_eval_gpu.Modifier.Smooth {
+                factor: factor,
+                iterations: iterations,
+                axes: axes,
+                corrective: corrective,
+                only_smooth: only_smooth,
+            }
+        }
+        .WeightedNormal { weight, threshold, mode } => {
+            ba_eval_gpu.Modifier.WeightedNormal {
+                weight: weight,
+                threshold: threshold,
+                mode: mode,
+            }
+        }
+    }
+}
+
+priv fn sgg_eval_live(req: ba_commands.svc.types.EvalGpuReq) -> Result<ba_commands.svc.types.EvalGpuResp, ba_protocol.CommandError> needs { graphics.gpu.Gpu, std.sys.Env } {
+    let mesh = ba_eval_gpu.Mesh {
+        positions: req.mesh.positions.clone(),
+        faces: req.mesh.faces.clone(),
+        edges: req.mesh.edges.clone(),
+    }
+    let stack_out: Vec<ba_eval_gpu.Modifier> = Vec.with_capacity(req.stack.len())
+    let si = 0u64
+    while si < req.stack.len() {
+        stack_out.push(sgg_eval_modifier(req.stack[si].clone()))
+        si = si + 1u64
+    }
+    let frames = if req.frames == 0u32 { 1u64 } else { req.frames.to_u64() }
+    let budget = if req.budget_bytes == 0u64 { ba_eval_gpu.DEFAULT_BUDGET } else { req.budget_bytes }
+    let res: Result<ba_eval_gpu.Output, ba_eval_gpu.Error> = if ba_host.gpu_available() {
+        try ba_eval_gpu.evaluate(mesh.clone(), stack_out.view_of(), frames, budget)
+    } else {
+        try ba_eval_gpu.evaluate_cpu(mesh.clone(), stack_out.view_of(), frames, budget)
+    }
+    let out = match res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(sgg_eval_err(e)),
+    }
+    let warnings: Vec<str> = Vec.new()
+    .Ok(ba_commands.svc.types.EvalGpuResp {
+        positions: out.positions.clone(),
+        normals: out.normals.clone(),
+        faces: out.faces.clone(),
+        adapter: out.adapter.clone(),
+        warnings: warnings,
+    })
+}

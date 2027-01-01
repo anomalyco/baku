@@ -404,7 +404,7 @@ priv fn upd_proc_ok(e: std.sys.Exit) -> bool {
 }
 
 pub fn upd_release_notes(cli: str, previous: Option<str>, installed: str) -> Vec<(str, str)>
-    needs { std.sys.Process, ba_bridge.Bridge } {
+    needs { std.sys.Process } {
     let previous_var = match previous {
         .Some(p) => match upd_parse_semver(p) {
             .Some(v) => v
@@ -610,9 +610,9 @@ priv fn upd_farm_wait(runtime: str, install_root: str, old_exe: str) -> Result<b
     .Err("waiting for farm restart")
 }
 
-priv fn upd_build_version() -> str needs { ba_bridge.Bridge } {
-    let raw = ba_bridge.rt_static_data(6u8)
-    let items = ba_bridge.decode_bsl(raw)
+priv fn upd_build_version() -> str  {
+    let raw = rt_static_data(6u8)
+    let items = ba_host.decode_bsl(raw)
     if items.is_empty() {
         return "0.0.0".clone()
     }
@@ -622,9 +622,7 @@ priv fn upd_build_version() -> str needs { ba_bridge.Bridge } {
 // ---------------- execution ----------------
 
 priv fn upd_execute(g: Globals, opts: UpdOptions) -> Result<std.json.Value, str>
-    needs { ba_bridge.Bridge, std.sys.Fs, std.sys.Env, std.sys.Process,
-        std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll,
-        std.sys.TlsRoots, ba_supervisor.SupOs, tls.Tls } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, ba_supervisor.SupOs, tls.Tls } {
     let ip = upd_installed_prefix()
     let receipt_prefix = match ip {
         .Some(p) => p
@@ -755,9 +753,7 @@ priv fn upd_execute(g: Globals, opts: UpdOptions) -> Result<std.json.Value, str>
 }
 
 pub fn exec_update(g: Globals, args: Vec<str>) -> i32
-    needs { ba_bridge.Bridge, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process,
-        std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll,
-        std.sys.TlsRoots, ba_supervisor.SupOs, tls.Tls } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, ba_supervisor.SupOs, tls.Tls } {
     let opts_res = upd_options_parse(args)
     let opts = match opts_res {
         .Ok(o) => o

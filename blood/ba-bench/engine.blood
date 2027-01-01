@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 namespace ba_bench
 
-// Engine facade for the pure-Blood benchmark harness: wraps the Rust
-// `ba_bridge.Bridge` control-plane bridge (`ba_eng_*`) and the subset of
-// `libba_ffi` (`ba_scene_*`, `ba_object_*`, `ba_camera_*`, `ba_light_*`,
-// `ba_mesh_*`, `ba_shader_*`, `ba_material_*`, `ba_ext_*`) needed to
+// Engine facade for the pure-Blood benchmark harness: wraps the pure-Blood
+// ba_host engine-box entrypoints and the subset of the ba_ffi exports
+// (ba_scene_*, ba_object_*, ba_camera_*, ba_light_*,
+// ba_mesh_*, ba_shader_*, ba_material_*, ba_ext_*) needed to
 // author native-engine-backed scenes, dispatch commands and jobs through an
 // isolated in-process engine, and build real `.blend` fixtures for tests.
 
@@ -259,12 +259,12 @@ priv fn eng_read_lp(data: [u8], at: u64) -> Option<([u8], u64)> {
 
 priv fn eng_parse_version(out: [u8]) -> str fails { BenchError } {
     if out.len() < 27u64 {
-        fail berr("malformed ba_eng_new output (too short)")
+        fail berr("malformed eng_new output (too short)")
     }
     let n = std.bytes.load_u32_le(out, 23u64).to_u64()
     let end = 27u64 + n
     if end > out.len() {
-        fail berr("malformed ba_eng_new output (truncated version)")
+        fail berr("malformed eng_new output (truncated version)")
     }
     std.text.from_utf8_lossy(out[27u64..end])
 }
@@ -323,7 +323,7 @@ priv fn eng_parse_cmd_reply(out: [u8]) -> std.json.Value fails { BenchError } {
     fail berr("${ecode}: ${msg} | fix: ${hint}")
 }
 
-priv fn eng_new_bridge(runtime_dir: str, gpu: bool, session: str) -> (u64, str) needs { ba_bridge.Bridge, BenchOs } fails { BenchError } {
+priv fn eng_new_bridge(runtime_dir: str, gpu: bool, session: str) -> (u64, str) needs { ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, BenchOs } fails { BenchError } {
     let items = Vec.new<str>()
     items.push("session")
     items.push(session.clone())
@@ -343,41 +343,40 @@ priv fn eng_new_bridge(runtime_dir: str, gpu: bool, session: str) -> (u64, str) 
     items.push(eng_bool_str(gpu))
     let opts = encode_bsl(items.view_of())
     os_tmp_env_lock_save()?
-    let eng = ba_bridge.Bridge.eng_new(opts)
+    let new_res = ba_host.eng_new(opts)
     os_tmp_env_restore_unlock()
-    if eng == 0u64 {
-        let err = ba_bridge.take_err_str()
-        let detail: str = if err.is_empty() { "engine initialization failed" } else { err }
-        fail berr(detail)
+    let (eng, out) = match new_res {
+        .Ok(pair) => pair,
+        .Err(err) => {
+            let detail: str = if err.is_empty() { "engine initialization failed" } else { err }
+            fail berr(detail)
+        }
     }
-    let out = ba_bridge.take_out_bytes()
     let ver_res: Result<str, BenchError> = try { .Ok(eng_parse_version(out)?) } catch { e => .Err(e) }
     let version = match ver_res {
         .Ok(v) => v,
         .Err(e) => {
-            ba_bridge.Bridge.eng_free(eng)
+            ba_host.eng_free(eng)
             fail e
         }
     }
     (eng, version)
 }
 
-priv fn eng_dispatch_raw(eng: u64, req_id: str, cmd: str, params: std.json.Value) -> std.json.Value needs { ba_bridge.Bridge } fails { BenchError } {
+priv fn eng_dispatch_raw(eng: u64, req_id: str, cmd: str, params: std.json.Value) -> std.json.Value needs { ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
     if eng == 0u64 {
         fail berr("engine handle is zero")
     }
     let req_bin = eng_build_cmd_req(req_id, cmd, params)
-    let rc = ba_bridge.Bridge.eng_exec_cmd(eng, req_bin.view_of(), 0u64)
+    let (rc, out, err) = ba_host.eng_exec_cmd(eng, req_bin.view_of(), 0u64)
     if rc != 0i32 {
-        let err = ba_bridge.take_err_str()
-        let detail: str = if err.is_empty() { "${cmd} failed (ba_eng_exec_cmd rc ${rc})" } else { err }
+        let detail: str = if err.is_empty() { "${cmd} failed (eng_exec_cmd rc ${rc})" } else { err }
         fail berr(detail)
     }
-    let out = ba_bridge.take_out_bytes()
     eng_parse_cmd_reply(out)?
 }
 
-priv fn eng_dispatch_set_frame(eng: u64, frame: i32) -> std.json.Value needs { ba_bridge.Bridge } fails { BenchError } {
+priv fn eng_dispatch_set_frame(eng: u64, frame: i32) -> std.json.Value needs { ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
     if eng == 0u64 {
         fail berr("engine handle is zero")
     }
@@ -387,13 +386,11 @@ priv fn eng_dispatch_set_frame(eng: u64, frame: i32) -> std.json.Value needs { b
     req.push_byte(0u8)
     req.push_u32_le(0u32)
     req.push_u32_le(0u32)
-    let rc = ba_bridge.Bridge.eng_exec_cmd(eng, req.view_of(), 0u64)
+    let (rc, out, err) = ba_host.eng_exec_cmd(eng, req.view_of(), 0u64)
     if rc != 0i32 {
-        let err = ba_bridge.take_err_str()
-        let detail: str = if err.is_empty() { "scene.set_frame failed (ba_eng_exec_cmd rc ${rc})" } else { err }
+        let detail: str = if err.is_empty() { "scene.set_frame failed (eng_exec_cmd rc ${rc})" } else { err }
         fail berr(detail)
     }
-    let out = ba_bridge.take_out_bytes()
     eng_parse_cmd_reply(out)?
 }
 
@@ -419,18 +416,16 @@ priv fn eng_build_job_bin(job_id: str, cmd: str, params: std.json.Value, req_id:
     out
 }
 
-priv fn eng_dispatch_job_raw(eng: u64, job_id: str, req_id: str, cmd: str, params: std.json.Value, counter_id: u64) -> std.json.Value needs { ba_bridge.Bridge, BenchOs } fails { BenchError } {
+priv fn eng_dispatch_job_raw(eng: u64, job_id: str, req_id: str, cmd: str, params: std.json.Value, counter_id: u64) -> std.json.Value needs { ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, BenchOs } fails { BenchError } {
     if eng == 0u64 {
         fail berr("engine handle is zero")
     }
     let job_bin = eng_build_job_bin(job_id, cmd, params, req_id, "", 0i32)
-    let rc = ba_bridge.Bridge.eng_exec_job(eng, job_bin.view_of(), 0u64, BenchOs.progress_tramp_addr(), counter_id)
+    let (rc, out, err) = ba_host.eng_exec_job(eng, job_bin.view_of(), 0u64, BenchOs.progress_tramp_addr(), counter_id)
     if rc != 0i32 {
-        let err = ba_bridge.take_err_str()
-        let detail: str = if err.is_empty() { "${cmd} job failed (ba_eng_exec_job rc ${rc})" } else { err }
+        let detail: str = if err.is_empty() { "${cmd} job failed (eng_exec_job rc ${rc})" } else { err }
         fail berr(detail)
     }
-    let out = ba_bridge.take_out_bytes()
     if out.len() < 13u64 {
         fail berr("malformed engine job reply")
     }
@@ -665,8 +660,8 @@ priv fn eng_material_name(sc: u64, id: u32) -> str needs { BenchFfi } fails { Be
 
 // --- hooks ----------------------------------------------------------------------------------
 
-pub fn engine_init_hooks() needs { ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
-    ba_bridge.Bridge.eng_install_cp_hook(ba_supervisor.cp_hook_tramp_addr(), 0u64)
+pub fn engine_init_hooks() needs { ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+    ba_host.install_cp_hook(ba_supervisor.cp_hook_tramp_addr(), 0u64)
 }
 
 // --- BenchEngine ----------------------------------------------------------------------------
@@ -684,7 +679,7 @@ pub struct BenchEngine {
     pub current_render_engine: str
 }
 
-pub fn BenchEngine.init_default(gpu: bool) -> BenchEngine needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
+pub fn BenchEngine.init_default(gpu: bool) -> BenchEngine needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
     engine_init_hooks()
     let base = eng_temp_base()
     let runtime_dir = fs_mkdtemp(base, "bb-")?
@@ -721,7 +716,7 @@ pub fn BenchEngine.init_default(gpu: bool) -> BenchEngine needs { BenchFfi, Benc
         },
         .Err(e) => {
             if eng_handle != 0u64 {
-                ba_bridge.Bridge.eng_free(eng_handle)
+                ba_host.eng_free(eng_handle)
             }
             fs_remove_tree(runtime_dir)
             fail e
@@ -729,7 +724,7 @@ pub fn BenchEngine.init_default(gpu: bool) -> BenchEngine needs { BenchFfi, Benc
     }
 }
 
-pub fn BenchEngine.probe_init_only(gpu: bool) -> (f64, str, std.json.Value) needs { BenchOs, std.sys.Fs, std.sys.Env, ba_bridge.Bridge } fails { BenchError } {
+pub fn BenchEngine.probe_init_only(gpu: bool) -> (f64, str, std.json.Value) needs { BenchOs, std.sys.Fs, std.sys.Env, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
     let base = eng_temp_base()
     let runtime_dir = fs_mkdtemp(base, "bb-")?
     let eng_handle: u64 = 0u64
@@ -741,7 +736,7 @@ pub fn BenchEngine.probe_init_only(gpu: bool) -> (f64, str, std.json.Value) need
         .Ok((init_ms, version))
     } catch { e => .Err(e) }
     if eng_handle != 0u64 {
-        ba_bridge.Bridge.eng_free(eng_handle)
+        ba_host.eng_free(eng_handle)
     }
     fs_remove_tree(runtime_dir)
     match res {
@@ -750,13 +745,13 @@ pub fn BenchEngine.probe_init_only(gpu: bool) -> (f64, str, std.json.Value) need
     }
 }
 
-pub fn BenchEngine.close(mut e: BenchEngine) needs { BenchFfi, ba_bridge.Bridge, std.sys.Fs } {
+pub fn BenchEngine.close(mut e: BenchEngine) needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs } {
     if e.scene_handle != 0u64 {
         let _ = BenchFfi.scene_free(e.scene_handle)
         e.scene_handle = 0u64
     }
     if e.eng_handle != 0u64 {
-        ba_bridge.Bridge.eng_free(e.eng_handle)
+        ba_host.eng_free(e.eng_handle)
         e.eng_handle = 0u64
     }
     if e.own_runtime && !e.runtime_dir.is_empty() {
@@ -772,7 +767,7 @@ pub fn BenchEngine.gpu_info(e: BenchEngine) -> std.json.Value {
     eng_gpu_info(e.gpu)
 }
 
-pub fn BenchEngine.sync_to_bridge(mut e: BenchEngine) needs { BenchFfi, ba_bridge.Bridge } fails { BenchError } {
+pub fn BenchEngine.sync_to_bridge(mut e: BenchEngine) needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
     if !e.scene_dirty {
         return
     }
@@ -788,7 +783,7 @@ pub fn BenchEngine.sync_to_bridge(mut e: BenchEngine) needs { BenchFfi, ba_bridg
     e.scene_dirty = false
 }
 
-pub fn BenchEngine.dispatch(mut e: BenchEngine, cmd: str, params: std.json.Value) -> std.json.Value needs { BenchFfi, ba_bridge.Bridge } fails { BenchError } {
+pub fn BenchEngine.dispatch(mut e: BenchEngine, cmd: str, params: std.json.Value) -> std.json.Value needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
     if e.scene_dirty {
         e.sync_to_bridge()?
     }
@@ -797,7 +792,7 @@ pub fn BenchEngine.dispatch(mut e: BenchEngine, cmd: str, params: std.json.Value
     eng_dispatch_raw(e.eng_handle, id, cmd, params)?
 }
 
-pub fn BenchEngine.dispatch_job(mut e: BenchEngine, job_id: str, cmd: str, params: std.json.Value, counter_id: u64) -> std.json.Value needs { BenchFfi, ba_bridge.Bridge, BenchOs } fails { BenchError } {
+pub fn BenchEngine.dispatch_job(mut e: BenchEngine, job_id: str, cmd: str, params: std.json.Value, counter_id: u64) -> std.json.Value needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, BenchOs } fails { BenchError } {
     if e.scene_dirty {
         e.sync_to_bridge()?
     }
@@ -806,7 +801,7 @@ pub fn BenchEngine.dispatch_job(mut e: BenchEngine, job_id: str, cmd: str, param
     eng_dispatch_job_raw(e.eng_handle, job_id, id, cmd, params, counter_id)?
 }
 
-pub fn BenchEngine.file_reset(mut e: BenchEngine, width: i32, height: i32, samples: i32, fps: i32) -> () needs { BenchFfi, ba_bridge.Bridge } fails { BenchError } {
+pub fn BenchEngine.file_reset(mut e: BenchEngine, width: i32, height: i32, samples: i32, fps: i32) -> () needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
     let rp = std.json.object()
     rp.push("width", j_i64(width.to_i64()))
     rp.push("height", j_i64(height.to_i64()))
@@ -829,7 +824,7 @@ pub fn BenchEngine.file_reset(mut e: BenchEngine, width: i32, height: i32, sampl
     e.scene_dirty = false
 }
 
-pub fn BenchEngine.file_open(mut e: BenchEngine, path: str) -> i32 needs { BenchFfi, ba_bridge.Bridge } fails { BenchError } {
+pub fn BenchEngine.file_open(mut e: BenchEngine, path: str) -> i32 needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
     let op = std.json.object()
     op.push("path", j_str(path))
     let id = "b-${e.req_seq}"
@@ -845,11 +840,11 @@ pub fn BenchEngine.file_open(mut e: BenchEngine, path: str) -> i32 needs { Bench
     count.to_i32()
 }
 
-pub fn BenchEngine.file_open_copy(mut e: BenchEngine, path: str) -> i32 needs { BenchFfi, ba_bridge.Bridge } fails { BenchError } {
+pub fn BenchEngine.file_open_copy(mut e: BenchEngine, path: str) -> i32 needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
     e.file_open(path)?
 }
 
-pub fn BenchEngine.file_save_exact(mut e: BenchEngine, path: str) -> u64 needs { BenchFfi, ba_bridge.Bridge, std.sys.Fs } fails { BenchError } {
+pub fn BenchEngine.file_save_exact(mut e: BenchEngine, path: str) -> u64 needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs } fails { BenchError } {
     if e.scene_dirty {
         e.sync_to_bridge()?
     }
@@ -874,7 +869,7 @@ pub fn BenchEngine.set_render_engine(mut e: BenchEngine, engine_name: str) -> ()
     e.scene_dirty = true
 }
 
-pub fn BenchEngine.depsgraph_update(mut e: BenchEngine) -> () needs { BenchFfi, ba_bridge.Bridge } fails { BenchError } {
+pub fn BenchEngine.depsgraph_update(mut e: BenchEngine) -> () needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
     if e.scene_dirty {
         e.sync_to_bridge()?
     }
@@ -888,14 +883,14 @@ pub fn BenchEngine.depsgraph_update(mut e: BenchEngine) -> () needs { BenchFfi, 
     let _ = eng_scene_info(e.scene_handle)?
 }
 
-pub fn BenchEngine.scene_inspect_json(mut e: BenchEngine) -> str needs { BenchFfi, ba_bridge.Bridge } fails { BenchError } {
+pub fn BenchEngine.scene_inspect_json(mut e: BenchEngine) -> str needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
     let p = std.json.object()
     p.push("detail", j_bool(true))
     let res = e.dispatch("scene.inspect", p.finish())?
     j_encode(res)
 }
 
-pub fn BenchEngine.object_world_pos(mut e: BenchEngine, name: str, frame: i32) -> [f64; 3] needs { BenchFfi, ba_bridge.Bridge } fails { BenchError } {
+pub fn BenchEngine.object_world_pos(mut e: BenchEngine, name: str, frame: i32) -> [f64; 3] needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
     let p = std.json.object()
     p.push("name", j_str(name))
     p.push("frame", j_i64(frame.to_i64()))
@@ -980,7 +975,7 @@ priv fn bench_engine_get_custom_prop(mut e: BenchEngine, object: str, prop: str)
     std.f64.from_bits(std.bytes.load_u64_le(buf.view_of(), 0u64))
 }
 
-pub fn BenchEngine.checkpoint(mut e: BenchEngine) -> str needs { BenchFfi, ba_bridge.Bridge, std.sys.Fs } fails { BenchError } {
+pub fn BenchEngine.checkpoint(mut e: BenchEngine) -> str needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs } fails { BenchError } {
     let id = "b-${e.req_seq}"
     e.req_seq = e.req_seq + 1u64
     let path = path_join(e.runtime_dir, "ckpt-${id}.blend")
@@ -988,7 +983,7 @@ pub fn BenchEngine.checkpoint(mut e: BenchEngine) -> str needs { BenchFfi, ba_br
     path
 }
 
-pub fn BenchEngine.restore(mut e: BenchEngine, ckpt: str) -> () needs { BenchFfi, ba_bridge.Bridge, std.sys.Fs } fails { BenchError } {
+pub fn BenchEngine.restore(mut e: BenchEngine, ckpt: str) -> () needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs } fails { BenchError } {
     if !fs_exists(ckpt) {
         fail berr("checkpoint '${ckpt}' does not exist")
     }
@@ -1069,7 +1064,7 @@ pub fn activate_cycles_device(gpu: bool, device: str) -> (str, str) fails { Benc
 
 // --- deterministic factory .blend bytes ----------------------------------------------------
 
-priv fn make_factory_blend_bytes() -> Vec<u8> needs { ba_bridge.Bridge, BenchOs, std.sys.Fs, std.sys.Env } fails { BenchError } {
+priv fn make_factory_blend_bytes() -> Vec<u8> needs { ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, BenchOs, std.sys.Fs, std.sys.Env } fails { BenchError } {
     let base = eng_temp_base()
     let runtime_dir = fs_mkdtemp(base, "bb-")?
     let blend_path = path_join(runtime_dir, "factory.blend")
@@ -1096,7 +1091,7 @@ priv fn make_factory_blend_bytes() -> Vec<u8> needs { ba_bridge.Bridge, BenchOs,
         let _ = eng_dispatch_raw(eng, "f1", "session.save", sp.finish())?
         .Ok(fs_read(blend_path)?)
     } catch { e => .Err(e) }
-    ba_bridge.Bridge.eng_free(eng)
+    ba_host.eng_free(eng)
     fs_remove_tree(runtime_dir)
     let bytes = match body_res {
         .Ok(b) => b,
@@ -1114,7 +1109,7 @@ priv fn make_factory_blend_bytes() -> Vec<u8> needs { ba_bridge.Bridge, BenchOs,
 
 // --- native-scene helpers for building real .blend fixtures --------------------------------
 
-pub fn native_scene_new_blank(tmp_dir: str) -> u64 needs { BenchFfi, BenchOs, std.sys.Fs, ba_bridge.Bridge } fails { BenchError } {
+pub fn native_scene_new_blank(tmp_dir: str) -> u64 needs { BenchFfi, BenchOs, std.sys.Fs, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
     let base = eng_abs_path(tmp_dir)
     let runtime_dir = fs_mkdtemp(base, "bb-")?
     let blend_path = path_join(runtime_dir, "blank.blend")
@@ -1136,7 +1131,7 @@ pub fn native_scene_new_blank(tmp_dir: str) -> u64 needs { BenchFfi, BenchOs, st
         .Ok(sc)
     } catch { e => .Err(e) }
     if eng_handle != 0u64 {
-        ba_bridge.Bridge.eng_free(eng_handle)
+        ba_host.eng_free(eng_handle)
     }
     let sc = match sc_res {
         .Ok(v) => v,

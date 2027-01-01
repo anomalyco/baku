@@ -1,107 +1,19 @@
 namespace ba_cli
 
-// Thin typed wrappers over the `ba_bridge.Bridge` C ABI (`ba_eng_runtime`).
-// All payloads are packed little-endian binary (`lp` = u32 LE length + raw
-// bytes, `BSL1` = count + lp[]).
+// Pure-Blood helpers over ba_host for static data and monotonic clock.
 
-pub fn rt_version() -> i32 needs { ba_bridge.Bridge } {
-    ba_bridge.rt_call_empty(ba_bridge.RT_VERSION)
+pub fn rt_static_data(sub: u8) -> Vec<u8> {
+    ba_host.static_data(sub)
 }
 
-pub fn rt_current_exe() -> i32 needs { ba_bridge.Bridge } {
-    ba_bridge.rt_call_empty(ba_bridge.RT_CURRENT_EXE)
+pub fn rt_static_str(sub: u8) -> str {
+    std.Vec.into_str_lossy(ba_host.static_data(sub))
 }
 
-pub fn rt_current_dir() -> i32 needs { ba_bridge.Bridge } {
-    ba_bridge.rt_call_empty(ba_bridge.RT_CURRENT_DIR)
+pub fn rt_monotonic_ns() -> u64 needs { ba_host.HostOs } {
+    ba_host.monotonic_ns()
 }
 
-pub fn rt_canonicalize(path: [u8]) -> i32 needs { ba_bridge.Bridge } {
-    ba_bridge.Bridge.eng_runtime(ba_bridge.RT_CANONICALIZE, path)
-}
-
-pub fn rt_file_stamp(path: [u8]) -> i32 needs { ba_bridge.Bridge } {
-    ba_bridge.Bridge.eng_runtime(ba_bridge.RT_FILE_STAMP, path)
-}
-
-pub fn rt_is_executable(path: [u8]) -> i32 needs { ba_bridge.Bridge } {
-    ba_bridge.Bridge.eng_runtime(ba_bridge.RT_IS_EXECUTABLE, path)
-}
-
-pub fn rt_sdk_files_pack() -> i32 needs { ba_bridge.Bridge } {
-    ba_bridge.rt_call_empty(ba_bridge.RT_SDK_FILES_PACK)
-}
-
-pub fn rt_discover_blood_exts() -> i32 needs { ba_bridge.Bridge } {
-    ba_bridge.rt_call_empty(ba_bridge.RT_DISCOVER_BLOOD_EXTS)
-}
-
-pub fn rt_discover_blood_exts_in(project_cwd: str) -> i32 needs { ba_bridge.Bridge } {
-    ba_bridge.Bridge.eng_runtime(ba_bridge.RT_DISCOVER_BLOOD_EXTS, std.bytes.of_str(project_cwd))
-}
-
-pub fn rt_os_arch() -> i32 needs { ba_bridge.Bridge } {
-    ba_bridge.rt_call_empty(ba_bridge.RT_OS_ARCH)
-}
-
-pub fn rt_direct_abi_tag() -> u64 needs { ba_bridge.Bridge } {
-    ba_bridge.rt_direct_abi_tag()
-}
-
-pub fn rt_monotonic_ns() -> u64 needs { ba_bridge.Bridge } {
-    ba_bridge.rt_monotonic_ns()
-}
-
-pub fn rt_run_process(argv_bsl: [u8], cwd: [u8], env_bsl: [u8]) -> i32
-    needs { ba_bridge.Bridge } {
-    let payload = Vec.new<u8>()
-    ba_bridge.push_lp(mut payload, argv_bsl)
-    ba_bridge.push_lp(mut payload, cwd)
-    ba_bridge.push_lp(mut payload, env_bsl)
-    ba_bridge.Bridge.eng_runtime(ba_bridge.RT_RUN_PROCESS, payload)
-}
-
-pub fn rt_file_lock_acquire(path: [u8]) -> i64 needs { ba_bridge.Bridge } {
-    if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_FILE_LOCK_ACQUIRE, path) != 0 {
-        return -1i64
-    }
-    let out = ba_bridge.take_out_bytes()
-    if out.len() < 8 {
-        return -1i64
-    }
-    let raw = ba_bridge.read_u64_le(out, 0)
-    if raw > 9223372036854775807u64 {
-        -1i64
-    } else {
-        raw.to_i64()
-    }
-}
-
-pub fn rt_file_lock_release(handle: i64) needs { ba_bridge.Bridge } {
-    if handle < 1i64 {
-        return
-    }
-    let payload = ba_bridge.u64_le_bytes(handle.to_u64())
-    let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_FILE_LOCK_RELEASE, payload)
-}
-
-pub fn rt_compile_legacy_blood(
-    runtime_root: str,
-    source: str,
-    display_name: str,
-    modules_bsl: [u8],
-    project_cwd: str,
-) -> i32 needs { ba_bridge.Bridge } {
-    let mods = ba_bridge.decode_bsl(modules_bsl)
-    let items = Vec.with_capacity<str>(4u64 + mods.len())
-    items.push(runtime_root.clone())
-    items.push(source.clone())
-    items.push(display_name.clone())
-    items.push(project_cwd.clone())
-    let i: u64 = 0
-    while i < mods.len() {
-        items.push(mods[i].clone())
-        i = i + 1u64
-    }
-    ba_bridge.Bridge.eng_runtime(ba_bridge.RT_COMPILE_LEGACY_BLOOD, ba_bridge.encode_bsl(items))
+pub fn rt_direct_abi_tag() -> u64 {
+    ba_spec.direct_abi_tag()
 }

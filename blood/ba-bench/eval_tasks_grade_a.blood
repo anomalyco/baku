@@ -776,7 +776,7 @@ pub fn evaluate_task(
     ctx: TaskContext,
     transcript: str,
     eff: EfficiencyMetrics,
-) -> Vec<OracleCheck> needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+) -> Vec<OracleCheck> needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
     match task_id {
         "lookdev-matgraph" => eval_lookdev_matgraph(ctx),
         "asset-edit-roundtrip" => eval_asset_edit_roundtrip(ctx),
@@ -1494,7 +1494,7 @@ pub fn eval_lookdev_prefinal_check(
     ctx: TaskContext,
     transcript: str,
     efficiency: EfficiencyMetrics,
-) -> Vec<OracleCheck> needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+) -> Vec<OracleCheck> needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
     let props: Vec<str> = ["Mug", "Book", "Plate", "Candle", "Vase", "Bowl"]
     let before = path_join(ctx.task_dir, "still_life.blend")
     let after = path_join(ctx.work_dir, "checked.blend")

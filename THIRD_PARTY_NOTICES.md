@@ -50,15 +50,15 @@ your option. The license texts are included in that directory as
 
 ## ufbx_write
 
-Baku's `blood/ufbx-write` module embeds ufbx_write, Copyright (c) 2026
+Baku's `blood/ufbx-write` package is a pure-Blood port of ufbx_write, Copyright (c) 2026
 Samuli Raivio, dual-licensed under the MIT License or the Unlicense (public
 domain), at your option. The full text is in
 `blood/ufbx-write/LICENSE-ufbx.txt`.
 
 ## OpenColorIO, AgX, Filmic, ACES and display-transform tables
 
-The display-view and compositor tables in `crates/ba-imaging/src/view/` and
-`crates/ba-edit/src/compositor/` follow Blender 5.3's OpenColorIO
+The display-view and compositor tables in `blood/ba-imaging/view_luts_gen.blood` and
+`blood/ba-edit/compositor_luts_gen.blood` follow Blender 5.3's OpenColorIO
 configuration (`datafiles/colormanagement/config.ocio`). AgX by Troy Sobotka,
 further developed by Zijun Eary Zhou, Mark Faderbauer and Sakari Kapanen;
 Filmic by Troy Sobotka; Khronos PBR Neutral by the Khronos Group; ACES 1.3

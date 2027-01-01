@@ -680,7 +680,7 @@ pub fn cfarm_selection_parse(args: Vec<str>) -> CfarmSelection fails { FarmError
 
 // ---------------- env and globals ----------------
 
-pub fn cfarm_capture_env() -> FarmEnv needs { FarmOs, CloudMock } fails { FarmError } {
+pub fn cfarm_capture_env() -> FarmEnv needs { std.sys.Env, FarmOs, CloudMock } fails { FarmError } {
     let entries = try {
         fos_env_snapshot()?
     } catch {
@@ -704,7 +704,7 @@ pub fn cfarm_capture_env() -> FarmEnv needs { FarmOs, CloudMock } fails { FarmEr
     }
     let mock_name: Option<str> = .None
     let mock_http: Option<str> = .None
-    match CloudMock.env() {
+    match cloud_mock_env_read() {
         .Some(pair) => {
             mock_name = .Some(pair.0.clone())
             mock_http = .Some(pair.1.clone())

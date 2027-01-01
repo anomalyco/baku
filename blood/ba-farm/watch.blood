@@ -79,7 +79,7 @@ pub fn watch_host_name(s: WatchHub) -> str needs { FarmOs } {
     if r.len() == 0u64 { "farm" } else { r }
 }
 
-priv fn sh_open_registry(mut h: ba_remote_edit.EditHub, roots: Vec<str>, read_only: bool, host: str) -> Result<u64, ba_remote_edit.RemoteEditError> needs { std.sys.Fs } {
+priv fn sh_open_registry(mut h: ba_remote_edit.EditHub, roots: Vec<str>, read_only: bool, host: str) -> Result<u64, ba_remote_edit.RemoteEditError> needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } {
     let res: Result<u64, ba_remote_edit.RemoteEditError> = try {
         let v = h.open(roots, read_only, host)?
         Result.Ok(v)
@@ -90,7 +90,7 @@ priv fn sh_open_registry(mut h: ba_remote_edit.EditHub, roots: Vec<str>, read_on
 }
 
 pub fn watch_with_edits(move s: WatchHub, projects: Vec<str>, read_only: bool)
-  -> WatchHub needs { FarmOs, std.sys.Fs } fails { FarmError } {
+  -> WatchHub needs { FarmOs, std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { FarmError } {
     let host = watch_host_name(s)
     let eh = ba_remote_edit.EditHub.new()
     let opened: Result<u64, ba_remote_edit.RemoteEditError> = sh_open_registry(mut eh, projects, read_only, host)
@@ -626,7 +626,7 @@ priv fn watch_edit_conn_close(s: WatchHub, conn: u64) -> ()
 }
 
 priv fn watch_edit_handle_call(s: WatchHub, handle: u64, conn: u64, control: bool,
-  frame: [u8]) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+  frame: [u8]) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } {
     match s.edits {
         .Some(sh) => {
             let got: Result<Vec<u8>, ba_remote_edit.RemoteEditError> = sh.with_mutex { mut hub => {
@@ -686,7 +686,7 @@ priv fn watch_call_is_edit_frame(call: WatchCall) -> bool needs {} {
 pub fn watch_edit_call(mut s: WatchHub, stream: IpcStream, call: WatchCall,
   control: bool, cancel_ptr: u64) -> ()
   needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random,
-     } fails { FarmError } {
+    std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { FarmError } {
     if s.edit_handle == 0u64 {
         let fr = watch_error_frame(call.id, "EditUnavailable", "remote edit projects are not configured on this broker", "restart the broker with --edit-project DIR")
         watch_fd_write_all(stream.fd, fr.view_of(), 2000i32)?
@@ -769,7 +769,7 @@ priv fn watch_ipc_accept_opt(l: view IpcListener, timeout_ms: i32) -> Option<Ipc
 pub fn watch_handle_local(mut s: WatchHub, stream: IpcStream, control: bool,
   stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
   needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    FarmTransport } fails { FarmError } {
+    std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmTransport } fails { FarmError } {
     let owned = IpcStream { fd: stream.fd, is_local: stream.is_local }
     defer ipc_close(owned)
     let fd = stream.fd
@@ -966,7 +966,7 @@ struct WatchConnArg {
 
 priv fn watch_conn_thread(move arg: WatchConnArg) -> ()
   needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    FarmTransport } {
+    std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmTransport } {
     let WatchConnArg { hub: h, fd: fd, control: control, stop: st, slots: sl } = move arg
     defer watch_hub_release(move h)
     defer std.sync.Shared.release_mutex(move sl)
@@ -980,7 +980,7 @@ priv fn watch_spawn_conn(mut threads: ThreadBag, move hub: WatchHub, fd: i32, co
   stop: view std.sync.Shared<std.sync.Atomic<bool>>,
   move slots: std.sync.Shared<std.sync.Mutex<WatchSlots>>) -> ()
   needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.Threads, FarmTransport } {
+    std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmTransport } {
     let arg = WatchConnArg { hub: hub, fd: fd, control: control, stop: stop_share(stop), slots: move slots }
     let spawned = std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, { move a => watch_conn_thread(a) })
     match spawned {
@@ -1002,7 +1002,7 @@ priv fn watch_spawn_conn(mut threads: ThreadBag, move hub: WatchHub, fd: i32, co
 pub fn watch_listen(mut s: WatchHub, watch_sock: str, control_sock: str,
   stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
   needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.Threads, FarmTransport } fails { FarmError } {
+    std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmTransport } fails { FarmError } {
     let wcap = try { rand_hash32()? } catch { _ => { fail farm_err(.Io, "cannot generate the watch socket capability") } }
     let ccap = try { rand_hash32()? } catch { _ => { fail farm_err(.Io, "cannot generate the control socket capability") } }
     let wl = ipc_listen(watch_sock, Hash32 { raw: wcap })?
@@ -1108,7 +1108,7 @@ priv fn watch_remote_conn_alive(conn: u64) -> bool needs { FarmTransport } {
 pub fn watch_handle_remote(mut s: WatchHub, conn: u64,
   stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
   needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    FarmTransport } fails { FarmError } {
+    std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmTransport } fails { FarmError } {
     let info_opt = try { FarmTransport.conn_info(conn)? } catch { _ => { fail farm_err(.Io, "cannot read the session-watch connection info") } }
     let info = info_opt
     if info.alpn != ALPN_SESSION_WATCH {

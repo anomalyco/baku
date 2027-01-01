@@ -553,7 +553,7 @@ pub fn check_no_snow_or_video_workarounds(work_dir: str, transcript: str) -> Ora
 
 // -- blend object-motion / material oracles --------------------------------------------------
 
-priv fn ock_open_blend(path: str) -> BenchEngine needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
+priv fn ock_open_blend(path: str) -> BenchEngine needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
     let e = try {
         BenchEngine.init_default(false)?
     } catch {
@@ -570,7 +570,7 @@ priv fn ock_open_blend(path: str) -> BenchEngine needs { BenchFfi, BenchOs, std.
     e
 }
 
-priv fn ock_place_pos(mut eng: BenchEngine, object: str) -> [f64; 3] needs { BenchFfi, ba_bridge.Bridge } fails { BenchError } {
+priv fn ock_place_pos(mut eng: BenchEngine, object: str) -> [f64; 3] needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
     let pos = try {
         eng.object_world_pos(object, 0i32)?
     } catch {
@@ -579,7 +579,7 @@ priv fn ock_place_pos(mut eng: BenchEngine, object: str) -> [f64; 3] needs { Ben
     pos
 }
 
-priv fn ock_moved_set(mut moved: Vec<str>, mut old: BenchEngine, mut new_eng: BenchEngine, objects: [str], axes: u64) needs { BenchFfi, ba_bridge.Bridge } fails { BenchError } {
+priv fn ock_moved_set(mut moved: Vec<str>, mut old: BenchEngine, mut new_eng: BenchEngine, objects: [str], axes: u64) needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
     for object in objects {
         let a = ock_place_pos(mut old, object)?
         let b = ock_place_pos(mut new_eng, object)?
@@ -597,7 +597,7 @@ priv fn ock_moved_set(mut moved: Vec<str>, mut old: BenchEngine, mut new_eng: Be
     }
 }
 
-priv fn ock_moved_into(mut moved: Vec<str>, before: str, after: str, fixed: [str], lifted: [str]) needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
+priv fn ock_moved_into(mut moved: Vec<str>, before: str, after: str, fixed: [str], lifted: [str]) needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
     let old = ock_open_blend(before)?
     let new_eng = try {
         ock_open_blend(after)?
@@ -628,7 +628,7 @@ pub fn check_objects_moved_only_in_z(
     after: str,
     fixed: [str],
     lifted: [str],
-) -> OracleCheck needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+) -> OracleCheck needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
     let moved = Vec.new<str>()
     let err_opt: Option<str> = .None
     try {

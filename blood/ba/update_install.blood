@@ -1057,9 +1057,7 @@ pub fn updi_skills_link(prefix: str) -> Result<(), str>
 
 pub fn updi_apply(opts: UpdOptions, release: UpdRelease, http: UpdHttp, previous: Option<str>)
     -> Result<Vec<(str, str)>, str>
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net,
-        std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, ba_bridge.Bridge,
-        ba_supervisor.SupOs, tls.Tls } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, ba_supervisor.SupOs, tls.Tls } {
     let prefix = opts.prefix.clone()
     let versions = std.path.join(prefix.clone(), "versions")
     let receipt_res = upd_receipt(prefix.clone())

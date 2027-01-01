@@ -2,8 +2,9 @@ Package {
     name: "ba_cli"
     version: "0.7.5"
     entry: "ba_cli.main"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
     deps: [
-        Dep { name: "ba_bridge", allow_ffi: true }
         Dep { name: "ba_protocol", caps: [.Env, .Fs, .Clock] }
         Dep { name: "ba_spec" }
         Dep { name: "ba_ui_rpc" }
@@ -11,6 +12,14 @@ Package {
         Dep { name: "ba_mcp", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler] }
         Dep { name: "baku_client", allow_ffi: true, caps: [.Net, .Fs, .Clock, .Env] }
         Dep { name: "ba_farm", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler] }
+        Dep { name: "ba_host", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler] }
+        Dep { name: "ba_ffi", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler] }
+        Dep { name: "ba_commands", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler] }
+        Dep { name: "ba_core", allow_ffi: true, caps: [.Fs, .Env, .Process, .Stdio, .Clock, .Random, .Scheduler] }
+        Dep { name: "ba_edit", allow_ffi: true, caps: [.Fs, .Env, .Clock, .Random, .Scheduler] }
+        Dep { name: "ba_imaging", caps: [.Fs] }
+        Dep { name: "ba_ext", allow_ffi: true, caps: [.Fs, .Env] }
+        Dep { name: "ba_frames", allow_ffi: true, caps: [.Fs, .Env, .Clock, .Random] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
         Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }
@@ -18,18 +27,20 @@ Package {
         Dep { name: "zip", source: .Blood }
         Dep { name: "xz", source: .Blood }
         Dep { name: "semver", source: .Blood }
+        Dep { name: "graphics.gpu", source: .Git { url: "https://github.com/anomalyco/blood-graphics.git", rev: "30a2468380ec06eb528d827286bda33c7566efb8", path: "pkg/gpu" } }
+        Dep { name: "graphics.gpu_runtime", source: .Git { url: "https://github.com/anomalyco/blood-graphics.git", rev: "30a2468380ec06eb528d827286bda33c7566efb8", path: "pkg/gpu_runtime" }, allow_ffi: true }
     ]
     ffi: .Some { value: Ffi {
-        symbols: ["ba_eng_*", "ba_fos_*", "ba_sos_*", "ba_sup_*", "baku_poll_fds", "baku_scm_*"]
+        symbols: ["ba_cli_*", "ba_*", "baku_poll_fds", "baku_scm_*", "@indirect"]
         macos: Link {
-            libs: ["ba_ffi", "objc", "pthread"]
-            frameworks: ["Security", "CoreFoundation", "SystemConfiguration", "Foundation"]
+            libs: ["objc", "pthread"]
+            frameworks: ["Security", "CoreFoundation", "SystemConfiguration", "Foundation", "Metal", "QuartzCore", "IOSurface"]
             ld_flags: [
                 "-Wl,-rpath,@executable_path/../lib"
                 "-Wl,-rpath,@loader_path/../lib"
             ]
         }
-        linux: Link { libs: ["ba_ffi", "pthread", "dl", "m"] }
-        windows: Link { libs: ["ba_ffi.dll", "advapi32", "bcrypt", "crypt32", "iphlpapi", "kernel32", "ntdll", "ole32", "oleaut32", "propsys", "psapi", "rpcrt4", "user32", "ws2_32", "userenv", "ncrypt", "mswsock", "shell32"] }
+        linux: Link { libs: ["pthread", "dl", "m"] }
+        windows: Link { libs: ["advapi32", "bcrypt", "crypt32", "iphlpapi", "kernel32", "ntdll", "ole32", "oleaut32", "propsys", "psapi", "rpcrt4", "user32", "ws2_32", "userenv", "ncrypt", "mswsock", "shell32"] }
     } }
 }

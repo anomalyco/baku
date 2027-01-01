@@ -248,7 +248,7 @@ test "clean_diagnostics and format_ms_from_ns" {
     os_items.push("aarch64")
     os_items.push("dylib")
     os_items.push("")
-    assert decode_os_arch_bsl(ba_bridge.encode_bsl(os_items)) == "macos-aarch64"
+    assert decode_os_arch_bsl(ba_host.encode_bsl(os_items)) == "macos-aarch64"
     assert decode_os_arch_bsl(Vec.new<u8>()) == "linux-unknown"
 }
 

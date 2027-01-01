@@ -123,7 +123,7 @@ priv fn etb_make_short_rt() -> str needs { std.sys.Env, BenchOs, std.sys.Fs } fa
     fs_mkdtemp(fs_temp_dir(), "e-")?
 }
 
-priv fn etb_scene_new_blank(tmp_dir: str) -> u64 needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
+priv fn etb_scene_new_blank(tmp_dir: str) -> u64 needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
     let be = BenchEngine.init_default(false)?
     let blank_dir = fs_mkdtemp(tmp_dir, "s-")?
     let blank_path = path_join(blank_dir, "blank.blend")
@@ -433,7 +433,7 @@ priv fn etb_save_lookdev_scene(
     tmp_dir: str,
     path: str,
     with_dupe: bool,
-) -> () needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
+) -> () needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
     let sc = etb_scene_new_blank(tmp_dir)?
     let _ = native_scene_add_box(sc, "Floor", 1.0f32, 1.0f32, 1.0f32)?
     let _ = native_scene_add_box(sc, "Hero", 1.0f32, 1.0f32, 1.0f32)?
@@ -453,7 +453,7 @@ priv fn etb_build_instancing_blend(
     blend_path: str,
     n_inst: u64,
     n_pts: u64,
-) -> () needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
+) -> () needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
     let sc = etb_scene_new_blank(tmp_dir)?
     let proto = native_scene_add_box(sc, "ShardProto", 1.0f32, 1.0f32, 1.0f32)?
     if n_inst > 0u64 {
@@ -503,7 +503,7 @@ priv fn etb_build_snow_wading_blend(
     cache_dir: str,
     snow_pack: [f32],
     with_basimsrc: bool,
-) -> () needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
+) -> () needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
     let sc = etb_scene_new_blank(tmp_dir)?
     let mat = native_scene_add_material(sc, "Snow.Look", 0.8f32, 0.8f32, 0.8f32)?
     let bsdf_a = native_scene_shader_node(sc, mat, "ShaderNodeBsdfPrincipled")?
@@ -549,7 +549,7 @@ priv fn etb_build_snow_wading_blend(
 // --- farm-lan-render ------------------------------------------------------------------------
 
 test "farm_lan_render_task_registered_and_grader_strict" {
-    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, std.sys.FsSys, ba_ffi.LiveAllOs, ba_ffi.LiveCmdServices, graphics.gpu.Gpu.Sim, ba_supervisor.SupSyms } {
         let spec_opt = find_task("farm-lan-render")
         assert spec_opt.is_some()
         match spec_opt {
@@ -682,7 +682,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
 }
 
 test "builtin_snow_fluid_task_registered_and_grader_strict" {
-    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, std.sys.FsSys, ba_ffi.LiveAllOs, ba_ffi.LiveCmdServices, graphics.gpu.Gpu.Sim, ba_supervisor.SupSyms } {
         let spec_opt = find_task("builtin-snow-fluid")
         assert spec_opt.is_some()
         match spec_opt {
@@ -805,7 +805,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
 // --- linked-masters-continuity --------------------------------------------------------------
 
 test "linked_masters_continuity_oracle_is_strict" {
-    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, std.sys.FsSys, ba_ffi.LiveAllOs, ba_ffi.LiveCmdServices, graphics.gpu.Gpu.Sim, ba_supervisor.SupSyms } {
         let spec_opt = find_task("linked-masters-continuity")
         assert spec_opt.is_some()
         match spec_opt {
@@ -967,7 +967,7 @@ priv fn etb_write_lookdev_pngs(work_dir: str) -> () needs { std.sys.Fs, BenchOs 
 }
 
 test "fast_lookdev_iteration_grader_is_strict" {
-    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, std.sys.FsSys, ba_ffi.LiveAllOs, ba_ffi.LiveCmdServices, graphics.gpu.Gpu.Sim, ba_supervisor.SupSyms } {
         assert find_task("fast-lookdev-iteration").is_some()
         let td = std.r#test.TempDir.with_prefix("etb-fast-lookdev")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -1044,7 +1044,7 @@ $ ba --session ld session.shutdown
 // --- bulk-instancing-pointcloud -------------------------------------------------------------
 
 test "bulk_instancing_pointcloud_oracle_inspects_real_blend_datablocks" {
-    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, std.sys.FsSys, ba_ffi.LiveAllOs, ba_ffi.LiveCmdServices, graphics.gpu.Gpu.Sim, ba_supervisor.SupSyms } {
         assert find_task("bulk-instancing-pointcloud").is_some()
         let td = std.r#test.TempDir.with_prefix("etb-bulk-instancing")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -1106,7 +1106,7 @@ test "bulk_instancing_pointcloud_oracle_inspects_real_blend_datablocks" {
 // --- farm-url-ext-single-upload -------------------------------------------------------------
 
 test "farm_url_ext_http_server_tar_sha256_and_grader_are_strict" {
-    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, std.sys.FsSys, ba_ffi.LiveAllOs, ba_ffi.LiveCmdServices, graphics.gpu.Gpu.Sim, ba_supervisor.SupSyms } {
         assert find_task("farm-url-ext-single-upload").is_some()
 
         let empty_b = std.bytes.of_str("")
@@ -1282,7 +1282,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
 }
 
 test "snow_wading_native_grader_is_strict" {
-    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, std.sys.FsSys, ba_ffi.LiveAllOs, ba_ffi.LiveCmdServices, graphics.gpu.Gpu.Sim, ba_supervisor.SupSyms } {
         assert find_task("snow-wading-native").is_some()
         let prompt = task_prompt("snow-wading-native", "CPU")
         assert prompt.contains("snow-wading-native")

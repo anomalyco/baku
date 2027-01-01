@@ -923,65 +923,66 @@ priv fn ed_resolve_project(raw: Option<str>) -> Result<str, CliError> needs { st
     }
 }
 
-priv fn ed_rt(sub: u8, rest: [u8]) -> i32 needs { ba_bridge.Bridge } {
+priv fn ed_rt(sub: u8, rest: [u8]) -> (i32, Vec<u8>, str)
+    needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } {
     let payload = Vec.new<u8>()
     payload.push_byte(sub)
     payload.push_bytes(rest)
-    ba_bridge.Bridge.eng_runtime(ba_bridge.RT_EDIT_OP, payload)
+    ba_host.edit_op(payload)
 }
 
 priv fn ed_call_request(project: str, input: std.json.Value) -> Result<std.json.Value, CliError>
-    needs { ba_bridge.Bridge, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia, std.sys.Stdio } {
     let o = std.json.object()
     o.push("project", std.json.Value.Str { value: project.clone() })
     o.push("request", input)
     let raw = std.json.Value.encode(o.finish())
-    let rc = ed_rt(1u8, std.bytes.of_str(raw))
-    if rc == 0 {
-        let out = ba_bridge.take_out_str()
+    let res = ed_rt(1u8, std.bytes.of_str(raw))
+    if res.0 == 0 {
+        let out = std.Vec.into_str_lossy(res.1)
         let parsed = try { std.json.Value.parse(out)? } catch { std.json.Bad { .. } => {
             return .Err(ed_failure("edit failed: invalid edit response JSON"))
         } }
         return .Ok(parsed)
     }
-    let err = ba_bridge.take_err_str()
+    let err = res.2
     .Err(ed_failure("edit failed: ${err}"))
 }
 
-priv fn ed_snapshot_rev(project: str) -> Result<u64, CliError> needs { ba_bridge.Bridge, std.sys.Stdio } {
-    let rc = ed_rt(3u8, std.bytes.of_str(project))
-    if rc != 0 {
-        let err = ba_bridge.take_err_str()
+priv fn ed_snapshot_rev(project: str) -> Result<u64, CliError> needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia, std.sys.Stdio } {
+    let res = ed_rt(3u8, std.bytes.of_str(project))
+    if res.0 != 0 {
+        let err = res.2
         return .Err(ed_failure("edit failed: ${err}"))
     }
-    let out = ba_bridge.take_out_bytes()
+    let out = res.1
     if out.len() < 8 {
         return .Err(ed_failure("edit failed: short snapshot revision response"))
     }
-    .Ok(ba_bridge.read_u64_le(out, 0))
+    .Ok(ba_host.read_u64_le(out, 0))
 }
 
-priv fn ed_resolve_directory(raw: str) -> Result<str, CliError> needs { ba_bridge.Bridge, std.sys.Stdio } {
-    let rc = ed_rt(4u8, std.bytes.of_str(raw))
-    if rc != 0 {
-        let err = ba_bridge.take_err_str()
+priv fn ed_resolve_directory(raw: str) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia, std.sys.Stdio } {
+    let res = ed_rt(4u8, std.bytes.of_str(raw))
+    if res.0 != 0 {
+        let err = res.2
         return .Err(ed_failure("edit failed: ${err}"))
     }
-    .Ok(ba_bridge.take_out_str())
+    .Ok(std.Vec.into_str_lossy(res.1))
 }
 
 priv fn ed_call_contact_sheet(params: std.json.Value) -> Result<std.json.Value, CliError>
-    needs { ba_bridge.Bridge, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia, std.sys.Stdio } {
     let raw = std.json.Value.encode(params)
-    let rc = ed_rt(5u8, std.bytes.of_str(raw))
-    if rc != 0 {
-        let err = ba_bridge.take_err_str()
+    let res = ed_rt(5u8, std.bytes.of_str(raw))
+    if res.0 != 0 {
+        let err = res.2
         if std.text.starts_with(err, "edit failed: ") {
             return .Err(ed_failure(err))
         }
         return .Err(ed_failure("edit failed: ${err}"))
     }
-    let out = ba_bridge.take_out_str()
+    let out = std.Vec.into_str_lossy(res.1)
     let parsed = try { std.json.Value.parse(out)? } catch { std.json.Bad { .. } => {
         return .Err(ed_failure("edit failed: invalid contact sheet response JSON"))
     } }
@@ -995,7 +996,7 @@ priv fn ed_call_export(
     gpu: Option<bool>,
     audio_only: bool,
     stems: Option<Vec<str>>,
-) -> Result<std.json.Value, CliError> needs { ba_bridge.Bridge, std.sys.Stdio } {
+) -> Result<std.json.Value, CliError> needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia, std.sys.Stdio } {
     let opts = std.json.object()
     if audio_only {
         opts.push("audio_only", std.json.Value.Bool { value: true })
@@ -1018,12 +1019,12 @@ priv fn ed_call_export(
     }
     o.push("options", opts.finish())
     let raw = std.json.Value.encode(o.finish())
-    let rc = ed_rt(2u8, std.bytes.of_str(raw))
-    if rc != 0 {
-        let err = ba_bridge.take_err_str()
+    let res = ed_rt(2u8, std.bytes.of_str(raw))
+    if res.0 != 0 {
+        let err = res.2
         return .Err(ed_failure("edit failed: ${err}"))
     }
-    let out = ba_bridge.take_out_str()
+    let out = std.Vec.into_str_lossy(res.1)
     let parsed = try { std.json.Value.parse(out)? } catch { std.json.Bad { .. } => {
         return .Err(ed_failure("edit failed: invalid export response JSON"))
     } }
@@ -1071,7 +1072,7 @@ priv fn ed_arg_json(raw: str, flag: str) -> Result<std.json.Value, CliError>
 }
 
 priv fn ed_project_for_action(action: str, raw: Option<str>) -> Result<str, CliError>
-    needs { std.sys.Env, std.sys.Fs, ba_bridge.Bridge, std.sys.Stdio } {
+    needs { std.sys.Env, std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia, std.sys.Stdio } {
     if action == "verify" || action == "resolve" {
         let project = ed_resolve_project(raw)?
         return ed_resolve_directory(project.clone())
@@ -1376,7 +1377,7 @@ priv fn ed_print_result(value: std.json.Value, pretty: bool) -> i32 needs { std.
 }
 
 priv fn ed_exec_request(g: Globals, req: EditRequest) -> Result<i32, CliError>
-    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    needs { ba_edit.EditOs, ba_edit.codec.EditMedia, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let action = req.action.clone()
     if action == "export" {
         return ed_exec_export(g, req)
@@ -1401,7 +1402,7 @@ priv fn ed_exec_request(g: Globals, req: EditRequest) -> Result<i32, CliError>
 }
 
 priv fn ed_exec_typed(g: Globals, move typed: EditTypedApply) -> Result<i32, CliError>
-    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    needs { ba_edit.EditOs, ba_edit.codec.EditMedia, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let project = ed_resolve_project(typed.project.clone())?
     let rev = typed.rev
     if rev is .None {
@@ -1436,7 +1437,7 @@ priv fn ed_exec_typed(g: Globals, move typed: EditTypedApply) -> Result<i32, Cli
 }
 
 priv fn ed_exec_export(g: Globals, req: EditRequest) -> Result<i32, CliError>
-    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    needs { ba_edit.EditOs, ba_edit.codec.EditMedia, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let project = ed_resolve_project(req.project.clone())?
     if req.id is .Some(_) {
         return .Err(ed_parse_err("export does not accept --id"))
@@ -1492,7 +1493,7 @@ priv fn ed_exec_export(g: Globals, req: EditRequest) -> Result<i32, CliError>
 }
 
 priv fn ed_exec_sheet(g: Globals, sheet: EditImageSheet) -> Result<i32, CliError>
-    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    needs { ba_edit.EditOs, ba_edit.codec.EditMedia, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let project = ed_resolve_project(sheet.project.clone())?
     let out = ba_protocol.expand_home(sheet.out.clone())
     let params = std.json.object()
@@ -1509,7 +1510,7 @@ priv fn ed_exec_sheet(g: Globals, sheet: EditImageSheet) -> Result<i32, CliError
 }
 
 priv fn ed_exec_help_op(g: Globals, op: str) -> Result<i32, CliError>
-    needs { ba_bridge.Bridge, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia, std.sys.Stdio } {
     let a = std.json.object()
     a.push("op", std.json.Value.Str { value: op.clone() })
     let input = std.json.object()
@@ -1521,7 +1522,7 @@ priv fn ed_exec_help_op(g: Globals, op: str) -> Result<i32, CliError>
 
 /// Execute `ba edit [args...]` and return the process exit status.
 pub fn exec_edit(g: Globals, args: Vec<str>) -> i32
-    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    needs { ba_edit.EditOs, ba_edit.codec.EditMedia, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     match parse_edit(args) {
         .Ok(.Help) => {
             edit_write_text(EDIT_USAGE)

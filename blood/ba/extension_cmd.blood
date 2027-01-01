@@ -84,7 +84,7 @@ priv fn extc_rpc(
     cmd: str,
     params: std.json.Value,
 ) -> Result<std.json.Value, CliError>
-    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads, ba_supervisor.SupOs }
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads, ba_supervisor.SupOs, std.sys.FsSys, ba_host.HostOs, ba_core.CoreOs }
 {
     cli_send_session_rpc(g, cmd, params)
 }
@@ -93,7 +93,7 @@ priv fn extc_run_native_v2_call(
     g: Globals,
     args: Vec<str>,
 ) -> Result<std.json.Value, CliError>
-    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads, ba_supervisor.SupOs }
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads, ba_supervisor.SupOs, std.sys.FsSys, ba_host.HostOs, ba_core.CoreOs }
 {
     if args.is_empty() || args[0].starts_with("-") {
         return .Err(cli_err_parse(
@@ -122,7 +122,7 @@ priv fn extc_run_native_v2_state_get(
     g: Globals,
     args: Vec<str>,
 ) -> Result<std.json.Value, CliError>
-    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads, ba_supervisor.SupOs }
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads, ba_supervisor.SupOs, std.sys.FsSys, ba_host.HostOs, ba_core.CoreOs }
 {
     let entity = ""
     let slot_id = ""
@@ -144,7 +144,7 @@ priv fn extc_run_native_v2_state_set(
     g: Globals,
     args: Vec<str>,
 ) -> Result<std.json.Value, CliError>
-    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads, ba_supervisor.SupOs }
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads, ba_supervisor.SupOs, std.sys.FsSys, ba_host.HostOs, ba_core.CoreOs }
 {
     if args.len() < 2u64 {
         return .Err(cli_err_parse(
@@ -172,7 +172,7 @@ priv fn extc_run_native_v2_state_set(
 }
 
 pub fn exec_extension(g: Globals, args: Vec<str>) -> i32
-    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads, ba_supervisor.SupOs }
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads, ba_supervisor.SupOs, std.sys.FsSys, ba_host.HostOs, ba_core.CoreOs }
 {
     if args.is_empty() {
         let error = cli_err_parse(

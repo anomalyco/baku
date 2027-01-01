@@ -273,7 +273,7 @@ pub fn parse_guide_args(args: Vec<str>) -> Result<GuideRoute, str> {
 
 /// Execute `ba guide [args...]` and return the process exit status.
 pub fn exec_guide(g: Globals, args: Vec<str>) -> i32
-    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads }
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads }
 {
     exec_guide_registry(g, args)
 }

@@ -5,7 +5,7 @@ namespace ba_daemon
 // Matches crates/ba-daemon/src/server.rs::connection_loop (lines 852..1745).
 // Zero JSON in Blood: all legacy envelope decoding, admission, validation,
 // control-plane encoding, error encoding, and wake_reply patching go through
-// stateless `ba_bridge.Bridge.eng_proto` (PROTO_LEGACY_*).
+// pure-Blood protocol codecs.
 //
 // Wire framing: 4-byte big-endian u32 length prefix (1..=32 MiB) + opaque payload.
 
@@ -28,7 +28,7 @@ priv struct LegacyAdmit {
 }
 
 /// Send a legacy `PARSE_ERROR` frame (no request id) via `PROTO_LEGACY_ENCODE_ERR`.
-pub fn legacy_send_parse_error(fd: i32, msg: str) needs { Os, ba_bridge.Bridge } {
+pub fn legacy_send_parse_error(fd: i32, msg: str) needs { Os, ba_host.HostOs, std.sys.Env, std.sys.Process } {
     let resp = legacy_encode_err(false, "", "PARSE_ERROR", msg, "", "", false, 0u64)
     if !resp.is_empty() {
         let _ = proto_write_legacy_frame(fd, resp)
@@ -44,7 +44,7 @@ priv fn legacy_encode_err(
     reason: str,
     retryable: bool,
     elapsed_bits: u64,
-) -> Vec<u8> needs { ba_bridge.Bridge } {
+) -> Vec<u8> needs { ba_host.HostOs, std.sys.Env, std.sys.Process } {
     let items = Vec.new<str>()
     items.push(if has_id { "1" } else { "0" })
     items.push(id.clone())
@@ -61,7 +61,7 @@ priv fn legacy_encode_err(
     }
 }
 
-priv fn legacy_encode_ctrl(ctrl_kind: u32, fields: [u8]) -> Vec<u8> needs { ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+priv fn legacy_encode_ctrl(ctrl_kind: u32, fields: [u8]) -> Vec<u8> needs { ba_host.HostOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     match proto_encode_ctrl(ctrl_kind, fields) {
         .Ok(out) => out,
         .Err(_) => Vec.new<u8>(),
@@ -77,20 +77,20 @@ priv fn legacy_write_opt_id(mut w: BinWriter, has_id: bool, id: str) {
     }
 }
 
-priv fn legacy_write_keepalive(fd: i32) -> bool needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+priv fn legacy_write_keepalive(fd: i32) -> bool needs { Os, ba_host.HostOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let empty = Vec.new<u8>()
-    let ka = legacy_encode_ctrl(ba_bridge.CTRL_KEEPALIVE, empty)
+    let ka = legacy_encode_ctrl(ba_host.CTRL_KEEPALIVE, empty)
     if ka.is_empty() {
         return false
     }
     proto_write_legacy_frame(fd, ka)
 }
 
-priv fn legacy_encode_stopping(has_id: bool, id: str, elapsed_bits: u64) -> Vec<u8> needs { ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+priv fn legacy_encode_stopping(has_id: bool, id: str, elapsed_bits: u64) -> Vec<u8> needs { ba_host.HostOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let w = BinWriter.with_capacity(24u64 + id.len())
     legacy_write_opt_id(mut w, has_id, id)
     w.write_u64(elapsed_bits)
-    legacy_encode_ctrl(ba_bridge.CTRL_STOPPING_ERR, BinWriter.into_vec(move w))
+    legacy_encode_ctrl(ba_host.CTRL_STOPPING_ERR, BinWriter.into_vec(move w))
 }
 
 priv fn legacy_encode_parking(
@@ -98,26 +98,26 @@ priv fn legacy_encode_parking(
     id: str,
     elapsed_bits: u64,
     session_id: str,
-) -> Vec<u8> needs { ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+) -> Vec<u8> needs { ba_host.HostOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let w = BinWriter.with_capacity(32u64 + id.len() + session_id.len())
     legacy_write_opt_id(mut w, has_id, id)
     w.write_u64(elapsed_bits)
     w.write_lp_str(session_id)
-    legacy_encode_ctrl(ba_bridge.CTRL_PARKING_ERR, BinWriter.into_vec(move w))
+    legacy_encode_ctrl(ba_host.CTRL_PARKING_ERR, BinWriter.into_vec(move w))
 }
 
-priv fn legacy_encode_auth_err(has_id: bool, id: str, elapsed_bits: u64) -> Vec<u8> needs { ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+priv fn legacy_encode_auth_err(has_id: bool, id: str, elapsed_bits: u64) -> Vec<u8> needs { ba_host.HostOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let w = BinWriter.with_capacity(24u64 + id.len())
     legacy_write_opt_id(mut w, has_id, id)
     w.write_u64(elapsed_bits)
-    legacy_encode_ctrl(ba_bridge.CTRL_AUTH_ERR, BinWriter.into_vec(move w))
+    legacy_encode_ctrl(ba_host.CTRL_AUTH_ERR, BinWriter.into_vec(move w))
 }
 
-priv fn legacy_encode_protocol_err(has_id: bool, id: str, client_proto: u32) -> Vec<u8> needs { ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+priv fn legacy_encode_protocol_err(has_id: bool, id: str, client_proto: u32) -> Vec<u8> needs { ba_host.HostOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let w = BinWriter.with_capacity(16u64 + id.len())
     legacy_write_opt_id(mut w, has_id, id)
     w.write_u32(client_proto)
-    legacy_encode_ctrl(ba_bridge.CTRL_PROTOCOL_ERR, BinWriter.into_vec(move w))
+    legacy_encode_ctrl(ba_host.CTRL_PROTOCOL_ERR, BinWriter.into_vec(move w))
 }
 
 priv fn legacy_encode_scene_replace_busy(
@@ -126,14 +126,14 @@ priv fn legacy_encode_scene_replace_busy(
     elapsed_bits: u64,
     session_id: str,
     cmd: str,
-) -> Vec<u8> needs { ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+) -> Vec<u8> needs { ba_host.HostOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let w = BinWriter.with_capacity(48u64 + id.len() + session_id.len() + cmd.len())
     legacy_write_opt_id(mut w, has_id, id)
     w.write_u64(elapsed_bits)
     w.write_u8(1u8) // replacing_scene = true
     w.write_lp_str(session_id)
     w.write_lp_str(cmd)
-    legacy_encode_ctrl(ba_bridge.CTRL_SESSION_BUSY, BinWriter.into_vec(move w))
+    legacy_encode_ctrl(ba_host.CTRL_SESSION_BUSY, BinWriter.into_vec(move w))
 }
 
 priv fn legacy_job_state_str(state: u8) -> str {
@@ -188,7 +188,7 @@ priv fn legacy_job_is_terminal(state: u8) -> bool {
 ///   0 -> idle
 ///   1 + lp(cmd) + ms:u64 -> sync request (from ctx_get_running)
 ///   2 + lp(cmd) + lp(job_id) + lp(stage) -> running background job
-priv fn legacy_write_running_view(mut w: BinWriter, ctx: DaemonCtx) needs { Os } {
+priv fn legacy_write_running_view(mut w: BinWriter, ctx: DaemonCtx) needs { Os, std.sys.Env, std.sys.Process } {
     if ctx_get_running(ctx) is .Some((cmd, _req_id, started_ns)) {
         let now = std.perf.now_ns()
         let ms = if now <= started_ns { 0u64 } else { (now - started_ns) / 1000000u64 }
@@ -219,7 +219,7 @@ priv fn legacy_check_session_busy(
     elapsed_bits: u64,
     session_id: str,
     cmd: str,
-) -> Option<Vec<u8>> needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+) -> Option<Vec<u8>> needs { Os, ba_host.HostOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let filter_items = Vec.new<str>()
     filter_items.push("state")
     filter_items.push("queued")
@@ -268,7 +268,7 @@ priv fn legacy_check_session_busy(
     w.write_u64(running)
     w.write_lp_str(first_id)
     w.write_lp_str(first_state)
-    let resp = legacy_encode_ctrl(ba_bridge.CTRL_SESSION_BUSY, BinWriter.into_vec(move w))
+    let resp = legacy_encode_ctrl(ba_host.CTRL_SESSION_BUSY, BinWriter.into_vec(move w))
     .Some(move resp)
 }
 
@@ -279,7 +279,7 @@ priv fn legacy_wake_reply(
     session_id: str,
     move resp: Vec<u8>,
     is_ping_probe: bool,
-) -> Vec<u8> needs { Os, ba_bridge.Bridge } {
+) -> Vec<u8> needs { Os, ba_host.HostOs, std.sys.Env, std.sys.Process } {
     if resp.is_empty() {
         return resp
     }
@@ -324,7 +324,7 @@ priv fn legacy_parse_admit(raw: [u8]) -> Option<LegacyAdmit> {
     let .Some(norm_params) = r.read_lp() else { return .None }
     let .Some(warnings_bsl) = r.read_lp() else { return .None }
     let .Some(extra_bsl) = r.read_lp() else { return .None }
-    let extra_kv = ba_bridge.decode_bsl(extra_bsl)
+    let extra_kv = ba_host.decode_bsl(extra_bsl)
     .Some(LegacyAdmit {
         plane: plane,
         is_async: is_async,
@@ -350,7 +350,7 @@ priv fn legacy_validate_job(
     cmd: str,
     params_blob: [u8],
     elapsed_bits: u64,
-) -> Option<Vec<u8>> needs { ba_bridge.Bridge } {
+) -> Option<Vec<u8>> needs { ba_host.HostOs, std.sys.Env, std.sys.Process } {
     let items = Vec.new<str>()
     items.push(cmd.clone())
     let cmd_bsl = codec_encode_bsl_strs(items)
@@ -363,7 +363,7 @@ priv fn legacy_validate_job(
             return .None
         },
         .Ok((1, out)) => {
-            let parts = ba_bridge.decode_bsl(out)
+            let parts = ba_host.decode_bsl(out)
             let code = if parts.len() > 0u64 { parts[0].clone() } else { "VALIDATION_ERROR" }
             let msg = if parts.len() > 1u64 { parts[1].clone() } else { "invalid parameters" }
             let hint = if parts.len() > 2u64 { parts[2].clone() } else { "" }
@@ -387,7 +387,7 @@ pub fn legacy_serve_conn(
     fd: i32,
     first_pre: [u8],
     meta: DaemonMeta,
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, ba_supervisor.SupOs, std.sys.Fs } {
+) needs { Os, ba_host.HostOs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env } {
     let first = true
     while !ctx_is_shutdown(ctx) {
         let len_buf = if first {
@@ -569,7 +569,7 @@ pub fn legacy_serve_conn(
     }
 }
 
-priv fn legacy_is_effective_probe(ctx: DaemonCtx, adm: LegacyAdmit) -> bool needs { Os } {
+priv fn legacy_is_effective_probe(ctx: DaemonCtx, adm: LegacyAdmit) -> bool needs { Os, std.sys.Env, std.sys.Process } {
     if adm.is_async {
         return false
     }
@@ -590,18 +590,14 @@ priv fn legacy_handle_park_clean(
     adm: LegacyAdmit,
     meta: DaemonMeta,
     started_ns: u64,
-) -> bool needs { Os, ba_bridge.Bridge, std.sys.Process, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+) -> bool needs { Os, ba_host.HostOs, std.sys.Process, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env } {
     let epoch = ctx_work_sequence(ctx)
     let target = match proto_bsl_kv_get(adm.extra_kv, "target") { .Some(v) => v, .None => "" }
     let req_build = match proto_bsl_kv_get(adm.extra_kv, "build") { .Some(v) => v, .None => "" }
     let req_pid = match proto_bsl_kv_get(adm.extra_kv, "pid") { .Some(v) => v, .None => "" }
     let req_sess = match proto_bsl_kv_get(adm.extra_kv, "session") { .Some(v) => v, .None => "" }
 
-    let my_build = if ba_bridge.rt_call_empty(ba_bridge.RT_BUILD_ID) == 0 {
-        ba_bridge.take_out_str()
-    } else {
-        ""
-    }
+    let my_build = ba_spec.BUILD_COMMIT
     let my_pid = "${os_getpid()}"
 
     let eligible = meta.has_token
@@ -659,7 +655,7 @@ priv fn legacy_handle_park_clean(
     legacy_write_opt_id(mut w, has_id, req_id)
     w.write_u64(eb)
     w.write_bool(parked)
-    let resp = legacy_encode_ctrl(ba_bridge.CTRL_UPGRADE, BinWriter.into_vec(move w))
+    let resp = legacy_encode_ctrl(ba_host.CTRL_UPGRADE, BinWriter.into_vec(move w))
     proto_write_legacy_frame(fd, resp)
 }
 
@@ -672,7 +668,7 @@ priv fn legacy_handle_admitted(
     raw_req: [u8],
     meta: DaemonMeta,
     started_ns: u64,
-) -> bool needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
+) -> bool needs { Os, ba_host.HostOs, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Process } {
     if adm.cmd.starts_with("job.") || adm.cmd == "config.get" {
         let _ = ctx_claim(ctx, adm.cmd)
     }
@@ -716,7 +712,7 @@ priv fn legacy_try_control_plane(
     adm: LegacyAdmit,
     meta: DaemonMeta,
     started_ns: u64,
-) -> Option<Vec<u8>> needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
+) -> Option<Vec<u8>> needs { Os, ba_host.HostOs, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Process } {
     if adm.cmd == "session.status" {
         let status_blob = ctx_get_status(ctx)
         if status_blob.is_empty() {
@@ -732,7 +728,7 @@ priv fn legacy_try_control_plane(
         w.write_bool(ctx_is_gpu(ctx))
         w.write_lp(status_blob)
         legacy_write_running_view(mut w, ctx)
-        return .Some(legacy_encode_ctrl(ba_bridge.CTRL_SESSION_STATUS, BinWriter.into_vec(move w)))
+        return .Some(legacy_encode_ctrl(ba_host.CTRL_SESSION_STATUS, BinWriter.into_vec(move w)))
     }
 
     if adm.plane != 0u8 {
@@ -768,7 +764,7 @@ priv fn legacy_try_control_plane(
         w.write_bool(unclaimed)
         w.write_u64(lease_rem_ms)
         legacy_write_running_view(mut w, ctx)
-        return .Some(legacy_encode_ctrl(ba_bridge.CTRL_PING, BinWriter.into_vec(move w)))
+        return .Some(legacy_encode_ctrl(ba_host.CTRL_PING, BinWriter.into_vec(move w)))
     }
 
     if adm.cmd == "session.shutdown" {
@@ -788,14 +784,14 @@ priv fn legacy_try_control_plane(
         if jobs_running_summary() is .Some((jid, _jcmd)) {
             let _ = jobs_cancel(jid, "session shutdown")
         }
-        ba_bridge.Bridge.eng_cancel_render(1u32)
+        ba_host.cancel_render(true)
         ctx_wake_actor(ctx)
 
         let w = BinWriter.with_capacity(32u64 + req_id.len() + meta.session_id.len())
         legacy_write_opt_id(mut w, has_id, req_id)
         w.write_u64(eb)
         w.write_lp_str(meta.session_id)
-        return .Some(legacy_encode_ctrl(ba_bridge.CTRL_SHUTDOWN, BinWriter.into_vec(move w)))
+        return .Some(legacy_encode_ctrl(ba_host.CTRL_SHUTDOWN, BinWriter.into_vec(move w)))
     }
 
     if adm.cmd == "config.get" {
@@ -811,7 +807,7 @@ priv fn legacy_try_control_plane(
         legacy_write_opt_id(mut w, has_id, req_id)
         w.write_u64(eb)
         w.write_lp(cfg_blob)
-        return .Some(legacy_encode_ctrl(ba_bridge.CTRL_CONFIG_GET, BinWriter.into_vec(move w)))
+        return .Some(legacy_encode_ctrl(ba_host.CTRL_CONFIG_GET, BinWriter.into_vec(move w)))
     }
 
     .None
@@ -822,7 +818,7 @@ priv fn legacy_handle_job_control(
     req_id: str,
     adm: LegacyAdmit,
     started_ns: u64,
-) -> Vec<u8> needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
+) -> Vec<u8> needs { Os, ba_host.HostOs, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let eb = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
     if legacy_validate_job(has_id, req_id, adm.cmd, adm.norm_params, eb) is .Some(err_resp) {
         return err_resp
@@ -834,7 +830,7 @@ priv fn legacy_handle_job_control(
         legacy_write_opt_id(mut w, has_id, req_id)
         w.write_u64(proto_elapsed_ms_bits(started_ns, std.perf.now_ns()))
         w.write_bytes(list_bin)
-        return legacy_encode_ctrl(ba_bridge.CTRL_JOB_LIST, BinWriter.into_vec(move w))
+        return legacy_encode_ctrl(ba_host.CTRL_JOB_LIST, BinWriter.into_vec(move w))
     }
 
     if adm.cmd == "job.status" {
@@ -849,7 +845,7 @@ priv fn legacy_handle_job_control(
                 legacy_write_opt_id(mut w, has_id, req_id)
                 w.write_u64(proto_elapsed_ms_bits(started_ns, std.perf.now_ns()))
                 w.write_bytes(rec)
-                return legacy_encode_ctrl(ba_bridge.CTRL_JOB_STATUS, BinWriter.into_vec(move w))
+                return legacy_encode_ctrl(ba_host.CTRL_JOB_STATUS, BinWriter.into_vec(move w))
             },
             .None => {
                 return legacy_encode_err(
@@ -883,7 +879,7 @@ priv fn legacy_handle_job_control(
         w.write_lp_str(adm.job_id)
         w.write_bool(cancelled)
         w.write_lp_str(state_str)
-        return legacy_encode_ctrl(ba_bridge.CTRL_JOB_CANCEL, BinWriter.into_vec(move w))
+        return legacy_encode_ctrl(ba_host.CTRL_JOB_CANCEL, BinWriter.into_vec(move w))
     }
 
     legacy_encode_err(
@@ -898,12 +894,12 @@ priv fn legacy_handle_job_control(
     )
 }
 
-priv fn legacy_write_job_event(fd: i32, event_bin: [u8]) -> bool needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+priv fn legacy_write_job_event(fd: i32, event_bin: [u8]) -> bool needs { Os, ba_host.HostOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     if event_bin.is_empty() {
         return true
     }
     // event_bin is already the exact CTRL_JOB_WAIT_EVENT fields (from jobs.blood).
-    let frame = legacy_encode_ctrl(ba_bridge.CTRL_JOB_WAIT_EVENT, event_bin)
+    let frame = legacy_encode_ctrl(ba_host.CTRL_JOB_WAIT_EVENT, event_bin)
     if frame.is_empty() {
         return true
     }
@@ -917,7 +913,7 @@ priv fn legacy_handle_job_wait(
     req_id: str,
     adm: LegacyAdmit,
     started_ns: u64,
-) -> bool needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+) -> bool needs { Os, ba_host.HostOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let eb0 = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
     if legacy_validate_job(has_id, req_id, adm.cmd, adm.norm_params, eb0) is .Some(err_resp) {
         return proto_write_legacy_frame(fd, err_resp)
@@ -1071,7 +1067,7 @@ priv fn legacy_handle_job_wait(
     w.write_u64(eb)
     w.write_bool(timed_out)
     w.write_bytes(final_rec)
-    let resp = legacy_encode_ctrl(ba_bridge.CTRL_JOB_WAIT_DONE, BinWriter.into_vec(move w))
+    let resp = legacy_encode_ctrl(ba_host.CTRL_JOB_WAIT_DONE, BinWriter.into_vec(move w))
     proto_write_legacy_frame(fd, resp)
 }
 
@@ -1082,7 +1078,7 @@ priv fn legacy_submit_job(
     adm: LegacyAdmit,
     meta: DaemonMeta,
     started_ns: u64,
-) -> Vec<u8> needs { Os, ba_bridge.Bridge, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
+) -> Vec<u8> needs { Os, ba_host.HostOs, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let eb0 = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
 
     let scene_replace = adm.scene_replace || ctx_replaces_scene(adm.cmd)
@@ -1156,7 +1152,7 @@ priv fn legacy_submit_job(
     w.write_lp_str(adm.cmd)
     w.write_lp_str(state_str)
     w.write_lp_str(meta.session_id)
-    legacy_encode_ctrl(ba_bridge.CTRL_JOB_SUBMITTED, BinWriter.into_vec(move w))
+    legacy_encode_ctrl(ba_host.CTRL_JOB_SUBMITTED, BinWriter.into_vec(move w))
 }
 
 priv fn legacy_dispatch_sync(
@@ -1168,7 +1164,7 @@ priv fn legacy_dispatch_sync(
     raw_req: [u8],
     meta: DaemonMeta,
     started_ns: u64,
-) -> bool needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+) -> bool needs { Os, ba_host.HostOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let scene_replace = adm.scene_replace || ctx_replaces_scene(adm.cmd)
 
     // Check if this is a direct-interceptable `program.run` so Blood's hotload.blood owns dlopen.

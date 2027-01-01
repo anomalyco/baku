@@ -612,25 +612,25 @@ priv fn fld_bench_parse(args: Vec<str>) -> Result<FldBenchOpts, CliError> {
 }
 
 priv fn fld_rt_call(sub: u8, params: std.json.Value) -> Result<std.json.Value, CliError>
-    needs { ba_bridge.Bridge, std.sys.Stdio } {
+    needs { graphics.gpu.Gpu, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
     let raw = std.json.Value.encode(params)
     let payload = Vec.new<u8>()
     payload.push_byte(sub)
-    ba_bridge.push_lp(mut payload, std.bytes.of_str(raw))
-    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_FLUID_OP, payload)
-    if rc == 0 {
-        let out = ba_bridge.take_out_str()
+    ba_host.push_lp(mut payload, std.bytes.of_str(raw))
+    let res = ba_host.fluid_op(payload)
+    if res.0 == 0 {
+        let out = std.Vec.into_str_lossy(res.1)
         let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(out)
         match parsed {
             .Ok(v) => return .Ok(v)
             .Err(_) => return .Err(cli_err_internal("invalid fluid response JSON"))
         }
     }
-    if rc == 1 {
-        let out = ba_bridge.take_out_str()
+    if res.0 == 1 {
+        let out = std.Vec.into_str_lossy(res.1)
         return .Err(cli_err_from_json(out))
     }
-    .Err(cli_err_internal(ba_bridge.take_err_str()))
+    .Err(cli_err_internal(res.2))
 }
 
 priv fn fld_acquire(g: Globals, workload: str) -> Result<(u64, f64), CliError>
@@ -814,7 +814,7 @@ priv fn fld_print_coarse_warnings(value: std.json.Value) needs { std.sys.Stdio }
 }
 
 priv fn fld_run_presets(g: Globals, rest: Vec<str>) -> Result<i32, CliError>
-    needs { ba_bridge.Bridge, std.sys.Stdio } {
+    needs { graphics.gpu.Gpu, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
     let i: u64 = 0
     while i < rest.len() {
         if rest[i] != "--json" {
@@ -890,7 +890,7 @@ priv fn fld_validate_solve_semantics(opts: FldSolveOpts) -> Result<(), CliError>
 }
 
 priv fn fld_run_solve(g: Globals, args: Vec<str>) -> Result<i32, CliError>
-    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ba_supervisor.SupOs } {
+    needs { graphics.gpu.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ba_supervisor.SupOs } {
     let opts = fld_solve_parse(args)?
     fld_validate_solve_semantics(opts.clone())?
     let acquired = fld_acquire(g, "fluid.solve")?
@@ -912,7 +912,7 @@ priv fn fld_run_solve(g: Globals, args: Vec<str>) -> Result<i32, CliError>
 }
 
 priv fn fld_run_bench(g: Globals, args: Vec<str>) -> Result<i32, CliError>
-    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ba_supervisor.SupOs } {
+    needs { graphics.gpu.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ba_supervisor.SupOs } {
     let opts = fld_bench_parse(args)?
     let acquired = fld_acquire(g, "fluid.bench")?
     let handle = acquired.0
@@ -945,7 +945,7 @@ priv fn fld_run_bench(g: Globals, args: Vec<str>) -> Result<i32, CliError>
 
 /// Execute `ba fluid [args...]` and return the process exit status.
 pub fn exec_fluid(g: Globals, args: Vec<str>) -> i32
-    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ba_supervisor.SupOs } {
+    needs { graphics.gpu.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ba_supervisor.SupOs } {
     if args.len() == 0 {
         return cli_print_err(
             cli_err_hint(

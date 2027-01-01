@@ -240,7 +240,7 @@ priv fn ms_sort_gpu_value(v: std.json.Value) -> std.json.Value {
 
 /// Init a fresh process (only used by the `--init-probe` child mode) and report
 /// how long `BenchEngine.init_default` took.
-pub fn probe_init(gpu: bool) -> std.json.Value needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
+pub fn probe_init(gpu: bool) -> std.json.Value needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
     let (init_ms, version, gpu_info) = BenchEngine.probe_init_only(gpu)?
     let o = std.json.object()
     o.push("blender_version", j_str(version))
@@ -301,7 +301,7 @@ priv fn ms_sequence_render_ms(result: std.json.Value, fallback_ms: f64) -> f64 {
     }
 }
 
-priv fn ms_checkpoint_quiet(mut eng: BenchEngine) -> str needs { BenchFfi, BenchOs, ba_bridge.Bridge, std.sys.Fs } {
+priv fn ms_checkpoint_quiet(mut eng: BenchEngine) -> str needs { BenchFfi, BenchOs, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs } {
     let id = "b-${eng.req_seq}"
     eng.req_seq = eng.req_seq + 1u64
     let path = path_join(eng.runtime_dir, "ckpt-${id}.blend")
@@ -337,7 +337,7 @@ pub fn with_progress_counter(f: () -> ()) -> u64 needs { BenchOs } {
 
 // --- toy scene measurements -----------------------------------------------------------------
 
-pub fn measure_toy(mut eng: BenchEngine, out_dir: str, repeat: u64, gpu: bool, mut report: Report) -> () needs { BenchFfi, BenchOs, ba_bridge.Bridge, std.sys.Fs, std.sys.Env } {
+pub fn measure_toy(mut eng: BenchEngine, out_dir: str, repeat: u64, gpu: bool, mut report: Report) -> () needs { BenchFfi, BenchOs, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs, std.sys.Env } {
     let build = try { build_toy_scene(mut eng)? } catch { BenchError { message, .. } => {
         report.add(Metric.skipped("toy", "build", "toy scene build failed: ${message}"))
         return
@@ -410,7 +410,7 @@ pub fn measure_toy(mut eng: BenchEngine, out_dir: str, repeat: u64, gpu: bool, m
     }
 }
 
-pub fn measure_scene(mut eng: BenchEngine, scene: str, out_dir: str, repeat: u64, gpu: bool, heavy: bool, mut report: Report) -> () needs { BenchFfi, BenchOs, ba_bridge.Bridge, std.sys.Fs, std.sys.Env } {
+pub fn measure_scene(mut eng: BenchEngine, scene: str, out_dir: str, repeat: u64, gpu: bool, heavy: bool, mut report: Report) -> () needs { BenchFfi, BenchOs, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs, std.sys.Env } {
     let t = now_mono_ns()
     let first_open: Result<i32, str> = try { .Ok(eng.file_open(scene)?) } catch { BenchError { message, .. } => .Err(message) }
     let first_open_ms = ms_elapsed_ms(t)
@@ -536,7 +536,7 @@ pub fn measure_scene(mut eng: BenchEngine, scene: str, out_dir: str, repeat: u64
     }
 }
 
-pub fn measure_cycles(mut eng: BenchEngine, out_dir: str, mut report: Report) -> () needs { BenchFfi, BenchOs, ba_bridge.Bridge, std.sys.Fs } {
+pub fn measure_cycles(mut eng: BenchEngine, out_dir: str, mut report: Report) -> () needs { BenchFfi, BenchOs, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs } {
     let devices: [(str, str, str); 5] = [
         ("OPTIX", "optix_first", "optix_warm"),
         ("CUDA", "cuda_first", "cuda_warm"),
@@ -868,7 +868,7 @@ pub fn measure_cli_e2e(repeat: u64, mut report: Report) -> () needs { BenchOs, s
 
 // --- render measurements --------------------------------------------------------------------
 
-priv fn measure_previews(mut eng: BenchEngine, out_dir: str, scene_name: str, mut report: Report) -> () needs { BenchFfi, BenchOs, ba_bridge.Bridge, std.sys.Fs } {
+priv fn measure_previews(mut eng: BenchEngine, out_dir: str, scene_name: str, mut report: Report) -> () needs { BenchFfi, BenchOs, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs } {
     let modes: [(str, str, str, f64); 3] = [
         ("preview_workbench", "workbench", WORKBENCH, 35.0f64),
         ("preview_eevee_fast", "eevee_fast", EEVEE, 300.0f64),
@@ -934,7 +934,7 @@ priv fn measure_previews(mut eng: BenchEngine, out_dir: str, scene_name: str, mu
     }
 }
 
-priv fn measure_animation(mut eng: BenchEngine, out_dir: str, scene_name: str, frames: i32, mut report: Report) -> () needs { BenchFfi, BenchOs, ba_bridge.Bridge, std.sys.Fs } {
+priv fn measure_animation(mut eng: BenchEngine, out_dir: str, scene_name: str, frames: i32, mut report: Report) -> () needs { BenchFfi, BenchOs, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs } {
     let dir = path_join(out_dir, "${scene_name}_anim")
     let mkd = try { fs_mkdir_all(dir)?; true } catch { BenchError { message, .. } => {
         report.add(Metric.skipped(scene_name, "anim_16f_320x180", "mkdir ${dir} failed: ${message}"))
@@ -984,7 +984,7 @@ priv fn measure_animation(mut eng: BenchEngine, out_dir: str, scene_name: str, f
     }
 }
 
-priv fn measure_contact_sheets(mut eng: BenchEngine, out_dir: str, scene_name: str, mut report: Report) -> () needs { BenchFfi, BenchOs, ba_bridge.Bridge, std.sys.Fs } {
+priv fn measure_contact_sheets(mut eng: BenchEngine, out_dir: str, scene_name: str, mut report: Report) -> () needs { BenchFfi, BenchOs, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs } {
     // 6 tiles (frames 1,3,5,7,9,11) rendered through render.contact_sheet.
     let modes: [(str, str, str, f64); 3] = [
         ("contact_sheet_6f_workbench", "workbench", WORKBENCH, 200.0f64),
@@ -1061,7 +1061,7 @@ priv fn measure_contact_sheets(mut eng: BenchEngine, out_dir: str, scene_name: s
     }
 }
 
-priv fn measure_heavy_sequence(mut eng: BenchEngine, out_dir: str, mut report: Report) -> () needs { BenchFfi, BenchOs, ba_bridge.Bridge, std.sys.Fs } {
+priv fn measure_heavy_sequence(mut eng: BenchEngine, out_dir: str, mut report: Report) -> () needs { BenchFfi, BenchOs, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs } {
     let dir = path_join(out_dir, "scene_anim_1080p")
     let mkd = try { fs_mkdir_all(dir)?; true } catch { BenchError { message, .. } => {
         report.add(Metric.skipped("scene", "anim_16f_1080p_12spp", "mkdir ${dir} failed: ${message}"))
@@ -1116,7 +1116,7 @@ priv fn snapshot_dir(out_dir: str) -> str needs { BenchOs, std.sys.Env, std.sys.
     path_join(ba_protocol.scratch_dir(), "ba-bench-${os_getpid()}")
 }
 
-priv fn measure_snapshots(mut eng: BenchEngine, out_dir: str, scene_name: str, mut report: Report) -> () needs { BenchFfi, BenchOs, ba_bridge.Bridge, std.sys.Fs, std.sys.Env } {
+priv fn measure_snapshots(mut eng: BenchEngine, out_dir: str, scene_name: str, mut report: Report) -> () needs { BenchFfi, BenchOs, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs, std.sys.Env } {
     let dir = snapshot_dir(out_dir)
     let mkd = try { fs_mkdir_all(dir)?; true } catch { BenchError { message, .. } => {
         report.add(Metric.skipped(scene_name, "snapshot_save", "snapshot dir ${dir} unavailable: ${message}"))
@@ -1146,7 +1146,7 @@ priv fn measure_snapshots(mut eng: BenchEngine, out_dir: str, scene_name: str, m
     let _ = try { std.sys.Fs.remove(dir)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-priv fn warm_up(mut eng: BenchEngine, out_dir: str, mut report: Report, scene_name: str) -> bool needs { BenchFfi, BenchOs, ba_bridge.Bridge } {
+priv fn warm_up(mut eng: BenchEngine, out_dir: str, mut report: Report, scene_name: str) -> bool needs { BenchFfi, BenchOs, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } {
     let ok: bool = true
     let specs: [(str, str, str, str); 2] = [
         (WORKBENCH, "workbench", "workbench", "warmup_workbench"),

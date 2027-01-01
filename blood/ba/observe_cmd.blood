@@ -131,7 +131,7 @@ priv fn obs_connect_local(root: str, query: ba_protocol.Query) -> Result<i64, st
 }
 
 priv fn obs_execute(g: Globals, tokens: Vec<str>) -> Result<i32, str>
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs, std.sys.FsSys, ba_host.HostOs, ba_core.CoreOs } {
     if !g.socket.is_empty() || g.has_session {
         return .Err("use a session name, not --socket or --session".clone())
     }
@@ -370,7 +370,7 @@ priv fn slice_after_first(tokens: Vec<str>) -> Vec<str> {
 }
 
 pub fn exec_observe(g: Globals, args: Vec<str>) -> i32
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs, std.sys.FsSys, ba_host.HostOs, ba_core.CoreOs } {
     if args.is_empty() {
         let error = cli_err_validation("missing operation")
         return cli_print_err(error, g.pretty)

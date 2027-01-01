@@ -5,6 +5,7 @@ Package {
     test_caps: [.Fs, .Env, .Clock, .Random, .Scheduler, .Stdio, .Process]
     deps: [
         Dep { name: "ba_imaging", caps: [.Fs] }
+        Dep { name: "ba_frames", allow_ffi: true, caps: [.Fs, .Env, .Clock, .Random] }
         Dep { name: "image", source: .Blood }
         Dep { name: "flac", source: .Blood }
         Dep { name: "uint", source: .Blood }

@@ -1,0 +1,3148 @@
+// SPDX-License-Identifier: MIT
+// Extract a complete ba_commands DOM document from a ba_core native engine
+// (or straight from .blend bytes) so host commands can operate on it.
+namespace ba_host
+
+priv const dfc_FAKE_USER_BIT: i64 = 512i64
+
+// ---------------------------------------------------------------------------
+// Low-level helpers
+// ---------------------------------------------------------------------------
+
+priv fn dfc_next_alloc(blend: ba_blend.Blend) -> u64 {
+    let blocks = blend.blocks_vec()
+    let max = 0u64
+    let i = 0u64
+    while i < blocks.len() {
+        if blocks[i].old > max {
+            max = blocks[i].old
+        }
+        i = i + 1u64
+    }
+    return std.u64.saturating_add(max, 1u64)
+}
+
+priv fn dfc_alloc_id(mut doc: ba_commands.dom.MemDoc) -> u64 {
+    let id: u64 = doc.next_id
+    if id == 0u64 {
+        doc.next_id = 2u64
+        return 1u64
+    }
+    doc.next_id = std.u64.saturating_add(id, 1u64)
+    return id
+}
+
+priv fn dfc_has(v: ba_blend.Value, path: str) -> bool {
+    if v.field(path) is .Some(_) {
+        return true
+    }
+    return false
+}
+
+priv fn dfc_int_or(v: ba_blend.Value, path: str, fallback: i64) -> i64 {
+    if dfc_has(v, path) {
+        return v.int(path)
+    }
+    return fallback
+}
+
+priv fn dfc_float_or(v: ba_blend.Value, path: str, fallback: f32) -> f32 {
+    if dfc_has(v, path) {
+        return v.float(path)
+    }
+    return fallback
+}
+
+priv fn dfc_str_or(v: ba_blend.Value, path: str, fallback: str) -> str {
+    if dfc_has(v, path) {
+        return v.string(path)
+    }
+    return fallback.clone()
+}
+
+priv fn dfc_i32_or(v: ba_blend.Value, path: str, fallback: i32) -> i32 {
+    return dfc_int_or(v, path, fallback.to_i64()).to_i32()
+}
+
+priv fn dfc_ptr_name(blend: ba_blend.Blend, old: u64) -> Option<str> {
+    if old == 0u64 {
+        return .None
+    }
+    match blend.get(old) {
+        .Some(v) => {
+            let n = v.id_name()
+            if n.is_empty() {
+                return .None
+            }
+            return .Some(n)
+        }
+        .None => .None
+    }
+}
+
+priv fn dfc_id_type_name(blend: ba_blend.Blend, old: u64) -> str {
+    if old == 0u64 {
+        return ""
+    }
+    match blend.get(old) {
+        .Some(v) => return v.ty_str(),
+        .None => return ""
+    }
+}
+
+priv fn dfc_library_of(blend: ba_blend.Blend, v: ba_blend.Value) -> Option<str> {
+    let old = v.ptr("id.lib")
+    if old == 0u64 {
+        return .None
+    }
+    match blend.get(old) {
+        .Some(l) => {
+            let n = l.id_name()
+            if n.is_empty() {
+                return .None
+            }
+            return .Some(n)
+        }
+        .None => .None
+    }
+}
+
+priv fn dfc_fake_user(v: ba_blend.Value) -> bool {
+    return (v.int("id.flag") & dfc_FAKE_USER_BIT) != 0i64
+}
+
+priv fn dfc_users(v: ba_blend.Value) -> u32 {
+    let raw = v.int("id.us")
+    if raw <= 0i64 {
+        return 0u32
+    }
+    if raw > 4294967295i64 {
+        return 4294967295u32
+    }
+    return raw.to_u32()
+}
+
+priv fn dfc_identity16() -> [f32; 16] {
+    let out: [f32; 16] = [0.0f32; 16]
+    out[0] = 1.0f32
+    out[5] = 1.0f32
+    out[10] = 1.0f32
+    out[15] = 1.0f32
+    return out
+}
+
+priv fn dfc_mat4_row16(m: [[f32; 4]; 4]) -> [f32; 16] {
+    let out: [f32; 16] = [0.0f32; 16]
+    let r = 0u64
+    while r < 4u64 {
+        let c = 0u64
+        while c < 4u64 {
+            out[r * 4u64 + c] = m[c][r]
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    return out
+}
+
+priv fn dfc_idcode_of_ty(ty: str) -> str {
+    if ty == "Object" { return "OB" }
+    if ty == "Mesh" { return "ME" }
+    if ty == "Material" { return "MA" }
+    if ty == "Camera" { return "CA" }
+    if ty == "Lamp" || ty == "Light" { return "LA" }
+    if ty == "World" { return "WO" }
+    if ty == "Scene" { return "SC" }
+    if ty == "bArmature" || ty == "Armature" { return "AR" }
+    if ty == "Text" { return "TX" }
+    if ty == "Image" { return "IM" }
+    if ty == "Curve" { return "CU" }
+    if ty == "Curves" { return "CV" }
+    if ty == "PointCloud" { return "PT" }
+    if ty == "Volume" { return "VO" }
+    if ty == "bNodeTree" || ty == "NodeTree" { return "NT" }
+    if ty == "Collection" { return "GR" }
+    if ty == "bAction" || ty == "Action" { return "AC" }
+    if ty == "Key" { return "KE" }
+    if ty == "Library" { return "LI" }
+    if ty == "VFont" || ty == "Font" { return "VF" }
+    if ty == "Lattice" { return "LT" }
+    if ty == "Speaker" { return "SP" }
+    if ty == "MetaBall" || ty == "Metaball" { return "MB" }
+    if ty == "CacheFile" { return "CF" }
+    if ty == "MovieClip" { return "MC" }
+    if ty == "GreasePencil" { return "GP" }
+    if ty == "ParticleSettings" { return "PS" }
+    if ty == "Texture" { return "TE" }
+    if ty == "Brush" { return "BR" }
+    if ty == "bSound" || ty == "Sound" { return "SO" }
+    return ""
+}
+
+priv fn dfc_data_kind(ty: str) -> ba_commands.dom.Kind {
+    if ty == "Mesh" { return .Mesh }
+    if ty == "Camera" { return .Camera }
+    if ty == "Lamp" || ty == "Light" { return .Light }
+    if ty == "bArmature" || ty == "Armature" { return .Armature }
+    if ty == "Curve" { return .Curve }
+    if ty == "Curves" { return .Curves }
+    if ty == "PointCloud" { return .PointCloud }
+    if ty == "Volume" { return .Volume }
+    if ty == "MetaBall" || ty == "Metaball" { return .Meta }
+    if ty == "Font" || ty == "VFont" { return .Font }
+    if ty == "Lattice" { return .Lattice }
+    if ty == "Text" { return .Text }
+    if ty == "Image" { return .Image }
+    if ty == "Material" { return .Material }
+    if ty == "World" { return .World }
+    if ty == "Collection" { return .Collection }
+    if ty == "Speaker" { return .Speaker }
+    if ty == "GreasePencil" { return .GreasePencil }
+    if ty == "CacheFile" { return .CacheFile }
+    if ty == "MovieClip" { return .MovieClip }
+    if ty == "ParticleSettings" { return .Particle }
+    if ty == "Texture" { return .Texture }
+    if ty == "Brush" { return .Brush }
+    if ty == "bAction" || ty == "Action" { return .Action }
+    return .Unknown
+}
+
+priv fn dfc_owner_kind_name(ty: str) -> str {
+    if ty == "Object" { return "Object" }
+    if ty == "Scene" { return "Scene" }
+    if ty == "Mesh" { return "Mesh" }
+    if ty == "Material" { return "Material" }
+    if ty == "Camera" { return "Camera" }
+    if ty == "Lamp" || ty == "Light" { return "Light" }
+    if ty == "World" { return "World" }
+    if ty == "bArmature" || ty == "Armature" { return "Armature" }
+    if ty == "bNodeTree" || ty == "NodeTree" { return "ShaderNodeTree" }
+    if ty == "Key" { return "Key" }
+    if ty == "Image" { return "Image" }
+    if ty == "Text" { return "Text" }
+    if ty == "Curve" { return "Curve" }
+    if ty == "Curves" { return "Curves" }
+    if ty == "PointCloud" { return "PointCloud" }
+    if ty == "Volume" { return "Volume" }
+    if ty == "Collection" { return "Collection" }
+    if ty == "bAction" || ty == "Action" { return "Action" }
+    return ty.clone()
+}
+
+priv fn dfc_rotation_mode_name(mode: i32) -> str {
+    if mode == -1i32 { return "AXIS_ANGLE" }
+    if mode == 0i32 { return "QUATERNION" }
+    if mode == 2i32 { return "XZY" }
+    if mode == 3i32 { return "YXZ" }
+    if mode == 4i32 { return "YZX" }
+    if mode == 5i32 { return "ZXY" }
+    if mode == 6i32 { return "ZYX" }
+    return "XYZ"
+}
+
+priv fn dfc_idcode_from_short(raw: i16) -> str {
+    let u = raw.to_u16()
+    let b0 = ((u >> 8u16) & 0xffu16).to_u8()
+    let b1 = (u & 0xffu16).to_u8()
+    if b0 < 32u8 || b0 > 126u8 || b1 < 32u8 || b1 > 126u8 {
+        return ""
+    }
+    let out = ""
+    std.text.push_byte(mut out, b0)
+    std.text.push_byte(mut out, b1)
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// ID properties
+// ---------------------------------------------------------------------------
+
+priv struct dfc_IdProps {
+    pub props: std.BTreeMap<str, std.json.Value>
+    pub bytes: std.BTreeMap<str, Vec<u8>>
+}
+
+priv fn dfc_idprop_members(group: ba_blend.Value) -> Vec<ba_blend.Value> {
+    let out = Vec.new<ba_blend.Value>()
+    for item in group.list("data.group") {
+        if item.ty == "IDProperty" {
+            out.push(item)
+        }
+    }
+    return out
+}
+
+priv fn dfc_idprop_string(prop: ba_blend.Value) -> str {
+    let bytes_opt = prop.data_bytes("data.pointer")
+    match bytes_opt {
+        .Some(bytes) => {
+            let end: u64 = bytes.len()
+            let i = 0u64
+            while i < bytes.len() {
+                if bytes[i] == 0u8 {
+                    end = i
+                    break
+                }
+                i = i + 1u64
+            }
+            return std.text.from_utf8_lossy(bytes[0u64..end])
+        }
+        .None => return ""
+    }
+}
+
+priv fn dfc_idprop_bytes(prop: ba_blend.Value) -> Vec<u8> {
+    let raw_len = prop.int("len")
+    let len: u64 = if raw_len > 0i64 { raw_len.to_u64() } else { 0u64 }
+    if len == 0u64 {
+        return Vec.new<u8>()
+    }
+    match prop.data_bytes("data.pointer") {
+        .Some(data) => {
+            if data.len() < len {
+                return Vec.new<u8>()
+            }
+            return data[0u64..len].to_vec()
+        }
+        .None => return Vec.new<u8>()
+    }
+}
+
+priv fn dfc_idprop_double(prop: ba_blend.Value) -> f64 {
+    if prop.field("data.val") is .Some(a) {
+        if prop.field("data.val2") is .Some(b) {
+            let ab = a.data
+            let bb = b.data
+            if ab.len() == 4u64 && bb.len() == 4u64 {
+                let bits: [u8; 8] = [
+                    ab[0u64], ab[1u64], ab[2u64], ab[3u64],
+                    bb[0u64], bb[1u64], bb[2u64], bb[3u64],
+                ]
+                return std.f64.from_bits(prop.file.header.endian.u64(bits))
+            }
+        }
+    }
+    return prop.float("data.val").to_f64()
+}
+
+priv fn dfc_idprop_id_name(prop: ba_blend.Value) -> Option<str> {
+    let old = prop.ptr("data.pointer")
+    if old == 0u64 {
+        return .None
+    }
+    match prop.follow("data.pointer") {
+        .Some(v) => {
+            let n = v.id_name()
+            if !n.is_empty() {
+                return .Some(n)
+            }
+        }
+        .None => {}
+    }
+    match prop.get(old) {
+        .Some(v) => {
+            let n = v.id_name()
+            if !n.is_empty() {
+                return .Some(n)
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+priv fn dfc_idprop_array_json(prop: ba_blend.Value, subtype: i64) -> Option<Vec<std.json.Value>> {
+    let len_raw = prop.int("len")
+    if len_raw < 0i64 {
+        return .None
+    }
+    let len = len_raw.to_u64()
+    if len == 0u64 {
+        return .Some(Vec.new<std.json.Value>())
+    }
+    let data: [u8] = match prop.data_bytes("data.pointer") {
+        .Some(d) => d
+        .None => return .None
+    }
+    let endian = prop.file.header.endian
+    let elem_bytes: u64 = if subtype == 1i64 || subtype == 2i64 {
+        4u64
+    } else if subtype == 8i64 {
+        8u64
+    } else if subtype == 10i64 {
+        1u64
+    } else {
+        return .None
+    }
+    if data.len() / elem_bytes < len {
+        return .None
+    }
+    let out = Vec.with_capacity<std.json.Value>(len)
+    if subtype == 1i64 {
+        let i = 0u64
+        while i < len {
+            let off = i * 4u64
+            let raw: [u8; 4] = [data[off], data[off + 1u64], data[off + 2u64], data[off + 3u64]]
+            out.push(ba_commands.jv.i32_v(endian.u32(raw).to_i32()))
+            i = i + 1u64
+        }
+    } else if subtype == 10i64 {
+        let i = 0u64
+        while i < len {
+            out.push(ba_commands.jv.bool_v(data[i] != 0u8))
+            i = i + 1u64
+        }
+    } else if subtype == 2i64 {
+        let i = 0u64
+        while i < len {
+            let off = i * 4u64
+            let raw: [u8; 4] = [data[off], data[off + 1u64], data[off + 2u64], data[off + 3u64]]
+            out.push(ba_commands.jv.f32_v(endian.f32(raw)))
+            i = i + 1u64
+        }
+    } else {
+        let i = 0u64
+        while i < len {
+            let off = i * 8u64
+            let raw: [u8; 8] = [
+                data[off], data[off + 1u64], data[off + 2u64], data[off + 3u64],
+                data[off + 4u64], data[off + 5u64], data[off + 6u64], data[off + 7u64],
+            ]
+            out.push(ba_commands.jv.f64_v(std.f64.from_bits(endian.u64(raw))))
+            i = i + 1u64
+        }
+    }
+    return .Some(out)
+}
+
+priv fn dfc_idprop_json(prop: ba_blend.Value, mut seen: Set<u64>) -> Option<std.json.Value> {
+    if prop.ty != "IDProperty" {
+        return .None
+    }
+    if !seen.insert(prop.old) {
+        return .None
+    }
+    let ty = prop.int("type")
+    if ty == 1i64 {
+        return .Some(ba_commands.jv.i64_v(prop.int("data.val")))
+    }
+    if ty == 2i64 {
+        return .Some(ba_commands.jv.f32_v(prop.float("data.val")))
+    }
+    if ty == 8i64 {
+        return .Some(ba_commands.jv.f64_v(dfc_idprop_double(prop)))
+    }
+    if ty == 10i64 {
+        return .Some(ba_commands.jv.bool_v(prop.int("data.val") != 0i64))
+    }
+    if ty == 0i64 {
+        return .Some(ba_commands.jv.str_v(dfc_idprop_string(prop)))
+    }
+    if ty == 7i64 {
+        match dfc_idprop_id_name(prop) {
+            .Some(name) => return .Some(ba_commands.jv.str_v(name)),
+            .None => return .Some(.Null)
+        }
+    }
+    if ty == 5i64 {
+        let subtype = prop.int("subtype")
+        if subtype == 1i64 || subtype == 2i64 || subtype == 8i64 || subtype == 10i64 {
+            match dfc_idprop_array_json(prop, subtype) {
+                .Some(values) => return .Some(ba_commands.jv.list_v(move values)),
+                .None => return .None
+            }
+        }
+        return .None
+    }
+    if ty == 6i64 {
+        let obj = ba_commands.jv.obj()
+        let members = dfc_idprop_members(prop)
+        for member in members {
+            let name = member.string("name")
+            if name.is_empty() || name == "_RNA_UI" {
+                continue
+            }
+            let branch = seen.clone()
+            match dfc_idprop_json(member, mut branch) {
+                .Some(v) => ba_commands.jv.set(mut obj, name.clone(), move v),
+                .None => {}
+            }
+        }
+        return .Some(obj)
+    }
+    return .None
+}
+
+priv fn dfc_idprops_of(v: ba_blend.Value) -> dfc_IdProps {
+    let out = dfc_IdProps {
+        props: std.BTreeMap.new<str, std.json.Value>(),
+        bytes: std.BTreeMap.new<str, Vec<u8>>()
+    }
+    let root_opt: Option<ba_blend.Value> = .None
+    let paths: [str; 4] = ["id.properties", "properties", "id_properties", "prop"]
+    let pi = 0u64
+    while pi < 4u64 {
+        let p = paths[pi]
+        pi = pi + 1u64
+        if v.field(p) is .Some(_) {
+            match v.follow(p) {
+                .Some(r) => {
+                    if r.ty == "IDProperty" && r.int("type") == 6i64 {
+                        root_opt = .Some(r)
+                        break
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    let root = match root_opt {
+        .Some(r) => r,
+        .None => return out
+    }
+    let members = dfc_idprop_members(root)
+    for member in members {
+        let name = member.string("name")
+        if name.is_empty() || name == "_RNA_UI" {
+            continue
+        }
+        let seen = Set.new<u64>()
+        match dfc_idprop_json(member, mut seen) {
+            .Some(value) => {
+                out.props.insert(name.clone(), move value)
+            }
+            .None => {}
+        }
+        if member.int("type") == 0i64 && member.int("subtype") == 1i64 {
+            let raw = dfc_idprop_bytes(member)
+            if !raw.is_empty() {
+                out.bytes.insert(name.clone(), move raw)
+            }
+        }
+    }
+    return out
+}
+
+priv fn dfc_bytes_str(bytes: [u8]) -> str {
+    return std.text.from_utf8_lossy(bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Shader node trees
+// ---------------------------------------------------------------------------
+
+priv fn dfc_ptr_socket_json(blend: ba_blend.Blend, old: u64) -> std.json.Value {
+    if old == 0u64 {
+        return .Null
+    }
+    match dfc_ptr_name(blend, old) {
+        .Some(n) => return ba_commands.jv.str_v(n),
+        .None => return .Null
+    }
+}
+
+priv fn dfc_socket_value_json(blend: ba_blend.Blend, v: ba_blend.SocketValue) -> std.json.Value {
+    match v {
+        .None => return .Null,
+        .Float(x) => return ba_commands.jv.f32_v(x),
+        .Vector(x) => return ba_commands.jv.f32_3_v([x[0u64], x[1u64], x[2u64]]),
+        .Color(x) => return ba_commands.jv.f32_4_v(x),
+        .Int(x) => return ba_commands.jv.i32_v(x),
+        .Bool(b) => return ba_commands.jv.bool_v(b),
+        .String(s) => return ba_commands.jv.str_v(s),
+        .Image(old) => return dfc_ptr_socket_json(blend, old),
+        .Object(old) => return dfc_ptr_socket_json(blend, old),
+        .Material(old) => return dfc_ptr_socket_json(blend, old),
+        .Texture(old) => return dfc_ptr_socket_json(blend, old),
+        .Menu(x) => return ba_commands.jv.i32_v(x),
+    }
+}
+
+priv fn dfc_socket_from_blend(blend: ba_blend.Blend, s: ba_blend.Socket) -> ba_commands.dom.ShaderSocket {
+    let out = ba_commands.dom.ShaderSocket.new(s.old, s.name.clone(), s.identifier.clone(), s.idname.clone(), s.is_output)
+    out.default_value = dfc_socket_value_json(blend, s.default.clone())
+    out.enabled = true
+    out.hide = false
+    return out
+}
+
+priv fn dfc_ramp_interp_name(interp: u8) -> str {
+    if interp == 0u8 { return "LINEAR" }
+    if interp == 1u8 { return "EASE" }
+    if interp == 2u8 { return "B_SPLINE" }
+    if interp == 3u8 { return "CARDINAL" }
+    if interp == 4u8 { return "CONSTANT" }
+    return "LINEAR"
+}
+
+priv fn dfc_node_parent_name(blend: ba_blend.Blend, tree: ba_blend.NodeTree, node_old: u64) -> str {
+    match blend.get(node_old) {
+        .Some(nv) => {
+            let pold = nv.ptr("parent")
+            if pold == 0u64 {
+                return ""
+            }
+            let i = 0u64
+            while i < tree.nodes.len() {
+                if tree.nodes[i].old == pold {
+                    return tree.nodes[i].name.clone()
+                }
+                i = i + 1u64
+            }
+        }
+        .None => {}
+    }
+    return ""
+}
+
+priv fn dfc_node_from_blend(blend: ba_blend.Blend, tree: ba_blend.NodeTree, n: ba_blend.Node) -> ba_commands.dom.ShaderNode {
+    let out = ba_commands.dom.ShaderNode.new(n.old, n.name.clone(), n.idname.clone())
+    out.label = n.label.clone()
+    out.location = n.location
+    out.mute = (n.flag & 512i32) != 0i32
+    out.parent = dfc_node_parent_name(blend, tree, n.old)
+    let i = 0u64
+    while i < n.inputs.len() {
+        out.inputs.push(dfc_socket_from_blend(blend, n.inputs[i].clone()))
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < n.outputs.len() {
+        out.outputs.push(dfc_socket_from_blend(blend, n.outputs[i].clone()))
+        i = i + 1u64
+    }
+    let img_opt: Option<str> = .None
+    match n.image {
+        .Some(im) => {
+            match im.image_name {
+                .Some(nm) => if !nm.is_empty() { img_opt = .Some(nm.clone()) }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let nt_opt: Option<str> = .None
+    if n.id != 0u64 {
+        match blend.get(n.id) {
+            .Some(refv) => {
+                let ty = refv.ty_str()
+                if ty == "bNodeTree" || ty == "NodeTree" {
+                    let nm = refv.id_name()
+                    if !nm.is_empty() {
+                        nt_opt = .Some(nm.clone())
+                    }
+                } else if ty == "Image" && img_opt is .None {
+                    let nm = refv.id_name()
+                    if !nm.is_empty() {
+                        img_opt = .Some(nm.clone())
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    out.image = img_opt
+    out.node_tree = nt_opt
+    match n.color_ramp {
+        .Some(cr) => {
+            let stops = Vec.new<(f32, [f32; 4])>()
+            let si = 0u64
+            while si < cr.stops.len() {
+                let stop = cr.stops[si]
+                stops.push((stop.position, stop.color))
+                si = si + 1u64
+            }
+            out.color_ramp = stops
+            out.color_ramp_interp = dfc_ramp_interp_name(cr.interpolation)
+        }
+        .None => {}
+    }
+    return out
+}
+
+priv fn dfc_find_output_index(node: ba_blend.Node, sock_old: u64, ident: str, name: str) -> Option<u32> {
+    let i = 0u64
+    while i < node.outputs.len() {
+        let s = node.outputs[i]
+        if s.old == sock_old || (ident.len() > 0u64 && s.identifier == ident) || (name.len() > 0u64 && s.name == name) {
+            return .Some(i.to_u32())
+        }
+        i = i + 1u64
+    }
+    return .None
+}
+
+priv fn dfc_find_input_index(node: ba_blend.Node, sock_old: u64, ident: str, name: str) -> Option<u32> {
+    let i = 0u64
+    while i < node.inputs.len() {
+        let s = node.inputs[i]
+        if s.old == sock_old || (ident.len() > 0u64 && s.identifier == ident) || (name.len() > 0u64 && s.name == name) {
+            return .Some(i.to_u32())
+        }
+        i = i + 1u64
+    }
+    return .None
+}
+
+priv fn dfc_node_tree_data(blend: ba_blend.Blend, tree: ba_blend.NodeTree, id: u64, name: str, tree_type: str) -> ba_commands.dom.NodeTreeData {
+    let out = ba_commands.dom.NodeTreeData.new(id, name, tree_type)
+    let ni = 0u64
+    while ni < tree.nodes.len() {
+        out.nodes.push(dfc_node_from_blend(blend, tree.clone(), tree.nodes[ni].clone()))
+        ni = ni + 1u64
+    }
+    let li = 0u64
+    while li < tree.links.len() {
+        let l = tree.links[li].clone()
+        let src_i: Option<u64> = .None
+        let dst_i: Option<u64> = .None
+        let si = 0u64
+        while si < tree.nodes.len() {
+            if tree.nodes[si].old == l.from_node {
+                src_i = .Some(si)
+                break
+            }
+            si = si + 1u64
+        }
+        let di = 0u64
+        while di < tree.nodes.len() {
+            if tree.nodes[di].old == l.to_node {
+                dst_i = .Some(di)
+                break
+            }
+            di = di + 1u64
+        }
+        if src_i is .Some(si_v) && dst_i is .Some(di_v) {
+            let src_node = tree.nodes[si_v].clone()
+            let dst_node = tree.nodes[di_v].clone()
+            let src_idx = dfc_find_output_index(src_node, l.from_socket, l.from_socket_identifier.clone(), l.from_socket_name.clone())
+            let dst_idx = dfc_find_input_index(dst_node, l.to_socket, l.to_socket_identifier.clone(), l.to_socket_name.clone())
+            if src_idx is .Some(sidx) && dst_idx is .Some(didx) {
+                let src_key = if l.from_socket_identifier.len() > 0u64 { l.from_socket_identifier.clone() } else if l.from_socket_name.len() > 0u64 { l.from_socket_name.clone() } else { src_node.outputs[sidx.to_u64()].identifier.clone() }
+                let dst_key = if l.to_socket_identifier.len() > 0u64 { l.to_socket_identifier.clone() } else if l.to_socket_name.len() > 0u64 { l.to_socket_name.clone() } else { dst_node.inputs[didx.to_u64()].identifier.clone() }
+                let link = ba_commands.dom.ShaderLink.new(l.from_node, src_key, sidx, l.to_node, dst_key, didx)
+                link.muted = l.muted
+                out.links.push(link)
+            }
+        }
+        li = li + 1u64
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Animation, actions, drivers, NLA
+// ---------------------------------------------------------------------------
+
+priv fn dfc_interp_name(v: u8) -> str {
+    if v == 0u8 { return "CONSTANT" }
+    if v == 1u8 { return "LINEAR" }
+    if v == 2u8 { return "BEZIER" }
+    if v == 3u8 { return "SINE" }
+    if v == 4u8 { return "QUAD" }
+    if v == 5u8 { return "CUBIC" }
+    if v == 6u8 { return "QUART" }
+    if v == 7u8 { return "QUINT" }
+    if v == 8u8 { return "EXPO" }
+    if v == 9u8 { return "CIRC" }
+    if v == 10u8 { return "BACK" }
+    if v == 11u8 { return "BOUNCE" }
+    if v == 12u8 { return "ELASTIC" }
+    return "BEZIER"
+}
+
+priv fn dfc_handle_type_name(v: u8) -> str {
+    if v == 0u8 { return "FREE" }
+    if v == 1u8 { return "ALIGNED" }
+    if v == 2u8 { return "VECTOR" }
+    if v == 3u8 { return "AUTO" }
+    if v == 4u8 { return "AUTO_CLAMPED" }
+    return "AUTO_CLAMPED"
+}
+
+priv fn dfc_easing_name(v: u8) -> str {
+    if v == 0u8 { return "AUTO" }
+    if v == 1u8 { return "EASE_IN" }
+    if v == 2u8 { return "EASE_OUT" }
+    if v == 3u8 { return "EASE_IN_OUT" }
+    return "AUTO"
+}
+
+priv fn dfc_keyframe_data(k: ba_blend.Keyframe) -> ba_commands.dom.KeyframeData {
+    let out = ba_commands.dom.KeyframeData.new(k.frame, k.value)
+    out.interpolation = dfc_interp_name(k.interpolation)
+    out.handle_left = k.handle_left
+    out.handle_right = k.handle_right
+    out.handle_left_type = dfc_handle_type_name(k.handle_left_type)
+    out.handle_right_type = dfc_handle_type_name(k.handle_right_type)
+    out.easing = dfc_easing_name(k.easing)
+    return out
+}
+
+priv fn dfc_fcurve_data(fc: ba_blend.FCurve, slot: i32, mut doc: ba_commands.dom.MemDoc) -> ba_commands.dom.FCurveData {
+    let id = dfc_alloc_id(mut doc)
+    let out = ba_commands.dom.FCurveData.new(id, fc.rna_path.clone(), fc.array_index)
+    out.group = fc.group.clone()
+    out.slot = slot
+    out.mute = (fc.flag & 16i32) != 0i32
+    out.extrapolation = if fc.extend == 1i32 { "LINEAR" } else { "CONSTANT" }
+    let i = 0u64
+    while i < fc.keyframes.len() {
+        out.keyframes.push(dfc_keyframe_data(fc.keyframes[i]))
+        i = i + 1u64
+    }
+    return out
+}
+
+priv fn dfc_action_data(blend: ba_blend.Blend, raw: ba_blend.Value, act: ba_blend.Action, mut doc: ba_commands.dom.MemDoc) -> ba_commands.dom.ActionData {
+    let out = ba_commands.dom.ActionData.new(act.old, act.name.clone())
+    out.frame_start = act.frame_start
+    out.frame_end = act.frame_end
+    out.use_fake_user = dfc_fake_user(raw)
+    out.library = dfc_library_of(blend, raw)
+    let ip = dfc_idprops_of(raw)
+    out.idprops = ip.props
+    let si = 0u64
+    while si < act.slots.len() {
+        let slot = act.slots[si].clone()
+        let sd = ba_commands.dom.ActionSlotData.new(slot.handle, slot.name.clone())
+        sd.target_id_type = dfc_idcode_from_short(slot.idtype)
+        out.slots.push(sd)
+        si = si + 1u64
+    }
+    let fi = 0u64
+    while fi < act.fcurves.len() {
+        out.fcurves.push(dfc_fcurve_data(act.fcurves[fi].clone(), 0i32, mut doc))
+        fi = fi + 1u64
+    }
+    let li = 0u64
+    while li < act.layers.len() {
+        let layer = act.layers[li].clone()
+        let sti = 0u64
+        while sti < layer.strips.len() {
+            let strip = layer.strips[sti].clone()
+            let bi = 0u64
+            while bi < strip.channelbags.len() {
+                let bag = strip.channelbags[bi].clone()
+                let fci = 0u64
+                while fci < bag.fcurves.len() {
+                    out.fcurves.push(dfc_fcurve_data(bag.fcurves[fci].clone(), bag.slot_handle, mut doc))
+                    fci = fci + 1u64
+                }
+                bi = bi + 1u64
+            }
+            sti = sti + 1u64
+        }
+        li = li + 1u64
+    }
+    return out
+}
+
+priv fn dfc_driver_type_name(kind: i32) -> str {
+    if kind == 0i32 { return "AVERAGE" }
+    if kind == 1i32 { return "SCRIPTED" }
+    if kind == 2i32 { return "SUM" }
+    if kind == 3i32 { return "MIN" }
+    if kind == 4i32 { return "MAX" }
+    return "AVERAGE"
+}
+
+priv fn dfc_driver_var_type_name(kind: i32) -> str {
+    if kind == 0i32 { return "SINGLE_PROP" }
+    if kind == 1i32 { return "ROTATION_DIFF" }
+    if kind == 2i32 { return "LOC_DIFF" }
+    if kind == 3i32 { return "TRANSFORMS" }
+    return "CONTEXT_PROP"
+}
+
+priv fn dfc_driver_trans_name(chan: i64) -> str {
+    if chan == 0i64 { return "LOC_X" }
+    if chan == 1i64 { return "LOC_Y" }
+    if chan == 2i64 { return "LOC_Z" }
+    if chan == 3i64 { return "ROT_X" }
+    if chan == 4i64 { return "ROT_Y" }
+    if chan == 5i64 { return "ROT_Z" }
+    if chan == 6i64 { return "SCALE_X" }
+    if chan == 7i64 { return "SCALE_Y" }
+    if chan == 8i64 { return "SCALE_Z" }
+    if chan == 9i64 { return "SCALE_AVG" }
+    if chan == 10i64 { return "ROT_W" }
+    return "LOC_X"
+}
+
+priv fn dfc_driver_trans_space(flag: i64) -> str {
+    if (flag & 4i64) == 0i64 { return "WORLD_SPACE" }
+    if (flag & 8i64) == 0i64 { return "TRANSFORM_SPACE" }
+    return "LOCAL_SPACE"
+}
+
+priv fn dfc_driver_var_from_value(blend: ba_blend.Blend, var: ba_blend.Value) -> Option<ba_commands.dom.DriverVar> {
+    if var.ty != "DriverVar" {
+        return .None
+    }
+    let vtype = var.int("type").to_i32()
+    let out = ba_commands.dom.DriverVar.new(var.string("name"), dfc_driver_var_type_name(vtype))
+    let tgt_opt: Option<ba_blend.Value> = .None
+    match var.field("targets") {
+        .Some(targets) => {
+            match targets.at(0u64) {
+                .Some(t) => tgt_opt = .Some(t),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match tgt_opt {
+        .Some(t) => {
+            let id_old = t.ptr("id")
+            if id_old != 0u64 {
+                let id_str = ""
+                std.text.push_u64(mut id_str, id_old)
+                out.target_id = id_str
+                let ty = dfc_id_type_name(blend, id_old)
+                out.target_kind = dfc_idcode_of_ty(ty)
+            }
+            out.data_path = t.string("rna_path")
+            out.bone_target = t.string("pchan_name")
+            out.transform_type = dfc_driver_trans_name(t.int("transChan"))
+            out.transform_space = dfc_driver_trans_space(t.int("flag"))
+        }
+        .None => {}
+    }
+    return .Some(out)
+}
+
+priv fn dfc_drivers_append(blend: ba_blend.Blend, raw_id: ba_blend.Value, mut doc: ba_commands.dom.MemDoc) {
+    let adt_opt = raw_id.follow("adt")
+    let adt = match adt_opt {
+        .Some(a) => if a.ty == "AnimData" { a } else { return },
+        .None => return
+    }
+    let curves = adt.list("drivers")
+    let owner_old = raw_id.old
+    let owner_name = raw_id.id_name()
+    let owner_kind = dfc_owner_kind_name(raw_id.ty_str())
+    let ci = 0u64
+    while ci < curves.len() {
+        let curve = curves[ci]
+        ci = ci + 1u64
+        if curve.ty != "FCurve" {
+            continue
+        }
+        let driver = match curve.follow("driver") {
+            .Some(d) => if d.ty == "ChannelDriver" { d } else { continue },
+            .None => continue
+        }
+        let data_path = ba_core.dom.drivers.driver_curve_path(curve)
+        let id = dfc_alloc_id(mut doc)
+        let out = ba_commands.dom.DriverData.new(id, owner_old, owner_name.clone(), owner_kind.clone(), data_path)
+        out.array_index = dfc_i32_or(curve, "array_index", 0)
+        out.driver_type = dfc_driver_type_name(driver.int("type").to_i32())
+        out.expression = driver.string("expression")
+        out.use_self = (driver.int("flag") & 64i64) != 0i64
+        out.is_valid = (driver.int("flag") & 2i64) == 0i64
+        out.mute = (curve.int("flag") & (16i64 | 1024i64)) != 0i64
+        let vars = driver.list("variables")
+        let vi = 0u64
+        while vi < vars.len() {
+            match dfc_driver_var_from_value(blend, vars[vi]) {
+                .Some(dv) => out.variables.push(dv),
+                .None => {}
+            }
+            vi = vi + 1u64
+        }
+        doc.drivers.push(out)
+    }
+}
+
+priv fn dfc_bound_action(blend: ba_blend.Blend, raw_owner: ba_blend.Value, gen: u64) -> Option<ba_commands.dom.BoundAction> {
+    let anim = match ba_blend.rig_anim_data(raw_owner) {
+        .Some(a) => a,
+        .None => return .None
+    }
+    if anim.action == 0u64 {
+        return .None
+    }
+    match blend.get(anim.action) {
+        .Some(av) => {
+            if av.ty != "bAction" && av.ty != "Action" {
+                return .None
+            }
+        }
+        .None => return .None
+    }
+    let h = ba_commands.dom.Handle { id: anim.action, kind: .Action, generation: gen, owner_id: anim.action }
+    return .Some(ba_commands.dom.BoundAction { action: h, slot: anim.slot_handle })
+}
+
+priv fn dfc_nla_blend_name(mode: i32) -> str {
+    if mode == 1i32 { return "COMBINE" }
+    if mode == 2i32 { return "ADD" }
+    if mode == 3i32 { return "SUBTRACT" }
+    if mode == 4i32 { return "MULTIPLY" }
+    return "REPLACE"
+}
+
+priv fn dfc_nla_tracks(blend: ba_blend.Blend, raw_owner: ba_blend.Value) -> Vec<ba_commands.dom.NlaTrackData> {
+    let out = Vec.new<ba_commands.dom.NlaTrackData>()
+    let adt = match raw_owner.follow("adt") {
+        .Some(a) => if a.ty == "AnimData" { a } else { return out },
+        .None => return out
+    }
+    let tracks = adt.list("nla_tracks")
+    let ti = 0u64
+    while ti < tracks.len() {
+        let track = tracks[ti]
+        ti = ti + 1u64
+        if track.ty != "NlaTrack" {
+            continue
+        }
+        let nt = ba_commands.dom.NlaTrackData.new(dfc_str_or(track, "name", "NlaTrack"))
+        let flags = track.int("flag").to_i32()
+        nt.mute = (flags & 8i32) != 0i32
+        nt.is_solo = (flags & 16i32) != 0i32
+        let strips = track.list("strips")
+        let si = 0u64
+        while si < strips.len() {
+            let strip = strips[si]
+            si = si + 1u64
+            let act_old = strip.ptr("act")
+            if act_old == 0u64 {
+                act_old = strip.ptr("action")
+            }
+            let act_name = match dfc_ptr_name(blend, act_old) {
+                .Some(n) => n,
+                .None => ""
+            }
+            let sd = ba_commands.dom.NlaStripData.new(dfc_str_or(strip, "name", "Strip"), act_name)
+            sd.slot = dfc_i32_or(strip, "action_slot_handle", dfc_i32_or(strip, "slot_handle", 0))
+            sd.frame_start = dfc_float_or(strip, "start", 0.0f32)
+            sd.frame_end = dfc_float_or(strip, "end", 0.0f32)
+            sd.action_frame_start = dfc_float_or(strip, "actstart", 0.0f32)
+            sd.action_frame_end = dfc_float_or(strip, "actend", 0.0f32)
+            sd.scale = dfc_float_or(strip, "scale", 1.0f32)
+            sd.repeat = dfc_float_or(strip, "repeat", 1.0f32)
+            sd.influence = dfc_float_or(strip, "influence", 1.0f32)
+            sd.blend_type = dfc_nla_blend_name(dfc_i32_or(strip, "blendmode", dfc_i32_or(strip, "blend_mode", 0)))
+            nt.strips.push(sd)
+        }
+        out.push(nt)
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Constraints, poses, armatures
+// ---------------------------------------------------------------------------
+
+priv fn dfc_constraint_kind_name(kind: i32) -> str {
+    if kind == 1i32 { return "CHILD_OF" }
+    if kind == 2i32 { return "TRACK_TO" }
+    if kind == 3i32 { return "IK" }
+    if kind == 4i32 { return "FOLLOW_PATH" }
+    if kind == 5i32 { return "LIMIT_ROTATION" }
+    if kind == 6i32 { return "LIMIT_LOCATION" }
+    if kind == 7i32 { return "LIMIT_SCALE" }
+    if kind == 8i32 { return "COPY_ROTATION" }
+    if kind == 9i32 { return "COPY_LOCATION" }
+    if kind == 10i32 { return "COPY_SCALE" }
+    if kind == 12i32 { return "ACTION" }
+    if kind == 13i32 { return "LOCKED_TRACK" }
+    if kind == 14i32 { return "LIMIT_DISTANCE" }
+    if kind == 15i32 { return "STRETCH_TO" }
+    if kind == 16i32 { return "FLOOR" }
+    if kind == 18i32 { return "CLAMP_TO" }
+    if kind == 19i32 { return "TRANSFORM" }
+    if kind == 20i32 { return "SHRINKWRAP" }
+    if kind == 21i32 { return "DAMPED_TRACK" }
+    if kind == 22i32 { return "SPLINE_IK" }
+    if kind == 23i32 { return "COPY_TRANSFORMS" }
+    if kind == 24i32 { return "MAINTAIN_VOLUME" }
+    if kind == 25i32 { return "PIVOT" }
+    if kind == 26i32 { return "FOLLOW_TRACK" }
+    if kind == 27i32 { return "CAMERA_SOLVER" }
+    if kind == 28i32 { return "OBJECT_SOLVER" }
+    if kind == 29i32 { return "TRANSFORM_CACHE" }
+    if kind == 30i32 { return "ARMATURE" }
+    if kind == 31i32 { return "GEOMETRY_ATTRIBUTE" }
+    return "OTHER"
+}
+
+priv fn dfc_constraint_space_name(space: i32) -> str {
+    if space == 1i32 { return "POSE" }
+    if space == 2i32 { return "LOCAL" }
+    if space == 3i32 { return "LOCAL_WITH_PARENT" }
+    return "WORLD"
+}
+
+priv fn dfc_constraint_data(blend: ba_blend.Blend, c: ba_blend.Constraint, mut doc: ba_commands.dom.MemDoc) -> ba_commands.dom.ConstraintData {
+    let id = dfc_alloc_id(mut doc)
+    let out = ba_commands.dom.ConstraintData.new(id, c.name.clone(), dfc_constraint_kind_name(c.kind))
+    out.mute = (c.flags & (4i32 | 512i32)) != 0i32
+    out.influence = c.influence
+    out.target = dfc_ptr_name(blend, c.target)
+    out.subtarget = c.subtarget.clone()
+    out.owner_space = dfc_constraint_space_name(c.owner_space)
+    out.target_space = dfc_constraint_space_name(c.target_space)
+    out.props.insert("flag".clone(), ba_commands.jv.i64_v(c.data_flags.to_i64()))
+    out.props.insert("head_tail".clone(), ba_commands.jv.f32_v(c.head_tail))
+    out.props.insert("track_axis".clone(), ba_commands.jv.i32_v(c.track_axis))
+    out.props.insert("up_axis".clone(), ba_commands.jv.i32_v(c.up_axis))
+    if c.pole_target != 0u64 {
+        match dfc_ptr_name(blend, c.pole_target) {
+            .Some(n) => out.props.insert("pole_target".clone(), ba_commands.jv.str_v(n)),
+            .None => {}
+        }
+    }
+    out.props.insert("pole_subtarget".clone(), ba_commands.jv.str_v(c.pole_subtarget.clone()))
+    out.props.insert("pole_angle".clone(), ba_commands.jv.f32_v(c.pole_angle))
+    out.props.insert("chain_count".clone(), ba_commands.jv.i64_v(c.chain_length.to_i64()))
+    out.props.insert("iterations".clone(), ba_commands.jv.i64_v(c.iterations.to_i64()))
+    out.props.insert("mix_mode".clone(), ba_commands.jv.i32_v(c.mix_mode))
+    return out
+}
+
+priv fn dfc_constraints_of(blend: ba_blend.Blend, owner: ba_blend.Value, mut doc: ba_commands.dom.MemDoc) -> Vec<ba_commands.dom.ConstraintData> {
+    let out = Vec.new<ba_commands.dom.ConstraintData>()
+    match ba_blend.pose_constraints(owner) {
+        .Ok(cs) => {
+            let i = 0u64
+            while i < cs.len() {
+                out.push(dfc_constraint_data(blend, cs[i].clone(), mut doc))
+                i = i + 1u64
+            }
+        }
+        .Err(_) => {}
+    }
+    return out
+}
+
+priv fn dfc_pose_bone_data(blend: ba_blend.Blend, ch: ba_blend.PoseChannel, mut doc: ba_commands.dom.MemDoc) -> ba_commands.dom.PoseBoneData {
+    let out = ba_commands.dom.PoseBoneData.new(ch.name.clone())
+    out.location = ch.location
+    out.rotation_mode = dfc_rotation_mode_name(ch.rotation_mode)
+    out.rotation_euler = ch.rotation_euler
+    out.rotation_quaternion = ch.rotation_quaternion
+    out.rotation_axis_angle = [ch.axis[0u64], ch.axis[1u64], ch.axis[2u64], ch.angle]
+    out.scale = ch.scale
+    out.matrix_basis = dfc_identity16()
+    out.matrix = dfc_identity16()
+    let ci = 0u64
+    while ci < ch.constraints.len() {
+        out.constraints.push(dfc_constraint_data(blend, ch.constraints[ci].clone(), mut doc))
+        ci = ci + 1u64
+    }
+    return out
+}
+
+priv fn dfc_pose_bones_of(blend: ba_blend.Blend, raw_object: ba_blend.Value, mut doc: ba_commands.dom.MemDoc) -> Vec<ba_commands.dom.PoseBoneData> {
+    let out = Vec.new<ba_commands.dom.PoseBoneData>()
+    match ba_blend.pose_read(raw_object) {
+        .Ok(popt) => {
+            match popt {
+                .Some(pose) => {
+                    let i = 0u64
+                    while i < pose.channels.len() {
+                        out.push(dfc_pose_bone_data(blend, pose.channels[i].clone(), mut doc))
+                        i = i + 1u64
+                    }
+                }
+                .None => {}
+            }
+        }
+        .Err(_) => {}
+    }
+    return out
+}
+
+priv fn dfc_armature_data(blend: ba_blend.Blend, raw: ba_blend.Value, arm: ba_blend.Armature) -> ba_commands.dom.ArmatureData {
+    let out = ba_commands.dom.ArmatureData.new(arm.old, arm.name.clone())
+    let ci = 0u64
+    while ci < arm.bones.len() {
+        let b = arm.bones[ci].clone()
+        let bd = ba_commands.dom.BoneData.new(b.name.clone(), b.arm_head, b.arm_tail)
+        match b.parent {
+            .Some(pi) => {
+                if pi < arm.bones.len() {
+                    bd.parent = .Some(arm.bones[pi].name.clone())
+                }
+            }
+            .None => {}
+        }
+        bd.roll = b.arm_roll
+        bd.length = b.length
+        bd.use_connect = (b.flag & 16i32) != 0i32
+        bd.use_deform = (b.flag & (1i32 << 12i32)) == 0i32
+        bd.matrix_local = dfc_mat4_row16(b.rest)
+        match blend.get(b.old) {
+            .Some(bv) => {
+                bd.head_radius = dfc_float_or(bv, "head_radius", 0.25f32)
+                bd.tail_radius = dfc_float_or(bv, "tail_radius", 0.25f32)
+            }
+            .None => {}
+        }
+        out.bones.push(bd)
+        ci = ci + 1u64
+    }
+    if dfc_has(raw, "pose_position") {
+        let pp_str = raw.string("pose_position")
+        if std.text.starts_with(pp_str.clone(), "R") {
+            out.pose_position = "REST"
+        } else if std.text.starts_with(pp_str.clone(), "P") {
+            out.pose_position = "POSE"
+        } else if raw.int("pose_position") == 1i64 {
+            out.pose_position = "REST"
+        }
+    }
+    out.use_fake_user = dfc_fake_user(raw)
+    out.library = dfc_library_of(blend, raw)
+    let ip = dfc_idprops_of(raw)
+    out.idprops = ip.props
+    return out
+}
+
+
+// ---------------------------------------------------------------------------
+// Meshes
+// ---------------------------------------------------------------------------
+
+priv fn dfc_flatten_vec2(vals: Vec<[f32; 2]>) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(vals.len() * 2u64)
+    let i = 0u64
+    while i < vals.len() {
+        out.push(vals[i][0u64])
+        out.push(vals[i][1u64])
+        i = i + 1u64
+    }
+    return out
+}
+
+priv fn dfc_flatten_vec3(vals: Vec<[f32; 3]>) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(vals.len() * 3u64)
+    let i = 0u64
+    while i < vals.len() {
+        out.push(vals[i][0u64])
+        out.push(vals[i][1u64])
+        out.push(vals[i][2u64])
+        i = i + 1u64
+    }
+    return out
+}
+
+priv fn dfc_flatten_vec4(vals: Vec<[f32; 4]>) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(vals.len() * 4u64)
+    let i = 0u64
+    while i < vals.len() {
+        out.push(vals[i][0u64])
+        out.push(vals[i][1u64])
+        out.push(vals[i][2u64])
+        out.push(vals[i][3u64])
+        i = i + 1u64
+    }
+    return out
+}
+
+priv fn dfc_domain_from_blend(d: ba_blend.MeshDomain) -> ba_commands.dom.MeshAttributeDomain {
+    match d {
+        .Point => return .Point,
+        .Edge => return .Edge,
+        .Face => return .Face,
+        .Corner => return .Corner,
+        .Other => return .Point,
+    }
+}
+
+priv fn dfc_attr_from_generic(g: ba_blend.GenericAttribute) -> Option<ba_commands.dom.MeshAttribute> {
+    let dom = dfc_domain_from_blend(g.domain)
+    match g.values {
+        .Bool { values } => {
+            let ints = Vec.with_capacity<i32>(values.len())
+            let i = 0u64
+            while i < values.len() {
+                if values[i] { ints.push(1i32) } else { ints.push(0i32) }
+                i = i + 1u64
+            }
+            return .Some(ba_commands.dom.MeshAttribute.new(g.name.clone(), dom, .Bool, .Ints { data: ints }))
+        }
+        .Int { values } => {
+            return .Some(ba_commands.dom.MeshAttribute.new(g.name.clone(), dom, .Int, .Ints { data: values.clone() }))
+        }
+        .Float { values } => {
+            return .Some(ba_commands.dom.MeshAttribute.new(g.name.clone(), dom, .Float, .Floats { data: values.clone() }))
+        }
+        .Vector { values } => {
+            let flat = dfc_flatten_vec3(values.clone())
+            return .Some(ba_commands.dom.MeshAttribute.new(g.name.clone(), dom, .FloatVector, .Floats { data: flat }))
+        }
+    }
+}
+
+priv fn dfc_attr_from_color(c: ba_blend.ColorAttribute) -> ba_commands.dom.MeshAttribute {
+    let dom = dfc_domain_from_blend(c.domain)
+    let flat = dfc_flatten_vec4(c.values.clone())
+    return ba_commands.dom.MeshAttribute.new(c.name.clone(), dom, .FloatColor, .Floats { data: flat })
+}
+
+priv fn dfc_mesh_attr_skip(list: Vec<ba_commands.dom.UvLayer>, name: str) -> bool {
+    if name == "position" || name == ".edge_verts" || name == ".corner_vert" || name == ".corner_edge" {
+        return true
+    }
+    if name == "material_index" || name == "sharp_face" || name == "sharp_edge" || name == "custom_normal" {
+        return true
+    }
+    let i = 0u64
+    while i < list.len() {
+        if list[i].name == name {
+            return true
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
+priv fn dfc_mesh_data(blend: ba_blend.Blend, raw: ba_blend.Value) -> ba_commands.dom.MeshData {
+    let out = ba_commands.dom.MeshData.new(raw.old, raw.id_name())
+    out.use_fake_user = dfc_fake_user(raw)
+    out.users = dfc_users(raw)
+    out.library = dfc_library_of(blend, raw)
+    let ip = dfc_idprops_of(raw)
+    out.idprops = ip.props
+    out.idprop_bytes = ip.bytes
+    let mesh = match blend.mesh(raw.old) {
+        .Ok(m) => m,
+        .Err(_) => return out
+    }
+    let g = ba_commands.dom.MeshGeometry.empty()
+    g.positions = mesh.positions.clone()
+    g.edges = mesh.edges.clone()
+    g.face_offsets = mesh.face_offsets.clone()
+    g.corner_verts = mesh.corner_verts.clone()
+    g.uvs = mesh.uvs.clone()
+    g.material_indices = mesh.material_indices.clone()
+    g.sharp_face = mesh.sharp_face.clone()
+    g.sharp_edge = mesh.sharp_edge.clone()
+    g.point_normals = mesh.normals.clone()
+    match mesh.custom_normals.clone() {
+        .Some(cn) => {
+            match cn {
+                .Float { domain, values } => {
+                    if domain == ba_blend.MeshDomain.Corner && values.len() == mesh.corner_verts.len() {
+                        g.corner_normals = values.clone()
+                    } else if domain == ba_blend.MeshDomain.Point && values.len() == mesh.positions.len() {
+                        g.point_normals = values.clone()
+                    }
+                }
+                .Encoded { .. } => {}
+            }
+        }
+        .None => {}
+    }
+    out.geom = g
+    let uvi = 0u64
+    while uvi < mesh.uv_maps.len() {
+        let um = mesh.uv_maps[uvi].clone()
+        let ul = ba_commands.dom.UvLayer.new(um.name.clone())
+        ul.uvs = um.values.clone()
+        let is_active = match mesh.active_uv_index {
+            .Some(ai) => ai == uvi,
+            .None => uvi == 0u64
+        }
+        ul.active = is_active
+        ul.active_render = is_active
+        out.uv_layers.push(ul)
+        uvi = uvi + 1u64
+    }
+    if out.uv_layers.len() == 0u64 && mesh.uvs.len() > 0u64 {
+        let ul = ba_commands.dom.UvLayer.new("UVMap")
+        ul.uvs = mesh.uvs.clone()
+        ul.active = true
+        ul.active_render = true
+        out.uv_layers.push(ul)
+    }
+    match blend.generic_attributes(mesh.clone()) {
+        .Ok(pair) => {
+            let ga = pair.0
+            let i = 0u64
+            while i < ga.len() {
+                if !dfc_mesh_attr_skip(out.uv_layers.clone(), ga[i].name.clone()) {
+                    match dfc_attr_from_generic(ga[i].clone()) {
+                        .Some(attr) => out.attributes.push(attr),
+                        .None => {}
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+        .Err(_) => {}
+    }
+    let ci = 0u64
+    while ci < mesh.colors.len() {
+        let ca = mesh.colors[ci].clone()
+        let attr = dfc_attr_from_color(ca)
+        let dup = false
+        let ai = 0u64
+        while ai < out.attributes.len() {
+            if out.attributes[ai].name == attr.name {
+                dup = true
+                break
+            }
+            ai = ai + 1u64
+        }
+        if !dup {
+            out.attributes.push(attr)
+        }
+        ci = ci + 1u64
+    }
+    let totcol = raw.int("totcol")
+    let ptrs = raw.pointers("mat")
+    let avail = ptrs.len()
+    let count = avail
+    if totcol > 0i64 {
+        let tc = totcol.to_u64()
+        if tc < avail {
+            count = tc
+        }
+    }
+    let mi = 0u64
+    while mi < count {
+        let p = ptrs[mi]
+        let nm = if p != 0u64 {
+            match dfc_ptr_name(blend, p) {
+                .Some(n) => n,
+                .None => ""
+            }
+        } else {
+            ""
+        }
+        out.materials.push(nm)
+        mi = mi + 1u64
+    }
+    match ba_blend.shape_keys_read(raw) {
+        .Ok(sopt) => {
+            match sopt {
+                .Some(sk) => {
+                    let blocks = sk.blocks
+                    let bi = 0u64
+                    while bi < blocks.len() {
+                        let blob = blocks[bi].clone()
+                        let sh = ba_commands.dom.ShapeKey.new(blob.name.clone())
+                        sh.value = blob.value
+                        sh.min_val = blob.slider_min
+                        sh.max_val = blob.slider_max
+                        sh.mute = blob.muted
+                        if blob.relative < blocks.len() {
+                            sh.relative_key = blocks[blob.relative].name.clone()
+                        }
+                        sh.positions = blob.positions.clone()
+                        out.shape_keys.push(sh)
+                        bi = bi + 1u64
+                    }
+                }
+                .None => {}
+            }
+        }
+        .Err(_) => {}
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Materials and worlds
+// ---------------------------------------------------------------------------
+
+priv fn dfc_material_blend_method(mode: i64) -> str {
+    if mode == 3i64 { return "CLIP" }
+    if mode == 4i64 { return "HASHED" }
+    if mode == 5i64 { return "BLEND" }
+    return "OPAQUE"
+}
+
+priv fn dfc_material_surface_method(mode: i64) -> str {
+    if mode == 1i64 { return "BLENDED" }
+    return "DITHERED"
+}
+
+priv fn dfc_embedded_tree(blend: ba_blend.Blend, owner_raw: ba_blend.Value, id: u64, fallback_name: str) -> Option<ba_commands.dom.NodeTreeData> {
+    let tv = match owner_raw.follow("nodetree") {
+        .Some(t) => if t.ty == "bNodeTree" || t.ty == "NodeTree" { t } else { return .None },
+        .None => return .None
+    }
+    let tree = ba_blend.NodeTree.from_value(tv)
+    let name = if tree.name.len() > 0u64 { tree.name.clone() } else { fallback_name.clone() }
+    let tt = if tree.idname.len() > 0u64 { tree.idname.clone() } else { "ShaderNodeTree" }
+    return .Some(dfc_node_tree_data(blend, tree, id, name, tt))
+}
+
+priv fn dfc_material_data(blend: ba_blend.Blend, raw: ba_blend.Value, m: ba_blend.Material) -> ba_commands.dom.MaterialData {
+    let out = ba_commands.dom.MaterialData.new(m.old, m.name.clone())
+    out.diffuse_color = [m.r, m.g, m.b, m.a]
+    out.metallic = m.metallic
+    out.roughness = m.roughness
+    let nodes_flag = if dfc_has(raw, "use_nodes") { raw.int("use_nodes") != 0i64 } else { true }
+    out.use_nodes = nodes_flag && raw.ptr("nodetree") != 0u64
+    match dfc_embedded_tree(blend, raw, m.old, m.name.clone()) {
+        .Some(t) => out.node_tree = t,
+        .None => {}
+    }
+    out.specular_ior_level = dfc_float_or(raw, "spec", 0.5f32)
+    out.blend_method = dfc_material_blend_method(raw.int("blend_method"))
+    out.surface_render_method = dfc_material_surface_method(dfc_int_or(raw, "surface_render_method", 0i64))
+    out.use_backface_culling = (raw.int("blend_flag") & 1i64) != 0i64
+    out.alpha_threshold = dfc_float_or(raw, "alpha_threshold", 0.5f32)
+    out.use_fake_user = dfc_fake_user(raw)
+    out.users = dfc_users(raw)
+    out.library = dfc_library_of(blend, raw)
+    let ip = dfc_idprops_of(raw)
+    out.idprops = ip.props
+    out.idprop_bytes = ip.bytes
+    return out
+}
+
+priv fn dfc_world_data(blend: ba_blend.Blend, raw: ba_blend.Value, w: ba_blend.World) -> ba_commands.dom.WorldData {
+    let out = ba_commands.dom.WorldData.new(w.old, w.name.clone())
+    out.color = w.color
+    let nodes_flag = if dfc_has(raw, "use_nodes") { raw.int("use_nodes") != 0i64 } else { true }
+    out.use_nodes = nodes_flag && raw.ptr("nodetree") != 0u64
+    match dfc_embedded_tree(blend, raw, w.old, w.name.clone()) {
+        .Some(t) => out.node_tree = t,
+        .None => {}
+    }
+    out.use_fake_user = dfc_fake_user(raw)
+    out.library = dfc_library_of(blend, raw)
+    let ip = dfc_idprops_of(raw)
+    out.idprops = ip.props
+    return out
+}
+
+priv fn dfc_image_source_name(src: i16) -> str {
+    if src == 2i16 { return "SEQUENCE" }
+    if src == 3i16 { return "MOVIE" }
+    if src == 4i16 { return "GENERATED" }
+    if src == 5i16 { return "VIEWER" }
+    if src == 6i16 { return "TILED" }
+    return "FILE"
+}
+
+priv fn dfc_image_alpha_mode(mode: i64) -> str {
+    if mode == 1i64 { return "PREMULTIPLIED" }
+    if mode == 2i64 { return "CHANNEL_PACKED" }
+    if mode == 3i64 { return "IGNORE" }
+    return "STRAIGHT"
+}
+
+priv fn dfc_image_format_from_path(path: str) -> str {
+    let lower = std.text.ascii_lower_str(path.clone())
+    if std.text.ends_with(lower.clone(), ".png") { return "PNG" }
+    if std.text.ends_with(lower.clone(), ".jpg") || std.text.ends_with(lower.clone(), ".jpeg") { return "JPEG" }
+    if std.text.ends_with(lower.clone(), ".exr") { return "OPEN_EXR" }
+    if std.text.ends_with(lower.clone(), ".tif") || std.text.ends_with(lower.clone(), ".tiff") { return "TIFF" }
+    if std.text.ends_with(lower.clone(), ".bmp") { return "BMP" }
+    if std.text.ends_with(lower.clone(), ".tga") { return "TARGA" }
+    if std.text.ends_with(lower.clone(), ".hdr") { return "HDR" }
+    if std.text.ends_with(lower.clone(), ".webp") { return "WEBP" }
+    return "PNG"
+}
+
+priv fn dfc_image_data(blend: ba_blend.Blend, raw: ba_blend.Value, img: ba_blend.Image) -> ba_commands.dom.ImageData {
+    let out = ba_commands.dom.ImageData.new(img.old, img.name.clone(), img.path.clone())
+    out.source = dfc_image_source_name(img.source)
+    out.file_format = dfc_image_format_from_path(img.path.clone())
+    out.colorspace = dfc_str_or(raw, "colorspace_settings.name", "sRGB")
+    out.alpha_mode = dfc_image_alpha_mode(raw.int("alpha_mode"))
+    let w = dfc_int_or(raw, "x", dfc_int_or(raw, "gen_x", 0i64))
+    let h = dfc_int_or(raw, "y", dfc_int_or(raw, "gen_y", 0i64))
+    if w < 0i64 || w > 4294967295i64 { out.width = 0u32 } else { out.width = w.to_u32() }
+    if h < 0i64 || h > 4294967295i64 { out.height = 0u32 } else { out.height = h.to_u32() }
+    let gen_flag = dfc_int_or(raw, "gen_flag", 0i64)
+    let gen_depth = dfc_int_or(raw, "gen_depth", 0i64)
+    out.is_float = (gen_flag & 1i64) != 0i64 || gen_depth >= 96i64
+    match img.packed {
+        .Some(_) => {
+            out.packed = true
+            match img.packed_bytes(blend) {
+                .Some(bytes) => out.packed_bytes = bytes.to_vec(),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let tiles = raw.list("tiles")
+    let ti = 0u64
+    while ti < tiles.len() {
+        out.tiles.push(tiles[ti].int("tile_number").to_i32())
+        ti = ti + 1u64
+    }
+    out.use_fake_user = dfc_fake_user(raw)
+    out.library = dfc_library_of(blend, raw)
+    let ip = dfc_idprops_of(raw)
+    out.idprops = ip.props
+    return out
+}
+
+priv fn dfc_text_content(raw: ba_blend.Value) -> str {
+    let lines = Vec.new<str>()
+    let src_lines = raw.list("lines")
+    let i = 0u64
+    while i < src_lines.len() {
+        let line = src_lines[i]
+        i = i + 1u64
+        let len_raw = line.int("len")
+        if len_raw < 0i64 {
+            lines.push("")
+            continue
+        }
+        let len = len_raw.to_u64()
+        if len == 0u64 {
+            lines.push("")
+            continue
+        }
+        match line.data_bytes("line") {
+            .Some(data) => {
+                let n = if len < data.len() { len } else { data.len() }
+                lines.push(std.text.from_utf8_lossy(data[0u64..n]))
+            }
+            .None => lines.push("")
+        }
+    }
+    return std.text.join(lines, "\n")
+}
+
+priv fn dfc_text_data(blend: ba_blend.Blend, raw: ba_blend.Value) -> ba_commands.dom.TextData {
+    let out = ba_commands.dom.TextData.new(raw.old, raw.id_name(), dfc_text_content(raw))
+    out.filepath = dfc_str_or(raw, "filepath", "")
+    out.use_module = (raw.int("flags") & 16i64) != 0i64
+    out.library = dfc_library_of(blend, raw)
+    return out
+}
+
+priv fn dfc_materials_of_slots(blend: ba_blend.Blend, raw: ba_blend.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    let totcol = raw.int("totcol")
+    let ptrs = raw.pointers("mat")
+    let avail = ptrs.len()
+    let count = avail
+    if totcol > 0i64 {
+        let tc = totcol.to_u64()
+        if tc < avail {
+            count = tc
+        }
+    }
+    let i = 0u64
+    while i < count {
+        let p = ptrs[i]
+        let nm = if p != 0u64 {
+            match dfc_ptr_name(blend, p) {
+                .Some(n) => n,
+                .None => ""
+            }
+        } else {
+            ""
+        }
+        out.push(nm)
+        i = i + 1u64
+    }
+    return out
+}
+
+priv fn dfc_volume_data(blend: ba_blend.Blend, raw: ba_blend.Value) -> ba_commands.dom.VolumeData {
+    let out = ba_commands.dom.VolumeData.new(raw.old, raw.id_name(), dfc_str_or(raw, "filepath", ""))
+    out.is_sequence = (raw.int("is_sequence") & 1i64) != 0i64
+    out.frame_start = dfc_i32_or(raw, "frame_start", 0i32)
+    out.frame_duration = dfc_i32_or(raw, "frame_duration", 0i32)
+    out.frame_offset = dfc_i32_or(raw, "frame_offset", 0i32)
+    out.materials = dfc_materials_of_slots(blend, raw)
+    out.library = dfc_library_of(blend, raw)
+    let ip = dfc_idprops_of(raw)
+    out.idprops = ip.props
+    return out
+}
+
+priv fn dfc_library_data(blend: ba_blend.Blend, raw: ba_blend.Value, lib: ba_blend.Library) -> ba_commands.dom.LibraryData {
+    let out = ba_commands.dom.LibraryData.new(lib.old, lib.name.clone(), lib.path.clone())
+    if lib.archive_parent != 0u64 {
+        out.parent = dfc_ptr_name(blend, lib.archive_parent)
+    }
+    out.packed = lib.packed.is_some()
+    out.version = dfc_i32_or(raw, "version", 0i32)
+    return out
+}
+
+priv fn dfc_prop_str_of(bytes: Option<Vec<u8>>, props: std.BTreeMap<str, std.json.Value>, key: str) -> Option<str> {
+    match bytes {
+        .Some(b) => {
+            let s = dfc_bytes_str(b.view_of())
+            if !s.is_empty() {
+                return .Some(s)
+            }
+        }
+        .None => {}
+    }
+    match props.get_cloned(key.clone()) {
+        .Some(v) => {
+            if v.as_str() is .Some(s) {
+                if !s.is_empty() {
+                    return .Some(s)
+                }
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+priv fn dfc_pointcloud_data(blend: ba_blend.Blend, raw: ba_blend.Value) -> ba_commands.dom.PointCloudData {
+    let out = ba_commands.dom.PointCloudData.new(raw.old, raw.id_name())
+    out.use_fake_user = dfc_fake_user(raw)
+    out.library = dfc_library_of(blend, raw)
+    let ip = dfc_idprops_of(raw)
+    out.idprops = ip.props.clone()
+    out.idprop_bytes = ip.bytes.clone()
+    out.instance_proto_object = dfc_prop_str_of(out.idprop_bytes.get_cloned("baku_instance_proto"), out.idprops.clone(), "baku_instance_proto")
+    out.instance_proto_mesh = dfc_prop_str_of(out.idprop_bytes.get_cloned("baku_instance_mesh"), out.idprops.clone(), "baku_instance_mesh")
+    out.materials = dfc_materials_of_slots(blend, raw)
+    let pc = match ba_blend.read_pointcloud_data(blend, raw.old) {
+        .Some(p) => p,
+        .None => return out
+    }
+    out.positions = pc.positions.clone()
+    out.radii = pc.radii.clone()
+    let pos = out.positions.clone()
+    out.attributes.push(ba_commands.dom.MeshAttribute.new("position", .Point, .FloatVector, .Floats { data: dfc_flatten_vec3(pos.clone()) }))
+    let x_axis: Option<Vec<[f32; 3]>> = .None
+    let y_axis: Option<Vec<[f32; 3]>> = .None
+    let z_axis: Option<Vec<[f32; 3]>> = .None
+    let attrs = pc.attrs
+    let ai = 0u64
+    while ai < attrs.len() {
+        let aname = attrs[ai].0.clone()
+        let avals = attrs[ai].1.clone()
+        match avals {
+            .Float(vals) => {
+                out.attributes.push(ba_commands.dom.MeshAttribute.new(aname.clone(), .Point, .Float, .Floats { data: vals.clone() }))
+            }
+            .Float3(vals) => {
+                if aname == ".baku_inst_x" {
+                    x_axis = .Some(vals.clone())
+                } else if aname == ".baku_inst_y" {
+                    y_axis = .Some(vals.clone())
+                } else if aname == ".baku_inst_z" {
+                    z_axis = .Some(vals.clone())
+                } else {
+                    if aname == "velocity" {
+                        out.velocities = vals.clone()
+                    } else if aname == "drop_axes" {
+                        out.drop_axes = vals.clone()
+                    }
+                    out.attributes.push(ba_commands.dom.MeshAttribute.new(aname.clone(), .Point, .FloatVector, .Floats { data: dfc_flatten_vec3(vals.clone()) }))
+                }
+            }
+            .Float4(vals) => {
+                out.attributes.push(ba_commands.dom.MeshAttribute.new(aname.clone(), .Point, .FloatColor, .Floats { data: dfc_flatten_vec4(vals.clone()) }))
+            }
+            .Int(vals) => {
+                out.attributes.push(ba_commands.dom.MeshAttribute.new(aname.clone(), .Point, .Int, .Ints { data: vals.clone() }))
+            }
+        }
+        ai = ai + 1u64
+    }
+    if x_axis is .Some(_) && y_axis is .Some(_) && z_axis is .Some(_) {
+        let n = out.positions.len()
+        if x_axis is .Some(xs) && y_axis is .Some(ys) && z_axis is .Some(zs) {
+            if xs.len() == n && ys.len() == n && zs.len() == n {
+                let i = 0u64
+                while i < n {
+                    let p = out.positions[i]
+                    let xv = xs[i]
+                    let yv = ys[i]
+                    let zv = zs[i]
+                    out.instance_transforms.push([
+                        xv[0u64], yv[0u64], zv[0u64], p[0u64],
+                        xv[1u64], yv[1u64], zv[1u64], p[1u64],
+                        xv[2u64], yv[2u64], zv[2u64], p[2u64],
+                    ])
+                    i = i + 1u64
+                }
+            }
+        }
+    }
+    return out
+}
+
+priv struct dfc_RawAttr {
+    pub name: str
+    pub domain: i8
+    pub dtype: i16
+    pub bytes: [u8]
+    pub count: u64
+    pub single: bool
+}
+
+priv fn dfc_read_storage_attrs(blend: ba_blend.Blend, storage: ba_blend.Value) -> Option<Vec<dfc_RawAttr>> {
+    let count_raw = storage.int("dna_attributes_num")
+    if count_raw == 0i64 {
+        return .Some(Vec.new<dfc_RawAttr>())
+    }
+    if count_raw < 0i64 {
+        return .None
+    }
+    let count = count_raw.to_u64()
+    let ptr = storage.ptr("dna_attributes")
+    if ptr == 0u64 {
+        return .None
+    }
+    match blend.local_data_raw(storage.start, ptr) {
+        .Some(block) => {
+            if block.sdna != 0u64 && count > block.count {
+                return .None
+            }
+        }
+        .None => return .None
+    }
+    let out = Vec.new<dfc_RawAttr>()
+    let attrs = storage.array("dna_attributes")
+    let limit = if count < attrs.len() { count } else { attrs.len() }
+    let ai = 0u64
+    while ai < limit {
+        let attr = attrs[ai]
+        ai = ai + 1u64
+        let dtype_i = attr.int("data_type")
+        if dtype_i < -32768i64 || dtype_i > 32767i64 {
+            return .None
+        }
+        let dtype = dtype_i.to_i16()
+        let domain_i = attr.int("domain")
+        if domain_i < -128i64 || domain_i > 127i64 {
+            return .None
+        }
+        let domain = domain_i.to_i8()
+        let st_i = attr.int("storage_type")
+        if st_i < -128i64 || st_i > 127i64 {
+            return .None
+        }
+        let storage_type = st_i.to_i8()
+        let name = attr.string("name")
+        let data_ptr = attr.ptr("data")
+        if name.is_empty() || data_ptr == 0u64 {
+            continue
+        }
+        let bytes: [u8] = []
+        let attr_count: u64 = 0u64
+        let single: bool = false
+        if storage_type == 0i8 {
+            match blend.local_data_raw(attr.start, data_ptr) {
+                .None => return .None,
+                .Some(array_block) => {
+                    match attr.get(data_ptr) {
+                        .Some(array) => {
+                            let size_i = array.int("size")
+                            if size_i < 0i64 {
+                                return .None
+                            }
+                            let size = size_i.to_u64()
+                            let single_v = array.int("is_single") != 0i64
+                            let inner_ptr = array.ptr("data")
+                            if size == 0u64 {
+                                bytes = blend.payload_by_raw_start(0u64, 0u64)
+                                attr_count = 0u64
+                                single = false
+                            } else if inner_ptr == 0u64 {
+                                return .None
+                            } else {
+                                match blend.local_data_raw(attr.start, inner_ptr) {
+                                    .Some(data_block) => {
+                                        bytes = blend.payload_raw(data_block)
+                                        attr_count = size
+                                        single = single_v
+                                    }
+                                    .None => return .None
+                                }
+                            }
+                        }
+                        .None => {
+                            let raw = blend.payload_raw(array_block)
+                            if raw.len() < 8u64 {
+                                return .None
+                            }
+                            let inner_ptr = std.bytes.load_u64_le(raw, 0u64)
+                            let sdna = match blend.dna.find("AttributeArray") {
+                                .Some(s) => s,
+                                .None => return .None
+                            }
+                            let size_field = match blend.dna.field(sdna, "size") {
+                                .Some(f) => f,
+                                .None => return .None
+                            }
+                            let size_off = size_field.offset
+                            if size_off > raw.len() || raw.len() - size_off < 8u64 {
+                                return .None
+                            }
+                            let size_i = std.bytes.load_i64_le(raw, size_off)
+                            if size_i < 0i64 {
+                                return .None
+                            }
+                            let size = size_i.to_u64()
+                            let single_field = match blend.dna.field(sdna, "is_single") {
+                                .Some(f) => f,
+                                .None => return .None
+                            }
+                            let single_off = single_field.offset
+                            let single_v = if single_off < raw.len() && raw[single_off] != 0u8 { true } else { false }
+                            if size == 0u64 {
+                                bytes = blend.payload_by_raw_start(0u64, 0u64)
+                                attr_count = 0u64
+                                single = false
+                            } else if inner_ptr == 0u64 {
+                                return .None
+                            } else {
+                                match blend.local_data_raw(attr.start, inner_ptr) {
+                                    .Some(data_block) => {
+                                        bytes = blend.payload_raw(data_block)
+                                        attr_count = size
+                                        single = single_v
+                                    }
+                                    .None => return .None
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if storage_type == 1i8 {
+            match blend.local_data_raw(attr.start, data_ptr) {
+                .None => return .None,
+                .Some(single_block) => {
+                    match attr.get(data_ptr) {
+                        .Some(single_v) => {
+                            let inner_ptr = single_v.ptr("data")
+                            if inner_ptr == 0u64 {
+                                return .None
+                            }
+                            match blend.local_data_raw(attr.start, inner_ptr) {
+                                .Some(data_block) => {
+                                    bytes = blend.payload_raw(data_block)
+                                    attr_count = 1u64
+                                    single = true
+                                }
+                                .None => return .None
+                            }
+                        }
+                        .None => {
+                            let raw = blend.payload_raw(single_block)
+                            if raw.len() < 8u64 {
+                                return .None
+                            }
+                            let inner_ptr = std.bytes.load_u64_le(raw, 0u64)
+                            if inner_ptr == 0u64 {
+                                return .None
+                            }
+                            match blend.local_data_raw(attr.start, inner_ptr) {
+                                .Some(data_block) => {
+                                    bytes = blend.payload_raw(data_block)
+                                    attr_count = 1u64
+                                    single = true
+                                }
+                                .None => return .None
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            continue
+        }
+        out.push(dfc_RawAttr { name: name, domain: domain, dtype: dtype, bytes: bytes, count: attr_count, single: single })
+    }
+    if out.len() != count {
+        return .None
+    }
+    return .Some(out)
+}
+
+priv fn dfc_raw_attr_slice(attr: dfc_RawAttr, need: u64) -> Option<[u8]> {
+    if attr.single {
+        if attr.bytes.len() < need {
+            return .None
+        }
+        return .Some(attr.bytes[0u64..need])
+    }
+    if attr.count < 1u64 || attr.bytes.len() < need {
+        return .None
+    }
+    return .Some(attr.bytes[0u64..need])
+}
+
+priv fn dfc_curves_attr_to_mesh(attr: dfc_RawAttr, elem_count: u64) -> Option<ba_commands.dom.MeshAttribute> {
+    let dom: ba_commands.dom.MeshAttributeDomain = if attr.domain == 0i8 {
+        .Point
+    } else if attr.domain == 4i8 {
+        .Edge
+    } else {
+        return .None
+    }
+    if attr.dtype == 0i16 || attr.dtype == 1i16 {
+        let need = if attr.single { 1u64 } else { elem_count }
+        let data = match dfc_raw_attr_slice(attr.clone(), need) {
+            .Some(d) => d
+            .None => return .None
+        }
+        let ints = Vec.with_capacity<i32>(elem_count)
+        let i = 0u64
+        while i < elem_count {
+            let off = if attr.single { 0u64 } else { i }
+            if off >= data.len() {
+                return .None
+            }
+            let b = data[off]
+            if attr.dtype == 0i16 {
+                if b != 0u8 { ints.push(1i32) } else { ints.push(0i32) }
+            } else {
+                ints.push(b.to_i8().to_i32())
+            }
+            i = i + 1u64
+        }
+        let ty: ba_commands.dom.MeshAttributeType = if attr.dtype == 0i16 { .Bool } else { .Int }
+        return .Some(ba_commands.dom.MeshAttribute.new(attr.name.clone(), dom, ty, .Ints { data: ints }))
+    }
+    if attr.dtype == 3i16 {
+        let need = if attr.single { 4u64 } else { elem_count * 4u64 }
+        let data = match dfc_raw_attr_slice(attr.clone(), need) {
+            .Some(d) => d
+            .None => return .None
+        }
+        let ints = Vec.with_capacity<i32>(elem_count)
+        let i = 0u64
+        while i < elem_count {
+            let off = if attr.single { 0u64 } else { i * 4u64 }
+            ints.push(std.bytes.load_i32_le(data, off))
+            i = i + 1u64
+        }
+        return .Some(ba_commands.dom.MeshAttribute.new(attr.name.clone(), dom, .Int, .Ints { data: ints }))
+    }
+    let width: u64 = if attr.dtype == 5i16 {
+        1u64
+    } else if attr.dtype == 6i16 {
+        2u64
+    } else if attr.dtype == 7i16 {
+        3u64
+    } else if attr.dtype == 10i16 || attr.dtype == 11i16 {
+        4u64
+    } else {
+        return .None
+    }
+    let stride = width * 4u64
+    let need = if attr.single { stride } else { elem_count * stride }
+    let data = match dfc_raw_attr_slice(attr.clone(), need) {
+        .Some(d) => d
+        .None => return .None
+    }
+    let vals = Vec.with_capacity<f32>(elem_count * width)
+    let i = 0u64
+    while i < elem_count {
+        let base = if attr.single { 0u64 } else { i * stride }
+        let c = 0u64
+        while c < width {
+            vals.push(ba_core.load_f32_le(data, base + c * 4u64))
+            c = c + 1u64
+        }
+        i = i + 1u64
+    }
+    let ty: ba_commands.dom.MeshAttributeType = if width == 1u64 { .Float } else if width == 2u64 { .Float2 } else if width == 3u64 { .FloatVector } else { .FloatColor }
+    return .Some(ba_commands.dom.MeshAttribute.new(attr.name.clone(), dom, ty, .Floats { data: vals }))
+}
+
+priv fn dfc_curves_type_name(code: i8) -> str {
+    if code == 1i8 { return "POLY" }
+    if code == 2i8 { return "BEZIER" }
+    if code == 3i8 { return "NURBS" }
+    return "CATMULL_ROM"
+}
+
+priv fn dfc_curves_data(blend: ba_blend.Blend, raw: ba_blend.Value) -> ba_commands.dom.CurvesData {
+    let out = ba_commands.dom.CurvesData.new(raw.old, raw.id_name())
+    out.use_fake_user = dfc_fake_user(raw)
+    out.library = dfc_library_of(blend, raw)
+    let ip = dfc_idprops_of(raw)
+    out.idprops = ip.props
+    out.idprop_bytes = ip.bytes
+    out.materials = dfc_materials_of_slots(blend, raw)
+    out.is_2d = (raw.int("is_2d") & 1i64) != 0i64
+    out.extrude = dfc_float_or(raw, "extrude", 0.0f32)
+    out.bevel_depth = dfc_float_or(raw, "bevel_depth", 0.0f32)
+    out.resolution_u = dfc_i32_or(raw, "resolution_u", 12i32)
+    out.fill_mode = dfc_str_or(raw, "fill_mode", "FULL")
+    let points_i = dfc_int_or(raw, "geometry.point_num", dfc_int_or(raw, "geometry.point_size", 0i64))
+    let curves_i = dfc_int_or(raw, "geometry.curve_num", dfc_int_or(raw, "geometry.curve_size", 0i64))
+    let points: u64 = if points_i > 0i64 { points_i.to_u64() } else { 0u64 }
+    let curves_n: u64 = if curves_i > 0i64 { curves_i.to_u64() } else { 0u64 }
+    if curves_n > 0u64 {
+        match raw.data_bytes("geometry.curve_offsets") {
+            .Some(off_bytes) => {
+                let need = (curves_n + 1u64) * 4u64
+                if off_bytes.len() >= need {
+                    let i = 0u64
+                    while i < curves_n {
+                        let a = std.bytes.load_i32_le(off_bytes, i * 4u64).to_i64()
+                        let b = std.bytes.load_i32_le(off_bytes, (i + 1u64) * 4u64).to_i64()
+                        if i == 0u64 && a != 0i64 {
+                            out.curve_sizes.clear()
+                            break
+                        }
+                        let sz = b - a
+                        if sz < 0i64 {
+                            out.curve_sizes.clear()
+                            break
+                        }
+                        out.curve_sizes.push(sz.to_i32())
+                        i = i + 1u64
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    let storage_opt = raw.field("geometry.attribute_storage")
+    let storage: Option<Vec<dfc_RawAttr>> = if storage_opt is .Some(sv) {
+        dfc_read_storage_attrs(blend, sv)
+    } else {
+        Option<Vec<dfc_RawAttr>>.Some(Vec.new<dfc_RawAttr>())
+    }
+    match storage {
+        .Some(attrs) => {
+            let ai = 0u64
+            while ai < attrs.len() {
+                let a = attrs[ai].clone()
+                ai = ai + 1u64
+                if a.name == "curve_type" && a.domain == 4i8 && a.dtype == 1i16 {
+                    if a.bytes.len() > 0u64 {
+                        let code = a.bytes[0u64].to_i8()
+                        out.curve_type = dfc_curves_type_name(code)
+                    }
+                }
+                if a.name == "cyclic" && a.domain == 4i8 {
+                    let i = 0u64
+                    while i < curves_n {
+                        let idx = if a.single { 0u64 } else { i }
+                        if idx < a.bytes.len() {
+                            if a.bytes[idx] != 0u8 { out.cyclic.push(true) } else { out.cyclic.push(false) }
+                        } else {
+                            out.cyclic.push(false)
+                        }
+                        i = i + 1u64
+                    }
+                }
+                if a.name == "resolution" && a.domain == 4i8 && a.dtype == 3i16 {
+                    if a.bytes.len() >= 4u64 {
+                        let rv = std.bytes.load_i32_le(a.bytes, 0u64)
+                        if rv > 0i32 {
+                            out.resolution_u = rv
+                        }
+                    }
+                }
+                let elem_count = if a.domain == 4i8 { curves_n } else { points }
+                match dfc_curves_attr_to_mesh(a.clone(), elem_count) {
+                    .Some(ma) => out.attributes.push(ma),
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    return out
+}
+
+priv fn dfc_collection_data(blend: ba_blend.Blend, raw: ba_blend.Value) -> ba_commands.dom.CollectionData {
+    let out = ba_commands.dom.CollectionData.new(raw.old, raw.id_name())
+    let gobs = raw.list("gobject")
+    let oi = 0u64
+    while oi < gobs.len() {
+        let link = gobs[oi]
+        oi = oi + 1u64
+        if link.ty != "CollectionObject" && link.ty != "GroupObject" {
+            continue
+        }
+        let old = link.ptr("ob")
+        if old != 0u64 {
+            match dfc_ptr_name(blend, old) {
+                .Some(n) => out.objects.push(n),
+                .None => {}
+            }
+        }
+    }
+    let children = raw.list("children")
+    let ci = 0u64
+    while ci < children.len() {
+        let old = children[ci].ptr("collection")
+        ci = ci + 1u64
+        if old != 0u64 {
+            match dfc_ptr_name(blend, old) {
+                .Some(n) => out.children.push(n),
+                .None => {}
+            }
+        }
+    }
+    let flags = raw.int("flag").to_i32()
+    out.hide_viewport = (flags & 1i32) != 0i32
+    out.hide_render = (flags & 8i32) != 0i32
+    out.exclude = false
+    if raw.field("instance_offset") is .Some(_) {
+        out.instance_offset = raw.floats3("instance_offset")
+    } else if raw.field("dupli_ofs") is .Some(_) {
+        out.instance_offset = raw.floats3("dupli_ofs")
+    }
+    out.library = dfc_library_of(blend, raw)
+    out.is_override = false
+    out.use_fake_user = dfc_fake_user(raw)
+    let ip = dfc_idprops_of(raw)
+    out.idprops = ip.props
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Scene render, color and scene records
+// ---------------------------------------------------------------------------
+
+priv fn dfc_image_file_format_name(code: i64) -> str {
+    if code == 0i64 { return "TARGA" }
+    if code == 1i64 { return "IRIS" }
+    if code == 4i64 { return "JPEG" }
+    if code == 14i64 { return "TARGA_RAW" }
+    if code == 17i64 { return "PNG" }
+    if code == 20i64 { return "BMP" }
+    if code == 21i64 { return "HDR" }
+    if code == 22i64 { return "TIFF" }
+    if code == 23i64 { return "OPEN_EXR" }
+    if code == 24i64 { return "FFMPEG" }
+    if code == 26i64 { return "CINEON" }
+    if code == 27i64 { return "DPX" }
+    if code == 28i64 { return "OPEN_EXR_MULTILAYER" }
+    if code == 30i64 { return "JPEG2000" }
+    if code == 35i64 { return "WEBP" }
+    return "PNG"
+}
+
+priv fn dfc_image_color_mode_name(code: i64) -> str {
+    if code == 8i64 { return "BW" }
+    if code == 24i64 { return "RGB" }
+    return "RGBA"
+}
+
+priv fn dfc_image_color_depth_name(code: i64) -> str {
+    if code == 4i64 { return "10" }
+    if code == 8i64 { return "12" }
+    if code == 16i64 { return "16" }
+    if code == 64i64 { return "32" }
+    return "8"
+}
+
+priv fn dfc_exr_codec_name(code: i64) -> str {
+    if code == 0i64 { return "NONE" }
+    if code == 1i64 { return "PXR24" }
+    if code == 2i64 { return "ZIP" }
+    if code == 3i64 { return "PIZ" }
+    if code == 4i64 { return "RLE" }
+    if code == 5i64 { return "ZIPS" }
+    if code == 6i64 { return "B44" }
+    if code == 7i64 { return "B44A" }
+    if code == 8i64 { return "DWAA" }
+    if code == 9i64 { return "DWAB" }
+    if code == 10i64 { return "HTJ2K" }
+    return "ZIP"
+}
+
+priv fn dfc_json_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match ba_commands.jv.bool_at(v.clone(), key.clone()) {
+        .Some(b) => return b
+        .None => {}
+    }
+    match ba_commands.jv.i64_at(v.clone(), key.clone()) {
+        .Some(n) => return n != 0i64
+        .None => {}
+    }
+    match ba_commands.jv.f64_at(v.clone(), key.clone()) {
+        .Some(f) => return f != 0.0f64
+        .None => {}
+    }
+    return fallback
+}
+
+priv fn dfc_json_i32(v: std.json.Value, key: str, fallback: i32) -> i32 {
+    match ba_commands.jv.i64_at(v.clone(), key.clone()) {
+        .Some(n) => return n.to_i32()
+        .None => {}
+    }
+    match ba_commands.jv.f64_at(v.clone(), key.clone()) {
+        .Some(f) => return f.to_i32()
+        .None => {}
+    }
+    return fallback
+}
+
+priv fn dfc_json_f32(v: std.json.Value, key: str, fallback: f32) -> f32 {
+    match ba_commands.jv.f64_at(v.clone(), key.clone()) {
+        .Some(f) => return f.to_f32()
+        .None => {}
+    }
+    match ba_commands.jv.i64_at(v.clone(), key.clone()) {
+        .Some(n) => return n.to_f32()
+        .None => {}
+    }
+    return fallback
+}
+
+priv fn dfc_json_str_opt(v: std.json.Value, key: str) -> Option<str> {
+    return ba_commands.jv.str_at(v, key)
+}
+
+priv fn dfc_apply_cycles(iprops: std.BTreeMap<str, std.json.Value>, mut render: ba_commands.dom.RenderSettings) {
+    let cyc = match iprops.get_cloned("cycles".clone()) {
+        .Some(c) => c,
+        .None => return
+    }
+    let keys = ba_commands.jv.keys(cyc.clone())
+    let ki = 0u64
+    while ki < keys.len() {
+        let k = keys[ki].clone()
+        ki = ki + 1u64
+        let val = ba_commands.jv.get_or_null(cyc.clone(), k.clone())
+        render.cycles_extra.insert(k, move val)
+    }
+    if ba_commands.jv.has(cyc.clone(), "samples".clone()) {
+        render.cycles_samples = dfc_json_i32(cyc.clone(), "samples", render.cycles_samples)
+    }
+    if ba_commands.jv.has(cyc.clone(), "device".clone()) {
+        match dfc_json_str_opt(cyc.clone(), "device") {
+            .Some(s) => render.cycles_device = std.text.ascii_upper_str(s.trim()),
+            .None => {
+                let d = dfc_json_i32(cyc.clone(), "device", 0i32)
+                render.cycles_device = if d == 1i32 { "GPU" } else { "CPU" }
+            }
+        }
+    }
+    if ba_commands.jv.has(cyc.clone(), "use_denoising".clone()) {
+        render.cycles_use_denoising = dfc_json_bool(cyc.clone(), "use_denoising", render.cycles_use_denoising)
+    }
+    if ba_commands.jv.has(cyc.clone(), "denoiser".clone()) {
+        match dfc_json_str_opt(cyc.clone(), "denoiser") {
+            .Some(s) => render.cycles_denoiser = std.text.ascii_upper_str(s.trim()),
+            .None => {
+                let n = dfc_json_i32(cyc.clone(), "denoiser", 4i32)
+                if n == 0i32 { render.cycles_denoiser = "NONE" }
+                else if n == 2i32 { render.cycles_denoiser = "OPTIX" }
+                else if n == 4i32 { render.cycles_denoiser = "OPENIMAGEDENOISE" }
+                else if n == 8i32 { render.cycles_denoiser = "DLSS" }
+            }
+        }
+    }
+    if ba_commands.jv.has(cyc.clone(), "denoising_input_passes".clone()) {
+        match dfc_json_str_opt(cyc.clone(), "denoising_input_passes") {
+            .Some(s) => render.cycles_denoising_input_passes = std.text.ascii_upper_str(s.trim()),
+            .None => {
+                let n = dfc_json_i32(cyc.clone(), "denoising_input_passes", 3i32)
+                if n == 1i32 { render.cycles_denoising_input_passes = "RGB" }
+                else if n == 2i32 { render.cycles_denoising_input_passes = "RGB_ALBEDO" }
+                else if n == 3i32 { render.cycles_denoising_input_passes = "RGB_ALBEDO_NORMAL" }
+            }
+        }
+    }
+    if ba_commands.jv.has(cyc.clone(), "denoising_use_gpu".clone()) {
+        render.cycles_denoising_use_gpu = dfc_json_bool(cyc.clone(), "denoising_use_gpu", render.cycles_denoising_use_gpu)
+    }
+    if ba_commands.jv.has(cyc.clone(), "use_adaptive_sampling".clone()) {
+        render.cycles_use_adaptive_sampling = dfc_json_bool(cyc.clone(), "use_adaptive_sampling", render.cycles_use_adaptive_sampling)
+    }
+    if ba_commands.jv.has(cyc.clone(), "adaptive_threshold".clone()) {
+        render.cycles_adaptive_threshold = dfc_json_f32(cyc.clone(), "adaptive_threshold", render.cycles_adaptive_threshold)
+    }
+    if ba_commands.jv.has(cyc.clone(), "max_bounces".clone()) { render.cycles_max_bounces = dfc_json_i32(cyc.clone(), "max_bounces", render.cycles_max_bounces) }
+    if ba_commands.jv.has(cyc.clone(), "diffuse_bounces".clone()) { render.cycles_diffuse_bounces = dfc_json_i32(cyc.clone(), "diffuse_bounces", render.cycles_diffuse_bounces) }
+    if ba_commands.jv.has(cyc.clone(), "glossy_bounces".clone()) { render.cycles_glossy_bounces = dfc_json_i32(cyc.clone(), "glossy_bounces", render.cycles_glossy_bounces) }
+    if ba_commands.jv.has(cyc.clone(), "transmission_bounces".clone()) { render.cycles_transmission_bounces = dfc_json_i32(cyc.clone(), "transmission_bounces", render.cycles_transmission_bounces) }
+    if ba_commands.jv.has(cyc.clone(), "volume_bounces".clone()) { render.cycles_volume_bounces = dfc_json_i32(cyc.clone(), "volume_bounces", render.cycles_volume_bounces) }
+    if ba_commands.jv.has(cyc.clone(), "transparent_max_bounces".clone()) { render.cycles_transparent_max_bounces = dfc_json_i32(cyc.clone(), "transparent_max_bounces", render.cycles_transparent_max_bounces) }
+    if ba_commands.jv.has(cyc.clone(), "tile_size".clone()) { render.cycles_tile_size = dfc_json_i32(cyc.clone(), "tile_size", render.cycles_tile_size) }
+    if ba_commands.jv.has(cyc.clone(), "use_auto_tile".clone()) { render.cycles_use_auto_tile = dfc_json_bool(cyc.clone(), "use_auto_tile", render.cycles_use_auto_tile) }
+    if ba_commands.jv.has(cyc.clone(), "seed".clone()) { render.cycles_seed = dfc_json_i32(cyc.clone(), "seed", render.cycles_seed) }
+    if ba_commands.jv.has(cyc.clone(), "use_animated_seed".clone()) { render.cycles_use_animated_seed = dfc_json_bool(cyc.clone(), "use_animated_seed", render.cycles_use_animated_seed) }
+    if ba_commands.jv.has(cyc.clone(), "time_limit".clone()) { render.cycles_time_limit = dfc_json_f32(cyc.clone(), "time_limit", render.cycles_time_limit) }
+}
+
+priv fn dfc_render_settings(raw: ba_blend.Value, iprops: std.BTreeMap<str, std.json.Value>) -> ba_commands.dom.RenderSettings {
+    let render = ba_commands.dom.RenderSettings.default_settings()
+    if dfc_has(raw, "r.engine") { render.engine = raw.string("r.engine") }
+    if dfc_has(raw, "r.xsch") { render.resolution_x = raw.int("r.xsch").to_i32() }
+    if dfc_has(raw, "r.ysch") { render.resolution_y = raw.int("r.ysch").to_i32() }
+    if dfc_has(raw, "r.size") { render.resolution_percentage = raw.int("r.size").to_i32() }
+    if dfc_has(raw, "r.xasp") { render.pixel_aspect_x = raw.float("r.xasp") }
+    if dfc_has(raw, "r.yasp") { render.pixel_aspect_y = raw.float("r.yasp") }
+    if dfc_has(raw, "r.frs_sec") { render.fps = raw.int("r.frs_sec").to_i32() }
+    if dfc_has(raw, "r.frs_sec_base") { render.fps_base = raw.float("r.frs_sec_base") }
+    if dfc_has(raw, "r.framapto") { render.frame_map_old = raw.int("r.framapto").to_i32() }
+    if dfc_has(raw, "r.images") { render.frame_map_new = raw.int("r.images").to_i32() }
+    if dfc_has(raw, "r.im_format.imtype") { render.file_format = dfc_image_file_format_name(raw.int("r.im_format.imtype")) }
+    if dfc_has(raw, "r.im_format.planes") { render.color_mode = dfc_image_color_mode_name(raw.int("r.im_format.planes")) }
+    if dfc_has(raw, "r.im_format.depth") { render.color_depth = dfc_image_color_depth_name(raw.int("r.im_format.depth")) }
+    if dfc_has(raw, "r.im_format.compress") { render.compression = raw.int("r.im_format.compress").to_i32() }
+    if dfc_has(raw, "r.im_format.quality") { render.quality = raw.int("r.im_format.quality").to_i32() }
+    if dfc_has(raw, "r.im_format.exr_codec") { render.exr_codec = dfc_exr_codec_name(raw.int("r.im_format.exr_codec")) }
+    if dfc_has(raw, "r.pic") { render.filepath = raw.string("r.pic") }
+    render.film_transparent = (raw.int("r.alphamode") & 1i64) != 0i64
+    let rmode = raw.int("r.mode")
+    render.use_border = (rmode & (1i64 << 9i64)) != 0i64
+    render.use_crop_to_border = (rmode & (1i64 << 11i64)) != 0i64
+    render.use_motion_blur = (rmode & (1i64 << 14i64)) != 0i64
+    render.use_simplify = (rmode & (1i64 << 24i64)) != 0i64
+    let rm = raw.int("r.scemode")
+    render.use_sequencer = (rm & (1i64 << 0i64)) != 0i64
+    render.use_compositing = (rm & (1i64 << 6i64)) != 0i64
+    render.use_multiview = (rm & (1i64 << 21i64)) != 0i64
+    render.use_stamp = (raw.int("r.stamp") & (1i64 << 6i64)) != 0i64
+    if dfc_has(raw, "r.simplify_subsurf") { render.simplify_subdivision = raw.int("r.simplify_subsurf").to_i32() }
+    if dfc_has(raw, "r.simplify_subsurf_render") { render.simplify_subdivision_render = raw.int("r.simplify_subsurf_render").to_i32() }
+    if dfc_has(raw, "r.border.xmin") { render.border_min_x = raw.float("r.border.xmin") }
+    if dfc_has(raw, "r.border.xmax") { render.border_max_x = raw.float("r.border.xmax") }
+    if dfc_has(raw, "r.border.ymin") { render.border_min_y = raw.float("r.border.ymin") }
+    if dfc_has(raw, "r.border.ymax") { render.border_max_y = raw.float("r.border.ymax") }
+    if dfc_has(raw, "r.mblur_shutter") { render.motion_blur_shutter = raw.float("r.mblur_shutter") }
+    if dfc_has(raw, "r.threads_mode") {
+        let tm = raw.int("r.threads_mode").to_i32()
+        render.threads_mode = if tm == 1i32 { "FIXED" } else { "AUTO" }
+    }
+    if dfc_has(raw, "r.threads") { render.threads = raw.int("r.threads").to_i32() }
+    if dfc_has(raw, "r.dither_intensity") { render.dither_intensity = raw.float("r.dither_intensity") }
+    if dfc_has(raw, "eevee.taa_render_samples") { render.eevee_samples = raw.int("eevee.taa_render_samples").to_i32() }
+    if dfc_has(raw, "eevee.taa_samples") { render.eevee_viewport_samples = raw.int("eevee.taa_samples").to_i32() }
+    if dfc_has(raw, "display.shading.light") {
+        let l = raw.int("display.shading.light").to_i32()
+        if l == 0i32 { render.workbench_lighting = "STUDIO" }
+        else if l == 1i32 { render.workbench_lighting = "MATCAP" }
+        else if l == 2i32 { render.workbench_lighting = "FLAT" }
+    }
+    if dfc_has(raw, "display.shading.color_type") {
+        let c = raw.int("display.shading.color_type").to_i32()
+        if c == 0i32 { render.workbench_color_type = "MATERIAL" }
+        else if c == 1i32 { render.workbench_color_type = "OBJECT" }
+        else if c == 2i32 { render.workbench_color_type = "RANDOM" }
+        else if c == 3i32 { render.workbench_color_type = "VERTEX" }
+        else if c == 4i32 { render.workbench_color_type = "SINGLE" }
+        else if c == 5i32 { render.workbench_color_type = "TEXTURE" }
+    }
+    if dfc_has(raw, "display.render_aa") {
+        let aa_s = ""
+        std.text.push_i64(mut aa_s, raw.int("display.render_aa"))
+        render.workbench_render_aa = aa_s
+    }
+    dfc_apply_cycles(iprops, mut render)
+    return render
+}
+
+priv fn dfc_scene_data(blend: ba_blend.Blend, raw: ba_blend.Value, gen: u64, mut doc: ba_commands.dom.MemDoc) -> ba_commands.dom.SceneData {
+    let out = ba_commands.dom.SceneData.new(raw.old, raw.id_name())
+    out.frame_current = dfc_i32_or(raw, "r.cfra", 1i32)
+    out.frame_subframe = dfc_float_or(raw, "r.subframe", 0.0f32)
+    out.frame_start = dfc_i32_or(raw, "r.sfra", 1i32)
+    out.frame_end = dfc_i32_or(raw, "r.efra", 250i32)
+    out.frame_step = dfc_i32_or(raw, "r.frame_step", 1i32)
+    out.camera = dfc_ptr_name(blend, raw.ptr("camera"))
+    out.world = dfc_ptr_name(blend, raw.ptr("world"))
+    out.master_collection = match dfc_ptr_name(blend, raw.ptr("master_collection")) {
+        .Some(n) => n,
+        .None => ""
+    }
+    let use_g = true
+    let grav: [f32; 3] = [0.0f32, 0.0f32, -9.81f32]
+    if raw.field("physics_settings") is .Some(_) {
+        use_g = (raw.int("physics_settings.flag") & 1i64) != 0i64
+        if raw.field("physics_settings.gravity") is .Some(_) {
+            grav = raw.floats3("physics_settings.gravity")
+        }
+    }
+    out.use_gravity = use_g
+    out.gravity = grav
+    out.unit_scale = dfc_float_or(raw, "unit.scale_length", 1.0f32)
+    let us = dfc_i32_or(raw, "unit.system", 1i32)
+    if us == 0i32 { out.unit_system = "NONE" }
+    else if us == 2i32 { out.unit_system = "IMPERIAL" }
+    else { out.unit_system = "METRIC" }
+    let ip = dfc_idprops_of(raw)
+    out.render = dfc_render_settings(raw, ip.props.clone())
+    let col = out.color
+    if dfc_has(raw, "display_settings.display_device") { col.display_device = raw.string("display_settings.display_device") }
+    if dfc_has(raw, "view_settings.view_transform") { col.view_transform = raw.string("view_settings.view_transform") }
+    if dfc_has(raw, "view_settings.look") { col.look = raw.string("view_settings.look") }
+    if dfc_has(raw, "view_settings.exposure") { col.exposure = raw.float("view_settings.exposure") }
+    if dfc_has(raw, "view_settings.gamma") { col.gamma = raw.float("view_settings.gamma") }
+    let vflag = raw.int("view_settings.flag")
+    col.use_whitebalance = (vflag & 4i64) != 0i64
+    col.whitebalance_temp = dfc_float_or(raw, "view_settings.temperature", 6500.0f32)
+    col.whitebalance_tint = dfc_float_or(raw, "view_settings.tint", 10.0f32)
+    col.use_curve_mapping = (vflag & 1i64) != 0i64
+    out.color = col
+    let tree_opt: Option<ba_blend.Value> = .None
+    match raw.follow("nodetree") {
+        .Some(t) => if t.ty == "bNodeTree" || t.ty == "NodeTree" { tree_opt = .Some(t) },
+        .None => {}
+    }
+    if tree_opt is .None {
+        match raw.follow("compositing_node_group") {
+            .Some(t) => if t.ty == "bNodeTree" || t.ty == "NodeTree" { tree_opt = .Some(t) },
+            .None => {}
+        }
+    }
+    let nodes_flag = if dfc_has(raw, "use_nodes") { raw.int("use_nodes") != 0i64 } else { true }
+    out.use_nodes = nodes_flag && tree_opt is .Some(_)
+    match tree_opt {
+        .Some(tv) => {
+            let tree = ba_blend.NodeTree.from_value(tv)
+            let tname = if tree.name.len() > 0u64 { tree.name.clone() } else { out.name.clone() }
+            let tty = if tree.idname.len() > 0u64 { tree.idname.clone() } else { "CompositorNodeTree" }
+            out.compositor_tree = .Some(dfc_node_tree_data(blend, tree, raw.old, tname, tty))
+        }
+        .None => {}
+    }
+    let markers = raw.list("markers")
+    let mi = 0u64
+    while mi < markers.len() {
+        let m = markers[mi]
+        mi = mi + 1u64
+        let md = ba_commands.dom.TimeMarkerData.new(dfc_str_or(m, "name", ""), dfc_i32_or(m, "frame", 0i32))
+        md.camera = dfc_ptr_name(blend, m.ptr("camera"))
+        md.select = (m.int("flag") & 1i64) != 0i64
+        out.markers.push(md)
+    }
+    match raw.follow("rigidbody_world") {
+        .Some(rbw) => {
+            out.rigidbody_world_enabled = (rbw.int("flag") & 1i64) != 0i64
+            out.rigidbody_substeps = dfc_i32_or(rbw, "substeps", 10i32)
+            out.rigidbody_solver_iters = dfc_i32_or(rbw, "solver_iterations", 10i32)
+            let cols = rbw.list("collections")
+            if cols.len() > 0u64 {
+                out.rigidbody_collection = dfc_ptr_name(blend, cols[0u64].ptr("coll"))
+            }
+            match rbw.follow("point_cache") {
+                .Some(pc) => {
+                    out.rigidbody_point_cache_start = dfc_i32_or(pc, "sta", 1i32)
+                    out.rigidbody_point_cache_end = dfc_i32_or(pc, "end", 250i32)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    out.action = dfc_bound_action(blend, raw, gen)
+    out.idprops = ip.props
+    out.idprop_bytes = ip.bytes
+    return out
+}
+
+priv fn dfc_parent_type_name(partype: i32) -> str {
+    if partype == 4i32 { return "ARMATURE" }
+    if partype == 5i32 { return "VERTEX" }
+    if partype == 6i32 { return "VERTEX_3" }
+    if partype == 7i32 { return "BONE" }
+    if partype == 1i32 { return "CURVE" }
+    if partype == 2i32 { return "SURFACE" }
+    if partype == 3i32 { return "FONT" }
+    if partype == 8i32 { return "LATTICE" }
+    return "OBJECT"
+}
+
+priv fn dfc_mod_props_opt_i64(v: ba_blend.Value, path: str, fallback: Option<i64>) -> Option<i64> {
+    if dfc_has(v, path) {
+        return .Some(v.int(path))
+    }
+    return fallback
+}
+
+priv fn dfc_modifier_props(kind: str, mod: ba_blend.ModifierSummary, raw: ba_blend.Value) -> std.BTreeMap<str, std.json.Value> {
+    let props = std.BTreeMap.new<str, std.json.Value>()
+    if kind == "SUBSURF" {
+        let simple = dfc_int_or(raw, "subdivType", if mod.simple { 1i64 } else { 0i64 })
+        props.insert("subdivType".clone(), ba_commands.jv.i64_v(simple))
+        let levels = dfc_mod_props_opt_i64(raw, "levels", match mod.levels { .Some(x) => .Some(x.to_i64()), .None => .None })
+        match levels { .Some(x) => props.insert("levels".clone(), ba_commands.jv.i64_v(x)), .None => {} }
+        let rl = dfc_mod_props_opt_i64(raw, "render_levels", match mod.render_levels { .Some(x) => .Some(x.to_i64()), .None => .None })
+        match rl { .Some(x) => props.insert("renderLevels".clone(), ba_commands.jv.i64_v(x)), .None => {} }
+        if dfc_has(raw, "quality") { props.insert("quality".clone(), ba_commands.jv.i64_v(raw.int("quality"))) }
+        if dfc_has(raw, "flags") { props.insert("flags".clone(), ba_commands.jv.i64_v(raw.int("flags"))) }
+    } else if kind == "MIRROR" {
+        let axis_i = 0i64
+        match mod.axes {
+            .Some(ax) => {
+                if ax[0u64] { axis_i = axis_i | 1i64 }
+                if ax[1u64] { axis_i = axis_i | 2i64 }
+                if ax[2u64] { axis_i = axis_i | 4i64 }
+            }
+            .None => axis_i = 1i64
+        }
+        if dfc_has(raw, "axis") { axis_i = raw.int("axis") }
+        props.insert("axis".clone(), ba_commands.jv.i64_v(axis_i))
+        let flag_i = if mod.clipping { 1i64 } else { 0i64 }
+        if dfc_has(raw, "flag") { flag_i = raw.int("flag") }
+        props.insert("flag".clone(), ba_commands.jv.i64_v(flag_i))
+        if dfc_has(raw, "tolerance") { props.insert("tolerance".clone(), ba_commands.jv.f64_v(raw.float("tolerance").to_f64())) }
+    } else if kind == "ARRAY" {
+        let cnt = dfc_mod_props_opt_i64(raw, "count", match mod.count { .Some(x) => .Some(x.to_i64()), .None => .None })
+        match cnt { .Some(x) => props.insert("count".clone(), ba_commands.jv.i64_v(x)), .None => {} }
+        if dfc_has(raw, "offset_type") { props.insert("offset_type".clone(), ba_commands.jv.i64_v(raw.int("offset_type"))) }
+        match mod.offset {
+            .Some(off) => {
+                let items = Vec.new<std.json.Value>()
+                items.push(ba_commands.jv.f64_v(off[0u64].to_f64()))
+                items.push(ba_commands.jv.f64_v(off[1u64].to_f64()))
+                items.push(ba_commands.jv.f64_v(off[2u64].to_f64()))
+                props.insert("offset".clone(), ba_commands.jv.list_v(move items))
+            }
+            .None => {}
+        }
+    } else if kind == "BEVEL" {
+        if dfc_has(raw, "width") {
+            props.insert("value".clone(), ba_commands.jv.f64_v(raw.float("width").to_f64()))
+        } else {
+            match mod.width {
+                .Some(x) => props.insert("value".clone(), ba_commands.jv.f64_v(x.to_f64())),
+                .None => {}
+            }
+        }
+        let res = dfc_mod_props_opt_i64(raw, "segments", match mod.segments { .Some(x) => .Some(x.to_i64()), .None => .None })
+        match res { .Some(x) => props.insert("res".clone(), ba_commands.jv.i64_v(x)), .None => {} }
+    } else if kind == "SOLIDIFY" {
+        if dfc_has(raw, "thickness") {
+            props.insert("offset".clone(), ba_commands.jv.f64_v(raw.float("thickness").to_f64()))
+        } else {
+            match mod.thickness {
+                .Some(x) => props.insert("offset".clone(), ba_commands.jv.f64_v(x.to_f64())),
+                .None => {}
+            }
+        }
+        if dfc_has(raw, "offset") { props.insert("offset_fac".clone(), ba_commands.jv.f64_v(raw.float("offset").to_f64())) }
+        if dfc_has(raw, "flag") { props.insert("flag".clone(), ba_commands.jv.i64_v(raw.int("flag"))) }
+    }
+    return props
+}
+
+priv fn dfc_modifier_data(blend: ba_blend.Blend, mod: ba_blend.ModifierSummary, mut doc: ba_commands.dom.MemDoc) -> ba_commands.dom.ModifierData {
+    let id = if mod.old != 0u64 { mod.old } else { dfc_alloc_id(mut doc) }
+    let out = ba_commands.dom.ModifierData.new(id, mod.name.clone(), mod.kind.clone())
+    out.show_viewport = mod.show_viewport
+    out.show_render = mod.show_render
+    out.show_in_editmode = mod.show_in_editmode
+    out.object = match mod.target {
+        .Some(t) => dfc_ptr_name(blend, t),
+        .None => .None
+    }
+    if mod.old != 0u64 {
+        match blend.get(mod.old) {
+            .Some(mv) => {
+                out.vertex_group = dfc_str_or(mv, "defgrp_name", "")
+                out.props = dfc_modifier_props(mod.kind.clone(), mod.clone(), mv)
+            }
+            .None => {}
+        }
+    }
+    return out
+}
+
+priv fn dfc_vertex_groups_of(blend: ba_blend.Blend, raw_obj: ba_blend.Value, mesh_opt: Option<ba_blend.Mesh>) -> Vec<ba_commands.dom.VertexGroup> {
+    let out = Vec.new<ba_commands.dom.VertexGroup>()
+    let names = Vec.new<str>()
+    let locked = Vec.new<bool>()
+    let defs = raw_obj.list("defbase")
+    if defs.len() > 0u64 {
+        let i = 0u64
+        while i < defs.len() {
+            names.push(defs[i].string("name"))
+            locked.push((defs[i].int("flag") & 1i64) != 0i64)
+            i = i + 1u64
+        }
+    } else {
+        match mesh_opt {
+            .Some(mesh) => {
+                let i = 0u64
+                while i < mesh.vertex_groups.len() {
+                    names.push(mesh.vertex_groups[i].clone())
+                    locked.push(false)
+                    i = i + 1u64
+                }
+            }
+            .None => {}
+        }
+    }
+    let gi = 0u64
+    while gi < names.len() {
+        let vg = ba_commands.dom.VertexGroup.new(names[gi].clone(), gi.to_u32())
+        vg.locked = locked[gi]
+        match mesh_opt {
+            .Some(mesh) => {
+                let weights = mesh.weights
+                let vi = 0u64
+                while vi < weights.len() {
+                    let row = weights[vi].clone()
+                    let k = 0u64
+                    while k < row.len() {
+                        if row[k].0 == gi.to_u32() {
+                            vg.weights.push((vi.to_u32(), row[k].1))
+                        }
+                        k = k + 1u64
+                    }
+                    vi = vi + 1u64
+                }
+            }
+            .None => {}
+        }
+        out.push(vg)
+        gi = gi + 1u64
+    }
+    return out
+}
+
+priv fn dfc_rigid_body_of(blend: ba_blend.Blend, raw_obj: ba_blend.Value) -> Option<ba_commands.dom.RigidBodyData> {
+    let old = raw_obj.ptr("rigidbody_object")
+    if old == 0u64 {
+        return .None
+    }
+    let rbv = match raw_obj.follow("rigidbody_object") {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let out = ba_commands.dom.RigidBodyData.default_body()
+    out.enabled = true
+    let ty = dfc_i32_or(rbv, "type", 0i32)
+    out.body_type = if ty == 1i32 { "PASSIVE" } else { "ACTIVE" }
+    let shape = dfc_i32_or(rbv, "shape", 5i32)
+    if shape == 0i32 { out.collision_shape = "BOX" }
+    else if shape == 1i32 { out.collision_shape = "SPHERE" }
+    else if shape == 2i32 { out.collision_shape = "CAPSULE" }
+    else if shape == 3i32 { out.collision_shape = "CONE" }
+    else if shape == 4i32 { out.collision_shape = "CYLINDER" }
+    else if shape == 5i32 { out.collision_shape = "CONVEX_HULL" }
+    else if shape == 6i32 { out.collision_shape = "MESH" }
+    else if shape == 7i32 { out.collision_shape = "COMPOUND" }
+    out.mass = dfc_float_or(rbv, "mass", 1.0f32)
+    out.friction = dfc_float_or(rbv, "friction", 0.5f32)
+    out.restitution = dfc_float_or(rbv, "restitution", 0.0f32)
+    out.linear_damping = dfc_float_or(rbv, "lin_damping", dfc_float_or(rbv, "linear_damping", 0.04f32))
+    out.angular_damping = dfc_float_or(rbv, "ang_damping", dfc_float_or(rbv, "angular_damping", 0.1f32))
+    out.kinematic = false
+    out.collision_margin = dfc_float_or(rbv, "margin", dfc_float_or(rbv, "collision_margin", 0.04f32))
+    out.use_margin = true
+    out.mesh_source = "BASE"
+    out.use_deactivation = true
+    return .Some(out)
+}
+
+priv fn dfc_object_data(blend: ba_blend.Blend, raw: ba_blend.Value, obj: ba_blend.Object, gen: u64, mut doc: ba_commands.dom.MemDoc) -> ba_commands.dom.ObjectData {
+    let out = ba_commands.dom.ObjectData.new(obj.old, obj.name.clone(), obj.kind.clone())
+    out.data_id = obj.data
+    let data_ty = dfc_id_type_name(blend, obj.data)
+    out.data_kind = if obj.data != 0u64 { dfc_data_kind(data_ty.clone()) } else { .Unknown }
+    out.parent = dfc_ptr_name(blend, obj.parent_old)
+    out.parent_type = dfc_parent_type_name(raw.int("partype").to_i32())
+    out.parent_bone = dfc_str_or(raw, "parsubstr", "")
+    out.matrix_parent_inverse = dfc_mat4_row16(raw.mat4("parentinv"))
+    out.location = obj.loc
+    out.rotation_mode = dfc_rotation_mode_name(obj.rotmode)
+    out.rotation_euler = obj.rot
+    out.rotation_quaternion = obj.quat
+    let aa: [f32; 4] = [0.0f32, 0.0f32, 1.0f32, 0.0f32]
+    if raw.field("rotAxis") is .Some(_) {
+        let ax = raw.floats3("rotAxis")
+        aa[0u64] = ax[0u64]
+        aa[1u64] = ax[1u64]
+        aa[2u64] = ax[2u64]
+    }
+    if raw.field("rotAngle") is .Some(_) {
+        aa[3u64] = raw.float("rotAngle")
+    }
+    out.rotation_axis_angle = aa
+    out.scale = obj.scale
+    out.matrix_world_override = .None
+    out.hide_viewport = obj.hide_viewport
+    out.hide_render = obj.hide_render
+    out.hide_set = false
+    out.hide_select = obj.hide_select
+    let mode_i = dfc_i32_or(raw, "mode", 0i32)
+    out.mode = if mode_i > 0i32 { mode_i.to_u32() } else { 0u32 }
+    let tf = raw.int("transflag")
+    if (tf & 256i64) != 0i64 {
+        out.instance_type = "COLLECTION"
+    } else if (tf & 16i64) != 0i64 {
+        out.instance_type = "VERTS"
+    } else if (tf & 512i64) != 0i64 {
+        out.instance_type = "FACES"
+    } else {
+        out.instance_type = "NONE"
+    }
+    out.instance_collection = dfc_ptr_name(blend, obj.instance_collection)
+    out.pass_index = dfc_i32_or(raw, "index", 0i32)
+    if raw.field("col") is .Some(_) {
+        out.color = raw.floats4("col")
+    }
+    let ms = 0u64
+    while ms < obj.material_slots.len() {
+        out.material_slots.push(obj.material_slots[ms].name.clone())
+        ms = ms + 1u64
+    }
+    let mesh_opt: Option<ba_blend.Mesh> = if data_ty == "Mesh" {
+        match blend.mesh(obj.data) {
+            .Ok(m) => .Some(m),
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+    out.vertex_groups = dfc_vertex_groups_of(blend, raw, mesh_opt.clone())
+    let mi = 0u64
+    while mi < obj.modifiers.len() {
+        out.modifiers.push(dfc_modifier_data(blend, obj.modifiers[mi].clone(), mut doc))
+        mi = mi + 1u64
+    }
+    out.constraints = dfc_constraints_of(blend, raw, mut doc)
+    if obj.kind == "ARMATURE" || raw.ptr("pose") != 0u64 {
+        out.pose_bones = dfc_pose_bones_of(blend, raw, mut doc)
+    }
+    out.rigid_body = dfc_rigid_body_of(blend, raw)
+    out.action = dfc_bound_action(blend, raw, gen)
+    out.nla_tracks = dfc_nla_tracks(blend, raw)
+    out.use_fake_user = dfc_fake_user(raw)
+    out.library = dfc_library_of(blend, raw)
+    out.is_override = false
+    out.override_ref = .None
+    let ip = dfc_idprops_of(raw)
+    out.idprops = ip.props
+    out.idprop_bytes = ip.bytes
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Cameras, lights, active view layer, entry points
+// ---------------------------------------------------------------------------
+
+priv fn dfc_camera_data(blend: ba_blend.Blend, raw: ba_blend.Value, cam: ba_blend.Camera) -> ba_commands.dom.CameraData {
+    let out = ba_commands.dom.CameraData.new(cam.old, cam.name.clone())
+    out.cam_type = cam.kind.clone()
+    out.lens = cam.lens
+    out.ortho_scale = cam.ortho_scale
+    out.sensor_width = cam.sensor_width
+    out.sensor_height = cam.sensor_height
+    out.sensor_fit = ba_blend.SensorFit.as_str(cam.sensor_fit)
+    out.shift_x = cam.shift_x
+    out.shift_y = cam.shift_y
+    out.clip_start = cam.clip_start
+    out.clip_end = cam.clip_end
+    out.dof_use = cam.use_dof
+    out.dof_distance = cam.focus_distance
+    out.dof_fstop = cam.aperture_fstop
+    out.dof_object = cam.focus_object_name.clone()
+    out.use_fake_user = dfc_fake_user(raw)
+    out.library = dfc_library_of(blend, raw)
+    let ip = dfc_idprops_of(raw)
+    out.idprops = ip.props
+    return out
+}
+
+priv fn dfc_light_data(blend: ba_blend.Blend, raw: ba_blend.Value, light: ba_blend.Light) -> ba_commands.dom.LightData {
+    let out = ba_commands.dom.LightData.new(light.old, light.name.clone(), light.kind.clone())
+    out.color = light.color
+    out.energy = light.energy
+    out.exposure = light.exposure
+    out.shadow_soft_size = light.radius
+    out.size = light.area_size_x
+    out.size_y = light.area_size_y
+    out.shape = light.area_shape.clone()
+    out.spot_size = light.spot_size
+    out.spot_blend = light.spot_blend
+    out.angle = light.sun_angle
+    out.spread = light.area_spread
+    out.use_shadow = light.use_shadow
+    out.use_nodes = light.use_nodes
+    match dfc_embedded_tree(blend, raw, light.old, light.name.clone()) {
+        .Some(t) => out.node_tree = .Some(t),
+        .None => {}
+    }
+    out.use_fake_user = dfc_fake_user(raw)
+    out.library = dfc_library_of(blend, raw)
+    let ip = dfc_idprops_of(raw)
+    out.idprops = ip.props
+    return out
+}
+
+priv fn dfc_view_layer_info(blend_in: ba_blend.Blend, sc: Option<ba_blend.Value>) -> (str, Option<str>, Vec<str>) {
+    let name = "ViewLayer"
+    let active: Option<str> = .None
+    let selected = Vec.new<str>()
+    let scene = match sc {
+        .Some(s) => s,
+        .None => return (name, active, selected)
+    }
+    let globs = blend_in.ids("GLOB")
+    let active_old = if globs.len() > 0u64 {
+        globs[0u64].ptr("cur_view_layer")
+    } else {
+        0u64
+    }
+    let layers = scene.list("view_layers")
+    let chosen: Option<ba_blend.Value> = .None
+    let i = 0u64
+    while i < layers.len() {
+        if layers[i].old == active_old {
+            chosen = .Some(layers[i])
+            break
+        }
+        i = i + 1u64
+    }
+    if chosen is .None && layers.len() > 0u64 {
+        chosen = .Some(layers[0u64])
+    }
+    match chosen {
+        .Some(vl) => {
+            let vln = vl.string("name")
+            if vln.len() > 0u64 {
+                name = vln
+            }
+            match vl.follow("basact") {
+                .Some(base) => {
+                    active = dfc_ptr_name(blend_in, base.ptr("object"))
+                }
+                .None => {}
+            }
+            let bases = vl.list("object_bases")
+            let bi = 0u64
+            while bi < bases.len() {
+                if (bases[bi].int("flag") & 1i64) != 0i64 {
+                    match dfc_ptr_name(blend_in, bases[bi].ptr("object")) {
+                        .Some(n) => selected.push(n),
+                        .None => {}
+                    }
+                }
+                bi = bi + 1u64
+            }
+        }
+        .None => {}
+    }
+    return (name, active, selected)
+}
+
+pub fn cmd_engine_from_core(
+    mut ce: ba_core.dom.NativeEngine,
+    raw_bytes: Option<Vec<u8>>,
+    path: str,
+    gpu: bool,
+) -> Result<ba_commands.dom.NativeEngine, str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let dg = ce.doc.doc_generation
+    let ar = ce.doc.authored_rev
+    let blend = ce.document()
+    let doc = ba_commands.dom.MemDoc.empty()
+    doc.generation = dg
+    doc.next_id = dfc_next_alloc(blend)
+    let active_scene_opt = ba_core.dom.scene(blend)
+    let active_scene_name = match active_scene_opt {
+        .Some(s) => s.id_name(),
+        .None => ""
+    }
+    doc.active_scene_name = active_scene_name
+    let vli = dfc_view_layer_info(blend, active_scene_opt)
+    let active_view_layer_name = vli.0
+    doc.active_object = vli.1
+    doc.selected = vli.2
+    let scn_ids = blend.ids("SC")
+    let si = 0u64
+    while si < scn_ids.len() {
+        doc.scenes.push(dfc_scene_data(blend, scn_ids[si], dg, mut doc))
+        si = si + 1u64
+    }
+    let gr_ids = blend.ids("GR")
+    let gi = 0u64
+    while gi < gr_ids.len() {
+        doc.collections.push(dfc_collection_data(blend, gr_ids[gi]))
+        gi = gi + 1u64
+    }
+    let me_ids = blend.ids("ME")
+    let mi = 0u64
+    while mi < me_ids.len() {
+        doc.meshes.push(dfc_mesh_data(blend, me_ids[mi]))
+        mi = mi + 1u64
+    }
+    let mats = blend.materials()
+    let mti = 0u64
+    while mti < mats.len() {
+        let m = mats[mti].clone()
+        mti = mti + 1u64
+        match blend.get(m.old) {
+            .Some(raw) => doc.materials.push(dfc_material_data(blend, raw, m)),
+            .None => {}
+        }
+    }
+    let nts = blend.ids("NT")
+    let ni = 0u64
+    while ni < nts.len() {
+        let raw = nts[ni]
+        ni = ni + 1u64
+        let tree = ba_blend.NodeTree.from_value(raw)
+        let nm0 = raw.id_name()
+        let nm = if nm0.len() > 0u64 { nm0 } else { tree.name.clone() }
+        let tt = if tree.idname.len() > 0u64 { tree.idname.clone() } else { "ShaderNodeTree" }
+        let data = dfc_node_tree_data(blend, tree, raw.old, nm, tt)
+        let ip = dfc_idprops_of(raw)
+        data.idprops = ip.props
+        doc.node_groups.push(data)
+    }
+    let cams = blend.cameras()
+    let ci = 0u64
+    while ci < cams.len() {
+        let c = cams[ci].clone()
+        ci = ci + 1u64
+        match blend.get(c.old) {
+            .Some(raw) => doc.cameras.push(dfc_camera_data(blend, raw, c)),
+            .None => {}
+        }
+    }
+    let lights = blend.lights()
+    let li = 0u64
+    while li < lights.len() {
+        let l = lights[li].clone()
+        li = li + 1u64
+        match blend.get(l.old) {
+            .Some(raw) => doc.lights.push(dfc_light_data(blend, raw, l)),
+            .None => {}
+        }
+    }
+    let worlds = blend.worlds()
+    let wi = 0u64
+    while wi < worlds.len() {
+        let w = worlds[wi].clone()
+        wi = wi + 1u64
+        match blend.get(w.old) {
+            .Some(raw) => doc.worlds.push(dfc_world_data(blend, raw, w)),
+            .None => {}
+        }
+    }
+    let arms = blend.armatures()
+    let ai = 0u64
+    while ai < arms.len() {
+        let a = arms[ai].clone()
+        ai = ai + 1u64
+        match blend.get(a.old) {
+            .Some(raw) => doc.armatures.push(dfc_armature_data(blend, raw, a)),
+            .None => {}
+        }
+    }
+    let acts = blend.actions()
+    let aci = 0u64
+    while aci < acts.len() {
+        let a = acts[aci].clone()
+        aci = aci + 1u64
+        match blend.get(a.old) {
+            .Some(raw) => doc.actions.push(dfc_action_data(blend, raw, a, mut doc)),
+            .None => {}
+        }
+    }
+    let ob_ids = blend.ids("OB")
+    let oi = 0u64
+    while oi < ob_ids.len() {
+        let raw = ob_ids[oi]
+        oi = oi + 1u64
+        let obj = ba_blend.scn_object_from_value(blend, raw)
+        doc.objects.push(dfc_object_data(blend, raw, obj, dg, mut doc))
+    }
+    let driver_codes: [str; 16] = ["SC", "OB", "ME", "MA", "NT", "CA", "LA", "AR", "AC", "IM", "WO", "TX", "VO", "PT", "CV", "KE"]
+    let dci = 0u64
+    while dci < 16u64 {
+        let code = driver_codes[dci]
+        dci = dci + 1u64
+        let ids = blend.ids(code)
+        let di = 0u64
+        while di < ids.len() {
+            let raw = ids[di]
+            di = di + 1u64
+            if raw.ptr("adt") != 0u64 {
+                dfc_drivers_append(blend, raw, mut doc)
+            }
+        }
+    }
+    let imgs = blend.images()
+    let imi = 0u64
+    while imi < imgs.len() {
+        let img = imgs[imi].clone()
+        imi = imi + 1u64
+        match blend.get(img.old) {
+            .Some(raw) => doc.images.push(dfc_image_data(blend, raw, img)),
+            .None => {}
+        }
+    }
+    let tx_ids = blend.ids("TX")
+    let ti = 0u64
+    while ti < tx_ids.len() {
+        doc.texts.push(dfc_text_data(blend, tx_ids[ti]))
+        ti = ti + 1u64
+    }
+    let vo_ids = blend.ids("VO")
+    let vi = 0u64
+    while vi < vo_ids.len() {
+        doc.volumes.push(dfc_volume_data(blend, vo_ids[vi]))
+        vi = vi + 1u64
+    }
+    let pt_ids = blend.ids("PT")
+    let pi = 0u64
+    while pi < pt_ids.len() {
+        doc.pointclouds.push(dfc_pointcloud_data(blend, pt_ids[pi]))
+        pi = pi + 1u64
+    }
+    let cv_ids = blend.ids("CV")
+    let cvi = 0u64
+    while cvi < cv_ids.len() {
+        doc.curves.push(dfc_curves_data(blend, cv_ids[cvi]))
+        cvi = cvi + 1u64
+    }
+    let libs = blend.libraries()
+    let libi = 0u64
+    while libi < libs.len() {
+        let lib = libs[libi].clone()
+        libi = libi + 1u64
+        match blend.get(lib.old) {
+            .Some(raw) => doc.libraries.push(dfc_library_data(blend, raw, lib)),
+            .None => {}
+        }
+    }
+    let e = ba_commands.dom.NativeEngine.empty()
+    e.doc = doc
+    e.file_path_val = path.clone()
+    e.gpu_on = gpu
+    e.doc_gen = dg
+    e.file_gen = dg
+    e.authored_rev_val = ar
+    e.snap_rev = ar
+    e.active_view_layer = active_view_layer_name
+    e.doc.raw_blend = raw_bytes.clone()
+    if e.doc.raw_blend is .Some(_) {
+        e.doc.extra_props.insert(ba_commands.dom.RAW_BLEND_REV_KEY.clone(), std.json.Value.from_u64(ar))
+    }
+    return .Ok(e)
+}
+
+pub fn cmd_engine_from_blend_bytes(
+    bytes: [u8],
+    path: str,
+    gpu: bool,
+) -> Result<ba_commands.dom.NativeEngine, str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if ba_commands.dom.is_memdoc_bytes(bytes) {
+        let er = ba_commands.dom.NativeEngine.from_bytes(bytes)
+        match er {
+            .Ok(engine) => {
+                engine.file_path_val = path.clone()
+                engine.gpu_on = gpu
+                return .Ok(engine)
+            }
+            .Err(err) => return .Err(ba_commands.dom.ShimError.to_str(err))
+        }
+    }
+    let ce_res = if path.is_empty() {
+        ba_core.dom.NativeEngine.from_bytes(bytes)
+    } else {
+        ba_core.dom.NativeEngine.load(bytes, path.clone())
+    }
+    let ce = match ce_res {
+        .Ok(v) => v,
+        .Err(err) => return .Err(ba_core.dom.ShimError.format(err))
+    }
+    return cmd_engine_from_core(mut ce, .Some(bytes.to_vec()), path, gpu)
+}

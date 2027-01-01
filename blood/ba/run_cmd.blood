@@ -767,14 +767,16 @@ priv fn rc_device_needs_gpu_slot(opts: RunOpts) -> bool needs { std.sys.Env } {
     true
 }
 
-priv fn rc_current_dir() -> Result<str, CliError> needs { ba_bridge.Bridge } {
-    if rt_current_dir() == 0 {
-        let d = ba_bridge.take_out_str()
-        if !d.is_empty() {
-            return .Ok(d)
+priv fn rc_current_dir() -> Result<str, CliError> needs { ba_host.HostOs } {
+    match ba_host.current_dir() {
+        .Some(d) => {
+            if !d.is_empty() {
+                return .Ok(d)
+            }
         }
+        .None => {}
     }
-    let e = ba_bridge.take_err_str()
+    let e = ba_host.err_str()
     .Err(cli_err_internal(e))
 }
 
@@ -858,7 +860,7 @@ priv fn rc_life_alive(l: ba_supervisor.Liveness) -> bool {
 }
 
 priv fn rc_stop_ephemeral(scoped: Globals) -> ()
-    needs { std.sys.Host, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    needs { std.sys.Host, ba_host.HostOs, ba_ext.ExtOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ba_supervisor.SupOs, std.sys.FsSys, ba_core.CoreOs } {
     let root = cli_runtime_root(scoped.clone())
     let name = session_name(scoped.clone())
     let life = ba_supervisor.life_lock_path(root.clone(), name.clone())
@@ -899,7 +901,7 @@ priv fn rc_u64_le(hdr: Vec<u8>, off: u64) -> u64 {
 
 /// Probe the target daemon via BKU1 op `0x1f` (HostCaps) over AF_UNIX.
 pub fn rc_probe_direct_host(g: Globals) -> DirectHostProbe
-    needs { std.sys.Host, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    needs { std.sys.Host, ba_host.HostOs, ba_ext.ExtOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ba_supervisor.SupOs, std.sys.FsSys, ba_core.CoreOs } {
     let res = cli_ensure_session(g.clone())
     let .Ok(sess) = res else { return .Unavailable }
     let socket = sess.0.clone()
@@ -1019,49 +1021,53 @@ priv fn rc_compile_legacy(
     display_name: str,
     modules: Vec<LocalModule>,
     project_cwd: str,
-) -> Result<HostCompiled, CliError> needs { ba_bridge.Bridge } {
+) -> Result<HostCompiled, CliError> needs { ba_host.HostOs, ba_ext.ExtOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let mod_kv = Vec.with_capacity<str>(modules.len() * 2u64)
     for m in modules {
-        ba_bridge.push_kv(mut mod_kv, m.rel, m.content)
+        ba_host.push_kv(mut mod_kv, m.rel, m.content)
     }
-    let rc = rt_compile_legacy_blood(
-        runtime_root,
-        source,
-        display_name,
-        ba_bridge.encode_bsl(mod_kv),
-        project_cwd,
-    )
-    if rc == 0i32 {
-        let items = ba_bridge.decode_bsl(ba_bridge.take_out_bytes())
-        if items.len() < 4u64 {
+    let items = Vec.with_capacity<str>(4u64 + mod_kv.len())
+    items.push(runtime_root.clone())
+    items.push(source.clone())
+    items.push(display_name.clone())
+    items.push(project_cwd.clone())
+    let mi: u64 = 0
+    while mi < mod_kv.len() {
+        items.push(mod_kv[mi].clone())
+        mi = mi + 1u64
+    }
+    let res = ba_host.compile_legacy_blood(ba_host.encode_bsl(items))
+    if res.0 == 0i32 {
+        let out_items = ba_host.decode_bsl(res.1)
+        if out_items.len() < 4u64 {
             return .Err(cli_err_internal("rt_compile_legacy_blood returned malformed output"))
         }
-        let hit = items[3] == "1" || items[3] == "true"
+        let hit = out_items[3] == "1" || out_items[3] == "true"
         let c = CompiledBlood {
-            plugin_path: items[0].clone(),
-            artifact_hash: items[1].clone(),
-            compile_ms_str: items[2].clone(),
+            plugin_path: out_items[0].clone(),
+            artifact_hash: out_items[1].clone(),
+            compile_ms_str: out_items[2].clone(),
             cache_hit: hit,
         }
         return .Ok(HostCompiled { compiled: c, is_direct: false })
     }
-    if rc == 1i32 {
-        let err = ba_bridge.take_err_str()
+    if res.0 == 1i32 {
+        let err = res.2
         let hint = blood_compile_fix_hint(err.clone())
         return .Err(cli_err_hint("BLOOD_COMPILE_ERROR", err, hint))
     }
-    if rc == 2i32 {
-        let items = ba_bridge.decode_bsl(ba_bridge.take_out_bytes())
-        let msg = if items.len() >= 1u64 && !items[0].is_empty() {
-            items[0].clone()
+    if res.0 == 2i32 {
+        let out_items = ba_host.decode_bsl(res.1)
+        let msg = if out_items.len() >= 1u64 && !out_items[0].is_empty() {
+            out_items[0].clone()
         } else {
-            ba_bridge.take_err_str()
+            res.2.clone()
         }
-        let raw_hint = if items.len() >= 2u64 { items[1].clone() } else { "".clone() }
+        let raw_hint = if out_items.len() >= 2u64 { out_items[1].clone() } else { "".clone() }
         let hint = if raw_hint.is_empty() { blood_compile_fix_hint(msg.clone()) } else { raw_hint }
         return .Err(cli_err_hint("BLOOD_COMPILE_ERROR", msg, hint))
     }
-    let err = ba_bridge.take_err_str()
+    let err = res.2
     let hint = blood_compile_fix_hint(err.clone())
     .Err(cli_err_hint("BLOOD_COMPILE_ERROR", err, hint))
 }
@@ -1075,7 +1081,7 @@ priv fn rc_compile_for_host(
     modules: Vec<LocalModule>,
     project_cwd: str,
 ) -> Result<HostCompiled, CliError>
-    needs { std.sys.Host, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    needs { std.sys.Host, ba_host.HostOs, ba_ext.ExtOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ba_supervisor.SupOs, std.sys.FsSys, ba_core.CoreOs } {
     let probe: DirectHostProbe = if use_daemon {
         rc_probe_direct_host(g.clone())
     } else {
@@ -1151,7 +1157,7 @@ priv fn rc_apply_fallback_source(mut params: std.json.Value, cwd: str, fb: Fallb
 }
 
 priv fn rc_exchange_run_once(script: str, g: Globals, params: std.json.Value) -> Result<std.json.Value, CliError>
-    needs { std.sys.Host, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    needs { std.sys.Host, ba_host.HostOs, ba_ext.ExtOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ba_supervisor.SupOs, std.sys.FsSys, ba_core.CoreOs } {
     match cli_send_session_rpc(g.clone(), "program.run".clone(), params) {
         .Ok(v) => .Ok(v)
         .Err(e) => {
@@ -1171,7 +1177,7 @@ priv fn rc_exchange_program_run(
     fallback: Option<FallbackSource>,
     expected_abi_tag: Option<u64>,
 ) -> Result<(std.json.Value, bool), CliError>
-    needs { std.sys.Host, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    needs { std.sys.Host, ba_host.HostOs, ba_ext.ExtOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ba_supervisor.SupOs, std.sys.FsSys, ba_core.CoreOs } {
     let params = req_params.clone()
     if allow_fallback && fallback is .Some(fb0) {
         let probe = rc_probe_direct_host(scoped.clone())
@@ -1254,7 +1260,7 @@ priv fn rc_build_run_output(
     opts: RunOpts,
     export_ms: f64,
     t_all_ns: u64,
-) -> std.json.Value needs { ba_bridge.Bridge } {
+) -> std.json.Value needs { ba_host.HostOs, ba_ext.ExtOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let use_pre = false
     let comp_opt: Option<CompiledBlood> = .None
     match precompiled {
@@ -1412,7 +1418,7 @@ priv fn rc_run_compiled_body(
     use_existing: bool,
     t_all_ns: u64,
 ) -> Result<std.json.Value, CliError>
-    needs { std.sys.Host, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    needs { std.sys.Host, ba_host.HostOs, ba_ext.ExtOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ba_supervisor.SupOs, std.sys.FsSys, ba_core.CoreOs } {
     let work_cwd = match opts.root {
         .Some(r) => abs_path(cwd.clone(), r)
         .None => cwd.clone()
@@ -1551,7 +1557,7 @@ priv fn rc_run_compiled_with_cleanup(
     needs_gpu: bool,
     t_all_ns: u64,
 ) -> Result<std.json.Value, CliError>
-    needs { std.sys.Host, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    needs { std.sys.Host, ba_host.HostOs, ba_ext.ExtOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ba_supervisor.SupOs, std.sys.FsSys, ba_core.CoreOs } {
     let use_existing = rc_uses_daemon(g.clone())
     if use_existing {
         return rc_run_compiled_body(
@@ -1691,7 +1697,7 @@ pub fn rc_build_post_render(
 }
 
 priv fn rc_exec_run_local(g: Globals, opts: RunOpts, t_all_ns: u64) -> Result<std.json.Value, CliError>
-    needs { std.sys.Host, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    needs { std.sys.Host, ba_host.HostOs, ba_ext.ExtOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ba_supervisor.SupOs, std.sys.FsSys, ba_core.CoreOs } {
     if !opts.frame_list.is_empty() {
         rc_validate_local_frame_list(opts.frame_list.clone())?
     }
@@ -1778,7 +1784,7 @@ priv fn rc_exec_run_local(g: Globals, opts: RunOpts, t_all_ns: u64) -> Result<st
 
 
 pub fn exec_run(g: Globals, farm_env: ba_farm.FarmEnv, args: Vec<str>) -> i32
-    needs { ba_bridge.Bridge, std.os.Libc, std.sys.Host, std.sys.Threads, ba_supervisor.SupOs, ba_farm.FarmOs, tls.Tls }
+    needs { ba_host.HostOs, ba_ext.ExtOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Host, std.sys.Threads, ba_supervisor.SupOs, ba_farm.FarmOs, tls.Tls, ba_farm.FarmHost, std.sys.FsSys, ba_core.CoreOs }
 {
     // Help is handled first, before cloud routing or option parsing.
     let help = false
@@ -1839,7 +1845,7 @@ priv fn rc_exec_program_run_inner(
     fallback: Option<FallbackSource>,
     expected_tag: Option<u64>,
     script_name: str,
-) -> i32 needs { std.sys.Host, ba_bridge.Bridge, ba_supervisor.SupOs } {
+) -> i32 needs { std.sys.Host, ba_host.HostOs, ba_ext.ExtOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ba_supervisor.SupOs, std.sys.FsSys, ba_core.CoreOs } {
     let work_raw: Option<str> = match ba_protocol.json_str(map.clone(), "cwd") {
         .Some(s) => {
             if !s.is_empty() { Option.Some(s) } else { Option.None }
@@ -1995,7 +2001,7 @@ priv fn rc_exec_program_run_inner(
 }
 
 pub fn exec_program_run(g: Globals, args: Vec<str>) -> i32
-    needs { std.sys.Host, std.sys.Threads, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    needs { std.sys.Host, std.sys.Threads, ba_host.HostOs, ba_ext.ExtOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ba_supervisor.SupOs, std.sys.FsSys, ba_core.CoreOs } {
     let want_help = false
     for t in args.clone() {
         if t == "--help" || t == "-h" {

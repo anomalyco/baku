@@ -129,7 +129,7 @@ priv fn nat_query_sidecar_has_scene(params: std.json.Value) -> bool needs { std.
 /// Native fast paths executed inside the CLI process: standalone spatial.lasso
 /// through the engine-tool opcode, and strict-mode refusal for everything else.
 pub fn native_try_command(g: Globals, cmd: str, params: std.json.Value) -> Option<i32>
-    needs { std.sys.Host, ba_bridge.Bridge, std.sys.Stdio } {
+    needs { std.sys.Host, std.sys.Stdio, ba_host.HostOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.FsSys, ba_core.CoreOs } {
     let has_scene = nat_str_nonempty(nat_json_get_str(params.clone(), "scene"))
     let sidecar_ok = !nat_has_explicit_session(g.clone()) && nat_query_sidecar_has_scene(params.clone())
     let standalone = cmd == "spatial.lasso" && !g.daemon && g.request_key.is_empty() && (has_scene || sidecar_ok)
@@ -137,10 +137,10 @@ pub fn native_try_command(g: Globals, cmd: str, params: std.json.Value) -> Optio
         let payload = Vec.with_capacity<u8>(1u64)
         payload.push(5u8)
         let json = ba_protocol.json_encode_sorted(params.clone())
-        ba_bridge.push_lp_str(mut payload, json)
-        let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_NATIVE_FRAME_OP, payload)
-        if rc == 0i32 {
-            let out = ba_bridge.take_out_bytes()
+        ba_host.push_lp_str(mut payload, json)
+        let res = ba_host.native_frame_op(payload)
+        if res.0 == 0i32 {
+            let out = res.1
             let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(out)
             match parsed {
                 .Ok(v) => {
@@ -153,8 +153,8 @@ pub fn native_try_command(g: Globals, cmd: str, params: std.json.Value) -> Optio
                 }
             }
         }
-        if rc == 1i32 {
-            let out = ba_bridge.take_out_bytes()
+        if res.0 == 1i32 {
+            let out = res.1
             let raw = std.Vec.into_str_lossy(out)
             let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw.clone())
             match parsed {
@@ -179,7 +179,7 @@ pub fn native_try_command(g: Globals, cmd: str, params: std.json.Value) -> Optio
                 }
             }
         }
-        let msg = ba_bridge.take_err_str()
+        let msg = res.2
         let err = cli_err_internal(if msg.is_empty() { "standalone lasso failed" } else { msg })
         return .Some(cli_print_err(err, g.pretty))
     }
@@ -207,8 +207,8 @@ priv enum NatWarmError {
     Failed { message: str }
 }
 
-priv fn nat_cli_build() -> str needs { ba_bridge.Bridge } {
-    let items = ba_bridge.decode_bsl(ba_bridge.rt_static_data(6u8))
+priv fn nat_cli_build() -> str {
+    let items = ba_host.decode_bsl(rt_static_data(6u8))
     if items.len() >= 2u64 {
         return items[1].clone()
     }
@@ -262,7 +262,7 @@ priv fn nat_read_frame_fd(fd: i64, timeout_ms: u64) -> Result<Option<std.json.Va
 }
 
 priv fn nat_warm_connect(dir: str, binary: Option<str>) -> Option<i64>
-    needs { std.sys.Fs, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Fs, ba_supervisor.SupOs } {
     let saved = match nat_read_endpoint(dir.clone()) {
         .Some(e) => e
         .None => return .None
@@ -285,7 +285,7 @@ priv fn nat_warm_connect(dir: str, binary: Option<str>) -> Option<i64>
     .Some(fd)
 }
 
-priv fn nat_warm_stop(dir: str) needs { std.sys.Fs, ba_supervisor.SupOs, ba_bridge.Bridge } {
+priv fn nat_warm_stop(dir: str) needs { std.sys.Fs, ba_supervisor.SupOs } {
     match nat_warm_connect(dir.clone(), .None) {
         .Some(fd) => ba_supervisor.sos_close(fd)
         .None => {}
@@ -360,7 +360,7 @@ priv fn nat_warm_read_stdout_frame(mut child: std.sys.IoChild) -> Result<Option<
 }
 
 priv fn nat_warm_start(dir: str, binary: str) -> Result<i64, str>
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, ba_supervisor.SupOs } {
     let exe_res: Result<str, std.sys.IoError> = try std.sys.Process.self_path()
     let exe = match exe_res {
         .Ok(p) => p
@@ -445,11 +445,10 @@ priv fn nat_warm_run(
     params: std.json.Value,
     camera: Option<std.json.Value>,
 ) -> Result<std.json.Value, NatWarmError>
-    needs { std.sys.Host, std.sys.Process, ba_supervisor.SupOs, ba_bridge.Bridge } {
-    let cwd = if rt_current_dir() == 0 {
-        ba_bridge.take_out_str()
-    } else {
-        "".clone()
+    needs { std.sys.Host, std.sys.Process, ba_supervisor.SupOs, ba_host.HostOs } {
+    let cwd = match ba_host.current_dir() {
+        .Some(d) => d
+        .None => "".clone()
     }
     let params_v = params.clone()
     if params_v.is_object() {
@@ -536,7 +535,7 @@ priv fn nat_frame_reply_failed(message: str) -> str {
 }
 
 priv fn nat_server_render(handle: u64, binary: str, job: std.json.Value) -> str
-    needs { ba_bridge.Bridge } {
+    needs { ba_host.HostOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.FsSys, ba_core.CoreOs } {
     let blend = match ba_protocol.json_str(job.clone(), "blend") {
         .Some(s) => s
         .None => return nat_frame_reply_failed("missing blend")
@@ -562,10 +561,10 @@ priv fn nat_server_render(handle: u64, binary: str, job: std.json.Value) -> str
     payload.push(2u8)
     payload.push_u64_le(handle)
     let req_json = ba_protocol.json_encode_sorted(req.finish())
-    ba_bridge.push_lp_str(mut payload, req_json)
-    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_NATIVE_FRAME_OP, payload)
-    if rc == 0i32 {
-        let out = ba_bridge.take_out_bytes()
+    ba_host.push_lp_str(mut payload, req_json)
+    let res = ba_host.native_frame_op(payload)
+    if res.0 == 0i32 {
+        let out = res.1
         let raw = std.Vec.into_str_lossy(out)
         let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw.clone())
         match parsed {
@@ -577,8 +576,8 @@ priv fn nat_server_render(handle: u64, binary: str, job: std.json.Value) -> str
             .Err(_) => return nat_frame_reply_failed("renderer returned invalid JSON")
         }
     }
-    if rc == 1i32 {
-        let out = ba_bridge.take_out_bytes()
+    if res.0 == 1i32 {
+        let out = res.1
         let raw = std.Vec.into_str_lossy(out)
         let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw.clone())
         match parsed {
@@ -593,7 +592,7 @@ priv fn nat_server_render(handle: u64, binary: str, job: std.json.Value) -> str
             .Err(_) => return nat_frame_reply_failed(raw)
         }
     }
-    let err = ba_bridge.take_err_str()
+    let err = res.2
     nat_frame_reply_failed(if err.is_empty() { "renderer failed".clone() } else { err })
 }
 
@@ -604,7 +603,7 @@ priv fn nat_cleanup_dir(dir: str) needs { ba_supervisor.SupOs } {
 /// `__cycles_serve <binary>`: private AF_UNIX renderer server reading 4-byte
 /// big-endian length-prefixed JSON jobs and never resubmitting a sent job.
 pub fn exec_cycles_serve(dir: str) -> i32
-    needs { std.sys.Host, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    needs { std.sys.Host, ba_supervisor.SupOs, ba_host.HostOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.FsSys, ba_core.CoreOs } {
     if dir.is_empty() {
         return EXIT_FAILURE
     }
@@ -628,7 +627,7 @@ pub fn exec_cycles_serve(dir: str) -> i32
         return EXIT_FAILURE
     }
     let socket = std.path.join(folder.clone(), "r")
-    let build_items = ba_bridge.decode_bsl(ba_bridge.rt_static_data(6u8))
+    let build_items = ba_host.decode_bsl(rt_static_data(6u8))
     let build = if build_items.len() >= 2u64 { build_items[1].clone() } else { "".clone() }
     let ep = std.json.object()
     ep.push("socket", std.json.Value.Str { value: socket.clone() })
@@ -663,10 +662,11 @@ pub fn exec_cycles_serve(dir: str) -> i32
     let newp = Vec.with_capacity<u8>(1u64)
     newp.push(1u8)
     let mut_handle: u64 = 0u64
-    if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_NATIVE_FRAME_OP, newp) == 0i32 {
-        let out = ba_bridge.take_out_bytes()
+    let new_res = ba_host.native_frame_op(newp)
+    if new_res.0 == 0i32 {
+        let out = new_res.1
         if out.len() >= 8u64 {
-            mut_handle = ba_bridge.read_u64_le(out, 0u64)
+            mut_handle = ba_host.read_u64_le(out, 0u64)
         }
     }
     let handle = mut_handle
@@ -694,7 +694,7 @@ pub fn exec_cycles_serve(dir: str) -> i32
                                 let fp = Vec.with_capacity<u8>(9u64)
                                 fp.push(3u8)
                                 fp.push_u64_le(handle)
-                                let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_NATIVE_FRAME_OP, fp)
+                                let _ = ba_host.native_frame_op(fp)
                                 handle = 0u64
                             }
                             let one = Vec.with_capacity<u8>(1u64)
@@ -736,7 +736,7 @@ pub fn exec_cycles_serve(dir: str) -> i32
         let fp = Vec.with_capacity<u8>(9u64)
         fp.push(3u8)
         fp.push_u64_le(handle)
-        let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_NATIVE_FRAME_OP, fp)
+        let _ = ba_host.native_frame_op(fp)
     }
     ba_supervisor.sos_close(listener)
     let _ = ba_supervisor.sos_unlink(socket.clone())

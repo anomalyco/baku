@@ -1,0 +1,2239 @@
+// SPDX-License-Identifier: MIT
+// Live host service layers: job queue callback bridge, render execution bridge,
+// hook installation, cancellation/engine status, Cycles env seeding and the
+// process flight recorder wiring.
+namespace ba_host
+
+// ---------------------------------------------------------------------------
+// Small packed-binary reader (matches ba-daemon/jobs.blood JobViewBin codecs)
+// ---------------------------------------------------------------------------
+
+priv struct sh_Reader {
+    data: [u8]
+    pos: u64
+    ok: bool
+}
+
+priv fn sh_Reader.sh_new(data: [u8]) -> sh_Reader {
+    sh_Reader { data: data, pos: 0u64, ok: true }
+}
+
+priv fn sh_Reader.sh_u8(mut r: sh_Reader) -> Option<u8> {
+    if !r.ok || r.pos >= r.data.len() {
+        r.ok = false
+        return .None
+    }
+    let v = r.data[r.pos]
+    r.pos = r.pos + 1u64
+    .Some(v)
+}
+
+priv fn sh_Reader.sh_bool(mut r: sh_Reader) -> Option<bool> {
+    match r.sh_u8() {
+        .Some(v) => .Some(v != 0u8),
+        .None => .None,
+    }
+}
+
+priv fn sh_Reader.sh_u32(mut r: sh_Reader) -> Option<u32> {
+    if !r.ok || r.pos > r.data.len() || r.data.len() - r.pos < 4u64 {
+        r.ok = false
+        return .None
+    }
+    let v = std.bytes.load_u32_le(r.data, r.pos)
+    r.pos = r.pos + 4u64
+    .Some(v)
+}
+
+priv fn sh_Reader.sh_i32(mut r: sh_Reader) -> Option<i32> {
+    if !r.ok || r.pos > r.data.len() || r.data.len() - r.pos < 4u64 {
+        r.ok = false
+        return .None
+    }
+    let v = std.bytes.load_i32_le(r.data, r.pos)
+    r.pos = r.pos + 4u64
+    .Some(v)
+}
+
+priv fn sh_Reader.sh_u64(mut r: sh_Reader) -> Option<u64> {
+    if !r.ok || r.pos > r.data.len() || r.data.len() - r.pos < 8u64 {
+        r.ok = false
+        return .None
+    }
+    let v = std.bytes.load_u64_le(r.data, r.pos)
+    r.pos = r.pos + 8u64
+    .Some(v)
+}
+
+priv fn sh_Reader.sh_f64(mut r: sh_Reader) -> Option<f64> {
+    match r.sh_u64() {
+        .Some(bits) => .Some(std.f64.from_bits(bits)),
+        .None => .None,
+    }
+}
+
+priv fn sh_Reader.sh_lp(mut r: sh_Reader) -> Option<Vec<u8>> {
+    let .Some(n32) = r.sh_u32() else { return .None }
+    let n = n32.to_u64()
+    if !r.ok || r.pos > r.data.len() || r.data.len() - r.pos < n {
+        r.ok = false
+        return .None
+    }
+    let start = r.pos
+    r.pos = r.pos + n
+    .Some(r.data[start..r.pos].to_vec())
+}
+
+priv fn sh_Reader.sh_lp_str(mut r: sh_Reader) -> Option<str> {
+    let .Some(n32) = r.sh_u32() else { return .None }
+    let n = n32.to_u64()
+    if !r.ok || r.pos > r.data.len() || r.data.len() - r.pos < n {
+        r.ok = false
+        return .None
+    }
+    let start = r.pos
+    let decoded: Result<str, std.Malformed> = try {
+        .Ok(std.text.from_utf8_slice(r.data[start..start + n])?)
+    } catch {
+        e => .Err(e)
+    }
+    match decoded {
+        .Ok(s) => {
+            r.pos = r.pos + n
+            .Some(s)
+        },
+        .Err(_) => {
+            r.ok = false
+            .None
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Opcodes / message kinds
+// ---------------------------------------------------------------------------
+
+priv const sh_JOB_CB_LIST: u32 = 1u32
+priv const sh_JOB_CB_STATUS: u32 = 2u32
+priv const sh_JOB_CB_WAIT: u32 = 3u32
+priv const sh_JOB_CB_CANCEL: u32 = 4u32
+
+priv const sh_REND_CB_CALL: u32 = 1u32
+priv const sh_REND_CB_TICK: u32 = 2u32
+priv const sh_REND_CB_SHUTDOWN: u32 = 3u32
+priv const sh_REND_MODE_ENSURE_SEND: u8 = 0u8
+priv const sh_REND_MODE_SEND_ONLY: u8 = 1u8
+priv const sh_REND_MODE_RECV_ONE: u8 = 2u8
+priv const sh_REND_MODE_KILL_REAP: u8 = 3u8
+priv const sh_REND_MODE_IS_ALIVE: u8 = 4u8
+
+priv const sh_MSG_HEARTBEAT: u8 = 0u8
+priv const sh_MSG_READY: u8 = 1u8
+priv const sh_MSG_STATUS: u8 = 2u8
+priv const sh_MSG_PROGRESS: u8 = 3u8
+priv const sh_MSG_FRAMEPLAN: u8 = 4u8
+priv const sh_MSG_NEEDBASE: u8 = 5u8
+priv const sh_MSG_DONE: u8 = 6u8
+priv const sh_MSG_REJECTED: u8 = 7u8
+priv const sh_MSG_FAILED: u8 = 8u8
+
+priv const sh_CANCEL_POLL_MS: u32 = 20u32
+
+// ---------------------------------------------------------------------------
+// Error helpers
+// ---------------------------------------------------------------------------
+
+priv fn sh_err_code_from_str(raw: str) -> ba_protocol.ErrorCode {
+    match ba_protocol.ErrorCode.parse(raw) {
+        .Some(c) => c,
+        .None => {
+            let low = std.text.ascii_lower_str(raw)
+            if low == "auth_error" || low == "autherror" {
+                .AuthError
+            } else if low == "parse_error" || low == "parseerror" {
+                .ParseError
+            } else if low == "unknown_command" || low == "unknowncommand" {
+                .UnknownCommand
+            } else if low == "validation_error" || low == "validationerror" {
+                .ValidationError
+            } else if low == "not_found" || low == "notfound" {
+                .NotFound
+            } else if low == "invalid_state" || low == "invalidstate" {
+                .InvalidState
+            } else if low == "driver_unsafe" || low == "driverunsafe" {
+                .DriverUnsafe
+            } else if low == "blender_error" || low == "blendererror" {
+                .BlenderError
+            } else if low == "job_cancelled" || low == "jobcancelled" || low == "cancelled" || low == "canceled" {
+                .JobCancelled
+            } else if low == "session_stopping" || low == "sessionstopping" {
+                .SessionStopping
+            } else if low == "session_capacity" || low == "sessioncapacity" {
+                .SessionCapacity
+            } else if low == "timeout" {
+                .Timeout
+            } else if low == "script_error" || low == "scripterror" {
+                .ScriptError
+            } else {
+                .InternalError
+            }
+        },
+    }
+}
+
+priv struct sh_ErrBody {
+    code: str
+    message: str
+    hint: Option<str>
+    details: Option<std.json.Value>
+}
+
+priv fn sh_parse_err_body(v: std.json.Value) -> sh_ErrBody {
+    if !v.is_object() {
+        return sh_ErrBody { code: "INTERNAL_ERROR".clone(), message: "malformed renderer error body".clone(), hint: .None, details: .None }
+    }
+    let code = match ba_core.j_get_str(v.clone(), "code") {
+        .Some(s) => s,
+        .None => "INTERNAL_ERROR".clone(),
+    }
+    let message = match ba_core.j_get_str(v.clone(), "message") {
+        .Some(s) => s,
+        .None => "".clone(),
+    }
+    let hint: Option<str> = match ba_core.j_get(v.clone(), "fix_hint") {
+        .Some(h) => {
+            if h.is_null() {
+                .None
+            } else {
+                match h.as_str() {
+                    .Some(s) => .Some(s),
+                    .None => .None,
+                }
+            }
+        },
+        .None => .None,
+    }
+    let details: Option<std.json.Value> = match ba_core.j_get(v, "details") {
+        .Some(d) => {
+            if d.is_null() {
+                .None
+            } else {
+                .Some(d)
+            }
+        },
+        .None => .None,
+    }
+    sh_ErrBody { code: code, message: message, hint: hint, details: details }
+}
+
+priv fn sh_err_body_to_command(e: sh_ErrBody) -> ba_protocol.CommandError {
+    let err = ba_protocol.CommandError {
+        code: sh_err_code_from_str(e.code.clone()),
+        message: e.message.clone(),
+        fix_hint: e.hint.clone(),
+        details: e.details.clone(),
+    }
+    err
+}
+
+priv fn sh_error_from_bsl(out: [u8], fallback: str) -> ba_protocol.CommandError {
+    let items = ba_host.decode_bsl(out)
+    if !items.is_empty() {
+        let code = sh_err_code_from_str(items[0].clone())
+        let msg = if items.len() > 1u64 { items[1].clone() } else { fallback }
+        let err = ba_protocol.CommandError.new(code, msg)
+        if items.len() > 2u64 && items[2].len() > 0u64 {
+            return err.with_hint(items[2].clone())
+        }
+        return err
+    }
+    let msg = if out.is_empty() {
+        fallback
+    } else {
+        std.text.from_utf8_lossy(out)
+    }
+    ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, msg)
+}
+
+priv fn sh_error_from_body(v: std.json.Value) -> ba_protocol.CommandError {
+    sh_err_body_to_command(sh_parse_err_body(v))
+}
+
+priv fn sh_parse_error_blob(raw: [u8]) -> Option<std.json.Value> {
+    if raw.is_empty() {
+        return .None
+    }
+    match ba_core.j_parse_bytes(raw) {
+        .Ok(v) => return .Some(v),
+        .Err(_) => {}
+    }
+    let items = ba_host.decode_bsl(raw)
+    if !items.is_empty() {
+        let code = if items.len() > 0u64 { items[0].clone() } else { "INTERNAL_ERROR".clone() }
+        let msg = if items.len() > 1u64 { items[1].clone() } else { "".clone() }
+        let hint: Option<str> = if items.len() > 2u64 && items[2].len() > 0u64 {
+            .Some(items[2].clone())
+        } else {
+            .None
+        }
+        let err = ba_protocol.CommandError.new(sh_err_code_from_str(code), msg)
+        let with_hint = match hint {
+            .Some(h) => err.with_hint(h),
+            .None => err,
+        }
+        return .Some(ba_protocol.ErrorBody.to_json_value(ba_protocol.CommandError.to_body(with_hint)))
+    }
+    let text = std.text.from_utf8_lossy(raw)
+    let err = ba_protocol.CommandError.new(ba_protocol.ErrorCode.JobCancelled, text)
+    .Some(ba_protocol.ErrorBody.to_json_value(ba_protocol.CommandError.to_body(err)))
+}
+
+// ---------------------------------------------------------------------------
+// JobService callback bridge
+// ---------------------------------------------------------------------------
+
+priv fn sh_job_cb_addr() -> u64 needs { HostOs } {
+    HostOs.atomic_get(ba_host.ATOMIC_JOB_CB)
+}
+
+priv fn sh_hook_ctx() -> u64 needs { HostOs } {
+    HostOs.atomic_get(ba_host.ATOMIC_HOOK_CTX)
+}
+
+priv fn sh_call_job_cb(op: u32, data: [u8]) -> (i32, Vec<u8>) needs { HostOs } {
+    let cb = sh_job_cb_addr()
+    if cb == 0u64 {
+        return (-1i32, Vec.new<u8>())
+    }
+    let tramp = HostOs.job_tramp_addr()
+    ba_host.call_hook(tramp, sh_hook_ctx(), op, data)
+}
+
+priv fn sh_decode_job_view(mut r: sh_Reader) -> Result<ba_commands.svc.types.JobInfo, str> {
+    let .Some(id) = r.sh_lp_str() else { return .Err("truncated job view: id") }
+    let .Some(raw_name) = r.sh_lp_str() else { return .Err("truncated job view: name") }
+    let .Some(raw_cmd) = r.sh_lp_str() else { return .Err("truncated job view: cmd") }
+    let .Some(kind_u8) = r.sh_u8() else { return .Err("truncated job view: kind") }
+    let .Some(state_u8) = r.sh_u8() else { return .Err("truncated job view: state") }
+    let .Some(has_qpos) = r.sh_bool() else { return .Err("truncated job view: has_queue_pos") }
+    let .Some(queue_pos) = r.sh_u64() else { return .Err("truncated job view: queue_pos") }
+    let .Some(progress_f64) = r.sh_f64() else { return .Err("truncated job view: progress") }
+    let .Some(frames_done) = r.sh_i32() else { return .Err("truncated job view: frames_done") }
+    let .Some(total_frames) = r.sh_i32() else { return .Err("truncated job view: total_frames") }
+    let .Some(last_frame) = r.sh_i32() else { return .Err("truncated job view: last_frame") }
+    let .Some(stage) = r.sh_lp_str() else { return .Err("truncated job view: stage") }
+    let .Some(cancel_requested) = r.sh_bool() else { return .Err("truncated job view: cancel_requested") }
+    let .Some(session_id) = r.sh_lp_str() else { return .Err("truncated job view: session_id") }
+    let .Some(created_ms) = r.sh_u64() else { return .Err("truncated job view: created_ms") }
+    let .Some(started_ms) = r.sh_u64() else { return .Err("truncated job view: started_ms") }
+    let .Some(finished_ms) = r.sh_u64() else { return .Err("truncated job view: finished_ms") }
+    let .Some(raw_params) = r.sh_lp() else { return .Err("truncated job view: params") }
+    let .Some(raw_result) = r.sh_lp() else { return .Err("truncated job view: result") }
+    let .Some(raw_error) = r.sh_lp() else { return .Err("truncated job view: error") }
+    let state_str = if state_u8 == 0u8 {
+        "queued".clone()
+    } else if state_u8 == 1u8 {
+        "running".clone()
+    } else if state_u8 == 2u8 {
+        "succeeded".clone()
+    } else if state_u8 == 3u8 {
+        "failed".clone()
+    } else if state_u8 == 4u8 {
+        "cancelled".clone()
+    } else {
+        "failed".clone()
+    }
+    let kind_str = if kind_u8 == 1u8 { "selftest".clone() } else { "command".clone() }
+    let name = if raw_name.len() == 0u64 { raw_cmd.clone() } else { raw_name }
+    let done: u64 = if frames_done > 0i32 { frames_done.to_u64() } else { 0u64 }
+    let total: u64 = if total_frames > 0i32 { total_frames.to_u64() } else { 0u64 }
+    let progress = ba_commands.svc.types.JobProgress {
+        stage: stage.clone(),
+        frame: last_frame,
+        frames_done: frames_done,
+        total_frames: total_frames,
+        done: done,
+        total: total,
+        progress: progress_f64.to_f32(),
+    }
+    let params_val = if raw_params.is_empty() {
+        ba_core.j_obj_empty()
+    } else {
+        match ba_core.j_parse_bytes(raw_params.view_of()) {
+            .Ok(v) => v,
+            .Err(_) => ba_core.j_obj_empty(),
+        }
+    }
+    let result_opt: Option<std.json.Value> = if raw_result.is_empty() {
+        .None
+    } else {
+        match ba_core.j_parse_bytes(raw_result.view_of()) {
+            .Ok(v) => .Some(v),
+            .Err(_) => .Some(std.json.Value.Null),
+        }
+    }
+    let err_body = sh_parse_error_blob(raw_error.view_of())
+    let err_msg: Option<str> = match err_body.clone() {
+        .Some(v) => match ba_core.j_get_str(v, "message") {
+            .Some(m) => .Some(m),
+            .None => .Some("".clone()),
+        },
+        .None => .None,
+    }
+    let qpos_opt: Option<u64> = if has_qpos { .Some(queue_pos) } else { .None }
+    .Ok(ba_commands.svc.types.JobInfo {
+        id: id,
+        name: name,
+        cmd: raw_cmd,
+        state: state_str,
+        progress: progress,
+        created_at_ms: created_ms,
+        started_at_ms: started_ms,
+        finished_at_ms: finished_ms,
+        error: err_msg,
+        kind: kind_str,
+        session_id: session_id,
+        cancel_requested: cancel_requested,
+        queue_position: qpos_opt,
+        params: .Some(params_val),
+        result: result_opt,
+        error_body: err_body,
+    })
+}
+
+priv fn sh_decode_job_list(out: [u8]) -> Result<Vec<ba_commands.svc.types.JobInfo>, ba_protocol.CommandError> {
+    let r = sh_Reader.sh_new(out)
+    let .Some(matched) = r.sh_u64() else { return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, "malformed job.list reply".clone())) }
+    let .Some(total) = r.sh_u64() else { return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, "malformed job.list reply".clone())) }
+    let .Some(queued) = r.sh_u64() else { return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, "malformed job.list reply".clone())) }
+    let .Some(running) = r.sh_u64() else { return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, "malformed job.list reply".clone())) }
+    let .Some(count32) = r.sh_u32() else { return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, "malformed job.list reply".clone())) }
+    let _ = matched
+    let _ = total
+    let _ = queued
+    let _ = running
+    let count = count32.to_u64()
+    let jobs = Vec.new<ba_commands.svc.types.JobInfo>()
+    let i: u64 = 0u64
+    while i < count {
+        match sh_decode_job_view(mut r) {
+            .Ok(info) => jobs.push(move info),
+            .Err(msg) => return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, msg)),
+        }
+        i = i + 1u64
+    }
+    .Ok(jobs)
+}
+
+priv fn sh_job_list(status_filter: Option<str>) -> Result<Vec<ba_commands.svc.types.JobInfo>, ba_protocol.CommandError> needs { HostOs } {
+    if sh_job_cb_addr() == 0u64 {
+        return .Ok(Vec.new<ba_commands.svc.types.JobInfo>())
+    }
+    let has_states = false
+    let states_bytes = Vec.new<u8>()
+    match status_filter {
+        .Some(s) => {
+            if s.len() > 0u64 {
+                has_states = true
+                let list = Vec.new<str>()
+                list.push(s.clone())
+                states_bytes = ba_host.encode_bsl(list)
+            }
+        },
+        .None => {}
+    }
+    let req = Vec.new<u8>()
+    req.push_byte(if has_states { 1u8 } else { 0u8 })
+    ba_host.push_lp(mut req, states_bytes.view_of())
+    req.push_byte(0u8)
+    ba_host.push_lp_str(mut req, "".clone())
+    req.push_byte(0u8)
+    req.push_u64_le(0u64)
+    let pair = sh_call_job_cb(sh_JOB_CB_LIST, req.view_of())
+    if pair.0 != 0i32 {
+        return .Err(sh_error_from_bsl(pair.1.view_of(), "job.list callback failed".clone()))
+    }
+    sh_decode_job_list(pair.1.view_of())
+}
+
+priv fn sh_job_status(job_id: str) -> Result<Option<ba_commands.svc.types.JobInfo>, ba_protocol.CommandError> needs { HostOs } {
+    if sh_job_cb_addr() == 0u64 {
+        return .Ok(.None)
+    }
+    let raw = std.bytes.of_str(job_id)
+    let pair = sh_call_job_cb(sh_JOB_CB_STATUS, raw.view_of())
+    if pair.0 != 0i32 {
+        return .Err(sh_error_from_bsl(pair.1.view_of(), "job.status callback failed".clone()))
+    }
+    let r = sh_Reader.sh_new(pair.1.view_of())
+    match sh_decode_job_view(mut r) {
+        .Ok(info) => .Ok(.Some(info)),
+        .Err(msg) => .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, msg)),
+    }
+}
+
+priv fn sh_job_wait(job_id: str, timeout_ms: Option<u64>) -> Result<Option<ba_commands.svc.types.JobInfo>, ba_protocol.CommandError> needs { HostOs } {
+    if sh_job_cb_addr() == 0u64 {
+        return .Ok(.None)
+    }
+    let ms = match timeout_ms {
+        .Some(v) => v,
+        .None => 18446744073709551615u64,
+    }
+    let req = Vec.new<u8>()
+    req.push_u64_le(ms)
+    ba_host.push_lp_str(mut req, job_id)
+    let pair = sh_call_job_cb(sh_JOB_CB_WAIT, req.view_of())
+    if pair.0 != 0i32 {
+        return .Err(sh_error_from_bsl(pair.1.view_of(), "job.wait callback failed".clone()))
+    }
+    let r = sh_Reader.sh_new(pair.1.view_of())
+    let .Some(_timed_out) = r.sh_u8() else {
+        return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, "truncated job.wait reply".clone()))
+    }
+    match sh_decode_job_view(mut r) {
+        .Ok(info) => .Ok(.Some(info)),
+        .Err(msg) => .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, msg)),
+    }
+}
+
+priv fn sh_job_cancel(job_id: str) -> Result<bool, ba_protocol.CommandError> needs { HostOs } {
+    if sh_job_cb_addr() == 0u64 {
+        return .Ok(false)
+    }
+    let raw = std.bytes.of_str(job_id)
+    let pair = sh_call_job_cb(sh_JOB_CB_CANCEL, raw.view_of())
+    if pair.0 != 0i32 {
+        return .Err(sh_error_from_bsl(pair.1.view_of(), "job.cancel callback failed".clone()))
+    }
+    let r = sh_Reader.sh_new(pair.1.view_of())
+    let .Some(cancelled) = r.sh_u8() else {
+        return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, "truncated job.cancel reply".clone()))
+    }
+    let .Some(_state) = r.sh_lp_str() else {
+        return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, "truncated job.cancel state".clone()))
+    }
+    .Ok(cancelled != 0u8)
+}
+
+priv fn sh_cancel_u8_at(ptr: u64) -> bool needs { HostOs } {
+    if ptr == 0u64 {
+        return false
+    }
+    HostOs.read_cancel_u8(ptr) != 0u32
+}
+
+priv fn sh_job_is_cancelled() -> bool needs { HostOs } {
+    let tls_ptr = HostOs.tls_get(ba_host.TLS_CANCEL_PTR)
+    if tls_ptr != 0u64 && sh_cancel_u8_at(tls_ptr) {
+        return true
+    }
+    let active_ptr = HostOs.atomic_get(ba_host.ATOMIC_ACTIVE_CANCEL_PTR)
+    if active_ptr != 0u64 && sh_cancel_u8_at(active_ptr) {
+        return true
+    }
+    HostOs.atomic_get(ba_host.ATOMIC_STOP_ALL_SEQ) != 0u64
+}
+
+priv fn sh_emit_progress(p: ba_commands.svc.types.JobProgress) needs { HostOs, std.sys.Clock } {
+    let tramp = HostOs.progress_tramp_addr()
+    if tramp == 0u64 {
+        return
+    }
+    let prev_seq = HostOs.tls_get(ba_host.TLS_PROGRESS_SEQ)
+    let seq = std.u64.wrapping_add(prev_seq, 1u64)
+    let wall = std.sys.Clock.wall()
+    let ts_ms: u64 = if wall.ns > 0i64 {
+        wall.ns.to_u64() / 1000000u64
+    } else {
+        std.sys.Clock.now() / 1000000u64
+    }
+    let pf = p.progress.to_f64()
+    let bits = std.f64.to_bits(pf)
+    let ev = ba_protocol.ProgressEvent {
+        job_id: "".clone(),
+        frame: p.frame,
+        frames_done: p.frames_done,
+        total_frames: p.total_frames,
+        progress: pf,
+        stage: p.stage.clone(),
+    }
+    let raw_ev = std.json.encode(ba_protocol.ProgressEvent.to_json_value(ev))
+    let raw_ev_bytes = std.bytes.of_str(raw_ev)
+    let out = Vec.with_capacity<u8>(64u64 + p.stage.len() + raw_ev_bytes.len())
+    out.push_u64_le(seq)
+    out.push_u64_le(ts_ms)
+    out.push_u64_le(bits)
+    out.push_byte(1u8)
+    ba_host.push_lp_str(mut out, p.stage.clone())
+    ba_host.push_lp_str(mut out, "".clone())
+    ba_host.push_lp(mut out, raw_ev_bytes.view_of())
+    out.push_u32_le(p.frame.to_u32())
+    out.push_u32_le(p.frames_done.to_u32())
+    out.push_u32_le(p.total_frames.to_u32())
+    let ctx_tls = HostOs.tls_get(ba_host.TLS_PROGRESS_CTX)
+    let ctx = if ctx_tls != 0u64 { ctx_tls } else { HostOs.atomic_get(ba_host.ATOMIC_ACTIVE_PROGRESS_CTX) }
+    HostOs.call_progress(tramp, ctx, out.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Hook installation, cancellation, engine state, Cycles env, perf ring
+// ---------------------------------------------------------------------------
+
+pub fn install_hooks(job_cb: u64, render_cb: u64, ctx: u64) needs { HostOs } {
+    let job_tramp = HostOs.job_tramp_addr()
+    let render_tramp = HostOs.render_tramp_addr()
+    let job_is_tramp = job_cb != 0u64 && job_cb == job_tramp
+    let render_is_tramp = render_cb != 0u64 && render_cb == render_tramp
+    if render_cb == 0u64 && HostOs.atomic_get(ba_host.ATOMIC_RENDER_CB) != 0u64 {
+        match ba_host.slot_take<sh_RenderState>(ba_host.SLOT_RENDER_EXEC) {
+            .Some(st) => {
+                sh_retire_impl(mut st)
+            },
+            .None => {}
+        }
+    }
+    if !job_is_tramp {
+        HostOs.set_job_cb(job_cb)
+    }
+    if !render_is_tramp {
+        HostOs.set_render_cb(render_cb)
+    }
+    let _ = HostOs.atomic_set(ba_host.ATOMIC_HOOK_CTX, ctx)
+    if HostOs.atomic_get(ba_host.ATOMIC_LAST_WORK_NS) == 0u64 {
+        let _ = HostOs.atomic_set(ba_host.ATOMIC_LAST_WORK_NS, HostOs.monotonic_ns())
+    }
+}
+
+pub fn install_cp_hook(cp_cb: u64, ctx: u64) needs { ba_core.CoreOs } {
+    ba_core.engine_abi.cp_install(cp_cb, ctx)
+}
+
+pub fn cancel_render(stop_all: bool) needs { HostOs } {
+    if stop_all {
+        let prev = HostOs.atomic_get(ba_host.ATOMIC_STOP_ALL_SEQ)
+        let _ = HostOs.atomic_set(ba_host.ATOMIC_STOP_ALL_SEQ, std.u64.wrapping_add(prev, 1u64))
+    }
+    if HostOs.atomic_get(ba_host.ATOMIC_ENGINE_READY) != 0u64 {
+        let prev2 = HostOs.atomic_get(ba_host.ATOMIC_RENDER_CANCEL_SEQ)
+        let _ = HostOs.atomic_set(ba_host.ATOMIC_RENDER_CANCEL_SEQ, std.u64.wrapping_add(prev2, 1u64))
+    }
+}
+
+pub fn set_engine_ready(ready: bool) needs { HostOs } {
+    let v: u64 = if ready { 1u64 } else { 0u64 }
+    let _ = HostOs.atomic_set(ba_host.ATOMIC_ENGINE_READY, v)
+    if ready && HostOs.atomic_get(ba_host.ATOMIC_LAST_WORK_NS) == 0u64 {
+        let _ = HostOs.atomic_set(ba_host.ATOMIC_LAST_WORK_NS, HostOs.monotonic_ns())
+    }
+}
+
+pub fn mark_work() needs { HostOs } {
+    let _ = HostOs.atomic_set(ba_host.ATOMIC_LAST_WORK_NS, HostOs.monotonic_ns())
+}
+
+pub fn work_idle_ms() -> u64 needs { HostOs } {
+    let now = HostOs.monotonic_ns()
+    let last = HostOs.atomic_get(ba_host.ATOMIC_LAST_WORK_NS)
+    if last == 0u64 || now <= last {
+        return 0u64
+    }
+    (now - last) / 1000000u64
+}
+
+pub fn cli_engine_init() -> Result<(), str> needs { HostOs, ba_core.CoreOs } {
+    if HostOs.atomic_get(ba_host.ATOMIC_LAST_WORK_NS) == 0u64 {
+        let _ = HostOs.atomic_set(ba_host.ATOMIC_LAST_WORK_NS, HostOs.monotonic_ns())
+    }
+    match ba_core.dom.gpu_gate.install() {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(e.message.clone()),
+    }
+}
+
+// --- Cycles runtime discovery (matches ba-host-bridge support.rs cycles_runtime) ---
+
+priv fn sh_cycles_exe_name() -> str {
+    if std.os.windows() {
+        "ba-cycles-worker.exe"
+    } else {
+        "ba-cycles-worker"
+    }
+}
+
+priv fn sh_cycles_blood_name() -> str {
+    if std.os.windows() {
+        "ba-blood-cycles-worker.exe"
+    } else {
+        "ba-blood-cycles-worker"
+    }
+}
+
+priv fn sh_is_blood_worker_selector(value: str) -> bool {
+    let trimmed = std.text.trim(value)
+    std.text.eq_ignore_ascii_case(trimmed.clone(), "blood")
+        || std.text.eq_ignore_ascii_case(trimmed, "blood-cycles")
+}
+
+priv fn sh_is_env_truthy(value: str) -> bool {
+    let trimmed = std.text.trim(value)
+    std.text.eq_ignore_ascii_case(trimmed.clone(), "1")
+        || std.text.eq_ignore_ascii_case(trimmed.clone(), "true")
+        || std.text.eq_ignore_ascii_case(trimmed.clone(), "yes")
+        || std.text.eq_ignore_ascii_case(trimmed, "on")
+}
+
+priv fn sh_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    match ba_core.fs_exists(path) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn sh_file_is_file(path: str) -> bool needs { std.sys.Fs } {
+    match ba_core.fs_is_file(path) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn sh_canonicalize(path: str) -> Option<str> needs { HostOs } {
+    ba_host.canonicalize(path)
+}
+
+priv fn sh_is_executable(path: str) -> bool needs { HostOs } {
+    ba_host.is_executable(path)
+}
+
+priv fn sh_current_exe() -> Option<str> needs { HostOs } {
+    ba_host.current_exe()
+}
+
+priv fn sh_home_cycles_dir() -> Option<str> needs { std.sys.Env } {
+    let home_opt: Option<str> = match std.sys.Env.var("HOME") {
+        .Some(h) => .Some(h),
+        .None => std.sys.Env.var("USERPROFILE"),
+    }
+    match home_opt {
+        .Some(home) => {
+            if home.len() == 0u64 {
+                return .None
+            }
+            let a = ba_core.path_join(home, ".local")
+            let b = ba_core.path_join(a, "share")
+            let c = ba_core.path_join(b, "baku")
+            let d = ba_core.path_join(c, "current")
+            let e = ba_core.path_join(d, "lib")
+            let f = ba_core.path_join(e, "cycles")
+            .Some(f)
+        },
+        .None => .None,
+    }
+}
+
+priv fn sh_find_worker_on_path(path_var: Option<str>, name: str) -> Option<str> needs { HostOs } {
+    match path_var {
+        .Some(raw) => {
+            let dirs = ba_core.path_split_paths(raw)
+            let i: u64 = 0u64
+            while i < dirs.len() {
+                let dir = dirs[i].clone()
+                let candidate = if dir.len() == 0u64 {
+                    name.clone()
+                } else {
+                    ba_core.path_join(dir, name.clone())
+                }
+                if sh_is_executable(candidate.clone()) {
+                    return .Some(candidate)
+                }
+                i = i + 1u64
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn sh_find_worker_on_path_env(name: str) -> Option<str> needs { HostOs, std.sys.Env } {
+    match std.sys.Env.var("PATH") {
+        .Some(raw) => sh_find_worker_on_path(.Some(raw), name),
+        .None => .None,
+    }
+}
+
+priv fn sh_validate_worker_path(worker: str) -> Option<str> needs { HostOs } {
+    match sh_canonicalize(worker) {
+        .Some(resolved) => {
+            if sh_is_executable(resolved.clone()) {
+                .Some(resolved)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn sh_ocio_config_in_dir(dir: str) -> Option<(str, str)> needs { HostOs, std.sys.Fs } {
+    let cm = ba_core.path_join(dir.clone(), "colormanagement")
+    let ocio = ba_core.path_join(cm, "config.ocio")
+    if !sh_file_is_file(ocio.clone()) {
+        return .None
+    }
+    let dir_canon = match sh_canonicalize(dir.clone()) {
+        .Some(c) => c,
+        .None => dir,
+    }
+    let ocio_canon = match sh_canonicalize(ocio.clone()) {
+        .Some(c) => c,
+        .None => ocio,
+    }
+    .Some((move dir_canon, move ocio_canon))
+}
+
+priv fn sh_is_cycles_runtime_dir(dir: str) -> bool needs { HostOs, std.sys.Fs } {
+    let worker = ba_core.path_join(dir.clone(), sh_cycles_exe_name())
+    let cm = ba_core.path_join(dir, "colormanagement")
+    let ocio = ba_core.path_join(cm, "config.ocio")
+    sh_file_is_file(ocio) && sh_is_executable(worker)
+}
+
+priv fn sh_bundled_cycles_dirs() -> Vec<str> needs { HostOs } {
+    let dirs = Vec.new<str>()
+    match sh_current_exe() {
+        .Some(exe_raw) => {
+            let exe = match sh_canonicalize(exe_raw.clone()) {
+                .Some(c) => c,
+                .None => exe_raw,
+            }
+            match ba_core.path_parent(exe) {
+                .Some(exe_dir) => {
+                    match ba_core.path_parent(exe_dir.clone()) {
+                        .Some(prefix) => {
+                            let lib = ba_core.path_join(prefix, "lib")
+                            let lib_cycles = ba_core.path_join(lib, "cycles")
+                            dirs.push(lib_cycles)
+                        },
+                        .None => {}
+                    }
+                    dirs.push(exe_dir)
+                },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    dirs
+}
+
+priv fn sh_discovery_candidates() -> Vec<str> needs { HostOs, std.sys.Env } {
+    let name = sh_cycles_exe_name()
+    let roots = Vec.new<str>()
+    match sh_current_exe() {
+        .Some(exe_raw) => {
+            let exe = match sh_canonicalize(exe_raw.clone()) {
+                .Some(c) => c,
+                .None => exe_raw,
+            }
+            let mut_cur: Option<str> = ba_core.path_parent(exe)
+            let mut_k: u64 = 0u64
+            let mut_stop = false
+            while mut_k < 6u64 && !mut_stop {
+                match mut_cur {
+                    .Some(dir) => {
+                        let d = dir.clone()
+                        roots.push(d.clone())
+                        mut_cur = ba_core.path_parent(d)
+                    },
+                    .None => {
+                        mut_stop = true
+                    },
+                }
+                mut_k = mut_k + 1u64
+            }
+        },
+        .None => {}
+    }
+    match sh_home_cycles_dir() {
+        .Some(home_cycles) => roots.push(home_cycles),
+        .None => {}
+    }
+    match sh_canonicalize(".") {
+        .Some(cwd) => roots.push(cwd),
+        .None => {}
+    }
+    let suffixes = Vec.with_capacity<str>(6u64)
+    suffixes.push(name.clone())
+    let lc = ba_core.path_join("lib", "cycles")
+    suffixes.push(ba_core.path_join(lc, name.clone()))
+    let cyc = ba_core.path_join("cycles", name.clone())
+    suffixes.push(cyc)
+    let b1 = ba_core.path_join("build", "ba-cycles-worker")
+    let b2 = ba_core.path_join(b1, "package")
+    suffixes.push(ba_core.path_join(b2, name.clone()))
+    let tr = ba_core.path_join("target", "release")
+    suffixes.push(ba_core.path_join(tr, name.clone()))
+    let td = ba_core.path_join("target", "debug")
+    suffixes.push(ba_core.path_join(td, name.clone()))
+    let candidates = Vec.new<str>()
+    let ri: u64 = 0u64
+    while ri < roots.len() {
+        let root = roots[ri].clone()
+        let si: u64 = 0u64
+        while si < suffixes.len() {
+            let suffix = suffixes[si].clone()
+            let candidate = ba_core.path_join(root.clone(), suffix)
+            if !candidates.contains(candidate.clone()) {
+                candidates.push(candidate)
+            }
+            si = si + 1u64
+        }
+        ri = ri + 1u64
+    }
+    candidates
+}
+
+priv fn sh_with_exe_bundled_dirs(bundled: Vec<str>) -> Vec<str> needs { HostOs, std.sys.Env } {
+    let dirs = bundled.clone()
+    match sh_current_exe() {
+        .Some(exe_raw) => {
+            let exe = match sh_canonicalize(exe_raw.clone()) {
+                .Some(c) => c,
+                .None => exe_raw,
+            }
+            match ba_core.path_parent(exe) {
+                .Some(bin_dir) => {
+                    match ba_core.path_parent(bin_dir.clone()) {
+                        .Some(prefix) => {
+                            let lib = ba_core.path_join(prefix, "lib")
+                            let lib_cycles = ba_core.path_join(lib, "cycles")
+                            if !dirs.contains(lib_cycles.clone()) {
+                                dirs.push(lib_cycles)
+                            }
+                        },
+                        .None => {}
+                    }
+                    if !dirs.contains(bin_dir.clone()) {
+                        dirs.push(bin_dir)
+                    }
+                },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    match sh_home_cycles_dir() {
+        .Some(home_cycles) => {
+            if !dirs.contains(home_cycles.clone()) {
+                dirs.push(home_cycles)
+            }
+        },
+        .None => {}
+    }
+    dirs
+}
+
+priv fn sh_discover_installed_worker(bundled: Vec<str>) -> Result<str, str> needs { HostOs, std.sys.Env, std.sys.Fs } {
+    let dirs = sh_with_exe_bundled_dirs(bundled)
+    let candidates = sh_discovery_candidates()
+    let name = sh_cycles_exe_name()
+    let bi: u64 = 0u64
+    while bi < dirs.len() {
+        let dir = dirs[bi].clone()
+        let candidate = ba_core.path_join(dir, name.clone())
+        if sh_is_executable(candidate.clone()) {
+            return .Ok(candidate)
+        }
+        bi = bi + 1u64
+    }
+    match sh_find_worker_on_path_env(name.clone()) {
+        .Some(found) => return .Ok(found),
+        .None => {}
+    }
+    let ci: u64 = 0u64
+    while ci < candidates.len() {
+        let candidate = candidates[ci].clone()
+        if sh_is_executable(candidate.clone()) {
+            return .Ok(candidate)
+        }
+        ci = ci + 1u64
+    }
+    .Err("ba-cycles-worker not found; set BA_CYCLES_WORKER or configure its path".clone())
+}
+
+priv fn sh_resolve_ocio_fallback(bundled: Vec<str>) -> Option<(str, str)> needs { HostOs, std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("OCIO") {
+        .Some(value) => {
+            if value.len() != 0u64 {
+                match sh_canonicalize(value.clone()) {
+                    .Some(ocio_canon) => {
+                        if sh_file_is_file(ocio_canon.clone()) {
+                            match ba_core.path_parent(ocio_canon.clone()) {
+                                .Some(parent) => {
+                                    let runtime_dir: Option<str> = match ba_core.path_file_name(parent.clone()) {
+                                        .Some(name) => {
+                                            if name == "colormanagement" {
+                                                ba_core.path_parent(parent.clone())
+                                            } else {
+                                                .Some(parent.clone())
+                                            }
+                                        },
+                                        .None => .Some(parent.clone()),
+                                    }
+                                    match runtime_dir {
+                                        .Some(rd) => return .Some((move rd, move ocio_canon)),
+                                        .None => return .None,
+                                    }
+                                },
+                                .None => return .None,
+                            }
+                        }
+                    },
+                    .None => {}
+                }
+            }
+        },
+        .None => {}
+    }
+    let bi: u64 = 0u64
+    while bi < bundled.len() {
+        let dir = bundled[bi].clone()
+        match sh_ocio_config_in_dir(dir) {
+            .Some(found) => return .Some(found),
+            .None => {}
+        }
+        bi = bi + 1u64
+    }
+    match sh_discover_installed_worker(bundled) {
+        .Ok(installed_worker) => {
+            match sh_canonicalize(installed_worker) {
+                .Some(resolved) => {
+                    match ba_core.path_parent(resolved) {
+                        .Some(parent) => {
+                            match sh_ocio_config_in_dir(parent) {
+                                .Some(found) => return .Some(found),
+                                .None => {}
+                            }
+                        },
+                        .None => {}
+                    }
+                },
+                .None => {}
+            }
+        },
+        .Err(_) => {}
+    }
+    match sh_home_cycles_dir() {
+        .Some(home_dir) => return sh_ocio_config_in_dir(home_dir),
+        .None => {}
+    }
+    .None
+}
+
+priv fn sh_sibling_blood_worker(worker: str) -> Option<str> needs { HostOs } {
+    let blood_name = sh_cycles_blood_name()
+    match ba_core.path_parent(worker.clone()) {
+        .Some(parent) => {
+            let candidate = ba_core.path_join(parent, blood_name.clone())
+            match sh_validate_worker_path(candidate) {
+                .Some(found) => return .Some(found),
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    let canon = match sh_canonicalize(worker) {
+        .Some(c) => c,
+        .None => worker,
+    }
+    match ba_core.path_parent(canon) {
+        .Some(parent) => {
+            let candidate = ba_core.path_join(parent, blood_name)
+            match sh_validate_worker_path(candidate) {
+                .Some(found) => return .Some(found),
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    .None
+}
+
+priv fn sh_resolve_blood_runtime(bundled: Vec<str>, requested_by: str) -> Result<(str, str), str> needs { HostOs, std.sys.Env, std.sys.Fs } {
+    let blood_name = sh_cycles_blood_name()
+    let found_worker: Option<str> = .None
+    let bi: u64 = 0u64
+    while bi < bundled.len() {
+        let dir = bundled[bi].clone()
+        let candidate = ba_core.path_join(dir, blood_name.clone())
+        match sh_validate_worker_path(candidate) {
+            .Some(found) => {
+                found_worker = .Some(found)
+                break
+            },
+            .None => {}
+        }
+        bi = bi + 1u64
+    }
+    if found_worker is .None {
+        match sh_discover_installed_worker(bundled.clone()) {
+            .Ok(stock) => {
+                match sh_sibling_blood_worker(stock) {
+                    .Some(found) => found_worker = .Some(found),
+                    .None => {}
+                }
+            },
+            .Err(_) => {}
+        }
+    }
+    if found_worker is .None {
+        match sh_find_worker_on_path_env(blood_name.clone()) {
+            .Some(on_path) => {
+                match sh_validate_worker_path(on_path) {
+                    .Some(found) => found_worker = .Some(found),
+                    .None => {}
+                }
+            },
+            .None => {}
+        }
+    }
+    if found_worker is .None {
+        match sh_home_cycles_dir() {
+            .Some(home_dir) => {
+                let candidate = ba_core.path_join(home_dir, blood_name.clone())
+                match sh_validate_worker_path(candidate) {
+                    .Some(found) => found_worker = .Some(found),
+                    .None => {}
+                }
+            },
+            .None => {}
+        }
+    }
+    match found_worker {
+        .Some(worker) => {
+            match ba_core.path_parent(worker.clone()) {
+                .Some(parent) => {
+                    match sh_ocio_config_in_dir(parent) {
+                        .Some(found) => return .Ok((worker.clone(), found.1)),
+                        .None => {}
+                    }
+                },
+                .None => {}
+            }
+            match sh_resolve_ocio_fallback(bundled) {
+                .Some(found) => return .Ok((worker, found.1)),
+                .None => return .Err("${requested_by} resolved Blood Cycles worker '${worker}', which has no colocated colormanagement/config.ocio and no fallback OCIO config was found (set OCIO or install lib/cycles/colormanagement/config.ocio)"),
+            }
+        },
+        .None => {
+            .Err("${requested_by} requested the Blood Cycles worker, but ${blood_name} was not found or is not executable in the discovered lib/cycles directory (install a Baku release with ${blood_name} or set BA_CYCLES_WORKER=/path/to/${blood_name})")
+        },
+    }
+}
+
+priv fn sh_single_component(path: str) -> bool {
+    if ba_core.path_is_abs(path.clone()) {
+        return false
+    }
+    match ba_core.path_parent(path) {
+        .None => true,
+        .Some(_p) => false,
+    }
+}
+
+priv fn sh_cycles_runtime() -> Result<(str, str), str> needs { HostOs, std.sys.Env, std.sys.Fs } {
+    let bundled = sh_bundled_cycles_dirs()
+    let keys: [str; 3] = ["BA_CORE_CYCLES_WORKER", "BA_CYCLES_WORKER", "BA_CCL_WORKER"]
+    for key in keys {
+        match std.sys.Env.var(key.clone()) {
+            .Some(value) => {
+                if value.len() != 0u64 {
+                    if sh_is_blood_worker_selector(value.clone()) {
+                        let requested_by = "${key}='${value}'"
+                        return sh_resolve_blood_runtime(bundled.clone(), requested_by)
+                    }
+                    let raw = value.clone()
+                    let candidate = if sh_single_component(raw.clone()) && !sh_path_exists(raw.clone()) {
+                        match sh_find_worker_on_path_env(raw.clone()) {
+                            .Some(found) => found,
+                            .None => raw.clone(),
+                        }
+                    } else {
+                        raw.clone()
+                    }
+                    let worker = match sh_validate_worker_path(candidate) {
+                        .Some(w) => w,
+                        .None => return .Err("${key} points to '${raw}', which does not exist or is not an executable file"),
+                    }
+                    match ba_core.path_parent(worker.clone()) {
+                        .Some(parent) => {
+                            match sh_ocio_config_in_dir(parent) {
+                                .Some(found) => return .Ok((worker.clone(), found.1)),
+                                .None => {}
+                            }
+                        },
+                        .None => {}
+                    }
+                    match sh_resolve_ocio_fallback(bundled.clone()) {
+                        .Some(found) => return .Ok((worker, found.1)),
+                        .None => return .Err("${key} points to '${raw}', which has no colocated colormanagement/config.ocio and no fallback OCIO config was found (set OCIO or install lib/cycles/colormanagement/config.ocio)"),
+                    }
+                }
+            },
+            .None => {}
+        }
+    }
+    let blood_env_var = "BA_BLOOD_CYCLES"
+    match std.sys.Env.var(blood_env_var) {
+        .Some(raw) => {
+            if sh_is_env_truthy(raw) {
+                return sh_resolve_blood_runtime(bundled.clone(), blood_env_var)
+            }
+        },
+        .None => {}
+    }
+    match sh_discover_installed_worker(bundled.clone()) {
+        .Ok(discovered) => {
+            let worker = match sh_validate_worker_path(discovered.clone()) {
+                .Some(w) => w,
+                .None => return .Err("discovered Cycles worker at '${discovered}', which does not exist or is not an executable file"),
+            }
+            match ba_core.path_parent(worker.clone()) {
+                .Some(parent) => {
+                    match sh_ocio_config_in_dir(parent) {
+                        .Some(found) => return .Ok((worker, found.1)),
+                        .None => return .Err("discovered Cycles worker at '${discovered}', but its directory is missing colormanagement/config.ocio"),
+                    }
+                },
+                .None => return .Err("discovered Cycles worker at '${discovered}' has no parent directory"),
+            }
+        },
+        .Err(_) => {}
+    }
+    match sh_home_cycles_dir() {
+        .Some(home_dir) => {
+            if sh_is_cycles_runtime_dir(home_dir.clone()) {
+                let runtime_dir = match sh_canonicalize(home_dir.clone()) {
+                    .Some(c) => c,
+                    .None => home_dir.clone(),
+                }
+                let exe_join = ba_core.path_join(runtime_dir.clone(), sh_cycles_exe_name())
+                let worker = match sh_canonicalize(exe_join.clone()) {
+                    .Some(c) => c,
+                    .None => exe_join,
+                }
+                let cm = ba_core.path_join(runtime_dir, "colormanagement")
+                let ocio = ba_core.path_join(cm, "config.ocio")
+                return .Ok((move worker, move ocio))
+            }
+        },
+        .None => {}
+    }
+    let exe_name = sh_cycles_exe_name()
+    .Err("Cycles runtime directory not found (expected ${exe_name} and colormanagement/config.ocio); set BA_CYCLES_WORKER")
+}
+
+pub fn seed_cycles_env() -> Result<(), str> needs { HostOs, std.sys.Env, std.sys.Fs } {
+    let runtime = match sh_cycles_runtime() {
+        .Ok(pair) => pair,
+        .Err(_) => return .Ok(()),
+    }
+    let worker = runtime.0.clone()
+    let ocio = runtime.1.clone()
+    let keys: [str; 3] = ["BA_CORE_CYCLES_WORKER", "BA_CYCLES_WORKER", "BA_CCL_WORKER"]
+    let active_var: Option<(str, str)> = .None
+    for key in keys {
+        if active_var is .None {
+            match std.sys.Env.var(key.clone()) {
+                .Some(v) => {
+                    if v.len() > 0u64 {
+                        active_var = .Some((key.clone(), v))
+                    }
+                },
+                .None => {}
+            }
+        }
+    }
+    let target_worker_var: Option<str> = match active_var {
+        .None => .Some("BA_CYCLES_WORKER".clone()),
+        .Some(pair) => {
+            if sh_is_blood_worker_selector(pair.1.clone()) {
+                .Some(pair.0)
+            } else {
+                .None
+            }
+        },
+    }
+    let need_ocio = match std.sys.Env.var("OCIO") {
+        .Some(v) => v.len() == 0u64,
+        .None => true,
+    }
+    match target_worker_var {
+        .Some(key) => {
+            match ba_host.setenv(key.clone(), worker.clone()) {
+                .Ok(()) => {}
+                .Err(e) => return .Err(e),
+            }
+        },
+        .None => {}
+    }
+    if need_ocio {
+        match ba_host.setenv("OCIO", ocio) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(())
+}
+
+pub fn perf_ring_config(root: str, session: str) needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let _ = ba_core.perf_ring.global_configure(ba_core.perf_ring.PerfRole.Daemon, root, session)
+}
+
+pub fn perf_ring_flush(trigger: u32) -> Result<str, str> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if trigger > 255u32 {
+        return .Err("unknown perf ring flush trigger ${trigger}")
+    }
+    let trig = match ba_core.perf_ring.FlushTrigger.from_u8(trigger.to_u8()) {
+        .Some(t) => t,
+        .None => return .Err("unknown perf ring flush trigger ${trigger}"),
+    }
+    match ba_core.perf_ring.global_flush(trig) {
+        .Ok(opt) => match opt {
+            .Some(path) => .Ok(path),
+            .None => .Ok("".clone()),
+        },
+        .Err(e) => .Err(e.message.clone()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Render execution callback bridge (renderer.rs CallbackExecutor port)
+// ---------------------------------------------------------------------------
+
+priv struct sh_RenderState {
+    pid: u32
+    working: bool
+    cycles: str
+    runtime: str
+    session: str
+    lock_path: str
+    idle_set: bool
+    idle_secs: u64
+}
+
+priv struct sh_RenderMsg {
+    kind: u8
+    status: std.json.Value
+    value: std.json.Value
+    error: std.json.Value
+    progress: std.json.Value
+    queue: std.json.Value
+}
+
+priv fn sh_parse_u64_opt(raw: str) -> Option<u64> {
+    let parsed: Option<u64> = try {
+        let v = std.text.parse_u64(raw.clone())?
+        Option.Some(v)
+    } catch {
+        _ => Option.None,
+    }
+    parsed
+}
+
+priv fn sh_render_state_new() -> sh_RenderState needs { std.sys.Env, std.sys.Fs } {
+    let root = ba_supervisor.resolve_runtime_root(Option.None)
+    let session = match std.sys.Env.var("BAKU_SESSION") {
+        .Some(s) => {
+            if s.len() > 0u64 { s } else { "default".clone() }
+        },
+        .None => "default".clone(),
+    }
+    let sessions = ba_core.path_join(root.clone(), "sessions")
+    let lock_path = ba_core.path_join(sessions, "${session}.lock")
+    let idle_set = false
+    let idle_secs: u64 = 0u64
+    match std.sys.Env.var("BAKU_IDLE_SHUTDOWN_SECS") {
+        .Some(raw) => {
+            match sh_parse_u64_opt(raw) {
+                .Some(v) => {
+                    idle_set = true
+                    idle_secs = v
+                },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    sh_RenderState {
+        pid: 0u32,
+        working: false,
+        cycles: "AUTO".clone(),
+        runtime: root,
+        session: session,
+        lock_path: lock_path,
+        idle_set: idle_set,
+        idle_secs: idle_secs,
+    }
+}
+
+priv fn sh_render_state_load() -> sh_RenderState needs { HostOs, std.sys.Env, std.sys.Fs } {
+    match ba_host.slot_take<sh_RenderState>(ba_host.SLOT_RENDER_EXEC) {
+        .Some(st) => st,
+        .None => sh_render_state_new(),
+    }
+}
+
+priv fn sh_render_state_store(move st: sh_RenderState) needs { HostOs } {
+    let _ = ba_host.slot_put<sh_RenderState>(ba_host.SLOT_RENDER_EXEC, move st)
+}
+
+priv fn sh_invoke_render(op: u32, data: [u8]) -> (i32, Vec<u8>) needs { HostOs } {
+    let cb = HostOs.atomic_get(ba_host.ATOMIC_RENDER_CB)
+    if cb == 0u64 {
+        return (-1i32, Vec.new<u8>())
+    }
+    let tramp = HostOs.render_tramp_addr()
+    ba_host.call_hook(tramp, sh_hook_ctx(), op, data)
+}
+
+priv fn sh_failure(msg: str) -> ba_protocol.CommandError {
+    ba_protocol.CommandError.new(ba_protocol.ErrorCode.BlenderError, "GPU render worker: ${msg}").with_hint("The authoring scene is intact. Retry the render to start a fresh worker.")
+}
+
+priv fn sh_render_unavailable() -> ba_protocol.CommandError {
+    ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, "renderer not installed".clone())
+}
+
+priv fn sh_cancelled_error() -> ba_protocol.CommandError needs { HostOs } {
+    let msg = if HostOs.atomic_get(ba_host.ATOMIC_STOP_ALL_SEQ) != 0u64 {
+        "GPU render cancelled (session.shutdown)".clone()
+    } else {
+        "GPU render cancelled".clone()
+    }
+    ba_protocol.CommandError.new(ba_protocol.ErrorCode.JobCancelled, msg)
+}
+
+priv fn sh_stalled_error(floor_ms: u64, slowest_ms: u64, quiet_ms: u64, frame_opt: Option<i32>) -> ba_protocol.CommandError {
+    let limit_ms = std.num.max(floor_ms, std.u64.wrapping_mul(slowest_ms, 10u64))
+    let quiet_s = quiet_ms.to_f64() / 1000.0f64
+    let limit_s = limit_ms.to_f64() / 1000.0f64
+    let msg = match frame_opt {
+        .Some(frame) => "GPU render stalled on frame ${frame}: no progress for ${quiet_s} s (limit ${limit_s} s)",
+        .None => "GPU render stalled: no progress for ${quiet_s} s (limit ${limit_s} s)",
+    }
+    let err = ba_protocol.CommandError.new(ba_protocol.ErrorCode.Timeout, msg).with_hint("The authoring scene is intact; a retry starts a fresh renderer. If its frames need longer, raise config render_stall_secs (0 disables).")
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("stalled", ba_core.j_bool(true)))
+    match frame_opt {
+        .Some(frame) => pairs.push(("frame", ba_core.j_i32(frame))),
+        .None => pairs.push(("frame", ba_core.j_null())),
+    }
+    pairs.push(("no_progress_secs", ba_core.j_f64(quiet_s)))
+    pairs.push(("limit_secs", ba_core.j_f64(limit_s)))
+    err.with_details(ba_core.j_obj(move pairs))
+}
+
+priv fn sh_silence_limit_ms() -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var("BA_TEST_SHORT_SILENCE") {
+        .Some(v) => {
+            if v == "1" {
+                3000u64
+            } else {
+                ba_core.engine_abi.SILENCE_LIMIT_MS
+            }
+        },
+        .None => ba_core.engine_abi.SILENCE_LIMIT_MS,
+    }
+}
+
+priv fn sh_retire_impl(mut st: sh_RenderState) needs { HostOs } {
+    let empty = Vec.new<u8>()
+    let _ = sh_invoke_render(sh_REND_CB_SHUTDOWN, empty.view_of())
+    st.pid = 0u32
+    st.working = false
+}
+
+priv fn sh_kill_reap(mut st: sh_RenderState) needs { HostOs } {
+    let payload = Vec.with_capacity<u8>(1u64)
+    payload.push_byte(sh_REND_MODE_KILL_REAP)
+    let _ = sh_invoke_render(sh_REND_CB_CALL, payload.view_of())
+    st.pid = 0u32
+    st.working = false
+}
+
+priv fn sh_broken(mut st: sh_RenderState, why: str) -> ba_protocol.CommandError needs { HostOs } {
+    sh_retire_impl(mut st)
+    sh_failure(why)
+}
+
+priv fn sh_decode_message(bytes: [u8]) -> Result<sh_RenderMsg, str> {
+    let v = match ba_core.j_parse_bytes(bytes) {
+        .Ok(x) => x,
+        .Err(e) => return .Err(e.message.clone()),
+    }
+    let msg = sh_RenderMsg {
+        kind: sh_MSG_HEARTBEAT,
+        status: std.json.Value.Null,
+        value: std.json.Value.Null,
+        error: std.json.Value.Null,
+        progress: std.json.Value.Null,
+        queue: std.json.Value.Null,
+    }
+    if v.is_str() {
+        let s = match v.as_str() {
+            .Some(x) => x,
+            .None => return .Err("invalid renderer message".clone()),
+        }
+        if s == "Heartbeat" {
+            .Ok(msg)
+        } else if s == "NeedBase" {
+            msg.kind = sh_MSG_NEEDBASE
+            .Ok(msg)
+        } else {
+            .Err("unknown renderer message variant '${s}'")
+        }
+    } else if !v.is_object() {
+        .Err("invalid renderer message".clone())
+    } else if ba_core.j_has(v.clone(), "Ready") {
+        msg.kind = sh_MSG_READY
+        msg.status = match ba_core.j_get(v, "Ready") {
+            .Some(x) => x,
+            .None => std.json.Value.Null,
+        }
+        .Ok(msg)
+    } else if ba_core.j_has(v.clone(), "Status") {
+        msg.kind = sh_MSG_STATUS
+        msg.status = match ba_core.j_get(v, "Status") {
+            .Some(x) => x,
+            .None => std.json.Value.Null,
+        }
+        .Ok(msg)
+    } else if ba_core.j_has(v.clone(), "Progress") {
+        msg.kind = sh_MSG_PROGRESS
+        let arr = match ba_core.j_get(v, "Progress") {
+            .Some(x) => x,
+            .None => std.json.Value.Null,
+        }
+        msg.progress = match ba_core.j_at(arr.clone(), 0u64) {
+            .Some(x) => x,
+            .None => std.json.Value.Null,
+        }
+        msg.queue = match ba_core.j_at(arr, 1u64) {
+            .Some(x) => x,
+            .None => std.json.Value.Null,
+        }
+        .Ok(msg)
+    } else if ba_core.j_has(v.clone(), "FramePlan") {
+        msg.kind = sh_MSG_FRAMEPLAN
+        .Ok(msg)
+    } else if ba_core.j_has(v.clone(), "Done") {
+        msg.kind = sh_MSG_DONE
+        let arr = match ba_core.j_get(v, "Done") {
+            .Some(x) => x,
+            .None => std.json.Value.Null,
+        }
+        msg.value = match ba_core.j_at(arr.clone(), 0u64) {
+            .Some(x) => x,
+            .None => std.json.Value.Null,
+        }
+        msg.status = match ba_core.j_at(arr, 1u64) {
+            .Some(x) => x,
+            .None => std.json.Value.Null,
+        }
+        .Ok(msg)
+    } else if ba_core.j_has(v.clone(), "Rejected") {
+        msg.kind = sh_MSG_REJECTED
+        let arr = match ba_core.j_get(v, "Rejected") {
+            .Some(x) => x,
+            .None => std.json.Value.Null,
+        }
+        msg.error = match ba_core.j_at(arr.clone(), 0u64) {
+            .Some(x) => x,
+            .None => std.json.Value.Null,
+        }
+        msg.status = match ba_core.j_at(arr, 1u64) {
+            .Some(x) => x,
+            .None => std.json.Value.Null,
+        }
+        .Ok(msg)
+    } else if ba_core.j_has(v.clone(), "Failed") {
+        msg.kind = sh_MSG_FAILED
+        msg.error = match ba_core.j_get(v, "Failed") {
+            .Some(x) => x,
+            .None => std.json.Value.Null,
+        }
+        .Ok(msg)
+    } else {
+        .Err("unknown renderer message variant".clone())
+    }
+}
+
+priv fn sh_do_ensure_send(mut st: sh_RenderState, cfg_path: str, runtime_root: str, start_frame: [u8], req_frame: [u8]) -> Result<Option<(bool, u32)>, ba_protocol.CommandError> needs { HostOs } {
+    let buf = Vec.new<u8>()
+    buf.push_byte(sh_REND_MODE_ENSURE_SEND)
+    ba_host.push_lp_str(mut buf, cfg_path)
+    ba_host.push_lp_str(mut buf, runtime_root)
+    ba_host.push_lp(mut buf, start_frame)
+    ba_host.push_lp(mut buf, req_frame)
+    let pair = sh_invoke_render(sh_REND_CB_CALL, buf.view_of())
+    let rc = pair.0
+    let out = pair.1
+    if rc == 2i32 {
+        st.pid = 0u32
+        st.working = false
+        return .Ok(.None)
+    }
+    if rc != 0i32 {
+        let msg = if out.is_empty() {
+            "render_cb ensure_send failed (rc=${rc})".clone()
+        } else {
+            std.text.from_utf8_lossy(out.view_of())
+        }
+        return .Err(sh_failure(msg))
+    }
+    let spawned = out.len() >= 1u64 && out[0u64] != 0u8
+    let pid: u32 = if out.len() >= 5u64 { std.bytes.load_u32_le(out.view_of(), 1u64) } else { 0u32 }
+    st.pid = pid
+    .Ok(.Some((spawned, pid)))
+}
+
+priv fn sh_send_only(mut st: sh_RenderState, req_frame: [u8]) -> Result<u32, ba_protocol.CommandError> needs { HostOs } {
+    let buf = Vec.new<u8>()
+    buf.push_byte(sh_REND_MODE_SEND_ONLY)
+    ba_host.push_lp(mut buf, req_frame)
+    let pair = sh_invoke_render(sh_REND_CB_CALL, buf.view_of())
+    let rc = pair.0
+    let out = pair.1
+    if rc == 2i32 {
+        st.pid = 0u32
+        return .Err(sh_failure("lane not reserved".clone()))
+    }
+    if rc != 0i32 {
+        let msg = if out.is_empty() {
+            "render_cb send_only failed (rc=${rc})".clone()
+        } else {
+            std.text.from_utf8_lossy(out.view_of())
+        }
+        return .Err(sh_failure(msg))
+    }
+    let pid: u32 = if out.len() >= 5u64 {
+        std.bytes.load_u32_le(out.view_of(), 1u64)
+    } else {
+        st.pid
+    }
+    st.pid = pid
+    .Ok(pid)
+}
+
+priv fn sh_recv_one(mut st: sh_RenderState, poll_ms: u32) -> Result<Option<(u32, sh_RenderMsg)>, ba_protocol.CommandError> needs { HostOs } {
+    let buf = Vec.with_capacity<u8>(5u64)
+    buf.push_byte(sh_REND_MODE_RECV_ONE)
+    buf.push_u32_le(poll_ms)
+    let pair = sh_invoke_render(sh_REND_CB_CALL, buf.view_of())
+    let rc = pair.0
+    let out = pair.1
+    if rc == 0i32 {
+        if out.len() < 4u64 {
+            return .Err(sh_failure("truncated render_cb recv_one reply".clone()))
+        }
+        let pid = std.bytes.load_u32_le(out.view_of(), 0u64)
+        if pid != 0u32 {
+            st.pid = pid
+        }
+        let payload = out[4u64..out.len()].to_vec()
+        let msg = match sh_decode_message(payload.view_of()) {
+            .Ok(m) => m,
+            .Err(e) => return .Err(sh_failure(e)),
+        }
+        return .Ok(.Some((pid, msg)))
+    }
+    if rc == 1i32 {
+        return .Ok(.None)
+    }
+    if rc == 2i32 {
+        st.pid = 0u32
+        return .Err(sh_failure("process exited before replying".clone()))
+    }
+    let msg = if out.is_empty() {
+        "render_cb recv_one failed (rc=${rc})".clone()
+    } else {
+        std.text.from_utf8_lossy(out.view_of())
+    }
+    .Err(sh_failure(msg))
+}
+
+priv fn sh_is_metal_watchdog_msg(msg: str) -> bool {
+    ba_commands.render.metal_watchdog.is_metal_watchdog_text(msg)
+}
+
+priv fn sh_render_should_cancel(cancel_seq0: u64) -> bool needs { HostOs } {
+    if HostOs.atomic_get(ba_host.ATOMIC_STOP_ALL_SEQ) != 0u64 {
+        return true
+    }
+    if HostOs.atomic_get(ba_host.ATOMIC_RENDER_CANCEL_SEQ) != cancel_seq0 {
+        return true
+    }
+    let tls_ptr = HostOs.tls_get(ba_host.TLS_CANCEL_PTR)
+    if tls_ptr != 0u64 && sh_cancel_u8_at(tls_ptr) {
+        return true
+    }
+    let active_ptr = HostOs.atomic_get(ba_host.ATOMIC_ACTIVE_CANCEL_PTR)
+    if active_ptr != 0u64 && sh_cancel_u8_at(active_ptr) {
+        return true
+    }
+    false
+}
+
+priv fn sh_now_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+priv fn sh_elapsed_ms(started_ns: u64) -> f64 needs { std.sys.Clock } {
+    let now = sh_now_ns()
+    if now <= started_ns {
+        return 0.0f64
+    }
+    (now - started_ns).to_f64() / 1000000.0f64
+}
+
+priv fn sh_receive_message(mut st: sh_RenderState, cancel_seq0: u64, floor_ms: u64) -> Result<sh_RenderMsg, ba_protocol.CommandError> needs { HostOs, std.sys.Clock, std.sys.Env } {
+    let started_ns = sh_now_ns()
+    let mut_activity_ns = started_ns
+    let mut_since_ns = started_ns
+    let mut_slowest_ns: u64 = 0u64
+    let mut_have_render = false
+    let mut_paused = false
+    let mut_last_frame: Option<i32> = .None
+    let silence_ms = sh_silence_limit_ms()
+    loop {
+        if sh_render_should_cancel(cancel_seq0) {
+            sh_kill_reap(mut st)
+            return .Err(sh_cancelled_error())
+        }
+        let now = sh_now_ns()
+        if floor_ms > 0u64 && mut_have_render && !mut_paused {
+            let quiet_ns = if now >= mut_since_ns { now - mut_since_ns } else { 0u64 }
+            let quiet_ms = quiet_ns / 1000000u64
+            let limit_ms = std.num.max(floor_ms, std.u64.wrapping_mul(mut_slowest_ns / 1000000u64, 10u64))
+            if quiet_ms > limit_ms {
+                sh_kill_reap(mut st)
+                return .Err(sh_stalled_error(floor_ms, mut_slowest_ns / 1000000u64, quiet_ms, mut_last_frame))
+            }
+        }
+        let idle_ns = if now >= mut_activity_ns { now - mut_activity_ns } else { 0u64 }
+        if idle_ns / 1000000u64 > silence_ms {
+            let frame_opt = mut_last_frame
+            sh_kill_reap(mut st)
+            let base = match frame_opt {
+                .Some(frame) => "GPU renderer stopped responding on frame ${frame}".clone(),
+                .None => "GPU renderer stopped responding".clone(),
+            }
+            let err = ba_protocol.CommandError.new(ba_protocol.ErrorCode.Timeout, base)
+            match frame_opt {
+                .Some(frame) => {
+                    let pairs = Vec.new<(str, std.json.Value)>()
+                    pairs.push(("frame", ba_core.j_i32(frame)))
+                    return .Err(err.with_details(ba_core.j_obj(move pairs)))
+                },
+                .None => return .Err(err),
+            }
+        }
+        let recv = sh_recv_one(mut st, sh_CANCEL_POLL_MS)
+        match recv {
+            .Err(e) => return .Err(e),
+            .Ok(opt) => match opt {
+                .None => continue,
+                .Some(pair) => {
+                    let msg = pair.1
+                    mut_activity_ns = sh_now_ns()
+                    if msg.kind == sh_MSG_HEARTBEAT {
+                        continue
+                    }
+                    if msg.kind == sh_MSG_STATUS {
+                        continue
+                    }
+                    if msg.kind == sh_MSG_FRAMEPLAN {
+                        continue
+                    }
+                    if msg.kind == sh_MSG_PROGRESS {
+                        let ev = msg.progress.clone()
+                        let stage = match ba_core.j_get_str(ev.clone(), "stage") {
+                            .Some(s) => s,
+                            .None => "".clone(),
+                        }
+                        let frame: i32 = match ba_core.j_get_i64(ev.clone(), "frame") {
+                            .Some(n) => n.to_i32(),
+                            .None => 0i32,
+                        }
+                        let frames_done: i32 = match ba_core.j_get_i64(ev.clone(), "frames_done") {
+                            .Some(n) => n.to_i32(),
+                            .None => 0i32,
+                        }
+                        let total_frames: i32 = match ba_core.j_get_i64(ev.clone(), "total_frames") {
+                            .Some(n) => n.to_i32(),
+                            .None => 0i32,
+                        }
+                        let progress_f64 = match ba_core.j_get_f64(ev.clone(), "progress") {
+                            .Some(x) => x,
+                            .None => 0.0f64,
+                        }
+                        let queued = !msg.queue.is_null()
+                        let jobp = ba_commands.svc.types.JobProgress {
+                            stage: stage.clone(),
+                            frame: frame,
+                            frames_done: frames_done,
+                            total_frames: total_frames,
+                            done: if frames_done > 0i32 { frames_done.to_u64() } else { 0u64 },
+                            total: if total_frames > 0i32 { total_frames.to_u64() } else { 0u64 },
+                            progress: progress_f64.to_f32(),
+                        }
+                        sh_emit_progress(jobp)
+                        let now2 = sh_now_ns()
+                        let paused_now = queued || stage == "kernel_compile" || stage == "encode" || stage == "publish"
+                        if paused_now {
+                            mut_paused = true
+                        } else {
+                            mut_paused = false
+                            if stage == "render" {
+                                let interval = if now2 >= mut_since_ns { now2 - mut_since_ns } else { 0u64 }
+                                if interval > mut_slowest_ns {
+                                    mut_slowest_ns = interval
+                                }
+                                mut_have_render = true
+                                mut_since_ns = now2
+                                mut_last_frame = .Some(frame)
+                            } else if stage == "cache_hit" && total_frames > 0i32 && frames_done >= total_frames {
+                                mut_last_frame = .Some(frame)
+                                mut_since_ns = now2
+                            } else {
+                                mut_since_ns = now2
+                            }
+                        }
+                        continue
+                    }
+                    return .Ok(msg)
+                },
+            },
+        }
+    }
+}
+
+priv fn sh_encode_json_frame(v: std.json.Value) -> Vec<u8> {
+    let text = std.json.encode(v)
+    let raw = std.bytes.of_str(text)
+    let out = Vec.with_capacity<u8>(4u64 + raw.len())
+    out.push_u32_be(raw.len().to_u32())
+    out.push_bytes(raw.view_of())
+    out
+}
+
+priv fn sh_op_str(op: ba_commands.svc.types.RenderOp) -> str {
+    match op {
+        .Frame => "Frame".clone(),
+        .Preview => "Preview".clone(),
+        .Sequence => "Sequence".clone(),
+        .Sheet => "Sheet".clone(),
+        .Bake => "Bake".clone(),
+        .BakeImage => "BakeImage".clone(),
+    }
+}
+
+priv fn sh_routing_json(routing: Vec<Option<str>>) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(routing.len())
+    let i: u64 = 0u64
+    while i < routing.len() {
+        match routing[i].clone() {
+            .Some(s) => items.push(ba_core.j_str(s)),
+            .None => items.push(ba_core.j_null()),
+        }
+        i = i + 1u64
+    }
+    ba_core.j_arr(move items)
+}
+
+priv fn sh_encode_start_frame(st: sh_RenderState, device: str) -> Vec<u8> {
+    let owner_pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+    owner_pairs.push(("session", ba_core.j_str(st.session.clone())))
+    owner_pairs.push(("lock", ba_core.j_str(st.lock_path.clone())))
+    if st.idle_set {
+        let dur = Vec.with_capacity<(str, std.json.Value)>(2u64)
+        dur.push(("secs", ba_core.j_u64(st.idle_secs)))
+        dur.push(("nanos", ba_core.j_u64(0u64)))
+        owner_pairs.push(("idle", ba_core.j_obj(move dur)))
+    } else {
+        owner_pairs.push(("idle", ba_core.j_null()))
+    }
+    let owner = ba_core.j_obj(move owner_pairs)
+    let arr_items = Vec.with_capacity<std.json.Value>(3u64)
+    arr_items.push(owner)
+    arr_items.push(ba_core.j_str(device))
+    arr_items.push(ba_core.j_u64(0u64))
+    let arr = ba_core.j_arr(move arr_items)
+    let outer_pairs = Vec.with_capacity<(str, std.json.Value)>(1u64)
+    outer_pairs.push(("Start", arr))
+    sh_encode_json_frame(ba_core.j_obj(move outer_pairs))
+}
+
+priv fn sh_encode_execute_frame(
+    op: ba_commands.svc.types.RenderOp,
+    params: std.json.Value,
+    exact_path: str,
+    revision: u64,
+    digest: u64,
+    routing: Vec<Option<str>>,
+    scratch: str,
+    frames: Option<(i32, i32)>,
+    extensions: Vec<str>,
+    metal_tile_cap: Option<i32>,
+    farm_job: Option<str>,
+    cfg: ba_core.engine_abi.BaConfig,
+) -> Vec<u8> {
+    let scene_inner_pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+    scene_inner_pairs.push(("revision", ba_core.j_u64(revision)))
+    scene_inner_pairs.push(("digest", ba_core.j_u64(digest)))
+    scene_inner_pairs.push(("routing", sh_routing_json(routing)))
+    scene_inner_pairs.push(("document_path", ba_core.j_str(exact_path)))
+    let scene_inner = ba_core.j_obj(move scene_inner_pairs)
+    let scene_outer_pairs = Vec.with_capacity<(str, std.json.Value)>(1u64)
+    scene_outer_pairs.push(("Exact", scene_inner))
+    let scene_val = ba_core.j_obj(move scene_outer_pairs)
+
+    let task_pairs = Vec.new<(str, std.json.Value)>()
+    match farm_job {
+        .Some(j) => task_pairs.push(("farm_job", ba_core.j_str(j))),
+        .None => {}
+    }
+    task_pairs.push(("op", ba_core.j_str(sh_op_str(op))))
+    task_pairs.push(("params", params.clone()))
+    task_pairs.push(("scene", scene_val))
+    task_pairs.push(("scratch", ba_core.j_str(scratch)))
+    task_pairs.push(("config", ba_core.engine_abi.BaConfig.to_json(cfg)))
+    match frames {
+        .Some(frame_pair) => {
+            let fa = Vec.with_capacity<std.json.Value>(2u64)
+            fa.push(ba_core.j_i32(frame_pair.0))
+            fa.push(ba_core.j_i32(frame_pair.1))
+            task_pairs.push(("frames", ba_core.j_arr(move fa)))
+        },
+        .None => task_pairs.push(("frames", ba_core.j_null())),
+    }
+    if extensions.len() > 0u64 {
+        let ea = Vec.with_capacity<std.json.Value>(extensions.len())
+        let ei: u64 = 0u64
+        while ei < extensions.len() {
+            ea.push(ba_core.j_str(extensions[ei].clone()))
+            ei = ei + 1u64
+        }
+        task_pairs.push(("extensions", ba_core.j_arr(move ea)))
+    }
+    match metal_tile_cap {
+        .Some(cap) => task_pairs.push(("metal_tile_cap", ba_core.j_i32(cap))),
+        .None => {}
+    }
+    let task_val = ba_core.j_obj(move task_pairs)
+    let ctx_pairs = Vec.with_capacity<(str, std.json.Value)>(1u64)
+    ctx_pairs.push(("overrides", ba_core.j_obj_empty()))
+    let ctx_val = ba_core.j_obj(move ctx_pairs)
+    let exec_arr_items = Vec.with_capacity<std.json.Value>(2u64)
+    exec_arr_items.push(task_val)
+    exec_arr_items.push(ctx_val)
+    let exec_arr = ba_core.j_arr(move exec_arr_items)
+    let outer_pairs = Vec.with_capacity<(str, std.json.Value)>(1u64)
+    outer_pairs.push(("Execute", exec_arr))
+    sh_encode_json_frame(ba_core.j_obj(move outer_pairs))
+}
+
+priv fn sh_load_config() -> ba_core.engine_abi.BaConfig needs { std.sys.Fs, std.sys.Env } {
+    match ba_core.engine_abi.BaConfig.load() {
+        .Ok(c) => c,
+        .Err(_) => ba_core.engine_abi.BaConfig.default(),
+    }
+}
+
+priv fn sh_config_path() -> str needs { std.sys.Env } {
+    ba_core.engine_abi.BaConfig.config_path()
+}
+
+priv fn sh_tick_impl(mut st: sh_RenderState) -> bool needs { HostOs } {
+    let payload = Vec.new<u8>()
+    if st.working {
+        st.working = false
+        let idle_frame = sh_encode_json_frame(ba_core.j_str("Idle"))
+        ba_host.push_lp(mut payload, idle_frame.view_of())
+    } else {
+        let empty = Vec.new<u8>()
+        ba_host.push_lp(mut payload, empty.view_of())
+    }
+    let pair = sh_invoke_render(sh_REND_CB_TICK, payload.view_of())
+    if pair.0 != 1i32 {
+        st.pid = 0u32
+        return false
+    }
+    loop {
+        let recv = sh_recv_one(mut st, 0u32)
+        match recv {
+            .Err(_) => {
+                sh_retire_impl(mut st)
+                return false
+            },
+            .Ok(opt) => match opt {
+                .None => break,
+                .Some(pmsg) => {
+                    let msg = pmsg.1
+                    if msg.kind == sh_MSG_STATUS {
+                        continue
+                    }
+                    sh_retire_impl(mut st)
+                    return false
+                },
+            },
+        }
+    }
+    true
+}
+
+priv fn sh_render_reserve(mut st: sh_RenderState, cfg: ba_core.engine_abi.BaConfig, cancel_seq0: u64) -> Result<(), ba_protocol.CommandError> needs { HostOs, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    st.cycles = cfg.cycles_device.clone()
+    if !st.working {
+        let _ = sh_tick_impl(mut st)
+    }
+    let cfg_path = sh_config_path()
+    let start_frame = sh_encode_start_frame(st, cfg.cycles_device.clone())
+    let reserve_frame = sh_encode_json_frame(ba_core.j_str("Reserve"))
+    let empty = Vec.new<u8>()
+    let first = sh_do_ensure_send(mut st, cfg_path.clone(), st.runtime.clone(), start_frame.view_of(), reserve_frame.view_of())?
+    let spawned = false
+    match first {
+        .Some(pair) => spawned = pair.0,
+        .None => {
+            match sh_do_ensure_send(mut st, cfg_path.clone(), st.runtime.clone(), start_frame.view_of(), empty.view_of())? {
+                .Some(pair) => spawned = pair.0,
+                .None => return .Err(sh_failure("process exited while idle".clone())),
+            }
+        },
+    }
+    if !spawned {
+        let recv = sh_receive_message(mut st, cancel_seq0, 0u64)
+        match recv {
+            .Ok(msg) => {
+                if msg.kind == sh_MSG_READY {
+                    st.working = true
+                    return .Ok(())
+                }
+                if msg.kind == sh_MSG_FAILED {
+                    return .Err(sh_error_from_body(msg.error))
+                }
+                return .Err(sh_broken(mut st, "unexpected reservation reply".clone()))
+            },
+            .Err(e) => {
+                if e.code == ba_protocol.ErrorCode.JobCancelled || e.code == ba_protocol.ErrorCode.Timeout {
+                    sh_retire_impl(mut st)
+                    return .Err(e)
+                }
+                sh_retire_impl(mut st)
+                match sh_do_ensure_send(mut st, cfg_path.clone(), st.runtime.clone(), start_frame.view_of(), empty.view_of())? {
+                    .Some(_pair) => {}
+                    .None => return .Err(sh_failure("process exited while idle".clone())),
+                }
+            },
+        }
+    }
+    let greeting = sh_receive_message(mut st, cancel_seq0, 0u64)
+    match greeting {
+        .Ok(msg) => {
+            if msg.kind == sh_MSG_READY {
+                st.working = true
+                return .Ok(())
+            }
+            if msg.kind == sh_MSG_FAILED {
+                let body = sh_parse_err_body(msg.error)
+                let is_invalid = sh_err_code_from_str(body.code.clone()) == ba_protocol.ErrorCode.InvalidState
+                if is_invalid {
+                    let empty2 = Vec.new<u8>()
+                    let _ = sh_invoke_render(sh_REND_CB_SHUTDOWN, empty2.view_of())
+                    st.pid = 0u32
+                    st.working = false
+                } else {
+                    sh_retire_impl(mut st)
+                }
+                return .Err(sh_err_body_to_command(body))
+            }
+            return .Err(sh_broken(mut st, "unexpected renderer greeting".clone()))
+        },
+        .Err(e) => {
+            sh_retire_impl(mut st)
+            return .Err(e)
+        },
+    }
+}
+
+priv fn sh_render_dispatch(mut st: sh_RenderState, task: ba_commands.svc.types.RenderExecTask) -> Result<ba_commands.svc.types.RenderExecOutcome, ba_protocol.CommandError> needs { HostOs, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    if HostOs.atomic_get(ba_host.ATOMIC_RENDER_CB) == 0u64 {
+        return .Err(sh_render_unavailable())
+    }
+    let started_ns = sh_now_ns()
+    let exact_path_opt = task.exact_scene_path.clone()
+    let op = task.op
+    let params = task.params.clone()
+    let revision = task.revision
+    let digest = task.digest
+    let routing = task.routing.clone()
+    let scratch = task.scratch_dir.clone()
+    let frames = task.frames
+    let extensions = task.extensions.clone()
+    let metal_tile_cap = task.metal_tile_cap
+    let farm_job = task.farm_job.clone()
+    let exact_path = match exact_path_opt {
+        .Some(p) => p,
+        .None => {
+            return .Ok(ba_commands.svc.types.RenderExecOutcome {
+                rendered: false,
+                need_base: true,
+                rejected: false,
+                result: std.json.Value.Null,
+                error_code: .None,
+                error_message: .None,
+                error_hint: .None,
+                elapsed_ms: sh_elapsed_ms(started_ns),
+            })
+        },
+    }
+    let cfg = sh_load_config()
+    let cancel_seq0 = HostOs.atomic_get(ba_host.ATOMIC_RENDER_CANCEL_SEQ)
+    match sh_render_reserve(mut st, cfg.clone(), cancel_seq0) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e),
+    }
+    let frame = sh_encode_execute_frame(op, params, exact_path, revision, digest, routing, scratch, frames, extensions, metal_tile_cap, farm_job, cfg.clone())
+    let monitor_stall = match op {
+        .Frame => true,
+        .Preview => true,
+        .Sequence => true,
+        .Sheet => true,
+        _ => false,
+    }
+    let floor_ms = if monitor_stall { std.u64.wrapping_mul(cfg.render_stall_secs, 1000u64) } else { 0u64 }
+    match sh_send_only(mut st, frame.view_of()) {
+        .Ok(_pid) => {}
+        .Err(e) => {
+            sh_retire_impl(mut st)
+            return .Err(e)
+        },
+    }
+    let recv = sh_receive_message(mut st, cancel_seq0, floor_ms)
+    match recv {
+        .Err(e) => {
+            sh_retire_impl(mut st)
+            return .Err(e)
+        },
+        .Ok(msg) => {
+            if msg.kind == sh_MSG_FAILED {
+                let err = sh_error_from_body(msg.error)
+                if sh_is_metal_watchdog_msg(err.message.clone()) {
+                    sh_kill_reap(mut st)
+                    sh_retire_impl(mut st)
+                }
+                return .Err(err)
+            }
+            if msg.kind == sh_MSG_DONE {
+                return .Ok(ba_commands.svc.types.RenderExecOutcome {
+                    rendered: true,
+                    need_base: false,
+                    rejected: false,
+                    result: msg.value,
+                    error_code: .None,
+                    error_message: .None,
+                    error_hint: .None,
+                    elapsed_ms: sh_elapsed_ms(started_ns),
+                })
+            }
+            if msg.kind == sh_MSG_REJECTED {
+                let body = sh_parse_err_body(msg.error)
+                let code_opt: Option<str> = if body.code.len() > 0u64 { .Some(body.code.clone()) } else { .None }
+                let msg_opt: Option<str> = if body.message.len() > 0u64 { .Some(body.message.clone()) } else { .Some("render rejected".clone()) }
+                return .Ok(ba_commands.svc.types.RenderExecOutcome {
+                    rendered: false,
+                    need_base: false,
+                    rejected: true,
+                    result: std.json.Value.Null,
+                    error_code: code_opt,
+                    error_message: msg_opt,
+                    error_hint: body.hint,
+                    elapsed_ms: sh_elapsed_ms(started_ns),
+                })
+            }
+            if msg.kind == sh_MSG_NEEDBASE {
+                return .Ok(ba_commands.svc.types.RenderExecOutcome {
+                    rendered: false,
+                    need_base: true,
+                    rejected: false,
+                    result: std.json.Value.Null,
+                    error_code: .None,
+                    error_message: .None,
+                    error_hint: .None,
+                    elapsed_ms: sh_elapsed_ms(started_ns),
+                })
+            }
+            sh_retire_impl(mut st)
+            return .Err(sh_failure("unexpected render reply".clone()))
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layers
+// ---------------------------------------------------------------------------
+
+pub layer JobSvcLive: ba_commands.svc.host.JobSvc needs { HostOs, std.sys.Clock } {
+    fn has_external_manager() -> bool {
+        HostOs.atomic_get(ba_host.ATOMIC_JOB_CB) != 0u64
+    }
+    fn list(status_filter: Option<str>) -> Result<Vec<ba_commands.svc.types.JobInfo>, ba_protocol.CommandError> {
+        sh_job_list(status_filter)
+    }
+    fn status(job_id: str) -> Result<Option<ba_commands.svc.types.JobInfo>, ba_protocol.CommandError> {
+        sh_job_status(job_id)
+    }
+    fn wait(job_id: str, timeout_ms: Option<u64>) -> Result<Option<ba_commands.svc.types.JobInfo>, ba_protocol.CommandError> {
+        sh_job_wait(job_id, timeout_ms)
+    }
+    fn cancel(job_id: str) -> Result<bool, ba_protocol.CommandError> {
+        sh_job_cancel(job_id)
+    }
+    fn is_cancelled() -> bool {
+        sh_job_is_cancelled()
+    }
+    fn emit_progress(p: ba_commands.svc.types.JobProgress) -> () {
+        sh_emit_progress(p)
+    }
+}
+
+pub layer RenderExecSvcLive: ba_commands.svc.host.RenderExecSvc needs { HostOs, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    fn enabled() -> bool {
+        HostOs.atomic_get(ba_host.ATOMIC_RENDER_CB) != 0u64
+    }
+    fn dispatch(task: ba_commands.svc.types.RenderExecTask) -> Result<ba_commands.svc.types.RenderExecOutcome, ba_protocol.CommandError> {
+        let st = sh_render_state_load()
+        let res = sh_render_dispatch(mut st, task)
+        sh_render_state_store(move st)
+        res
+    }
+    fn tick() -> () {
+        let st = sh_render_state_load()
+        let _ = sh_tick_impl(mut st)
+        sh_render_state_store(move st)
+    }
+    fn cancel(stop_all: bool) -> () {
+        let st = sh_render_state_load()
+        let prev = HostOs.atomic_get(ba_host.ATOMIC_RENDER_CANCEL_SEQ)
+        let _ = HostOs.atomic_set(ba_host.ATOMIC_RENDER_CANCEL_SEQ, std.u64.wrapping_add(prev, 1u64))
+        if stop_all {
+            sh_retire_impl(mut st)
+        }
+        sh_render_state_store(move st)
+    }
+    fn routing() -> Vec<Option<str>> {
+        Vec.new<Option<str>>()
+    }
+}
