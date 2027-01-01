@@ -64,6 +64,7 @@ pub struct WorkerState {
     pub runtime_root: str,
     pub mixed: bool = false,
     pub cluster_id: str = "",
+    pub ext_pins: Vec<(str, Hash32)>,
 }
 
 pub struct WorkerSession {
@@ -1592,7 +1593,7 @@ pub fn worker_link_recv_required(mut link: WorkerLink, timeout_ms: i64) -> Worke
     m
 }
 
-pub fn worker_bulk_send_single(mut link: WorkerLink, run: Id16, offer: Id16, attempt: Option<Id16>, ordinal: Option<u32>, kind: u8, request: u64, index: u32, data: [u8], wait_ack: bool) -> () needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+pub fn worker_bulk_send_single(mut link: WorkerLink, w: WorkerState, mut ss: WorkerSession, run: Id16, offer: Id16, attempt: Option<Id16>, ordinal: Option<u32>, kind: u8, request: u64, index: u32, data: [u8], wait_ack: bool) -> () needs { FarmTransport, std.sys.Clock, FarmOs, std.sys.Fs } fails { FarmError } {
     if data.len() == 0u64 {
         fail farm_err(.Protocol, "refusing to send an empty bulk payload")
     }
@@ -1657,6 +1658,11 @@ pub fn worker_bulk_send_single(mut link: WorkerLink, run: Id16, offer: Id16, att
             continue
         }
         if m.tag == 18u8 && (m.attempt == offer || attempt is .Some(a) && m.attempt == a) {
+            deadline = worker_now_ms() + TRANSFER_IDLE_MS
+            continue
+        }
+        if m.tag == 53u8 {
+            let _ = worker_seed_chunks_apply(mut link, w, mut ss, link.epoch, m)
             deadline = worker_now_ms() + TRANSFER_IDLE_MS
             continue
         }
@@ -1909,6 +1915,28 @@ priv fn worker_swarm_replace(mut ss: WorkerSession, move hub: SwarmHub) needs { 
     ss.swarm = .Some(hub)
 }
 
+priv fn worker_close_session_swarm(mut ss: WorkerSession) needs { FarmTransport } {
+    let taken = ss.swarm
+    ss.swarm = .None
+    match move taken {
+        .Some(hub) => { swarm_hub_close(mut hub) },
+        .None => (),
+    }
+}
+
+pub fn worker_cas_unpin_pins(cache: view std.sync.Shared<std.sync.Mutex<CasState>>,
+    pins: Vec<(str, Hash32)>) -> () needs { FarmOs } {
+    for p in pins {
+        cas_unpin_quiet(cache, p.0, p.1)
+    }
+}
+
+pub fn worker_release_ext_pins(mut w: WorkerState,
+    cache: view std.sync.Shared<std.sync.Mutex<CasState>>) -> () needs { FarmOs } {
+    let pins = std.mem.replace(mut w.ext_pins, Vec.new<(str, Hash32)>())
+    worker_cas_unpin_pins(cache, pins)
+}
+
 pub fn worker_swarm_apply_grant(w: WorkerState, mut ss: WorkerSession, epoch: u64, run: Id16, grant: Vec<u8>) -> () needs { FarmOs, std.sys.Clock, std.sys.Fs, FarmTransport } {
     let kept = Vec.new<WorkerGrant>()
     let old = std.mem.replace(mut ss.grants, Vec.new<WorkerGrant>())
@@ -2080,7 +2108,7 @@ pub fn worker_send_failed(mut link: WorkerLink, attempt: Id16, reason: u8, detai
     worker_link_send_msg(mut link, failed)?
 }
 
-pub fn worker_expect_release(mut link: WorkerLink, offer: Id16, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+pub fn worker_expect_release(mut link: WorkerLink, w: WorkerState, mut ss: WorkerSession, offer: Id16, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmTransport, std.sys.Clock, FarmOs, std.sys.Fs } fails { FarmError } {
     let deadline = worker_now_ms() + LEASE_MS
     loop {
         if stop_is_set(stop) { return }
@@ -2104,6 +2132,10 @@ pub fn worker_expect_release(mut link: WorkerLink, offer: Id16, stop: view std.s
             continue
         }
         if m.tag == 27u8 && m.offer == offer { return }
+        if m.tag == 53u8 {
+            let _ = worker_seed_chunks_apply(mut link, w, mut ss, link.epoch, m)
+            continue
+        }
         if m.tag == 56u8 { continue }
         if m.tag == 19u8 || m.tag == 7u8 || m.tag == 18u8 { continue }
         if m.tag == 16u8 && m.offer == offer { continue }
@@ -2181,6 +2213,7 @@ pub fn worker_bind(trust: TrustStore, cache: view std.sync.Shared<std.sync.Mutex
         runtime_root: "",
         mixed: false,
         cluster_id: "",
+        ext_pins: Vec.new<(str, Hash32)>(),
     }
 }
 
@@ -2659,6 +2692,7 @@ pub fn worker_revoke(mut w: WorkerState, id: Hash32) -> () needs { FarmOs, std.s
 }
 
 pub fn worker_shutdown(mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, purge_cache: bool) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, FarmTransport } fails { FarmError } {
+    worker_release_ext_pins(mut w, cache)
     out_clear(mut w.outbox)?
     w.outbox_frames = 0u32
     if w.ep != 0u64 {
@@ -2877,7 +2911,8 @@ pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sy
                 bytes = maybe
             }
         }
-        if link.metered {
+        let progressed = hits < logical || peer_bytes > 0u64 || home_bytes > 0u64
+        if link.metered && progressed {
             let now_b = worker_now_ms()
             if now_b >= last_beat + HEARTBEAT_MS {
                 let prog_b = WorkerMsg { tag: 18u8, attempt: offer, kind: 0u8, num: 0u32, n1: now_b - last_beat, ..WorkerMsg.empty() }
@@ -3289,28 +3324,50 @@ pub fn worker_handle_sim_slice(mut link: WorkerLink, mut w: WorkerState, cache: 
     let _ = stats
 }
 
-pub fn worker_cas_store_bytes(cache: view std.sync.Shared<std.sync.Mutex<CasState>>, tag: str, data: [u8], manifest: ManManifest) -> () needs { FarmOs, std.sys.Clock } fails { FarmError } {
+pub fn worker_cas_store_bytes_track(cache: view std.sync.Shared<std.sync.Mutex<CasState>>,
+    tag: str, data: [u8], manifest: ManManifest)
+    -> Vec<(str, Hash32)> needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let added = Vec.new<(str, Hash32)>()
     let cursor: u64 = 0u64
     let seen = Vec.new<Hash32>()
-    for ci in 0..manifest.chunks.len() {
-        let ch = manifest.chunks[ci].clone()
-        let n = ch.len.to_u64()
-        if cursor + n > data.len() { fail farm_err(.Invalid, "extension manifest length mismatch") }
-        let slice = data[cursor..cursor + n]
-        if !seen.contains(ch.blake3) {
-            seen.push(ch.blake3)
-            cas_put(cache, worker_cas_chunk(ch.clone()), slice)?
-            cas_pin(cache, tag, ch.blake3)?
+    let res: Result<(), FarmError> = try {
+        for ci in 0..manifest.chunks.len() {
+            let ch = manifest.chunks[ci].clone()
+            let n = ch.len.to_u64()
+            if cursor + n > data.len() { fail farm_err(.Invalid, "extension manifest length mismatch") }
+            let slice = data[cursor..cursor + n]
+            if !seen.contains(ch.blake3) {
+                seen.push(ch.blake3)
+                cas_put(cache, worker_cas_chunk(ch.clone()), slice)?
+                if cas_pin_new(cache, tag, ch.blake3)? {
+                    added.push((tag.clone(), ch.blake3))
+                }
+            }
+            cursor = cursor + n
         }
-        cursor = cursor + n
+        if cursor != data.len() { fail farm_err(.Invalid, "extension manifest length mismatch") }
+        .Ok(())
+    } catch {
+        FarmError { kind, message, where_at, fix } => .Err(FarmError { kind: kind, message: message, where_at: where_at, fix: fix }),
     }
-    if cursor != data.len() { fail farm_err(.Invalid, "extension manifest length mismatch") }
+    match move res {
+        .Ok(_) => added,
+        .Err(e) => {
+            worker_cas_unpin_pins(cache, added)
+            fail e
+        },
+    }
+}
+
+pub fn worker_cas_store_bytes(cache: view std.sync.Shared<std.sync.Mutex<CasState>>, tag: str, data: [u8], manifest: ManManifest) -> () needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let _ = worker_cas_store_bytes_track(cache, tag, data, manifest)?
 }
 
 pub fn worker_handle_ext_fetch(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, msg: WorkerMsg, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, FarmTransport, FarmHost, tls.Tls } fails { FarmError } {
     let _ = stop
     let req_id = msg.req_id
     let offer = msg.offer
+    let added_pins = Vec.new<(str, Hash32)>()
     let res: Option<()> = try {
         let spec = extb_spec_decode(msg.bytes.view_of())?
         let caps = extb_caps_host(Vec.new<str>(), .None)?
@@ -3337,12 +3394,14 @@ pub fn worker_handle_ext_fetch(mut link: WorkerLink, mut w: WorkerState, cache: 
             let raw_blake = Hash32 { raw: raw_b3 }
             let raw_tag = "ext-raw-"
             std.text.push(mut raw_tag, hex_encode_32(raw_blake.raw))
-            worker_cas_store_bytes(cache, raw_tag, raw_bytes.view_of(), raw_manifest.clone())?
+            let np_raw = worker_cas_store_bytes_track(cache, raw_tag, raw_bytes.view_of(), raw_manifest.clone())?
+            for p in np_raw { added_pins.push(p.clone()) }
             let bundle_manifest = man_manifest_from_output_bytes(bundle.bytes.view_of(), dummy)?
             let bundle_desc = man_manifest_encode(bundle_manifest.clone(), man_manifest_version(bundle_manifest.clone()))?
             let bundle_tag = "ext-bun-"
             std.text.push(mut bundle_tag, hex_encode_32(bundle.blake3.raw))
-            worker_cas_store_bytes(cache, bundle_tag, bundle.bytes.view_of(), bundle_manifest.clone())?
+            let np_bun = worker_cas_store_bytes_track(cache, bundle_tag, bundle.bytes.view_of(), bundle_manifest.clone())?
+            for p in np_bun { added_pins.push(p.clone()) }
             let dir = extb_cache_unpack(cache_root.clone(), bundle.id.clone(), bundle.blake3, bundle.bytes.view_of())?
             ss.staged_exts.push(WorkerStagedExt {
                 req_id: req_id, offer: offer, id: bundle.id.clone(), version: bundle.version.clone(),
@@ -3371,7 +3430,8 @@ pub fn worker_handle_ext_fetch(mut link: WorkerLink, mut w: WorkerState, cache: 
             let desc = man_manifest_encode(manifest.clone(), man_manifest_version(manifest.clone()))?
             let tag = "ext-"
             std.text.push(mut tag, hex_encode_32(bundle.blake3.raw))
-            worker_cas_store_bytes(cache, tag, bundle.bytes.view_of(), manifest.clone())?
+            let np_b = worker_cas_store_bytes_track(cache, tag, bundle.bytes.view_of(), manifest.clone())?
+            for p in np_b { added_pins.push(p.clone()) }
             ss.staged_exts.push(WorkerStagedExt {
                 req_id: req_id, offer: offer, id: bundle.id.clone(), version: bundle.version.clone(),
                 target: bundle.target.clone(), blake3: bundle.blake3, len: bundle.bytes.len(), dir: dir.clone(),
@@ -3387,10 +3447,14 @@ pub fn worker_handle_ext_fetch(mut link: WorkerLink, mut w: WorkerState, cache: 
         .Some(())
     } catch {
         FarmError { message, .. } => {
+            worker_cas_unpin_pins(cache, added_pins.clone())
             let detail = "extension staging failed: ${message}"
             worker_send_failed(mut link, req_id, Reason.code(.Failed), detail)?
             .None
         }
+    }
+    if res is .Some(_) {
+        for p in added_pins { w.ext_pins.push(p.clone()) }
     }
     let _ = res
 }
@@ -3449,6 +3513,7 @@ pub fn worker_handle_ext_stage(mut link: WorkerLink, mut w: WorkerState, cache: 
     let run = msg.run
     let descriptor = msg.bytes
     let cache_root0 = worker_cache_root(cache)
+    let added_pins = Vec.new<(str, Hash32)>()
     let res: Option<()> = try {
         if !expected.has_sha256 && !expected.has_blake3 {
             fail farm_err(.Invalid, "extension staging requires a trusted caller-supplied integrity pin")
@@ -3538,11 +3603,14 @@ pub fn worker_handle_ext_stage(mut link: WorkerLink, mut w: WorkerState, cache: 
         let bundle_desc = man_manifest_encode(bundle_manifest.clone(), man_manifest_version(bundle_manifest.clone()))?
         let bundle_tag = "ext-bun-"
         std.text.push(mut bundle_tag, hex_encode_32(bundle.blake3.raw))
-        worker_cas_store_bytes(cache, bundle_tag, bundle.bytes.view_of(), bundle_manifest.clone())?
+        let np_bun = worker_cas_store_bytes_track(cache, bundle_tag, bundle.bytes.view_of(), bundle_manifest.clone())?
+        for p in np_bun { added_pins.push(p.clone()) }
         let pin_tag = "ext-raw-"
         std.text.push(mut pin_tag, hex_encode_32(blake.raw))
         for ci in 0..manifest.chunks.len() {
-            cas_pin(cache, pin_tag.clone(), manifest.chunks[ci].blake3)?
+            if cas_pin_new(cache, pin_tag.clone(), manifest.chunks[ci].blake3)? {
+                added_pins.push((pin_tag.clone(), manifest.chunks[ci].blake3))
+            }
         }
         ss.staged_exts.push(WorkerStagedExt {
             req_id: req_id, offer: offer, id: bundle.id.clone(), version: bundle.version.clone(),
@@ -3555,10 +3623,14 @@ pub fn worker_handle_ext_stage(mut link: WorkerLink, mut w: WorkerState, cache: 
         .Some(())
     } catch {
         FarmError { message, .. } => {
+            worker_cas_unpin_pins(cache, added_pins.clone())
             let detail = "extension staging failed: ${message}"
             worker_send_failed(mut link, req_id, Reason.code(.Failed), detail)?
             .None
         }
+    }
+    if res is .Some(_) {
+        for p in added_pins { w.ext_pins.push(p.clone()) }
     }
     let _ = res
     let _ = run
@@ -3715,7 +3787,7 @@ pub fn worker_upload_result(mut link: WorkerLink, mut w: WorkerState, cache: vie
                 if m.list.len() != 1u64 || m.list[0] != 0u32 {
                     fail farm_err(.Protocol, "invalid table request indices")
                 }
-                let sr: Result<(), FarmError> = try { worker_bulk_send_single(mut link, run, offer, .Some(attempt), .Some(ordinal), 2u8, req, 0u32, table_bytes.view_of(), true)?; Result.Ok(()) } catch {
+                let sr: Result<(), FarmError> = try { worker_bulk_send_single(mut link, w, mut ss, run, offer, .Some(attempt), .Some(ordinal), 2u8, req, 0u32, table_bytes.view_of(), true)?; Result.Ok(()) } catch {
                     FarmError { kind, message, where_at, fix } => Result.Err(FarmError { kind: kind, message: message, where_at: where_at, fix: fix })
                 }
                 match sr {
@@ -3734,7 +3806,7 @@ pub fn worker_upload_result(mut link: WorkerLink, mut w: WorkerState, cache: vie
                     let off = worker_chunk_offset(manifest, idx.to_u64())
                     let n = manifest.chunks[idx.to_u64()].len.to_u64()
                     if off + n > png.len() { fail farm_err(.Invalid, "output chunk range exceeds frame bytes") }
-                    let sr: Result<(), FarmError> = try { worker_bulk_send_single(mut link, run, offer, .Some(attempt), .Some(ordinal), 3u8, req, idx, png[off..off + n], true)?; Result.Ok(()) } catch {
+                    let sr: Result<(), FarmError> = try { worker_bulk_send_single(mut link, w, mut ss, run, offer, .Some(attempt), .Some(ordinal), 3u8, req, idx, png[off..off + n], true)?; Result.Ok(()) } catch {
                         FarmError { kind, message, where_at, fix } => Result.Err(FarmError { kind: kind, message: message, where_at: where_at, fix: fix })
                     }
                     match sr {
@@ -3952,6 +4024,7 @@ priv fn worker_accept_seed(conn: u64, peer: Hash32, cache: view std.sync.Shared<
         return
     }
     if ss.swarm is .None {
+        worker_tp_close_quiet(stream, 7u32)
         worker_tp_close_conn_quiet(conn, 0u32, b"end")
         return
     }
@@ -4588,7 +4661,7 @@ pub fn worker_flush_outbox(mut link: WorkerLink, mut w: WorkerState, cache: view
                     if m.list.len() != 1u64 || m.list[0] != 0u32 {
                         fail farm_err(.Protocol, "invalid flush table request")
                     }
-                    worker_bulk_send_single(mut link, key.run, key.offer, .Some(key.attempt), .Some(key.unit_ordinal), 2u8, req, 0u32, table.view_of(), true)?
+                    worker_bulk_send_single(mut link, w, mut ss, key.run, key.offer, .Some(key.attempt), .Some(key.unit_ordinal), 2u8, req, 0u32, table.view_of(), true)?
                 } else if m.kind == 3u8 {
                     for ki in 0..m.list.len() {
                         let idx = m.list[ki]
@@ -4600,7 +4673,7 @@ pub fn worker_flush_outbox(mut link: WorkerLink, mut w: WorkerState, cache: view
                         if off + n > fr.image.len() {
                             fail farm_err(.Invalid, "flush output chunk range exceeds frame bytes")
                         }
-                        worker_bulk_send_single(mut link, key.run, key.offer, .Some(key.attempt), .Some(key.unit_ordinal), 3u8, req, idx, fr.image[off..off + n], true)?
+                        worker_bulk_send_single(mut link, w, mut ss, key.run, key.offer, .Some(key.attempt), .Some(key.unit_ordinal), 3u8, req, idx, fr.image[off..off + n], true)?
                     }
                 } else {
                     fail farm_err(.Protocol, "unsupported flush request kind")
@@ -4921,7 +4994,7 @@ pub fn worker_max1(v: u32) -> u32 {
     if v < 1u32 { 1u32 } else { v }
 }
 
-pub fn worker_remote_send_result(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, result_bytes: Vec<u8>, dummy: Recipe, offer: Id16, run: Id16, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, FarmTransport } fails { FarmError } {
+pub fn worker_remote_send_result(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, result_bytes: Vec<u8>, dummy: Recipe, offer: Id16, run: Id16, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, FarmTransport } fails { FarmError } {
     let m0 = WorkerMsg.empty()
     if link.metered {
         let st = cas_stats(cache)?
@@ -4954,6 +5027,11 @@ pub fn worker_remote_send_result(mut link: WorkerLink, mut w: WorkerState, cache
             deadline = worker_now_ms() + PROGRESS_DEADLINE_MS
             continue
         }
+        if m.tag == 53u8 {
+            let _ = worker_seed_chunks_apply(mut link, w, mut ss, link.epoch, m)
+            deadline = worker_now_ms() + PROGRESS_DEADLINE_MS
+            continue
+        }
         if m.tag == 21u8 {
             if m.attempt != offer || m.num != 0u32 {
                 fail farm_err(.Protocol, "unsolicited remote request")
@@ -4966,7 +5044,7 @@ pub fn worker_remote_send_result(mut link: WorkerLink, mut w: WorkerState, cache
                 if m.list.len() != 1u64 || m.list[0] != 0u32 {
                     fail farm_err(.Protocol, "unsolicited remote result table request")
                 }
-                worker_bulk_send_single(mut link, run, offer, .Some(offer), .Some(0u32), 2u8, req, 0u32, table.view_of(), true)?
+                worker_bulk_send_single(mut link, w, mut ss, run, offer, .Some(offer), .Some(0u32), 2u8, req, 0u32, table.view_of(), true)?
             } else if m.kind == 3u8 {
                 for ki in 0..m.list.len() {
                     let idx = m.list[ki]
@@ -4976,7 +5054,7 @@ pub fn worker_remote_send_result(mut link: WorkerLink, mut w: WorkerState, cache
                     let off = worker_chunk_offset(manifest, idx.to_u64())
                     let n = manifest.chunks[idx.to_u64()].len.to_u64()
                     if off + n > result_bytes.len() { fail farm_err(.Invalid, "remote result chunk range overflow") }
-                    worker_bulk_send_single(mut link, run, offer, .Some(offer), .Some(0u32), 3u8, req, idx, result_bytes[off..off + n], true)?
+                    worker_bulk_send_single(mut link, w, mut ss, run, offer, .Some(offer), .Some(0u32), 3u8, req, idx, result_bytes[off..off + n], true)?
                 }
             } else {
                 fail farm_err(.Protocol, "invalid remote result request kind")
@@ -4994,7 +5072,7 @@ pub fn worker_remote_send_result(mut link: WorkerLink, mut w: WorkerState, cache
     }
 }
 
-pub fn worker_handle_pull_scene(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, msg: WorkerMsg, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, FarmTransport, FarmHost } fails { FarmError } {
+pub fn worker_handle_pull_scene(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, msg: WorkerMsg, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, FarmTransport, FarmHost } fails { FarmError } {
     let m0 = WorkerMsg.empty()
     let run = msg.run
     let offer = msg.offer
@@ -5026,6 +5104,10 @@ pub fn worker_handle_pull_scene(mut link: WorkerLink, mut w: WorkerState, cache:
         }
         if m.tag == 6u8 { worker_link_reply_ping(mut link, m)?; continue }
         if m.tag == 7u8 || m.tag == 19u8 || m.tag == 18u8 || m.tag == 14u8 { continue }
+        if m.tag == 53u8 {
+            let _ = worker_seed_chunks_apply(mut link, w, mut ss, link.epoch, m)
+            continue
+        }
         if m.tag == 21u8 {
             if m.attempt != offer || m.num != 0u32 || m.kind != 3u8 {
                 fail farm_err(.Protocol, "invalid pull scene chunk request")
@@ -5050,7 +5132,7 @@ pub fn worker_handle_pull_scene(mut link: WorkerLink, mut w: WorkerState, cache:
                     worker_send_failed(mut link, offer, Reason.code(.Failed), "pull scene chunk missing from worker CAS")?
                     return
                 }
-                worker_bulk_send_single(mut link, run, offer, .Some(offer), .Some(0u32), 3u8, req, idx, got.view_of(), true)?
+                worker_bulk_send_single(mut link, w, mut ss, run, offer, .Some(offer), .Some(0u32), 3u8, req, idx, got.view_of(), true)?
             }
             continue
         }
@@ -5086,7 +5168,7 @@ pub fn worker_handle_remote_run(mut link: WorkerLink, mut w: WorkerState, cache:
     if busy {
         let d = WorkerMsg { tag: 12u8, offer: msg.offer, reason: Reason.code(.LocalPriority), ..WorkerMsg.empty() }
         worker_link_send_msg(mut link, d)?
-        worker_expect_release(mut link, msg.offer, stop)?
+        worker_expect_release(mut link, w, mut ss, msg.offer, stop)?
         return
     }
     w.state = "staging"
@@ -5359,7 +5441,7 @@ pub fn worker_remote_run_inner(mut link: WorkerLink, mut w: WorkerState, cache: 
         let .Some(er2) = err_opt else { fail farm_err(.Other, "missing remote run error") }
         let bytes = worker_encode_remote_err(er2)
         let dm = Recipe { product: .Sequence, device: w.device, width: 64u32, height: 64u32, percentage: 100u32, samples: 1u32 }
-        worker_remote_send_result(mut link, mut w, cache, bytes, dm, offer, run, stop)?
+        worker_remote_send_result(mut link, mut w, cache, mut ss, bytes, dm, offer, run, stop)?
         worker_fs_remove(path)
         worker_fs_remove(out_scene.clone())
         if !spec.keep_session { worker_fs_remove_tree(ws.clone()) }
@@ -5369,7 +5451,7 @@ pub fn worker_remote_run_inner(mut link: WorkerLink, mut w: WorkerState, cache: 
         let err = RemoteRunErr { error_code: "JOB_CANCELLED".clone(), message: "Remote Blood run was cancelled.".clone(), hint: "Retry the remote run when the worker can finish it.".clone(), stdout: "" }
         let bytes = worker_encode_remote_err(err)
         let dm = Recipe { product: .Sequence, device: w.device, width: 64u32, height: 64u32, percentage: 100u32, samples: 1u32 }
-        worker_remote_send_result(mut link, mut w, cache, bytes, dm, offer, run, stop)?
+        worker_remote_send_result(mut link, mut w, cache, mut ss, bytes, dm, offer, run, stop)?
         worker_fs_remove(path)
         worker_fs_remove(out_scene.clone())
         if !spec.keep_session { worker_fs_remove_tree(ws.clone()) }
@@ -5439,7 +5521,7 @@ pub fn worker_remote_run_inner(mut link: WorkerLink, mut w: WorkerState, cache: 
     worker_fs_remove(path)
     if !spec.keep_session { worker_fs_remove_tree(ws.clone()) }
     let dm = Recipe { product: .Sequence, device: w.device, width: 64u32, height: 64u32, percentage: 100u32, samples: 1u32 }
-    worker_remote_send_result(mut link, mut w, cache, result_bytes, dm, offer, run, stop)?
+    worker_remote_send_result(mut link, mut w, cache, mut ss, result_bytes, dm, offer, run, stop)?
     let _ = grant
 }
 
@@ -5450,6 +5532,8 @@ pub fn worker_retire_pool_quiet(mut pool: LaunchPool) -> () needs { FarmOs, std.
 pub fn worker_pull(mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, s: WorkerSession, renderer: WorkerRenderer, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmTransport, FarmHost, tls.Tls , std.sys.Stdio , ba_supervisor.SupOs } fails { FarmError } {
     let m0 = WorkerMsg.empty()
     let mut2 = s.clone()
+    defer worker_close_session_swarm(mut mut2)
+    defer worker_release_ext_pins(mut w, cache)
     let link = worker_link_from_session(s)
     worker_apply_conn_telemetry(mut w, s.conn)
     worker_send_cache_report(mut link, cache, ZERO_ID16)?
@@ -5612,7 +5696,7 @@ pub fn worker_pull(mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mute
             if m.n1 < 1u64 || m.n1 > worker_MAX_DESCRIPTOR {
                 fail farm_err(.Invalid, "invalid pull scene request")
             }
-            worker_handle_pull_scene(mut link, mut w, cache, m.clone(), stop)?
+            worker_handle_pull_scene(mut link, mut w, cache, mut mut2, m.clone(), stop)?
             prev = -1i32
             continue
         }

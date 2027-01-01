@@ -1658,6 +1658,7 @@ priv fn swarm_read_request(stream: u64) -> CSyncReq needs { FarmTransport } fail
 }
 
 pub fn swarm_session_serve(mut s: SwarmHub, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, stream: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>, caller: Option<Hash32>) -> () needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } fails { FarmError } {
+    defer swarm_stream_close_quiet(stream)
     let req_opt: Option<CSyncReq> = try {
         let r = swarm_read_request(stream)?
         .Some(r)
@@ -1719,7 +1720,6 @@ pub fn swarm_session_serve(mut s: SwarmHub, cache: view std.sync.Shared<std.sync
         true
     } catch {
         FarmError { kind, message, where_at, fix } => {
-            swarm_stream_close_quiet(stream)
             fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
         },
     }

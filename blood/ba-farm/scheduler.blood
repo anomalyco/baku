@@ -398,6 +398,9 @@ pub fn sched_commit_reconnected(mut s: SchedState, owner: Owner,
     }
     let state = s.slots[index].state
     let attempts = s.slots[index].attempts
+    if sched_is_benign_superseded(s, attempt, ordinal) {
+        return false
+    }
     if state == sched_STATE_DONE {
         if id16_eq(s.slots[index].attempt, attempt) {
             return false

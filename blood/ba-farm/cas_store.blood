@@ -1480,8 +1480,32 @@ pub fn cas_has(h: view std.sync.Shared<std.sync.Mutex<CasState>>, hash: Hash32) 
     false
 }
 
+pub fn cas_pin_new(h: view std.sync.Shared<std.sync.Mutex<CasState>>, tag: str, hash: Hash32) -> bool
+    needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    h.with_mutex { mut st => {
+        let i: u64 = 0u64
+        while i < st.pins.len() {
+            if st.pins[i].tag == tag && hash32_eq(st.pins[i].hash, hash) {
+                return false
+            }
+            i = i + 1u64
+        }
+        st.pins.push(CasPin { tag: tag.clone(), hash: hash })
+        true
+    } }
+}
+
+pub fn cas_is_pinned(h: view std.sync.Shared<std.sync.Mutex<CasState>>, hash: Hash32) -> bool
+    needs { FarmOs } fails { FarmError } {
+    h.with_mutex { st => st.cas_pinned(hash) }
+}
+
 pub fn cas_pin(h: view std.sync.Shared<std.sync.Mutex<CasState>>, tag: str, hash: Hash32) -> ()
     needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let _ = cas_pin_new(h, tag, hash)?
+}
+
+pub fn cas_unpin_quiet(h: view std.sync.Shared<std.sync.Mutex<CasState>>, tag: str, hash: Hash32) -> () needs { FarmOs } {
     h.with_mutex { mut st => {
         let i: u64 = 0u64
         while i < st.pins.len() {
@@ -1491,7 +1515,20 @@ pub fn cas_pin(h: view std.sync.Shared<std.sync.Mutex<CasState>>, tag: str, hash
                 i = i + 1u64
             }
         }
-        st.pins.push(CasPin { tag: tag.clone(), hash: hash })
+    } }
+}
+
+pub fn cas_unpin_tag(h: view std.sync.Shared<std.sync.Mutex<CasState>>, tag: str) -> ()
+    needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    h.with_mutex { mut st => {
+        let i: u64 = 0u64
+        while i < st.pins.len() {
+            if st.pins[i].tag == tag {
+                let _ = st.pins.try_remove(i)
+            } else {
+                i = i + 1u64
+            }
+        }
     } }
 }
 

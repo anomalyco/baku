@@ -138,6 +138,7 @@ pub struct BrokerCommit {
     pub accepted: bool,
     pub stale: bool,
     pub duplicate: bool,
+    pub superseded: bool,
     pub sha256: Hash32,
 }
 
@@ -348,6 +349,7 @@ priv struct BrokerSeedReady {
     run: Id16,
     done: bool,
     ok: bool,
+    sent: bool,
 }
 
 pub struct BrokerRemoteExt {
@@ -796,13 +798,64 @@ priv fn broker_peer_clear_stage(mut st: BrokerState, peer: Hash32) -> () {
 }
 
 priv fn broker_fail_peer_seeds(mut st: BrokerState, peer: Hash32) {
-    let i: u64 = 0u64
-    while i < st.seed_ready.len() {
-        if hash32_eq(st.seed_ready[i].peer, peer) && !st.seed_ready[i].done {
-            st.seed_ready[i].done = true
-            st.seed_ready[i].ok = false
+    let changed = false
+    let old_out = std.mem.replace(mut st.seed_outbox, Vec.new<BrokerSeedMsg>())
+    let kept_out = Vec.new<BrokerSeedMsg>()
+    for m in move old_out {
+        if !hash32_eq(m.peer, peer) { kept_out.push(m) } else { changed = true }
+    }
+    st.seed_outbox = kept_out
+    let old_ready = std.mem.replace(mut st.seed_ready, Vec.new<BrokerSeedReady>())
+    let kept_ready = Vec.new<BrokerSeedReady>()
+    for r in move old_ready {
+        if !hash32_eq(r.peer, peer) { kept_ready.push(r) } else { changed = true }
+    }
+    if changed {
+        st.seed_ready = kept_ready
+        broker_bump(mut st)
+    } else {
+        st.seed_ready = kept_ready
+    }
+}
+
+priv fn broker_seed_retire_locked(mut st: BrokerState, seed_id: Id16) -> bool {
+    let removed = false
+    let old_out = std.mem.replace(mut st.seed_outbox, Vec.new<BrokerSeedMsg>())
+    let kept_out = Vec.new<BrokerSeedMsg>()
+    for m in move old_out {
+        if !id16_eq(m.run, seed_id) { kept_out.push(m) } else { removed = true }
+    }
+    st.seed_outbox = kept_out
+    let old_ready = std.mem.replace(mut st.seed_ready, Vec.new<BrokerSeedReady>())
+    let kept_ready = Vec.new<BrokerSeedReady>()
+    for r in move old_ready {
+        if !id16_eq(r.run, seed_id) { kept_ready.push(r) } else { removed = true }
+    }
+    st.seed_ready = kept_ready
+    if removed {
+        broker_bump(mut st)
+    }
+    removed
+}
+
+pub fn broker_seed_retire(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  seed_id: Id16) -> () needs {} {
+    h.with_mutex { mut st =>
+        let _ = broker_seed_retire_locked(mut st, seed_id)
+    }
+}
+
+pub fn broker_seed_is_sent(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  peer: Hash32, run: Id16) -> bool needs {} {
+    h.with_mutex { st =>
+        let i: u64 = 0u64
+        while i < st.seed_ready.len() {
+            if hash32_eq(st.seed_ready[i].peer, peer) && id16_eq(st.seed_ready[i].run, run) {
+                return st.seed_ready[i].sent
+            }
+            i = i + 1u64
         }
-        i = i + 1u64
+        false
     }
 }
 
@@ -998,7 +1051,7 @@ pub fn broker_seed_queue_push(h: view std.sync.Shared<std.sync.Mutex<BrokerState
         for r in st.seed_ready {
             if !(hash32_eq(r.peer, peer) && id16_eq(r.run, run)) { kr.push(r.clone()) }
         }
-        kr.push(BrokerSeedReady { peer: peer, run: run, done: false, ok: false })
+        kr.push(BrokerSeedReady { peer: peer, run: run, done: false, ok: false, sent: false })
         st.seed_ready = kr
         broker_bump(mut st)
     }
@@ -1012,6 +1065,14 @@ pub fn broker_seed_queue_take(h: view std.sync.Shared<std.sync.Mutex<BrokerState
         for m in st.seed_outbox {
             if hash32_eq(m.peer, peer) {
                 out.push((m.run, m.grant.clone(), m.chunks.clone()))
+                let ri: u64 = 0u64
+                while ri < st.seed_ready.len() {
+                    if hash32_eq(st.seed_ready[ri].peer, peer) && id16_eq(st.seed_ready[ri].run, m.run) {
+                        st.seed_ready[ri].sent = true
+                        break
+                    }
+                    ri = ri + 1u64
+                }
             } else {
                 kept.push(m.clone())
             }
@@ -1057,9 +1118,7 @@ pub fn broker_seed_wait_state(h: view std.sync.Shared<std.sync.Mutex<BrokerState
                         .None => false,
                     }
                     if !alive {
-                        st.seed_ready[i].done = true
-                        st.seed_ready[i].ok = false
-                        broker_bump(mut st)
+                        let _ = broker_seed_retire_locked(mut st, run)
                         return -1i32
                     }
                     return 0i32
@@ -3342,8 +3401,12 @@ priv fn broker_owner_peer_allowed(st: BrokerState, owner: Owner, run: BrokerRun,
     }
 }
 
-priv fn broker_commit_result(accepted: bool, stale: bool, duplicate: bool, sha: Hash32) -> BrokerCommit {
-    BrokerCommit { accepted: accepted, stale: stale, duplicate: duplicate, sha256: sha }
+priv fn broker_commit_result(accepted: bool, stale: bool, duplicate: bool, superseded: bool, sha: Hash32) -> BrokerCommit {
+    BrokerCommit { accepted: accepted, stale: stale, duplicate: duplicate, superseded: superseded, sha256: sha }
+}
+
+priv fn broker_superseded_commit() -> BrokerCommit {
+    broker_commit_result(false, false, false, true, ZERO_HASH32)
 }
 
 pub fn broker_commit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
@@ -3362,16 +3425,16 @@ pub fn broker_commit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
             .Some(_) => {},
             .None => {
                 if broker_retired_match(st, run_id, attempt) {
-                    return BrokerCommitPrep { kind: 2u8, commit: broker_commit_result(false, true, false, digest), journal: .None, receipt: .None, unit: Unit { ordinal: 0u32, frame: 0i32, recipe_index: 0u32 }, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
+                    return BrokerCommitPrep { kind: 2u8, commit: broker_commit_result(false, true, false, false, digest), journal: .None, receipt: .None, unit: Unit { ordinal: 0u32, frame: 0i32, recipe_index: 0u32 }, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
                 }
-                return BrokerCommitPrep { kind: 3u8, commit: broker_commit_result(false, false, false, digest), journal: .None, receipt: .None, unit: Unit { ordinal: 0u32, frame: 0i32, recipe_index: 0u32 }, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
+                return BrokerCommitPrep { kind: 3u8, commit: broker_commit_result(false, false, false, false, digest), journal: .None, receipt: .None, unit: Unit { ordinal: 0u32, frame: 0i32, recipe_index: 0u32 }, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
             },
         }
         let ri = broker_run_idx(st, run_id) ?? 0u64
         let ei = broker_extra_idx(st, run_id) ?? 0u64
         let r = st.runs[ri].clone()
         let ex = st.run_extra[ei].clone()
-        let oc = broker_commit_result(false, false, false, digest)
+        let oc = broker_commit_result(false, false, false, false, digest)
         if r.cancelled {
             return BrokerCommitPrep { kind: 4u8, commit: oc, journal: .None, receipt: .None, unit: Unit { ordinal: ordinal, frame: frame, recipe_index: 0u32 }, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
         }
@@ -3393,31 +3456,35 @@ pub fn broker_commit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         match sched_done_hash(r.scheduler, ordinal) {
             .Some(existing) => {
                 let slot = r.scheduler.slots[oidx].clone()
-                if id16_eq(slot.attempt, attempt) && hash32_eq(slot.peer, owner.peer) {
-                    return BrokerCommitPrep { kind: 1u8, commit: broker_commit_result(false, false, true, existing), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
+                if id16_eq(slot.attempt, attempt) && hash32_eq(slot.peer, owner.peer)
+                    && hash32_eq(existing, digest) {
+                    return BrokerCommitPrep { kind: 1u8, commit: broker_commit_result(false, false, true, false, existing), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
                 }
                 if sched_is_benign_superseded(r.scheduler, attempt, ordinal) {
-                    return BrokerCommitPrep { kind: 1u8, commit: broker_commit_result(false, false, true, existing), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
+                    return BrokerCommitPrep { kind: 1u8, commit: broker_superseded_commit(), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
                 }
                 let genuine = sched_stale_upload(r.scheduler, owner, attempt, ordinal, now_ms)
                 if genuine {
                     st.stale_rejections = st.stale_rejections.saturating_add(1u64)
                     st.run_extra[ei].stale_in_run = st.run_extra[ei].stale_in_run.saturating_add(1u64)
-                    return BrokerCommitPrep { kind: 1u8, commit: broker_commit_result(false, true, false, digest), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
+                    return BrokerCommitPrep { kind: 1u8, commit: broker_commit_result(false, true, false, false, digest), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
                 }
-                return BrokerCommitPrep { kind: 1u8, commit: broker_commit_result(false, false, false, digest), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
+                return BrokerCommitPrep { kind: 1u8, commit: broker_commit_result(false, false, false, false, digest), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
             },
             .None => {},
         }
         if !sched_current(r.scheduler, owner, attempt, ordinal, now_ms) {
+            if sched_is_benign_superseded(r.scheduler, attempt, ordinal) {
+                return BrokerCommitPrep { kind: 1u8, commit: broker_superseded_commit(), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
+            }
             let genuine = sched_stale_upload(r.scheduler, owner, attempt, ordinal, now_ms)
             if genuine {
                 st.stale_rejections = st.stale_rejections.saturating_add(1u64)
                 st.run_extra[ei].stale_in_run = st.run_extra[ei].stale_in_run.saturating_add(1u64)
                 sched_note_stale(mut st.runs[ri].scheduler, true)
-                return BrokerCommitPrep { kind: 1u8, commit: broker_commit_result(false, true, false, digest), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
+                return BrokerCommitPrep { kind: 1u8, commit: broker_commit_result(false, true, false, false, digest), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
             }
-            return BrokerCommitPrep { kind: 1u8, commit: broker_commit_result(false, false, false, digest), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
+            return BrokerCommitPrep { kind: 1u8, commit: broker_commit_result(false, false, false, false, digest), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
         }
         let dims = match r.spec.recipe.dimensions() {
             .Some(d) => d,
@@ -3447,19 +3514,48 @@ pub fn broker_commit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     broker_validate_image_commit(bytes, prep.dims.0, prep.dims.1)?
     let now2 = fos_now_ms()
     // Recheck authority/current, then append journal outside the lock.
-    let ok_again = h.with_mutex { mut st =>
-        let Some(ri) = broker_run_idx(st, run_id) else { return false }
-        let Some(ei) = broker_extra_idx(st, run_id) else { return false }
+    let gate = h.with_mutex { mut st =>
+        let Some(ri) = broker_run_idx(st, run_id) else { return 4u8 }
+        let Some(ei) = broker_extra_idx(st, run_id) else { return 4u8 }
         let r = st.runs[ri].clone()
         let ex = st.run_extra[ei].clone()
-        if r.cancelled { return false }
-        if !broker_access_current(st, r.clone(), ex) { return false }
-        if !broker_owner_peer_allowed(st, owner, r.clone(), now2) { return false }
-        sched_current(r.scheduler, owner, attempt, ordinal, now2)
+        if r.cancelled { return 4u8 }
+        if !broker_access_current(st, r.clone(), ex) { return 4u8 }
+        if !broker_owner_peer_allowed(st, owner, r.clone(), now2) { return 4u8 }
+        if sched_is_benign_superseded(r.scheduler, attempt, ordinal) { return 3u8 }
+        let oidx = ordinal.to_u64()
+        match sched_done_hash(r.scheduler, ordinal) {
+            .Some(existing) => {
+                let slot = r.scheduler.slots[oidx].clone()
+                if id16_eq(slot.attempt, attempt) && hash32_eq(slot.peer, owner.peer) && hash32_eq(existing, digest) {
+                    return 1u8
+                }
+                let genuine = sched_stale_upload(r.scheduler, owner, attempt, ordinal, now2)
+                if genuine {
+                    st.stale_rejections = st.stale_rejections.saturating_add(1u64)
+                    st.run_extra[ei].stale_in_run = st.run_extra[ei].stale_in_run.saturating_add(1u64)
+                    return 2u8
+                }
+                return 4u8
+            },
+            .None => {},
+        }
+        if !sched_current(r.scheduler, owner, attempt, ordinal, now2) {
+            if sched_is_benign_superseded(r.scheduler, attempt, ordinal) { return 3u8 }
+            let genuine = sched_stale_upload(r.scheduler, owner, attempt, ordinal, now2)
+            if genuine {
+                st.stale_rejections = st.stale_rejections.saturating_add(1u64)
+                st.run_extra[ei].stale_in_run = st.run_extra[ei].stale_in_run.saturating_add(1u64)
+                return 2u8
+            }
+            return 4u8
+        }
+        0u8
     }
-    if !ok_again {
-        return broker_commit_result(false, false, false, digest)
-    }
+    if gate == 3u8 { return broker_superseded_commit() }
+    if gate == 1u8 { return broker_commit_result(false, false, true, false, digest) }
+    if gate == 2u8 { return broker_commit_result(false, true, false, false, digest) }
+    if gate != 0u8 { return broker_commit_result(false, false, false, false, digest) }
     let journal = match prep.journal {
         .Some(j) => j,
         .None => fail farm_err_at(.Other, "missing journal for commit", "commit frame", "Restart the Home broker."),
@@ -3482,10 +3578,39 @@ pub fn broker_commit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         let ex = st.run_extra[ei].clone()
         if r.cancelled || !broker_access_current(st, r.clone(), ex) { return 4u8 }
         if !broker_owner_peer_allowed(st, owner, r.clone(), now2) { return 4u8 }
+        if sched_is_benign_superseded(r.scheduler, attempt, ordinal) { return 3u8 }
+        let oidx = ordinal.to_u64()
+        match sched_done_hash(r.scheduler, ordinal) {
+            .Some(existing) => {
+                let slot = r.scheduler.slots[oidx].clone()
+                if id16_eq(slot.attempt, attempt) && hash32_eq(slot.peer, owner.peer) && hash32_eq(existing, digest) {
+                    return 1u8
+                }
+                let genuine = sched_stale_upload(r.scheduler, owner, attempt, ordinal, now2)
+                if genuine {
+                    st.stale_rejections = st.stale_rejections.saturating_add(1u64)
+                    st.run_extra[ei].stale_in_run = st.run_extra[ei].stale_in_run.saturating_add(1u64)
+                    return 2u8
+                }
+                return 4u8
+            },
+            .None => {},
+        }
+        if !sched_current(r.scheduler, owner, attempt, ordinal, now2) {
+            if sched_is_benign_superseded(r.scheduler, attempt, ordinal) { return 3u8 }
+            let genuine = sched_stale_upload(r.scheduler, owner, attempt, ordinal, now2)
+            if genuine {
+                st.stale_rejections = st.stale_rejections.saturating_add(1u64)
+                st.run_extra[ei].stale_in_run = st.run_extra[ei].stale_in_run.saturating_add(1u64)
+                return 2u8
+            }
+            return 4u8
+        }
         let elapsed_ms = if now2 >= r.started_ms { now2 - r.started_ms } else { 0u64 }
         let rr = r.clone()
         let ok = try { sched_commit(mut rr.scheduler, owner, attempt, ordinal, digest, broker_clamp_u32(elapsed_ms), now2)? } catch {
             FarmError { kind, .. } => {
+                if sched_is_benign_superseded(st.runs[ri].scheduler, attempt, ordinal) { return 3u8 }
                 if kind == .Conflict || kind == .Cancelled {
                     st.stale_rejections = st.stale_rejections.saturating_add(1u64)
                     st.run_extra[ei].stale_in_run = st.run_extra[ei].stale_in_run.saturating_add(1u64)
@@ -3493,6 +3618,25 @@ pub fn broker_commit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
                 }
                 return 4u8
             },
+        }
+        if !ok {
+            if sched_is_benign_superseded(rr.scheduler, attempt, ordinal) { return 3u8 }
+            match sched_done_hash(rr.scheduler, ordinal) {
+                .Some(existing) => {
+                    let slot = rr.scheduler.slots[oidx].clone()
+                    if id16_eq(slot.attempt, attempt) && hash32_eq(slot.peer, owner.peer) && hash32_eq(existing, digest) {
+                        return 1u8
+                    }
+                    let genuine = sched_stale_upload(rr.scheduler, owner, attempt, ordinal, now2)
+                    if genuine {
+                        st.stale_rejections = st.stale_rejections.saturating_add(1u64)
+                        st.run_extra[ei].stale_in_run = st.run_extra[ei].stale_in_run.saturating_add(1u64)
+                        return 2u8
+                    }
+                    return 4u8
+                },
+                .None => return 4u8,
+            }
         }
         let jw = st.runs[ri].journal.clone()
         let wrote = try { jnl_append_staged(mut jw, receipt.clone(), bytes.len())?; true } catch {
@@ -3504,9 +3648,6 @@ pub fn broker_commit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         if !wrote { return 6u8 }
         st.runs[ri].scheduler = rr.scheduler
         st.runs[ri].journal = jw
-        if !ok {
-            return 1u8
-        }
         st.run_extra[ei].receipts.push(BrokerPendingReceipt { receipt: receipt.clone(), elapsed_ms: elapsed_ms, unit: prep.unit })
         st.run_extra[ei].last_committed = .Some(frame)
         let is_local = false
@@ -3539,12 +3680,13 @@ pub fn broker_commit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         0u8
     }
     if jnl_err is .Some(je) { fail je }
-    // committed: 0 accepted, 1 duplicate, 2 stale, 4 conflict
+    // committed: 0 accepted, 1 duplicate, 2 stale, 3 superseded, 4 conflict
     match committed {
-        0u8 => broker_commit_result(true, false, false, digest),
-        1u8 => broker_commit_result(false, false, true, digest),
-        2u8 => broker_commit_result(false, true, false, digest),
-        _ => broker_commit_result(false, false, false, digest),
+        0u8 => broker_commit_result(true, false, false, false, digest),
+        1u8 => broker_commit_result(false, false, true, false, digest),
+        2u8 => broker_commit_result(false, true, false, false, digest),
+        3u8 => broker_superseded_commit(),
+        _ => broker_commit_result(false, false, false, false, digest),
     }
 }
 
@@ -3595,16 +3737,16 @@ pub fn broker_commit_flush(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
                         .None => {},
                     }
                     broker_bump(mut st)
-                    return BrokerCommitPrep { kind: 2u8, commit: broker_commit_result(false, true, false, digest), journal: .None, receipt: .None, unit: Unit { ordinal: ordinal, frame: frame, recipe_index: 0u32 }, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
+                    return BrokerCommitPrep { kind: 2u8, commit: broker_commit_result(false, true, false, false, digest), journal: .None, receipt: .None, unit: Unit { ordinal: ordinal, frame: frame, recipe_index: 0u32 }, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
                 }
-                return BrokerCommitPrep { kind: 3u8, commit: broker_commit_result(false, false, false, digest), journal: .None, receipt: .None, unit: Unit { ordinal: ordinal, frame: frame, recipe_index: 0u32 }, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
+                return BrokerCommitPrep { kind: 3u8, commit: broker_commit_result(false, false, false, false, digest), journal: .None, receipt: .None, unit: Unit { ordinal: ordinal, frame: frame, recipe_index: 0u32 }, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
             },
         }
         let ri = broker_run_idx(st, run_id) ?? 0u64
         let ei = broker_extra_idx(st, run_id) ?? 0u64
         let r = st.runs[ri].clone()
         let ex = st.run_extra[ei].clone()
-        let oc = broker_commit_result(false, false, false, digest)
+        let oc = broker_commit_result(false, false, false, false, digest)
         let unit = Unit { ordinal: ordinal, frame: frame, recipe_index: 0u32 }
         if r.cancelled || !broker_access_current(st, r.clone(), ex.clone())
             || !broker_owner_peer_allowed(st, owner, r.clone(), now_ms) {
@@ -3617,30 +3759,34 @@ pub fn broker_commit_flush(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         match sched_done_hash(r.scheduler, ordinal) {
             .Some(existing) => {
                 let slot = r.scheduler.slots[oidx].clone()
-                if id16_eq(slot.attempt, attempt) && hash32_eq(slot.peer, owner.peer) {
-                    return BrokerCommitPrep { kind: 1u8, commit: broker_commit_result(false, false, true, existing), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
+                if id16_eq(slot.attempt, attempt) && hash32_eq(slot.peer, owner.peer)
+                    && hash32_eq(existing, digest) {
+                    return BrokerCommitPrep { kind: 1u8, commit: broker_commit_result(false, false, true, false, existing), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
                 }
                 if sched_is_benign_superseded(r.scheduler, attempt, ordinal) {
-                    return BrokerCommitPrep { kind: 1u8, commit: broker_commit_result(false, false, true, existing), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
+                    return BrokerCommitPrep { kind: 1u8, commit: broker_superseded_commit(), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
                 }
                 let genuine = sched_stale_upload(r.scheduler, owner, attempt, ordinal, now_ms)
                 if genuine {
                     st.stale_rejections = st.stale_rejections.saturating_add(1u64)
                     st.run_extra[ei].stale_in_run = st.run_extra[ei].stale_in_run.saturating_add(1u64)
-                    return BrokerCommitPrep { kind: 1u8, commit: broker_commit_result(false, true, false, digest), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
+                    return BrokerCommitPrep { kind: 1u8, commit: broker_commit_result(false, true, false, false, digest), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
                 }
-                return BrokerCommitPrep { kind: 1u8, commit: broker_commit_result(false, false, false, digest), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
+                return BrokerCommitPrep { kind: 1u8, commit: broker_commit_result(false, false, false, false, digest), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
             },
             .None => {},
         }
         if !sched_current(r.scheduler, owner, attempt, ordinal, now_ms) {
+            if sched_is_benign_superseded(r.scheduler, attempt, ordinal) {
+                return BrokerCommitPrep { kind: 1u8, commit: broker_superseded_commit(), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
+            }
             let genuine = sched_stale_upload(r.scheduler, owner, attempt, ordinal, now_ms)
             if genuine {
                 st.stale_rejections = st.stale_rejections.saturating_add(1u64)
                 st.run_extra[ei].stale_in_run = st.run_extra[ei].stale_in_run.saturating_add(1u64)
-                return BrokerCommitPrep { kind: 1u8, commit: broker_commit_result(false, true, false, digest), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
+                return BrokerCommitPrep { kind: 1u8, commit: broker_commit_result(false, true, false, false, digest), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
             }
-            return BrokerCommitPrep { kind: 1u8, commit: broker_commit_result(false, false, false, digest), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
+            return BrokerCommitPrep { kind: 1u8, commit: broker_commit_result(false, false, false, false, digest), journal: .None, receipt: .None, unit: unit, dims: (0u32, 0u32), peer_device: .Cpu, mixed: false, owner_home: owner.is_home() }
         }
         let dims = match r.spec.recipe.dimensions() {
             .Some(d) => d,
@@ -3681,10 +3827,39 @@ pub fn broker_commit_flush(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         let ex = st.run_extra[ei].clone()
         if r.cancelled || !broker_access_current(st, r.clone(), ex)
             || !broker_owner_peer_allowed(st, owner, r.clone(), now_ms) { return 4u8 }
+        if sched_is_benign_superseded(r.scheduler, attempt, ordinal) { return 3u8 }
+        let oidx = ordinal.to_u64()
+        match sched_done_hash(r.scheduler, ordinal) {
+            .Some(existing) => {
+                let slot = r.scheduler.slots[oidx].clone()
+                if id16_eq(slot.attempt, attempt) && hash32_eq(slot.peer, owner.peer) && hash32_eq(existing, digest) {
+                    return 1u8
+                }
+                let genuine = sched_stale_upload(r.scheduler, owner, attempt, ordinal, now_ms)
+                if genuine {
+                    st.stale_rejections = st.stale_rejections.saturating_add(1u64)
+                    st.run_extra[ei].stale_in_run = st.run_extra[ei].stale_in_run.saturating_add(1u64)
+                    return 2u8
+                }
+                return 4u8
+            },
+            .None => {},
+        }
+        if !sched_current(r.scheduler, owner, attempt, ordinal, now_ms) {
+            if sched_is_benign_superseded(r.scheduler, attempt, ordinal) { return 3u8 }
+            let genuine = sched_stale_upload(r.scheduler, owner, attempt, ordinal, now_ms)
+            if genuine {
+                st.stale_rejections = st.stale_rejections.saturating_add(1u64)
+                st.run_extra[ei].stale_in_run = st.run_extra[ei].stale_in_run.saturating_add(1u64)
+                return 2u8
+            }
+            return 4u8
+        }
         let elapsed_ms = if now_ms >= r.started_ms { now_ms - r.started_ms } else { 0u64 }
         let rr = r.clone()
         let ok = try { sched_commit_reconnected(mut rr.scheduler, owner, attempt, ordinal, digest, broker_clamp_u32(elapsed_ms), now_ms)? } catch {
             FarmError { kind, .. } => {
+                if sched_is_benign_superseded(st.runs[ri].scheduler, attempt, ordinal) { return 3u8 }
                 if kind == .Conflict || kind == .Cancelled {
                     st.stale_rejections = st.stale_rejections.saturating_add(1u64)
                     st.run_extra[ei].stale_in_run = st.run_extra[ei].stale_in_run.saturating_add(1u64)
@@ -3692,6 +3867,25 @@ pub fn broker_commit_flush(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
                 }
                 return 4u8
             },
+        }
+        if !ok {
+            if sched_is_benign_superseded(rr.scheduler, attempt, ordinal) { return 3u8 }
+            match sched_done_hash(rr.scheduler, ordinal) {
+                .Some(existing) => {
+                    let slot = rr.scheduler.slots[oidx].clone()
+                    if id16_eq(slot.attempt, attempt) && hash32_eq(slot.peer, owner.peer) && hash32_eq(existing, digest) {
+                        return 1u8
+                    }
+                    let genuine = sched_stale_upload(rr.scheduler, owner, attempt, ordinal, now_ms)
+                    if genuine {
+                        st.stale_rejections = st.stale_rejections.saturating_add(1u64)
+                        st.run_extra[ei].stale_in_run = st.run_extra[ei].stale_in_run.saturating_add(1u64)
+                        return 2u8
+                    }
+                    return 4u8
+                },
+                .None => return 4u8,
+            }
         }
         let jw = st.runs[ri].journal.clone()
         let wrote = try { jnl_append_staged(mut jw, receipt.clone(), bytes.len())?; true } catch {
@@ -3703,7 +3897,6 @@ pub fn broker_commit_flush(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         if !wrote { return 6u8 }
         st.runs[ri].scheduler = rr.scheduler
         st.runs[ri].journal = jw
-        if !ok { return 1u8 }
         st.run_extra[ei].receipts.push(BrokerPendingReceipt { receipt: receipt.clone(), elapsed_ms: elapsed_ms, unit: prep.unit })
         st.run_extra[ei].last_committed = .Some(frame)
         if owner.is_home() {
@@ -3734,10 +3927,11 @@ pub fn broker_commit_flush(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     }
     if jnl_err is .Some(je) { fail je }
     match committed {
-        0u8 => broker_commit_result(true, false, false, digest),
-        1u8 => broker_commit_result(false, false, true, digest),
-        2u8 => broker_commit_result(false, true, false, digest),
-        _ => broker_commit_result(false, false, false, digest),
+        0u8 => broker_commit_result(true, false, false, false, digest),
+        1u8 => broker_commit_result(false, false, true, false, digest),
+        2u8 => broker_commit_result(false, true, false, false, digest),
+        3u8 => broker_superseded_commit(),
+        _ => broker_commit_result(false, false, false, false, digest),
     }
 }
 
@@ -4517,10 +4711,10 @@ priv fn broker_fence_peer(mut st: BrokerState, peer: Hash32, now_ms: u64,
             owner_opt = .Some(st.peers[pi].owner)
             let _ = st.peers.try_remove(pi)
             broker_peer_clear_stage(mut st, peer)
-            broker_fail_peer_seeds(mut st, peer)
         },
         .None => {},
     }
+    broker_fail_peer_seeds(mut st, peer)
     let owners = Vec.new<Owner>()
     match owner_opt {
         .Some(o) => owners.push(o),
