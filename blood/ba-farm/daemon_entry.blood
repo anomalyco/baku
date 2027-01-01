@@ -34,6 +34,9 @@ pub struct DentryPolicy {
     pub relay: bool,
     pub mdns: bool,
     pub loopback: bool,
+    pub relay_url: str,
+    pub relay_only: bool,
+    pub stun_addr: str,
     pub mixed: Option<bool>,
     pub device: Option<str>,
     pub edit_projects: Vec<str>,
@@ -343,6 +346,9 @@ priv fn dentry_parse_broker_flags(role: Role, flags: Vec<str>) -> DentryPolicy f
         relay: false,
         mdns: false,
         loopback: false,
+        relay_url: "",
+        relay_only: false,
+        stun_addr: "",
         mixed: .None,
         device: .None,
         edit_projects: Vec.new<str>(),
@@ -660,6 +666,9 @@ priv fn dentry_policy_load(base: str) -> DentryPolicy needs { FarmOs } fails { F
         relay: tp.relay,
         mdns: tp.mdns,
         loopback: tp.loopback,
+        relay_url: tp.relay_url.clone(),
+        relay_only: tp.relay_only,
+        stun_addr: tp.stun_addr.clone(),
         mixed: tp.mixed,
         device: tp.device,
         edit_projects: tp.edit_projects,
@@ -2293,6 +2302,9 @@ priv fn dentry_merge_policy(base: DentryPolicy, flags: DentryPolicy) -> DentryPo
         relay: base.relay,
         mdns: base.mdns,
         loopback: base.loopback,
+        relay_url: base.relay_url.clone(),
+        relay_only: base.relay_only,
+        stun_addr: base.stun_addr.clone(),
         mixed: base.mixed,
         device: base.device.clone(),
         edit_projects: base.edit_projects.clone(),
@@ -2313,8 +2325,27 @@ priv fn dentry_merge_policy(base: DentryPolicy, flags: DentryPolicy) -> DentryPo
 }
 
 priv fn dentry_policy_network_ok(policy: DentryPolicy) -> () fails { FarmError } {
-    if policy.loopback && (policy.relay || policy.mdns) {
-        fail dentry_err(.Permanent, "invalid route policy: loopback cannot be combined with relay or mdns", "farm-policy.json", "set exactly one of loopback or relay")
+    if policy.loopback && (policy.relay || policy.mdns || policy.relay_only) {
+        fail dentry_err(.Permanent, "invalid route policy: loopback cannot be combined with relay, mdns, or relay_only", "farm-policy.json", "set exactly one of loopback or relay")
+    }
+    if policy.relay_only && !policy.relay {
+        fail dentry_err(.Permanent, "invalid route policy: relay_only requires relay", "farm-policy.json", "enable relay or clear relay_only")
+    }
+    if policy.relay_url.len() > 0u64 {
+        match p2pt_parse_relay_url(policy.relay_url) {
+            .Ok(u) => {
+                if u.canonical != policy.relay_url {
+                    fail dentry_err(.Permanent, "invalid route policy: relay_url must be canonical", "farm-policy.json", "use the canonical http(s) relay URL")
+                }
+            },
+            .Err(_) => fail dentry_err(.Permanent, "invalid route policy: relay_url", "farm-policy.json", "set relay_url to a valid http(s) or ws(s) relay URL"),
+        }
+    }
+    if policy.stun_addr.len() > 0u64 {
+        match p2p_endpoint.me_parse_host_port(policy.stun_addr) {
+            .Ok(_) => (),
+            .Err(_) => fail dentry_err(.Permanent, "invalid route policy: stun_addr", "farm-policy.json", "set stun_addr to a valid STUN host:port"),
+        }
     }
 }
 
@@ -2329,8 +2360,9 @@ priv fn dentry_make_bind(policy: DentryPolicy, seed: Hash32) -> BindConfig {
         relay: policy.relay,
         mdns: policy.mdns,
         loopback: policy.loopback,
-        relay_only: false,
-        relay_url: "",
+        relay_only: policy.relay_only,
+        relay_url: policy.relay_url.clone(),
+        stun_addr: policy.stun_addr.clone(),
         port: 0u16,
         alpns,
         seed: Option.Some(seed),
@@ -3202,6 +3234,9 @@ pub fn dentry_run_ephemeral(opts: DentryOpts, stop: view std.sync.Shared<std.syn
         relay: !policy_base.loopback,
         mdns: false,
         loopback: policy_base.loopback,
+        relay_url: policy_base.relay_url.clone(),
+        relay_only: false,
+        stun_addr: policy_base.stun_addr.clone(),
         mixed: policy_base.mixed,
         device: policy_base.device.clone(),
         edit_projects: policy_base.edit_projects.clone(),

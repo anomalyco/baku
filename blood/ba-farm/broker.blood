@@ -151,6 +151,62 @@ pub struct BrokerStats {
     pub cancelled: bool,
 }
 
+pub struct BrokerConnTelemetry {
+    pub path_detail: str,
+    pub srflx: str,
+    pub ice_gen: u64,
+    pub ice_restarts: u32,
+    pub direct_upgrades: u32,
+    pub relay_failovers: u32,
+    pub bytes_tx_direct: u64,
+    pub bytes_tx_relay: u64,
+    pub bytes_rx_direct: u64,
+    pub bytes_rx_relay: u64,
+    pub relay_max_data_bytes: u64,
+    pub relay_max_tx_buf_bytes: u64,
+    pub relay_rate_per_sec: u64,
+    pub relay_rate_burst: u64,
+    pub relay_paused: bool,
+    pub relay_bp_pauses: u64,
+    pub relay_bp_resumes: u64,
+    pub relay_bp_drops: u64,
+    pub relay_cwnd_bytes: u64,
+    pub relay_max_cwnd_bytes: u64,
+    pub relay_rate_limited: u64,
+    pub relay_fast_rtx: u64,
+    pub dup_frames_dropped: u64,
+    pub tx_full_count: u64,
+}
+
+pub fn broker_conn_telemetry_default() -> BrokerConnTelemetry {
+    BrokerConnTelemetry {
+        path_detail: "",
+        srflx: "",
+        ice_gen: 0u64,
+        ice_restarts: 0u32,
+        direct_upgrades: 0u32,
+        relay_failovers: 0u32,
+        bytes_tx_direct: 0u64,
+        bytes_tx_relay: 0u64,
+        bytes_rx_direct: 0u64,
+        bytes_rx_relay: 0u64,
+        relay_max_data_bytes: 0u64,
+        relay_max_tx_buf_bytes: 0u64,
+        relay_rate_per_sec: 0u64,
+        relay_rate_burst: 0u64,
+        relay_paused: false,
+        relay_bp_pauses: 0u64,
+        relay_bp_resumes: 0u64,
+        relay_bp_drops: 0u64,
+        relay_cwnd_bytes: 0u64,
+        relay_max_cwnd_bytes: 0u64,
+        relay_rate_limited: 0u64,
+        relay_fast_rtx: 0u64,
+        dup_frames_dropped: 0u64,
+        tx_full_count: 0u64,
+    }
+}
+
 pub const broker_MAX_RUNS: u32 = 16u32
 pub const broker_MAX_HISTORY: u32 = 8u32
 pub const broker_RETIRED_RUNS: u32 = 32u32
@@ -253,6 +309,30 @@ priv struct BrokerPeerMeta {
     rtt_us: u64,
     baseline_us: u64,
     remote_stage: Option<RemoteRunStage>,
+    path_detail: str,
+    srflx: str,
+    ice_gen: u64,
+    ice_restarts: u32,
+    direct_upgrades: u32,
+    relay_failovers: u32,
+    bytes_tx_direct: u64,
+    bytes_tx_relay: u64,
+    bytes_rx_direct: u64,
+    bytes_rx_relay: u64,
+    relay_max_data_bytes: u64,
+    relay_max_tx_buf_bytes: u64,
+    relay_rate_per_sec: u64,
+    relay_rate_burst: u64,
+    relay_paused: bool,
+    relay_bp_pauses: u64,
+    relay_bp_resumes: u64,
+    relay_bp_drops: u64,
+    relay_cwnd_bytes: u64,
+    relay_max_cwnd_bytes: u64,
+    relay_rate_limited: u64,
+    relay_fast_rtx: u64,
+    dup_frames_dropped: u64,
+    tx_full_count: u64,
     cached_chunks: Vec<Hash32>,
 }
 
@@ -584,6 +664,30 @@ priv fn broker_meta_default(id: Hash32) -> BrokerPeerMeta {
         rtt_us: 0u64,
         baseline_us: 0u64,
         remote_stage: .None,
+        path_detail: "",
+        srflx: "",
+        ice_gen: 0u64,
+        ice_restarts: 0u32,
+        direct_upgrades: 0u32,
+        relay_failovers: 0u32,
+        bytes_tx_direct: 0u64,
+        bytes_tx_relay: 0u64,
+        bytes_rx_direct: 0u64,
+        bytes_rx_relay: 0u64,
+        relay_max_data_bytes: 0u64,
+        relay_max_tx_buf_bytes: 0u64,
+        relay_rate_per_sec: 0u64,
+        relay_rate_burst: 0u64,
+        relay_paused: false,
+        relay_bp_pauses: 0u64,
+        relay_bp_resumes: 0u64,
+        relay_bp_drops: 0u64,
+        relay_cwnd_bytes: 0u64,
+        relay_max_cwnd_bytes: 0u64,
+        relay_rate_limited: 0u64,
+        relay_fast_rtx: 0u64,
+        dup_frames_dropped: 0u64,
+        tx_full_count: 0u64,
         cached_chunks: Vec.new<Hash32>(),
     }
 }
@@ -613,6 +717,30 @@ priv fn broker_meta_ensure(mut st: BrokerState, id: Hash32) -> u64 {
                 rtt_us: 0u64,
                 baseline_us: 0u64,
                 remote_stage: .None,
+                path_detail: "",
+                srflx: "",
+                ice_gen: 0u64,
+                ice_restarts: 0u32,
+                direct_upgrades: 0u32,
+                relay_failovers: 0u32,
+                bytes_tx_direct: 0u64,
+                bytes_tx_relay: 0u64,
+                bytes_rx_direct: 0u64,
+                bytes_rx_relay: 0u64,
+                relay_max_data_bytes: 0u64,
+                relay_max_tx_buf_bytes: 0u64,
+                relay_rate_per_sec: 0u64,
+                relay_rate_burst: 0u64,
+                relay_paused: false,
+                relay_bp_pauses: 0u64,
+                relay_bp_resumes: 0u64,
+                relay_bp_drops: 0u64,
+                relay_cwnd_bytes: 0u64,
+                relay_max_cwnd_bytes: 0u64,
+                relay_rate_limited: 0u64,
+                relay_fast_rtx: 0u64,
+                dup_frames_dropped: 0u64,
+                tx_full_count: 0u64,
                 cached_chunks: Vec.new<Hash32>(),
             })
             st.peer_meta.len() - 1u64
@@ -4950,6 +5078,74 @@ pub fn broker_peer_path_report(h: view std.sync.Shared<std.sync.Mutex<BrokerStat
     }
 }
 
+pub fn broker_peer_conn_report(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  peer: Hash32, path: PathKind, rtt_us: u64, t: BrokerConnTelemetry) -> () needs {} {
+    h.with_mutex { mut st =>
+        let mi = broker_meta_ensure(mut st, peer)
+        let next_rtt = if rtt_us > 0u64 { rtt_us } else { st.peer_meta[mi].rtt_us }
+        let changed = st.peer_meta[mi].path != path
+            || st.peer_meta[mi].rtt_us != next_rtt
+            || st.peer_meta[mi].path_detail != t.path_detail
+            || st.peer_meta[mi].srflx != t.srflx
+            || st.peer_meta[mi].ice_gen != t.ice_gen
+            || st.peer_meta[mi].ice_restarts != t.ice_restarts
+            || st.peer_meta[mi].direct_upgrades != t.direct_upgrades
+            || st.peer_meta[mi].relay_failovers != t.relay_failovers
+            || st.peer_meta[mi].bytes_tx_direct != t.bytes_tx_direct
+            || st.peer_meta[mi].bytes_tx_relay != t.bytes_tx_relay
+            || st.peer_meta[mi].bytes_rx_direct != t.bytes_rx_direct
+            || st.peer_meta[mi].bytes_rx_relay != t.bytes_rx_relay
+            || st.peer_meta[mi].relay_max_data_bytes != t.relay_max_data_bytes
+            || st.peer_meta[mi].relay_max_tx_buf_bytes != t.relay_max_tx_buf_bytes
+            || st.peer_meta[mi].relay_rate_per_sec != t.relay_rate_per_sec
+            || st.peer_meta[mi].relay_rate_burst != t.relay_rate_burst
+            || st.peer_meta[mi].relay_paused != t.relay_paused
+            || st.peer_meta[mi].relay_bp_pauses != t.relay_bp_pauses
+            || st.peer_meta[mi].relay_bp_resumes != t.relay_bp_resumes
+            || st.peer_meta[mi].relay_bp_drops != t.relay_bp_drops
+            || st.peer_meta[mi].relay_cwnd_bytes != t.relay_cwnd_bytes
+            || st.peer_meta[mi].relay_max_cwnd_bytes != t.relay_max_cwnd_bytes
+            || st.peer_meta[mi].relay_rate_limited != t.relay_rate_limited
+            || st.peer_meta[mi].relay_fast_rtx != t.relay_fast_rtx
+            || st.peer_meta[mi].dup_frames_dropped != t.dup_frames_dropped
+            || st.peer_meta[mi].tx_full_count != t.tx_full_count
+        st.peer_meta[mi].path = path
+        if rtt_us > 0u64 {
+            st.peer_meta[mi].rtt_us = rtt_us
+            if st.peer_meta[mi].baseline_us == 0u64 || rtt_us < st.peer_meta[mi].baseline_us {
+                st.peer_meta[mi].baseline_us = rtt_us
+            }
+        }
+        st.peer_meta[mi].path_detail = t.path_detail.clone()
+        st.peer_meta[mi].srflx = t.srflx.clone()
+        st.peer_meta[mi].ice_gen = t.ice_gen
+        st.peer_meta[mi].ice_restarts = t.ice_restarts
+        st.peer_meta[mi].direct_upgrades = t.direct_upgrades
+        st.peer_meta[mi].relay_failovers = t.relay_failovers
+        st.peer_meta[mi].bytes_tx_direct = t.bytes_tx_direct
+        st.peer_meta[mi].bytes_tx_relay = t.bytes_tx_relay
+        st.peer_meta[mi].bytes_rx_direct = t.bytes_rx_direct
+        st.peer_meta[mi].bytes_rx_relay = t.bytes_rx_relay
+        st.peer_meta[mi].relay_max_data_bytes = t.relay_max_data_bytes
+        st.peer_meta[mi].relay_max_tx_buf_bytes = t.relay_max_tx_buf_bytes
+        st.peer_meta[mi].relay_rate_per_sec = t.relay_rate_per_sec
+        st.peer_meta[mi].relay_rate_burst = t.relay_rate_burst
+        st.peer_meta[mi].relay_paused = t.relay_paused
+        st.peer_meta[mi].relay_bp_pauses = t.relay_bp_pauses
+        st.peer_meta[mi].relay_bp_resumes = t.relay_bp_resumes
+        st.peer_meta[mi].relay_bp_drops = t.relay_bp_drops
+        st.peer_meta[mi].relay_cwnd_bytes = t.relay_cwnd_bytes
+        st.peer_meta[mi].relay_max_cwnd_bytes = t.relay_max_cwnd_bytes
+        st.peer_meta[mi].relay_rate_limited = t.relay_rate_limited
+        st.peer_meta[mi].relay_fast_rtx = t.relay_fast_rtx
+        st.peer_meta[mi].dup_frames_dropped = t.dup_frames_dropped
+        st.peer_meta[mi].tx_full_count = t.tx_full_count
+        if changed {
+            broker_bump(mut st)
+        }
+    }
+}
+
 pub fn broker_peer_bytes_report(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
   peer: Hash32, input_bytes: u64, peer_bytes: u64, cache_hits: u64, now_ms: u64) -> () needs {} {
     h.with_mutex { mut st =>
@@ -5040,6 +5236,33 @@ pub fn broker_revoke_text(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
 priv fn broker_status_write_opt_str(mut w: JsonWriter, name: str, value: str) -> () {
     w.key(name)
     if value.len() > 0u64 { w.str(value) } else { w.null() }
+}
+
+pub fn broker_status_write_conn_telemetry(mut w: JsonWriter, t: BrokerConnTelemetry) -> () {
+    w.field_str("path_detail", t.path_detail.clone())
+    w.field_str("srflx", t.srflx.clone())
+    w.field_u64("ice_gen", t.ice_gen)
+    w.field_u64("ice_restarts", t.ice_restarts.to_u64())
+    w.field_u64("direct_upgrades", t.direct_upgrades.to_u64())
+    w.field_u64("relay_failovers", t.relay_failovers.to_u64())
+    w.field_u64("bytes_tx_direct", t.bytes_tx_direct)
+    w.field_u64("bytes_tx_relay", t.bytes_tx_relay)
+    w.field_u64("bytes_rx_direct", t.bytes_rx_direct)
+    w.field_u64("bytes_rx_relay", t.bytes_rx_relay)
+    w.field_u64("relay_max_data_bytes", t.relay_max_data_bytes)
+    w.field_u64("relay_max_tx_buf_bytes", t.relay_max_tx_buf_bytes)
+    w.field_u64("relay_rate_per_sec", t.relay_rate_per_sec)
+    w.field_u64("relay_rate_burst", t.relay_rate_burst)
+    w.field_bool("relay_paused", t.relay_paused)
+    w.field_u64("relay_bp_pauses", t.relay_bp_pauses)
+    w.field_u64("relay_bp_resumes", t.relay_bp_resumes)
+    w.field_u64("relay_bp_drops", t.relay_bp_drops)
+    w.field_u64("relay_cwnd_bytes", t.relay_cwnd_bytes)
+    w.field_u64("relay_max_cwnd_bytes", t.relay_max_cwnd_bytes)
+    w.field_u64("relay_rate_limited", t.relay_rate_limited)
+    w.field_u64("relay_fast_rtx", t.relay_fast_rtx)
+    w.field_u64("dup_frames_dropped", t.dup_frames_dropped)
+    w.field_u64("tx_full_count", t.tx_full_count)
 }
 
 priv fn broker_status_leased(st: BrokerState, peer: Hash32) -> Vec<i32> {
@@ -5169,6 +5392,32 @@ priv fn broker_status_peer_row(mut w: JsonWriter, st: BrokerState, p: BrokerPeer
     if meta.rtt_us > 0u64 { w.u64(meta.rtt_us / 1000u64) } else { w.null() }
     w.key("rtt_us")
     if meta.rtt_us > 0u64 { w.u64(meta.rtt_us) } else { w.null() }
+    broker_status_write_conn_telemetry(mut w, BrokerConnTelemetry {
+        path_detail: meta.path_detail.clone(),
+        srflx: meta.srflx.clone(),
+        ice_gen: meta.ice_gen,
+        ice_restarts: meta.ice_restarts,
+        direct_upgrades: meta.direct_upgrades,
+        relay_failovers: meta.relay_failovers,
+        bytes_tx_direct: meta.bytes_tx_direct,
+        bytes_tx_relay: meta.bytes_tx_relay,
+        bytes_rx_direct: meta.bytes_rx_direct,
+        bytes_rx_relay: meta.bytes_rx_relay,
+        relay_max_data_bytes: meta.relay_max_data_bytes,
+        relay_max_tx_buf_bytes: meta.relay_max_tx_buf_bytes,
+        relay_rate_per_sec: meta.relay_rate_per_sec,
+        relay_rate_burst: meta.relay_rate_burst,
+        relay_paused: meta.relay_paused,
+        relay_bp_pauses: meta.relay_bp_pauses,
+        relay_bp_resumes: meta.relay_bp_resumes,
+        relay_bp_drops: meta.relay_bp_drops,
+        relay_cwnd_bytes: meta.relay_cwnd_bytes,
+        relay_max_cwnd_bytes: meta.relay_max_cwnd_bytes,
+        relay_rate_limited: meta.relay_rate_limited,
+        relay_fast_rtx: meta.relay_fast_rtx,
+        dup_frames_dropped: meta.dup_frames_dropped,
+        tx_full_count: meta.tx_full_count,
+    })
     broker_status_write_opt_str(mut w, "reason", reason_s)
     w.key("leased")
     w.begin_arr()
@@ -5221,6 +5470,7 @@ priv fn broker_status_local_row(mut w: JsonWriter, st: BrokerState, role_s: str)
     w.field_str("cycles", dev.to_str())
     w.field_str("role", role_s)
     w.field_str("path", "direct")
+    broker_status_write_conn_telemetry(mut w, broker_conn_telemetry_default())
     w.key("leased")
     w.begin_arr()
     for f in leased { w.i64(f.to_i64()) }

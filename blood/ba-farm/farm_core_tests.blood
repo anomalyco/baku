@@ -1588,6 +1588,7 @@ priv fn ftest_loopback_cfg(alpns: Vec<str>) -> BindConfig {
         loopback: true,
         relay_only: false,
         relay_url: "",
+        stun_addr: "",
         port: 0u16,
         alpns: alpns.clone(),
         seed: .None,
@@ -2175,5 +2176,53 @@ test "remote op liveness, progress renewal and cloud permit touch have no wall-c
         assert !bcloud_pool_touch_permit(mut pool, kf, pt)
         assert bcloud_pool_live_permit(pool, kf, pt) is .None
         assert !bcloud_pool_redeem(mut pool, kf, scope, true, pt)
+    }
+}
+test "farm-policy parsing relay_url, relay_only, stun_addr, canonicalization and validation" {
+    provide { std.sys.Host, FarmOs } {
+        let td = std.r#test.TempDir.with_prefix("b-p2p-policy")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let path = dir.clone()
+        path.push("/farm-policy.json")
+        std.sys.Fs.write(path, std.bytes.of_str("{\"relay\":true,\"relay_only\":true,\"relay_url\":\"https://p2p.anoma.ly\",\"stun_addr\":\"stun.example.com:3478\"}"))?
+        let p = trust_policy_load(dir)?
+        assert p.relay && p.relay_only
+        assert p.relay_url == "https://p2p.anoma.ly/"
+        assert p.stun_addr == "stun.example.com:3478"
+        let np = NetworkPolicy {
+            relay: p.relay,
+            mdns: p.mdns,
+            loopback: p.loopback,
+            relay_only: p.relay_only,
+            relay_url: p.relay_url.clone(),
+        }
+        assert np.permits_addr(.Relay { url: "https://P2P.ANOMA.LY/ws" })
+        assert np.permits_addr(.Relay { url: "https://p2p.anoma.ly" })
+        assert !np.permits_addr(.Relay { url: "https://evil.example/" })
+        let dp = dentry_policy_load(dir)?
+        assert dp.relay && dp.relay_only
+        assert dp.relay_url == "https://p2p.anoma.ly/"
+        assert dp.stun_addr == "stun.example.com:3478"
+        let bc = dentry_make_bind(dp, Hash32 { raw: [0x11u8; 32] })
+        assert bc.relay && bc.relay_only
+        assert bc.relay_url == "https://p2p.anoma.ly/"
+        assert bc.stun_addr == "stun.example.com:3478"
+
+        std.sys.Fs.write(path, std.bytes.of_str("{\"relay\":true,\"relay_url\":\"ftp://bad\"}"))?
+        let bad_url = try { let _ = trust_policy_load(dir)?; false } catch { FarmError { .. } => true }
+        assert bad_url
+        std.sys.Fs.write(path, std.bytes.of_str("{\"relay_only\":true}"))?
+        let bad_only = try { let _ = trust_policy_load(dir)?; false } catch { FarmError { .. } => true }
+        assert bad_only
+        std.sys.Fs.write(path, std.bytes.of_str("{\"relay\":true,\"stun_addr\":\"not-a-host-port\"}"))?
+        let bad_stun = try { let _ = trust_policy_load(dir)?; false } catch { FarmError { .. } => true }
+        assert bad_stun
+        std.sys.Fs.write(path, std.bytes.of_str("{\"loopback\":true,\"relay\":true}"))?
+        let bad_loop = try { let _ = trust_policy_load(dir)?; false } catch { FarmError { .. } => true }
+        assert bad_loop
+        std.sys.Fs.write(path, std.bytes.of_str("{\"relay\":true,\"relay_url\":null,\"stun_addr\":null}"))?
+        let p2 = trust_policy_load(dir)?
+        assert p2.relay && !p2.relay_only && p2.relay_url == "" && p2.stun_addr == ""
     }
 }

@@ -1,0 +1,258 @@
+namespace ba_farm
+
+priv fn p2pt_ep_err(e: p2p_endpoint.EndpointErr) -> TransportError {
+    match e {
+        .InvalidConfig { msg } => tp_error(.Route, msg),
+        .Closed => tp_error(.Closed, "endpoint closed"),
+        .Offline => tp_error(.Route, "endpoint offline"),
+        .NotAuthed => tp_error(.Route, "relay not authenticated"),
+        .NotFound => tp_error(.Other, "not found"),
+        .Full => tp_error(.Other, "transport is full"),
+        .TooLarge => tp_error(.Invalid, "frame too large"),
+        .TimedOut => tp_error(.Timeout, "timed out"),
+        .InvalidProtocol => tp_error(.Alpn, "invalid protocol"),
+        .ProtocolConflict => tp_error(.Alpn, "protocol conflict"),
+        .ConnClosed { reason, retryable } => {
+            let _ = retryable
+            let m = p2pt_map_close_reason(reason)
+            tp_error(.Closed, m.2)
+        },
+        .StreamReset { code, .. } => TransportError.new(.Reset, code.to_u64(), "stream reset"),
+        .Signal { message, .. } => tp_error(.Other, message),
+        .Io { msg } => tp_error(.Other, msg),
+        .Tls { msg } => tp_error(.Other, msg),
+        .Dns { msg } => tp_error(.Other, msg),
+        .P2p { .. } => tp_error(.Other, "p2p error"),
+    }
+}
+
+priv fn p2pt_authorize_carrier(peer_key: [u8; 32], protocol: str) -> Option<p2p_conn.CloseReason> {
+    let _ = peer_key
+    if protocol == P2PT_CARRIER_PROTOCOL { return .None }
+    .Some(.PolicyDenied)
+}
+
+priv fn p2pt_make_endpoint_config(seed: [u8; 32], cfg: BindConfig, parsed_relay: Option<P2ptRelayUrl>) -> p2p_endpoint.EndpointConfig {
+    let ecfg = p2p_endpoint.me_config(seed)
+    let urls = Vec.new<str>()
+    if cfg.relay {
+        match parsed_relay {
+            .Some(rr) => urls.push(p2pt_relay_url_ws(rr)),
+            .None => (),
+        }
+    }
+    ecfg.relay_urls = urls
+    if !cfg.relay || cfg.relay_only || cfg.loopback {
+        ecfg.stun = .Disabled
+    } else if cfg.stun_addr.len() > 0u64 {
+        ecfg.stun = .Addr { addr: cfg.stun_addr.clone() }
+    } else {
+        ecfg.stun = .Auto
+    }
+    ecfg.udp = !cfg.relay_only
+    let oct: [u8; 4] = if cfg.loopback { [127u8, 0u8, 0u8, 1u8] } else { [0u8, 0u8, 0u8, 0u8] }
+    ecfg.bind_v4 = p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: oct }, port: cfg.port }
+    ecfg.ipv6 = .Some(false)
+    let co = p2p_endpoint.me_conn_options()
+    co.max_tx_bytes = 8388608u64
+    co.max_rx_bytes = 16777216u64
+    co.max_stream_tx_bytes = 4194304u64
+    co.max_stream_rx_bytes = 4194304u64
+    co.max_streams = 1024u64
+    co.drain_timeout_ms = 1500u64
+    co.idle_timeout_ms = 60000u64
+    co.manual_rx_credit = true
+    co.path.probe_interval_ms = 3000u64
+    co.path.failover_misses = 4u32
+    co.path.clock_jump_threshold_ms = 15000u64
+    ecfg.conn = co
+    ecfg.rx_high_water_bytes = 4194304u64
+    ecfg.raw_datachannel = false
+    ecfg.accept_pool = .None
+    ecfg.authorize = .Some(p2pt_authorize_carrier)
+    ecfg.manual_authorize = false
+    ecfg.tls_roots_pem = .None
+    ecfg
+}
+
+priv fn p2pt_v4_usable_local(o: [u8; 4]) -> bool {
+    if o[0] == 0u8 || o[0] == 127u8 { return false }
+    if o[0] >= 224u8 { return false }
+    if o[0] == 169u8 && o[1] == 254u8 { return false }
+    if o[0] == 255u8 && o[1] == 255u8 && o[2] == 255u8 && o[3] == 255u8 { return false }
+    true
+}
+
+priv fn p2pt_local_v4s(loopback: bool) -> Vec<[u8; 4]> needs { std.sys.Net } {
+    let out = Vec.new<[u8; 4]>()
+    if loopback {
+        out.push([127u8, 0u8, 0u8, 1u8])
+        return out
+    }
+    let la_opt: Option<Vec<std.sys.Ipv4Addr>> = try { .Some(std.sys.Net.local_addrs()?) } catch { _ => .None }
+    let la = match move la_opt {
+        .Some(v) => v,
+        .None => Vec.new<std.sys.Ipv4Addr>(),
+    }
+    for ip in la {
+        let o = ip.octets()
+        if p2pt_v4_usable_local(o) {
+            let dup = false
+            for e in out { if p2pt_arr4_eq(e, o) { dup = true } }
+            if !dup { out.push(o) }
+        }
+    }
+    out
+}
+
+priv fn p2pt_try_setopt_fd(fd: std.os.Fd, level: i32, name: i32, value: i32) -> bool needs { std.os.Libc } {
+    try { std.os.set_option(fd, level, name, value)?; true } catch { std.os.Errno { .. } => false }
+}
+
+priv fn p2pt_bind_mdns_fd(local_v4: Vec<[u8; 4]>) -> Option<std.os.Fd> needs { std.sys.Net, std.os.Libc } {
+    let sa = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([0u8, 0u8, 0u8, 0u8]), P2PT_MDNS_PORT)
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.socket(sa.family(), std.sys.SockKind.Datagram)?) } catch { _ => .None }
+    let .Some(fd) = move fd_opt else { return .None }
+    let _ = p2pt_try_setopt_fd(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1i32)
+    if !(std.os.target() is .Windows) {
+        let _ = p2pt_try_setopt_fd(fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 1i32)
+    }
+    let bind_ok: bool = try { std.sys.Net.bind(fd, sa)?; true } catch { _ => false }
+    if !bind_ok {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let nb_ok: bool = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { _ => false }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let multi = std.sys.Ipv4Addr.from_octets([224u8, 0u8, 0u8, 251u8])
+    let any = std.sys.Ipv4Addr.from_octets([0u8, 0u8, 0u8, 0u8])
+    let ok0: bool = try { std.sys.Net.join_multicast_v4(fd, multi, any)?; true } catch { _ => false }
+    if !ok0 {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    for ip in local_v4 {
+        if p2pt_is_lan_v4(ip) {
+            let iface = std.sys.Ipv4Addr.from_octets(ip)
+            let _ = try { std.sys.Net.join_multicast_v4(fd, multi, iface)?; true } catch { _ => false }
+        }
+    }
+    .Some(move fd)
+}
+
+priv fn p2pt_mdns_close(move fd: std.os.Fd) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn p2pt_mdns_send(fd: std.os.Fd, to: p2p_core.SocketAddr, bytes: [u8]) -> bool needs { std.sys.Net } {
+    try { std.sys.Net.send_to(fd, p2pt_core_to_sys(to), bytes)?; true } catch { _ => false }
+}
+
+priv fn p2pt_policy_permits_addr_direct(rs: P2ptReactorState, a: TransportAddr) -> bool {
+    p2pt_policy_permits_addr(rs.policy, rs.configured_relay, a)
+}
+
+priv fn p2pt_filter_sig_actions(move actions: Vec<p2p_conn.P2pAction>) -> Vec<p2p_conn.P2pAction> {
+    let out = Vec.new<p2p_conn.P2pAction>()
+    for item in mut actions {
+        let a = std.mem.replace(mut item, p2p_conn.P2pAction.SendSignal { kind: "", sdp_or_cand: "" })
+        match move a {
+            .SendSignal { .. } => (),
+            other => out.push(move other),
+        }
+    }
+    out
+}
+
+priv fn p2pt_direct_create_entry(
+    mut ep: p2p_endpoint.Endpoint,
+    remote: [u8; 32],
+    is_init: bool,
+    protocol: str,
+    now: u64,
+) -> Result<p2p_core.ConnId, TransportError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let idx: u64 = 0u64
+    let id = p2p_core.ConnId { slot: 0u32, gen: 0u64 }
+    let reserved = p2p_endpoint.me_store_reserve_id(mut ep.store)
+    match reserved {
+        .Ok(pair) => { idx = pair.0; id = pair.1 },
+        .Err(e) => return .Err(p2pt_ep_err(e)),
+    }
+    let conn_seed = p2p_endpoint.me_rand_bytes_32() catch { _ => return .Err(tp_error(.Other, "random source unavailable")) }
+    let ice_mat = p2p_endpoint.me_rand_bytes_32() catch { _ => return .Err(tp_error(.Other, "random source unavailable")) }
+    let ufrag = p2p_core.mc_hex_encode(ice_mat[0..8])
+    let pwd = p2p_core.mc_hex_encode(ice_mat[8..24])
+    let tie = std.bytes.load_u64_le(ice_mat, 24u64)
+    let cfg = p2p_conn.mn_config(id, ep.seed, is_init, ufrag, pwd, tie)
+    let co = p2p_endpoint.me_clone_conn_opts(ep.conn_opts)
+    cfg.max_tx_bytes = co.max_tx_bytes
+    cfg.max_rx_bytes = co.max_rx_bytes
+    cfg.max_stream_tx_bytes = co.max_stream_tx_bytes
+    cfg.max_stream_rx_bytes = co.max_stream_rx_bytes
+    cfg.max_streams = co.max_streams
+    cfg.drain_timeout_ms = co.drain_timeout_ms
+    cfg.idle_timeout_ms = co.idle_timeout_ms
+    cfg.require_dtls_cookie = co.require_dtls_cookie
+    cfg.dtls_mtu = co.dtls_mtu
+    cfg.data_channel_label = co.data_channel_label.clone()
+    cfg.path = co.path
+    cfg.expected_peer_key = .Some(remote)
+    cfg.raw_datachannel_mode = false
+    cfg.protocol = protocol.clone()
+    cfg.manual_rx_credit = co.manual_rx_credit
+    let now_secs = p2p_endpoint.me_now_wall_secs()
+    let conn = p2p_conn.mn_new(cfg, conn_seed, now_secs, now)
+    if p2p_conn.mn_phase(conn) == .Closed {
+        p2p_conn.mn_wipe(mut conn)
+        p2p_endpoint.me_store_unreserve(mut ep.store, idx)
+        return .Err(tp_error(.Other, "connection init failed"))
+    }
+    p2p_endpoint.me_attach_current_candidates(ep, mut conn, 0u32, now)
+    let rx_high = ep.rx_high_water_bytes
+    let entry = p2p_endpoint.ConnEntry {
+        id: id,
+        conn: conn,
+        remote_key: remote,
+        protocol: protocol.clone(),
+        is_initiator: is_init,
+        raw_datachannel: false,
+        connected: false,
+        closed: false,
+        close_reason: .None,
+        close_retryable: false,
+        rx_high_water: rx_high,
+        manual_rx_credit: co.manual_rx_credit,
+        max_rx_bytes: co.max_rx_bytes,
+        rx_bytes_total: 0u64,
+        rx_msgs_total: 0u64,
+        accept_token: 0u64,
+        expected_peer_key: .Some(remote),
+        dial_pin: .RemoteKey,
+        dial_opts: .None,
+        offer_failed: false,
+        ignore_relay_until_answer: false,
+        pending_remote_cands: std.VecDeque.new(),
+        streams: [],
+        udp_packets_tx: 0u64,
+        udp_packets_rx: 0u64,
+        relay_frames_tx: 0u64,
+        relay_frames_rx: 0u64,
+        path_mode: .None,
+        path_phase: .Init,
+        path_rtt_ms: 0u64,
+        path_ice_gen: 0u64,
+        path_peer_key: .None,
+        path_local_addr: .None,
+        path_remote_addr: .None,
+        path_unacked_bytes: 0u64,
+        native: std.Default.default(),
+        pace: std.Default.default(),
+    }
+    p2p_endpoint.me_store_insert(mut ep.store, idx, id, entry)
+    p2p_endpoint.me_demux_set_ufrag(mut ep.demux, "", ufrag, id)
+    .Ok(id)
+}

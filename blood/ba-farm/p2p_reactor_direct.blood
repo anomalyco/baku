@@ -1,0 +1,375 @@
+namespace ba_farm
+
+priv fn p2pt_direct_make_responder(
+    mut rs: P2ptReactorState,
+    existing_opt: Option<u64>,
+    src_pub: [u8; 32],
+    dial_id: [u8; 16],
+    sdp: str,
+    remote: p2p_core.SocketAddr,
+    fp: str,
+    now: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } {
+    let ci: u64 = 0u64
+    match existing_opt {
+        .Some(i) => {
+            ci = i
+            p2pt_carrier_fail_logicals(mut rs, ci, .ConnectionClosed, 0u64, "connection replaced by peer", now)
+            let oldp = std.mem.replace<Vec<P2ptPendingLogical>>(mut rs.carriers[ci].pending_connects, Vec.new<P2ptPendingLogical>())
+            p2pt_carrier_abort_entry(mut rs, ci)
+            rs.carriers[ci].state = 2u8
+            rs.carriers[ci].sig_mode = 1u8
+            rs.carriers[ci].is_initiator = false
+            rs.carriers[ci].dial_id = dial_id
+            rs.carriers[ci].offer_sdp = ""
+            rs.carriers[ci].answer_sdp = ""
+            rs.carriers[ci].answered = true
+            rs.carriers[ci].offer_targets = Vec.new<P2ptOfferTarget>()
+            rs.carriers[ci].relay_ready_set = false
+            rs.carriers[ci].ctrl_sid = .None
+            rs.carriers[ci].ctrl_tag_sent = false
+            rs.carriers[ci].ctrl_tx = std.VecDeque.new()
+            rs.carriers[ci].incoming_sids = Vec.new<u16>()
+            rs.carriers[ci].ctrl_in_sids = Vec.new<u16>()
+            rs.carriers[ci].sid_to_stream = Map.new()
+            rs.carriers[ci].stream_ids = Vec.new<u64>()
+            rs.carriers[ci].conn_seq_to_conn = Map.new()
+            rs.carriers[ci].next_conn_seq = 0u32
+            rs.carriers[ci].pending_connects = oldp
+            rs.carriers[ci].remote_fp = fp.clone()
+            rs.carriers[ci].connect_deadline_ns = p2p_core.mc_sat_add(now, P2PT_HANDSHAKE_DIRECT_NS)
+            rs.carriers[ci].dial_next_rtx_ns = 0u64
+            rs.carriers[ci].dial_rto_ms = 0u64
+            rs.carriers[ci].close_drain_deadline_ns = 0u64
+            rs.carriers[ci].close_sent = false
+            rs.carriers[ci].mdns_querying = false
+            rs.carriers[ci].last_remote = .Some(remote)
+            rs.carriers[ci].had_activity = false
+            rs.carriers[ci].path = .Unknown
+            rs.carriers[ci].path_detail = ""
+            rs.carriers[ci].rtt_us = 0u64
+        },
+        .None => {
+            ci = p2pt_new_carrier(mut rs, src_pub, 2u8, 1u8, false, p2p_core.mc_sat_add(now, P2PT_HANDSHAKE_DIRECT_NS))
+            rs.carriers[ci].dial_id = dial_id
+            rs.carriers[ci].answered = true
+            rs.carriers[ci].remote_fp = fp.clone()
+            rs.carriers[ci].last_remote = .Some(remote)
+        },
+    }
+    let pn = rs.carriers[ci].pending_connects.len()
+    let pi: u64 = 0u64
+    while pi < pn {
+        rs.carriers[ci].pending_connects[pi].conn_seq_set = false
+        rs.carriers[ci].pending_connects[pi].conn_seq = 0u32
+        pi += 1u64
+    }
+    if pn > 0u64 { rs.carriers[ci].had_activity = true }
+    let created = p2pt_direct_create_entry(mut rs.ep, src_pub, false, P2PT_CARRIER_PROTOCOL, now)
+    match move created {
+        .Err(_) => {
+            p2pt_carrier_fail_pending(mut rs, ci, .Other, "connection init failed")
+            p2pt_carrier_remove_at(mut rs, ci)
+            return
+        },
+        .Ok(cid) => { rs.carriers[ci].ep_id = .Some(cid) },
+    }
+    let cid_opt = rs.carriers[ci].ep_id
+    let .Some(cid) = cid_opt else { return }
+    let taken = p2p_endpoint.me_store_take(mut rs.ep.store, cid)
+    let .Some(entry) = taken else {
+        p2pt_carrier_remove_at(mut rs, ci)
+        return
+    }
+    let offered = p2p_conn.mn_on_offer(mut entry.conn, sdp, now)
+    let ans_sdp = ""
+    let acts0: Vec<p2p_conn.P2pAction> = Vec.new()
+    match move offered {
+        .Err(_) => {
+            p2p_endpoint.me_store_restore(mut rs.ep.store, move entry)
+            p2pt_carrier_abort_entry(mut rs, ci)
+            p2pt_carrier_fail_pending(mut rs, ci, .Invalid, "peer rejected offer")
+            p2pt_direct_send_reject(mut rs, src_pub, remote, dial_id, P2PT_REJ_INVALID, now)
+            p2pt_carrier_remove_at(mut rs, ci)
+            return
+        },
+        .Ok(pair) => {
+            ans_sdp = pair.0
+            acts0 = pair.1
+        },
+    }
+    let filtered = p2pt_filter_sig_actions(move acts0)
+    p2p_endpoint.me_dispatch(mut rs.ep, mut entry, move filtered, now)
+    if !entry.closed {
+        p2p_endpoint.me_store_restore(mut rs.ep.store, move entry)
+    }
+    rs.carriers[ci].answer_sdp = ans_sdp.clone()
+    rs.carriers[ci].remote_fp = fp.clone()
+    let ans_enc = p2pt_sig_encode(rs.ed_seed, rs.local_pub, src_pub, dial_id, P2ptSigBody.Answer { observed_src: remote, alpn: P2PT_CARRIER_PROTOCOL, sdp: ans_sdp.clone() })
+    if ans_enc is .Some(enc) {
+        p2pt_push_dedup(mut rs, dial_id, src_pub, enc.clone(), now)
+        let _ = p2pt_send_direct_bytes(mut rs, remote, enc.view_of())
+    }
+}
+priv fn p2pt_direct_handle_offer(
+    mut rs: P2ptReactorState,
+    src_pub: [u8; 32],
+    dial_id: [u8; 16],
+    sdp: str,
+    remote: p2p_core.SocketAddr,
+    now: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } {
+    if p2pt_arr32_eq(src_pub, rs.local_pub) { return }
+    p2pt_prune_dedup(mut rs, now)
+    if p2pt_find_dedup(rs, dial_id, src_pub) is .Some(di) {
+        let bytes = rs.dedup[di].direct_bytes.clone()
+        if bytes.len() > 0u64 { let _ = p2pt_send_direct_bytes(mut rs, remote, bytes.view_of()) }
+        if p2pt_carrier_index(rs, src_pub) is .Some(ci) { rs.carriers[ci].last_remote = .Some(remote) }
+        return
+    }
+    let fp = p2pt_sdp_fingerprint(sdp)
+    let existing = p2pt_carrier_index(rs, src_pub)
+    match existing {
+        .Some(ci) => {
+            let sm = rs.carriers[ci].sig_mode
+            let st = rs.carriers[ci].state
+            let is_init = rs.carriers[ci].is_initiator
+            let answered = rs.carriers[ci].answered
+            let same_dial = p2pt_arr16_eq(rs.carriers[ci].dial_id, dial_id)
+            if sm == 1u8 && st == 2u8 && is_init && !answered {
+                if p2p_endpoint.me_key_lt(rs.local_pub, src_pub) { return }
+                p2pt_direct_make_responder(mut rs, .Some(ci), src_pub, dial_id, sdp, remote, fp, now)
+                return
+            }
+            if !is_init && same_dial && rs.carriers[ci].answer_sdp.len() > 0u64 {
+                let ans_enc = p2pt_sig_encode(rs.ed_seed, rs.local_pub, src_pub, dial_id, P2ptSigBody.Answer { observed_src: remote, alpn: P2PT_CARRIER_PROTOCOL, sdp: rs.carriers[ci].answer_sdp.clone() })
+                if ans_enc is .Some(enc) {
+                    let _ = p2pt_send_direct_bytes(mut rs, remote, enc.view_of())
+                }
+                rs.carriers[ci].last_remote = .Some(remote)
+                return
+            }
+            p2pt_direct_make_responder(mut rs, .Some(ci), src_pub, dial_id, sdp, remote, fp, now)
+        },
+        .None => p2pt_direct_make_responder(mut rs, .None, src_pub, dial_id, sdp, remote, fp, now),
+    }
+}
+
+priv fn p2pt_direct_handle_answer(
+    mut rs: P2ptReactorState,
+    src_pub: [u8; 32],
+    dial_id: [u8; 16],
+    sdp: str,
+    remote: p2p_core.SocketAddr,
+    now: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    let ci_opt = p2pt_carrier_index(rs, src_pub)
+    let .Some(ci) = ci_opt else { return }
+    if rs.carriers[ci].sig_mode != 1u8 { return }
+    if !p2pt_arr16_eq(rs.carriers[ci].dial_id, dial_id) { return }
+    if rs.carriers[ci].answered { return }
+    if rs.carriers[ci].state != 2u8 { return }
+    let cid_opt = rs.carriers[ci].ep_id
+    let .Some(cid) = cid_opt else { return }
+    let taken = p2p_endpoint.me_store_take(mut rs.ep.store, cid)
+    let .Some(entry) = taken else { return }
+    let res = p2p_conn.mn_on_answer(mut entry.conn, sdp, now)
+    let acts0: Vec<p2p_conn.P2pAction> = Vec.new()
+    let ok = false
+    match move res {
+        .Ok(v) => { acts0 = v; ok = true },
+        .Err(_) => (),
+    }
+    if !ok {
+        p2p_endpoint.me_store_restore(mut rs.ep.store, move entry)
+        return
+    }
+    let filtered = p2pt_filter_sig_actions(move acts0)
+    p2p_endpoint.me_dispatch(mut rs.ep, mut entry, move filtered, now)
+    if !entry.closed {
+        p2p_endpoint.me_store_restore(mut rs.ep.store, move entry)
+    }
+    rs.carriers[ci].answered = true
+    rs.carriers[ci].dial_next_rtx_ns = 0u64
+    rs.carriers[ci].last_remote = .Some(remote)
+    if rs.carriers[ci].remote_fp.len() == 0u64 {
+        let fp = p2pt_sdp_fingerprint(sdp)
+        if fp.len() > 0u64 { rs.carriers[ci].remote_fp = fp }
+    }
+}
+priv fn p2pt_direct_handle_reject(
+    mut rs: P2ptReactorState,
+    src_pub: [u8; 32],
+    dial_id: [u8; 16],
+    code: u8,
+    remote: p2p_core.SocketAddr,
+    now: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } {
+    let ci_opt: Option<u64> = .None
+    let scan: u64 = 0u64
+    while scan < rs.carriers.len() {
+        if ci_opt is .None && rs.carriers[scan].sig_mode == 1u8 && p2pt_arr16_eq(rs.carriers[scan].dial_id, dial_id) && rs.carriers[scan].state == 2u8 && rs.carriers[scan].is_initiator && !rs.carriers[scan].answered {
+            ci_opt = .Some(scan)
+        }
+        scan += 1u64
+    }
+    let .Some(ci) = ci_opt else { return }
+    let peer = rs.carriers[ci].peer_pub
+    if code == P2PT_REJ_WRONG_PEER && !p2pt_arr32_eq(src_pub, peer) {
+        let matched = false
+        let ti: u64 = 0u64
+        while ti < rs.carriers[ci].offer_targets.len() {
+            if p2pt_core_sock_eq(rs.carriers[ci].offer_targets[ti].addr, remote) {
+                rs.carriers[ci].offer_targets[ti].wrong_peer = true
+                matched = true
+            }
+            ti += 1u64
+        }
+        if !matched {
+            let tj: u64 = 0u64
+            while tj < rs.carriers[ci].offer_targets.len() {
+                rs.carriers[ci].offer_targets[tj].wrong_peer = true
+                tj += 1u64
+            }
+        }
+        let all_wrong = true
+        for t in rs.carriers[ci].offer_targets {
+            if !t.wrong_peer { all_wrong = false }
+        }
+        if all_wrong && !rs.carriers[ci].has_relay && !rs.policy.mdns {
+            p2pt_carrier_fail_pending(mut rs, ci, .Other, "wrong home")
+            p2pt_carrier_abort_entry(mut rs, ci)
+            p2pt_carrier_remove_at(mut rs, ci)
+        }
+        return
+    }
+    if !p2pt_arr32_eq(src_pub, peer) { return }
+    let kind: TransportErrKind = .Closed
+    let msg = "peer rejected offer"
+    if code == P2PT_REJ_ALPN { kind = .Alpn; msg = "alpn mismatch" }
+    else if code == P2PT_REJ_BUSY { kind = .Closed; msg = "peer busy" }
+    else if code == P2PT_REJ_CLOSED { kind = .Closed; msg = "peer closed" }
+    else if code == P2PT_REJ_INVALID { kind = .Invalid; msg = "peer rejected offer" }
+    let _ = now
+    p2pt_carrier_fail_pending(mut rs, ci, kind, msg)
+    p2pt_carrier_abort_entry(mut rs, ci)
+    p2pt_carrier_remove_at(mut rs, ci)
+}
+
+priv fn p2pt_direct_handle_restart_offer(
+    mut rs: P2ptReactorState,
+    src_pub: [u8; 32],
+    dial_id: [u8; 16],
+    sdp: str,
+    remote: p2p_core.SocketAddr,
+    now: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } {
+    let ci_opt = p2pt_carrier_index(rs, src_pub)
+    let .Some(ci) = ci_opt else {
+        p2pt_direct_send_reject(mut rs, src_pub, remote, dial_id, P2PT_REJ_CLOSED, now)
+        return
+    }
+    if !p2pt_arr16_eq(rs.carriers[ci].dial_id, dial_id) {
+        p2pt_direct_send_reject(mut rs, src_pub, remote, dial_id, P2PT_REJ_CLOSED, now)
+        return
+    }
+    let cid_opt = rs.carriers[ci].ep_id
+    let .Some(cid) = cid_opt else { return }
+    let taken = p2p_endpoint.me_store_take(mut rs.ep.store, cid)
+    let .Some(entry) = taken else { return }
+    let res = p2p_conn.mn_on_offer(mut entry.conn, sdp, now)
+    let ans_sdp = ""
+    let acts0: Vec<p2p_conn.P2pAction> = Vec.new()
+    let ok = false
+    match move res {
+        .Ok(pair) => { ans_sdp = pair.0; acts0 = pair.1; ok = true },
+        .Err(_) => (),
+    }
+    if !ok {
+        p2p_endpoint.me_store_restore(mut rs.ep.store, move entry)
+        return
+    }
+    let filtered = p2pt_filter_sig_actions(move acts0)
+    p2p_endpoint.me_dispatch(mut rs.ep, mut entry, move filtered, now)
+    if !entry.closed {
+        p2p_endpoint.me_store_restore(mut rs.ep.store, move entry)
+    }
+    let enc = p2pt_sig_encode(rs.ed_seed, rs.local_pub, src_pub, dial_id, P2ptSigBody.RestartAnswer { sdp: ans_sdp.clone() })
+    if enc is .Some(bt) {
+        let _ = p2pt_send_direct_bytes(mut rs, remote, bt.view_of())
+    }
+    rs.carriers[ci].answer_sdp = ans_sdp
+    rs.carriers[ci].last_remote = .Some(remote)
+}
+
+priv fn p2pt_direct_handle_restart_answer(
+    mut rs: P2ptReactorState,
+    src_pub: [u8; 32],
+    dial_id: [u8; 16],
+    sdp: str,
+    now: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    let ci_opt = p2pt_carrier_index(rs, src_pub)
+    let .Some(ci) = ci_opt else { return }
+    if !p2pt_arr16_eq(rs.carriers[ci].dial_id, dial_id) { return }
+    let cid_opt = rs.carriers[ci].ep_id
+    let .Some(cid) = cid_opt else { return }
+    let taken = p2p_endpoint.me_store_take(mut rs.ep.store, cid)
+    let .Some(entry) = taken else { return }
+    let res = p2p_conn.mn_on_answer(mut entry.conn, sdp, now)
+    let acts0: Vec<p2p_conn.P2pAction> = Vec.new()
+    let ok = false
+    match move res {
+        .Ok(v) => { acts0 = v; ok = true },
+        .Err(_) => (),
+    }
+    if !ok {
+        p2p_endpoint.me_store_restore(mut rs.ep.store, move entry)
+        return
+    }
+    let filtered = p2pt_filter_sig_actions(move acts0)
+    p2p_endpoint.me_dispatch(mut rs.ep, mut entry, move filtered, now)
+    if !entry.closed {
+        p2p_endpoint.me_store_restore(mut rs.ep.store, move entry)
+    }
+}
+
+priv fn p2pt_direct_handle_packet(
+    mut rs: P2ptReactorState,
+    remote: p2p_core.SocketAddr,
+    raw: [u8],
+    now: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } {
+    let dec = p2pt_sig_decode(raw)
+    let .Some(pkt) = move dec else { return }
+    let src_pub = pkt.src_pub
+    let dst_pub = pkt.dst_pub
+    let dial_id = pkt.dial_id
+    let body = pkt.body
+    if p2pt_arr32_eq(src_pub, rs.local_pub) { return }
+    if !p2pt_arr32_eq(dst_pub, rs.local_pub) {
+        if body is .Offer { .. } {
+            p2pt_direct_send_reject(mut rs, src_pub, remote, dial_id, P2PT_REJ_WRONG_PEER, now)
+        }
+        return
+    }
+    match move body {
+        .Offer { dst_addr, alpn, alts, sdp } => {
+            let _ = dst_addr
+            let _ = alpn
+            let _ = alts
+            p2pt_direct_handle_offer(mut rs, src_pub, dial_id, sdp, remote, now)
+        },
+        .Answer { observed_src, alpn, sdp } => {
+            let _ = observed_src
+            let _ = alpn
+            p2pt_direct_handle_answer(mut rs, src_pub, dial_id, sdp, remote, now)
+        },
+        .Reject { code, hint_alpn } => {
+            let _ = hint_alpn
+            p2pt_direct_handle_reject(mut rs, src_pub, dial_id, code, remote, now)
+        },
+        .RestartOffer { sdp } => p2pt_direct_handle_restart_offer(mut rs, src_pub, dial_id, sdp, remote, now),
+        .RestartAnswer { sdp } => p2pt_direct_handle_restart_answer(mut rs, src_pub, dial_id, sdp, now),
+    }
+}

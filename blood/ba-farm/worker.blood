@@ -29,6 +29,31 @@ pub struct WorkerState {
     pub stale_rejections: u64,
     pub path: str,
     pub relay_peer_id: str,
+    pub rtt_us: u64,
+    pub path_detail: str,
+    pub srflx: str,
+    pub ice_gen: u64,
+    pub ice_restarts: u32,
+    pub direct_upgrades: u32,
+    pub relay_failovers: u32,
+    pub bytes_tx_direct: u64,
+    pub bytes_tx_relay: u64,
+    pub bytes_rx_direct: u64,
+    pub bytes_rx_relay: u64,
+    pub relay_max_data_bytes: u64,
+    pub relay_max_tx_buf_bytes: u64,
+    pub relay_rate_per_sec: u64,
+    pub relay_rate_burst: u64,
+    pub relay_paused: bool,
+    pub relay_bp_pauses: u64,
+    pub relay_bp_resumes: u64,
+    pub relay_bp_drops: u64,
+    pub relay_cwnd_bytes: u64,
+    pub relay_max_cwnd_bytes: u64,
+    pub relay_rate_limited: u64,
+    pub relay_fast_rtx: u64,
+    pub dup_frames_dropped: u64,
+    pub tx_full_count: u64,
     pub refusal_kind: str,
     pub refusal_required: u64,
     pub refusal_available: u64,
@@ -1299,6 +1324,41 @@ pub fn worker_conn_closed(conn: u64) -> bool needs { FarmTransport } {
     }
 }
 
+priv fn worker_apply_conn_telemetry(mut w: WorkerState, conn: u64) needs { FarmTransport } {
+    let info_opt: Option<ConnInfo> = try { Option.Some(FarmTransport.conn_info(conn)?) } catch { TransportError { .. } => Option.None }
+    let .Some(info) = move info_opt else { return }
+    w.path = match info.path {
+        .Direct => "direct",
+        .Relay => "relay",
+        .Unknown => "unknown",
+    }
+    w.rtt_us = info.rtt_us
+    w.path_detail = info.path_detail.clone()
+    w.srflx = info.srflx.clone()
+    w.ice_gen = info.ice_gen
+    w.ice_restarts = info.ice_restarts
+    w.direct_upgrades = info.direct_upgrades
+    w.relay_failovers = info.relay_failovers
+    w.bytes_tx_direct = info.bytes_tx_direct
+    w.bytes_tx_relay = info.bytes_tx_relay
+    w.bytes_rx_direct = info.bytes_rx_direct
+    w.bytes_rx_relay = info.bytes_rx_relay
+    w.relay_max_data_bytes = info.relay_max_data_bytes
+    w.relay_max_tx_buf_bytes = info.relay_max_tx_buf_bytes
+    w.relay_rate_per_sec = info.relay_rate_per_sec
+    w.relay_rate_burst = info.relay_rate_burst
+    w.relay_paused = info.relay_paused
+    w.relay_bp_pauses = info.relay_bp_pauses
+    w.relay_bp_resumes = info.relay_bp_resumes
+    w.relay_bp_drops = info.relay_bp_drops
+    w.relay_cwnd_bytes = info.relay_cwnd_bytes
+    w.relay_max_cwnd_bytes = info.relay_max_cwnd_bytes
+    w.relay_rate_limited = info.relay_rate_limited
+    w.relay_fast_rtx = info.relay_fast_rtx
+    w.dup_frames_dropped = info.dup_frames_dropped
+    w.tx_full_count = info.tx_full_count
+}
+
 pub fn worker_conn_path_name(conn: u64) -> str needs { FarmTransport } {
     try {
         let info = FarmTransport.conn_info(conn)?
@@ -1695,6 +1755,8 @@ pub fn worker_swarm_install(w: WorkerState, grant: [u8], run: Id16, epoch: u64) 
     let _ = verified
     let hub = try { swarm_hub_new(home_id, local, epoch, grant.to_vec(), worker_now_ms())? } catch { _ => return .None }
     hub.local_seed = .Some(trust_key_seed(w.trust))
+    hub.relay_only = w.bind.relay_only
+    hub.stun_addr = w.bind.stun_addr.clone()
     let _ = try { swarm_session_receiving(mut hub, run, grant.to_vec(), owner, worker_now_ms())? } catch { _ => return .None }
     .Some(hub)
 }
@@ -1710,6 +1772,8 @@ pub fn worker_swarm_install_chunks(w: WorkerState, grant: [u8], run: Id16, epoch
     let _ = verified
     let hub = try { swarm_hub_new(home_id, local, epoch, grant.to_vec(), worker_now_ms())? } catch { _ => return .None }
     hub.local_seed = .Some(trust_key_seed(w.trust))
+    hub.relay_only = w.bind.relay_only
+    hub.stun_addr = w.bind.stun_addr.clone()
     if chunks.len() > 0u64 {
         let unique = Vec.new<ManChunk>()
         for ch in chunks {
@@ -1965,6 +2029,31 @@ pub fn worker_bind(trust: TrustStore, cache: view std.sync.Shared<std.sync.Mutex
         stale_rejections: 0u64,
         path: "unknown",
         relay_peer_id: "",
+        rtt_us: 0u64,
+        path_detail: "",
+        srflx: "",
+        ice_gen: 0u64,
+        ice_restarts: 0u32,
+        direct_upgrades: 0u32,
+        relay_failovers: 0u32,
+        bytes_tx_direct: 0u64,
+        bytes_tx_relay: 0u64,
+        bytes_rx_direct: 0u64,
+        bytes_rx_relay: 0u64,
+        relay_max_data_bytes: 0u64,
+        relay_max_tx_buf_bytes: 0u64,
+        relay_rate_per_sec: 0u64,
+        relay_rate_burst: 0u64,
+        relay_paused: false,
+        relay_bp_pauses: 0u64,
+        relay_bp_resumes: 0u64,
+        relay_bp_drops: 0u64,
+        relay_cwnd_bytes: 0u64,
+        relay_max_cwnd_bytes: 0u64,
+        relay_rate_limited: 0u64,
+        relay_fast_rtx: 0u64,
+        dup_frames_dropped: 0u64,
+        tx_full_count: 0u64,
         refusal_kind: "",
         refusal_required: 0u64,
         refusal_available: 0u64,
@@ -2351,7 +2440,7 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
     w.revoked = false
     w.state = "warming"
     w.reason = ""
-    w.path = worker_conn_path_name(conn)
+    worker_apply_conn_telemetry(mut w, conn)
     w.relay_peer_id = ""
     WorkerSession {
         home: peer,
@@ -3425,10 +3514,38 @@ pub fn worker_publish_status(mut w: WorkerState, cache: view std.sync.Shared<std
     let path_text = if w.path.len() > 0u64 { w.path.clone() } else { "unknown".clone() }
     jw.field_str("path", path_text)
     jw.field_str("relay_peer_id", w.relay_peer_id.clone())
+    broker_status_write_conn_telemetry(mut jw, BrokerConnTelemetry {
+        path_detail: w.path_detail.clone(),
+        srflx: w.srflx.clone(),
+        ice_gen: w.ice_gen,
+        ice_restarts: w.ice_restarts,
+        direct_upgrades: w.direct_upgrades,
+        relay_failovers: w.relay_failovers,
+        bytes_tx_direct: w.bytes_tx_direct,
+        bytes_tx_relay: w.bytes_tx_relay,
+        bytes_rx_direct: w.bytes_rx_direct,
+        bytes_rx_relay: w.bytes_rx_relay,
+        relay_max_data_bytes: w.relay_max_data_bytes,
+        relay_max_tx_buf_bytes: w.relay_max_tx_buf_bytes,
+        relay_rate_per_sec: w.relay_rate_per_sec,
+        relay_rate_burst: w.relay_rate_burst,
+        relay_paused: w.relay_paused,
+        relay_bp_pauses: w.relay_bp_pauses,
+        relay_bp_resumes: w.relay_bp_resumes,
+        relay_bp_drops: w.relay_bp_drops,
+        relay_cwnd_bytes: w.relay_cwnd_bytes,
+        relay_max_cwnd_bytes: w.relay_max_cwnd_bytes,
+        relay_rate_limited: w.relay_rate_limited,
+        relay_fast_rtx: w.relay_fast_rtx,
+        dup_frames_dropped: w.dup_frames_dropped,
+        tx_full_count: w.tx_full_count,
+    })
     jw.field_u64("outbox_frames", w.outbox_frames.to_u64())
     jw.field_u64("stale_rejections", w.stale_rejections)
-    jw.field_null("rtt_ms")
-    jw.field_null("rtt_us")
+    jw.key("rtt_ms")
+    if w.rtt_us > 0u64 { jw.u64(w.rtt_us / 1000u64) } else { jw.null() }
+    jw.key("rtt_us")
+    if w.rtt_us > 0u64 { jw.u64(w.rtt_us) } else { jw.null() }
     jw.field_u64("home_bytes_sent", w.input_bytes)
     jw.field_u64("peer_bytes_transferred", w.peer_bytes)
     jw.field_u64("cache_budget_bytes", st.budget_bytes)
@@ -4949,6 +5066,7 @@ pub fn worker_pull(mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mute
     let m0 = WorkerMsg.empty()
     let mut2 = s.clone()
     let link = worker_link_from_session(s)
+    worker_apply_conn_telemetry(mut w, s.conn)
     worker_send_cache_report(mut link, cache, ZERO_ID16)?
     let pool = renderer.launcher.clone()
     defer worker_retire_pool_quiet(mut pool)
@@ -4966,6 +5084,7 @@ pub fn worker_pull(mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mute
         if stop_is_set(stop) {
             return
         }
+        worker_apply_conn_telemetry(mut w, s.conn)
         worker_publish_status(mut w, cache, root.clone(), false)
         worker_accept_poll(w.ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut mut2, stop, root.clone())
         let busy = try { launch_pool_busy(pool)? } catch { _ => false }
@@ -5187,6 +5306,31 @@ pub fn worker_serve(mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mut
     w.leased = 0u32
     w.path = "unknown"
     w.relay_peer_id = ""
+    w.rtt_us = 0u64
+    w.path_detail = ""
+    w.srflx = ""
+    w.ice_gen = 0u64
+    w.ice_restarts = 0u32
+    w.direct_upgrades = 0u32
+    w.relay_failovers = 0u32
+    w.bytes_tx_direct = 0u64
+    w.bytes_tx_relay = 0u64
+    w.bytes_rx_direct = 0u64
+    w.bytes_rx_relay = 0u64
+    w.relay_max_data_bytes = 0u64
+    w.relay_max_tx_buf_bytes = 0u64
+    w.relay_rate_per_sec = 0u64
+    w.relay_rate_burst = 0u64
+    w.relay_paused = false
+    w.relay_bp_pauses = 0u64
+    w.relay_bp_resumes = 0u64
+    w.relay_bp_drops = 0u64
+    w.relay_cwnd_bytes = 0u64
+    w.relay_max_cwnd_bytes = 0u64
+    w.relay_rate_limited = 0u64
+    w.relay_fast_rtx = 0u64
+    w.dup_frames_dropped = 0u64
+    w.tx_full_count = 0u64
     w.outbox_frames = out_len(w.outbox)
     if w.revoked {
         w.state = "unavailable"

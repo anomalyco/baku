@@ -1575,9 +1575,41 @@ priv fn home_conn_closed(conn: u64) -> bool needs { FarmTransport } {
     }
 }
 
+priv fn home_conn_telemetry(ci: ConnInfo) -> BrokerConnTelemetry {
+    BrokerConnTelemetry {
+        path_detail: ci.path_detail.clone(),
+        srflx: ci.srflx.clone(),
+        ice_gen: ci.ice_gen,
+        ice_restarts: ci.ice_restarts,
+        direct_upgrades: ci.direct_upgrades,
+        relay_failovers: ci.relay_failovers,
+        bytes_tx_direct: ci.bytes_tx_direct,
+        bytes_tx_relay: ci.bytes_tx_relay,
+        bytes_rx_direct: ci.bytes_rx_direct,
+        bytes_rx_relay: ci.bytes_rx_relay,
+        relay_max_data_bytes: ci.relay_max_data_bytes,
+        relay_max_tx_buf_bytes: ci.relay_max_tx_buf_bytes,
+        relay_rate_per_sec: ci.relay_rate_per_sec,
+        relay_rate_burst: ci.relay_rate_burst,
+        relay_paused: ci.relay_paused,
+        relay_bp_pauses: ci.relay_bp_pauses,
+        relay_bp_resumes: ci.relay_bp_resumes,
+        relay_bp_drops: ci.relay_bp_drops,
+        relay_cwnd_bytes: ci.relay_cwnd_bytes,
+        relay_max_cwnd_bytes: ci.relay_max_cwnd_bytes,
+        relay_rate_limited: ci.relay_rate_limited,
+        relay_fast_rtx: ci.relay_fast_rtx,
+        dup_frames_dropped: ci.dup_frames_dropped,
+        tx_full_count: ci.tx_full_count,
+    }
+}
+
 priv fn home_report_conn_path(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, peer: Hash32, conn: u64) needs { FarmTransport } {
     match home_conn_info(conn) {
-        .Some(ci) => broker_peer_path_report(h, peer, ci.path, ci.rtt_us),
+        .Some(ci) => {
+            let t = home_conn_telemetry(ci.clone())
+            broker_peer_conn_report(h, peer, ci.path, ci.rtt_us, t)
+        },
         .None => {},
     }
 }
@@ -4695,7 +4727,8 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
     outcome.owner = .Some(owner)
     match home_conn_info(conn) {
         .Some(ci) => {
-            broker_peer_path_report(h, peer, ci.path, ci.rtt_us)
+            let t = home_conn_telemetry(ci.clone())
+            broker_peer_conn_report(h, peer, ci.path, ci.rtt_us, t)
             let pk = match ci.path { .Direct => "direct", .Relay => "relay", .Unknown => "unknown" }
             let ph = hex_encode_32(peer.raw)
             let lb = std.bytes.of_str("ba-daemon: peer ${ph[0u64..8u64]} registered path=${pk} rtt_ms=${ci.rtt_us / 1000u64} alpn=${ci.alpn}\n")
@@ -5089,6 +5122,7 @@ priv fn home_bind_copy(b: BindConfig, port: u16, move alpns: Vec<str>) -> BindCo
         loopback: b.loopback,
         relay_only: b.relay_only,
         relay_url: b.relay_url.clone(),
+        stun_addr: b.stun_addr.clone(),
         port: port,
         alpns: alpns,
         seed: b.seed,
