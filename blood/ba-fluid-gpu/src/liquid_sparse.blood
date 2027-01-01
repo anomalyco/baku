@@ -1,0 +1,2010 @@
+namespace ba_fluid_gpu.liquid_sparse
+
+// GPU-resident sparse 8^3 active-brick FLIP/APIC liquid solver with lossless
+// host-RAM sleeping-brick paging. Every grid buffer is allocated only for active
+// 8x8x8 bricks around live particles plus a ghost halo. Brick lookup is an
+// open-addressing GPU hash table with cached six-neighbour slot indices, so
+// there is no dense nx*ny*nz allocation and no packed coordinate bit limit.
+
+/// Leaf brick edge length in voxels.
+pub const SPARSE_BRICK_DIM: u32 = 8u32
+
+/// Cells per leaf brick.
+priv const CELLS_PER_BRICK: u32 = 512u32
+/// Linearisation workgroup size shared with the kernel entry points.
+priv const WORKGROUP_SIZE: u32 = 64u32
+/// Bytes per solid cell (vec4 f32).
+priv const SOLID_CELL_BYTES: u64 = 16u64
+/// Bytes per solid leaf brick (512 * 16).
+priv const SOLID_BRICK_BYTES: u64 = 8192u64
+/// Macro-tile edge in voxels (2x2x2 leaf bricks) for sleeping-brick paging.
+priv const MACRO_TILE_CELLS: f32 = 16.0f32
+/// Initial brick pool capacity (one brick keeps every binding non-zero).
+priv const INITIAL_BRICK_CAPACITY: u32 = 1u32
+/// Initial hash-table capacity.
+priv const INITIAL_HASH_CAPACITY: u32 = 64u32
+/// Sparse liquid kernel group name.
+priv const KERNEL_GROUP: str = "sparse_liquid"
+
+// Kernel buffer slot names (mirroring k_sparse_liquid.blood).
+priv const SLOT_HASH_TABLE: u32 = 0u32
+priv const SLOT_BRICK_ORIGINS: u32 = 1u32
+priv const SLOT_BRICK_NBR: u32 = 2u32
+priv const SLOT_PRIMS: u32 = 3u32
+priv const SLOT_VEL: u32 = 0u32
+priv const SLOT_VEL_PREV: u32 = 1u32
+priv const SLOT_VEL_TMP: u32 = 2u32
+priv const SLOT_ACCUM: u32 = 3u32
+priv const SLOT_RESIDUAL: u32 = 4u32
+priv const SLOT_PARTICLES: u32 = 5u32
+priv const SLOT_PRESSURE: u32 = 3u32
+priv const SLOT_SOLID: u32 = 4u32
+
+/// Per-frame statistics and occupancy of the sparse solver.
+@derive(Eq, Show)
+pub struct SparseStats {
+    pub active_bricks: u32 = 0u32
+    pub total_domain_bricks: u64 = 0u64
+    pub allocated_brick_capacity: u32 = 0u32
+    pub gpu_grid_bytes: u64 = 0u64
+    pub dense_equivalent_bytes: u64 = 0u64
+    pub resident_particles: u32 = 0u32
+    pub sleeping_tiles: u64 = 0u64
+    pub sleeping_particles: u64 = 0u64
+    pub paged_out_events: u64 = 0u64
+    pub paged_in_events: u64 = 0u64
+    pub pressure_iters: u32 = 0u32
+    pub pressure_residual: f32 = 0.0f32
+}
+
+pub fn SparseStats.default() -> SparseStats {
+    SparseStats {}
+}
+
+/// Sleeping 16^3 macro-tile parked bit-exactly in host RAM.
+pub struct ParkedTile {
+    pub particles: Vec<ba_fluid_gpu.GpuParticle>
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+}
+
+/// GPU-resident output handles of the sparse solver for zero-copy downstream
+/// consumers (no readback, no disk I/O).
+@derive(Eq, Show)
+pub struct SparseLiquidVramOutputs {
+    pub particles: ba_fluid_gpu.GpuBuf
+    pub particle_count: u32
+    pub vel: ba_fluid_gpu.GpuBuf
+    pub pressure: ba_fluid_gpu.GpuBuf
+    pub solid: ba_fluid_gpu.GpuBuf
+    pub brick_origins: ba_fluid_gpu.GpuBuf
+    pub hash_table: ba_fluid_gpu.GpuBuf
+    pub active_bricks: u32
+    pub voxel_size: f32
+}
+
+/// GPU-resident sparse active-brick FLIP/APIC liquid solver.
+pub struct SparseLiquidSolver {
+    priv scope: str
+    priv config: ba_fluid_gpu.config.DomainConfig
+    priv resolution: [u32; 3]
+    priv brick_dims: [u32; 3]
+    priv domain_min: [f32; 3]
+    priv domain_max: [f32; 3]
+    priv dx: f32
+    priv inv_dx: f32
+
+    priv hash_table: ba_fluid_gpu.GpuBuf
+    priv hash_capacity: u32
+    priv brick_origins: ba_fluid_gpu.GpuBuf
+    priv brick_nbr: ba_fluid_gpu.GpuBuf
+    priv accum: ba_fluid_gpu.GpuBuf
+    priv vel: ba_fluid_gpu.GpuBuf
+    priv vel_prev: ba_fluid_gpu.GpuBuf
+    priv vel_tmp: ba_fluid_gpu.GpuBuf
+    priv solid: ba_fluid_gpu.GpuBuf
+    priv pressure: ba_fluid_gpu.GpuBuf
+    priv brick_capacity: u32
+
+    priv particles: ba_fluid_gpu.GpuBuf
+    priv particle_capacity: u32
+    priv resident_count: u32
+
+    priv collider_prims: ba_fluid_gpu.GpuBuf
+    priv collider_capacity: u32
+    priv solid_staging: ba_fluid_gpu.GpuBuf
+
+    priv residual: ba_fluid_gpu.GpuBuf
+
+    priv active_brick_coords: Vec<[i32; 3]>
+    priv active_bricks: u32
+
+    priv parked: Map<(i32, i32, i32), ParkedTile>
+    priv calm_frames: Map<(i32, i32, i32), u32>
+    priv paged_out_events: u64
+    priv paged_in_events: u64
+    priv pressure_iters: u32
+    priv pressure_residual: f32
+}
+
+@derive(Copy)
+priv struct MeshColliderBounds {
+    priv index: u64
+    priv lo: [f32; 3]
+    priv hi: [f32; 3]
+}
+
+/// Allocates minimal placeholder GPU buffers and an empty brick pool.
+pub fn SparseLiquidSolver.new(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    config: ba_fluid_gpu.config.DomainConfig,
+) -> SparseLiquidSolver fails { ba_fluid_gpu.FluidError } {
+    let axis: u64 = 0u64
+    while axis < 3u64 {
+        let res = config.resolution[axis]
+        if res < 8u32 {
+            fail ba_fluid_gpu.err_config("sparse liquid solver: resolution[$axis]=$res must be >= 8")
+        }
+        axis += 1u64
+    }
+    let total_cells = std.u64.checked_mul(config.resolution[0].to_u64(), config.resolution[1].to_u64()) catch {
+        _ => fail ba_fluid_gpu.err_config("sparse liquid solver: resolution overflows u64")
+    }
+    let total_cells = std.u64.checked_mul(total_cells, config.resolution[2].to_u64()) catch {
+        _ => fail ba_fluid_gpu.err_config("sparse liquid solver: resolution overflows u64")
+    }
+    if total_cells == 0u64 {
+        fail ba_fluid_gpu.err_config("sparse liquid solver: empty resolution")
+    }
+    let domain_min = [0.0f32, 0.0f32, 0.0f32]
+    let domain_max = [0.0f32, 0.0f32, 0.0f32]
+    let baxis: u64 = 0u64
+    while baxis < 3u64 {
+        let lo = config.domain_min[baxis]
+        let hi = config.domain_max[baxis]
+        if !std.f32.is_finite(lo) || !std.f32.is_finite(hi) || hi - lo <= 1.0e-4f32 {
+            fail ba_fluid_gpu.err_config("sparse liquid solver: invalid domain bounds on axis $baxis")
+        }
+        domain_min[baxis] = lo
+        domain_max[baxis] = hi
+        baxis += 1u64
+    }
+    let dx = config.voxel_size()
+    if !std.f32.is_finite(dx) || dx <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("sparse liquid solver: voxel size $dx must be finite and positive")
+    }
+    config.liquid.sparse.validate()?
+    let resolution = config.resolution
+    let brick_dims = [
+        ba_fluid_gpu.div_ceil_u32(resolution[0], SPARSE_BRICK_DIM),
+        ba_fluid_gpu.div_ceil_u32(resolution[1], SPARSE_BRICK_DIM),
+        ba_fluid_gpu.div_ceil_u32(resolution[2], SPARSE_BRICK_DIM),
+    ]
+    let caxis: u64 = 0u64
+    while caxis < 3u64 {
+        if brick_dims[caxis] == 0u32 {
+            fail ba_fluid_gpu.err_config("sparse liquid solver: zero bricks on axis $caxis")
+        }
+        caxis += 1u64
+    }
+
+    let scope = ctx.alloc_scope("sparse_liquid")
+    let hash_capacity = INITIAL_HASH_CAPACITY
+    let brick_capacity = INITIAL_BRICK_CAPACITY
+    let particle_capacity = 1u32
+    let collider_capacity = 1u32
+    let cells = brick_capacity.to_u64() * CELLS_PER_BRICK.to_u64()
+
+    let hash_table = ctx.alloc_buf(scope, "hash_table", hash_capacity.to_u64() * 16u64)?
+    let brick_origins = ctx.alloc_buf(scope, "brick_origins", brick_capacity.to_u64() * 16u64)?
+    let brick_nbr = ctx.alloc_buf(scope, "brick_nbr", brick_capacity.to_u64() * 32u64)?
+    let accum = ctx.alloc_buf(scope, "accum", cells * 32u64)?
+    let vel = ctx.alloc_buf(scope, "vel", cells * 16u64)?
+    let vel_prev = ctx.alloc_buf(scope, "vel_prev", cells * 16u64)?
+    let vel_tmp = ctx.alloc_buf(scope, "vel_tmp", cells * 16u64)?
+    let solid = ctx.alloc_buf(scope, "solid", cells * 16u64)?
+    let pressure = ctx.alloc_buf(scope, "pressure", cells * 16u64)?
+    let particles = ctx.alloc_buf(scope, "particles", particle_capacity.to_u64() * 80u64)?
+    let collider_prims = ctx.alloc_buf(scope, "collider_prims", collider_capacity.to_u64() * 128u64)?
+    let solid_staging = ctx.alloc_buf(scope, "solid_staging", 16u64)?
+    let residual = ctx.alloc_buf(scope, "residual", 16u64)?
+
+    SparseLiquidSolver {
+        scope,
+        config: config.clone(),
+        resolution,
+        brick_dims,
+        domain_min,
+        domain_max,
+        dx,
+        inv_dx: 1.0f32 / dx,
+        hash_table: move hash_table,
+        hash_capacity,
+        brick_origins: move brick_origins,
+        brick_nbr: move brick_nbr,
+        accum: move accum,
+        vel: move vel,
+        vel_prev: move vel_prev,
+        vel_tmp: move vel_tmp,
+        solid: move solid,
+        pressure: move pressure,
+        brick_capacity,
+        particles: move particles,
+        particle_capacity,
+        resident_count: 0u32,
+        collider_prims: move collider_prims,
+        collider_capacity,
+        solid_staging: move solid_staging,
+        residual: move residual,
+        active_brick_coords: [],
+        active_bricks: 0u32,
+        parked: Map.new<(i32, i32, i32), ParkedTile>(),
+        calm_frames: Map.new<(i32, i32, i32), u32>(),
+        paged_out_events: 0u64,
+        paged_in_events: 0u64,
+        pressure_iters: 0u32,
+        pressure_residual: 0.0f32,
+    }
+}
+
+/// Release every GPU buffer owned by this sparse solver.
+pub fn SparseLiquidSolver.destroy(mut s: SparseLiquidSolver, mut ctx: ba_fluid_gpu.GpuContext) needs { graphics.gpu.Gpu } {
+    ctx.free_scope(s.scope)
+}
+
+/// Live VRAM handles for downstream zero-copy consumers (no readback, no disk).
+pub fn SparseLiquidSolver.vram_outputs(s: SparseLiquidSolver) -> SparseLiquidVramOutputs {
+    SparseLiquidVramOutputs {
+        particles: s.particles.clone(),
+        particle_count: s.resident_count,
+        vel: s.vel.clone(),
+        pressure: s.pressure.clone(),
+        solid: s.solid.clone(),
+        brick_origins: s.brick_origins.clone(),
+        hash_table: s.hash_table.clone(),
+        active_bricks: s.active_bricks,
+        voxel_size: s.dx,
+    }
+}
+
+priv fn check_buffer_size(ctx: ba_fluid_gpu.GpuContext, size: u64, what: str) fails { ba_fluid_gpu.FluidError } {
+    ctx.check_buf_size("sparse liquid $what buffer", size)?
+}
+
+priv fn resize_brick_pool(
+    mut s: SparseLiquidSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    new_cap: u32,
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let cap = if new_cap < 1u32 { 1u32 } else { new_cap }
+    if cap == s.brick_capacity {
+        return
+    }
+    let cells = cap.to_u64() * CELLS_PER_BRICK.to_u64()
+    let origin_bytes = cap.to_u64() * 16u64
+    let nbr_bytes = cap.to_u64() * 32u64
+    let accum_bytes = cells * 32u64
+    let cell_bytes = cells * 16u64
+    check_buffer_size(ctx, origin_bytes, "brick_origins")?
+    check_buffer_size(ctx, nbr_bytes, "brick_nbr")?
+    check_buffer_size(ctx, accum_bytes, "accum")?
+    check_buffer_size(ctx, cell_bytes, "vel")?
+    check_buffer_size(ctx, cell_bytes, "vel_prev")?
+    check_buffer_size(ctx, cell_bytes, "vel_tmp")?
+    check_buffer_size(ctx, cell_bytes, "solid")?
+    check_buffer_size(ctx, cell_bytes, "pressure")?
+    ctx.free_buf(s.brick_origins)
+    ctx.free_buf(s.brick_nbr)
+    ctx.free_buf(s.accum)
+    ctx.free_buf(s.vel)
+    ctx.free_buf(s.vel_prev)
+    ctx.free_buf(s.vel_tmp)
+    ctx.free_buf(s.solid)
+    ctx.free_buf(s.pressure)
+    let brick_origins = ctx.alloc_buf(s.scope, "brick_origins", origin_bytes)?
+    let brick_nbr = ctx.alloc_buf(s.scope, "brick_nbr", nbr_bytes)?
+    let accum = ctx.alloc_buf(s.scope, "accum", accum_bytes)?
+    let vel = ctx.alloc_buf(s.scope, "vel", cell_bytes)?
+    let vel_prev = ctx.alloc_buf(s.scope, "vel_prev", cell_bytes)?
+    let vel_tmp = ctx.alloc_buf(s.scope, "vel_tmp", cell_bytes)?
+    let solid = ctx.alloc_buf(s.scope, "solid", cell_bytes)?
+    let pressure = ctx.alloc_buf(s.scope, "pressure", cell_bytes)?
+    s.brick_origins = move brick_origins
+    s.brick_nbr = move brick_nbr
+    s.accum = move accum
+    s.vel = move vel
+    s.vel_prev = move vel_prev
+    s.vel_tmp = move vel_tmp
+    s.solid = move solid
+    s.pressure = move pressure
+    s.brick_capacity = cap
+}
+
+priv fn ensure_brick_capacity(
+    mut s: SparseLiquidSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    needed: u64,
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let req = if needed < 1u64 { 1u64 } else { needed }
+    if req > std.u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_overflow("sparse brick pool", needed, s.brick_capacity.to_u64())
+    }
+    let needed_u32 = req.to_u32()
+    if needed_u32 <= s.brick_capacity {
+        return
+    }
+    let new_cap = if s.brick_capacity < 1u32 { 1u32 } else { s.brick_capacity }
+    while new_cap < needed_u32 {
+        if new_cap > 2147483647u32 {
+            fail ba_fluid_gpu.err_overflow("sparse brick pool", needed_u32.to_u64(), s.brick_capacity.to_u64())
+        }
+        new_cap = new_cap * 2u32
+    }
+    resize_brick_pool(mut s, mut ctx, new_cap)?
+}
+
+priv fn resize_hash_table(
+    mut s: SparseLiquidSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    new_cap: u32,
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let cap = if new_cap < INITIAL_HASH_CAPACITY { INITIAL_HASH_CAPACITY } else { new_cap }
+    if cap == s.hash_capacity {
+        return
+    }
+    let size = cap.to_u64() * 16u64
+    check_buffer_size(ctx, size, "hash table")?
+    ctx.free_buf(s.hash_table)
+    let hash_table = ctx.alloc_buf(s.scope, "hash_table", size)?
+    s.hash_table = move hash_table
+    s.hash_capacity = cap
+}
+
+priv fn ensure_hash_capacity(
+    mut s: SparseLiquidSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    needed: u32,
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if needed <= s.hash_capacity {
+        return
+    }
+    let new_cap = if s.hash_capacity < INITIAL_HASH_CAPACITY { INITIAL_HASH_CAPACITY } else { s.hash_capacity }
+    while new_cap < needed {
+        if new_cap > 2147483647u32 {
+            fail ba_fluid_gpu.err_overflow("sparse hash table", needed.to_u64(), s.hash_capacity.to_u64())
+        }
+        new_cap = new_cap * 2u32
+    }
+    resize_hash_table(mut s, mut ctx, new_cap)?
+}
+
+priv fn resize_particle_buffer(
+    mut s: SparseLiquidSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    new_cap: u32,
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let cap = if new_cap < 1u32 { 1u32 } else { new_cap }
+    if cap == s.particle_capacity {
+        return
+    }
+    let size = cap.to_u64() * 80u64
+    check_buffer_size(ctx, size, "particle")?
+    ctx.free_buf(s.particles)
+    let particles = ctx.alloc_buf(s.scope, "particles", size)?
+    s.particles = move particles
+    s.particle_capacity = cap
+}
+
+priv fn ensure_particle_capacity(
+    mut s: SparseLiquidSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    needed: u64,
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let req = if needed < 1u64 { 1u64 } else { needed }
+    if req > std.u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_overflow("sparse particles", needed, s.particle_capacity.to_u64())
+    }
+    let needed_u32 = req.to_u32()
+    if needed_u32 <= s.particle_capacity {
+        return
+    }
+    let new_cap = if s.particle_capacity < 1u32 { 1u32 } else { s.particle_capacity }
+    while new_cap < needed_u32 {
+        if new_cap > 2147483647u32 {
+            fail ba_fluid_gpu.err_overflow("sparse particles", needed_u32.to_u64(), s.particle_capacity.to_u64())
+        }
+        new_cap = new_cap * 2u32
+    }
+    resize_particle_buffer(mut s, mut ctx, new_cap)?
+}
+
+priv fn ensure_collider_capacity(
+    mut s: SparseLiquidSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    needed: u64,
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let req = if needed < 1u64 { 1u64 } else { needed }
+    if req > std.u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_overflow("sparse collider primitives", needed, s.collider_capacity.to_u64())
+    }
+    let needed_u32 = req.to_u32()
+    if needed_u32 <= s.collider_capacity {
+        return
+    }
+    let new_cap = if s.collider_capacity < 1u32 { 1u32 } else { s.collider_capacity }
+    while new_cap < needed_u32 {
+        if new_cap > 2147483647u32 {
+            fail ba_fluid_gpu.err_overflow("sparse collider primitives", needed_u32.to_u64(), s.collider_capacity.to_u64())
+        }
+        new_cap = new_cap * 2u32
+    }
+    let size = new_cap.to_u64() * 128u64
+    check_buffer_size(ctx, size, "collider primitives")?
+    ctx.free_buf(s.collider_prims)
+    let collider_prims = ctx.alloc_buf(s.scope, "collider_prims", size)?
+    s.collider_prims = move collider_prims
+    s.collider_capacity = new_cap
+}
+
+priv fn ensure_solid_staging(
+    mut s: SparseLiquidSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    bytes: u64,
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if s.solid_staging.bytes >= bytes {
+        return
+    }
+    let cap = 16u64
+    while cap < bytes {
+        if cap > 9223372036854775807u64 {
+            fail ba_fluid_gpu.err_overflow("sparse solid staging", bytes, cap)
+        }
+        cap = cap * 2u64
+    }
+    check_buffer_size(ctx, cap, "solid staging")?
+    ctx.free_buf(s.solid_staging)
+    let staging = ctx.alloc_buf(s.scope, "solid_staging", cap)?
+    s.solid_staging = move staging
+}
+
+/// Updates the world-space domain bounds and derived voxel size.
+pub fn SparseLiquidSolver.set_domain_bounds(
+    mut s: SparseLiquidSolver,
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+) -> () {
+    let axis: u64 = 0u64
+    while axis < 3u64 {
+        if std.f32.is_finite(domain_min[axis])
+            && std.f32.is_finite(domain_max[axis])
+            && domain_max[axis] > domain_min[axis]
+        {
+            s.domain_min[axis] = domain_min[axis]
+            s.domain_max[axis] = domain_max[axis]
+        }
+        axis += 1u64
+    }
+    let dx = 0.0f32
+    let daxis: u64 = 0u64
+    while daxis < 3u64 {
+        let res = if s.resolution[daxis] < 1u32 { 1u32 } else { s.resolution[daxis] }
+        let step = (s.domain_max[daxis] - s.domain_min[daxis]) / res.to_f32()
+        if std.f32.is_finite(step) && step > dx {
+            dx = step
+        }
+        daxis += 1u64
+    }
+    if std.f32.is_finite(dx) && dx > 0.0f32 {
+        s.dx = dx
+        s.inv_dx = 1.0f32 / dx
+    }
+    s.calm_frames = Map.new<(i32, i32, i32), u32>()
+}
+
+/// Current world-space domain AABB.
+pub fn SparseLiquidSolver.domain_bounds(s: SparseLiquidSolver) -> ([f32; 3], [f32; 3]) {
+    (s.domain_min, s.domain_max)
+}
+
+/// Replaces the whole particle population (clears parked host-RAM tiles).
+pub fn SparseLiquidSolver.upload_particles(
+    mut s: SparseLiquidSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    particles: [ba_fluid_gpu.GpuParticle],
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    s.parked = Map.new<(i32, i32, i32), ParkedTile>()
+    s.calm_frames = Map.new<(i32, i32, i32), u32>()
+    let count = particles.len()
+    if count > std.u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_overflow("sparse particles", count, std.u32.MAX.to_u64())
+    }
+    let needed = if count < 1u64 { 1u64 } else { count }
+    ensure_particle_capacity(mut s, mut ctx, needed)?
+    if count > 0u64 {
+        let words = ba_fluid_gpu.particles_to_words(particles)
+        ctx.write_range(s.particles, 0u64, words.view_of())?
+    }
+    s.resident_count = count.to_u32()
+}
+
+/// Appends particles to the resident GPU particle buffer.
+pub fn SparseLiquidSolver.append_particles(
+    mut s: SparseLiquidSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    particles: [ba_fluid_gpu.GpuParticle],
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let added = particles.len()
+    if added == 0u64 {
+        return
+    }
+    let old = s.resident_count.to_u64()
+    let new_len = std.u64.checked_add(old, added) catch {
+        _ => fail ba_fluid_gpu.err_overflow("sparse particles", std.u64.MAX, s.particle_capacity.to_u64())
+    }
+    if new_len > std.u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_overflow("sparse particles", new_len, std.u32.MAX.to_u64())
+    }
+    if new_len > s.particle_capacity.to_u64() {
+        let all = read_resident_particles(s, ctx)?
+        let ai: u64 = 0u64
+        while ai < particles.len() {
+            all.push(particles[ai].clone())
+            ai += 1u64
+        }
+        ensure_particle_capacity(mut s, mut ctx, new_len)?
+        let words = ba_fluid_gpu.particles_to_words(all.view_of())
+        ctx.write_range(s.particles, 0u64, words.view_of())?
+    } else {
+        let offset = old * 80u64
+        let words = ba_fluid_gpu.particles_to_words(particles)
+        ctx.write_range(s.particles, offset, words.view_of())?
+    }
+    s.resident_count = new_len.to_u32()
+    if s.parked.len() > 0u64 {
+        let positions: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(added)
+        let pi0: u64 = 0u64
+        while pi0 < particles.len() {
+            let p = particles[pi0]
+            positions.push([p.pos_mass[0], p.pos_mass[1], p.pos_mass[2]])
+            pi0 += 1u64
+        }
+        wake_parked_for_positions(mut s, mut ctx, positions.view_of())?
+    }
+}
+
+/// Reads resident GPU particles plus all parked host-RAM particles losslessly.
+pub fn SparseLiquidSolver.read_particles(
+    s: SparseLiquidSolver,
+    ctx: ba_fluid_gpu.GpuContext,
+) -> Vec<ba_fluid_gpu.GpuParticle> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let out = read_resident_particles(s, ctx)?
+    let keys = parked_keys_sorted(s.parked)
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let key = keys[ki]
+        if s.parked.get_view(key) is .Some(tile) {
+            let pi: u64 = 0u64
+            while pi < tile.particles.len() {
+                out.push(tile.particles[pi].clone())
+                pi += 1u64
+            }
+        }
+        ki += 1u64
+    }
+    move out
+}
+
+/// Reads only the resident GPU particle prefix.
+pub fn SparseLiquidSolver.read_resident_particles(
+    s: SparseLiquidSolver,
+    ctx: ba_fluid_gpu.GpuContext,
+) -> Vec<ba_fluid_gpu.GpuParticle> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if s.resident_count == 0u32 {
+        return []
+    }
+    let size = s.resident_count.to_u64() * 80u64
+    let words = ctx.read_range(s.particles, 0u64, size)?
+    ba_fluid_gpu.words_to_particles(words.view_of())
+}
+
+/// Restores every parked host-RAM tile to the GPU; returns the tile count.
+pub fn SparseLiquidSolver.page_in_all(
+    mut s: SparseLiquidSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+) -> u64 needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if s.parked.len() == 0u64 {
+        return 0u64
+    }
+    let keys = parked_keys_sorted(s.parked)
+    let restored: Vec<ba_fluid_gpu.GpuParticle> = []
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let key = keys[ki]
+        let maybe = s.parked.remove(key)
+        if maybe is .Some(tile) {
+            let pi: u64 = 0u64
+            while pi < tile.particles.len() {
+                restored.push(tile.particles[pi].clone())
+                pi += 1u64
+            }
+            let _ = s.calm_frames.remove(key)
+            s.paged_in_events += 1u64
+        }
+        ki += 1u64
+    }
+    if restored.len() > 0u64 {
+        let all = read_resident_particles(s, ctx)?
+        let ri: u64 = 0u64
+        while ri < restored.len() {
+            all.push(restored[ri].clone())
+            ri += 1u64
+        }
+        write_resident_all(mut s, mut ctx, all.view_of())?
+    }
+    keys.len()
+}
+
+/// Removes inactive resident particles (flag bit 0 clear) from the GPU buffer.
+pub fn SparseLiquidSolver.compact_dead_particles(
+    mut s: SparseLiquidSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+) -> u64 needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let resident = read_resident_particles(s, ctx)?
+    let kept: Vec<ba_fluid_gpu.GpuParticle> = Vec.with_capacity<ba_fluid_gpu.GpuParticle>(resident.len())
+    let i: u64 = 0u64
+    while i < resident.len() {
+        if is_live(resident[i]) {
+            kept.push(resident[i].clone())
+        }
+        i += 1u64
+    }
+    let removed = s.resident_count.to_u64() - kept.len()
+    if removed > 0u64 {
+        write_resident_all(mut s, mut ctx, kept.view_of())?
+    }
+    removed
+}
+
+/// The GPU particle buffer (array of GpuParticle, 80 bytes per slot).
+pub fn SparseLiquidSolver.particle_buffer(s: SparseLiquidSolver) -> ba_fluid_gpu.GpuBuf {
+    s.particles.clone()
+}
+
+/// Number of resident GPU particle slots.
+pub fn SparseLiquidSolver.resident_particle_count(s: SparseLiquidSolver) -> u32 {
+    s.resident_count
+}
+
+/// Total particle count across resident GPU slots and parked host-RAM tiles.
+pub fn SparseLiquidSolver.total_particle_count(s: SparseLiquidSolver) -> u64 {
+    std.u64.saturating_add(s.resident_count.to_u64(), parked_particle_total(s.parked))
+}
+
+/// Current occupancy and paging statistics.
+pub fn SparseLiquidSolver.stats(s: SparseLiquidSolver) -> SparseStats {
+    let total_domain_bricks = std.u64.saturating_mul(
+        std.u64.saturating_mul(s.brick_dims[0].to_u64(), s.brick_dims[1].to_u64()),
+        s.brick_dims[2].to_u64(),
+    )
+    let dense_res = std.u64.saturating_mul(
+        std.u64.saturating_mul(s.resolution[0].to_u64(), s.resolution[1].to_u64()),
+        s.resolution[2].to_u64(),
+    )
+    let dense_equivalent_bytes = std.u64.saturating_mul(dense_res, 116u64)
+    let gpu_grid_bytes = s.hash_table.bytes
+    gpu_grid_bytes = std.u64.saturating_add(gpu_grid_bytes, s.brick_origins.bytes)
+    gpu_grid_bytes = std.u64.saturating_add(gpu_grid_bytes, s.brick_nbr.bytes)
+    gpu_grid_bytes = std.u64.saturating_add(gpu_grid_bytes, s.accum.bytes)
+    gpu_grid_bytes = std.u64.saturating_add(gpu_grid_bytes, s.vel.bytes)
+    gpu_grid_bytes = std.u64.saturating_add(gpu_grid_bytes, s.vel_prev.bytes)
+    gpu_grid_bytes = std.u64.saturating_add(gpu_grid_bytes, s.vel_tmp.bytes)
+    gpu_grid_bytes = std.u64.saturating_add(gpu_grid_bytes, s.solid.bytes)
+    gpu_grid_bytes = std.u64.saturating_add(gpu_grid_bytes, s.pressure.bytes)
+    SparseStats {
+        active_bricks: s.active_bricks,
+        total_domain_bricks,
+        allocated_brick_capacity: s.brick_capacity,
+        gpu_grid_bytes,
+        dense_equivalent_bytes,
+        resident_particles: s.resident_count,
+        sleeping_tiles: s.parked.len(),
+        sleeping_particles: parked_particle_total(s.parked),
+        paged_out_events: s.paged_out_events,
+        paged_in_events: s.paged_in_events,
+        pressure_iters: s.pressure_iters,
+        pressure_residual: s.pressure_residual,
+    }
+}
+
+/// World-space AABB of live particles (resident and parked), or None.
+pub fn SparseLiquidSolver.active_particle_aabb(
+    s: SparseLiquidSolver,
+    ctx: ba_fluid_gpu.GpuContext,
+) -> Option<([f32; 3], [f32; 3])> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let particles = read_particles(s, ctx)?
+    let lo = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let hi = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    let any = false
+    let i: u64 = 0u64
+    while i < particles.len() {
+        if is_live(particles[i]) {
+            any = true
+            let p = particles[i]
+            for axis in 0u64..3u64 {
+                let c = p.pos_mass[axis]
+                if c < lo[axis] {
+                    lo[axis] = c
+                }
+                if c > hi[axis] {
+                    hi[axis] = c
+                }
+            }
+        }
+        i += 1u64
+    }
+    if any {
+        return .Some((lo, hi))
+    }
+    .None
+}
+
+priv fn write_resident_all(
+    mut s: SparseLiquidSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    particles: [ba_fluid_gpu.GpuParticle],
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let count = particles.len()
+    if count > std.u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_overflow("sparse particles", count, std.u32.MAX.to_u64())
+    }
+    let needed = if count < 1u64 { 1u64 } else { count }
+    ensure_particle_capacity(mut s, mut ctx, needed)?
+    let desired = next_pow2_u32_or_max(needed.to_u32())
+    if desired < s.particle_capacity && std.u32.saturating_mul(desired, 2u32) <= s.particle_capacity {
+        resize_particle_buffer(mut s, mut ctx, desired)?
+    }
+    if count > 0u64 {
+        let words = ba_fluid_gpu.particles_to_words(particles)
+        ctx.write_range(s.particles, 0u64, words.view_of())?
+    }
+    s.resident_count = count.to_u32()
+}
+
+priv fn tile_size(s: SparseLiquidSolver) -> f32 {
+    MACRO_TILE_CELLS * s.dx
+}
+
+priv fn tile_key(s: SparseLiquidSolver, pos: [f32; 3]) -> (i32, i32, i32) {
+    let size = std.f32.max(tile_size(s), 1.0e-12f32)
+    let k = [0i32, 0i32, 0i32]
+    for axis in 0u64..3u64 {
+        let v = (pos[axis] - s.domain_min[axis]) / size
+        if std.f32.is_finite(v) {
+            let fv = ba_fluid_gpu.clamp_f32(std.f32.floor(v), -1.0e9f32, 1.0e9f32)
+            k[axis] = f32_to_i32_sat(fv)
+        }
+    }
+    (k[0], k[1], k[2])
+}
+
+priv fn tile_bounds(s: SparseLiquidSolver, key: (i32, i32, i32)) -> ([f32; 3], [f32; 3]) {
+    let size = tile_size(s)
+    let lo = [0.0f32, 0.0f32, 0.0f32]
+    let hi = [0.0f32, 0.0f32, 0.0f32]
+    let keys = [key.0, key.1, key.2]
+    for axis in 0u64..3u64 {
+        let base = s.domain_min[axis] + keys[axis].to_f32() * size
+        lo[axis] = base
+        hi[axis] = base + size
+    }
+    (lo, hi)
+}
+
+priv fn wake_parked_for_positions(
+    mut s: SparseLiquidSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    positions: [[f32; 3]],
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if s.parked.len() == 0u64 || positions.len() == 0u64 {
+        return
+    }
+    let keys = Set.new<(i32, i32, i32)>()
+    let i: u64 = 0u64
+    while i < positions.len() {
+        keys.insert(tile_key(s, positions[i]))
+        i += 1u64
+    }
+    let wake: Vec<(i32, i32, i32)> = []
+    let parked_keys = parked_keys_sorted(s.parked)
+    let ki: u64 = 0u64
+    while ki < parked_keys.len() {
+        let pk = parked_keys[ki]
+        if neighbor_contains(keys, pk) {
+            wake.push(pk)
+        }
+        ki += 1u64
+    }
+    if wake.len() == 0u64 {
+        return
+    }
+    let restored: Vec<ba_fluid_gpu.GpuParticle> = []
+    let wi: u64 = 0u64
+    while wi < wake.len() {
+        let key = wake[wi]
+        let maybe = s.parked.remove(key)
+        if maybe is .Some(tile) {
+            let pi: u64 = 0u64
+            while pi < tile.particles.len() {
+                restored.push(tile.particles[pi].clone())
+                pi += 1u64
+            }
+            let _ = s.calm_frames.remove(key)
+            s.paged_in_events += 1u64
+        }
+        wi += 1u64
+    }
+    if restored.len() > 0u64 {
+        let all = ba_fluid_gpu.liquid_sparse.SparseLiquidSolver.read_resident_particles(s, ctx)?
+        let ri: u64 = 0u64
+        while ri < restored.len() {
+            all.push(restored[ri].clone())
+            ri += 1u64
+        }
+        write_resident_all(mut s, mut ctx, all.view_of())?
+    }
+}
+
+
+priv fn build_active_bricks(
+    mut s: SparseLiquidSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    particles: [ba_fluid_gpu.GpuParticle],
+    frame_dt: f32,
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let max_brick_axis = s.brick_dims[0]
+    if s.brick_dims[1] > max_brick_axis {
+        max_brick_axis = s.brick_dims[1]
+    }
+    if s.brick_dims[2] > max_brick_axis {
+        max_brick_axis = s.brick_dims[2]
+    }
+    if max_brick_axis < 1u32 {
+        max_brick_axis = 1u32
+    }
+    let ghost_u32 = if s.config.liquid.sparse.ghost_bricks < 1u32 { 1u32 } else { s.config.liquid.sparse.ghost_bricks }
+    let ghost = ghost_u32.to_i64()
+    let max_speed = 0.0f32
+    let pi: u64 = 0u64
+    while pi < particles.len() {
+        if is_live(particles[pi]) {
+            let sp = particle_speed(particles[pi])
+            if std.f32.is_finite(sp) && sp > max_speed {
+                max_speed = sp
+            }
+        }
+        pi += 1u64
+    }
+    let extra = if s.dx > 0.0f32 && std.f32.is_finite(frame_dt) {
+        std.f32.ceil((max_speed * frame_dt) / (8.0f32 * s.dx))
+    } else {
+        0.0f32
+    }
+    let extra_i = if std.f32.is_finite(extra) {
+        ba_fluid_gpu.clamp_f32(extra, 0.0f32, max_brick_axis.to_f32()).to_i64()
+    } else {
+        0i64
+    }
+    let ring_sum = ghost + extra_i
+    let max_axis_i64 = max_brick_axis.to_i64()
+    let ring_i64 = if ring_sum < 0i64 { 0i64 } else if ring_sum > max_axis_i64 { max_axis_i64 } else { ring_sum }
+    let ring = ring_i64.to_i32()
+
+    let coords = Map.new<(i32, i32, i32), u8>()
+    let pi2: u64 = 0u64
+    while pi2 < particles.len() {
+        if is_live(particles[pi2]) {
+            let cell = [0i32, 0i32, 0i32]
+            for axis in 0u64..3u64 {
+                let q = (particles[pi2].pos_mass[axis] - s.domain_min[axis]) * s.inv_dx
+                let c = if std.f32.is_finite(q) { std.f32.floor(q) } else { 0.0f32 }
+                let max_cell = s.resolution[axis].to_f32() - 1.0f32
+                cell[axis] = f32_to_i32_sat(ba_fluid_gpu.clamp_f32(c, 0.0f32, std.f32.max(max_cell, 0.0f32)))
+            }
+            let bx = cell[0] / 8i32
+            let by = cell[1] / 8i32
+            let bz = cell[2] / 8i32
+            for dx in -ring..=ring {
+                let xx = bx + dx
+                if xx >= 0i32 && xx < s.brick_dims[0].to_i32() {
+                    for dy in -ring..=ring {
+                        let yy = by + dy
+                        if yy >= 0i32 && yy < s.brick_dims[1].to_i32() {
+                            for dz in -ring..=ring {
+                                let zz = bz + dz
+                                if zz >= 0i32 && zz < s.brick_dims[2].to_i32() {
+                                    coords.insert((xx, yy, zz), 1u8)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pi2 += 1u64
+    }
+    let active: Vec<[i32; 3]> = Vec.with_capacity<[i32; 3]>(coords.len())
+    for key in coords.keys_view() {
+        let k: (i32, i32, i32) = key
+        active.push([k.0, k.1, k.2])
+    }
+    active.sort_by { (a: [i32; 3], b: [i32; 3]) -> std.Ordering => cmp_coord3_i32(a, b) }
+    let count = active.len()
+    let max_bricks_cap = (std.u32.MAX / CELLS_PER_BRICK).to_u64()
+    if count > max_bricks_cap || count > 2147483647u64 {
+        fail ba_fluid_gpu.err_overflow("sparse active bricks", count, max_bricks_cap)
+    }
+    s.active_brick_coords = move active
+    s.active_bricks = count.to_u32()
+    let needed_bricks = if count < 1u64 { 1u64 } else { count }
+    ensure_brick_capacity(mut s, mut ctx, needed_bricks)?
+    let desired_bricks = next_pow2_u32_or_max(s.active_bricks)
+    if desired_bricks < s.brick_capacity && std.u32.saturating_mul(desired_bricks, 2u32) <= s.brick_capacity {
+        resize_brick_pool(mut s, mut ctx, desired_bricks)?
+    }
+    let base_count = if count < 1u64 { 1u64 } else { count }
+    let needed_raw = base_count * 2u64
+    if needed_raw > std.u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_overflow("sparse hash table", needed_raw, s.hash_capacity.to_u64())
+    }
+    let needed_hash = ba_fluid_gpu.next_pow2_u32(needed_raw.to_u32())
+    if needed_hash < INITIAL_HASH_CAPACITY {
+        needed_hash = INITIAL_HASH_CAPACITY
+    }
+    if needed_hash < s.hash_capacity && std.u32.saturating_mul(needed_hash, 2u32) <= s.hash_capacity {
+        resize_hash_table(mut s, mut ctx, needed_hash)?
+    } else {
+        ensure_hash_capacity(mut s, mut ctx, needed_hash)?
+    }
+    let capacity = s.hash_capacity
+    let mask = capacity - 1u32
+    let table = Vec.filled<[i32; 4]>(capacity.to_u64(), [0i32, 0i32, 0i32, -1i32])
+    let slot: u64 = 0u64
+    while slot < s.active_brick_coords.len() {
+        let coord = s.active_brick_coords[slot]
+        let idx = hash_brick(coord[0], coord[1], coord[2]) & mask
+        while table[idx.to_u64()][3] >= 0i32 {
+            idx = (idx + 1u32) & mask
+        }
+        table[idx.to_u64()] = [coord[0], coord[1], coord[2], slot.to_i32()]
+        slot += 1u64
+    }
+    let table_words = Vec.with_capacity<u32>(capacity.to_u64() * 4u64)
+    let ti: u64 = 0u64
+    while ti < table.len() {
+        ba_fluid_gpu.push_i32x4_words(mut table_words, table[ti])
+        ti += 1u64
+    }
+    ctx.write_range(s.hash_table, 0u64, table_words.view_of())?
+    if s.active_brick_coords.len() > 0u64 {
+        let origin_words = Vec.with_capacity<u32>(s.active_brick_coords.len() * 4u64)
+        let oi: u64 = 0u64
+        while oi < s.active_brick_coords.len() {
+            let coord = s.active_brick_coords[oi]
+            ba_fluid_gpu.push_i32x4_words(mut origin_words, [coord[0], coord[1], coord[2], 1i32])
+            oi += 1u64
+        }
+        ctx.write_range(s.brick_origins, 0u64, origin_words.view_of())?
+        let nbr_words = Vec.with_capacity<u32>(s.active_brick_coords.len() * 8u64)
+        let offsets: [[i32; 3]; 6] = [
+            [-1i32, 0i32, 0i32],
+            [1i32, 0i32, 0i32],
+            [0i32, -1i32, 0i32],
+            [0i32, 1i32, 0i32],
+            [0i32, 0i32, -1i32],
+            [0i32, 0i32, 1i32],
+        ]
+        let ni: u64 = 0u64
+        while ni < s.active_brick_coords.len() {
+            let coord = s.active_brick_coords[ni]
+            let slots = [std.u32.MAX, std.u32.MAX, std.u32.MAX, std.u32.MAX, std.u32.MAX, std.u32.MAX]
+            for d in 0u64..6u64 {
+                let off = offsets[d]
+                let target = [coord[0] + off[0], coord[1] + off[1], coord[2] + off[2]]
+                let found = lookup_table(table.view_of(), capacity, target)
+                if found is .Some(v) {
+                    slots[d] = v
+                }
+            }
+            ba_fluid_gpu.push_u32x4_words(mut nbr_words, [slots[0], slots[1], slots[2], slots[3]])
+            ba_fluid_gpu.push_u32x4_words(mut nbr_words, [slots[4], slots[5], std.u32.MAX, std.u32.MAX])
+            ni += 1u64
+        }
+        ctx.write_range(s.brick_nbr, 0u64, nbr_words.view_of())?
+    }
+}
+
+priv fn make_params(
+    s: SparseLiquidSolver,
+    gravity_local: [f32; 3],
+    dt_sub: f32,
+    prim_count: u32,
+    parity: u32,
+) -> Vec<u32> {
+    let sor_raw = s.config.liquid.sor_omega
+    let sor_omega = if std.f32.is_finite(sor_raw) {
+        ba_fluid_gpu.clamp_f32(sor_raw, 1.0f32, 1.95f32)
+    } else {
+        1.6f32
+    }
+    let max_speed = s.config.max_speed
+    let wf_raw = if s.config.liquid.adhesion.enabled { s.config.liquid.adhesion.wall_friction } else { 0.02f32 }
+    let wall_friction = if std.f32.is_finite(wf_raw) {
+        ba_fluid_gpu.clamp_f32(wf_raw, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let out = Vec.with_capacity<u32>(32u64)
+    ba_fluid_gpu.push_u32x4_words(mut out, [s.resolution[0], s.resolution[1], s.resolution[2], s.active_bricks])
+    ba_fluid_gpu.push_u32x4_words(mut out, [s.brick_dims[0], s.brick_dims[1], s.brick_dims[2], s.hash_capacity])
+    ba_fluid_gpu.push_u32x4_words(mut out, [s.resident_count, prim_count, parity, s.config.boundaries.to_bitmask()])
+    ba_fluid_gpu.push_f32x4_words(mut out, [s.domain_min[0], s.domain_min[1], s.domain_min[2], s.dx])
+    ba_fluid_gpu.push_f32x4_words(mut out, [s.domain_max[0], s.domain_max[1], s.domain_max[2], s.inv_dx])
+    ba_fluid_gpu.push_f32x4_words(mut out, [gravity_local[0], gravity_local[1], gravity_local[2], dt_sub])
+    ba_fluid_gpu.push_f32x4_words(mut out, [s.config.liquid.rest_density, s.config.liquid.flip_ratio, max_speed, sor_omega])
+    ba_fluid_gpu.push_f32x4_words(mut out, [wall_friction, 0.0f32, 0.0f32, 0.0f32])
+    move out
+}
+
+priv fn make_eval_params(
+    s: SparseLiquidSolver,
+    gravity_local: [f32; 3],
+    dt_sub: f32,
+    prim_count: u32,
+) -> Vec<u32> {
+    let out = make_params(s, gravity_local, dt_sub, prim_count, 0u32)
+    ba_fluid_gpu.push_u32x4_words(mut out, [prim_count, 0u32, 0u32, 0u32])
+    move out
+}
+
+priv fn is_mesh_collider(c: ba_fluid_gpu.collider.Collider) -> bool {
+    match c.shape {
+        .TriangleMesh(_) => true,
+        .DeformingMesh(_) => true,
+        _ => false,
+    }
+}
+
+priv fn moving_collider_boxes(
+    colliders: [ba_fluid_gpu.collider.Collider],
+    frame: f64,
+    frame_dt: f32,
+) -> Vec<([f32; 3], [f32; 3])> {
+    let boxes: Vec<([f32; 3], [f32; 3])> = []
+    let i: u64 = 0u64
+    while i < colliders.len() {
+        let c = colliders[i]
+        if c.enabled && c.is_moving() {
+            let maybe = collider_aabb(c, frame, frame_dt)
+            if maybe is .Some(bounds) {
+                boxes.push(bounds)
+            }
+        }
+        i += 1u64
+    }
+    move boxes
+}
+
+priv fn extend_aabb(mut lo: [f32; 3], mut hi: [f32; 3], p: [f32; 3]) -> () {
+    for axis in 0u64..3u64 {
+        if p[axis] < lo[axis] {
+            lo[axis] = p[axis]
+        }
+        if p[axis] > hi[axis] {
+            hi[axis] = p[axis]
+        }
+    }
+}
+
+priv fn aabb_overlap(
+    alo: [f32; 3],
+    ahi: [f32; 3],
+    blo: [f32; 3],
+    bhi: [f32; 3],
+) -> bool {
+    alo[0] <= bhi[0]
+        && alo[1] <= bhi[1]
+        && alo[2] <= bhi[2]
+        && blo[0] <= ahi[0]
+        && blo[1] <= ahi[1]
+        && blo[2] <= ahi[2]
+}
+
+priv fn mesh_sdf_and_velocity(
+    collider: ba_fluid_gpu.collider.Collider,
+    p: [f32; 3],
+    frame: f64,
+    frame_dt: f32,
+) -> (f32, [f32; 3]) {
+    match collider.shape {
+        .TriangleMesh(_) => {
+            let pose = collider.pose(frame, frame_dt)
+            let local = pose.local(p)
+            let sres = collider.shape.evaluate_sdf(local)
+            let d = sres.1
+            let vel = pose.velocity(p)
+            (d, vel)
+        }
+        .DeformingMesh(mesh) => {
+            let res = mesh.evaluate_sdf_and_velocity(p, frame, frame_dt)
+            (res.1, res.2)
+        }
+        _ => (ba_fluid_gpu.collider.SDF_FAR, [0.0f32, 0.0f32, 0.0f32]),
+    }
+}
+
+priv fn collider_aabb(
+    collider: ba_fluid_gpu.collider.Collider,
+    frame: f64,
+    frame_dt: f32,
+) -> Option<([f32; 3], [f32; 3])> {
+    if !collider.enabled {
+        return .None
+    }
+    let pose = collider.pose(frame, frame_dt)
+    let lo = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let hi = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    match collider.shape {
+        .Plane { .. } => {
+            return .Some(([-1.0e30f32, -1.0e30f32, -1.0e30f32], [1.0e30f32, 1.0e30f32, 1.0e30f32]))
+        }
+        .Sphere { center, radius } => {
+            let r = radius
+            let cw = pose.world([center[0], center[1], center[2]])
+            extend_aabb(mut lo, mut hi, [cw[0] - r, cw[1] - r, cw[2] - r])
+            extend_aabb(mut lo, mut hi, [cw[0] + r, cw[1] + r, cw[2] + r])
+        }
+        .Box { center, half_extents } => {
+            let h = [half_extents[0], half_extents[1], half_extents[2]]
+            let c0 = [center[0], center[1], center[2]]
+            let ix: u64 = 0u64
+            while ix < 2u64 {
+                let sx = if ix == 0u64 { -1.0f32 } else { 1.0f32 }
+                let iy: u64 = 0u64
+                while iy < 2u64 {
+                    let sy = if iy == 0u64 { -1.0f32 } else { 1.0f32 }
+                    let iz: u64 = 0u64
+                    while iz < 2u64 {
+                        let sz = if iz == 0u64 { -1.0f32 } else { 1.0f32 }
+                        let local = [c0[0] + sx * h[0], c0[1] + sy * h[1], c0[2] + sz * h[2]]
+                        extend_aabb(mut lo, mut hi, pose.world(local))
+                        iz += 1u64
+                    }
+                    iy += 1u64
+                }
+                ix += 1u64
+            }
+        }
+        .Capsule { a, b, radius } => {
+            let r = radius
+            let av = [a[0], a[1], a[2]]
+            let bv = [b[0], b[1], b[2]]
+            let mn = ba_fluid_gpu.v3_min(av, bv)
+            let mx = ba_fluid_gpu.v3_max(av, bv)
+            let l = [mn[0] - r, mn[1] - r, mn[2] - r]
+            let h = [mx[0] + r, mx[1] + r, mx[2] + r]
+            let ix: u64 = 0u64
+            while ix < 2u64 {
+                let sx = if ix == 0u64 { 0.0f32 } else { 1.0f32 }
+                let iy: u64 = 0u64
+                while iy < 2u64 {
+                    let sy = if iy == 0u64 { 0.0f32 } else { 1.0f32 }
+                    let iz: u64 = 0u64
+                    while iz < 2u64 {
+                        let sz = if iz == 0u64 { 0.0f32 } else { 1.0f32 }
+                        let local = [
+                            l[0] + (h[0] - l[0]) * sx,
+                            l[1] + (h[1] - l[1]) * sy,
+                            l[2] + (h[2] - l[2]) * sz,
+                        ]
+                        extend_aabb(mut lo, mut hi, pose.world(local))
+                        iz += 1u64
+                    }
+                    iy += 1u64
+                }
+                ix += 1u64
+            }
+        }
+        .Cylinder { center, radius, half_height } => {
+            let r = radius
+            let hh = half_height
+            let c0 = [center[0], center[1], center[2]]
+            let ix: u64 = 0u64
+            while ix < 2u64 {
+                let sx = if ix == 0u64 { -1.0f32 } else { 1.0f32 }
+                let iy: u64 = 0u64
+                while iy < 2u64 {
+                    let sy = if iy == 0u64 { -1.0f32 } else { 1.0f32 }
+                    let iz: u64 = 0u64
+                    while iz < 2u64 {
+                        let sz = if iz == 0u64 { -1.0f32 } else { 1.0f32 }
+                        let local = [c0[0] + sx * r, c0[1] + sy * r, c0[2] + sz * hh]
+                        extend_aabb(mut lo, mut hi, pose.world(local))
+                        iz += 1u64
+                    }
+                    iy += 1u64
+                }
+                ix += 1u64
+            }
+        }
+        .TriangleMesh(mesh) => {
+            if mesh.vertices.len() == 0u64 {
+                return .None
+            }
+            let mn = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+            let mx = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+            let vi: u64 = 0u64
+            while vi < mesh.vertices.len() {
+                let v = mesh.vertices[vi]
+                for axis in 0u64..3u64 {
+                    if v[axis] < mn[axis] {
+                        mn[axis] = v[axis]
+                    }
+                    if v[axis] > mx[axis] {
+                        mx[axis] = v[axis]
+                    }
+                }
+                vi += 1u64
+            }
+            let ix: u64 = 0u64
+            while ix < 2u64 {
+                let sx = if ix == 0u64 { 0.0f32 } else { 1.0f32 }
+                let iy: u64 = 0u64
+                while iy < 2u64 {
+                    let sy = if iy == 0u64 { 0.0f32 } else { 1.0f32 }
+                    let iz: u64 = 0u64
+                    while iz < 2u64 {
+                        let sz = if iz == 0u64 { 0.0f32 } else { 1.0f32 }
+                        let local = [
+                            mn[0] + (mx[0] - mn[0]) * sx,
+                            mn[1] + (mx[1] - mn[1]) * sy,
+                            mn[2] + (mx[2] - mn[2]) * sz,
+                        ]
+                        extend_aabb(mut lo, mut hi, pose.world(local))
+                        iz += 1u64
+                    }
+                    iy += 1u64
+                }
+                ix += 1u64
+            }
+        }
+        .DeformingMesh(mesh) => {
+            let bounds = mesh.bounds_at(frame)
+            lo = bounds.0
+            hi = bounds.1
+        }
+    }
+    if !ba_fluid_gpu.v3_finite(lo) || !ba_fluid_gpu.v3_finite(hi) {
+        return .None
+    }
+    .Some((lo, hi))
+}
+
+priv fn prepare_mesh_solid_slabs(
+    mut s: SparseLiquidSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    colliders: [ba_fluid_gpu.collider.Collider],
+    frame: f64,
+    frame_dt: f32,
+) -> Vec<(u32, u64)> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let mesh_colliders: Vec<MeshColliderBounds> = []
+    let ci: u64 = 0u64
+    while ci < colliders.len() {
+        let collider = colliders[ci]
+        if collider.enabled && is_mesh_collider(collider) {
+            let maybe = collider_aabb(collider, frame, frame_dt)
+            if maybe is .Some(bounds) {
+                mesh_colliders.push(MeshColliderBounds { index: ci, lo: bounds.0, hi: bounds.1 })
+            }
+        }
+        ci += 1u64
+    }
+    if mesh_colliders.len() == 0u64 || s.active_brick_coords.len() == 0u64 {
+        return []
+    }
+    let pad = 2.0f32 * s.dx
+    let dirty_slots: Vec<u32> = []
+    let si: u64 = 0u64
+    while si < s.active_brick_coords.len() {
+        let coord = s.active_brick_coords[si]
+        let brick_lo = [
+            s.domain_min[0] + (coord[0] * 8i32).to_f32() * s.dx,
+            s.domain_min[1] + (coord[1] * 8i32).to_f32() * s.dx,
+            s.domain_min[2] + (coord[2] * 8i32).to_f32() * s.dx,
+        ]
+        let brick_hi = [brick_lo[0] + 8.0f32 * s.dx, brick_lo[1] + 8.0f32 * s.dx, brick_lo[2] + 8.0f32 * s.dx]
+        let hit = false
+        let mi: u64 = 0u64
+        while mi < mesh_colliders.len() && !hit {
+            let mc = mesh_colliders[mi]
+            let plo = [mc.lo[0] - pad, mc.lo[1] - pad, mc.lo[2] - pad]
+            let phi = [mc.hi[0] + pad, mc.hi[1] + pad, mc.hi[2] + pad]
+            if aabb_overlap(plo, phi, brick_lo, brick_hi) {
+                hit = true
+            }
+            mi += 1u64
+        }
+        if hit {
+            dirty_slots.push(si.to_u32())
+        }
+        si += 1u64
+    }
+    if dirty_slots.len() == 0u64 {
+        return []
+    }
+    let all_slabs = Vec.filled<[f32; 4]>(
+        dirty_slots.len() * CELLS_PER_BRICK.to_u64(),
+        [ba_fluid_gpu.collider.SDF_FAR, 0.0f32, 0.0f32, 0.0f32],
+    )
+    let di: u64 = 0u64
+    while di < dirty_slots.len() {
+        let slot = dirty_slots[di]
+        let coord = s.active_brick_coords[slot.to_u64()]
+        let base_cell = di * CELLS_PER_BRICK.to_u64()
+        let local: u32 = 0u32
+        while local < CELLS_PER_BRICK {
+            let lx = local % 8u32
+            let ly = (local / 8u32) % 8u32
+            let lz = local / 64u32
+            let gx = coord[0] * 8i32 + lx.to_i32()
+            let gy = coord[1] * 8i32 + ly.to_i32()
+            let gz = coord[2] * 8i32 + lz.to_i32()
+            let p = [
+                s.domain_min[0] + (gx.to_f32() + 0.5f32) * s.dx,
+                s.domain_min[1] + (gy.to_f32() + 0.5f32) * s.dx,
+                s.domain_min[2] + (gz.to_f32() + 0.5f32) * s.dx,
+            ]
+            let best: [f32; 4] = all_slabs[base_cell + local.to_u64()]
+            let mi: u64 = 0u64
+            while mi < mesh_colliders.len() {
+                let mc = mesh_colliders[mi]
+                if p[0] >= mc.lo[0] - pad
+                    && p[0] <= mc.hi[0] + pad
+                    && p[1] >= mc.lo[1] - pad
+                    && p[1] <= mc.hi[1] + pad
+                    && p[2] >= mc.lo[2] - pad
+                    && p[2] <= mc.hi[2] + pad
+                {
+                    let collider = colliders[mc.index]
+                    let res = mesh_sdf_and_velocity(collider, p, frame, frame_dt)
+                    let sd = res.0
+                    if sd < best[0] {
+                        let vel = res.1
+                        best = [sd, vel[0], vel[1], vel[2]]
+                    }
+                }
+                mi += 1u64
+            }
+            all_slabs[base_cell + local.to_u64()] = best
+            local += 1u32
+        }
+        di += 1u64
+    }
+    let bytes = all_slabs.len() * SOLID_CELL_BYTES
+    ensure_solid_staging(mut s, mut ctx, bytes)?
+    let slab_words = Vec.with_capacity<u32>(all_slabs.len() * 4u64)
+    let swi: u64 = 0u64
+    while swi < all_slabs.len() {
+        ba_fluid_gpu.push_f32x4_words(mut slab_words, all_slabs[swi])
+        swi += 1u64
+    }
+    ctx.write_range(s.solid_staging, 0u64, slab_words.view_of())?
+    let out: Vec<(u32, u64)> = Vec.with_capacity<(u32, u64)>(dirty_slots.len())
+    let oi: u64 = 0u64
+    while oi < dirty_slots.len() {
+        out.push((dirty_slots[oi], oi * SOLID_BRICK_BYTES))
+        oi += 1u64
+    }
+    move out
+}
+
+
+
+/// Advances the sparse liquid simulation by one frame.
+pub fn SparseLiquidSolver.step_frame(
+    mut s: SparseLiquidSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    dt: f32,
+    time_s: f32,
+    gravity_local: [f32; 3],
+    substeps: u32,
+    colliders: [ba_fluid_gpu.collider.Collider],
+) -> SparseStats needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if !std.f32.is_finite(dt) || dt <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("sparse liquid step: dt=$dt must be finite and positive")
+    }
+    if !ba_fluid_gpu.v3_finite(gravity_local) {
+        fail ba_fluid_gpu.err_config("sparse liquid step: gravity must be finite")
+    }
+    let requested_substeps = ba_fluid_gpu.max_u32(substeps, 1u32)
+    let fps = s.config.fps
+    let frame_dt_collider = if std.f32.is_finite(fps) && fps > 0.0f32 { 1.0f32 / fps } else { dt }
+    let base_frame = if std.f32.is_finite(time_s) { time_s.to_f64() * fps.to_f64() } else { 0.0f64 }
+    let sleep_enabled = s.config.liquid.sparse.sleep_frames > 0u32 && s.config.liquid.sparse.host_paging
+    let sleep_speed = s.config.liquid.sparse.sleep_speed_mps
+
+    let resident = read_resident_particles(s, ctx)?
+    let resident_dirty = false
+
+    if s.parked.len() > 0u64 {
+        let moving = moving_collider_boxes(colliders, base_frame + 1.0f64, frame_dt_collider)
+        let triggers = Set.new<(i32, i32, i32)>()
+        let ri: u64 = 0u64
+        while ri < resident.len() {
+            if is_live(resident[ri]) && particle_speed(resident[ri]) >= sleep_speed {
+                let p = resident[ri]
+                triggers.insert(tile_key(s, [p.pos_mass[0], p.pos_mass[1], p.pos_mass[2]]))
+            }
+            ri += 1u64
+        }
+        let tsize = tile_size(s)
+        let wake: Vec<(i32, i32, i32)> = []
+        let parked_keys = parked_keys_sorted(s.parked)
+        let ki: u64 = 0u64
+        while ki < parked_keys.len() {
+            let key = parked_keys[ki]
+            let tb = tile_bounds(s, key)
+            let ring_lo = [tb.0[0] - tsize, tb.0[1] - tsize, tb.0[2] - tsize]
+            let ring_hi = [tb.1[0] + tsize, tb.1[1] + tsize, tb.1[2] + tsize]
+            let hit = false
+            let mi: u64 = 0u64
+            while mi < moving.len() && !hit {
+                if aabb_overlap(moving[mi].0, moving[mi].1, ring_lo, ring_hi) {
+                    hit = true
+                }
+                mi += 1u64
+            }
+            if !hit && neighbor_contains(triggers, key) {
+                hit = true
+            }
+            if hit {
+                wake.push(key)
+            }
+            ki += 1u64
+        }
+        if wake.len() > 0u64 {
+            let restored: Vec<ba_fluid_gpu.GpuParticle> = []
+            let wi: u64 = 0u64
+            while wi < wake.len() {
+                let key = wake[wi]
+                let maybe = s.parked.remove(key)
+                if maybe is .Some(tile) {
+                    let pi: u64 = 0u64
+                    while pi < tile.particles.len() {
+                        restored.push(tile.particles[pi].clone())
+                        pi += 1u64
+                    }
+                    let _ = s.calm_frames.remove(key)
+                    s.paged_in_events += 1u64
+                }
+                wi += 1u64
+            }
+            if restored.len() > 0u64 {
+                let ri2: u64 = 0u64
+                while ri2 < restored.len() {
+                    resident.push(restored[ri2].clone())
+                    ri2 += 1u64
+                }
+                resident_dirty = true
+            }
+        }
+    }
+
+    if sleep_enabled {
+        let moving = moving_collider_boxes(colliders, base_frame + 1.0f64, frame_dt_collider)
+        let fast_tiles = Set.new<(i32, i32, i32)>()
+        let entries: Vec<((i32, i32, i32), u64)> = []
+        let ri: u64 = 0u64
+        while ri < resident.len() {
+            if is_live(resident[ri]) {
+                let p = resident[ri]
+                let key = tile_key(s, [p.pos_mass[0], p.pos_mass[1], p.pos_mass[2]])
+                if particle_speed(p) >= sleep_speed {
+                    fast_tiles.insert(key)
+                }
+                entries.push((key, ri))
+            }
+            ri += 1u64
+        }
+        entries.sort_by { (a: ((i32, i32, i32), u64), b: ((i32, i32, i32), u64)) -> std.Ordering => cmp_tile_entry(a, b) }
+        let remove = Vec.filled<bool>(resident.len(), false)
+        let sleep_frames = s.config.liquid.sparse.sleep_frames
+        let parked_any = false
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            let start = ei
+            let key = entries[start].0
+            while ei < entries.len() && tile_key_eq(entries[ei].0, key) {
+                ei += 1u64
+            }
+            let calm2 = !fast_tiles.contains(key) && !neighbor_contains(fast_tiles, key)
+            if calm2 && moving.len() > 0u64 {
+                let tb = tile_bounds(s, key)
+                let pad = 2.0f32 * s.dx
+                let mlo = [tb.0[0] - pad, tb.0[1] - pad, tb.0[2] - pad]
+                let mhi = [tb.1[0] + pad, tb.1[1] + pad, tb.1[2] + pad]
+                let mi: u64 = 0u64
+                while mi < moving.len() && calm2 {
+                    if aabb_overlap(moving[mi].0, moving[mi].1, mlo, mhi) {
+                        calm2 = false
+                    }
+                    mi += 1u64
+                }
+            }
+            if calm2 {
+                let cur = s.calm_frames.lookup(key) ?? 0u32
+                let entry = std.u32.saturating_add(cur, 1u32)
+                s.calm_frames.insert(key, entry)
+                if entry >= sleep_frames {
+                    let particles: Vec<ba_fluid_gpu.GpuParticle> = Vec.with_capacity<ba_fluid_gpu.GpuParticle>(ei - start)
+                    let lo = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+                    let hi = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+                    let gj: u64 = start
+                    while gj < ei {
+                        let idx = entries[gj].1
+                        particles.push(resident[idx].clone())
+                        for axis in 0u64..3u64 {
+                            let c = resident[idx].pos_mass[axis]
+                            if c < lo[axis] {
+                                lo[axis] = c
+                            }
+                            if c > hi[axis] {
+                                hi[axis] = c
+                            }
+                        }
+                        remove[idx] = true
+                        gj += 1u64
+                    }
+                    if particles.len() > 0u64 {
+                        let merged: Vec<ba_fluid_gpu.GpuParticle> = []
+                        let merge_min = lo
+                        let merge_max = hi
+                        let exists = false
+                        if s.parked.get_view(key) is .Some(tile) {
+                            exists = true
+                            merge_min = [tile.min[0], tile.min[1], tile.min[2]]
+                            merge_max = [tile.max[0], tile.max[1], tile.max[2]]
+                            let oi: u64 = 0u64
+                            while oi < tile.particles.len() {
+                                merged.push(tile.particles[oi].clone())
+                                oi += 1u64
+                            }
+                        }
+                        for np in move particles {
+                            merged.push(move np)
+                        }
+                        if exists {
+                            let _ = s.parked.remove(key)
+                        }
+                        s.parked.insert(key, ParkedTile { particles: move merged, min: merge_min, max: merge_max })
+                        let _ = s.calm_frames.remove(key)
+                        s.paged_out_events += 1u64
+                        parked_any = true
+                    }
+                }
+            } else {
+                let _ = s.calm_frames.remove(key)
+            }
+        }
+        if parked_any {
+            let kept: Vec<ba_fluid_gpu.GpuParticle> = Vec.with_capacity<ba_fluid_gpu.GpuParticle>(resident.len())
+            let i: u64 = 0u64
+            while i < resident.len() {
+                if !remove[i] {
+                    kept.push(resident[i].clone())
+                }
+                i += 1u64
+            }
+            resident = move kept
+            resident_dirty = true
+        }
+    }
+
+    if resident_dirty {
+        write_resident_all(mut s, mut ctx, resident.view_of())?
+    }
+    if resident.len() > std.u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_overflow("sparse particles", resident.len(), std.u32.MAX.to_u64())
+    }
+    s.resident_count = resident.len().to_u32()
+
+    build_active_bricks(mut s, mut ctx, resident.view_of(), dt)?
+    s.pressure_iters = 0u32
+    s.pressure_residual = 0.0f32
+    if s.active_bricks == 0u32 || resident.len() == 0u64 {
+        return stats(s)
+    }
+    let pressure_iters = ba_fluid_gpu.max_u32(s.config.liquid.pressure_iters, 16u32)
+    s.pressure_iters = pressure_iters
+    let cell_total = s.active_bricks.to_u64() * CELLS_PER_BRICK.to_u64()
+    let cell_groups = ba_fluid_gpu.dispatch_1d(cell_total, WORKGROUP_SIZE)?
+    let particle_groups = ba_fluid_gpu.dispatch_1d(resident.len(), WORKGROUP_SIZE)?
+
+    let actual_max_speed = 0.0f32
+    let ri3: u64 = 0u64
+    while ri3 < resident.len() {
+        if is_live(resident[ri3]) {
+            let sp = particle_speed(resident[ri3])
+            if std.f32.is_finite(sp) && sp > actual_max_speed {
+                actual_max_speed = sp
+            }
+        }
+        ri3 += 1u64
+    }
+    let g_mag = std.f32.sqrt(
+        gravity_local[0] * gravity_local[0]
+            + gravity_local[1] * gravity_local[1]
+            + gravity_local[2] * gravity_local[2],
+    )
+    let eff_speed = std.f32.max(actual_max_speed + g_mag * dt, 1.0e-3f32)
+    let cfl_sub = if s.dx > 0.0f32 && s.config.cfl > 0.0f32 {
+        f32_to_u32_sat(std.f32.ceil((eff_speed * dt) / (s.config.cfl * s.dx)))
+    } else {
+        requested_substeps
+    }
+    let min_sub = ba_fluid_gpu.max_u32(s.config.min_substeps, 1u32)
+    let substep_count = ba_fluid_gpu.min_u32(ba_fluid_gpu.max_u32(cfl_sub, min_sub), requested_substeps)
+    let dt_sub = dt / substep_count.to_f32()
+
+    let any_moving_mesh = false
+    let cidx: u64 = 0u64
+    while cidx < colliders.len() {
+        let c = colliders[cidx]
+        if c.enabled && is_mesh_collider(c) && c.is_moving() {
+            any_moving_mesh = true
+            break
+        }
+        cidx += 1u64
+    }
+    let static_copies: Vec<(u32, u64)> = if !any_moving_mesh {
+        prepare_mesh_solid_slabs(mut s, mut ctx, colliders, base_frame, frame_dt_collider)?
+    } else {
+        []
+    }
+
+    let static_copies_view = static_copies.view_of()
+    let k_clear = ctx.ensure_kernel(KERNEL_GROUP, "sparse_clear")?
+    let k_reset = ctx.ensure_kernel(KERNEL_GROUP, "sparse_reset_solid")?
+    let k_eval = ctx.ensure_kernel(KERNEL_GROUP, "sparse_eval_solids")?
+    let k_p2g = ctx.ensure_kernel(KERNEL_GROUP, "sparse_p2g")?
+    let k_normalize = ctx.ensure_kernel(KERNEL_GROUP, "sparse_normalize_forces")?
+    let k_build_rhs = ctx.ensure_kernel(KERNEL_GROUP, "sparse_build_rhs")?
+    let k_rbgs = ctx.ensure_kernel(KERNEL_GROUP, "sparse_rbgs")?
+    let k_residual = ctx.ensure_kernel(KERNEL_GROUP, "sparse_residual")?
+    let k_project = ctx.ensure_kernel(KERNEL_GROUP, "sparse_project")?
+    let k_extrap = ctx.ensure_kernel(KERNEL_GROUP, "sparse_extrapolate")?
+    let k_extrap_back = ctx.ensure_kernel(KERNEL_GROUP, "sparse_extrapolate_back")?
+    let k_g2p = ctx.ensure_kernel(KERNEL_GROUP, "sparse_g2p")?
+
+    let last_residual = 0.0f32
+    let substep: u32 = 0u32
+    while substep < substep_count {
+        let end_frame = base_frame + (substep + 1u32).to_f64() / substep_count.to_f64()
+        let prims: Vec<ba_fluid_gpu.GpuColliderPrim> = []
+        let ci2: u64 = 0u64
+        while ci2 < colliders.len() {
+            let collider = colliders[ci2]
+            if collider.enabled {
+                let maybe = collider.primitive_at(end_frame, frame_dt_collider)
+                if maybe is .Some(prim) {
+                    if prim.kind_flags[0] <= 4u32 {
+                        prims.push(prim.clone())
+                    }
+                }
+            }
+            ci2 += 1u64
+        }
+        let needed_prims = if prims.len() < 1u64 { 1u64 } else { prims.len() }
+        ensure_collider_capacity(mut s, mut ctx, needed_prims)?
+        if prims.len() > 0u64 {
+            let prim_words = ba_fluid_gpu.collider_prims_to_words(prims.view_of())
+            ctx.write_range(s.collider_prims, 0u64, prim_words.view_of())?
+        }
+        let dynamic_copies: Vec<(u32, u64)> = if any_moving_mesh {
+            prepare_mesh_solid_slabs(mut s, mut ctx, colliders, end_frame, frame_dt_collider)?
+        } else {
+            []
+        }
+        let copies = if any_moving_mesh {
+            dynamic_copies.view_of()
+        } else {
+            static_copies_view
+        }
+        let prim_count = prims.len().to_u32()
+        let params_base = make_params(s, gravity_local, dt_sub, prim_count, 0u32)
+        let params_red = params_base.clone()
+        let params_black = make_params(s, gravity_local, dt_sub, prim_count, 1u32)
+        let params_eval = make_eval_params(s, gravity_local, dt_sub, prim_count)
+
+        let batch = ba_fluid_gpu.CmdBatch.new()
+        batch.fill(mut ctx, s.residual, 0u32)?
+        let reset_binds: [ba_fluid_gpu.BufBind] = [ba_fluid_gpu.bind_rw_f(SLOT_SOLID, s.solid)]
+        batch.dispatch(mut ctx, k_reset, cell_groups, reset_binds, params_base.clone())?
+        if copies.len() > 0u64 {
+            let ci3: u64 = 0u64
+            while ci3 < copies.len() {
+                let slot = copies[ci3].0
+                let staging_offset = copies[ci3].1
+                batch.copy_buf(
+                    mut ctx,
+                    s.solid_staging,
+                    staging_offset,
+                    s.solid,
+                    slot.to_u64() * SOLID_BRICK_BYTES,
+                    SOLID_BRICK_BYTES,
+                )?
+                ci3 += 1u64
+            }
+        }
+        let clear_binds: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_rw_u(SLOT_VEL, s.vel),
+            ba_fluid_gpu.bind_rw_u(SLOT_VEL_PREV, s.vel_prev),
+            ba_fluid_gpu.bind_rw_i(SLOT_ACCUM, s.accum),
+            ba_fluid_gpu.bind_rw_f(SLOT_PRESSURE, s.pressure),
+        ]
+        batch.dispatch(mut ctx, k_clear, cell_groups, clear_binds, params_base.clone())?
+        let eval_binds: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_ro_u(SLOT_BRICK_ORIGINS, s.brick_origins),
+            ba_fluid_gpu.bind_ro_u(SLOT_PRIMS, s.collider_prims),
+            ba_fluid_gpu.bind_rw_f(SLOT_SOLID, s.solid),
+        ]
+        batch.dispatch(mut ctx, k_eval, cell_groups, eval_binds, move params_eval)?
+        let p2g_binds: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_ro_u(SLOT_HASH_TABLE, s.hash_table),
+            ba_fluid_gpu.bind_rw_i(SLOT_ACCUM, s.accum),
+            ba_fluid_gpu.bind_rw_u(SLOT_PARTICLES, s.particles),
+        ]
+        batch.dispatch(mut ctx, k_p2g, particle_groups, p2g_binds, params_base.clone())?
+        let norm_binds: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_ro_u(SLOT_BRICK_ORIGINS, s.brick_origins),
+            ba_fluid_gpu.bind_ro_u(SLOT_BRICK_NBR, s.brick_nbr),
+            ba_fluid_gpu.bind_rw_u(SLOT_VEL, s.vel),
+            ba_fluid_gpu.bind_rw_u(SLOT_VEL_PREV, s.vel_prev),
+            ba_fluid_gpu.bind_rw_i(SLOT_ACCUM, s.accum),
+            ba_fluid_gpu.bind_rw_f(SLOT_PRESSURE, s.pressure),
+            ba_fluid_gpu.bind_rw_f(SLOT_SOLID, s.solid),
+        ]
+        batch.dispatch(mut ctx, k_normalize, cell_groups, norm_binds, params_base.clone())?
+        let rhs_binds: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_ro_u(SLOT_BRICK_ORIGINS, s.brick_origins),
+            ba_fluid_gpu.bind_ro_u(SLOT_BRICK_NBR, s.brick_nbr),
+            ba_fluid_gpu.bind_rw_u(SLOT_VEL, s.vel),
+            ba_fluid_gpu.bind_rw_f(SLOT_PRESSURE, s.pressure),
+        ]
+        batch.dispatch(mut ctx, k_build_rhs, cell_groups, rhs_binds, params_base.clone())?
+        let rbgs_binds: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_ro_u(SLOT_BRICK_ORIGINS, s.brick_origins),
+            ba_fluid_gpu.bind_ro_u(SLOT_BRICK_NBR, s.brick_nbr),
+            ba_fluid_gpu.bind_rw_f(SLOT_PRESSURE, s.pressure),
+        ]
+        let iter: u32 = 0u32
+        while iter < pressure_iters {
+            if iter % 2u32 == 0u32 {
+                batch.dispatch(mut ctx, k_rbgs, cell_groups, rbgs_binds, params_red.clone())?
+            } else {
+                batch.dispatch(mut ctx, k_rbgs, cell_groups, rbgs_binds, params_black.clone())?
+            }
+            iter += 1u32
+        }
+        let residual_binds: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_ro_u(SLOT_BRICK_ORIGINS, s.brick_origins),
+            ba_fluid_gpu.bind_ro_u(SLOT_BRICK_NBR, s.brick_nbr),
+            ba_fluid_gpu.bind_rw_f(SLOT_PRESSURE, s.pressure),
+            ba_fluid_gpu.bind_rw_u(SLOT_RESIDUAL, s.residual),
+        ]
+        batch.dispatch(mut ctx, k_residual, cell_groups, residual_binds, params_base.clone())?
+        let project_binds: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_ro_u(SLOT_BRICK_ORIGINS, s.brick_origins),
+            ba_fluid_gpu.bind_ro_u(SLOT_BRICK_NBR, s.brick_nbr),
+            ba_fluid_gpu.bind_rw_u(SLOT_VEL, s.vel),
+            ba_fluid_gpu.bind_rw_f(SLOT_PRESSURE, s.pressure),
+            ba_fluid_gpu.bind_rw_f(SLOT_SOLID, s.solid),
+        ]
+        batch.dispatch(mut ctx, k_project, cell_groups, project_binds, params_base.clone())?
+        let extrap_binds: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_ro_u(SLOT_BRICK_NBR, s.brick_nbr),
+            ba_fluid_gpu.bind_rw_u(SLOT_VEL, s.vel),
+            ba_fluid_gpu.bind_rw_u(SLOT_VEL_TMP, s.vel_tmp),
+        ]
+        batch.dispatch(mut ctx, k_extrap, cell_groups, extrap_binds, params_base.clone())?
+        batch.dispatch(mut ctx, k_extrap_back, cell_groups, extrap_binds, params_base.clone())?
+        let g2p_binds: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_ro_u(SLOT_HASH_TABLE, s.hash_table),
+            ba_fluid_gpu.bind_rw_u(SLOT_VEL, s.vel),
+            ba_fluid_gpu.bind_rw_u(SLOT_VEL_PREV, s.vel_prev),
+            ba_fluid_gpu.bind_rw_f(SLOT_SOLID, s.solid),
+            ba_fluid_gpu.bind_rw_u(SLOT_PARTICLES, s.particles),
+        ]
+        batch.dispatch(mut ctx, k_g2p, particle_groups, g2p_binds, params_base.clone())?
+        batch.flush(mut ctx)?
+        substep += 1u32
+    }
+
+    let res_words = ctx.read_range(s.residual, 0u64, 4u64)?
+    if res_words.len() > 0u64 {
+        last_residual = std.f32.from_bits(res_words[0])
+    }
+    s.pressure_residual = if std.f32.is_finite(last_residual) { last_residual } else { 0.0f32 }
+    stats(s)
+}
+
+priv fn is_live(p: ba_fluid_gpu.GpuParticle) -> bool {
+    (std.f32.to_bits(p.c2_flags[3]) & 1u32) != 0u32
+}
+
+priv fn particle_speed(p: ba_fluid_gpu.GpuParticle) -> f32 {
+    let vx = p.vel_vol[0]
+    let vy = p.vel_vol[1]
+    let vz = p.vel_vol[2]
+    std.f32.sqrt(vx * vx + vy * vy + vz * vz)
+}
+
+priv fn hash_brick(bx: i32, by: i32, bz: i32) -> u32 {
+    std.u32.wrapping_mul(std.i32.cast_unsigned(bx), 73856093u32)
+        ^ std.u32.wrapping_mul(std.i32.cast_unsigned(by), 19349663u32)
+        ^ std.u32.wrapping_mul(std.i32.cast_unsigned(bz), 83492791u32)
+}
+
+priv fn lookup_table(table: [[i32; 4]], capacity: u32, coord: [i32; 3]) -> Option<u32> {
+    if capacity == 0u32 {
+        return .None
+    }
+    let mask = capacity - 1u32
+    let idx = hash_brick(coord[0], coord[1], coord[2]) & mask
+    let steps = 0u32
+    while steps < capacity {
+        let e = table[idx.to_u64()]
+        if e[3] < 0i32 {
+            return .None
+        }
+        if e[0] == coord[0] && e[1] == coord[1] && e[2] == coord[2] {
+            return .Some(e[3].to_u32())
+        }
+        idx = (idx + 1u32) & mask
+        steps += 1u32
+    }
+    .None
+}
+
+priv fn f32_to_u32_sat(v: f32) -> u32 {
+    if !std.f32.is_finite(v) || v <= 0.0f32 {
+        return 0u32
+    }
+    if v >= std.u32.MAX.to_f32() {
+        return std.u32.MAX
+    }
+    v.to_u32()
+}
+
+priv fn f32_to_i32_sat(v: f32) -> i32 {
+    if !std.f32.is_finite(v) || v <= -2147483648.0f32 {
+        return std.i32.MIN
+    }
+    if v >= 2147483647.0f32 {
+        return std.i32.MAX
+    }
+    v.to_i32()
+}
+
+priv fn next_pow2_u32_or_max(v: u32) -> u32 {
+    if v == 0u32 {
+        return 1u32
+    }
+    if v > 2147483648u32 {
+        return std.u32.MAX
+    }
+    let r = ba_fluid_gpu.next_pow2_u32(v)
+    if r < 1u32 {
+        1u32
+    } else {
+        r
+    }
+}
+
+priv fn cmp_i32_ord(a: i32, b: i32) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn cmp_u64_ord(a: u64, b: u64) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn cmp_tile_key(a: (i32, i32, i32), b: (i32, i32, i32)) -> std.Ordering {
+    let c0 = cmp_i32_ord(a.0, b.0)
+    if c0 is .Equal {
+        let c1 = cmp_i32_ord(a.1, b.1)
+        if c1 is .Equal {
+            cmp_i32_ord(a.2, b.2)
+        } else {
+            c1
+        }
+    } else {
+        c0
+    }
+}
+
+priv fn cmp_coord3_i32(a: [i32; 3], b: [i32; 3]) -> std.Ordering {
+    let c0 = cmp_i32_ord(a[0], b[0])
+    if c0 is .Equal {
+        let c1 = cmp_i32_ord(a[1], b[1])
+        if c1 is .Equal {
+            cmp_i32_ord(a[2], b[2])
+        } else {
+            c1
+        }
+    } else {
+        c0
+    }
+}
+
+priv fn cmp_tile_entry(a: ((i32, i32, i32), u64), b: ((i32, i32, i32), u64)) -> std.Ordering {
+    let c = cmp_tile_key(a.0, b.0)
+    if c is .Equal {
+        cmp_u64_ord(a.1, b.1)
+    } else {
+        c
+    }
+}
+
+priv fn tile_key_eq(a: (i32, i32, i32), b: (i32, i32, i32)) -> bool {
+    a.0 == b.0 && a.1 == b.1 && a.2 == b.2
+}
+
+priv fn parked_keys_sorted(parked: Map<(i32, i32, i32), ParkedTile>) -> Vec<(i32, i32, i32)> {
+    let keys: Vec<(i32, i32, i32)> = Vec.with_capacity<(i32, i32, i32)>(parked.len())
+    for key in parked.keys_view() {
+        let k: (i32, i32, i32) = key
+        keys.push(k)
+    }
+    keys.sort_by { (a: (i32, i32, i32), b: (i32, i32, i32)) -> std.Ordering => cmp_tile_key(a, b) }
+    move keys
+}
+
+priv fn parked_particle_total(parked: Map<(i32, i32, i32), ParkedTile>) -> u64 {
+    let total = 0u64
+    let keys = parked_keys_sorted(parked)
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let key = keys[i]
+        if parked.get_view(key) is .Some(tile) {
+            total = std.u64.saturating_add(total, tile.particles.len())
+        }
+        i += 1u64
+    }
+    total
+}
+
+priv fn neighbor_contains(set: Set<(i32, i32, i32)>, key: (i32, i32, i32)) -> bool {
+    for dx in -1i32..=1i32 {
+        for dy in -1i32..=1i32 {
+            for dz in -1i32..=1i32 {
+                if set.contains((key.0 + dx, key.1 + dy, key.2 + dz)) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+

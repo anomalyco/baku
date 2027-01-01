@@ -1,0 +1,2802 @@
+namespace ba_fluid_gpu.collider
+
+// Obstacle colliders: analytic signed-distance primitives, rigid-body surface
+// motion, and an exact CPU narrow-band triangle-mesh SDF voxelizer.
+
+pub const SDF_FAR: f32 = 1.0e6f32
+pub const RADIUS_EPS: f32 = 1.0e-6f32
+pub const MAX_WORLD_COORD: f32 = 1.0e7f32
+pub const MIN_TRI_AREA2_REL: f32 = 1.0e-12f32
+pub const NORMAL_EPS2: f32 = 1.0e-20f32
+pub const MAX_COLLIDER_LIN_VEL: f32 = 1.0e4f32
+pub const MAX_COLLIDER_ANG_VEL: f32 = 1.0e4f32
+
+priv const PI_F64: f64 = 3.141592653589793f64
+priv const PACKED_ABOVE: u64 = 4096u64
+
+// ---------------------------------------------------------------------------
+// Small allocation-free vector helpers (mirrored by the WGSL shaders).
+// ---------------------------------------------------------------------------
+
+pub fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+pub fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+pub fn scale(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+pub fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+pub fn len_sq(a: [f32; 3]) -> f32 {
+    dot(a, a)
+}
+
+pub fn len(a: [f32; 3]) -> f32 {
+    std.f32.sqrt(len_sq(a))
+}
+
+pub fn normalize_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let l2 = len_sq(v)
+    if l2 > NORMAL_EPS2 && std.f32.is_finite(l2) {
+        let inv = 1.0f32 / std.f32.sqrt(l2)
+        return scale(v, inv)
+    }
+    fallback
+}
+
+pub fn angle_between(u: [f32; 3], v: [f32; 3]) -> f32 {
+    let lu = len(u)
+    let lv = len(v)
+    let denom = lu * lv
+    if !std.f32.is_finite(denom) || denom <= NORMAL_EPS2 {
+        return 0.0f32
+    }
+    let c = ba_fluid_gpu.clamp_f32(dot(u, v) / denom, -1.0f32, 1.0f32)
+    std.f32.acos(c)
+}
+
+pub fn edge_key(i: u32, j: u32) -> u64 {
+    if i <= j {
+        (i.to_u64() << 32u64) | j.to_u64()
+    } else {
+        (j.to_u64() << 32u64) | i.to_u64()
+    }
+}
+
+pub fn accumulate(mut acc: [f32; 3], v: [f32; 3]) {
+    acc[0] = acc[0] + v[0]
+    acc[1] = acc[1] + v[1]
+    acc[2] = acc[2] + v[2]
+}
+
+priv fn vec3_min(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [std.f32.min(a[0], b[0]), std.f32.min(a[1], b[1]), std.f32.min(a[2], b[2])]
+}
+
+priv fn vec3_max(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [std.f32.max(a[0], b[0]), std.f32.max(a[1], b[1]), std.f32.max(a[2], b[2])]
+}
+
+priv fn vec3_splat(v: f32) -> [f32; 3] {
+    [v, v, v]
+}
+
+priv fn vec3_is_zero(v: [f32; 3]) -> bool {
+    v[0] == 0.0f32 && v[1] == 0.0f32 && v[2] == 0.0f32
+}
+
+priv fn vec3_any_nonzero(v: [f32; 3]) -> bool {
+    v[0] != 0.0f32 || v[1] != 0.0f32 || v[2] != 0.0f32
+}
+
+priv fn vec3_max_element(v: [f32; 3]) -> f32 {
+    std.f32.max(std.f32.max(v[0], v[1]), v[2])
+}
+
+priv fn vec3_abs_max_element(v: [f32; 3]) -> f32 {
+    std.f32.max(std.f32.max(std.f32.abs(v[0]), std.f32.abs(v[1])), std.f32.abs(v[2]))
+}
+
+priv fn vec3_lo_abs_hi_max(lo: [f32; 3], hi: [f32; 3]) -> f32 {
+    let a = [
+        std.f32.max(std.f32.abs(lo[0]), std.f32.abs(hi[0])),
+        std.f32.max(std.f32.abs(lo[1]), std.f32.abs(hi[1])),
+        std.f32.max(std.f32.abs(lo[2]), std.f32.abs(hi[2])),
+    ]
+    vec3_max_element(a)
+}
+
+priv fn vec3_cmplt_any(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0] < b[0] || a[1] < b[1] || a[2] < b[2]
+}
+
+priv fn vec3_cmpgt_any(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0] > b[0] || a[1] > b[1] || a[2] > b[2]
+}
+
+priv fn vec3_normalize_or_zero(v: [f32; 3]) -> [f32; 3] {
+    let l2 = len_sq(v)
+    if l2 > 0.0f32 && std.f32.is_finite(l2) {
+        let inv = 1.0f32 / std.f32.sqrt(l2)
+        if std.f32.is_finite(inv) {
+            return scale(v, inv)
+        }
+    }
+    [0.0f32, 0.0f32, 0.0f32]
+}
+
+priv fn vec3_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    len(sub(a, b))
+}
+
+priv fn quat_to_scaled_axis(q: [f32; 4]) -> [f32; 3] {
+    let v = [q[0], q[1], q[2]]
+    let length = len(v)
+    if length >= 1.0e-8f32 {
+        let angle = 2.0f32 * std.f32.atan2(length, q[3])
+        return [(v[0] / length) * angle, (v[1] / length) * angle, (v[2] / length) * angle]
+    }
+    [0.0f32, 0.0f32, 0.0f32]
+}
+
+priv fn quat_from_scaled_axis(v: [f32; 3]) -> [f32; 4] {
+    let length = len(v)
+    if length == 0.0f32 {
+        return [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    let ax = v[0] / length
+    let ay = v[1] / length
+    let az = v[2] / length
+    let s = std.f32.sin(length * 0.5f32)
+    let c = std.f32.cos(length * 0.5f32)
+    [ax * s, ay * s, az * s, c]
+}
+
+priv fn is_control_char(ch: u32) -> bool {
+    ch <= 0x1fu32 || (ch >= 0x7fu32 && ch <= 0x9fu32)
+}
+
+priv fn check_finite(name: str, v: f32, min: f32, max: f32) fails { ba_fluid_gpu.FluidError } {
+    if !std.f32.is_finite(v) || v < min || v > max {
+        fail ba_fluid_gpu.err_geom("$name=$v must be finite and within [$min, $max]")
+    }
+}
+
+priv fn check_vec3(name: str, v: [f32; 3], max_magnitude: f32) fails { ba_fluid_gpu.FluidError } {
+    for axis in 0..3u64 {
+        let component = v[axis]
+        if !std.f32.is_finite(component) || std.f32.abs(component) > max_magnitude {
+            fail ba_fluid_gpu.err_geom("$name[$axis]=$component must be finite and |v| <= $max_magnitude")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Base64 packed triple helpers compatible with the legacy serialized form.
+// ---------------------------------------------------------------------------
+
+pub fn packed_encode_f32_triples(list: [[f32; 3]]) -> str {
+    let b = std.bytes.Bytes.with_capacity(list.len() * 12u64)
+    for v in list {
+        b.push_u32_le(std.f32.to_bits(v[0]))
+        b.push_u32_le(std.f32.to_bits(v[1]))
+        b.push_u32_le(std.f32.to_bits(v[2]))
+    }
+    let bytes = std.bytes.Bytes.into_vec(move b)
+    std.enc.base64_str(bytes, .Standard)
+}
+
+pub fn packed_decode_f32_triples(text: str) -> Vec<[f32; 3]> fails { ba_fluid_gpu.FluidError } {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) catch {
+        _ => fail ba_fluid_gpu.err_geom("packed list has invalid base64")
+    }
+    if bytes.len() % 12u64 != 0u64 {
+        fail ba_fluid_gpu.err_geom("packed list has a partial element")
+    }
+    let count = bytes.len() / 12u64
+    let out = Vec.with_capacity<[f32; 3]>(count)
+    for i in 0..count {
+        let at = i * 12u64
+        out.push([
+            ba_fluid_gpu.load_f32_le(bytes.view_of(), at),
+            ba_fluid_gpu.load_f32_le(bytes.view_of(), at + 4u64),
+            ba_fluid_gpu.load_f32_le(bytes.view_of(), at + 8u64),
+        ])
+    }
+    move out
+}
+
+pub fn packed_encode_u32_triples(list: [[u32; 3]]) -> str {
+    let b = std.bytes.Bytes.with_capacity(list.len() * 12u64)
+    for v in list {
+        b.push_u32_le(v[0])
+        b.push_u32_le(v[1])
+        b.push_u32_le(v[2])
+    }
+    let bytes = std.bytes.Bytes.into_vec(move b)
+    std.enc.base64_str(bytes, .Standard)
+}
+
+pub fn packed_decode_u32_triples(text: str) -> Vec<[u32; 3]> fails { ba_fluid_gpu.FluidError } {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) catch {
+        _ => fail ba_fluid_gpu.err_geom("packed list has invalid base64")
+    }
+    if bytes.len() % 12u64 != 0u64 {
+        fail ba_fluid_gpu.err_geom("packed list has a partial element")
+    }
+    let count = bytes.len() / 12u64
+    let out = Vec.with_capacity<[u32; 3]>(count)
+    for i in 0..count {
+        let at = i * 12u64
+        out.push([
+            std.bytes.load_u32_le(bytes.view_of(), at),
+            std.bytes.load_u32_le(bytes.view_of(), at + 4u64),
+            std.bytes.load_u32_le(bytes.view_of(), at + 8u64),
+        ])
+    }
+    move out
+}
+
+pub fn packed_should_encode(len: u64) -> bool {
+    len > PACKED_ABOVE
+}
+
+pub fn packed_encode_f32_triples_maybe(list: [[f32; 3]]) -> Option<str> {
+    if packed_should_encode(list.len()) {
+        .Some(packed_encode_f32_triples(list))
+    } else {
+        .None
+    }
+}
+
+pub fn packed_encode_u32_triples_maybe(list: [[u32; 3]]) -> Option<str> {
+    if packed_should_encode(list.len()) {
+        .Some(packed_encode_u32_triples(list))
+    } else {
+        .None
+    }
+}
+
+pub fn pack_f32_triples(list: [[f32; 3]]) -> str {
+    packed_encode_f32_triples(list)
+}
+
+pub fn unpack_f32_triples(text: str) -> Vec<[f32; 3]> fails { ba_fluid_gpu.FluidError } {
+    packed_decode_f32_triples(text)?
+}
+
+pub fn pack_u32_triples(list: [[u32; 3]]) -> str {
+    packed_encode_u32_triples(list)
+}
+
+pub fn unpack_u32_triples(text: str) -> Vec<[u32; 3]> fails { ba_fluid_gpu.FluidError } {
+    packed_decode_u32_triples(text)?
+}
+
+// ---------------------------------------------------------------------------
+// Triangle mesh data
+// ---------------------------------------------------------------------------
+
+pub struct TriangleMeshData {
+    pub vertices: Vec<[f32; 3]> = []
+    pub triangles: Vec<[u32; 3]> = []
+}
+
+pub fn TriangleMeshData.validate(mesh: TriangleMeshData) fails { ba_fluid_gpu.FluidError } {
+    if mesh.vertices.is_empty() {
+        fail ba_fluid_gpu.err_geom("triangle mesh has no vertices")
+    }
+    if mesh.triangles.is_empty() {
+        fail ba_fluid_gpu.err_geom("triangle mesh has no triangles")
+    }
+    for i in 0..mesh.vertices.len() {
+        let vertex = mesh.vertices[i]
+        for axis in 0..3u64 {
+            let component = vertex[axis]
+            if !std.f32.is_finite(component) {
+                fail ba_fluid_gpu.err_geom("vertex[$i][$axis] is not finite")
+            }
+            if std.f32.abs(component) > MAX_WORLD_COORD {
+                fail ba_fluid_gpu.err_geom("vertex[$i][$axis]=$component exceeds +/-$MAX_WORLD_COORD m")
+            }
+        }
+    }
+
+    let vertex_count = mesh.vertices.len()
+    let non_degenerate = 0u64
+    for t in 0..mesh.triangles.len() {
+        let tri = mesh.triangles[t]
+        for corner in 0..3u64 {
+            let index = tri[corner]
+            if index.to_u64() >= vertex_count {
+                fail ba_fluid_gpu.err_geom("triangle[$t][$corner]=$index is out of bounds (vertices: $vertex_count)")
+            }
+        }
+        if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+            continue
+        }
+        let a = mesh.vertices[tri[0].to_u64()]
+        let b = mesh.vertices[tri[1].to_u64()]
+        let c = mesh.vertices[tri[2].to_u64()]
+        let ab = sub(b, a)
+        let ac = sub(c, a)
+        let area2 = len(cross(ab, ac))
+        let scale2 = std.f32.max(len_sq(ab), std.f32.max(len_sq(ac), len_sq(sub(c, b))))
+        if std.f32.is_finite(area2) && area2 > MIN_TRI_AREA2_REL * scale2 {
+            non_degenerate = non_degenerate + 1u64
+        }
+    }
+    if non_degenerate == 0u64 {
+        fail ba_fluid_gpu.err_geom("triangle mesh has no non-degenerate triangles (${mesh.triangles.len()} collapsed)")
+    }
+}
+
+pub fn TriangleMeshData.area_weighted_centroid(mesh: TriangleMeshData) -> [f32; 3] {
+    let acc = [0.0f64, 0.0f64, 0.0f64]
+    let area_sum = 0.0f64
+    let vertex_count = mesh.vertices.len()
+    for t in 0..mesh.triangles.len() {
+        let tri = mesh.triangles[t]
+        let ia = tri[0].to_u64()
+        let ib = tri[1].to_u64()
+        let ic = tri[2].to_u64()
+        if ia >= vertex_count || ib >= vertex_count || ic >= vertex_count {
+            continue
+        }
+        let a = mesh.vertices[ia]
+        let b = mesh.vertices[ib]
+        let c = mesh.vertices[ic]
+        let area = 0.5f64 * len(cross(sub(b, a), sub(c, a))).to_f64()
+        if !std.f64.is_finite(area) || area <= 0.0f64 {
+            continue
+        }
+        area_sum = area_sum + area
+        for axis in 0..3u64 {
+            acc[axis] = acc[axis] + area * ((a[axis] + b[axis] + c[axis]) / 3.0f32).to_f64()
+        }
+    }
+    if area_sum > 0.0f64 && std.f64.is_finite(area_sum) {
+        return [
+            (acc[0] / area_sum).to_f32(),
+            (acc[1] / area_sum).to_f32(),
+            (acc[2] / area_sum).to_f32(),
+        ]
+    }
+    if mesh.vertices.is_empty() {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+    let inv = 1.0f32 / mesh.vertices.len().to_f32()
+    let mean = [0.0f32, 0.0f32, 0.0f32]
+    for vertex in mesh.vertices {
+        mean[0] = mean[0] + vertex[0] * inv
+        mean[1] = mean[1] + vertex[1] * inv
+        mean[2] = mean[2] + vertex[2] * inv
+    }
+    mean
+}
+
+// ---------------------------------------------------------------------------
+// Collider shapes
+// ---------------------------------------------------------------------------
+
+pub enum ColliderShape {
+    Plane {
+        normal: [f32; 3]
+        offset: f32
+    }
+    Box {
+        center: [f32; 3]
+        half_extents: [f32; 3]
+    }
+    Sphere {
+        center: [f32; 3]
+        radius: f32
+    }
+    Capsule {
+        a: [f32; 3]
+        b: [f32; 3]
+        radius: f32
+    }
+    Cylinder {
+        center: [f32; 3]
+        radius: f32
+        half_height: f32
+    }
+    TriangleMesh(TriangleMeshData)
+    DeformingMesh(ba_fluid_gpu.collider.deforming.DeformingMeshData)
+}
+
+pub fn ColliderShape.kind_code(shape: ColliderShape) -> Option<u32> {
+    match shape {
+        .Plane { .. } => .Some(0u32),
+        .Box { .. } => .Some(1u32),
+        .Sphere { .. } => .Some(2u32),
+        .Capsule { .. } => .Some(3u32),
+        .Cylinder { .. } => .Some(4u32),
+        _ => .None,
+    }
+}
+
+pub fn ColliderShape.is_analytic(shape: ColliderShape) -> bool {
+    shape.kind_code().is_some()
+}
+
+priv fn ColliderShape.is_deforming(shape: ColliderShape) -> bool {
+    match shape {
+        .DeformingMesh(_) => true,
+        _ => false,
+    }
+}
+
+pub fn ColliderShape.validate(shape: ColliderShape) fails { ba_fluid_gpu.FluidError } {
+    match shape {
+        .Plane { normal, offset } => {
+            check_vec3("plane.normal", normal, 1.0e4f32)?
+            let l2 = len_sq(normal)
+            if !std.f32.is_finite(l2) || l2 <= NORMAL_EPS2 {
+                fail ba_fluid_gpu.err_geom("plane.normal must be non-zero")
+            }
+            check_finite("plane.offset", offset, -MAX_WORLD_COORD, MAX_WORLD_COORD)?
+        }
+        .Box { center, half_extents } => {
+            check_vec3("box.center", center, MAX_WORLD_COORD)?
+            for axis in 0..3u64 {
+                let extent = half_extents[axis]
+                if !std.f32.is_finite(extent) || extent < RADIUS_EPS || extent > MAX_WORLD_COORD {
+                    fail ba_fluid_gpu.err_geom("box.half_extents[$axis]=$extent must be finite and within [$RADIUS_EPS, $MAX_WORLD_COORD]")
+                }
+            }
+        }
+        .Sphere { center, radius } => {
+            check_vec3("sphere.center", center, MAX_WORLD_COORD)?
+            check_finite("sphere.radius", radius, RADIUS_EPS, MAX_WORLD_COORD)?
+        }
+        .Capsule { a, b, radius } => {
+            check_vec3("capsule.a", a, MAX_WORLD_COORD)?
+            check_vec3("capsule.b", b, MAX_WORLD_COORD)?
+            check_finite("capsule.radius", radius, RADIUS_EPS, MAX_WORLD_COORD)?
+        }
+        .Cylinder { center, radius, half_height } => {
+            check_vec3("cylinder.center", center, MAX_WORLD_COORD)?
+            check_finite("cylinder.radius", radius, RADIUS_EPS, MAX_WORLD_COORD)?
+            check_finite("cylinder.half_height", half_height, RADIUS_EPS, MAX_WORLD_COORD)?
+        }
+        .TriangleMesh(mesh) => {
+            mesh.validate()?
+        }
+        .DeformingMesh(mesh) => {
+            mesh.validate()?
+        }
+    }
+}
+
+pub fn ColliderShape.evaluate_sdf(shape: ColliderShape, p: [f32; 3]) -> ([f32; 3], f32) {
+    match shape {
+        .Plane { normal, offset } => {
+            let n = normalize_or(normal, [0.0f32, 1.0f32, 0.0f32])
+            (n, dot(p, n) - offset)
+        }
+        .Box { center, half_extents } => sdf_box(p, center, half_extents),
+        .Sphere { center, radius } => sdf_sphere(p, center, radius),
+        .Capsule { a, b, radius } => sdf_capsule(p, a, b, radius),
+        .Cylinder { center, radius, half_height } => sdf_cylinder(p, center, radius, half_height),
+        .TriangleMesh(mesh) => mesh_sdf_point(mesh, p),
+        .DeformingMesh(mesh) => {
+            let f0 = if mesh.frames.is_empty() {
+                0.0f64
+            } else {
+                mesh.frames[0].frame.to_f64()
+            }
+            let res = mesh.evaluate_sdf_and_velocity(p, f0, 1.0f32)
+            (res.0, res.1)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Collider keyframes, pose, and definition
+// ---------------------------------------------------------------------------
+
+pub fn identity_rotation() -> [f32; 4] {
+    [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+}
+
+@derive(Copy, Eq, Show)
+pub struct ColliderKeyframe {
+    pub frame: i32 = 0i32
+    pub translation: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub rotation: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+}
+
+@derive(Copy, Eq, Show)
+pub struct ColliderPose {
+    pub pivot: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub translation: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub rotation: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    pub linear_velocity: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub angular_velocity: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+}
+
+pub fn ColliderPose.world(pose: ColliderPose, local: [f32; 3]) -> [f32; 3] {
+    let rel = sub(local, pose.pivot)
+    let rot = ba_fluid_gpu.q_rotate(pose.rotation, rel)
+    add(add(pose.pivot, pose.translation), rot)
+}
+
+pub fn ColliderPose.local(pose: ColliderPose, world: [f32; 3]) -> [f32; 3] {
+    let rel = sub(sub(world, pose.pivot), pose.translation)
+    let rot = ba_fluid_gpu.q_rotate(ba_fluid_gpu.q_conj(pose.rotation), rel)
+    add(pose.pivot, rot)
+}
+
+pub fn ColliderPose.velocity(pose: ColliderPose, world: [f32; 3]) -> [f32; 3] {
+    let rel = sub(sub(world, pose.pivot), pose.translation)
+    let w = cross(pose.angular_velocity, rel)
+    add(pose.linear_velocity, w)
+}
+
+pub fn ColliderPose.evaluate(pose: ColliderPose, shape: ColliderShape, world: [f32; 3]) -> ([f32; 3], f32) {
+    let local = pose.local(world)
+    let res = shape.evaluate_sdf(local)
+    (ba_fluid_gpu.q_rotate(pose.rotation, res.0), res.1)
+}
+
+pub struct Collider {
+    pub id: str = ""
+    pub shape: ColliderShape = ColliderShape.Plane {
+        normal: [0.0f32, 0.0f32, 1.0f32],
+        offset: 0.0f32,
+    }
+    pub linear_velocity: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub angular_velocity: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub keyframes: Vec<ColliderKeyframe> = []
+    pub pivot: Option<[f32; 3]> = .None
+    pub sticky: bool = false
+    pub friction_override: Option<f32> = .None
+    pub adhesion_override: Option<f32> = .None
+    pub enabled: bool = true
+}
+
+pub fn Collider.reference(c: Collider) -> [f32; 3] {
+    if c.pivot is .Some(pivot) {
+        return [pivot[0], pivot[1], pivot[2]]
+    }
+    match c.shape {
+        .Box { center, .. } => center,
+        .Cylinder { center, .. } => center,
+        .Sphere { center, .. } => center,
+        .Capsule { a, b, .. } => [
+            0.5f32 * (a[0] + b[0]),
+            0.5f32 * (a[1] + b[1]),
+            0.5f32 * (a[2] + b[2]),
+        ],
+        .Plane { normal, offset } => scale(vec3_normalize_or_zero(normal), offset),
+        _ => [0.0f32, 0.0f32, 0.0f32],
+    }
+}
+
+pub fn Collider.pose(c: Collider, frame: f64, frame_dt: f32) -> ColliderPose {
+    let pose = ColliderPose {
+        pivot: c.reference(),
+        translation: [0.0f32, 0.0f32, 0.0f32],
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        linear_velocity: c.linear_velocity,
+        angular_velocity: c.angular_velocity,
+    }
+    if c.keyframes.is_empty() {
+        return pose
+    }
+    let lo = 0u64
+    let hi = c.keyframes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if c.keyframes[mid].frame.to_f64() < frame {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let end = lo
+    let b_index = if end < c.keyframes.len() { end } else { c.keyframes.len() - 1u64 }
+    let b = c.keyframes[b_index]
+    let qb = ba_fluid_gpu.q_normalize(b.rotation)
+    pose.translation = b.translation
+    pose.rotation = qb
+    if end > 0u64 && end < c.keyframes.len() {
+        let a = c.keyframes[end - 1u64]
+        let span = b.frame.to_f64() - a.frame.to_f64()
+        let fraction = ((frame - a.frame.to_f64()) / span).to_f32()
+        let seconds = span.to_f32() * frame_dt
+        let qa = ba_fluid_gpu.q_normalize(a.rotation)
+        let delta_raw = ba_fluid_gpu.q_mul(qb, ba_fluid_gpu.q_conj(qa))
+        let delta = ba_fluid_gpu.q_normalize(delta_raw)
+        if delta[3] < 0.0f32 {
+            delta = [-delta[0], -delta[1], -delta[2], -delta[3]]
+        }
+        let axis = quat_to_scaled_axis(delta)
+        let start = a.translation
+        pose.linear_velocity = [
+            (pose.translation[0] - start[0]) / seconds,
+            (pose.translation[1] - start[1]) / seconds,
+            (pose.translation[2] - start[2]) / seconds,
+        ]
+        pose.angular_velocity = [
+            axis[0] / seconds,
+            axis[1] / seconds,
+            axis[2] / seconds,
+        ]
+        pose.translation = [
+            start[0] + (pose.translation[0] - start[0]) * fraction,
+            start[1] + (pose.translation[1] - start[1]) * fraction,
+            start[2] + (pose.translation[2] - start[2]) * fraction,
+        ]
+        let delta_f = quat_from_scaled_axis(
+            [axis[0] * fraction, axis[1] * fraction, axis[2] * fraction]
+        )
+        let rot_q = ba_fluid_gpu.q_mul(delta_f, qa)
+        pose.rotation = ba_fluid_gpu.q_normalize(rot_q)
+    }
+    pose
+}
+
+pub fn Collider.pose_at(c: Collider, frame: f64, frame_dt: f32) -> ColliderPose {
+    c.pose(frame, frame_dt)
+}
+
+pub fn Collider.sweep_distance(c: Collider, frame: u32, domain: ba_fluid_gpu.config.DomainConfig) -> f32 {
+    if !c.enabled {
+        return 0.0f32
+    }
+    match c.shape {
+        .DeformingMesh(mesh) => {
+            return mesh.max_displacement_in_domain(
+                frame,
+                domain.domain_min,
+                domain.domain_max,
+                4.0f32 * domain.voxel_size(),
+            )
+        }
+        _ => {}
+    }
+    if c.keyframes.len() < 2u64 {
+        return 0.0f32
+    }
+    let pose = c.pose(frame.to_f64() + 1.0f64, domain.frame_dt())
+    let r = match c.shape {
+        .Box { center, half_extents } => {
+            vec3_distance(pose.pivot, center) + len(half_extents)
+        }
+        .Sphere { center, radius } => {
+            vec3_distance(pose.pivot, center) + radius
+        }
+        .Cylinder { center, radius, half_height } => {
+            vec3_distance(pose.pivot, center) + std.f32.hypot(radius, half_height)
+        }
+        .Capsule { a, b, radius } => {
+            std.f32.max(vec3_distance(pose.pivot, a), vec3_distance(pose.pivot, b)) + radius
+        }
+        _ => {
+            let pivot = add(pose.pivot, pose.translation)
+            let dmin = [
+                std.f32.abs(domain.domain_min[0] - pivot[0]),
+                std.f32.abs(domain.domain_min[1] - pivot[1]),
+                std.f32.abs(domain.domain_min[2] - pivot[2]),
+            ]
+            let dmax = [
+                std.f32.abs(domain.domain_max[0] - pivot[0]),
+                std.f32.abs(domain.domain_max[1] - pivot[1]),
+                std.f32.abs(domain.domain_max[2] - pivot[2]),
+            ]
+            len(vec3_max(dmin, dmax))
+        }
+    }
+    domain.frame_dt() * (len(pose.linear_velocity) + len(pose.angular_velocity) * r)
+}
+
+priv fn Collider.validate_motion(c: Collider) fails { ba_fluid_gpu.FluidError } {
+    if c.pivot is .Some(p) {
+        let pv = [p[0], p[1], p[2]]
+        check_vec3("collider.pivot", pv, MAX_WORLD_COORD)?
+    }
+    if c.shape.is_deforming() {
+        if !c.keyframes.is_empty() {
+            fail ba_fluid_gpu.err_geom("${c.id}: deforming mesh vertices are already in world space; omit rigid keyframes")
+        }
+        if !vec3_is_zero(c.linear_velocity) || !vec3_is_zero(c.angular_velocity) {
+            fail ba_fluid_gpu.err_geom("${c.id}: deforming mesh derives surface velocities from vertex snapshots; omit linear_velocity and angular_velocity")
+        }
+        return
+    }
+    if c.keyframes.is_empty() {
+        return
+    }
+    if !vec3_is_zero(c.linear_velocity) || !vec3_is_zero(c.angular_velocity) {
+        fail ba_fluid_gpu.err_geom("${c.id}: keyframes derive surface velocities; omit linear_velocity and angular_velocity")
+    }
+    let prev: Option<i32> = .None
+    for k in c.keyframes {
+        check_vec3("keyframe.translation", k.translation, MAX_WORLD_COORD)?
+        if prev is .Some(prev_frame) {
+            if prev_frame >= k.frame {
+                fail ba_fluid_gpu.err_geom("${c.id}: keyframes must be strictly increasing (frame ${k.frame})")
+            }
+        }
+        let q = k.rotation
+        let q_finite = std.f32.is_finite(q[0]) && std.f32.is_finite(q[1])
+            && std.f32.is_finite(q[2]) && std.f32.is_finite(q[3])
+        let ql2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]
+        if !q_finite || std.f32.abs(ql2 - 1.0f32) > 0.002f32 {
+            fail ba_fluid_gpu.err_geom("${c.id}: rotation must be a unit [x,y,z,w] quaternion at frame ${k.frame}")
+        }
+        prev = .Some(k.frame)
+    }
+}
+
+pub fn Collider.validate(c: Collider) fails { ba_fluid_gpu.FluidError } {
+    if c.id.trim().is_empty() {
+        fail ba_fluid_gpu.err_geom("collider.id must not be empty")
+    }
+    for ch in c.id.chars() {
+        if is_control_char(ch) {
+            fail ba_fluid_gpu.err_geom("collider.id must not contain control characters")
+        }
+    }
+    c.shape.validate()?
+    c.validate_motion()?
+    check_vec3("collider.linear_velocity", c.linear_velocity, MAX_COLLIDER_LIN_VEL)?
+    check_vec3("collider.angular_velocity", c.angular_velocity, MAX_COLLIDER_ANG_VEL)?
+    if c.friction_override is .Some(friction) {
+        check_finite("collider.friction_override", friction, 0.0f32, 100.0f32)?
+    }
+    if c.adhesion_override is .Some(adhesion) {
+        check_finite("collider.adhesion_override", adhesion, 0.0f32, 1.0e4f32)?
+    }
+}
+
+pub fn Collider.is_moving(c: Collider) -> bool {
+    !c.keyframes.is_empty()
+        || c.is_deforming_animated()
+        || vec3_any_nonzero(c.linear_velocity)
+        || vec3_any_nonzero(c.angular_velocity)
+}
+
+pub fn Collider.is_deforming_animated(c: Collider) -> bool {
+    match c.shape {
+        .DeformingMesh(m) => m.is_animated(),
+        _ => false,
+    }
+}
+
+pub fn Collider.keyed_mesh(c: Collider) -> Option<TriangleMeshData> {
+    if !c.enabled {
+        return .None
+    }
+    match c.shape {
+        .TriangleMesh(m) => {
+            if c.keyframes.is_empty() {
+                .None
+            } else {
+                .Some(m.clone())
+            }
+        }
+        _ => .None,
+    }
+}
+
+pub fn Collider.deforming_mesh(c: Collider) -> Option<ba_fluid_gpu.collider.deforming.DeformingMeshData> {
+    if !c.enabled {
+        return .None
+    }
+    match c.shape {
+        .DeformingMesh(m) => .Some(m.clone()),
+        _ => .None,
+    }
+}
+
+pub fn Collider.has_descriptor(c: Collider) -> bool {
+    if !c.enabled {
+        return false
+    }
+    if c.shape.is_analytic() || !c.keyframes.is_empty() {
+        return true
+    }
+    c.shape.is_deforming()
+}
+
+pub fn Collider.to_gpu_prim(c: Collider) -> Option<ba_fluid_gpu.GpuColliderPrim> {
+    if c.shape.kind_code().is_none() {
+        return .None
+    }
+    c.primitive_at(0.0f64, 1.0f32)
+}
+
+pub fn Collider.primitive_at(
+    c: Collider,
+    frame: f64,
+    frame_dt: f32,
+) -> Option<ba_fluid_gpu.GpuColliderPrim> {
+    let pose = c.pose(frame, frame_dt)
+    if !c.enabled {
+        return .None
+    }
+    let kind: u32 = match c.shape.kind_code() {
+        .Some(k) => k,
+        .None => {
+            if c.shape.is_deforming() {
+                6u32
+            } else if !c.keyframes.is_empty() {
+                5u32
+            } else {
+                return .None
+            }
+        }
+    }
+    let flag_bits: u32 = if c.sticky { 1u32 } else { 0u32 }
+    if c.is_moving() {
+        flag_bits = flag_bits | (1u32 << 1u32)
+    }
+    let adhesion: f32 = match c.adhesion_override {
+        .Some(v) => v,
+        .None => -1.0f32,
+    }
+    let friction: f32 = match c.friction_override {
+        .Some(v) => v,
+        .None => -1.0f32,
+    }
+
+    let p0 = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let p1 = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    match c.shape {
+        .Plane { normal, offset } => {
+            let n = normalize_or(normal, [0.0f32, 1.0f32, 0.0f32])
+            p0 = [n[0], n[1], n[2], 0.0f32]
+            p1 = [0.0f32, 0.0f32, 0.0f32, offset]
+        }
+        .Box { center, half_extents } => {
+            let hx = std.f32.max(half_extents[0], RADIUS_EPS)
+            let hy = std.f32.max(half_extents[1], RADIUS_EPS)
+            let hz = std.f32.max(half_extents[2], RADIUS_EPS)
+            p0 = [center[0], center[1], center[2], 0.0f32]
+            p1 = [hx, hy, hz, 0.0f32]
+        }
+        .Sphere { center, radius } => {
+            p0 = [center[0], center[1], center[2], std.f32.max(radius, RADIUS_EPS)]
+            p1 = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        }
+        .Capsule { a, b, radius } => {
+            p0 = [a[0], a[1], a[2], std.f32.max(radius, RADIUS_EPS)]
+            p1 = [b[0], b[1], b[2], 0.0f32]
+        }
+        .Cylinder { center, radius, half_height } => {
+            p0 = [center[0], center[1], center[2], std.f32.max(radius, RADIUS_EPS)]
+            p1 = [0.0f32, 0.0f32, 0.0f32, std.f32.max(half_height, RADIUS_EPS)]
+        }
+        .TriangleMesh(_) => {
+            p0 = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            p1 = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        }
+        .DeformingMesh(_) => {
+            let inv_dt = if std.f32.is_finite(frame_dt) && frame_dt > 0.0f32 {
+                1.0f32 / frame_dt
+            } else {
+                0.0f32
+            }
+            p0 = [1.0f32, inv_dt, 0.0f32, 0.0f32]
+            p1 = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        }
+    }
+
+    let root_default: u32 = if c.shape.is_deforming() {
+        std.u32.MAX
+    } else if !c.keyframes.is_empty() {
+        1u32
+    } else {
+        0u32
+    }
+    let prim = ba_fluid_gpu.GpuColliderPrim {
+        kind_flags: [kind, flag_bits, root_default, 0u32],
+        p0: p0,
+        p1: p1,
+        vel_lin: [pose.linear_velocity[0], pose.linear_velocity[1], pose.linear_velocity[2], adhesion],
+        vel_ang_adh: [pose.angular_velocity[0], pose.angular_velocity[1], pose.angular_velocity[2], friction],
+        rotation: pose.rotation,
+        pivot: [pose.pivot[0], pose.pivot[1], pose.pivot[2], 0.0f32],
+        translation: [pose.translation[0], pose.translation[1], pose.translation[2], 0.0f32],
+    }
+    return .Some(move prim)
+}
+
+pub fn Collider.evaluate_sdf(c: Collider, p: [f32; 3]) -> ([f32; 3], f32) {
+    if c.keyframes.is_empty() {
+        c.shape.evaluate_sdf(p)
+    } else {
+        c.evaluate_sdf_with_pose(p, 0.0f64, 1.0f32)
+    }
+}
+
+pub fn Collider.evaluate_sdf_at(c: Collider, p: [f32; 3], time_s: f32) -> f32 {
+    c.evaluate_sdf_with_pose(p, time_s.to_f64(), 1.0f32).1
+}
+
+pub fn Collider.signed_distance(c: Collider, p: [f32; 3]) -> f32 {
+    c.evaluate_sdf(p).1
+}
+
+pub fn Collider.evaluate_sdf_with_pose(
+    c: Collider,
+    p: [f32; 3],
+    frame: f64,
+    frame_dt: f32,
+) -> ([f32; 3], f32) {
+    if c.keyframes.is_empty() {
+        return c.shape.evaluate_sdf(p)
+    }
+    let pose = c.pose(frame, frame_dt)
+    pose.evaluate(c.shape, p)
+}
+
+pub fn Collider.transformed_to_local(
+    c: Collider,
+    xf: ba_fluid_gpu.transform.DomainTransform,
+) -> Collider {
+    if xf.is_identity() {
+        return c.clone()
+    }
+    let out = c.clone()
+    out.linear_velocity = xf.dir_world_to_local(c.linear_velocity)
+    out.angular_velocity = xf.dir_world_to_local(c.angular_velocity)
+
+    let q_xf = ba_fluid_gpu.q_normalize(xf.rotation)
+    let pure_translation = xf.rotation[0] == 0.0f32 && xf.rotation[1] == 0.0f32
+        && xf.rotation[2] == 0.0f32
+        && (xf.rotation[3] == 1.0f32 || xf.rotation[3] == -1.0f32)
+    let oriented_box = false
+
+    match c.shape {
+        .Plane { normal, offset } => {
+            let unit_normal = normalize_or(normal, [0.0f32, 1.0f32, 0.0f32])
+            let local_normal = xf.dir_world_to_local(unit_normal)
+            let local_offset = offset - dot(xf.origin, unit_normal)
+            out.shape = ColliderShape.Plane { normal: local_normal, offset: local_offset }
+        }
+        .Sphere { center, radius } => {
+            out.shape = ColliderShape.Sphere {
+                center: xf.point_world_to_local(center),
+                radius: radius,
+            }
+        }
+        .Capsule { a, b, radius } => {
+            out.shape = ColliderShape.Capsule {
+                a: xf.point_world_to_local(a),
+                b: xf.point_world_to_local(b),
+                radius: radius,
+            }
+        }
+        .TriangleMesh(mesh) => {
+            let vertices = Vec.with_capacity<[f32; 3]>(mesh.vertices.len())
+            for v in mesh.vertices {
+                vertices.push(xf.point_world_to_local(v))
+            }
+            let triangles = Vec.with_capacity<[u32; 3]>(mesh.triangles.len())
+            for tri in mesh.triangles {
+                triangles.push([tri[0], tri[1], tri[2]])
+            }
+            out.shape = ColliderShape.TriangleMesh(TriangleMeshData {
+                vertices: move vertices,
+                triangles: move triangles,
+            })
+        }
+        .DeformingMesh(mesh) => {
+            let local_mesh = mesh.transformed_to_local(xf)
+            out.shape = ColliderShape.DeformingMesh(move local_mesh)
+        }
+        .Box { center, half_extents } => {
+            let center_local = xf.point_world_to_local(center)
+            out.shape = ColliderShape.Box {
+                center: center_local,
+                half_extents: half_extents,
+            }
+            if !pure_translation {
+                let pivot_w = match c.pivot {
+                    .Some(p) => [p[0], p[1], p[2]],
+                    .None => center,
+                }
+                transform_oriented_primitive(
+                    mut out,
+                    c,
+                    xf,
+                    q_xf,
+                    center,
+                    pivot_w,
+                    center_local,
+                )
+                oriented_box = true
+            }
+        }
+        .Cylinder { center, radius, half_height } => {
+            let center_local = xf.point_world_to_local(center)
+            out.shape = ColliderShape.Cylinder {
+                center: center_local,
+                radius: radius,
+                half_height: half_height,
+            }
+            if !pure_translation {
+                let pivot_w = match c.pivot {
+                    .Some(p) => [p[0], p[1], p[2]],
+                    .None => center,
+                }
+                transform_oriented_primitive(
+                    mut out,
+                    c,
+                    xf,
+                    q_xf,
+                    center,
+                    pivot_w,
+                    center_local,
+                )
+                oriented_box = true
+            }
+        }
+    }
+
+    if !oriented_box {
+        transform_point_set_motion(mut out, c, xf, q_xf)
+    }
+    move out
+}
+
+pub fn Collider.transform_to_local(
+    c: Collider,
+    xf: ba_fluid_gpu.transform.DomainTransform,
+) -> Collider {
+    c.transformed_to_local(xf)
+}
+
+pub fn transform_oriented_primitive(
+    mut out: Collider,
+    original: Collider,
+    xf: ba_fluid_gpu.transform.DomainTransform,
+    q_xf: [f32; 4],
+    center_w: [f32; 3],
+    pivot_w: [f32; 3],
+    center_local: [f32; 3],
+) {
+    let q_inv = ba_fluid_gpu.q_conj(q_xf)
+    if original.keyframes.is_empty() {
+        let keys = Vec.with_capacity<ColliderKeyframe>(1u64)
+        keys.push(ColliderKeyframe {
+            frame: 0i32,
+            translation: [0.0f32, 0.0f32, 0.0f32],
+            rotation: q_inv,
+        })
+        out.keyframes = move keys
+    } else {
+        let keys = Vec.with_capacity<ColliderKeyframe>(original.keyframes.len())
+        for k in original.keyframes {
+            let q_w = ba_fluid_gpu.q_normalize(k.rotation)
+            let rel = sub(center_w, pivot_w)
+            let lever = sub(ba_fluid_gpu.q_rotate(q_w, rel), rel)
+            let t_world = add(k.translation, lever)
+            keys.push(ColliderKeyframe {
+                frame: k.frame,
+                translation: xf.dir_world_to_local(t_world),
+                rotation: ba_fluid_gpu.q_mul(q_inv, q_w),
+            })
+        }
+        out.keyframes = move keys
+    }
+    out.pivot = .Some(center_local)
+}
+
+pub fn transform_point_set_motion(
+    mut out: Collider,
+    original: Collider,
+    xf: ba_fluid_gpu.transform.DomainTransform,
+    q_xf: [f32; 4],
+) {
+    let q_inv = ba_fluid_gpu.q_conj(q_xf)
+    if !original.keyframes.is_empty() {
+        let keys = Vec.with_capacity<ColliderKeyframe>(original.keyframes.len())
+        for k in original.keyframes {
+            let q_w = ba_fluid_gpu.q_normalize(k.rotation)
+            let rot = ba_fluid_gpu.q_mul(ba_fluid_gpu.q_mul(q_inv, q_w), q_xf)
+            keys.push(ColliderKeyframe {
+                frame: k.frame,
+                translation: xf.dir_world_to_local(k.translation),
+                rotation: rot,
+            })
+        }
+        out.keyframes = move keys
+    }
+    let needs_pivot = original.pivot.is_some()
+        || !original.keyframes.is_empty()
+        || !vec3_is_zero(original.angular_velocity)
+    if needs_pivot {
+        let pivot_w = original.reference()
+        out.pivot = .Some(xf.point_world_to_local(pivot_w))
+    } else {
+        out.pivot = .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Analytic SDF primitives (bit-for-bit mirrors of collider_sdf.wgsl)
+// ---------------------------------------------------------------------------
+
+pub fn sdf_box(p: [f32; 3], center: [f32; 3], half_extents: [f32; 3]) -> ([f32; 3], f32) {
+    let rel = sub(p, center)
+    let hx = std.f32.max(half_extents[0], RADIUS_EPS)
+    let hy = std.f32.max(half_extents[1], RADIUS_EPS)
+    let hz = std.f32.max(half_extents[2], RADIUS_EPS)
+    let q = [
+        std.f32.abs(rel[0]) - hx,
+        std.f32.abs(rel[1]) - hy,
+        std.f32.abs(rel[2]) - hz,
+    ]
+    let outside = [std.f32.max(q[0], 0.0f32), std.f32.max(q[1], 0.0f32), std.f32.max(q[2], 0.0f32)]
+    let d_out = len(outside)
+    let d_in = std.f32.min(std.f32.max(std.f32.max(q[0], q[1]), q[2]), 0.0f32)
+    let d = d_out + d_in
+
+    let normal = if d_out > 1.0e-7f32 {
+        let sx = if rel[0] >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let sy = if rel[1] >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let sz = if rel[2] >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        normalize_or(
+            [outside[0] * sx, outside[1] * sy, outside[2] * sz],
+            [0.0f32, 1.0f32, 0.0f32],
+        )
+    } else if q[0] >= q[1] && q[0] >= q[2] {
+        [if rel[0] >= 0.0f32 { 1.0f32 } else { -1.0f32 }, 0.0f32, 0.0f32]
+    } else if q[1] >= q[2] {
+        [0.0f32, if rel[1] >= 0.0f32 { 1.0f32 } else { -1.0f32 }, 0.0f32]
+    } else {
+        [0.0f32, 0.0f32, if rel[2] >= 0.0f32 { 1.0f32 } else { -1.0f32 }]
+    }
+    (normal, d)
+}
+
+pub fn sdf_sphere(p: [f32; 3], center: [f32; 3], radius: f32) -> ([f32; 3], f32) {
+    let rel = sub(p, center)
+    let r = std.f32.max(radius, RADIUS_EPS)
+    (normalize_or(rel, [0.0f32, 1.0f32, 0.0f32]), len(rel) - r)
+}
+
+pub fn sdf_capsule(p: [f32; 3], a: [f32; 3], b: [f32; 3], radius: f32) -> ([f32; 3], f32) {
+    let r = std.f32.max(radius, RADIUS_EPS)
+    let ba = sub(b, a)
+    let pa = sub(p, a)
+    let ba_len2 = len_sq(ba)
+    let h = if ba_len2 > NORMAL_EPS2 {
+        ba_fluid_gpu.clamp_f32(dot(pa, ba) / ba_len2, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let closest = add(a, scale(ba, h))
+    let rel = sub(p, closest)
+    (normalize_or(rel, [0.0f32, 1.0f32, 0.0f32]), len(rel) - r)
+}
+
+pub fn sdf_cylinder(
+    p: [f32; 3],
+    center: [f32; 3],
+    radius: f32,
+    half_height: f32,
+) -> ([f32; 3], f32) {
+    let r = std.f32.max(radius, RADIUS_EPS)
+    let hh = std.f32.max(half_height, RADIUS_EPS)
+    let rel = sub(p, center)
+
+    let radial_len = std.f32.sqrt(rel[0] * rel[0] + rel[1] * rel[1])
+    let qx = radial_len - r
+    let qy = std.f32.abs(rel[2]) - hh
+    let outside = [std.f32.max(qx, 0.0f32), std.f32.max(qy, 0.0f32)]
+    let d = std.f32.sqrt(outside[0] * outside[0] + outside[1] * outside[1])
+        + std.f32.min(std.f32.max(qx, qy), 0.0f32)
+
+    let radial_dir = if radial_len > RADIUS_EPS {
+        [rel[0] / radial_len, rel[1] / radial_len, 0.0f32]
+    } else {
+        [1.0f32, 0.0f32, 0.0f32]
+    }
+    let axial_sign = if rel[2] >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+
+    let normal = if qx > 0.0f32 && qy > 0.0f32 {
+        normalize_or(
+            [radial_dir[0] * qx, radial_dir[1] * qx, axial_sign * qy],
+            [0.0f32, 0.0f32, 1.0f32],
+        )
+    } else if qx > qy {
+        radial_dir
+    } else {
+        [0.0f32, 0.0f32, axial_sign]
+    }
+    (normal, d)
+}
+
+// ---------------------------------------------------------------------------
+// Closest point on a triangle
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Feature {
+    Vertex(u64)
+    Edge(u64)
+    Face
+}
+
+pub fn closest_point_on_triangle(
+    p: [f32; 3],
+    a: [f32; 3],
+    b: [f32; 3],
+    c: [f32; 3],
+) -> ([f32; 3], Feature) {
+    let ab = sub(b, a)
+    let ac = sub(c, a)
+    let ap = sub(p, a)
+    let d1 = dot(ab, ap)
+    let d2 = dot(ac, ap)
+    if d1 <= 0.0f32 && d2 <= 0.0f32 {
+        return (a, Feature.Vertex(0u64))
+    }
+
+    let bp = sub(p, b)
+    let d3 = dot(ab, bp)
+    let d4 = dot(ac, bp)
+    if d3 >= 0.0f32 && d4 <= d3 {
+        return (b, Feature.Vertex(1u64))
+    }
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0f32 && d1 >= 0.0f32 && d3 <= 0.0f32 {
+        let denom = d1 - d3
+        let v = if denom != 0.0f32 { d1 / denom } else { 0.0f32 }
+        return (add(a, scale(ab, v)), Feature.Edge(0u64))
+    }
+
+    let cp = sub(p, c)
+    let d5 = dot(ab, cp)
+    let d6 = dot(ac, cp)
+    if d6 >= 0.0f32 && d5 <= d6 {
+        return (c, Feature.Vertex(2u64))
+    }
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0f32 && d2 >= 0.0f32 && d6 <= 0.0f32 {
+        let denom = d2 - d6
+        let w = if denom != 0.0f32 { d2 / denom } else { 0.0f32 }
+        return (add(a, scale(ac, w)), Feature.Edge(2u64))
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0f32 && (d4 - d3) >= 0.0f32 && (d5 - d6) >= 0.0f32 {
+        let denom = (d4 - d3) + (d5 - d6)
+        let w = if denom != 0.0f32 { (d4 - d3) / denom } else { 0.0f32 }
+        return (add(b, scale(sub(c, b), w)), Feature.Edge(1u64))
+    }
+
+    let denom = va + vb + vc
+    if denom == 0.0f32 {
+        return (a, Feature.Vertex(0u64))
+    }
+    let inv = 1.0f32 / denom
+    let v = vb * inv
+    let w = vc * inv
+    (add(a, add(scale(ab, v), scale(ac, w))), Feature.Face)
+}
+
+pub fn solid_angle(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
+    let la = len(a)
+    let lb = len(b)
+    let lc = len(c)
+    if !std.f32.is_finite(la) || !std.f32.is_finite(lb) || !std.f32.is_finite(lc)
+        || la <= 0.0f32 || lb <= 0.0f32 || lc <= 0.0f32
+    {
+        return 0.0f32
+    }
+    let numer = dot(a, cross(b, c))
+    let denom = la * lb * lc + dot(a, b) * lc + dot(b, c) * la + dot(c, a) * lb
+    let angle = 2.0f32 * std.f32.atan2(numer, denom)
+    if std.f32.is_finite(angle) { angle } else { 0.0f32 }
+}
+
+pub fn mesh_sdf_point(mesh: TriangleMeshData, p: [f32; 3]) -> ([f32; 3], f32) {
+    let best_dist2 = std.f32.INFINITY
+    let best_point = p
+    let best_normal = [0.0f32, 1.0f32, 0.0f32]
+    let winding = 0.0f32
+    let valid = false
+    let vertex_count = mesh.vertices.len()
+
+    for t in 0..mesh.triangles.len() {
+        let tri = mesh.triangles[t]
+        let ia = tri[0].to_u64()
+        let ib = tri[1].to_u64()
+        let ic = tri[2].to_u64()
+        if ia >= vertex_count || ib >= vertex_count || ic >= vertex_count {
+            continue
+        }
+        let a = mesh.vertices[ia]
+        let b = mesh.vertices[ib]
+        let c = mesh.vertices[ic]
+        let face_n = cross(sub(b, a), sub(c, a))
+        let area2 = len(face_n)
+        if !std.f32.is_finite(area2) || area2 <= 0.0f32 {
+            continue
+        }
+        valid = true
+        winding = winding + solid_angle(sub(a, p), sub(b, p), sub(c, p))
+
+        let qres = closest_point_on_triangle(p, a, b, c)
+        let q = qres.0
+        let dist2 = len_sq(sub(p, q))
+        if dist2 < best_dist2 {
+            best_dist2 = dist2
+            best_point = q
+            best_normal = scale(face_n, 1.0f32 / area2)
+        }
+    }
+
+    if !valid {
+        return ([0.0f32, 1.0f32, 0.0f32], SDF_FAR)
+    }
+
+    let dist = std.f32.sqrt(best_dist2)
+    let inside = winding / (4.0f32 * ba_fluid_gpu.PI_F32) > 0.5f32
+    if dist <= 1.0e-7f32 {
+        let n = normalize_or(best_normal, [0.0f32, 1.0f32, 0.0f32])
+        return (n, if inside { -dist } else { dist })
+    }
+    let dir = scale(sub(p, best_point), 1.0f32 / dist)
+    if inside {
+        (scale(dir, -1.0f32), -dist)
+    } else {
+        (dir, dist)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mesh BVH acceleration structure
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct Node {
+    pub tri: u32 = 0u32
+    pub lo: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub hi: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub end: u32 = 0u32
+}
+
+priv fn bvh_box_area(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let d = [
+        std.f32.max(b[0] - a[0], 0.0f32),
+        std.f32.max(b[1] - a[1], 0.0f32),
+        std.f32.max(b[2] - a[2], 0.0f32),
+    ]
+    d[0] * d[1] + d[1] * d[2] + d[2] * d[0]
+}
+
+priv fn node_centroid_key(n: Node, axis: u64) -> f32 {
+    n.lo[axis] + n.hi[axis]
+}
+
+priv fn select_nth_axis(
+    mut nodes: Vec<Node>,
+    start: u64,
+    end: u64,
+    nth: u64,
+    axis: u64,
+) {
+    let lo = start
+    let hi = end
+    while hi - lo > 1u64 {
+        let mid_idx = lo + (hi - lo) / 2u64
+        let pivot = node_centroid_key(nodes[mid_idx], axis)
+        let lt = lo
+        let i = lo
+        let gt = hi
+        while i < gt {
+            let k = node_centroid_key(nodes[i], axis)
+            if k < pivot {
+                nodes.swap(lt, i)
+                lt = lt + 1u64
+                i = i + 1u64
+            } else if k > pivot {
+                gt = gt - 1u64
+                nodes.swap(i, gt)
+            } else {
+                i = i + 1u64
+            }
+        }
+        if nth < lt {
+            hi = lt
+        } else if nth >= gt {
+            lo = gt
+        } else {
+            return
+        }
+    }
+}
+
+priv fn bvh_index(mut nodes: Vec<Node>, start: u64, end: u64, base: u64) {
+    if start >= end {
+        return
+    }
+    let lo = vec3_splat(std.f32.INFINITY)
+    let hi = vec3_splat(std.f32.NEG_INFINITY)
+    let clo = vec3_splat(std.f32.INFINITY)
+    let chi = vec3_splat(std.f32.NEG_INFINITY)
+    for idx in start..end {
+        let n = nodes[idx]
+        lo = vec3_min(lo, n.lo)
+        hi = vec3_max(hi, n.hi)
+        let c = add(n.lo, n.hi)
+        clo = vec3_min(clo, c)
+        chi = vec3_max(chi, c)
+    }
+    let cext = sub(chi, clo)
+    let extent = if vec3_max_element(cext) > 0.0f32 { cext } else { sub(hi, lo) }
+    let axis: u64 = if extent[0] >= std.f32.max(extent[1], extent[2]) {
+        0u64
+    } else if extent[1] >= extent[2] {
+        1u64
+    } else {
+        2u64
+    }
+    let total = end - start
+    let middle = total / 2u64
+    if total >= 16u64 && vec3_max_element(cext) > 0.0f32 {
+        let best_cost = std.f32.INFINITY
+        let best_left = 0u64
+        let best_axis = axis
+        let min_side = ba_fluid_gpu.max_u64(total / 16u64, 1u64)
+        for ax in 0..3u64 {
+            if cext[ax] <= 0.0f32 {
+                continue
+            }
+            let count = Vec.filled<u32>(8u64, 0u32)
+            let blo = Vec.filled<[f32; 3]>(8u64, vec3_splat(std.f32.INFINITY))
+            let bhi = Vec.filled<[f32; 3]>(8u64, vec3_splat(std.f32.NEG_INFINITY))
+            let scale_bin = 8.0f32 / cext[ax]
+            let cmin = clo[ax]
+            for idx in start..end {
+                let n = nodes[idx]
+                let bval = (n.lo[ax] + n.hi[ax] - cmin) * scale_bin
+                let bi = if bval <= 0.0f32 {
+                    0u64
+                } else if bval >= 7.0f32 {
+                    7u64
+                } else {
+                    bval.to_u64()
+                }
+                count[bi] = count[bi] + 1u32
+                blo[bi] = vec3_min(blo[bi], n.lo)
+                bhi[bi] = vec3_max(bhi[bi], n.hi)
+            }
+            let r_lo = Vec.filled<[f32; 3]>(8u64, vec3_splat(std.f32.INFINITY))
+            let r_hi = Vec.filled<[f32; 3]>(8u64, vec3_splat(std.f32.NEG_INFINITY))
+            let r_cnt = Vec.filled<u32>(8u64, 0u32)
+            let acc_lo = vec3_splat(std.f32.INFINITY)
+            let acc_hi = vec3_splat(std.f32.NEG_INFINITY)
+            let acc_c = 0u32
+            let bb = 8u64
+            while bb > 1u64 {
+                bb = bb - 1u64
+                acc_lo = vec3_min(acc_lo, blo[bb])
+                acc_hi = vec3_max(acc_hi, bhi[bb])
+                acc_c = acc_c + count[bb]
+                r_lo[bb] = acc_lo
+                r_hi[bb] = acc_hi
+                r_cnt[bb] = acc_c
+            }
+            let l_lo = vec3_splat(std.f32.INFINITY)
+            let l_hi = vec3_splat(std.f32.NEG_INFINITY)
+            let l_cnt = 0u32
+            for b in 0..7u64 {
+                l_lo = vec3_min(l_lo, blo[b])
+                l_hi = vec3_max(l_hi, bhi[b])
+                l_cnt = l_cnt + count[b]
+                let lc = l_cnt.to_u64()
+                let rc = r_cnt[b + 1u64].to_u64()
+                if lc < min_side || rc < min_side {
+                    continue
+                }
+                let cost = l_cnt.to_f32() * bvh_box_area(l_lo, l_hi)
+                    + r_cnt[b + 1u64].to_f32() * bvh_box_area(r_lo[b + 1u64], r_hi[b + 1u64])
+                if cost < best_cost {
+                    best_cost = cost
+                    best_left = lc
+                    best_axis = ax
+                }
+            }
+        }
+        if best_left > 0u64 && best_left < total {
+            middle = best_left
+            axis = best_axis
+        }
+    }
+    let nth = start + middle
+    select_nth_axis(mut nodes, start, end, nth, axis)
+    nodes.swap(start, nth)
+    let left_start = start + 1u64
+    let left_end = start + 1u64 + middle
+    bvh_index(mut nodes, left_start, left_end, base + 1u64)
+    bvh_index(mut nodes, left_end, end, base + 1u64 + middle)
+    nodes[start].lo = lo
+    nodes[start].hi = hi
+    nodes[start].end = (base + total).to_u32()
+}
+
+pub fn mesh_bvh(vertices: [[f32; 3]], triangles: [[u32; 3]]) -> Vec<Node> {
+    let n = triangles.len()
+    let nodes = Vec.with_capacity<Node>(n)
+    for i in 0..n {
+        let t = triangles[i]
+        let a = vertices[t[0].to_u64()]
+        let b = vertices[t[1].to_u64()]
+        let c = vertices[t[2].to_u64()]
+        nodes.push(Node {
+            tri: i.to_u32(),
+            lo: vec3_min(vec3_min(a, b), c),
+            hi: vec3_max(vec3_max(a, b), c),
+            end: 0u32,
+        })
+    }
+    bvh_index(mut nodes, 0u64, n, 0u64)
+    move nodes
+}
+
+priv fn extend4(v: [f32; 3]) -> [f32; 4] {
+    [v[0], v[1], v[2], 0.0f32]
+}
+
+priv fn collision_vertex_word(accel: MeshAccel, t: u64, corner: u64) -> u32 {
+    let face = accel.face_normals[t]
+    let n = normalize_or(accel.feature_normal(t, Feature.Vertex(corner)), face)
+    let x = std.f32.to_i32(std.f32.round(n[0] * 511.0f32))
+    let y = std.f32.to_i32(std.f32.round(n[1] * 511.0f32))
+    let z = std.f32.to_i32(std.f32.round(n[2] * 511.0f32))
+    let xu = std.i32.cast_unsigned(x) & 1023u32
+    let yu = std.i32.cast_unsigned(y) & 1023u32
+    let zu = std.i32.cast_unsigned(z) & 1023u32
+    xu | (yu << 10u32) | (zu << 20u32)
+}
+
+pub fn collision_nodes(mesh: TriangleMeshData, base: u32) -> Vec<ba_fluid_gpu.GpuColliderPrim> {
+    let accel = MeshAccel.build(mesh)
+    let nodes = mesh_bvh(accel.positions.view_of(), accel.indices.view_of())
+    let out = Vec.with_capacity<ba_fluid_gpu.GpuColliderPrim>(nodes.len())
+    for node in nodes {
+        let i = node.tri.to_u64()
+        let tri = accel.indices[i]
+        let a = extend4(accel.positions[tri[0].to_u64()])
+        let b = extend4(accel.positions[tri[1].to_u64()])
+        let c = extend4(accel.positions[tri[2].to_u64()])
+        let ca = accel.feature_normal(i, Feature.Edge(2u64))
+        let e0 = accel.feature_normal(i, Feature.Edge(0u64))
+        let e1 = accel.feature_normal(i, Feature.Edge(1u64))
+        out.push(ba_fluid_gpu.GpuColliderPrim {
+            kind_flags: [
+                base + node.end,
+                collision_vertex_word(accel, i, 0u64),
+                collision_vertex_word(accel, i, 1u64),
+                collision_vertex_word(accel, i, 2u64),
+            ],
+            p0: [node.lo[0], node.lo[1], node.lo[2], ca[0]],
+            p1: [node.hi[0], node.hi[1], node.hi[2], ca[1]],
+            vel_lin: a,
+            vel_ang_adh: b,
+            rotation: [c[0], c[1], c[2], ca[2]],
+            pivot: extend4(e0),
+            translation: extend4(e1),
+        })
+    }
+    move out
+}
+
+@derive(Copy, Eq, Show)
+priv struct EdgeAccum {
+    pub key: u64 = 0u64
+    pub normal: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+priv struct MeshAccel {
+    pub positions: Vec<[f32; 3]>
+    pub indices: Vec<[u32; 3]>
+    pub face_normals: Vec<[f32; 3]>
+    pub vertex_pseudo: Vec<[f32; 3]>
+    pub edges: Vec<EdgeAccum>
+    pub centroid: [f32; 3]
+}
+
+priv fn MeshAccel.build(mesh: TriangleMeshData) -> MeshAccel {
+    let positions = mesh.vertices.clone()
+    let vertex_count = positions.len()
+    let indices = Vec.with_capacity<[u32; 3]>(mesh.triangles.len())
+    let face_normals = Vec.with_capacity<[f32; 3]>(mesh.triangles.len())
+    let vertex_pseudo = Vec.filled<[f32; 3]>(vertex_count, [0.0f32, 0.0f32, 0.0f32])
+    let edge_entries = Vec.with_capacity<EdgeAccum>(mesh.triangles.len() * 3u64)
+
+    for t in 0..mesh.triangles.len() {
+        let tri = mesh.triangles[t]
+        let ia = tri[0].to_u64()
+        let ib = tri[1].to_u64()
+        let ic = tri[2].to_u64()
+        if ia >= vertex_count || ib >= vertex_count || ic >= vertex_count {
+            continue
+        }
+        if ia == ib || ib == ic || ia == ic {
+            continue
+        }
+        let a = positions[ia]
+        let b = positions[ib]
+        let c = positions[ic]
+        let ab = sub(b, a)
+        let ac = sub(c, a)
+        let face = cross(ab, ac)
+        let area2 = len(face)
+        let scale2 = std.f32.max(len_sq(ab), std.f32.max(len_sq(ac), len_sq(sub(c, b))))
+        if !std.f32.is_finite(area2) || area2 <= MIN_TRI_AREA2_REL * scale2 {
+            continue
+        }
+        let n = scale(face, 1.0f32 / area2)
+        indices.push([tri[0], tri[1], tri[2]])
+        face_normals.push(n)
+
+        let ang_a = angle_between(ab, ac)
+        let ang_b = angle_between(sub(a, b), sub(c, b))
+        let ang_c = angle_between(sub(a, c), sub(b, c))
+        vertex_pseudo[ia] = add(vertex_pseudo[ia], scale(n, ang_a))
+        vertex_pseudo[ib] = add(vertex_pseudo[ib], scale(n, ang_b))
+        vertex_pseudo[ic] = add(vertex_pseudo[ic], scale(n, ang_c))
+
+        edge_entries.push(EdgeAccum { key: edge_key(tri[0], tri[1]), normal: n })
+        edge_entries.push(EdgeAccum { key: edge_key(tri[1], tri[2]), normal: n })
+        edge_entries.push(EdgeAccum { key: edge_key(tri[2], tri[0]), normal: n })
+    }
+
+    edge_entries.sort_by { (a: EdgeAccum, b: EdgeAccum) -> std.Ordering => cmp_u64(a.key, b.key) }
+    let edges = Vec.with_capacity<EdgeAccum>(edge_entries.len())
+    let ei = 0u64
+    while ei < edge_entries.len() {
+        let key = edge_entries[ei].key
+        let acc = edge_entries[ei].normal
+        let ej = ei + 1u64
+        while ej < edge_entries.len() && edge_entries[ej].key == key {
+            acc = add(acc, edge_entries[ej].normal)
+            ej = ej + 1u64
+        }
+        edges.push(EdgeAccum { key: key, normal: acc })
+        ei = ej
+    }
+
+    let centroid = mesh.area_weighted_centroid()
+    MeshAccel {
+        positions: move positions,
+        indices: move indices,
+        face_normals: move face_normals,
+        vertex_pseudo: move vertex_pseudo,
+        edges: move edges,
+        centroid: centroid,
+    }
+}
+
+priv fn MeshAccel.feature_normal(accel: MeshAccel, t: u64, feature: Feature) -> [f32; 3] {
+    let tri = accel.indices[t]
+    let face = accel.face_normals[t]
+    match feature {
+        .Face => face,
+        .Vertex(corner) => {
+            let ci = if corner > 2u64 { 2u64 } else { corner }
+            let index = tri[ci].to_u64()
+            if index < accel.vertex_pseudo.len() {
+                let v = accel.vertex_pseudo[index]
+                if len_sq(v) > NORMAL_EPS2 { v } else { face }
+            } else {
+                face
+            }
+        }
+        .Edge(edge) => {
+            let i = tri[2]
+            let j = tri[0]
+            if edge == 0u64 {
+                i = tri[0]
+                j = tri[1]
+            } else if edge == 1u64 {
+                i = tri[1]
+                j = tri[2]
+            }
+            let key = edge_key(i, j)
+            let lo = 0u64
+            let hi = accel.edges.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2u64
+                let mk = accel.edges[mid].key
+                if mk < key {
+                    lo = mid + 1u64
+                } else {
+                    hi = mid
+                }
+            }
+            if lo < accel.edges.len() && accel.edges[lo].key == key {
+                let pseudo = accel.edges[lo].normal
+                if len_sq(pseudo) > NORMAL_EPS2 { pseudo } else { face }
+            } else {
+                face
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Voxelization
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct RigidMotion {
+    pub lin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub ang: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub pivot: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+}
+
+priv fn RigidMotion.velocity(motion: RigidMotion, p: [f32; 3]) -> [f32; 3] {
+    let w = cross(motion.ang, sub(p, motion.pivot))
+    [motion.lin[0] + w[0], motion.lin[1] + w[1], motion.lin[2] + w[2]]
+}
+
+priv struct MeshBand {
+    pub slot_of: Vec<u32>
+    pub cells: Vec<u32>
+    pub sdf: Vec<[f32; 4]>
+    pub vel: Vec<[f32; 4]>
+}
+
+priv fn mesh_band_new(cells: u64) -> MeshBand {
+    MeshBand {
+        slot_of: Vec.filled<u32>(cells, std.u32.MAX),
+        cells: Vec.new<u32>(),
+        sdf: Vec.new<[f32; 4]>(),
+        vel: Vec.new<[f32; 4]>(),
+    }
+}
+
+priv fn MeshBand.reset(mut band: MeshBand) {
+    for idx in 0..band.cells.len() {
+        let cell = band.cells[idx].to_u64()
+        if cell < band.slot_of.len() {
+            band.slot_of[cell] = std.u32.MAX
+        }
+    }
+    band.cells.clear()
+    band.sdf.clear()
+    band.vel.clear()
+}
+
+priv struct UnionGrid {
+    pub sdf: Vec<[f32; 4]>
+    pub vel: Vec<[f32; 4]>
+    pub best: Vec<f32>
+    pub solid: Vec<bool>
+}
+
+priv fn union_grid_new(move sdf: Vec<[f32; 4]>, move vel: Vec<[f32; 4]>) -> UnionGrid {
+    let cells = ba_fluid_gpu.min_u64(sdf.len(), vel.len())
+    UnionGrid {
+        sdf: move sdf,
+        vel: move vel,
+        best: Vec.filled<f32>(cells, std.f32.INFINITY),
+        solid: Vec.filled<bool>(cells, false),
+    }
+}
+
+priv fn UnionGrid.accumulate(
+    mut u: UnionGrid,
+    slot: u64,
+    signed: f32,
+    normal: [f32; 3],
+    velocity: [f32; 4],
+) {
+    if slot >= u.best.len() || !std.f32.is_finite(signed) {
+        return
+    }
+    let distance = std.f32.abs(signed)
+    if distance < u.best[slot] {
+        u.best[slot] = distance
+        u.sdf[slot] = [normal[0], normal[1], normal[2], signed]
+        u.vel[slot] = velocity
+    }
+    if signed < 0.0f32 {
+        u.solid[slot] = true
+    }
+}
+
+priv fn union_grid_finish(move u: UnionGrid) -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
+    for slot in 0..u.best.len() {
+        let distance = u.best[slot]
+        if !std.f32.is_finite(distance) {
+            continue
+        }
+        let entry = u.sdf[slot]
+        entry[3] = if u.solid[slot] { -distance } else { distance }
+        u.sdf[slot] = entry
+    }
+    let sdf_out = u.sdf
+    let vel_out = u.vel
+    (move sdf_out, move vel_out)
+}
+
+@derive(Copy, Eq, Show)
+priv struct GridSpec {
+    pub origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub dx: f32 = 0.0f32
+    pub inv_dx: f32 = 0.0f32
+    pub dims: [u32; 3] = [0u32, 0u32, 0u32]
+    pub band: f32 = 0.0f32
+}
+
+priv fn GridSpec.center(grid: GridSpec, i: u32, j: u32, k: u32) -> [f32; 3] {
+    [
+        grid.origin[0] + (i.to_f32() + 0.5f32) * grid.dx,
+        grid.origin[1] + (j.to_f32() + 0.5f32) * grid.dx,
+        grid.origin[2] + (k.to_f32() + 0.5f32) * grid.dx,
+    ]
+}
+
+priv fn GridSpec.index(grid: GridSpec, i: u32, j: u32, k: u32) -> u64 {
+    let nx = grid.dims[0].to_u64()
+    let ny = grid.dims[1].to_u64()
+    i.to_u64() + j.to_u64() * nx + k.to_u64() * nx * ny
+}
+
+priv fn GridSpec.span(grid: GridSpec, lo: f32, hi: f32, axis: u64) -> Option<(u32, u32)> {
+    let n = grid.dims[axis]
+    if n == 0u32 {
+        return .None
+    }
+    let origin = grid.origin[axis]
+    let start = std.f32.floor((lo - origin) * grid.inv_dx)
+    let end = std.f32.ceil((hi - origin) * grid.inv_dx)
+    if !std.f32.is_finite(start) || !std.f32.is_finite(end) {
+        return .None
+    }
+    let last = n.to_f32() - 1.0f32
+    if end < 0.0f32 || start > last {
+        return .None
+    }
+    let first_cell = std.f32.max(start, 0.0f32).to_u32()
+    let last_cell = std.f32.max(std.f32.min(end, last), 0.0f32).to_u32()
+    if first_cell > last_cell {
+        .None
+    } else {
+        .Some((first_cell, last_cell))
+    }
+}
+
+priv fn GridSpec.rasterize_mesh(
+    grid: GridSpec,
+    accel: MeshAccel,
+    motion: RigidMotion,
+    adhesion: f32,
+    mut band: MeshBand,
+) {
+    for t in 0..accel.indices.len() {
+        let tri = accel.indices[t]
+        let ia = tri[0].to_u64()
+        let ib = tri[1].to_u64()
+        let ic = tri[2].to_u64()
+        if ia >= accel.positions.len() || ib >= accel.positions.len() || ic >= accel.positions.len() {
+            continue
+        }
+        let a = accel.positions[ia]
+        let b = accel.positions[ib]
+        let c = accel.positions[ic]
+
+        let lo = [
+            std.f32.min(a[0], std.f32.min(b[0], c[0])) - grid.band,
+            std.f32.min(a[1], std.f32.min(b[1], c[1])) - grid.band,
+            std.f32.min(a[2], std.f32.min(b[2], c[2])) - grid.band,
+        ]
+        let hi = [
+            std.f32.max(a[0], std.f32.max(b[0], c[0])) + grid.band,
+            std.f32.max(a[1], std.f32.max(b[1], c[1])) + grid.band,
+            std.f32.max(a[2], std.f32.max(b[2], c[2])) + grid.band,
+        ]
+
+        let sp0 = match grid.span(lo[0], hi[0], 0u64) { .Some(v) => v, .None => continue }
+        let sp1 = match grid.span(lo[1], hi[1], 1u64) { .Some(v) => v, .None => continue }
+        let sp2 = match grid.span(lo[2], hi[2], 2u64) { .Some(v) => v, .None => continue }
+        let i0 = sp0.0
+        let i1 = sp0.1
+        let j0 = sp1.0
+        let j1 = sp1.1
+        let k0 = sp2.0
+        let k1 = sp2.1
+
+        for k in k0..=k1 {
+            for j in j0..=j1 {
+                for i in i0..=i1 {
+                    let p = grid.center(i, j, k)
+                    let qres = closest_point_on_triangle(p, a, b, c)
+                    let q = qres.0
+                    let feature = qres.1
+                    let rel = sub(p, q)
+                    let dist = len(rel)
+                    if dist > grid.band {
+                        continue
+                    }
+                    let pseudo = accel.feature_normal(t, feature)
+                    let signed = if dot(rel, pseudo) >= 0.0f32 { dist } else { -dist }
+                    let slot = grid.index(i, j, k)
+                    if slot >= band.slot_of.len() {
+                        continue
+                    }
+                    let n = normalize_or(pseudo, accel.face_normals[t])
+                    let v = motion.velocity(p)
+                    let value = [n[0], n[1], n[2], signed]
+                    let velocity = [v[0], v[1], v[2], adhesion]
+                    let position = band.slot_of[slot]
+                    if position == std.u32.MAX {
+                        if band.cells.len() > std.u32.MAX.to_u64() {
+                            continue
+                        }
+                        if slot > std.u32.MAX.to_u64() {
+                            continue
+                        }
+                        let new_pos = band.cells.len().to_u32()
+                        let cell = slot.to_u32()
+                        band.slot_of[slot] = new_pos
+                        band.cells.push(cell)
+                        band.sdf.push(value)
+                        band.vel.push(velocity)
+                    } else {
+                        let pos = position.to_u64()
+                        if pos < band.sdf.len() {
+                            let entry = band.sdf[pos]
+                            if std.f32.abs(signed) < std.f32.abs(entry[3]) {
+                                band.sdf[pos] = value
+                                if pos < band.vel.len() {
+                                    band.vel[pos] = velocity
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn GridSpec.accumulate_solid_interior(
+    grid: GridSpec,
+    band: MeshBand,
+    motion: RigidMotion,
+    adhesion: f32,
+    mut state: Vec<u8>,
+    mut union: UnionGrid,
+) {
+    let blocked: u8 = 1u8
+    let exterior: u8 = 2u8
+
+    let nx = grid.dims[0].to_u64()
+    let ny = grid.dims[1].to_u64()
+    let nz = grid.dims[2].to_u64()
+    if nx == 0u64 || ny == 0u64 || nz == 0u64 {
+        return
+    }
+    if nx > std.u64.MAX / ny {
+        return
+    }
+    let xy = nx * ny
+    if xy > std.u64.MAX / nz {
+        return
+    }
+    let cells = xy * nz
+    if cells == 0u64 || state.len() < cells {
+        return
+    }
+    let has_solid = for position in 0..band.sdf.len() {
+        if band.sdf[position][3] <= 0.0f32 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_solid {
+        return
+    }
+    for idx in 0..cells {
+        state[idx] = 0u8
+    }
+    for position in 0..band.cells.len() {
+        if position >= band.sdf.len() {
+            continue
+        }
+        let signed = band.sdf[position][3]
+        if signed <= 0.0f32 {
+            let cell = band.cells[position].to_u64()
+            if cell < cells && cell < state.len() {
+                state[cell] = blocked
+            }
+        }
+    }
+
+    let stride_y = nx
+    let stride_z = nx * ny
+    let stack = Vec.new<u64>()
+    for slot in 0..cells {
+        let x = slot % nx
+        let y = (slot / nx) % ny
+        let z = slot / stride_z
+        let on_boundary = x == 0u64 || y == 0u64 || z == 0u64
+            || x + 1u64 == nx || y + 1u64 == ny || z + 1u64 == nz
+        if !on_boundary || state[slot] != 0u8 {
+            continue
+        }
+        state[slot] = exterior
+        stack.push(slot)
+    }
+    let offsets: [[i64; 3]; 6] = [
+        [-1i64, 0i64, 0i64],
+        [1i64, 0i64, 0i64],
+        [0i64, -1i64, 0i64],
+        [0i64, 1i64, 0i64],
+        [0i64, 0i64, -1i64],
+        [0i64, 0i64, 1i64],
+    ]
+    while !stack.is_empty() {
+        let slot = stack.pop() ?? 0u64
+        let x = slot % nx
+        let y = (slot / nx) % ny
+        let z = slot / stride_z
+        for off in offsets {
+            let xi = x.to_i64() + off[0]
+            let yi = y.to_i64() + off[1]
+            let zi = z.to_i64() + off[2]
+            if xi < 0i64 || yi < 0i64 || zi < 0i64 {
+                continue
+            }
+            if xi >= nx.to_i64() || yi >= ny.to_i64() || zi >= nz.to_i64() {
+                continue
+            }
+            let next = xi.to_u64() + yi.to_u64() * stride_y + zi.to_u64() * stride_z
+            if state[next] != 0u8 {
+                continue
+            }
+            state[next] = exterior
+            stack.push(next)
+        }
+    }
+
+    for slot in 0..cells {
+        if state[slot] != 0u8 {
+            continue
+        }
+        let x = (slot % nx).to_u32()
+        let y = ((slot / nx) % ny).to_u32()
+        let z = (slot / stride_z).to_u32()
+        let velocity = motion.velocity(grid.center(x, y, z))
+        union.accumulate(
+            slot,
+            -SDF_FAR,
+            [0.0f32, 0.0f32, 1.0f32],
+            [velocity[0], velocity[1], velocity[2], adhesion],
+        )
+    }
+}
+
+pub fn pack_wall_material_cpu(
+    sticky: bool,
+    adhesion_override: Option<f32>,
+    friction_override: Option<f32>,
+) -> f32 {
+    let bits: u32 = 1u32
+    if sticky {
+        bits = bits | 2u32
+    }
+    if adhesion_override is .Some(adh) {
+        if std.f32.is_finite(adh) && adh >= 0.0f32 {
+            bits = bits | 4u32
+            let q = ba_fluid_gpu.clamp_f32(std.f32.round(adh * 20.0f32), 0.0f32, 8191.0f32).to_u32()
+            bits = bits | ((q & 8191u32) << 4u32)
+        }
+    }
+    if friction_override is .Some(fric) {
+        if std.f32.is_finite(fric) && fric >= 0.0f32 {
+            bits = bits | 8u32
+            let q = ba_fluid_gpu.clamp_f32(std.f32.round(fric * 100.0f32), 0.0f32, 8191.0f32).to_u32()
+            bits = bits | ((q & 8191u32) << 17u32)
+        }
+    }
+    std.f32.from_bits(bits)
+}
+
+pub fn unpack_wall_material_cpu(packed: f32) -> (bool, Option<f32>, Option<f32>) {
+    let bits = std.f32.to_bits(packed)
+    let sticky = (bits & 2u32) != 0u32
+    let adh: Option<f32> = if (bits & 4u32) != 0u32 {
+        Option<f32>.Some(((bits >> 4u32) & 8191u32).to_f32() * 0.05f32)
+    } else {
+        Option<f32>.None
+    }
+    let fric: Option<f32> = if (bits & 8u32) != 0u32 {
+        Option<f32>.Some(((bits >> 17u32) & 8191u32).to_f32() * 0.01f32)
+    } else {
+        Option<f32>.None
+    }
+    (sticky, adh, fric)
+}
+
+pub fn voxelize_triangle_meshes_cpu(
+    domain: ba_fluid_gpu.config.DomainConfig,
+    colliders: [Collider],
+) -> (Vec<[f32; 4]>, Vec<[f32; 4]>, bool) {
+    let dims = domain.resolution
+    let nx = dims[0].to_u64()
+    let ny = dims[1].to_u64()
+    let nz = dims[2].to_u64()
+    if nx != 0u64 && ny > std.u64.MAX / nx {
+        return (Vec.new<[f32; 4]>(), Vec.new<[f32; 4]>(), false)
+    }
+    let xy = nx * ny
+    if xy != 0u64 && nz > std.u64.MAX / xy {
+        return (Vec.new<[f32; 4]>(), Vec.new<[f32; 4]>(), false)
+    }
+    let cell_count = xy * nz
+    if cell_count == 0u64 {
+        return (Vec.new<[f32; 4]>(), Vec.new<[f32; 4]>(), false)
+    }
+    let dx = domain.voxel_size()
+    if !std.f32.is_finite(dx) || dx <= 0.0f32 {
+        return (Vec.new<[f32; 4]>(), Vec.new<[f32; 4]>(), false)
+    }
+
+    let cells = cell_count
+    let sdf = Vec.filled<[f32; 4]>(cells, [0.0f32, 0.0f32, 1.0f32, SDF_FAR])
+    let vel = Vec.filled<[f32; 4]>(cells, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+
+    let raw_band = domain.liquid.adhesion.band_voxels + 1.5f32
+    let band_cells = if std.f32.is_finite(raw_band) {
+        ba_fluid_gpu.clamp_f32(raw_band, 2.0f32, 32.0f32)
+    } else {
+        3.0f32
+    }
+    let grid = GridSpec {
+        origin: domain.domain_min,
+        dx: dx,
+        inv_dx: 1.0f32 / dx,
+        dims: dims,
+        band: band_cells * dx,
+    }
+
+    let any_mesh = false
+    let band = mesh_band_new(cells)
+    let state = Vec.filled<u8>(cells, 0u8)
+    let union = union_grid_new(move sdf, move vel)
+    for collider in colliders {
+        if !collider.enabled {
+            continue
+        }
+        let mesh_copy = match collider.shape {
+            .TriangleMesh(m) => m.clone(),
+            _ => continue,
+        }
+        if !collider.keyframes.is_empty() {
+            continue
+        }
+        let vr: Result<(), ba_fluid_gpu.FluidError> = try mesh_copy.validate()
+        if vr.is_err() {
+            continue
+        }
+        let accel = MeshAccel.build(mesh_copy)
+        if accel.indices.is_empty() {
+            continue
+        }
+        any_mesh = true
+        let motion = RigidMotion {
+            lin: collider.linear_velocity,
+            ang: collider.angular_velocity,
+            pivot: accel.centroid,
+        }
+        let wall_mat = pack_wall_material_cpu(
+            collider.sticky,
+            collider.adhesion_override,
+            collider.friction_override,
+        )
+
+        band.reset()
+        grid.rasterize_mesh(accel, motion, wall_mat, mut band)
+        for position in 0..band.cells.len() {
+            let cell = band.cells[position].to_u64()
+            let value = band.sdf[position]
+            union.accumulate(
+                cell,
+                value[3],
+                [value[0], value[1], value[2]],
+                band.vel[position],
+            )
+        }
+        grid.accumulate_solid_interior(band, motion, wall_mat, mut state, mut union)
+    }
+    let (sdf_out, vel_out) = union_grid_finish(move union)
+    (move sdf_out, move vel_out, any_mesh)
+}
+
+// ---------------------------------------------------------------------------
+// Birth clearance against triangle meshes
+// ---------------------------------------------------------------------------
+
+priv struct Cap {
+    pub corners: [[f64; 3]; 3] = [[0.0f64, 0.0f64, 0.0f64]; 3]
+    pub weight: i32 = 0i32
+}
+
+pub fn has_area(tri: [[f32; 3]; 3]) -> bool {
+    let area2 = len(cross(sub(tri[1], tri[0]), sub(tri[2], tri[0])))
+    std.f32.is_finite(area2) && area2 > 0.0f32
+}
+
+priv struct MeshClearance {
+    pub nodes: Vec<Node>
+    pub corners: Vec<[[f32; 3]; 3]>
+    pub cap: Option<Vec<Cap>>
+    pub reach: f32
+    pub solid: bool
+}
+
+priv fn d3_from_f32_arr(v: [f32; 3]) -> [f64; 3] {
+    [v[0].to_f64(), v[1].to_f64(), v[2].to_f64()]
+}
+
+priv fn edge_tuple_cmp(a: (u32, u32, i32), b: (u32, u32, i32)) -> std.Ordering {
+    if a.0 < b.0 {
+        return std.Ordering.Less
+    }
+    if a.0 > b.0 {
+        return std.Ordering.Greater
+    }
+    if a.1 < b.1 {
+        return std.Ordering.Less
+    }
+    if a.1 > b.1 {
+        return std.Ordering.Greater
+    }
+    if a.2 < b.2 {
+        return std.Ordering.Less
+    }
+    if a.2 > b.2 {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+priv fn birth_cap(
+    vertices: [[f32; 3]],
+    triangles: [[u32; 3]],
+    apex: [f64; 3],
+) -> Vec<Cap> {
+    let first = Map.new<(u32, u32, u32), u32>()
+    let welded = Vec.with_capacity<u32>(vertices.len())
+    for idx in 0..vertices.len() {
+        let v = vertices[idx]
+        let key = (
+            std.f32.to_bits(v[0] + 0.0f32),
+            std.f32.to_bits(v[1] + 0.0f32),
+            std.f32.to_bits(v[2] + 0.0f32),
+        )
+        let i_u32 = idx.to_u32()
+        if first.lookup(key) is .Some(existing) {
+            welded.push(existing)
+        } else {
+            let _ = first.insert(key, i_u32)
+            welded.push(i_u32)
+        }
+    }
+    let edges = Vec.with_capacity<(u32, u32, i32)>(triangles.len() * 3u64)
+    for t in 0..triangles.len() {
+        let tri = triangles[t]
+        let a = welded[tri[0].to_u64()]
+        let b = welded[tri[1].to_u64()]
+        let c = welded[tri[2].to_u64()]
+        let pairs = [[a, b], [b, c], [c, a]]
+        for pair in pairs {
+            let i = pair[0]
+            let j = pair[1]
+            if i == j {
+                continue
+            }
+            if i < j {
+                edges.push((i, j, 1i32))
+            } else {
+                edges.push((j, i, -1i32))
+            }
+        }
+    }
+    edges.sort_by { (a: (u32, u32, i32), b: (u32, u32, i32)) -> std.Ordering => edge_tuple_cmp(a, b) }
+    let out = Vec.with_capacity<Cap>(edges.len())
+    let ei = 0u64
+    while ei < edges.len() {
+        let e0 = edges[ei]
+        let i0 = e0.0
+        let j0 = e0.1
+        let weight = e0.2
+        let ej = ei + 1u64
+        while ej < edges.len() && edges[ej].0 == i0 && edges[ej].1 == j0 {
+            weight = weight + edges[ej].2
+            ej = ej + 1u64
+        }
+        if weight != 0i32 {
+            let pi = vertices[i0.to_u64()]
+            let pj = vertices[j0.to_u64()]
+            let corners = [d3_from_f32_arr(pj), d3_from_f32_arr(pi), apex]
+            out.push(Cap { corners: corners, weight: weight })
+        }
+        ei = ej
+    }
+    move out
+}
+
+priv fn MeshClearance.new(mesh: TriangleMeshData) -> MeshClearance {
+    let vertex_count = mesh.vertices.len()
+    let triangles = Vec.with_capacity<[u32; 3]>(mesh.triangles.len())
+    for t in 0..mesh.triangles.len() {
+        let tri = mesh.triangles[t]
+        if tri[0].to_u64() < vertex_count && tri[1].to_u64() < vertex_count
+            && tri[2].to_u64() < vertex_count
+        {
+            triangles.push([tri[0], tri[1], tri[2]])
+        }
+    }
+    let nodes = mesh_bvh(mesh.vertices.view_of(), triangles.view_of())
+    let corners = Vec.with_capacity<[[f32; 3]; 3]>(nodes.len())
+    for node in nodes {
+        let tri = triangles[node.tri.to_u64()]
+        corners.push([
+            mesh.vertices[tri[0].to_u64()],
+            mesh.vertices[tri[1].to_u64()],
+            mesh.vertices[tri[2].to_u64()],
+        ])
+    }
+    let lo = [0.0f32, 0.0f32, 0.0f32]
+    let hi = [0.0f32, 0.0f32, 0.0f32]
+    if !nodes.is_empty() {
+        lo = nodes[0].lo
+        hi = nodes[0].hi
+    }
+    let mid = scale(add(lo, hi), 0.5f32)
+    let cap_vec = birth_cap(mesh.vertices.view_of(), triangles.view_of(), d3_from_f32_arr(mid))
+    let cap_opt: Option<Vec<Cap>> = if 4u64 * cap_vec.len() <= corners.len() {
+        Option<Vec<Cap>>.Some(move cap_vec)
+    } else {
+        Option<Vec<Cap>>.None
+    }
+    let reach = vec3_lo_abs_hi_max(lo, hi)
+    let solid = for tri in corners {
+        if has_area(tri) {
+            break true
+        }
+    } else {
+        false
+    }
+    MeshClearance {
+        nodes: move nodes,
+        corners: move corners,
+        cap: move cap_opt,
+        reach: reach,
+        solid: solid,
+    }
+}
+
+priv fn MeshClearance.clear(mc: MeshClearance, p: [f32; 3], skin: f32) -> bool {
+    if !mc.solid {
+        return SDF_FAR >= skin
+    }
+    !mc.within(p, skin) && !mc.inside(p)
+}
+
+priv fn MeshClearance.within(mc: MeshClearance, p: [f32; 3], skin: f32) -> bool {
+    let reach = std.f32.max(mc.reach, vec3_abs_max_element(p))
+    let slack = skin + 64.0f32 * std.f32.EPSILON * reach
+    let lo = [p[0] - slack, p[1] - slack, p[2] - slack]
+    let hi = [p[0] + slack, p[1] + slack, p[2] + slack]
+    let i = 0u64
+    while i < mc.nodes.len() {
+        let node = mc.nodes[i]
+        if vec3_cmpgt_any(node.lo, hi) || vec3_cmplt_any(node.hi, lo) {
+            i = node.end.to_u64()
+            continue
+        }
+        let tri = mc.corners[i]
+        if has_area(tri) {
+            let qres = closest_point_on_triangle(p, tri[0], tri[1], tri[2])
+            if std.f32.sqrt(len_sq(sub(p, qres.0))) < skin {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn MeshClearance.inside(mc: MeshClearance, p: [f32; 3]) -> bool {
+    let w = match mc.winding(p) {
+        .Some(v) => v,
+        .None => mc.winding_sum(p),
+    }
+    w > 0.5f64
+}
+
+priv fn MeshClearance.winding(mc: MeshClearance, p: [f32; 3]) -> Option<f64> {
+    if mc.nodes.is_empty() {
+        return .None
+    }
+    let root = mc.nodes[0]
+    let axis = 0u64
+    let forward = true
+    let nearest = std.f32.INFINITY
+    for k in 0..3u64 {
+        let gap_ahead = root.hi[k] - p[k]
+        if gap_ahead < nearest {
+            axis = k
+            forward = true
+            nearest = gap_ahead
+        }
+        let gap_behind = p[k] - root.lo[k]
+        if gap_behind < nearest {
+            axis = k
+            forward = false
+            nearest = gap_behind
+        }
+    }
+    mc.winding_along(p, axis, forward)
+}
+
+priv fn winding_off(
+    p: [f32; 3],
+    axis: u64,
+    u: u64,
+    v: u64,
+    forward: bool,
+    lo: [f32; 3],
+    hi: [f32; 3],
+) -> bool {
+    let behind = if forward { hi[axis] < p[axis] } else { lo[axis] > p[axis] }
+    behind || p[u] < lo[u] || p[u] > hi[u] || p[v] < lo[v] || p[v] > hi[v]
+}
+
+priv fn winding_turn(
+    origin: [f64; 3],
+    axis: u64,
+    u: u64,
+    v: u64,
+    sign: f64,
+    q: [f64; 3],
+) -> [f64; 3] {
+    let rel = ba_fluid_gpu.d3_sub(q, origin)
+    [sign * rel[axis], sign * rel[u], rel[v]]
+}
+
+priv fn MeshClearance.winding_along(
+    mc: MeshClearance,
+    p: [f32; 3],
+    axis: u64,
+    forward: bool,
+) -> Option<f64> {
+    let u = (axis + 1u64) % 3u64
+    let v = (axis + 2u64) % 3u64
+    if mc.cap.is_none() {
+        return .None
+    }
+    let origin = d3_from_f32_arr(p)
+    let sign = if forward { 1.0f64 } else { -1.0f64 }
+    let crossings = 0i32
+    let i = 0u64
+    while i < mc.nodes.len() {
+        let node = mc.nodes[i]
+        if winding_off(p, axis, u, v, forward, node.lo, node.hi) {
+            i = node.end.to_u64()
+            continue
+        }
+        let tri = mc.corners[i]
+        let amin = vec3_min(tri[0], vec3_min(tri[1], tri[2]))
+        let amax = vec3_max(tri[0], vec3_max(tri[1], tri[2]))
+        if !winding_off(p, axis, u, v, forward, amin, amax) {
+            let turns = [
+                winding_turn(origin, axis, u, v, sign, d3_from_f32_arr(tri[0])),
+                winding_turn(origin, axis, u, v, sign, d3_from_f32_arr(tri[1])),
+                winding_turn(origin, axis, u, v, sign, d3_from_f32_arr(tri[2])),
+            ]
+            let cr = match crossing(turns) {
+                .Some(c) => c,
+                .None => return .None,
+            }
+            crossings = crossings + cr
+        }
+        i = i + 1u64
+    }
+    let angle = 0.0f64
+    if mc.cap is .Some(cap_vec) {
+        for cap in cap_vec {
+            let turns = [
+                winding_turn(origin, axis, u, v, sign, cap.corners[0]),
+                winding_turn(origin, axis, u, v, sign, cap.corners[1]),
+                winding_turn(origin, axis, u, v, sign, cap.corners[2]),
+            ]
+            let cr = match crossing(turns) {
+                .Some(c) => c,
+                .None => return .None,
+            }
+            crossings = crossings + cap.weight * cr
+            let a = ba_fluid_gpu.d3_sub(cap.corners[0], origin)
+            let b = ba_fluid_gpu.d3_sub(cap.corners[1], origin)
+            let c = ba_fluid_gpu.d3_sub(cap.corners[2], origin)
+            let numer = ba_fluid_gpu.d3_dot(a, ba_fluid_gpu.d3_cross(b, c))
+            let la = ba_fluid_gpu.d3_len(a)
+            let lb = ba_fluid_gpu.d3_len(b)
+            let lc = ba_fluid_gpu.d3_len(c)
+            let denom = la * lb * lc + ba_fluid_gpu.d3_dot(a, b) * lc
+                + ba_fluid_gpu.d3_dot(b, c) * la + ba_fluid_gpu.d3_dot(c, a) * lb
+            let noise = 1.0e-12f64 * la * lb * lc
+            if std.f64.abs(numer) <= noise && denom <= noise {
+                return .None
+            }
+            angle = angle + cap.weight.to_f64() * 2.0f64 * std.f64.atan2(numer, denom)
+        }
+    }
+    return .Some(crossings.to_f64() - angle / (4.0f64 * PI_F64))
+}
+
+priv fn MeshClearance.winding_sum(mc: MeshClearance, p: [f32; 3]) -> f64 {
+    let sum = 0.0f32
+    for tri in mc.corners {
+        if has_area(tri) {
+            sum = sum + solid_angle(sub(tri[0], p), sub(tri[1], p), sub(tri[2], p))
+        }
+    }
+    (sum / (4.0f32 * ba_fluid_gpu.PI_F32)).to_f64()
+}
+
+priv fn det2(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let w = b * c
+    let e = std.f64.fma(-b, c, w)
+    let f = std.f64.fma(a, d, -w)
+    f + e
+}
+
+priv fn crossing_edge(p: [f64; 3], q: [f64; 3]) -> (f64, f64) {
+    let e = det2(p[1], p[2], q[1], q[2])
+    let side = if e != 0.0f64 {
+        e
+    } else if p[2] != q[2] {
+        p[2] - q[2]
+    } else {
+        q[1] - p[1]
+    }
+    (e, side)
+}
+
+priv fn crossing(tri: [[f64; 3]; 3]) -> Option<i32> {
+    let a = tri[0]
+    let b = tri[1]
+    let c = tri[2]
+    let ea_res = crossing_edge(b, c)
+    let eb_res = crossing_edge(c, a)
+    let ec_res = crossing_edge(a, b)
+    let ea = ea_res.0
+    let sa = ea_res.1
+    let eb = eb_res.0
+    let sb = eb_res.1
+    let ec = ec_res.0
+    let sc = ec_res.1
+    let front = sa > 0.0f64 && sb > 0.0f64 && sc > 0.0f64
+    if !front && !(sa < 0.0f64 && sb < 0.0f64 && sc < 0.0f64) {
+        return .Some(0i32)
+    }
+    let t0 = a[0] * ea
+    let t1 = b[0] * eb
+    let t2 = c[0] * ec
+    let depth = t0 + t1 + t2
+    let abs_sum = std.f64.abs(t0) + std.f64.abs(t1) + std.f64.abs(t2)
+    if std.f64.abs(depth) <= 1.0e-14f64 * abs_sum {
+        return .None
+    }
+    let result = if front {
+        if depth > 0.0f64 { 1i32 } else { 0i32 }
+    } else {
+        if depth > 0.0f64 { 0i32 } else { -1i32 }
+    }
+    return .Some(result)
+}
+
+priv struct DeformingClearance {
+    pub bvh: ba_fluid_gpu.collider.deforming.DeformingBvh
+}
+
+priv fn DeformingClearance.new(
+    mesh: ba_fluid_gpu.collider.deforming.DeformingMeshData,
+) -> Option<DeformingClearance> {
+    let bvh = ba_fluid_gpu.collider.deforming.DeformingBvh.new(mesh) catch {
+        ba_fluid_gpu.FluidError.InvalidConfig(_) | ba_fluid_gpu.FluidError.InvalidState(_) | ba_fluid_gpu.FluidError.MemoryBudgetExceeded { .. } | ba_fluid_gpu.FluidError.GpuUnavailable(_) | ba_fluid_gpu.FluidError.GpuExecution(_) | ba_fluid_gpu.FluidError.BufferOverflow { .. } | ba_fluid_gpu.FluidError.InvalidGeometry(_) | ba_fluid_gpu.FluidError.Cancelled | ba_fluid_gpu.FluidError.Io(_) => return .None
+    }
+    return .Some(DeformingClearance { bvh: move bvh })
+}
+
+priv fn DeformingClearance.evaluate(
+    mut dc: DeformingClearance,
+    mesh: ba_fluid_gpu.collider.deforming.DeformingMeshData,
+    frame: f64,
+    frame_dt: f32,
+    p: [f32; 3],
+) -> ([f32; 3], f32) {
+    let iv = mesh.interval(frame)
+    let i0 = iv.0
+    let i1 = iv.1
+    let alpha = iv.2
+    let span = iv.3
+    let interval_dt = if span > 0.0f32 { span * frame_dt } else { frame_dt }
+    dc.bvh.refit_interval(mesh, i0, i1, interval_dt)
+    dc.bvh.evaluate_sdf_at(p, alpha)
+}
+
+pub struct Clearance {
+    priv bounds_lo: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    priv bounds_hi: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    priv bounds_ready: bool = false
+    priv mesh: Option<MeshClearance> = .None
+    priv deforming: Option<DeformingClearance> = .None
+    priv deforming_init: bool = false
+}
+
+pub fn Clearance.default() -> Clearance {
+    Clearance {}
+}
+
+pub fn Clearance.new() -> Clearance {
+    Clearance {}
+}
+
+pub fn Clearance.clear(
+    mut c: Clearance,
+    shape: ColliderShape,
+    pose: ColliderPose,
+    world: [f32; 3],
+    skin: f32,
+) -> bool {
+    c.clear_at(shape, pose, 0.0f64, 1.0f32 / 24.0f32, world, skin)
+}
+
+pub fn Clearance.clear_at(
+    mut c: Clearance,
+    shape: ColliderShape,
+    pose: ColliderPose,
+    frame: f64,
+    frame_dt: f32,
+    world: [f32; 3],
+    skin: f32,
+) -> bool {
+    match shape {
+        .DeformingMesh(mesh) => {
+            if !c.bounds_ready {
+                let b = mesh.total_bounds()
+                c.bounds_lo = b.0
+                c.bounds_hi = b.1
+                c.bounds_ready = true
+            }
+            let lo_pad = [
+                c.bounds_lo[0] - skin,
+                c.bounds_lo[1] - skin,
+                c.bounds_lo[2] - skin,
+            ]
+            let hi_pad = [
+                c.bounds_hi[0] + skin,
+                c.bounds_hi[1] + skin,
+                c.bounds_hi[2] + skin,
+            ]
+            if vec3_cmplt_any(world, lo_pad) || vec3_cmpgt_any(world, hi_pad) {
+                return true
+            }
+            if !c.deforming_init {
+                c.deforming_init = true
+                c.deforming = DeformingClearance.new(mesh)
+            }
+            let cur = std.mem.replace(mut c.deforming, .None)
+            match cur {
+                .Some(dc_val) => {
+                    let dc_local = dc_val
+                    let res = dc_local.evaluate(mesh, frame, frame_dt, world)
+                    c.deforming = .Some(move dc_local)
+                    return res.1 >= skin
+                }
+                .None => {}
+            }
+            return pose.evaluate(shape, world).1 >= skin
+        }
+        .TriangleMesh(mesh) => {
+            if !c.bounds_ready {
+                let far = vec3_splat(std.f32.INFINITY)
+                let lo = far
+                let hi = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+                for v in mesh.vertices {
+                    lo = vec3_min(lo, v)
+                    hi = vec3_max(hi, v)
+                }
+                c.bounds_lo = lo
+                c.bounds_hi = hi
+                c.bounds_ready = true
+            }
+            let local = pose.local(world)
+            let lo_pad = [
+                c.bounds_lo[0] - skin,
+                c.bounds_lo[1] - skin,
+                c.bounds_lo[2] - skin,
+            ]
+            let hi_pad = [
+                c.bounds_hi[0] + skin,
+                c.bounds_hi[1] + skin,
+                c.bounds_hi[2] + skin,
+            ]
+            if vec3_cmplt_any(local, lo_pad) || vec3_cmpgt_any(local, hi_pad) {
+                return true
+            }
+            if c.mesh.is_none() {
+                let built = MeshClearance.new(mesh)
+                c.mesh = .Some(move built)
+            }
+            if c.mesh is .Some(mc) {
+                return mc.clear(local, skin)
+            }
+            true
+        }
+        _ => {
+            pose.evaluate(shape, world).1 >= skin
+        }
+    }
+}
+
+pub fn Clearance.evaluate_at(
+    mut c: Clearance,
+    shape: ColliderShape,
+    pose: ColliderPose,
+    frame: f64,
+    frame_dt: f32,
+    world: [f32; 3],
+) -> ([f32; 3], f32) {
+    match shape {
+        .DeformingMesh(mesh) => {
+            if !c.deforming_init {
+                c.deforming_init = true
+                c.deforming = DeformingClearance.new(mesh)
+            }
+            let cur = std.mem.replace(mut c.deforming, .None)
+            match cur {
+                .Some(dc_val) => {
+                    let dc_local = dc_val
+                    let res = dc_local.evaluate(mesh, frame, frame_dt, world)
+                    c.deforming = .Some(move dc_local)
+                    return res
+                }
+                .None => {}
+            }
+            pose.evaluate(shape, world)
+        }
+        _ => pose.evaluate(shape, world),
+    }
+}

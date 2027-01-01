@@ -1,0 +1,470 @@
+// CONTRACT: basin
+// WGSL source: crates/ba-fluid-gpu/shaders/basin.wgsl
+// Namespace: ba_fluid_gpu.k.basin
+//
+// Entry points (all workgroup_size = (128, 1, 1)):
+//   basin_excite   param_words = 16   shared = 0 bytes
+//   basin_reduce   param_words = 16   shared = 2048 bytes (shared_f32(512): sums[128] vec4)
+//   basin_mean     param_words = 16   shared = 2048 bytes (shared_f32(512): sums[128] vec4)
+//   basin_project  param_words = 16   shared = 0 bytes
+//   basin_normals  param_words = 16   shared = 0 bytes
+//
+// pr_params layout (16 words, exact Rust Params / WGSL BasinParams uniform, 64 bytes):
+//   word 0  : dims.x  = nx (u32)
+//   word 1  : dims.y  = ny (u32)
+//   word 2  : dims.z  = reduction blocks = ceil(nx*ny/128) (u32)
+//   word 3  : dims.w  = unused (u32)
+//   word 4  : grid.x  = XY origin X (f32 bits)
+//   word 5  : grid.y  = XY origin Y (f32 bits)
+//   word 6  : grid.z  = cell pitch X (f32 bits)
+//   word 7  : grid.w  = cell pitch Y (f32 bits)
+//   word 8  : shore.x = depth (f32 bits)
+//   word 9  : shore.y = bank width (f32 bits)
+//   word 10 : shore.z = collar world Z (f32 bits)
+//   word 11 : shore.w = head above collar (f32 bits)
+//   word 12 : phase.x = cos(alpha*pi/2) (f32 bits)
+//   word 13 : phase.y = sin(alpha*pi/2) (f32 bits)
+//   word 14 : phase.z = alpha (f32 bits)
+//   word 15 : phase.w = unused (f32 bits)
+//   All entries accept the same 16-word Params uniform. basin_mean only reads words 2 and 11.
+//
+// Buffer slots (fixed slot constants exported below; only referenced slots enter manifest):
+//   ro_f slots:
+//     slot 0 = SLOT_FIRST   = first    (array<vec4<f32>>, pure f32; word-addressed via load_at)
+//     slot 1 = SLOT_SECOND  = second   (array<vec4<f32>>, pure f32)
+//     slot 2 = SLOT_BED     = bed      (array<f32>, pure f32)
+//   rw_f slots:
+//     slot 0 = SLOT_FIELDS   = fields   (array<vec4<f32>>, pure f32)
+//     slot 1 = SLOT_PARTIALS = partials (array<vec4<f32>>, pure f32)
+//
+// Buffer slots ACTUALLY used per entry point:
+//   basin_excite : ro_f(0)=first, ro_f(1)=second, rw_f(0)=fields
+//   basin_reduce : ro_f(0)=first, ro_f(1)=second, ro_f(2)=bed, rw_f(0)=fields, rw_f(1)=partials
+//   basin_mean   : rw_f(1)=partials
+//   basin_project: ro_f(2)=bed, rw_f(0)=fields, rw_f(1)=partials
+//   basin_normals: rw_f(0)=fields
+//
+// Dispatch:
+//   Host dispatches 1D: basin_excite/reduce/project/normals with groups = dims.z
+//   (dispatch_workgroups(dims.z,1,1) or dispatch_1d(dims.z*128, 128)); the global
+//   invocation id is kc.flat_id(128u32) == gid.x for single-row dispatch.
+//   basin_mean is dispatched with 1 group (128 threads) and uses local_index() only.
+//   basin_reduce also uses local_index() as the shared-memory lane (0..127).
+//
+// Semantics: exact port of basin.wgsl (no overrides, no arrayLength, no num_workgroups).
+//   Reduction tree: sums[lane]=term; for stride=64,32,16,8,4,2,1:
+//   workgroupBarrier(); if lane<stride sums[lane]+=sums[lane+stride]; then
+//   workgroupBarrier(); result=sums[0]  (7 steps unrolled in Blood, barriers uniform).
+
+namespace ba_fluid_gpu.k.basin
+
+pub const PARAM_WORDS: u32 = 16u32
+
+pub const PARAM_DIMS_X: u32 = 0u32
+pub const PARAM_DIMS_Y: u32 = 1u32
+pub const PARAM_DIMS_BLOCKS: u32 = 2u32
+pub const PARAM_DIMS_W: u32 = 3u32
+pub const PARAM_GRID_X: u32 = 4u32
+pub const PARAM_GRID_Y: u32 = 5u32
+pub const PARAM_GRID_Z: u32 = 6u32
+pub const PARAM_GRID_W: u32 = 7u32
+pub const PARAM_SHORE_DEPTH: u32 = 8u32
+pub const PARAM_SHORE_BANK: u32 = 9u32
+pub const PARAM_SHORE_COLLAR: u32 = 10u32
+pub const PARAM_SHORE_LIFT: u32 = 11u32
+pub const PARAM_PHASE_COS: u32 = 12u32
+pub const PARAM_PHASE_SIN: u32 = 13u32
+pub const PARAM_PHASE_ALPHA: u32 = 14u32
+pub const PARAM_PHASE_W: u32 = 15u32
+
+pub const SLOT_FIRST: u32 = 0u32
+pub const SLOT_SECOND: u32 = 1u32
+pub const SLOT_BED: u32 = 2u32
+pub const SLOT_FIELDS: u32 = 0u32
+pub const SLOT_PARTIALS: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// Helper structs / functions (exact WGSL helpers)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Adj {
+    priv x: graphics.shaders.Uint
+    priv y: graphics.shaders.Uint
+    priv z: graphics.shaders.Uint
+    priv w: graphics.shaders.Uint
+}
+
+// binomial(d) = select(select(1., 4., abs(d) == 1), 6., d == 0)
+priv fn binomial(d: graphics.shaders.Int) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let one = ba_fluid_gpu.kc.f(1.0f32)
+    let four = ba_fluid_gpu.kc.f(4.0f32)
+    let six = ba_fluid_gpu.kc.f(6.0f32)
+    let inner = d.abs().eq(ba_fluid_gpu.kc.i(1i32)).select(four, one)
+    d.eq(ba_fluid_gpu.kc.i(0i32)).select(six, inner)
+}
+
+// taper(d) = smoothstep(0., p.shore.y, d)
+priv fn taper(d: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    ba_fluid_gpu.kc.smoothstep(
+        ba_fluid_gpu.kc.f(0.0f32),
+        ba_fluid_gpu.kc.pf(PARAM_SHORE_BANK),
+        d,
+    )
+}
+
+// adjacent(i): select(i-1,i,i%n==0), select(i+1,i,i%n==n-1),
+//              select(i-n,i,i<n), select(i+n,i,i+n>=n*ny)
+priv fn adjacent(i: graphics.shaders.Uint) -> Adj needs { graphics.shaders.Build } {
+    let nx = ba_fluid_gpu.kc.pu(PARAM_DIMS_X)
+    let ny = ba_fluid_gpu.kc.pu(PARAM_DIMS_Y)
+    let one = ba_fluid_gpu.kc.u(1u32)
+    let zero = ba_fluid_gpu.kc.u(0u32)
+    let n = nx.mul(ny)
+    let col = i.rem(nx)
+    let last_col = nx.sub(one)
+    let jx = col.eq(zero).select_uint(i, i.sub(one))
+    let jy = col.eq(last_col).select_uint(i, i.add(one))
+    let jz = i.lt(nx).select_uint(i, i.sub(nx))
+    let jw = i.add(nx).ge(n).select_uint(i, i.add(nx))
+    Adj { x: jx, y: jy, z: jz, w: jw }
+}
+
+// waves(i) = p.phase.x*first[i].xy + p.phase.y*second[i].xy
+priv fn waves(i: graphics.shaders.Uint) -> graphics.shaders.Vec2 needs { graphics.shaders.Build } {
+    let px = ba_fluid_gpu.kc.pf(PARAM_PHASE_COS)
+    let py = ba_fluid_gpu.kc.pf(PARAM_PHASE_SIN)
+    let a = ba_fluid_gpu.kc.ro_f_v4(SLOT_FIRST, i).xy()
+    let b = ba_fluid_gpu.kc.ro_f_v4(SLOT_SECOND, i).xy()
+    a.times(px).add(b.times(py))
+}
+
+// ---------------------------------------------------------------------------
+// Shared-memory reduction (exact port of reduce_block, 7 uniform barrier steps)
+// ---------------------------------------------------------------------------
+
+priv fn sh_load_v4(s: graphics.shaders.SharedF32, elem: graphics.shaders.Uint) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    let base = elem.mul(ba_fluid_gpu.kc.u(4u32))
+    let one = ba_fluid_gpu.kc.u(1u32)
+    let two = ba_fluid_gpu.kc.u(2u32)
+    let three = ba_fluid_gpu.kc.u(3u32)
+    graphics.shaders.vec4(
+        s.load(base),
+        s.load(base.add(one)),
+        s.load(base.add(two)),
+        s.load(base.add(three)),
+    )
+}
+
+priv fn sh_store_v4(s: graphics.shaders.SharedF32, elem: graphics.shaders.Uint, v: graphics.shaders.Vec4) needs { graphics.shaders.ComputeBuild } {
+    let base = elem.mul(ba_fluid_gpu.kc.u(4u32))
+    let one = ba_fluid_gpu.kc.u(1u32)
+    let two = ba_fluid_gpu.kc.u(2u32)
+    let three = ba_fluid_gpu.kc.u(3u32)
+    s.store(base, v.x)
+    s.store(base.add(one), v.y)
+    s.store(base.add(two), v.z)
+    s.store(base.add(three), v.w)
+}
+
+priv fn reduce_step(s: graphics.shaders.SharedF32, lane: graphics.shaders.Uint, stride_k: u32) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.workgroup_barrier()
+    let stride = ba_fluid_gpu.kc.u(stride_k)
+    graphics.shaders.begin_if(lane.lt(stride))
+        let cur = sh_load_v4(s, lane)
+        let other = sh_load_v4(s, lane.add(stride))
+        sh_store_v4(s, lane, cur.add(other))
+    graphics.shaders.end_if()
+}
+
+priv fn reduce_block(s: graphics.shaders.SharedF32, lane: graphics.shaders.Uint, value: graphics.shaders.Vec4) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    sh_store_v4(s, lane, value)
+    reduce_step(s, lane, 64u32)
+    reduce_step(s, lane, 32u32)
+    reduce_step(s, lane, 16u32)
+    reduce_step(s, lane, 8u32)
+    reduce_step(s, lane, 4u32)
+    reduce_step(s, lane, 2u32)
+    reduce_step(s, lane, 1u32)
+    graphics.shaders.workgroup_barrier()
+    sh_load_v4(s, ba_fluid_gpu.kc.u(0u32))
+}
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
+
+// basin_excite: forces, hydrostatic columns, live waves.
+pub fn basin_excite_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = ba_fluid_gpu.kc.flat_id(128u32)
+        let nx = ba_fluid_gpu.kc.pu(PARAM_DIMS_X)
+        let ny = ba_fluid_gpu.kc.pu(PARAM_DIMS_Y)
+        let zero = ba_fluid_gpu.kc.f(0.0f32)
+        let n = nx.mul(ny)
+        graphics.shaders.return_if(i.ge(n))
+        let second_i_x = ba_fluid_gpu.kc.ro_f_v4(SLOT_SECOND, i).x
+        graphics.shaders.return_if(second_i_x.le(zero))
+
+        let ix = i.rem(nx).to_int()
+        let iy = i.div(nx).to_int()
+        let nx_i = nx.to_int()
+        let ny_i = ny.to_int()
+        let kick = ba_fluid_gpu.kc.ro_f_v4(SLOT_FIRST, i).y
+        let delta = graphics.shaders.local_f32(zero)
+
+        let ky = graphics.shaders.begin_for(ba_fluid_gpu.kc.u(0u32), ba_fluid_gpu.kc.u(5u32), 5u32)
+            let dy = ky.to_int().sub(ba_fluid_gpu.kc.i(2i32))
+            let kx = graphics.shaders.begin_for(ba_fluid_gpu.kc.u(0u32), ba_fluid_gpu.kc.u(5u32), 5u32)
+                let dx = kx.to_int().sub(ba_fluid_gpu.kc.i(2i32))
+                let qx = ix.add(dx)
+                let qy = iy.add(dy)
+                let in_x = qx.ge(ba_fluid_gpu.kc.i(0i32)).and(qx.lt(nx_i))
+                let in_y = qy.ge(ba_fluid_gpu.kc.i(0i32)).and(qy.lt(ny_i))
+                graphics.shaders.begin_if(in_x.and(in_y))
+                    let j = qx.to_uint().add(nx.mul(qy.to_uint()))
+                    let second_j_x = ba_fluid_gpu.kc.ro_f_v4(SLOT_SECOND, j).x
+                    graphics.shaders.begin_if(second_j_x.gt(zero))
+                        let bx = binomial(dx)
+                        let by = binomial(dy)
+                        let first_j_y = ba_fluid_gpu.kc.ro_f_v4(SLOT_FIRST, j).y
+                        let term = bx.mul(by).mul(kick.sub(first_j_y))
+                        delta.set(delta.get().add(term))
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_for()
+        graphics.shaders.end_for()
+
+        let fields = graphics.shaders.rw_buffer_f32(SLOT_FIELDS)
+        let old = ba_fluid_gpu.kc.rw_f_load_v4(fields, i)
+        let ox: graphics.shaders.Scalar = old.x
+        let oy: graphics.shaders.Scalar = old.y
+        let oz: graphics.shaders.Scalar = old.z
+        let ow: graphics.shaders.Scalar = old.w
+        let new_y = oy.add(delta.get().mul(ba_fluid_gpu.kc.f(1.0f32 / 256.0f32)))
+        let out_v = graphics.shaders.Vec4 { x: ox, y: new_y, z: oz, w: ow }
+        ba_fluid_gpu.kc.rw_f_store_v4(fields, i, out_v)
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "basin.basin_excite")?
+    }
+}
+
+pub fn basin_reduce_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = ba_fluid_gpu.kc.flat_id(128u32)
+        let lane = graphics.shaders.local_index()
+        let nx = ba_fluid_gpu.kc.pu(PARAM_DIMS_X)
+        let ny = ba_fluid_gpu.kc.pu(PARAM_DIMS_Y)
+        let zero = ba_fluid_gpu.kc.f(0.0f32)
+        let n = nx.mul(ny)
+        let sums = graphics.shaders.shared_f32(512u32)
+        let fields = graphics.shaders.rw_buffer_f32(SLOT_FIELDS)
+        let partials = graphics.shaders.rw_buffer_f32(SLOT_PARTIALS)
+        let term = ba_fluid_gpu.kc.lv4(graphics.shaders.vec4(zero, zero, zero, zero))
+
+        graphics.shaders.begin_if(i.lt(n))
+            let bed_i = graphics.shaders.load_at(SLOT_BED, i)
+            let shore_x = ba_fluid_gpu.kc.pf(PARAM_SHORE_DEPTH)
+            let shore_y = ba_fluid_gpu.kc.pf(PARAM_SHORE_BANK)
+            let shore_w = ba_fluid_gpu.kc.pf(PARAM_SHORE_LIFT)
+            let d = shore_x.sub(bed_i).mul(shore_y.div(shore_x))
+            let weight = taper(d)
+            let bounded = ba_fluid_gpu.kc.lv2(graphics.shaders.vec2(zero, zero))
+            let foam = graphics.shaders.local_f32(zero)
+
+            graphics.shaders.begin_if(weight.gt(zero))
+                let j = adjacent(i)
+                let w_i = waves(i)
+                let w_sum = waves(j.x).add(waves(j.y)).add(waves(j.z)).add(waves(j.w))
+                let q = w_i.times(ba_fluid_gpu.kc.f(0.5f32)).add(w_sum.times(ba_fluid_gpu.kc.f(0.125f32)))
+                let a = q.x.div(shore_w)
+                let s = ba_fluid_gpu.kc.f(1.0f32).add(a.mul(a)).rsqrt()
+                let s3 = s.mul(s).mul(s)
+                let bounded_new = q.mul(graphics.shaders.vec2(s, s3))
+                bounded.set(bounded_new)
+                let fz = ba_fluid_gpu.kc.ro_f_v4(SLOT_FIRST, i).z
+                let sz = ba_fluid_gpu.kc.ro_f_v4(SLOT_SECOND, i).z
+                let alpha = ba_fluid_gpu.kc.pf(PARAM_PHASE_ALPHA)
+                let mixed = fz.mul(ba_fluid_gpu.kc.f(1.0f32).sub(alpha)).add(sz.mul(alpha))
+                foam.set(weight.mul(mixed))
+                term.set(graphics.shaders.vec4(
+                    weight.mul(bounded_new.x),
+                    weight.mul(bounded_new.y),
+                    weight,
+                    zero,
+                ))
+            graphics.shaders.end_if()
+
+            let bv = bounded.get()
+            let fv = foam.get()
+            let out_v = graphics.shaders.vec4(bv.x, bv.y, fv, d)
+            ba_fluid_gpu.kc.rw_f_store_v4(fields, n.add(i), out_v)
+        graphics.shaders.end_if()
+
+        let total = reduce_block(sums, lane, term.get())
+        graphics.shaders.begin_if(lane.eq(ba_fluid_gpu.kc.u(0u32)))
+            ba_fluid_gpu.kc.rw_f_store_v4(partials, i.div(ba_fluid_gpu.kc.u(128u32)), total)
+        graphics.shaders.end_if()
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "basin.basin_reduce")?
+    }
+}
+
+pub fn basin_mean_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let lane = graphics.shaders.local_index()
+        let zero = ba_fluid_gpu.kc.f(0.0f32)
+        let sums = graphics.shaders.shared_f32(512u32)
+        let partials = graphics.shaders.rw_buffer_f32(SLOT_PARTIALS)
+        let dz = ba_fluid_gpu.kc.pu(PARAM_DIMS_BLOCKS)
+        let term = ba_fluid_gpu.kc.lv4(graphics.shaders.vec4(zero, zero, zero, zero))
+        let idx = graphics.shaders.local_u32(lane)
+
+        graphics.shaders.begin_compute_loop(0xffffffffu32)
+            graphics.shaders.break_if(idx.get().ge(dz))
+            let pv = ba_fluid_gpu.kc.rw_f_load_v4(partials, idx.get())
+            term.set(term.get().add(pv))
+            idx.set(idx.get().add(ba_fluid_gpu.kc.u(128u32)))
+        graphics.shaders.end_compute_loop()
+
+        let total = reduce_block(sums, lane, term.get())
+        graphics.shaders.begin_if(lane.eq(ba_fluid_gpu.kc.u(0u32)))
+            let shore_w = ba_fluid_gpu.kc.pf(PARAM_SHORE_LIFT)
+            let denom_z = total.z.max(ba_fluid_gpu.kc.f(1.0e-12f32))
+            let mean = total.xy().div(graphics.shaders.splat2(denom_z))
+            let denom = shore_w.add(mean.x.abs())
+            let scale = shore_w.div(denom)
+            let rate = scale.neg().mul(mean.x.sign()).mul(mean.y).div(denom)
+            let out_v = graphics.shaders.vec4(mean.x, mean.y, scale, rate)
+            ba_fluid_gpu.kc.rw_f_store_v4(partials, ba_fluid_gpu.kc.u(0u32), out_v)
+        graphics.shaders.end_if()
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "basin.basin_mean")?
+    }
+}
+
+pub fn basin_project_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = ba_fluid_gpu.kc.flat_id(128u32)
+        let nx = ba_fluid_gpu.kc.pu(PARAM_DIMS_X)
+        let ny = ba_fluid_gpu.kc.pu(PARAM_DIMS_Y)
+        let zero = ba_fluid_gpu.kc.f(0.0f32)
+        let n = nx.mul(ny)
+        graphics.shaders.return_if(i.ge(n))
+
+        let fields = graphics.shaders.rw_buffer_f32(SLOT_FIELDS)
+        let partials = graphics.shaders.rw_buffer_f32(SLOT_PARTIALS)
+        let q = ba_fluid_gpu.kc.rw_f_load_v4(fields, n.add(i))
+        let weight = taper(q.w)
+        let stats = ba_fluid_gpu.kc.rw_f_load_v4(partials, ba_fluid_gpu.kc.u(0u32))
+        let centered = q.xy().sub(stats.xy())
+        let eta = weight.mul(stats.z).mul(centered.x)
+        let rate = weight.mul(stats.z.mul(centered.y).add(stats.w.mul(centered.x)))
+        let shore_x = ba_fluid_gpu.kc.pf(PARAM_SHORE_DEPTH)
+        let shore_z = ba_fluid_gpu.kc.pf(PARAM_SHORE_COLLAR)
+        let shore_w = ba_fluid_gpu.kc.pf(PARAM_SHORE_LIFT)
+        let bed_i = graphics.shaders.load_at(SLOT_BED, i)
+        let depth = zero.max(shore_x.sub(bed_i))
+        let head = shore_z.add(weight.mul(shore_w))
+
+        let bulk = graphics.shaders.vec4(depth, zero, zero, head.sub(depth))
+        ba_fluid_gpu.kc.rw_f_store_v4(fields, i, bulk)
+        let qz: graphics.shaders.Scalar = q.z
+        let qw: graphics.shaders.Scalar = q.w
+        let wave_v = graphics.shaders.Vec4 { x: eta, y: rate, z: qz, w: qw }
+        ba_fluid_gpu.kc.rw_f_store_v4(fields, n.add(i), wave_v)
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "basin.basin_project")?
+    }
+}
+
+pub fn basin_normals_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = ba_fluid_gpu.kc.flat_id(128u32)
+        let nx = ba_fluid_gpu.kc.pu(PARAM_DIMS_X)
+        let ny = ba_fluid_gpu.kc.pu(PARAM_DIMS_Y)
+        let n = nx.mul(ny)
+        graphics.shaders.return_if(i.ge(n))
+
+        let j = adjacent(i)
+        let fields = graphics.shaders.rw_buffer_f32(SLOT_FIELDS)
+        let w4 = ba_fluid_gpu.kc.u(4u32)
+        let ex = fields.load(n.add(j.x).mul(w4))
+        let ey = fields.load(n.add(j.y).mul(w4))
+        let ez = fields.load(n.add(j.z).mul(w4))
+        let ew = fields.load(n.add(j.w).mul(w4))
+        let grid_z = ba_fluid_gpu.kc.pf(PARAM_GRID_Z)
+        let grid_w = ba_fluid_gpu.kc.pf(PARAM_GRID_W)
+        let two = ba_fluid_gpu.kc.f(2.0f32)
+        let denom = graphics.shaders.vec2(two.mul(grid_z), two.mul(grid_w))
+        let diff = graphics.shaders.vec2(ey.sub(ex), ew.sub(ez))
+        let grad = diff.div(denom)
+        let normal = ba_fluid_gpu.kc.norm3(graphics.shaders.vec(
+            grad.x.neg(),
+            grad.y.neg(),
+            ba_fluid_gpu.kc.f(1.0f32),
+        ))
+        let old = ba_fluid_gpu.kc.rw_f_load_v4(fields, i)
+        let ox: graphics.shaders.Scalar = old.x
+        let ow: graphics.shaders.Scalar = old.w
+        let nx_v: graphics.shaders.Scalar = normal.x
+        let ny_v: graphics.shaders.Scalar = normal.y
+        let out_v = graphics.shaders.Vec4 { x: ox, y: nx_v, z: ny_v, w: ow }
+        ba_fluid_gpu.kc.rw_f_store_v4(fields, i, out_v)
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "basin.basin_normals")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public registry interface
+// ---------------------------------------------------------------------------
+
+pub fn kernel_names() -> Vec<str> {
+    let names: Vec<str> = []
+    names.push("basin_excite")
+    names.push("basin_reduce")
+    names.push("basin_mean")
+    names.push("basin_project")
+    names.push("basin_normals")
+    move names
+}
+
+pub fn build(name: str) -> Option<ba_fluid_gpu.KernelSpec> fails { ba_fluid_gpu.FluidError } {
+    if name == "basin_excite" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "basin",
+            name: "basin_excite",
+            param_words: PARAM_WORDS,
+            program: basin_excite_program()?,
+        })
+    }
+    if name == "basin_reduce" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "basin",
+            name: "basin_reduce",
+            param_words: PARAM_WORDS,
+            program: basin_reduce_program()?,
+        })
+    }
+    if name == "basin_mean" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "basin",
+            name: "basin_mean",
+            param_words: PARAM_WORDS,
+            program: basin_mean_program()?,
+        })
+    }
+    if name == "basin_project" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "basin",
+            name: "basin_project",
+            param_words: PARAM_WORDS,
+            program: basin_project_program()?,
+        })
+    }
+    if name == "basin_normals" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "basin",
+            name: "basin_normals",
+            param_words: PARAM_WORDS,
+            program: basin_normals_program()?,
+        })
+    }
+    .None
+}

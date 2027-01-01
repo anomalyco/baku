@@ -1,0 +1,1583 @@
+namespace ba_fluid_gpu.recipe
+
+// Liquid presets are data, not solver modes. Choose one complete starting
+// recipe, then patch only the requested leaves. All callers hand the same
+// raw values to the physics pipeline and the material builder.
+
+pub const PHYSICAL_FIELDS: [str; 30] = [
+    "rest_density",
+    "bulk_modulus",
+    "viscosity",
+    "viscosity_zero",
+    "viscosity_inf",
+    "relaxation_s",
+    "shear_thinning_index",
+    "yield_stress",
+    "extensional_relaxation_s",
+    "extensional_modulus_pa",
+    "surface_tension",
+    "flip_ratio",
+    "pressure_iters",
+    "sor_omega",
+    "viscosity_iters",
+    "max_particles",
+    "narrow_band",
+    "surface_particles_per_cell",
+    "enable_morton_sort",
+    "mixing_rate",
+    "metered_inlet",
+    "lip_inlet",
+    "v6",
+    "sparse",
+    "whitewater",
+    "adhesion",
+    "foam",
+    "meshing",
+    "physics",
+    "optics",
+]
+
+pub const OPTICAL_FIELDS: [str; 32] = [
+    "ior",
+    "metallic",
+    "roughness",
+    "specular",
+    "subsurface",
+    "clear_fraction",
+    "clear_tint",
+    "clear_ior",
+    "subsurface_radius",
+    "subsurface_scale_m",
+    "subsurface_anisotropy",
+    "coat_ior",
+    "coat_tint",
+    "coat_ripple_scale",
+    "coat_ripple_strength",
+    "heterogeneity_strength",
+    "heterogeneity_scale_m",
+    "color_deep",
+    "color_thin",
+    "base_color",
+    "transmission_weight",
+    "coat_weight",
+    "coat_roughness",
+    "volume_absorption_color",
+    "volume_absorption_density",
+    "volume_scatter_color",
+    "volume_scatter_density",
+    "volume_anisotropy",
+    "micro_ripple_scale",
+    "micro_ripple_strength",
+    "foam_strength",
+    "absorption",
+]
+
+@derive(Eq, Show)
+pub struct LiquidRecipe {
+    pub physics: ba_fluid_gpu.config.LiquidConfig
+    pub meshing: ba_fluid_gpu.config.MeshingConfig
+    pub optics: ba_fluid_gpu.materials.BeerLambertLiquidShader
+}
+
+priv struct JsonMap {
+    keys: Vec<str>
+    values: Vec<std.json.Value>
+}
+
+pub fn all_presets() -> [ba_fluid_gpu.config.LiquidPreset; 10] {
+    [
+        ba_fluid_gpu.config.LiquidPreset.Water,
+        ba_fluid_gpu.config.LiquidPreset.ArterialBlood,
+        ba_fluid_gpu.config.LiquidPreset.ThickBlood,
+        ba_fluid_gpu.config.LiquidPreset.Slime,
+        ba_fluid_gpu.config.LiquidPreset.Ooze,
+        ba_fluid_gpu.config.LiquidPreset.Honey,
+        ba_fluid_gpu.config.LiquidPreset.Oil,
+        ba_fluid_gpu.config.LiquidPreset.Milk,
+        ba_fluid_gpu.config.LiquidPreset.Mercury,
+        ba_fluid_gpu.config.LiquidPreset.Custom,
+    ]
+}
+
+pub fn preset_aliases(p: ba_fluid_gpu.config.LiquidPreset) -> Vec<str> {
+    let out = Vec.new<str>()
+    match p {
+        .ArterialBlood => { out.push("arterial_blood") }
+        .Ooze => { out.push("ooze") }
+        _ => {}
+    }
+    out
+}
+
+pub fn preset_canonical_name(p: ba_fluid_gpu.config.LiquidPreset) -> str {
+    match p {
+        .Water => "water"
+        .ArterialBlood => "blood"
+        .ThickBlood => "thick_blood"
+        .Slime => "slime"
+        .Ooze => "goo"
+        .Honey => "honey"
+        .Oil => "oil"
+        .Milk => "milk"
+        .Mercury => "mercury"
+        .Custom => "custom"
+    }
+}
+
+pub fn normalize_preset_name(name: str) -> str {
+    let lower = std.text.ascii_lower_str(name.trim())
+    let a = std.text.replace(lower, " ", "")
+    let b = std.text.replace(a, "_", "")
+    std.text.replace(b, "-", "")
+}
+
+pub fn parse_preset(name: str) -> Option<ba_fluid_gpu.config.LiquidPreset> {
+    let norm = normalize_preset_name(name)
+    if norm == "blood" || norm == "arterialblood" {
+        return Option<ba_fluid_gpu.config.LiquidPreset>.Some(ba_fluid_gpu.config.LiquidPreset.ArterialBlood)
+    }
+    if norm == "thickblood" {
+        return Option<ba_fluid_gpu.config.LiquidPreset>.Some(ba_fluid_gpu.config.LiquidPreset.ThickBlood)
+    }
+    if norm == "water" {
+        return Option<ba_fluid_gpu.config.LiquidPreset>.Some(ba_fluid_gpu.config.LiquidPreset.Water)
+    }
+    if norm == "goo" || norm == "ooze" {
+        return Option<ba_fluid_gpu.config.LiquidPreset>.Some(ba_fluid_gpu.config.LiquidPreset.Ooze)
+    }
+    if norm == "slime" {
+        return Option<ba_fluid_gpu.config.LiquidPreset>.Some(ba_fluid_gpu.config.LiquidPreset.Slime)
+    }
+    if norm == "honey" {
+        return Option<ba_fluid_gpu.config.LiquidPreset>.Some(ba_fluid_gpu.config.LiquidPreset.Honey)
+    }
+    if norm == "oil" {
+        return Option<ba_fluid_gpu.config.LiquidPreset>.Some(ba_fluid_gpu.config.LiquidPreset.Oil)
+    }
+    if norm == "milk" {
+        return Option<ba_fluid_gpu.config.LiquidPreset>.Some(ba_fluid_gpu.config.LiquidPreset.Milk)
+    }
+    if norm == "mercury" {
+        return Option<ba_fluid_gpu.config.LiquidPreset>.Some(ba_fluid_gpu.config.LiquidPreset.Mercury)
+    }
+    if norm == "custom" {
+        return Option<ba_fluid_gpu.config.LiquidPreset>.Some(ba_fluid_gpu.config.LiquidPreset.Custom)
+    }
+    Option<ba_fluid_gpu.config.LiquidPreset>.None
+}
+
+pub fn is_physical_field(k: str) -> bool {
+    let i: u64 = 0u64
+    while i < PHYSICAL_FIELDS.len() {
+        if PHYSICAL_FIELDS[i] == k {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn is_optical_field(k: str) -> bool {
+    let i: u64 = 0u64
+    while i < OPTICAL_FIELDS.len() {
+        if OPTICAL_FIELDS[i] == k {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn LiquidRecipe.is_field(k: str) -> bool {
+    is_physical_field(k) || is_optical_field(k)
+}
+
+// ---------------------------------------------------------------------------
+// Small JSON helpers built on std.json.Value
+// ---------------------------------------------------------------------------
+
+priv fn invalid(reason: str) -> ba_fluid_gpu.FluidError {
+    ba_fluid_gpu.err_config(reason)
+}
+
+priv fn jm_has(m: JsonMap, key: str) -> bool {
+    let i: u64 = 0u64
+    while i < m.keys.len() {
+        if m.keys[i] == key {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn jm_set(mut m: JsonMap, key: str, v: std.json.Value) {
+    let i: u64 = 0u64
+    while i < m.keys.len() {
+        if m.keys[i] == key {
+            m.values[i] = v.clone()
+            return
+        }
+        i = i + 1u64
+    }
+    m.keys.push(key.clone())
+    m.values.push(v.clone())
+}
+
+priv fn jm_insert_new(mut m: JsonMap, key: str, v: std.json.Value) -> bool {
+    if jm_has(m, key) {
+        return false
+    }
+    m.keys.push(key.clone())
+    m.values.push(v.clone())
+    true
+}
+
+priv fn jm_remove(mut m: JsonMap, key: str) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = Option<std.json.Value>.None
+    let nk = Vec.new<str>()
+    let nv = Vec.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < m.keys.len() {
+        if m.keys[i] == key {
+            found = Option<std.json.Value>.Some(m.values[i].clone())
+        } else {
+            nk.push(m.keys[i].clone())
+            nv.push(m.values[i].clone())
+        }
+        i = i + 1u64
+    }
+    m.keys = nk
+    m.values = nv
+    found
+}
+
+priv fn jm_len(m: JsonMap) -> u64 {
+    m.keys.len()
+}
+
+priv fn jm_to_value(m: JsonMap) -> std.json.Value {
+    let o = std.json.object()
+    let i: u64 = 0u64
+    while i < m.keys.len() {
+        o.push(m.keys[i].clone(), m.values[i].clone())
+        i = i + 1u64
+    }
+    o.finish()
+}
+
+priv fn value_to_jm(v: std.json.Value, key: str) -> JsonMap fails { ba_fluid_gpu.FluidError } {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let m = JsonMap { keys: Vec.new<str>(), values: Vec.new<std.json.Value>() }
+            let n = keys.len()
+            let i: u64 = 0u64
+            while i < n {
+                jm_set(mut m, keys[i].clone(), values[i].clone())
+                i = i + 1u64
+            }
+            m
+        }
+        _ => fail invalid("$key must be an object")
+    }
+}
+
+priv fn jv_f32(x: f32) -> std.json.Value {
+    std.json.Value.from_f64(x.to_f64())
+}
+
+priv fn jv_f64(x: f64) -> std.json.Value {
+    std.json.Value.from_f64(x)
+}
+
+priv fn jv_u64(x: u64) -> std.json.Value {
+    std.json.Value.from_u64(x)
+}
+
+priv fn jv_bool(x: bool) -> std.json.Value {
+    std.json.Value.Bool { value: x }
+}
+
+priv fn jv_str(x: str) -> std.json.Value {
+    std.json.Value.Str { value: x.clone() }
+}
+
+priv fn jv_f32x3(xs: [f32; 3]) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < 3u64 {
+        std.buf.push(mut items, jv_f32(xs[i]))
+        i = i + 1u64
+    }
+    std.json.Value.List { items: items }
+}
+
+priv fn jv_f32x4(xs: [f32; 4]) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < 4u64 {
+        std.buf.push(mut items, jv_f32(xs[i]))
+        i = i + 1u64
+    }
+    std.json.Value.List { items: items }
+}
+
+priv fn dec_f32(v: std.json.Value, key: str) -> f32 fails { ba_fluid_gpu.FluidError } {
+    match v.as_f64() {
+        .Some(x) => x.to_f32()
+        .None => fail invalid("invalid $key: expected number")
+    }
+}
+
+priv fn dec_u32(v: std.json.Value, key: str) -> u32 fails { ba_fluid_gpu.FluidError } {
+    match v.as_u64() {
+        .Some(n) => {
+            if n > 4294967295u64 {
+                fail invalid("invalid $key: expected unsigned 32-bit integer")
+            }
+            n.to_u32()
+        }
+        .None => fail invalid("invalid $key: expected unsigned integer")
+    }
+}
+
+priv fn dec_u64(v: std.json.Value, key: str) -> u64 fails { ba_fluid_gpu.FluidError } {
+    match v.as_u64() {
+        .Some(n) => n
+        .None => fail invalid("invalid $key: expected unsigned integer")
+    }
+}
+
+priv fn dec_bool(v: std.json.Value, key: str) -> bool fails { ba_fluid_gpu.FluidError } {
+    match v.as_bool() {
+        .Some(b) => b
+        .None => fail invalid("invalid $key: expected boolean")
+    }
+}
+
+priv fn dec_str(v: std.json.Value, key: str) -> str fails { ba_fluid_gpu.FluidError } {
+    match v.as_str() {
+        .Some(s) => s
+        .None => fail invalid("invalid $key: expected string")
+    }
+}
+
+priv fn dec_opt_f32(v: std.json.Value, key: str) -> Option<f32> fails { ba_fluid_gpu.FluidError } {
+    match v {
+        std.json.Value.Null => Option<f32>.None
+        _ => Option<f32>.Some(dec_f32(v, key)?)
+    }
+}
+
+priv fn dec_opt_bool(v: std.json.Value, key: str) -> Option<bool> fails { ba_fluid_gpu.FluidError } {
+    match v {
+        std.json.Value.Null => Option<bool>.None
+        _ => Option<bool>.Some(dec_bool(v, key)?)
+    }
+}
+
+priv fn dec_f32x3(v: std.json.Value, key: str) -> [f32; 3] fails { ba_fluid_gpu.FluidError } {
+    match v {
+        std.json.Value.List { items } => {
+            if items.len() != 3u64 {
+                fail invalid("invalid $key: expected 3 numbers")
+            }
+            let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            let i: u64 = 0u64
+            while i < 3u64 {
+                let item = items[i].clone()
+                out[i] = dec_f32(item, key)?
+                i = i + 1u64
+            }
+            out
+        }
+        _ => fail invalid("invalid $key: expected array of 3 numbers")
+    }
+}
+
+priv fn dec_f32x4(v: std.json.Value, key: str) -> [f32; 4] fails { ba_fluid_gpu.FluidError } {
+    match v {
+        std.json.Value.List { items } => {
+            if items.len() != 4u64 {
+                fail invalid("invalid $key: expected 4 numbers")
+            }
+            let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            let i: u64 = 0u64
+            while i < 4u64 {
+                let item = items[i].clone()
+                out[i] = dec_f32(item, key)?
+                i = i + 1u64
+            }
+            out
+        }
+        _ => fail invalid("invalid $key: expected array of 4 numbers")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Defaults matching config.rs / recipe.rs
+// ---------------------------------------------------------------------------
+
+priv fn default_adhesion() -> ba_fluid_gpu.config.AdhesionConfig {
+    ba_fluid_gpu.config.AdhesionConfig {
+        enabled: true,
+        strength: 18.0f32,
+        contact_angle_deg: 28.0f32,
+        wall_friction: 0.85f32,
+        kinetic_friction_ratio: 0.7f32,
+        yield_stress: 4.5f32,
+        detach_velocity: 1.4f32,
+        rivulet_anisotropy: 0.38f32,
+        band_voxels: 2.5f32,
+        pin_noise: 0.25f32,
+    }
+}
+
+priv fn default_foam() -> ba_fluid_gpu.config.FoamConfig {
+    ba_fluid_gpu.config.FoamConfig {
+        enabled: true,
+        tint: [0.93f32, 0.96f32, 0.98f32],
+        trapped_air_rate: 18.0f32,
+        nucleation_rate: 0.0f32,
+        crest_threshold: 0.3f32,
+        edge_affinity: 1.5f32,
+        edge_shear_threshold: 0.4f32,
+        vorticity_threshold: 30.0f32,
+        clumping: 0.55f32,
+        dissolve_rate_s: 0.8f32,
+        bubble_radius_mm: 0.6f32,
+    }
+}
+
+priv fn default_air_shear() -> ba_fluid_gpu.config.AirShearConfig {
+    ba_fluid_gpu.config.AirShearConfig {
+        rate: 60.0f32,
+        weber: 40.0f32,
+        eject: 0.12f32,
+    }
+}
+
+priv fn default_whitewater() -> ba_fluid_gpu.config.WhitewaterConfig {
+    ba_fluid_gpu.config.WhitewaterConfig {
+        enabled: true,
+        max_particles: 100000u32,
+        velocity_threshold: 2.5f32,
+        crest_threshold: 0.35f32,
+        air_drag: 0.45f32,
+        lifetime_s: 1.5f32,
+        radius_min_m: 0.00009f32,
+        radius_max_m: 0.0011f32,
+        air_shear: Option<ba_fluid_gpu.config.AirShearConfig>.None,
+    }
+}
+
+priv fn default_sparse() -> ba_fluid_gpu.config.SparseGridConfig {
+    ba_fluid_gpu.config.SparseGridConfig {
+        enabled: false,
+        ghost_bricks: 1u32,
+        sleep_frames: 0u32,
+        sleep_speed_mps: 0.02f32,
+        host_paging: true,
+        vram_target_bytes: 0u64,
+    }
+}
+
+priv fn sparse_is_default(s: ba_fluid_gpu.config.SparseGridConfig) -> bool {
+    !s.enabled
+        && s.ghost_bricks == 1u32
+        && s.sleep_frames == 0u32
+        && s.sleep_speed_mps == 0.02f32
+        && s.host_paging
+        && s.vram_target_bytes == 0u64
+}
+
+priv fn default_meshing() -> ba_fluid_gpu.config.MeshingConfig {
+    ba_fluid_gpu.config.MeshingConfig {
+        surface_scale: 2u32,
+        enabled: true,
+        anisotropic: true,
+        anisotropic_kr: 3.0f32,
+        particle_radius_voxels: 1.65f32,
+        iso_level: 0.48f32,
+        sdf_smoothing_iters: 3u32,
+        closing_iters: 0u32,
+        cull_interior_cavities: false,
+        fragment_droplets: true,
+        fragment_shape_n: 5.0f32,
+        fragment_mean_radius_ratio: 0.62f32,
+        fragment_min_radius_m: 0.00005f32,
+        fragment_cv_tol: 0.05f32,
+        taubin_iters: 2u32,
+        simplify_error_voxels: 0.0f32,
+        max_vertices: 3000000u32,
+        max_triangles: 6000000u32,
+        smooth_normals: true,
+    }
+}
+
+priv fn default_optics() -> ba_fluid_gpu.materials.BeerLambertLiquidShader {
+    let base = ba_fluid_gpu.materials.liquid_material_preset(ba_fluid_gpu.config.LiquidPreset.ArterialBlood)
+    base.clear_fraction = 1.0f32
+    base.clear_tint = [1.0f32, 1.0f32, 1.0f32]
+    base.clear_ior = Option<f32>.None
+    base.subsurface_radius = [1.0f32, 0.76f32, 0.49f32]
+    base.subsurface_scale_m = 0.001f32
+    base.subsurface_anisotropy = 0.0f32
+    base.coat_ior = 1.45f32
+    base.coat_tint = [1.0f32, 1.0f32, 1.0f32]
+    base.coat_ripple_scale = 0.012f32
+    base.coat_ripple_strength = 0.0f32
+    base.heterogeneity_strength = 0.0f32
+    base.heterogeneity_scale_m = 0.05f32
+    base.color_deep = [0.0f32, 0.0f32, 0.0f32]
+    base.color_thin = [1.0f32, 1.0f32, 1.0f32]
+    base
+}
+
+// ---------------------------------------------------------------------------
+// Config -> JSON object map serializers (mirroring serde skip rules)
+// ---------------------------------------------------------------------------
+
+priv fn adhesion_to_jm(a: ba_fluid_gpu.config.AdhesionConfig) -> JsonMap {
+    let m = JsonMap { keys: Vec.new<str>(), values: Vec.new<std.json.Value>() }
+    jm_set(mut m, "enabled", jv_bool(a.enabled))
+    jm_set(mut m, "strength", jv_f32(a.strength))
+    jm_set(mut m, "contact_angle_deg", jv_f32(a.contact_angle_deg))
+    jm_set(mut m, "wall_friction", jv_f32(a.wall_friction))
+    jm_set(mut m, "kinetic_friction_ratio", jv_f32(a.kinetic_friction_ratio))
+    jm_set(mut m, "yield_stress", jv_f32(a.yield_stress))
+    jm_set(mut m, "detach_velocity", jv_f32(a.detach_velocity))
+    jm_set(mut m, "rivulet_anisotropy", jv_f32(a.rivulet_anisotropy))
+    jm_set(mut m, "band_voxels", jv_f32(a.band_voxels))
+    jm_set(mut m, "pin_noise", jv_f32(a.pin_noise))
+    m
+}
+
+priv fn foam_to_jm(f: ba_fluid_gpu.config.FoamConfig) -> JsonMap {
+    let m = JsonMap { keys: Vec.new<str>(), values: Vec.new<std.json.Value>() }
+    jm_set(mut m, "enabled", jv_bool(f.enabled))
+    jm_set(mut m, "tint", jv_f32x3(f.tint))
+    jm_set(mut m, "trapped_air_rate", jv_f32(f.trapped_air_rate))
+    if f.nucleation_rate != 0.0f32 {
+        jm_set(mut m, "nucleation_rate", jv_f32(f.nucleation_rate))
+    }
+    jm_set(mut m, "crest_threshold", jv_f32(f.crest_threshold))
+    jm_set(mut m, "edge_affinity", jv_f32(f.edge_affinity))
+    jm_set(mut m, "edge_shear_threshold", jv_f32(f.edge_shear_threshold))
+    jm_set(mut m, "vorticity_threshold", jv_f32(f.vorticity_threshold))
+    jm_set(mut m, "clumping", jv_f32(f.clumping))
+    jm_set(mut m, "dissolve_rate_s", jv_f32(f.dissolve_rate_s))
+    jm_set(mut m, "bubble_radius_mm", jv_f32(f.bubble_radius_mm))
+    m
+}
+
+priv fn air_shear_to_jm(a: ba_fluid_gpu.config.AirShearConfig) -> JsonMap {
+    let m = JsonMap { keys: Vec.new<str>(), values: Vec.new<std.json.Value>() }
+    jm_set(mut m, "rate", jv_f32(a.rate))
+    jm_set(mut m, "weber", jv_f32(a.weber))
+    jm_set(mut m, "eject", jv_f32(a.eject))
+    m
+}
+
+priv fn whitewater_to_jm(w: ba_fluid_gpu.config.WhitewaterConfig) -> JsonMap {
+    let m = JsonMap { keys: Vec.new<str>(), values: Vec.new<std.json.Value>() }
+    jm_set(mut m, "enabled", jv_bool(w.enabled))
+    jm_set(mut m, "max_particles", jv_u64(w.max_particles.to_u64()))
+    jm_set(mut m, "velocity_threshold", jv_f32(w.velocity_threshold))
+    jm_set(mut m, "crest_threshold", jv_f32(w.crest_threshold))
+    jm_set(mut m, "air_drag", jv_f32(w.air_drag))
+    jm_set(mut m, "lifetime_s", jv_f32(w.lifetime_s))
+    jm_set(mut m, "radius_min_m", jv_f32(w.radius_min_m))
+    jm_set(mut m, "radius_max_m", jv_f32(w.radius_max_m))
+    match w.air_shear {
+        .Some(s) => { jm_set(mut m, "air_shear", jm_to_value(air_shear_to_jm(s))) }
+        .None => {}
+    }
+    m
+}
+
+priv fn sparse_to_jm(s: ba_fluid_gpu.config.SparseGridConfig) -> JsonMap {
+    let m = JsonMap { keys: Vec.new<str>(), values: Vec.new<std.json.Value>() }
+    jm_set(mut m, "enabled", jv_bool(s.enabled))
+    jm_set(mut m, "ghost_bricks", jv_u64(s.ghost_bricks.to_u64()))
+    jm_set(mut m, "sleep_frames", jv_u64(s.sleep_frames.to_u64()))
+    jm_set(mut m, "sleep_speed_mps", jv_f32(s.sleep_speed_mps))
+    jm_set(mut m, "host_paging", jv_bool(s.host_paging))
+    jm_set(mut m, "vram_target_bytes", jv_u64(s.vram_target_bytes))
+    m
+}
+
+priv fn meshing_to_jm(c: ba_fluid_gpu.config.MeshingConfig) -> JsonMap {
+    let m = JsonMap { keys: Vec.new<str>(), values: Vec.new<std.json.Value>() }
+    jm_set(mut m, "surface_scale", jv_u64(c.surface_scale.to_u64()))
+    jm_set(mut m, "enabled", jv_bool(c.enabled))
+    jm_set(mut m, "anisotropic", jv_bool(c.anisotropic))
+    jm_set(mut m, "anisotropic_kr", jv_f32(c.anisotropic_kr))
+    jm_set(mut m, "particle_radius_voxels", jv_f32(c.particle_radius_voxels))
+    jm_set(mut m, "iso_level", jv_f32(c.iso_level))
+    jm_set(mut m, "sdf_smoothing_iters", jv_u64(c.sdf_smoothing_iters.to_u64()))
+    if c.closing_iters != 0u32 {
+        jm_set(mut m, "closing_iters", jv_u64(c.closing_iters.to_u64()))
+    }
+    if c.cull_interior_cavities {
+        jm_set(mut m, "cull_interior_cavities", jv_bool(true))
+    }
+    jm_set(mut m, "fragment_droplets", jv_bool(c.fragment_droplets))
+    jm_set(mut m, "fragment_shape_n", jv_f32(c.fragment_shape_n))
+    jm_set(mut m, "fragment_mean_radius_ratio", jv_f32(c.fragment_mean_radius_ratio))
+    jm_set(mut m, "fragment_min_radius_m", jv_f32(c.fragment_min_radius_m))
+    jm_set(mut m, "fragment_cv_tol", jv_f32(c.fragment_cv_tol))
+    jm_set(mut m, "taubin_iters", jv_u64(c.taubin_iters.to_u64()))
+    if c.simplify_error_voxels != 0.0f32 {
+        jm_set(mut m, "simplify_error_voxels", jv_f32(c.simplify_error_voxels))
+    }
+    jm_set(mut m, "max_vertices", jv_u64(c.max_vertices.to_u64()))
+    jm_set(mut m, "max_triangles", jv_u64(c.max_triangles.to_u64()))
+    jm_set(mut m, "smooth_normals", jv_bool(c.smooth_normals))
+    m
+}
+
+priv fn optics_to_jm(o: ba_fluid_gpu.materials.BeerLambertLiquidShader) -> JsonMap {
+    let m = JsonMap { keys: Vec.new<str>(), values: Vec.new<std.json.Value>() }
+    jm_set(mut m, "name", jv_str(o.name))
+    jm_set(mut m, "base_color", jv_f32x4(o.base_color))
+    if o.metallic != 0.0f32 {
+        jm_set(mut m, "metallic", jv_f32(o.metallic))
+    }
+    jm_set(mut m, "ior", jv_f32(o.ior))
+    jm_set(mut m, "roughness", jv_f32(o.roughness))
+    jm_set(mut m, "transmission_weight", jv_f32(o.transmission_weight))
+    jm_set(mut m, "coat_weight", jv_f32(o.coat_weight))
+    jm_set(mut m, "coat_roughness", jv_f32(o.coat_roughness))
+    jm_set(mut m, "volume_absorption_color", jv_f32x3(o.volume_absorption_color))
+    jm_set(mut m, "volume_absorption_density", jv_f32(o.volume_absorption_density))
+    jm_set(mut m, "volume_scatter_color", jv_f32x3(o.volume_scatter_color))
+    jm_set(mut m, "volume_scatter_density", jv_f32(o.volume_scatter_density))
+    jm_set(mut m, "volume_anisotropy", jv_f32(o.volume_anisotropy))
+    jm_set(mut m, "specular", jv_f32(o.specular))
+    jm_set(mut m, "subsurface", jv_f32(o.subsurface))
+    jm_set(mut m, "micro_ripple_scale", jv_f32(o.micro_ripple_scale))
+    jm_set(mut m, "micro_ripple_strength", jv_f32(o.micro_ripple_strength))
+    jm_set(mut m, "foam_strength", jv_f32(o.foam_strength))
+    if o.clear_fraction != 1.0f32 {
+        jm_set(mut m, "clear_fraction", jv_f32(o.clear_fraction))
+    }
+    if !(o.clear_tint[0] == 1.0f32 && o.clear_tint[1] == 1.0f32 && o.clear_tint[2] == 1.0f32) {
+        jm_set(mut m, "clear_tint", jv_f32x3(o.clear_tint))
+    }
+    match o.clear_ior {
+        .Some(x) => { jm_set(mut m, "clear_ior", jv_f32(x)) }
+        .None => {}
+    }
+    if !(o.subsurface_radius[0] == 1.0f32 && o.subsurface_radius[1] == 0.76f32 && o.subsurface_radius[2] == 0.49f32) {
+        jm_set(mut m, "subsurface_radius", jv_f32x3(o.subsurface_radius))
+    }
+    if o.subsurface_scale_m != 0.001f32 {
+        jm_set(mut m, "subsurface_scale_m", jv_f32(o.subsurface_scale_m))
+    }
+    if o.subsurface_anisotropy != 0.0f32 {
+        jm_set(mut m, "subsurface_anisotropy", jv_f32(o.subsurface_anisotropy))
+    }
+    if o.coat_ior != 1.45f32 {
+        jm_set(mut m, "coat_ior", jv_f32(o.coat_ior))
+    }
+    if !(o.coat_tint[0] == 1.0f32 && o.coat_tint[1] == 1.0f32 && o.coat_tint[2] == 1.0f32) {
+        jm_set(mut m, "coat_tint", jv_f32x3(o.coat_tint))
+    }
+    if o.coat_ripple_scale != 0.012f32 {
+        jm_set(mut m, "coat_ripple_scale", jv_f32(o.coat_ripple_scale))
+    }
+    if o.coat_ripple_strength != 0.0f32 {
+        jm_set(mut m, "coat_ripple_strength", jv_f32(o.coat_ripple_strength))
+    }
+    if o.heterogeneity_strength != 0.0f32 {
+        jm_set(mut m, "heterogeneity_strength", jv_f32(o.heterogeneity_strength))
+    }
+    if o.heterogeneity_scale_m != 0.05f32 {
+        jm_set(mut m, "heterogeneity_scale_m", jv_f32(o.heterogeneity_scale_m))
+    }
+    if !(o.color_deep[0] == 0.0f32 && o.color_deep[1] == 0.0f32 && o.color_deep[2] == 0.0f32) {
+        jm_set(mut m, "color_deep", jv_f32x3(o.color_deep))
+    }
+    if !(o.color_thin[0] == 1.0f32 && o.color_thin[1] == 1.0f32 && o.color_thin[2] == 1.0f32) {
+        jm_set(mut m, "color_thin", jv_f32x3(o.color_thin))
+    }
+    m
+}
+
+priv fn liquid_config_to_jm(c: ba_fluid_gpu.config.LiquidConfig) -> JsonMap {
+    let m = JsonMap { keys: Vec.new<str>(), values: Vec.new<std.json.Value>() }
+    jm_set(mut m, "preset", jv_str(preset_canonical_name(c.preset)))
+    jm_set(mut m, "rest_density", jv_f32(c.rest_density))
+    jm_set(mut m, "bulk_modulus", jv_f32(c.bulk_modulus))
+    jm_set(mut m, "viscosity", jv_f32(c.viscosity))
+    match c.viscosity_zero {
+        .Some(x) => { jm_set(mut m, "viscosity_zero", jv_f32(x)) }
+        .None => {}
+    }
+    match c.viscosity_inf {
+        .Some(x) => { jm_set(mut m, "viscosity_inf", jv_f32(x)) }
+        .None => {}
+    }
+    if c.relaxation_s != 0.0f32 {
+        jm_set(mut m, "relaxation_s", jv_f32(c.relaxation_s))
+    }
+    jm_set(mut m, "shear_thinning_index", jv_f32(c.shear_thinning_index))
+    jm_set(mut m, "yield_stress", jv_f32(c.yield_stress))
+    if c.extensional_relaxation_s != 0.0f32 {
+        jm_set(mut m, "extensional_relaxation_s", jv_f32(c.extensional_relaxation_s))
+    }
+    if c.extensional_modulus_pa != 0.0f32 {
+        jm_set(mut m, "extensional_modulus_pa", jv_f32(c.extensional_modulus_pa))
+    }
+    jm_set(mut m, "surface_tension", jv_f32(c.surface_tension))
+    jm_set(mut m, "flip_ratio", jv_f32(c.flip_ratio))
+    jm_set(mut m, "pressure_iters", jv_u64(c.pressure_iters.to_u64()))
+    jm_set(mut m, "sor_omega", jv_f32(c.sor_omega))
+    jm_set(mut m, "viscosity_iters", jv_u64(c.viscosity_iters.to_u64()))
+    jm_set(mut m, "max_particles", jv_u64(c.max_particles.to_u64()))
+    match c.narrow_band {
+        .Some(b) => { jm_set(mut m, "narrow_band", jv_bool(b)) }
+        .None => { jm_set(mut m, "narrow_band", std.json.Value.Null) }
+    }
+    jm_set(mut m, "surface_particles_per_cell", jv_u64(c.surface_particles_per_cell.to_u64()))
+    jm_set(mut m, "enable_morton_sort", jv_bool(c.enable_morton_sort))
+    jm_set(mut m, "adhesion", jm_to_value(adhesion_to_jm(c.adhesion)))
+    jm_set(mut m, "whitewater", jm_to_value(whitewater_to_jm(c.whitewater)))
+    jm_set(mut m, "foam", jm_to_value(foam_to_jm(c.foam)))
+    if !sparse_is_default(c.sparse) {
+        jm_set(mut m, "sparse", jm_to_value(sparse_to_jm(c.sparse)))
+    }
+    jm_set(mut m, "mixing_rate", jv_f32(c.mixing_rate))
+    if c.metered_inlet {
+        jm_set(mut m, "metered_inlet", jv_bool(true))
+    }
+    if c.lip_inlet {
+        jm_set(mut m, "lip_inlet", jv_bool(true))
+    }
+    if c.v6 {
+        jm_set(mut m, "v6", jv_bool(true))
+    }
+    m
+}
+
+// ---------------------------------------------------------------------------
+// JSON object map -> config decoders
+// ---------------------------------------------------------------------------
+
+priv fn adhesion_allowed(k: str) -> bool {
+    k == "enabled"
+        || k == "strength"
+        || k == "contact_angle_deg"
+        || k == "wall_friction"
+        || k == "kinetic_friction_ratio"
+        || k == "yield_stress"
+        || k == "detach_velocity"
+        || k == "rivulet_anisotropy"
+        || k == "band_voxels"
+        || k == "pin_noise"
+}
+
+priv fn decode_adhesion_jm(m: JsonMap, key: str) -> ba_fluid_gpu.config.AdhesionConfig fails { ba_fluid_gpu.FluidError } {
+    let out = default_adhesion()
+    let i: u64 = 0u64
+    while i < m.keys.len() {
+        let k = m.keys[i].clone()
+        let v = m.values[i].clone()
+        if !adhesion_allowed(k) {
+            fail invalid("unknown ${key}.${k}")
+        }
+        if k == "enabled" {
+            out.enabled = dec_bool(v, "${key}.${k}")?
+        } else if k == "strength" {
+            out.strength = dec_f32(v, "${key}.${k}")?
+        } else if k == "contact_angle_deg" {
+            out.contact_angle_deg = dec_f32(v, "${key}.${k}")?
+        } else if k == "wall_friction" {
+            out.wall_friction = dec_f32(v, "${key}.${k}")?
+        } else if k == "kinetic_friction_ratio" {
+            out.kinetic_friction_ratio = dec_f32(v, "${key}.${k}")?
+        } else if k == "yield_stress" {
+            out.yield_stress = dec_f32(v, "${key}.${k}")?
+        } else if k == "detach_velocity" {
+            out.detach_velocity = dec_f32(v, "${key}.${k}")?
+        } else if k == "rivulet_anisotropy" {
+            out.rivulet_anisotropy = dec_f32(v, "${key}.${k}")?
+        } else if k == "band_voxels" {
+            out.band_voxels = dec_f32(v, "${key}.${k}")?
+        } else if k == "pin_noise" {
+            out.pin_noise = dec_f32(v, "${key}.${k}")?
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn foam_allowed(k: str) -> bool {
+    k == "enabled"
+        || k == "tint"
+        || k == "trapped_air_rate"
+        || k == "nucleation_rate"
+        || k == "crest_threshold"
+        || k == "edge_affinity"
+        || k == "edge_shear_threshold"
+        || k == "vorticity_threshold"
+        || k == "clumping"
+        || k == "dissolve_rate_s"
+        || k == "bubble_radius_mm"
+}
+
+priv fn decode_foam_jm(m: JsonMap, key: str) -> ba_fluid_gpu.config.FoamConfig fails { ba_fluid_gpu.FluidError } {
+    let out = default_foam()
+    let i: u64 = 0u64
+    while i < m.keys.len() {
+        let k = m.keys[i].clone()
+        let v = m.values[i].clone()
+        if !foam_allowed(k) {
+            fail invalid("unknown ${key}.${k}")
+        }
+        if k == "enabled" {
+            out.enabled = dec_bool(v, "${key}.${k}")?
+        } else if k == "tint" {
+            out.tint = dec_f32x3(v, "${key}.${k}")?
+        } else if k == "trapped_air_rate" {
+            out.trapped_air_rate = dec_f32(v, "${key}.${k}")?
+        } else if k == "nucleation_rate" {
+            out.nucleation_rate = dec_f32(v, "${key}.${k}")?
+        } else if k == "crest_threshold" {
+            out.crest_threshold = dec_f32(v, "${key}.${k}")?
+        } else if k == "edge_affinity" {
+            out.edge_affinity = dec_f32(v, "${key}.${k}")?
+        } else if k == "edge_shear_threshold" {
+            out.edge_shear_threshold = dec_f32(v, "${key}.${k}")?
+        } else if k == "vorticity_threshold" {
+            out.vorticity_threshold = dec_f32(v, "${key}.${k}")?
+        } else if k == "clumping" {
+            out.clumping = dec_f32(v, "${key}.${k}")?
+        } else if k == "dissolve_rate_s" {
+            out.dissolve_rate_s = dec_f32(v, "${key}.${k}")?
+        } else if k == "bubble_radius_mm" {
+            out.bubble_radius_mm = dec_f32(v, "${key}.${k}")?
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn decode_air_shear_value(v: std.json.Value, key: str) -> ba_fluid_gpu.config.AirShearConfig fails { ba_fluid_gpu.FluidError } {
+    let m = value_to_jm(v, key)?
+    let out = default_air_shear()
+    let i: u64 = 0u64
+    while i < m.keys.len() {
+        let k = m.keys[i].clone()
+        let val = m.values[i].clone()
+        if k == "rate" {
+            out.rate = dec_f32(val, "${key}.${k}")?
+        } else if k == "weber" {
+            out.weber = dec_f32(val, "${key}.${k}")?
+        } else if k == "eject" {
+            out.eject = dec_f32(val, "${key}.${k}")?
+        } else {
+            fail invalid("unknown ${key}.${k}")
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn whitewater_allowed(k: str) -> bool {
+    k == "enabled"
+        || k == "max_particles"
+        || k == "velocity_threshold"
+        || k == "crest_threshold"
+        || k == "air_drag"
+        || k == "lifetime_s"
+        || k == "radius_min_m"
+        || k == "radius_max_m"
+        || k == "air_shear"
+}
+
+priv fn decode_whitewater_jm(m: JsonMap, key: str) -> ba_fluid_gpu.config.WhitewaterConfig fails { ba_fluid_gpu.FluidError } {
+    let out = default_whitewater()
+    let i: u64 = 0u64
+    while i < m.keys.len() {
+        let k = m.keys[i].clone()
+        let v = m.values[i].clone()
+        if !whitewater_allowed(k) {
+            fail invalid("unknown ${key}.${k}")
+        }
+        if k == "enabled" {
+            out.enabled = dec_bool(v, "${key}.${k}")?
+        } else if k == "max_particles" {
+            out.max_particles = dec_u32(v, "${key}.${k}")?
+        } else if k == "velocity_threshold" {
+            out.velocity_threshold = dec_f32(v, "${key}.${k}")?
+        } else if k == "crest_threshold" {
+            out.crest_threshold = dec_f32(v, "${key}.${k}")?
+        } else if k == "air_drag" {
+            out.air_drag = dec_f32(v, "${key}.${k}")?
+        } else if k == "lifetime_s" {
+            out.lifetime_s = dec_f32(v, "${key}.${k}")?
+        } else if k == "radius_min_m" {
+            out.radius_min_m = dec_f32(v, "${key}.${k}")?
+        } else if k == "radius_max_m" {
+            out.radius_max_m = dec_f32(v, "${key}.${k}")?
+        } else if k == "air_shear" {
+            if v is .Null {
+                out.air_shear = Option<ba_fluid_gpu.config.AirShearConfig>.None
+            } else {
+                out.air_shear = Option<ba_fluid_gpu.config.AirShearConfig>.Some(decode_air_shear_value(v, "${key}.air_shear")?)
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn sparse_allowed(k: str) -> bool {
+    k == "enabled"
+        || k == "ghost_bricks"
+        || k == "sleep_frames"
+        || k == "sleep_speed_mps"
+        || k == "host_paging"
+        || k == "vram_target_bytes"
+}
+
+priv fn decode_sparse_jm(m: JsonMap, key: str) -> ba_fluid_gpu.config.SparseGridConfig fails { ba_fluid_gpu.FluidError } {
+    let out = default_sparse()
+    let i: u64 = 0u64
+    while i < m.keys.len() {
+        let k = m.keys[i].clone()
+        let v = m.values[i].clone()
+        if !sparse_allowed(k) {
+            fail invalid("unknown ${key}.${k}")
+        }
+        if k == "enabled" {
+            out.enabled = dec_bool(v, "${key}.${k}")?
+        } else if k == "ghost_bricks" {
+            out.ghost_bricks = dec_u32(v, "${key}.${k}")?
+        } else if k == "sleep_frames" {
+            out.sleep_frames = dec_u32(v, "${key}.${k}")?
+        } else if k == "sleep_speed_mps" {
+            out.sleep_speed_mps = dec_f32(v, "${key}.${k}")?
+        } else if k == "host_paging" {
+            out.host_paging = dec_bool(v, "${key}.${k}")?
+        } else if k == "vram_target_bytes" {
+            out.vram_target_bytes = dec_u64(v, "${key}.${k}")?
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn decode_sparse_value(v: std.json.Value, key: str) -> ba_fluid_gpu.config.SparseGridConfig fails { ba_fluid_gpu.FluidError } {
+    let m = value_to_jm(v, key)?
+    decode_sparse_jm(m, key)?
+}
+
+priv fn meshing_allowed(k: str) -> bool {
+    k == "surface_scale"
+        || k == "enabled"
+        || k == "anisotropic"
+        || k == "anisotropic_kr"
+        || k == "particle_radius_voxels"
+        || k == "iso_level"
+        || k == "sdf_smoothing_iters"
+        || k == "closing_iters"
+        || k == "cull_interior_cavities"
+        || k == "fragment_droplets"
+        || k == "fragment_shape_n"
+        || k == "fragment_mean_radius_ratio"
+        || k == "fragment_min_radius_m"
+        || k == "fragment_cv_tol"
+        || k == "taubin_iters"
+        || k == "simplify_error_voxels"
+        || k == "max_vertices"
+        || k == "max_triangles"
+        || k == "smooth_normals"
+}
+
+priv fn decode_meshing_jm(m: JsonMap, key: str) -> ba_fluid_gpu.config.MeshingConfig fails { ba_fluid_gpu.FluidError } {
+    let out = default_meshing()
+    let i: u64 = 0u64
+    while i < m.keys.len() {
+        let k = m.keys[i].clone()
+        let v = m.values[i].clone()
+        if !meshing_allowed(k) {
+            fail invalid("unknown ${key}.${k}")
+        }
+        if k == "surface_scale" {
+            out.surface_scale = dec_u32(v, "${key}.${k}")?
+        } else if k == "enabled" {
+            out.enabled = dec_bool(v, "${key}.${k}")?
+        } else if k == "anisotropic" {
+            out.anisotropic = dec_bool(v, "${key}.${k}")?
+        } else if k == "anisotropic_kr" {
+            out.anisotropic_kr = dec_f32(v, "${key}.${k}")?
+        } else if k == "particle_radius_voxels" {
+            out.particle_radius_voxels = dec_f32(v, "${key}.${k}")?
+        } else if k == "iso_level" {
+            out.iso_level = dec_f32(v, "${key}.${k}")?
+        } else if k == "sdf_smoothing_iters" {
+            out.sdf_smoothing_iters = dec_u32(v, "${key}.${k}")?
+        } else if k == "closing_iters" {
+            if v is .Null {
+                out.closing_iters = 0u32
+            } else {
+                out.closing_iters = dec_u32(v, "${key}.${k}")?
+            }
+        } else if k == "cull_interior_cavities" {
+            out.cull_interior_cavities = dec_bool(v, "${key}.${k}")?
+        } else if k == "fragment_droplets" {
+            out.fragment_droplets = dec_bool(v, "${key}.${k}")?
+        } else if k == "fragment_shape_n" {
+            out.fragment_shape_n = dec_f32(v, "${key}.${k}")?
+        } else if k == "fragment_mean_radius_ratio" {
+            out.fragment_mean_radius_ratio = dec_f32(v, "${key}.${k}")?
+        } else if k == "fragment_min_radius_m" {
+            out.fragment_min_radius_m = dec_f32(v, "${key}.${k}")?
+        } else if k == "fragment_cv_tol" {
+            out.fragment_cv_tol = dec_f32(v, "${key}.${k}")?
+        } else if k == "taubin_iters" {
+            out.taubin_iters = dec_u32(v, "${key}.${k}")?
+        } else if k == "simplify_error_voxels" {
+            out.simplify_error_voxels = dec_f32(v, "${key}.${k}")?
+        } else if k == "max_vertices" {
+            out.max_vertices = dec_u32(v, "${key}.${k}")?
+        } else if k == "max_triangles" {
+            out.max_triangles = dec_u32(v, "${key}.${k}")?
+        } else if k == "smooth_normals" {
+            out.smooth_normals = dec_bool(v, "${key}.${k}")?
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn optics_allowed_struct(k: str) -> bool {
+    if k == "name" {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < OPTICAL_FIELDS.len() {
+        let f = OPTICAL_FIELDS[i]
+        if f == k && f != "absorption" {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn decode_optics_jm(m: JsonMap, key: str) -> ba_fluid_gpu.materials.BeerLambertLiquidShader fails { ba_fluid_gpu.FluidError } {
+    let out = default_optics()
+    let i: u64 = 0u64
+    while i < m.keys.len() {
+        let k = m.keys[i].clone()
+        let v = m.values[i].clone()
+        if !optics_allowed_struct(k) {
+            fail invalid("unknown ${key}.${k}")
+        }
+        if k == "name" {
+            out.name = dec_str(v, "${key}.${k}")?
+        } else if k == "base_color" {
+            out.base_color = dec_f32x4(v, "${key}.${k}")?
+        } else if k == "metallic" {
+            out.metallic = dec_f32(v, "${key}.${k}")?
+        } else if k == "ior" {
+            out.ior = dec_f32(v, "${key}.${k}")?
+        } else if k == "roughness" {
+            out.roughness = dec_f32(v, "${key}.${k}")?
+        } else if k == "transmission_weight" {
+            out.transmission_weight = dec_f32(v, "${key}.${k}")?
+        } else if k == "coat_weight" {
+            out.coat_weight = dec_f32(v, "${key}.${k}")?
+        } else if k == "coat_roughness" {
+            out.coat_roughness = dec_f32(v, "${key}.${k}")?
+        } else if k == "volume_absorption_color" {
+            out.volume_absorption_color = dec_f32x3(v, "${key}.${k}")?
+        } else if k == "volume_absorption_density" {
+            out.volume_absorption_density = dec_f32(v, "${key}.${k}")?
+        } else if k == "volume_scatter_color" {
+            out.volume_scatter_color = dec_f32x3(v, "${key}.${k}")?
+        } else if k == "volume_scatter_density" {
+            out.volume_scatter_density = dec_f32(v, "${key}.${k}")?
+        } else if k == "volume_anisotropy" {
+            out.volume_anisotropy = dec_f32(v, "${key}.${k}")?
+        } else if k == "specular" {
+            out.specular = dec_f32(v, "${key}.${k}")?
+        } else if k == "subsurface" {
+            out.subsurface = dec_f32(v, "${key}.${k}")?
+        } else if k == "micro_ripple_scale" {
+            out.micro_ripple_scale = dec_f32(v, "${key}.${k}")?
+        } else if k == "micro_ripple_strength" {
+            out.micro_ripple_strength = dec_f32(v, "${key}.${k}")?
+        } else if k == "foam_strength" {
+            out.foam_strength = dec_f32(v, "${key}.${k}")?
+        } else if k == "clear_fraction" {
+            out.clear_fraction = dec_f32(v, "${key}.${k}")?
+        } else if k == "clear_tint" {
+            out.clear_tint = dec_f32x3(v, "${key}.${k}")?
+        } else if k == "clear_ior" {
+            out.clear_ior = dec_opt_f32(v, "${key}.${k}")?
+        } else if k == "subsurface_radius" {
+            out.subsurface_radius = dec_f32x3(v, "${key}.${k}")?
+        } else if k == "subsurface_scale_m" {
+            out.subsurface_scale_m = dec_f32(v, "${key}.${k}")?
+        } else if k == "subsurface_anisotropy" {
+            out.subsurface_anisotropy = dec_f32(v, "${key}.${k}")?
+        } else if k == "coat_ior" {
+            out.coat_ior = dec_f32(v, "${key}.${k}")?
+        } else if k == "coat_tint" {
+            out.coat_tint = dec_f32x3(v, "${key}.${k}")?
+        } else if k == "coat_ripple_scale" {
+            out.coat_ripple_scale = dec_f32(v, "${key}.${k}")?
+        } else if k == "coat_ripple_strength" {
+            out.coat_ripple_strength = dec_f32(v, "${key}.${k}")?
+        } else if k == "heterogeneity_strength" {
+            out.heterogeneity_strength = dec_f32(v, "${key}.${k}")?
+        } else if k == "heterogeneity_scale_m" {
+            out.heterogeneity_scale_m = dec_f32(v, "${key}.${k}")?
+        } else if k == "color_deep" {
+            out.color_deep = dec_f32x3(v, "${key}.${k}")?
+        } else if k == "color_thin" {
+            out.color_thin = dec_f32x3(v, "${key}.${k}")?
+        } else {
+            fail invalid("unknown ${key}.${k}")
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Nested patch overlays
+// ---------------------------------------------------------------------------
+
+priv fn overlay_adhesion(base: ba_fluid_gpu.config.AdhesionConfig, v: std.json.Value) -> ba_fluid_gpu.config.AdhesionConfig fails { ba_fluid_gpu.FluidError } {
+    let cur = adhesion_to_jm(base)
+    if v is .Bool { value: enabled } {
+        if !jm_has(cur, "enabled") {
+            fail invalid("invalid adhesion patch")
+        }
+        jm_set(mut cur, "enabled", jv_bool(enabled))
+    } else {
+        let fields = value_to_jm(v, "adhesion")?
+        let i: u64 = 0u64
+        while i < fields.keys.len() {
+            let k = fields.keys[i].clone()
+            let val = fields.values[i].clone()
+            if !jm_has(cur, k) && !adhesion_allowed(k) {
+                fail invalid("unknown adhesion.${k}")
+            }
+            jm_set(mut cur, k, val)
+            i = i + 1u64
+        }
+    }
+    decode_adhesion_jm(cur, "adhesion")?
+}
+
+priv fn overlay_foam(base: ba_fluid_gpu.config.FoamConfig, v: std.json.Value) -> ba_fluid_gpu.config.FoamConfig fails { ba_fluid_gpu.FluidError } {
+    let cur = foam_to_jm(base)
+    if v is .Bool { value: enabled } {
+        if !jm_has(cur, "enabled") {
+            fail invalid("invalid foam patch")
+        }
+        jm_set(mut cur, "enabled", jv_bool(enabled))
+    } else {
+        let fields = value_to_jm(v, "foam")?
+        let i: u64 = 0u64
+        while i < fields.keys.len() {
+            let k = fields.keys[i].clone()
+            let val = fields.values[i].clone()
+            let optional = k == "nucleation_rate"
+            if !jm_has(cur, k) && !optional && !foam_allowed(k) {
+                fail invalid("unknown foam.${k}")
+            }
+            jm_set(mut cur, k, val)
+            i = i + 1u64
+        }
+    }
+    decode_foam_jm(cur, "foam")?
+}
+
+priv fn overlay_whitewater(base: ba_fluid_gpu.config.WhitewaterConfig, v: std.json.Value) -> ba_fluid_gpu.config.WhitewaterConfig fails { ba_fluid_gpu.FluidError } {
+    let cur = whitewater_to_jm(base)
+    if v is .Bool { value: enabled } {
+        if !jm_has(cur, "enabled") {
+            fail invalid("invalid whitewater patch")
+        }
+        jm_set(mut cur, "enabled", jv_bool(enabled))
+    } else {
+        let fields = value_to_jm(v, "whitewater")?
+        let i: u64 = 0u64
+        while i < fields.keys.len() {
+            let k = fields.keys[i].clone()
+            let val = fields.values[i].clone()
+            let optional = k == "air_shear"
+            if !jm_has(cur, k) && !optional && !whitewater_allowed(k) {
+                fail invalid("unknown whitewater.${k}")
+            }
+            jm_set(mut cur, k, val)
+            i = i + 1u64
+        }
+    }
+    decode_whitewater_jm(cur, "whitewater")?
+}
+
+priv fn overlay_meshing(base: ba_fluid_gpu.config.MeshingConfig, v: std.json.Value) -> ba_fluid_gpu.config.MeshingConfig fails { ba_fluid_gpu.FluidError } {
+    let cur = meshing_to_jm(base)
+    if v is .Bool { value: enabled } {
+        if !jm_has(cur, "enabled") {
+            fail invalid("invalid meshing patch")
+        }
+        jm_set(mut cur, "enabled", jv_bool(enabled))
+    } else {
+        let fields = value_to_jm(v, "meshing")?
+        let i: u64 = 0u64
+        while i < fields.keys.len() {
+            let k = fields.keys[i].clone()
+            let val = fields.values[i].clone()
+            let optional = k == "closing_iters"
+                || k == "simplify_error_voxels"
+                || k == "cull_interior_cavities"
+                || k == "fragment_droplets"
+                || k == "fragment_shape_n"
+                || k == "fragment_mean_radius_ratio"
+                || k == "fragment_min_radius_m"
+                || k == "fragment_cv_tol"
+            if !jm_has(cur, k) && !optional {
+                fail invalid("unknown meshing.${k}")
+            }
+            jm_set(mut cur, k, val)
+            i = i + 1u64
+        }
+    }
+    decode_meshing_jm(cur, "meshing")?
+}
+
+priv fn overlay_optics(base: ba_fluid_gpu.materials.BeerLambertLiquidShader, v: std.json.Value) -> ba_fluid_gpu.materials.BeerLambertLiquidShader fails { ba_fluid_gpu.FluidError } {
+    let cur = optics_to_jm(base)
+    if v.is_bool() {
+        fail invalid("invalid optics patch")
+    }
+    let fields = value_to_jm(v, "optics")?
+    let i: u64 = 0u64
+    while i < fields.keys.len() {
+        let k = fields.keys[i].clone()
+        let val = fields.values[i].clone()
+        if !jm_has(cur, k) && !is_optical_field(k) {
+            fail invalid("unknown optics.${k}")
+        }
+        jm_set(mut cur, k, val)
+        i = i + 1u64
+    }
+    decode_optics_jm(cur, "optics")?
+}
+
+// ---------------------------------------------------------------------------
+// LiquidConfig field patches
+// ---------------------------------------------------------------------------
+
+priv fn liquid_snapshot_patch(patch: JsonMap) -> bool {
+    jm_has(patch, "viscosity")
+        && jm_has(patch, "rest_density")
+        && jm_has(patch, "bulk_modulus")
+        && jm_has(patch, "shear_thinning_index")
+        && jm_has(patch, "yield_stress")
+        && jm_has(patch, "surface_tension")
+        && jm_has(patch, "adhesion")
+        && jm_has(patch, "whitewater")
+}
+
+priv fn override_liquid_fields(mut cfg: ba_fluid_gpu.config.LiquidConfig, patch: JsonMap) fails { ba_fluid_gpu.FluidError } {
+    if liquid_snapshot_patch(patch) {
+        cfg.viscosity_zero = Option<f32>.None
+        cfg.viscosity_inf = Option<f32>.None
+        cfg.relaxation_s = 0.0f32
+    }
+    let i: u64 = 0u64
+    while i < patch.keys.len() {
+        let key = patch.keys[i].clone()
+        let val = patch.values[i].clone()
+        if key == "rest_density" {
+            cfg.rest_density = dec_f32(val, key)?
+        } else if key == "bulk_modulus" {
+            cfg.bulk_modulus = dec_f32(val, key)?
+        } else if key == "viscosity" {
+            cfg.viscosity = dec_f32(val, key)?
+        } else if key == "viscosity_zero" {
+            cfg.viscosity_zero = dec_opt_f32(val, key)?
+        } else if key == "viscosity_inf" {
+            cfg.viscosity_inf = dec_opt_f32(val, key)?
+        } else if key == "relaxation_s" {
+            cfg.relaxation_s = dec_f32(val, key)?
+        } else if key == "shear_thinning_index" {
+            cfg.shear_thinning_index = dec_f32(val, key)?
+        } else if key == "yield_stress" {
+            cfg.yield_stress = dec_f32(val, key)?
+        } else if key == "extensional_relaxation_s" {
+            cfg.extensional_relaxation_s = dec_f32(val, key)?
+        } else if key == "extensional_modulus_pa" {
+            cfg.extensional_modulus_pa = dec_f32(val, key)?
+        } else if key == "surface_tension" {
+            cfg.surface_tension = dec_f32(val, key)?
+        } else if key == "flip_ratio" {
+            cfg.flip_ratio = dec_f32(val, key)?
+        } else if key == "pressure_iters" {
+            cfg.pressure_iters = dec_u32(val, key)?
+        } else if key == "sor_omega" {
+            cfg.sor_omega = dec_f32(val, key)?
+        } else if key == "viscosity_iters" {
+            cfg.viscosity_iters = dec_u32(val, key)?
+        } else if key == "max_particles" {
+            cfg.max_particles = dec_u32(val, key)?
+        } else if key == "narrow_band" {
+            cfg.narrow_band = dec_opt_bool(val, key)?
+        } else if key == "surface_particles_per_cell" {
+            cfg.surface_particles_per_cell = dec_u32(val, key)?
+        } else if key == "enable_morton_sort" {
+            cfg.enable_morton_sort = dec_bool(val, key)?
+        } else if key == "mixing_rate" {
+            cfg.mixing_rate = dec_f32(val, key)?
+        } else if key == "metered_inlet" {
+            cfg.metered_inlet = dec_bool(val, key)?
+        } else if key == "lip_inlet" {
+            cfg.lip_inlet = dec_bool(val, key)?
+        } else if key == "v6" {
+            cfg.v6 = dec_bool(val, key)?
+        } else if key == "sparse" {
+            cfg.sparse = decode_sparse_value(val, key)?
+        } else if key == "whitewater" {
+            cfg.whitewater = overlay_whitewater(cfg.whitewater, val)?
+        } else if key == "adhesion" {
+            cfg.adhesion = overlay_adhesion(cfg.adhesion, val)?
+        } else if key == "foam" {
+            cfg.foam = overlay_foam(cfg.foam, val)?
+        } else {
+            fail invalid("unknown liquid field '${key}'")
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn take_preset(mut map: JsonMap) -> Option<ba_fluid_gpu.config.LiquidPreset> fails { ba_fluid_gpu.FluidError } {
+    let pv = jm_remove(mut map, "preset")
+    match pv {
+        .Some(v) => {
+            match v.as_str() {
+                .Some(s) => {
+                    match parse_preset(s) {
+                        .Some(p) => Option<ba_fluid_gpu.config.LiquidPreset>.Some(p)
+                        .None => fail invalid("unknown liquid preset ${s}")
+                    }
+                }
+                .None => fail invalid("unknown liquid preset ${std.json.Value.encode(v)}")
+            }
+        }
+        .None => Option<ba_fluid_gpu.config.LiquidPreset>.None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LiquidRecipe
+// ---------------------------------------------------------------------------
+
+pub fn LiquidRecipe.from_preset(preset: ba_fluid_gpu.config.LiquidPreset) -> LiquidRecipe {
+    let physics = ba_fluid_gpu.config.LiquidConfig.from_preset(preset)
+    let meshing = default_meshing()
+    match preset {
+        .Water => { meshing.particle_radius_voxels = 1.60f32 }
+        .ArterialBlood => { meshing.particle_radius_voxels = 1.52f32 }
+        .Milk => { meshing.anisotropic_kr = 2.7f32 }
+        .Oil => { meshing.sdf_smoothing_iters = 4u32 }
+        .Slime => {
+            meshing.sdf_smoothing_iters = 4u32
+            meshing.anisotropic_kr = 2.45f32
+        }
+        .Ooze => {
+            meshing.sdf_smoothing_iters = 4u32
+            meshing.anisotropic_kr = 2.45f32
+        }
+        .Honey => {
+            meshing.sdf_smoothing_iters = 4u32
+            meshing.anisotropic_kr = 2.45f32
+        }
+        .ThickBlood => {
+            meshing.sdf_smoothing_iters = 4u32
+            meshing.anisotropic_kr = 2.45f32
+        }
+        _ => {}
+    }
+    LiquidRecipe {
+        physics: physics,
+        meshing: meshing,
+        optics: ba_fluid_gpu.materials.liquid_material_preset(preset),
+    }
+}
+
+pub fn LiquidRecipe.from_domain(domain: ba_fluid_gpu.config.DomainConfig) -> LiquidRecipe {
+    let optics = match domain.optics.clone() {
+        .Some(o) => o
+        .None => ba_fluid_gpu.materials.liquid_material_preset(domain.liquid.preset)
+    }
+    LiquidRecipe {
+        physics: domain.liquid.clone(),
+        meshing: domain.meshing,
+        optics: optics,
+    }
+}
+
+pub fn LiquidRecipe.apply_to_domain(recipe: LiquidRecipe, mut domain: ba_fluid_gpu.config.DomainConfig) {
+    domain.liquid = recipe.physics.clone()
+    domain.meshing = recipe.meshing
+    domain.optics = Option<ba_fluid_gpu.materials.BeerLambertLiquidShader>.Some(recipe.optics.clone())
+}
+
+pub fn LiquidRecipe.apply(recipe: LiquidRecipe, mut domain: ba_fluid_gpu.config.DomainConfig) {
+    domain.liquid = recipe.physics.clone()
+    domain.meshing = recipe.meshing
+    domain.optics = Option<ba_fluid_gpu.materials.BeerLambertLiquidShader>.Some(recipe.optics.clone())
+}
+
+pub fn LiquidRecipe.validate(recipe: LiquidRecipe) fails { ba_fluid_gpu.FluidError } {
+    recipe.physics.validate()?
+    recipe.meshing.validate()?
+    recipe.optics.validate()?
+}
+
+pub fn LiquidRecipe.patch_optics(base: ba_fluid_gpu.materials.BeerLambertLiquidShader, value: std.json.Value) -> ba_fluid_gpu.materials.BeerLambertLiquidShader fails { ba_fluid_gpu.FluidError } {
+    let fields = value_to_jm(value, "optics")?
+    let rgb_opt = jm_remove(mut fields, "absorption")
+    match rgb_opt {
+        .Some(rgb_v) => {
+            if jm_has(fields, "volume_absorption_color") || jm_has(fields, "volume_absorption_density") {
+                fail invalid("give optics.absorption or the absorption color/density pair, not both")
+            }
+            let rgb = dec_f32x3(rgb_v, "optics.absorption")?
+            let j: u64 = 0u64
+            while j < 3u64 {
+                let c = rgb[j]
+                if !(c >= 0.0f32 && c <= 100000.0f32) {
+                    fail invalid("invalid optics.absorption coefficients")
+                }
+                j = j + 1u64
+            }
+            let density: f32 = 0.0f32
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let c = rgb[k]
+                if c > density {
+                    density = c
+                }
+                k = k + 1u64
+            }
+            let color: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            let d = std.f32.max(density, 1e-12f32)
+            let q: u64 = 0u64
+            while q < 3u64 {
+                color[q] = 1.0f32 - rgb[q] / d
+                q = q + 1u64
+            }
+            jm_set(mut fields, "volume_absorption_density", jv_f32(density))
+            jm_set(mut fields, "volume_absorption_color", jv_f32x3(color))
+        }
+        .None => {}
+    }
+    let out = overlay_optics(base, jm_to_value(fields))?
+    out.validate()?
+    out
+}
+
+pub fn LiquidRecipe.resolve(base: Option<LiquidRecipe>, value: std.json.Value) -> LiquidRecipe fails { ba_fluid_gpu.FluidError } {
+    let map = value_to_jm(value, "recipe")?
+    let phys_val = jm_remove(mut map, "physics")
+    let physics = match phys_val {
+        .Some(v) => value_to_jm(v, "physics")?
+        .None => JsonMap { keys: Vec.new<str>(), values: Vec.new<std.json.Value>() }
+    }
+    let p_preset = take_preset(mut map)?
+    let q_preset = take_preset(mut physics)?
+    let preset: Option<ba_fluid_gpu.config.LiquidPreset> = match p_preset {
+        .Some(_) => {
+            match q_preset {
+                .Some(_) => fail invalid("give the liquid preset once")
+                .None => p_preset
+            }
+        }
+        .None => q_preset
+    }
+    let out: LiquidRecipe = match preset {
+        .Some(p) => LiquidRecipe.from_preset(p)
+        .None => {
+            match base {
+                .Some(b) => b.clone()
+                .None => LiquidRecipe.from_preset(ba_fluid_gpu.config.LiquidPreset.Custom)
+            }
+        }
+    }
+    let meshing_v = jm_remove(mut map, "meshing")
+    match meshing_v {
+        .Some(v) => { out.meshing = overlay_meshing(out.meshing, v)? }
+        .None => {}
+    }
+    let optics_v = jm_remove(mut map, "optics")
+    let optics = match optics_v {
+        .Some(v) => value_to_jm(v, "optics")?
+        .None => JsonMap { keys: Vec.new<str>(), values: Vec.new<std.json.Value>() }
+    }
+    let i: u64 = 0u64
+    while i < map.keys.len() {
+        let key = map.keys[i].clone()
+        let val = map.values[i].clone()
+        if is_optical_field(key) {
+            if !jm_insert_new(mut optics, key, val) {
+                fail invalid("duplicate liquid field '${key}'")
+            }
+        } else {
+            if !jm_insert_new(mut physics, key, val) {
+                fail invalid("duplicate liquid field '${key}'")
+            }
+        }
+        i = i + 1u64
+    }
+    let new_physics = out.physics.clone()
+    override_liquid_fields(mut new_physics, physics)?
+    out.physics = new_physics
+    if jm_has(optics, "name") && jm_has(optics, "volume_absorption_density") && jm_has(optics, "base_color") {
+        out.optics = decode_optics_jm(optics, "optics")?
+    } else if jm_len(optics) > 0u64 {
+        out.optics = LiquidRecipe.patch_optics(out.optics, jm_to_value(optics))?
+    }
+    out.physics.validate()?
+    out.meshing.validate()?
+    out.optics.validate()?
+    out
+}
+
+pub fn LiquidRecipe.to_json_value(recipe: LiquidRecipe) -> std.json.Value {
+    let o = std.json.object()
+    o.push("physics", jm_to_value(liquid_config_to_jm(recipe.physics)))
+    o.push("meshing", jm_to_value(meshing_to_jm(recipe.meshing)))
+    o.push("optics", jm_to_value(optics_to_jm(recipe.optics)))
+    o.finish()
+}
+
+pub fn LiquidRecipe.to_json_str(recipe: LiquidRecipe) -> str {
+    let w = std.json.Writer.new()
+    w.value(LiquidRecipe.to_json_value(recipe))
+    w.finish()
+}
+
+pub fn LiquidRecipe.from_json_value(value: std.json.Value) -> LiquidRecipe fails { ba_fluid_gpu.FluidError } {
+    LiquidRecipe.resolve(Option<LiquidRecipe>.None, value)?
+}
+
+pub fn LiquidRecipe.from_json_str(src: str) -> LiquidRecipe fails { ba_fluid_gpu.FluidError } {
+    let v = try {
+        std.json.Value.parse(src)?
+    } catch {
+        std.json.Bad { .. } => fail invalid("invalid recipe JSON")
+    }
+    LiquidRecipe.from_json_value(v)?
+}

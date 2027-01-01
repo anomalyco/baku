@@ -1,0 +1,173 @@
+namespace ba_fluid_gpu.tests
+
+pub fn require_gpu_env(v: Option<str>) -> bool {
+    match v {
+        .Some(s) => s == "1" || s == "true" || s == "TRUE" || s == "yes"
+        .None => false
+    }
+}
+
+priv fn run_smoke_gpu() needs { graphics.gpu.Gpu, std.sys.Stdio } {
+    let res: Result<(), ba_fluid_gpu.FluidError> = try {
+        let ctx = ba_fluid_gpu.GpuContext.new()?
+        defer ctx.destroy()
+        let scope = ctx.alloc_scope("smoke")
+        let sig_args = ctx.ensure_kernel("smoke", "args")?
+        let sig_probe = ctx.ensure_kernel("smoke", "probe")?
+
+        let in_f_vals = Vec.with_capacity<u32>(64u64)
+        let in_u_vals = Vec.with_capacity<u32>(64u64)
+        for k in 0..64u64 {
+            in_f_vals.push(std.f32.to_bits(k.to_f32() + 1.0f32))
+            in_u_vals.push(k.to_u32() * 2u32)
+        }
+        let b_inf = ctx.alloc_buf_init(scope, "inf", in_f_vals.view_of())?
+        let b_inu = ctx.alloc_buf_init(scope, "inu", in_u_vals.view_of())?
+        let b_rwf = ctx.alloc_buf(scope, "rwf", 128u64 * 4u64)?
+        let b_rwu = ctx.alloc_buf(scope, "rwu", 16u64)?
+        let b_rwi = ctx.alloc_buf(scope, "rwi", 64u64 * 4u64)?
+        let b_args = ctx.alloc_buf(scope, "args", 48u64, true)?
+
+        let batch = ba_fluid_gpu.CmdBatch.new()
+        batch.fill(mut ctx, b_rwu, 0u32)?
+        batch.fill(mut ctx, b_rwi, 0u32)?
+        batch.fill(mut ctx, b_rwf, 0u32)?
+
+        // Write indirect dispatch args: 2 groups at offset 16, 0 groups at offset 32.
+        let ap: Vec<u32> = [2u32, 0u32, 0u32, 0u32]
+        batch.dispatch(mut ctx, sig_args, (1u32, 1u32, 1u32), [ba_fluid_gpu.bind_rw_u(0u32, b_args)], move ap)?
+
+        // 400-byte (100-word) UBO!
+        let pp = Vec.filled<u32>(100u64, 0u32)
+        pp[0] = 10u32
+        pp[50] = std.f32.to_bits(0.5f32)
+        pp[99] = 42u32
+        let binds = [
+            ba_fluid_gpu.bind_ro_f(0u32, b_inf),
+            ba_fluid_gpu.bind_ro_u(0u32, b_inu),
+            ba_fluid_gpu.bind_rw_f(0u32, b_rwf),
+            ba_fluid_gpu.bind_rw_u(0u32, b_rwu),
+            ba_fluid_gpu.bind_rw_i(1u32, b_rwi),
+        ]
+        batch.dispatch_indirect(mut ctx, sig_probe, b_args, 16u64, binds, pp.clone())?
+        // Zero-group indirect dispatch must be a clean no-op.
+        batch.dispatch_indirect(mut ctx, sig_probe, b_args, 32u64, binds, move pp)?
+        batch.flush(mut ctx)?
+
+        let out_u = ctx.read_buf(b_rwu)?
+        let out_i = ctx.read_buf(b_rwi)?
+        let out_f = ctx.read_buf(b_rwf)?
+        assert out_u[0] == 128u32
+        for k in 0..64u64 {
+            assert std.u32.cast_signed(out_i[k]) == 42i32
+            // One of the two groups got cas.old == 0, the other got cas.old == 42.
+            let base = (k.to_f32() + 1.0f32) * 0.5f32 + 2.0f32 + 10.0f32 + (k * 2u64).to_f32()
+            let v0 = std.f32.from_bits(out_f[k])
+            let v1 = std.f32.from_bits(out_f[64u64 + k])
+            let sum = v0 + v1
+            let want = 2.0f32 * base + 42.0f32
+            assert std.f32.abs(sum - want) < 1.0e-3f32
+        }
+        ctx.free_scope(scope)
+    }
+    if res is .Err(e) {
+        std.sys.Stdio.eprintln("SMOKE_FAIL: ${e.message()}")
+        assert false
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: substrate 400B UBO atomics shared16K barrier indirect" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemStdio } {
+            run_smoke_gpu()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: substrate 400B UBO atomics shared16K barrier indirect" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemStdio } {
+        run_smoke_gpu()
+    }
+}
+
+priv fn run_compile_all_pipelines() needs { graphics.gpu.Gpu, std.sys.Stdio } {
+    let res: Result<u64, ba_fluid_gpu.FluidError> = try {
+        let ctx = ba_fluid_gpu.GpuContext.new()?
+        defer ctx.destroy()
+        let ids = ba_fluid_gpu.k.all_kernel_ids()
+        let ok_count = 0u64
+        let fail_count = 0u64
+        for id in ids {
+            let (grp, nm) = id
+            let r = try ctx.ensure_kernel(grp, nm)
+            match r {
+                .Ok(_) => { ok_count += 1u64 }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("PIPE_FAIL $grp.$nm: ${e.message()}")
+                    fail_count += 1u64
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("PIPELINES_COMPILED: $ok_count / ${ids.len()} (failed=$fail_count)")
+        assert fail_count == 0u64
+        assert ok_count == ids.len()
+        ok_count
+    }
+    match res {
+        .Ok(n) => { assert n >= 174u64 }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("PIPE_CTX_FAIL: ${e.message()}")
+            assert false
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: all 176 compute pipelines create cleanly" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_fluid_gpu.VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemStdio } {
+            run_compile_all_pipelines()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: all 176 compute pipelines create cleanly" {
+    let req = provide { std.sys.SystemEnv } { require_gpu_env(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if req { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemStdio } {
+        run_compile_all_pipelines()
+    }
+}

@@ -1,0 +1,1553 @@
+namespace ba_fluid_gpu.scalars
+
+// BSAT v2 per-vertex scalar cache codec, 42v/80t droplet templates and
+// tessellation, LiquidParts flat-mesh expansion, 1x spray scalar sidecars and
+// .ba_mseq grid-plane compression. Zero JSON in any binary payload.
+
+/// Four-byte BSAT magic stored at offset 0 of every scalar cache.
+pub const SCALAR_MAGIC: str = "BSAT"
+/// Four-byte BSAT magic as little-endian byte array.
+pub const SCALAR_MAGIC_BYTES: [u8; 4] = [66u8, 83u8, 65u8, 84u8]
+/// Tagged, checksummed, Zstandard-compressed column layout.
+pub const SCALAR_VERSION_V2: u32 = 2u32
+/// BSAT v2 header length before the BLAKE3-256 checksum.
+pub const SCALAR_V2_HEADER_PREFIX_LEN: u64 = 24u64
+/// BSAT v2 BLAKE3-256 checksum length.
+pub const SCALAR_V2_CHECKSUM_LEN: u64 = 32u64
+/// Complete BSAT v2 header length.
+pub const SCALAR_V2_HEADER_LEN: u64 = 56u64
+
+/// Vertices in one 42v/80t tessellated droplet or ballistic sphere.
+pub const DROPLET_VERTICES: u64 = 42u64
+/// Triangles in one 42v/80t tessellated droplet or ballistic sphere.
+pub const DROPLET_TRIANGLES: u64 = 80u64
+/// Triangle indices in one 42v/80t tessellated droplet or ballistic sphere.
+pub const DROPLET_INDICES: u64 = 240u64
+
+priv const SCALAR_TAG_ALL_ZERO: u8 = 0u8
+priv const SCALAR_TAG_CONST_F32: u8 = 1u8
+priv const SCALAR_TAG_F32_SHUF_ZSTD: u8 = 2u8
+priv const SCALAR_TAG_SCALED_F16_SHUF_ZSTD: u8 = 3u8
+
+/// Known liquid scalar column names accepted in persisted sidecar caches.
+priv const LIQUID_SCALARS: [str; 16] = [
+    "mix_color_r",
+    "mix_color_g",
+    "mix_color_b",
+    "mix_absorption_r",
+    "mix_absorption_g",
+    "mix_absorption_b",
+    "mix_roughness",
+    "mix_ior",
+    "mix_transmission",
+    "mix_metallic",
+    "mix_subsurface",
+    "foam_density",
+    "foam_edge",
+    "foam_age",
+    "foam",
+    "edge_foam",
+]
+
+/// Per-drop optical scalar columns stored at the end of a liquid or spray field list.
+priv const DROP_FIELDS: [str; 3] = ["film_radius", "fog_radius", "wall_limit"]
+
+/// Common BSAT header fields.
+@derive(Copy, Eq, Show)
+pub struct ScalarHeader {
+    pub version: u32 = 0u32
+    pub frame: u32 = 0u32
+    pub vertices: u64 = 0u64
+    pub columns: u64 = 0u64
+}
+
+/// Precomputed 42-vertex, 80-triangle unit droplet template with the six
+/// cardinal poles at indices 0..6 (+Z, -Z, +X, -X, +Y, -Y).
+pub struct DropletTemplate {
+    pub verts: [[f32; 3]; 42] = [[0.0f32, 0.0f32, 0.0f32]; 42]
+    pub faces: [[u32; 3]; 80] = [[0u32, 0u32, 0u32]; 80]
+}
+
+/// A liquid frame split into its Marching Cubes surface mesh and unexpanded
+/// parametric ballistic spheres.
+@derive(Eq)
+pub struct LiquidParts {
+    /// Marching Cubes surface mesh and its per-vertex scalar columns.
+    pub surface: ba_fluid_gpu.Surface = ba_fluid_gpu.Surface {}
+    /// Unexpanded world-space ballistic primary-water spheres.
+    pub spheres: Vec<ba_fluid_gpu.BallisticSphere> = []
+    /// Per-sphere scalar columns (each of length spheres.len()).
+    pub sphere_scalars: Vec<ba_fluid_gpu.PointField> = []
+    /// Rigid domain transform stored in the .bfluid frame.
+    pub transform: ba_fluid_gpu.transform.DomainTransform = ba_fluid_gpu.transform.DomainTransform {}
+    /// Unexpanded canonical ballistic droplets.
+    pub droplets: Vec<ba_fluid_gpu.droplet_physics.BallisticDroplet> = []
+    /// Per-droplet scalar columns (each of length droplets.len()).
+    pub droplet_scalars: Vec<ba_fluid_gpu.PointField> = []
+}
+
+/// Column encoding plan for BSAT v2.
+priv struct ScalarColumnPlan {
+    pub name: str
+    pub tag: u8
+    pub param: f32
+    pub raw: Vec<u8>
+    pub chunked: bool
+    pub applied: bool
+    pub applied_index: u64
+    pub applied_scale: f32
+    pub applied_bits: Vec<u16>
+}
+
+/// Decoded BSAT v2 column metadata before payload reconstruction.
+priv struct ParsedV2Column {
+    pub name: str
+    pub tag: u8
+    pub param: f32
+    pub chunk_idx: Option<u64>
+}
+
+/// Framed compressed chunk byte range within a BSAT v2 payload.
+@derive(Copy, Eq, Show)
+priv struct V2ChunkSpec {
+    pub codec: u8
+    pub start: u64
+    pub end: u64
+    pub expected: u64
+}
+
+priv fn invalid(message: str) -> ba_fluid_gpu.FluidError {
+    ba_fluid_gpu.err_geom(message)
+}
+
+priv fn visually_lossless(compression: ba_fluid_gpu.config.CacheCompression) -> bool {
+    match compression {
+        .VisuallyLossless => true
+        .Lossless => false
+    }
+}
+
+pub fn all_finite(values: [f32]) -> bool {
+    for v in values {
+        if !std.f32.is_finite(v) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn liquid_scalar_name(name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if LIQUID_SCALARS[i] == name {
+            return .Some(LIQUID_SCALARS[i].clone())
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 3u64 {
+        if DROP_FIELDS[j] == name {
+            return .Some(DROP_FIELDS[j].clone())
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn is_drop_field(name: str) -> bool {
+    let i: u64 = 0u64
+    while i < 3u64 {
+        if DROP_FIELDS[i] == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn scalar_column_present(scalars: Vec<ba_fluid_gpu.PointField>, name: str) -> bool {
+    for col in scalars {
+        if col.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_scalar_columns(
+    vertex_count: u64,
+    scalars: Vec<ba_fluid_gpu.PointField>,
+) fails { ba_fluid_gpu.FluidError } {
+    let seen: Vec<str> = Vec.with_capacity<str>(scalars.len())
+    for col in scalars {
+        match liquid_scalar_name(col.name) {
+            .Some(_) => {}
+            .None => fail invalid("unknown liquid scalar '${col.name}'")
+        }
+        for existing in seen {
+            if existing == col.name {
+                fail invalid("duplicate liquid scalar '${col.name}'")
+            }
+        }
+        seen.push(col.name.clone())
+        if col.values.len() != vertex_count {
+            fail invalid("liquid scalar '${col.name}' has ${col.values.len()} values for $vertex_count vertices")
+        }
+        if !all_finite(col.values.view_of()) {
+            fail invalid("liquid scalar '${col.name}' contains a non-finite value")
+        }
+    }
+    let color_present = count_present(scalars, "mix_color_r", "mix_color_g", "mix_color_b")
+    if color_present != 0u64 && color_present != 3u64 {
+        fail invalid("liquid scalar 'mix_color' needs r, g and b channels")
+    }
+    let absorption_present = count_present(scalars, "mix_absorption_r", "mix_absorption_g", "mix_absorption_b")
+    if absorption_present != 0u64 && absorption_present != 3u64 {
+        fail invalid("liquid scalar 'mix_absorption' needs r, g and b channels")
+    }
+}
+
+priv fn count_present(
+    scalars: Vec<ba_fluid_gpu.PointField>,
+    a: str,
+    b: str,
+    c: str,
+) -> u64 {
+    let n: u64 = 0u64
+    if scalar_column_present(scalars, a) {
+        n += 1u64
+    }
+    if scalar_column_present(scalars, b) {
+        n += 1u64
+    }
+    if scalar_column_present(scalars, c) {
+        n += 1u64
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// BSAT v2 encoder
+// ---------------------------------------------------------------------------
+
+priv fn bits_all_zero(vals: [f32]) -> bool {
+    for v in vals {
+        if std.f32.to_bits(v) != 0u32 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bits_all_equal(vals: [f32], bits: u32) -> bool {
+    for v in vals {
+        if std.f32.to_bits(v) != bits {
+            return false
+        }
+    }
+    true
+}
+
+priv fn max_abs_f32(vals: [f32]) -> f32 {
+    let m = 0.0f32
+    for v in vals {
+        let a = std.f32.abs(v)
+        if a > m {
+            m = a
+        }
+    }
+    m
+}
+
+priv fn try_scaled_f16_column(
+    vals: [f32],
+    scale: f32,
+    toward_zero: bool,
+) -> Option<Vec<u16>> {
+    let bits = Vec.with_capacity<u16>(vals.len())
+    for v in vals {
+        match ba_fluid_gpu.codec.quantize_scaled_f16(v, scale, toward_zero) {
+            .Some(b) => bits.push(b)
+            .None => return .None
+        }
+    }
+    .Some(move bits)
+}
+
+priv fn plan_scalar_columns(
+    scalars: Vec<ba_fluid_gpu.PointField>,
+    compression: ba_fluid_gpu.config.CacheCompression,
+    collect_applied: bool,
+) -> Vec<ScalarColumnPlan> fails { ba_fluid_gpu.FluidError } {
+    let plans = ba_fluid_gpu.codec.try_vec_with_capacity<ScalarColumnPlan>(scalars.len(), "liquid scalar columns")?
+    let ci: u64 = 0u64
+    for col in scalars {
+        let name = col.name.clone()
+        let vals = col.values.view_of()
+        let plan = ScalarColumnPlan {
+            name: name,
+            tag: SCALAR_TAG_ALL_ZERO,
+            param: 0.0f32,
+            raw: Vec.new<u8>(),
+            chunked: false,
+            applied: false,
+            applied_index: 0u64,
+            applied_scale: 0.0f32,
+            applied_bits: Vec.new<u16>(),
+        }
+        if vals.len() == 0u64 || bits_all_zero(vals) {
+            plan.tag = SCALAR_TAG_ALL_ZERO
+        } else if bits_all_equal(vals, std.f32.to_bits(vals[0])) {
+            plan.tag = SCALAR_TAG_CONST_F32
+            plan.param = vals[0]
+        } else {
+            let scaled_done = false
+            if visually_lossless(compression) {
+                let max_abs = max_abs_f32(vals)
+                let scaled = ba_fluid_gpu.codec.scaled_f16_scale(max_abs)
+                if scaled is .Some(scale) {
+                    let toward_zero = is_drop_field(plan.name)
+                    let bits_opt = try_scaled_f16_column(vals, scale, toward_zero)
+                    match bits_opt {
+                        .Some(bits) => {
+                            plan.tag = SCALAR_TAG_SCALED_F16_SHUF_ZSTD
+                            plan.param = scale
+                            plan.raw = ba_fluid_gpu.codec.encode_u16_xor_shuf(bits.view_of())
+                            plan.chunked = true
+                            if collect_applied {
+                                plan.applied = true
+                                plan.applied_index = ci
+                                plan.applied_scale = scale
+                                plan.applied_bits = bits
+                            }
+                            scaled_done = true
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            if !scaled_done {
+                plan.tag = SCALAR_TAG_F32_SHUF_ZSTD
+                plan.param = 0.0f32
+                plan.raw = ba_fluid_gpu.codec.encode_f32_xor_shuf(vals)
+                plan.chunked = true
+            }
+        }
+        plans.push(plan)
+        ci += 1u64
+    }
+    plans
+}
+
+priv fn assemble_scalars_v2(
+    frame: u32,
+    vertex_count: u64,
+    plans: Vec<ScalarColumnPlan>,
+) -> Vec<u8> fails { ba_fluid_gpu.FluidError } {
+    if vertex_count > std.u32.MAX.to_u64() {
+        fail invalid("too many liquid vertices for scalar cache")
+    }
+    if plans.len() > std.u32.MAX.to_u64() {
+        fail invalid("too many liquid scalar columns")
+    }
+    let vertices = vertex_count.to_u32()
+    let columns = plans.len().to_u32()
+
+    // Encode every chunked column once; chunks are stored in plan order.
+    let chunks = Vec.with_capacity<(u8, Vec<u8>)>(plans.len())
+    for plan in plans {
+        if plan.chunked {
+            let encoded = ba_fluid_gpu.codec.encode_chunk(plan.raw.view_of())
+            chunks.push(encoded)
+        }
+    }
+
+    let total = SCALAR_V2_HEADER_LEN
+    let chunk_iter: u64 = 0u64
+    for plan in plans {
+        if plan.name.len() > std.u32.MAX.to_u64() {
+            fail invalid("liquid scalar name is too long")
+        }
+        total = ba_fluid_gpu.checked_add_u64(total, 4u64, "liquid scalar cache size overflow")?
+        total = ba_fluid_gpu.checked_add_u64(total, plan.name.len(), "liquid scalar cache size overflow")?
+        total = ba_fluid_gpu.checked_add_u64(total, 1u64, "liquid scalar cache size overflow")?
+        if plan.tag == SCALAR_TAG_CONST_F32 {
+            total = ba_fluid_gpu.checked_add_u64(total, 4u64, "liquid scalar cache size overflow")?
+        } else if plan.tag == SCALAR_TAG_SCALED_F16_SHUF_ZSTD {
+            total = ba_fluid_gpu.checked_add_u64(total, 4u64, "liquid scalar cache size overflow")?
+            let data_len = chunks[chunk_iter].1.len()
+            chunk_iter += 1u64
+            total = ba_fluid_gpu.checked_add_u64(total, 1u64, "liquid scalar cache size overflow")?
+            total = ba_fluid_gpu.checked_add_u64(total, 8u64, "liquid scalar cache size overflow")?
+            total = ba_fluid_gpu.checked_add_u64(total, data_len, "liquid scalar cache size overflow")?
+        } else if plan.tag == SCALAR_TAG_F32_SHUF_ZSTD {
+            let data_len = chunks[chunk_iter].1.len()
+            chunk_iter += 1u64
+            total = ba_fluid_gpu.checked_add_u64(total, 1u64, "liquid scalar cache size overflow")?
+            total = ba_fluid_gpu.checked_add_u64(total, 8u64, "liquid scalar cache size overflow")?
+            total = ba_fluid_gpu.checked_add_u64(total, data_len, "liquid scalar cache size overflow")?
+        } else if plan.tag != SCALAR_TAG_ALL_ZERO {
+            fail invalid("unknown liquid scalar tag ${plan.tag}")
+        }
+    }
+
+    let out = ba_fluid_gpu.codec.try_vec_with_capacity<u8>(total, "liquid scalar cache")?
+    out.push_bytes(SCALAR_MAGIC_BYTES)
+    out.push_u32_le(SCALAR_VERSION_V2)
+    out.push_u32_le(frame)
+    out.push_u32_le(vertices)
+    out.push_u32_le(columns)
+    out.push_u32_le(0u32)
+    let zero_check: u64 = 0u64
+    while zero_check < SCALAR_V2_CHECKSUM_LEN {
+        out.push_byte(0u8)
+        zero_check += 1u64
+    }
+    let write_chunk_iter: u64 = 0u64
+    for plan in plans {
+        out.push_u32_le(plan.name.len().to_u32())
+        out.push_str(plan.name)
+        out.push_byte(plan.tag)
+        if plan.tag == SCALAR_TAG_ALL_ZERO {
+        } else if plan.tag == SCALAR_TAG_CONST_F32 {
+            out.push_u32_le(std.f32.to_bits(plan.param))
+        } else if plan.tag == SCALAR_TAG_F32_SHUF_ZSTD {
+            ba_fluid_gpu.codec.write_encoded_chunk(
+                mut out,
+                chunks[write_chunk_iter].0,
+                chunks[write_chunk_iter].1.view_of(),
+            )
+            write_chunk_iter += 1u64
+        } else if plan.tag == SCALAR_TAG_SCALED_F16_SHUF_ZSTD {
+            out.push_u32_le(std.f32.to_bits(plan.param))
+            ba_fluid_gpu.codec.write_encoded_chunk(
+                mut out,
+                chunks[write_chunk_iter].0,
+                chunks[write_chunk_iter].1.view_of(),
+            )
+            write_chunk_iter += 1u64
+        } else {
+            fail invalid("unknown liquid scalar tag ${plan.tag}")
+        }
+    }
+    let checksum = ba_fluid_gpu.codec.checksum_split(
+        out.view_of()[0u64..SCALAR_V2_HEADER_PREFIX_LEN],
+        out.view_of()[SCALAR_V2_HEADER_LEN..out.len()],
+    )
+    let i: u64 = 0u64
+    while i < SCALAR_V2_CHECKSUM_LEN {
+        out[SCALAR_V2_HEADER_PREFIX_LEN + i] = checksum[i]
+        i += 1u64
+    }
+    out
+}
+
+/// Encode a scalar cache in the v2 BSAT layout using the requested compression.
+pub fn encode_scalars_v2(
+    frame: u32,
+    vertex_count: u64,
+    scalars: Vec<ba_fluid_gpu.PointField>,
+    compression: ba_fluid_gpu.config.CacheCompression,
+) -> Vec<u8> fails { ba_fluid_gpu.FluidError } {
+    validate_scalar_columns(vertex_count, scalars)?
+    let plans = plan_scalar_columns(scalars, compression, false)?
+    assemble_scalars_v2(frame, vertex_count, plans)?
+}
+
+/// Alias for encode_scalars_v2 matching the Rust byte-oriented name.
+pub fn encode_scalars_v2_bytes(
+    frame: u32,
+    vertex_count: u64,
+    scalars: Vec<ba_fluid_gpu.PointField>,
+    compression: ba_fluid_gpu.config.CacheCompression,
+) -> Vec<u8> fails { ba_fluid_gpu.FluidError } {
+    encode_scalars_v2(frame, vertex_count, scalars, compression)?
+}
+
+/// Encode v2 BSAT and overwrite any scaled-f16 quantized column in place with
+/// the exact dequantized values so a live surface matches disk replay bit-for-bit.
+pub fn encode_scalars_v2_inplace(
+    frame: u32,
+    vertex_count: u64,
+    mut scalars: Vec<ba_fluid_gpu.PointField>,
+    compression: ba_fluid_gpu.config.CacheCompression,
+) -> Vec<u8> fails { ba_fluid_gpu.FluidError } {
+    validate_scalar_columns(vertex_count, scalars)?
+    let plans = plan_scalar_columns(scalars, compression, true)?
+    for plan in plans {
+        if plan.applied {
+            let idx = plan.applied_index
+            let scale = plan.applied_scale
+            let bits = plan.applied_bits.view_of()
+            let i: u64 = 0u64
+            while i < bits.len() {
+                let decoded = ba_fluid_gpu.codec.dequantize_scaled_f16(
+                    bits[i],
+                    scale,
+                    "liquid scalar column",
+                    i,
+                )?
+                scalars[idx].values[i] = decoded
+                i += 1u64
+            }
+        }
+    }
+    assemble_scalars_v2(frame, vertex_count, plans)?
+}
+
+// ---------------------------------------------------------------------------
+// BSAT header and decoders
+// ---------------------------------------------------------------------------
+
+/// Read the common BSAT header, returning (version, frame, vertices, columns).
+pub fn read_scalars_header(bytes: [u8]) -> (u32, u32, u64, u64) fails { ba_fluid_gpu.FluidError } {
+    if bytes.len() < 20u64 {
+        fail invalid("not a liquid scalar cache")
+    }
+    if bytes[0] != SCALAR_MAGIC_BYTES[0] || bytes[1] != SCALAR_MAGIC_BYTES[1]
+        || bytes[2] != SCALAR_MAGIC_BYTES[2] || bytes[3] != SCALAR_MAGIC_BYTES[3]
+    {
+        fail invalid("not a liquid scalar cache")
+    }
+    let offset: u64 = 4u64
+    let version = ba_fluid_gpu.codec.read_u32_le(bytes, mut offset, "liquid scalar cache")?
+    let stored_frame = ba_fluid_gpu.codec.read_u32_le(bytes, mut offset, "liquid scalar cache")?
+    let vertices = ba_fluid_gpu.codec.read_u32_le(bytes, mut offset, "liquid scalar cache")?.to_u64()
+    let columns = ba_fluid_gpu.codec.read_u32_le(bytes, mut offset, "liquid scalar cache")?.to_u64()
+    if version != SCALAR_VERSION_V2 {
+        fail invalid("unsupported BSAT version $version (only v2 is supported)")
+    }
+    if bytes.len() < SCALAR_V2_HEADER_LEN {
+        fail invalid("truncated liquid scalar cache")
+    }
+    let flags = ba_fluid_gpu.codec.read_u32_le(bytes, mut offset, "liquid scalar cache")?
+    if flags != 0u32 {
+        fail invalid("unsupported liquid scalar flags $flags")
+    }
+    (version, stored_frame, vertices, columns)
+}
+
+/// Typed header peek for BSAT v2 caches.
+pub fn peek_scalar_header(bytes: [u8]) -> ScalarHeader fails { ba_fluid_gpu.FluidError } {
+    let (version, frame, vertices, columns) = read_scalars_header(bytes)?
+    ScalarHeader {
+        version,
+        frame,
+        vertices,
+        columns,
+    }
+}
+
+priv fn read_scalar_column_name(
+    bytes: [u8],
+    mut offset: u64,
+    mut seen: Vec<str>,
+) -> str fails { ba_fluid_gpu.FluidError } {
+    let name_len = ba_fluid_gpu.codec.read_u32_le(bytes, mut offset, "liquid scalar name length")?.to_u64()
+    let (start, end) = ba_fluid_gpu.codec.read_bytes_range(bytes, mut offset, name_len, "liquid scalar name")?
+    let raw_name = std.bytes.to_str(bytes[start..end]) catch {
+        _ => fail invalid("liquid scalar name is not UTF-8")
+    }
+    let name = match liquid_scalar_name(raw_name) {
+        .Some(known) => known
+        .None => fail invalid("unknown liquid scalar '$raw_name'")
+    }
+    for existing in seen {
+        if existing == name {
+            fail invalid("duplicate liquid scalar '$name'")
+        }
+    }
+    seen.push(name.clone())
+    name
+}
+
+priv fn decode_scalars_v2(
+    bytes: [u8],
+    vertices: u64,
+    columns: u64,
+) -> Vec<ba_fluid_gpu.PointField> fails { ba_fluid_gpu.FluidError } {
+    let checksum = ba_fluid_gpu.codec.checksum_split(
+        bytes[0u64..SCALAR_V2_HEADER_PREFIX_LEN],
+        bytes[SCALAR_V2_HEADER_LEN..bytes.len()],
+    )
+    let ci: u64 = 0u64
+    while ci < SCALAR_V2_CHECKSUM_LEN {
+        if checksum[ci] != bytes[SCALAR_V2_HEADER_PREFIX_LEN + ci] {
+            fail invalid("liquid scalar checksum mismatch")
+        }
+        ci += 1u64
+    }
+    let remaining = bytes.len() - SCALAR_V2_HEADER_LEN
+    if columns > remaining / 5u64 {
+        fail invalid("truncated liquid scalar cache")
+    }
+    let offset = SCALAR_V2_HEADER_LEN
+    let seen: Vec<str> = Vec.with_capacity<str>(columns)
+    let parsed = ba_fluid_gpu.codec.try_vec_with_capacity<ParsedV2Column>(columns, "liquid scalar columns")?
+    let specs = ba_fluid_gpu.codec.try_vec_with_capacity<V2ChunkSpec>(columns, "liquid scalar chunks")?
+    let column_i: u64 = 0u64
+    while column_i < columns {
+        let name = read_scalar_column_name(bytes, mut offset, mut seen)?
+        let tag = ba_fluid_gpu.codec.read_u8(bytes, mut offset, "liquid scalar column")?
+        let param = 0.0f32
+        let chunk_idx: Option<u64> = .None
+        if tag == SCALAR_TAG_ALL_ZERO {
+        } else if tag == SCALAR_TAG_CONST_F32 {
+            let value = ba_fluid_gpu.codec.read_f32_le(bytes, mut offset, "liquid scalar column")?
+            if !std.f32.is_finite(value) {
+                fail invalid("liquid scalar '$name' constant is not finite")
+            }
+            param = value
+        } else if tag == SCALAR_TAG_F32_SHUF_ZSTD {
+            let expected = ba_fluid_gpu.checked_mul_u64(vertices, 4u64, "liquid scalar value size overflow")?
+            let (codec_id, start, end) = ba_fluid_gpu.codec.read_chunk_range(bytes, mut offset, "liquid scalar chunk")?
+            chunk_idx = .Some(specs.len())
+            specs.push(V2ChunkSpec { codec: codec_id, start: start, end: end, expected: expected })
+        } else if tag == SCALAR_TAG_SCALED_F16_SHUF_ZSTD {
+            let scale = ba_fluid_gpu.codec.read_f32_le(bytes, mut offset, "liquid scalar column")?
+            if !std.f32.is_finite(scale) || scale <= 0.0f32 {
+                fail invalid("liquid scalar '$name' has invalid f16 scale $scale")
+            }
+            let expected = ba_fluid_gpu.checked_mul_u64(vertices, 2u64, "liquid scalar value size overflow")?
+            let (codec_id, start, end) = ba_fluid_gpu.codec.read_chunk_range(bytes, mut offset, "liquid scalar chunk")?
+            chunk_idx = .Some(specs.len())
+            specs.push(V2ChunkSpec { codec: codec_id, start: start, end: end, expected: expected })
+            param = scale
+        } else {
+            fail invalid("unknown liquid scalar tag $tag")
+        }
+        parsed.push(ParsedV2Column {
+            name: name,
+            tag: tag,
+            param: param,
+            chunk_idx: chunk_idx,
+        })
+        column_i += 1u64
+    }
+    if offset != bytes.len() {
+        fail invalid("trailing bytes in liquid scalar cache")
+    }
+    let scalars = ba_fluid_gpu.codec.try_vec_with_capacity<ba_fluid_gpu.PointField>(columns, "liquid scalar columns")?
+    for column in move parsed {
+        let values = if column.tag == SCALAR_TAG_ALL_ZERO {
+            ba_fluid_gpu.codec.try_vec_repeat<f32>(0.0f32, vertices, "liquid scalar values")?
+        } else if column.tag == SCALAR_TAG_CONST_F32 {
+            ba_fluid_gpu.codec.try_vec_repeat<f32>(column.param, vertices, "liquid scalar values")?
+        } else if column.tag == SCALAR_TAG_F32_SHUF_ZSTD {
+            let idx = match column.chunk_idx {
+                .Some(v) => v,
+                .None => fail invalid("internal liquid scalar chunk index missing")
+            }
+            let spec = specs[idx]
+            let raw = ba_fluid_gpu.codec.decode_chunk_exact(
+                spec.codec,
+                bytes[spec.start..spec.end],
+                spec.expected,
+                "liquid scalar chunk",
+            )?
+            ba_fluid_gpu.codec.decode_f32_xor_shuf(raw.view_of(), vertices, "liquid scalar column")?
+        } else if column.tag == SCALAR_TAG_SCALED_F16_SHUF_ZSTD {
+            let idx = match column.chunk_idx {
+                .Some(v) => v,
+                .None => fail invalid("internal liquid scalar chunk index missing")
+            }
+            let spec = specs[idx]
+            let raw = ba_fluid_gpu.codec.decode_chunk_exact(
+                spec.codec,
+                bytes[spec.start..spec.end],
+                spec.expected,
+                "liquid scalar chunk",
+            )?
+            let bits = ba_fluid_gpu.codec.decode_u16_xor_shuf(raw.view_of(), vertices, "liquid scalar column")?
+            let values = ba_fluid_gpu.codec.try_vec_with_capacity<f32>(vertices, "liquid scalar values")?
+            let i: u64 = 0u64
+            while i < vertices {
+                let decoded = ba_fluid_gpu.codec.dequantize_scaled_f16(
+                    bits[i],
+                    column.param,
+                    "liquid scalar column",
+                    i,
+                )?
+                values.push(decoded)
+                i += 1u64
+            }
+            values
+        } else {
+            fail invalid("unknown liquid scalar tag ${column.tag}")
+        }
+        scalars.push(ba_fluid_gpu.PointField { name: column.name, values: values })
+    }
+    validate_scalar_columns(vertices, scalars)?
+    scalars
+}
+
+/// Decode a BSAT v2 scalar cache.
+pub fn decode_scalars_bytes(
+    bytes: [u8],
+    frame: u32,
+    vertex_count: u64,
+) -> Vec<ba_fluid_gpu.PointField> fails { ba_fluid_gpu.FluidError } {
+    let (version, stored_frame, vertices, columns) = read_scalars_header(bytes)?
+    if version != SCALAR_VERSION_V2 {
+        fail invalid("unsupported BSAT version $version (only v2 is supported)")
+    }
+    if stored_frame != frame {
+        fail invalid("wrong liquid scalar frame $stored_frame, expected $frame")
+    }
+    if vertices != vertex_count {
+        fail invalid("liquid scalar cache has $vertices vertices, mesh has $vertex_count")
+    }
+    decode_scalars_v2(bytes, vertices, columns)?
+}
+
+/// Canonical scalar decoder alias.
+pub fn decode_scalars(
+    bytes: [u8],
+    frame: u32,
+    vertex_count: u64,
+) -> Vec<ba_fluid_gpu.PointField> fails { ba_fluid_gpu.FluidError } {
+    decode_scalars_bytes(bytes, frame, vertex_count)?
+}
+
+/// Decode a spray scalar cache with strictly 1x per-drop scalar columns.
+pub fn decode_spray_scalars(
+    bytes: [u8],
+    frame: u32,
+    drops: u64,
+) -> (Vec<ba_fluid_gpu.PointField>, u64) fails { ba_fluid_gpu.FluidError } {
+    let header = peek_scalar_header(bytes)?
+    let stored = header.vertices
+    if stored != drops {
+        fail invalid("spray scalar cache has $stored entries for $drops drops")
+    }
+    let cols = decode_scalars_bytes(bytes, frame, drops)?
+    (cols, stored)
+}
+
+/// Alias for decode_spray_scalars matching the Rust drop-scalar helper.
+pub fn decode_drop_scalars(
+    bytes: [u8],
+    frame: u32,
+    drops: u64,
+) -> (Vec<ba_fluid_gpu.PointField>, u64) fails { ba_fluid_gpu.FluidError } {
+    decode_spray_scalars(bytes, frame, drops)?
+}
+
+/// Encode strictly 1x per-drop spray scalars as BSAT v2.
+pub fn encode_spray_scalars_1x(
+    frame: u32,
+    drops: u64,
+    scalars: Vec<ba_fluid_gpu.PointField>,
+    compression: ba_fluid_gpu.config.CacheCompression,
+) -> Vec<u8> fails { ba_fluid_gpu.FluidError } {
+    for col in scalars {
+        if col.values.len() != drops {
+            fail invalid("spray scalar '${col.name}' has ${col.values.len()} entries for $drops drops")
+        }
+    }
+    encode_scalars_v2(frame, drops, scalars, compression)?
+}
+
+/// Return the index of the trailing optical drop fields in a field list.
+pub fn drop_fields_start(fields: Vec<ba_fluid_gpu.PointField>) -> u64 fails { ba_fluid_gpu.FluidError } {
+    let n = fields.len()
+    if n < 3u64 {
+        fail invalid("missing optical fields")
+    }
+    let start = n - 3u64
+    let i: u64 = 0u64
+    while i < 3u64 {
+        if fields[start + i].name != DROP_FIELDS[i] {
+            fail invalid("missing optical fields")
+        }
+        i += 1u64
+    }
+    start
+}
+
+/// Expand compact per-sphere scalar entries (length mc_verts + sphere_count)
+/// into per-vertex entries (length mc_verts + sphere_count * 42).
+pub fn expand_sphere_scalars(
+    mut scalars: Vec<ba_fluid_gpu.PointField>,
+    mc_verts: u64,
+    sphere_count: u64,
+) fails { ba_fluid_gpu.FluidError } {
+    let compact = ba_fluid_gpu.checked_add_u64(mc_verts, sphere_count, "liquid scalar count overflow")?
+    let tail = ba_fluid_gpu.checked_mul_u64(sphere_count, DROPLET_VERTICES, "liquid scalar count overflow")?
+    let expanded_len = ba_fluid_gpu.checked_add_u64(mc_verts, tail, "liquid scalar count overflow")?
+    for col in mut scalars {
+        if col.values.len() != compact {
+            fail invalid("liquid scalar cache has ${col.values.len()} entries, expected $compact")
+        }
+        let expanded = ba_fluid_gpu.codec.try_vec_with_capacity<f32>(expanded_len, "liquid scalar values")?
+        let i: u64 = 0u64
+        while i < mc_verts {
+            expanded.push(col.values[i])
+            i += 1u64
+        }
+        let j: u64 = mc_verts
+        while j < compact {
+            let value = col.values[j]
+            let k: u64 = 0u64
+            while k < DROPLET_VERTICES {
+                expanded.push(value)
+                k += 1u64
+            }
+            j += 1u64
+        }
+        col.values = expanded
+    }
+}
+
+/// Decode liquid sidecar scalars for a mesh plus ballistic spheres. When
+/// expand is true, compact per-sphere columns are expanded to per-vertex.
+pub fn decode_liquid_scalars(
+    bytes: [u8],
+    frame: u32,
+    mc_verts: u64,
+    sphere_count: u64,
+    expand: bool,
+) -> (Vec<ba_fluid_gpu.PointField>, u64) fails { ba_fluid_gpu.FluidError } {
+    let header = peek_scalar_header(bytes)?
+    let stored = header.vertices
+    let compact = ba_fluid_gpu.checked_add_u64(mc_verts, sphere_count, "liquid scalar count overflow")?
+    let expanded_tail = ba_fluid_gpu.checked_mul_u64(sphere_count, DROPLET_VERTICES, "liquid scalar count overflow")?
+    let expanded = ba_fluid_gpu.checked_add_u64(mc_verts, expanded_tail, "liquid scalar count overflow")?
+    if stored != compact && stored != expanded {
+        fail invalid("liquid scalar cache has $stored vertices, expected $compact or $expanded")
+    }
+    let cols = decode_scalars_bytes(bytes, frame, stored)?
+    if expand && stored == compact && sphere_count > 0u64 {
+        expand_sphere_scalars(mut cols, mc_verts, sphere_count)?
+    }
+    (cols, stored)
+}
+
+/// Collapse per-vertex ballistic sphere tails (42 equal or averaged values per
+/// sphere) back to one value per sphere, truncating columns to mc_v + sc.
+pub fn collapse_sphere_scalars(
+    mut cols: Vec<ba_fluid_gpu.PointField>,
+    mc_v: u64,
+    sc: u64,
+    compression: ba_fluid_gpu.config.CacheCompression,
+) fails { ba_fluid_gpu.FluidError } {
+    let tail_span = ba_fluid_gpu.checked_mul_u64(sc, DROPLET_VERTICES, "liquid scalar count overflow")?
+    let tail_end = ba_fluid_gpu.checked_add_u64(mc_v, tail_span, "liquid scalar count overflow")?
+    let lossless = !visually_lossless(compression)
+    let all_identical = for col in cols {
+        if col.values.len() < tail_end || !sphere_tail_identical(col.values.view_of(), mc_v, sc, tail_end) {
+            break false
+        }
+    } else {
+        true
+    }
+    if lossless && !all_identical {
+        return
+    }
+    for col in mut cols {
+        if col.values.len() < tail_end {
+            fail invalid("liquid scalar cache shorter than ballistic sphere expansion")
+        }
+        let collapsed = ba_fluid_gpu.codec.try_vec_with_capacity<f32>(sc, "collapsed ballistic scalars")?
+        let s: u64 = 0u64
+        while s < sc {
+            let base = mc_v + s * DROPLET_VERTICES
+            let first_bits = std.f32.to_bits(col.values[base])
+            let identical = true
+            let k: u64 = 1u64
+            while k < DROPLET_VERTICES {
+                if std.f32.to_bits(col.values[base + k]) != first_bits {
+                    identical = false
+                    break
+                }
+                k += 1u64
+            }
+            let value = if identical {
+                col.values[base]
+            } else {
+                let sum: f64 = 0.0f64
+                let j: u64 = 0u64
+                while j < DROPLET_VERTICES {
+                    sum += col.values[base + j].to_f64()
+                    j += 1u64
+                }
+                (sum / DROPLET_VERTICES.to_f64()).to_f32()
+            }
+            collapsed.push(value)
+            s += 1u64
+        }
+        let i: u64 = 0u64
+        while i < sc {
+            col.values[mc_v + i] = collapsed[i]
+            i += 1u64
+        }
+        col.values.truncate(mc_v + sc)
+    }
+}
+
+priv fn sphere_tail_identical(vals: [f32], mc_v: u64, sc: u64, tail_end: u64) -> bool {
+    if vals.len() < tail_end {
+        return false
+    }
+    let s: u64 = 0u64
+    while s < sc {
+        let base = mc_v + s * DROPLET_VERTICES
+        let first_bits = std.f32.to_bits(vals[base])
+        let k: u64 = 1u64
+        while k < DROPLET_VERTICES {
+            if std.f32.to_bits(vals[base + k]) != first_bits {
+                return false
+            }
+            k += 1u64
+        }
+        s += 1u64
+    }
+    true
+}
+
+/// Returns true if a BSAT v2 payload uses any scaled-f16 column.
+pub fn bsat_v2_has_scaled_f16(bytes: [u8]) -> bool fails { ba_fluid_gpu.FluidError } {
+    let (_version, _, _, columns) = read_scalars_header(bytes)?
+    let offset: u64 = SCALAR_V2_HEADER_LEN
+    let ci: u64 = 0u64
+    while ci < columns {
+        let name_len = ba_fluid_gpu.codec.read_u32_le(bytes, mut offset, "BSAT v2 column name")?.to_u64()
+        let _ = ba_fluid_gpu.codec.read_bytes_range(bytes, mut offset, name_len, "BSAT v2 column name")?
+        let tag = ba_fluid_gpu.codec.read_u8(bytes, mut offset, "BSAT v2 column tag")?
+        if tag == SCALAR_TAG_ALL_ZERO {
+        } else if tag == SCALAR_TAG_CONST_F32 {
+            let _ = ba_fluid_gpu.codec.read_f32_le(bytes, mut offset, "BSAT v2 const")?
+        } else if tag == SCALAR_TAG_F32_SHUF_ZSTD {
+            let _ = ba_fluid_gpu.codec.read_chunk_range(bytes, mut offset, "BSAT v2 f32 chunk")?
+        } else if tag == SCALAR_TAG_SCALED_F16_SHUF_ZSTD {
+            return true
+        } else {
+            fail invalid("unknown liquid scalar encoding tag $tag")
+        }
+        ci += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Droplet axes, 42v/80t template and spray tessellation
+// ---------------------------------------------------------------------------
+
+/// Local playback semi-axes for a filtered spray, film or bubble record.
+/// Droplets oscillate oblate along local +Z (+v_rel) using Beard-Chuang
+/// flattening E_eq(We) = 1 / (1 + 0.040 * We^1.23) with surface tension
+/// sigma = 0.072 N/m.
+pub fn droplet_axes(radius: f32, kind: f32, speed: f32, wall_limit: f32) -> [f32; 3] {
+    droplet_axes_for_sigma(radius, kind, speed, wall_limit, 0.072f32)
+}
+
+/// Local playback semi-axes with an explicit surface tension sigma.
+pub fn droplet_axes_for_sigma(
+    radius: f32,
+    kind: f32,
+    speed: f32,
+    wall_limit: f32,
+    sigma: f32,
+) -> [f32; 3] {
+    let cap = std.f32.max(wall_limit, 0.0f32)
+    if kind != 0.0f32 || radius <= 0.0f32 {
+        let r = std.f32.min(radius, cap)
+        return [r, r, r]
+    }
+    let r = std.f32.min(radius, cap)
+    if r <= 0.0f32 || cap <= r {
+        return [r, r, r]
+    }
+    let surface_tension = if sigma > 0.0f32 && std.f32.is_finite(sigma) {
+        sigma
+    } else {
+        return [r, r, r]
+    }
+    let we = 1.2f32 * speed * speed * (2.0f32 * r) / surface_tension
+    if !(we > 0.0f32) || !std.f32.is_finite(we) {
+        return [r, r, r]
+    }
+    let e_eq = 1.0f32 / (1.0f32 + 0.040f32 * std.f32.pow(we, 1.23f32))
+    let s_perp = std.f32.pow(e_eq, -1.0f32 / 3.0f32)
+    let s_par = std.f32.pow(e_eq, 2.0f32 / 3.0f32)
+    if r * s_perp > cap {
+        s_perp = cap / r
+        let cap_ratio = cap / r
+        let s_par_unclamped = 1.0f32 / (s_perp * s_perp)
+        s_par = std.f32.min(s_par_unclamped, cap_ratio)
+    }
+    [r * s_perp, r * s_perp, r * s_par]
+}
+
+/// Build the 42-vertex, 80-triangle unit droplet template (8 meridians x
+/// 6 rings) with cardinal poles at indices 0..6.
+pub fn droplet_template() -> DropletTemplate {
+    let verts: [[f32; 3]; 42] = [[0.0f32, 0.0f32, 0.0f32]; 42]
+    verts[0] = [0.0f32, 0.0f32, 1.0f32]
+    verts[1] = [0.0f32, 0.0f32, -1.0f32]
+    verts[2] = [1.0f32, 0.0f32, 0.0f32]
+    verts[3] = [-1.0f32, 0.0f32, 0.0f32]
+    verts[4] = [0.0f32, 1.0f32, 0.0f32]
+    verts[5] = [0.0f32, -1.0f32, 0.0f32]
+    let ring_idx: [[u32; 8]; 7] = [[0u32; 8]; 7]
+    let next: u64 = 6u64
+    let r: u64 = 1u64
+    while r < 6u64 {
+        let theta = ba_fluid_gpu.PI_F32 * r.to_f32() / 6.0f32
+        let sin_t = std.f32.sin(theta)
+        let cos_t = std.f32.cos(theta)
+        let s: u64 = 0u64
+        while s < 8u64 {
+            let cardinal = r == 3u64 && (s == 0u64 || s == 2u64 || s == 4u64 || s == 6u64)
+            if cardinal {
+                if s == 0u64 {
+                    ring_idx[r][s] = 2u32
+                } else if s == 2u64 {
+                    ring_idx[r][s] = 4u32
+                } else if s == 4u64 {
+                    ring_idx[r][s] = 3u32
+                } else {
+                    ring_idx[r][s] = 5u32
+                }
+            } else {
+                let phi = ba_fluid_gpu.TAU_F32 * s.to_f32() / 8.0f32
+                verts[next] = [
+                    sin_t * std.f32.cos(phi),
+                    sin_t * std.f32.sin(phi),
+                    cos_t,
+                ]
+                ring_idx[r][s] = next.to_u32()
+                next += 1u64
+            }
+            s += 1u64
+        }
+        r += 1u64
+    }
+    let faces: [[u32; 3]; 80] = [[0u32, 0u32, 0u32]; 80]
+    let f: u64 = 0u64
+    // North pole cap.
+    let s: u64 = 0u64
+    while s < 8u64 {
+        let s1 = (s + 1u64) % 8u64
+        faces[f] = [0u32, ring_idx[1u64][s], ring_idx[1u64][s1]]
+        f += 1u64
+        s += 1u64
+    }
+    // Interior latitude bands.
+    let r: u64 = 1u64
+    while r < 5u64 {
+        let s: u64 = 0u64
+        while s < 8u64 {
+            let s1 = (s + 1u64) % 8u64
+            let a = ring_idx[r][s]
+            let b = ring_idx[r + 1u64][s]
+            let c = ring_idx[r + 1u64][s1]
+            let d = ring_idx[r][s1]
+            faces[f] = [a, b, c]
+            f += 1u64
+            faces[f] = [a, c, d]
+            f += 1u64
+            s += 1u64
+        }
+        r += 1u64
+    }
+    // South pole cap.
+    let s: u64 = 0u64
+    while s < 8u64 {
+        let s1 = (s + 1u64) % 8u64
+        faces[f] = [ring_idx[5u64][s], 1u32, ring_idx[5u64][s1]]
+        f += 1u64
+        s += 1u64
+    }
+    DropletTemplate { verts, faces }
+}
+
+pub fn DropletTemplate.new() -> DropletTemplate {
+    droplet_template()
+}
+
+/// Build a 1-point-per-droplet point cloud surface (0 triangles) carrying
+/// every whitewater particle's position, velocity and base scalar attributes.
+pub fn spray_points_from_whitewater(
+    points: Vec<ba_fluid_gpu.GpuWhitewater>,
+) -> ba_fluid_gpu.Surface fails { ba_fluid_gpu.FluidError } {
+    let count = points.len()
+    let radius = ba_fluid_gpu.codec.try_vec_with_capacity<f32>(count, "spray radius")?
+    let age = ba_fluid_gpu.codec.try_vec_with_capacity<f32>(count, "spray age")?
+    let lifetime = ba_fluid_gpu.codec.try_vec_with_capacity<f32>(count, "spray lifetime")?
+    let kind_col = ba_fluid_gpu.codec.try_vec_with_capacity<f32>(count, "spray kind")?
+    let slot = ba_fluid_gpu.codec.try_vec_with_capacity<f32>(count, "spray slot")?
+    let mesh = ba_fluid_gpu.FluidMesh {
+        positions: ba_fluid_gpu.codec.try_vec_with_capacity<[f32; 3]>(count, "spray positions")?,
+        velocities: ba_fluid_gpu.codec.try_vec_with_capacity<[f32; 3]>(count, "spray velocities")?,
+    }
+    let i: u64 = 0u64
+    while i < count {
+        let w = points[i]
+        let meta0 = w.meta[0]
+        let life = w.pos_life[3]
+        if meta0 <= 0.0f32 || life <= 0.0f32 || life > w.meta[1] + 1.0e-5f32 {
+            fail invalid("invalid spray radius or lifetime")
+        }
+        mesh.positions.push([w.pos_life[0], w.pos_life[1], w.pos_life[2]])
+        mesh.velocities.push([w.vel_kind[0], w.vel_kind[1], w.vel_kind[2]])
+        radius.push(meta0)
+        age.push(w.meta[1] - life)
+        lifetime.push(w.meta[1])
+        kind_col.push(w.vel_kind[3])
+        slot.push(w.meta[3])
+        i += 1u64
+    }
+    let scalars = ba_fluid_gpu.codec.try_vec_with_capacity<ba_fluid_gpu.PointField>(5u64, "spray scalars")?
+    scalars.push(ba_fluid_gpu.PointField { name: "radius", values: radius })
+    scalars.push(ba_fluid_gpu.PointField { name: "age", values: age })
+    scalars.push(ba_fluid_gpu.PointField { name: "lifetime", values: lifetime })
+    scalars.push(ba_fluid_gpu.PointField { name: "kind", values: kind_col })
+    scalars.push(ba_fluid_gpu.PointField { name: "slot", values: slot })
+    ba_fluid_gpu.Surface { mesh: mesh, scalars: scalars }
+}
+
+/// Tessellate spray droplets into closed watertight 42v/80t smooth ellipsoids.
+pub fn droplets_from_whitewater(
+    points: Vec<ba_fluid_gpu.GpuWhitewater>,
+    fps: f32,
+) -> ba_fluid_gpu.Surface fails { ba_fluid_gpu.FluidError } {
+    let _ = fps
+    droplets_with_limits(points, .None, .None)?
+}
+
+/// Like droplets_from_whitewater, applying per-particle film_radius and wall_limit clamps.
+pub fn droplets_with_limits(
+    points: Vec<ba_fluid_gpu.GpuWhitewater>,
+    film_radii: Option<Vec<f32>>,
+    wall_limits: Option<Vec<f32>>,
+) -> ba_fluid_gpu.Surface fails { ba_fluid_gpu.FluidError } {
+    let film_col: Vec<f32> = match film_radii.clone() {
+        .Some(col) => col,
+        .None => Vec.new<f32>(),
+    }
+    let wall_col: Vec<f32> = match wall_limits.clone() {
+        .Some(col) => col,
+        .None => Vec.new<f32>(),
+    }
+    let tpl = droplet_template()
+    let count = points.len()
+    let vertex_total = ba_fluid_gpu.checked_mul_u64(count, DROPLET_VERTICES, "spray topology count overflow")?
+    let index_total = ba_fluid_gpu.checked_mul_u64(count, DROPLET_INDICES, "spray topology count overflow")?
+    let mesh = ba_fluid_gpu.FluidMesh {
+        positions: ba_fluid_gpu.codec.try_vec_with_capacity<[f32; 3]>(vertex_total, "spray positions")?,
+        normals: ba_fluid_gpu.codec.try_vec_with_capacity<[f32; 3]>(vertex_total, "spray normals")?,
+        velocities: ba_fluid_gpu.codec.try_vec_with_capacity<[f32; 3]>(vertex_total, "spray velocities")?,
+        indices: ba_fluid_gpu.codec.try_vec_with_capacity<u32>(index_total, "spray indices")?,
+    }
+    let radius = ba_fluid_gpu.codec.try_vec_with_capacity<f32>(vertex_total, "spray radius")?
+    let age = ba_fluid_gpu.codec.try_vec_with_capacity<f32>(vertex_total, "spray age")?
+    let lifetime = ba_fluid_gpu.codec.try_vec_with_capacity<f32>(vertex_total, "spray lifetime")?
+    let kind_col = ba_fluid_gpu.codec.try_vec_with_capacity<f32>(vertex_total, "spray kind")?
+    let slot = ba_fluid_gpu.codec.try_vec_with_capacity<f32>(vertex_total, "spray slot")?
+
+    let idx: u64 = 0u64
+    while idx < count {
+        let w = points[idx]
+        let meta0 = w.meta[0]
+        let life = w.pos_life[3]
+        if meta0 <= 0.0f32 || life <= 0.0f32 || life > w.meta[1] + 1.0e-5f32 {
+            fail invalid("invalid spray radius or lifetime")
+        }
+        let x = w.pos_life[0]
+        let y = w.pos_life[1]
+        let z = w.pos_life[2]
+        let vx = w.vel_kind[0]
+        let vy = w.vel_kind[1]
+        let vz = w.vel_kind[2]
+        let kind = w.vel_kind[3]
+        let particle_radius = meta0
+        if kind == 1.0f32 && idx < film_col.len() {
+            let fr = film_col[idx]
+            if fr > 0.0f32 {
+                particle_radius = fr
+            }
+        }
+        let cap = std.f32.MAX
+        if idx < wall_col.len() {
+            cap = wall_col[idx]
+        }
+        let velocity: [f32; 3] = [vx, vy, vz]
+        let speed = ba_fluid_gpu.v3_len(velocity)
+        let direction = ba_fluid_gpu.v3_normalize_or(velocity, [0.0f32, 0.0f32, 1.0f32])
+        let axes = droplet_axes(particle_radius, kind, speed, cap)
+        let ax = axes[0]
+        let ay = axes[1]
+        let az = axes[2]
+        let helper: [f32; 3] = if std.f32.abs(direction[2]) < 0.9f32 {
+            [0.0f32, 0.0f32, 1.0f32]
+        } else {
+            [1.0f32, 0.0f32, 0.0f32]
+        }
+        let across_raw = ba_fluid_gpu.v3_cross(direction, helper)
+        let across = ba_fluid_gpu.v3_normalize_or(across_raw, [1.0f32, 0.0f32, 0.0f32])
+        let side = ba_fluid_gpu.v3_cross(direction, across)
+        let center: [f32; 3] = [x, y, z]
+        if mesh.positions.len() > std.u32.MAX.to_u64() {
+            fail invalid("spray topology count overflow")
+        }
+        let base = mesh.positions.len().to_u32()
+        let inv_ax = if ax > 1.0e-12f32 { 1.0f32 / ax } else { 0.0f32 }
+        let inv_ay = if ay > 1.0e-12f32 { 1.0f32 / ay } else { 0.0f32 }
+        let inv_az = if az > 1.0e-12f32 { 1.0f32 / az } else { 0.0f32 }
+        let vk: u64 = 0u64
+        while vk < DROPLET_VERTICES {
+            let u = tpl.verts[vk]
+            let ux = u[0]
+            let uy = u[1]
+            let uz = u[2]
+            let offset = ba_fluid_gpu.v3_add(
+                ba_fluid_gpu.v3_add(
+                    ba_fluid_gpu.v3_scale(across, ux * ax),
+                    ba_fluid_gpu.v3_scale(side, uy * ay),
+                ),
+                ba_fluid_gpu.v3_scale(direction, uz * az),
+            )
+            mesh.positions.push(ba_fluid_gpu.v3_add(center, offset))
+            let raw_n = ba_fluid_gpu.v3_add(
+                ba_fluid_gpu.v3_add(
+                    ba_fluid_gpu.v3_scale(across, ux * inv_ax),
+                    ba_fluid_gpu.v3_scale(side, uy * inv_ay),
+                ),
+                ba_fluid_gpu.v3_scale(direction, uz * inv_az),
+            )
+            let fallback_raw = ba_fluid_gpu.v3_add(
+                ba_fluid_gpu.v3_add(
+                    ba_fluid_gpu.v3_scale(across, ux),
+                    ba_fluid_gpu.v3_scale(side, uy),
+                ),
+                ba_fluid_gpu.v3_scale(direction, uz),
+            )
+            let fallback_n = ba_fluid_gpu.v3_normalize_or(fallback_raw, [0.0f32, 0.0f32, 1.0f32])
+            mesh.normals.push(ba_fluid_gpu.v3_normalize_or(raw_n, fallback_n))
+            mesh.velocities.push([vx, vy, vz])
+            vk += 1u64
+        }
+        let face_i: u64 = 0u64
+        while face_i < DROPLET_TRIANGLES {
+            let face = tpl.faces[face_i]
+            let c0 = ba_fluid_gpu.checked_add_u32(base, face[0], "spray topology count overflow")?
+            let c1 = ba_fluid_gpu.checked_add_u32(base, face[1], "spray topology count overflow")?
+            let c2 = ba_fluid_gpu.checked_add_u32(base, face[2], "spray topology count overflow")?
+            mesh.indices.push(c0)
+            mesh.indices.push(c1)
+            mesh.indices.push(c2)
+            face_i += 1u64
+        }
+        let radius_value = meta0
+        let age_value = w.meta[1] - life
+        let lifetime_value = w.meta[1]
+        let kind_value = kind
+        let slot_value = w.meta[3]
+        let rep: u64 = 0u64
+        while rep < DROPLET_VERTICES {
+            radius.push(radius_value)
+            age.push(age_value)
+            lifetime.push(lifetime_value)
+            kind_col.push(kind_value)
+            slot.push(slot_value)
+            rep += 1u64
+        }
+        idx += 1u64
+    }
+    let scalars = ba_fluid_gpu.codec.try_vec_with_capacity<ba_fluid_gpu.PointField>(5u64, "spray scalars")?
+    scalars.push(ba_fluid_gpu.PointField { name: "radius", values: radius })
+    scalars.push(ba_fluid_gpu.PointField { name: "age", values: age })
+    scalars.push(ba_fluid_gpu.PointField { name: "lifetime", values: lifetime })
+    scalars.push(ba_fluid_gpu.PointField { name: "kind", values: kind_col })
+    scalars.push(ba_fluid_gpu.PointField { name: "slot", values: slot })
+    ba_fluid_gpu.Surface { mesh: mesh, scalars: scalars }
+}
+
+priv fn find_scalar_column_clone(
+    scalars: Vec<ba_fluid_gpu.PointField>,
+    name: str,
+) -> Option<Vec<f32>> {
+    for col in scalars {
+        if col.name == name {
+            return .Some(col.values.clone())
+        }
+    }
+    .None
+}
+
+priv fn expand_drop_column_to_vertices(
+    col: ba_fluid_gpu.PointField,
+    drops: u64,
+) -> ba_fluid_gpu.PointField fails { ba_fluid_gpu.FluidError } {
+    let stored = col.values.len()
+    if stored != drops {
+        fail invalid("spray scalar '${col.name}' has $stored entries for $drops drops")
+    }
+    let stored_42 = ba_fluid_gpu.checked_mul_u64(drops, DROPLET_VERTICES, "spray scalar count overflow")?
+    let expanded = ba_fluid_gpu.codec.try_vec_with_capacity<f32>(stored_42, "spray scalar values")?
+    let i: u64 = 0u64
+    while i < drops {
+        let value = col.values[i]
+        let k: u64 = 0u64
+        while k < DROPLET_VERTICES {
+            expanded.push(value)
+            k += 1u64
+        }
+        i += 1u64
+    }
+    ba_fluid_gpu.PointField { name: col.name.clone(), values: expanded }
+}
+
+/// Build a closed watertight 42v/80t spray droplet surface from whitewater
+/// particles and strictly 1x per-drop scalar columns; output per-vertex
+/// scalars are 42x.
+pub fn spray_surface_from_whitewater(
+    points: Vec<ba_fluid_gpu.GpuWhitewater>,
+    scalars_1x: Vec<ba_fluid_gpu.PointField>,
+) -> ba_fluid_gpu.Surface fails { ba_fluid_gpu.FluidError } {
+    let drops = points.len()
+    for col in scalars_1x {
+        if col.values.len() != drops {
+            fail invalid("spray scalar '${col.name}' has ${col.values.len()} entries for $drops drops")
+        }
+    }
+    let film_radii = find_scalar_column_clone(scalars_1x, "film_radius")
+    let wall_limits = find_scalar_column_clone(scalars_1x, "wall_limit")
+    let surface = droplets_with_limits(points, film_radii, wall_limits)?
+    for col in scalars_1x {
+        let expanded = expand_drop_column_to_vertices(col, drops)?
+        surface.scalars.push(expanded)
+    }
+    surface
+}
+
+/// Build a 1-point-per-droplet surface with strictly 1x per-drop scalar
+/// columns.
+pub fn spray_point_surface_from_whitewater(
+    points: Vec<ba_fluid_gpu.GpuWhitewater>,
+    scalars_1x: Vec<ba_fluid_gpu.PointField>,
+) -> ba_fluid_gpu.Surface fails { ba_fluid_gpu.FluidError } {
+    let surface = spray_points_from_whitewater(points)?
+    let drops = surface.mesh.positions.len()
+    for col in scalars_1x {
+        if col.values.len() != drops {
+            fail invalid("spray scalar '${col.name}' has ${col.values.len()} entries for $drops drops")
+        }
+        surface.scalars.push(col.clone())
+    }
+    surface
+}
+
+// ---------------------------------------------------------------------------
+// .ba_mseq grid-plane encode / decode (header + 4 zlib f32 planes)
+// ---------------------------------------------------------------------------
+
+/// Encode a regular grid layer as a 16-byte header plus four zlib-compressed,
+/// row-major little-endian f32 planes in one stream.
+pub fn encode_mseq(
+    header: [u32; 4],
+    cells: [[f32; 4]],
+) -> Vec<u8> fails { ba_fluid_gpu.FluidError } {
+    let count = cells.len()
+    let raw_len = ba_fluid_gpu.checked_mul_u64(count, 16u64, "grid plane size overflow")?
+    let raw = ba_fluid_gpu.codec.try_vec_with_capacity<u8>(raw_len, "grid planes")?
+    let lane: u64 = 0u64
+    while lane < 4u64 {
+        let i: u64 = 0u64
+        while i < count {
+            raw.push_u32_le(std.f32.to_bits(cells[i][lane]))
+            i += 1u64
+        }
+        lane += 1u64
+    }
+    let compressed = std.compress.deflate.deflate_zlib_level(raw.view_of(), 3u8)
+    let total = ba_fluid_gpu.checked_add_u64(16u64, compressed.len(), "grid cache size overflow")?
+    let out = ba_fluid_gpu.codec.try_vec_with_capacity<u8>(total, "grid cache")?
+    let h: u64 = 0u64
+    while h < 4u64 {
+        out.push_u32_le(header[h])
+        h += 1u64
+    }
+    out.push_bytes(compressed.view_of())
+    out
+}
+
+/// Convenience Vec wrapper around encode_mseq.
+pub fn encode_mseq_vec(
+    header: [u32; 4],
+    cells: Vec<[f32; 4]>,
+) -> Vec<u8> fails { ba_fluid_gpu.FluidError } {
+    encode_mseq(header, cells.view_of())?
+}
+
+/// Decode a .ba_mseq grid whose 16-byte header matches the expected header.
+pub fn decode_mseq(
+    header: [u32; 4],
+    bytes: [u8],
+) -> Vec<[f32; 4]> fails { ba_fluid_gpu.FluidError } {
+    if bytes.len() < 16u64 {
+        fail invalid("wrong grid layer, version, dimensions or frame")
+    }
+    let h: u64 = 0u64
+    while h < 4u64 {
+        let stored = std.bytes.load_u32_le(bytes, h * 4u64)
+        if stored != header[h] {
+            fail invalid("wrong grid layer, version, dimensions or frame")
+        }
+        h += 1u64
+    }
+    let count = ba_fluid_gpu.checked_mul_u64(
+        header[2].to_u64(),
+        header[3].to_u64(),
+        "grid dimensions overflow",
+    )?
+    let expected_len = ba_fluid_gpu.checked_mul_u64(count, 16u64, "grid size overflow")?
+    let opts = std.compress.deflate.Options {
+        max_out: expected_len,
+        max_blocks: std.u64.MAX,
+        size_hint: 0u64,
+    }
+    let decoded = std.compress.deflate.inflate_zlib(bytes[16u64..bytes.len()], opts) catch {
+        _ => fail invalid("invalid grid data")
+    }
+    if decoded.len() != expected_len {
+        fail invalid("truncated or oversized grid")
+    }
+    let cells = ba_fluid_gpu.codec.try_vec_with_capacity<[f32; 4]>(count, "grid cells")?
+    let plane_stride = count * 4u64
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * 4u64
+        let a = std.f32.from_bits(std.bytes.load_u32_le(decoded.view_of(), base))
+        let b = std.f32.from_bits(std.bytes.load_u32_le(decoded.view_of(), plane_stride + base))
+        let c = std.f32.from_bits(std.bytes.load_u32_le(decoded.view_of(), 2u64 * plane_stride + base))
+        let d = std.f32.from_bits(std.bytes.load_u32_le(decoded.view_of(), 3u64 * plane_stride + base))
+        cells.push([a, b, c, d])
+        i += 1u64
+    }
+    cells
+}
+
+// ---------------------------------------------------------------------------
+// LiquidParts flat-mesh expansion
+// ---------------------------------------------------------------------------
+
+pub fn LiquidParts.empty() -> LiquidParts {
+    LiquidParts {}
+}
+
+/// Expand unexpanded ballistic spheres into a closed watertight 42v/80t
+/// flat mesh Surface and replicate per-sphere scalars to per-vertex ONLY for
+/// that expanded mesh. Parametric LiquidParts keeps per-sphere scalars.
+pub fn LiquidParts.expand_to_surface(
+    move parts: LiquidParts,
+) -> ba_fluid_gpu.Surface fails { ba_fluid_gpu.FluidError } {
+    let LiquidParts { surface, spheres, sphere_scalars, transform, droplets, droplet_scalars } = move parts
+    let mesh = std.mem.replace(mut surface.mesh, ba_fluid_gpu.FluidMesh {})
+    let scalars = std.mem.replace(mut surface.scalars, Vec.new<ba_fluid_gpu.PointField>())
+    let sphere_count = spheres.len()
+    let droplet_count = droplets.len()
+    if sphere_count == 0u64 && droplet_count == 0u64 {
+        return ba_fluid_gpu.Surface { mesh: mesh, scalars: scalars }
+    }
+    let mc_verts = mesh.positions.len()
+    for col in scalars {
+        if col.values.len() != mc_verts {
+            fail invalid("liquid scalar cache has ${col.values.len()} entries, expected $mc_verts")
+        }
+    }
+    if sphere_count > 0u64 {
+        for col in sphere_scalars {
+            if col.values.len() != sphere_count {
+                fail invalid("liquid scalar cache has ${col.values.len()} sphere entries, expected $sphere_count")
+            }
+        }
+        ba_fluid_gpu.mesh_ops.append_ballistic_spheres(mut mesh, spheres.view_of(), transform)?
+        for scol in sphere_scalars {
+            let found = false
+            for col in mut scalars {
+                if col.name == scol.name {
+                    let i: u64 = 0u64
+                    while i < sphere_count {
+                        let value = scol.values[i]
+                        let k: u64 = 0u64
+                        while k < DROPLET_VERTICES {
+                            col.values.push(value)
+                            k += 1u64
+                        }
+                        i += 1u64
+                    }
+                    found = true
+                }
+            }
+            if !found {
+                fail invalid("missing matching surface scalar column '${scol.name}'")
+            }
+        }
+    }
+    if droplet_count > 0u64 {
+        if !droplet_scalars.is_empty() {
+            for col in droplet_scalars {
+                if col.values.len() != droplet_count {
+                    fail invalid("liquid scalar cache has ${col.values.len()} droplet entries, expected $droplet_count")
+                }
+            }
+        }
+        let bank = ba_fluid_gpu.droplet_bank.ArchetypeBank.new()
+        ba_fluid_gpu.bainst.expand_droplets_to_mesh(mut mesh, droplets.view_of(), 0u8, mut bank)?
+        if !droplet_scalars.is_empty() {
+            let vertex_counts = Vec.with_capacity<u64>(droplet_count)
+            let di = 0u64
+            while di < droplet_count {
+                let d = droplets[di]
+                let count = 0u64
+                if d.r_eq > 0.0f32 {
+                    let slot = bank.get(d.archetype_id, 0u8)
+                    if slot is .Some(m) {
+                        count = m.positions.len()
+                    } else {
+                        fail invalid("droplet archetype ${d.archetype_id} LOD0 missing after expansion")
+                    }
+                }
+                vertex_counts.push(count)
+                di += 1u64
+            }
+            for scol in droplet_scalars {
+                let found = false
+                for col in mut scalars {
+                    if col.name == scol.name {
+                        let i: u64 = 0u64
+                        while i < droplet_count {
+                            let value = scol.values[i]
+                            let k: u64 = 0u64
+                            let reps = vertex_counts[i]
+                            while k < reps {
+                                col.values.push(value)
+                                k += 1u64
+                            }
+                            i += 1u64
+                        }
+                        found = true
+                    }
+                }
+                if !found {
+                    fail invalid("missing matching surface scalar column '${scol.name}'")
+                }
+            }
+        }
+    }
+    for col in scalars {
+        if col.values.len() != mesh.positions.len() {
+            fail invalid("liquid scalar column '${col.name}' has ${col.values.len()} values for ${mesh.positions.len()} vertices")
+        }
+    }
+    ba_fluid_gpu.Surface { mesh: mesh, scalars: scalars }
+}
+
+/// Alias for expand_to_surface.
+pub fn LiquidParts.to_surface(
+    move parts: LiquidParts,
+) -> ba_fluid_gpu.Surface fails { ba_fluid_gpu.FluidError } {
+    parts.expand_to_surface()?
+}

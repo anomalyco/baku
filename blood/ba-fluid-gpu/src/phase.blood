@@ -1,0 +1,539 @@
+namespace ba_fluid_gpu.phase
+
+// A phase is a patch, not another solver. The four material columns are
+// shared by all sources; the first is always the domain liquid.
+
+@derive(Eq)
+pub struct PhaseConfig {
+    pub preset: Option<str> = .None
+    pub color: Option<[f32; 3]> = .None
+    pub absorption: Option<[f32; 3]> = .None
+    pub roughness: Option<f32> = .None
+    pub subsurface: Option<f32> = .None
+    pub ior: Option<f32> = .None
+    pub transmission_weight: Option<f32> = .None
+    pub rest_density: Option<f32> = .None
+    pub viscosity: Option<f32> = .None
+    pub viscosity_zero: Option<f32> = .None
+    pub viscosity_inf: Option<f32> = .None
+    pub relaxation_s: Option<f32> = .None
+    pub shear_thinning_index: Option<f32> = .None
+    pub yield_stress: Option<f32> = .None
+    pub surface_tension: Option<f32> = .None
+    pub mixing_rate: Option<f32> = .None
+}
+
+priv fn phase_f32_value(x: f32) -> std.json.Value {
+    if !std.f32.is_finite(x) { return .Null }
+    std.json.Value.Number { value: std.json.Number { text: std.json.encode(x) } }
+}
+
+priv fn phase_json_list3(v: [f32; 3]) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    std.buf.push(mut items, phase_f32_value(v[0]))
+    std.buf.push(mut items, phase_f32_value(v[1]))
+    std.buf.push(mut items, phase_f32_value(v[2]))
+    std.json.Value.List { items: items }
+}
+
+priv fn phase_json_list4(v: [f32; 4]) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    std.buf.push(mut items, phase_f32_value(v[0]))
+    std.buf.push(mut items, phase_f32_value(v[1]))
+    std.buf.push(mut items, phase_f32_value(v[2]))
+    std.buf.push(mut items, phase_f32_value(v[3]))
+    std.json.Value.List { items: items }
+}
+
+priv fn phase_opt_str(key: str, v: std.json.Value) -> Option<str> fails { ba_fluid_gpu.FluidError } {
+    if v is .Null { return .None }
+    if v is .Str {
+        let name = match v.clone() {
+            .Str { value } => value,
+            _ => "",
+        }
+        return .Some(name)
+    }
+    fail ba_fluid_gpu.err_config("invalid phase.$key: expected string")
+}
+
+priv fn phase_list_f32(key: str, v: std.json.Value) -> f32 fails { ba_fluid_gpu.FluidError } {
+    match v.as_f64() {
+        .Some(x) => x.to_f32(),
+        .None => fail ba_fluid_gpu.err_config("invalid phase.$key: expected number"),
+    }
+}
+
+priv fn phase_opt_f32x3(key: str, v: std.json.Value) -> Option<[f32; 3]> fails { ba_fluid_gpu.FluidError } {
+    if v is .Null { return .None }
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 {
+                fail ba_fluid_gpu.err_config("invalid phase.$key: expected 3 numbers")
+            }
+            let a = phase_list_f32(key, items[0].clone())?
+            let b = phase_list_f32(key, items[1].clone())?
+            let c = phase_list_f32(key, items[2].clone())?
+            .Some([a, b, c])
+        },
+        _ => fail ba_fluid_gpu.err_config("invalid phase.$key: expected 3 numbers"),
+    }
+}
+
+priv fn phase_opt_f32(key: str, v: std.json.Value) -> Option<f32> fails { ba_fluid_gpu.FluidError } {
+    if v is .Null { return .None }
+    match v.as_f64() {
+        .Some(x) => .Some(x.to_f32()),
+        .None => fail ba_fluid_gpu.err_config("invalid phase.$key: expected number"),
+    }
+}
+
+pub fn PhaseConfig.from_json_value(v: std.json.Value) -> PhaseConfig fails { ba_fluid_gpu.FluidError } {
+    let out = PhaseConfig {}
+    if !(v is .Object { .. }) {
+        fail ba_fluid_gpu.err_config("phase config must be a JSON object")
+    }
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let key = keys[i].clone()
+                let val = values[i].clone()
+                if key == "preset" {
+                    out.preset = phase_opt_str(key, val)?
+                } else if key == "color" {
+                    out.color = phase_opt_f32x3(key, val)?
+                } else if key == "absorption" {
+                    out.absorption = phase_opt_f32x3(key, val)?
+                } else if key == "roughness" {
+                    out.roughness = phase_opt_f32(key, val)?
+                } else if key == "subsurface" {
+                    out.subsurface = phase_opt_f32(key, val)?
+                } else if key == "ior" {
+                    out.ior = phase_opt_f32(key, val)?
+                } else if key == "transmission_weight" {
+                    out.transmission_weight = phase_opt_f32(key, val)?
+                } else if key == "rest_density" {
+                    out.rest_density = phase_opt_f32(key, val)?
+                } else if key == "viscosity" {
+                    out.viscosity = phase_opt_f32(key, val)?
+                } else if key == "viscosity_zero" {
+                    out.viscosity_zero = phase_opt_f32(key, val)?
+                } else if key == "viscosity_inf" {
+                    out.viscosity_inf = phase_opt_f32(key, val)?
+                } else if key == "relaxation_s" {
+                    out.relaxation_s = phase_opt_f32(key, val)?
+                } else if key == "shear_thinning_index" {
+                    out.shear_thinning_index = phase_opt_f32(key, val)?
+                } else if key == "yield_stress" {
+                    out.yield_stress = phase_opt_f32(key, val)?
+                } else if key == "surface_tension" {
+                    out.surface_tension = phase_opt_f32(key, val)?
+                } else if key == "mixing_rate" {
+                    out.mixing_rate = phase_opt_f32(key, val)?
+                } else {
+                    fail ba_fluid_gpu.err_config("unknown phase field '$key'")
+                }
+                i += 1u64
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn PhaseConfig.from_json_str(src: str) -> PhaseConfig fails { ba_fluid_gpu.FluidError } {
+    let raw = std.bytes.of_str(src)
+    let v = try {
+        std.json.Value.parse_bytes(raw.view_of())?
+    } catch {
+        std.json.Bad { .. } => fail ba_fluid_gpu.err_config("invalid phase JSON"),
+    }
+    PhaseConfig.from_json_value(v)?
+}
+
+pub fn PhaseConfig.to_json_value(p: PhaseConfig) -> std.json.Value {
+    let o = std.json.object()
+    match p.preset {
+        .Some(s) => o.push("preset", std.json.Value.Str { value: s.clone() }),
+        .None => {},
+    }
+    match p.color {
+        .Some(c) => o.push("color", phase_json_list3(c)),
+        .None => {},
+    }
+    match p.absorption {
+        .Some(c) => o.push("absorption", phase_json_list3(c)),
+        .None => {},
+    }
+    match p.roughness {
+        .Some(x) => o.push("roughness", phase_f32_value(x)),
+        .None => {},
+    }
+    match p.subsurface {
+        .Some(x) => o.push("subsurface", phase_f32_value(x)),
+        .None => {},
+    }
+    match p.ior {
+        .Some(x) => o.push("ior", phase_f32_value(x)),
+        .None => {},
+    }
+    match p.transmission_weight {
+        .Some(x) => o.push("transmission_weight", phase_f32_value(x)),
+        .None => {},
+    }
+    match p.rest_density {
+        .Some(x) => o.push("rest_density", phase_f32_value(x)),
+        .None => {},
+    }
+    match p.viscosity {
+        .Some(x) => o.push("viscosity", phase_f32_value(x)),
+        .None => {},
+    }
+    match p.viscosity_zero {
+        .Some(x) => o.push("viscosity_zero", phase_f32_value(x)),
+        .None => {},
+    }
+    match p.viscosity_inf {
+        .Some(x) => o.push("viscosity_inf", phase_f32_value(x)),
+        .None => {},
+    }
+    match p.relaxation_s {
+        .Some(x) => o.push("relaxation_s", phase_f32_value(x)),
+        .None => {},
+    }
+    match p.shear_thinning_index {
+        .Some(x) => o.push("shear_thinning_index", phase_f32_value(x)),
+        .None => {},
+    }
+    match p.yield_stress {
+        .Some(x) => o.push("yield_stress", phase_f32_value(x)),
+        .None => {},
+    }
+    match p.surface_tension {
+        .Some(x) => o.push("surface_tension", phase_f32_value(x)),
+        .None => {},
+    }
+    match p.mixing_rate {
+        .Some(x) => o.push("mixing_rate", phase_f32_value(x)),
+        .None => {},
+    }
+    o.finish()
+}
+
+pub fn PhaseConfig.write_json(p: PhaseConfig) -> str {
+    PhaseConfig.to_json_value(p).encode()
+}
+
+pub fn PhaseConfig.validate(p: PhaseConfig) -> () fails { ba_fluid_gpu.FluidError } {
+    match p.color {
+        .Some(c) => if !ba_fluid_gpu.v3_finite(c) {
+            fail ba_fluid_gpu.err_config("phase.color must be finite")
+        },
+        .None => {},
+    }
+    match p.absorption {
+        .Some(c) => if !ba_fluid_gpu.v3_finite(c) {
+            fail ba_fluid_gpu.err_config("phase.absorption must be finite")
+        },
+        .None => {},
+    }
+    match p.roughness {
+        .Some(x) => if !std.f32.is_finite(x) {
+            fail ba_fluid_gpu.err_config("phase.roughness must be finite")
+        },
+        .None => {},
+    }
+    match p.subsurface {
+        .Some(x) => if !std.f32.is_finite(x) {
+            fail ba_fluid_gpu.err_config("phase.subsurface must be finite")
+        },
+        .None => {},
+    }
+    match p.ior {
+        .Some(x) => if !std.f32.is_finite(x) {
+            fail ba_fluid_gpu.err_config("phase.ior must be finite")
+        },
+        .None => {},
+    }
+    match p.transmission_weight {
+        .Some(x) => if !std.f32.is_finite(x) {
+            fail ba_fluid_gpu.err_config("phase.transmission_weight must be finite")
+        },
+        .None => {},
+    }
+    match p.rest_density {
+        .Some(x) => if !std.f32.is_finite(x) {
+            fail ba_fluid_gpu.err_config("phase.rest_density must be finite")
+        },
+        .None => {},
+    }
+    match p.viscosity {
+        .Some(x) => if !std.f32.is_finite(x) {
+            fail ba_fluid_gpu.err_config("phase.viscosity must be finite")
+        },
+        .None => {},
+    }
+    match p.viscosity_zero {
+        .Some(x) => if !std.f32.is_finite(x) {
+            fail ba_fluid_gpu.err_config("phase.viscosity_zero must be finite")
+        },
+        .None => {},
+    }
+    match p.viscosity_inf {
+        .Some(x) => if !std.f32.is_finite(x) {
+            fail ba_fluid_gpu.err_config("phase.viscosity_inf must be finite")
+        },
+        .None => {},
+    }
+    match p.relaxation_s {
+        .Some(x) => if !std.f32.is_finite(x) {
+            fail ba_fluid_gpu.err_config("phase.relaxation_s must be finite")
+        },
+        .None => {},
+    }
+    match p.shear_thinning_index {
+        .Some(x) => if !std.f32.is_finite(x) {
+            fail ba_fluid_gpu.err_config("phase.shear_thinning_index must be finite")
+        },
+        .None => {},
+    }
+    match p.yield_stress {
+        .Some(x) => if !std.f32.is_finite(x) {
+            fail ba_fluid_gpu.err_config("phase.yield_stress must be finite")
+        },
+        .None => {},
+    }
+    match p.surface_tension {
+        .Some(x) => if !std.f32.is_finite(x) {
+            fail ba_fluid_gpu.err_config("phase.surface_tension must be finite")
+        },
+        .None => {},
+    }
+    match p.mixing_rate {
+        .Some(x) => if !std.f32.is_finite(x) {
+            fail ba_fluid_gpu.err_config("phase.mixing_rate must be finite")
+        },
+        .None => {},
+    }
+}
+
+// Accept a bare preset name, null, or a full PhaseConfig object
+// (mirrors serde parse_phase in the Rust crate).
+pub fn parse_phase_value(v: std.json.Value) -> Option<PhaseConfig> fails { ba_fluid_gpu.FluidError } {
+    if v is .Null { return .None }
+    if v is .Str {
+        let name = match v.clone() {
+            .Str { value } => value,
+            _ => "",
+        }
+        return .Some(PhaseConfig { preset: .Some(name) })
+    }
+    if v is .Object { .. } {
+        return .Some(PhaseConfig.from_json_value(v)?)
+    }
+    fail ba_fluid_gpu.err_config("phase must be a preset name, object, or null")
+}
+
+pub fn parse_phase(v: std.json.Value) -> Option<PhaseConfig> fails { ba_fluid_gpu.FluidError } {
+    parse_phase_value(v)?
+}
+
+pub fn PhaseConfig.resolve(p: PhaseConfig, domain: ba_fluid_gpu.config.DomainConfig) -> ba_fluid_gpu.recipe.LiquidRecipe fails { ba_fluid_gpu.FluidError } {
+    let patch = std.json.object()
+    match p.preset {
+        .Some(s) => patch.push("preset", std.json.Value.Str { value: s.clone() }),
+        .None => {},
+    }
+    // serde_json encodes non-finite floats as null; leave them in the patch
+    // so the typed resolver rejects them.
+    match p.color {
+        .Some(c) => patch.push("base_color", phase_json_list4([c[0], c[1], c[2], 1.0f32])),
+        .None => {},
+    }
+    match p.absorption {
+        .Some(c) => patch.push("absorption", phase_json_list3(c)),
+        .None => {},
+    }
+    match p.roughness {
+        .Some(x) => patch.push("roughness", phase_f32_value(x)),
+        .None => {},
+    }
+    match p.subsurface {
+        .Some(x) => patch.push("subsurface", phase_f32_value(x)),
+        .None => {},
+    }
+    match p.ior {
+        .Some(x) => patch.push("ior", phase_f32_value(x)),
+        .None => {},
+    }
+    match p.transmission_weight {
+        .Some(x) => patch.push("transmission_weight", phase_f32_value(x)),
+        .None => {},
+    }
+    match p.rest_density {
+        .Some(x) => patch.push("rest_density", phase_f32_value(x)),
+        .None => {},
+    }
+    match p.viscosity {
+        .Some(x) => patch.push("viscosity", phase_f32_value(x)),
+        .None => {},
+    }
+    match p.viscosity_zero {
+        .Some(x) => patch.push("viscosity_zero", phase_f32_value(x)),
+        .None => {},
+    }
+    match p.viscosity_inf {
+        .Some(x) => patch.push("viscosity_inf", phase_f32_value(x)),
+        .None => {},
+    }
+    match p.relaxation_s {
+        .Some(x) => patch.push("relaxation_s", phase_f32_value(x)),
+        .None => {},
+    }
+    match p.shear_thinning_index {
+        .Some(x) => patch.push("shear_thinning_index", phase_f32_value(x)),
+        .None => {},
+    }
+    match p.yield_stress {
+        .Some(x) => patch.push("yield_stress", phase_f32_value(x)),
+        .None => {},
+    }
+    match p.surface_tension {
+        .Some(x) => patch.push("surface_tension", phase_f32_value(x)),
+        .None => {},
+    }
+    match p.mixing_rate {
+        .Some(x) => patch.push("mixing_rate", phase_f32_value(x)),
+        .None => {},
+    }
+    let base = ba_fluid_gpu.recipe.LiquidRecipe.from_domain(domain)
+    let recipe = ba_fluid_gpu.recipe.LiquidRecipe.resolve(.Some(base), patch.finish())?
+    if p.mixing_rate is .None {
+        recipe.physics.mixing_rate = domain.liquid.mixing_rate
+    }
+    recipe
+}
+
+priv fn phase_find_recipe(recipes: Vec<ba_fluid_gpu.recipe.LiquidRecipe>, target: ba_fluid_gpu.recipe.LiquidRecipe) -> Option<u64> {
+    let i: u64 = 0u64
+    for p in recipes {
+        if p == target { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+pub struct Palette {
+    pub recipes: Vec<ba_fluid_gpu.recipe.LiquidRecipe> = []
+    priv slots: Vec<u64> = []
+    pub phase_sss: bool = false
+}
+
+pub fn Palette.new(domain: ba_fluid_gpu.config.DomainConfig, emitters: [ba_fluid_gpu.emitter.LiquidEmitter]) -> Palette fails { ba_fluid_gpu.FluidError } {
+    let recipes = Vec.with_capacity<ba_fluid_gpu.recipe.LiquidRecipe>(1u64)
+    recipes.push(ba_fluid_gpu.recipe.LiquidRecipe.from_domain(domain))
+    let slots = Vec.with_capacity<u64>(emitters.len())
+    for e in emitters {
+        match e.phase {
+            .Some(config) => {
+                let r = PhaseConfig.resolve(config, domain)?
+                let found = phase_find_recipe(recipes, r)
+                let slot: u64 = match found {
+                    .Some(s) => s,
+                    .None => {
+                        recipes.push(move r)
+                        recipes.len() - 1u64
+                    },
+                }
+                if slot > 3u64 {
+                    fail ba_fluid_gpu.err_config("at most three distinct emitter phases plus the domain liquid")
+                }
+                slots.push(slot)
+            },
+            .None => {
+                slots.push(0u64)
+            },
+        }
+    }
+    if recipes.len() > 1u64 {
+        for r in recipes {
+            let ratio = r.physics.rest_density / domain.liquid.rest_density
+            if !(ratio >= 0.2f32 && ratio <= 5.0f32) || r.physics.rest_density > 65000.0f32 {
+                fail ba_fluid_gpu.err_config("phase density must fit half precision and be within 0.2–5× domain density")
+            }
+        }
+    }
+    let phase_sss = false
+    if recipes.len() > 1u64 {
+        for e in emitters {
+            match e.phase {
+                .Some(pc) => {
+                    if pc.subsurface is .Some(_) {
+                        phase_sss = true
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    Palette {
+        recipes: recipes,
+        slots: slots,
+        phase_sss: phase_sss,
+    }
+}
+
+pub fn Palette.mixed(p: Palette) -> bool {
+    p.recipes.len() > 1u64
+}
+
+pub fn Palette.column(p: Palette, f: ba_fluid_gpu.recipe.LiquidRecipe -> f32) -> [f32; 4] {
+    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if i < p.recipes.len() {
+            out[i] = f(p.recipes[i])
+        } else {
+            out[i] = f(p.recipes[0])
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn Palette.bind(p: Palette, index: u64, mut batch: Vec<ba_fluid_gpu.GpuParticle>) {
+    let slot = p.slots[index]
+    if slot == 0u64 {
+        return
+    }
+    let density = p.recipes[slot].physics.rest_density
+    // Negative normal floats have a spare 30-bit payload without NaNs,
+    // denormals or loss on Metal. Base-only markers keep their age lane.
+    let shift = ((slot - 1u64) * 10u64).to_u32()
+    let payload = 1023u32 << shift
+    let i: u32 = 0u32
+    for particle in mut batch {
+        let phase = std.u32.wrapping_mul(i, 2654435769u32) >> 16u32
+        particle.c2_flags[3] = std.f32.from_bits(1u32 | (phase << 3u32))
+        particle.pos_mass[3] = density * particle.vel_vol[3]
+        particle.c1_age[3] = std.f32.from_bits(0x80800000u32 + payload)
+        i = std.u32.wrapping_add(i, 1u32)
+    }
+}
+
+/// Volume fractions in palette order (domain, then first use of each phase).
+pub fn GpuParticle.phase_fractions(p: ba_fluid_gpu.GpuParticle) -> [f32; 4] {
+    let raw = std.f32.to_bits(p.c1_age[3])
+    let bits = if p.c1_age[3] < 0.0f32 && raw > 0x80800000u32 {
+        raw - 0x80800000u32
+    } else {
+        0u32
+    }
+    let a = (bits & 1023u32).to_f32() / 1023.0f32
+    let b = ((bits >> 10u32) & 1023u32).to_f32() / 1023.0f32
+    let c = ((bits >> 20u32) & 1023u32).to_f32() / 1023.0f32
+    let d = 1.0f32 - a - b - c
+    let d0 = if d > 0.0f32 { d } else { 0.0f32 }
+    [d0, a, b, c]
+}

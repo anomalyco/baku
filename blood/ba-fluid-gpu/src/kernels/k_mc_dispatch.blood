@@ -1,0 +1,67 @@
+namespace ba_fluid_gpu.k.mc_dispatch
+
+// CONTRACT:
+// Group: "mc_dispatch"
+// Entry points:
+//   build_mc_dispatch — workgroup_size (1, 1, 1), param_words = 4
+//
+// pr_params word layout (4 words, multiple of 4):
+//   word 0: active_cells_len = arrayLength(&active_cells) in u32 ELEMENTS (capacity),
+//           replacing WGSL arrayLength(&active_cells)
+//   words 1..3: _pad (unused)
+//
+// Buffer binding slots for build_mc_dispatch:
+//   slot 0: counters       — rw_u(0) (host bind_rw_u(0, counters)); atomic_load(counters[2])
+//   slot 1: dispatch_args  — rw_u(1) (host bind_rw_u(1, dispatch_args)); stores words 0,1,2
+//   active_cells is NEVER loaded in the WGSL (only arrayLength is used), so slot 2 is
+//   NOT bound by this program.
+//
+// Constants:
+//   WORKGROUP_SIZE = 128
+//   MC_MAX_WORKGROUPS = 65535
+
+pub const PARAM_WORDS: u32 = 4u32
+pub const SLOT_COUNTERS: u32 = 0u32
+pub const SLOT_DISPATCH_ARGS: u32 = 1u32
+
+pub const WORKGROUP_SIZE: u32 = 128u32
+pub const MC_MAX_WORKGROUPS: u32 = 65535u32
+
+pub fn kernel_names() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("build_mc_dispatch")
+    move out
+}
+
+priv fn build_mc_dispatch_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let capacity = ba_fluid_gpu.kc.pu(0u32)
+        let counters = graphics.shaders.rw_buffer_u32(SLOT_COUNTERS)
+        let dispatch_args = graphics.shaders.rw_buffer_u32(SLOT_DISPATCH_ARGS)
+
+        // counters[2] is the active cell count written by classify_active_cells.
+        let live = counters.atomic_load(ba_fluid_gpu.kc.u(2u32)).min(capacity)
+        let ws = ba_fluid_gpu.kc.u(WORKGROUP_SIZE)
+        let one = ba_fluid_gpu.kc.u(1u32)
+        let groups = live.add(ws).sub(one).div(ws).max(one)
+        let lim = ba_fluid_gpu.kc.u(MC_MAX_WORKGROUPS)
+        let y = groups.add(lim).sub(one).div(lim).max(one)
+        let x = groups.min(lim)
+        dispatch_args.store(ba_fluid_gpu.kc.u(0u32), x)
+        dispatch_args.store(ba_fluid_gpu.kc.u(1u32), y)
+        dispatch_args.store(ba_fluid_gpu.kc.u(2u32), one)
+        ba_fluid_gpu.kc.finish_checked(1u32, 1u32, 1u32, "mc_dispatch.build_mc_dispatch")?
+    }
+}
+
+pub fn build(name: str) -> Option<ba_fluid_gpu.KernelSpec> fails { ba_fluid_gpu.FluidError } {
+    if name == "build_mc_dispatch" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "mc_dispatch",
+            name: "build_mc_dispatch",
+            param_words: PARAM_WORDS,
+            program: build_mc_dispatch_program()?,
+        })
+    }
+    .None
+}

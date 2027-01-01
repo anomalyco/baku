@@ -1,0 +1,1418 @@
+namespace ba_fluid_gpu.meshopt
+
+// Pure-Blood port of meshopt-pure-1.3.0:
+//   - index codec (default version 1 encode, bit-exact v0 + v1 decode)
+//   - vertex cache optimizer (Forsyth table optimizer)
+//   - vertex fetch remap
+//   - deterministic error-bounded Garland-Heckbert QEM triangle mesh simplifier
+
+pub const INDEX_HEADER: u8 = 0xe0u8
+pub const SEQUENCE_HEADER: u8 = 0xd0u8
+pub const ENCODE_INDEX_VERSION: i32 = 1i32
+pub const DECODE_INDEX_VERSION: i32 = 1i32
+
+priv const CODE_AUX_ENCODING_TABLE: [u8; 16] = [
+    0x00u8, 0x76u8, 0x87u8, 0x56u8, 0x67u8, 0x78u8, 0xa9u8, 0x86u8,
+    0x65u8, 0x89u8, 0x68u8, 0x98u8, 0x01u8, 0x69u8, 0x00u8, 0x00u8,
+]
+
+// ---------------------------------------------------------------------------
+// Index codec: FIFO state and helpers
+// ---------------------------------------------------------------------------
+
+priv struct CodecFifo {
+    pub vfifo: Vec<u32>
+    pub efifo: Vec<u32>
+    pub voff: u64
+    pub eoff: u64
+}
+
+priv fn codec_fifo_new() -> CodecFifo {
+    CodecFifo {
+        vfifo: Vec.filled<u32>(16u64, 0xffffffffu32),
+        efifo: Vec.filled<u32>(32u64, 0xffffffffu32),
+        voff: 0u64,
+        eoff: 0u64,
+    }
+}
+
+priv fn codec_fifo_get_edge(f: CodecFifo, a: u32, b: u32, c: u32) -> i32 {
+    let i = 0u64
+    while i < 16u64 {
+        let index = std.u64.wrapping_sub(f.eoff, 1u64 + i) & 15u64
+        let e0 = f.efifo[index * 2u64]
+        let e1 = f.efifo[index * 2u64 + 1u64]
+        if e0 == a && e1 == b {
+            return (i * 4u64).to_i32()
+        }
+        if e0 == b && e1 == c {
+            return (i * 4u64).to_i32() + 1i32
+        }
+        if e0 == c && e1 == a {
+            return (i * 4u64).to_i32() + 2i32
+        }
+        i += 1u64
+    }
+    -1i32
+}
+
+priv fn codec_fifo_push_edge(mut f: CodecFifo, a: u32, b: u32) {
+    f.efifo[f.eoff * 2u64] = a
+    f.efifo[f.eoff * 2u64 + 1u64] = b
+    f.eoff = (f.eoff + 1u64) & 15u64
+}
+
+priv fn codec_fifo_get_vertex(f: CodecFifo, v: u32) -> i32 {
+    let i = 0u64
+    while i < 16u64 {
+        let index = std.u64.wrapping_sub(f.voff, 1u64 + i) & 15u64
+        if f.vfifo[index] == v {
+            return i.to_i32()
+        }
+        i += 1u64
+    }
+    -1i32
+}
+
+priv fn codec_fifo_push_vertex(mut f: CodecFifo, v: u32, cond: bool) {
+    f.vfifo[f.voff] = v
+    let step = if cond { 1u64 } else { 0u64 }
+    f.voff = (f.voff + step) & 15u64
+}
+
+priv fn codec_take_next(mut next: u32, v: u32) -> u32 {
+    if v == next {
+        next = std.u32.wrapping_add(next, 1u32)
+        return 0u32
+    }
+    15u32
+}
+
+priv fn codec_advance_next(mut next: u32) -> u32 {
+    let v = next
+    next = std.u32.wrapping_add(next, 1u32)
+    v
+}
+
+@overflow(wrap)
+priv fn encode_vbyte(mut data: Vec<u8>, mut pos: u64, v: u32) {
+    let x = v
+    let done = false
+    while !done {
+        let hi: u8 = if x > 127u32 { 128u8 } else { 0u8 }
+        data[pos] = (x & 127u32).to_u8() | hi
+        pos += 1u64
+        x = x >> 7u32
+        if x == 0u32 { done = true }
+    }
+}
+
+@overflow(wrap)
+priv fn decode_vbyte(data: [u8], mut pos: u64) -> u32 {
+    let lead = data[pos]
+    pos += 1u64
+    if lead < 128u8 {
+        return lead.to_u32()
+    }
+    let result = (lead & 127u8).to_u32()
+    let shift = 7u32
+    let done = false
+    let k = 0u64
+    while k < 4u64 && !done {
+        let group = data[pos]
+        pos += 1u64
+        result = result | ((group & 127u8).to_u32() << shift)
+        shift += 7u32
+        if group < 128u8 { done = true }
+        k += 1u64
+    }
+    result
+}
+
+@overflow(wrap)
+priv fn encode_index(mut data: Vec<u8>, mut pos: u64, index: u32, last: u32) {
+    let d = std.u32.wrapping_sub(index, last)
+    let sign = if (d & 0x80000000u32) != 0u32 { 0xffffffffu32 } else { 0u32 }
+    let v = (d << 1u32) ^ sign
+    encode_vbyte(mut data, mut pos, v)
+}
+
+@overflow(wrap)
+priv fn decode_index(data: [u8], mut pos: u64, last: u32) -> u32 {
+    let v = decode_vbyte(data, mut pos)
+    let d = if (v & 1u32) != 0u32 { (v >> 1u32) ^ 0xffffffffu32 } else { v >> 1u32 }
+    std.u32.wrapping_add(last, d)
+}
+
+priv fn codec_get_code_aux_index(v: u8) -> i32 {
+    let i = 0u64
+    while i < 16u64 {
+        if CODE_AUX_ENCODING_TABLE[i] == v {
+            return i.to_i32()
+        }
+        i += 1u64
+    }
+    -1i32
+}
+
+priv fn codec_rotate_triangle(b: u32, c: u32, next: u32) -> u64 {
+    if b == next { return 1u64 }
+    if c == next { return 2u64 }
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// Index codec: public API
+// ---------------------------------------------------------------------------
+
+/// Worst-case size of encode_index_buffer output.
+pub fn encode_index_buffer_bound(index_count: u64, vertex_count: u64) -> u64 fails { ba_fluid_gpu.FluidError } {
+    if index_count % 3u64 != 0u64 {
+        fail ba_fluid_gpu.err_geom("meshopt: index_count must be a multiple of 3")
+    }
+    let vertex_bits = 1u32
+    while vertex_bits < 32u32 && vertex_count > (1u64 << vertex_bits) {
+        vertex_bits += 1u32
+    }
+    let groups_num = vertex_bits.to_u64() + 1u64
+    let vertex_groups = (groups_num + 6u64) / 7u64
+    let vg3 = std.u64.checked_mul(3u64, vertex_groups) catch {
+        _ => fail ba_fluid_gpu.err_geom("meshopt: index bound overflow")
+    }
+    let per_tri = std.u64.checked_add(2u64, vg3) catch {
+        _ => fail ba_fluid_gpu.err_geom("meshopt: index bound overflow")
+    }
+    let tris = std.u64.checked_mul(index_count / 3u64, per_tri) catch {
+        _ => fail ba_fluid_gpu.err_geom("meshopt: index bound overflow")
+    }
+    std.u64.checked_add(17u64, tris) catch {
+        _ => fail ba_fluid_gpu.err_geom("meshopt: index bound overflow")
+    }
+}
+
+/// Encodes a triangle-list index buffer with the default version-1 codec.
+pub fn encode_index_buffer(indices: [u32], vertex_count: u64) -> Vec<u8> fails { ba_fluid_gpu.FluidError } {
+    let index_count = indices.len()
+    let bound = encode_index_buffer_bound(index_count, vertex_count)?
+    let buffer_size = bound
+    let buffer = Vec.filled<u8>(buffer_size, 0u8)
+    let version = ENCODE_INDEX_VERSION
+    buffer[0] = INDEX_HEADER | version.to_u8()
+
+    let fifo = codec_fifo_new()
+    let next = 0u32
+    let last = 0u32
+    let code = 1u64
+    let data = code + index_count / 3u64
+    let data_safe_end = buffer_size - 16u64
+    let fecmax_i = if version >= 1i32 { 13i32 } else { 15i32 }
+    let fecmax = fecmax_i.to_u32()
+
+    let tri_count = index_count / 3u64
+    let t = 0u64
+    while t < tri_count {
+        if data > data_safe_end {
+            fail ba_fluid_gpu.err_overflow("meshopt index encode", data, data_safe_end)
+        }
+        let tri: [u32; 3] = [indices[t * 3u64], indices[t * 3u64 + 1u64], indices[t * 3u64 + 2u64]]
+        let fer = codec_fifo_get_edge(fifo, tri[0], tri[1], tri[2])
+        if fer >= 0i32 && (fer / 4i32) < 15i32 {
+            let rot = (fer % 4i32).to_u64()
+            let a = tri[rot]
+            let b = tri[(rot + 1u64) % 3u64]
+            let c = tri[(rot + 2u64) % 3u64]
+            let fe = (fer / 4i32).to_u32()
+            let fc = codec_fifo_get_vertex(fifo, c)
+            let fec = if fc >= 1i32 && fc < fecmax_i {
+                fc.to_u32()
+            } else if c == next {
+                next = std.u32.wrapping_add(next, 1u32)
+                0u32
+            } else {
+                15u32
+            }
+            if fec == 15u32 && version >= 1i32 {
+                if std.u32.wrapping_add(c, 1u32) == last {
+                    fec = 13u32
+                    last = c
+                }
+                if c == std.u32.wrapping_add(last, 1u32) {
+                    fec = 14u32
+                    last = c
+                }
+            }
+            buffer[code] = ((fe * 16u32) | fec).to_u8()
+            code += 1u64
+            if fec == 15u32 {
+                encode_index(mut buffer, mut data, c, last)
+                last = c
+            }
+            if fec == 0u32 || fec >= fecmax {
+                codec_fifo_push_vertex(mut fifo, c, true)
+            }
+            codec_fifo_push_edge(mut fifo, c, b)
+            codec_fifo_push_edge(mut fifo, a, c)
+        } else {
+            let rotation = codec_rotate_triangle(tri[1], tri[2], next)
+            let a = tri[rotation]
+            let b = tri[(rotation + 1u64) % 3u64]
+            let c = tri[(rotation + 2u64) % 3u64]
+            let reset = false
+            if a == 0u32 && b == 1u32 && c == 2u32 && next > 0u32 && version >= 1i32 {
+                reset = true
+                next = 0u32
+                let zz = 0u64
+                while zz < 16u64 {
+                    fifo.vfifo[zz] = 0xffffffffu32
+                    zz += 1u64
+                }
+            }
+            let fb = codec_fifo_get_vertex(fifo, b)
+            let fc = codec_fifo_get_vertex(fifo, c)
+            let fea = codec_take_next(mut next, a)
+            let feb = if fb >= 0i32 && fb < 14i32 {
+                (fb + 1i32).to_u32()
+            } else {
+                codec_take_next(mut next, b)
+            }
+            let fec = if fc >= 0i32 && fc < 14i32 {
+                (fc + 1i32).to_u32()
+            } else {
+                codec_take_next(mut next, c)
+            }
+            let codeaux = ((feb * 16u32) | fec).to_u8()
+            let codeauxindex = codec_get_code_aux_index(codeaux)
+            if fea == 0u32 && codeauxindex >= 0i32 && codeauxindex < 14i32 && !reset {
+                buffer[code] = (240u32 | codeauxindex.to_u32()).to_u8()
+                code += 1u64
+            } else {
+                buffer[code] = (240u32 | 14u32 | fea).to_u8()
+                code += 1u64
+                buffer[data] = codeaux
+                data += 1u64
+            }
+            if fea == 15u32 {
+                encode_index(mut buffer, mut data, a, last)
+                last = a
+            }
+            if feb == 15u32 {
+                encode_index(mut buffer, mut data, b, last)
+                last = b
+            }
+            if fec == 15u32 {
+                encode_index(mut buffer, mut data, c, last)
+                last = c
+            }
+            if fea == 0u32 || fea == 15u32 {
+                codec_fifo_push_vertex(mut fifo, a, true)
+            }
+            if feb == 0u32 || feb == 15u32 {
+                codec_fifo_push_vertex(mut fifo, b, true)
+            }
+            if fec == 0u32 || fec == 15u32 {
+                codec_fifo_push_vertex(mut fifo, c, true)
+            }
+            codec_fifo_push_edge(mut fifo, b, a)
+            codec_fifo_push_edge(mut fifo, c, b)
+            codec_fifo_push_edge(mut fifo, a, c)
+        }
+        t += 1u64
+    }
+    if data > data_safe_end {
+        fail ba_fluid_gpu.err_overflow("meshopt index encode", data, data_safe_end)
+    }
+    let k = 0u64
+    while k < 16u64 {
+        buffer[data + k] = CODE_AUX_ENCODING_TABLE[k]
+        k += 1u64
+    }
+    data += 16u64
+    buffer.truncate(data)
+    buffer
+}
+
+/// Reports the codec version of an encoded index buffer header.
+pub fn decode_index_version(buffer: [u8]) -> i32 fails { ba_fluid_gpu.FluidError } {
+    if buffer.len() == 0u64 {
+        fail ba_fluid_gpu.err_geom("meshopt: empty index buffer")
+    }
+    let header = buffer[0]
+    if (header & 0xf0u8) != INDEX_HEADER && (header & 0xf0u8) != SEQUENCE_HEADER {
+        fail ba_fluid_gpu.err_geom("meshopt: invalid index buffer header")
+    }
+    let version = (header & 0x0fu8).to_i32()
+    if version > DECODE_INDEX_VERSION {
+        fail ba_fluid_gpu.err_geom("meshopt: unsupported index encoding version")
+    }
+    version
+}
+
+/// Decodes an index buffer produced by meshopt-pure-1.3.0 (version 0 or 1).
+pub fn decode_index_buffer(index_count: u64, buffer: [u8]) -> Vec<u32> fails { ba_fluid_gpu.FluidError } {
+    if index_count % 3u64 != 0u64 {
+        fail ba_fluid_gpu.err_geom("meshopt: index_count must be a multiple of 3")
+    }
+    let buffer_size = buffer.len()
+    if buffer_size < 17u64 {
+        fail ba_fluid_gpu.err_geom("meshopt: index buffer too small")
+    }
+    let tri_count = index_count / 3u64
+    if tri_count > buffer_size - 17u64 {
+        fail ba_fluid_gpu.err_geom("meshopt: index buffer too small")
+    }
+    if (buffer[0] & 0xf0u8) != INDEX_HEADER {
+        fail ba_fluid_gpu.err_geom("meshopt: invalid index buffer header")
+    }
+    let version = (buffer[0] & 0x0fu8).to_i32()
+    if version > DECODE_INDEX_VERSION {
+        fail ba_fluid_gpu.err_geom("meshopt: unsupported index encoding version")
+    }
+
+    let fifo = codec_fifo_new()
+    let next = 0u32
+    let last = 0u32
+    let fecmax = if version >= 1i32 { 13u32 } else { 15u32 }
+
+    let code_end = 1u64 + tri_count
+    let data = code_end
+    let data_safe_end = buffer_size - 16u64
+    let out = Vec.with_capacity<u32>(index_count)
+
+    let ci = 1u64
+    while ci < code_end {
+        let codetri = buffer[ci]
+        ci += 1u64
+        if codetri < 0xf0u8 {
+            let fe = (codetri >> 4u8).to_u64()
+            let eidx = std.u64.wrapping_sub(fifo.eoff, 1u64 + fe) & 15u64
+            let a = fifo.efifo[eidx * 2u64]
+            let b = fifo.efifo[eidx * 2u64 + 1u64]
+            let fec = (codetri & 15u8).to_u32()
+            let c = 0u32
+            if fec < fecmax {
+                let vfi = std.u64.wrapping_sub(fifo.voff, 1u64 + fec.to_u64()) & 15u64
+                let cf = fifo.vfifo[vfi]
+                c = if fec == 0u32 { next } else { cf }
+                let fec0 = fec == 0u32
+                next = std.u32.wrapping_add(next, if fec0 { 1u32 } else { 0u32 })
+                codec_fifo_push_vertex(mut fifo, c, fec0)
+            } else {
+                if data > data_safe_end {
+                    fail ba_fluid_gpu.err_geom("meshopt: truncated index buffer")
+                }
+                if fec != 15u32 {
+                    if fec == 13u32 {
+                        c = std.u32.wrapping_sub(last, 1u32)
+                    } else {
+                        c = std.u32.wrapping_add(last, 1u32)
+                    }
+                } else {
+                    c = decode_index(buffer, mut data, last)
+                }
+                last = c
+                codec_fifo_push_vertex(mut fifo, c, true)
+            }
+            codec_fifo_push_edge(mut fifo, c, b)
+            codec_fifo_push_edge(mut fifo, a, c)
+            out.push(a)
+            out.push(b)
+            out.push(c)
+        } else if codetri < 0xfeu8 {
+            let codeaux = buffer[data_safe_end + (codetri & 15u8).to_u64()]
+            let feb = (codeaux >> 4u8).to_u64()
+            let fec = (codeaux & 15u8).to_u64()
+            let a = next
+            next = std.u32.wrapping_add(next, 1u32)
+            let bfi = std.u64.wrapping_sub(fifo.voff, feb) & 15u64
+            let bf = fifo.vfifo[bfi]
+            let b = if feb == 0u64 { next } else { bf }
+            let feb0 = feb == 0u64
+            next = std.u32.wrapping_add(next, if feb0 { 1u32 } else { 0u32 })
+            let cfi = std.u64.wrapping_sub(fifo.voff, fec) & 15u64
+            let cf = fifo.vfifo[cfi]
+            let c = if fec == 0u64 { next } else { cf }
+            let fec0 = fec == 0u64
+            next = std.u32.wrapping_add(next, if fec0 { 1u32 } else { 0u32 })
+            out.push(a)
+            out.push(b)
+            out.push(c)
+            codec_fifo_push_vertex(mut fifo, a, true)
+            codec_fifo_push_vertex(mut fifo, b, feb0)
+            codec_fifo_push_vertex(mut fifo, c, fec0)
+            codec_fifo_push_edge(mut fifo, b, a)
+            codec_fifo_push_edge(mut fifo, c, b)
+            codec_fifo_push_edge(mut fifo, a, c)
+        } else {
+            if data > data_safe_end {
+                fail ba_fluid_gpu.err_geom("meshopt: truncated index buffer")
+            }
+            let codeaux = buffer[data]
+            data += 1u64
+            let fea = if codetri == 0xfeu8 { 0u64 } else { 15u64 }
+            let feb = (codeaux >> 4u8).to_u64()
+            let fec = (codeaux & 15u8).to_u64()
+            if codeaux == 0u8 {
+                next = 0u32
+            }
+            let a = if fea == 0u64 { codec_advance_next(mut next) } else { 0u32 }
+            let b = if feb == 0u64 {
+                codec_advance_next(mut next)
+            } else {
+                fifo.vfifo[std.u64.wrapping_sub(fifo.voff, feb) & 15u64]
+            }
+            let c = if fec == 0u64 {
+                codec_advance_next(mut next)
+            } else {
+                fifo.vfifo[std.u64.wrapping_sub(fifo.voff, fec) & 15u64]
+            }
+            let aa = a
+            let bb = b
+            let cc = c
+            if fea == 15u64 {
+                aa = decode_index(buffer, mut data, last)
+                last = aa
+            }
+            if feb == 15u64 {
+                bb = decode_index(buffer, mut data, last)
+                last = bb
+            }
+            if fec == 15u64 {
+                cc = decode_index(buffer, mut data, last)
+                last = cc
+            }
+            out.push(aa)
+            out.push(bb)
+            out.push(cc)
+            codec_fifo_push_vertex(mut fifo, aa, true)
+            codec_fifo_push_vertex(mut fifo, bb, feb == 0u64 || feb == 15u64)
+            codec_fifo_push_vertex(mut fifo, cc, fec == 0u64 || fec == 15u64)
+            codec_fifo_push_edge(mut fifo, bb, aa)
+            codec_fifo_push_edge(mut fifo, cc, bb)
+            codec_fifo_push_edge(mut fifo, aa, cc)
+        }
+    }
+    if data != data_safe_end {
+        fail ba_fluid_gpu.err_geom("meshopt: index buffer trailing data mismatch")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Vertex cache optimizer (Forsyth table optimizer)
+// ---------------------------------------------------------------------------
+
+priv const CACHE_SIZE_MAX: u64 = 16u64
+priv const VALENCE_MAX: u64 = 8u64
+
+priv const VERTEX_SCORE_CACHE: [f32; 17] = [
+    0.0f32, 0.779f32, 0.791f32, 0.789f32, 0.981f32, 0.843f32, 0.726f32,
+    0.847f32, 0.882f32, 0.867f32, 0.799f32, 0.642f32, 0.613f32, 0.600f32,
+    0.568f32, 0.372f32, 0.234f32,
+]
+priv const VERTEX_SCORE_LIVE: [f32; 9] = [
+    0.0f32, 0.995f32, 0.713f32, 0.450f32, 0.404f32, 0.059f32, 0.005f32,
+    0.147f32, 0.006f32,
+]
+priv const VERTEX_SCORE_CACHE_STRIP: [f32; 17] = [
+    0.0f32, 1.000f32, 1.000f32, 1.000f32, 0.453f32, 0.561f32, 0.490f32,
+    0.459f32, 0.179f32, 0.526f32, 0.000f32, 0.227f32, 0.184f32, 0.490f32,
+    0.112f32, 0.050f32, 0.131f32,
+]
+priv const VERTEX_SCORE_LIVE_STRIP: [f32; 9] = [
+    0.0f32, 0.956f32, 0.786f32, 0.577f32, 0.558f32, 0.618f32, 0.549f32,
+    0.499f32, 0.489f32,
+]
+
+priv fn vcache_vertex_score(use_strip: bool, cache_position: i32, live_triangles: u32) -> f32 {
+    let ci = (1i32 + cache_position).to_u64()
+    let lt = live_triangles.to_u64()
+    let li = if lt < VALENCE_MAX { lt } else { VALENCE_MAX }
+    if use_strip {
+        VERTEX_SCORE_CACHE_STRIP[ci] + VERTEX_SCORE_LIVE_STRIP[li]
+    } else {
+        VERTEX_SCORE_CACHE[ci] + VERTEX_SCORE_LIVE[li]
+    }
+}
+
+priv fn vcache_copy_indices(indices: [u32]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(indices.len())
+    let i = 0u64
+    while i < indices.len() {
+        out.push(indices[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn vcache_optimize_table(indices: [u32], vertex_count: u64, use_strip: bool) -> Vec<u32> {
+    let out = vcache_copy_indices(indices)
+    let n = indices.len()
+    if n == 0u64 || vertex_count == 0u64 {
+        return out
+    }
+    let face_count = n / 3u64
+    if face_count == 0u64 {
+        return out
+    }
+    let maxv = 0u64
+    let i = 0u64
+    while i < n {
+        let v = indices[i].to_u64()
+        if v > maxv { maxv = v }
+        i += 1u64
+    }
+    let vc = maxv + 1u64
+
+    let live = Vec.filled<u32>(vc, 0u32)
+    i = 0u64
+    while i < n {
+        let v = indices[i].to_u64()
+        live[v] = std.u32.wrapping_add(live[v], 1u32)
+        i += 1u64
+    }
+    let offsets = Vec.filled<u32>(vc, 0u32)
+    let offset = 0u32
+    let v = 0u64
+    while v < vc {
+        offsets[v] = offset
+        offset = std.u32.wrapping_add(offset, live[v])
+        v += 1u64
+    }
+    let data = Vec.filled<u32>(n, 0u32)
+    let f = 0u64
+    while f < face_count {
+        let base = f * 3u64
+        let tri: [u64; 3] = [indices[base].to_u64(), indices[base + 1u64].to_u64(), indices[base + 2u64].to_u64()]
+        let k = 0u64
+        while k < 3u64 {
+            let vv = tri[k]
+            let p = offsets[vv].to_u64()
+            data[p] = f.to_u32()
+            offsets[vv] = std.u32.wrapping_add(offsets[vv], 1u32)
+            k += 1u64
+        }
+        f += 1u64
+    }
+    v = 0u64
+    while v < vc {
+        offsets[v] = std.u32.wrapping_sub(offsets[v], live[v])
+        v += 1u64
+    }
+
+    let emitted = Vec.filled<bool>(face_count, false)
+    let vscores = Vec.filled<f32>(vc, 0.0f32)
+    v = 0u64
+    while v < vc {
+        vscores[v] = vcache_vertex_score(use_strip, -1i32, live[v])
+        v += 1u64
+    }
+    let tscores = Vec.filled<f32>(face_count, 0.0f32)
+    f = 0u64
+    while f < face_count {
+        let base = f * 3u64
+        tscores[f] = vscores[indices[base].to_u64()] + vscores[indices[base + 1u64].to_u64()] + vscores[indices[base + 2u64].to_u64()]
+        f += 1u64
+    }
+
+    let cache: [u32; 20] = [0u32; 20]
+    let cache_new: [u32; 20] = [0u32; 20]
+    let cache_count = 0u64
+    let current_triangle = 0u32
+    let input_cursor = 1u32
+    let output_triangle = 0u64
+    let face_count_u32 = face_count.to_u32()
+
+    while current_triangle != 0xffffffffu32 && output_triangle < face_count {
+        let ct = current_triangle.to_u64()
+        let a = indices[ct * 3u64]
+        let b = indices[ct * 3u64 + 1u64]
+        let c = indices[ct * 3u64 + 2u64]
+        let ob = output_triangle * 3u64
+        out[ob] = a
+        out[ob + 1u64] = b
+        out[ob + 2u64] = c
+        output_triangle += 1u64
+        emitted[ct] = true
+        tscores[ct] = 0.0f32
+
+        let cache_write = 3u64
+        cache_new[0] = a
+        cache_new[1] = b
+        cache_new[2] = c
+        let ci = 0u64
+        while ci < cache_count {
+            let index = cache[ci]
+            cache_new[cache_write] = index
+            if index != a && index != b && index != c {
+                cache_write += 1u64
+            }
+            ci += 1u64
+        }
+        let k2 = 0u64
+        while k2 < 20u64 {
+            let tmpc = cache[k2]
+            cache[k2] = cache_new[k2]
+            cache_new[k2] = tmpc
+            k2 += 1u64
+        }
+        cache_count = if cache_write < CACHE_SIZE_MAX { cache_write } else { CACHE_SIZE_MAX }
+
+        let vi = 0u64
+        while vi < 3u64 {
+            let index = if vi == 0u64 { a } else if vi == 1u64 { b } else { c }
+            let iu = index.to_u64()
+            let off = offsets[iu].to_u64()
+            let cnt = live[iu].to_u64()
+            let found = 0xffffffffffffffffu64
+            let j = 0u64
+            while j < cnt {
+                if data[off + j] == current_triangle {
+                    found = j
+                    j = cnt
+                } else {
+                    j += 1u64
+                }
+            }
+            if found != 0xffffffffffffffffu64 {
+                let lastj = cnt - 1u64
+                data[off + found] = data[off + lastj]
+                live[iu] = std.u32.wrapping_sub(live[iu], 1u32)
+            }
+            vi += 1u64
+        }
+
+        let best_triangle = 0xffffffffu32
+        let best_score = 0.0f32
+        let ci2 = 0u64
+        while ci2 < cache_write {
+            let index = cache[ci2].to_u64()
+            if live[index] != 0u32 {
+                let cache_position: i32 = if ci2 >= CACHE_SIZE_MAX { -1i32 } else { ci2.to_i32() }
+                let score = vcache_vertex_score(use_strip, cache_position, live[index])
+                let score_diff = score - vscores[index]
+                vscores[index] = score
+                let off = offsets[index].to_u64()
+                let cnt = live[index].to_u64()
+                let j = 0u64
+                while j < cnt {
+                    let tri = data[off + j]
+                    let tu = tri.to_u64()
+                    let tri_score = tscores[tu] + score_diff
+                    if best_score < tri_score {
+                        best_triangle = tri
+                        best_score = tri_score
+                    }
+                    tscores[tu] = tri_score
+                    j += 1u64
+                }
+            }
+            ci2 += 1u64
+        }
+
+        current_triangle = best_triangle
+        if current_triangle == 0xffffffffu32 {
+            current_triangle = 0xffffffffu32
+            let searching = true
+            while searching && input_cursor < face_count_u32 {
+                if !emitted[input_cursor.to_u64()] {
+                    current_triangle = input_cursor
+                    searching = false
+                } else {
+                    input_cursor = std.u32.wrapping_add(input_cursor, 1u32)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Reorders indices to reduce GPU vertex shader invocations (Forsyth table optimizer).
+/// Invalid input (non-triangle-list or out-of-range index) is returned unchanged.
+pub fn optimize_vertex_cache(indices: [u32], vertex_count: u64) -> Vec<u32> {
+    let n = indices.len()
+    if n == 0u64 {
+        return vcache_copy_indices(indices)
+    }
+    if n % 3u64 != 0u64 || vertex_count == 0u64 {
+        return vcache_copy_indices(indices)
+    }
+    let i = 0u64
+    while i < n {
+        if indices[i].to_u64() >= vertex_count {
+            return vcache_copy_indices(indices)
+        }
+        i += 1u64
+    }
+    vcache_optimize_table(indices, vertex_count, false)
+}
+
+/// Strip-like cache optimizer variant (better index codec compression).
+pub fn optimize_vertex_cache_strip(indices: [u32], vertex_count: u64) -> Vec<u32> {
+    let n = indices.len()
+    if n == 0u64 {
+        return vcache_copy_indices(indices)
+    }
+    if n % 3u64 != 0u64 || vertex_count == 0u64 {
+        return vcache_copy_indices(indices)
+    }
+    let i = 0u64
+    while i < n {
+        if indices[i].to_u64() >= vertex_count {
+            return vcache_copy_indices(indices)
+        }
+        i += 1u64
+    }
+    vcache_optimize_table(indices, vertex_count, true)
+}
+
+// ---------------------------------------------------------------------------
+// Vertex fetch remap
+// ---------------------------------------------------------------------------
+
+/// Generates vertex remap to reduce GPU memory fetches; returns (remap, unique_count).
+/// Unused vertices keep 0xffffffffu32. Out-of-range indices return an all-unused remap.
+pub fn optimize_vertex_fetch_remap(indices: [u32], vertex_count: u64) -> (Vec<u32>, u64) {
+    let remap = Vec.filled<u32>(vertex_count, 0xffffffffu32)
+    let n = indices.len()
+    let i = 0u64
+    while i < n {
+        if indices[i].to_u64() >= vertex_count {
+            return (remap, 0u64)
+        }
+        i += 1u64
+    }
+    let next_vertex = 0u64
+    i = 0u64
+    while i < n {
+        let idx = indices[i].to_u64()
+        if remap[idx] == 0xffffffffu32 {
+            remap[idx] = next_vertex.to_u32()
+            next_vertex += 1u64
+        }
+        i += 1u64
+    }
+    (remap, next_vertex)
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic error-bounded QEM triangle mesh simplifier
+// ---------------------------------------------------------------------------
+
+// Symmetric 4x4 quadric layout: [xx, xy, xz, xw, yy, yz, yw, zz, zw, ww]
+priv fn simplify_quadric_zero() -> [f64; 10] {
+    [0.0f64; 10]
+}
+
+priv fn simplify_quadric_add_plane(q: [f64; 10], a: f64, b: f64, c: f64, d: f64, w: f64) -> [f64; 10] {
+    [
+        q[0] + w * a * a,
+        q[1] + w * a * b,
+        q[2] + w * a * c,
+        q[3] + w * a * d,
+        q[4] + w * b * b,
+        q[5] + w * b * c,
+        q[6] + w * b * d,
+        q[7] + w * c * c,
+        q[8] + w * c * d,
+        q[9] + w * d * d,
+    ]
+}
+
+priv fn simplify_quadric_sum(qa: [f64; 10], qb: [f64; 10]) -> [f64; 10] {
+    [
+        qa[0] + qb[0], qa[1] + qb[1], qa[2] + qb[2], qa[3] + qb[3], qa[4] + qb[4],
+        qa[5] + qb[5], qa[6] + qb[6], qa[7] + qb[7], qa[8] + qb[8], qa[9] + qb[9],
+    ]
+}
+
+priv fn simplify_quadric_eval_sum(qa: [f64; 10], qb: [f64; 10], px: f64, py: f64, pz: f64) -> f64 {
+    let xx = qa[0] + qb[0]
+    let xy = qa[1] + qb[1]
+    let xz = qa[2] + qb[2]
+    let xw = qa[3] + qb[3]
+    let yy = qa[4] + qb[4]
+    let yz = qa[5] + qb[5]
+    let yw = qa[6] + qb[6]
+    let zz = qa[7] + qb[7]
+    let zw = qa[8] + qb[8]
+    let ww = qa[9] + qb[9]
+    let t1 = xx * px * px + 2.0f64 * xy * px * py + 2.0f64 * xz * px * pz + 2.0f64 * xw * px
+    let t2 = yy * py * py + 2.0f64 * yz * py * pz + 2.0f64 * yw * py
+    let t3 = zz * pz * pz + 2.0f64 * zw * pz + ww
+    t1 + t2 + t3
+}
+
+priv fn simplify_error_cost(e: f64, wsum: f64) -> f64 {
+    if !std.f64.is_finite(e) {
+        return std.f64.NAN
+    }
+    if wsum <= 0.0f64 {
+        return 0.0f64
+    }
+    let norm = e / wsum
+    if norm <= 0.0f64 {
+        return 0.0f64
+    }
+    std.f64.sqrt(norm)
+}
+
+@derive(Copy, Eq, Show)
+priv struct SimplifyCandidate {
+    pub cost: f64
+    pub a: u32
+    pub b: u32
+    pub keep: u32
+    pub remove: u32
+}
+
+priv struct SimplifyState {
+    pub positions: Vec<[f32; 3]>
+    pub tris: Vec<u32>
+    pub tri_alive: Vec<bool>
+    pub face_count: u64
+    pub vert_faces: Vec<Vec<u32>>
+    pub vert_alive: Vec<bool>
+    pub is_boundary: Vec<bool>
+    pub quadrics: Vec<[f64; 10]>
+    pub qweight: Vec<f64>
+    pub heap: Vec<SimplifyCandidate>
+}
+
+priv fn simplify_cand_less(x: SimplifyCandidate, y: SimplifyCandidate) -> bool {
+    if x.cost < y.cost { return true }
+    if x.cost > y.cost { return false }
+    if x.a != y.a { return x.a < y.a }
+    x.b < y.b
+}
+
+priv fn simplify_unique_sorted(mut v: Vec<u32>) -> Vec<u32> {
+    v.sort()
+    let out: Vec<u32> = []
+    let prev = 0u32
+    let has = false
+    let i = 0u64
+    while i < v.len() {
+        let x = v[i]
+        if !has || x != prev {
+            out.push(x)
+            prev = x
+            has = true
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn simplify_vec_contains(v: Vec<u32>, x: u32) -> bool {
+    let i = 0u64
+    while i < v.len() {
+        if v[i] == x { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn simplify_sorted_contains(v: Vec<u32>, x: u32) -> bool {
+    let lo = 0u64
+    let hi = v.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let val = v[mid]
+        if val == x { return true }
+        if val < x {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+priv fn simplify_face_has(tris: Vec<u32>, f: u64, v: u32) -> bool {
+    let base = f * 3u64
+    tris[base] == v || tris[base + 1u64] == v || tris[base + 2u64] == v
+}
+
+priv fn simplify_collect_neighbors(tris: Vec<u32>, faces: Vec<u32>, v: u32) -> Vec<u32> {
+    let raw: Vec<u32> = []
+    let i = 0u64
+    while i < faces.len() {
+        let f = faces[i]
+        let base = f.to_u64() * 3u64
+        let x = tris[base]
+        let y = tris[base + 1u64]
+        let z = tris[base + 2u64]
+        if x != v { raw.push(x) }
+        if y != v { raw.push(y) }
+        if z != v { raw.push(z) }
+        i += 1u64
+    }
+    simplify_unique_sorted(mut raw)
+}
+
+priv fn SimplifyState.live_faces(s: SimplifyState, v: u32) -> Vec<u32> {
+    let vu = v.to_u64()
+    let tmp: Vec<u32> = []
+    let count = s.vert_faces[vu].len()
+    let i = 0u64
+    while i < count {
+        let f = s.vert_faces[vu][i]
+        let fu = f.to_u64()
+        if fu < s.face_count && s.tri_alive[fu] && simplify_face_has(s.tris, fu, v) {
+            tmp.push(f)
+        }
+        i += 1u64
+    }
+    simplify_unique_sorted(mut tmp)
+}
+
+priv fn SimplifyState.check_normals(s: SimplifyState, remove: u32, keep: u32, shared: Vec<u32>) -> bool {
+    let fr = s.live_faces(remove)
+    let keep_pos = s.positions[keep.to_u64()]
+    let i = 0u64
+    while i < fr.len() {
+        let f = fr[i]
+        if !simplify_vec_contains(shared, f) {
+            let base = f.to_u64() * 3u64
+            let x = s.tris[base]
+            let y = s.tris[base + 1u64]
+            let z = s.tris[base + 2u64]
+            let p0 = s.positions[x.to_u64()]
+            let p1 = s.positions[y.to_u64()]
+            let p2 = s.positions[z.to_u64()]
+            let n0 = ba_fluid_gpu.v3_cross(ba_fluid_gpu.v3_sub(p1, p0), ba_fluid_gpu.v3_sub(p2, p0))
+            let q0 = if x == remove { keep_pos } else { p0 }
+            let q1 = if y == remove { keep_pos } else { p1 }
+            let q2 = if z == remove { keep_pos } else { p2 }
+            let n1 = ba_fluid_gpu.v3_cross(ba_fluid_gpu.v3_sub(q1, q0), ba_fluid_gpu.v3_sub(q2, q0))
+            let l0 = ba_fluid_gpu.v3_dot(n0, n0)
+            let l1 = ba_fluid_gpu.v3_dot(n1, n1)
+            if !std.f32.is_finite(l0) || !std.f32.is_finite(l1) {
+                return false
+            }
+            if l0 > 0.0f32 {
+                if l1 <= 0.0f32 { return false }
+                if ba_fluid_gpu.v3_dot(n0, n1) <= 0.0f32 { return false }
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn SimplifyState.eval_edge(s: SimplifyState, a: u32, b: u32) -> Option<SimplifyCandidate> {
+    let au = a.to_u64()
+    let bu = b.to_u64()
+    if !s.vert_alive[au] || !s.vert_alive[bu] {
+        return .None
+    }
+    let fu = s.live_faces(a)
+    let fv = s.live_faces(b)
+    let shared: Vec<u32> = []
+    let i = 0u64
+    while i < fu.len() {
+        let f = fu[i]
+        if simplify_face_has(s.tris, f.to_u64(), b) {
+            shared.push(f)
+        }
+        i += 1u64
+    }
+    let k = shared.len()
+    if k != 1u64 && k != 2u64 {
+        return .None
+    }
+    let ba = s.is_boundary[au]
+    let bb = s.is_boundary[bu]
+    if ba || bb || k != 2u64 {
+        return .None
+    }
+    let nu = simplify_collect_neighbors(s.tris, fu, a)
+    let nv = simplify_collect_neighbors(s.tris, fv, b)
+    let common = 0u64
+    let ni = 0u64
+    while ni < nu.len() {
+        if simplify_sorted_contains(nv, nu[ni]) {
+            common += 1u64
+        }
+        ni += 1u64
+    }
+    if common != k {
+        return .None
+    }
+
+    let qa = s.quadrics[au]
+    let qb = s.quadrics[bu]
+    let pa = s.positions[au]
+    let pb = s.positions[bu]
+    let wsum = s.qweight[au] + s.qweight[bu]
+    let ea = simplify_quadric_eval_sum(qa, qb, pa[0].to_f64(), pa[1].to_f64(), pa[2].to_f64())
+    let eb = simplify_quadric_eval_sum(qa, qb, pb[0].to_f64(), pb[1].to_f64(), pb[2].to_f64())
+    let cost_a = simplify_error_cost(ea, wsum)
+    let cost_b = simplify_error_cost(eb, wsum)
+    let finite_a = std.f64.is_finite(cost_a)
+    let finite_b = std.f64.is_finite(cost_b)
+    if !finite_a && !finite_b {
+        return .None
+    }
+    let prefer_a = if finite_a && finite_b { cost_a <= cost_b } else { finite_a }
+    let keep0 = if prefer_a { a } else { b }
+    let remove0 = if prefer_a { b } else { a }
+    let cost0 = if prefer_a { cost_a } else { cost_b }
+    if s.check_normals(remove0, keep0, shared) {
+        return .Some(SimplifyCandidate { cost: cost0, a, b, keep: keep0, remove: remove0 })
+    }
+    let keep1 = if prefer_a { b } else { a }
+    let remove1 = if prefer_a { a } else { b }
+    let cost1 = if prefer_a { cost_b } else { cost_a }
+    if !std.f64.is_finite(cost1) {
+        return .None
+    }
+    if !s.check_normals(remove1, keep1, shared) {
+        return .None
+    }
+    .Some(SimplifyCandidate { cost: cost1, a, b, keep: keep1, remove: remove1 })
+}
+
+priv fn SimplifyState.heap_push(mut s: SimplifyState, c: SimplifyCandidate) {
+    s.heap.push(c)
+    let cur = s.heap.len() - 1u64
+    let done = false
+    while !done && cur > 0u64 {
+        let p = (cur - 1u64) / 2u64
+        if simplify_cand_less(s.heap[cur], s.heap[p]) {
+            let lo = s.heap[p]
+            let hi = s.heap[cur]
+            s.heap[p] = hi
+            s.heap[cur] = lo
+            cur = p
+        } else {
+            done = true
+        }
+    }
+}
+
+priv fn SimplifyState.heap_pop(mut s: SimplifyState) -> Option<SimplifyCandidate> {
+    let n = s.heap.len()
+    if n == 0u64 {
+        return .None
+    }
+    let top = s.heap[0]
+    let last = s.heap[n - 1u64]
+    s.heap.truncate(n - 1u64)
+    if n > 1u64 {
+        s.heap[0] = last
+        let size = n - 1u64
+        let i = 0u64
+        let done = false
+        while !done {
+            let l = i * 2u64 + 1u64
+            let r = l + 1u64
+            let best = i
+            if l < size && simplify_cand_less(s.heap[l], s.heap[best]) {
+                best = l
+            }
+            if r < size && simplify_cand_less(s.heap[r], s.heap[best]) {
+                best = r
+            }
+            if best == i {
+                done = true
+            } else {
+                let lo = s.heap[i]
+                let hi = s.heap[best]
+                s.heap[i] = hi
+                s.heap[best] = lo
+                i = best
+            }
+        }
+    }
+    .Some(top)
+}
+
+priv fn SimplifyState.push_edge(mut s: SimplifyState, a: u32, b: u32) {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    let cand = s.eval_edge(lo, hi)
+    if cand is .Some(c) {
+        if std.f64.is_finite(c.cost) {
+            s.heap_push(c)
+        }
+    }
+}
+
+/// Collapses remove into keep; returns the number of faces removed.
+priv fn SimplifyState.collapse(mut s: SimplifyState, keep: u32, remove: u32) -> u64 {
+    let ku = keep.to_u64()
+    let ru = remove.to_u64()
+    let qk = s.quadrics[ku]
+    let qr = s.quadrics[ru]
+    s.quadrics[ku] = simplify_quadric_sum(qk, qr)
+    s.quadrics[ru] = simplify_quadric_zero()
+    s.qweight[ku] = s.qweight[ku] + s.qweight[ru]
+    s.qweight[ru] = 0.0f64
+
+    let fk = s.live_faces(keep)
+    let fr = s.live_faces(remove)
+    let new_faces: Vec<u32> = []
+    let i = 0u64
+    while i < fk.len() {
+        new_faces.push(fk[i])
+        i += 1u64
+    }
+    let removed = 0u64
+    let j = 0u64
+    while j < fr.len() {
+        let f = fr[j]
+        if simplify_vec_contains(fk, f) {
+            s.tri_alive[f.to_u64()] = false
+            removed += 1u64
+        } else {
+            let base = f.to_u64() * 3u64
+            if s.tris[base] == remove { s.tris[base] = keep }
+            if s.tris[base + 1u64] == remove { s.tris[base + 1u64] = keep }
+            if s.tris[base + 2u64] == remove { s.tris[base + 2u64] = keep }
+            new_faces.push(f)
+        }
+        j += 1u64
+    }
+    s.vert_faces[ku].clear()
+    let z = 0u64
+    while z < new_faces.len() {
+        s.vert_faces[ku].push(new_faces[z])
+        z += 1u64
+    }
+    s.vert_faces[ru].clear()
+    s.vert_alive[ru] = false
+
+    // Refresh candidates for all live edges incident to the surviving vertex.
+    let nfaces = s.live_faces(keep)
+    let neigh = simplify_collect_neighbors(s.tris, nfaces, keep)
+    let m = 0u64
+    while m < neigh.len() {
+        let w = neigh[m]
+        if s.vert_alive[w.to_u64()] && w != keep {
+            s.push_edge(keep, w)
+        }
+        m += 1u64
+    }
+    removed
+}
+
+priv fn simplify_build_state(positions: [[f32; 3]], indices: [u32]) -> SimplifyState {
+    let posv: Vec<[f32; 3]> = []
+    let pi = 0u64
+    while pi < positions.len() {
+        posv.push(positions[pi])
+        pi += 1u64
+    }
+    let tris: Vec<u32> = []
+    let ti = 0u64
+    while ti < indices.len() {
+        tris.push(indices[ti])
+        ti += 1u64
+    }
+    let face_count = indices.len() / 3u64
+    let vn = positions.len()
+    let tri_alive = Vec.filled<bool>(face_count, true)
+    let vert_faces: Vec<Vec<u32>> = []
+    let v = 0u64
+    while v < vn {
+        let row: Vec<u32> = []
+        vert_faces.push(move row)
+        v += 1u64
+    }
+    let f = 0u64
+    while f < face_count {
+        let base = f * 3u64
+        let k = 0u64
+        while k < 3u64 {
+            let vv = indices[base + k].to_u64()
+            vert_faces[vv].push(f.to_u32())
+            k += 1u64
+        }
+        f += 1u64
+    }
+    let vert_alive = Vec.filled<bool>(vn, true)
+    let is_boundary = Vec.filled<bool>(vn, false)
+    let quadrics: Vec<[f64; 10]> = []
+    let qw = 0u64
+    while qw < vn {
+        let zq = simplify_quadric_zero()
+        quadrics.push(zq)
+        qw += 1u64
+    }
+    let qweight = Vec.filled<f64>(vn, 0.0f64)
+
+    // Boundary / non-manifold edge detection via sorted edge keys.
+    let keys = Vec.with_capacity<u64>(face_count * 3u64)
+    let kf = 0u64
+    while kf < face_count {
+        let base = kf * 3u64
+        let kk = 0u64
+        while kk < 3u64 {
+            let x = indices[base + kk]
+            let y = indices[base + (kk + 1u64) % 3u64]
+            let lo = if x < y { x } else { y }
+            let hi = if x < y { y } else { x }
+            keys.push((lo.to_u64() << 32u64) | hi.to_u64())
+            kk += 1u64
+        }
+        kf += 1u64
+    }
+    keys.sort()
+    let r = 0u64
+    while r < keys.len() {
+        let key = keys[r]
+        let s2 = r + 1u64
+        while s2 < keys.len() && keys[s2] == key {
+            s2 += 1u64
+        }
+        if s2 - r != 2u64 {
+            let lo = key >> 32u64
+            let hi = key & 0xffffffffu64
+            is_boundary[lo] = true
+            is_boundary[hi] = true
+        }
+        r = s2
+    }
+
+    // Accumulate area-weighted plane quadrics.
+    let qf = 0u64
+    while qf < face_count {
+        let base = qf * 3u64
+        let v0 = indices[base].to_u64()
+        let v1 = indices[base + 1u64].to_u64()
+        let v2 = indices[base + 2u64].to_u64()
+        let p0 = positions[v0]
+        let p1 = positions[v1]
+        let p2 = positions[v2]
+        let cr = ba_fluid_gpu.v3_cross(ba_fluid_gpu.v3_sub(p1, p0), ba_fluid_gpu.v3_sub(p2, p0))
+        let len = std.f32.sqrt(ba_fluid_gpu.v3_dot(cr, cr))
+        if len > 0.0f32 && std.f32.is_finite(len) {
+            let inv = 1.0f32 / len
+            let nx = cr[0] * inv
+            let ny = cr[1] * inv
+            let nz = cr[2] * inv
+            let d0 = -(nx * p0[0] + ny * p0[1] + nz * p0[2])
+            let nx64 = nx.to_f64()
+            let ny64 = ny.to_f64()
+            let nz64 = nz.to_f64()
+            let d64 = d0.to_f64()
+            let w64 = 0.5f64 * len.to_f64()
+            if std.f64.is_finite(nx64) && std.f64.is_finite(ny64) && std.f64.is_finite(nz64) && std.f64.is_finite(d64) && std.f64.is_finite(w64) {
+                let q0 = quadrics[v0]
+                quadrics[v0] = simplify_quadric_add_plane(q0, nx64, ny64, nz64, d64, w64)
+                let q1 = quadrics[v1]
+                quadrics[v1] = simplify_quadric_add_plane(q1, nx64, ny64, nz64, d64, w64)
+                let q2 = quadrics[v2]
+                quadrics[v2] = simplify_quadric_add_plane(q2, nx64, ny64, nz64, d64, w64)
+                qweight[v0] = qweight[v0] + w64
+                qweight[v1] = qweight[v1] + w64
+                qweight[v2] = qweight[v2] + w64
+            }
+        }
+        qf += 1u64
+    }
+
+    let heap0: Vec<SimplifyCandidate> = []
+    let st = SimplifyState {
+        positions: move posv,
+        tris: move tris,
+        tri_alive: move tri_alive,
+        face_count: face_count,
+        vert_faces: move vert_faces,
+        vert_alive: move vert_alive,
+        is_boundary: move is_boundary,
+        quadrics: move quadrics,
+        qweight: move qweight,
+        heap: move heap0,
+    }
+
+    let u = 0u64
+    while u < keys.len() {
+        let key = keys[u]
+        let w = u + 1u64
+        while w < keys.len() && keys[w] == key {
+            w += 1u64
+        }
+        let lo = (key >> 32u64).to_u32()
+        let hi = (key & 0xffffffffu64).to_u32()
+        st.push_edge(lo, hi)
+        u = w
+    }
+    st
+}
+
+/// Error-bounded Garland-Heckbert QEM triangle mesh simplifier.
+/// Preserves boundary edges and rejects normal-flipping / non-manifold collapses.
+/// Returns indices unchanged when max_error <= 0.0 (or non-finite), or when the
+/// input is not a valid triangle list referencing positions.
+pub fn simplify_absolute(positions: [[f32; 3]], indices: [u32], target_index_count: u64, max_error: f32) -> Vec<u32> {
+    let original: Vec<u32> = []
+    let i = 0u64
+    while i < indices.len() {
+        original.push(indices[i])
+        i += 1u64
+    }
+    if !(max_error > 0.0f32) || !std.f32.is_finite(max_error) {
+        return original
+    }
+    let m = indices.len()
+    if m == 0u64 || m % 3u64 != 0u64 || positions.len() == 0u64 {
+        return original
+    }
+    let vi = 0u64
+    while vi < m {
+        if indices[vi].to_u64() >= positions.len() {
+            return original
+        }
+        vi += 1u64
+    }
+    if m <= target_index_count {
+        return original
+    }
+
+    let st = simplify_build_state(positions, indices)
+    let live_faces = st.face_count
+    let max_e = max_error.to_f64()
+    let stop = false
+    while !stop && live_faces * 3u64 > target_index_count {
+        let popped = st.heap_pop()
+        if popped is .Some(old) {
+            let cur = st.eval_edge(old.a, old.b)
+            if cur is .Some(c) {
+                if c.cost != old.cost {
+                    if std.f64.is_finite(c.cost) {
+                        st.heap_push(c)
+                    }
+                } else if c.cost > max_e {
+                    stop = true
+                } else {
+                    let removed = st.collapse(c.keep, c.remove)
+                    live_faces = live_faces - removed
+                }
+            }
+        } else {
+            stop = true
+        }
+    }
+
+    let result = Vec.with_capacity<u32>(live_faces * 3u64)
+    let f = 0u64
+    while f < st.face_count {
+        if st.tri_alive[f] {
+            let base = f * 3u64
+            result.push(st.tris[base])
+            result.push(st.tris[base + 1u64])
+            result.push(st.tris[base + 2u64])
+        }
+        f += 1u64
+    }
+    result
+}
+
+/// Error-bounded simplification with no target count: reduces the mesh to the
+/// smallest topology allowed within max_error.
+pub fn simplify_mesh(positions: [[f32; 3]], indices: [u32], max_error: f32) -> Vec<u32> {
+    simplify_absolute(positions, indices, 0u64, max_error)
+}
+

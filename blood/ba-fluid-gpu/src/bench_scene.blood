@@ -1,0 +1,904 @@
+namespace ba_fluid_gpu.bench_scene
+
+// Canonical simulation scenes and reproducible GPU benchmarks.
+//
+// All benchmarks drive FluidSession (which uses the shipped WGSL compute
+// shaders, GpuLiquidSolver, GpuGasSolver, and GpuMesher).
+
+/// Mantaflow CPU reference wall-clock baseline (100 frames = 20 minutes = 1,200 s).
+pub const MANTAFLOW_REFERENCE_SECONDS: f64 = 1200.0f64
+
+/// Structured benchmark report comparing against the 1,200 s Mantaflow baseline.
+@derive(Show)
+pub struct BenchReport {
+    pub scene: str
+    pub adapter: str
+    pub backend: str
+    pub resolution: [u32; 3]
+    pub frames: u32
+    pub total_s: f64
+    pub avg_solve_ms: f64
+    pub avg_mesh_ms: f64
+    pub avg_total_ms: f64
+    pub peak_particles: u32
+    pub peak_triangles: u64
+    pub peak_active_bricks: u32
+    pub stuck_particles_final: u32
+    pub speedup_vs_mantaflow_1200s: f64
+}
+
+priv fn elapsed_seconds(start_ns: u64) -> f64 {
+    std.u64.saturating_sub(std.perf.now_ns(), start_ns).to_f64() / 1000000000.0f64
+}
+
+/// Canonical Scene 1: 3D arterial blood wall-splat + crown splash (200k-500k particles, 128^3-192^3).
+///
+/// - A high-velocity arterial blood burst slams horizontally into a sticky vertical glass/parchment
+///   wall at x = 0.55, clinging and creeping downward in rivulets under gravity.
+/// - A falling central blood sphere impacts a shallow floor pool to form a 3D crown splash.
+pub fn blood_wall_splat_and_crown_splash(
+    resolution: [u32; 3],
+    max_particles: u32,
+) -> (ba_fluid_gpu.config.DomainConfig, Vec<ba_fluid_gpu.emitter.LiquidEmitter>, Vec<ba_fluid_gpu.collider.Collider>) {
+    let liquid = ba_fluid_gpu.config.LiquidConfig.from_preset(ba_fluid_gpu.config.LiquidPreset.ArterialBlood)
+    liquid.max_particles = max_particles
+    // Perf Pass 2: 16 Jacobi/Red-Black pressure sweeps are enough once empty
+    // air cells early-exit before any integer div/mod or neighbour traffic.
+    liquid.pressure_iters = 16u32
+    liquid.viscosity_iters = 4u32
+    // Cohesive crimson film: high surface tension plus viscous blood and a strong
+    // wetting band keep the impact a glossy connected sheet with thick rivulets.
+    liquid.surface_tension = 0.16f32
+    liquid.viscosity = 0.055f32
+    liquid.adhesion = ba_fluid_gpu.config.AdhesionConfig {
+        strength: 26.0f32,
+        yield_stress: 8.0f32,
+        ..ba_fluid_gpu.config.AdhesionConfig.arterial_blood()
+    }
+
+    let domain = ba_fluid_gpu.config.DomainConfig {
+        mode: .Liquid,
+        resolution: resolution,
+        domain_min: [-1.0f32, -1.0f32, 0.0f32],
+        domain_max: [1.0f32, 1.0f32, 2.0f32],
+        gravity: [0.0f32, 0.0f32, -9.81f32],
+        fps: 24.0f32,
+        // Perf Pass 2: 0.65 / 6 substeps trims substep count on the splash peak
+        // while keeping the same frame-rate CFL stability envelope.
+        cfl: 0.65f32,
+        min_substeps: 1u32,
+        max_substeps: 6u32,
+        max_speed: 35.0f32,
+        boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+        liquid: move liquid,
+        meshing: ba_fluid_gpu.config.MeshingConfig.default(),
+        ..ba_fluid_gpu.config.DomainConfig.default()
+    }
+
+    let emitters: Vec<ba_fluid_gpu.emitter.LiquidEmitter> = [
+        // 1. Shallow floor blood basin for crown splash
+        ba_fluid_gpu.emitter.LiquidEmitter {
+            keyframes: Vec.new<ba_fluid_gpu.emitter.EmitterKeyframe>(),
+            phase: .None,
+            id: "floor_pool",
+            shape: .Box {
+                min: [-0.72f32, -0.72f32, 0.05f32],
+                max: [0.48f32, 0.72f32, 0.19f32],
+            },
+            initial_velocity: [0.0f32, 0.0f32, 0.0f32],
+            continuous: false,
+            particles_per_cell: 3u32,
+            start_frame: 0u32,
+            end_frame: .Some(0u32),
+            jitter: 0.35f32,
+            enabled: true,
+        },
+        // 2. Dense arterial blood jet slamming cohesively into the backlit vertical
+        //    glass wall at x = 0.55: one solid sheet across the impact window
+        //    instead of a hollow spread ring, so it drips as connected rivulets.
+        ba_fluid_gpu.emitter.LiquidEmitter {
+            keyframes: Vec.new<ba_fluid_gpu.emitter.EmitterKeyframe>(),
+            phase: .None,
+            id: "wall_splat_burst",
+            shape: .Jet {
+                origin: [0.05f32, 0.0f32, 1.25f32],
+                direction: [1.0f32, 0.0f32, 0.06f32],
+                radius: 0.24f32,
+            },
+            initial_velocity: [6.8f32, 0.0f32, 0.5f32],
+            continuous: true,
+            particles_per_cell: 3u32,
+            start_frame: 0u32,
+            end_frame: .Some(12u32),
+            jitter: 0.4f32,
+            enabled: true,
+        },
+        // 3. Falling blood sphere generating a 3D crown splash in the floor pool
+        ba_fluid_gpu.emitter.LiquidEmitter {
+            keyframes: Vec.new<ba_fluid_gpu.emitter.EmitterKeyframe>(),
+            phase: .None,
+            id: "crown_drop",
+            shape: .Sphere {
+                center: [-0.25f32, 0.0f32, 0.95f32],
+                radius: 0.24f32,
+            },
+            initial_velocity: [0.3f32, 0.0f32, -4.5f32],
+            continuous: false,
+            particles_per_cell: 3u32,
+            start_frame: 2u32,
+            end_frame: .Some(2u32),
+            jitter: 0.3f32,
+            enabled: true,
+        },
+    ]
+
+    let colliders: Vec<ba_fluid_gpu.collider.Collider> = [
+        // Sticky vertical glass/parchment wall at x = 0.55 (outward normal points -X toward fluid)
+        ba_fluid_gpu.collider.Collider {
+            id: "vertical_glass_wall",
+            shape: .Box {
+                center: [0.70f32, 0.0f32, 1.0f32],
+                half_extents: [0.15f32, 0.95f32, 1.0f32],
+            },
+            linear_velocity: [0.0f32, 0.0f32, 0.0f32],
+            angular_velocity: [0.0f32, 0.0f32, 0.0f32],
+            keyframes: Vec.new<ba_fluid_gpu.collider.ColliderKeyframe>(),
+            pivot: .None,
+            sticky: true,
+            friction_override: .None,
+            adhesion_override: .None,
+            enabled: true,
+        },
+    ]
+
+    (move domain, move emitters, move colliders)
+}
+
+/// Canonical Scene 2: Compact 48^3 deterministic vertical wall adhesion probe.
+///
+/// Fires arterial blood directly into a vertical wall at x = 0.25. Toggling adhesion_enabled
+/// directly proves wall-adhesion clinging & slow dripping retention versus Mantaflow's free-slip detachment.
+pub fn vertical_wall_adhesion_probe(
+    adhesion_enabled: bool,
+) -> (ba_fluid_gpu.config.DomainConfig, Vec<ba_fluid_gpu.emitter.LiquidEmitter>, Vec<ba_fluid_gpu.collider.Collider>) {
+    let liquid = ba_fluid_gpu.config.LiquidConfig.from_preset(ba_fluid_gpu.config.LiquidPreset.ThickBlood)
+    liquid.max_particles = 40000u32
+    liquid.pressure_iters = 16u32
+    liquid.viscosity_iters = 4u32
+    if !adhesion_enabled {
+        liquid.adhesion = ba_fluid_gpu.config.AdhesionConfig {
+            enabled: false,
+            strength: 0.0f32,
+            wall_friction: 0.0f32,
+            yield_stress: 0.0f32,
+            ..ba_fluid_gpu.config.AdhesionConfig.water()
+        }
+    }
+
+    let domain = ba_fluid_gpu.config.DomainConfig {
+        mode: .Liquid,
+        resolution: [48u32, 48u32, 48u32],
+        domain_min: [-0.6f32, -0.6f32, 0.0f32],
+        domain_max: [0.6f32, 0.6f32, 1.2f32],
+        gravity: [0.0f32, 0.0f32, -9.81f32],
+        fps: 24.0f32,
+        cfl: 0.5f32,
+        min_substeps: 2u32,
+        max_substeps: 6u32,
+        max_speed: 25.0f32,
+        boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+        liquid: move liquid,
+        meshing: ba_fluid_gpu.config.MeshingConfig {
+            max_vertices: 500000u32,
+            max_triangles: 1000000u32,
+            ..ba_fluid_gpu.config.MeshingConfig.default()
+        },
+        ..ba_fluid_gpu.config.DomainConfig.default()
+    }
+
+    let emitters: Vec<ba_fluid_gpu.emitter.LiquidEmitter> = [
+        ba_fluid_gpu.emitter.LiquidEmitter {
+            keyframes: Vec.new<ba_fluid_gpu.emitter.EmitterKeyframe>(),
+            phase: .None,
+            id: "adhesion_burst",
+            shape: .Sphere {
+                center: [0.02f32, 0.0f32, 0.78f32],
+                radius: 0.14f32,
+            },
+            initial_velocity: [4.2f32, 0.0f32, 0.4f32],
+            continuous: false,
+            particles_per_cell: 2u32,
+            start_frame: 0u32,
+            end_frame: .Some(0u32),
+            jitter: 0.25f32,
+            enabled: true,
+        },
+    ]
+
+    let colliders: Vec<ba_fluid_gpu.collider.Collider> = [
+        ba_fluid_gpu.collider.Collider {
+            id: "sticky_vertical_wall",
+            shape: .Box {
+                center: [0.40f32, 0.0f32, 0.6f32],
+                half_extents: [0.15f32, 0.55f32, 0.6f32],
+            },
+            linear_velocity: [0.0f32, 0.0f32, 0.0f32],
+            angular_velocity: [0.0f32, 0.0f32, 0.0f32],
+            keyframes: Vec.new<ba_fluid_gpu.collider.ColliderKeyframe>(),
+            pivot: .None,
+            sticky: adhesion_enabled,
+            friction_override: .None,
+            adhesion_override: .None,
+            enabled: true,
+        },
+    ]
+
+    (move domain, move emitters, move colliders)
+}
+
+/// Canonical Scene 3: EmberGen-class fireball explosion + billowing smoke around an obstacle sphere.
+pub fn fireball_explosion_smoke(
+    resolution: [u32; 3],
+) -> (ba_fluid_gpu.config.DomainConfig, Vec<ba_fluid_gpu.emitter.GasEmitter>, Vec<ba_fluid_gpu.collider.Collider>) {
+    let gas = ba_fluid_gpu.config.GasConfig.from_preset(ba_fluid_gpu.config.GasPreset.Explosion)
+    gas.pressure_iters = 20u32
+    // EmberGen-class blast: tighter vorticity confinement, longer-lived soot and a
+    // hotter, faster-burning core that erupts into a turbulent mushroom plume.
+    gas.vorticity = 18.0f32
+    gas.buoyancy_beta = 0.011f32
+    gas.buoyancy_alpha = 0.06f32
+    gas.burn_rate = 3.8f32
+    gas.heat_release_k = 2100.0f32
+    gas.soot_rate = 2.4f32
+    gas.expansion_rate = 0.55f32
+    gas.density_dissipation = 0.16f32
+    gas.flame_dissipation = 2.6f32
+    gas.temp_cooling = 0.72f32
+
+    let domain = ba_fluid_gpu.config.DomainConfig {
+        mode: .Gas,
+        resolution: resolution,
+        domain_min: [-1.2f32, -1.2f32, 0.0f32],
+        domain_max: [1.2f32, 1.2f32, 2.8f32],
+        gravity: [0.0f32, 0.0f32, -9.81f32],
+        wind: [0.35f32, 0.0f32, 0.0f32],
+        fps: 24.0f32,
+        cfl: 0.8f32,
+        min_substeps: 1u32,
+        max_substeps: 4u32,
+        max_speed: 40.0f32,
+        boundaries: ba_fluid_gpu.config.BoundaryMask.open_sides_and_top(),
+        gas: move gas,
+        meshing: ba_fluid_gpu.config.MeshingConfig {
+            enabled: false,
+            ..ba_fluid_gpu.config.MeshingConfig.default()
+        },
+        ..ba_fluid_gpu.config.DomainConfig.default()
+    }
+
+    let emitters: Vec<ba_fluid_gpu.emitter.GasEmitter> = [
+        ba_fluid_gpu.emitter.GasEmitter {
+            id: "fireball_core",
+            shape: .Sphere {
+                center: [0.0f32, 0.0f32, 0.44f32],
+                radius: 0.32f32,
+            },
+            density: 1.4f32,
+            temperature_k: 2400.0f32,
+            fuel: 1.4f32,
+            speed: 3.2f32,
+            emission_rate: 5.0f32,
+            start_frame: 0u32,
+            end_frame: .Some(12u32),
+            enabled: true,
+        },
+    ]
+
+    let colliders: Vec<ba_fluid_gpu.collider.Collider> = [
+        ba_fluid_gpu.collider.Collider {
+            id: "deflector_sphere",
+            shape: .Sphere {
+                center: [0.08f32, 0.0f32, 1.35f32],
+                radius: 0.28f32,
+            },
+            linear_velocity: [0.0f32, 0.0f32, 0.0f32],
+            angular_velocity: [0.0f32, 0.0f32, 0.0f32],
+            keyframes: Vec.new<ba_fluid_gpu.collider.ColliderKeyframe>(),
+            pivot: .None,
+            sticky: false,
+            friction_override: .None,
+            adhesion_override: .None,
+            enabled: true,
+        },
+    ]
+
+    (move domain, move emitters, move colliders)
+}
+
+/// Execute the canonical 3D blood wall-splat + crown splash GPU benchmark.
+pub fn run_liquid_benchmark(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    resolution: [u32; 3],
+    frames: u32,
+    max_particles: u32,
+    extract_mesh: bool,
+) -> BenchReport needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let (domain, emitters, colliders) = blood_wall_splat_and_crown_splash(resolution, max_particles)
+    let session = ba_fluid_gpu.session.FluidSession.new()
+    session.init_domain(domain)?
+    for e in move emitters {
+        session.add_emitter(e)?
+    }
+    for c in move colliders {
+        session.add_obstacle(c)?
+    }
+
+    let started = std.perf.now_ns()
+    let solve_ms_sum = 0.0f64
+    let mesh_ms_sum = 0.0f64
+    let peak_particles = 0u32
+    let peak_triangles = 0u64
+    let stuck_final = 0u32
+
+    for _ in 0u32..frames {
+        let tel = session.step_frame(mut ctx)?
+        match tel.liquid {
+            .Some(l) => {
+                solve_ms_sum += l.step_ms
+                peak_particles = ba_fluid_gpu.max_u32(peak_particles, l.particle_count)
+                stuck_final = l.stuck_particles
+            }
+            .None => {}
+        }
+        if extract_mesh {
+            let mesh = session.extract_mesh(mut ctx)?
+            mesh_ms_sum += mesh.extract_ms
+            peak_triangles = ba_fluid_gpu.max_u64(peak_triangles, mesh.triangle_count())
+        }
+    }
+
+    let total_s = elapsed_seconds(started)
+    let n = if frames > 0u32 { frames.to_f64() } else { 1.0f64 }
+    let summary = ctx.adapter_summary()
+    let scaled_100_s = if frames > 0u32 {
+        total_s * (100.0f64 / frames.to_f64())
+    } else {
+        0.0f64
+    }
+    let speedup = if scaled_100_s > 1.0e-6f64 {
+        MANTAFLOW_REFERENCE_SECONDS / scaled_100_s
+    } else {
+        0.0f64
+    }
+    let report = BenchReport {
+        scene: "blood_wall_splat_and_crown_splash",
+        adapter: summary.backend.clone(),
+        backend: summary.backend,
+        resolution: resolution,
+        frames: frames,
+        total_s: total_s,
+        avg_solve_ms: solve_ms_sum / n,
+        avg_mesh_ms: mesh_ms_sum / n,
+        avg_total_ms: (total_s * 1000.0f64) / n,
+        peak_particles: peak_particles,
+        peak_triangles: peak_triangles,
+        peak_active_bricks: 0u32,
+        stuck_particles_final: stuck_final,
+        speedup_vs_mantaflow_1200s: speedup,
+    }
+    move report
+}
+
+/// Execute the canonical EmberGen-class fireball & smoke GPU benchmark.
+pub fn run_gas_benchmark(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    resolution: [u32; 3],
+    frames: u32,
+) -> BenchReport needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let (domain, emitters, colliders) = fireball_explosion_smoke(resolution)
+    let session = ba_fluid_gpu.session.FluidSession.new()
+    session.init_domain(domain)?
+    for e in move emitters {
+        session.add_gas_emitter(e)?
+    }
+    for c in move colliders {
+        session.add_obstacle(c)?
+    }
+
+    let started = std.perf.now_ns()
+    let solve_ms_sum = 0.0f64
+    let peak_bricks = 0u32
+
+    for _ in 0u32..frames {
+        let tel = session.step_frame(mut ctx)?
+        match tel.gas {
+            .Some(g) => {
+                solve_ms_sum += g.step_ms
+                peak_bricks = ba_fluid_gpu.max_u32(peak_bricks, g.active_bricks)
+            }
+            .None => {}
+        }
+    }
+
+    let total_s = elapsed_seconds(started)
+    let n = if frames > 0u32 { frames.to_f64() } else { 1.0f64 }
+    let summary = ctx.adapter_summary()
+    let scaled_100_s = if frames > 0u32 {
+        total_s * (100.0f64 / frames.to_f64())
+    } else {
+        0.0f64
+    }
+    let speedup = if scaled_100_s > 1.0e-6f64 {
+        MANTAFLOW_REFERENCE_SECONDS / scaled_100_s
+    } else {
+        0.0f64
+    }
+    let report = BenchReport {
+        scene: "fireball_explosion_smoke",
+        adapter: summary.backend.clone(),
+        backend: summary.backend,
+        resolution: resolution,
+        frames: frames,
+        total_s: total_s,
+        avg_solve_ms: solve_ms_sum / n,
+        avg_mesh_ms: 0.0f64,
+        avg_total_ms: (total_s * 1000.0f64) / n,
+        peak_particles: 0u32,
+        peak_triangles: 0u64,
+        peak_active_bricks: peak_bricks,
+        stuck_particles_final: 0u32,
+        speedup_vs_mantaflow_1200s: speedup,
+    }
+    move report
+}
+
+/// Unambiguous high-level fluid scenario presets that automatically pair the
+/// right solver stack (3D APIC/MAC liquid + 2D Thin-Film rivulets for vertical
+/// walls; 3D liquid + 2D Shallow-Water wave/wake heightfield for lakes & swamps;
+/// sparse 8^3-brick gas + OpenVDB for fire/smoke) with 1 clean emitter!
+@derive(Copy, Eq, Show)
+pub enum ScenarioPreset {
+    /// Single arterial blood impact into a sticky vertical wall + coupled 2D GPU
+    /// conservative thin-film rivulet solver (zero 3D voxel popcorn).
+    WallSplatRivulets
+    /// Plunging water splash + coupled 2D GPU shallow-water concentric wave & wake patch.
+    LakeSplash
+    /// Viscous murky swamp plunge + coupled 2D GPU shallow-water wake/ripples (zero rigid clods).
+    SwampPlunge
+    /// High-velocity arterial blood spray burst + secondary whitewater mist + fine sheets.
+    BloodSpray
+    /// EmberGen-class sparse 8^3-brick fireball explosion + billowing smoke -> OpenVDB .vdb.
+    Fireball
+    /// Rising turbulent smoke plume with vorticity confinement -> OpenVDB .vdb.
+    SmokePlume
+}
+
+pub fn ScenarioPreset.all() -> [ScenarioPreset; 6] {
+    [
+        .WallSplatRivulets,
+        .LakeSplash,
+        .SwampPlunge,
+        .BloodSpray,
+        .Fireball,
+        .SmokePlume,
+    ]
+}
+
+pub fn ScenarioPreset.from_name(raw: str) -> Option<ScenarioPreset> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    let cleaned = std.text.replace(lower, "-", "_")
+    match cleaned {
+        "wall_splat_rivulets" | "wall_splat" | "blood_wall_rivulets" => .Some(.WallSplatRivulets),
+        "lake_splash" | "lake" | "pool_splash" => .Some(.LakeSplash),
+        "swamp_plunge" | "swamp" | "mud_plunge" => .Some(.SwampPlunge),
+        "blood_spray" | "spray" => .Some(.BloodSpray),
+        "fireball" | "explosion" | "fire" => .Some(.Fireball),
+        "smoke_plume" | "smoke" | "plume" => .Some(.SmokePlume),
+        _ => .None,
+    }
+}
+
+pub fn ScenarioPreset.parse(raw: str) -> Option<ScenarioPreset> {
+    ScenarioPreset.from_name(raw)
+}
+
+pub fn ScenarioPreset.name(s: ScenarioPreset) -> str {
+    match s {
+        .WallSplatRivulets => "wall_splat_rivulets",
+        .LakeSplash => "lake_splash",
+        .SwampPlunge => "swamp_plunge",
+        .BloodSpray => "blood_spray",
+        .Fireball => "fireball",
+        .SmokePlume => "smoke_plume",
+    }
+}
+
+pub fn ScenarioPreset.is_gas(s: ScenarioPreset) -> bool {
+    match s {
+        .Fireball => true,
+        .SmokePlume => true,
+        _ => false,
+    }
+}
+
+pub fn ScenarioPreset.solver_stack(s: ScenarioPreset) -> str {
+    match s {
+        .WallSplatRivulets => "3d_apic_mac + 2d_thin_film_rivulets",
+        .LakeSplash => "3d_apic_mac + 2d_shallow_water_waves",
+        .SwampPlunge => "3d_apic_mac + 2d_shallow_water_waves",
+        .BloodSpray => "3d_apic_mac + whitewater_spray + spatial_pca_meshing",
+        .Fireball => "3d_sparse_gas_8x8x8 + openvdb",
+        .SmokePlume => "3d_sparse_gas_8x8x8 + openvdb",
+    }
+}
+
+pub fn ScenarioPreset.description(s: ScenarioPreset) -> str {
+    match s {
+        .WallSplatRivulets => "1 clean arterial blood impact onto a sticky vertical wall + 2D GPU thin-film solver for glossy trailing stain & organic gravity rivulets.",
+        .LakeSplash => "1 clean water plunge + 2D GPU shallow-water heightfield for traveling concentric waves & wakes.",
+        .SwampPlunge => "1 viscous murky olive plunge + 2D GPU shallow-water damped wake ripples (no rigid clods).",
+        .BloodSpray => "1 directional arterial blood spray burst + secondary mist + Spatial PCA thin-sheet reconstruction.",
+        .Fireball => "EmberGen-class sparse 8^3-brick combustion fireball + billowing smoke exported to OpenVDB (.vdb).",
+        .SmokePlume => "Rising turbulent smoke plume with vorticity confinement exported to OpenVDB (.vdb).",
+    }
+}
+
+/// Complete, validated, Turn-1 ready scenario bundle.
+pub struct ScenarioBundle {
+    pub scenario: ScenarioPreset
+    pub domain: ba_fluid_gpu.config.DomainConfig
+    pub liquid_emitters: Vec<ba_fluid_gpu.emitter.LiquidEmitter>
+    pub gas_emitters: Vec<ba_fluid_gpu.emitter.GasEmitter>
+    pub colliders: Vec<ba_fluid_gpu.collider.Collider>
+    pub thin_film: Option<ba_fluid_gpu.thin_film.ThinFilmConfig>
+    pub shallow_water: Option<ba_fluid_gpu.shallow_water.ShallowWaterConfig>
+}
+
+/// Build one of the 6 unambiguous high-level fluid scenarios with physically
+/// calibrated rheology, 1 clean non-overlapping impact emitter strictly outside
+/// all colliders, and automatic 2D thin-film / shallow-water coupling.
+pub fn build_scenario(
+    scenario: ScenarioPreset,
+    resolution: [u32; 3],
+    max_particles: u32,
+) -> ScenarioBundle {
+    match scenario {
+        .WallSplatRivulets => {
+            let liquid = ba_fluid_gpu.config.LiquidConfig.from_preset(ba_fluid_gpu.config.LiquidPreset.ArterialBlood)
+            liquid.max_particles = max_particles
+            liquid.pressure_iters = 20u32
+            liquid.viscosity_iters = 4u32
+            liquid.viscosity = 0.048f32
+            liquid.surface_tension = 0.058f32
+            liquid.adhesion = ba_fluid_gpu.config.AdhesionConfig {
+                enabled: true,
+                strength: 22.0f32,
+                contact_angle_deg: 26.0f32,
+                yield_stress: 5.5f32,
+                ..ba_fluid_gpu.config.AdhesionConfig.arterial_blood()
+            }
+
+            let domain = ba_fluid_gpu.config.DomainConfig {
+                mode: .Liquid,
+                resolution: resolution,
+                domain_min: [-1.0f32, -1.0f32, 0.0f32],
+                domain_max: [1.0f32, 1.0f32, 2.0f32],
+                gravity: [0.0f32, 0.0f32, -9.81f32],
+                fps: 24.0f32,
+                cfl: 0.6f32,
+                min_substeps: 1u32,
+                max_substeps: 8u32,
+                max_speed: 35.0f32,
+                boundaries: ba_fluid_gpu.config.BoundaryMask.all_closed(),
+                liquid: move liquid,
+                meshing: ba_fluid_gpu.config.MeshingConfig.default(),
+                ..ba_fluid_gpu.config.DomainConfig.default()
+            }
+
+            // ONE clean connected slug strictly outside the vertical wall at x = 0.55!
+            let liquid_emitters: Vec<ba_fluid_gpu.emitter.LiquidEmitter> = [
+                ba_fluid_gpu.emitter.LiquidEmitter {
+                    keyframes: Vec.new<ba_fluid_gpu.emitter.EmitterKeyframe>(),
+                    phase: .None,
+                    id: "wall_impact_slug",
+                    shape: .Sphere {
+                        center: [0.10f32, 0.0f32, 1.38f32],
+                        radius: 0.19f32,
+                    },
+                    initial_velocity: [6.2f32, 0.0f32, 0.4f32],
+                    continuous: false,
+                    particles_per_cell: 3u32,
+                    start_frame: 0u32,
+                    end_frame: .Some(0u32),
+                    jitter: 0.3f32,
+                    enabled: true,
+                },
+            ]
+
+            let colliders: Vec<ba_fluid_gpu.collider.Collider> = [
+                ba_fluid_gpu.collider.Collider {
+                    id: "sticky_vertical_wall",
+                    shape: .Box {
+                        center: [0.70f32, 0.0f32, 1.0f32],
+                        half_extents: [0.15f32, 0.95f32, 1.0f32],
+                    },
+                    linear_velocity: [0.0f32, 0.0f32, 0.0f32],
+                    angular_velocity: [0.0f32, 0.0f32, 0.0f32],
+                    keyframes: Vec.new<ba_fluid_gpu.collider.ColliderKeyframe>(),
+                    pivot: .None,
+                    sticky: true,
+                    friction_override: .None,
+                    adhesion_override: .None,
+                    enabled: true,
+                },
+            ]
+
+            let bundle = ScenarioBundle {
+                scenario: scenario,
+                domain: move domain,
+                liquid_emitters: move liquid_emitters,
+                gas_emitters: Vec.new<ba_fluid_gpu.emitter.GasEmitter>(),
+                colliders: move colliders,
+                thin_film: .Some(ba_fluid_gpu.thin_film.ThinFilmConfig.arterial_blood_wall()),
+                shallow_water: .None,
+            }
+            move bundle
+        }
+        .LakeSplash => {
+            let liquid = ba_fluid_gpu.config.LiquidConfig.from_preset(ba_fluid_gpu.config.LiquidPreset.Water)
+            liquid.max_particles = max_particles
+            liquid.pressure_iters = 20u32
+            liquid.viscosity_iters = 2u32
+
+            let domain = ba_fluid_gpu.config.DomainConfig {
+                mode: .Liquid,
+                resolution: resolution,
+                domain_min: [-1.5f32, -1.5f32, 0.0f32],
+                domain_max: [1.5f32, 1.5f32, 2.5f32],
+                gravity: [0.0f32, 0.0f32, -9.81f32],
+                fps: 24.0f32,
+                cfl: 0.6f32,
+                min_substeps: 1u32,
+                max_substeps: 8u32,
+                max_speed: 35.0f32,
+                boundaries: ba_fluid_gpu.config.BoundaryMask.open_top(),
+                liquid: move liquid,
+                meshing: ba_fluid_gpu.config.MeshingConfig.default(),
+                ..ba_fluid_gpu.config.DomainConfig.default()
+            }
+
+            let liquid_emitters: Vec<ba_fluid_gpu.emitter.LiquidEmitter> = [
+                ba_fluid_gpu.emitter.LiquidEmitter {
+                    keyframes: Vec.new<ba_fluid_gpu.emitter.EmitterKeyframe>(),
+                    phase: .None,
+                    id: "lake_crown_plunge",
+                    shape: .CrownRing {
+                        center: [0.0f32, 0.0f32, 0.18f32],
+                        major_radius: 0.42f32,
+                        tube_radius: 0.10f32,
+                        outward_speed: 2.6f32,
+                        upward_speed: 5.4f32,
+                    },
+                    initial_velocity: [0.0f32, 0.0f32, 0.0f32],
+                    continuous: false,
+                    particles_per_cell: 3u32,
+                    start_frame: 0u32,
+                    end_frame: .Some(0u32),
+                    jitter: 0.35f32,
+                    enabled: true,
+                },
+            ]
+
+            let bundle = ScenarioBundle {
+                scenario: scenario,
+                domain: move domain,
+                liquid_emitters: move liquid_emitters,
+                gas_emitters: Vec.new<ba_fluid_gpu.emitter.GasEmitter>(),
+                colliders: Vec.new<ba_fluid_gpu.collider.Collider>(),
+                thin_film: .None,
+                shallow_water: .Some(ba_fluid_gpu.shallow_water.ShallowWaterConfig.lake_splash()),
+            }
+            move bundle
+        }
+        .SwampPlunge => {
+            let liquid = ba_fluid_gpu.config.LiquidConfig.from_preset(ba_fluid_gpu.config.LiquidPreset.Ooze)
+            liquid.max_particles = max_particles
+            liquid.viscosity = 0.065f32
+            liquid.shear_thinning_index = 0.85f32
+            liquid.yield_stress = 0.12f32
+            liquid.surface_tension = 0.068f32
+            liquid.pressure_iters = 20u32
+            liquid.viscosity_iters = 4u32
+
+            let optics = match ba_fluid_gpu.materials.material_preset_by_name("swamp_plunge") {
+                .Some(m) => ba_fluid_gpu.materials.MaterialPreset.as_liquid(m),
+                .None => Option<ba_fluid_gpu.materials.BeerLambertLiquidShader>.None,
+            }
+
+            let domain = ba_fluid_gpu.config.DomainConfig {
+                mode: .Liquid,
+                resolution: resolution,
+                domain_min: [-1.5f32, -1.5f32, 0.0f32],
+                domain_max: [1.5f32, 1.5f32, 2.5f32],
+                gravity: [0.0f32, 0.0f32, -9.81f32],
+                fps: 24.0f32,
+                cfl: 0.6f32,
+                min_substeps: 1u32,
+                max_substeps: 8u32,
+                max_speed: 35.0f32,
+                boundaries: ba_fluid_gpu.config.BoundaryMask.open_top(),
+                liquid: move liquid,
+                optics: move optics,
+                meshing: ba_fluid_gpu.config.MeshingConfig.default(),
+                ..ba_fluid_gpu.config.DomainConfig.default()
+            }
+
+            let liquid_emitters: Vec<ba_fluid_gpu.emitter.LiquidEmitter> = [
+                ba_fluid_gpu.emitter.LiquidEmitter {
+                    keyframes: Vec.new<ba_fluid_gpu.emitter.EmitterKeyframe>(),
+                    phase: .None,
+                    id: "swamp_plunge_crown",
+                    shape: .CrownRing {
+                        center: [0.0f32, 0.0f32, 0.16f32],
+                        major_radius: 0.44f32,
+                        tube_radius: 0.11f32,
+                        outward_speed: 2.5f32,
+                        upward_speed: 5.2f32,
+                    },
+                    initial_velocity: [0.0f32, 0.0f32, 0.0f32],
+                    continuous: false,
+                    particles_per_cell: 3u32,
+                    start_frame: 0u32,
+                    end_frame: .Some(0u32),
+                    jitter: 0.35f32,
+                    enabled: true,
+                },
+            ]
+
+            let bundle = ScenarioBundle {
+                scenario: scenario,
+                domain: move domain,
+                liquid_emitters: move liquid_emitters,
+                gas_emitters: Vec.new<ba_fluid_gpu.emitter.GasEmitter>(),
+                colliders: Vec.new<ba_fluid_gpu.collider.Collider>(),
+                thin_film: .None,
+                shallow_water: .Some(ba_fluid_gpu.shallow_water.ShallowWaterConfig.swamp_plunge()),
+            }
+            move bundle
+        }
+        .BloodSpray => {
+            let liquid = ba_fluid_gpu.config.LiquidConfig.from_preset(ba_fluid_gpu.config.LiquidPreset.ArterialBlood)
+            liquid.max_particles = max_particles
+            liquid.pressure_iters = 20u32
+            liquid.viscosity_iters = 4u32
+
+            let domain = ba_fluid_gpu.config.DomainConfig {
+                mode: .Liquid,
+                resolution: resolution,
+                domain_min: [-1.2f32, -1.2f32, 0.0f32],
+                domain_max: [1.2f32, 1.2f32, 2.0f32],
+                gravity: [0.0f32, 0.0f32, -9.81f32],
+                fps: 24.0f32,
+                cfl: 0.6f32,
+                min_substeps: 1u32,
+                max_substeps: 8u32,
+                max_speed: 40.0f32,
+                boundaries: ba_fluid_gpu.config.BoundaryMask.open_sides_and_top(),
+                liquid: move liquid,
+                meshing: ba_fluid_gpu.config.MeshingConfig.default(),
+                ..ba_fluid_gpu.config.DomainConfig.default()
+            }
+
+            let liquid_emitters: Vec<ba_fluid_gpu.emitter.LiquidEmitter> = [
+                ba_fluid_gpu.emitter.LiquidEmitter {
+                    keyframes: Vec.new<ba_fluid_gpu.emitter.EmitterKeyframe>(),
+                    phase: .None,
+                    id: "arterial_spray_jet",
+                    shape: .Jet {
+                        origin: [-0.7f32, 0.0f32, 1.05f32],
+                        direction: [0.95f32, 0.0f32, 0.31f32],
+                        radius: 0.12f32,
+                    },
+                    initial_velocity: [7.8f32, 0.0f32, 2.4f32],
+                    continuous: true,
+                    particles_per_cell: 3u32,
+                    start_frame: 0u32,
+                    end_frame: .Some(8u32),
+                    jitter: 0.4f32,
+                    enabled: true,
+                },
+            ]
+
+            let bundle = ScenarioBundle {
+                scenario: scenario,
+                domain: move domain,
+                liquid_emitters: move liquid_emitters,
+                gas_emitters: Vec.new<ba_fluid_gpu.emitter.GasEmitter>(),
+                colliders: Vec.new<ba_fluid_gpu.collider.Collider>(),
+                thin_film: .None,
+                shallow_water: .None,
+            }
+            move bundle
+        }
+        .Fireball => {
+            let (domain, gas_emitters, colliders) = fireball_explosion_smoke(resolution)
+            let bundle = ScenarioBundle {
+                scenario: scenario,
+                domain: move domain,
+                liquid_emitters: Vec.new<ba_fluid_gpu.emitter.LiquidEmitter>(),
+                gas_emitters: move gas_emitters,
+                colliders: move colliders,
+                thin_film: .None,
+                shallow_water: .None,
+            }
+            move bundle
+        }
+        .SmokePlume => {
+            let gas = ba_fluid_gpu.config.GasConfig.from_preset(ba_fluid_gpu.config.GasPreset.Smoke)
+            gas.pressure_iters = 20u32
+            let domain = ba_fluid_gpu.config.DomainConfig {
+                mode: .Gas,
+                resolution: resolution,
+                domain_min: [-1.2f32, -1.2f32, 0.0f32],
+                domain_max: [1.2f32, 1.2f32, 2.8f32],
+                gravity: [0.0f32, 0.0f32, -9.81f32],
+                wind: [0.25f32, 0.0f32, 0.0f32],
+                fps: 24.0f32,
+                cfl: 0.8f32,
+                min_substeps: 1u32,
+                max_substeps: 4u32,
+                max_speed: 35.0f32,
+                boundaries: ba_fluid_gpu.config.BoundaryMask.open_sides_and_top(),
+                gas: move gas,
+                meshing: ba_fluid_gpu.config.MeshingConfig {
+                    enabled: false,
+                    ..ba_fluid_gpu.config.MeshingConfig.default()
+                },
+                ..ba_fluid_gpu.config.DomainConfig.default()
+            }
+            let gas_emitters: Vec<ba_fluid_gpu.emitter.GasEmitter> = [
+                ba_fluid_gpu.emitter.GasEmitter {
+                    id: "smoke_source",
+                    shape: .Sphere {
+                        center: [0.0f32, 0.0f32, 0.32f32],
+                        radius: 0.24f32,
+                    },
+                    density: 1.2f32,
+                    temperature_k: 480.0f32,
+                    fuel: 0.0f32,
+                    speed: 2.2f32,
+                    emission_rate: 4.0f32,
+                    start_frame: 0u32,
+                    end_frame: .None,
+                    enabled: true,
+                },
+            ]
+            let bundle = ScenarioBundle {
+                scenario: scenario,
+                domain: move domain,
+                liquid_emitters: Vec.new<ba_fluid_gpu.emitter.LiquidEmitter>(),
+                gas_emitters: move gas_emitters,
+                colliders: Vec.new<ba_fluid_gpu.collider.Collider>(),
+                thin_film: .None,
+                shallow_water: .None,
+            }
+            move bundle
+        }
+    }
+}
+
+/// JSON summary of all 6 unambiguous high-level scenarios for list_presets_json.
+pub fn scenario_presets_json() -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for s in ScenarioPreset.all() {
+        w.begin_object()
+        w.field_str("scenario", s.name())
+        w.field_str("solver_stack", s.solver_stack())
+        w.field_str("description", s.description())
+        w.field_str("example_cli", "ba fluid solve --scene ${s.name()} --frames 48")
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}

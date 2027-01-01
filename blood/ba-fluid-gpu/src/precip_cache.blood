@@ -1,0 +1,1589 @@
+namespace ba_fluid_gpu.precipitation
+
+// Lossless rain frame cache: `rain.json` seals one RN01/RN02/RN03 binary file
+// per exposure. The manifest digest covers the exact compact sequence JSON;
+// numbers use the same f32 spelling as serde_json.
+
+pub const RAIN_MANIFEST: str = "rain.json"
+
+/// One frame entry in the manifest: compacted streak count and file digest.
+@derive(Eq, Show)
+pub struct RainSample {
+    pub streaks: u32 = 0u32
+    pub blake3: str = ""
+}
+
+/// Loaded and authenticated rain cache descriptor.
+@derive(Eq)
+pub struct RainSequence {
+    pub version: u32 = 0u32
+    pub config: RainConfig = RainConfig {}
+    pub first: u32 = 1u32
+    pub last: u32 = 1u32
+    pub samples: Vec<RainSample> = []
+}
+
+pub fn RainSequence.default() -> RainSequence {
+    RainSequence {}
+}
+
+priv fn invalid_cache(msg: str) -> ba_fluid_gpu.FluidError {
+    ba_fluid_gpu.err_geom(msg)
+}
+
+priv fn check_window(first: u32, last: u32) fails { ba_fluid_gpu.FluidError } {
+    if first == 0u32 || first > last || last > 1048574u32 {
+        fail ba_fluid_gpu.err_config("rain requires 1 <= first <= last <= 1048574")
+    }
+}
+
+priv fn frame_file(frame: u32) -> str {
+    let body = "${frame}"
+    let out = "rain_"
+    let pad = 4u64
+    if body.len() < pad {
+        let i = body.len()
+        while i < pad {
+            out.push("0")
+            i += 1u64
+        }
+    }
+    out.push(body)
+    out.push(".bin")
+    out
+}
+
+priv fn frame_temp_file(frame: u32) -> str {
+    let body = "${frame}"
+    let out = ".rain_frame_"
+    let pad = 4u64
+    if body.len() < pad {
+        let i = body.len()
+        while i < pad {
+            out.push("0")
+            i += 1u64
+        }
+    }
+    out.push(body)
+    out.push(".tmp")
+    out
+}
+
+priv fn cache_version(c: RainConfig) -> u32 {
+    let weather = match c.surface_drops {
+        .Some(s) => s.weather is .Some(_),
+        .None => false,
+    }
+    if weather { return 3u32 }
+    if c.puddle is .Some(_) || c.surface_drops is .Some(_) || !c.show_streaks { return 2u32 }
+    1u32
+}
+
+priv fn max_streaks(c: RainConfig) -> u32 {
+    if c.show_streaks { 5u32 * c.drops } else { 0u32 }
+}
+
+priv fn receiver_counts_u64(c: RainConfig) -> [u64; 5] {
+    let water = match c.puddle {
+        .Some(p) => 2u64 * p.resolution.to_u64() * p.resolution.to_u64(),
+        .None => {
+            match c.shallow_water {
+                .Some(w) => 2u64 * w.resolution[0].to_u64() * w.resolution[1].to_u64(),
+                .None => 0u64,
+            }
+        }
+    }
+    let film = match c.thin_film {
+        .Some(f) => 2u64 * f.resolution[0].to_u64() * f.resolution[1].to_u64(),
+        .None => 0u64,
+    }
+    let surface = match c.surface_drops { .Some(s) => s.count.to_u64(), .None => 0u64 }
+    let weather = match c.surface_drops {
+        .Some(s) => {
+            match s.weather {
+                .Some(w) => w.resolution[0].to_u64() * w.resolution[1].to_u64(),
+                .None => 0u64,
+            }
+        }
+        .None => 0u64,
+    }
+    let condensation = match c.surface_drops {
+        .Some(s) => {
+            match s.weather {
+                .Some(w) => w.condensation.to_u64(),
+                .None => 0u64,
+            }
+        }
+        .None => 0u64,
+    }
+    [water, film, surface, weather, condensation]
+}
+
+priv fn receiver_counts(c: RainConfig) -> [u32; 5] fails { ba_fluid_gpu.FluidError } {
+    let big = receiver_counts_u64(c)
+    let out: [u32; 5] = [0u32, 0u32, 0u32, 0u32, 0u32]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        if big[i] > 4294967295u64 {
+            fail ba_fluid_gpu.err_config("rain receiver count exceeds u32 addressing")
+        }
+        out[i] = big[i].to_u32()
+        i += 1u64
+    }
+    out
+}
+
+priv fn header_size(version: u32) -> u64 {
+    if version == 1u32 { 20u64 } else if version == 2u32 { 24u64 } else { 32u64 }
+}
+
+priv fn header_bytes(version: u32, frame: u32, streaks: u32, counts: [u32; 5]) -> Vec<u8> {
+    let magic = if version == 1u32 { "RN01" } else if version == 2u32 { "RN02" } else { "RN03" }
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    let mb = std.bytes.of_str(magic)
+    b.push_bytes(mb.view_of())
+    b.push_u32_le(frame)
+    b.push_u32_le(streaks)
+    b.push_u32_le(counts[0])
+    b.push_u32_le(counts[1])
+    if version >= 2u32 {
+        b.push_u32_le(counts[2])
+    }
+    if version >= 3u32 {
+        b.push_u32_le(counts[3])
+        b.push_u32_le(counts[4])
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn payload_lanes(streaks: u32, counts: [u32; 5]) -> u64 {
+    12u64 * streaks.to_u64()
+        + 4u64 * (counts[0].to_u64() + counts[1].to_u64())
+        + 16u64 * counts[2].to_u64()
+        + 2u64 * counts[3].to_u64()
+        + 4u64 * counts[4].to_u64()
+}
+
+priv fn check_traces(values: [[f32; 2]]) fails { ba_fluid_gpu.FluidError } {
+    let i: u64 = 0u64
+    while i < values.len() {
+        let t = values[i]
+        if !(t[0] >= 0.0f32 && t[0] <= 1.0f32 && t[1] >= 0.0f32 && t[1] <= 1.0f32) {
+            fail invalid_cache("invalid surface clearing or wetness")
+        }
+        i += 1u64
+    }
+}
+
+priv fn check_condensation(config: RainConfig, sites: [[f32; 4]]) fails { ba_fluid_gpu.FluidError } {
+    let surface = match config.surface_drops {
+        .Some(s) => s,
+        .None => return,
+    }
+    let lo_r = f32_next_down(0.00005f32)
+    let hi_r = f32_next_up(0.0008f32)
+    let i: u64 = 0u64
+    while i < sites.len() {
+        let site = sites[i]
+        let u = site[0]
+        let v = site[1]
+        let volume = site[2]
+        let radius = site[3]
+        let active = volume > 0.0f32 && radius >= lo_r && radius <= hi_r
+        let in_bounds = u >= 0.0f32 && u <= surface.width_m && v >= 0.0f32 && v <= surface.height_m
+        let bad_inactive = !active && (volume != 0.0f32 || radius != 0.0f32)
+        if !in_bounds || bad_inactive {
+            fail invalid_cache("invalid surface condensation site")
+        }
+        i += 1u64
+    }
+}
+
+priv fn check_records(data: RainFrame) fails { ba_fluid_gpu.FluidError } {
+    let si: u64 = 0u64
+    while si < data.streaks.len() {
+        let s = data.streaks[si]
+        let kind = s.motion[3]
+        let kind_ok = kind == 0.0f32 || kind == 1.0f32 || kind == 2.0f32 || kind == 3.0f32
+        if !(s.head[3] > 0.0f32 && s.tail[3] >= 0.0f32 && kind_ok) {
+            fail invalid_cache("invalid rain streak width, glint or kind")
+        }
+        si += 1u64
+    }
+    let whalf = data.water.len() / 2u64
+    let wi: u64 = 0u64
+    while wi < whalf {
+        if data.water[wi][0] < 0.0f32 {
+            fail invalid_cache("invalid rain receiver depth or wet mask")
+        }
+        wi += 1u64
+    }
+    let fhalf = data.film.len() / 2u64
+    let fi: u64 = 0u64
+    while fi < fhalf {
+        let f = data.film[fi]
+        if f[0] < 0.0f32 || !(f[3] >= 0.0f32 && f[3] <= 1.0f32) {
+            fail invalid_cache("invalid rain receiver depth or wet mask")
+        }
+        fi += 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < data.beads.len() {
+        let b = data.beads[bi]
+        let motion_ok = b.motion[2] == 0.0f32 || b.motion[2] == 1.0f32
+        let pair_ok = (b.body[2] == 0.0f32) == (b.body[3] == 0.0f32)
+        if b.body[2] < 0.0f32 || b.body[3] < 0.0f32 || !pair_ok || !motion_ok
+            || b.motion[3] < 0.0f32 || b.trail[2] < 0.0f32 || b.trail[3] < 0.0f32
+            || b.history[2] < 0.0f32 || b.history[3] < 0.0f32
+        {
+            fail invalid_cache("invalid surface drop body, motion, trail or history")
+        }
+        bi += 1u64
+    }
+}
+
+priv fn check_frames_finite(data: RainFrame) -> bool {
+    let si: u64 = 0u64
+    while si < data.streaks.len() {
+        let s = data.streaks[si]
+        let k: u64 = 0u64
+        while k < 4u64 {
+            if !std.f32.is_finite(s.head[k]) || !std.f32.is_finite(s.tail[k]) || !std.f32.is_finite(s.motion[k]) {
+                return false
+            }
+            k += 1u64
+        }
+        si += 1u64
+    }
+    let wi: u64 = 0u64
+    while wi < data.water.len() {
+        let v = data.water[wi]
+        if !std.f32.is_finite(v[0]) || !std.f32.is_finite(v[1]) || !std.f32.is_finite(v[2]) || !std.f32.is_finite(v[3]) {
+            return false
+        }
+        wi += 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < data.film.len() {
+        let v = data.film[fi]
+        if !std.f32.is_finite(v[0]) || !std.f32.is_finite(v[1]) || !std.f32.is_finite(v[2]) || !std.f32.is_finite(v[3]) {
+            return false
+        }
+        fi += 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < data.beads.len() {
+        let b = data.beads[bi]
+        let k: u64 = 0u64
+        while k < 4u64 {
+            if !std.f32.is_finite(b.body[k]) || !std.f32.is_finite(b.motion[k])
+                || !std.f32.is_finite(b.trail[k]) || !std.f32.is_finite(b.history[k])
+            {
+                return false
+            }
+            k += 1u64
+        }
+        bi += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < data.traces.len() {
+        if !std.f32.is_finite(data.traces[ti][0]) || !std.f32.is_finite(data.traces[ti][1]) {
+            return false
+        }
+        ti += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < data.condensation.len() {
+        let v = data.condensation[ci]
+        if !std.f32.is_finite(v[0]) || !std.f32.is_finite(v[1]) || !std.f32.is_finite(v[2]) || !std.f32.is_finite(v[3]) {
+            return false
+        }
+        ci += 1u64
+    }
+    true
+}
+
+/// Serialize one frame and return `(bytes, sample)` with its BLAKE3 digest.
+pub fn encode_rain_frame(frame: RainFrame, config: RainConfig) -> (Vec<u8>, RainSample) fails { ba_fluid_gpu.FluidError } {
+    let counts = receiver_counts(config)?
+    let max_s = max_streaks(config)
+    if frame.streaks.len() > max_s.to_u64()
+        || frame.water.len() != counts[0].to_u64()
+        || frame.film.len() != counts[1].to_u64()
+        || frame.beads.len() != counts[2].to_u64()
+        || frame.traces.len() != counts[3].to_u64()
+        || frame.condensation.len() != counts[4].to_u64()
+    {
+        fail invalid_cache("wrong rain render state size")
+    }
+    check_records(frame)?
+    check_traces(frame.traces.view_of())?
+    check_condensation(config, frame.condensation.view_of())?
+    if !check_frames_finite(frame) {
+        fail invalid_cache("non-finite rain render state")
+    }
+    let streaks_count = frame.streaks.len().to_u32()
+    let version = cache_version(config)
+    let head = header_bytes(version, frame.frame, streaks_count, counts)
+    let lanes = payload_lanes(streaks_count, counts)
+    let total = head.len() + 4u64 * lanes
+    let bytes = std.bytes.Bytes.with_capacity(total)
+    bytes.push_bytes(head.view_of())
+    let si: u64 = 0u64
+    while si < frame.streaks.len() {
+        let s = frame.streaks[si]
+        let k: u64 = 0u64
+        while k < 4u64 { bytes.push_u32_le(std.f32.to_bits(s.head[k])); k += 1u64 }
+        k = 0u64
+        while k < 4u64 { bytes.push_u32_le(std.f32.to_bits(s.tail[k])); k += 1u64 }
+        k = 0u64
+        while k < 4u64 { bytes.push_u32_le(std.f32.to_bits(s.motion[k])); k += 1u64 }
+        si += 1u64
+    }
+    let wi: u64 = 0u64
+    while wi < frame.water.len() {
+        let v = frame.water[wi]
+        let k: u64 = 0u64
+        while k < 4u64 {
+            bytes.push_u32_le(std.f32.to_bits(v[k]))
+            k += 1u64
+        }
+        wi += 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < frame.film.len() {
+        let v = frame.film[fi]
+        let k: u64 = 0u64
+        while k < 4u64 {
+            bytes.push_u32_le(std.f32.to_bits(v[k]))
+            k += 1u64
+        }
+        fi += 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < frame.beads.len() {
+        let b = frame.beads[bi]
+        let k: u64 = 0u64
+        while k < 4u64 { bytes.push_u32_le(std.f32.to_bits(b.body[k])); k += 1u64 }
+        k = 0u64
+        while k < 4u64 { bytes.push_u32_le(std.f32.to_bits(b.motion[k])); k += 1u64 }
+        k = 0u64
+        while k < 4u64 { bytes.push_u32_le(std.f32.to_bits(b.trail[k])); k += 1u64 }
+        k = 0u64
+        while k < 4u64 { bytes.push_u32_le(std.f32.to_bits(b.history[k])); k += 1u64 }
+        bi += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < frame.traces.len() {
+        let v = frame.traces[ti]
+        bytes.push_u32_le(std.f32.to_bits(v[0]))
+        bytes.push_u32_le(std.f32.to_bits(v[1]))
+        ti += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < frame.condensation.len() {
+        let v = frame.condensation[ci]
+        let k: u64 = 0u64
+        while k < 4u64 {
+            bytes.push_u32_le(std.f32.to_bits(v[k]))
+            k += 1u64
+        }
+        ci += 1u64
+    }
+    let out = std.bytes.Bytes.into_vec(move bytes)
+    let hex = ba_fluid_gpu.blake3_bytes_hex(out.view_of())
+    (move out, RainSample { streaks: streaks_count, blake3: move hex })
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn read_f32_at(bytes: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes, at))
+}
+
+priv fn decode_rain_frame_bytes(bytes: [u8], config: RainConfig, frame: u32, sample: RainSample) -> RainFrame fails { ba_fluid_gpu.FluidError } {
+    let version = cache_version(config)
+    let counts = receiver_counts(config)?
+    let expected_head = header_bytes(version, frame, sample.streaks, counts)
+    let hlen = header_size(version)
+    let lanes = payload_lanes(sample.streaks, counts)
+    let expected_len = hlen + 4u64 * lanes
+    if bytes.len() != expected_len {
+        fail invalid_cache("wrong rain frame header or length")
+    }
+    let head_slice = bytes[0u64..hlen]
+    if !bytes_equal(head_slice, expected_head.view_of()) {
+        fail invalid_cache("wrong rain frame header or length")
+    }
+    let digest = ba_fluid_gpu.blake3_bytes_hex(bytes)
+    if digest != sample.blake3 {
+        fail invalid_cache("rain frame checksum mismatch")
+    }
+    let streaks = Vec.with_capacity<Streak>(sample.streaks.to_u64())
+    let water = Vec.with_capacity<[f32; 4]>(counts[0].to_u64())
+    let film = Vec.with_capacity<[f32; 4]>(counts[1].to_u64())
+    let beads = Vec.with_capacity<Bead>(counts[2].to_u64())
+    let traces = Vec.with_capacity<[f32; 2]>(counts[3].to_u64())
+    let condensation = Vec.with_capacity<[f32; 4]>(counts[4].to_u64())
+    let at = hlen
+    let si: u64 = 0u64
+    while si < sample.streaks.to_u64() {
+        let head = [read_f32_at(bytes, at), read_f32_at(bytes, at + 4u64), read_f32_at(bytes, at + 8u64), read_f32_at(bytes, at + 12u64)]
+        let tail = [read_f32_at(bytes, at + 16u64), read_f32_at(bytes, at + 20u64), read_f32_at(bytes, at + 24u64), read_f32_at(bytes, at + 28u64)]
+        let motion = [read_f32_at(bytes, at + 32u64), read_f32_at(bytes, at + 36u64), read_f32_at(bytes, at + 40u64), read_f32_at(bytes, at + 44u64)]
+        streaks.push(Streak { head: head, tail: tail, motion: motion })
+        at += 48u64
+        si += 1u64
+    }
+    let wi: u64 = 0u64
+    while wi < counts[0].to_u64() {
+        water.push([
+            read_f32_at(bytes, at),
+            read_f32_at(bytes, at + 4u64),
+            read_f32_at(bytes, at + 8u64),
+            read_f32_at(bytes, at + 12u64),
+        ])
+        at += 16u64
+        wi += 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < counts[1].to_u64() {
+        film.push([
+            read_f32_at(bytes, at),
+            read_f32_at(bytes, at + 4u64),
+            read_f32_at(bytes, at + 8u64),
+            read_f32_at(bytes, at + 12u64),
+        ])
+        at += 16u64
+        fi += 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < counts[2].to_u64() {
+        beads.push(Bead {
+            body: [read_f32_at(bytes, at), read_f32_at(bytes, at + 4u64), read_f32_at(bytes, at + 8u64), read_f32_at(bytes, at + 12u64)],
+            motion: [read_f32_at(bytes, at + 16u64), read_f32_at(bytes, at + 20u64), read_f32_at(bytes, at + 24u64), read_f32_at(bytes, at + 28u64)],
+            trail: [read_f32_at(bytes, at + 32u64), read_f32_at(bytes, at + 36u64), read_f32_at(bytes, at + 40u64), read_f32_at(bytes, at + 44u64)],
+            history: [read_f32_at(bytes, at + 48u64), read_f32_at(bytes, at + 52u64), read_f32_at(bytes, at + 56u64), read_f32_at(bytes, at + 60u64)],
+        })
+        at += 64u64
+        bi += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < counts[3].to_u64() {
+        traces.push([read_f32_at(bytes, at), read_f32_at(bytes, at + 4u64)])
+        at += 8u64
+        ti += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < counts[4].to_u64() {
+        condensation.push([
+            read_f32_at(bytes, at),
+            read_f32_at(bytes, at + 4u64),
+            read_f32_at(bytes, at + 8u64),
+            read_f32_at(bytes, at + 12u64),
+        ])
+        at += 16u64
+        ci += 1u64
+    }
+    let data = RainFrame {
+        frame: frame,
+        streaks: move streaks,
+        water: move water,
+        film: move film,
+        beads: move beads,
+        traces: move traces,
+        condensation: move condensation,
+    }
+    if !check_frames_finite(data) {
+        fail invalid_cache("non-finite rain cache data")
+    }
+    check_traces(data.traces.view_of())?
+    check_condensation(config, data.condensation.view_of())?
+    check_records(data)?
+    move data
+}
+// ---------------------------------------------------------------------------
+// Canonical rain.json manifest writer and strict decoder
+// ---------------------------------------------------------------------------
+
+priv fn write_rain_sample(mut w: std.json.Writer, s: RainSample) {
+    w.begin_object()
+    w.field_u64("streaks", s.streaks.to_u64())
+    w.field_str("blake3", s.blake3)
+    w.end_object()
+}
+
+priv fn write_rain_sequence(mut w: std.json.Writer, seq: RainSequence) {
+    w.begin_object()
+    w.field_u64("version", seq.version.to_u64())
+    w.key("config")
+    rain_config_write_json(seq.config, mut w)
+    w.field_u64("first", seq.first.to_u64())
+    w.field_u64("last", seq.last.to_u64())
+    w.key("samples")
+    w.begin_array()
+    let i: u64 = 0u64
+    while i < seq.samples.len() {
+        let s = seq.samples[i].clone()
+        write_rain_sample(mut w, s)
+        i += 1u64
+    }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn rain_sequence_digest(seq: RainSequence) -> str {
+    let w = std.json.Writer.new()
+    write_rain_sequence(mut w, seq)
+    ba_fluid_gpu.blake3_hex(w.finish())
+}
+
+pub fn rain_manifest_json(seq: RainSequence) -> str {
+    let digest = rain_sequence_digest(seq)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("sequence")
+    write_rain_sequence(mut w, seq)
+    w.field_str("blake3", digest)
+    w.end_object()
+    w.finish()
+}
+
+priv fn decode_rain_sample(v: std.json.Value) -> RainSample fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["streaks", "blake3"], "rain.json sample")?
+    RainSample {
+        streaks: ju32_req(jfield(v, "streaks", "rain.json sample")?, "sample.streaks")?,
+        blake3: jstr_req(jfield(v, "blake3", "rain.json sample")?, "sample.blake3")?,
+    }
+}
+
+priv fn decode_rain_sequence(v: std.json.Value) -> RainSequence fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["version", "config", "first", "last", "samples"], "rain.json sequence")?
+    let version = ju32_req(jfield(v, "version", "rain.json sequence")?, "sequence.version")?
+    let config = decode_rain_config(jfield(v, "config", "rain.json sequence")?)?
+    let first = ju32_req(jfield(v, "first", "rain.json sequence")?, "sequence.first")?
+    let last = ju32_req(jfield(v, "last", "rain.json sequence")?, "sequence.last")?
+    let samples = Vec.new<RainSample>()
+    let sv = jfield(v, "samples", "rain.json sequence")?
+    match sv {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                samples.push(decode_rain_sample(items[i].clone())?)
+                i += 1u64
+            }
+        }
+        _ => fail ba_fluid_gpu.err_config("sequence.samples must be an array"),
+    }
+    RainSequence {
+        version: version,
+        config: move config,
+        first: first,
+        last: last,
+        samples: move samples,
+    }
+}
+
+priv struct RainIndex {
+    priv sequence: RainSequence = RainSequence {}
+    priv blake3: str = ""
+}
+
+priv fn decode_rain_index(v: std.json.Value) -> RainIndex fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["sequence", "blake3"], "rain.json")?
+    RainIndex {
+        sequence: decode_rain_sequence(jfield(v, "sequence", "rain.json")?)?,
+        blake3: jstr_req(jfield(v, "blake3", "rain.json")?, "rain.json.blake3")?,
+    }
+}
+
+priv fn is_valid_hex64(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len() != 64u64 { return false }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let c = bs[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 97u8 && c <= 102u8)
+            || (c >= 65u8 && c <= 70u8)
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem helpers and cache operations
+// ---------------------------------------------------------------------------
+
+priv fn cache_fs_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let r: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+    r
+}
+
+priv fn cache_fs_stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let r: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+    r
+}
+
+priv fn cache_fs_write(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    try {
+        std.sys.Fs.write(path, data)?
+    } catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+}
+
+priv fn cache_fs_make_dir_all(path: str) needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+}
+
+priv fn cache_fs_list_len(path: str) -> u64 needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(path)? } catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+    entries.len()
+}
+
+priv fn cache_fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    let r: bool = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    r
+}
+
+priv fn cache_fs_rename(src: str, dst: str) needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    try {
+        std.sys.Fs.rename(src, dst)?
+    } catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+}
+
+priv fn cache_fs_remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn cache_cleanup(installed: [str], frame_temps: [str], seal_tmp: str) needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < installed.len() {
+        cache_fs_remove_quiet(installed[i])
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < frame_temps.len() {
+        cache_fs_remove_quiet(frame_temps[j])
+        j += 1u64
+    }
+    cache_fs_remove_quiet(seal_tmp)
+}
+
+priv fn open_regular(path: str) needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let st = cache_fs_stat(path)?
+    if !(st.kind is .File) {
+        fail invalid_cache("not a regular rain cache file: $path")
+    }
+}
+
+pub fn RainSequence.open(dir: str) -> RainSequence needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let path = ba_fluid_gpu.path_join(dir, RAIN_MANIFEST)
+    open_regular(path)?
+    let bytes = cache_fs_read(path)?
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse_bytes(bytes.view_of())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let root = match parsed {
+        .Some(v) => v,
+        .None => fail invalid_cache("rain.json: invalid JSON"),
+    }
+    let index = try {
+        decode_rain_index(root)?
+    } catch {
+        e => fail invalid_cache("rain.json: ${e.message()}")
+    }
+    let expected_digest = index.blake3.clone()
+    let seq = index.sequence
+    check_window(seq.first, seq.last)?
+    seq.config.validate()?
+    let expected_frames = (seq.last - seq.first + 1u32).to_u64()
+    let manifest_ok = seq.version == cache_version(seq.config)
+        && seq.samples.len() == expected_frames
+    let max_s = max_streaks(seq.config)
+    let i: u64 = 0u64
+    while i < seq.samples.len() && manifest_ok {
+        if seq.samples[i].streaks > max_s || !is_valid_hex64(seq.samples[i].blake3) {
+            manifest_ok = false
+        }
+        i += 1u64
+    }
+    if !manifest_ok {
+        fail invalid_cache("invalid or unsupported rain manifest")
+    }
+    if rain_sequence_digest(seq) != expected_digest {
+        fail invalid_cache("rain manifest checksum mismatch")
+    }
+    move seq
+}
+
+pub fn RainSequence.load(seq: RainSequence, dir: str, frame: u32) -> RainFrame needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    check_window(seq.first, seq.last)?
+    if frame < seq.first || frame > seq.last {
+        fail invalid_cache("rain frame $frame outside cache range")
+    }
+    seq.config.validate()?
+    if seq.version != cache_version(seq.config) {
+        fail invalid_cache("rain cache version does not match configuration")
+    }
+    let idx = (frame - seq.first).to_u64()
+    if idx >= seq.samples.len() {
+        fail invalid_cache("missing or oversized rain sample")
+    }
+    let sample = seq.samples[idx].clone()
+    if sample.streaks > max_streaks(seq.config) {
+        fail invalid_cache("missing or oversized rain sample")
+    }
+    let path = ba_fluid_gpu.path_join(dir, frame_file(frame))
+    open_regular(path)?
+    let bytes = cache_fs_read(path)?
+    decode_rain_frame_bytes(bytes.view_of(), seq.config, frame, sample)?
+}
+
+pub fn RainSequence.summary(seq: RainSequence) -> std.json.Value {
+    let frames = seq.samples.len()
+    let streaks = 0u64
+    let nonempty = 0u64
+    let i: u64 = 0u64
+    while i < seq.samples.len() {
+        let n = seq.samples[i].streaks.to_u64()
+        streaks += n
+        if n != 0u64 { nonempty += 1u64 }
+        i += 1u64
+    }
+    let first = frame_file(seq.first)
+    let rain_bytes = frames * header_size(seq.version) + streaks * 48u64
+    let counts = receiver_counts_u64(seq.config)
+    let surface = counts[2] * 64u64 + counts[3] * 8u64 + counts[4] * 16u64
+    let layers: [str; 3] = ["shallow_water", "thin_film", "surface_drops"]
+    let per_frame: [u64; 3] = [counts[0] * 16u64, counts[1] * 16u64, surface]
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("rain")
+    w.begin_object()
+    w.field_u64("frames", frames)
+    w.field_str("first", first)
+    w.field_u64("streaks", streaks)
+    w.field_u64("bytes", rain_bytes)
+    w.field_u64("nonempty", nonempty)
+    w.key("attributes")
+    w.begin_array()
+    w.str("rain_weight")
+    w.str("rain_kind")
+    w.end_array()
+    w.end_object()
+    let li: u64 = 0u64
+    while li < 3u64 {
+        let bytes = per_frame[li]
+        if bytes > 0u64 {
+            w.key(layers[li])
+            w.begin_object()
+            w.field_u64("frames", frames)
+            w.field_str("first", first)
+            w.field_u64("bytes", frames * bytes)
+            w.end_object()
+        }
+        li += 1u64
+    }
+    w.end_object()
+    parse_json_text(w.finish())
+}
+
+/// Bake frames delivered by `next_frame` into `dir` using the canonical rain
+/// cache layout. Phase 2B's GPU field steers this with its live frame source
+/// and cancellation flag; `cancelled` is polled before every frame and before
+/// publication.
+pub fn RainSequence.bake_frames(
+    config: RainConfig,
+    first: u32,
+    last: u32,
+    dir: str,
+    cancelled: () -> bool,
+    next_frame: (u32) -> Result<RainFrame, ba_fluid_gpu.FluidError>,
+) -> RainSequence needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    check_window(first, last)?
+    config.validate()?
+    if cancelled() {
+        fail .Cancelled
+    }
+    cache_fs_make_dir_all(dir)?
+    let st = cache_fs_stat(dir)?
+    if !(st.kind is .Dir) {
+        fail ba_fluid_gpu.err_config("rain needs a new or empty directory")
+    }
+    if cache_fs_list_len(dir)? != 0u64 {
+        fail ba_fluid_gpu.err_config("rain needs a new or empty directory")
+    }
+    let seal_tmp = ba_fluid_gpu.path_join(dir, ".rain_seal.tmp")
+    cache_fs_write(seal_tmp, Vec.new<u8>())?
+    if cache_fs_list_len(dir)? != 1u64 {
+        fail invalid_cache("rain cache directory is in use")
+    }
+    let frame_temps = Vec.new<str>()
+    let samples = Vec.new<RainSample>()
+    let installed = Vec.new<str>()
+    let sequence: RainSequence = try {
+        let f = first
+        while f <= last {
+            if cancelled() {
+                fail .Cancelled
+            }
+            let next = next_frame(f)
+            let data = match next {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+            let pair = encode_rain_frame(data, config)?
+            let tmp_path = ba_fluid_gpu.path_join(dir, frame_temp_file(f))
+            cache_fs_write(tmp_path, pair.0)?
+            frame_temps.push(tmp_path)
+            samples.push(pair.1)
+            f += 1u32
+        }
+        if cancelled() {
+            fail .Cancelled
+        }
+        let seq = RainSequence {
+            version: cache_version(config),
+            config: config.clone(),
+            first: first,
+            last: last,
+            samples: move samples,
+        }
+        let manifest_text = rain_manifest_json(seq)
+        cache_fs_write(seal_tmp, std.bytes.of_str(manifest_text))?
+        if cache_fs_list_len(dir)? != 1u64 + frame_temps.len() {
+            fail invalid_cache("rain cache directory changed during bake")
+        }
+        let i: u64 = 0u64
+        while i < frame_temps.len() {
+            let target = ba_fluid_gpu.path_join(dir, frame_file(first + i.to_u32()))
+            if cache_fs_exists(target) {
+                fail ba_fluid_gpu.err_io("rain cache file already exists: $target")
+            }
+            cache_fs_rename(frame_temps[i], target)?
+            installed.push(target)
+            i += 1u64
+        }
+        let manifest_path = ba_fluid_gpu.path_join(dir, RAIN_MANIFEST)
+        if cache_fs_exists(manifest_path) {
+            fail ba_fluid_gpu.err_io("rain manifest already exists: $manifest_path")
+        }
+        cache_fs_rename(seal_tmp, manifest_path)?
+        installed.push(manifest_path)
+        move seq
+    } catch {
+        e => {
+            cache_cleanup(installed.view_of(), frame_temps.view_of(), seal_tmp)
+            fail e
+        }
+    }
+    move sequence
+}
+// ---------------------------------------------------------------------------
+// CPU surface reconstruction for cached puddles, shallow water and thin film
+// ---------------------------------------------------------------------------
+
+priv struct Footprint {
+    priv mesh: ba_fluid_gpu.FluidMesh = ba_fluid_gpu.FluidMesh {}
+    priv wet: Vec<f32> = []
+    priv thickness: Vec<f32> = []
+    priv height: Vec<f32> = []
+    priv foam: Vec<f32> = []
+    priv rim: Vec<f32> = []
+}
+
+priv fn smooth01(t_in: f32) -> f32 {
+    let t = ba_fluid_gpu.clamp_f32(t_in, 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+priv fn footprint_vertex(
+    mut f: Footprint,
+    xy: [f32; 2],
+    bulk: [f32; 4],
+    wave: [f32; 4],
+    collar: f32,
+    width: f32,
+    bank: f32,
+) -> u32 {
+    let h = bulk[0]
+    let nx = bulk[1]
+    let ny = bulk[2]
+    let bottom = bulk[3]
+    let eta = wave[0]
+    let speed = wave[1]
+    let foam_v = wave[2]
+    let d = wave[3]
+    let id = f.mesh.positions.len().to_u32()
+    let nz = std.f32.sqrt(std.f32.max(1.0f32 - nx * nx - ny * ny, 0.0f32))
+    f.mesh.positions.push([xy[0], xy[1], std.f32.max(bottom + h + eta, collar)])
+    f.mesh.normals.push([nx, ny, nz])
+    f.mesh.velocities.push([0.0f32, 0.0f32, speed])
+    f.height.push(eta)
+    f.thickness.push(std.f32.max(h + eta, 0.0f32))
+    f.foam.push(foam_v)
+    let rim_v = 0.0f32
+    let wet_v = 1.0f32
+    if width == 0.0f32 {
+        rim_v = 0.0f32
+        wet_v = 1.0f32
+    } else if d >= 0.0f32 {
+        rim_v = 0.5f32 * (1.0f32 - smooth01(d / (0.4f32 * bank)))
+        wet_v = 1.0f32
+    } else {
+        let t = -d / width
+        rim_v = 0.5f32 + 0.5f32 * smooth01(t)
+        wet_v = 1.0f32 - smooth01(2.0f32 * t - 1.0f32)
+    }
+    f.rim.push(rim_v)
+    f.wet.push(wet_v)
+    id
+}
+
+priv fn puddle_point(i: u64, n: u64, ox: f32, oy: f32, dx: f32, dy: f32) -> [f32; 2] {
+    let fx = (i % n).to_f32()
+    let fy = (i / n).to_f32()
+    [ox + (0.5f32 + fx) * dx, oy + (0.5f32 + fy) * dy]
+}
+
+priv fn basin_crossing_key(a: u64, b: u64, level: u64) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    (lo << 32u64) | (hi << 4u64) | level
+}
+
+priv fn basin_surface(config: Puddle, fields: [[f32; 4]]) -> ba_fluid_gpu.Surface {
+    let started = std.perf.now_ns()
+    let params = puddle_basin_params(config)
+    let n = params.dims[0].to_u64()
+    let ox = params.grid[0]
+    let oy = params.grid[1]
+    let dx = params.grid[2]
+    let dy = params.grid[3]
+    let bank = params.shore[1]
+    let collar = params.shore[2]
+    let width = config.wet_rim_m
+    let total = n * n
+    let bulk = fields[0u64..total]
+    let waves = fields[total..total * 2u64]
+    let f = Footprint {}
+    let ids = Vec.filled<u32>(total, 0xffffffffu32)
+    let i: u64 = 0u64
+    while i < total {
+        if waves[i][3] >= -width {
+            let pt = puddle_point(i, n, ox, oy, dx, dy)
+            ids[i] = footprint_vertex(mut f, pt, bulk[i], waves[i], collar, width, bank)
+        }
+        i += 1u64
+    }
+    let crossings = Map.new<u64, u32>()
+    let levels: [f32; 4] = [-width, -0.5f32 * width, 0.0f32, std.f32.INFINITY]
+    let first_band: u64 = if width == 0.0f32 { 2u64 } else { 0u64 }
+    let y: u64 = 0u64
+    while y + 1u64 < n {
+        let x: u64 = 0u64
+        while x + 1u64 < n {
+            let q0 = y * n + x
+            let quad: [u64; 4] = [q0, q0 + 1u64, q0 + n + 1u64, q0 + n]
+            let all_dry = true
+            let all_wet = true
+            let qi: u64 = 0u64
+            while qi < 4u64 {
+                let d = waves[quad[qi]][3]
+                if !(d < -width) { all_dry = false }
+                if !(d >= 0.0f32) { all_wet = false }
+                qi += 1u64
+            }
+            if all_dry {
+                x += 1u64
+                continue
+            }
+            f.mesh.active_cells += 1u32
+            if all_wet {
+                let a = ids[quad[0]]
+                let b = ids[quad[1]]
+                let c = ids[quad[2]]
+                let d = ids[quad[3]]
+                f.mesh.indices.push(a)
+                f.mesh.indices.push(b)
+                f.mesh.indices.push(c)
+                f.mesh.indices.push(a)
+                f.mesh.indices.push(c)
+                f.mesh.indices.push(d)
+                x += 1u64
+                continue
+            }
+            let tris: [[u64; 3]; 2] = [
+                [q0, q0 + 1u64, q0 + n + 1u64],
+                [q0, q0 + n + 1u64, q0 + n],
+            ]
+            let ti: u64 = 0u64
+            while ti < 2u64 {
+                let tri = tris[ti]
+                let ds = [waves[tri[0]][3], waves[tri[1]][3], waves[tri[2]][3]]
+                let band = first_band
+                while band < 3u64 {
+                    let lo = levels[band]
+                    let hi = levels[band + 1u64]
+                    let all_below = ds[0] < lo && ds[1] < lo && ds[2] < lo
+                    let all_above = ds[0] >= hi && ds[1] >= hi && ds[2] >= hi
+                    if all_below || all_above {
+                        band += 1u64
+                        continue
+                    }
+                    let polygon: [u32; 5] = [0u32, 0u32, 0u32, 0u32, 0u32]
+                    let count: u64 = 0u64
+                    let k: u64 = 0u64
+                    while k < 3u64 {
+                        let a = tri[k]
+                        let b = tri[(k + 1u64) % 3u64]
+                        let da = waves[a][3]
+                        let db = waves[b][3]
+                        if da >= lo && da <= hi {
+                            polygon[count] = ids[a]
+                            count += 1u64
+                        }
+                        let cuts: [u64; 2] = if da < db { [band, band + 1u64] } else { [band + 1u64, band] }
+                        let ci: u64 = 0u64
+                        while ci < 2u64 {
+                            let level = cuts[ci]
+                            let d = levels[level]
+                            let dmin = std.f32.min(da, db)
+                            let dmax = std.f32.max(da, db)
+                            if d > dmin && d < dmax {
+                                let key = basin_crossing_key(a, b, level)
+                                let found = crossings.lookup(key)
+                                let vid = match found {
+                                    .Some(v) => v,
+                                    .None => {
+                                        let pa = puddle_point(a, n, ox, oy, dx, dy)
+                                        let pb = puddle_point(b, n, ox, oy, dx, dy)
+                                        let t = (d - da) / (db - da)
+                                        let xy = [pa[0] + (pb[0] - pa[0]) * t, pa[1] + (pb[1] - pa[1]) * t]
+                                        let v = footprint_vertex(mut f, xy, [0.0f32, 0.0f32, 0.0f32, collar], [0.0f32, 0.0f32, 0.0f32, d], collar, width, bank)
+                                        crossings.insert(key, v)
+                                        v
+                                    }
+                                }
+                                polygon[count] = vid
+                                count += 1u64
+                            }
+                            ci += 1u64
+                        }
+                        k += 1u64
+                    }
+                    let kk: u64 = 2u64
+                    while kk < count {
+                        f.mesh.indices.push(polygon[0])
+                        f.mesh.indices.push(polygon[kk - 1u64])
+                        f.mesh.indices.push(polygon[kk])
+                        kk += 1u64
+                    }
+                    band += 1u64
+                }
+                ti += 1u64
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let elapsed = std.perf.now_ns() - started
+    f.mesh.extract_ms = elapsed.to_f64() / 1000000.0f64
+    let scalars = Vec.with_capacity<ba_fluid_gpu.PointField>(5u64)
+    scalars.push(ba_fluid_gpu.PointField { name: "height", values: move f.height })
+    scalars.push(ba_fluid_gpu.PointField { name: "foam", values: move f.foam })
+    scalars.push(ba_fluid_gpu.PointField { name: "thickness", values: move f.thickness })
+    scalars.push(ba_fluid_gpu.PointField { name: "wet_mask", values: move f.wet })
+    scalars.push(ba_fluid_gpu.PointField { name: "rain_rim", values: move f.rim })
+    ba_fluid_gpu.Surface { mesh: move f.mesh, scalars: move scalars }
+}
+
+pub fn ShallowWaterConfig.staggered(w: ShallowWaterConfig) -> bool {
+    match w.transport {
+        .Some(t) => t == Transport.Contact,
+        .None => {
+            let head_pool = false
+            if w.manning_n is .None {
+                match w.capillary {
+                    .Some(c) => {
+                        head_pool = CapillaryConfig.head_filled_pool(c, w.bed.view_of()) && c.rain is .None
+                    }
+                    .None => {}
+                }
+            }
+            if head_pool { return true }
+            match w.capillary {
+                .Some(c) => c.driver is .Some(_) || c.grout is .Some(_),
+                .None => false,
+            }
+        }
+    }
+}
+
+pub fn ShallowWaterConfig.surface(w: ShallowWaterConfig, state: [[f32; 4]]) -> ba_fluid_gpu.Surface {
+    ShallowWaterConfig.decode_surface(w, state, ShallowWaterConfig.staggered(w))
+}
+
+pub fn ShallowWaterConfig.decode_surface(w: ShallowWaterConfig, state: [[f32; 4]], staggered: bool) -> ba_fluid_gpu.Surface {
+    let any_dry = false
+    let i: u64 = 0u64
+    while i < state.len() {
+        if state[i][0] <= 1.0e-7f32 { any_dry = true }
+        i += 1u64
+    }
+    if w.capillary is .Some(_) || any_dry {
+        let patch = ThinFilmConfig.default()
+        patch.origin = [w.origin_xy[0], w.origin_xy[1], w.surface_z - w.base_depth_m]
+        patch.tangent_u = [1.0f32, 0.0f32, 0.0f32]
+        patch.tangent_v = [0.0f32, 1.0f32, 0.0f32]
+        patch.width_m = w.size_xy[0]
+        patch.height_m = w.size_xy[1]
+        patch.resolution = w.resolution
+        if w.capillary is .None {
+            let expanded = Vec.with_capacity<[f32; 4]>(state.len() * 2u64)
+            let k: u64 = 0u64
+            while k < state.len() {
+                expanded.push(state[k])
+                k += 1u64
+            }
+            let j: u64 = 0u64
+            while j < state.len() {
+                let bed = if j < w.bed.len() { w.bed[j] } else { 0.0f32 }
+                expanded.push([0.0f32, 0.0f32, 0.0f32, bed])
+                j += 1u64
+            }
+            let surface = capillary_surface(patch, expanded.view_of(), 1.0e-7f32, 1.0f32, .Some((w.base_depth_m, staggered)))
+            surface.scalars.truncate(2u64)
+            return move surface
+        }
+        return capillary_surface(patch, state, 1.0e-5f32, 1.0f32, .Some((w.base_depth_m, staggered)))
+    }
+    ShallowWaterConfig.regular_grid(w, state)
+}
+
+pub fn ShallowWaterConfig.regular_grid(w: ShallowWaterConfig, state: [[f32; 4]]) -> ba_fluid_gpu.Surface {
+    let started = std.perf.now_ns()
+    let cs = ShallowWaterConfig.cell_size(w)
+    let dx = cs[0]
+    let dy = cs[1]
+    let nx = w.resolution[0].to_u64()
+    let ny = w.resolution[1].to_u64()
+    let count = nx * ny
+    let heights = Vec.with_capacity<f32>(count)
+    let foam = Vec.with_capacity<f32>(count)
+    let positions = Vec.with_capacity<[f32; 3]>(count)
+    let normals = Vec.with_capacity<[f32; 3]>(count)
+    let velocities = Vec.with_capacity<[f32; 3]>(count)
+    let y: u64 = 0u64
+    while y < ny {
+        let wy = w.origin_xy[1] + (y.to_f32() + 0.5f32) * dy
+        let x: u64 = 0u64
+        while x < nx {
+            let wx = w.origin_xy[0] + (x.to_f32() + 0.5f32) * dx
+            let s = state[x + y * nx]
+            let z = s[0] + s[3]
+            positions.push([wx, wy, z])
+            let height = z - w.surface_z
+            heights.push(height)
+            let denom = 0.1f32 * std.f32.max(w.base_depth_m, 1.0e-6f32)
+            foam.push(ba_fluid_gpu.clamp_f32(height / denom, 0.0f32, 1.0f32))
+            let xi = x.to_i64()
+            let yi = y.to_i64()
+            let dz_dx = (shallow_eta(state, nx, ny, xi + 1i64, yi) - shallow_eta(state, nx, ny, xi - 1i64, yi)) / (2.0f32 * dx)
+            let dz_dy = (shallow_eta(state, nx, ny, xi, yi + 1i64) - shallow_eta(state, nx, ny, xi, yi - 1i64)) / (2.0f32 * dy)
+            let inv = 1.0f32 / std.f32.sqrt(dz_dx * dz_dx + dz_dy * dz_dy + 1.0f32)
+            normals.push([-dz_dx * inv, -dz_dy * inv, inv])
+            let inv_h = if s[0] > 1.0e-4f32 { 1.0f32 / s[0] } else { 0.0f32 }
+            velocities.push([s[1] * inv_h, s[2] * inv_h, 0.0f32])
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let indices = Vec.with_capacity<u32>((nx - 1u64) * (ny - 1u64) * 6u64)
+    let yy: u64 = 0u64
+    while yy + 1u64 < ny {
+        let xx: u64 = 0u64
+        while xx + 1u64 < nx {
+            let v00 = (xx + yy * nx).to_u32()
+            let v10 = (xx + 1u64 + yy * nx).to_u32()
+            let v11 = (xx + 1u64 + (yy + 1u64) * nx).to_u32()
+            let v01 = (xx + (yy + 1u64) * nx).to_u32()
+            indices.push(v00)
+            indices.push(v10)
+            indices.push(v11)
+            indices.push(v00)
+            indices.push(v11)
+            indices.push(v01)
+            xx += 1u64
+        }
+        yy += 1u64
+    }
+    let elapsed = std.perf.now_ns() - started
+    let mesh = ba_fluid_gpu.FluidMesh {
+        positions: move positions,
+        normals: move normals,
+        velocities: move velocities,
+        indices: move indices,
+        active_cells: ((nx - 1u64) * (ny - 1u64)).to_u32(),
+        vertex_overflow: false,
+        triangle_overflow: false,
+        extract_ms: elapsed.to_f64() / 1000000.0f64,
+    }
+    let scalars = Vec.with_capacity<ba_fluid_gpu.PointField>(2u64)
+    scalars.push(ba_fluid_gpu.PointField { name: "height", values: move heights })
+    scalars.push(ba_fluid_gpu.PointField { name: "foam", values: move foam })
+    ba_fluid_gpu.Surface { mesh: move mesh, scalars: move scalars }
+}
+
+priv fn shallow_eta(state: [[f32; 4]], nx: u64, ny: u64, x_in: i64, y_in: i64) -> f32 {
+    let x = clamp_idx_i64(x_in, nx)
+    let y = clamp_idx_i64(y_in, ny)
+    let s = state[x + y * nx]
+    s[0] + s[3]
+}
+
+priv fn clamp_idx_i64(v: i64, n: u64) -> u64 {
+    if v < 0i64 { return 0u64 }
+    let max_i = n.to_i64() - 1i64
+    if v > max_i { return max_i.to_u64() }
+    v.to_u64()
+}
+
+priv fn cap_index(x: i64, y: i64, nx: u64, ny: u64) -> u64 {
+    let xi = clamp_idx_i64(x, nx)
+    let yi = clamp_idx_i64(y, ny)
+    xi + nx * yi
+}
+
+priv fn cap_ripple_eta(mobile: [[f32; 4]], ripples: [[f32; 4]], i: u64, scale: f32) -> f32 {
+    mobile[i][0] * scale + ripples[i][3]
+}
+
+priv fn cap_read_cell(heights: [f32], ripples: [[f32; 4]], nx: u64, ny: u64, a: i64, b: i64, pitch: [f32; 2]) -> [f32; 4] {
+    let i = cap_index(a, b, nx, ny)
+    let gx = (heights[cap_index(a + 1i64, b, nx, ny)] - heights[cap_index(a - 1i64, b, nx, ny)]) / (2.0f32 * pitch[0])
+    let gy = (heights[cap_index(a, b + 1i64, nx, ny)] - heights[cap_index(a, b - 1i64, nx, ny)]) / (2.0f32 * pitch[1])
+    [heights[i], gx, gy, ripples[i][3]]
+}
+
+priv fn cap_raw_cell(ripples: [[f32; 4]], nx: u64, ny: u64, a: i64, b: i64) -> [f32; 4] {
+    ripples[cap_index(a, b, nx, ny)]
+}
+
+pub fn capillary_surface(
+    patch: ThinFilmConfig,
+    fields: [[f32; 4]],
+    cutoff: f32,
+    scale: f32,
+    water: Option<(f32, bool)>,
+) -> ba_fluid_gpu.Surface {
+    let started = std.perf.now_ns()
+    let nx = patch.resolution[0].to_u64()
+    let ny = patch.resolution[1].to_u64()
+    let ncell = nx * ny
+    let base: Option<f32> = match water { .Some(pair) => .Some(pair.0), .None => .None }
+    let staggered = match water { .Some(pair) => pair.1, .None => false }
+    let bulk = fields[0u64..ncell]
+    let ripples = fields[ncell..ncell * 2u64]
+    let mobile = Vec.with_capacity<[f32; 4]>(ncell)
+    let i: u64 = 0u64
+    while i < ncell {
+        let lane = bulk[i]
+        let h = lane[0]
+        let q = lane[1]
+        let r = lane[2]
+        let mask = lane[3]
+        if base is .None {
+            mobile.push([h, q, r, mask])
+        } else if !staggered {
+            mobile.push([h, q, r, ba_fluid_gpu.clamp_f32(h * 3500.0f32, 0.0f32, 1.0f32)])
+        } else {
+            let left = if (i % nx) == 0u64 { 0.0f32 } else { bulk[i - 1u64][1] }
+            let bottom = if i < nx { 0.0f32 } else { bulk[i - nx][2] }
+            mobile.push([
+                h,
+                0.5f32 * (q + left),
+                0.5f32 * (r + bottom),
+                ba_fluid_gpu.clamp_f32(h * 3500.0f32, 0.0f32, 1.0f32),
+            ])
+        }
+        i += 1u64
+    }
+    let params = ba_fluid_gpu.film_surface.FilmSurfaceParams.new(
+        patch.resolution,
+        patch.origin,
+        patch.tangent_u,
+        patch.tangent_v,
+        patch.width_m,
+        patch.height_m,
+    )
+    let s = ba_fluid_gpu.film_surface.surface(params, mobile.view_of(), cutoff, scale)
+    let pitch = ThinFilmConfig.cell_size(patch)
+    let origin = patch.origin
+    let u = normalize3_unit(patch.tangent_u, [1.0f32, 0.0f32, 0.0f32])
+    let v = normalize3_unit(patch.tangent_v, [0.0f32, 0.0f32, 1.0f32])
+    let n = normalize3_unit(ba_fluid_gpu.v3_cross(u, v), [-1.0f32, 0.0f32, 0.0f32])
+    let heights = Vec.with_capacity<f32>(ncell)
+    let hi: u64 = 0u64
+    while hi < ncell {
+        let x = (hi % nx).to_i64()
+        let y = (hi / nx).to_i64()
+        let eta_i = cap_ripple_eta(mobile.view_of(), ripples, hi, scale)
+        let sum = 4.0f32 * eta_i
+        let weight = 4.0f32
+        let neighbors: [u64; 4] = [
+            cap_index(x - 1i64, y, nx, ny),
+            cap_index(x + 1i64, y, nx, ny),
+            cap_index(x, y - 1i64, nx, ny),
+            cap_index(x, y + 1i64, nx, ny),
+        ]
+        let ni: u64 = 0u64
+        while ni < 4u64 {
+            let j = neighbors[ni]
+            if mobile[j][0] > cutoff {
+                sum += cap_ripple_eta(mobile.view_of(), ripples, j, scale)
+                weight += 1.0f32
+            }
+            ni += 1u64
+        }
+        if mobile[hi][0] > cutoff {
+            heights.push(sum / weight + ripples[hi][0])
+        } else {
+            heights.push(ripples[hi][3])
+        }
+        hi += 1u64
+    }
+    let wave = Vec.with_capacity<f32>(s.mesh.positions.len())
+    let foam = Vec.with_capacity<f32>(s.mesh.positions.len())
+    let zvals = Vec.with_capacity<f32>(s.mesh.positions.len())
+    let bed = Vec.with_capacity<f32>(s.mesh.positions.len())
+    let pair_count = s.mesh.positions.len() / 2u64
+    let base_v = match base { .Some(d) => d, .None => 0.0f32 }
+    let k: u64 = 0u64
+    while k < pair_count {
+        let top = s.mesh.positions[2u64 * k]
+        let point = s.mesh.positions[2u64 * k + 1u64]
+        let rx = point[0] - origin[0]
+        let ry = point[1] - origin[1]
+        let rz = point[2] - origin[2]
+        let gu = rx * u[0] + ry * u[1] + rz * u[2]
+        let gv = rx * v[0] + ry * v[1] + rz * v[2]
+        let gx = gu / pitch[0] - 0.5f32
+        let gy = gv / pitch[1] - 0.5f32
+        let flx = std.f32.floor(gx)
+        let fly = std.f32.floor(gy)
+        let xi = flx.to_i64()
+        let yi = fly.to_i64()
+        let tx = gx - flx
+        let ty = gy - fly
+        let r00 = cap_read_cell(heights.view_of(), ripples, nx, ny, xi, yi, pitch)
+        let r10 = cap_read_cell(heights.view_of(), ripples, nx, ny, xi + 1i64, yi, pitch)
+        let r01 = cap_read_cell(heights.view_of(), ripples, nx, ny, xi, yi + 1i64, pitch)
+        let r11 = cap_read_cell(heights.view_of(), ripples, nx, ny, xi + 1i64, yi + 1i64, pitch)
+        let qtop = vec4_lerp(r00, r10, tx)
+        let qbot = vec4_lerp(r01, r11, tx)
+        let q = vec4_lerp(qtop, qbot, ty)
+        let a00 = cap_raw_cell(ripples, nx, ny, xi, yi)
+        let a10 = cap_raw_cell(ripples, nx, ny, xi + 1i64, yi)
+        let a01 = cap_raw_cell(ripples, nx, ny, xi, yi + 1i64)
+        let a11 = cap_raw_cell(ripples, nx, ny, xi + 1i64, yi + 1i64)
+        let atop = vec4_lerp(a00, a10, tx)
+        let abot = vec4_lerp(a01, a11, tx)
+        let ar = vec4_lerp(atop, abot, ty)
+        let h = s.scalars[0].values[2u64 * k]
+        let coverage = ba_fluid_gpu.clamp_f32(h / std.f32.max(cutoff, 0.00008f32), 0.0f32, 1.0f32)
+        let tail = std.f32.max(vec3_dot3([top[0] - point[0], top[1] - point[1], top[2] - point[2]], n), 1.0e-6f32)
+        let height = tail + coverage * (std.f32.max(q[0] - q[3], 1.0e-6f32) - tail)
+        let foot = [
+            point[0] + n[0] * (q[3] + 0.000035f32),
+            point[1] + n[1] * (q[3] + 0.000035f32),
+            point[2] + n[2] * (q[3] + 0.000035f32),
+        ]
+        s.mesh.positions[2u64 * k] = [
+            foot[0] + n[0] * height,
+            foot[1] + n[1] * height,
+            foot[2] + n[2] * height,
+        ]
+        s.mesh.positions[2u64 * k + 1u64] = foot
+        s.mesh.normals[2u64 * k] = normalize3_unit([
+            n[0] - u[0] * q[1] - v[0] * q[2],
+            n[1] - u[1] * q[1] - v[1] * q[2],
+            n[2] - u[2] * q[1] - v[2] * q[2],
+        ], n)
+        let oldv = s.mesh.velocities[2u64 * k]
+        s.mesh.velocities[2u64 * k] = [
+            oldv[0] + n[0] * ar[1],
+            oldv[1] + n[1] * ar[1],
+            oldv[2] + n[2] * ar[1],
+        ]
+        wave.push(ar[0])
+        wave.push(0.0f32)
+        foam.push(ar[2])
+        foam.push(0.0f32)
+        bed.push(q[3])
+        bed.push(q[3])
+        let zoff = if base is .Some(_) { base_v } else { 0.0f32 }
+        zvals.push(q[3] + height - zoff)
+        zvals.push(q[3] - zoff)
+        k += 1u64
+    }
+    let old_scalars = std.mem.replace(mut s.scalars, Vec.new<ba_fluid_gpu.PointField>())
+    let new_scalars = Vec.with_capacity<ba_fluid_gpu.PointField>(old_scalars.len() + 4u64)
+    if base is .Some(_) {
+        new_scalars.push(ba_fluid_gpu.PointField { name: "height", values: move zvals })
+        new_scalars.push(ba_fluid_gpu.PointField { name: "foam", values: move foam })
+        let oi: u64 = 0u64
+        while oi < old_scalars.len() {
+            new_scalars.push(old_scalars[oi].clone())
+            oi += 1u64
+        }
+    } else {
+        let oi: u64 = 0u64
+        while oi < old_scalars.len() {
+            new_scalars.push(old_scalars[oi].clone())
+            oi += 1u64
+        }
+        new_scalars.push(ba_fluid_gpu.PointField { name: "foam", values: move foam })
+    }
+    new_scalars.push(ba_fluid_gpu.PointField { name: "capillary", values: move wave })
+    new_scalars.push(ba_fluid_gpu.PointField { name: "bed", values: move bed })
+    s.scalars = move new_scalars
+    let elapsed = std.perf.now_ns() - started
+    s.mesh.extract_ms = elapsed.to_f64() / 1000000.0f64
+    move s
+}
+
+priv fn vec3_dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub fn ThinFilmConfig.surface(f: ThinFilmConfig, state: [[f32; 4]], cutoff: f32, scale: f32) -> ba_fluid_gpu.Surface {
+    if f.capillary is .Some(_) {
+        return capillary_surface(f, state, cutoff, scale, .None)
+    }
+    let params = ba_fluid_gpu.film_surface.FilmSurfaceParams.new(
+        f.resolution,
+        f.origin,
+        f.tangent_u,
+        f.tangent_v,
+        f.width_m,
+        f.height_m,
+    )
+    ba_fluid_gpu.film_surface.surface(params, state, cutoff, scale)
+}
+
+pub fn RainFrame.water_surface(f: RainFrame, config: RainConfig) -> Option<ba_fluid_gpu.Surface> {
+    match config.puddle {
+        .Some(puddle) => {
+            config.validate() catch { ba_fluid_gpu.FluidError.InvalidConfig(_) | ba_fluid_gpu.FluidError.InvalidState(_) | ba_fluid_gpu.FluidError.MemoryBudgetExceeded { .. } | ba_fluid_gpu.FluidError.GpuUnavailable(_) | ba_fluid_gpu.FluidError.GpuExecution(_) | ba_fluid_gpu.FluidError.BufferOverflow { .. } | ba_fluid_gpu.FluidError.InvalidGeometry(_) | ba_fluid_gpu.FluidError.Cancelled | ba_fluid_gpu.FluidError.Io(_) => return .None }
+            let want = 2u64 * puddle.resolution.to_u64() * puddle.resolution.to_u64()
+            if f.water.len() == want {
+                return .Some(basin_surface(puddle, f.water.view_of()))
+            }
+            return .None
+        }
+        .None => {}
+    }
+    let water = match config.shallow_water {
+        .Some(w) => w.clone(),
+        .None => return .None,
+    }
+    water.validate() catch { ba_fluid_gpu.FluidError.InvalidConfig(_) | ba_fluid_gpu.FluidError.InvalidState(_) | ba_fluid_gpu.FluidError.MemoryBudgetExceeded { .. } | ba_fluid_gpu.FluidError.GpuUnavailable(_) | ba_fluid_gpu.FluidError.GpuExecution(_) | ba_fluid_gpu.FluidError.BufferOverflow { .. } | ba_fluid_gpu.FluidError.InvalidGeometry(_) | ba_fluid_gpu.FluidError.Cancelled | ba_fluid_gpu.FluidError.Io(_) => return .None }
+    let cap = match water.capillary {
+        .Some(c) => c.clone(),
+        .None => return .None,
+    }
+    let want = 2u64 * water.resolution[0].to_u64() * water.resolution[1].to_u64()
+    if f.water.len() != want {
+        return .None
+    }
+    let half = f.water.len() / 2u64
+    let need_patch = cap.pool is .Some(_) || cap.grout is .Some(_) || !cap.bed.is_empty() || !water.bed.is_empty()
+    if !need_patch {
+        let bi: u64 = 0u64
+        while bi < half {
+            if f.water[bi][0] <= 1.0e-5f32 {
+                need_patch = true
+                break
+            }
+            bi += 1u64
+        }
+    }
+    if need_patch {
+        return .Some(ShallowWaterConfig.surface(water, f.water.view_of()))
+    }
+    let cells = Vec.with_capacity<[f32; 4]>(half)
+    let i: u64 = 0u64
+    while i < half {
+        let s = f.water[i]
+        let ripple = f.water[half + i]
+        cells.push([s[0], s[1], s[2], s[3] + std.f32.max(ripple[0], -s[0] + 1.0e-6f32)])
+        i += 1u64
+    }
+    let surface = ShallowWaterConfig.regular_grid(water, cells.view_of())
+    let vi: u64 = 0u64
+    while vi < surface.mesh.velocities.len() {
+        let vel = surface.mesh.velocities[vi]
+        let ripple = f.water[half + vi]
+        surface.mesh.velocities[vi] = [vel[0], vel[1], ripple[1]]
+        vi += 1u64
+    }
+    let thickness = Vec.with_capacity<f32>(half)
+    let wi: u64 = 0u64
+    while wi < half {
+        thickness.push(f.water[wi][0])
+        wi += 1u64
+    }
+    let wet_mask = Vec.filled<f32>(half, 1.0f32)
+    surface.scalars.push(ba_fluid_gpu.PointField { name: "thickness", values: move thickness })
+    surface.scalars.push(ba_fluid_gpu.PointField { name: "wet_mask", values: move wet_mask })
+    .Some(move surface)
+}
+
+pub fn RainFrame.film_surface(f: RainFrame, config: RainConfig) -> Option<ba_fluid_gpu.Surface> {
+    let film = match config.thin_film {
+        .Some(x) => x.clone(),
+        .None => return .None,
+    }
+    film.validate() catch { ba_fluid_gpu.FluidError.InvalidConfig(_) | ba_fluid_gpu.FluidError.InvalidState(_) | ba_fluid_gpu.FluidError.MemoryBudgetExceeded { .. } | ba_fluid_gpu.FluidError.GpuUnavailable(_) | ba_fluid_gpu.FluidError.GpuExecution(_) | ba_fluid_gpu.FluidError.BufferOverflow { .. } | ba_fluid_gpu.FluidError.InvalidGeometry(_) | ba_fluid_gpu.FluidError.Cancelled | ba_fluid_gpu.FluidError.Io(_) => return .None }
+    if film.capillary is .None {
+        return .None
+    }
+    let want = 2u64 * film.resolution[0].to_u64() * film.resolution[1].to_u64()
+    if f.film.len() != want {
+        return .None
+    }
+    .Some(ThinFilmConfig.surface(film, f.film.view_of(), 1.0e-6f32, 1.0f32))
+}

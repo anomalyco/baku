@@ -1,0 +1,3750 @@
+namespace ba_fluid_gpu.precipitation
+
+// Resolved, SI, world-Z-up precipitation shots, authored rain receivers,
+// meteorological boundary conditions, GPU uniform packing, contact geometry,
+// frame types, and the canonical `rain.json` + RN01/RN02/RN03 cache codec.
+//
+// Only authoring requests inherit presets; the cache stores the complete
+// configuration. All paths use host-native separators.
+
+// ---------------------------------------------------------------------------
+// Capillary sheet, shallow-water and thin-film configuration contracts
+// ---------------------------------------------------------------------------
+
+/// Elliptical local fill inside a capillary sheet.
+@derive(Copy, Eq, Show)
+pub struct Pool {
+    pub center: [f32; 2] = [0.0f32, 0.0f32]
+    pub radii: [f32; 2] = [1.0f32, 1.0f32]
+    pub depth_m: Option<f32> = .None
+}
+
+/// Grouted channel field on a capillary sheet.
+@derive(Copy, Eq, Show)
+pub struct Grout {
+    pub spacing: [f32; 2] = [0.1f32, 0.1f32]
+    pub offset: [f32; 2] = [0.0f32, 0.0f32]
+    pub width_m: f32 = 0.01f32
+    pub depth_m: f32 = 0.0f32
+}
+
+/// Explicit drop deposit in a capillary sheet.
+@derive(Copy, Eq, Show)
+pub struct Drop {
+    pub frame: u32 = 1u32
+    pub center: [f32; 2] = [0.0f32, 0.0f32]
+    pub radius_m: f32 = 0.002f32
+    pub impulse_m_s: f32 = 0.0f32
+    pub volume_ml: f32 = 0.0f32
+}
+
+/// Explicit precipitation forcing on a capillary sheet.
+@derive(Copy, Eq, Show)
+pub struct Rain {
+    pub rate_mm_hr: f32 = 0.0f32
+    pub total_depth_mm: Option<f32> = .None
+    pub drop_radius_m: f32 = 0.002f32
+    pub seed: u64 = 0u64
+    pub start_frame: u32 = 1u32
+    pub end_frame: u32 = 1u32
+}
+
+/// Authoring configuration for an independent gravity-capillary ripple sheet.
+@derive(Eq, Show)
+pub struct CapillaryConfig {
+    pub pool: Option<Pool> = .None
+    pub grout: Option<Grout> = .None
+    pub bed: Vec<f32> = []
+    pub drops: Vec<Drop> = []
+    pub rain: Option<Rain> = .None
+    pub local_depth_m: Option<f32> = .None
+    pub driver: Option<str> = .None
+    pub sigma_n_m: f32 = 0.058f32
+    pub density_kg_m3: f32 = 1060.0f32
+    pub depth_m: f32 = 0.0018f32
+    pub damping_s: f32 = 3.5f32
+    pub viscosity: f32 = 0.0045f32
+    pub yield_pa: f32 = 1.3f32
+    pub wake_gain: f32 = 4.0f32
+}
+
+pub fn CapillaryConfig.default() -> CapillaryConfig {
+    CapillaryConfig {}
+}
+
+/// Contact transport model for a shallow-water patch.
+@derive(Copy, Eq, Show)
+pub enum Transport {
+    Conservative
+    Contact
+    Pinned
+}
+
+pub fn Transport.name(t: Transport) -> str {
+    match t {
+        .Conservative => "conservative",
+        .Contact => "contact",
+        .Pinned => "pinned",
+    }
+}
+
+/// Street gully / drain sink removing water inside a circular footprint.
+@derive(Copy, Eq, Show)
+pub struct Sink {
+    pub center: [f32; 2] = [0.0f32, 0.0f32]
+    pub radius_m: f32 = 0.1f32
+    pub rate_m_s: Option<f32> = .None
+}
+
+/// Authoring configuration for a 2D GPU shallow-water wave/wake patch.
+@derive(Eq, Show)
+pub struct ShallowWaterConfig {
+    pub capillary: Option<CapillaryConfig> = .None
+    pub bed: Vec<f32> = []
+    pub sinks: Vec<Sink> = []
+    pub warmup_steps: u32 = 0u32
+    pub resolution: [u32; 2] = [512u32, 512u32]
+    pub origin_xy: [f32; 2] = [-4.0f32, -4.0f32]
+    pub size_xy: [f32; 2] = [8.0f32, 8.0f32]
+    pub base_depth_m: f32 = 0.45f32
+    pub surface_z: f32 = 0.0f32
+    pub gravity: f32 = 9.81f32
+    pub drag_rate: f32 = 0.35f32
+    pub manning_n: Option<f32> = .None
+    pub transport: Option<Transport> = .None
+    pub sponge_border: bool = true
+    pub sponge_strength: f32 = 6.0f32
+    pub substeps_per_frame: u32 = 8u32
+}
+
+pub fn ShallowWaterConfig.default() -> ShallowWaterConfig {
+    ShallowWaterConfig {}
+}
+
+/// Authoring configuration for a 2D GPU thin-film rivulet patch on a wall.
+@derive(Eq, Show)
+pub struct ThinFilmConfig {
+    pub capillary: Option<CapillaryConfig> = .None
+    pub resolution: [u32; 2] = [512u32, 512u32]
+    pub origin: [f32; 3] = [0.55f32, 0.95f32, 0.0f32]
+    pub tangent_u: [f32; 3] = [0.0f32, -1.0f32, 0.0f32]
+    pub tangent_v: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    pub width_m: f32 = 1.9f32
+    pub height_m: f32 = 2.0f32
+    pub density: f32 = 1060.0f32
+    pub viscosity: f32 = 0.045f32
+    pub surface_tension: f32 = 0.058f32
+    pub slip_length: f32 = 4.0e-5f32
+    pub contact_angle_deg: f32 = 28.0f32
+    pub hysteresis_pa: f32 = 2.2f32
+    pub yield_stress: f32 = 1.2f32
+    pub heterogeneity: f32 = 0.45f32
+    pub gravity: [f32; 3] = [0.0f32, 0.0f32, -9.81f32]
+    pub absorption_rate: f32 = 0.0f32
+    pub capture_band_m: f32 = 0.045f32
+    pub open_bottom: bool = false
+    pub substeps_per_frame: u32 = 16u32
+}
+
+pub fn ThinFilmConfig.default() -> ThinFilmConfig {
+    ThinFilmConfig {}
+}
+
+pub fn ThinFilmConfig.normal(f: ThinFilmConfig) -> [f32; 3] {
+    let fu = normalize3_or(f.tangent_u, [1.0f32, 0.0f32, 0.0f32])
+    let fv = normalize3_or(f.tangent_v, [0.0f32, 0.0f32, 1.0f32])
+    let n: [f32; 3] = [
+        fu[1] * fv[2] - fu[2] * fv[1],
+        fu[2] * fv[0] - fu[0] * fv[2],
+        fu[0] * fv[1] - fu[1] * fv[0],
+    ]
+    normalize3_or(n, [-1.0f32, 0.0f32, 0.0f32])
+}
+
+pub fn ThinFilmConfig.cell_size(f: ThinFilmConfig) -> [f32; 2] {
+    let r0 = if f.resolution[0] > 1u32 { f.resolution[0] } else { 1u32 }
+    let r1 = if f.resolution[1] > 1u32 { f.resolution[1] } else { 1u32 }
+    [f.width_m / r0.to_f32(), f.height_m / r1.to_f32()]
+}
+
+pub fn ShallowWaterConfig.cell_size(w: ShallowWaterConfig) -> [f32; 2] {
+    let r0 = if w.resolution[0] > 1u32 { w.resolution[0] } else { 1u32 }
+    let r1 = if w.resolution[1] > 1u32 { w.resolution[1] } else { 1u32 }
+    [w.size_xy[0] / r0.to_f32(), w.size_xy[1] / r1.to_f32()]
+}
+
+// ---------------------------------------------------------------------------
+// Rain presets and authored shot configuration
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum RainPreset {
+    LightDrizzle
+    SteadyRain
+    HeavyDownpour
+    WindStorm
+    NeonNoir
+    BloodRain
+    FreezingSleet
+    TropicalMonsoon
+    Custom
+}
+
+pub fn RainPreset.as_str(p: RainPreset) -> str {
+    match p {
+        .LightDrizzle => "light_drizzle",
+        .SteadyRain => "steady_rain",
+        .HeavyDownpour => "heavy_downpour",
+        .WindStorm => "wind_storm",
+        .NeonNoir => "neon_noir",
+        .BloodRain => "blood_rain",
+        .FreezingSleet => "freezing_sleet",
+        .TropicalMonsoon => "tropical_monsoon",
+        .Custom => "custom",
+    }
+}
+
+pub fn RainPreset.from_name(name: str) -> Option<RainPreset> {
+    if name == "light_drizzle" { return .Some(.LightDrizzle) }
+    if name == "steady_rain" { return .Some(.SteadyRain) }
+    if name == "heavy_downpour" { return .Some(.HeavyDownpour) }
+    if name == "wind_storm" { return .Some(.WindStorm) }
+    if name == "neon_noir" { return .Some(.NeonNoir) }
+    if name == "blood_rain" { return .Some(.BloodRain) }
+    if name == "freezing_sleet" { return .Some(.FreezingSleet) }
+    if name == "tropical_monsoon" { return .Some(.TropicalMonsoon) }
+    if name == "custom" { return .Some(.Custom) }
+    .None
+}
+
+pub fn all_rain_presets() -> Vec<RainPreset> {
+    [
+        RainPreset.LightDrizzle,
+        RainPreset.SteadyRain,
+        RainPreset.HeavyDownpour,
+        RainPreset.WindStorm,
+        RainPreset.NeonNoir,
+        RainPreset.BloodRain,
+        RainPreset.FreezingSleet,
+        RainPreset.TropicalMonsoon,
+        RainPreset.Custom,
+    ]
+}
+
+@derive(Copy, Eq, Show)
+pub struct RainCamera {
+    pub origin: [f32; 3] = [0.0f32, -7.0f32, 1.6f32]
+    pub forward: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    pub up: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    pub fov_y_deg: f32 = 48.0f32
+    pub aspect: f32 = 1.7777778f32
+    pub near: f32 = 0.1f32
+    pub far: f32 = 80.0f32
+    pub fade_m: f32 = 0.6f32
+}
+
+pub fn RainCamera.default() -> RainCamera {
+    RainCamera {}
+}
+
+/// World XY bounds and absolute roof elevation in metres.
+@derive(Copy, Eq, Show)
+pub struct Canopy {
+    pub min: [f32; 2] = [0.0f32, 0.0f32]
+    pub max: [f32; 2] = [1.0f32, 1.0f32]
+    pub height: f32 = 0.0f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct RainOptics {
+    pub tint: [f32; 3] = [0.75f32, 0.87f32, 1.0f32]
+    pub glint: f32 = 7.5f32
+    pub width: f32 = 1.85f32
+    pub opacity: f32 = 0.62f32
+    pub roughness: f32 = 0.09f32
+}
+
+pub fn RainOptics.default() -> RainOptics {
+    RainOptics {}
+}
+
+// ---------------------------------------------------------------------------
+// Receiver presets, puddles, sampled charts, surface drops and weather
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum PuddlePreset {
+    AsphaltPuddle
+    CobblestonePuddle
+    BloodPool
+}
+
+pub fn PuddlePreset.default() -> PuddlePreset {
+    .AsphaltPuddle
+}
+
+pub fn PuddlePreset.as_str(p: PuddlePreset) -> str {
+    match p {
+        .AsphaltPuddle => "asphalt_puddle",
+        .CobblestonePuddle => "cobblestone_puddle",
+        .BloodPool => "blood_pool",
+    }
+}
+
+pub fn PuddlePreset.from_name(name: str) -> Option<PuddlePreset> {
+    if name == "asphalt_puddle" { return .Some(.AsphaltPuddle) }
+    if name == "cobblestone_puddle" { return .Some(.CobblestonePuddle) }
+    if name == "blood_pool" { return .Some(.BloodPool) }
+    .None
+}
+
+/// Stationary irregular footprint at a world-Z road plane.
+@derive(Copy, Eq, Show)
+pub struct Puddle {
+    pub preset: PuddlePreset = .AsphaltPuddle
+    pub center: [f32; 2] = [0.0f32, 0.0f32]
+    pub radius: [f32; 2] = [1.68f32, 1.46f32]
+    pub shape_noise: f32 = 0.13f32
+    pub depth_mm: f32 = 5.0f32
+    pub road_z: f32 = 0.0f32
+    pub wet_rim_m: f32 = 0.065f32
+    pub resolution: u32 = 256u32
+    pub preroll_frames: u32 = 32u32
+    pub loop_frames: u32 = 0u32
+}
+
+pub fn Puddle.default() -> Puddle {
+    Puddle {}
+}
+
+pub fn PuddlePreset.config(p: PuddlePreset) -> Puddle {
+    let base = Puddle { preset: p }
+    match p {
+        .AsphaltPuddle => base,
+        .CobblestonePuddle => Puddle {
+            shape_noise: 0.24f32,
+            depth_mm: 9.0f32,
+            wet_rim_m: 0.1f32,
+            ..base
+        },
+        .BloodPool => Puddle {
+            radius: [0.65f32, 0.45f32],
+            shape_noise: 0.18f32,
+            depth_mm: 3.0f32,
+            wet_rim_m: 0.018f32,
+            ..base
+        },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SurfacePreset {
+    GlassRain
+    HeavyWindshield
+    CondensationMist
+    BloodOnGlass
+    OilBeads
+}
+
+pub fn SurfacePreset.default() -> SurfacePreset {
+    .GlassRain
+}
+
+pub fn SurfacePreset.as_str(p: SurfacePreset) -> str {
+    match p {
+        .GlassRain => "glass_rain",
+        .HeavyWindshield => "heavy_windshield",
+        .CondensationMist => "condensation_mist",
+        .BloodOnGlass => "blood_on_glass",
+        .OilBeads => "oil_beads",
+    }
+}
+
+pub fn SurfacePreset.from_name(name: str) -> Option<SurfacePreset> {
+    if name == "glass_rain" { return .Some(.GlassRain) }
+    if name == "heavy_windshield" { return .Some(.HeavyWindshield) }
+    if name == "condensation_mist" { return .Some(.CondensationMist) }
+    if name == "blood_on_glass" { return .Some(.BloodOnGlass) }
+    if name == "oil_beads" { return .Some(.OilBeads) }
+    .None
+}
+
+/// Regular UV samples, not a simulation grid. Each quad is split on 00 to 11.
+@derive(Eq)
+pub struct SurfaceChart {
+    pub resolution: [u32; 2] = [2u32, 2u32]
+    pub points: Vec<[f32; 3]> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum Substrate {
+    Glass
+    Paint
+    Metal
+    Porous
+}
+
+pub fn Substrate.default() -> Substrate {
+    .Glass
+}
+
+pub fn Substrate.as_str(s: Substrate) -> str {
+    match s {
+        .Glass => "glass",
+        .Paint => "paint",
+        .Metal => "metal",
+        .Porous => "porous",
+    }
+}
+
+pub fn Substrate.from_name(name: str) -> Option<Substrate> {
+    if name == "glass" { return .Some(.Glass) }
+    if name == "paint" { return .Some(.Paint) }
+    if name == "metal" { return .Some(.Metal) }
+    if name == "porous" { return .Some(.Porous) }
+    .None
+}
+
+/// One continuous wiper stroke in the receiver's metric UV chart.
+@derive(Copy, Eq, Show)
+pub struct Wiper {
+    pub pivot_m: [f32; 2] = [0.0f32, 0.0f32]
+    pub radius_m: [f32; 2] = [0.0f32, 1.0f32]
+    pub angles_deg: [f32; 2] = [0.0f32, 0.0f32]
+    pub start_s: f32 = 0.0f32
+    pub duration_s: f32 = 1.0f32
+}
+
+/// Optional receiver-relative frame. Velocity and acceleration are prescribed
+/// world vectors (m/s and m/s^2); moving the camera has no effect.
+@derive(Eq, Show)
+pub struct SurfaceWeather {
+    pub surface_velocity: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub surface_acceleration: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub wind_z: f32 = 0.0f32
+    pub refog_time_s: f32 = 2.0f32
+    pub dry_time_s: f32 = 6.0f32
+    pub condensation: u32 = 0u32
+    pub pixel_size_m: f32 = 0.0f32
+    pub humidity: f32 = 0.88f32
+    pub air_c: f32 = 22.0f32
+    pub glass_c: f32 = 14.0f32
+    pub edge_cooling_c: f32 = 3.0f32
+    pub impact_transfer: f32 = 0.08f32
+    pub substrate: Substrate = .Glass
+    pub albedo: [f32; 3] = [0.1f32, 0.15f32, 0.18f32]
+    pub resolution: [u32; 2] = [384u32, 256u32]
+    pub wiper: Option<Wiper> = .None
+}
+
+pub fn SurfaceWeather.default() -> SurfaceWeather {
+    SurfaceWeather {}
+}
+
+/// Pinned and mobile spherical caps sharing one surface parameterization.
+@derive(Eq)
+pub struct SurfaceDrops {
+    pub preset: SurfacePreset = .GlassRain
+    pub origin: [f32; 3] = [-1.72f32, 4.0f32, 0.0f32]
+    pub tangent_u: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    pub tangent_v: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    pub width_m: f32 = 3.44f32
+    pub height_m: f32 = 2.46f32
+    pub count: u32 = 28000u32
+    pub sliding: u32 = 3000u32
+    pub min_mm: f32 = 0.3f32
+    pub max_mm: f32 = 2.5f32
+    pub angle_deg: f32 = 64.0f32
+    pub receding_deg: f32 = 28.0f32
+    pub advancing_deg: f32 = 86.0f32
+    pub density: f32 = 1000.0f32
+    pub tension: f32 = 0.072f32
+    pub viscosity: f32 = 0.001f32
+    pub wind_gain: f32 = 0.12f32
+    pub roughness: f32 = 0.009f32
+    pub mist: f32 = 0.0f32
+    pub preroll_frames: u32 = 4u32
+    pub subdivisions: u32 = 16u32
+    pub curvature: f32 = 0.0f32
+    pub chart: Option<SurfaceChart> = .None
+    pub glass_contact: bool = false
+    pub caustic_light: Option<str> = .None
+    pub caustic_receiver: Option<str> = .None
+    pub weather: Option<SurfaceWeather> = .None
+}
+
+pub fn SurfaceDrops.default() -> SurfaceDrops {
+    SurfaceDrops {}
+}
+
+pub fn SurfacePreset.config(p: SurfacePreset) -> SurfaceDrops {
+    let base = SurfaceDrops { preset: p }
+    match p {
+        .GlassRain => base,
+        .HeavyWindshield => SurfaceDrops {
+            sliding: 6000u32,
+            min_mm: 0.45f32,
+            max_mm: 3.5f32,
+            angle_deg: 72.0f32,
+            receding_deg: 48.0f32,
+            wind_gain: 0.4f32,
+            ..base
+        },
+        .CondensationMist => SurfaceDrops {
+            sliding: 100u32,
+            min_mm: 0.05f32,
+            max_mm: 0.55f32,
+            angle_deg: 48.0f32,
+            receding_deg: 18.0f32,
+            wind_gain: 0.02f32,
+            roughness: 0.14f32,
+            mist: 0.8f32,
+            ..base
+        },
+        .BloodOnGlass => SurfaceDrops {
+            min_mm: 0.4f32,
+            max_mm: 3.0f32,
+            angle_deg: 42.0f32,
+            receding_deg: 16.0f32,
+            advancing_deg: 65.0f32,
+            density: 1060.0f32,
+            tension: 0.058f32,
+            viscosity: 0.045f32,
+            wind_gain: 0.05f32,
+            roughness: 0.09f32,
+            ..base
+        },
+        .OilBeads => SurfaceDrops {
+            min_mm: 0.2f32,
+            max_mm: 2.0f32,
+            angle_deg: 33.0f32,
+            receding_deg: 12.0f32,
+            advancing_deg: 52.0f32,
+            density: 900.0f32,
+            tension: 0.031f32,
+            viscosity: 0.085f32,
+            wind_gain: 0.04f32,
+            roughness: 0.06f32,
+            ..base
+        },
+    }
+}
+
+@derive(Eq)
+pub struct RainConfig {
+    pub preset: RainPreset = .SteadyRain
+    pub drops: u32 = 50000u32
+    pub seed: u32 = 42u32
+    pub fps: f32 = 24.0f32
+    pub rate_mm_hr: f32 = 8.0f32
+    pub min_mm: f32 = 0.6f32
+    pub max_mm: f32 = 2.8f32
+    pub shutter_angle: f32 = 180.0f32
+    pub wind: [f32; 2] = [0.45f32, 1.4f32]
+    pub gust: f32 = 0.65f32
+    pub shear: f32 = 0.2f32
+    pub domain_min: [f32; 3] = [-9.0f32, -8.0f32, 0.0f32]
+    pub domain_max: [f32; 3] = [9.0f32, 9.0f32, 8.0f32]
+    pub camera: Option<RainCamera> = .None
+    pub canopies: Vec<Canopy> = []
+    pub shallow_water: Option<ShallowWaterConfig> = .None
+    pub thin_film: Option<ThinFilmConfig> = .None
+    pub puddle: Option<Puddle> = .None
+    pub surface_drops: Option<SurfaceDrops> = .None
+    pub show_streaks: bool = true
+    pub optics: RainOptics = RainOptics {
+        tint: [0.75f32, 0.87f32, 1.0f32],
+        glint: 7.5f32,
+        width: 1.85f32,
+        opacity: 0.62f32,
+        roughness: 0.09f32,
+    }
+    pub splash: f32 = 0.35f32
+    pub sleet: f32 = 0.0f32
+}
+
+pub fn RainConfig.default() -> RainConfig {
+    RainConfig {}
+}
+
+pub fn RainPreset.config(p: RainPreset) -> RainConfig {
+    let base = RainConfig { preset: p }
+    match p {
+        .SteadyRain | .Custom => base,
+        .LightDrizzle => RainConfig {
+            drops: 29000u32,
+            rate_mm_hr: 1.2f32,
+            min_mm: 0.5f32,
+            max_mm: 1.15f32,
+            shutter_angle: 135.0f32,
+            wind: [0.18f32, 0.6f32],
+            gust: 0.3f32,
+            optics: RainOptics { tint: [0.84f32, 0.93f32, 1.0f32], glint: 12.0f32, width: 2.3f32, opacity: 0.55f32, roughness: 0.16f32 },
+            splash: 0.06f32,
+            ..base
+        },
+        .HeavyDownpour => RainConfig {
+            drops: 100000u32,
+            rate_mm_hr: 42.0f32,
+            min_mm: 0.85f32,
+            max_mm: 4.5f32,
+            shutter_angle: 205.0f32,
+            wind: [1.3f32, 2.4f32],
+            gust: 1.25f32,
+            shear: 0.4f32,
+            optics: RainOptics { tint: [0.68f32, 0.82f32, 1.0f32], glint: 5.8f32, width: 1.8f32, opacity: 0.66f32, roughness: 0.07f32 },
+            splash: 0.78f32,
+            ..base
+        },
+        .WindStorm => RainConfig {
+            drops: 110000u32,
+            rate_mm_hr: 55.0f32,
+            max_mm: 4.0f32,
+            shutter_angle: 155.0f32,
+            wind: [-8.0f32, 5.0f32],
+            gust: 4.2f32,
+            shear: 0.85f32,
+            optics: RainOptics { tint: [0.72f32, 0.88f32, 0.95f32], glint: 8.0f32, width: 1.9f32, opacity: 0.64f32, roughness: 0.11f32 },
+            splash: 0.7f32,
+            ..base
+        },
+        .NeonNoir => RainConfig {
+            drops: 72000u32,
+            rate_mm_hr: 23.0f32,
+            min_mm: 0.8f32,
+            max_mm: 3.6f32,
+            shutter_angle: 245.0f32,
+            wind: [-1.8f32, 1.2f32],
+            optics: RainOptics { tint: [0.32f32, 0.64f32, 1.0f32], glint: 9.0f32, width: 2.1f32, opacity: 0.65f32, roughness: 0.045f32 },
+            splash: 0.53f32,
+            ..base
+        },
+        .BloodRain => RainConfig {
+            drops: 63000u32,
+            rate_mm_hr: 19.0f32,
+            min_mm: 1.35f32,
+            max_mm: 4.2f32,
+            shutter_angle: 145.0f32,
+            wind: [0.25f32, 0.9f32],
+            gust: 0.4f32,
+            optics: RainOptics { tint: [1.0f32, 0.035f32, 0.018f32], glint: 21.0f32, width: 2.65f32, opacity: 0.90f32, roughness: 0.15f32 },
+            splash: 0.26f32,
+            ..base
+        },
+        .FreezingSleet => RainConfig {
+            drops: 65000u32,
+            rate_mm_hr: 12.0f32,
+            min_mm: 0.75f32,
+            max_mm: 3.2f32,
+            shutter_angle: 120.0f32,
+            wind: [3.1f32, 2.2f32],
+            gust: 1.65f32,
+            optics: RainOptics { tint: [0.8f32, 0.92f32, 1.0f32], glint: 6.8f32, width: 2.1f32, opacity: 0.72f32, roughness: 0.32f32 },
+            splash: 0.18f32,
+            sleet: 0.78f32,
+            ..base
+        },
+        .TropicalMonsoon => RainConfig {
+            drops: 175000u32,
+            rate_mm_hr: 115.0f32,
+            min_mm: 1.0f32,
+            max_mm: 5.0f32,
+            shutter_angle: 220.0f32,
+            wind: [3.4f32, 4.8f32],
+            gust: 2.6f32,
+            shear: 0.6f32,
+            optics: RainOptics { tint: [0.77f32, 1.0f32, 0.92f32], glint: 5.0f32, width: 1.7f32, opacity: 0.63f32, roughness: 0.085f32 },
+            splash: 0.95f32,
+            ..base
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local vector, range and float-neighbour helpers
+// ---------------------------------------------------------------------------
+
+priv fn normalize3_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let l2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+    if l2 > 0.0f32 && std.f32.is_finite(l2) {
+        let inv = 1.0f32 / std.f32.sqrt(l2)
+        [v[0] * inv, v[1] * inv, v[2] * inv]
+    } else {
+        fallback
+    }
+}
+
+priv fn normalize3_unit(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let l2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+    if l2 > 1.0e-24f32 && std.f32.is_finite(l2) {
+        let inv = 1.0f32 / std.f32.sqrt(l2)
+        [v[0] * inv, v[1] * inv, v[2] * inv]
+    } else {
+        fallback
+    }
+}
+
+priv fn vec3_max_abs(v: [f32; 3]) -> f32 {
+    let m = std.f32.abs(v[0])
+    if std.f32.abs(v[1]) > m { m = std.f32.abs(v[1]) }
+    if std.f32.abs(v[2]) > m { m = std.f32.abs(v[2]) }
+    m
+}
+
+priv fn vec2_len(v: [f32; 2]) -> f32 {
+    std.f32.sqrt(v[0] * v[0] + v[1] * v[1])
+}
+
+priv fn vec2_min_element(v: [f32; 2]) -> f32 {
+    std.f32.min(v[0], v[1])
+}
+
+priv fn vec4_lerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+        a[3] + (b[3] - a[3]) * t,
+    ]
+}
+
+priv fn f32_next_up(x: f32) -> f32 {
+    if x == 0.0f32 {
+        return std.f32.from_bits(1u32)
+    }
+    if x > 0.0f32 {
+        return std.f32.from_bits(x.to_bits() + 1u32)
+    }
+    std.f32.from_bits(x.to_bits() - 1u32)
+}
+
+priv fn f32_next_down(x: f32) -> f32 {
+    if x == 0.0f32 {
+        return std.f32.from_bits(0x80000001u32)
+    }
+    if x > 0.0f32 {
+        return std.f32.from_bits(x.to_bits() - 1u32)
+    }
+    std.f32.from_bits(x.to_bits() + 1u32)
+}
+
+priv fn to_radians_f32(deg: f32) -> f32 {
+    deg * (ba_fluid_gpu.PI_F32 / 180.0f32)
+}
+
+priv fn f32_range(x: f32, lo: f32, hi: f32) -> bool {
+    x >= lo && x <= hi
+}
+
+priv fn f32_abs_le(arr: [f32], limit: f32) -> bool {
+    let i: u64 = 0u64
+    while i < arr.len() {
+        if !(std.f32.abs(arr[i]) <= limit) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn f32_bounded(arr: [f32]) -> bool {
+    f32_abs_le(arr, 1.0e4f32)
+}
+
+priv fn f32_finite_slice(arr: [f32]) -> bool {
+    let i: u64 = 0u64
+    while i < arr.len() {
+        if !std.f32.is_finite(arr[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn orthonormal3(a: [f32; 3], b: [f32; 3]) -> bool {
+    let la2 = a[0] * a[0] + a[1] * a[1] + a[2] * a[2]
+    let lb2 = b[0] * b[0] + b[1] * b[1] + b[2] * b[2]
+    let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    std.f32.abs(la2 - 1.0f32) <= 1.0e-4f32
+        && std.f32.abs(lb2 - 1.0f32) <= 1.0e-4f32
+        && std.f32.abs(dot) <= 1.0e-4f32
+}
+
+priv fn require(ok: bool, why: str) fails { ba_fluid_gpu.FluidError } {
+    if ok {
+        return
+    }
+    fail ba_fluid_gpu.err_config("rain.$why")
+}
+
+// ---------------------------------------------------------------------------
+// Puddle basin parameters, shoreline distance and derived water configuration
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct PuddleBasinParams {
+    priv dims: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    priv grid: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    priv shore: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+priv fn puddle_basin_params(p: Puddle) -> PuddleBasinParams {
+    let n = ba_fluid_gpu.clamp_u32(p.resolution, 32u32, 1024u32)
+    let reach0 = p.radius[0] * (1.0f32 + p.shape_noise) + p.wet_rim_m
+    let reach1 = p.radius[1] * (1.0f32 + p.shape_noise) + p.wet_rim_m
+    let denom = (n - 2u32).to_f32()
+    let pitch0 = 2.0f32 * reach0 / denom
+    let pitch1 = 2.0f32 * reach1 / denom
+    let origin0 = p.center[0] - (0.5f32 * n.to_f32()) * pitch0
+    let origin1 = p.center[1] - (0.5f32 * n.to_f32()) * pitch1
+    let depth = p.depth_mm * 0.001f32
+    let bank = std.f32.max(
+        0.05f32 * vec2_min_element(p.radius),
+        2.5f32 * vec2_min_element([pitch0, pitch1]),
+    )
+    let collar = std.f32.max(p.road_z + 0.00008f32, f32_next_up(p.road_z))
+    let lift = std.f32.min(0.48f32 * depth, 0.0006f32)
+    let cells = n * n
+    PuddleBasinParams {
+        dims: [n, n, ba_fluid_gpu.div_ceil_u32(cells, 128u32), 0u32],
+        grid: [origin0, origin1, pitch0, pitch1],
+        shore: [depth, bank, collar, lift],
+    }
+}
+
+priv fn puddle_distance(offset: [f32; 2], radius: [f32; 2], noise: f32) -> f32 {
+    let q = [offset[0] / radius[0], offset[1] / radius[1]]
+    let rho = vec2_len(q)
+    if rho < 0.5f32 {
+        return (1.0f32 - rho) * vec2_min_element(radius)
+    }
+    let theta = std.f32.atan2(q[1], q[0])
+    let edge = 1.0f32
+    let derivative = 0.0f32
+    let freqs: [f32; 6] = [2.0f32, 3.0f32, 5.0f32, 9.0f32, 16.0f32, 29.0f32]
+    let amps: [f32; 6] = [0.25f32, 0.28f32, 0.18f32, 0.14f32, 0.09f32, 0.06f32]
+    let phases: [f32; 6] = [0.7f32, -1.9f32, 2.5f32, 0.3f32, -2.1f32, 1.4f32]
+    let k: u64 = 0u64
+    while k < 6u64 {
+        let angle = freqs[k] * theta + phases[k]
+        let s = std.f32.sin(angle)
+        let c = std.f32.cos(angle)
+        edge += noise * amps[k] * s
+        derivative += noise * freqs[k] * amps[k] * c
+        k += 1u64
+    }
+    let dir = [q[0] / rho, q[1] / rho]
+    let perp = [-dir[1], dir[0]]
+    let fac = derivative / rho
+    let grad = [
+        (dir[0] - perp[0] * fac) / radius[0],
+        (dir[1] - perp[1] * fac) / radius[1],
+    ]
+    (edge - rho) / vec2_len(grad)
+}
+
+pub fn Puddle.surface_z(p: Puddle) -> f32 {
+    let params = puddle_basin_params(p)
+    params.shore[2] + params.shore[3]
+}
+
+pub fn Puddle.water_config(p: Puddle) -> ShallowWaterConfig {
+    let params = puddle_basin_params(p)
+    let n = params.dims[0]
+    let ox = params.grid[0]
+    let oy = params.grid[1]
+    let dx = params.grid[2]
+    let dy = params.grid[3]
+    let depth = params.shore[0]
+    let bank = params.shore[1]
+    let collar = params.shore[2]
+    let lift = params.shore[3]
+    let pitch = [dx, dy]
+    let radius = p.radius
+    let count = n.to_u64() * n.to_u64()
+    let bed = Vec.with_capacity<f32>(count)
+    let y: u64 = 0u64
+    while y < n.to_u64() {
+        let x: u64 = 0u64
+        while x < n.to_u64() {
+            let fx = x.to_f32() - 0.5f32 * (n - 1u32).to_f32()
+            let fy = y.to_f32() - 0.5f32 * (n - 1u32).to_f32()
+            let offset = [fx * pitch[0], fy * pitch[1]]
+            let d = puddle_distance(offset, radius, p.shape_noise)
+            bed.push(depth * std.f32.max(1.0f32 - d / bank, 0.0f32))
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let blood = p.preset == PuddlePreset.BloodPool
+    let sheet = CapillaryConfig {
+        depth_m: depth,
+        damping_s: if blood { 4.5f32 } else { 2.4f32 },
+        density_kg_m3: if blood { 1060.0f32 } else { 1000.0f32 },
+        sigma_n_m: if blood { 0.058f32 } else { 0.072f32 },
+        viscosity: if blood { 0.0045f32 } else { 0.001f32 },
+        yield_pa: 0.0f32,
+        ..CapillaryConfig.default()
+    }
+    ShallowWaterConfig {
+        resolution: [n, n],
+        origin_xy: [ox, oy],
+        size_xy: [pitch[0] * n.to_f32(), pitch[1] * n.to_f32()],
+        surface_z: collar + lift,
+        base_depth_m: depth,
+        bed: move bed,
+        capillary: .Some(move sheet),
+        transport: .Some(.Pinned),
+        sponge_border: false,
+        substeps_per_frame: 1u32,
+        ..ShallowWaterConfig.default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Receiver validation
+// ---------------------------------------------------------------------------
+
+pub fn Puddle.validate(p: Puddle) fails { ba_fluid_gpu.FluidError } {
+    require(
+        f32_range(p.shape_noise, 0.0f32, 0.3f32)
+            && f32_range(p.depth_mm, 1.0f32, 30.0f32)
+            && f32_range(p.wet_rim_m, 0.0f32, 2.0f32),
+        "puddle needs shape_noise 0..=0.3, depth_mm 1..=30 and wet_rim_m 0..=2",
+    )?
+    let axes_ok = f32_bounded([p.road_z])
+    let k: u64 = 0u64
+    while k < 2u64 && axes_ok {
+        let center = p.center[k]
+        let radius = p.radius[k]
+        let reach = radius * (1.0f32 + p.shape_noise) + p.wet_rim_m
+        if !(radius >= 0.01f32 && reach <= 250.0f32 && std.f32.abs(center) + reach <= 1.0e4f32) {
+            axes_ok = false
+        }
+        k += 1u64
+    }
+    require(
+        axes_ok,
+        "puddle needs radii of at least 0.01 m, spans up to 500 m and coordinates within +-10000 m",
+    )?
+    require(
+        p.resolution >= 32u32 && p.resolution <= 1024u32,
+        "puddle.resolution must be in 32..=1024",
+    )?
+    require(
+        p.preroll_frames >= 1u32 && (p.loop_frames == 0u32 || p.loop_frames >= 8u32),
+        "puddle needs preroll_frames >= 1 and loop_frames 0 or >= 8",
+    )?
+}
+
+pub fn SurfaceChart.validate(c: SurfaceChart) fails { ba_fluid_gpu.FluidError } {
+    let nx = c.resolution[0].to_u64()
+    let ny = c.resolution[1].to_u64()
+    let product = nx * ny
+    require(
+        nx >= 2u64 && ny >= 2u64 && nx <= 16777216u64 && ny <= 16777216u64
+            && product == c.points.len(),
+        "surface_drops.chart needs at least 2 samples per axis and exactly nx x ny points",
+    )?
+    let triangles = 2u64
+    if nx == 0u64 || ny == 0u64 {
+        triangles = 0u64
+    } else {
+        let a = nx - 1u64
+        let b = ny - 1u64
+        if a > 18446744073709551615u64 / 2u64 || b > 18446744073709551615u64 / (2u64 * a) {
+            fail ba_fluid_gpu.err_config("rain.surface_drops.chart triangle count overflows u64")
+        }
+        triangles = 2u64 * a * b
+    }
+    let nodes = if triangles <= 1u64 { 0u64 } else { (triangles * 2u64) - 1u64 }
+    let end = 1u64 + (nodes * 5u64)
+    require(
+        end <= 16777216u64,
+        "surface_drops.chart indices exceed f32-exact addressing",
+    )?
+    let bi: u64 = 0u64
+    while bi < c.points.len() {
+        let p = c.points[bi]
+        if !f32_bounded([p[0], p[1], p[2]]) {
+            fail ba_fluid_gpu.err_config("rain.surface_drops.chart points must be within +-10000 m")
+        }
+        bi += 1u64
+    }
+
+    let above = Vec.filled<Option<[f32; 3]>>(nx - 1u64, Option<[f32; 3]>.None)
+    let y: u64 = 0u64
+    while y + 1u64 < ny {
+        let left: Option<[f32; 3]> = .None
+        let x: u64 = 0u64
+        while x + 1u64 < nx {
+            let i = x + y * nx
+            let a = c.points[i]
+            let b = c.points[i + 1u64]
+            let cc = c.points[i + nx]
+            let d = c.points[i + nx + 1u64]
+            let lower = chart_normal(
+                [b[0] - a[0], b[1] - a[1], b[2] - a[2]],
+                [d[0] - b[0], d[1] - b[1], d[2] - b[2]],
+            )?
+            let upper = chart_normal(
+                [d[0] - cc[0], d[1] - cc[1], d[2] - cc[2]],
+                [cc[0] - a[0], cc[1] - a[1], cc[2] - a[2]],
+            )?
+            let ok = dot3(lower, upper) > 0.0f32
+            if left is .Some(lv) {
+                if !(dot3(upper, lv) > 0.0f32) { ok = false }
+            }
+            if above[x] is .Some(belowv) {
+                if !(dot3(lower, belowv) > 0.0f32) { ok = false }
+            }
+            require(ok, "surface_drops.chart triangles must have consistent orientation")?
+            left = .Some(lower)
+            above[x] = .Some(upper)
+            x += 1u64
+        }
+        y += 1u64
+    }
+}
+
+priv fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn chart_normal(u: [f32; 3], v: [f32; 3]) -> [f32; 3] fails { ba_fluid_gpu.FluidError } {
+    let n = ba_fluid_gpu.v3_cross(u, v)
+    let uu = dot3(u, u)
+    let vv = dot3(v, v)
+    let nn = dot3(n, n)
+    require(
+        uu >= 1.0e-12f32 && vv >= 1.0e-12f32 && nn > 1.0e-8f32 * uu * vv,
+        "surface_drops.chart contains a collapsed or nearly collinear triangle",
+    )?
+    let l = std.f32.sqrt(nn)
+    [n[0] / l, n[1] / l, n[2] / l]
+}
+
+pub fn SurfaceDrops.normal(d: SurfaceDrops) -> [f32; 3] {
+    let n = ba_fluid_gpu.v3_cross(d.tangent_u, d.tangent_v)
+    normalize3_or(n, [0.0f32, 0.0f32, 0.0f32])
+}
+
+pub fn SurfaceDrops.angle_rad(d: SurfaceDrops) -> f32 {
+    to_radians_f32(d.angle_deg)
+}
+
+priv fn cap_vertices_ok(sides: u32) -> bool {
+    if sides == 0u32 { return true }
+    let s = sides.to_u64()
+    let rings = ((s + 3u64) / 4u64) + 1u64
+    let v = s * rings + 2u64
+    v + 50u64 <= 4294967295u64
+}
+
+priv fn cap_triangles_ok(sides: u32) -> bool {
+    if sides == 0u32 { return true }
+    let s = sides.to_u64()
+    let t = s * ((s + 3u64) / 4u64) * 2u64
+    t + 72u64 <= 4294967295u64
+}
+
+pub fn SurfaceDrops.validate(d: SurfaceDrops) fails { ba_fluid_gpu.FluidError } {
+    require(
+        d.count >= 1u32 && d.sliding <= d.count && d.count <= 1073741824u32,
+        "surface_drops needs count >= 1, sliding <= count and a u32-addressable hash table",
+    )?
+    require(
+        f32_range(d.min_mm, 0.03f32, 6.0f32) && d.max_mm >= d.min_mm && d.max_mm <= 6.0f32,
+        "surface_drops footprint radii must satisfy 0.03 <= min_mm <= max_mm <= 6",
+    )?
+    require(
+        d.receding_deg >= 10.0f32 && d.receding_deg <= d.angle_deg
+            && d.angle_deg <= d.advancing_deg && d.advancing_deg <= 89.0f32,
+        "surface_drops needs 10 <= receding_deg <= angle_deg <= advancing_deg <= 89",
+    )?
+    require(
+        f32_range(d.density, 1.0f32, 10000.0f32)
+            && f32_range(d.tension, 1.0e-6f32, 2.0f32)
+            && f32_range(d.viscosity, 1.0e-6f32, 1000.0f32)
+            && f32_range(d.wind_gain, 0.0f32, 10.0f32),
+        "surface_drops needs density 1..=10000, tension 1e-6..=2, viscosity 1e-6..=1000 and wind_gain 0..=10",
+    )?
+    require(
+        f32_range(d.roughness, 0.001f32, 0.5f32) && f32_range(d.mist, 0.0f32, 1.0f32),
+        "surface_drops needs roughness 0.001..=0.5 and mist 0..=1",
+    )?
+    require(
+        d.subdivisions >= 8u32 && cap_vertices_ok(d.subdivisions) && cap_triangles_ok(d.subdivisions),
+        "surface_drops needs subdivisions >= 8 whose lens layout fits u32 addressing",
+    )?
+    validate_surface_drops_geometry(d)?
+    if d.weather is .Some(weather) {
+        SurfaceWeather.validate(weather, d.chart)?
+    }
+    match d.caustic_light {
+        .Some(name) => validate_caustic_name(name, "surface_drops caustic object names must be nonempty, NUL-free and at most 255 bytes")?,
+        .None => {}
+    }
+    match d.caustic_receiver {
+        .Some(name) => validate_caustic_name(name, "surface_drops caustic object names must be nonempty, NUL-free and at most 255 bytes")?,
+        .None => {}
+    }
+}
+
+priv fn validate_caustic_name(name: str, msg: str) fails { ba_fluid_gpu.FluidError } {
+    let trimmed = name.trim()
+    let bytes: [u8] = name
+    let has_nul = std.bytes.find_byte(bytes, 0u64, bytes.len(), 0u8) < bytes.len()
+    require(
+        !trimmed.is_empty() && name.len() <= 255u64 && !has_nul,
+        msg,
+    )?
+}
+
+priv fn validate_surface_drops_geometry(d: SurfaceDrops) fails { ba_fluid_gpu.FluidError } {
+    require(
+        f32_bounded(d.origin)
+            && orthonormal3(d.tangent_u, d.tangent_v)
+            && f32_range(d.width_m, 0.001f32, 500.0f32)
+            && f32_range(d.height_m, 0.001f32, 500.0f32),
+        "surface_drops needs a bounded origin, orthonormal tangents and dimensions 0.001..=500 m",
+    )?
+    require(
+        f32_range(d.curvature, -3.0f32, 3.0f32),
+        "surface_drops.curvature must be in -3..=3 radians",
+    )?
+    match d.chart {
+        .Some(chart) => {
+            require(d.curvature == 0.0f32, "surface_drops.chart conflicts with curvature")?
+            SurfaceChart.validate(chart)?
+            return
+        }
+        .None => {}
+    }
+    let origin = d.origin
+    let top = [
+        origin[0] + d.tangent_v[0] * d.height_m,
+        origin[1] + d.tangent_v[1] * d.height_m,
+        origin[2] + d.tangent_v[2] * d.height_m,
+    ]
+    let uu = [
+        d.tangent_u[0] * d.width_m,
+        d.tangent_u[1] * d.width_m,
+        d.tangent_u[2] * d.width_m,
+    ]
+    let valid = false
+    if d.curvature == 0.0f32 {
+        let p0 = top
+        let p1 = [origin[0] + uu[0], origin[1] + uu[1], origin[2] + uu[2]]
+        let p2 = [top[0] + uu[0], top[1] + uu[1], top[2] + uu[2]]
+        valid = f32_bounded(p0) && f32_bounded(p1) && f32_bounded(p2)
+    } else {
+        let ratio = d.width_m / d.curvature
+        let m = vec3_max_abs(origin)
+        let mt = vec3_max_abs(top)
+        if mt > m { m = mt }
+        valid = std.f32.is_finite(ratio) && m + d.width_m <= 1.0e4f32
+    }
+    require(valid, "surface_drops geometry must be finite and within +-10000 m")?
+}
+
+pub fn SurfaceDrops.validate_domain(d: SurfaceDrops, lo: [f32; 3], hi: [f32; 3]) fails { ba_fluid_gpu.FluidError } {
+    let msg = "surface_drops extends outside rain; expand domain_min and domain_max"
+    match d.chart {
+        .Some(chart) => {
+            let i: u64 = 0u64
+            while i < chart.points.len() {
+                if !point_inside3(chart.points[i], lo, hi) {
+                    fail ba_fluid_gpu.err_config("rain.$msg")
+                }
+                i += 1u64
+            }
+            return
+        }
+        .None => {}
+    }
+    let origin = d.origin
+    let u = normalize3_unit(d.tangent_u, [0.0f32, 0.0f32, 0.0f32])
+    let v0 = normalize3_unit(d.tangent_v, [0.0f32, 0.0f32, 0.0f32])
+    let v = [v0[0] * d.height_m, v0[1] * d.height_m, v0[2] * d.height_m]
+    require(edge_inside(origin, v, lo, hi), msg)?
+    if d.curvature == 0.0f32 {
+        let corner = [
+            origin[0] + u[0] * d.width_m,
+            origin[1] + u[1] * d.width_m,
+            origin[2] + u[2] * d.width_m,
+        ]
+        require(edge_inside(corner, v, lo, hi), msg)?
+        return
+    }
+    let n = SurfaceDrops.normal(d)
+    require(edge_inside(surface_arc(d, origin, u, n, d.curvature), v, lo, hi), msg)?
+    let axis: u64 = 0u64
+    while axis < 3u64 {
+        let turn = std.f32.atan2(-u[axis], n[axis])
+        let ts: [f32; 3] = [turn, turn - ba_fluid_gpu.PI_F32, turn + ba_fluid_gpu.PI_F32]
+        let k: u64 = 0u64
+        while k < 3u64 {
+            let t = ts[k]
+            let frac = t / d.curvature
+            if frac >= 0.0f32 && frac < 1.0f32 {
+                require(edge_inside(surface_arc(d, origin, u, n, t), v, lo, hi), msg)?
+            }
+            k += 1u64
+        }
+        axis += 1u64
+    }
+}
+
+priv fn surface_arc(d: SurfaceDrops, origin: [f32; 3], u: [f32; 3], n: [f32; 3], angle: f32) -> [f32; 3] {
+    let s = std.f32.sin(angle * 0.5f32)
+    let c = std.f32.cos(angle * 0.5f32)
+    let fac = (d.width_m / d.curvature) * (2.0f32 * s)
+    [
+        origin[0] + fac * (u[0] * c + n[0] * s),
+        origin[1] + fac * (u[1] * c + n[1] * s),
+        origin[2] + fac * (u[2] * c + n[2] * s),
+    ]
+}
+
+priv fn point_inside3(p: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> bool {
+    p[0] >= lo[0] && p[1] >= lo[1] && p[2] >= lo[2]
+        && p[0] <= hi[0] && p[1] <= hi[1] && p[2] <= hi[2]
+}
+
+priv fn edge_inside(p: [f32; 3], v: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> bool {
+    let q = [p[0] + v[0], p[1] + v[1], p[2] + v[2]]
+    point_inside3(p, lo, hi) && point_inside3(q, lo, hi)
+}
+
+pub fn Wiper.validate(w: Wiper) fails { ba_fluid_gpu.FluidError } {
+    let inner = w.radius_m[0]
+    let outer = w.radius_m[1]
+    let sweep = std.f32.abs(w.angles_deg[0] - w.angles_deg[1])
+    require(
+        f32_bounded([w.pivot_m[0], w.pivot_m[1]])
+            && inner >= 0.0f32 && inner < outer && outer <= 1000.0f32
+            && f32_bounded([w.angles_deg[0], w.angles_deg[1]])
+            && sweep > 0.0f32 && sweep <= 180.0f32
+            && f32_range(w.start_s, 0.0f32, 100000.0f32)
+            && f32_range(w.duration_s, 0.01f32, 3600.0f32),
+        "wiper needs a bounded pivot, increasing nonnegative radii, a 0..180 degree stroke, start_s >= 0 and duration_s 0.01..=3600",
+    )?
+}
+
+pub fn Wiper.angle(w: Wiper, seconds: f64) -> f32 {
+    let t = ba_fluid_gpu.clamp_f64(
+        (seconds - w.start_s.to_f64()) / w.duration_s.to_f64(),
+        0.0f64,
+        1.0f64,
+    ).to_f32()
+    let a = w.angles_deg[0]
+    let b = w.angles_deg[1]
+    to_radians_f32(a + (b - a) * (t * t * (3.0f32 - 2.0f32 * t)))
+}
+
+pub fn SurfaceWeather.dew_point_c(w: SurfaceWeather) -> f32 {
+    let gamma = std.f32.ln(w.humidity) + 17.62f32 * w.air_c / (243.12f32 + w.air_c)
+    243.12f32 * gamma / (17.62f32 - gamma)
+}
+
+pub fn SurfaceWeather.validate(w: SurfaceWeather, chart: Option<SurfaceChart>) fails { ba_fluid_gpu.FluidError } {
+    require(
+        f32_bounded([w.surface_velocity[0], w.surface_velocity[1], w.surface_velocity[2]])
+            && f32_bounded([w.surface_acceleration[0], w.surface_acceleration[1], w.surface_acceleration[2]])
+            && std.f32.abs(w.wind_z) <= 50.0f32
+            && f32_range(w.impact_transfer, 0.0f32, 1.0f32),
+        "weather requires velocity and acceleration within +-100, wind_z within +-50 and impact_transfer 0..=1",
+    )?
+    require(
+        f32_range(w.humidity, 0.001f32, 1.0f32)
+            && f32_range(w.air_c, -45.0f32, 60.0f32)
+            && f32_range(w.glass_c, -60.0f32, 100.0f32)
+            && f32_range(w.edge_cooling_c, 0.0f32, 50.0f32)
+            && f32_range(w.refog_time_s, 0.01f32, 3600.0f32)
+            && f32_range(w.dry_time_s, 0.01f32, 3600.0f32),
+        "weather needs humidity 0.001..=1, air_c -45..=60, glass_c -60..=100, edge_cooling_c 0..=50 and recovery times 0.01..=3600 s",
+    )?
+    let res_prod_ok = w.resolution[0].to_u64() * w.resolution[1].to_u64() <= 4294967295u64
+    require(
+        w.condensation <= 100000u32
+            && res_prod_ok
+            && f32_range(w.albedo[0], 0.0f32, 1.0f32)
+            && f32_range(w.albedo[1], 0.0f32, 1.0f32)
+            && f32_range(w.albedo[2], 0.0f32, 1.0f32)
+            && w.resolution[0] >= 16u32 && w.resolution[1] >= 16u32,
+        "weather needs up to 100000 condensation sites, albedo 0..=1 and a u32-addressable resolution >= 16 per axis",
+    )?
+    require(
+        f32_range(w.pixel_size_m, 0.0f32, 0.01f32),
+        "weather.pixel_size_m must be within 0..=0.01 metres",
+    )?
+    match chart {
+        .Some(c) => {
+            let ok = true
+            let k: u64 = 0u64
+            while k < 2u64 {
+                let pane = w.resolution[k]
+                let grid = c.resolution[k]
+                if grid < 2u32 || pane < 1u32 || ((pane - 1u32) % (grid - 1u32)) != 0u32 {
+                    ok = false
+                }
+                k += 1u64
+            }
+            require(ok, "each weather pane interval count must be a multiple of the corresponding chart interval count")?
+        }
+        .None => {}
+    }
+    match w.wiper {
+        .Some(wiper) => Wiper.validate(wiper)?,
+        .None => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capillary / shallow-water / thin-film validation
+// ---------------------------------------------------------------------------
+
+priv fn cap_issue(cond: bool, msg: str, mut errors: Vec<str>) {
+    if !cond {
+        errors.push(msg.clone())
+    }
+}
+
+pub fn CapillaryConfig.issues(c: CapillaryConfig, res: [u32; 2]) -> Vec<str> {
+    let errors = Vec.new<str>()
+    let cells = res[0].to_u64() * res[1].to_u64()
+    cap_issue(res[0] > 0u32 && res[1] > 0u32 && cells <= 4294967295u64, "capillary.resolution must be nonzero and fit u32 cell addressing", mut errors)
+    cap_issue(
+        c.bed.is_empty() || (c.bed.len() == cells && f32_finite_slice(c.bed.view_of())),
+        "capillary.bed needs one finite height per cell",
+        mut errors,
+    )
+    match c.pool {
+        .Some(p) => {
+            let fin = std.f32.is_finite(p.center[0]) && std.f32.is_finite(p.center[1])
+            cap_issue(fin, "capillary.pool.center must be finite", mut errors)
+            cap_issue(
+                f32_range(p.radii[0], 0.0001f32, 1000.0f32) && f32_range(p.radii[1], 0.0001f32, 1000.0f32),
+                "capillary.pool.radii must be in 0.0001..=1000 m",
+                mut errors,
+            )
+            match p.depth_m {
+                .Some(h) => cap_issue(std.f32.is_finite(h) && h >= 0.0f32, "capillary.pool.depth_m must be finite and nonnegative", mut errors),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match c.grout {
+        .Some(g) => {
+            cap_issue(
+                std.f32.is_finite(g.spacing[0]) && std.f32.is_finite(g.spacing[1])
+                    && g.spacing[0] > g.width_m && g.spacing[1] > g.width_m,
+                "capillary.grout.spacing must exceed width",
+                mut errors,
+            )
+            cap_issue(
+                std.f32.is_finite(g.offset[0]) && std.f32.is_finite(g.offset[1]),
+                "capillary.grout.offset must be finite",
+                mut errors,
+            )
+            cap_issue(f32_range(g.width_m, 0.0001f32, 1.0f32), "capillary.grout.width_m must be in 0.0001..=1", mut errors)
+            cap_issue(f32_range(g.depth_m, 0.0f32, 0.25f32), "capillary.grout.depth_m must be in 0..=0.25", mut errors)
+        }
+        .None => {}
+    }
+    let last = 0u32
+    let di: u64 = 0u64
+    while di < c.drops.len() {
+        let drop = c.drops[di]
+        let ok_frame = drop.frame > 0u32 && drop.frame >= last
+        if !ok_frame {
+            errors.push("capillary.drops[$di].frame must be positive and nondecreasing")
+        }
+        cap_issue(
+            std.f32.is_finite(drop.center[0]) && std.f32.is_finite(drop.center[1]),
+            "capillary.drops[$di].center must be finite",
+            mut errors,
+        )
+        cap_issue(
+            f32_range(drop.radius_m, 0.0001f32, 10.0f32),
+            "capillary.drops[$di].radius_m must be in 0.0001..=10",
+            mut errors,
+        )
+        cap_issue(
+            std.f32.abs(drop.impulse_m_s) <= 5.0f32,
+            "capillary.drops[$di].impulse_m_s must be in -5..=5",
+            mut errors,
+        )
+        cap_issue(
+            f32_range(drop.volume_ml, 0.0f32, 10000.0f32),
+            "capillary.drops[$di].volume_ml must be in 0..=10000",
+            mut errors,
+        )
+        last = drop.frame
+        di += 1u64
+    }
+    match c.rain {
+        .Some(r) => {
+            match r.total_depth_mm {
+                .Some(total_mm) => {
+                    cap_issue(r.rate_mm_hr == 0.0f32, "capillary.rain.total_depth_mm conflicts with rate_mm_hr", mut errors)
+                    cap_issue(std.f32.is_finite(total_mm) && total_mm > 0.0f32 && total_mm <= 5000.0f32, "capillary.rain.total_depth_mm must be in (0, 5000] mm", mut errors)
+                }
+                .None => {
+                    cap_issue(std.f32.is_finite(r.rate_mm_hr) && r.rate_mm_hr > 0.0f32, "capillary.rain.rate_mm_hr must be finite and positive", mut errors)
+                }
+            }
+            cap_issue(f32_range(r.drop_radius_m, 0.00001f32, 10.0f32), "capillary.rain.drop_radius_m must be in 0.00001..=10", mut errors)
+            cap_issue(r.start_frame > 0u32, "capillary.rain.start_frame must be positive", mut errors)
+            cap_issue(r.end_frame >= r.start_frame, "capillary.rain.end_frame precedes start_frame", mut errors)
+        }
+        .None => {}
+    }
+    match c.local_depth_m {
+        .Some(h) => cap_issue(std.f32.is_finite(h) && h >= 0.0f32, "capillary.local_depth_m must be finite and nonnegative", mut errors),
+        .None => {}
+    }
+    let names: [str; 7] = ["sigma_n_m", "density_kg_m3", "depth_m", "damping_s", "viscosity", "yield_pa", "wake_gain"]
+    let vals: [f32; 7] = [c.sigma_n_m, c.density_kg_m3, c.depth_m, c.damping_s, c.viscosity, c.yield_pa, c.wake_gain]
+    let los: [f32; 7] = [0.0f32, 1.0f32, 0.00001f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let his: [f32; 7] = [2.0f32, 10000.0f32, 0.1f32, 1000.0f32, 1000.0f32, 10000.0f32, 100.0f32]
+    let k: u64 = 0u64
+    while k < 7u64 {
+        if !f32_range(vals[k], los[k], his[k]) {
+            let msg = "capillary.${names[k]} must be in ${los[k]}..=${his[k]}"
+            errors.push(msg)
+        }
+        k += 1u64
+    }
+    errors
+}
+
+pub fn CapillaryConfig.validate(c: CapillaryConfig, res: [u32; 2]) fails { ba_fluid_gpu.FluidError } {
+    let errors = CapillaryConfig.issues(c, res)
+    if !errors.is_empty() {
+        let msg = join_errors(errors)
+        fail ba_fluid_gpu.err_config(msg)
+    }
+}
+
+priv fn join_errors(errors: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < errors.len() {
+        if i > 0u64 { out.push("; ") }
+        out.push(errors[i])
+        i += 1u64
+    }
+    out
+}
+
+pub fn CapillaryConfig.head_filled_pool(c: CapillaryConfig, layer_bed: [f32]) -> bool {
+    let has_bed = !c.bed.is_empty() || !layer_bed.is_empty()
+    let has_pool_depth = match c.pool {
+        .Some(p) => p.depth_m is .Some(_),
+        .None => false,
+    }
+    c.pool is .Some(_) && has_bed && !has_pool_depth && CapillaryConfig.local_fill(c, has_bed) is .None
+}
+
+priv fn CapillaryConfig.local_fill(c: CapillaryConfig, has_bed: bool) -> Option<f32> {
+    match c.local_depth_m {
+        .Some(h) => return .Some(h),
+        .None => {}
+    }
+    let default_depth = 0.0018f32
+    if c.pool is .Some(_) && has_bed && c.depth_m != default_depth {
+        return .Some(c.depth_m)
+    }
+    .None
+}
+
+pub fn CapillaryConfig.fill(c: CapillaryConfig, p: [f32; 2], head: f32, bed: f32) -> f32 {
+    let wet = 1.0f32
+    match c.pool {
+        .Some(pool) => {
+            let dx = (p[0] - pool.center[0]) / pool.radii[0]
+            let dy = (p[1] - pool.center[1]) / pool.radii[1]
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            let a = ba_fluid_gpu.clamp_f32((1.0f32 - d) / 0.09f32, 0.0f32, 1.0f32)
+            wet = a * a * (3.0f32 - 2.0f32 * a)
+        }
+        .None => {}
+    }
+    match c.pool {
+        .Some(pool) => {
+            match pool.depth_m {
+                .Some(pool_depth) => {
+                    let base = match c.local_depth_m {
+                        .Some(v) => v,
+                        .None => 0.0f32,
+                    }
+                    return base + wet * pool_depth
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let local = match CapillaryConfig.local_fill(c, !c.bed.is_empty()) {
+        .Some(v) => v,
+        .None => std.f32.max(head - bed, 0.0f32),
+    }
+    wet * local
+}
+
+pub fn CapillaryConfig.bed_z(c: CapillaryConfig, p: [f32; 2], i: u64) -> f32 {
+    let z = 0.0f32
+    if i < c.bed.len() { z = c.bed[i] }
+    match c.grout {
+        .Some(g) => {
+            let qx = (p[0] - g.offset[0]) / g.spacing[0]
+            let qy = (p[1] - g.offset[1]) / g.spacing[1]
+            let rx = (qx - std.f32.round(qx)) * g.spacing[0]
+            let ry = (qy - std.f32.round(qy)) * g.spacing[1]
+            let dist = std.f32.min(std.f32.abs(rx), std.f32.abs(ry))
+            let t = ba_fluid_gpu.clamp_f32(2.0f32 * dist / g.width_m, 0.0f32, 1.0f32)
+            z -= g.depth_m * (1.0f32 - t * t * (3.0f32 - 2.0f32 * t))
+        }
+        .None => {}
+    }
+    z
+}
+
+pub fn ShallowWaterConfig.issues(w: ShallowWaterConfig) -> Vec<str> {
+    let errors = Vec.new<str>()
+    let k: u64 = 0u64
+    while k < 2u64 {
+        if w.resolution[k] < 8u32 {
+            errors.push("shallow_water.resolution[$k] must be at least 8")
+        }
+        if !(std.f32.is_finite(w.size_xy[k]) && w.size_xy[k] > 1.0e-3f32) {
+            errors.push("shallow_water.size_xy[$k] must exceed 1e-3")
+        }
+        if !std.f32.is_finite(w.origin_xy[k]) {
+            errors.push("shallow_water.origin_xy[$k] must be finite")
+        }
+        k += 1u64
+    }
+    match w.manning_n {
+        .Some(n) => cap_issue(f32_range(n, 0.0f32, 1.0f32), "shallow_water.manning_n must be in 0..=1", mut errors),
+        .None => {}
+    }
+    cap_issue(std.f32.is_finite(w.surface_z), "shallow_water.surface_z must be finite", mut errors)
+    cap_issue(f32_range(w.drag_rate, 0.0f32, 10000.0f32), "shallow_water.drag_rate must be in 0..=10000", mut errors)
+    cap_issue(std.f32.is_finite(w.sponge_strength) && w.sponge_strength >= 0.0f32, "shallow_water.sponge_strength must be finite and nonnegative", mut errors)
+    cap_issue(std.f32.is_finite(w.base_depth_m) && w.base_depth_m >= 0.0f32, "shallow_water.base_depth_m must be finite and nonnegative", mut errors)
+    cap_issue(std.f32.is_finite(w.gravity) && w.gravity > 0.0f32, "shallow_water.gravity must be positive", mut errors)
+    cap_issue(w.substeps_per_frame >= 1u32, "shallow_water.substeps_per_frame must be >= 1", mut errors)
+    let cells = w.resolution[0].to_u64() * w.resolution[1].to_u64()
+    cap_issue(
+        w.bed.is_empty() || (w.bed.len() == cells && f32_finite_slice(w.bed.view_of())),
+        "shallow_water.bed needs one finite height per cell",
+        mut errors,
+    )
+    let si: u64 = 0u64
+    while si < w.sinks.len() {
+        let sink = w.sinks[si]
+        cap_issue(std.f32.is_finite(sink.center[0]) && std.f32.is_finite(sink.center[1]), "shallow_water.sinks[$si].center must be finite", mut errors)
+        cap_issue(f32_range(sink.radius_m, 0.0001f32, 1000.0f32), "shallow_water.sinks[$si].radius_m must be in 0.0001..=1000 m", mut errors)
+        match sink.rate_m_s {
+            .Some(r) => cap_issue(std.f32.is_finite(r) && r > 0.0f32 && r <= 1000.0f32, "shallow_water.sinks[$si].rate_m_s must be in (0, 1000] m/s", mut errors),
+            .None => {}
+        }
+        si += 1u64
+    }
+    let is_contact = match w.transport { .Some(t) => t == Transport.Contact, .None => false }
+    let has_capillary = w.capillary is .Some(_)
+    cap_issue(has_capillary || !is_contact, "shallow_water.contact transport requires capillary", mut errors)
+    match w.capillary {
+        .Some(c) => {
+            let is_conservative = match w.transport { .Some(t) => t == Transport.Conservative, .None => false }
+            cap_issue(c.driver is .None || !is_conservative, "shallow_water.a moving capillary driver requires contact transport", mut errors)
+            cap_issue(w.bed.is_empty() || c.bed.is_empty(), "shallow_water.bed conflicts with capillary.bed", mut errors)
+            let nested = CapillaryConfig.issues(c, w.resolution)
+            let ni: u64 = 0u64
+            while ni < nested.len() {
+                errors.push(nested[ni].clone())
+                ni += 1u64
+            }
+        }
+        .None => {}
+    }
+    errors
+}
+
+pub fn ShallowWaterConfig.validate(w: ShallowWaterConfig) fails { ba_fluid_gpu.FluidError } {
+    let errors = ShallowWaterConfig.issues(w)
+    if !errors.is_empty() {
+        let msg = join_errors(errors)
+        fail ba_fluid_gpu.err_config(msg)
+    }
+}
+
+pub fn ThinFilmConfig.issues(f: ThinFilmConfig) -> Vec<str> {
+    let errors = Vec.new<str>()
+    match f.capillary {
+        .Some(cfg) => {
+            let nested = CapillaryConfig.issues(cfg, f.resolution)
+            let ni: u64 = 0u64
+            while ni < nested.len() {
+                errors.push("thin_film.${nested[ni]}")
+                ni += 1u64
+            }
+            let lsu = dot3(f.tangent_u, f.tangent_u)
+            let lsv = dot3(f.tangent_v, f.tangent_v)
+            let raw_dot = dot3(f.tangent_u, f.tangent_v)
+            let norm_dot = std.f32.abs(raw_dot) / std.f32.sqrt(lsu * lsv)
+            let axes_ok = f32_finite_slice(f.tangent_u) && f32_finite_slice(f.tangent_v)
+                && std.f32.is_finite(lsu) && std.f32.is_finite(lsv)
+                && lsu > 0.0f32 && lsv > 0.0f32
+                && norm_dot <= 1.0e-4f32
+                && f32_finite_slice(f.origin)
+            if !axes_ok {
+                errors.push("thin_film needs a finite origin and orthogonal chart axes")
+            }
+        }
+        .None => {}
+    }
+    let k: u64 = 0u64
+    while k < 2u64 {
+        if f.resolution[k] < 8u32 {
+            errors.push("thin_film.resolution[$k]=${f.resolution[k]} must be at least 8")
+        }
+        k += 1u64
+    }
+    if !(std.f32.is_finite(f.width_m) && f.width_m > 1.0e-4f32) { errors.push("thin_film.width_m must be > 0.0001") }
+    if !(std.f32.is_finite(f.height_m) && f.height_m > 1.0e-4f32) { errors.push("thin_film.height_m must be > 0.0001") }
+    if !(std.f32.is_finite(f.density) && f.density > 0.0f32) { errors.push("thin_film.density must be > 0") }
+    if !(std.f32.is_finite(f.viscosity) && f.viscosity > 1.0e-6f32) { errors.push("thin_film.viscosity must be > 0.000001") }
+    if !(std.f32.is_finite(f.surface_tension) && f.surface_tension >= 0.0f32) { errors.push("thin_film.surface_tension must be finite and nonnegative") }
+    if !f32_range(f.heterogeneity, 0.0f32, 0.95f32) { errors.push("thin_film.heterogeneity must be in [0, 0.95]") }
+    if f.substeps_per_frame < 1u32 { errors.push("thin_film.substeps_per_frame must be >= 1") }
+    if f.resolution[0].to_u64() * f.resolution[1].to_u64() > 4294967295u64 {
+        errors.push("thin_film resolution must fit u32 cell addressing")
+    }
+    errors
+}
+
+pub fn ThinFilmConfig.validate(f: ThinFilmConfig) fails { ba_fluid_gpu.FluidError } {
+    let errors = ThinFilmConfig.issues(f)
+    if !errors.is_empty() {
+        let msg = join_errors(errors)
+        fail ba_fluid_gpu.err_config(msg)
+    }
+}
+// ---------------------------------------------------------------------------
+// RainConfig derived requests, validation, preset JSON and canonical writer
+// ---------------------------------------------------------------------------
+
+pub fn RainConfig.flight_wind(c: RainConfig) -> [f32; 2] {
+    let wind = c.wind
+    match c.surface_drops {
+        .Some(d) => {
+            match d.weather {
+                .Some(w) => {
+                    wind[0] -= w.surface_velocity[0]
+                    wind[1] -= w.surface_velocity[1]
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    wind
+}
+
+pub fn RainConfig.water(c: RainConfig) -> Option<ShallowWaterConfig> {
+    match c.puddle {
+        .Some(p) => .Some(p.water_config()),
+        .None => {
+            match c.shallow_water {
+                .Some(w) => .Some(w.clone()),
+                .None => .None,
+            }
+        }
+    }
+}
+
+pub fn RainConfig.preroll(c: RainConfig) -> u32 {
+    let a = match c.puddle { .Some(p) => p.preroll_frames, .None => 0u32 }
+    let b = match c.surface_drops { .Some(d) => d.preroll_frames, .None => 0u32 }
+    if a > b { a } else { b }
+}
+
+priv fn validate_sheet(sheet: Option<CapillaryConfig>) fails { ba_fluid_gpu.FluidError } {
+    match sheet {
+        .Some(c) => {
+            require(
+                c.driver is .None && c.rain is .None && c.drops.is_empty(),
+                "capillary cannot have a driver, rain or drops alongside field impacts",
+            )?
+            let depth_ok = match c.local_depth_m { .Some(d) => d <= 500.0f32, .None => true }
+            let pool_ok = match c.pool { .Some(p) => f32_bounded([p.center[0], p.center[1]]), .None => true }
+            let grout_ok = match c.grout {
+                .Some(g) => f32_bounded([g.spacing[0], g.spacing[1]]) && f32_bounded([g.offset[0], g.offset[1]]),
+                .None => true,
+            }
+            require(
+                depth_ok && f32_bounded(c.bed.view_of()) && pool_ok && grout_ok,
+                "capillary depth, terrain or pool exceeds receiver bounds",
+            )?
+        }
+        .None => fail ba_fluid_gpu.err_config("rain receivers require capillary"),
+    }
+}
+
+priv fn vec3_norm_len2(v: [f32; 3]) -> f32 {
+    v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+}
+
+priv fn vec3_normalize_or_zero(v: [f32; 3]) -> [f32; 3] {
+    let l2 = vec3_norm_len2(v)
+    if !std.f32.is_finite(l2) || l2 <= 0.0f32 {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+    let inv = 1.0f32 / std.f32.sqrt(l2)
+    [v[0] * inv, v[1] * inv, v[2] * inv]
+}
+
+pub fn RainConfig.validate(c: RainConfig) fails { ba_fluid_gpu.FluidError } {
+    require(c.drops >= 1u32 && c.drops <= 250000u32, "drops must be in 1..=250000")?
+    require(f32_range(c.fps, 12.0f32, 240.0f32), "fps must be in 12..=240")?
+    require(c.rate_mm_hr > 0.0f32 && c.rate_mm_hr <= 1000.0f32, "rate_mm_hr must be in (0, 1000]")?
+    require(
+        f32_range(c.min_mm, 0.5f32, 5.0f32) && c.max_mm >= c.min_mm && c.max_mm <= 5.0f32,
+        "diameters must satisfy 0.5 <= min_mm <= max_mm <= 5",
+    )?
+    require(c.shutter_angle > 0.0f32 && c.shutter_angle <= 360.0f32, "shutter_angle must be in (0, 360]")?
+    require(
+        std.f32.abs(c.wind[0]) <= 50.0f32 && std.f32.abs(c.wind[1]) <= 50.0f32
+            && f32_range(c.gust, 0.0f32, 50.0f32)
+            && std.f32.abs(c.shear) <= 2.0f32,
+        "wind must be within +-50 m/s, gust 0..=50, shear within +-2",
+    )?
+    require(
+        f32_range(c.splash, 0.0f32, 1.0f32) && f32_range(c.sleet, 0.0f32, 1.0f32),
+        "splash and sleet must be in 0..=1",
+    )?
+    let o = c.optics
+    require(
+        f32_range(o.tint[0], 0.0f32, 1.0f32)
+            && f32_range(o.tint[1], 0.0f32, 1.0f32)
+            && f32_range(o.tint[2], 0.0f32, 1.0f32)
+            && f32_range(o.glint, 0.0f32, 100.0f32)
+            && f32_range(o.width, 0.01f32, 16.0f32)
+            && f32_range(o.opacity, 0.0f32, 1.0f32)
+            && f32_range(o.roughness, 0.0f32, 1.0f32),
+        "optics needs unit tint, opacity and roughness, glint 0..=100 and width 0.01..=16",
+    )?
+    let lo = c.domain_min
+    let hi = c.domain_max
+    let span = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]
+    require(
+        f32_bounded(lo) && f32_bounded(hi)
+            && std.f32.is_finite(span[0]) && std.f32.is_finite(span[1]) && std.f32.is_finite(span[2])
+            && span[0] > 0.0f32 && span[1] > 0.0f32 && span[2] > 0.0f32,
+        "domain_min and domain_max need coordinates within +-10000 m and positive finite spans",
+    )?
+    match c.camera {
+        .Some(cam) => {
+            let fwd = vec3_normalize_or_zero(cam.forward)
+            let up = vec3_normalize_or_zero(cam.up)
+            let cross = ba_fluid_gpu.v3_cross(fwd, up)
+            let cross_l2 = vec3_norm_len2(cross)
+            require(
+                f32_bounded(cam.origin) && f32_bounded(cam.forward) && f32_bounded(cam.up)
+                    && cross_l2 > 1.0e-6f32,
+                "camera needs a bounded origin and independent forward and up directions",
+            )?
+            require(
+                f32_range(cam.fov_y_deg, 1.0f32, 179.0f32)
+                    && f32_range(cam.aspect, 0.01f32, 100.0f32)
+                    && cam.near > 0.0f32
+                    && cam.far > cam.near
+                    && cam.far <= 100000.0f32
+                    && cam.fade_m >= 0.0f32 && cam.fade_m <= cam.far - cam.near,
+                "camera needs a valid FOV, aspect, 0 < near < far and fade_m within the clip range",
+            )?
+        }
+        .None => {}
+    }
+    require(
+        c.canopies.len() <= 4294967295u64,
+        "canopies exceeds u32 roof addressing",
+    )?
+    let ri: u64 = 0u64
+    while ri < c.canopies.len() {
+        let roof = c.canopies[ri]
+        require(
+            f32_bounded([roof.min[0], roof.min[1]])
+                && f32_bounded([roof.max[0], roof.max[1]])
+                && roof.min[0] < roof.max[0] && roof.min[1] < roof.max[1]
+                && roof.height >= lo[2] && roof.height <= hi[2],
+            "canopies need nonempty bounded XY rectangles and heights inside the domain",
+        )?
+        ri += 1u64
+    }
+    match c.puddle {
+        .Some(p) => {
+            require(c.shallow_water is .None, "puddle conflicts with shallow_water")?
+            Puddle.validate(p)?
+            require(
+                p.road_z >= lo[2] && p.surface_z() < hi[2],
+                "puddle needs road_z at or above the floor and water below the ceiling",
+            )?
+            let scale = 1.0f32 + p.shape_noise
+            let reach = [p.radius[0] * scale, p.radius[1] * scale]
+            require(
+                p.center[0] - reach[0] >= lo[0] && p.center[1] - reach[1] >= lo[1]
+                    && p.center[0] + reach[0] <= hi[0] && p.center[1] + reach[1] <= hi[1],
+                "puddle extends outside rain domain XY; expand domain_min and domain_max",
+            )?
+        }
+        .None => {}
+    }
+    match c.surface_drops {
+        .Some(d) => {
+            require(c.thin_film is .None, "surface_drops conflicts with thin_film")?
+            SurfaceDrops.validate(d)?
+            SurfaceDrops.validate_domain(d, lo, hi)?
+        }
+        .None => {}
+    }
+    match c.shallow_water {
+        .Some(w) => {
+            validate_sheet(w.capillary)?
+            ShallowWaterConfig.validate(w)?
+            let origin_plus = [w.origin_xy[0] + w.size_xy[0], w.origin_xy[1] + w.size_xy[1]]
+            require(
+                w.surface_z >= lo[2] && w.surface_z < hi[2]
+                    && f32_bounded([w.origin_xy[0], w.origin_xy[1]])
+                    && f32_bounded([origin_plus[0], origin_plus[1]])
+                    && w.size_xy[0] <= 500.0f32 && w.size_xy[1] <= 500.0f32
+                    && w.base_depth_m <= 500.0f32
+                    && w.gravity <= 100.0f32
+                    && w.sponge_strength <= 1.0e4f32
+                    && f32_bounded(w.bed.view_of()),
+                "shallow_water needs a bounded patch below the ceiling and at or above the floor",
+            )?
+        }
+        .None => {}
+    }
+    if c.surface_drops is .Some(_) || c.thin_film is .Some(_) {
+        let slow = (9.65f32 - 10.3f32 * std.f32.exp(-0.6f32 * c.min_mm))
+            * (if c.sleet > 0.0f32 { 0.83f32 } else { 1.0f32 })
+        let wind = c.flight_wind()
+        let abs_w = [std.f32.abs(wind[0]), std.f32.abs(wind[1])]
+        let gust_scale = 1.0f32 + 0.5f32 * std.f32.abs(c.shear)
+        let drift_x = (abs_w[0] * gust_scale + c.gust) * (span[2] / slow)
+        let drift_y = (abs_w[1] * gust_scale + c.gust) * (span[2] / slow)
+        let cx = std.f32.ceil(drift_x / span[0])
+        let cy = std.f32.ceil(drift_y / span[1])
+        require(
+            cx + cy <= 62.0f32,
+            "surface receiver needs a wider horizontal tile or less wind for this height",
+        )?
+    }
+    match c.thin_film {
+        .Some(f) => {
+            validate_sheet(f.capillary)?
+            require(
+                orthonormal3(f.tangent_u, f.tangent_v) && f.width_m <= 500.0f32 && f.height_m <= 500.0f32,
+                "thin_film needs orthonormal tangents and dimensions at most 500 m",
+            )?
+            ThinFilmConfig.validate(f)?
+            let origin = f.origin
+            let u = [f.tangent_u[0] * f.width_m, f.tangent_u[1] * f.width_m, f.tangent_u[2] * f.width_m]
+            let v = [f.tangent_v[0] * f.height_m, f.tangent_v[1] * f.height_m, f.tangent_v[2] * f.height_m]
+            let corners: [[f32; 3]; 4] = [
+                origin,
+                [origin[0] + u[0], origin[1] + u[1], origin[2] + u[2]],
+                [origin[0] + v[0], origin[1] + v[1], origin[2] + v[2]],
+                [origin[0] + u[0] + v[0], origin[1] + u[1] + v[1], origin[2] + u[2] + v[2]],
+            ]
+            let ci: u64 = 0u64
+            while ci < 4u64 {
+                let p = corners[ci]
+                require(
+                    f32_bounded(p) && p[2] >= lo[2] && p[2] <= hi[2],
+                    "thin_film corners must be bounded and within the vertical domain",
+                )?
+                ci += 1u64
+            }
+            require(
+                f.gravity[0] == 0.0f32 && f.gravity[1] == 0.0f32
+                    && f.gravity[2] >= -100.0f32 && f.gravity[2] < 0.0f32,
+                "thin_film.gravity must point down world Z",
+            )?
+            require(
+                f32_range(f.density, 1.0f32, 1.0e4f32)
+                    && f.viscosity <= 1000.0f32
+                    && f.surface_tension <= 2.0f32
+                    && f32_range(f.slip_length, 0.0f32, 1.0f32)
+                    && f32_range(f.contact_angle_deg, 0.0f32, 180.0f32)
+                    && f32_range(f.hysteresis_pa, 0.0f32, 1.0e4f32)
+                    && f32_range(f.yield_stress, 0.0f32, 1.0e4f32)
+                    && f32_range(f.absorption_rate, 0.0f32, 1.0e4f32)
+                    && f32_range(f.capture_band_m, 0.0f32, 1.0f32),
+                "thin_film fluid or wall properties out of range",
+            )?
+        }
+        .None => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical JSON serialization (field order and f32 spelling match serde_json)
+// ---------------------------------------------------------------------------
+
+priv fn write_f32x2_field(mut w: std.json.Writer, name: str, a: [f32; 2]) {
+    w.key(name)
+    w.begin_array()
+    w.f32(a[0])
+    w.f32(a[1])
+    w.end_array()
+}
+
+priv fn write_f32x3_field(mut w: std.json.Writer, name: str, a: [f32; 3]) {
+    w.key(name)
+    w.begin_array()
+    w.f32(a[0])
+    w.f32(a[1])
+    w.f32(a[2])
+    w.end_array()
+}
+
+priv fn write_pool(mut w: std.json.Writer, p: Pool) {
+    w.begin_object()
+    write_f32x2_field(mut w, "center", p.center)
+    write_f32x2_field(mut w, "radii", p.radii)
+    match p.depth_m {
+        .Some(d) => w.field_f32("depth_m", d),
+        .None => {}
+    }
+    w.end_object()
+}
+
+priv fn write_grout(mut w: std.json.Writer, g: Grout) {
+    w.begin_object()
+    write_f32x2_field(mut w, "spacing", g.spacing)
+    write_f32x2_field(mut w, "offset", g.offset)
+    w.field_f32("width_m", g.width_m)
+    w.field_f32("depth_m", g.depth_m)
+    w.end_object()
+}
+
+priv fn write_drop(mut w: std.json.Writer, d: Drop) {
+    w.begin_object()
+    w.field_u64("frame", d.frame.to_u64())
+    write_f32x2_field(mut w, "center", d.center)
+    w.field_f32("radius_m", d.radius_m)
+    w.field_f32("impulse_m_s", d.impulse_m_s)
+    w.field_f32("volume_ml", d.volume_ml)
+    w.end_object()
+}
+
+priv fn write_capillary_rain(mut w: std.json.Writer, r: Rain) {
+    w.begin_object()
+    w.field_f32("rate_mm_hr", r.rate_mm_hr)
+    match r.total_depth_mm {
+        .Some(d) => w.field_f32("total_depth_mm", d),
+        .None => {}
+    }
+    w.field_f32("drop_radius_m", r.drop_radius_m)
+    w.field_u64("seed", r.seed)
+    w.field_u64("start_frame", r.start_frame.to_u64())
+    w.field_u64("end_frame", r.end_frame.to_u64())
+    w.end_object()
+}
+
+priv fn write_capillary(mut w: std.json.Writer, c: CapillaryConfig) {
+    w.begin_object()
+    w.key("pool")
+    match c.pool {
+        .Some(p) => write_pool(mut w, p),
+        .None => w.null(),
+    }
+    w.key("grout")
+    match c.grout {
+        .Some(g) => write_grout(mut w, g),
+        .None => w.null(),
+    }
+    w.key("bed")
+    w.begin_array()
+    let bi: u64 = 0u64
+    while bi < c.bed.len() {
+        w.f32(c.bed[bi])
+        bi += 1u64
+    }
+    w.end_array()
+    w.key("drops")
+    w.begin_array()
+    let di: u64 = 0u64
+    while di < c.drops.len() {
+        let d = c.drops[di]
+        write_drop(mut w, d)
+        di += 1u64
+    }
+    w.end_array()
+    match c.rain {
+        .Some(r) => {
+            w.key("rain")
+            write_capillary_rain(mut w, r)
+        }
+        .None => {}
+    }
+    match c.local_depth_m {
+        .Some(d) => w.field_f32("local_depth_m", d),
+        .None => {}
+    }
+    w.key("driver")
+    match c.driver {
+        .Some(name) => w.str(name),
+        .None => w.null(),
+    }
+    w.field_f32("sigma_n_m", c.sigma_n_m)
+    w.field_f32("density_kg_m3", c.density_kg_m3)
+    w.field_f32("depth_m", c.depth_m)
+    w.field_f32("damping_s", c.damping_s)
+    w.field_f32("viscosity", c.viscosity)
+    w.field_f32("yield_pa", c.yield_pa)
+    w.field_f32("wake_gain", c.wake_gain)
+    w.end_object()
+}
+
+priv fn write_sink(mut w: std.json.Writer, s: Sink) {
+    w.begin_object()
+    write_f32x2_field(mut w, "center", s.center)
+    w.field_f32("radius_m", s.radius_m)
+    match s.rate_m_s {
+        .Some(r) => w.field_f32("rate_m_s", r),
+        .None => {}
+    }
+    w.end_object()
+}
+
+priv fn write_shallow_water(mut w: std.json.Writer, c: ShallowWaterConfig) {
+    w.begin_object()
+    match c.capillary {
+        .Some(cap) => {
+            w.key("capillary")
+            write_capillary(mut w, cap)
+        }
+        .None => {}
+    }
+    if !c.bed.is_empty() {
+        w.key("bed")
+        w.begin_array()
+        let i: u64 = 0u64
+        while i < c.bed.len() {
+            w.f32(c.bed[i])
+            i += 1u64
+        }
+        w.end_array()
+    }
+    if !c.sinks.is_empty() {
+        w.key("sinks")
+        w.begin_array()
+        let i: u64 = 0u64
+        while i < c.sinks.len() {
+            let s = c.sinks[i]
+            write_sink(mut w, s)
+            i += 1u64
+        }
+        w.end_array()
+    }
+    if c.warmup_steps != 0u32 {
+        w.field_u64("warmup_steps", c.warmup_steps.to_u64())
+    }
+    w.key("resolution")
+    w.begin_array()
+    w.u64(c.resolution[0].to_u64())
+    w.u64(c.resolution[1].to_u64())
+    w.end_array()
+    write_f32x2_field(mut w, "origin_xy", c.origin_xy)
+    write_f32x2_field(mut w, "size_xy", c.size_xy)
+    w.field_f32("base_depth_m", c.base_depth_m)
+    w.field_f32("surface_z", c.surface_z)
+    w.field_f32("gravity", c.gravity)
+    w.field_f32("drag_rate", c.drag_rate)
+    match c.manning_n {
+        .Some(n) => w.field_f32("manning_n", n),
+        .None => {}
+    }
+    match c.transport {
+        .Some(t) => w.field_str("transport", t.name()),
+        .None => {}
+    }
+    w.field_bool("sponge_border", c.sponge_border)
+    w.field_f32("sponge_strength", c.sponge_strength)
+    w.field_u64("substeps_per_frame", c.substeps_per_frame.to_u64())
+    w.end_object()
+}
+
+priv fn write_thin_film(mut w: std.json.Writer, c: ThinFilmConfig) {
+    w.begin_object()
+    match c.capillary {
+        .Some(cap) => {
+            w.key("capillary")
+            write_capillary(mut w, cap)
+        }
+        .None => {}
+    }
+    w.key("resolution")
+    w.begin_array()
+    w.u64(c.resolution[0].to_u64())
+    w.u64(c.resolution[1].to_u64())
+    w.end_array()
+    write_f32x3_field(mut w, "origin", c.origin)
+    write_f32x3_field(mut w, "tangent_u", c.tangent_u)
+    write_f32x3_field(mut w, "tangent_v", c.tangent_v)
+    w.field_f32("width_m", c.width_m)
+    w.field_f32("height_m", c.height_m)
+    w.field_f32("density", c.density)
+    w.field_f32("viscosity", c.viscosity)
+    w.field_f32("surface_tension", c.surface_tension)
+    w.field_f32("slip_length", c.slip_length)
+    w.field_f32("contact_angle_deg", c.contact_angle_deg)
+    w.field_f32("hysteresis_pa", c.hysteresis_pa)
+    w.field_f32("yield_stress", c.yield_stress)
+    w.field_f32("heterogeneity", c.heterogeneity)
+    write_f32x3_field(mut w, "gravity", c.gravity)
+    w.field_f32("absorption_rate", c.absorption_rate)
+    w.field_f32("capture_band_m", c.capture_band_m)
+    w.field_bool("open_bottom", c.open_bottom)
+    w.field_u64("substeps_per_frame", c.substeps_per_frame.to_u64())
+    w.end_object()
+}
+
+priv fn write_wiper(mut w: std.json.Writer, p: Wiper) {
+    w.begin_object()
+    write_f32x2_field(mut w, "pivot_m", p.pivot_m)
+    write_f32x2_field(mut w, "radius_m", p.radius_m)
+    write_f32x2_field(mut w, "angles_deg", p.angles_deg)
+    w.field_f32("start_s", p.start_s)
+    w.field_f32("duration_s", p.duration_s)
+    w.end_object()
+}
+
+priv fn write_surface_weather(mut w: std.json.Writer, x: SurfaceWeather) {
+    w.begin_object()
+    write_f32x3_field(mut w, "surface_velocity", x.surface_velocity)
+    write_f32x3_field(mut w, "surface_acceleration", x.surface_acceleration)
+    w.field_f32("wind_z", x.wind_z)
+    w.field_f32("refog_time_s", x.refog_time_s)
+    w.field_f32("dry_time_s", x.dry_time_s)
+    w.field_u64("condensation", x.condensation.to_u64())
+    w.field_f32("pixel_size_m", x.pixel_size_m)
+    w.field_f32("humidity", x.humidity)
+    w.field_f32("air_c", x.air_c)
+    w.field_f32("glass_c", x.glass_c)
+    w.field_f32("edge_cooling_c", x.edge_cooling_c)
+    w.field_f32("impact_transfer", x.impact_transfer)
+    w.field_str("substrate", x.substrate.as_str())
+    write_f32x3_field(mut w, "albedo", x.albedo)
+    w.key("resolution")
+    w.begin_array()
+    w.u64(x.resolution[0].to_u64())
+    w.u64(x.resolution[1].to_u64())
+    w.end_array()
+    w.key("wiper")
+    match x.wiper {
+        .Some(p) => write_wiper(mut w, p),
+        .None => w.null(),
+    }
+    w.end_object()
+}
+
+priv fn write_surface_chart(mut w: std.json.Writer, c: SurfaceChart) {
+    w.begin_object()
+    w.key("resolution")
+    w.begin_array()
+    w.u64(c.resolution[0].to_u64())
+    w.u64(c.resolution[1].to_u64())
+    w.end_array()
+    w.key("points")
+    w.begin_array()
+    let i: u64 = 0u64
+    while i < c.points.len() {
+        let p = c.points[i]
+        w.begin_array()
+        w.f32(p[0])
+        w.f32(p[1])
+        w.f32(p[2])
+        w.end_array()
+        i += 1u64
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn write_surface_drops(mut w: std.json.Writer, d: SurfaceDrops) {
+    w.begin_object()
+    w.field_str("preset", d.preset.as_str())
+    write_f32x3_field(mut w, "origin", d.origin)
+    write_f32x3_field(mut w, "tangent_u", d.tangent_u)
+    write_f32x3_field(mut w, "tangent_v", d.tangent_v)
+    w.field_f32("width_m", d.width_m)
+    w.field_f32("height_m", d.height_m)
+    w.field_u64("count", d.count.to_u64())
+    w.field_u64("sliding", d.sliding.to_u64())
+    w.field_f32("min_mm", d.min_mm)
+    w.field_f32("max_mm", d.max_mm)
+    w.field_f32("angle_deg", d.angle_deg)
+    w.field_f32("receding_deg", d.receding_deg)
+    w.field_f32("advancing_deg", d.advancing_deg)
+    w.field_f32("density", d.density)
+    w.field_f32("tension", d.tension)
+    w.field_f32("viscosity", d.viscosity)
+    w.field_f32("wind_gain", d.wind_gain)
+    w.field_f32("roughness", d.roughness)
+    w.field_f32("mist", d.mist)
+    w.field_u64("preroll_frames", d.preroll_frames.to_u64())
+    w.field_u64("subdivisions", d.subdivisions.to_u64())
+    w.field_f32("curvature", d.curvature)
+    match d.chart {
+        .Some(chart) => {
+            w.key("chart")
+            write_surface_chart(mut w, chart)
+        }
+        .None => {}
+    }
+    w.field_bool("glass_contact", d.glass_contact)
+    match d.caustic_light {
+        .Some(name) => w.field_str("caustic_light", name),
+        .None => {}
+    }
+    match d.caustic_receiver {
+        .Some(name) => w.field_str("caustic_receiver", name),
+        .None => {}
+    }
+    match d.weather {
+        .Some(x) => {
+            w.key("weather")
+            write_surface_weather(mut w, x)
+        }
+        .None => {}
+    }
+    w.end_object()
+}
+
+priv fn write_puddle(mut w: std.json.Writer, p: Puddle) {
+    w.begin_object()
+    w.field_str("preset", p.preset.as_str())
+    write_f32x2_field(mut w, "center", p.center)
+    write_f32x2_field(mut w, "radius", p.radius)
+    w.field_f32("shape_noise", p.shape_noise)
+    w.field_f32("depth_mm", p.depth_mm)
+    w.field_f32("road_z", p.road_z)
+    w.field_f32("wet_rim_m", p.wet_rim_m)
+    w.field_u64("resolution", p.resolution.to_u64())
+    w.field_u64("preroll_frames", p.preroll_frames.to_u64())
+    w.field_u64("loop_frames", p.loop_frames.to_u64())
+    w.end_object()
+}
+
+priv fn write_rain_camera(mut w: std.json.Writer, cam: RainCamera) {
+    w.begin_object()
+    write_f32x3_field(mut w, "origin", cam.origin)
+    write_f32x3_field(mut w, "forward", cam.forward)
+    write_f32x3_field(mut w, "up", cam.up)
+    w.field_f32("fov_y_deg", cam.fov_y_deg)
+    w.field_f32("aspect", cam.aspect)
+    w.field_f32("near", cam.near)
+    w.field_f32("far", cam.far)
+    w.field_f32("fade_m", cam.fade_m)
+    w.end_object()
+}
+
+priv fn write_canopy(mut w: std.json.Writer, c: Canopy) {
+    w.begin_object()
+    write_f32x2_field(mut w, "min", c.min)
+    write_f32x2_field(mut w, "max", c.max)
+    w.field_f32("height", c.height)
+    w.end_object()
+}
+
+priv fn write_rain_optics(mut w: std.json.Writer, o: RainOptics) {
+    w.begin_object()
+    write_f32x3_field(mut w, "tint", o.tint)
+    w.field_f32("glint", o.glint)
+    w.field_f32("width", o.width)
+    w.field_f32("opacity", o.opacity)
+    w.field_f32("roughness", o.roughness)
+    w.end_object()
+}
+
+pub fn rain_config_write_json(c: RainConfig, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("preset", c.preset.as_str())
+    w.field_u64("drops", c.drops.to_u64())
+    w.field_u64("seed", c.seed.to_u64())
+    w.field_f32("fps", c.fps)
+    w.field_f32("rate_mm_hr", c.rate_mm_hr)
+    w.field_f32("min_mm", c.min_mm)
+    w.field_f32("max_mm", c.max_mm)
+    w.field_f32("shutter_angle", c.shutter_angle)
+    write_f32x2_field(mut w, "wind", c.wind)
+    w.field_f32("gust", c.gust)
+    w.field_f32("shear", c.shear)
+    write_f32x3_field(mut w, "domain_min", c.domain_min)
+    write_f32x3_field(mut w, "domain_max", c.domain_max)
+    w.key("camera")
+    match c.camera {
+        .Some(cam) => write_rain_camera(mut w, cam),
+        .None => w.null(),
+    }
+    w.key("canopies")
+    w.begin_array()
+    let ci: u64 = 0u64
+    while ci < c.canopies.len() {
+        let roof = c.canopies[ci]
+        write_canopy(mut w, roof)
+        ci += 1u64
+    }
+    w.end_array()
+    w.key("shallow_water")
+    match c.shallow_water {
+        .Some(sw) => write_shallow_water(mut w, sw),
+        .None => w.null(),
+    }
+    w.key("thin_film")
+    match c.thin_film {
+        .Some(tf) => write_thin_film(mut w, tf),
+        .None => w.null(),
+    }
+    match c.puddle {
+        .Some(p) => {
+            w.key("puddle")
+            write_puddle(mut w, p)
+        }
+        .None => {}
+    }
+    match c.surface_drops {
+        .Some(d) => {
+            w.key("surface_drops")
+            write_surface_drops(mut w, d)
+        }
+        .None => {}
+    }
+    if !c.show_streaks {
+        w.field_bool("show_streaks", false)
+    }
+    w.key("optics")
+    write_rain_optics(mut w, c.optics)
+    w.field_f32("splash", c.splash)
+    w.field_f32("sleet", c.sleet)
+    w.end_object()
+}
+
+pub fn rain_config_to_json_str(c: RainConfig) -> str {
+    let w = std.json.Writer.new()
+    rain_config_write_json(c, mut w)
+    w.finish()
+}
+
+pub fn rain_config_to_json_value(c: RainConfig) -> std.json.Value {
+    parse_json_text(rain_config_to_json_str(c))
+}
+
+priv fn parse_json_text(text: str) -> std.json.Value {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+}
+
+pub fn presets_json() -> std.json.Value {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    let ps = all_rain_presets()
+    let i: u64 = 0u64
+    while i < ps.len() {
+        let p = ps[i]
+        w.begin_object()
+        w.field_str("preset", p.as_str())
+        w.key("config")
+        rain_config_write_json(p.config(), mut w)
+        w.end_object()
+        i += 1u64
+    }
+    w.end_array()
+    parse_json_text(w.finish())
+}
+
+pub fn receiver_presets_json() -> std.json.Value {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("puddles")
+    w.begin_array()
+    let puddles: [PuddlePreset; 3] = [
+        PuddlePreset.AsphaltPuddle,
+        PuddlePreset.CobblestonePuddle,
+        PuddlePreset.BloodPool,
+    ]
+    let pi: u64 = 0u64
+    while pi < 3u64 {
+        let p = puddles[pi]
+        w.begin_object()
+        w.field_str("preset", p.as_str())
+        w.key("config")
+        write_puddle(mut w, p.config())
+        w.end_object()
+        pi += 1u64
+    }
+    w.end_array()
+    w.key("surface_drops")
+    w.begin_array()
+    let surfaces: [SurfacePreset; 5] = [
+        SurfacePreset.GlassRain,
+        SurfacePreset.HeavyWindshield,
+        SurfacePreset.CondensationMist,
+        SurfacePreset.BloodOnGlass,
+        SurfacePreset.OilBeads,
+    ]
+    let si: u64 = 0u64
+    while si < 5u64 {
+        let p = surfaces[si]
+        w.begin_object()
+        w.field_str("preset", p.as_str())
+        w.key("config")
+        write_surface_drops(mut w, p.config())
+        w.end_object()
+        si += 1u64
+    }
+    w.end_array()
+    w.end_object()
+    parse_json_text(w.finish())
+}
+// ---------------------------------------------------------------------------
+// JSON object/overlay helpers and strict typed decoders
+// ---------------------------------------------------------------------------
+
+priv struct JsonMap {
+    priv keys: Vec<str> = []
+    priv values: Vec<std.json.Value> = []
+}
+
+priv fn jhas(v: std.json.Value, key: str) -> bool {
+    match v {
+        .Object { keys, .. } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                if keys[i] == key {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+                i += 1u64
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn jis_obj(v: std.json.Value) -> bool {
+    v is .Object { .. }
+}
+
+priv fn jis_null(v: std.json.Value) -> bool {
+    v is .Null
+}
+
+priv fn jm_get(m: JsonMap, key: str) -> Option<std.json.Value> {
+    let i: u64 = 0u64
+    while i < m.keys.len() {
+        if m.keys[i] == key {
+            return .Some(m.values[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn jm_set(mut m: JsonMap, key: str, v: std.json.Value) {
+    let i: u64 = 0u64
+    while i < m.keys.len() {
+        if m.keys[i] == key {
+            m.values[i] = v.clone()
+            return
+        }
+        i += 1u64
+    }
+    m.keys.push(key.clone())
+    m.values.push(v.clone())
+}
+
+priv fn jm_to_value(m: JsonMap) -> std.json.Value {
+    let o = std.json.object()
+    let i: u64 = 0u64
+    while i < m.keys.len() {
+        o.push(m.keys[i].clone(), m.values[i].clone())
+        i += 1u64
+    }
+    o.finish()
+}
+
+priv fn value_to_jm(v: std.json.Value) -> JsonMap {
+    let m = JsonMap {}
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                m.keys.push(keys[i].clone())
+                m.values.push(values[i].clone())
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+    m
+}
+
+priv fn overlay(base: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    if jis_obj(base) && jis_obj(patch) {
+        let m = value_to_jm(base)
+        let pm = value_to_jm(patch)
+        let i: u64 = 0u64
+        while i < pm.keys.len() {
+            let key = pm.keys[i].clone()
+            let pv = pm.values[i].clone()
+            let cur = match jm_get(m, key) {
+                .Some(v) => v,
+                .None => std.json.Value.Null,
+            }
+            let merged = overlay(cur, pv)
+            jm_set(mut m, key, merged)
+            i += 1u64
+        }
+        return jm_to_value(m)
+    }
+    patch.clone()
+}
+
+priv fn strict_fields(v: std.json.Value, allowed: [str], ctx: str) fails { ba_fluid_gpu.FluidError } {
+    match v {
+        .Object { keys, .. } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let k = keys[i].clone()
+                let ok = false
+                let j: u64 = 0u64
+                while j < allowed.len() && !ok {
+                    if k == allowed[j] { ok = true }
+                    j += 1u64
+                }
+                if !ok {
+                    fail ba_fluid_gpu.err_config("$ctx: unknown field `$k`")
+                }
+                i += 1u64
+            }
+        }
+        _ => fail ba_fluid_gpu.err_config("$ctx must be an object"),
+    }
+}
+
+priv fn jfield(v: std.json.Value, key: str, ctx: str) -> std.json.Value fails { ba_fluid_gpu.FluidError } {
+    match jget(v, key) {
+        .Some(x) => x,
+        .None => fail ba_fluid_gpu.err_config("$ctx: missing field `$key`"),
+    }
+}
+
+priv fn jstr_req(v: std.json.Value, ctx: str) -> str fails { ba_fluid_gpu.FluidError } {
+    match v {
+        .Str { value } => value.clone(),
+        _ => fail ba_fluid_gpu.err_config("$ctx must be a string"),
+    }
+}
+
+priv fn jf32_req(v: std.json.Value, ctx: str) -> f32 fails { ba_fluid_gpu.FluidError } {
+    match v.as_f64() {
+        .Some(x) => x.to_f32(),
+        .None => fail ba_fluid_gpu.err_config("$ctx must be a number"),
+    }
+}
+
+priv fn ju32_req(v: std.json.Value, ctx: str) -> u32 fails { ba_fluid_gpu.FluidError } {
+    match v.as_u64() {
+        .Some(n) => {
+            if n > 4294967295u64 {
+                fail ba_fluid_gpu.err_config("$ctx must fit u32")
+            }
+            n.to_u32()
+        }
+        .None => fail ba_fluid_gpu.err_config("$ctx must be an unsigned integer"),
+    }
+}
+
+priv fn ju64_req(v: std.json.Value, ctx: str) -> u64 fails { ba_fluid_gpu.FluidError } {
+    match v.as_u64() {
+        .Some(n) => n,
+        .None => fail ba_fluid_gpu.err_config("$ctx must be an unsigned integer"),
+    }
+}
+
+priv fn jbool_req(v: std.json.Value, ctx: str) -> bool fails { ba_fluid_gpu.FluidError } {
+    match v.as_bool() {
+        .Some(x) => x,
+        .None => fail ba_fluid_gpu.err_config("$ctx must be a boolean"),
+    }
+}
+
+priv fn jf32x2_req(v: std.json.Value, ctx: str) -> [f32; 2] fails { ba_fluid_gpu.FluidError } {
+    match v {
+        .List { items } => {
+            if items.len() != 2u64 {
+                fail ba_fluid_gpu.err_config("$ctx must have 2 elements")
+            }
+            [jf32_req(items[0].clone(), ctx)?, jf32_req(items[1].clone(), ctx)?]
+        }
+        _ => fail ba_fluid_gpu.err_config("$ctx must be an array"),
+    }
+}
+
+priv fn jf32x3_req(v: std.json.Value, ctx: str) -> [f32; 3] fails { ba_fluid_gpu.FluidError } {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 {
+                fail ba_fluid_gpu.err_config("$ctx must have 3 elements")
+            }
+            [
+                jf32_req(items[0].clone(), ctx)?,
+                jf32_req(items[1].clone(), ctx)?,
+                jf32_req(items[2].clone(), ctx)?,
+            ]
+        }
+        _ => fail ba_fluid_gpu.err_config("$ctx must be an array"),
+    }
+}
+
+priv fn ju32x2_req(v: std.json.Value, ctx: str) -> [u32; 2] fails { ba_fluid_gpu.FluidError } {
+    match v {
+        .List { items } => {
+            if items.len() != 2u64 {
+                fail ba_fluid_gpu.err_config("$ctx must have 2 elements")
+            }
+            [ju32_req(items[0].clone(), ctx)?, ju32_req(items[1].clone(), ctx)?]
+        }
+        _ => fail ba_fluid_gpu.err_config("$ctx must be an array"),
+    }
+}
+
+priv fn jvec_f32(v: std.json.Value, ctx: str) -> Vec<f32> fails { ba_fluid_gpu.FluidError } {
+    match v {
+        .List { items } => {
+            let out = Vec.with_capacity<f32>(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(jf32_req(items[i].clone(), ctx)?)
+                i += 1u64
+            }
+            out
+        }
+        _ => fail ba_fluid_gpu.err_config("$ctx must be an array"),
+    }
+}
+
+priv fn jopt_str(v: std.json.Value, key: str, ctx: str) -> Option<str> fails { ba_fluid_gpu.FluidError } {
+    match jget(v, key) {
+        .Some(x) => {
+            if jis_null(x) { .None } else { .Some(jstr_req(x, ctx)?) }
+        }
+        .None => .None,
+    }
+}
+
+priv fn jopt_f32(v: std.json.Value, key: str, ctx: str) -> Option<f32> fails { ba_fluid_gpu.FluidError } {
+    match jget(v, key) {
+        .Some(x) => {
+            if jis_null(x) { .None } else { .Some(jf32_req(x, ctx)?) }
+        }
+        .None => .None,
+    }
+}
+
+priv fn decode_puddle_preset_name(v: std.json.Value, ctx: str) -> PuddlePreset fails { ba_fluid_gpu.FluidError } {
+    let s = jstr_req(v, ctx)?
+    match PuddlePreset.from_name(s) {
+        .Some(p) => p,
+        .None => fail ba_fluid_gpu.err_config("$ctx: unknown variant `$s`"),
+    }
+}
+
+priv fn decode_surface_preset_name(v: std.json.Value, ctx: str) -> SurfacePreset fails { ba_fluid_gpu.FluidError } {
+    let s = jstr_req(v, ctx)?
+    match SurfacePreset.from_name(s) {
+        .Some(p) => p,
+        .None => fail ba_fluid_gpu.err_config("$ctx: unknown variant `$s`"),
+    }
+}
+
+priv fn decode_substrate_name(v: std.json.Value, ctx: str) -> Substrate fails { ba_fluid_gpu.FluidError } {
+    let s = jstr_req(v, ctx)?
+    match Substrate.from_name(s) {
+        .Some(p) => p,
+        .None => fail ba_fluid_gpu.err_config("$ctx: unknown variant `$s`"),
+    }
+}
+
+priv fn decode_transport_name(v: std.json.Value, ctx: str) -> Transport fails { ba_fluid_gpu.FluidError } {
+    let s = jstr_req(v, ctx)?
+    if s == "conservative" { return .Conservative }
+    if s == "contact" { return .Contact }
+    fail ba_fluid_gpu.err_config("$ctx: unknown variant `$s`")
+}
+
+priv fn decode_pool(v: std.json.Value) -> Pool fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["center", "radii", "depth_m"], "capillary.pool")?
+    Pool {
+        center: jf32x2_req(jfield(v, "center", "capillary.pool")?, "capillary.pool.center")?,
+        radii: jf32x2_req(jfield(v, "radii", "capillary.pool")?, "capillary.pool.radii")?,
+        depth_m: jopt_f32(v, "depth_m", "capillary.pool.depth_m")?,
+    }
+}
+
+priv fn decode_grout(v: std.json.Value) -> Grout fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["spacing", "offset", "width_m", "depth_m"], "capillary.grout")?
+    let offset = [0.0f32, 0.0f32]
+    match jget(v, "offset") {
+        .Some(x) => offset = jf32x2_req(x, "capillary.grout.offset")?,
+        .None => {}
+    }
+    Grout {
+        spacing: jf32x2_req(jfield(v, "spacing", "capillary.grout")?, "capillary.grout.spacing")?,
+        offset: offset,
+        width_m: jf32_req(jfield(v, "width_m", "capillary.grout")?, "capillary.grout.width_m")?,
+        depth_m: jf32_req(jfield(v, "depth_m", "capillary.grout")?, "capillary.grout.depth_m")?,
+    }
+}
+
+priv fn decode_drop(v: std.json.Value) -> Drop fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["frame", "center", "radius_m", "impulse_m_s", "volume_ml"], "capillary.drop")?
+    let volume = match jget(v, "volume_ml") {
+        .Some(x) => jf32_req(x, "capillary.drop.volume_ml")?,
+        .None => 0.0f32,
+    }
+    Drop {
+        frame: ju32_req(jfield(v, "frame", "capillary.drop")?, "capillary.drop.frame")?,
+        center: jf32x2_req(jfield(v, "center", "capillary.drop")?, "capillary.drop.center")?,
+        radius_m: jf32_req(jfield(v, "radius_m", "capillary.drop")?, "capillary.drop.radius_m")?,
+        impulse_m_s: jf32_req(jfield(v, "impulse_m_s", "capillary.drop")?, "capillary.drop.impulse_m_s")?,
+        volume_ml: volume,
+    }
+}
+
+priv fn decode_capillary_rain(v: std.json.Value) -> Rain fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["rate_mm_hr", "total_depth_mm", "drop_radius_m", "seed", "start_frame", "end_frame"], "capillary.rain")?
+    let rate = 0.0f32
+    let drop_radius = 0.002f32
+    let seed = 0u64
+    let start_frame = 1u32
+    let end_frame = 1u32
+    match jget(v, "rate_mm_hr") { .Some(x) => rate = jf32_req(x, "capillary.rain.rate_mm_hr")?, .None => {} }
+    match jget(v, "drop_radius_m") { .Some(x) => drop_radius = jf32_req(x, "capillary.rain.drop_radius_m")?, .None => {} }
+    match jget(v, "seed") { .Some(x) => seed = ju64_req(x, "capillary.rain.seed")?, .None => {} }
+    match jget(v, "start_frame") { .Some(x) => start_frame = ju32_req(x, "capillary.rain.start_frame")?, .None => {} }
+    match jget(v, "end_frame") { .Some(x) => end_frame = ju32_req(x, "capillary.rain.end_frame")?, .None => {} }
+    Rain {
+        rate_mm_hr: rate,
+        total_depth_mm: jopt_f32(v, "total_depth_mm", "capillary.rain.total_depth_mm")?,
+        drop_radius_m: drop_radius,
+        seed: seed,
+        start_frame: start_frame,
+        end_frame: end_frame,
+    }
+}
+
+priv fn decode_capillary(v: std.json.Value) -> CapillaryConfig fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["pool", "grout", "bed", "drops", "rain", "local_depth_m", "driver", "sigma_n_m", "density_kg_m3", "depth_m", "damping_s", "viscosity", "yield_pa", "wake_gain"], "capillary")?
+    let c = CapillaryConfig.default()
+    match jget(v, "pool") {
+        .Some(x) => if jis_null(x) { c.pool = .None } else { c.pool = .Some(decode_pool(x)?) },
+        .None => {}
+    }
+    match jget(v, "grout") {
+        .Some(x) => if jis_null(x) { c.grout = .None } else { c.grout = .Some(decode_grout(x)?) },
+        .None => {}
+    }
+    match jget(v, "bed") {
+        .Some(x) => c.bed = jvec_f32(x, "capillary.bed")?,
+        .None => {}
+    }
+    match jget(v, "drops") {
+        .Some(x) => {
+            match x {
+                .List { items } => {
+                    let drops = Vec.with_capacity<Drop>(items.len())
+                    let i: u64 = 0u64
+                    while i < items.len() {
+                        drops.push(decode_drop(items[i].clone())?)
+                        i += 1u64
+                    }
+                    c.drops = move drops
+                }
+                _ => fail ba_fluid_gpu.err_config("capillary.drops must be an array"),
+            }
+        }
+        .None => {}
+    }
+    match jget(v, "rain") {
+        .Some(x) => if jis_null(x) { c.rain = .None } else { c.rain = .Some(decode_capillary_rain(x)?) },
+        .None => {}
+    }
+    c.local_depth_m = jopt_f32(v, "local_depth_m", "capillary.local_depth_m")?
+    c.driver = jopt_str(v, "driver", "capillary.driver")?
+    match jget(v, "sigma_n_m") { .Some(x) => c.sigma_n_m = jf32_req(x, "capillary.sigma_n_m")?, .None => {} }
+    match jget(v, "density_kg_m3") { .Some(x) => c.density_kg_m3 = jf32_req(x, "capillary.density_kg_m3")?, .None => {} }
+    match jget(v, "depth_m") { .Some(x) => c.depth_m = jf32_req(x, "capillary.depth_m")?, .None => {} }
+    match jget(v, "damping_s") { .Some(x) => c.damping_s = jf32_req(x, "capillary.damping_s")?, .None => {} }
+    match jget(v, "viscosity") { .Some(x) => c.viscosity = jf32_req(x, "capillary.viscosity")?, .None => {} }
+    match jget(v, "yield_pa") { .Some(x) => c.yield_pa = jf32_req(x, "capillary.yield_pa")?, .None => {} }
+    match jget(v, "wake_gain") { .Some(x) => c.wake_gain = jf32_req(x, "capillary.wake_gain")?, .None => {} }
+    c
+}
+
+priv fn decode_sink(v: std.json.Value) -> Sink fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["center", "radius_m", "rate_m_s"], "shallow_water.sink")?
+    Sink {
+        center: jf32x2_req(jfield(v, "center", "shallow_water.sink")?, "shallow_water.sink.center")?,
+        radius_m: jf32_req(jfield(v, "radius_m", "shallow_water.sink")?, "shallow_water.sink.radius_m")?,
+        rate_m_s: jopt_f32(v, "rate_m_s", "shallow_water.sink.rate_m_s")?,
+    }
+}
+
+priv fn decode_shallow_water(v: std.json.Value) -> ShallowWaterConfig fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["capillary", "bed", "sinks", "warmup_steps", "resolution", "origin_xy", "size_xy", "base_depth_m", "surface_z", "gravity", "drag_rate", "manning_n", "transport", "sponge_border", "sponge_strength", "substeps_per_frame"], "shallow_water")?
+    let c = ShallowWaterConfig.default()
+    match jget(v, "capillary") {
+        .Some(x) => if jis_null(x) { c.capillary = .None } else { c.capillary = .Some(decode_capillary(x)?) },
+        .None => {}
+    }
+    match jget(v, "bed") { .Some(x) => c.bed = jvec_f32(x, "shallow_water.bed")?, .None => {} }
+    match jget(v, "sinks") {
+        .Some(x) => {
+            match x {
+                .List { items } => {
+                    let sinks = Vec.with_capacity<Sink>(items.len())
+                    let i: u64 = 0u64
+                    while i < items.len() {
+                        sinks.push(decode_sink(items[i].clone())?)
+                        i += 1u64
+                    }
+                    c.sinks = move sinks
+                }
+                _ => fail ba_fluid_gpu.err_config("shallow_water.sinks must be an array"),
+            }
+        }
+        .None => {}
+    }
+    match jget(v, "warmup_steps") { .Some(x) => c.warmup_steps = ju32_req(x, "shallow_water.warmup_steps")?, .None => {} }
+    match jget(v, "resolution") { .Some(x) => c.resolution = ju32x2_req(x, "shallow_water.resolution")?, .None => {} }
+    match jget(v, "origin_xy") { .Some(x) => c.origin_xy = jf32x2_req(x, "shallow_water.origin_xy")?, .None => {} }
+    match jget(v, "size_xy") { .Some(x) => c.size_xy = jf32x2_req(x, "shallow_water.size_xy")?, .None => {} }
+    match jget(v, "base_depth_m") { .Some(x) => c.base_depth_m = jf32_req(x, "shallow_water.base_depth_m")?, .None => {} }
+    match jget(v, "surface_z") { .Some(x) => c.surface_z = jf32_req(x, "shallow_water.surface_z")?, .None => {} }
+    match jget(v, "gravity") { .Some(x) => c.gravity = jf32_req(x, "shallow_water.gravity")?, .None => {} }
+    match jget(v, "drag_rate") { .Some(x) => c.drag_rate = jf32_req(x, "shallow_water.drag_rate")?, .None => {} }
+    c.manning_n = jopt_f32(v, "manning_n", "shallow_water.manning_n")?
+    match jget(v, "transport") {
+        .Some(x) => if jis_null(x) { c.transport = .None } else { c.transport = .Some(decode_transport_name(x, "shallow_water.transport")?) },
+        .None => {}
+    }
+    match jget(v, "sponge_border") { .Some(x) => c.sponge_border = jbool_req(x, "shallow_water.sponge_border")?, .None => {} }
+    match jget(v, "sponge_strength") { .Some(x) => c.sponge_strength = jf32_req(x, "shallow_water.sponge_strength")?, .None => {} }
+    match jget(v, "substeps_per_frame") { .Some(x) => c.substeps_per_frame = ju32_req(x, "shallow_water.substeps_per_frame")?, .None => {} }
+    c
+}
+
+priv fn decode_thin_film(v: std.json.Value) -> ThinFilmConfig fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["capillary", "resolution", "origin", "tangent_u", "tangent_v", "width_m", "height_m", "density", "viscosity", "surface_tension", "slip_length", "contact_angle_deg", "hysteresis_pa", "yield_stress", "heterogeneity", "gravity", "absorption_rate", "capture_band_m", "open_bottom", "substeps_per_frame"], "thin_film")?
+    let c = ThinFilmConfig.default()
+    match jget(v, "capillary") {
+        .Some(x) => if jis_null(x) { c.capillary = .None } else { c.capillary = .Some(decode_capillary(x)?) },
+        .None => {}
+    }
+    match jget(v, "resolution") { .Some(x) => c.resolution = ju32x2_req(x, "thin_film.resolution")?, .None => {} }
+    match jget(v, "origin") { .Some(x) => c.origin = jf32x3_req(x, "thin_film.origin")?, .None => {} }
+    match jget(v, "tangent_u") { .Some(x) => c.tangent_u = jf32x3_req(x, "thin_film.tangent_u")?, .None => {} }
+    match jget(v, "tangent_v") { .Some(x) => c.tangent_v = jf32x3_req(x, "thin_film.tangent_v")?, .None => {} }
+    match jget(v, "width_m") { .Some(x) => c.width_m = jf32_req(x, "thin_film.width_m")?, .None => {} }
+    match jget(v, "height_m") { .Some(x) => c.height_m = jf32_req(x, "thin_film.height_m")?, .None => {} }
+    match jget(v, "density") { .Some(x) => c.density = jf32_req(x, "thin_film.density")?, .None => {} }
+    match jget(v, "viscosity") { .Some(x) => c.viscosity = jf32_req(x, "thin_film.viscosity")?, .None => {} }
+    match jget(v, "surface_tension") { .Some(x) => c.surface_tension = jf32_req(x, "thin_film.surface_tension")?, .None => {} }
+    match jget(v, "slip_length") { .Some(x) => c.slip_length = jf32_req(x, "thin_film.slip_length")?, .None => {} }
+    match jget(v, "contact_angle_deg") { .Some(x) => c.contact_angle_deg = jf32_req(x, "thin_film.contact_angle_deg")?, .None => {} }
+    match jget(v, "hysteresis_pa") { .Some(x) => c.hysteresis_pa = jf32_req(x, "thin_film.hysteresis_pa")?, .None => {} }
+    match jget(v, "yield_stress") { .Some(x) => c.yield_stress = jf32_req(x, "thin_film.yield_stress")?, .None => {} }
+    match jget(v, "heterogeneity") { .Some(x) => c.heterogeneity = jf32_req(x, "thin_film.heterogeneity")?, .None => {} }
+    match jget(v, "gravity") { .Some(x) => c.gravity = jf32x3_req(x, "thin_film.gravity")?, .None => {} }
+    match jget(v, "absorption_rate") { .Some(x) => c.absorption_rate = jf32_req(x, "thin_film.absorption_rate")?, .None => {} }
+    match jget(v, "capture_band_m") { .Some(x) => c.capture_band_m = jf32_req(x, "thin_film.capture_band_m")?, .None => {} }
+    match jget(v, "open_bottom") { .Some(x) => c.open_bottom = jbool_req(x, "thin_film.open_bottom")?, .None => {} }
+    match jget(v, "substeps_per_frame") { .Some(x) => c.substeps_per_frame = ju32_req(x, "thin_film.substeps_per_frame")?, .None => {} }
+    c
+}
+
+priv fn decode_puddle(v: std.json.Value) -> Puddle fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["preset", "center", "radius", "shape_noise", "depth_mm", "road_z", "wet_rim_m", "resolution", "preroll_frames", "loop_frames"], "puddle")?
+    Puddle {
+        preset: decode_puddle_preset_name(jfield(v, "preset", "puddle")?, "puddle.preset")?,
+        center: jf32x2_req(jfield(v, "center", "puddle")?, "puddle.center")?,
+        radius: jf32x2_req(jfield(v, "radius", "puddle")?, "puddle.radius")?,
+        shape_noise: jf32_req(jfield(v, "shape_noise", "puddle")?, "puddle.shape_noise")?,
+        depth_mm: jf32_req(jfield(v, "depth_mm", "puddle")?, "puddle.depth_mm")?,
+        road_z: jf32_req(jfield(v, "road_z", "puddle")?, "puddle.road_z")?,
+        wet_rim_m: jf32_req(jfield(v, "wet_rim_m", "puddle")?, "puddle.wet_rim_m")?,
+        resolution: ju32_req(jfield(v, "resolution", "puddle")?, "puddle.resolution")?,
+        preroll_frames: ju32_req(jfield(v, "preroll_frames", "puddle")?, "puddle.preroll_frames")?,
+        loop_frames: ju32_req(jfield(v, "loop_frames", "puddle")?, "puddle.loop_frames")?,
+    }
+}
+
+priv fn decode_surface_chart(v: std.json.Value) -> SurfaceChart fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["resolution", "points"], "surface_drops.chart")?
+    let points_v = jfield(v, "points", "surface_drops.chart")?
+    let points = match points_v {
+        .List { items } => {
+            let out = Vec.with_capacity<[f32; 3]>(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(jf32x3_req(items[i].clone(), "surface_drops.chart.points")?)
+                i += 1u64
+            }
+            out
+        }
+        _ => fail ba_fluid_gpu.err_config("surface_drops.chart.points must be an array"),
+    }
+    SurfaceChart {
+        resolution: ju32x2_req(jfield(v, "resolution", "surface_drops.chart")?, "surface_drops.chart.resolution")?,
+        points: move points,
+    }
+}
+
+priv fn decode_wiper(v: std.json.Value) -> Wiper fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["pivot_m", "radius_m", "angles_deg", "start_s", "duration_s"], "weather.wiper")?
+    Wiper {
+        pivot_m: jf32x2_req(jfield(v, "pivot_m", "weather.wiper")?, "weather.wiper.pivot_m")?,
+        radius_m: jf32x2_req(jfield(v, "radius_m", "weather.wiper")?, "weather.wiper.radius_m")?,
+        angles_deg: jf32x2_req(jfield(v, "angles_deg", "weather.wiper")?, "weather.wiper.angles_deg")?,
+        start_s: jf32_req(jfield(v, "start_s", "weather.wiper")?, "weather.wiper.start_s")?,
+        duration_s: jf32_req(jfield(v, "duration_s", "weather.wiper")?, "weather.wiper.duration_s")?,
+    }
+}
+
+priv fn decode_surface_weather(v: std.json.Value) -> SurfaceWeather fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["surface_velocity", "surface_acceleration", "wind_z", "refog_time_s", "dry_time_s", "condensation", "pixel_size_m", "humidity", "air_c", "glass_c", "edge_cooling_c", "impact_transfer", "substrate", "albedo", "resolution", "wiper"], "weather")?
+    let c = SurfaceWeather.default()
+    match jget(v, "surface_velocity") { .Some(x) => c.surface_velocity = jf32x3_req(x, "weather.surface_velocity")?, .None => {} }
+    match jget(v, "surface_acceleration") { .Some(x) => c.surface_acceleration = jf32x3_req(x, "weather.surface_acceleration")?, .None => {} }
+    match jget(v, "wind_z") { .Some(x) => c.wind_z = jf32_req(x, "weather.wind_z")?, .None => {} }
+    match jget(v, "refog_time_s") { .Some(x) => c.refog_time_s = jf32_req(x, "weather.refog_time_s")?, .None => {} }
+    match jget(v, "dry_time_s") { .Some(x) => c.dry_time_s = jf32_req(x, "weather.dry_time_s")?, .None => {} }
+    match jget(v, "condensation") { .Some(x) => c.condensation = ju32_req(x, "weather.condensation")?, .None => {} }
+    match jget(v, "pixel_size_m") { .Some(x) => c.pixel_size_m = jf32_req(x, "weather.pixel_size_m")?, .None => {} }
+    match jget(v, "humidity") { .Some(x) => c.humidity = jf32_req(x, "weather.humidity")?, .None => {} }
+    match jget(v, "air_c") { .Some(x) => c.air_c = jf32_req(x, "weather.air_c")?, .None => {} }
+    match jget(v, "glass_c") { .Some(x) => c.glass_c = jf32_req(x, "weather.glass_c")?, .None => {} }
+    match jget(v, "edge_cooling_c") { .Some(x) => c.edge_cooling_c = jf32_req(x, "weather.edge_cooling_c")?, .None => {} }
+    match jget(v, "impact_transfer") { .Some(x) => c.impact_transfer = jf32_req(x, "weather.impact_transfer")?, .None => {} }
+    match jget(v, "substrate") { .Some(x) => c.substrate = decode_substrate_name(x, "weather.substrate")?, .None => {} }
+    match jget(v, "albedo") { .Some(x) => c.albedo = jf32x3_req(x, "weather.albedo")?, .None => {} }
+    match jget(v, "resolution") { .Some(x) => c.resolution = ju32x2_req(x, "weather.resolution")?, .None => {} }
+    match jget(v, "wiper") {
+        .Some(x) => if jis_null(x) { c.wiper = .None } else { c.wiper = .Some(decode_wiper(x)?) },
+        .None => {}
+    }
+    c
+}
+
+priv fn decode_surface_drops(v: std.json.Value) -> SurfaceDrops fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["preset", "origin", "tangent_u", "tangent_v", "width_m", "height_m", "count", "sliding", "min_mm", "max_mm", "angle_deg", "receding_deg", "advancing_deg", "density", "tension", "viscosity", "wind_gain", "roughness", "mist", "preroll_frames", "subdivisions", "curvature", "chart", "glass_contact", "caustic_light", "caustic_receiver", "weather"], "surface_drops")?
+    let d = SurfaceDrops.default()
+    d.preset = decode_surface_preset_name(jfield(v, "preset", "surface_drops")?, "surface_drops.preset")?
+    d.origin = jf32x3_req(jfield(v, "origin", "surface_drops")?, "surface_drops.origin")?
+    d.tangent_u = jf32x3_req(jfield(v, "tangent_u", "surface_drops")?, "surface_drops.tangent_u")?
+    d.tangent_v = jf32x3_req(jfield(v, "tangent_v", "surface_drops")?, "surface_drops.tangent_v")?
+    d.width_m = jf32_req(jfield(v, "width_m", "surface_drops")?, "surface_drops.width_m")?
+    d.height_m = jf32_req(jfield(v, "height_m", "surface_drops")?, "surface_drops.height_m")?
+    d.count = ju32_req(jfield(v, "count", "surface_drops")?, "surface_drops.count")?
+    d.sliding = ju32_req(jfield(v, "sliding", "surface_drops")?, "surface_drops.sliding")?
+    d.min_mm = jf32_req(jfield(v, "min_mm", "surface_drops")?, "surface_drops.min_mm")?
+    d.max_mm = jf32_req(jfield(v, "max_mm", "surface_drops")?, "surface_drops.max_mm")?
+    d.angle_deg = jf32_req(jfield(v, "angle_deg", "surface_drops")?, "surface_drops.angle_deg")?
+    d.receding_deg = jf32_req(jfield(v, "receding_deg", "surface_drops")?, "surface_drops.receding_deg")?
+    d.advancing_deg = jf32_req(jfield(v, "advancing_deg", "surface_drops")?, "surface_drops.advancing_deg")?
+    d.density = jf32_req(jfield(v, "density", "surface_drops")?, "surface_drops.density")?
+    d.tension = jf32_req(jfield(v, "tension", "surface_drops")?, "surface_drops.tension")?
+    d.viscosity = jf32_req(jfield(v, "viscosity", "surface_drops")?, "surface_drops.viscosity")?
+    d.wind_gain = jf32_req(jfield(v, "wind_gain", "surface_drops")?, "surface_drops.wind_gain")?
+    d.roughness = jf32_req(jfield(v, "roughness", "surface_drops")?, "surface_drops.roughness")?
+    d.mist = jf32_req(jfield(v, "mist", "surface_drops")?, "surface_drops.mist")?
+    d.preroll_frames = ju32_req(jfield(v, "preroll_frames", "surface_drops")?, "surface_drops.preroll_frames")?
+    d.subdivisions = ju32_req(jfield(v, "subdivisions", "surface_drops")?, "surface_drops.subdivisions")?
+    d.curvature = jf32_req(jfield(v, "curvature", "surface_drops")?, "surface_drops.curvature")?
+    match jget(v, "chart") {
+        .Some(x) => if jis_null(x) { d.chart = .None } else { d.chart = .Some(decode_surface_chart(x)?) },
+        .None => {}
+    }
+    match jget(v, "glass_contact") { .Some(x) => d.glass_contact = jbool_req(x, "surface_drops.glass_contact")?, .None => {} }
+    d.caustic_light = jopt_str(v, "caustic_light", "surface_drops.caustic_light")?
+    d.caustic_receiver = jopt_str(v, "caustic_receiver", "surface_drops.caustic_receiver")?
+    match jget(v, "weather") {
+        .Some(x) => if jis_null(x) { d.weather = .None } else { d.weather = .Some(decode_surface_weather(x)?) },
+        .None => {}
+    }
+    d
+}
+
+priv fn decode_rain_camera(v: std.json.Value) -> RainCamera fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["origin", "forward", "up", "fov_y_deg", "aspect", "near", "far", "fade_m"], "camera")?
+    RainCamera {
+        origin: jf32x3_req(jfield(v, "origin", "camera")?, "camera.origin")?,
+        forward: jf32x3_req(jfield(v, "forward", "camera")?, "camera.forward")?,
+        up: jf32x3_req(jfield(v, "up", "camera")?, "camera.up")?,
+        fov_y_deg: jf32_req(jfield(v, "fov_y_deg", "camera")?, "camera.fov_y_deg")?,
+        aspect: jf32_req(jfield(v, "aspect", "camera")?, "camera.aspect")?,
+        near: jf32_req(jfield(v, "near", "camera")?, "camera.near")?,
+        far: jf32_req(jfield(v, "far", "camera")?, "camera.far")?,
+        fade_m: jf32_req(jfield(v, "fade_m", "camera")?, "camera.fade_m")?,
+    }
+}
+
+priv fn decode_canopy(v: std.json.Value) -> Canopy fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["min", "max", "height"], "canopy")?
+    Canopy {
+        min: jf32x2_req(jfield(v, "min", "canopy")?, "canopy.min")?,
+        max: jf32x2_req(jfield(v, "max", "canopy")?, "canopy.max")?,
+        height: jf32_req(jfield(v, "height", "canopy")?, "canopy.height")?,
+    }
+}
+
+priv fn decode_rain_optics(v: std.json.Value) -> RainOptics fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["tint", "glint", "width", "opacity", "roughness"], "optics")?
+    RainOptics {
+        tint: jf32x3_req(jfield(v, "tint", "optics")?, "optics.tint")?,
+        glint: jf32_req(jfield(v, "glint", "optics")?, "optics.glint")?,
+        width: jf32_req(jfield(v, "width", "optics")?, "optics.width")?,
+        opacity: jf32_req(jfield(v, "opacity", "optics")?, "optics.opacity")?,
+        roughness: jf32_req(jfield(v, "roughness", "optics")?, "optics.roughness")?,
+    }
+}
+
+pub fn decode_rain_config(v: std.json.Value) -> RainConfig fails { ba_fluid_gpu.FluidError } {
+    strict_fields(v, ["preset", "drops", "seed", "fps", "rate_mm_hr", "min_mm", "max_mm", "shutter_angle", "wind", "gust", "shear", "domain_min", "domain_max", "camera", "canopies", "shallow_water", "thin_film", "puddle", "surface_drops", "show_streaks", "optics", "splash", "sleet"], "rain")?
+    let c = RainConfig.default()
+    let preset_str = jstr_req(jfield(v, "preset", "rain")?, "rain.preset")?
+    match RainPreset.from_name(preset_str) {
+        .Some(p) => c.preset = p,
+        .None => fail ba_fluid_gpu.err_config("rain.preset: unknown variant `$preset_str`"),
+    }
+    c.drops = ju32_req(jfield(v, "drops", "rain")?, "rain.drops")?
+    c.seed = ju32_req(jfield(v, "seed", "rain")?, "rain.seed")?
+    c.fps = jf32_req(jfield(v, "fps", "rain")?, "rain.fps")?
+    c.rate_mm_hr = jf32_req(jfield(v, "rate_mm_hr", "rain")?, "rain.rate_mm_hr")?
+    c.min_mm = jf32_req(jfield(v, "min_mm", "rain")?, "rain.min_mm")?
+    c.max_mm = jf32_req(jfield(v, "max_mm", "rain")?, "rain.max_mm")?
+    c.shutter_angle = jf32_req(jfield(v, "shutter_angle", "rain")?, "rain.shutter_angle")?
+    c.wind = jf32x2_req(jfield(v, "wind", "rain")?, "rain.wind")?
+    c.gust = jf32_req(jfield(v, "gust", "rain")?, "rain.gust")?
+    c.shear = jf32_req(jfield(v, "shear", "rain")?, "rain.shear")?
+    c.domain_min = jf32x3_req(jfield(v, "domain_min", "rain")?, "rain.domain_min")?
+    c.domain_max = jf32x3_req(jfield(v, "domain_max", "rain")?, "rain.domain_max")?
+    match jget(v, "camera") {
+        .Some(x) => if jis_null(x) { c.camera = .None } else { c.camera = .Some(decode_rain_camera(x)?) },
+        .None => {}
+    }
+    let canopies_v = jfield(v, "canopies", "rain")?
+    match canopies_v {
+        .List { items } => {
+            let canopies = Vec.with_capacity<Canopy>(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                canopies.push(decode_canopy(items[i].clone())?)
+                i += 1u64
+            }
+            c.canopies = move canopies
+        }
+        _ => fail ba_fluid_gpu.err_config("rain.canopies must be an array"),
+    }
+    match jget(v, "shallow_water") {
+        .Some(x) => if jis_null(x) { c.shallow_water = .None } else { c.shallow_water = .Some(decode_shallow_water(x)?) },
+        .None => {}
+    }
+    match jget(v, "thin_film") {
+        .Some(x) => if jis_null(x) { c.thin_film = .None } else { c.thin_film = .Some(decode_thin_film(x)?) },
+        .None => {}
+    }
+    match jget(v, "puddle") {
+        .Some(x) => if jis_null(x) { c.puddle = .None } else { c.puddle = .Some(decode_puddle(x)?) },
+        .None => {}
+    }
+    match jget(v, "surface_drops") {
+        .Some(x) => if jis_null(x) { c.surface_drops = .None } else { c.surface_drops = .Some(decode_surface_drops(x)?) },
+        .None => {}
+    }
+    match jget(v, "show_streaks") {
+        .Some(x) => c.show_streaks = jbool_req(x, "rain.show_streaks")?,
+        .None => {}
+    }
+    c.optics = decode_rain_optics(jfield(v, "optics", "rain")?)?
+    c.splash = jf32_req(jfield(v, "splash", "rain")?, "rain.splash")?
+    c.sleet = jf32_req(jfield(v, "sleet", "rain")?, "rain.sleet")?
+    c
+}
+
+pub fn rain_config_from_json_value(v: std.json.Value) -> RainConfig fails { ba_fluid_gpu.FluidError } {
+    decode_rain_config(v)?
+}
+
+pub fn rain_config_from_json_str(src: str) -> RainConfig fails { ba_fluid_gpu.FluidError } {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(src)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => decode_rain_config(v)?,
+        .None => fail ba_fluid_gpu.err_config("rain: invalid JSON"),
+    }
+}
+
+priv fn water_sheet() -> CapillaryConfig {
+    CapillaryConfig {
+        density_kg_m3: 1000.0f32,
+        sigma_n_m: 0.072f32,
+        viscosity: 0.001f32,
+        yield_pa: 0.0f32,
+        ..CapillaryConfig.default()
+    }
+}
+
+priv fn window_config() -> ThinFilmConfig {
+    ThinFilmConfig {
+        capillary: .Some(water_sheet()),
+        origin: [-4.0f32, 4.0f32, 0.0f32],
+        tangent_u: [1.0f32, 0.0f32, 0.0f32],
+        tangent_v: [0.0f32, 0.0f32, 1.0f32],
+        width_m: 8.0f32,
+        height_m: 4.0f32,
+        density: 1000.0f32,
+        viscosity: 0.001f32,
+        surface_tension: 0.072f32,
+        slip_length: 2.0e-5f32,
+        contact_angle_deg: 62.0f32,
+        hysteresis_pa: 0.35f32,
+        yield_stress: 0.0f32,
+        heterogeneity: 0.18f32,
+        open_bottom: true,
+        ..ThinFilmConfig.default()
+    }
+}
+
+priv fn receiver_puddle_preset(root: std.json.Value) -> Option<PuddlePreset> fails { ba_fluid_gpu.FluidError } {
+    let patch = match jget(root, "puddle") {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    if jis_null(patch) { return .None }
+    if !jis_obj(patch) { fail ba_fluid_gpu.err_config("rain.puddle must be an object") }
+    match jget(patch, "preset") {
+        .None => .Some(PuddlePreset.default()),
+        .Some(name_v) => {
+            let name = match name_v {
+                .Str { value } => value.clone(),
+                _ => fail ba_fluid_gpu.err_config("rain.puddle.preset must be a name"),
+            }
+            match PuddlePreset.from_name(name) {
+                .Some(p) => .Some(p),
+                .None => fail ba_fluid_gpu.err_config("rain.puddle.preset: unknown variant `$name`"),
+            }
+        }
+    }
+}
+
+priv fn receiver_surface_preset(root: std.json.Value) -> Option<SurfacePreset> fails { ba_fluid_gpu.FluidError } {
+    let patch = match jget(root, "surface_drops") {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    if jis_null(patch) { return .None }
+    if !jis_obj(patch) { fail ba_fluid_gpu.err_config("rain.surface_drops must be an object") }
+    match jget(patch, "preset") {
+        .None => .Some(SurfacePreset.default()),
+        .Some(name_v) => {
+            let name = match name_v {
+                .Str { value } => value.clone(),
+                _ => fail ba_fluid_gpu.err_config("rain.surface_drops.preset must be a name"),
+            }
+            match SurfacePreset.from_name(name) {
+                .Some(p) => .Some(p),
+                .None => fail ba_fluid_gpu.err_config("rain.surface_drops.preset: unknown variant `$name`"),
+            }
+        }
+    }
+}
+
+priv fn patch_has_key(root: std.json.Value, section: str, key: str) -> bool {
+    match jget(root, section) {
+        .Some(v) => jhas(v, key),
+        .None => false,
+    }
+}
+
+pub fn RainConfig.resolve(value: std.json.Value) -> RainConfig fails { ba_fluid_gpu.FluidError } {
+    require(jis_obj(value), "config must be an object")?
+    let base = RainConfig.default()
+    match jget(value, "preset") {
+        .Some(v) => {
+            let name = jstr_req(v, "rain.preset must be a name")?
+            match RainPreset.from_name(name) {
+                .Some(p) => base = p.config(),
+                .None => fail ba_fluid_gpu.err_config("rain.preset: unknown variant `$name`"),
+            }
+        }
+        .None => {}
+    }
+    match jget(value, "camera") {
+        .Some(v) => if jis_obj(v) { base.camera = .Some(RainCamera.default()) },
+        .None => {}
+    }
+    match jget(value, "shallow_water") {
+        .Some(v) => {
+            if jis_obj(v) {
+                base.shallow_water = .Some(ShallowWaterConfig {
+                    capillary: .Some(water_sheet()),
+                    ..ShallowWaterConfig.default()
+                })
+            }
+        },
+        .None => {}
+    }
+    match jget(value, "thin_film") {
+        .Some(v) => if jis_obj(v) { base.thin_film = .Some(window_config()) },
+        .None => {}
+    }
+    match receiver_puddle_preset(value)? {
+        .Some(p) => base.puddle = .Some(p.config()),
+        .None => base.puddle = .None,
+    }
+    match receiver_surface_preset(value)? {
+        .Some(p) => base.surface_drops = .Some(p.config()),
+        .None => base.surface_drops = .None,
+    }
+    let base_value = rain_config_to_json_value(base)
+    let merged = overlay(base_value, value)
+    let config = decode_rain_config(merged)?
+    let floor = config.domain_min[2]
+
+    match std.mem.replace(mut config.puddle, .None) {
+        .Some(p_in) => {
+            let p = p_in
+            if !patch_has_key(value, "puddle", "road_z") {
+                p.road_z = floor
+            }
+            config.puddle = .Some(move p)
+        }
+        .None => {}
+    }
+    match std.mem.replace(mut config.surface_drops, .None) {
+        .Some(d_in) => {
+            let d = d_in.clone()
+            if d.chart is .None && !patch_has_key(value, "surface_drops", "origin") {
+                d.origin[2] = floor
+            }
+            if !patch_has_key(value, "surface_drops", "sliding") {
+                let preset = d.preset.config()
+                let num = preset.sliding.to_u64() * d.count.to_u64() + preset.count.to_u64() / 2u64
+                d.sliding = (num / preset.count.to_u64()).to_u32()
+            }
+            config.surface_drops = .Some(move d)
+        }
+        .None => {}
+    }
+    match std.mem.replace(mut config.shallow_water, .None) {
+        .Some(w_in) => {
+            let w = w_in.clone()
+            if !patch_has_key(value, "shallow_water", "surface_z") {
+                w.surface_z = floor
+            }
+            config.shallow_water = .Some(move w)
+        }
+        .None => {}
+    }
+    match std.mem.replace(mut config.thin_film, .None) {
+        .Some(f_in) => {
+            let f = f_in.clone()
+            if !patch_has_key(value, "thin_film", "origin") {
+                f.origin[2] = floor
+            }
+            if !patch_has_key(value, "thin_film", "height_m") {
+                f.height_m = std.f32.min(f.height_m, config.domain_max[2] - f.origin[2])
+            }
+            config.thin_film = .Some(move f)
+        }
+        .None => {}
+    }
+    config.validate()?
+    move config
+}
+// ---------------------------------------------------------------------------
+// Frame data types, ribbon surface extraction and GPU uniform packing
+// ---------------------------------------------------------------------------
+
+/// Stable, frame-local surface slot. Metric chart coordinates and velocities
+/// are in SI; volumes are in mm^3.
+@derive(Copy, Eq, Show)
+pub struct Bead {
+    pub body: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub motion: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub trail: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub history: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+pub fn Bead.default() -> Bead {
+    Bead {}
+}
+
+/// A shutter interval in metres, shared with WGSL and the disk cache.
+@derive(Copy, Eq, Show)
+pub struct Streak {
+    pub head: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub tail: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub motion: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+pub fn Streak.default() -> Streak {
+    Streak {}
+}
+
+/// Only the camera stream and the requested receiver snapshots leave the GPU.
+@derive(Eq)
+pub struct RainFrame {
+    pub frame: u32 = 0u32
+    pub streaks: Vec<Streak> = []
+    pub water: Vec<[f32; 4]> = []
+    pub film: Vec<[f32; 4]> = []
+    pub beads: Vec<Bead> = []
+    /// Interleaved cleared fraction and wet fraction, U fastest (RN03 only).
+    pub traces: Vec<[f32; 2]> = []
+    /// Nucleation sites: chart UV, optical volume (mm^3) and radius (m).
+    pub condensation: Vec<[f32; 4]> = []
+}
+
+pub fn RainFrame.default() -> RainFrame {
+    RainFrame {}
+}
+
+priv fn any_orthonormal(v: [f32; 3]) -> [f32; 3] {
+    if std.f32.abs(v[0]) > std.f32.abs(v[2]) {
+        normalize3_unit([-v[1], v[0], 0.0f32], [0.0f32, 1.0f32, 0.0f32])
+    } else {
+        normalize3_unit([0.0f32, -v[2], v[1]], [1.0f32, 0.0f32, 0.0f32])
+    }
+}
+
+priv fn normalize3_tiny(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let l2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+    if l2 > 1.0e-24f32 && std.f32.is_finite(l2) {
+        let inv = 1.0f32 / std.f32.sqrt(l2)
+        [v[0] * inv, v[1] * inv, v[2] * inv]
+    } else {
+        fallback
+    }
+}
+
+/// Expand cached shutter intervals into tapered, camera-facing ribbons.
+pub fn streak_surface(
+    config: RainConfig,
+    streaks: [Streak],
+    eye: Option<[f32; 3]>,
+) -> ba_fluid_gpu.Surface fails { ba_fluid_gpu.FluidError } {
+    let fan: [u32; 6] = [0u32, 1u32, 3u32, 1u32, 2u32, 3u32]
+    let positions = Vec.with_capacity<[f32; 3]>(streaks.len() * 4u64)
+    let indices = Vec.with_capacity<u32>(streaks.len() * 6u64)
+    let weights = Vec.with_capacity<f32>(streaks.len() * 4u64)
+    let kinds = Vec.with_capacity<f32>(streaks.len() * 4u64)
+    let si: u64 = 0u64
+    while si < streaks.len() {
+        let streak = streaks[si]
+        let open = streak.tail
+        let close = streak.head
+        let radius = 0.5f32 * close[3]
+        let glint = open[3]
+        let tail = [open[0], open[1], open[2]]
+        let head = [close[0], close[1], close[2]]
+        let center = [
+            (tail[0] + head[0]) * 0.5f32,
+            (tail[1] + head[1]) * 0.5f32,
+            (tail[2] + head[2]) * 0.5f32,
+        ]
+        let max_c = std.f32.max(
+            std.f32.max(std.f32.abs(center[0]), std.f32.abs(center[1])),
+            std.f32.max(std.f32.abs(center[2]), 1.0f32),
+        )
+        if radius <= std.f32.EPSILON * max_c {
+            si += 1u64
+            continue
+        }
+        let facing = match eye {
+            .Some(p) => normalize3_tiny([p[0] - center[0], p[1] - center[1], p[2] - center[2]], [0.0f32, -1.0f32, 0.0f32]),
+            .None => [0.0f32, -1.0f32, 0.0f32],
+        }
+        let across = ba_fluid_gpu.v3_cross(facing, [head[0] - tail[0], head[1] - tail[1], head[2] - tail[2]])
+        let projected = ba_fluid_gpu.v3_len(across)
+        let side = normalize3_tiny(across, any_orthonormal(facing))
+        if projected < close[3] {
+            let half = ba_fluid_gpu.v3_scale(ba_fluid_gpu.v3_cross(side, facing), radius)
+            tail = [center[0] - half[0], center[1] - half[1], center[2] - half[2]]
+            head = [center[0] + half[0], center[1] + half[1], center[2] + half[2]]
+        }
+        let opacity = ba_fluid_gpu.clamp_f32(config.optics.opacity * 0.55f32, 0.05f32, 0.78f32)
+        let peak_src = std.f32.sqrt(close[3] / std.f32.max(projected, close[3]))
+        let peak = ba_fluid_gpu.clamp_f32(glint * peak_src, 0.0f32, 1.0f32) * opacity
+        let phase = std.f32.fract(glint * 23.0f32)
+        let offset = ba_fluid_gpu.v3_scale(side, radius)
+        let t = 0.38f32 + 0.26f32 * phase
+        let ridge = ba_fluid_gpu.v3_add(
+            ba_fluid_gpu.v3_lerp(tail, head, t),
+            ba_fluid_gpu.v3_scale(facing, 0.15f32 * radius),
+        )
+        let v0 = tail
+        let v1 = [ridge[0] - offset[0], ridge[1] - offset[1], ridge[2] - offset[2]]
+        let v2 = head
+        let v3 = [ridge[0] + offset[0], ridge[1] + offset[1], ridge[2] + offset[2]]
+        let vertex_weights: [f32; 4] = [
+            0.0f32,
+            peak * (0.92f32 - 0.4f32 * phase),
+            0.0f32,
+            peak * (0.52f32 + 0.4f32 * phase),
+        ]
+        let kind = streak.motion[3]
+        if !std.f32.is_finite(kind)
+            || !ba_fluid_gpu.v3_finite(v0) || !ba_fluid_gpu.v3_finite(v1)
+            || !ba_fluid_gpu.v3_finite(v2) || !ba_fluid_gpu.v3_finite(v3)
+            || !std.f32.is_finite(vertex_weights[0]) || !std.f32.is_finite(vertex_weights[1])
+            || !std.f32.is_finite(vertex_weights[2]) || !std.f32.is_finite(vertex_weights[3])
+        {
+            fail ba_fluid_gpu.err_config("non-finite rain mesh data")
+        }
+        let base = positions.len().to_u32()
+        positions.push(v0)
+        positions.push(v1)
+        positions.push(v2)
+        positions.push(v3)
+        let fi: u64 = 0u64
+        while fi < 6u64 {
+            indices.push(base + fan[fi])
+            fi += 1u64
+        }
+        weights.push(vertex_weights[0])
+        weights.push(vertex_weights[1])
+        weights.push(vertex_weights[2])
+        weights.push(vertex_weights[3])
+        kinds.push(kind)
+        kinds.push(kind)
+        kinds.push(kind)
+        kinds.push(kind)
+        si += 1u64
+    }
+    let mesh = ba_fluid_gpu.FluidMesh {
+        positions: move positions,
+        normals: [],
+        velocities: [],
+        indices: move indices,
+        active_cells: 0u32,
+        vertex_overflow: false,
+        triangle_overflow: false,
+        extract_ms: 0.0f64,
+    }
+    let scalars = Vec.with_capacity<ba_fluid_gpu.PointField>(2u64)
+    scalars.push(ba_fluid_gpu.PointField { name: "rain_weight", values: move weights })
+    scalars.push(ba_fluid_gpu.PointField { name: "rain_kind", values: move kinds })
+    ba_fluid_gpu.Surface { mesh: move mesh, scalars: move scalars }
+}
+
+/// Exactly one 16-byte lane per WGSL member; 17 lanes = 68 u32 words.
+pub const PARAMS_WORDS: u32 = 68u32
+
+@derive(Eq, Show)
+pub struct Params {
+    pub counts: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    pub dims: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    priv low: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    priv span: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    priv spectrum: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    priv wind: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    priv look: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    priv eye: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    priv front: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    priv right: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    priv up: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    priv water: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    priv plane: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    priv u: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    priv v: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    priv normal: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub modes: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+}
+
+pub fn Params.default() -> Params {
+    Params {}
+}
+
+pub fn Params.new(c: RainConfig, water: Option<ShallowWaterConfig>) -> Params {
+    let lo = c.domain_min
+    let hi = c.domain_max
+    let span = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]
+    let wind = c.flight_wind()
+    let dt = 1.0f32 / c.fps
+    let lambda = 4.1f32 * std.f32.pow(c.rate_mm_hr, -0.21f32)
+    let tail = 1.0f32 - std.f32.exp(-lambda * (c.max_mm - c.min_mm))
+    let scale = if c.preset == RainPreset.BloodRain { 1.03f32 } else { 1.0f32 }
+    let moment = 0.0f64
+    let mi: u64 = 0u64
+    while mi < 256u64 {
+        let q = (mi.to_f64() + 0.5f64) / 256.0f64
+        let d = c.min_mm.to_f64()
+            - std.f64.ln(1.0f64 - q * tail.to_f64()) / lambda.to_f64()
+        let term = d * d * d * 64.0f64 * (9.65f64 - 10.3f64 * std.f64.exp(-0.6f64 * d))
+        moment += term
+        mi += 1u64
+    }
+    moment = moment / 256.0f64
+    let span_product = span[0] * span[1] * span[2]
+    let flux = c.rate_mm_hr.to_f64() / 3.6e6f64 * span_product.to_f64()
+    let volume_f32 = scale * (1.0f32 - 0.17f32 * c.sleet)
+    let volume = flux / (moment * c.drops.to_f64() * volume_f32.to_f64())
+    let p = Params {
+        counts: [c.drops, c.seed, 1u32, c.canopies.len().to_u32()],
+        dims: [0u32, 0u32, 0u32, 0u32],
+        low: [lo[0], lo[1], lo[2], dt],
+        span: [span[0], span[1], span[2], dt * c.shutter_angle / 360.0f32],
+        spectrum: [c.min_mm, tail, 1.0f32 / lambda, scale],
+        wind: [wind[0], wind[1], c.gust, c.shear],
+        look: [c.optics.width, c.sleet, c.splash, volume.to_f32()],
+        eye: [0.0f32; 4],
+        front: [0.0f32; 4],
+        right: [0.0f32; 4],
+        up: [0.0f32; 4],
+        water: [0.0f32; 4],
+        plane: [0.0f32; 4],
+        u: [0.0f32; 4],
+        v: [0.0f32; 4],
+        normal: [0.0f32; 4],
+        modes: [
+            if c.puddle is .Some(_) { 1u32 } else { 0u32 },
+            if c.surface_drops is .Some(_) { 1u32 } else { 0u32 },
+            if c.show_streaks { 1u32 } else { 0u32 },
+            0u32,
+        ],
+    }
+    match c.camera {
+        .Some(cam) => {
+            let front = normalize3_unit(cam.forward, [0.0f32, 1.0f32, 0.0f32])
+            let right = normalize3_unit(ba_fluid_gpu.v3_cross(front, cam.up), [1.0f32, 0.0f32, 0.0f32])
+            let ty = std.f32.tan(0.5f32 * to_radians_f32(cam.fov_y_deg))
+            p.eye = [cam.origin[0], cam.origin[1], cam.origin[2], cam.near]
+            p.front = [front[0], front[1], front[2], cam.far]
+            p.right = [right[0], right[1], right[2], ty * cam.aspect]
+            let upv = ba_fluid_gpu.v3_cross(right, front)
+            p.up = [upv[0], upv[1], upv[2], ty]
+            p.normal[3] = cam.fade_m
+        }
+        .None => {}
+    }
+    match water {
+        .Some(w) => {
+            p.dims[0] = w.resolution[0]
+            p.dims[1] = w.resolution[1]
+            p.water = [w.origin_xy[0], w.origin_xy[1], w.size_xy[0], w.size_xy[1]]
+            p.plane[3] = w.surface_z
+        }
+        .None => {}
+    }
+    match c.thin_film {
+        .Some(f) => {
+            p.dims[2] = f.resolution[0]
+            p.dims[3] = f.resolution[1]
+            p.plane[0] = f.origin[0]
+            p.plane[1] = f.origin[1]
+            p.plane[2] = f.origin[2]
+            let uu = normalize3_unit(f.tangent_u, [1.0f32, 0.0f32, 0.0f32])
+            let vv = normalize3_unit(f.tangent_v, [0.0f32, 0.0f32, 1.0f32])
+            p.u = [uu[0], uu[1], uu[2], f.width_m]
+            p.v = [vv[0], vv[1], vv[2], f.height_m]
+            let nrm = f.normal()
+            p.normal[0] = nrm[0]
+            p.normal[1] = nrm[1]
+            p.normal[2] = nrm[2]
+        }
+        .None => {}
+    }
+    match c.surface_drops {
+        .Some(d) => {
+            match d.weather {
+                .Some(w) => {
+                    p.modes[1] = 2u32
+                    p.modes[3] = std.f32.to_bits(w.surface_velocity[2])
+                }
+                .None => {}
+            }
+            p.plane[0] = d.origin[0]
+            p.plane[1] = d.origin[1]
+            p.plane[2] = d.origin[2]
+            let uu = normalize3_unit(d.tangent_u, [1.0f32, 0.0f32, 0.0f32])
+            let vv = normalize3_unit(d.tangent_v, [0.0f32, 0.0f32, 1.0f32])
+            p.u = [uu[0], uu[1], uu[2], d.width_m]
+            p.v = [vv[0], vv[1], vv[2], d.height_m]
+            let nrm = d.normal()
+            p.normal[0] = nrm[0]
+            p.normal[1] = nrm[1]
+            p.normal[2] = nrm[2]
+        }
+        .None => {}
+    }
+    p
+}
+
+priv fn push4_u32(mut out: Vec<u32>, a: [u32; 4]) {
+    out.push(a[0])
+    out.push(a[1])
+    out.push(a[2])
+    out.push(a[3])
+}
+
+priv fn push4_f32_words(mut out: Vec<u32>, a: [f32; 4]) {
+    out.push(std.f32.to_bits(a[0]))
+    out.push(std.f32.to_bits(a[1]))
+    out.push(std.f32.to_bits(a[2]))
+    out.push(std.f32.to_bits(a[3]))
+}
+
+pub fn Params.to_words(p: Params) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(68u64)
+    push4_u32(mut out, p.counts)
+    push4_u32(mut out, p.dims)
+    push4_f32_words(mut out, p.low)
+    push4_f32_words(mut out, p.span)
+    push4_f32_words(mut out, p.spectrum)
+    push4_f32_words(mut out, p.wind)
+    push4_f32_words(mut out, p.look)
+    push4_f32_words(mut out, p.eye)
+    push4_f32_words(mut out, p.front)
+    push4_f32_words(mut out, p.right)
+    push4_f32_words(mut out, p.up)
+    push4_f32_words(mut out, p.water)
+    push4_f32_words(mut out, p.plane)
+    push4_f32_words(mut out, p.u)
+    push4_f32_words(mut out, p.v)
+    push4_f32_words(mut out, p.normal)
+    push4_u32(mut out, p.modes)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Contact geometry for the precipitation shader (binding 8)
+// ---------------------------------------------------------------------------
+
+/// Analytic case needs only 1/R; every other plane and cylinder parameter is
+/// already in the rain uniform. Sampled charts reuse the collider BVH tree.
+pub fn geometry(c: SurfaceDrops) -> Vec<[f32; 4]> {
+    let chart = match c.chart {
+        .Some(ch) => ch,
+        .None => return [[c.curvature / c.width_m, 0.0f32, 0.0f32, 0.0f32]],
+    }
+    let nx = chart.resolution[0]
+    let ny = chart.resolution[1]
+    let tri_count = 2u64 * (nx - 1u32).to_u64() * (ny - 1u32).to_u64()
+    let triangles = Vec.with_capacity<[u32; 3]>(tri_count)
+    let y: u32 = 0u32
+    while y + 1u32 < ny {
+        let x: u32 = 0u32
+        while x + 1u32 < nx {
+            let i = x + y * nx
+            triangles.push([i, i + 1u32, i + nx + 1u32])
+            triangles.push([i, i + nx + 1u32, i + nx])
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let nodes = ba_fluid_gpu.collider.mesh_bvh(chart.points.view_of(), triangles.view_of())
+    let end = 1u64 + 5u64 * nodes.len()
+    let rows = Vec.with_capacity<[f32; 4]>(end)
+    rows.push([0.0f32, end.to_f32(), (nx - 1u32).to_f32(), (ny - 1u32).to_f32()])
+    let ni: u64 = 0u64
+    while ni < nodes.len() {
+        let node = nodes[ni]
+        let lo = node.lo
+        let hi = node.hi
+        rows.push([lo[0], lo[1], lo[2], (1u64 + 5u64 * node.end.to_u64()).to_f32()])
+        rows.push([hi[0], hi[1], hi[2], node.tri.to_f32()])
+        let tri = triangles[node.tri.to_u64()]
+        let a = chart.points[tri[0].to_u64()]
+        let b = chart.points[tri[1].to_u64()]
+        let cc = chart.points[tri[2].to_u64()]
+        let n = if (node.tri & 1u32) == 0u32 {
+            ba_fluid_gpu.v3_cross(
+                [b[0] - a[0], b[1] - a[1], b[2] - a[2]],
+                [cc[0] - b[0], cc[1] - b[1], cc[2] - b[2]],
+            )
+        } else {
+            ba_fluid_gpu.v3_cross(
+                [b[0] - cc[0], b[1] - cc[1], b[2] - cc[2]],
+                [cc[0] - a[0], cc[1] - a[1], cc[2] - a[2]],
+            )
+        }
+        let m = vec3_max_abs(n)
+        let n = [n[0] / m, n[1] / m, n[2] / m]
+        rows.push([a[0], a[1], a[2], n[0]])
+        rows.push([b[0], b[1], b[2], n[1]])
+        rows.push([cc[0], cc[1], cc[2], n[2]])
+        ni += 1u64
+    }
+    rows
+}
+
+// ---------------------------------------------------------------------------
+// RainConfig JSON convenience methods
+// ---------------------------------------------------------------------------
+
+pub fn RainConfig.to_json_str(c: RainConfig) -> str {
+    rain_config_to_json_str(c)
+}
+
+pub fn RainConfig.to_json_value(c: RainConfig) -> std.json.Value {
+    rain_config_to_json_value(c)
+}
+
+pub fn RainConfig.from_json_value(v: std.json.Value) -> RainConfig fails { ba_fluid_gpu.FluidError } {
+    rain_config_from_json_value(v)?
+}
+
+pub fn RainConfig.from_json_str(src: str) -> RainConfig fails { ba_fluid_gpu.FluidError } {
+    rain_config_from_json_str(src)?
+}

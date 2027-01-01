@@ -1,0 +1,114 @@
+// CONTRACT: gas_brick_gather (WGSL gas_brick_gather.wgsl)
+//
+// Entry point: gather_bricks
+//   workgroup size: (64, 1, 1)
+//   param_words   : 12 (multiple of 4)
+//   Dispatch      : 1D flat thread index via ba_fluid_gpu.kc.flat_id(64) =
+//                   gid.x + gid.y * (65535 * 64); host uses dispatch_1d(total, 64).
+//
+// pr_params word layout (u32 words, all little-endian):
+//   word 0 : grid_dims.x = nx
+//   word 1 : grid_dims.y = ny
+//   word 2 : grid_dims.z = nz
+//   word 3 : grid_dims.w = active_brick_count
+//   word 4 : active_bricks_len (elements, WGSL arrayLength(&active_bricks))
+//   word 5 : scalars_in_len    (elements, WGSL arrayLength(&scalars_in))
+//   word 6 : scalars_out_len   (elements, WGSL arrayLength(&scalars_out))
+//   word 7 : vel_in_len        (elements, WGSL arrayLength(&vel_in))
+//   word 8 : vel_out_len       (elements, WGSL arrayLength(&vel_out))
+//   word 9 : _pad (0)
+//   word 10: _pad (0)
+//   word 11: _pad (0)
+//
+// Buffer slots used by gather_bricks:
+//   ro_f(0) = scalars_in    (array<vec4<f32>>, word-addressed via load_at)
+//   ro_f(1) = vel_in        (array<vec4<f32>>, word-addressed via load_at)
+//   ro_u(0) = active_bricks (array<u32>, word-addressed via load_raw_u32)
+//   rw_f(0) = scalars_out   (array<vec4<f32>>, word-addressed)
+//   rw_f(1) = vel_out       (array<vec4<f32>>, word-addressed)
+//
+// Constants:
+//   BRICK_AXIS   = 8u
+//   BRICK_VOXELS = 512u
+//   WG_SIZE      = 64u
+
+namespace ba_fluid_gpu.k.gas_brick_gather
+
+pub const PARAM_WORDS: u32 = 12u32
+
+pub const SLOT_SCALARS_IN: u32 = 0u32
+pub const SLOT_VEL_IN: u32 = 1u32
+pub const SLOT_ACTIVE_BRICKS: u32 = 0u32
+pub const SLOT_SCALARS_OUT: u32 = 0u32
+pub const SLOT_VEL_OUT: u32 = 1u32
+
+pub const BRICK_AXIS: u32 = 8u32
+pub const BRICK_VOXELS: u32 = 512u32
+pub const WG_SIZE: u32 = 64u32
+
+pub fn kernel_names() -> Vec<str> {
+    let out: Vec<str> = ["gather_bricks"]
+    out
+}
+
+pub fn build(name: str) -> Option<ba_fluid_gpu.KernelSpec> fails { ba_fluid_gpu.FluidError } {
+    if name == "gather_bricks" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "gas_brick_gather",
+            name: "gather_bricks",
+            param_words: PARAM_WORDS,
+            program: gather_bricks_program()?,
+        })
+    }
+    .None
+}
+
+priv fn gather_bricks_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let nx = ba_fluid_gpu.kc.pu(0u32)
+        let ny = ba_fluid_gpu.kc.pu(1u32)
+        let nz = ba_fluid_gpu.kc.pu(2u32)
+        let total = ba_fluid_gpu.kc.pu(3u32).mul(ba_fluid_gpu.kc.u(BRICK_VOXELS))
+        let row = ba_fluid_gpu.kc.flat_id(WG_SIZE)
+        graphics.shaders.return_if(row.ge(total))
+
+        let brick = row.div(ba_fluid_gpu.kc.u(BRICK_VOXELS))
+        graphics.shaders.return_if(brick.ge(ba_fluid_gpu.kc.pu(4u32)))
+
+        let local = row.sub(brick.mul(ba_fluid_gpu.kc.u(BRICK_VOXELS)))
+        let key = graphics.shaders.load_raw_u32(SLOT_ACTIVE_BRICKS, brick)
+        let axis = ba_fluid_gpu.kc.u(BRICK_AXIS)
+        let base_x = key.bit_and(ba_fluid_gpu.kc.u(1023u32)).mul(axis)
+        let base_y = key.shr(ba_fluid_gpu.kc.u(10u32)).bit_and(ba_fluid_gpu.kc.u(1023u32)).mul(axis)
+        let base_z = key.shr(ba_fluid_gpu.kc.u(20u32)).mul(axis)
+        let x = base_x.add(local.bit_and(ba_fluid_gpu.kc.u(7u32)))
+        let y = base_y.add(local.shr(ba_fluid_gpu.kc.u(3u32)).bit_and(ba_fluid_gpu.kc.u(7u32)))
+        let z = base_z.add(local.shr(ba_fluid_gpu.kc.u(6u32)))
+
+        let zero4 = graphics.shaders.splat4(ba_fluid_gpu.kc.f(0.0f32))
+        let s_l = ba_fluid_gpu.kc.lv4(zero4)
+        let v_l = ba_fluid_gpu.kc.lv4(zero4)
+
+        let in_grid = x.lt(nx).and(y.lt(ny)).and(z.lt(nz))
+        graphics.shaders.begin_if(in_grid)
+            let cell = x.add(y.mul(nx)).add(z.mul(nx).mul(ny))
+            graphics.shaders.begin_if(cell.lt(ba_fluid_gpu.kc.pu(5u32)))
+                s_l.set(ba_fluid_gpu.kc.ro_f_v4(SLOT_SCALARS_IN, cell))
+            graphics.shaders.end_if()
+            graphics.shaders.begin_if(cell.lt(ba_fluid_gpu.kc.pu(7u32)))
+                v_l.set(ba_fluid_gpu.kc.ro_f_v4(SLOT_VEL_IN, cell))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+
+        let rw_scalars = graphics.shaders.rw_buffer_f32(SLOT_SCALARS_OUT)
+        let rw_vel = graphics.shaders.rw_buffer_f32(SLOT_VEL_OUT)
+        graphics.shaders.begin_if(row.lt(ba_fluid_gpu.kc.pu(6u32)))
+            ba_fluid_gpu.kc.rw_f_store_v4(rw_scalars, row, s_l.get())
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(row.lt(ba_fluid_gpu.kc.pu(8u32)))
+            ba_fluid_gpu.kc.rw_f_store_v4(rw_vel, row, v_l.get())
+        graphics.shaders.end_if()
+
+        ba_fluid_gpu.kc.finish_checked(WG_SIZE, 1u32, 1u32, "gas_brick_gather.gather_bricks")?
+    }
+}

@@ -1,0 +1,482 @@
+// CONTRACT: sparse_bricks (WGSL crates/ba-fluid-gpu/shaders/sparse_bricks.wgsl)
+//
+// Entry points (group "sparse_bricks", all param_words = 24):
+//   clear_bricks         workgroup_size (64, 1, 1); 1D flatten via kc.flat_id(64) = gid.x + gid.y*(65535*64)
+//   mark_liquid_bricks   workgroup_size (64, 1, 1); 1D flatten via kc.flat_id(64)
+//   mark_gas_bricks      workgroup_size (64, 1, 1); 1D flatten via kc.flat_id(64)
+//   compact_bricks       workgroup_size (64, 1, 1); 1D flatten via kc.flat_id(64)
+//   write_dispatch_args  workgroup_size (1, 1, 1); exactly 1 workgroup (1, 1, 1); reads dispatch_id() == (0,0,0)
+//
+// pr_params word layout (24 u32 words, multiple of 4):
+//   Original GpuSparseParams uniform (16 words, verbatim):
+//     word  0: grid_dims.x = nx (voxels)
+//     word  1: grid_dims.y = ny
+//     word  2: grid_dims.z = nz
+//     word  3: grid_dims.w = particle_count (liquid pass; gas pass ignores)
+//     word  4: brick_dims.x = bricks_x (0 => derive ceil(nx/8))
+//     word  5: brick_dims.y = bricks_y
+//     word  6: brick_dims.z = bricks_z
+//     word  7: brick_dims.w = 8 (informational, unused)
+//     word  8: pool.x = max_active_bricks (0 => use active_bricks_len)
+//     word  9: pool.y = data_stride_vec4 (0 => 5 for liquid pass)
+//     word 10: pool.z = reserved/halo (unused; liquid pass always flags full 1-brick halo)
+//     word 11: pool.w = gas_threshold_bits (bitcast<f32>; 0 => DEFAULT_GAS_THRESH 0.01)
+//     word 12: domain_min_inv_dx.x = min_x (f32 bits)
+//     word 13: domain_min_inv_dx.y = min_y (f32 bits)
+//     word 14: domain_min_inv_dx.z = min_z (f32 bits)
+//     word 15: domain_min_inv_dx.w = inv_dx (f32 bits)
+//   Trailing arrayLength counts (WGSL element counts, NOT words or bytes):
+//     word 16: data_in_len       = arrayLength(&data_in)       (vec4<f32> elements)
+//     word 17: brick_flags_len   = arrayLength(&brick_flags)   (u32 elements)
+//     word 18: page_table_len    = arrayLength(&page_table)    (u32 elements)
+//     word 19: active_bricks_len = arrayLength(&active_bricks) (u32 elements)
+//     word 20: counters_len      = arrayLength(&counters)      (u32 elements)
+//     word 21: dispatch_args_len = arrayLength(&dispatch_args) (u32 elements)
+//     word 22: _pad (0)
+//     word 23: _pad (0)
+//
+// Buffer slots (global slot constants exported below):
+//   ro_u(0) = SLOT_DATA_IN       data_in       (read raw u32 for bit-exactness; floats via .as_f32())
+//   rw_u(0) = SLOT_BRICK_FLAGS   brick_flags   (atomic<u32>)
+//   rw_u(1) = SLOT_PAGE_TABLE    page_table    (plain u32)
+//   rw_u(2) = SLOT_ACTIVE_BRICKS active_bricks (plain u32)
+//   rw_u(3) = SLOT_COUNTERS      counters      (atomic<u32>)
+//   rw_u(4) = SLOT_DISPATCH_ARGS dispatch_args (plain u32)
+//   (no rw_i slots; rw_u max slot 4)
+//
+// Exact slots and param words ACTUALLY used per entry point:
+//   clear_bricks:        rw_u(0) brick_flags, rw_u(1) page_table, rw_u(3) counters;
+//                        words 0..2, 4..6, 17, 18, 20
+//   mark_liquid_bricks:  ro_u(0) data_in, rw_u(0) brick_flags;
+//                        words 0..6, 9, 12..17
+//   mark_gas_bricks:     ro_u(0) data_in, rw_u(0) brick_flags;
+//                        words 0..2, 4..6, 11, 16, 17
+//   compact_bricks:      rw_u(0) brick_flags, rw_u(1) page_table, rw_u(2) active_bricks, rw_u(3) counters;
+//                        words 0..2, 4..6, 8, 17, 18, 19
+//   write_dispatch_args: rw_u(3) counters, rw_u(4) dispatch_args;
+//                        words 8, 19, 21
+
+namespace ba_fluid_gpu.k.sparse_bricks
+
+pub const PARAM_WORDS: u32 = 24u32
+
+pub const SLOT_DATA_IN: u32 = 0u32
+pub const SLOT_BRICK_FLAGS: u32 = 0u32
+pub const SLOT_PAGE_TABLE: u32 = 1u32
+pub const SLOT_ACTIVE_BRICKS: u32 = 2u32
+pub const SLOT_COUNTERS: u32 = 3u32
+pub const SLOT_DISPATCH_ARGS: u32 = 4u32
+
+pub const BRICK_AXIS: u32 = 8u32
+pub const BRICK_AXIS_SHIFT: u32 = 3u32
+pub const BRICK_MASK: u32 = 1023u32
+pub const DEFAULT_LIQUID_STRIDE: u32 = 5u32
+pub const DEFAULT_GAS_THRESH: f32 = 0.01f32
+pub const GAS_TEMP_THRESH: f32 = 315.0f32
+pub const OVERFLOW_ACTIVE_BRICKS: u32 = 4u32
+pub const FLAG_MARK: u32 = 1u32
+pub const PARTICLE_ALIVE: u32 = 1u32
+pub const WG_SIZE: u32 = 64u32
+
+@derive(Copy)
+priv struct BrickCounts {
+    priv x: graphics.shaders.Uint
+    priv y: graphics.shaders.Uint
+    priv z: graphics.shaders.Uint
+}
+
+pub fn kernel_names() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("clear_bricks")
+    out.push("mark_liquid_bricks")
+    out.push("mark_gas_bricks")
+    out.push("compact_bricks")
+    out.push("write_dispatch_args")
+    move out
+}
+
+pub fn build(name: str) -> Option<ba_fluid_gpu.KernelSpec> fails { ba_fluid_gpu.FluidError } {
+    if name == "clear_bricks" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "sparse_bricks",
+            name: "clear_bricks",
+            param_words: PARAM_WORDS,
+            program: clear_bricks_program()?,
+        })
+    }
+    if name == "mark_liquid_bricks" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "sparse_bricks",
+            name: "mark_liquid_bricks",
+            param_words: PARAM_WORDS,
+            program: mark_liquid_bricks_program()?,
+        })
+    }
+    if name == "mark_gas_bricks" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "sparse_bricks",
+            name: "mark_gas_bricks",
+            param_words: PARAM_WORDS,
+            program: mark_gas_bricks_program()?,
+        })
+    }
+    if name == "compact_bricks" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "sparse_bricks",
+            name: "compact_bricks",
+            param_words: PARAM_WORDS,
+            program: compact_bricks_program()?,
+        })
+    }
+    if name == "write_dispatch_args" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "sparse_bricks",
+            name: "write_dispatch_args",
+            param_words: PARAM_WORDS,
+            program: write_dispatch_args_program()?,
+        })
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Helpers (exact WGSL port)
+// ---------------------------------------------------------------------------
+
+priv fn brick_counts() -> BrickCounts needs { graphics.shaders.Build } {
+    let nx = ba_fluid_gpu.kc.pu(0u32)
+    let ny = ba_fluid_gpu.kc.pu(1u32)
+    let nz = ba_fluid_gpu.kc.pu(2u32)
+    let shift = ba_fluid_gpu.kc.u(BRICK_AXIS_SHIFT)
+    let round = ba_fluid_gpu.kc.u(BRICK_AXIS - 1u32)
+    let dx = nx.add(round).shr(shift)
+    let dy = ny.add(round).shr(shift)
+    let dz = nz.add(round).shr(shift)
+    let gx = ba_fluid_gpu.kc.pu(4u32)
+    let gy = ba_fluid_gpu.kc.pu(5u32)
+    let gz = ba_fluid_gpu.kc.pu(6u32)
+    let zero = ba_fluid_gpu.kc.u(0u32)
+    let use_given = gx.gt(zero).and(gy.gt(zero)).and(gz.gt(zero))
+    BrickCounts {
+        x: ba_fluid_gpu.kc.wsel_u(dx, gx, use_given),
+        y: ba_fluid_gpu.kc.wsel_u(dy, gy, use_given),
+        z: ba_fluid_gpu.kc.wsel_u(dz, gz, use_given),
+    }
+}
+
+priv fn total_brick_count(c: BrickCounts) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    c.x.mul(c.y).mul(c.z)
+}
+
+priv fn brick_key(bx: graphics.shaders.Uint, by: graphics.shaders.Uint, bz: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let m = ba_fluid_gpu.kc.u(BRICK_MASK)
+    bx.bit_and(m).bit_or(by.bit_and(m).shl(ba_fluid_gpu.kc.u(10u32))).bit_or(bz.bit_and(m).shl(ba_fluid_gpu.kc.u(20u32)))
+}
+
+priv fn liquid_stride() -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let s = ba_fluid_gpu.kc.pu(9u32)
+    ba_fluid_gpu.kc.wsel_u(ba_fluid_gpu.kc.u(DEFAULT_LIQUID_STRIDE), s, s.gt(ba_fluid_gpu.kc.u(0u32)))
+}
+
+priv fn gas_threshold() -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let bits = ba_fluid_gpu.kc.pu(11u32)
+    let nonzero = bits.eq(ba_fluid_gpu.kc.u(0u32)).not()
+    ba_fluid_gpu.kc.wsel_f(ba_fluid_gpu.kc.f(DEFAULT_GAS_THRESH), bits.as_f32(), nonzero)
+}
+
+priv fn max_active_bricks() -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let cap = ba_fluid_gpu.kc.pu(8u32)
+    let len = ba_fluid_gpu.kc.pu(19u32)
+    ba_fluid_gpu.kc.wsel_u(len, cap.min(len), cap.gt(ba_fluid_gpu.kc.u(0u32)))
+}
+
+priv fn liquid_element_count(stride: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let avail = ba_fluid_gpu.kc.pu(16u32).div(stride)
+    let requested = ba_fluid_gpu.kc.pu(3u32)
+    ba_fluid_gpu.kc.wsel_u(avail, requested.min(avail), requested.gt(ba_fluid_gpu.kc.u(0u32)))
+}
+
+priv fn gas_element_count() -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let nx = ba_fluid_gpu.kc.pu(0u32)
+    let ny = ba_fluid_gpu.kc.pu(1u32)
+    let nz = ba_fluid_gpu.kc.pu(2u32)
+    let cells = nx.mul(ny).mul(nz)
+    cells.min(ba_fluid_gpu.kc.pu(16u32))
+}
+
+// Flags one brick, clamped to the brick grid and to the flags buffer.
+priv fn mark_brick(
+    cx: graphics.shaders.Int,
+    cy: graphics.shaders.Int,
+    cz: graphics.shaders.Int,
+    cux: graphics.shaders.Uint,
+    cuy: graphics.shaders.Uint,
+    hix: graphics.shaders.Int,
+    hiy: graphics.shaders.Int,
+    hiz: graphics.shaders.Int,
+) needs { graphics.shaders.ComputeBuild } {
+    let zero = ba_fluid_gpu.kc.i(0i32)
+    let in_range = cx.ge(zero).and(cx.le(hix)).and(cy.ge(zero)).and(cy.le(hiy)).and(cz.ge(zero)).and(cz.le(hiz))
+    let rw_flags = graphics.shaders.rw_buffer_u32(SLOT_BRICK_FLAGS)
+    let flags_len = ba_fluid_gpu.kc.pu(17u32)
+    graphics.shaders.begin_if(in_range)
+        let ux = cx.to_uint()
+        let uy = cy.to_uint()
+        let uz = cz.to_uint()
+        let b = ux.add(uy.mul(cux)).add(uz.mul(cux).mul(cuy))
+        graphics.shaders.begin_if(b.lt(flags_len))
+            rw_flags.atomic_store(b, ba_fluid_gpu.kc.u(FLAG_MARK))
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+}
+
+// ---------------------------------------------------------------------------
+// 1) clear_bricks
+// ---------------------------------------------------------------------------
+
+priv fn clear_bricks_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let counts = brick_counts()
+        let zero = ba_fluid_gpu.kc.u(0u32)
+        let any_zero = counts.x.eq(zero).or(counts.y.eq(zero)).or(counts.z.eq(zero))
+        graphics.shaders.return_if(any_zero)
+
+        let n = total_brick_count(counts)
+        let flags_len = n.min(ba_fluid_gpu.kc.pu(17u32))
+        let table_len = n.min(ba_fluid_gpu.kc.pu(18u32))
+        let b = ba_fluid_gpu.kc.flat_id(WG_SIZE)
+        let rw_flags = graphics.shaders.rw_buffer_u32(SLOT_BRICK_FLAGS)
+        let rw_page = graphics.shaders.rw_buffer_u32(SLOT_PAGE_TABLE)
+        let rw_counters = graphics.shaders.rw_buffer_u32(SLOT_COUNTERS)
+        graphics.shaders.begin_if(b.lt(n))
+            graphics.shaders.begin_if(b.lt(flags_len))
+                rw_flags.atomic_store(b, ba_fluid_gpu.kc.u(0u32))
+            graphics.shaders.end_if()
+            graphics.shaders.begin_if(b.lt(table_len))
+                rw_page.store(b, ba_fluid_gpu.kc.u(0u32))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+
+        graphics.shaders.begin_if(b.eq(ba_fluid_gpu.kc.u(0u32)))
+            graphics.shaders.begin_if(ba_fluid_gpu.kc.pu(20u32).gt(ba_fluid_gpu.kc.u(5u32)))
+                rw_counters.atomic_store(ba_fluid_gpu.kc.u(4u32), ba_fluid_gpu.kc.u(0u32))
+                let _ = rw_counters.atomic_and(ba_fluid_gpu.kc.u(5u32), ba_fluid_gpu.kc.u(OVERFLOW_ACTIVE_BRICKS).bit_not())
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+
+        ba_fluid_gpu.kc.finish_checked(WG_SIZE, 1u32, 1u32, "sparse_bricks.clear_bricks")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2a) mark_liquid_bricks
+// ---------------------------------------------------------------------------
+
+priv fn mark_liquid_bricks_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let stride = liquid_stride()
+        let count = liquid_element_count(stride)
+        let zero = ba_fluid_gpu.kc.u(0u32)
+        graphics.shaders.return_if(count.eq(zero))
+
+        let counts = brick_counts()
+        let any_zero = counts.x.eq(zero).or(counts.y.eq(zero)).or(counts.z.eq(zero))
+        graphics.shaders.return_if(any_zero)
+
+        let dims_fx = ba_fluid_gpu.kc.pu(0u32).to_f32()
+        let dims_fy = ba_fluid_gpu.kc.pu(1u32).to_f32()
+        let dims_fz = ba_fluid_gpu.kc.pu(2u32).to_f32()
+        let origin_x = ba_fluid_gpu.kc.pf(12u32)
+        let origin_y = ba_fluid_gpu.kc.pf(13u32)
+        let origin_z = ba_fluid_gpu.kc.pf(14u32)
+        let inv_dx = ba_fluid_gpu.kc.pf(15u32)
+        let hi_x = counts.x.to_int().sub(ba_fluid_gpu.kc.i(1i32))
+        let hi_y = counts.y.to_int().sub(ba_fluid_gpu.kc.i(1i32))
+        let hi_z = counts.z.to_int().sub(ba_fluid_gpu.kc.i(1i32))
+        let cux = counts.x
+        let cuy = counts.y
+        let data_len = ba_fluid_gpu.kc.pu(16u32)
+        let fzero = ba_fluid_gpu.kc.f(0.0f32)
+        let pid = ba_fluid_gpu.kc.flat_id(WG_SIZE)
+
+        graphics.shaders.begin_if(pid.lt(count))
+            let base = pid.mul(stride)
+            graphics.shaders.begin_if(base.add(ba_fluid_gpu.kc.u(4u32)).lt(data_len))
+                let base_word = base.mul(ba_fluid_gpu.kc.u(4u32))
+                let px = graphics.shaders.load_raw_u32(SLOT_DATA_IN, base_word).as_f32()
+                let py = graphics.shaders.load_raw_u32(SLOT_DATA_IN, base_word.add(ba_fluid_gpu.kc.u(1u32))).as_f32()
+                let pz = graphics.shaders.load_raw_u32(SLOT_DATA_IN, base_word.add(ba_fluid_gpu.kc.u(2u32))).as_f32()
+                let flags = graphics.shaders.load_raw_u32(SLOT_DATA_IN, base_word.add(ba_fluid_gpu.kc.u(19u32)))
+                let is_active = flags.bit_and(ba_fluid_gpu.kc.u(PARTICLE_ALIVE)).eq(zero).not()
+                graphics.shaders.begin_if(is_active)
+                    let relx = px.sub(origin_x).mul(inv_dx)
+                    let rely = py.sub(origin_y).mul(inv_dx)
+                    let relz = pz.sub(origin_z).mul(inv_dx)
+                    let inside = relx.ge(fzero).and(rely.ge(fzero)).and(relz.ge(fzero)).and(relx.lt(dims_fx)).and(rely.lt(dims_fy)).and(relz.lt(dims_fz))
+                    graphics.shaders.begin_if(inside)
+                        let shift = ba_fluid_gpu.kc.u(BRICK_AXIS_SHIFT)
+                        let center_x = relx.floor().to_uint().shr(shift).to_int()
+                        let center_y = rely.floor().to_uint().shr(shift).to_int()
+                        let center_z = relz.floor().to_uint().shr(shift).to_int()
+                        let izero = ba_fluid_gpu.kc.i(0i32)
+                        let center_ok = center_x.ge(izero).and(center_x.le(hi_x)).and(center_y.ge(izero)).and(center_y.le(hi_y)).and(center_z.ge(izero)).and(center_z.le(hi_z))
+                        graphics.shaders.begin_if(center_ok)
+                            let kdz = graphics.shaders.begin_for(ba_fluid_gpu.kc.u(0u32), ba_fluid_gpu.kc.u(3u32), 3u32)
+                                let dz = kdz.to_int().sub(ba_fluid_gpu.kc.i(1i32))
+                                let kdy = graphics.shaders.begin_for(ba_fluid_gpu.kc.u(0u32), ba_fluid_gpu.kc.u(3u32), 3u32)
+                                    let dy = kdy.to_int().sub(ba_fluid_gpu.kc.i(1i32))
+                                    let kdx = graphics.shaders.begin_for(ba_fluid_gpu.kc.u(0u32), ba_fluid_gpu.kc.u(3u32), 3u32)
+                                        let dx = kdx.to_int().sub(ba_fluid_gpu.kc.i(1i32))
+                                        mark_brick(center_x.add(dx), center_y.add(dy), center_z.add(dz), cux, cuy, hi_x, hi_y, hi_z)
+                                    graphics.shaders.end_for()
+                                graphics.shaders.end_for()
+                            graphics.shaders.end_for()
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+
+        ba_fluid_gpu.kc.finish_checked(WG_SIZE, 1u32, 1u32, "sparse_bricks.mark_liquid_bricks")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2b) mark_gas_bricks
+// ---------------------------------------------------------------------------
+
+priv fn mark_gas_bricks_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let count = gas_element_count()
+        let zero = ba_fluid_gpu.kc.u(0u32)
+        graphics.shaders.return_if(count.eq(zero))
+
+        let counts = brick_counts()
+        let any_zero = counts.x.eq(zero).or(counts.y.eq(zero)).or(counts.z.eq(zero))
+        graphics.shaders.return_if(any_zero)
+
+        let dims_x = ba_fluid_gpu.kc.pu(0u32)
+        let dims_y = ba_fluid_gpu.kc.pu(1u32)
+        let thresh = gas_threshold()
+        let temp_thresh = ba_fluid_gpu.kc.f(GAS_TEMP_THRESH)
+        let hi_x = counts.x.to_int().sub(ba_fluid_gpu.kc.i(1i32))
+        let hi_y = counts.y.to_int().sub(ba_fluid_gpu.kc.i(1i32))
+        let hi_z = counts.z.to_int().sub(ba_fluid_gpu.kc.i(1i32))
+        let cux = counts.x
+        let cuy = counts.y
+        let cell = ba_fluid_gpu.kc.flat_id(WG_SIZE)
+
+        graphics.shaders.begin_if(cell.lt(count))
+            let cell_word = cell.mul(ba_fluid_gpu.kc.u(4u32))
+            let sx = graphics.shaders.load_raw_u32(SLOT_DATA_IN, cell_word).as_f32()
+            let sy = graphics.shaders.load_raw_u32(SLOT_DATA_IN, cell_word.add(ba_fluid_gpu.kc.u(1u32))).as_f32()
+            let sz = graphics.shaders.load_raw_u32(SLOT_DATA_IN, cell_word.add(ba_fluid_gpu.kc.u(2u32))).as_f32()
+            let sw = graphics.shaders.load_raw_u32(SLOT_DATA_IN, cell_word.add(ba_fluid_gpu.kc.u(3u32))).as_f32()
+            let hot = sx.gt(thresh).or(sz.gt(thresh)).or(sw.gt(thresh)).or(sy.gt(temp_thresh))
+            graphics.shaders.begin_if(hot)
+                let vx = cell.rem(dims_x)
+                let vy = cell.div(dims_x).rem(dims_y)
+                let vz = cell.div(dims_x.mul(dims_y))
+                let shift = ba_fluid_gpu.kc.u(BRICK_AXIS_SHIFT)
+                let center_x = vx.shr(shift).to_int()
+                let center_y = vy.shr(shift).to_int()
+                let center_z = vz.shr(shift).to_int()
+                let izero = ba_fluid_gpu.kc.i(0i32)
+                let center_ok = center_x.ge(izero).and(center_x.le(hi_x)).and(center_y.ge(izero)).and(center_y.le(hi_y)).and(center_z.ge(izero)).and(center_z.le(hi_z))
+                graphics.shaders.begin_if(center_ok)
+                    mark_brick(center_x, center_y, center_z, cux, cuy, hi_x, hi_y, hi_z)
+                    mark_brick(center_x.add(ba_fluid_gpu.kc.i(1i32)), center_y, center_z, cux, cuy, hi_x, hi_y, hi_z)
+                    mark_brick(center_x.sub(ba_fluid_gpu.kc.i(1i32)), center_y, center_z, cux, cuy, hi_x, hi_y, hi_z)
+                    mark_brick(center_x, center_y.add(ba_fluid_gpu.kc.i(1i32)), center_z, cux, cuy, hi_x, hi_y, hi_z)
+                    mark_brick(center_x, center_y.sub(ba_fluid_gpu.kc.i(1i32)), center_z, cux, cuy, hi_x, hi_y, hi_z)
+                    mark_brick(center_x, center_y, center_z.add(ba_fluid_gpu.kc.i(1i32)), cux, cuy, hi_x, hi_y, hi_z)
+                    mark_brick(center_x, center_y, center_z.sub(ba_fluid_gpu.kc.i(1i32)), cux, cuy, hi_x, hi_y, hi_z)
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+
+        ba_fluid_gpu.kc.finish_checked(WG_SIZE, 1u32, 1u32, "sparse_bricks.mark_gas_bricks")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3) compact_bricks
+// ---------------------------------------------------------------------------
+
+priv fn compact_bricks_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let counts = brick_counts()
+        let zero = ba_fluid_gpu.kc.u(0u32)
+        let any_zero = counts.x.eq(zero).or(counts.y.eq(zero)).or(counts.z.eq(zero))
+        graphics.shaders.return_if(any_zero)
+
+        let plane = counts.x.mul(counts.y)
+        let n = total_brick_count(counts).min(ba_fluid_gpu.kc.pu(17u32))
+        let table_len = ba_fluid_gpu.kc.pu(18u32)
+        let cap = max_active_bricks()
+        let b = ba_fluid_gpu.kc.flat_id(WG_SIZE)
+        let rw_flags = graphics.shaders.rw_buffer_u32(SLOT_BRICK_FLAGS)
+        let rw_page = graphics.shaders.rw_buffer_u32(SLOT_PAGE_TABLE)
+        let rw_active = graphics.shaders.rw_buffer_u32(SLOT_ACTIVE_BRICKS)
+        let rw_counters = graphics.shaders.rw_buffer_u32(SLOT_COUNTERS)
+
+        graphics.shaders.begin_if(b.lt(n))
+            let flagged = rw_flags.atomic_load(b).eq(zero).not()
+            graphics.shaders.begin_if(flagged)
+                let slot = rw_counters.atomic_add(ba_fluid_gpu.kc.u(4u32), ba_fluid_gpu.kc.u(1u32))
+                graphics.shaders.begin_if(slot.lt(cap))
+                    let bx = b.rem(counts.x)
+                    let by = b.div(counts.x).rem(counts.y)
+                    let bz = b.div(plane)
+                    rw_active.store(slot, brick_key(bx, by, bz))
+                    graphics.shaders.begin_if(b.lt(table_len))
+                        rw_page.store(b, slot.add(ba_fluid_gpu.kc.u(1u32)))
+                    graphics.shaders.end_if()
+                graphics.shaders.begin_else()
+                    let _ = rw_counters.atomic_or(ba_fluid_gpu.kc.u(5u32), ba_fluid_gpu.kc.u(OVERFLOW_ACTIVE_BRICKS))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+
+        ba_fluid_gpu.kc.finish_checked(WG_SIZE, 1u32, 1u32, "sparse_bricks.compact_bricks")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4) write_dispatch_args
+// ---------------------------------------------------------------------------
+
+priv fn write_dispatch_args_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let gid = graphics.shaders.dispatch_id()
+        let zero = ba_fluid_gpu.kc.u(0u32)
+        let nonzero = gid.x.eq(zero).not().or(gid.y.eq(zero).not()).or(gid.z.eq(zero).not())
+        graphics.shaders.return_if(nonzero)
+
+        let args_len = ba_fluid_gpu.kc.pu(21u32)
+        graphics.shaders.return_if(args_len.lt(ba_fluid_gpu.kc.u(1u32)))
+
+        let cap = max_active_bricks()
+        let rw_counters = graphics.shaders.rw_buffer_u32(SLOT_COUNTERS)
+        let rw_args = graphics.shaders.rw_buffer_u32(SLOT_DISPATCH_ARGS)
+        let count = rw_counters.atomic_load(ba_fluid_gpu.kc.u(4u32)).min(cap)
+
+        let y_raw = count.add(ba_fluid_gpu.kc.u(65534u32)).div(ba_fluid_gpu.kc.u(65535u32))
+        let y = y_raw.max(ba_fluid_gpu.kc.u(1u32))
+        let x_raw = count.add(y).sub(ba_fluid_gpu.kc.u(1u32)).div(y)
+        let x = x_raw.max(ba_fluid_gpu.kc.u(1u32))
+
+        rw_args.store(ba_fluid_gpu.kc.u(0u32), x)
+        graphics.shaders.begin_if(args_len.gt(ba_fluid_gpu.kc.u(1u32)))
+            rw_args.store(ba_fluid_gpu.kc.u(1u32), y)
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(args_len.gt(ba_fluid_gpu.kc.u(2u32)))
+            rw_args.store(ba_fluid_gpu.kc.u(2u32), ba_fluid_gpu.kc.u(1u32))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(args_len.gt(ba_fluid_gpu.kc.u(3u32)))
+            rw_args.store(ba_fluid_gpu.kc.u(3u32), count)
+        graphics.shaders.end_if()
+
+        ba_fluid_gpu.kc.finish_checked(1u32, 1u32, 1u32, "sparse_bricks.write_dispatch_args")?
+    }
+}

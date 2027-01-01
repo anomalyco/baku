@@ -1,0 +1,2025 @@
+namespace ba_fluid_gpu.wetting
+
+// One-way receiver-local wetting. Unlike the optional, mass-transferring
+// thin_film solver this is a contact-history shading layer. No primary
+// particle is removed or counted again as additional fluid mass.
+//
+// Receiver coordinates live in the collider's bind space. Keep the old
+// +/-axis representation for boxes so V3 manifests reserialize identically.
+
+pub const MAX_CHARTS: u64 = 65535u64
+
+priv const WT_PITCH: f32 = 0.0065f32
+priv const WT_GPU_CHART_BYTES: u64 = 112u64
+priv const WT_FRAC_PI_2: f32 = 1.5707963267948966f32
+priv const WT_U64_MAX: u64 = 18446744073709551615u64
+priv const WT_U32_MAX_U64: u64 = 4294967295u64
+
+// ---------------------------------------------------------------------------
+// Small helpers (glam-exact float semantics, saturating integer helpers)
+// ---------------------------------------------------------------------------
+
+priv fn wt_sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > WT_U64_MAX - b { WT_U64_MAX } else { a + b }
+}
+
+priv fn wt_sat_sub_u64(a: u64, b: u64) -> u64 {
+    if b >= a { 0u64 } else { a - b }
+}
+
+priv fn wt_min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn wt_normalize(v: [f32; 3]) -> [f32; 3] {
+    let inv = 1.0f32 / std.f32.sqrt(ba_fluid_gpu.v3_dot(v, v))
+    ba_fluid_gpu.v3_scale(v, inv)
+}
+
+priv fn wt_try_normalize(v: [f32; 3]) -> Option<[f32; 3]> {
+    let l2 = ba_fluid_gpu.v3_dot(v, v)
+    let rcp = 1.0f32 / std.f32.sqrt(l2)
+    if std.f32.is_finite(rcp) && rcp > 0.0f32 {
+        .Some(ba_fluid_gpu.v3_scale(v, rcp))
+    } else {
+        .None
+    }
+}
+
+priv fn wt_bad_chart(c: Chart) -> ba_fluid_gpu.FluidError {
+    ba_fluid_gpu.err_config("invalid wetting chart on '${c.owner.id}'")
+}
+
+// ---------------------------------------------------------------------------
+// Face and Receiver
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Face {
+    PositiveX
+    NegativeX
+    PositiveY
+    NegativeY
+    PositiveZ
+    NegativeZ
+}
+
+pub fn Face.basis(f: Face) -> ([f32; 3], [f32; 3]) {
+    match f {
+        .PositiveX => ([0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32])
+        .NegativeX => ([0.0f32, -1.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32])
+        .PositiveY => ([-1.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32])
+        .NegativeY => ([1.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32])
+        .PositiveZ => ([1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32])
+        .NegativeZ => ([-1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32])
+    }
+}
+
+pub fn Face.to_json_str(f: Face) -> str {
+    match f {
+        .PositiveX => "+x"
+        .NegativeX => "-x"
+        .PositiveY => "+y"
+        .NegativeY => "-y"
+        .PositiveZ => "+z"
+        .NegativeZ => "-z"
+    }
+}
+
+pub fn Face.from_json_str(s: str) -> Face fails { ba_fluid_gpu.FluidError } {
+    match s {
+        "+x" => .PositiveX
+        "-x" => .NegativeX
+        "+y" => .PositiveY
+        "-y" => .NegativeY
+        "+z" => .PositiveZ
+        "-z" => .NegativeZ
+        _ => fail ba_fluid_gpu.err_config("invalid wetting face '$s'")
+    }
+}
+
+pub fn Face.to_json_value(f: Face) -> std.json.Value {
+    .Str { value: f.to_json_str() }
+}
+
+pub fn Face.from_json_value(v: std.json.Value) -> Face fails { ba_fluid_gpu.FluidError } {
+    match v.as_str() {
+        .Some(s) => Face.from_json_str(s)?
+        .None => fail ba_fluid_gpu.err_config("wetting face must be a string")
+    }
+}
+
+pub fn default_resolution() -> [u32; 2] {
+    [128u32, 128u32]
+}
+
+pub struct Receiver {
+    pub collider: str = ""
+    pub face: Face = .PositiveX
+    pub resolution: [u32; 2] = [128u32, 128u32]
+}
+
+pub fn Receiver.to_json_value(r: Receiver) -> std.json.Value {
+    let o = std.json.object()
+    o.push("collider", std.json.Value.Str { value: r.collider.clone() })
+    o.push("face", r.face.to_json_value())
+    o.push("resolution", wt_json_arr2_u32_val(r.resolution))
+    o.finish()
+}
+
+pub fn Receiver.from_json_value(v: std.json.Value) -> Receiver fails { ba_fluid_gpu.FluidError } {
+    if wt_has_unknown(v, ["collider", "face", "resolution"]) {
+        fail ba_fluid_gpu.err_config("unknown field in wetting receiver")
+    }
+    let collider = wt_json_get_str(v, "collider")?
+    let face = Face.from_json_value(wt_json_req(v, "face")?)?
+    let resolution = match wt_json_obj_get(v, "resolution") {
+        .Some(r) => wt_json_arr2_u32(r)?
+        .None => default_resolution()
+    }
+    Receiver { collider, face, resolution }
+}
+
+pub fn Receiver.to_json_str(r: Receiver) -> str {
+    std.json.Value.encode(r.to_json_value())
+}
+
+pub fn Receiver.from_json_str(s: str) -> Receiver fails { ba_fluid_gpu.FluidError } {
+    let v = wt_json_parse(s)?
+    Receiver.from_json_value(v)?
+}
+
+priv fn wt_has_chart_face(charts: [Chart], id: str, face: Face) -> bool {
+    for c in charts {
+        if c.owner.id == id {
+            match c.face {
+                .Box(f) => {
+                    if f == face {
+                        return true
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+pub fn bind(
+    receivers: [Receiver],
+    colliders: [ba_fluid_gpu.collider.Collider],
+) -> Vec<Chart> fails { ba_fluid_gpu.FluidError } {
+    let charts: Vec<Chart> = []
+    for entry in receivers {
+        let found_index = 0u32
+        let found_owner: Option<ba_fluid_gpu.collider.Collider> = .None
+        let matches = 0u32
+        let desc_index = 0u32
+        for c in colliders {
+            if c.has_descriptor() {
+                let idx = desc_index
+                desc_index += 1u32
+                if c.id == entry.collider {
+                    matches += 1u32
+                    if matches == 1u32 {
+                        found_index = idx
+                        found_owner = .Some(c.clone())
+                    }
+                }
+            }
+        }
+        let owner = match found_owner {
+            .Some(o) => o
+            .None => fail ba_fluid_gpu.err_config("missing wetting collider '${entry.collider}'; name an enabled Box")
+        }
+        if matches > 1u32 || wt_has_chart_face(charts.view_of(), entry.collider, entry.face) {
+            fail ba_fluid_gpu.err_config("ambiguous or repeated wetting face on '${entry.collider}'")
+        }
+        let chart = Chart.new(found_index, Layout.Box(entry.face), owner)
+        chart.resolution = entry.resolution
+        charts.push(chart)
+    }
+    let _ = validate(charts.view_of())?
+    charts
+}
+
+/// Bind pose and trajectory accompany the cache for arbitrary-order seeks.
+pub struct Chart {
+    pub primitive: u32
+    pub face: Layout
+    pub owner: ba_fluid_gpu.collider.Collider
+    pub resolution: [u32; 2]
+    /// Shading normals of a skin, one per vertex of its refined mesh.
+    pub normals: Vec<[f32; 3]>
+    pub source_faces: Vec<u32>
+}
+
+pub fn Chart.new(
+    primitive: u32,
+    face: Layout,
+    owner: ba_fluid_gpu.collider.Collider,
+) -> Chart {
+    Chart {
+        primitive,
+        face,
+        owner: owner.clone(),
+        resolution: [8u32, 8u32],
+        normals: [],
+        source_faces: [],
+    }
+}
+
+/// The refined mesh of a skin chart.
+pub fn Chart.is_skin(c: Chart) -> bool {
+    if c.face is .Skin {
+        match c.owner.shape {
+            .TriangleMesh(_) => true
+            _ => false
+        }
+    } else {
+        false
+    }
+}
+
+pub fn Chart.cells(c: Chart) -> u64 {
+    c.resolution[0].to_u64() * c.resolution[1].to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// GPU chart descriptor (112 bytes = 28 words, exact #[repr(C)] layout)
+// ---------------------------------------------------------------------------
+
+pub struct GpuChart {
+    pub span: [u32; 4]
+    pub origin: [f32; 4]
+    pub u: [f32; 4]
+    pub v: [f32; 4]
+    pub flow: [f32; 4]
+    pub lo: [f32; 4]
+    pub hi: [f32; 4]
+}
+
+pub fn GpuChart.push_words(p: GpuChart, mut out: Vec<u32>) {
+    ba_fluid_gpu.push_u32x4_words(mut out, p.span)
+    ba_fluid_gpu.push_f32x4_words(mut out, p.origin)
+    ba_fluid_gpu.push_f32x4_words(mut out, p.u)
+    ba_fluid_gpu.push_f32x4_words(mut out, p.v)
+    ba_fluid_gpu.push_f32x4_words(mut out, p.flow)
+    ba_fluid_gpu.push_f32x4_words(mut out, p.lo)
+    ba_fluid_gpu.push_f32x4_words(mut out, p.hi)
+}
+
+pub fn GpuChart.to_words(p: GpuChart) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(28u64)
+    p.push_words(mut out)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Layout and Patch
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub enum Layout {
+    Plane {
+        origin: [f32; 3]
+        size: [f32; 2]
+    }
+    /// One texel chart per triangle: caches written before 0.7.3.
+    Triangle
+    /// One state per vertex of a refined, welded copy of a mesh in its bind pose.
+    Skin
+    Mantle
+    Disk {
+        top: bool
+    }
+    Box(Face)
+}
+
+@derive(Copy)
+pub struct Patch {
+    pub origin: [f32; 3]
+    pub u: [f32; 3]
+    pub v: [f32; 3]
+    pub size: [f32; 2]
+    // Fraction of the longest edge under the third triangle vertex.
+    pub tip: f32
+}
+
+pub fn too_many() -> ba_fluid_gpu.FluidError {
+    ba_fluid_gpu.err_config("wetting atlas exceeds 65535 patches or u32 cell addressing; simplify sticky meshes or select fewer receivers")
+}
+
+priv fn wt_tangent(n: [f32; 3]) -> [f32; 3] {
+    let axis = if std.f32.abs(n[2]) < 0.9f32 {
+        [0.0f32, 0.0f32, 1.0f32]
+    } else {
+        [0.0f32, 1.0f32, 0.0f32]
+    }
+    wt_normalize(ba_fluid_gpu.v3_cross(axis, n))
+}
+
+// Project the physical domain onto the outward half-space. Translation
+// extrema occur at keys. For spinning planes enclose the sweep about the
+// pivot rather than missing the positions between two widely spaced keys.
+priv fn wt_plane(
+    c: ba_fluid_gpu.collider.Collider,
+    d: ba_fluid_gpu.config.DomainConfig,
+    normal: [f32; 3],
+    offset: f32,
+) -> Option<Layout> {
+    let n = wt_normalize(normal)
+    let u = wt_tangent(n)
+    let v = ba_fluid_gpu.v3_cross(n, u)
+    let lo = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let hi = [-lo[0], -lo[1], -lo[2]]
+    let radius = 0.0f32
+    let spinning = false
+    let ki: u64 = 1u64
+    while ki < c.keyframes.len() {
+        let a = c.keyframes[ki - 1u64].rotation
+        let b = c.keyframes[ki].rotation
+        if a[0] != b[0] || a[1] != b[1] || a[2] != b[2] || a[3] != b[3] {
+            spinning = true
+        }
+        ki += 1u64
+    }
+    let times: Vec<f64> = Vec.with_capacity<f64>(c.keyframes.len() + 1u64)
+    for kf in c.keyframes {
+        times.push(kf.frame.to_f64())
+    }
+    times.push(0.0f64)
+    for time in times {
+        let pose = c.pose(time, d.frame_dt())
+        let corner: u64 = 0u64
+        while corner < 8u64 {
+            let p = [
+                if (corner & 1u64) == 0u64 { d.domain_min[0] } else { d.domain_max[0] },
+                if (corner & 2u64) == 0u64 { d.domain_min[1] } else { d.domain_max[1] },
+                if (corner & 4u64) == 0u64 { d.domain_min[2] } else { d.domain_max[2] },
+            ]
+            let pl = pose.local(p)
+            let r = ba_fluid_gpu.v3_len(ba_fluid_gpu.v3_sub(pl, pose.pivot))
+            radius = std.f32.max(radius, r)
+            let coords = [
+                ba_fluid_gpu.v3_dot(pl, u),
+                ba_fluid_gpu.v3_dot(pl, v),
+                ba_fluid_gpu.v3_dot(pl, n),
+            ]
+            lo = ba_fluid_gpu.v3_min(lo, coords)
+            hi = ba_fluid_gpu.v3_max(hi, coords)
+            corner += 1u64
+        }
+    }
+    if spinning {
+        let p = c.pose(0.0f64, d.frame_dt()).pivot
+        let centre = [
+            ba_fluid_gpu.v3_dot(p, u),
+            ba_fluid_gpu.v3_dot(p, v),
+            ba_fluid_gpu.v3_dot(p, n),
+        ]
+        lo = [
+            centre[0] - radius,
+            centre[1] - radius,
+            centre[2] - radius,
+        ]
+        hi = [
+            centre[0] + radius,
+            centre[1] + radius,
+            centre[2] + radius,
+        ]
+    }
+    if lo[2] > offset + 1.0e-5f32 || hi[2] < offset - 1.0e-5f32 {
+        return .None
+    }
+    let origin = ba_fluid_gpu.v3_add(
+        ba_fluid_gpu.v3_add(ba_fluid_gpu.v3_scale(u, lo[0]), ba_fluid_gpu.v3_scale(v, lo[1])),
+        ba_fluid_gpu.v3_scale(n, offset),
+    )
+    .Some(Layout.Plane {
+        origin,
+        size: [hi[0] - lo[0], hi[1] - lo[1]],
+    })
+}
+
+priv fn wt_triangle(c: ba_fluid_gpu.collider.Collider) -> Option<[[f32; 3]; 3]> {
+    match c.shape {
+        .TriangleMesh(m) => {
+            if m.vertices.len() == 3u64 {
+                .Some([m.vertices[0], m.vertices[1], m.vertices[2]])
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn Chart.patch(c: Chart) -> Patch fails { ba_fluid_gpu.FluidError } {
+    let origin = [0.0f32, 0.0f32, 0.0f32]
+    let u = [1.0f32, 0.0f32, 0.0f32]
+    let v = [0.0f32, 1.0f32, 0.0f32]
+    let size = [1.0f32, 1.0f32]
+    let tip = 0.0f32
+    match c.owner.shape {
+        .Box { center, half_extents } => {
+            let face = c.face
+            match face {
+                .Box(f) => {
+                    let basis = f.basis()
+                    u = basis.0
+                    v = basis.1
+                    let h = half_extents
+                    let cr = ba_fluid_gpu.v3_cross(u, v)
+                    let diff = [
+                        cr[0] - u[0] - v[0],
+                        cr[1] - u[1] - v[1],
+                        cr[2] - u[2] - v[2],
+                    ]
+                    origin = [
+                        center[0] + diff[0] * h[0],
+                        center[1] + diff[1] * h[1],
+                        center[2] + diff[2] * h[2],
+                    ]
+                    let ua = [std.f32.abs(u[0]), std.f32.abs(u[1]), std.f32.abs(u[2])]
+                    let va = [std.f32.abs(v[0]), std.f32.abs(v[1]), std.f32.abs(v[2])]
+                    size = [
+                        2.0f32 * ba_fluid_gpu.v3_dot(ua, h),
+                        2.0f32 * ba_fluid_gpu.v3_dot(va, h),
+                    ]
+                    tip = 0.0f32
+                }
+                _ => fail wt_bad_chart(c)
+            }
+        }
+        .Plane { normal, .. } => {
+            let face = c.face
+            match face {
+                .Plane { origin: porigin, size: psize } => {
+                    let n = wt_normalize(normal)
+                    let tu = wt_tangent(n)
+                    origin = porigin
+                    u = tu
+                    v = ba_fluid_gpu.v3_cross(n, tu)
+                    size = psize
+                    tip = 0.0f32
+                }
+                _ => fail wt_bad_chart(c)
+            }
+        }
+        .TriangleMesh(_) => {
+            let face = c.face
+            match face {
+                // A skin has no parametrisation; its vertices are the samples.
+                .Skin => {
+                    origin = [0.0f32, 0.0f32, 0.0f32]
+                    u = [1.0f32, 0.0f32, 0.0f32]
+                    v = [0.0f32, 1.0f32, 0.0f32]
+                    size = [1.0f32, 1.0f32]
+                    tip = 0.0f32
+                }
+                .Triangle => {
+                    let tri_opt = wt_triangle(c.owner)
+                    match tri_opt {
+                        .Some(t3) => {
+                            let a = t3[0]
+                            let b = t3[1]
+                            let cc = t3[2]
+                            let uu = wt_normalize(ba_fluid_gpu.v3_sub(b, a))
+                            let vv_raw = ba_fluid_gpu.v3_cross(uu, ba_fluid_gpu.v3_sub(cc, a))
+                            let vv = ba_fluid_gpu.v3_cross(wt_normalize(vv_raw), uu)
+                            let w = ba_fluid_gpu.v3_len(ba_fluid_gpu.v3_sub(b, a))
+                            origin = a
+                            u = uu
+                            v = vv
+                            size = [w, ba_fluid_gpu.v3_dot(vv, ba_fluid_gpu.v3_sub(cc, a))]
+                            tip = ba_fluid_gpu.v3_dot(uu, ba_fluid_gpu.v3_sub(cc, a)) / w
+                        }
+                        .None => fail wt_bad_chart(c)
+                    }
+                }
+                _ => fail wt_bad_chart(c)
+            }
+        }
+        .Cylinder { center, radius, half_height } => {
+            let face = c.face
+            match face {
+                .Disk { top } => {
+                    u = [1.0f32, 0.0f32, 0.0f32]
+                    v = if top {
+                        [0.0f32, 1.0f32, 0.0f32]
+                    } else {
+                        [0.0f32, -1.0f32, 0.0f32]
+                    }
+                    let cr = ba_fluid_gpu.v3_cross(u, v)
+                    origin = [
+                        center[0] + cr[0] * half_height - (u[0] + v[0]) * radius,
+                        center[1] + cr[1] * half_height - (u[1] + v[1]) * radius,
+                        center[2] + cr[2] * half_height - (u[2] + v[2]) * radius,
+                    ]
+                    size = [radius * 2.0f32, radius * 2.0f32]
+                    tip = 0.0f32
+                }
+                .Mantle => {
+                    origin = [center[0], center[1], center[2] - half_height]
+                    u = [1.0f32, 0.0f32, 0.0f32]
+                    v = [0.0f32, 0.0f32, 1.0f32]
+                    size = [
+                        ba_fluid_gpu.TAU_F32 * radius,
+                        2.0f32 * half_height,
+                    ]
+                    tip = 0.0f32
+                }
+                _ => fail wt_bad_chart(c)
+            }
+        }
+        .Sphere { center, radius } => {
+            let face = c.face
+            match face {
+                .Mantle => {
+                    origin = center
+                    u = [1.0f32, 0.0f32, 0.0f32]
+                    v = [0.0f32, 0.0f32, 1.0f32]
+                    size = [
+                        ba_fluid_gpu.TAU_F32 * radius,
+                        ba_fluid_gpu.PI_F32 * radius,
+                    ]
+                    tip = 0.0f32
+                }
+                _ => fail wt_bad_chart(c)
+            }
+        }
+        .Capsule { a, b, radius } => {
+            let face = c.face
+            match face {
+                .Mantle => {
+                    let axis = ba_fluid_gpu.v3_sub(b, a)
+                    let vv_opt = wt_try_normalize(axis)
+                    let vv = match vv_opt {
+                        .Some(x) => x
+                        .None => [0.0f32, 0.0f32, 1.0f32]
+                    }
+                    let tu = wt_tangent(vv)
+                    origin = a
+                    u = tu
+                    v = vv
+                    size = [
+                        ba_fluid_gpu.TAU_F32 * radius,
+                        ba_fluid_gpu.v3_len(axis) + ba_fluid_gpu.PI_F32 * radius,
+                    ]
+                    tip = 0.0f32
+                }
+                _ => fail wt_bad_chart(c)
+            }
+        }
+        .DeformingMesh(_) => fail wt_bad_chart(c)
+    }
+    if !ba_fluid_gpu.v3_finite(origin)
+        || !ba_fluid_gpu.v3_finite(u)
+        || !ba_fluid_gpu.v3_finite(v)
+        || !ba_fluid_gpu.v2_finite(size)
+        || size[0] <= 0.0f32
+        || size[1] <= 0.0f32
+        || !std.f32.is_finite(tip)
+    {
+        fail wt_bad_chart(c)
+    }
+    Patch { origin, u, v, size, tip }
+}
+
+priv fn wt_skin_resolution(vertices: u64) -> [u32; 2] {
+    let root = std.f64.ceil(std.f64.sqrt(vertices.to_f64()))
+    let w = ba_fluid_gpu.max_u32(root.to_u32(), 8u32)
+    let h = ba_fluid_gpu.max_u32(ba_fluid_gpu.div_ceil_u32(vertices.to_u32(), w), 8u32)
+    [w, h]
+}
+
+// One chart per sticky mesh. `scale` coarsens the refined copy with the
+// rest of the atlas when the budget is short.
+priv fn wt_skins(
+    domain: ba_fluid_gpu.config.DomainConfig,
+    colliders: [ba_fluid_gpu.collider.Collider],
+    scale: f32,
+) -> Vec<Chart> {
+    let out: Vec<Chart> = []
+    let next_index = 0u32
+    for c in colliders {
+        if !c.enabled {
+            continue
+        }
+        let index = next_index
+        if c.has_descriptor() {
+            next_index += 1u32
+        }
+        if !c.sticky {
+            continue
+        }
+        match c.shape {
+            .TriangleMesh(mesh) => {
+                // A keyed surface can enter from outside the bind domain.
+                // Bound the inverse sweep by a sphere about its pivot; the
+                // distance to a linearly interpolated pivot peaks at a key.
+                let clip = domain.clone()
+                if !c.keyframes.is_empty() {
+                    let pivot = match c.pivot {
+                        .Some(p) => p
+                        .None => [0.0f32, 0.0f32, 0.0f32]
+                    }
+                    let radius = 0.0f32
+                    for key in c.keyframes {
+                        let p = [
+                            pivot[0] + key.translation[0],
+                            pivot[1] + key.translation[1],
+                            pivot[2] + key.translation[2],
+                        ]
+                        let dmin = [
+                            std.f32.abs(domain.domain_min[0] - p[0]),
+                            std.f32.abs(domain.domain_min[1] - p[1]),
+                            std.f32.abs(domain.domain_min[2] - p[2]),
+                        ]
+                        let dmax = [
+                            std.f32.abs(domain.domain_max[0] - p[0]),
+                            std.f32.abs(domain.domain_max[1] - p[1]),
+                            std.f32.abs(domain.domain_max[2] - p[2]),
+                        ]
+                        let m = [
+                            std.f32.max(dmin[0], dmax[0]),
+                            std.f32.max(dmin[1], dmax[1]),
+                            std.f32.max(dmin[2], dmax[2]),
+                        ]
+                        radius = std.f32.max(radius, ba_fluid_gpu.v3_len(m))
+                    }
+                    clip.domain_min = [
+                        pivot[0] - radius,
+                        pivot[1] - radius,
+                        pivot[2] - radius,
+                    ]
+                    clip.domain_max = [
+                        pivot[0] + radius,
+                        pivot[1] + radius,
+                        pivot[2] + radius,
+                    ]
+                }
+                let refined = refine(mesh, clip, WT_PITCH * EDGE_PER_PITCH * scale)
+                let r = match refined {
+                    .Some(x) => x
+                    .None => continue
+                }
+                let prim = if c.keyframes.is_empty() {
+                    0xffffffffu32
+                } else {
+                    index
+                }
+                let shape_mesh = ba_fluid_gpu.collider.TriangleMeshData {
+                    vertices: r.mesh.vertices.clone(),
+                    triangles: r.mesh.triangles.clone(),
+                }
+                let chart = Chart.new(
+                    prim,
+                    Layout.Skin,
+                    ba_fluid_gpu.collider.Collider {
+                        shape: ba_fluid_gpu.collider.ColliderShape.TriangleMesh(shape_mesh),
+                        sticky: true,
+                        enabled: true,
+                        ..c.clone()
+                    },
+                )
+                chart.normals = r.normals.clone()
+                chart.source_faces = r.source_faces.clone()
+                chart.resolution = wt_skin_resolution(r.mesh.vertices.len())
+                out.push(chart)
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn wt_triangles_bytes(meshes: [Chart]) -> u64 {
+    let total = 0u64
+    for c in meshes {
+        if Chart.is_skin(c) {
+            match c.owner.shape {
+                .TriangleMesh(m) => {
+                    total += m.triangles.len() * WT_GPU_CHART_BYTES
+                }
+                _ => {}
+            }
+        }
+    }
+    total
+}
+
+priv fn wt_texels(meshes: [Chart]) -> u64 {
+    let sum = 0u64
+    for c in meshes {
+        sum += c.cells()
+    }
+    sum
+}
+
+priv fn wt_room(meshes: [Chart], fixed: u64, budget: u64) -> u64 {
+    let avail = wt_sat_sub_u64(budget, wt_sat_add_u64(fixed, wt_triangles_bytes(meshes)))
+    wt_min_u64(avail / 52u64, WT_U32_MAX_U64)
+}
+
+priv fn wt_resolution(size: [f32; 2], pitch: f32) -> [u32; 2] {
+    let x = std.f32.max(std.f32.ceil(size[0] / pitch), 8.0f32)
+    let y = std.f32.max(std.f32.ceil(size[1] / pitch), 8.0f32)
+    [x.to_u32(), y.to_u32()]
+}
+
+priv fn wt_count(sizes: [[f32; 2]], pitch: f32) -> u64 {
+    let sum = 0u64
+    for s in sizes {
+        let r = wt_resolution(s, pitch)
+        let prod = r[0].to_u64() * r[1].to_u64()
+        sum = wt_sat_add_u64(sum, prod)
+    }
+    sum
+}
+
+pub fn automatic(
+    domain: ba_fluid_gpu.config.DomainConfig,
+    colliders: [ba_fluid_gpu.collider.Collider],
+    film_resolution: Option<[u32; 2]>,
+) -> Vec<Chart> fails { ba_fluid_gpu.FluidError } {
+    let is_gas = match domain.mode {
+        .Gas => true
+        _ => false
+    }
+    if is_gas {
+        return []
+    }
+    let reserve = 0u64
+    match film_resolution {
+        .Some(res) => {
+            reserve = res[0].to_u64() * res[1].to_u64() * 56u64
+        }
+        .None => {}
+    }
+    // A moving mesh needs one immutable BVH, not a full frozen grid.
+    for c in colliders {
+        match c.keyed_mesh() {
+            .Some(mesh) => {
+                reserve += mesh.triangles.len() * ba_fluid_gpu.GPU_COLLIDER_PRIM_BYTES
+            }
+            .None => {}
+        }
+    }
+    let any_static_mesh = false
+    let any_keyed_multi = false
+    for c in colliders {
+        if c.enabled && !c.shape.is_analytic() && c.keyframes.is_empty() {
+            any_static_mesh = true
+        }
+        if c.enabled && c.keyframes.len() > 1u64 {
+            any_keyed_multi = true
+        }
+    }
+    if any_static_mesh && any_keyed_multi {
+        let cells = match domain.total_cells() {
+            .Some(n) => n
+            .None => 0u64
+        }
+        reserve += cells * 32u64
+    }
+    wt_atlas_automatic(domain, colliders, reserve)?
+}
+
+priv fn wt_atlas_automatic(
+    domain: ba_fluid_gpu.config.DomainConfig,
+    colliders: [ba_fluid_gpu.collider.Collider],
+    other_bytes: u64,
+) -> Vec<Chart> fails { ba_fluid_gpu.FluidError } {
+    let charts: Vec<Chart> = []
+    let primitive = 0u32
+    for c in colliders {
+        if !c.enabled {
+            continue
+        }
+        let index = primitive
+        if c.has_descriptor() {
+            primitive += 1u32
+        }
+        if !c.sticky {
+            continue
+        }
+        match c.shape {
+            .Box { .. } => {
+                let faces: [Face; 6] = [
+                    .PositiveX,
+                    .NegativeX,
+                    .PositiveY,
+                    .NegativeY,
+                    .PositiveZ,
+                    .NegativeZ,
+                ]
+                for face in faces {
+                    charts.push(Chart.new(index, Layout.Box(face), c))
+                }
+            }
+            .Plane { normal, offset } => {
+                let face_opt = wt_plane(c, domain, normal, offset)
+                match face_opt {
+                    .Some(face) => charts.push(Chart.new(index, face, c))
+                    .None => {}
+                }
+            }
+            .TriangleMesh(_) => {}
+            .DeformingMesh(_) => {}
+            .Cylinder { .. } => {
+                charts.push(Chart.new(index, Layout.Mantle, c))
+                charts.push(Chart.new(index, Layout.Disk { top: true }, c))
+                charts.push(Chart.new(index, Layout.Disk { top: false }, c))
+            }
+            .Capsule { .. } => {
+                charts.push(Chart.new(index, Layout.Mantle, c))
+            }
+            .Sphere { .. } => {
+                charts.push(Chart.new(index, Layout.Mantle, c))
+            }
+        }
+    }
+    let scale = 1.0f32
+    let meshes = wt_skins(domain, colliders, scale)
+    if charts.len() + meshes.len() > MAX_CHARTS {
+        fail too_many()
+    }
+    if charts.is_empty() && meshes.is_empty() {
+        return charts
+    }
+    let sizes: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(charts.len())
+    for c in charts {
+        let p = c.patch()?
+        sizes.push(p.size)
+    }
+    // Keep a single pitch across all faces. Include staging, two packed
+    // states, hit words, chart descriptors and other resident solvers.
+    let count = charts.len() + meshes.len()
+    let fixed = wt_sat_add_u64(
+        wt_sat_add_u64(domain.estimate_vram_bytes(), other_bytes),
+        count * WT_GPU_CHART_BYTES,
+    )
+    let budget = if domain.memory_budget.is_auto() {
+        WT_U64_MAX
+    } else {
+        domain.memory_budget.max_vram_bytes
+    }
+    // A skin may take most of the atlas, never all of it.
+    let iter = 0u32
+    while iter < 8u32 {
+        let used = wt_texels(meshes.view_of())
+        let limit = wt_room(meshes.view_of(), fixed, budget) * 3u64 / 4u64
+        if used <= limit || meshes.is_empty() {
+            break
+        }
+        let denom = if limit < 1u64 { 1u64 } else { limit }
+        let ratio = std.f32.sqrt(used.to_f32() / denom.to_f32())
+        let step = if ratio > 1.25f32 { ratio } else { 1.25f32 }
+        scale = scale * step
+        meshes = wt_skins(domain, colliders, scale)
+        iter += 1u32
+    }
+    let available = wt_sat_sub_u64(
+        wt_room(meshes.view_of(), fixed, budget),
+        wt_texels(meshes.view_of()),
+    )
+    if available < charts.len() * 64u64 || wt_texels(meshes.view_of()) > wt_room(meshes.view_of(), fixed, budget) {
+        let address_texels = charts.len() * 64u64 + wt_texels(meshes.view_of())
+        let requested = wt_sat_add_u64(
+            wt_sat_add_u64(fixed, wt_triangles_bytes(meshes.view_of())),
+            address_texels * 52u64,
+        )
+        fail ba_fluid_gpu.err_budget(
+            requested,
+            budget,
+            "automatic wetting (8×8 minimum per face)",
+        )
+    }
+    let pitch = WT_PITCH * scale
+    if wt_count(sizes.view_of(), pitch) > available {
+        let lower = pitch
+        while wt_count(sizes.view_of(), pitch) > available {
+            pitch *= 2.0f32
+        }
+        let bi = 0u32
+        while bi < 20u32 {
+            let mid = (lower + pitch) * 0.5f32
+            if wt_count(sizes.view_of(), mid) > available {
+                lower = mid
+            } else {
+                pitch = mid
+            }
+            bi += 1u32
+        }
+    }
+    let ci: u64 = 0u64
+    while ci < charts.len() {
+        charts[ci].resolution = wt_resolution(sizes[ci], pitch)
+        ci += 1u64
+    }
+    let mi: u64 = 0u64
+    while mi < meshes.len() {
+        charts.push(meshes[mi].clone())
+        mi += 1u64
+    }
+    charts
+}
+
+pub fn validate(charts: [Chart]) -> u64 fails { ba_fluid_gpu.FluidError } {
+    let total = 0u64
+    for chart in charts {
+        if !(chart.resolution[0] >= 8u32 && chart.resolution[1] >= 8u32) {
+            fail ba_fluid_gpu.err_config("receiver resolution must be at least 8 on each axis")
+        }
+        let cells = chart.resolution[0].to_u64() * chart.resolution[1].to_u64()
+        if cells > WT_U32_MAX_U64 {
+            fail too_many()
+        }
+        let total_new = total + cells
+        if total_new > WT_U32_MAX_U64 {
+            fail too_many()
+        }
+        total = total_new
+        if charts.len() > MAX_CHARTS {
+            fail too_many()
+        }
+        if Chart.is_skin(chart) {
+            match chart.owner.shape {
+                .TriangleMesh(m) => {
+                    if m.vertices.len() > cells {
+                        fail ba_fluid_gpu.err_config(
+                            "wetting skin on '${chart.owner.id}' has more vertices than samples",
+                        )
+                    }
+                }
+                _ => {}
+            }
+        }
+        chart.owner.validate()?
+        chart.patch()?
+    }
+    total
+}
+
+/// Offset and exclusive end within the analytic prefix. An explicit
+/// list may interleave faces; the shader still checks ownership.
+pub fn assign_ranges(charts: [Chart], mut prims: Vec<ba_fluid_gpu.GpuColliderPrim>) {
+    let i: u64 = 0u64
+    while i < charts.len() {
+        let c = charts[i]
+        if Chart.is_skin(c) {
+            break
+        }
+        let pi = c.primitive.to_u64()
+        let old = prims[pi].kind_flags[3]
+        let start = if old == 0u32 { i.to_u32() } else { old >> 16u32 }
+        prims[pi].kind_flags[3] = (start << 16u32) | (i.to_u32() + 1u32)
+        i += 1u64
+    }
+}
+
+/// First skin triangle in the descriptor buffer, and whether any follow.
+pub fn split(charts: [Chart]) -> u32 {
+    let meshes = false
+    for c in charts {
+        if Chart.is_skin(c) {
+            meshes = true
+        }
+    }
+    let flag = if meshes { 1u32 } else { 0u32 }
+    (charts.len().to_u32() << 16u32) | flag
+}
+
+/// Contact entries for the skins: one preorder BVH per mesh, after every
+/// descriptor that owns samples. They never change, so upload them once.
+pub fn triangles(
+    charts: [Chart],
+    domain: ba_fluid_gpu.config.DomainConfig,
+) -> Vec<GpuChart> {
+    let out: Vec<GpuChart> = []
+    let offset = 0u32
+    for chart in charts {
+        if Chart.is_skin(chart) {
+            match chart.owner.shape {
+                .TriangleMesh(mesh) => {
+                    let topo = Topology.new(mesh, chart.normals.view_of())
+                    let _ = topo
+                    let base = charts.len().to_u32() + out.len().to_u32()
+                    let nodes = ba_fluid_gpu.collider.mesh_bvh(
+                        mesh.vertices.view_of(),
+                        mesh.triangles.view_of(),
+                    )
+                    for node in nodes {
+                        let tri = mesh.triangles[node.tri.to_u64()]
+                        let a = tri[0]
+                        let b = tri[1]
+                        let c = tri[2]
+                        let pa = mesh.vertices[a.to_u64()]
+                        let pb = mesh.vertices[b.to_u64()]
+                        let pc = mesh.vertices[c.to_u64()]
+                        let u = ba_fluid_gpu.v3_sub(pb, pa)
+                        let v = ba_fluid_gpu.v3_sub(pc, pa)
+                        out.push(GpuChart {
+                            // No sample is at u32::MAX: the search in
+                            // advance_wetting stays among the charts before these.
+                            span: [chart.primitive, 0xffffffffu32, offset + a, offset + b],
+                            origin: [pa[0], pa[1], pa[2], 0.0f32],
+                            u: [u[0], u[1], u[2], 0.0f32],
+                            v: [v[0], v[1], v[2], 0.0f32],
+                            flow: [
+                                std.f32.from_bits(offset + c),
+                                0.0f32,
+                                domain.frame_dt(),
+                                domain.voxel_size(),
+                            ],
+                            lo: [
+                                node.lo[0],
+                                node.lo[1],
+                                node.lo[2],
+                                (base + node.end).to_f32(),
+                            ],
+                            hi: [node.hi[0], node.hi[1], node.hi[2], 3.0f32],
+                        })
+                    }
+                }
+                _ => {}
+            }
+        }
+        offset += chart.cells().to_u32()
+    }
+    out
+}
+
+/// Advance every skin film to `frame` and replace the contact samples the
+/// GPU keeps for them by [thickness, runoff speed, 0, wet mask].
+pub fn advance_skins(
+    charts: [Chart],
+    mut film: Film,
+    mut cells: Vec<[f32; 4]>,
+    frame: u32,
+    domain: ba_fluid_gpu.config.DomainConfig,
+) fails { ba_fluid_gpu.FluidError } {
+    let skins = 0u64
+    let offset = 0u64
+    for chart in charts {
+        if Chart.is_skin(chart) {
+            skins += 1u64
+        }
+        offset += chart.cells()
+    }
+    if skins > 0u64 && cells.len() >= offset {
+        film.advance(charts, mut cells, frame, domain)?
+    }
+}
+
+pub fn descriptors(
+    charts: [Chart],
+    domain: ba_fluid_gpu.config.DomainConfig,
+    frame: u32,
+) -> Vec<GpuChart> fails { ba_fluid_gpu.FluidError } {
+    let out: Vec<GpuChart> = []
+    let offset = 0u32
+    for chart in charts {
+        let p = chart.patch()?
+        let dt = domain.frame_dt()
+        let pose = chart.owner.pose(frame.to_f64(), dt)
+        let g = ba_fluid_gpu.q_rotate(ba_fluid_gpu.q_conj(pose.rotation), domain.gravity)
+        let w = chart.resolution[0]
+        let h = chart.resolution[1]
+        let kind = match chart.face {
+            .Mantle => 1.0f32
+            .Disk { .. } => 2.0f32
+            .Skin => 3.0f32
+            _ => 0.0f32
+        }
+        let gu = if chart.face is .Mantle {
+            0.0f32
+        } else {
+            ba_fluid_gpu.v3_dot(g, p.u)
+        }
+        out.push(GpuChart {
+            span: [chart.primitive, offset, w, h],
+            origin: [p.origin[0], p.origin[1], p.origin[2], p.tip],
+            u: [
+                p.u[0],
+                p.u[1],
+                p.u[2],
+                w.to_f32() / p.size[0],
+            ],
+            v: [
+                p.v[0],
+                p.v[1],
+                p.v[2],
+                h.to_f32() / p.size[1],
+            ],
+            flow: [gu, ba_fluid_gpu.v3_dot(g, p.v), dt, domain.voxel_size()],
+            lo: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            hi: [0.0f32, 0.0f32, 0.0f32, kind],
+        })
+        offset = offset + w * h
+    }
+    out
+}
+
+/// Inverse of the contact maps in collider_sdf.wgsl. Triangle rows
+/// narrow towards the apex; square disk coordinates follow radial rays.
+pub fn Chart.frame(
+    c: Chart,
+    p: Patch,
+    uv_in: [f32; 2],
+) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let uv = uv_in
+    match c.face {
+        .Triangle => {
+            let a = uv[1] / p.size[1]
+            uv[0] = uv[0] * (1.0f32 - a) + a * p.tip * p.size[0]
+        }
+        .Disk { .. } => {
+            let d = [
+                uv[0] - p.size[0] * 0.5f32,
+                uv[1] - p.size[1] * 0.5f32,
+            ]
+            let len2 = d[0] * d[0] + d[1] * d[1]
+            let rcp = 1.0f32 / std.f32.sqrt(len2)
+            let nrm = if std.f32.is_finite(rcp) && rcp > 0.0f32 {
+                [d[0] * rcp, d[1] * rcp]
+            } else {
+                [0.0f32, 0.0f32]
+            }
+            let m = std.f32.max(std.f32.abs(d[0]), std.f32.abs(d[1]))
+            uv = [
+                p.size[0] * 0.5f32 + nrm[0] * m,
+                p.size[1] * 0.5f32 + nrm[1] * m,
+            ]
+        }
+        .Mantle => {
+            let r = p.size[0] / ba_fluid_gpu.TAU_F32
+            let ang = uv[0] / r
+            let sin_v = std.f32.sin(ang)
+            let cos_v = std.f32.cos(ang)
+            let pv_cross_pu = ba_fluid_gpu.v3_cross(p.v, p.u)
+            let radial = ba_fluid_gpu.v3_add(
+                ba_fluid_gpu.v3_scale(p.u, cos_v),
+                ba_fluid_gpu.v3_scale(pv_cross_pu, sin_v),
+            )
+            let u = ba_fluid_gpu.v3_cross(p.v, radial)
+            let is_cyl = match c.owner.shape {
+                .Cylinder { .. } => true
+                _ => false
+            }
+            let cap = if is_cyl { 0.0f32 } else { r * WT_FRAC_PI_2 }
+            let axial = ba_fluid_gpu.clamp_f32(
+                uv[1] - cap,
+                0.0f32,
+                std.f32.max(p.size[1] - 2.0f32 * cap, 0.0f32),
+            )
+            let a2 = (uv[1] - cap - axial) / r
+            let s2 = std.f32.sin(a2)
+            let c2 = std.f32.cos(a2)
+            let n = ba_fluid_gpu.v3_add(
+                ba_fluid_gpu.v3_scale(radial, c2),
+                ba_fluid_gpu.v3_scale(p.v, s2),
+            )
+            let origin = ba_fluid_gpu.v3_add(
+                ba_fluid_gpu.v3_add(p.origin, ba_fluid_gpu.v3_scale(p.v, axial)),
+                ba_fluid_gpu.v3_scale(n, r),
+            )
+            return (origin, u, ba_fluid_gpu.v3_cross(n, u))
+        }
+        _ => {}
+    }
+    let pos = ba_fluid_gpu.v3_add(
+        ba_fluid_gpu.v3_add(p.origin, ba_fluid_gpu.v3_scale(p.u, uv[0])),
+        ba_fluid_gpu.v3_scale(p.v, uv[1]),
+    )
+    (pos, p.u, p.v)
+}
+
+priv fn wt_cells_all_finite(cells: [[f32; 4]]) -> bool {
+    let i: u64 = 0u64
+    while i < cells.len() {
+        let c = cells[i]
+        if !std.f32.is_finite(c[0])
+            || !std.f32.is_finite(c[1])
+            || !std.f32.is_finite(c[2])
+            || !std.f32.is_finite(c[3])
+        {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn wt_resize_receiver(mut out: ba_fluid_gpu.Surface, id: f32) {
+    let target = out.mesh.positions.len()
+    while out.scalars[2].values.len() < target {
+        out.scalars[2].values.push(id)
+    }
+    if out.scalars[2].values.len() > target {
+        out.scalars[2].values.truncate(target)
+    }
+}
+
+pub fn surface(
+    charts: [Chart],
+    cells: [[f32; 4]],
+    frame: u32,
+    dt: f32,
+) -> ba_fluid_gpu.Surface fails { ba_fluid_gpu.FluidError } {
+    let total = validate(charts)?
+    if cells.len() != total || !wt_cells_all_finite(cells) {
+        fail ba_fluid_gpu.err_geom("invalid wetting atlas")
+    }
+    let scalars: Vec<ba_fluid_gpu.PointField> = []
+    scalars.push(ba_fluid_gpu.PointField { name: "thickness", values: [] })
+    scalars.push(ba_fluid_gpu.PointField { name: "wet_mask", values: [] })
+    scalars.push(ba_fluid_gpu.PointField { name: "receiver", values: [] })
+    let out = ba_fluid_gpu.Surface {
+        mesh: ba_fluid_gpu.FluidMesh {},
+        scalars,
+    }
+    let offset = 0u64
+    let id = 0u64
+    while id < charts.len() {
+        let chart = charts[id]
+        let pose = chart.owner.pose(frame.to_f64(), dt)
+        let end = offset + chart.cells()
+        if Chart.is_skin(chart) {
+            match chart.owner.shape {
+                .TriangleMesh(mesh) => {
+                    let topo = Topology.new(mesh, chart.normals.view_of())
+                    skin_surface(mesh, topo, cells[offset..end], pose, mut out)
+                }
+                _ => {}
+            }
+            wt_resize_receiver(mut out, id.to_f32())
+            offset = end
+            id += 1u64
+            continue
+        }
+        let p = chart.patch()?
+        let params = ba_fluid_gpu.film_surface.FilmSurfaceParams {
+            resolution: chart.resolution,
+            origin: [0.0f32, 0.0f32, 0.0f32],
+            tangent_u: [1.0f32, 0.0f32, 0.0f32],
+            tangent_v: [0.0f32, 1.0f32, 0.0f32],
+            width_m: p.size[0],
+            height_m: p.size[1],
+            has_capillary: false,
+        }
+        let film_layer = ba_fluid_gpu.film_surface.surface(
+            params,
+            cells[offset..end],
+            1.0e-6f32,
+            1.0f32,
+        )
+        let base = out.mesh.positions.len().to_u32()
+        let li: u64 = 0u64
+        while li < film_layer.mesh.positions.len() {
+            let x = film_layer.mesh.positions[li]
+            let normal = film_layer.mesh.normals[li]
+            let velocity = film_layer.mesh.velocities[li]
+            let fr = chart.frame(p, [x[0], x[1]])
+            let wall = fr.0
+            let u = fr.1
+            let v = fr.2
+            let n = ba_fluid_gpu.v3_cross(u, v)
+            let world = pose.world(ba_fluid_gpu.v3_add(
+                wall,
+                ba_fluid_gpu.v3_scale(n, x[2] + 0.00004f32),
+            ))
+            let rn = ba_fluid_gpu.v3_add(
+                ba_fluid_gpu.v3_add(
+                    ba_fluid_gpu.v3_scale(u, normal[0]),
+                    ba_fluid_gpu.v3_scale(v, normal[1]),
+                ),
+                ba_fluid_gpu.v3_scale(n, normal[2]),
+            )
+            let rv = ba_fluid_gpu.v3_add(
+                ba_fluid_gpu.v3_add(
+                    ba_fluid_gpu.v3_scale(u, velocity[0]),
+                    ba_fluid_gpu.v3_scale(v, velocity[1]),
+                ),
+                ba_fluid_gpu.v3_scale(n, velocity[2]),
+            )
+            out.mesh.positions.push(world)
+            out.mesh.normals.push(ba_fluid_gpu.q_rotate(pose.rotation, rn))
+            out.mesh.velocities.push(ba_fluid_gpu.v3_add(
+                pose.velocity(world),
+                ba_fluid_gpu.q_rotate(pose.rotation, rv),
+            ))
+            li += 1u64
+        }
+        let ii: u64 = 0u64
+        while ii < film_layer.mesh.indices.len() {
+            out.mesh.indices.push(film_layer.mesh.indices[ii] + base)
+            ii += 1u64
+        }
+        out.mesh.active_cells += film_layer.mesh.active_cells
+        let nscal = film_layer.scalars.len()
+        let lim = wt_min_u64(nscal, out.scalars.len())
+        let si: u64 = 0u64
+        while si < lim {
+            let cn = film_layer.scalars[si].values.len()
+            let ci: u64 = 0u64
+            while ci < cn {
+                out.scalars[si].values.push(film_layer.scalars[si].values[ci])
+                ci += 1u64
+            }
+            si += 1u64
+        }
+        wt_resize_receiver(mut out, id.to_f32())
+        offset = end
+        id += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// JSON value helpers (legacy sequence.json compatibility)
+// ---------------------------------------------------------------------------
+
+priv fn wt_json_parse(s: str) -> std.json.Value fails { ba_fluid_gpu.FluidError } {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(s)
+    match parsed {
+        .Ok(v) => v
+        .Err(e) => fail ba_fluid_gpu.err_config("invalid JSON: ${std.json.Bad.format(e)}")
+    }
+}
+
+priv fn wt_json_f32_val(x: f32) -> std.json.Value {
+    std.json.Value.Number { value: std.json.Number { text: std.json.encode(x) } }
+}
+
+priv fn wt_json_u32_val(x: u32) -> std.json.Value {
+    std.json.Value.from_u64(x.to_u64())
+}
+
+priv fn wt_json_arr2_u32_val(a: [u32; 2]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    std.buf.push(mut b, wt_json_u32_val(a[0]))
+    std.buf.push(mut b, wt_json_u32_val(a[1]))
+    std.json.Value.List { items: b }
+}
+
+priv fn wt_json_arr2_f32_val(a: [f32; 2]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    std.buf.push(mut b, wt_json_f32_val(a[0]))
+    std.buf.push(mut b, wt_json_f32_val(a[1]))
+    std.json.Value.List { items: b }
+}
+
+priv fn wt_json_arr3_f32_val(a: [f32; 3]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    std.buf.push(mut b, wt_json_f32_val(a[0]))
+    std.buf.push(mut b, wt_json_f32_val(a[1]))
+    std.buf.push(mut b, wt_json_f32_val(a[2]))
+    std.json.Value.List { items: b }
+}
+
+priv fn wt_json_arr4_f32_val(a: [f32; 4]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    std.buf.push(mut b, wt_json_f32_val(a[0]))
+    std.buf.push(mut b, wt_json_f32_val(a[1]))
+    std.buf.push(mut b, wt_json_f32_val(a[2]))
+    std.buf.push(mut b, wt_json_f32_val(a[3]))
+    std.json.Value.List { items: b }
+}
+
+priv fn wt_json_arr3_u32_val(a: [u32; 3]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    std.buf.push(mut b, wt_json_u32_val(a[0]))
+    std.buf.push(mut b, wt_json_u32_val(a[1]))
+    std.buf.push(mut b, wt_json_u32_val(a[2]))
+    std.json.Value.List { items: b }
+}
+
+priv fn wt_json_obj_get(v: std.json.Value, k: str) -> Option<std.json.Value> {
+    if v.get_view(k) is .Some(found) {
+        return .Some(found.to_owned())
+    }
+    .None
+}
+
+priv fn wt_json_req(v: std.json.Value, k: str) -> std.json.Value fails { ba_fluid_gpu.FluidError } {
+    match wt_json_obj_get(v, k) {
+        .Some(x) => x
+        .None => fail ba_fluid_gpu.err_config("missing JSON field '$k'")
+    }
+}
+
+priv fn wt_json_get_str(v: std.json.Value, k: str) -> str fails { ba_fluid_gpu.FluidError } {
+    let x = wt_json_req(v, k)?
+    match x.as_str() {
+        .Some(s) => s.clone()
+        .None => fail ba_fluid_gpu.err_config("JSON field '$k' must be a string")
+    }
+}
+
+priv fn wt_json_u32(v: std.json.Value) -> u32 fails { ba_fluid_gpu.FluidError } {
+    match v.as_u64() {
+        .Some(n) => {
+            if n > WT_U32_MAX_U64 {
+                fail ba_fluid_gpu.err_config("JSON integer out of u32 range")
+            }
+            n.to_u32()
+        }
+        .None => fail ba_fluid_gpu.err_config("expected JSON unsigned integer")
+    }
+}
+
+priv fn wt_json_i32(v: std.json.Value) -> i32 fails { ba_fluid_gpu.FluidError } {
+    match v.as_i64() {
+        .Some(n) => {
+            if n < -2147483648i64 || n > 2147483647i64 {
+                fail ba_fluid_gpu.err_config("JSON integer out of i32 range")
+            }
+            n.to_i32()
+        }
+        .None => fail ba_fluid_gpu.err_config("expected JSON integer")
+    }
+}
+
+priv fn wt_json_f32(v: std.json.Value) -> f32 fails { ba_fluid_gpu.FluidError } {
+    match v.as_f64() {
+        .Some(n) => n.to_f32()
+        .None => fail ba_fluid_gpu.err_config("expected JSON number")
+    }
+}
+
+priv fn wt_json_bool(v: std.json.Value) -> bool fails { ba_fluid_gpu.FluidError } {
+    match v.as_bool() {
+        .Some(b) => b
+        .None => fail ba_fluid_gpu.err_config("expected JSON boolean")
+    }
+}
+
+priv fn wt_json_list_items(v: std.json.Value) -> Vec<std.json.Value> fails { ba_fluid_gpu.FluidError } {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1u64
+            }
+            out
+        }
+        _ => fail ba_fluid_gpu.err_config("expected JSON array")
+    }
+}
+
+priv fn wt_json_arr2_u32(v: std.json.Value) -> [u32; 2] fails { ba_fluid_gpu.FluidError } {
+    let items = wt_json_list_items(v)?
+    if items.len() != 2u64 {
+        fail ba_fluid_gpu.err_config("expected JSON array of 2 integers")
+    }
+    [wt_json_u32(items[0])?, wt_json_u32(items[1])?]
+}
+
+priv fn wt_json_arr2_f32(v: std.json.Value) -> [f32; 2] fails { ba_fluid_gpu.FluidError } {
+    let items = wt_json_list_items(v)?
+    if items.len() != 2u64 {
+        fail ba_fluid_gpu.err_config("expected JSON array of 2 numbers")
+    }
+    [wt_json_f32(items[0])?, wt_json_f32(items[1])?]
+}
+
+priv fn wt_json_arr3_f32(v: std.json.Value) -> [f32; 3] fails { ba_fluid_gpu.FluidError } {
+    let items = wt_json_list_items(v)?
+    if items.len() != 3u64 {
+        fail ba_fluid_gpu.err_config("expected JSON array of 3 numbers")
+    }
+    [wt_json_f32(items[0])?, wt_json_f32(items[1])?, wt_json_f32(items[2])?]
+}
+
+priv fn wt_json_arr4_f32(v: std.json.Value) -> [f32; 4] fails { ba_fluid_gpu.FluidError } {
+    let items = wt_json_list_items(v)?
+    if items.len() != 4u64 {
+        fail ba_fluid_gpu.err_config("expected JSON array of 4 numbers")
+    }
+    [
+        wt_json_f32(items[0])?,
+        wt_json_f32(items[1])?,
+        wt_json_f32(items[2])?,
+        wt_json_f32(items[3])?,
+    ]
+}
+
+priv fn wt_has_unknown(v: std.json.Value, allowed: [str]) -> bool {
+    match v {
+        .Object { keys, values } => {
+            let _ = values
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let key = keys[i].clone()
+                let ok = false
+                let j: u64 = 0u64
+                while j < allowed.len() {
+                    if allowed[j] == key {
+                        ok = true
+                    }
+                    j += 1u64
+                }
+                if !ok {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn wt_b64_decode(s: str) -> Vec<u8> fails { ba_fluid_gpu.FluidError } {
+    let decoded = std.enc.base64_decode_vec(std.bytes.of_str(s), .Standard) catch {
+        _ => fail ba_fluid_gpu.err_config("invalid base64 in wetting manifest")
+    }
+    decoded
+}
+
+priv fn wt_pack_f32_3_val(list: Vec<[f32; 3]>) -> std.json.Value {
+    if list.len() > 4096u64 {
+        let bytes = std.bytes.Bytes.with_capacity(list.len() * 12u64)
+        for v in list {
+            ba_fluid_gpu.push_f32_le(mut bytes, v[0])
+            ba_fluid_gpu.push_f32_le(mut bytes, v[1])
+            ba_fluid_gpu.push_f32_le(mut bytes, v[2])
+        }
+        .Str { value: std.enc.base64_str(bytes.view_of(), .Standard) }
+    } else {
+        let b = std.buf.new<std.json.Value>()
+        for v in list {
+            std.buf.push(mut b, wt_json_arr3_f32_val(v))
+        }
+        std.json.Value.List { items: b }
+    }
+}
+
+priv fn wt_pack_u32_3_val(list: Vec<[u32; 3]>) -> std.json.Value {
+    if list.len() > 4096u64 {
+        let bytes = std.bytes.Bytes.with_capacity(list.len() * 12u64)
+        for v in list {
+            bytes.push_u32_le(v[0])
+            bytes.push_u32_le(v[1])
+            bytes.push_u32_le(v[2])
+        }
+        .Str { value: std.enc.base64_str(bytes.view_of(), .Standard) }
+    } else {
+        let b = std.buf.new<std.json.Value>()
+        for v in list {
+            std.buf.push(mut b, wt_json_arr3_u32_val(v))
+        }
+        std.json.Value.List { items: b }
+    }
+}
+
+priv fn wt_unpack_f32_3(v: std.json.Value) -> Vec<[f32; 3]> fails { ba_fluid_gpu.FluidError } {
+    match v {
+        .Str { value } => {
+            let bytes = wt_b64_decode(value)?
+            if bytes.len() % 12u64 != 0u64 {
+                fail ba_fluid_gpu.err_config("packed [f32;3] list has a partial element")
+            }
+            let n = bytes.len() / 12u64
+            let out: Vec<[f32; 3]> = Vec.with_capacity(n)
+            let i: u64 = 0u64
+            while i < n {
+                let off = i * 12u64
+                out.push([
+                    ba_fluid_gpu.load_f32_le(bytes.view_of(), off),
+                    ba_fluid_gpu.load_f32_le(bytes.view_of(), off + 4u64),
+                    ba_fluid_gpu.load_f32_le(bytes.view_of(), off + 8u64),
+                ])
+                i += 1u64
+            }
+            out
+        }
+        .List { items } => {
+            let out: Vec<[f32; 3]> = Vec.with_capacity(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(wt_json_arr3_f32(items[i].clone())?)
+                i += 1u64
+            }
+            out
+        }
+        _ => fail ba_fluid_gpu.err_config("expected packed or list of [f32;3]")
+    }
+}
+
+priv fn wt_unpack_u32_3(v: std.json.Value) -> Vec<[u32; 3]> fails { ba_fluid_gpu.FluidError } {
+    match v {
+        .Str { value } => {
+            let bytes = wt_b64_decode(value)?
+            if bytes.len() % 12u64 != 0u64 {
+                fail ba_fluid_gpu.err_config("packed [u32;3] list has a partial element")
+            }
+            let n = bytes.len() / 12u64
+            let out: Vec<[u32; 3]> = Vec.with_capacity(n)
+            let i: u64 = 0u64
+            while i < n {
+                let off = i * 12u64
+                out.push([
+                    std.bytes.load_u32_le(bytes.view_of(), off),
+                    std.bytes.load_u32_le(bytes.view_of(), off + 4u64),
+                    std.bytes.load_u32_le(bytes.view_of(), off + 8u64),
+                ])
+                i += 1u64
+            }
+            out
+        }
+        .List { items } => {
+            let out: Vec<[u32; 3]> = Vec.with_capacity(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                let arr = wt_json_list_items(items[i].clone())?
+                if arr.len() != 3u64 {
+                    fail ba_fluid_gpu.err_config("expected triangle index triple of 3 integers")
+                }
+                out.push([
+                    wt_json_u32(arr[0])?,
+                    wt_json_u32(arr[1])?,
+                    wt_json_u32(arr[2])?,
+                ])
+                i += 1u64
+            }
+            out
+        }
+        _ => fail ba_fluid_gpu.err_config("expected packed or list of [u32;3]")
+    }
+}
+
+priv fn wt_layout_to_json(l: Layout) -> std.json.Value {
+    match l {
+        .Plane { origin, size } => {
+            let inner = std.json.object()
+            inner.push("origin", wt_json_arr3_f32_val(origin))
+            inner.push("size", wt_json_arr2_f32_val(size))
+            let outer = std.json.object()
+            outer.push("Plane", inner.finish())
+            outer.finish()
+        }
+        .Triangle => .Str { value: "Triangle" }
+        .Skin => .Str { value: "Skin" }
+        .Mantle => .Str { value: "Mantle" }
+        .Disk { top } => {
+            let inner = std.json.object()
+            inner.push("top", std.json.Value.Bool { value: top })
+            let outer = std.json.object()
+            outer.push("Disk", inner.finish())
+            outer.finish()
+        }
+        .Box(f) => f.to_json_value()
+    }
+}
+
+priv fn wt_obj_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> fails { ba_fluid_gpu.FluidError } {
+    match v {
+        .Object { keys, values } => {
+            let out: Vec<(str, std.json.Value)> = Vec.with_capacity(keys.len())
+            let i: u64 = 0u64
+            while i < keys.len() {
+                out.push((keys[i].clone(), values[i].clone()))
+                i += 1u64
+            }
+            out
+        }
+        _ => fail ba_fluid_gpu.err_config("expected JSON object")
+    }
+}
+
+priv fn wt_layout_from_json(v: std.json.Value) -> Layout fails { ba_fluid_gpu.FluidError } {
+    match v {
+        .Str { value } => {
+            if value == "Triangle" {
+                .Triangle
+            } else if value == "Skin" {
+                .Skin
+            } else if value == "Mantle" {
+                .Mantle
+            } else {
+                .Box(Face.from_json_str(value)?)
+            }
+        }
+        .Object { .. } => {
+            let entries = wt_obj_entries(v)?
+            if entries.len() != 1u64 {
+                fail ba_fluid_gpu.err_config("invalid wetting layout object")
+            }
+            let key = entries[0].0.clone()
+            let inner = entries[0].1.clone()
+            if key == "Plane" {
+                let origin = wt_json_arr3_f32(wt_json_req(inner, "origin")?)?
+                let size = wt_json_arr2_f32(wt_json_req(inner, "size")?)?
+                .Plane { origin, size }
+            } else if key == "Disk" {
+                let top = wt_json_bool(wt_json_req(inner, "top")?)?
+                .Disk { top }
+            } else {
+                fail ba_fluid_gpu.err_config("unknown wetting layout variant '$key'")
+            }
+        }
+        _ => fail ba_fluid_gpu.err_config("invalid wetting layout")
+    }
+}
+
+priv fn wt_keyframe_to_json(kf: ba_fluid_gpu.collider.ColliderKeyframe) -> std.json.Value {
+    let o = std.json.object()
+    o.push("frame", std.json.Value.from_i64(kf.frame.to_i64()))
+    o.push("translation", wt_json_arr3_f32_val(kf.translation))
+    o.push("rotation", wt_json_arr4_f32_val(kf.rotation))
+    o.finish()
+}
+
+priv fn wt_keyframe_from_json(v: std.json.Value) -> ba_fluid_gpu.collider.ColliderKeyframe fails { ba_fluid_gpu.FluidError } {
+    if wt_has_unknown(v, ["frame", "translation", "rotation"]) {
+        fail ba_fluid_gpu.err_config("unknown field in collider keyframe")
+    }
+    let frame = wt_json_i32(wt_json_req(v, "frame")?)?
+    let translation = match wt_json_obj_get(v, "translation") {
+        .Some(x) => wt_json_arr3_f32(x)?
+        .None => [0.0f32, 0.0f32, 0.0f32]
+    }
+    let rotation = match wt_json_obj_get(v, "rotation") {
+        .Some(x) => wt_json_arr4_f32(x)?
+        .None => [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    ba_fluid_gpu.collider.ColliderKeyframe { frame, translation, rotation }
+}
+
+priv fn wt_mesh_to_json(m: ba_fluid_gpu.collider.TriangleMeshData) -> std.json.Value {
+    let o = std.json.object()
+    o.push("vertices", wt_pack_f32_3_val(m.vertices))
+    o.push("triangles", wt_pack_u32_3_val(m.triangles))
+    o.finish()
+}
+
+priv fn wt_shape_to_json(shape: ba_fluid_gpu.collider.ColliderShape) -> std.json.Value {
+    let outer = std.json.object()
+    match shape {
+        .Plane { normal, offset } => {
+            let inner = std.json.object()
+            inner.push("normal", wt_json_arr3_f32_val(normal))
+            inner.push("offset", wt_json_f32_val(offset))
+            outer.push("Plane", inner.finish())
+        }
+        .Box { center, half_extents } => {
+            let inner = std.json.object()
+            inner.push("center", wt_json_arr3_f32_val(center))
+            inner.push("half_extents", wt_json_arr3_f32_val(half_extents))
+            outer.push("Box", inner.finish())
+        }
+        .Sphere { center, radius } => {
+            let inner = std.json.object()
+            inner.push("center", wt_json_arr3_f32_val(center))
+            inner.push("radius", wt_json_f32_val(radius))
+            outer.push("Sphere", inner.finish())
+        }
+        .Capsule { a, b, radius } => {
+            let inner = std.json.object()
+            inner.push("a", wt_json_arr3_f32_val(a))
+            inner.push("b", wt_json_arr3_f32_val(b))
+            inner.push("radius", wt_json_f32_val(radius))
+            outer.push("Capsule", inner.finish())
+        }
+        .Cylinder { center, radius, half_height } => {
+            let inner = std.json.object()
+            inner.push("center", wt_json_arr3_f32_val(center))
+            inner.push("radius", wt_json_f32_val(radius))
+            inner.push("half_height", wt_json_f32_val(half_height))
+            outer.push("Cylinder", inner.finish())
+        }
+        .TriangleMesh(m) => {
+            outer.push("TriangleMesh", wt_mesh_to_json(m))
+        }
+        .DeformingMesh(m) => {
+            let inner = std.json.object()
+            inner.push("triangles", wt_pack_u32_3_val(m.triangles))
+            let frames = std.buf.new<std.json.Value>()
+            let fi: u64 = 0u64
+            while fi < m.frames.len() {
+                let fo = std.json.object()
+                fo.push("frame", std.json.Value.from_i64(m.frames[fi].frame.to_i64()))
+                fo.push("vertices", wt_pack_f32_3_val(m.frames[fi].vertices.clone()))
+                std.buf.push(mut frames, fo.finish())
+                fi += 1u64
+            }
+            inner.push("frames", std.json.Value.List { items: frames })
+            outer.push("DeformingMesh", inner.finish())
+        }
+    }
+    outer.finish()
+}
+
+priv fn wt_mesh_from_json(v: std.json.Value) -> ba_fluid_gpu.collider.TriangleMeshData fails { ba_fluid_gpu.FluidError } {
+    let vertices = wt_unpack_f32_3(wt_json_req(v, "vertices")?)?
+    let triangles = wt_unpack_u32_3(wt_json_req(v, "triangles")?)?
+    ba_fluid_gpu.collider.TriangleMeshData { vertices, triangles }
+}
+
+priv fn wt_shape_from_json(v: std.json.Value) -> ba_fluid_gpu.collider.ColliderShape fails { ba_fluid_gpu.FluidError } {
+    let entries = wt_obj_entries(v)?
+    if entries.len() != 1u64 {
+        fail ba_fluid_gpu.err_config("invalid collider shape object")
+    }
+    let key = entries[0].0.clone()
+    let inner = entries[0].1.clone()
+    if key == "Plane" {
+        let normal = wt_json_arr3_f32(wt_json_req(inner, "normal")?)?
+        let offset = wt_json_f32(wt_json_req(inner, "offset")?)?
+        ba_fluid_gpu.collider.ColliderShape.Plane { normal, offset }
+    } else if key == "Box" {
+        let center = wt_json_arr3_f32(wt_json_req(inner, "center")?)?
+        let half_extents = wt_json_arr3_f32(wt_json_req(inner, "half_extents")?)?
+        ba_fluid_gpu.collider.ColliderShape.Box { center, half_extents }
+    } else if key == "Sphere" {
+        let center = wt_json_arr3_f32(wt_json_req(inner, "center")?)?
+        let radius = wt_json_f32(wt_json_req(inner, "radius")?)?
+        ba_fluid_gpu.collider.ColliderShape.Sphere { center, radius }
+    } else if key == "Capsule" {
+        let a = wt_json_arr3_f32(wt_json_req(inner, "a")?)?
+        let b = wt_json_arr3_f32(wt_json_req(inner, "b")?)?
+        let radius = wt_json_f32(wt_json_req(inner, "radius")?)?
+        ba_fluid_gpu.collider.ColliderShape.Capsule { a, b, radius }
+    } else if key == "Cylinder" {
+        let center = wt_json_arr3_f32(wt_json_req(inner, "center")?)?
+        let radius = wt_json_f32(wt_json_req(inner, "radius")?)?
+        let half_height = wt_json_f32(wt_json_req(inner, "half_height")?)?
+        ba_fluid_gpu.collider.ColliderShape.Cylinder { center, radius, half_height }
+    } else if key == "TriangleMesh" {
+        let m = wt_mesh_from_json(inner)?
+        ba_fluid_gpu.collider.ColliderShape.TriangleMesh(m)
+    } else if key == "DeformingMesh" {
+        let triangles = wt_unpack_u32_3(wt_json_req(inner, "triangles")?)?
+        let frame_items = wt_json_list_items(wt_json_req(inner, "frames")?)?
+        let frames: Vec<ba_fluid_gpu.collider.deforming.DeformingMeshFrame> = Vec.with_capacity(frame_items.len())
+        let fi: u64 = 0u64
+        while fi < frame_items.len() {
+            let fv = frame_items[fi].clone()
+            let frame = wt_json_i32(wt_json_req(fv, "frame")?)?
+            let vertices = wt_unpack_f32_3(wt_json_req(fv, "vertices")?)?
+            frames.push(ba_fluid_gpu.collider.deforming.DeformingMeshFrame { frame, vertices })
+            fi += 1u64
+        }
+        ba_fluid_gpu.collider.ColliderShape.DeformingMesh(
+            ba_fluid_gpu.collider.deforming.DeformingMeshData { triangles, frames },
+        )
+    } else {
+        fail ba_fluid_gpu.err_config("unknown collider shape '$key'")
+    }
+}
+
+priv fn wt_collider_to_json(c: ba_fluid_gpu.collider.Collider) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", std.json.Value.Str { value: c.id.clone() })
+    o.push("shape", wt_shape_to_json(c.shape))
+    o.push("linear_velocity", wt_json_arr3_f32_val(c.linear_velocity))
+    o.push("angular_velocity", wt_json_arr3_f32_val(c.angular_velocity))
+    if !c.keyframes.is_empty() {
+        let kfs = std.buf.new<std.json.Value>()
+        for kf in c.keyframes {
+            std.buf.push(mut kfs, wt_keyframe_to_json(kf))
+        }
+        o.push("keyframes", std.json.Value.List { items: kfs })
+    }
+    match c.pivot {
+        .Some(pv) => o.push("pivot", wt_json_arr3_f32_val(pv))
+        .None => {}
+    }
+    o.push("sticky", std.json.Value.Bool { value: c.sticky })
+    match c.friction_override {
+        .Some(f) => o.push("friction_override", wt_json_f32_val(f))
+        .None => o.push("friction_override", std.json.Value.Null)
+    }
+    match c.adhesion_override {
+        .Some(f) => o.push("adhesion_override", wt_json_f32_val(f))
+        .None => o.push("adhesion_override", std.json.Value.Null)
+    }
+    o.push("enabled", std.json.Value.Bool { value: c.enabled })
+    o.finish()
+}
+
+priv fn wt_collider_from_json(v: std.json.Value) -> ba_fluid_gpu.collider.Collider fails { ba_fluid_gpu.FluidError } {
+    if wt_has_unknown(v, [
+        "id",
+        "shape",
+        "linear_velocity",
+        "angular_velocity",
+        "keyframes",
+        "pivot",
+        "sticky",
+        "friction_override",
+        "adhesion_override",
+        "enabled",
+    ]) {
+        fail ba_fluid_gpu.err_config("unknown field in collider")
+    }
+    let id = wt_json_get_str(v, "id")?
+    let shape = wt_shape_from_json(wt_json_req(v, "shape")?)?
+    let linear_velocity = match wt_json_obj_get(v, "linear_velocity") {
+        .Some(x) => wt_json_arr3_f32(x)?
+        .None => [0.0f32, 0.0f32, 0.0f32]
+    }
+    let angular_velocity = match wt_json_obj_get(v, "angular_velocity") {
+        .Some(x) => wt_json_arr3_f32(x)?
+        .None => [0.0f32, 0.0f32, 0.0f32]
+    }
+    let keyframes: Vec<ba_fluid_gpu.collider.ColliderKeyframe> = []
+    match wt_json_obj_get(v, "keyframes") {
+        .Some(kv) => {
+            let items = wt_json_list_items(kv)?
+            let ki: u64 = 0u64
+            while ki < items.len() {
+                keyframes.push(wt_keyframe_from_json(items[ki].clone())?)
+                ki += 1u64
+            }
+        }
+        .None => {}
+    }
+    let pivot: Option<[f32; 3]> = match wt_json_obj_get(v, "pivot") {
+        .Some(pv) => match pv {
+            .Null => .None
+            _ => .Some(wt_json_arr3_f32(pv)?)
+        }
+        .None => .None
+    }
+    let sticky = match wt_json_obj_get(v, "sticky") {
+        .Some(x) => wt_json_bool(x)?
+        .None => false
+    }
+    let friction_override: Option<f32> = match wt_json_obj_get(v, "friction_override") {
+        .Some(x) => match x {
+            .Null => .None
+            _ => .Some(wt_json_f32(x)?)
+        }
+        .None => .None
+    }
+    let adhesion_override: Option<f32> = match wt_json_obj_get(v, "adhesion_override") {
+        .Some(x) => match x {
+            .Null => .None
+            _ => .Some(wt_json_f32(x)?)
+        }
+        .None => .None
+    }
+    let enabled = match wt_json_obj_get(v, "enabled") {
+        .Some(x) => wt_json_bool(x)?
+        .None => true
+    }
+    ba_fluid_gpu.collider.Collider {
+        id,
+        shape,
+        linear_velocity,
+        angular_velocity,
+        keyframes,
+        pivot,
+        sticky,
+        friction_override,
+        adhesion_override,
+        enabled,
+    }
+}
+
+pub fn Chart.to_json_value(c: Chart) -> std.json.Value {
+    let o = std.json.object()
+    o.push("primitive", wt_json_u32_val(c.primitive))
+    o.push("face", wt_layout_to_json(c.face))
+    o.push("owner", wt_collider_to_json(c.owner))
+    o.push("resolution", wt_json_arr2_u32_val(c.resolution))
+    if !c.normals.is_empty() {
+        o.push("normals", wt_pack_f32_3_val(c.normals))
+    }
+    o.finish()
+}
+
+pub fn Chart.from_json_value(v: std.json.Value) -> Chart fails { ba_fluid_gpu.FluidError } {
+    let primitive = wt_json_u32(wt_json_req(v, "primitive")?)?
+    let face = wt_layout_from_json(wt_json_req(v, "face")?)?
+    let owner = wt_collider_from_json(wt_json_req(v, "owner")?)?
+    let resolution = wt_json_arr2_u32(wt_json_req(v, "resolution")?)?
+    let normals = match wt_json_obj_get(v, "normals") {
+        .Some(nv) => wt_unpack_f32_3(nv)?
+        .None => []
+    }
+    Chart {
+        primitive,
+        face,
+        owner,
+        resolution,
+        normals,
+        source_faces: [],
+    }
+}
+
+pub fn Chart.to_json_str(c: Chart) -> str {
+    std.json.Value.encode(c.to_json_value())
+}
+
+pub fn Chart.from_json_str(s: str) -> Chart fails { ba_fluid_gpu.FluidError } {
+    let v = wt_json_parse(s)?
+    Chart.from_json_value(v)?
+}

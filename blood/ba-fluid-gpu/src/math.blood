@@ -1,0 +1,379 @@
+namespace ba_fluid_gpu
+
+// Shared numeric, vector, quaternion, matrix, packing, hashing, and shader-UBO helpers.
+// All hashing/PRNG multiplies use explicit wrapping arithmetic (zero unchecked_hash_mul).
+
+pub const PI_F32: f32 = 3.141592653589793f32
+pub const TAU_F32: f32 = 6.283185307179586f32
+pub const DISPATCH_ROW_MAX: u32 = 65535u32
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic returning FluidError
+// ---------------------------------------------------------------------------
+
+pub fn checked_add_u64(a: u64, b: u64, label: str) -> u64 fails { FluidError } {
+    std.u64.checked_add(a, b) catch {
+        _ => fail err_geom("$label: u64 addition overflow ($a + $b)")
+    }
+}
+
+pub fn checked_sub_u64(a: u64, b: u64, label: str) -> u64 fails { FluidError } {
+    std.u64.checked_sub(a, b) catch {
+        _ => fail err_geom("$label: u64 subtraction underflow ($a - $b)")
+    }
+}
+
+pub fn checked_mul_u64(a: u64, b: u64, label: str) -> u64 fails { FluidError } {
+    std.u64.checked_mul(a, b) catch {
+        _ => fail err_geom("$label: u64 multiplication overflow ($a * $b)")
+    }
+}
+
+pub fn checked_add_u32(a: u32, b: u32, label: str) -> u32 fails { FluidError } {
+    std.u32.checked_add(a, b) catch {
+        _ => fail err_geom("$label: u32 addition overflow ($a + $b)")
+    }
+}
+
+pub fn checked_mul_u32(a: u32, b: u32, label: str) -> u32 fails { FluidError } {
+    std.u32.checked_mul(a, b) catch {
+        _ => fail err_geom("$label: u32 multiplication overflow ($a * $b)")
+    }
+}
+
+pub fn div_ceil_u32(a: u32, b: u32) -> u32 {
+    if a == 0u32 || b == 0u32 { return 0u32 }
+    ((a.to_u64() + b.to_u64() - 1u64) / b.to_u64()).to_u32()
+}
+
+pub fn div_ceil_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    1u64 + (a - 1u64) / b
+}
+
+pub fn align_up_u64(v: u64, align: u64) -> u64 {
+    if align <= 1u64 { return v }
+    let r = v % align
+    if r == 0u64 { v } else { v + (align - r) }
+}
+
+pub fn align_up_u32(v: u32, align: u32) -> u32 {
+    if align <= 1u32 { return v }
+    let r = v % align
+    if r == 0u32 { v } else { v + (align - r) }
+}
+
+pub fn next_pow2_u32(v: u32) -> u32 {
+    if v <= 1u32 { return 1u32 }
+    let x = v - 1u32
+    x = x | (x >> 1u32)
+    x = x | (x >> 2u32)
+    x = x | (x >> 4u32)
+    x = x | (x >> 8u32)
+    x = x | (x >> 16u32)
+    std.u32.wrapping_add(x, 1u32)
+}
+
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn clamp_u32(x: u32, lo: u32, hi: u32) -> u32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn min_u32(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+pub fn max_u32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+pub fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+pub fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+pub fn min_i32(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+pub fn max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+// ---------------------------------------------------------------------------
+// Deterministic wrapping hashes & PRNG (PCG / SplitMix64)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn pcg_hash_u32(input: u32) -> u32 {
+    let state = std.u32.wrapping_add(std.u32.wrapping_mul(input, 747796405u32), 2891336453u32)
+    let shift = (state >> 28u32) + 4u32
+    let word = std.u32.wrapping_mul((state >> shift) ^ state, 277803737u32)
+    (word >> 22u32) ^ word
+}
+
+@overflow(wrap)
+pub fn splitmix64_next(mut state: u64) -> u64 {
+    state = state + 0x9e3779b97f4a7c15u64
+    let z = state
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31u64)
+}
+
+@overflow(wrap)
+pub fn hash_combine_u64(seed: u64, v: u64) -> u64 {
+    let mixed = v + 0x9e3779b97f4a7c15u64 + (seed << 6u64) + (seed >> 2u64)
+    seed ^ mixed
+}
+
+pub fn blake3_hex(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+}
+
+pub fn blake3_bytes_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.hash.blake3(bytes))
+}
+
+// ---------------------------------------------------------------------------
+// 2D / 3D / 4D f32 & f64 vector math
+// ---------------------------------------------------------------------------
+
+pub fn v2_add(a: [f32; 2], b: [f32; 2]) -> [f32; 2] { [a[0] + b[0], a[1] + b[1]] }
+pub fn v2_sub(a: [f32; 2], b: [f32; 2]) -> [f32; 2] { [a[0] - b[0], a[1] - b[1]] }
+pub fn v2_scale(a: [f32; 2], s: f32) -> [f32; 2] { [a[0] * s, a[1] * s] }
+pub fn v2_dot(a: [f32; 2], b: [f32; 2]) -> f32 { a[0] * b[0] + a[1] * b[1] }
+pub fn v2_len(a: [f32; 2]) -> f32 { std.f32.sqrt(v2_dot(a, a)) }
+pub fn v2_finite(a: [f32; 2]) -> bool { std.f32.is_finite(a[0]) && std.f32.is_finite(a[1]) }
+
+pub fn v3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+pub fn v3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+pub fn v3_mul(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] * b[0], a[1] * b[1], a[2] * b[2]] }
+pub fn v3_scale(a: [f32; 3], s: f32) -> [f32; 3] { [a[0] * s, a[1] * s, a[2] * s] }
+pub fn v3_neg(a: [f32; 3]) -> [f32; 3] { [-a[0], -a[1], -a[2]] }
+pub fn v3_dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+pub fn v3_len_sq(a: [f32; 3]) -> f32 { v3_dot(a, a) }
+pub fn v3_len(a: [f32; 3]) -> f32 { std.f32.sqrt(v3_dot(a, a)) }
+pub fn v3_dist(a: [f32; 3], b: [f32; 3]) -> f32 { v3_len(v3_sub(a, b)) }
+
+pub fn v3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+pub fn v3_min(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [std.f32.min(a[0], b[0]), std.f32.min(a[1], b[1]), std.f32.min(a[2], b[2])]
+}
+
+pub fn v3_max(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [std.f32.max(a[0], b[0]), std.f32.max(a[1], b[1]), std.f32.max(a[2], b[2])]
+}
+
+pub fn v3_lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+pub fn v3_normalize_or(a: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let l2 = v3_len_sq(a)
+    if !std.f32.is_finite(l2) || l2 <= 1.0e-24f32 { return fallback }
+    let inv = 1.0f32 / std.f32.sqrt(l2)
+    [a[0] * inv, a[1] * inv, a[2] * inv]
+}
+
+pub fn v3_finite(a: [f32; 3]) -> bool {
+    std.f32.is_finite(a[0]) && std.f32.is_finite(a[1]) && std.f32.is_finite(a[2])
+}
+
+pub fn v4_finite(a: [f32; 4]) -> bool {
+    std.f32.is_finite(a[0]) && std.f32.is_finite(a[1]) && std.f32.is_finite(a[2]) && std.f32.is_finite(a[3])
+}
+
+pub fn d3_from_f32(a: [f32; 3]) -> [f64; 3] { [a[0].to_f64(), a[1].to_f64(), a[2].to_f64()] }
+pub fn d3_to_f32(a: [f64; 3]) -> [f32; 3] { [a[0].to_f32(), a[1].to_f32(), a[2].to_f32()] }
+pub fn d3_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+pub fn d3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+pub fn d3_scale(a: [f64; 3], s: f64) -> [f64; 3] { [a[0] * s, a[1] * s, a[2] * s] }
+pub fn d3_dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+pub fn d3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+pub fn d3_len(a: [f64; 3]) -> f64 { std.f64.sqrt(d3_dot(a, a)) }
+pub fn d3_normalize_or(a: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    let l2 = d3_dot(a, a)
+    if !std.f64.is_finite(l2) || l2 <= 1.0e-30f64 { return fallback }
+    let inv = 1.0f64 / std.f64.sqrt(l2)
+    [a[0] * inv, a[1] * inv, a[2] * inv]
+}
+
+// Quaternions in XYZW order (matching glam::Quat and WGSL shaders).
+pub fn q_identity() -> [f32; 4] { [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+
+pub fn q_normalize(q: [f32; 4]) -> [f32; 4] {
+    let l2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]
+    if !std.f32.is_finite(l2) || l2 <= 1.0e-24f32 { return q_identity() }
+    let inv = 1.0f32 / std.f32.sqrt(l2)
+    [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+}
+
+pub fn q_conj(q: [f32; 4]) -> [f32; 4] { [-q[0], -q[1], -q[2], q[3]] }
+
+pub fn q_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+pub fn q_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let u = [q[0], q[1], q[2]]
+    let t = v3_scale(v3_cross(u, v), 2.0f32)
+    v3_add(v3_add(v, v3_scale(t, q[3])), v3_cross(u, t))
+}
+
+pub fn q_slerp(a: [f32; 4], b_in: [f32; 4], t: f32) -> [f32; 4] {
+    let dot = a[0] * b_in[0] + a[1] * b_in[1] + a[2] * b_in[2] + a[3] * b_in[3]
+    let b = if dot < 0.0f32 { [-b_in[0], -b_in[1], -b_in[2], -b_in[3]] } else { b_in }
+    let d = if dot < 0.0f32 { -dot } else { dot }
+    if d > 0.9995f32 {
+        return q_normalize([
+            a[0] + t * (b[0] - a[0]),
+            a[1] + t * (b[1] - a[1]),
+            a[2] + t * (b[2] - a[2]),
+            a[3] + t * (b[3] - a[3]),
+        ])
+    }
+    let theta = std.f32.acos(clamp_f32(d, -1.0f32, 1.0f32))
+    let sin_t = std.f32.sin(theta)
+    let wa = std.f32.sin((1.0f32 - t) * theta) / sin_t
+    let wb = std.f32.sin(t * theta) / sin_t
+    [wa * a[0] + wb * b[0], wa * a[1] + wb * b[1], wa * a[2] + wb * b[2], wa * a[3] + wb * b[3]]
+}
+
+// ---------------------------------------------------------------------------
+// Word & little-endian byte packing helpers
+// ---------------------------------------------------------------------------
+
+pub fn push_f32_word(mut out: Vec<u32>, v: f32) {
+    out.push(std.f32.to_bits(v))
+}
+
+pub fn push_i32_word(mut out: Vec<u32>, v: i32) {
+    out.push(std.i32.cast_unsigned(v))
+}
+
+pub fn push_f32x4_words(mut out: Vec<u32>, v: [f32; 4]) {
+    out.push(std.f32.to_bits(v[0]))
+    out.push(std.f32.to_bits(v[1]))
+    out.push(std.f32.to_bits(v[2]))
+    out.push(std.f32.to_bits(v[3]))
+}
+
+pub fn push_u32x4_words(mut out: Vec<u32>, v: [u32; 4]) {
+    out.push(v[0])
+    out.push(v[1])
+    out.push(v[2])
+    out.push(v[3])
+}
+
+pub fn push_i32x4_words(mut out: Vec<u32>, v: [i32; 4]) {
+    out.push(std.i32.cast_unsigned(v[0]))
+    out.push(std.i32.cast_unsigned(v[1]))
+    out.push(std.i32.cast_unsigned(v[2]))
+    out.push(std.i32.cast_unsigned(v[3]))
+}
+
+pub fn load_f32x4_words(words: [u32], base: u64) -> [f32; 4] {
+    [
+        std.f32.from_bits(words[base]),
+        std.f32.from_bits(words[base + 1u64]),
+        std.f32.from_bits(words[base + 2u64]),
+        std.f32.from_bits(words[base + 3u64]),
+    ]
+}
+
+pub fn load_u32x4_words(words: [u32], base: u64) -> [u32; 4] {
+    [words[base], words[base + 1u64], words[base + 2u64], words[base + 3u64]]
+}
+
+pub fn f32_slice_to_words(vals: [f32]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(vals.len())
+    for v in vals { out.push(std.f32.to_bits(v)) }
+    move out
+}
+
+pub fn words_to_f32_vec(words: [u32]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(words.len())
+    for w in words { out.push(std.f32.from_bits(w)) }
+    move out
+}
+
+pub fn i32_slice_to_words(vals: [i32]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(vals.len())
+    for v in vals { out.push(std.i32.cast_unsigned(v)) }
+    move out
+}
+
+pub fn words_to_bytes_le(words: [u32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(words.len() * 4u64)
+    for w in words { b.push_u32_le(w) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn push_f32_le(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+pub fn push_f64_le(mut b: std.bytes.Bytes, v: f64) {
+    b.push_u64_le(std.f64.to_bits(v))
+}
+
+pub fn push_i32_le(mut b: std.bytes.Bytes, v: i32) {
+    b.push_u32_le(std.i32.cast_unsigned(v))
+}
+
+pub fn push_i64_le(mut b: std.bytes.Bytes, v: i64) {
+    b.push_u64_le(v.to_u64())
+}
+
+pub fn load_f32_le(bytes: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes, at))
+}
+
+pub fn load_f64_le(bytes: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(bytes, at))
+}
+
+// ---------------------------------------------------------------------------
+// Slang UBO wrapper matching tools/compile-blood-shaders.sh ABI:
+//   binding (0, 0) / register(b0, space0) / Metal [[buffer(0)]]
+// ---------------------------------------------------------------------------
+
+pub fn wrap_slang_ubo(prog: graphics.shaders.ComputeProgram, param_words: u32) -> str fails { graphics.shaders.MissingInput } {
+    let uniform_args: Vec<str> = Vec.with_capacity(param_words.to_u64())
+    let k: u32 = 0u32
+    while k < param_words {
+        uniform_args.push("pr_params.p$k")
+        k += 1u32
+    }
+    let cs = prog.slang("cs_main", uniform_args)?
+    if param_words == 0u32 {
+        return cs.source.clone()
+    }
+    let out = "struct PrParams {\n"
+    let j: u32 = 0u32
+    while j < param_words {
+        out.push("    uint p$j;\n")
+        j += 1u32
+    }
+    out.push("};\n")
+    out.push("[[vk::binding(0, 0)]] ConstantBuffer<PrParams> pr_params : register(b0, space0);\n")
+    out.push(cs.source)
+    out
+}

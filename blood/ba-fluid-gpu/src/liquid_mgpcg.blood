@@ -1,0 +1,721 @@
+namespace ba_fluid_gpu.liquid_solver
+
+// GPU-only geometric multigrid preconditioned conjugate gradient.
+// A level stores a single symmetric conductance per positive face, plus the
+// diagonal (including air). The fine grid reuses the assembly stencil buffer.
+// Ported from crates/ba-fluid-gpu/src/liquid_solver/mgpcg.rs.
+
+priv const MG_GROUP: str = "mgpcg"
+priv const MG_WG: u32 = 128u32
+
+priv const MG_SLOT_STENCIL: u32 = 0u32
+priv const MG_SLOT_PRESSURE: u32 = 0u32
+priv const MG_SLOT_WORK: u32 = 1u32
+priv const MG_SLOT_GRAPH: u32 = 2u32
+priv const MG_SLOT_SUMS: u32 = 0u32
+priv const MG_SLOT_STATE: u32 = 1u32
+priv const MG_SLOT_TILES: u32 = 2u32
+priv const MG_SLOT_COMPONENTS: u32 = 3u32
+priv const MG_SLOT_ARGS: u32 = 4u32
+
+/// One geometric multigrid level: fine/next dimensions and scalar offsets,
+/// global configuration lanes, and its fixed-pitch dispatch extent.
+@derive(Copy, Eq)
+pub struct MgpcgLevel {
+    /// Finest-level dimensions and hierarchy scalar offset.
+    pub fine: [u32; 4]
+    /// Next coarser level dimensions and offset (zeros on the coarsest level).
+    pub next: [u32; 4]
+    /// Configuration lanes: fine count, hierarchy count, mixture flag, level index.
+    pub cfg: [u32; 4]
+    /// Workgroup extent using the fixed 65535 row pitch.
+    pub groups: (u32, u32, u32)
+}
+
+/// Live GPU-resident buffers and layout metadata of the MGPCG solver.
+@derive(Eq)
+pub struct MgpcgVramOutputs {
+    pub dims: [u32; 3]
+    pub fine_count: u32
+    pub hierarchy_count: u32
+    pub tile_count: u32
+    pub level_count: u32
+    pub tail: u32
+    pub linear: bool
+    pub levels: Vec<MgpcgLevel>
+    pub fixed: ba_fluid_gpu.GpuBuf
+    pub pressure: ba_fluid_gpu.GpuBuf
+    pub tiles: ba_fluid_gpu.GpuBuf
+    pub work: ba_fluid_gpu.GpuBuf
+    pub graph: ba_fluid_gpu.GpuBuf
+    pub sums: ba_fluid_gpu.GpuBuf
+    pub state: ba_fluid_gpu.GpuBuf
+    pub links: ba_fluid_gpu.GpuBuf
+    pub args: ba_fluid_gpu.GpuBuf
+}
+
+/// Persistent MGPCG buffer state and hierarchy built on a shared GpuContext.
+pub struct Mgpcg {
+    priv scope: str
+    priv levels: Vec<MgpcgLevel>
+    priv tail: u32
+    priv dims: [u32; 3]
+    priv fine_count: u32
+    priv hierarchy_count: u32
+    priv tile_count: u32
+    priv linear: bool
+    priv fixed: ba_fluid_gpu.GpuBuf
+    priv pressure: ba_fluid_gpu.GpuBuf
+    priv tiles: ba_fluid_gpu.GpuBuf
+    priv work: ba_fluid_gpu.GpuBuf
+    priv graph: ba_fluid_gpu.GpuBuf
+    priv sums: ba_fluid_gpu.GpuBuf
+    priv state: ba_fluid_gpu.GpuBuf
+    priv links: ba_fluid_gpu.GpuBuf
+    priv args: ba_fluid_gpu.GpuBuf
+    priv fixed_bytes: u64
+}
+
+priv fn mg_dim_product_u64(dims: [u32; 3]) -> u64 {
+    std.u64.saturating_mul(
+        std.u64.saturating_mul(dims[0].to_u64(), dims[1].to_u64()),
+        dims[2].to_u64(),
+    )
+}
+
+priv fn mg_tiles_u64(dims: [u32; 3]) -> u64 {
+    let t0 = ba_fluid_gpu.div_ceil_u64(dims[0].to_u64(), 8u64)
+    let t1 = ba_fluid_gpu.div_ceil_u64(dims[1].to_u64(), 8u64)
+    let t2 = ba_fluid_gpu.div_ceil_u64(dims[2].to_u64(), 8u64)
+    std.u64.saturating_mul(std.u64.saturating_mul(t0, t1), t2)
+}
+
+priv fn mg_hierarchy(dims: [u32; 3]) -> (Vec<[u64; 4]>, u64) {
+    let levels: Vec<[u64; 4]> = []
+    let d0 = dims[0]
+    let d1 = dims[1]
+    let d2 = dims[2]
+    let offset = 0u64
+    let done = false
+    while !done {
+        levels.push([d0.to_u64(), d1.to_u64(), d2.to_u64(), offset])
+        let prod = std.u64.saturating_mul(
+            std.u64.saturating_mul(d0.to_u64(), d1.to_u64()),
+            d2.to_u64(),
+        )
+        offset = std.u64.saturating_add(offset, prod)
+        let mx = ba_fluid_gpu.max_u32(d0, ba_fluid_gpu.max_u32(d1, d2))
+        if mx <= 4u32 {
+            done = true
+        } else {
+            d0 = ba_fluid_gpu.div_ceil_u32(d0, 2u32)
+            d1 = ba_fluid_gpu.div_ceil_u32(d1, 2u32)
+            d2 = ba_fluid_gpu.div_ceil_u32(d2, 2u32)
+        }
+    }
+    (move levels, offset)
+}
+
+priv fn mg_sizes(n: u64, total: u64, tiles: u64) -> [u64; 4] {
+    [
+        std.u64.saturating_mul(8u64, std.u64.saturating_add(total, n)),
+        std.u64.saturating_mul(16u64, std.u64.saturating_sub(total, n)),
+        std.u64.saturating_mul(64u64, tiles),
+        64u64,
+    ]
+}
+
+/// Resident scratch bytes required by MGPCG for a dense cell grid of dims.
+pub fn mgpcg_bytes(dims: [u32; 3]) -> u64 {
+    let (levels, total) = mg_hierarchy(dims)
+    let n = mg_dim_product_u64(dims)
+    let tiles = mg_tiles_u64(dims)
+    let sz = mg_sizes(n, total, tiles)
+    std.u64.saturating_add(
+        std.u64.saturating_add(
+            std.u64.saturating_add(
+                std.u64.saturating_add(sz[0], sz[1]),
+                std.u64.saturating_add(sz[2], sz[3]),
+            ),
+            std.u64.saturating_mul(levels.len(), 48u64),
+        ),
+        std.u64.saturating_add(
+            std.u64.saturating_mul(12u64, n),
+            96u64,
+        ),
+    )
+}
+
+priv fn mg_level_group_count(index: u64, fine_raw: [u64; 4], tiles: u64) -> u64 {
+    let count = if index < 4u64 {
+        let mult = if index == 0u64 {
+            512u64
+        } else if index == 1u64 {
+            64u64
+        } else if index == 2u64 {
+            8u64
+        } else {
+            1u64
+        }
+        std.u64.saturating_mul(tiles, mult)
+    } else {
+        std.u64.saturating_mul(
+            std.u64.saturating_mul(fine_raw[0], fine_raw[1]),
+            fine_raw[2],
+        )
+    }
+    let groups = ba_fluid_gpu.div_ceil_u64(count, MG_WG.to_u64())
+    if groups == 0u64 { 1u64 } else { groups }
+}
+
+priv fn mg_level_params(lvl: MgpcgLevel, linear: bool) -> Vec<u32> {
+    let w = Vec.with_capacity<u32>(16u64)
+    w.push(lvl.fine[0])
+    w.push(lvl.fine[1])
+    w.push(lvl.fine[2])
+    w.push(lvl.fine[3])
+    w.push(lvl.next[0])
+    w.push(lvl.next[1])
+    w.push(lvl.next[2])
+    w.push(lvl.next[3])
+    w.push(lvl.cfg[0])
+    w.push(lvl.cfg[1])
+    w.push(lvl.cfg[2])
+    w.push(lvl.cfg[3])
+    let linear_word = if linear { 1u32 } else { 0u32 }
+    w.push(linear_word)
+    let rho = if linear { 1.0e-12f32 } else { 1.0e-6f32 }
+    w.push(std.f32.to_bits(rho))
+    w.push(0u32)
+    w.push(0u32)
+    move w
+}
+
+priv fn mg_direct_level(
+    s: Mgpcg,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    sig: graphics.dispatch.Kernel,
+    lvl: u64,
+    groups: (u32, u32, u32),
+    binds: [ba_fluid_gpu.BufBind],
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let params = mg_level_params(s.levels[lvl], s.linear)
+    batch.dispatch(mut ctx, sig, groups, binds, move params)?
+}
+
+priv fn mg_direct_empty(
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    sig: graphics.dispatch.Kernel,
+    groups: (u32, u32, u32),
+    binds: [ba_fluid_gpu.BufBind],
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let params: Vec<u32> = []
+    batch.dispatch(mut ctx, sig, groups, binds, move params)?
+}
+
+priv fn mg_indirect_level(
+    s: Mgpcg,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    sig: graphics.dispatch.Kernel,
+    lvl: u64,
+    args_offset: u64,
+    binds: [ba_fluid_gpu.BufBind],
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let params = mg_level_params(s.levels[lvl], s.linear)
+    batch.dispatch_indirect(mut ctx, sig, s.args, args_offset, binds, move params)?
+}
+
+priv fn mg_active(
+    s: Mgpcg,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    sig: graphics.dispatch.Kernel,
+    lvl: u64,
+    grid: u64,
+    binds: [ba_fluid_gpu.BufBind],
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if grid < 4u64 && s.levels[grid].groups.0 > 2048u32 {
+        let params = mg_level_params(s.levels[lvl], s.linear)
+        batch.dispatch_indirect(mut ctx, sig, s.args, 16u64 * grid, binds, move params)?
+    } else {
+        let groups = s.levels[grid].groups
+        let params = mg_level_params(s.levels[lvl], s.linear)
+        batch.dispatch(mut ctx, sig, groups, binds, move params)?
+    }
+}
+
+/// Allocates the persistent MGPCG hierarchy and scratch buffers.
+///
+/// fixed, pressure and tiles are live grid buffers supplied by the liquid
+/// solver. The internal args buffer is allocated as an indirect-dispatch buffer.
+pub fn Mgpcg.new(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    fixed: ba_fluid_gpu.GpuBuf,
+    pressure: ba_fluid_gpu.GpuBuf,
+    tiles: ba_fluid_gpu.GpuBuf,
+    dims: [u32; 3],
+    mixed: bool,
+    budget: u32,
+) -> Mgpcg fails { ba_fluid_gpu.FluidError } {
+    if dims[0] == 0u32 || dims[1] == 0u32 || dims[2] == 0u32 {
+        fail ba_fluid_gpu.err_config("mgpcg: grid dimensions must be nonzero")
+    }
+    let n64 = ba_fluid_gpu.checked_mul_u64(
+        ba_fluid_gpu.checked_mul_u64(dims[0].to_u64(), dims[1].to_u64(), "mgpcg grid dims")?,
+        dims[2].to_u64(),
+        "mgpcg grid dims",
+    )?
+    if n64 > std.u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_config("mgpcg: grid cell count $n64 exceeds u32")
+    }
+    let (raw_levels, total64) = mg_hierarchy(dims)
+    if total64 > std.u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_config("mgpcg: hierarchy scalar count $total64 exceeds u32")
+    }
+    if raw_levels.len() > std.u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_config("mgpcg: hierarchy level count exceeds u32")
+    }
+    let tail_found = false
+    let tail: u32 = 0u32
+    let ti: u64 = 1u64
+    while ti < raw_levels.len() {
+        let lv = raw_levels[ti]
+        if !tail_found && lv[0] <= 16u64 && lv[1] <= 16u64 && lv[2] <= 16u64 {
+            tail = ti.to_u32()
+            tail_found = true
+        }
+        ti += 1u64
+    }
+    if !tail_found {
+        fail ba_fluid_gpu.err_config("mgpcg: grid [${dims[0]}, ${dims[1]}, ${dims[2]}] has no coarse level <= 16")
+    }
+    let n32 = n64.to_u32()
+    let total32 = total64.to_u32()
+    let mixed_word = if mixed { 1u32 } else { 0u32 }
+    let tiles64 = mg_tiles_u64(dims)
+    let levels = Vec.with_capacity<MgpcgLevel>(raw_levels.len())
+    let i: u64 = 0u64
+    while i < raw_levels.len() {
+        let fine_raw = raw_levels[i]
+        let next_raw: [u64; 4] = if i + 1u64 < raw_levels.len() {
+            raw_levels[i + 1u64]
+        } else {
+            [0u64, 0u64, 0u64, 0u64]
+        }
+        let fine: [u32; 4] = [
+            fine_raw[0].to_u32(),
+            fine_raw[1].to_u32(),
+            fine_raw[2].to_u32(),
+            fine_raw[3].to_u32(),
+        ]
+        let next: [u32; 4] = [
+            next_raw[0].to_u32(),
+            next_raw[1].to_u32(),
+            next_raw[2].to_u32(),
+            next_raw[3].to_u32(),
+        ]
+        let cfg: [u32; 4] = [n32, total32, mixed_word, i.to_u32()]
+        let group_count = mg_level_group_count(i, fine_raw, tiles64)
+        let groups = ba_fluid_gpu.dispatch_groups_1d(group_count)?
+        levels.push(MgpcgLevel {
+            fine: fine,
+            next: next,
+            cfg: cfg,
+            groups: groups,
+        })
+        i += 1u64
+    }
+    let fixed_bytes = ba_fluid_gpu.checked_mul_u64(n64, 16u64, "mgpcg stencil bytes")?
+    let pressure_min = ba_fluid_gpu.checked_mul_u64(n64, 4u64, "mgpcg pressure bytes")?
+    if fixed.bytes < fixed_bytes {
+        fail ba_fluid_gpu.err_config("mgpcg: fixed buffer ${fixed.bytes} B cannot hold $n64 cells ($fixed_bytes B)")
+    }
+    if pressure.bytes < pressure_min {
+        fail ba_fluid_gpu.err_config("mgpcg: pressure buffer ${pressure.bytes} B cannot hold $n64 cells ($pressure_min B)")
+    }
+    let sz = mg_sizes(n64, total64, tiles64)
+    let links_bytes = ba_fluid_gpu.checked_mul_u64(n64, 12u64, "mgpcg component bytes")?
+    let scope = ctx.alloc_scope("mgpcg")
+    let work = ctx.alloc_buf(scope, "PCG vectors", sz[0])?
+    let graph = ctx.alloc_buf(scope, "Galerkin coarse rows", sz[1])?
+    let sums = ctx.alloc_buf(scope, "PCG partial reductions", sz[2])?
+    let state = ctx.alloc_buf(scope, "PCG scalars", sz[3])?
+    let links = ctx.alloc_buf(scope, "PCG connected components", links_bytes)?
+    let args = ctx.alloc_buf(scope, "PCG active dispatch", 96u64, true)?
+    let linear = mixed || budget > 16u32
+    let mg = Mgpcg {
+        scope: scope,
+        levels: move levels,
+        tail: tail,
+        dims: dims,
+        fine_count: n32,
+        hierarchy_count: total32,
+        tile_count: tiles64.to_u32(),
+        linear: linear,
+        fixed: fixed.clone(),
+        pressure: pressure.clone(),
+        tiles: tiles.clone(),
+        work: move work,
+        graph: move graph,
+        sums: move sums,
+        state: move state,
+        links: move links,
+        args: move args,
+        fixed_bytes: fixed_bytes,
+    }
+    move mg
+}
+
+/// Release every GPU buffer owned by this MGPCG instance.
+pub fn Mgpcg.destroy(mut s: Mgpcg, mut ctx: ba_fluid_gpu.GpuContext) needs { graphics.gpu.Gpu } {
+    ctx.free_scope(s.scope)
+}
+
+/// Live GPU handles and hierarchy metadata without readback or disk I/O.
+pub fn Mgpcg.vram_outputs(s: Mgpcg) -> MgpcgVramOutputs {
+    MgpcgVramOutputs {
+        dims: s.dims,
+        fine_count: s.fine_count,
+        hierarchy_count: s.hierarchy_count,
+        tile_count: s.tile_count,
+        level_count: s.levels.len().to_u32(),
+        tail: s.tail,
+        linear: s.linear,
+        levels: s.levels.clone(),
+        fixed: s.fixed.clone(),
+        pressure: s.pressure.clone(),
+        tiles: s.tiles.clone(),
+        work: s.work.clone(),
+        graph: s.graph.clone(),
+        sums: s.sums.clone(),
+        state: s.state.clone(),
+        links: s.links.clone(),
+        args: s.args.clone(),
+    }
+}
+
+/// The indirect dispatch argument buffer maintained by schedule/beta.
+pub fn Mgpcg.args_buf(s: Mgpcg) -> ba_fluid_gpu.GpuBuf {
+    s.args.clone()
+}
+
+/// Boolean flags controlling one MGPCG encode/solve.
+@derive(Copy)
+pub struct MgpcgFlags {
+    /// Reuse the existing multigrid hierarchy instead of re-coarsening.
+    pub reuse: bool
+    /// Enable connected-component pressure handling.
+    pub components: bool
+}
+
+/// Record the complete MGPCG solve into an existing CmdBatch.
+pub fn Mgpcg.encode(
+    s: Mgpcg,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    iterations: u32,
+    flags: MgpcgFlags,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let reuse = flags.reuse
+    let components = flags.components
+    let one: (u32, u32, u32) = (1u32, 1u32, 1u32)
+    let stencil_bytes = s.fixed_bytes
+    let k_schedule = ctx.ensure_kernel(MG_GROUP, "schedule")?
+    let binds_schedule: [ba_fluid_gpu.BufBind] = [
+        ba_fluid_gpu.bind_rw_u(MG_SLOT_TILES, s.tiles),
+        ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+        ba_fluid_gpu.bind_rw_u(MG_SLOT_ARGS, s.args),
+    ]
+    mg_direct_level(s, mut batch, mut ctx, k_schedule, 0u64, one, binds_schedule)?
+
+    if !reuse {
+        let k_coarsen = ctx.ensure_kernel(MG_GROUP, "coarsen")?
+        let binds_coarsen: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_ro_u_range(MG_SLOT_STENCIL, s.fixed, 0u64, stencil_bytes),
+            ba_fluid_gpu.bind_rw_f(MG_SLOT_WORK, s.work),
+            ba_fluid_gpu.bind_rw_f(MG_SLOT_GRAPH, s.graph),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_TILES, s.tiles),
+        ]
+        let l: u64 = 0u64
+        let count = s.levels.len()
+        while l + 1u64 < count {
+            let next_groups = s.levels[l + 1u64].groups
+            mg_direct_level(s, mut batch, mut ctx, k_coarsen, l, next_groups, binds_coarsen)?
+            l += 1u64
+        }
+    }
+
+    let k_residual = ctx.ensure_kernel(MG_GROUP, "residual")?
+    let binds_residual: [ba_fluid_gpu.BufBind] = [
+        ba_fluid_gpu.bind_ro_u_range(MG_SLOT_STENCIL, s.fixed, 0u64, stencil_bytes),
+        ba_fluid_gpu.bind_rw_f(MG_SLOT_PRESSURE, s.pressure),
+        ba_fluid_gpu.bind_rw_f(MG_SLOT_WORK, s.work),
+        ba_fluid_gpu.bind_rw_f(MG_SLOT_GRAPH, s.graph),
+        ba_fluid_gpu.bind_rw_u(MG_SLOT_SUMS, s.sums),
+        ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+        ba_fluid_gpu.bind_rw_u(MG_SLOT_TILES, s.tiles),
+        ba_fluid_gpu.bind_rw_u(MG_SLOT_COMPONENTS, s.links),
+    ]
+    mg_active(s, mut batch, mut ctx, k_residual, 0u64, 0u64, binds_residual)?
+
+    if components {
+        let k_component_mode = ctx.ensure_kernel(MG_GROUP, "component_mode")?
+        let binds_component_mode: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+        ]
+        mg_direct_empty(mut batch, mut ctx, k_component_mode, one, binds_component_mode)?
+        let k_link = ctx.ensure_kernel(MG_GROUP, "link_components")?
+        let binds_link: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_ro_u_range(MG_SLOT_STENCIL, s.fixed, 0u64, stencil_bytes),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_TILES, s.tiles),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_COMPONENTS, s.links),
+        ]
+        mg_active(s, mut batch, mut ctx, k_link, 0u64, 0u64, binds_link)?
+        let k_source = ctx.ensure_kernel(MG_GROUP, "component_source")?
+        let binds_source: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_ro_u_range(MG_SLOT_STENCIL, s.fixed, 0u64, stencil_bytes),
+            ba_fluid_gpu.bind_rw_f(MG_SLOT_WORK, s.work),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_TILES, s.tiles),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_COMPONENTS, s.links),
+        ]
+        mg_active(s, mut batch, mut ctx, k_source, 0u64, 0u64, binds_source)?
+    } else {
+        let k_compatibility = ctx.ensure_kernel(MG_GROUP, "compatibility")?
+        let binds_compatibility: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_SUMS, s.sums),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_TILES, s.tiles),
+        ]
+        mg_direct_empty(mut batch, mut ctx, k_compatibility, one, binds_compatibility)?
+    }
+
+    let k_balance = ctx.ensure_kernel(MG_GROUP, "balance")?
+    let binds_balance: [ba_fluid_gpu.BufBind] = [
+        ba_fluid_gpu.bind_ro_u_range(MG_SLOT_STENCIL, s.fixed, 0u64, stencil_bytes),
+        ba_fluid_gpu.bind_rw_f(MG_SLOT_WORK, s.work),
+        ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+        ba_fluid_gpu.bind_rw_u(MG_SLOT_TILES, s.tiles),
+        ba_fluid_gpu.bind_rw_u(MG_SLOT_COMPONENTS, s.links),
+    ]
+    mg_active(s, mut batch, mut ctx, k_balance, 0u64, 0u64, binds_balance)?
+
+    let k_presmooth = ctx.ensure_kernel(MG_GROUP, "presmooth")?
+    let k_red = ctx.ensure_kernel(MG_GROUP, "red")?
+    let k_black = ctx.ensure_kernel(MG_GROUP, "black")?
+    let k_restrict = ctx.ensure_kernel(MG_GROUP, "restrict_residual")?
+    let k_coarse = ctx.ensure_kernel(MG_GROUP, "coarse_cycle")?
+    let k_prolong = ctx.ensure_kernel(MG_GROUP, "prolong")?
+    let k_dot_rz = ctx.ensure_kernel(MG_GROUP, "dot_rz")?
+    let k_beta = ctx.ensure_kernel(MG_GROUP, "beta")?
+    let k_direction = ctx.ensure_kernel(MG_GROUP, "direction")?
+    let k_apply = ctx.ensure_kernel(MG_GROUP, "apply_matrix")?
+    let k_alpha = ctx.ensure_kernel(MG_GROUP, "alpha")?
+    let k_update = ctx.ensure_kernel(MG_GROUP, "update")?
+
+    let it: u32 = 0u32
+    while it < iterations {
+        let l: u64 = 0u64
+        let tail64 = s.tail.to_u64()
+        while l < tail64 {
+            let binds_presmooth: [ba_fluid_gpu.BufBind] = [
+                ba_fluid_gpu.bind_ro_u_range(MG_SLOT_STENCIL, s.fixed, 0u64, stencil_bytes),
+                ba_fluid_gpu.bind_rw_f(MG_SLOT_WORK, s.work),
+                ba_fluid_gpu.bind_rw_f(MG_SLOT_GRAPH, s.graph),
+                ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+                ba_fluid_gpu.bind_rw_u(MG_SLOT_TILES, s.tiles),
+            ]
+            mg_active(s, mut batch, mut ctx, k_presmooth, l, l, binds_presmooth)?
+            if s.linear {
+                let binds_red: [ba_fluid_gpu.BufBind] = [
+                    ba_fluid_gpu.bind_ro_u_range(MG_SLOT_STENCIL, s.fixed, 0u64, stencil_bytes),
+                    ba_fluid_gpu.bind_rw_f(MG_SLOT_PRESSURE, s.pressure),
+                    ba_fluid_gpu.bind_rw_f(MG_SLOT_WORK, s.work),
+                    ba_fluid_gpu.bind_rw_f(MG_SLOT_GRAPH, s.graph),
+                    ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+                    ba_fluid_gpu.bind_rw_u(MG_SLOT_TILES, s.tiles),
+                ]
+                mg_active(s, mut batch, mut ctx, k_red, l, l, binds_red)?
+                let binds_black: [ba_fluid_gpu.BufBind] = [
+                    ba_fluid_gpu.bind_ro_u_range(MG_SLOT_STENCIL, s.fixed, 0u64, stencil_bytes),
+                    ba_fluid_gpu.bind_rw_f(MG_SLOT_PRESSURE, s.pressure),
+                    ba_fluid_gpu.bind_rw_f(MG_SLOT_WORK, s.work),
+                    ba_fluid_gpu.bind_rw_f(MG_SLOT_GRAPH, s.graph),
+                    ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+                    ba_fluid_gpu.bind_rw_u(MG_SLOT_TILES, s.tiles),
+                ]
+                mg_active(s, mut batch, mut ctx, k_black, l, l, binds_black)?
+            }
+            let binds_restrict: [ba_fluid_gpu.BufBind] = [
+                ba_fluid_gpu.bind_ro_u_range(MG_SLOT_STENCIL, s.fixed, 0u64, stencil_bytes),
+                ba_fluid_gpu.bind_rw_f(MG_SLOT_PRESSURE, s.pressure),
+                ba_fluid_gpu.bind_rw_f(MG_SLOT_WORK, s.work),
+                ba_fluid_gpu.bind_rw_f(MG_SLOT_GRAPH, s.graph),
+                ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+                ba_fluid_gpu.bind_rw_u(MG_SLOT_TILES, s.tiles),
+            ]
+            mg_active(s, mut batch, mut ctx, k_restrict, l, l + 1u64, binds_restrict)?
+            l += 1u64
+        }
+
+        let binds_coarse: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_rw_f(MG_SLOT_WORK, s.work),
+            ba_fluid_gpu.bind_rw_f(MG_SLOT_GRAPH, s.graph),
+        ]
+        mg_indirect_level(s, mut batch, mut ctx, k_coarse, tail64, 80u64, binds_coarse)?
+
+        let l_back: u64 = tail64
+        while l_back > 0u64 {
+            l_back -= 1u64
+            let binds_prolong: [ba_fluid_gpu.BufBind] = [
+                ba_fluid_gpu.bind_ro_u_range(MG_SLOT_STENCIL, s.fixed, 0u64, stencil_bytes),
+                ba_fluid_gpu.bind_rw_f(MG_SLOT_WORK, s.work),
+                ba_fluid_gpu.bind_rw_f(MG_SLOT_GRAPH, s.graph),
+                ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+                ba_fluid_gpu.bind_rw_u(MG_SLOT_TILES, s.tiles),
+            ]
+            mg_active(s, mut batch, mut ctx, k_prolong, l_back, l_back, binds_prolong)?
+            if s.linear {
+                let binds_ascend_black: [ba_fluid_gpu.BufBind] = [
+                    ba_fluid_gpu.bind_ro_u_range(MG_SLOT_STENCIL, s.fixed, 0u64, stencil_bytes),
+                    ba_fluid_gpu.bind_rw_f(MG_SLOT_PRESSURE, s.pressure),
+                    ba_fluid_gpu.bind_rw_f(MG_SLOT_WORK, s.work),
+                    ba_fluid_gpu.bind_rw_f(MG_SLOT_GRAPH, s.graph),
+                    ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+                    ba_fluid_gpu.bind_rw_u(MG_SLOT_TILES, s.tiles),
+                ]
+                mg_active(s, mut batch, mut ctx, k_black, l_back, l_back, binds_ascend_black)?
+                let binds_ascend_red: [ba_fluid_gpu.BufBind] = [
+                    ba_fluid_gpu.bind_ro_u_range(MG_SLOT_STENCIL, s.fixed, 0u64, stencil_bytes),
+                    ba_fluid_gpu.bind_rw_f(MG_SLOT_PRESSURE, s.pressure),
+                    ba_fluid_gpu.bind_rw_f(MG_SLOT_WORK, s.work),
+                    ba_fluid_gpu.bind_rw_f(MG_SLOT_GRAPH, s.graph),
+                    ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+                    ba_fluid_gpu.bind_rw_u(MG_SLOT_TILES, s.tiles),
+                ]
+                mg_active(s, mut batch, mut ctx, k_red, l_back, l_back, binds_ascend_red)?
+            }
+            let binds_ascend_black2: [ba_fluid_gpu.BufBind] = [
+                ba_fluid_gpu.bind_ro_u_range(MG_SLOT_STENCIL, s.fixed, 0u64, stencil_bytes),
+                ba_fluid_gpu.bind_rw_f(MG_SLOT_PRESSURE, s.pressure),
+                ba_fluid_gpu.bind_rw_f(MG_SLOT_WORK, s.work),
+                ba_fluid_gpu.bind_rw_f(MG_SLOT_GRAPH, s.graph),
+                ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+                ba_fluid_gpu.bind_rw_u(MG_SLOT_TILES, s.tiles),
+            ]
+            mg_active(s, mut batch, mut ctx, k_black, l_back, l_back, binds_ascend_black2)?
+            if l_back > 0u64 {
+                let binds_ascend_red2: [ba_fluid_gpu.BufBind] = [
+                    ba_fluid_gpu.bind_ro_u_range(MG_SLOT_STENCIL, s.fixed, 0u64, stencil_bytes),
+                    ba_fluid_gpu.bind_rw_f(MG_SLOT_PRESSURE, s.pressure),
+                    ba_fluid_gpu.bind_rw_f(MG_SLOT_WORK, s.work),
+                    ba_fluid_gpu.bind_rw_f(MG_SLOT_GRAPH, s.graph),
+                    ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+                    ba_fluid_gpu.bind_rw_u(MG_SLOT_TILES, s.tiles),
+                ]
+                mg_active(s, mut batch, mut ctx, k_red, l_back, l_back, binds_ascend_red2)?
+            }
+        }
+
+        let binds_dot_rz: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_ro_u_range(MG_SLOT_STENCIL, s.fixed, 0u64, stencil_bytes),
+            ba_fluid_gpu.bind_rw_f(MG_SLOT_PRESSURE, s.pressure),
+            ba_fluid_gpu.bind_rw_f(MG_SLOT_WORK, s.work),
+            ba_fluid_gpu.bind_rw_f(MG_SLOT_GRAPH, s.graph),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_SUMS, s.sums),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_TILES, s.tiles),
+        ]
+        mg_active(s, mut batch, mut ctx, k_dot_rz, 0u64, 0u64, binds_dot_rz)?
+
+        let binds_beta: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_SUMS, s.sums),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_TILES, s.tiles),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_ARGS, s.args),
+        ]
+        mg_direct_level(s, mut batch, mut ctx, k_beta, 0u64, one, binds_beta)?
+
+        let binds_direction: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_ro_u_range(MG_SLOT_STENCIL, s.fixed, 0u64, stencil_bytes),
+            ba_fluid_gpu.bind_rw_f(MG_SLOT_WORK, s.work),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_TILES, s.tiles),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_COMPONENTS, s.links),
+        ]
+        mg_active(s, mut batch, mut ctx, k_direction, 0u64, 0u64, binds_direction)?
+
+        let binds_apply: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_ro_u_range(MG_SLOT_STENCIL, s.fixed, 0u64, stencil_bytes),
+            ba_fluid_gpu.bind_rw_f(MG_SLOT_PRESSURE, s.pressure),
+            ba_fluid_gpu.bind_rw_f(MG_SLOT_WORK, s.work),
+            ba_fluid_gpu.bind_rw_f(MG_SLOT_GRAPH, s.graph),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_SUMS, s.sums),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_TILES, s.tiles),
+        ]
+        mg_active(s, mut batch, mut ctx, k_apply, 0u64, 0u64, binds_apply)?
+
+        let binds_alpha: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_SUMS, s.sums),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_TILES, s.tiles),
+        ]
+        mg_direct_empty(mut batch, mut ctx, k_alpha, one, binds_alpha)?
+
+        let binds_update: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_ro_u_range(MG_SLOT_STENCIL, s.fixed, 0u64, stencil_bytes),
+            ba_fluid_gpu.bind_rw_f(MG_SLOT_PRESSURE, s.pressure),
+            ba_fluid_gpu.bind_rw_f(MG_SLOT_WORK, s.work),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_TILES, s.tiles),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_COMPONENTS, s.links),
+        ]
+        mg_active(s, mut batch, mut ctx, k_update, 0u64, 0u64, binds_update)?
+        it += 1u32
+    }
+
+    if components {
+        let k_component_gauge = ctx.ensure_kernel(MG_GROUP, "component_gauge")?
+        let binds_component_gauge: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_ro_u_range(MG_SLOT_STENCIL, s.fixed, 0u64, stencil_bytes),
+            ba_fluid_gpu.bind_rw_f(MG_SLOT_PRESSURE, s.pressure),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_TILES, s.tiles),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_COMPONENTS, s.links),
+        ]
+        mg_indirect_level(s, mut batch, mut ctx, k_component_gauge, 0u64, 64u64, binds_component_gauge)?
+    } else {
+        let k_read_gauge = ctx.ensure_kernel(MG_GROUP, "read_gauge")?
+        let binds_read_gauge: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_rw_f(MG_SLOT_PRESSURE, s.pressure),
+            ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+        ]
+        mg_direct_empty(mut batch, mut ctx, k_read_gauge, one, binds_read_gauge)?
+    }
+    let k_pin_gauge = ctx.ensure_kernel(MG_GROUP, "pin_gauge")?
+    let binds_pin_gauge: [ba_fluid_gpu.BufBind] = [
+        ba_fluid_gpu.bind_ro_u_range(MG_SLOT_STENCIL, s.fixed, 0u64, stencil_bytes),
+        ba_fluid_gpu.bind_rw_f(MG_SLOT_PRESSURE, s.pressure),
+        ba_fluid_gpu.bind_rw_u(MG_SLOT_STATE, s.state),
+        ba_fluid_gpu.bind_rw_u(MG_SLOT_TILES, s.tiles),
+        ba_fluid_gpu.bind_rw_u(MG_SLOT_COMPONENTS, s.links),
+    ]
+    mg_indirect_level(s, mut batch, mut ctx, k_pin_gauge, 0u64, 64u64, binds_pin_gauge)?
+}
+
+/// Run a complete MGPCG solve in its own batch and submit it to ctx.
+pub fn Mgpcg.solve(
+    s: Mgpcg,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    iterations: u32,
+    flags: MgpcgFlags,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let batch = ba_fluid_gpu.CmdBatch.new()
+    s.encode(mut batch, mut ctx, iterations, flags)?
+    batch.flush(mut ctx)?
+}

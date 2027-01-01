@@ -1,0 +1,811 @@
+namespace ba_fluid_gpu.thin_film
+
+// GPU 2D conservative lubrication / thin-film rivulet solver (`k_thin_film.blood`).
+//
+// Ported from crates/ba-fluid-gpu/src/thin_film.rs. Designed for vertical or sloped
+// walls, glass, parchment, and skin where a sub-millimetre attached liquid film
+// (blood wall-splats, rain streaks) cannot be resolved by 3D Marching Cubes voxels
+// without severe voxel popcorn.
+//
+// Every shared cell face computes one identical donor-limited flux, giving strict
+// finite-volume mass conservation, exact Newtonian cubic lubrication scaling,
+// contact-angle pinning hysteresis + wall-fixed surface heterogeneity, and
+// conservative 3D-particle -> 2D-film handoff.
+
+priv const WORKGROUP_SIZE: u32 = 128u32
+priv const PARAM_WORDS: u32 = 36u32
+priv const GPU_PARTICLE_BYTES: u64 = 80u64
+
+// Compact kernel slot constants mirroring k_thin_film.blood.
+priv const SLOT_FILM_STATE_A: u32 = 0u32
+priv const SLOT_FILM_STATE_B: u32 = 1u32
+priv const SLOT_FILM_AUX: u32 = 2u32
+priv const SLOT_FILM_DEPOSIT_FIXED: u32 = 0u32
+priv const SLOT_FILM_PARTICLES: u32 = 1u32
+priv const SLOT_FILM_COUNTERS: u32 = 2u32
+priv const SLOT_FILM_TERRAIN: u32 = 0u32
+priv const SLOT_FILM_FORCING: u32 = 1u32
+
+/// Configuration for a 2D GPU thin-film rivulet patch on a planar wall.
+@derive(Eq, Show)
+pub struct ThinFilmConfig {
+    /// Optional bed, capillary displacement and drop/wake drivers.
+    pub capillary: Option<ba_fluid_gpu.capillary.CapillaryConfig> = .None
+    /// Grid resolution `[nu, nv]` along `(tangent_u, tangent_v)`.
+    pub resolution: [u32; 2] = [512u32, 512u32]
+    /// World-space bottom-left corner `(u = 0, v = 0)` of the patch (m).
+    pub origin: [f32; 3] = [0.55f32, 0.95f32, 0.0f32]
+    /// Unit vector along local horizontal wall axis U.
+    pub tangent_u: [f32; 3] = [0.0f32, -1.0f32, 0.0f32]
+    /// Unit vector along local vertical wall axis V (typically `[0, 0, 1]`).
+    pub tangent_v: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    /// Physical patch width along U in meters.
+    pub width_m: f32 = 1.9f32
+    /// Physical patch height along V in meters.
+    pub height_m: f32 = 2.0f32
+    /// Fluid density `rho` in kg/m^3 (arterial blood: 1060).
+    pub density: f32 = 1060.0f32
+    /// Dynamic viscosity `mu` in Pa.s (arterial blood: 0.035..0.08).
+    pub viscosity: f32 = 0.045f32
+    /// Surface tension `sigma` in N/m (blood: 0.058, water: 0.072).
+    pub surface_tension: f32 = 0.058f32
+    /// Navier slip length `b` in meters (typically `2e-5..1e-4`).
+    pub slip_length: f32 = 4.0e-5f32
+    /// Equilibrium contact angle in degrees (`0..180`).
+    pub contact_angle_deg: f32 = 28.0f32
+    /// Contact-line pinning hysteresis stress in Pa (pins thin tails, forms teardrop beads).
+    pub hysteresis_pa: f32 = 2.2f32
+    /// Bingham wall yield stress in Pa.
+    pub yield_stress: f32 = 1.2f32
+    /// Wall-fixed spatial micro-roughness heterogeneity amplitude `[0..0.95]`.
+    pub heterogeneity: f32 = 0.45f32
+    /// Gravity vector in world space (m/s^2).
+    pub gravity: [f32; 3] = [0.0f32, 0.0f32, -9.81f32]
+    /// Optional porous absorption rate (1/s; `0.0` for glass -> strict mass conservation).
+    pub absorption_rate: f32 = 0.0f32
+    /// Capture distance (m) from wall for conservative 3D-particle -> 2D-film handoff.
+    pub capture_band_m: f32 = 0.045f32
+    /// Allow liquid to drain off the bottom edge (`v = 0`); `false` closes all 4 edges.
+    pub open_bottom: bool = false
+    /// Explicit substeps per `step_frame` call (lubrication CFL).
+    pub substeps_per_frame: u32 = 16u32
+}
+
+/// Calibrated preset for arterial blood splattering and running in rivulets down a
+/// vertical glass wall at `x = 0.55`.
+pub fn ThinFilmConfig.arterial_blood_wall() -> ThinFilmConfig {
+    ThinFilmConfig {}
+}
+
+pub fn ThinFilmConfig.default() -> ThinFilmConfig {
+    ThinFilmConfig.arterial_blood_wall()
+}
+
+/// Outward unit wall normal `normalize(tangent_u x tangent_v)`.
+pub fn ThinFilmConfig.normal(f: ThinFilmConfig) -> [f32; 3] {
+    let u = film_normalize3(f.tangent_u, [1.0f32, 0.0f32, 0.0f32])
+    let v = film_normalize3(f.tangent_v, [0.0f32, 0.0f32, 1.0f32])
+    let n: [f32; 3] = [
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    ]
+    film_normalize3(n, [-1.0f32, 0.0f32, 0.0f32])
+}
+
+/// Cell pitch `[du, dv]` in meters.
+pub fn ThinFilmConfig.cell_size(f: ThinFilmConfig) -> [f32; 2] {
+    let r0 = if f.resolution[0] > 1u32 { f.resolution[0] } else { 1u32 }
+    let r1 = if f.resolution[1] > 1u32 { f.resolution[1] } else { 1u32 }
+    [f.width_m / r0.to_f32(), f.height_m / r1.to_f32()]
+}
+
+pub fn ThinFilmConfig.issues(f: ThinFilmConfig) -> Vec<str> {
+    let errors = Vec.new<str>()
+    match f.capillary {
+        .Some(cfg) => {
+            let nested = ba_fluid_gpu.capillary.CapillaryConfig.issues(cfg, f.resolution)
+            let ni: u64 = 0u64
+            while ni < nested.len() {
+                errors.push("thin_film.${nested[ni]}")
+                ni += 1u64
+            }
+            let lsu = film_dot3(f.tangent_u, f.tangent_u)
+            let lsv = film_dot3(f.tangent_v, f.tangent_v)
+            let raw_dot = film_dot3(f.tangent_u, f.tangent_v)
+            let norm_dot = std.f32.abs(raw_dot) / std.f32.sqrt(lsu * lsv)
+            let axes_ok = film_f32_finite_slice(f.tangent_u) && film_f32_finite_slice(f.tangent_v)
+                && std.f32.is_finite(lsu) && std.f32.is_finite(lsv)
+                && lsu > 0.0f32 && lsv > 0.0f32
+                && norm_dot <= 1.0e-4f32
+                && film_f32_finite_slice(f.origin)
+            if !axes_ok {
+                errors.push("thin_film needs a finite origin and orthogonal chart axes")
+            }
+        }
+        .None => {}
+    }
+    let k: u64 = 0u64
+    while k < 2u64 {
+        if f.resolution[k] < 8u32 {
+            errors.push("thin_film.resolution[$k]=${f.resolution[k]} must be at least 8")
+        }
+        k += 1u64
+    }
+    if !(std.f32.is_finite(f.width_m) && f.width_m > 1.0e-4f32) { errors.push("thin_film.width_m must be > 0.0001") }
+    if !(std.f32.is_finite(f.height_m) && f.height_m > 1.0e-4f32) { errors.push("thin_film.height_m must be > 0.0001") }
+    if !(std.f32.is_finite(f.density) && f.density > 0.0f32) { errors.push("thin_film.density must be > 0") }
+    if !(std.f32.is_finite(f.viscosity) && f.viscosity > 1.0e-6f32) { errors.push("thin_film.viscosity must be > 0.000001") }
+    if !(std.f32.is_finite(f.surface_tension) && f.surface_tension >= 0.0f32) { errors.push("thin_film.surface_tension must be finite and nonnegative") }
+    if !film_f32_range(f.heterogeneity, 0.0f32, 0.95f32) { errors.push("thin_film.heterogeneity must be in [0, 0.95]") }
+    if f.substeps_per_frame < 1u32 { errors.push("thin_film.substeps_per_frame must be >= 1") }
+    if f.resolution[0].to_u64() * f.resolution[1].to_u64() > 4294967295u64 {
+        errors.push("thin_film resolution must fit u32 cell addressing")
+    }
+    errors
+}
+
+pub fn ThinFilmConfig.validate(f: ThinFilmConfig) fails { ba_fluid_gpu.FluidError } {
+    let errors = ThinFilmConfig.issues(f)
+    if !errors.is_empty() {
+        let msg = ""
+        let i: u64 = 0u64
+        while i < errors.len() {
+            if i > 0u64 { msg.push("; ") }
+            msg.push(errors[i])
+            i += 1u64
+        }
+        fail ba_fluid_gpu.err_config(msg)
+    }
+}
+
+/// Summary metrics for one thin-film step or state snapshot.
+@derive(Copy, Eq, Show)
+pub struct ThinFilmStats {
+    pub total_volume_m3: f64 = 0.0f64
+    pub max_thickness_m: f32 = 0.0f32
+    pub wetted_area_m2: f64 = 0.0f64
+    pub center_of_mass_v: f64 = 0.0f64
+    pub transferred_particles: u32 = 0u32
+    pub step_ms: f64 = 0.0f64
+}
+
+pub fn ThinFilmStats.default() -> ThinFilmStats {
+    ThinFilmStats {}
+}
+
+/// GPU-resident output handles of the thin-film solver for zero-copy downstream
+/// consumers (no readback, no disk I/O).
+@derive(Eq, Show)
+pub struct ThinFilmVramOutputs {
+    /// Active per-cell `[h, q_u, q_v, wet]` state buffer (16 bytes per cell).
+    pub state: ba_fluid_gpu.GpuBuf
+    /// Per-cell auxiliary pressure/pin buffer (16 bytes per cell).
+    pub aux: ba_fluid_gpu.GpuBuf
+    /// Counter words: transferred particles, peak depth, imbibed depth.
+    pub counters: ba_fluid_gpu.GpuBuf
+    /// Grid resolution `[nu, nv]`.
+    pub resolution: [u32; 2]
+}
+
+/// GPU 2D conservative thin-film lubrication & rivulet solver.
+pub struct ThinFilmSolver {
+    priv scope: str
+    priv sheet: ba_fluid_gpu.capillary.Grid
+    priv config: ThinFilmConfig
+    priv nu: u32
+    priv nv: u32
+    priv total_cells: u32
+    priv state_a: ba_fluid_gpu.GpuBuf
+    priv state_b: ba_fluid_gpu.GpuBuf
+    priv aux: ba_fluid_gpu.GpuBuf
+    priv deposit_fixed: ba_fluid_gpu.GpuBuf
+    priv counters: ba_fluid_gpu.GpuBuf
+    priv front_is_a: bool
+    priv pin_initialized: bool
+}
+
+pub fn ThinFilmSolver.new(mut ctx: ba_fluid_gpu.GpuContext, config: ThinFilmConfig) -> ThinFilmSolver needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    config.validate()?
+    let nu = config.resolution[0]
+    let nv = config.resolution[1]
+    let total_cells = ba_fluid_gpu.checked_mul_u32(nu, nv, "thin_film cell count overflow")?
+    let vec4_bytes = ba_fluid_gpu.checked_mul_u64(total_cells.to_u64(), 16u64, "thin-film state buffer")?
+    let scope = ctx.alloc_scope("thin_film")
+    let state_a = ctx.alloc_buf(scope, "state_a", vec4_bytes)?
+    let state_b = ctx.alloc_buf(scope, "state_b", vec4_bytes)?
+    let cs = config.cell_size()
+    let du = cs[0]
+    let dv = cs[1]
+    let gvec = config.gravity
+    let gravity_mag = std.f32.sqrt(film_dot3(gvec, gvec))
+    let grid = ba_fluid_gpu.capillary.Grid.chart(
+        config.resolution,
+        [0.0f32, 0.0f32],
+        [du, dv],
+        true,
+        config.origin,
+        gravity_mag,
+        config.tangent_u,
+        config.tangent_v,
+    )
+    let sheet = ba_fluid_gpu.capillary.Grid.new(mut ctx, config.capillary, grid, [state_a.clone(), state_b.clone()])?
+    match config.capillary {
+        .Some(cap) => {
+            let fill_initial = cap.pool is .Some(_) || cap.local_depth_m is .Some(_)
+            if fill_initial {
+                let fields = Vec.with_capacity<[f32; 4]>(total_cells.to_u64())
+                let nu64 = nu.to_u64()
+                let i: u64 = 0u64
+                while i < total_cells.to_u64() {
+                    let p: [f32; 2] = [
+                        ((i % nu64).to_f32() + 0.5f32) * du,
+                        ((i / nu64).to_f32() + 0.5f32) * dv,
+                    ]
+                    let bed = ba_fluid_gpu.capillary.CapillaryConfig.bed_z(cap, p, i)
+                    let h = ba_fluid_gpu.capillary.CapillaryConfig.fill(cap, p, cap.depth_m, bed)
+                    fields.push([h, 0.0f32, 0.0f32, ba_fluid_gpu.clamp_f32(h * 2500.0f32, 0.0f32, 1.0f32)])
+                    i += 1u64
+                }
+                let words = film_cells_to_words(fields.view_of())
+                ctx.write_buf(state_a, words.view_of())?
+            }
+        }
+        .None => {}
+    }
+    let aux = ctx.alloc_buf(scope, "aux", vec4_bytes)?
+    let deposit_fixed = ctx.alloc_buf(scope, "deposit_fixed", vec4_bytes)?
+    let counters = ctx.alloc_buf(scope, "counters", 32u64)?
+    ThinFilmSolver {
+        scope: move scope,
+        sheet: move sheet,
+        config: config.clone(),
+        nu: nu,
+        nv: nv,
+        total_cells: total_cells,
+        state_a: move state_a,
+        state_b: move state_b,
+        aux: move aux,
+        deposit_fixed: move deposit_fixed,
+        counters: move counters,
+        front_is_a: true,
+        pin_initialized: false,
+    }
+}
+
+pub fn ThinFilmSolver.destroy(mut s: ThinFilmSolver, mut ctx: ba_fluid_gpu.GpuContext) needs { graphics.gpu.Gpu } {
+    ba_fluid_gpu.capillary.Grid.destroy(mut s.sheet, mut ctx)
+    ctx.free_scope(s.scope)
+}
+
+pub fn ThinFilmSolver.config(s: ThinFilmSolver) -> ThinFilmConfig {
+    s.config.clone()
+}
+
+/// Live VRAM handles for downstream zero-copy consumers (no readback, no disk).
+pub fn ThinFilmSolver.vram_outputs(s: ThinFilmSolver) -> ThinFilmVramOutputs {
+    let state = if s.front_is_a { s.state_a.clone() } else { s.state_b.clone() }
+    ThinFilmVramOutputs {
+        state,
+        aux: s.aux.clone(),
+        counters: s.counters.clone(),
+        resolution: s.config.resolution,
+    }
+}
+
+/// Conservatively deposit active 3D particles into the current film state,
+/// debiting transferred particles so mass has exactly one owner. Returns the
+/// number of particles transferred in this call.
+pub fn ThinFilmSolver.deposit_particles(
+    mut s: ThinFilmSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    particles: ba_fluid_gpu.GpuBuf,
+    particle_count: u32,
+) -> u32 needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if particle_count == 0u32 {
+        return 0u32
+    }
+    let particles_len = (particles.bytes / GPU_PARTICLE_BYTES).to_u32()
+    let init_pin = !s.pin_initialized
+    let params = build_params(s, 0.0f32, particle_count, particles_len, init_pin)
+    let cell_groups = ba_fluid_gpu.dispatch_1d(s.total_cells.to_u64(), WORKGROUP_SIZE)?
+    let part_groups = ba_fluid_gpu.dispatch_1d(particle_count.to_u64(), WORKGROUP_SIZE)?
+    let batch = ba_fluid_gpu.CmdBatch.new()
+    batch.fill(mut ctx, s.counters, 0u32, 0u64, .Some(32u64))?
+    let clear_k = ctx.ensure_kernel("thin_film", "film_clear_deposit")?
+    let clear_binds: [ba_fluid_gpu.BufBind; 3] = [
+        ba_fluid_gpu.bind_rw_i(SLOT_FILM_DEPOSIT_FIXED, s.deposit_fixed),
+        ba_fluid_gpu.bind_rw_f(SLOT_FILM_AUX, s.aux),
+        ba_fluid_gpu.bind_ro_f(SLOT_FILM_TERRAIN, s.sheet.bed),
+    ]
+    batch.dispatch(mut ctx, clear_k, cell_groups, clear_binds, params.clone())?
+    let a = if s.front_is_a { s.state_a.clone() } else { s.state_b.clone() }
+    let dep_k = ctx.ensure_kernel("thin_film", "film_deposit_particles")?
+    let dep_binds: [ba_fluid_gpu.BufBind; 4] = [
+        ba_fluid_gpu.bind_rw_f(SLOT_FILM_STATE_A, a),
+        ba_fluid_gpu.bind_rw_i(SLOT_FILM_DEPOSIT_FIXED, s.deposit_fixed),
+        ba_fluid_gpu.bind_rw_u(SLOT_FILM_PARTICLES, particles),
+        ba_fluid_gpu.bind_rw_u(SLOT_FILM_COUNTERS, s.counters),
+    ]
+    batch.dispatch(mut ctx, dep_k, part_groups, dep_binds, params.clone())?
+    let apply_k = ctx.ensure_kernel("thin_film", "film_apply_deposit")?
+    let apply_binds: [ba_fluid_gpu.BufBind; 2] = [
+        ba_fluid_gpu.bind_rw_f(SLOT_FILM_STATE_A, a),
+        ba_fluid_gpu.bind_rw_i(SLOT_FILM_DEPOSIT_FIXED, s.deposit_fixed),
+    ]
+    batch.dispatch(mut ctx, apply_k, cell_groups, apply_binds, params)?
+    batch.flush(mut ctx)?
+    s.pin_initialized = true
+    let counters = ctx.read_buf(s.counters)?
+    counters[0]
+}
+
+/// Seed a smooth Gaussian blood/liquid splat directly onto the 2D wall film
+/// with exact total volume `volume_m3` centered at `(u_center_m, v_center_m)`.
+pub fn ThinFilmSolver.deposit_splat(
+    mut s: ThinFilmSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    u_center_m: f32,
+    v_center_m: f32,
+    radius_m: f32,
+    volume_m3: f32,
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if !(volume_m3 > 0.0f32 && radius_m > 1.0e-4f32) { return }
+    let cs = s.config.cell_size()
+    let du = cs[0]
+    let dv = cs[1]
+    let state = s.read_state(ctx)?
+    let n = s.total_cells.to_u64()
+    let weights = Vec.filled<f64>(n, 0.0f64)
+    let w_sum = 0.0f64
+    let inv_r2 = 1.0f64 / (radius_m * radius_m).to_f64()
+    let v: u32 = 0u32
+    while v < s.nv {
+        let vm = (v.to_f64() + 0.5f64) * dv.to_f64()
+        let dy = vm - v_center_m.to_f64()
+        let u: u32 = 0u32
+        while u < s.nu {
+            let um = (u.to_f64() + 0.5f64) * du.to_f64()
+            let dx = um - u_center_m.to_f64()
+            let d2 = (dx * dx + dy * dy) * inv_r2
+            if d2 < 6.0f64 {
+                let w = std.f64.exp(-d2)
+                weights[(u + v * s.nu).to_u64()] = w
+                w_sum += w
+            }
+            u += 1u32
+        }
+        v += 1u32
+    }
+    if w_sum <= 1.0e-12f64 { return }
+    let area = du.to_f64() * dv.to_f64()
+    let i: u64 = 0u64
+    while i < n {
+        let w = weights[i]
+        if w > 0.0f64 {
+            let dh = (volume_m3.to_f64() * (w / w_sum) / area).to_f32()
+            let cell = state[i]
+            let h = cell[0] + dh
+            let wet = ba_fluid_gpu.clamp_f32(cell[3] + std.f32.min(dh * 2500.0f32, 1.0f32), 0.0f32, 1.0f32)
+            state[i] = [h, cell[1], cell[2], wet]
+        }
+        i += 1u64
+    }
+    s.write_front_state(mut ctx, state.view_of())?
+}
+
+/// Seed an explicit per-cell `[h, q_u, q_v, wet]` field.
+pub fn ThinFilmSolver.write_state(
+    mut s: ThinFilmSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    state: [[f32; 4]],
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if state.len() != s.total_cells.to_u64() {
+        fail ba_fluid_gpu.err_config("thin_film state len ${state.len()} != expected ${s.total_cells}")
+    }
+    s.write_front_state(mut ctx, state)?
+}
+
+/// Snapshot the same ping-pong side as read_state as a scene-linear float4 mask.
+pub fn ThinFilmSolver.wetness_atlas(s: ThinFilmSolver, mut ctx: ba_fluid_gpu.GpuContext) -> Option<ba_fluid_gpu.interop.Atlas> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let front = if s.front_is_a { s.state_a.clone() } else { s.state_b.clone() }
+    let used = front.bytes
+    ba_fluid_gpu.interop.Atlas.mask(mut ctx, front, used, s.config.resolution)?
+}
+
+/// Read the active per-cell `[h, q_u, q_v, wet]` state from GPU.
+pub fn ThinFilmSolver.read_state(s: ThinFilmSolver, ctx: ba_fluid_gpu.GpuContext) -> Vec<[f32; 4]> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let front = if s.front_is_a { s.state_a.clone() } else { s.state_b.clone() }
+    let words = ctx.read_buf(front)?
+    film_words_to_cells(words.view_of(), s.total_cells.to_u64())
+}
+
+/// Step the 2D thin film forward by `frame_dt`, optionally coupling conservatively
+/// with a 3D `GpuParticle` buffer (debiting transferred particles so mass has one owner).
+pub fn ThinFilmSolver.step_frame(
+    mut s: ThinFilmSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame_dt: f32,
+    particles: Option<(ba_fluid_gpu.GpuBuf, u32)>,
+) -> ThinFilmStats needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let empty: Vec<ba_fluid_gpu.collider.Collider> = []
+    s.step_with_colliders(mut ctx, frame_dt, particles, empty.view_of())?
+}
+
+/// Step the 2D thin film forward with scene colliders (capillary driver support).
+pub fn ThinFilmSolver.step_with_colliders(
+    mut s: ThinFilmSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame_dt: f32,
+    particles: Option<(ba_fluid_gpu.GpuBuf, u32)>,
+    colliders: [ba_fluid_gpu.collider.Collider],
+) -> ThinFilmStats needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let started = std.perf.now_ns()
+    s.advance(mut ctx, frame_dt, particles, colliders, false)?
+    let counters = ctx.read_buf(s.counters)?
+    let transferred = counters[0]
+    let state = s.read_state(ctx)?
+    let cs = s.config.cell_size()
+    let area = cs[0].to_f64() * cs[1].to_f64()
+    let total_vol = 0.0f64
+    let max_h = 0.0f32
+    let wetted = 0.0f64
+    let v_moment = 0.0f64
+    let v: u32 = 0u32
+    while v < s.nv {
+        let vm = (v.to_f64() + 0.5f64) * cs[1].to_f64()
+        let u: u32 = 0u32
+        while u < s.nu {
+            let h = std.f32.max(state[(u + v * s.nu).to_u64()][0], 0.0f32)
+            if h > 0.0f32 {
+                let vol = h.to_f64() * area
+                total_vol += vol
+                v_moment += vol * vm
+                max_h = std.f32.max(max_h, h)
+                if h > 2.0e-5f32 {
+                    wetted += area
+                }
+            }
+            u += 1u32
+        }
+        v += 1u32
+    }
+    let center_v = if total_vol > 1.0e-12f64 { v_moment / total_vol } else { 0.0f64 }
+    let elapsed = std.perf.now_ns() - started
+    ThinFilmStats {
+        total_volume_m3: total_vol,
+        max_thickness_m: max_h,
+        wetted_area_m2: wetted,
+        center_of_mass_v: center_v,
+        transferred_particles: transferred,
+        step_ms: elapsed.to_f64() / 1000000.0f64,
+    }
+}
+
+/// Alias for `step_with_colliders` with explicit particle and collider inputs.
+pub fn ThinFilmSolver.step(
+    mut s: ThinFilmSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame_dt: f32,
+    particles: Option<(ba_fluid_gpu.GpuBuf, u32)>,
+    colliders: [ba_fluid_gpu.collider.Collider],
+) -> ThinFilmStats needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    s.step_with_colliders(mut ctx, frame_dt, particles, colliders)?
+}
+
+/// Precipitation forcing buffer of the capillary sheet (bound by rain kernels).
+pub fn ThinFilmSolver.rain_forcing(s: ThinFilmSolver) -> ba_fluid_gpu.GpuBuf {
+    s.sheet.force.clone()
+}
+
+/// Advance a rain receiver whose forcing was populated on the GPU by precipitation.
+pub fn ThinFilmSolver.step_rain(
+    mut s: ThinFilmSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    dt: f32,
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let none_p: Option<(ba_fluid_gpu.GpuBuf, u32)> = .None
+    let none_c: Vec<ba_fluid_gpu.collider.Collider> = []
+    s.advance(mut ctx, dt, none_p, none_c.view_of(), true)?
+}
+
+/// Independent displacement, vertical velocity, crest foam and bed.
+pub fn ThinFilmSolver.wave_state(s: ThinFilmSolver, ctx: ba_fluid_gpu.GpuContext) -> Vec<[f32; 4]> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    ba_fluid_gpu.capillary.Grid.read(s.sheet, ctx)?
+}
+
+/// Combined mobile thin-film state followed by the capillary wave sheet state.
+pub fn ThinFilmSolver.render_state(s: ThinFilmSolver, ctx: ba_fluid_gpu.GpuContext) -> Vec<[f32; 4]> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let fields = s.read_state(ctx)?
+    let waves = s.wave_state(ctx)?
+    for w in waves {
+        fields.push(w)
+    }
+    move fields
+}
+
+/// Extract a clean, smooth, watertight displaced film contact-line surface mesh.
+pub fn ThinFilmSolver.extract_surface(
+    s: ThinFilmSolver,
+    ctx: ba_fluid_gpu.GpuContext,
+    min_thickness_m: f32,
+    visual_thickness_scale: f32,
+) -> ba_fluid_gpu.Surface needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let state = s.render_state(ctx)?
+    surface_of(s.config, state.view_of(), min_thickness_m, visual_thickness_scale)
+}
+
+/// Extract the contact-line displaced film surface mesh with analytical normals.
+pub fn ThinFilmSolver.extract_mesh(
+    s: ThinFilmSolver,
+    ctx: ba_fluid_gpu.GpuContext,
+    min_thickness_m: f32,
+    visual_thickness_scale: f32,
+) -> ba_fluid_gpu.FluidMesh needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let surface = s.extract_surface(ctx, min_thickness_m, visual_thickness_scale)?
+    let mesh = std.mem.replace(mut surface.mesh, ba_fluid_gpu.FluidMesh {})
+    move mesh
+}
+
+/// Extract the contact-line surface from an explicit per-cell state field.
+pub fn ThinFilmConfig.surface(
+    f: ThinFilmConfig,
+    state: [[f32; 4]],
+    cutoff: f32,
+    scale: f32,
+) -> ba_fluid_gpu.Surface {
+    surface_of(f, state, cutoff, scale)
+}
+
+priv fn surface_of(
+    config: ThinFilmConfig,
+    state: [[f32; 4]],
+    cutoff: f32,
+    scale: f32,
+) -> ba_fluid_gpu.Surface {
+    let params = ba_fluid_gpu.film_surface.FilmSurfaceParams.new(
+        config.resolution,
+        config.origin,
+        config.tangent_u,
+        config.tangent_v,
+        config.width_m,
+        config.height_m,
+    )
+    if config.capillary is .Some(_) {
+        let cap_params = ba_fluid_gpu.film_surface.FilmSurfaceParams {
+            resolution: params.resolution,
+            origin: params.origin,
+            tangent_u: params.tangent_u,
+            tangent_v: params.tangent_v,
+            width_m: params.width_m,
+            height_m: params.height_m,
+            has_capillary: true,
+        }
+        return ba_fluid_gpu.capillary.surface(cap_params, state, cutoff, scale, .None)
+    }
+    ba_fluid_gpu.film_surface.surface(params, state, cutoff, scale)
+}
+
+// ---------------------------------------------------------------------------
+// Solver internals
+// ---------------------------------------------------------------------------
+
+priv fn build_params(
+    s: ThinFilmSolver,
+    dt: f32,
+    particle_count: u32,
+    particles_len: u32,
+    init_pin: bool,
+) -> Vec<u32> {
+    let cs = s.config.cell_size()
+    let du = cs[0]
+    let dv = cs[1]
+    let tu = film_normalize3(s.config.tangent_u, [1.0f32, 0.0f32, 0.0f32])
+    let tv = film_normalize3(s.config.tangent_v, [0.0f32, 0.0f32, 1.0f32])
+    let nw = s.config.normal()
+    let g = s.config.gravity
+    let gu = film_dot3(g, tu)
+    let gv = film_dot3(g, tv)
+    let gn = film_dot3(g, nw)
+    let flags = film_flags(s.config, init_pin)
+    let words = Vec.with_capacity<u32>(PARAM_WORDS.to_u64())
+    ba_fluid_gpu.push_u32x4_words(mut words, [s.nu, s.nv, particle_count, flags])
+    ba_fluid_gpu.push_f32x4_words(mut words, [s.config.origin[0], s.config.origin[1], s.config.origin[2], du])
+    ba_fluid_gpu.push_f32x4_words(mut words, [tu[0], tu[1], tu[2], dv])
+    ba_fluid_gpu.push_f32x4_words(mut words, [tv[0], tv[1], tv[2], dt])
+    ba_fluid_gpu.push_f32x4_words(mut words, [nw[0], nw[1], nw[2], s.config.capture_band_m])
+    ba_fluid_gpu.push_f32x4_words(mut words, [
+        s.config.density,
+        s.config.viscosity,
+        s.config.surface_tension,
+        s.config.slip_length,
+    ])
+    ba_fluid_gpu.push_f32x4_words(mut words, [gu, gv, gn, s.config.yield_stress])
+    let cos_theta = std.f32.cos(s.config.contact_angle_deg * ba_fluid_gpu.PI_F32 / 180.0f32)
+    ba_fluid_gpu.push_f32x4_words(mut words, [
+        cos_theta,
+        s.config.hysteresis_pa,
+        s.config.heterogeneity,
+        s.config.absorption_rate,
+    ])
+    words.push(particles_len)
+    words.push(0u32)
+    words.push(0u32)
+    words.push(0u32)
+    move words
+}
+
+@overflow(wrap)
+priv fn film_flags(config: ThinFilmConfig, init_pin: bool) -> u32 {
+    let flags = 3u32 | (config.substeps_per_frame << 8u32)
+    if config.open_bottom {
+        flags |= 4u32
+    }
+    if config.capillary is .Some(_) {
+        flags |= 16u32
+    }
+    if init_pin {
+        flags |= 8u32
+    }
+    flags
+}
+
+priv fn ThinFilmSolver.advance(
+    mut s: ThinFilmSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame_dt: f32,
+    particles: Option<(ba_fluid_gpu.GpuBuf, u32)>,
+    colliders: [ba_fluid_gpu.collider.Collider],
+    rain: bool,
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let substeps = if s.config.substeps_per_frame > 1u32 { s.config.substeps_per_frame } else { 1u32 }
+    let forcing: ba_fluid_gpu.capillary.Forcing = if rain { .Rain } else { .Scene }
+    ba_fluid_gpu.capillary.Grid.prepare(
+        mut s.sheet,
+        mut ctx,
+        s.config.capillary,
+        frame_dt,
+        substeps,
+        forcing,
+        colliders,
+        .None,
+    )?
+    if !std.f32.is_finite(frame_dt) || frame_dt <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("thin-film frame_dt must be finite and positive")
+    }
+    let dt = frame_dt / substeps.to_f32()
+    let particle_count: u32 = match particles {
+        .Some(pair) => pair.1
+        .None => 0u32
+    }
+    let particles_len: u32 = match particles {
+        .Some(pair) => (pair.0.bytes / GPU_PARTICLE_BYTES).to_u32()
+        .None => 1u32
+    }
+    let init_pin = !s.pin_initialized
+    let params = build_params(s, dt, particle_count, particles_len, init_pin)
+    let cell_groups = ba_fluid_gpu.dispatch_1d(s.total_cells.to_u64(), WORKGROUP_SIZE)?
+    let batch = ba_fluid_gpu.CmdBatch.new()
+    batch.fill(mut ctx, s.counters, 0u32, 0u64, .Some(32u64))?
+    if !s.pin_initialized || particle_count > 0u32 {
+        let clear_k = ctx.ensure_kernel("thin_film", "film_clear_deposit")?
+        let clear_binds: [ba_fluid_gpu.BufBind; 3] = [
+            ba_fluid_gpu.bind_rw_i(SLOT_FILM_DEPOSIT_FIXED, s.deposit_fixed),
+            ba_fluid_gpu.bind_rw_f(SLOT_FILM_AUX, s.aux),
+            ba_fluid_gpu.bind_ro_f(SLOT_FILM_TERRAIN, s.sheet.bed),
+        ]
+        batch.dispatch(mut ctx, clear_k, cell_groups, clear_binds, params.clone())?
+    }
+    if particles is .Some(pair) {
+        if pair.1 > 0u32 {
+            let a = if s.front_is_a { s.state_a.clone() } else { s.state_b.clone() }
+            let part_groups = ba_fluid_gpu.dispatch_1d(pair.1.to_u64(), WORKGROUP_SIZE)?
+            let dep_k = ctx.ensure_kernel("thin_film", "film_deposit_particles")?
+            let dep_binds: [ba_fluid_gpu.BufBind; 4] = [
+                ba_fluid_gpu.bind_rw_f(SLOT_FILM_STATE_A, a),
+                ba_fluid_gpu.bind_rw_i(SLOT_FILM_DEPOSIT_FIXED, s.deposit_fixed),
+                ba_fluid_gpu.bind_rw_u(SLOT_FILM_PARTICLES, pair.0),
+                ba_fluid_gpu.bind_rw_u(SLOT_FILM_COUNTERS, s.counters),
+            ]
+            batch.dispatch(mut ctx, dep_k, part_groups, dep_binds, params.clone())?
+            let apply_k = ctx.ensure_kernel("thin_film", "film_apply_deposit")?
+            let apply_binds: [ba_fluid_gpu.BufBind; 2] = [
+                ba_fluid_gpu.bind_rw_f(SLOT_FILM_STATE_A, a),
+                ba_fluid_gpu.bind_rw_i(SLOT_FILM_DEPOSIT_FIXED, s.deposit_fixed),
+            ]
+            batch.dispatch(mut ctx, apply_k, cell_groups, apply_binds, params.clone())?
+        }
+    }
+    let step: u32 = 0u32
+    while step < substeps {
+        ba_fluid_gpu.capillary.Grid.drive(s.sheet, mut batch, mut ctx, s.front_is_a, step)?
+        let a = if s.front_is_a { s.state_a.clone() } else { s.state_b.clone() }
+        let b = if s.front_is_a { s.state_b.clone() } else { s.state_a.clone() }
+        let pressure_k = ctx.ensure_kernel("thin_film", "film_pressure")?
+        let pressure_binds: [ba_fluid_gpu.BufBind; 4] = [
+            ba_fluid_gpu.bind_rw_f(SLOT_FILM_STATE_A, a),
+            ba_fluid_gpu.bind_rw_f(SLOT_FILM_AUX, s.aux),
+            ba_fluid_gpu.bind_ro_f(SLOT_FILM_TERRAIN, s.sheet.bed),
+            ba_fluid_gpu.bind_ro_f(SLOT_FILM_FORCING, s.sheet.force),
+        ]
+        batch.dispatch(mut ctx, pressure_k, cell_groups, pressure_binds, params.clone())?
+        let step_k = ctx.ensure_kernel("thin_film", "film_step_conservative")?
+        let step_binds: [ba_fluid_gpu.BufBind; 4] = [
+            ba_fluid_gpu.bind_rw_f(SLOT_FILM_STATE_A, a),
+            ba_fluid_gpu.bind_rw_f(SLOT_FILM_STATE_B, b),
+            ba_fluid_gpu.bind_rw_f(SLOT_FILM_AUX, s.aux),
+            ba_fluid_gpu.bind_rw_u(SLOT_FILM_COUNTERS, s.counters),
+        ]
+        batch.dispatch(mut ctx, step_k, cell_groups, step_binds, params.clone())?
+        s.front_is_a = !s.front_is_a
+        ba_fluid_gpu.capillary.Grid.advance(mut s.sheet, mut batch, mut ctx, s.front_is_a, step)?
+        step += 1u32
+    }
+    batch.flush(mut ctx)?
+    s.pin_initialized = true
+}
+
+priv fn ThinFilmSolver.write_front_state(
+    s: ThinFilmSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    state: [[f32; 4]],
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let words = film_cells_to_words(state)
+    if s.front_is_a {
+        ctx.write_buf(s.state_a, words.view_of())?
+    } else {
+        ctx.write_buf(s.state_b, words.view_of())?
+    }
+}
+
+priv fn film_words_to_cells(words: [u32], cells: u64) -> Vec<[f32; 4]> {
+    let out = Vec.with_capacity<[f32; 4]>(cells)
+    let i: u64 = 0u64
+    while i < cells {
+        let b = i * 4u64
+        out.push([
+            std.f32.from_bits(words[b]),
+            std.f32.from_bits(words[b + 1u64]),
+            std.f32.from_bits(words[b + 2u64]),
+            std.f32.from_bits(words[b + 3u64]),
+        ])
+        i += 1u64
+    }
+    move out
+}
+
+priv fn film_cells_to_words(cells: [[f32; 4]]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(cells.len() * 4u64)
+    let i: u64 = 0u64
+    while i < cells.len() {
+        let c = cells[i]
+        out.push(std.f32.to_bits(c[0]))
+        out.push(std.f32.to_bits(c[1]))
+        out.push(std.f32.to_bits(c[2]))
+        out.push(std.f32.to_bits(c[3]))
+        i += 1u64
+    }
+    move out
+}
+
+priv fn film_dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn film_normalize3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let l2 = film_dot3(v, v)
+    if l2 > 1.0e-12f32 && std.f32.is_finite(l2) {
+        let inv = 1.0f32 / std.f32.sqrt(l2)
+        [v[0] * inv, v[1] * inv, v[2] * inv]
+    } else {
+        fallback
+    }
+}
+
+priv fn film_f32_finite_slice(v: [f32; 3]) -> bool {
+    std.f32.is_finite(v[0]) && std.f32.is_finite(v[1]) && std.f32.is_finite(v[2])
+}
+
+priv fn film_f32_range(x: f32, lo: f32, hi: f32) -> bool {
+    std.f32.is_finite(x) && x >= lo && x <= hi
+}

@@ -1,0 +1,730 @@
+namespace ba_fluid_gpu.kc
+
+// Shared `graphics.shaders` compute-kernel builder primitives and exact ports of
+// the 5 shared WGSL include snippets:
+//   - aperture.wgsl
+//   - carreau.wgsl
+//   - domain_boundary.wgsl
+//   - packed_drop.wgsl
+//   - surface_chart.wgsl
+//
+// IMPORTANT: `Bool.select(yes, no)` is the OPPOSITE argument order of WGSL `select(no, yes, cond)`!
+// Use `sel_f(cond, yes, no)` or `wgsl_sel_f(no, yes, cond)` to stay crystal clear.
+
+pub const ROW_MAX: u32 = 65535u32
+pub const POS_MASK: u32 = 1048575u32
+
+// ---------------------------------------------------------------------------
+// Short literal & uniform-param constructors
+// ---------------------------------------------------------------------------
+
+pub fn f(v: f32) -> graphics.shaders.Scalar needs { graphics.shaders.Build } { graphics.shaders.f(v) }
+pub fn u(v: u32) -> graphics.shaders.Uint needs { graphics.shaders.Build } { graphics.shaders.u(v) }
+pub fn i(v: i32) -> graphics.shaders.Int needs { graphics.shaders.Build } { graphics.shaders.i(v) }
+pub fn b(v: bool) -> graphics.shaders.Bool needs { graphics.shaders.Build } { graphics.shaders.b(v) }
+
+pub fn pu(lane: u32) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    graphics.shaders.u_input(lane)
+}
+
+pub fn pf(lane: u32) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    graphics.shaders.u_input(lane).as_f32()
+}
+
+pub fn pi(lane: u32) -> graphics.shaders.Int needs { graphics.shaders.Build } {
+    graphics.shaders.u_input(lane).to_int()
+}
+
+pub fn pb(lane: u32) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    graphics.shaders.u_input(lane).eq(graphics.shaders.u(0u32)).not()
+}
+
+pub fn pu3(base: u32) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    graphics.shaders.uvec3(pu(base), pu(base + 1u32), pu(base + 2u32))
+}
+
+pub fn pf2(base: u32) -> graphics.shaders.Vec2 needs { graphics.shaders.Build } {
+    graphics.shaders.vec2(pf(base), pf(base + 1u32))
+}
+
+pub fn pf3(base: u32) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    graphics.shaders.vec(pf(base), pf(base + 1u32), pf(base + 2u32))
+}
+
+pub fn pf4(base: u32) -> graphics.shaders.Vec4 needs { graphics.shaders.Build } {
+    graphics.shaders.vec4(pf(base), pf(base + 1u32), pf(base + 2u32), pf(base + 3u32))
+}
+
+pub fn pi3(base: u32) -> graphics.shaders.IVec3 needs { graphics.shaders.Build } {
+    graphics.shaders.ivec3(pi(base), pi(base + 1u32), pi(base + 2u32))
+}
+
+/// Linear 1D thread index matching `ba_fluid_gpu.dispatch_1d(count, wg_x)` (fixed row pitch 65535).
+/// Zero `num_workgroups` builtin dependency — identical on Vulkan, Metal, and CPU.
+pub fn flat_id(wg_x: u32) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    let gid = graphics.shaders.dispatch_id()
+    let row_threads = u(ROW_MAX * wg_x)
+    let y_off = gid.y.add(gid.z.mul(u(ROW_MAX))).mul(row_threads)
+    gid.x.add(y_off)
+}
+
+/// Linear 2D-wrapped thread index over `(gid.x, gid.y)` only (fixed row pitch 65535),
+/// leaving `gid.z` free as a caller-defined selector (e.g. primary vs secondary class).
+pub fn flat_id_xy(wg_x: u32) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    let gid = graphics.shaders.dispatch_id()
+    gid.x.add(gid.y.mul(u(ROW_MAX * wg_x)))
+}
+
+/// Linear 1D workgroup index matching `dispatch_groups_1d` (fixed row pitch 65535).
+pub fn flat_group_id() -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    let g = graphics.shaders.group_id()
+    g.x.add(g.y.add(g.z.mul(u(ROW_MAX))).mul(u(ROW_MAX)))
+}
+
+/// Linear 1D thread index with an explicit `nwg_x` uniform word.
+pub fn flat_id_nwg(wg_x: u32, nwg_x: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    let gid = graphics.shaders.dispatch_id()
+    gid.x.add(gid.y.mul(nwg_x.mul(u(wg_x))))
+}
+
+pub fn format_compute_error(ce: graphics.shaders.ComputeError) -> str {
+    match ce {
+        .CrossRecording { expected, found } => "CrossRecording(expected=$expected, found=$found)"
+        .BarrierInBranch => "BarrierInBranch"
+        .InvalidWorkgroupSize { x, y, z } => "InvalidWorkgroupSize($x, $y, $z)"
+        .UnclosedBlock { depth } => "UnclosedBlock(depth=$depth)"
+        .UnmatchedEndBlock => "UnmatchedEndBlock"
+        .ValueEscapesBlock { node_id } => "ValueEscapesBlock(node=$node_id)"
+        .InvalidSharedLength { len } => "InvalidSharedLength($len)"
+        .SharedMemoryExceeded { bytes } => "SharedMemoryExceeded($bytes)"
+        .InvalidBindingSlot { slot, .. } => "InvalidBindingSlot(slot=$slot)"
+        .ConflictingBindingKind { slot } => "ConflictingBindingKind(slot=$slot)"
+        .UnsupportedPrecise { node } => "UnsupportedPrecise(node=$node)"
+        .InvalidFunctionName => "InvalidFunctionName"
+        .DuplicateFunctionName => "DuplicateFunctionName"
+        .DuplicateFunctionDef { fn_id } => "DuplicateFunctionDef($fn_id)"
+        .UndefinedFunction { fn_id } => "UndefinedFunction($fn_id)"
+        .RecursiveFunction { fn_id } => "RecursiveFunction($fn_id)"
+        .NestedFunction => "NestedFunction"
+        .FunctionInBlock => "FunctionInBlock"
+        .UnclosedFunction => "UnclosedFunction"
+        .UnmatchedEndFunction => "UnmatchedEndFunction"
+        .UnsupportedInFunction { fn_id } => "UnsupportedInFunction($fn_id)"
+        .FunctionArgMismatch { fn_id } => "FunctionArgMismatch($fn_id)"
+        .FunctionReturnMismatch { fn_id } => "FunctionReturnMismatch($fn_id)"
+        .UnmatchedElse => "UnmatchedElse"
+        .BreakOutsideLoop => "BreakOutsideLoop"
+        .ContinueOutsideLoop => "ContinueOutsideLoop"
+        .InvalidSwitch => "InvalidSwitch"
+        .InvalidLocalArrayLength { len } => "InvalidLocalArrayLength($len)"
+        .LocalEscapesBlock { id, .. } => "LocalEscapesBlock(id=$id)"
+        .InvalidLoopHint { count } => "InvalidLoopHint($count)"
+        .MetalBufferSlotsExhausted => "MetalBufferSlotsExhausted"
+        _ => "ComputeError(other)"
+    }
+}
+
+/// Finish a compute program with checked validation + CSE + precise-all (no fast-math drift).
+pub fn finish_checked(tx: u32, ty: u32, tz: u32, name: str) -> graphics.shaders.ComputeProgram needs { graphics.shaders.ComputeBuild } fails { ba_fluid_gpu.FluidError } {
+    let p = graphics.shaders.finish_compute_checked(tx, ty, tz) catch {
+        ce => fail ba_fluid_gpu.err_gpu("shader build error in $name: ${format_compute_error(ce)}")
+    }
+    p.with_cse().with_precise_all()
+}
+
+/// Exact WGSL `normalize(v)` without NaN guard (use `safe_norm3` when `v` may be zero).
+pub fn norm3(v: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let inv = v.dot(v).sqrt()
+    v.div(graphics.shaders.splat(inv))
+}
+
+pub fn safe_norm3(v: graphics.shaders.Vec3, fallback: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let d2 = v.dot(v)
+    let eps = f(1.0e-20f32)
+    let ok = d2.gt(eps)
+    ok.select_vec3(v.div(graphics.shaders.splat(d2.max(eps).sqrt())), fallback)
+}
+
+pub fn vec3_at(v: graphics.shaders.Vec3, axis: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    axis.eq(u(0u32)).select(v.x, axis.eq(u(1u32)).select(v.y, v.z))
+}
+
+pub fn vec3_set(v: graphics.shaders.Vec3, axis: graphics.shaders.Uint, val: graphics.shaders.Scalar) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    graphics.shaders.vec(
+        axis.eq(u(0u32)).select(val, v.x),
+        axis.eq(u(1u32)).select(val, v.y),
+        axis.eq(u(2u32)).select(val, v.z),
+    )
+}
+
+pub fn vec4_at(v: graphics.shaders.Vec4, idx: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    idx.eq(u(0u32)).select(v.x, idx.eq(u(1u32)).select(v.y, idx.eq(u(2u32)).select(v.z, v.w)))
+}
+
+pub fn uvec3_at(v: graphics.shaders.UVec3, axis: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    axis.eq(u(0u32)).select_uint(v.x, axis.eq(u(1u32)).select_uint(v.y, v.z))
+}
+
+pub fn ivec3_at(v: graphics.shaders.IVec3, axis: graphics.shaders.Uint) -> graphics.shaders.Int needs { graphics.shaders.Build } {
+    axis.eq(u(0u32)).select_int(v.x, axis.eq(u(1u32)).select_int(v.y, v.z))
+}
+
+pub fn select_uvec3(c: graphics.shaders.Bool, yes: graphics.shaders.UVec3, no: graphics.shaders.UVec3) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    graphics.shaders.uvec3(c.select_uint(yes.x, no.x), c.select_uint(yes.y, no.y), c.select_uint(yes.z, no.z))
+}
+
+pub fn select_bool(c: graphics.shaders.Bool, yes: graphics.shaders.Bool, no: graphics.shaders.Bool) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    c.and(yes).or(c.not().and(no))
+}
+
+/// WGSL `smoothstep(e0, e1, x)` matching dynamic edges (safe when `e0 == e1`).
+pub fn smoothstep(e0: graphics.shaders.Scalar, e1: graphics.shaders.Scalar, x: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let denom = e1.sub(e0)
+    let t = x.sub(e0).div(denom).saturate()
+    t.mul(t).mul(f(3.0f32).sub(f(2.0f32).mul(t)))
+}
+
+/// WGSL `select(false_val, true_val, cond)` helpers.
+pub fn wsel_f(no: graphics.shaders.Scalar, yes: graphics.shaders.Scalar, cond: graphics.shaders.Bool) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    cond.select(yes, no)
+}
+pub fn wsel_u(no: graphics.shaders.Uint, yes: graphics.shaders.Uint, cond: graphics.shaders.Bool) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    cond.select_uint(yes, no)
+}
+pub fn wsel_i(no: graphics.shaders.Int, yes: graphics.shaders.Int, cond: graphics.shaders.Bool) -> graphics.shaders.Int needs { graphics.shaders.Build } {
+    cond.select_int(yes, no)
+}
+pub fn wsel_v3(no: graphics.shaders.Vec3, yes: graphics.shaders.Vec3, cond: graphics.shaders.Bool) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    cond.select_vec3(yes, no)
+}
+pub fn wsel_v4(no: graphics.shaders.Vec4, yes: graphics.shaders.Vec4, cond: graphics.shaders.Bool) -> graphics.shaders.Vec4 needs { graphics.shaders.Build } {
+    cond.select_vec4(yes, no)
+}
+
+// ---------------------------------------------------------------------------
+// Mutable vector locals
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct LV2 { pub x: graphics.shaders.LocalF32, pub y: graphics.shaders.LocalF32 }
+pub fn lv2(v: graphics.shaders.Vec2) -> LV2 needs { graphics.shaders.ComputeBuild } {
+    LV2 { x: graphics.shaders.local_f32(v.x), y: graphics.shaders.local_f32(v.y) }
+}
+pub fn LV2.get(l: LV2) -> graphics.shaders.Vec2 needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.vec2(l.x.get(), l.y.get())
+}
+pub fn LV2.set(l: LV2, v: graphics.shaders.Vec2) needs { graphics.shaders.ComputeBuild } {
+    l.x.set(v.x)
+    l.y.set(v.y)
+}
+
+@derive(Copy)
+pub struct LV3 { pub x: graphics.shaders.LocalF32, pub y: graphics.shaders.LocalF32, pub z: graphics.shaders.LocalF32 }
+pub fn lv3(v: graphics.shaders.Vec3) -> LV3 needs { graphics.shaders.ComputeBuild } {
+    LV3 { x: graphics.shaders.local_f32(v.x), y: graphics.shaders.local_f32(v.y), z: graphics.shaders.local_f32(v.z) }
+}
+pub fn LV3.get(l: LV3) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.vec(l.x.get(), l.y.get(), l.z.get())
+}
+pub fn LV3.set(l: LV3, v: graphics.shaders.Vec3) needs { graphics.shaders.ComputeBuild } {
+    l.x.set(v.x)
+    l.y.set(v.y)
+    l.z.set(v.z)
+}
+
+@derive(Copy)
+pub struct LV4 {
+    pub x: graphics.shaders.LocalF32
+    pub y: graphics.shaders.LocalF32
+    pub z: graphics.shaders.LocalF32
+    pub w: graphics.shaders.LocalF32
+}
+pub fn lv4(v: graphics.shaders.Vec4) -> LV4 needs { graphics.shaders.ComputeBuild } {
+    LV4 {
+        x: graphics.shaders.local_f32(v.x),
+        y: graphics.shaders.local_f32(v.y),
+        z: graphics.shaders.local_f32(v.z),
+        w: graphics.shaders.local_f32(v.w),
+    }
+}
+pub fn LV4.get(l: LV4) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.vec4(l.x.get(), l.y.get(), l.z.get(), l.w.get())
+}
+pub fn LV4.set(l: LV4, v: graphics.shaders.Vec4) needs { graphics.shaders.ComputeBuild } {
+    l.x.set(v.x)
+    l.y.set(v.y)
+    l.z.set(v.z)
+    l.w.set(v.w)
+}
+
+// ---------------------------------------------------------------------------
+// Buffer vector load/store helpers (word-addressed, base = elem * 4)
+// ---------------------------------------------------------------------------
+
+pub fn ro_f_v3(slot: u32, base: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    graphics.shaders.vec(
+        graphics.shaders.load_at(slot, base),
+        graphics.shaders.load_at(slot, base.add(u(1u32))),
+        graphics.shaders.load_at(slot, base.add(u(2u32))),
+    )
+}
+
+pub fn ro_f_v4(slot: u32, elem: graphics.shaders.Uint) -> graphics.shaders.Vec4 needs { graphics.shaders.Build } {
+    let base = elem.mul(u(4u32))
+    graphics.shaders.vec4(
+        graphics.shaders.load_at(slot, base),
+        graphics.shaders.load_at(slot, base.add(u(1u32))),
+        graphics.shaders.load_at(slot, base.add(u(2u32))),
+        graphics.shaders.load_at(slot, base.add(u(3u32))),
+    )
+}
+
+pub fn ro_u_f(slot: u32, word: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    graphics.shaders.load_raw_u32(slot, word).as_f32()
+}
+
+pub fn ro_u_v3(slot: u32, base: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    graphics.shaders.vec(
+        ro_u_f(slot, base),
+        ro_u_f(slot, base.add(u(1u32))),
+        ro_u_f(slot, base.add(u(2u32))),
+    )
+}
+
+pub fn ro_u_v4(slot: u32, elem: graphics.shaders.Uint) -> graphics.shaders.Vec4 needs { graphics.shaders.Build } {
+    let base = elem.mul(u(4u32))
+    graphics.shaders.vec4(
+        ro_u_f(slot, base),
+        ro_u_f(slot, base.add(u(1u32))),
+        ro_u_f(slot, base.add(u(2u32))),
+        ro_u_f(slot, base.add(u(3u32))),
+    )
+}
+
+pub fn ro_u_iv4(slot: u32, elem: graphics.shaders.Uint) -> graphics.shaders.IVec4 needs { graphics.shaders.Build } {
+    let base = elem.mul(u(4u32))
+    graphics.shaders.ivec4(
+        graphics.shaders.load_raw_u32(slot, base).to_int(),
+        graphics.shaders.load_raw_u32(slot, base.add(u(1u32))).to_int(),
+        graphics.shaders.load_raw_u32(slot, base.add(u(2u32))).to_int(),
+        graphics.shaders.load_raw_u32(slot, base.add(u(3u32))).to_int(),
+    )
+}
+
+pub fn rw_f_load_v4(buf: graphics.shaders.RWBufferF32, elem: graphics.shaders.Uint) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    let base = elem.mul(u(4u32))
+    graphics.shaders.vec4(
+        buf.load(base),
+        buf.load(base.add(u(1u32))),
+        buf.load(base.add(u(2u32))),
+        buf.load(base.add(u(3u32))),
+    )
+}
+
+pub fn rw_f_store_v4(buf: graphics.shaders.RWBufferF32, elem: graphics.shaders.Uint, v: graphics.shaders.Vec4) needs { graphics.shaders.ComputeBuild } {
+    let base = elem.mul(u(4u32))
+    buf.store(base, v.x)
+    buf.store(base.add(u(1u32)), v.y)
+    buf.store(base.add(u(2u32)), v.z)
+    buf.store(base.add(u(3u32)), v.w)
+}
+
+pub fn rw_u_load_v4f(buf: graphics.shaders.RWBufferU32, elem: graphics.shaders.Uint) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    let base = elem.mul(u(4u32))
+    graphics.shaders.vec4(
+        buf.load(base).as_f32(),
+        buf.load(base.add(u(1u32))).as_f32(),
+        buf.load(base.add(u(2u32))).as_f32(),
+        buf.load(base.add(u(3u32))).as_f32(),
+    )
+}
+
+pub fn rw_u_store_v4f(buf: graphics.shaders.RWBufferU32, elem: graphics.shaders.Uint, v: graphics.shaders.Vec4) needs { graphics.shaders.ComputeBuild } {
+    let base = elem.mul(u(4u32))
+    buf.store(base, v.x.as_uint())
+    buf.store(base.add(u(1u32)), v.y.as_uint())
+    buf.store(base.add(u(2u32)), v.z.as_uint())
+    buf.store(base.add(u(3u32)), v.w.as_uint())
+}
+
+// ---------------------------------------------------------------------------
+// aperture.wgsl (exact port)
+// ---------------------------------------------------------------------------
+
+pub fn open_area(sd: graphics.shaders.Scalar, n: graphics.shaders.Vec2) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let ax = n.x.abs()
+    let ay = n.y.abs()
+    let a = ax.max(ay)
+    let bv = ax.min(ay)
+    let ab = a.add(bv)
+    let t = sd.add(f(0.5f32).mul(ab))
+    let eps = f(1.0e-5f32)
+    let two_ab = f(2.0f32).mul(a.max(eps)).mul(bv.max(eps))
+    let h = ab.sub(t)
+    let r_hi = f(1.0f32).sub(h.mul(h).div(two_ab))
+    let r_mid = t.sub(f(0.5f32).mul(bv)).div(a.max(eps))
+    let r_lo = t.mul(t).div(two_ab)
+    let r_lin = t.div(a.max(eps)).clamp(f(0.0f32), f(1.0f32))
+    let r = t.lt(a).select(r_mid, r_hi)
+    let r = t.lt(bv).select(r_lo, r)
+    let r = bv.lt(eps).select(r_lin, r)
+    let r = t.ge(ab).select(f(1.0f32), r)
+    t.le(f(0.0f32)).select(f(0.0f32), r)
+}
+
+pub fn aperture(a: graphics.shaders.Vec4, bv: graphics.shaders.Vec4, axis: u32, inv_dx: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let lower = a.w.le(bv.w)
+    let sd = lower.select_vec4(a, bv)
+    let sd_ax = if axis == 0u32 { sd.x } else if axis == 1u32 { sd.y } else { sd.z }
+    let t0 = if axis == 0u32 { sd.y } else if axis == 1u32 { sd.z } else { sd.x }
+    let t1 = if axis == 0u32 { sd.z } else if axis == 1u32 { sd.x } else { sd.y }
+    let tangent = graphics.shaders.vec2(t0, t1)
+    let centre = sd.w.mul(inv_dx).add(lower.select(f(0.5f32), f(-0.5f32)).mul(sd_ax))
+    let area = f(255.0f32).mul(open_area(centre, tangent)).round().div(f(255.0f32))
+    let clipped = area.lt(f(0.02f32)).select(f(0.0f32), area)
+    sd.w.le(f(0.0f32)).select(f(0.0f32), clipped)
+}
+
+pub fn aperture_dyn(a: graphics.shaders.Vec4, bv: graphics.shaders.Vec4, axis: graphics.shaders.Uint, inv_dx: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let lower = a.w.le(bv.w)
+    let sd = lower.select_vec4(a, bv)
+    let s3 = sd.xyz()
+    let sd_ax = vec3_at(s3, axis)
+    let t0 = vec3_at(s3, axis.add(u(1u32)).rem(u(3u32)))
+    let t1 = vec3_at(s3, axis.add(u(2u32)).rem(u(3u32)))
+    let centre = sd.w.mul(inv_dx).add(lower.select(f(0.5f32), f(-0.5f32)).mul(sd_ax))
+    let area = f(255.0f32).mul(open_area(centre, graphics.shaders.vec2(t0, t1))).round().div(f(255.0f32))
+    let clipped = area.lt(f(0.02f32)).select(f(0.0f32), area)
+    sd.w.le(f(0.0f32)).select(f(0.0f32), clipped)
+}
+
+pub fn projection_aperture(area: graphics.shaders.Scalar, v6: graphics.shaders.Bool) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let keep = v6.not().or(area.eq(f(0.0f32)))
+    let floor_v = f(7.0f32 / 255.0f32) // ceil(0.025 * 255.0) / 255.0 == 7 / 255
+    keep.select(area, area.max(floor_v))
+}
+
+// ---------------------------------------------------------------------------
+// carreau.wgsl (exact port)
+// ---------------------------------------------------------------------------
+
+pub fn carreau_mu(
+    rate: graphics.shaders.Scalar,
+    zero: graphics.shaders.Scalar,
+    inf_mu: graphics.shaders.Scalar,
+    seconds: graphics.shaders.Scalar,
+    n: graphics.shaders.Scalar,
+) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let x = rate.min(f(1.0e19f32).div(seconds.max(f(1.0f32)))).mul(seconds)
+    let p = f(1.0f32).add(x.mul(x)).pow(n.sub(f(1.0f32)).mul(f(0.5f32)))
+    inf_mu.add(zero.sub(inf_mu).mul(p)).clamp(inf_mu, zero)
+}
+
+priv fn phase_stress_lane(
+    rate: graphics.shaders.Scalar,
+    regular: graphics.shaders.Scalar,
+    w: graphics.shaders.Scalar,
+    mu: graphics.shaders.Scalar,
+    n: graphics.shaders.Scalar,
+    plastic: graphics.shaders.Scalar,
+    zero: graphics.shaders.Scalar,
+    inf_mu: graphics.shaders.Scalar,
+    sec: graphics.shaders.Scalar,
+) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let reg_safe = regular.max(f(1.0e-30f32))
+    let c_val = carreau_mu(rate, zero, inf_mu, sec, n).add(plastic.div(reg_safe))
+    let p_raw = mu.mul(reg_safe.pow(n.sub(f(1.0f32)))).add(plastic.div(reg_safe))
+    let p_hi = f(64.0f32).mul(mu).add(f(10.0f32).mul(plastic)).min(f(1.0e5f32))
+    let p_val = p_raw.clamp(f(0.1f32).mul(mu), p_hi)
+    let val = sec.gt(f(0.0f32)).select(c_val, p_val)
+    w.gt(f(0.0f32)).select(w.mul(val), f(0.0f32))
+}
+
+pub fn phase_stress(
+    rate: graphics.shaders.Scalar,
+    regular: graphics.shaders.Scalar,
+    weights: graphics.shaders.Vec4,
+    mu: graphics.shaders.Vec4,
+    n: graphics.shaders.Vec4,
+    plastic: graphics.shaders.Vec4,
+    zero: graphics.shaders.Vec4,
+    inf_mu: graphics.shaders.Vec4,
+    seconds: graphics.shaders.Vec4,
+) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let s0 = phase_stress_lane(rate, regular, weights.x, mu.x, n.x, plastic.x, zero.x, inf_mu.x, seconds.x)
+    let s1 = phase_stress_lane(rate, regular, weights.y, mu.y, n.y, plastic.y, zero.y, inf_mu.y, seconds.y)
+    let s2 = phase_stress_lane(rate, regular, weights.z, mu.z, n.z, plastic.z, zero.z, inf_mu.z, seconds.z)
+    let s3 = phase_stress_lane(rate, regular, weights.w, mu.w, n.w, plastic.w, zero.w, inf_mu.w, seconds.w)
+    s0.add(s1).add(s2).add(s3)
+}
+
+// ---------------------------------------------------------------------------
+// domain_boundary.wgsl (exact port)
+// ---------------------------------------------------------------------------
+
+pub struct Drift {
+    pub pos: graphics.shaders.Vec3
+    pub vel: graphics.shaders.Vec3
+    pub live: graphics.shaders.Bool
+}
+
+@derive(Copy)
+priv struct AxisDrift {
+    priv p: graphics.shaders.Scalar
+    priv v: graphics.shaders.Scalar
+    priv live: graphics.shaders.Bool
+}
+
+priv fn domain_boundary_axis(
+    p_in: graphics.shaders.Scalar,
+    v_in: graphics.shaders.Scalar,
+    live_in: graphics.shaders.Bool,
+    margin: graphics.shaders.Scalar,
+    restitution: graphics.shaders.Scalar,
+    lo: graphics.shaders.Scalar,
+    hi: graphics.shaders.Scalar,
+    mask: graphics.shaders.Uint,
+    bit_lo: u32,
+    bit_hi: u32,
+) -> AxisDrift needs { graphics.shaders.Build } {
+    let one_r = f(1.0f32).add(restitution)
+    let z = f(0.0f32)
+    let closed_lo = mask.bit_and(u(bit_lo)).eq(u(0u32)).not()
+    let hit_lo = p_in.lt(lo.add(margin))
+    let p1 = closed_lo.and(hit_lo).select(lo.add(margin), p_in)
+    let v1 = closed_lo.and(hit_lo).select(v_in.sub(one_r.mul(v_in.min(z))), v_in)
+    let live1 = live_in.and(closed_lo.or(p_in.ge(lo)))
+
+    let closed_hi = mask.bit_and(u(bit_hi)).eq(u(0u32)).not()
+    let hit_hi = p1.gt(hi.sub(margin))
+    let p2 = closed_hi.and(hit_hi).select(hi.sub(margin), p1)
+    let v2 = closed_hi.and(hit_hi).select(v1.sub(one_r.mul(v1.max(z))), v1)
+    let live2 = live1.and(closed_hi.or(p1.le(hi)))
+    AxisDrift { p: p2, v: v2, live: live2 }
+}
+
+pub fn domain_boundary(
+    position: graphics.shaders.Vec3,
+    velocity: graphics.shaders.Vec3,
+    margin: graphics.shaders.Scalar,
+    restitution: graphics.shaders.Scalar,
+    lo: graphics.shaders.Vec3,
+    hi: graphics.shaders.Vec3,
+    mask: graphics.shaders.Uint,
+) -> Drift needs { graphics.shaders.Build } {
+    let rx = domain_boundary_axis(position.x, velocity.x, b(true), margin, restitution, lo.x, hi.x, mask, 1u32, 2u32)
+    let ry = domain_boundary_axis(position.y, velocity.y, rx.live, margin, restitution, lo.y, hi.y, mask, 4u32, 8u32)
+    let rz = domain_boundary_axis(position.z, velocity.z, ry.live, margin, restitution, lo.z, hi.z, mask, 16u32, 32u32)
+    let px: graphics.shaders.Scalar = rx.p
+    let py: graphics.shaders.Scalar = ry.p
+    let pz: graphics.shaders.Scalar = rz.p
+    let vx: graphics.shaders.Scalar = rx.v
+    let vy: graphics.shaders.Scalar = ry.v
+    let vz: graphics.shaders.Scalar = rz.v
+    let lv: graphics.shaders.Bool = rz.live
+    Drift { pos: graphics.shaders.Vec3 { x: px, y: py, z: pz }, vel: graphics.shaders.Vec3 { x: vx, y: vy, z: vz }, live: lv }
+}
+
+// ---------------------------------------------------------------------------
+// packed_drop.wgsl (exact port; 6 u32 words per drop)
+// ---------------------------------------------------------------------------
+
+pub struct SDrop {
+    pub x: graphics.shaders.Uint
+    pub y: graphics.shaders.Uint
+    pub z: graphics.shaders.Uint
+    pub vxy: graphics.shaders.Uint
+    pub vz_time: graphics.shaders.Uint
+    pub birth: graphics.shaders.Scalar
+}
+
+pub fn load_drop_ro(slot: u32, idx: graphics.shaders.Uint) -> SDrop needs { graphics.shaders.Build } {
+    let base = idx.mul(u(6u32))
+    SDrop {
+        x: graphics.shaders.load_raw_u32(slot, base),
+        y: graphics.shaders.load_raw_u32(slot, base.add(u(1u32))),
+        z: graphics.shaders.load_raw_u32(slot, base.add(u(2u32))),
+        vxy: graphics.shaders.load_raw_u32(slot, base.add(u(3u32))),
+        vz_time: graphics.shaders.load_raw_u32(slot, base.add(u(4u32))),
+        birth: graphics.shaders.load_raw_u32(slot, base.add(u(5u32))).as_f32(),
+    }
+}
+
+pub fn load_drop_rw(buf: graphics.shaders.RWBufferU32, idx: graphics.shaders.Uint) -> SDrop needs { graphics.shaders.ComputeBuild } {
+    let base = idx.mul(u(6u32))
+    SDrop {
+        x: buf.load(base),
+        y: buf.load(base.add(u(1u32))),
+        z: buf.load(base.add(u(2u32))),
+        vxy: buf.load(base.add(u(3u32))),
+        vz_time: buf.load(base.add(u(4u32))),
+        birth: buf.load(base.add(u(5u32))).as_f32(),
+    }
+}
+
+pub fn store_drop_rw(buf: graphics.shaders.RWBufferU32, idx: graphics.shaders.Uint, d: SDrop) needs { graphics.shaders.ComputeBuild } {
+    let base = idx.mul(u(6u32))
+    buf.store(base, d.x)
+    buf.store(base.add(u(1u32)), d.y)
+    buf.store(base.add(u(2u32)), d.z)
+    buf.store(base.add(u(3u32)), d.vxy)
+    buf.store(base.add(u(4u32)), d.vz_time)
+    buf.store(base.add(u(5u32)), d.birth.as_uint())
+}
+
+pub fn drop_live(p: SDrop) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    p.vz_time.shr(u(16u32)).eq(u(0u32)).not()
+}
+
+pub fn drop_kind(p: SDrop) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    p.x.shr(u(27u32)).bit_and(u(3u32)).to_f32()
+}
+
+pub fn drop_density(p: SDrop) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    p.x.shr(u(20u32)).bit_and(u(127u32)).to_f32().div(f(127.0f32))
+}
+
+pub fn drop_fraction(p: SDrop) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    p.x.shr(u(29u32)).bit_or(p.y.shr(u(29u32)).shl(u(3u32))).to_f32().div(f(63.0f32))
+}
+
+pub fn drop_cell(p: SDrop, n: graphics.shaders.UVec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let m = u(POS_MASK)
+    let inv = f(1.0f32 / 1048575.0f32)
+    graphics.shaders.vec(
+        p.x.bit_and(m).to_f32().mul(n.x.to_f32().mul(inv)),
+        p.y.bit_and(m).to_f32().mul(n.y.to_f32().mul(inv)),
+        p.z.bit_and(m).to_f32().mul(n.z.to_f32().mul(inv)),
+    )
+}
+
+pub fn drop_radius(p: SDrop, limit: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    p.z.shr(u(20u32)).to_f32().mul(limit.div(f(4095.0f32)))
+}
+
+pub fn drop_velocity(p: SDrop) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let xy = graphics.shaders.unpack2x16float(p.vxy)
+    let zt = graphics.shaders.unpack2x16float(p.vz_time)
+    graphics.shaders.vec(xy.x, xy.y, zt.x)
+}
+
+pub fn drop_lifetime(p: SDrop, cap: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let life = graphics.shaders.unpack2x16float(p.vz_time).y
+    life.lt(f(0.0f32)).select(cap, life.min(cap))
+}
+
+pub fn drop_fade(age: graphics.shaders.Scalar, life: graphics.shaders.Scalar, dt: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    smoothstep(f(0.0f32), f(6.0f32).mul(dt), age).mul(smoothstep(f(0.0f32), f(12.0f32).mul(dt), life.sub(age)))
+}
+
+pub fn drop_set_position(p: SDrop, g: graphics.shaders.Vec3, n: graphics.shaders.UVec3) -> SDrop needs { graphics.shaders.Build } {
+    let scale = f(1048575.0f32)
+    let qx = g.x.div(n.x.to_f32()).saturate().mul(scale).round().to_uint()
+    let qy = g.y.div(n.y.to_f32()).saturate().mul(scale).round().to_uint()
+    let qz = g.z.div(n.z.to_f32()).saturate().mul(scale).round().to_uint()
+    let keep = u(0xfff00000u32)
+    SDrop {
+        x: p.x.bit_and(keep).bit_or(qx),
+        y: p.y.bit_and(keep).bit_or(qy),
+        z: p.z.bit_and(keep).bit_or(qz),
+        vxy: p.vxy,
+        vz_time: p.vz_time,
+        birth: p.birth,
+    }
+}
+
+pub fn drop_set_motion(
+    p: SDrop,
+    v: graphics.shaders.Vec3,
+    kind: graphics.shaders.Scalar,
+    r: graphics.shaders.Scalar,
+    limit: graphics.shaders.Scalar,
+    lifetime: graphics.shaders.Scalar,
+    cap: graphics.shaders.Scalar,
+) -> SDrop needs { graphics.shaders.Build } {
+    let kind_clear = u(0xe7ffffffu32) // ~(3u << 27u)
+    let nx = p.x.bit_and(kind_clear).bit_or(kind.to_uint().shl(u(27u32)))
+    let rq = f(4095.0f32).mul(r).div(limit).round().clamp(f(1.0f32), f(4095.0f32)).to_uint()
+    let nz = p.z.bit_and(u(POS_MASK)).bit_or(rq.shl(u(20u32)))
+    let vxy = graphics.shaders.pack2x16float(graphics.shaders.vec2(v.x, v.y))
+    let lt = lifetime.ge(cap).select(f(-1.0f32), lifetime)
+    let vz_time = graphics.shaders.pack2x16float(graphics.shaders.vec2(v.z, lt))
+    SDrop { x: nx, y: p.y, z: nz, vxy, vz_time, birth: p.birth }
+}
+
+// ---------------------------------------------------------------------------
+// surface_chart.wgsl (exact port; ChartParams = 20 words at `param_base`,
+// chart_points at RO f32 slot `points_slot`)
+// ---------------------------------------------------------------------------
+
+pub struct ChartBasis {
+    pub origin: graphics.shaders.Vec3
+    pub u: graphics.shaders.Vec3
+    pub v: graphics.shaders.Vec3
+    pub normal: graphics.shaders.Vec3
+    pub uv_scale: graphics.shaders.Vec2
+    pub skew: graphics.shaders.Scalar
+}
+
+pub fn eval_chart(uv: graphics.shaders.Vec2, param_base: u32, points_slot: u32) -> ChartBasis needs { graphics.shaders.ComputeBuild } {
+    let c_orig = pf4(param_base)
+    let c_u = pf4(param_base + 4u32)
+    let c_v = pf4(param_base + 8u32)
+    let c_n = pf4(param_base + 12u32)
+    let grid = pf4(param_base + 16u32)
+
+    let o_l = lv3(c_orig.xyz())
+    let u_l = lv3(c_u.xyz())
+    let v_l = lv3(c_v.xyz())
+    let n_l = lv3(c_n.xyz())
+    let s_l = lv2(graphics.shaders.vec2(f(1.0f32), f(1.0f32)))
+    let sk_l = graphics.shaders.local_f32(f(0.0f32))
+
+    graphics.shaders.begin_if(grid.x.gt(f(0.0f32)))
+        let qx = uv.x.mul(grid.z)
+        let qy = uv.y.mul(grid.w)
+        let cx = qx.clamp(f(0.0f32), grid.x.sub(f(2.0f32))).floor()
+        let cy = qy.clamp(f(0.0f32), grid.y.sub(f(2.0f32))).floor()
+        let fx = qx.sub(cx)
+        let fy = qy.sub(cy)
+        let stride = grid.x.to_uint()
+        let idx = cy.to_uint().mul(stride).add(cx.to_uint())
+        let lower = fy.le(fx)
+        let p00 = ro_f_v4(points_slot, idx).xyz()
+        let p11 = ro_f_v4(points_slot, idx.add(stride).add(u(1u32))).xyz()
+        let corner = ro_f_v4(points_slot, idx.add(lower.select_uint(u(1u32), stride))).xyz()
+        let dx = lower.select_vec3(corner.sub(p00), p11.sub(corner))
+        let dy = lower.select_vec3(p11.sub(corner), corner.sub(p00))
+        let pos = p00.add(dx.times(fx)).add(dy.times(fy))
+        let uu = norm3(dx)
+        let nn = norm3(uu.cross(dy))
+        let vv = nn.cross(uu)
+        o_l.set(pos)
+        u_l.set(uu)
+        v_l.set(vv)
+        n_l.set(nn)
+        s_l.set(graphics.shaders.vec2(dx.length().mul(grid.z), dy.dot(vv).mul(grid.w)))
+        sk_l.set(dy.dot(uu).mul(grid.w))
+    graphics.shaders.begin_else()
+        let uu = c_u.xyz()
+        let vv = c_v.xyz()
+        let nn = c_n.xyz()
+        let base = c_orig.xyz().add(vv.times(uv.y))
+        let k = c_orig.w
+        graphics.shaders.begin_if(k.eq(f(0.0f32)))
+            o_l.set(base.add(uu.times(uv.x)))
+        graphics.shaders.begin_else()
+            let ha = f(0.5f32).mul(k).mul(uv.x)
+            let s = ha.sin()
+            let c = ha.cos()
+            let chord = f(2.0f32).mul(s).div(k)
+            o_l.set(base.add(uu.times(c).add(nn.times(s)).times(chord)))
+            let ca = f(1.0f32).sub(f(2.0f32).mul(s).mul(s))
+            let sa = f(2.0f32).mul(s).mul(c)
+            u_l.set(uu.times(ca).add(nn.times(sa)))
+            n_l.set(nn.times(ca).sub(uu.times(sa)))
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+
+    ChartBasis { origin: o_l.get(), u: u_l.get(), v: v_l.get(), normal: n_l.get(), uv_scale: s_l.get(), skew: sk_l.get() }
+}

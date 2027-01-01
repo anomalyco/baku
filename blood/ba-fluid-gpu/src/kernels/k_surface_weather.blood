@@ -1,0 +1,515 @@
+// CONTRACT: surface_weather
+// Source WGSL: surface_chart.wgsl + surface_drops.wgsl + surface_weather.wgsl
+//   (surface_weather.wgsl is concatenated after surface_chart.wgsl and
+//    surface_drops.wgsl, so ChartParams, DropParams and the shared chart/drops
+//    helpers are in scope for heal and nucleate).
+//
+// Entry points (both workgroup_size = (128, 1, 1)):
+//   heal     : param_words = 68, 1D dispatch ceil((atlas.x * atlas.y) / 128)
+//              using ba_fluid_gpu.kc.flat_id(128u32)
+//   nucleate : param_words = 68, 1D dispatch ceil(atlas.z / 128)
+//              using ba_fluid_gpu.kc.flat_id(128u32)
+//
+// pr_params word layout (68 u32 words, multiple of 4; no overrides, no
+// arrayLength, no trailing words):
+//   ChartParams (words 0..19, WGSL chart_params uniform verbatim):
+//     word 0..3   : origin (vec4<f32>: xyz, signed inverse cylinder radius)
+//     word 4..7   : u      (vec4<f32>: tangent, width)
+//     word 8..11  : v      (vec4<f32>: tangent, height)
+//     word 12..15 : normal (vec4<f32>)
+//     word 16..19 : grid   (vec4<f32>: sample counts xy, cells/m zw)
+//   DropParams (words 20..67, WGSL DropParams uniform p verbatim):
+//     word 20..23 : counts  (vec4<u32>: capacity, initially sliding, seed, step)
+//     word 24..27 : bins    (vec4<u32>)
+//     word 28..31 : extent  (vec4<f32>: dimensions in metres, min/max mm)
+//     word 32..35 : fluid   (vec4<f32>)
+//     word 36..39 : cap     (vec4<f32>: V/a^3 at rest, receding, advancing; delta cos)
+//     word 40..43 : forcing (vec4<f32>: dt, world wind xy, inverse bin pitch)
+//     word 44..47 : air     (vec4<f32>: relative air xyz, tangential impulse fraction)
+//     word 48..51 : accel   (vec4<f32>: surface acceleration xyz, step end time)
+//     word 52..55 : climate (vec4<f32>: dew-glass, edge cooling, refog, dry)
+//     word 56..59 : atlas   (vec4<u32>: resolution xy, site count, unused)
+//     word 60..63 : blade   (vec4<f32>: pivot xy, inner and outer radii)
+//     word 64..67 : arc     (vec4<f32>: prev/current angles, stroke active, unused)
+//
+// Buffer slots used PER ENTRY POINT:
+//   heal:
+//     ro_f(0) = chart_points (ChartParams.grid path, read via kc.eval_chart;
+//               SLOT_CHART_POINTS = 0)
+//     rw_u(1) = weather_state (array<atomic<u32>>, word-addressed;
+//               SLOT_WEATHER_STATE = 1)
+//   nucleate:
+//     rw_u(1) = weather_state (array<atomic<u32>>, word-addressed;
+//               SLOT_WEATHER_STATE = 1)
+
+namespace ba_fluid_gpu.k.surface_weather
+
+pub const PARAM_WORDS: u32 = 68u32
+
+pub const SLOT_CHART_POINTS: u32 = 0u32
+pub const SLOT_WEATHER_STATE: u32 = 1u32
+
+priv const CHART_BASE: u32 = 0u32
+priv const DROP_BASE: u32 = 20u32
+
+// DropParams field bases (absolute pr_params word indices)
+priv const P_COUNTS: u32 = 20u32
+priv const P_EXTENT: u32 = 28u32
+priv const P_CAP: u32 = 36u32
+priv const P_FORCING: u32 = 40u32
+priv const P_AIR: u32 = 44u32
+priv const P_CLIMATE: u32 = 52u32
+priv const P_ATLAS: u32 = 56u32
+priv const P_BLADE: u32 = 60u32
+priv const P_ARC: u32 = 64u32
+
+// ---------------------------------------------------------------------------
+// surface_drops.wgsl shared helpers (exact ports)
+// ---------------------------------------------------------------------------
+
+priv fn scramble(x: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let h0 = x.bit_xor(x.shr(ba_fluid_gpu.kc.u(16u32))).mul(ba_fluid_gpu.kc.u(0x7feb352du32))
+    let h1 = h0.bit_xor(h0.shr(ba_fluid_gpu.kc.u(15u32))).mul(ba_fluid_gpu.kc.u(0x846ca68bu32))
+    h1.bit_xor(h1.shr(ba_fluid_gpu.kc.u(16u32)))
+}
+
+priv fn unit(x: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    scramble(x).shr(ba_fluid_gpu.kc.u(8u32)).to_f32().mul(ba_fluid_gpu.kc.f(1.0f32 / 16777216.0f32))
+}
+
+priv fn metric(basis: ba_fluid_gpu.kc.ChartBasis, uv: graphics.shaders.Vec2) -> graphics.shaders.Vec2 needs { graphics.shaders.Build } {
+    let skew_term = uv.y.mul(basis.skew)
+    let zero = ba_fluid_gpu.kc.f(0.0f32)
+    uv.mul(basis.uv_scale).add(graphics.shaders.vec2(skew_term, zero))
+}
+
+priv fn to_uv(basis: ba_fluid_gpu.kc.ChartBasis, xy: graphics.shaders.Vec2) -> graphics.shaders.Vec2 needs { graphics.shaders.Build } {
+    let dv = xy.y.div(basis.uv_scale.y)
+    let du = xy.x.sub(basis.skew.mul(dv)).div(basis.uv_scale.x)
+    graphics.shaders.vec2(du, dv)
+}
+
+priv fn radius(volume: graphics.shaders.Scalar, coefficient: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    ba_fluid_gpu.kc.f(0.001f32).mul(volume.div(coefficient).pow(ba_fluid_gpu.kc.f(1.0f32 / 3.0f32)))
+}
+
+priv fn footprint(volume: graphics.shaders.Scalar, old: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let res = graphics.shaders.local_f32(old)
+    graphics.shaders.begin_if(old.le(ba_fluid_gpu.kc.f(0.0f32)))
+        res.set(radius(volume, ba_fluid_gpu.kc.pf(P_CAP)))
+    graphics.shaders.begin_else()
+        let a = old.mul(ba_fluid_gpu.kc.f(1000.0f32))
+        let a3 = a.mul(a).mul(a)
+        let capy = ba_fluid_gpu.kc.pf(P_CAP + 1u32)
+        let capz = ba_fluid_gpu.kc.pf(P_CAP + 2u32)
+        graphics.shaders.begin_if(volume.lt(capy.mul(a3)))
+            res.set(radius(volume, capy))
+        graphics.shaders.begin_else()
+            graphics.shaders.begin_if(volume.gt(capz.mul(a3)))
+                res.set(radius(volume, capz))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    res.get()
+}
+
+// ---------------------------------------------------------------------------
+// surface_weather.wgsl (exact port)
+// ---------------------------------------------------------------------------
+
+priv fn weather_load(i: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let state = graphics.shaders.rw_buffer_u32(SLOT_WEATHER_STATE)
+    state.atomic_load(i).as_f32()
+}
+
+priv fn weather_bits(value: graphics.shaders.Scalar) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    // Negative zero would win an unsigned atomicMax against every coverage.
+    let v = value.clamp(ba_fluid_gpu.kc.f(0.0f32), ba_fluid_gpu.kc.f(1.0f32))
+    v.gt(ba_fluid_gpu.kc.f(0.0f32)).select_uint(v.as_uint(), ba_fluid_gpu.kc.u(0u32))
+}
+
+priv fn weather_ray(angle: graphics.shaders.Scalar) -> graphics.shaders.Vec2 needs { graphics.shaders.Build } {
+    graphics.shaders.vec2(angle.cos(), angle.sin())
+}
+
+priv fn weather_forward(ray: graphics.shaders.Vec2) -> graphics.shaders.Vec2 needs { graphics.shaders.Build } {
+    let delta = ba_fluid_gpu.kc.pf(P_ARC + 1u32).sub(ba_fluid_gpu.kc.pf(P_ARC))
+    let perp = graphics.shaders.vec2(ray.y.neg(), ray.x)
+    perp.times(delta.sign())
+}
+
+priv fn weather_wipe(uv: graphics.shaders.Vec2, pitch: graphics.shaders.Vec2) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let blade = ba_fluid_gpu.kc.pf2(P_BLADE)
+    let q = uv.sub(blade)
+    let rho = q.length()
+    let n0 = weather_forward(weather_ray(ba_fluid_gpu.kc.pf(P_ARC)))
+    let n1 = weather_forward(weather_ray(ba_fluid_gpu.kc.pf(P_ARC + 1u32)))
+    // Feather outward by a projected half texel. Even a slow subpixel
+    // stroke eventually fully clears every vertex the blade crosses.
+    let rho_eps = ba_fluid_gpu.kc.f(1.0e-10f32)
+    let radial = q.div(graphics.shaders.splat2(rho.max(rho_eps)))
+    let rim = rho.sub(ba_fluid_gpu.kc.pf(P_BLADE + 2u32)).min(ba_fluid_gpu.kc.pf(P_BLADE + 3u32).sub(rho))
+    let dr = rim.div(rho_eps.max(radial.abs().dot(pitch)))
+    let da = q.dot(n0).div(rho_eps.max(n0.abs().dot(pitch)))
+    let db = q.dot(n1).neg().div(rho_eps.max(n1.abs().dot(pitch)))
+    // For a very short stroke the feathered half-planes also overlap on
+    // the opposite side of the pivot. Restrict them to the forward half.
+    let mid_angle = ba_fluid_gpu.kc.f(0.5f32).mul(ba_fluid_gpu.kc.pf(P_ARC).add(ba_fluid_gpu.kc.pf(P_ARC + 1u32)))
+    let mid = weather_ray(mid_angle)
+    let side = q.dot(mid).div(rho_eps.max(mid.abs().dot(pitch)))
+    let w = dr.min(side).min(da.min(db))
+    ba_fluid_gpu.kc.smoothstep(ba_fluid_gpu.kc.f(-0.5f32), ba_fluid_gpu.kc.f(0.0f32), w)
+}
+
+// Sweep a linearly changing disk in the orthonormal tangent frame. Scan
+// along the longer atlas axis, visiting a narrow band rather than the entire
+// diagonal bounding box. The inverse Jacobian includes chart shear.
+priv fn weather_capsule(start: graphics.shaders.Vec2, end: graphics.shaders.Vec2, basis: ba_fluid_gpu.kc.ChartBasis, radii: graphics.shaders.Vec2) needs { graphics.shaders.ComputeBuild } {
+    let atlas_x = ba_fluid_gpu.kc.pu(P_ATLAS)
+    let dims = graphics.shaders.ivec2(atlas_x.to_int(), ba_fluid_gpu.kc.pu(P_ATLAS + 1u32).to_int())
+    let one_i = graphics.shaders.ivec2(ba_fluid_gpu.kc.i(1i32), ba_fluid_gpu.kc.i(1i32))
+    let dims_m1 = dims.sub(one_i).to_vec2()
+    let pitch = ba_fluid_gpu.kc.pf2(P_EXTENT).div(dims_m1)
+    let origin = start.div(pitch)
+    let step_px = end.sub(start).div(pitch)
+    let projection = step_px.div(graphics.shaders.splat2(ba_fluid_gpu.kc.f(1.0e-12f32).max(step_px.dot(step_px))))
+    let flip = step_px.y.abs().gt(step_px.x.abs())
+    let origin_yx = graphics.shaders.vec2(origin.y, origin.x)
+    let step_yx = graphics.shaders.vec2(step_px.y, step_px.x)
+    let a = flip.select_vec2(origin_yx, origin)
+    let d = flip.select_vec2(step_yx, step_px)
+    let dims_yx = graphics.shaders.ivec2(dims.y, dims.x)
+    let bounds = flip.select_ivec2(dims_yx, dims).sub(one_i)
+    // Bound pathological magnification and long jumps. Typical steps get
+    // up to 24 texels of radius; a full-pane jump still spans every column.
+    let limit = ba_fluid_gpu.kc.f(24.0f32).min(ba_fluid_gpu.kc.f(2048.0f32).div(ba_fluid_gpu.kc.f(48.0f32).add(d.x.abs())))
+    let shear = basis.skew.div(basis.uv_scale.y)
+    let sx = ba_fluid_gpu.kc.f(1.0f32).add(shear.mul(shear)).sqrt()
+    let scale = graphics.shaders.vec2(sx, ba_fluid_gpu.kc.f(1.0f32)).div(basis.uv_scale.mul(pitch))
+    let reach_min = graphics.shaders.splat2(limit).min(scale.times(radii.x.max(radii.y)))
+    let reach = graphics.shaders.splat2(ba_fluid_gpu.kc.f(1.0f32)).add(reach_min)
+    let reach_yx = graphics.shaders.vec2(reach.y, reach.x)
+    let pad = flip.select_vec2(reach_yx, reach)
+    let slope_l = graphics.shaders.local_f32(ba_fluid_gpu.kc.f(0.0f32))
+    graphics.shaders.begin_if(d.x.abs().gt(ba_fluid_gpu.kc.f(1.0e-8f32)))
+        slope_l.set(d.y.div(d.x))
+    graphics.shaders.end_if()
+    let slope = slope_l.get()
+    let band = pad.y.add(slope.abs().mul(pad.x))
+    let x_min = a.x.min(a.x.add(d.x))
+    let x_max = a.x.add(d.x).max(a.x)
+    let first = x_min.sub(pad.x).ceil().to_int().max(ba_fluid_gpu.kc.i(0i32))
+    let last = x_max.add(pad.x).floor().to_int().min(bounds.x)
+
+    let path = metric(basis, end.sub(start))
+    let run = path.length()
+    let run_eps = ba_fluid_gpu.kc.f(1.0e-12f32)
+    let axis = path.div(graphics.shaders.splat2(run_eps.max(run)))
+    let dr = radii.y.sub(radii.x)
+    // Minimize distance minus radius, not distance to the centreline.
+    // When one end disk encloses the other the sweep is just that disk.
+    let nested = run.le(dr.abs())
+    let shift_base = ba_fluid_gpu.kc.f(1.0e-24f32).max(run.mul(run).sub(dr.mul(dr)))
+    let shift = dr.mul(shift_base.rsqrt())
+
+    let state = graphics.shaders.rw_buffer_u32(SLOT_WEATHER_STATE)
+    let x_l = graphics.shaders.local_i32(first)
+    graphics.shaders.begin_compute_loop(0xffffffffu32)
+        graphics.shaders.break_if(x_l.get().gt(last))
+        let xi = x_l.get()
+        let centre = a.y.add(slope.mul(xi.to_f32().sub(a.x)))
+        let lo = centre.sub(band).ceil().to_int().max(ba_fluid_gpu.kc.i(0i32))
+        let hi = centre.add(band).floor().to_int().min(bounds.y)
+        let y_l = graphics.shaders.local_i32(lo)
+        graphics.shaders.begin_compute_loop(0xffffffffu32)
+            graphics.shaders.break_if(y_l.get().gt(hi))
+            let yi = y_l.get()
+            let ij = flip.select_ivec2(graphics.shaders.ivec2(yi, xi), graphics.shaders.ivec2(xi, yi))
+            let px = ij.to_vec2().sub(origin)
+            let m = metric(basis, px.mul(pitch))
+            let along_m = m.dot(axis)
+            let across_m = m.x.mul(axis.y).sub(m.y.mul(axis.x)).abs()
+            let t0 = dr.ge(ba_fluid_gpu.kc.f(0.0f32)).select(ba_fluid_gpu.kc.f(1.0f32), ba_fluid_gpu.kc.f(0.0f32))
+            let t_raw = along_m.add(shift.mul(across_m)).div(run_eps.max(run)).clamp(ba_fluid_gpu.kc.f(0.0f32), ba_fluid_gpu.kc.f(1.0f32))
+            let t = nested.select(t0, t_raw)
+            let dist = m.sub(path.times(t)).length()
+            let pixels = px.sub(step_px.times(t)).length()
+            let aa = ba_fluid_gpu.kc.f(1.0e-12f32).max(dist.div(ba_fluid_gpu.kc.f(1.0e-12f32).max(pixels)))
+            let edge = dist.sub(radii.x.mix(radii.y, t)).div(aa)
+            // Cap around the screen-space segment, not just the larger
+            // disk, so a magnified or strongly skewed sweep stays connected.
+            let nearest = px.dot(projection).clamp(ba_fluid_gpu.kc.f(0.0f32), ba_fluid_gpu.kc.f(1.0f32))
+            let bound = px.sub(step_px.times(nearest)).length().sub(limit)
+            let edge_max = edge.max(bound)
+            let clear = ba_fluid_gpu.kc.f(1.0f32).sub(ba_fluid_gpu.kc.smoothstep(ba_fluid_gpu.kc.f(-0.5f32), ba_fluid_gpu.kc.f(1.0f32), edge_max))
+            graphics.shaders.begin_if(clear.gt(ba_fluid_gpu.kc.f(0.0f32)))
+                let word = ba_fluid_gpu.kc.u(2u32).mul(ij.y.to_uint().mul(atlas_x).add(ij.x.to_uint()))
+                // Less film at the receding end, full coverage under the head.
+                let wet = clear.mul(ba_fluid_gpu.kc.f(0.35f32).mix(ba_fluid_gpu.kc.f(1.0f32), t))
+                let _ = state.atomic_max(word, weather_bits(clear))
+                let _ = state.atomic_max(word.add(ba_fluid_gpu.kc.u(1u32)), weather_bits(wet))
+            graphics.shaders.end_if()
+            y_l.set(yi.add(ba_fluid_gpu.kc.i(1i32)))
+        graphics.shaders.end_compute_loop()
+        x_l.set(xi.add(ba_fluid_gpu.kc.i(1i32)))
+    graphics.shaders.end_compute_loop()
+}
+
+// Impacts arrive after advance. Stamp once at reception, independently of
+// how a contested slot is resolved, so new rain can land in a fresh wake.
+pub fn weather_impact(uv: graphics.shaders.Vec2, volume_mm3: graphics.shaders.Scalar) needs { graphics.shaders.ComputeBuild } {
+    let zero2 = graphics.shaders.splat2(ba_fluid_gpu.kc.f(0.0f32))
+    let pos = uv.clamp(zero2, ba_fluid_gpu.kc.pf2(P_EXTENT))
+    let r = radius(volume_mm3, ba_fluid_gpu.kc.pf(P_CAP))
+    let basis = ba_fluid_gpu.kc.eval_chart(pos, CHART_BASE, SLOT_CHART_POINTS)
+    weather_capsule(pos, pos, basis, graphics.shaders.splat2(r))
+}
+
+pub struct Bead {
+    pub body: graphics.shaders.Vec4
+    pub motion: graphics.shaders.Vec4
+    pub trail: graphics.shaders.Vec4
+    pub history: graphics.shaders.Vec4
+}
+
+pub fn weather_step(src: Bead, b: Bead, basis: ba_fluid_gpu.kc.ChartBasis) -> Bead needs { graphics.shaders.ComputeBuild } {
+    let extent_xy = ba_fluid_gpu.kc.pf2(P_EXTENT)
+    let zero2 = graphics.shaders.splat2(ba_fluid_gpu.kc.f(0.0f32))
+    let start = src.body.xy().clamp(zero2, extent_xy)
+    let end = b.body.xy().clamp(zero2, extent_xy)
+    let body_l = ba_fluid_gpu.kc.lv4(b.body)
+    let motion_l = ba_fluid_gpu.kc.lv4(b.motion)
+    let trail_l = ba_fluid_gpu.kc.lv4(b.trail)
+    let history_l = ba_fluid_gpu.kc.lv4(b.history)
+    let rolled = graphics.shaders.local_bool(ba_fluid_gpu.kc.b(false))
+    let arc_z = ba_fluid_gpu.kc.pf(P_ARC + 2u32)
+    graphics.shaders.begin_if(arc_z.gt(ba_fluid_gpu.kc.f(0.0f32)))
+        let arc_x = ba_fluid_gpu.kc.pf(P_ARC)
+        let arc_y = ba_fluid_gpu.kc.pf(P_ARC + 1u32)
+        let ray = weather_ray(arc_y)
+        let forward = weather_forward(ray)
+        let blade_xy = ba_fluid_gpu.kc.pf2(P_BLADE)
+        let q0 = start.sub(blade_xy)
+        let q1 = end.sub(blade_xy)
+        let before = q0.dot(weather_forward(weather_ray(arc_x)))
+        let after = q1.dot(forward)
+        let rho = q1.length()
+        let speed_scale = ba_fluid_gpu.kc.f(1.0e-10f32).max(metric(basis, forward).length())
+        let lip = ba_fluid_gpu.kc.f(0.1f32).mul(rho).min(ba_fluid_gpu.kc.f(0.5f32).mul(b.body.w).div(speed_scale))
+        // Test relative motion against the blade, not the whole stroke
+        // since time zero. Reject the backward extension of a short sweep.
+        let mid = weather_ray(ba_fluid_gpu.kc.f(0.5f32).mul(arc_x.add(arc_y)))
+        let eps = ba_fluid_gpu.kc.f(1.0e-6f32).mul(ba_fluid_gpu.kc.f(0.001f32).max(rho))
+        let neg_eps = eps.neg()
+        let near_mid = q0.dot(mid).max(q1.dot(mid))
+        let cond0 = before.ge(neg_eps)
+        let cond1 = cond0.and(after.le(lip.add(eps)))
+        let cond2 = cond1.and(near_mid.ge(neg_eps))
+        let cond3 = cond2.and(rho.ge(ba_fluid_gpu.kc.pf(P_BLADE + 2u32)))
+        let roll_cond = cond3.and(rho.le(ba_fluid_gpu.kc.pf(P_BLADE + 3u32)))
+        graphics.shaders.begin_if(roll_cond)
+            // Roll the connected filament into its own head. Carrying an
+            // anchored tail would draw a chord and shed into the wiped wake.
+            let volume = src.body.z.add(src.trail.z)
+            let r = footprint(volume, b.body.w)
+            let arm = ba_fluid_gpu.kc.f(0.0f32).max(rho.mul(rho).sub(lip.mul(lip))).sqrt()
+            let uv = blade_xy.add(ray.times(arm)).add(forward.times(lip)).clamp(zero2, extent_xy)
+            let target_basis = ba_fluid_gpu.kc.eval_chart(uv, CHART_BASE, SLOT_CHART_POINTS)
+            let gain = ba_fluid_gpu.kc.f(1.0e-10f32).max(metric(target_basis, forward).length())
+            let rate_a = ba_fluid_gpu.kc.f(0.55f32).div(gain)
+            let rate_b = ba_fluid_gpu.kc.f(0.25f32).mul(rho).mul(arc_y.sub(arc_x).abs()).div(ba_fluid_gpu.kc.pf(P_FORCING).max(ba_fluid_gpu.kc.f(1.0e-8f32)))
+            let rate = rate_a.min(rate_b)
+            body_l.set(graphics.shaders.vec4(uv.x, uv.y, volume, r))
+            motion_l.set(graphics.shaders.vec4(rate.mul(forward.x), rate.mul(forward.y), ba_fluid_gpu.kc.f(1.0f32), b.motion.w))
+            trail_l.set(graphics.shaders.splat4(ba_fluid_gpu.kc.f(0.0f32)))
+            history_l.set(graphics.shaders.vec4(ba_fluid_gpu.kc.f(0.0f32), ba_fluid_gpu.kc.f(0.0f32), ba_fluid_gpu.kc.f(0.0f32), b.history.w))
+            // heal already swept the annular sector. Stamp the ridge,
+            // never the straight chord across the arc.
+            weather_capsule(uv, uv, target_basis, graphics.shaders.splat2(r))
+            rolled.set(ba_fluid_gpu.kc.b(true))
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(rolled.get().not())
+        let diff = start.sub(end)
+        let moved = diff.x.eq(ba_fluid_gpu.kc.f(0.0f32)).and(diff.y.eq(ba_fluid_gpu.kc.f(0.0f32))).not()
+        graphics.shaders.begin_if(moved)
+            let radii = graphics.shaders.vec2(ba_fluid_gpu.kc.f(0.58f32).mul(src.body.w), b.body.w)
+            weather_capsule(start, end, basis, radii)
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    let out_body = body_l.get()
+    let out_motion = motion_l.get()
+    let out_trail = trail_l.get()
+    let out_history = history_l.get()
+    Bead { body: out_body, motion: out_motion, trail: out_trail, history: out_history }
+}
+
+priv fn weather_clear_at(q: graphics.shaders.Vec2) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let atlas_x = ba_fluid_gpu.kc.pu(P_ATLAS)
+    let atlas_y = ba_fluid_gpu.kc.pu(P_ATLAS + 1u32)
+    let one = ba_fluid_gpu.kc.u(1u32)
+    let two = ba_fluid_gpu.kc.u(2u32)
+    let scale = graphics.shaders.vec2(atlas_x.sub(one).to_f32(), atlas_y.sub(one).to_f32())
+    let xy = q.mul(scale)
+    let raw_cell = graphics.shaders.uvec2(xy.x.to_uint(), xy.y.to_uint())
+    let max_cell = graphics.shaders.uvec2(atlas_x.sub(two), atlas_y.sub(two))
+    let cell = raw_cell.min(max_cell)
+    let f = xy.sub(cell.to_vec2())
+    let a = two.mul(cell.y.mul(atlas_x).add(cell.x))
+    let c = a.add(two.mul(atlas_x))
+    let lower = weather_load(a).mix(weather_load(a.add(two)), f.x)
+    let upper = weather_load(c).mix(weather_load(c.add(two)), f.x)
+    lower.mix(upper, f.y).clamp(ba_fluid_gpu.kc.f(0.0f32), ba_fluid_gpu.kc.f(1.0f32))
+}
+
+// Equal-area jittered cells, including the short rows for non-square counts.
+// Site identity and nucleation threshold never change with frame order.
+priv fn weather_site(i: graphics.shaders.Uint, key: graphics.shaders.Uint) -> graphics.shaders.Vec2 needs { graphics.shaders.Build } {
+    let n = ba_fluid_gpu.kc.pu(P_ATLAS + 2u32)
+    let extent_y = ba_fluid_gpu.kc.pf(P_EXTENT + 1u32)
+    let extent_x = ba_fluid_gpu.kc.pf(P_EXTENT)
+    let raw_rows = n.to_f32().mul(extent_y).div(extent_x).sqrt().round()
+    let rows = raw_rows.clamp(ba_fluid_gpu.kc.f(1.0f32), n.to_f32()).to_uint()
+    let cols = n.div(rows)
+    let one = ba_fluid_gpu.kc.u(1u32)
+    let cols1 = cols.add(one)
+    let split = n.rem(rows).mul(cols1)
+    let is_short = i.lt(split)
+    let width = is_short.select_uint(cols1, cols)
+    let index = i.sub(is_short.select_uint(split, ba_fluid_gpu.kc.u(0u32))).rem(width)
+    let x = index.to_f32().add(unit(key)).div(width.to_f32())
+    let y = i.sub(index).to_f32().add(width.to_f32().mul(unit(key.add(one)))).div(n.to_f32())
+    let zero2 = graphics.shaders.splat2(ba_fluid_gpu.kc.f(0.0f32))
+    let one2 = graphics.shaders.splat2(ba_fluid_gpu.kc.f(1.0f32))
+    graphics.shaders.vec2(x, y).clamp(zero2, one2)
+}
+
+pub fn heal_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = ba_fluid_gpu.kc.flat_id(128u32)
+        let atlas_x = ba_fluid_gpu.kc.pu(P_ATLAS)
+        let atlas_y = ba_fluid_gpu.kc.pu(P_ATLAS + 1u32)
+        graphics.shaders.return_if(i.ge(atlas_x.mul(atlas_y)))
+        let two_i = i.mul(ba_fluid_gpu.kc.u(2u32))
+        let deficit = weather_load(two_i)
+        let film = weather_load(two_i.add(ba_fluid_gpu.kc.u(1u32)))
+        let arc_z = ba_fluid_gpu.kc.pf(P_ARC + 2u32)
+        graphics.shaders.return_if(arc_z.eq(ba_fluid_gpu.kc.f(0.0f32)).and(deficit.eq(ba_fluid_gpu.kc.f(0.0f32))).and(film.eq(ba_fluid_gpu.kc.f(0.0f32))))
+        let one_u = ba_fluid_gpu.kc.u(1u32)
+        let dims_f = graphics.shaders.vec2(atlas_x.sub(one_u).to_f32(), atlas_y.sub(one_u).to_f32())
+        let extent_xy = ba_fluid_gpu.kc.pf2(P_EXTENT)
+        let pitch = extent_xy.div(dims_f)
+        let uv = graphics.shaders.vec2(i.rem(atlas_x).to_f32(), i.div(atlas_x).to_f32()).mul(pitch)
+        // Clear is the deficit from local thermal equilibrium. The host supplies
+        // exp(-dt/tau) separately for each field; never diffuse across writers.
+        let clear_l = graphics.shaders.local_f32(deficit.mul(ba_fluid_gpu.kc.pf(P_CLIMATE + 2u32)))
+        let dry_l = graphics.shaders.local_f32(ba_fluid_gpu.kc.pf(P_CLIMATE + 3u32))
+        let air_x = ba_fluid_gpu.kc.pf(P_AIR)
+        let air_y = ba_fluid_gpu.kc.pf(P_AIR + 1u32)
+        let air_z = ba_fluid_gpu.kc.pf(P_AIR + 2u32)
+        let air_zero = air_x.eq(ba_fluid_gpu.kc.f(0.0f32)).and(air_y.eq(ba_fluid_gpu.kc.f(0.0f32))).and(air_z.eq(ba_fluid_gpu.kc.f(0.0f32)))
+        let dry0 = dry_l.get()
+        let dry_cond = film.gt(ba_fluid_gpu.kc.f(0.0f32)).and(dry0.gt(ba_fluid_gpu.kc.f(0.0f32))).and(dry0.lt(ba_fluid_gpu.kc.f(1.0f32))).and(air_zero.not())
+        graphics.shaders.begin_if(dry_cond)
+            // The upwind edge dries faster, monotonically down to the still-air
+            // rate at the lee edge. Normal flow alone has no preferred direction.
+            let basis = ba_fluid_gpu.kc.eval_chart(uv, CHART_BASE, SLOT_CHART_POINTS)
+            let air = graphics.shaders.Vec3 { x: air_x, y: air_y, z: air_z }
+            let flow = graphics.shaders.vec2(air.dot(basis.u), air.dot(basis.v))
+            let dir = to_uv(basis, flow).div(extent_xy)
+            let span = ba_fluid_gpu.kc.f(1.0e-10f32).max(dir.x.abs().add(dir.y.abs()))
+            let rel = uv.div(extent_xy).sub(graphics.shaders.splat2(ba_fluid_gpu.kc.f(0.5f32)))
+            let upwind = ba_fluid_gpu.kc.f(0.5f32).sub(dir.dot(rel).div(span)).clamp(ba_fluid_gpu.kc.f(0.0f32), ba_fluid_gpu.kc.f(1.0f32))
+            let speed_term = ba_fluid_gpu.kc.f(1.0f32).min(ba_fluid_gpu.kc.f(0.1f32).mul(flow.length()))
+            let dry_val = dry_l.get()
+            dry_l.set(dry_val.min(dry_val.pow(ba_fluid_gpu.kc.f(1.0f32).add(upwind.mul(speed_term)))))
+        graphics.shaders.end_if()
+        let wet_l = graphics.shaders.local_f32(film.mul(dry_l.get()))
+        graphics.shaders.begin_if(arc_z.gt(ba_fluid_gpu.kc.f(0.0f32)))
+            let wipe = weather_wipe(uv, pitch)
+            clear_l.set(clear_l.get().max(wipe))
+            // A thin optical film survives the squeegee and dries independently.
+            wet_l.set(wet_l.get().mix(ba_fluid_gpu.kc.f(0.035f32), wipe))
+        graphics.shaders.end_if()
+        let state = graphics.shaders.rw_buffer_u32(SLOT_WEATHER_STATE)
+        state.atomic_store(two_i, weather_bits(clear_l.get()))
+        state.atomic_store(two_i.add(one_u), weather_bits(wet_l.get()))
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "surface_weather.heal")?
+    }
+}
+
+pub fn nucleate_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = ba_fluid_gpu.kc.flat_id(128u32)
+        let sites = ba_fluid_gpu.kc.pu(P_ATLAS + 2u32)
+        graphics.shaders.return_if(i.ge(sites))
+        let atlas_x = ba_fluid_gpu.kc.pu(P_ATLAS)
+        let atlas_y = ba_fluid_gpu.kc.pu(P_ATLAS + 1u32)
+        let word = ba_fluid_gpu.kc.u(2u32).mul(atlas_x).mul(atlas_y).add(ba_fluid_gpu.kc.u(4u32).mul(i))
+        let key = scramble(i.bit_xor(ba_fluid_gpu.kc.pu(P_COUNTS + 2u32)).bit_xor(ba_fluid_gpu.kc.u(0xade1b927u32)))
+        let q = weather_site(i, key)
+        let uv = q.mul(ba_fluid_gpu.kc.pf2(P_EXTENT))
+        let edge = q.x.min(q.y).min(ba_fluid_gpu.kc.f(1.0f32).sub(q.x).min(ba_fluid_gpu.kc.f(1.0f32).sub(q.y)))
+        let fog_num = ba_fluid_gpu.kc.pf(P_CLIMATE).add(ba_fluid_gpu.kc.pf(P_CLIMATE + 1u32).mul(ba_fluid_gpu.kc.f(-8.0f32).mul(edge).exp()))
+        let fog = fog_num.div(ba_fluid_gpu.kc.f(4.0f32)).clamp(ba_fluid_gpu.kc.f(0.0f32), ba_fluid_gpu.kc.f(1.0f32))
+        let available_l = graphics.shaders.local_f32(fog.mul(ba_fluid_gpu.kc.f(1.0f32).sub(weather_clear_at(q))))
+        let arc_z = ba_fluid_gpu.kc.pf(P_ARC + 2u32)
+        graphics.shaders.begin_if(arc_z.gt(ba_fluid_gpu.kc.f(0.0f32)))
+            // Even a sub-texel blade crossing removes the site itself.
+            let one_u = ba_fluid_gpu.kc.u(1u32)
+            let dims_f = graphics.shaders.vec2(atlas_x.sub(one_u).to_f32(), atlas_y.sub(one_u).to_f32())
+            let pitch = ba_fluid_gpu.kc.pf2(P_EXTENT).div(dims_f)
+            available_l.set(available_l.get().mul(ba_fluid_gpu.kc.f(1.0f32).sub(weather_wipe(uv, pitch))))
+        graphics.shaders.end_if()
+        let available = available_l.get()
+        let volume_l = graphics.shaders.local_f32(ba_fluid_gpu.kc.f(0.0f32))
+        let r_l = graphics.shaders.local_f32(ba_fluid_gpu.kc.f(0.0f32))
+        graphics.shaders.begin_if(unit(key.add(ba_fluid_gpu.kc.u(2u32))).lt(available))
+            // Grow V = C*r_mm^3 at a site-specific flux. A cleared site loses
+            // its age, so it restarts small even long after the simulation began.
+            let uu = unit(key.add(ba_fluid_gpu.kc.u(3u32)))
+            let mm = ba_fluid_gpu.kc.f(0.05f32).mix(ba_fluid_gpu.kc.f(0.8f32), uu.mul(uu).mul(uu))
+            let capx = ba_fluid_gpu.kc.pf(P_CAP)
+            let seed_volume = capx.mul(ba_fluid_gpu.kc.f(0.000125f32))
+            let capacity = capx.mul(mm).mul(mm).mul(mm)
+            let flux = capacity.sub(seed_volume).mul(ba_fluid_gpu.kc.f(0.1f32).add(ba_fluid_gpu.kc.f(0.3f32).mul(unit(key.add(ba_fluid_gpu.kc.u(4u32))))))
+            let old = seed_volume.max(weather_load(word.add(ba_fluid_gpu.kc.u(2u32))))
+            let volume = capacity.min(old.add(ba_fluid_gpu.kc.pf(P_FORCING).mul(available).mul(flux)))
+            volume_l.set(volume)
+            r_l.set(radius(volume, capx).clamp(ba_fluid_gpu.kc.f(0.00005f32), ba_fluid_gpu.kc.f(0.0008f32)))
+        graphics.shaders.end_if()
+        let state = graphics.shaders.rw_buffer_u32(SLOT_WEATHER_STATE)
+        state.atomic_store(word, uv.x.as_uint())
+        state.atomic_store(word.add(ba_fluid_gpu.kc.u(1u32)), uv.y.as_uint())
+        state.atomic_store(word.add(ba_fluid_gpu.kc.u(2u32)), volume_l.get().as_uint())
+        state.atomic_store(word.add(ba_fluid_gpu.kc.u(3u32)), r_l.get().as_uint())
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "surface_weather.nucleate")?
+    }
+}
+
+pub fn kernel_names() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("heal")
+    out.push("nucleate")
+    move out
+}
+
+pub fn build(name: str) -> Option<ba_fluid_gpu.KernelSpec> fails { ba_fluid_gpu.FluidError } {
+    if name == "heal" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "surface_weather",
+            name: "heal",
+            param_words: PARAM_WORDS,
+            program: heal_program()?,
+        })
+    }
+    if name == "nucleate" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "surface_weather",
+            name: "nucleate",
+            param_words: PARAM_WORDS,
+            program: nucleate_program()?,
+        })
+    }
+    .None
+}

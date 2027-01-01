@@ -1,0 +1,1191 @@
+namespace ba_fluid_gpu.materials
+
+// Physically-based Cycles material presets for liquid and gas/volumetric fluids.
+// Liquids use BeerLambertLiquidShader (Principled BSDF transmission + volume pair).
+// Gases use VolumeFireShader (Principled Volume + Blackbody Emission).
+
+/// Lowest temperature the Planckian fit is calibrated for (deep red, 1000 K).
+pub const MIN_BLACKBODY_TEMP_K: f32 = 1000.0f32
+/// Highest temperature the Planckian fit is calibrated for (blue-white, 40000 K).
+pub const MAX_BLACKBODY_TEMP_K: f32 = 40000.0f32
+/// Maximum accepted byte length of a preset identifier.
+pub const MAX_PRESET_NAME_LEN: u64 = 128u64
+/// Maximum accepted byte length of a grid scalar attribute name.
+pub const MAX_ATTRIBUTE_NAME_LEN: u64 = 64u64
+/// Closed two-sided refractive/blood droplets never use thin_wall: full dielectric
+/// surface plus Principled Volume exit and Random Walk SSS.
+pub const CLOSED_DROPLET_THIN_WALL: bool = false
+/// Maximum surface and coat roughness for closed droplets (surface tension smoothness).
+pub const CLOSED_DROPLET_MAX_ROUGHNESS: f32 = 0.005f32
+
+/// Cycles Beer-Lambert liquid shader preset (Principled BSDF transmission + volume pair).
+@derive(Eq, Show)
+pub struct BeerLambertLiquidShader {
+    /// Stable lowercase identifier of the preset (matches the LiquidPreset name).
+    pub name: str
+    /// Principled BSDF Base Color (linear RGB + alpha).
+    pub base_color: [f32; 4]
+    /// Omit the default so legacy manifest checksums are unchanged.
+    pub metallic: f32
+    /// Index of refraction of the liquid at the sodium D line.
+    pub ior: f32
+    /// Principled BSDF Roughness of the free surface.
+    pub roughness: f32
+    /// Principled BSDF Transmission Weight.
+    pub transmission_weight: f32
+    /// Principled BSDF Coat Weight.
+    pub coat_weight: f32
+    /// Principled BSDF Coat Roughness.
+    pub coat_roughness: f32
+    /// Volume Absorption Color.
+    pub volume_absorption_color: [f32; 3]
+    /// Volume Absorption Density in inverse meters.
+    pub volume_absorption_density: f32
+    /// Volume Scatter Color (linear RGB albedo).
+    pub volume_scatter_color: [f32; 3]
+    /// Volume Scatter Density in inverse meters.
+    pub volume_scatter_density: f32
+    /// Volume Scatter Anisotropy (Henyey-Greenstein g).
+    pub volume_anisotropy: f32
+    /// Principled Specular IOR Level.
+    pub specular: f32
+    /// Subsurface weight.
+    pub subsurface: f32
+    /// World-space micro ripple wavelength (m).
+    pub micro_ripple_scale: f32
+    /// Micro ripple bump strength.
+    pub micro_ripple_strength: f32
+    /// Crest foam sheen strength.
+    pub foam_strength: f32
+    /// Fraction of fully transmissive interfaces.
+    pub clear_fraction: f32 = 1.0f32
+    /// Clear interface tint.
+    pub clear_tint: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    /// None uses the body IOR minus 0.02 (minimum 1).
+    pub clear_ior: Option<f32> = .None
+    /// Relative random-walk distances, multiplied by subsurface_scale_m.
+    pub subsurface_radius: [f32; 3] = [1.0f32, 0.76f32, 0.49f32]
+    /// Subsurface scale in metres.
+    pub subsurface_scale_m: f32 = 0.001f32
+    /// Subsurface anisotropy.
+    pub subsurface_anisotropy: f32 = 0.0f32
+    /// Coat index of refraction.
+    pub coat_ior: f32 = 1.45f32
+    /// Coat tint.
+    pub coat_tint: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    /// Independent wet-film wavelength in metres.
+    pub coat_ripple_scale: f32 = 0.012f32
+    /// Wet-film ripple strength.
+    pub coat_ripple_strength: f32 = 0.0f32
+    /// Pigment heterogeneity strength.
+    pub heterogeneity_strength: f32 = 0.0f32
+    /// Pigment heterogeneity scale in metres.
+    pub heterogeneity_scale_m: f32 = 0.05f32
+    /// Linear pigment deep endpoint.
+    pub color_deep: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    /// Linear pigment thin endpoint.
+    pub color_thin: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+}
+
+pub fn BeerLambertLiquidShader.default() -> BeerLambertLiquidShader {
+    liquid_material_preset(ba_fluid_gpu.config.LiquidPreset.ArterialBlood)
+}
+
+/// Fresnel reflectance at normal incidence, F0 = ((n - 1) / (n + 1))^2.
+pub fn BeerLambertLiquidShader.f0(s: BeerLambertLiquidShader) -> f32 {
+    let n = std.f32.max(s.ior, 0.0f32)
+    let r = (n - 1.0f32) / (n + 1.0f32)
+    r * r
+}
+
+/// Direct-beam extinction in inverse metres: absorption plus out-scatter.
+pub fn BeerLambertLiquidShader.extinction_coefficient(s: BeerLambertLiquidShader) -> [f32; 3] {
+    let density = std.f32.max(s.volume_absorption_density, 0.0f32)
+    let out = s.scattering_coefficient()
+    let c0 = ba_fluid_gpu.clamp_f32(s.volume_absorption_color[0], 0.0f32, 1.0f32)
+    let c1 = ba_fluid_gpu.clamp_f32(s.volume_absorption_color[1], 0.0f32, 1.0f32)
+    let c2 = ba_fluid_gpu.clamp_f32(s.volume_absorption_color[2], 0.0f32, 1.0f32)
+    out[0] = out[0] + density * (1.0f32 - c0)
+    out[1] = out[1] + density * (1.0f32 - c1)
+    out[2] = out[2] + density * (1.0f32 - c2)
+    out
+}
+
+/// Per-channel scattering coefficient sigma_s = density * color in inverse meters.
+pub fn BeerLambertLiquidShader.scattering_coefficient(s: BeerLambertLiquidShader) -> [f32; 3] {
+    let density = std.f32.max(s.volume_scatter_density, 0.0f32)
+    let c0 = ba_fluid_gpu.clamp_f32(s.volume_scatter_color[0], 0.0f32, 1.0f32)
+    let c1 = ba_fluid_gpu.clamp_f32(s.volume_scatter_color[1], 0.0f32, 1.0f32)
+    let c2 = ba_fluid_gpu.clamp_f32(s.volume_scatter_color[2], 0.0f32, 1.0f32)
+    [density * c0, density * c1, density * c2]
+}
+
+/// Beer-Lambert transmittance exp(-sigma_t * d) for a path of distance_m meters.
+pub fn BeerLambertLiquidShader.transmittance(s: BeerLambertLiquidShader, distance_m: f32) -> [f32; 3] {
+    let distance = std.f32.max(distance_m, 0.0f32)
+    let sigma = s.extinction_coefficient()
+    let e0 = ba_fluid_gpu.clamp_f32(std.f32.exp(-sigma[0] * distance), 0.0f32, 1.0f32)
+    let e1 = ba_fluid_gpu.clamp_f32(std.f32.exp(-sigma[1] * distance), 0.0f32, 1.0f32)
+    let e2 = ba_fluid_gpu.clamp_f32(std.f32.exp(-sigma[2] * distance), 0.0f32, 1.0f32)
+    [e0, e1, e2]
+}
+
+/// Reject NaN/Inf, out-of-range colors, non-physical IOR and impossible volumes.
+pub fn BeerLambertLiquidShader.validate(s: BeerLambertLiquidShader) fails { ba_fluid_gpu.FluidError } {
+    validate_preset_name(s.name)?
+    match s.clear_ior {
+        .Some(ior) => {
+            check_finite_range("optics.clear_ior", ior, 1.0f32, 2.5f32)?
+        }
+        .None => {}
+    }
+    check_finite_range("optics.coat_ior", s.coat_ior, 1.0f32, 2.5f32)?
+    check_finite_range("optics.subsurface_anisotropy", s.subsurface_anisotropy, -1.0f32, 1.0f32)?
+    check_finite_range("optics.clear_fraction", s.clear_fraction, 0.0f32, 1.0f32)?
+    check_finite_range("optics.coat_ripple_strength", s.coat_ripple_strength, 0.0f32, 1.0f32)?
+    check_finite_range("optics.heterogeneity_strength", s.heterogeneity_strength, 0.0f32, 1.0f32)?
+    check_finite_range("optics.coat_ripple_scale", s.coat_ripple_scale, 1e-6f32, 100.0f32)?
+    check_finite_range("optics.subsurface_scale_m", s.subsurface_scale_m, 1e-6f32, 100.0f32)?
+    check_finite_range("optics.heterogeneity_scale_m", s.heterogeneity_scale_m, 1e-6f32, 100.0f32)?
+    let i: u64 = 0u64
+    while i < 3u64 {
+        check_finite_range("optics.subsurface_radius", s.subsurface_radius[i], 0.0f32, 100.0f32)?
+        i += 1u64
+    }
+    validate_color("optics.clear_tint", s.clear_tint)?
+    validate_color("optics.coat_tint", s.coat_tint)?
+    validate_color("optics.color_deep", s.color_deep)?
+    validate_color("optics.color_thin", s.color_thin)?
+    check_finite_range("optics.specular", s.specular, 0.0f32, 1.0f32)?
+    check_finite_range("optics.subsurface", s.subsurface, 0.0f32, 1.0f32)?
+    check_finite_range("optics.micro_ripple_scale", s.micro_ripple_scale, 0.00001f32, 10.0f32)?
+    check_finite_range("optics.micro_ripple_strength", s.micro_ripple_strength, 0.0f32, 1.0f32)?
+    check_finite_range("optics.foam_strength", s.foam_strength, 0.0f32, 1.0f32)?
+    check_finite_range("liquid.base_color[0]", s.base_color[0], 0.0f32, 1.0f32)?
+    check_finite_range("liquid.base_color[1]", s.base_color[1], 0.0f32, 1.0f32)?
+    check_finite_range("liquid.base_color[2]", s.base_color[2], 0.0f32, 1.0f32)?
+    check_finite_range("liquid.base_color[3]", s.base_color[3], 0.0f32, 1.0f32)?
+    check_finite_range("liquid.metallic", s.metallic, 0.0f32, 1.0f32)?
+    check_finite_range("liquid.ior", s.ior, 1.0f32, 2.5f32)?
+    check_finite_range("liquid.roughness", s.roughness, 0.0f32, 1.0f32)?
+    check_finite_range("liquid.transmission_weight", s.transmission_weight, 0.0f32, 1.0f32)?
+    check_finite_range("liquid.coat_weight", s.coat_weight, 0.0f32, 1.0f32)?
+    check_finite_range("liquid.coat_roughness", s.coat_roughness, 0.0f32, 1.0f32)?
+    validate_color("liquid.volume_absorption_color", s.volume_absorption_color)?
+    validate_color("liquid.volume_scatter_color", s.volume_scatter_color)?
+    check_finite_range("liquid.volume_absorption_density", s.volume_absorption_density, 0.0f32, 100000.0f32)?
+    check_finite_range("liquid.volume_scatter_density", s.volume_scatter_density, 0.0f32, 100000.0f32)?
+    check_finite_range("liquid.volume_anisotropy", s.volume_anisotropy, -1.0f32, 1.0f32)?
+}
+
+/// Cycles Principled Volume + Blackbody Emission preset for smoke, fire, explosions and steam.
+@derive(Eq, Show)
+pub struct VolumeFireShader {
+    /// Stable lowercase identifier of the preset (matches the GasPreset name).
+    pub name: str
+    /// Principled Volume Color (linear RGB soot/smoke albedo).
+    pub smoke_color: [f32; 3]
+    /// Principled Volume Density multiplier.
+    pub density_scale: f32
+    /// Principled Volume Anisotropy (Henyey-Greenstein g).
+    pub anisotropy: f32
+    /// Blackbody Emission Blackbody Intensity.
+    pub blackbody_intensity: f32
+    /// Blackbody Emission Blackbody Tint.
+    pub blackbody_tint: [f32; 3]
+    /// Multiplier converting solver Kelvin into shader Kelvin.
+    pub temperature_scale: f32
+    /// Emission Strength.
+    pub emission_strength: f32
+    /// Grid scalar channel carrying smoke/soot density.
+    pub density_attribute: str
+    /// Grid scalar channel carrying temperature in Kelvin.
+    pub temperature_attribute: str
+    /// Grid scalar channel carrying the flame/combustion mask.
+    pub flame_attribute: str
+}
+
+pub fn VolumeFireShader.default() -> VolumeFireShader {
+    gas_material_preset(ba_fluid_gpu.config.GasPreset.Fire)
+}
+
+/// Shader-side temperature in Kelvin after applying the preset's temperature_scale.
+pub fn VolumeFireShader.blackbody_temperature(s: VolumeFireShader, attribute_kelvin: f32) -> f32 {
+    let scaled = std.f32.max(attribute_kelvin, 0.0f32) * std.f32.max(s.temperature_scale, 0.0f32)
+    ba_fluid_gpu.clamp_f32(scaled, MIN_BLACKBODY_TEMP_K, MAX_BLACKBODY_TEMP_K)
+}
+
+/// Emission color: Planckian color at the scaled temperature, tinted by the preset.
+pub fn VolumeFireShader.emission_color(s: VolumeFireShader, attribute_kelvin: f32) -> [f32; 3] {
+    let planck = blackbody_color(s.blackbody_temperature(attribute_kelvin))
+    let t0 = ba_fluid_gpu.clamp_f32(s.blackbody_tint[0], 0.0f32, 1.0f32)
+    let t1 = ba_fluid_gpu.clamp_f32(s.blackbody_tint[1], 0.0f32, 1.0f32)
+    let t2 = ba_fluid_gpu.clamp_f32(s.blackbody_tint[2], 0.0f32, 1.0f32)
+    [planck[0] * t0, planck[1] * t1, planck[2] * t2]
+}
+
+/// Emitted radiance for a voxel of density at attribute_kelvin.
+pub fn VolumeFireShader.radiance(s: VolumeFireShader, density: f32, attribute_kelvin: f32) -> [f32; 3] {
+    let weight = std.f32.max(density, 0.0f32) * std.f32.max(s.density_scale, 0.0f32) * std.f32.max(s.blackbody_intensity, 0.0f32) * std.f32.max(s.emission_strength, 0.0f32)
+    let color = s.emission_color(attribute_kelvin)
+    [color[0] * weight, color[1] * weight, color[2] * weight]
+}
+
+/// Reject NaN/Inf, out-of-range colors, negative densities and malformed attribute names.
+pub fn VolumeFireShader.validate(s: VolumeFireShader) fails { ba_fluid_gpu.FluidError } {
+    validate_preset_name(s.name)?
+    validate_color("gas.smoke_color", s.smoke_color)?
+    validate_color("gas.blackbody_tint", s.blackbody_tint)?
+    check_finite_range("gas.density_scale", s.density_scale, 0.0f32, 100000.0f32)?
+    check_finite_range("gas.anisotropy", s.anisotropy, -1.0f32, 1.0f32)?
+    check_finite_range("gas.blackbody_intensity", s.blackbody_intensity, 0.0f32, 1000000.0f32)?
+    check_finite_range("gas.temperature_scale", s.temperature_scale, 0.001f32, 1000.0f32)?
+    check_finite_range("gas.emission_strength", s.emission_strength, 0.0f32, 1000000.0f32)?
+    validate_attribute_name("gas.density_attribute", s.density_attribute)?
+    validate_attribute_name("gas.temperature_attribute", s.temperature_attribute)?
+    validate_attribute_name("gas.flame_attribute", s.flame_attribute)?
+}
+
+/// A calibrated Cycles preset for either a refractive liquid or an emissive volume.
+@derive(Eq, Show)
+pub enum MaterialPreset {
+    Liquid(BeerLambertLiquidShader)
+    Volume(VolumeFireShader)
+}
+
+pub fn MaterialPreset.default() -> MaterialPreset {
+    MaterialPreset.Liquid(BeerLambertLiquidShader.default())
+}
+
+/// Stable lowercase preset identifier.
+pub fn MaterialPreset.name(p: MaterialPreset) -> str {
+    match p {
+        .Liquid(shader) => shader.name.clone(),
+        .Volume(shader) => shader.name.clone(),
+    }
+}
+
+/// True for refractive liquid presets, false for volumetric gas presets.
+pub fn MaterialPreset.is_liquid(p: MaterialPreset) -> bool {
+    match p {
+        .Liquid(_) => true,
+        .Volume(_) => false,
+    }
+}
+
+/// True for Principled Volume gas/smoke/fire presets.
+pub fn MaterialPreset.is_volume(p: MaterialPreset) -> bool {
+    match p {
+        .Volume(_) => true,
+        .Liquid(_) => false,
+    }
+}
+
+/// Borrow the liquid shader, if this preset is a liquid.
+pub fn MaterialPreset.as_liquid(p: MaterialPreset) -> Option<BeerLambertLiquidShader> {
+    match p {
+        .Liquid(shader) => .Some(shader.clone()),
+        .Volume(_) => .None,
+    }
+}
+
+/// Borrow the volume shader, if this preset is a gas/smoke/fire.
+pub fn MaterialPreset.as_volume(p: MaterialPreset) -> Option<VolumeFireShader> {
+    match p {
+        .Volume(shader) => .Some(shader.clone()),
+        .Liquid(_) => .None,
+    }
+}
+
+/// Validate the contained shader preset.
+pub fn MaterialPreset.validate(p: MaterialPreset) fails { ba_fluid_gpu.FluidError } {
+    match p {
+        .Liquid(shader) => shader.validate()?,
+        .Volume(shader) => shader.validate()?,
+    }
+}
+
+/// Display name matching Rust Display.
+pub fn MaterialPreset.to_string(p: MaterialPreset) -> str {
+    p.name().clone()
+}
+
+// ---------------------------------------------------------------------------
+// JSON encoding/decoding matching serde field names, order and defaults
+// ---------------------------------------------------------------------------
+
+priv fn is_white(a: [f32; 3]) -> bool {
+    a[0] == 1.0f32 && a[1] == 1.0f32 && a[2] == 1.0f32
+}
+
+priv fn is_black(a: [f32; 3]) -> bool {
+    a[0] == 0.0f32 && a[1] == 0.0f32 && a[2] == 0.0f32
+}
+
+priv fn is_default_radius(a: [f32; 3]) -> bool {
+    a[0] == 1.0f32 && a[1] == 0.76f32 && a[2] == 0.49f32
+}
+
+priv fn write_f32x3(mut w: std.json.Writer, name: str, a: [f32; 3]) {
+    w.key(name)
+    w.begin_array()
+    w.f32(a[0])
+    w.f32(a[1])
+    w.f32(a[2])
+    w.end_array()
+}
+
+priv fn write_f32x4(mut w: std.json.Writer, name: str, a: [f32; 4]) {
+    w.key(name)
+    w.begin_array()
+    w.f32(a[0])
+    w.f32(a[1])
+    w.f32(a[2])
+    w.f32(a[3])
+    w.end_array()
+}
+
+priv fn write_liquid_fields(mut w: std.json.Writer, s: BeerLambertLiquidShader) {
+    w.field_str("name", s.name)
+    write_f32x4(mut w, "base_color", s.base_color)
+    if s.metallic != 0.0f32 {
+        w.field_f32("metallic", s.metallic)
+    }
+    w.field_f32("ior", s.ior)
+    w.field_f32("roughness", s.roughness)
+    w.field_f32("transmission_weight", s.transmission_weight)
+    w.field_f32("coat_weight", s.coat_weight)
+    w.field_f32("coat_roughness", s.coat_roughness)
+    write_f32x3(mut w, "volume_absorption_color", s.volume_absorption_color)
+    w.field_f32("volume_absorption_density", s.volume_absorption_density)
+    write_f32x3(mut w, "volume_scatter_color", s.volume_scatter_color)
+    w.field_f32("volume_scatter_density", s.volume_scatter_density)
+    w.field_f32("volume_anisotropy", s.volume_anisotropy)
+    w.field_f32("specular", s.specular)
+    w.field_f32("subsurface", s.subsurface)
+    w.field_f32("micro_ripple_scale", s.micro_ripple_scale)
+    w.field_f32("micro_ripple_strength", s.micro_ripple_strength)
+    w.field_f32("foam_strength", s.foam_strength)
+    if s.clear_fraction != 1.0f32 {
+        w.field_f32("clear_fraction", s.clear_fraction)
+    }
+    if !is_white(s.clear_tint) {
+        write_f32x3(mut w, "clear_tint", s.clear_tint)
+    }
+    match s.clear_ior {
+        .Some(x) => {
+            w.field_f32("clear_ior", x)
+        }
+        .None => {}
+    }
+    if !is_default_radius(s.subsurface_radius) {
+        write_f32x3(mut w, "subsurface_radius", s.subsurface_radius)
+    }
+    if s.subsurface_scale_m != 0.001f32 {
+        w.field_f32("subsurface_scale_m", s.subsurface_scale_m)
+    }
+    if s.subsurface_anisotropy != 0.0f32 {
+        w.field_f32("subsurface_anisotropy", s.subsurface_anisotropy)
+    }
+    if s.coat_ior != 1.45f32 {
+        w.field_f32("coat_ior", s.coat_ior)
+    }
+    if !is_white(s.coat_tint) {
+        write_f32x3(mut w, "coat_tint", s.coat_tint)
+    }
+    if s.coat_ripple_scale != 0.012f32 {
+        w.field_f32("coat_ripple_scale", s.coat_ripple_scale)
+    }
+    if s.coat_ripple_strength != 0.0f32 {
+        w.field_f32("coat_ripple_strength", s.coat_ripple_strength)
+    }
+    if s.heterogeneity_strength != 0.0f32 {
+        w.field_f32("heterogeneity_strength", s.heterogeneity_strength)
+    }
+    if s.heterogeneity_scale_m != 0.05f32 {
+        w.field_f32("heterogeneity_scale_m", s.heterogeneity_scale_m)
+    }
+    if !is_black(s.color_deep) {
+        write_f32x3(mut w, "color_deep", s.color_deep)
+    }
+    if !is_white(s.color_thin) {
+        write_f32x3(mut w, "color_thin", s.color_thin)
+    }
+}
+
+pub fn BeerLambertLiquidShader.write_json(s: BeerLambertLiquidShader, mut w: std.json.Writer) {
+    w.begin_object()
+    write_liquid_fields(mut w, s)
+    w.end_object()
+}
+
+priv fn write_volume_fields(mut w: std.json.Writer, s: VolumeFireShader) {
+    w.field_str("name", s.name)
+    write_f32x3(mut w, "smoke_color", s.smoke_color)
+    w.field_f32("density_scale", s.density_scale)
+    w.field_f32("anisotropy", s.anisotropy)
+    w.field_f32("blackbody_intensity", s.blackbody_intensity)
+    write_f32x3(mut w, "blackbody_tint", s.blackbody_tint)
+    w.field_f32("temperature_scale", s.temperature_scale)
+    w.field_f32("emission_strength", s.emission_strength)
+    w.field_str("density_attribute", s.density_attribute)
+    w.field_str("temperature_attribute", s.temperature_attribute)
+    w.field_str("flame_attribute", s.flame_attribute)
+}
+
+pub fn VolumeFireShader.write_json(s: VolumeFireShader, mut w: std.json.Writer) {
+    w.begin_object()
+    write_volume_fields(mut w, s)
+    w.end_object()
+}
+
+pub fn MaterialPreset.write_json(p: MaterialPreset, mut w: std.json.Writer) {
+    w.begin_object()
+    match p {
+        .Liquid(shader) => {
+            w.field_str("kind", "liquid")
+            write_liquid_fields(mut w, shader)
+        }
+        .Volume(shader) => {
+            w.field_str("kind", "volume")
+            write_volume_fields(mut w, shader)
+        }
+    }
+    w.end_object()
+}
+
+/// Default used by serde deserialization of BeerLambertLiquidShader: container
+/// Default is arterial blood, but explicit per-field defaults reset the optical
+/// extension fields.
+priv fn liquid_json_default() -> BeerLambertLiquidShader {
+    let out = liquid_material_preset(ba_fluid_gpu.config.LiquidPreset.ArterialBlood)
+    out.clear_fraction = 1.0f32
+    out.clear_tint = [1.0f32, 1.0f32, 1.0f32]
+    out.clear_ior = Option<f32>.None
+    out.subsurface_radius = [1.0f32, 0.76f32, 0.49f32]
+    out.subsurface_scale_m = 0.001f32
+    out.subsurface_anisotropy = 0.0f32
+    out.coat_ior = 1.45f32
+    out.coat_tint = [1.0f32, 1.0f32, 1.0f32]
+    out.coat_ripple_scale = 0.012f32
+    out.coat_ripple_strength = 0.0f32
+    out.heterogeneity_strength = 0.0f32
+    out.heterogeneity_scale_m = 0.05f32
+    out.color_deep = [0.0f32, 0.0f32, 0.0f32]
+    out.color_thin = [1.0f32, 1.0f32, 1.0f32]
+    out
+}
+
+priv fn json_string(name: str, v: std.json.Value) -> str fails { ba_fluid_gpu.FluidError } {
+    match v.as_str() {
+        .Some(s) => s,
+        .None => fail ba_fluid_gpu.err_config("${name} must be a string")
+    }
+}
+
+priv fn json_f32(name: str, v: std.json.Value) -> f32 fails { ba_fluid_gpu.FluidError } {
+    match v.as_f64() {
+        .Some(x) => x.to_f32(),
+        .None => fail ba_fluid_gpu.err_config("${name} must be a number")
+    }
+}
+
+priv fn json_f32x3(name: str, v: std.json.Value) -> [f32; 3] fails { ba_fluid_gpu.FluidError } {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 {
+                fail ba_fluid_gpu.err_config("${name} must be an array of 3 numbers")
+            }
+            let a0 = json_f32(name, items[0].clone())?
+            let a1 = json_f32(name, items[1].clone())?
+            let a2 = json_f32(name, items[2].clone())?
+            [a0, a1, a2]
+        }
+        _ => fail ba_fluid_gpu.err_config("${name} must be an array of 3 numbers")
+    }
+}
+
+priv fn json_f32x4(name: str, v: std.json.Value) -> [f32; 4] fails { ba_fluid_gpu.FluidError } {
+    match v {
+        .List { items } => {
+            if items.len() != 4u64 {
+                fail ba_fluid_gpu.err_config("${name} must be an array of 4 numbers")
+            }
+            let a0 = json_f32(name, items[0].clone())?
+            let a1 = json_f32(name, items[1].clone())?
+            let a2 = json_f32(name, items[2].clone())?
+            let a3 = json_f32(name, items[3].clone())?
+            [a0, a1, a2, a3]
+        }
+        _ => fail ba_fluid_gpu.err_config("${name} must be an array of 4 numbers")
+    }
+}
+
+priv fn json_opt_f32(name: str, v: std.json.Value) -> Option<f32> fails { ba_fluid_gpu.FluidError } {
+    match v.clone() {
+        .Null => .None,
+        _ => .Some(json_f32(name, v)?),
+    }
+}
+
+priv fn liquid_from_entries(keys: buf<str>, values: buf<std.json.Value>, skip_kind: bool) -> BeerLambertLiquidShader fails { ba_fluid_gpu.FluidError } {
+    let out = liquid_json_default()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let key = keys[i].clone()
+        let val = values[i].clone()
+        if key == "name" {
+            out.name = json_string("name", val)?
+        } else if key == "base_color" {
+            out.base_color = json_f32x4("base_color", val)?
+        } else if key == "metallic" {
+            out.metallic = json_f32("metallic", val)?
+        } else if key == "ior" {
+            out.ior = json_f32("ior", val)?
+        } else if key == "roughness" {
+            out.roughness = json_f32("roughness", val)?
+        } else if key == "transmission_weight" {
+            out.transmission_weight = json_f32("transmission_weight", val)?
+        } else if key == "coat_weight" {
+            out.coat_weight = json_f32("coat_weight", val)?
+        } else if key == "coat_roughness" {
+            out.coat_roughness = json_f32("coat_roughness", val)?
+        } else if key == "volume_absorption_color" {
+            out.volume_absorption_color = json_f32x3("volume_absorption_color", val)?
+        } else if key == "volume_absorption_density" {
+            out.volume_absorption_density = json_f32("volume_absorption_density", val)?
+        } else if key == "volume_scatter_color" {
+            out.volume_scatter_color = json_f32x3("volume_scatter_color", val)?
+        } else if key == "volume_scatter_density" {
+            out.volume_scatter_density = json_f32("volume_scatter_density", val)?
+        } else if key == "volume_anisotropy" {
+            out.volume_anisotropy = json_f32("volume_anisotropy", val)?
+        } else if key == "specular" {
+            out.specular = json_f32("specular", val)?
+        } else if key == "subsurface" {
+            out.subsurface = json_f32("subsurface", val)?
+        } else if key == "micro_ripple_scale" {
+            out.micro_ripple_scale = json_f32("micro_ripple_scale", val)?
+        } else if key == "micro_ripple_strength" {
+            out.micro_ripple_strength = json_f32("micro_ripple_strength", val)?
+        } else if key == "foam_strength" {
+            out.foam_strength = json_f32("foam_strength", val)?
+        } else if key == "clear_fraction" {
+            out.clear_fraction = json_f32("clear_fraction", val)?
+        } else if key == "clear_tint" {
+            out.clear_tint = json_f32x3("clear_tint", val)?
+        } else if key == "clear_ior" {
+            out.clear_ior = json_opt_f32("clear_ior", val)?
+        } else if key == "subsurface_radius" {
+            out.subsurface_radius = json_f32x3("subsurface_radius", val)?
+        } else if key == "subsurface_scale_m" {
+            out.subsurface_scale_m = json_f32("subsurface_scale_m", val)?
+        } else if key == "subsurface_anisotropy" {
+            out.subsurface_anisotropy = json_f32("subsurface_anisotropy", val)?
+        } else if key == "coat_ior" {
+            out.coat_ior = json_f32("coat_ior", val)?
+        } else if key == "coat_tint" {
+            out.coat_tint = json_f32x3("coat_tint", val)?
+        } else if key == "coat_ripple_scale" {
+            out.coat_ripple_scale = json_f32("coat_ripple_scale", val)?
+        } else if key == "coat_ripple_strength" {
+            out.coat_ripple_strength = json_f32("coat_ripple_strength", val)?
+        } else if key == "heterogeneity_strength" {
+            out.heterogeneity_strength = json_f32("heterogeneity_strength", val)?
+        } else if key == "heterogeneity_scale_m" {
+            out.heterogeneity_scale_m = json_f32("heterogeneity_scale_m", val)?
+        } else if key == "color_deep" {
+            out.color_deep = json_f32x3("color_deep", val)?
+        } else if key == "color_thin" {
+            out.color_thin = json_f32x3("color_thin", val)?
+        } else if key == "kind" {
+            if !skip_kind {
+                fail ba_fluid_gpu.err_config("unknown optics field: kind")
+            }
+        } else {
+            fail ba_fluid_gpu.err_config("unknown optics field: ${key}")
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn volume_from_entries(keys: buf<str>, values: buf<std.json.Value>) -> VolumeFireShader fails { ba_fluid_gpu.FluidError } {
+    let out = gas_material_preset(ba_fluid_gpu.config.GasPreset.Fire)
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let key = keys[i].clone()
+        let val = values[i].clone()
+        if key == "name" {
+            out.name = json_string("name", val)?
+        } else if key == "smoke_color" {
+            out.smoke_color = json_f32x3("smoke_color", val)?
+        } else if key == "density_scale" {
+            out.density_scale = json_f32("density_scale", val)?
+        } else if key == "anisotropy" {
+            out.anisotropy = json_f32("anisotropy", val)?
+        } else if key == "blackbody_intensity" {
+            out.blackbody_intensity = json_f32("blackbody_intensity", val)?
+        } else if key == "blackbody_tint" {
+            out.blackbody_tint = json_f32x3("blackbody_tint", val)?
+        } else if key == "temperature_scale" {
+            out.temperature_scale = json_f32("temperature_scale", val)?
+        } else if key == "emission_strength" {
+            out.emission_strength = json_f32("emission_strength", val)?
+        } else if key == "density_attribute" {
+            out.density_attribute = json_string("density_attribute", val)?
+        } else if key == "temperature_attribute" {
+            out.temperature_attribute = json_string("temperature_attribute", val)?
+        } else if key == "flame_attribute" {
+            out.flame_attribute = json_string("flame_attribute", val)?
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn BeerLambertLiquidShader.from_json_value(v: std.json.Value) -> BeerLambertLiquidShader fails { ba_fluid_gpu.FluidError } {
+    match v {
+        .Object { keys, values } => liquid_from_entries(keys, values, false)?,
+        _ => fail ba_fluid_gpu.err_config("optics must be a JSON object")
+    }
+}
+
+pub fn VolumeFireShader.from_json_value(v: std.json.Value) -> VolumeFireShader fails { ba_fluid_gpu.FluidError } {
+    match v {
+        .Object { keys, values } => volume_from_entries(keys, values)?,
+        _ => fail ba_fluid_gpu.err_config("volume preset must be a JSON object")
+    }
+}
+
+pub fn MaterialPreset.from_json_value(v: std.json.Value) -> MaterialPreset fails { ba_fluid_gpu.FluidError } {
+    match v {
+        .Object { keys, values } => {
+            let kind: str = ""
+            let found = false
+            let i: u64 = 0u64
+            while i < keys.len() {
+                if keys[i] == "kind" {
+                    kind = json_string("kind", values[i].clone())?
+                    found = true
+                    break
+                }
+                i += 1u64
+            }
+            if !found {
+                fail ba_fluid_gpu.err_config("material preset must have a kind tag")
+            }
+            match kind.clone() {
+                "liquid" => MaterialPreset.Liquid(liquid_from_entries(keys, values, true)?),
+                "volume" => MaterialPreset.Volume(volume_from_entries(keys, values)?),
+                _ => fail ba_fluid_gpu.err_config("unknown material preset kind: ${kind}")
+            }
+        }
+        _ => fail ba_fluid_gpu.err_config("material preset must be a JSON object")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Calibrated preset catalog
+// ---------------------------------------------------------------------------
+
+/// Calibrated Beer-Lambert preset for a liquid rheology preset.
+pub fn liquid_material_preset(preset: ba_fluid_gpu.config.LiquidPreset) -> BeerLambertLiquidShader {
+    let is_thick = match preset {
+        .ThickBlood => true,
+        _ => false,
+    }
+    match preset {
+        .Water => {
+            BeerLambertLiquidShader {
+                name: "water",
+                base_color: [1.0f32, 1.0f32, 1.0f32, 1.0f32],
+                metallic: 0.0f32,
+                ior: 1.333f32,
+                roughness: 0.02f32,
+                transmission_weight: 1.0f32,
+                coat_weight: 0.0f32,
+                coat_roughness: 0.02f32,
+                volume_absorption_color: [0.84f32, 0.96f32, 1.0f32],
+                volume_absorption_density: 0.35f32,
+                volume_scatter_color: [0.70f32, 0.86f32, 1.0f32],
+                volume_scatter_density: 0.02f32,
+                volume_anisotropy: 0.30f32,
+                specular: 0.50f32,
+                subsurface: 0.0f32,
+                micro_ripple_scale: 0.009f32,
+                micro_ripple_strength: 0.10f32,
+                foam_strength: 0.25f32,
+                clear_fraction: 1.0f32,
+                clear_tint: [1.0f32, 1.0f32, 1.0f32],
+                clear_ior: .None,
+                subsurface_radius: [1.0f32, 0.76f32, 0.49f32],
+                subsurface_scale_m: 0.001f32,
+                subsurface_anisotropy: 0.0f32,
+                coat_ior: 1.45f32,
+                coat_tint: [1.0f32, 1.0f32, 1.0f32],
+                coat_ripple_scale: 0.012f32,
+                coat_ripple_strength: 0.0f32,
+                heterogeneity_strength: 0.0f32,
+                heterogeneity_scale_m: 0.05f32,
+                color_deep: [0.0f32, 0.0f32, 0.0f32],
+                color_thin: [1.0f32, 1.0f32, 1.0f32],
+            }
+        }
+        .ArterialBlood | .ThickBlood => {
+            let thick = is_thick
+            let absorption = if thick {
+                [28.0f32, 210.0f32, 210.0f32]
+            } else {
+                [22.0f32, 180.0f32, 180.0f32]
+            }
+            let density = absorption[2]
+            let absorption_color = [
+                1.0f32 - absorption[0] / density,
+                1.0f32 - absorption[1] / density,
+                1.0f32 - absorption[2] / density,
+            ]
+            let base = liquid_material_preset(ba_fluid_gpu.config.LiquidPreset.Water)
+            BeerLambertLiquidShader {
+                name: if thick { "thick_blood" } else { "arterial_blood" },
+                base_color: [0.062f32, 0.0018f32, 0.0022f32, 1.0f32],
+                color_deep: [0.014f32, 0.0006f32, 0.0009f32],
+                color_thin: [0.230f32, 0.0070f32, 0.0060f32],
+                heterogeneity_strength: if thick { 0.75f32 } else { 0.55f32 },
+                ior: 1.38f32,
+                roughness: if thick { 0.038f32 } else { 0.025f32 },
+                clear_fraction: if thick { 0.42f32 } else { 0.55f32 },
+                clear_tint: [1.0f32, 0.955f32, 0.94f32],
+                coat_weight: if thick { 0.60f32 } else { 0.55f32 },
+                coat_roughness: if thick { 0.018f32 } else { 0.014f32 },
+                coat_tint: [1.0f32, 0.94f32, 0.92f32],
+                coat_ripple_strength: 0.035f32,
+                volume_absorption_color: absorption_color,
+                volume_absorption_density: density,
+                volume_scatter_color: [0.94f32, 0.014f32, 0.03f32],
+                volume_scatter_density: 14.0f32,
+                volume_anisotropy: 0.65f32,
+                subsurface: if thick { 0.55f32 } else { 0.45f32 },
+                subsurface_radius: [1.0f32, 0.13f32, 0.07f32],
+                subsurface_scale_m: if thick { 0.007f32 } else { 0.009f32 },
+                subsurface_anisotropy: 0.75f32,
+                micro_ripple_scale: if thick { 0.009f32 } else { 0.0065f32 },
+                micro_ripple_strength: if thick { 0.04f32 } else { 0.075f32 },
+                foam_strength: if thick { 0.04f32 } else { 0.12f32 },
+                ..base
+            }
+        }
+        .Ooze => {
+            let base = liquid_material_preset(ba_fluid_gpu.config.LiquidPreset.Water)
+            BeerLambertLiquidShader {
+                name: "ooze",
+                base_color: [0.10f32, 0.20f32, 0.045f32, 1.0f32],
+                metallic: 0.0f32,
+                ior: 1.420f32,
+                roughness: 0.32f32,
+                transmission_weight: 0.95f32,
+                coat_weight: 0.90f32,
+                coat_roughness: 0.22f32,
+                volume_absorption_color: [0.30f32, 0.80f32, 0.10f32],
+                volume_absorption_density: 10.0f32,
+                volume_scatter_color: [0.42f32, 0.92f32, 0.18f32],
+                volume_scatter_density: 2.60f32,
+                volume_anisotropy: 0.55f32,
+                specular: 0.58f32,
+                clear_fraction: 0.20f32,
+                subsurface: 0.76f32,
+                subsurface_radius: [0.18f32, 1.0f32, 0.35f32],
+                subsurface_scale_m: 0.012f32,
+                coat_ripple_strength: 0.03f32,
+                micro_ripple_scale: 0.014f32,
+                micro_ripple_strength: 0.018f32,
+                foam_strength: 0.04f32,
+                ..base
+            }
+        }
+        .Honey => {
+            let base = liquid_material_preset(ba_fluid_gpu.config.LiquidPreset.Water)
+            BeerLambertLiquidShader {
+                name: "honey",
+                base_color: [0.86f32, 0.42f32, 0.06f32, 1.0f32],
+                metallic: 0.0f32,
+                ior: 1.490f32,
+                roughness: 0.06f32,
+                transmission_weight: 1.0f32,
+                coat_weight: 0.35f32,
+                coat_roughness: 0.10f32,
+                volume_absorption_color: [1.0f32, 0.58f32, 0.10f32],
+                volume_absorption_density: 2.40f32,
+                volume_scatter_color: [1.0f32, 0.72f32, 0.22f32],
+                volume_scatter_density: 0.30f32,
+                volume_anisotropy: 0.22f32,
+                specular: 0.54f32,
+                subsurface: 0.0f32,
+                micro_ripple_scale: 0.012f32,
+                micro_ripple_strength: 0.015f32,
+                foam_strength: 0.0f32,
+                ..base
+            }
+        }
+        .Slime => {
+            let base = liquid_material_preset(ba_fluid_gpu.config.LiquidPreset.Ooze)
+            BeerLambertLiquidShader {
+                name: "slime",
+                ior: 1.395f32,
+                roughness: 0.045f32,
+                base_color: [0.028f32, 0.48f32, 0.085f32, 1.0f32],
+                transmission_weight: 1.0f32,
+                volume_absorption_color: [0.34f32, 0.93f32, 0.19f32],
+                volume_absorption_density: 28.0f32,
+                volume_scatter_density: 1.9f32,
+                coat_roughness: 0.022f32,
+                micro_ripple_strength: 0.034f32,
+                subsurface: 0.95f32,
+                subsurface_scale_m: 0.022f32,
+                ..base
+            }
+        }
+        .Oil => {
+            let base = liquid_material_preset(ba_fluid_gpu.config.LiquidPreset.Water)
+            BeerLambertLiquidShader {
+                name: "oil",
+                ior: 1.465f32,
+                roughness: 0.016f32,
+                coat_weight: 0.36f32,
+                coat_roughness: 0.014f32,
+                volume_absorption_color: [0.97f32, 0.71f32, 0.14f32],
+                volume_absorption_density: 8.6f32,
+                volume_scatter_density: 0.01f32,
+                micro_ripple_strength: 0.042f32,
+                foam_strength: 0.0f32,
+                ..base
+            }
+        }
+        .Milk => {
+            let base = liquid_material_preset(ba_fluid_gpu.config.LiquidPreset.Water)
+            BeerLambertLiquidShader {
+                name: "milk",
+                ior: 1.345f32,
+                roughness: 0.085f32,
+                base_color: [1.0f32, 0.97f32, 0.9f32, 1.0f32],
+                transmission_weight: 0.71f32,
+                volume_absorption_color: [0.99f32, 0.94f32, 0.72f32],
+                volume_absorption_density: 20.0f32,
+                volume_scatter_color: [0.96f32, 0.98f32, 1.0f32],
+                volume_scatter_density: 340.0f32,
+                volume_anisotropy: 0.52f32,
+                clear_fraction: 0.06f32,
+                subsurface: 1.0f32,
+                subsurface_radius: [1.0f32, 0.88f32, 0.72f32],
+                subsurface_scale_m: 0.015f32,
+                coat_weight: 0.25f32,
+                micro_ripple_strength: 0.055f32,
+                foam_strength: 0.32f32,
+                ..base
+            }
+        }
+        .Mercury => {
+            let base = liquid_material_preset(ba_fluid_gpu.config.LiquidPreset.Water)
+            BeerLambertLiquidShader {
+                name: "mercury",
+                base_color: [0.78f32, 0.79f32, 0.81f32, 1.0f32],
+                metallic: 1.0f32,
+                roughness: 0.036f32,
+                transmission_weight: 0.0f32,
+                volume_absorption_density: 0.0f32,
+                volume_scatter_density: 0.0f32,
+                foam_strength: 0.0f32,
+                ..base
+            }
+        }
+        .Custom => {
+            let base = liquid_material_preset(ba_fluid_gpu.config.LiquidPreset.Water)
+            BeerLambertLiquidShader {
+                name: "custom",
+                ..base
+            }
+        }
+    }
+}
+
+/// Calibrated Principled Volume + Blackbody preset for a gas rheology preset.
+pub fn gas_material_preset(preset: ba_fluid_gpu.config.GasPreset) -> VolumeFireShader {
+    match preset {
+        .Smoke => VolumeFireShader {
+            name: "smoke",
+            smoke_color: [0.16f32, 0.16f32, 0.17f32],
+            density_scale: 2.60f32,
+            anisotropy: 0.45f32,
+            blackbody_intensity: 0.0f32,
+            blackbody_tint: [1.0f32, 1.0f32, 1.0f32],
+            temperature_scale: 1.0f32,
+            emission_strength: 0.0f32,
+            density_attribute: "density",
+            temperature_attribute: "temperature",
+            flame_attribute: "flame",
+        },
+        .Fire => VolumeFireShader {
+            name: "fire",
+            smoke_color: [0.075f32, 0.068f32, 0.060f32],
+            density_scale: 1.15f32,
+            anisotropy: 0.35f32,
+            blackbody_intensity: 1.0f32,
+            blackbody_tint: [1.0f32, 0.42f32, 0.11f32],
+            temperature_scale: 1.0f32,
+            emission_strength: 16.0f32,
+            density_attribute: "density",
+            temperature_attribute: "temperature",
+            flame_attribute: "flame",
+        },
+        .Explosion => VolumeFireShader {
+            name: "explosion",
+            smoke_color: [0.045f32, 0.040f32, 0.036f32],
+            density_scale: 1.90f32,
+            anisotropy: 0.22f32,
+            blackbody_intensity: 7.50f32,
+            blackbody_tint: [1.0f32, 0.52f32, 0.16f32],
+            temperature_scale: 1.15f32,
+            emission_strength: 36.0f32,
+            density_attribute: "density",
+            temperature_attribute: "temperature",
+            flame_attribute: "flame",
+        },
+        .Steam => VolumeFireShader {
+            name: "steam",
+            smoke_color: [0.93f32, 0.95f32, 1.0f32],
+            density_scale: 0.85f32,
+            anisotropy: 0.62f32,
+            blackbody_intensity: 0.015f32,
+            blackbody_tint: [0.88f32, 0.93f32, 1.0f32],
+            temperature_scale: 1.0f32,
+            emission_strength: 0.20f32,
+            density_attribute: "density",
+            temperature_attribute: "temperature",
+            flame_attribute: "flame",
+        },
+        .Custom => gas_material_preset(ba_fluid_gpu.config.GasPreset.Fire),
+    }
+}
+
+/// Every calibrated preset, liquids first, in stable order.
+pub fn list_material_presets() -> Vec<MaterialPreset> {
+    let liquids = [
+        ba_fluid_gpu.config.LiquidPreset.ArterialBlood,
+        ba_fluid_gpu.config.LiquidPreset.ThickBlood,
+        ba_fluid_gpu.config.LiquidPreset.Water,
+        ba_fluid_gpu.config.LiquidPreset.Ooze,
+        ba_fluid_gpu.config.LiquidPreset.Honey,
+        ba_fluid_gpu.config.LiquidPreset.Slime,
+        ba_fluid_gpu.config.LiquidPreset.Oil,
+        ba_fluid_gpu.config.LiquidPreset.Milk,
+        ba_fluid_gpu.config.LiquidPreset.Mercury,
+    ]
+    let gases = [
+        ba_fluid_gpu.config.GasPreset.Fire,
+        ba_fluid_gpu.config.GasPreset.Smoke,
+        ba_fluid_gpu.config.GasPreset.Explosion,
+        ba_fluid_gpu.config.GasPreset.Steam,
+    ]
+    let out = Vec.with_capacity<MaterialPreset>(liquids.len() + gases.len())
+    for preset in liquids {
+        out.push(MaterialPreset.Liquid(liquid_material_preset(preset)))
+    }
+    for preset in gases {
+        out.push(MaterialPreset.Volume(gas_material_preset(preset)))
+    }
+    move out
+}
+
+/// Look a preset up by identifier, display name or common alias.
+pub fn material_preset_by_name(name: str) -> Option<MaterialPreset> {
+    let key = normalize_preset_key(name)
+    match resolve_preset_key(key) {
+        .Some(preset) => return .Some(preset),
+        .None => {}
+    }
+    let base = key.clone()
+    if base.ends_with("_preset") {
+        base = strip_suffix_opt(base, "_preset")
+    }
+    if base.ends_with("_shader") {
+        base = strip_suffix_opt(base, "_shader")
+    }
+    if base.ends_with("_material") {
+        base = strip_suffix_opt(base, "_material")
+    }
+    if base.starts_with("liquid_") {
+        base = strip_prefix_opt(base, "liquid_")
+    }
+    if base.starts_with("volume_") {
+        base = strip_prefix_opt(base, "volume_")
+    }
+    if base.starts_with("gas_") {
+        base = strip_prefix_opt(base, "gas_")
+    }
+    if base.starts_with("material_") {
+        base = strip_prefix_opt(base, "material_")
+    }
+    if base == key {
+        return .None
+    }
+    resolve_preset_key(base)
+}
+
+priv fn strip_suffix_opt(s: str, suffix: str) -> str {
+    if s.ends_with(suffix) && s.len() >= suffix.len() {
+        let n = s.len() - suffix.len()
+        return s[0u64..n].clone()
+    }
+    s.clone()
+}
+
+priv fn strip_prefix_opt(s: str, prefix: str) -> str {
+    if s.starts_with(prefix) && s.len() >= prefix.len() {
+        return s[prefix.len()..s.len()].clone()
+    }
+    s.clone()
+}
+
+/// Planckian (blackbody) linear RGB color for a temperature in Kelvin.
+pub fn blackbody_color(temperature_k: f32) -> [f32; 3] {
+    if !std.f32.is_finite(temperature_k) {
+        return [1.0f32, 1.0f32, 1.0f32]
+    }
+    let t = ba_fluid_gpu.clamp_f32(temperature_k, MIN_BLACKBODY_TEMP_K, MAX_BLACKBODY_TEMP_K) / 100.0f32
+    let red = if t <= 66.0f32 {
+        255.0f32
+    } else {
+        329.69873f32 * std.f32.pow(t - 60.0f32, -0.1332f32)
+    }
+    let green = if t <= 66.0f32 {
+        99.4708f32 * std.f32.ln(t) - 161.1196f32
+    } else {
+        288.12216f32 * std.f32.pow(t - 60.0f32, -0.0755f32)
+    }
+    let blue = if t >= 66.0f32 {
+        255.0f32
+    } else if t <= 19.0f32 {
+        0.0f32
+    } else {
+        138.51773f32 * std.f32.ln(t - 10.0f32) - 305.0448f32
+    }
+    [
+        ba_fluid_gpu.clamp_f32(red / 255.0f32, 0.0f32, 1.0f32),
+        ba_fluid_gpu.clamp_f32(green / 255.0f32, 0.0f32, 1.0f32),
+        ba_fluid_gpu.clamp_f32(blue / 255.0f32, 0.0f32, 1.0f32),
+    ]
+}
+
+priv fn resolve_preset_key(key: str) -> Option<MaterialPreset> {
+    match key {
+        "water" | "h2o" | "lake_splash" => .Some(MaterialPreset.Liquid(liquid_material_preset(ba_fluid_gpu.config.LiquidPreset.Water))),
+        "swamp_plunge" | "swamp" => {
+            let base = liquid_material_preset(ba_fluid_gpu.config.LiquidPreset.Water)
+            return .Some(MaterialPreset.Liquid(BeerLambertLiquidShader {
+                name: "swamp_plunge",
+                roughness: 0.025f32,
+                volume_absorption_color: [0.58f32, 0.65f32, 0.18f32],
+                volume_absorption_density: 6.5f32,
+                volume_scatter_color: [0.36f32, 0.40f32, 0.11f32],
+                volume_scatter_density: 0.8f32,
+                ..base
+            }))
+        }
+        "arterial_blood" | "blood" | "blood_arterial" | "blood_splatter" | "wall_splat_rivulets" | "blood_spray" => .Some(MaterialPreset.Liquid(liquid_material_preset(ba_fluid_gpu.config.LiquidPreset.ArterialBlood))),
+        "thick_blood" | "coagulated_blood" | "viscous_blood" => .Some(MaterialPreset.Liquid(liquid_material_preset(ba_fluid_gpu.config.LiquidPreset.ThickBlood))),
+        "slime" => .Some(MaterialPreset.Liquid(liquid_material_preset(ba_fluid_gpu.config.LiquidPreset.Slime))),
+        "milk" => .Some(MaterialPreset.Liquid(liquid_material_preset(ba_fluid_gpu.config.LiquidPreset.Milk))),
+        "mercury" => .Some(MaterialPreset.Liquid(liquid_material_preset(ba_fluid_gpu.config.LiquidPreset.Mercury))),
+        "oil" => .Some(MaterialPreset.Liquid(liquid_material_preset(ba_fluid_gpu.config.LiquidPreset.Oil))),
+        "custom" => .Some(MaterialPreset.Liquid(liquid_material_preset(ba_fluid_gpu.config.LiquidPreset.Custom))),
+        "ooze" | "goo" | "mud" => .Some(MaterialPreset.Liquid(liquid_material_preset(ba_fluid_gpu.config.LiquidPreset.Ooze))),
+        "honey" | "syrup" => .Some(MaterialPreset.Liquid(liquid_material_preset(ba_fluid_gpu.config.LiquidPreset.Honey))),
+        "fire" | "flame" | "combustion" => .Some(MaterialPreset.Volume(gas_material_preset(ba_fluid_gpu.config.GasPreset.Fire))),
+        "smoke" | "soot" => .Some(MaterialPreset.Volume(gas_material_preset(ba_fluid_gpu.config.GasPreset.Smoke))),
+        "explosion" | "blast" => .Some(MaterialPreset.Volume(gas_material_preset(ba_fluid_gpu.config.GasPreset.Explosion))),
+        "steam" | "vapor" | "vapour" | "mist" => .Some(MaterialPreset.Volume(gas_material_preset(ba_fluid_gpu.config.GasPreset.Steam))),
+        _ => .None
+    }
+}
+
+/// Mirror-smooth closed-droplet shader derived from a bulk liquid preset.
+/// Surface tension keeps small droplets smooth, so bulk micro-ripple is cleared.
+pub fn closed_droplet_shader(base: BeerLambertLiquidShader) -> BeerLambertLiquidShader {
+    let out = base.clone()
+    out.roughness = std.f32.min(base.roughness, CLOSED_DROPLET_MAX_ROUGHNESS)
+    out.coat_roughness = std.f32.min(base.coat_roughness, CLOSED_DROPLET_MAX_ROUGHNESS)
+    out.micro_ripple_strength = 0.0f32
+    out.coat_ripple_strength = 0.0f32
+    out
+}
+
+/// Lowercase a preset name and collapse separators and camelCase into "_".
+priv fn normalize_preset_key(raw: str) -> str {
+    let out = std.text.with_capacity(raw.len())
+    let prev_lower = false
+    for ch in raw.chars() {
+        if ch == 45u32 || ch == 32u32 || ch == 46u32 || ch == 47u32 || ch == 58u32 || ch == 92u32 {
+            if !out.is_empty() && !out.ends_with("_") {
+                out.push("_")
+            }
+            prev_lower = false
+            continue
+        }
+        let one = std.text.from_scalar(ch)
+        let lowered = std.text.lower(one)
+        if lowered != one && prev_lower && !out.ends_with("_") {
+            out.push("_")
+        }
+        out.push(lowered)
+        prev_lower = false
+        if ch < 128u32 {
+            let b = ch.to_u8()
+            if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+                prev_lower = true
+            }
+        }
+    }
+    std.text.trim_bytes(out, { b => b == 95u8 })
+}
+
+priv fn validate_preset_name(name: str) fails { ba_fluid_gpu.FluidError } {
+    if name.trim().is_empty() {
+        fail ba_fluid_gpu.err_config("material.name must not be empty")
+    }
+    if name.len() > MAX_PRESET_NAME_LEN {
+        fail ba_fluid_gpu.err_config("material.name must be <= ${MAX_PRESET_NAME_LEN} bytes (got ${name.len()})")
+    }
+}
+
+priv fn validate_attribute_name(field: str, value: str) fails { ba_fluid_gpu.FluidError } {
+    if value.is_empty() {
+        fail ba_fluid_gpu.err_config("${field} must not be empty")
+    }
+    if value.len() > MAX_ATTRIBUTE_NAME_LEN {
+        fail ba_fluid_gpu.err_config("${field} must be <= ${MAX_ATTRIBUTE_NAME_LEN} bytes (got ${value.len()})")
+    }
+    let bytes = std.bytes.of_str(value)
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 46u8
+        if !ok {
+            fail ba_fluid_gpu.err_config("${field}=${value} contains invalid character ${b} (allowed: A-Z a-z 0-9 _ .)")
+        }
+        i += 1u64
+    }
+}
+
+priv fn validate_color(field: str, color: [f32; 3]) fails { ba_fluid_gpu.FluidError } {
+    let i: u64 = 0u64
+    while i < 3u64 {
+        check_finite_range("${field}[${i}]", color[i], 0.0f32, 1.0f32)?
+        i += 1u64
+    }
+}
+
+priv fn check_finite_range(name: str, v: f32, min: f32, max: f32) fails { ba_fluid_gpu.FluidError } {
+    if !std.f32.is_finite(v) || v < min || v > max {
+        fail ba_fluid_gpu.err_config("$name=$v must be finite and within [$min, $max]")
+    }
+}

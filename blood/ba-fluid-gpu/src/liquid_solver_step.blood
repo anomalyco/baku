@@ -1,0 +1,927 @@
+namespace ba_fluid_gpu.liquid_solver
+
+// Frame stepping, per-substep encoding, pressure projection, Morton sorting
+// and the wave-residual projection path for GpuLiquidSolver.
+
+@derive(Copy)
+priv struct LsStepPlan {
+    pub substeps: u32
+    pub requested_substeps: u32
+    pub frame_dt: f32
+    pub sweep: f32
+    pub dt: f32
+}
+
+priv fn ls_mesh_band_bytes(s: GpuLiquidSolver) -> u64 {
+    let b = 0u64
+    match s.mesh_band_sdf {
+        .Some(g) => b = b.saturating_add(g.bytes)
+        .None => {}
+    }
+    match s.mesh_band_vel {
+        .Some(g) => b = b.saturating_add(g.bytes)
+        .None => {}
+    }
+    b
+}
+
+priv fn ls_timing_begin(mut s: GpuLiquidSolver) {
+    match move std.mem.replace(mut s.timing, .None) {
+        .Some(t_in) => {
+            let t = move t_in
+            t.begin()
+            s.timing = .Some(move t)
+        }
+        .None => {}
+    }
+}
+
+priv fn ls_timing_stamp(mut s: GpuLiquidSolver, label: str) {
+    match move std.mem.replace(mut s.timing, .None) {
+        .Some(t_in) => {
+            let t = move t_in
+            t.stamp(label)
+            s.timing = .Some(move t)
+        }
+        .None => {}
+    }
+}
+
+priv fn ls_timing_report(mut s: GpuLiquidSolver, ctx: ba_fluid_gpu.GpuContext) {
+    match move std.mem.replace(mut s.timing, .None) {
+        .Some(t_in) => {
+            let t = move t_in
+            let _ = t.report(ctx)
+            s.timing = .Some(move t)
+        }
+        .None => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Step planning, collider sync and public stepping entry points
+// ---------------------------------------------------------------------------
+
+priv fn ls_step_plan(
+    mut s: GpuLiquidSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame_index: u32,
+    time_s: f32,
+    colliders: [ba_fluid_gpu.collider.Collider],
+    colliders_synced: bool,
+    jet_speed: f32,
+) -> LsStepPlan needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if !std.f32.is_finite(time_s) {
+        fail ba_fluid_gpu.err_config("time_s=$time_s must be finite")
+    }
+    if s.colliders_need_reupload {
+        s.upload_colliders(mut ctx, colliders)?
+        s.colliders_need_reupload = false
+    } else if !colliders_synced && ls_collider_signature(colliders) != s.collider_signature {
+        s.upload_colliders(mut ctx, colliders)?
+    }
+    let frame_dt = s.domain.frame_dt()
+    if !std.f32.is_finite(frame_dt) || frame_dt <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("frame delta $frame_dt must be finite and > 0")
+    }
+    let sweep = 0.0f32
+    for c in colliders {
+        let d = c.sweep_distance(frame_index, s.domain)
+        if d > sweep { sweep = d }
+    }
+    let wall_steps = ls_f32_to_u32_sat(std.f32.ceil(sweep / (0.25f32 * s.dx)))
+    let inlet_steps = ls_f32_to_u32_sat(std.f32.ceil(jet_speed * frame_dt / (s.domain.cfl * s.dx)))
+    let cfl = ls_cfl_substeps(s, frame_dt)
+    let requested_substeps = ba_fluid_gpu.max_u32(ba_fluid_gpu.max_u32(cfl, wall_steps), inlet_steps)
+    let capped = ba_fluid_gpu.min_u32(ba_fluid_gpu.max_u32(cfl, inlet_steps), s.max_substeps)
+    let substeps = ba_fluid_gpu.max_u32(ba_fluid_gpu.max_u32(capped, wall_steps), 1u32)
+    let dt = frame_dt / substeps.to_f32()
+    LsStepPlan {
+        substeps: substeps,
+        requested_substeps: requested_substeps,
+        frame_dt: frame_dt,
+        sweep: sweep,
+        dt: dt,
+    }
+}
+
+/// Advances the simulation by one frame.
+pub fn GpuLiquidSolver.step_frame(
+    mut s: GpuLiquidSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame_index: u32,
+    time_s: f32,
+    colliders: [ba_fluid_gpu.collider.Collider],
+) -> StepStats needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let started = std.perf.now_ns()
+    let plan = ls_step_plan(mut s, mut ctx, frame_index, time_s, colliders, false, 0.0f32)?
+    let counts = Vec.filled<u32>(plan.substeps.to_u64(), s.particle_count)
+    ls_step_core(mut s, mut ctx, frame_index, time_s, colliders, plan, counts, 0.0f32, started)?
+}
+
+/// Same as step_frame for callers that already synced the collider set.
+pub fn GpuLiquidSolver.step_frame_synced(
+    mut s: GpuLiquidSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame_index: u32,
+    time_s: f32,
+    colliders: [ba_fluid_gpu.collider.Collider],
+) -> StepStats needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let started = std.perf.now_ns()
+    let plan = ls_step_plan(mut s, mut ctx, frame_index, time_s, colliders, true, 0.0f32)?
+    let counts = Vec.filled<u32>(plan.substeps.to_u64(), s.particle_count)
+    ls_step_core(mut s, mut ctx, frame_index, time_s, colliders, plan, counts, 0.0f32, started)?
+}
+
+/// One upload in order of crossing. Per-substep counts expose only the prefix
+/// born before that substep began.
+pub fn GpuLiquidSolver.step_with_inlets(
+    mut s: GpuLiquidSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame_index: u32,
+    time_s: f32,
+    colliders: [ba_fluid_gpu.collider.Collider],
+    jet_speed: f32,
+    emit: |u32, u32, ba_fluid_gpu.phase.Palette, mut Vec<ba_fluid_gpu.GpuParticle>| -> Result<(), ba_fluid_gpu.FluidError>,
+) -> StepStats needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let started = std.perf.now_ns()
+    let plan = ls_step_plan(mut s, mut ctx, frame_index, time_s, colliders, true, jet_speed)?
+    let counts = Vec.filled<u32>(plan.substeps.to_u64(), s.particle_count)
+    if s.liquid.v6 && s.liquid.lip_inlet {
+        let births = Vec.new<ba_fluid_gpu.GpuParticle>()
+        let step = 0u32
+        while step < plan.substeps {
+            let born = births.len().to_u32()
+            let room = std.u32.MAX - s.particle_count
+            counts[step.to_u64()] = if born > room { std.u32.MAX } else { s.particle_count + born }
+            let r = emit(step, plan.substeps, s.palette, mut births)
+            match r {
+                .Ok(_) => {}
+                .Err(e) => fail e
+            }
+            step += 1u32
+        }
+        s.append_particles(mut ctx, births.view_of())?
+    }
+    ls_step_core(mut s, mut ctx, frame_index, time_s, colliders, plan, counts, jet_speed, started)?
+}
+
+priv fn ls_step_core(
+    mut s: GpuLiquidSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame_index: u32,
+    time_s: f32,
+    colliders: [ba_fluid_gpu.collider.Collider],
+    plan: LsStepPlan,
+    counts: Vec<u32>,
+    jet_speed: f32,
+    started_ns: u64,
+) -> StepStats needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if s.particle_count == 0u32
+        && !s.has_grid_interior_liquid()
+        && s.last_stats.whitewater_count == 0u32
+        && s.charts.is_empty()
+    {
+        if s.dynamic_solid is .Some(ds) {
+            let batch = ba_fluid_gpu.CmdBatch.new()
+            batch.fill(mut ctx, ds.impact_accum, 0u32)?
+            batch.fill(mut ctx, ds.infil_mass, 0u32)?
+            batch.fill(mut ctx, ds.infil_heat, 0u32)?
+            batch.flush(mut ctx)?
+        }
+        let rb = s.resident_bytes.saturating_add(ls_mesh_band_bytes(s))
+        if s.dynamic_solid is .Some(ds) { rb = rb.saturating_add(ds.allocated_bytes) }
+        let band_stats: Option<BandStats> = if s.band is .Some(_) { .Some(BandStats {}) } else { .None }
+        let stats = StepStats {
+            band: band_stats,
+            resident_bytes: rb,
+            substeps: plan.substeps,
+            requested_substeps: plan.requested_substeps,
+            primary_speed_clamps: 0u32,
+            particle_count: 0u32,
+            whitewater_count: 0u32,
+            whitewater_rejected: 0u32,
+            stuck_particles: 0u32,
+            max_speed: 0.0f32,
+            step_ms: std.u64.saturating_sub(std.perf.now_ns(), started_ns).to_f64() / 1000000.0f64,
+            overflow_flags: 0u32,
+        }
+        s.last_max_speed = jet_speed
+        s.last_stats = stats.clone()
+        s.drop_time = time_s + plan.frame_dt
+        return stats
+    }
+    let padded = ba_fluid_gpu.min_u32(ls_padded_particle_count(s.particle_count), s.padded_capacity)
+    match move std.mem.replace(mut s.band, .None) {
+        .Some(band_in) => {
+            let band = move band_in
+            band.prepare(
+                s.dims,
+                s.domain.domain_min,
+                s.dx,
+                plan.dt,
+                s.particle_count,
+                s.liquid.rest_density,
+                s.liquid.surface_particles_per_cell,
+                s.domain.max_speed,
+            )
+            s.band = .Some(move band)
+        }
+        .None => {}
+    }
+    ls_ds_prepare(mut s, plan.dt, plan.substeps)
+    if !s.charts.is_empty() {
+        let descs = ba_fluid_gpu.wetting.descriptors(s.charts.view_of(), s.domain, frame_index.saturating_add(1u32))?
+        let words = Vec.with_capacity<u32>(descs.len().saturating_mul(28u64))
+        for g in descs {
+            let gw = g.to_words()
+            for w in gw { words.push(w) }
+        }
+        ctx.write_range(s.grid.wet_charts, 0u64, words.view_of())?
+    }
+    let max_batch = if s.animated && s.collider_count > 0u32 {
+        let cap = ba_fluid_gpu.max_u32(s.collider_slab / s.collider_count, 1u32)
+        ba_fluid_gpu.max_u32(ba_fluid_gpu.min_u32(s.max_substeps, cap), 1u32)
+    } else {
+        ba_fluid_gpu.max_u32(s.max_substeps, 1u32)
+    }
+    let chunk_start = 0u32
+    while chunk_start < plan.substeps {
+        let remaining = plan.substeps - chunk_start
+        let chunk_len = ba_fluid_gpu.min_u32(remaining, max_batch)
+        ls_encode_chunk(
+            mut s,
+            mut ctx,
+            frame_index,
+            chunk_start,
+            chunk_len,
+            plan.substeps,
+            padded,
+            counts.view_of(),
+            time_s,
+            plan.dt,
+            colliders,
+            plan.sweep,
+        )?
+        s.colliders_dirty = false
+        if s.liquid.pressure_iters > 0u32 {
+            s.pressure_initialized = true
+        }
+        ls_timing_report(mut s, ctx)
+        chunk_start += chunk_len
+    }
+    let cwords = ctx.read_range(s.counters, 0u64, 96u64)?
+    let counters = ba_fluid_gpu.GpuCounters.from_words(cwords.view_of(), 0u64)
+    let band_stats: Option<BandStats> = if s.band is .Some(_) {
+        let sres = BandStats.read(cwords.view_of()[8u64..24u64], s.dx)
+        s.particle_count = sres.0
+        .Some(sres.1)
+    } else {
+        .None
+    }
+    if counters.triangle_count != 0u32 || counters.active_cell_count != 0u32 {
+        fail ba_fluid_gpu.err_state("DRY_WITNESS F${frame_index + 1u32}: ${counters.triangle_count} primary and ${counters.active_cell_count} droplet substep hits. Check gate seals and source timing.")
+    }
+    let max_speed = ls_sanitize_speed(counters.max_speed_fixed)
+    let rb = s.resident_bytes.saturating_add(ls_mesh_band_bytes(s))
+    if s.dynamic_solid is .Some(ds) { rb = rb.saturating_add(ds.allocated_bytes) }
+    let done_ns = std.perf.now_ns()
+    let stats = StepStats {
+        band: band_stats,
+        resident_bytes: rb,
+        substeps: plan.substeps,
+        requested_substeps: plan.requested_substeps,
+        primary_speed_clamps: counters.active_brick_count,
+        particle_count: s.particle_count,
+        whitewater_count: ba_fluid_gpu.min_u32(counters.whitewater_count, s.whitewater_capacity),
+        whitewater_rejected: counters.vertex_count,
+        stuck_particles: counters.stuck_particle_count,
+        max_speed: max_speed,
+        step_ms: std.u64.saturating_sub(done_ns, started_ns).to_f64() / 1000000.0f64,
+        overflow_flags: counters.overflow_flags,
+    }
+    s.last_max_speed = std.f32.max(max_speed, jet_speed)
+    s.last_stats = stats.clone()
+    s.drop_time = time_s + plan.frame_dt
+    stats
+}
+
+// ---------------------------------------------------------------------------
+// Pressure projection and Morton sort encoders
+// ---------------------------------------------------------------------------
+
+priv fn ls_project(
+    s: GpuLiquidSolver,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    stage: u32,
+    dt: f32,
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if s.liquid.pressure_iters == 0u32 {
+        return
+    }
+    let tiles_len = (s.grid.tiles.bytes / 4u64).to_u32()
+    let sig_assemble = ctx.ensure_kernel("pressure_solve", "assemble_tiles")?
+    let ap = ls_pressure_words(ls_pressure_params(s, dt, stage), tiles_len)
+    let ab = ls_pressure_assemble_binds(s)
+    batch.dispatch(
+        mut ctx,
+        sig_assemble,
+        (s.tile_dims[0], s.tile_dims[1], s.tile_dims[2]),
+        ab,
+        move ap,
+    )?
+    if s.mgpcg is .Some(mg) {
+        let budget = s.liquid.pressure_iters
+        let iters = ba_fluid_gpu.min_u32(
+            ba_fluid_gpu.max_u32(ba_fluid_gpu.div_ceil_u32(budget, 4u32), 4u32),
+            budget,
+        )
+        let comps = s.collider_count > 0u32 || s.cpu_band || s.dynamic_solid is .Some(_)
+        let flags = MgpcgFlags {
+            reuse: stage == 1u32,
+            components: comps,
+        }
+        mg.encode(mut batch, mut ctx, iters, flags)?
+    } else {
+        let sig_size = ctx.ensure_kernel("pressure_solve", "size_tiles")?
+        let sb = ls_pressure_size_binds(s)
+        let empty: Vec<u32> = []
+        batch.dispatch(mut ctx, sig_size, (1u32, 1u32, 1u32), sb, move empty)?
+        let sig_solve = ctx.ensure_kernel("pressure_solve", "solve_tiles")?
+        let sweeps = s.liquid.pressure_iters / ls_local_iterations(s)
+        let it = 0u32
+        while it < sweeps {
+            let colour = 0u32
+            while colour < 2u32 {
+                let p = ls_pressure_words(ls_pressure_params(s, dt, colour), tiles_len)
+                let binds = ls_pressure_solve_binds(s)
+                batch.dispatch_indirect(
+                    mut ctx,
+                    sig_solve,
+                    s.grid.tile_args,
+                    colour.to_u64().saturating_mul(16u64),
+                    binds,
+                    move p,
+                )?
+                colour += 1u32
+            }
+            it += 1u32
+        }
+    }
+    let sig_grad = ctx.ensure_kernel("pressure_solve", "subtract_liquid_pressure_gradient")?
+    let gp = ls_pressure_words(ls_pressure_params(s, dt, stage), tiles_len)
+    let gb = ls_pressure_gradient_binds(s)
+    let faces = ba_fluid_gpu.dispatch_1d(s.face_cells_u64, LS_GRID_WORKGROUP_SIZE)?
+    batch.dispatch(mut ctx, sig_grad, faces, gb, move gp)?
+}
+
+priv fn ls_encode_sort(
+    s: GpuLiquidSolver,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    padded: u32,
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let count = s.particle_count
+    if count <= 1u32 || padded <= 1u32 {
+        return
+    }
+    let groups = ba_fluid_gpu.dispatch_1d(padded.to_u64(), LS_WORKGROUP_SIZE)?
+    let reorder_groups = ba_fluid_gpu.dispatch_1d(count.to_u64(), LS_WORKGROUP_SIZE)?
+    let keys = ba_fluid_gpu.GpuSortParams {
+        counts: [count, padded, 0u32, 0u32],
+        domain_min_inv_dx: [
+            s.domain.domain_min[0],
+            s.domain.domain_min[1],
+            s.domain.domain_min[2],
+            s.inv_dx,
+        ],
+        grid_dims: [s.dims[0], s.dims[1], s.dims[2], 0u32],
+    }
+    let sig_keys = ctx.ensure_kernel("morton_sort", "compute_morton_keys")?
+    let kb = ls_sort_binds(s)
+    let kw = ls_sort_words(keys)
+    batch.dispatch(mut ctx, sig_keys, groups, kb, move kw)?
+    let steps = ls_bitonic_steps(padded)
+    let sig_step = ctx.ensure_kernel("morton_sort", "bitonic_sort_step")?
+    let idx = 0u64
+    while idx < steps.len() {
+        let pair = steps[idx]
+        let sp = ba_fluid_gpu.GpuSortParams {
+            counts: [count, padded, pair.0, pair.1],
+            ..keys
+        }
+        let sb = ls_sort_binds(s)
+        let sw = ls_sort_words(sp)
+        batch.dispatch(mut ctx, sig_step, groups, sb, move sw)?
+        idx += 1u64
+    }
+    let sig_reorder = ctx.ensure_kernel("morton_sort", "reorder_particles")?
+    let rb = ls_sort_binds(s)
+    let rw = ls_sort_words(keys)
+    batch.dispatch(mut ctx, sig_reorder, reorder_groups, rb, move rw)?
+    let bytes = count.to_u64().saturating_mul(LS_PARTICLE_STRIDE)
+    if bytes > 0u64 {
+        batch.copy_buf(mut ctx, s.sort_scratch, 0u64, s.particles, 0u64, bytes)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-chunk substep encoding
+// ---------------------------------------------------------------------------
+
+priv fn ls_collider_band_flags(s: GpuLiquidSolver) -> u32 {
+    let f = 0u32
+    if s.cpu_band { f = f | 1u32 }
+    if !s.mesh_roots.is_empty() { f = f | 2u32 }
+    if s.dynamic_solid is .Some(_) { f = f | 4u32 }
+    f
+}
+
+priv fn ls_cluster_threads(s: GpuLiquidSolver) -> u64 {
+    let d0 = if s.dims[0] % 2u32 == 0u32 { s.dims[0] } else { s.dims[0] + 1u32 }
+    let d1 = if s.dims[1] % 2u32 == 0u32 { s.dims[1] } else { s.dims[1] + 1u32 }
+    let d2 = if s.dims[2] % 2u32 == 0u32 { s.dims[2] } else { s.dims[2] + 1u32 }
+    d0.to_u64().saturating_mul(d1.to_u64()).saturating_mul(d2.to_u64())
+}
+
+priv fn ls_encode_chunk(
+    mut s: GpuLiquidSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame_index: u32,
+    chunk_start: u32,
+    chunk_len: u32,
+    total_substeps: u32,
+    padded: u32,
+    counts: [u32],
+    time_s: f32,
+    dt: f32,
+    colliders: [ba_fluid_gpu.collider.Collider],
+    sweep: f32,
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let frame_dt = s.domain.frame_dt()
+    let end_frame = frame_index.saturating_add(1u32)
+    let stride = 128u64
+    let deform_list = std.mem.replace(mut s.deforming_meshes, Vec.new<LsDeformingMeshSlot>())
+    for entry in mut deform_list {
+        if entry.last_end_frame == .Some(end_frame) { continue }
+        let c = colliders[entry.collider_index]
+        let dm = c.deforming_mesh()
+        match dm {
+            .Some(mesh) => {
+                entry.bvh.refit_step(mesh, end_frame, frame_dt)
+                let entry_base = entry.base
+                let scratch = std.mem.replace(mut entry.scratch, Vec.new<ba_fluid_gpu.GpuColliderPrim>())
+                entry.bvh.pack_fluid_nodes(entry_base, mut scratch)
+                let words = Vec.with_capacity<u32>(scratch.len().saturating_mul(32u64))
+                for node in scratch {
+                    node.push_words(mut words)
+                }
+                ctx.write_range(s.collider_prims, entry_base.to_u64().saturating_mul(stride), words.view_of())?
+                entry.scratch = move scratch
+                entry.last_end_frame = .Some(end_frame)
+            }
+            .None => {}
+        }
+    }
+    s.deforming_meshes = move deform_list
+
+    let inv_dt = if std.f32.is_finite(frame_dt) && frame_dt > 0.0f32 { 1.0f32 / frame_dt } else { 0.0f32 }
+    let bases = Vec.with_capacity<u32>(chunk_len.to_u64())
+    if s.animated {
+        let anim_count = s.collider_count.to_u64().saturating_mul(chunk_len.to_u64())
+        if anim_count > s.collider_slab.to_u64() {
+            fail ba_fluid_gpu.err_config("animated collider substeps need $anim_count primitives, slab holds ${s.collider_slab}")
+        }
+        let prims = Vec.new<ba_fluid_gpu.GpuColliderPrim>()
+        let substep = 0u32
+        while substep < chunk_len {
+            let global = chunk_start + substep
+            let base = prims.len().to_u32()
+            bases.push(base)
+            let alpha = (global + 1u32).to_f32() / total_substeps.to_f32()
+            let end = frame_index.to_f64() + (global + 1u32).to_f64() / total_substeps.to_f64()
+            for c in colliders {
+                match c.primitive_at(end, frame_dt) {
+                    .Some(prim) => prims.push(prim)
+                    .None => {}
+                }
+            }
+            for (slot, root) in s.mesh_roots {
+                prims[base.to_u64().saturating_add(slot)].kind_flags[2] = root
+            }
+            for entry in s.deforming_meshes {
+                let idx = base.to_u64().saturating_add(entry.prim_slot)
+                prims[idx].p0[0] = alpha
+                prims[idx].p0[1] = inv_dt
+            }
+            ls_assign_ranges_at(s.charts.view_of(), mut prims, base.to_u64())
+            substep += 1u32
+        }
+        if !prims.is_empty() {
+            let words = Vec.with_capacity<u32>(prims.len().saturating_mul(32u64))
+            for prim in prims {
+                prim.push_words(mut words)
+            }
+            ctx.write_range(s.collider_prims, 0u64, words.view_of())?
+        }
+    } else {
+        let substep = 0u32
+        while substep < chunk_len {
+            bases.push(0u32)
+            substep += 1u32
+        }
+    }
+
+    let phases_u32 = if s.palette.mixed() { 1u32 } else { 0u32 }
+    let aeration_u32 = if s.whitewater_capacity > 0u32 { 1u32 } else { 0u32 }
+    let foam_nucleation = if s.liquid.uses_foam() { s.liquid.foam.nucleation_rate } else { 0.0f32 }
+    let carbonated_u32 = if foam_nucleation > 0.0f32 { 1u32 } else { 0u32 }
+    let shear_def = ba_fluid_gpu.config.AirShearConfig.default()
+    let air_rate = 0.0f32
+    let air_weber = shear_def.weber
+    let air_eject = shear_def.eject
+    match s.liquid.whitewater.air_shear {
+        .Some(sh) => {
+            if sh.rate > 0.0f32 {
+                air_rate = sh.rate
+                air_weber = sh.weber
+                air_eject = sh.eject
+            }
+        }
+        .None => {}
+    }
+    let has_mixing: bool = if s.palette.mixed() {
+        for r in s.palette.recipes {
+            if r.physics.mixing_rate > 0.0f32 { break true }
+        } else { false }
+    } else { false }
+    let dual: bool = if s.viscous is .Some(_) {
+        for r in s.palette.recipes {
+            let y = r.physics.yield_stress
+            let mu0 = match r.physics.carreau() {
+                .Some(c) => c.0
+                .None => r.physics.viscosity
+            }
+            if y > 0.0f32 || mu0 * dt > 0.01f32 * r.physics.rest_density * s.dx * s.dx {
+                break true
+            }
+        } else { false }
+    } else { false }
+    let particles_len_u32 = (s.particles.bytes / LS_PARTICLE_STRIDE).to_u32()
+    let grid_fixed_len_u32 = (s.grid.fixed.bytes / 4u64).to_u32()
+    let obs_sdf_len_u32 = (s.grid.obs_sdf.bytes / 16u64).to_u32()
+    let prims_len_u32 = (s.collider_prims.bytes / 128u64).to_u32()
+    let charts_len_u32 = (s.grid.wet_charts.bytes / 112u64).to_u32()
+    let prev_film_len_u32 = (s.grid.wet_state.bytes / 16u64).to_u32()
+    let pop_len_u32 = (s.grid.fixed.bytes / 4u64).to_u32()
+    let wet_split = ba_fluid_gpu.wetting.split(s.charts.view_of())
+    let band_flags = ls_collider_band_flags(s)
+    let cluster_threads = ls_cluster_threads(s)
+    let cluster_groups = ba_fluid_gpu.dispatch_1d(cluster_threads, LS_GRID_WORKGROUP_SIZE)?
+    let ww_groups = if s.whitewater_capacity > 0u32 {
+        ba_fluid_gpu.dispatch_1d(s.whitewater_capacity.to_u64(), LS_WORKGROUP_SIZE)?
+    } else {
+        (0u32, 0u32, 0u32)
+    }
+    let face_groups = ba_fluid_gpu.dispatch_1d(s.face_cells_u64, LS_GRID_WORKGROUP_SIZE)?
+    let face_lattice: (u32, u32, u32) = (
+        ba_fluid_gpu.div_ceil_u32(s.face_dims[0], LS_WORKGROUP_SIZE),
+        s.face_dims[1],
+        s.face_dims[2],
+    )
+    let collider_lattice: (u32, u32, u32) = (
+        ba_fluid_gpu.div_ceil_u32(s.dims[0], LS_WORKGROUP_SIZE),
+        s.dims[1],
+        s.dims[2],
+    )
+    let red_black: (u32, u32, u32) = (
+        ba_fluid_gpu.div_ceil_u32(s.face_dims[0], 128u32),
+        s.face_dims[1],
+        s.face_dims[2],
+    )
+    let seed_groups: (u32, u32, u32) = (
+        ba_fluid_gpu.div_ceil_u32(s.dims[0], LS_WORKGROUP_SIZE),
+        s.dims[1],
+        1u32,
+    )
+    let sort_now = s.padded_capacity > 1u32
+        && s.particle_count > 1u32
+        && frame_index % LS_SORT_INTERVAL_FRAMES == 0u32
+    let sort_step = if s.liquid.v6 && s.liquid.lip_inlet { total_substeps - 1u32 } else { 0u32 }
+    let sim_base = ls_sim_base_params(s, frame_index, time_s, dt)
+    let batch = ba_fluid_gpu.CmdBatch.new()
+    if chunk_start == 0u32 {
+        if s.band is .Some(b) {
+            batch.fill(mut ctx, b.stats, 0u32)?
+        }
+        if s.dynamic_solid is .Some(ds) {
+            batch.fill(mut ctx, ds.impact_accum, 0u32)?
+            batch.fill(mut ctx, ds.infil_mass, 0u32)?
+            batch.fill(mut ctx, ds.infil_heat, 0u32)?
+        }
+        batch.fill(mut ctx, s.counters, 0u32, 0u64, .Some(32u64))?
+    }
+    ls_timing_begin(mut s)
+    if s.timing is .Some(_) { ls_timing_stamp(mut s, "start") }
+
+    let substep = 0u32
+    while substep < chunk_len {
+        let global = chunk_start + substep
+        if global == 0u32 || s.animated {
+            match s.mesh_band_sdf {
+                .Some(b) => batch.copy_buf(mut ctx, b, 0u64, s.grid.obs_sdf, 0u64, b.bytes)?
+                .None => {}
+            }
+            match s.mesh_band_vel {
+                .Some(b) => batch.copy_buf(mut ctx, b, 0u64, s.grid.obs_vel, 0u64, b.bytes)?
+                .None => {}
+            }
+        }
+        let refresh_static = s.animated
+            || (global == 0u32 && (s.colliders_dirty || (s.dynamic_solid is .Some(_) && s.collider_count > 0u32)))
+        let base = bases[substep.to_u64()]
+        let active = counts[chunk_start.to_u64().saturating_add(substep.to_u64())]
+        let extra_time = time_s + dt * global.to_f32()
+        let lastbits = (if global + 1u32 == total_substeps { 1u32 << 16u32 } else { 0u32 })
+            | (ls_cluster_interval(s, global, total_substeps) << 17u32)
+        let exact_code = global | lastbits
+        let sim_exact = ls_sim_variant(sim_base, active, extra_time, exact_code)
+        let sim_red = ls_sim_variant(sim_base, active, extra_time, 0u32)
+        let sim_black = ls_sim_variant(sim_base, active, extra_time, 1u32)
+        let collider_params = ba_fluid_gpu.GpuColliderParams {
+            grid_dims: [s.dims[0], s.dims[1], s.dims[2], s.collider_count],
+            domain_min_dx: [
+                s.domain.domain_min[0],
+                s.domain.domain_min[1],
+                s.domain.domain_min[2],
+                s.dx,
+            ],
+            flags: [
+                band_flags,
+                base,
+                std.f32.to_bits(sweep / total_substeps.to_f32()),
+                wet_split,
+            ],
+        }
+        if refresh_static {
+            let sig = ctx.ensure_kernel("collider_sdf", "voxelize_colliders")?
+            let binds = ls_collider_binds(s)
+            let words = ls_collider_words(
+                collider_params,
+                sim_exact,
+                phases_u32,
+                aeration_u32,
+                prims_len_u32,
+                charts_len_u32,
+                prev_film_len_u32,
+            )
+            batch.dispatch(mut ctx, sig, collider_lattice, binds, move words)?
+        }
+        if s.dynamic_solid is .Some(_) && (global == 0u32 || s.animated) {
+            if s.dynamic_solid is .Some(ds) {
+                ds.encode_merge(mut batch, mut ctx)?
+            }
+        }
+        if s.timing is .Some(_) { ls_timing_stamp(mut s, "walls") }
+        let particle_groups = ba_fluid_gpu.dispatch_1d(active.to_u64(), LS_GRID_WORKGROUP_SIZE)?
+        if s.separation is .Some(sep) {
+            sep.encode(mut batch, mut ctx, sim_exact, active)?
+        }
+        if s.timing is .Some(_) { ls_timing_stamp(mut s, "separation") }
+        let sig_clear = ctx.ensure_kernel("liquid_p2g", "clear_grid")?
+        let clear_binds = ls_p2g_binds(s)
+        let clear_words = ls_p2g_words(
+            sim_exact,
+            phases_u32,
+            particles_len_u32,
+            grid_fixed_len_u32,
+            obs_sdf_len_u32,
+        )
+        batch.dispatch(mut ctx, sig_clear, face_groups, clear_binds, move clear_words)?
+        let sig_p2g = ctx.ensure_kernel("liquid_p2g", "p2g_scatter")?
+        let p2g_binds = ls_p2g_binds(s)
+        let p2g_words = ls_p2g_words(
+            sim_exact,
+            phases_u32,
+            particles_len_u32,
+            grid_fixed_len_u32,
+            obs_sdf_len_u32,
+        )
+        batch.dispatch(mut ctx, sig_p2g, particle_groups, p2g_binds, move p2g_words)?
+        if s.band is .Some(b) {
+            b.couple(mut batch, mut ctx)?
+        }
+        if s.timing is .Some(_) { ls_timing_stamp(mut s, "p2g") }
+        let sig_norm = ctx.ensure_kernel("liquid_grid_update", "grid_normalize_and_forces")?
+        let grid_binds = ls_grid_binds(s)
+        let norm_words = ls_grid_update_words(sim_exact, phases_u32)
+        batch.dispatch(mut ctx, sig_norm, face_lattice, grid_binds, move norm_words)?
+        if s.dynamic_solid is .Some(ds) {
+            ds.encode_drag(mut batch, mut ctx)?
+        }
+        if s.palette.mixed() {
+            if s.viscous is .None && s.liquid.viscosity_iters > 0u32 {
+                let sig_fs = ctx.ensure_kernel("liquid_grid_update", "freeze_stress")?
+                let b1 = ls_grid_binds(s)
+                let w1 = ls_grid_update_words(sim_exact, phases_u32)
+                batch.dispatch(mut ctx, sig_fs, face_lattice, b1, move w1)?
+                let sig_ff = ctx.ensure_kernel("liquid_grid_update", "freeze_faces")?
+                let b2 = ls_grid_binds(s)
+                let w2 = ls_grid_update_words(sim_exact, phases_u32)
+                batch.dispatch(mut ctx, sig_ff, face_lattice, b2, move w2)?
+            }
+            if global == 0u32
+                && !s.pressure_initialized
+                && s.last_max_speed < 1.0e-5f32
+                && s.liquid.pressure_iters > 0u32
+                && s.domain.gravity[2] < 0.0f32
+            {
+                let sig_sh = ctx.ensure_kernel("liquid_grid_update", "seed_head")?
+                let b3 = ls_grid_binds(s)
+                let w3 = ls_grid_update_words(sim_exact, phases_u32)
+                batch.dispatch(mut ctx, sig_sh, seed_groups, b3, move w3)?
+            }
+        }
+        if s.timing is .Some(_) { ls_timing_stamp(mut s, "normalize") }
+        if s.viscous is .Some(visc) {
+            if dual {
+                ls_project(s, mut batch, mut ctx, 0u32, dt)?
+            }
+            visc.encode_sim(mut batch, mut ctx, sim_exact)?
+        } else {
+            let vi = 0u32
+            while vi < s.liquid.viscosity_iters {
+                let sig_v = ctx.ensure_kernel("liquid_grid_update", "grid_viscosity_rb")?
+                let vb1 = ls_grid_binds(s)
+                let vw1 = ls_grid_update_words(sim_red, phases_u32)
+                batch.dispatch(mut ctx, sig_v, red_black, vb1, move vw1)?
+                let vb2 = ls_grid_binds(s)
+                let vw2 = ls_grid_update_words(sim_black, phases_u32)
+                batch.dispatch(mut ctx, sig_v, red_black, vb2, move vw2)?
+                vi += 1u32
+            }
+        }
+        if s.timing is .Some(_) { ls_timing_stamp(mut s, "stress") }
+        ls_project(s, mut batch, mut ctx, if dual { 1u32 } else { 0u32 }, dt)?
+        if s.band is .Some(b) {
+            b.advect(mut batch, mut ctx, global + 1u32 == total_substeps)?
+        }
+        let sig_g2p = ctx.ensure_kernel("liquid_g2p", "g2p_advect")?
+        let g2p_bind = ls_g2p_binds(s)
+        let g2p_w = ls_g2p_words(
+            sim_exact,
+            phases_u32,
+            aeration_u32,
+            foam_nucleation,
+            air_rate,
+            air_weber,
+            particles_len_u32,
+        )
+        batch.dispatch(mut ctx, sig_g2p, particle_groups, g2p_bind, move g2p_w)?
+        if has_mixing {
+            let sig_ex = ctx.ensure_kernel("liquid_g2p", "exchange_pairs")?
+            let ex_bind = ls_g2p_binds(s)
+            let ex_groups = ba_fluid_gpu.dispatch_1d(s.cells_u64, LS_GRID_WORKGROUP_SIZE)?
+            let ex_w = ls_g2p_words(
+                sim_exact,
+                phases_u32,
+                aeration_u32,
+                foam_nucleation,
+                air_rate,
+                air_weber,
+                particles_len_u32,
+            )
+            batch.dispatch(mut ctx, sig_ex, ex_groups, ex_bind, move ex_w)?
+        }
+        if s.timing is .Some(_) { ls_timing_stamp(mut s, "g2p") }
+        if s.whitewater_capacity > 0u32 {
+            let interval = ls_cluster_interval(s, global, total_substeps)
+            if s.cellular is .None && interval != 0u32 {
+                let sig_cc = ctx.ensure_kernel("whitewater", "clear_clusters")?
+                let ccb = ls_whitewater_binds(s)
+                let ccw = ls_whitewater_words(sim_exact, carbonated_u32, air_eject, pop_len_u32)
+                batch.dispatch(mut ctx, sig_cc, cluster_groups, ccb, move ccw)?
+                let sig_dc = ctx.ensure_kernel("whitewater", "deposit_clusters")?
+                let dcb = ls_whitewater_binds(s)
+                let dcw = ls_whitewater_words(sim_exact, carbonated_u32, air_eject, pop_len_u32)
+                batch.dispatch(mut ctx, sig_dc, ww_groups, dcb, move dcw)?
+            }
+            let sig_ww = ctx.ensure_kernel("whitewater", "step_whitewater")?
+            let wwb = ls_whitewater_binds(s)
+            let www = ls_whitewater_words(sim_exact, carbonated_u32, air_eject, pop_len_u32)
+            batch.dispatch(mut ctx, sig_ww, ww_groups, wwb, move www)?
+            if s.cellular is .Some(cel) && interval != 0u32 {
+                cel.encode(mut batch, mut ctx, sim_exact)?
+            }
+            let sig_sp = ctx.ensure_kernel("whitewater", "spawn_whitewater")?
+            let spb = ls_whitewater_binds(s)
+            let spw = ls_whitewater_words(sim_exact, carbonated_u32, air_eject, pop_len_u32)
+            batch.dispatch(mut ctx, sig_sp, ww_groups, spb, move spw)?
+        }
+        let max_drift = ba_fluid_gpu.max_u32(s.particle_count, s.whitewater_capacity)
+        if s.whitewater_capacity != 0u32
+            || s.palette.mixed()
+            || s.collider_count != 0u32
+            || s.cpu_band
+            || s.dynamic_solid is .Some(_)
+        {
+            let sig_adv = ctx.ensure_kernel("collider_sdf", "advect_particles")?
+            let adv_groups = ba_fluid_gpu.dispatch_1d(max_drift.to_u64(), LS_GRID_WORKGROUP_SIZE)?
+            let adv_bind = ls_collider_binds(s)
+            let adv_w = ls_collider_words(
+                collider_params,
+                sim_exact,
+                phases_u32,
+                aeration_u32,
+                prims_len_u32,
+                charts_len_u32,
+                prev_film_len_u32,
+            )
+            batch.dispatch(mut ctx, sig_adv, adv_groups, adv_bind, move adv_w)?
+        }
+        if !s.mesh_roots.is_empty() {
+            let sig_mc = ctx.ensure_kernel("collider_sdf", "mesh_contacts")?
+            let mc_base = ba_fluid_gpu.dispatch_1d(max_drift.to_u64(), LS_GRID_WORKGROUP_SIZE)?
+            if mc_base.2 > 1u32 {
+                fail ba_fluid_gpu.err_overflow("mesh_contacts dispatch", max_drift.to_u64(), 65535u64 * 65535u64 * 128u64)
+            }
+            let mc_groups: (u32, u32, u32) = (
+                mc_base.0,
+                mc_base.1,
+                if s.whitewater_capacity > 0u32 { 2u32 } else { 1u32 },
+            )
+            let mc_bind = ls_collider_binds(s)
+            let mc_w = ls_collider_words(
+                collider_params,
+                sim_exact,
+                phases_u32,
+                aeration_u32,
+                prims_len_u32,
+                charts_len_u32,
+                prev_film_len_u32,
+            )
+            batch.dispatch(mut ctx, sig_mc, mc_groups, mc_bind, move mc_w)?
+        }
+        if s.dynamic_solid is .Some(ds) {
+            ds.encode_absorb(mut batch, mut ctx, active)?
+        }
+        if global + 1u32 == total_substeps && s.liquid.uses_foam() && s.whitewater_capacity > 0u32 {
+            let sig_hc = ctx.ensure_kernel("whitewater", "clear_history")?
+            let hcb = ls_whitewater_binds(s)
+            let hcw = ls_whitewater_words(sim_exact, carbonated_u32, air_eject, pop_len_u32)
+            batch.dispatch(mut ctx, sig_hc, cluster_groups, hcb, move hcw)?
+            let sig_sh2 = ctx.ensure_kernel("whitewater", "splat_history")?
+            let shb = ls_whitewater_binds(s)
+            let shw = ls_whitewater_words(sim_exact, carbonated_u32, air_eject, pop_len_u32)
+            batch.dispatch(mut ctx, sig_sh2, ww_groups, shb, move shw)?
+            let sig_gh = ctx.ensure_kernel("whitewater", "gather_history")?
+            let ghb = ls_whitewater_binds(s)
+            let ghw = ls_whitewater_words(sim_exact, carbonated_u32, air_eject, pop_len_u32)
+            batch.dispatch(mut ctx, sig_gh, ww_groups, ghb, move ghw)?
+        }
+        if s.timing is .Some(_) { ls_timing_stamp(mut s, "drift_secondary") }
+        if sort_now && global == sort_step {
+            ls_encode_sort(s, mut batch, mut ctx, padded)?
+        }
+        substep += 1u32
+    }
+    if s.band is .Some(b) {
+        b.rebalance(mut batch, mut ctx, s.particle_count)?
+    }
+    if !s.charts.is_empty() {
+        let cells = s.grid.wet_state.bytes / 16u64
+        let wgroups = ba_fluid_gpu.dispatch_1d(ba_fluid_gpu.max_u64(cells, 1u64), 128u32)?
+        let sig_w = ctx.ensure_kernel("collider_sdf", "advance_wetting")?
+        let wb = ls_wetting_binds(s)
+        let end_cp = ba_fluid_gpu.GpuColliderParams {
+            grid_dims: [s.dims[0], s.dims[1], s.dims[2], s.collider_count],
+            domain_min_dx: [
+                s.domain.domain_min[0],
+                s.domain.domain_min[1],
+                s.domain.domain_min[2],
+                s.dx,
+            ],
+            flags: [band_flags, 0u32, 0u32, wet_split],
+        }
+        let end_sim = ls_sim_variant(sim_base, s.particle_count, time_s, 0u32)
+        let wwords = ls_collider_words(
+            end_cp,
+            end_sim,
+            phases_u32,
+            aeration_u32,
+            prims_len_u32,
+            charts_len_u32,
+            prev_film_len_u32,
+        )
+        batch.dispatch(mut ctx, sig_w, wgroups, wb, move wwords)?
+    }
+    if s.timing is .Some(_) { ls_timing_stamp(mut s, "finish") }
+    if s.band is .Some(b) {
+        batch.copy_buf(mut ctx, b.stats, 0u64, s.counters, 32u64, BAND_STATS_BYTES)?
+    }
+    if !s.charts.is_empty() {
+        batch.copy_buf(mut ctx, s.grid.wet_next, 0u64, s.grid.wet_state, 0u64, s.grid.wet_state.bytes)?
+    }
+    batch.flush(mut ctx)?
+}

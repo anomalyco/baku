@@ -1,0 +1,56 @@
+// CONTRACT: atlas
+// WGSL source: crates/ba-fluid-gpu/src/interop/atlas.wgsl
+// Entry points:
+//   main: workgroup_size (128, 1, 1), param_words = 4
+//   pr_params layout (4 words):
+//     word 0: sample_count = arrayLength(&samples)  (u32, element count of vec4f samples)
+//     word 1: rgba_count   = arrayLength(&rgba)     (u32, element count of vec4f rgba)
+//     word 2: _pad
+//     word 3: _pad
+//   Buffer slots (main):
+//     ro_f(0) = samples (pure f32 vec4 storage, word-addressed; slot SLOT_SAMPLES = 0)
+//     rw_f(0) = rgba    (pure f32 vec4 storage, word-addressed; slot SLOT_RGBA = 0)
+//   Dispatch: 1D, count = rgba_count, wg_x = 128, using kc.flat_id(128u32) (wrapped 1D dispatch).
+//   Math: n = rgba_count; if id.x >= n return; mask = clamp(samples[sample_count - n + id.x].w, 0, 1);
+//         rgba[id.x] = vec4f(mask, mask, mask, 1).
+
+namespace ba_fluid_gpu.k.atlas
+
+pub const PARAM_WORDS: u32 = 4u32
+pub const SLOT_SAMPLES: u32 = 0u32
+pub const SLOT_RGBA: u32 = 0u32
+
+pub fn kernel_names() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("main")
+    move out
+}
+
+pub fn main_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let idx = ba_fluid_gpu.kc.flat_id(128u32)
+        let n = ba_fluid_gpu.kc.pu(1u32)
+        graphics.shaders.begin_if(idx.ge(n))
+        graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        let sample_count = ba_fluid_gpu.kc.pu(0u32)
+        let src_idx = sample_count.sub(n).add(idx)
+        let src_word = src_idx.shl(ba_fluid_gpu.kc.u(2u32)).add(ba_fluid_gpu.kc.u(3u32))
+        let raw_mask = graphics.shaders.load_at(SLOT_SAMPLES, src_word)
+        let mask = raw_mask.clamp(ba_fluid_gpu.kc.f(0.0f32), ba_fluid_gpu.kc.f(1.0f32))
+        let rgba = graphics.shaders.rw_buffer_f32(SLOT_RGBA)
+        let dst_base = idx.shl(ba_fluid_gpu.kc.u(2u32))
+        rgba.store(dst_base, mask)
+        rgba.store(dst_base.add(ba_fluid_gpu.kc.u(1u32)), mask)
+        rgba.store(dst_base.add(ba_fluid_gpu.kc.u(2u32)), mask)
+        rgba.store(dst_base.add(ba_fluid_gpu.kc.u(3u32)), ba_fluid_gpu.kc.f(1.0f32))
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "atlas.main")?
+    }
+}
+
+pub fn build(name: str) -> Option<ba_fluid_gpu.KernelSpec> fails { ba_fluid_gpu.FluidError } {
+    if name == "main" {
+        return .Some(ba_fluid_gpu.KernelSpec { group: "atlas", name: "main", param_words: PARAM_WORDS, program: main_program()? })
+    }
+    .None
+}

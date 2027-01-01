@@ -1,0 +1,2626 @@
+namespace ba_fluid_gpu.tests
+
+// Codec v2 tests: pure-Blood BFLD/BSAT/BNST v2 binary caches, 48 B BallisticDroplet
+// BFLD v2 flags 13..22, meshopt index codec, OpenVDB 224 writer, and Rust-oracle
+// golden differential parity.
+
+// ---------------------------------------------------------------------------
+// Generic helpers
+// ---------------------------------------------------------------------------
+
+priv fn cv2_bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cv2_hex_nibble(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 {
+        return c - 48u8
+    }
+    if c >= 97u8 && c <= 102u8 {
+        return c - 87u8
+    }
+    if c >= 65u8 && c <= 70u8 {
+        return c - 55u8
+    }
+    0u8
+}
+
+priv fn cv2_hex_decode(s: str) -> Vec<u8> {
+    let chars = std.bytes.of_str(s)
+    let count = chars.len() / 2u64
+    let out = Vec.with_capacity<u8>(count)
+    let i = 0u64
+    while i < count {
+        let hi = cv2_hex_nibble(chars[i * 2u64])
+        let lo = cv2_hex_nibble(chars[i * 2u64 + 1u64])
+        out.push(((hi.to_u32() << 4u32) | lo.to_u32()).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn cv2_u32_seq_equal(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cv2_cyclic_tri_equal(original: [u32], decoded: [u32]) -> bool {
+    if original.len() != decoded.len() || original.len() % 3u64 != 0u64 {
+        return false
+    }
+    let t = 0u64
+    while t < original.len() / 3u64 {
+        let base = t * 3u64
+        let a0 = original[base]
+        let a1 = original[base + 1u64]
+        let a2 = original[base + 2u64]
+        let b0 = decoded[base]
+        let b1 = decoded[base + 1u64]
+        let b2 = decoded[base + 2u64]
+        let same = (a0 == b0 && a1 == b1 && a2 == b2)
+            || (a0 == b1 && a1 == b2 && a2 == b0)
+            || (a0 == b2 && a1 == b0 && a2 == b1)
+        if !same {
+            return false
+        }
+        t += 1u64
+    }
+    true
+}
+
+priv fn cv2_assert_bits3(values: [f32; 3], b0: u32, b1: u32, b2: u32) {
+    assert std.f32.to_bits(values[0]) == b0
+    assert std.f32.to_bits(values[1]) == b1
+    assert std.f32.to_bits(values[2]) == b2
+}
+
+priv fn cv2_assert_bits4(values: [f32; 4], b0: u32, b1: u32, b2: u32, b3: u32) {
+    assert std.f32.to_bits(values[0]) == b0
+    assert std.f32.to_bits(values[1]) == b1
+    assert std.f32.to_bits(values[2]) == b2
+    assert std.f32.to_bits(values[3]) == b3
+}
+
+priv fn cv2_assert_col4(values: [f32], b0: u32, b1: u32, b2: u32, b3: u32) {
+    assert values.len() == 4u64
+    assert std.f32.to_bits(values[0]) == b0
+    assert std.f32.to_bits(values[1]) == b1
+    assert std.f32.to_bits(values[2]) == b2
+    assert std.f32.to_bits(values[3]) == b3
+}
+
+priv fn cv2_first_diff(a: [u8], b: [u8]) -> u64 {
+    let n = ba_fluid_gpu.min_u64(a.len(), b.len())
+    let i = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// meshopt index codec vectors and optimizer helpers
+// ---------------------------------------------------------------------------
+
+priv fn cv2_meshopt_grid_indices() -> Vec<u32> {
+    // 26 x 11 vertices (286) -> 25 * 10 * 2 = 500 triangles.
+    let out = Vec.with_capacity<u32>(1500u64)
+    let j = 0u32
+    while j < 10u32 {
+        let i = 0u32
+        while i < 25u32 {
+            let v0 = j * 26u32 + i
+            let v1 = v0 + 1u32
+            let v2 = v0 + 26u32
+            let v3 = v2 + 1u32
+            out.push(v0)
+            out.push(v1)
+            out.push(v2)
+            out.push(v1)
+            out.push(v3)
+            out.push(v2)
+            i += 1u32
+        }
+        j += 1u32
+    }
+    move out
+}
+
+priv fn cv2_triangle_key(a: u32, b: u32, c: u32) -> u64 {
+    (a.to_u64() << 20u64) | (b.to_u64() << 40u64) | c.to_u64()
+}
+
+priv fn cv2_triangle_multiset_equal(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() || a.len() % 3u64 != 0u64 {
+        return false
+    }
+    let count = a.len() / 3u64
+    let ka = Vec.with_capacity<u64>(count)
+    let kb = Vec.with_capacity<u64>(count)
+    let i = 0u64
+    while i < count {
+        let base = i * 3u64
+        ka.push(cv2_triangle_key(a[base], a[base + 1u64], a[base + 2u64]))
+        kb.push(cv2_triangle_key(b[base], b[base + 1u64], b[base + 2u64]))
+        i += 1u64
+    }
+    ka.sort()
+    kb.sort()
+    let k = 0u64
+    while k < count {
+        if ka[k] != kb[k] {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+priv fn cv2_sim_cache_misses(indices: [u32], cache_size: u64) -> u64 {
+    let cache = Vec.filled<u32>(16u64, 4294967295u32)
+    let misses = 0u64
+    let i = 0u64
+    while i < indices.len() {
+        let idx = indices[i]
+        let found = false
+        let pos = 0u64
+        let c = 0u64
+        while c < cache_size {
+            if cache[c] == idx {
+                found = true
+                pos = c
+                c = cache_size
+            } else {
+                c += 1u64
+            }
+        }
+        if found {
+            let p = pos
+            while p > 0u64 {
+                cache[p] = cache[p - 1u64]
+                p -= 1u64
+            }
+            cache[0] = idx
+        } else {
+            misses += 1u64
+            let p2 = cache_size
+            while p2 > 1u64 {
+                cache[p2 - 1u64] = cache[p2 - 2u64]
+                p2 -= 1u64
+            }
+            cache[0] = idx
+        }
+        i += 1u64
+    }
+    misses
+}
+
+priv fn cv2_scrambled_grid_indices() -> Vec<u32> {
+    let base = cv2_meshopt_grid_indices()
+    let tri_count = base.len() / 3u64
+    let out = Vec.with_capacity<u32>(base.len())
+    let i = 0u64
+    while i < tri_count {
+        let t = (i * 197u64 + 13u64) % tri_count
+        let base_idx = t * 3u64
+        out.push(base[base_idx])
+        out.push(base[base_idx + 1u64])
+        out.push(base[base_idx + 2u64])
+        i += 1u64
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic grids, droplets and frames
+// ---------------------------------------------------------------------------
+
+priv fn cv2_grid_mesh() -> ba_fluid_gpu.FluidMesh {
+    let positions = Vec.with_capacity<[f32; 3]>(256u64)
+    let velocities = Vec.with_capacity<[f32; 3]>(256u64)
+    let j = 0u32
+    while j < 16u32 {
+        let i = 0u32
+        while i < 16u32 {
+            let x = i.to_f32() / 16.0f32
+            let y = j.to_f32() / 16.0f32
+            positions.push([x, y, 0.0f32])
+            velocities.push([
+                0.5f32 + 0.0625f32 * i.to_f32(),
+                -0.25f32 + 0.03125f32 * j.to_f32(),
+                0.0f32,
+            ])
+            i += 1u32
+        }
+        j += 1u32
+    }
+    let indices = Vec.with_capacity<u32>(1350u64)
+    let jj = 0u32
+    while jj < 15u32 {
+        let ii = 0u32
+        while ii < 15u32 {
+            let v0 = jj * 16u32 + ii
+            let v1 = v0 + 1u32
+            let v2 = v0 + 16u32
+            let v3 = v2 + 1u32
+            indices.push(v0)
+            indices.push(v1)
+            indices.push(v2)
+            indices.push(v1)
+            indices.push(v3)
+            indices.push(v2)
+            ii += 1u32
+        }
+        jj += 1u32
+    }
+    let normals = ba_fluid_gpu.mesh_ops.compute_normals_with_fallback(
+        positions.view_of(),
+        indices.view_of(),
+        [0.0f32, 0.0f32, 1.0f32],
+    )
+    ba_fluid_gpu.FluidMesh {
+        positions: move positions,
+        normals: move normals,
+        velocities: move velocities,
+        indices: move indices,
+    }
+}
+
+priv fn cv2_mesh_bits_equal(a: ba_fluid_gpu.FluidMesh, b: ba_fluid_gpu.FluidMesh) -> bool {
+    if a.positions.len() != b.positions.len()
+        || a.normals.len() != b.normals.len()
+        || a.velocities.len() != b.velocities.len()
+        || a.indices.len() != b.indices.len()
+    {
+        return false
+    }
+    let i = 0u64
+    while i < a.positions.len() {
+        let axis = 0u64
+        while axis < 3u64 {
+            if std.f32.to_bits(a.positions[i][axis]) != std.f32.to_bits(b.positions[i][axis]) {
+                return false
+            }
+            if std.f32.to_bits(a.normals[i][axis]) != std.f32.to_bits(b.normals[i][axis]) {
+                return false
+            }
+            if std.f32.to_bits(a.velocities[i][axis]) != std.f32.to_bits(b.velocities[i][axis]) {
+                return false
+            }
+            axis += 1u64
+        }
+        i += 1u64
+    }
+    let k = 0u64
+    while k < a.indices.len() {
+        if a.indices[k] != b.indices[k] {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+priv fn cv2_mesh_vl_equal(decoded: ba_fluid_gpu.FluidMesh, expected: ba_fluid_gpu.FluidMesh) -> bool {
+    if decoded.positions.len() != expected.positions.len()
+        || decoded.normals.len() != expected.normals.len()
+        || decoded.velocities.len() != expected.velocities.len()
+        || decoded.indices.len() != expected.indices.len()
+    {
+        return false
+    }
+    let i = 0u64
+    while i < decoded.positions.len() {
+        let axis = 0u64
+        while axis < 3u64 {
+            if std.f32.to_bits(decoded.positions[i][axis]) != std.f32.to_bits(expected.positions[i][axis]) {
+                return false
+            }
+            if std.f32.to_bits(decoded.normals[i][axis]) != std.f32.to_bits(expected.normals[i][axis]) {
+                return false
+            }
+            if std.f32.to_bits(decoded.velocities[i][axis]) != std.f32.to_bits(expected.velocities[i][axis]) {
+                return false
+            }
+            axis += 1u64
+        }
+        i += 1u64
+    }
+    cv2_cyclic_tri_equal(expected.indices.view_of(), decoded.indices.view_of())
+}
+
+priv fn cv2_droplet_bits_equal(
+    a: ba_fluid_gpu.droplet_physics.BallisticDroplet,
+    b: ba_fluid_gpu.droplet_physics.BallisticDroplet,
+) -> bool {
+    let i = 0u64
+    while i < 3u64 {
+        if std.f32.to_bits(a.centre[i]) != std.f32.to_bits(b.centre[i]) {
+            return false
+        }
+        if std.f32.to_bits(a.velocity[i]) != std.f32.to_bits(b.velocity[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    if std.f32.to_bits(a.r_eq) != std.f32.to_bits(b.r_eq) {
+        return false
+    }
+    if a.orientation != b.orientation || a.stretch_qx != b.stretch_qx || a.stretch_qy != b.stretch_qy {
+        return false
+    }
+    if a.archetype_id != b.archetype_id || a.flags != b.flags || a.osc_phase != b.osc_phase {
+        return false
+    }
+    if a.osc_amp_f16 != b.osc_amp_f16 || a.age_f16 != b.age_f16 || a.id != b.id {
+        return false
+    }
+    true
+}
+
+priv fn cv2_make_droplets(count: u64) -> Vec<ba_fluid_gpu.droplet_physics.BallisticDroplet> {
+    let out = Vec.with_capacity<ba_fluid_gpu.droplet_physics.BallisticDroplet>(count)
+    let amp_arr: [u16; 4] = [0u16, 0x3400u16, 0x3800u16, 0x3c00u16]
+    let age_arr: [u16; 4] = [0u16, 0x3400u16, 0x3c00u16, 0x4000u16]
+    let i = 0u64
+    while i < count {
+        let tm = (i % 16u64).to_f32()
+        let r = 0.0005f32 + 0.00005f32 * tm + 0.0001f32 * (i % 7u64).to_f32()
+        let x = 0.01f32 * (i % 50u64).to_f32() + 0.0001f32 * tm
+        let y = 0.02f32 * ((i / 50u64) % 10u64).to_f32() - 0.05f32
+        let z = 0.015f32 * ((i / 500u64) % 8u64).to_f32() + 0.001f32 * tm
+        let vx = 0.25f32 * ((i % 9u64).to_f32() - 4.0f32)
+        let vy = -1.5f32 + 0.125f32 * ((i % 13u64).to_f32())
+        let vz = 2.0f32 - 0.0625f32 * ((i % 17u64).to_f32())
+        let qx = (i % 9u64).to_i32().to_i16() * 64i16 - 256i16
+        let qy = ((i / 9u64) % 9u64).to_i32().to_i16() * 64i16 - 256i16
+        let q = ba_fluid_gpu.q_normalize([
+            0.1f32 * (i % 5u64).to_f32(),
+            -0.2f32,
+            0.3f32,
+            1.0f32,
+        ])
+        let orientation = ba_fluid_gpu.droplet_physics.pack_quat_smallest3(q)
+        let id = 10000u32 + ((i * 37u64) % 250u64).to_u32()
+        out.push(ba_fluid_gpu.droplet_physics.BallisticDroplet {
+            centre: [x, y, z],
+            velocity: [vx, vy, vz],
+            r_eq: r,
+            orientation: orientation,
+            stretch_qx: qx,
+            stretch_qy: qy,
+            archetype_id: (i % 16u64).to_u8(),
+            flags: (i % 32u64).to_u8(),
+            osc_phase: ((i * 257u64) % 65536u64).to_u16(),
+            osc_amp_f16: amp_arr[i % 4u64],
+            age_f16: age_arr[i % 4u64],
+            id: id,
+        })
+        i += 1u64
+    }
+    move out
+}
+
+priv fn cv2_make_smooth_droplets(count: u64) -> Vec<ba_fluid_gpu.droplet_physics.BallisticDroplet> {
+    // Realistic high-entropy polydisperse splash plume (Philox-driven Villermaux radii,
+    // full 3D orientations, Q10 oblate/triaxial stretches, all 16 archetypes, phases, amps, ages).
+    let rng = ba_fluid_gpu.droplet_physics.PhiloxRng.new(7u32, 1u32, 0u32, 0xCAFEBABE12345678u64)
+    let out = Vec.with_capacity<ba_fluid_gpu.droplet_physics.BallisticDroplet>(count)
+    let i = 0u64
+    while i < count {
+        let t = i.to_f64() / count.to_f64()
+        let x = (t * 2.0f64 + (rng.next_f64_open() - 0.5f64) * 0.15f64).to_f32()
+        let y = ((rng.next_f64_open() - 0.5f64) * 0.4f64).to_f32()
+        let z = (0.5f64 + t * 0.8f64 + (rng.next_f64_open() - 0.5f64) * 0.2f64).to_f32()
+        let vx = (4.0f64 + (rng.next_f64_open() - 0.5f64) * 3.0f64).to_f32()
+        let vy = ((rng.next_f64_open() - 0.5f64) * 2.0f64).to_f32()
+        let vz = (2.0f64 - 5.0f64 * t + (rng.next_f64_open() - 0.5f64) * 1.5f64).to_f32()
+        let g = ba_fluid_gpu.droplet_physics.sample_gamma(mut rng, 5.0f64) / 5.0f64
+        let r = std.f32.max(0.00005f32, (0.0015f64 * g).to_f32())
+        let q = ba_fluid_gpu.droplet_physics.quat_from_z_to_dir([vx, vy, vz], ba_fluid_gpu.q_identity())
+        let sx = (0.85f64 + rng.next_f64_open() * 0.35f64).to_f32()
+        let sy = (0.85f64 + rng.next_f64_open() * 0.35f64).to_f32()
+        let (qx, qy) = ba_fluid_gpu.droplet_physics.try_pack_stretch_q10(sx, sy) ?? (0i16, 0i16)
+        let arch = (rng.next_u32() % 16u32).to_u8()
+        let fl = if (i % 3u64) == 0u64 { ba_fluid_gpu.droplet_physics.DROP_FLAG_FRAGMENT } else { 0u8 }
+        let phase = (rng.next_u32() & 0xffffu32).to_u16()
+        let amp = std.f16.to_bits(std.f32.to_f16((rng.next_f64_open() * 0.25f64).to_f32()))
+        let age = std.f16.to_bits(std.f32.to_f16((0.02f64 + t * 0.5f64).to_f32()))
+        out.push(ba_fluid_gpu.droplet_physics.BallisticDroplet {
+            centre: [x, y, z],
+            velocity: [vx, vy, vz],
+            r_eq: r,
+            orientation: ba_fluid_gpu.droplet_physics.pack_quat_smallest3(q),
+            stretch_qx: qx,
+            stretch_qy: qy,
+            archetype_id: arch,
+            flags: fl,
+            osc_phase: phase,
+            osc_amp_f16: amp,
+            age_f16: age,
+            id: i.to_u32(),
+        })
+        i += 1u64
+    }
+    move out
+}
+
+priv fn cv2_print_bpd_fail(message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("BFLD_V2_DROPLETS_1000_FAIL: $message")
+}
+
+priv fn cv2_print_bpd(bytes_len: u64, bytes_per_drop: f64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("BFLD_V2_DROPLETS_1000 bytes=$bytes_len bytes_per_drop=$bytes_per_drop")
+}
+
+priv fn cv2_bfld_v2_opts(visually_lossless: bool) -> ba_fluid_gpu.export.BfluidWriteOptions {
+    let opts = ba_fluid_gpu.export.BfluidWriteOptions.default()
+    if visually_lossless {
+        opts.compression = ba_fluid_gpu.config.CacheCompression.VisuallyLossless
+    } else {
+        opts.compression = ba_fluid_gpu.config.CacheCompression.Lossless
+    }
+    move opts
+}
+
+priv fn cv2_parts_with_droplets(
+    frame: u32,
+    drops: Vec<ba_fluid_gpu.droplet_physics.BallisticDroplet>,
+) -> ba_fluid_gpu.export.BfluidParts {
+    let owned = Vec.with_capacity<ba_fluid_gpu.droplet_physics.BallisticDroplet>(drops.len())
+    for d in drops {
+        owned.push(d)
+    }
+    let parts = ba_fluid_gpu.export.BfluidParts.default()
+    parts.frame = frame
+    parts.droplets = move owned
+    move parts
+}
+
+priv fn cv2_write_parts_bytes(
+    parts: ba_fluid_gpu.export.BfluidParts,
+    opts: ba_fluid_gpu.export.BfluidWriteOptions,
+) -> Vec<u8> fails { ba_fluid_gpu.FluidError } {
+    let (bytes, _perm) = ba_fluid_gpu.export.write_bfluid_parts_bytes_with_perm(parts, opts)?
+    bytes
+}
+
+priv fn cv2_resigned_bfluid_flags(bytes: [u8], new_flags: u32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(bytes.len())
+    for b in bytes {
+        out.push(b)
+    }
+    out[28u64] = (new_flags & 255u32).to_u8()
+    out[29u64] = ((new_flags >> 8u32) & 255u32).to_u8()
+    out[30u64] = ((new_flags >> 16u32) & 255u32).to_u8()
+    out[31u64] = ((new_flags >> 24u32) & 255u32).to_u8()
+    let computed = ba_fluid_gpu.codec.checksum_split(
+        out.view_of()[0u64..64u64],
+        out.view_of()[96u64..out.len()],
+    )
+    let i = 0u64
+    while i < 32u64 {
+        out[64u64 + i] = computed[i]
+        i += 1u64
+    }
+    move out
+}
+
+priv fn cv2_resign_bfluid_checksum(mut bytes: Vec<u8>) {
+    let computed = ba_fluid_gpu.codec.checksum_split(
+        bytes.view_of()[0u64..64u64],
+        bytes.view_of()[96u64..bytes.len()],
+    )
+    let i = 0u64
+    while i < 32u64 {
+        bytes[64u64 + i] = computed[i]
+        i += 1u64
+    }
+}
+
+// Walk framed ZSTD/raw chunks used by a mesh-only BFLD v2 body.
+priv fn cv2_scan_n_chunks(bytes: [u8], start: u64, count: u64) -> (u64, u64, u64) fails { ba_fluid_gpu.FluidError } {
+    let offset = start
+    let chunks = 0u64
+    let zstd = 0u64
+    let i = 0u64
+    while i < count {
+        if offset + 9u64 > bytes.len() {
+            fail ba_fluid_gpu.err_geom("bfluid v2 chunk header truncated at $offset")
+        }
+        let codec = bytes[offset]
+        let len = std.bytes.load_u64_le(bytes, offset + 1u64)
+        let next = offset + 9u64 + len
+        if next > bytes.len() {
+            fail ba_fluid_gpu.err_geom("bfluid v2 chunk payload truncated at $offset")
+        }
+        if codec == ba_fluid_gpu.codec.CODEC_ZSTD {
+            zstd += 1u64
+        }
+        chunks += 1u64
+        offset = next
+        i += 1u64
+    }
+    (offset, chunks, zstd)
+}
+
+priv fn cv2_mesh_only_chunk_stats(
+    bytes: [u8],
+    flags: u32,
+    n: u64,
+    m: u64,
+) -> (u64, u64, u64) fails { ba_fluid_gpu.FluidError } {
+    let offset = 96u64
+    let chunks = 0u64
+    let zstd = 0u64
+    if n > 0u64 {
+        if (flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_POS_QUANTIZED) != 0u32 {
+            offset += 16u64
+        }
+        let r0 = cv2_scan_n_chunks(bytes, offset, 3u64)?
+        offset = r0.0
+        chunks += r0.1
+        zstd += r0.2
+        if (flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_RECOMPUTE_NORMALS) != 0u32 {
+            if (flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_NORMAL_OVERRIDES) != 0u32 {
+                offset += 4u64
+                let r1 = cv2_scan_n_chunks(bytes, offset, 3u64)?
+                offset = r1.0
+                chunks += r1.1
+                zstd += r1.2
+            }
+        } else if (flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_NORMALS_OCT16) != 0u32 {
+            let r2 = cv2_scan_n_chunks(bytes, offset, 2u64)?
+            offset = r2.0
+            chunks += r2.1
+            zstd += r2.2
+        } else {
+            let r3 = cv2_scan_n_chunks(bytes, offset, 3u64)?
+            offset = r3.0
+            chunks += r3.1
+            zstd += r3.2
+        }
+        let r4 = cv2_scan_n_chunks(bytes, offset, 3u64)?
+        offset = r4.0
+        chunks += r4.1
+        zstd += r4.2
+    }
+    if m > 0u64 {
+        offset += 8u64
+        let r5 = cv2_scan_n_chunks(bytes, offset, 1u64)?
+        offset = r5.0
+        chunks += r5.1
+        zstd += r5.2
+        if (flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_INDEX_ROTATIONS) != 0u32 {
+            let r6 = cv2_scan_n_chunks(bytes, offset, 1u64)?
+            offset = r6.0
+            chunks += r6.1
+            zstd += r6.2
+        }
+    }
+    (offset, chunks, zstd)
+}
+
+// ---------------------------------------------------------------------------
+// BSAT / BNST / VDB synthetic builders
+// ---------------------------------------------------------------------------
+
+priv fn cv2_fill_bsat_len4(
+    mut out: Vec<ba_fluid_gpu.PointField>,
+    name: str,
+    a: f32,
+    b: f32,
+    c: f32,
+    d: f32,
+) {
+    let vals = Vec.with_capacity<f32>(4u64)
+    vals.push(a)
+    vals.push(b)
+    vals.push(c)
+    vals.push(d)
+    out.push(ba_fluid_gpu.PointField { name: name.clone(), values: move vals })
+}
+
+priv fn cv2_golden_scalar_cols() -> Vec<ba_fluid_gpu.PointField> {
+    let cols = Vec.with_capacity<ba_fluid_gpu.PointField>(6u64)
+    cv2_fill_bsat_len4(mut cols, "mix_color_r", 0.0f32, 0.25f32, 0.5f32, 1.0f32)
+    cv2_fill_bsat_len4(mut cols, "mix_color_g", 0.75f32, 0.75f32, 0.75f32, 0.75f32)
+    cv2_fill_bsat_len4(mut cols, "mix_color_b", 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    cv2_fill_bsat_len4(mut cols, "mix_roughness", 0.0125f32, 0.025f32, 0.05f32, 0.1f32)
+    cv2_fill_bsat_len4(mut cols, "foam_density", 0.0f32, 0.125f32, 0.375f32, 0.875f32)
+    cv2_fill_bsat_len4(mut cols, "foam_age", 1.0e-4f32, 2.0e-3f32, 0.5f32, 1.25f32)
+    move cols
+}
+
+priv fn cv2_bsat_tags(bytes: [u8]) -> Vec<u8> fails { ba_fluid_gpu.FluidError } {
+    let (_version, _frame, _vertices, columns) = ba_fluid_gpu.scalars.read_scalars_header(bytes)?
+    let off = 56u64
+    let tags = Vec.with_capacity<u8>(columns)
+    let ci = 0u64
+    while ci < columns {
+        let name_len = ba_fluid_gpu.codec.read_u32_le(bytes, mut off, "bsat v2 tag name len")?.to_u64()
+        let _ = ba_fluid_gpu.codec.read_bytes_range(bytes, mut off, name_len, "bsat v2 tag name")?
+        let tag = ba_fluid_gpu.codec.read_u8(bytes, mut off, "bsat v2 tag")?
+        tags.push(tag)
+        if tag == 1u8 {
+            let _ = ba_fluid_gpu.codec.read_f32_le(bytes, mut off, "bsat v2 const")?
+        } else if tag == 2u8 {
+            let _ = ba_fluid_gpu.codec.read_chunk_range(bytes, mut off, "bsat v2 f32 chunk")?
+        } else if tag == 3u8 {
+            let _ = ba_fluid_gpu.codec.read_f32_le(bytes, mut off, "bsat v2 scale")?
+            let _ = ba_fluid_gpu.codec.read_chunk_range(bytes, mut off, "bsat v2 f16 chunk")?
+        } else if tag != 0u8 {
+            fail ba_fluid_gpu.err_geom("bsat v2 unknown tag $tag")
+        }
+        ci += 1u64
+    }
+    move tags
+}
+
+priv fn cv2_make_spray_cols(drops: u64, mult: u64) -> Vec<ba_fluid_gpu.PointField> {
+    let n = drops * mult
+    let film = Vec.with_capacity<f32>(n)
+    let fog = Vec.with_capacity<f32>(n)
+    let wall = Vec.with_capacity<f32>(n)
+    let i = 0u64
+    while i < n {
+        let fi = i.to_f32()
+        film.push(0.0001f32 + 0.000001f32 * fi)
+        fog.push(0.002f32 + 0.000002f32 * fi)
+        wall.push(1.0f32 + 0.01f32 * fi)
+        i += 1u64
+    }
+    let cols = Vec.with_capacity<ba_fluid_gpu.PointField>(3u64)
+    cols.push(ba_fluid_gpu.PointField { name: "film_radius", values: move film })
+    cols.push(ba_fluid_gpu.PointField { name: "fog_radius", values: move fog })
+    cols.push(ba_fluid_gpu.PointField { name: "wall_limit", values: move wall })
+    move cols
+}
+
+priv fn cv2_make_coarse_snapshot() -> ba_fluid_gpu.nested.CoarseSnapshot {
+    let cells = Vec.with_capacity<ba_fluid_gpu.nested.CoarseCell>(150u64)
+    let k = 0u32
+    while k < 5u32 {
+        let j = 0u32
+        while j < 5u32 {
+            let i = 0u32
+            while i < 6u32 {
+                let occ_arr: [f32; 5] = [0.125f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32]
+                cells.push(ba_fluid_gpu.nested.CoarseCell {
+                    ijk: [i, j, k],
+                    vel_world: [
+                        0.25f32 * i.to_f32() - 0.5f32,
+                        0.125f32 * j.to_f32(),
+                        0.5f32 * k.to_f32() - 0.25f32,
+                    ],
+                    occupancy: occ_arr[((i + j + k) % 5u32).to_u64()],
+                })
+                i += 1u32
+            }
+            j += 1u32
+        }
+        k += 1u32
+    }
+    ba_fluid_gpu.nested.CoarseSnapshot {
+        frame: 12u32,
+        time_s: 12.0f64 / 60.0f64,
+        dt: 1.0f32 / 60.0f32,
+        dx: 0.25f32,
+        dims: [16u32, 16u32, 16u32],
+        local_min: [0.0f32, 0.0f32, 0.0f32],
+        transform: ba_fluid_gpu.transform.DomainTransform.identity(),
+        cells: move cells,
+    }
+}
+
+priv fn cv2_bnst_cells_exact(
+    decoded: ba_fluid_gpu.nested.CoarseSnapshot,
+    original: ba_fluid_gpu.nested.CoarseSnapshot,
+) -> bool {
+    if decoded.cells.len() != original.cells.len() {
+        return false
+    }
+    let i = 0u64
+    while i < original.cells.len() {
+        let a = decoded.cells[i]
+        let b = original.cells[i]
+        if a.ijk[0] != b.ijk[0] || a.ijk[1] != b.ijk[1] || a.ijk[2] != b.ijk[2] {
+            return false
+        }
+        let axis = 0u64
+        while axis < 3u64 {
+            if std.f32.to_bits(a.vel_world[axis]) != std.f32.to_bits(b.vel_world[axis]) {
+                return false
+            }
+            axis += 1u64
+        }
+        if std.f32.to_bits(a.occupancy) != std.f32.to_bits(b.occupancy) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cv2_synth_vdb_frame() -> ba_fluid_gpu.GasVolumeFrame {
+    let b0 = ba_fluid_gpu.GasBrickData.new([0u32, 0u32, 0u32], 300.0f32)
+    let b1 = ba_fluid_gpu.GasBrickData.new([1u32, 0u32, 0u32], 300.0f32)
+    let sum0 = 0.0f64
+    let sum1 = 0.0f64
+    let idx = 0u64
+    while idx < 512u64 {
+        let x = (idx % 8u64).to_f32()
+        let y = ((idx / 8u64) % 8u64).to_f32()
+        let z = (idx / 64u64).to_f32()
+        let d0 = 0.5f32 + 0.01f32 * x + 0.001f32 * y
+        let d1 = 0.25f32 + 0.02f32 * z
+        b0.density[idx] = d0
+        b0.temperature[idx] = 500.0f32 + 25.0f32 * x + 3.0f32 * z
+        if x > 3.0f32 {
+            b0.flame[idx] = 0.25f32 * (x - 3.0f32)
+        } else {
+            b0.flame[idx] = 0.0f32
+        }
+        b0.velocity[idx] = [0.1f32 * x, -0.05f32 * y, 0.2f32 + 0.01f32 * z]
+        b1.density[idx] = d1
+        b1.temperature[idx] = 900.0f32 - 4.0f32 * y
+        b1.flame[idx] = 0.1f32 * y
+        b1.velocity[idx] = [-0.2f32 * z, 0.03f32 * x, 0.5f32]
+        sum0 += d0.to_f64()
+        sum1 += d1.to_f64()
+        idx += 1u64
+    }
+    let bricks = Vec.with_capacity<ba_fluid_gpu.GasBrickData>(2u64)
+    bricks.push(move b0)
+    bricks.push(move b1)
+    let voxel = 0.05f32
+    let vd = voxel.to_f64()
+    let total_density = (sum0 + sum1) * vd * vd * vd
+    ba_fluid_gpu.GasVolumeFrame {
+        frame: 3u32,
+        resolution: [16u32, 16u32, 16u32],
+        domain_min: [0.0f32, 0.0f32, 0.0f32],
+        voxel_size: voxel,
+        active_bricks: move bricks,
+        total_density: total_density,
+        max_temp_k: 500.0f32 + 25.0f32 * 7.0f32 + 3.0f32 * 7.0f32,
+        step_ms: 0.0f64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. meshopt index codec + optimizer / simplifier
+// ---------------------------------------------------------------------------
+
+test "codec v2: meshopt embedded vectors, 500-tri cyclic roundtrip, cache/fetch/simplify" {
+    let quad_indices: Vec<u32> = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    let cube_indices: Vec<u32> = [
+        0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 4u32, 5u32, 6u32, 4u32, 6u32, 7u32,
+        0u32, 1u32, 5u32, 0u32, 5u32, 4u32, 1u32, 2u32, 6u32, 1u32, 6u32, 5u32,
+        2u32, 3u32, 7u32, 2u32, 7u32, 6u32, 3u32, 0u32, 4u32, 3u32, 4u32, 7u32,
+    ]
+    let fan12_indices: Vec<u32> = [
+        0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 0u32, 3u32, 4u32, 0u32, 4u32, 5u32,
+        0u32, 5u32, 6u32, 0u32, 6u32, 7u32, 0u32, 7u32, 8u32, 0u32, 8u32, 9u32,
+        0u32, 9u32, 10u32, 0u32, 10u32, 11u32,
+    ]
+
+    // quad
+    let q_hex = "e1f000007687566778a9866589689801690000"
+    let q_expected = cv2_hex_decode(q_hex)
+    let q_bound = ba_fluid_gpu.meshopt.encode_index_buffer_bound(6u64, 4u64)?
+    assert q_bound == 27u64
+    let q_encoded = ba_fluid_gpu.meshopt.encode_index_buffer(quad_indices.view_of(), 4u64)?
+    assert q_encoded.len() == 19u64
+    assert cv2_bytes_equal(q_encoded.view_of(), q_expected.view_of())
+    assert ba_fluid_gpu.blake3_bytes_hex(q_encoded.view_of()) == "aa4160e796bfc09cd35807af62e731af04749ded6d8cdb34378b0b64a05a5dc0"
+    assert ba_fluid_gpu.meshopt.decode_index_version(q_encoded.view_of())? == 1i32
+    let q_decoded = ba_fluid_gpu.meshopt.decode_index_buffer(6u64, q_encoded.view_of())?
+    let q_want: Vec<u32> = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    assert cv2_u32_seq_equal(q_decoded.view_of(), q_want.view_of())
+    assert cv2_cyclic_tri_equal(quad_indices.view_of(), q_decoded.view_of())
+
+    // cube
+    let c_hex = "e1f000f000ff04ff04ff04a713730073027302007687566778a9866589689801690000"
+    let c_expected = cv2_hex_decode(c_hex)
+    let c_bound = ba_fluid_gpu.meshopt.encode_index_buffer_bound(36u64, 8u64)?
+    assert c_bound == 77u64
+    let c_encoded = ba_fluid_gpu.meshopt.encode_index_buffer(cube_indices.view_of(), 8u64)?
+    assert c_encoded.len() == 35u64
+    assert cv2_bytes_equal(c_encoded.view_of(), c_expected.view_of())
+    assert ba_fluid_gpu.blake3_bytes_hex(c_encoded.view_of()) == "d88f4b0cbef701579923cfbcdb849a3d17ea97cb1a5061f27f019beec16d5139"
+    assert ba_fluid_gpu.meshopt.decode_index_version(c_encoded.view_of())? == 1i32
+    let c_decoded = ba_fluid_gpu.meshopt.decode_index_buffer(36u64, c_encoded.view_of())?
+    let c_want: Vec<u32> = [
+        0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 4u32, 5u32, 6u32, 4u32, 6u32, 7u32,
+        0u32, 1u32, 5u32, 0u32, 5u32, 4u32, 1u32, 2u32, 6u32, 1u32, 6u32, 5u32,
+        2u32, 3u32, 7u32, 2u32, 7u32, 6u32, 0u32, 4u32, 3u32, 3u32, 4u32, 7u32,
+    ]
+    assert cv2_u32_seq_equal(c_decoded.view_of(), c_want.view_of())
+    assert !cv2_u32_seq_equal(cube_indices.view_of(), c_decoded.view_of())
+    assert cv2_cyclic_tri_equal(cube_indices.view_of(), c_decoded.view_of())
+
+    // fan12
+    let f_hex = "e1f0000000000000000000007687566778a9866589689801690000"
+    let f_expected = cv2_hex_decode(f_hex)
+    let f_bound = ba_fluid_gpu.meshopt.encode_index_buffer_bound(30u64, 12u64)?
+    assert f_bound == 67u64
+    let f_encoded = ba_fluid_gpu.meshopt.encode_index_buffer(fan12_indices.view_of(), 12u64)?
+    assert f_encoded.len() == 27u64
+    assert cv2_bytes_equal(f_encoded.view_of(), f_expected.view_of())
+    assert ba_fluid_gpu.blake3_bytes_hex(f_encoded.view_of()) == "2d7ded4d1dd3c267921236c0938308e7968c0659226c3e15de2ed4e778212c58"
+    let f_decoded = ba_fluid_gpu.meshopt.decode_index_buffer(30u64, f_encoded.view_of())?
+    assert cv2_u32_seq_equal(f_decoded.view_of(), fan12_indices.view_of())
+    assert cv2_cyclic_tri_equal(fan12_indices.view_of(), f_decoded.view_of())
+
+    // 500-triangle grid: encode -> decode cyclic equality.
+    let grid_idx = cv2_meshopt_grid_indices()
+    assert grid_idx.len() == 1500u64
+    let grid_bound = ba_fluid_gpu.meshopt.encode_index_buffer_bound(1500u64, 286u64)?
+    let grid_encoded = ba_fluid_gpu.meshopt.encode_index_buffer(grid_idx.view_of(), 286u64)?
+    assert grid_encoded.len() > 0u64 && grid_encoded.len() <= grid_bound
+    let grid_decoded = ba_fluid_gpu.meshopt.decode_index_buffer(1500u64, grid_encoded.view_of())?
+    assert grid_decoded.len() == 1500u64
+    assert cv2_cyclic_tri_equal(grid_idx.view_of(), grid_decoded.view_of())
+    let grid_trunc = grid_encoded.clone()
+    grid_trunc.truncate(16u64)
+    assert (try ba_fluid_gpu.meshopt.decode_index_buffer(1500u64, grid_trunc.view_of())).is_err()
+
+    // optimize_vertex_cache: valid triangle multiset permutation and fewer cache misses.
+    let scrambled = cv2_scrambled_grid_indices()
+    let optimized = ba_fluid_gpu.meshopt.optimize_vertex_cache(scrambled.view_of(), 286u64)
+    assert optimized.len() == scrambled.len()
+    assert cv2_triangle_multiset_equal(scrambled.view_of(), optimized.view_of())
+    let before_misses = cv2_sim_cache_misses(scrambled.view_of(), 16u64)
+    let after_misses = cv2_sim_cache_misses(optimized.view_of(), 16u64)
+    assert after_misses < before_misses
+    let optimized2 = ba_fluid_gpu.meshopt.optimize_vertex_cache(scrambled.view_of(), 286u64)
+    assert cv2_u32_seq_equal(optimized.view_of(), optimized2.view_of())
+    let bad_cache: Vec<u32> = [0u32, 1u32, 999u32]
+    let unchanged_bad = ba_fluid_gpu.meshopt.optimize_vertex_cache(bad_cache.view_of(), 4u64)
+    assert cv2_u32_seq_equal(bad_cache.view_of(), unchanged_bad.view_of())
+
+    // optimize_vertex_fetch_remap: first-seen contiguous remap, unused sentinel.
+    let fetch_idx: Vec<u32> = [5u32, 2u32, 7u32, 2u32, 5u32, 0u32]
+    let (remap, unique) = ba_fluid_gpu.meshopt.optimize_vertex_fetch_remap(fetch_idx.view_of(), 8u64)
+    assert unique == 4u64
+    assert remap.len() == 8u64
+    assert remap[5u64] == 0u32
+    assert remap[2u64] == 1u32
+    assert remap[7u64] == 2u32
+    assert remap[0u64] == 3u32
+    assert remap[1u64] == 4294967295u32
+    assert remap[3u64] == 4294967295u32
+    assert remap[4u64] == 4294967295u32
+    assert remap[6u64] == 4294967295u32
+    let oob_idx: Vec<u32> = [0u32, 1u32, 9u32]
+    let (oob_remap, oob_unique) = ba_fluid_gpu.meshopt.optimize_vertex_fetch_remap(oob_idx.view_of(), 4u64)
+    assert oob_unique == 0u64
+    assert oob_remap[0u64] == 4294967295u32 && oob_remap[1u64] == 4294967295u32
+
+    // simplify_absolute: planar 9x9 grid reduction preserves plane, bounds and determinism.
+    let spos = Vec.with_capacity<[f32; 3]>(81u64)
+    let j = 0u32
+    while j < 9u32 {
+        let i = 0u32
+        while i < 9u32 {
+            spos.push([i.to_f32(), j.to_f32(), 0.0f32])
+            i += 1u32
+        }
+        j += 1u32
+    }
+    let sidx = Vec.with_capacity<u32>(384u64)
+    let sj = 0u32
+    while sj < 8u32 {
+        let si = 0u32
+        while si < 8u32 {
+            let v0 = sj * 9u32 + si
+            let v1 = v0 + 1u32
+            let v2 = v0 + 9u32
+            let v3 = v2 + 1u32
+            sidx.push(v0)
+            sidx.push(v1)
+            sidx.push(v2)
+            sidx.push(v1)
+            sidx.push(v3)
+            sidx.push(v2)
+            si += 1u32
+        }
+        sj += 1u32
+    }
+    assert sidx.len() == 384u64
+    let simplified = ba_fluid_gpu.meshopt.simplify_absolute(spos.view_of(), sidx.view_of(), 0u64, 10.0f32)
+    assert simplified.len() % 3u64 == 0u64
+    assert simplified.len() < sidx.len()
+    assert simplified.len() >= 90u64
+    let ti = 0u64
+    let min_x = 100.0f32
+    let max_x = -100.0f32
+    let min_y = 100.0f32
+    let max_y = -100.0f32
+    while ti < simplified.len() / 3u64 {
+        let ia = simplified[ti * 3u64].to_u64()
+        let ib = simplified[ti * 3u64 + 1u64].to_u64()
+        let ic = simplified[ti * 3u64 + 2u64].to_u64()
+        assert ia < spos.len() && ib < spos.len() && ic < spos.len()
+        assert ia != ib && ib != ic && ia != ic
+        let pa = spos[ia]
+        let pb = spos[ib]
+        let pc = spos[ic]
+        assert pa[2] == 0.0f32 && pb[2] == 0.0f32 && pc[2] == 0.0f32
+        let ax = pb[0] - pa[0]
+        let ay = pb[1] - pa[1]
+        let bx = pc[0] - pa[0]
+        let by = pc[1] - pa[1]
+        assert std.f32.abs(ax * by - ay * bx) > 1.0e-6f32
+        let pts: [[f32; 3]; 3] = [pa, pb, pc]
+        let pi = 0u64
+        while pi < 3u64 {
+            let p = pts[pi]
+            if p[0] < min_x { min_x = p[0] }
+            if p[0] > max_x { max_x = p[0] }
+            if p[1] < min_y { min_y = p[1] }
+            if p[1] > max_y { max_y = p[1] }
+            pi += 1u64
+        }
+        ti += 1u64
+    }
+    assert min_x == 0.0f32 && max_x == 8.0f32 && min_y == 0.0f32 && max_y == 8.0f32
+    let simplified2 = ba_fluid_gpu.meshopt.simplify_absolute(spos.view_of(), sidx.view_of(), 0u64, 10.0f32)
+    assert cv2_u32_seq_equal(simplified.view_of(), simplified2.view_of())
+    let unchanged_zero = ba_fluid_gpu.meshopt.simplify_absolute(spos.view_of(), sidx.view_of(), 24u64, 0.0f32)
+    assert cv2_u32_seq_equal(unchanged_zero.view_of(), sidx.view_of())
+    let unchanged_target = ba_fluid_gpu.meshopt.simplify_absolute(spos.view_of(), sidx.view_of(), 500u64, 10.0f32)
+    assert cv2_u32_seq_equal(unchanged_target.view_of(), sidx.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 2. BFLD v2 mesh cache, normals flags, corruption and v1 rejection
+// ---------------------------------------------------------------------------
+
+test "codec v2: BFLD v2 mesh VisuallyLossless/Lossless roundtrip, normals flags, corruption and v1 reject" {
+    let mesh = cv2_grid_mesh()
+    assert mesh.positions.len() == 256u64
+    assert mesh.indices.len() == 1350u64
+    let frame_mesh = cv2_grid_mesh()
+    let frame = ba_fluid_gpu.export.BfluidFrame { frame: 123u32, mesh: move frame_mesh, whitewater: [] }
+    let empty_spheres: Vec<ba_fluid_gpu.BallisticSphere> = []
+
+    // VisuallyLossless: power-of-two grid positions quantize exactly (dx/1024).
+    let vl_opts = ba_fluid_gpu.export.BfluidWriteOptions.default()
+    vl_opts.compression = ba_fluid_gpu.config.CacheCompression.VisuallyLossless
+    vl_opts.pos_step = .Some((1.0f32 / 16.0f32) / 1024.0f32)
+    let vl_bytes = ba_fluid_gpu.export.write_bfluid_v2_bytes(frame, empty_spheres.view_of(), vl_opts)?
+    let h_vl = ba_fluid_gpu.export.read_bfluid_header(vl_bytes.view_of())?
+    assert h_vl.version == 2u32
+    assert h_vl.frame == 123u32
+    assert h_vl.mc_vertices == 256u64
+    assert h_vl.mc_indices == 1350u64
+    assert h_vl.sphere_count == 0u64 && h_vl.whitewater_count == 0u64
+    assert (h_vl.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_POS_QUANTIZED) != 0u32
+    assert (h_vl.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_RECOMPUTE_NORMALS) != 0u32
+    assert (h_vl.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_NORMAL_OVERRIDES) == 0u32
+    assert (h_vl.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_NORMALS_OCT16) == 0u32
+    assert (h_vl.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_VEL_F16) != 0u32
+    let stats_vl = cv2_mesh_only_chunk_stats(vl_bytes.view_of(), h_vl.flags, 256u64, 1350u64)?
+    assert stats_vl.0 == vl_bytes.len()
+    assert stats_vl.1 == 7u64
+    assert stats_vl.2 > 0u64
+    let p_vl = ba_fluid_gpu.export.read_bfluid_parts_bytes(vl_bytes.view_of())?
+    assert p_vl.mesh.positions.len() == 256u64
+    assert p_vl.mesh.indices.len() == 1350u64
+    assert cv2_mesh_vl_equal(p_vl.mesh, mesh)
+
+    // Sparse NORMAL_OVERRIDES oct16: single changed normal, rest recomputed.
+    let override_mesh = cv2_grid_mesh()
+    override_mesh.normals[0u64] = [0.6f32, 0.0f32, 0.8f32]
+    let override_frame = ba_fluid_gpu.export.BfluidFrame { frame: 124u32, mesh: move override_mesh, whitewater: [] }
+    let ov_bytes = ba_fluid_gpu.export.write_bfluid_v2_bytes(override_frame, empty_spheres.view_of(), vl_opts)?
+    let h_ov = ba_fluid_gpu.export.read_bfluid_header(ov_bytes.view_of())?
+    assert (h_ov.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_RECOMPUTE_NORMALS) != 0u32
+    assert (h_ov.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_NORMAL_OVERRIDES) != 0u32
+    assert (h_ov.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_NORMALS_OCT16) == 0u32
+    let p_ov = ba_fluid_gpu.export.read_bfluid_parts_bytes(ov_bytes.view_of())?
+    let oct = ba_fluid_gpu.codec.encode_oct16([0.6f32, 0.0f32, 0.8f32])
+    let want_n0 = ba_fluid_gpu.codec.decode_oct16(oct[0], oct[1])
+    assert std.f32.to_bits(p_ov.mesh.normals[0u64][0]) == std.f32.to_bits(want_n0[0])
+    assert std.f32.to_bits(p_ov.mesh.normals[0u64][1]) == std.f32.to_bits(want_n0[1])
+    assert std.f32.to_bits(p_ov.mesh.normals[0u64][2]) == std.f32.to_bits(want_n0[2])
+    let ni = 1u64
+    while ni < 256u64 {
+        let axis = 0u64
+        while axis < 3u64 {
+            assert std.f32.to_bits(p_ov.mesh.normals[ni][axis]) == std.f32.to_bits(mesh.normals[ni][axis])
+            axis += 1u64
+        }
+        ni += 1u64
+    }
+
+    // Lossless: exact f32 bits including -0.0 and subnormals, real Zstd chunks.
+    let loss_mesh = cv2_grid_mesh()
+    loss_mesh.positions[0u64] = [std.f32.from_bits(0x80000000u32), std.f32.from_bits(1u32), 0.0f32]
+    loss_mesh.positions[1u64] = [1.0f32, std.f32.from_bits(2u32), std.f32.from_bits(0x80000001u32)]
+    loss_mesh.normals[0u64] = [std.f32.from_bits(0x80000000u32), std.f32.from_bits(1u32), 0.25f32]
+    loss_mesh.velocities[0u64] = [std.f32.from_bits(0x80000000u32), std.f32.from_bits(0x80000001u32), 12.5f32]
+    loss_mesh.velocities[255u64] = [0.5f32, -0.25f32, std.f32.from_bits(1u32)]
+    let loss_frame_mesh = cv2_grid_mesh()
+    loss_frame_mesh.positions[0u64] = [std.f32.from_bits(0x80000000u32), std.f32.from_bits(1u32), 0.0f32]
+    loss_frame_mesh.positions[1u64] = [1.0f32, std.f32.from_bits(2u32), std.f32.from_bits(0x80000001u32)]
+    loss_frame_mesh.normals[0u64] = [std.f32.from_bits(0x80000000u32), std.f32.from_bits(1u32), 0.25f32]
+    loss_frame_mesh.velocities[0u64] = [std.f32.from_bits(0x80000000u32), std.f32.from_bits(0x80000001u32), 12.5f32]
+    loss_frame_mesh.velocities[255u64] = [0.5f32, -0.25f32, std.f32.from_bits(1u32)]
+    let loss_frame = ba_fluid_gpu.export.BfluidFrame { frame: 125u32, mesh: move loss_frame_mesh, whitewater: [] }
+    let loss_opts = ba_fluid_gpu.export.BfluidWriteOptions.lossless()
+    let loss_bytes = ba_fluid_gpu.export.write_bfluid_v2_bytes(loss_frame, empty_spheres.view_of(), loss_opts)?
+    let h_loss = ba_fluid_gpu.export.read_bfluid_header(loss_bytes.view_of())?
+    assert h_loss.version == 2u32 && h_loss.frame == 125u32
+    assert h_loss.mc_vertices == 256u64 && h_loss.mc_indices == 1350u64
+    assert (h_loss.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_POS_QUANTIZED) == 0u32
+    assert (h_loss.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_VEL_F16) == 0u32
+    assert (h_loss.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_RECOMPUTE_NORMALS) == 0u32
+    let stats_loss = cv2_mesh_only_chunk_stats(loss_bytes.view_of(), h_loss.flags, 256u64, 1350u64)?
+    assert stats_loss.0 == loss_bytes.len()
+    assert stats_loss.2 > 0u64
+    let p_loss = ba_fluid_gpu.export.read_bfluid_parts_bytes(loss_bytes.view_of())?
+    assert cv2_mesh_bits_equal(p_loss.mesh, loss_mesh)
+    assert std.f32.to_bits(p_loss.mesh.positions[0u64][0]) == 0x80000000u32
+    assert std.f32.to_bits(p_loss.mesh.positions[0u64][1]) == 1u32
+    assert std.f32.to_bits(p_loss.mesh.positions[1u64][2]) == 0x80000001u32
+    assert std.f32.to_bits(p_loss.mesh.normals[0u64][1]) == 1u32
+    assert std.f32.to_bits(p_loss.mesh.velocities[0u64][0]) == 0x80000000u32
+    assert std.f32.to_bits(p_loss.mesh.velocities[255u64][2]) == 1u32
+
+    // Corrupted payload byte / corrupted checksum byte / truncated file rejection.
+    let bad_payload = vl_bytes.clone()
+    let bp_last = bad_payload.len() - 1u64
+    let bp_val = bad_payload[bp_last]
+    bad_payload[bp_last] = bp_val ^ 1u8
+    assert (try ba_fluid_gpu.export.read_bfluid_parts_bytes(bad_payload.view_of())).is_err()
+    let bad_checksum = vl_bytes.clone()
+    let bc_val = bad_checksum[64u64]
+    bad_checksum[64u64] = bc_val ^ 128u8
+    assert (try ba_fluid_gpu.export.read_bfluid_parts_bytes(bad_checksum.view_of())).is_err()
+    let truncated_one = vl_bytes.clone()
+    truncated_one.truncate(vl_bytes.len() - 1u64)
+    assert (try ba_fluid_gpu.export.read_bfluid_parts_bytes(truncated_one.view_of())).is_err()
+    let truncated_header = vl_bytes.clone()
+    truncated_header.truncate(95u64)
+    assert (try ba_fluid_gpu.export.read_bfluid_header(truncated_header.view_of())).is_err()
+
+    // BFLD version=1 must be strictly rejected.
+    let v1_min: Vec<u8> = [66u8, 70u8, 76u8, 68u8, 1u8, 0u8, 0u8, 0u8]
+    assert (try ba_fluid_gpu.export.read_bfluid_header(v1_min.view_of())).is_err()
+    assert (try ba_fluid_gpu.export.read_bfluid_parts_bytes(v1_min.view_of())).is_err()
+    let v1_mutated = vl_bytes.clone()
+    v1_mutated[4u64] = 1u8
+    v1_mutated[5u64] = 0u8
+    v1_mutated[6u64] = 0u8
+    v1_mutated[7u64] = 0u8
+    assert (try ba_fluid_gpu.export.read_bfluid_header(v1_mutated.view_of())).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 3. BFLD v2 DROPLETS flags 13..22, fallbacks, validation, Zstd size
+// ---------------------------------------------------------------------------
+
+test "codec v2: BFLD v2 DROPLETS 250 drops VL/Lossless, ang_vel flags 18/19 and bit-exact roundtrip" {
+    let drops = cv2_make_droplets(250u64)
+    let parts = cv2_parts_with_droplets(4321u32, drops)
+
+    // Visually lossless with five droplet sub-flags.
+    let vl_opts = cv2_bfld_v2_opts(true)
+    vl_opts.pos_step = .Some(0.001f32)
+    let (vl_bytes, vl_perm) = ba_fluid_gpu.export.write_bfluid_parts_bytes_with_perm(parts, vl_opts)?
+    assert vl_perm.is_none()
+    let h_vl = ba_fluid_gpu.export.read_bfluid_header(vl_bytes.view_of())?
+    assert h_vl.version == 2u32 && h_vl.frame == 4321u32
+    assert h_vl.sphere_count == 250u64
+    assert h_vl.mc_vertices == 0u64 && h_vl.mc_indices == 0u64 && h_vl.whitewater_count == 0u64
+    assert h_vl.has_droplets()
+    assert h_vl.expanded_vertices().is_none()
+    assert h_vl.expanded_triangles().is_none()
+    let want_vl_flags = ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLETS
+        | ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_POS_QUANTIZED
+        | ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_VEL_F16
+        | ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_STRETCH_LOG2
+        | ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_META_F16
+        | ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_RADIUS_LOG2_U16
+    assert (h_vl.flags & want_vl_flags) == want_vl_flags
+    assert (h_vl.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_SPHERES_QUANTIZED) == 0u32
+    assert (h_vl.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_HAS_ANGVEL) == 0u32
+    assert (h_vl.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_ANGVEL_F16) == 0u32
+    assert (h_vl.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_SORTED) == 0u32
+    assert (h_vl.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_MORTON) == 0u32
+    let p_vl = ba_fluid_gpu.export.read_bfluid_parts_bytes(vl_bytes.view_of())?
+    assert p_vl.droplets.len() == 250u64
+    assert p_vl.ballistic_spheres.len() == 0u64 && p_vl.whitewater.len() == 0u64
+    assert p_vl.droplet_ang_vel.len() == 0u64 && p_vl.mesh.positions.len() == 0u64
+    let di = 0u64
+    while di < 250u64 {
+        let o = drops[di]
+        let d = p_vl.droplets[di]
+        let a = 0u64
+        while a < 3u64 {
+            assert std.f32.abs(d.centre[a] - o.centre[a]) <= 0.00051f32
+            let fb = ba_fluid_gpu.codec.f32_to_f16_finite(o.velocity[a]) ?? 0u16
+            let fh: f16 = std.f16.from_bits(fb)
+            let fv: f32 = std.f16.to_f32(fh)
+            assert std.f32.to_bits(d.velocity[a]) == std.f32.to_bits(fv)
+            a += 1u64
+        }
+        assert std.f32.abs(d.r_eq - o.r_eq) / o.r_eq < 0.0003f32
+        assert d.orientation == o.orientation
+        assert d.stretch_qx == o.stretch_qx && d.stretch_qy == o.stretch_qy
+        assert d.archetype_id == o.archetype_id && d.flags == o.flags
+        assert d.osc_phase == o.osc_phase
+        assert d.osc_amp_f16 == o.osc_amp_f16 && d.age_f16 == o.age_f16
+        assert d.id == o.id
+        di += 1u64
+    }
+
+    // Optional angular velocity: VisuallyLossless f16 (bits 18/19).
+    let ang_drops = cv2_make_droplets(250u64)
+    let ang_rows = Vec.with_capacity<[f32; 3]>(250u64)
+    let ai = 0u64
+    while ai < 250u64 {
+        ang_rows.push([
+            0.5f32 * ((ai % 7u64).to_f32() - 3.0f32),
+            -0.25f32 + 0.125f32 * (ai % 5u64).to_f32(),
+            1.5f32,
+        ])
+        ai += 1u64
+    }
+    let ang_parts = cv2_parts_with_droplets(4322u32, ang_drops)
+    ang_parts.droplet_ang_vel = move ang_rows
+    let ang_opts = cv2_bfld_v2_opts(true)
+    ang_opts.pos_step = .Some(0.001f32)
+    let ang_bytes = cv2_write_parts_bytes(ang_parts, ang_opts)?
+    let h_ang = ba_fluid_gpu.export.read_bfluid_header(ang_bytes.view_of())?
+    assert (h_ang.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_HAS_ANGVEL) != 0u32
+    assert (h_ang.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_ANGVEL_F16) != 0u32
+    let p_ang = ba_fluid_gpu.export.read_bfluid_parts_bytes(ang_bytes.view_of())?
+    assert p_ang.droplet_ang_vel.len() == 250u64
+    let ak = 0u64
+    while ak < 250u64 {
+        let src = ang_parts.droplet_ang_vel[ak]
+        let got = p_ang.droplet_ang_vel[ak]
+        let ax = 0u64
+        while ax < 3u64 {
+            let fb = ba_fluid_gpu.codec.f32_to_f16_finite(src[ax]) ?? 0u16
+            let fh: f16 = std.f16.from_bits(fb)
+            let fv: f32 = std.f16.to_f32(fh)
+            assert std.f32.to_bits(got[ax]) == std.f32.to_bits(fv)
+            ax += 1u64
+        }
+        ak += 1u64
+    }
+
+    // Lossless: bit-exact 48 B droplets including -0.0 and subnormal bits.
+    let loss_drops = cv2_make_droplets(250u64)
+    loss_drops[0u64].centre[0u64] = std.f32.from_bits(0x80000000u32)
+    loss_drops[0u64].centre[1u64] = std.f32.from_bits(1u32)
+    loss_drops[0u64].velocity[2u64] = std.f32.from_bits(0x80000001u32)
+    loss_drops[1u64].centre[2u64] = std.f32.from_bits(2u32)
+    loss_drops[1u64].velocity[0u64] = std.f32.from_bits(0x80000000u32)
+    loss_drops[1u64].r_eq = std.f32.from_bits(1u32)
+    let loss_parts = cv2_parts_with_droplets(4323u32, loss_drops)
+    let loss_opts = ba_fluid_gpu.export.BfluidWriteOptions.lossless()
+    let loss_bytes = cv2_write_parts_bytes(loss_parts, loss_opts)?
+    let h_loss = ba_fluid_gpu.export.read_bfluid_header(loss_bytes.view_of())?
+    assert (h_loss.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLETS) != 0u32
+    assert (h_loss.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_POS_QUANTIZED) == 0u32
+    assert (h_loss.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_VEL_F16) == 0u32
+    assert (h_loss.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_RADIUS_LOG2_U16) == 0u32
+    assert (h_loss.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_STRETCH_LOG2) != 0u32
+    assert (h_loss.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_META_F16) != 0u32
+    let p_loss = ba_fluid_gpu.export.read_bfluid_parts_bytes(loss_bytes.view_of())?
+    assert p_loss.droplets.len() == 250u64
+    let li = 0u64
+    while li < 250u64 {
+        assert cv2_droplet_bits_equal(p_loss.droplets[li], loss_drops[li])
+        li += 1u64
+    }
+    assert std.f32.to_bits(p_loss.droplets[0u64].centre[0u64]) == 0x80000000u32
+    assert std.f32.to_bits(p_loss.droplets[0u64].centre[1u64]) == 1u32
+    assert std.f32.to_bits(p_loss.droplets[0u64].velocity[2u64]) == 0x80000001u32
+    assert std.f32.to_bits(p_loss.droplets[1u64].r_eq) == 1u32
+}
+
+test "codec v2: BFLD v2 DROPLETS silent-clamp fallbacks and invalid flag combos" {
+    let opts = cv2_bfld_v2_opts(true)
+    opts.pos_step = .Some(0.001f32)
+
+    // Radii spanning ~40 octaves: radius log2 Q11 cannot encode -> bit 20 cleared, exact f32.
+    let rad_drops = cv2_make_droplets(2u64)
+    rad_drops[0u64].r_eq = 1.0e-12f32
+    rad_drops[1u64].r_eq = 1.0f32
+    let rad_parts = cv2_parts_with_droplets(50u32, rad_drops)
+    let rad_bytes = cv2_write_parts_bytes(rad_parts, opts)?
+    let h_rad = ba_fluid_gpu.export.read_bfluid_header(rad_bytes.view_of())?
+    assert (h_rad.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLETS) != 0u32
+    assert (h_rad.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_RADIUS_LOG2_U16) == 0u32
+    let p_rad = ba_fluid_gpu.export.read_bfluid_parts_bytes(rad_bytes.view_of())?
+    assert std.f32.to_bits(p_rad.droplets[0u64].r_eq) == std.f32.to_bits(1.0e-12f32)
+    assert std.f32.to_bits(p_rad.droplets[1u64].r_eq) == std.f32.to_bits(1.0f32)
+
+    // Velocity 1e-9 underflows to f16 zero -> bit 15 cleared, exact f32.
+    let under_drops = cv2_make_droplets(2u64)
+    under_drops[0u64].velocity = [1.0e-9f32, 0.0f32, 0.0f32]
+    under_drops[1u64].velocity = [0.0f32, 0.5f32, -0.25f32]
+    let under_parts = cv2_parts_with_droplets(51u32, under_drops)
+    let under_bytes = cv2_write_parts_bytes(under_parts, opts)?
+    let h_under = ba_fluid_gpu.export.read_bfluid_header(under_bytes.view_of())?
+    assert (h_under.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_VEL_F16) == 0u32
+    assert (h_under.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLETS) != 0u32
+    let p_under = ba_fluid_gpu.export.read_bfluid_parts_bytes(under_bytes.view_of())?
+    assert std.f32.to_bits(p_under.droplets[0u64].velocity[0u64]) == std.f32.to_bits(1.0e-9f32)
+    assert std.f32.to_bits(p_under.droplets[1u64].velocity[2u64]) == std.f32.to_bits(-0.25f32)
+
+    // Velocity 1e5 > 65504 -> bit 15 cleared, exact f32.
+    let big_drops = cv2_make_droplets(2u64)
+    big_drops[0u64].velocity = [100000.0f32, 0.0f32, 0.0f32]
+    big_drops[1u64].velocity = [0.0f32, -2.0f32, 0.5f32]
+    let big_parts = cv2_parts_with_droplets(52u32, big_drops)
+    let big_bytes = cv2_write_parts_bytes(big_parts, opts)?
+    let h_big = ba_fluid_gpu.export.read_bfluid_header(big_bytes.view_of())?
+    assert (h_big.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_VEL_F16) == 0u32
+    let p_big = ba_fluid_gpu.export.read_bfluid_parts_bytes(big_bytes.view_of())?
+    assert std.f32.to_bits(p_big.droplets[0u64].velocity[0u64]) == std.f32.to_bits(100000.0f32)
+
+    // Valid droplet payloads used to mutate flags for combo rejection.
+    let base_drops = cv2_make_droplets(8u64)
+    let base_parts = cv2_parts_with_droplets(60u32, base_drops)
+    let base_bytes = cv2_write_parts_bytes(base_parts, opts)?
+    let h_base = ba_fluid_gpu.export.read_bfluid_header(base_bytes.view_of())?
+
+    // DROPLETS | SPHERES_QUANTIZED
+    let both_flags = h_base.flags | ba_fluid_gpu.export.BFLUID_V2_FLAG_SPHERES_QUANTIZED
+    let both_bytes = cv2_resigned_bfluid_flags(base_bytes.view_of(), both_flags)
+    assert (try ba_fluid_gpu.export.read_bfluid_header(both_bytes.view_of())).is_err()
+    assert (try ba_fluid_gpu.export.read_bfluid_parts_bytes(both_bytes.view_of())).is_err()
+
+    // Unknown bit 23.
+    let bit23 = h_base.flags | (1u32 << 23u32)
+    let bit23_bytes = cv2_resigned_bfluid_flags(base_bytes.view_of(), bit23)
+    assert (try ba_fluid_gpu.export.read_bfluid_header(bit23_bytes.view_of())).is_err()
+    assert (try ba_fluid_gpu.export.read_bfluid_parts_bytes(bit23_bytes.view_of())).is_err()
+
+    // Droplet sub-flags without DROPLETS.
+    let no_drop_flag = h_base.flags ^ ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLETS
+    let no_drop_bytes = cv2_resigned_bfluid_flags(base_bytes.view_of(), no_drop_flag)
+    assert (try ba_fluid_gpu.export.read_bfluid_header(no_drop_bytes.view_of())).is_err()
+
+    // ANGVEL_F16 without HAS_ANGVEL.
+    let ang_drops = cv2_make_droplets(8u64)
+    let ang_parts = cv2_parts_with_droplets(61u32, ang_drops)
+    let ang_rows = Vec.with_capacity<[f32; 3]>(8u64)
+    let ai = 0u64
+    while ai < 8u64 {
+        ang_rows.push([0.5f32, -0.25f32, 1.0f32])
+        ai += 1u64
+    }
+    ang_parts.droplet_ang_vel = move ang_rows
+    let ang_bytes = cv2_write_parts_bytes(ang_parts, opts)?
+    let h_ang = ba_fluid_gpu.export.read_bfluid_header(ang_bytes.view_of())?
+    assert (h_ang.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_ANGVEL_F16) != 0u32
+    let no_has_ang = h_ang.flags ^ ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_HAS_ANGVEL
+    let no_has_bytes = cv2_resigned_bfluid_flags(ang_bytes.view_of(), no_has_ang)
+    assert (try ba_fluid_gpu.export.read_bfluid_header(no_has_bytes.view_of())).is_err()
+    assert (try ba_fluid_gpu.export.read_bfluid_parts_bytes(no_has_bytes.view_of())).is_err()
+
+    // MORTON without SORTED.
+    let mort_drops = cv2_make_droplets(8u64)
+    let mort_parts = cv2_parts_with_droplets(62u32, mort_drops)
+    let mort_opts = cv2_bfld_v2_opts(true)
+    mort_opts.pos_step = .Some(0.001f32)
+    mort_opts.sort_droplets = true
+    mort_opts.sort_droplets_morton = true
+    let (mort_bytes, mort_perm) = ba_fluid_gpu.export.write_bfluid_parts_bytes_with_perm(mort_parts, mort_opts)?
+    assert mort_perm.is_some()
+    let h_mort = ba_fluid_gpu.export.read_bfluid_header(mort_bytes.view_of())?
+    assert (h_mort.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_MORTON) != 0u32
+    let no_sorted = h_mort.flags ^ ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_SORTED
+    let no_sorted_bytes = cv2_resigned_bfluid_flags(mort_bytes.view_of(), no_sorted)
+    assert (try ba_fluid_gpu.export.read_bfluid_header(no_sorted_bytes.view_of())).is_err()
+    assert (try ba_fluid_gpu.export.read_bfluid_parts_bytes(no_sorted_bytes.view_of())).is_err()
+
+    // Encoder rejects simultaneous spheres + droplets.
+    let mixed_parts = cv2_parts_with_droplets(63u32, cv2_make_droplets(2u64))
+    let spheres = Vec.with_capacity<ba_fluid_gpu.BallisticSphere>(1u64)
+    spheres.push(ba_fluid_gpu.BallisticSphere { centre: [0.0f32, 0.0f32, 0.0f32], radius: 0.1f32, velocity: [0.0f32, 0.0f32, 0.0f32] })
+    mixed_parts.ballistic_spheres = move spheres
+    assert (try ba_fluid_gpu.export.write_bfluid_parts_bytes_with_perm(mixed_parts, opts)).is_err()
+}
+
+priv fn cv2_morton_spread21(x: u32) -> u64 {
+    let v = x.to_u64() & 2097151u64
+    let a = (v | (v << 32u64)) & 0x1f00000000ffffu64
+    let b = (a | (a << 16u64)) & 0x1f0000ff0000ffu64
+    let c = (b | (b << 8u64)) & 0x100f00f00f00f00fu64
+    let d = (c | (c << 4u64)) & 0x10c30c30c30c30c3u64
+    (d | (d << 2u64)) & 0x1249249249249249u64
+}
+
+priv fn cv2_morton_key(centre: [f32; 3], lo: [f32; 3], extent: f64) -> u64 {
+    let q = [0u32, 0u32, 0u32]
+    let a = 0u64
+    while a < 3u64 {
+        let norm = (centre[a].to_f64() - lo[a].to_f64()) / extent * 2097151.0f64
+        let clamped = ba_fluid_gpu.clamp_f64(norm, 0.0f64, 2097151.0f64)
+        q[a] = std.f64.round(clamped).to_u32()
+        a += 1u64
+    }
+    cv2_morton_spread21(q[0]) | (cv2_morton_spread21(q[1]) << 1u64) | (cv2_morton_spread21(q[2]) << 2u64)
+}
+
+test "codec v2: BFLD v2 DROPLETS sorted/morton permutation and 1000-drop Zstd size" {
+    let drops = cv2_make_droplets(250u64)
+    let parts = cv2_parts_with_droplets(4400u32, drops)
+    let opts = cv2_bfld_v2_opts(true)
+    opts.pos_step = .Some(0.001f32)
+
+    // Sort by id: SORTED set, MORTON clear, permutation consistency.
+    opts.sort_droplets = true
+    opts.sort_droplets_morton = false
+    let (id_bytes, id_perm_opt) = ba_fluid_gpu.export.write_bfluid_parts_bytes_with_perm(parts, opts)?
+    assert id_perm_opt.is_some()
+    let id_perm = id_perm_opt ?? Vec.new<u64>()
+    assert id_perm.len() == 250u64
+    let seen = Vec.filled<bool>(250u64, false)
+    let pi = 0u64
+    while pi < 250u64 {
+        let src = id_perm[pi]
+        assert src < 250u64 && !seen[src]
+        seen[src] = true
+        if pi > 0u64 {
+            assert parts.droplets[id_perm[pi - 1u64]].id <= parts.droplets[src].id
+        }
+        pi += 1u64
+    }
+    let h_id = ba_fluid_gpu.export.read_bfluid_header(id_bytes.view_of())?
+    assert (h_id.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_SORTED) != 0u32
+    assert (h_id.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_MORTON) == 0u32
+    let p_id = ba_fluid_gpu.export.read_bfluid_parts_bytes(id_bytes.view_of())?
+    assert p_id.droplets.len() == 250u64
+    let ii = 0u64
+    while ii < 250u64 {
+        let o = parts.droplets[id_perm[ii]]
+        let d = p_id.droplets[ii]
+        assert d.id == o.id && d.orientation == o.orientation
+        assert d.stretch_qx == o.stretch_qx && d.stretch_qy == o.stretch_qy
+        assert d.osc_phase == o.osc_phase && d.archetype_id == o.archetype_id
+        let axis = 0u64
+        while axis < 3u64 {
+            assert std.f32.abs(d.centre[axis] - o.centre[axis]) <= 0.00051f32
+            axis += 1u64
+        }
+        ii += 1u64
+    }
+
+    // Sort by 3D Morton: SORTED+MORTON set, permutation sorts morton keys.
+    opts.sort_droplets_morton = true
+    let (mort_bytes, mort_perm_opt) = ba_fluid_gpu.export.write_bfluid_parts_bytes_with_perm(parts, opts)?
+    assert mort_perm_opt.is_some()
+    let mort_perm = mort_perm_opt ?? Vec.new<u64>()
+    assert mort_perm.len() == 250u64
+    let seen2 = Vec.filled<bool>(250u64, false)
+    let mi = 0u64
+    while mi < 250u64 {
+        let src = mort_perm[mi]
+        assert src < 250u64 && !seen2[src]
+        seen2[src] = true
+        mi += 1u64
+    }
+    let h_m = ba_fluid_gpu.export.read_bfluid_header(mort_bytes.view_of())?
+    assert (h_m.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_SORTED) != 0u32
+    assert (h_m.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_MORTON) != 0u32
+    let lo = [parts.droplets[0u64].centre[0u64], parts.droplets[0u64].centre[1u64], parts.droplets[0u64].centre[2u64]]
+    let hi = [lo[0], lo[1], lo[2]]
+    let bi = 1u64
+    while bi < 250u64 {
+        let c = parts.droplets[bi].centre
+        let ax = 0u64
+        while ax < 3u64 {
+            if c[ax] < lo[ax] { lo[ax] = c[ax] }
+            if c[ax] > hi[ax] { hi[ax] = c[ax] }
+            ax += 1u64
+        }
+        bi += 1u64
+    }
+    let e0 = hi[0].to_f64() - lo[0].to_f64()
+    let e1 = hi[1].to_f64() - lo[1].to_f64()
+    let e2 = hi[2].to_f64() - lo[2].to_f64()
+    let extent = std.f64.max(std.f64.max(e0, e1), e2)
+    assert extent > 0.0f64
+    let prev_key = 0u64
+    let first = true
+    let ki = 0u64
+    while ki < 250u64 {
+        let key = cv2_morton_key(parts.droplets[mort_perm[ki]].centre, lo, extent)
+        if !first {
+            assert key >= prev_key
+        }
+        prev_key = key
+        first = false
+        ki += 1u64
+    }
+    let p_m = ba_fluid_gpu.export.read_bfluid_parts_bytes(mort_bytes.view_of())?
+    assert p_m.droplets.len() == 250u64
+    let mk = 0u64
+    while mk < 250u64 {
+        let o = parts.droplets[mort_perm[mk]]
+        assert p_m.droplets[mk].id == o.id
+        mk += 1u64
+    }
+
+    // 1000-drop Zstd compression check: print bytes/drop and assert < 40 B/drop.
+    let smooth_drops = cv2_make_smooth_droplets(1000u64)
+    let smooth_parts = cv2_parts_with_droplets(4401u32, smooth_drops)
+    let z_opts = cv2_bfld_v2_opts(true)
+    z_opts.pos_step = .Some(0.001f32)
+    let z_attempt = try ba_fluid_gpu.export.write_bfluid_parts_bytes_with_perm(smooth_parts, z_opts)
+    let z_bytes = match z_attempt {
+        .Ok(pair) => pair.0,
+        .Err(e) => {
+            provide { std.sys.SystemStdio } {
+                cv2_print_bpd_fail(e.message())
+            }
+            assert false
+            Vec.new<u8>()
+        }
+    }
+    let h_z = ba_fluid_gpu.export.read_bfluid_header(z_bytes.view_of())?
+    assert h_z.sphere_count == 1000u64
+    let want_z_flags = ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLETS
+        | ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_POS_QUANTIZED
+        | ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_VEL_F16
+        | ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_STRETCH_LOG2
+        | ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_META_F16
+        | ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_RADIUS_LOG2_U16
+    assert (h_z.flags & want_z_flags) == want_z_flags
+    // Empty mesh + pos-quant meta (16) + radius-log2 r_min (4) then 16 chunks.
+    let z_stats = cv2_scan_n_chunks(z_bytes.view_of(), 116u64, 16u64)?
+    assert z_stats.0 == z_bytes.len()
+    assert z_stats.1 == 16u64
+    assert z_stats.2 > 0u64
+    let bytes_per_drop = z_bytes.len().to_f64() / 1000.0f64
+    provide { std.sys.SystemStdio } {
+        cv2_print_bpd(z_bytes.len(), bytes_per_drop)
+    }
+    assert bytes_per_drop < 40.0f64
+    let p_z = ba_fluid_gpu.export.read_bfluid_parts_bytes(z_bytes.view_of())?
+    assert p_z.droplets.len() == 1000u64
+}
+
+// ---------------------------------------------------------------------------
+// 4. BSAT v2 scalars, spray 1x/6x/42x, mseq and oblate droplet axes
+// ---------------------------------------------------------------------------
+
+test "codec v2: BSAT v2 VisuallyLossless tags/Lossless exact bits, v1 rejected" {
+    let cols = cv2_golden_scalar_cols()
+    let vl_bytes = ba_fluid_gpu.scalars.encode_scalars_v2(
+        7u32,
+        4u64,
+        cols,
+        ba_fluid_gpu.config.CacheCompression.VisuallyLossless,
+    )?
+    let (v_v, f_v, n_v, c_v) = ba_fluid_gpu.scalars.read_scalars_header(vl_bytes.view_of())?
+    assert v_v == 2u32 && f_v == 7u32 && n_v == 4u64 && c_v == 6u64
+    assert ba_fluid_gpu.scalars.bsat_v2_has_scaled_f16(vl_bytes.view_of())?
+    let vl_tags = cv2_bsat_tags(vl_bytes.view_of())?
+    assert vl_tags.len() == 6u64
+    assert vl_tags[0u64] == 3u8 && vl_tags[1u64] == 1u8 && vl_tags[2u64] == 0u8
+    assert vl_tags[3u64] == 3u8 && vl_tags[4u64] == 3u8 && vl_tags[5u64] == 3u8
+    let vl_dec = ba_fluid_gpu.scalars.decode_scalars_bytes(vl_bytes.view_of(), 7u32, 4u64)?
+    assert vl_dec.len() == 6u64
+    assert vl_dec[0u64].name == "mix_color_r"
+    assert vl_dec[1u64].name == "mix_color_g"
+    assert vl_dec[2u64].name == "mix_color_b"
+    assert vl_dec[3u64].name == "mix_roughness"
+    assert vl_dec[4u64].name == "foam_density"
+    assert vl_dec[5u64].name == "foam_age"
+    cv2_assert_col4(vl_dec[0u64].values.view_of(), 0x00000000u32, 0x3e800000u32, 0x3f000000u32, 0x3f800000u32)
+    cv2_assert_col4(vl_dec[1u64].values.view_of(), 0x3f400000u32, 0x3f400000u32, 0x3f400000u32, 0x3f400000u32)
+    cv2_assert_col4(vl_dec[2u64].values.view_of(), 0x00000000u32, 0x00000000u32, 0x00000000u32, 0x00000000u32)
+    cv2_assert_col4(vl_dec[3u64].values.view_of(), 0x3c4cc000u32, 0x3cccc000u32, 0x3d4cc000u32, 0x3dccc000u32)
+    cv2_assert_col4(vl_dec[4u64].values.view_of(), 0x00000000u32, 0x3e000000u32, 0x3ec00000u32, 0x3f600000u32)
+    cv2_assert_col4(vl_dec[5u64].values.view_of(), 0x38d1c000u32, 0x3b032000u32, 0x3f000000u32, 0x3fa00000u32)
+
+    // Lossless exact bits and tags 2 (f32) for non-constant columns.
+    let loss_bytes = ba_fluid_gpu.scalars.encode_scalars_v2(
+        7u32,
+        4u64,
+        cols,
+        ba_fluid_gpu.config.CacheCompression.Lossless,
+    )?
+    let (v_l, f_l, n_l, c_l) = ba_fluid_gpu.scalars.read_scalars_header(loss_bytes.view_of())?
+    assert v_l == 2u32 && f_l == 7u32 && n_l == 4u64 && c_l == 6u64
+    assert !ba_fluid_gpu.scalars.bsat_v2_has_scaled_f16(loss_bytes.view_of())?
+    let loss_tags = cv2_bsat_tags(loss_bytes.view_of())?
+    assert loss_tags[0u64] == 2u8 && loss_tags[1u64] == 1u8 && loss_tags[2u64] == 0u8
+    assert loss_tags[3u64] == 2u8 && loss_tags[4u64] == 2u8 && loss_tags[5u64] == 2u8
+    let loss_dec = ba_fluid_gpu.scalars.decode_scalars_bytes(loss_bytes.view_of(), 7u32, 4u64)?
+    cv2_assert_col4(loss_dec[3u64].values.view_of(), 0x3c4ccccdu32, 0x3ccccccdu32, 0x3d4ccccdu32, 0x3dcccccdu32)
+    cv2_assert_col4(loss_dec[5u64].values.view_of(), 0x38d1b717u32, 0x3b03126fu32, 0x3f000000u32, 0x3fa00000u32)
+
+    // Lossless preserves -0.0 and subnormal f32 bits exactly.
+    let weird = Vec.with_capacity<ba_fluid_gpu.PointField>(1u64)
+    let wvals = Vec.with_capacity<f32>(4u64)
+    wvals.push(std.f32.from_bits(0x80000000u32))
+    wvals.push(std.f32.from_bits(1u32))
+    wvals.push(std.f32.from_bits(0x80000001u32))
+    wvals.push(std.f32.from_bits(2u32))
+    weird.push(ba_fluid_gpu.PointField { name: "foam_edge", values: move wvals })
+    let w_bytes = ba_fluid_gpu.scalars.encode_scalars_v2(8u32, 4u64, weird, ba_fluid_gpu.config.CacheCompression.Lossless)?
+    let w_dec = ba_fluid_gpu.scalars.decode_scalars_bytes(w_bytes.view_of(), 8u32, 4u64)?
+    assert w_dec.len() == 1u64
+    assert w_dec[0u64].name == "foam_edge"
+    cv2_assert_col4(w_dec[0u64].values.view_of(), 0x80000000u32, 1u32, 0x80000001u32, 2u32)
+
+    // BSAT version=1 must be strictly rejected.
+    let v1: Vec<u8> = [66u8, 83u8, 65u8, 84u8, 1u8, 0u8, 0u8, 0u8, 7u8, 0u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8, 6u8, 0u8, 0u8, 0u8]
+    assert (try ba_fluid_gpu.scalars.read_scalars_header(v1.view_of())).is_err()
+    let v1_mut = vl_bytes.clone()
+    v1_mut[4u64] = 1u8
+    v1_mut[5u64] = 0u8
+    assert (try ba_fluid_gpu.scalars.read_scalars_header(v1_mut.view_of())).is_err()
+    assert (try ba_fluid_gpu.scalars.decode_scalars_bytes(v1_mut.view_of(), 7u32, 4u64)).is_err()
+}
+
+test "codec v2: BSAT v2 spray 1x accepted 6x/42x rejected, mseq zlib and oblate droplet_axes" {
+    let drops = 7u64
+    let cols1 = cv2_make_spray_cols(drops, 1u64)
+    let one_bytes = ba_fluid_gpu.scalars.encode_spray_scalars_1x(
+        9u32,
+        drops,
+        cols1,
+        ba_fluid_gpu.config.CacheCompression.Lossless,
+    )?
+    let (one_dec, one_stored) = ba_fluid_gpu.scalars.decode_spray_scalars(one_bytes.view_of(), 9u32, drops)?
+    assert one_stored == drops
+    assert one_dec.len() == 3u64
+    assert one_dec[0u64].name == "film_radius"
+    let oi = 0u64
+    while oi < drops {
+        assert std.f32.to_bits(one_dec[0u64].values[oi]) == std.f32.to_bits(cols1[0u64].values[oi])
+        assert std.f32.to_bits(one_dec[1u64].values[oi]) == std.f32.to_bits(cols1[1u64].values[oi])
+        assert std.f32.to_bits(one_dec[2u64].values[oi]) == std.f32.to_bits(cols1[2u64].values[oi])
+        oi += 1u64
+    }
+
+    // 6x and 42x spray scalar payloads are valid BSAT v2 but strictly rejected by spray decoder.
+    let cols6 = cv2_make_spray_cols(drops, 6u64)
+    let six_bytes = ba_fluid_gpu.scalars.encode_scalars_v2(
+        9u32,
+        drops * 6u64,
+        cols6,
+        ba_fluid_gpu.config.CacheCompression.Lossless,
+    )?
+    assert (try ba_fluid_gpu.scalars.decode_spray_scalars(six_bytes.view_of(), 9u32, drops)).is_err()
+    assert (try ba_fluid_gpu.scalars.encode_spray_scalars_1x(9u32, drops, cols6, ba_fluid_gpu.config.CacheCompression.Lossless)).is_err()
+    let cols42 = cv2_make_spray_cols(drops, 42u64)
+    let fortytwo_bytes = ba_fluid_gpu.scalars.encode_scalars_v2(
+        9u32,
+        drops * 42u64,
+        cols42,
+        ba_fluid_gpu.config.CacheCompression.Lossless,
+    )?
+    assert (try ba_fluid_gpu.scalars.decode_spray_scalars(fortytwo_bytes.view_of(), 9u32, drops)).is_err()
+    assert (try ba_fluid_gpu.scalars.encode_spray_scalars_1x(9u32, drops, cols42, ba_fluid_gpu.config.CacheCompression.Lossless)).is_err()
+
+    // .ba_mseq header + 4 zlib f32 planes round-trip, including -0.0 and subnormal bits.
+    let header: [u32; 4] = [7u32, 2u32, 8u32, 8u32]
+    let cells = Vec.with_capacity<[f32; 4]>(64u64)
+    let ci = 0u64
+    while ci < 64u64 {
+        let f = ci.to_f32()
+        if ci == 0u64 {
+            cells.push([
+                std.f32.from_bits(0x80000000u32),
+                std.f32.from_bits(1u32),
+                -0.5f32,
+                1.25f32,
+            ])
+        } else if ci == 63u64 {
+            cells.push([
+                3.75f32,
+                std.f32.from_bits(0x80000001u32),
+                std.f32.from_bits(2u32),
+                0.0f32,
+            ])
+        } else {
+            cells.push([f * 0.125f32, -f * 0.0625f32, 0.25f32 + f, -0.75f32])
+        }
+        ci += 1u64
+    }
+    let mseq = ba_fluid_gpu.scalars.encode_mseq(header, cells.view_of())?
+    assert mseq.len() > 16u64
+    assert std.bytes.load_u32_le(mseq.view_of(), 0u64) == 7u32
+    assert std.bytes.load_u32_le(mseq.view_of(), 4u64) == 2u32
+    assert std.bytes.load_u32_le(mseq.view_of(), 8u64) == 8u32
+    assert std.bytes.load_u32_le(mseq.view_of(), 12u64) == 8u32
+    let mseq2 = ba_fluid_gpu.scalars.encode_mseq(header, cells.view_of())?
+    assert cv2_bytes_equal(mseq.view_of(), mseq2.view_of())
+    let cells_dec = ba_fluid_gpu.scalars.decode_mseq(header, mseq.view_of())?
+    assert cells_dec.len() == 64u64
+    let di = 0u64
+    while di < 64u64 {
+        let lane = 0u64
+        while lane < 4u64 {
+            assert std.f32.to_bits(cells_dec[di][lane]) == std.f32.to_bits(cells[di][lane])
+            lane += 1u64
+        }
+        di += 1u64
+    }
+    let wrong_header: [u32; 4] = [7u32, 2u32, 8u32, 7u32]
+    assert (try ba_fluid_gpu.scalars.decode_mseq(wrong_header, mseq.view_of())).is_err()
+    let mseq_trunc = mseq.clone()
+    mseq_trunc.truncate(mseq.len() - 1u64)
+    assert (try ba_fluid_gpu.scalars.decode_mseq(header, mseq_trunc.view_of())).is_err()
+
+    // droplet_axes for fast spray is oblate (flattened along +Z), never prolate, volume preserving.
+    let radius = 0.001f32
+    let axes = ba_fluid_gpu.scalars.droplet_axes(radius, 0.0f32, 20.0f32, 1.0f32)
+    assert axes[2] <= axes[0]
+    assert axes[2] < axes[0]
+    assert std.f32.abs(axes[0] - axes[1]) < 1.0e-9f32
+    let prod = axes[0].to_f64() * axes[1].to_f64() * axes[2].to_f64()
+    let want_vol = radius.to_f64() * radius.to_f64() * radius.to_f64()
+    assert std.f64.abs(prod - want_vol) / want_vol < 1.0e-5f64
+    let sphere_axes = ba_fluid_gpu.scalars.droplet_axes(radius, 1.0f32, 20.0f32, 1.0f32)
+    assert std.f32.to_bits(sphere_axes[0]) == std.f32.to_bits(radius)
+    assert std.f32.to_bits(sphere_axes[2]) == std.f32.to_bits(radius)
+    let slow_axes = ba_fluid_gpu.scalars.droplet_axes(radius, 0.0f32, 0.0f32, 1.0f32)
+    assert std.f32.abs(slow_axes[0] - radius) < 1.0e-9f32
+    assert std.f32.abs(slow_axes[2] - radius) < 1.0e-9f32
+}
+
+// ---------------------------------------------------------------------------
+// 5. BNST v2 nested snapshots
+// ---------------------------------------------------------------------------
+
+test "codec v2: BNST v2 Lossless/Compact roundtrip, tamper rejection and v1 rejection" {
+    let snap = cv2_make_coarse_snapshot()
+    let loss_bytes = ba_fluid_gpu.nested.write_bnst_v2_bytes(snap, ba_fluid_gpu.nested.BnstCompression.Lossless)?
+    assert loss_bytes.len() >= 124u64
+    assert loss_bytes[0u64] == 66u8 && loss_bytes[1u64] == 78u8 && loss_bytes[2u64] == 83u8 && loss_bytes[3u64] == 84u8
+    assert std.bytes.load_u32_le(loss_bytes.view_of(), 4u64) == 2u32
+    let loss_flags = std.bytes.load_u32_le(loss_bytes.view_of(), 8u64)
+    assert (loss_flags & 4u32) == 0u32
+    assert ((loss_flags >> 3u32) & 3u32) == 1u32
+    let loss_dec = ba_fluid_gpu.nested.read_bnst_bytes(loss_bytes.view_of())?
+    assert loss_dec.frame == 12u32
+    assert loss_dec.dims[0] == 16u32 && loss_dec.dims[1] == 16u32 && loss_dec.dims[2] == 16u32
+    assert loss_dec.dx == 0.25f32
+    assert loss_dec.time_s == 12.0f64 / 60.0f64
+    assert loss_dec.dt == 1.0f32 / 60.0f32
+    assert loss_dec.transform.is_identity()
+    assert loss_dec.cells.len() == 150u64
+    assert cv2_bnst_cells_exact(loss_dec, snap)
+
+    let compact_bytes = ba_fluid_gpu.nested.write_bnst_v2_bytes(snap, ba_fluid_gpu.nested.BnstCompression.Compact)?
+    assert std.bytes.load_u32_le(compact_bytes.view_of(), 4u64) == 2u32
+    let compact_flags = std.bytes.load_u32_le(compact_bytes.view_of(), 8u64)
+    assert (compact_flags & 4u32) != 0u32
+    assert ((compact_flags >> 3u32) & 3u32) == 1u32
+    let compact_dec = ba_fluid_gpu.nested.read_bnst_bytes(compact_bytes.view_of())?
+    assert compact_dec.cells.len() == 150u64
+    let max_err = 0.0f32
+    let ci = 0u64
+    while ci < 150u64 {
+        let a = compact_dec.cells[ci]
+        let b = snap.cells[ci]
+        assert a.ijk[0] == b.ijk[0] && a.ijk[1] == b.ijk[1] && a.ijk[2] == b.ijk[2]
+        assert std.f32.to_bits(a.occupancy) == std.f32.to_bits(b.occupancy)
+        let axis = 0u64
+        while axis < 3u64 {
+            let err = std.f32.abs(a.vel_world[axis] - b.vel_world[axis])
+            if err > max_err { max_err = err }
+            axis += 1u64
+        }
+        ci += 1u64
+    }
+    assert max_err == 0.0f32
+
+    // Compact with |v| > 65504 falls back to exact f32 velocities, bit 4 clear.
+    let fallback_cells = Vec.with_capacity<ba_fluid_gpu.nested.CoarseCell>(2u64)
+    fallback_cells.push(ba_fluid_gpu.nested.CoarseCell {
+        ijk: [0u32, 0u32, 0u32],
+        vel_world: [70000.0f32, 0.0f32, -0.5f32],
+        occupancy: 0.5f32,
+    })
+    fallback_cells.push(ba_fluid_gpu.nested.CoarseCell {
+        ijk: [1u32, 0u32, 0u32],
+        vel_world: [1.0f32, 2.0f32, 3.0f32],
+        occupancy: 0.25f32,
+    })
+    let fallback_snap = ba_fluid_gpu.nested.CoarseSnapshot {
+        frame: 13u32,
+        time_s: 0.5f64,
+        dt: 1.0f32 / 30.0f32,
+        dx: 0.5f32,
+        dims: [8u32, 8u32, 8u32],
+        local_min: [0.0f32, 0.0f32, 0.0f32],
+        transform: ba_fluid_gpu.transform.DomainTransform.identity(),
+        cells: move fallback_cells,
+    }
+    let fb_bytes = ba_fluid_gpu.nested.write_bnst_v2_bytes(fallback_snap, ba_fluid_gpu.nested.BnstCompression.Compact)?
+    let fb_flags = std.bytes.load_u32_le(fb_bytes.view_of(), 8u64)
+    assert (fb_flags & 4u32) == 0u32
+    let fb_dec = ba_fluid_gpu.nested.read_bnst_bytes(fb_bytes.view_of())?
+    assert fb_dec.cells.len() == 2u64
+    assert std.f32.to_bits(fb_dec.cells[0u64].vel_world[0u64]) == std.f32.to_bits(70000.0f32)
+    assert std.f32.to_bits(fb_dec.cells[0u64].vel_world[2u64]) == std.f32.to_bits(-0.5f32)
+    assert std.f32.to_bits(fb_dec.cells[1u64].occupancy) == std.f32.to_bits(0.25f32)
+
+    // BLAKE3 tamper rejection (payload byte and checksum byte).
+    let tampered = loss_bytes.clone()
+    let t_last = tampered.len() - 1u64
+    let t_val = tampered[t_last]
+    tampered[t_last] = t_val ^ 1u8
+    assert (try ba_fluid_gpu.nested.read_bnst_bytes(tampered.view_of())).is_err()
+    let tampered_sum = loss_bytes.clone()
+    let ts_val = tampered_sum[92u64]
+    tampered_sum[92u64] = ts_val ^ 255u8
+    assert (try ba_fluid_gpu.nested.read_bnst_bytes(tampered_sum.view_of())).is_err()
+    let truncated = loss_bytes.clone()
+    truncated.truncate(loss_bytes.len() - 1u64)
+    assert (try ba_fluid_gpu.nested.read_bnst_bytes(truncated.view_of())).is_err()
+
+    // BNST version=1 must be strictly rejected.
+    let v1 = Vec.filled<u8>(124u64, 0u8)
+    v1[0u64] = 66u8
+    v1[1u64] = 78u8
+    v1[2u64] = 83u8
+    v1[3u64] = 84u8
+    v1[4u64] = 1u8
+    assert (try ba_fluid_gpu.nested.read_bnst_bytes(v1.view_of())).is_err()
+    let v1_mut = loss_bytes.clone()
+    v1_mut[4u64] = 1u8
+    v1_mut[5u64] = 0u8
+    assert (try ba_fluid_gpu.nested.read_bnst_bytes(v1_mut.view_of())).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 6. OpenVDB 224 writer self-contained test
+// ---------------------------------------------------------------------------
+
+test "codec v2: OpenVDB 224 writer synthetic 2-brick magic/version/determinism" {
+    let frame = cv2_synth_vdb_frame()
+    let with_vel = ba_fluid_gpu.vdb_writer.write_vdb_bytes(frame, true)?
+    let no_vel = ba_fluid_gpu.vdb_writer.write_vdb_bytes(frame, false)?
+    assert with_vel.len() > 1000u64 && no_vel.len() > 1000u64
+    assert with_vel.len() > no_vel.len()
+    assert std.bytes.load_u64_le(with_vel.view_of(), 0u64) == 0x0000000056444220u64
+    assert with_vel[0u64] == 32u8 && with_vel[1u64] == 66u8 && with_vel[2u64] == 68u8 && with_vel[3u64] == 86u8
+    assert std.bytes.load_u32_le(with_vel.view_of(), 8u64) == 224u32
+    assert std.bytes.load_u32_le(with_vel.view_of(), 12u64) == 11u32
+    assert std.bytes.load_u32_le(with_vel.view_of(), 16u64) == 0u32
+    assert with_vel[20u64] == 1u8
+    assert std.bytes.load_u32_le(with_vel.view_of(), 57u64) == 0u32
+    assert std.bytes.load_u32_le(with_vel.view_of(), 61u64) == 4u32
+    assert std.bytes.load_u64_le(no_vel.view_of(), 0u64) == 0x0000000056444220u64
+    assert std.bytes.load_u32_le(no_vel.view_of(), 8u64) == 224u32
+    assert std.bytes.load_u32_le(no_vel.view_of(), 61u64) == 3u32
+    let with_vel2 = ba_fluid_gpu.vdb_writer.write_vdb_bytes(frame, true)?
+    let no_vel2 = ba_fluid_gpu.vdb_writer.write_vdb_bytes(frame, false)?
+    assert cv2_bytes_equal(with_vel.view_of(), with_vel2.view_of())
+    assert cv2_bytes_equal(no_vel.view_of(), no_vel2.view_of())
+    assert !cv2_bytes_equal(with_vel.view_of(), no_vel.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 7. Rust-oracle differential parity (gated on BAKU_ORACLE_DIR)
+// ---------------------------------------------------------------------------
+
+priv fn cv2_read_path(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+    bytes
+}
+
+priv fn cv2_write_path(path: str, data: [u8]) -> () needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let _ = std.sys.Fs.write_atomic(path, data) catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+}
+
+priv fn cv2_assert_bytes_match(label: str, ours: [u8], golden: [u8]) needs { std.sys.Stdio } fails { ba_fluid_gpu.FluidError } {
+    let d = cv2_first_diff(ours, golden)
+    if d < ours.len() && d < golden.len() {
+        std.sys.Stdio.eprintln("V2_MISMATCH $label first_diff=$d ours_len=${ours.len()} golden_len=${golden.len()}")
+        fail ba_fluid_gpu.err_geom("$label bytes differ at offset $d")
+    }
+    if ours.len() != golden.len() {
+        std.sys.Stdio.eprintln("V2_MISMATCH $label length_diff=$d ours_len=${ours.len()} golden_len=${golden.len()}")
+        fail ba_fluid_gpu.err_geom("$label length differs: ${ours.len()} vs ${golden.len()}")
+    }
+}
+
+priv fn cv2_diff_golden_small_bfld(oracle_dir: str) needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    // ---- bfld_v2_vl.bfluid
+    let vl_bytes = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bfld_v2_vl.bfluid"))?
+    assert vl_bytes.len() == 494u64
+    assert ba_fluid_gpu.blake3_bytes_hex(vl_bytes.view_of()) == "344887dc8fb714799c80fc428f27a92bfe768e0fcb0a5802c88c63d5b1485dd6"
+    let h_vl = ba_fluid_gpu.export.read_bfluid_header(vl_bytes.view_of())?
+    assert h_vl.version == 2u32 && h_vl.frame == 4242u32
+    assert h_vl.mc_vertices == 4u64 && h_vl.mc_indices == 6u64
+    assert h_vl.sphere_count == 0u64 && h_vl.whitewater_count == 3u64
+    assert h_vl.flags == 0x00000fcbu32
+    assert h_vl.transform.is_identity()
+    assert ((h_vl.expanded_vertices() ?? 0u64) == 4u64) && h_vl.expanded_vertices().is_some()
+    assert ((h_vl.expanded_triangles() ?? 0u64) == 2u64) && h_vl.expanded_triangles().is_some()
+    let p_vl = ba_fluid_gpu.export.read_bfluid_parts_bytes(vl_bytes.view_of())?
+    assert p_vl.mesh.positions.len() == 4u64 && p_vl.mesh.indices.len() / 3u64 == 2u64
+    assert p_vl.ballistic_spheres.len() == 0u64 && p_vl.whitewater.len() == 3u64 && p_vl.droplets.len() == 0u64
+    cv2_assert_bits3(p_vl.mesh.positions[0u64], 0xb2cc0000u32, 0xb2cc0000u32, 0x00000000u32)
+    cv2_assert_bits3(p_vl.mesh.normals[0u64], 0x00000000u32, 0x00000000u32, 0x3f800000u32)
+    cv2_assert_bits3(p_vl.mesh.velocities[0u64], 0x3dccc000u32, 0x00000000u32, 0x00000000u32)
+    cv2_assert_bits4(p_vl.whitewater[0u64].pos_life, 0x3e7ffffdu32, 0x3efffffeu32, 0x3f3fffffu32, 0x3fc00000u32)
+    cv2_assert_bits4(p_vl.whitewater[0u64].vel_kind, 0x3f000000u32, 0xbe800000u32, 0x3e000000u32, 0x00000000u32)
+    cv2_assert_bits4(p_vl.whitewater[0u64].meta, 0x3d800080u32, 0x40000000u32, 0x3f000000u32, 0x00000000u32)
+
+    // ---- bfld_v2_lossless.bfluid
+    let loss_bytes = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bfld_v2_lossless.bfluid"))?
+    assert loss_bytes.len() == 685u64
+    assert ba_fluid_gpu.blake3_bytes_hex(loss_bytes.view_of()) == "17a45f0c454c65b954a01eee14d6db2b580e7f84262c5581a729423c0c01505d"
+    let h_loss = ba_fluid_gpu.export.read_bfluid_header(loss_bytes.view_of())?
+    assert h_loss.version == 2u32 && h_loss.frame == 4242u32
+    assert h_loss.mc_vertices == 4u64 && h_loss.mc_indices == 9u64
+    assert h_loss.sphere_count == 2u64 && h_loss.whitewater_count == 2u64
+    assert h_loss.flags == 0x00000010u32
+    assert h_loss.transform.is_identity()
+    assert (h_loss.expanded_vertices() ?? 0u64) == 88u64
+    assert (h_loss.expanded_triangles() ?? 0u64) == 163u64
+    let p_loss = ba_fluid_gpu.export.read_bfluid_parts_bytes(loss_bytes.view_of())?
+    assert p_loss.mesh.positions.len() == 4u64 && p_loss.mesh.indices.len() / 3u64 == 3u64
+    assert p_loss.ballistic_spheres.len() == 2u64 && p_loss.whitewater.len() == 2u64 && p_loss.droplets.len() == 0u64
+    cv2_assert_bits3(p_loss.mesh.positions[0u64], 0x80000000u32, 0xc0500000u32, 0x00000001u32)
+    cv2_assert_bits3(p_loss.mesh.normals[0u64], 0x3f000000u32, 0xbe800000u32, 0x3f400000u32)
+    cv2_assert_bits3(p_loss.mesh.velocities[0u64], 0x80000000u32, 0x447a0000u32, 0x9e3ce508u32)
+    let sp0 = p_loss.ballistic_spheres[0u64]
+    cv2_assert_bits3(sp0.centre, 0x3f000000u32, 0x3f800000u32, 0x3fc00000u32)
+    assert std.f32.to_bits(sp0.radius) == 0x3e800000u32
+    cv2_assert_bits3(sp0.velocity, 0x3f800000u32, 0xbf000000u32, 0x3e800000u32)
+    cv2_assert_bits4(p_loss.whitewater[0u64].pos_life, 0x80000000u32, 0x3f000000u32, 0x3fc00000u32, 0x3f400000u32)
+    cv2_assert_bits4(p_loss.whitewater[0u64].vel_kind, 0x3e800000u32, 0xbf000000u32, 0x3f800000u32, 0x00000000u32)
+    cv2_assert_bits4(p_loss.whitewater[0u64].meta, 0x80000000u32, 0x3f800001u32, 0x3f000000u32, 0x3fc00000u32)
+
+    // ---- bfld_v2_spheres.bfluid
+    let sph_bytes = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bfld_v2_spheres.bfluid"))?
+    assert sph_bytes.len() == 625u64
+    assert ba_fluid_gpu.blake3_bytes_hex(sph_bytes.view_of()) == "ac5d39cf3bf63347f09dc97926653fbf8748781b3ae02e83d6a016427d6f8d87"
+    let h_sph = ba_fluid_gpu.export.read_bfluid_header(sph_bytes.view_of())?
+    assert h_sph.version == 2u32 && h_sph.frame == 77u32
+    assert h_sph.mc_vertices == 4u64 && h_sph.mc_indices == 6u64
+    assert h_sph.sphere_count == 2u64 && h_sph.whitewater_count == 2u64
+    assert h_sph.flags == 0x00001febu32
+    let expected_t = cv2_hex_decode("0000803f000000c00000003f5b2c613e287838be40fab93e4524633f")
+    let got_t = h_sph.transform.to_le_bytes()
+    assert expected_t.len() == 28u64
+    let ti = 0u64
+    while ti < 28u64 {
+        assert got_t[ti] == expected_t[ti]
+        ti += 1u64
+    }
+    assert (h_sph.expanded_vertices() ?? 0u64) == 88u64
+    assert (h_sph.expanded_triangles() ?? 0u64) == 162u64
+    let p_sph = ba_fluid_gpu.export.read_bfluid_parts_bytes(sph_bytes.view_of())?
+    assert p_sph.mesh.positions.len() == 4u64 && p_sph.mesh.indices.len() / 3u64 == 2u64
+    assert p_sph.ballistic_spheres.len() == 2u64 && p_sph.whitewater.len() == 2u64 && p_sph.droplets.len() == 0u64
+    cv2_assert_bits3(p_sph.mesh.positions[0u64], 0xb2cc0000u32, 0xb2cc0000u32, 0x00000000u32)
+    cv2_assert_bits3(p_sph.mesh.normals[0u64], 0x3f199999u32, 0x00000000u32, 0x3f4cccccu32)
+    cv2_assert_bits3(p_sph.mesh.velocities[0u64], 0x3dccc000u32, 0x00000000u32, 0x00000000u32)
+    let ssp = p_sph.ballistic_spheres[0u64]
+    cv2_assert_bits3(ssp.centre, 0x3effffffu32, 0x3f7fffffu32, 0x3fc00000u32)
+    assert std.f32.to_bits(ssp.radius) == 0x3e800000u32
+    cv2_assert_bits3(ssp.velocity, 0x3f800000u32, 0xbf000000u32, 0x3e800000u32)
+    cv2_assert_bits4(p_sph.whitewater[0u64].pos_life, 0x3e7ffffeu32, 0x3effffffu32, 0x3f400000u32, 0x3fc00000u32)
+    cv2_assert_bits4(p_sph.whitewater[0u64].vel_kind, 0x3f000000u32, 0xbe800000u32, 0x3e000000u32, 0x00000000u32)
+    cv2_assert_bits4(p_sph.whitewater[0u64].meta, 0x3d800000u32, 0x40000000u32, 0x3f000000u32, 0x00000000u32)
+
+    // ---- bfld_v2_ww.bfluid
+    let ww_bytes = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bfld_v2_ww.bfluid"))?
+    assert ww_bytes.len() == 316u64
+    assert ba_fluid_gpu.blake3_bytes_hex(ww_bytes.view_of()) == "882bc80aec71e815df8ba7bdad546a30c0fd00984b460d25c898a87061713384"
+    let h_ww = ba_fluid_gpu.export.read_bfluid_header(ww_bytes.view_of())?
+    assert h_ww.version == 2u32 && h_ww.frame == 7u32
+    assert h_ww.mc_vertices == 0u64 && h_ww.mc_indices == 0u64
+    assert h_ww.sphere_count == 0u64 && h_ww.whitewater_count == 3u64
+    assert h_ww.flags == 0x00000fc0u32
+    assert h_ww.transform.is_identity()
+    assert (h_ww.expanded_vertices() ?? 1u64) == 0u64
+    assert (h_ww.expanded_triangles() ?? 1u64) == 0u64
+    let p_ww = ba_fluid_gpu.export.read_bfluid_parts_bytes(ww_bytes.view_of())?
+    assert p_ww.mesh.positions.len() == 0u64 && p_ww.mesh.indices.len() == 0u64 && p_ww.whitewater.len() == 3u64
+    assert p_ww.ballistic_spheres.len() == 0u64 && p_ww.droplets.len() == 0u64
+    cv2_assert_bits4(p_ww.whitewater[0u64].pos_life, 0x3e7ffffdu32, 0x3efffffeu32, 0x3f3fffffu32, 0x3fc00000u32)
+    cv2_assert_bits4(p_ww.whitewater[0u64].vel_kind, 0x3f000000u32, 0xbe800000u32, 0x3e000000u32, 0x00000000u32)
+    cv2_assert_bits4(p_ww.whitewater[0u64].meta, 0x3d800000u32, 0x40000000u32, 0x3f000000u32, 0x00000000u32)
+}
+
+priv fn cv2_diff_golden_dambreak(oracle_dir: str) needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let vl_bytes = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bfld_v2_dambreak_vl.bfluid"))?
+    assert vl_bytes.len() == 37682u64
+    assert ba_fluid_gpu.blake3_bytes_hex(vl_bytes.view_of()) == "45fd1ef8856f70bf1e7b0cbe1724edec704b9ee528d1ab6996779b56cca06090"
+    let h_vl = ba_fluid_gpu.export.read_bfluid_header(vl_bytes.view_of())?
+    assert h_vl.version == 2u32 && h_vl.frame == 10u32
+    assert h_vl.mc_vertices == 2001u64 && h_vl.mc_indices == 11994u64
+    assert h_vl.sphere_count == 0u64 && h_vl.whitewater_count == 0u64
+    assert h_vl.flags == 0x0000100bu32
+    assert h_vl.transform.is_identity()
+    assert (h_vl.expanded_vertices() ?? 0u64) == 2001u64
+    assert (h_vl.expanded_triangles() ?? 0u64) == 3998u64
+    let p_vl = ba_fluid_gpu.export.read_bfluid_parts_bytes(vl_bytes.view_of())?
+    assert p_vl.mesh.positions.len() == 2001u64 && p_vl.mesh.indices.len() / 3u64 == 3998u64
+    assert p_vl.ballistic_spheres.len() == 0u64 && p_vl.whitewater.len() == 0u64 && p_vl.droplets.len() == 0u64
+    cv2_assert_bits3(p_vl.mesh.positions[0u64], 0x3d993d58u32, 0x3f5bb0ebu32, 0x3ec9f14cu32)
+    cv2_assert_bits3(p_vl.mesh.normals[0u64], 0xbf7fc7dcu32, 0x3d280a59u32, 0xbbb1cf2du32)
+    cv2_assert_bits3(p_vl.mesh.velocities[0u64], 0xbd034000u32, 0x3c5ae000u32, 0xbfcf6000u32)
+
+    let loss_bytes = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bfld_v2_dambreak_lossless.bfluid"))?
+    assert loss_bytes.len() == 76353u64
+    assert ba_fluid_gpu.blake3_bytes_hex(loss_bytes.view_of()) == "59781f5b7c0b88937ec6c2f68cd7bded6959a9d7c5f391ac7c3857b05a4bc69c"
+    let h_loss = ba_fluid_gpu.export.read_bfluid_header(loss_bytes.view_of())?
+    assert h_loss.version == 2u32 && h_loss.frame == 10u32
+    assert h_loss.mc_vertices == 2001u64 && h_loss.mc_indices == 11994u64
+    assert h_loss.sphere_count == 0u64 && h_loss.whitewater_count == 0u64
+    assert h_loss.flags == 0x00000010u32
+    assert h_loss.transform.is_identity()
+    assert (h_loss.expanded_vertices() ?? 0u64) == 2001u64
+    assert (h_loss.expanded_triangles() ?? 0u64) == 3998u64
+    let p_loss = ba_fluid_gpu.export.read_bfluid_parts_bytes(loss_bytes.view_of())?
+    assert p_loss.mesh.positions.len() == 2001u64 && p_loss.mesh.indices.len() / 3u64 == 3998u64
+    cv2_assert_bits3(p_loss.mesh.positions[0u64], 0x3d993b82u32, 0x3f5bb188u32, 0x3ec9f336u32)
+    cv2_assert_bits3(p_loss.mesh.normals[0u64], 0xbf7fc74bu32, 0x3d28f09cu32, 0xbbaf0cb8u32)
+    cv2_assert_bits3(p_loss.mesh.velocities[0u64], 0xbd034ea8u32, 0x3c5ad86eu32, 0xbfcf63e6u32)
+}
+
+priv fn cv2_diff_golden_bsat_bnst(oracle_dir: str) needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    // BSAT v2 VL.
+    let bvl = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bsat_v2_vl.scalars"))?
+    assert bvl.len() == 240u64
+    assert ba_fluid_gpu.blake3_bytes_hex(bvl.view_of()) == "c55529aa6680e9f2aa17a36c4cfdb093cb5be02c7838c7b49299fc7bd98ad84a"
+    let (vv, fv, nv, cv) = ba_fluid_gpu.scalars.read_scalars_header(bvl.view_of())?
+    assert vv == 2u32 && fv == 7u32 && nv == 4u64 && cv == 6u64
+    let dvl = ba_fluid_gpu.scalars.decode_scalars_bytes(bvl.view_of(), 7u32, 4u64)?
+    assert dvl.len() == 6u64
+    assert dvl[0u64].name == "mix_color_r" && dvl[1u64].name == "mix_color_g" && dvl[2u64].name == "mix_color_b"
+    assert dvl[3u64].name == "mix_roughness" && dvl[4u64].name == "foam_density" && dvl[5u64].name == "foam_age"
+    cv2_assert_col4(dvl[0u64].values.view_of(), 0x00000000u32, 0x3e800000u32, 0x3f000000u32, 0x3f800000u32)
+    cv2_assert_col4(dvl[1u64].values.view_of(), 0x3f400000u32, 0x3f400000u32, 0x3f400000u32, 0x3f400000u32)
+    cv2_assert_col4(dvl[2u64].values.view_of(), 0x00000000u32, 0x00000000u32, 0x00000000u32, 0x00000000u32)
+    cv2_assert_col4(dvl[3u64].values.view_of(), 0x3c4cc000u32, 0x3cccc000u32, 0x3d4cc000u32, 0x3dccc000u32)
+    cv2_assert_col4(dvl[4u64].values.view_of(), 0x00000000u32, 0x3e000000u32, 0x3ec00000u32, 0x3f600000u32)
+    cv2_assert_col4(dvl[5u64].values.view_of(), 0x38d1c000u32, 0x3b032000u32, 0x3f000000u32, 0x3fa00000u32)
+
+    // BSAT v2 Lossless.
+    let bll = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bsat_v2_lossless.scalars"))?
+    assert bll.len() == 256u64
+    assert ba_fluid_gpu.blake3_bytes_hex(bll.view_of()) == "12dcbeab35950df23ca1d5fdf845915f87a0de836afafd8e8474aee158debc1f"
+    let (vl2, fl2, nl2, cl2) = ba_fluid_gpu.scalars.read_scalars_header(bll.view_of())?
+    assert vl2 == 2u32 && fl2 == 7u32 && nl2 == 4u64 && cl2 == 6u64
+    let dll = ba_fluid_gpu.scalars.decode_scalars_bytes(bll.view_of(), 7u32, 4u64)?
+    assert dll.len() == 6u64
+    cv2_assert_col4(dll[0u64].values.view_of(), 0x00000000u32, 0x3e800000u32, 0x3f000000u32, 0x3f800000u32)
+    cv2_assert_col4(dll[1u64].values.view_of(), 0x3f400000u32, 0x3f400000u32, 0x3f400000u32, 0x3f400000u32)
+    cv2_assert_col4(dll[2u64].values.view_of(), 0x00000000u32, 0x00000000u32, 0x00000000u32, 0x00000000u32)
+    cv2_assert_col4(dll[3u64].values.view_of(), 0x3c4ccccdu32, 0x3ccccccdu32, 0x3d4ccccdu32, 0x3dcccccdu32)
+    cv2_assert_col4(dll[4u64].values.view_of(), 0x00000000u32, 0x3e000000u32, 0x3ec00000u32, 0x3f600000u32)
+    cv2_assert_col4(dll[5u64].values.view_of(), 0x38d1b717u32, 0x3b03126fu32, 0x3f000000u32, 0x3fa00000u32)
+
+    // BNST v2 Compact.
+    let nvl = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bnst_v2_vl.bnst"))?
+    assert nvl.len() == 540u64
+    assert ba_fluid_gpu.blake3_bytes_hex(nvl.view_of()) == "fa3eab7cad5dd925b810a0f174c4a9adbca1d8833d3f8061e55bf4c0265aec8a"
+    assert nvl[0u64] == 66u8 && nvl[1u64] == 78u8 && nvl[2u64] == 83u8 && nvl[3u64] == 84u8
+    assert std.bytes.load_u32_le(nvl.view_of(), 4u64) == 2u32
+    assert std.bytes.load_u32_le(nvl.view_of(), 8u64) == 0x0000000cu32
+    let snvl = ba_fluid_gpu.nested.read_bnst_bytes(nvl.view_of())?
+    assert snvl.cells.len() == 150u64
+    assert snvl.cells[0u64].ijk[0] == 0u32 && snvl.cells[0u64].ijk[1] == 0u32 && snvl.cells[0u64].ijk[2] == 0u32
+    cv2_assert_bits3(snvl.cells[0u64].vel_world, 0xbf000000u32, 0x00000000u32, 0xbe800000u32)
+    assert std.f32.to_bits(snvl.cells[0u64].occupancy) == 0x3e000000u32
+
+    // BNST v2 Lossless.
+    let nll = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bnst_v2_lossless.bnst"))?
+    assert nll.len() == 582u64
+    assert ba_fluid_gpu.blake3_bytes_hex(nll.view_of()) == "d2450b85e22bf9b864c9eabdf3228da31a706b9501627bfca7ca9bdee0d26734"
+    assert nll[0u64] == 66u8 && nll[1u64] == 78u8 && nll[2u64] == 83u8 && nll[3u64] == 84u8
+    assert std.bytes.load_u32_le(nll.view_of(), 4u64) == 2u32
+    assert std.bytes.load_u32_le(nll.view_of(), 8u64) == 0x00000008u32
+    let snll = ba_fluid_gpu.nested.read_bnst_bytes(nll.view_of())?
+    assert snll.cells.len() == 150u64
+    assert snll.cells[0u64].ijk[0] == 0u32 && snll.cells[0u64].ijk[1] == 0u32 && snll.cells[0u64].ijk[2] == 0u32
+    cv2_assert_bits3(snll.cells[0u64].vel_world, 0xbf000000u32, 0x00000000u32, 0xbe800000u32)
+    assert std.f32.to_bits(snll.cells[0u64].occupancy) == 0x3e000000u32
+}
+
+priv fn cv2_diff_v1_rejections(oracle_dir: str) needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let dam = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "dam_break_f10.bfluid"))?
+    assert (try ba_fluid_gpu.export.read_bfluid_header(dam.view_of())).is_err()
+    assert (try ba_fluid_gpu.export.read_bfluid_parts_bytes(dam.view_of())).is_err()
+    assert (try ba_fluid_gpu.export.read_bfluid_bytes(dam.view_of())).is_err()
+
+    let nested_v1 = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "nested_v1.bnst"))?
+    assert (try ba_fluid_gpu.nested.read_bnst_bytes(nested_v1.view_of())).is_err()
+
+    let seq_dir = ba_fluid_gpu.path_join(oracle_dir, "sequence_v1")
+    let scalar_names: [str; 4] = ["frame_0001.scalars", "frame_0002.scalars", "spray_0001.scalars", "spray_0002.scalars"]
+    let i = 0u64
+    while i < 4u64 {
+        let path = ba_fluid_gpu.path_join(seq_dir, scalar_names[i])
+        let bytes = cv2_read_path(path)?
+        assert (try ba_fluid_gpu.scalars.read_scalars_header(bytes.view_of())).is_err()
+        assert (try ba_fluid_gpu.scalars.decode_scalars_bytes(bytes.view_of(), 1u32, 4u64)).is_err()
+        i += 1u64
+    }
+    let bfluid_names: [str; 4] = ["frame_0001.bfluid", "frame_0002.bfluid", "spray_0001.bfluid", "spray_0002.bfluid"]
+    let j = 0u64
+    while j < 4u64 {
+        let path = ba_fluid_gpu.path_join(seq_dir, bfluid_names[j])
+        let bytes = cv2_read_path(path)?
+        assert (try ba_fluid_gpu.export.read_bfluid_header(bytes.view_of())).is_err()
+        assert (try ba_fluid_gpu.export.read_bfluid_parts_bytes(bytes.view_of())).is_err()
+        j += 1u64
+    }
+}
+
+priv fn cv2_quad_mesh(
+    normals: Vec<[f32; 3]>,
+    indices: Vec<u32>,
+) -> ba_fluid_gpu.FluidMesh {
+    let positions = Vec.with_capacity<[f32; 3]>(4u64)
+    positions.push([0.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 1.0f32, 0.0f32])
+    positions.push([0.0f32, 1.0f32, 0.0f32])
+    let velocities = Vec.with_capacity<[f32; 3]>(4u64)
+    velocities.push([0.1f32, 0.0f32, 0.0f32])
+    velocities.push([0.2f32, 0.0f32, 0.0f32])
+    velocities.push([0.3f32, 0.0f32, 0.0f32])
+    velocities.push([0.4f32, 0.0f32, 0.0f32])
+    ba_fluid_gpu.FluidMesh {
+        positions: move positions,
+        normals: normals.clone(),
+        velocities: move velocities,
+        indices: indices.clone(),
+    }
+}
+
+priv fn cv2_ww3() -> Vec<ba_fluid_gpu.GpuWhitewater> {
+    let out = Vec.with_capacity<ba_fluid_gpu.GpuWhitewater>(3u64)
+    out.push(ba_fluid_gpu.GpuWhitewater {
+        pos_life: [0.25f32, 0.5f32, 0.75f32, 1.5f32],
+        vel_kind: [0.5f32, -0.25f32, 0.125f32, 0.0f32],
+        meta: [0.0625f32, 2.0f32, 0.5f32, 0.0f32],
+    })
+    out.push(ba_fluid_gpu.GpuWhitewater {
+        pos_life: [1.25f32, 1.5f32, 1.75f32, 0.75f32],
+        vel_kind: [-0.5f32, 0.25f32, -0.125f32, 1.0f32],
+        meta: [0.03125f32, 1.5f32, 0.25f32, 1.0f32],
+    })
+    out.push(ba_fluid_gpu.GpuWhitewater {
+        pos_life: [2.25f32, 2.5f32, 2.75f32, 1.5f32],
+        vel_kind: [0.0f32, 0.5f32, 0.0f32, 2.0f32],
+        meta: [0.125f32, 2.0f32, 0.5f32, 2.0f32],
+    })
+    move out
+}
+
+priv fn cv2_spheres2() -> Vec<ba_fluid_gpu.BallisticSphere> {
+    let out = Vec.with_capacity<ba_fluid_gpu.BallisticSphere>(2u64)
+    out.push(ba_fluid_gpu.BallisticSphere {
+        centre: [0.5f32, 1.0f32, 1.5f32],
+        radius: 0.25f32,
+        velocity: [1.0f32, -0.5f32, 0.25f32],
+    })
+    out.push(ba_fluid_gpu.BallisticSphere {
+        centre: [2.0f32, 3.0f32, 4.0f32],
+        radius: 0.125f32,
+        velocity: [-1.0f32, 0.75f32, -0.25f32],
+    })
+    move out
+}
+
+priv fn cv2_diff_encoder_parity(oracle_dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { ba_fluid_gpu.FluidError } {
+    let ww = cv2_ww3()
+    let quad_idx: Vec<u32> = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+
+    // bfld_v2_vl
+    let qpos = Vec.with_capacity<[f32; 3]>(4u64)
+    qpos.push([0.0f32, 0.0f32, 0.0f32])
+    qpos.push([1.0f32, 0.0f32, 0.0f32])
+    qpos.push([1.0f32, 1.0f32, 0.0f32])
+    qpos.push([0.0f32, 1.0f32, 0.0f32])
+    let qnorm = ba_fluid_gpu.mesh_ops.compute_normals_with_fallback(qpos.view_of(), quad_idx.view_of(), [0.0f32, 0.0f32, 1.0f32])
+    let vl_frame = ba_fluid_gpu.export.BfluidFrame {
+        frame: 4242u32,
+        mesh: cv2_quad_mesh(qnorm, quad_idx),
+        whitewater: ww.clone(),
+    }
+    let vl_opts = ba_fluid_gpu.export.BfluidWriteOptions.default()
+    vl_opts.compression = ba_fluid_gpu.config.CacheCompression.VisuallyLossless
+    vl_opts.pos_step = .Some(0.001f32)
+    vl_opts.ww_drop_time = .Some(1.0f32)
+    let empty_spheres: Vec<ba_fluid_gpu.BallisticSphere> = []
+    let our_vl = ba_fluid_gpu.export.write_bfluid_v2_bytes(vl_frame, empty_spheres.view_of(), vl_opts)?
+    let gold_vl = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bfld_v2_vl.bfluid"))?
+    cv2_assert_bytes_match("bfld_v2_vl.bfluid", our_vl.view_of(), gold_vl.view_of())?
+
+    // bfld_v2_lossless
+    let lpos = Vec.with_capacity<[f32; 3]>(4u64)
+    lpos.push([std.f32.from_bits(0x80000000u32), -3.25f32, std.f32.from_bits(1u32)])
+    lpos.push([std.f32.from_bits(0x3a83126fu32), 0.0f32, std.f32.from_bits(0x80000000u32)])
+    lpos.push([1.0f32, std.f32.from_bits(0x7f7fffffu32), 1.0e-30f32])
+    lpos.push([-1.5f32, 2.5f32, 0.125f32])
+    let lnorm = Vec.with_capacity<[f32; 3]>(4u64)
+    lnorm.push([0.5f32, -0.25f32, 0.75f32])
+    lnorm.push([std.f32.from_bits(0x80000000u32), 0.0f32, -1.0f32])
+    lnorm.push([0.1f32, 0.2f32, 0.3f32])
+    lnorm.push([1.0f32, 0.0f32, 0.0f32])
+    let lvel = Vec.with_capacity<[f32; 3]>(4u64)
+    lvel.push([std.f32.from_bits(0x80000000u32), 1000.0f32, -1.0e-20f32])
+    lvel.push([0.5f32, -0.25f32, 3.0f32])
+    lvel.push([1.0e6f32, -2.0e5f32, 0.0f32])
+    lvel.push([0.001f32, 0.002f32, 0.003f32])
+    let lidx: Vec<u32> = [0u32, 1u32, 2u32, 2u32, 3u32, 0u32, 0u32, 2u32, 1u32]
+    let lmesh = ba_fluid_gpu.FluidMesh {
+        positions: move lpos,
+        normals: move lnorm,
+        velocities: move lvel,
+        indices: move lidx,
+    }
+    let lww = Vec.with_capacity<ba_fluid_gpu.GpuWhitewater>(2u64)
+    lww.push(ba_fluid_gpu.GpuWhitewater {
+        pos_life: [std.f32.from_bits(0x80000000u32), 0.5f32, 1.5f32, 0.75f32],
+        vel_kind: [0.25f32, -0.5f32, 1.0f32, 0.0f32],
+        meta: [std.f32.from_bits(0x80000000u32), 1.0000001f32, 0.5f32, 1.5f32],
+    })
+    lww.push(ba_fluid_gpu.GpuWhitewater {
+        pos_life: [2.0f32, -3.0f32, 4.0f32, std.f32.from_bits(0x80000000u32)],
+        vel_kind: [-1.0f32, 70000.0f32, 0.125f32, 2.0f32],
+        meta: [0.125f32, 2.0f32, 0.25f32, std.f32.from_bits(0x80000000u32)],
+    })
+    let loss_frame = ba_fluid_gpu.export.BfluidFrame {
+        frame: 4242u32,
+        mesh: move lmesh,
+        whitewater: move lww,
+    }
+    let sp2a = cv2_spheres2()
+    let our_loss = ba_fluid_gpu.export.write_bfluid_v2_bytes(loss_frame, sp2a.view_of(), ba_fluid_gpu.export.BfluidWriteOptions.lossless())?
+    let gold_loss = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bfld_v2_lossless.bfluid"))?
+    cv2_assert_bytes_match("bfld_v2_lossless.bfluid", our_loss.view_of(), gold_loss.view_of())?
+
+    // bfld_v2_spheres
+    let over_norm = qnorm.clone()
+    over_norm[0u64] = [0.6f32, 0.0f32, 0.8f32]
+    let ww2 = Vec.with_capacity<ba_fluid_gpu.GpuWhitewater>(2u64)
+    ww2.push(ww[0u64])
+    ww2.push(ww[1u64])
+    let sph_frame = ba_fluid_gpu.export.BfluidFrame {
+        frame: 77u32,
+        mesh: cv2_quad_mesh(over_norm, quad_idx),
+        whitewater: move ww2,
+    }
+    let transform = ba_fluid_gpu.transform.DomainTransform.from_euler_xyz([1.0f32, -2.0f32, 0.5f32], [0.3f32, -0.5f32, 0.7f32])?
+    let sph_opts = ba_fluid_gpu.export.BfluidWriteOptions.default()
+    sph_opts.compression = ba_fluid_gpu.config.CacheCompression.VisuallyLossless
+    sph_opts.pos_step = .Some(0.001f32)
+    sph_opts.transform = transform
+    sph_opts.ww_radius_step = .Some(0.00025f32)
+    sph_opts.ww_lifetime_cap = .Some(2.0f32)
+    let sp2b = cv2_spheres2()
+    let our_sph = ba_fluid_gpu.export.write_bfluid_v2_bytes(sph_frame, sp2b.view_of(), sph_opts)?
+    let gold_sph = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bfld_v2_spheres.bfluid"))?
+    cv2_assert_bytes_match("bfld_v2_spheres.bfluid", our_sph.view_of(), gold_sph.view_of())?
+
+    // bfld_v2_ww
+    let ww_frame = ba_fluid_gpu.export.BfluidFrame {
+        frame: 7u32,
+        mesh: ba_fluid_gpu.FluidMesh {},
+        whitewater: move ww,
+    }
+    let ww_opts = ba_fluid_gpu.export.BfluidWriteOptions.default()
+    ww_opts.compression = ba_fluid_gpu.config.CacheCompression.VisuallyLossless
+    ww_opts.pos_step = .Some(0.001f32)
+    ww_opts.ww_drop_time = .Some(1.0f32)
+    ww_opts.ww_radius_step = .Some(0.00025f32)
+    ww_opts.ww_lifetime_cap = .Some(2.0f32)
+    let our_ww = ba_fluid_gpu.export.write_bfluid_v2_bytes(ww_frame, empty_spheres.view_of(), ww_opts)?
+    let gold_ww = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bfld_v2_ww.bfluid"))?
+    cv2_assert_bytes_match("bfld_v2_ww.bfluid", our_ww.view_of(), gold_ww.view_of())?
+
+    // BSAT v2 exact encoder parity.
+    let cols = cv2_golden_scalar_cols()
+    let our_bvl = ba_fluid_gpu.scalars.encode_scalars_v2(7u32, 4u64, cols, ba_fluid_gpu.config.CacheCompression.VisuallyLossless)?
+    let gold_bvl = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bsat_v2_vl.scalars"))?
+    cv2_assert_bytes_match("bsat_v2_vl.scalars", our_bvl.view_of(), gold_bvl.view_of())?
+    let our_bll = ba_fluid_gpu.scalars.encode_scalars_v2(7u32, 4u64, cols, ba_fluid_gpu.config.CacheCompression.Lossless)?
+    let gold_bll = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bsat_v2_lossless.scalars"))?
+    cv2_assert_bytes_match("bsat_v2_lossless.scalars", our_bll.view_of(), gold_bll.view_of())?
+
+    // BNST v2 exact encoder parity.
+    let snap = cv2_make_coarse_snapshot()
+    let our_nvl = ba_fluid_gpu.nested.write_bnst_v2_bytes(snap, ba_fluid_gpu.nested.BnstCompression.Compact)?
+    let gold_nvl = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bnst_v2_vl.bnst"))?
+    cv2_assert_bytes_match("bnst_v2_vl.bnst[0..92]", our_nvl.view_of()[0u64..92u64], gold_nvl.view_of()[0u64..92u64])?
+    let dec_our_nvl = ba_fluid_gpu.nested.read_bnst_bytes(our_nvl.view_of())?
+    let dec_gold_nvl = ba_fluid_gpu.nested.read_bnst_bytes(gold_nvl.view_of())?
+    assert dec_our_nvl == dec_gold_nvl
+    std.sys.Stdio.eprintln("ORACLE_BNST_V2_VL header_92B=EXACT decoded=BIT_EXACT blood_bytes=${our_nvl.len()} rust_bytes=${gold_nvl.len()}")
+    let our_nll = ba_fluid_gpu.nested.write_bnst_v2_bytes(snap, ba_fluid_gpu.nested.BnstCompression.Lossless)?
+    let gold_nll = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bnst_v2_lossless.bnst"))?
+    cv2_assert_bytes_match("bnst_v2_lossless.bnst[0..92]", our_nll.view_of()[0u64..92u64], gold_nll.view_of()[0u64..92u64])?
+    let dec_our_nll = ba_fluid_gpu.nested.read_bnst_bytes(our_nll.view_of())?
+    let dec_gold_nll = ba_fluid_gpu.nested.read_bnst_bytes(gold_nll.view_of())?
+    assert dec_our_nll == dec_gold_nll
+    std.sys.Stdio.eprintln("ORACLE_BNST_V2_LL header_92B=EXACT decoded=BIT_EXACT blood_bytes=${our_nll.len()} rust_bytes=${gold_nll.len()}")
+}
+
+priv fn cv2_diff_vdb(oracle_dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { ba_fluid_gpu.FluidError } {
+    let frame = cv2_synth_vdb_frame()
+    let ours_v = ba_fluid_gpu.vdb_writer.write_vdb_bytes(frame, true)?
+    let gold_v = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "synth_vdb.vdb"))?
+    cv2_assert_bytes_match("synth_vdb.vdb", ours_v.view_of(), gold_v.view_of())?
+    let ours_n = ba_fluid_gpu.vdb_writer.write_vdb_bytes(frame, false)?
+    let gold_n = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "synth_vdb_novel.vdb"))?
+    cv2_assert_bytes_match("synth_vdb_novel.vdb", ours_n.view_of(), gold_n.view_of())?
+    std.sys.Stdio.eprintln("ORACLE_VDB_224 synth_vdb=${ours_v.len()}B synth_vdb_novel=${ours_n.len()}B BYTE_EXACT")
+}
+
+priv fn cv2_diff_reencode(
+    oracle_dir: str,
+    out_dir: str,
+) needs { std.sys.Fs, std.sys.Stdio } fails { ba_fluid_gpu.FluidError } {
+    let _ = std.sys.Fs.make_dir_all(out_dir) catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+
+    // bfld_v2_dambreak_vl / lossless
+    let dam_vl = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bfld_v2_dambreak_vl.bfluid"))?
+    let dam_vl_parts = ba_fluid_gpu.export.read_bfluid_parts_bytes(dam_vl.view_of())?
+    let dam_vl_opts = ba_fluid_gpu.export.BfluidWriteOptions.default()
+    dam_vl_opts.compression = ba_fluid_gpu.config.CacheCompression.VisuallyLossless
+    dam_vl_opts.pos_step = .Some((1.0f32 / 32.0f32) / 1024.0f32)
+    let (dam_vl_enc, _p1) = ba_fluid_gpu.export.write_bfluid_parts_bytes_with_perm(dam_vl_parts, dam_vl_opts)?
+    let _ = ba_fluid_gpu.export.read_bfluid_parts_bytes(dam_vl_enc.view_of())?
+    cv2_write_path(ba_fluid_gpu.path_join(out_dir, "bfld_v2_dambreak_vl.bfluid"), dam_vl_enc.view_of())?
+
+    let dam_ll = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bfld_v2_dambreak_lossless.bfluid"))?
+    let dam_ll_parts = ba_fluid_gpu.export.read_bfluid_parts_bytes(dam_ll.view_of())?
+    let dam_ll_opts = ba_fluid_gpu.export.BfluidWriteOptions.lossless()
+    let (dam_ll_enc, _p2) = ba_fluid_gpu.export.write_bfluid_parts_bytes_with_perm(dam_ll_parts, dam_ll_opts)?
+    let _ = ba_fluid_gpu.export.read_bfluid_parts_bytes(dam_ll_enc.view_of())?
+    cv2_write_path(ba_fluid_gpu.path_join(out_dir, "bfld_v2_dambreak_lossless.bfluid"), dam_ll_enc.view_of())?
+
+    // bfld_v2_spheres
+    let sph = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bfld_v2_spheres.bfluid"))?
+    let sph_parts = ba_fluid_gpu.export.read_bfluid_parts_bytes(sph.view_of())?
+    let sph_opts = ba_fluid_gpu.export.BfluidWriteOptions.default()
+    sph_opts.compression = ba_fluid_gpu.config.CacheCompression.VisuallyLossless
+    sph_opts.pos_step = .Some(0.001f32)
+    sph_opts.transform = sph_parts.transform
+    sph_opts.ww_radius_step = .Some(0.00025f32)
+    sph_opts.ww_lifetime_cap = .Some(2.0f32)
+    let (sph_enc, _p3) = ba_fluid_gpu.export.write_bfluid_parts_bytes_with_perm(sph_parts, sph_opts)?
+    let _ = ba_fluid_gpu.export.read_bfluid_parts_bytes(sph_enc.view_of())?
+    cv2_write_path(ba_fluid_gpu.path_join(out_dir, "bfld_v2_spheres.bfluid"), sph_enc.view_of())?
+
+    // bfld_v2_ww
+    let wwb = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bfld_v2_ww.bfluid"))?
+    let ww_parts = ba_fluid_gpu.export.read_bfluid_parts_bytes(wwb.view_of())?
+    let ww_opts = ba_fluid_gpu.export.BfluidWriteOptions.default()
+    ww_opts.compression = ba_fluid_gpu.config.CacheCompression.VisuallyLossless
+    ww_opts.pos_step = .Some(0.001f32)
+    ww_opts.ww_drop_time = .Some(1.0f32)
+    ww_opts.ww_radius_step = .Some(0.00025f32)
+    ww_opts.ww_lifetime_cap = .Some(2.0f32)
+    let (ww_enc, _p4) = ba_fluid_gpu.export.write_bfluid_parts_bytes_with_perm(ww_parts, ww_opts)?
+    let _ = ba_fluid_gpu.export.read_bfluid_parts_bytes(ww_enc.view_of())?
+    cv2_write_path(ba_fluid_gpu.path_join(out_dir, "bfld_v2_ww.bfluid"), ww_enc.view_of())?
+
+    // BSAT v2 re-encodes.
+    let bvl = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bsat_v2_vl.scalars"))?
+    let (_vv, fv, nv, _cv) = ba_fluid_gpu.scalars.read_scalars_header(bvl.view_of())?
+    let cols_vl = ba_fluid_gpu.scalars.decode_scalars_bytes(bvl.view_of(), fv, nv)?
+    let bvl_enc = ba_fluid_gpu.scalars.encode_scalars_v2(fv, nv, cols_vl, ba_fluid_gpu.config.CacheCompression.VisuallyLossless)?
+    let _ = ba_fluid_gpu.scalars.read_scalars_header(bvl_enc.view_of())?
+    cv2_write_path(ba_fluid_gpu.path_join(out_dir, "bsat_v2_vl.scalars"), bvl_enc.view_of())?
+
+    let bll = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bsat_v2_lossless.scalars"))?
+    let (_vl2, fl2, nl2, _cl2) = ba_fluid_gpu.scalars.read_scalars_header(bll.view_of())?
+    let cols_ll = ba_fluid_gpu.scalars.decode_scalars_bytes(bll.view_of(), fl2, nl2)?
+    let bll_enc = ba_fluid_gpu.scalars.encode_scalars_v2(fl2, nl2, cols_ll, ba_fluid_gpu.config.CacheCompression.Lossless)?
+    let _ = ba_fluid_gpu.scalars.read_scalars_header(bll_enc.view_of())?
+    cv2_write_path(ba_fluid_gpu.path_join(out_dir, "bsat_v2_lossless.scalars"), bll_enc.view_of())?
+
+    // BNST v2 re-encodes.
+    let nvl = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bnst_v2_vl.bnst"))?
+    let nvl_snap = ba_fluid_gpu.nested.read_bnst_bytes(nvl.view_of())?
+    let nvl_enc = ba_fluid_gpu.nested.write_bnst_v2_bytes(nvl_snap, ba_fluid_gpu.nested.BnstCompression.Compact)?
+    let _ = ba_fluid_gpu.nested.read_bnst_bytes(nvl_enc.view_of())?
+    cv2_write_path(ba_fluid_gpu.path_join(out_dir, "bnst_v2_vl.bnst"), nvl_enc.view_of())?
+
+    let nll = cv2_read_path(ba_fluid_gpu.path_join(oracle_dir, "bnst_v2_lossless.bnst"))?
+    let nll_snap = ba_fluid_gpu.nested.read_bnst_bytes(nll.view_of())?
+    let nll_enc = ba_fluid_gpu.nested.write_bnst_v2_bytes(nll_snap, ba_fluid_gpu.nested.BnstCompression.Lossless)?
+    let _ = ba_fluid_gpu.nested.read_bnst_bytes(nll_enc.view_of())?
+    cv2_write_path(ba_fluid_gpu.path_join(out_dir, "bnst_v2_lossless.bnst"), nll_enc.view_of())?
+    std.sys.Stdio.eprintln("BAKU_BLOOD_V2_OUT wrote 8 re-encoded v2 caches to $out_dir")
+}
+
+priv fn cv2_oracle_diff_inner() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { ba_fluid_gpu.FluidError } {
+    let oracle_dir = std.sys.Env.var("BAKU_ORACLE_DIR") ?? ""
+    if !oracle_dir.is_empty() {
+        cv2_diff_golden_small_bfld(oracle_dir)?
+        cv2_diff_golden_dambreak(oracle_dir)?
+        cv2_diff_golden_bsat_bnst(oracle_dir)?
+        cv2_diff_v1_rejections(oracle_dir)?
+        cv2_diff_encoder_parity(oracle_dir)?
+        cv2_diff_vdb(oracle_dir)?
+        let out_dir = std.sys.Env.var("BAKU_BLOOD_V2_OUT") ?? ""
+        if !out_dir.is_empty() {
+            cv2_diff_reencode(oracle_dir, out_dir)?
+        }
+    }
+}
+
+priv fn cv2_run_oracle_diff() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let res: Result<(), ba_fluid_gpu.FluidError> = try {
+        cv2_oracle_diff_inner()?
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Stdio.eprintln("V2_ORACLE_FAIL: ${e.message()}")
+            assert false
+        }
+    }
+}
+
+test "codec v2: Rust-oracle differential parity (goldens, v1 rejection, synth VDB, re-encode)" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        cv2_run_oracle_diff()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Regression checks: exact droplet stretch round-trip and archetype range
+// ---------------------------------------------------------------------------
+
+test "codec v2: BFLD v2 exact droplet stretch round-trips out-of-Q10 and non-Q10-exact lossless" {
+    // (i) Out-of-Q10-range stretch [1e12, 1] round-trips bit-exact in both modes.
+    let drops = cv2_make_droplets(1u64)
+    drops[0u64].r_eq = 1.0e-3f32
+    drops[0u64].centre = [0.0f32, 0.0f32, 0.0f32]
+    drops[0u64].orientation = ba_fluid_gpu.droplet_physics.ORIENT_IDENTITY
+    drops[0u64].stretch_qx = 0i16
+    drops[0u64].stretch_qy = 0i16
+    drops[0u64].flags = 2u8
+    drops[0u64].archetype_id = 0u8
+    let parts = cv2_parts_with_droplets(7001u32, drops)
+    let sv = Vec.with_capacity<[f32; 2]>(1u64)
+    sv.push([1.0e12f32, 1.0f32])
+    parts.droplet_exact_stretch = move sv
+
+    let vl_opts = cv2_bfld_v2_opts(true)
+    let vl_bytes = cv2_write_parts_bytes(parts, vl_opts)?
+    let h_vl = ba_fluid_gpu.export.read_bfluid_header(vl_bytes.view_of())?
+    assert (h_vl.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_STRETCH_LOG2) == 0u32
+    let p_vl = ba_fluid_gpu.export.read_bfluid_parts_bytes(vl_bytes.view_of())?
+    assert p_vl.droplets.len() == 1u64
+    assert p_vl.droplet_exact_stretch.len() == 1u64
+    assert std.f32.to_bits(p_vl.droplet_exact_stretch[0u64][0u64]) == std.f32.to_bits(1.0e12f32)
+    assert std.f32.to_bits(p_vl.droplet_exact_stretch[0u64][1u64]) == std.f32.to_bits(1.0f32)
+    assert p_vl.droplets[0u64].stretch_qx == 0i16 && p_vl.droplets[0u64].stretch_qy == 0i16
+    let bank1 = ba_fluid_gpu.droplet_bank.ArchetypeBank.new()
+    let proto1 = bank1.get_or_build(0u8, 0u8)?
+    let d_vl = p_vl.droplets[0u64]
+    let m_vl = d_vl.to_transform_3x4_with_stretch(1.0e12f32, 1.0f32)?
+    // Check principal semi-axes directly in the droplet's rotated frame (10-bit smallest-three
+    // ORIENT_IDENTITY has a ~0.00138 rad midpoint tilt that would mix 1e9 X into world-axis Y).
+    let ax_vl = std.f64.sqrt(m_vl[0].to_f64() * m_vl[0].to_f64() + m_vl[4].to_f64() * m_vl[4].to_f64() + m_vl[8].to_f64() * m_vl[8].to_f64())
+    let ay_vl = std.f64.sqrt(m_vl[1].to_f64() * m_vl[1].to_f64() + m_vl[5].to_f64() * m_vl[5].to_f64() + m_vl[9].to_f64() * m_vl[9].to_f64())
+    let az_vl = std.f64.sqrt(m_vl[2].to_f64() * m_vl[2].to_f64() + m_vl[6].to_f64() * m_vl[6].to_f64() + m_vl[10].to_f64() * m_vl[10].to_f64())
+    assert std.f64.abs((ax_vl / ay_vl) / 1.0e12f64 - 1.0f64) < 1.0e-4f64
+    assert std.f64.abs((ay_vl / az_vl) / 1.0e12f64 - 1.0f64) < 1.0e-4f64
+    let frame_vl = p_vl.into_frame()?
+    assert frame_vl.mesh.positions.len() == proto1.positions.len()
+    let min_x_vl = frame_vl.mesh.positions[0u64][0u64]
+    let max_x_vl = min_x_vl
+    let vi_vl = 0u64
+    while vi_vl < proto1.positions.len() {
+        let vp = proto1.positions[vi_vl]
+        let got = frame_vl.mesh.positions[vi_vl]
+        let ex0 = m_vl[0] * vp[0] + m_vl[1] * vp[1] + m_vl[2] * vp[2] + m_vl[3]
+        let ex1 = m_vl[4] * vp[0] + m_vl[5] * vp[1] + m_vl[6] * vp[2] + m_vl[7]
+        let ex2 = m_vl[8] * vp[0] + m_vl[9] * vp[1] + m_vl[10] * vp[2] + m_vl[11]
+        assert std.f32.is_finite(got[0]) && std.f32.is_finite(got[1]) && std.f32.is_finite(got[2])
+        assert std.f32.to_bits(got[0]) == std.f32.to_bits(ex0)
+        assert std.f32.to_bits(got[1]) == std.f32.to_bits(ex1)
+        assert std.f32.to_bits(got[2]) == std.f32.to_bits(ex2)
+        if got[0] < min_x_vl { min_x_vl = got[0] }
+        if got[0] > max_x_vl { max_x_vl = got[0] }
+        vi_vl += 1u64
+    }
+    for n in frame_vl.mesh.normals {
+        assert std.f32.is_finite(n[0]) && std.f32.is_finite(n[1]) && std.f32.is_finite(n[2])
+        let nl = std.f32.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+        assert std.f32.abs(nl - 1.0f32) < 1.0e-3f32
+    }
+    let x_ext_vl = (max_x_vl - min_x_vl).to_f64()
+    assert x_ext_vl > 1.8e9f64 && x_ext_vl < 2.2e9f64
+
+    let ll_opts = ba_fluid_gpu.export.BfluidWriteOptions.lossless()
+    let ll_bytes = cv2_write_parts_bytes(parts, ll_opts)?
+    let h_ll = ba_fluid_gpu.export.read_bfluid_header(ll_bytes.view_of())?
+    assert (h_ll.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_STRETCH_LOG2) == 0u32
+    let p_ll = ba_fluid_gpu.export.read_bfluid_parts_bytes(ll_bytes.view_of())?
+    assert p_ll.droplet_exact_stretch.len() == 1u64
+    assert std.f32.to_bits(p_ll.droplet_exact_stretch[0u64][0u64]) == std.f32.to_bits(1.0e12f32)
+    assert std.f32.to_bits(p_ll.droplet_exact_stretch[0u64][1u64]) == std.f32.to_bits(1.0f32)
+    let d_ll = p_ll.droplets[0u64]
+    let m_ll = d_ll.to_transform_3x4_with_stretch(1.0e12f32, 1.0f32)?
+    let ax_ll = std.f64.sqrt(m_ll[0].to_f64() * m_ll[0].to_f64() + m_ll[4].to_f64() * m_ll[4].to_f64() + m_ll[8].to_f64() * m_ll[8].to_f64())
+    let ay_ll = std.f64.sqrt(m_ll[1].to_f64() * m_ll[1].to_f64() + m_ll[5].to_f64() * m_ll[5].to_f64() + m_ll[9].to_f64() * m_ll[9].to_f64())
+    assert std.f64.abs((ax_ll / ay_ll) / 1.0e12f64 - 1.0f64) < 1.0e-4f64
+    let frame_ll = p_ll.into_frame()?
+    assert frame_ll.mesh.positions.len() == proto1.positions.len()
+    let min_x_ll = frame_ll.mesh.positions[0u64][0u64]
+    let max_x_ll = min_x_ll
+    let vi_ll = 0u64
+    while vi_ll < proto1.positions.len() {
+        let vp = proto1.positions[vi_ll]
+        let got = frame_ll.mesh.positions[vi_ll]
+        let ex0 = m_ll[0] * vp[0] + m_ll[1] * vp[1] + m_ll[2] * vp[2] + m_ll[3]
+        let ex1 = m_ll[4] * vp[0] + m_ll[5] * vp[1] + m_ll[6] * vp[2] + m_ll[7]
+        let ex2 = m_ll[8] * vp[0] + m_ll[9] * vp[1] + m_ll[10] * vp[2] + m_ll[11]
+        assert std.f32.is_finite(got[0]) && std.f32.is_finite(got[1]) && std.f32.is_finite(got[2])
+        assert std.f32.to_bits(got[0]) == std.f32.to_bits(ex0)
+        assert std.f32.to_bits(got[1]) == std.f32.to_bits(ex1)
+        assert std.f32.to_bits(got[2]) == std.f32.to_bits(ex2)
+        if got[0] < min_x_ll { min_x_ll = got[0] }
+        if got[0] > max_x_ll { max_x_ll = got[0] }
+        vi_ll += 1u64
+    }
+    for n in frame_ll.mesh.normals {
+        assert std.f32.is_finite(n[0]) && std.f32.is_finite(n[1]) && std.f32.is_finite(n[2])
+        let nl = std.f32.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+        assert std.f32.abs(nl - 1.0f32) < 1.0e-3f32
+    }
+    let x_ext_ll = (max_x_ll - min_x_ll).to_f64()
+    assert x_ext_ll > 1.8e9f64 && x_ext_ll < 2.2e9f64
+
+    // (ii) Non-Q10-exact in-range stretch in lossless mode decodes bit-exact and
+    // into_frame() expands with the exact stretch rather than the Q10 placeholder.
+    let drops2 = cv2_make_droplets(1u64)
+    drops2[0u64].r_eq = 1.0e-3f32
+    drops2[0u64].centre = [0.0f32, 0.0f32, 0.0f32]
+    drops2[0u64].orientation = ba_fluid_gpu.droplet_physics.ORIENT_IDENTITY
+    drops2[0u64].stretch_qx = 0i16
+    drops2[0u64].stretch_qy = 0i16
+    drops2[0u64].flags = 2u8
+    drops2[0u64].archetype_id = 0u8
+    let parts2 = cv2_parts_with_droplets(7002u32, drops2)
+    let sv2 = Vec.with_capacity<[f32; 2]>(1u64)
+    sv2.push([1.234567f32, 0.876543f32])
+    parts2.droplet_exact_stretch = move sv2
+    let ll_opts2 = ba_fluid_gpu.export.BfluidWriteOptions.lossless()
+    let b2 = cv2_write_parts_bytes(parts2, ll_opts2)?
+    let h2 = ba_fluid_gpu.export.read_bfluid_header(b2.view_of())?
+    assert (h2.flags & ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_STRETCH_LOG2) == 0u32
+    let p2 = ba_fluid_gpu.export.read_bfluid_parts_bytes(b2.view_of())?
+    assert p2.droplet_exact_stretch.len() == 1u64
+    assert std.f32.to_bits(p2.droplet_exact_stretch[0u64][0u64]) == std.f32.to_bits(1.234567f32)
+    assert std.f32.to_bits(p2.droplet_exact_stretch[0u64][1u64]) == std.f32.to_bits(0.876543f32)
+    let d2 = p2.droplets[0u64]
+    let m_exact = d2.to_transform_3x4_with_stretch(1.234567f32, 0.876543f32)?
+    let m_q10 = d2.to_transform_3x4()?
+    let bank2 = ba_fluid_gpu.droplet_bank.ArchetypeBank.new()
+    let proto2 = bank2.get_or_build(0u8, 0u8)?
+    let frame2 = p2.into_frame()?
+    assert frame2.mesh.positions.len() == proto2.positions.len()
+    let pi = 0u64
+    let any_diff = false
+    while pi < proto2.positions.len() {
+        let vp = proto2.positions[pi]
+        let ex: [f32; 3] = [
+            m_exact[0] * vp[0] + m_exact[1] * vp[1] + m_exact[2] * vp[2] + m_exact[3],
+            m_exact[4] * vp[0] + m_exact[5] * vp[1] + m_exact[6] * vp[2] + m_exact[7],
+            m_exact[8] * vp[0] + m_exact[9] * vp[1] + m_exact[10] * vp[2] + m_exact[11],
+        ]
+        let qp: [f32; 3] = [
+            m_q10[0] * vp[0] + m_q10[1] * vp[1] + m_q10[2] * vp[2] + m_q10[3],
+            m_q10[4] * vp[0] + m_q10[5] * vp[1] + m_q10[6] * vp[2] + m_q10[7],
+            m_q10[8] * vp[0] + m_q10[9] * vp[1] + m_q10[10] * vp[2] + m_q10[11],
+        ]
+        let got = frame2.mesh.positions[pi]
+        let k = 0u64
+        while k < 3u64 {
+            assert std.f32.to_bits(got[k]) == std.f32.to_bits(ex[k])
+            if std.f32.to_bits(ex[k]) != std.f32.to_bits(qp[k]) {
+                any_diff = true
+            }
+            k += 1u64
+        }
+        pi += 1u64
+    }
+    assert any_diff
+
+    // (iii) Stretch whose z scale is not representable as finite positive f32 fails.
+    let drops3 = cv2_make_droplets(1u64)
+    drops3[0u64].r_eq = 1.0e-3f32
+    drops3[0u64].archetype_id = 0u8
+    let parts3 = cv2_parts_with_droplets(7003u32, drops3)
+    let sv3 = Vec.with_capacity<[f32; 2]>(1u64)
+    sv3.push([1.0e30f32, 1.0e30f32])
+    parts3.droplet_exact_stretch = move sv3
+    assert (try ba_fluid_gpu.export.write_bfluid_parts_bytes_with_perm(parts3, cv2_bfld_v2_opts(true))).is_err()
+    let ll_opts3 = ba_fluid_gpu.export.BfluidWriteOptions.lossless()
+    assert (try ba_fluid_gpu.export.write_bfluid_parts_bytes_with_perm(parts3, ll_opts3)).is_err()
+}
+
+test "codec v2: BFLD v2 droplet archetype_id range enforced on write and decode" {
+    let bad_drops = cv2_make_droplets(1u64)
+    bad_drops[0u64].r_eq = 0.001f32
+    bad_drops[0u64].archetype_id = 16u8
+    let bad_parts = cv2_parts_with_droplets(7100u32, bad_drops)
+    assert (try ba_fluid_gpu.export.write_bfluid_parts_bytes_with_perm(bad_parts, cv2_bfld_v2_opts(true))).is_err()
+    let bad_ll = ba_fluid_gpu.export.BfluidWriteOptions.lossless()
+    assert (try ba_fluid_gpu.export.write_bfluid_parts_bytes_with_perm(bad_parts, bad_ll)).is_err()
+
+    let ok_drops = cv2_make_droplets(1u64)
+    ok_drops[0u64].r_eq = 0.001f32
+    ok_drops[0u64].archetype_id = 7u8
+    ok_drops[0u64].flags = 2u8
+    ok_drops[0u64].stretch_qx = 0i16
+    ok_drops[0u64].stretch_qy = 0i16
+    let ok_parts = cv2_parts_with_droplets(7101u32, ok_drops)
+    let opts = cv2_bfld_v2_opts(true)
+    let bytes = cv2_write_parts_bytes(ok_parts, opts)?
+    let tampered = bytes.clone()
+    let found = 0u64
+    let i = 96u64
+    while i + 20u64 <= tampered.len() {
+        if tampered[i] == 0u8
+            && std.bytes.load_u64_le(tampered.view_of(), i + 1u64) == 1u64
+            && tampered[i + 9u64] == 7u8
+            && tampered[i + 10u64] == 0u8
+            && std.bytes.load_u64_le(tampered.view_of(), i + 11u64) == 1u64
+            && tampered[i + 19u64] == 2u8 {
+            found = i + 9u64
+            break
+        }
+        i += 1u64
+    }
+    assert found > 0u64
+    tampered[found] = 16u8
+    cv2_resign_bfluid_checksum(mut tampered)
+    assert (try ba_fluid_gpu.export.read_bfluid_parts_bytes(tampered.view_of())).is_err()
+}

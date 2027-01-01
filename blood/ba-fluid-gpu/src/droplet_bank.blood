@@ -1,0 +1,1358 @@
+namespace ba_fluid_gpu.droplet_bank
+
+// 16-archetype closed watertight genus-0 droplet mesh bank x 4 error-bounded LODs.
+// Everything is generated deterministically in f64, normalized to exact unit volume
+// (4*pi/3), and emitted with analytic smooth normals and outward CCW winding.
+
+pub const ARCHETYPE_COUNT: u32 = 16u32
+pub const LOD_COUNT: u32 = 4u32
+pub const UNIT_SPHERE_VOLUME: f64 = 4.1887902047863905f64
+pub const BALLISTIC_SPHERE_PROTO_MESH: str = ".baku_fluid_drop_sphere"
+pub const BALLISTIC_SPHERE_PROTO_PROP: str = "baku_fluid_drop_proto"
+
+pub const RADIAL_SAGITTA: [f32; 4] = [0.065828f32, 0.017753f32, 0.004528f32, 0.001138f32]
+pub const RADIAL_VERTS: [u32; 4] = [42u32, 162u32, 642u32, 2562u32]
+pub const RADIAL_TRIS: [u32; 4] = [80u32, 320u32, 1280u32, 5120u32]
+pub const TUBE_PHI: [u32; 4] = [12u32, 20u32, 32u32, 48u32]
+pub const TUBE_RINGS: [u32; 4] = [16u32, 28u32, 48u32, 72u32]
+pub const TUBE_VERTS: [u32; 4] = [194u32, 562u32, 1538u32, 3458u32]
+pub const TUBE_TRIS: [u32; 4] = [384u32, 1120u32, 3072u32, 6912u32]
+
+priv const TAU_F64: f64 = 6.283185307179586f64
+priv const HALF_PI_F64: f64 = 1.5707963267948966f64
+priv const PI_F64: f64 = 3.141592653589793f64
+priv const ARC_RADIUS: f64 = 1.35f64
+priv const ARC_THETA: f64 = 1.15f64
+
+// Beard-Chuang cosine series coefficients a_n * 10^4 = [-282, ...] (IDs 1 and 2).
+priv const BC_MILD_A: [f64; 11] = [
+    -0.0282f64,
+    -0.0230f64,
+    -0.0779f64,
+    -0.0175f64,
+    0.0021f64,
+    0.0046f64,
+    0.0011f64,
+    -0.0006f64,
+    -0.0007f64,
+    0.0f64,
+    0.0003f64,
+]
+priv const BC_STRONG_A: [f64; 11] = [
+    -0.0644f64,
+    -0.0416f64,
+    -0.1629f64,
+    -0.0246f64,
+    0.0176f64,
+    0.0131f64,
+    0.0002f64,
+    -0.0044f64,
+    -0.0018f64,
+    0.0009f64,
+    0.0014f64,
+]
+
+// 12-vertex icosahedron with outward CCW faces (20 triangles = 60 indices).
+priv const ICO_FACES: [u32; 60] = [
+    0u32, 11u32, 5u32, 0u32, 5u32, 1u32, 0u32, 1u32, 7u32, 0u32, 7u32, 10u32,
+    0u32, 10u32, 11u32, 1u32, 5u32, 9u32, 5u32, 11u32, 4u32, 11u32, 10u32, 2u32,
+    10u32, 7u32, 6u32, 7u32, 1u32, 8u32, 3u32, 9u32, 4u32, 3u32, 4u32, 2u32,
+    3u32, 2u32, 6u32, 3u32, 6u32, 8u32, 3u32, 8u32, 9u32, 4u32, 9u32, 5u32,
+    2u32, 4u32, 11u32, 6u32, 2u32, 10u32, 8u32, 6u32, 7u32, 9u32, 8u32, 1u32,
+]
+
+@derive(Eq)
+pub struct ArchetypeMesh {
+    pub archetype_id: u8
+    pub lod: u8
+    pub name: str
+    pub positions: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub indices: Vec<u32>
+    pub circumradius: f32
+    pub volume_f64: f64
+    pub com_f64: [f64; 3]
+    pub cov_diag: [f64; 3]
+    pub cov_off: [f64; 3]
+}
+
+pub struct ArchetypeBank {
+    priv slots: Vec<Option<ArchetypeMesh>>
+}
+
+@derive(Copy, Eq, Show)
+pub struct DropletShapeInput {
+    pub we: f32 = 0.0f32
+    pub oh: f32 = 0.0f32
+    pub de: f32 = 0.0f32
+    pub tau: f32 = 0.0f32
+    pub pinched: bool = false
+    pub bend: f32 = 0.0f32
+    // 1.0 = perfectly symmetric about the primary axis, 0.0 = fully asymmetric.
+    pub symmetry: f32 = 1.0f32
+    pub l3: f32 = 0.0f32
+    pub m3: f32 = 0.0f32
+    pub l4_waist: f32 = 0.0f32
+    pub osc: f32 = 0.0f32
+    pub tumble: f32 = 0.0f32
+}
+
+@derive(Eq, Show)
+pub struct ArchetypePolicy {
+    pub hysteresis: f32 = 0.15f32
+    pub we_flat: f32 = 2.0f32
+    pub we_strong: f32 = 8.0f32
+    pub we_bag: f32 = 4.0f32
+    pub we_tail: f32 = 12.0f32
+    pub oh_viscous: f32 = 0.35f32
+    pub de_high: f32 = 0.6f32
+    pub tau_early: f32 = 0.6f32
+    pub symmetry_threshold: f32 = 0.5f32
+    pub l3_mild: f32 = 0.08f32
+    pub l3_strong: f32 = 0.18f32
+    pub m3_threshold: f32 = 0.15f32
+    pub l4_waist_threshold: f32 = 0.12f32
+    pub l4_waist_strong: f32 = 0.28f32
+    pub osc_threshold: f32 = 0.15f32
+    pub bend_threshold: f32 = 0.5f32
+    pub tumble_threshold: f32 = 0.3f32
+}
+
+// ---------------------------------------------------------------------------
+// Names & prototype naming
+// ---------------------------------------------------------------------------
+
+priv fn push_digit(mut out: str, d: u8) {
+    if d == 0u8 {
+        out.push("0")
+    } else if d == 1u8 {
+        out.push("1")
+    } else if d == 2u8 {
+        out.push("2")
+    } else if d == 3u8 {
+        out.push("3")
+    } else if d == 4u8 {
+        out.push("4")
+    } else if d == 5u8 {
+        out.push("5")
+    } else if d == 6u8 {
+        out.push("6")
+    } else if d == 7u8 {
+        out.push("7")
+    } else if d == 8u8 {
+        out.push("8")
+    } else {
+        out.push("9")
+    }
+}
+
+priv fn push_u8_dec(mut out: str, v: u8) {
+    if v >= 100u8 {
+        push_digit(mut out, v / 100u8)
+    }
+    if v >= 10u8 {
+        push_digit(mut out, (v % 100u8) / 10u8)
+    }
+    push_digit(mut out, v % 10u8)
+}
+
+pub fn archetype_proto_name(archetype_id: u8, lod: u8) -> str {
+    let out: str = ".baku_fluid_drop_a"
+    if archetype_id < 10u8 {
+        out.push("0")
+        push_digit(mut out, archetype_id)
+    } else if archetype_id < 100u8 {
+        push_digit(mut out, archetype_id / 10u8)
+        push_digit(mut out, archetype_id % 10u8)
+    } else {
+        push_u8_dec(mut out, archetype_id)
+    }
+    out.push("_l")
+    push_u8_dec(mut out, lod)
+    out
+}
+
+pub fn archetype_name(id: u8) -> str {
+    if id == 0u8 {
+        "Unit Sphere"
+    } else if id == 1u8 {
+        "BC Mild Flat-Bottom"
+    } else if id == 2u8 {
+        "BC Strong Hamburger Bun"
+    } else if id == 3u8 {
+        "Incipient Bag / Concave Cup"
+    } else if id == 4u8 {
+        "Mild Pear"
+    } else if id == 5u8 {
+        "Strong Pear"
+    } else if id == 6u8 {
+        "Tri-Lobe"
+    } else if id == 7u8 {
+        "Asymmetric Wobble"
+    } else if id == 8u8 {
+        "Pinched Teardrop"
+    } else if id == 9u8 {
+        "Elongated Tail"
+    } else if id == 10u8 {
+        "Symmetric Peanut"
+    } else if id == 11u8 {
+        "Symmetric Twin Dumbbell"
+    } else if id == 12u8 {
+        "Asymmetric Dumbbell"
+    } else if id == 13u8 {
+        "Curved Short Ligament"
+    } else if id == 14u8 {
+        "3-Bead BOAS String"
+    } else if id == 15u8 {
+        "Organic Tumbling Glob"
+    } else {
+        "Unknown Archetype"
+    }
+}
+
+pub fn is_radial_archetype(id: u8) -> bool {
+    id == 0u8 || id == 1u8 || id == 2u8 || id == 3u8 || id == 4u8 || id == 5u8 || id == 6u8 || id == 7u8 || id == 10u8 || id == 15u8
+}
+
+// ---------------------------------------------------------------------------
+// Error-bounded LOD selection (sagitta + Schmitt-trigger hysteresis)
+// ---------------------------------------------------------------------------
+
+pub fn select_lod_px(d_px: f32, max_chord_error_px: f32, prev_lod: Option<u8>, hysteresis: f32 = 0.175f32) -> u8 {
+    let raw = 3u8
+    let found = false
+    let l = 0u32
+    while l < LOD_COUNT && !found {
+        if 0.5f32 * d_px * RADIAL_SAGITTA[l.to_u64()] <= max_chord_error_px {
+            raw = l.to_u8()
+            found = true
+        } else {
+            l += 1u32
+        }
+    }
+    if prev_lod is .Some(p) {
+        if p >= LOD_COUNT.to_u8() {
+            return raw
+        }
+        // Finest level whose upper hysteresis threshold still includes d_px.
+        let up = 3u8
+        let found_up = false
+        let li = 0u32
+        while li < LOD_COUNT && !found_up {
+            let thresh = 2.0f32 * max_chord_error_px / RADIAL_SAGITTA[li.to_u64()]
+            if d_px <= thresh * (1.0f32 + hysteresis) {
+                up = li.to_u8()
+                found_up = true
+            } else {
+                li += 1u32
+            }
+        }
+        // Coarsest level reachable strictly below its lower hysteresis threshold.
+        let dn = 3u8
+        let found_dn = false
+        let lj = 0u32
+        while lj < LOD_COUNT && !found_dn {
+            let thresh = 2.0f32 * max_chord_error_px / RADIAL_SAGITTA[lj.to_u64()]
+            if d_px < thresh * (1.0f32 - hysteresis) {
+                dn = lj.to_u8()
+                found_dn = true
+            } else {
+                lj += 1u32
+            }
+        }
+        if p < up {
+            return up
+        }
+        if p > dn {
+            return dn
+        }
+        return p
+    }
+    raw
+}
+
+pub fn select_lod_world(r_max_m: f32, max_chord_error_m: f32) -> u8 {
+    let l = 0u32
+    while l < LOD_COUNT {
+        if r_max_m * RADIAL_SAGITTA[l.to_u64()] <= max_chord_error_m {
+            return l.to_u8()
+        }
+        l += 1u32
+    }
+    3u8
+}
+
+// ---------------------------------------------------------------------------
+// Radial / geodesic archetypes (analytic radius + analytic smooth normal)
+// ---------------------------------------------------------------------------
+
+priv fn bc_eval(id: u8, c: f64) -> (f64, f64) {
+    let arr: [f64; 11] = if id == 1u8 { BC_MILD_A } else { BC_STRONG_A }
+    let r = 1.0f64 + arr[0]
+    let dr = 0.0f64
+    let t_prev = 1.0f64
+    let t_cur = c
+    let u_prev = 1.0f64
+    let u_cur = 2.0f64 * c
+    r += arr[1] * t_cur
+    dr += arr[1] * u_prev
+    let n = 2u64
+    while n <= 10u64 {
+        let t_next = 2.0f64 * c * t_cur - t_prev
+        t_prev = t_cur
+        t_cur = t_next
+        let u_next = 2.0f64 * c * u_cur - u_prev
+        u_prev = u_cur
+        u_cur = u_next
+        let an = arr[n]
+        r += an * t_cur
+        dr += n.to_f64() * an * u_prev
+        n += 1u64
+    }
+    (r, dr)
+}
+
+priv fn radial_eval(id: u8, u: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let x = u[0]
+    let y = u[1]
+    let c = u[2]
+    let r = 1.0f64
+    let gx = 0.0f64
+    let gy = 0.0f64
+    let gz = 0.0f64
+    let p2 = (3.0f64 * c * c - 1.0f64) / 2.0f64
+    let dp2 = 3.0f64 * c
+    let p3 = (5.0f64 * c * c * c - 3.0f64 * c) / 2.0f64
+    let dp3 = (15.0f64 * c * c - 3.0f64) / 2.0f64
+    let p4 = (35.0f64 * c * c * c * c - 30.0f64 * c * c + 3.0f64) / 8.0f64
+    let dp4 = (140.0f64 * c * c * c - 60.0f64 * c) / 8.0f64
+
+    if id == 0u8 {
+        r = 1.0f64
+    } else if id == 1u8 || id == 2u8 {
+        let (rbc, drbc) = bc_eval(id, c)
+        r = rbc
+        gz = drbc
+    } else if id == 3u8 {
+        let q = (1.0f64 - c) / 0.5f64
+        let ex = std.f64.exp(-(q * q))
+        r = 1.0f64 + 0.48f64 * (1.0f64 - c * c) - 0.42f64 * ex
+        gz = -0.96f64 * c - 0.42f64 * (2.0f64 * q / 0.5f64) * ex
+    } else if id == 4u8 || id == 5u8 {
+        let amp = if id == 4u8 { 0.18f64 } else { 0.32f64 }
+        r = 1.0f64 + amp * p3
+        gz = amp * dp3
+    } else if id == 6u8 {
+        let lob = x * x * x - 3.0f64 * x * y * y
+        r = 1.0f64 + 0.24f64 * lob
+        gx = 0.24f64 * (3.0f64 * x * x - 3.0f64 * y * y)
+        gy = 0.24f64 * (-6.0f64 * x * y)
+    } else if id == 7u8 {
+        r = 1.0f64 + 0.10f64 * p2 + 0.12f64 * p3 - 0.07f64 * p4 + 0.08f64 * (x * x - y * y)
+        gx = 0.16f64 * x
+        gy = -0.16f64 * y
+        gz = 0.10f64 * dp2 + 0.12f64 * dp3 - 0.07f64 * dp4
+    } else if id == 10u8 {
+        r = 1.0f64 + 0.42f64 * p2 + 0.12f64 * p4
+        gz = 0.42f64 * dp2 + 0.12f64 * dp4
+    } else if id == 15u8 {
+        let lob3 = x * x * x - 3.0f64 * x * y * y
+        let lob5 = x * x * x * x * x - 10.0f64 * x * x * x * y * y + 5.0f64 * x * y * y * y * y
+        r = 1.0f64 + 0.07f64 * p2 + 0.05f64 * p3 + 0.04f64 * p4 + 0.06f64 * (x * x - y * y) + 0.035f64 * lob3 + 0.022f64 * lob5
+        gx = 0.12f64 * x + 0.035f64 * (3.0f64 * x * x - 3.0f64 * y * y) + 0.022f64 * (5.0f64 * x * x * x * x - 30.0f64 * x * x * y * y + 5.0f64 * y * y * y * y)
+        gy = -0.12f64 * y + 0.035f64 * (-6.0f64 * x * y) + 0.022f64 * (-20.0f64 * x * x * x * y + 20.0f64 * x * y * y * y)
+        gz = 0.07f64 * dp2 + 0.05f64 * dp3 + 0.04f64 * dp4
+    } else {
+        r = 1.0f64
+    }
+
+    let gd = gx * x + gy * y + gz * c
+    let tx = gx - gd * x
+    let ty = gy - gd * y
+    let tz = gz - gd * c
+    let raw_n = [r * x - tx, r * y - ty, r * c - tz]
+    let nn = ba_fluid_gpu.d3_normalize_or(raw_n, u)
+    let pp = [r * x, r * y, r * c]
+    (pp, nn)
+}
+
+priv fn edge_midpoint(mut verts: Vec<[f64; 3]>, mut mid_cache: Map<u64, u32>, a: u32, b: u32) -> u32 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    let key = (lo.to_u64() << 32u64) | hi.to_u64()
+    if mid_cache.lookup(key) is .Some(m) {
+        return m
+    }
+    let pa = verts[a.to_u64()]
+    let pb = verts[b.to_u64()]
+    let mid_raw = [(pa[0] + pb[0]) * 0.5f64, (pa[1] + pb[1]) * 0.5f64, (pa[2] + pb[2]) * 0.5f64]
+    let mid = ba_fluid_gpu.d3_normalize_or(mid_raw, [0.0f64, 0.0f64, 1.0f64])
+    let idx = verts.len().to_u32()
+    verts.push(mid)
+    let val: u32 = idx
+    mid_cache.insert(move key, move val)
+    idx
+}
+
+priv fn icosphere(subdiv: u32, mut verts: Vec<[f64; 3]>, mut faces: Vec<u32>) {
+    let t = (1.0f64 + std.f64.sqrt(5.0f64)) * 0.5f64
+    verts.push(ba_fluid_gpu.d3_normalize_or([-1.0f64, t, 0.0f64], [0.0f64, 0.0f64, 1.0f64]))
+    verts.push(ba_fluid_gpu.d3_normalize_or([1.0f64, t, 0.0f64], [0.0f64, 0.0f64, 1.0f64]))
+    verts.push(ba_fluid_gpu.d3_normalize_or([-1.0f64, -t, 0.0f64], [0.0f64, 0.0f64, 1.0f64]))
+    verts.push(ba_fluid_gpu.d3_normalize_or([1.0f64, -t, 0.0f64], [0.0f64, 0.0f64, 1.0f64]))
+    verts.push(ba_fluid_gpu.d3_normalize_or([0.0f64, -1.0f64, t], [0.0f64, 0.0f64, 1.0f64]))
+    verts.push(ba_fluid_gpu.d3_normalize_or([0.0f64, 1.0f64, t], [0.0f64, 0.0f64, 1.0f64]))
+    verts.push(ba_fluid_gpu.d3_normalize_or([0.0f64, -1.0f64, -t], [0.0f64, 0.0f64, 1.0f64]))
+    verts.push(ba_fluid_gpu.d3_normalize_or([0.0f64, 1.0f64, -t], [0.0f64, 0.0f64, 1.0f64]))
+    verts.push(ba_fluid_gpu.d3_normalize_or([t, 0.0f64, -1.0f64], [0.0f64, 0.0f64, 1.0f64]))
+    verts.push(ba_fluid_gpu.d3_normalize_or([t, 0.0f64, 1.0f64], [0.0f64, 0.0f64, 1.0f64]))
+    verts.push(ba_fluid_gpu.d3_normalize_or([-t, 0.0f64, -1.0f64], [0.0f64, 0.0f64, 1.0f64]))
+    verts.push(ba_fluid_gpu.d3_normalize_or([-t, 0.0f64, 1.0f64], [0.0f64, 0.0f64, 1.0f64]))
+    let cur_faces = Vec.with_capacity<u32>(RADIAL_TRIS[3].to_u64() * 3u64)
+    let fi = 0u64
+    while fi < 60u64 {
+        cur_faces.push(ICO_FACES[fi])
+        fi += 1u64
+    }
+    let level = 0u32
+    while level < subdiv {
+        let mid_cache = Map.new<u64, u32>()
+        let next_faces = Vec.with_capacity<u32>(cur_faces.len() * 4u64)
+        let nt = cur_faces.len() / 3u64
+        let ti = 0u64
+        while ti < nt {
+            let ia = cur_faces[3u64 * ti]
+            let ib = cur_faces[3u64 * ti + 1u64]
+            let ic = cur_faces[3u64 * ti + 2u64]
+            let ab = edge_midpoint(mut verts, mut mid_cache, ia, ib)
+            let bc = edge_midpoint(mut verts, mut mid_cache, ib, ic)
+            let ca = edge_midpoint(mut verts, mut mid_cache, ic, ia)
+            next_faces.push(ia)
+            next_faces.push(ab)
+            next_faces.push(ca)
+            next_faces.push(ab)
+            next_faces.push(ib)
+            next_faces.push(bc)
+            next_faces.push(ca)
+            next_faces.push(bc)
+            next_faces.push(ic)
+            next_faces.push(ab)
+            next_faces.push(bc)
+            next_faces.push(ca)
+            ti += 1u64
+        }
+        cur_faces = move next_faces
+        level += 1u32
+    }
+    for f in cur_faces {
+        faces.push(f)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Swept-tube archetypes (smooth caps + inverse-radius ring spacing)
+// ---------------------------------------------------------------------------
+
+priv struct TubeProfile {
+    priv shape_id: u8
+    priv length: f64
+    priv b0: f64
+    priv b1: f64
+    priv bump_count: u32
+    priv bump_c: [f64; 3]
+    priv bump_w: [f64; 3]
+    priv bump_a: [f64; 3]
+}
+
+priv struct TubeFrame {
+    priv center: [f64; 3]
+    priv tangent: [f64; 3]
+    priv e1: [f64; 3]
+    priv e2: [f64; 3]
+    priv speed: f64
+    priv kappa: f64
+    priv rho: f64
+    priv drho: f64
+}
+
+priv fn make_tube_profile(id: u8) -> TubeProfile {
+    if id == 8u8 {
+        TubeProfile {
+            shape_id: 8u8,
+            length: 2.6f64,
+            b0: 0.14f64,
+            b1: 0.20f64,
+            bump_count: 2u32,
+            bump_c: [0.10f64, 0.75f64, 0.0f64],
+            bump_w: [0.10f64, 0.25f64, 0.0f64],
+            bump_a: [0.18f64, 0.48f64, 0.0f64],
+        }
+    } else if id == 9u8 {
+        TubeProfile {
+            shape_id: 9u8,
+            length: 5.0f64,
+            b0: 0.07f64,
+            b1: 0.16f64,
+            bump_count: 2u32,
+            bump_c: [0.05f64, 0.86f64, 0.0f64],
+            bump_w: [0.05f64, 0.14f64, 0.0f64],
+            bump_a: [0.16f64, 0.56f64, 0.0f64],
+        }
+    } else if id == 11u8 {
+        TubeProfile {
+            shape_id: 11u8,
+            length: 2.4f64,
+            b0: 0.10f64,
+            b1: 0.0f64,
+            bump_count: 2u32,
+            bump_c: [0.20f64, 0.80f64, 0.0f64],
+            bump_w: [0.20f64, 0.20f64, 0.0f64],
+            bump_a: [0.46f64, 0.46f64, 0.0f64],
+        }
+    } else if id == 12u8 {
+        TubeProfile {
+            shape_id: 12u8,
+            length: 2.8f64,
+            b0: 0.08f64,
+            b1: 0.10f64,
+            bump_count: 2u32,
+            bump_c: [0.12f64, 0.78f64, 0.0f64],
+            bump_w: [0.12f64, 0.22f64, 0.0f64],
+            bump_a: [0.22f64, 0.58f64, 0.0f64],
+        }
+    } else if id == 13u8 {
+        TubeProfile {
+            shape_id: 13u8,
+            length: 0.0f64,
+            b0: 0.23f64,
+            b1: 0.0f64,
+            bump_count: 0u32,
+            bump_c: [0.0f64, 0.0f64, 0.0f64],
+            bump_w: [0.0f64, 0.0f64, 0.0f64],
+            bump_a: [0.0f64, 0.0f64, 0.0f64],
+        }
+    } else {
+        TubeProfile {
+            shape_id: 14u8,
+            length: 3.6f64,
+            b0: 0.045f64,
+            b1: 0.0f64,
+            bump_count: 3u32,
+            bump_c: [0.14f64, 0.50f64, 0.86f64],
+            bump_w: [0.14f64, 0.14f64, 0.14f64],
+            bump_a: [0.24f64, 0.34f64, 0.22f64],
+        }
+    }
+}
+
+priv fn tube_rho(profile: TubeProfile, s: f64) -> (f64, f64) {
+    if profile.shape_id == 13u8 {
+        let arg = TAU_F64 * s
+        let cs = std.f64.cos(arg)
+        let sn = std.f64.sin(arg)
+        let rho = 0.23f64 + 0.12f64 * cs
+        let drho = -0.12f64 * TAU_F64 * sn
+        return (rho, drho)
+    }
+    let s2 = s * s
+    let rho = profile.b0 + profile.b1 * (3.0f64 * s2 - 2.0f64 * s2 * s)
+    let drho = profile.b1 * (6.0f64 * s - 6.0f64 * s2)
+    let k = 0u64
+    while k < profile.bump_count.to_u64() {
+        let c = profile.bump_c[k]
+        let w = profile.bump_w[k]
+        let amp = profile.bump_a[k]
+        let d = s - c
+        if std.f64.abs(d) < w {
+            let arg = PI_F64 * d / (2.0f64 * w)
+            let cs = std.f64.cos(arg)
+            let sn = std.f64.sin(arg)
+            let cs2 = cs * cs
+            rho += amp * (cs2 * cs2)
+            drho += amp * (-(2.0f64 * PI_F64 / w) * (cs2 * cs) * sn)
+        }
+        k += 1u64
+    }
+    (rho, drho)
+}
+
+priv fn tube_frame(profile: TubeProfile, s: f64) -> TubeFrame {
+    if profile.shape_id == 13u8 {
+        let alpha = (2.0f64 * s - 1.0f64) * ARC_THETA
+        let ca = std.f64.cos(alpha)
+        let sa = std.f64.sin(alpha)
+        let ct = std.f64.cos(ARC_THETA)
+        let (rho, drho) = tube_rho(profile, s)
+        TubeFrame {
+            center: [ARC_RADIUS * (ca - ct), 0.0f64, ARC_RADIUS * sa],
+            tangent: [-sa, 0.0f64, ca],
+            e1: [0.0f64, 1.0f64, 0.0f64],
+            e2: [-ca, 0.0f64, -sa],
+            speed: 2.0f64 * ARC_THETA * ARC_RADIUS,
+            kappa: 1.0f64 / ARC_RADIUS,
+            rho,
+            drho,
+        }
+    } else {
+        let (rho, drho) = tube_rho(profile, s)
+        TubeFrame {
+            center: [0.0f64, 0.0f64, profile.length * (s - 0.5f64)],
+            tangent: [0.0f64, 0.0f64, 1.0f64],
+            e1: [1.0f64, 0.0f64, 0.0f64],
+            e2: [0.0f64, 1.0f64, 0.0f64],
+            speed: profile.length,
+            kappa: 0.0f64,
+            rho,
+            drho,
+        }
+    }
+}
+
+priv fn body_ring_s_values(profile: TubeProfile, body_rings: u32) -> Vec<f64> {
+    let samples = 512u64
+    let ds = 1.0f64 / samples.to_f64()
+    let cum = Vec.with_capacity<f64>(samples + 1u64)
+    cum.push(0.0f64)
+    let acc = 0.0f64
+    let i = 0u64
+    while i < samples {
+        let sm = (i.to_f64() + 0.5f64) * ds
+        let fr = tube_frame(profile, sm)
+        let integ = std.f64.sqrt(fr.speed * fr.speed + fr.drho * fr.drho) / fr.rho
+        acc += integ * ds
+        cum.push(acc)
+        i += 1u64
+    }
+    let total = acc
+    let out = Vec.with_capacity<f64>(body_rings.to_u64())
+    let b = 0u32
+    while b < body_rings {
+        if b == 0u32 {
+            out.push(0.0f64)
+        } else if b == body_rings - 1u32 {
+            out.push(1.0f64)
+        } else {
+            let target = total * b.to_f64() / (body_rings - 1u32).to_f64()
+            let seg = 0u64
+            while seg < samples - 1u64 && cum[seg + 1u64] < target {
+                seg += 1u64
+            }
+            let c0 = cum[seg]
+            let c1 = cum[seg + 1u64]
+            let span = c1 - c0
+            let frac = if span > 0.0f64 { (target - c0) / span } else { 0.0f64 }
+            out.push((seg.to_f64() + frac) * ds)
+        }
+        b += 1u32
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Verification & exact f64 normalization
+// ---------------------------------------------------------------------------
+
+priv fn uf_find(parent: [u32], x: u32) -> u32 {
+    let cur = x
+    while parent[cur.to_u64()] != cur {
+        cur = parent[cur.to_u64()]
+    }
+    cur
+}
+
+pub fn verify_watertight_genus0(positions: [[f32; 3]], indices: [u32]) -> (bool, f64, [f64; 3]) {
+    let bad = (false, 0.0f64, [0.0f64, 0.0f64, 0.0f64])
+    let nverts = positions.len()
+    if nverts < 4u64 || indices.len() < 12u64 || indices.len() % 3u64 != 0u64 {
+        return bad
+    }
+    let fi = 0u64
+    while fi < nverts {
+        let p = positions[fi]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return bad
+        }
+        fi += 1u64
+    }
+    let counts = Map.new<u64, u32>()
+    let ntris = indices.len() / 3u64
+    let ti = 0u64
+    while ti < ntris {
+        let ia = indices[3u64 * ti]
+        let ib = indices[3u64 * ti + 1u64]
+        let ic = indices[3u64 * ti + 2u64]
+        if ia.to_u64() >= nverts || ib.to_u64() >= nverts || ic.to_u64() >= nverts {
+            return bad
+        }
+        if ia == ib || ib == ic || ia == ic {
+            return bad
+        }
+        let a = ba_fluid_gpu.d3_from_f32(positions[ia.to_u64()])
+        let b = ba_fluid_gpu.d3_from_f32(positions[ib.to_u64()])
+        let c = ba_fluid_gpu.d3_from_f32(positions[ic.to_u64()])
+        let nraw = ba_fluid_gpu.d3_cross(ba_fluid_gpu.d3_sub(b, a), ba_fluid_gpu.d3_sub(c, a))
+        let n2 = ba_fluid_gpu.d3_dot(nraw, nraw)
+        if !std.f64.is_finite(n2) || n2 <= 0.0f64 {
+            return bad
+        }
+        let k1 = (ia.to_u64() << 32u64) | ib.to_u64()
+        let k2 = (ib.to_u64() << 32u64) | ic.to_u64()
+        let k3 = (ic.to_u64() << 32u64) | ia.to_u64()
+        if counts.contains(k1) || counts.contains(k2) || counts.contains(k3) {
+            return bad
+        }
+        let one1: u32 = 1u32
+        let one2: u32 = 1u32
+        let one3: u32 = 1u32
+        counts.insert(move k1, move one1)
+        counts.insert(move k2, move one2)
+        counts.insert(move k3, move one3)
+        ti += 1u64
+    }
+    let directed = counts.len()
+    if directed % 2u64 != 0u64 {
+        return bad
+    }
+    for k in counts.keys_view() {
+        let u = (k >> 32u64).to_u32()
+        let v = (k & 0xffffffffu64).to_u32()
+        let rev = (v.to_u64() << 32u64) | u.to_u64()
+        if counts.lookup(rev) is .None {
+            return bad
+        }
+    }
+    let edges = directed / 2u64
+    let chi = nverts.to_i64() + ntris.to_i64() - edges.to_i64()
+    if chi != 2i64 {
+        return bad
+    }
+    // Connected check (genus-0 means one closed component, not e.g. sphere + torus).
+    let parent = Vec.with_capacity<u32>(nverts)
+    let rank = Vec.with_capacity<u32>(nverts)
+    let vi = 0u64
+    while vi < nverts {
+        parent.push(vi.to_u32())
+        rank.push(0u32)
+        vi += 1u64
+    }
+    for k in counts.keys_view() {
+        let u = (k >> 32u64).to_u32()
+        let v = (k & 0xffffffffu64).to_u32()
+        let ru = uf_find(parent.view_of(), u)
+        let rv = uf_find(parent.view_of(), v)
+        if ru != rv {
+            let rki = ru.to_u64()
+            let rkj = rv.to_u64()
+            if rank[rki] < rank[rkj] {
+                parent[rki] = rv
+            } else if rank[rki] > rank[rkj] {
+                parent[rkj] = ru
+            } else {
+                parent[rkj] = ru
+                rank[rki] = rank[rki] + 1u32
+            }
+        }
+    }
+    let root0 = uf_find(parent.view_of(), 0u32)
+    let ci = 0u64
+    while ci < nverts {
+        if uf_find(parent.view_of(), ci.to_u32()) != root0 {
+            return bad
+        }
+        ci += 1u64
+    }
+    let vol = 0.0f64
+    let cx = 0.0f64
+    let cy = 0.0f64
+    let cz = 0.0f64
+    let tj = 0u64
+    while tj < ntris {
+        let ia = indices[3u64 * tj]
+        let ib = indices[3u64 * tj + 1u64]
+        let ic = indices[3u64 * tj + 2u64]
+        let a = ba_fluid_gpu.d3_from_f32(positions[ia.to_u64()])
+        let b = ba_fluid_gpu.d3_from_f32(positions[ib.to_u64()])
+        let c = ba_fluid_gpu.d3_from_f32(positions[ic.to_u64()])
+        let det = ba_fluid_gpu.d3_dot(a, ba_fluid_gpu.d3_cross(b, c))
+        let v6 = det / 6.0f64
+        vol += v6
+        cx += v6 * (a[0] + b[0] + c[0]) / 4.0f64
+        cy += v6 * (a[1] + b[1] + c[1]) / 4.0f64
+        cz += v6 * (a[2] + b[2] + c[2]) / 4.0f64
+        tj += 1u64
+    }
+    if !std.f64.is_finite(vol) || vol == 0.0f64 {
+        return bad
+    }
+    (true, vol, [cx / vol, cy / vol, cz / vol])
+}
+
+priv fn finalize_mesh(
+    archetype_id: u8,
+    lod: u8,
+    name: str,
+    pts: Vec<[f64; 3]>,
+    nrms: Vec<[f64; 3]>,
+    mut faces: Vec<u32>,
+) -> ArchetypeMesh fails { ba_fluid_gpu.FluidError } {
+    if faces.len() % 3u64 != 0u64 || faces.len() < 12u64 {
+        fail ba_fluid_gpu.err_geom("droplet mesh: invalid triangle index list")
+    }
+    let nv = pts.len()
+    if nv < 4u64 || nrms.len() != nv {
+        fail ba_fluid_gpu.err_geom("droplet mesh: invalid vertex/normal count")
+    }
+    let nt = faces.len() / 3u64
+    let vol = 0.0f64
+    let cx = 0.0f64
+    let cy = 0.0f64
+    let cz = 0.0f64
+    let ti = 0u64
+    while ti < nt {
+        let ia = faces[3u64 * ti]
+        let ib = faces[3u64 * ti + 1u64]
+        let ic = faces[3u64 * ti + 2u64]
+        if ia.to_u64() >= nv || ib.to_u64() >= nv || ic.to_u64() >= nv {
+            fail ba_fluid_gpu.err_geom("droplet mesh: triangle index out of bounds")
+        }
+        let a = pts[ia.to_u64()]
+        let b = pts[ib.to_u64()]
+        let c = pts[ic.to_u64()]
+        let det = ba_fluid_gpu.d3_dot(a, ba_fluid_gpu.d3_cross(b, c))
+        let v6 = det / 6.0f64
+        vol += v6
+        cx += v6 * (a[0] + b[0] + c[0]) / 4.0f64
+        cy += v6 * (a[1] + b[1] + c[1]) / 4.0f64
+        cz += v6 * (a[2] + b[2] + c[2]) / 4.0f64
+        ti += 1u64
+    }
+    if !std.f64.is_finite(vol) || vol == 0.0f64 {
+        fail ba_fluid_gpu.err_geom("droplet mesh: degenerate zero volume")
+    }
+    let com = [cx / vol, cy / vol, cz / vol]
+    let vol_abs = vol
+    if vol < 0.0f64 {
+        let fi = 0u64
+        while fi < nt {
+            let i1 = 3u64 * fi + 1u64
+            let i2 = 3u64 * fi + 2u64
+            let tmp = faces[i1]
+            faces[i1] = faces[i2]
+            faces[i2] = tmp
+            fi += 1u64
+        }
+        vol_abs = -vol
+    }
+    let scale = std.f64.cbrt(UNIT_SPHERE_VOLUME / vol_abs)
+    let np = Vec.with_capacity<[f64; 3]>(nv)
+    let pos32 = Vec.with_capacity<[f32; 3]>(nv)
+    let vi = 0u64
+    while vi < nv {
+        let p = pts[vi]
+        let q0 = scale * (p[0] - com[0])
+        let q1 = scale * (p[1] - com[1])
+        let q2 = scale * (p[2] - com[2])
+        if !std.f64.is_finite(q0) || !std.f64.is_finite(q1) || !std.f64.is_finite(q2) {
+            fail ba_fluid_gpu.err_geom("droplet mesh: non-finite normalized vertex")
+        }
+        np.push([q0, q1, q2])
+        pos32.push([q0.to_f32(), q1.to_f32(), q2.to_f32()])
+        vi += 1u64
+    }
+    let nrm32 = Vec.with_capacity<[f32; 3]>(nv)
+    let nj = 0u64
+    while nj < nv {
+        let nn = ba_fluid_gpu.d3_normalize_or(nrms[nj], [0.0f64, 0.0f64, 1.0f64])
+        if !std.f64.is_finite(nn[0]) || !std.f64.is_finite(nn[1]) || !std.f64.is_finite(nn[2]) {
+            fail ba_fluid_gpu.err_geom("droplet mesh: non-finite normal")
+        }
+        nrm32.push([nn[0].to_f32(), nn[1].to_f32(), nn[2].to_f32()])
+        nj += 1u64
+    }
+    let max_r2 = 0.0f64
+    let rk = 0u64
+    while rk < nv {
+        let q = np[rk]
+        let r2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2]
+        if r2 > max_r2 {
+            max_r2 = r2
+        }
+        rk += 1u64
+    }
+    let nvol = 0.0f64
+    let ncx = 0.0f64
+    let ncy = 0.0f64
+    let ncz = 0.0f64
+    let ixx = 0.0f64
+    let iyy = 0.0f64
+    let izz = 0.0f64
+    let ixy = 0.0f64
+    let ixz = 0.0f64
+    let iyz = 0.0f64
+    let tk = 0u64
+    while tk < nt {
+        let ia = faces[3u64 * tk]
+        let ib = faces[3u64 * tk + 1u64]
+        let ic = faces[3u64 * tk + 2u64]
+        let a = np[ia.to_u64()]
+        let b = np[ib.to_u64()]
+        let c = np[ic.to_u64()]
+        let det = ba_fluid_gpu.d3_dot(a, ba_fluid_gpu.d3_cross(b, c))
+        let v6 = det / 6.0f64
+        nvol += v6
+        ncx += v6 * (a[0] + b[0] + c[0]) / 4.0f64
+        ncy += v6 * (a[1] + b[1] + c[1]) / 4.0f64
+        ncz += v6 * (a[2] + b[2] + c[2]) / 4.0f64
+        let sx = a[0] + b[0] + c[0]
+        let sy = a[1] + b[1] + c[1]
+        let sz = a[2] + b[2] + c[2]
+        let w = v6 / 20.0f64
+        ixx += w * (a[0] * a[0] + b[0] * b[0] + c[0] * c[0] + sx * sx)
+        iyy += w * (a[1] * a[1] + b[1] * b[1] + c[1] * c[1] + sy * sy)
+        izz += w * (a[2] * a[2] + b[2] * b[2] + c[2] * c[2] + sz * sz)
+        ixy += w * (a[0] * a[1] + b[0] * b[1] + c[0] * c[1] + sx * sy)
+        ixz += w * (a[0] * a[2] + b[0] * b[2] + c[0] * c[2] + sx * sz)
+        iyz += w * (a[1] * a[2] + b[1] * b[2] + c[1] * c[2] + sy * sz)
+        tk += 1u64
+    }
+    if !std.f64.is_finite(nvol) || nvol <= 0.0f64 {
+        fail ba_fluid_gpu.err_geom("droplet mesh: normalized volume is not positive")
+    }
+    let ncom = [ncx / nvol, ncy / nvol, ncz / nvol]
+    let mxx = ixx / nvol
+    let myy = iyy / nvol
+    let mzz = izz / nvol
+    let mxy = ixy / nvol
+    let mxz = ixz / nvol
+    let myz = iyz / nvol
+    let cov_diag = [mxx - ncom[0] * ncom[0], myy - ncom[1] * ncom[1], mzz - ncom[2] * ncom[2]]
+    let cov_off = [mxy - ncom[0] * ncom[1], mxz - ncom[0] * ncom[2], myz - ncom[1] * ncom[2]]
+    let (ok, sv, cm) = verify_watertight_genus0(pos32.view_of(), faces.view_of())
+    if !ok || sv <= 0.0f64 || !std.f64.is_finite(cm[0]) || !std.f64.is_finite(cm[1]) || !std.f64.is_finite(cm[2]) {
+        fail ba_fluid_gpu.err_geom("droplet mesh: failed watertight genus-0 verification")
+    }
+    ArchetypeMesh {
+        archetype_id,
+        lod,
+        name: name.clone(),
+        positions: move pos32,
+        normals: move nrm32,
+        indices: faces.clone(),
+        circumradius: std.f64.sqrt(max_r2).to_f32(),
+        volume_f64: nvol,
+        com_f64: ncom,
+        cov_diag,
+        cov_off,
+    }
+}
+
+priv fn build_radial_mesh(archetype_id: u8, lod: u8, name: str) -> ArchetypeMesh fails { ba_fluid_gpu.FluidError } {
+    let subdiv = lod.to_u32() + 1u32
+    let dirs = Vec.with_capacity<[f64; 3]>(RADIAL_VERTS[lod.to_u64()].to_u64())
+    let faces = Vec.with_capacity<u32>(RADIAL_TRIS[lod.to_u64()].to_u64() * 3u64)
+    icosphere(subdiv, mut dirs, mut faces)
+    let expected_v = RADIAL_VERTS[lod.to_u64()].to_u64()
+    let expected_f = RADIAL_TRIS[lod.to_u64()].to_u64() * 3u64
+    if dirs.len() != expected_v || faces.len() != expected_f {
+        fail ba_fluid_gpu.err_geom("radial droplet mesh: unexpected icosphere topology counts")
+    }
+    let positions = Vec.with_capacity<[f64; 3]>(dirs.len())
+    let normals = Vec.with_capacity<[f64; 3]>(dirs.len())
+    for u in dirs {
+        let (p, n) = radial_eval(archetype_id, u)
+        positions.push(p)
+        normals.push(n)
+    }
+    finalize_mesh(archetype_id, lod, name, positions, normals, mut faces)?
+}
+
+priv fn build_tube_mesh(archetype_id: u8, lod: u8, name: str) -> ArchetypeMesh fails { ba_fluid_gpu.FluidError } {
+    let li = lod.to_u32()
+    let n_phi = TUBE_PHI[li.to_u64()]
+    let n_rings = TUBE_RINGS[li.to_u64()]
+    let cap_rings = ba_fluid_gpu.max_u32(2u32, n_rings / 8u32)
+    let body_rings = n_rings - 2u32 * cap_rings
+    if body_rings < 2u32 {
+        fail ba_fluid_gpu.err_geom("tube droplet mesh: insufficient body rings")
+    }
+    let profile = make_tube_profile(archetype_id)
+    let s_vals = body_ring_s_values(profile, body_rings)
+    let nv_expected = n_rings * n_phi + 2u32
+    let positions = Vec.with_capacity<[f64; 3]>(nv_expected.to_u64())
+    let normals = Vec.with_capacity<[f64; 3]>(nv_expected.to_u64())
+    let f0 = tube_frame(profile, 0.0f64)
+    let f1 = tube_frame(profile, 1.0f64)
+    let pole_start = [
+        f0.center[0] - f0.rho * f0.tangent[0],
+        f0.center[1] - f0.rho * f0.tangent[1],
+        f0.center[2] - f0.rho * f0.tangent[2],
+    ]
+    let pole_start_n = [-f0.tangent[0], -f0.tangent[1], -f0.tangent[2]]
+    positions.push(pole_start)
+    normals.push(ba_fluid_gpu.d3_normalize_or(pole_start_n, [0.0f64, 0.0f64, -1.0f64]))
+    let r = 0u32
+    while r < n_rings {
+        if r < cap_rings {
+            let tv = (cap_rings - r).to_f64()
+            let psi = HALF_PI_F64 * tv / (cap_rings + 1u32).to_f64()
+            let sp = std.f64.sin(psi)
+            let cp = std.f64.cos(psi)
+            let phi_i = 0u32
+            while phi_i < n_phi {
+                let ang = TAU_F64 * phi_i.to_f64() / n_phi.to_f64()
+                let ca = std.f64.cos(ang)
+                let sa = std.f64.sin(ang)
+                let rad = [
+                    f0.e1[0] * ca + f0.e2[0] * sa,
+                    f0.e1[1] * ca + f0.e2[1] * sa,
+                    f0.e1[2] * ca + f0.e2[2] * sa,
+                ]
+                positions.push([
+                    f0.center[0] - f0.rho * sp * f0.tangent[0] + f0.rho * cp * rad[0],
+                    f0.center[1] - f0.rho * sp * f0.tangent[1] + f0.rho * cp * rad[1],
+                    f0.center[2] - f0.rho * sp * f0.tangent[2] + f0.rho * cp * rad[2],
+                ])
+                let nraw = [
+                    -sp * f0.tangent[0] + cp * rad[0],
+                    -sp * f0.tangent[1] + cp * rad[1],
+                    -sp * f0.tangent[2] + cp * rad[2],
+                ]
+                normals.push(ba_fluid_gpu.d3_normalize_or(nraw, rad))
+                phi_i += 1u32
+            }
+        } else if r < cap_rings + body_rings {
+            let bidx = r - cap_rings
+            let s = s_vals[bidx.to_u64()]
+            let fr = tube_frame(profile, s)
+            let phi_i = 0u32
+            while phi_i < n_phi {
+                let ang = TAU_F64 * phi_i.to_f64() / n_phi.to_f64()
+                let ca = std.f64.cos(ang)
+                let sa = std.f64.sin(ang)
+                let rad = [
+                    fr.e1[0] * ca + fr.e2[0] * sa,
+                    fr.e1[1] * ca + fr.e2[1] * sa,
+                    fr.e1[2] * ca + fr.e2[2] * sa,
+                ]
+                positions.push([
+                    fr.center[0] + fr.rho * rad[0],
+                    fr.center[1] + fr.rho * rad[1],
+                    fr.center[2] + fr.rho * rad[2],
+                ])
+                let pphi = [
+                    fr.rho * (-fr.e1[0] * sa + fr.e2[0] * ca),
+                    fr.rho * (-fr.e1[1] * sa + fr.e2[1] * ca),
+                    fr.rho * (-fr.e1[2] * sa + fr.e2[2] * ca),
+                ]
+                let tcoeff = fr.speed - fr.rho * fr.speed * fr.kappa * sa
+                let ps = [
+                    tcoeff * fr.tangent[0] + fr.drho * rad[0],
+                    tcoeff * fr.tangent[1] + fr.drho * rad[1],
+                    tcoeff * fr.tangent[2] + fr.drho * rad[2],
+                ]
+                let nraw = ba_fluid_gpu.d3_cross(pphi, ps)
+                normals.push(ba_fluid_gpu.d3_normalize_or(nraw, rad))
+                phi_i += 1u32
+            }
+        } else {
+            let k = r - (cap_rings + body_rings)
+            let psi = HALF_PI_F64 * (k + 1u32).to_f64() / (cap_rings + 1u32).to_f64()
+            let sp = std.f64.sin(psi)
+            let cp = std.f64.cos(psi)
+            let phi_i = 0u32
+            while phi_i < n_phi {
+                let ang = TAU_F64 * phi_i.to_f64() / n_phi.to_f64()
+                let ca = std.f64.cos(ang)
+                let sa = std.f64.sin(ang)
+                let rad = [
+                    f1.e1[0] * ca + f1.e2[0] * sa,
+                    f1.e1[1] * ca + f1.e2[1] * sa,
+                    f1.e1[2] * ca + f1.e2[2] * sa,
+                ]
+                positions.push([
+                    f1.center[0] + f1.rho * sp * f1.tangent[0] + f1.rho * cp * rad[0],
+                    f1.center[1] + f1.rho * sp * f1.tangent[1] + f1.rho * cp * rad[1],
+                    f1.center[2] + f1.rho * sp * f1.tangent[2] + f1.rho * cp * rad[2],
+                ])
+                let nraw = [
+                    sp * f1.tangent[0] + cp * rad[0],
+                    sp * f1.tangent[1] + cp * rad[1],
+                    sp * f1.tangent[2] + cp * rad[2],
+                ]
+                normals.push(ba_fluid_gpu.d3_normalize_or(nraw, rad))
+                phi_i += 1u32
+            }
+        }
+        r += 1u32
+    }
+    let pole_end = [
+        f1.center[0] + f1.rho * f1.tangent[0],
+        f1.center[1] + f1.rho * f1.tangent[1],
+        f1.center[2] + f1.rho * f1.tangent[2],
+    ]
+    positions.push(pole_end)
+    normals.push(ba_fluid_gpu.d3_normalize_or(f1.tangent, [0.0f64, 0.0f64, 1.0f64]))
+    let indices = Vec.with_capacity<u32>((2u32 * n_rings * n_phi).to_u64())
+    let pole_end_idx = 1u32 + n_rings * n_phi
+    let j0 = 0u32
+    while j0 < n_phi {
+        let j1 = if j0 + 1u32 == n_phi { 0u32 } else { j0 + 1u32 }
+        indices.push(0u32)
+        indices.push(1u32 + j1)
+        indices.push(1u32 + j0)
+        j0 += 1u32
+    }
+    let rr = 0u32
+    while rr + 1u32 < n_rings {
+        let jj = 0u32
+        while jj < n_phi {
+            let jnext = if jj + 1u32 == n_phi { 0u32 } else { jj + 1u32 }
+            let a = 1u32 + rr * n_phi + jj
+            let b = 1u32 + rr * n_phi + jnext
+            let c = 1u32 + (rr + 1u32) * n_phi + jj
+            let d = 1u32 + (rr + 1u32) * n_phi + jnext
+            indices.push(a)
+            indices.push(b)
+            indices.push(c)
+            indices.push(b)
+            indices.push(d)
+            indices.push(c)
+            jj += 1u32
+        }
+        rr += 1u32
+    }
+    let last_r = n_rings - 1u32
+    let jj2 = 0u32
+    while jj2 < n_phi {
+        let jnext2 = if jj2 + 1u32 == n_phi { 0u32 } else { jj2 + 1u32 }
+        let vj = 1u32 + last_r * n_phi + jj2
+        let vjn = 1u32 + last_r * n_phi + jnext2
+        indices.push(pole_end_idx)
+        indices.push(vj)
+        indices.push(vjn)
+        jj2 += 1u32
+    }
+    finalize_mesh(archetype_id, lod, name, positions, normals, mut indices)?
+}
+
+// ---------------------------------------------------------------------------
+// Public mesh construction & bank
+// ---------------------------------------------------------------------------
+
+pub fn build_archetype(archetype_id: u8, lod: u8) -> ArchetypeMesh fails { ba_fluid_gpu.FluidError } {
+    if archetype_id >= ARCHETYPE_COUNT.to_u8() {
+        fail ba_fluid_gpu.err_config("droplet_bank: archetype id $archetype_id out of range 0..15")
+    }
+    if lod >= LOD_COUNT.to_u8() {
+        fail ba_fluid_gpu.err_config("droplet_bank: lod $lod out of range 0..3")
+    }
+    let name = archetype_proto_name(archetype_id, lod)
+    if is_radial_archetype(archetype_id) {
+        build_radial_mesh(archetype_id, lod, name)?
+    } else {
+        build_tube_mesh(archetype_id, lod, name)?
+    }
+}
+
+pub fn archetype_mesh(archetype_id: u8, lod: u8) -> ArchetypeMesh fails { ba_fluid_gpu.FluidError } {
+    build_archetype(archetype_id, lod)?
+}
+
+pub fn smooth_unit_sphere(lod: u8) -> ArchetypeMesh fails { ba_fluid_gpu.FluidError } {
+    build_archetype(0u8, lod)?
+}
+
+pub fn ArchetypeMesh.to_fluid_mesh_with_zero_vel(m: ArchetypeMesh) -> ba_fluid_gpu.FluidMesh {
+    let vels = Vec.filled<[f32; 3]>(m.positions.len(), [0.0f32, 0.0f32, 0.0f32])
+    ba_fluid_gpu.FluidMesh {
+        positions: m.positions.clone(),
+        normals: m.normals.clone(),
+        velocities: move vels,
+        indices: m.indices.clone(),
+        active_cells: m.positions.len().to_u32(),
+        vertex_overflow: false,
+        triangle_overflow: false,
+        extract_ms: 0.0f64,
+    }
+}
+
+pub fn ArchetypeMesh.to_fluid_mesh_proto(m: ArchetypeMesh) -> ba_fluid_gpu.FluidMesh {
+    let empty_vel: Vec<[f32; 3]> = []
+    ba_fluid_gpu.FluidMesh {
+        positions: m.positions.clone(),
+        normals: m.normals.clone(),
+        velocities: move empty_vel,
+        indices: m.indices.clone(),
+        active_cells: m.positions.len().to_u32(),
+        vertex_overflow: false,
+        triangle_overflow: false,
+        extract_ms: 0.0f64,
+    }
+}
+
+pub fn ArchetypeBank.new() -> ArchetypeBank {
+    let slots = Vec.with_capacity<Option<ArchetypeMesh>>(ARCHETYPE_COUNT.to_u64() * LOD_COUNT.to_u64())
+    let i = 0u32
+    while i < ARCHETYPE_COUNT * LOD_COUNT {
+        let none_slot: Option<ArchetypeMesh> = .None
+        slots.push(move none_slot)
+        i += 1u32
+    }
+    ArchetypeBank { slots: move slots }
+}
+
+pub fn ArchetypeBank.build_all() -> ArchetypeBank fails { ba_fluid_gpu.FluidError } {
+    let bank = ArchetypeBank.new()
+    let id = 0u8
+    while id < ARCHETYPE_COUNT.to_u8() {
+        let lod = 0u8
+        while lod < LOD_COUNT.to_u8() {
+            let _ = bank.get_or_build(id, lod)?
+            lod += 1u8
+        }
+        id += 1u8
+    }
+    move bank
+}
+
+pub fn ArchetypeBank.get_or_build(mut b: ArchetypeBank, id: u8, lod: u8) -> ArchetypeMesh fails { ba_fluid_gpu.FluidError } {
+    if id >= ARCHETYPE_COUNT.to_u8() {
+        fail ba_fluid_gpu.err_config("droplet_bank: archetype id $id out of range 0..15")
+    }
+    if lod >= LOD_COUNT.to_u8() {
+        fail ba_fluid_gpu.err_config("droplet_bank: lod $lod out of range 0..3")
+    }
+    let idx = id.to_u64() * LOD_COUNT.to_u64() + lod.to_u64()
+    let existing: Option<ArchetypeMesh> = b.slots[idx].clone()
+    if existing is .Some(m) {
+        return m.clone()
+    }
+    let built = build_archetype(id, lod)?
+    let stored: Option<ArchetypeMesh> = .Some(built.clone())
+    let _ = std.Vec.replace(mut b.slots, idx, move stored) catch {
+        NotFound => fail ba_fluid_gpu.err_state("droplet_bank: slot $idx missing")
+    }
+    move built
+}
+
+pub fn ArchetypeBank.get(b: ArchetypeBank, id: u8, lod: u8) -> Option<ArchetypeMesh> {
+    if id >= ARCHETYPE_COUNT.to_u8() || lod >= LOD_COUNT.to_u8() {
+        return .None
+    }
+    let idx = id.to_u64() * LOD_COUNT.to_u64() + lod.to_u64()
+    b.slots[idx].clone()
+}
+
+pub fn ArchetypeBank.total_vertices(b: ArchetypeBank) -> u64 {
+    let total = 0u64
+    for slot in b.slots {
+        if slot is .Some(m) {
+            total += m.positions.len()
+        }
+    }
+    total
+}
+
+pub fn ArchetypeBank.total_triangles(b: ArchetypeBank) -> u64 {
+    let total = 0u64
+    for slot in b.slots {
+        if slot is .Some(m) {
+            total += m.indices.len() / 3u64
+        }
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// Physical-regime archetype selection (Schmitt-trigger deadband = hysteresis)
+// ---------------------------------------------------------------------------
+
+priv fn excess_above(x: f32, thresh: f32) -> f32 {
+    if thresh == 0.0f32 {
+        return x - thresh
+    }
+    (x - thresh) / thresh
+}
+
+priv fn excess_below(x: f32, thresh: f32) -> f32 {
+    if thresh == 0.0f32 {
+        return -x
+    }
+    (thresh - x) / thresh
+}
+
+priv fn bonus_if_prev(score: f32, id: u8, prev: Option<u8>, h: f32) -> f32 {
+    if prev is .Some(p) && p == id {
+        return score + h
+    }
+    score
+}
+
+pub fn select_archetype(s: DropletShapeInput, prev: Option<u8>, pol: ArchetypePolicy) -> u8 {
+    let l3a = std.f32.abs(s.l3)
+    let m3a = std.f32.abs(s.m3)
+    let osca = std.f32.abs(s.osc)
+    let tumba = std.f32.abs(s.tumble)
+    let benda = std.f32.abs(s.bend)
+    let h = pol.hysteresis
+
+    let e_we_mild = excess_above(s.we, pol.we_flat)
+    let e_we_strong = excess_above(s.we, pol.we_strong)
+    let e_tau_early = excess_below(s.tau, pol.tau_early)
+    let e_l3_mild = excess_above(l3a, pol.l3_mild)
+    let e_l3_strong = excess_above(l3a, pol.l3_strong)
+    let e_waist_mild = excess_above(s.l4_waist, pol.l4_waist_threshold)
+    let e_waist_strong = excess_above(s.l4_waist, pol.l4_waist_strong)
+    let e_we_tail = excess_above(s.we, pol.we_tail)
+    let e_pinch_elong = std.f32.max(e_we_tail, e_l3_strong)
+    let e_sym_high = excess_above(s.symmetry, pol.symmetry_threshold)
+    let e_sym_low = excess_below(s.symmetry, pol.symmetry_threshold)
+    let e_de_high = excess_above(s.de, pol.de_high)
+
+    let sc0 = 0.0f32
+    let sc1 = std.f32.min(std.f32.min(e_we_mild, -e_we_strong), e_tau_early)
+    let sc2 = std.f32.min(e_we_strong, e_tau_early)
+    let sc3 = std.f32.min(excess_above(s.we, pol.we_bag), excess_below(s.oh, pol.oh_viscous))
+    let sc4 = std.f32.min(e_l3_mild, -e_l3_strong)
+    let sc5 = e_l3_strong
+    let sc6 = excess_above(m3a, pol.m3_threshold)
+    let sc7 = excess_above(osca, pol.osc_threshold)
+    let sc8 = if s.pinched { std.f32.min(0.4f32, -e_pinch_elong) } else { -1.0f32 }
+    let sc9 = if s.pinched { 0.4f32 + e_pinch_elong } else { -1.0f32 }
+    let sc10 = std.f32.min(std.f32.min(e_waist_mild, -e_waist_strong), e_sym_high)
+    let sc11 = std.f32.min(e_waist_strong, e_sym_high)
+    let sc12 = std.f32.min(e_waist_mild, e_sym_low)
+    let sc13 = excess_above(benda, pol.bend_threshold)
+    let sc14 = std.f32.min(e_waist_mild, e_de_high)
+    let sc15 = excess_above(tumba, pol.tumble_threshold)
+
+    let scores = Vec.with_capacity<f32>(16u64)
+    scores.push(bonus_if_prev(sc0, 0u8, prev, h))
+    scores.push(bonus_if_prev(sc1, 1u8, prev, h))
+    scores.push(bonus_if_prev(sc2, 2u8, prev, h))
+    scores.push(bonus_if_prev(sc3, 3u8, prev, h))
+    scores.push(bonus_if_prev(sc4, 4u8, prev, h))
+    scores.push(bonus_if_prev(sc5, 5u8, prev, h))
+    scores.push(bonus_if_prev(sc6, 6u8, prev, h))
+    scores.push(bonus_if_prev(sc7, 7u8, prev, h))
+    scores.push(bonus_if_prev(sc8, 8u8, prev, h))
+    scores.push(bonus_if_prev(sc9, 9u8, prev, h))
+    scores.push(bonus_if_prev(sc10, 10u8, prev, h))
+    scores.push(bonus_if_prev(sc11, 11u8, prev, h))
+    scores.push(bonus_if_prev(sc12, 12u8, prev, h))
+    scores.push(bonus_if_prev(sc13, 13u8, prev, h))
+    scores.push(bonus_if_prev(sc14, 14u8, prev, h))
+    scores.push(bonus_if_prev(sc15, 15u8, prev, h))
+    let best_id = 0u8
+    let best = scores[0u64]
+    let si = 1u64
+    while si < 16u64 {
+        let v = scores[si]
+        if v > best {
+            best = v
+            best_id = si.to_u8()
+        }
+        si += 1u64
+    }
+    best_id
+}
