@@ -1,0 +1,907 @@
+namespace ba_snow_gpu
+
+// Reusable GPU deforming-collider narrow-band SDF builder and per-vertex
+// contact feedback accumulation. Mirrors crates/ba-snow-gpu/src/sdf.rs
+// lines 1472-2146 with slot-based GPU buffer pools:
+//   deform_sdf_build_narrow_band: UBO E = SDF_UBO_WORDS = 16 (64 B/slot),
+//     RW 16 = sdf_lattice.
+//   contact_accumulate: UBO F = CONTACT_UBO_WORDS = 36 (144 B),
+//     RO 1=materials, 2=verts, 3=kinematics, 8=place, 9=strain_b,
+//        10=pages, 11=cells, 12=counters, 13=wet_stain,
+//     RW 16=out (SolidVertexContact, 32 B/vertex).
+// Both kernels use 2D ROW=65535 dispatch.
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+priv const sdfg_sdf_ubo_bytes: u64 = 64u64
+priv const sdfg_contact_ubo_bytes: u64 = 144u64
+priv const sdfg_contact_vertex_bytes: u64 = 32u64
+
+priv const sdfg_cf_slot_params: u32 = 0u32
+priv const sdfg_cf_slot_verts: u32 = 1u32
+priv const sdfg_cf_slot_out: u32 = 2u32
+priv const sdfg_cf_slot_kin: u32 = 3u32
+priv const sdfg_cf_slot_dummy_wet: u32 = 4u32
+priv const sdfg_cf_slot_count: u64 = 5u64
+
+// ---------------------------------------------------------------------------
+// Deforming slot and grid sizing
+// ---------------------------------------------------------------------------
+
+/// One deforming mesh collider's reusable BVH, lattice offsets, and GPU
+/// narrow-band midpoint SDF state.
+pub struct DeformingSlot {
+    pub collider_index: u64
+    pub cur_offset: u32
+    pub next_offset: u32
+    pub sdf_offset: u32
+    pub sdf_capacity: u32
+    pub sdf_voxel: f32
+    pub shell: f32
+    pub bvh: DeformingBvh
+    pub scratch: Vec<f32>
+    pub next_scratch: Vec<f32>
+    pub next_bounds: ([f32; 3], [f32; 3], f32)
+    pub params_slot: u32
+    pub last_cur_frame: Option<u32>
+    pub last_next_frame: Option<u32>
+    pub pending_sdf_voxels: u32
+}
+
+/// Computes the domain-clamped narrow-band SDF box (origin, dims, total_voxels)
+/// for a swept AABB [lo, hi].
+pub fn clamped_sdf_grid(
+    lo: [f32; 3],
+    hi: [f32; 3],
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+    pad: f32,
+    voxel: f32,
+) -> Option<([f32; 3], [u32; 3], u64)> {
+    if !std.f32.is_finite(voxel) || voxel <= 0.0f32 {
+        return .None
+    }
+    let origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let dims: [u32; 3] = [0u32, 0u32, 0u32]
+    let total: u64 = 1u64
+    let max_n: f32 = std.u32.MAX.to_f32()
+    let c: u64 = 0u64
+    while c < 3u64 {
+        let a: f32 = std.f32.max(lo[c] - pad, domain_min[c] - pad)
+        let b: f32 = std.f32.min(hi[c] + pad, domain_max[c] + pad)
+        if !std.f32.is_finite(a) || !std.f32.is_finite(b) || b <= a {
+            return .None
+        }
+        let n: f32 = std.f32.ceil((b - a) / voxel)
+        if !std.f32.is_finite(n) || n < 1.0f32 || n > max_n {
+            return .None
+        }
+        let nu: u32 = n.to_u32()
+        let nu64: u64 = nu.to_u64()
+        if total > std.u64.MAX / nu64 {
+            return .None
+        }
+        total = total * nu64
+        origin[c] = a
+        dims[c] = nu
+        c += 1u64
+    }
+    .Some((origin, dims, total))
+}
+
+priv fn sdfg_snap_bounds(verts: [[f32; 3]]) -> ([f32; 3], [f32; 3]) {
+    let lo: [f32; 3] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let hi: [f32; 3] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    let i: u64 = 0u64
+    while i < verts.len() {
+        let v: [f32; 3] = verts[i]
+        let c: u64 = 0u64
+        while c < 3u64 {
+            lo[c] = std.f32.min(lo[c], v[c])
+            hi[c] = std.f32.max(hi[c], v[c])
+            c += 1u64
+        }
+        i += 1u64
+    }
+    (lo, hi)
+}
+
+/// Maximum domain-clamped narrow-band SDF voxel count across all consecutive
+/// snapshot intervals of mesh.
+pub fn max_deforming_sdf_voxels(
+    mesh: DeformingMeshData,
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+    pad: f32,
+    voxel: f32,
+) -> u64 {
+    if mesh.frames.is_empty() {
+        return 0u64
+    }
+    if mesh.frames.len() == 1u64 {
+        let b: ([f32; 3], [f32; 3]) = sdfg_snap_bounds(mesh.frames[0u64].vertices.view_of())
+        let grid = clamped_sdf_grid(b.0, b.1, domain_min, domain_max, pad, voxel)
+        if grid is .Some(g) {
+            return g.2
+        }
+        return 0u64
+    }
+    let best: u64 = 0u64
+    let prev: ([f32; 3], [f32; 3]) = sdfg_snap_bounds(mesh.frames[0u64].vertices.view_of())
+    let si: u64 = 1u64
+    while si < mesh.frames.len() {
+        let cur: ([f32; 3], [f32; 3]) = sdfg_snap_bounds(mesh.frames[si].vertices.view_of())
+        let lo: [f32; 3] = [
+            std.f32.min(prev.0[0], cur.0[0]),
+            std.f32.min(prev.0[1], cur.0[1]),
+            std.f32.min(prev.0[2], cur.0[2]),
+        ]
+        let hi: [f32; 3] = [
+            std.f32.max(prev.1[0], cur.1[0]),
+            std.f32.max(prev.1[1], cur.1[1]),
+            std.f32.max(prev.1[2], cur.1[2]),
+        ]
+        let grid = clamped_sdf_grid(lo, hi, domain_min, domain_max, pad, voxel)
+        if grid is .Some(g) {
+            if g.2 > best {
+                best = g.2
+            }
+        }
+        prev = cur
+        si += 1u64
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// DeformingSdfGpu (narrow-band midpoint SDF)
+// ---------------------------------------------------------------------------
+
+pub linear struct DeformingSdfGpu {
+    pub kernel: GpuKernel
+    pub pool: GpuBufPool
+    pub slots: Vec<DeformingSlot>
+}
+
+pub fn DeformingSdfGpu.new(move slots: Vec<DeformingSlot>) -> DeformingSdfGpu needs { graphics.gpu.Gpu } fails { SnowError } {
+    let kernel: GpuKernel = compile_named_kernel("deform_sdf_build_narrow_band")?
+    let pool: GpuBufPool = GpuBufPool.new(slots.len())
+    {
+        errdefer kernel.destroy()
+        errdefer pool.destroy()
+        let i: u64 = 0u64
+        while i < slots.len() {
+            let buf: graphics.gpu.Buffer = gpu_create_uniform(sdfg_sdf_ubo_bytes)?
+            let pslot: u32 = i.to_u32()
+            slots[i].params_slot = pslot
+            pool.set(pslot, move buf)
+            i += 1u64
+        }
+    }
+    let d = DeformingSdfGpu {
+        kernel: move kernel,
+        pool: move pool,
+        slots: move slots,
+    }
+    move d
+}
+
+pub fn DeformingSdfGpu.destroy(move d: DeformingSdfGpu) needs { graphics.gpu.Gpu } {
+    let DeformingSdfGpu { kernel, pool, slots: _ } = move d
+    kernel.destroy()
+    pool.destroy()
+}
+
+/// Refits and uploads the current frame and its successor frame BVH slots
+/// in-place into the lattice slot of solver_pool (zero heap or GPU allocations
+/// after construction).
+pub fn DeformingSdfGpu.prepare(
+    mut d: DeformingSdfGpu,
+    config: SnowConfig,
+    cur_frame: u32,
+    next_frame: u32,
+    mut solver_pool: GpuBufPool,
+    lattice_slot: u32,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    let frame_dt: f32 = 1.0f32 / config.fps
+    let pad: f32 = 2.0f32 * config.cell
+    let i: u64 = 0u64
+    while i < d.slots.len() {
+        let col_idx: u64 = d.slots[i].collider_index
+        let active: bool = col_idx < config.colliders.len()
+            && config.colliders[col_idx].solid.enabled
+        if active {
+            match config.colliders[col_idx].solid.shape {
+                .DeformingMesh(mesh) => {
+                    let empty_bvh: bool = d.slots[i].bvh.is_empty()
+                    if empty_bvh {
+                        let first_cur: bool = d.slots[i].last_cur_frame is .None
+                        if first_cur {
+                            let shell_val: f32 = d.slots[i].shell
+                            let sdf_voxel_val: f32 = d.slots[i].sdf_voxel
+                            let scratch_out: Vec<f32> = std.mem.take(mut d.slots[i].scratch)
+                            d.slots[i].bvh.pack_snow_slot(
+                                shell_val,
+                                std.u32.MAX,
+                                [0u32, 0u32, 0u32],
+                                sdf_voxel_val,
+                                mut scratch_out,
+                            )
+                            d.slots[i].scratch = move scratch_out
+                            let bytes: Vec<u8> = f32s_to_bytes(d.slots[i].scratch.view_of())
+                            solver_pool.write(lattice_slot, d.slots[i].cur_offset.to_u64() * 4u64, bytes.view_of())?
+                            solver_pool.write(lattice_slot, d.slots[i].next_offset.to_u64() * 4u64, bytes.view_of())?
+                        }
+                        d.slots[i].pending_sdf_voxels = 0u32
+                        d.slots[i].last_cur_frame = .Some(cur_frame)
+                        d.slots[i].last_next_frame = .Some(next_frame)
+                    } else {
+                        let cur_matches: bool = false
+                        if d.slots[i].last_cur_frame is .Some(lc) {
+                            if lc == cur_frame {
+                                cur_matches = true
+                            }
+                        }
+                        if !cur_matches {
+                            d.slots[i].pending_sdf_voxels = 0u32
+                            let reused: bool = false
+                            if d.slots[i].last_next_frame is .Some(ln) {
+                                if ln == cur_frame && !d.slots[i].next_scratch.is_empty() {
+                                    reused = true
+                                }
+                            }
+                            let slo: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                            let shi: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                            let max_disp: f32 = 0.0f32
+                            if reused {
+                                let s_old: Vec<f32> = std.mem.take(mut d.slots[i].scratch)
+                                let s_next: Vec<f32> = std.mem.take(mut d.slots[i].next_scratch)
+                                d.slots[i].scratch = move s_next
+                                d.slots[i].next_scratch = move s_old
+                                let nb = d.slots[i].next_bounds
+                                slo = nb.0
+                                shi = nb.1
+                                max_disp = nb.2
+                            } else {
+                                d.slots[i].bvh.refit_step(mesh, cur_frame, frame_dt)
+                                let sb = d.slots[i].bvh.swept_bounds()
+                                slo = sb.0
+                                shi = sb.1
+                                max_disp = d.slots[i].bvh.max_displacement()
+                            }
+                            let use_sdf_off: u32 = std.u32.MAX
+                            let sdf_dims: [u32; 3] = [0u32, 0u32, 0u32]
+                            if d.slots[i].sdf_offset != std.u32.MAX {
+                                let voxel_val: f32 = d.slots[i].sdf_voxel
+                                let grid = clamped_sdf_grid(slo, shi, config.min, config.max, pad, voxel_val)
+                                if grid is .Some(g) {
+                                    let origin: [f32; 3] = g.0
+                                    let dims: [u32; 3] = g.1
+                                    let total: u64 = g.2
+                                    if total > 0u64 && total <= d.slots[i].sdf_capacity.to_u64() {
+                                        let total_u32: u32 = total.to_u32()
+                                        use_sdf_off = d.slots[i].sdf_offset
+                                        sdf_dims = dims
+                                        let words: Vec<u32> = Vec.with_capacity<u32>(16u64)
+                                        words.push(dims[0])
+                                        words.push(dims[1])
+                                        words.push(dims[2])
+                                        words.push(d.slots[i].cur_offset)
+                                        words.push(std.f32.to_bits(origin[0]))
+                                        words.push(std.f32.to_bits(origin[1]))
+                                        words.push(std.f32.to_bits(origin[2]))
+                                        words.push(std.f32.to_bits(voxel_val))
+                                        words.push(d.slots[i].sdf_offset)
+                                        words.push(total_u32)
+                                        words.push(0u32)
+                                        words.push(0u32)
+                                        words.push(std.f32.to_bits(0.5f32 * max_disp))
+                                        words.push(0u32)
+                                        words.push(0u32)
+                                        words.push(0u32)
+                                        let pslot: u32 = d.slots[i].params_slot
+                                        d.pool.write_words(pslot, 0u64, words.view_of())?
+                                        d.slots[i].pending_sdf_voxels = total_u32
+                                    }
+                                }
+                            }
+                            if reused {
+                                d.slots[i].scratch[11u64] = std.f32.from_bits(use_sdf_off)
+                                d.slots[i].scratch[12u64] = std.f32.from_bits(sdf_dims[0])
+                                d.slots[i].scratch[13u64] = std.f32.from_bits(sdf_dims[1])
+                                d.slots[i].scratch[14u64] = std.f32.from_bits(sdf_dims[2])
+                                d.slots[i].scratch[15u64] = d.slots[i].sdf_voxel
+                            } else {
+                                let shell_val: f32 = d.slots[i].shell
+                                let sdf_voxel_val: f32 = d.slots[i].sdf_voxel
+                                let scratch_out: Vec<f32> = std.mem.take(mut d.slots[i].scratch)
+                                d.slots[i].bvh.pack_snow_slot(
+                                    shell_val,
+                                    use_sdf_off,
+                                    sdf_dims,
+                                    sdf_voxel_val,
+                                    mut scratch_out,
+                                )
+                                d.slots[i].scratch = move scratch_out
+                            }
+                            let bytes: Vec<u8> = f32s_to_bytes(d.slots[i].scratch.view_of())
+                            solver_pool.write(lattice_slot, d.slots[i].cur_offset.to_u64() * 4u64, bytes.view_of())?
+                            d.slots[i].last_cur_frame = .Some(cur_frame)
+                        }
+                        let next_matches: bool = false
+                        if d.slots[i].last_next_frame is .Some(ln) {
+                            if ln == next_frame {
+                                next_matches = true
+                            }
+                        }
+                        if !next_matches {
+                            d.slots[i].bvh.refit_step(mesh, next_frame, frame_dt)
+                            let b = d.slots[i].bvh.swept_bounds()
+                            let md: f32 = d.slots[i].bvh.max_displacement()
+                            d.slots[i].next_bounds = (b.0, b.1, md)
+                            let shell_val: f32 = d.slots[i].shell
+                            let sdf_voxel_val: f32 = d.slots[i].sdf_voxel
+                            let next_out: Vec<f32> = std.mem.take(mut d.slots[i].next_scratch)
+                            d.slots[i].bvh.pack_snow_slot(
+                                shell_val,
+                                std.u32.MAX,
+                                [0u32, 0u32, 0u32],
+                                sdf_voxel_val,
+                                mut next_out,
+                            )
+                            d.slots[i].next_scratch = move next_out
+                            let bytes: Vec<u8> = f32s_to_bytes(d.slots[i].next_scratch.view_of())
+                            solver_pool.write(lattice_slot, d.slots[i].next_offset.to_u64() * 4u64, bytes.view_of())?
+                            d.slots[i].last_next_frame = .Some(next_frame)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Encodes the parallel GPU narrow-band midpoint SDF update for any slot whose
+/// current frame changed in prepare.
+pub fn DeformingSdfGpu.encode(
+    mut d: DeformingSdfGpu,
+    move enc: graphics.gpu.Encoder,
+    solver_pool: GpuBufPool,
+    lattice_slot: u32,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let i: u64 = 0u64
+    while i < d.slots.len() {
+        let total: u32 = d.slots[i].pending_sdf_voxels
+        if total != 0u32 {
+            d.slots[i].pending_sdf_voxels = 0u32
+            let pslot: u32 = d.slots[i].params_slot
+            let binds: Vec<DualBind> = Vec.with_capacity<DualBind>(2u64)
+            binds.push(DualBind {
+                binding: 0u32,
+                source: 0u8,
+                slot: pslot,
+                offset: 0u64,
+                size: 0u64,
+                dynamic: false,
+            })
+            binds.push(DualBind {
+                binding: 16u32,
+                source: 1u8,
+                slot: lattice_slot,
+                offset: 0u64,
+                size: 0u64,
+                dynamic: false,
+            })
+            let bind: GpuBinds = gpu_bind_two_pools(d.kernel, d.pool, solver_pool, binds.view_of()) catch {
+                e => fail sdfg_discard_fail(move enc, e)
+            }
+            let groups: u32 = div_ceil_u32(total, 64u32)
+            enc = gpu_pass_dispatch(move enc, d.kernel, bind, .None, groups) catch {
+                e => fail sdfg_trash_fail(mut trash, move bind, e)
+            }
+            trash.push(move bind)
+        }
+        i += 1u64
+    }
+    move enc
+}
+
+priv fn sdfg_discard_fail(move enc: graphics.gpu.Encoder, e: SnowError) -> SnowError needs { graphics.gpu.Gpu } {
+    graphics.gpu.Gpu.discard_encoder(move enc)
+    e.clone()
+}
+
+priv fn sdfg_trash_fail(mut trash: GpuBindTrash, move bind: GpuBinds, e: SnowError) -> SnowError {
+    trash.push(move bind)
+    e.clone()
+}
+
+// ---------------------------------------------------------------------------
+// ContactFeedbackGpu
+// ---------------------------------------------------------------------------
+
+/// Range of tracked vertices owned by one collider in ContactFeedbackGpu.
+@derive(Copy, Eq)
+pub struct TrackedRange {
+    pub collider_index: u64
+    pub offset: u64
+    pub count: u64
+}
+
+priv fn sdfg_accumulate_vertex_normals(
+    vertices: [[f32; 3]],
+    triangles: [[u32; 3]],
+    mut out: Vec<[f32; 3]>,
+) {
+    out.clear()
+    out.reserve(vertices.len())
+    let zi: u64 = 0u64
+    while zi < vertices.len() {
+        out.push([0.0f32, 0.0f32, 0.0f32])
+        zi += 1u64
+    }
+    for t in triangles {
+        let a: u64 = t[0].to_u64()
+        let b: u64 = t[1].to_u64()
+        let c: u64 = t[2].to_u64()
+        if a >= vertices.len() || b >= vertices.len() || c >= vertices.len() {
+            continue
+        }
+        let va: [f32; 3] = vertices[a]
+        let vb: [f32; 3] = vertices[b]
+        let vc: [f32; 3] = vertices[c]
+        let e1: [f32; 3] = [vb[0] - va[0], vb[1] - va[1], vb[2] - va[2]]
+        let e2: [f32; 3] = [vc[0] - va[0], vc[1] - va[1], vc[2] - va[2]]
+        let n: [f32; 3] = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ]
+        let idxs: [u64; 3] = [a, b, c]
+        let k: u64 = 0u64
+        while k < 3u64 {
+            let ii: u64 = idxs[k]
+            let acc: [f32; 3] = out[ii]
+            out[ii] = [acc[0] + n[0], acc[1] + n[1], acc[2] + n[2]]
+            k += 1u64
+        }
+    }
+    let ni: u64 = 0u64
+    while ni < out.len() {
+        let n: [f32; 3] = out[ni]
+        let len: f32 = std.f32.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+        if len > 0.0f32 && std.f32.is_finite(len) {
+            out[ni] = [n[0] / len, n[1] / len, n[2] / len]
+        } else {
+            out[ni] = [0.0f32, 0.0f32, 1.0f32]
+        }
+        ni += 1u64
+    }
+}
+
+/// Persistent GPU per-vertex snow/wetness/stain accumulation across frames.
+pub linear struct ContactFeedbackGpu {
+    pub kernel: GpuKernel
+    pub pool: GpuBufPool
+    pub verts_scratch: Vec<[f32; 4]>
+    pub kin_scratch: Vec<[f32; 4]>
+    pub pos_scratch: Vec<[f32; 3]>
+    pub prev1_scratch: Vec<[f32; 3]>
+    pub prev2_scratch: Vec<[f32; 3]>
+    pub nrm_scratch: Vec<[f32; 3]>
+    pub total_verts: u64
+    pub ranges: Vec<TrackedRange>
+}
+
+/// Returns a 0- or 1-element linear Vec holding the contact feedback GPU
+/// object. Compiles contact_accumulate only when at least one vertex is tracked.
+pub fn contact_feedback_maybe_new(config: SnowConfig) -> Vec<ContactFeedbackGpu> needs { graphics.gpu.Gpu } fails { SnowError } {
+    let ranges: Vec<TrackedRange> = Vec.with_capacity<TrackedRange>(config.colliders.len())
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < config.colliders.len() {
+        if config.colliders[i].track_contact && config.colliders[i].solid.enabled {
+            let count: u64 = match config.colliders[i].solid.shape {
+                .DeformingMesh(mesh) => mesh.vertex_count(),
+                .TriangleMesh(mesh) => mesh.vertices.len(),
+                _ => 0u64,
+            }
+            if count != 0u64 {
+                if total > std.u64.MAX - count {
+                    fail err_geom("tracked contact vertex count overflow")
+                }
+                ranges.push(TrackedRange {
+                    collider_index: i,
+                    offset: total,
+                    count: count,
+                })
+                total = total + count
+            }
+        }
+        i += 1u64
+    }
+    if total == 0u64 {
+        return Vec.new_linear<ContactFeedbackGpu>()
+    }
+    if total > std.u32.MAX.to_u64() {
+        fail err_geom("tracked contact vertex count exceeds u32")
+    }
+    let kernel: GpuKernel = compile_named_kernel("contact_accumulate")?
+    let pool: GpuBufPool = GpuBufPool.new(sdfg_cf_slot_count)
+    {
+        errdefer kernel.destroy()
+        errdefer pool.destroy()
+        let verts_buf: graphics.gpu.Buffer = gpu_create_storage("snow contact verts", total * 16u64, gpu_usage_empty())?
+        pool.set(sdfg_cf_slot_verts, move verts_buf)
+        let out_buf: graphics.gpu.Buffer = gpu_create_storage("snow contact feedback", total * sdfg_contact_vertex_bytes, gpu_usage_empty())?
+        pool.set(sdfg_cf_slot_out, move out_buf)
+        let kin_buf: graphics.gpu.Buffer = gpu_create_storage("snow contact kinematics", total * 16u64, gpu_usage_empty())?
+        pool.set(sdfg_cf_slot_kin, move kin_buf)
+        let dummy: graphics.gpu.Buffer = gpu_create_storage("snow contact dummy wet", 16u64, gpu_usage_empty())?
+        pool.set(sdfg_cf_slot_dummy_wet, move dummy)
+        let params_buf: graphics.gpu.Buffer = gpu_create_uniform(sdfg_contact_ubo_bytes)?
+        pool.set(sdfg_cf_slot_params, move params_buf)
+    }
+    let verts_scratch: Vec<[f32; 4]> = Vec.filled(total, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let kin_scratch: Vec<[f32; 4]> = Vec.filled(total, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let cf = ContactFeedbackGpu {
+        kernel: move kernel,
+        pool: move pool,
+        verts_scratch: move verts_scratch,
+        kin_scratch: move kin_scratch,
+        pos_scratch: Vec.new<[f32; 3]>(),
+        prev1_scratch: Vec.new<[f32; 3]>(),
+        prev2_scratch: Vec.new<[f32; 3]>(),
+        nrm_scratch: Vec.new<[f32; 3]>(),
+        total_verts: total,
+        ranges: move ranges,
+    }
+    let out: Vec<ContactFeedbackGpu> = Vec.new_linear<ContactFeedbackGpu>()
+    out.push_linear(move cf)
+    move out
+}
+
+pub fn ContactFeedbackGpu.destroy(move cf: ContactFeedbackGpu) needs { graphics.gpu.Gpu } {
+    let ContactFeedbackGpu {
+        kernel,
+        pool,
+        verts_scratch: _,
+        kin_scratch: _,
+        pos_scratch: _,
+        prev1_scratch: _,
+        prev2_scratch: _,
+        nrm_scratch: _,
+        total_verts: _,
+        ranges: _,
+    } = move cf
+    kernel.destroy()
+    pool.destroy()
+}
+
+pub fn ContactFeedbackGpu.has_collider(cf: ContactFeedbackGpu, collider_index: u64) -> bool {
+    let i: u64 = 0u64
+    while i < cf.ranges.len() {
+        if cf.ranges[i].collider_index == collider_index {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Uploads world-space vertex positions, kinematics, and the 36-word
+/// CONTACT_UBO (frame 0..27 + counts 28..31 + timing 32..35).
+pub fn ContactFeedbackGpu.prepare(
+    mut cf: ContactFeedbackGpu,
+    config: SnowConfig,
+    frame: u32,
+    has_wet_stain: bool,
+    frame_u: FrameUniform,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    let frame_dt: f32 = 1.0f32 / config.fps
+    let inv_dt2: f32 = 1.0f32 / (frame_dt * frame_dt)
+    let t: f64 = frame.to_f64()
+    let have_history: bool = frame >= 2u32
+    let ri: u64 = 0u64
+    while ri < cf.ranges.len() {
+        let collider_index: u64 = cf.ranges[ri].collider_index
+        let off: u64 = cf.ranges[ri].offset
+        let count: u64 = cf.ranges[ri].count
+        let adh: f32 = config.colliders[collider_index].adhesion
+        match config.colliders[collider_index].solid.shape {
+            .DeformingMesh(mesh) => {
+                mesh.sample_positions_into(t, mut cf.pos_scratch)
+                let n_write: u64 = std.num.min<u64>(count, cf.pos_scratch.len())
+                let wi: u64 = 0u64
+                while wi < n_write {
+                    let p: [f32; 3] = cf.pos_scratch[wi]
+                    cf.verts_scratch[off + wi] = [p[0], p[1], p[2], adh]
+                    wi += 1u64
+                }
+                if have_history {
+                    mesh.sample_positions_into(t - 1.0f64, mut cf.prev1_scratch)
+                    mesh.sample_positions_into(t - 2.0f64, mut cf.prev2_scratch)
+                }
+                sdfg_accumulate_vertex_normals(
+                    cf.pos_scratch.view_of(),
+                    mesh.triangles.view_of(),
+                    mut cf.nrm_scratch,
+                )
+            }
+            .TriangleMesh(mesh) => {
+                let pose: ColliderPose = config.colliders[collider_index].pose(t, frame_dt)
+                cf.pos_scratch.clear()
+                cf.pos_scratch.reserve(mesh.vertices.len())
+                let vi: u64 = 0u64
+                while vi < mesh.vertices.len() {
+                    let local: [f32; 3] = mesh.vertices[vi]
+                    let w: [f32; 3] = pose.world(local)
+                    cf.pos_scratch.push([w[0], w[1], w[2]])
+                    vi += 1u64
+                }
+                let n_write: u64 = std.num.min<u64>(count, cf.pos_scratch.len())
+                let wi: u64 = 0u64
+                while wi < n_write {
+                    let p: [f32; 3] = cf.pos_scratch[wi]
+                    cf.verts_scratch[off + wi] = [p[0], p[1], p[2], adh]
+                    wi += 1u64
+                }
+                if have_history {
+                    let pose1: ColliderPose = config.colliders[collider_index].pose(t - 1.0f64, frame_dt)
+                    let pose2: ColliderPose = config.colliders[collider_index].pose(t - 2.0f64, frame_dt)
+                    cf.prev1_scratch.clear()
+                    cf.prev2_scratch.clear()
+                    cf.prev1_scratch.reserve(mesh.vertices.len())
+                    cf.prev2_scratch.reserve(mesh.vertices.len())
+                    let vj: u64 = 0u64
+                    while vj < mesh.vertices.len() {
+                        let local: [f32; 3] = mesh.vertices[vj]
+                        let w1: [f32; 3] = pose1.world(local)
+                        let w2: [f32; 3] = pose2.world(local)
+                        cf.prev1_scratch.push([w1[0], w1[1], w1[2]])
+                        cf.prev2_scratch.push([w2[0], w2[1], w2[2]])
+                        vj += 1u64
+                    }
+                }
+                sdfg_accumulate_vertex_normals(
+                    cf.pos_scratch.view_of(),
+                    mesh.triangles.view_of(),
+                    mut cf.nrm_scratch,
+                )
+            }
+            _ => {}
+        }
+        let have_hist: bool = have_history
+            && cf.prev1_scratch.len() == count
+            && cf.prev2_scratch.len() == count
+        let ki: u64 = 0u64
+        while ki < count {
+            let p: [f32; 3] = cf.pos_scratch[ki]
+            let n: [f32; 3] = cf.nrm_scratch[ki]
+            let accel: f32 = if have_hist {
+                let p1: [f32; 3] = cf.prev1_scratch[ki]
+                let p2: [f32; 3] = cf.prev2_scratch[ki]
+                let ax: f32 = p[0] - 2.0f32 * p1[0] + p2[0]
+                let ay: f32 = p[1] - 2.0f32 * p1[1] + p2[1]
+                let az: f32 = p[2] - 2.0f32 * p1[2] + p2[2]
+                let a: f32 = std.f32.sqrt(ax * ax + ay * ay + az * az) * inv_dt2
+                if std.f32.is_finite(a) { a } else { 0.0f32 }
+            } else {
+                0.0f32
+            }
+            cf.kin_scratch[off + ki] = [n[0], n[1], n[2], accel]
+            ki += 1u64
+        }
+        ri += 1u64
+    }
+    let vb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cf.total_verts * 16u64)
+    let vi2: u64 = 0u64
+    while vi2 < cf.total_verts {
+        push_f32x4_le(mut vb, cf.verts_scratch[vi2])
+        vi2 += 1u64
+    }
+    cf.pool.write(sdfg_cf_slot_verts, 0u64, vb.view_of())?
+    let kb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cf.total_verts * 16u64)
+    let ki2: u64 = 0u64
+    while ki2 < cf.total_verts {
+        push_f32x4_le(mut kb, cf.kin_scratch[ki2])
+        ki2 += 1u64
+    }
+    cf.pool.write(sdfg_cf_slot_kin, 0u64, kb.view_of())?
+    let words: Vec<u32> = Vec.with_capacity<u32>(36u64)
+    let fw: [u32; 28] = frame_u.to_words()
+    let fi: u64 = 0u64
+    while fi < 28u64 {
+        words.push(fw[fi])
+        fi += 1u64
+    }
+    let wet_flag: u32 = if has_wet_stain { 1u32 } else { 0u32 }
+    words.push(cf.total_verts.to_u32())
+    words.push(wet_flag)
+    words.push(0u32)
+    words.push(0u32)
+    words.push(std.f32.to_bits(frame_dt))
+    words.push(std.f32.to_bits(1.75f32))
+    words.push(0u32)
+    words.push(0u32)
+    cf.pool.write_words(sdfg_cf_slot_params, 0u64, words.view_of())?
+}
+
+pub fn ContactFeedbackGpu.encode(
+    cf: ContactFeedbackGpu,
+    move enc: graphics.gpu.Encoder,
+    solver_pool: GpuBufPool,
+    p_side: u8,
+    has_wet_stain: bool,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let binds: Vec<DualBind> = Vec.with_capacity<DualBind>(11u64)
+    binds.push(DualBind {
+        binding: 0u32,
+        source: 0u8,
+        slot: sdfg_cf_slot_params,
+        offset: 0u64,
+        size: 0u64,
+        dynamic: false,
+    })
+    binds.push(DualBind {
+        binding: 1u32,
+        source: 1u8,
+        slot: SLOT_MATERIALS,
+        offset: 0u64,
+        size: 0u64,
+        dynamic: false,
+    })
+    binds.push(DualBind {
+        binding: 2u32,
+        source: 0u8,
+        slot: sdfg_cf_slot_verts,
+        offset: 0u64,
+        size: 0u64,
+        dynamic: false,
+    })
+    binds.push(DualBind {
+        binding: 3u32,
+        source: 0u8,
+        slot: sdfg_cf_slot_kin,
+        offset: 0u64,
+        size: 0u64,
+        dynamic: false,
+    })
+    binds.push(DualBind {
+        binding: 8u32,
+        source: 1u8,
+        slot: slot_place(p_side),
+        offset: 0u64,
+        size: 0u64,
+        dynamic: false,
+    })
+    binds.push(DualBind {
+        binding: 9u32,
+        source: 1u8,
+        slot: slot_strain_b(p_side),
+        offset: 0u64,
+        size: 0u64,
+        dynamic: false,
+    })
+    binds.push(DualBind {
+        binding: 10u32,
+        source: 1u8,
+        slot: SLOT_FULL_PAGES,
+        offset: 0u64,
+        size: 0u64,
+        dynamic: false,
+    })
+    binds.push(DualBind {
+        binding: 11u32,
+        source: 1u8,
+        slot: SLOT_CELLS,
+        offset: 0u64,
+        size: 0u64,
+        dynamic: false,
+    })
+    binds.push(DualBind {
+        binding: 12u32,
+        source: 1u8,
+        slot: SLOT_COUNTERS,
+        offset: 0u64,
+        size: 0u64,
+        dynamic: false,
+    })
+    if has_wet_stain {
+        binds.push(DualBind {
+            binding: 13u32,
+            source: 1u8,
+            slot: slot_wet_stain(p_side),
+            offset: 0u64,
+            size: 0u64,
+            dynamic: false,
+        })
+    } else {
+        binds.push(DualBind {
+            binding: 13u32,
+            source: 0u8,
+            slot: sdfg_cf_slot_dummy_wet,
+            offset: 0u64,
+            size: 0u64,
+            dynamic: false,
+        })
+    }
+    binds.push(DualBind {
+        binding: 16u32,
+        source: 0u8,
+        slot: sdfg_cf_slot_out,
+        offset: 0u64,
+        size: 0u64,
+        dynamic: false,
+    })
+    let bind: GpuBinds = gpu_bind_two_pools(cf.kernel, cf.pool, solver_pool, binds.view_of()) catch {
+        e => fail sdfg_discard_fail(move enc, e)
+    }
+    let groups: u32 = div_ceil_u32(cf.total_verts.to_u32(), 64u32)
+    let result: graphics.gpu.Encoder = gpu_pass_dispatch(move enc, cf.kernel, bind, .None, groups) catch {
+        e => fail sdfg_trash_fail(mut trash, move bind, e)
+    }
+    trash.push(move bind)
+    move result
+}
+
+priv fn sdfg_read_contact_out(cf: ContactFeedbackGpu) -> Vec<u8> needs { graphics.gpu.Gpu } fails { SnowError } {
+    let pos: u64 = cf.pool.pos(sdfg_cf_slot_out)
+    if pos == GPU_NO_SLOT {
+        fail err_gpu("contact feedback output buffer is not allocated")
+    }
+    let len: u64 = cf.total_verts * sdfg_contact_vertex_bytes
+    gpu_read_bytes(cf.pool.entries.view_linear()[pos].buf, 0u64, len)?
+}
+
+pub fn ContactFeedbackGpu.read(cf: ContactFeedbackGpu, collider_index: u64) -> Vec<SolidVertexContact> needs { graphics.gpu.Gpu } fails { SnowError } {
+    let ri: u64 = 0u64
+    while ri < cf.ranges.len() {
+        if cf.ranges[ri].collider_index == collider_index {
+            let off: u64 = cf.ranges[ri].offset
+            let count: u64 = cf.ranges[ri].count
+            let raw: Vec<u8> = sdfg_read_contact_out(cf)?
+            let out: Vec<SolidVertexContact> = Vec.with_capacity<SolidVertexContact>(count)
+            let i: u64 = 0u64
+            while i < count {
+                let at: u64 = (off + i) * sdfg_contact_vertex_bytes
+                out.push(SolidVertexContact.unpack_at(raw.view_of(), at))
+                i += 1u64
+            }
+            return move out
+        }
+        ri += 1u64
+    }
+    Vec.new<SolidVertexContact>()
+}
+
+/// Reads every tracked collider's accumulated per-vertex contact feedback in
+/// one GPU readback, preserving the tracked collider order.
+pub fn ContactFeedbackGpu.read_all(cf: ContactFeedbackGpu) -> Vec<SolidContactFrame> needs { graphics.gpu.Gpu } fails { SnowError } {
+    let raw: Vec<u8> = sdfg_read_contact_out(cf)?
+    let frames: Vec<SolidContactFrame> = Vec.with_capacity<SolidContactFrame>(cf.ranges.len())
+    let ri: u64 = 0u64
+    while ri < cf.ranges.len() {
+        let off: u64 = cf.ranges[ri].offset
+        let count: u64 = cf.ranges[ri].count
+        let verts: Vec<SolidVertexContact> = Vec.with_capacity<SolidVertexContact>(count)
+        let i: u64 = 0u64
+        while i < count {
+            let at: u64 = (off + i) * sdfg_contact_vertex_bytes
+            verts.push(SolidVertexContact.unpack_at(raw.view_of(), at))
+            i += 1u64
+        }
+        frames.push(SolidContactFrame {
+            collider_index: cf.ranges[ri].collider_index.to_u32(),
+            vertices: move verts,
+        })
+        ri += 1u64
+    }
+    move frames
+}

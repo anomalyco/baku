@@ -1,0 +1,79 @@
+namespace ba_snow_gpu
+
+// Snow bake error type and conversions.
+
+pub enum SnowError {
+    InvalidConfig { message: str }
+    InvalidGeometry { message: str }
+    Overflow { kind: str, needed: u64, capacity: u64 }
+    Corrupt { message: str }
+    Gpu { message: str }
+    Io { error: std.sys.IoError }
+}
+
+/// Formats the error with the same wording as the reference Rust Display output.
+pub fn SnowError.message(e: SnowError) -> str {
+    match e {
+        .InvalidConfig { message } => "invalid snow configuration: ${message}"
+        .InvalidGeometry { message } => "invalid snow geometry: ${message}"
+        .Overflow { kind, needed, capacity } => "snow GPU buffer '${kind}' needs ${needed} entries, has ${capacity}"
+        .Corrupt { message } => "corrupt .bsnow data: ${message}"
+        .Gpu { message } => message.clone()
+        .Io { error } => "snow I/O: ${std.text.show(error)}"
+    }
+}
+
+/// Whether this error is an I/O not-found failure.
+pub fn SnowError.is_not_found(e: SnowError) -> bool {
+    if e is .Io { error } {
+        return error.kind is std.sys.IoKind.NotFound
+    }
+    false
+}
+
+impl std.Show for SnowError {
+    fn show(x: SnowError, mut out: str) {
+        out.push(SnowError.message(x))
+    }
+}
+
+pub fn err_config(msg: str) -> SnowError {
+    SnowError.InvalidConfig { message: msg.clone() }
+}
+
+pub fn err_geom(msg: str) -> SnowError {
+    SnowError.InvalidGeometry { message: msg.clone() }
+}
+
+pub fn err_overflow(kind: str, needed: u64, capacity: u64) -> SnowError {
+    SnowError.Overflow { kind: kind.clone(), needed: needed, capacity: capacity }
+}
+
+pub fn err_corrupt(msg: str) -> SnowError {
+    SnowError.Corrupt { message: msg.clone() }
+}
+
+pub fn err_gpu(msg: str) -> SnowError {
+    SnowError.Gpu { message: msg.clone() }
+}
+
+pub fn err_io(e: std.sys.IoError) -> SnowError {
+    SnowError.Io { error: e.clone() }
+}
+
+pub fn err_from_gpu(e: graphics.gpu.Error, what: str) -> SnowError {
+    SnowError.Gpu { message: "${what}: ${std.text.show(e)}" }
+}
+
+pub fn err_from_gpu_detail(e: graphics.gpu.Error, what: str) -> SnowError needs { graphics.gpu.Gpu } {
+    let base = "${what}: ${std.text.show(e)}"
+    let detail = match graphics.gpu.Gpu.last_error_detail() {
+        .Some(d) => d
+        .None => ""
+    }
+    if detail.len() == 0u64 {
+        SnowError.Gpu { message: base }
+    } else {
+        SnowError.Gpu { message: "${base}: ${detail}" }
+    }
+}

@@ -1,0 +1,612 @@
+namespace ba_snow_gpu
+
+// Pure-Blood graphics.shaders port of crates/ba-snow-gpu/shaders/step.wgsl
+// (advance, observe) and crates/ba-snow-gpu/shaders/couple_step.wgsl
+// (advance_coupled). Every constant, clamp, select polarity, and operation
+// order mirrors the WGSL sources bit for bit.
+//
+// UBO A (SOLVER_UBO_WORDS = 40, dynamic):
+//   words  0..3   frame.pages     (px, py, pz, collider_count)
+//   words  4..7   frame.origin_dx (ox, oy, oz, dx in .w)
+//   words  8..11  frame.gravity   (gx, gy, gz, drift in .w)
+//   words 12..15  frame.unit      (dt, dx_per_dt in .y, adh_scale, ref_mass)
+//   words 16..19  frame.control   (frame, quiet_frames, mask_words in .z, grid_cap in .w)
+//   words 20..23  frame.wake      (rest_speed, frame_dt, reach_cells, substeps)
+//   words 24..27  frame.carry     (vel_scale in .x, wake_speed, collider_span, flags_bits)
+//   words 28..31  now             (step_idx in .x, record_load, z, batch_steps in .w)
+//
+// Binding map (workgroup size 64, 1, 1):
+//   step_advance / couple_step_advance:
+//     RO: 1=materials, 2=grid, 8=blocks, 9=near_in, 10=near_out, 11=touch,
+//         13=shapes, 14=poses, 15=lattice, 12=wet_stain (couple_step_advance only)
+//     RW: 16=place, 17=strain_a, 18=strain_b
+//     AT: 24=counters (u32), 25=sums (i32)
+//   step_observe:
+//     RO: 2=grid, 3=place, 8=blocks, 9=near_in
+//     RW: 19=motion
+//
+// Shared memory: tile = shared_f32(2048) (512 vec4 nodes, 8192 B) and
+// pour = shared_i32(2048) (512 quadruples of atomic i32, 8192 B); 16384 B total.
+
+// ---------------------------------------------------------------------------
+// Helper structs (only KstWet is <= 64 bytes and derived Copy)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct KstWet {
+    priv extra: graphics.shaders.Scalar
+    priv glaze: graphics.shaders.Scalar
+    priv melt: graphics.shaders.Scalar
+}
+
+priv struct KstWeights {
+    priv w0: graphics.shaders.Vec3
+    priv w1: graphics.shaders.Vec3
+    priv w2: graphics.shaders.Vec3
+}
+
+priv struct KstGather {
+    priv v: graphics.shaders.Vec3
+    priv mass: graphics.shaders.Scalar
+    priv c0: graphics.shaders.Vec3
+    priv c1: graphics.shaders.Vec3
+    priv c2: graphics.shaders.Vec3
+}
+
+// ---------------------------------------------------------------------------
+// Plain expression helpers
+// ---------------------------------------------------------------------------
+
+priv fn kst_sel3(i: graphics.shaders.Uint, v0: graphics.shaders.Scalar, v1: graphics.shaders.Scalar, v2: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    k_sel_f(i.eq(ku(0u32)), v0, k_sel_f(i.eq(ku(1u32)), v1, v2))
+}
+
+// Same subdivision as step.wgsl tile_slot: 8^3 tile nodes in a 4^3 block grid.
+priv fn kst_tile_slot(i: graphics.shaders.Uint) -> graphics.shaders.UVec2 needs { graphics.shaders.Build } {
+    let n = ku3(
+        i.bit_and(ku(7u32)),
+        i.shr(ku(3u32)).bit_and(ku(7u32)),
+        i.shr(ku(6u32)),
+    ).add(ku3(ku(3u32), ku(3u32), ku(3u32)))
+    let b = k_u3_shr(n, 2u32)
+    let c = n.bit_and(ku3(ku(3u32), ku(3u32), ku(3u32)))
+    let tx = b.x.add(ku(3u32).mul(b.y.add(ku(3u32).mul(b.z))))
+    let ty = c.x.add(ku(4u32).mul(c.y.add(ku(4u32).mul(c.z))))
+    ku2(tx, ty)
+}
+
+priv fn kst_weights(f: graphics.shaders.Vec3) -> KstWeights needs { graphics.shaders.Build } {
+    let a = kv3s(kf(1.5f32)).sub(f)
+    let b = f.sub(kv3s(kf(1.0f32)))
+    let c = f.sub(kv3s(kf(0.5f32)))
+    let half = kf(0.5f32)
+    let w0 = a.times(half).mul(a)
+    let w1 = kv3s(kf(0.75f32)).sub(b.mul(b))
+    let w2 = c.times(half).mul(c)
+    KstWeights { w0: w0, w1: w1, w2: w2 }
+}
+
+priv fn kst_u3_mul4(v: graphics.shaders.UVec3) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    ku3(v.x.mul(ku(4u32)), v.y.mul(ku(4u32)), v.z.mul(ku(4u32)))
+}
+
+priv fn kst_mass(coupled: bool, m: KMaterial, fill: graphics.shaders.Scalar, extra_wet: graphics.shaders.Scalar, glaze: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    if coupled {
+        let phi_ice_0 = m.elastic.w.neg().exp().clamp(kf(0.08f32), kf(0.98f32))
+        let pore_ratio = kf(1.0f32).sub(phi_ice_0).mul(kf(1000.0f32)).div(kf(917.0f32).mul(phi_ice_0)).clamp(kf(0.25f32), kf(2.5f32))
+        let wet_scale = kf(1.0f32).add(pore_ratio.mul(extra_wet)).add(kf(0.45f32).mul(glaze))
+        return m.bond.z.mul(fill).mul(wet_scale)
+    }
+    m.bond.z.mul(fill)
+}
+
+priv fn kst_lost_factor(coupled: bool, mass: graphics.shaders.Scalar, damage: graphics.shaders.Scalar, lim_y: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    if coupled {
+        return kf(0.0f32)
+    }
+    mass.mul(damage).mul(kf(1.0f32).sub(k_smoothstep(kf(0.0f32), kf(0.25f32), lim_y)))
+}
+
+priv fn kst_damp_factor(coupled: bool, extra_y: graphics.shaders.Scalar, extra_wet: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    if coupled {
+        let damp = extra_y.add(extra_wet.mul(kf(0.12f32))).min(kf(0.55f32))
+        return kf(0.5f32).mul(damp)
+    }
+    kf(0.5f32).mul(extra_y)
+}
+
+priv fn kst_flow_for(
+    coupled: bool,
+    m: KMaterial,
+    attr: graphics.shaders.Uint,
+    e: KSym,
+    compaction: graphics.shaders.Scalar,
+    damage: graphics.shaders.Scalar,
+    support: graphics.shaders.Scalar,
+    extra_wet: graphics.shaders.Scalar,
+    melt: graphics.shaders.Scalar,
+    glaze: graphics.shaders.Scalar,
+) -> KFlow needs { graphics.shaders.ComputeBuild } {
+    if coupled {
+        return ks_snow_flow_wet(m, k_noise_of(attr), e, compaction, damage, extra_wet, melt, glaze)
+    }
+    ks_snow_flow(m, k_noise_of(attr), e, compaction, damage, support)
+}
+
+// ---------------------------------------------------------------------------
+// Shared tile, pour, and gather helpers (recorded into the active entry)
+// ---------------------------------------------------------------------------
+
+priv fn kst_tile_vec4(tile: graphics.shaders.SharedF32, base: graphics.shaders.Uint) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    kv4(
+        tile.load(base),
+        tile.load(base.add(ku(1u32))),
+        tile.load(base.add(ku(2u32))),
+        tile.load(base.add(ku(3u32))),
+    )
+}
+
+// Load the 8^3 tile nodes of near_in: each lane loads 8 vec4 entries.
+priv fn kst_load_tile(
+    slot: graphics.shaders.Uint,
+    li: graphics.shaders.Uint,
+    tile: graphics.shaders.SharedF32,
+    grid: RoBuf,
+    near_in: RoBuf,
+    cap_m1: graphics.shaders.Uint,
+) needs { graphics.shaders.ComputeBuild } {
+    let j = graphics.shaders.begin_for(ku(0u32), ku(8u32), 8u32)
+    let i = li.add(j.mul(ku(64u32)))
+    let t = kst_tile_slot(i)
+    let g = near_in.u(slot.mul(ku(27u32)).add(t.x))
+    let gb = g.min(cap_m1)
+    let word = gb.mul(ku(64u32)).add(t.y).mul(ku(4u32))
+    let loaded = grid.f4(word)
+    let val = k_sel_v4(g.eq(ku(K_NONE)).not(), loaded, kv4s(kf(0.0f32)))
+    let base = i.mul(ku(4u32))
+    tile.store(base, val.x)
+    tile.store(base.add(ku(1u32)), val.y)
+    tile.store(base.add(ku(2u32)), val.z)
+    tile.store(base.add(ku(3u32)), val.w)
+    graphics.shaders.end_for()
+}
+
+priv fn kst_gather(p: graphics.shaders.Vec3, tile: graphics.shaders.SharedF32) -> KstGather needs { graphics.shaders.ComputeBuild } {
+    let base = p.sub(kv3s(kf(0.5f32))).floor()
+    let f = p.sub(base)
+    let w = kst_weights(f)
+    let w0 = w.w0
+    let w1 = w.w1
+    let w2 = w.w2
+    let bi = k_v3_to_i3(base).add(ki3(ki(1i32), ki(1i32), ki(1i32)))
+    let origin = bi.x.add(bi.y.mul(ki(8i32))).add(bi.z.mul(ki(64i32))).to_uint()
+    let out = LVec3.new(kv3s(kf(0.0f32)))
+    let mass = graphics.shaders.local_f32(kf(0.0f32))
+    let c0 = LVec3.new(kv3s(kf(0.0f32)))
+    let c1 = LVec3.new(kv3s(kf(0.0f32)))
+    let c2 = LVec3.new(kv3s(kf(0.0f32)))
+    let kk = graphics.shaders.begin_for(ku(0u32), ku(3u32), 3u32)
+        let jj = graphics.shaders.begin_for(ku(0u32), ku(3u32), 3u32)
+            let row = origin.add(ku(8u32).mul(jj)).add(ku(64u32).mul(kk))
+            let wjy = kst_sel3(jj, w0.y, w1.y, w2.y)
+            let wkz = kst_sel3(kk, w0.z, w1.z, w2.z)
+            let wjk = wjy.mul(wkz)
+            let g0 = kst_tile_vec4(tile, row.mul(ku(4u32))).times(w0.x.mul(wjk))
+            let g1 = kst_tile_vec4(tile, row.add(ku(1u32)).mul(ku(4u32))).times(w1.x.mul(wjk))
+            let g2 = kst_tile_vec4(tile, row.add(ku(2u32)).mul(ku(4u32))).times(w2.x.mul(wjk))
+            let g = g0.add(g1).add(g2)
+            let gx = g.xyz()
+            out.add_assign(gx)
+            mass.set(mass.get().add(g.w))
+            let g1x = g1.xyz()
+            let g2x = g2.xyz()
+            c0.add_assign(g1x.add(g2x.times(kf(2.0f32))).sub(gx.times(f.x)))
+            c1.add_assign(gx.times(jj.to_f32().sub(f.y)))
+            c2.add_assign(gx.times(kk.to_f32().sub(f.z)))
+        graphics.shaders.end_for()
+    graphics.shaders.end_for()
+    let four = kf(4.0f32)
+    KstGather {
+        v: out.get(),
+        mass: mass.get(),
+        c0: c0.get().times(four),
+        c1: c1.get().times(four),
+        c2: c2.get().times(four),
+    }
+}
+
+priv fn kst_pour_node(
+    pour: graphics.shaders.SharedI32,
+    t: graphics.shaders.Uint,
+    qx: graphics.shaders.Int,
+    qy: graphics.shaders.Int,
+    qz: graphics.shaders.Int,
+    qw: graphics.shaders.Int,
+) needs { graphics.shaders.ComputeBuild } {
+    let base = t.mul(ku(4u32))
+    let _ = pour.atomic_add(base, qx)
+    let _ = pour.atomic_add(base.add(ku(1u32)), qy)
+    let _ = pour.atomic_add(base.add(ku(2u32)), qz)
+    let _ = pour.atomic_add(base.add(ku(3u32)), qw)
+}
+
+priv fn kst_pour_held(
+    pour: graphics.shaders.SharedI32,
+    held_at: graphics.shaders.Uint,
+    hx: graphics.shaders.LocalArrayI32,
+    hy: graphics.shaders.LocalArrayI32,
+    hz: graphics.shaders.LocalArrayI32,
+    hw: graphics.shaders.LocalArrayI32,
+) needs { graphics.shaders.ComputeBuild } {
+    let t = graphics.shaders.begin_for(ku(0u32), ku(27u32), 27u32)
+    let tx = t.rem(ku(3u32))
+    let ty = t.div(ku(3u32)).rem(ku(3u32))
+    let tz = t.div(ku(9u32))
+    let idx = held_at.add(tx).add(ku(8u32).mul(ty)).add(ku(64u32).mul(tz))
+    kst_pour_node(pour, idx, hx.load(t), hy.load(t), hz.load(t), hw.load(t))
+    graphics.shaders.end_for()
+}
+
+// ---------------------------------------------------------------------------
+// Coupled wetness helpers (no wet binding is opened in the dry kernel)
+// ---------------------------------------------------------------------------
+
+priv fn kst_wet_buf(coupled: bool) -> RoBuf needs { graphics.shaders.ComputeBuild } {
+    if coupled {
+        return ro_buf(12u32)
+    }
+    RoBuf { binding: 12u32, sb: .None }
+}
+
+priv fn kst_wet_fields(coupled: bool, wet_stain: RoBuf, id: graphics.shaders.Uint, lim_y: graphics.shaders.Scalar) -> KstWet needs { graphics.shaders.ComputeBuild } {
+    if coupled {
+        let base = id.mul(ku(4u32))
+        let wg = graphics.shaders.unpack2x16unorm(wet_stain.u(base))
+        let extra = wg.x.sub(lim_y).clamp(kf(0.0f32), kf(1.0f32))
+        let melt = graphics.shaders.unpack2x16unorm(wet_stain.u(base.add(ku(3u32)))).y
+        return KstWet { extra: extra, glaze: wg.y, melt: melt }
+    }
+    let z = kf(0.0f32)
+    KstWet { extra: z, glaze: z, melt: z }
+}
+
+// ---------------------------------------------------------------------------
+// step.wgsl::advance and couple_step.wgsl::advance_coupled
+// ---------------------------------------------------------------------------
+
+priv fn kst_record_advance(coupled: bool) needs { graphics.shaders.ComputeBuild } {
+    // Define the reusable collide ComputeFn before any control flow.
+    let collide_fn = kcol_define_collide()
+    let frame = k_load_frame()
+    let now = k_load_now()
+    let li = graphics.shaders.local_index()
+    let slot = k_group_idx()
+    let tile = graphics.shaders.shared_f32(2048u32)
+    let pour = graphics.shaders.shared_i32(2048u32)
+    graphics.shaders.uniform_return_if(slot.ge(frame.control.w))
+
+    let blocks = ro_buf(8u32)
+    let grid = ro_buf(2u32)
+    let near_in = ro_buf(9u32)
+    let near_out = ro_buf(10u32)
+    let touch = ro_buf(11u32)
+    let materials = ro_buf(1u32)
+    let place = rw_buf(16u32)
+    let strain_a = rw_buf(17u32)
+    let strain_b = rw_buf(18u32)
+    let counters = rw_atom_u(24u32)
+    let sums = rw_atom_i(25u32)
+    let wet_stain = kst_wet_buf(coupled)
+
+    let block = k_load_block_ro(blocks, slot)
+    let cap_m1 = frame.control.w.sub(ku(1u32))
+    kst_load_tile(slot, li, tile, grid, near_in, cap_m1)
+    // Vulkan/Metal do not zero-initialize groupshared memory (unlike WGSL).
+    let pz = graphics.shaders.begin_for(ku(0u32), ku(32u32), 32u32)
+        pour.atomic_store(li.add(pz.mul(ku(64u32))), ki(0i32))
+    graphics.shaders.end_for()
+    graphics.shaders.workgroup_barrier()
+
+    let origin = k_unpage(block.key, k_u4_xyz(frame.pages))
+    let corner = k_u3_shl(origin, K_BLOCK_SHIFT)
+    let awake = block.awake.eq(ku(0u32)).not()
+    let words = frame.control.z
+
+    let touching = graphics.shaders.local_u32(ku(0u32))
+    let ti = graphics.shaders.begin_for(ku(0u32), words, K_UNBOUNDED_ITERS)
+        touching.set(touching.get().bit_or(touch.u(slot.mul(words).add(ti))))
+    graphics.shaders.end_for()
+
+    // Per-lane run cache: 27 nodes x 4 i32 words per lane.
+    let hx = graphics.shaders.local_array_i32(27u32)
+    let hy = graphics.shaders.local_array_i32(27u32)
+    let hz = graphics.shaders.local_array_i32(27u32)
+    let hw = graphics.shaders.local_array_i32(27u32)
+    let held_at = graphics.shaders.local_u32(ku(K_NONE))
+    // Fast Lipschitz skip for the first deforming collider on this block.
+    let last_col = graphics.shaders.local_u32(ku(K_NONE))
+    let last_x = LVec3.new(kv3s(kf(0.0f32)))
+    let last_phi = graphics.shaders.local_f32(kf(-1.0f32))
+
+    let n_start = li.mul(block.count).div(ku(64u32))
+    let n_end = li.add(ku(1u32)).mul(block.count).div(ku(64u32))
+    let n = graphics.shaders.begin_for(n_start, n_end, K_UNBOUNDED_ITERS)
+        let id = block.start.add(n)
+        let pbase = id.mul(ku(4u32))
+        let raw_xyz = place.u3(pbase)
+        let comp0 = place.f(pbase.add(ku(3u32)))
+        let sa = strain_a.f4_at(id)
+        let sb_xyz = strain_b.f3(pbase)
+        let attr = strain_b.u(pbase.add(ku(3u32)))
+        if coupled {
+            graphics.shaders.continue_if(attr.eq(ku(K_DEAD)))
+        }
+        let p = LVec3.new(k_local_of(raw_xyz, origin))
+        let before = p.get()
+        let v = LVec3.new(kv3s(kf(0.0f32)))
+        let c0 = LVec3.new(kv3s(kf(0.0f32)))
+        let c1 = LVec3.new(kv3s(kf(0.0f32)))
+        let c2 = LVec3.new(kv3s(kf(0.0f32)))
+        let e_d = LVec3.new(kv3(sa.x, sa.y, sa.z))
+        let e_o = LVec3.new(sb_xyz)
+        let support = graphics.shaders.local_f32(kf(1.0f32))
+        let m = k_load_material(materials, attr.bit_and(ku(255u32)))
+        let wetf = kst_wet_fields(coupled, wet_stain, id, m.limits.y)
+        let wet_extra = wetf.extra
+        let wet_glaze = wetf.glaze
+        let wet_melt = wetf.melt
+        let p_awake = awake.and(attr.bit_and(ku(K_FROZEN)).eq(ku(0u32)))
+
+        graphics.shaders.begin_if(p_awake)
+            let fresh = attr.bit_and(ku(K_FRESH)).eq(ku(0u32)).not()
+            graphics.shaders.begin_if(fresh)
+                v.set(kv3(sa.x, sa.y, sa.z).div(kv3s(frame.unit.y)))
+                e_d.set(kv3s(kf(0.0f32)))
+                e_o.set(kv3s(kf(0.0f32)))
+            graphics.shaders.begin_else()
+                let g = kst_gather(p.get(), tile)
+                let gv = g.v
+                let gmass = g.mass
+                let gc0 = g.c0
+                let gc1 = g.c1
+                let gc2 = g.c2
+                if !coupled {
+                    support.set(gmass.div(kf(8.0f32).mul(m.bond.z)))
+                }
+                let scale = k_sel_f(now.x.eq(ku(0u32)), frame.carry.x, kf(1.0f32))
+                v.set(gv.times(scale))
+                c0.set(gc0.times(scale))
+                c1.set(gc1.times(scale))
+                c2.set(gc2.times(scale))
+            graphics.shaders.end_if()
+            let e_cur = KSym { d: e_d.get(), o: e_o.get() }
+            let e_next = ks_strain_step(e_cur, c0.get(), c1.get(), c2.get())
+            e_d.set(e_next.d)
+            e_o.set(e_next.o)
+            p.set(p.get().add(v.get()))
+
+            graphics.shaders.begin_if(touching.get().eq(ku(0u32)).not())
+                let to_world = frame.origin_dx.w
+                let word_i = graphics.shaders.begin_for(ku(0u32), words, K_UNBOUNDED_ITERS)
+                    let bits = graphics.shaders.local_u32(touch.u(slot.mul(words).add(word_i)))
+                    graphics.shaders.begin_while(|| { bits.get().eq(ku(0u32)).not() }, K_UNBOUNDED_ITERS)
+                        let index = word_i.mul(ku(32u32)).add(bits.get().first_trailing_bit())
+                        bits.set(bits.get().bit_and(bits.get().sub(ku(1u32))))
+                        let wx = frame.origin_dx.xyz().add(
+                            k_u3_to_v3(origin).times(kf(4.0f32)).add(p.get()).times(to_world)
+                        )
+                        let skip_lip = index.eq(last_col.get()).and(last_phi.get().gt(kf(0.0f32)))
+                        let dd = wx.sub(last_x.get())
+                        let skip = skip_lip.and(dd.dot(dd).lt(last_phi.get().mul(last_phi.get())))
+                        graphics.shaders.continue_if(skip)
+                        let h = kcol_call_collide(collide_fn, index, now.x, wx)
+                        graphics.shaders.begin_if(kcol_shape_kind_x(index).eq(ku(6u32)))
+                            last_col.set(index)
+                            last_x.set(wx)
+                            last_phi.set(h.phi.sub(kf(1.0e-5f32).mul(to_world)))
+                        graphics.shaders.end_if()
+                        // Never kick a point out faster than the solid itself can move.
+                        graphics.shaders.begin_if(h.phi.lt(kf(0.0f32)))
+                            p.set(p.get().add(h.normal.times(h.phi.neg().div(to_world).min(kf(0.25f32)))))
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_while()
+                graphics.shaders.end_for()
+            graphics.shaders.end_if()
+
+            let budget = kv3s(frame.gravity.w.div(now.w.to_f32()))
+            let kept = p.get().clamp(before.sub(budget), before.add(budget)).clamp(kv3s(kf(-0.499f32)), kv3s(kf(5.499f32)))
+            graphics.shaders.begin_if(k_v3_any_ne(kept, p.get()))
+                let _ = counters.atomic_add(ku(9u32), ku(1u32))
+                p.set(kept)
+            graphics.shaders.end_if()
+            let first = k_u3_to_v3(kst_u3_mul4(origin))
+            let lo_box = kv3s(kf(7.0f32)).sub(first)
+            let hi_box = k_u3_to_v3(kst_u3_mul4(k_u4_xyz(frame.pages))).sub(kv3s(kf(7.0f32))).sub(first)
+            p.set(p.get().clamp(lo_box, hi_box))
+        graphics.shaders.end_if()
+
+        let e_after = KSym { d: e_d.get(), o: e_o.get() }
+        let flow = kst_flow_for(coupled, m, attr, e_after, comp0, sa.w, support.get(), wet_extra, wet_melt, wet_glaze)
+        let new_d = flow.strain.d
+        let new_o = flow.strain.o
+        let new_sd = flow.stress.d
+        let new_so = flow.stress.o
+        let new_comp = flow.compaction
+        let new_damage = flow.damage
+
+        graphics.shaders.begin_if(p_awake)
+            let p_final = p.get()
+            let ip = k_v3_to_i3(k_v3_round(p_final.times(kf(K_FX))))
+            place.set_u(pbase, corner.x.add(ip.x.to_uint()))
+            place.set_u(pbase.add(ku(1u32)), corner.y.add(ip.y.to_uint()))
+            place.set_u(pbase.add(ku(2u32)), corner.z.add(ip.z.to_uint()))
+            place.set_f(pbase.add(ku(3u32)), new_comp)
+            strain_a.set_f4_at(id, kv4(new_d.x, new_d.y, new_d.z, new_damage))
+            strain_b.set_f(pbase, new_o.x)
+            strain_b.set_f(pbase.add(ku(1u32)), new_o.y)
+            strain_b.set_f(pbase.add(ku(2u32)), new_o.z)
+            strain_b.set_u(pbase.add(ku(3u32)), attr.bit_and(ku(K_FRESH).bit_not()))
+            // Damps deformation only; rigid spin is not friction.
+            let kfac = kst_damp_factor(coupled, m.extra.y, wet_extra)
+            let cc0 = c0.get()
+            let cc1 = c1.get()
+            let cc2 = c2.get()
+            c0.set(cc0.sub(cc0.add(kv3(cc0.x, cc1.x, cc2.x)).times(kfac)))
+            c1.set(cc1.sub(cc1.add(kv3(cc0.y, cc1.y, cc2.y)).times(kfac)))
+            c2.set(cc2.sub(cc2.add(kv3(cc0.z, cc1.z, cc2.z)).times(kfac)))
+        graphics.shaders.end_if()
+
+        let fill = k_fill_of(attr)
+        let mass = kst_mass(coupled, m, fill, wet_extra, wet_glaze)
+        let push = m.bond.w.mul(fill)
+        let lost = kst_lost_factor(coupled, mass, new_damage, m.limits.y)
+        let p_now = p.get()
+        let floor_p = p_now.sub(kv3s(kf(0.5f32))).floor()
+        let frac_p = p_now.sub(floor_p)
+        let wt = kst_weights(frac_p)
+        let w0 = wt.w0
+        let w1 = wt.w1
+        let w2 = wt.w2
+        let ai = k_v3_to_i3(floor_p).add(ki3(ki(1i32), ki(1i32), ki(1i32)))
+        let at = ai.x.add(ai.y.mul(ki(8i32))).add(ai.z.mul(ki(64i32))).to_uint()
+        let cc0f = c0.get()
+        let cc1f = c1.get()
+        let cc2f = c2.get()
+        let aff0 = cc0f.times(mass).sub(kv3(new_sd.x, new_so.x, new_so.y).times(push))
+        let aff1 = cc1f.times(mass).sub(kv3(new_so.x, new_sd.y, new_so.z).times(push))
+        let aff2 = cc2f.times(mass).sub(kv3(new_so.y, new_so.z, new_sd.z).times(push))
+        let start_vel = v.get().times(mass).sub(aff0.times(frac_p.x).add(aff1.times(frac_p.y)).add(aff2.times(frac_p.z)))
+
+        graphics.shaders.begin_if(held_at.get().eq(at).not())
+            graphics.shaders.begin_if(held_at.get().eq(ku(K_NONE)).not())
+                kst_pour_held(pour, held_at.get(), hx, hy, hz, hw)
+            graphics.shaders.end_if()
+            let tz = graphics.shaders.begin_for(ku(0u32), ku(27u32), 27u32)
+                hx.store(tz, ki(0i32))
+                hy.store(tz, ki(0i32))
+                hz.store(tz, ki(0i32))
+                hw.store(tz, ki(0i32))
+            graphics.shaders.end_for()
+            held_at.set(at)
+        graphics.shaders.end_if()
+
+        let kk = graphics.shaders.begin_for(ku(0u32), ku(3u32), 3u32)
+            let vz = start_vel.add(aff2.times(kk.to_f32()))
+            let jj = graphics.shaders.begin_for(ku(0u32), ku(3u32), 3u32)
+                let vy = vz.add(aff1.times(jj.to_f32()))
+                let wjy = kst_sel3(jj, w0.y, w1.y, w2.y)
+                let wkz = kst_sel3(kk, w0.z, w1.z, w2.z)
+                let wjk = wjy.mul(wkz)
+                let ii = graphics.shaders.begin_for(ku(0u32), ku(3u32), 3u32)
+                    let wix = kst_sel3(ii, w0.x, w1.x, w2.x)
+                    let weight = wix.mul(wjk)
+                    if !coupled {
+                        // Scatter failed dry contact area with the same kernel as mass.
+                        graphics.shaders.begin_if(touching.get().eq(ku(0u32)).not().and(lost.gt(kf(0.0f32))))
+                            let node_idx = at.add(ii).add(ku(8u32).mul(jj)).add(ku(64u32).mul(kk))
+                            let node = kst_tile_slot(node_idx)
+                            let page = near_out.u(slot.mul(ku(27u32)).add(node.x))
+                            graphics.shaders.begin_if(page.eq(ku(K_NONE)).not())
+                                let ix = frame.control.w.mul(ku(256u32)).add(page.mul(ku(64u32))).add(node.y)
+                                let q = lost.mul(weight).mul(kf(K_MASS_FX)).round().to_int()
+                                let _ = sums.atomic_add(ix, q)
+                            graphics.shaders.end_if()
+                        graphics.shaders.end_if()
+                    }
+                    let idx = ii.add(jj.mul(ku(3u32))).add(kk.mul(ku(9u32)))
+                    let mom = vy.add(aff0.times(ii.to_f32())).times(kf(K_MOMENTUM_FX)).times(weight)
+                    let mw = mass.mul(kf(K_MASS_FX)).mul(weight)
+                    hx.store(idx, hx.load(idx).add(mom.x.round().to_int()))
+                    hy.store(idx, hy.load(idx).add(mom.y.round().to_int()))
+                    hz.store(idx, hz.load(idx).add(mom.z.round().to_int()))
+                    hw.store(idx, hw.load(idx).add(mw.round().to_int()))
+                graphics.shaders.end_for()
+            graphics.shaders.end_for()
+        graphics.shaders.end_for()
+    graphics.shaders.end_for()
+
+    graphics.shaders.begin_if(held_at.get().eq(ku(K_NONE)).not())
+        kst_pour_held(pour, held_at.get(), hx, hy, hz, hw)
+    graphics.shaders.end_if()
+    graphics.shaders.workgroup_barrier()
+
+    let dj = graphics.shaders.begin_for(ku(0u32), ku(8u32), 8u32)
+        let di = li.add(dj.mul(ku(64u32)))
+        let dibase = di.mul(ku(4u32))
+        let mass_i = pour.atomic_load(dibase.add(ku(3u32)))
+        graphics.shaders.continue_if(mass_i.eq(ki(0i32)))
+        let dt = kst_tile_slot(di)
+        let dg = near_out.u(slot.mul(ku(27u32)).add(dt.x))
+        graphics.shaders.begin_if(dg.eq(ku(K_NONE)))
+            let _ = counters.atomic_add(ku(12u32), ku(1u32))
+            graphics.shaders.continue_loop()
+        graphics.shaders.end_if()
+        let at2 = dg.mul(ku(64u32)).add(dt.y).mul(ku(4u32))
+        let _ = sums.atomic_add(at2, pour.atomic_load(dibase))
+        let _ = sums.atomic_add(at2.add(ku(1u32)), pour.atomic_load(dibase.add(ku(1u32))))
+        let _ = sums.atomic_add(at2.add(ku(2u32)), pour.atomic_load(dibase.add(ku(2u32))))
+        let _ = sums.atomic_add(at2.add(ku(3u32)), mass_i)
+    graphics.shaders.end_for()
+}
+
+// ---------------------------------------------------------------------------
+// step.wgsl::observe
+// ---------------------------------------------------------------------------
+
+priv fn kst_record_observe() needs { graphics.shaders.ComputeBuild } {
+    let frame = k_load_frame()
+    let li = graphics.shaders.local_index()
+    let slot = k_group_idx()
+    let tile = graphics.shaders.shared_f32(2048u32)
+    graphics.shaders.uniform_return_if(slot.ge(frame.control.w))
+
+    let blocks = ro_buf(8u32)
+    let grid = ro_buf(2u32)
+    let near_in = ro_buf(9u32)
+    let place = ro_buf(3u32)
+    let motion = rw_buf(19u32)
+
+    let block = k_load_block_ro(blocks, slot)
+    let cap_m1 = frame.control.w.sub(ku(1u32))
+    kst_load_tile(slot, li, tile, grid, near_in, cap_m1)
+    graphics.shaders.workgroup_barrier()
+
+    let origin = k_unpage(block.key, k_u4_xyz(frame.pages))
+    let awake = block.awake.eq(ku(0u32)).not()
+    let n = graphics.shaders.local_u32(li)
+    graphics.shaders.begin_while(|| { n.get().lt(block.count) }, K_UNBOUNDED_ITERS)
+        let id = block.start.add(n.get())
+        let p = k_local_of(place.u3(id.mul(ku(4u32))), origin)
+        let g = kst_gather(p, tile)
+        let gv = g.v
+        let gmass = g.mass
+        let sel = k_sel_v3(awake, gv.times(frame.unit.y), kv3s(kf(0.0f32)))
+        motion.set_f4_at(id, kv4(sel.x, sel.y, sel.z, gmass))
+        n.set(n.get().add(ku(64u32)))
+    graphics.shaders.end_while()
+}
+
+// ---------------------------------------------------------------------------
+// Public kernels
+// ---------------------------------------------------------------------------
+
+pub fn prog_step_advance() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        kst_record_advance(false)
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_step_observe() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        kst_record_observe()
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_couple_step_advance() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        kst_record_advance(true)
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+}

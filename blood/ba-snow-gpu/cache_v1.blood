@@ -1,0 +1,2153 @@
+namespace ba_snow_gpu
+
+// Pure-Blood BSNOW001 (.bsnow) frame codec, header parsing/encoding and
+// section-aligned chunk spans. Mirrors the V1 half of
+// crates/ba-snow-gpu/src/cache.rs byte-for-byte.
+
+pub const CACHE_MAGIC_V2: [u8; 8] = [66u8, 83u8, 78u8, 79u8, 87u8, 48u8, 48u8, 50u8]
+pub const MAGIC_V2: [u8; 8] = [66u8, 83u8, 78u8, 79u8, 87u8, 48u8, 48u8, 50u8]
+pub const HEADER_SIZE: u64 = 128u64
+pub const V2_CODEC_RAW: u8 = 0u8
+pub const V2_CODEC_ZSTD: u8 = 1u8
+pub const CHUNK_DIR: str = "chunks"
+pub const FLAG_HAS_CONTACTS: u32 = 8u32
+pub const FLAG_HAS_CLING: u32 = 16u32
+
+priv const cv1_MAGIC_V1: [u8; 8] = [66u8, 83u8, 78u8, 79u8, 87u8, 48u8, 48u8, 49u8]
+priv const cv1_VERSION: u32 = 1u32
+priv const cv1_FLAG_INDEX_PACKED: u32 = 1u32
+priv const cv1_FLAG_HAS_STAIN: u32 = 2u32
+priv const cv1_FLAG_HAS_GLAZE: u32 = 4u32
+priv const cv1_VERT_CHUNK: u64 = 16384u64
+priv const cv1_INDEX_CHUNK: u64 = 256u64
+priv const cv1_AIR_RECORD: u64 = 39u64
+priv const cv1_POS_CHUNK_STRIDE: u64 = 98328u64
+priv const cv1_CONTACT_RECORD: u64 = 24u64
+priv const cv1_CLING_RECORD: u64 = 64u64
+priv const cv1_V2_GENERIC_CHUNK: u64 = 65536u64
+priv const cv1_PAD: u8 = 0xa5u8
+
+// ---------------------------------------------------------------------------
+// Header
+// ---------------------------------------------------------------------------
+
+pub struct CacheHeader {
+    pub version: u32 = 1u32,
+    pub flags: u32 = 0u32,
+    pub frame: u32 = 0u32,
+    pub vertex_count: u32 = 0u32,
+    pub index_count: u32 = 0u32,
+    pub air_count: u32 = 0u32,
+    pub chunk_count: u32 = 0u32,
+    pub min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    pub max: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    pub positions: u64 = 0u64,
+    pub normals: u64 = 0u64,
+    pub surface: u64 = 0u64,
+    pub velocities: u64 = 0u64,
+    pub indices: u64 = 0u64,
+    pub air: u64 = 0u64,
+    pub checksum: [u8; 16] = [0u8; 16],
+}
+
+pub fn CacheHeader.default() -> CacheHeader {
+    CacheHeader {
+        version: 1u32,
+        flags: 0u32,
+        frame: 0u32,
+        vertex_count: 0u32,
+        index_count: 0u32,
+        air_count: 0u32,
+        chunk_count: 0u32,
+        min: [0.0f32, 0.0f32, 0.0f32],
+        max: [0.0f32, 0.0f32, 0.0f32],
+        positions: 0u64,
+        normals: 0u64,
+        surface: 0u64,
+        velocities: 0u64,
+        indices: 0u64,
+        air: 0u64,
+        checksum: [0u8; 16],
+    }
+}
+
+priv struct cv1_Layout {
+    pub chunk_count: u64,
+    pub index_chunks: u64,
+    pub packed_indices: bool,
+    pub positions: u64,
+    pub positions_len: u64,
+    pub normals: u64,
+    pub normals_len: u64,
+    pub surface: u64,
+    pub surface_len: u64,
+    pub velocities: u64,
+    pub velocities_len: u64,
+    pub indices: u64,
+    pub indices_len: u64,
+    pub air: u64,
+    pub air_len: u64,
+    pub has_stain: bool,
+    pub stain: u64,
+    pub stain_len: u64,
+    pub has_glaze: bool,
+    pub glaze: u64,
+    pub glaze_len: u64,
+    pub has_contacts: bool,
+    pub has_cling: bool,
+    pub total_len: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic / validation helpers
+// ---------------------------------------------------------------------------
+
+priv fn cv1_checked_add_geom(a: u64, b: u64) -> u64 fails { SnowError } {
+    if a > std.u64.MAX - b {
+        fail err_geom("snow frame exceeds format limits")
+    }
+    a + b
+}
+
+priv fn cv1_checked_mul_geom(a: u64, b: u64) -> u64 fails { SnowError } {
+    if a != 0u64 && b > std.u64.MAX / a {
+        fail err_geom("snow frame exceeds format limits")
+    }
+    a * b
+}
+
+priv fn cv1_align16_geom(v: u64) -> u64 fails { SnowError } {
+    if v > std.u64.MAX - 15u64 {
+        fail err_geom("snow frame exceeds format limits")
+    }
+    (v + 15u64) & 0xffff_ffff_ffff_fff0u64
+}
+
+priv fn cv1_align16_corrupt(v: u64, msg: str) -> u64 fails { SnowError } {
+    if v > std.u64.MAX - 15u64 {
+        fail err_corrupt(msg)
+    }
+    (v + 15u64) & 0xffff_ffff_ffff_fff0u64
+}
+
+priv fn cv1_min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn cv1_layout_new(
+    vertex_count: u64,
+    index_count: u64,
+    air_count: u64,
+    packed_indices: bool,
+    has_stain: bool,
+    has_glaze: bool,
+    has_contacts: bool,
+    has_cling: bool,
+) -> cv1_Layout fails { SnowError } {
+    let chunk_count: u64 = if vertex_count == 0u64 {
+        0u64
+    } else {
+        div_ceil_u64(vertex_count, cv1_VERT_CHUNK)
+    }
+    let index_chunks: u64 = if index_count == 0u64 {
+        0u64
+    } else {
+        div_ceil_u64(index_count, cv1_INDEX_CHUNK)
+    }
+    let positions: u64 = 128u64
+    let positions_len: u64 = cv1_checked_add_geom(
+        cv1_checked_mul_geom(chunk_count, 24u64)?,
+        cv1_checked_mul_geom(vertex_count, 6u64)?,
+    )?
+    let normals_len: u64 = cv1_checked_mul_geom(vertex_count, 4u64)?
+    let surface_len: u64 = normals_len
+    let velocities_len: u64 = cv1_checked_mul_geom(vertex_count, 6u64)?
+    let indices_len: u64 = if packed_indices {
+        cv1_checked_add_geom(
+            cv1_checked_mul_geom(index_chunks, 4u64)?,
+            cv1_checked_mul_geom(index_count, 2u64)?,
+        )?
+    } else {
+        cv1_checked_mul_geom(index_count, 4u64)?
+    }
+    let air_len: u64 = cv1_checked_mul_geom(air_count, cv1_AIR_RECORD)?
+    let normals: u64 = cv1_align16_geom(cv1_checked_add_geom(positions, positions_len)?)?
+    let surface: u64 = cv1_align16_geom(cv1_checked_add_geom(normals, normals_len)?)?
+    let velocities: u64 = cv1_align16_geom(cv1_checked_add_geom(surface, surface_len)?)?
+    let indices: u64 = cv1_align16_geom(cv1_checked_add_geom(velocities, velocities_len)?)?
+    let air: u64 = cv1_align16_geom(cv1_checked_add_geom(indices, indices_len)?)?
+    let air_end: u64 = cv1_checked_add_geom(air, air_len)?
+    let stain: u64 = air_end
+    let stain_len: u64 = 0u64
+    let stain_end: u64 = air_end
+    if has_stain {
+        stain = cv1_align16_geom(air_end)?
+        stain_len = cv1_checked_mul_geom(vertex_count, 4u64)?
+        stain_end = cv1_checked_add_geom(stain, stain_len)?
+    }
+    let glaze: u64 = stain_end
+    let glaze_len: u64 = 0u64
+    let total_len: u64 = stain_end
+    if has_glaze {
+        glaze = cv1_align16_geom(stain_end)?
+        glaze_len = vertex_count
+        total_len = cv1_checked_add_geom(glaze, glaze_len)?
+    }
+    cv1_Layout {
+        chunk_count: chunk_count,
+        index_chunks: index_chunks,
+        packed_indices: packed_indices,
+        positions: positions,
+        positions_len: positions_len,
+        normals: normals,
+        normals_len: normals_len,
+        surface: surface,
+        surface_len: surface_len,
+        velocities: velocities,
+        velocities_len: velocities_len,
+        indices: indices,
+        indices_len: indices_len,
+        air: air,
+        air_len: air_len,
+        has_stain: has_stain,
+        stain: stain,
+        stain_len: stain_len,
+        has_glaze: has_glaze,
+        glaze: glaze,
+        glaze_len: glaze_len,
+        has_contacts: has_contacts,
+        has_cling: has_cling,
+        total_len: total_len,
+    }
+}
+
+priv fn cv1_layout_from_header(h: CacheHeader) -> cv1_Layout fails { SnowError } {
+    cv1_layout_new(
+        h.vertex_count.to_u64(),
+        h.index_count.to_u64(),
+        h.air_count.to_u64(),
+        (h.flags & cv1_FLAG_INDEX_PACKED) != 0u32,
+        (h.flags & cv1_FLAG_HAS_STAIN) != 0u32,
+        (h.flags & cv1_FLAG_HAS_GLAZE) != 0u32,
+        (h.flags & FLAG_HAS_CONTACTS) != 0u32,
+        (h.flags & FLAG_HAS_CLING) != 0u32,
+    )?
+}
+
+priv fn cv1_layout_has_trailing(l: cv1_Layout) -> bool {
+    l.has_contacts || l.has_cling
+}
+
+priv fn cv1_layout_flags(l: cv1_Layout) -> u32 {
+    let f: u32 = 0u32
+    if l.packed_indices {
+        f = f | cv1_FLAG_INDEX_PACKED
+    }
+    if l.has_stain {
+        f = f | cv1_FLAG_HAS_STAIN
+    }
+    if l.has_glaze {
+        f = f | cv1_FLAG_HAS_GLAZE
+    }
+    if l.has_contacts {
+        f = f | FLAG_HAS_CONTACTS
+    }
+    if l.has_cling {
+        f = f | FLAG_HAS_CLING
+    }
+    f
+}
+
+// ---------------------------------------------------------------------------
+// Little-endian checked readers
+// ---------------------------------------------------------------------------
+
+priv fn cv1_read_u32(bytes: [u8], off: u64) -> u32 fails { SnowError } {
+    if off > std.u64.MAX - 4u64 {
+        fail err_corrupt("snow offset overflow")
+    }
+    let end: u64 = off + 4u64
+    if end > bytes.len() {
+        fail err_corrupt("truncated snow data")
+    }
+    std.bytes.load_u32_le(bytes, off)
+}
+
+priv fn cv1_read_u64(bytes: [u8], off: u64) -> u64 fails { SnowError } {
+    if off > std.u64.MAX - 8u64 {
+        fail err_corrupt("snow offset overflow")
+    }
+    let end: u64 = off + 8u64
+    if end > bytes.len() {
+        fail err_corrupt("truncated snow data")
+    }
+    std.bytes.load_u64_le(bytes, off)
+}
+
+priv fn cv1_read_f32(bytes: [u8], off: u64) -> f32 fails { SnowError } {
+    std.f32.from_bits(cv1_read_u32(bytes, off)?)
+}
+
+priv fn cv1_check_section(bytes: [u8], offset: u64, len: u64) fails { SnowError } {
+    if offset > std.u64.MAX - len {
+        fail err_corrupt("snow section size overflow")
+    }
+    let end: u64 = offset + len
+    if end > bytes.len() {
+        fail err_corrupt("snow section out of bounds")
+    }
+}
+
+priv fn cv1_check_pad_gap(bytes: [u8], base: u64, len: u64, end: u64) fails { SnowError } {
+    if base > std.u64.MAX - len {
+        fail err_corrupt("snow padding offset overflow")
+    }
+    let start: u64 = base + len
+    if start > end || end > bytes.len() {
+        fail err_corrupt("snow padding out of bounds")
+    }
+    let i: u64 = start
+    while i < end {
+        if bytes[i] != cv1_PAD {
+            fail err_corrupt("invalid snow section padding")
+        }
+        i += 1u64
+    }
+}
+
+priv fn cv1_check_padding(bytes: [u8], layout: cv1_Layout) fails { SnowError } {
+    cv1_check_pad_gap(bytes, layout.positions, layout.positions_len, layout.normals)?
+    cv1_check_pad_gap(bytes, layout.normals, layout.normals_len, layout.surface)?
+    cv1_check_pad_gap(bytes, layout.surface, layout.surface_len, layout.velocities)?
+    cv1_check_pad_gap(bytes, layout.velocities, layout.velocities_len, layout.indices)?
+    cv1_check_pad_gap(bytes, layout.indices, layout.indices_len, layout.air)?
+    let air_end: u64 = layout.air + layout.air_len
+    let air_pad_end: u64 = if layout.has_stain { layout.stain } else { air_end }
+    cv1_check_pad_gap(bytes, layout.air, layout.air_len, air_pad_end)?
+    let stain_end: u64 = layout.stain + layout.stain_len
+    let stain_pad_end: u64 = if layout.has_glaze { layout.glaze } else { stain_end }
+    cv1_check_pad_gap(bytes, layout.stain, layout.stain_len, stain_pad_end)?
+}
+
+priv fn cv1_fill_pad(mut out: std.bytes.Bytes, start: u64, end: u64) {
+    let i: u64 = start
+    while i < end {
+        out.set(i, cv1_PAD)
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Header parse / encode
+// ---------------------------------------------------------------------------
+
+pub fn CacheHeader.parse(bytes: [u8]) -> CacheHeader fails { SnowError } {
+    if bytes.len() < HEADER_SIZE {
+        fail err_corrupt("truncated .bsnow header")
+    }
+    let mi: u64 = 0u64
+    while mi < 8u64 {
+        if bytes[mi] != cv1_MAGIC_V1[mi] {
+            fail err_corrupt("bad .bsnow magic")
+        }
+        mi += 1u64
+    }
+    let version: u32 = cv1_read_u32(bytes, 8u64)?
+    if version != cv1_VERSION {
+        fail err_corrupt("unsupported .bsnow version ${version}")
+    }
+    let flags: u32 = cv1_read_u32(bytes, 12u64)?
+    if (flags & 0xffff_ffe0u32) != 0u32 {
+        fail err_corrupt("unknown .bsnow flags")
+    }
+    let frame: u32 = cv1_read_u32(bytes, 16u64)?
+    let vertex_count: u32 = cv1_read_u32(bytes, 20u64)?
+    let index_count: u32 = cv1_read_u32(bytes, 24u64)?
+    let air_count: u32 = cv1_read_u32(bytes, 28u64)?
+    let chunk_count: u32 = cv1_read_u32(bytes, 32u64)?
+    if cv1_read_u32(bytes, 36u64)? != frame {
+        fail err_corrupt("header frame check mismatch")
+    }
+    let min_v: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let max_v: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let axis: u64 = 0u64
+    while axis < 3u64 {
+        min_v[axis] = cv1_read_f32(bytes, 40u64 + axis * 4u64)?
+        max_v[axis] = cv1_read_f32(bytes, 52u64 + axis * 4u64)?
+        if !std.f32.is_finite(min_v[axis])
+            || !std.f32.is_finite(max_v[axis])
+            || min_v[axis] > max_v[axis]
+        {
+            fail err_corrupt("invalid .bsnow bounds")
+        }
+        axis += 1u64
+    }
+    if vertex_count == 0u32 {
+        axis = 0u64
+        while axis < 3u64 {
+            if std.f32.to_bits(min_v[axis]) != 0u32
+                || std.f32.to_bits(max_v[axis]) != 0u32
+            {
+                fail err_corrupt("empty .bsnow mesh has bounds")
+            }
+            axis += 1u64
+        }
+    }
+    let positions: u64 = cv1_read_u64(bytes, 64u64)?
+    let normals: u64 = cv1_read_u64(bytes, 72u64)?
+    let surface: u64 = cv1_read_u64(bytes, 80u64)?
+    let velocities: u64 = cv1_read_u64(bytes, 88u64)?
+    let indices: u64 = cv1_read_u64(bytes, 96u64)?
+    let air: u64 = cv1_read_u64(bytes, 104u64)?
+    let checksum: [u8; 16] = [0u8; 16]
+    let ci: u64 = 0u64
+    while ci < 16u64 {
+        checksum[ci] = bytes[112u64 + ci]
+        ci += 1u64
+    }
+    let packed_indices: bool = (flags & cv1_FLAG_INDEX_PACKED) != 0u32
+    let has_stain: bool = (flags & cv1_FLAG_HAS_STAIN) != 0u32
+    let has_glaze: bool = (flags & cv1_FLAG_HAS_GLAZE) != 0u32
+    let has_contacts: bool = (flags & FLAG_HAS_CONTACTS) != 0u32
+    let has_cling: bool = (flags & FLAG_HAS_CLING) != 0u32
+    if packed_indices && index_count == 0u32 {
+        fail err_corrupt("packed .bsnow indices are empty")
+    }
+    let layout: cv1_Layout = cv1_layout_new(
+        vertex_count.to_u64(),
+        index_count.to_u64(),
+        air_count.to_u64(),
+        packed_indices,
+        has_stain,
+        has_glaze,
+        has_contacts,
+        has_cling,
+    ) catch {
+        _ => fail err_corrupt("invalid .bsnow layout")
+    }
+    if layout.chunk_count != chunk_count.to_u64() {
+        fail err_corrupt("header chunk count mismatch")
+    }
+    if positions != layout.positions
+        || normals != layout.normals
+        || surface != layout.surface
+        || velocities != layout.velocities
+        || indices != layout.indices
+        || air != layout.air
+    {
+        fail err_corrupt("header section offset mismatch")
+    }
+    CacheHeader {
+        version: version,
+        flags: flags,
+        frame: frame,
+        vertex_count: vertex_count,
+        index_count: index_count,
+        air_count: air_count,
+        chunk_count: chunk_count,
+        min: min_v,
+        max: max_v,
+        positions: positions,
+        normals: normals,
+        surface: surface,
+        velocities: velocities,
+        indices: indices,
+        air: air,
+        checksum: checksum,
+    }
+}
+
+pub fn CacheHeader.parse_full(bytes: [u8]) -> CacheHeader fails { SnowError } {
+    let h: CacheHeader = CacheHeader.parse(bytes)?
+    let layout: cv1_Layout = cv1_layout_from_header(h)?
+    if layout.total_len > bytes.len() {
+        fail err_corrupt("truncated .bsnow frame")
+    }
+    h
+}
+
+pub fn CacheHeader.encode(hdr: CacheHeader) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(128u64)
+    let mi: u64 = 0u64
+    while mi < 8u64 {
+        out.set(mi, cv1_MAGIC_V1[mi])
+        mi += 1u64
+    }
+    out.put_u32_le(8u64, hdr.version)
+    out.put_u32_le(12u64, hdr.flags)
+    out.put_u32_le(16u64, hdr.frame)
+    out.put_u32_le(20u64, hdr.vertex_count)
+    out.put_u32_le(24u64, hdr.index_count)
+    out.put_u32_le(28u64, hdr.air_count)
+    out.put_u32_le(32u64, hdr.chunk_count)
+    out.put_u32_le(36u64, hdr.frame)
+    let axis: u64 = 0u64
+    while axis < 3u64 {
+        out.put_u32_le(40u64 + axis * 4u64, std.f32.to_bits(hdr.min[axis]))
+        out.put_u32_le(52u64 + axis * 4u64, std.f32.to_bits(hdr.max[axis]))
+        axis += 1u64
+    }
+    out.put_u64_le(64u64, hdr.positions)
+    out.put_u64_le(72u64, hdr.normals)
+    out.put_u64_le(80u64, hdr.surface)
+    out.put_u64_le(88u64, hdr.velocities)
+    out.put_u64_le(96u64, hdr.indices)
+    out.put_u64_le(104u64, hdr.air)
+    let ci: u64 = 0u64
+    while ci < 16u64 {
+        out.set(112u64 + ci, hdr.checksum[ci])
+        ci += 1u64
+    }
+    out.into_vec()
+}
+
+pub fn CacheHeader.expected_len(hdr: CacheHeader) -> u64 fails { SnowError } {
+    let layout: cv1_Layout = cv1_layout_from_header(hdr)?
+    layout.total_len
+}
+
+pub fn CacheHeader.total_len(hdr: CacheHeader) -> u64 fails { SnowError } {
+    CacheHeader.expected_len(hdr)?
+}
+
+pub fn CacheHeader.packed_indices(hdr: CacheHeader) -> bool {
+    (hdr.flags & cv1_FLAG_INDEX_PACKED) != 0u32
+}
+
+pub fn CacheHeader.has_stain(hdr: CacheHeader) -> bool {
+    (hdr.flags & cv1_FLAG_HAS_STAIN) != 0u32
+}
+
+pub fn CacheHeader.has_glaze(hdr: CacheHeader) -> bool {
+    (hdr.flags & cv1_FLAG_HAS_GLAZE) != 0u32
+}
+
+pub fn CacheHeader.has_contacts(hdr: CacheHeader) -> bool {
+    (hdr.flags & FLAG_HAS_CONTACTS) != 0u32
+}
+
+pub fn CacheHeader.has_cling(hdr: CacheHeader) -> bool {
+    (hdr.flags & FLAG_HAS_CLING) != 0u32
+}
+
+pub fn CacheHeader.has_trailing(hdr: CacheHeader) -> bool {
+    CacheHeader.has_contacts(hdr) || CacheHeader.has_cling(hdr)
+}
+
+pub fn CacheHeader.layout_flags(hdr: CacheHeader) -> u32 {
+    hdr.flags
+}
+
+pub fn cv1_validate_header_layout(hdr: CacheHeader, raw_len: u64) fails { SnowError } {
+    let layout: cv1_Layout = cv1_layout_from_header(hdr) catch {
+        _ => fail err_corrupt("invalid .bsnow layout")
+    }
+    let length_ok: bool = if cv1_layout_has_trailing(layout) {
+        raw_len > layout.total_len
+    } else {
+        layout.total_len == raw_len
+    }
+    if !length_ok || raw_len < HEADER_SIZE {
+        fail err_corrupt("BSNOW002 raw length mismatch")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Quantization helpers
+// ---------------------------------------------------------------------------
+
+priv fn cv1_sign_not_zero(v: f32) -> f32 {
+    if v < 0.0f32 { -1.0f32 } else { 1.0f32 }
+}
+
+priv fn cv1_oct_encode(normal: [f32; 3]) -> [i16; 2] {
+    let max_n: f32 = std.f32.max(
+        std.f32.max(std.f32.abs(normal[0]), std.f32.abs(normal[1])),
+        std.f32.abs(normal[2]),
+    )
+    let n: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    if max_n > 0.0f32 && std.f32.is_finite(max_n) {
+        let s0: f32 = normal[0] / max_n
+        let s1: f32 = normal[1] / max_n
+        let s2: f32 = normal[2] / max_n
+        let len: f32 = std.f32.sqrt(s0 * s0 + s1 * s1 + s2 * s2)
+        n[0] = s0 / len
+        n[1] = s1 / len
+        n[2] = s2 / len
+    }
+    let l1: f32 = std.f32.abs(n[0]) + std.f32.abs(n[1]) + std.f32.abs(n[2])
+    let x: f32 = n[0] / l1
+    let y: f32 = n[1] / l1
+    let ox: f32 = x
+    let oy: f32 = y
+    if n[2] < 0.0f32 {
+        x = (1.0f32 - std.f32.abs(oy)) * cv1_sign_not_zero(ox)
+        y = (1.0f32 - std.f32.abs(ox)) * cv1_sign_not_zero(oy)
+    }
+    let qx: i16 = std.f32.clamp(
+        std.f32.round(x * 32767.0f32),
+        -32767.0f32,
+        32767.0f32,
+    ).to_i16()
+    let qy: i16 = std.f32.clamp(
+        std.f32.round(y * 32767.0f32),
+        -32767.0f32,
+        32767.0f32,
+    ).to_i16()
+    [qx, qy]
+}
+
+priv fn cv1_oct_decode(qx: i16, qy: i16) -> [f32; 3] {
+    let x: f32 = qx.to_f32() / 32767.0f32
+    let y: f32 = qy.to_f32() / 32767.0f32
+    let z: f32 = 1.0f32 - std.f32.abs(x) - std.f32.abs(y)
+    let ox: f32 = x
+    let oy: f32 = y
+    if z < 0.0f32 {
+        x = (1.0f32 - std.f32.abs(oy)) * cv1_sign_not_zero(ox)
+        y = (1.0f32 - std.f32.abs(ox)) * cv1_sign_not_zero(oy)
+    }
+    let len: f32 = std.f32.sqrt(x * x + y * y + z * z)
+    if len > 0.0f32 && std.f32.is_finite(len) {
+        return [x / len, y / len, z / len]
+    }
+    [0.0f32, 0.0f32, 1.0f32]
+}
+
+priv fn cv1_quat_max(quat: [f32; 4]) -> f32 {
+    let m: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        m = std.f32.max(m, std.f32.abs(quat[i]))
+        i += 1u64
+    }
+    m
+}
+
+priv fn cv1_quat_encode(quat: [f32; 4]) -> u32 {
+    let max_q: f32 = cv1_quat_max(quat)
+    let q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    if max_q > 0.0f32 && std.f32.is_finite(max_q) {
+        let s0: f32 = quat[0] / max_q
+        let s1: f32 = quat[1] / max_q
+        let s2: f32 = quat[2] / max_q
+        let s3: f32 = quat[3] / max_q
+        let len: f32 = std.f32.sqrt(s0 * s0 + s1 * s1 + s2 * s2 + s3 * s3)
+        q[0] = s0 / len
+        q[1] = s1 / len
+        q[2] = s2 / len
+        q[3] = s3 / len
+    }
+    let largest: u64 = 0u64
+    let best: f32 = std.f32.abs(q[0])
+    let i: u64 = 1u64
+    while i < 4u64 {
+        let av: f32 = std.f32.abs(q[i])
+        if av > best {
+            largest = i
+            best = av
+        }
+        i += 1u64
+    }
+    if q[largest] < 0.0f32 {
+        let j: u64 = 0u64
+        while j < 4u64 {
+            q[j] = -q[j]
+            j += 1u64
+        }
+    }
+    let packed: u32 = largest.to_u32() << 30u32
+    let placed: u32 = 0u32
+    let idx: u64 = 0u64
+    while idx < 4u64 {
+        if idx != largest {
+            let shift: u32 = 20u32 - 10u32 * placed
+            placed += 1u32
+            let qv: i32 = std.f32.clamp(
+                std.f32.round(q[idx] * 511.0f32),
+                -511.0f32,
+                511.0f32,
+            ).to_i32()
+            let bits: u32 = (qv + 512i32).to_u32()
+            packed = packed | (bits << shift)
+        }
+        idx += 1u64
+    }
+    packed
+}
+
+priv fn cv1_quat_decode(packed: u32) -> [f32; 4] {
+    let largest: u64 = (packed >> 30u32).to_u64()
+    let q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let sum: f32 = 0.0f32
+    let placed: u32 = 0u32
+    let idx: u64 = 0u64
+    while idx < 4u64 {
+        if idx != largest {
+            let shift: u32 = 20u32 - 10u32 * placed
+            placed += 1u32
+            let raw: i32 = ((packed >> shift) & 0x3ffu32).to_i32()
+            let value: f32 = (raw - 512i32).to_f32() / 511.0f32
+            q[idx] = value
+            sum += value * value
+        }
+        idx += 1u64
+    }
+    q[largest] = std.f32.sqrt(std.f32.max(1.0f32 - sum, 0.0f32))
+    let len: f32 = std.f32.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    if len > 0.0f32 && std.f32.is_finite(len) {
+        return [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
+    }
+    [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+}
+
+priv fn cv1_contact_vertex_finite(vertex: SolidVertexContact) -> bool {
+    std.f32.is_finite(vertex.snow_pack)
+        && std.f32.is_finite(vertex.snow_wet)
+        && std.f32.is_finite(vertex.snow_stain[0])
+        && std.f32.is_finite(vertex.snow_stain[1])
+        && std.f32.is_finite(vertex.snow_stain[2])
+        && std.f32.is_finite(vertex.snow_stain[3])
+}
+
+priv fn cv1_cling_point_valid(point: ClingPoint) -> bool {
+    std.f32.is_finite(point.position[0])
+        && std.f32.is_finite(point.position[1])
+        && std.f32.is_finite(point.position[2])
+        && std.f32.is_finite(point.radius)
+        && point.radius > 0.0f32
+        && std.f32.is_finite(point.velocity[0])
+        && std.f32.is_finite(point.velocity[1])
+        && std.f32.is_finite(point.velocity[2])
+        && std.f32.is_finite(point.bary_u)
+        && std.f32.is_finite(point.bary_v)
+        && point.bary_u >= 0.0f32
+        && point.bary_v >= 0.0f32
+        && point.bary_u + point.bary_v <= 1.001f32
+        && std.f32.is_finite(point.normal_offset)
+        && std.f32.is_finite(point.pack)
+        && std.f32.is_finite(point.wet)
+        && std.f32.is_finite(point.random)
+}
+
+priv fn cv1_trailing_len(
+    layout: cv1_Layout,
+    contacts: Vec<SolidContactFrame>,
+    cling: Vec<ClingPoint>,
+) -> u64 fails { SnowError } {
+    let len: u64 = layout.total_len
+    if contacts.len() > 0u64 {
+        len = cv1_align16_geom(len)?
+        len = cv1_checked_add_geom(len, 4u64)?
+        let ci: u64 = 0u64
+        while ci < contacts.len() {
+            len = cv1_checked_add_geom(len, 8u64)?
+            let vbytes: u64 = cv1_checked_mul_geom(
+                contacts[ci].vertices.len(),
+                cv1_CONTACT_RECORD,
+            )?
+            len = cv1_checked_add_geom(len, vbytes)?
+            ci += 1u64
+        }
+    }
+    if cling.len() > 0u64 {
+        len = cv1_align16_geom(len)?
+        len = cv1_checked_add_geom(len, 4u64)?
+        let cbytes: u64 = cv1_checked_mul_geom(cling.len(), cv1_CLING_RECORD)?
+        len = cv1_checked_add_geom(len, cbytes)?
+    }
+    len
+}
+
+// ---------------------------------------------------------------------------
+// Encode (BSNOW001)
+// ---------------------------------------------------------------------------
+
+priv fn cv1_encode_chunk(
+    mut out: std.bytes.Bytes,
+    chunk_index: u64,
+    frame: SnowFrame,
+    layout: cv1_Layout,
+) fails { SnowError } {
+    let vertex_len: u64 = frame.mesh.positions.len()
+    let start: u64 = chunk_index * cv1_VERT_CHUNK
+    let remaining: u64 = vertex_len - start
+    let count: u64 = cv1_min_u64(remaining, cv1_VERT_CHUNK)
+    let pos_chunk_off: u64 = layout.positions + chunk_index * cv1_POS_CHUNK_STRIDE
+    let normals_chunk_off: u64 = layout.normals + chunk_index * cv1_VERT_CHUNK * 4u64
+    let surface_chunk_off: u64 = layout.surface + chunk_index * cv1_VERT_CHUNK * 4u64
+    let velocities_chunk_off: u64 = layout.velocities + chunk_index * cv1_VERT_CHUNK * 6u64
+
+    let bmin: [f32; 3] = [
+        std.f32.INFINITY,
+        std.f32.INFINITY,
+        std.f32.INFINITY,
+    ]
+    let bmax: [f32; 3] = [
+        std.f32.NEG_INFINITY,
+        std.f32.NEG_INFINITY,
+        std.f32.NEG_INFINITY,
+    ]
+    let i: u64 = 0u64
+    while i < count {
+        let point: [f32; 3] = frame.mesh.positions[start + i]
+        let axis: u64 = 0u64
+        while axis < 3u64 {
+            let value: f32 = point[axis]
+            if !std.f32.is_finite(value) {
+                fail err_geom("non-finite mesh position")
+            }
+            if value < bmin[axis] {
+                bmin[axis] = value
+            }
+            if value > bmax[axis] {
+                bmax[axis] = value
+            }
+            axis += 1u64
+        }
+        i += 1u64
+    }
+    let extent: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let scale: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let axis: u64 = 0u64
+    while axis < 3u64 {
+        extent[axis] = bmax[axis] - bmin[axis]
+        if !std.f32.is_finite(extent[axis]) {
+            fail err_geom("mesh position extent overflows f32")
+        }
+        out.put_u32_le(
+            pos_chunk_off + axis * 4u64,
+            std.f32.to_bits(bmin[axis]),
+        )
+        out.put_u32_le(
+            pos_chunk_off + 12u64 + axis * 4u64,
+            std.f32.to_bits(bmax[axis]),
+        )
+        if extent[axis] > 0.0f32 {
+            scale[axis] = 65535.0f32 / extent[axis]
+        } else {
+            scale[axis] = 0.0f32
+        }
+        axis += 1u64
+    }
+
+    i = 0u64
+    while i < count {
+        let point: [f32; 3] = frame.mesh.positions[start + i]
+        let axis: u64 = 0u64
+        while axis < 3u64 {
+            let q: u16 = if extent[axis] > 0.0f32 {
+                let norm: f32 = (point[axis] - bmin[axis]) * scale[axis]
+                let rounded: f32 = std.f32.round(norm)
+                let clamped: f32 = std.f32.clamp(rounded, 0.0f32, 65535.0f32)
+                clamped.to_u16()
+            } else {
+                0u16
+            }
+            out.put_u16_le(
+                pos_chunk_off + 24u64 + i * 6u64 + axis * 2u64,
+                q,
+            )
+            axis += 1u64
+        }
+        i += 1u64
+    }
+
+    i = 0u64
+    while i < count {
+        let normal: [f32; 3] = frame.mesh.normals[start + i]
+        if !std.f32.is_finite(normal[0])
+            || !std.f32.is_finite(normal[1])
+            || !std.f32.is_finite(normal[2])
+        {
+            fail err_geom("non-finite mesh normal")
+        }
+        let q: [i16; 2] = cv1_oct_encode(normal)
+        let base: u64 = normals_chunk_off + i * 4u64
+        out.put_u16_le(base, q[0].to_u16())
+        out.put_u16_le(base + 2u64, q[1].to_u16())
+        i += 1u64
+    }
+
+    i = 0u64
+    while i < count {
+        let attrs: [f32; 4] = frame.mesh.surface[start + i]
+        let base: u64 = surface_chunk_off + i * 4u64
+        let ch: u64 = 0u64
+        while ch < 4u64 {
+            let value: f32 = attrs[ch]
+            if !std.f32.is_finite(value) {
+                fail err_geom("non-finite mesh surface value")
+            }
+            let clamped: f32 = std.f32.clamp(value, 0.0f32, 1.0f32)
+            let q: u8 = std.f32.round(clamped * 255.0f32).to_u8()
+            out.set(base + ch, q)
+            ch += 1u64
+        }
+        i += 1u64
+    }
+
+    i = 0u64
+    while i < count {
+        let velocity: [f32; 3] = frame.mesh.velocities[start + i]
+        let base: u64 = velocities_chunk_off + i * 6u64
+        let axis: u64 = 0u64
+        while axis < 3u64 {
+            let value: f32 = velocity[axis]
+            if !std.f32.is_finite(value) {
+                fail err_geom("non-finite mesh velocity")
+            }
+            out.put_u16_le(base + axis * 2u64, f32_to_f16(value))
+            axis += 1u64
+        }
+        i += 1u64
+    }
+}
+
+pub fn cv1_encode(frame: SnowFrame) -> Vec<u8> fails { SnowError } {
+    let mesh_present: u64 = frame.mesh.positions.len()
+    let has_stain: bool = !frame.mesh.stain.is_empty()
+    let has_glaze: bool = !frame.mesh.glaze.is_empty()
+    let has_contacts: bool = !frame.contacts.is_empty()
+    let has_cling: bool = !frame.cling.is_empty()
+    if mesh_present != frame.mesh.normals.len()
+        || mesh_present != frame.mesh.surface.len()
+        || mesh_present != frame.mesh.velocities.len()
+        || (has_stain && mesh_present != frame.mesh.stain.len())
+        || (has_glaze && mesh_present != frame.mesh.glaze.len())
+    {
+        fail err_geom("snow mesh vertex arrays differ in length")
+    }
+    if mesh_present > std.u32.MAX.to_u64() {
+        fail err_geom("too many snow mesh vertices")
+    }
+    let vertex_count_u32: u32 = mesh_present.to_u32()
+    let index_len: u64 = frame.mesh.indices.len()
+    if index_len > std.u32.MAX.to_u64() {
+        fail err_geom("too many snow mesh indices")
+    }
+    let index_count_u32: u32 = index_len.to_u32()
+    if frame.air.len() > std.u32.MAX.to_u64() {
+        fail err_geom("too many airborne snow records")
+    }
+    let air_count_u32: u32 = frame.air.len().to_u32()
+
+    if has_contacts {
+        if frame.contacts.len() > std.u32.MAX.to_u64() {
+            fail err_geom("too many solid contact frames")
+        }
+        let ci: u64 = 0u64
+        while ci < frame.contacts.len() {
+            let vlen: u64 = frame.contacts[ci].vertices.len()
+            if vlen > std.u32.MAX.to_u64() {
+                fail err_geom("too many solid contact vertices")
+            }
+            let vi: u64 = 0u64
+            while vi < vlen {
+                let vertex: SolidVertexContact = frame.contacts[ci].vertices[vi]
+                if !cv1_contact_vertex_finite(vertex) {
+                    fail err_geom("non-finite solid contact value")
+                }
+                vi += 1u64
+            }
+            ci += 1u64
+        }
+    }
+    if has_cling {
+        if frame.cling.len() > std.u32.MAX.to_u64() {
+            fail err_geom("too many cling points")
+        }
+        let ci: u64 = 0u64
+        while ci < frame.cling.len() {
+            let point: ClingPoint = frame.cling[ci]
+            if !cv1_cling_point_valid(point) {
+                fail err_geom("invalid cling point")
+            }
+            ci += 1u64
+        }
+    }
+
+    let index_chunk_total: u64 = if index_len == 0u64 {
+        0u64
+    } else {
+        div_ceil_u64(index_len, cv1_INDEX_CHUNK)
+    }
+    let index_bases: Vec<u32> = Vec.with_capacity<u32>(index_chunk_total)
+    let packed_possible: bool = index_len > 0u64
+    if index_len > 0u64 {
+        let chunk_start: u64 = 0u64
+        while chunk_start < index_len {
+            let chunk_end: u64 = cv1_min_u64(chunk_start + cv1_INDEX_CHUNK, index_len)
+            let min_v: u32 = std.u32.MAX
+            let max_v: u32 = 0u32
+            let j: u64 = chunk_start
+            while j < chunk_end {
+                let value: u32 = frame.mesh.indices[j]
+                if value.to_u64() >= mesh_present {
+                    fail err_geom("snow mesh index out of range")
+                }
+                if value < min_v {
+                    min_v = value
+                }
+                if value > max_v {
+                    max_v = value
+                }
+                j += 1u64
+            }
+            if max_v - min_v > 65535u32 {
+                packed_possible = false
+            }
+            index_bases.push(min_v)
+            chunk_start = chunk_end
+        }
+    }
+    let raw_indices_len: u64 = cv1_checked_mul_geom(index_len, 4u64)?
+    let packed_indices_len: u64 = cv1_checked_add_geom(
+        cv1_checked_mul_geom(index_chunk_total, 4u64)?,
+        cv1_checked_mul_geom(index_len, 2u64)?,
+    )?
+    let packed_indices: bool = packed_possible && packed_indices_len < raw_indices_len
+    let layout: cv1_Layout = cv1_layout_new(
+        mesh_present,
+        index_len,
+        frame.air.len(),
+        packed_indices,
+        has_stain,
+        has_glaze,
+        has_contacts,
+        has_cling,
+    )?
+    let full_len: u64 = cv1_trailing_len(layout, frame.contacts, frame.cling)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(full_len)
+
+    let positions_end: u64 = layout.positions + layout.positions_len
+    cv1_fill_pad(mut out, positions_end, layout.normals)
+    let normals_end: u64 = layout.normals + layout.normals_len
+    cv1_fill_pad(mut out, normals_end, layout.surface)
+    let surface_end: u64 = layout.surface + layout.surface_len
+    cv1_fill_pad(mut out, surface_end, layout.velocities)
+    let velocities_end: u64 = layout.velocities + layout.velocities_len
+    cv1_fill_pad(mut out, velocities_end, layout.indices)
+    let indices_end: u64 = layout.indices + layout.indices_len
+    cv1_fill_pad(mut out, indices_end, layout.air)
+    let air_end: u64 = layout.air + layout.air_len
+    if has_stain {
+        cv1_fill_pad(mut out, air_end, layout.stain)
+    }
+    if has_glaze {
+        let prev_end: u64 = if has_stain {
+            layout.stain + layout.stain_len
+        } else {
+            air_end
+        }
+        cv1_fill_pad(mut out, prev_end, layout.glaze)
+    }
+
+    let chunk: u64 = 0u64
+    while chunk < layout.chunk_count {
+        cv1_encode_chunk(mut out, chunk, frame, layout)?
+        chunk += 1u64
+    }
+
+    let global_min: [f32; 3] = [
+        std.f32.INFINITY,
+        std.f32.INFINITY,
+        std.f32.INFINITY,
+    ]
+    let global_max: [f32; 3] = [
+        std.f32.NEG_INFINITY,
+        std.f32.NEG_INFINITY,
+        std.f32.NEG_INFINITY,
+    ]
+    if layout.chunk_count > 0u64 {
+        let ci: u64 = 0u64
+        while ci < layout.chunk_count {
+            let box_off: u64 = layout.positions + ci * cv1_POS_CHUNK_STRIDE
+            let axis: u64 = 0u64
+            while axis < 3u64 {
+                let low: f32 = std.f32.from_bits(
+                    std.bytes.load_u32_le(out.view_of(), box_off + axis * 4u64),
+                )
+                let high: f32 = std.f32.from_bits(
+                    std.bytes.load_u32_le(
+                        out.view_of(),
+                        box_off + 12u64 + axis * 4u64,
+                    ),
+                )
+                if low < global_min[axis] {
+                    global_min[axis] = low
+                }
+                if high > global_max[axis] {
+                    global_max[axis] = high
+                }
+                axis += 1u64
+            }
+            ci += 1u64
+        }
+    } else {
+        let axis: u64 = 0u64
+        while axis < 3u64 {
+            global_min[axis] = 0.0f32
+            global_max[axis] = 0.0f32
+            axis += 1u64
+        }
+    }
+
+    if index_len > 0u64 {
+        let packed: bool = layout.packed_indices
+        let chunk_index: u64 = 0u64
+        let chunk_start: u64 = 0u64
+        while chunk_start < index_len {
+            let chunk_end: u64 = cv1_min_u64(chunk_start + cv1_INDEX_CHUNK, index_len)
+            let out_off: u64 = if packed {
+                layout.indices + chunk_index * (4u64 + cv1_INDEX_CHUNK * 2u64)
+            } else {
+                layout.indices + chunk_index * (cv1_INDEX_CHUNK * 4u64)
+            }
+            if packed {
+                let base: u32 = index_bases[chunk_index]
+                out.put_u32_le(out_off, base)
+                let j: u64 = 0u64
+                let count_j: u64 = chunk_end - chunk_start
+                while j < count_j {
+                    let value: u32 = frame.mesh.indices[chunk_start + j]
+                    out.put_u16_le(
+                        out_off + 4u64 + j * 2u64,
+                        (value - base).to_u16(),
+                    )
+                    j += 1u64
+                }
+            } else {
+                let j: u64 = 0u64
+                let count_j: u64 = chunk_end - chunk_start
+                while j < count_j {
+                    out.put_u32_le(
+                        out_off + j * 4u64,
+                        frame.mesh.indices[chunk_start + j],
+                    )
+                    j += 1u64
+                }
+            }
+            chunk_index += 1u64
+            chunk_start = chunk_end
+        }
+    }
+
+    let ai: u64 = 0u64
+    while ai < frame.air.len() {
+        let rec: AirborneSnow = frame.air[ai]
+        if !std.f32.is_finite(rec.position[0])
+            || !std.f32.is_finite(rec.position[1])
+            || !std.f32.is_finite(rec.position[2])
+            || !std.f32.is_finite(rec.radius)
+            || !std.f32.is_finite(rec.velocity[0])
+            || !std.f32.is_finite(rec.velocity[1])
+            || !std.f32.is_finite(rec.velocity[2])
+            || !std.f32.is_finite(rec.rotation[0])
+            || !std.f32.is_finite(rec.rotation[1])
+            || !std.f32.is_finite(rec.rotation[2])
+            || !std.f32.is_finite(rec.rotation[3])
+            || !std.f32.is_finite(rec.mass)
+            || !std.f32.is_finite(rec.age)
+        {
+            fail err_geom("non-finite airborne snow record")
+        }
+        if rec.kind > 255u32 {
+            fail err_geom("airborne snow kind exceeds u8")
+        }
+        let base: u64 = layout.air + ai * cv1_AIR_RECORD
+        out.put_u32_le(base, std.f32.to_bits(rec.position[0]))
+        out.put_u32_le(base + 4u64, std.f32.to_bits(rec.position[1]))
+        out.put_u32_le(base + 8u64, std.f32.to_bits(rec.position[2]))
+        out.put_u16_le(base + 12u64, f32_to_f16(rec.radius))
+        out.put_u16_le(base + 14u64, f32_to_f16(rec.velocity[0]))
+        out.put_u16_le(base + 16u64, f32_to_f16(rec.velocity[1]))
+        out.put_u16_le(base + 18u64, f32_to_f16(rec.velocity[2]))
+        out.put_u32_le(base + 20u64, cv1_quat_encode(rec.rotation))
+        out.set(base + 24u64, rec.kind.to_u8())
+        out.put_u32_le(base + 25u64, std.f32.to_bits(rec.mass))
+        out.put_u16_le(base + 29u64, f32_to_f16(rec.age))
+        out.put_u32_le(base + 31u64, rec.id)
+        out.put_u32_le(base + 35u64, rec.seed)
+        ai += 1u64
+    }
+
+    if has_stain {
+        let vi: u64 = 0u64
+        while vi < mesh_present {
+            let attrs: [f32; 4] = frame.mesh.stain[vi]
+            let base: u64 = layout.stain + vi * 4u64
+            let ch: u64 = 0u64
+            while ch < 4u64 {
+                let value: f32 = attrs[ch]
+                if !std.f32.is_finite(value) {
+                    fail err_geom("non-finite mesh stain value")
+                }
+                let clamped: f32 = std.f32.clamp(value, 0.0f32, 1.0f32)
+                out.set(
+                    base + ch,
+                    std.f32.round(clamped * 255.0f32).to_u8(),
+                )
+                ch += 1u64
+            }
+            vi += 1u64
+        }
+    }
+    if has_glaze {
+        let vi: u64 = 0u64
+        while vi < mesh_present {
+            let value: f32 = frame.mesh.glaze[vi]
+            if !std.f32.is_finite(value) {
+                fail err_geom("non-finite mesh glaze value")
+            }
+            let clamped: f32 = std.f32.clamp(value, 0.0f32, 1.0f32)
+            out.set(
+                layout.glaze + vi,
+                std.f32.round(clamped * 255.0f32).to_u8(),
+            )
+            vi += 1u64
+        }
+    }
+
+    let cursor: u64 = layout.total_len
+    if has_contacts {
+        cursor = cv1_align16_geom(cursor)?
+        cv1_fill_pad(mut out, layout.total_len, cursor)
+        out.put_u32_le(cursor, frame.contacts.len().to_u32())
+        cursor += 4u64
+        let ci: u64 = 0u64
+        while ci < frame.contacts.len() {
+            let vlen: u64 = frame.contacts[ci].vertices.len()
+            out.put_u32_le(cursor, frame.contacts[ci].collider_index)
+            out.put_u32_le(cursor + 4u64, vlen.to_u32())
+            cursor += 8u64
+            let vi: u64 = 0u64
+            while vi < vlen {
+                let vertex: SolidVertexContact = frame.contacts[ci].vertices[vi]
+                out.put_u32_le(cursor, std.f32.to_bits(vertex.snow_pack))
+                out.put_u32_le(cursor + 4u64, std.f32.to_bits(vertex.snow_wet))
+                out.put_u32_le(cursor + 8u64, std.f32.to_bits(vertex.snow_stain[0]))
+                out.put_u32_le(cursor + 12u64, std.f32.to_bits(vertex.snow_stain[1]))
+                out.put_u32_le(cursor + 16u64, std.f32.to_bits(vertex.snow_stain[2]))
+                out.put_u32_le(cursor + 20u64, std.f32.to_bits(vertex.snow_stain[3]))
+                cursor += 24u64
+                vi += 1u64
+            }
+            ci += 1u64
+        }
+    }
+    if has_cling {
+        let align_from: u64 = cursor
+        cursor = cv1_align16_geom(cursor)?
+        cv1_fill_pad(mut out, align_from, cursor)
+        out.put_u32_le(cursor, frame.cling.len().to_u32())
+        cursor += 4u64
+        let ci: u64 = 0u64
+        while ci < frame.cling.len() {
+            let point: ClingPoint = frame.cling[ci]
+            out.put_u32_le(cursor, std.f32.to_bits(point.position[0]))
+            out.put_u32_le(cursor + 4u64, std.f32.to_bits(point.position[1]))
+            out.put_u32_le(cursor + 8u64, std.f32.to_bits(point.position[2]))
+            out.put_u32_le(cursor + 12u64, std.f32.to_bits(point.radius))
+            out.put_u32_le(cursor + 16u64, std.f32.to_bits(point.velocity[0]))
+            out.put_u32_le(cursor + 20u64, std.f32.to_bits(point.velocity[1]))
+            out.put_u32_le(cursor + 24u64, std.f32.to_bits(point.velocity[2]))
+            out.put_u32_le(cursor + 28u64, point.collider_index)
+            out.put_u32_le(cursor + 32u64, point.tri_index)
+            out.put_u32_le(cursor + 36u64, std.f32.to_bits(point.bary_u))
+            out.put_u32_le(cursor + 40u64, std.f32.to_bits(point.bary_v))
+            out.put_u32_le(cursor + 44u64, std.f32.to_bits(point.normal_offset))
+            out.put_u32_le(cursor + 48u64, std.f32.to_bits(point.pack))
+            out.put_u32_le(cursor + 52u64, std.f32.to_bits(point.wet))
+            out.put_u32_le(cursor + 56u64, std.f32.to_bits(point.random))
+            out.put_u32_le(cursor + 60u64, point.id)
+            cursor += 64u64
+            ci += 1u64
+        }
+    }
+    if cursor != full_len {
+        fail err_geom("internal snow trailing size mismatch")
+    }
+
+    let digest: [u8; 32] = std.hash.blake3(
+        out.view_range(128u64, full_len),
+    )
+    let mi: u64 = 0u64
+    while mi < 8u64 {
+        out.set(mi, cv1_MAGIC_V1[mi])
+        mi += 1u64
+    }
+    out.put_u32_le(8u64, cv1_VERSION)
+    out.put_u32_le(12u64, cv1_layout_flags(layout))
+    out.put_u32_le(16u64, frame.frame)
+    out.put_u32_le(20u64, vertex_count_u32)
+    out.put_u32_le(24u64, index_count_u32)
+    out.put_u32_le(28u64, air_count_u32)
+    out.put_u32_le(32u64, layout.chunk_count.to_u32())
+    out.put_u32_le(36u64, frame.frame)
+    let axis: u64 = 0u64
+    while axis < 3u64 {
+        out.put_u32_le(40u64 + axis * 4u64, std.f32.to_bits(global_min[axis]))
+        out.put_u32_le(52u64 + axis * 4u64, std.f32.to_bits(global_max[axis]))
+        axis += 1u64
+    }
+    out.put_u64_le(64u64, layout.positions)
+    out.put_u64_le(72u64, layout.normals)
+    out.put_u64_le(80u64, layout.surface)
+    out.put_u64_le(88u64, layout.velocities)
+    out.put_u64_le(96u64, layout.indices)
+    out.put_u64_le(104u64, layout.air)
+    let di: u64 = 0u64
+    while di < 16u64 {
+        out.set(112u64 + di, digest[di])
+        di += 1u64
+    }
+    out.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Decode (BSNOW001)
+// ---------------------------------------------------------------------------
+
+priv fn cv1_decode_positions(
+    bytes: [u8],
+    layout: cv1_Layout,
+    vertex_count: u64,
+    mut positions: Vec<[f32; 3]>,
+) -> ([f32; 3], [f32; 3]) fails { SnowError } {
+    cv1_check_section(bytes, layout.positions, layout.positions_len)?
+    let bmins: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(layout.chunk_count)
+    let bmaxs: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(layout.chunk_count)
+    let global_min: [f32; 3] = [
+        std.f32.INFINITY,
+        std.f32.INFINITY,
+        std.f32.INFINITY,
+    ]
+    let global_max: [f32; 3] = [
+        std.f32.NEG_INFINITY,
+        std.f32.NEG_INFINITY,
+        std.f32.NEG_INFINITY,
+    ]
+    let cursor: u64 = 0u64
+    let chunk: u64 = 0u64
+    while chunk < layout.chunk_count {
+        let start: u64 = chunk * cv1_VERT_CHUNK
+        let remaining: u64 = vertex_count - start
+        let count: u64 = cv1_min_u64(remaining, cv1_VERT_CHUNK)
+        if count > std.u64.MAX / 6u64 {
+            fail err_corrupt("position chunk size overflow")
+        }
+        let count6: u64 = count * 6u64
+        if count6 > std.u64.MAX - 24u64 {
+            fail err_corrupt("position chunk size overflow")
+        }
+        let record_len: u64 = count6 + 24u64
+        if cursor > std.u64.MAX - record_len {
+            fail err_corrupt("position chunk offset overflow")
+        }
+        let end: u64 = cursor + record_len
+        if end > layout.positions_len {
+            fail err_corrupt("truncated position chunk")
+        }
+        let bmin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        let bmax: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        let rec_base: u64 = layout.positions + cursor
+        let axis: u64 = 0u64
+        while axis < 3u64 {
+            bmin[axis] = cv1_read_f32(bytes, rec_base + axis * 4u64)?
+            bmax[axis] = cv1_read_f32(bytes, rec_base + 12u64 + axis * 4u64)?
+            if !std.f32.is_finite(bmin[axis])
+                || !std.f32.is_finite(bmax[axis])
+                || bmin[axis] > bmax[axis]
+            {
+                fail err_corrupt("invalid position chunk bounds")
+            }
+            let extent: f32 = bmax[axis] - bmin[axis]
+            if !std.f32.is_finite(extent) {
+                fail err_corrupt("non-finite position extent")
+            }
+            if bmin[axis] < global_min[axis] {
+                global_min[axis] = bmin[axis]
+            }
+            if bmax[axis] > global_max[axis] {
+                global_max[axis] = bmax[axis]
+            }
+            axis += 1u64
+        }
+        bmins.push(bmin)
+        bmaxs.push(bmax)
+        cursor = end
+        chunk += 1u64
+    }
+    if cursor != layout.positions_len {
+        fail err_corrupt("position section size mismatch")
+    }
+    if vertex_count > 0u64 {
+        cursor = 0u64
+        chunk = 0u64
+        while chunk < layout.chunk_count {
+            let start: u64 = chunk * cv1_VERT_CHUNK
+            let remaining: u64 = vertex_count - start
+            let count: u64 = cv1_min_u64(remaining, cv1_VERT_CHUNK)
+            let record_len: u64 = 24u64 + count * 6u64
+            let bmin: [f32; 3] = bmins[chunk]
+            let bmax: [f32; 3] = bmaxs[chunk]
+            let extents: [f32; 3] = [
+                bmax[0] - bmin[0],
+                bmax[1] - bmin[1],
+                bmax[2] - bmin[2],
+            ]
+            let scales: [f32; 3] = [
+                if extents[0] > 0.0f32 {
+                    extents[0] / 65535.0f32
+                } else {
+                    0.0f32
+                },
+                if extents[1] > 0.0f32 {
+                    extents[1] / 65535.0f32
+                } else {
+                    0.0f32
+                },
+                if extents[2] > 0.0f32 {
+                    extents[2] / 65535.0f32
+                } else {
+                    0.0f32
+                },
+            ]
+            let i: u64 = 0u64
+            while i < count {
+                let point: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                let base: u64 = layout.positions + cursor + 24u64 + i * 6u64
+                let axis: u64 = 0u64
+                while axis < 3u64 {
+                    let q: u16 = std.bytes.load_u16_le(
+                        bytes,
+                        base + axis * 2u64,
+                    )
+                    let value: f32 = if extents[axis] > 0.0f32 {
+                        bmin[axis] + q.to_f32() * scales[axis]
+                    } else {
+                        bmin[axis]
+                    }
+                    if !std.f32.is_finite(value) {
+                        fail err_corrupt("non-finite position")
+                    }
+                    point[axis] = value
+                    axis += 1u64
+                }
+                positions.push(point)
+                i += 1u64
+            }
+            cursor += record_len
+            chunk += 1u64
+        }
+    }
+    (global_min, global_max)
+}
+
+priv fn cv1_decode_normals(
+    bytes: [u8],
+    layout: cv1_Layout,
+    vertex_count: u64,
+) -> Vec<[f32; 3]> fails { SnowError } {
+    cv1_check_section(bytes, layout.normals, layout.normals_len)?
+    if layout.normals_len % 4u64 != 0u64
+        || layout.normals_len / 4u64 != vertex_count
+    {
+        fail err_corrupt("normal section size mismatch")
+    }
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(vertex_count)
+    if vertex_count == 0u64 {
+        return out
+    }
+    let i: u64 = 0u64
+    while i < vertex_count {
+        let base: u64 = layout.normals + i * 4u64
+        let qx: i16 = std.bytes.load_i16_le(bytes, base)
+        let qy: i16 = std.bytes.load_i16_le(bytes, base + 2u64)
+        let n: [f32; 3] = cv1_oct_decode(qx, qy)
+        if !std.f32.is_finite(n[0])
+            || !std.f32.is_finite(n[1])
+            || !std.f32.is_finite(n[2])
+        {
+            fail err_corrupt("non-finite normal")
+        }
+        out.push(n)
+        i += 1u64
+    }
+    out
+}
+
+priv fn cv1_decode_rgba8_section(
+    bytes: [u8],
+    offset: u64,
+    len: u64,
+    vertex_count: u64,
+) -> Vec<[f32; 4]> fails { SnowError } {
+    cv1_check_section(bytes, offset, len)?
+    if len % 4u64 != 0u64 || len / 4u64 != vertex_count {
+        fail err_corrupt("rgba8 section size mismatch")
+    }
+    let out: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(vertex_count)
+    if vertex_count == 0u64 {
+        return out
+    }
+    let i: u64 = 0u64
+    while i < vertex_count {
+        let base: u64 = offset + i * 4u64
+        out.push([
+            bytes[base].to_f32() / 255.0f32,
+            bytes[base + 1u64].to_f32() / 255.0f32,
+            bytes[base + 2u64].to_f32() / 255.0f32,
+            bytes[base + 3u64].to_f32() / 255.0f32,
+        ])
+        i += 1u64
+    }
+    out
+}
+
+priv fn cv1_decode_surface(
+    bytes: [u8],
+    layout: cv1_Layout,
+    vertex_count: u64,
+) -> Vec<[f32; 4]> fails { SnowError } {
+    cv1_check_section(bytes, layout.surface, layout.surface_len)?
+    if layout.surface_len % 4u64 != 0u64
+        || layout.surface_len / 4u64 != vertex_count
+    {
+        fail err_corrupt("surface section size mismatch")
+    }
+    let out: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(vertex_count)
+    if vertex_count == 0u64 {
+        return out
+    }
+    let i: u64 = 0u64
+    while i < vertex_count {
+        let base: u64 = layout.surface + i * 4u64
+        out.push([
+            bytes[base].to_f32() / 255.0f32,
+            bytes[base + 1u64].to_f32() / 255.0f32,
+            bytes[base + 2u64].to_f32() / 255.0f32,
+            bytes[base + 3u64].to_f32() / 255.0f32,
+        ])
+        i += 1u64
+    }
+    out
+}
+
+priv fn cv1_decode_velocities(
+    bytes: [u8],
+    layout: cv1_Layout,
+    vertex_count: u64,
+) -> Vec<[f32; 3]> fails { SnowError } {
+    cv1_check_section(bytes, layout.velocities, layout.velocities_len)?
+    if layout.velocities_len % 6u64 != 0u64
+        || layout.velocities_len / 6u64 != vertex_count
+    {
+        fail err_corrupt("velocity section size mismatch")
+    }
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(vertex_count)
+    if vertex_count == 0u64 {
+        return out
+    }
+    let i: u64 = 0u64
+    while i < vertex_count {
+        let base: u64 = layout.velocities + i * 6u64
+        let v0: f32 = f16_to_f32(std.bytes.load_u16_le(bytes, base))
+        let v1: f32 = f16_to_f32(std.bytes.load_u16_le(bytes, base + 2u64))
+        let v2: f32 = f16_to_f32(std.bytes.load_u16_le(bytes, base + 4u64))
+        if !std.f32.is_finite(v0)
+            || !std.f32.is_finite(v1)
+            || !std.f32.is_finite(v2)
+        {
+            fail err_corrupt("non-finite velocity")
+        }
+        out.push([v0, v1, v2])
+        i += 1u64
+    }
+    out
+}
+
+priv fn cv1_decode_glaze(
+    bytes: [u8],
+    layout: cv1_Layout,
+    vertex_count: u64,
+) -> Vec<f32> fails { SnowError } {
+    cv1_check_section(bytes, layout.glaze, layout.glaze_len)?
+    if layout.glaze_len != vertex_count {
+        fail err_corrupt("glaze section size mismatch")
+    }
+    let out: Vec<f32> = Vec.with_capacity<f32>(vertex_count)
+    let i: u64 = 0u64
+    while i < vertex_count {
+        out.push(bytes[layout.glaze + i].to_f32() / 255.0f32)
+        i += 1u64
+    }
+    out
+}
+
+priv fn cv1_decode_indices(
+    bytes: [u8],
+    layout: cv1_Layout,
+    vertex_count: u32,
+    index_count: u64,
+) -> Vec<u32> fails { SnowError } {
+    cv1_check_section(bytes, layout.indices, layout.indices_len)?
+    if layout.packed_indices {
+        let chunks: Vec<(u32, u64, u64)> = Vec.with_capacity<(u32, u64, u64)>(
+            layout.index_chunks,
+        )
+        let cursor: u64 = 0u64
+        let start: u64 = 0u64
+        while start < index_count {
+            let count: u64 = cv1_min_u64(index_count - start, cv1_INDEX_CHUNK)
+            if cursor > std.u64.MAX - 4u64 {
+                fail err_corrupt("snow offset overflow")
+            }
+            let base_end: u64 = cursor + 4u64
+            if base_end > layout.indices_len {
+                fail err_corrupt("truncated snow data")
+            }
+            let base: u32 = std.bytes.load_u32_le(bytes, layout.indices + cursor)
+            if cursor > std.u64.MAX - 4u64 {
+                fail err_corrupt("index chunk offset overflow")
+            }
+            cursor = cursor + 4u64
+            if base.to_u64() >= vertex_count.to_u64() {
+                fail err_corrupt("mesh index out of range")
+            }
+            if count > std.u64.MAX / 2u64 {
+                fail err_corrupt("index chunk size overflow")
+            }
+            let data_len: u64 = count * 2u64
+            if cursor > std.u64.MAX - data_len {
+                fail err_corrupt("index chunk offset overflow")
+            }
+            let data_end: u64 = cursor + data_len
+            if data_end > layout.indices_len {
+                fail err_corrupt("truncated index chunk")
+            }
+            if data_len % 2u64 != 0u64 {
+                fail err_corrupt("misaligned index chunk")
+            }
+            chunks.push((base, cursor, count))
+            cursor = data_end
+            start += count
+        }
+        if cursor != layout.indices_len || chunks.len() != layout.index_chunks {
+            fail err_corrupt("index section size mismatch")
+        }
+        let indices: Vec<u32> = Vec.with_capacity<u32>(index_count)
+        let ci: u64 = 0u64
+        while ci < chunks.len() {
+            let chunk: (u32, u64, u64) = chunks[ci]
+            let base: u32 = chunk.0
+            let data_rel: u64 = chunk.1
+            let count: u64 = chunk.2
+            let i: u64 = 0u64
+            while i < count {
+                let delta: u16 = std.bytes.load_u16_le(
+                    bytes,
+                    layout.indices + data_rel + i * 2u64,
+                )
+                let value: u64 = base.to_u64() + delta.to_u64()
+                if value >= vertex_count.to_u64() {
+                    fail err_corrupt("mesh index out of range")
+                }
+                indices.push(value.to_u32())
+                i += 1u64
+            }
+            ci += 1u64
+        }
+        return indices
+    }
+    if layout.indices_len % 4u64 != 0u64
+        || layout.indices_len / 4u64 != index_count
+    {
+        fail err_corrupt("index section size mismatch")
+    }
+    let indices: Vec<u32> = Vec.with_capacity<u32>(index_count)
+    if index_count == 0u64 {
+        return indices
+    }
+    let i: u64 = 0u64
+    while i < index_count {
+        let value: u32 = std.bytes.load_u32_le(
+            bytes,
+            layout.indices + i * 4u64,
+        )
+        if value >= vertex_count {
+            fail err_corrupt("mesh index out of range")
+        }
+        indices.push(value)
+        i += 1u64
+    }
+    indices
+}
+
+priv fn cv1_decode_air(
+    bytes: [u8],
+    layout: cv1_Layout,
+    air_count: u64,
+) -> Vec<AirborneSnow> fails { SnowError } {
+    cv1_check_section(bytes, layout.air, layout.air_len)?
+    if layout.air_len % cv1_AIR_RECORD != 0u64
+        || layout.air_len / cv1_AIR_RECORD != air_count
+    {
+        fail err_corrupt("air section size mismatch")
+    }
+    let out: Vec<AirborneSnow> = Vec.with_capacity<AirborneSnow>(air_count)
+    let i: u64 = 0u64
+    while i < air_count {
+        let base: u64 = layout.air + i * cv1_AIR_RECORD
+        let position: [f32; 3] = [
+            cv1_read_f32(bytes, base)?,
+            cv1_read_f32(bytes, base + 4u64)?,
+            cv1_read_f32(bytes, base + 8u64)?,
+        ]
+        let radius: f32 = f16_to_f32(std.bytes.load_u16_le(bytes, base + 12u64))
+        let velocity: [f32; 3] = [
+            f16_to_f32(std.bytes.load_u16_le(bytes, base + 14u64)),
+            f16_to_f32(std.bytes.load_u16_le(bytes, base + 16u64)),
+            f16_to_f32(std.bytes.load_u16_le(bytes, base + 18u64)),
+        ]
+        let rotation: [f32; 4] = cv1_quat_decode(cv1_read_u32(bytes, base + 20u64)?)
+        let kind: u32 = bytes[base + 24u64].to_u32()
+        let mass: f32 = cv1_read_f32(bytes, base + 25u64)?
+        let age: f32 = f16_to_f32(std.bytes.load_u16_le(bytes, base + 29u64))
+        let id: u32 = cv1_read_u32(bytes, base + 31u64)?
+        let seed: u32 = cv1_read_u32(bytes, base + 35u64)?
+        if !std.f32.is_finite(position[0])
+            || !std.f32.is_finite(position[1])
+            || !std.f32.is_finite(position[2])
+            || !std.f32.is_finite(radius)
+            || !std.f32.is_finite(velocity[0])
+            || !std.f32.is_finite(velocity[1])
+            || !std.f32.is_finite(velocity[2])
+            || !std.f32.is_finite(rotation[0])
+            || !std.f32.is_finite(rotation[1])
+            || !std.f32.is_finite(rotation[2])
+            || !std.f32.is_finite(rotation[3])
+            || !std.f32.is_finite(mass)
+            || !std.f32.is_finite(age)
+        {
+            fail err_corrupt("non-finite airborne snow record")
+        }
+        out.push(AirborneSnow {
+            position: position,
+            radius: radius,
+            velocity: velocity,
+            kind: kind,
+            rotation: rotation,
+            mass: mass,
+            age: age,
+            id: id,
+            seed: seed,
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn cv1_trailing_skip_padding(
+    bytes: [u8],
+    cursor_in: u64,
+) -> u64 fails { SnowError } {
+    let aligned: u64 = cv1_align16_corrupt(
+        cursor_in,
+        "snow trailing offset overflow",
+    )?
+    if aligned > bytes.len() {
+        fail err_corrupt("snow trailing section out of bounds")
+    }
+    let i: u64 = cursor_in
+    while i < aligned {
+        if bytes[i] != cv1_PAD {
+            fail err_corrupt("invalid snow section padding")
+        }
+        i += 1u64
+    }
+    aligned
+}
+
+priv fn cv1_decode_trailing(
+    bytes: [u8],
+    layout: cv1_Layout,
+    mut contacts: Vec<SolidContactFrame>,
+    mut cling: Vec<ClingPoint>,
+) fails { SnowError } {
+    let cursor: u64 = layout.total_len
+    if layout.has_contacts {
+        cursor = cv1_trailing_skip_padding(bytes, cursor)?
+        let collider_count: u64 = cv1_read_u32(bytes, cursor)?.to_u64()
+        if cursor > std.u64.MAX - 4u64 {
+            fail err_corrupt("solid contact offset overflow")
+        }
+        cursor += 4u64
+        if collider_count == 0u64 {
+            fail err_corrupt("empty solid contact section")
+        }
+        if collider_count > std.u64.MAX / 8u64 {
+            fail err_corrupt("solid contact section overflow")
+        }
+        let min_bytes: u64 = collider_count * 8u64
+        if bytes.len().saturating_sub(cursor) < min_bytes {
+            fail err_corrupt("truncated solid contact section")
+        }
+        contacts.reserve(collider_count)
+        let ci: u64 = 0u64
+        while ci < collider_count {
+            let collider_index: u32 = cv1_read_u32(bytes, cursor)?
+            if cursor > std.u64.MAX - 4u64 {
+                fail err_corrupt("solid contact offset overflow")
+            }
+            let vertex_offset: u64 = cursor + 4u64
+            let vertex_count: u64 = cv1_read_u32(bytes, vertex_offset)?.to_u64()
+            if cursor > std.u64.MAX - 8u64 {
+                fail err_corrupt("solid contact offset overflow")
+            }
+            cursor += 8u64
+            if vertex_count > std.u64.MAX / cv1_CONTACT_RECORD {
+                fail err_corrupt("solid contact vertex section overflow")
+            }
+            let data_len: u64 = vertex_count * cv1_CONTACT_RECORD
+            if cursor > std.u64.MAX - data_len {
+                fail err_corrupt("solid contact offset overflow")
+            }
+            let end: u64 = cursor + data_len
+            if end > bytes.len() {
+                fail err_corrupt("truncated solid contact vertices")
+            }
+            let vertices: Vec<SolidVertexContact> =
+                Vec.with_capacity<SolidVertexContact>(vertex_count)
+            let vi: u64 = 0u64
+            while vi < vertex_count {
+                let base: u64 = cursor + vi * cv1_CONTACT_RECORD
+                let snow_pack: f32 = cv1_read_f32(bytes, base)?
+                let snow_wet: f32 = cv1_read_f32(bytes, base + 4u64)?
+                let snow_stain: [f32; 4] = [
+                    cv1_read_f32(bytes, base + 8u64)?,
+                    cv1_read_f32(bytes, base + 12u64)?,
+                    cv1_read_f32(bytes, base + 16u64)?,
+                    cv1_read_f32(bytes, base + 20u64)?,
+                ]
+                let vertex: SolidVertexContact = SolidVertexContact {
+                    snow_pack: snow_pack,
+                    snow_wet: snow_wet,
+                    pad: [0.0f32, 0.0f32],
+                    snow_stain: snow_stain,
+                }
+                if !cv1_contact_vertex_finite(vertex) {
+                    fail err_corrupt("non-finite solid contact value")
+                }
+                vertices.push(vertex)
+                vi += 1u64
+            }
+            cursor = end
+            contacts.push(SolidContactFrame {
+                collider_index: collider_index,
+                vertices: move vertices,
+            })
+            ci += 1u64
+        }
+    }
+    if layout.has_cling {
+        cursor = cv1_trailing_skip_padding(bytes, cursor)?
+        let count: u64 = cv1_read_u32(bytes, cursor)?.to_u64()
+        if cursor > std.u64.MAX - 4u64 {
+            fail err_corrupt("cling point offset overflow")
+        }
+        cursor += 4u64
+        if count == 0u64 {
+            fail err_corrupt("empty cling section")
+        }
+        if count > std.u64.MAX / cv1_CLING_RECORD {
+            fail err_corrupt("cling section overflow")
+        }
+        let data_len: u64 = count * cv1_CLING_RECORD
+        if cursor > std.u64.MAX - data_len {
+            fail err_corrupt("cling offset overflow")
+        }
+        let end: u64 = cursor + data_len
+        if end > bytes.len() {
+            fail err_corrupt("truncated cling points")
+        }
+        cling.reserve(count)
+        let i: u64 = 0u64
+        while i < count {
+            let base: u64 = cursor + i * cv1_CLING_RECORD
+            let point: ClingPoint = ClingPoint {
+                position: [
+                    cv1_read_f32(bytes, base)?,
+                    cv1_read_f32(bytes, base + 4u64)?,
+                    cv1_read_f32(bytes, base + 8u64)?,
+                ],
+                radius: cv1_read_f32(bytes, base + 12u64)?,
+                velocity: [
+                    cv1_read_f32(bytes, base + 16u64)?,
+                    cv1_read_f32(bytes, base + 20u64)?,
+                    cv1_read_f32(bytes, base + 24u64)?,
+                ],
+                collider_index: cv1_read_u32(bytes, base + 28u64)?,
+                tri_index: cv1_read_u32(bytes, base + 32u64)?,
+                bary_u: cv1_read_f32(bytes, base + 36u64)?,
+                bary_v: cv1_read_f32(bytes, base + 40u64)?,
+                normal_offset: cv1_read_f32(bytes, base + 44u64)?,
+                pack: cv1_read_f32(bytes, base + 48u64)?,
+                wet: cv1_read_f32(bytes, base + 52u64)?,
+                random: cv1_read_f32(bytes, base + 56u64)?,
+                id: cv1_read_u32(bytes, base + 60u64)?,
+            }
+            if !cv1_cling_point_valid(point) {
+                fail err_corrupt("invalid cling point")
+            }
+            cling.push(point)
+            i += 1u64
+        }
+        cursor = end
+    }
+    if cursor != bytes.len() {
+        fail err_corrupt("trailing .bsnow data after frame")
+    }
+}
+
+pub fn cv1_decode(bytes: [u8]) -> SnowFrame fails { SnowError } {
+    let h: CacheHeader = CacheHeader.parse_full(bytes)?
+    let layout: cv1_Layout = cv1_layout_from_header(h) catch {
+        _ => fail err_corrupt("invalid .bsnow layout")
+    }
+    if cv1_layout_has_trailing(layout) {
+        if bytes.len() <= layout.total_len {
+            fail err_corrupt("snow frame length mismatch")
+        }
+    } else if layout.total_len != bytes.len() {
+        fail err_corrupt("snow frame length mismatch")
+    }
+    let digest: [u8; 32] = std.hash.blake3(bytes[128u64..bytes.len()])
+    let ci: u64 = 0u64
+    while ci < 16u64 {
+        if digest[ci] != h.checksum[ci] {
+            fail err_corrupt("snow frame checksum mismatch")
+        }
+        ci += 1u64
+    }
+    cv1_check_padding(bytes, layout)?
+    let vertex_count: u64 = h.vertex_count.to_u64()
+    let index_count: u64 = h.index_count.to_u64()
+    let air_count: u64 = h.air_count.to_u64()
+
+    let positions: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(vertex_count)
+    let bounds: ([f32; 3], [f32; 3]) = cv1_decode_positions(
+        bytes,
+        layout,
+        vertex_count,
+        mut positions,
+    )?
+    let global_min: [f32; 3] = bounds.0
+    let global_max: [f32; 3] = bounds.1
+    let normals: Vec<[f32; 3]> = cv1_decode_normals(bytes, layout, vertex_count)?
+    let surface: Vec<[f32; 4]> = cv1_decode_surface(bytes, layout, vertex_count)?
+    let velocities: Vec<[f32; 3]> = cv1_decode_velocities(bytes, layout, vertex_count)?
+    let indices: Vec<u32> = cv1_decode_indices(
+        bytes,
+        layout,
+        h.vertex_count,
+        index_count,
+    )?
+    let air: Vec<AirborneSnow> = cv1_decode_air(bytes, layout, air_count)?
+    let stain: Vec<[f32; 4]> = if layout.has_stain {
+        cv1_decode_rgba8_section(bytes, layout.stain, layout.stain_len, vertex_count)?
+    } else {
+        Vec.new<[f32; 4]>()
+    }
+    let glaze: Vec<f32> = if layout.has_glaze {
+        cv1_decode_glaze(bytes, layout, vertex_count)?
+    } else {
+        Vec.new<f32>()
+    }
+    let contacts: Vec<SolidContactFrame> = Vec.new<SolidContactFrame>()
+    let cling: Vec<ClingPoint> = Vec.new<ClingPoint>()
+    if cv1_layout_has_trailing(layout) {
+        cv1_decode_trailing(bytes, layout, mut contacts, mut cling)?
+    }
+    if vertex_count == 0u64 {
+        let axis: u64 = 0u64
+        while axis < 3u64 {
+            if std.f32.to_bits(h.min[axis]) != 0u32
+                || std.f32.to_bits(h.max[axis]) != 0u32
+            {
+                fail err_corrupt("header bounds mismatch")
+            }
+            axis += 1u64
+        }
+    } else {
+        let axis: u64 = 0u64
+        while axis < 3u64 {
+            if std.f32.to_bits(h.min[axis]) != std.f32.to_bits(global_min[axis])
+                || std.f32.to_bits(h.max[axis]) != std.f32.to_bits(global_max[axis])
+            {
+                fail err_corrupt("header bounds mismatch")
+            }
+            axis += 1u64
+        }
+    }
+    let mesh: SnowMesh = SnowMesh {
+        positions: move positions,
+        normals: move normals,
+        indices: move indices,
+        surface: move surface,
+        velocities: move velocities,
+        stain: move stain,
+        glaze: move glaze,
+    }
+    SnowFrame {
+        frame: h.frame,
+        mesh: move mesh,
+        air: move air,
+        contacts: move contacts,
+        cling: move cling,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BSNOW002 chunk spans
+// ---------------------------------------------------------------------------
+
+priv fn cv1_layout_align16(v: u64) -> u64 {
+    (v + 15u64) & 0xffff_ffff_ffff_fff0u64
+}
+
+priv fn cv1_layout_for_spans(h: CacheHeader) -> cv1_Layout {
+    let vertex_count: u64 = h.vertex_count.to_u64()
+    let index_count: u64 = h.index_count.to_u64()
+    let air_count: u64 = h.air_count.to_u64()
+    let packed_indices: bool = (h.flags & cv1_FLAG_INDEX_PACKED) != 0u32
+    let has_stain: bool = (h.flags & cv1_FLAG_HAS_STAIN) != 0u32
+    let has_glaze: bool = (h.flags & cv1_FLAG_HAS_GLAZE) != 0u32
+    let has_contacts: bool = (h.flags & FLAG_HAS_CONTACTS) != 0u32
+    let has_cling: bool = (h.flags & FLAG_HAS_CLING) != 0u32
+    let chunk_count: u64 = if vertex_count == 0u64 {
+        0u64
+    } else {
+        div_ceil_u64(vertex_count, cv1_VERT_CHUNK)
+    }
+    let index_chunks: u64 = if index_count == 0u64 {
+        0u64
+    } else {
+        div_ceil_u64(index_count, cv1_INDEX_CHUNK)
+    }
+    let positions: u64 = 128u64
+    let positions_len: u64 = chunk_count * 24u64 + vertex_count * 6u64
+    let normals_len: u64 = vertex_count * 4u64
+    let surface_len: u64 = normals_len
+    let velocities_len: u64 = vertex_count * 6u64
+    let indices_len: u64 = if packed_indices {
+        index_chunks * 4u64 + index_count * 2u64
+    } else {
+        index_count * 4u64
+    }
+    let air_len: u64 = air_count * cv1_AIR_RECORD
+    let normals: u64 = cv1_layout_align16(positions + positions_len)
+    let surface: u64 = cv1_layout_align16(normals + normals_len)
+    let velocities: u64 = cv1_layout_align16(surface + surface_len)
+    let indices: u64 = cv1_layout_align16(velocities + velocities_len)
+    let air: u64 = cv1_layout_align16(indices + indices_len)
+    let air_end: u64 = air + air_len
+    let stain: u64 = if has_stain { cv1_layout_align16(air_end) } else { air_end }
+    let stain_len: u64 = if has_stain { vertex_count * 4u64 } else { 0u64 }
+    let stain_end: u64 = stain + stain_len
+    let glaze: u64 = if has_glaze { cv1_layout_align16(stain_end) } else { stain_end }
+    let glaze_len: u64 = if has_glaze { vertex_count } else { 0u64 }
+    let total_len: u64 = glaze + glaze_len
+    cv1_Layout {
+        chunk_count: chunk_count,
+        index_chunks: index_chunks,
+        packed_indices: packed_indices,
+        positions: positions,
+        positions_len: positions_len,
+        normals: normals,
+        normals_len: normals_len,
+        surface: surface,
+        surface_len: surface_len,
+        velocities: velocities,
+        velocities_len: velocities_len,
+        indices: indices,
+        indices_len: indices_len,
+        air: air,
+        air_len: air_len,
+        has_stain: has_stain,
+        stain: stain,
+        stain_len: stain_len,
+        has_glaze: has_glaze,
+        glaze: glaze,
+        glaze_len: glaze_len,
+        has_contacts: has_contacts,
+        has_cling: has_cling,
+        total_len: total_len,
+    }
+}
+
+pub fn cv1_chunk_spans(v1_bytes: [u8], hdr: CacheHeader) -> Vec<(u64, u64)> {
+    let layout: cv1_Layout = cv1_layout_for_spans(hdr)
+    let full_len: u64 = v1_bytes.len()
+    let sections: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(8u64)
+    sections.push((layout.positions, cv1_POS_CHUNK_STRIDE))
+    sections.push((layout.normals, cv1_VERT_CHUNK * 4u64))
+    sections.push((layout.surface, cv1_VERT_CHUNK * 4u64))
+    sections.push((layout.velocities, cv1_VERT_CHUNK * 6u64))
+    sections.push((layout.indices, cv1_V2_GENERIC_CHUNK))
+    sections.push((layout.air, cv1_V2_GENERIC_CHUNK))
+    if layout.has_stain {
+        sections.push((layout.stain, cv1_VERT_CHUNK * 4u64))
+    }
+    if layout.has_glaze {
+        sections.push((layout.glaze, cv1_VERT_CHUNK))
+    }
+    let cap: u64 = 0u64
+    let si: u64 = 0u64
+    while si < sections.len() {
+        let start: u64 = sections[si].0
+        let stride: u64 = sections[si].1
+        let end: u64 = if si + 1u64 < sections.len() {
+            sections[si + 1u64].0
+        } else {
+            layout.total_len
+        }
+        if end > start && stride > 0u64 {
+            let span: u64 = end - start
+            cap += (span - 1u64) / stride + 1u64
+        }
+        si += 1u64
+    }
+    if full_len > layout.total_len {
+        let span: u64 = full_len - layout.total_len
+        cap += (span - 1u64) / cv1_V2_GENERIC_CHUNK + 1u64
+    }
+    let ranges: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(cap)
+    si = 0u64
+    while si < sections.len() {
+        let start: u64 = sections[si].0
+        let stride: u64 = sections[si].1
+        let end: u64 = if si + 1u64 < sections.len() {
+            sections[si + 1u64].0
+        } else {
+            layout.total_len
+        }
+        let pos: u64 = start
+        while pos < end {
+            let candidate: u64 = pos.saturating_add(stride)
+            let next: u64 = if candidate < end { candidate } else { end }
+            ranges.push((pos, next))
+            pos = next
+        }
+        si += 1u64
+    }
+    let tail: u64 = layout.total_len
+    while tail < full_len {
+        let candidate: u64 = tail.saturating_add(cv1_V2_GENERIC_CHUNK)
+        let next: u64 = if candidate < full_len { candidate } else { full_len }
+        ranges.push((tail, next))
+        tail = next
+    }
+    ranges
+}

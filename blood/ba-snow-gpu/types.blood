@@ -1,0 +1,492 @@
+namespace ba_snow_gpu
+
+// Shared snow solver data records, packing helpers, and result types for the
+// pure-Blood GPU solver. Positions are world metres. All pub fields carry
+// defaults matching the Rust Default implementations.
+
+@derive(Copy, Eq, Show)
+pub struct SnowParticle {
+    pub position: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    pub fill: f32 = 0.0f32,
+    pub velocity: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    pub material: u32 = 0u32,
+    pub compaction: f32 = 0.0f32,
+    pub damage: f32 = 0.0f32,
+    pub overburden: f32 = 0.0f32,
+    pub reserved: u32 = 0u32,
+}
+
+pub fn SnowParticle.default() -> SnowParticle {
+    SnowParticle {
+        position: [0.0f32, 0.0f32, 0.0f32],
+        fill: 0.0f32,
+        velocity: [0.0f32, 0.0f32, 0.0f32],
+        material: 0u32,
+        compaction: 0.0f32,
+        damage: 0.0f32,
+        overburden: 0.0f32,
+        reserved: 0u32,
+    }
+}
+
+@derive(Eq)
+pub struct SnowMesh {
+    pub positions: Vec<[f32; 3]> = Vec.new<[f32; 3]>(),
+    pub normals: Vec<[f32; 3]> = Vec.new<[f32; 3]>(),
+    pub indices: Vec<u32> = Vec.new<u32>(),
+    pub surface: Vec<[f32; 4]> = Vec.new<[f32; 4]>(),
+    pub velocities: Vec<[f32; 3]> = Vec.new<[f32; 3]>(),
+    pub stain: Vec<[f32; 4]> = Vec.new<[f32; 4]>(),
+    pub glaze: Vec<f32> = Vec.new<f32>(),
+}
+
+pub fn SnowMesh.default() -> SnowMesh {
+    SnowMesh {
+        positions: Vec.new<[f32; 3]>(),
+        normals: Vec.new<[f32; 3]>(),
+        indices: Vec.new<u32>(),
+        surface: Vec.new<[f32; 4]>(),
+        velocities: Vec.new<[f32; 3]>(),
+        stain: Vec.new<[f32; 4]>(),
+        glaze: Vec.new<f32>(),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AirKind {
+    Dendrite,
+    Plate,
+    Graupel,
+    Aggregate,
+    Powder,
+    Fragment,
+}
+
+pub fn AirKind.code(k: AirKind) -> u32 {
+    match k {
+        .Dendrite => 0u32,
+        .Plate => 1u32,
+        .Graupel => 2u32,
+        .Aggregate => 3u32,
+        .Powder => 4u32,
+        .Fragment => 5u32,
+    }
+}
+
+pub fn AirKind.from_code(c: u32) -> Option<AirKind> {
+    match c {
+        0u32 => .Some(AirKind.Dendrite),
+        1u32 => .Some(AirKind.Plate),
+        2u32 => .Some(AirKind.Graupel),
+        3u32 => .Some(AirKind.Aggregate),
+        4u32 => .Some(AirKind.Powder),
+        5u32 => .Some(AirKind.Fragment),
+        _ => .None,
+    }
+}
+
+priv fn ty_put_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn ty_load_f32(bs: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bs, at))
+}
+
+@derive(Copy, Eq, Show)
+pub struct AirborneSnow {
+    pub position: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    pub radius: f32 = 0.0f32,
+    pub velocity: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    pub kind: u32 = 0u32,
+    pub rotation: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+    pub mass: f32 = 0.0f32,
+    pub age: f32 = 0.0f32,
+    pub id: u32 = 0u32,
+    pub seed: u32 = 0u32,
+}
+
+pub fn AirborneSnow.default() -> AirborneSnow {
+    AirborneSnow {
+        position: [0.0f32, 0.0f32, 0.0f32],
+        radius: 0.0f32,
+        velocity: [0.0f32, 0.0f32, 0.0f32],
+        kind: 0u32,
+        rotation: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        mass: 0.0f32,
+        age: 0.0f32,
+        id: 0u32,
+        seed: 0u32,
+    }
+}
+
+/// Pack 64 bytes little-endian in repr(C) field order.
+pub fn AirborneSnow.pack_into(a: AirborneSnow, mut b: std.bytes.Bytes) {
+    ty_put_f32(mut b, a.position[0])
+    ty_put_f32(mut b, a.position[1])
+    ty_put_f32(mut b, a.position[2])
+    ty_put_f32(mut b, a.radius)
+    ty_put_f32(mut b, a.velocity[0])
+    ty_put_f32(mut b, a.velocity[1])
+    ty_put_f32(mut b, a.velocity[2])
+    b.push_u32_le(a.kind)
+    ty_put_f32(mut b, a.rotation[0])
+    ty_put_f32(mut b, a.rotation[1])
+    ty_put_f32(mut b, a.rotation[2])
+    ty_put_f32(mut b, a.rotation[3])
+    ty_put_f32(mut b, a.mass)
+    ty_put_f32(mut b, a.age)
+    b.push_u32_le(a.id)
+    b.push_u32_le(a.seed)
+}
+
+/// Unpack 64 bytes little-endian from bs starting at byte offset at.
+pub fn AirborneSnow.unpack_at(bs: [u8], at: u64) -> AirborneSnow {
+    AirborneSnow {
+        position: [
+            ty_load_f32(bs, at),
+            ty_load_f32(bs, at + 4u64),
+            ty_load_f32(bs, at + 8u64),
+        ],
+        radius: ty_load_f32(bs, at + 12u64),
+        velocity: [
+            ty_load_f32(bs, at + 16u64),
+            ty_load_f32(bs, at + 20u64),
+            ty_load_f32(bs, at + 24u64),
+        ],
+        kind: std.bytes.load_u32_le(bs, at + 28u64),
+        rotation: [
+            ty_load_f32(bs, at + 32u64),
+            ty_load_f32(bs, at + 36u64),
+            ty_load_f32(bs, at + 40u64),
+            ty_load_f32(bs, at + 44u64),
+        ],
+        mass: ty_load_f32(bs, at + 48u64),
+        age: ty_load_f32(bs, at + 52u64),
+        id: std.bytes.load_u32_le(bs, at + 56u64),
+        seed: std.bytes.load_u32_le(bs, at + 60u64),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SolidVertexContact {
+    pub snow_pack: f32 = 0.0f32,
+    pub snow_wet: f32 = 0.0f32,
+    pub pad: [f32; 2] = [0.0f32, 0.0f32],
+    pub snow_stain: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+}
+
+pub fn SolidVertexContact.default() -> SolidVertexContact {
+    SolidVertexContact {
+        snow_pack: 0.0f32,
+        snow_wet: 0.0f32,
+        pad: [0.0f32, 0.0f32],
+        snow_stain: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+    }
+}
+
+/// Pack 32 bytes little-endian in repr(C) field order.
+pub fn SolidVertexContact.pack_into(a: SolidVertexContact, mut b: std.bytes.Bytes) {
+    ty_put_f32(mut b, a.snow_pack)
+    ty_put_f32(mut b, a.snow_wet)
+    ty_put_f32(mut b, a.pad[0])
+    ty_put_f32(mut b, a.pad[1])
+    ty_put_f32(mut b, a.snow_stain[0])
+    ty_put_f32(mut b, a.snow_stain[1])
+    ty_put_f32(mut b, a.snow_stain[2])
+    ty_put_f32(mut b, a.snow_stain[3])
+}
+
+/// Unpack 32 bytes little-endian from bs starting at byte offset at.
+pub fn SolidVertexContact.unpack_at(bs: [u8], at: u64) -> SolidVertexContact {
+    SolidVertexContact {
+        snow_pack: ty_load_f32(bs, at),
+        snow_wet: ty_load_f32(bs, at + 4u64),
+        pad: [
+            ty_load_f32(bs, at + 8u64),
+            ty_load_f32(bs, at + 12u64),
+        ],
+        snow_stain: [
+            ty_load_f32(bs, at + 16u64),
+            ty_load_f32(bs, at + 20u64),
+            ty_load_f32(bs, at + 24u64),
+            ty_load_f32(bs, at + 28u64),
+        ],
+    }
+}
+
+@derive(Eq)
+pub struct SolidContactFrame {
+    pub collider_index: u32 = 0u32,
+    pub vertices: Vec<SolidVertexContact> = Vec.new<SolidVertexContact>(),
+}
+
+pub fn SolidContactFrame.default() -> SolidContactFrame {
+    SolidContactFrame {
+        collider_index: 0u32,
+        vertices: Vec.new<SolidVertexContact>(),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ClingPoint {
+    pub position: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    pub radius: f32 = 0.0f32,
+    pub velocity: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    pub collider_index: u32 = 0u32,
+    pub tri_index: u32 = 0u32,
+    pub bary_u: f32 = 0.0f32,
+    pub bary_v: f32 = 0.0f32,
+    pub normal_offset: f32 = 0.0f32,
+    pub pack: f32 = 0.0f32,
+    pub wet: f32 = 0.0f32,
+    pub random: f32 = 0.0f32,
+    pub id: u32 = 0u32,
+}
+
+pub fn ClingPoint.default() -> ClingPoint {
+    ClingPoint {
+        position: [0.0f32, 0.0f32, 0.0f32],
+        radius: 0.0f32,
+        velocity: [0.0f32, 0.0f32, 0.0f32],
+        collider_index: 0u32,
+        tri_index: 0u32,
+        bary_u: 0.0f32,
+        bary_v: 0.0f32,
+        normal_offset: 0.0f32,
+        pack: 0.0f32,
+        wet: 0.0f32,
+        random: 0.0f32,
+        id: 0u32,
+    }
+}
+
+/// Pack 64 bytes little-endian in repr(C) field order.
+pub fn ClingPoint.pack_into(a: ClingPoint, mut b: std.bytes.Bytes) {
+    ty_put_f32(mut b, a.position[0])
+    ty_put_f32(mut b, a.position[1])
+    ty_put_f32(mut b, a.position[2])
+    ty_put_f32(mut b, a.radius)
+    ty_put_f32(mut b, a.velocity[0])
+    ty_put_f32(mut b, a.velocity[1])
+    ty_put_f32(mut b, a.velocity[2])
+    b.push_u32_le(a.collider_index)
+    b.push_u32_le(a.tri_index)
+    ty_put_f32(mut b, a.bary_u)
+    ty_put_f32(mut b, a.bary_v)
+    ty_put_f32(mut b, a.normal_offset)
+    ty_put_f32(mut b, a.pack)
+    ty_put_f32(mut b, a.wet)
+    ty_put_f32(mut b, a.random)
+    b.push_u32_le(a.id)
+}
+
+/// Unpack 64 bytes little-endian from bs starting at byte offset at.
+pub fn ClingPoint.unpack_at(bs: [u8], at: u64) -> ClingPoint {
+    ClingPoint {
+        position: [
+            ty_load_f32(bs, at),
+            ty_load_f32(bs, at + 4u64),
+            ty_load_f32(bs, at + 8u64),
+        ],
+        radius: ty_load_f32(bs, at + 12u64),
+        velocity: [
+            ty_load_f32(bs, at + 16u64),
+            ty_load_f32(bs, at + 20u64),
+            ty_load_f32(bs, at + 24u64),
+        ],
+        collider_index: std.bytes.load_u32_le(bs, at + 28u64),
+        tri_index: std.bytes.load_u32_le(bs, at + 32u64),
+        bary_u: ty_load_f32(bs, at + 36u64),
+        bary_v: ty_load_f32(bs, at + 40u64),
+        normal_offset: ty_load_f32(bs, at + 44u64),
+        pack: ty_load_f32(bs, at + 48u64),
+        wet: ty_load_f32(bs, at + 52u64),
+        random: ty_load_f32(bs, at + 56u64),
+        id: std.bytes.load_u32_le(bs, at + 60u64),
+    }
+}
+
+@derive(Eq)
+pub struct SnowFrame {
+    pub frame: u32 = 0u32,
+    pub mesh: SnowMesh = SnowMesh.default(),
+    pub air: Vec<AirborneSnow> = Vec.new<AirborneSnow>(),
+    pub contacts: Vec<SolidContactFrame> = Vec.new<SolidContactFrame>(),
+    pub cling: Vec<ClingPoint> = Vec.new<ClingPoint>(),
+}
+
+pub fn SnowFrame.default() -> SnowFrame {
+    SnowFrame {
+        frame: 0u32,
+        mesh: SnowMesh.default(),
+        air: Vec.new<AirborneSnow>(),
+        contacts: Vec.new<SolidContactFrame>(),
+        cling: Vec.new<ClingPoint>(),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SnowVramStats {
+    pub particles: u64 = 0u64,
+    pub grid: u64 = 0u64,
+    pub full: u64 = 0u64,
+    pub pages: u64 = 0u64,
+    pub mesh: u64 = 0u64,
+    pub colliders: u64 = 0u64,
+    pub staging: u64 = 0u64,
+    pub other: u64 = 0u64,
+    pub total: u64 = 0u64,
+    pub peak: u64 = 0u64,
+    pub host_parked_bytes: u64 = 0u64,
+    pub parked_particles: u64 = 0u64,
+    pub parked_tiles: u32 = 0u32,
+    pub resident_particles: u32 = 0u32,
+}
+
+pub fn SnowVramStats.default() -> SnowVramStats {
+    SnowVramStats {
+        particles: 0u64,
+        grid: 0u64,
+        full: 0u64,
+        pages: 0u64,
+        mesh: 0u64,
+        colliders: 0u64,
+        staging: 0u64,
+        other: 0u64,
+        total: 0u64,
+        peak: 0u64,
+        host_parked_bytes: 0u64,
+        parked_particles: 0u64,
+        parked_tiles: 0u32,
+        resident_particles: 0u32,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ContactLoad {
+    pub impulse: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    pub angular_impulse: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+}
+
+pub fn ContactLoad.default() -> ContactLoad {
+    ContactLoad {
+        impulse: [0.0f32, 0.0f32, 0.0f32],
+        angular_impulse: [0.0f32, 0.0f32, 0.0f32],
+    }
+}
+
+@derive(Eq, Show)
+pub struct SortBatchPlan {
+    pub sorts: u32 = 0u32,
+    pub every: u32 = 0u32,
+    pub batches: Vec<(u32, u32)> = Vec.new<(u32, u32)>(),
+    pub trailing_layout_flip: bool = false,
+}
+
+/// Compute the exact sort-batch partition used by the solver step loop.
+pub fn sort_batch_plan(steps: u32, raw_every: u32) -> SortBatchPlan {
+    let every_in: u32 = std.num.max(raw_every, 1u32)
+    let step_u64: u64 = steps.to_u64()
+    let every_in_u64: u64 = every_in.to_u64()
+    let sorts_units: u64 = (step_u64 + every_in_u64 - 1u64) / every_in_u64
+    let sorts_u64: u64 = sorts_units
+    if sorts_u64 % 2u64 != 0u64 {
+        sorts_u64 += 1u64
+    }
+    let sorts: u32 = sorts_u64.to_u32()
+    let every: u32 = if sorts_u64 == 0u64 {
+        1u32
+    } else {
+        let e: u64 = (step_u64 + sorts_u64 - 1u64) / sorts_u64
+        if e < 1u64 { 1u32 } else { e.to_u32() }
+    }
+    let batches: Vec<(u32, u32)> = Vec.with_capacity<(u32, u32)>(sorts_u64)
+    let done: u32 = 0u32
+    let step: u32 = 0u32
+    while step < steps {
+        done += 1u32
+        let end: u32 = if sorts_u64 <= step_u64 {
+            ((done.to_u64() * step_u64) / sorts_u64).to_u32()
+        } else {
+            let cand: u64 = step.to_u64() + every.to_u64()
+            if cand < step_u64 { cand.to_u32() } else { steps }
+        }
+        batches.push((step, end))
+        step = end
+    }
+    SortBatchPlan {
+        sorts: sorts,
+        every: every,
+        batches: move batches,
+        trailing_layout_flip: done % 2u32 == 1u32,
+    }
+}
+
+@derive(Eq, Show)
+pub struct SnowStats {
+    pub frame: u32 = 0u32,
+    pub substeps: u32 = 0u32,
+    pub sorts: u32 = 0u32,
+    pub particles: u32 = 0u32,
+    pub active: u32 = 0u32,
+    pub blocks: u32 = 0u32,
+    pub active_blocks: u32 = 0u32,
+    pub grid_blocks: u32 = 0u32,
+    pub escaped: u32 = 0u32,
+    pub limited: u32 = 0u32,
+    pub max_speed: f32 = 0.0f32,
+    pub resident_particles: u32 = 0u32,
+    pub parked_particles: u64 = 0u64,
+    pub parked_tiles: u32 = 0u32,
+    pub vram_bytes: u64 = 0u64,
+    pub peak_vram_bytes: u64 = 0u64,
+    pub timings: Vec<(str, f64)> = Vec.new<(str, f64)>(),
+}
+
+pub fn SnowStats.default() -> SnowStats {
+    SnowStats {
+        frame: 0u32,
+        substeps: 0u32,
+        sorts: 0u32,
+        particles: 0u32,
+        active: 0u32,
+        blocks: 0u32,
+        active_blocks: 0u32,
+        grid_blocks: 0u32,
+        escaped: 0u32,
+        limited: 0u32,
+        max_speed: 0.0f32,
+        resident_particles: 0u32,
+        parked_particles: 0u64,
+        parked_tiles: 0u32,
+        vram_bytes: 0u64,
+        peak_vram_bytes: 0u64,
+        timings: Vec.new<(str, f64)>(),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CouplingStats {
+    pub pore_liquid_mass_kg: f64 = 0.0f64,
+    pub glaze_mass_kg: f64 = 0.0f64,
+    pub max_saturation: f32 = 0.0f32,
+    pub mean_wet_saturation: f32 = 0.0f32,
+    pub max_glaze_frac: f32 = 0.0f32,
+    pub wet_cells: u32 = 0u32,
+    pub glazed_cells: u32 = 0u32,
+    pub overlap_bytes: u64 = 0u64,
+}
+
+pub fn CouplingStats.default() -> CouplingStats {
+    CouplingStats {
+        pore_liquid_mass_kg: 0.0f64,
+        glaze_mass_kg: 0.0f64,
+        max_saturation: 0.0f32,
+        mean_wet_saturation: 0.0f32,
+        max_glaze_frac: 0.0f32,
+        wet_cells: 0u32,
+        glazed_cells: 0u32,
+        overlap_bytes: 0u64,
+    }
+}

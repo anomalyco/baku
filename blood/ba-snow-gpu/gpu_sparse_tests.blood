@@ -1,0 +1,2563 @@
+namespace ba_snow_gpu
+
+// GPU sparse-VRAM, porous coupling, and dirty-brick parity tests ported from
+// crates/ba-snow-gpu/tests/sparse_vram.rs and coupling.rs.
+
+// ---------------------------------------------------------------------------
+// Shared constants and helpers
+// ---------------------------------------------------------------------------
+
+priv const gspt_LNX: u32 = 16u32
+priv const gspt_LNY: u32 = 16u32
+priv const gspt_LNZ: u32 = 12u32
+priv const gspt_LDX: f32 = 0.025f32
+priv const gspt_CELLS: u64 = 3072u64
+priv const gspt_FACES: u64 = 3757u64
+
+@derive(Copy, Eq, std.Hash)
+priv struct gspt_GridKey {
+    priv x: i32
+    priv y: i32
+    priv z: i32
+}
+
+priv struct gspt_ParityDelta {
+    priv max_pos_m: f32
+    priv max_nrm_deg: f32
+    priv max_surf: f32
+    priv max_wet: f32
+    priv max_stain_a: f32
+    priv max_stain_rgb: f32
+    priv max_glaze: f32
+    priv unmatched: u64
+}
+
+priv struct gspt_ThermalOutcome {
+    priv removed: u64
+    priv melted_mass: f64
+    priv center_top: f32
+    priv max_wet: f32
+    priv max_stain: f32
+    priv stained_particles: u64
+    priv ever_woke: bool
+    priv peak_active: u32
+    priv pore_mass: f64
+    priv glaze_mass: f64
+    priv max_sat: f32
+    priv wet_cells: u32
+    priv overlap_bytes: u64
+    priv max_thermal_melt: f32
+    priv thermal_len: u64
+    priv mesh_positions: u64
+    priv mesh_stain_len: u64
+    priv mesh_glaze_len: u64
+    priv mesh_stained_verts: u64
+    priv mesh_max_red_ratio: f32
+}
+
+priv fn gspt_domain_min() -> [f32; 3] {
+    [-0.2f32, -0.2f32, 0.0f32]
+}
+
+priv fn gspt_domain_max() -> [f32; 3] {
+    [0.2f32, 0.2f32, 0.3f32]
+}
+
+priv fn gspt_ground() -> SnowCollider {
+    let shape: ColliderShape = ColliderShape.Plane {
+        normal: [0.0f32, 0.0f32, 1.0f32],
+        offset: 0.0f32,
+    }
+    let c = SnowCollider.new("ground", move shape)
+    c.grip(0.5f32, 0.0f32)
+}
+
+priv fn gspt_slab(min: [f32; 3], max: [f32; 3], spacing: f32) -> Vec<SnowParticle> {
+    let n0: u32 = std.f32.round((max[0] - min[0]) / spacing).to_u32()
+    let n1: u32 = std.f32.round((max[1] - min[1]) / spacing).to_u32()
+    let n2: u32 = std.f32.round((max[2] - min[2]) / spacing).to_u32()
+    let out: Vec<SnowParticle> = Vec.with_capacity<SnowParticle>(
+        n0.to_u64() * n1.to_u64() * n2.to_u64(),
+    )
+    let z: u32 = 0u32
+    while z < n2 {
+        let y: u32 = 0u32
+        while y < n1 {
+            let x: u32 = 0u32
+            while x < n0 {
+                let pos: [f32; 3] = [
+                    min[0] + (x.to_f32() + 0.5f32) * spacing,
+                    min[1] + (y.to_f32() + 0.5f32) * spacing,
+                    min[2] + (z.to_f32() + 0.5f32) * spacing,
+                ]
+                let p = SnowParticle.default()
+                p.position = pos
+                p.fill = 1.0f32
+                p.overburden = std.f32.max(max[2] - pos[2], 0.0f32)
+                out.push(move p)
+                x += 1u32
+            }
+            y += 1u32
+        }
+        z += 1u32
+    }
+    return out
+}
+
+priv fn gspt_bits_cmp(a: f32, b: f32) -> Ordering {
+    let ab: u32 = std.f32.to_bits(a)
+    let bb: u32 = std.f32.to_bits(b)
+    if ab < bb {
+        return std.Ordering.Less
+    }
+    if ab > bb {
+        return std.Ordering.Greater
+    }
+    return std.Ordering.Equal
+}
+
+priv fn gspt_particle_cmp(a: SnowParticle, b: SnowParticle) -> Ordering {
+    let c0: Ordering = gspt_bits_cmp(a.position[0], b.position[0])
+    if c0 != std.Ordering.Equal {
+        return c0
+    }
+    let c1: Ordering = gspt_bits_cmp(a.position[1], b.position[1])
+    if c1 != std.Ordering.Equal {
+        return c1
+    }
+    let c2: Ordering = gspt_bits_cmp(a.position[2], b.position[2])
+    if c2 != std.Ordering.Equal {
+        return c2
+    }
+    let c3: Ordering = gspt_bits_cmp(a.compaction, b.compaction)
+    if c3 != std.Ordering.Equal {
+        return c3
+    }
+    return gspt_bits_cmp(a.damage, b.damage)
+}
+
+priv fn gspt_key2(x: i32, y: i32) -> u64 {
+    return (x.to_u32().to_u64() << 32u64) | y.to_u32().to_u64()
+}
+
+priv fn gspt_edge_add(mut edges: Map<u64, i32>, a: u32, b: u32, delta: i32) {
+    let key: u64 = (a.to_u64() << 32u64) | b.to_u64()
+    let prev: i32 = edges.lookup(key) ?? 0i32
+    edges.insert(key, prev + delta)
+}
+
+priv fn gspt_unpaired_edges(indices: [u32]) -> u64 {
+    let edges: Map<u64, i32> = Map.with_capacity<u64, i32>(indices.len())
+    let tri_count: u64 = indices.len() / 3u64
+    let ti: u64 = 0u64
+    while ti < tri_count {
+        let t0: u32 = indices[ti * 3u64]
+        let t1: u32 = indices[ti * 3u64 + 1u64]
+        let t2: u32 = indices[ti * 3u64 + 2u64]
+        gspt_edge_add(mut edges, t0, t1, 1i32)
+        gspt_edge_add(mut edges, t1, t0, -1i32)
+        gspt_edge_add(mut edges, t1, t2, 1i32)
+        gspt_edge_add(mut edges, t2, t1, -1i32)
+        gspt_edge_add(mut edges, t2, t0, 1i32)
+        gspt_edge_add(mut edges, t0, t2, -1i32)
+        ti += 1u64
+    }
+    let keys: Vec<u64> = edges.keys_view().to_vec()
+    let unpaired: u64 = 0u64
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let n: i32 = edges.lookup(keys[ki]) ?? 0i32
+        if n != 0i32 {
+            unpaired += 1u64
+        }
+        ki += 1u64
+    }
+    return unpaired
+}
+
+priv fn gspt_surface_height_map(pts: [SnowParticle], bin: f32) -> Map<u64, f32> {
+    let map: Map<u64, f32> = Map.with_capacity<u64, f32>(pts.len())
+    let i: u64 = 0u64
+    while i < pts.len() {
+        let pos: [f32; 3] = pts[i].position
+        let kx: i32 = std.f32.floor(pos[0] / bin).to_i32()
+        let ky: i32 = std.f32.floor(pos[1] / bin).to_i32()
+        let key: u64 = gspt_key2(kx, ky)
+        if map.lookup(key) is .Some(prev) {
+            map.insert(key, std.f32.max(prev, pos[2]))
+        } else {
+            map.insert(key, pos[2])
+        }
+        i += 1u64
+    }
+    return map
+}
+
+priv fn gspt_positions_of(pts: [SnowParticle]) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(pts.len())
+    let i: u64 = 0u64
+    while i < pts.len() {
+        out.push(pts[i].position)
+        i += 1u64
+    }
+    return out
+}
+
+priv fn gspt_nearest_point_errors(a: [[f32; 3]], b: [[f32; 3]], bin: f32) -> (f32, f64) {
+    let grid: Map<gspt_GridKey, Vec<u64>> =
+        Map.with_capacity<gspt_GridKey, Vec<u64>>(b.len())
+    let bi: u64 = 0u64
+    while bi < b.len() {
+        let q: [f32; 3] = b[bi]
+        let key: gspt_GridKey = gspt_GridKey {
+            x: std.f32.floor(q[0] / bin).to_i32(),
+            y: std.f32.floor(q[1] / bin).to_i32(),
+            z: std.f32.floor(q[2] / bin).to_i32(),
+        }
+        let bucket: Vec<u64> = grid.remove(key) ?? Vec.new<u64>()
+        bucket.push(bi)
+        grid.insert(key, move bucket)
+        bi += 1u64
+    }
+    let max_d: f32 = 0.0f32
+    let sum_sq: f64 = 0.0f64
+    let ai: u64 = 0u64
+    while ai < a.len() {
+        let p: [f32; 3] = a[ai]
+        let k: gspt_GridKey = gspt_GridKey {
+            x: std.f32.floor(p[0] / bin).to_i32(),
+            y: std.f32.floor(p[1] / bin).to_i32(),
+            z: std.f32.floor(p[2] / bin).to_i32(),
+        }
+        let best_sq: f32 = std.f32.MAX
+        let dz: i32 = -1i32
+        while dz <= 1i32 {
+            let dy: i32 = -1i32
+            while dy <= 1i32 {
+                let dx: i32 = -1i32
+                while dx <= 1i32 {
+                    let nk: gspt_GridKey = gspt_GridKey {
+                        x: k.x + dx,
+                        y: k.y + dy,
+                        z: k.z + dz,
+                    }
+                    if grid.get_view(nk) is .Some(bucket) {
+                        let li: u64 = 0u64
+                        while li < bucket.len() {
+                            let j: u64 = bucket[li]
+                            let q: [f32; 3] = b[j]
+                            let ex: f32 = p[0] - q[0]
+                            let ey: f32 = p[1] - q[1]
+                            let ez: f32 = p[2] - q[2]
+                            let d2: f32 = ex * ex + ey * ey + ez * ez
+                            if d2 < best_sq {
+                                best_sq = d2
+                            }
+                            li += 1u64
+                        }
+                    }
+                    dx += 1i32
+                }
+                dy += 1i32
+            }
+            dz += 1i32
+        }
+        let d: f32 = std.f32.sqrt(best_sq)
+        max_d = std.f32.max(max_d, d)
+        sum_sq += best_sq.to_f64()
+        ai += 1u64
+    }
+    let denom: f64 = std.num.max(a.len(), 1u64).to_f64()
+    return (max_d, std.f64.sqrt(sum_sq / denom))
+}
+
+// ---------------------------------------------------------------------------
+// Coupling metadata and liquid buffer builders
+// ---------------------------------------------------------------------------
+
+priv fn gspt_base_config(density: f32) -> SnowConfig {
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = gspt_LDX
+    cfg.fps = 24.0f32
+    cfg.min = [-0.22f32, -0.22f32, -0.05f32]
+    cfg.max = [0.22f32, 0.22f32, 0.35f32]
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(1u64)
+    cols.push(gspt_ground())
+    cfg.colliders = move cols
+    let mat: SnowMaterial = SnowMaterial.packed()
+    mat.density = density
+    let mats: Vec<SnowMaterial> = Vec.with_capacity<SnowMaterial>(1u64)
+    mats.push(move mat)
+    cfg.materials = move mats
+    return cfg
+}
+
+priv fn gspt_pad_points() -> Vec<SnowParticle> {
+    return gspt_slab(
+        [-0.16f32, -0.16f32, 0.0f32],
+        [0.16f32, 0.16f32, 0.14f32],
+        gspt_LDX * 0.5f32,
+    )
+}
+
+priv fn gspt_dyn_meta() -> DynamicSolidMeta {
+    let m: DynamicSolidMeta = DynamicSolidMeta.default()
+    m.dims = [gspt_LNX, gspt_LNY, gspt_LNZ]
+    m.domain_min = gspt_domain_min()
+    m.domain_max = gspt_domain_max()
+    m.dx = gspt_LDX
+    m.rest_density = 1000.0f32
+    m.viscosity = 0.001f32
+    m.preset = LiquidPreset.ArterialBlood
+    m.overlap_min = [0u32, 0u32, 0u32]
+    m.overlap_size = [gspt_LNX, gspt_LNY, gspt_LNZ]
+    return m
+}
+
+priv fn gspt_liq_meta(
+    particle_count: u32,
+    has_impact: bool,
+    has_infil_mass: bool,
+    has_infil_heat: bool,
+) -> LiquidCouplingMeta {
+    let m: LiquidCouplingMeta = LiquidCouplingMeta.default()
+    m.dims = [gspt_LNX, gspt_LNY, gspt_LNZ]
+    m.face_dims = [gspt_LNX + 1u32, gspt_LNY + 1u32, gspt_LNZ + 1u32]
+    m.overlap_min = [0u32, 0u32, 0u32]
+    m.overlap_size = [gspt_LNX, gspt_LNY, gspt_LNZ]
+    m.domain_min = gspt_domain_min()
+    m.domain_max = gspt_domain_max()
+    m.dx = gspt_LDX
+    m.rest_density = 1000.0f32
+    m.viscosity = 0.001f32
+    m.preset = LiquidPreset.ArterialBlood
+    m.frame_dt = 1.0f32 / 24.0f32
+    m.particle_count = particle_count
+    m.has_impact_accum = has_impact
+    m.has_infil_mass = has_infil_mass
+    m.has_infil_heat = has_infil_heat
+    return m
+}
+
+priv fn gspt_cell_index(x: u32, y: u32, z: u32) -> u64 {
+    return x.to_u64() + y.to_u64() * 16u64 + z.to_u64() * 16u64 * 16u64
+}
+
+priv fn gspt_face_index(x: u32, y: u32, z: u32) -> u64 {
+    return x.to_u64() + y.to_u64() * 17u64 + z.to_u64() * 17u64 * 17u64
+}
+
+priv fn gspt_grid_vel_words(
+    occ: f32,
+    vel: [f32; 3],
+    x0: u32,
+    x1: u32,
+    y0: u32,
+    y1: u32,
+    z0: u32,
+    z1: u32,
+) -> Vec<u32> {
+    let words: Vec<u32> = Vec.filled<u32>(gspt_FACES * 4u64, 0u32)
+    let z: u32 = z0
+    while z < z1 {
+        let y: u32 = y0
+        while y < y1 {
+            let x: u32 = x0
+            while x < x1 {
+                let idx: u64 = gspt_face_index(x, y, z) * 4u64
+                words[idx] = std.f32.to_bits(vel[0])
+                words[idx + 1u64] = std.f32.to_bits(vel[1])
+                words[idx + 2u64] = std.f32.to_bits(vel[2])
+                words[idx + 3u64] = std.f32.to_bits(occ)
+                x += 1u32
+            }
+            y += 1u32
+        }
+        z += 1u32
+    }
+    return words
+}
+
+priv fn gspt_impact_words(
+    occ: f32,
+    vel: [f32; 3],
+    x0: u32,
+    x1: u32,
+    y0: u32,
+    y1: u32,
+    z0: u32,
+    z1: u32,
+) -> Vec<u32> {
+    let words: Vec<u32> = Vec.filled<u32>(gspt_CELLS * 4u64, 0u32)
+    let z: u32 = z0
+    while z < z1 {
+        let y: u32 = y0
+        while y < y1 {
+            let x: u32 = x0
+            while x < x1 {
+                let idx: u64 = gspt_cell_index(x, y, z) * 4u64
+                words[idx] = std.f32.to_bits(vel[0] * occ)
+                words[idx + 1u64] = std.f32.to_bits(vel[1] * occ)
+                words[idx + 2u64] = std.f32.to_bits(vel[2] * occ)
+                words[idx + 3u64] = std.f32.to_bits(occ)
+                x += 1u32
+            }
+            y += 1u32
+        }
+        z += 1u32
+    }
+    return words
+}
+
+priv fn gspt_obs_sdf_words() -> Vec<u32> {
+    let words: Vec<u32> = Vec.filled<u32>(gspt_CELLS * 4u64, 0u32)
+    let i: u64 = 0u64
+    while i < gspt_CELLS {
+        let idx: u64 = i * 4u64
+        words[idx] = 0u32
+        words[idx + 1u64] = 0u32
+        words[idx + 2u64] = std.f32.to_bits(1.0f32)
+        words[idx + 3u64] = std.f32.to_bits(1.0e6f32)
+        i += 1u64
+    }
+    return words
+}
+
+priv fn gspt_mass_q(mass_kg: f32) -> u32 {
+    let cell_mass: f32 = 1000.0f32 * gspt_LDX * gspt_LDX * gspt_LDX
+    let mass_unit: f32 = cell_mass * 1.0e-6f32
+    return std.f32.round(mass_kg / mass_unit).to_u32()
+}
+
+priv fn gspt_infil_mass_words(
+    mass_kg: f32,
+    x0: u32,
+    x1: u32,
+    y0: u32,
+    y1: u32,
+    z0: u32,
+    z1: u32,
+) -> Vec<u32> {
+    let mq: u32 = gspt_mass_q(mass_kg)
+    let words: Vec<u32> = Vec.filled<u32>(gspt_CELLS, 0u32)
+    let z: u32 = z0
+    while z < z1 {
+        let y: u32 = y0
+        while y < y1 {
+            let x: u32 = x0
+            while x < x1 {
+                words[gspt_cell_index(x, y, z)] = mq
+                x += 1u32
+            }
+            y += 1u32
+        }
+        z += 1u32
+    }
+    return words
+}
+
+priv fn gspt_infil_heat_words(
+    mass_kg: f32,
+    temp_c: f32,
+    x0: u32,
+    x1: u32,
+    y0: u32,
+    y1: u32,
+    z0: u32,
+    z1: u32,
+) -> Vec<u32> {
+    let mq: u32 = gspt_mass_q(mass_kg)
+    let heat_f: f32 = mq.to_f32() * 0.01f32 * temp_c
+    let heat_q: i32 = std.f32.round(heat_f).to_i32()
+    let bits: u32 = heat_q.to_u32()
+    let words: Vec<u32> = Vec.filled<u32>(gspt_CELLS, 0u32)
+    let z: u32 = z0
+    while z < z1 {
+        let y: u32 = y0
+        while y < y1 {
+            let x: u32 = x0
+            while x < x1 {
+                words[gspt_cell_index(x, y, z)] = bits
+                x += 1u32
+            }
+            y += 1u32
+        }
+        z += 1u32
+    }
+    return words
+}
+
+priv fn gspt_liquid_particles_bytes(
+    total: u32,
+    active: u32,
+    temp_c: f32,
+    particle_mass_kg: f32,
+    x0: u32,
+    y0: u32,
+    z0: u32,
+    cols: u32,
+) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total.to_u64() * 80u64)
+    let dmin: [f32; 3] = gspt_domain_min()
+    let i: u32 = 0u32
+    while i < total {
+        let p = GpuLiquidParticle.default()
+        if i < active {
+            let cx: u32 = x0 + (i % cols)
+            let cy: u32 = y0 + ((i / cols) % cols)
+            let cz: u32 = z0
+            p.pos_mass = [
+                dmin[0] + (cx.to_f32() + 0.5f32) * gspt_LDX,
+                dmin[1] + (cy.to_f32() + 0.5f32) * gspt_LDX,
+                dmin[2] + (cz.to_f32() + 0.5f32) * gspt_LDX,
+                particle_mass_kg,
+            ]
+            p.vel_vol = [0.0f32, 0.0f32, -1.8f32, particle_mass_kg * 0.001f32]
+            p.c1_age = [0.0f32, 0.0f32, 0.0f32, 0.001f32]
+            let fl: u32 = GpuLiquidParticle.encode_temp_flags(1u32, temp_c)
+            p.c2_flags = [0.0f32, 0.0f32, 0.0f32, std.f32.from_bits(fl)]
+        }
+        p.pack_into(mut b)
+        i += 1u32
+    }
+    return std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn gspt_set_infil_pool(
+    mut pool: GpuBufPool,
+    mass_kg: f32,
+    temp_c: f32,
+    x0: u32,
+    x1: u32,
+    y0: u32,
+    y1: u32,
+    z0: u32,
+    z1: u32,
+) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let im = gspt_infil_mass_words(mass_kg, x0, x1, y0, y1, z0, z1)
+    pool.write_words(LIQ_BUF_INFIL_MASS, 0u64, im.view_of())?
+    let ih = gspt_infil_heat_words(mass_kg, temp_c, x0, x1, y0, y1, z0, z1)
+    pool.write_words(LIQ_BUF_INFIL_HEAT, 0u64, ih.view_of())?
+}
+
+priv fn gspt_configure_liquid_pool(
+    mut pool: GpuBufPool,
+    active: u32,
+    inactive: u32,
+    temp_c: f32,
+    particle_mass_kg: f32,
+    infil_mass_kg: f32,
+    occ: f32,
+    vel: [f32; 3],
+    x0: u32,
+    x1: u32,
+    y0: u32,
+    y1: u32,
+    z0: u32,
+    z1: u32,
+) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let gv = gspt_grid_vel_words(occ, vel, x0, x1, y0, y1, z0, z1)
+    pool.write_words(LIQ_BUF_GRID_VEL, 0u64, gv.view_of())?
+    let obs = gspt_obs_sdf_words()
+    pool.write_words(LIQ_BUF_OBS_SDF, 0u64, obs.view_of())?
+    let pb = gspt_liquid_particles_bytes(
+        active + inactive,
+        active,
+        temp_c,
+        particle_mass_kg,
+        x0,
+        y0,
+        z0,
+        4u32,
+    )
+    pool.write(LIQ_BUF_PARTICLES, 0u64, pb.view_of())?
+    let ia = gspt_impact_words(occ, vel, x0, x1, y0, y1, z0, z1)
+    pool.write_words(LIQ_BUF_IMPACT_ACCUM, 0u64, ia.view_of())?
+    gspt_set_infil_pool(mut pool, infil_mass_kg, temp_c, x0, x1, y0, y1, z0, z1)?
+}
+
+priv fn gspt_pool_set_new(
+    mut pool: GpuBufPool,
+    slot: u32,
+    kind: str,
+    bytes: u64,
+) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let b = gpu_create_storage(kind, bytes, gpu_usage_empty())?
+    pool.set(slot, move b)
+}
+
+priv fn gspt_dyn_pool_new() -> GpuBufPool needs { graphics.gpu.Gpu } fails { SnowError } {
+    let pool = GpuBufPool.new(DYN_BUF_COUNT)
+    errdefer GpuBufPool.destroy(move pool)
+    gspt_pool_set_new(mut pool, DYN_BUF_OBS_SDF, "gspt dyn obs sdf", gspt_CELLS * 16u64)?
+    gspt_pool_set_new(mut pool, DYN_BUF_OBS_VEL, "gspt dyn obs vel", gspt_CELLS * 16u64)?
+    gspt_pool_set_new(mut pool, DYN_BUF_POROSITY, "gspt dyn porosity", gspt_CELLS * 4u64)?
+    gspt_pool_set_new(mut pool, DYN_BUF_INFIL_CAP, "gspt dyn infil cap", gspt_CELLS * 4u64)?
+    return move pool
+}
+
+priv fn gspt_liq_pool_new(particle_cap: u32) -> GpuBufPool needs { graphics.gpu.Gpu } fails { SnowError } {
+    let pool = GpuBufPool.new(LIQ_BUF_COUNT)
+    errdefer GpuBufPool.destroy(move pool)
+    gspt_pool_set_new(mut pool, LIQ_BUF_GRID_VEL, "gspt liq grid vel", gspt_FACES * 16u64)?
+    gspt_pool_set_new(mut pool, LIQ_BUF_GRID_VEL_PREV, "gspt liq grid vel prev", gspt_FACES * 16u64)?
+    gspt_pool_set_new(mut pool, LIQ_BUF_OBS_SDF, "gspt liq obs sdf", gspt_CELLS * 16u64)?
+    gspt_pool_set_new(mut pool, LIQ_BUF_PARTICLES, "gspt liq particles", particle_cap.to_u64() * 80u64)?
+    gspt_pool_set_new(mut pool, LIQ_BUF_IMPACT_ACCUM, "gspt liq impact", gspt_CELLS * 16u64)?
+    gspt_pool_set_new(mut pool, LIQ_BUF_INFIL_MASS, "gspt liq infil mass", gspt_CELLS * 4u64)?
+    gspt_pool_set_new(mut pool, LIQ_BUF_INFIL_HEAT, "gspt liq infil heat", gspt_CELLS * 4u64)?
+    return move pool
+}
+
+priv fn gspt_pool_read(
+    pool: GpuBufPool,
+    slot: u32,
+    len: u64,
+) -> Vec<u8> needs { graphics.gpu.Gpu } fails { SnowError } {
+    let pos: u64 = pool.pos(slot)
+    if pos == GPU_NO_SLOT {
+        fail err_gpu("gspt pool slot not allocated")
+    }
+    let raw: Vec<u8> = gpu_read_bytes(pool.entries.view_linear()[pos].buf, 0u64, len)?
+    return raw
+}
+
+priv fn gspt_ext_buf_words(
+    kind: str,
+    bytes: u64,
+    words: [u32],
+) -> graphics.gpu.Buffer needs { graphics.gpu.Gpu } fails { SnowError } {
+    let b = gpu_create_storage(kind, bytes, gpu_usage_empty())?
+    {
+        errdefer graphics.gpu.Gpu.destroy_buffer(move b)
+        gpu_write_words(mut b, 0u64, words)?
+    }
+    return move b
+}
+
+priv fn gspt_ext_buf_bytes(
+    kind: str,
+    bytes: u64,
+    data: [u8],
+) -> graphics.gpu.Buffer needs { graphics.gpu.Gpu } fails { SnowError } {
+    let b = gpu_create_storage(kind, bytes, gpu_usage_empty())?
+    {
+        errdefer graphics.gpu.Gpu.destroy_buffer(move b)
+        gpu_write_chunked(mut b, 0u64, data)?
+    }
+    return move b
+}
+
+priv fn gspt_free_bufs(move bufs: Vec<graphics.gpu.Buffer>) needs { graphics.gpu.Gpu } {
+    bufs.drain_with { move b => graphics.gpu.Gpu.destroy_buffer(move b) }
+}
+
+priv fn gspt_parity_default() -> gspt_ParityDelta {
+    gspt_ParityDelta {
+        max_pos_m: 0.0f32,
+        max_nrm_deg: 0.0f32,
+        max_surf: 0.0f32,
+        max_wet: 0.0f32,
+        max_stain_a: 0.0f32,
+        max_stain_rgb: 0.0f32,
+        max_glaze: 0.0f32,
+        unmatched: 0u64,
+    }
+}
+
+priv fn gspt_compare_meshes_spatial(inc: SnowMesh, full: SnowMesh, cell: f32) -> gspt_ParityDelta {
+    assert inc.positions.len() == full.positions.len()
+    assert inc.indices.len() == full.indices.len()
+    assert inc.stain.len() == full.stain.len()
+    assert inc.glaze.len() == full.glaze.len()
+    assert inc.normals.len() == full.normals.len()
+    assert inc.surface.len() == full.surface.len()
+    let bin: f32 = cell * 0.5f32
+    let grid: Map<gspt_GridKey, Vec<u64>> =
+        Map.with_capacity<gspt_GridKey, Vec<u64>>(full.positions.len())
+    let fi: u64 = 0u64
+    while fi < full.positions.len() {
+        let p: [f32; 3] = full.positions[fi]
+        let key: gspt_GridKey = gspt_GridKey {
+            x: std.f32.floor(p[0] / bin).to_i32(),
+            y: std.f32.floor(p[1] / bin).to_i32(),
+            z: std.f32.floor(p[2] / bin).to_i32(),
+        }
+        let bucket: Vec<u64> = grid.remove(key) ?? Vec.new<u64>()
+        bucket.push(fi)
+        grid.insert(key, move bucket)
+        fi += 1u64
+    }
+    let out: gspt_ParityDelta = gspt_parity_default()
+    let ii: u64 = 0u64
+    while ii < inc.positions.len() {
+        let p: [f32; 3] = inc.positions[ii]
+        let k: gspt_GridKey = gspt_GridKey {
+            x: std.f32.floor(p[0] / bin).to_i32(),
+            y: std.f32.floor(p[1] / bin).to_i32(),
+            z: std.f32.floor(p[2] / bin).to_i32(),
+        }
+        let best_j: u64 = std.u64.MAX
+        let best_d2: f32 = std.f32.MAX
+        let dz: i32 = -1i32
+        while dz <= 1i32 {
+            let dy: i32 = -1i32
+            while dy <= 1i32 {
+                let dx: i32 = -1i32
+                while dx <= 1i32 {
+                    let nk: gspt_GridKey = gspt_GridKey {
+                        x: k.x + dx,
+                        y: k.y + dy,
+                        z: k.z + dz,
+                    }
+                    if grid.get_view(nk) is .Some(bucket) {
+                        let li: u64 = 0u64
+                        while li < bucket.len() {
+                            let j: u64 = bucket[li]
+                            let q: [f32; 3] = full.positions[j]
+                            let ex: f32 = p[0] - q[0]
+                            let ey: f32 = p[1] - q[1]
+                            let ez: f32 = p[2] - q[2]
+                            let d2: f32 = ex * ex + ey * ey + ez * ez
+                            if d2 < best_d2 {
+                                best_d2 = d2
+                                best_j = j
+                            }
+                            li += 1u64
+                        }
+                    }
+                    dx += 1i32
+                }
+                dy += 1i32
+            }
+            dz += 1i32
+        }
+        if best_j == std.u64.MAX {
+            out.unmatched += 1u64
+        } else {
+            out.max_pos_m = std.f32.max(out.max_pos_m, std.f32.sqrt(best_d2))
+            let ni: [f32; 3] = inc.normals[ii]
+            let nf: [f32; 3] = full.normals[best_j]
+            let raw_dot: f32 = ni[0] * nf[0] + ni[1] * nf[1] + ni[2] * nf[2]
+            let dot: f32 = std.f32.clamp(raw_dot, -1.0f32, 1.0f32)
+            out.max_nrm_deg = std.f32.max(out.max_nrm_deg, f32_to_degrees(std.f32.acos(dot)))
+            let sc: u64 = 0u64
+            while sc < 4u64 {
+                let e: f32 = std.f32.abs(inc.surface[ii][sc] - full.surface[best_j][sc])
+                if sc == 2u64 {
+                    out.max_wet = std.f32.max(out.max_wet, e)
+                } else {
+                    out.max_surf = std.f32.max(out.max_surf, e)
+                }
+                sc += 1u64
+            }
+            if inc.stain.len() > 0u64 {
+                let si: [f32; 4] = inc.stain[ii]
+                let sf: [f32; 4] = full.stain[best_j]
+                out.max_stain_a = std.f32.max(out.max_stain_a, std.f32.abs(si[3] - sf[3]))
+                if si[3] >= 1e-3f32 && sf[3] >= 1e-3f32 {
+                    let sc2: u64 = 0u64
+                    while sc2 < 3u64 {
+                        out.max_stain_rgb = std.f32.max(
+                            out.max_stain_rgb,
+                            std.f32.abs(si[sc2] - sf[sc2]),
+                        )
+                        sc2 += 1u64
+                    }
+                }
+            }
+            if inc.glaze.len() > 0u64 {
+                out.max_glaze = std.f32.max(
+                    out.max_glaze,
+                    std.f32.abs(inc.glaze[ii] - full.glaze[best_j]),
+                )
+            }
+        }
+        ii += 1u64
+    }
+    return out
+}
+
+priv fn gspt_assert_parity_ok(d: gspt_ParityDelta) {
+    assert d.unmatched == 0u64
+    assert d.max_pos_m < 1e-4f32
+    assert d.max_nrm_deg < 0.5f32
+    assert d.max_surf < 1e-3f32
+    assert d.max_wet < 1e-3f32
+    assert d.max_stain_a < 1e-3f32
+    assert d.max_stain_rgb < 1e-3f32
+    assert d.max_glaze < 1e-3f32
+}
+
+// ---------------------------------------------------------------------------
+// sparse_vram.rs 1: paged sleeping tiles match resident and stitch watertight
+// ---------------------------------------------------------------------------
+
+priv fn gspt_paged_cfg(tile_vram_target: u64) -> SnowConfig {
+    let r: f32 = 0.18f32
+    let x0: f32 = -0.55f32
+    let x1: f32 = 0.55f32
+    let frames: u32 = 20u32
+    let lie: [f32; 4] = quat_from_axis_angle([1.0f32, 0.0f32, 0.0f32], std.f32.PI / 2.0f32)
+    let keys: Vec<ColliderKeyframe> = Vec.with_capacity<ColliderKeyframe>(frames.to_u64() + 1u64)
+    let f: u32 = 0u32
+    while f <= frames {
+        let x: f32 = x0 + (x1 - x0) * f.to_f32() / frames.to_f32()
+        let qy: [f32; 4] = quat_from_axis_angle([0.0f32, 1.0f32, 0.0f32], (x - x0) / r)
+        keys.push(ColliderKeyframe {
+            frame: f.to_i32(),
+            translation: [x, 0.0f32, r + 0.04f32],
+            rotation: quat_mul(qy, lie),
+        })
+        f += 1u32
+    }
+    let wheel_shape: ColliderShape = ColliderShape.Cylinder {
+        center: [0.0f32, 0.0f32, 0.0f32],
+        radius: r,
+        half_height: 0.06f32,
+    }
+    let wheel0: SnowCollider = SnowCollider.new("wheel", move wheel_shape)
+    let wheel1: SnowCollider = wheel0.keys(move keys)
+    let wheel: SnowCollider = wheel1.grip(0.4f32, 0.0f32)
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(2u64)
+    cols.push(gspt_ground())
+    cols.push(move wheel)
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = 0.015f32
+    cfg.min = [-1.15f32, -0.35f32, -0.05f32]
+    cfg.max = [1.15f32, 0.35f32, 0.55f32]
+    cfg.colliders = move cols
+    cfg.rest_frames = 3u32
+    cfg.tile_vram_target = tile_vram_target
+    return cfg
+}
+
+priv fn gspt_paged_sleeping_tiles_match_resident_and_stitch_watertight_mesh() -> () needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { SnowError } {
+    let cell: f32 = 0.015f32
+    let frames: u32 = 20u32
+    let points: Vec<SnowParticle> = gspt_slab(
+        [-1.0f32, -0.24f32, 0.0f32],
+        [1.0f32, 0.24f32, 0.12f32],
+        cell * 0.5f32,
+    )
+    let cfg_res: SnowConfig = gspt_paged_cfg(std.u64.MAX)
+    let resident = SnowSolver.new(move cfg_res)?
+    defer resident.destroy()
+    resident.add(points.view_of(), true)?
+    let cfg_pag: SnowConfig = gspt_paged_cfg(1u64)
+    let paged = SnowSolver.new(move cfg_pag)?
+    defer paged.destroy()
+    paged.add(points.view_of(), true)?
+    assert paged.vram_stats().parked_tiles > 0u32
+
+    let saw_parked_mid: u32 = 0u32
+    let mid_checked: bool = false
+    let mid_ok: bool = true
+    let f: u32 = 0u32
+    while f < frames + 8u32 {
+        let sr: SnowStats = resident.step_frame()?
+        let sp: SnowStats = paged.step_frame()?
+        assert sp.particles == sr.particles
+        saw_parked_mid = std.num.max(saw_parked_mid, sp.parked_tiles)
+        if f == frames / 2u32 {
+            let mr: SnowMesh = resident.mesh()?
+            let mp: SnowMesh = paged.mesh()?
+            mid_checked = true
+            if gspt_unpaired_edges(mp.indices.view_of()) != 0u64 {
+                mid_ok = false
+            }
+            if mp.positions.len() != mr.positions.len() {
+                mid_ok = false
+            }
+            if mp.indices.len() != mr.indices.len() {
+                mid_ok = false
+            }
+        }
+        f += 1u32
+    }
+    assert mid_checked
+    assert mid_ok
+    assert saw_parked_mid > 0u32
+
+    let pr: Vec<SnowParticle> = resident.read_particles()?
+    let pp: Vec<SnowParticle> = paged.read_particles()?
+    pr.sort_by { a, b => gspt_particle_cmp(a, b) }
+    pp.sort_by { a, b => gspt_particle_cmp(a, b) }
+    assert pr.len() == pp.len()
+    let max_pos_err: f32 = 0.0f32
+    let max_comp_err: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < pr.len() {
+        let a: SnowParticle = pr[i]
+        let b: SnowParticle = pp[i]
+        let k: u64 = 0u64
+        while k < 3u64 {
+            max_pos_err = std.f32.max(max_pos_err, std.f32.abs(a.position[k] - b.position[k]))
+            k += 1u64
+        }
+        max_comp_err = std.f32.max(max_comp_err, std.f32.abs(a.compaction - b.compaction))
+        i += 1u64
+    }
+    let mr: SnowMesh = resident.mesh()?
+    let mp: SnowMesh = paged.mesh()?
+    let final_unpaired: u64 = gspt_unpaired_edges(mp.indices.view_of())
+    assert final_unpaired == 0u64
+    assert mp.positions.len() == mr.positions.len()
+    assert mp.indices.len() == mr.indices.len()
+    let errors = gspt_nearest_point_errors(mr.positions.view_of(), mp.positions.view_of(), cell)
+    let max_mesh_err: f32 = errors.0
+    std.sys.Stdio.eprintln(
+        "paged vs resident: max_pos_err=$max_pos_err max_comp_err=$max_comp_err max_mesh_err=$max_mesh_err max_parked_tiles=$saw_parked_mid",
+    )
+    assert max_pos_err < 1e-6f32
+    assert max_comp_err < 1e-6f32
+    assert max_mesh_err < 1e-6f32
+}
+
+@tag("gpu")
+test "paged_sleeping_tiles_match_resident_and_stitch_watertight_mesh" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gspt_paged_sleeping_tiles_match_resident_and_stitch_watertight_mesh()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [paged_sleeping_tiles_match_resident_and_stitch_watertight_mesh]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("paged_sleeping_tiles_match_resident_and_stitch_watertight_mesh", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gspt_paged_sleeping_tiles_match_resident_and_stitch_watertight_mesh()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [paged_sleeping_tiles_match_resident_and_stitch_watertight_mesh]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("paged_sleeping_tiles_match_resident_and_stitch_watertight_mesh", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// sparse_vram.rs 2: active tile sleeping matches full domain on impact
+// ---------------------------------------------------------------------------
+
+priv fn gspt_stamp_collider() -> SnowCollider {
+    let keys: Vec<ColliderKeyframe> = Vec.with_capacity<ColliderKeyframe>(3u64)
+    keys.push(ColliderKeyframe {
+        frame: 0i32,
+        translation: [0.0f32, 0.0f32, 0.122f32],
+        rotation: quat_identity(),
+    })
+    keys.push(ColliderKeyframe {
+        frame: 12i32,
+        translation: [0.0f32, 0.0f32, 0.098f32],
+        rotation: quat_identity(),
+    })
+    keys.push(ColliderKeyframe {
+        frame: 16i32,
+        translation: [0.0f32, 0.0f32, 0.098f32],
+        rotation: quat_identity(),
+    })
+    let shape: ColliderShape = ColliderShape.Box {
+        center: [0.0f32, 0.0f32, 0.04f32],
+        half_extents: [0.05f32, 0.05f32, 0.04f32],
+    }
+    let c0: SnowCollider = SnowCollider.new("stamp", move shape)
+    let c1: SnowCollider = c0.keys(move keys)
+    c1.grip(0.4f32, 0.0f32)
+}
+
+priv fn gspt_active_cfg(active_tiles: bool, tile_vram_target: u64, fps: f32) -> SnowConfig {
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(2u64)
+    cols.push(gspt_ground())
+    cols.push(gspt_stamp_collider())
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = 0.015f32
+    cfg.fps = fps
+    cfg.min = [-1.9f32, -0.35f32, -0.05f32]
+    cfg.max = [1.9f32, 0.35f32, 0.45f32]
+    cfg.gravity = [0.0f32, 0.0f32, 0.0f32]
+    cfg.colliders = move cols
+    cfg.rest_speed = 1.0e-6f32
+    cfg.rest_frames = 16u32
+    cfg.active_tiles = active_tiles
+    cfg.tile_vram_target = tile_vram_target
+    return cfg
+}
+
+priv fn gspt_active_tile_sleeping_matches_full_domain_on_impact() -> () needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { SnowError } {
+    let cell: f32 = 0.015f32
+    let fps: f32 = 480.0f32
+    let points: Vec<SnowParticle> = gspt_slab(
+        [-1.8f32, -0.24f32, 0.0f32],
+        [1.8f32, 0.24f32, 0.12f32],
+        cell * 0.5f32,
+    )
+    let cfg_full: SnowConfig = gspt_active_cfg(false, std.u64.MAX, fps)
+    let full = SnowSolver.new(move cfg_full)?
+    defer full.destroy()
+    full.add(points.view_of(), true)?
+    let f0: u32 = 0u32
+    while f0 < 8u32 {
+        full.step_frame()?
+        f0 += 1u32
+    }
+    let cfg_sparse: SnowConfig = gspt_active_cfg(true, 1u64, fps)
+    let sparse = SnowSolver.new(move cfg_sparse)?
+    defer sparse.destroy()
+    sparse.add(points.view_of(), true)?
+    let peak_active_ratio: f64 = 0.0f64
+    let f1: u32 = 0u32
+    while f1 < 8u32 {
+        let st: SnowStats = sparse.step_frame()?
+        let denom: f64 = std.num.max(st.blocks, 1u32).to_f64()
+        peak_active_ratio = std.f64.max(
+            peak_active_ratio,
+            st.active_blocks.to_f64() / denom,
+        )
+        f1 += 1u32
+    }
+    let pf: Vec<SnowParticle> = full.read_particles()?
+    let ps: Vec<SnowParticle> = sparse.read_particles()?
+    assert pf.len() == ps.len()
+    let center_top: f32 = 0.0f32
+    let ci: u64 = 0u64
+    while ci < ps.len() {
+        let pos: [f32; 3] = ps[ci].position
+        if std.f32.abs(pos[0]) < 0.03f32 && std.f32.abs(pos[1]) < 0.03f32 {
+            center_top = std.f32.max(center_top, pos[2])
+        }
+        ci += 1u64
+    }
+    assert center_top < 0.112f32
+    let hf: Map<u64, f32> = gspt_surface_height_map(pf.view_of(), cell)
+    let hs: Map<u64, f32> = gspt_surface_height_map(ps.view_of(), cell)
+    let max_h_err: f32 = 0.0f32
+    let mean_sum: f64 = 0.0f64
+    let count: u64 = 0u64
+    let keys: Vec<u64> = hf.keys_view().to_vec()
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let key: u64 = keys[ki]
+        if hs.lookup(key) is .Some(zs) {
+            let zf: f32 = hf.lookup(key) ?? 0.0f32
+            let d: f32 = std.f32.abs(zf - zs)
+            max_h_err = std.f32.max(max_h_err, d)
+            mean_sum += d.to_f64()
+            count += 1u64
+        }
+        ki += 1u64
+    }
+    let mean_h_err: f64 = mean_sum / std.num.max(count, 1u64).to_f64()
+    let apf: Vec<[f32; 3]> = gspt_positions_of(pf.view_of())
+    let aps: Vec<[f32; 3]> = gspt_positions_of(ps.view_of())
+    let perr = gspt_nearest_point_errors(apf.view_of(), aps.view_of(), cell)
+    let max_p_err: f32 = perr.0
+    let rms_p_err: f64 = perr.1
+    std.sys.Stdio.eprintln(
+        "active-tile vs full-domain: center_top=$center_top max_h_err=$max_h_err mean_h_err=$mean_h_err max_p_err=$max_p_err rms_p_err=$rms_p_err peak_active_ratio=$peak_active_ratio",
+    )
+    assert peak_active_ratio < 0.5f64
+    assert max_h_err < 1e-4f32
+    assert max_p_err < 1e-4f32
+}
+
+@tag("gpu")
+test "active_tile_sleeping_matches_full_domain_on_impact" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gspt_active_tile_sleeping_matches_full_domain_on_impact()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [active_tile_sleeping_matches_full_domain_on_impact]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("active_tile_sleeping_matches_full_domain_on_impact", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gspt_active_tile_sleeping_matches_full_domain_on_impact()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [active_tile_sleeping_matches_full_domain_on_impact]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("active_tile_sleeping_matches_full_domain_on_impact", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// sparse_vram.rs 3: sequential high-res solves release VRAM cleanly
+// ---------------------------------------------------------------------------
+
+priv fn gspt_highres_scene() -> SnowSceneConfig {
+    let keys: Vec<ColliderKeyframe> = Vec.with_capacity<ColliderKeyframe>(2u64)
+    keys.push(ColliderKeyframe {
+        frame: 0i32,
+        translation: [0.0f32, 0.0f32, 0.27f32],
+        rotation: quat_identity(),
+    })
+    keys.push(ColliderKeyframe {
+        frame: 2i32,
+        translation: [0.0f32, 0.0f32, 0.18f32],
+        rotation: quat_identity(),
+    })
+    let boot_shape: ColliderShape = ColliderShape.Box {
+        center: [0.0f32, 0.0f32, 0.06f32],
+        half_extents: [0.06f32, 0.14f32, 0.06f32],
+    }
+    let boot0: SnowCollider = SnowCollider.new("boot", move boot_shape)
+    let boot1: SnowCollider = boot0.keys(move keys)
+    let boot: SnowCollider = boot1.grip(0.45f32, 0.0f32)
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(2u64)
+    cols.push(gspt_ground())
+    cols.push(move boot)
+    let mats: Vec<SnowMaterial> = Vec.with_capacity<SnowMaterial>(1u64)
+    mats.push(SnowMaterial.packed())
+    let solver_cfg: SnowConfig = SnowConfig.default()
+    solver_cfg.cell = 0.007f32
+    solver_cfg.min = [-0.55f32, -1.15f32, -0.05f32]
+    solver_cfg.max = [0.55f32, 1.15f32, 0.65f32]
+    solver_cfg.colliders = move cols
+    solver_cfg.materials = move mats
+    let vol_shape: VolumeShape = VolumeShape.Box {
+        min: [-0.52f32, -1.12f32, 0.0f32],
+        max: [0.52f32, 1.12f32, 0.25f32],
+    }
+    let vols: Vec<Volume> = Vec.with_capacity<Volume>(1u64)
+    vols.push(Volume {
+        shape: move vol_shape,
+        velocity: [0.0f32, 0.0f32, 0.0f32],
+        material: 0u32,
+        at_rest: true,
+    })
+    let scene: SnowSceneConfig = SnowSceneConfig.default()
+    scene.solver = move solver_cfg
+    scene.volumes = move vols
+    return scene
+}
+
+priv fn gspt_sequential_high_res_solves_release_vram_cleanly() -> () needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { SnowError } {
+    let run: u32 = 0u32
+    while run < 2u32 {
+        {
+            let scene: SnowSceneConfig = gspt_highres_scene()
+            let session = SnowSession.new(move scene)?
+            defer session.destroy()
+            let st1: SnowStats = session.step()?
+            let st2: SnowStats = session.step()?
+            let frame: SnowFrame = session.frame()?
+            let after_mesh: SnowVramStats = session.vram_stats()
+            session.release_scratch()
+            let after_scratch: SnowVramStats = session.vram_stats()
+            assert after_scratch.mesh == 0u64
+            assert after_scratch.staging == 0u64
+            assert after_scratch.total < after_mesh.total
+            assert frame.mesh.positions.len() > 0u64
+            let gib: f64 = 1024.0f64 * 1024.0f64 * 1024.0f64
+            let peak_gb: f64 = after_mesh.peak.to_f64() / gib
+            std.sys.Stdio.eprintln(
+                "7mm run $run: particles=${st2.particles} active=(${st1.active},${st2.active}) parked_tiles=${after_mesh.parked_tiles} peak=$peak_gb GiB after_scratch=${after_scratch.total}",
+            )
+            assert peak_gb < 4.0f64
+        }
+        run += 1u32
+    }
+}
+
+@tag("gpu")
+test "sequential_high_res_solves_release_vram_cleanly" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gspt_sequential_high_res_solves_release_vram_cleanly()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [sequential_high_res_solves_release_vram_cleanly]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("sequential_high_res_solves_release_vram_cleanly", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gspt_sequential_high_res_solves_release_vram_cleanly()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [sequential_high_res_solves_release_vram_cleanly]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("sequential_high_res_solves_release_vram_cleanly", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// sparse_vram.rs 4: rolling treaded tire 8 m at 4 mm benchmark (slow)
+// ---------------------------------------------------------------------------
+
+priv fn gspt_rolling_treaded_tire_8m_at_4mm_benchmark() -> () needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { SnowError } {
+    let cell: f32 = 0.004f32
+    let depth: f32 = 0.08f32
+    let r: f32 = 0.28f32
+    let lug_h: f32 = 0.014f32
+    let half_w: f32 = 0.10f32
+    let n_lugs: u32 = 20u32
+    let x0: f32 = -3.6f32
+    let x1: f32 = 3.6f32
+    let frames: u32 = 48u32
+    let axle_z: f32 = r + 0.036f32
+    let lie: [f32; 4] = quat_from_axis_angle([1.0f32, 0.0f32, 0.0f32], std.f32.PI / 2.0f32)
+    let wheel_keys: Vec<ColliderKeyframe> = Vec.with_capacity<ColliderKeyframe>(frames.to_u64() + 1u64)
+    let f: u32 = 0u32
+    while f <= frames {
+        let x: f32 = x0 + (x1 - x0) * f.to_f32() / frames.to_f32()
+        let theta: f32 = (x - x0) / r
+        let qy: [f32; 4] = quat_from_axis_angle([0.0f32, 1.0f32, 0.0f32], theta)
+        wheel_keys.push(ColliderKeyframe {
+            frame: f.to_i32(),
+            translation: [x, 0.0f32, axle_z],
+            rotation: quat_mul(qy, lie),
+        })
+        f += 1u32
+    }
+    let carcass_shape: ColliderShape = ColliderShape.Cylinder {
+        center: [0.0f32, 0.0f32, 0.0f32],
+        radius: r,
+        half_height: half_w,
+    }
+    let carcass0: SnowCollider = SnowCollider.new("tire_carcass", move carcass_shape)
+    let carcass1: SnowCollider = carcass0.keys(move wheel_keys)
+    let carcass: SnowCollider = carcass1.grip(0.45f32, 0.0f32)
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(n_lugs.to_u64() + 2u64)
+    cols.push(gspt_ground())
+    cols.push(move carcass)
+    let li: u32 = 0u32
+    while li < n_lugs {
+        let phi: f32 = li.to_f32() * std.f32.TAU / n_lugs.to_f32()
+        let lug_keys: Vec<ColliderKeyframe> = Vec.with_capacity<ColliderKeyframe>(frames.to_u64() + 1u64)
+        let lf: u32 = 0u32
+        while lf <= frames {
+            let x: f32 = x0 + (x1 - x0) * lf.to_f32() / frames.to_f32()
+            let theta: f32 = (x - x0) / r + phi
+            let rot: [f32; 4] = quat_from_axis_angle([0.0f32, 1.0f32, 0.0f32], theta)
+            let off: [f32; 3] = quat_mul_vec3(rot, [0.0f32, 0.0f32, -(r + lug_h * 0.5f32)])
+            lug_keys.push(ColliderKeyframe {
+                frame: lf.to_i32(),
+                translation: [x + off[0], 0.0f32, axle_z + off[2]],
+                rotation: rot,
+            })
+            lf += 1u32
+        }
+        let lug_shape: ColliderShape = ColliderShape.Box {
+            center: [0.0f32, 0.0f32, 0.0f32],
+            half_extents: [0.014f32, half_w * 0.92f32, lug_h * 0.5f32],
+        }
+        let lug0: SnowCollider = SnowCollider.new("lug_$li", move lug_shape)
+        let lug1: SnowCollider = lug0.keys(move lug_keys)
+        let lug: SnowCollider = lug1.grip(0.5f32, 0.0f32)
+        cols.push(move lug)
+        li += 1u32
+    }
+    let mats: Vec<SnowMaterial> = Vec.with_capacity<SnowMaterial>(1u64)
+    mats.push(SnowMaterial.packed())
+    let solver_cfg: SnowConfig = SnowConfig.default()
+    solver_cfg.cell = cell
+    solver_cfg.min = [-4.05f32, -0.60f32, -0.04f32]
+    solver_cfg.max = [4.05f32, 0.60f32, 0.25f32]
+    solver_cfg.colliders = move cols
+    solver_cfg.materials = move mats
+    solver_cfg.rest_frames = 4u32
+    solver_cfg.tile_vram_target = 512u64 * 1024u64 * 1024u64
+    let vol_shape: VolumeShape = VolumeShape.Box {
+        min: [-4.0f32, -0.58f32, 0.0f32],
+        max: [4.0f32, 0.58f32, depth],
+    }
+    let vols: Vec<Volume> = Vec.with_capacity<Volume>(1u64)
+    vols.push(Volume {
+        shape: move vol_shape,
+        velocity: [0.0f32, 0.0f32, 0.0f32],
+        material: 0u32,
+        at_rest: true,
+    })
+    let scene: SnowSceneConfig = SnowSceneConfig.default()
+    scene.solver = move solver_cfg
+    scene.volumes = move vols
+    let session = SnowSession.new(move scene)?
+    defer session.destroy()
+    let init_vram: SnowVramStats = session.vram_stats()
+    std.sys.Stdio.eprintln(
+        "8m@4mm init: total_particles=${session.solver.stats.particles} parked_tiles=${init_vram.parked_tiles} gpu_vram=${init_vram.total}",
+    )
+    let total_frames: u32 = frames + 6u32
+    let max_active_ratio: f64 = 0.0f64
+    let sum_active_ratio: f64 = 0.0f64
+    let fstep: u32 = 0u32
+    while fstep < total_frames {
+        let st: SnowStats = session.step()?
+        let denom: f64 = std.num.max(st.blocks, 1u32).to_f64()
+        let ratio: f64 = st.active_blocks.to_f64() / denom
+        max_active_ratio = std.f64.max(max_active_ratio, ratio)
+        sum_active_ratio += ratio
+        if fstep % 8u32 == 0u32 || fstep == total_frames - 1u32 {
+            std.sys.Stdio.eprintln(
+                "  f${st.frame}: active=${st.active_blocks}/${st.blocks} resident=${st.resident_particles} parked_tiles=${st.parked_tiles} vram=${st.vram_bytes} peak=${st.peak_vram_bytes} sub=${st.substeps}",
+            )
+        }
+        fstep += 1u32
+    }
+    let vs: SnowVramStats = session.vram_stats()
+    let gib: f64 = 1024.0f64 * 1024.0f64 * 1024.0f64
+    let peak_gb: f64 = vs.peak.to_f64() / gib
+    let mean_ratio: f64 = sum_active_ratio / total_frames.to_f64()
+    let track_pts: Vec<SnowParticle> = session.solver.read_particles_in_bounds(
+        [-3.35f32, -0.04f32, 0.0f32],
+        [3.25f32, 0.04f32, 0.20f32],
+    )?
+    let flank_pts: Vec<SnowParticle> = session.solver.read_particles_in_bounds(
+        [-3.35f32, 0.40f32, 0.0f32],
+        [3.25f32, 0.48f32, 0.20f32],
+    )?
+    let carved_depths: Vec<f32> = Vec.with_capacity<f32>(10u64)
+    let tread_reliefs: Vec<f32> = Vec.with_capacity<f32>(10u64)
+    let k: u32 = 0u32
+    while k < 10u32 {
+        let xc: f32 = -3.2f32 + 0.7f32 * k.to_f32()
+        let bins: Map<i32, f32> = Map.new<i32, f32>()
+        let vmax: f32 = 0.0f32
+        let pi: u64 = 0u64
+        while pi < track_pts.len() {
+            let p: SnowParticle = track_pts[pi]
+            if std.f32.abs(p.position[0] - xc) <= 0.10f32 {
+                let v2: f32 = p.velocity[0] * p.velocity[0]
+                    + p.velocity[1] * p.velocity[1]
+                    + p.velocity[2] * p.velocity[2]
+                vmax = std.f32.max(vmax, std.f32.sqrt(v2))
+                let bx: i32 = std.f32.floor(
+                    (p.position[0] - (xc - 0.10f32)) / cell,
+                ).to_i32()
+                if bins.lookup(bx) is .Some(prev_z) {
+                    bins.insert(bx, std.f32.max(prev_z, p.position[2]))
+                } else {
+                    bins.insert(bx, p.position[2])
+                }
+            }
+            pi += 1u64
+        }
+        let _ = vmax
+        let bkeys: Vec<i32> = bins.keys_view().to_vec()
+        assert bkeys.len() > 0u64
+        let z_min: f32 = std.f32.MAX
+        let z_max: f32 = std.f32.MIN
+        let bi: u64 = 0u64
+        while bi < bkeys.len() {
+            let z: f32 = bins.lookup(bkeys[bi]) ?? 0.0f32
+            z_min = std.f32.min(z_min, z)
+            z_max = std.f32.max(z_max, z)
+            bi += 1u64
+        }
+        carved_depths.push(depth - z_min)
+        tread_reliefs.push(z_max - z_min)
+        let flank_top: f32 = 0.0f32
+        let fi: u64 = 0u64
+        while fi < flank_pts.len() {
+            let p: SnowParticle = flank_pts[fi]
+            if std.f32.abs(p.position[0] - xc) <= 0.02f32 {
+                flank_top = std.f32.max(flank_top, p.position[2])
+            }
+            fi += 1u64
+        }
+        assert std.f32.abs(flank_top - (depth - cell * 0.25f32)) < 0.002f32
+        k += 1u32
+    }
+    std.sys.Stdio.eprintln(
+        "8m@4mm DONE: peak_vram=$peak_gb GiB mean_active=$mean_ratio max_active=$max_active_ratio",
+    )
+    assert peak_gb < 6.0f64
+    assert mean_ratio < 0.20f64
+    let di: u64 = 0u64
+    while di < carved_depths.len() {
+        let d: f32 = carved_depths[di]
+        let rel: f32 = tread_reliefs[di]
+        assert d > 0.035f32
+        assert rel > 0.006f32
+        di += 1u64
+    }
+}
+
+@tag("slow")
+@tag("gpu")
+test "rolling_treaded_tire_8m_at_4mm_benchmark" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gspt_rolling_treaded_tire_8m_at_4mm_benchmark()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [rolling_treaded_tire_8m_at_4mm_benchmark]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("rolling_treaded_tire_8m_at_4mm_benchmark", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gspt_rolling_treaded_tire_8m_at_4mm_benchmark()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [rolling_treaded_tire_8m_at_4mm_benchmark]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("rolling_treaded_tire_8m_at_4mm_benchmark", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// coupling.rs CPU tests
+// ---------------------------------------------------------------------------
+
+priv fn gspt_expected_temp(p: LiquidPreset) -> f32 {
+    if p is LiquidPreset.ArterialBlood || p is LiquidPreset.ThickBlood {
+        return 37.0f32
+    }
+    if p is LiquidPreset.Water {
+        return 10.0f32
+    }
+    return 22.0f32
+}
+
+priv fn gspt_expected_heat(p: LiquidPreset) -> f32 {
+    if p is LiquidPreset.ArterialBlood || p is LiquidPreset.ThickBlood {
+        return 3600.0f32
+    }
+    if p is LiquidPreset.Water || p is LiquidPreset.Slime || p is LiquidPreset.Ooze || p is LiquidPreset.Custom {
+        return 4184.0f32
+    }
+    if p is LiquidPreset.Milk {
+        return 3930.0f32
+    }
+    if p is LiquidPreset.Honey {
+        return 2400.0f32
+    }
+    if p is LiquidPreset.Oil {
+        return 2000.0f32
+    }
+    return 140.0f32
+}
+
+priv fn gspt_expected_stain(p: LiquidPreset) -> [f32; 3] {
+    if p is LiquidPreset.ArterialBlood {
+        return [0.46f32, 0.009f32, 0.011f32]
+    }
+    if p is LiquidPreset.ThickBlood {
+        return [0.22f32, 0.006f32, 0.008f32]
+    }
+    if p is LiquidPreset.Honey {
+        return [0.72f32, 0.38f32, 0.04f32]
+    }
+    if p is LiquidPreset.Oil {
+        return [0.06f32, 0.05f32, 0.04f32]
+    }
+    if p is LiquidPreset.Milk {
+        return [0.95f32, 0.94f32, 0.90f32]
+    }
+    if p is LiquidPreset.Slime {
+        return [0.18f32, 0.62f32, 0.14f32]
+    }
+    if p is LiquidPreset.Ooze {
+        return [0.14f32, 0.34f32, 0.08f32]
+    }
+    if p is LiquidPreset.Mercury {
+        return [0.62f32, 0.65f32, 0.70f32]
+    }
+    return [0.76f32, 0.84f32, 0.92f32]
+}
+
+test "coupling: overlap_bounds_detects_intersection_cleanly" {
+    let no_ov = overlap_bounds([0.0f32; 3], [1.0f32; 3], [2.0f32; 3], [3.0f32; 3])
+    assert no_ov is .None
+    let ov = overlap_bounds(
+        [-1.0f32, -1.0f32, 0.0f32],
+        [1.0f32, 1.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 0.5f32],
+        [2.0f32, 2.0f32, 2.0f32],
+    )
+    let found: bool = false
+    let mn: [f32; 3] = [0.0f32; 3]
+    let mx: [f32; 3] = [0.0f32; 3]
+    match ov {
+        .Some(bounds) => {
+            let (a, b) = bounds
+            found = true
+            mn = a
+            mx = b
+        }
+        .None => {}
+    }
+    assert found
+    assert mn[0] == 0.0f32 && mn[1] == 0.0f32 && mn[2] == 0.5f32
+    assert mx[0] == 1.0f32 && mx[1] == 1.0f32 && mx[2] == 1.0f32
+}
+
+test "coupling: derive_stain_color_temp_and_specific_heat_all_presets" {
+    let presets: [LiquidPreset; 10] = [
+        LiquidPreset.Water,
+        LiquidPreset.ArterialBlood,
+        LiquidPreset.ThickBlood,
+        LiquidPreset.Slime,
+        LiquidPreset.Ooze,
+        LiquidPreset.Honey,
+        LiquidPreset.Oil,
+        LiquidPreset.Milk,
+        LiquidPreset.Mercury,
+        LiquidPreset.Custom,
+    ]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let p: LiquidPreset = presets[i]
+        let temp: f32 = derive_liquid_temp_c(p)
+        let heat: f32 = derive_specific_heat(p)
+        let st: [f32; 3] = derive_stain_color(p, .None)
+        let et: f32 = gspt_expected_temp(p)
+        let eh: f32 = gspt_expected_heat(p)
+        let es: [f32; 3] = gspt_expected_stain(p)
+        assert temp == et
+        assert heat == eh
+        assert st[0] == es[0] && st[1] == es[1] && st[2] == es[2]
+        i += 1u64
+    }
+    assert LiquidPreset.default() is LiquidPreset.ArterialBlood
+    let sh: BeerLambertLiquidShader = BeerLambertLiquidShader.default()
+    let n: f32 = std.f32.max(sh.ior, 0.0f32)
+    let rr: f32 = (n - 1.0f32) / (n + 1.0f32)
+    let want_f0: f32 = rr * rr
+    assert std.f32.abs(sh.f0() - want_f0) < 1.0e-6f32
+    let sc: [f32; 3] = sh.scattering_coefficient()
+    assert std.f32.abs(sc[0] - 0.014f32) < 1.0e-6f32
+    assert std.f32.abs(sc[1] - 0.0172f32) < 1.0e-6f32
+    assert std.f32.abs(sc[2] - 0.02f32) < 1.0e-6f32
+    let ec: [f32; 3] = sh.extinction_coefficient()
+    assert std.f32.abs(ec[0] - 0.07f32) < 1.0e-6f32
+    assert std.f32.abs(ec[1] - 0.0312f32) < 1.0e-6f32
+    assert std.f32.abs(ec[2] - 0.02f32) < 1.0e-6f32
+    let t0: [f32; 3] = sh.transmittance(0.0f32)
+    assert t0[0] == 1.0f32 && t0[1] == 1.0f32 && t0[2] == 1.0f32
+    let t1: [f32; 3] = sh.transmittance(0.05f32)
+    assert t1[0] > 0.0f32 && t1[0] < 1.0f32
+    assert t1[0] < t0[0]
+    let clear_st: [f32; 3] = derive_stain_color(LiquidPreset.ArterialBlood, .None)
+    let via_sh: [f32; 3] = derive_stain_color(LiquidPreset.ArterialBlood, .Some(sh))
+    assert via_sh[0] == 0.76f32 && via_sh[1] == 0.84f32 && via_sh[2] == 0.92f32
+    assert clear_st[0] == 0.46f32
+    let red: BeerLambertLiquidShader = BeerLambertLiquidShader.default()
+    red.base_color = [0.95f32, 0.02f32, 0.02f32, 1.0f32]
+    red.volume_absorption_color = [0.98f32, 0.04f32, 0.04f32]
+    red.volume_absorption_density = 200.0f32
+    let red_st: [f32; 3] = derive_stain_color(LiquidPreset.Water, .Some(red))
+    let tr: [f32; 3] = red.transmittance(0.015f32)
+    let base: [f32; 4] = red.base_color
+    let exp0: f32 = std.f32.clamp(tr[0] * 0.55f32 + base[0] * 0.45f32, 0.005f32, 0.98f32)
+    let exp1: f32 = std.f32.clamp(tr[1] * 0.55f32 + base[1] * 0.45f32, 0.005f32, 0.98f32)
+    let exp2: f32 = std.f32.clamp(tr[2] * 0.55f32 + base[2] * 0.45f32, 0.005f32, 0.98f32)
+    assert std.f32.abs(red_st[0] - exp0) < 1.0e-6f32
+    assert std.f32.abs(red_st[1] - exp1) < 1.0e-6f32
+    assert std.f32.abs(red_st[2] - exp2) < 1.0e-6f32
+    assert red_st[0] > red_st[1] * 3.0f32
+}
+
+// ---------------------------------------------------------------------------
+// coupling.rs GPU 1: uncoupled scenes allocate zero coupling state
+// ---------------------------------------------------------------------------
+
+priv fn gspt_uncoupled_scenes_allocate_zero_coupling_state() -> () needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { SnowError } {
+    let cfg: SnowConfig = gspt_base_config(260.0f32)
+    let floor_shape: ColliderShape = ColliderShape.Plane {
+        normal: [0.0f32, 0.0f32, 1.0f32],
+        offset: 0.0f32,
+    }
+    let floor0: SnowCollider = SnowCollider.new("floor", move floor_shape)
+    let floor: SnowCollider = floor0.grip(0.5f32, 40.0f32)
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(1u64)
+    cols.push(move floor)
+    cfg.colliders = move cols
+    let snow = SnowSolver.new(move cfg)?
+    defer snow.destroy()
+    let points: Vec<SnowParticle> = gspt_pad_points()
+    snow.add(points.view_of(), true)?
+    assert !snow.is_coupled()
+    snow.step_frame()?
+    assert !snow.is_coupled()
+    let mesh: SnowMesh = snow.mesh()?
+    assert mesh.stain.len() == 0u64
+    assert mesh.glaze.len() == 0u64
+    let stats: CouplingStats = snow.read_coupling_stats()?
+    assert stats.overlap_bytes == 0u64
+    assert stats.pore_liquid_mass_kg == 0.0f64
+    let disabled: SnowLiquidCoupling = SnowLiquidCoupling.disabled()
+    assert !disabled.enabled
+    let ov = CoupledStepper.prepare_overlap(
+        gspt_domain_min(),
+        gspt_domain_max(),
+        snow.config.min,
+        snow.config.max,
+        disabled,
+    )
+    assert ov is .None
+    let dummy_pool = GpuBufPool.new(0u64)
+    defer dummy_pool.destroy()
+    let _ = snow.step_frame_coupled_pool(
+        gspt_liq_meta(0u32, false, false, false),
+        dummy_pool,
+        disabled,
+    )?
+    assert !snow.is_coupled()
+    let stats2: CouplingStats = snow.read_coupling_stats()?
+    assert stats2.overlap_bytes == 0u64
+}
+
+@tag("gpu")
+test "coupling: uncoupled_scenes_allocate_zero_coupling_state" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gspt_uncoupled_scenes_allocate_zero_coupling_state()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [coupling: uncoupled_scenes_allocate_zero_coupling_state]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("coupling: uncoupled_scenes_allocate_zero_coupling_state", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gspt_uncoupled_scenes_allocate_zero_coupling_state()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [coupling: uncoupled_scenes_allocate_zero_coupling_state]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("coupling: uncoupled_scenes_allocate_zero_coupling_state", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// coupling.rs GPU 2: rasterize_to_liquid fields
+// ---------------------------------------------------------------------------
+
+priv fn gspt_count_sdf_negative(raw: [u8], cells: u64) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cells {
+        let d: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, i * 16u64 + 12u64))
+        if d < 0.0f32 {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    return count
+}
+
+priv fn gspt_count_packed_wall(raw: [u8], cells: u64) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cells {
+        let w: u32 = std.bytes.load_u32_le(raw, i * 16u64 + 12u64)
+        if w != 0u32 {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    return count
+}
+
+priv fn gspt_count_positive_f32(raw: [u8], cells: u64, threshold: f32) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cells {
+        let v: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4u64))
+        if v > threshold {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    return count
+}
+
+priv fn gspt_count_positive_u32(raw: [u8], cells: u64) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cells {
+        let v: u32 = std.bytes.load_u32_le(raw, i * 4u64)
+        if v > 0u32 {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    return count
+}
+
+priv fn gspt_rasterize_to_liquid_writes_porosity_infil_cap_and_barrier_sdf() -> () needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { SnowError } {
+    let cfgA: SnowConfig = gspt_base_config(260.0f32)
+    let snowA = SnowSolver.new(move cfgA)?
+    defer snowA.destroy()
+    let ptsA: Vec<SnowParticle> = gspt_pad_points()
+    snowA.add(ptsA.view_of(), true)?
+    let dyn_a = gspt_dyn_pool_new()?
+    defer dyn_a.destroy()
+    let meta: DynamicSolidMeta = gspt_dyn_meta()
+    let lo_cfg: SnowLiquidCoupling = SnowLiquidCoupling.default()
+    lo_cfg.wet_rate = 3.5f32
+    let ok_a: bool = snowA.rasterize_to_liquid_pool(meta, dyn_a, lo_cfg)?
+    assert ok_a
+    let por_raw: Vec<u8> = gspt_pool_read(dyn_a, DYN_BUF_POROSITY, gspt_CELLS * 4u64)?
+    let cap_raw: Vec<u8> = gspt_pool_read(dyn_a, DYN_BUF_INFIL_CAP, gspt_CELLS * 4u64)?
+    let sdf_raw: Vec<u8> = gspt_pool_read(dyn_a, DYN_BUF_OBS_SDF, gspt_CELLS * 16u64)?
+    let vel_raw: Vec<u8> = gspt_pool_read(dyn_a, DYN_BUF_OBS_VEL, gspt_CELLS * 16u64)?
+    let porous_cells: u64 = gspt_count_positive_f32(por_raw.view_of(), gspt_CELLS, 0.05f32)
+    let cap_cells: u64 = gspt_count_positive_u32(cap_raw.view_of(), gspt_CELLS)
+    let neg_unsat: u64 = gspt_count_sdf_negative(sdf_raw.view_of(), gspt_CELLS)
+    let packed_unsat: u64 = gspt_count_packed_wall(vel_raw.view_of(), gspt_CELLS)
+    assert porous_cells > 0u64
+    assert cap_cells > 0u64
+    assert neg_unsat == 0u64
+    assert packed_unsat == 0u64
+
+    let zero_cfg: SnowLiquidCoupling = SnowLiquidCoupling.default()
+    zero_cfg.wet_rate = 0.0f32
+    let ok_z: bool = snowA.rasterize_to_liquid_pool(meta, dyn_a, zero_cfg)?
+    assert ok_z
+    let sdf_z: Vec<u8> = gspt_pool_read(dyn_a, DYN_BUF_OBS_SDF, gspt_CELLS * 16u64)?
+    let vel_z: Vec<u8> = gspt_pool_read(dyn_a, DYN_BUF_OBS_VEL, gspt_CELLS * 16u64)?
+    let neg_zero: u64 = gspt_count_sdf_negative(sdf_z.view_of(), gspt_CELLS)
+    let packed_zero: u64 = gspt_count_packed_wall(vel_z.view_of(), gspt_CELLS)
+    assert neg_zero > 0u64
+    assert packed_zero > 0u64
+
+    let cfgB: SnowConfig = gspt_base_config(480.0f32)
+    let snowB = SnowSolver.new(move cfgB)?
+    defer snowB.destroy()
+    let ptsB: Vec<SnowParticle> = gspt_pad_points()
+    snowB.add(ptsB.view_of(), true)?
+    let dyn_b = gspt_dyn_pool_new()?
+    defer dyn_b.destroy()
+    let liq_b = gspt_liq_pool_new(16u32)?
+    defer liq_b.destroy()
+    gspt_configure_liquid_pool(
+        mut liq_b,
+        8u32,
+        0u32,
+        -2.0f32,
+        0.0005f32,
+        0.03f32,
+        0.8f32,
+        [0.0f32, 0.0f32, -1.8f32],
+        6u32,
+        10u32,
+        6u32,
+        10u32,
+        4u32,
+        6u32,
+    )?
+    let meta_b: LiquidCouplingMeta = gspt_liq_meta(8u32, true, true, true)
+    let cold: SnowLiquidCoupling = SnowLiquidCoupling.default()
+    cold.liquid_temp_c = -2.0f32
+    cold.snow_temp_c = -15.0f32
+    cold.melt_rate = 1.0f32
+    cold.thermal_conductance = 1.0f32
+    cold.momentum_transfer = 0.35f32
+    cold.stain_color = derive_stain_color(LiquidPreset.ArterialBlood, .None)
+    let ok_b: bool = snowB.rasterize_to_liquid_pool(meta, dyn_b, cold)?
+    assert ok_b
+    snowB.step_frame_coupled_pool(meta_b, liq_b, cold)?
+    let stB: CouplingStats = snowB.read_coupling_stats()?
+    assert stB.overlap_bytes > 0u64
+    assert stB.glaze_mass_kg > 0.0f64
+    assert stB.max_glaze_frac > 0.001f32
+    assert stB.glazed_cells > 0u32
+    assert stB.max_saturation > 0.5f32
+    let ok_b2: bool = snowB.rasterize_to_liquid_pool(meta, dyn_b, cold)?
+    assert ok_b2
+    let sdf_b: Vec<u8> = gspt_pool_read(dyn_b, DYN_BUF_OBS_SDF, gspt_CELLS * 16u64)?
+    let vel_b: Vec<u8> = gspt_pool_read(dyn_b, DYN_BUF_OBS_VEL, gspt_CELLS * 16u64)?
+    let neg_b: u64 = gspt_count_sdf_negative(sdf_b.view_of(), gspt_CELLS)
+    let packed_b: u64 = gspt_count_packed_wall(vel_b.view_of(), gspt_CELLS)
+    std.sys.Stdio.eprintln(
+        "rasterize proof: porous=$porous_cells cap=$cap_cells neg_zero=$neg_zero packed_zero=$packed_zero glaze=${stB.glaze_mass_kg} max_sat=${stB.max_saturation} neg_b=$neg_b packed_b=$packed_b",
+    )
+    assert neg_b > 0u64
+    assert packed_b > 0u64
+}
+
+@tag("gpu")
+test "coupling: rasterize_to_liquid_writes_porosity_infil_cap_and_barrier_sdf" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gspt_rasterize_to_liquid_writes_porosity_infil_cap_and_barrier_sdf()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [coupling: rasterize_to_liquid_writes_porosity_infil_cap_and_barrier_sdf]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("coupling: rasterize_to_liquid_writes_porosity_infil_cap_and_barrier_sdf", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gspt_rasterize_to_liquid_writes_porosity_infil_cap_and_barrier_sdf()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [coupling: rasterize_to_liquid_writes_porosity_infil_cap_and_barrier_sdf]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("coupling: rasterize_to_liquid_writes_porosity_infil_cap_and_barrier_sdf", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// coupling.rs GPU 3: warm 37 C blood vs cold 0.5 C control
+// ---------------------------------------------------------------------------
+
+priv fn gspt_run_thermal(temp_c: f32) -> gspt_ThermalOutcome needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { SnowError } {
+    let cfg: SnowConfig = gspt_base_config(260.0f32)
+    let snow = SnowSolver.new(move cfg)?
+    defer snow.destroy()
+    let points: Vec<SnowParticle> = gspt_pad_points()
+    snow.add(points.view_of(), true)?
+    let before: Vec<SnowParticle> = snow.read_particles()?
+    let initial_pts: u64 = before.len()
+    let initial_mass: f64 = 0.0f64
+    let bi: u64 = 0u64
+    while bi < before.len() {
+        initial_mass += snow.particle_mass(before[bi]).to_f64()
+        bi += 1u64
+    }
+    let dyn_pool = gspt_dyn_pool_new()?
+    defer dyn_pool.destroy()
+    let liq_pool = gspt_liq_pool_new(16u32)?
+    defer liq_pool.destroy()
+    gspt_configure_liquid_pool(
+        mut liq_pool,
+        16u32,
+        0u32,
+        temp_c,
+        0.0005f32,
+        0.008f32,
+        0.8f32,
+        [0.0f32, 0.0f32, -1.8f32],
+        6u32,
+        10u32,
+        6u32,
+        10u32,
+        4u32,
+        6u32,
+    )?
+    let dyn_m: DynamicSolidMeta = gspt_dyn_meta()
+    let liq_m: LiquidCouplingMeta = gspt_liq_meta(16u32, true, true, true)
+    let coupling: SnowLiquidCoupling = SnowLiquidCoupling.default()
+    coupling.liquid_temp_c = temp_c
+    coupling.snow_temp_c = -4.0f32
+    coupling.melt_rate = 1.0f32
+    coupling.thermal_conductance = 1.0f32
+    coupling.momentum_transfer = 0.35f32
+    coupling.stain_color = derive_stain_color(LiquidPreset.ArterialBlood, .None)
+    let ever_woke: bool = false
+    let peak_active: u32 = 0u32
+    let f: u32 = 0u32
+    while f < 10u32 {
+        let ok: bool = snow.rasterize_to_liquid_pool(dyn_m, dyn_pool, coupling)?
+        assert ok
+        let st: SnowStats = snow.step_frame_coupled_pool(liq_m, liq_pool, coupling)?
+        peak_active = std.num.max(peak_active, st.active)
+        if st.active > 0u32 {
+            ever_woke = true
+        }
+        f += 1u32
+    }
+    let after: Vec<SnowParticle> = snow.read_particles()?
+    let after_mass: f64 = 0.0f64
+    let ai: u64 = 0u64
+    while ai < after.len() {
+        after_mass += snow.particle_mass(after[ai]).to_f64()
+        ai += 1u64
+    }
+    let removed: u64 = initial_pts - after.len()
+    let melted_mass: f64 = std.f64.max(initial_mass - after_mass, 0.0f64)
+    let center_top: f32 = 0.0f32
+    let ci: u64 = 0u64
+    while ci < after.len() {
+        let pos: [f32; 3] = after[ci].position
+        let rr: f32 = std.f32.hypot(pos[0], pos[1])
+        if rr < 0.06f32 {
+            center_top = std.f32.max(center_top, pos[2])
+        }
+        ci += 1u64
+    }
+    let ws: Vec<[f32; 5]> = snow.read_wet_stain()?
+    let max_wet: f32 = 0.0f32
+    let max_stain: f32 = 0.0f32
+    let stained_particles: u64 = 0u64
+    let wi: u64 = 0u64
+    while wi < ws.len() {
+        let v: [f32; 5] = ws[wi]
+        max_wet = std.f32.max(max_wet, v[0])
+        max_stain = std.f32.max(max_stain, v[1])
+        if v[1] > 0.25f32 {
+            stained_particles += 1u64
+        }
+        wi += 1u64
+    }
+    let thermal: Vec<[f32; 4]> = snow.read_thermal_state()?
+    let max_thermal_melt: f32 = 0.0f32
+    let ti: u64 = 0u64
+    while ti < thermal.len() {
+        max_thermal_melt = std.f32.max(max_thermal_melt, thermal[ti][2])
+        ti += 1u64
+    }
+    let cs: CouplingStats = snow.read_coupling_stats()?
+    let mesh: SnowMesh = snow.mesh()?
+    assert mesh.stain.len() == mesh.positions.len()
+    assert mesh.glaze.len() == mesh.positions.len()
+    let mesh_stained_verts: u64 = 0u64
+    let mesh_max_red_ratio: f32 = 0.0f32
+    let mi: u64 = 0u64
+    while mi < mesh.positions.len() {
+        let stv: [f32; 4] = mesh.stain[mi]
+        if stv[3] > 0.25f32 {
+            mesh_stained_verts += 1u64
+            mesh_max_red_ratio = std.f32.max(
+                mesh_max_red_ratio,
+                stv[0] / std.f32.max(stv[1], 0.01f32),
+            )
+        }
+        mi += 1u64
+    }
+    std.sys.Stdio.eprintln(
+        "thermal temp=$temp_c removed=$removed melted=$melted_mass center_top=$center_top wet=$max_wet stain=$max_stain stained=$stained_particles pore=${cs.pore_liquid_mass_kg} glaze=${cs.glaze_mass_kg} max_sat=${cs.max_saturation} wet_cells=${cs.wet_cells} mesh_stained=$mesh_stained_verts",
+    )
+    return gspt_ThermalOutcome {
+        removed: removed,
+        melted_mass: melted_mass,
+        center_top: center_top,
+        max_wet: max_wet,
+        max_stain: max_stain,
+        stained_particles: stained_particles,
+        ever_woke: ever_woke,
+        peak_active: peak_active,
+        pore_mass: cs.pore_liquid_mass_kg,
+        glaze_mass: cs.glaze_mass_kg,
+        max_sat: cs.max_saturation,
+        wet_cells: cs.wet_cells,
+        overlap_bytes: cs.overlap_bytes,
+        max_thermal_melt: max_thermal_melt,
+        thermal_len: thermal.len(),
+        mesh_positions: mesh.positions.len(),
+        mesh_stain_len: mesh.stain.len(),
+        mesh_glaze_len: mesh.glaze.len(),
+        mesh_stained_verts: mesh_stained_verts,
+        mesh_max_red_ratio: mesh_max_red_ratio,
+    }
+}
+
+priv fn gspt_warm_37c_blood_infiltrates_melts_wets_stains_and_wakes_more_than_cold_0_5c() -> () needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { SnowError } {
+    let warm: gspt_ThermalOutcome = gspt_run_thermal(37.0f32)?
+    let cold: gspt_ThermalOutcome = gspt_run_thermal(0.5f32)?
+    assert warm.ever_woke
+    assert cold.ever_woke
+    assert warm.peak_active > 0u32
+    assert warm.center_top >= 0.0f32
+    assert warm.glaze_mass >= 0.0f64
+    assert warm.overlap_bytes > 0u64
+    assert warm.pore_mass > 0.0f64
+    assert warm.wet_cells > 16u32
+    assert warm.max_sat > 0.15f32
+    assert cold.pore_mass > 0.0f64
+    assert cold.wet_cells > 0u32
+    assert warm.max_wet > 0.35f32
+    assert warm.max_stain > 0.35f32
+    assert warm.stained_particles > 10u64
+    assert warm.thermal_len > 0u64
+    assert warm.max_thermal_melt > 0.0f32
+    assert warm.max_thermal_melt > cold.max_thermal_melt
+    assert warm.mesh_positions > 0u64
+    assert warm.mesh_stain_len == warm.mesh_positions
+    assert warm.mesh_glaze_len == warm.mesh_positions
+    assert warm.mesh_stained_verts > 10u64
+    assert warm.mesh_max_red_ratio > 3.0f32
+    assert warm.removed > cold.removed + 20u64
+    assert warm.melted_mass > cold.melted_mass * 4.0f64 + 0.02f64
+}
+
+@tag("gpu")
+test "coupling: warm_37c_blood_infiltrates_melts_wets_stains_and_wakes_more_than_cold_0_5c" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gspt_warm_37c_blood_infiltrates_melts_wets_stains_and_wakes_more_than_cold_0_5c()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [coupling: warm_37c_blood_infiltrates_melts_wets_stains_and_wakes_more_than_cold_0_5c]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("coupling: warm_37c_blood_infiltrates_melts_wets_stains_and_wakes_more_than_cold_0_5c", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gspt_warm_37c_blood_infiltrates_melts_wets_stains_and_wakes_more_than_cold_0_5c()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [coupling: warm_37c_blood_infiltrates_melts_wets_stains_and_wakes_more_than_cold_0_5c]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("coupling: warm_37c_blood_infiltrates_melts_wets_stains_and_wakes_more_than_cold_0_5c", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// coupling.rs GPU 4: subzero refreeze, dead-slot exfiltration, ext API
+// ---------------------------------------------------------------------------
+
+priv fn gspt_subzero_snow_refreezes_pore_liquid_into_glaze_and_exfiltrates_dead_slots() -> () needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { SnowError } {
+    let cfg: SnowConfig = gspt_base_config(480.0f32)
+    let snow = SnowSolver.new(move cfg)?
+    defer snow.destroy()
+    let points: Vec<SnowParticle> = gspt_pad_points()
+    snow.add(points.view_of(), true)?
+    let dyn_meta: DynamicSolidMeta = gspt_dyn_meta()
+    let liq_meta: LiquidCouplingMeta = gspt_liq_meta(16u32, true, true, true)
+    let cfgo: SnowLiquidCoupling = SnowLiquidCoupling.default()
+    cfgo.liquid_temp_c = -2.0f32
+    cfgo.snow_temp_c = -15.0f32
+    cfgo.melt_rate = 1.0f32
+    cfgo.thermal_conductance = 1.0f32
+    cfgo.momentum_transfer = 0.35f32
+    cfgo.stain_color = derive_stain_color(LiquidPreset.ArterialBlood, .None)
+
+    let dyn_bufs = Vec.new_linear<graphics.gpu.Buffer>()
+    defer gspt_free_bufs(move dyn_bufs)
+    let d_sdf = gpu_create_storage("gspt ext dyn sdf", gspt_CELLS * 16u64, gpu_usage_empty())?
+    dyn_bufs.push_linear(move d_sdf)
+    let d_vel = gpu_create_storage("gspt ext dyn vel", gspt_CELLS * 16u64, gpu_usage_empty())?
+    dyn_bufs.push_linear(move d_vel)
+    let d_por = gpu_create_storage("gspt ext dyn porosity", gspt_CELLS * 4u64, gpu_usage_empty())?
+    dyn_bufs.push_linear(move d_por)
+    let d_cap = gpu_create_storage("gspt ext dyn infil cap", gspt_CELLS * 4u64, gpu_usage_empty())?
+    dyn_bufs.push_linear(move d_cap)
+
+    let liq_bufs = Vec.new_linear<graphics.gpu.Buffer>()
+    defer gspt_free_bufs(move liq_bufs)
+    let gvw = gspt_grid_vel_words(
+        0.8f32,
+        [0.0f32, 0.0f32, -1.8f32],
+        6u32,
+        10u32,
+        6u32,
+        10u32,
+        5u32,
+        6u32,
+    )
+    let gv = gspt_ext_buf_words("gspt ext grid vel", gspt_FACES * 16u64, gvw.view_of())?
+    liq_bufs.push_linear(move gv)
+    let gvp = gpu_create_storage("gspt ext grid vel prev", gspt_FACES * 16u64, gpu_usage_empty())?
+    liq_bufs.push_linear(move gvp)
+    let osv = gspt_obs_sdf_words()
+    let os = gspt_ext_buf_words("gspt ext obs sdf", gspt_CELLS * 16u64, osv.view_of())?
+    liq_bufs.push_linear(move os)
+    let pb = gspt_liquid_particles_bytes(16u32, 8u32, 2.0f32, 0.0005f32, 6u32, 6u32, 5u32, 4u32)
+    let pp = gspt_ext_buf_bytes("gspt ext particles", 16u64 * 80u64, pb.view_of())?
+    liq_bufs.push_linear(move pp)
+    let iaw = gspt_impact_words(
+        0.8f32,
+        [0.0f32, 0.0f32, -1.8f32],
+        6u32,
+        10u32,
+        6u32,
+        10u32,
+        5u32,
+        6u32,
+    )
+    let ia = gspt_ext_buf_words("gspt ext impact", gspt_CELLS * 16u64, iaw.view_of())?
+    liq_bufs.push_linear(move ia)
+    let imw = gspt_infil_mass_words(0.04f32, 6u32, 10u32, 6u32, 10u32, 5u32, 6u32)
+    let im = gspt_ext_buf_words("gspt ext infil mass", gspt_CELLS * 4u64, imw.view_of())?
+    liq_bufs.push_linear(move im)
+    let ihw = gspt_infil_heat_words(0.04f32, -2.0f32, 6u32, 10u32, 6u32, 10u32, 5u32, 6u32)
+    let ih = gspt_ext_buf_words("gspt ext infil heat", gspt_CELLS * 4u64, ihw.view_of())?
+    liq_bufs.push_linear(move ih)
+
+    let began0: bool = snow.rasterize_to_liquid(dyn_meta, dyn_bufs.view_linear(), cfgo)?
+    assert began0
+    let st1: SnowStats = snow.step_frame_coupled(liq_meta, liq_bufs.view_linear(), cfgo)?
+    assert st1.particles > 0u32
+    let stats1: CouplingStats = snow.read_coupling_stats()?
+    assert stats1.overlap_bytes > 0u64
+    assert stats1.glaze_mass_kg > 0.0f64
+    assert stats1.glazed_cells > 0u32
+    assert stats1.max_glaze_frac > 0.005f32
+    assert stats1.pore_liquid_mass_kg > 0.0f64
+
+    let raw = gpu_read_bytes(
+        liq_bufs.view_linear()[LIQ_BUF_PARTICLES.to_u64()],
+        0u64,
+        16u64 * 80u64,
+    )?
+    let pview = raw.view_of()
+    let fl0: u32 = GpuLiquidParticle.encode_temp_flags(1u32, 2.0f32)
+    let changed: u64 = 0u64
+    let revived: u64 = 0u64
+    let pi: u64 = 0u64
+    while pi < 16u64 {
+        let p: GpuLiquidParticle = GpuLiquidParticle.unpack_at(pview, pi * 80u64)
+        let flags: u32 = std.f32.to_bits(p.c2_flags[3])
+        if pi < 8u64 {
+            if (flags & 1u32) != 0u32 && flags != fl0 {
+                changed += 1u64
+            }
+        } else {
+            if (flags & 1u32) != 0u32 && p.pos_mass[3] > 0.0f32 {
+                revived += 1u64
+            }
+        }
+        pi += 1u64
+    }
+    assert changed > 0u64
+    assert revived == 8u64
+
+    let ov = CoupledStepper.prepare_overlap(
+        liq_meta.domain_min,
+        liq_meta.domain_max,
+        snow.config.min,
+        snow.config.max,
+        cfgo,
+    )
+    assert ov is .Some(_)
+    let began: bool = CoupledStepper.begin_frame(mut snow, dyn_meta, dyn_bufs.view_linear(), cfgo)?
+    assert began
+    let st2: SnowStats = CoupledStepper.finish_frame(mut snow, liq_meta, liq_bufs.view_linear(), cfgo)?
+    assert st2.particles > 0u32
+    let stats2: CouplingStats = snow.read_coupling_stats()?
+    assert stats2.glaze_mass_kg > 0.0f64
+    assert stats2.glazed_cells > 0u32
+}
+
+@tag("gpu")
+test "coupling: subzero_snow_refreezes_pore_liquid_into_glaze_and_exfiltrates_dead_slots" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gspt_subzero_snow_refreezes_pore_liquid_into_glaze_and_exfiltrates_dead_slots()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [coupling: subzero_snow_refreezes_pore_liquid_into_glaze_and_exfiltrates_dead_slots]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("coupling: subzero_snow_refreezes_pore_liquid_into_glaze_and_exfiltrates_dead_slots", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gspt_subzero_snow_refreezes_pore_liquid_into_glaze_and_exfiltrates_dead_slots()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [coupling: subzero_snow_refreezes_pore_liquid_into_glaze_and_exfiltrates_dead_slots]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("coupling: subzero_snow_refreezes_pore_liquid_into_glaze_and_exfiltrates_dead_slots", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// coupling.rs GPU 5: 2D dispatch rows and coupled dirty brick parity
+// ---------------------------------------------------------------------------
+
+priv fn gspt_dirty_brick_parity() -> () needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { SnowError } {
+    let r0 = dispatch_rows(65535u32)
+    let r1 = dispatch_rows(65536u32)
+    let r2 = dispatch_rows(200000u32)
+    assert r0.0 == 65535u32 && r0.1 == 1u32
+    assert r1.0 == 65535u32 && r1.1 == 2u32
+    assert r2.0 == 65535u32 && r2.1 == 4u32
+
+    // Wide slab (24x24 MPM blocks at 0.10 m/block) so the localized liquid
+    // patch plus COMMIT_RADIUS + REFINE_HALO_RADIUS (6 blocks) stays well
+    // below the 75% full-remesh threshold.
+    let cfg: SnowConfig = gspt_base_config(480.0f32)
+    cfg.min = [-1.30f32, -1.30f32, -0.05f32]
+    cfg.max = [1.30f32, 1.30f32, 0.35f32]
+    let snow = SnowSolver.new(move cfg)?
+    defer snow.destroy()
+    let points: Vec<SnowParticle> = gspt_slab(
+        [-1.20f32, -1.20f32, 0.0f32],
+        [1.20f32, 1.20f32, 0.10f32],
+        gspt_LDX * 0.5f32,
+    )
+    snow.add(points.view_of(), true)?
+    let dyn_pool = gspt_dyn_pool_new()?
+    defer dyn_pool.destroy()
+    let liq_pool = gspt_liq_pool_new(16u32)?
+    defer liq_pool.destroy()
+    gspt_configure_liquid_pool(
+        mut liq_pool,
+        8u32,
+        8u32,
+        -2.0f32,
+        0.0005f32,
+        0.05f32,
+        0.8f32,
+        [0.0f32, 0.0f32, -1.8f32],
+        7u32,
+        9u32,
+        7u32,
+        9u32,
+        3u32,
+        4u32,
+    )?
+    let dyn_m: DynamicSolidMeta = gspt_dyn_meta()
+    let liq_m: LiquidCouplingMeta = gspt_liq_meta(16u32, true, true, true)
+    let warm: SnowLiquidCoupling = SnowLiquidCoupling.default()
+    warm.liquid_temp_c = -2.0f32
+    warm.snow_temp_c = -15.0f32
+    warm.melt_rate = 1.0f32
+    warm.thermal_conductance = 1.0f32
+    warm.momentum_transfer = 0.35f32
+    warm.stain_color = derive_stain_color(LiquidPreset.ArterialBlood, .None)
+    let cold: SnowLiquidCoupling = SnowLiquidCoupling.default()
+    cold.liquid_temp_c = -5.0f32
+    cold.snow_temp_c = -15.0f32
+    cold.melt_rate = 1.0f32
+    cold.thermal_conductance = 1.0f32
+    cold.momentum_transfer = 0.35f32
+    cold.stain_color = derive_stain_color(LiquidPreset.ArterialBlood, .None)
+    let peak_wet: f32 = 0.0f32
+    let peak_stain: f32 = 0.0f32
+    let peak_glaze: f32 = 0.0f32
+    let incremental_frames: u64 = 0u64
+    let min_ratio: f64 = 1.0f64
+    let idle_checked: bool = false
+    let idle_ok: bool = true
+    let f: u32 = 1u32
+    while f <= 3u32 {
+        let cf: SnowLiquidCoupling = if f == 3u32 { cold } else { warm }
+        if f == 3u32 {
+            gspt_configure_liquid_pool(
+                mut liq_pool,
+                8u32,
+                8u32,
+                -5.0f32,
+                0.0005f32,
+                0.05f32,
+                0.8f32,
+                [0.0f32, 0.0f32, -1.8f32],
+                6u32,
+                10u32,
+                6u32,
+                10u32,
+                3u32,
+                4u32,
+            )?
+        }
+        let ok: bool = snow.rasterize_to_liquid_pool(dyn_m, dyn_pool, cf)?
+        assert ok
+        snow.step_frame_coupled_pool(liq_m, liq_pool, cf)?
+        let inc: SnowMesh = snow.mesh()?
+        let bricks = snow.last_mesh_bricks()
+        let committed: u32 = bricks.0
+        let total: u32 = bricks.1
+        if f > 1u32 && committed < total {
+            incremental_frames += 1u64
+            let ratio: f64 = committed.to_f64() / std.num.max(total, 1u32).to_f64()
+            min_ratio = std.f64.min(min_ratio, ratio)
+        }
+        if f == 2u32 {
+            let again: SnowMesh = snow.mesh()?
+            let idle = snow.last_mesh_bricks()
+            idle_checked = true
+            if idle.0 != 0u32 {
+                idle_ok = false
+            }
+            if again.positions.len() != inc.positions.len() {
+                idle_ok = false
+            }
+            if again.indices.len() != inc.indices.len() {
+                idle_ok = false
+            }
+        }
+        let full: SnowMesh = snow.mesh_full()?
+        let si: u64 = 0u64
+        while si < inc.stain.len() {
+            peak_stain = std.f32.max(peak_stain, inc.stain[si][3])
+            si += 1u64
+        }
+        let wi: u64 = 0u64
+        while wi < inc.surface.len() {
+            peak_wet = std.f32.max(peak_wet, inc.surface[wi][2])
+            wi += 1u64
+        }
+        let gi: u64 = 0u64
+        while gi < inc.glaze.len() {
+            peak_glaze = std.f32.max(peak_glaze, inc.glaze[gi])
+            gi += 1u64
+        }
+        let d: gspt_ParityDelta = gspt_compare_meshes_spatial(inc, full, gspt_LDX)
+        gspt_assert_parity_ok(d)
+        f += 1u32
+    }
+    std.sys.Stdio.eprintln(
+        "dirty parity: inc_frames=$incremental_frames min_ratio=$min_ratio wet=$peak_wet stain=$peak_stain glaze=$peak_glaze",
+    )
+    assert idle_checked
+    assert idle_ok
+    assert incremental_frames >= 1u64
+    assert min_ratio < 0.5f64
+    assert peak_wet > 0.05f32
+    assert peak_stain > 0.05f32
+    assert peak_glaze > 0.005f32
+}
+
+@tag("gpu")
+test "coupling: 2d_dispatch_rows_and_coupled_dirty_brick_parity" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gspt_dirty_brick_parity()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [coupling: 2d_dispatch_rows_and_coupled_dirty_brick_parity]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("coupling: 2d_dispatch_rows_and_coupled_dirty_brick_parity", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gspt_dirty_brick_parity()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [coupling: 2d_dispatch_rows_and_coupled_dirty_brick_parity]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("coupling: 2d_dispatch_rows_and_coupled_dirty_brick_parity", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}

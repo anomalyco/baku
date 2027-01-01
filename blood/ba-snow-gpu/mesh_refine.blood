@@ -1,0 +1,1095 @@
+namespace ba_snow_gpu
+
+// GPU-resident deterministic snow mesh refinement and per-block dirty hashing.
+// Exact port of crates/ba-snow-gpu/src/mesh_refine.rs. All 24 refine_* kernels
+// use UBO D (REFINE_UBO_WORDS = 12) and the SLOT_CONTRACT binding map.
+
+pub const REFINE_NORMAL_ITERS: u32 = 10u32
+pub const REFINE_VERTEX_ITERS: u32 = 6u32
+pub const REFINE_WET_ITERS: u32 = 6u32
+pub const REFINE_STAIN_ITERS: u32 = 10u32
+pub const REFINE_DILATE_ITERS: u32 = 2u32
+
+// Slot of the packed RefinedVertex output inside RefineGpu.pool.
+pub const REF_SLOT_REFINED_OUT: u32 = 0u32
+
+priv const mr_SLOT_COUNT: u32 = 22u32
+priv const mr_SLOT_PARAMS: u32 = 1u32
+priv const mr_SLOT_FLAGS: u32 = 2u32
+priv const mr_SLOT_IND_ARGS: u32 = 3u32
+priv const mr_SLOT_HASHES: u32 = 4u32
+priv const mr_SLOT_V_OFF: u32 = 5u32
+priv const mr_SLOT_V_CUR: u32 = 6u32
+priv const mr_SLOT_SCAN_MID: u32 = 7u32
+priv const mr_SLOT_SCAN_TOP: u32 = 8u32
+priv const mr_SLOT_V2T: u32 = 9u32
+priv const mr_SLOT_ADJ_NB: u32 = 10u32
+priv const mr_SLOT_ADJ_W: u32 = 11u32
+priv const mr_SLOT_W_TOTAL: u32 = 12u32
+priv const mr_SLOT_POS_A: u32 = 13u32
+priv const mr_SLOT_POS_B: u32 = 14u32
+priv const mr_SLOT_NRM_A: u32 = 15u32
+priv const mr_SLOT_NRM_B: u32 = 16u32
+priv const mr_SLOT_SURF_OUT: u32 = 17u32
+priv const mr_SLOT_STAIN_A: u32 = 18u32
+priv const mr_SLOT_STAIN_B: u32 = 19u32
+priv const mr_SLOT_WG_A: u32 = 20u32
+priv const mr_SLOT_WG_B: u32 = 21u32
+
+priv const mr_REFINED_VERTEX_BYTES: u64 = 48u64
+priv const mr_BLOCK_HASH_BYTES: u64 = 24u64
+
+// Kernel order in RefineGpu.kernels (matches k_registry.all_kernel_names).
+priv const mr_K_INIT_VERTS: u64 = 0u64
+priv const mr_K_INIT_VERTS_STAIN: u64 = 1u64
+priv const mr_K_PLAN_STAIN: u64 = 2u64
+priv const mr_K_FLIP_QUADS: u64 = 3u64
+priv const mr_K_COUNT_V2T: u64 = 4u64
+priv const mr_K_SCAN_V2T_CHUNK: u64 = 5u64
+priv const mr_K_SCAN_V2T_MID: u64 = 6u64
+priv const mr_K_SCAN_V2T_TOP: u64 = 7u64
+priv const mr_K_SCAN_V2T_FINISH: u64 = 8u64
+priv const mr_K_FILL_V2T: u64 = 9u64
+priv const mr_K_BUILD_ADJ_AND_NORMALS: u64 = 10u64
+priv const mr_K_FILTER_NORMALS: u64 = 11u64
+priv const mr_K_PROJECT_VERTS: u64 = 12u64
+priv const mr_K_FINALIZE_NORMALS: u64 = 13u64
+priv const mr_K_COMPUTE_COT_WEIGHTS: u64 = 14u64
+priv const mr_K_DIFFUSE_STATE: u64 = 15u64
+priv const mr_K_DIFFUSE_STAIN_WET: u64 = 16u64
+priv const mr_K_DIFFUSE_STAIN_ONLY: u64 = 17u64
+priv const mr_K_UNPREMULTIPLY_STAIN: u64 = 18u64
+priv const mr_K_DILATE_STAIN_RGB: u64 = 19u64
+priv const mr_K_PACK_REFINED: u64 = 20u64
+priv const mr_K_PACK_REFINED_STAIN: u64 = 21u64
+priv const mr_K_BLOCK_HASH: u64 = 22u64
+priv const mr_K_BLOCK_HASH_COUPLED: u64 = 23u64
+
+pub linear struct RefineGpu {
+    pub pool: GpuBufPool
+    priv kernels: Vec<GpuKernel>
+    priv vert_cap: u32
+    priv tri_cap: u32
+    priv stain_cap: u32
+    priv hash_cap: u32
+}
+
+priv fn mr_dual0(b: u32, slot: u32) -> DualBind {
+    DualBind {
+        binding: b,
+        source: 0u8,
+        slot: slot,
+        offset: 0u64,
+        size: 0u64,
+        dynamic: false
+    }
+}
+
+priv fn mr_dual1(b: u32, slot: u32) -> DualBind {
+    DualBind {
+        binding: b,
+        source: 1u8,
+        slot: slot,
+        offset: 0u64,
+        size: 0u64,
+        dynamic: false
+    }
+}
+
+priv fn mr_destroy_kernels(move kernels: Vec<GpuKernel>) needs { graphics.gpu.Gpu } {
+    kernels.drain_with { move k => GpuKernel.destroy(move k) }
+}
+
+priv fn mr_alloc_put(
+    mut r: RefineGpu,
+    slot: u32,
+    kind: str,
+    bytes: u64,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    let buf = gpu_create_storage(kind, bytes, gpu_usage_empty())?
+    r.pool.set(slot, move buf)
+}
+
+priv fn mr_poll_wait() needs { graphics.gpu.Gpu } fails { SnowError } {
+    // Flush and wait for submitted work after freeing large scratch sets.
+    let enc = graphics.gpu.Gpu.begin_encoder() catch {
+        cause => fail err_from_gpu_detail(cause, "refine poll encoder")
+    }
+    let _ = gpu_submit_wait(move enc)?
+}
+
+priv fn mr_ensure_small(mut r: RefineGpu) needs { graphics.gpu.Gpu } fails { SnowError } {
+    if !r.pool.has(mr_SLOT_PARAMS) {
+        let buf = gpu_create_uniform(48u64)?
+        r.pool.set(mr_SLOT_PARAMS, move buf)
+    }
+    if !r.pool.has(mr_SLOT_FLAGS) {
+        let buf = gpu_create_storage("snow refine flags", 16u64, gpu_usage_empty())?
+        r.pool.set(mr_SLOT_FLAGS, move buf)
+    }
+    if !r.pool.has(mr_SLOT_IND_ARGS) {
+        let buf = gpu_create_storage("snow refine args", 32u64, gpu_usage_indirect())?
+        r.pool.set(mr_SLOT_IND_ARGS, move buf)
+    }
+}
+
+priv fn mr_bind2(
+    k: GpuKernel,
+    pool_a: GpuBufPool,
+    pool_b: GpuBufPool,
+    binds: [DualBind],
+    mut trash: GpuBindTrash,
+) -> u64 needs { graphics.gpu.Gpu } fails { SnowError } {
+    let b = gpu_bind_two_pools(k, pool_a, pool_b, binds)?
+    trash.push(move b)
+    trash.items.len_linear() - 1u64
+}
+
+priv fn mr_dispatch_at(
+    move enc: graphics.gpu.Encoder,
+    k: GpuKernel,
+    trash: GpuBindTrash,
+    bind_index: u64,
+    groups: u32,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let out = gpu_pass_dispatch(
+        move enc,
+        k,
+        trash.items.view_linear()[bind_index],
+        Option.None,
+        groups,
+    )?
+    move out
+}
+
+priv fn mr_dispatch_indirect_at(
+    move enc: graphics.gpu.Encoder,
+    k: GpuKernel,
+    trash: GpuBindTrash,
+    bind_index: u64,
+    pool: GpuBufPool,
+    args_slot: u32,
+    args_offset: u64,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let out = gpu_pass_indirect_pool(
+        move enc,
+        k,
+        trash.items.view_linear()[bind_index],
+        Option.None,
+        pool,
+        args_slot,
+        args_offset,
+    )?
+    move out
+}
+
+pub fn RefineGpu.new() -> RefineGpu needs { graphics.gpu.Gpu } fails { SnowError } {
+    let kernels = Vec.new_linear<GpuKernel>()
+    {
+        errdefer mr_destroy_kernels(move kernels)
+        let k0 = compile_named_kernel("refine_init_verts")?
+        kernels.push_linear(move k0)
+        let k1 = compile_named_kernel("refine_init_verts_stain")?
+        kernels.push_linear(move k1)
+        let k2 = compile_named_kernel("refine_plan_stain")?
+        kernels.push_linear(move k2)
+        let k3 = compile_named_kernel("refine_flip_quads")?
+        kernels.push_linear(move k3)
+        let k4 = compile_named_kernel("refine_count_v2t")?
+        kernels.push_linear(move k4)
+        let k5 = compile_named_kernel("refine_scan_v2t_chunk")?
+        kernels.push_linear(move k5)
+        let k6 = compile_named_kernel("refine_scan_v2t_mid")?
+        kernels.push_linear(move k6)
+        let k7 = compile_named_kernel("refine_scan_v2t_top")?
+        kernels.push_linear(move k7)
+        let k8 = compile_named_kernel("refine_scan_v2t_finish")?
+        kernels.push_linear(move k8)
+        let k9 = compile_named_kernel("refine_fill_v2t")?
+        kernels.push_linear(move k9)
+        let k10 = compile_named_kernel("refine_build_adj_and_normals")?
+        kernels.push_linear(move k10)
+        let k11 = compile_named_kernel("refine_filter_normals")?
+        kernels.push_linear(move k11)
+        let k12 = compile_named_kernel("refine_project_verts")?
+        kernels.push_linear(move k12)
+        let k13 = compile_named_kernel("refine_finalize_normals")?
+        kernels.push_linear(move k13)
+        let k14 = compile_named_kernel("refine_compute_cot_weights")?
+        kernels.push_linear(move k14)
+        let k15 = compile_named_kernel("refine_diffuse_state")?
+        kernels.push_linear(move k15)
+        let k16 = compile_named_kernel("refine_diffuse_stain_wet")?
+        kernels.push_linear(move k16)
+        let k17 = compile_named_kernel("refine_diffuse_stain_only")?
+        kernels.push_linear(move k17)
+        let k18 = compile_named_kernel("refine_unpremultiply_stain")?
+        kernels.push_linear(move k18)
+        let k19 = compile_named_kernel("refine_dilate_stain_rgb")?
+        kernels.push_linear(move k19)
+        let k20 = compile_named_kernel("refine_pack_refined")?
+        kernels.push_linear(move k20)
+        let k21 = compile_named_kernel("refine_pack_refined_stain")?
+        kernels.push_linear(move k21)
+        let k22 = compile_named_kernel("refine_block_hash")?
+        kernels.push_linear(move k22)
+        let k23 = compile_named_kernel("refine_block_hash_coupled")?
+        kernels.push_linear(move k23)
+    }
+    let pool = GpuBufPool.new(mr_SLOT_COUNT.to_u64())
+    RefineGpu {
+        pool: move pool,
+        kernels: move kernels,
+        vert_cap: 0u32,
+        tri_cap: 0u32,
+        stain_cap: 0u32,
+        hash_cap: 0u32
+    }
+}
+
+pub fn RefineGpu.destroy(move r: RefineGpu) needs { graphics.gpu.Gpu } {
+    let RefineGpu { pool, kernels, vert_cap: _, tri_cap: _, stain_cap: _, hash_cap: _ } = move r
+    mr_destroy_kernels(move kernels)
+    GpuBufPool.destroy(move pool)
+}
+
+pub fn RefineGpu.vram_bytes(r: RefineGpu) -> u64 {
+    r.pool.total_bytes()
+}
+
+pub fn RefineGpu.release_scratch(mut r: RefineGpu) needs { graphics.gpu.Gpu } {
+    let s = 0u32
+    while s < mr_SLOT_COUNT {
+        let _ = r.pool.remove(s)
+        s += 1u32
+    }
+    r.vert_cap = 0u32
+    r.tri_cap = 0u32
+    r.stain_cap = 0u32
+    r.hash_cap = 0u32
+}
+
+pub fn RefineGpu.ensure_capacity(
+    mut r: RefineGpu,
+    verts: u32,
+    tris: u32,
+    with_stain: bool,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    mr_ensure_small(mut r)?
+    let freed: u64 = 0u64
+    let grow_v: bool = verts > r.vert_cap
+    let grow_t: bool = tris > r.tri_cap
+    let grow_s: bool = with_stain && verts > r.stain_cap
+    if grow_v {
+        freed += r.pool.remove(mr_SLOT_V_OFF)
+        freed += r.pool.remove(mr_SLOT_V_CUR)
+        freed += r.pool.remove(mr_SLOT_SCAN_MID)
+        freed += r.pool.remove(mr_SLOT_SCAN_TOP)
+        freed += r.pool.remove(mr_SLOT_W_TOTAL)
+        freed += r.pool.remove(mr_SLOT_POS_A)
+        freed += r.pool.remove(mr_SLOT_POS_B)
+        freed += r.pool.remove(mr_SLOT_NRM_A)
+        freed += r.pool.remove(mr_SLOT_NRM_B)
+        freed += r.pool.remove(mr_SLOT_SURF_OUT)
+        freed += r.pool.remove(REF_SLOT_REFINED_OUT)
+        r.vert_cap = 0u32
+    }
+    if grow_t {
+        freed += r.pool.remove(mr_SLOT_V2T)
+        freed += r.pool.remove(mr_SLOT_ADJ_NB)
+        freed += r.pool.remove(mr_SLOT_ADJ_W)
+        r.tri_cap = 0u32
+    }
+    if grow_s {
+        freed += r.pool.remove(mr_SLOT_STAIN_A)
+        freed += r.pool.remove(mr_SLOT_STAIN_B)
+        freed += r.pool.remove(mr_SLOT_WG_A)
+        freed += r.pool.remove(mr_SLOT_WG_B)
+        r.stain_cap = 0u32
+    }
+    if freed >= 64u64 * 1024u64 * 1024u64 {
+        mr_poll_wait()?
+    }
+    if grow_v {
+        let target: u32 = verts.saturating_add(verts / 8u32).saturating_add(64u32)
+        let v: u64 = target.to_u64()
+        let c0 = div_ceil_u64(v, 256u64)
+        let chunks: u64 = if c0 == 0u64 { 1u64 } else { c0 }
+        let t0 = div_ceil_u64(chunks, 256u64)
+        let tops: u64 = if t0 == 0u64 { 1u64 } else { t0 }
+        mr_alloc_put(mut r, mr_SLOT_V_OFF, "snow refine v_off", (v + 1u64) * 4u64)?
+        mr_alloc_put(mut r, mr_SLOT_V_CUR, "snow refine v_cur", v * 4u64)?
+        mr_alloc_put(mut r, mr_SLOT_SCAN_MID, "snow refine scan_mid", chunks * 4u64)?
+        mr_alloc_put(mut r, mr_SLOT_SCAN_TOP, "snow refine scan_top", tops * 4u64)?
+        mr_alloc_put(mut r, mr_SLOT_W_TOTAL, "snow refine w_total", v * 4u64)?
+        mr_alloc_put(mut r, mr_SLOT_POS_A, "snow refine pos_a", v * 16u64)?
+        mr_alloc_put(mut r, mr_SLOT_POS_B, "snow refine pos_b", v * 16u64)?
+        mr_alloc_put(mut r, mr_SLOT_NRM_A, "snow refine nrm_a", v * 16u64)?
+        mr_alloc_put(mut r, mr_SLOT_NRM_B, "snow refine nrm_b", v * 16u64)?
+        mr_alloc_put(mut r, mr_SLOT_SURF_OUT, "snow refine surf", v * 16u64)?
+        mr_alloc_put(mut r, REF_SLOT_REFINED_OUT, "snow refined vertices", v * mr_REFINED_VERTEX_BYTES)?
+        r.vert_cap = target
+    }
+    if grow_t {
+        let target: u32 = tris.saturating_add(tris / 8u32).saturating_add(128u32)
+        let t: u64 = target.to_u64()
+        mr_alloc_put(mut r, mr_SLOT_V2T, "snow refine v2t", t * 12u64)?
+        mr_alloc_put(mut r, mr_SLOT_ADJ_NB, "snow refine adj_nb", t * 24u64)?
+        mr_alloc_put(mut r, mr_SLOT_ADJ_W, "snow refine adj_w", t * 24u64)?
+        r.tri_cap = target
+    }
+    if grow_s {
+        let target: u32 = verts.saturating_add(verts / 8u32).saturating_add(64u32)
+        let v: u64 = target.to_u64()
+        mr_alloc_put(mut r, mr_SLOT_STAIN_A, "snow refine stain_a", v * 16u64)?
+        mr_alloc_put(mut r, mr_SLOT_STAIN_B, "snow refine stain_b", v * 16u64)?
+        mr_alloc_put(mut r, mr_SLOT_WG_A, "snow refine wg_a", v * 8u64)?
+        mr_alloc_put(mut r, mr_SLOT_WG_B, "snow refine wg_b", v * 8u64)?
+        r.stain_cap = target
+    }
+}
+
+pub fn RefineGpu.compute_block_hashes(
+    mut r: RefineGpu,
+    solver_pool: GpuBufPool,
+    p_side: u8,
+    blocks: u32,
+    coupled: bool,
+    mut staging: Staging,
+) -> Vec<BlockHash> needs { graphics.gpu.Gpu } fails { SnowError } {
+    if blocks == 0u32 {
+        return Vec.new<BlockHash>()
+    }
+    mr_ensure_small(mut r)?
+    if blocks > r.hash_cap {
+        let target: u32 = blocks.saturating_add(blocks / 8u32).saturating_add(64u32)
+        let _ = r.pool.remove(mr_SLOT_HASHES)
+        let bytes: u64 = target.to_u64() * mr_BLOCK_HASH_BYTES
+        mr_alloc_put(mut r, mr_SLOT_HASHES, "snow block hashes", bytes)?
+        r.hash_cap = target
+    }
+    let pwords: [u32; 12] = [0u32; 12]
+    pwords[11u64] = blocks
+    r.pool.write_words(mr_SLOT_PARAMS, 0u64, pwords)?
+    let trash = GpuBindTrash.new()
+    defer GpuBindTrash.destroy(move trash)
+    let kernel_index: u64 = if coupled { mr_K_BLOCK_HASH_COUPLED } else { mr_K_BLOCK_HASH }
+    let bind_index: u64 = 0u64
+    if coupled {
+        bind_index = mr_bind2(
+            r.kernels.view_linear()[kernel_index],
+            r.pool,
+            solver_pool,
+            [
+                mr_dual0(0u32, mr_SLOT_PARAMS),
+                mr_dual1(1u32, slot_strain_a(p_side)),
+                mr_dual1(2u32, slot_motion(p_side)),
+                mr_dual1(8u32, SLOT_FULL_KEYS),
+                mr_dual1(9u32, SLOT_FULL_PAGES),
+                mr_dual1(10u32, SLOT_CELLS),
+                mr_dual1(11u32, slot_place(p_side)),
+                mr_dual1(12u32, slot_strain_b(p_side)),
+                mr_dual1(13u32, slot_wet_stain(p_side)),
+                mr_dual0(16u32, mr_SLOT_HASHES)
+            ],
+            mut trash,
+        )?
+    } else {
+        bind_index = mr_bind2(
+            r.kernels.view_linear()[kernel_index],
+            r.pool,
+            solver_pool,
+            [
+                mr_dual0(0u32, mr_SLOT_PARAMS),
+                mr_dual1(1u32, slot_strain_a(p_side)),
+                mr_dual1(2u32, slot_motion(p_side)),
+                mr_dual1(8u32, SLOT_FULL_KEYS),
+                mr_dual1(9u32, SLOT_FULL_PAGES),
+                mr_dual1(10u32, SLOT_CELLS),
+                mr_dual1(11u32, slot_place(p_side)),
+                mr_dual1(12u32, slot_strain_b(p_side)),
+                mr_dual0(16u32, mr_SLOT_HASHES)
+            ],
+            mut trash,
+        )?
+    }
+    let enc0 = graphics.gpu.Gpu.begin_encoder() catch {
+        cause => fail err_from_gpu_detail(cause, "snow block hash encoder")
+    }
+    let enc1 = mr_dispatch_at(move enc0, r.kernels.view_linear()[kernel_index], trash, bind_index, blocks)?
+    let _ = gpu_submit_wait(move enc1)?
+    let hash_len: u64 = blocks.to_u64() * mr_BLOCK_HASH_BYTES
+    let ranges: [ReadRange; 1] = [ReadRange { slot: mr_SLOT_HASHES, offset: 0u64, len: hash_len }]
+    let raw = staging.read_pool_ranges(r.pool, ranges)?
+    let out = Vec.with_capacity<BlockHash>(blocks.to_u64())
+    let i = 0u64
+    while i < blocks.to_u64() {
+        out.push(BlockHash.unpack_at(raw.view_of(), i * mr_BLOCK_HASH_BYTES))
+        i += 1u64
+    }
+    move out
+}
+
+pub fn RefineGpu.encode(
+    mut r: RefineGpu,
+    move enc: graphics.gpu.Encoder,
+    solver_pool: GpuBufPool,
+    verts_slot: u32,
+    tris_slot: u32,
+    verts: u32,
+    quads: u32,
+    cell: f32,
+    with_stain: bool,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let tris64: u64 = quads.to_u64() * 2u64
+    if tris64 > std.u32.MAX.to_u64() {
+        graphics.gpu.Gpu.discard_encoder(move enc)
+        fail err_overflow("snow refine triangles", tris64, std.u32.MAX.to_u64())
+    }
+    let tris: u32 = tris64.to_u32()
+    if verts == 0u32 || tris == 0u32 {
+        return move enc
+    }
+    let scan_chunks0 = div_ceil_u32(verts, 256u32)
+    let scan_chunks: u32 = if scan_chunks0 == 0u32 { 1u32 } else { scan_chunks0 }
+    let scan_tops0 = div_ceil_u32(scan_chunks, 256u32)
+    let scan_tops: u32 = if scan_tops0 == 0u32 { 1u32 } else { scan_tops0 }
+    let vgroups: u32 = div_ceil_u32(verts, 256u32)
+    let qgroups: u32 = div_ceil_u32(quads, 256u32)
+    let tgroups: u32 = div_ceil_u32(tris, 256u32)
+    let k_init: u64 = if with_stain { mr_K_INIT_VERTS_STAIN } else { mr_K_INIT_VERTS }
+    let plan_groups: u32 = if with_stain { 1u32 } else { 0u32 }
+
+    let b_init: u64 = 0u64
+    let b_plan: u64 = 0u64
+    let b_flip: u64 = 0u64
+    let b_count: u64 = 0u64
+    let b_sc: u64 = 0u64
+    let b_sm: u64 = 0u64
+    let b_st: u64 = 0u64
+    let b_sf: u64 = 0u64
+    let b_fill: u64 = 0u64
+    let b_build: u64 = 0u64
+    let b_fn_ab: u64 = 0u64
+    let b_fn_ba: u64 = 0u64
+    let b_pv_ab: u64 = 0u64
+    let b_pv_ba: u64 = 0u64
+    let b_fin: u64 = 0u64
+    let b_cot: u64 = 0u64
+    let b_state: u64 = 0u64
+    let b_sw_ab: u64 = 0u64
+    let b_sw_ba: u64 = 0u64
+    let b_so_ab: u64 = 0u64
+    let b_so_ba: u64 = 0u64
+    let b_unpre: u64 = 0u64
+    let b_dil_ab: u64 = 0u64
+    let b_dil_ba: u64 = 0u64
+    let b_pack_stain: u64 = 0u64
+    let b_pack_plain: u64 = 0u64
+
+    {
+        errdefer graphics.gpu.Gpu.discard_encoder(move enc)
+        r.ensure_capacity(verts, tris, with_stain)?
+        let inv_2s2: f32 = 1.0f32 / (2.0f32 * (0.85f32 * cell) * (0.85f32 * cell))
+        let inv_sh2: f32 = 1.0f32 / ((0.06f32 * cell) * (0.06f32 * cell))
+        let max_step: f32 = 0.04f32 * cell
+        let max_total: f32 = 0.10f32 * cell
+        let wst: u32 = if with_stain { 1u32 } else { 0u32 }
+        let pwords: [u32; 12] = [
+            verts,
+            quads,
+            tris,
+            wst,
+            std.f32.to_bits(cell),
+            std.f32.to_bits(inv_2s2),
+            std.f32.to_bits(inv_sh2),
+            std.f32.to_bits(max_step),
+            std.f32.to_bits(max_total),
+            scan_chunks,
+            scan_tops,
+            0u32
+        ]
+        r.pool.write_words(mr_SLOT_PARAMS, 0u64, pwords)?
+        r.pool.fill_enc(mut enc, mr_SLOT_V_OFF, 0u64, (verts.to_u64() + 1u64) * 4u64, 0u32)?
+        if with_stain {
+            r.pool.fill_enc(mut enc, mr_SLOT_FLAGS, 0u64, 16u64, 0u32)?
+        }
+        if with_stain {
+            b_init = mr_bind2(
+                r.kernels.view_linear()[mr_K_INIT_VERTS_STAIN],
+                r.pool,
+                solver_pool,
+                [
+                    mr_dual0(0u32, mr_SLOT_PARAMS),
+                    mr_dual1(8u32, verts_slot),
+                    mr_dual0(16u32, mr_SLOT_POS_A),
+                    mr_dual0(19u32, mr_SLOT_STAIN_A),
+                    mr_dual0(20u32, mr_SLOT_WG_A),
+                    mr_dual0(26u32, mr_SLOT_FLAGS)
+                ],
+                mut trash,
+            )?
+        } else {
+            b_init = mr_bind2(
+                r.kernels.view_linear()[mr_K_INIT_VERTS],
+                r.pool,
+                solver_pool,
+                [
+                    mr_dual0(0u32, mr_SLOT_PARAMS),
+                    mr_dual1(8u32, verts_slot),
+                    mr_dual0(16u32, mr_SLOT_POS_A)
+                ],
+                mut trash,
+            )?
+        }
+        b_plan = mr_bind2(
+            r.kernels.view_linear()[mr_K_PLAN_STAIN],
+            r.pool,
+            solver_pool,
+            [
+                mr_dual0(0u32, mr_SLOT_PARAMS),
+                mr_dual0(26u32, mr_SLOT_FLAGS),
+                mr_dual0(30u32, mr_SLOT_IND_ARGS)
+            ],
+            mut trash,
+        )?
+        b_flip = mr_bind2(
+            r.kernels.view_linear()[mr_K_FLIP_QUADS],
+            r.pool,
+            solver_pool,
+            [
+                mr_dual0(0u32, mr_SLOT_PARAMS),
+                mr_dual0(1u32, mr_SLOT_POS_A),
+                mr_dual1(27u32, tris_slot)
+            ],
+            mut trash,
+        )?
+        b_count = mr_bind2(
+            r.kernels.view_linear()[mr_K_COUNT_V2T],
+            r.pool,
+            solver_pool,
+            [
+                mr_dual0(0u32, mr_SLOT_PARAMS),
+                mr_dual1(9u32, tris_slot),
+                mr_dual0(24u32, mr_SLOT_V_OFF)
+            ],
+            mut trash,
+        )?
+        b_sc = mr_bind2(
+            r.kernels.view_linear()[mr_K_SCAN_V2T_CHUNK],
+            r.pool,
+            solver_pool,
+            [
+                mr_dual0(0u32, mr_SLOT_PARAMS),
+                mr_dual0(24u32, mr_SLOT_V_OFF),
+                mr_dual0(28u32, mr_SLOT_SCAN_MID)
+            ],
+            mut trash,
+        )?
+        b_sm = mr_bind2(
+            r.kernels.view_linear()[mr_K_SCAN_V2T_MID],
+            r.pool,
+            solver_pool,
+            [
+                mr_dual0(0u32, mr_SLOT_PARAMS),
+                mr_dual0(28u32, mr_SLOT_SCAN_MID),
+                mr_dual0(29u32, mr_SLOT_SCAN_TOP)
+            ],
+            mut trash,
+        )?
+        b_st = mr_bind2(
+            r.kernels.view_linear()[mr_K_SCAN_V2T_TOP],
+            r.pool,
+            solver_pool,
+            [
+                mr_dual0(0u32, mr_SLOT_PARAMS),
+                mr_dual0(24u32, mr_SLOT_V_OFF),
+                mr_dual0(29u32, mr_SLOT_SCAN_TOP)
+            ],
+            mut trash,
+        )?
+        b_sf = mr_bind2(
+            r.kernels.view_linear()[mr_K_SCAN_V2T_FINISH],
+            r.pool,
+            solver_pool,
+            [
+                mr_dual0(0u32, mr_SLOT_PARAMS),
+                mr_dual0(24u32, mr_SLOT_V_OFF),
+                mr_dual0(25u32, mr_SLOT_V_CUR),
+                mr_dual0(28u32, mr_SLOT_SCAN_MID),
+                mr_dual0(29u32, mr_SLOT_SCAN_TOP)
+            ],
+            mut trash,
+        )?
+        b_fill = mr_bind2(
+            r.kernels.view_linear()[mr_K_FILL_V2T],
+            r.pool,
+            solver_pool,
+            [
+                mr_dual0(0u32, mr_SLOT_PARAMS),
+                mr_dual1(9u32, tris_slot),
+                mr_dual0(21u32, mr_SLOT_V2T),
+                mr_dual0(25u32, mr_SLOT_V_CUR)
+            ],
+            mut trash,
+        )?
+        b_build = mr_bind2(
+            r.kernels.view_linear()[mr_K_BUILD_ADJ_AND_NORMALS],
+            r.pool,
+            solver_pool,
+            [
+                mr_dual0(0u32, mr_SLOT_PARAMS),
+                mr_dual0(1u32, mr_SLOT_POS_A),
+                mr_dual1(8u32, verts_slot),
+                mr_dual1(9u32, tris_slot),
+                mr_dual0(10u32, mr_SLOT_V_OFF),
+                mr_dual0(17u32, mr_SLOT_NRM_A),
+                mr_dual0(21u32, mr_SLOT_V2T),
+                mr_dual0(22u32, mr_SLOT_ADJ_NB),
+                mr_dual0(25u32, mr_SLOT_V_CUR)
+            ],
+            mut trash,
+        )?
+        b_fn_ab = mr_bind2(
+            r.kernels.view_linear()[mr_K_FILTER_NORMALS],
+            r.pool,
+            solver_pool,
+            [
+                mr_dual0(0u32, mr_SLOT_PARAMS),
+                mr_dual0(1u32, mr_SLOT_POS_A),
+                mr_dual0(2u32, mr_SLOT_NRM_A),
+                mr_dual1(8u32, verts_slot),
+                mr_dual0(10u32, mr_SLOT_V_OFF),
+                mr_dual0(11u32, mr_SLOT_V_CUR),
+                mr_dual0(13u32, mr_SLOT_ADJ_NB),
+                mr_dual0(17u32, mr_SLOT_NRM_B)
+            ],
+            mut trash,
+        )?
+        b_fn_ba = mr_bind2(
+            r.kernels.view_linear()[mr_K_FILTER_NORMALS],
+            r.pool,
+            solver_pool,
+            [
+                mr_dual0(0u32, mr_SLOT_PARAMS),
+                mr_dual0(1u32, mr_SLOT_POS_A),
+                mr_dual0(2u32, mr_SLOT_NRM_B),
+                mr_dual1(8u32, verts_slot),
+                mr_dual0(10u32, mr_SLOT_V_OFF),
+                mr_dual0(11u32, mr_SLOT_V_CUR),
+                mr_dual0(13u32, mr_SLOT_ADJ_NB),
+                mr_dual0(17u32, mr_SLOT_NRM_A)
+            ],
+            mut trash,
+        )?
+        b_pv_ab = mr_bind2(
+            r.kernels.view_linear()[mr_K_PROJECT_VERTS],
+            r.pool,
+            solver_pool,
+            [
+                mr_dual0(0u32, mr_SLOT_PARAMS),
+                mr_dual0(1u32, mr_SLOT_POS_A),
+                mr_dual0(2u32, mr_SLOT_NRM_A),
+                mr_dual1(8u32, verts_slot),
+                mr_dual0(10u32, mr_SLOT_V_OFF),
+                mr_dual0(11u32, mr_SLOT_V_CUR),
+                mr_dual0(13u32, mr_SLOT_ADJ_NB),
+                mr_dual0(16u32, mr_SLOT_POS_B)
+            ],
+            mut trash,
+        )?
+        b_pv_ba = mr_bind2(
+            r.kernels.view_linear()[mr_K_PROJECT_VERTS],
+            r.pool,
+            solver_pool,
+            [
+                mr_dual0(0u32, mr_SLOT_PARAMS),
+                mr_dual0(1u32, mr_SLOT_POS_B),
+                mr_dual0(2u32, mr_SLOT_NRM_A),
+                mr_dual1(8u32, verts_slot),
+                mr_dual0(10u32, mr_SLOT_V_OFF),
+                mr_dual0(11u32, mr_SLOT_V_CUR),
+                mr_dual0(13u32, mr_SLOT_ADJ_NB),
+                mr_dual0(16u32, mr_SLOT_POS_A)
+            ],
+            mut trash,
+        )?
+        b_fin = mr_bind2(
+            r.kernels.view_linear()[mr_K_FINALIZE_NORMALS],
+            r.pool,
+            solver_pool,
+            [
+                mr_dual0(0u32, mr_SLOT_PARAMS),
+                mr_dual0(2u32, mr_SLOT_NRM_A),
+                mr_dual1(8u32, verts_slot),
+                mr_dual0(17u32, mr_SLOT_NRM_B)
+            ],
+            mut trash,
+        )?
+        b_cot = mr_bind2(
+            r.kernels.view_linear()[mr_K_COMPUTE_COT_WEIGHTS],
+            r.pool,
+            solver_pool,
+            [
+                mr_dual0(0u32, mr_SLOT_PARAMS),
+                mr_dual0(1u32, mr_SLOT_POS_A),
+                mr_dual0(2u32, mr_SLOT_NRM_B),
+                mr_dual1(9u32, tris_slot),
+                mr_dual0(10u32, mr_SLOT_V_OFF),
+                mr_dual0(11u32, mr_SLOT_V_CUR),
+                mr_dual0(12u32, mr_SLOT_V2T),
+                mr_dual0(13u32, mr_SLOT_ADJ_NB),
+                mr_dual0(21u32, mr_SLOT_ADJ_W),
+                mr_dual0(22u32, mr_SLOT_W_TOTAL)
+            ],
+            mut trash,
+        )?
+        b_state = mr_bind2(
+            r.kernels.view_linear()[mr_K_DIFFUSE_STATE],
+            r.pool,
+            solver_pool,
+            [
+                mr_dual0(0u32, mr_SLOT_PARAMS),
+                mr_dual0(6u32, mr_SLOT_ADJ_W),
+                mr_dual0(7u32, mr_SLOT_W_TOTAL),
+                mr_dual1(8u32, verts_slot),
+                mr_dual0(10u32, mr_SLOT_V_OFF),
+                mr_dual0(11u32, mr_SLOT_V_CUR),
+                mr_dual0(13u32, mr_SLOT_ADJ_NB),
+                mr_dual0(18u32, mr_SLOT_SURF_OUT)
+            ],
+            mut trash,
+        )?
+        if with_stain {
+            b_sw_ab = mr_bind2(
+                r.kernels.view_linear()[mr_K_DIFFUSE_STAIN_WET],
+                r.pool,
+                solver_pool,
+                [
+                    mr_dual0(0u32, mr_SLOT_PARAMS),
+                    mr_dual0(4u32, mr_SLOT_STAIN_A),
+                    mr_dual0(5u32, mr_SLOT_WG_A),
+                    mr_dual0(6u32, mr_SLOT_ADJ_W),
+                    mr_dual0(7u32, mr_SLOT_W_TOTAL),
+                    mr_dual0(10u32, mr_SLOT_V_OFF),
+                    mr_dual0(11u32, mr_SLOT_V_CUR),
+                    mr_dual0(13u32, mr_SLOT_ADJ_NB),
+                    mr_dual0(19u32, mr_SLOT_STAIN_B),
+                    mr_dual0(20u32, mr_SLOT_WG_B)
+                ],
+                mut trash,
+            )?
+            b_sw_ba = mr_bind2(
+                r.kernels.view_linear()[mr_K_DIFFUSE_STAIN_WET],
+                r.pool,
+                solver_pool,
+                [
+                    mr_dual0(0u32, mr_SLOT_PARAMS),
+                    mr_dual0(4u32, mr_SLOT_STAIN_B),
+                    mr_dual0(5u32, mr_SLOT_WG_B),
+                    mr_dual0(6u32, mr_SLOT_ADJ_W),
+                    mr_dual0(7u32, mr_SLOT_W_TOTAL),
+                    mr_dual0(10u32, mr_SLOT_V_OFF),
+                    mr_dual0(11u32, mr_SLOT_V_CUR),
+                    mr_dual0(13u32, mr_SLOT_ADJ_NB),
+                    mr_dual0(19u32, mr_SLOT_STAIN_A),
+                    mr_dual0(20u32, mr_SLOT_WG_A)
+                ],
+                mut trash,
+            )?
+            b_so_ab = mr_bind2(
+                r.kernels.view_linear()[mr_K_DIFFUSE_STAIN_ONLY],
+                r.pool,
+                solver_pool,
+                [
+                    mr_dual0(0u32, mr_SLOT_PARAMS),
+                    mr_dual0(4u32, mr_SLOT_STAIN_A),
+                    mr_dual0(6u32, mr_SLOT_ADJ_W),
+                    mr_dual0(7u32, mr_SLOT_W_TOTAL),
+                    mr_dual0(10u32, mr_SLOT_V_OFF),
+                    mr_dual0(11u32, mr_SLOT_V_CUR),
+                    mr_dual0(13u32, mr_SLOT_ADJ_NB),
+                    mr_dual0(19u32, mr_SLOT_STAIN_B)
+                ],
+                mut trash,
+            )?
+            b_so_ba = mr_bind2(
+                r.kernels.view_linear()[mr_K_DIFFUSE_STAIN_ONLY],
+                r.pool,
+                solver_pool,
+                [
+                    mr_dual0(0u32, mr_SLOT_PARAMS),
+                    mr_dual0(4u32, mr_SLOT_STAIN_B),
+                    mr_dual0(6u32, mr_SLOT_ADJ_W),
+                    mr_dual0(7u32, mr_SLOT_W_TOTAL),
+                    mr_dual0(10u32, mr_SLOT_V_OFF),
+                    mr_dual0(11u32, mr_SLOT_V_CUR),
+                    mr_dual0(13u32, mr_SLOT_ADJ_NB),
+                    mr_dual0(19u32, mr_SLOT_STAIN_A)
+                ],
+                mut trash,
+            )?
+            b_unpre = mr_bind2(
+                r.kernels.view_linear()[mr_K_UNPREMULTIPLY_STAIN],
+                r.pool,
+                solver_pool,
+                [
+                    mr_dual0(0u32, mr_SLOT_PARAMS),
+                    mr_dual0(19u32, mr_SLOT_STAIN_A),
+                    mr_dual0(20u32, mr_SLOT_WG_A)
+                ],
+                mut trash,
+            )?
+            b_dil_ab = mr_bind2(
+                r.kernels.view_linear()[mr_K_DILATE_STAIN_RGB],
+                r.pool,
+                solver_pool,
+                [
+                    mr_dual0(0u32, mr_SLOT_PARAMS),
+                    mr_dual0(4u32, mr_SLOT_STAIN_A),
+                    mr_dual0(10u32, mr_SLOT_V_OFF),
+                    mr_dual0(11u32, mr_SLOT_V_CUR),
+                    mr_dual0(13u32, mr_SLOT_ADJ_NB),
+                    mr_dual0(19u32, mr_SLOT_STAIN_B)
+                ],
+                mut trash,
+            )?
+            b_dil_ba = mr_bind2(
+                r.kernels.view_linear()[mr_K_DILATE_STAIN_RGB],
+                r.pool,
+                solver_pool,
+                [
+                    mr_dual0(0u32, mr_SLOT_PARAMS),
+                    mr_dual0(4u32, mr_SLOT_STAIN_B),
+                    mr_dual0(10u32, mr_SLOT_V_OFF),
+                    mr_dual0(11u32, mr_SLOT_V_CUR),
+                    mr_dual0(13u32, mr_SLOT_ADJ_NB),
+                    mr_dual0(19u32, mr_SLOT_STAIN_A)
+                ],
+                mut trash,
+            )?
+            b_pack_stain = mr_bind2(
+                r.kernels.view_linear()[mr_K_PACK_REFINED_STAIN],
+                r.pool,
+                solver_pool,
+                [
+                    mr_dual0(0u32, mr_SLOT_PARAMS),
+                    mr_dual0(1u32, mr_SLOT_POS_A),
+                    mr_dual0(2u32, mr_SLOT_NRM_B),
+                    mr_dual0(3u32, mr_SLOT_SURF_OUT),
+                    mr_dual0(4u32, mr_SLOT_STAIN_A),
+                    mr_dual0(5u32, mr_SLOT_WG_A),
+                    mr_dual1(8u32, verts_slot),
+                    mr_dual0(23u32, REF_SLOT_REFINED_OUT)
+                ],
+                mut trash,
+            )?
+        } else {
+            b_pack_plain = mr_bind2(
+                r.kernels.view_linear()[mr_K_PACK_REFINED],
+                r.pool,
+                solver_pool,
+                [
+                    mr_dual0(0u32, mr_SLOT_PARAMS),
+                    mr_dual0(1u32, mr_SLOT_POS_A),
+                    mr_dual0(2u32, mr_SLOT_NRM_B),
+                    mr_dual0(3u32, mr_SLOT_SURF_OUT),
+                    mr_dual1(8u32, verts_slot),
+                    mr_dual0(23u32, REF_SLOT_REFINED_OUT)
+                ],
+                mut trash,
+            )?
+        }
+    }
+
+    let cur = mr_dispatch_at(
+        move enc,
+        r.kernels.view_linear()[k_init],
+        trash,
+        b_init,
+        vgroups,
+    )?
+    cur = mr_dispatch_at(
+        move cur,
+        r.kernels.view_linear()[mr_K_PLAN_STAIN],
+        trash,
+        b_plan,
+        plan_groups,
+    )?
+    cur = mr_dispatch_at(move cur, r.kernels.view_linear()[mr_K_FLIP_QUADS], trash, b_flip, qgroups)?
+    cur = mr_dispatch_at(move cur, r.kernels.view_linear()[mr_K_COUNT_V2T], trash, b_count, tgroups)?
+    cur = mr_dispatch_at(move cur, r.kernels.view_linear()[mr_K_SCAN_V2T_CHUNK], trash, b_sc, scan_chunks)?
+    cur = mr_dispatch_at(move cur, r.kernels.view_linear()[mr_K_SCAN_V2T_MID], trash, b_sm, scan_tops)?
+    cur = mr_dispatch_at(move cur, r.kernels.view_linear()[mr_K_SCAN_V2T_TOP], trash, b_st, 1u32)?
+    cur = mr_dispatch_at(move cur, r.kernels.view_linear()[mr_K_SCAN_V2T_FINISH], trash, b_sf, scan_chunks)?
+    cur = mr_dispatch_at(move cur, r.kernels.view_linear()[mr_K_FILL_V2T], trash, b_fill, tgroups)?
+    cur = mr_dispatch_at(move cur, r.kernels.view_linear()[mr_K_BUILD_ADJ_AND_NORMALS], trash, b_build, vgroups)?
+    let ni = 0u32
+    while ni < REFINE_NORMAL_ITERS {
+        let bidx: u64 = if ni % 2u32 == 0u32 { b_fn_ab } else { b_fn_ba }
+        cur = mr_dispatch_at(move cur, r.kernels.view_linear()[mr_K_FILTER_NORMALS], trash, bidx, vgroups)?
+        ni += 1u32
+    }
+    let vi = 0u32
+    while vi < REFINE_VERTEX_ITERS {
+        let bidx: u64 = if vi % 2u32 == 0u32 { b_pv_ab } else { b_pv_ba }
+        cur = mr_dispatch_at(move cur, r.kernels.view_linear()[mr_K_PROJECT_VERTS], trash, bidx, vgroups)?
+        vi += 1u32
+    }
+    cur = mr_dispatch_at(move cur, r.kernels.view_linear()[mr_K_FINALIZE_NORMALS], trash, b_fin, vgroups)?
+    cur = mr_dispatch_at(move cur, r.kernels.view_linear()[mr_K_COMPUTE_COT_WEIGHTS], trash, b_cot, vgroups)?
+    cur = mr_dispatch_at(move cur, r.kernels.view_linear()[mr_K_DIFFUSE_STATE], trash, b_state, vgroups)?
+
+    let done: graphics.gpu.Encoder = if with_stain {
+        let wi = 0u32
+        while wi < REFINE_WET_ITERS {
+            let bidx: u64 = if wi % 2u32 == 0u32 { b_sw_ab } else { b_sw_ba }
+            cur = mr_dispatch_indirect_at(
+                move cur,
+                r.kernels.view_linear()[mr_K_DIFFUSE_STAIN_WET],
+                trash,
+                bidx,
+                r.pool,
+                mr_SLOT_IND_ARGS,
+                0u64,
+            )?
+            wi += 1u32
+        }
+        let extra: u32 = REFINE_STAIN_ITERS - REFINE_WET_ITERS
+        let si = 0u32
+        while si < extra {
+            let bidx: u64 = if si % 2u32 == 0u32 { b_so_ab } else { b_so_ba }
+            cur = mr_dispatch_indirect_at(
+                move cur,
+                r.kernels.view_linear()[mr_K_DIFFUSE_STAIN_ONLY],
+                trash,
+                bidx,
+                r.pool,
+                mr_SLOT_IND_ARGS,
+                16u64,
+            )?
+            si += 1u32
+        }
+        cur = mr_dispatch_indirect_at(
+            move cur,
+            r.kernels.view_linear()[mr_K_UNPREMULTIPLY_STAIN],
+            trash,
+            b_unpre,
+            r.pool,
+            mr_SLOT_IND_ARGS,
+            0u64,
+        )?
+        let di = 0u32
+        while di < REFINE_DILATE_ITERS {
+            let bidx: u64 = if di % 2u32 == 0u32 { b_dil_ab } else { b_dil_ba }
+            cur = mr_dispatch_indirect_at(
+                move cur,
+                r.kernels.view_linear()[mr_K_DILATE_STAIN_RGB],
+                trash,
+                bidx,
+                r.pool,
+                mr_SLOT_IND_ARGS,
+                16u64,
+            )?
+            di += 1u32
+        }
+        cur = mr_dispatch_at(move cur, r.kernels.view_linear()[mr_K_FLIP_QUADS], trash, b_flip, qgroups)?
+        cur = mr_dispatch_at(move cur, r.kernels.view_linear()[mr_K_PACK_REFINED_STAIN], trash, b_pack_stain, vgroups)?
+        move cur
+    } else {
+        cur = mr_dispatch_at(move cur, r.kernels.view_linear()[mr_K_FLIP_QUADS], trash, b_flip, qgroups)?
+        cur = mr_dispatch_at(move cur, r.kernels.view_linear()[mr_K_PACK_REFINED], trash, b_pack_plain, vgroups)?
+        move cur
+    }
+    return move done
+}
+
+pub fn RefineGpu.read_refined_bytes(
+    r: RefineGpu,
+    mut staging: Staging,
+    verts: u32,
+) -> Vec<u8> needs { graphics.gpu.Gpu } fails { SnowError } {
+    if verts == 0u32 {
+        return []
+    }
+    let len: u64 = verts.to_u64() * mr_REFINED_VERTEX_BYTES
+    let ranges: [ReadRange; 1] = [ReadRange { slot: REF_SLOT_REFINED_OUT, offset: 0u64, len: len }]
+    let raw = staging.read_pool_ranges(r.pool, ranges)?
+    move raw
+}
+
+pub fn RefineGpu.refine_standalone(
+    mut r: RefineGpu,
+    raw_verts: [PackedVertex],
+    indices: [u32],
+    cell: f32,
+    with_stain: bool,
+) -> (Vec<RefinedVertex>, Vec<u32>) needs { graphics.gpu.Gpu } fails { SnowError } {
+    let nv64: u64 = raw_verts.len()
+    let ni64: u64 = indices.len()
+    let quads64: u64 = ni64 / 6u64
+    if nv64 == 0u64 || quads64 == 0u64 {
+        let empty = Vec.new<RefinedVertex>()
+        let out_idx = indices.to_vec()
+        return (move empty, move out_idx)
+    }
+    if nv64 > std.u32.MAX.to_u64() {
+        fail err_overflow("refine standalone verts", nv64, std.u32.MAX.to_u64())
+    }
+    if quads64 > std.u32.MAX.to_u64() {
+        fail err_overflow("refine standalone quads", quads64, std.u32.MAX.to_u64())
+    }
+    let verts: u32 = nv64.to_u32()
+    let quads: u32 = quads64.to_u32()
+    let sp = GpuBufPool.new(2u64)
+    defer GpuBufPool.destroy(move sp)
+    let raw_buf = gpu_create_storage("refine standalone verts", nv64 * 32u64, gpu_usage_empty())?
+    sp.set(0u32, move raw_buf)
+    let tris_buf = gpu_create_storage("refine standalone indices", ni64 * 4u64, gpu_usage_empty())?
+    sp.set(1u32, move tris_buf)
+    let vbytes = std.bytes.Bytes.with_capacity(nv64 * 32u64)
+    let vi = 0u64
+    while vi < nv64 {
+        PackedVertex.pack_into(raw_verts[vi], mut vbytes)
+        vi += 1u64
+    }
+    sp.write(0u32, 0u64, vbytes.view_of())?
+    sp.write_words(1u32, 0u64, indices)?
+    let staging = Staging.new()
+    defer Staging.destroy(move staging)
+    let trash = GpuBindTrash.new()
+    defer GpuBindTrash.destroy(move trash)
+    let enc0 = graphics.gpu.Gpu.begin_encoder() catch {
+        cause => fail err_from_gpu_detail(cause, "refine standalone encoder")
+    }
+    let enc1 = r.encode(
+        move enc0,
+        sp,
+        0u32,
+        1u32,
+        verts,
+        quads,
+        cell,
+        with_stain,
+        mut trash,
+    )?
+    let _ = gpu_submit_wait(move enc1)?
+    let idx_len: u64 = ni64 * 4u64
+    let idx_ranges: [ReadRange; 1] = [ReadRange { slot: 1u32, offset: 0u64, len: idx_len }]
+    let idx_bytes = staging.read_pool_ranges(sp, idx_ranges)?
+    let out_idx = Vec.with_capacity<u32>(ni64)
+    let ii = 0u64
+    while ii < ni64 {
+        out_idx.push(std.bytes.load_u32_le(idx_bytes.view_of(), ii * 4u64))
+        ii += 1u64
+    }
+    let refined_bytes = r.read_refined_bytes(mut staging, verts)?
+    let out_v = Vec.with_capacity<RefinedVertex>(nv64)
+    let ri = 0u64
+    while ri < nv64 {
+        out_v.push(RefinedVertex.unpack_at(refined_bytes.view_of(), ri * mr_REFINED_VERTEX_BYTES))
+        ri += 1u64
+    }
+    (move out_v, move out_idx)
+}

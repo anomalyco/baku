@@ -1,0 +1,894 @@
+namespace ba_snow_gpu
+
+// Bit-for-bit port of crates/ba-snow-gpu/shaders/air.wgsl.
+//
+// Air UBO (binding 0): AIR_UBO_WORDS = 76 words.
+//   Frame    0..27  (k_load_frame)
+//   Sky     28..55  (count 28..31, time 32..35, size 36..39, mix_to 40..43,
+//                    shed 44..47, lo 48..51, hi 52..55)
+//   WindGrid 56..71 (dims 56..59, origin_cell 60..63, mean 64..67, eddy 68..71)
+//   cap_place  72   (AIR_CAP_PLACE, replaces arrayLength(&place))
+// Storage bindings (see SLOT_CONTRACT.txt):
+//   RO: 1=materials, 2=wind_field, 8=pages, 9=cells, 13=shapes, 14=poses, 15=lattice
+//   RW: 16=pool(Air 16w=64B), 17=pool_next, 18=place(4w), 19=strain_a(4w),
+//       20=strain_b(4w), 21=motion(4w), 22=wet_stain(4w)
+//   AT: 24=counters(U), 25=tally(U), 26=deposits(U, 4w: xy@0, zm@1, units@2, sample@3)
+//
+// Air element layout (16 u32/f32 words):
+//   pos 0..2, radius 3, vel 4..6, kind 7, rot 8..11, mass 12, age 13, id 14, seed 15.
+
+priv const KA_POWDER: u32 = 4u32
+priv const KA_FRAGMENT: u32 = 5u32
+priv const KA_MAX_GRAIN: u32 = 24u32
+
+// ---------------------------------------------------------------------------
+// UBO blocks (Sky plus shared KFrame)
+// ---------------------------------------------------------------------------
+
+priv struct KaSky {
+    priv count: graphics.shaders.UVec4
+    priv time: graphics.shaders.Vec4
+    priv size: graphics.shaders.Vec4
+    priv mix_to: graphics.shaders.Vec4
+    priv shed: graphics.shaders.Vec4
+    priv lo: graphics.shaders.Vec4
+    priv hi: graphics.shaders.Vec4
+}
+
+priv fn ka_load_sky() -> KaSky needs { graphics.shaders.ComputeBuild } {
+    KaSky {
+        count: u4_param(28u32),
+        time: f4_param(32u32),
+        size: f4_param(36u32),
+        mix_to: f4_param(40u32),
+        shed: f4_param(44u32),
+        lo: f4_param(48u32),
+        hi: f4_param(52u32),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mutable Air body (threads the WGSL var<private> body across helpers)
+// ---------------------------------------------------------------------------
+
+priv struct KaLocalAir {
+    priv position: LVec3
+    priv radius: graphics.shaders.LocalF32
+    priv velocity: LVec3
+    priv kind: graphics.shaders.LocalU32
+    priv rotation: LVec4
+    priv mass: graphics.shaders.LocalF32
+    priv age: graphics.shaders.LocalF32
+    priv id: graphics.shaders.LocalU32
+    priv seed: graphics.shaders.LocalU32
+}
+
+priv fn ka_local_air_new_zero() -> KaLocalAir needs { graphics.shaders.ComputeBuild } {
+    KaLocalAir {
+        position: LVec3.new(kv3s(kf(0.0f32))),
+        radius: graphics.shaders.local_f32(kf(0.0f32)),
+        velocity: LVec3.new(kv3s(kf(0.0f32))),
+        kind: graphics.shaders.local_u32(ku(0u32)),
+        rotation: LVec4.new(kv4s(kf(0.0f32))),
+        mass: graphics.shaders.local_f32(kf(0.0f32)),
+        age: graphics.shaders.local_f32(kf(0.0f32)),
+        id: graphics.shaders.local_u32(ku(0u32)),
+        seed: graphics.shaders.local_u32(ku(0u32)),
+    }
+}
+
+priv fn ka_air_from_pool(pool: RwBuf, idx: graphics.shaders.Uint) -> KaLocalAir needs { graphics.shaders.ComputeBuild } {
+    let b = idx.mul(ku(16u32))
+    KaLocalAir {
+        position: LVec3.new(kv3(
+            pool.f(b),
+            pool.f(b.add(ku(1u32))),
+            pool.f(b.add(ku(2u32))),
+        )),
+        radius: graphics.shaders.local_f32(pool.f(b.add(ku(3u32)))),
+        velocity: LVec3.new(kv3(
+            pool.f(b.add(ku(4u32))),
+            pool.f(b.add(ku(5u32))),
+            pool.f(b.add(ku(6u32))),
+        )),
+        kind: graphics.shaders.local_u32(pool.u(b.add(ku(7u32)))),
+        rotation: LVec4.new(kv4(
+            pool.f(b.add(ku(8u32))),
+            pool.f(b.add(ku(9u32))),
+            pool.f(b.add(ku(10u32))),
+            pool.f(b.add(ku(11u32))),
+        )),
+        mass: graphics.shaders.local_f32(pool.f(b.add(ku(12u32)))),
+        age: graphics.shaders.local_f32(pool.f(b.add(ku(13u32)))),
+        id: graphics.shaders.local_u32(pool.u(b.add(ku(14u32)))),
+        seed: graphics.shaders.local_u32(pool.u(b.add(ku(15u32)))),
+    }
+}
+
+priv fn ka_air_store_fields(
+    pool: RwBuf,
+    idx: graphics.shaders.Uint,
+    pos: graphics.shaders.Vec3,
+    radius: graphics.shaders.Scalar,
+    vel: graphics.shaders.Vec3,
+    kind: graphics.shaders.Uint,
+    rot: graphics.shaders.Vec4,
+    mass: graphics.shaders.Scalar,
+    age: graphics.shaders.Scalar,
+    id: graphics.shaders.Uint,
+    seed: graphics.shaders.Uint,
+) needs { graphics.shaders.ComputeBuild } {
+    let b = idx.mul(ku(16u32))
+    pool.set_f(b, pos.x)
+    pool.set_f(b.add(ku(1u32)), pos.y)
+    pool.set_f(b.add(ku(2u32)), pos.z)
+    pool.set_f(b.add(ku(3u32)), radius)
+    pool.set_f(b.add(ku(4u32)), vel.x)
+    pool.set_f(b.add(ku(5u32)), vel.y)
+    pool.set_f(b.add(ku(6u32)), vel.z)
+    pool.set_u(b.add(ku(7u32)), kind)
+    pool.set_f(b.add(ku(8u32)), rot.x)
+    pool.set_f(b.add(ku(9u32)), rot.y)
+    pool.set_f(b.add(ku(10u32)), rot.z)
+    pool.set_f(b.add(ku(11u32)), rot.w)
+    pool.set_f(b.add(ku(12u32)), mass)
+    pool.set_f(b.add(ku(13u32)), age)
+    pool.set_u(b.add(ku(14u32)), id)
+    pool.set_u(b.add(ku(15u32)), seed)
+}
+
+priv fn ka_air_store(pool: RwBuf, idx: graphics.shaders.Uint, a: KaLocalAir) needs { graphics.shaders.ComputeBuild } {
+    ka_air_store_fields(
+        pool,
+        idx,
+        a.position.get(),
+        a.radius.get(),
+        a.velocity.get(),
+        a.kind.get(),
+        a.rotation.get(),
+        a.mass.get(),
+        a.age.get(),
+        a.id.get(),
+        a.seed.get(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Bit-exact dialect-aware RNG and flight helpers
+// ---------------------------------------------------------------------------
+
+priv fn ka_mix_bits(v: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    let x1 = v.bit_xor(v.shr(ku(16u32)))
+    let x2 = x1.mul(ku(0x7feb352du32))
+    let x3 = x2.bit_xor(x2.shr(ku(15u32)))
+    let x4 = x3.mul(ku(0x846ca68bu32))
+    x4.bit_xor(x4.shr(ku(16u32)))
+}
+
+priv fn ka_dice(stream: graphics.shaders.LocalU32) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let s = ka_mix_bits(stream.get().add(ku(0x9e3779b9u32)))
+    stream.set(s)
+    s.shr(ku(8u32)).to_f32().div(kf(16777216.0f32))
+}
+
+priv fn ka_dice3(stream: graphics.shaders.LocalU32) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let a = ka_dice(stream)
+    let b = ka_dice(stream)
+    let c = ka_dice(stream)
+    kv3(a, b, c)
+}
+
+priv fn ka_ball(stream: graphics.shaders.LocalU32) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let z = kf(2.0f32).mul(ka_dice(stream)).sub(kf(1.0f32))
+    let a = kf(6.2831853f32).mul(ka_dice(stream))
+    let r = kf(1.0f32).sub(z.mul(z)).max(kf(0.0f32)).sqrt()
+    let ca = a.cos()
+    let sa = a.sin()
+    let k = ka_dice(stream).pow(kf(0.33333f32))
+    kv3(r.mul(ca), r.mul(sa), z).times(k)
+}
+
+priv fn ka_quat_mul(a: graphics.shaders.Vec4, b: graphics.shaders.Vec4) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    let ax = a.xyz()
+    let bx = b.xyz()
+    let xyz = ax.times(b.w).add(bx.times(a.w)).add(ax.cross(bx))
+    let w = a.w.mul(b.w).sub(ax.dot(bx))
+    kv4(xyz.x, xyz.y, xyz.z, w)
+}
+
+// Measured fall speeds: flat crystals level off near 0.7 m/s, clumps near
+// 1.2, graupel keeps gaining with size (Locatelli & Hobbs).
+priv fn ka_fall_speed(kind: graphics.shaders.Uint, radius: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let mm = radius.mul(kf(2000.0f32)).max(kf(0.2f32))
+    let out = graphics.shaders.local_f32(kf(0.0f32))
+    graphics.shaders.begin_switch(kind)
+    graphics.shaders.begin_case(0u32)
+    out.set(kf(0.55f32).mul(mm.pow(kf(0.16f32))))
+    graphics.shaders.begin_case(1u32)
+    out.set(kf(0.6f32).mul(mm.pow(kf(0.3f32))))
+    graphics.shaders.begin_case(2u32)
+    out.set(kf(1.25f32).mul(mm.pow(kf(0.45f32))))
+    graphics.shaders.begin_case(3u32)
+    out.set(kf(0.85f32).mul(mm.pow(kf(0.17f32))))
+    graphics.shaders.begin_default()
+    let defv = kf(1.78f32).mul(mm.sqrt()).mul(mm).div(mm.add(kf(0.25f32))).clamp(kf(0.1f32), kf(3.0f32))
+    out.set(defv)
+    graphics.shaders.end_switch()
+    out.get()
+}
+
+// ---------------------------------------------------------------------------
+// Spawning: enter(anywhere)
+// ---------------------------------------------------------------------------
+
+priv fn ka_enter_into(
+    stream: graphics.shaders.LocalU32,
+    a: KaLocalAir,
+    anywhere: bool,
+    sky: KaSky,
+) needs { graphics.shaders.ComputeBuild } {
+    let mean = f4_param(64u32)
+    let span = sky.hi.xyz().sub(sky.lo.xyz())
+    let u = ka_dice(stream)
+    let b0 = u.gt(sky.mix_to.x)
+    let b1 = b0.and(u.gt(sky.mix_to.y))
+    let b2 = b1.and(u.gt(sky.mix_to.z))
+    let kind = k_sel_u(b0, k_sel_u(b1, k_sel_u(b2, ku(3u32), ku(2u32)), ku(1u32)), ku(0u32))
+    let one_minus = kf(1.0f32).sub(ka_dice(stream))
+    let lval = one_minus.max(kf(1.0e-6f32)).log()
+    let span_size = sky.size.y.sub(sky.size.x)
+    let size = sky.size.x.sub(lval.mul(span_size).mul(kf(0.3f32))).min(sky.size.y)
+    a.kind.set(kind)
+    let kfac = k_sel_f(kind.eq(ku(2u32)), kf(0.45f32), kf(1.0f32))
+    let radius = kf(0.5f32).mul(size).mul(kfac)
+    a.radius.set(radius)
+    let vt = ka_fall_speed(kind, radius)
+    let lo3 = sky.lo.xyz()
+    a.position.set(lo3.add(ka_dice3(stream).mul(span)))
+    if !anywhere {
+        let mxy = kv2(mean.x.abs(), mean.y.abs())
+        let syx = kv2(span.y, span.x)
+        let fxy = mxy.mul(syx).times(span.z)
+        let flow_x = fxy.x
+        let flow_y = fxy.y
+        let flow_z = vt.sub(mean.z).max(kf(0.05f32)).mul(span.x).mul(span.y)
+        let pick = ka_dice(stream).mul(flow_x.add(flow_y).add(flow_z))
+        graphics.shaders.begin_if(pick.lt(flow_x))
+        a.position.x.set(k_sel_f(mean.x.gt(kf(0.0f32)), sky.lo.x, sky.hi.x))
+        graphics.shaders.begin_else()
+        graphics.shaders.begin_if(pick.lt(flow_x.add(flow_y)))
+        a.position.y.set(k_sel_f(mean.y.gt(kf(0.0f32)), sky.lo.y, sky.hi.y))
+        graphics.shaders.begin_else()
+        a.position.z.set(sky.hi.z)
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    }
+    a.velocity.set(mean.xyz().sub(kv3(kf(0.0f32), kf(0.0f32), vt)))
+    let bv = ka_ball(stream)
+    let qw = ka_dice(stream).mul(kf(2.0f32)).sub(kf(1.0f32))
+    let q = kv4(bv.x, bv.y, bv.z, qw)
+    a.rotation.set(q.div(kv4s(q.length().max(kf(1.0e-6f32)))))
+    a.mass.set(kf(0.0f32))
+    a.age.set(kf(0.0f32))
+    a.seed.set(stream.get())
+}
+
+// ---------------------------------------------------------------------------
+// contact(x, r): snow bed or solid collider
+// ---------------------------------------------------------------------------
+
+priv fn ka_contact(
+    x: graphics.shaders.Vec3,
+    r: graphics.shaders.Scalar,
+    wall: LVec3,
+    penetration: graphics.shaders.LocalF32,
+    col_fn: graphics.shaders.ComputeFn,
+    frame: KFrame,
+    sky: KaSky,
+    pages: RoBuf,
+    cells: RoBuf,
+    strain_b: RwBuf,
+    motion: RwBuf,
+) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    let out = LVec4.new(kv4s(kf(0.0f32)))
+    let done = graphics.shaders.local_bool(kb(false))
+    let g = x.sub(frame.origin_dx.xyz()).div(kv3s(frame.origin_dx.w)).sub(kv3s(kf(0.5f32)))
+    let pages3 = k_u4_xyz(frame.pages)
+    let top = k_u3_to_v3(pages3.mul(ku3(ku(4u32), ku(4u32), ku(4u32)))).sub(kv3s(kf(8.0f32)))
+    let in_grid = k_v3_any_lt(g, kv3s(kf(8.0f32))).not().and(k_v3_any_ge(g, top).not())
+    graphics.shaders.begin_if(in_grid)
+    let c = k_v3_to_u3(g)
+    let slot = pages.u(k_page_of(k_u3_shr(c, 2u32), pages3))
+    graphics.shaders.begin_if(slot.eq(ku(0u32)).not())
+    let l = c.bit_and(ku3(ku(3u32), ku(3u32), ku(3u32)))
+    let bin = slot.sub(ku(1u32)).mul(ku(64u32)).add(l.x).add(ku(4u32).mul(l.y)).add(ku(16u32).mul(l.z))
+    let start = cells.u(bin)
+    let end = cells.u(bin.add(ku(1u32)))
+    graphics.shaders.begin_if(end.sub(start).ge(ku(3u32)))
+    let fill = graphics.shaders.local_f32(kf(0.0f32))
+    let j = graphics.shaders.begin_for(start, end, K_UNBOUNDED_ITERS)
+    let attr = strain_b.u(j.mul(ku(4u32)).add(ku(3u32)))
+    let mlen = motion.f3(j.mul(ku(4u32))).length().mul(sky.time.x)
+    let okp = attr.eq(ku(K_DEAD)).not().and(mlen.lt(frame.origin_dx.w))
+    graphics.shaders.begin_if(okp)
+    fill.set(fill.get().add(k_fill_of(attr)))
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(fill.get().ge(kf(3.0f32)))
+    out.set(kv4(kf(2.0f32), kf(0.0f32), kf(0.0f32), kf(1.0f32)))
+    done.set(kb(true))
+    graphics.shaders.break_loop()
+    graphics.shaders.end_if()
+    graphics.shaders.end_for()
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(done.get().not())
+    let wake_idx = frame.wake.w.to_uint().sub(ku(1u32))
+    let ci = graphics.shaders.begin_for(ku(0u32), frame.pages.w, K_UNBOUNDED_ITERS)
+    let h = kcol_call_collide(col_fn, ci, wake_idx, x)
+    graphics.shaders.begin_if(h.phi.lt(r))
+    wall.set(h.velocity)
+    penetration.set(r.sub(h.phi))
+    out.set(kv4(kf(1.0f32), h.normal.x, h.normal.y, h.normal.z))
+    done.set(kb(true))
+    graphics.shaders.break_loop()
+    graphics.shaders.end_if()
+    graphics.shaders.end_for()
+    graphics.shaders.end_if()
+    out.get()
+}
+
+// ---------------------------------------------------------------------------
+// settle(x, mass, source, precipitation)
+// ---------------------------------------------------------------------------
+
+priv fn ka_settle(
+    stream: graphics.shaders.LocalU32,
+    x: graphics.shaders.Vec3,
+    mass: graphics.shaders.Scalar,
+    source: graphics.shaders.Uint,
+    precipitation: graphics.shaders.Bool,
+    sky: KaSky,
+    frame: KFrame,
+    mats: RoBuf,
+    place: RwBuf,
+    strain_a: RwBuf,
+    strain_b: RwBuf,
+    motion: RwBuf,
+    wet_stain: RwBuf,
+    counters: graphics.shaders.RWBufferU32,
+    tally: graphics.shaders.RWBufferU32,
+) needs { graphics.shaders.ComputeBuild } {
+    let m = k_load_material(mats, source)
+    let full = m.bond.z.mul(frame.unit.w)
+    let fill = graphics.shaders.local_f32(mass.div(full))
+    let abort = graphics.shaders.local_bool(kb(false))
+    graphics.shaders.begin_if(precipitation.and(fill.get().lt(kf(0.2f32))))
+    graphics.shaders.begin_if(ka_dice(stream).mul(kf(0.2f32)).gt(fill.get()))
+    abort.set(kb(true))
+    graphics.shaders.begin_else()
+    fill.set(kf(0.2f32))
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    let g = x.sub(frame.origin_dx.xyz()).div(kv3s(frame.origin_dx.w))
+    let top = k_u3_to_v3(k_u4_xyz(frame.pages).mul(ku3(ku(4u32), ku(4u32), ku(4u32)))).sub(kv3s(kf(9.0f32)))
+    let oob = k_v3_any_lt(g, kv3s(kf(9.0f32))).or(k_v3_any_lt(top, g))
+    graphics.shaders.begin_if(abort.get().not().and(oob))
+    abort.set(kb(true))
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(abort.get().not())
+    let n = counters.atomic_add(ku(0u32), ku(1u32))
+    let cap = u_param(AIR_CAP_PLACE)
+    graphics.shaders.begin_if(n.ge(cap))
+    counters.atomic_sub(ku(0u32), ku(1u32))
+    tally.atomic_add(ku(2u32), ku(1u32))
+    graphics.shaders.begin_else()
+    let pb = n.mul(ku(4u32))
+    let gu = k_v3_to_u3(g.mul(kv3s(kf(K_FX))))
+    place.set_u4(pb, ku4(gu.x, gu.y, gu.z, ku(0u32)))
+    strain_a.set_f(pb, kf(0.0f32))
+    strain_a.set_f(pb.add(ku(1u32)), kf(0.0f32))
+    strain_a.set_f(pb.add(ku(2u32)), kf(0.0f32))
+    strain_a.set_f(pb.add(ku(3u32)), kf(1.0f32))
+    let fresh_bits = k_sel_u(precipitation, ku(0u32), ku(K_FRESH))
+    let fq = fill.get().min(kf(1.0f32)).mul(kf(1023.0f32)).round().to_uint().shl(ku(8u32))
+    let q1 = ka_dice(stream).mul(kf(255.0f32)).to_uint().shl(ku(18u32))
+    let q2 = ka_dice(stream).mul(kf(15.99f32)).to_uint().shl(ku(28u32))
+    let bits = source.bit_or(fresh_bits).bit_or(fq).bit_or(q1).bit_or(q2)
+    strain_b.set_f(pb, kf(0.0f32))
+    strain_b.set_f(pb.add(ku(1u32)), kf(0.0f32))
+    strain_b.set_f(pb.add(ku(2u32)), kf(0.0f32))
+    strain_b.set_u(pb.add(ku(3u32)), bits)
+    motion.set_f(pb, kf(0.0f32))
+    motion.set_f(pb.add(ku(1u32)), kf(0.0f32))
+    motion.set_f(pb.add(ku(2u32)), kf(0.0f32))
+    motion.set_f(pb.add(ku(3u32)), kf(0.0f32))
+    graphics.shaders.begin_if(sky.lo.w.eq(kf(0.0f32)).not())
+    let packed = graphics.shaders.pack2x16unorm(kv2(m.limits.y, kf(0.0f32)))
+    wet_stain.set_u4(pb, ku4(packed, ku(0u32), ku(0u32), ku(0u32)))
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+}
+
+// ---------------------------------------------------------------------------
+// fly(): one frame of ballistic / wind-relaxed motion
+// ---------------------------------------------------------------------------
+
+priv fn ka_fly(
+    stream: graphics.shaders.LocalU32,
+    body: KaLocalAir,
+    wall: LVec3,
+    penetration: graphics.shaders.LocalF32,
+    sky: KaSky,
+    frame: KFrame,
+    col_fn: graphics.shaders.ComputeFn,
+    wind_fn: graphics.shaders.ComputeFn,
+    pages: RoBuf,
+    cells: RoBuf,
+    strain_b: RwBuf,
+    motion: RwBuf,
+) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    let steps = sky.time.y.to_uint()
+    let dt = sky.time.x.div(sky.time.y)
+    let pellet = body.kind.get().eq(ku(KA_FRAGMENT))
+    let vt = k_sel_f(
+        pellet,
+        kf(9.81f32).mul(body.radius.get()).mul(kf(750.0f32)).sqrt(),
+        ka_fall_speed(body.kind.get(), body.radius.get()),
+    )
+    let h1 = body.seed.get().bit_and(ku(1023u32)).to_f32().div(kf(1023.0f32))
+    let h2 = body.seed.get().shr(ku(10u32)).bit_and(ku(1023u32)).to_f32().div(kf(1023.0f32))
+    let flat_kind = body.kind.get().lt(ku(2u32)).or(body.kind.get().eq(ku(3u32)))
+    let landed = graphics.shaders.local_bool(kb(false))
+    let _s = graphics.shaders.begin_for(ku(0u32), steps, K_UNBOUNDED_ITERS)
+    let t = body.age.get()
+    let air = LVec3.new(kws_call_wind_at(wind_fn, body.position.get()))
+    graphics.shaders.begin_if(body.kind.get().eq(ku(KA_POWDER)))
+    let wake_idx = frame.wake.w.to_uint().sub(ku(1u32))
+    let j = graphics.shaders.begin_for(ku(0u32), frame.pages.w, K_UNBOUNDED_ITERS)
+    let h = kcol_call_collide(col_fn, j, wake_idx, body.position.get())
+    let d = h.phi.div(frame.origin_dx.w)
+    graphics.shaders.begin_if(d.gt(kf(0.0f32)).and(d.lt(kf(2.0f32))))
+    let wake = kf(1.0f32).sub(k_smoothstep(kf(0.0f32), kf(2.0f32), d))
+    let cur = air.get()
+    air.set(cur.add(h.velocity.sub(cur).times(wake)))
+    graphics.shaders.end_if()
+    graphics.shaders.end_for()
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(flat_kind)
+    let w = kf(4.0f32).add(kf(7.0f32).mul(h1))
+    let cx = w.mul(t).add(kf(6.28f32).mul(h2)).cos()
+    let sy = w.mul(t).mul(kf(0.83f32)).add(kf(6.28f32).mul(h1)).sin()
+    let sz = kf(2.0f32).mul(w).mul(t).sin()
+    let off = kv3(cx, sy, kf(0.35f32).mul(sz))
+    let cur2 = air.get()
+    air.set(cur2.add(off.times(kf(0.3f32).mul(vt))))
+    graphics.shaders.end_if()
+    let cur_air = air.get()
+    let vel = body.velocity.get()
+    let k = sky.time.w.mul(cur_air.sub(vel).length().max(kf(0.35f32).mul(vt))).div(vt.mul(vt)).mul(dt)
+    let gdt = sky.time.w.mul(dt)
+    let newv = vel.sub(kv3(kf(0.0f32), kf(0.0f32), gdt)).add(cur_air.times(k)).div(kv3s(kf(1.0f32).add(k)))
+    body.velocity.set(newv)
+    let to = body.position.get().add(newv.times(dt))
+    body.age.set(body.age.get().add(dt))
+    let hit = ka_contact(to, body.radius.get(), wall, penetration, col_fn, frame, sky, pages, cells, strain_b, motion)
+    graphics.shaders.begin_if(hit.x.gt(kf(0.0f32)))
+    let non_powder = body.kind.get().eq(ku(KA_POWDER)).not().and(pellet.not())
+    graphics.shaders.begin_if(non_powder)
+    body.rotation.set(hit)
+    landed.set(kb(true))
+    graphics.shaders.break_loop()
+    graphics.shaders.begin_else()
+    let nvec = kv3(hit.y, hit.z, hit.w)
+    let surf = k_sel_v3(hit.x.eq(kf(1.0f32)), wall.get(), kv3s(kf(0.0f32)))
+    let rel = body.velocity.get().sub(surf)
+    let vn = rel.dot(nvec)
+    let slip = rel.sub(nvec.times(vn))
+    let resting = surf.dot(surf).lt(kf(0.01f32)).and(nvec.z.gt(kf(0.75f32)))
+    let rebound = pellet.and(kf(-0.24f32).mul(vn).gt(kf(2.0f32).mul(sky.time.w).mul(body.radius.get()).sqrt()))
+    graphics.shaders.begin_if(resting.and(rebound.not()))
+    landed.set(kb(true))
+    graphics.shaders.break_loop()
+    graphics.shaders.begin_else()
+    let restitution = k_sel_f(pellet, kf(0.24f32), kf(0.0f32))
+    let slide = kf(1.0f32).add(kf(0.38f32).mul(vn.min(kf(0.0f32))).div(slip.length().max(kf(1.0e-6f32)))).max(kf(0.0f32))
+    let bounced = surf.add(slip.times(slide)).add(nvec.times(vn.max(restitution.neg().mul(vn))))
+    body.velocity.set(bounced)
+    graphics.shaders.begin_if(hit.x.eq(kf(1.0f32)))
+    body.position.set(to.add(nvec.times(penetration.get())))
+    graphics.shaders.begin_else()
+    body.position.set(body.position.get().add(nvec.times(body.radius.get())))
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.begin_else()
+    body.position.set(to)
+    let h3 = h1.mul(kf(7.3f32)).add(h2).fract()
+    let spin = kv3(h1, h2, h3).sub(kv3s(kf(0.5f32))).times(kf(4.0f32).add(kf(10.0f32).mul(h2))).times(dt)
+    let q0 = kv4(spin.x.mul(kf(0.5f32)), spin.y.mul(kf(0.5f32)), spin.z.mul(kf(0.5f32)), kf(1.0f32))
+    let q = ka_quat_mul(q0, body.rotation.get())
+    body.rotation.set(q.div(kv4s(q.length())))
+    graphics.shaders.end_if()
+    graphics.shaders.end_for()
+    landed.get()
+}
+
+// ---------------------------------------------------------------------------
+// shed: loose, fast snow releases grains / fragments
+// ---------------------------------------------------------------------------
+
+priv fn ka_shed(
+    stream: graphics.shaders.LocalU32,
+    sky: KaSky,
+    frame: KFrame,
+    mats: RoBuf,
+    place: RwBuf,
+    strain_a: RwBuf,
+    strain_b: RwBuf,
+    motion: RwBuf,
+    wet_stain: RwBuf,
+    pool: RwBuf,
+    col_fn: graphics.shaders.ComputeFn,
+    counters: graphics.shaders.RWBufferU32,
+    tally: graphics.shaders.RWBufferU32,
+) needs { graphics.shaders.ComputeBuild } {
+    let i = k_flat_id(256u32)
+    graphics.shaders.return_if(i.ge(counters.atomic_load(ku(1u32))))
+    let word3 = i.mul(ku(4u32)).add(ku(3u32))
+    let attr = strain_b.u(word3)
+    graphics.shaders.return_if(attr.eq(ku(K_DEAD)))
+    let v = motion.f3(i.mul(ku(4u32)))
+    let speed = v.length()
+    graphics.shaders.return_if(speed.lt(sky.shed.x.mul(kf(0.5f32))))
+    let m = k_load_material(mats, attr.bit_and(ku(255u32)))
+    graphics.shaders.return_if(m.limits.y.gt(kf(0.06f32)))
+    graphics.shaders.begin_if(sky.lo.w.eq(kf(0.0f32)).not())
+    let ws = wet_stain.u4(i.mul(ku(4u32)))
+    let dirty = ws.x.bit_or(ws.y).bit_or(ws.w.shr(ku(16u32))).eq(ku(0u32)).not()
+    graphics.shaders.return_if(dirty)
+    graphics.shaders.end_if()
+    let share = motion.f(word3).div(kf(8.0f32).mul(m.bond.z))
+    let fill = k_fill_of(attr)
+    let damage = strain_a.f(word3)
+    stream.set(ka_mix_bits(i.bit_xor(ka_mix_bits(sky.count.z.bit_xor(ka_mix_bits(sky.count.w.add(ku(13u32))))))))
+    let alone = graphics.shaders.local_bool(share.lt(kf(0.2f32)).and(damage.gt(kf(0.3f32))))
+    let p4 = place.u4(i.mul(ku(4u32)))
+    let pv = k_u3_to_v3(k_u4_xyz(p4))
+    let x = frame.origin_dx.xyz().add(pv.div(kv3s(kf(K_FX))).times(frame.origin_dx.w))
+    let exposed = graphics.shaders.local_f32(kf(1.0f32).sub(k_smoothstep(kf(0.20f32), kf(0.38f32), share)))
+    graphics.shaders.begin_if(damage.gt(kf(0.7f32)).and(speed.gt(sky.shed.x)))
+    let c = graphics.shaders.begin_for(ku(0u32), frame.pages.w, K_UNBOUNDED_ITERS)
+    let h = kcol_call_collide(col_fn, c, frame.wake.w.to_uint().sub(ku(1u32)), x)
+    let d = h.phi.div(frame.origin_dx.w)
+    let hv = h.velocity
+    let skip = d.ge(kf(2.0f32)).or(hv.dot(hv).eq(kf(0.0f32)))
+    graphics.shaders.begin_if(skip.not())
+    let slope = kf(1.0f32).sub(k_smoothstep(kf(0.0f32), kf(0.85f32), h.normal.z))
+    let slip = hv.sub(v).length().mul(sky.time.x).div(frame.origin_dx.w)
+    let term = slope.mul(k_smoothstep(kf(0.0f32), kf(1.0f32), slip)).mul(kf(1.0f32).sub(k_smoothstep(kf(0.5f32), kf(2.0f32), d)))
+    exposed.set(exposed.get().max(term))
+    graphics.shaders.end_if()
+    graphics.shaders.end_for()
+    graphics.shaders.end_if()
+    let release = k_smoothstep(kf(0.7f32), kf(1.0f32), damage).mul(exposed.get()).mul(kf(1.0f32).sub(m.extra.w))
+    let pellet = graphics.shaders.local_bool(kb(false))
+    graphics.shaders.begin_if(alone.get())
+    pellet.set(fill.gt(kf(0.25f32)))
+    graphics.shaders.begin_else()
+    let earg = release.neg().mul(speed).mul(sky.time.x).div(frame.origin_dx.w).exp()
+    let roll = ka_dice(stream).lt(kf(1.0f32).sub(earg))
+    pellet.set(roll.and(fill.gt(kf(0.25f32))))
+    graphics.shaders.end_if()
+    let friable = kf(1.0f32).sub(k_smoothstep(kf(0.0f32), kf(0.06f32), m.limits.y))
+    let t3 = speed.div(sky.shed.x).sub(kf(1.0f32)).max(kf(0.0f32))
+    let t4 = kf(1.6f32).sub(kf(2.0f32).mul(share)).clamp(kf(0.0f32), kf(1.0f32))
+    let t5 = kf(0.15f32).add(kf(0.85f32).mul(damage))
+    let want = graphics.shaders.local_f32(friable.mul(sky.shed.y).mul(sky.time.x).mul(t3).mul(t4).mul(t5))
+    graphics.shaders.return_if(fill.lt(kf(0.2f32)).and(alone.get().not()))
+    graphics.shaders.begin_if(alone.get().or(pellet.get()))
+    want.set(kf(1.0f32))
+    graphics.shaders.end_if()
+    let available = attr.shr(ku(8u32)).bit_and(ku(1023u32))
+    let n = want.get().add(ka_dice(stream)).to_uint().min(ku(KA_MAX_GRAIN)).min(available)
+    graphics.shaders.return_if(n.eq(ku(0u32)))
+    let grain = graphics.shaders.local_array_f32(24u32)
+    let total = graphics.shaders.local_f32(kf(0.0f32))
+    let k1 = graphics.shaders.begin_for(ku(0u32), n, KA_MAX_GRAIN)
+    let rr = sky.size.z.mul(sky.size.w.div(sky.size.z).pow(ka_dice(stream).pow(kf(1.3f32))))
+    grain.store(k1, rr)
+    total.set(total.get().add(kf(4.18879f32).mul(rr).mul(rr).mul(rr).mul(kf(350.0f32))))
+    graphics.shaders.end_for()
+    let unit = m.bond.z.mul(frame.unit.w).div(kf(1023.0f32))
+    let clamped_units = total.get().div(unit).round().to_uint().min(available)
+    let debit = k_sel_u(alone.get().or(pellet.get()), available, clamped_units)
+    graphics.shaders.return_if(debit.lt(n))
+    let whole = debit.eq(available)
+    let at = tally.atomic_add(ku(0u32), n)
+    let over = at.add(n).gt(sky.count.y)
+    graphics.shaders.begin_if(over)
+    tally.atomic_sub(ku(0u32), n)
+    graphics.shaders.end_if()
+    graphics.shaders.return_if(over)
+    let remaining = graphics.shaders.local_u32(debit)
+    graphics.shaders.begin_if(whole)
+    strain_b.set_u(word3, ku(K_DEAD))
+    graphics.shaders.begin_else()
+    let left = available.sub(debit)
+    let cleared = attr.bit_and(ku(1023u32).shl(ku(8u32)).bit_not())
+    strain_b.set_u(word3, cleared.bit_or(left.shl(ku(8u32))))
+    graphics.shaders.end_if()
+    let k2 = graphics.shaders.begin_for(ku(0u32), n, KA_MAX_GRAIN)
+    let trial = grain.load(k2)
+    let mass = kf(4.18879f32).mul(trial).mul(trial).mul(trial).mul(kf(350.0f32))
+    let share_units = mass.div(total.get().max(kf(1.0e-20f32))).mul(remaining.get().to_f32()).round().to_uint()
+    let tail = n.sub(k2).sub(ku(1u32))
+    let hi_units = remaining.get().sub(tail)
+    let units = k_sel_u(tail.eq(ku(0u32)), remaining.get(), share_units.max(ku(1u32)).min(hi_units))
+    let amass = units.to_f32().mul(unit)
+    total.set(total.get().sub(mass))
+    remaining.set(remaining.get().sub(units))
+    let rho_hi = m.bond.z.mul(frame.unit.w).mul(kf(8.0f32)).div(frame.origin_dx.w.pow(kf(3.0f32)))
+    let rho = k_sel_f(pellet.get(), rho_hi, kf(350.0f32))
+    let r = amass.div(kf(4.18879f32).mul(rho)).pow(kf(0.33333334f32))
+    let p = LVec3.new(x.add(ka_ball(stream).times(frame.origin_dx.w).times(kf(0.6f32))))
+    let hi_gt_lo = k_v3_any_ge(sky.lo.xyz(), sky.hi.xyz()).not()
+    graphics.shaders.begin_if(hi_gt_lo)
+    let pc = p.get().clamp(sky.lo.xyz().add(kv3s(r)), sky.hi.xyz().sub(kv3s(r)))
+    p.set(pc)
+    graphics.shaders.end_if()
+    let vs = kf(0.75f32).add(kf(0.45f32).mul(ka_dice(stream)))
+    let vrand = ka_ball(stream).times(speed).times(kf(0.28f32))
+    let vcalc = v.times(vs).add(vrand)
+    let avel = k_sel_v3(pellet.get(), v, vcalc)
+    let bq = ka_ball(stream)
+    let bqw = ka_dice(stream).mul(kf(2.0f32)).sub(kf(1.0f32))
+    let q4 = kv4(bq.x, bq.y, bq.z, bqw)
+    let arot = q4.div(kv4s(q4.length().max(kf(1.0e-6f32))))
+    let akind = k_sel_u(pellet.get(), ku(KA_FRAGMENT), ku(KA_POWDER))
+    let aid = ka_mix_bits(i.bit_xor(sky.count.z.shl(ku(12u32)))).add(k2)
+    let aseed = ka_mix_bits(stream.get().add(k2)).bit_and(ku(0xffffffu32)).bit_or(attr.bit_and(ku(255u32)).shl(ku(24u32)))
+    let slot = sky.count.x.add(at).add(k2)
+    ka_air_store_fields(pool, slot, p.get(), r, avel, akind, arot, amass, kf(0.0f32), aid, aseed)
+    graphics.shaders.end_for()
+}
+
+// ---------------------------------------------------------------------------
+// Public kernels
+// ---------------------------------------------------------------------------
+
+pub fn prog_air_seed_flakes() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    let cp = provide { graphics.shaders.ComputeRecord } {
+        let sky = ka_load_sky()
+        let i = k_flat_id(64u32)
+        graphics.shaders.return_if(i.ge(sky.count.x))
+        let pool = rw_buf(16u32)
+        let stream = graphics.shaders.local_u32(ku(0u32))
+        stream.set(ka_mix_bits(i.bit_xor(ka_mix_bits(sky.count.w))))
+        let body = ka_local_air_new_zero()
+        ka_enter_into(stream, body, true, sky)
+        body.id.set(i)
+        ka_air_store(pool, i, body)
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+    cp
+}
+
+pub fn prog_air_flakes() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    let cp = provide { graphics.shaders.ComputeRecord } {
+        let col_fn = kcol_define_collide()
+        let wind_fn = kws_define_wind_at(56u32, 2u32)
+        let sky = ka_load_sky()
+        let frame = k_load_frame()
+        let i = k_flat_id(64u32)
+        graphics.shaders.return_if(i.ge(sky.count.x))
+        let mats = ro_buf(1u32)
+        let pages = ro_buf(8u32)
+        let cells = ro_buf(9u32)
+        let pool = rw_buf(16u32)
+        let place = rw_buf(18u32)
+        let strain_a = rw_buf(19u32)
+        let strain_b = rw_buf(20u32)
+        let motion = rw_buf(21u32)
+        let wet_stain = rw_buf(22u32)
+        let counters = rw_atom_u(24u32)
+        let tally = rw_atom_u(25u32)
+        let stream = graphics.shaders.local_u32(ku(0u32))
+        stream.set(ka_mix_bits(i.bit_xor(ka_mix_bits(sky.count.z.bit_xor(ka_mix_bits(sky.count.w.add(ku(7u32))))))))
+        let body = ka_air_from_pool(pool, i)
+        let wall = LVec3.new(kv3s(kf(0.0f32)))
+        let penetration = graphics.shaders.local_f32(kf(0.0f32))
+        let landed = ka_fly(stream, body, wall, penetration, sky, frame, col_fn, wind_fn, pages, cells, strain_b, motion)
+        let pos = body.position.get()
+        let out = k_v3_any_lt(pos, sky.lo.xyz()).or(k_v3_any_lt(sky.hi.xyz(), pos))
+        let reenter = landed.or(out)
+        graphics.shaders.begin_if(reenter)
+        let do_settle = landed
+            .and(sky.shed.w.eq(kf(0.0f32)))
+            .and(sky.time.z.gt(kf(0.0f32)))
+            .and(body.rotation.get().w.gt(kf(0.25f32)))
+        graphics.shaders.begin_if(do_settle)
+        ka_settle(stream, body.position.get(), sky.time.z, sky.shed.z.to_uint(), kb(true), sky, frame, mats, place, strain_a, strain_b, motion, wet_stain, counters, tally)
+        graphics.shaders.end_if()
+        ka_enter_into(stream, body, false, sky)
+        let spread = ka_dice(stream)
+        let vel = body.velocity.get()
+        body.position.set(body.position.get().add(vel.times(sky.time.x).times(spread)))
+        body.id.set(i)
+        graphics.shaders.end_if()
+        ka_air_store(pool, i, body)
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+    cp
+}
+
+pub fn prog_air_shed() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    let cp = provide { graphics.shaders.ComputeRecord } {
+        let col_fn = kcol_define_collide()
+        let sky = ka_load_sky()
+        let frame = k_load_frame()
+        let mats = ro_buf(1u32)
+        let place = rw_buf(18u32)
+        let strain_a = rw_buf(19u32)
+        let strain_b = rw_buf(20u32)
+        let motion = rw_buf(21u32)
+        let wet_stain = rw_buf(22u32)
+        let pool = rw_buf(16u32)
+        let counters = rw_atom_u(24u32)
+        let tally = rw_atom_u(25u32)
+        let stream = graphics.shaders.local_u32(ku(0u32))
+        ka_shed(
+            stream,
+            sky,
+            frame,
+            mats,
+            place,
+            strain_a,
+            strain_b,
+            motion,
+            wet_stain,
+            pool,
+            col_fn,
+            counters,
+            tally,
+        )
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+    cp
+}
+
+pub fn prog_air_grains() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    let cp = provide { graphics.shaders.ComputeRecord } {
+        let col_fn = kcol_define_collide()
+        let wind_fn = kws_define_wind_at(56u32, 2u32)
+        let sky = ka_load_sky()
+        let frame = k_load_frame()
+        let mats = ro_buf(1u32)
+        let pages = ro_buf(8u32)
+        let cells = ro_buf(9u32)
+        let pool = rw_buf(16u32)
+        let pool_next = rw_buf(17u32)
+        let place = rw_buf(18u32)
+        let strain_a = rw_buf(19u32)
+        let strain_b = rw_buf(20u32)
+        let motion = rw_buf(21u32)
+        let wet_stain = rw_buf(22u32)
+        let counters = rw_atom_u(24u32)
+        let tally = rw_atom_u(25u32)
+        let deposits = rw_atom_u(26u32)
+        let i = k_flat_id(64u32)
+        graphics.shaders.return_if(i.ge(tally.atomic_load(ku(0u32))))
+        let stream = graphics.shaders.local_u32(ku(0u32))
+        let body = ka_air_from_pool(pool, sky.count.x.add(i))
+        stream.set(ka_mix_bits(body.id.get().bit_xor(ka_mix_bits(sky.count.z.add(ku(29u32))))))
+        let wall = LVec3.new(kv3s(kf(0.0f32)))
+        let penetration = graphics.shaders.local_f32(kf(0.0f32))
+        let landed = ka_fly(stream, body, wall, penetration, sky, frame, col_fn, wind_fn, pages, cells, strain_b, motion)
+        graphics.shaders.begin_if(landed)
+        let source = body.seed.get().shr(ku(24u32))
+        let m = k_load_material(mats, source)
+        let full = m.bond.z.mul(frame.unit.w)
+        let emitted = graphics.shaders.local_bool(kb(false))
+        graphics.shaders.begin_if(body.mass.get().lt(kf(0.2f32).mul(full)))
+        let pos = body.position.get()
+        let factor = kf(2.0f32).div(frame.origin_dx.w)
+        let key = k_v3_to_u3(pos.sub(frame.origin_dx.xyz()).times(factor))
+        let xy = ku(1u32).add(key.x).add(key.y.shl(ku(16u32)))
+        let zm = ku(1u32).add(key.z).add(source.shl(ku(16u32)))
+        let b = ka_mix_bits(xy.bit_xor(ka_mix_bits(zm))).rem(sky.count.y)
+        let db = b.mul(ku(4u32))
+        let col = deposits.atomic_compare_exchange_weak(db, ku(0u32), xy)
+        graphics.shaders.begin_if(col.exchanged.or(col.old.eq(xy)))
+        let row = deposits.atomic_compare_exchange_weak(db.add(ku(1u32)), ku(0u32), zm)
+        graphics.shaders.begin_if(row.exchanged.or(row.old.eq(zm)))
+        let units = body.mass.get().div(full).mul(kf(1023.0f32)).round().to_uint()
+        let prior = deposits.atomic_add(db.add(ku(2u32)), units)
+        graphics.shaders.begin_if(prior.eq(ku(0u32)))
+        ka_air_store(pool, sky.count.x.add(i), body)
+        deposits.atomic_store(db.add(ku(3u32)), i)
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(prior.rem(ku(1023u32)).add(units).ge(ku(1023u32)))
+        ka_settle(stream, body.position.get(), full, source, kb(false), sky, frame, mats, place, strain_a, strain_b, motion, wet_stain, counters, tally)
+        graphics.shaders.end_if()
+        emitted.set(kb(true))
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(emitted.get().not())
+        ka_settle(stream, body.position.get(), body.mass.get(), source, kb(false), sky, frame, mats, place, strain_a, strain_b, motion, wet_stain, counters, tally)
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(landed.not())
+        let pos2 = body.position.get()
+        let out = k_v3_any_lt(pos2, sky.lo.xyz()).or(k_v3_any_lt(sky.hi.xyz(), pos2))
+        graphics.shaders.begin_if(out.not())
+        let at = tally.atomic_add(ku(1u32), ku(1u32))
+        ka_air_store(pool_next, sky.count.x.add(at), body)
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+    cp
+}
+
+pub fn prog_air_deposit() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    let cp = provide { graphics.shaders.ComputeRecord } {
+        let sky = ka_load_sky()
+        let frame = k_load_frame()
+        let mats = ro_buf(1u32)
+        let pool = rw_buf(16u32)
+        let place = rw_buf(18u32)
+        let strain_a = rw_buf(19u32)
+        let strain_b = rw_buf(20u32)
+        let motion = rw_buf(21u32)
+        let wet_stain = rw_buf(22u32)
+        let counters = rw_atom_u(24u32)
+        let tally = rw_atom_u(25u32)
+        let deposits = rw_atom_u(26u32)
+        let i = k_flat_id(64u32)
+        graphics.shaders.return_if(i.ge(sky.count.y))
+        let db = i.mul(ku(4u32))
+        let units = deposits.atomic_load(db.add(ku(2u32))).rem(ku(1023u32))
+        graphics.shaders.return_if(units.eq(ku(0u32)))
+        let sample = deposits.atomic_load(db.add(ku(3u32)))
+        let body = ka_air_from_pool(pool, sky.count.x.add(sample))
+        let source = body.seed.get().shr(ku(24u32))
+        let stream = graphics.shaders.local_u32(ku(0u32))
+        stream.set(ka_mix_bits(body.id.get().bit_xor(sky.count.z)))
+        let m = k_load_material(mats, source)
+        let mass = units.to_f32().mul(m.bond.z).mul(frame.unit.w).div(kf(1023.0f32))
+        ka_settle(stream, body.position.get(), mass, source, kb(false), sky, frame, mats, place, strain_a, strain_b, motion, wet_stain, counters, tally)
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+    cp
+}
+
+pub fn prog_air_keep() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    let cp = provide { graphics.shaders.ComputeRecord } {
+        let sky = ka_load_sky()
+        let tally = rw_atom_u(25u32)
+        let i = k_flat_id(64u32)
+        graphics.shaders.return_if(i.ge(tally.atomic_load(ku(1u32))))
+        let pool = rw_buf(16u32)
+        let pool_next = rw_buf(17u32)
+        let base = sky.count.x.add(i).mul(ku(16u32))
+        let k = graphics.shaders.begin_for(ku(0u32), ku(16u32), 16u32)
+        let w = pool_next.u(base.add(k))
+        pool.set_u(base.add(k), w)
+        graphics.shaders.end_for()
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+    cp
+}
+
+pub fn prog_air_finish() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    let cp = provide { graphics.shaders.ComputeRecord } {
+        let tally = rw_atom_u(25u32)
+        let v = tally.atomic_load(ku(1u32))
+        tally.atomic_store(ku(0u32), v)
+        tally.atomic_store(ku(1u32), ku(0u32))
+        kc_finish(1u32, 1u32, 1u32)?
+    }
+    cp
+}

@@ -1,0 +1,1080 @@
+namespace ba_snow_gpu
+
+// CPU export bakes for snow surfaces: height, normal, delta, stain and soak maps.
+//
+// Height is the top-down snow surface height in metres, normal is an encoded
+// tangent- or world-space normal in 0..1, delta is signed height change from
+// the initial frame with a coverage mask in alpha, stain carries liquid
+// pigment RGBA, and soak carries pore state plus real melt depth in metres.
+// Row 0 is the top of the image: maximum Y for world-region projections and
+// V = 1 for target UV projections.
+
+/// Normal space of the exported normal map.
+@derive(Copy, Eq, Show)
+pub enum SnowNormalSpace {
+    World
+    Tangent
+}
+
+/// One triangle of the target mesh in world space with its corner UVs.
+@derive(Eq)
+pub struct UvTargetTri {
+    pub pos: [[f32; 3]; 3]
+    pub normal: [[f32; 3]; 3]
+    pub uv: [[f32; 2]; 3]
+}
+
+/// Projection from snow world space into the baked image.
+pub enum SnowProjection {
+    /// Top-down orthographic projection over an axis-aligned world region.
+    WorldRegion { min: [f32; 3], max: [f32; 3] }
+    /// Rasterize the UV layout of a target mesh and query the snow below it.
+    TargetUv { triangles: Vec<UvTargetTri> }
+}
+
+/// Parameters of one snow map bake.
+pub struct SnowBakeParams {
+    pub width: u32
+    pub height: u32
+    pub projection: SnowProjection
+    pub normal_space: SnowNormalSpace
+    pub margin_px: u32
+}
+
+/// Result of a snow map bake, one texel per index in row-major order.
+@derive(Eq)
+pub struct BakedSnowMaps {
+    pub width: u32
+    pub height: u32
+    pub covered: Vec<bool>
+    pub covered_count: u64
+    pub height_m: Vec<f32>
+    pub height_min: f32
+    pub height_max: f32
+    /// Encoded normal in 0..1, n * 0.5 + 0.5.
+    pub normal: Vec<[f32; 3]>
+    /// [signed delta, max(0, -delta), max(0, delta), mask].
+    pub delta: Vec<[f32; 4]>
+    pub delta_max_abs: f32
+    /// [r, g, b, stain_amount].
+    pub stain: Vec<[f32; 4]>
+    /// [stain_amount, wetness, melt_depth_m, glaze].
+    pub soak: Vec<[f32; 4]>
+    pub melt_max: f32
+}
+
+priv const bm_BARY_EPS: f32 = 1.0e-5f32
+priv const bm_EPS: f32 = 1.0e-20f32
+
+@derive(Copy)
+priv struct bm_Sample {
+    priv hit: bool
+    priv height: f32
+    priv normal: [f32; 3]
+    priv surface: [f32; 4]
+    priv stain: [f32; 4]
+    priv glaze: f32
+}
+
+priv fn bm_sample_default() -> bm_Sample {
+    bm_Sample {
+        hit: false
+        height: 0.0f32
+        normal: [0.0f32, 0.0f32, 0.0f32]
+        surface: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        stain: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        glaze: 0.0f32
+    }
+}
+
+priv fn bm_normalize3(v: [f32; 3]) -> Option<[f32; 3]> {
+    let len_sq: f32 = v3_dot(v, v)
+    if !std.f32.is_finite(len_sq) || len_sq <= bm_EPS {
+        return .None
+    }
+    let inv: f32 = 1.0f32 / std.f32.sqrt(len_sq)
+    let n: [f32; 3] = v3_scale(v, inv)
+    if std.f32.is_finite(n[0]) && std.f32.is_finite(n[1]) && std.f32.is_finite(n[2]) {
+        return .Some(n)
+    }
+    .None
+}
+
+priv fn bm_normalize3_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    match bm_normalize3(v) {
+        .Some(n) => n
+        .None => fallback
+    }
+}
+
+priv fn bm_geometric_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
+    bm_normalize3_or(v3_cross(v3_sub(b, a), v3_sub(c, a)), [0.0f32, 0.0f32, 1.0f32])
+}
+
+priv fn bm_encode_normal(n: [f32; 3]) -> [f32; 3] {
+    let u: [f32; 3] = bm_normalize3_or(n, [0.0f32, 0.0f32, 1.0f32])
+    [
+        std.f32.clamp(u[0] * 0.5f32 + 0.5f32, 0.0f32, 1.0f32),
+        std.f32.clamp(u[1] * 0.5f32 + 0.5f32, 0.0f32, 1.0f32),
+        std.f32.clamp(u[2] * 0.5f32 + 0.5f32, 0.0f32, 1.0f32),
+    ]
+}
+
+priv fn bm_fmt_f32_debug(v: f32) -> str {
+    if std.f32.is_nan(v) {
+        return "NaN"
+    }
+    if std.f32.is_infinite(v) {
+        if v < 0.0f32 {
+            return "-inf"
+        }
+        return "inf"
+    }
+    let raw: str = "${v}"
+    if !raw.contains(".") && !raw.contains("e") && !raw.contains("E") {
+        return "${raw}.0"
+    }
+    raw
+}
+
+priv fn bm_fmt_v3_debug(v: [f32; 3]) -> str {
+    let s: str = "["
+    s.push(bm_fmt_f32_debug(v[0]))
+    s.push(", ")
+    s.push(bm_fmt_f32_debug(v[1]))
+    s.push(", ")
+    s.push(bm_fmt_f32_debug(v[2]))
+    s.push("]")
+    s
+}
+
+priv fn bm_validate_mesh(mesh: SnowMesh, label: str) fails { SnowError } {
+    let vertices: u64 = mesh.positions.len()
+    if mesh.normals.len() != vertices {
+        fail err_geom("${label} snow mesh has ${mesh.normals.len()} normals for ${vertices} vertices")
+    }
+    if mesh.surface.len() != vertices {
+        fail err_geom("${label} snow mesh has ${mesh.surface.len()} surface values for ${vertices} vertices")
+    }
+    if !mesh.stain.is_empty() && mesh.stain.len() != vertices {
+        fail err_geom("${label} snow mesh has ${mesh.stain.len()} stain values for ${vertices} vertices")
+    }
+    if !mesh.glaze.is_empty() && mesh.glaze.len() != vertices {
+        fail err_geom("${label} snow mesh has ${mesh.glaze.len()} glaze values for ${vertices} vertices")
+    }
+    if mesh.indices.len() % 3u64 != 0u64 {
+        fail err_geom("${label} snow mesh index count ${mesh.indices.len()} is not a multiple of 3")
+    }
+    let ii = 0u64
+    while ii < mesh.indices.len() {
+        let index: u32 = mesh.indices[ii]
+        if index.to_u64() >= vertices {
+            fail err_geom("${label} snow mesh index ${index} is outside ${vertices} vertices")
+        }
+        ii += 1u64
+    }
+    let pi = 0u64
+    while pi < mesh.positions.len() {
+        let p: [f32; 3] = mesh.positions[pi]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            fail err_geom("${label} snow mesh has a non-finite position")
+        }
+        pi += 1u64
+    }
+    let ni = 0u64
+    while ni < mesh.normals.len() {
+        let n: [f32; 3] = mesh.normals[ni]
+        if !std.f32.is_finite(n[0]) || !std.f32.is_finite(n[1]) || !std.f32.is_finite(n[2]) {
+            fail err_geom("${label} snow mesh has a non-finite normal")
+        }
+        ni += 1u64
+    }
+    let si = 0u64
+    while si < mesh.surface.len() {
+        let s: [f32; 4] = mesh.surface[si]
+        if !std.f32.is_finite(s[0]) || !std.f32.is_finite(s[1]) || !std.f32.is_finite(s[2]) || !std.f32.is_finite(s[3]) {
+            fail err_geom("${label} snow mesh has a non-finite surface value")
+        }
+        si += 1u64
+    }
+    let ti = 0u64
+    while ti < mesh.stain.len() {
+        let s: [f32; 4] = mesh.stain[ti]
+        if !std.f32.is_finite(s[0]) || !std.f32.is_finite(s[1]) || !std.f32.is_finite(s[2]) || !std.f32.is_finite(s[3]) {
+            fail err_geom("${label} snow mesh has a non-finite stain value")
+        }
+        ti += 1u64
+    }
+    let gi = 0u64
+    while gi < mesh.glaze.len() {
+        let v: f32 = mesh.glaze[gi]
+        if !std.f32.is_finite(v) {
+            fail err_geom("${label} snow mesh has a non-finite glaze value")
+        }
+        gi += 1u64
+    }
+}
+
+priv fn bm_interpolate(mesh: SnowMesh, idx: [u64; 3], bary: [f32; 3], height: f32) -> bm_Sample {
+    let p0: [f32; 3] = mesh.positions[idx[0]]
+    let p1: [f32; 3] = mesh.positions[idx[1]]
+    let p2: [f32; 3] = mesh.positions[idx[2]]
+    let normal: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let surface: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let has_stain: bool = mesh.stain.len() == mesh.positions.len()
+    let has_glaze: bool = mesh.glaze.len() == mesh.positions.len()
+    let stain: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let glaze: f32 = 0.0f32
+    let wi = 0u64
+    while wi < 3u64 {
+        let weight: f32 = bary[wi]
+        let vi: u64 = idx[wi]
+        normal = v3_add(normal, v3_scale(mesh.normals[vi], weight))
+        let channel = 0u64
+        while channel < 4u64 {
+            surface[channel] += mesh.surface[vi][channel] * weight
+            channel += 1u64
+        }
+        if has_stain {
+            let sc = 0u64
+            while sc < 4u64 {
+                stain[sc] += mesh.stain[vi][sc] * weight
+                sc += 1u64
+            }
+        }
+        if has_glaze {
+            glaze += mesh.glaze[vi] * weight
+        }
+        wi += 1u64
+    }
+    let nrm: [f32; 3] = match bm_normalize3(normal) {
+        .Some(v) => v
+        .None => bm_geometric_normal(p0, p1, p2)
+    }
+    bm_Sample {
+        hit: true
+        height: height
+        normal: nrm
+        surface: surface
+        stain: stain
+        glaze: glaze
+    }
+}
+
+priv fn bm_rasterize_world_region(
+    mesh: SnowMesh,
+    width: u64,
+    height: u64,
+    min: [f32; 3],
+    max: [f32; 3],
+    mut out: Vec<bm_Sample>,
+) {
+    let dx: f32 = max[0] - min[0]
+    let dy: f32 = max[1] - min[1]
+    let wf: f32 = width.to_f32()
+    let hf: f32 = height.to_f32()
+    let ti = 0u64
+    while ti + 2u64 < mesh.indices.len() {
+        let i0: u64 = mesh.indices[ti].to_u64()
+        let i1: u64 = mesh.indices[ti + 1u64].to_u64()
+        let i2: u64 = mesh.indices[ti + 2u64].to_u64()
+        let idx: [u64; 3] = [i0, i1, i2]
+        let p0: [f32; 3] = mesh.positions[i0]
+        let p1: [f32; 3] = mesh.positions[i1]
+        let p2: [f32; 3] = mesh.positions[i2]
+        let x0: f32 = p0[0]
+        let y0: f32 = p0[1]
+        let x1: f32 = p1[0]
+        let y1: f32 = p1[1]
+        let x2: f32 = p2[0]
+        let y2: f32 = p2[1]
+        let denom: f32 = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+        if !std.f32.is_finite(denom) || std.f32.abs(denom) <= bm_EPS {
+            ti += 3u64
+            continue
+        }
+        let px0: f32 = (x0 - min[0]) / dx * wf - 0.5f32
+        let px1: f32 = (x1 - min[0]) / dx * wf - 0.5f32
+        let px2: f32 = (x2 - min[0]) / dx * wf - 0.5f32
+        let py0: f32 = (max[1] - y0) / dy * hf - 0.5f32
+        let py1: f32 = (max[1] - y1) / dy * hf - 0.5f32
+        let py2: f32 = (max[1] - y2) / dy * hf - 0.5f32
+        let px_min: f32 = std.f32.min(std.f32.min(px0, px1), px2)
+        let px_max: f32 = std.f32.max(std.f32.max(px0, px1), px2)
+        let py_min: f32 = std.f32.min(std.f32.min(py0, py1), py2)
+        let py_max: f32 = std.f32.max(std.f32.max(py0, py1), py2)
+        if px_max < 0.0f32
+            || py_max < 0.0f32
+            || px_min > (width - 1u64).to_f32()
+            || py_min > (height - 1u64).to_f32()
+        {
+            ti += 3u64
+            continue
+        }
+        let col_lo: u64 = std.f32.max(std.f32.ceil(px_min), 0.0f32).to_u64()
+        let col_hi: u64 = std.f32.min(std.f32.floor(px_max), (width - 1u64).to_f32()).to_u64()
+        let row_lo: u64 = std.f32.max(std.f32.ceil(py_min), 0.0f32).to_u64()
+        let row_hi: u64 = std.f32.min(std.f32.floor(py_max), (height - 1u64).to_f32()).to_u64()
+        if col_lo > col_hi || row_lo > row_hi {
+            ti += 3u64
+            continue
+        }
+        let row = row_lo
+        while row <= row_hi {
+            let y: f32 = max[1] - (row.to_f32() + 0.5f32) / hf * dy
+            let col = col_lo
+            while col <= col_hi {
+                let x: f32 = min[0] + (col.to_f32() + 0.5f32) / wf * dx
+                let l0: f32 = ((y1 - y2) * (x - x2) + (x2 - x1) * (y - y2)) / denom
+                let l1: f32 = ((y2 - y0) * (x - x2) + (x0 - x2) * (y - y2)) / denom
+                let l2: f32 = 1.0f32 - l0 - l1
+                if !(l0 < -bm_BARY_EPS || l1 < -bm_BARY_EPS || l2 < -bm_BARY_EPS) {
+                    let sum: f32 = std.f32.max(
+                        std.f32.max(l0, 0.0f32) + std.f32.max(l1, 0.0f32) + std.f32.max(l2, 0.0f32),
+                        bm_EPS,
+                    )
+                    let bary: [f32; 3] = [
+                        std.f32.max(l0, 0.0f32) / sum,
+                        std.f32.max(l1, 0.0f32) / sum,
+                        std.f32.max(l2, 0.0f32) / sum,
+                    ]
+                    let z: f32 = bary[0] * p0[2] + bary[1] * p1[2] + bary[2] * p2[2]
+                    let index: u64 = row * width + col
+                    if !out[index].hit || z > out[index].height {
+                        out[index] = bm_interpolate(mesh, idx, bary, z)
+                    }
+                }
+                col += 1u64
+            }
+            row += 1u64
+        }
+        ti += 3u64
+    }
+}
+
+@derive(Copy)
+priv struct bm_TriData {
+    priv idx: [u64; 3]
+    priv denom: f32
+    priv min: [f32; 2]
+    priv max: [f32; 2]
+}
+
+priv struct bm_SnowAccel {
+    priv tris: Vec<bm_TriData>
+    priv min: [f32; 2]
+    priv max: [f32; 2]
+    priv side: u64
+    priv cells: Vec<Vec<u32>>
+}
+
+priv fn bm_accel_empty() -> bm_SnowAccel {
+    bm_SnowAccel {
+        tris: Vec.new<bm_TriData>()
+        min: [std.f32.INFINITY, std.f32.INFINITY]
+        max: [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+        side: 0u64
+        cells: Vec.new<Vec<u32>>()
+    }
+}
+
+priv fn bm_accel_new(mesh: SnowMesh) -> bm_SnowAccel {
+    let min: [f32; 2] = [std.f32.INFINITY, std.f32.INFINITY]
+    let max: [f32; 2] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    let pi = 0u64
+    while pi < mesh.positions.len() {
+        let p: [f32; 3] = mesh.positions[pi]
+        min[0] = std.f32.min(min[0], p[0])
+        min[1] = std.f32.min(min[1], p[1])
+        max[0] = std.f32.max(max[0], p[0])
+        max[1] = std.f32.max(max[1], p[1])
+        pi += 1u64
+    }
+    let tris: Vec<bm_TriData> = Vec.with_capacity<bm_TriData>(mesh.indices.len() / 3u64)
+    let ti = 0u64
+    while ti + 2u64 < mesh.indices.len() {
+        let i0: u64 = mesh.indices[ti].to_u64()
+        let i1: u64 = mesh.indices[ti + 1u64].to_u64()
+        let i2: u64 = mesh.indices[ti + 2u64].to_u64()
+        let idx: [u64; 3] = [i0, i1, i2]
+        let p0: [f32; 3] = mesh.positions[i0]
+        let p1: [f32; 3] = mesh.positions[i1]
+        let p2: [f32; 3] = mesh.positions[i2]
+        let denom: f32 = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1])
+        if std.f32.is_finite(denom) && !(std.f32.abs(denom) <= bm_EPS) {
+            let td: bm_TriData = bm_TriData {
+                idx: idx
+                denom: denom
+                min: [
+                    std.f32.min(std.f32.min(p0[0], p1[0]), p2[0]),
+                    std.f32.min(std.f32.min(p0[1], p1[1]), p2[1]),
+                ]
+                max: [
+                    std.f32.max(std.f32.max(p0[0], p1[0]), p2[0]),
+                    std.f32.max(std.f32.max(p0[1], p1[1]), p2[1]),
+                ]
+            }
+            tris.push(td)
+        }
+        ti += 3u64
+    }
+    if tris.is_empty() || max[0] <= min[0] || max[1] <= min[1] {
+        return bm_SnowAccel {
+            tris: Vec.new<bm_TriData>()
+            min: min
+            max: max
+            side: 0u64
+            cells: Vec.new<Vec<u32>>()
+        }
+    }
+    let side_f: f64 = std.f64.max(std.f64.ceil(std.f64.sqrt(tris.len().to_f64())), 1.0f64)
+    let side: u64 = side_f.to_u64()
+    let cells: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(side * side)
+    let ci = 0u64
+    while ci < side * side {
+        cells.push(Vec.new<u32>())
+        ci += 1u64
+    }
+    let width: f32 = max[0] - min[0]
+    let height: f32 = max[1] - min[1]
+    let tri_index = 0u64
+    while tri_index < tris.len() {
+        let tri: bm_TriData = tris[tri_index]
+        let cx0: u64 = std.f32.clamp(
+            std.f32.floor((tri.min[0] - min[0]) / width * side.to_f32()),
+            0.0f32,
+            (side - 1u64).to_f32(),
+        ).to_u64()
+        let cx1: u64 = std.f32.clamp(
+            std.f32.floor((tri.max[0] - min[0]) / width * side.to_f32()),
+            0.0f32,
+            (side - 1u64).to_f32(),
+        ).to_u64()
+        let cy0: u64 = std.f32.clamp(
+            std.f32.floor((tri.min[1] - min[1]) / height * side.to_f32()),
+            0.0f32,
+            (side - 1u64).to_f32(),
+        ).to_u64()
+        let cy1: u64 = std.f32.clamp(
+            std.f32.floor((tri.max[1] - min[1]) / height * side.to_f32()),
+            0.0f32,
+            (side - 1u64).to_f32(),
+        ).to_u64()
+        let cy = cy0
+        while cy <= cy1 {
+            let cx = cx0
+            while cx <= cx1 {
+                cells[cy * side + cx].push(tri_index.to_u32())
+                cx += 1u64
+            }
+            cy += 1u64
+        }
+        tri_index += 1u64
+    }
+    bm_SnowAccel {
+        tris: move tris
+        min: min
+        max: max
+        side: side
+        cells: move cells
+    }
+}
+
+priv fn bm_accel_query(mesh: SnowMesh, accel: bm_SnowAccel, x: f32, y: f32) -> Option<bm_Sample> {
+    if accel.tris.is_empty()
+        || x < accel.min[0]
+        || x > accel.max[0]
+        || y < accel.min[1]
+        || y > accel.max[1]
+    {
+        return .None
+    }
+    let width: f32 = accel.max[0] - accel.min[0]
+    let height: f32 = accel.max[1] - accel.min[1]
+    let cx: u64 = std.f32.clamp(
+        std.f32.floor((x - accel.min[0]) / width * accel.side.to_f32()),
+        0.0f32,
+        (accel.side - 1u64).to_f32(),
+    ).to_u64()
+    let cy: u64 = std.f32.clamp(
+        std.f32.floor((y - accel.min[1]) / height * accel.side.to_f32()),
+        0.0f32,
+        (accel.side - 1u64).to_f32(),
+    ).to_u64()
+    let best_z: f32 = -std.f32.INFINITY
+    let best_sample: bm_Sample = bm_sample_default()
+    let has_best = false
+    let cell_index: u64 = cy * accel.side + cx
+    let cell_len: u64 = accel.cells[cell_index].len()
+    let ci = 0u64
+    while ci < cell_len {
+        let raw: u32 = accel.cells[cell_index][ci]
+        let tri: bm_TriData = accel.tris[raw.to_u64()]
+        if !(x < tri.min[0] || x > tri.max[0] || y < tri.min[1] || y > tri.max[1]) {
+            let p0: [f32; 3] = mesh.positions[tri.idx[0]]
+            let p1: [f32; 3] = mesh.positions[tri.idx[1]]
+            let p2: [f32; 3] = mesh.positions[tri.idx[2]]
+            let x0: f32 = p0[0]
+            let y0: f32 = p0[1]
+            let x1: f32 = p1[0]
+            let y1: f32 = p1[1]
+            let x2: f32 = p2[0]
+            let y2: f32 = p2[1]
+            let l0: f32 = ((y1 - y2) * (x - x2) + (x2 - x1) * (y - y2)) / tri.denom
+            let l1: f32 = ((y2 - y0) * (x - x2) + (x0 - x2) * (y - y2)) / tri.denom
+            let l2: f32 = 1.0f32 - l0 - l1
+            if !(l0 < -bm_BARY_EPS || l1 < -bm_BARY_EPS || l2 < -bm_BARY_EPS) {
+                let sum: f32 = std.f32.max(
+                    std.f32.max(l0, 0.0f32) + std.f32.max(l1, 0.0f32) + std.f32.max(l2, 0.0f32),
+                    bm_EPS,
+                )
+                let bary: [f32; 3] = [
+                    std.f32.max(l0, 0.0f32) / sum,
+                    std.f32.max(l1, 0.0f32) / sum,
+                    std.f32.max(l2, 0.0f32) / sum,
+                ]
+                let z: f32 = bary[0] * p0[2] + bary[1] * p1[2] + bary[2] * p2[2]
+                if !has_best || z > best_z {
+                    best_z = z
+                    best_sample = bm_interpolate(mesh, tri.idx, bary, z)
+                    has_best = true
+                }
+            }
+        }
+        ci += 1u64
+    }
+    if has_best {
+        return .Some(best_sample)
+    }
+    .None
+}
+
+priv fn bm_uv_frame(tri: UvTargetTri) -> ([f32; 3], [f32; 3]) {
+    let p0: [f32; 3] = tri.pos[0]
+    let p1: [f32; 3] = tri.pos[1]
+    let p2: [f32; 3] = tri.pos[2]
+    let e1: [f32; 3] = v3_sub(p1, p0)
+    let e2: [f32; 3] = v3_sub(p2, p0)
+    let du1: f32 = tri.uv[1][0] - tri.uv[0][0]
+    let dv1: f32 = tri.uv[1][1] - tri.uv[0][1]
+    let du2: f32 = tri.uv[2][0] - tri.uv[0][0]
+    let dv2: f32 = tri.uv[2][1] - tri.uv[0][1]
+    let det: f32 = du1 * dv2 - du2 * dv1
+    if std.f32.abs(det) <= 1.0e-12f32 || !std.f32.is_finite(det) {
+        return (
+            bm_normalize3_or(e1, [1.0f32, 0.0f32, 0.0f32]),
+            bm_normalize3_or(e2, [0.0f32, 1.0f32, 0.0f32]),
+        )
+    }
+    let inv: f32 = 1.0f32 / det
+    let dpdu: [f32; 3] = v3_scale(v3_sub(v3_scale(e1, dv2), v3_scale(e2, dv1)), inv)
+    let dpdv: [f32; 3] = v3_scale(v3_sub(v3_scale(e2, du1), v3_scale(e1, du2)), inv)
+    (dpdu, dpdv)
+}
+
+priv fn bm_tangent_basis(
+    normal: [f32; 3],
+    dpdu: [f32; 3],
+    dpdv: [f32; 3],
+) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let n: [f32; 3] = bm_normalize3_or(normal, [0.0f32, 0.0f32, 1.0f32])
+    let t_raw: [f32; 3] = v3_sub(dpdu, v3_scale(n, v3_dot(dpdu, n)))
+    let t: [f32; 3] = match bm_normalize3(t_raw) {
+        .Some(v) => v
+        .None => {
+            let axis: [f32; 3] = if std.f32.abs(n[0]) < 0.9f32 {
+                [1.0f32, 0.0f32, 0.0f32]
+            } else {
+                [0.0f32, 1.0f32, 0.0f32]
+            }
+            bm_normalize3_or(v3_cross(n, axis), [1.0f32, 0.0f32, 0.0f32])
+        }
+    }
+    let b_raw: [f32; 3] = v3_sub(
+        v3_sub(dpdv, v3_scale(n, v3_dot(dpdv, n))),
+        v3_scale(t, v3_dot(dpdv, t)),
+    )
+    let b: [f32; 3] = match bm_normalize3(b_raw) {
+        .Some(v) => v
+        .None => bm_normalize3_or(v3_cross(n, t), [0.0f32, 1.0f32, 0.0f32])
+    }
+    (t, b, n)
+}
+
+priv fn bm_world_to_tangent(n: [f32; 3], t: [f32; 3], b: [f32; 3], n_axis: [f32; 3]) -> [f32; 3] {
+    let tangent: [f32; 3] = [v3_dot(n, t), v3_dot(n, b), v3_dot(n, n_axis)]
+    bm_normalize3_or(tangent, [0.0f32, 0.0f32, 1.0f32])
+}
+
+priv fn bm_write_coverage(
+    mut out: BakedSnowMaps,
+    idx: u64,
+    has_cur: bool,
+    c: bm_Sample,
+    has_init: bool,
+    i: bm_Sample,
+    has_initial: bool,
+    base_z: f32,
+    normal: [f32; 3],
+) {
+    if !has_cur {
+        if !has_init {
+            return
+        }
+        let height: f32 = base_z
+        let delta: f32 = base_z - i.height
+        let melt: f32 = std.f32.max(i.height - base_z, 0.0f32)
+        out.covered[idx] = true
+        out.height_m[idx] = height
+        out.normal[idx] = bm_encode_normal([0.0f32, 0.0f32, 1.0f32])
+        out.stain[idx] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        out.delta[idx] = [delta, std.f32.max(-delta, 0.0f32), std.f32.max(delta, 0.0f32), 1.0f32]
+        out.soak[idx] = [0.0f32, 0.0f32, melt, 0.0f32]
+        return
+    }
+    let wet: f32 = c.surface[2]
+    let melt_prog: f32 = std.f32.max(c.surface[1], 0.0f32)
+    let stain_amt: f32 = c.stain[3]
+    let delta: f32 = 0.0f32
+    let melt: f32 = 0.0f32
+    if has_init {
+        delta = c.height - i.height
+        let gate: f32 = std.f32.max(melt_prog, if stain_amt > 0.0f32 || wet > 0.05f32 {
+            1.0f32
+        } else {
+            0.0f32
+        })
+        melt = std.f32.max(i.height - c.height, 0.0f32) * gate
+    } else if has_initial {
+        delta = c.height - base_z
+        melt = 0.0f32
+    } else {
+        delta = 0.0f32
+        melt = melt_prog
+    }
+    out.covered[idx] = true
+    out.height_m[idx] = c.height
+    out.normal[idx] = bm_encode_normal(normal)
+    out.stain[idx] = c.stain
+    if has_initial {
+        out.delta[idx] = [delta, std.f32.max(-delta, 0.0f32), std.f32.max(delta, 0.0f32), 1.0f32]
+    } else {
+        out.delta[idx] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    out.soak[idx] = [stain_amt, wet, melt, c.glaze]
+}
+
+priv fn bm_finalize_metrics(mut out: BakedSnowMaps) {
+    let count = 0u64
+    let height_min = std.f32.INFINITY
+    let height_max = std.f32.NEG_INFINITY
+    let delta_max_abs = 0.0f32
+    let melt_max = 0.0f32
+    let idx = 0u64
+    while idx < out.covered.len() {
+        if out.covered[idx] {
+            count += 1u64
+            let height: f32 = out.height_m[idx]
+            height_min = std.f32.min(height_min, height)
+            height_max = std.f32.max(height_max, height)
+            delta_max_abs = std.f32.max(delta_max_abs, std.f32.abs(out.delta[idx][0]))
+            melt_max = std.f32.max(melt_max, std.f32.max(out.soak[idx][2], 0.0f32))
+        }
+        idx += 1u64
+    }
+    out.covered_count = count
+    out.height_min = if count == 0u64 { 0.0f32 } else { height_min }
+    out.height_max = if count == 0u64 { 0.0f32 } else { height_max }
+    out.delta_max_abs = delta_max_abs
+    out.melt_max = melt_max
+}
+
+priv fn bm_dilate_margin(mut out: BakedSnowMaps, margin_px: u32) {
+    let width: u64 = out.width.to_u64()
+    let height: u64 = out.height.to_u64()
+    let filled: Vec<bool> = out.covered.clone()
+    let frontier: Vec<u64> = Vec.with_capacity<u64>(out.covered.len())
+    let idx = 0u64
+    while idx < out.covered.len() {
+        if out.covered[idx] {
+            frontier.push(idx)
+        }
+        idx += 1u64
+    }
+    let round = 0u32
+    while round < margin_px {
+        if frontier.is_empty() {
+            break
+        }
+        let next: Vec<u64> = Vec.with_capacity<u64>(frontier.len())
+        let fi = 0u64
+        while fi < frontier.len() {
+            let src: u64 = frontier[fi]
+            let row: u64 = src / width
+            let col: u64 = src % width
+            let height_val: f32 = out.height_m[src]
+            let normal_val: [f32; 3] = out.normal[src]
+            let delta_val: [f32; 4] = out.delta[src]
+            let stain_val: [f32; 4] = out.stain[src]
+            let soak_val: [f32; 4] = out.soak[src]
+            let row_i32: i32 = row.to_i32()
+            let col_i32: i32 = col.to_i32()
+            let height_i32: i32 = height.to_i32()
+            let width_i32: i32 = width.to_i32()
+            let dr = -1i32
+            while dr <= 1i32 {
+                let dc = -1i32
+                while dc <= 1i32 {
+                    if !(dr == 0i32 && dc == 0i32) {
+                        let nr: i32 = row_i32 + dr
+                        let nc: i32 = col_i32 + dc
+                        if !(nr < 0i32 || nc < 0i32 || nr >= height_i32 || nc >= width_i32) {
+                            let dst: u64 = nr.to_u64() * width + nc.to_u64()
+                            if !filled[dst] {
+                                filled[dst] = true
+                                out.height_m[dst] = height_val
+                                out.normal[dst] = normal_val
+                                let d: [f32; 4] = out.delta[dst]
+                                d[0] = delta_val[0]
+                                d[1] = delta_val[1]
+                                d[2] = delta_val[2]
+                                out.delta[dst] = d
+                                out.stain[dst] = stain_val
+                                out.soak[dst] = soak_val
+                                next.push(dst)
+                            }
+                        }
+                    }
+                    dc += 1i32
+                }
+                dr += 1i32
+            }
+            fi += 1u64
+        }
+        frontier.clear()
+        frontier.append_move(move next)
+        round += 1u32
+    }
+}
+
+priv fn bm_mesh_min_z(current: SnowMesh, initial: SnowMesh, has_initial: bool) -> f32 {
+    let min = std.f32.INFINITY
+    let i = 0u64
+    while i < current.positions.len() {
+        min = std.f32.min(min, current.positions[i][2])
+        i += 1u64
+    }
+    if has_initial {
+        let j = 0u64
+        while j < initial.positions.len() {
+            min = std.f32.min(min, initial.positions[j][2])
+            j += 1u64
+        }
+    }
+    if std.f32.is_finite(min) {
+        return min
+    }
+    0.0f32
+}
+
+priv fn bm_bake_impl(
+    current: SnowMesh,
+    initial: SnowMesh,
+    has_initial: bool,
+    params: SnowBakeParams,
+) -> BakedSnowMaps fails { SnowError } {
+    if params.width == 0u32 || params.height == 0u32 {
+        fail err_config("snow bake dimensions must be non-zero, got ${params.width}x${params.height}")
+    }
+    bm_validate_mesh(current, "current")?
+    if has_initial {
+        bm_validate_mesh(initial, "initial")?
+    }
+    match params.projection {
+        .WorldRegion { min, max } => {
+            if !std.f32.is_finite(min[0])
+                || !std.f32.is_finite(min[1])
+                || !std.f32.is_finite(min[2])
+                || !std.f32.is_finite(max[0])
+                || !std.f32.is_finite(max[1])
+                || !std.f32.is_finite(max[2])
+            {
+                fail err_config("snow bake region bounds must be finite")
+            }
+            if max[0] <= min[0] || max[1] <= min[1] {
+                fail err_config("snow bake region needs max.x > min.x and max.y > min.y, got ${bm_fmt_v3_debug(min)} to ${bm_fmt_v3_debug(max)}")
+            }
+            if max[2] < min[2] {
+                fail err_config("snow bake region max.z must be >= min.z, got ${bm_fmt_v3_debug(min)} to ${bm_fmt_v3_debug(max)}")
+            }
+        }
+        .TargetUv { triangles } => {
+            if triangles.is_empty() {
+                fail err_config("snow bake target UV projection has no triangles")
+            }
+            let ti = 0u64
+            while ti < triangles.len() {
+                let a = 0u64
+                while a < 3u64 {
+                    let b = 0u64
+                    while b < 3u64 {
+                        if !std.f32.is_finite(triangles[ti].pos[a][b])
+                            || !std.f32.is_finite(triangles[ti].normal[a][b])
+                        {
+                            fail err_config("snow bake target UV triangle has a non-finite value")
+                        }
+                        b += 1u64
+                    }
+                    let c = 0u64
+                    while c < 2u64 {
+                        if !std.f32.is_finite(triangles[ti].uv[a][c]) {
+                            fail err_config("snow bake target UV triangle has a non-finite value")
+                        }
+                        c += 1u64
+                    }
+                    a += 1u64
+                }
+                ti += 1u64
+            }
+        }
+    }
+    let w64: u64 = params.width.to_u64()
+    let h64: u64 = params.height.to_u64()
+    if w64 > std.u64.MAX / h64 {
+        fail err_config("snow bake image size overflow")
+    }
+    let texels: u64 = w64 * h64
+    let out: BakedSnowMaps = BakedSnowMaps {
+        width: params.width
+        height: params.height
+        covered: Vec.filled<bool>(texels, false)
+        covered_count: 0u64
+        height_m: Vec.filled<f32>(texels, 0.0f32)
+        height_min: 0.0f32
+        height_max: 0.0f32
+        normal: Vec.filled<[f32; 3]>(texels, [0.5f32, 0.5f32, 1.0f32])
+        delta: Vec.filled<[f32; 4]>(texels, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        delta_max_abs: 0.0f32
+        stain: Vec.filled<[f32; 4]>(texels, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        soak: Vec.filled<[f32; 4]>(texels, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        melt_max: 0.0f32
+    }
+    let width: u64 = w64
+    let height: u64 = h64
+    match params.projection {
+        .WorldRegion { min, max } => {
+            let cur_buf: Vec<bm_Sample> = Vec.filled<bm_Sample>(texels, bm_sample_default())
+            let init_buf: Vec<bm_Sample> = Vec.filled<bm_Sample>(texels, bm_sample_default())
+            bm_rasterize_world_region(current, width, height, min, max, mut cur_buf)
+            if has_initial {
+                bm_rasterize_world_region(initial, width, height, min, max, mut init_buf)
+            }
+            let idx = 0u64
+            while idx < texels {
+                let cur_sample: bm_Sample = cur_buf[idx]
+                let init_sample: bm_Sample = init_buf[idx]
+                let has_cur: bool = cur_sample.hit
+                let has_init: bool = init_sample.hit
+                if !has_cur && !has_init {
+                    idx += 1u64
+                    continue
+                }
+                let normal: [f32; 3] = if has_cur {
+                    cur_sample.normal
+                } else {
+                    [0.0f32, 0.0f32, 1.0f32]
+                }
+                bm_write_coverage(
+                    mut out,
+                    idx,
+                    has_cur,
+                    cur_sample,
+                    has_init,
+                    init_sample,
+                    has_initial,
+                    min[2],
+                    normal,
+                )
+                idx += 1u64
+            }
+        }
+        .TargetUv { triangles } => {
+            let cur_accel: bm_SnowAccel = bm_accel_new(current)
+            let init_accel: bm_SnowAccel = if has_initial {
+                bm_accel_new(initial)
+            } else {
+                bm_accel_empty()
+            }
+            let base_z: f32 = bm_mesh_min_z(current, initial, has_initial)
+            let wf: f32 = width.to_f32()
+            let hf: f32 = height.to_f32()
+            let tix = 0u64
+            while tix < triangles.len() {
+                let u0: f32 = triangles[tix].uv[0][0]
+                let v0: f32 = triangles[tix].uv[0][1]
+                let u1: f32 = triangles[tix].uv[1][0]
+                let v1: f32 = triangles[tix].uv[1][1]
+                let u2: f32 = triangles[tix].uv[2][0]
+                let v2: f32 = triangles[tix].uv[2][1]
+                let denom: f32 = (v1 - v2) * (u0 - u2) + (u2 - u1) * (v0 - v2)
+                if std.f32.is_finite(denom) && !(std.f32.abs(denom) <= bm_EPS) {
+                    let px0: f32 = u0 * wf - 0.5f32
+                    let px1: f32 = u1 * wf - 0.5f32
+                    let px2: f32 = u2 * wf - 0.5f32
+                    let py0: f32 = (1.0f32 - v0) * hf - 0.5f32
+                    let py1: f32 = (1.0f32 - v1) * hf - 0.5f32
+                    let py2: f32 = (1.0f32 - v2) * hf - 0.5f32
+                    let px_min: f32 = std.f32.min(std.f32.min(px0, px1), px2)
+                    let px_max: f32 = std.f32.max(std.f32.max(px0, px1), px2)
+                    let py_min: f32 = std.f32.min(std.f32.min(py0, py1), py2)
+                    let py_max: f32 = std.f32.max(std.f32.max(py0, py1), py2)
+                    if !(px_max < 0.0f32
+                        || py_max < 0.0f32
+                        || px_min > (width - 1u64).to_f32()
+                        || py_min > (height - 1u64).to_f32())
+                    {
+                        let col_lo: u64 = std.f32.max(std.f32.ceil(px_min), 0.0f32).to_u64()
+                        let col_hi: u64 = std.f32.min(std.f32.floor(px_max), (width - 1u64).to_f32()).to_u64()
+                        let row_lo: u64 = std.f32.max(std.f32.ceil(py_min), 0.0f32).to_u64()
+                        let row_hi: u64 = std.f32.min(std.f32.floor(py_max), (height - 1u64).to_f32()).to_u64()
+                        if !(col_lo > col_hi || row_lo > row_hi) {
+                            let uv_axes = bm_uv_frame(triangles[tix])
+                            let dpdu: [f32; 3] = uv_axes.0
+                            let dpdv: [f32; 3] = uv_axes.1
+                            let face_normal: [f32; 3] = bm_geometric_normal(
+                                triangles[tix].pos[0],
+                                triangles[tix].pos[1],
+                                triangles[tix].pos[2],
+                            )
+                            let row = row_lo
+                            while row <= row_hi {
+                                let v: f32 = 1.0f32 - (row.to_f32() + 0.5f32) / hf
+                                let col = col_lo
+                                while col <= col_hi {
+                                    let u: f32 = (col.to_f32() + 0.5f32) / wf
+                                    let l0: f32 = ((v1 - v2) * (u - u2) + (u2 - u1) * (v - v2)) / denom
+                                    let l1: f32 = ((v2 - v0) * (u - u2) + (u0 - u2) * (v - v2)) / denom
+                                    let l2: f32 = 1.0f32 - l0 - l1
+                                    if !(l0 < -bm_BARY_EPS || l1 < -bm_BARY_EPS || l2 < -bm_BARY_EPS) {
+                                        let sum: f32 = std.f32.max(
+                                            std.f32.max(l0, 0.0f32) + std.f32.max(l1, 0.0f32) + std.f32.max(l2, 0.0f32),
+                                            bm_EPS,
+                                        )
+                                        let bary: [f32; 3] = [
+                                            std.f32.max(l0, 0.0f32) / sum,
+                                            std.f32.max(l1, 0.0f32) / sum,
+                                            std.f32.max(l2, 0.0f32) / sum,
+                                        ]
+                                        let p: [f32; 3] = [
+                                            bary[0] * triangles[tix].pos[0][0]
+                                                + bary[1] * triangles[tix].pos[1][0]
+                                                + bary[2] * triangles[tix].pos[2][0],
+                                            bary[0] * triangles[tix].pos[0][1]
+                                                + bary[1] * triangles[tix].pos[1][1]
+                                                + bary[2] * triangles[tix].pos[2][1],
+                                            bary[0] * triangles[tix].pos[0][2]
+                                                + bary[1] * triangles[tix].pos[1][2]
+                                                + bary[2] * triangles[tix].pos[2][2],
+                                        ]
+                                        let cur_sample: bm_Sample = match bm_accel_query(current, cur_accel, p[0], p[1]) {
+                                            .Some(s) => s
+                                            .None => bm_sample_default()
+                                        }
+                                        let has_cur: bool = cur_sample.hit
+                                        let init_sample: bm_Sample = if has_initial {
+                                            match bm_accel_query(initial, init_accel, p[0], p[1]) {
+                                                .Some(s) => s
+                                                .None => bm_sample_default()
+                                            }
+                                        } else {
+                                            bm_sample_default()
+                                        }
+                                        let has_init: bool = init_sample.hit
+                                        if has_cur || has_init {
+                                            let normal: [f32; 3] = if has_cur {
+                                                match params.normal_space {
+                                                    .World => cur_sample.normal
+                                                    .Tangent => {
+                                                        let target_normal: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                                                        let wi = 0u64
+                                                        while wi < 3u64 {
+                                                            let weight: f32 = bary[wi]
+                                                            target_normal = v3_add(
+                                                                target_normal,
+                                                                v3_scale(triangles[tix].normal[wi], weight),
+                                                            )
+                                                            wi += 1u64
+                                                        }
+                                                        let tn: [f32; 3] = match bm_normalize3(target_normal) {
+                                                            .Some(v) => v
+                                                            .None => face_normal
+                                                        }
+                                                        let basis = bm_tangent_basis(tn, dpdu, dpdv)
+                                                        bm_world_to_tangent(cur_sample.normal, basis.0, basis.1, basis.2)
+                                                    }
+                                                }
+                                            } else {
+                                                [0.0f32, 0.0f32, 1.0f32]
+                                            }
+                                            let idx: u64 = row * width + col
+                                            bm_write_coverage(
+                                                mut out,
+                                                idx,
+                                                has_cur,
+                                                cur_sample,
+                                                has_init,
+                                                init_sample,
+                                                has_initial,
+                                                base_z,
+                                                normal,
+                                            )
+                                        }
+                                    }
+                                    col += 1u64
+                                }
+                                row += 1u64
+                            }
+                        }
+                    }
+                }
+                tix += 1u64
+            }
+        }
+    }
+    bm_finalize_metrics(mut out)
+    if params.margin_px > 0u32 && out.covered_count > 0u64 {
+        bm_dilate_margin(mut out, params.margin_px)
+    }
+    out
+}
+
+/// Bake the requested snow maps from current and optional initial meshes.
+pub fn bake_maps(
+    current: SnowMesh,
+    initial: Option<SnowMesh>,
+    params: SnowBakeParams,
+) -> BakedSnowMaps fails { SnowError } {
+    if initial is .Some(im) {
+        return bm_bake_impl(current, im, true, params)?
+    }
+    let empty: SnowMesh = SnowMesh.default()
+    bm_bake_impl(current, empty, false, params)?
+}
+
+/// Bake snow maps with an explicit initial mesh.
+pub fn bake_maps_with_initial(
+    current: SnowMesh,
+    initial: SnowMesh,
+    params: SnowBakeParams,
+) -> BakedSnowMaps fails { SnowError } {
+    bm_bake_impl(current, initial, true, params)?
+}
+
+/// Bake snow maps from only the current mesh.
+pub fn bake_maps_single(
+    current: SnowMesh,
+    params: SnowBakeParams,
+) -> BakedSnowMaps fails { SnowError } {
+    let empty: SnowMesh = SnowMesh.default()
+    bm_bake_impl(current, empty, false, params)?
+}

@@ -1,0 +1,3506 @@
+namespace ba_snow_gpu
+
+// Core snow solver host driver. Ports crates/ba-snow-gpu/src/solver.rs
+// (SnowSolver): GPU buffer layout, adds, sorting, substep encoding, paging,
+// stats/VRAM accounting, contact readback and particle readback.
+
+// ---------------------------------------------------------------------------
+// Small private helpers
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn sv_hash(x_in: u32) -> u32 {
+    let x: u32 = x_in
+    x = x ^ (x >> 16u32)
+    x = x.wrapping_mul(0x7feb352du32)
+    x = x ^ (x >> 15u32)
+    x = x.wrapping_mul(0x846ca68bu32)
+    x ^ (x >> 16u32)
+}
+
+priv fn sv_lat_at(ix: i32, iy: i32, iz: i32, x: i32, y: i32, z: i32, seed: u32) -> f32 {
+    let hz: u32 = sv_hash((iz + z).to_u32() ^ seed)
+    let hy: u32 = sv_hash((iy + y).to_u32() ^ hz)
+    let hx: u32 = sv_hash((ix + x).to_u32() ^ hy)
+    hx.to_f32() / std.u32.MAX.to_f32()
+}
+
+priv fn sv_lattice_noise(p: [f32; 3], seed: u32) -> f32 {
+    let floor: [f32; 3] = [
+        std.f32.floor(p[0]),
+        std.f32.floor(p[1]),
+        std.f32.floor(p[2]),
+    ]
+    let fv: [f32; 3] = [
+        p[0] - floor[0],
+        p[1] - floor[1],
+        p[2] - floor[2],
+    ]
+    let fx: f32 = fv[0] * fv[0] * (3.0f32 - 2.0f32 * fv[0])
+    let fy: f32 = fv[1] * fv[1] * (3.0f32 - 2.0f32 * fv[1])
+    let fz: f32 = fv[2] * fv[2] * (3.0f32 - 2.0f32 * fv[2])
+    let ix: i32 = floor[0].to_i32()
+    let iy: i32 = floor[1].to_i32()
+    let iz: i32 = floor[2].to_i32()
+    let a000: f32 = sv_lat_at(ix, iy, iz, 0i32, 0i32, 0i32, seed)
+    let a100: f32 = sv_lat_at(ix, iy, iz, 1i32, 0i32, 0i32, seed)
+    let a010: f32 = sv_lat_at(ix, iy, iz, 0i32, 1i32, 0i32, seed)
+    let a110: f32 = sv_lat_at(ix, iy, iz, 1i32, 1i32, 0i32, seed)
+    let a001: f32 = sv_lat_at(ix, iy, iz, 0i32, 0i32, 1i32, seed)
+    let a101: f32 = sv_lat_at(ix, iy, iz, 1i32, 0i32, 1i32, seed)
+    let a011: f32 = sv_lat_at(ix, iy, iz, 0i32, 1i32, 1i32, seed)
+    let a111: f32 = sv_lat_at(ix, iy, iz, 1i32, 1i32, 1i32, seed)
+    let r00: f32 = a000 + (a100 - a000) * fx
+    let r10: f32 = a010 + (a110 - a010) * fx
+    let r01: f32 = a001 + (a101 - a001) * fx
+    let r11: f32 = a011 + (a111 - a011) * fx
+    let sheet0: f32 = r00 + (r10 - r00) * fy
+    let sheet1: f32 = r01 + (r11 - r01) * fy
+    sheet0 + (sheet1 - sheet0) * fz
+}
+
+priv fn sv_strength_noise(cells: [f32; 3]) -> f32 {
+    let p6: [f32; 3] = [cells[0] / 6.0f32, cells[1] / 6.0f32, cells[2] / 6.0f32]
+    let p2: [f32; 3] = [cells[0] / 2.1f32, cells[1] / 2.1f32, cells[2] / 2.1f32]
+    let n: f32 = 0.66f32 * sv_lattice_noise(p6, 11u32) + 0.34f32 * sv_lattice_noise(p2, 23u32)
+    std.f32.clamp((n - 0.5f32) * 2.6f32 + 0.5f32, 0.0f32, 1.0f32)
+}
+
+priv fn sv_add_signed(v: u32, d: i32) -> Option<u32> {
+    if d < 0i32 {
+        let mag: u32 = (0i32 - d).to_u32()
+        if v < mag {
+            return .None
+        }
+        return .Some(v - mag)
+    }
+    let mag: u32 = d.to_u32()
+    if mag > std.u32.MAX - v {
+        return .None
+    }
+    .Some(v + mag)
+}
+
+priv fn sv_tile_cmp(a: [u32; 3], b: [u32; 3]) -> std.Ordering {
+    if a[0] < b[0] { return std.Ordering.Less }
+    if a[0] > b[0] { return std.Ordering.Greater }
+    if a[1] < b[1] { return std.Ordering.Less }
+    if a[1] > b[1] { return std.Ordering.Greater }
+    if a[2] < b[2] { return std.Ordering.Less }
+    if a[2] > b[2] { return std.Ordering.Greater }
+    std.Ordering.Equal
+}
+
+priv fn sv_tile_key_cmp(a: TileKey, b: TileKey) -> std.Ordering {
+    sv_tile_cmp([a.x, a.y, a.z], [b.x, b.y, b.z])
+}
+
+priv fn sv_zero_frame() -> FrameUniform {
+    FrameUniform {
+        pages: [0u32, 0u32, 0u32, 0u32],
+        origin_dx: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        gravity: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        unit: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        control: [0u32, 0u32, 0u32, 0u32],
+        wake: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        carry: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+    }
+}
+
+priv fn sv_inside_bounds(pos: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> bool {
+    pos[0] >= lo[0] && pos[0] <= hi[0]
+        && pos[1] >= lo[1] && pos[1] <= hi[1]
+        && pos[2] >= lo[2] && pos[2] <= hi[2]
+}
+
+priv fn sv_bits_to_f32x4(x: [u32; 4]) -> [f32; 4] {
+    [
+        std.f32.from_bits(x[0]),
+        std.f32.from_bits(x[1]),
+        std.f32.from_bits(x[2]),
+        std.f32.from_bits(x[3]),
+    ]
+}
+
+priv fn sv_unpack_particle(
+    origin: [f32; 3],
+    cell: f32,
+    x: [u32; 4],
+    a: [f32; 4],
+    b: [f32; 4],
+    vel: [f32; 3],
+) -> SnowParticle {
+    let attr: u32 = std.f32.to_bits(b[3])
+    let cells: [f32; 3] = [
+        x[0].to_f32() / SOLVER_FIXED,
+        x[1].to_f32() / SOLVER_FIXED,
+        x[2].to_f32() / SOLVER_FIXED,
+    ]
+    SnowParticle {
+        position: [
+            origin[0] + cells[0] * cell,
+            origin[1] + cells[1] * cell,
+            origin[2] + cells[2] * cell,
+        ],
+        fill: ((attr >> 8u32) & 1023u32).to_f32() / 1023.0f32,
+        velocity: vel,
+        material: attr & 255u32,
+        compaction: std.f32.from_bits(x[3]),
+        damage: a[3],
+        overburden: a[0] + a[1] + a[2],
+        reserved: 0u32,
+    }
+}
+
+priv fn sv_u32x4_to_bytes(vals: [[u32; 4]]) -> Vec<u8> {
+    let flat: Vec<u32> = Vec.with_capacity<u32>(vals.len() * 4u64)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        let v: [u32; 4] = vals[i]
+        flat.push(v[0])
+        flat.push(v[1])
+        flat.push(v[2])
+        flat.push(v[3])
+        i += 1u64
+    }
+    u32s_to_bytes(flat.view_of())
+}
+
+priv fn sv_f32x4_to_bytes(vals: [[f32; 4]]) -> Vec<u8> {
+    let flat: Vec<f32> = Vec.with_capacity<f32>(vals.len() * 4u64)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        let v: [f32; 4] = vals[i]
+        flat.push(v[0])
+        flat.push(v[1])
+        flat.push(v[2])
+        flat.push(v[3])
+        i += 1u64
+    }
+    f32s_to_bytes(flat.view_of())
+}
+
+priv fn sv_read_pool_words(s: SnowSolver, slot: u32, word_count: u64) -> Vec<u32> needs { graphics.gpu.Gpu } fails { SnowError } {
+    if word_count == 0u64 {
+        return Vec.new<u32>()
+    }
+    let pos: u64 = s.buffers.pos(slot)
+    if pos == GPU_NO_SLOT {
+        fail err_gpu("solver buffer slot ${slot} is not allocated")
+    }
+    let raw: Vec<u8> = gpu_read_bytes(s.buffers.entries.view_linear()[pos].buf, 0u64, word_count * 4u64)?
+    bytes_to_u32s(raw.view_of())
+}
+
+priv fn sv_write_word(mut s: SnowSolver, slot: u32, byte_offset: u64, value: u32) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let w: Vec<u32> = Vec.with_capacity<u32>(1u64)
+    w.push(value)
+    s.buffers.write_words(slot, byte_offset, w.view_of())?
+}
+
+priv fn sv_begin_encoder() -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let enc = graphics.gpu.Gpu.begin_encoder() catch {
+        cause => fail err_from_gpu_detail(cause, "snow encoder")
+    }
+    move enc
+}
+
+priv fn sv_enc_id(move e: graphics.gpu.Encoder) -> graphics.gpu.Encoder {
+    move e
+}
+
+priv fn sv_fill_slot_range_now(mut s: SnowSolver, slot: u32, offset: u64, size: u64) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    if size == 0u64 { return }
+    let pos: u64 = s.buffers.pos(slot)
+    if pos == GPU_NO_SLOT {
+        fail err_gpu("solver buffer slot ${slot} is not allocated")
+    }
+    gpu_fill_now(s.buffers.entries.view_linear()[pos].buf, offset, size, 0u32)?
+}
+
+priv fn sv_fill_slot_all_now(mut s: SnowSolver, slot: u32) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let size: u64 = s.buffers.size(slot)
+    if size == 0u64 { return }
+    sv_fill_slot_range_now(mut s, slot, 0u64, size)?
+}
+
+priv fn sv_fill_enc(mut s: SnowSolver, move enc: graphics.gpu.Encoder, slot: u32) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let size: u64 = s.buffers.size(slot)
+    if size == 0u64 { return move enc }
+    s.buffers.fill_enc(mut enc, slot, 0u64, size, 0u32) catch {
+        e => {
+            graphics.gpu.Gpu.discard_encoder(move enc)
+            fail e
+        }
+    }
+    move enc
+}
+
+priv fn sv_copy_enc(mut s: SnowSolver, move enc: graphics.gpu.Encoder, src_slot: u32, src_off: u64, dst_slot: u32, dst_off: u64, len: u64) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    if len == 0u64 { return move enc }
+    s.buffers.copy_enc(mut enc, src_slot, src_off, dst_slot, dst_off, len) catch {
+        e => {
+            graphics.gpu.Gpu.discard_encoder(move enc)
+            fail e
+        }
+    }
+    move enc
+}
+
+priv fn sv_upload_words(mut s: SnowSolver, slot: u32, label: str, words: [u32]) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let bytes: Vec<u8> = u32s_to_bytes(words)
+    let need: u64 = bytes.len()
+    if !s.buffers.has(slot) || s.buffers.size(slot) < need {
+        s.put(slot, label, need, gpu_usage_empty())?
+    }
+    s.buffers.write(slot, 0u64, bytes.view_of())?
+}
+
+priv fn sv_mask_words(s: SnowSolver) -> u32 {
+    div_ceil_u32(s.config.colliders.len().to_u32(), 32u32)
+}
+
+// ---------------------------------------------------------------------------
+// SnowSolver definition
+// ---------------------------------------------------------------------------
+
+pub linear struct SnowSolver {
+    pub config: SnowConfig
+    pub pages: [u32; 3]
+    pub origin: [f32; 3]
+    pub passes: Vec<SolverPass>
+    pub pass_index: Map<str, u64>
+    pub buffers: GpuBufPool
+    pub ubo_stride: u64
+    pub last_now_frame: FrameUniform
+    pub last_sort_frame: FrameUniform
+    pub coupling: Vec<CouplingGpu>
+    pub deforming: Vec<DeformingSdfGpu>
+    pub feedback: Vec<ContactFeedbackGpu>
+    pub clock: GpuClock
+    pub particle_side: u8
+    pub layout_side: u8
+    pub particles: u32
+    pub particle_capacity: u32
+    pub gpu_blocks: u32
+    pub active_halo: u32
+    pub grid_capacity: u32
+    pub full_capacity: u32
+    pub frame: u32
+    pub sorted: bool
+    pub max_speed: f32
+    pub densest: f32
+    pub grid_dt: f32
+    pub stats: SnowStats
+    pub contact: Vec<ContactLoad>
+    pub mesh_capacity: MeshCapacity
+    pub refine: Vec<RefineGpu>
+    pub brick_mesh_cache: ResidentBrickCache
+    pub staging: Staging
+    pub added_total: u64
+    pub parked: Map<TileKey, ParkedTile>
+    pub parked_particles: u64
+    pub parked_blocks: u32
+    pub parked_densest: f32
+    pub pending_awake_tiles: Vec<([u32; 3], [u32; 3])>
+    pub tile_mesh_cache: TileMeshCache
+    pub paging_allowed: bool
+    pub air_active: bool
+    pub peak_vram_bytes: u64
+}
+
+// ---------------------------------------------------------------------------
+// Construction
+// ---------------------------------------------------------------------------
+
+pub fn SnowSolver.new(move config: SnowConfig) -> SnowSolver needs { graphics.gpu.Gpu } fails { SnowError } {
+    SnowSolver.new_with_timings(move config, false)?
+}
+
+pub fn SnowSolver.new_from_env(move config: SnowConfig) -> SnowSolver needs { graphics.gpu.Gpu, std.sys.Env } fails { SnowError } {
+    let timings: bool = false
+    if std.sys.Env.var("BA_SNOW_TIMINGS") is .Some(v) {
+        if !v.is_empty() && v != "0" {
+            timings = true
+        }
+    }
+    SnowSolver.new_with_timings(move config, timings)?
+}
+
+pub fn SnowSolver.new_with_timings(move config: SnowConfig, timings: bool) -> SnowSolver needs { graphics.gpu.Gpu } fails { SnowError } {
+    config.validate()?
+    let pages: [u32; 3] = [0u32, 0u32, 0u32]
+    let axis: u64 = 0u64
+    while axis < 3u64 {
+        let raw_cells: f32 = std.f32.ceil((config.max[axis] - config.min[axis]) / config.cell) + (2u32 * SOLVER_PAD).to_f32()
+        if raw_cells > 16384.0f32 {
+            fail err_config("bounds span ${raw_cells} cells on axis ${axis}; positions address 16384. Use larger cells or tighter bounds")
+        }
+        pages[axis] = div_ceil_u32(raw_cells.to_u32(), 4u32)
+        axis += 1u64
+    }
+    let origin: [f32; 3] = [
+        config.min[0] - SOLVER_PAD.to_f32() * config.cell,
+        config.min[1] - SOLVER_PAD.to_f32() * config.cell,
+        config.min[2] - SOLVER_PAD.to_f32() * config.cell,
+    ]
+    let contact: Vec<ContactLoad> = Vec.with_capacity<ContactLoad>(config.colliders.len())
+    let ci: u64 = 0u64
+    while ci < config.colliders.len() {
+        contact.push(ContactLoad.default())
+        ci += 1u64
+    }
+    let clock = GpuClock.new(timings)?
+    let buffers = GpuBufPool.new(SLOT_COUNT)
+    let staging = Staging.new()
+    let ubo_stride: u64 = gpu_uniform_align()
+    let (passes, pass_index) = build_solver_passes() catch {
+        e => {
+            staging.destroy()
+            buffers.destroy()
+            clock.destroy()
+            fail e
+        }
+    }
+    let solver = SnowSolver {
+        config: move config,
+        pages: pages,
+        origin: origin,
+        passes: move passes,
+        pass_index: move pass_index,
+        buffers: move buffers,
+        ubo_stride: ubo_stride,
+        last_now_frame: sv_zero_frame(),
+        last_sort_frame: sv_zero_frame(),
+        coupling: Vec.new_linear<CouplingGpu>(),
+        deforming: Vec.new_linear<DeformingSdfGpu>(),
+        feedback: Vec.new_linear<ContactFeedbackGpu>(),
+        clock: move clock,
+        particle_side: 0u8,
+        layout_side: 0u8,
+        particles: 0u32,
+        particle_capacity: 0u32,
+        gpu_blocks: 0u32,
+        active_halo: 0u32,
+        grid_capacity: 0u32,
+        full_capacity: 0u32,
+        frame: 0u32,
+        sorted: false,
+        max_speed: 0.0f32,
+        densest: 0.0f32,
+        grid_dt: 0.0f32,
+        stats: SnowStats.default(),
+        contact: move contact,
+        mesh_capacity: MeshCapacity.default(),
+        refine: Vec.new_linear<RefineGpu>(),
+        brick_mesh_cache: ResidentBrickCache.new(),
+        staging: move staging,
+        added_total: 0u64,
+        parked: Map.new<TileKey, ParkedTile>(),
+        parked_particles: 0u64,
+        parked_blocks: 0u32,
+        parked_densest: 0.0f32,
+        pending_awake_tiles: Vec.new<([u32; 3], [u32; 3])>(),
+        tile_mesh_cache: TileMeshCache.new(),
+        paging_allowed: true,
+        air_active: false,
+        peak_vram_bytes: 0u64,
+    }
+    errdefer solver.destroy()
+    sv_create_static(mut solver)?
+    sv_resize_grid(mut solver, 256u32, false)?
+    solver.grow_full(256u32)?
+    solver.resize_particles(1u32)?
+    solver.refresh_stats_memory()
+    move solver
+}
+
+priv fn sv_create_static(mut s: SnowSolver) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let now_buf = gpu_create_uniform(SOLVER_UBO_WORDS.to_u64() * 4u64)?
+    s.buffers.set(SLOT_NOW, move now_buf)
+    let sort_buf = gpu_create_uniform(SOLVER_UBO_WORDS.to_u64() * 4u64)?
+    s.buffers.set(SLOT_SORT, move sort_buf)
+    let sub_buf = gpu_create_uniform(s.ubo_stride)?
+    s.buffers.set(SLOT_SUBSTEPS_UBO, move sub_buf)
+
+    let pages_bytes: u64 = s.page_count()? * 4u64
+    s.put(slot_pages(0u8), "snow pages", pages_bytes, gpu_usage_empty())?
+    s.put(slot_pages(1u8), "snow pages", pages_bytes, gpu_usage_empty())?
+    s.put(SLOT_FULL_PAGES, "snow pages", pages_bytes, gpu_usage_empty())?
+    s.put(SLOT_STIR, "snow stir", pages_bytes, gpu_usage_empty())?
+    s.put(SLOT_BUSY, "snow busy", pages_bytes, gpu_usage_empty())?
+    let td: [u32; 3] = sv_tile_dims(s)
+    let tile_bytes: u64 = td[0].to_u64() * td[1].to_u64() * td[2].to_u64() * 4u64
+    s.put(SLOT_TILE_WAKE, "snow tile wake", tile_bytes, gpu_usage_empty())?
+    s.put(SLOT_COUNTERS, "snow counters", SOLVER_COUNTERS * 4u64, gpu_usage_empty())?
+    s.put(SLOT_ARGS, "snow args", 16u64 * 16u64, gpu_usage_indirect())?
+    s.put(SLOT_LOAD, "snow load", std.num.max(s.config.colliders.len(), 1u64) * 48u64, gpu_usage_empty())?
+
+    let collider_count: u64 = s.config.colliders.len()
+    let shapes: Vec<u32> = Vec.with_capacity<u32>(std.num.max(collider_count, 1u64) * 20u64)
+    let lattice: Vec<f32> = Vec.with_capacity<f32>(std.num.max(collider_count, 1u64) * 16u64)
+    let deform_slots: Vec<DeformingSlot> = Vec.with_capacity<DeformingSlot>(collider_count)
+    let buf_limit_floats: u64 = std.num.min(gpu_buffer_limit() / 4u64, (std.u32.MAX - 1u32).to_u64())
+    let ci: u64 = 0u64
+    for c in s.config.colliders {
+        let sw: Vec<u32> = Vec.filled(20u64, 0u32)
+        sw[2] = std.u32.MAX
+        let cell: f32 = s.config.cell
+        match c.solid.shape {
+            .Plane { normal, offset } => {
+                let nl: f32 = v3_len(normal)
+                let nx: f32 = normal[0] / nl
+                let ny: f32 = normal[1] / nl
+                let nz: f32 = normal[2] / nl
+                sw[12] = std.f32.to_bits(nx)
+                sw[13] = std.f32.to_bits(ny)
+                sw[14] = std.f32.to_bits(nz)
+                sw[15] = std.f32.to_bits(0.0f32)
+                sw[19] = std.f32.to_bits(offset / nl)
+            }
+            .Box { center, half_extents } => {
+                sw[0] = 1u32
+                sw[12] = std.f32.to_bits(center[0])
+                sw[13] = std.f32.to_bits(center[1])
+                sw[14] = std.f32.to_bits(center[2])
+                sw[15] = std.f32.to_bits(0.0f32)
+                sw[16] = std.f32.to_bits(half_extents[0])
+                sw[17] = std.f32.to_bits(half_extents[1])
+                sw[18] = std.f32.to_bits(half_extents[2])
+                sw[19] = std.f32.to_bits(0.0f32)
+            }
+            .Sphere { center, radius } => {
+                sw[0] = 2u32
+                sw[12] = std.f32.to_bits(center[0])
+                sw[13] = std.f32.to_bits(center[1])
+                sw[14] = std.f32.to_bits(center[2])
+                sw[15] = std.f32.to_bits(radius)
+            }
+            .Capsule { a, b, radius } => {
+                sw[0] = 3u32
+                sw[12] = std.f32.to_bits(a[0])
+                sw[13] = std.f32.to_bits(a[1])
+                sw[14] = std.f32.to_bits(a[2])
+                sw[15] = std.f32.to_bits(radius)
+                sw[16] = std.f32.to_bits(b[0])
+                sw[17] = std.f32.to_bits(b[1])
+                sw[18] = std.f32.to_bits(b[2])
+                sw[19] = std.f32.to_bits(0.0f32)
+            }
+            .Cylinder { center, radius, half_height } => {
+                sw[0] = 4u32
+                sw[12] = std.f32.to_bits(center[0])
+                sw[13] = std.f32.to_bits(center[1])
+                sw[14] = std.f32.to_bits(center[2])
+                sw[15] = std.f32.to_bits(radius)
+                sw[19] = std.f32.to_bits(half_height)
+            }
+            .TriangleMesh(mesh) => {
+                let is_static_world: bool = c.solid.keyframes.is_empty()
+                    && c.solid.linear_velocity[0] == 0.0f32 && c.solid.linear_velocity[1] == 0.0f32 && c.solid.linear_velocity[2] == 0.0f32
+                    && c.solid.angular_velocity[0] == 0.0f32 && c.solid.angular_velocity[1] == 0.0f32 && c.solid.angular_velocity[2] == 0.0f32
+                let clamp_opt: Option<([f32; 3], [f32; 3])> = if is_static_world {
+                    .Some((s.config.min, s.config.max))
+                } else {
+                    .None
+                }
+                let lo: [f32; 3] = [std.f32.MAX, std.f32.MAX, std.f32.MAX]
+                let hi: [f32; 3] = [std.f32.MIN, std.f32.MIN, std.f32.MIN]
+                for v in mesh.vertices {
+                    let k: u64 = 0u64
+                    while k < 3u64 {
+                        lo[k] = std.f32.min(lo[k], v[k])
+                        hi[k] = std.f32.max(hi[k], v[k])
+                        k += 1u64
+                    }
+                }
+                if clamp_opt is .Some(cl) {
+                    let cmin: [f32; 3] = cl.0
+                    let cmax: [f32; 3] = cl.1
+                    let k: u64 = 0u64
+                    while k < 3u64 {
+                        lo[k] = std.f32.max(lo[k], cmin[k] - 6.0f32 * cell)
+                        hi[k] = std.f32.min(hi[k], cmax[k] + 6.0f32 * cell)
+                        k += 1u64
+                    }
+                }
+                let extent: f32 = std.f32.max(0.0f32, std.f32.max(std.f32.max((hi[0] - lo[0]).max(0.0f32), (hi[1] - lo[1]).max(0.0f32)), (hi[2] - lo[2]).max(0.0f32)))
+                let voxel: f32 = if extent < 128.0f32 * cell { 0.5f32 * cell } else { cell }
+                let shell: f32 = if c.shell > 0.0f32 { c.shell } else { 0.5f32 * cell }
+                let sdf: MeshSdf = MeshSdf.build_in_bounds(mesh.vertices.view_of(), mesh.triangles.view_of(), voxel, 3.0f32 * cell, shell, clamp_opt)?
+                sw[0] = 5u32
+                if lattice.len() > std.u32.MAX.to_u64() {
+                    fail err_geom("collider lattices exceed 32-bit addressing")
+                }
+                sw[1] = lattice.len().to_u32()
+                sw[4] = sdf.dims[0]
+                sw[5] = sdf.dims[1]
+                sw[6] = sdf.dims[2]
+                sw[7] = 0u32
+                sw[8] = std.f32.to_bits(sdf.origin[0])
+                sw[9] = std.f32.to_bits(sdf.origin[1])
+                sw[10] = std.f32.to_bits(sdf.origin[2])
+                sw[11] = std.f32.to_bits(sdf.voxel)
+                let ci_k: u64 = 0u64
+                while ci_k < sdf.phi.len() {
+                    lattice.push(sdf.phi[ci_k])
+                    ci_k += 1u64
+                }
+            }
+            .DeformingMesh(mesh) => {
+                let shell: f32 = if c.shell > 0.0f32 { c.shell } else { 0.5f32 * cell }
+                let bvh = DeformingBvh.new_in_domain(mesh, .Some((s.config.min, s.config.max, 4.0f32 * cell + shell)))?
+                let slot_floats: u64 = bvh.snow_slot_floats()
+                if lattice.len() > std.u32.MAX.to_u64() {
+                    fail err_geom("collider lattices exceed 32-bit addressing")
+                }
+                let cur_offset: u32 = lattice.len().to_u32()
+                let cur_new: u64 = lattice.len() + slot_floats
+                sv_resize_zero_f32(mut lattice, cur_new)
+                if lattice.len() > std.u32.MAX.to_u64() {
+                    fail err_geom("collider lattices exceed 32-bit addressing")
+                }
+                let next_offset: u32 = lattice.len().to_u32()
+                let next_new: u64 = lattice.len() + slot_floats
+                sv_resize_zero_f32(mut lattice, next_new)
+                let sdf_voxel: f32 = 2.0f32 * cell
+                let max_vox: u64 = if bvh.is_empty() {
+                    0u64
+                } else {
+                    max_deforming_sdf_voxels(mesh, s.config.min, s.config.max, 2.0f32 * cell, sdf_voxel)
+                }
+                let sdf_offset: u32 = std.u32.MAX
+                let sdf_capacity: u32 = 0u32
+                if max_vox > 0u64 && lattice.len().saturating_add(4u64).saturating_add(max_vox) <= buf_limit_floats {
+                    sdf_offset = lattice.len().to_u32()
+                    sdf_capacity = max_vox.to_u32()
+                    let sdf_new: u64 = lattice.len() + 4u64 + sdf_capacity.to_u64()
+                    sv_resize_zero_f32(mut lattice, sdf_new)
+                }
+                sw[0] = 6u32
+                sw[1] = cur_offset
+                sw[2] = next_offset
+                sw[3] = if bvh.is_open() { 1u32 } else { 0u32 }
+                deform_slots.push(DeformingSlot {
+                    collider_index: ci,
+                    cur_offset: cur_offset,
+                    next_offset: next_offset,
+                    sdf_offset: sdf_offset,
+                    sdf_capacity: sdf_capacity,
+                    sdf_voxel: sdf_voxel,
+                    shell: shell,
+                    bvh: move bvh,
+                    scratch: Vec.with_capacity<f32>(slot_floats),
+                    next_scratch: Vec.with_capacity<f32>(slot_floats),
+                    next_bounds: ([0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 0.0f32),
+                    params_slot: 0u32,
+                    last_cur_frame: .None,
+                    last_next_frame: .None,
+                    pending_sdf_voxels: 0u32,
+                })
+            }
+        }
+        let k: u64 = 0u64
+        while k < 20u64 {
+            shapes.push(sw[k])
+            k += 1u64
+        }
+        ci += 1u64
+    }
+    if shapes.is_empty() {
+        let k: u64 = 0u64
+        while k < 20u64 {
+            shapes.push(0u32)
+            k += 1u64
+        }
+    }
+    if lattice.is_empty() {
+        lattice.push(0.0f32)
+    }
+    s.put(SLOT_SHAPES, "snow solids", shapes.len() * 4u64, gpu_usage_empty())?
+    let lattice_words: Vec<u32> = Vec.with_capacity<u32>(lattice.len())
+    let li: u64 = 0u64
+    while li < lattice.len() {
+        lattice_words.push(std.f32.to_bits(lattice[li]))
+        li += 1u64
+    }
+    s.put(SLOT_LATTICE, "snow lattice", lattice_words.len() * 4u64, gpu_usage_empty())?
+    s.buffers.write_words(SLOT_SHAPES, 0u64, shapes.view_of())?
+    s.buffers.write_words(SLOT_LATTICE, 0u64, lattice_words.view_of())?
+    if !deform_slots.is_empty() {
+        let dg = DeformingSdfGpu.new(move deform_slots)?
+        s.deforming.push_linear(move dg)
+        sv_prepare_deforming(mut s, 1u32, 1u32)?
+        let trash = GpuBindTrash.new()
+        let res: Result<(), SnowError> = try {
+            let enc0 = sv_begin_encoder()?
+            let enc1 = sv_encode_deform_sdf(mut s, move enc0, mut trash)?
+            let _ = gpu_submit_wait(move enc1)?
+            Result.Ok { value: () }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        trash.destroy()
+        if res is .Err(err) {
+            fail err
+        }
+    }
+    let fbv = contact_feedback_maybe_new(s.config)?
+    fbv.drain_with { move f => sv_push_feedback(mut s, move f) }
+}
+
+priv fn sv_push_feedback(mut s: SnowSolver, move f: ContactFeedbackGpu) {
+    s.feedback.push_linear(move f)
+}
+
+priv fn sv_resize_zero_f32(mut v: Vec<f32>, new_len: u64) {
+    if new_len <= v.len() { return }
+    let add: u64 = new_len - v.len()
+    let zeros: Vec<f32> = Vec.filled(add, 0.0f32)
+    v.append_move(move zeros)
+}
+
+// ---------------------------------------------------------------------------
+// Padding / paging / slot bookkeeping
+// ---------------------------------------------------------------------------
+
+pub fn SnowSolver.page_count(s: SnowSolver) -> u64 fails { SnowError } {
+    let x: u64 = s.pages[0].to_u64()
+    let y: u64 = s.pages[1].to_u64()
+    let z: u64 = s.pages[2].to_u64()
+    let xy: u64 = x.checked_mul(y) catch {
+        std.Overflow => fail err_overflow("snow pages", std.u64.MAX, std.u32.MAX.to_u64())
+    }
+    xy.checked_mul(z) catch {
+        std.Overflow => fail err_overflow("snow pages", std.u64.MAX, std.u32.MAX.to_u64())
+    }
+}
+
+pub fn SnowSolver.unpage(s: SnowSolver, key: u32) -> [u32; 3] {
+    let px: u32 = s.pages[0]
+    let py: u32 = s.pages[1]
+    [key % px, (key / px) % py, key / (px * py)]
+}
+
+pub fn SnowSolver.remove_slot(mut s: SnowSolver, slot: u32) -> u64 needs { graphics.gpu.Gpu } {
+    s.buffers.remove(slot)
+}
+
+pub fn SnowSolver.put(mut s: SnowSolver, slot: u32, kind: str, bytes: u64, extra: graphics.gpu.BufferUsage) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let _ = s.remove_slot(slot)
+    let buf = gpu_create_storage(kind, bytes, extra)?
+    s.buffers.set(slot, move buf)
+    s.record_peak_vram()
+    if slot == SLOT_FULL_KEYS || slot == SLOT_CELLS || slot == SLOT_CELL_CHUNKS || slot == SLOT_BRICK_KEYS || slot == SLOT_VERTICES || slot == SLOT_TRIANGLES || slot == SLOT_PLACE_0 || slot == SLOT_PLACE_1 {
+        if s.buffers.has(SLOT_NOW) && s.buffers.has(SLOT_SORT) {
+            s.sync_ubo_caps()?
+        }
+    }
+}
+
+pub fn SnowSolver.vram_bytes(s: SnowSolver) -> u64 {
+    let total: u64 = 0u64
+    for e in s.buffers.entries.view_linear() {
+        total += e.buf.size()
+    }
+    if !s.refine.is_empty_linear() {
+        total += s.refine.view_linear()[0].vram_bytes()
+    }
+    total += s.staging.bytes()
+    total
+}
+
+pub fn SnowSolver.vram_stats(s: SnowSolver) -> SnowVramStats {
+    let out: SnowVramStats = SnowVramStats.default()
+    for e in s.buffers.entries.view_linear() {
+        let id: u32 = e.id
+        let n: u64 = e.buf.size()
+        if id == SLOT_PLACE_0 || id == SLOT_PLACE_1
+            || id == SLOT_STRAIN_A_0 || id == SLOT_STRAIN_A_1
+            || id == SLOT_STRAIN_B_0 || id == SLOT_STRAIN_B_1
+            || id == SLOT_MOTION_0 || id == SLOT_MOTION_1
+            || id == SLOT_WET_0 || id == SLOT_WET_1
+            || id == SLOT_SPOT {
+            out.particles += n
+        } else if id == SLOT_GRID_0 || id == SLOT_GRID_1
+            || id == SLOT_KEYS_0 || id == SLOT_KEYS_1
+            || id == SLOT_SUMS || id == SLOT_BLOCKS
+            || id == SLOT_NEAR_IN || id == SLOT_NEAR_OUT
+            || id == SLOT_TALLY || id == SLOT_BINS
+            || id == SLOT_TOUCH || id == SLOT_CHUNKS {
+            out.grid += n
+        } else if id == SLOT_FULL_KEYS || id == SLOT_FOUND || id == SLOT_CELLS || id == SLOT_CELL_CHUNKS {
+            out.full += n
+        } else if id == SLOT_PAGES_0 || id == SLOT_PAGES_1
+            || id == SLOT_FULL_PAGES || id == SLOT_STIR || id == SLOT_BUSY
+            || id == SLOT_TILE_WAKE {
+            out.pages += n
+        } else if id == SLOT_BRICKS || id == SLOT_BRICK_KEYS || id == SLOT_BRICK_INFO
+            || id == SLOT_BRICK_CHUNKS || id == SLOT_FIELD || id == SLOT_ROUGH_FIELD
+            || id == SLOT_TOTALS || id == SLOT_MESH_ARGS
+            || id == SLOT_VERTICES || id == SLOT_TRIANGLES {
+            out.mesh += n
+        } else if id == SLOT_SHAPES || id == SLOT_POSES || id == SLOT_POSES_NEXT
+            || id == SLOT_LATTICE || id == SLOT_LOAD {
+            out.colliders += n
+        } else {
+            out.other += n
+        }
+    }
+    if !s.refine.is_empty_linear() {
+        out.mesh += s.refine.view_linear()[0].vram_bytes()
+    }
+    out.staging = s.staging.bytes()
+    out.total = out.particles + out.grid + out.full + out.pages + out.mesh + out.colliders + out.staging + out.other
+    out.peak = std.num.max(s.peak_vram_bytes, out.total)
+    out.host_parked_bytes = s.parked_particles.saturating_mul(48u64)
+    out.parked_particles = s.parked_particles
+    out.parked_tiles = s.parked.len().to_u32()
+    out.resident_particles = s.particles
+    out
+}
+
+pub fn SnowSolver.record_peak_vram(mut s: SnowSolver) {
+    let cur: u64 = s.vram_bytes()
+    if cur > s.peak_vram_bytes {
+        s.peak_vram_bytes = cur
+    }
+}
+
+pub fn SnowSolver.refresh_stats_memory(mut s: SnowSolver) {
+    s.record_peak_vram()
+    s.stats.resident_particles = s.particles
+    s.stats.parked_particles = s.parked_particles
+    s.stats.parked_tiles = s.parked.len().to_u32()
+    s.stats.particles = std.num.min(s.particles.to_u64() + s.parked_particles, std.u32.MAX.to_u64()).to_u32()
+    s.stats.blocks = s.gpu_blocks.saturating_add(s.parked_blocks)
+    s.stats.vram_bytes = s.vram_bytes()
+    s.stats.peak_vram_bytes = s.peak_vram_bytes
+}
+
+pub fn SnowSolver.release_scratch(mut s: SnowSolver) needs { graphics.gpu.Gpu } {
+    s.release_mesh_scratch()
+    s.staging.release()
+    if s.stats.active == 0u32 && s.grid_capacity > 256u32 {
+        let _shrunk: bool = try {
+            sv_resize_grid(mut s, 256u32, false)?
+            true
+        } catch {
+            SnowError.InvalidConfig { .. } => false
+            SnowError.InvalidGeometry { .. } => false
+            SnowError.Overflow { .. } => false
+            SnowError.Corrupt { .. } => false
+            SnowError.Gpu { .. } => false
+            SnowError.Io { .. } => false
+        }
+    }
+    s.refresh_stats_memory()
+}
+
+pub fn SnowSolver.disable_tile_paging(mut s: SnowSolver) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    s.air_active = true
+    s.paging_allowed = false
+    s.page_in_all()?
+}
+
+priv fn sv_resize_particle_slot(mut s: SnowSolver, slot: u32, label: str, n: u64, copy_n: u64) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    if copy_n == 0u64 {
+        let _ = s.remove_slot(slot)
+        let buf = gpu_create_storage(label, n * 16u64, gpu_usage_empty())?
+        s.buffers.set(slot, move buf)
+        return
+    }
+    let new_buf = gpu_create_storage(label, n * 16u64, gpu_usage_empty())?
+    {
+        errdefer graphics.gpu.Gpu.destroy_buffer(move new_buf)
+        let old_pos: u64 = s.buffers.pos(slot)
+        if old_pos != GPU_NO_SLOT {
+            gpu_copy_now(s.buffers.entries.view_linear()[old_pos].buf, 0u64, new_buf, 0u64, copy_n * 16u64)?
+        }
+    }
+    s.buffers.set(slot, move new_buf)
+}
+
+pub fn SnowSolver.resize_particles(mut s: SnowSolver, count_in: u32) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    if count_in < s.particles {
+        fail err_config("cannot shrink particle capacity to ${count_in} below live count ${s.particles}")
+    }
+    let count: u32 = std.num.max(count_in, 1u32)
+    let n: u64 = count.to_u64()
+    let p: u8 = s.particle_side
+    let copy_n: u64 = std.num.min(s.particles, count).to_u64()
+    let coupled: bool = !s.coupling.is_empty_linear()
+    let _ = s.remove_slot(SLOT_SPOT)
+    let _ = s.remove_slot(slot_place(p ^ 1u8))
+    let _ = s.remove_slot(slot_strain_a(p ^ 1u8))
+    let _ = s.remove_slot(slot_strain_b(p ^ 1u8))
+    let _ = s.remove_slot(slot_motion(p ^ 1u8))
+    if coupled {
+        let _ = s.remove_slot(slot_wet_stain(p ^ 1u8))
+    }
+    sv_resize_particle_slot(mut s, slot_place(p), "snow place", n, copy_n)?
+    sv_resize_particle_slot(mut s, slot_strain_a(p), "snow strain", n, copy_n)?
+    sv_resize_particle_slot(mut s, slot_strain_b(p), "snow strain", n, copy_n)?
+    sv_resize_particle_slot(mut s, slot_motion(p), "snow motion", n, copy_n)?
+    if coupled {
+        sv_resize_particle_slot(mut s, slot_wet_stain(p), "snow wet stain", n, copy_n)?
+    }
+    s.put(slot_place(p ^ 1u8), "snow place", n * 16u64, gpu_usage_empty())?
+    s.put(slot_strain_a(p ^ 1u8), "snow strain", n * 16u64, gpu_usage_empty())?
+    s.put(slot_strain_b(p ^ 1u8), "snow strain", n * 16u64, gpu_usage_empty())?
+    s.put(slot_motion(p ^ 1u8), "snow motion", n * 16u64, gpu_usage_empty())?
+    if coupled {
+        s.put(slot_wet_stain(p ^ 1u8), "snow wet stain", n * 16u64, gpu_usage_empty())?
+    }
+    s.put(SLOT_SPOT, "snow spot", n * 8u64, gpu_usage_empty())?
+    s.particle_capacity = count
+    s.record_peak_vram()
+    s.sync_ubo_caps()?
+}
+
+pub fn SnowSolver.grow_full(mut s: SnowSolver, blocks_in: u32) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let blocks: u32 = std.num.max(blocks_in, 1u32)
+    if blocks == std.u32.MAX {
+        fail err_overflow("snow full keys capacity", blocks.to_u64() + 1u64, std.u32.MAX.to_u64())
+    }
+    let n: u64 = blocks.to_u64()
+    let _ = s.remove_slot(SLOT_FULL_KEYS)
+    let _ = s.remove_slot(SLOT_FOUND)
+    let _ = s.remove_slot(SLOT_CELLS)
+    let _ = s.remove_slot(SLOT_CELL_CHUNKS)
+    s.put(SLOT_FULL_KEYS, "snow full keys", (n + 1u64) * 4u64, gpu_usage_empty())?
+    s.put(SLOT_FOUND, "snow found", n * 4u64, gpu_usage_empty())?
+    s.put(SLOT_CELLS, "snow cells", (n + 5u64) * 256u64, gpu_usage_empty())?
+    s.put(SLOT_CELL_CHUNKS, "snow cell chunks", (n / 4u64 + 260u64 + 65536u64) * 4u64, gpu_usage_empty())?
+    sv_fill_slot_all_now(mut s, SLOT_FULL_PAGES)?
+    s.full_capacity = blocks
+    s.record_peak_vram()
+    s.sync_ubo_caps()?
+}
+
+priv fn sv_resize_grid(mut s: SnowSolver, blocks_in: u32, keep_live: bool) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let blocks: u32 = std.num.max(blocks_in, 1u32)
+    let old_capacity: u32 = s.grid_capacity
+    let n: u64 = blocks.to_u64()
+    let l: u8 = s.layout_side
+    let _ = s.remove_slot(slot_grid(l ^ 1u8))
+    let _ = s.remove_slot(slot_keys(l ^ 1u8))
+    let _ = s.remove_slot(SLOT_SUMS)
+    let _ = s.remove_slot(SLOT_BLOCKS)
+    let _ = s.remove_slot(SLOT_NEAR_IN)
+    let _ = s.remove_slot(SLOT_NEAR_OUT)
+    let _ = s.remove_slot(SLOT_TALLY)
+    let _ = s.remove_slot(SLOT_BINS)
+    let _ = s.remove_slot(SLOT_TOUCH)
+    let _ = s.remove_slot(SLOT_CHUNKS)
+    if !keep_live || old_capacity == 0u32 {
+        let _ = s.remove_slot(slot_grid(l))
+        let _ = s.remove_slot(slot_keys(l))
+    }
+    if keep_live && old_capacity > 0u32 {
+        let copy_blocks: u64 = std.num.min(old_capacity, blocks).to_u64()
+        let new_grid = gpu_create_storage("snow grid", n * 64u64 * 16u64, gpu_usage_empty())?
+        let new_keys = gpu_create_storage("snow keys", (n + 1u64) * 4u64, gpu_usage_empty()) catch {
+            e => {
+                graphics.gpu.Gpu.destroy_buffer(move new_grid)
+                fail e
+            }
+        }
+        let copy_res: Result<(), SnowError> = try {
+            let gpos: u64 = s.buffers.pos(slot_grid(l))
+            if gpos != GPU_NO_SLOT {
+                gpu_copy_now(s.buffers.entries.view_linear()[gpos].buf, 0u64, new_grid, 0u64, copy_blocks * 1024u64)?
+            }
+            let kpos: u64 = s.buffers.pos(slot_keys(l))
+            if kpos != GPU_NO_SLOT {
+                gpu_copy_now(s.buffers.entries.view_linear()[kpos].buf, 0u64, new_keys, 0u64, copy_blocks * 4u64)?
+                gpu_copy_now(s.buffers.entries.view_linear()[kpos].buf, old_capacity.to_u64() * 4u64, new_keys, n * 4u64, 4u64)?
+            }
+            sv_fill_slot_all_now(mut s, slot_pages(l ^ 1u8))?
+            Result.Ok { value: () }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        if copy_res is .Err(err) {
+            graphics.gpu.Gpu.destroy_buffer(move new_grid)
+            graphics.gpu.Gpu.destroy_buffer(move new_keys)
+            fail err
+        }
+        s.buffers.set(slot_grid(l), move new_grid)
+        s.buffers.set(slot_keys(l), move new_keys)
+    } else {
+        s.put(slot_grid(l), "snow grid", n * 64u64 * 16u64, gpu_usage_empty())?
+        s.put(slot_keys(l), "snow keys", (n + 1u64) * 4u64, gpu_usage_empty())?
+        sv_fill_slot_all_now(mut s, slot_pages(0u8))?
+        sv_fill_slot_all_now(mut s, slot_pages(1u8))?
+    }
+    s.put(slot_grid(l ^ 1u8), "snow grid", n * 64u64 * 16u64, gpu_usage_empty())?
+    s.put(slot_keys(l ^ 1u8), "snow keys", (n + 1u64) * 4u64, gpu_usage_empty())?
+    s.put(SLOT_SUMS, "snow sums", n * 64u64 * 20u64, gpu_usage_empty())?
+    s.put(SLOT_BLOCKS, "snow blocks", n * 16u64, gpu_usage_empty())?
+    s.put(SLOT_NEAR_IN, "snow near", n * 27u64 * 4u64, gpu_usage_empty())?
+    s.put(SLOT_NEAR_OUT, "snow near", n * 27u64 * 4u64, gpu_usage_empty())?
+    s.put(SLOT_TALLY, "snow tally", n * 12u64, gpu_usage_empty())?
+    s.put(SLOT_BINS, "snow bins", n * 256u64, gpu_usage_empty())?
+    s.put(SLOT_TOUCH, "snow touch", n * 4u64 * std.num.max(sv_mask_words(s), 1u32).to_u64(), gpu_usage_empty())?
+    s.put(SLOT_CHUNKS, "snow chunks", (n / 256u64 + 2u64) * 4u64, gpu_usage_empty())?
+    s.grid_capacity = blocks
+    s.record_peak_vram()
+}
+
+// ---------------------------------------------------------------------------
+// Frame UBOs
+// ---------------------------------------------------------------------------
+
+priv fn sv_caps(s: SnowSolver) -> [u32; 8] {
+    solver_caps_logical(s.buffers, s.full_capacity, s.mesh_capacity.brick_keys, s.mesh_capacity.vertices, s.mesh_capacity.quads, s.particle_capacity)
+}
+
+pub fn SnowSolver.write_now_ubo(mut s: SnowSolver, f: FrameUniform) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    s.last_now_frame = f.clone()
+    let caps: [u32; 8] = sv_caps(s)
+    let now: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    let words: Vec<u32> = FrameUniform.pack_solver_ubo(f, now, caps)
+    s.buffers.write_words(SLOT_NOW, 0u64, words.view_of())?
+}
+
+pub fn SnowSolver.write_sort_ubo(mut s: SnowSolver, f: FrameUniform) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    s.last_sort_frame = f.clone()
+    let caps: [u32; 8] = sv_caps(s)
+    let now: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    let words: Vec<u32> = FrameUniform.pack_solver_ubo(f, now, caps)
+    s.buffers.write_words(SLOT_SORT, 0u64, words.view_of())?
+}
+
+pub fn SnowSolver.sync_ubo_caps(mut s: SnowSolver) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let caps: [u32; 8] = sv_caps(s)
+    let ws: Vec<u32> = Vec.with_capacity<u32>(8u64)
+    let k: u64 = 0u64
+    while k < 8u64 {
+        ws.push(caps[k])
+        k += 1u64
+    }
+    s.buffers.write_words(SLOT_NOW, 128u64, ws.view_of())?
+    s.buffers.write_words(SLOT_SORT, 128u64, ws.view_of())?
+}
+
+pub fn SnowSolver.write_substeps_ubo(mut s: SnowSolver, f: FrameUniform, rows: [[u32; 4]]) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let count: u64 = rows.len()
+    if count == 0u64 { return }
+    let need: u64 = count * s.ubo_stride
+    if s.buffers.size(SLOT_SUBSTEPS_UBO) < need {
+        let _ = s.remove_slot(SLOT_SUBSTEPS_UBO)
+        let buf = gpu_create_uniform(need)?
+        s.buffers.set(SLOT_SUBSTEPS_UBO, move buf)
+    }
+    let stride_words: u64 = s.ubo_stride / 4u64
+    let data: Vec<u32> = Vec.filled(count * stride_words, 0u32)
+    let caps: [u32; 8] = sv_caps(s)
+    let i: u64 = 0u64
+    while i < count {
+        let row: [u32; 4] = rows[i]
+        let words: Vec<u32> = FrameUniform.pack_solver_ubo(f, row, caps)
+        let k: u64 = 0u64
+        while k < 40u64 {
+            data[i * stride_words + k] = words[k]
+            k += 1u64
+        }
+        i += 1u64
+    }
+    s.buffers.write_words(SLOT_SUBSTEPS_UBO, 0u64, data.view_of())?
+}
+
+priv fn sv_write_substeps(mut s: SnowSolver, f: FrameUniform, steps: u32, every: u32) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let rec: u32 = if s.config.measure_contact { 1u32 } else { 0u32 }
+    let rows: Vec<[u32; 4]> = Vec.with_capacity<[u32; 4]>(steps.to_u64())
+    let i: u32 = 0u32
+    while i < steps {
+        rows.push([i, rec, steps, every])
+        i += 1u32
+    }
+    s.write_substeps_ubo(f, rows.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// Pass recording
+// ---------------------------------------------------------------------------
+
+priv fn sv_pass_index(s: SnowSolver, name: str) -> u64 fails { SnowError } {
+    match s.pass_index.lookup(name) {
+        .Some(v) => v
+        .None => fail err_gpu("unknown solver pass '${name}'")
+    }
+}
+
+priv fn sv_bind_pass(mut s: SnowSolver, idx: u64, mut trash: GpuBindTrash) -> u64 needs { graphics.gpu.Gpu } fails { SnowError } {
+    let passes_view = s.passes.view_linear()
+    let resolved: Vec<SlotBind> = ss_resolve_binds(passes_view[idx].binds, s.particle_side, s.layout_side)
+    let b: GpuBinds = gpu_bind_pool(passes_view[idx].kernel, s.buffers, resolved.view_of())?
+    trash.push(move b)
+    trash.items.len_linear() - 1u64
+}
+
+priv fn sv_step_dyn_off(s: SnowSolver, step: u32) -> u32 fails { SnowError } {
+    let off: u64 = step.to_u64().saturating_mul(s.ubo_stride)
+    if off > std.u32.MAX.to_u64() {
+        fail err_overflow("snow substep dynamic offset", off, std.u32.MAX.to_u64())
+    }
+    off.to_u32()
+}
+
+priv fn sv_pass_abort(move pass: graphics.gpu.ComputePass) needs { graphics.gpu.Gpu } {
+    match try graphics.gpu.Gpu.end_compute(move pass) {
+        .Ok(back) => graphics.gpu.Gpu.discard_encoder(move back)
+        .Err(_) => {}
+    }
+}
+
+priv fn sv_steps_dispatch_one(
+    mut pass: graphics.gpu.ComputePass,
+    s: SnowSolver,
+    pass_idx: u64,
+    bind_idx: u64,
+    dyn_off: u32,
+    args_pos: u64,
+    args_offset: u64,
+    trash: GpuBindTrash,
+) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    graphics.gpu.Gpu.set_compute_pipeline(mut pass, s.passes.view_linear()[pass_idx].kernel.pipeline) catch {
+        cause => fail err_from_gpu_detail(cause, "set compute pipeline snow step")
+    }
+    gpu_apply_binds(mut pass, trash.items.view_linear()[bind_idx], .Some(dyn_off))?
+    graphics.gpu.Gpu.dispatch_indirect(mut pass, s.buffers.entries.view_linear()[args_pos].buf, args_offset) catch {
+        cause => fail err_from_gpu_detail(cause, "dispatch indirect snow step")
+    }
+}
+
+priv fn sv_steps_batch_body(
+    mut pass: graphics.gpu.ComputePass,
+    s: SnowSolver,
+    from: u32,
+    to: u32,
+    p_first: u64,
+    p_next: u64,
+    p_settle: u64,
+    b_first: u64,
+    b_next: u64,
+    b_settle: u64,
+    trash: GpuBindTrash,
+) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let args_pos: u64 = s.buffers.pos(SLOT_ARGS)
+    if args_pos == GPU_NO_SLOT {
+        fail err_gpu("snow args slot is not allocated")
+    }
+    let step_i: u32 = from
+    while step_i < to {
+        let dyn_off: u32 = sv_step_dyn_off(s, step_i)?
+        let p_adv: u64 = if step_i == from { p_first } else { p_next }
+        let b_adv: u64 = if step_i == from { b_first } else { b_next }
+        sv_steps_dispatch_one(mut pass, s, p_adv, b_adv, dyn_off, args_pos, 32u64, trash)?
+        graphics.gpu.Gpu.compute_barrier(mut pass, .Buffers) catch {
+            cause => fail err_from_gpu_detail(cause, "snow step barrier")
+        }
+        sv_steps_dispatch_one(mut pass, s, p_settle, b_settle, dyn_off, args_pos, 48u64, trash)?
+        if step_i + 1u32 < to {
+            graphics.gpu.Gpu.compute_barrier(mut pass, .Buffers) catch {
+                cause => fail err_from_gpu_detail(cause, "snow step barrier")
+            }
+        }
+        step_i += 1u32
+    }
+}
+
+pub fn SnowSolver.record(
+    mut s: SnowSolver,
+    move enc: graphics.gpu.Encoder,
+    name: str,
+    at: DispatchAt,
+    substep: Option<u32>,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let idx: u64 = match s.pass_index.lookup(name) {
+        .Some(v) => v
+        .None => {
+            graphics.gpu.Gpu.discard_encoder(move enc)
+            fail err_gpu("unknown solver pass '${name}'")
+        }
+    }
+    let b: GpuBinds = {
+        let passes_view = s.passes.view_linear()
+        let resolved: Vec<SlotBind> = ss_resolve_binds(passes_view[idx].binds, s.particle_side, s.layout_side)
+        gpu_bind_pool(passes_view[idx].kernel, s.buffers, resolved.view_of()) catch {
+            e => {
+                graphics.gpu.Gpu.discard_encoder(move enc)
+                fail e
+            }
+        }
+    }
+    trash.push(move b)
+    let b_idx: u64 = trash.items.len_linear() - 1u64
+    let dyn_off: Option<u32> = match substep {
+        .Some(st) => .Some(sv_step_dyn_off(s, st) catch {
+            err => {
+                graphics.gpu.Gpu.discard_encoder(move enc)
+                fail err
+            }
+        })
+        .None => .None
+    }
+    let timing: bool = s.clock.is_enabled()
+    let tok: u32 = if timing {
+        s.clock.mark_begin(mut enc, name) catch {
+            err => {
+                graphics.gpu.Gpu.discard_encoder(move enc)
+                fail err
+            }
+        }
+    } else {
+        0u32
+    }
+    let out: graphics.gpu.Encoder = match at {
+        .Args { row } => gpu_pass_indirect_pool(move enc, s.passes.view_linear()[idx].kernel, trash.items.view_linear()[b_idx], dyn_off, s.buffers, SLOT_ARGS, row.to_u64() * 16u64)?
+        .MeshArgs { row } => gpu_pass_indirect_pool(move enc, s.passes.view_linear()[idx].kernel, trash.items.view_linear()[b_idx], dyn_off, s.buffers, SLOT_MESH_ARGS, row.to_u64() * 16u64)?
+        .Groups { count } => gpu_pass_dispatch(move enc, s.passes.view_linear()[idx].kernel, trash.items.view_linear()[b_idx], dyn_off, count)?
+        .Once => gpu_pass_dispatch(move enc, s.passes.view_linear()[idx].kernel, trash.items.view_linear()[b_idx], dyn_off, 1u32)?
+    }
+    if timing {
+        s.clock.mark_end(mut out, tok) catch {
+            err => {
+                graphics.gpu.Gpu.discard_encoder(move out)
+                fail err
+            }
+        }
+    }
+    move out
+}
+
+
+// ---------------------------------------------------------------------------
+// Tables, deforming SDF and contact feedback
+// ---------------------------------------------------------------------------
+
+priv fn sv_push_bits(mut out: Vec<u32>, v: f32) {
+    out.push(std.f32.to_bits(v))
+}
+
+priv fn sv_material_words(s: SnowSolver) -> Vec<u32> {
+    let dt: f32 = s.dt()
+    let reference: f32 = s.config.materials[0].density
+    let norm: f32 = std.f32.sqrt(2.0f32)
+    let out: Vec<u32> = Vec.with_capacity<u32>(s.config.materials.len() * 24u64)
+    for m in s.config.materials {
+        let sin: f32 = std.f32.sin(m.friction_deg * (std.f32.PI / 180.0f32))
+        let friction: f32 = std.f32.sqrt(2.0f32 / 3.0f32) * 6.0f32 * sin / (3.0f32 - sin)
+        let opening: f32 = s.config.cell / m.crack_opening
+        let slip: f32 = s.config.cell / m.crack_slip
+        sv_push_bits(mut out, m.bulk())
+        sv_push_bits(mut out, 2.0f32 * m.shear())
+        sv_push_bits(mut out, m.stiffening)
+        sv_push_bits(mut out, m.ice_limit())
+        sv_push_bits(mut out, m.crush)
+        sv_push_bits(mut out, m.crush_hardening)
+        sv_push_bits(mut out, m.tensile)
+        sv_push_bits(mut out, m.cohesion * norm)
+        sv_push_bits(mut out, friction)
+        sv_push_bits(mut out, opening)
+        sv_push_bits(mut out, slip)
+        sv_push_bits(mut out, m.healing)
+        sv_push_bits(mut out, m.strength_hardening)
+        sv_push_bits(mut out, 1.0f32 - std.f32.exp((0.0f32 - dt) / m.sinter_time))
+        sv_push_bits(mut out, m.density / reference)
+        sv_push_bits(mut out, 4.0f32 * dt * dt / (s.config.cell * s.config.cell * reference))
+        sv_push_bits(mut out, 1.0f32 - m.displacement)
+        sv_push_bits(mut out, 1.0f32 - std.f32.exp((0.0f32 - dt) * m.damping))
+        sv_push_bits(mut out, m.variation)
+        sv_push_bits(mut out, m.residual)
+        sv_push_bits(mut out, m.stiff_limit())
+        sv_push_bits(mut out, m.wetness)
+        sv_push_bits(mut out, m.swelling() * norm)
+        sv_push_bits(mut out, 0.0f32)
+    }
+    move out
+}
+
+priv fn sv_upload_materials(mut s: SnowSolver) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let words: Vec<u32> = sv_material_words(s)
+    sv_upload_words(mut s, SLOT_MATERIALS, "snow materials", words.view_of())?
+}
+
+pub fn SnowSolver.ensure_materials_uploaded(mut s: SnowSolver) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    sv_upload_materials(mut s)?
+}
+
+priv fn sv_pose_table(s: SnowSolver, frame: u32, use_next_slot: bool) -> Vec<u32> {
+    let n: u32 = s.substeps()
+    let frame_dt: f32 = 1.0f32 / s.config.fps
+    let slot_bias: f32 = if use_next_slot { 2.0f32 } else { 0.0f32 }
+    let out: Vec<u32> = Vec.with_capacity<u32>(n.to_u64() * std.num.max(s.config.colliders.len(), 1u64) * 16u64)
+    let si: u32 = 0u32
+    while si < n {
+        let alpha: f32 = (si + 1u32).to_f32() / n.to_f32()
+        let t: f64 = frame.to_f64() - 1.0f64 + (si + 1u32).to_f64() / n.to_f64()
+        for col in s.config.colliders {
+            if !col.solid.enabled {
+                sv_push_bits(mut out, 0.0f32)
+                sv_push_bits(mut out, 0.0f32)
+                sv_push_bits(mut out, 0.0f32)
+                sv_push_bits(mut out, 1.0f32)
+                sv_push_bits(mut out, 1.0e9f32)
+                sv_push_bits(mut out, 1.0e9f32)
+                sv_push_bits(mut out, 1.0e9f32)
+                sv_push_bits(mut out, -1.0f32)
+                sv_push_bits(mut out, 0.0f32)
+                sv_push_bits(mut out, 0.0f32)
+                sv_push_bits(mut out, 0.0f32)
+                sv_push_bits(mut out, 0.0f32)
+                sv_push_bits(mut out, 0.0f32)
+                sv_push_bits(mut out, 0.0f32)
+                sv_push_bits(mut out, 0.0f32)
+                sv_push_bits(mut out, 0.0f32)
+            } else {
+                let is_def: bool = false
+                match col.solid.shape {
+                    .DeformingMesh(_) => {
+                        is_def = true
+                    }
+                    _ => {}
+                }
+                if is_def {
+                    sv_push_bits(mut out, 0.0f32)
+                    sv_push_bits(mut out, 0.0f32)
+                    sv_push_bits(mut out, 0.0f32)
+                    sv_push_bits(mut out, 1.0f32)
+                    sv_push_bits(mut out, 0.0f32)
+                    sv_push_bits(mut out, 0.0f32)
+                    sv_push_bits(mut out, 0.0f32)
+                    sv_push_bits(mut out, slot_bias + alpha)
+                    sv_push_bits(mut out, 0.0f32)
+                    sv_push_bits(mut out, 0.0f32)
+                    sv_push_bits(mut out, 0.0f32)
+                    sv_push_bits(mut out, col.friction)
+                    sv_push_bits(mut out, 0.0f32)
+                    sv_push_bits(mut out, 0.0f32)
+                    sv_push_bits(mut out, 0.0f32)
+                    sv_push_bits(mut out, col.adhesion)
+                } else {
+                    let p: ColliderPose = col.pose(t, frame_dt)
+                    let centre: [f32; 3] = v3_add(p.pivot, p.translation)
+                    let rel: [f32; 3] = quat_mul_vec3(p.rotation, p.pivot)
+                    let origin3: [f32; 3] = [
+                        centre[0] - rel[0],
+                        centre[1] - rel[1],
+                        centre[2] - rel[2],
+                    ]
+                    let lin3: [f32; 3] = v3_sub(p.linear_velocity, v3_cross(p.angular_velocity, centre))
+                    sv_push_bits(mut out, p.rotation[0])
+                    sv_push_bits(mut out, p.rotation[1])
+                    sv_push_bits(mut out, p.rotation[2])
+                    sv_push_bits(mut out, p.rotation[3])
+                    sv_push_bits(mut out, origin3[0])
+                    sv_push_bits(mut out, origin3[1])
+                    sv_push_bits(mut out, origin3[2])
+                    sv_push_bits(mut out, 0.0f32)
+                    sv_push_bits(mut out, lin3[0])
+                    sv_push_bits(mut out, lin3[1])
+                    sv_push_bits(mut out, lin3[2])
+                    sv_push_bits(mut out, col.friction)
+                    sv_push_bits(mut out, p.angular_velocity[0])
+                    sv_push_bits(mut out, p.angular_velocity[1])
+                    sv_push_bits(mut out, p.angular_velocity[2])
+                    sv_push_bits(mut out, col.adhesion)
+                }
+            }
+        }
+        si += 1u32
+    }
+    if out.is_empty() {
+        let k: u64 = 0u64
+        while k < 16u64 {
+            out.push(0u32)
+            k += 1u64
+        }
+    }
+    move out
+}
+
+priv fn sv_upload_poses(mut s: SnowSolver, slot: u32, words: [u32]) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    sv_upload_words(mut s, slot, "snow poses", words)?
+}
+
+priv fn sv_prepare_deforming(mut s: SnowSolver, cur_frame: u32, next_frame: u32) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.deforming.is_empty_linear() { return }
+    let d = s.deforming.pop_linear() catch {
+        std.NotFound => return
+    }
+    let res: Result<(), SnowError> = try {
+        d.prepare(s.config, cur_frame, next_frame, mut s.buffers, SLOT_LATTICE)?
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    s.deforming.push_linear(move d)
+    match res {
+        .Ok { value: _ } => {}
+        .Err { error } => fail error
+    }
+}
+
+priv fn sv_encode_deform_sdf(mut s: SnowSolver, move enc: graphics.gpu.Encoder, mut trash: GpuBindTrash) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.deforming.is_empty_linear() { return move enc }
+    let d = s.deforming.pop_linear() catch {
+        std.NotFound => return move enc
+    }
+    let out = d.encode(move enc, s.buffers, SLOT_LATTICE, mut trash) catch {
+        e => {
+            s.deforming.push_linear(move d)
+            fail e
+        }
+    }
+    s.deforming.push_linear(move d)
+    move out
+}
+
+priv fn sv_prepare_feedback(mut s: SnowSolver, frame: u32, has_wet_stain: bool) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.feedback.is_empty_linear() { return }
+    let f = s.feedback.pop_linear() catch {
+        std.NotFound => return
+    }
+    let res: Result<(), SnowError> = try {
+        f.prepare(s.config, frame, has_wet_stain, s.last_now_frame)?
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    s.feedback.push_linear(move f)
+    match res {
+        .Ok { value: _ } => {}
+        .Err { error } => fail error
+    }
+}
+
+priv fn sv_encode_contact_feedback(mut s: SnowSolver, move enc: graphics.gpu.Encoder, mut trash: GpuBindTrash) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.feedback.is_empty_linear() { return move enc }
+    let has_ws: bool = !s.coupling.is_empty_linear()
+    let f = s.feedback.pop_linear() catch {
+        std.NotFound => return move enc
+    }
+    let out = f.encode(move enc, s.buffers, s.particle_side, has_ws, mut trash) catch {
+        e => {
+            s.feedback.push_linear(move f)
+            fail e
+        }
+    }
+    s.feedback.push_linear(move f)
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Timing / uniform helpers
+// ---------------------------------------------------------------------------
+
+pub fn SnowSolver.current_frame(s: SnowSolver) -> u32 {
+    s.frame
+}
+
+pub fn SnowSolver.substeps(s: SnowSolver) -> u32 {
+    if s.config.substeps > 0u32 {
+        return s.config.substeps
+    }
+    let elastic: f32 = 0.0f32
+    for m in s.config.materials {
+        let ws: f32 = std.f32.max(m.wave_speed(s.densest), m.wave_speed(s.densest + 0.12f32))
+            / std.f32.min(s.config.courant, m.particle_courant())
+        elastic = std.f32.max(elastic, ws)
+    }
+    let tool: f32 = 3.0f32 * std.f32.max(s.config.collider_speed(s.frame + 1u32), s.config.collider_speed(s.frame))
+    std.f32.max(1.0f32, std.f32.ceil(std.f32.max(elastic, tool) / (s.config.fps * s.config.cell))).to_u32()
+}
+
+pub fn SnowSolver.dt(s: SnowSolver) -> f32 {
+    1.0f32 / (s.config.fps * s.substeps().to_f32())
+}
+
+pub fn SnowSolver.uniform(s: SnowSolver, frame: u32, drift: f32) -> FrameUniform {
+    let dt: f32 = s.dt()
+    let sp: f32 = s.config.spacing()
+    let reference: f32 = s.config.materials[0].density * (sp * sp * sp)
+    let g: [f32; 3] = [
+        s.config.gravity[0] * dt * dt / s.config.cell,
+        s.config.gravity[1] * dt * dt / s.config.cell,
+        s.config.gravity[2] * dt * dt / s.config.cell,
+    ]
+    let grid_scale: f32 = if s.grid_dt > 0.0f32 { dt / s.grid_dt } else { 1.0f32 }
+    let active_bit: u32 = if s.config.active_tiles { 0u32 } else { 1u32 }
+    let coupled_bit: u32 = if !s.coupling.is_empty_linear() { 4u32 } else { 0u32 }
+    let bits: u32 = active_bit | coupled_bit
+    FrameUniform {
+        pages: [s.pages[0], s.pages[1], s.pages[2], s.config.colliders.len().to_u32()],
+        origin_dx: [s.origin[0], s.origin[1], s.origin[2], s.config.cell],
+        gravity: [g[0], g[1], g[2], drift],
+        unit: [dt, s.config.cell / dt, s.config.cell * dt * dt / reference, reference],
+        control: [frame, s.config.rest_frames, sv_mask_words(s), s.grid_capacity],
+        wake: [s.config.rest_speed, 1.0f32 / s.config.fps, 2.0f32, s.substeps().to_f32()],
+        carry: [
+            grid_scale,
+            s.config.rest_speed * 1.6f32,
+            s.config.collider_speed(frame) / (s.config.fps * s.config.cell),
+            std.f32.from_bits(bits),
+        ],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Contact feedback, particle readback, air prep
+// ---------------------------------------------------------------------------
+
+pub fn SnowSolver.has_vertex_contact(s: SnowSolver, idx: u64) -> bool {
+    if s.feedback.is_empty_linear() {
+        return false
+    }
+    s.feedback.view_linear()[0].has_collider(idx)
+}
+
+pub fn SnowSolver.vertex_contact(s: SnowSolver, idx: u64) -> Vec<SolidVertexContact> needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.feedback.is_empty_linear() {
+        return Vec.new<SolidVertexContact>()
+    }
+    let v: Vec<SolidVertexContact> = s.feedback.view_linear()[0].read(idx)?
+    move v
+}
+
+pub fn SnowSolver.all_vertex_contacts(s: SnowSolver) -> Vec<SolidContactFrame> needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.feedback.is_empty_linear() {
+        return Vec.new<SolidContactFrame>()
+    }
+    let v: Vec<SolidContactFrame> = s.feedback.view_linear()[0].read_all()?
+    move v
+}
+
+pub fn SnowSolver.prepare_air(mut s: SnowSolver, settling: u32) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.paging_allowed || s.parked.len() > 0u64 {
+        s.disable_tile_paging()?
+    }
+    if !s.buffers.has(SLOT_POSES) || !s.buffers.has(SLOT_MATERIALS) {
+        let f: u32 = std.num.max(s.frame, 1u32)
+        let now: FrameUniform = s.uniform(f, 1.0f32)
+        s.write_now_ubo(now)?
+        sv_prepare_deforming(mut s, f, f.saturating_add(1u32))?
+        if !s.deforming.is_empty_linear() {
+            let trash = GpuBindTrash.new()
+            let res: Result<(), SnowError> = try {
+                let e0 = sv_begin_encoder()?
+                let e1 = sv_encode_deform_sdf(mut s, move e0, mut trash)?
+                let _ = gpu_submit_wait(move e1)?
+                Result.Ok { value: () }
+            } catch {
+                e => Result.Err { error: e }
+            }
+            trash.destroy()
+            match res {
+                .Ok { value: _ } => {}
+                .Err { error } => fail error
+            }
+        }
+        let poses: Vec<u32> = sv_pose_table(s, f, false)
+        sv_upload_poses(mut s, SLOT_POSES, poses.view_of())?
+        sv_upload_materials(mut s)?
+    }
+    let needed: u32 = s.particles.saturating_add(settling)
+    if needed > s.particle_capacity {
+        s.resize_particles(needed.saturating_add(needed / 4u32))?
+    }
+}
+
+
+pub fn SnowSolver.update_deforming_colliders(mut s: SnowSolver, frame: u32) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.deforming.is_empty_linear() {
+        return
+    }
+    let f: u32 = std.num.max(frame, 1u32)
+    sv_prepare_deforming(mut s, f, f.saturating_add(1u32))?
+    let trash = GpuBindTrash.new()
+    let res: Result<(), SnowError> = try {
+        let e0 = sv_begin_encoder()?
+        let e1 = sv_encode_deform_sdf(mut s, move e0, mut trash)?
+        let _ = gpu_submit_wait(move e1)?
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    trash.destroy()
+    match res {
+        .Ok { value: _ } => {}
+        .Err { error } => fail error
+    }
+}
+
+priv fn sv_read_contact(mut s: SnowSolver) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let n: u64 = s.config.colliders.len()
+    let raw: Vec<u32> = sv_read_pool_words(s, SLOT_LOAD, n * 12u64)?
+    let ci: u64 = 0u64
+    while ci < n {
+        let w: u64 = ci * 12u64
+        let vals: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let j: u64 = 0u64
+        while j < 6u64 {
+            let lo: u32 = raw[w + 2u64 * j]
+            let hi: u32 = raw[w + 2u64 * j + 1u64]
+            let bits: u64 = lo.to_u64() | (hi.to_u64() << 32u32)
+            vals[j] = (bits.to_i64().to_f64() / 67108864.0f64).to_f32()
+            j += 1u64
+        }
+        s.contact[ci].impulse = [vals[0], vals[1], vals[2]]
+        s.contact[ci].angular_impulse = [vals[3], vals[4], vals[5]]
+        ci += 1u64
+    }
+}
+
+pub fn SnowSolver.read_particles(s: SnowSolver) -> Vec<SnowParticle> needs { graphics.gpu.Gpu } fails { SnowError } {
+    let n: u64 = s.particles.to_u64()
+    let total: u64 = n + s.parked_particles
+    if total == 0u64 {
+        return Vec.new<SnowParticle>()
+    }
+    let out: Vec<SnowParticle> = Vec.with_capacity<SnowParticle>(total)
+    if n > 0u64 {
+        let p: u8 = s.particle_side
+        let place_w: Vec<u32> = sv_read_pool_words(s, slot_place(p), n * 4u64)?
+        let a_w: Vec<u32> = sv_read_pool_words(s, slot_strain_a(p), n * 4u64)?
+        let b_w: Vec<u32> = sv_read_pool_words(s, slot_strain_b(p), n * 4u64)?
+        let m_w: Vec<u32> = sv_read_pool_words(s, slot_motion(p), n * 4u64)?
+        let i: u64 = 0u64
+        while i < n {
+            let o: u64 = i * 4u64
+            let b3: u32 = b_w[o + 3u64]
+            if b3 != std.u32.MAX {
+                let x: [u32; 4] = [place_w[o], place_w[o + 1u64], place_w[o + 2u64], place_w[o + 3u64]]
+                let a: [f32; 4] = [
+                    std.f32.from_bits(a_w[o]),
+                    std.f32.from_bits(a_w[o + 1u64]),
+                    std.f32.from_bits(a_w[o + 2u64]),
+                    std.f32.from_bits(a_w[o + 3u64]),
+                ]
+                let b: [f32; 4] = [
+                    std.f32.from_bits(b_w[o]),
+                    std.f32.from_bits(b_w[o + 1u64]),
+                    std.f32.from_bits(b_w[o + 2u64]),
+                    std.f32.from_bits(b_w[o + 3u64]),
+                ]
+                let vel: [f32; 3] = [
+                    std.f32.from_bits(m_w[o]),
+                    std.f32.from_bits(m_w[o + 1u64]),
+                    std.f32.from_bits(m_w[o + 2u64]),
+                ]
+                out.push(sv_unpack_particle(s.origin, s.config.cell, x, a, b, vel))
+            }
+            i += 1u64
+        }
+    }
+    if !s.parked.is_empty() {
+        let keys: Vec<TileKey> = s.parked.keys_view().to_vec()
+        keys.sort_by { a, b => sv_tile_key_cmp(a, b) }
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            let key: TileKey = keys[ki]
+            if s.parked.get_view(key) is .Some(tile) {
+                for pk in tile.particles {
+                    out.push(sv_unpack_particle(s.origin, s.config.cell, pk.place, sv_bits_to_f32x4(pk.strain_a), sv_bits_to_f32x4(pk.strain_b), [0.0f32, 0.0f32, 0.0f32]))
+                }
+            }
+            ki += 1u64
+        }
+    }
+    move out
+}
+
+pub fn SnowSolver.read_particles_in_bounds(s: SnowSolver, min: [f32; 3], max: [f32; 3]) -> Vec<SnowParticle> needs { graphics.gpu.Gpu } fails { SnowError } {
+    let lo: [f32; 3] = min
+    let hi: [f32; 3] = max
+    let n: u64 = s.particles.to_u64()
+    let out: Vec<SnowParticle> = Vec.with_capacity<SnowParticle>(n)
+    if n > 0u64 {
+        let p: u8 = s.particle_side
+        let place_w: Vec<u32> = sv_read_pool_words(s, slot_place(p), n * 4u64)?
+        let a_w: Vec<u32> = sv_read_pool_words(s, slot_strain_a(p), n * 4u64)?
+        let b_w: Vec<u32> = sv_read_pool_words(s, slot_strain_b(p), n * 4u64)?
+        let m_w: Vec<u32> = sv_read_pool_words(s, slot_motion(p), n * 4u64)?
+        let i: u64 = 0u64
+        while i < n {
+            let o: u64 = i * 4u64
+            let x: [u32; 4] = [place_w[o], place_w[o + 1u64], place_w[o + 2u64], place_w[o + 3u64]]
+            let a: [f32; 4] = [
+                std.f32.from_bits(a_w[o]),
+                std.f32.from_bits(a_w[o + 1u64]),
+                std.f32.from_bits(a_w[o + 2u64]),
+                std.f32.from_bits(a_w[o + 3u64]),
+            ]
+            let b: [f32; 4] = [
+                std.f32.from_bits(b_w[o]),
+                std.f32.from_bits(b_w[o + 1u64]),
+                std.f32.from_bits(b_w[o + 2u64]),
+                std.f32.from_bits(b_w[o + 3u64]),
+            ]
+            let vel: [f32; 3] = [
+                std.f32.from_bits(m_w[o]),
+                std.f32.from_bits(m_w[o + 1u64]),
+                std.f32.from_bits(m_w[o + 2u64]),
+            ]
+            let sp: SnowParticle = sv_unpack_particle(s.origin, s.config.cell, x, a, b, vel)
+            if sv_inside_bounds(sp.position, lo, hi) {
+                out.push(sp)
+            }
+            i += 1u64
+        }
+    }
+    if !s.parked.is_empty() {
+        let pad: f32 = s.config.cell
+        let rlo: [f32; 3] = [lo[0] - pad, lo[1] - pad, lo[2] - pad]
+        let rhi: [f32; 3] = [hi[0] + pad, hi[1] + pad, hi[2] + pad]
+        if sv_world_aabb_to_tile_range(s, rlo, rhi) is .Some(range) {
+            let tlo: [u32; 3] = range.0
+            let thi: [u32; 3] = range.1
+            let z: u32 = tlo[2]
+            while z <= thi[2] {
+                let y: u32 = tlo[1]
+                while y <= thi[1] {
+                    let x: u32 = tlo[0]
+                    while x <= thi[0] {
+                        let key: TileKey = mc_tile_key([x, y, z])
+                        if s.parked.get_view(key) is .Some(tile) {
+                            for pk in tile.particles {
+                                let sp: SnowParticle = sv_unpack_particle(s.origin, s.config.cell, pk.place, sv_bits_to_f32x4(pk.strain_a), sv_bits_to_f32x4(pk.strain_b), [0.0f32, 0.0f32, 0.0f32])
+                                if sv_inside_bounds(sp.position, lo, hi) {
+                                    out.push(sp)
+                                }
+                            }
+                        }
+                        x += 1u32
+                    }
+                    y += 1u32
+                }
+                z += 1u32
+            }
+        }
+    }
+    move out
+}
+
+pub fn SnowSolver.particle_mass(s: SnowSolver, p: SnowParticle) -> f32 {
+    let sp: f32 = s.config.spacing()
+    let sp3: f32 = sp * sp * sp
+    s.config.materials[p.material.to_u64()].density * sp3 * p.fill
+}
+
+// ---------------------------------------------------------------------------
+// Counters / sort helpers
+// ---------------------------------------------------------------------------
+
+priv fn sv_write_forget_rows(mut s: SnowSolver) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let full_groups: u32 = div_ceil_u32(s.full_capacity, 64u32)
+    let fg: (u32, u32) = dispatch_rows(full_groups)
+    let grid_groups: u32 = div_ceil_u32(s.grid_capacity, 64u32)
+    let gg: (u32, u32) = dispatch_rows(grid_groups)
+    let flat: Vec<u32> = Vec.with_capacity<u32>(8u64)
+    flat.push(fg.0)
+    flat.push(fg.1)
+    flat.push(1u32)
+    flat.push(0u32)
+    flat.push(gg.0)
+    flat.push(gg.1)
+    flat.push(1u32)
+    flat.push(0u32)
+    s.buffers.write_words(SLOT_ARGS, 160u64, flat.view_of())?
+}
+
+priv fn sv_outgrown(mut s: SnowSolver, c: [u32]) -> bool needs { graphics.gpu.Gpu } fails { SnowError } {
+    if (c[7] & 2u32) == 0u32 {
+        return false
+    }
+    s.particle_side = s.particle_side ^ 1u8
+    let next_full: u32 = c[4].saturating_add(c[4] / 2u32 + 256u32)
+    s.grow_full(next_full)?
+    sv_write_word(mut s, SLOT_COUNTERS, 28u64, c[7] & (std.u32.MAX - 2u32))?
+    sv_write_word(mut s, SLOT_COUNTERS, 32u64, s.stats.escaped)?
+    true
+}
+
+priv fn sv_absorb(mut s: SnowSolver, c: [u32]) -> () fails { SnowError } {
+    if (c[7] & 1u32) != 0u32 {
+        fail err_overflow("snow grid blocks", std.num.max(c[2], c[3]).to_u64(), s.grid_capacity.to_u64())
+    }
+    s.particles = c[0]
+    s.gpu_blocks = c[4]
+    s.active_halo = c[11]
+    s.stats.active = c[1]
+    s.stats.active_blocks = c[5]
+    s.stats.escaped = c[8]
+    s.stats.max_speed = std.f32.from_bits(c[10])
+    s.max_speed = s.stats.max_speed
+    s.densest = std.f32.max(std.f32.from_bits(c[15]), s.parked_densest)
+    s.refresh_stats_memory()
+}
+
+priv fn sv_submit_read_counters(mut s: SnowSolver, move enc: graphics.gpu.Encoder) -> Vec<u32> needs { graphics.gpu.Gpu } fails { SnowError } {
+    let _ = gpu_submit_wait(move enc)?
+    sv_read_pool_words(s, SLOT_COUNTERS, SOLVER_COUNTERS)?
+}
+
+// ---------------------------------------------------------------------------
+// Macro-tile paging
+// ---------------------------------------------------------------------------
+
+priv fn sv_tile_dims(s: SnowSolver) -> [u32; 3] {
+    [
+        std.num.max(div_ceil_u32(s.pages[0], TILE_BLOCKS), 1u32),
+        std.num.max(div_ceil_u32(s.pages[1], TILE_BLOCKS), 1u32),
+        std.num.max(div_ceil_u32(s.pages[2], TILE_BLOCKS), 1u32),
+    ]
+}
+
+priv fn sv_world_aabb_to_tile_range(s: SnowSolver, lo: [f32; 3], hi: [f32; 3]) -> Option<([u32; 3], [u32; 3])> {
+    let tile_world: f32 = s.config.cell * (4u32 * TILE_BLOCKS).to_f32()
+    let dims: [u32; 3] = sv_tile_dims(s)
+    let tlo: [u32; 3] = [0u32, 0u32, 0u32]
+    let thi: [u32; 3] = [0u32, 0u32, 0u32]
+    let k: u64 = 0u64
+    while k < 3u64 {
+        let a: f32 = std.f32.floor((lo[k] - s.origin[k]) / tile_world)
+        let b: f32 = std.f32.floor((hi[k] - s.origin[k]) / tile_world)
+        if b < 0.0f32 || a >= dims[k].to_f32() {
+            return .None
+        }
+        tlo[k] = std.f32.max(a, 0.0f32).to_u32()
+        thi[k] = std.num.min(std.f32.max(b, 0.0f32).to_u32(), dims[k] - 1u32)
+        k += 1u64
+    }
+    .Some((tlo, thi))
+}
+
+priv fn sv_insert_tile_range(mut set: Set<TileKey>, lo: [u32; 3], hi: [u32; 3], total_tiles: u64) -> bool {
+    let span: u64 = (hi[0].to_u64() - lo[0].to_u64() + 1u64)
+        * (hi[1].to_u64() - lo[1].to_u64() + 1u64)
+        * (hi[2].to_u64() - lo[2].to_u64() + 1u64)
+    if span >= total_tiles {
+        return false
+    }
+    let z: u32 = lo[2]
+    while z <= hi[2] {
+        let y: u32 = lo[1]
+        while y <= hi[1] {
+            let x: u32 = lo[0]
+            while x <= hi[0] {
+                let _ = set.insert(mc_tile_key([x, y, z]))
+                x += 1u32
+            }
+            y += 1u32
+        }
+        z += 1u32
+    }
+    true
+}
+
+priv fn sv_needed_tiles(
+    s: SnowSolver,
+    frames: [u32],
+    active_keys: [u32],
+    tile_wake: [u32],
+) -> Option<Set<TileKey>> {
+    let dims: [u32; 3] = sv_tile_dims(s)
+    let total_tiles: u64 = dims[0].to_u64() * dims[1].to_u64() * dims[2].to_u64()
+    let set: Set<TileKey> = Set.new<TileKey>()
+    let pi: u64 = 0u64
+    while pi < s.pending_awake_tiles.len() {
+        let lo: [u32; 3] = s.pending_awake_tiles[pi].0
+        let hi: [u32; 3] = s.pending_awake_tiles[pi].1
+        if !sv_insert_tile_range(mut set, lo, hi, total_tiles) {
+            return .None
+        }
+        pi += 1u64
+    }
+    let dx_t: u32 = dims[0]
+    let dy_t: u32 = dims[1]
+    let wi: u64 = 0u64
+    while wi < tile_wake.len() {
+        let w: u32 = tile_wake[wi]
+        if w != 0u32 {
+            let i: u32 = wi.to_u32()
+            let _ = set.insert(mc_tile_key([i % dx_t, (i / dx_t) % dy_t, i / (dx_t * dy_t)]))
+        }
+        wi += 1u64
+    }
+    let cell: f32 = s.config.cell
+    let frame_dt: f32 = 1.0f32 / s.config.fps
+    let span: f32 = v3_dist(s.config.max, s.config.min)
+    let pad: f32 = 16.5f32 * cell
+    for f in frames {
+        for col in s.config.colliders {
+            let swept: Option<Option<([f32; 3], [f32; 3])>> = col.moving_swept_aabb(f, frame_dt, span)
+            match swept {
+                .None => {}
+                .Some(.None) => {
+                    return .None
+                }
+                .Some(.Some(bounds)) => {
+                    let lo: [f32; 3] = [
+                        bounds.0[0] - pad,
+                        bounds.0[1] - pad,
+                        bounds.0[2] - pad,
+                    ]
+                    let hi: [f32; 3] = [
+                        bounds.1[0] + pad,
+                        bounds.1[1] + pad,
+                        bounds.1[2] + pad,
+                    ]
+                    if sv_world_aabb_to_tile_range(s, lo, hi) is .Some(r) {
+                        if !sv_insert_tile_range(mut set, r.0, r.1, total_tiles) {
+                            return .None
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let ak: u64 = 0u64
+    while ak < active_keys.len() {
+        let key: u32 = active_keys[ak]
+        let _ = set.insert(mc_tile_key(tile_of_block(s.unpage(key))))
+        ak += 1u64
+    }
+    .Some(set)
+}
+
+priv fn sv_effective_tile_vram_target(s: SnowSolver) -> u64 needs { graphics.gpu.Gpu } {
+    if !s.config.active_tiles || !s.paging_allowed || !s.coupling.is_empty_linear() {
+        return std.u64.MAX
+    }
+    if s.config.tile_vram_target != 0u64 {
+        return s.config.tile_vram_target
+    }
+    let binding: u64 = gpu_buffer_limit()
+    let from_vram: u64 = 1024u64 * 1024u64 * 1024u64
+    std.num.max(std.num.min(from_vram, binding / 2u64), 128u64 * 1024u64 * 1024u64)
+}
+
+priv fn sv_flush_pagein(
+    mut s: SnowSolver,
+    side: u8,
+    cursor_in: u32,
+    place: [[u32; 4]],
+    sa: [[u32; 4]],
+    sb: [[u32; 4]],
+) -> u32 needs { graphics.gpu.Gpu } fails { SnowError } {
+    if place.len() == 0u64 {
+        return cursor_in
+    }
+    let at: u64 = cursor_in.to_u64() * 16u64
+    let pbytes: Vec<u8> = sv_u32x4_to_bytes(place)
+    let abytes: Vec<u8> = sv_u32x4_to_bytes(sa)
+    let bbytes: Vec<u8> = sv_u32x4_to_bytes(sb)
+    s.buffers.write(slot_place(side), at, pbytes.view_of())?
+    s.buffers.write(slot_strain_a(side), at, abytes.view_of())?
+    s.buffers.write(slot_strain_b(side), at, bbytes.view_of())?
+    cursor_in + place.len().to_u32()
+}
+
+priv fn sv_page_in_tiles(mut s: SnowSolver, tiles: [TileKey]) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let add_count: u64 = 0u64
+    let add_blocks: u32 = 0u32
+    let ti: u64 = 0u64
+    while ti < tiles.len() {
+        let tk: TileKey = tiles[ti]
+        if s.parked.get_view(tk) is .Some(tile) {
+            add_count += tile.particles.len()
+            add_blocks = add_blocks.saturating_add(tile.blocks)
+        }
+        ti += 1u64
+    }
+    if add_count == 0u64 {
+        return
+    }
+    let total_u64: u64 = s.particles.to_u64() + add_count
+    if total_u64 > std.u32.MAX.to_u64() {
+        fail err_overflow("snow particles", total_u64, std.u32.MAX.to_u64())
+    }
+    let total: u32 = total_u64.to_u32()
+    if total > s.particle_capacity {
+        let grown: u32 = if total > 8000000u32 {
+            total.saturating_add(total / 16u32)
+        } else if total > 4000000u32 {
+            total.saturating_add(total / 8u32)
+        } else {
+            total.saturating_add(total / 4u32)
+        }
+        s.resize_particles(grown)?
+    }
+    let needed_blocks: u32 = s.gpu_blocks.saturating_add(add_blocks)
+    if needed_blocks + needed_blocks / 4u32 > s.full_capacity {
+        s.grow_full(needed_blocks + needed_blocks / 2u32 + 256u32)?
+    }
+    let batch: u64 = 1000000u64
+    let cap: u64 = std.num.min(add_count, batch)
+    let place: Vec<[u32; 4]> = Vec.with_capacity<[u32; 4]>(cap)
+    let sa: Vec<[u32; 4]> = Vec.with_capacity<[u32; 4]>(cap)
+    let sb: Vec<[u32; 4]> = Vec.with_capacity<[u32; 4]>(cap)
+    let side: u8 = s.particle_side
+    let start_at: u64 = s.particles.to_u64() * 16u64
+    let cursor: u32 = s.particles
+    let recompute_densest: bool = false
+    let ti2: u64 = 0u64
+    while ti2 < tiles.len() {
+        let tk: TileKey = tiles[ti2]
+        let tile_opt: Option<ParkedTile> = s.parked.remove(tk)
+        if tile_opt is .Some(tile) {
+            let pcount: u64 = tile.particles.len()
+            s.parked_particles -= pcount
+            s.parked_blocks = s.parked_blocks.saturating_sub(tile.blocks)
+            if tile.max_compaction >= s.parked_densest {
+                recompute_densest = true
+            }
+            for p in tile.particles {
+                place.push(p.place)
+                sa.push(p.strain_a)
+                sb.push(p.strain_b)
+                if place.len() >= batch {
+                    cursor = sv_flush_pagein(mut s, side, cursor, place.view_of(), sa.view_of(), sb.view_of())?
+                    place.clear()
+                    sa.clear()
+                    sb.clear()
+                }
+            }
+        }
+        ti2 += 1u64
+    }
+    cursor = sv_flush_pagein(mut s, side, cursor, place.view_of(), sa.view_of(), sb.view_of())?
+    sv_fill_slot_range_now(mut s, slot_motion(side), start_at, add_count * 16u64)?
+    if recompute_densest {
+        let best: f32 = 0.0f32
+        let keys: Vec<TileKey> = s.parked.keys_view().to_vec()
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            let k: TileKey = keys[ki]
+            if s.parked.get_view(k) is .Some(tile) {
+                best = std.f32.max(best, tile.max_compaction)
+            }
+            ki += 1u64
+        }
+        s.parked_densest = best
+    }
+    s.particles = total
+    s.gpu_blocks = needed_blocks
+    sv_write_word(mut s, SLOT_COUNTERS, 0u64, total)?
+    s.sorted = false
+    s.refresh_stats_memory()
+}
+
+pub fn SnowSolver.page_in_all(mut s: SnowSolver) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.parked.is_empty() {
+        return
+    }
+    let keys: Vec<TileKey> = s.parked.keys_view().to_vec()
+    keys.sort_by { a, b => sv_tile_key_cmp(a, b) }
+    sv_page_in_tiles(mut s, keys.view_of())?
+}
+
+pub fn SnowSolver.invalidate_tile_mesh(mut s: SnowSolver, t: [u32; 3]) {
+    if s.tile_mesh_cache.is_empty() {
+        return
+    }
+    let dz: i32 = -1i32
+    while dz <= 1i32 {
+        let z_opt: Option<u32> = sv_add_signed(t[2], dz)
+        if z_opt is .Some(z) {
+            let dy: i32 = -1i32
+            while dy <= 1i32 {
+                let y_opt: Option<u32> = sv_add_signed(t[1], dy)
+                if y_opt is .Some(y) {
+                    let dx: i32 = -1i32
+                    while dx <= 1i32 {
+                        let x_opt: Option<u32> = sv_add_signed(t[0], dx)
+                        if x_opt is .Some(x) {
+                            let _ = s.tile_mesh_cache.remove([x, y, z])
+                        }
+                        dx += 1i32
+                    }
+                }
+                dy += 1i32
+            }
+        }
+        dz += 1i32
+    }
+}
+
+priv fn sv_read_tile_wake(s: SnowSolver) -> Vec<u32> needs { graphics.gpu.Gpu } fails { SnowError } {
+    let dims: [u32; 3] = sv_tile_dims(s)
+    let count: u64 = dims[0].to_u64() * dims[1].to_u64() * dims[2].to_u64()
+    sv_read_pool_words(s, SLOT_TILE_WAKE, count)?
+}
+
+priv fn sv_remember_active_tile_ranges(mut s: SnowSolver, active_keys: [u32]) {
+    if active_keys.len() == 0u64 {
+        return
+    }
+    let tiles: Set<TileKey> = Set.new<TileKey>()
+    let ak: u64 = 0u64
+    while ak < active_keys.len() {
+        let key: u32 = active_keys[ak]
+        let _ = tiles.insert(mc_tile_key(tile_of_block(s.unpage(key))))
+        ak += 1u64
+    }
+    let tks: Vec<TileKey> = tiles.items_view().to_vec()
+    let i: u64 = 0u64
+    while i < tks.len() {
+        let arr: [u32; 3] = mc_tile_key_array(tks[i])
+        s.pending_awake_tiles.push((arr, arr))
+        i += 1u64
+    }
+}
+
+priv fn sv_sync_active_window(mut s: SnowSolver, frame: u32) -> bool needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.parked.is_empty() {
+        s.pending_awake_tiles.clear()
+        return false
+    }
+    if sv_effective_tile_vram_target(s) == std.u64.MAX {
+        s.pending_awake_tiles.clear()
+        s.page_in_all()?
+        return true
+    }
+    let active_keys: Vec<u32> = if s.sorted && s.stats.active_blocks > 0u32 {
+        sv_read_pool_words(s, SLOT_FULL_KEYS, s.stats.active_blocks.to_u64())?
+    } else {
+        Vec.new<u32>()
+    }
+    let tile_wake: Vec<u32> = if s.stats.active_blocks > 0u32 || s.frame > 0u32 {
+        sv_read_tile_wake(s)?
+    } else {
+        Vec.new<u32>()
+    }
+    let frames: Vec<u32> = Vec.with_capacity<u32>(1u64)
+    frames.push(frame)
+    let needed_opt: Option<Set<TileKey>> = sv_needed_tiles(s, frames.view_of(), active_keys.view_of(), tile_wake.view_of())
+    s.pending_awake_tiles.clear()
+    let needed: Set<TileKey> = match needed_opt {
+        .Some(v) => v
+        .None => {
+            s.page_in_all()?
+            return true
+        }
+    }
+    let nkeys: Vec<TileKey> = needed.items_view().to_vec()
+    let to_load: Vec<TileKey> = Vec.with_capacity<TileKey>(nkeys.len())
+    let i: u64 = 0u64
+    while i < nkeys.len() {
+        let tk: TileKey = nkeys[i]
+        if s.parked.contains(tk) {
+            to_load.push(tk)
+        }
+        i += 1u64
+    }
+    if to_load.is_empty() {
+        return false
+    }
+    to_load.sort_by { a, b => sv_tile_key_cmp(a, b) }
+    sv_page_in_tiles(mut s, to_load.view_of())?
+    true
+}
+
+priv fn sv_invalidate_active_mesh_tiles(mut s: SnowSolver) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let n: u64 = s.stats.active_blocks.to_u64()
+    if n == 0u64 || s.tile_mesh_cache.is_empty() {
+        return
+    }
+    let keys: Vec<u32> = sv_read_pool_words(s, SLOT_FULL_KEYS, n)?
+    let tiles: Set<TileKey> = Set.new<TileKey>()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let key: u32 = keys[i]
+        let _ = tiles.insert(mc_tile_key(tile_of_block(s.unpage(key))))
+        i += 1u64
+    }
+    let tks: Vec<TileKey> = tiles.items_view().to_vec()
+    let ti: u64 = 0u64
+    while ti < tks.len() {
+        let arr: [u32; 3] = mc_tile_key_array(tks[ti])
+        s.invalidate_tile_mesh(arr)
+        ti += 1u64
+    }
+}
+
+priv fn sv_evict_sleeping_tiles(mut s: SnowSolver) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let target: u64 = sv_effective_tile_vram_target(s)
+    if target == std.u64.MAX || !s.sorted {
+        return
+    }
+    let active_blocks: u32 = s.stats.active_blocks
+    let active_count: u32 = s.stats.active
+    if s.gpu_blocks <= active_blocks || s.particles <= active_count {
+        return
+    }
+    let cur_bytes: u64 = s.particles.to_u64().saturating_mul(PARTICLE_GPU_BYTES)
+    if cur_bytes <= target {
+        return
+    }
+    let full_keys: Vec<u32> = sv_read_pool_words(s, SLOT_FULL_KEYS, s.gpu_blocks.to_u64())?
+    let active_keys_v: Vec<u32> = Vec.with_capacity<u32>(active_blocks.to_u64())
+    let aik: u64 = 0u64
+    while aik < active_blocks.to_u64() {
+        active_keys_v.push(full_keys[aik])
+        aik += 1u64
+    }
+    let tile_wake: Vec<u32> = sv_read_tile_wake(s)?
+    let lookahead: Vec<u32> = Vec.with_capacity<u32>(2u64)
+    lookahead.push(s.frame + 1u32)
+    if !(cur_bytes > target.saturating_mul(2u64)) {
+        lookahead.push(s.frame + 2u32)
+    }
+    let needed_opt: Option<Set<TileKey>> = sv_needed_tiles(s, lookahead.view_of(), active_keys_v.view_of(), tile_wake.view_of())
+    let needed: Set<TileKey> = match needed_opt {
+        .Some(v) => v
+        .None => return
+    }
+    let sleep_blocks: u32 = s.gpu_blocks - active_blocks
+    let evict_flags: Vec<bool> = Vec.with_capacity<bool>(sleep_blocks.to_u64())
+    let evict_blocks: u32 = 0u32
+    let fi: u64 = active_blocks.to_u64()
+    while fi < full_keys.len() {
+        let key: u32 = full_keys[fi]
+        let t: [u32; 3] = tile_of_block(s.unpage(key))
+        let ev: bool = !needed.contains(mc_tile_key(t))
+        if ev {
+            evict_blocks += 1u32
+        }
+        evict_flags.push(ev)
+        fi += 1u64
+    }
+    if evict_blocks == 0u32 {
+        return
+    }
+    if target > 1u64 && evict_blocks.to_u64().saturating_mul(4u64) < s.gpu_blocks.to_u64() && cur_bytes < target.saturating_mul(2u64) {
+        return
+    }
+    let cell_offset: u64 = active_blocks.to_u64() * 64u64 * 4u64
+    let cell_words: u64 = sleep_blocks.to_u64() * 64u64 + 1u64
+    let ranges: Vec<ReadRange> = Vec.with_capacity<ReadRange>(1u64)
+    ranges.push(ReadRange { slot: SLOT_CELLS, offset: cell_offset, len: cell_words * 4u64 })
+    let raw_cells: Vec<u8> = s.staging.read_pool_ranges(s.buffers, ranges.view_of())?
+    let words_cells: Vec<u32> = bytes_to_u32s(raw_cells.view_of())
+    let cell_starts: Vec<u32> = Vec.with_capacity<u32>(sleep_blocks.to_u64() + 1u64)
+    let si: u64 = 0u64
+    while si <= sleep_blocks.to_u64() {
+        cell_starts.push(words_cells[si * 64u64])
+        si += 1u64
+    }
+    let evict_runs: Vec<(u32, u32)> = Vec.with_capacity<(u32, u32)>(evict_flags.len())
+    let keep_runs: Vec<(u32, u32)> = Vec.with_capacity<(u32, u32)>(evict_flags.len())
+    let ei: u64 = 0u64
+    while ei < evict_flags.len() {
+        let s0: u32 = cell_starts[ei]
+        let e0: u32 = cell_starts[ei + 1u64]
+        if s0 < e0 {
+            if evict_flags[ei] {
+                if evict_runs.len() > 0u64 && evict_runs[evict_runs.len() - 1u64].1 == s0 {
+                    let last: (u32, u32) = evict_runs[evict_runs.len() - 1u64]
+                    evict_runs[evict_runs.len() - 1u64] = (last.0, e0)
+                } else {
+                    evict_runs.push((s0, e0))
+                }
+            } else {
+                if keep_runs.len() > 0u64 && keep_runs[keep_runs.len() - 1u64].1 == s0 {
+                    let last: (u32, u32) = keep_runs[keep_runs.len() - 1u64]
+                    keep_runs[keep_runs.len() - 1u64] = (last.0, e0)
+                } else {
+                    keep_runs.push((s0, e0))
+                }
+            }
+        }
+        ei += 1u64
+    }
+    let read_chunk: u32 = 1500000u32
+    let p: u8 = s.particle_side
+    let batch_runs: Vec<(u32, u32)> = Vec.with_capacity<(u32, u32)>(evict_runs.len())
+    let evicted_total: u64 = 0u64
+    let run_idx: u64 = 0u64
+    let run_pos: u32 = 0u32
+    if evict_runs.len() > 0u64 {
+        run_pos = evict_runs[0u64].0
+    }
+    while run_idx < evict_runs.len() {
+        batch_runs.clear()
+        let batch_count: u32 = 0u32
+        while run_idx < evict_runs.len() && batch_count < read_chunk {
+            let end: u32 = evict_runs[run_idx].1
+            let take: u32 = std.num.min(end - run_pos, read_chunk - batch_count)
+            batch_runs.push((run_pos, run_pos + take))
+            batch_count += take
+            run_pos += take
+            if run_pos >= end {
+                run_idx += 1u64
+                if run_idx < evict_runs.len() {
+                    run_pos = evict_runs[run_idx].0
+                } else {
+                    run_pos = 0u32
+                }
+            }
+        }
+        if batch_count == 0u32 {
+            break
+        }
+        let sources: Vec<ReadRange> = Vec.with_capacity<ReadRange>(batch_runs.len() * 3u64)
+        let bi: u64 = 0u64
+        while bi < batch_runs.len() {
+            let r: (u32, u32) = batch_runs[bi]
+            sources.push(ReadRange { slot: slot_place(p), offset: r.0.to_u64() * 16u64, len: (r.1 - r.0).to_u64() * 16u64 })
+            bi += 1u64
+        }
+        let bi2: u64 = 0u64
+        while bi2 < batch_runs.len() {
+            let r: (u32, u32) = batch_runs[bi2]
+            sources.push(ReadRange { slot: slot_strain_a(p), offset: r.0.to_u64() * 16u64, len: (r.1 - r.0).to_u64() * 16u64 })
+            bi2 += 1u64
+        }
+        let bi3: u64 = 0u64
+        while bi3 < batch_runs.len() {
+            let r: (u32, u32) = batch_runs[bi3]
+            sources.push(ReadRange { slot: slot_strain_b(p), offset: r.0.to_u64() * 16u64, len: (r.1 - r.0).to_u64() * 16u64 })
+            bi3 += 1u64
+        }
+        let plane: u64 = batch_count.to_u64() * 16u64
+        let raw: Vec<u8> = s.staging.read_pool_ranges(s.buffers, sources.view_of())?
+        let rv = raw.view_of()
+        let pl_w: Vec<u32> = bytes_to_u32s(rv[0u64..plane])
+        let sa_w: Vec<u32> = bytes_to_u32s(rv[plane..plane * 2u64])
+        let sb_w: Vec<u32> = bytes_to_u32s(rv[plane * 2u64..plane * 3u64])
+        let ri: u64 = 0u64
+        while ri < batch_count.to_u64() {
+            let o: u64 = ri * 4u64
+            let place: [u32; 4] = [pl_w[o], pl_w[o + 1u64], pl_w[o + 2u64], pl_w[o + 3u64]]
+            let sa: [u32; 4] = [sa_w[o], sa_w[o + 1u64], sa_w[o + 2u64], sa_w[o + 3u64]]
+            let sb: [u32; 4] = [
+                sb_w[o],
+                sb_w[o + 1u64],
+                sb_w[o + 2u64],
+                sb_w[o + 3u64] & (std.u32.MAX - FROZEN_BIT),
+            ]
+            let packed = PackedParticle { place: place, strain_a: sa, strain_b: sb }
+            let blk: [u32; 3] = block_of_fixed(place)
+            let t: [u32; 3] = tile_of_block(blk)
+            let key: TileKey = mc_tile_key(t)
+            let pt: ParkedTile = s.parked.remove(key) ?? ParkedTile.default()
+            let is_new: bool = pt.push(packed, blk)
+            s.parked.insert(key, move pt)
+            if is_new {
+                s.parked_blocks = s.parked_blocks.saturating_add(1u32)
+            }
+            let comp: f32 = std.f32.from_bits(place[3])
+            if comp > s.parked_densest {
+                s.parked_densest = comp
+            }
+            ri += 1u64
+        }
+        evicted_total += batch_count.to_u64()
+    }
+    s.parked_particles += evicted_total
+    let new_count: u32 = active_count
+    if keep_runs.len() > 0u64 {
+        let dst: u8 = p ^ 1u8
+        let enc_mut = sv_begin_encoder()?
+        if active_count > 0u32 {
+            let bytes: u64 = active_count.to_u64() * 16u64
+            enc_mut = sv_copy_enc(mut s, move enc_mut, slot_place(p), 0u64, slot_place(dst), 0u64, bytes)?
+            enc_mut = sv_copy_enc(mut s, move enc_mut, slot_strain_a(p), 0u64, slot_strain_a(dst), 0u64, bytes)?
+            enc_mut = sv_copy_enc(mut s, move enc_mut, slot_strain_b(p), 0u64, slot_strain_b(dst), 0u64, bytes)?
+            enc_mut = sv_copy_enc(mut s, move enc_mut, slot_motion(p), 0u64, slot_motion(dst), 0u64, bytes)?
+        }
+        let ri2: u64 = 0u64
+        while ri2 < keep_runs.len() {
+            let r: (u32, u32) = keep_runs[ri2]
+            let len: u32 = r.1 - r.0
+            if len > 0u32 {
+                let so: u64 = r.0.to_u64() * 16u64
+                let doff: u64 = new_count.to_u64() * 16u64
+                let bytes: u64 = len.to_u64() * 16u64
+                enc_mut = sv_copy_enc(mut s, move enc_mut, slot_place(p), so, slot_place(dst), doff, bytes)?
+                enc_mut = sv_copy_enc(mut s, move enc_mut, slot_strain_a(p), so, slot_strain_a(dst), doff, bytes)?
+                enc_mut = sv_copy_enc(mut s, move enc_mut, slot_strain_b(p), so, slot_strain_b(dst), doff, bytes)?
+                enc_mut = sv_copy_enc(mut s, move enc_mut, slot_motion(p), so, slot_motion(dst), doff, bytes)?
+                new_count += len
+            }
+            ri2 += 1u64
+        }
+        let _ = gpu_submit_wait(move enc_mut)?
+        s.particle_side = dst
+    }
+    sv_remember_active_tile_ranges(mut s, active_keys_v.view_of())
+    s.particles = new_count
+    s.gpu_blocks = s.gpu_blocks.saturating_sub(evict_blocks)
+    sv_write_word(mut s, SLOT_COUNTERS, 0u64, new_count)?
+    s.sorted = false
+    if s.particle_capacity > std.num.max(s.particles.saturating_add(s.particles / 2u32), 4096u32)
+        && s.particle_capacity.to_u64().saturating_mul(PARTICLE_GPU_BYTES) > target {
+        let shrunk: u32 = std.num.max(s.particles.saturating_add(s.particles / 8u32), 256u32)
+        s.resize_particles(shrunk)?
+    }
+    if s.full_capacity > std.num.max(s.gpu_blocks.saturating_mul(3u32), 4096u32) {
+        let shrunk: u32 = std.num.max(s.gpu_blocks.saturating_mul(2u32), 256u32)
+        s.grow_full(shrunk)?
+    }
+    s.refresh_stats_memory()
+}
+
+// ---------------------------------------------------------------------------
+// Adding particles
+// ---------------------------------------------------------------------------
+
+pub fn SnowSolver.add(mut s: SnowSolver, points: [SnowParticle], at_rest: bool) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    if points.len() == 0u64 {
+        return
+    }
+    let cell: f32 = s.config.cell
+    let up: [f32; 3] = v3_neg(s.config.gravity)
+    let up_len: f32 = v3_len(up)
+    let limit: [f32; 3] = [
+        (s.pages[0] * 4u32).to_f32() - 8.6f32,
+        (s.pages[1] * 4u32).to_f32() - 8.6f32,
+        (s.pages[2] * 4u32).to_f32() - 8.6f32,
+    ]
+    let target: u64 = sv_effective_tile_vram_target(s)
+    let projected: u64 = s.particles.to_u64().saturating_add(points.len()).saturating_mul(PARTICLE_GPU_BYTES)
+    let park_directly: bool = at_rest && target < std.u64.MAX && (!s.parked.is_empty() || projected > target)
+
+    if park_directly {
+        let pi: u64 = 0u64
+        while pi < points.len() {
+            let p: SnowParticle = points[pi]
+            let mi: u64 = p.material.to_u64()
+            if mi >= s.config.materials.len() {
+                fail err_config("particle ${pi} uses missing material ${p.material}")
+            }
+            let x: [f32; 3] = v3_div(v3_sub(p.position, s.origin), cell)
+            if !v3_is_finite(x) || v3_min_elem(x) < 8.6f32 || v3_min_elem(v3_sub(limit, x)) < 0.0f32 {
+                fail err_config("snow at ${p.position[0]}, ${p.position[1]}, ${p.position[2]} lies outside the bounds")
+            }
+            if !(p.fill > 0.0f32 && p.fill <= 1.0f32) || !v3_is_finite(p.velocity) {
+                fail err_config("particle ${pi} has invalid fill or velocity")
+            }
+            pi += 1u64
+        }
+        let base_id: u64 = s.added_total
+        let touched: Set<TileKey> = Set.new<TileKey>()
+        let has_mesh_cache: bool = !s.tile_mesh_cache.is_empty()
+        let i: u64 = 0u64
+        while i < points.len() {
+            let p: SnowParticle = points[i]
+            let mi: u64 = p.material.to_u64()
+            let x: [f32; 3] = v3_div(v3_sub(p.position, s.origin), cell)
+            let place: [u32; 4] = [
+                std.f32.round(x[0] * SOLVER_FIXED).to_u32(),
+                std.f32.round(x[1] * SOLVER_FIXED).to_u32(),
+                std.f32.round(x[2] * SOLVER_FIXED).to_u32(),
+                std.f32.to_bits(p.compaction),
+            ]
+            let noise: u32 = (sv_strength_noise(x) * 255.0f32).to_u32()
+            let fill_bits: u32 = std.num.max(std.f32.round(p.fill * 1023.0f32).to_u32(), 1u32)
+            let attr: u32 = p.material
+                | (fill_bits << 8u32)
+                | (noise << 18u32)
+                | ((sv_hash((base_id + i).to_u32()) >> 28u32) << 28u32)
+            let stiff: f32 = std.f32.exp(s.config.materials[mi].stiffening
+                * std.f32.clamp(p.compaction, -0.7f32, s.config.materials[mi].stiff_limit()))
+            let denom: f32 = (s.config.materials[mi].bulk() + 4.0f32 / 3.0f32 * s.config.materials[mi].shear()) * stiff
+            let load: f32 = (0.0f32 - s.config.materials[mi].density) * up_len * std.f32.max(p.overburden, 0.0f32) / denom
+            let packed = PackedParticle {
+                place: place,
+                strain_a: [0u32, 0u32, std.f32.to_bits(load), std.f32.to_bits(p.damage)],
+                strain_b: [0u32, 0u32, 0u32, attr],
+            }
+            let blk: [u32; 3] = block_of_fixed(place)
+            let tile_key: [u32; 3] = tile_of_block(blk)
+            let key: TileKey = mc_tile_key(tile_key)
+            let pt: ParkedTile = s.parked.remove(key) ?? ParkedTile.default()
+            let is_new: bool = pt.push(packed, blk)
+            s.parked.insert(key, move pt)
+            if is_new {
+                s.parked_blocks = s.parked_blocks.saturating_add(1u32)
+            }
+            if p.compaction > s.parked_densest {
+                s.parked_densest = p.compaction
+            }
+            if has_mesh_cache {
+                let _ = touched.insert(key)
+            }
+            i += 1u64
+        }
+        if has_mesh_cache {
+            let tks: Vec<TileKey> = touched.items_view().to_vec()
+            let ti: u64 = 0u64
+            while ti < tks.len() {
+                let arr: [u32; 3] = mc_tile_key_array(tks[ti])
+                s.invalidate_tile_mesh(arr)
+                ti += 1u64
+            }
+        }
+        s.parked_particles += points.len()
+        s.added_total += points.len()
+        s.densest = std.f32.max(s.densest, s.parked_densest)
+        s.refresh_stats_memory()
+        return
+    }
+
+    let total_u64: u64 = s.particles.to_u64() + points.len()
+    if total_u64 > std.u32.MAX.to_u64() {
+        fail err_overflow("snow particles", points.len(), std.u32.MAX.to_u64())
+    }
+    let total: u32 = total_u64.to_u32()
+    let place: Vec<[u32; 4]> = Vec.with_capacity<[u32; 4]>(points.len())
+    let a: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(points.len())
+    let b: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(points.len())
+    let keys: Vec<u64> = Vec.with_capacity<u64>(points.len())
+    let base_id: u64 = s.added_total
+    let awake_lo: [f32; 3] = [std.f32.MAX, std.f32.MAX, std.f32.MAX]
+    let awake_hi: [f32; 3] = [std.f32.MIN, std.f32.MIN, std.f32.MIN]
+    let awake_speed: f32 = 0.0f32
+    let touched2: Set<TileKey> = Set.new<TileKey>()
+    let has_mesh_cache2: bool = !s.tile_mesh_cache.is_empty()
+    let i: u64 = 0u64
+    while i < points.len() {
+        let p: SnowParticle = points[i]
+        let mi: u64 = p.material.to_u64()
+        if mi >= s.config.materials.len() {
+            fail err_config("particle ${i} uses missing material ${p.material}")
+        }
+        let x: [f32; 3] = v3_div(v3_sub(p.position, s.origin), cell)
+        if !v3_is_finite(x) || v3_min_elem(x) < 8.6f32 || v3_min_elem(v3_sub(limit, x)) < 0.0f32 {
+            fail err_config("snow at ${p.position[0]}, ${p.position[1]}, ${p.position[2]} lies outside the bounds")
+        }
+        if !(p.fill > 0.0f32 && p.fill <= 1.0f32) || !v3_is_finite(p.velocity) {
+            fail err_config("particle ${i} has invalid fill or velocity")
+        }
+        let pl: [u32; 4] = [
+            std.f32.round(x[0] * SOLVER_FIXED).to_u32(),
+            std.f32.round(x[1] * SOLVER_FIXED).to_u32(),
+            std.f32.round(x[2] * SOLVER_FIXED).to_u32(),
+            std.f32.to_bits(p.compaction),
+        ]
+        place.push(pl)
+        let noise: u32 = (sv_strength_noise(x) * 255.0f32).to_u32()
+        let fill_bits: u32 = std.num.max(std.f32.round(p.fill * 1023.0f32).to_u32(), 1u32)
+        let attr_in: u32 = p.material
+            | (fill_bits << 8u32)
+            | (noise << 18u32)
+            | ((sv_hash((base_id + i).to_u32()) >> 28u32) << 28u32)
+        let attr: u32 = attr_in
+        if at_rest {
+            let stiff: f32 = std.f32.exp(s.config.materials[mi].stiffening
+                * std.f32.clamp(p.compaction, -0.7f32, s.config.materials[mi].stiff_limit()))
+            let denom: f32 = (s.config.materials[mi].bulk() + 4.0f32 / 3.0f32 * s.config.materials[mi].shear()) * stiff
+            let load: f32 = (0.0f32 - s.config.materials[mi].density) * up_len * std.f32.max(p.overburden, 0.0f32) / denom
+            a.push([0.0f32, 0.0f32, load, p.damage])
+        } else {
+            attr = attr | (1u32 << 26u32)
+            let v: [f32; 3] = p.velocity
+            a.push([v[0], v[1], v[2], p.damage])
+            let k: u64 = 0u64
+            while k < 3u64 {
+                awake_lo[k] = std.f32.min(awake_lo[k], p.position[k])
+                awake_hi[k] = std.f32.max(awake_hi[k], p.position[k])
+                k += 1u64
+            }
+            awake_speed = std.f32.max(awake_speed, v3_len(p.velocity))
+        }
+        b.push([0.0f32, 0.0f32, 0.0f32, std.f32.from_bits(attr)])
+        let blk: [u32; 3] = block_of_fixed(pl)
+        if has_mesh_cache2 {
+            let _ = touched2.insert(mc_tile_key(tile_of_block(blk)))
+        }
+        let key: u64 = blk[0].to_u64()
+            + s.pages[0].to_u64() * (blk[1].to_u64() + s.pages[1].to_u64() * blk[2].to_u64())
+        let kn: u64 = keys.len()
+        if kn == 0u64 || keys[kn - 1u64] != key {
+            keys.push(key)
+        }
+        i += 1u64
+    }
+    if !at_rest && !s.parked.is_empty() {
+        let frame_dt: f32 = 1.0f32 / s.config.fps
+        let reach: f32 = (awake_speed + up_len * frame_dt) * frame_dt * 2.0f32 + 16.0f32 * cell
+        let rlo: [f32; 3] = [
+            awake_lo[0] - reach,
+            awake_lo[1] - reach,
+            awake_lo[2] - reach,
+        ]
+        let rhi: [f32; 3] = [
+            awake_hi[0] + reach,
+            awake_hi[1] + reach,
+            awake_hi[2] + reach,
+        ]
+        if sv_world_aabb_to_tile_range(s, rlo, rhi) is .Some(range) {
+            s.pending_awake_tiles.push((range.0, range.1))
+        }
+    }
+    if has_mesh_cache2 {
+        let tks: Vec<TileKey> = touched2.items_view().to_vec()
+        let ti: u64 = 0u64
+        while ti < tks.len() {
+            let arr: [u32; 3] = mc_tile_key_array(tks[ti])
+            s.invalidate_tile_mesh(arr)
+            ti += 1u64
+        }
+    }
+    if total > s.particle_capacity {
+        let grown: u32 = if s.particles == 0u32 { total } else { total.saturating_add(total / 4u32) }
+        s.resize_particles(grown)?
+    }
+    keys.sort()
+    keys.dedup()
+    let blocks: u32 = keys.len().to_u32()
+    let needed: u32 = s.gpu_blocks.saturating_add(blocks)
+    if needed + needed / 4u32 > s.full_capacity {
+        s.grow_full(needed + needed / 2u32 + 256u32)?
+    }
+    let at: u64 = s.particles.to_u64() * 16u64
+    let byte_len: u64 = points.len() * 16u64
+    let side: u8 = s.particle_side
+    let pbytes: Vec<u8> = sv_u32x4_to_bytes(place.view_of())
+    let abytes: Vec<u8> = sv_f32x4_to_bytes(a.view_of())
+    let bbytes: Vec<u8> = sv_f32x4_to_bytes(b.view_of())
+    s.buffers.write(slot_place(side), at, pbytes.view_of())?
+    s.buffers.write(slot_strain_a(side), at, abytes.view_of())?
+    s.buffers.write(slot_strain_b(side), at, bbytes.view_of())?
+    sv_fill_slot_range_now(mut s, slot_motion(side), at, byte_len)?
+    if !s.coupling.is_empty_linear() {
+        let wet: Vec<u32> = Vec.with_capacity<u32>(points.len() * 4u64)
+        let wi: u64 = 0u64
+        while wi < points.len() {
+            let p: SnowParticle = points[wi]
+            let mi: u64 = p.material.to_u64()
+            let w: f32 = if mi < s.config.materials.len() { s.config.materials[mi].wetness } else { 0.0f32 }
+            let pk: [u32; 4] = pack_wet_stain_init(w)
+            wet.push(pk[0])
+            wet.push(pk[1])
+            wet.push(pk[2])
+            wet.push(pk[3])
+            wi += 1u64
+        }
+        let wbytes: Vec<u8> = u32s_to_bytes(wet.view_of())
+        s.buffers.write(slot_wet_stain(side), at, wbytes.view_of())?
+    }
+    s.particles = total
+    s.added_total += points.len()
+    let di: u64 = 0u64
+    while di < points.len() {
+        s.densest = std.f32.max(s.densest, points[di].compaction)
+        di += 1u64
+    }
+    sv_write_word(mut s, SLOT_COUNTERS, 0u64, total)?
+    s.sorted = false
+    s.gpu_blocks = needed
+    s.refresh_stats_memory()
+}
+
+// ---------------------------------------------------------------------------
+// Coupled and uncoupled pass encoding
+// ---------------------------------------------------------------------------
+
+priv fn sv_coupled_move_wet_layout(mut s: SnowSolver, move enc: graphics.gpu.Encoder, mut trash: GpuBindTrash) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.coupling.is_empty_linear() {
+        return move enc
+    }
+    let g = s.coupling.pop_linear() catch {
+        std.NotFound => return move enc
+    }
+    let out = g.encode_move_wet_layout(move enc, s.buffers, s.particle_side, mut trash) catch {
+        e => {
+            s.coupling.push_linear(move g)
+            fail e
+        }
+    }
+    s.coupling.push_linear(move g)
+    move out
+}
+
+priv fn sv_coupled_move_wet_full(mut s: SnowSolver, move enc: graphics.gpu.Encoder, mut trash: GpuBindTrash) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.coupling.is_empty_linear() {
+        return move enc
+    }
+    let g = s.coupling.pop_linear() catch {
+        std.NotFound => return move enc
+    }
+    let out = g.encode_move_wet_full(move enc, s.buffers, s.particle_side, mut trash) catch {
+        e => {
+            s.coupling.push_linear(move g)
+            fail e
+        }
+    }
+    s.coupling.push_linear(move g)
+    move out
+}
+
+priv fn sv_coupled_wake_from_liquid(
+    mut s: SnowSolver,
+    move enc: graphics.gpu.Encoder,
+    use_ext: bool,
+    liq_pool: GpuBufPool,
+    liq_bufs: [graphics.gpu.Buffer],
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.coupling.is_empty_linear() {
+        return move enc
+    }
+    if use_ext {
+        let g = s.coupling.pop_linear() catch {
+            std.NotFound => return move enc
+        }
+        let out = g.encode_wake_from_liquid_ext(move enc, s.buffers, liq_bufs, mut trash) catch {
+            e => {
+                s.coupling.push_linear(move g)
+                fail e
+            }
+        }
+        s.coupling.push_linear(move g)
+        return move out
+    }
+    let g = s.coupling.pop_linear() catch {
+        std.NotFound => return move enc
+    }
+    let out = g.encode_wake_from_liquid_pool(move enc, s.buffers, liq_pool, mut trash) catch {
+        e => {
+            s.coupling.push_linear(move g)
+            fail e
+        }
+    }
+    s.coupling.push_linear(move g)
+    move out
+}
+
+priv fn sv_coupled_liquid_to_particles(
+    mut s: SnowSolver,
+    move enc: graphics.gpu.Encoder,
+    use_ext: bool,
+    meta: LiquidCouplingMeta,
+    liq_pool: GpuBufPool,
+    liq_bufs: [graphics.gpu.Buffer],
+    cfg: SnowLiquidCoupling,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.coupling.is_empty_linear() {
+        return move enc
+    }
+    if use_ext {
+        let g = s.coupling.pop_linear() catch {
+            std.NotFound => return move enc
+        }
+        let out = g.encode_liquid_to_snow_particles_ext(move enc, s.buffers, s.particle_side, meta, liq_bufs, cfg, mut trash) catch {
+            e => {
+                s.coupling.push_linear(move g)
+                fail e
+            }
+        }
+        s.coupling.push_linear(move g)
+        return move out
+    }
+    let g = s.coupling.pop_linear() catch {
+        std.NotFound => return move enc
+    }
+    let out = g.encode_liquid_to_snow_particles_pool(move enc, s.buffers, s.particle_side, meta, liq_pool, cfg, mut trash) catch {
+        e => {
+            s.coupling.push_linear(move g)
+            fail e
+        }
+    }
+    s.coupling.push_linear(move g)
+    move out
+}
+
+priv fn sv_coupled_wick_stain(mut s: SnowSolver, move enc: graphics.gpu.Encoder, mut trash: GpuBindTrash) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.coupling.is_empty_linear() || s.particles == 0u32 {
+        return move enc
+    }
+    let g = s.coupling.pop_linear() catch {
+        std.NotFound => return move enc
+    }
+    let out = g.encode_wick_stain(move enc, s.buffers, s.particle_side, s.particles, mut trash) catch {
+        e => {
+            s.coupling.push_linear(move g)
+            fail e
+        }
+    }
+    s.coupling.push_linear(move g)
+    move out
+}
+
+priv fn sv_encode_full_sort(
+    mut s: SnowSolver,
+    move enc: graphics.gpu.Encoder,
+    liq_mode: u8,
+    liq_pool: GpuBufPool,
+    liq_bufs: [graphics.gpu.Buffer],
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let e0 = sv_fill_enc(mut s, move enc, SLOT_STIR)?
+    let e1 = sv_fill_enc(mut s, move e0, SLOT_TILE_WAKE)?
+    let e = sv_enc_id(move e1)
+    if s.coupling.is_empty_linear() {
+        e = s.record(move e, "full.begin", DispatchAt.Once, .None, mut trash)?
+        e = s.record(move e, "full.forget", DispatchAt.Args { row: 10u32 }, .None, mut trash)?
+        e = s.record(move e, "full.claim", DispatchAt.Args { row: 0u32 }, .None, mut trash)?
+        e = s.record(move e, "full.plan", DispatchAt.Once, .None, mut trash)?
+        e = s.record(move e, "full.measure", DispatchAt.Args { row: 0u32 }, .None, mut trash)?
+        e = s.record(move e, "full.classify", DispatchAt.Args { row: 7u32 }, .None, mut trash)?
+        e = s.record(move e, "full.wake_near", DispatchAt.Args { row: 7u32 }, .None, mut trash)?
+        e = s.record(move e, "full.hold_ring", DispatchAt.Args { row: 7u32 }, .None, mut trash)?
+        e = s.record(move e, "full.order", DispatchAt.Args { row: 7u32 }, .None, mut trash)?
+        e = s.record(move e, "full.zero_cells", DispatchAt.Args { row: 8u32 }, .None, mut trash)?
+        e = s.record(move e, "full.count", DispatchAt.Args { row: 0u32 }, .None, mut trash)?
+        e = s.record(move e, "full.scan_cells", DispatchAt.Args { row: 8u32 }, .None, mut trash)?
+        e = s.record(move e, "full.scan_chunks", DispatchAt.Args { row: 9u32 }, .None, mut trash)?
+        e = s.record(move e, "full.scan_top", DispatchAt.Once, .None, mut trash)?
+        e = s.record(move e, "full.scan_finish", DispatchAt.Args { row: 8u32 }, .None, mut trash)?
+        e = s.record(move e, "full.move_particles", DispatchAt.Args { row: 0u32 }, .None, mut trash)?
+        e = s.record(move e, "full.count_halo", DispatchAt.Args { row: 7u32 }, .None, mut trash)?
+        e = s.record(move e, "full.finish", DispatchAt.Once, .None, mut trash)?
+    } else {
+        e = s.record(move e, "full.begin", DispatchAt.Once, .None, mut trash)?
+        e = s.record(move e, "full.forget", DispatchAt.Args { row: 10u32 }, .None, mut trash)?
+        e = s.record(move e, "full.claim", DispatchAt.Args { row: 0u32 }, .None, mut trash)?
+        e = s.record(move e, "full.plan", DispatchAt.Once, .None, mut trash)?
+        e = s.record(move e, "full.measure", DispatchAt.Args { row: 0u32 }, .None, mut trash)?
+        if liq_mode == 1u8 {
+            e = sv_coupled_wake_from_liquid(mut s, move e, false, liq_pool, liq_bufs, mut trash)?
+        } else if liq_mode == 2u8 {
+            e = sv_coupled_wake_from_liquid(mut s, move e, true, liq_pool, liq_bufs, mut trash)?
+        }
+        e = s.record(move e, "full.classify", DispatchAt.Args { row: 7u32 }, .None, mut trash)?
+        e = s.record(move e, "full.wake_near", DispatchAt.Args { row: 7u32 }, .None, mut trash)?
+        e = s.record(move e, "full.hold_ring", DispatchAt.Args { row: 7u32 }, .None, mut trash)?
+        e = s.record(move e, "full.order", DispatchAt.Args { row: 7u32 }, .None, mut trash)?
+        e = s.record(move e, "full.zero_cells", DispatchAt.Args { row: 8u32 }, .None, mut trash)?
+        e = s.record(move e, "full.count", DispatchAt.Args { row: 0u32 }, .None, mut trash)?
+        e = s.record(move e, "full.scan_cells", DispatchAt.Args { row: 8u32 }, .None, mut trash)?
+        e = s.record(move e, "full.scan_chunks", DispatchAt.Args { row: 9u32 }, .None, mut trash)?
+        e = s.record(move e, "full.scan_top", DispatchAt.Once, .None, mut trash)?
+        e = s.record(move e, "full.scan_finish", DispatchAt.Args { row: 8u32 }, .None, mut trash)?
+        e = sv_coupled_move_wet_full(mut s, move e, mut trash)?
+        e = s.record(move e, "full.move_particles", DispatchAt.Args { row: 0u32 }, .None, mut trash)?
+        e = s.record(move e, "full.count_halo", DispatchAt.Args { row: 7u32 }, .None, mut trash)?
+        e = s.record(move e, "full.finish", DispatchAt.Once, .None, mut trash)?
+    }
+    s.particle_side = s.particle_side ^ 1u8
+    move e
+}
+
+priv fn sv_encode_layout(
+    mut s: SnowSolver,
+    move enc: graphics.gpu.Encoder,
+    substep: u32,
+    _liq_pool: GpuBufPool,
+    _liq_bufs: [graphics.gpu.Buffer],
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let e = sv_fill_enc(mut s, move enc, SLOT_BLOCKS)?
+    if s.coupling.is_empty_linear() {
+        e = s.record(move e, "layout.begin", DispatchAt.Once, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.forget", DispatchAt.Args { row: 11u32 }, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.claim", DispatchAt.Args { row: 1u32 }, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.plan", DispatchAt.Once, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.number", DispatchAt.Args { row: 4u32 }, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.count", DispatchAt.Args { row: 1u32 }, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.scan_bins", DispatchAt.Args { row: 2u32 }, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.scan_chunk", DispatchAt.Args { row: 6u32 }, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.scan_top", DispatchAt.Once, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.scan_block", DispatchAt.Args { row: 4u32 }, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.move_particles", DispatchAt.Args { row: 1u32 }, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.halo", DispatchAt.Args { row: 4u32 }, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.plan", DispatchAt.Once, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.number_halo", DispatchAt.Args { row: 5u32 }, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.link", DispatchAt.Args { row: 4u32 }, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.reach", DispatchAt.Args { row: 5u32 }, .Some(substep), mut trash)?
+    } else {
+        e = s.record(move e, "layout.begin", DispatchAt.Once, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.forget", DispatchAt.Args { row: 11u32 }, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.claim", DispatchAt.Args { row: 1u32 }, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.plan", DispatchAt.Once, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.number", DispatchAt.Args { row: 4u32 }, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.count", DispatchAt.Args { row: 1u32 }, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.scan_bins", DispatchAt.Args { row: 2u32 }, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.scan_chunk", DispatchAt.Args { row: 6u32 }, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.scan_top", DispatchAt.Once, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.scan_block", DispatchAt.Args { row: 4u32 }, .Some(substep), mut trash)?
+        e = sv_coupled_move_wet_layout(mut s, move e, mut trash)?
+        e = s.record(move e, "layout.move_particles", DispatchAt.Args { row: 1u32 }, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.halo", DispatchAt.Args { row: 4u32 }, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.plan", DispatchAt.Once, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.number_halo", DispatchAt.Args { row: 5u32 }, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.link", DispatchAt.Args { row: 4u32 }, .Some(substep), mut trash)?
+        e = s.record(move e, "layout.reach", DispatchAt.Args { row: 5u32 }, .Some(substep), mut trash)?
+    }
+    s.particle_side = s.particle_side ^ 1u8
+    s.layout_side = s.layout_side ^ 1u8
+    move e
+}
+
+priv fn sv_encode_steps(mut s: SnowSolver, move enc: graphics.gpu.Encoder, from: u32, to: u32, mut trash: GpuBindTrash) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    if from >= to { return move enc }
+    let e = sv_enc_id(move enc)
+    if s.clock.is_enabled() {
+        let step_i: u32 = from
+        while step_i < to {
+            let first: str = if step_i == from { "step.advance_first" } else { "step.advance" }
+            e = s.record(move e, first, DispatchAt.Args { row: 2u32 }, .Some(step_i), mut trash)?
+            e = s.record(move e, "grid.settle", DispatchAt.Args { row: 3u32 }, .Some(step_i), mut trash)?
+            step_i += 1u32
+        }
+        return move e
+    }
+    let p_first: u64 = sv_pass_index(s, "step.advance_first") catch {
+        err => {
+            graphics.gpu.Gpu.discard_encoder(move e)
+            fail err
+        }
+    }
+    let p_next: u64 = sv_pass_index(s, "step.advance") catch {
+        err => {
+            graphics.gpu.Gpu.discard_encoder(move e)
+            fail err
+        }
+    }
+    let p_settle: u64 = sv_pass_index(s, "grid.settle") catch {
+        err => {
+            graphics.gpu.Gpu.discard_encoder(move e)
+            fail err
+        }
+    }
+    let b_first: u64 = sv_bind_pass(mut s, p_first, mut trash) catch {
+        err => {
+            graphics.gpu.Gpu.discard_encoder(move e)
+            fail err
+        }
+    }
+    let b_next: u64 = sv_bind_pass(mut s, p_next, mut trash) catch {
+        err => {
+            graphics.gpu.Gpu.discard_encoder(move e)
+            fail err
+        }
+    }
+    let b_settle: u64 = sv_bind_pass(mut s, p_settle, mut trash) catch {
+        err => {
+            graphics.gpu.Gpu.discard_encoder(move e)
+            fail err
+        }
+    }
+    let pass = graphics.gpu.Gpu.begin_compute(move e) catch {
+        cause => fail err_from_gpu_detail(cause, "begin compute snow steps")
+    }
+    let outcome = try sv_steps_batch_body(mut pass, s, from, to, p_first, p_next, p_settle, b_first, b_next, b_settle, trash)
+    if outcome is .Err(err) {
+        sv_pass_abort(move pass)
+        fail err
+    }
+    let back = graphics.gpu.Gpu.end_compute(move pass) catch {
+        cause => fail err_from_gpu_detail(cause, "end compute snow steps")
+    }
+    move back
+}
+
+priv fn sv_encode_steps_coupled(
+    mut s: SnowSolver,
+    move enc: graphics.gpu.Encoder,
+    from: u32,
+    to: u32,
+    use_ext: bool,
+    _meta: LiquidCouplingMeta,
+    liq_pool: GpuBufPool,
+    liq_bufs: [graphics.gpu.Buffer],
+    _cfg: SnowLiquidCoupling,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.coupling.is_empty_linear() {
+        return move enc
+    }
+    let g = s.coupling.pop_linear() catch {
+        std.NotFound => return move enc
+    }
+    let bf = g.bind_step_first(s.buffers, s.particle_side, s.layout_side) catch {
+        e => {
+            s.coupling.push_linear(move g)
+            graphics.gpu.Gpu.discard_encoder(move enc)
+            fail e
+        }
+    }
+    trash.push(move bf)
+    let idx_first: u64 = trash.items.len_linear() - 1u64
+    let bn = g.bind_step_next(s.buffers, s.particle_side, s.layout_side) catch {
+        e => {
+            s.coupling.push_linear(move g)
+            graphics.gpu.Gpu.discard_encoder(move enc)
+            fail e
+        }
+    }
+    trash.push(move bn)
+    let idx_next: u64 = trash.items.len_linear() - 1u64
+    let bc = if use_ext {
+        g.bind_grid_couple_ext(s.buffers, s.layout_side, liq_bufs) catch {
+            e => {
+                s.coupling.push_linear(move g)
+                graphics.gpu.Gpu.discard_encoder(move enc)
+                fail e
+            }
+        }
+    } else {
+        g.bind_grid_couple_pool(s.buffers, s.layout_side, liq_pool) catch {
+            e => {
+                s.coupling.push_linear(move g)
+                graphics.gpu.Gpu.discard_encoder(move enc)
+                fail e
+            }
+        }
+    }
+    trash.push(move bc)
+    let idx_couple: u64 = trash.items.len_linear() - 1u64
+    let e = sv_enc_id(move enc)
+    let step_i: u32 = from
+    while step_i < to {
+        let dyn_off: u32 = sv_step_dyn_off(s, step_i) catch {
+            err => {
+                s.coupling.push_linear(move g)
+                graphics.gpu.Gpu.discard_encoder(move e)
+                fail err
+            }
+        }
+        if step_i == from {
+            e = gpu_pass_indirect_pool(move e, g.advance_coupled, trash.items.view_linear()[idx_first], .Some(dyn_off), s.buffers, SLOT_ARGS, 32u64) catch {
+                err => {
+                    s.coupling.push_linear(move g)
+                    fail err
+                }
+            }
+        } else {
+            e = gpu_pass_indirect_pool(move e, g.advance_coupled, trash.items.view_linear()[idx_next], .Some(dyn_off), s.buffers, SLOT_ARGS, 32u64) catch {
+                err => {
+                    s.coupling.push_linear(move g)
+                    fail err
+                }
+            }
+        }
+        e = s.record(move e, "grid.settle", DispatchAt.Args { row: 3u32 }, .Some(step_i), mut trash) catch {
+            err => {
+                s.coupling.push_linear(move g)
+                fail err
+            }
+        }
+        e = gpu_pass_indirect_pool(move e, g.liquid_to_snow_grid, trash.items.view_linear()[idx_couple], .None, s.buffers, SLOT_ARGS, 48u64) catch {
+            err => {
+                s.coupling.push_linear(move g)
+                fail err
+            }
+        }
+        step_i += 1u32
+    }
+    s.coupling.push_linear(move g)
+    move e
+}
+
+// ---------------------------------------------------------------------------
+// Sort / bin entry points
+// ---------------------------------------------------------------------------
+
+pub fn SnowSolver.sort_all(mut s: SnowSolver) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let trash = GpuBindTrash.new()
+    let dummy = GpuBufPool.new(0u64)
+    let empty = Vec.new_linear<graphics.gpu.Buffer>()
+    let res: Result<(), SnowError> = try {
+        let u: FrameUniform = s.uniform(s.frame + 1u32, 1.0f32)
+        s.write_sort_ubo(u)?
+        sv_prepare_deforming(mut s, std.num.max(s.frame, 1u32), s.frame.saturating_add(1u32))?
+        let poses: Vec<u32> = sv_pose_table(s, s.frame + 1u32, true)
+        sv_upload_poses(mut s, SLOT_POSES_NEXT, poses.view_of())?
+        sv_upload_materials(mut s)?
+        let done: bool = false
+        while !done {
+            sv_write_forget_rows(mut s)?
+            let e0 = sv_begin_encoder()?
+            let e1 = sv_encode_full_sort(mut s, move e0, 0u8, dummy, empty.view_linear(), mut trash)?
+            let c: Vec<u32> = sv_submit_read_counters(mut s, move e1)?
+            if sv_outgrown(mut s, c.view_of())? {
+            } else {
+                sv_absorb(mut s, c.view_of())?
+                done = true
+            }
+        }
+        s.sorted = true
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    trash.destroy()
+    dummy.destroy()
+    empty.drain_with { move b => graphics.gpu.Gpu.destroy_buffer(move b) }
+    match res {
+        .Ok { value: _ } => {}
+        .Err { error } => fail error
+    }
+}
+
+pub fn SnowSolver.sort_all_with_liquid_pool(mut s: SnowSolver, _meta: LiquidCouplingMeta, liq_pool: GpuBufPool, _cfg: SnowLiquidCoupling) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let trash = GpuBindTrash.new()
+    let empty = Vec.new_linear<graphics.gpu.Buffer>()
+    let res: Result<(), SnowError> = try {
+        let u: FrameUniform = s.uniform(s.frame + 1u32, 1.0f32)
+        s.write_sort_ubo(u)?
+        sv_prepare_deforming(mut s, std.num.max(s.frame, 1u32), s.frame.saturating_add(1u32))?
+        let poses: Vec<u32> = sv_pose_table(s, s.frame + 1u32, true)
+        sv_upload_poses(mut s, SLOT_POSES_NEXT, poses.view_of())?
+        sv_upload_materials(mut s)?
+        let done: bool = false
+        while !done {
+            sv_write_forget_rows(mut s)?
+            let e0 = sv_begin_encoder()?
+            let e1 = sv_encode_full_sort(mut s, move e0, 1u8, liq_pool, empty.view_linear(), mut trash)?
+            let c: Vec<u32> = sv_submit_read_counters(mut s, move e1)?
+            if sv_outgrown(mut s, c.view_of())? {
+            } else {
+                sv_absorb(mut s, c.view_of())?
+                done = true
+            }
+        }
+        s.sorted = true
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    trash.destroy()
+    empty.drain_with { move b => graphics.gpu.Gpu.destroy_buffer(move b) }
+    match res {
+        .Ok { value: _ } => {}
+        .Err { error } => fail error
+    }
+}
+
+pub fn SnowSolver.sort_all_with_liquid_ext(mut s: SnowSolver, _meta: LiquidCouplingMeta, liq_bufs: [graphics.gpu.Buffer], _cfg: SnowLiquidCoupling) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let trash = GpuBindTrash.new()
+    let dummy = GpuBufPool.new(0u64)
+    let res: Result<(), SnowError> = try {
+        let u: FrameUniform = s.uniform(s.frame + 1u32, 1.0f32)
+        s.write_sort_ubo(u)?
+        sv_prepare_deforming(mut s, std.num.max(s.frame, 1u32), s.frame.saturating_add(1u32))?
+        let poses: Vec<u32> = sv_pose_table(s, s.frame + 1u32, true)
+        sv_upload_poses(mut s, SLOT_POSES_NEXT, poses.view_of())?
+        sv_upload_materials(mut s)?
+        let done: bool = false
+        while !done {
+            sv_write_forget_rows(mut s)?
+            let e0 = sv_begin_encoder()?
+            let e1 = sv_encode_full_sort(mut s, move e0, 2u8, dummy, liq_bufs, mut trash)?
+            let c: Vec<u32> = sv_submit_read_counters(mut s, move e1)?
+            if sv_outgrown(mut s, c.view_of())? {
+            } else {
+                sv_absorb(mut s, c.view_of())?
+                done = true
+            }
+        }
+        s.sorted = true
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    trash.destroy()
+    dummy.destroy()
+    match res {
+        .Ok { value: _ } => {}
+        .Err { error } => fail error
+    }
+}
+
+pub fn SnowSolver.bin_only_for_mesh(mut s: SnowSolver) -> u32 needs { graphics.gpu.Gpu } fails { SnowError } {
+    let trash = GpuBindTrash.new()
+    let res: Result<u32, SnowError> = try {
+        let u: FrameUniform = s.uniform(s.frame + 1u32, 1.0f32)
+        u.carry[3] = std.f32.from_bits(2u32)
+        s.write_sort_ubo(u)?
+        sv_upload_materials(mut s)?
+        let result: u32 = 0u32
+        let done: bool = false
+        while !done {
+            sv_write_forget_rows(mut s)?
+            let e0 = sv_begin_encoder()?
+            let e = sv_fill_enc(mut s, move e0, SLOT_STIR)?
+            e = s.record(move e, "full.begin", DispatchAt.Once, .None, mut trash)?
+            e = s.record(move e, "full.forget", DispatchAt.Args { row: 10u32 }, .None, mut trash)?
+            e = s.record(move e, "full.claim", DispatchAt.Args { row: 0u32 }, .None, mut trash)?
+            e = s.record(move e, "full.plan", DispatchAt.Once, .None, mut trash)?
+            e = s.record(move e, "full.order", DispatchAt.Args { row: 7u32 }, .None, mut trash)?
+            e = s.record(move e, "full.zero_cells", DispatchAt.Args { row: 8u32 }, .None, mut trash)?
+            e = s.record(move e, "full.count", DispatchAt.Args { row: 0u32 }, .None, mut trash)?
+            e = s.record(move e, "full.scan_cells", DispatchAt.Args { row: 8u32 }, .None, mut trash)?
+            e = s.record(move e, "full.scan_chunks", DispatchAt.Args { row: 9u32 }, .None, mut trash)?
+            e = s.record(move e, "full.scan_top", DispatchAt.Once, .None, mut trash)?
+            e = s.record(move e, "full.scan_finish", DispatchAt.Args { row: 8u32 }, .None, mut trash)?
+            e = s.record(move e, "full.move_particles", DispatchAt.Args { row: 0u32 }, .None, mut trash)?
+            e = s.record(move e, "full.finish", DispatchAt.Once, .None, mut trash)?
+            s.particle_side = s.particle_side ^ 1u8
+            let c: Vec<u32> = sv_submit_read_counters(mut s, move e)?
+            if sv_outgrown(mut s, c.view_of())? {
+            } else {
+                s.particles = c[0]
+                s.gpu_blocks = c[4]
+                result = c[4]
+                done = true
+            }
+        }
+        Result.Ok { value: result }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    trash.destroy()
+    match res {
+        .Ok { value } => value
+        .Err { error } => fail error
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frame stepping
+// ---------------------------------------------------------------------------
+
+priv fn sv_step_frame_core(
+    mut s: SnowSolver,
+    coupled: bool,
+    use_ext: bool,
+    meta: LiquidCouplingMeta,
+    liq_pool: GpuBufPool,
+    liq_bufs: [graphics.gpu.Buffer],
+    cfg: SnowLiquidCoupling,
+    mut trash: GpuBindTrash,
+) -> SnowStats needs { graphics.gpu.Gpu } fails { SnowError } {
+    if coupled && !s.parked.is_empty() {
+        s.page_in_all()?
+    } else {
+        let _ = sv_sync_active_window(mut s, s.frame + 1u32)?
+    }
+    if !s.sorted {
+        s.sort_all()?
+    }
+    if !s.tile_mesh_cache.is_empty() && s.stats.active_blocks > 0u32 {
+        sv_invalidate_active_mesh_tiles(mut s)?
+    }
+    if s.stats.active == 0u32 && !coupled {
+        s.frame += 1u32
+        let steps: u32 = s.substeps()
+        if s.grid_capacity > 1024u32 {
+            sv_resize_grid(mut s, 256u32, false)?
+        }
+        let now: FrameUniform = s.uniform(s.frame, 1.0f32)
+        s.write_now_ubo(now)?
+        if s.air_active {
+            sv_upload_materials(mut s)?
+            sv_prepare_deforming(mut s, s.frame, s.frame.saturating_add(1u32))?
+            if !s.deforming.is_empty_linear() {
+                let e0 = sv_begin_encoder()?
+                let e1 = sv_encode_deform_sdf(mut s, move e0, mut trash)?
+                let _ = gpu_submit_wait(move e1)?
+            }
+            let poses: Vec<u32> = sv_pose_table(s, s.frame, false)
+            sv_upload_poses(mut s, SLOT_POSES, poses.view_of())?
+        }
+        if s.config.collider_speed(s.frame + 1u32) > 0.0f32 || !s.config.active_tiles {
+            s.sort_all()?
+        }
+        let p: u8 = s.particle_side
+        if !s.feedback.is_empty_linear()
+            && s.sorted
+            && s.config.collider_speed(s.frame) > 0.0f32
+            && s.buffers.has(SLOT_FULL_PAGES)
+            && s.buffers.has(SLOT_CELLS)
+            && s.buffers.has(SLOT_NOW)
+            && s.buffers.has(SLOT_COUNTERS)
+            && s.buffers.has(SLOT_MATERIALS)
+            && s.buffers.has(slot_place(p))
+            && s.buffers.has(slot_strain_b(p)) {
+            let has_ws: bool = !s.coupling.is_empty_linear()
+            sv_prepare_feedback(mut s, s.frame, has_ws)?
+            let e0 = sv_begin_encoder()?
+            let e1 = sv_encode_contact_feedback(mut s, move e0, mut trash)?
+            let _ = gpu_submit_wait(move e1)?
+        }
+        if s.config.measure_contact {
+            let ci: u64 = 0u64
+            while ci < s.contact.len() {
+                s.contact[ci] = ContactLoad.default()
+                ci += 1u64
+            }
+        }
+        s.stats.frame = s.frame
+        s.stats.substeps = steps
+        s.stats.sorts = 0u32
+        s.stats.grid_blocks = 0u32
+        s.stats.limited = 0u32
+        s.stats.timings.clear()
+        sv_evict_sleeping_tiles(mut s)?
+        s.refresh_stats_memory()
+        return s.stats.clone()
+    }
+
+    let page_limit_u64: u64 = s.page_count()?
+    let page_limit: u32 = std.num.min(page_limit_u64, std.u32.MAX.to_u64()).to_u32()
+    let halo: u64 = std.num.max(s.active_halo.to_u64(), s.stats.active_blocks.to_u64())
+    let want_u64: u64 = std.num.min(halo * 2u64 + s.stats.grid_blocks.to_u64() / 2u64 + 1024u64, page_limit_u64)
+    let want: u32 = want_u64.to_u32()
+    if want > s.grid_capacity {
+        let grown: u32 = std.num.min(want.saturating_add(want / 4u32), page_limit)
+        sv_resize_grid(mut s, grown, true)?
+    } else if s.grid_capacity > want.saturating_mul(2u32)
+        && s.grid_capacity > 1024u32
+        && s.stats.grid_blocks <= want {
+        sv_resize_grid(mut s, want, s.stats.grid_blocks > 0u32)?
+    }
+    if s.gpu_blocks + s.gpu_blocks / 2u32 > s.full_capacity {
+        let nf: u32 = s.gpu_blocks.saturating_mul(2u32).saturating_add(256u32)
+        s.grow_full(nf)?
+    }
+    s.frame += 1u32
+    let steps: u32 = s.substeps()
+    let dt: f32 = s.dt()
+    let g: f32 = v3_len(s.config.gravity)
+    let fastest: f32 = std.f32.max(
+        s.max_speed * 1.25f32 + 0.3f32 + g / s.config.fps,
+        s.config.collider_speed(s.frame) * 1.25f32,
+    )
+    let per_step: f32 = fastest * dt / s.config.cell
+    let raw_every: u32 = std.num.max((0.85f32 / per_step).to_u32(), 1u32)
+    let plan: SortBatchPlan = sort_batch_plan(steps, raw_every)
+    let every: u32 = plan.every
+    let drift: f32 = std.f32.clamp(per_step * every.to_f32() * 1.1f32, 0.2f32, 0.98f32)
+    let cur_u: FrameUniform = s.uniform(s.frame, drift)
+    s.write_now_ubo(cur_u)?
+    let next_u: FrameUniform = s.uniform(s.frame + 1u32, 1.0f32)
+    s.write_sort_ubo(next_u)?
+    sv_upload_materials(mut s)?
+    sv_prepare_deforming(mut s, s.frame, s.frame.saturating_add(1u32))?
+    let has_ws: bool = !s.coupling.is_empty_linear()
+    if !s.feedback.is_empty_linear() {
+        sv_prepare_feedback(mut s, s.frame, has_ws)?
+    }
+    let poses0: Vec<u32> = sv_pose_table(s, s.frame, false)
+    sv_upload_poses(mut s, SLOT_POSES, poses0.view_of())?
+    let poses1: Vec<u32> = sv_pose_table(s, s.frame + 1u32, true)
+    sv_upload_poses(mut s, SLOT_POSES_NEXT, poses1.view_of())?
+    sv_write_substeps(mut s, cur_u, steps, every)?
+    sv_write_forget_rows(mut s)?
+    let zeros5: Vec<u32> = Vec.filled(5u64, 0u32)
+    s.buffers.write_words(SLOT_COUNTERS, 36u64, zeros5.view_of())?
+    if s.clock.is_enabled() {
+        s.clock.begin()
+    }
+    let e0 = sv_begin_encoder()?
+    let e1 = sv_fill_enc(mut s, move e0, SLOT_LOAD)?
+    let e2 = sv_encode_deform_sdf(mut s, move e1, mut trash)?
+    let e = sv_enc_id(move e2)
+    if coupled {
+        e = sv_coupled_liquid_to_particles(mut s, move e, use_ext, meta, liq_pool, liq_bufs, cfg, mut trash)?
+    }
+    let done: u32 = 0u32
+    let bi: u64 = 0u64
+    while bi < plan.batches.len() {
+        let batch: (u32, u32) = plan.batches[bi]
+        let step: u32 = batch.0
+        let end: u32 = batch.1
+        e = sv_encode_layout(mut s, move e, step, liq_pool, liq_bufs, mut trash)?
+        done += 1u32
+        if coupled {
+            e = sv_encode_steps_coupled(mut s, move e, step, end, use_ext, meta, liq_pool, liq_bufs, cfg, mut trash)?
+        } else {
+            e = sv_encode_steps(mut s, move e, step, end, mut trash)?
+        }
+        if plan.batches.len() > 1u64 && steps >= 128u32 && bi + 1u64 < plan.batches.len() {
+            let _ = gpu_submit_wait(move e)?
+            trash.clear()
+            e = sv_begin_encoder()?
+        }
+        bi += 1u64
+    }
+    if plan.trailing_layout_flip {
+        e = sv_encode_layout(mut s, move e, steps - 1u32, liq_pool, liq_bufs, mut trash)?
+        done += 1u32
+        e = s.record(move e, "step.observe_first", DispatchAt.Args { row: 2u32 }, .Some(steps - 1u32), mut trash)?
+        s.layout_side = s.layout_side ^ 1u8
+    } else {
+        e = s.record(move e, "step.observe", DispatchAt.Args { row: 2u32 }, .Some(steps - 1u32), mut trash)?
+    }
+    e = sv_encode_full_sort(mut s, move e, 0u8, liq_pool, liq_bufs, mut trash)?
+    if coupled && cfg.stain_wicking > 0.0f32 {
+        e = sv_coupled_wick_stain(mut s, move e, mut trash)?
+        let p: u8 = s.particle_side
+        if !s.coupling.is_empty_linear() && s.particles > 0u32 {
+            let len: u64 = s.particles.to_u64() * 16u64
+            e = sv_copy_enc(mut s, move e, slot_wet_stain(p ^ 1u8), 0u64, slot_wet_stain(p), 0u64, len)?
+        }
+    }
+    e = sv_encode_contact_feedback(mut s, move e, mut trash)?
+    if s.clock.is_enabled() {
+        s.clock.resolve(mut e) catch {
+            err => {
+                graphics.gpu.Gpu.discard_encoder(move e)
+                fail err
+            }
+        }
+    }
+    let c: Vec<u32> = sv_submit_read_counters(mut s, move e)?
+    s.grid_dt = dt
+    if sv_outgrown(mut s, c.view_of())? {
+        s.sort_all()?
+        if !s.feedback.is_empty_linear() {
+            let fe0 = sv_begin_encoder()?
+            let fe1 = sv_encode_contact_feedback(mut s, move fe0, mut trash)?
+            let _ = gpu_submit_wait(move fe1)?
+        }
+    } else {
+        sv_absorb(mut s, c.view_of())?
+    }
+    let timings: Vec<(str, f64)> = if s.clock.is_enabled() {
+        s.clock.read()?
+    } else {
+        Vec.new<(str, f64)>()
+    }
+    s.stats.frame = s.frame
+    s.stats.substeps = steps
+    s.stats.sorts = done
+    s.stats.grid_blocks = c[3]
+    s.stats.limited = c[9] + c[12] + c[13]
+    s.stats.timings = timings
+    if s.config.measure_contact {
+        sv_read_contact(mut s)?
+    }
+    if !s.tile_mesh_cache.is_empty() && s.stats.active_blocks > 0u32 {
+        sv_invalidate_active_mesh_tiles(mut s)?
+    }
+    if !coupled {
+        sv_evict_sleeping_tiles(mut s)?
+    }
+    s.refresh_stats_memory()
+    s.stats.clone()
+}
+
+pub fn SnowSolver.step_frame(mut s: SnowSolver) -> SnowStats needs { graphics.gpu.Gpu } fails { SnowError } {
+    let trash = GpuBindTrash.new()
+    let dummy = GpuBufPool.new(0u64)
+    let empty = Vec.new_linear<graphics.gpu.Buffer>()
+    let res: Result<SnowStats, SnowError> = try {
+        let stats: SnowStats = sv_step_frame_core(mut s, false, false, LiquidCouplingMeta.default(), dummy, empty.view_linear(), SnowLiquidCoupling.default(), mut trash)?
+        Result.Ok { value: stats }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    trash.destroy()
+    dummy.destroy()
+    empty.drain_with { move b => graphics.gpu.Gpu.destroy_buffer(move b) }
+    match res {
+        .Ok { value } => value
+        .Err { error } => fail error
+    }
+}
+
+pub fn SnowSolver.step_frame_internal_pool(mut s: SnowSolver, meta: LiquidCouplingMeta, liq_pool: GpuBufPool, cfg: SnowLiquidCoupling) -> SnowStats needs { graphics.gpu.Gpu } fails { SnowError } {
+    let trash = GpuBindTrash.new()
+    let empty = Vec.new_linear<graphics.gpu.Buffer>()
+    let res: Result<SnowStats, SnowError> = try {
+        let stats: SnowStats = sv_step_frame_core(mut s, true, false, meta, liq_pool, empty.view_linear(), cfg, mut trash)?
+        Result.Ok { value: stats }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    trash.destroy()
+    empty.drain_with { move b => graphics.gpu.Gpu.destroy_buffer(move b) }
+    match res {
+        .Ok { value } => value
+        .Err { error } => fail error
+    }
+}
+
+pub fn SnowSolver.step_frame_internal_ext(mut s: SnowSolver, meta: LiquidCouplingMeta, liq_bufs: [graphics.gpu.Buffer], cfg: SnowLiquidCoupling) -> SnowStats needs { graphics.gpu.Gpu } fails { SnowError } {
+    let trash = GpuBindTrash.new()
+    let dummy = GpuBufPool.new(0u64)
+    let res: Result<SnowStats, SnowError> = try {
+        let stats: SnowStats = sv_step_frame_core(mut s, true, true, meta, dummy, liq_bufs, cfg, mut trash)?
+        Result.Ok { value: stats }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    trash.destroy()
+    dummy.destroy()
+    match res {
+        .Ok { value } => value
+        .Err { error } => fail error
+    }
+}
+
+pub fn SnowSolver.destroy(move s: SnowSolver) needs { graphics.gpu.Gpu } {
+    let SnowSolver {
+        config: _,
+        pages: _,
+        origin: _,
+        passes,
+        pass_index: _,
+        buffers,
+        ubo_stride: _,
+        last_now_frame: _,
+        last_sort_frame: _,
+        coupling,
+        deforming,
+        feedback,
+        clock,
+        particle_side: _,
+        layout_side: _,
+        particles: _,
+        particle_capacity: _,
+        gpu_blocks: _,
+        active_halo: _,
+        grid_capacity: _,
+        full_capacity: _,
+        frame: _,
+        sorted: _,
+        max_speed: _,
+        densest: _,
+        grid_dt: _,
+        stats: _,
+        contact: _,
+        mesh_capacity: _,
+        refine,
+        brick_mesh_cache: _,
+        staging,
+        added_total: _,
+        parked: _,
+        parked_particles: _,
+        parked_blocks: _,
+        parked_densest: _,
+        pending_awake_tiles: _,
+        tile_mesh_cache: _,
+        paging_allowed: _,
+        air_active: _,
+        peak_vram_bytes: _,
+    } = move s
+    passes.drain_with { move p =>
+        let SolverPass { name: _, kernel, binds: _, substep: _ } = move p
+        kernel.destroy()
+    }
+    buffers.destroy()
+    staging.destroy()
+    clock.destroy()
+    coupling.drain_with { move c =>
+        c.destroy()
+    }
+    deforming.drain_with { move d =>
+        d.destroy()
+    }
+    feedback.drain_with { move f =>
+        f.destroy()
+    }
+    refine.drain_with { move r =>
+        r.destroy()
+    }
+}
+
+
+
+
+
+
+

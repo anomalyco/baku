@@ -1,0 +1,1115 @@
+namespace ba_snow_gpu
+
+// Shared shader-builder foundation for the snow GPU kernels. All values are
+// recorded into the active graphics.shaders ComputeRecord and mirror
+// crates/ba-snow-gpu/shaders/common.wgsl and the WGSL helper functions bit for
+// bit.
+//
+// Binding slot contract (group 0 / group 3 physical bindings 1..30):
+//   RO 1..7   -> StructBuffer<U32Word>(b - 1)   (bit-exact u32 words)
+//   RO 8..15  -> load_raw_u32(b - 8)
+//   RW 16..23 -> RWStructBuffer<U32Word>(b - 16)
+//   RW 24..30 -> rw_buffer_u32(b - 24) (also rw_atom_u / rw_atom_i)
+//
+// Remember: Bool.select(cond, yes, no) takes yes FIRST (the opposite of WGSL
+// select(no, yes, cond)); the k_sel_* / k_* wrappers keep that explicit.
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+pub const K_FX: f32 = 262144.0f32
+pub const K_HALF_CELL: u32 = 131072u32
+pub const K_BLOCK_SHIFT: u32 = 20u32
+pub const K_NONE: u32 = 0xffffffffu32
+pub const K_DEAD: u32 = 0xffffffffu32
+pub const K_FRESH: u32 = 67108864u32
+pub const K_FROZEN: u32 = 134217728u32
+pub const K_MASS_FX: f32 = 524288.0f32
+pub const K_MOMENTUM_FX: f32 = 4194304.0f32
+pub const K_ROW: u32 = 65535u32
+pub const K_UNBOUNDED_ITERS: u32 = 0xffffffffu32
+
+pub const SOLVER_UBO_WORDS: u32 = 40u32
+pub const AIR_UBO_WORDS: u32 = 76u32
+pub const WIND_UBO_WORDS: u32 = 48u32
+pub const REFINE_UBO_WORDS: u32 = 12u32
+pub const SDF_UBO_WORDS: u32 = 16u32
+pub const CONTACT_UBO_WORDS: u32 = 36u32
+pub const COUPLE_UBO_WORDS: u32 = 76u32
+
+pub const CAP_FULL_KEYS: u32 = 32u32
+pub const CAP_CELLS: u32 = 33u32
+pub const CAP_CELL_CHUNKS: u32 = 34u32
+pub const CAP_BRICK_KEYS: u32 = 35u32
+pub const CAP_VERTICES: u32 = 36u32
+pub const CAP_TRIANGLES: u32 = 37u32
+pub const CAP_PLACE: u32 = 38u32
+
+pub const CCAP_PORE_OUT: u32 = 72u32
+pub const CCAP_LIQ_PARTICLES: u32 = 73u32
+pub const CCAP_FULL_KEYS: u32 = 74u32
+pub const CCAP_DEAD_SLOTS: u32 = 75u32
+
+pub const AIR_CAP_PLACE: u32 = 72u32
+
+// ---------------------------------------------------------------------------
+// Literal, vector, parameter, and dispatch-index helpers
+// ---------------------------------------------------------------------------
+
+pub fn kf(v: f32) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    graphics.shaders.f(v)
+}
+
+pub fn ku(v: u32) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    graphics.shaders.u(v)
+}
+
+pub fn ki(v: i32) -> graphics.shaders.Int needs { graphics.shaders.Build } {
+    graphics.shaders.i(v)
+}
+
+pub fn kb(v: bool) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    graphics.shaders.b(v)
+}
+
+pub fn kv2(x: graphics.shaders.Scalar, y: graphics.shaders.Scalar) -> graphics.shaders.Vec2 needs { graphics.shaders.Build } {
+    graphics.shaders.vec2(x, y)
+}
+
+pub fn kv3(x: graphics.shaders.Scalar, y: graphics.shaders.Scalar, z: graphics.shaders.Scalar) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    graphics.shaders.vec(x, y, z)
+}
+
+pub fn kv4(x: graphics.shaders.Scalar, y: graphics.shaders.Scalar, z: graphics.shaders.Scalar, w: graphics.shaders.Scalar) -> graphics.shaders.Vec4 needs { graphics.shaders.Build } {
+    graphics.shaders.vec4(x, y, z, w)
+}
+
+pub fn kv3s(v: graphics.shaders.Scalar) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    graphics.shaders.vec(v, v, v)
+}
+
+pub fn kv4s(v: graphics.shaders.Scalar) -> graphics.shaders.Vec4 needs { graphics.shaders.Build } {
+    graphics.shaders.vec4(v, v, v, v)
+}
+
+pub fn ku2(x: graphics.shaders.Uint, y: graphics.shaders.Uint) -> graphics.shaders.UVec2 needs { graphics.shaders.Build } {
+    graphics.shaders.uvec2(x, y)
+}
+
+pub fn ku3(x: graphics.shaders.Uint, y: graphics.shaders.Uint, z: graphics.shaders.Uint) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    graphics.shaders.uvec3(x, y, z)
+}
+
+pub fn ku4(x: graphics.shaders.Uint, y: graphics.shaders.Uint, z: graphics.shaders.Uint, w: graphics.shaders.Uint) -> graphics.shaders.UVec4 needs { graphics.shaders.Build } {
+    graphics.shaders.uvec4(x, y, z, w)
+}
+
+pub fn ki2(x: graphics.shaders.Int, y: graphics.shaders.Int) -> graphics.shaders.IVec2 needs { graphics.shaders.Build } {
+    graphics.shaders.ivec2(x, y)
+}
+
+pub fn ki3(x: graphics.shaders.Int, y: graphics.shaders.Int, z: graphics.shaders.Int) -> graphics.shaders.IVec3 needs { graphics.shaders.Build } {
+    graphics.shaders.ivec3(x, y, z)
+}
+
+pub fn ki4(x: graphics.shaders.Int, y: graphics.shaders.Int, z: graphics.shaders.Int, w: graphics.shaders.Int) -> graphics.shaders.IVec4 needs { graphics.shaders.Build } {
+    graphics.shaders.ivec4(x, y, z, w)
+}
+
+pub fn u_param(k: u32) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    graphics.shaders.u_input(k)
+}
+
+pub fn f_param(k: u32) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    graphics.shaders.u_input(k).as_f32()
+}
+
+pub fn i_param(k: u32) -> graphics.shaders.Int needs { graphics.shaders.Build } {
+    graphics.shaders.u_input(k).to_int()
+}
+
+pub fn u3_param(base: u32) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    ku3(u_param(base), u_param(base + 1u32), u_param(base + 2u32))
+}
+
+pub fn u4_param(base: u32) -> graphics.shaders.UVec4 needs { graphics.shaders.Build } {
+    ku4(u_param(base), u_param(base + 1u32), u_param(base + 2u32), u_param(base + 3u32))
+}
+
+pub fn f3_param(base: u32) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    kv3(f_param(base), f_param(base + 1u32), f_param(base + 2u32))
+}
+
+pub fn f4_param(base: u32) -> graphics.shaders.Vec4 needs { graphics.shaders.Build } {
+    kv4(f_param(base), f_param(base + 1u32), f_param(base + 2u32), f_param(base + 3u32))
+}
+
+pub fn k_group_idx() -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    let wg = graphics.shaders.group_id()
+    wg.x.add(wg.y.mul(ku(K_ROW)))
+}
+
+pub fn k_flat_id(wg_size: u32) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    k_group_idx().mul(ku(wg_size)).add(graphics.shaders.local_index())
+}
+
+pub fn k_ceil_div_u(n: graphics.shaders.Uint, size: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let extra = n.rem(size).eq(ku(0u32)).select_uint(ku(0u32), ku(1u32))
+    n.div(size).add(extra)
+}
+
+pub fn k_rows_u4(n: graphics.shaders.Uint) -> graphics.shaders.UVec4 needs { graphics.shaders.Build } {
+    ku4(n.min(ku(K_ROW)), k_ceil_div_u(n, ku(K_ROW)), ku(1u32), ku(0u32))
+}
+
+pub fn k_groups_u4(n: graphics.shaders.Uint, size: u32) -> graphics.shaders.UVec4 needs { graphics.shaders.Build } {
+    k_rows_u4(k_ceil_div_u(n, ku(size)))
+}
+
+// ---------------------------------------------------------------------------
+// Bit-exact unified buffer handles
+// ---------------------------------------------------------------------------
+
+pub fn kc_u32_word_layout() -> graphics.shaders.StructLayout {
+    graphics.shaders.StructLayout.build("U32Word", .Std430, [graphics.shaders.FieldSpec { name: "v", ty: .U32 }])
+}
+
+@derive(Copy)
+pub struct RoBuf {
+    pub binding: u32
+    pub sb: Option<graphics.shaders.StructBuffer>
+}
+
+@derive(Copy)
+pub struct RwBuf {
+    pub binding: u32
+    pub sb: Option<graphics.shaders.RWStructBuffer>
+}
+
+pub fn ro_buf(binding: u32) -> RoBuf needs { graphics.shaders.ComputeBuild } {
+    if binding >= 1u32 && binding <= 7u32 {
+        return RoBuf {
+            binding: binding,
+            sb: .Some(graphics.shaders.struct_buffer(binding - 1u32, kc_u32_word_layout())),
+        }
+    }
+    RoBuf { binding: binding, sb: .None }
+}
+
+pub fn rw_buf(binding: u32) -> RwBuf needs { graphics.shaders.ComputeBuild } {
+    if binding >= 16u32 && binding <= 23u32 {
+        return RwBuf {
+            binding: binding,
+            sb: .Some(graphics.shaders.rw_struct_buffer(binding - 16u32, kc_u32_word_layout())),
+        }
+    }
+    RwBuf { binding: binding, sb: .None }
+}
+
+pub fn rw_atom_u(binding: u32) -> graphics.shaders.RWBufferU32 {
+    graphics.shaders.rw_buffer_u32(binding - 24u32)
+}
+
+pub fn rw_atom_i(binding: u32) -> graphics.shaders.RWBufferI32 {
+    graphics.shaders.rw_buffer_i32(binding - 24u32)
+}
+
+priv fn kc_ro_u32(b: RoBuf, word: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    if b.sb is .Some(sb) {
+        return graphics.shaders.StructBuffer.load_u32(sb, word, "v")
+    }
+    graphics.shaders.load_raw_u32(b.binding - 8u32, word)
+}
+
+pub fn RoBuf.u(b: RoBuf, word: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    kc_ro_u32(b, word)
+}
+
+pub fn RoBuf.i(b: RoBuf, word: graphics.shaders.Uint) -> graphics.shaders.Int needs { graphics.shaders.ComputeBuild } {
+    kc_ro_u32(b, word).to_int()
+}
+
+pub fn RoBuf.f(b: RoBuf, word: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    kc_ro_u32(b, word).as_f32()
+}
+
+pub fn RoBuf.u2(b: RoBuf, word: graphics.shaders.Uint) -> graphics.shaders.UVec2 needs { graphics.shaders.ComputeBuild } {
+    ku2(kc_ro_u32(b, word), kc_ro_u32(b, word.add(ku(1u32))))
+}
+
+pub fn RoBuf.u3(b: RoBuf, word: graphics.shaders.Uint) -> graphics.shaders.UVec3 needs { graphics.shaders.ComputeBuild } {
+    ku3(
+        kc_ro_u32(b, word),
+        kc_ro_u32(b, word.add(ku(1u32))),
+        kc_ro_u32(b, word.add(ku(2u32))),
+    )
+}
+
+pub fn RoBuf.u4(b: RoBuf, word: graphics.shaders.Uint) -> graphics.shaders.UVec4 needs { graphics.shaders.ComputeBuild } {
+    ku4(
+        kc_ro_u32(b, word),
+        kc_ro_u32(b, word.add(ku(1u32))),
+        kc_ro_u32(b, word.add(ku(2u32))),
+        kc_ro_u32(b, word.add(ku(3u32))),
+    )
+}
+
+pub fn RoBuf.f2(b: RoBuf, word: graphics.shaders.Uint) -> graphics.shaders.Vec2 needs { graphics.shaders.ComputeBuild } {
+    kv2(kc_ro_u32(b, word).as_f32(), kc_ro_u32(b, word.add(ku(1u32))).as_f32())
+}
+
+pub fn RoBuf.f3(b: RoBuf, word: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    kv3(
+        kc_ro_u32(b, word).as_f32(),
+        kc_ro_u32(b, word.add(ku(1u32))).as_f32(),
+        kc_ro_u32(b, word.add(ku(2u32))).as_f32(),
+    )
+}
+
+pub fn RoBuf.f4(b: RoBuf, word: graphics.shaders.Uint) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    kv4(
+        kc_ro_u32(b, word).as_f32(),
+        kc_ro_u32(b, word.add(ku(1u32))).as_f32(),
+        kc_ro_u32(b, word.add(ku(2u32))).as_f32(),
+        kc_ro_u32(b, word.add(ku(3u32))).as_f32(),
+    )
+}
+
+pub fn RoBuf.u2_at(b: RoBuf, elem: graphics.shaders.Uint) -> graphics.shaders.UVec2 needs { graphics.shaders.ComputeBuild } {
+    b.u2(elem.mul(ku(2u32)))
+}
+
+pub fn RoBuf.u4_at(b: RoBuf, elem: graphics.shaders.Uint) -> graphics.shaders.UVec4 needs { graphics.shaders.ComputeBuild } {
+    b.u4(elem.mul(ku(4u32)))
+}
+
+pub fn RoBuf.f2_at(b: RoBuf, elem: graphics.shaders.Uint) -> graphics.shaders.Vec2 needs { graphics.shaders.ComputeBuild } {
+    b.f2(elem.mul(ku(2u32)))
+}
+
+pub fn RoBuf.f4_at(b: RoBuf, elem: graphics.shaders.Uint) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    b.f4(elem.mul(ku(4u32)))
+}
+
+priv fn kc_rw_load_u32(b: RwBuf, word: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    if b.sb is .Some(sb) {
+        return graphics.shaders.RWStructBuffer.load_u32(sb, word, "v")
+    }
+    let buf = graphics.shaders.rw_buffer_u32(b.binding - 24u32)
+    buf.load(word)
+}
+
+priv fn kc_rw_store_u32(b: RwBuf, word: graphics.shaders.Uint, value: graphics.shaders.Uint) needs { graphics.shaders.ComputeBuild } {
+    if b.sb is .Some(sb) {
+        graphics.shaders.RWStructBuffer.store_u32(sb, word, "v", value)
+        return
+    }
+    let buf = graphics.shaders.rw_buffer_u32(b.binding - 24u32)
+    buf.store(word, value)
+}
+
+priv fn kc_rw_store_u32_if(b: RwBuf, cond: graphics.shaders.Bool, word: graphics.shaders.Uint, value: graphics.shaders.Uint) needs { graphics.shaders.ComputeBuild } {
+    if b.sb is .Some(sb) {
+        graphics.shaders.RWStructBuffer.store_u32_if(sb, cond, word, "v", value)
+        return
+    }
+    let buf = graphics.shaders.rw_buffer_u32(b.binding - 24u32)
+    buf.store_if(cond, word, value)
+}
+
+pub fn RwBuf.u(b: RwBuf, word: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    kc_rw_load_u32(b, word)
+}
+
+pub fn RwBuf.i(b: RwBuf, word: graphics.shaders.Uint) -> graphics.shaders.Int needs { graphics.shaders.ComputeBuild } {
+    kc_rw_load_u32(b, word).to_int()
+}
+
+pub fn RwBuf.f(b: RwBuf, word: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    kc_rw_load_u32(b, word).as_f32()
+}
+
+pub fn RwBuf.u2(b: RwBuf, word: graphics.shaders.Uint) -> graphics.shaders.UVec2 needs { graphics.shaders.ComputeBuild } {
+    ku2(kc_rw_load_u32(b, word), kc_rw_load_u32(b, word.add(ku(1u32))))
+}
+
+pub fn RwBuf.u3(b: RwBuf, word: graphics.shaders.Uint) -> graphics.shaders.UVec3 needs { graphics.shaders.ComputeBuild } {
+    ku3(
+        kc_rw_load_u32(b, word),
+        kc_rw_load_u32(b, word.add(ku(1u32))),
+        kc_rw_load_u32(b, word.add(ku(2u32))),
+    )
+}
+
+pub fn RwBuf.u4(b: RwBuf, word: graphics.shaders.Uint) -> graphics.shaders.UVec4 needs { graphics.shaders.ComputeBuild } {
+    ku4(
+        kc_rw_load_u32(b, word),
+        kc_rw_load_u32(b, word.add(ku(1u32))),
+        kc_rw_load_u32(b, word.add(ku(2u32))),
+        kc_rw_load_u32(b, word.add(ku(3u32))),
+    )
+}
+
+pub fn RwBuf.f2(b: RwBuf, word: graphics.shaders.Uint) -> graphics.shaders.Vec2 needs { graphics.shaders.ComputeBuild } {
+    kv2(kc_rw_load_u32(b, word).as_f32(), kc_rw_load_u32(b, word.add(ku(1u32))).as_f32())
+}
+
+pub fn RwBuf.f3(b: RwBuf, word: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    kv3(
+        kc_rw_load_u32(b, word).as_f32(),
+        kc_rw_load_u32(b, word.add(ku(1u32))).as_f32(),
+        kc_rw_load_u32(b, word.add(ku(2u32))).as_f32(),
+    )
+}
+
+pub fn RwBuf.f4(b: RwBuf, word: graphics.shaders.Uint) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    kv4(
+        kc_rw_load_u32(b, word).as_f32(),
+        kc_rw_load_u32(b, word.add(ku(1u32))).as_f32(),
+        kc_rw_load_u32(b, word.add(ku(2u32))).as_f32(),
+        kc_rw_load_u32(b, word.add(ku(3u32))).as_f32(),
+    )
+}
+
+pub fn RwBuf.u2_at(b: RwBuf, elem: graphics.shaders.Uint) -> graphics.shaders.UVec2 needs { graphics.shaders.ComputeBuild } {
+    b.u2(elem.mul(ku(2u32)))
+}
+
+pub fn RwBuf.u4_at(b: RwBuf, elem: graphics.shaders.Uint) -> graphics.shaders.UVec4 needs { graphics.shaders.ComputeBuild } {
+    b.u4(elem.mul(ku(4u32)))
+}
+
+pub fn RwBuf.f2_at(b: RwBuf, elem: graphics.shaders.Uint) -> graphics.shaders.Vec2 needs { graphics.shaders.ComputeBuild } {
+    b.f2(elem.mul(ku(2u32)))
+}
+
+pub fn RwBuf.f4_at(b: RwBuf, elem: graphics.shaders.Uint) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    b.f4(elem.mul(ku(4u32)))
+}
+
+pub fn RwBuf.set_u(b: RwBuf, word: graphics.shaders.Uint, value: graphics.shaders.Uint) needs { graphics.shaders.ComputeBuild } {
+    kc_rw_store_u32(b, word, value)
+}
+
+pub fn RwBuf.set_i(b: RwBuf, word: graphics.shaders.Uint, value: graphics.shaders.Int) needs { graphics.shaders.ComputeBuild } {
+    kc_rw_store_u32(b, word, value.to_uint())
+}
+
+pub fn RwBuf.set_f(b: RwBuf, word: graphics.shaders.Uint, value: graphics.shaders.Scalar) needs { graphics.shaders.ComputeBuild } {
+    kc_rw_store_u32(b, word, value.as_uint())
+}
+
+pub fn RwBuf.set_u2(b: RwBuf, word: graphics.shaders.Uint, value: graphics.shaders.UVec2) needs { graphics.shaders.ComputeBuild } {
+    kc_rw_store_u32(b, word, value.x)
+    kc_rw_store_u32(b, word.add(ku(1u32)), value.y)
+}
+
+pub fn RwBuf.set_u3(b: RwBuf, word: graphics.shaders.Uint, value: graphics.shaders.UVec3) needs { graphics.shaders.ComputeBuild } {
+    kc_rw_store_u32(b, word, value.x)
+    kc_rw_store_u32(b, word.add(ku(1u32)), value.y)
+    kc_rw_store_u32(b, word.add(ku(2u32)), value.z)
+}
+
+pub fn RwBuf.set_u4(b: RwBuf, word: graphics.shaders.Uint, value: graphics.shaders.UVec4) needs { graphics.shaders.ComputeBuild } {
+    kc_rw_store_u32(b, word, value.x)
+    kc_rw_store_u32(b, word.add(ku(1u32)), value.y)
+    kc_rw_store_u32(b, word.add(ku(2u32)), value.z)
+    kc_rw_store_u32(b, word.add(ku(3u32)), value.w)
+}
+
+pub fn RwBuf.set_f2(b: RwBuf, word: graphics.shaders.Uint, value: graphics.shaders.Vec2) needs { graphics.shaders.ComputeBuild } {
+    kc_rw_store_u32(b, word, value.x.as_uint())
+    kc_rw_store_u32(b, word.add(ku(1u32)), value.y.as_uint())
+}
+
+pub fn RwBuf.set_f3(b: RwBuf, word: graphics.shaders.Uint, value: graphics.shaders.Vec3) needs { graphics.shaders.ComputeBuild } {
+    kc_rw_store_u32(b, word, value.x.as_uint())
+    kc_rw_store_u32(b, word.add(ku(1u32)), value.y.as_uint())
+    kc_rw_store_u32(b, word.add(ku(2u32)), value.z.as_uint())
+}
+
+pub fn RwBuf.set_f4(b: RwBuf, word: graphics.shaders.Uint, value: graphics.shaders.Vec4) needs { graphics.shaders.ComputeBuild } {
+    kc_rw_store_u32(b, word, value.x.as_uint())
+    kc_rw_store_u32(b, word.add(ku(1u32)), value.y.as_uint())
+    kc_rw_store_u32(b, word.add(ku(2u32)), value.z.as_uint())
+    kc_rw_store_u32(b, word.add(ku(3u32)), value.w.as_uint())
+}
+
+pub fn RwBuf.set_u2_at(b: RwBuf, elem: graphics.shaders.Uint, value: graphics.shaders.UVec2) needs { graphics.shaders.ComputeBuild } {
+    b.set_u2(elem.mul(ku(2u32)), value)
+}
+
+pub fn RwBuf.set_u4_at(b: RwBuf, elem: graphics.shaders.Uint, value: graphics.shaders.UVec4) needs { graphics.shaders.ComputeBuild } {
+    b.set_u4(elem.mul(ku(4u32)), value)
+}
+
+pub fn RwBuf.set_f2_at(b: RwBuf, elem: graphics.shaders.Uint, value: graphics.shaders.Vec2) needs { graphics.shaders.ComputeBuild } {
+    b.set_f2(elem.mul(ku(2u32)), value)
+}
+
+pub fn RwBuf.set_f4_at(b: RwBuf, elem: graphics.shaders.Uint, value: graphics.shaders.Vec4) needs { graphics.shaders.ComputeBuild } {
+    b.set_f4(elem.mul(ku(4u32)), value)
+}
+
+pub fn RwBuf.set_u_if(b: RwBuf, cond: graphics.shaders.Bool, word: graphics.shaders.Uint, value: graphics.shaders.Uint) needs { graphics.shaders.ComputeBuild } {
+    kc_rw_store_u32_if(b, cond, word, value)
+}
+
+pub fn RwBuf.set_f_if(b: RwBuf, cond: graphics.shaders.Bool, word: graphics.shaders.Uint, value: graphics.shaders.Scalar) needs { graphics.shaders.ComputeBuild } {
+    kc_rw_store_u32_if(b, cond, word, value.as_uint())
+}
+
+// ---------------------------------------------------------------------------
+// Mutable local vector wrappers
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct LVec2 {
+    pub x: graphics.shaders.LocalF32
+    pub y: graphics.shaders.LocalF32
+}
+
+pub fn LVec2.new(v: graphics.shaders.Vec2) -> LVec2 needs { graphics.shaders.ComputeBuild } {
+    LVec2 { x: graphics.shaders.local_f32(v.x), y: graphics.shaders.local_f32(v.y) }
+}
+
+pub fn LVec2.get(l: LVec2) -> graphics.shaders.Vec2 needs { graphics.shaders.ComputeBuild } {
+    kv2(l.x.get(), l.y.get())
+}
+
+pub fn LVec2.set(l: LVec2, v: graphics.shaders.Vec2) needs { graphics.shaders.ComputeBuild } {
+    l.x.set(v.x)
+    l.y.set(v.y)
+}
+
+@derive(Copy)
+pub struct LVec3 {
+    pub x: graphics.shaders.LocalF32
+    pub y: graphics.shaders.LocalF32
+    pub z: graphics.shaders.LocalF32
+}
+
+pub fn LVec3.new(v: graphics.shaders.Vec3) -> LVec3 needs { graphics.shaders.ComputeBuild } {
+    LVec3 {
+        x: graphics.shaders.local_f32(v.x),
+        y: graphics.shaders.local_f32(v.y),
+        z: graphics.shaders.local_f32(v.z),
+    }
+}
+
+pub fn LVec3.get(l: LVec3) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    kv3(l.x.get(), l.y.get(), l.z.get())
+}
+
+pub fn LVec3.set(l: LVec3, v: graphics.shaders.Vec3) needs { graphics.shaders.ComputeBuild } {
+    l.x.set(v.x)
+    l.y.set(v.y)
+    l.z.set(v.z)
+}
+
+pub fn LVec3.add_assign(l: LVec3, d: graphics.shaders.Vec3) needs { graphics.shaders.ComputeBuild } {
+    l.set(l.get().add(d))
+}
+
+@derive(Copy)
+pub struct LVec4 {
+    pub x: graphics.shaders.LocalF32
+    pub y: graphics.shaders.LocalF32
+    pub z: graphics.shaders.LocalF32
+    pub w: graphics.shaders.LocalF32
+}
+
+pub fn LVec4.new(v: graphics.shaders.Vec4) -> LVec4 needs { graphics.shaders.ComputeBuild } {
+    LVec4 {
+        x: graphics.shaders.local_f32(v.x),
+        y: graphics.shaders.local_f32(v.y),
+        z: graphics.shaders.local_f32(v.z),
+        w: graphics.shaders.local_f32(v.w),
+    }
+}
+
+pub fn LVec4.get(l: LVec4) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    kv4(l.x.get(), l.y.get(), l.z.get(), l.w.get())
+}
+
+pub fn LVec4.set(l: LVec4, v: graphics.shaders.Vec4) needs { graphics.shaders.ComputeBuild } {
+    l.x.set(v.x)
+    l.y.set(v.y)
+    l.z.set(v.z)
+    l.w.set(v.w)
+}
+
+pub fn LVec4.add_assign(l: LVec4, d: graphics.shaders.Vec4) needs { graphics.shaders.ComputeBuild } {
+    l.set(l.get().add(d))
+}
+
+@derive(Copy)
+pub struct LUVec2 {
+    pub x: graphics.shaders.LocalU32
+    pub y: graphics.shaders.LocalU32
+}
+
+pub fn LUVec2.new(v: graphics.shaders.UVec2) -> LUVec2 needs { graphics.shaders.ComputeBuild } {
+    LUVec2 { x: graphics.shaders.local_u32(v.x), y: graphics.shaders.local_u32(v.y) }
+}
+
+pub fn LUVec2.get(l: LUVec2) -> graphics.shaders.UVec2 needs { graphics.shaders.ComputeBuild } {
+    ku2(l.x.get(), l.y.get())
+}
+
+pub fn LUVec2.set(l: LUVec2, v: graphics.shaders.UVec2) needs { graphics.shaders.ComputeBuild } {
+    l.x.set(v.x)
+    l.y.set(v.y)
+}
+
+@derive(Copy)
+pub struct LUVec3 {
+    pub x: graphics.shaders.LocalU32
+    pub y: graphics.shaders.LocalU32
+    pub z: graphics.shaders.LocalU32
+}
+
+pub fn LUVec3.new(v: graphics.shaders.UVec3) -> LUVec3 needs { graphics.shaders.ComputeBuild } {
+    LUVec3 {
+        x: graphics.shaders.local_u32(v.x),
+        y: graphics.shaders.local_u32(v.y),
+        z: graphics.shaders.local_u32(v.z),
+    }
+}
+
+pub fn LUVec3.get(l: LUVec3) -> graphics.shaders.UVec3 needs { graphics.shaders.ComputeBuild } {
+    ku3(l.x.get(), l.y.get(), l.z.get())
+}
+
+pub fn LUVec3.set(l: LUVec3, v: graphics.shaders.UVec3) needs { graphics.shaders.ComputeBuild } {
+    l.x.set(v.x)
+    l.y.set(v.y)
+    l.z.set(v.z)
+}
+
+@derive(Copy)
+pub struct LIVec3 {
+    pub x: graphics.shaders.LocalI32
+    pub y: graphics.shaders.LocalI32
+    pub z: graphics.shaders.LocalI32
+}
+
+pub fn LIVec3.new(v: graphics.shaders.IVec3) -> LIVec3 needs { graphics.shaders.ComputeBuild } {
+    LIVec3 {
+        x: graphics.shaders.local_i32(v.x),
+        y: graphics.shaders.local_i32(v.y),
+        z: graphics.shaders.local_i32(v.z),
+    }
+}
+
+pub fn LIVec3.get(l: LIVec3) -> graphics.shaders.IVec3 needs { graphics.shaders.ComputeBuild } {
+    ki3(l.x.get(), l.y.get(), l.z.get())
+}
+
+pub fn LIVec3.set(l: LIVec3, v: graphics.shaders.IVec3) needs { graphics.shaders.ComputeBuild } {
+    l.x.set(v.x)
+    l.y.set(v.y)
+    l.z.set(v.z)
+}
+
+// ---------------------------------------------------------------------------
+// Scalar, integer, vector, and bit helpers
+// ---------------------------------------------------------------------------
+
+pub fn k_as_i32(x: graphics.shaders.Scalar) -> graphics.shaders.Int needs { graphics.shaders.Build } {
+    x.as_uint().to_int()
+}
+
+pub fn k_i32_as_f32(x: graphics.shaders.Int) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    x.to_uint().as_f32()
+}
+
+pub fn k_clamp_u(x: graphics.shaders.Uint, lo: graphics.shaders.Uint, hi: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    x.max(lo).min(hi)
+}
+
+pub fn k_clamp_i(x: graphics.shaders.Int, lo: graphics.shaders.Int, hi: graphics.shaders.Int) -> graphics.shaders.Int needs { graphics.shaders.Build } {
+    x.max(lo).min(hi)
+}
+
+pub fn k_clamp_f(x: graphics.shaders.Scalar, lo: graphics.shaders.Scalar, hi: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    x.clamp(lo, hi)
+}
+
+pub fn k_sel_f(cond: graphics.shaders.Bool, yes: graphics.shaders.Scalar, no: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    cond.select(yes, no)
+}
+
+pub fn k_sel_u(cond: graphics.shaders.Bool, yes: graphics.shaders.Uint, no: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    cond.select_uint(yes, no)
+}
+
+pub fn k_sel_i(cond: graphics.shaders.Bool, yes: graphics.shaders.Int, no: graphics.shaders.Int) -> graphics.shaders.Int needs { graphics.shaders.Build } {
+    cond.select_int(yes, no)
+}
+
+pub fn k_sel_v2(cond: graphics.shaders.Bool, yes: graphics.shaders.Vec2, no: graphics.shaders.Vec2) -> graphics.shaders.Vec2 needs { graphics.shaders.Build } {
+    cond.select_vec2(yes, no)
+}
+
+pub fn k_sel_v3(cond: graphics.shaders.Bool, yes: graphics.shaders.Vec3, no: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    cond.select_vec3(yes, no)
+}
+
+pub fn k_sel_v4(cond: graphics.shaders.Bool, yes: graphics.shaders.Vec4, no: graphics.shaders.Vec4) -> graphics.shaders.Vec4 needs { graphics.shaders.Build } {
+    cond.select_vec4(yes, no)
+}
+
+pub fn k_sel_u2(cond: graphics.shaders.Bool, yes: graphics.shaders.UVec2, no: graphics.shaders.UVec2) -> graphics.shaders.UVec2 needs { graphics.shaders.Build } {
+    ku2(cond.select_uint(yes.x, no.x), cond.select_uint(yes.y, no.y))
+}
+
+pub fn k_sel_u3(cond: graphics.shaders.Bool, yes: graphics.shaders.UVec3, no: graphics.shaders.UVec3) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    ku3(
+        cond.select_uint(yes.x, no.x),
+        cond.select_uint(yes.y, no.y),
+        cond.select_uint(yes.z, no.z),
+    )
+}
+
+pub fn k_sel_u4(cond: graphics.shaders.Bool, yes: graphics.shaders.UVec4, no: graphics.shaders.UVec4) -> graphics.shaders.UVec4 needs { graphics.shaders.Build } {
+    ku4(
+        cond.select_uint(yes.x, no.x),
+        cond.select_uint(yes.y, no.y),
+        cond.select_uint(yes.z, no.z),
+        cond.select_uint(yes.w, no.w),
+    )
+}
+
+pub fn k_sel_i3(cond: graphics.shaders.Bool, yes: graphics.shaders.IVec3, no: graphics.shaders.IVec3) -> graphics.shaders.IVec3 needs { graphics.shaders.Build } {
+    cond.select_ivec3(yes, no)
+}
+
+pub fn k_is_finite(x: graphics.shaders.Scalar) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    let exp_all = ku(0x7f800000u32)
+    x.as_uint().bit_and(exp_all).eq(exp_all).not()
+}
+
+pub fn k_step(edge: graphics.shaders.Scalar, x: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    x.ge(edge).select(kf(1.0f32), kf(0.0f32))
+}
+
+pub fn k_smoothstep(e0: graphics.shaders.Scalar, e1: graphics.shaders.Scalar, x: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    x.smooth_dyn(e0, e1)
+}
+
+pub fn k_v3_round(v: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    kv3(v.x.round(), v.y.round(), v.z.round())
+}
+
+pub fn k_v3_ceil(v: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    kv3(v.x.ceil(), v.y.ceil(), v.z.ceil())
+}
+
+pub fn k_v3_to_i3(v: graphics.shaders.Vec3) -> graphics.shaders.IVec3 needs { graphics.shaders.Build } {
+    ki3(v.x.to_int(), v.y.to_int(), v.z.to_int())
+}
+
+pub fn k_v3_to_u3(v: graphics.shaders.Vec3) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    ku3(v.x.to_uint(), v.y.to_uint(), v.z.to_uint())
+}
+
+pub fn k_u3_to_i3(v: graphics.shaders.UVec3) -> graphics.shaders.IVec3 needs { graphics.shaders.Build } {
+    ki3(v.x.to_int(), v.y.to_int(), v.z.to_int())
+}
+
+pub fn k_i3_to_v3(v: graphics.shaders.IVec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    kv3(v.x.to_f32(), v.y.to_f32(), v.z.to_f32())
+}
+
+pub fn k_u3_to_v3(v: graphics.shaders.UVec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    kv3(v.x.to_f32(), v.y.to_f32(), v.z.to_f32())
+}
+
+pub fn k_i3_clamp(v: graphics.shaders.IVec3, lo: graphics.shaders.IVec3, hi: graphics.shaders.IVec3) -> graphics.shaders.IVec3 needs { graphics.shaders.Build } {
+    v.max(lo).min(hi)
+}
+
+pub fn k_u3_clamp(v: graphics.shaders.UVec3, lo: graphics.shaders.UVec3, hi: graphics.shaders.UVec3) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    v.max(lo).min(hi)
+}
+
+pub fn k_u3_shl(v: graphics.shaders.UVec3, s: u32) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    let k = ku(s)
+    ku3(v.x.shl(k), v.y.shl(k), v.z.shl(k))
+}
+
+pub fn k_u3_shr(v: graphics.shaders.UVec3, s: u32) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    let k = ku(s)
+    ku3(v.x.shr(k), v.y.shr(k), v.z.shr(k))
+}
+
+pub fn k_i3_shr(v: graphics.shaders.IVec3, s: i32) -> graphics.shaders.IVec3 needs { graphics.shaders.Build } {
+    let k = ki(s)
+    ki3(v.x.shr(k), v.y.shr(k), v.z.shr(k))
+}
+
+pub fn k_v3_any_ne(a: graphics.shaders.Vec3, b: graphics.shaders.Vec3) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    let same = a.x.eq(b.x).and(a.y.eq(b.y)).and(a.z.eq(b.z))
+    same.not()
+}
+
+pub fn k_v3_any_nan(a: graphics.shaders.Vec3) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    a.x.is_nan().or(a.y.is_nan()).or(a.z.is_nan())
+}
+
+pub fn k_v3_any_lt(a: graphics.shaders.Vec3, b: graphics.shaders.Vec3) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    a.x.lt(b.x).or(a.y.lt(b.y)).or(a.z.lt(b.z))
+}
+
+pub fn k_v3_any_ge(a: graphics.shaders.Vec3, b: graphics.shaders.Vec3) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    a.x.ge(b.x).or(a.y.ge(b.y)).or(a.z.ge(b.z))
+}
+
+pub fn k_u3_any_lt(a: graphics.shaders.UVec3, b: graphics.shaders.UVec3) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    a.x.lt(b.x).or(a.y.lt(b.y)).or(a.z.lt(b.z))
+}
+
+pub fn k_u3_any_ge(a: graphics.shaders.UVec3, b: graphics.shaders.UVec3) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    a.x.ge(b.x).or(a.y.ge(b.y)).or(a.z.ge(b.z))
+}
+
+pub fn k_v3_norm_or(v: graphics.shaders.Vec3, fb: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let l2 = v.dot(v)
+    let ok = l2.gt(kf(1.0e-20f32))
+    let unit = v.times(l2.rsqrt())
+    ok.select_vec3(unit, fb)
+}
+
+pub fn k_u4_xyz(v: graphics.shaders.UVec4) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    ku3(v.x, v.y, v.z)
+}
+
+pub fn k_round_i32(x: graphics.shaders.Scalar) -> graphics.shaders.Int needs { graphics.shaders.Build } {
+    x.round().to_int()
+}
+
+pub fn k_round_u32(x: graphics.shaders.Scalar) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    x.round().to_uint()
+}
+
+pub fn k_ldexp_f(x: graphics.shaders.Scalar, exp: i32) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let biased: u32 = (exp + 127i32).to_u32()
+    let scale = graphics.shaders.u(biased << 23u32).as_f32()
+    x.mul(scale)
+}
+
+priv fn kc_n10_component(bits: graphics.shaders.Uint, shift: u32) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let shifted = bits.shr(ku(shift)).shl(ku(22u32)).to_int().shr(ki(22i32))
+    shifted.to_f32()
+}
+
+pub fn k_unpack_n10(bits: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    kv3(
+        kc_n10_component(bits, 0u32),
+        kc_n10_component(bits, 10u32),
+        kc_n10_component(bits, 20u32),
+    )
+}
+
+pub fn k_octahedral(n: graphics.shaders.Vec3) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let denom = n.x.abs().add(n.y.abs()).add(n.z.abs())
+    let px = n.x.div(denom)
+    let py = n.y.div(denom)
+    let sx = px.ge(kf(0.0f32)).select(kf(1.0f32), kf(-1.0f32))
+    let sy = py.ge(kf(0.0f32)).select(kf(1.0f32), kf(-1.0f32))
+    let qx = kf(1.0f32).sub(py.abs()).mul(sx)
+    let qy = kf(1.0f32).sub(px.abs()).mul(sy)
+    let flip = n.z.lt(kf(0.0f32))
+    let ox = k_sel_f(flip, qx, px)
+    let oy = k_sel_f(flip, qy, py)
+    graphics.shaders.pack2x16snorm(kv2(ox, oy))
+}
+
+pub fn k_decode_octahedral(bits: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let p = graphics.shaders.unpack2x16snorm(bits)
+    let x0 = p.x
+    let y0 = p.y
+    let z = kf(1.0f32).sub(x0.abs()).sub(y0.abs())
+    let below = z.lt(kf(0.0f32))
+    let sx = x0.ge(kf(0.0f32)).select(kf(1.0f32), kf(-1.0f32))
+    let sy = y0.ge(kf(0.0f32)).select(kf(1.0f32), kf(-1.0f32))
+    let nx = kf(1.0f32).sub(y0.abs()).mul(sx)
+    let ny = kf(1.0f32).sub(x0.abs()).mul(sy)
+    let x = k_sel_f(below, nx, x0)
+    let y = k_sel_f(below, ny, y0)
+    let l = x.mul(x).add(y.mul(y)).add(z.mul(z)).sqrt()
+    kv3(x.div(l), y.div(l), z.div(l))
+}
+
+pub fn k_pack_u16(x: graphics.shaders.Scalar) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    x.clamp(kf(0.0f32), kf(1.0f32)).mul(kf(65535.0f32)).round().to_uint()
+}
+
+pub fn k_pack_u16x2(a: graphics.shaders.Scalar, b: graphics.shaders.Scalar) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    k_pack_u16(a).bit_or(k_pack_u16(b).shl(ku(16u32)))
+}
+
+pub fn k_ne_u(a: graphics.shaders.Uint, b: graphics.shaders.Uint) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    a.eq(b).not()
+}
+
+pub fn k_ne_i(a: graphics.shaders.Int, b: graphics.shaders.Int) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    a.eq(b).not()
+}
+
+pub fn k_ne_f(a: graphics.shaders.Scalar, b: graphics.shaders.Scalar) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    a.eq(b).not()
+}
+
+// ---------------------------------------------------------------------------
+// common.wgsl structs and functions
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct KFrame {
+    pub pages: graphics.shaders.UVec4
+    pub origin_dx: graphics.shaders.Vec4
+    pub gravity: graphics.shaders.Vec4
+    pub unit: graphics.shaders.Vec4
+    pub control: graphics.shaders.UVec4
+    pub wake: graphics.shaders.Vec4
+    pub carry: graphics.shaders.Vec4
+}
+
+pub fn k_load_frame() -> KFrame needs { graphics.shaders.Build } {
+    KFrame {
+        pages: u4_param(0u32),
+        origin_dx: f4_param(4u32),
+        gravity: f4_param(8u32),
+        unit: f4_param(12u32),
+        control: u4_param(16u32),
+        wake: f4_param(20u32),
+        carry: f4_param(24u32),
+    }
+}
+
+pub fn k_load_now() -> graphics.shaders.UVec4 needs { graphics.shaders.Build } {
+    u4_param(28u32)
+}
+
+pub fn k_frame_flags() -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    u_param(27u32)
+}
+
+pub fn k_coupled() -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    let flags = k_frame_flags()
+    flags.bit_and(ku(4u32)).eq(ku(0u32)).not()
+}
+
+@derive(Copy)
+pub struct KBlock {
+    pub start: graphics.shaders.Uint
+    pub count: graphics.shaders.Uint
+    pub key: graphics.shaders.Uint
+    pub awake: graphics.shaders.Uint
+}
+
+pub fn k_load_block_ro(b: RoBuf, i: graphics.shaders.Uint) -> KBlock needs { graphics.shaders.ComputeBuild } {
+    let w = b.u4_at(i)
+    KBlock { start: w.x, count: w.y, key: w.z, awake: w.w }
+}
+
+pub fn k_load_block_rw(b: RwBuf, i: graphics.shaders.Uint) -> KBlock needs { graphics.shaders.ComputeBuild } {
+    let w = b.u4_at(i)
+    KBlock { start: w.x, count: w.y, key: w.z, awake: w.w }
+}
+
+pub fn k_store_block_rw(b: RwBuf, i: graphics.shaders.Uint, blk: KBlock) needs { graphics.shaders.ComputeBuild } {
+    b.set_u4_at(i, ku4(blk.start, blk.count, blk.key, blk.awake))
+}
+
+@derive(Copy)
+pub struct KMaterial {
+    pub elastic: graphics.shaders.Vec4
+    pub strength: graphics.shaders.Vec4
+    pub flow: graphics.shaders.Vec4
+    pub bond: graphics.shaders.Vec4
+    pub extra: graphics.shaders.Vec4
+    pub limits: graphics.shaders.Vec4
+}
+
+pub fn k_load_material(b: RoBuf, idx: graphics.shaders.Uint) -> KMaterial needs { graphics.shaders.ComputeBuild } {
+    let base = idx.mul(ku(24u32))
+    KMaterial {
+        elastic: b.f4(base),
+        strength: b.f4(base.add(ku(4u32))),
+        flow: b.f4(base.add(ku(8u32))),
+        bond: b.f4(base.add(ku(12u32))),
+        extra: b.f4(base.add(ku(16u32))),
+        limits: b.f4(base.add(ku(20u32))),
+    }
+}
+
+pub fn k_block_of(x: graphics.shaders.UVec3) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    let half = ku3(ku(K_HALF_CELL), ku(K_HALF_CELL), ku(K_HALF_CELL))
+    k_u3_shr(x.sub(half), K_BLOCK_SHIFT)
+}
+
+pub fn k_page_of(b: graphics.shaders.UVec3, pages: graphics.shaders.UVec3) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    b.x.add(pages.x.mul(b.y.add(pages.y.mul(b.z))))
+}
+
+pub fn k_unpage(key: graphics.shaders.Uint, pages: graphics.shaders.UVec3) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    let px = pages.x
+    let py = pages.y
+    let pxy = px.mul(py)
+    ku3(key.rem(px), key.div(px).rem(py), key.div(pxy))
+}
+
+pub fn k_local_of(x: graphics.shaders.UVec3, b: graphics.shaders.UVec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let base = k_u3_shl(b, K_BLOCK_SHIFT)
+    let diff = x.sub(base)
+    let signed = k_u3_to_i3(diff)
+    let local = k_i3_to_v3(signed)
+    let fx = kf(K_FX)
+    kv3(local.x.div(fx), local.y.div(fx), local.z.div(fx))
+}
+
+pub fn k_fill_of(attr: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    attr.shr(ku(8u32)).bit_and(ku(1023u32)).to_f32().div(kf(1023.0f32))
+}
+
+pub fn k_crumb_of(attr: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let q = attr.shr(ku(28u32)).to_f32()
+    kf(0.5f32).add(kf(0.7f32).mul(q).div(kf(15.0f32)))
+}
+
+pub fn k_noise_of(attr: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    attr.shr(ku(18u32)).bit_and(ku(255u32)).to_f32().div(kf(255.0f32))
+}
+
+// ---------------------------------------------------------------------------
+// Finish, Slang emission, manifest mask, hashing
+// ---------------------------------------------------------------------------
+
+priv fn kc_compute_error_text(e: graphics.shaders.ComputeError) -> str {
+    match e {
+        .CrossRecording { expected, found } => "CrossRecording(expected=${expected}, found=${found})"
+        .BarrierInBranch => "BarrierInBranch"
+        .InvalidWorkgroupSize { x, y, z } => "InvalidWorkgroupSize(${x}, ${y}, ${z})"
+        .UnclosedBlock { depth } => "UnclosedBlock(depth=${depth})"
+        .UnmatchedEndBlock => "UnmatchedEndBlock"
+        .ValueEscapesBlock { node_id } => "ValueEscapesBlock(node_id=${node_id})"
+        .InvalidSharedLength { len } => "InvalidSharedLength(${len})"
+        .SharedMemoryExceeded { bytes } => "SharedMemoryExceeded(${bytes})"
+        .InvalidBindingSlot { slot, .. } => "InvalidBindingSlot(slot=${slot})"
+        .ConflictingBindingKind { slot } => "ConflictingBindingKind(slot=${slot})"
+        .UnsupportedStorageFormat { slot, .. } => "UnsupportedStorageFormat(slot=${slot})"
+        .ConflictingStorageFormat { slot } => "ConflictingStorageFormat(slot=${slot})"
+        .ConflictingTextureDim { slot, .. } => "ConflictingTextureDim(slot=${slot})"
+        .StorageFormatMismatch { slot } => "StorageFormatMismatch(slot=${slot})"
+        .FragmentOnly { node } => "FragmentOnly(${node})"
+        .UnsupportedExpressionLoop { node } => "UnsupportedExpressionLoop(${node})"
+        .UnsupportedPrecise { node } => "UnsupportedPrecise(${node})"
+        .LoopCarriedDerivative { node } => "LoopCarriedDerivative(${node})"
+        .AtomicReadDerivative { node } => "AtomicReadDerivative(${node})"
+        .InvalidStructDef { .. } => "InvalidStructDef"
+        .InvalidStructAccess { id, .. } => "InvalidStructAccess(id=${id})"
+        .ConflictingStructName => "ConflictingStructName"
+        .ConflictingStructSlot { slot } => "ConflictingStructSlot(slot=${slot})"
+        .InvalidFunctionName => "InvalidFunctionName"
+        .DuplicateFunctionName => "DuplicateFunctionName"
+        .DuplicateFunctionDef { fn_id } => "DuplicateFunctionDef(${fn_id})"
+        .UndefinedFunction { fn_id } => "UndefinedFunction(${fn_id})"
+        .RecursiveFunction { fn_id } => "RecursiveFunction(${fn_id})"
+        .NestedFunction => "NestedFunction"
+        .FunctionInBlock => "FunctionInBlock"
+        .UnclosedFunction => "UnclosedFunction"
+        .UnmatchedEndFunction => "UnmatchedEndFunction"
+        .UnsupportedInFunction { fn_id } => "UnsupportedInFunction(${fn_id})"
+        .FunctionArgMismatch { fn_id } => "FunctionArgMismatch(${fn_id})"
+        .FunctionReturnMismatch { fn_id } => "FunctionReturnMismatch(${fn_id})"
+        .UnmatchedElse => "UnmatchedElse"
+        .BreakOutsideLoop => "BreakOutsideLoop"
+        .ContinueOutsideLoop => "ContinueOutsideLoop"
+        .InvalidSwitch => "InvalidSwitch"
+        .InvalidLocalArrayLength { len } => "InvalidLocalArrayLength(${len})"
+        .LocalEscapesBlock { id, .. } => "LocalEscapesBlock(id=${id})"
+        .InvalidLoopHint { count } => "InvalidLoopHint(${count})"
+        .DuplicateSpecConst { id } => "DuplicateSpecConst(${id})"
+        .InvalidSpecConst { id } => "InvalidSpecConst(${id})"
+        .InvalidEscape { .. } => "InvalidEscape"
+        .MissingCapability { .. } => "MissingCapability"
+        .InvalidBindlessCapacity { capacity } => "InvalidBindlessCapacity(${capacity})"
+        .ConflictingBindlessCapacity { first, second } => "ConflictingBindlessCapacity(${first}, ${second})"
+        .InvalidBindlessSampler => "InvalidBindlessSampler"
+        .InvalidRayFlags { bits } => "InvalidRayFlags(${bits})"
+        .MetalBufferSlotsExhausted => "MetalBufferSlotsExhausted"
+    }
+}
+
+pub fn kc_finish(tx: u32, ty: u32, tz: u32) -> graphics.shaders.ComputeProgram needs { graphics.shaders.ComputeBuild } fails { SnowError } {
+    let prog = graphics.shaders.finish_compute_checked(tx, ty, tz) catch {
+        e => fail err_gpu("compute shader validation failed: ${kc_compute_error_text(e)}")
+    }
+    prog.with_cse()
+}
+
+pub fn kc_wrap_slang_ubo(prog: graphics.shaders.ComputeProgram, param_words: u32) -> str fails { SnowError } {
+    let qcount: u32 = (param_words + 3u32) / 4u32
+    let uniform_args: Vec<str> = Vec.with_capacity(qcount.to_u64() * 4u64)
+    let qi: u32 = 0u32
+    while qi < qcount {
+        uniform_args.push("pr_params.q${qi}.x")
+        uniform_args.push("pr_params.q${qi}.y")
+        uniform_args.push("pr_params.q${qi}.z")
+        uniform_args.push("pr_params.q${qi}.w")
+        qi += 1u32
+    }
+    let cs = prog.slang("cs_main", uniform_args) catch {
+        e => fail err_gpu("compute shader is missing uniform input lane ${e.index}")
+    }
+    if param_words == 0u32 || !prog.manifest().reads_inputs {
+        return cs.source.clone()
+    }
+    let out = "struct PrParams {\n"
+    let j: u32 = 0u32
+    while j < qcount {
+        out.push("    uint4 q${j};\n")
+        j += 1u32
+    }
+    out.push("};\n")
+    out.push("[[vk::binding(0, 0)]] ConstantBuffer<PrParams> pr_params : register(b0, space0);\n")
+    out.push(cs.source)
+    out
+}
+
+pub fn kc_manifest_mask(prog: graphics.shaders.ComputeProgram, has_ubo: bool) -> u32 {
+    let mask: u32 = if has_ubo { 1u32 } else { 0u32 }
+    let m = prog.manifest()
+    for binding in m.bindings {
+        if binding.group == 0u32 || binding.group == 3u32 {
+            if binding.binding < 32u32 {
+                let is_buffer = binding.kind is .StorageBufferRo
+                    || binding.kind is .StorageBufferRw
+                    || binding.kind is .AtomicBufferU32
+                    || binding.kind is .AtomicBufferI32
+                    || binding.kind is .UniformBuffer
+                if is_buffer {
+                    mask = mask | (1u32 << binding.binding)
+                }
+            }
+        }
+    }
+    mask
+}
+
+pub fn kc_blake3_hex(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+}
+
+pub struct ShaderSourceEntry {
+    pub name: str
+    pub group: str
+    pub param_words: u32
+    pub slang: str
+    pub expected_hash: str
+}

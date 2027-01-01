@@ -1,0 +1,549 @@
+namespace ba_snow_gpu
+
+// Narrow-band midpoint SDF builder (deform_sdf.wgsl build_narrow_band) and
+// per-vertex snow/wetness/stain contact accumulation
+// (contact_feedback.wgsl accumulate_contact).
+//
+// prog_deform_sdf_build_narrow_band (wg 64,1,1, UBO E = SDF_UBO_WORDS = 16):
+//   0..3 dims(u: nx, ny, nz, bvh_base), 4..7 origin_vox(f: ox, oy, oz, voxel),
+//   8..11 info(u: sdf_offset, total_voxels, 0, 0), 12..15 extra(f: half_max_disp, 0, 0, 0)
+//   RW 16 = sdf_lattice (one f32 word per lattice element)
+//
+// prog_contact_accumulate (wg 64,1,1, UBO F = CONTACT_UBO_WORDS = 36):
+//   0..27 Frame, 28..31 counts(u: vertex_count, has_wet_stain, 0, 0),
+//   32..35 timing(f: frame_dt, radius_cells, 0, 0)
+//   RO 1=materials, 2=verts, 3=kinematics, 8=place, 9=strain_b,
+//      10=pages, 11=cells, 12=counters, 13=wet_stain
+//   RW 16=out (VertexContact, 8 words = 32 B/vert)
+//
+// Both entries index with k_flat_id(64u32) (2D ROW dispatch), never
+// num_workgroups().
+
+// ---------------------------------------------------------------------------
+// Narrow-band SDF helpers
+// ---------------------------------------------------------------------------
+
+priv fn ksdf_lvec3(at: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let lat = rw_buf(16u32)
+    kv3(
+        lat.f(at),
+        lat.f(at.add(ku(1u32))),
+        lat.f(at.add(ku(2u32))),
+    )
+}
+
+priv fn ksdf_midpoint(a: graphics.shaders.Vec3, b: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    a.add(b).times(kf(0.5f32))
+}
+
+priv fn ksdf_mid_box_d2(p: graphics.shaders.Vec3, nat: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let lo = ksdf_midpoint(ksdf_lvec3(nat), ksdf_lvec3(nat.add(ku(8u32))))
+    let hi = ksdf_midpoint(ksdf_lvec3(nat.add(ku(4u32))), ksdf_lvec3(nat.add(ku(12u32))))
+    let reps = kv3s(kf(1.0e-6f32)).mul(kv3s(kf(1.0f32)).add(lo.abs().max(hi.abs())))
+    let d = p.sub(p.clamp(lo.sub(reps), hi.add(reps)))
+    d.dot(d)
+}
+
+priv fn ksdf_pseudo_pair(
+    lat: RwBuf,
+    at: graphics.shaders.Uint,
+    off0: u32,
+    off1: u32,
+    fn_mid: graphics.shaders.Vec3,
+) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let n0 = k_v3_norm_or(k_unpack_n10(lat.u(at.add(ku(off0)))), fn_mid)
+    let n1 = k_v3_norm_or(k_unpack_n10(lat.u(at.add(ku(off1)))), fn_mid)
+    k_v3_norm_or(n0.add(n1), fn_mid)
+}
+
+// ---------------------------------------------------------------------------
+// tri_closest_d2 helper (ComputeFn: 12 f32 in, delta xyz + feature u32 out)
+// ---------------------------------------------------------------------------
+
+priv fn ksdf_rec_tri_closest() -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let b = graphics.shaders.begin_fn("ksdf_tri_closest", [
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_u32(),
+    ], .NoInline)
+    let px = b.arg_f32(0u32)
+    let py = b.arg_f32(1u32)
+    let pz = b.arg_f32(2u32)
+    let ax = b.arg_f32(3u32)
+    let ay = b.arg_f32(4u32)
+    let az = b.arg_f32(5u32)
+    let bx = b.arg_f32(6u32)
+    let by = b.arg_f32(7u32)
+    let bz = b.arg_f32(8u32)
+    let cx = b.arg_f32(9u32)
+    let cy = b.arg_f32(10u32)
+    let cz = b.arg_f32(11u32)
+    let p = kv3(px, py, pz)
+    let av = kv3(ax, ay, az)
+    let bv = kv3(bx, by, bz)
+    let cv = kv3(cx, cy, cz)
+    let ab = bv.sub(av)
+    let ac = cv.sub(av)
+    let ap = p.sub(av)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    let zero_f = kf(0.0f32)
+    let odx = graphics.shaders.local_f32(zero_f)
+    let ody = graphics.shaders.local_f32(zero_f)
+    let odz = graphics.shaders.local_f32(zero_f)
+    let ofe = graphics.shaders.local_u32(ku(0u32))
+
+    graphics.shaders.begin_if(d1.le(zero_f).and(d2.le(zero_f)))
+        odx.set(ap.x)
+        ody.set(ap.y)
+        odz.set(ap.z)
+        ofe.set(ku(1u32))
+    graphics.shaders.begin_else()
+        let bp = p.sub(bv)
+        let d3 = ab.dot(bp)
+        let d4 = ac.dot(bp)
+        graphics.shaders.begin_if(d3.ge(zero_f).and(d4.le(d3)))
+            odx.set(bp.x)
+            ody.set(bp.y)
+            odz.set(bp.z)
+            ofe.set(ku(2u32))
+        graphics.shaders.begin_else()
+            let vc = d1.mul(d4).sub(d3.mul(d2))
+            graphics.shaders.begin_if(vc.le(zero_f).and(d1.ge(zero_f)).and(d3.le(zero_f)))
+                let denom = d1.sub(d3)
+                let v = k_sel_f(denom.gt(zero_f), d1.div(denom), zero_f)
+                let delta = p.sub(av.add(ab.times(v)))
+                odx.set(delta.x)
+                ody.set(delta.y)
+                odz.set(delta.z)
+                ofe.set(ku(4u32))
+            graphics.shaders.begin_else()
+                let cp = p.sub(cv)
+                let d5 = ab.dot(cp)
+                let d6 = ac.dot(cp)
+                graphics.shaders.begin_if(d6.ge(zero_f).and(d5.le(d6)))
+                    odx.set(cp.x)
+                    ody.set(cp.y)
+                    odz.set(cp.z)
+                    ofe.set(ku(3u32))
+                graphics.shaders.begin_else()
+                    let vb = d5.mul(d2).sub(d1.mul(d6))
+                    graphics.shaders.begin_if(vb.le(zero_f).and(d2.ge(zero_f)).and(d6.le(zero_f)))
+                        let denom = d2.sub(d6)
+                        let w = k_sel_f(denom.gt(zero_f), d2.div(denom), zero_f)
+                        let delta = p.sub(av.add(ac.times(w)))
+                        odx.set(delta.x)
+                        ody.set(delta.y)
+                        odz.set(delta.z)
+                        ofe.set(ku(6u32))
+                    graphics.shaders.begin_else()
+                        let va = d3.mul(d6).sub(d5.mul(d4))
+                        let denom3 = d4.sub(d3).add(d5.sub(d6))
+                        graphics.shaders.begin_if(va.le(zero_f).and(d4.sub(d3).ge(zero_f)).and(d5.sub(d6).ge(zero_f)))
+                            let w = k_sel_f(denom3.gt(zero_f), d4.sub(d3).div(denom3), zero_f)
+                            let delta = p.sub(bv.add(cv.sub(bv).times(w)))
+                            odx.set(delta.x)
+                            ody.set(delta.y)
+                            odz.set(delta.z)
+                            ofe.set(ku(5u32))
+                        graphics.shaders.begin_else()
+                            let sum = va.add(vb).add(vc)
+                            let inv = k_sel_f(sum.gt(zero_f), kf(1.0f32).div(sum), zero_f)
+                            let v = vb.mul(inv)
+                            let w = vc.mul(inv)
+                            let n = ab.cross(ac)
+                            let nl2 = n.dot(n)
+                            let delta0 = p.sub(av.add(ab.times(v)).add(ac.times(w)))
+                            let plane = n.times(nl2.rsqrt())
+                            let planar = plane.times(plane.dot(ap))
+                            let fin = k_sel_v3(nl2.gt(kf(1.0e-24f32)), planar, delta0)
+                            odx.set(fin.x)
+                            ody.set(fin.y)
+                            odz.set(fin.z)
+                            ofe.set(ku(0u32))
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.end_fn([
+        graphics.shaders.arg_f32(odx.get()),
+        graphics.shaders.arg_f32(ody.get()),
+        graphics.shaders.arg_f32(odz.get()),
+        graphics.shaders.arg_u32(ofe.get()),
+    ])
+}
+
+priv fn ksdf_call_tri_closest(
+    h: graphics.shaders.ComputeFn,
+    p: graphics.shaders.Vec3,
+    a: graphics.shaders.Vec3,
+    b: graphics.shaders.Vec3,
+    c: graphics.shaders.Vec3,
+) -> (graphics.shaders.Vec3, graphics.shaders.Uint) needs { graphics.shaders.ComputeBuild } {
+    let r = graphics.shaders.call_fn(h, [
+        graphics.shaders.arg_f32(p.x),
+        graphics.shaders.arg_f32(p.y),
+        graphics.shaders.arg_f32(p.z),
+        graphics.shaders.arg_f32(a.x),
+        graphics.shaders.arg_f32(a.y),
+        graphics.shaders.arg_f32(a.z),
+        graphics.shaders.arg_f32(b.x),
+        graphics.shaders.arg_f32(b.y),
+        graphics.shaders.arg_f32(b.z),
+        graphics.shaders.arg_f32(c.x),
+        graphics.shaders.arg_f32(c.y),
+        graphics.shaders.arg_f32(c.z),
+    ])
+    (kv3(r.f32(0u32), r.f32(1u32), r.f32(2u32)), r.u32(3u32))
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 1: deform_sdf.wgsl build_narrow_band
+// ---------------------------------------------------------------------------
+
+pub fn prog_deform_sdf_build_narrow_band() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let h_tri = ksdf_rec_tri_closest()
+        let idx = k_flat_id(64u32)
+        let dims = u4_param(0u32)
+        let origin_vox = f4_param(4u32)
+        let info = u4_param(8u32)
+        let extra = f4_param(12u32)
+        let total = info.y
+        graphics.shaders.return_if(idx.ge(total))
+        let sdf_off = info.x
+        let lat = rw_buf(16u32)
+        graphics.shaders.begin_if(idx.eq(ku(0u32)))
+            lat.set_f(sdf_off, origin_vox.x)
+            lat.set_f(sdf_off.add(ku(1u32)), origin_vox.y)
+            lat.set_f(sdf_off.add(ku(2u32)), origin_vox.z)
+            lat.set_f(sdf_off.add(ku(3u32)), extra.x)
+        graphics.shaders.end_if()
+        let nx = dims.x
+        let ny = dims.y
+        let ix = idx.rem(nx)
+        let iy = idx.div(nx).rem(ny)
+        let iz = idx.div(nx.mul(ny))
+        let vox = origin_vox.w
+        let grid_p = kv3(ix.to_f32(), iy.to_f32(), iz.to_f32()).add(kv3s(kf(0.5f32))).times(vox)
+        let p = origin_vox.xyz().add(grid_p)
+        let bvh_base = dims.w
+        let count = lat.u(bvh_base.add(ku(8u32)))
+        let is_open = lat.u(bvh_base.add(ku(9u32))).bit_and(ku(1u32)).eq(ku(0u32)).not()
+        let shell = lat.f(bvh_base.add(ku(10u32)))
+        let nodes = bvh_base.add(ku(16u32))
+        let tris = nodes.add(count.mul(ku(16u32)))
+
+        let best2 = graphics.shaders.local_f32(kf(1.0e30f32))
+        let best_i = graphics.shaders.local_u32(ku(K_NONE))
+        let best_delta = LVec3.new(kv3s(kf(0.0f32)))
+        let best_feat = graphics.shaders.local_u32(ku(0u32))
+        let phi = graphics.shaders.local_f32(kf(1.0e6f32))
+
+        graphics.shaders.begin_if(count.gt(ku(0u32)))
+            let uk = graphics.shaders.local_u32(ku(0u32))
+            graphics.shaders.begin_compute_loop(K_UNBOUNDED_ITERS)
+                let uat = nodes.add(uk.get().mul(ku(16u32)))
+                let uend = lat.u(uat.add(ku(3u32)))
+                let left = uk.get().add(ku(1u32))
+                graphics.shaders.break_if(left.ge(uend))
+                uk.set(left)
+                let nlat = nodes.add(left.mul(ku(16u32)))
+                let right = lat.u(nlat.add(ku(3u32)))
+                graphics.shaders.begin_if(right.lt(uend))
+                    let d_right = ksdf_mid_box_d2(p, nodes.add(right.mul(ku(16u32))))
+                    let d_lat = ksdf_mid_box_d2(p, nlat)
+                    graphics.shaders.begin_if(d_right.lt(d_lat))
+                        uk.set(right)
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_compute_loop()
+
+            let leaf_at = nodes.add(uk.get().mul(ku(16u32)))
+            let leaf_bit = lat.u(leaf_at.add(ku(7u32))).bit_and(ku(1u32)).eq(ku(0u32))
+            graphics.shaders.begin_if(leaf_bit)
+                let utat = tris.add(uk.get().mul(ku(32u32)))
+                let ua = ksdf_midpoint(ksdf_lvec3(utat), ksdf_lvec3(utat.add(ku(12u32))))
+                let ub = ksdf_midpoint(ksdf_lvec3(utat.add(ku(4u32))), ksdf_lvec3(utat.add(ku(16u32))))
+                let uc = ksdf_midpoint(ksdf_lvec3(utat.add(ku(8u32))), ksdf_lvec3(utat.add(ku(20u32))))
+                let (sr_delta, _sr_feat) = ksdf_call_tri_closest(h_tri, p, ua, ub, uc)
+                best2.set(sr_delta.dot(sr_delta).mul(kf(1.0001f32)).add(kf(1.0e-12f32)))
+            graphics.shaders.end_if()
+
+            let kk = graphics.shaders.local_u32(ku(0u32))
+            graphics.shaders.begin_while(|| { kk.get().lt(count) }, K_UNBOUNDED_ITERS)
+                let nat = nodes.add(kk.get().mul(ku(16u32)))
+                let box_d2 = ksdf_mid_box_d2(p, nat)
+                graphics.shaders.begin_if(box_d2.ge(best2.get()))
+                    kk.set(lat.u(nat.add(ku(3u32))))
+                    graphics.shaders.continue_loop()
+                graphics.shaders.end_if()
+                let cur = kk.get()
+                kk.set(cur.add(ku(1u32)))
+                let leaf_ok = lat.u(nat.add(ku(7u32))).bit_and(ku(1u32)).eq(ku(0u32))
+                graphics.shaders.begin_if(leaf_ok)
+                    let tat = tris.add(cur.mul(ku(32u32)))
+                    let ta = ksdf_midpoint(ksdf_lvec3(tat), ksdf_lvec3(tat.add(ku(12u32))))
+                    let tb = ksdf_midpoint(ksdf_lvec3(tat.add(ku(4u32))), ksdf_lvec3(tat.add(ku(16u32))))
+                    let tc = ksdf_midpoint(ksdf_lvec3(tat.add(ku(8u32))), ksdf_lvec3(tat.add(ku(20u32))))
+                    let tmin = ta.min(tb.min(tc))
+                    let tmax = ta.max(tb.max(tc))
+                    let td = p.sub(p.clamp(tmin, tmax))
+                    let td2 = td.dot(td)
+                    graphics.shaders.begin_if(td2.ge(best2.get()).not())
+                        let (res_delta, res_feat) = ksdf_call_tri_closest(h_tri, p, ta, tb, tc)
+                        let res_d2 = res_delta.dot(res_delta)
+                        graphics.shaders.begin_if(res_d2.lt(best2.get()))
+                            best2.set(res_d2)
+                            best_i.set(cur)
+                            best_delta.set(res_delta)
+                            best_feat.set(res_feat)
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_while()
+        graphics.shaders.end_if()
+
+        graphics.shaders.begin_if(k_ne_u(best_i.get(), ku(K_NONE)))
+            let dist = best2.get().sqrt()
+            graphics.shaders.begin_if(is_open)
+                phi.set(dist.sub(shell))
+            graphics.shaders.begin_else()
+                let at = tris.add(best_i.get().mul(ku(32u32)))
+                let fa = ksdf_midpoint(ksdf_lvec3(at), ksdf_lvec3(at.add(ku(12u32))))
+                let fb = ksdf_midpoint(ksdf_lvec3(at.add(ku(4u32))), ksdf_lvec3(at.add(ku(16u32))))
+                let fc = ksdf_midpoint(ksdf_lvec3(at.add(ku(8u32))), ksdf_lvec3(at.add(ku(20u32))))
+                let fn_mid = k_v3_norm_or(fb.sub(fa).cross(fc.sub(fa)), kv3(kf(0.0f32), kf(0.0f32), kf(1.0f32)))
+                let pseudo = LVec3.new(fn_mid)
+                graphics.shaders.begin_switch(best_feat.get())
+                    graphics.shaders.begin_case(1u32)
+                        pseudo.set(ksdf_pseudo_pair(lat, at, 3u32, 15u32, fn_mid))
+                    graphics.shaders.begin_case(2u32)
+                        pseudo.set(ksdf_pseudo_pair(lat, at, 7u32, 19u32, fn_mid))
+                    graphics.shaders.begin_case(3u32)
+                        pseudo.set(ksdf_pseudo_pair(lat, at, 11u32, 23u32, fn_mid))
+                    graphics.shaders.begin_case(4u32)
+                        pseudo.set(ksdf_pseudo_pair(lat, at, 24u32, 27u32, fn_mid))
+                    graphics.shaders.begin_case(5u32)
+                        pseudo.set(ksdf_pseudo_pair(lat, at, 25u32, 28u32, fn_mid))
+                    graphics.shaders.begin_case(6u32)
+                        pseudo.set(ksdf_pseudo_pair(lat, at, 26u32, 29u32, fn_mid))
+                graphics.shaders.end_switch()
+                let use_neg = best_delta.get().dot(pseudo.get()).lt(kf(0.0f32))
+                phi.set(k_sel_f(use_neg, dist.neg(), dist))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        lat.set_f(sdf_off.add(ku(4u32)).add(idx), phi.get())
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 2: contact_feedback.wgsl accumulate_contact
+// ---------------------------------------------------------------------------
+
+pub fn prog_contact_accumulate() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let frame = k_load_frame()
+        let counts = u4_param(28u32)
+        let timing = f4_param(32u32)
+        let vi = k_flat_id(64u32)
+        let materials = ro_buf(1u32)
+        let verts_b = ro_buf(2u32)
+        let kin_b = ro_buf(3u32)
+        let place_b = ro_buf(8u32)
+        let strainb = ro_buf(9u32)
+        let pages_b = ro_buf(10u32)
+        let cells_b = ro_buf(11u32)
+        let counters_b = ro_buf(12u32)
+        let wet_b = ro_buf(13u32)
+        let out_b = rw_buf(16u32)
+        graphics.shaders.return_if(vi.ge(counts.x))
+        graphics.shaders.return_if(k_ne_u(counters_b.u(ku(7u32)).bit_and(ku(2u32)), ku(0u32)))
+
+        let v_in = verts_b.f4_at(vi)
+        let kin = kin_b.f4_at(vi)
+        let n_z = kin.z.clamp(kf(-1.0f32), kf(1.0f32))
+        let accel = kin.w.max(kf(0.0f32))
+        let adhesion = v_in.w.max(kf(0.0f32))
+        let dt_f = timing.x
+        let dx = frame.origin_dx.w
+        let r_cells = timing.y
+        let x_cells = v_in.xyz().sub(frame.origin_dx.xyz()).div(kv3s(dx))
+        let pages3 = ku3(frame.pages.x, frame.pages.y, frame.pages.z)
+        let pages4 = ku3(
+            frame.pages.x.mul(ku(4u32)),
+            frame.pages.y.mul(ku(4u32)),
+            frame.pages.z.mul(ku(4u32)),
+        )
+        let max_cell = k_u3_to_i3(pages4).sub(ki3(ki(1i32), ki(1i32), ki(1i32)))
+        let gcell = x_cells.sub(kv3s(kf(0.5f32)))
+        let lo = k_v3_to_i3(gcell.sub(kv3s(r_cells)).floor()).max(ki3(ki(0i32), ki(0i32), ki(0i32)))
+        let hi = k_v3_to_i3(gcell.add(kv3s(r_cells)).floor()).min(max_cell)
+        let r2 = r_cells.mul(r_cells)
+        let inv_r = kf(1.0f32).div(r_cells.max(kf(1.0e-6f32)))
+        let has_ws = k_ne_u(counts.y, ku(0u32))
+        let p_limit = counters_b.u(ku(0u32))
+
+        let w_sum = graphics.shaders.local_f32(kf(0.0f32))
+        let pack_sum = graphics.shaders.local_f32(kf(0.0f32))
+        let wet_sum = graphics.shaders.local_f32(kf(0.0f32))
+        let stain_rgb = LVec3.new(kv3s(kf(0.0f32)))
+        let stain_a = graphics.shaders.local_f32(kf(0.0f32))
+        let in_range = lo.x.le(hi.x).and(lo.y.le(hi.y)).and(lo.z.le(hi.z))
+        graphics.shaders.begin_if(in_range)
+            let cz = graphics.shaders.begin_for(lo.z.to_uint(), hi.z.to_uint().add(ku(1u32)), K_UNBOUNDED_ITERS)
+                let cy = graphics.shaders.begin_for(lo.y.to_uint(), hi.y.to_uint().add(ku(1u32)), K_UNBOUNDED_ITERS)
+                    let cx = graphics.shaders.begin_for(lo.x.to_uint(), hi.x.to_uint().add(ku(1u32)), K_UNBOUNDED_ITERS)
+                        let cu = ku3(cx, cy, cz)
+                        let blk = k_u3_shr(cu, 2u32)
+                        let slot = pages_b.u(k_page_of(blk, pages3))
+                        graphics.shaders.continue_if(slot.eq(ku(0u32)))
+                        let lv = cu.bit_and(ku3(ku(3u32), ku(3u32), ku(3u32)))
+                        let bin = slot.sub(ku(1u32)).mul(ku(64u32)).add(lv.x).add(lv.y.mul(ku(4u32))).add(lv.z.mul(ku(16u32)))
+                        let start_p = cells_b.u(bin)
+                        let end_p = cells_b.u(bin.add(ku(1u32))).min(p_limit)
+                        let n = graphics.shaders.begin_for(start_p, end_p, K_UNBOUNDED_ITERS)
+                            let raw = place_b.u4_at(n)
+                            let dpc = k_u3_to_v3(k_u4_xyz(raw)).div(kv3s(kf(K_FX)))
+                            let dv = dpc.sub(x_cells)
+                            let d2 = dv.dot(dv)
+                            graphics.shaders.continue_if(d2.ge(r2))
+                            let attr = strainb.u(n.mul(ku(4u32)).add(ku(3u32)))
+                            let fill = k_fill_of(attr)
+                            let kern = kf(1.0f32).sub(d2.sqrt().mul(inv_r))
+                            let wgt = kern.mul(kern).mul(fill)
+                            graphics.shaders.continue_if(wgt.le(kf(0.0f32)))
+                            let comp = raw.w.as_f32().clamp(kf(0.0f32), kf(1.0f32))
+                            let wet_val = graphics.shaders.local_f32(
+                                materials.f(attr.bit_and(ku(255u32)).mul(ku(24u32)).add(ku(21u32)))
+                            )
+                            graphics.shaders.begin_if(has_ws)
+                                let ws_base = n.mul(ku(4u32))
+                                let sw = graphics.shaders.unpack2x16unorm(wet_b.u(ws_base)).x
+                                wet_val.set(wet_val.get().max(sw))
+                                let amt = graphics.shaders.unpack2x16unorm(wet_b.u(ws_base.add(ku(1u32)))).x
+                                graphics.shaders.begin_if(amt.gt(kf(0.0f32)))
+                                    let rg = graphics.shaders.unpack2x16unorm(wet_b.u(ws_base.add(ku(2u32))))
+                                    let bm = graphics.shaders.unpack2x16unorm(wet_b.u(ws_base.add(ku(3u32))))
+                                    let w_amt = wgt.mul(amt)
+                                    stain_rgb.set(stain_rgb.get().add(kv3(rg.x, rg.y, bm.x).times(w_amt)))
+                                    stain_a.set(stain_a.get().add(w_amt))
+                                graphics.shaders.end_if()
+                            graphics.shaders.end_if()
+                            w_sum.set(w_sum.get().add(wgt))
+                            pack_sum.set(pack_sum.get().add(
+                                wgt.mul(kf(0.35f32).add(
+                                    kf(0.65f32).mul(comp.mul(kf(2.0f32)).clamp(kf(0.0f32), kf(1.0f32)))
+                                ))
+                            ))
+                            wet_sum.set(wet_sum.get().add(wgt.mul(wet_val.get())))
+                        graphics.shaders.end_for()
+                    graphics.shaders.end_for()
+                graphics.shaders.end_for()
+            graphics.shaders.end_for()
+        graphics.shaders.end_if()
+
+        let ob = vi.mul(ku(8u32))
+        let no_ws_low = has_ws.not().and(
+            wet_sum.get().le(kf(0.06f32).mul(w_sum.get()))
+        ).and(
+            out_b.f(ob.add(ku(1u32))).le(kf(0.06f32))
+        )
+        graphics.shaders.begin_if(no_ws_low)
+            let b1_pw = out_b.f4(ob)
+            let b1_st = out_b.f4(ob.add(ku(4u32)))
+            let supply = kf(1.0f32).sub(w_sum.get().neg().exp())
+            let wet_avg = wet_sum.get().div(w_sum.get().max(kf(1.0e-6f32)))
+            let facing = kf(0.65f32).add(kf(0.35f32).mul(k_smoothstep(kf(-0.8f32), kf(0.6f32), n_z)))
+            let capacity = facing.mul(supply).mul(
+                kf(0.55f32).add(kf(0.45f32).mul(pack_sum.get()).div(w_sum.get().max(kf(1.0e-6f32))))
+            )
+            let gain = supply.mul(
+                kf(6.0f32).add(kf(0.06f32).mul(adhesion))
+            ).mul(kf(1.0f32).add(wet_avg))
+            let release = kf(9.81f32).add(adhesion.div(kf(130.0f32).mul(frame.origin_dx.w)))
+            let loss = kf(4.5f32).mul(
+                accel.div(release).sub(kf(1.0f32)).max(kf(0.0f32))
+            ).mul(kf(1.0f32).sub(kf(0.8f32).mul(b1_pw.y)))
+            let rate = gain.add(loss)
+            let b1_x = graphics.shaders.local_f32(b1_pw.x)
+            graphics.shaders.begin_if(rate.gt(kf(0.0f32)))
+                let equilibrium = capacity.mul(gain).div(rate)
+                b1_x.set(equilibrium.mix(b1_pw.x, rate.neg().mul(dt_f).exp()))
+            graphics.shaders.end_if()
+            let b1_y = wet_avg.max(b1_pw.y).mix(
+                b1_pw.y,
+                kf(-9.0f32).mul(supply).mul(dt_f).exp()
+            ).mul(kf(-0.12f32).mul(loss).mul(dt_f).exp())
+            out_b.set_f4(ob, kv4(b1_x.get(), b1_y, b1_pw.z, b1_pw.w))
+            out_b.set_f4(ob.add(ku(4u32)), b1_st)
+            graphics.shaders.return_now()
+        graphics.shaders.end_if()
+
+        graphics.shaders.begin_if(w_sum.get().le(kf(1.0e-6f32)))
+            let shed_thresh = kf(85.0f32).add(kf(0.25f32).mul(adhesion.min(kf(500.0f32))))
+            graphics.shaders.begin_if(accel.gt(shed_thresh))
+                let b2_pw = out_b.f4(ob)
+                let b2_st = out_b.f4(ob.add(ku(4u32)))
+                let excess = accel.sub(shed_thresh).div(shed_thresh.max(kf(1.0f32)))
+                let shed_rate = excess.mul(kf(4.5f32)).min(kf(18.0f32))
+                let b2_x = b2_pw.x.mul(shed_rate.neg().mul(dt_f).exp())
+                let b2_y = b2_pw.y.mul(shed_rate.neg().mul(kf(0.12f32)).mul(dt_f).exp())
+                out_b.set_f4(ob, kv4(b2_x, b2_y, b2_pw.z, b2_pw.w))
+                out_b.set_f4(ob.add(ku(4u32)), b2_st)
+            graphics.shaders.end_if()
+            graphics.shaders.return_now()
+        graphics.shaders.end_if()
+
+        let orient = kf(0.60f32).add(kf(0.40f32).mul(k_smoothstep(kf(-0.8f32), kf(0.6f32), n_z)))
+        let wet_inst = wet_sum.get().div(w_sum.get()).clamp(kf(0.0f32), kf(1.0f32))
+        let cov = w_sum.get().mul(kf(0.55f32)).clamp(kf(0.0f32), kf(1.0f32))
+        let cur_pw = out_b.f4(ob)
+        let cur_st = out_b.f4(ob.add(ku(4u32)))
+        let pack_target = pack_sum.get().div(w_sum.get()).clamp(kf(0.0f32), kf(1.0f32))
+        let pack_rate = kf(6.0f32).add(kf(0.06f32).mul(adhesion.min(kf(500.0f32)))).mul(
+            kf(1.0f32).add(kf(0.8f32).mul(wet_inst))
+        ).mul(orient)
+        let pack_gain = kf(1.0f32).sub(cov.neg().mul(pack_rate).mul(dt_f).exp())
+        let new_px = cur_pw.x.add(
+            kf(1.0f32).sub(cur_pw.x).mul(pack_gain).mul(pack_target)
+        ).clamp(kf(0.0f32), kf(1.0f32))
+        let new_py = graphics.shaders.local_f32(cur_pw.y)
+        graphics.shaders.begin_if(wet_inst.gt(cur_pw.y))
+            let wet_gain = kf(1.0f32).sub(cov.neg().mul(kf(9.0f32)).mul(dt_f).exp())
+            new_py.set(cur_pw.y.add(wet_inst.sub(cur_pw.y).mul(wet_gain)).clamp(kf(0.0f32), kf(1.0f32)))
+        graphics.shaders.end_if()
+        let new_st = LVec4.new(cur_st)
+        graphics.shaders.begin_if(stain_a.get().gt(kf(1.0e-6f32)))
+            let sa = stain_a.get()
+            let s_rgb = stain_rgb.get().div(kv3s(sa)).clamp(kv3s(kf(0.0f32)), kv3s(kf(1.0f32)))
+            let s_amt = sa.div(w_sum.get()).clamp(kf(0.0f32), kf(1.0f32))
+            let s_gain = kf(1.0f32).sub(cov.neg().mul(kf(10.0f32)).mul(dt_f).exp()).mul(s_amt)
+            let out_a = cur_st.w.add(kf(1.0f32).sub(cur_st.w).mul(s_gain)).clamp(kf(0.0f32), kf(1.0f32))
+            let out_rgb = cur_st.xyz().times(cur_st.w).times(kf(1.0f32).sub(s_gain)).add(
+                s_rgb.times(s_gain)
+            ).div(kv3s(out_a.max(kf(1.0e-6f32))))
+            let out_clamped = out_rgb.clamp(kv3s(kf(0.0f32)), kv3s(kf(1.0f32)))
+            new_st.set(kv4(out_clamped.x, out_clamped.y, out_clamped.z, out_a))
+        graphics.shaders.end_if()
+        out_b.set_f4(ob, kv4(new_px, new_py.get(), cur_pw.z, cur_pw.w))
+        out_b.set_f4(ob.add(ku(4u32)), new_st.get())
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+}

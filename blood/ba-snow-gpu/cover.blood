@@ -1,0 +1,2328 @@
+namespace ba_snow_gpu
+
+// Resting cover sampler: fills snow of any depth on any triangle mesh as MPM
+// particles. Exact pure-Blood port of crates/ba-snow-gpu/src/cover.rs.
+
+priv const cov_MERGE_EPS: f32 = 1e-4f32
+priv const cov_INSIDE_EPS: f32 = 1e-4f32
+priv const cov_DEFAULT_DEPTH_M: f32 = 0.05f32
+priv const cov_DEFAULT_EDGE_ROUNDING_M: f32 = 0.030000001192092896f32
+priv const cov_DEFAULT_OVERHANG_M: f32 = 0.0125f32
+priv const cov_WIND_GAIN: f32 = 0.08f32
+priv const cov_SKY_TAPER_M: f32 = 1.0f32
+priv const cov_DIFFUSION_ITERS: u32 = 3u32
+
+/// Parameters of the resting snow cover bake.
+@derive(Eq)
+pub struct CoverConfig {
+    pub depth_m: f32 = 0.05f32,
+    /// World xy region. A degenerate axis (min == max) takes the receiver bounds.
+    pub min: [f32; 2] = [0.0f32, 0.0f32],
+    pub max: [f32; 2] = [0.0f32, 0.0f32],
+    /// Default 58; depth fades from 0.7x this slope to zero at this slope.
+    pub max_slope_deg: f32 = 58.0f32,
+    /// Default 0.6 * depth (also selected by any negative value).
+    pub edge_rounding_m: f32 = 0.030000001192092896f32,
+    /// Default 0.25 * depth (also selected by any negative value).
+    pub overhang_m: f32 = 0.0125f32,
+    /// Relative low-frequency depth variation, 0..1, default 0.12.
+    pub undulation: f32 = 0.12f32,
+    pub undulation_scale_m: f32 = 0.6f32,
+    /// Interior particle jitter, 0..1, default 0.6.
+    pub grain: f32 = 0.6f32,
+    /// Minimum open vertical height above a surface for it to receive snow.
+    pub clearance_m: f32 = 0.001f32,
+    /// How strongly surfaces under a ceiling lose snow, 0..1, default 1.
+    pub sky_exposure: f32 = 1.0f32,
+    /// Wind in m/s; thickens lee edges and thins windward edges.
+    pub wind: [f32; 2] = [0.0f32, 0.0f32],
+    pub material: u32 = 0u32,
+    pub seed: u32 = 0u32,
+    /// Width in metres over which the outer min/max perimeter tapers and
+    /// conforms smoothly (height and normal) onto the underlying receiver
+    /// surface. 0.0 (default) keeps the rounded free-edge profile.
+    pub feather_m: f32 = 0.0f32,
+}
+
+pub fn CoverConfig.default() -> CoverConfig {
+    CoverConfig {
+        depth_m: cov_DEFAULT_DEPTH_M,
+        min: [0.0f32, 0.0f32],
+        max: [0.0f32, 0.0f32],
+        max_slope_deg: 58.0f32,
+        edge_rounding_m: cov_DEFAULT_EDGE_ROUNDING_M,
+        overhang_m: cov_DEFAULT_OVERHANG_M,
+        undulation: 0.12f32,
+        undulation_scale_m: 0.6f32,
+        grain: 0.6f32,
+        clearance_m: 0.001f32,
+        sky_exposure: 1.0f32,
+        wind: [0.0f32, 0.0f32],
+        material: 0u32,
+        seed: 0u32,
+        feather_m: 0.0f32,
+    }
+}
+
+pub fn CoverConfig.validate(cfg: CoverConfig) fails { SnowError } {
+    let _ = cov_resolve_config(cfg, 1.0f32)?
+}
+
+/// Triangle mesh that can carry snow, or only block it when holds_snow is false.
+@derive(Eq)
+pub struct Receiver {
+    pub vertices: Vec<[f32; 3]> = Vec.new<[f32; 3]>(),
+    pub triangles: Vec<[u32; 3]> = Vec.new<[u32; 3]>(),
+    pub holds_snow: bool = false,
+}
+
+/// Debug heightfield of the cover top surface, metres. NEG_INFINITY where bare.
+@derive(Eq)
+pub struct CoverTop {
+    pub min: [f32; 2] = [0.0f32, 0.0f32],
+    pub max: [f32; 2] = [0.0f32, 0.0f32],
+    pub spacing_m: f32 = 0.0f32,
+    pub cols: u64 = 0u64,
+    pub rows: u64 = 0u64,
+    pub heights: Vec<f32> = Vec.new<f32>(),
+}
+
+/// Receiver ground height and upward normal field used to smoothly conform a
+/// feathered snow cover's outer perimeter onto surrounding static terrain.
+@derive(Eq)
+pub struct CoverSkirt {
+    pub min: [f32; 2] = [0.0f32, 0.0f32],
+    pub max: [f32; 2] = [0.0f32, 0.0f32],
+    pub feather_m: f32 = 0.0f32,
+    pub depth_m: f32 = 0.0f32,
+    pub spacing_m: f32 = 0.0f32,
+    pub cols: u64 = 0u64,
+    pub rows: u64 = 0u64,
+    /// Lowest snow-holding receiver surface z per lattice column (NEG_INFINITY where absent).
+    pub ground_z: Vec<f32> = Vec.new<f32>(),
+    /// Unit upward receiver normal per lattice column ([0, 0, 1] where absent).
+    pub ground_n: Vec<[f32; 3]> = Vec.new<[f32; 3]>(),
+}
+
+/// Samples (ground_z, unit_upward_normal) at world (x, y) using bilinear
+/// interpolation inside the lattice and tangent-plane linear extrapolation
+/// outside.
+pub fn CoverSkirt.sample(s: CoverSkirt, x: f32, y: f32) -> Option<(f32, [f32; 3])> {
+    if s.cols == 0u64 || s.rows == 0u64 || s.spacing_m <= 0.0f32 {
+        return .None
+    }
+    let fx = (x - s.min[0]) / s.spacing_m - 0.5f32
+    let fy = (y - s.min[1]) / s.spacing_m - 0.5f32
+    let max_x = (s.cols - 1u64).to_f32()
+    let max_y = (s.rows - 1u64).to_f32()
+    let cx = std.f32.clamp(fx, 0.0f32, max_x)
+    let cy = std.f32.clamp(fy, 0.0f32, max_y)
+    let ix0 = std.f32.floor(cx).to_u64()
+    let iy0 = std.f32.floor(cy).to_u64()
+    let ix1 = if ix0 + 1u64 < s.cols { ix0 + 1u64 } else { s.cols - 1u64 }
+    let iy1 = if iy0 + 1u64 < s.rows { iy0 + 1u64 } else { s.rows - 1u64 }
+    let tx = cx - ix0.to_f32()
+    let ty = cy - iy0.to_f32()
+    let ixs: [u64; 2] = [ix0, ix1]
+    let wys: [f32; 2] = [1.0f32 - ty, ty]
+    let wxs: [f32; 2] = [1.0f32 - tx, tx]
+
+    let z_sum = 0.0f32
+    let n_sum: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let w_sum = 0.0f32
+    let ai = 0u64
+    while ai < 2u64 {
+        let wx = wxs[ai]
+        let ix = ixs[ai]
+        let bi = 0u64
+        while bi < 2u64 {
+            let wy = wys[bi]
+            let iy = if bi == 0u64 { iy0 } else { iy1 }
+            let w = wx * wy
+            if w > 0.0f32 {
+                let idx = iy * s.cols + ix
+                let z = s.ground_z[idx]
+                if std.f32.is_finite(z) {
+                    let n = s.ground_n[idx]
+                    z_sum += w * z
+                    n_sum[0] += w * n[0]
+                    n_sum[1] += w * n[1]
+                    n_sum[2] += w * n[2]
+                    w_sum += w
+                }
+            }
+            bi += 1u64
+        }
+        ai += 1u64
+    }
+    if w_sum <= 1e-6f32 {
+        return .None
+    }
+    let z0 = z_sum / w_sum
+    let nl = std.f32.sqrt(n_sum[0] * n_sum[0] + n_sum[1] * n_sum[1] + n_sum[2] * n_sum[2])
+    let n = if nl > 1e-6f32 {
+        [n_sum[0] / nl, n_sum[1] / nl, n_sum[2] / nl]
+    } else {
+        [0.0f32, 0.0f32, 1.0f32]
+    }
+    let ex = (fx - cx) * s.spacing_m
+    let ey = (fy - cy) * s.spacing_m
+    let z1 = if (ex != 0.0f32 || ey != 0.0f32) && n[2] > 0.1f32 {
+        z0 - (n[0] * ex + n[1] * ey) / n[2]
+    } else {
+        z0
+    }
+    return .Some((z1, n))
+}
+
+pub fn smootherstep(t: f32) -> f32 {
+    let u = std.f32.clamp(t, 0.0f32, 1.0f32)
+    u * u * u * (u * (u * 6.0f32 - 15.0f32) + 10.0f32)
+}
+
+priv struct cov_Resolved {
+    priv depth_m: f32,
+    priv overhang_m: f32,
+    priv undulation: f32,
+    priv undulation_scale_m: f32,
+    priv grain: f32,
+    priv clearance_m: f32,
+    priv sky_exposure: f32,
+    priv wind: [f32; 2],
+    priv wind_speed: f32,
+    priv material: u32,
+    priv seed: u32,
+    priv feather_m: f32,
+    priv min: [f32; 2],
+    priv max: [f32; 2],
+    priv max_slope_rad: f32,
+    priv fade_start_rad: f32,
+    priv max_tan: f32,
+    priv w_profile: f32,
+    priv cols: u64,
+    priv rows: u64,
+    priv spacing: f32,
+}
+
+@derive(Copy)
+priv struct cov_RawTri {
+    priv p: [[f32; 3]; 3],
+    priv n: [f32; 3],
+    priv recv: u32,
+}
+
+priv struct cov_RasterTri {
+    priv x0: f32,
+    priv y0: f32,
+    priv z0: f32,
+    priv x1: f32,
+    priv y1: f32,
+    priv z1: f32,
+    priv x2: f32,
+    priv y2: f32,
+    priv z2: f32,
+    priv area: f32,
+    priv n: [f32; 3],
+    priv recv: u32,
+    priv ix0: u32,
+    priv ix1: u32,
+    priv iy0: u32,
+    priv iy1: u32,
+}
+
+@derive(Copy)
+priv struct cov_RowHit {
+    priv row: u32,
+    priv col: u32,
+    priv z: f32,
+    priv n: [f32; 3],
+    priv recv: u32,
+    priv seq: u64,
+}
+
+@derive(Copy)
+priv struct cov_MergedHit {
+    priv z: f32,
+    priv n: [f32; 3],
+    priv recv: u32,
+}
+
+@derive(Copy)
+priv struct cov_Support {
+    priv col: u32,
+    priv layer: u32,
+    priv z: f32,
+    priv n: [f32; 3],
+    priv base_depth: f32,
+    priv d: f32,
+    priv sky_d: f32,
+    priv out_x: f32,
+    priv out_y: f32,
+    priv thick: f32,
+    priv free_dirs: u8,
+    priv has_ceiling: bool,
+}
+
+@derive(Copy)
+priv struct cov_Cap {
+    priv col: u32,
+    priv base: f32,
+    priv thick: f32,
+    priv ord: u64,
+}
+
+@derive(Copy)
+priv struct cov_QEntry {
+    priv col: u32,
+    priv steps: u32,
+    priv src: u32,
+}
+
+@derive(Copy)
+priv struct cov_NonTwo {
+    priv a: u32,
+    priv b: u32,
+    priv count: u32,
+}
+
+@derive(Copy)
+priv struct cov_WeldEntry {
+    priv k0: u32,
+    priv k1: u32,
+    priv k2: u32,
+    priv vi: u32,
+}
+
+priv fn cov_cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn cov_resolve_len(value: f32, ratio: f32, depth_m: f32, name: str) -> f32 fails { SnowError } {
+    if !std.f32.is_finite(value) {
+        fail err_config("${name} is not finite")
+    }
+    if value < 0.0f32 {
+        return ratio * depth_m
+    }
+    let default_abs = ratio * cov_DEFAULT_DEPTH_M
+    if std.f32.abs(value - default_abs) <= 1e-9f32 && depth_m != cov_DEFAULT_DEPTH_M {
+        return ratio * depth_m
+    }
+    value
+}
+
+priv fn cov_resolve_config(cfg: CoverConfig, spacing: f32) -> cov_Resolved fails { SnowError } {
+    if !std.f32.is_finite(spacing) || spacing <= 0.0f32 {
+        fail err_config("spacing_m must be finite and positive")
+    }
+    if !std.f32.is_finite(cfg.depth_m) || cfg.depth_m <= 0.0f32 {
+        fail err_config("depth_m must be finite and positive")
+    }
+    let bounds: [f32; 4] = [cfg.min[0], cfg.min[1], cfg.max[0], cfg.max[1]]
+    let bi = 0u64
+    while bi < 4u64 {
+        if !std.f32.is_finite(bounds[bi]) {
+            fail err_config("cover bounds component ${bi} is not finite")
+        }
+        bi += 1u64
+    }
+    let axis = 0u64
+    while axis < 2u64 {
+        if cfg.min[axis] > cfg.max[axis] {
+            fail err_config("min bound exceeds max bound")
+        }
+        axis += 1u64
+    }
+    if !std.f32.is_finite(cfg.max_slope_deg) || cfg.max_slope_deg <= 0.0f32 || cfg.max_slope_deg > 90.0f32 {
+        fail err_config("max_slope_deg must be finite in (0, 90]")
+    }
+    let edge_rounding_m = cov_resolve_len(cfg.edge_rounding_m, 0.6f32, cfg.depth_m, "edge_rounding_m")?
+    let overhang_m = cov_resolve_len(cfg.overhang_m, 0.25f32, cfg.depth_m, "overhang_m")?
+    if !std.f32.is_finite(cfg.undulation) || cfg.undulation < 0.0f32 || cfg.undulation > 1.0f32 {
+        fail err_config("undulation must be finite in 0..=1")
+    }
+    if !std.f32.is_finite(cfg.undulation_scale_m) || cfg.undulation_scale_m <= 0.0f32 {
+        fail err_config("undulation_scale_m must be finite and positive")
+    }
+    if !std.f32.is_finite(cfg.grain) || cfg.grain < 0.0f32 || cfg.grain > 1.0f32 {
+        fail err_config("grain must be finite in 0..=1")
+    }
+    if !std.f32.is_finite(cfg.clearance_m) || cfg.clearance_m < 0.0f32 {
+        fail err_config("clearance_m must be finite and non-negative")
+    }
+    if !std.f32.is_finite(cfg.sky_exposure) || cfg.sky_exposure < 0.0f32 || cfg.sky_exposure > 1.0f32 {
+        fail err_config("sky_exposure must be finite in 0..=1")
+    }
+    if !std.f32.is_finite(cfg.wind[0]) || !std.f32.is_finite(cfg.wind[1]) {
+        fail err_config("wind components must be finite")
+    }
+    if !std.f32.is_finite(cfg.feather_m) || cfg.feather_m < 0.0f32 {
+        fail err_config("feather_m must be finite and non-negative")
+    }
+    let max_slope_rad = f32_to_radians(cfg.max_slope_deg)
+    let cos_slope = std.f32.max(std.f32.cos(max_slope_rad), 1e-6f32)
+    let max_tan = std.f32.sin(max_slope_rad) / cos_slope
+    if !std.f32.is_finite(max_tan) {
+        fail err_config("slope tangent is not finite")
+    }
+    let wind_speed = std.f32.sqrt(cfg.wind[0] * cfg.wind[0] + cfg.wind[1] * cfg.wind[1])
+    if !std.f32.is_finite(wind_speed) {
+        fail err_config("wind magnitude overflowed")
+    }
+    let w_profile = edge_rounding_m + overhang_m
+    if !std.f32.is_finite(w_profile) {
+        fail err_config("edge_rounding_m + overhang_m overflowed")
+    }
+    cov_Resolved {
+        depth_m: cfg.depth_m,
+        overhang_m: overhang_m,
+        undulation: cfg.undulation,
+        undulation_scale_m: cfg.undulation_scale_m,
+        grain: cfg.grain,
+        clearance_m: cfg.clearance_m,
+        sky_exposure: cfg.sky_exposure,
+        wind: cfg.wind,
+        wind_speed: wind_speed,
+        material: cfg.material,
+        seed: cfg.seed,
+        feather_m: cfg.feather_m,
+        min: cfg.min,
+        max: cfg.max,
+        max_slope_rad: max_slope_rad,
+        fade_start_rad: 0.7f32 * max_slope_rad,
+        max_tan: max_tan,
+        w_profile: w_profile,
+        cols: 0u64,
+        rows: 0u64,
+        spacing: spacing,
+    }
+}
+
+priv fn cov_clean_bits(v: f32) -> u32 {
+    if v == 0.0f32 {
+        0u32
+    } else {
+        std.f32.to_bits(v)
+    }
+}
+
+priv fn cov_position_key(p: [f32; 3]) -> [u32; 3] {
+    [cov_clean_bits(p[0]), cov_clean_bits(p[1]), cov_clean_bits(p[2])]
+}
+
+priv fn cov_cmp_weld(a: cov_WeldEntry, b: cov_WeldEntry) -> Ordering {
+    let c0 = u32_cmp(a.k0, b.k0)
+    if c0 != std.Ordering.Equal {
+        return c0
+    }
+    let c1 = u32_cmp(a.k1, b.k1)
+    if c1 != std.Ordering.Equal {
+        return c1
+    }
+    u32_cmp(a.k2, b.k2)
+}
+
+priv fn cov_receiver_is_closed_fast(vertices: [[f32; 3]], triangles: [[u32; 3]]) -> bool {
+    let raw = Vec.with_capacity<u64>(triangles.len() * 3u64)
+    let ti = 0u64
+    while ti < triangles.len() {
+        let tri = triangles[ti]
+        let p0 = vertices[tri[0].to_u64()]
+        let p1 = vertices[tri[1].to_u64()]
+        let p2 = vertices[tri[2].to_u64()]
+        let ab: [f32; 3] = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]]
+        let ac: [f32; 3] = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]]
+        let n = cov_cross3(ab, ac)
+        let l2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2]
+        if l2 != 0.0f32 {
+            let k = 0u64
+            while k < 3u64 {
+                let a = tri[k]
+                let b = tri[(k + 1u64) % 3u64]
+                let lo = if a < b { a } else { b }
+                let hi = if a < b { b } else { a }
+                raw.push((lo.to_u64() << 32u64) | hi.to_u64())
+                k += 1u64
+            }
+        }
+        ti += 1u64
+    }
+    if raw.is_empty() {
+        return false
+    }
+    raw.sort_u64()
+    let non_two = Vec.with_capacity<cov_NonTwo>(raw.len())
+    let i = 0u64
+    while i < raw.len() {
+        let k = raw[i]
+        let j = i + 1u64
+        while j < raw.len() && raw[j] == k {
+            j += 1u64
+        }
+        let count = (j - i).to_u32()
+        if count != 2u32 {
+            non_two.push(cov_NonTwo {
+                a: (k >> 32u64).to_u32(),
+                b: k.to_u32(),
+                count: count,
+            })
+        }
+        i = j
+    }
+    if non_two.is_empty() {
+        return true
+    }
+    let entries = Vec.with_capacity<cov_WeldEntry>(non_two.len() * 2u64)
+    let ni = 0u64
+    while ni < non_two.len() {
+        let nt = non_two[ni]
+        let ka = cov_position_key(vertices[nt.a.to_u64()])
+        entries.push(cov_WeldEntry { k0: ka[0], k1: ka[1], k2: ka[2], vi: nt.a })
+        let kb = cov_position_key(vertices[nt.b.to_u64()])
+        entries.push(cov_WeldEntry { k0: kb[0], k1: kb[1], k2: kb[2], vi: nt.b })
+        ni += 1u64
+    }
+    entries.sort_by { a, b => cov_cmp_weld(a, b) }
+    let vmap = Map.with_capacity<u32, u32>(non_two.len() * 2u64)
+    let cur_id = 0u32
+    let has_prev = false
+    let pk0 = 0u32
+    let pk1 = 0u32
+    let pk2 = 0u32
+    let ei = 0u64
+    while ei < entries.len() {
+        let e = entries[ei]
+        let differs = !has_prev || e.k0 != pk0 || e.k1 != pk1 || e.k2 != pk2
+        if differs && has_prev {
+            cur_id += 1u32
+        }
+        if differs {
+            pk0 = e.k0
+            pk1 = e.k1
+            pk2 = e.k2
+            has_prev = true
+        }
+        vmap.insert(e.vi, cur_id)
+        ei += 1u64
+    }
+    let edges = Map.with_capacity<u64, u32>(non_two.len())
+    let nj = 0u64
+    while nj < non_two.len() {
+        let nt = non_two[nj]
+        let wa = vmap.lookup(nt.a) ?? 0u32
+        let wb = vmap.lookup(nt.b) ?? 0u32
+        let lo = if wa < wb { wa } else { wb }
+        let hi = if wa < wb { wb } else { wa }
+        let edge = (lo.to_u64() << 32u64) | hi.to_u64()
+        let prev = edges.lookup(edge) ?? 0u32
+        edges.insert(edge, prev + nt.count)
+        nj += 1u64
+    }
+    let vals = edges.values_view()
+    let vi = 0u64
+    while vi < vals.len() {
+        if vals[vi] != 2u32 {
+            return false
+        }
+        vi += 1u64
+    }
+    true
+}
+
+priv fn cov_build_geometry(
+    receivers: [Receiver],
+    cfg: CoverConfig,
+    spacing: f32,
+) -> (Vec<cov_RawTri>, Vec<bool>, Vec<bool>, [f32; 2], [f32; 2]) fails { SnowError } {
+    if receivers.len() == 0u64 {
+        fail err_geom("receivers is empty")
+    }
+    let cull_x = cfg.min[0] < cfg.max[0]
+    let cull_y = cfg.min[1] < cfg.max[1]
+    let pad = 3.0f32 * spacing
+    let x_lo = cfg.min[0] - pad
+    let x_hi = cfg.max[0] + pad
+    let y_lo = cfg.min[1] - pad
+    let y_hi = cfg.max[1] + pad
+
+    let total_input_tris = 0u64
+    let rcount = 0u64
+    while rcount < receivers.len() {
+        total_input_tris += receivers[rcount].triangles.len()
+        rcount += 1u64
+    }
+    let tris = Vec.with_capacity<cov_RawTri>(total_input_tris)
+    let closed = Vec.filled<bool>(receivers.len(), false)
+    let holds = Vec.filled<bool>(receivers.len(), false)
+    let lo: [f32; 2] = [std.f32.INFINITY, std.f32.INFINITY]
+    let hi: [f32; 2] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    let total_valid_tris = 0u64
+    let ri = 0u64
+    while ri < receivers.len() {
+        holds[ri] = receivers[ri].holds_snow
+        let verts_len = receivers[ri].vertices.len()
+        let vi = 0u64
+        while vi < verts_len {
+            let v = receivers[ri].vertices[vi]
+            if !std.f32.is_finite(v[0]) || !std.f32.is_finite(v[1]) || !std.f32.is_finite(v[2]) {
+                fail err_geom("receiver ${ri} vertex ${vi} is not finite")
+            }
+            vi += 1u64
+        }
+        let recv_in_window = 0u64
+        let any_downward = false
+        let ti = 0u64
+        while ti < receivers[ri].triangles.len() {
+            let tri = receivers[ri].triangles[ti]
+            let p: [[f32; 3]; 3] = [[0.0f32; 3]; 3]
+            let k = 0u64
+            while k < 3u64 {
+                let idx = tri[k]
+                let idx_u = idx.to_u64()
+                if idx_u >= verts_len {
+                    fail err_geom("receiver ${ri} triangle ${ti} index ${idx} out of range ${verts_len}")
+                }
+                p[k] = receivers[ri].vertices[idx_u]
+                k += 1u64
+            }
+            let tri_max_x = std.f32.max(std.f32.max(p[0][0], p[1][0]), p[2][0])
+            let tri_min_x = std.f32.min(std.f32.min(p[0][0], p[1][0]), p[2][0])
+            let tri_max_y = std.f32.max(std.f32.max(p[0][1], p[1][1]), p[2][1])
+            let tri_min_y = std.f32.min(std.f32.min(p[0][1], p[1][1]), p[2][1])
+            let outside_x = cull_x && (tri_max_x < x_lo || tri_min_x > x_hi)
+            let outside_y = cull_y && (tri_max_y < y_lo || tri_min_y > y_hi)
+            if outside_x || outside_y {
+                let ab: [f32; 3] = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]]
+                let ac: [f32; 3] = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]]
+                let n = cov_cross3(ab, ac)
+                let l2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2]
+                if !std.f32.is_finite(l2) {
+                    fail err_geom("receiver ${ri} triangle ${ti} normal is not finite")
+                }
+                if l2 > 0.0f32 {
+                    total_valid_tris += 1u64
+                    if !cull_x {
+                        let q = 0u64
+                        while q < 3u64 {
+                            lo[0] = std.f32.min(lo[0], p[q][0])
+                            hi[0] = std.f32.max(hi[0], p[q][0])
+                            q += 1u64
+                        }
+                    }
+                    if !cull_y {
+                        let q = 0u64
+                        while q < 3u64 {
+                            lo[1] = std.f32.min(lo[1], p[q][1])
+                            hi[1] = std.f32.max(hi[1], p[q][1])
+                            q += 1u64
+                        }
+                    }
+                }
+                ti += 1u64
+                continue
+            }
+            let ab: [f32; 3] = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]]
+            let ac: [f32; 3] = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]]
+            let n = cov_cross3(ab, ac)
+            let len = std.f32.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+            if !std.f32.is_finite(len) {
+                fail err_geom("receiver ${ri} triangle ${ti} normal is not finite")
+            }
+            if len == 0.0f32 {
+                ti += 1u64
+                continue
+            }
+            let normal: [f32; 3] = [n[0] / len, n[1] / len, n[2] / len]
+            if !std.f32.is_finite(normal[0]) || !std.f32.is_finite(normal[1]) || !std.f32.is_finite(normal[2]) {
+                fail err_geom("receiver ${ri} triangle ${ti} normal overflowed")
+            }
+            total_valid_tris += 1u64
+            if !cull_x {
+                let q = 0u64
+                while q < 3u64 {
+                    lo[0] = std.f32.min(lo[0], p[q][0])
+                    hi[0] = std.f32.max(hi[0], p[q][0])
+                    q += 1u64
+                }
+            }
+            if !cull_y {
+                let q = 0u64
+                while q < 3u64 {
+                    lo[1] = std.f32.min(lo[1], p[q][1])
+                    hi[1] = std.f32.max(hi[1], p[q][1])
+                    q += 1u64
+                }
+            }
+            if normal[2] <= 0.0f32 {
+                any_downward = true
+            }
+            tris.push(cov_RawTri { p: p, n: normal, recv: ri.to_u32() })
+            recv_in_window += 1u64
+            ti += 1u64
+        }
+        if recv_in_window > 0u64 && (any_downward || !cull_x || !cull_y) {
+            closed[ri] = cov_receiver_is_closed_fast(receivers[ri].vertices.view_of(), receivers[ri].triangles.view_of())
+        }
+        ri += 1u64
+    }
+    if total_valid_tris == 0u64 {
+        fail err_geom("receivers contain no non-degenerate triangles")
+    }
+    (tris, closed, holds, lo, hi)
+}
+
+priv fn cov_resolve_bounds(
+    cfg: CoverConfig,
+    geo_lo: [f32; 2],
+    geo_hi: [f32; 2],
+) -> ([f32; 2], [f32; 2]) fails { SnowError } {
+    let min: [f32; 2] = [cfg.min[0], cfg.min[1]]
+    let max: [f32; 2] = [cfg.max[0], cfg.max[1]]
+    let axis = 0u64
+    while axis < 2u64 {
+        if min[axis] == max[axis] {
+            min[axis] = geo_lo[axis]
+            max[axis] = geo_hi[axis]
+        }
+        axis += 1u64
+    }
+    let ax2 = 0u64
+    while ax2 < 2u64 {
+        if max[ax2] <= min[ax2] {
+            fail err_geom("cover xy region has zero or negative extent")
+        }
+        let span = max[ax2] - min[ax2]
+        if !std.f32.is_finite(span) {
+            fail err_config("cover xy extent overflowed")
+        }
+        ax2 += 1u64
+    }
+    (min, max)
+}
+
+priv fn cov_cell_range(min_v: f64, max_v: f64, origin: f64, spacing: f64, n: u64) -> Option<(u32, u32)> {
+    let last = (n - 1u64).to_f64()
+    let span = (max_v - min_v) / spacing
+    if !std.f64.is_finite(span) {
+        return .Some((0u32, last.to_u32()))
+    }
+    let lo = std.f64.floor((min_v - origin) / spacing - 0.5f64) - 1.0f64
+    let hi = std.f64.ceil((max_v - origin) / spacing - 0.5f64) + 1.0f64
+    if hi < 0.0f64 || lo > last {
+        return .None
+    }
+    let lo_i = std.f64.min(std.f64.max(lo, 0.0f64), last).to_u32()
+    let hi_i = std.f64.min(std.f64.max(hi, 0.0f64), last).to_u32()
+    if lo_i > hi_i {
+        .None
+    } else {
+        .Some((lo_i, hi_i))
+    }
+}
+
+priv fn cov_build_raster_tris(raw: [cov_RawTri], res: cov_Resolved) -> Vec<cov_RasterTri> {
+    let ox = res.min[0].to_f64()
+    let oy = res.min[1].to_f64()
+    let s = res.spacing.to_f64()
+    let out = Vec.with_capacity<cov_RasterTri>(raw.len())
+    let ti = 0u64
+    while ti < raw.len() {
+        let tri = raw[ti]
+        let a = tri.p[0]
+        let b = tri.p[1]
+        let c = tri.p[2]
+        let area_xy = (b[0] - a[0]).to_f64() * (c[1] - a[1]).to_f64() - (b[1] - a[1]).to_f64() * (c[0] - a[0]).to_f64()
+        if area_xy == 0.0f64 || !std.f64.is_finite(area_xy) {
+            ti += 1u64
+            continue
+        }
+        let positive = if area_xy > 0.0f64 { area_xy } else { -area_xy }
+        let p1 = if area_xy > 0.0f64 { b } else { c }
+        let p2 = if area_xy > 0.0f64 { c } else { b }
+        let xmin = std.f32.min(std.f32.min(a[0], p1[0]), p2[0]).to_f64()
+        let xmax = std.f32.max(std.f32.max(a[0], p1[0]), p2[0]).to_f64()
+        let ymin = std.f32.min(std.f32.min(a[1], p1[1]), p2[1]).to_f64()
+        let ymax = std.f32.max(std.f32.max(a[1], p1[1]), p2[1]).to_f64()
+        let rx = cov_cell_range(xmin, xmax, ox, s, res.cols)
+        if rx is .None {
+            ti += 1u64
+            continue
+        }
+        let ry = cov_cell_range(ymin, ymax, oy, s, res.rows)
+        if ry is .None {
+            ti += 1u64
+            continue
+        }
+        let ixr = rx ?? (0u32, 0u32)
+        let iyr = ry ?? (0u32, 0u32)
+        let area = positive.to_f32()
+        if !std.f32.is_finite(area) || area <= 0.0f32 {
+            ti += 1u64
+            continue
+        }
+        out.push(cov_RasterTri {
+            x0: a[0],
+            y0: a[1],
+            z0: a[2],
+            x1: p1[0],
+            y1: p1[1],
+            z1: p1[2],
+            x2: p2[0],
+            y2: p2[1],
+            z2: p2[2],
+            area: area,
+            n: tri.n,
+            recv: tri.recv,
+            ix0: ixr.0,
+            ix1: ixr.1,
+            iy0: iyr.0,
+            iy1: iyr.1,
+        })
+        ti += 1u64
+    }
+    out
+}
+
+priv fn cov_edge_ok(e: f32, ax: f32, ay: f32, bx: f32, by: f32, tol: f32) -> bool {
+    if e > tol {
+        true
+    } else if e < -tol {
+        false
+    } else {
+        by > ay || (by == ay && bx < ax)
+    }
+}
+
+priv fn cov_raster_hits(
+    tris: [cov_RasterTri],
+    ox: f32,
+    oy: f32,
+    s: f32,
+) -> Vec<cov_RowHit> fails { SnowError } {
+    let cap = 0u64
+    let cti = 0u64
+    while cti < tris.len() {
+        let span_y = tris[cti].iy1.to_u64() - tris[cti].iy0.to_u64() + 1u64
+        let span_x = tris[cti].ix1.to_u64() - tris[cti].ix0.to_u64() + 1u64
+        cap = cap.saturating_add(span_y.saturating_mul(span_x))
+        cti += 1u64
+    }
+    let out = Vec.with_capacity<cov_RowHit>(cap)
+    let ti = 0u64
+    while ti < tris.len() {
+        let t_x0 = tris[ti].x0
+        let t_y0 = tris[ti].y0
+        let t_z0 = tris[ti].z0
+        let t_x1 = tris[ti].x1
+        let t_y1 = tris[ti].y1
+        let t_z1 = tris[ti].z1
+        let t_x2 = tris[ti].x2
+        let t_y2 = tris[ti].y2
+        let t_z2 = tris[ti].z2
+        let t_area = tris[ti].area
+        let t_n = tris[ti].n
+        let t_recv = tris[ti].recv
+        let t_ix0 = tris[ti].ix0
+        let t_ix1 = tris[ti].ix1
+        let t_iy0 = tris[ti].iy0
+        let t_iy1 = tris[ti].iy1
+        let tol = t_area * 1e-6f32
+        let area64 = t_area.to_f64()
+        let r = t_iy0.to_u64()
+        let re = t_iy1.to_u64() + 1u64
+        while r < re {
+            let py = oy + (r.to_f32() + 0.5f32) * s
+            let i = t_ix0.to_u64()
+            let ie = t_ix1.to_u64()
+            while i <= ie {
+                let px = ox + (i.to_f32() + 0.5f32) * s
+                let e0 = (t_x1 - t_x0) * (py - t_y0) - (t_y1 - t_y0) * (px - t_x0)
+                let e1 = (t_x2 - t_x1) * (py - t_y1) - (t_y2 - t_y1) * (px - t_x1)
+                let e2 = (t_x0 - t_x2) * (py - t_y2) - (t_y0 - t_y2) * (px - t_x2)
+                if cov_edge_ok(e0, t_x0, t_y0, t_x1, t_y1, tol)
+                    && cov_edge_ok(e1, t_x1, t_y1, t_x2, t_y2, tol)
+                    && cov_edge_ok(e2, t_x2, t_y2, t_x0, t_y0, tol)
+                {
+                    let z64 = (e1.to_f64() * t_z0.to_f64()
+                        + e2.to_f64() * t_z1.to_f64()
+                        + e0.to_f64() * t_z2.to_f64())
+                        / area64
+                    let z = z64.to_f32()
+                    if !std.f32.is_finite(z) {
+                        fail err_geom("surface height overflowed while rasterising a triangle")
+                    }
+                    out.push(cov_RowHit {
+                        row: r.to_u32(),
+                        col: i.to_u32(),
+                        z: z,
+                        n: t_n,
+                        recv: t_recv,
+                        seq: out.len(),
+                    })
+                }
+                i += 1u64
+            }
+            r += 1u64
+        }
+        ti += 1u64
+    }
+    out
+}
+
+priv fn cov_cmp_rowhit(a: cov_RowHit, b: cov_RowHit) -> Ordering {
+    let cr = u32_cmp(a.row, b.row)
+    if cr != std.Ordering.Equal {
+        return cr
+    }
+    let cc = u32_cmp(a.col, b.col)
+    if cc != std.Ordering.Equal {
+        return cc
+    }
+    let cz = f32_total_cmp(a.z, b.z)
+    if cz != std.Ordering.Equal {
+        return cz
+    }
+    u64_cmp(a.seq, b.seq)
+}
+
+priv fn cov_process_column(
+    col: u64,
+    raw: [cov_RowHit],
+    res: cov_Resolved,
+    closed: [bool],
+    holds: [bool],
+    mut supports: Vec<cov_Support>,
+    mut hit_zs: Vec<f32>,
+    mut solids: Vec<(f32, f32)>,
+    mut col_max_hit: Vec<f32>,
+    mut col_start: Vec<u32>,
+    mut hit_z_start: Vec<u32>,
+    mut solid_start: Vec<u32>,
+    mut zs_buf: Vec<f32>,
+) fails { SnowError } {
+    col_start[col] = supports.len().to_u32()
+    hit_z_start[col] = hit_zs.len().to_u32()
+    solid_start[col] = solids.len().to_u32()
+    if raw.len() == 0u64 {
+        return
+    }
+    let merged = Vec.with_capacity<cov_MergedHit>(raw.len())
+    let hi = 0u64
+    while hi < raw.len() {
+        let h = raw[hi]
+        let handled = false
+        if merged.len() > 0u64 {
+            let last = merged[merged.len() - 1u64]
+            if h.z - last.z < cov_MERGE_EPS {
+                if std.f32.abs(h.n[2]) > std.f32.abs(last.n[2]) {
+                    merged[merged.len() - 1u64] = cov_MergedHit { z: h.z, n: h.n, recv: h.recv }
+                }
+                handled = true
+            }
+        }
+        if !handled {
+            merged.push(cov_MergedHit { z: h.z, n: h.n, recv: h.recv })
+        }
+        hi += 1u64
+    }
+    let mi = 0u64
+    while mi < merged.len() {
+        hit_zs.push(merged[mi].z)
+        mi += 1u64
+    }
+    if merged.len() > 0u64 {
+        col_max_hit[col] = merged[merged.len() - 1u64].z
+    } else {
+        col_max_hit[col] = std.f32.NEG_INFINITY
+    }
+
+    let has_closed = false
+    let ci = 0u64
+    while ci < closed.len() {
+        if closed[ci] {
+            has_closed = true
+        }
+        ci += 1u64
+    }
+    let solid_begin = solids.len()
+    if has_closed {
+        let r = 0u64
+        while r < closed.len() {
+            if closed[r] {
+                let recv_id = r.to_u32()
+                zs_buf.clear()
+                let rh = 0u64
+                while rh < raw.len() {
+                    let h = raw[rh]
+                    if h.recv == recv_id {
+                        let distinct = zs_buf.len() == 0u64 || h.z - zs_buf[zs_buf.len() - 1u64] >= cov_MERGE_EPS
+                        if distinct {
+                            zs_buf.push(h.z)
+                        }
+                    }
+                    rh += 1u64
+                }
+                let k = 0u64
+                while k + 1u64 < zs_buf.len() {
+                    let lo_z = zs_buf[k]
+                    let hi_z = zs_buf[k + 1u64]
+                    if hi_z > lo_z {
+                        solids.push((lo_z, hi_z))
+                    }
+                    k += 2u64
+                }
+            }
+            r += 1u64
+        }
+    }
+    let solid_end = solids.len()
+
+    let m_i = 0u64
+    while m_i < merged.len() {
+        let m = merged[m_i]
+        let r = m.recv.to_u64()
+        let skip_hold = !holds[r]
+        if !skip_hold {
+            let closed_r = closed[r]
+            let skip_slope = false
+            let n_up: [f32; 3] = if closed_r {
+                if m.n[2] <= 0.0f32 {
+                    skip_slope = true
+                    [0.0f32, 0.0f32, 0.0f32]
+                } else {
+                    m.n
+                }
+            } else if m.n[2] < 0.0f32 {
+                [-m.n[0], -m.n[1], -m.n[2]]
+            } else if m.n[2] > 0.0f32 {
+                m.n
+            } else {
+                skip_slope = true
+                [0.0f32, 0.0f32, 0.0f32]
+            }
+            if !skip_slope {
+                let nz = std.f32.abs(n_up[2])
+                let slope = std.f32.acos(std.f32.clamp(nz, -1.0f32, 1.0f32))
+                let skip_by_slope = slope > res.max_slope_rad + 1e-6f32
+                if !skip_by_slope {
+                    let fade = if slope <= res.fade_start_rad {
+                        1.0f32
+                    } else {
+                        let t = (slope - res.fade_start_rad) / (res.max_slope_rad - res.fade_start_rad)
+                        1.0f32 - smootherstep(t)
+                    }
+                    let skip_by_fade = fade <= 0.0f32
+                    if !skip_by_fade {
+                        let ztest = m.z + cov_INSIDE_EPS
+                        let inside = false
+                        let si = solid_begin
+                        while si < solid_end {
+                            let s_lo = solids[si].0
+                            let s_hi = solids[si].1
+                            if s_lo < ztest && ztest < s_hi {
+                                inside = true
+                            }
+                            si += 1u64
+                        }
+                        if !inside {
+                            let gap = std.f32.INFINITY
+                            let lj = m_i + 1u64
+                            while lj < merged.len() {
+                                let later = merged[lj]
+                                if later.z > m.z + cov_MERGE_EPS {
+                                    gap = later.z - m.z
+                                    break
+                                }
+                                lj += 1u64
+                            }
+                            if !(gap < res.clearance_m) {
+                                let allowed = std.f32.min(res.depth_m, gap)
+                                let base_depth = allowed * fade
+                                if !std.f32.is_finite(base_depth) {
+                                    fail err_geom("support snow depth is not finite")
+                                }
+                                if base_depth > 0.0f32 {
+                                    supports.push(cov_Support {
+                                        col: col.to_u32(),
+                                        layer: 0u32,
+                                        z: m.z,
+                                        n: n_up,
+                                        base_depth: base_depth,
+                                        d: 0.0f32,
+                                        sky_d: 0.0f32,
+                                        out_x: 0.0f32,
+                                        out_y: 0.0f32,
+                                        thick: 0.0f32,
+                                        free_dirs: 0u8,
+                                        has_ceiling: std.f32.is_finite(gap),
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        m_i += 1u64
+    }
+}
+
+priv fn cov_find_same_layer(
+    supports: [cov_Support],
+    col_start: [u32],
+    col: u64,
+    layer: u32,
+) -> Option<u64> {
+    let a = col_start[col].to_u64()
+    let b = col_start[col + 1u64].to_u64()
+    let i = a
+    while i < b {
+        if supports[i].layer == layer {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+priv fn cov_find_root(mut parent: Vec<u32>, x_in: u32) -> u32 {
+    let x = x_in
+    while parent[x.to_u64()] != x {
+        let p = parent[x.to_u64()]
+        parent[x.to_u64()] = parent[p.to_u64()]
+        x = parent[x.to_u64()]
+    }
+    x
+}
+
+priv fn cov_union(mut parent: Vec<u32>, a: u32, b: u32) {
+    let ra = cov_find_root(mut parent, a)
+    let rb = cov_find_root(mut parent, b)
+    if ra == rb {
+        return
+    }
+    if ra < rb {
+        parent[rb.to_u64()] = ra
+    } else {
+        parent[ra.to_u64()] = rb
+    }
+}
+
+priv fn cov_build_layers(
+    mut supports: Vec<cov_Support>,
+    col_start: [u32],
+    res: cov_Resolved,
+) -> Vec<Vec<u32>> fails { SnowError } {
+    let n = supports.len()
+    if n > std.u32.MAX.to_u64() {
+        fail err_geom("too many support samples for u32 indices")
+    }
+    let dz_tol = res.spacing * 1e-3f32 + 1e-6f32
+    let threshold = res.spacing * res.max_tan + dz_tol
+    if !std.f32.is_finite(threshold) {
+        fail err_config("slope connectivity threshold overflowed")
+    }
+    let parent = Vec.with_capacity<u32>(n)
+    let pi = 0u64
+    while pi < n {
+        parent.push(pi.to_u32())
+        pi += 1u64
+    }
+    let i = 0u64
+    while i < n {
+        let s = supports[i]
+        let c = s.col.to_u64()
+        let cx = c % res.cols
+        let ry = c / res.cols
+        if cx + 1u64 < res.cols {
+            let nc = c + 1u64
+            let a = col_start[nc].to_u64()
+            let b = col_start[nc + 1u64].to_u64()
+            let off = 0u64
+            while a + off < b {
+                let t = supports[a + off]
+                if std.f32.abs(t.z - s.z) <= threshold {
+                    cov_union(mut parent, i.to_u32(), (a + off).to_u32())
+                }
+                off += 1u64
+            }
+        }
+        if ry + 1u64 < res.rows {
+            let nc = c + res.cols
+            let a = col_start[nc].to_u64()
+            let b = col_start[nc + 1u64].to_u64()
+            let off = 0u64
+            while a + off < b {
+                let t = supports[a + off]
+                if std.f32.abs(t.z - s.z) <= threshold {
+                    cov_union(mut parent, i.to_u32(), (a + off).to_u32())
+                }
+                off += 1u64
+            }
+        }
+        i += 1u64
+    }
+    let root_layer = Vec.filled<u32>(n, std.u32.MAX)
+    let layer_count = 0u32
+    let si = 0u64
+    while si < n {
+        let root = cov_find_root(mut parent, si.to_u32()).to_u64()
+        if root_layer[root] == std.u32.MAX {
+            root_layer[root] = layer_count
+            layer_count += 1u32
+        }
+        let s = supports[si]
+        s.layer = root_layer[root]
+        supports[si] = s
+        si += 1u64
+    }
+    if layer_count == std.u32.MAX {
+        fail err_geom("too many snow layers")
+    }
+    let lc = layer_count.to_u64()
+    let layer_off = Vec.filled<u32>(lc + 1u64, 0u32)
+    let s2 = 0u64
+    while s2 < n {
+        let lid = supports[s2].layer.to_u64()
+        layer_off[lid + 1u64] += 1u32
+        s2 += 1u64
+    }
+    let li = 0u64
+    while li < lc {
+        layer_off[li + 1u64] += layer_off[li]
+        li += 1u64
+    }
+    let cursor = Vec.with_capacity<u32>(lc)
+    let ci = 0u64
+    while ci < lc {
+        cursor.push(layer_off[ci])
+        ci += 1u64
+    }
+    let layer_members = Vec.filled<u32>(n, 0u32)
+    let sm = 0u64
+    while sm < n {
+        let s = supports[sm]
+        let lid = s.layer.to_u64()
+        let slot = cursor[lid].to_u64()
+        layer_members[slot] = sm.to_u32()
+        cursor[lid] += 1u32
+        sm += 1u64
+    }
+    let layers = Vec.with_capacity<Vec<u32>>(lc)
+    let lid2 = 0u64
+    while lid2 < lc {
+        let a = layer_off[lid2].to_u64()
+        let b = layer_off[lid2 + 1u64].to_u64()
+        let members = Vec.with_capacity<u32>(b - a)
+        let k = a
+        while k < b {
+            members.push(layer_members[k])
+            k += 1u64
+        }
+        layers.push(move members)
+        lid2 += 1u64
+    }
+    layers
+}
+
+priv fn cov_free_side(
+    supports: [cov_Support],
+    col_start: [u32],
+    col_max_hit: [f32],
+    nc: u64,
+    layer: u32,
+    z: f32,
+) -> bool {
+    cov_find_same_layer(supports, col_start, nc, layer).is_none() && col_max_hit[nc] <= z + cov_MERGE_EPS
+}
+
+priv fn cov_compute_free_dirs(
+    mut supports: Vec<cov_Support>,
+    col_start: [u32],
+    col_max_hit: [f32],
+    res: cov_Resolved,
+) {
+    let i = 0u64
+    while i < supports.len() {
+        let s = supports[i]
+        let c = s.col.to_u64()
+        let cx = c % res.cols
+        let ry = c / res.cols
+        let dirs = 0u8
+        let border_free = res.feather_m <= 0.0f32
+        if (cx == 0u64 && border_free)
+            || (cx > 0u64 && cov_free_side(supports.view_of(), col_start, col_max_hit, c - 1u64, s.layer, s.z))
+        {
+            dirs = dirs | 1u8
+        }
+        if (cx + 1u64 >= res.cols && border_free)
+            || (cx + 1u64 < res.cols && cov_free_side(supports.view_of(), col_start, col_max_hit, c + 1u64, s.layer, s.z))
+        {
+            dirs = dirs | 2u8
+        }
+        if (ry == 0u64 && border_free)
+            || (ry > 0u64 && cov_free_side(supports.view_of(), col_start, col_max_hit, c - res.cols, s.layer, s.z))
+        {
+            dirs = dirs | 4u8
+        }
+        if (ry + 1u64 >= res.rows && border_free)
+            || (ry + 1u64 < res.rows && cov_free_side(supports.view_of(), col_start, col_max_hit, c + res.cols, s.layer, s.z))
+        {
+            dirs = dirs | 8u8
+        }
+        s.free_dirs = dirs
+        supports[i] = s
+        i += 1u64
+    }
+}
+
+priv fn cov_relax_from(mut supports: Vec<cov_Support>, idx: u64, ni: u64, w: f32) {
+    let nb = supports[ni]
+    let s = supports[idx]
+    let nd = nb.d + w
+    if nd < s.d {
+        s.d = nd
+        s.out_x = nb.out_x
+        s.out_y = nb.out_y
+    }
+    let ns = nb.sky_d + w
+    if ns < s.sky_d {
+        s.sky_d = ns
+    }
+    supports[idx] = s
+}
+
+priv fn cov_chamfer_distances(
+    mut supports: Vec<cov_Support>,
+    col_start: [u32],
+    res: cov_Resolved,
+) {
+    let i = 0u64
+    while i < supports.len() {
+        let s = supports[i]
+        if s.free_dirs != 0u8 {
+            s.d = 0.0f32
+            let dx = 0.0f32
+            let dy = 0.0f32
+            if (s.free_dirs & 1u8) != 0u8 {
+                dx -= 1.0f32
+            }
+            if (s.free_dirs & 2u8) != 0u8 {
+                dx += 1.0f32
+            }
+            if (s.free_dirs & 4u8) != 0u8 {
+                dy -= 1.0f32
+            }
+            if (s.free_dirs & 8u8) != 0u8 {
+                dy += 1.0f32
+            }
+            let len = std.f32.sqrt(dx * dx + dy * dy)
+            if len > 0.0f32 {
+                s.out_x = dx / len
+                s.out_y = dy / len
+            } else {
+                s.out_x = 0.0f32
+                s.out_y = 0.0f32
+            }
+        } else {
+            s.d = std.f32.INFINITY
+            s.out_x = 0.0f32
+            s.out_y = 0.0f32
+        }
+        s.sky_d = if s.has_ceiling { std.f32.INFINITY } else { 0.0f32 }
+        supports[i] = s
+        i += 1u64
+    }
+    let ncols = res.cols * res.rows
+    let w_diag = res.spacing * std.f32.sqrt(2.0f32)
+    let stride = res.cols
+    let c = 0u64
+    while c < ncols {
+        let cx = c % stride
+        let ry = c / stride
+        let a = col_start[c].to_u64()
+        let b = col_start[c + 1u64].to_u64()
+        let idx = a
+        while idx < b {
+            let layer = supports[idx].layer
+            if cx > 0u64 {
+                let ni_opt = cov_find_same_layer(supports.view_of(), col_start, c - 1u64, layer)
+                if ni_opt is .Some(ni) {
+                    cov_relax_from(mut supports, idx, ni, res.spacing)
+                }
+            }
+            if ry > 0u64 {
+                if cx > 0u64 {
+                    let ni_opt = cov_find_same_layer(supports.view_of(), col_start, c - stride - 1u64, layer)
+                    if ni_opt is .Some(ni) {
+                        cov_relax_from(mut supports, idx, ni, w_diag)
+                    }
+                }
+                let ni_up = cov_find_same_layer(supports.view_of(), col_start, c - stride, layer)
+                if ni_up is .Some(ni) {
+                    cov_relax_from(mut supports, idx, ni, res.spacing)
+                }
+                if cx + 1u64 < stride {
+                    let ni_ur = cov_find_same_layer(supports.view_of(), col_start, c - stride + 1u64, layer)
+                    if ni_ur is .Some(ni) {
+                        cov_relax_from(mut supports, idx, ni, w_diag)
+                    }
+                }
+            }
+            idx += 1u64
+        }
+        c += 1u64
+    }
+    let cb = ncols
+    while cb > 0u64 {
+        cb -= 1u64
+        let cx = cb % stride
+        let ry = cb / stride
+        let a = col_start[cb].to_u64()
+        let b = col_start[cb + 1u64].to_u64()
+        let idx = a
+        while idx < b {
+            let layer = supports[idx].layer
+            if cx + 1u64 < stride {
+                let ni_r = cov_find_same_layer(supports.view_of(), col_start, cb + 1u64, layer)
+                if ni_r is .Some(ni) {
+                    cov_relax_from(mut supports, idx, ni, res.spacing)
+                }
+            }
+            if ry + 1u64 < res.rows {
+                if cx + 1u64 < stride {
+                    let ni_dr = cov_find_same_layer(supports.view_of(), col_start, cb + stride + 1u64, layer)
+                    if ni_dr is .Some(ni) {
+                        cov_relax_from(mut supports, idx, ni, w_diag)
+                    }
+                }
+                let ni_dn = cov_find_same_layer(supports.view_of(), col_start, cb + stride, layer)
+                if ni_dn is .Some(ni) {
+                    cov_relax_from(mut supports, idx, ni, res.spacing)
+                }
+                if cx > 0u64 {
+                    let ni_dl = cov_find_same_layer(supports.view_of(), col_start, cb + stride - 1u64, layer)
+                    if ni_dl is .Some(ni) {
+                        cov_relax_from(mut supports, idx, ni, w_diag)
+                    }
+                }
+            }
+            idx += 1u64
+        }
+    }
+}
+
+priv fn cov_compute_support_thickness(
+    mut supports: Vec<cov_Support>,
+    res: cov_Resolved,
+) fails { SnowError } {
+    let wind_speed = res.wind_speed
+    let wux = if wind_speed > 0.0f32 { res.wind[0] / wind_speed } else { 0.0f32 }
+    let wuy = if wind_speed > 0.0f32 { res.wind[1] / wind_speed } else { 0.0f32 }
+    let reach = std.f32.max(res.w_profile, res.spacing)
+    let i = 0u64
+    while i < supports.len() {
+        let s = supports[i]
+        let exposure = if s.has_ceiling {
+            let t = std.f32.clamp(s.sky_d / cov_SKY_TAPER_M, 0.0f32, 1.0f32)
+            1.0f32 - res.sky_exposure * t
+        } else {
+            1.0f32
+        }
+        let wind_factor = if wind_speed > 0.0f32 {
+            let fall = std.f32.clamp(1.0f32 - s.d / reach, 0.0f32, 1.0f32)
+            let dot = s.out_x * wux + s.out_y * wuy
+            std.f32.max(1.0f32 + cov_WIND_GAIN * wind_speed * dot * fall, 0.05f32)
+        } else {
+            1.0f32
+        }
+        let depth_local = s.base_depth * exposure * wind_factor
+        let profile = if res.w_profile > 0.0f32 {
+            let m = std.f32.min((s.d + res.overhang_m) / res.w_profile, 1.0f32)
+            std.f32.sqrt(std.f32.max(1.0f32 - (1.0f32 - m) * (1.0f32 - m), 0.0f32))
+        } else {
+            1.0f32
+        }
+        let h0 = depth_local * profile
+        let h = h0
+        if res.feather_m > 0.0f32 && h0 > 0.0f32 {
+            let c = s.col.to_u64()
+            let cx = c % res.cols
+            let ry = c / res.cols
+            let x = res.min[0] + (cx.to_f32() + 0.5f32) * res.spacing
+            let y = res.min[1] + (ry.to_f32() + 0.5f32) * res.spacing
+            let dx = std.f32.max(std.f32.min(x - res.min[0], res.max[0] - x), 0.0f32)
+            let dy = std.f32.max(std.f32.min(y - res.min[1], res.max[1] - y), 0.0f32)
+            let w = smootherstep(dx / res.feather_m) * smootherstep(dy / res.feather_m)
+            let min_sheet = std.f32.min(2.0f32 * res.spacing, h0)
+            h = min_sheet + (h0 - min_sheet) * w
+        }
+        if !std.f32.is_finite(h) {
+            fail err_config("snow thickness overflowed")
+        }
+        s.thick = std.f32.max(h, 0.0f32)
+        supports[i] = s
+        i += 1u64
+    }
+}
+
+priv fn cov_column_open_between(
+    col: u64,
+    base: f32,
+    top: f32,
+    hit_z_start: [u32],
+    hit_zs: [f32],
+    solid_start: [u32],
+    solids: [(f32, f32)],
+) -> bool {
+    let a = hit_z_start[col].to_u64()
+    let b = hit_z_start[col + 1u64].to_u64()
+    let i = a
+    while i < b {
+        let z = hit_zs[i]
+        if z > base + cov_MERGE_EPS && z < top - cov_MERGE_EPS {
+            return false
+        }
+        i += 1u64
+    }
+    let sa = solid_start[col].to_u64()
+    let sb = solid_start[col + 1u64].to_u64()
+    let j = sa
+    while j < sb {
+        let lo = solids[j].0
+        let hi = solids[j].1
+        if lo < top - cov_MERGE_EPS && hi > base + cov_MERGE_EPS {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+priv fn cov_try_cap(
+    col: u64,
+    steps: u32,
+    src: u32,
+    supports: [cov_Support],
+    hit_z_start: [u32],
+    hit_zs: [f32],
+    solid_start: [u32],
+    solids: [(f32, f32)],
+    res: cov_Resolved,
+) -> Option<cov_Cap> {
+    let over = res.overhang_m
+    let o = (steps.to_f32() - 0.5f32) * res.spacing
+    if !(o >= 0.0f32 && o < over) {
+        return .None
+    }
+    let ratio = o / over
+    let edge = supports[src.to_u64()]
+    let lip = edge.thick
+    if lip <= 0.0f32 {
+        return .None
+    }
+    let lift = lip * (1.0f32 - std.f32.sqrt(std.f32.max(1.0f32 - ratio * ratio, 0.0f32)))
+    let base = edge.z + lift
+    let top = edge.z + lip
+    let thick = top - base
+    if thick <= 0.0f32 || !std.f32.is_finite(thick) || !std.f32.is_finite(base) || !std.f32.is_finite(top) {
+        return .None
+    }
+    if !cov_column_open_between(col, base, top, hit_z_start, hit_zs, solid_start, solids) {
+        return .None
+    }
+    return .Some(cov_Cap { col: col.to_u32(), base: base, thick: thick, ord: 0u64 })
+}
+
+priv fn cov_smooth_new_top(
+    c: u64,
+    self_top: f32,
+    base: f32,
+    cols: u64,
+    rows: u64,
+    token: u32,
+    mark: [u32],
+    capmark: [u32],
+    cur_top: [f32],
+) -> f32 {
+    let cx = c % cols
+    let ry = c / cols
+    let sum = 0.0f32
+    if cx > 0u64 {
+        let nc = c - 1u64
+        if mark[nc] == token || capmark[nc] == token {
+            sum += cur_top[nc]
+        } else {
+            sum += self_top
+        }
+    } else {
+        sum += self_top
+    }
+    if cx + 1u64 < cols {
+        let nc = c + 1u64
+        if mark[nc] == token || capmark[nc] == token {
+            sum += cur_top[nc]
+        } else {
+            sum += self_top
+        }
+    } else {
+        sum += self_top
+    }
+    if ry > 0u64 {
+        let nc = c - cols
+        if mark[nc] == token || capmark[nc] == token {
+            sum += cur_top[nc]
+        } else {
+            sum += self_top
+        }
+    } else {
+        sum += self_top
+    }
+    if ry + 1u64 < rows {
+        let nc = c + cols
+        if mark[nc] == token || capmark[nc] == token {
+            sum += cur_top[nc]
+        } else {
+            sum += self_top
+        }
+    } else {
+        sum += self_top
+    }
+    let avg = sum * 0.25f32
+    let new_top = 0.5f32 * self_top + 0.5f32 * avg
+    std.f32.max(new_top, base)
+}
+
+priv fn cov_neighbor_col(c: u64, dir: u64, cols: u64, rows: u64) -> Option<u64> {
+    let cx = c % cols
+    let ry = c / cols
+    if dir == 0u64 && cx > 0u64 {
+        return .Some(c - 1u64)
+    }
+    if dir == 1u64 && cx + 1u64 < cols {
+        return .Some(c + 1u64)
+    }
+    if dir == 2u64 && ry > 0u64 {
+        return .Some(c - cols)
+    }
+    if dir == 3u64 && ry + 1u64 < rows {
+        return .Some(c + cols)
+    }
+    return .None
+}
+
+priv fn cov_grow_layers(
+    mut supports: Vec<cov_Support>,
+    layers: [Vec<u32>],
+    mut caps: Vec<cov_Cap>,
+    res: cov_Resolved,
+    hit_z_start: [u32],
+    hit_zs: [f32],
+    solid_start: [u32],
+    solids: [(f32, f32)],
+) fails { SnowError } {
+    let ncols = res.cols * res.rows
+    let mark = Vec.filled<u32>(ncols, 0u32)
+    let capmark = Vec.filled<u32>(ncols, 0u32)
+    let cur_top = Vec.filled<f32>(ncols, 0.0f32)
+    let cur_base = Vec.filled<f32>(ncols, 0.0f32)
+    let next_top = Vec.filled<f32>(ncols, 0.0f32)
+    let queue = Vec.with_capacity<cov_QEntry>(ncols)
+    let has_overhang = res.overhang_m > 0.0f32
+    let bits: [u8; 4] = [1u8, 2u8, 4u8, 8u8]
+
+    let lid = 0u64
+    while lid < layers.len() {
+        if lid >= std.u32.MAX.to_u64() {
+            fail err_geom("too many snow layers")
+        }
+        let token = (lid + 1u64).to_u32()
+        let nm = layers[lid].len()
+        let mi = 0u64
+        while mi < nm {
+            let idx = layers[lid][mi]
+            let s = supports[idx.to_u64()]
+            let col = s.col.to_u64()
+            mark[col] = token
+            cur_top[col] = s.z + s.thick
+            cur_base[col] = s.z
+            mi += 1u64
+        }
+        let cap_begin = caps.len()
+        if has_overhang {
+            queue.clear()
+            let gm = 0u64
+            while gm < nm {
+                let idx = layers[lid][gm]
+                let s = supports[idx.to_u64()]
+                if s.free_dirs != 0u8 {
+                    let c = s.col.to_u64()
+                    let dir = 0u64
+                    while dir < 4u64 {
+                        if (s.free_dirs & bits[dir]) != 0u8 {
+                            let nc_opt = cov_neighbor_col(c, dir, res.cols, res.rows)
+                            if nc_opt is .Some(nc) {
+                                if mark[nc] != token && capmark[nc] != token {
+                                    let cap_opt = cov_try_cap(nc, 1u32, idx, supports.view_of(), hit_z_start, hit_zs, solid_start, solids, res)
+                                    if cap_opt is .Some(cap0) {
+                                        let cap = cap0
+                                        cap.ord = caps.len()
+                                        caps.push(cap)
+                                        capmark[nc] = token
+                                        cur_top[nc] = cap.base + cap.thick
+                                        cur_base[nc] = cap.base
+                                        queue.push(cov_QEntry { col: nc.to_u32(), steps: 1u32, src: idx })
+                                    }
+                                }
+                            }
+                        }
+                        dir += 1u64
+                    }
+                }
+                gm += 1u64
+            }
+            let head = 0u64
+            while head < queue.len() {
+                let entry = queue[head]
+                head += 1u64
+                if entry.steps == std.u32.MAX {
+                    fail err_geom("overhang growth step overflowed")
+                }
+                let steps = entry.steps + 1u32
+                let c = entry.col.to_u64()
+                let dir = 0u64
+                while dir < 4u64 {
+                    let nc_opt = cov_neighbor_col(c, dir, res.cols, res.rows)
+                    if nc_opt is .Some(nc) {
+                        if mark[nc] != token && capmark[nc] != token {
+                            let cap_opt = cov_try_cap(nc, steps, entry.src, supports.view_of(), hit_z_start, hit_zs, solid_start, solids, res)
+                            if cap_opt is .Some(cap0) {
+                                let cap = cap0
+                                cap.ord = caps.len()
+                                caps.push(cap)
+                                capmark[nc] = token
+                                cur_top[nc] = cap.base + cap.thick
+                                cur_base[nc] = cap.base
+                                queue.push(cov_QEntry { col: nc.to_u32(), steps: steps, src: entry.src })
+                            }
+                        }
+                    }
+                    dir += 1u64
+                }
+            }
+        }
+        let it = 0u32
+        while it < cov_DIFFUSION_ITERS {
+            let dm = 0u64
+            while dm < nm {
+                let idx = layers[lid][dm]
+                let col = supports[idx.to_u64()].col.to_u64()
+                next_top[col] = cov_smooth_new_top(col, cur_top[col], cur_base[col], res.cols, res.rows, token, mark.view_of(), capmark.view_of(), cur_top.view_of())
+                dm += 1u64
+            }
+            let dc = cap_begin
+            while dc < caps.len() {
+                let col = caps[dc].col.to_u64()
+                next_top[col] = cov_smooth_new_top(col, cur_top[col], cur_base[col], res.cols, res.rows, token, mark.view_of(), capmark.view_of(), cur_top.view_of())
+                dc += 1u64
+            }
+            let um = 0u64
+            while um < nm {
+                let idx = layers[lid][um]
+                let col = supports[idx.to_u64()].col.to_u64()
+                cur_top[col] = next_top[col]
+                um += 1u64
+            }
+            let uc = cap_begin
+            while uc < caps.len() {
+                let col = caps[uc].col.to_u64()
+                cur_top[col] = next_top[col]
+                uc += 1u64
+            }
+            it += 1u32
+        }
+        let tm = 0u64
+        while tm < nm {
+            let idx = layers[lid][tm]
+            let s = supports[idx.to_u64()]
+            let col = s.col.to_u64()
+            s.thick = std.f32.max(cur_top[col] - s.z, 0.0f32)
+            supports[idx.to_u64()] = s
+            tm += 1u64
+        }
+        let tc = cap_begin
+        while tc < caps.len() {
+            let cap = caps[tc]
+            let col = cap.col.to_u64()
+            cap.thick = std.f32.max(cur_top[col] - cap.base, 0.0f32)
+            caps[tc] = cap
+            tc += 1u64
+        }
+        lid += 1u64
+    }
+}
+
+priv fn cov_cmp_cap(a: cov_Cap, b: cov_Cap) -> Ordering {
+    let cc = u32_cmp(a.col, b.col)
+    if cc != std.Ordering.Equal {
+        return cc
+    }
+    let cb = f32_total_cmp(a.base, b.base)
+    if cb != std.Ordering.Equal {
+        return cb
+    }
+    u64_cmp(a.ord, b.ord)
+}
+
+@overflow(wrap)
+priv fn cov_lattice_hash(ix: u32, iy: u32, seed: u32) -> f32 {
+    let x0 = ix.wrapping_mul(0x9e3779b1u32) ^ iy.wrapping_mul(0x85ebca77u32) ^ seed.wrapping_mul(0xc2b2ae3du32)
+    let x1 = x0 ^ (x0 >> 16u32)
+    let x2 = x1.wrapping_mul(0x7feb352du32)
+    let x3 = x2 ^ (x2 >> 15u32)
+    let x4 = x3.wrapping_mul(0x846ca68bu32)
+    let x5 = x4 ^ (x4 >> 16u32)
+    (x5.to_f32() / std.u32.MAX.to_f32()) * 2.0f32 - 1.0f32
+}
+
+priv fn cov_value_noise(x: f32, y: f32, scale: f32, seed: u32) -> f32 {
+    let sx = x / scale
+    let sy = y / scale
+    let xf = std.f32.floor(sx)
+    let yf = std.f32.floor(sy)
+    let ix = xf.to_i64().to_u32()
+    let iy = yf.to_i64().to_u32()
+    let tx = sx - xf
+    let ty = sy - yf
+    let u = tx * tx * (3.0f32 - 2.0f32 * tx)
+    let v = ty * ty * (3.0f32 - 2.0f32 * ty)
+    let v00 = cov_lattice_hash(ix, iy, seed)
+    let v10 = cov_lattice_hash(ix.wrapping_add(1u32), iy, seed)
+    let v01 = cov_lattice_hash(ix, iy.wrapping_add(1u32), seed)
+    let v11 = cov_lattice_hash(ix.wrapping_add(1u32), iy.wrapping_add(1u32), seed)
+    let a = v00 + (v10 - v00) * u
+    let b = v01 + (v11 - v01) * u
+    a + (b - a) * v
+}
+
+priv fn cov_particle_count(h: f32, spacing: f32) -> Option<u64> {
+    if !std.f32.is_finite(h) || h <= 0.0f32 {
+        return .None
+    }
+    let n = std.f64.ceil(h.to_f64() / spacing.to_f64())
+    if !std.f64.is_finite(n) || n > std.u64.MAX.to_f64() {
+        return .None
+    }
+    let nu = n.to_u64()
+    if nu < 1u64 {
+        .Some(1u64)
+    } else {
+        .Some(nu)
+    }
+}
+
+priv fn cov_noise_factor(noise_col: [f32], mean: f32, undulation: f32, c: u64) -> f32 {
+    if undulation > 0.0f32 {
+        std.f32.max(1.0f32 + undulation * (noise_col[c] - mean), 0.0f32)
+    } else {
+        1.0f32
+    }
+}
+
+@overflow(wrap)
+priv fn cov_hash_particle(seed: u32, col: u32, k: u32, axis: u32) -> f32 {
+    let x0 = seed ^ col.wrapping_mul(0x9e3779b1u32) ^ k.wrapping_mul(0x85ebca77u32) ^ axis.wrapping_mul(0xc2b2ae3du32)
+    let x1 = x0 ^ (x0 >> 16u32)
+    let x2 = x1.wrapping_mul(0x7feb352du32)
+    let x3 = x2 ^ (x2 >> 15u32)
+    let x4 = x3.wrapping_mul(0x846ca68bu32)
+    let x5 = x4 ^ (x4 >> 16u32)
+    (x5.to_f32() / std.u32.MAX.to_f32()) * 2.0f32 - 1.0f32
+}
+
+priv fn cov_emit_stack(
+    mut out: Vec<SnowParticle>,
+    base: f32,
+    thick: f32,
+    factor: f32,
+    x0: f32,
+    y0: f32,
+    col_id: u32,
+    spacing: f32,
+    res: cov_Resolved,
+) {
+    let h = thick * factor
+    if h <= 0.0f32 {
+        return
+    }
+    let n = cov_particle_count(h, spacing) ?? 1u64
+    let top = base + h
+    let anchored = if n >= 4u64 {
+        2u64
+    } else if n == 3u64 {
+        1u64
+    } else {
+        0u64
+    }
+    let lower = n - anchored
+    let h_lower = h - anchored.to_f32() * spacing
+    let pitch_lo = h_lower / lower.to_f32()
+    let fill_lo = std.f32.clamp(h_lower / (lower.to_f32() * spacing), 0.0f32, 1.0f32)
+    let amp = res.grain * 0.35f32 * spacing
+    let k = 0u64
+    while k < n {
+        let x = x0
+        let y = y0
+        let z = base + (k.to_f32() + 0.5f32) * pitch_lo
+        let fill = fill_lo
+        let z_use = z
+        let fill_use = fill
+        if k >= lower {
+            let from_top = (n - 1u64 - k).to_f32()
+            z_use = top - (from_top + 0.5f32) * spacing
+            fill_use = 1.0f32
+        }
+        let xx = x
+        let yy = y
+        let zz = z_use
+        if amp > 0.0f32 && k >= 1u64 && k + 3u64 < n {
+            let ku = k.to_u32()
+            xx += cov_hash_particle(res.seed, col_id, ku, 0u32) * amp
+            yy += cov_hash_particle(res.seed, col_id, ku, 1u32) * amp
+            zz = std.f32.clamp(z_use + cov_hash_particle(res.seed, col_id, ku, 2u32) * amp, base, top)
+        }
+        let overburden = std.f32.max(top - zz, 0.0f32)
+        out.push(SnowParticle {
+            position: [xx, yy, zz],
+            fill: fill_use,
+            velocity: [0.0f32, 0.0f32, 0.0f32],
+            material: res.material,
+            compaction: 0.0f32,
+            damage: 0.0f32,
+            overburden: overburden,
+            reserved: 0u32,
+        })
+        k += 1u64
+    }
+}
+
+priv fn cov_emit_particles(
+    res: cov_Resolved,
+    spacing: f32,
+    cols: u64,
+    rows: u64,
+    col_start: [u32],
+    supports: [cov_Support],
+    cap_off: [u32],
+    caps: [cov_Cap],
+    noise_col: [f32],
+    noise_mean: f32,
+    total_particles: u64,
+) -> Vec<SnowParticle> {
+    let out = Vec.with_capacity<SnowParticle>(total_particles)
+    let row = 0u64
+    while row < rows {
+        let y0 = res.min[1] + (row.to_f32() + 0.5f32) * spacing
+        let row_base = row * cols
+        let cx = 0u64
+        while cx < cols {
+            let c = row_base + cx
+            let factor = cov_noise_factor(noise_col, noise_mean, res.undulation, c)
+            if factor > 0.0f32 {
+                let x0 = res.min[0] + (cx.to_f32() + 0.5f32) * spacing
+                let i = col_start[c].to_u64()
+                let i_end = col_start[c + 1u64].to_u64()
+                let j = cap_off[c].to_u64()
+                let j_end = cap_off[c + 1u64].to_u64()
+                while i < i_end || j < j_end {
+                    let take_support = if i >= i_end {
+                        false
+                    } else if j >= j_end {
+                        true
+                    } else {
+                        supports[i].z <= caps[j].base
+                    }
+                    if take_support {
+                        let s = supports[i]
+                        i += 1u64
+                        if s.thick > 0.0f32 {
+                            cov_emit_stack(mut out, s.z, s.thick, factor, x0, y0, c.to_u32(), spacing, res)
+                        }
+                    } else {
+                        let cap = caps[j]
+                        j += 1u64
+                        if cap.thick > 0.0f32 {
+                            cov_emit_stack(mut out, cap.base, cap.thick, factor, x0, y0, c.to_u32(), spacing, res)
+                        }
+                    }
+                }
+            }
+            cx += 1u64
+        }
+        row += 1u64
+    }
+    out
+}
+
+priv fn cov_column_stats(
+    c: u64,
+    col_start: [u32],
+    supports: [cov_Support],
+    cap_off: [u32],
+    caps: [cov_Cap],
+    spacing: f32,
+    factor: f32,
+) -> (u64, f32, bool) {
+    let col_count = 0u64
+    let col_top = std.f32.NEG_INFINITY
+    let bad_count = false
+    let i = col_start[c].to_u64()
+    let i_end = col_start[c + 1u64].to_u64()
+    let j = cap_off[c].to_u64()
+    let j_end = cap_off[c + 1u64].to_u64()
+    while i < i_end || j < j_end {
+        let take_support = if i >= i_end {
+            false
+        } else if j >= j_end {
+            true
+        } else {
+            supports[i].z <= caps[j].base
+        }
+        let base = 0.0f32
+        let thick = 0.0f32
+        if take_support {
+            let s = supports[i]
+            i += 1u64
+            base = s.z
+            thick = s.thick
+        } else {
+            let cap = caps[j]
+            j += 1u64
+            base = cap.base
+            thick = cap.thick
+        }
+        if thick > 0.0f32 {
+            let h = thick * factor
+            if h > 0.0f32 {
+                let n_opt = cov_particle_count(h, spacing)
+                if n_opt is .Some(n) {
+                    if col_count > std.u64.MAX - n {
+                        bad_count = true
+                    } else {
+                        let next = col_count + n
+                        let top = base + h
+                        if !std.f32.is_finite(top) {
+                            bad_count = true
+                        } else {
+                            col_count = next
+                            if top > col_top {
+                                col_top = top
+                            }
+                        }
+                    }
+                } else {
+                    bad_count = true
+                }
+            }
+        }
+    }
+    (col_count, col_top, bad_count)
+}
+
+priv fn cov_build(
+    receivers: [Receiver],
+    cfg: CoverConfig,
+    spacing_m: f32,
+    emit_particles: bool,
+    emit_skirt: bool,
+) -> (Vec<SnowParticle>, CoverTop, Option<CoverSkirt>) fails { SnowError } {
+    let res = cov_resolve_config(cfg, spacing_m)?
+    let (raw_tris, closed, holds, geo_lo, geo_hi) = cov_build_geometry(receivers, cfg, spacing_m)?
+    let (min_xy, max_xy) = cov_resolve_bounds(cfg, geo_lo, geo_hi)?
+    res.min = min_xy
+    res.max = max_xy
+    let axis = 0u64
+    while axis < 2u64 {
+        let span = (max_xy[axis] - min_xy[axis]).to_f64()
+        let cells = std.f64.ceil(span / spacing_m.to_f64())
+        if !std.f64.is_finite(cells) || cells < 1.0f64 || cells > std.u64.MAX.to_f64() {
+            fail err_geom("lattice column count overflowed")
+        }
+        let count = cells.to_u64()
+        if axis == 0u64 {
+            res.cols = count
+        } else {
+            res.rows = count
+        }
+        axis += 1u64
+    }
+    if res.cols > std.u64.MAX / res.rows {
+        fail err_geom("lattice cell count overflowed")
+    }
+    let ncols = res.cols * res.rows
+    if ncols > std.u32.MAX.to_u64() {
+        fail err_geom("lattice has too many columns for u32 indices")
+    }
+    res.spacing = spacing_m
+
+    let raster_tris = cov_build_raster_tris(raw_tris.view_of(), res)
+    let hits = cov_raster_hits(raster_tris.view_of(), res.min[0], res.min[1], spacing_m)?
+    let total_raw = hits.len()
+    if total_raw == 0u64 {
+        fail err_geom("no triangle covers any lattice column in the requested xy region")
+    }
+    if total_raw > std.u32.MAX.to_u64() {
+        fail err_geom("too many surface hits for u32 indices")
+    }
+    hits.sort_by { a, b => cov_cmp_rowhit(a, b) }
+
+    let hit_total_cap = hits.len()
+    let supports = Vec.with_capacity<cov_Support>(hit_total_cap)
+    let hit_zs = Vec.with_capacity<f32>(hit_total_cap)
+    let solids = Vec.with_capacity<(f32, f32)>(hit_total_cap)
+    let col_max_hit = Vec.filled<f32>(ncols, std.f32.NEG_INFINITY)
+    let col_start = Vec.filled<u32>(ncols + 1u64, 0u32)
+    let hit_z_start = Vec.filled<u32>(ncols + 1u64, 0u32)
+    let solid_start = Vec.filled<u32>(ncols + 1u64, 0u32)
+    let zs_buf = Vec.with_capacity<f32>(hit_total_cap)
+    let ptr = 0u64
+    let c = 0u64
+    while c < ncols {
+        let r = c / res.cols
+        let cx = c % res.cols
+        let start = ptr
+        while ptr < hits.len() && hits[ptr].row.to_u64() == r && hits[ptr].col.to_u64() == cx {
+            ptr += 1u64
+        }
+        cov_process_column(
+            c,
+            hits.view_of()[start..ptr],
+            res,
+            closed.view_of(),
+            holds.view_of(),
+            mut supports,
+            mut hit_zs,
+            mut solids,
+            mut col_max_hit,
+            mut col_start,
+            mut hit_z_start,
+            mut solid_start,
+            mut zs_buf,
+        )?
+        c += 1u64
+    }
+    col_start[ncols] = supports.len().to_u32()
+    hit_z_start[ncols] = hit_zs.len().to_u32()
+    solid_start[ncols] = solids.len().to_u32()
+    if supports.len() == 0u64 {
+        fail err_geom("no up-facing snow-receiving support samples (check holds_snow, max_slope_deg, clearance_m and bounds)")
+    }
+
+    let layers = cov_build_layers(mut supports, col_start.view_of(), res)?
+    cov_compute_free_dirs(mut supports, col_start.view_of(), col_max_hit.view_of(), res)
+    cov_chamfer_distances(mut supports, col_start.view_of(), res)
+    cov_compute_support_thickness(mut supports, res)?
+
+    let caps = Vec.with_capacity<cov_Cap>(ncols)
+    cov_grow_layers(mut supports, layers.view_of(), mut caps, res, hit_z_start.view_of(), hit_zs.view_of(), solid_start.view_of(), solids.view_of())?
+    if caps.len() > std.u32.MAX.to_u64() {
+        fail err_geom("too many overhang cap columns for u32 indices")
+    }
+    caps.sort_by { a, b => cov_cmp_cap(a, b) }
+    let cap_off = Vec.filled<u32>(ncols + 1u64, 0u32)
+    let ck = 0u64
+    while ck < caps.len() {
+        cap_off[caps[ck].col.to_u64() + 1u64] += 1u32
+        ck += 1u64
+    }
+    let cp = 0u64
+    while cp < ncols {
+        cap_off[cp + 1u64] += cap_off[cp]
+        cp += 1u64
+    }
+
+    let noise_col = Vec.filled<f32>(ncols, 0.0f32)
+    let noise_mean = 0.0f32
+    if res.undulation > 0.0f32 {
+        let nr = 0u64
+        while nr < res.rows {
+            let y = res.min[1] + (nr.to_f32() + 0.5f32) * spacing_m
+            let row_base = nr * res.cols
+            let nx = 0u64
+            while nx < res.cols {
+                let x = res.min[0] + (nx.to_f32() + 0.5f32) * spacing_m
+                noise_col[row_base + nx] = cov_value_noise(x, y, res.undulation_scale_m, res.seed)
+                nx += 1u64
+            }
+            nr += 1u64
+        }
+        let sum = 0.0f64
+        let count = 0u64
+        let nc = 0u64
+        while nc < ncols {
+            let active = false
+            let sa = col_start[nc].to_u64()
+            let sb = col_start[nc + 1u64].to_u64()
+            let si = sa
+            while si < sb {
+                if supports[si].thick > 0.0f32 {
+                    active = true
+                    break
+                }
+                si += 1u64
+            }
+            if !active {
+                let ca = cap_off[nc].to_u64()
+                let cb = cap_off[nc + 1u64].to_u64()
+                let ci = ca
+                while ci < cb {
+                    if caps[ci].thick > 0.0f32 {
+                        active = true
+                        break
+                    }
+                    ci += 1u64
+                }
+            }
+            if active {
+                sum += noise_col[nc].to_f64()
+                count += 1u64
+            }
+            nc += 1u64
+        }
+        if count > 0u64 {
+            noise_mean = (sum / count.to_f64()).to_f32()
+        }
+    }
+
+    let heights = Vec.filled<f32>(ncols, std.f32.NEG_INFINITY)
+    let total_particles = 0u64
+    let any_snow = false
+    let cc = 0u64
+    while cc < ncols {
+        let factor = cov_noise_factor(noise_col.view_of(), noise_mean, res.undulation, cc)
+        let stats = cov_column_stats(cc, col_start.view_of(), supports.view_of(), cap_off.view_of(), caps.view_of(), spacing_m, factor)
+        let col_count = stats.0
+        let col_top = stats.1
+        let bad_count = stats.2
+        if bad_count {
+            fail err_geom("snow particle count overflowed")
+        }
+        heights[cc] = col_top
+        if std.f32.is_finite(col_top) {
+            any_snow = true
+        }
+        if emit_particles {
+            if total_particles > std.u64.MAX - col_count {
+                fail err_geom("snow particle count overflowed")
+            }
+            total_particles += col_count
+        }
+        cc += 1u64
+    }
+    if !any_snow {
+        fail err_geom("snow cover is empty: all supports are shielded from sky or faded to zero")
+    }
+    if !emit_particles {
+        let top = CoverTop {
+            min: res.min,
+            max: [
+                res.min[0] + res.cols.to_f32() * spacing_m,
+                res.min[1] + res.rows.to_f32() * spacing_m,
+            ],
+            spacing_m: spacing_m,
+            cols: res.cols,
+            rows: res.rows,
+            heights: move heights,
+        }
+        return (Vec.new<SnowParticle>(), move top, Option<CoverSkirt>.None)
+    }
+
+    let particles = cov_emit_particles(
+        res,
+        spacing_m,
+        res.cols,
+        res.rows,
+        col_start.view_of(),
+        supports.view_of(),
+        cap_off.view_of(),
+        caps.view_of(),
+        noise_col.view_of(),
+        noise_mean,
+        total_particles,
+    )
+    let skirt: Option<CoverSkirt> = Option<CoverSkirt>.None
+    if emit_skirt && res.feather_m > 0.0f32 {
+        let ground_z = Vec.filled<f32>(ncols, std.f32.NEG_INFINITY)
+        let ground_n = Vec.filled<[f32; 3]>(ncols, [0.0f32, 0.0f32, 1.0f32])
+        let gc = 0u64
+        while gc < ncols {
+            let a = col_start[gc].to_u64()
+            let b = col_start[gc + 1u64].to_u64()
+            if a < b {
+                let s = supports[a]
+                ground_z[gc] = s.z
+                ground_n[gc] = s.n
+            }
+            gc += 1u64
+        }
+        skirt = .Some(CoverSkirt {
+            min: res.min,
+            max: res.max,
+            feather_m: res.feather_m,
+            depth_m: res.depth_m,
+            spacing_m: spacing_m,
+            cols: res.cols,
+            rows: res.rows,
+            ground_z: move ground_z,
+            ground_n: move ground_n,
+        })
+    }
+    let top = CoverTop {
+        min: res.min,
+        max: [
+            res.min[0] + res.cols.to_f32() * spacing_m,
+            res.min[1] + res.rows.to_f32() * spacing_m,
+        ],
+        spacing_m: spacing_m,
+        cols: res.cols,
+        rows: res.rows,
+        heights: move heights,
+    }
+    (move particles, move top, move skirt)
+}
+
+/// Sample resting snow cover on the receivers as MPM particles.
+pub fn sample_cover(
+    receivers: [Receiver],
+    cfg: CoverConfig,
+    spacing_m: f32,
+) -> Vec<SnowParticle> fails { SnowError } {
+    let (particles, _top, _skirt) = cov_build(receivers, cfg, spacing_m, true, false)?
+    particles
+}
+
+/// Sample resting snow cover and, when cfg.feather_m > 0.0, return the
+/// receiver CoverSkirt used to blend the meshed outer perimeter seamlessly
+/// onto surrounding static terrain.
+pub fn sample_cover_with_skirt(
+    receivers: [Receiver],
+    cfg: CoverConfig,
+    spacing_m: f32,
+) -> (Vec<SnowParticle>, Option<CoverSkirt>) fails { SnowError } {
+    let (particles, _top, skirt) = cov_build(receivers, cfg, spacing_m, true, true)?
+    (particles, skirt)
+}
+
+/// Debug heightfield of the highest snow surface per lattice column.
+pub fn cover_top(
+    receivers: [Receiver],
+    cfg: CoverConfig,
+    spacing_m: f32,
+) -> CoverTop fails { SnowError } {
+    let (_particles, top, _skirt) = cov_build(receivers, cfg, spacing_m, false, false)?
+    top
+}

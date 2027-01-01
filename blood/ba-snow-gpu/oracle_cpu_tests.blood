@@ -1,0 +1,1429 @@
+namespace ba_snow_gpu
+
+// Differential CPU oracle tests against the Rust snow oracle (FORMAT.txt sets
+// 07_presets_and_cover and 09_deforming_bvh_slot). Env-gated by
+// BAKU_SNOW_GOLDEN_DIR; skip cleanly when unset, fail loudly when set and the
+// golden file is missing or differs.
+
+priv const oct_ORACLE_MAGIC: [u8; 8] = [83u8, 78u8, 79u8, 87u8, 79u8, 82u8, 67u8, 76u8]
+priv const oct_TOL_REL: f64 = 1.0e-5f64
+
+priv fn oct_hex_u32(v: u32) -> str {
+    let bs: [u8; 4] = [
+        ((v >> 24u32) & 0xffu32).to_u8(),
+        ((v >> 16u32) & 0xffu32).to_u8(),
+        ((v >> 8u32) & 0xffu32).to_u8(),
+        (v & 0xffu32).to_u8(),
+    ]
+    std.enc.hex_str(bs)
+}
+
+priv fn oct_read_golden(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } {
+    let res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path.clone())
+    match res {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("oracle: missing or unreadable golden file ${path}: ${e}")
+            assert false
+            Vec.new<u8>()
+        },
+    }
+}
+
+priv struct oct_Read {
+    priv data: Vec<u8>,
+    priv off: u64,
+}
+
+priv fn oct_Read.need(mut r: oct_Read, n: u64) needs { std.sys.Stdio } {
+    if r.off + n > r.data.len() {
+        std.sys.Stdio.eprintln("oracle: golden truncated at ${r.off}, need ${n} bytes of ${r.data.len()}")
+        assert false
+    }
+}
+
+priv fn oct_Read.rd_u8(mut r: oct_Read) -> u8 needs { std.sys.Stdio } {
+    r.need(1u64)
+    let off: u64 = r.off
+    let v: u8 = r.data[off]
+    r.off = off + 1u64
+    v
+}
+
+priv fn oct_Read.rd_bool(mut r: oct_Read) -> bool needs { std.sys.Stdio } {
+    let v: u8 = r.rd_u8()
+    if v == 0u8 {
+        return false
+    }
+    if v == 1u8 {
+        return true
+    }
+    std.sys.Stdio.eprintln("oracle: invalid bool byte ${v} at ${r.off - 1u64}")
+    assert false
+    false
+}
+
+priv fn oct_Read.rd_u32(mut r: oct_Read) -> u32 needs { std.sys.Stdio } {
+    r.need(4u64)
+    let off: u64 = r.off
+    let v: u32 = std.bytes.load_u32_le(r.data.view_of(), off)
+    r.off = off + 4u64
+    v
+}
+
+priv fn oct_Read.rd_u64(mut r: oct_Read) -> u64 needs { std.sys.Stdio } {
+    r.need(8u64)
+    let off: u64 = r.off
+    let v: u64 = std.bytes.load_u64_le(r.data.view_of(), off)
+    r.off = off + 8u64
+    v
+}
+
+priv fn oct_Read.rd_f32(mut r: oct_Read) -> f32 needs { std.sys.Stdio } {
+    let bits: u32 = r.rd_u32()
+    std.f32.from_bits(bits)
+}
+
+priv fn oct_Read.rd_v2(mut r: oct_Read) -> [f32; 2] needs { std.sys.Stdio } {
+    let a: f32 = r.rd_f32()
+    let b: f32 = r.rd_f32()
+    [a, b]
+}
+
+priv fn oct_Read.rd_v3(mut r: oct_Read) -> [f32; 3] needs { std.sys.Stdio } {
+    let a: f32 = r.rd_f32()
+    let b: f32 = r.rd_f32()
+    let c: f32 = r.rd_f32()
+    [a, b, c]
+}
+
+priv fn oct_Read.rd_v4(mut r: oct_Read) -> [f32; 4] needs { std.sys.Stdio } {
+    let a: f32 = r.rd_f32()
+    let b: f32 = r.rd_f32()
+    let c: f32 = r.rd_f32()
+    let d: f32 = r.rd_f32()
+    [a, b, c, d]
+}
+
+priv fn oct_Read.rd_particle(mut r: oct_Read) -> SnowParticle needs { std.sys.Stdio } {
+    let px: f32 = r.rd_f32()
+    let py: f32 = r.rd_f32()
+    let pz: f32 = r.rd_f32()
+    let fill: f32 = r.rd_f32()
+    let vx: f32 = r.rd_f32()
+    let vy: f32 = r.rd_f32()
+    let vz: f32 = r.rd_f32()
+    let material: u32 = r.rd_u32()
+    let compaction: f32 = r.rd_f32()
+    let damage: f32 = r.rd_f32()
+    let overburden: f32 = r.rd_f32()
+    let reserved: u32 = r.rd_u32()
+    SnowParticle {
+        position: [px, py, pz],
+        fill: fill,
+        velocity: [vx, vy, vz],
+        material: material,
+        compaction: compaction,
+        damage: damage,
+        overburden: overburden,
+        reserved: reserved,
+    }
+}
+
+priv fn oct_Read.rd_air(mut r: oct_Read) -> AirborneSnow needs { std.sys.Stdio } {
+    let px: f32 = r.rd_f32()
+    let py: f32 = r.rd_f32()
+    let pz: f32 = r.rd_f32()
+    let radius: f32 = r.rd_f32()
+    let vx: f32 = r.rd_f32()
+    let vy: f32 = r.rd_f32()
+    let vz: f32 = r.rd_f32()
+    let kind: u32 = r.rd_u32()
+    let rq0: f32 = r.rd_f32()
+    let rq1: f32 = r.rd_f32()
+    let rq2: f32 = r.rd_f32()
+    let rq3: f32 = r.rd_f32()
+    let mass: f32 = r.rd_f32()
+    let age: f32 = r.rd_f32()
+    let id: u32 = r.rd_u32()
+    let seed: u32 = r.rd_u32()
+    AirborneSnow {
+        position: [px, py, pz],
+        radius: radius,
+        velocity: [vx, vy, vz],
+        kind: kind,
+        rotation: [rq0, rq1, rq2, rq3],
+        mass: mass,
+        age: age,
+        id: id,
+        seed: seed,
+    }
+}
+
+priv fn oct_Read.check_header(mut r: oct_Read, set_id: u32) needs { std.sys.Stdio } {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let b: u8 = r.rd_u8()
+        if b != oct_ORACLE_MAGIC[i] {
+            std.sys.Stdio.eprintln("oracle: magic byte ${i} got ${b} expected ${oct_ORACLE_MAGIC[i]}")
+            assert false
+        }
+        i += 1u64
+    }
+    let ver: u32 = r.rd_u32()
+    let sid: u32 = r.rd_u32()
+    if ver != 1u32 {
+        std.sys.Stdio.eprintln("oracle: format version ${ver} expected 1")
+        assert false
+    }
+    if sid != set_id {
+        std.sys.Stdio.eprintln("oracle: set id ${sid} expected ${set_id}")
+        assert false
+    }
+}
+
+priv fn oct_Read.check_eof(mut r: oct_Read, label: str) needs { std.sys.Stdio } {
+    if r.off != r.data.len() {
+        std.sys.Stdio.eprintln("${label}: unexpected golden trailing bytes off=${r.off} len=${r.data.len()}")
+        assert false
+    }
+}
+
+priv struct oct_Diff {
+    priv floats: u64,
+    priv exact_bits: u64,
+    priv ints: u64,
+    priv int_mismatches: u64,
+    priv float_mismatches: u64,
+    priv violations: u64,
+    priv nan_mismatches: u64,
+    priv max_abs: f64,
+    priv max_rel: f64,
+    priv max_section: str,
+    priv max_index: u64,
+}
+
+priv fn oct_Diff.new() -> oct_Diff {
+    oct_Diff {
+        floats: 0u64,
+        exact_bits: 0u64,
+        ints: 0u64,
+        int_mismatches: 0u64,
+        float_mismatches: 0u64,
+        violations: 0u64,
+        nan_mismatches: 0u64,
+        max_abs: 0.0f64,
+        max_rel: 0.0f64,
+        max_section: "",
+        max_index: 0u64,
+    }
+}
+
+priv fn oct_Diff.chk_u32(mut d: oct_Diff, got: u32, exp: u32, section: str, idx: u64) needs { std.sys.Stdio } {
+    d.ints += 1u64
+    if got != exp {
+        d.int_mismatches += 1u64
+        if d.int_mismatches == 1u64 {
+            std.sys.Stdio.eprintln("${section}[${idx}] u32 mismatch got=${got} expected=${exp}")
+        }
+    }
+}
+
+priv fn oct_Diff.chk_u64(mut d: oct_Diff, got: u64, exp: u64, section: str, idx: u64) needs { std.sys.Stdio } {
+    d.ints += 1u64
+    if got != exp {
+        d.int_mismatches += 1u64
+        if d.int_mismatches == 1u64 {
+            std.sys.Stdio.eprintln("${section}[${idx}] u64 mismatch got=${got} expected=${exp}")
+        }
+    }
+}
+
+priv fn oct_Diff.chk_bool(mut d: oct_Diff, got: bool, exp: bool, section: str, idx: u64) needs { std.sys.Stdio } {
+    d.ints += 1u64
+    if got != exp {
+        d.int_mismatches += 1u64
+        if d.int_mismatches == 1u64 {
+            std.sys.Stdio.eprintln("${section}[${idx}] bool mismatch got=${got} expected=${exp}")
+        }
+    }
+}
+
+priv fn oct_Diff.chk_f32(mut d: oct_Diff, got: f32, exp: f32, section: str, idx: u64) needs { std.sys.Stdio } {
+    d.floats += 1u64
+    let gb: u32 = std.f32.to_bits(got)
+    let eb: u32 = std.f32.to_bits(exp)
+    if gb == eb {
+        d.exact_bits += 1u64
+        return
+    }
+    d.float_mismatches += 1u64
+    if std.f32.is_nan(got) && std.f32.is_nan(exp) {
+        return
+    }
+    if std.f32.is_nan(got) || std.f32.is_nan(exp) {
+        d.nan_mismatches += 1u64
+        if d.nan_mismatches == 1u64 {
+            let gh: str = oct_hex_u32(gb)
+            let eh: str = oct_hex_u32(eb)
+            std.sys.Stdio.eprintln("${section}[${idx}] NaN mismatch got=0x${gh} expected=0x${eh}")
+        }
+        return
+    }
+    let gf: f64 = got.to_f64()
+    let ef: f64 = exp.to_f64()
+    let diff: f64 = if got == exp { 0.0f64 } else { std.f64.abs(gf - ef) }
+    let scale: f64 = std.f64.max(1.0f64, std.f64.abs(ef))
+    let rel: f64 = diff / scale
+    if diff > d.max_abs {
+        d.max_abs = diff
+        d.max_section = section.clone()
+        d.max_index = idx
+    }
+    if rel > d.max_rel {
+        d.max_rel = rel
+    }
+    if rel > oct_TOL_REL {
+        d.violations += 1u64
+        if d.violations == 1u64 {
+            let gh: str = oct_hex_u32(gb)
+            let eh: str = oct_hex_u32(eb)
+            std.sys.Stdio.eprintln("${section}[${idx}] float violation got=${got} (0x${gh}) expected=${exp} (0x${eh}) diff=${diff}")
+        }
+    }
+}
+
+priv fn oct_Diff.chk_v2(mut d: oct_Diff, got: [f32; 2], exp: [f32; 2], section: str, base: u64) needs { std.sys.Stdio } {
+    d.chk_f32(got[0], exp[0], section, base)
+    d.chk_f32(got[1], exp[1], section, base + 1u64)
+}
+
+priv fn oct_Diff.chk_v3(mut d: oct_Diff, got: [f32; 3], exp: [f32; 3], section: str, base: u64) needs { std.sys.Stdio } {
+    d.chk_f32(got[0], exp[0], section, base)
+    d.chk_f32(got[1], exp[1], section, base + 1u64)
+    d.chk_f32(got[2], exp[2], section, base + 2u64)
+}
+
+priv fn oct_Diff.chk_v4(mut d: oct_Diff, got: [f32; 4], exp: [f32; 4], section: str, base: u64) needs { std.sys.Stdio } {
+    d.chk_f32(got[0], exp[0], section, base)
+    d.chk_f32(got[1], exp[1], section, base + 1u64)
+    d.chk_f32(got[2], exp[2], section, base + 2u64)
+    d.chk_f32(got[3], exp[3], section, base + 3u64)
+}
+
+priv fn oct_Diff.chk_particle(mut d: oct_Diff, got: SnowParticle, exp: SnowParticle, section: str, i: u64) needs { std.sys.Stdio } {
+    let b: u64 = i * 10u64
+    d.chk_f32(got.position[0], exp.position[0], section, b)
+    d.chk_f32(got.position[1], exp.position[1], section, b + 1u64)
+    d.chk_f32(got.position[2], exp.position[2], section, b + 2u64)
+    d.chk_f32(got.fill, exp.fill, section, b + 3u64)
+    d.chk_f32(got.velocity[0], exp.velocity[0], section, b + 4u64)
+    d.chk_f32(got.velocity[1], exp.velocity[1], section, b + 5u64)
+    d.chk_f32(got.velocity[2], exp.velocity[2], section, b + 6u64)
+    d.chk_u32(got.material, exp.material, section, i)
+    d.chk_f32(got.compaction, exp.compaction, section, b + 7u64)
+    d.chk_f32(got.damage, exp.damage, section, b + 8u64)
+    d.chk_f32(got.overburden, exp.overburden, section, b + 9u64)
+    d.chk_u32(got.reserved, exp.reserved, section, i)
+}
+
+priv fn oct_Diff.chk_air(mut d: oct_Diff, got: AirborneSnow, exp: AirborneSnow, section: str, i: u64) needs { std.sys.Stdio } {
+    let b: u64 = i * 13u64
+    d.chk_f32(got.position[0], exp.position[0], section, b)
+    d.chk_f32(got.position[1], exp.position[1], section, b + 1u64)
+    d.chk_f32(got.position[2], exp.position[2], section, b + 2u64)
+    d.chk_f32(got.radius, exp.radius, section, b + 3u64)
+    d.chk_f32(got.velocity[0], exp.velocity[0], section, b + 4u64)
+    d.chk_f32(got.velocity[1], exp.velocity[1], section, b + 5u64)
+    d.chk_f32(got.velocity[2], exp.velocity[2], section, b + 6u64)
+    d.chk_f32(got.rotation[0], exp.rotation[0], section, b + 7u64)
+    d.chk_f32(got.rotation[1], exp.rotation[1], section, b + 8u64)
+    d.chk_f32(got.rotation[2], exp.rotation[2], section, b + 9u64)
+    d.chk_f32(got.rotation[3], exp.rotation[3], section, b + 10u64)
+    d.chk_f32(got.mass, exp.mass, section, b + 11u64)
+    d.chk_f32(got.age, exp.age, section, b + 12u64)
+    d.chk_u32(got.kind, exp.kind, section, i)
+    d.chk_u32(got.id, exp.id, section, i)
+    d.chk_u32(got.seed, exp.seed, section, i)
+}
+
+priv fn oct_Diff.check_particles(mut d: oct_Diff, mut r: oct_Read, got: [SnowParticle], section: str) needs { std.sys.Stdio } {
+    let n: u32 = r.rd_u32()
+    d.chk_u32(got.len().to_u32(), n, "${section}.count", 0u64)
+    let k: u64 = 0u64
+    while k < n.to_u64() {
+        let ep: SnowParticle = r.rd_particle()
+        if k < got.len() {
+            d.chk_particle(got[k], ep, section, k)
+        }
+        k += 1u64
+    }
+}
+
+priv fn oct_Diff.check_skirt(mut d: oct_Diff, mut r: oct_Read, got_opt: Option<CoverSkirt>, present_g: bool, section: str) needs { std.sys.Stdio } {
+    let present_ours: bool = match got_opt {
+        .Some(_) => true,
+        .None => false,
+    }
+    d.chk_bool(present_ours, present_g, "${section}.present", 0u64)
+    if present_g {
+        let min_g: [f32; 2] = r.rd_v2()
+        let max_g: [f32; 2] = r.rd_v2()
+        let feather_g: f32 = r.rd_f32()
+        let depth_g: f32 = r.rd_f32()
+        let spacing_g: f32 = r.rd_f32()
+        let cols_g: u32 = r.rd_u32()
+        let rows_g: u32 = r.rd_u32()
+        let gz_len: u32 = r.rd_u32()
+        let gz: Vec<f32> = Vec.with_capacity<f32>(gz_len.to_u64())
+        let k: u64 = 0u64
+        while k < gz_len.to_u64() {
+            gz.push(r.rd_f32())
+            k += 1u64
+        }
+        let gn_len: u32 = r.rd_u32()
+        let gn: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(gn_len.to_u64())
+        let k2: u64 = 0u64
+        while k2 < gn_len.to_u64() {
+            gn.push(r.rd_v3())
+            k2 += 1u64
+        }
+        if got_opt is .Some(s) {
+            d.chk_v2(s.min, min_g, "${section}.min", 0u64)
+            d.chk_v2(s.max, max_g, "${section}.max", 2u64)
+            d.chk_f32(s.feather_m, feather_g, "${section}.feather_m", 0u64)
+            d.chk_f32(s.depth_m, depth_g, "${section}.depth_m", 1u64)
+            d.chk_f32(s.spacing_m, spacing_g, "${section}.spacing_m", 2u64)
+            d.chk_u32(s.cols.to_u32(), cols_g, "${section}.cols", 0u64)
+            d.chk_u32(s.rows.to_u32(), rows_g, "${section}.rows", 0u64)
+            d.chk_u32(s.ground_z.len().to_u32(), gz_len, "${section}.ground_z.len", 0u64)
+            let sec_gz: str = "${section}.ground_z"
+            let j: u64 = 0u64
+            while j < gz_len.to_u64() {
+                if j < s.ground_z.len() {
+                    d.chk_f32(s.ground_z[j], gz[j], sec_gz, j)
+                }
+                j += 1u64
+            }
+            d.chk_u32(s.ground_n.len().to_u32(), gn_len, "${section}.ground_n.len", 0u64)
+            let sec_gn: str = "${section}.ground_n"
+            let j2: u64 = 0u64
+            while j2 < gn_len.to_u64() {
+                if j2 < s.ground_n.len() {
+                    d.chk_v3(s.ground_n[j2], gn[j2], sec_gn, j2 * 3u64)
+                }
+                j2 += 1u64
+            }
+        }
+    }
+}
+
+priv fn oct_Diff.check_top(mut d: oct_Diff, mut r: oct_Read, got: CoverTop, section: str) needs { std.sys.Stdio } {
+    let min_g: [f32; 2] = r.rd_v2()
+    let max_g: [f32; 2] = r.rd_v2()
+    let spacing_g: f32 = r.rd_f32()
+    let cols_g: u32 = r.rd_u32()
+    let rows_g: u32 = r.rd_u32()
+    let heights_len: u32 = r.rd_u32()
+    d.chk_v2(got.min, min_g, "${section}.min", 0u64)
+    d.chk_v2(got.max, max_g, "${section}.max", 2u64)
+    d.chk_f32(got.spacing_m, spacing_g, "${section}.spacing_m", 0u64)
+    d.chk_u32(got.cols.to_u32(), cols_g, "${section}.cols", 0u64)
+    d.chk_u32(got.rows.to_u32(), rows_g, "${section}.rows", 0u64)
+    d.chk_u32(got.heights.len().to_u32(), heights_len, "${section}.heights.len", 0u64)
+    let sec_h: str = "${section}.heights"
+    let k: u64 = 0u64
+    while k < heights_len.to_u64() {
+        let ev: f32 = r.rd_f32()
+        if k < got.heights.len() {
+            d.chk_f32(got.heights[k], ev, sec_h, k)
+        }
+        k += 1u64
+    }
+}
+
+priv fn oct_Diff.check_air(mut d: oct_Diff, mut r: oct_Read, got: [AirborneSnow], section: str) needs { std.sys.Stdio } {
+    let n: u32 = r.rd_u32()
+    d.chk_u32(got.len().to_u32(), n, "${section}.count", 0u64)
+    let k: u64 = 0u64
+    while k < n.to_u64() {
+        let ea: AirborneSnow = r.rd_air()
+        if k < got.len() {
+            d.chk_air(got[k], ea, section, k)
+        }
+        k += 1u64
+    }
+}
+
+priv fn oct_Diff.check_air_mesh(mut d: oct_Diff, mut r: oct_Read, got: AirMesh, section: str) needs { std.sys.Stdio } {
+    let plen: u32 = r.rd_u32()
+    d.chk_u32(got.positions.len().to_u32(), plen, "${section}.positions.len", 0u64)
+    let sec_p: str = "${section}.positions"
+    let k: u64 = 0u64
+    while k < plen.to_u64() {
+        let ev: [f32; 3] = r.rd_v3()
+        if k < got.positions.len() {
+            d.chk_v3(got.positions[k], ev, sec_p, k * 3u64)
+        }
+        k += 1u64
+    }
+    let nlen: u32 = r.rd_u32()
+    d.chk_u32(got.normals.len().to_u32(), nlen, "${section}.normals.len", 0u64)
+    let sec_n: str = "${section}.normals"
+    let k2: u64 = 0u64
+    while k2 < nlen.to_u64() {
+        let ev: [f32; 3] = r.rd_v3()
+        if k2 < got.normals.len() {
+            d.chk_v3(got.normals[k2], ev, sec_n, k2 * 3u64)
+        }
+        k2 += 1u64
+    }
+    let ilen: u32 = r.rd_u32()
+    d.chk_u32(got.indices.len().to_u32(), ilen, "${section}.indices.len", 0u64)
+    let sec_i: str = "${section}.indices"
+    let k3: u64 = 0u64
+    while k3 < ilen.to_u64() {
+        let ev: u32 = r.rd_u32()
+        if k3 < got.indices.len() {
+            d.chk_u32(got.indices[k3], ev, sec_i, k3)
+        }
+        k3 += 1u64
+    }
+    let vlen: u32 = r.rd_u32()
+    d.chk_u32(got.velocities.len().to_u32(), vlen, "${section}.velocities.len", 0u64)
+    let sec_v: str = "${section}.velocities"
+    let k4: u64 = 0u64
+    while k4 < vlen.to_u64() {
+        let ev: [f32; 3] = r.rd_v3()
+        if k4 < got.velocities.len() {
+            d.chk_v3(got.velocities[k4], ev, sec_v, k4 * 3u64)
+        }
+        k4 += 1u64
+    }
+    let slen: u32 = r.rd_u32()
+    d.chk_u32(got.shade.len().to_u32(), slen, "${section}.shade.len", 0u64)
+    let sec_s: str = "${section}.shade"
+    let k5: u64 = 0u64
+    while k5 < slen.to_u64() {
+        let ev: [f32; 4] = r.rd_v4()
+        if k5 < got.shade.len() {
+            d.chk_v4(got.shade[k5], ev, sec_s, k5 * 4u64)
+        }
+        k5 += 1u64
+    }
+}
+
+priv fn oct_Diff.check_mist(mut d: oct_Diff, mut r: oct_Read, got_opt: Option<Mist>, section: str) needs { std.sys.Stdio } {
+    let present_g: bool = r.rd_bool()
+    let present_ours: bool = match got_opt {
+        .Some(_) => true,
+        .None => false,
+    }
+    d.chk_bool(present_ours, present_g, "${section}.present", 0u64)
+    if present_g {
+        let d0: u32 = r.rd_u32()
+        let d1: u32 = r.rd_u32()
+        let d2: u32 = r.rd_u32()
+        let origin_g: [f32; 3] = r.rd_v3()
+        let cell_g: f32 = r.rd_f32()
+        let den_len: u32 = r.rd_u32()
+        let den: Vec<f32> = Vec.with_capacity<f32>(den_len.to_u64())
+        let k: u64 = 0u64
+        while k < den_len.to_u64() {
+            den.push(r.rd_f32())
+            k += 1u64
+        }
+        let vel_len: u32 = r.rd_u32()
+        let vel: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(vel_len.to_u64())
+        let k2: u64 = 0u64
+        while k2 < vel_len.to_u64() {
+            vel.push(r.rd_v3())
+            k2 += 1u64
+        }
+        if got_opt is .Some(m) {
+            d.chk_u32(m.dims[0], d0, "${section}.dims", 0u64)
+            d.chk_u32(m.dims[1], d1, "${section}.dims", 1u64)
+            d.chk_u32(m.dims[2], d2, "${section}.dims", 2u64)
+            d.chk_v3(m.origin, origin_g, "${section}.origin", 0u64)
+            d.chk_f32(m.cell, cell_g, "${section}.cell", 0u64)
+            d.chk_u32(m.density.len().to_u32(), den_len, "${section}.density.len", 0u64)
+            let sec_d: str = "${section}.density"
+            let j: u64 = 0u64
+            while j < den_len.to_u64() {
+                if j < m.density.len() {
+                    d.chk_f32(m.density[j], den[j], sec_d, j)
+                }
+                j += 1u64
+            }
+            d.chk_u32(m.velocity.len().to_u32(), vel_len, "${section}.velocity.len", 0u64)
+            let sec_v: str = "${section}.velocity"
+            let j2: u64 = 0u64
+            while j2 < vel_len.to_u64() {
+                if j2 < m.velocity.len() {
+                    d.chk_v3(m.velocity[j2], vel[j2], sec_v, j2 * 3u64)
+                }
+                j2 += 1u64
+            }
+        }
+    }
+}
+
+priv fn oct_Diff.check_baked(mut d: oct_Diff, mut r: oct_Read, got: BakedSnowMaps, section: str) needs { std.sys.Stdio } {
+    let w: u32 = r.rd_u32()
+    let h: u32 = r.rd_u32()
+    let covered_count: u64 = r.rd_u64()
+    d.chk_u32(got.width, w, "${section}.width", 0u64)
+    d.chk_u32(got.height, h, "${section}.height", 0u64)
+    d.chk_u64(got.covered_count, covered_count, "${section}.covered_count", 0u64)
+    let cov_len: u32 = r.rd_u32()
+    d.chk_u32(got.covered.len().to_u32(), cov_len, "${section}.covered.len", 0u64)
+    let sec_c: str = "${section}.covered"
+    let k: u64 = 0u64
+    while k < cov_len.to_u64() {
+        let ev: bool = r.rd_bool()
+        if k < got.covered.len() {
+            d.chk_bool(got.covered[k], ev, sec_c, k)
+        }
+        k += 1u64
+    }
+    let h_len: u32 = r.rd_u32()
+    d.chk_u32(got.height_m.len().to_u32(), h_len, "${section}.height.len", 0u64)
+    let sec_h: str = "${section}.height"
+    let k2: u64 = 0u64
+    while k2 < h_len.to_u64() {
+        let ev: f32 = r.rd_f32()
+        if k2 < got.height_m.len() {
+            d.chk_f32(got.height_m[k2], ev, sec_h, k2)
+        }
+        k2 += 1u64
+    }
+    let hmin: f32 = r.rd_f32()
+    let hmax: f32 = r.rd_f32()
+    d.chk_f32(got.height_min, hmin, "${section}.height_min", 0u64)
+    d.chk_f32(got.height_max, hmax, "${section}.height_max", 0u64)
+    let n_len: u32 = r.rd_u32()
+    d.chk_u32(got.normal.len().to_u32(), n_len, "${section}.normal.len", 0u64)
+    let sec_n: str = "${section}.normal"
+    let k3: u64 = 0u64
+    while k3 < n_len.to_u64() {
+        let ev: [f32; 3] = r.rd_v3()
+        if k3 < got.normal.len() {
+            d.chk_v3(got.normal[k3], ev, sec_n, k3 * 3u64)
+        }
+        k3 += 1u64
+    }
+    let d_len: u32 = r.rd_u32()
+    d.chk_u32(got.delta.len().to_u32(), d_len, "${section}.delta.len", 0u64)
+    let sec_d: str = "${section}.delta"
+    let k4: u64 = 0u64
+    while k4 < d_len.to_u64() {
+        let ev: [f32; 4] = r.rd_v4()
+        if k4 < got.delta.len() {
+            d.chk_v4(got.delta[k4], ev, sec_d, k4 * 4u64)
+        }
+        k4 += 1u64
+    }
+    let dmax: f32 = r.rd_f32()
+    d.chk_f32(got.delta_max_abs, dmax, "${section}.delta_max_abs", 0u64)
+    let s_len: u32 = r.rd_u32()
+    d.chk_u32(got.stain.len().to_u32(), s_len, "${section}.stain.len", 0u64)
+    let sec_s: str = "${section}.stain"
+    let k5: u64 = 0u64
+    while k5 < s_len.to_u64() {
+        let ev: [f32; 4] = r.rd_v4()
+        if k5 < got.stain.len() {
+            d.chk_v4(got.stain[k5], ev, sec_s, k5 * 4u64)
+        }
+        k5 += 1u64
+    }
+    let sk_len: u32 = r.rd_u32()
+    d.chk_u32(got.soak.len().to_u32(), sk_len, "${section}.soak.len", 0u64)
+    let sec_k: str = "${section}.soak"
+    let k6: u64 = 0u64
+    while k6 < sk_len.to_u64() {
+        let ev: [f32; 4] = r.rd_v4()
+        if k6 < got.soak.len() {
+            d.chk_v4(got.soak[k6], ev, sec_k, k6 * 4u64)
+        }
+        k6 += 1u64
+    }
+    let melt: f32 = r.rd_f32()
+    d.chk_f32(got.melt_max, melt, "${section}.melt_max", 0u64)
+}
+
+priv fn oct_Diff.check_contact_rest(mut d: oct_Diff, mut r: oct_Read, got: [[f32; 4]], section: str) needs { std.sys.Stdio } {
+    let n: u32 = r.rd_u32()
+    d.chk_u32(got.len().to_u32(), n, "${section}.count", 0u64)
+    let sec: str = "${section}.values"
+    let k: u64 = 0u64
+    while k < n.to_u64() {
+        let ev: [f32; 4] = r.rd_v4()
+        if k < got.len() {
+            d.chk_v4(got[k], ev, sec, k * 4u64)
+        }
+        k += 1u64
+    }
+}
+
+priv fn oct_Diff.check_sdf(mut d: oct_Diff, mut r: oct_Read, got: MeshSdf, section: str) needs { std.sys.Stdio } {
+    let origin_g: [f32; 3] = r.rd_v3()
+    let voxel_g: f32 = r.rd_f32()
+    let d0: u32 = r.rd_u32()
+    let d1: u32 = r.rd_u32()
+    let d2: u32 = r.rd_u32()
+    d.chk_v3(got.origin, origin_g, "${section}.origin", 0u64)
+    d.chk_f32(got.voxel, voxel_g, "${section}.voxel", 0u64)
+    d.chk_u32(got.dims[0], d0, "${section}.dims", 0u64)
+    d.chk_u32(got.dims[1], d1, "${section}.dims", 1u64)
+    d.chk_u32(got.dims[2], d2, "${section}.dims", 2u64)
+    let phi_len: u32 = r.rd_u32()
+    d.chk_u32(got.phi.len().to_u32(), phi_len, "${section}.phi.len", 0u64)
+    let sec_phi: str = "${section}.phi"
+    let k: u64 = 0u64
+    while k < phi_len.to_u64() {
+        let ev: f32 = r.rd_f32()
+        if k < got.phi.len() {
+            d.chk_f32(got.phi[k], ev, sec_phi, k)
+        }
+        k += 1u64
+    }
+    let vel_len: u32 = r.rd_u32()
+    d.chk_u32(got.velocity.len().to_u32(), vel_len, "${section}.velocity.len", 0u64)
+    let sec_vel: str = "${section}.velocity"
+    let k2: u64 = 0u64
+    while k2 < vel_len.to_u64() {
+        let ev: [f32; 3] = r.rd_v3()
+        if k2 < got.velocity.len() {
+            d.chk_v3(got.velocity[k2], ev, sec_vel, k2 * 3u64)
+        }
+        k2 += 1u64
+    }
+    let probe_count: u32 = r.rd_u32()
+    d.chk_u32(4u32, probe_count, "${section}.probe_count", 0u64)
+    let probes: [[f32; 3]; 4] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.15f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.05f32],
+        [-0.25f32, 0.1f32, 0.03f32],
+    ]
+    let pi: u64 = 0u64
+    while pi < probe_count.to_u64() {
+        let pg: [f32; 3] = r.rd_v3()
+        let ps: f32 = r.rd_f32()
+        let pn: [f32; 3] = r.rd_v3()
+        if pi < 4u64 {
+            let pk: [f32; 3] = probes[pi]
+            d.chk_v3(pk, pg, "${section}.probe.point", pi * 3u64)
+            d.chk_f32(got.sample(pk), ps, "${section}.probe.sample", pi)
+            d.chk_v3(got.normal(pk), pn, "${section}.probe.normal", pi * 3u64)
+        }
+        pi += 1u64
+    }
+}
+
+priv struct oct_Bits {
+    priv count: u64,
+    priv mismatches: u64,
+    priv max_ulp: u32,
+    priv first_index: u64,
+    priv first_got: u32,
+    priv first_exp: u32,
+    priv first_section: str,
+}
+
+priv fn oct_Bits.new() -> oct_Bits {
+    oct_Bits {
+        count: 0u64,
+        mismatches: 0u64,
+        max_ulp: 0u32,
+        first_index: 0u64,
+        first_got: 0u32,
+        first_exp: 0u32,
+        first_section: "",
+    }
+}
+
+priv fn oct_Bits.chk(mut s: oct_Bits, got: f32, exp: f32, section: str) {
+    let gb: u32 = std.f32.to_bits(got)
+    let eb: u32 = std.f32.to_bits(exp)
+    let idx: u64 = s.count
+    s.count += 1u64
+    if gb == eb {
+        return
+    }
+    let ulp: u32 = if gb >= eb { gb - eb } else { eb - gb }
+    if ulp > s.max_ulp {
+        s.max_ulp = ulp
+    }
+    if s.mismatches == 0u64 {
+        s.first_index = idx
+        s.first_got = gb
+        s.first_exp = eb
+        s.first_section = section.clone()
+    }
+    s.mismatches += 1u64
+}
+
+priv fn oct_Bits.chk_v3(mut s: oct_Bits, got: [f32; 3], exp: [f32; 3], section: str) {
+    s.chk(got[0], exp[0], section)
+    s.chk(got[1], exp[1], section)
+    s.chk(got[2], exp[2], section)
+}
+
+priv fn oct_expect_eq_u32(name: str, got: u32, exp: u32) needs { std.sys.Stdio } {
+    if got != exp {
+        std.sys.Stdio.eprintln("${name}: got ${got} expected ${exp}")
+        assert false
+    }
+}
+
+priv fn oct_expect_eq_u64(name: str, got: u64, exp: u64) needs { std.sys.Stdio } {
+    if got != exp {
+        std.sys.Stdio.eprintln("${name}: got ${got} expected ${exp}")
+        assert false
+    }
+}
+
+priv fn oct_expect_eq_bool(name: str, got: bool, exp: bool) needs { std.sys.Stdio } {
+    if got != exp {
+        std.sys.Stdio.eprintln("${name}: got ${got} expected ${exp}")
+        assert false
+    }
+}
+
+priv fn oct_particle_cmp(a: SnowParticle, b: SnowParticle) -> Ordering {
+    let ka: [u32; 12] = [
+        std.f32.to_bits(a.position[0]),
+        std.f32.to_bits(a.position[1]),
+        std.f32.to_bits(a.position[2]),
+        std.f32.to_bits(a.fill),
+        std.f32.to_bits(a.velocity[0]),
+        std.f32.to_bits(a.velocity[1]),
+        std.f32.to_bits(a.velocity[2]),
+        a.material,
+        std.f32.to_bits(a.compaction),
+        std.f32.to_bits(a.damage),
+        std.f32.to_bits(a.overburden),
+        a.reserved,
+    ]
+    let kb: [u32; 12] = [
+        std.f32.to_bits(b.position[0]),
+        std.f32.to_bits(b.position[1]),
+        std.f32.to_bits(b.position[2]),
+        std.f32.to_bits(b.fill),
+        std.f32.to_bits(b.velocity[0]),
+        std.f32.to_bits(b.velocity[1]),
+        std.f32.to_bits(b.velocity[2]),
+        b.material,
+        std.f32.to_bits(b.compaction),
+        std.f32.to_bits(b.damage),
+        std.f32.to_bits(b.overburden),
+        b.reserved,
+    ]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        let c: Ordering = u32_cmp(ka[i], kb[i])
+        if c != std.Ordering.Equal {
+            return c
+        }
+        i += 1u64
+    }
+    std.Ordering.Equal
+}
+
+priv fn oct_cover_receiver_mesh() -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let vertices: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(12u64)
+    vertices.push([-0.8f32, -0.8f32, 0.0f32])
+    vertices.push([0.8f32, -0.8f32, 0.0f32])
+    vertices.push([0.8f32, -0.2f32, 0.0f32])
+    vertices.push([-0.8f32, -0.2f32, 0.0f32])
+    vertices.push([-0.8f32, -0.2f32, 0.0f32])
+    vertices.push([0.8f32, -0.2f32, 0.0f32])
+    vertices.push([0.8f32, 0.4f32, 0.15f32])
+    vertices.push([-0.8f32, 0.4f32, 0.15f32])
+    vertices.push([-0.3f32, 0.5f32, 0.2f32])
+    vertices.push([0.3f32, 0.5f32, 0.2f32])
+    vertices.push([0.3f32, 0.9f32, 0.2f32])
+    vertices.push([-0.3f32, 0.9f32, 0.2f32])
+    let triangles: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(6u64)
+    triangles.push([0u32, 1u32, 2u32])
+    triangles.push([0u32, 2u32, 3u32])
+    triangles.push([4u32, 5u32, 6u32])
+    triangles.push([4u32, 6u32, 7u32])
+    triangles.push([8u32, 9u32, 10u32])
+    triangles.push([8u32, 10u32, 11u32])
+    (vertices, triangles)
+}
+
+priv fn oct_deterministic_air() -> Vec<AirborneSnow> {
+    let air: Vec<AirborneSnow> = Vec.with_capacity<AirborneSnow>(72u64)
+    let raw_axis: [f32; 3] = [0.3f32, 0.5f32, 0.8f32]
+    let lensq: f32 = raw_axis[0] * raw_axis[0] + raw_axis[1] * raw_axis[1] + raw_axis[2] * raw_axis[2]
+    let axis_len: f32 = std.f32.sqrt(lensq)
+    let axis: [f32; 3] = [raw_axis[0] / axis_len, raw_axis[1] / axis_len, raw_axis[2] / axis_len]
+    let i: u32 = 0u32
+    while i < 72u32 {
+        let fi: f32 = i.to_f32()
+        let kind: u32 = i % 6u32
+        let angle: f32 = fi * 0.37f32
+        let half: f32 = angle * 0.5f32
+        let s: f32 = std.f32.sin(half)
+        let c: f32 = std.f32.cos(half)
+        let p0: f32 = -0.3f32 + 0.1f32 * (i % 7u32).to_f32()
+        let p1: f32 = -0.2f32 + 0.08f32 * ((i / 7u32) % 3u32).to_f32()
+        let p2: f32 = 0.2f32 + 0.035f32 * (i % 5u32).to_f32()
+        let radius: f32 = 0.002f32 + 0.0005f32 * (i % 5u32).to_f32()
+        let vx: f32 = 0.5f32 - 0.1f32 * (i % 4u32).to_f32()
+        let vy: f32 = -0.25f32 + 0.05f32 * (i % 3u32).to_f32()
+        let vz: f32 = -1.2f32 + 0.03f32 * (i % 5u32).to_f32()
+        let mass: f32 = 0.0001f32 * (1u32 + (i % 4u32)).to_f32()
+        air.push(AirborneSnow {
+            position: [p0, p1, p2],
+            radius: radius,
+            velocity: [vx, vy, vz],
+            kind: kind,
+            rotation: [axis[0] * s, axis[1] * s, axis[2] * s, c],
+            mass: mass,
+            age: 0.05f32 * fi,
+            id: 1000u32 + i,
+            seed: ((i % 3u32) << 24u32) | i,
+        })
+        i += 1u32
+    }
+    air
+}
+
+priv fn oct_height(x: f32, y: f32) -> f32 {
+    let r: f32 = std.f32.sqrt(x * x + y * y)
+    let t: f32 = std.f32.max(1.0f32 - r / 0.08f32, 0.0f32)
+    0.12f32 - 0.05f32 * t * t
+}
+
+priv fn oct_stamped_stained_mesh() -> (SnowMesh, SnowMesh) {
+    let mesh: SnowMesh = SnowMesh {
+        positions: Vec.with_capacity<[f32; 3]>(289u64),
+        normals: Vec.with_capacity<[f32; 3]>(289u64),
+        indices: Vec.with_capacity<u32>(1536u64),
+        surface: Vec.with_capacity<[f32; 4]>(289u64),
+        velocities: Vec.with_capacity<[f32; 3]>(289u64),
+        stain: Vec.with_capacity<[f32; 4]>(289u64),
+        glaze: Vec.with_capacity<f32>(289u64),
+    }
+    let initial: SnowMesh = SnowMesh {
+        positions: Vec.with_capacity<[f32; 3]>(289u64),
+        normals: Vec.with_capacity<[f32; 3]>(289u64),
+        indices: Vec.with_capacity<u32>(1536u64),
+        surface: Vec.with_capacity<[f32; 4]>(289u64),
+        velocities: Vec.with_capacity<[f32; 3]>(289u64),
+        stain: Vec.new<[f32; 4]>(),
+        glaze: Vec.new<f32>(),
+    }
+    let n: u64 = 17u64
+    let j: u64 = 0u64
+    while j < n {
+        let i: u64 = 0u64
+        while i < n {
+            let u: f32 = i.to_f32() / 16.0f32
+            let v: f32 = j.to_f32() / 16.0f32
+            let x: f32 = -0.25f32 + 0.5f32 * u
+            let y: f32 = -0.25f32 + 0.5f32 * v
+            let z: f32 = oct_height(x, y)
+            let e: f32 = 0.001f32
+            let nx: f32 = -(oct_height(x + e, y) - oct_height(x - e, y)) / (2.0f32 * e)
+            let ny: f32 = -(oct_height(x, y + e) - oct_height(x, y - e)) / (2.0f32 * e)
+            let len: f32 = std.f32.sqrt(nx * nx + ny * ny + 1.0f32)
+            let normal: [f32; 3] = [nx / len, ny / len, 1.0f32 / len]
+            let inp: f32 = std.f32.clamp((0.12f32 - z) / 0.05f32, 0.0f32, 1.0f32)
+            mesh.positions.push([x, y, z])
+            mesh.normals.push(normal)
+            mesh.surface.push([0.1f32 + 0.8f32 * inp, 0.05f32 + 0.2f32 * inp, 0.15f32 + 0.5f32 * u, 0.6f32 + 0.4f32 * v])
+            mesh.velocities.push([0.0f32, 0.0f32, 0.0f32])
+            mesh.stain.push([0.8f32, 0.2f32 + 0.3f32 * u, 0.1f32, 0.5f32 + 0.4f32 * v])
+            mesh.glaze.push(0.3f32 + 0.2f32 * u)
+            initial.positions.push([x, y, 0.12f32])
+            initial.normals.push([0.0f32, 0.0f32, 1.0f32])
+            initial.surface.push([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+            initial.velocities.push([0.0f32, 0.0f32, 0.0f32])
+            i += 1u64
+        }
+        j += 1u64
+    }
+    let n32: u32 = 17u32
+    let jj: u64 = 0u64
+    while jj < 16u64 {
+        let ii: u64 = 0u64
+        while ii < 16u64 {
+            let a: u32 = (jj * 17u64 + ii).to_u32()
+            let b0: u32 = a
+            let b1: u32 = a + 1u32
+            let b2: u32 = a + n32 + 1u32
+            let b3: u32 = a + n32
+            mesh.indices.push(b0)
+            mesh.indices.push(b1)
+            mesh.indices.push(b2)
+            mesh.indices.push(b0)
+            mesh.indices.push(b2)
+            mesh.indices.push(b3)
+            initial.indices.push(b0)
+            initial.indices.push(b1)
+            initial.indices.push(b2)
+            initial.indices.push(b0)
+            initial.indices.push(b2)
+            initial.indices.push(b3)
+            ii += 1u64
+        }
+        jj += 1u64
+    }
+    (mesh, initial)
+}
+
+priv fn oct_folded_mesh() -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let nx: u32 = 21u32
+    let ny: u32 = 9u32
+    let step: f32 = 0.005f32
+    let v: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(189u64)
+    let y: u32 = 0u32
+    while y < ny {
+        let x: u32 = 0u32
+        while x < nx {
+            let dx: f32 = (x.to_f32() - 10.0f32) * step
+            v.push([dx, y.to_f32() * step, std.f32.abs(dx) * 1.0f32])
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let t: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(320u64)
+    let ty: u32 = 0u32
+    while ty < ny - 1u32 {
+        let tx: u32 = 0u32
+        while tx < nx - 1u32 {
+            let a: u32 = ty * nx + tx
+            t.push([a, a + 1u32, a + nx + 1u32])
+            t.push([a, a + nx + 1u32, a + nx])
+            tx += 1u32
+        }
+        ty += 1u32
+    }
+    (v, t)
+}
+
+priv fn oct_cube_verts(half: f32) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(8u64)
+    out.push([-half, -half, -half])
+    out.push([half, -half, -half])
+    out.push([half, half, -half])
+    out.push([-half, half, -half])
+    out.push([-half, -half, half])
+    out.push([half, -half, half])
+    out.push([half, half, half])
+    out.push([-half, half, half])
+    out
+}
+
+priv fn oct_cube_tris() -> Vec<[u32; 3]> {
+    let out: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(12u64)
+    out.push([0u32, 3u32, 2u32])
+    out.push([0u32, 2u32, 1u32])
+    out.push([4u32, 5u32, 6u32])
+    out.push([4u32, 6u32, 7u32])
+    out.push([0u32, 1u32, 5u32])
+    out.push([0u32, 5u32, 4u32])
+    out.push([3u32, 7u32, 6u32])
+    out.push([3u32, 6u32, 2u32])
+    out.push([0u32, 4u32, 7u32])
+    out.push([0u32, 7u32, 3u32])
+    out.push([1u32, 2u32, 6u32])
+    out.push([1u32, 6u32, 5u32])
+    out
+}
+
+priv fn oct_prism_verts() -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(12u64)
+    let xs: [f32; 3] = [-0.1f32, 0.0f32, 0.1f32]
+    let yz: [[f32; 2]; 4] = [
+        [-0.1f32, -0.1f32],
+        [0.1f32, -0.1f32],
+        [0.1f32, 0.1f32],
+        [-0.1f32, 0.1f32],
+    ]
+    let xi: u64 = 0u64
+    while xi < 3u64 {
+        let x: f32 = xs[xi]
+        let yi: u64 = 0u64
+        while yi < 4u64 {
+            out.push([x, yz[yi][0], yz[yi][1]])
+            yi += 1u64
+        }
+        xi += 1u64
+    }
+    out
+}
+
+priv fn oct_prism_tris() -> Vec<[u32; 3]> {
+    let out: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(20u64)
+    out.push([0u32, 2u32, 1u32])
+    out.push([0u32, 3u32, 2u32])
+    out.push([8u32, 9u32, 10u32])
+    out.push([8u32, 10u32, 11u32])
+    let rs: [u32; 2] = [0u32, 4u32]
+    let ri: u64 = 0u64
+    while ri < 2u64 {
+        let r: u32 = rs[ri]
+        let b: u32 = r + 4u32
+        let s: u32 = 0u32
+        while s < 4u32 {
+            let n: u32 = (s + 1u32) % 4u32
+            out.push([r + s, r + n, b + n])
+            out.push([r + s, b + n, b + s])
+            s += 1u32
+        }
+        ri += 1u64
+    }
+    out
+}
+
+priv fn oct_material_at(idx: u32) -> SnowMaterial {
+    match idx {
+        0u32 => SnowMaterial.powder(),
+        1u32 => SnowMaterial.packed(),
+        2u32 => SnowMaterial.slush(),
+        _ => SnowMaterial.crust(),
+    }
+}
+
+priv fn oct_material_24(m: SnowMaterial) -> [f32; 24] {
+    [
+        m.density,
+        m.youngs,
+        m.poisson,
+        m.stiffening,
+        m.crush,
+        m.crush_hardening,
+        m.tensile,
+        m.cohesion,
+        m.strength_hardening,
+        m.friction_deg,
+        m.crack_opening,
+        m.crack_slip,
+        m.healing,
+        m.sinter_time,
+        m.residual,
+        m.displacement,
+        m.damping,
+        m.variation,
+        m.wetness,
+        m.ice_limit(),
+        m.stiff_limit(),
+        m.bulk(),
+        m.shear(),
+        m.wave_speed(0.0f32),
+    ]
+}
+
+priv fn oct_check_07(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { SnowError } {
+    let dir: str = path_join(root, "07_presets_and_cover")
+    let golden_path: str = path_join(dir, "oracle.bin")
+    let golden: Vec<u8> = oct_read_golden(golden_path)
+    let r: oct_Read = oct_Read { data: move golden, off: 0u64 }
+    r.check_header(7u32)
+    let (rv, rt) = oct_cover_receiver_mesh()
+    let receivers: Vec<Receiver> = Vec.with_capacity<Receiver>(1u64)
+    let recv: Receiver = Receiver {
+        vertices: move rv,
+        triangles: move rt,
+        holds_snow: true,
+    }
+    receivers.push(move recv)
+    let cover_cfg: CoverConfig = CoverConfig {
+        depth_m: 0.06f32,
+        min: [-0.6f32, -0.6f32],
+        max: [0.6f32, 0.8f32],
+        max_slope_deg: 58.0f32,
+        edge_rounding_m: 0.036f32,
+        overhang_m: 0.015f32,
+        undulation: 0.2f32,
+        undulation_scale_m: 0.6f32,
+        grain: 0.5f32,
+        clearance_m: 0.001f32,
+        sky_exposure: 1.0f32,
+        wind: [0.5f32, -0.25f32],
+        material: 0u32,
+        seed: 7u32,
+        feather_m: 0.08f32,
+    }
+    let spacing: f32 = 0.02f32
+    let (cover_particles, skirt) = sample_cover_with_skirt(receivers.view_of(), cover_cfg, spacing)?
+    let top: CoverTop = cover_top(receivers.view_of(), cover_cfg, spacing)?
+    cover_particles.sort_by { a, b => oct_particle_cmp(a, b) }
+    let air: Vec<AirborneSnow> = oct_deterministic_air()
+    let eye: Option<[f32; 3]> = .Some([0.5f32, -1.5f32, 1.0f32])
+    let air_mesh: AirMesh = crystal_mesh(air.view_of(), eye, 0.002f32)?
+    let mist: Option<Mist> = crystal_density_grid(air.view_of(), 0.05f32)?
+    let (current, initial) = oct_stamped_stained_mesh()
+    let world_params: SnowBakeParams = SnowBakeParams {
+        width: 32u32,
+        height: 32u32,
+        projection: SnowProjection.WorldRegion {
+            min: [-0.25f32, -0.25f32, 0.0f32],
+            max: [0.25f32, 0.25f32, 0.3f32],
+        },
+        normal_space: SnowNormalSpace.World,
+        margin_px: 2u32,
+    }
+    let world_init: Option<SnowMesh> = .Some(initial.clone())
+    let world_baked: BakedSnowMaps = bake_maps(current, world_init, world_params)?
+    let target_tris: Vec<UvTargetTri> = Vec.with_capacity<UvTargetTri>(2u64)
+    let tri0: UvTargetTri = UvTargetTri {
+        pos: [[-0.25f32, -0.25f32, 0.3f32], [0.25f32, -0.25f32, 0.3f32], [0.25f32, 0.25f32, 0.3f32]],
+        normal: [[0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32, 1.0f32]],
+        uv: [[0.0f32, 0.0f32], [1.0f32, 0.0f32], [1.0f32, 1.0f32]],
+    }
+    let tri1: UvTargetTri = UvTargetTri {
+        pos: [[-0.25f32, -0.25f32, 0.3f32], [0.25f32, 0.25f32, 0.3f32], [-0.25f32, 0.25f32, 0.3f32]],
+        normal: [[0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32, 1.0f32]],
+        uv: [[0.0f32, 0.0f32], [1.0f32, 1.0f32], [0.0f32, 1.0f32]],
+    }
+    target_tris.push(move tri0)
+    target_tris.push(move tri1)
+    let uv_params: SnowBakeParams = SnowBakeParams {
+        width: 24u32,
+        height: 24u32,
+        projection: SnowProjection.TargetUv { triangles: move target_tris },
+        normal_space: SnowNormalSpace.Tangent,
+        margin_px: 1u32,
+    }
+    let uv_init: Option<SnowMesh> = .Some(initial.clone())
+    let uv_baked: BakedSnowMaps = bake_maps(current, uv_init, uv_params)?
+    let (fold_v, fold_t) = oct_folded_mesh()
+    let rest: Vec<[f32; 4]> = contact_rest(fold_v.view_of(), fold_t.view_of())
+    let box_v: Vec<[f32; 3]> = oct_cube_verts(0.1f32)
+    let box_t: Vec<[u32; 3]> = oct_cube_tris()
+    let box_sdf: MeshSdf = MeshSdf.build(box_v.view_of(), box_t.view_of(), 0.05f32, 0.1f32, 0.0f32)?
+    let quad_v: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(4u64)
+    quad_v.push([-0.2f32, -0.2f32, 0.0f32])
+    quad_v.push([0.2f32, -0.2f32, 0.0f32])
+    quad_v.push([0.2f32, 0.2f32, 0.0f32])
+    quad_v.push([-0.2f32, 0.2f32, 0.0f32])
+    let quad_t: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(2u64)
+    quad_t.push([0u32, 1u32, 2u32])
+    quad_t.push([0u32, 2u32, 3u32])
+    let quad_sdf: MeshSdf = MeshSdf.build(quad_v.view_of(), quad_t.view_of(), 0.05f32, 0.1f32, 0.02f32)?
+    let d: oct_Diff = oct_Diff.new()
+    let skirt_present_g: bool = r.rd_bool()
+    d.check_particles(mut r, cover_particles.view_of(), "07.particles")
+    d.check_skirt(mut r, skirt, skirt_present_g, "07.skirt")
+    d.check_top(mut r, top, "07.top")
+    d.check_air(mut r, air.view_of(), "07.air")
+    d.check_air_mesh(mut r, air_mesh, "07.air_mesh")
+    d.check_mist(mut r, mist, "07.mist")
+    d.check_baked(mut r, world_baked, "07.baked.world")
+    d.check_baked(mut r, uv_baked, "07.baked.uv")
+    d.check_contact_rest(mut r, rest.view_of(), "07.contact_rest")
+    d.check_sdf(mut r, box_sdf, "07.sdf.box")
+    d.check_sdf(mut r, quad_sdf, "07.sdf.quad")
+    let mat_count: u32 = r.rd_u32()
+    d.chk_u32(4u32, mat_count, "07.materials.count", 0u64)
+    let mi: u32 = 0u32
+    while mi < 4u32 {
+        let m: SnowMaterial = oct_material_at(mi)
+        let vals: [f32; 24] = oct_material_24(m)
+        let mi64: u64 = mi.to_u64()
+        let k: u64 = 0u64
+        while k < 24u64 {
+            let ev: f32 = r.rd_f32()
+            d.chk_f32(vals[k], ev, "07.materials.24", mi64 * 24u64 + k)
+            k += 1u64
+        }
+        let ebulk: f32 = r.rd_f32()
+        d.chk_f32(m.bulk(), ebulk, "07.materials.bulk", mi64)
+        let eshear: f32 = r.rd_f32()
+        d.chk_f32(m.shear(), eshear, "07.materials.shear", mi64)
+        let dens: [f32; 4] = [0.0f32, 0.1f32, 0.25f32, m.ice_limit()]
+        let wi: u64 = 0u64
+        while wi < 4u64 {
+            let ew: f32 = r.rd_f32()
+            d.chk_f32(m.wave_speed(dens[wi]), ew, "07.materials.wave_speed", mi64 * 4u64 + wi)
+            wi += 1u64
+        }
+        mi += 1u32
+    }
+    r.check_eof("07")
+    std.sys.Stdio.eprintln("oracle 07 receipt: floats=${d.floats} bit_exact=${d.exact_bits} float_mismatches=${d.float_mismatches} max_abs_diff=${d.max_abs} max_rel_diff=${d.max_rel} max_at=${d.max_section}[${d.max_index}] int_fields=${d.ints} int_mismatches=${d.int_mismatches} violations=${d.violations} nan_mismatches=${d.nan_mismatches}")
+    assert d.int_mismatches == 0u64
+    assert d.nan_mismatches == 0u64
+    assert d.violations == 0u64
+}
+
+priv fn oct_make_bvh(ci: u32, box_mesh: DeformingMeshData, quad_mesh: DeformingMeshData, dom: Option<([f32; 3], [f32; 3], f32)>) -> DeformingBvh fails { SnowError } {
+    if ci == 1u32 {
+        return DeformingBvh.new(quad_mesh)?
+    }
+    if ci == 2u32 {
+        return DeformingBvh.new_in_domain(box_mesh, dom)?
+    }
+    DeformingBvh.new(box_mesh)?
+}
+
+priv fn oct_check_09(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { SnowError } {
+    let dir: str = path_join(root, "09_deforming_bvh_slot")
+    let golden_path: str = path_join(dir, "oracle.bin")
+    let golden: Vec<u8> = oct_read_golden(golden_path)
+    let r: oct_Read = oct_Read { data: move golden, off: 0u64 }
+    r.check_header(9u32)
+    let case_count: u32 = r.rd_u32()
+    oct_expect_eq_u32("09.case_count", case_count, 3u32)
+    let base_box: Vec<[f32; 3]> = oct_prism_verts()
+    let frame1_box: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(base_box.len())
+    let vi: u64 = 0u64
+    while vi < base_box.len() {
+        let p: [f32; 3] = base_box[vi]
+        frame1_box.push([p[0] * 1.1f32 + 0.03f32, p[1] * 0.9f32 - 0.01f32, p[2] * 1.05f32 + 0.015f32])
+        vi += 1u64
+    }
+    let box_tris: Vec<[u32; 3]> = oct_prism_tris()
+    let box_frames: Vec<DeformingMeshFrame> = Vec.with_capacity<DeformingMeshFrame>(2u64)
+    let bf0: DeformingMeshFrame = DeformingMeshFrame { frame: 0i32, vertices: move base_box }
+    box_frames.push(move bf0)
+    let bf1: DeformingMeshFrame = DeformingMeshFrame { frame: 1i32, vertices: move frame1_box }
+    box_frames.push(move bf1)
+    let box_mesh: DeformingMeshData = DeformingMeshData.new(move box_tris, move box_frames)
+    let quad_base: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(4u64)
+    quad_base.push([-0.15f32, -0.15f32, 0.0f32])
+    quad_base.push([0.15f32, -0.15f32, 0.0f32])
+    quad_base.push([0.15f32, 0.15f32, 0.0f32])
+    quad_base.push([-0.15f32, 0.15f32, 0.0f32])
+    let quad_f1: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(4u64)
+    let qi: u64 = 0u64
+    while qi < quad_base.len() {
+        let p: [f32; 3] = quad_base[qi]
+        quad_f1.push([p[0] * 1.1f32 + 0.02f32, p[1] * 0.9f32 - 0.01f32, p[2] + 0.01f32])
+        qi += 1u64
+    }
+    let quad_tris: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(2u64)
+    quad_tris.push([0u32, 1u32, 2u32])
+    quad_tris.push([0u32, 2u32, 3u32])
+    let quad_frames: Vec<DeformingMeshFrame> = Vec.with_capacity<DeformingMeshFrame>(2u64)
+    let qf0: DeformingMeshFrame = DeformingMeshFrame { frame: 0i32, vertices: move quad_base }
+    quad_frames.push(move qf0)
+    let qf1: DeformingMeshFrame = DeformingMeshFrame { frame: 1i32, vertices: move quad_f1 }
+    quad_frames.push(move qf1)
+    let quad_mesh: DeformingMeshData = DeformingMeshData.new(move quad_tris, move quad_frames)
+    let dom: Option<([f32; 3], [f32; 3], f32)> = .Some((
+        [0.06f32, -0.05f32, -0.05f32],
+        [0.2f32, 0.15f32, 0.15f32],
+        0.02f32,
+    ))
+    let ci: u32 = 0u32
+    while ci < case_count {
+        let bvh: DeformingBvh = oct_make_bvh(ci, box_mesh, quad_mesh, dom)?
+        if ci == 1u32 {
+            bvh.refit_step(quad_mesh, 1u32, 1.0f32 / 24.0f32)
+        } else {
+            bvh.refit_step(box_mesh, 1u32, 1.0f32 / 24.0f32)
+        }
+        let packed: Vec<f32> = Vec.new<f32>()
+        bvh.pack_snow_slot(0.02f32, 77u32, [17u32, 19u32, 23u32], 0.01f32, mut packed)
+        let bounds = bvh.swept_bounds()
+        let slo: [f32; 3] = bounds.0
+        let shi: [f32; 3] = bounds.1
+        let max_disp: f32 = bvh.max_displacement()
+        let max_speed: f32 = bvh.max_speed()
+        let x0: [[f32; 3]] = bvh.x0()
+        let x1: [[f32; 3]] = bvh.x1()
+        let label: str = "09.case${ci}"
+        let g_case_id: u32 = r.rd_u32()
+        let g_open: bool = r.rd_bool()
+        let g_empty: bool = r.rd_bool()
+        let g_nodes: u32 = r.rd_u32()
+        let g_slot: u32 = r.rd_u32()
+        let g_lo: [f32; 3] = r.rd_v3()
+        let g_hi: [f32; 3] = r.rd_v3()
+        let g_disp: f32 = r.rd_f32()
+        let g_speed: f32 = r.rd_f32()
+        let g_x0_len: u32 = r.rd_u32()
+        let st: oct_Bits = oct_Bits.new()
+        st.chk_v3(slo, g_lo, "${label}.swept_lo")
+        st.chk_v3(shi, g_hi, "${label}.swept_hi")
+        st.chk(max_disp, g_disp, "${label}.max_displacement")
+        st.chk(max_speed, g_speed, "${label}.max_speed")
+        oct_expect_eq_u32("${label}.x0_len", x0.len().to_u32(), g_x0_len)
+        let s_x0: str = "${label}.x0"
+        let k: u64 = 0u64
+        while k < g_x0_len.to_u64() {
+            let ev: [f32; 3] = r.rd_v3()
+            if k < x0.len() {
+                st.chk_v3(x0[k], ev, s_x0)
+            }
+            k += 1u64
+        }
+        let g_x1_len: u32 = r.rd_u32()
+        oct_expect_eq_u32("${label}.x1_len", x1.len().to_u32(), g_x1_len)
+        let s_x1: str = "${label}.x1"
+        let k2: u64 = 0u64
+        while k2 < g_x1_len.to_u64() {
+            let ev: [f32; 3] = r.rd_v3()
+            if k2 < x1.len() {
+                st.chk_v3(x1[k2], ev, s_x1)
+            }
+            k2 += 1u64
+        }
+        let g_packed_len: u32 = r.rd_u32()
+        let s_pk: str = "${label}.packed"
+        let k3: u64 = 0u64
+        while k3 < g_packed_len.to_u64() {
+            let ev: f32 = r.rd_f32()
+            if k3 < packed.len() {
+                st.chk(packed[k3], ev, s_pk)
+            }
+            k3 += 1u64
+        }
+        oct_expect_eq_u32("${label}.case_id", g_case_id, ci)
+        oct_expect_eq_bool("${label}.is_open", bvh.is_open(), g_open)
+        oct_expect_eq_bool("${label}.is_empty", bvh.is_empty(), g_empty)
+        oct_expect_eq_u64("${label}.node_count", bvh.node_count(), g_nodes.to_u64())
+        oct_expect_eq_u64("${label}.snow_slot_floats", bvh.snow_slot_floats(), g_slot.to_u64())
+        oct_expect_eq_u64("${label}.packed_len", packed.len(), g_packed_len.to_u64())
+        oct_expect_eq_u64("${label}.slot_vs_packed", packed.len(), bvh.snow_slot_floats())
+        std.sys.Stdio.eprintln("${label}: open=${bvh.is_open()} empty=${bvh.is_empty()} nodes=${bvh.node_count()} slot_floats=${bvh.snow_slot_floats()} packed=${packed.len()} floats=${st.count} max_ulp=${st.max_ulp} mismatches=${st.mismatches}")
+        if st.mismatches > 0u64 {
+            let fg: str = oct_hex_u32(st.first_got)
+            let fe: str = oct_hex_u32(st.first_exp)
+            std.sys.Stdio.eprintln("${label}: first mismatching float index ${st.first_index} at ${st.first_section}: got 0x${fg} expected 0x${fe} max_ulp=${st.max_ulp}")
+        }
+        assert st.mismatches == 0u64
+        ci += 1u32
+    }
+    r.check_eof("09")
+}
+
+test "oracle 09: DeformingBvh pack_snow_slot matches Rust bit-for-bit" {
+    provide { std.sys.Host } {
+        let env_opt: Option<str> = std.sys.Env.var("BAKU_SNOW_GOLDEN_DIR")
+        match env_opt {
+            .None => {
+                assert env_opt is .None
+            },
+            .Some(root_view) => {
+                let root: str = root_view.clone()
+                assert env_opt is .Some(_)
+                oct_check_09(root)?
+            },
+        }
+    }
+}
+
+test "oracle 07: presets, cover, skirt, crystal, mist, bake_maps, contact_rest, MeshSdf match Rust" {
+    provide { std.sys.Host } {
+        let env_opt: Option<str> = std.sys.Env.var("BAKU_SNOW_GOLDEN_DIR")
+        match env_opt {
+            .None => {
+                assert env_opt is .None
+            },
+            .Some(root_view) => {
+                let root: str = root_view.clone()
+                assert env_opt is .Some(_)
+                oct_check_07(root)?
+            },
+        }
+    }
+}

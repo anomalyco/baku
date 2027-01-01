@@ -1,0 +1,1289 @@
+namespace ba_snow_gpu
+
+// Focused deterministic regression tests for review fixes across the CPU
+// geometry/cache paths and the GPU solver/coupling/clock paths.
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn rrt_ground() -> SnowCollider {
+    let shape: ColliderShape = ColliderShape.Plane {
+        normal: [0.0f32, 0.0f32, 1.0f32],
+        offset: 0.0f32,
+    }
+    let c: SnowCollider = SnowCollider.new("rrt-ground", move shape)
+    c.grip(0.5f32, 0.0f32)
+}
+
+priv fn rrt_slab(min: [f32; 3], max: [f32; 3], spacing: f32) -> Vec<SnowParticle> {
+    let n0: u32 = std.f32.round((max[0] - min[0]) / spacing).to_u32()
+    let n1: u32 = std.f32.round((max[1] - min[1]) / spacing).to_u32()
+    let n2: u32 = std.f32.round((max[2] - min[2]) / spacing).to_u32()
+    let out: Vec<SnowParticle> = Vec.with_capacity<SnowParticle>(
+        n0.to_u64() * n1.to_u64() * n2.to_u64(),
+    )
+    let z: u32 = 0u32
+    while z < n2 {
+        let y: u32 = 0u32
+        while y < n1 {
+            let x: u32 = 0u32
+            while x < n0 {
+                let pos: [f32; 3] = [
+                    min[0] + (x.to_f32() + 0.5f32) * spacing,
+                    min[1] + (y.to_f32() + 0.5f32) * spacing,
+                    min[2] + (z.to_f32() + 0.5f32) * spacing,
+                ]
+                let p: SnowParticle = SnowParticle.default()
+                p.position = pos
+                p.fill = 1.0f32
+                p.overburden = std.f32.max(max[2] - pos[2], 0.0f32)
+                out.push(move p)
+                x += 1u32
+            }
+            y += 1u32
+        }
+        z += 1u32
+    }
+    return out
+}
+
+priv fn rrt_load_f32(bs: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bs, at))
+}
+
+priv fn rrt_is_none_f32(x: Option<f32>) -> bool {
+    match x {
+        .None => true
+        .Some(_) => false
+    }
+}
+
+priv fn rrt_put_u32(mut dst: Vec<u8>, at: u64, v: u32) {
+    dst[at] = (v & 255u32).to_u8()
+    dst[at + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    dst[at + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    dst[at + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+priv fn rrt_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn rrt_deforming_quad_vertices(z: f32) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(4u64)
+    out.push([-0.5f32, -0.5f32, z])
+    out.push([0.5f32, -0.5f32, z])
+    out.push([0.5f32, 0.5f32, z])
+    out.push([-0.5f32, 0.5f32, z])
+    return out
+}
+
+priv fn rrt_deforming_quad(z0: f32, z1: f32, z2: f32) -> DeformingMeshData {
+    let frames: Vec<DeformingMeshFrame> = Vec.with_capacity<DeformingMeshFrame>(3u64)
+    let f0: DeformingMeshFrame = DeformingMeshFrame {
+        frame: 0i32,
+        vertices: rrt_deforming_quad_vertices(z0),
+    }
+    frames.push(move f0)
+    let f1: DeformingMeshFrame = DeformingMeshFrame {
+        frame: 1i32,
+        vertices: rrt_deforming_quad_vertices(z1),
+    }
+    frames.push(move f1)
+    let f2: DeformingMeshFrame = DeformingMeshFrame {
+        frame: 2i32,
+        vertices: rrt_deforming_quad_vertices(z2),
+    }
+    frames.push(move f2)
+    let tris: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(2u64)
+    tris.push([0u32, 1u32, 2u32])
+    tris.push([0u32, 2u32, 3u32])
+    DeformingMeshData.new(move tris, move frames)
+}
+
+priv fn rrt_positions_distinct(pts: [SnowParticle]) -> bool {
+    let i: u64 = 0u64
+    while i < pts.len() {
+        let a: [f32; 3] = pts[i].position
+        let j: u64 = i + 1u64
+        while j < pts.len() {
+            let b: [f32; 3] = pts[j].position
+            let same = std.f32.to_bits(a[0]) == std.f32.to_bits(b[0])
+                && std.f32.to_bits(a[1]) == std.f32.to_bits(b[1])
+                && std.f32.to_bits(a[2]) == std.f32.to_bits(b[2])
+            if same {
+                return false
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn rrt_decode_corrupt(bytes: [u8]) -> bool {
+    let corrupt: bool = try {
+        let _ = cache_decode(bytes)?
+        false
+    } catch {
+        SnowError.Corrupt { .. } => true
+        SnowError.InvalidConfig { .. } => false
+        SnowError.InvalidGeometry { .. } => false
+        SnowError.Overflow { .. } => false
+        SnowError.Gpu { .. } => false
+        SnowError.Io { .. } => false
+    }
+    corrupt
+}
+
+priv fn rrt_referenced_corrupt(bytes: [u8]) -> bool {
+    let corrupt: bool = try {
+        let _ = cache_referenced_chunks(bytes)?
+        false
+    } catch {
+        SnowError.Corrupt { .. } => true
+        SnowError.InvalidConfig { .. } => false
+        SnowError.InvalidGeometry { .. } => false
+        SnowError.Overflow { .. } => false
+        SnowError.Gpu { .. } => false
+        SnowError.Io { .. } => false
+    }
+    corrupt
+}
+
+priv fn rrt_v2_inline_custom(
+    flags: u32,
+    chunk_count: u32,
+    raw_len: u64,
+    raw_chunk_len: u32,
+    stored_len: u32,
+    codec: u32,
+) -> Vec<u8> {
+    let h: CacheHeader = CacheHeader.default()
+    h.flags = FLAG_HAS_CONTACTS
+    h.positions = 128u64
+    h.normals = 128u64
+    h.surface = 128u64
+    h.velocities = 128u64
+    h.indices = 128u64
+    h.air = 128u64
+    let v1: Vec<u8> = CacheHeader.encode(h)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(172u64)
+    out.push_bytes(MAGIC_V2)
+    out.push_u32_le(2u32)
+    out.push_u32_le(flags)
+    out.push_u32_le(0u32)
+    out.push_u32_le(chunk_count)
+    out.push_u64_le(raw_len)
+    out.push_bytes(v1.view_of())
+    out.push_u32_le(raw_chunk_len)
+    out.push_u32_le(stored_len)
+    out.push_u32_le(codec)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// GPU test resource helpers
+// ---------------------------------------------------------------------------
+
+priv fn rrt_pool_set_new(
+    mut pool: GpuBufPool,
+    slot: u32,
+    kind: str,
+    bytes: u64,
+) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let b = gpu_create_storage(kind, bytes, gpu_usage_empty())?
+    pool.set(slot, move b)
+}
+
+priv fn rrt_pool_read(
+    pool: GpuBufPool,
+    slot: u32,
+    len: u64,
+) -> Vec<u8> needs { graphics.gpu.Gpu } fails { SnowError } {
+    if len == 0u64 {
+        return []
+    }
+    let pos: u64 = pool.pos(slot)
+    if pos == GPU_NO_SLOT {
+        fail err_gpu("rrt pool slot not allocated")
+    }
+    gpu_read_bytes(pool.entries.view_linear()[pos].buf, 0u64, len)?
+}
+
+priv fn rrt_dyn_pool(cells: u64) -> GpuBufPool needs { graphics.gpu.Gpu } fails { SnowError } {
+    let pool: GpuBufPool = GpuBufPool.new(DYN_BUF_COUNT)
+    errdefer GpuBufPool.destroy(move pool)
+    rrt_pool_set_new(mut pool, DYN_BUF_OBS_SDF, "rrt dyn obs sdf", cells * 16u64)?
+    rrt_pool_set_new(mut pool, DYN_BUF_OBS_VEL, "rrt dyn obs vel", cells * 16u64)?
+    rrt_pool_set_new(mut pool, DYN_BUF_POROSITY, "rrt dyn porosity", cells * 4u64)?
+    rrt_pool_set_new(mut pool, DYN_BUF_INFIL_CAP, "rrt dyn infil cap", cells * 4u64)?
+    return move pool
+}
+
+priv fn rrt_count_positive_f32(raw: [u8], cells: u64, threshold: f32) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cells {
+        let v: f32 = rrt_load_f32(raw, i * 4u64)
+        if v > threshold {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn rrt_grow_copy_fails(
+    mut pool: GpuBufPool,
+    slot: u32,
+    new_bytes: u64,
+    copy_bytes: u64,
+) -> bool needs { graphics.gpu.Gpu } {
+    let failed: bool = try {
+        pool.grow_copy(slot, "rrt grow", new_bytes, copy_bytes, gpu_usage_empty())?
+        false
+    } catch {
+        SnowError.InvalidConfig { .. } => true
+        SnowError.InvalidGeometry { .. } => true
+        SnowError.Overflow { .. } => true
+        SnowError.Corrupt { .. } => true
+        SnowError.Gpu { .. } => true
+        SnowError.Io { .. } => true
+    }
+    failed
+}
+
+priv fn rrt_resize_particles_invalid(mut s: SnowSolver, count: u32) -> bool needs { graphics.gpu.Gpu } {
+    let invalid: bool = try {
+        s.resize_particles(count)?
+        false
+    } catch {
+        SnowError.InvalidConfig { .. } => true
+        SnowError.InvalidGeometry { .. } => false
+        SnowError.Overflow { .. } => false
+        SnowError.Corrupt { .. } => false
+        SnowError.Gpu { .. } => false
+        SnowError.Io { .. } => false
+    }
+    invalid
+}
+
+priv fn rrt_rasterize_fails_config(
+    mut s: SnowSolver,
+    meta: DynamicSolidMeta,
+    dyn_pool: GpuBufPool,
+    cfg: SnowLiquidCoupling,
+) -> bool needs { graphics.gpu.Gpu } {
+    let invalid: bool = try {
+        let _ = s.rasterize_to_liquid_pool(meta, dyn_pool, cfg)?
+        false
+    } catch {
+        SnowError.InvalidConfig { .. } => true
+        SnowError.InvalidGeometry { .. } => false
+        SnowError.Overflow { .. } => false
+        SnowError.Corrupt { .. } => false
+        SnowError.Gpu { .. } => false
+        SnowError.Io { .. } => false
+    }
+    invalid
+}
+
+priv fn rrt_step_coupled_fails_config(
+    mut s: SnowSolver,
+    meta: LiquidCouplingMeta,
+    liq_pool: GpuBufPool,
+    cfg: SnowLiquidCoupling,
+) -> bool needs { graphics.gpu.Gpu } {
+    let invalid: bool = try {
+        let _ = s.step_frame_coupled_pool(meta, liq_pool, cfg)?
+        false
+    } catch {
+        SnowError.InvalidConfig { .. } => true
+        SnowError.InvalidGeometry { .. } => false
+        SnowError.Overflow { .. } => false
+        SnowError.Corrupt { .. } => false
+        SnowError.Gpu { .. } => false
+        SnowError.Io { .. } => false
+    }
+    invalid
+}
+
+// ---------------------------------------------------------------------------
+// GPU regression implementations
+// ---------------------------------------------------------------------------
+
+priv fn rrt_gpu_unaligned_and_bounds() -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let pool: GpuBufPool = GpuBufPool.new(5u64)
+    defer pool.destroy()
+    let lens: [u64; 5] = [1u64, 2u64, 3u64, 5u64, 7u64]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let slot: u32 = i.to_u32()
+        let buf = gpu_create_storage("rrt unaligned", 64u64, gpu_usage_empty())?
+        {
+            errdefer graphics.gpu.Gpu.destroy_buffer(move buf)
+            gpu_fill_now(buf, 0u64, 64u64, 0xaaaa_aaaau32)?
+        }
+        pool.set(slot, move buf)
+        let n: u64 = lens[i]
+        let payload: Vec<u8> = Vec.with_capacity<u8>(n)
+        let j: u64 = 0u64
+        while j < n {
+            payload.push((0x41u32 + i.to_u32() * 11u32 + j.to_u32() * 3u32).to_u8())
+            j += 1u64
+        }
+        pool.write(slot, 0u64, payload.view_of())?
+        let padded: u64 = ((n + 3u64) / 4u64) * 4u64
+        let raw: Vec<u8> = rrt_pool_read(pool, slot, padded)?
+        let prefix_ok: bool = true
+        let k: u64 = 0u64
+        while k < n {
+            if raw[k] != payload[k] {
+                prefix_ok = false
+            }
+            k += 1u64
+        }
+        let tail_ok: bool = true
+        let t: u64 = n
+        while t < padded {
+            if raw[t] != 0u8 {
+                tail_ok = false
+            }
+            t += 1u64
+        }
+        assert prefix_ok
+        assert tail_ok
+        i += 1u64
+    }
+
+    let gp: GpuBufPool = GpuBufPool.new(4u64)
+    defer gp.destroy()
+    let b0 = gpu_create_storage("rrt grow 32", 32u64, gpu_usage_empty())?
+    gp.set(0u32, move b0)
+    let pat32: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    let p32: u64 = 0u64
+    while p32 < 32u64 {
+        pat32.push((0x60u32 + p32.to_u32()).to_u8())
+        p32 += 1u64
+    }
+    gp.write(0u32, 0u64, pat32.view_of())?
+    let b1 = gpu_create_storage("rrt grow 16", 16u64, gpu_usage_empty())?
+    gp.set(1u32, move b1)
+    let pat16: Vec<u8> = Vec.with_capacity<u8>(16u64)
+    let p16: u64 = 0u64
+    while p16 < 16u64 {
+        pat16.push((0x90u32 + p16.to_u32()).to_u8())
+        p16 += 1u64
+    }
+    gp.write(1u32, 0u64, pat16.view_of())?
+    assert rrt_grow_copy_fails(mut gp, 0u32, 64u64, 5u64)
+    assert rrt_grow_copy_fails(mut gp, 0u32, 64u64, 1u64)
+    assert rrt_grow_copy_fails(mut gp, 1u32, 64u64, 32u64)
+    assert rrt_grow_copy_fails(mut gp, 0u32, 16u64, 32u64)
+    assert rrt_grow_copy_fails(mut gp, 3u32, 32u64, 4u64)
+    gp.grow_copy(1u32, "rrt grow", 64u64, 16u64, gpu_usage_empty())?
+    assert gp.size(1u32) == 64u64
+    let got16: Vec<u8> = rrt_pool_read(gp, 1u32, 16u64)?
+    assert rrt_bytes_eq(got16.view_of(), pat16.view_of())
+    let got32: Vec<u8> = rrt_pool_read(gp, 0u32, 32u64)?
+    assert rrt_bytes_eq(got32.view_of(), pat32.view_of())
+
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = 0.02f32
+    let solver = SnowSolver.new(move cfg)?
+    defer solver.destroy()
+    let pts: Vec<SnowParticle> = Vec.with_capacity<SnowParticle>(2u64)
+    let p0: SnowParticle = SnowParticle.default()
+    p0.position = [0.0f32, 0.0f32, 0.5f32]
+    p0.fill = 1.0f32
+    pts.push(move p0)
+    let p1: SnowParticle = SnowParticle.default()
+    p1.position = [0.02f32, 0.0f32, 0.5f32]
+    p1.fill = 1.0f32
+    pts.push(move p1)
+    solver.add(pts.view_of(), true)?
+    assert solver.particles == 2u32
+    assert rrt_resize_particles_invalid(mut solver, 1u32)
+    assert solver.particles == 2u32
+    let got: Vec<SnowParticle> = solver.read_particles()?
+    assert got.len() == 2u64
+}
+
+priv fn rrt_gpu_frame0_sort_interval() -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = 0.02f32
+    cfg.min = [-0.5f32, -0.5f32, -0.2f32]
+    cfg.max = [0.5f32, 0.5f32, 0.6f32]
+    cfg.active_tiles = true
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(2u64)
+    cols.push(rrt_ground())
+    let mesh: DeformingMeshData = rrt_deforming_quad(0.12f32, 0.12f32, 0.02f32)
+    let shape: ColliderShape = ColliderShape.DeformingMesh(move mesh)
+    let press: SnowCollider = SnowCollider.new("rrt-press", move shape)
+    cols.push(move press)
+    cfg.colliders = move cols
+    let solver = SnowSolver.new(move cfg)?
+    defer solver.destroy()
+    let pts: Vec<SnowParticle> = rrt_slab(
+        [-0.2f32, -0.2f32, 0.0f32],
+        [0.2f32, 0.2f32, 0.1f32],
+        0.04f32,
+    )
+    solver.add(pts.view_of(), true)?
+    solver.sort_all()?
+    assert solver.stats.active == 0u32
+    let st1: SnowStats = solver.step_frame()?
+    assert st1.frame == 1u32
+    assert st1.active > 0u32
+    let st2: SnowStats = solver.step_frame()?
+    assert st2.frame == 2u32
+    assert st2.active > 0u32
+}
+
+priv fn rrt_gpu_parked_mesh() -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = 0.04f32
+    cfg.min = [-1.5f32, -1.5f32, -0.1f32]
+    cfg.max = [1.5f32, 1.5f32, 0.5f32]
+    cfg.active_tiles = true
+    cfg.tile_vram_target = 1u64
+    let solver = SnowSolver.new(move cfg)?
+    defer solver.destroy()
+    let pts: Vec<SnowParticle> = Vec.with_capacity<SnowParticle>(257u64)
+    let row: u32 = 0u32
+    while row < 17u32 {
+        let col: u32 = 0u32
+        while col < 17u32 {
+            if row < 15u32 || (row == 15u32 && col < 2u32) {
+                let p: SnowParticle = SnowParticle.default()
+                p.position = [
+                    -1.28f32 + col.to_f32() * 0.16f32,
+                    -1.12f32 + row.to_f32() * 0.16f32,
+                    0.1f32,
+                ]
+                p.fill = 1.0f32
+                p.overburden = 0.1f32
+                pts.push(move p)
+            }
+            col += 1u32
+        }
+        row += 1u32
+    }
+    assert pts.len() == 257u64
+    solver.add(pts.view_of(), true)?
+    assert solver.full_capacity == 256u32
+    assert solver.parked_particles == 257u64
+    assert solver.parked_blocks == 257u32
+    let _mesh: SnowMesh = solver.mesh()?
+    let got: Vec<SnowParticle> = solver.read_particles()?
+    assert got.len() == 257u64
+    assert rrt_positions_distinct(got.view_of())
+    assert solver.full_capacity > 256u32
+    assert solver.parked_particles == 257u64
+}
+
+priv fn rrt_gpu_coupling_pages_and_errors() -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    {
+        let cfg: SnowConfig = SnowConfig.default()
+        cfg.cell = 0.025f32
+        cfg.min = [-0.2f32, -0.2f32, -0.1f32]
+        cfg.max = [0.2f32, 0.2f32, 0.3f32]
+        cfg.tile_vram_target = 1u64
+        let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(1u64)
+        cols.push(rrt_ground())
+        cfg.colliders = move cols
+        let s = SnowSolver.new(move cfg)?
+        defer s.destroy()
+        let pts: Vec<SnowParticle> = rrt_slab(
+            [-0.15f32, -0.15f32, 0.0f32],
+            [0.15f32, 0.15f32, 0.1f32],
+            0.05f32,
+        )
+        s.add(pts.view_of(), true)?
+        assert s.particles == 0u32
+        assert s.parked_particles > 0u64
+        let meta: DynamicSolidMeta = DynamicSolidMeta.default()
+        meta.dims = [8u32, 8u32, 8u32]
+        meta.domain_min = [-0.2f32, -0.2f32, -0.1f32]
+        meta.domain_max = [0.2f32, 0.2f32, 0.3f32]
+        meta.dx = 0.05f32
+        meta.rest_density = 1000.0f32
+        meta.viscosity = 0.001f32
+        meta.preset = LiquidPreset.ArterialBlood
+        meta.overlap_min = [0u32, 0u32, 0u32]
+        meta.overlap_size = [8u32, 8u32, 8u32]
+        let dyn = rrt_dyn_pool(512u64)?
+        defer dyn.destroy()
+        let cfgc: SnowLiquidCoupling = SnowLiquidCoupling.default()
+        let began: bool = CoupledStepper.begin_frame_pool(mut s, meta, dyn, cfgc)?
+        assert began
+        assert s.particles > 0u32
+        assert s.parked_particles == 0u64
+        let por: Vec<u8> = rrt_pool_read(dyn, DYN_BUF_POROSITY, 512u64 * 4u64)?
+        assert rrt_count_positive_f32(por.view_of(), 512u64, 0.0f32) > 0u64
+    }
+    {
+        let cfg: SnowConfig = SnowConfig.default()
+        cfg.cell = 0.02f32
+        cfg.min = [-0.2f32, -0.2f32, -0.2f32]
+        cfg.max = [0.2f32, 0.2f32, 0.2f32]
+        let s = SnowSolver.new(move cfg)?
+        defer s.destroy()
+        let pts: Vec<SnowParticle> = Vec.with_capacity<SnowParticle>(1u64)
+        let p: SnowParticle = SnowParticle.default()
+        p.position = [0.05f32, 0.05f32, 0.05f32]
+        p.fill = 1.0f32
+        pts.push(move p)
+        s.add(pts.view_of(), true)?
+        let dyn_meta: DynamicSolidMeta = DynamicSolidMeta.default()
+        dyn_meta.dims = [2u32, 2u32, 2u32]
+        dyn_meta.domain_min = [-0.2f32, -0.2f32, -0.2f32]
+        dyn_meta.domain_max = [0.2f32, 0.2f32, 0.2f32]
+        dyn_meta.dx = 0.2f32
+        dyn_meta.rest_density = 1000.0f32
+        dyn_meta.viscosity = 0.001f32
+        dyn_meta.preset = LiquidPreset.ArterialBlood
+        dyn_meta.overlap_min = [0u32, 0u32, 0u32]
+        dyn_meta.overlap_size = [2u32, 2u32, 2u32]
+        let cfgb: SnowLiquidCoupling = SnowLiquidCoupling.default()
+        let bad_dyn: GpuBufPool = GpuBufPool.new(DYN_BUF_COUNT)
+        defer bad_dyn.destroy()
+        rrt_pool_set_new(mut bad_dyn, DYN_BUF_OBS_SDF, "rrt bad sdf", 8u64 * 16u64)?
+        rrt_pool_set_new(mut bad_dyn, DYN_BUF_OBS_VEL, "rrt bad vel", 16u64)?
+        rrt_pool_set_new(mut bad_dyn, DYN_BUF_POROSITY, "rrt bad porosity", 8u64 * 4u64)?
+        rrt_pool_set_new(mut bad_dyn, DYN_BUF_INFIL_CAP, "rrt bad infil cap", 8u64 * 4u64)?
+        assert rrt_rasterize_fails_config(mut s, dyn_meta, bad_dyn, cfgb)
+        let good_dyn: GpuBufPool = rrt_dyn_pool(8u64)?
+        defer good_dyn.destroy()
+        let ok_raster: bool = s.rasterize_to_liquid_pool(dyn_meta, good_dyn, cfgb)?
+        assert ok_raster
+        let lm: LiquidCouplingMeta = LiquidCouplingMeta.default()
+        lm.dims = [2u32, 2u32, 2u32]
+        lm.face_dims = [3u32, 3u32, 3u32]
+        lm.overlap_min = [0u32, 0u32, 0u32]
+        lm.overlap_size = [2u32, 2u32, 2u32]
+        lm.domain_min = [-0.2f32, -0.2f32, -0.2f32]
+        lm.domain_max = [0.2f32, 0.2f32, 0.2f32]
+        lm.dx = 0.2f32
+        lm.rest_density = 1000.0f32
+        lm.viscosity = 0.001f32
+        lm.preset = LiquidPreset.ArterialBlood
+        lm.frame_dt = 1.0f32 / 24.0f32
+        lm.particle_count = 1u32
+        lm.has_impact_accum = false
+        lm.has_infil_mass = true
+        lm.has_infil_heat = false
+        let empty_liq: GpuBufPool = GpuBufPool.new(LIQ_BUF_COUNT)
+        defer empty_liq.destroy()
+        assert rrt_step_coupled_fails_config(mut s, lm, empty_liq, cfgb)
+        let short_liq: GpuBufPool = GpuBufPool.new(LIQ_BUF_COUNT)
+        defer short_liq.destroy()
+        rrt_pool_set_new(mut short_liq, LIQ_BUF_GRID_VEL, "rrt liq grid vel", 27u64 * 16u64)?
+        rrt_pool_set_new(mut short_liq, LIQ_BUF_OBS_SDF, "rrt liq obs sdf", 8u64 * 16u64)?
+        rrt_pool_set_new(mut short_liq, LIQ_BUF_PARTICLES, "rrt liq particles", 80u64)?
+        rrt_pool_set_new(mut short_liq, LIQ_BUF_INFIL_MASS, "rrt liq infil mass", 4u64)?
+        assert rrt_step_coupled_fails_config(mut s, lm, short_liq, cfgb)
+    }
+}
+
+priv fn rrt_gpu_coupling_coarse_ldx() -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = 0.02f32
+    cfg.min = [-0.1f32, -0.1f32, -0.1f32]
+    cfg.max = [0.4f32, 0.4f32, 0.4f32]
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(1u64)
+    cols.push(rrt_ground())
+    cfg.colliders = move cols
+    let s = SnowSolver.new(move cfg)?
+    defer s.destroy()
+    let pts: Vec<SnowParticle> = Vec.with_capacity<SnowParticle>(1u64)
+    let p: SnowParticle = SnowParticle.default()
+    p.position = [0.225f32, 0.12f32, 0.12f32]
+    p.fill = 1.0f32
+    p.overburden = 0.0f32
+    pts.push(move p)
+    s.add(pts.view_of(), true)?
+    let meta: DynamicSolidMeta = DynamicSolidMeta.default()
+    meta.dims = [2u32, 2u32, 2u32]
+    meta.domain_min = [0.0f32, 0.0f32, 0.0f32]
+    meta.domain_max = [0.48f32, 0.48f32, 0.48f32]
+    meta.dx = 0.24f32
+    meta.rest_density = 1000.0f32
+    meta.viscosity = 0.001f32
+    meta.preset = LiquidPreset.ArterialBlood
+    meta.overlap_min = [0u32, 0u32, 0u32]
+    meta.overlap_size = [2u32, 2u32, 2u32]
+    let dyn = rrt_dyn_pool(8u64)?
+    defer dyn.destroy()
+    let cfgc: SnowLiquidCoupling = SnowLiquidCoupling.default()
+    let ok: bool = s.rasterize_to_liquid_pool(meta, dyn, cfgc)?
+    assert ok
+    let por: Vec<u8> = rrt_pool_read(dyn, DYN_BUF_POROSITY, 8u64 * 4u64)?
+    let por0: f32 = rrt_load_f32(por.view_of(), 0u64)
+    assert por0 > 0.0f32
+    let sdf: Vec<u8> = rrt_pool_read(dyn, DYN_BUF_OBS_SDF, 8u64 * 16u64)?
+    let sdf_w: f32 = rrt_load_f32(sdf.view_of(), 12u64)
+    assert sdf_w > 0.0f32
+}
+
+priv fn rrt_gpu_coupling_contended_melt() -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = 0.02f32
+    cfg.substeps = 1u32
+    cfg.min = [-0.1f32, -0.1f32, -0.1f32]
+    cfg.max = [0.1f32, 0.1f32, 0.1f32]
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(1u64)
+    cols.push(rrt_ground())
+    cfg.colliders = move cols
+    let s = SnowSolver.new(move cfg)?
+    defer s.destroy()
+    let pts: Vec<SnowParticle> = Vec.with_capacity<SnowParticle>(32u64)
+    let rr: u32 = 0u32
+    while rr < 4u32 {
+        let cc: u32 = 0u32
+        while cc < 4u32 {
+            let kk: u32 = 0u32
+            while kk < 2u32 {
+                let p: SnowParticle = SnowParticle.default()
+                p.position = [
+                    0.01f32 + (cc.to_f32() - 1.5f32) * 0.004f32,
+                    0.01f32 + (rr.to_f32() - 1.5f32) * 0.004f32,
+                    0.01f32 + (kk.to_f32() - 0.5f32) * 0.004f32,
+                ]
+                p.fill = 1.0f32
+                p.overburden = 0.0f32
+                pts.push(move p)
+                kk += 1u32
+            }
+            cc += 1u32
+        }
+        rr += 1u32
+    }
+    assert pts.len() == 32u64
+    s.add(pts.view_of(), true)?
+    let dyn_meta: DynamicSolidMeta = DynamicSolidMeta.default()
+    dyn_meta.dims = [2u32, 2u32, 2u32]
+    dyn_meta.domain_min = [0.0f32, 0.0f32, 0.0f32]
+    dyn_meta.domain_max = [0.04f32, 0.04f32, 0.04f32]
+    dyn_meta.dx = 0.02f32
+    dyn_meta.rest_density = 1000.0f32
+    dyn_meta.viscosity = 0.001f32
+    dyn_meta.preset = LiquidPreset.ArterialBlood
+    dyn_meta.overlap_min = [0u32, 0u32, 0u32]
+    dyn_meta.overlap_size = [1u32, 1u32, 1u32]
+    let dyn = rrt_dyn_pool(1u64)?
+    defer dyn.destroy()
+    let cfgc: SnowLiquidCoupling = SnowLiquidCoupling.default()
+    cfgc.liquid_temp_c = 37.0f32
+    cfgc.snow_temp_c = -4.0f32
+    cfgc.melt_rate = 1.0f32
+    cfgc.thermal_conductance = 1.0f32
+    let ok_raster: bool = s.rasterize_to_liquid_pool(dyn_meta, dyn, cfgc)?
+    assert ok_raster
+    let lm: LiquidCouplingMeta = LiquidCouplingMeta.default()
+    lm.dims = [2u32, 2u32, 2u32]
+    lm.face_dims = [3u32, 3u32, 3u32]
+    lm.overlap_min = [0u32, 0u32, 0u32]
+    lm.overlap_size = [1u32, 1u32, 1u32]
+    lm.domain_min = [0.0f32, 0.0f32, 0.0f32]
+    lm.domain_max = [0.04f32, 0.04f32, 0.04f32]
+    lm.dx = 0.02f32
+    lm.rest_density = 1000.0f32
+    lm.viscosity = 0.001f32
+    lm.preset = LiquidPreset.ArterialBlood
+    lm.frame_dt = 1.0f32 / 24.0f32
+    lm.particle_count = 1u32
+    lm.has_impact_accum = false
+    lm.has_infil_mass = true
+    lm.has_infil_heat = true
+    let lp: GpuBufPool = GpuBufPool.new(LIQ_BUF_COUNT)
+    defer lp.destroy()
+    rrt_pool_set_new(mut lp, LIQ_BUF_GRID_VEL, "rrt melt grid vel", 27u64 * 16u64)?
+    rrt_pool_set_new(mut lp, LIQ_BUF_GRID_VEL_PREV, "rrt melt grid vel prev", 27u64 * 16u64)?
+    rrt_pool_set_new(mut lp, LIQ_BUF_OBS_SDF, "rrt melt obs sdf", 8u64 * 16u64)?
+    rrt_pool_set_new(mut lp, LIQ_BUF_PARTICLES, "rrt melt particles", 80u64)?
+    rrt_pool_set_new(mut lp, LIQ_BUF_IMPACT_ACCUM, "rrt melt impact", 8u64 * 16u64)?
+    rrt_pool_set_new(mut lp, LIQ_BUF_INFIL_MASS, "rrt melt infil mass", 8u64 * 4u64)?
+    rrt_pool_set_new(mut lp, LIQ_BUF_INFIL_HEAT, "rrt melt infil heat", 8u64 * 4u64)?
+    let cell_mass: f64 = 1000.0f64 * 0.02f64 * 0.02f64 * 0.02f64
+    let mass_unit: f32 = (cell_mass * 1.0e-6f64).to_f32()
+    let mass_kg: f32 = 0.08f32
+    let mass_q: u32 = std.f32.round(mass_kg / mass_unit).to_u32()
+    let heat_f: f32 = mass_q.to_f32() * 0.01f32 * 37.0f32
+    let heat_q: i32 = std.f32.round(heat_f).to_i32()
+    let mass_words: Vec<u32> = Vec.filled<u32>(8u64, 0u32)
+    mass_words[0u64] = mass_q
+    lp.write_words(LIQ_BUF_INFIL_MASS, 0u64, mass_words.view_of())?
+    let heat_words: Vec<u32> = Vec.filled<u32>(8u64, 0u32)
+    heat_words[0u64] = heat_q.to_u32()
+    lp.write_words(LIQ_BUF_INFIL_HEAT, 0u64, heat_words.view_of())?
+    let _st: SnowStats = s.step_frame_coupled_pool(lm, lp, cfgc)?
+    let after: Vec<SnowParticle> = s.read_particles()?
+    let remaining: u64 = after.len()
+    let initial: u64 = 32u64
+    let melted: u64 = initial.saturating_sub(remaining)
+    assert melted > 16u64
+    assert remaining < 16u64
+}
+
+priv fn rrt_gpu_coupling_regressions() -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    rrt_gpu_coupling_pages_and_errors()?
+    rrt_gpu_coupling_coarse_ldx()?
+    rrt_gpu_coupling_contended_melt()?
+}
+
+priv fn rrt_gpu_clock_and_timings() -> bool needs { graphics.gpu.Gpu } fails { SnowError } {
+    if !graphics.gpu.Gpu.capabilities().supports_timestamps {
+        return true
+    }
+    let clock: GpuClock = GpuClock.new(true)?
+    defer clock.destroy()
+    clock.begin()
+    let enc = graphics.gpu.Gpu.begin_encoder() catch {
+        cause => fail err_from_gpu_detail(cause, "rrt clock encoder")
+    }
+    {
+        errdefer graphics.gpu.Gpu.discard_encoder(move enc)
+        let i: u64 = 0u64
+        while i < 2055u64 {
+            let tok: u32 = clock.mark_begin(mut enc, "rrt_${i}")?
+            clock.mark_end(mut enc, tok)?
+            i += 1u64
+        }
+        clock.resolve(mut enc)?
+    }
+    let cmd = graphics.gpu.Gpu.finish(move enc) catch {
+        cause => fail err_from_gpu_detail(cause, "rrt clock finish")
+    }
+    let fence = graphics.gpu.Gpu.submit(move cmd) catch {
+        cause => fail err_from_gpu_detail(cause, "rrt clock submit")
+    }
+    graphics.gpu.Gpu.wait_fence(fence) catch {
+        cause => fail err_from_gpu_detail(cause, "rrt clock wait")
+    }
+    let readings: Vec<(str, f64)> = clock.read()?
+    assert readings.len() == 2055u64
+    let nonneg: bool = true
+    let ri: u64 = 0u64
+    while ri < readings.len() {
+        if readings[ri].1 < 0.0f64 {
+            nonneg = false
+        }
+        ri += 1u64
+    }
+    assert nonneg
+
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = 0.02f32
+    cfg.substeps = 1u32
+    let s = SnowSolver.new_with_timings(move cfg, true)?
+    defer s.destroy()
+    let pts: Vec<SnowParticle> = Vec.with_capacity<SnowParticle>(8u64)
+    let z: u32 = 0u32
+    while z < 2u32 {
+        let y: u32 = 0u32
+        while y < 2u32 {
+            let x: u32 = 0u32
+            while x < 2u32 {
+                let p: SnowParticle = SnowParticle.default()
+                p.position = [
+                    -0.05f32 + x.to_f32() * 0.05f32,
+                    -0.05f32 + y.to_f32() * 0.05f32,
+                    0.4f32 + z.to_f32() * 0.05f32,
+                ]
+                p.fill = 1.0f32
+                p.velocity = [0.0f32, 0.0f32, -1.0f32]
+                pts.push(move p)
+                x += 1u32
+            }
+            y += 1u32
+        }
+        z += 1u32
+    }
+    s.add(pts.view_of(), false)?
+    let st: SnowStats = s.step_frame()?
+    assert st.timings.len() > 0u64
+    true
+}
+
+// ---------------------------------------------------------------------------
+// CPU regression tests
+// ---------------------------------------------------------------------------
+
+test "regression: min_cell_size_for_binding has no 1e6 cap, rounds f32 up, and returns None when impossible" {
+    let big = min_cell_size_for_binding(
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0e8f32, 1.0f32, 1.0f32],
+        16u64,
+        16u64,
+        false,
+    )
+    let big_ok: bool = match big {
+        .Some(dx) => dx >= 1.0e8f32
+        .None => false
+    }
+    assert big_ok
+    let wide = min_cell_size_for_binding(
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0e8f32, 1.0f32, 1.0f32],
+        16u64,
+        16u64 * 512u64,
+        false,
+    )
+    let wide_ok: bool = match wide {
+        .Some(dx) => {
+            let nx: f32 = std.f32.ceil(1.0e8f32 / dx)
+            let ny: f32 = std.f32.ceil(1.0f32 / dx)
+            let nz: f32 = ny
+            dx > 0.0f32 && nx * ny * nz <= 512.0f32
+        }
+        .None => false
+    }
+    assert wide_ok
+    let unit = min_cell_size_for_binding(
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 1.0f32, 1.0f32],
+        16u64,
+        61u64 * 61u64 * 61u64 * 16u64,
+        false,
+    )
+    let unit_ok: bool = match unit {
+        .Some(dx) => std.f32.ceil(1.0f32 / dx) <= 61.0f32
+        .None => false
+    }
+    assert unit_ok
+    assert rrt_is_none_f32(min_cell_size_for_binding(
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 1.0f32, 1.0f32],
+        0u64,
+        1024u64,
+        false,
+    ))
+    assert rrt_is_none_f32(min_cell_size_for_binding(
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 1.0f32, 1.0f32],
+        16u64,
+        8u64,
+        false,
+    ))
+    assert rrt_is_none_f32(min_cell_size_for_binding(
+        [std.f32.NAN, 0.0f32, 0.0f32],
+        [1.0f32, 1.0f32, 1.0f32],
+        16u64,
+        1024u64,
+        false,
+    ))
+}
+
+test "regression: malformed BSNOW002 headers fail Corrupt without huge allocation" {
+    let empty: SnowFrame = SnowFrame.default()
+    let encoded: Vec<u8> = cache_encode_v2(empty)?
+    assert encoded.len() == 160u64
+    rrt_put_u32(mut encoded, 20u64, 0xffff_ffffu32)
+    assert rrt_decode_corrupt(encoded.view_of())
+
+    let raw_bad: Vec<u8> = rrt_v2_inline_custom(
+        0u32,
+        1u32,
+        128u64 + 0xffff_ffffu64,
+        0xffff_ffffu32,
+        0u32,
+        V2_CODEC_RAW.to_u32(),
+    )
+    assert raw_bad.len() == 172u64
+    assert rrt_decode_corrupt(raw_bad.view_of())
+
+    let zstd_bad: Vec<u8> = rrt_v2_inline_custom(
+        0u32,
+        1u32,
+        128u64 + 0xffff_ffffu64,
+        0xffff_ffffu32,
+        0u32,
+        V2_CODEC_ZSTD.to_u32(),
+    )
+    assert rrt_decode_corrupt(zstd_bad.view_of())
+
+    let dedup_bad: Vec<u8> = rrt_v2_inline_custom(
+        1u32,
+        0xffff_ffffu32,
+        129u64,
+        0u32,
+        0u32,
+        V2_CODEC_RAW.to_u32(),
+    )
+    assert rrt_referenced_corrupt(dedup_bad.view_of())
+}
+
+test "regression: linear CacheWriter discard and submit_ref" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bsnow-rrt-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let writer: CacheWriter = CacheWriter.new(dir.clone())
+        let frame: SnowFrame = SnowFrame.default()
+        frame.frame = 7u32
+        {
+            errdefer CacheWriter.discard(move writer)
+            writer.submit_ref(frame)?
+        }
+        assert writer.is_pending(7u32)
+        assert frame.frame == 7u32
+        let written: u64 = writer.finish()?
+        assert written == 1u64
+        let readback: SnowFrame = cache_read_frame(dir.clone(), 7u32)?
+        assert readback.frame == 7u32
+
+        let discarder: CacheWriter = CacheWriter.new(dir.clone())
+        let pending_frame: SnowFrame = SnowFrame.default()
+        pending_frame.frame = 9u32
+        {
+            errdefer CacheWriter.discard(move discarder)
+            discarder.submit_ref(pending_frame)?
+        }
+        assert discarder.is_pending(9u32)
+        CacheWriter.discard(move discarder)
+        assert !cache_has_frame(dir.clone(), 9u32)
+        assert !cache_has_frame(dir.clone(), 1234u32)
+    }
+}
+
+test "regression: couple_liquid_to_snow_grid ignores padded slots past counters[3]" {
+    let r = graphics.dispatch.cpu.Runner.new()
+    let prog = prog_couple_liquid_to_snow_grid()?
+    let _ = r.set_kernel("couple_liquid_to_snow_grid", move prog)?
+    let sig = kernel_dispatch_signature("couple_liquid_to_snow_grid")?
+    let list = graphics.dispatch.List {}
+    list.declare(move sig)
+    let counters = list.push_resource("counters", 64u64, .Persistent)
+    let g_keys = list.push_resource("g_keys", 4u64, .Persistent)
+    let grid = list.push_resource("grid", 1024u64, .Persistent)
+    let liq_vel = list.push_resource("liq_vel", 512u64, .Persistent)
+    let liq_prev = list.push_resource("liq_prev", 512u64, .Persistent)
+    let counters_words: Vec<u32> = Vec.filled<u32>(16u64, 0u32)
+    counters_words[3u64] = 1u32
+    let key_words: Vec<u32> = Vec.filled<u32>(1u64, 0u32)
+    let grid_words: Vec<u32> = Vec.filled<u32>(256u64, 0u32)
+    grid_words[3u64] = std.f32.to_bits(1.0f32)
+    let liq_vel_words: Vec<u32> = Vec.filled<u32>(128u64, 0u32)
+    let liq_prev_words: Vec<u32> = Vec.filled<u32>(128u64, 0u32)
+    r.write("counters", counters_words.view_of())
+    r.write("g_keys", key_words.view_of())
+    r.write("grid", grid_words.view_of())
+    r.write("liq_vel", liq_vel_words.view_of())
+    r.write("liq_prev", liq_prev_words.view_of())
+    let words: Vec<u32> = Vec.filled<u32>(76u64, 0u32)
+    words[0u64] = 4u32
+    words[1u64] = 4u32
+    words[2u64] = 4u32
+    words[4u64] = std.f32.to_bits(0.0f32)
+    words[5u64] = std.f32.to_bits(0.0f32)
+    words[6u64] = std.f32.to_bits(0.0f32)
+    words[7u64] = std.f32.to_bits(1.0f32)
+    words[12u64] = std.f32.to_bits(1.0f32)
+    words[19u64] = 1u32
+    words[28u64] = 2u32
+    words[29u64] = 2u32
+    words[30u64] = 2u32
+    words[31u64] = 1u32
+    words[32u64] = std.f32.to_bits(0.0f32)
+    words[33u64] = std.f32.to_bits(0.0f32)
+    words[34u64] = std.f32.to_bits(0.0f32)
+    words[35u64] = std.f32.to_bits(1.0f32)
+    words[36u64] = std.f32.to_bits(2.0f32)
+    words[37u64] = std.f32.to_bits(2.0f32)
+    words[38u64] = std.f32.to_bits(2.0f32)
+    words[39u64] = std.f32.to_bits(1000.0f32)
+    words[44u64] = 2u32
+    words[45u64] = 2u32
+    words[46u64] = 2u32
+    words[48u64] = std.f32.to_bits(1.0f32)
+    words[56u64] = std.f32.to_bits(1.0f32 / 24.0f32)
+    words[57u64] = std.f32.to_bits(0.48f32)
+    words[58u64] = std.f32.to_bits(1.0f32 / 24.0f32)
+    words[59u64] = std.f32.to_bits(1.0f32 / 24.0f32)
+    words[60u64] = std.f32.to_bits(37.0f32)
+    words[61u64] = std.f32.to_bits(-4.0f32)
+    words[62u64] = std.f32.to_bits(1.0f32)
+    words[63u64] = std.f32.to_bits(3900.0f32)
+    list.compute(graphics.dispatch.Dispatch {
+        kernel: "couple_liquid_to_snow_grid",
+        extent: .Groups { x: 4u32 },
+        bindings: [
+            graphics.dispatch.Binding.read(0u32, 12u32, counters),
+            graphics.dispatch.Binding.read(0u32, 14u32, g_keys),
+            graphics.dispatch.Binding.read(0u32, 4u32, liq_vel),
+            graphics.dispatch.Binding.read(0u32, 5u32, liq_prev),
+            graphics.dispatch.Binding.read_write(3u32, 20u32, grid),
+        ],
+        uniforms: [graphics.dispatch.UniformBinding.inline(0u32, 0u32, move words)],
+    })
+    r.run(list)?
+    let out_grid: Vec<u32> = r.read("grid")?
+    assert out_grid.len() == 256u64
+}
+
+// ---------------------------------------------------------------------------
+// GPU regression tests
+// ---------------------------------------------------------------------------
+
+@tag("gpu")
+test "regression: unaligned GPU uploads, grow_copy bounds, and resize_particles guard" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        rrt_gpu_unaligned_and_bounds()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [regression: unaligned GPU uploads, grow_copy bounds, and resize_particles guard]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("regression: unaligned GPU uploads, grow_copy bounds, and resize_particles guard", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            rrt_gpu_unaligned_and_bounds()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [regression: unaligned GPU uploads, grow_copy bounds, and resize_particles guard]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("regression: unaligned GPU uploads, grow_copy bounds, and resize_particles guard", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+@tag("gpu")
+test "regression: frame-0 sort uses deforming interval (1,1) not (1,2)" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        rrt_gpu_frame0_sort_interval()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [regression: frame-0 sort uses deforming interval (1,1) not (1,2)]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("regression: frame-0 sort uses deforming interval (1,1) not (1,2)", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            rrt_gpu_frame0_sort_interval()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [regression: frame-0 sort uses deforming interval (1,1) not (1,2)]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("regression: frame-0 sort uses deforming interval (1,1) not (1,2)", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+@tag("gpu")
+test "regression: 257 parked blocks in paged mesh do not overflow SLOT_FOUND" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        rrt_gpu_parked_mesh()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [regression: 257 parked blocks in paged mesh do not overflow SLOT_FOUND]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("regression: 257 parked blocks in paged mesh do not overflow SLOT_FOUND", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            rrt_gpu_parked_mesh()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [regression: 257 parked blocks in paged mesh do not overflow SLOT_FOUND]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("regression: 257 parked blocks in paged mesh do not overflow SLOT_FOUND", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+@tag("gpu")
+test "regression: coupling pages in fully parked snow, rejects undersized buffers, and handles coarse ldx & contended melt" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        rrt_gpu_coupling_regressions()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [regression: coupling pages in fully parked snow, rejects undersized buffers, and handles coarse ldx & contended melt]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("regression: coupling pages in fully parked snow, rejects undersized buffers, and handles coarse ldx & contended melt", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            rrt_gpu_coupling_regressions()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [regression: coupling pages in fully parked snow, rejects undersized buffers, and handles coarse ldx & contended melt]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("regression: coupling pages in fully parked snow, rejects undersized buffers, and handles coarse ldx & contended melt", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+@tag("gpu")
+test "regression: GpuClock grows past 2048 intervals and SnowSolver.new_with_timings records pass timings" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        let passed: bool = rrt_gpu_clock_and_timings()?
+                        passed
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [regression: GpuClock grows past 2048 intervals and SnowSolver.new_with_timings records pass timings]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("regression: GpuClock grows past 2048 intervals and SnowSolver.new_with_timings records pass timings", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            let passed: bool = rrt_gpu_clock_and_timings()?
+                            passed
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [regression: GpuClock grows past 2048 intervals and SnowSolver.new_with_timings records pass timings]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("regression: GpuClock grows past 2048 intervals and SnowSolver.new_with_timings records pass timings", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}

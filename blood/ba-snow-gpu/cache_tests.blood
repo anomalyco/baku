@@ -1,0 +1,2128 @@
+namespace ba_snow_gpu
+
+// Deterministic unit tests for the BSNOW002 cache codec, dedup-aware writer,
+// V1 compatibility, corruption rejection, and the env-gated golden oracle
+// round-trip. Mirrors the cache unit tests in crates/ba-snow-gpu/src/cache.rs.
+
+priv const ct_VERT_CHUNK: u64 = 16384u64
+priv const ct_AIR_RECORD: u64 = 39u64
+priv const ct_CONTACT_RECORD: u64 = 24u64
+priv const ct_PAD: u8 = 0xa5u8
+priv const ct_FLAG_INDEX_PACKED: u32 = 1u32
+priv const ct_MAGIC_V1: [u8; 8] = [66u8, 83u8, 78u8, 79u8, 87u8, 48u8, 48u8, 49u8]
+priv const ct_ORACLE_MAGIC: [u8; 8] = [83u8, 78u8, 79u8, 87u8, 79u8, 82u8, 67u8, 76u8]
+
+// ---------------------------------------------------------------------------
+// Shared test helpers
+// ---------------------------------------------------------------------------
+
+priv struct ct_Rng {
+    priv state: u64,
+}
+
+priv fn ct_Rng.next(mut r: ct_Rng) -> f32 {
+    r.state = r
+        .state
+        .wrapping_mul(6364136223846793005u64)
+        .wrapping_add(1442695040888963407u64)
+    let bits: u32 = (r.state >> 40u64).to_u32()
+    bits.to_f32() / 16777216.0f32 - 0.5f32
+}
+
+priv fn ct_Rng.unit(mut r: ct_Rng) -> f32 {
+    r.next() * 2.0f32 + 0.5f32
+}
+
+priv fn ct_norm3(v: [f32; 3]) -> [f32; 3] {
+    let len: f32 = std.f32.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    [v[0] / len, v[1] / len, v[2] / len]
+}
+
+priv fn ct_norm4(v: [f32; 4]) -> [f32; 4] {
+    let len: f32 = std.f32.sqrt(
+        v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3],
+    )
+    [v[0] / len, v[1] / len, v[2] / len, v[3] / len]
+}
+
+priv fn ct_half_close(got: f32, want: f32) -> bool {
+    let tolerance: f32 = std.f32.abs(want) * 0.001f32 + 1.0e-5f32
+    std.f32.abs(got - want) <= tolerance
+}
+
+priv fn ct_digest_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ct_report_digest(label: str, frame: u32, got: [u8; 32], want: [u8; 32]) needs { std.sys.Stdio } {
+    if !ct_digest_eq(got, want) {
+        std.sys.Stdio.eprintln("${label}: frame ${frame} got ${std.enc.hex_32(got)} want ${std.enc.hex_32(want)}")
+    }
+}
+
+priv fn ct_align16(v: u64) -> u64 {
+    (v + 15u64) & 0xffff_ffff_ffff_fff0u64
+}
+
+priv fn ct_put_u32(mut dst: Vec<u8>, at: u64, v: u32) {
+    dst[at] = (v & 0xffu32).to_u8()
+    dst[at + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    dst[at + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    dst[at + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn ct_fix_checksum(mut bytes: Vec<u8>) {
+    let digest: [u8; 32] = std.hash.blake3(bytes.view_of()[128u64..bytes.len()])
+    let i: u64 = 0u64
+    while i < 16u64 {
+        bytes[112u64 + i] = digest[i]
+        i += 1u64
+    }
+}
+
+priv fn ct_cv1_encode_fails(frame: SnowFrame) -> bool {
+    let failed: bool = try {
+        let _ = cv1_encode(frame)?
+        false
+    } catch {
+        SnowError.InvalidConfig { .. } => true
+        SnowError.InvalidGeometry { .. } => true
+        SnowError.Overflow { .. } => true
+        SnowError.Corrupt { .. } => true
+        SnowError.Gpu { .. } => true
+        SnowError.Io { .. } => true
+    }
+    failed
+}
+
+priv fn ct_v2_encode_fails(frame: SnowFrame) -> bool {
+    let failed: bool = try {
+        let _ = cache_encode_v2(frame)?
+        false
+    } catch {
+        SnowError.InvalidConfig { .. } => true
+        SnowError.InvalidGeometry { .. } => true
+        SnowError.Overflow { .. } => true
+        SnowError.Corrupt { .. } => true
+        SnowError.Gpu { .. } => true
+        SnowError.Io { .. } => true
+    }
+    failed
+}
+
+priv fn ct_cv1_decode_fails(bytes: [u8]) -> bool {
+    let failed: bool = try {
+        let _ = cv1_decode(bytes)?
+        false
+    } catch {
+        SnowError.InvalidConfig { .. } => true
+        SnowError.InvalidGeometry { .. } => true
+        SnowError.Overflow { .. } => true
+        SnowError.Corrupt { .. } => true
+        SnowError.Gpu { .. } => true
+        SnowError.Io { .. } => true
+    }
+    failed
+}
+
+priv fn ct_cache_decode_fails(bytes: [u8]) -> bool {
+    let failed: bool = try {
+        let _ = cache_decode(bytes)?
+        false
+    } catch {
+        SnowError.InvalidConfig { .. } => true
+        SnowError.InvalidGeometry { .. } => true
+        SnowError.Overflow { .. } => true
+        SnowError.Corrupt { .. } => true
+        SnowError.Gpu { .. } => true
+        SnowError.Io { .. } => true
+    }
+    failed
+}
+
+priv fn ct_referenced_fails(bytes: [u8]) -> bool {
+    let failed: bool = try {
+        let _ = cache_referenced_chunks(bytes)?
+        false
+    } catch {
+        SnowError.InvalidConfig { .. } => true
+        SnowError.InvalidGeometry { .. } => true
+        SnowError.Overflow { .. } => true
+        SnowError.Corrupt { .. } => true
+        SnowError.Gpu { .. } => true
+        SnowError.Io { .. } => true
+    }
+    failed
+}
+
+priv fn ct_read_frame_fails(dir: str, frame: u32) -> bool needs { std.sys.Fs } {
+    let failed: bool = try {
+        let _ = cache_read_frame(dir, frame)?
+        false
+    } catch {
+        SnowError.InvalidConfig { .. } => true
+        SnowError.InvalidGeometry { .. } => true
+        SnowError.Overflow { .. } => true
+        SnowError.Corrupt { .. } => true
+        SnowError.Gpu { .. } => true
+        SnowError.Io { .. } => true
+    }
+    failed
+}
+
+priv fn ct_unreachable_loader(h: [u8; 32]) -> Vec<u8> fails { SnowError } {
+    let _ = h
+    fail err_config("unreachable chunk loader")
+}
+
+priv fn ct_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let ok: bool = try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        st.kind is std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    ok
+}
+
+priv fn ct_dir_bytes(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let total: u64 = 0u64
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir)?
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name: str = entries[i].name.clone()
+        let path: str = path_join(dir, name)
+        if entries[i].kind is std.sys.FileKind.Dir {
+            total += ct_dir_bytes(path)?
+        } else if entries[i].kind is std.sys.FileKind.File {
+            let st: std.sys.Stat = std.sys.Fs.stat(path)?
+            total += st.len
+        }
+        i += 1u64
+    }
+    total
+}
+
+priv struct ct_Snapshot {
+    priv rel: str,
+    priv hash: [u8; 32],
+    priv len: u64,
+}
+
+priv fn ct_snapshot_walk(
+    dir: str,
+    prefix: str,
+    mut out: Vec<ct_Snapshot>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir)?
+    out.reserve(entries.len())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name: str = entries[i].name.clone()
+        let rel: str = if prefix.len() == 0u64 {
+            name.clone()
+        } else {
+            "${prefix}/${name}"
+        }
+        let path: str = path_join(dir, name)
+        if entries[i].kind is std.sys.FileKind.Dir {
+            ct_snapshot_walk(path, rel, mut out)?
+        } else if entries[i].kind is std.sys.FileKind.File {
+            let bytes: Vec<u8> = std.sys.Fs.read(path)?
+            let hash: [u8; 32] = std.hash.blake3(bytes.view_of())
+            out.push(ct_Snapshot { rel: rel, hash: hash, len: bytes.len() })
+        }
+        i += 1u64
+    }
+}
+
+priv fn ct_snapshot_dir(dir: str) -> Vec<ct_Snapshot> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<ct_Snapshot> = Vec.new<ct_Snapshot>()
+    ct_snapshot_walk(dir, "", mut out)?
+    out.sort_by { a, b => std.text.cmp(a.rel.clone(), b.rel.clone()) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic frame fixtures
+// ---------------------------------------------------------------------------
+
+priv fn ct_small_frame(frame: u32) -> SnowFrame {
+    let rng: ct_Rng = ct_Rng { state: 7u64 }
+    let vertex_count: u64 = 40000u64
+    let positions: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(vertex_count)
+    let normals: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(vertex_count)
+    let surface: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(vertex_count)
+    let velocities: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(vertex_count)
+    let i: u64 = 0u64
+    while i < vertex_count {
+        let px: f32 = i.to_f32() * 0.013f32 + rng.next()
+        let py: f32 = (i % 113u64).to_f32() * 0.07f32 + rng.next()
+        let pz: f32 = (i % 97u64).to_f32() * -0.03f32 + rng.next()
+        positions.push([px, py, pz])
+        let n0: f32 = rng.next()
+        let n1: f32 = rng.next()
+        let n2: f32 = if i % 3u64 == 0u64 {
+            -rng.unit()
+        } else {
+            rng.unit()
+        }
+        normals.push(ct_norm3([n0, n1, n2]))
+        let s0: f32 = std.f32.clamp(rng.unit(), 0.0f32, 1.0f32)
+        let s1: f32 = std.f32.clamp(rng.unit(), 0.0f32, 1.0f32)
+        let s2: f32 = std.f32.clamp(rng.unit(), 0.0f32, 1.0f32)
+        let s3: f32 = std.f32.clamp(rng.unit(), 0.0f32, 1.0f32)
+        surface.push([s0, s1, s2, s3])
+        let v0: f32 = rng.next() * 80.0f32
+        let v1: f32 = rng.next() * 80.0f32
+        let v2: f32 = rng.next() * 80.0f32
+        velocities.push([v0, v1, v2])
+        i += 1u64
+    }
+    normals[0] = [0.0f32, 0.0f32, 1.0f32]
+    normals[1] = [0.0f32, 0.0f32, -1.0f32]
+    normals[2] = [1.0f32, 0.0f32, 0.0f32]
+    let indices: Vec<u32> = Vec.with_capacity<u32>(180000u64)
+    let ti: u32 = 0u32
+    while ti < 60000u32 {
+        let base: u32 = (ti * 3u32) % (vertex_count.to_u32() - 3u32)
+        indices.push(base)
+        indices.push(base + 1u32)
+        indices.push(base + 2u32)
+        ti += 1u32
+    }
+    let air: Vec<AirborneSnow> = Vec.with_capacity<AirborneSnow>(64u64)
+    let ai: u32 = 0u32
+    while ai < 64u32 {
+        let q0: f32 = rng.next()
+        let q1: f32 = rng.next()
+        let q2: f32 = rng.next()
+        let q3: f32 = rng.unit()
+        let quat: [f32; 4] = ct_norm4([q0, q1, q2, q3])
+        let a0: f32 = rng.next() * 20.0f32
+        let a1: f32 = rng.next() * 20.0f32
+        let a2: f32 = rng.next() * 20.0f32
+        let radius: f32 = rng.unit() * 2.0f32
+        let w0: f32 = rng.next() * 30.0f32
+        let w1: f32 = rng.next() * 30.0f32
+        let w2: f32 = rng.next() * 30.0f32
+        let mass: f32 = 0.001f32 + rng.unit() * 3.0f32
+        let age: f32 = rng.unit() * 50.0f32
+        air.push(AirborneSnow {
+            position: [a0, a1, a2],
+            radius: radius,
+            velocity: [w0, w1, w2],
+            kind: ai % 5u32,
+            rotation: quat,
+            mass: mass,
+            age: age,
+            id: 1000u32 + ai,
+            seed: ai.wrapping_mul(2654435761u32),
+        })
+        ai += 1u32
+    }
+    SnowFrame {
+        frame: frame,
+        mesh: SnowMesh {
+            positions: positions,
+            normals: normals,
+            indices: indices,
+            surface: surface,
+            velocities: velocities,
+            stain: Vec.new<[f32; 4]>(),
+            glaze: Vec.new<f32>(),
+        },
+        air: air,
+        contacts: Vec.new<SolidContactFrame>(),
+        cling: Vec.new<ClingPoint>(),
+    }
+}
+
+priv fn ct_make_contact_frame(collider_index: u32, count: u64) -> SolidContactFrame {
+    let vertices: Vec<SolidVertexContact> = Vec.with_capacity<SolidVertexContact>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let c: u64 = collider_index.to_u64()
+        vertices.push(SolidVertexContact {
+            snow_pack: ((i * 37u64 + c * 11u64) % 101u64).to_f32() / 100.0f32,
+            snow_wet: ((i * 53u64 + c * 7u64 + 5u64) % 101u64).to_f32() / 100.0f32,
+            pad: [0.0f32, 0.0f32],
+            snow_stain: [
+                ((i * 17u64) % 5u64).to_f32() / 4.0f32,
+                ((i * 29u64) % 7u64).to_f32() / 6.0f32,
+                ((i * 43u64) % 3u64).to_f32() / 2.0f32,
+                ((i * 59u64) % 11u64).to_f32() / 10.0f32,
+            ],
+        })
+        i += 1u64
+    }
+    SolidContactFrame {
+        collider_index: collider_index,
+        vertices: vertices,
+    }
+}
+
+priv fn ct_make_cling(count: u64) -> Vec<ClingPoint> {
+    let out: Vec<ClingPoint> = Vec.with_capacity<ClingPoint>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let fi: f32 = i.to_f32()
+        out.push(ClingPoint {
+            position: [
+                -0.1f32 + 0.02f32 * fi,
+                0.05f32 * (i % 3u64).to_f32(),
+                0.2f32 + 0.005f32 * fi,
+            ],
+            radius: 0.0005f32 + 0.0001f32 * (i % 5u64).to_f32(),
+            velocity: [
+                0.1f32 * fi,
+                -0.05f32 * (i % 4u64).to_f32(),
+                0.2f32,
+            ],
+            collider_index: 1u32,
+            tri_index: i.to_u32(),
+            bary_u: 0.1f32 + 0.01f32 * (i % 7u64).to_f32(),
+            bary_v: 0.2f32 + 0.01f32 * (i % 5u64).to_f32(),
+            normal_offset: -0.0002f32,
+            pack: 0.3f32 + 0.02f32 * (i % 11u64).to_f32(),
+            wet: 0.1f32 + 0.03f32 * (i % 5u64).to_f32(),
+            random: 0.05f32 * fi,
+            id: 500u32 + i.to_u32(),
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn ct_rich_frame1() -> SnowFrame {
+    let n: u64 = 512u64
+    let positions: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n)
+    let normals: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n)
+    let surface: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(n)
+    let velocities: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n)
+    let stain: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(n)
+    let glaze: Vec<f32> = Vec.with_capacity<f32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        positions.push([
+            -0.5f32 + (i % 16u64).to_f32() * 0.0625f32,
+            -0.5f32 + ((i / 16u64) % 16u64).to_f32() * 0.0625f32,
+            0.05f32 + (i % 7u64).to_f32() * 0.004f32,
+        ])
+        normals.push(ct_norm3([
+            ((i % 5u64).to_f32() - 2.0f32) * 0.1f32,
+            (((i / 5u64) % 5u64).to_f32() - 2.0f32) * 0.1f32,
+            1.0f32,
+        ]))
+        surface.push([
+            (i % 11u64).to_f32() / 10.0f32,
+            ((i * 3u64) % 7u64).to_f32() / 6.0f32,
+            ((i * 5u64) % 5u64).to_f32() / 4.0f32,
+            ((i * 7u64) % 9u64).to_f32() / 8.0f32,
+        ])
+        velocities.push([
+            (i % 7u64).to_f32() * 0.1f32 - 0.3f32,
+            ((i * 3u64) % 5u64).to_f32() * 0.05f32 - 0.1f32,
+            ((i * 5u64) % 9u64).to_f32() * 0.02f32 - 0.05f32,
+        ])
+        stain.push([
+            (i % 13u64).to_f32() / 12.0f32,
+            ((i * 3u64) % 11u64).to_f32() / 10.0f32,
+            ((i * 5u64) % 7u64).to_f32() / 6.0f32,
+            ((i * 7u64) % 5u64).to_f32() / 4.0f32,
+        ])
+        glaze.push(((i * 11u64) % 9u64).to_f32() / 8.0f32)
+        i += 1u64
+    }
+    let indices: Vec<u32> = Vec.with_capacity<u32>(1536u64)
+    let t: u64 = 0u64
+    while t < 512u64 {
+        let base: u64 = (t * 3u64) % 510u64
+        indices.push(base.to_u32())
+        indices.push((base + 1u64).to_u32())
+        indices.push((base + 2u64).to_u32())
+        t += 1u64
+    }
+    let air: Vec<AirborneSnow> = Vec.with_capacity<AirborneSnow>(12u64)
+    let ai: u32 = 0u32
+    while ai < 12u32 {
+        let angle: f32 = ai.to_f32() * 0.15f32
+        let half: f64 = (angle * 0.5f32).to_f64()
+        let af: f32 = ai.to_f32()
+        air.push(AirborneSnow {
+            position: [
+                -0.4f32 + 0.1f32 * af,
+                0.1f32 * (ai % 3u32).to_f32(),
+                0.3f32 + 0.05f32 * (ai % 4u32).to_f32(),
+            ],
+            radius: 0.002f32 + 0.0005f32 * (ai % 5u32).to_f32(),
+            velocity: [
+                0.2f32 * af,
+                -0.05f32 * (ai % 4u32).to_f32(),
+                -1.0f32,
+            ],
+            kind: ai % 6u32,
+            rotation: [
+                0.0f32,
+                0.0f32,
+                std.f64.sin(half).to_f32(),
+                std.f64.cos(half).to_f32(),
+            ],
+            mass: 0.001f32 * (ai + 1u32).to_f32(),
+            age: 0.1f32 * af,
+            id: 100u32 + ai,
+            seed: ((ai % 3u32) << 24u32) | ai,
+        })
+        ai += 1u32
+    }
+    let contacts: Vec<SolidContactFrame> = Vec.with_capacity<SolidContactFrame>(2u64)
+    contacts.push(ct_make_contact_frame(0u32, 8u64))
+    contacts.push(ct_make_contact_frame(1u32, 16u64))
+    SnowFrame {
+        frame: 1u32,
+        mesh: SnowMesh {
+            positions: positions,
+            normals: normals,
+            indices: indices,
+            surface: surface,
+            velocities: velocities,
+            stain: stain,
+            glaze: glaze,
+        },
+        air: air,
+        contacts: contacts,
+        cling: ct_make_cling(16u64),
+    }
+}
+
+priv fn ct_rich_frame2(base: SnowFrame) -> SnowFrame {
+    let f: SnowFrame = base.clone()
+    f.frame = 2u32
+    if f.contacts.len() > 0u64 && f.contacts[0].vertices.len() > 0u64 {
+        let old: f32 = f.contacts[0].vertices[0].snow_pack
+        f.contacts[0].vertices[0].snow_pack = std.f32.min(old + 0.01f32, 1.0f32)
+    }
+    if f.cling.len() > 0u64 {
+        let old: f32 = f.cling[0].pack
+        f.cling[0].pack = std.f32.min(old + 0.02f32, 1.0f32)
+    }
+    f
+}
+
+priv fn ct_rich_frame3() -> SnowFrame {
+    let n: u64 = 20000u64
+    let positions: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n)
+    let normals: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n)
+    let surface: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(n)
+    let velocities: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n)
+    let stain: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(n)
+    let glaze: Vec<f32> = Vec.with_capacity<f32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let x: f32 = -2.0f32 + (i % 200u64).to_f32() * 0.02f32
+        let y: f32 = -2.0f32 + ((i / 200u64) % 100u64).to_f32() * 0.04f32
+        let z: f32 = 0.1f32
+            + (i % 17u64).to_f32() * 0.003f32
+            + ((i / 17u64) % 7u64).to_f32() * 0.002f32
+        positions.push([x, y, z])
+        normals.push(ct_norm3([
+            (((i * 3u64) % 7u64).to_f32() - 3.0f32) * 0.05f32,
+            (((i * 5u64) % 9u64).to_f32() - 4.0f32) * 0.05f32,
+            1.0f32,
+        ]))
+        surface.push([
+            ((i * 7u64) % 13u64).to_f32() / 12.0f32,
+            ((i * 11u64) % 17u64).to_f32() / 16.0f32,
+            ((i * 13u64) % 19u64).to_f32() / 18.0f32,
+            ((i * 17u64) % 23u64).to_f32() / 22.0f32,
+        ])
+        velocities.push([
+            ((i % 13u64).to_f32() - 6.0f32) * 0.1f32,
+            (((i * 3u64) % 11u64).to_f32() - 5.0f32) * 0.08f32,
+            (((i * 5u64) % 7u64).to_f32() - 3.0f32) * 0.05f32,
+        ])
+        stain.push([
+            ((i * 3u64) % 11u64).to_f32() / 10.0f32,
+            ((i * 7u64) % 13u64).to_f32() / 12.0f32,
+            ((i * 11u64) % 5u64).to_f32() / 4.0f32,
+            ((i * 13u64) % 17u64).to_f32() / 16.0f32,
+        ])
+        glaze.push(((i * 19u64) % 23u64).to_f32() / 22.0f32)
+        i += 1u64
+    }
+    let indices: Vec<u32> = Vec.with_capacity<u32>(180000u64)
+    let t: u64 = 0u64
+    while t < 60000u64 {
+        let base: u64 = (t * 7u64) % (n - 2u64)
+        indices.push(base.to_u32())
+        indices.push((base + 1u64).to_u32())
+        indices.push((base + 2u64).to_u32())
+        t += 1u64
+    }
+    let air: Vec<AirborneSnow> = Vec.with_capacity<AirborneSnow>(256u64)
+    let ai: u32 = 0u32
+    while ai < 256u32 {
+        let angle: f32 = ai.to_f32() * 0.11f32
+        let half: f64 = (angle * 0.5f32).to_f64()
+        let af: f32 = ai.to_f32()
+        air.push(AirborneSnow {
+            position: [
+                -1.5f32 + 0.02f32 * (ai % 151u32).to_f32(),
+                -1.0f32 + 0.015f32 * ((ai / 151u32) % 3u32).to_f32(),
+                0.2f32 + 0.01f32 * (ai % 19u32).to_f32(),
+            ],
+            radius: 0.001f32 + 0.0002f32 * (ai % 7u32).to_f32(),
+            velocity: [
+                0.1f32 * (ai % 9u32).to_f32(),
+                -0.02f32 * (ai % 5u32).to_f32(),
+                -0.5f32,
+            ],
+            kind: ai % 6u32,
+            rotation: [
+                0.0f32,
+                0.0f32,
+                std.f64.sin(half).to_f32(),
+                std.f64.cos(half).to_f32(),
+            ],
+            mass: 0.0005f32 * (1u32 + (ai % 3u32)).to_f32(),
+            age: 0.02f32 * af,
+            id: 1000u32 + ai,
+            seed: ((ai % 3u32) << 24u32) | ai,
+        })
+        ai += 1u32
+    }
+    let contacts: Vec<SolidContactFrame> = Vec.with_capacity<SolidContactFrame>(2u64)
+    contacts.push(ct_make_contact_frame(0u32, 32u64))
+    contacts.push(ct_make_contact_frame(1u32, 48u64))
+    SnowFrame {
+        frame: 3u32,
+        mesh: SnowMesh {
+            positions: positions,
+            normals: normals,
+            indices: indices,
+            surface: surface,
+            velocities: velocities,
+            stain: stain,
+            glaze: glaze,
+        },
+        air: air,
+        contacts: contacts,
+        cling: ct_make_cling(64u64),
+    }
+}
+
+priv fn ct_trailing_frame(frame: u32) -> SnowFrame {
+    let positions: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(4u64)
+    let normals: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(4u64)
+    let surface: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(4u64)
+    let velocities: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(4u64)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let value: f32 = i.to_f32()
+        positions.push([value, 0.0f32, 0.25f32 * value])
+        normals.push([0.0f32, 0.0f32, 1.0f32])
+        surface.push([0.25f32, 0.125f32, 0.0625f32, 0.875f32])
+        velocities.push([0.0f32, 0.0f32, -0.125f32 * value])
+        i += 1u64
+    }
+    let indices: Vec<u32> = Vec.with_capacity<u32>(6u64)
+    indices.push(0u32)
+    indices.push(1u32)
+    indices.push(2u32)
+    indices.push(1u32)
+    indices.push(2u32)
+    indices.push(3u32)
+    let contacts: Vec<SolidContactFrame> = Vec.with_capacity<SolidContactFrame>(2u64)
+    let c1v: Vec<SolidVertexContact> = Vec.with_capacity<SolidVertexContact>(2u64)
+    c1v.push(SolidVertexContact {
+        snow_pack: 0.25f32,
+        snow_wet: 0.5f32,
+        pad: [0.0f32, 0.0f32],
+        snow_stain: [0.1f32, 0.2f32, 0.3f32, 0.4f32],
+    })
+    c1v.push(SolidVertexContact {
+        snow_pack: 0.75f32,
+        snow_wet: 0.125f32,
+        pad: [0.0f32, 0.0f32],
+        snow_stain: [0.9f32, 0.8f32, 0.7f32, 0.6f32],
+    })
+    contacts.push(SolidContactFrame {
+        collider_index: 3u32,
+        vertices: c1v,
+    })
+    let c2v: Vec<SolidVertexContact> = Vec.with_capacity<SolidVertexContact>(1u64)
+    c2v.push(SolidVertexContact {
+        snow_pack: 1.0f32,
+        snow_wet: 0.0f32,
+        pad: [0.0f32, 0.0f32],
+        snow_stain: [0.0f32, 0.5f32, 0.25f32, 0.125f32],
+    })
+    contacts.push(SolidContactFrame {
+        collider_index: 7u32,
+        vertices: c2v,
+    })
+    let cling: Vec<ClingPoint> = Vec.with_capacity<ClingPoint>(2u64)
+    cling.push(ClingPoint {
+        position: [0.25f32, 0.5f32, 0.75f32],
+        radius: 0.03125f32,
+        velocity: [-0.5f32, 0.25f32, 1.5f32],
+        collider_index: 3u32,
+        tri_index: 17u32,
+        bary_u: 0.25f32,
+        bary_v: 0.5f32,
+        normal_offset: 0.0125f32,
+        pack: 0.625f32,
+        wet: 0.125f32,
+        random: 0.9375f32,
+        id: 42u32,
+    })
+    cling.push(ClingPoint {
+        position: [-1.25f32, 2.5f32, 0.125f32],
+        radius: 0.0625f32,
+        velocity: [0.75f32, -0.25f32, 0.0f32],
+        collider_index: 9u32,
+        tri_index: 4u32,
+        bary_u: 0.125f32,
+        bary_v: 0.375f32,
+        normal_offset: -0.025f32,
+        pack: 0.25f32,
+        wet: 0.5f32,
+        random: 0.125f32,
+        id: 99u32,
+    })
+    let air: Vec<AirborneSnow> = Vec.with_capacity<AirborneSnow>(1u64)
+    air.push(AirborneSnow {
+        position: [1.0f32, 2.0f32, 3.0f32],
+        radius: 0.002f32,
+        velocity: [-0.5f32, 0.0f32, 0.25f32],
+        kind: 4u32,
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        mass: 1.0e-6f32,
+        age: 0.5f32,
+        id: 11u32,
+        seed: 12u32,
+    })
+    SnowFrame {
+        frame: frame,
+        mesh: SnowMesh {
+            positions: positions,
+            normals: normals,
+            indices: indices,
+            surface: surface,
+            velocities: velocities,
+            stain: Vec.new<[f32; 4]>(),
+            glaze: Vec.new<f32>(),
+        },
+        air: air,
+        contacts: contacts,
+        cling: cling,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical frame digest (matches snow-oracle canonical_frame_digest)
+// ---------------------------------------------------------------------------
+
+priv fn ct_canonical_digest(frame: SnowFrame) -> [u8; 32] {
+    let cap: u64 = 4u64
+        + 28u64
+        + frame.mesh.positions.len() * 12u64
+        + frame.mesh.normals.len() * 12u64
+        + frame.mesh.surface.len() * 16u64
+        + frame.mesh.velocities.len() * 12u64
+        + frame.mesh.indices.len() * 4u64
+        + frame.mesh.stain.len() * 16u64
+        + frame.mesh.glaze.len() * 4u64
+        + 4u64
+        + frame.air.len() * 64u64
+        + 4u64
+        + frame.contacts.len() * 8u64
+        + 4u64
+        + frame.cling.len() * 64u64
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    b.push_u32_le(frame.frame)
+    b.push_u32_le(frame.mesh.positions.len().to_u32())
+    let i: u64 = 0u64
+    while i < frame.mesh.positions.len() {
+        push_f32x3_le(mut b, frame.mesh.positions[i])
+        i += 1u64
+    }
+    b.push_u32_le(frame.mesh.normals.len().to_u32())
+    i = 0u64
+    while i < frame.mesh.normals.len() {
+        push_f32x3_le(mut b, frame.mesh.normals[i])
+        i += 1u64
+    }
+    b.push_u32_le(frame.mesh.surface.len().to_u32())
+    i = 0u64
+    while i < frame.mesh.surface.len() {
+        push_f32x4_le(mut b, frame.mesh.surface[i])
+        i += 1u64
+    }
+    b.push_u32_le(frame.mesh.velocities.len().to_u32())
+    i = 0u64
+    while i < frame.mesh.velocities.len() {
+        push_f32x3_le(mut b, frame.mesh.velocities[i])
+        i += 1u64
+    }
+    b.push_u32_le(frame.mesh.indices.len().to_u32())
+    i = 0u64
+    while i < frame.mesh.indices.len() {
+        b.push_u32_le(frame.mesh.indices[i])
+        i += 1u64
+    }
+    b.push_u32_le(frame.mesh.stain.len().to_u32())
+    i = 0u64
+    while i < frame.mesh.stain.len() {
+        push_f32x4_le(mut b, frame.mesh.stain[i])
+        i += 1u64
+    }
+    b.push_u32_le(frame.mesh.glaze.len().to_u32())
+    i = 0u64
+    while i < frame.mesh.glaze.len() {
+        push_f32_le(mut b, frame.mesh.glaze[i])
+        i += 1u64
+    }
+    b.push_u32_le(frame.air.len().to_u32())
+    i = 0u64
+    while i < frame.air.len() {
+        AirborneSnow.pack_into(frame.air[i], mut b)
+        i += 1u64
+    }
+    b.push_u32_le(frame.contacts.len().to_u32())
+    i = 0u64
+    while i < frame.contacts.len() {
+        b.push_u32_le(frame.contacts[i].collider_index)
+        b.push_u32_le(frame.contacts[i].vertices.len().to_u32())
+        let vi: u64 = 0u64
+        while vi < frame.contacts[i].vertices.len() {
+            SolidVertexContact.pack_into(frame.contacts[i].vertices[vi], mut b)
+            vi += 1u64
+        }
+        i += 1u64
+    }
+    b.push_u32_le(frame.cling.len().to_u32())
+    i = 0u64
+    while i < frame.cling.len() {
+        ClingPoint.pack_into(frame.cling[i], mut b)
+        i += 1u64
+    }
+    std.hash.blake3(b.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Hillside / async base fixtures for BSNOW002 dedup tests
+// ---------------------------------------------------------------------------
+
+priv struct ct_Hillside {
+    priv pos: Vec<[f32; 3]>,
+    priv nrm: Vec<[f32; 3]>,
+    priv surf: Vec<[f32; 4]>,
+    priv vel: Vec<[f32; 3]>,
+    priv stain: Vec<[f32; 4]>,
+    priv glaze: Vec<f32>,
+    priv indices: Vec<u32>,
+}
+
+priv fn ct_build_hillside() -> ct_Hillside {
+    let vertex_count: u64 = ct_VERT_CHUNK * 10u64
+    let pos: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(vertex_count)
+    let nrm: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(vertex_count)
+    let surf: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(vertex_count)
+    let vel: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(vertex_count)
+    let stain: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(vertex_count)
+    let glaze: Vec<f32> = Vec.with_capacity<f32>(vertex_count)
+    let n: [f32; 3] = ct_norm3([0.0f32, -0.24f32, 0.97f32])
+    let i: u64 = 0u64
+    while i < vertex_count {
+        let x: f32 = (i % 512u64).to_f32() * 0.05f32
+        let y: f32 = (i / 512u64).to_f32() * 0.05f32
+        let z: f32 = 0.25f32 * y + 0.1f32 * std.f32.sin(x * 0.3f32)
+        pos.push([x, y, z])
+        nrm.push(n)
+        surf.push([0.35f32, 0.0f32, 0.05f32, 1.0f32])
+        vel.push([0.0f32, 0.0f32, 0.0f32])
+        stain.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        glaze.push(0.0f32)
+        i += 1u64
+    }
+    let tri_count: u64 = vertex_count / 3u64
+    let indices: Vec<u32> = Vec.with_capacity<u32>(tri_count * 3u64)
+    let t: u64 = 0u64
+    while t < tri_count {
+        let b: u64 = t * 3u64
+        indices.push(b.to_u32())
+        indices.push((b + 1u64).to_u32())
+        indices.push((b + 2u64).to_u32())
+        t += 1u64
+    }
+    ct_Hillside {
+        pos: pos,
+        nrm: nrm,
+        surf: surf,
+        vel: vel,
+        stain: stain,
+        glaze: glaze,
+        indices: indices,
+    }
+}
+
+priv fn ct_Hillside.make_frame(h: ct_Hillside, f: u32) -> SnowFrame {
+    let positions: Vec<[f32; 3]> = h.pos.clone()
+    let velocities: Vec<[f32; 3]> = h.vel.clone()
+    let stain: Vec<[f32; 4]> = h.stain.clone()
+    let glaze: Vec<f32> = h.glaze.clone()
+    let fv: f32 = f.to_f32() + 1.0f32
+    let i: u64 = ct_VERT_CHUNK * 9u64
+    while i < positions.len() {
+        positions[i][2] = positions[i][2] - 0.002f32 * fv
+        velocities[i] = [0.0f32, 0.0f32, -0.1f32 * fv]
+        stain[i] = [
+            0.55f32,
+            0.02f32,
+            0.02f32,
+            std.f32.min(fv * 0.05f32, 1.0f32),
+        ]
+        glaze[i] = std.f32.min(f.to_f32() * 0.02f32, 1.0f32)
+        i += 1u64
+    }
+    SnowFrame {
+        frame: f,
+        mesh: SnowMesh {
+            positions: positions,
+            normals: h.nrm.clone(),
+            indices: h.indices.clone(),
+            surface: h.surf.clone(),
+            velocities: velocities,
+            stain: stain,
+            glaze: glaze,
+        },
+        air: Vec.new<AirborneSnow>(),
+        contacts: Vec.new<SolidContactFrame>(),
+        cling: Vec.new<ClingPoint>(),
+    }
+}
+
+priv struct ct_AsyncBase {
+    priv pos: Vec<[f32; 3]>,
+    priv nrm: Vec<[f32; 3]>,
+    priv surf: Vec<[f32; 4]>,
+    priv vel: Vec<[f32; 3]>,
+    priv stain: Vec<[f32; 4]>,
+    priv glaze: Vec<f32>,
+    priv indices: Vec<u32>,
+}
+
+priv fn ct_build_async_base() -> ct_AsyncBase {
+    let vertex_count: u64 = ct_VERT_CHUNK * 3u64 + 512u64
+    let pos: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(vertex_count)
+    let nrm: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(vertex_count)
+    let surf: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(vertex_count)
+    let vel: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(vertex_count)
+    let stain: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(vertex_count)
+    let glaze: Vec<f32> = Vec.with_capacity<f32>(vertex_count)
+    let n: [f32; 3] = ct_norm3([0.05f32, -0.1f32, 0.99f32])
+    let i: u64 = 0u64
+    while i < vertex_count {
+        let x: f32 = (i % 256u64).to_f32() * 0.02f32
+        let y: f32 = (i / 256u64).to_f32() * 0.02f32
+        let z: f32 = 0.1f32 * std.f32.sin(x * 0.5f32)
+        pos.push([x, y, z])
+        nrm.push(n)
+        surf.push([0.3f32, 0.05f32, 0.02f32, 0.9f32])
+        vel.push([0.0f32, 0.0f32, 0.0f32])
+        stain.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        glaze.push(0.0f32)
+        i += 1u64
+    }
+    let tri_count: u64 = vertex_count / 3u64
+    let indices: Vec<u32> = Vec.with_capacity<u32>(tri_count * 3u64)
+    let t: u64 = 0u64
+    while t < tri_count {
+        let b: u64 = t * 3u64
+        indices.push(b.to_u32())
+        indices.push((b + 1u64).to_u32())
+        indices.push((b + 2u64).to_u32())
+        t += 1u64
+    }
+    ct_AsyncBase {
+        pos: pos,
+        nrm: nrm,
+        surf: surf,
+        vel: vel,
+        stain: stain,
+        glaze: glaze,
+        indices: indices,
+    }
+}
+
+priv fn ct_AsyncBase.make_frame(b: ct_AsyncBase, f: u32) -> SnowFrame {
+    let positions: Vec<[f32; 3]> = b.pos.clone()
+    let velocities: Vec<[f32; 3]> = b.vel.clone()
+    let stain: Vec<[f32; 4]> = b.stain.clone()
+    let glaze: Vec<f32> = b.glaze.clone()
+    let fv: f32 = f.to_f32() + 1.0f32
+    let i: u64 = ct_VERT_CHUNK * 2u64
+    while i < positions.len() {
+        positions[i][2] = positions[i][2] - 0.001f32 * fv
+        velocities[i] = [0.02f32 * f.to_f32(), 0.0f32, -0.05f32]
+        stain[i] = [
+            0.6f32,
+            0.02f32,
+            0.01f32,
+            std.f32.min(fv * 0.04f32, 1.0f32),
+        ]
+        glaze[i] = std.f32.min(f.to_f32() * 0.03f32, 1.0f32)
+        i += 1u64
+    }
+    let air: Vec<AirborneSnow> = Vec.with_capacity<AirborneSnow>(1u64)
+    air.push(AirborneSnow {
+        position: [0.1f32 * f.to_f32(), 0.2f32, 1.0f32],
+        radius: 0.002f32,
+        velocity: [0.0f32, 0.0f32, -0.5f32],
+        kind: 0u32,
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        mass: 1.0e-6f32,
+        age: 0.1f32 * f.to_f32(),
+        id: f,
+        seed: f ^ 0x55aau32,
+    })
+    SnowFrame {
+        frame: f,
+        mesh: SnowMesh {
+            positions: positions,
+            normals: b.nrm.clone(),
+            indices: b.indices.clone(),
+            surface: b.surf.clone(),
+            velocities: velocities,
+            stain: stain,
+            glaze: glaze,
+        },
+        air: air,
+        contacts: Vec.new<SolidContactFrame>(),
+        cling: Vec.new<ClingPoint>(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests (13 ported from crates/ba-snow-gpu/src/cache.rs)
+// ---------------------------------------------------------------------------
+
+test "round_trip_error_bounds" {
+    let original: SnowFrame = ct_small_frame(42u32)
+    let bytes: Vec<u8> = cv1_encode(original)?
+    let h: CacheHeader = CacheHeader.parse(bytes.view_of())?
+    assert h.version == 1u32
+    assert h.frame == 42u32
+    assert h.vertex_count == original.mesh.positions.len().to_u32()
+    assert h.index_count == original.mesh.indices.len().to_u32()
+    assert h.air_count == original.air.len().to_u32()
+    assert h.chunk_count == 3u32
+    assert h.positions % 16u64 == 0u64
+    assert h.normals % 16u64 == 0u64
+    assert h.surface % 16u64 == 0u64
+    assert h.velocities % 16u64 == 0u64
+    assert h.indices % 16u64 == 0u64
+    assert h.air % 16u64 == 0u64
+    assert (h.flags & ct_FLAG_INDEX_PACKED) == ct_FLAG_INDEX_PACKED
+    let digest: [u8; 32] = std.hash.blake3(bytes.view_of()[128u64..bytes.len()])
+    let dci: u64 = 0u64
+    while dci < 16u64 {
+        assert digest[dci] == h.checksum[dci]
+        dci += 1u64
+    }
+    let decoded: SnowFrame = cv1_decode(bytes.view_of())?
+    assert decoded.frame == original.frame
+    std.test.assert_eq("indices", decoded.mesh.indices.clone(), original.mesh.indices.clone())
+    assert decoded.air.len() == original.air.len()
+
+    let vertex_count: u64 = original.mesh.positions.len()
+    let chunk: u64 = 0u64
+    while chunk < h.chunk_count.to_u64() {
+        let start: u64 = chunk * ct_VERT_CHUNK
+        let end_raw: u64 = start + ct_VERT_CHUNK
+        let end: u64 = if end_raw < vertex_count { end_raw } else { vertex_count }
+        let min: [f32; 3] = [
+            std.f32.INFINITY,
+            std.f32.INFINITY,
+            std.f32.INFINITY,
+        ]
+        let max: [f32; 3] = [
+            std.f32.NEG_INFINITY,
+            std.f32.NEG_INFINITY,
+            std.f32.NEG_INFINITY,
+        ]
+        let pi: u64 = start
+        while pi < end {
+            let point: [f32; 3] = original.mesh.positions[pi]
+            let axis: u64 = 0u64
+            while axis < 3u64 {
+                min[axis] = std.f32.min(min[axis], point[axis])
+                max[axis] = std.f32.max(max[axis], point[axis])
+                axis += 1u64
+            }
+            pi += 1u64
+        }
+        let idx: u64 = start
+        while idx < end {
+            let axis: u64 = 0u64
+            while axis < 3u64 {
+                let extent: f32 = max[axis] - min[axis]
+                let bound: f32 = extent / 65535.0f32
+                    + extent * 1.0e-6f32
+                    + 1.0e-8f32
+                let error: f32 = std.f32.abs(
+                    decoded.mesh.positions[idx][axis]
+                        - original.mesh.positions[idx][axis],
+                )
+                assert error <= bound
+                axis += 1u64
+            }
+            idx += 1u64
+        }
+        chunk += 1u64
+    }
+    let i: u64 = 0u64
+    while i < vertex_count {
+        let n: [f32; 3] = decoded.mesh.normals[i]
+        let len: f32 = std.f32.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+        assert std.f32.abs(len - 1.0f32) < 1.0e-5f32
+        let dot: f32 = n[0] * original.mesh.normals[i][0]
+            + n[1] * original.mesh.normals[i][1]
+            + n[2] * original.mesh.normals[i][2]
+        assert dot > 0.9999f32
+        let channel: u64 = 0u64
+        while channel < 4u64 {
+            let error: f32 = std.f32.abs(
+                decoded.mesh.surface[i][channel]
+                    - original.mesh.surface[i][channel],
+            )
+            assert error <= 1.0f32 / 510.0f32 + 1.0e-6f32
+            channel += 1u64
+        }
+        let axis: u64 = 0u64
+        while axis < 3u64 {
+            assert ct_half_close(
+                decoded.mesh.velocities[i][axis],
+                original.mesh.velocities[i][axis],
+            )
+            axis += 1u64
+        }
+        i += 1u64
+    }
+    let ai: u64 = 0u64
+    while ai < decoded.air.len() {
+        let got: AirborneSnow = decoded.air[ai]
+        let want: AirborneSnow = original.air[ai]
+        assert got.position[0] == want.position[0]
+        assert got.position[1] == want.position[1]
+        assert got.position[2] == want.position[2]
+        assert got.mass == want.mass
+        assert got.kind == want.kind
+        assert got.id == want.id
+        assert got.seed == want.seed
+        assert ct_half_close(got.radius, want.radius)
+        assert ct_half_close(got.age, want.age)
+        let axis: u64 = 0u64
+        while axis < 3u64 {
+            assert ct_half_close(got.velocity[axis], want.velocity[axis])
+            axis += 1u64
+        }
+        let qdot: f32 = got.rotation[0] * want.rotation[0]
+            + got.rotation[1] * want.rotation[1]
+            + got.rotation[2] * want.rotation[2]
+            + got.rotation[3] * want.rotation[3]
+        assert std.f32.abs(qdot) > 0.999f32
+        let qlen: f32 = std.f32.sqrt(
+            got.rotation[0] * got.rotation[0]
+                + got.rotation[1] * got.rotation[1]
+                + got.rotation[2] * got.rotation[2]
+                + got.rotation[3] * got.rotation[3],
+        )
+        assert std.f32.abs(qlen - 1.0f32) < 1.0e-5f32
+        ai += 1u64
+    }
+}
+
+test "empty_mesh_and_air" {
+    let empty: SnowFrame = SnowFrame.default()
+    empty.frame = 7u32
+    let bytes: Vec<u8> = cv1_encode(empty)?
+    assert bytes.len() == HEADER_SIZE
+    let h: CacheHeader = CacheHeader.parse(bytes.view_of())?
+    assert h.frame == 7u32
+    assert h.vertex_count == 0u32
+    assert h.index_count == 0u32
+    assert h.air_count == 0u32
+    assert h.chunk_count == 0u32
+    assert h.positions == HEADER_SIZE
+    assert h.air == HEADER_SIZE
+    let decoded: SnowFrame = cv1_decode(bytes.view_of())?
+    assert decoded.frame == 7u32
+    assert decoded.mesh.positions.is_empty()
+    assert decoded.mesh.normals.is_empty()
+    assert decoded.mesh.indices.is_empty()
+    assert decoded.mesh.surface.is_empty()
+    assert decoded.mesh.velocities.is_empty()
+    assert decoded.air.is_empty()
+
+    let air_only: SnowFrame = SnowFrame.default()
+    air_only.frame = 8u32
+    air_only.air.push(AirborneSnow {
+        position: [1.0f32, 2.0f32, 3.0f32],
+        radius: 0.25f32,
+        velocity: [-1.0f32, 0.0f32, 2.0f32],
+        kind: 4u32,
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        mass: 2.0f32,
+        age: 4.0f32,
+        id: 9u32,
+        seed: 10u32,
+    })
+    let bytes2: Vec<u8> = cv1_encode(air_only)?
+    assert bytes2.len() == HEADER_SIZE + ct_AIR_RECORD
+    let decoded2: SnowFrame = cv1_decode(bytes2.view_of())?
+    assert decoded2.air.len() == 1u64
+    assert decoded2.air[0].id == 9u32
+    assert decoded2.air[0].position[0] == 1.0f32
+    assert decoded2.air[0].position[1] == 2.0f32
+    assert decoded2.air[0].position[2] == 3.0f32
+}
+
+test "half_conversion" {
+    assert f32_to_f16(0.0f32) == 0x0000u16
+    assert f32_to_f16(-0.0f32) == 0x8000u16
+    assert f32_to_f16(1.0f32) == 0x3c00u16
+    assert f32_to_f16(-2.0f32) == 0xc000u16
+    assert f32_to_f16(0.5f32) == 0x3800u16
+    assert f32_to_f16(65504.0f32) == 0x7bffu16
+    assert f32_to_f16(1.0e9f32) == 0x7bffu16
+    assert f16_to_f32(0x3c00u16) == 1.0f32
+    assert f16_to_f32(0x8000u16).to_bits() == (-0.0f32).to_bits()
+    let half_min: f32 = 1.0f32 / 16777216.0f32
+    assert f16_to_f32(0x0001u16) == half_min
+    assert f16_to_f32(0x03ffu16) == 1023.0f32 * half_min
+}
+
+test "truncation_at_every_97th_byte" {
+    let frame: SnowFrame = ct_small_frame(3u32)
+    let bytes: Vec<u8> = cv1_encode(frame)?
+    let _ = cv1_decode(bytes.view_of())?
+    let cut: u64 = 0u64
+    while cut < bytes.len() {
+        assert ct_cv1_decode_fails(bytes.view_of()[0u64..cut])
+        cut += 97u64
+    }
+    let cuts: [u64; 3] = [HEADER_SIZE - 1u64, HEADER_SIZE, bytes.len() - 1u64]
+    let ci: u64 = 0u64
+    while ci < 3u64 {
+        let c: u64 = cuts[ci]
+        assert ct_cv1_decode_fails(bytes.view_of()[0u64..c])
+        ci += 1u64
+    }
+}
+
+test "bit_flips_rejected" {
+    let positions: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(4u64)
+    positions.push([0.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 2.0f32, 3.0f32])
+    positions.push([4.0f32, 5.0f32, 6.0f32])
+    positions.push([7.0f32, 8.0f32, 9.0f32])
+    let normals: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(4u64)
+    normals.push([0.0f32, 0.0f32, 1.0f32])
+    normals.push([0.0f32, 0.0f32, -1.0f32])
+    normals.push([1.0f32, 0.0f32, 0.0f32])
+    normals.push([-0.3f32, 0.4f32, -0.5f32])
+    let indices: Vec<u32> = Vec.with_capacity<u32>(6u64)
+    indices.push(0u32)
+    indices.push(1u32)
+    indices.push(2u32)
+    indices.push(1u32)
+    indices.push(2u32)
+    indices.push(3u32)
+    let surface: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(4u64)
+    surface.push([0.0f32, 0.5f32, 1.0f32, 0.25f32])
+    surface.push([0.1f32, 0.2f32, 0.3f32, 0.4f32])
+    surface.push([0.5f32, 0.6f32, 0.7f32, 0.8f32])
+    surface.push([0.9f32, 0.8f32, 0.7f32, 0.6f32])
+    let velocities: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(4u64)
+    velocities.push([0.0f32, 0.0f32, 0.0f32])
+    velocities.push([1.0f32, -2.0f32, 3.0f32])
+    velocities.push([0.5f32, 0.25f32, -0.125f32])
+    velocities.push([10.0f32, 20.0f32, 30.0f32])
+    let air: Vec<AirborneSnow> = Vec.with_capacity<AirborneSnow>(1u64)
+    air.push(AirborneSnow {
+        position: [1.0f32, 2.0f32, 3.0f32],
+        radius: 0.5f32,
+        velocity: [1.0f32, 0.0f32, -1.0f32],
+        kind: 2u32,
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        mass: 1.0f32,
+        age: 0.75f32,
+        id: 42u32,
+        seed: 99u32,
+    })
+    let frame: SnowFrame = SnowFrame {
+        frame: 5u32,
+        mesh: SnowMesh {
+            positions: positions,
+            normals: normals,
+            indices: indices,
+            surface: surface,
+            velocities: velocities,
+            stain: Vec.new<[f32; 4]>(),
+            glaze: Vec.new<f32>(),
+        },
+        air: air,
+        contacts: Vec.new<SolidContactFrame>(),
+        cling: Vec.new<ClingPoint>(),
+    }
+    frame.mesh.normals[1] = ct_norm3([0.0f32, 0.0f32, -1.0f32])
+    let bytes: Vec<u8> = cv1_encode(frame)?
+    let _ = cv1_decode(bytes.view_of())?
+    let masks: [u8; 8] = [1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8]
+    let index: u64 = 0u64
+    while index < bytes.len() {
+        let bit: u64 = 0u64
+        while bit < 8u64 {
+            let flipped: Vec<u8> = bytes.clone()
+            flipped[index] = flipped[index] ^ masks[bit]
+            assert ct_cv1_decode_fails(flipped.view_of())
+            bit += 1u64
+        }
+        index += 1u64
+    }
+}
+
+test "writer_error_propagation" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bsnow-test-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let blocker: str = path_join(td.path(), "blocker")
+        let marker: Vec<u8> = std.bytes.of_str("x")
+        std.sys.Fs.write_atomic(blocker.clone(), marker.view_of())?
+        let bad_dir: str = path_join(blocker, "frames")
+        let frame: SnowFrame = SnowFrame.default()
+        frame.frame = 1u32
+        let writer: CacheWriter = CacheWriter.new(bad_dir.clone())
+        let reported: Option<SnowError> = .None
+        let i: u32 = 0u32
+        while i < 16u32 {
+            let next: SnowFrame = frame.clone()
+            next.frame = i
+            let r: Result<u32, SnowError> = try {
+                writer.submit(move next)?
+                Result.Ok { value: 0u32 }
+            } catch {
+                e => Result.Err { error: e }
+            }
+            match r {
+                .Ok { .. } => {},
+                .Err { error } => {
+                    reported = .Some(error)
+                    break
+                },
+            }
+            i += 1u32
+        }
+        if reported is .None {
+            let fr: Result<u64, SnowError> = try {
+                Result.Ok { value: writer.finish()? }
+            } catch {
+                e => Result.Err { error: e }
+            }
+            match fr {
+                .Ok { .. } => {},
+                .Err { error } => {
+                    reported = .Some(error)
+                },
+            }
+        } else {
+            CacheWriter.discard(move writer)
+        }
+        assert reported is .Some(_)
+
+        let writer2: CacheWriter = CacheWriter.new(bad_dir.clone())
+        {
+            errdefer CacheWriter.discard(move writer2)
+            writer2.submit(frame.clone())?
+        }
+        let finish_failed: bool = try {
+            let _ = writer2.finish()?
+            false
+        } catch {
+            SnowError.InvalidConfig { .. } => true
+            SnowError.InvalidGeometry { .. } => true
+            SnowError.Overflow { .. } => true
+            SnowError.Corrupt { .. } => true
+            SnowError.Gpu { .. } => true
+            SnowError.Io { .. } => true
+        }
+        assert finish_failed
+    }
+}
+
+test "writer_finish_and_read" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bsnow-test-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let writer: CacheWriter = CacheWriter.new(dir.clone())
+        {
+            errdefer CacheWriter.discard(move writer)
+            let i: u32 = 0u32
+            while i < 6u32 {
+                let frame: SnowFrame = ct_small_frame(i)
+                frame.mesh.positions.truncate(400u64)
+                frame.mesh.normals.truncate(400u64)
+                frame.mesh.surface.truncate(400u64)
+                frame.mesh.velocities.truncate(400u64)
+                let filtered: Vec<u32> = Vec.with_capacity<u32>(frame.mesh.indices.len())
+                let j: u64 = 0u64
+                while j < frame.mesh.indices.len() {
+                    if frame.mesh.indices[j] < 400u32 {
+                        filtered.push(frame.mesh.indices[j])
+                    }
+                    j += 1u64
+                }
+                frame.mesh.indices = filtered
+                writer.submit(move frame)?
+                i += 1u32
+            }
+        }
+        let written: u64 = writer.finish()?
+        assert written == 6u64
+        let ri: u32 = 0u32
+        while ri < 6u32 {
+            let frame: SnowFrame = cache_read_frame(dir, ri)?
+            assert frame.frame == ri
+            assert frame.mesh.positions.len() == 400u64
+            ri += 1u32
+        }
+        assert ct_is_file(path_join(dir.clone(), "snow_000000.bsnow"))
+        let frame123: SnowFrame = ct_small_frame(123u32)
+        let path: str = cache_write_frame(dir.clone(), frame123)?
+        let fname: str = std.path.file_name_in(std.path.host_flavor(), path.clone())?
+        assert fname == "snow_000123.bsnow"
+        let rf: SnowFrame = cache_read_frame(dir.clone(), 123u32)?
+        assert rf.frame == 123u32
+    }
+}
+
+test "speed_print_1_5m_vertices_3m_triangles" {
+    let vertex_count: u64 = 1500000u64
+    let positions: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(vertex_count)
+    let normals: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(vertex_count)
+    let surface: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(vertex_count)
+    let velocities: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(vertex_count)
+    let i: u64 = 0u64
+    while i < vertex_count {
+        let x: f32 = (i % 1500u64).to_f32() * 0.01f32
+        let y: f32 = (i / 1500u64).to_f32() * 0.01f32
+        let z: f32 = ((i * 37u64) % 1000u64).to_f32() * 0.002f32
+        positions.push([x, y, z])
+        normals.push(ct_norm3([x * 0.01f32, y * 0.01f32, 1.0f32]))
+        surface.push([
+            (i % 255u64).to_f32() / 255.0f32,
+            (i % 127u64).to_f32() / 127.0f32,
+            (i % 63u64).to_f32() / 63.0f32,
+            (i % 31u64).to_f32() / 31.0f32,
+        ])
+        velocities.push([
+            (i % 17u64).to_f32() * 0.1f32,
+            (i % 19u64).to_f32() * -0.1f32,
+            (i % 23u64).to_f32() * 0.05f32,
+        ])
+        i += 1u64
+    }
+    let indices: Vec<u32> = Vec.with_capacity<u32>(9000000u64)
+    let triangle: u32 = 0u32
+    while triangle < 3000000u32 {
+        let base: u32 = (triangle * 3u32) % 60000u32
+        indices.push(base)
+        indices.push(base + 1u32)
+        indices.push(base + 2u32)
+        triangle += 1u32
+    }
+    let frame: SnowFrame = SnowFrame {
+        frame: 0u32,
+        mesh: SnowMesh {
+            positions: positions,
+            normals: normals,
+            indices: indices,
+            surface: surface,
+            velocities: velocities,
+            stain: Vec.new<[f32; 4]>(),
+            glaze: Vec.new<f32>(),
+        },
+        air: Vec.new<AirborneSnow>(),
+        contacts: Vec.new<SolidContactFrame>(),
+        cling: Vec.new<ClingPoint>(),
+    }
+    let bytes: Vec<u8> = cv1_encode(frame)?
+    let decoded: SnowFrame = cv1_decode(bytes.view_of())?
+    assert decoded.mesh.positions.len() == vertex_count
+    assert decoded.mesh.indices.len() == 9000000u64
+}
+
+test "bsnow002_roundtrip_dedup_compression_and_v1_compat" {
+    provide { std.sys.Host } {
+        let hillside: ct_Hillside = ct_build_hillside()
+        let vertex_count: u64 = ct_VERT_CHUNK * 10u64
+        let raw_array_bytes_per_frame: u64 = vertex_count
+            * (12u64 + 12u64 + 16u64 + 12u64 + 16u64 + 4u64)
+            + hillside.indices.len() * 4u64
+
+        let f0: SnowFrame = hillside.make_frame(0u32)
+        let v1_bytes: Vec<u8> = cv1_encode(f0)?
+        let v2_inline: Vec<u8> = cache_encode_v2(f0)?
+        assert cv2_has_magic(v2_inline.view_of(), MAGIC_V2)
+        assert v2_inline.len() * 3u64 < raw_array_bytes_per_frame
+        let dec_v1: SnowFrame = cv1_decode(v1_bytes.view_of())?
+        let dec_v2: SnowFrame = cache_decode(v2_inline.view_of())?
+        std.test.assert_eq("v1 == v2 decode", dec_v1, dec_v2)
+
+        let td = std.r#test.TempDir.with_prefix("bsnow-test-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir_path: str = td.path()
+        let frame_count: u32 = 12u32
+        let f: u32 = 0u32
+        while f < frame_count {
+            let fr: SnowFrame = hillside.make_frame(f)
+            let path: str = cache_write_frame(dir_path, fr)?
+            let head: Vec<u8> = std.sys.Fs.read(path)?
+            assert cv2_has_magic(head.view_of(), MAGIC_V2)
+            assert cache_has_frame(dir_path, f)
+            f += 1u32
+        }
+        assert !cache_has_frame(dir_path.clone(), 999u32)
+
+        let total_disk: u64 = ct_dir_bytes(dir_path.clone())?
+        let total_raw: u64 = raw_array_bytes_per_frame * frame_count.to_u64()
+        let total_v1: u64 = v1_bytes.len() * frame_count.to_u64()
+        let ratio_vs_raw: f64 = total_raw.to_f64() / total_disk.to_f64()
+        let ratio_vs_v1: f64 = total_v1.to_f64() / total_disk.to_f64()
+        assert ratio_vs_raw >= 10.0f64
+        assert ratio_vs_v1 >= 5.0f64
+
+        let checks: [u32; 3] = [11u32, 0u32, 5u32]
+        let ci: u64 = 0u64
+        while ci < 3u64 {
+            let cf: u32 = checks[ci]
+            let cf_frame: SnowFrame = hillside.make_frame(cf)
+            let cf_v1: Vec<u8> = cv1_encode(cf_frame)?
+            let expected: SnowFrame = cv1_decode(cf_v1.view_of())?
+            let got: SnowFrame = cache_read_frame(dir_path, cf)?
+            std.test.assert_eq("frame fidelity", got, expected)
+            ci += 1u64
+        }
+
+        let legacy_frame: SnowFrame = hillside.make_frame(7u32)
+        let legacy_bytes: Vec<u8> = cv1_encode(legacy_frame)?
+        assert cv2_has_magic(legacy_bytes.view_of(), ct_MAGIC_V1)
+        assert ct_cache_decode_fails(legacy_bytes.view_of())
+        let chunks_res: Result<SnowFrame, SnowError> = try {
+            Result.Ok {
+                value: cache_decode_with_chunks(
+                    legacy_bytes.view_of(),
+                    ct_unreachable_loader,
+                )?,
+            }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        let loader_hit: bool = false
+        let chunks_failed: bool = match chunks_res {
+            .Ok { .. } => false,
+            .Err { error } => {
+                match error {
+                    SnowError.InvalidConfig { message } => {
+                        if message == "unreachable chunk loader" {
+                            loader_hit = true
+                        }
+                        true
+                    },
+                    _ => true,
+                }
+            },
+        }
+        assert chunks_failed
+        assert !loader_hit
+        assert ct_referenced_fails(legacy_bytes.view_of())
+        let legacy_td = std.r#test.TempDir.with_prefix("bsnow-test-")?
+        defer std.r#test.TempDir.close_quiet(move legacy_td)
+        let legacy_dir: str = legacy_td.path()
+        let legacy_path: str = path_join(legacy_dir.clone(), cache_frame_name(7u32))
+        std.sys.Fs.write_atomic(legacy_path, legacy_bytes.view_of())?
+        assert !cache_has_frame(legacy_dir.clone(), 7u32)
+        assert ct_read_frame_fails(legacy_dir.clone(), 7u32)
+    }
+}
+
+test "async_writer_bit_identical_to_sync_and_bounded_memory" {
+    provide { std.sys.Host } {
+        let base: ct_AsyncBase = ct_build_async_base()
+        let frame_count: u32 = 16u32
+        let tmp_frame: SnowFrame = base.make_frame(0u32)
+        let one_bytes: u64 = cache_frame_heap_bytes(tmp_frame)
+        let max_frames: u64 = 2u64
+        let max_bytes: u64 = one_bytes * 2u64
+
+        let sync_td = std.r#test.TempDir.with_prefix("bsnow-test-")?
+        defer std.r#test.TempDir.close_quiet(move sync_td)
+        let async_td = std.r#test.TempDir.with_prefix("bsnow-test-")?
+        defer std.r#test.TempDir.close_quiet(move async_td)
+        let sync_dir: str = sync_td.path()
+        let async_dir: str = async_td.path()
+        let writer: CacheWriter = CacheWriter.with_limits(
+            async_dir.clone(),
+            max_frames,
+            max_bytes,
+        )
+        {
+            errdefer CacheWriter.discard(move writer)
+            let f: u32 = 0u32
+            while f < frame_count {
+                let sf: SnowFrame = base.make_frame(f)
+                let _sync_path: str = cache_write_frame(sync_dir, sf)?
+                writer.submit(move sf)?
+                if f == 7u32 {
+                    writer.flush()?
+                    assert !writer.is_pending(7u32)
+                    assert cache_has_frame(async_dir, 7u32)
+                }
+                f += 1u32
+            }
+        }
+        let peak_frames: u64 = writer.peak_in_flight_frames()
+        let peak_bytes: u64 = writer.peak_in_flight_bytes()
+        let written: u64 = writer.finish()?
+        assert written == frame_count.to_u64()
+        assert peak_frames <= max_frames
+        assert peak_bytes <= max_bytes
+
+        let sync_snap: Vec<ct_Snapshot> = ct_snapshot_dir(sync_dir.clone())?
+        let async_snap: Vec<ct_Snapshot> = ct_snapshot_dir(async_dir.clone())?
+        assert sync_snap.len() == async_snap.len()
+        let si: u64 = 0u64
+        while si < sync_snap.len() {
+            assert sync_snap[si].rel == async_snap[si].rel
+            assert ct_digest_eq(sync_snap[si].hash, async_snap[si].hash)
+            assert sync_snap[si].len == async_snap[si].len
+            si += 1u64
+        }
+        let rf: u32 = 0u32
+        while rf < frame_count {
+            let a: SnowFrame = cache_read_frame(sync_dir, rf)?
+            let b: SnowFrame = cache_read_frame(async_dir, rf)?
+            std.test.assert_eq("decoded async frame", a, b)
+            rf += 1u32
+        }
+
+        let tiny_td = std.r#test.TempDir.with_prefix("bsnow-test-")?
+        defer std.r#test.TempDir.close_quiet(move tiny_td)
+        let tiny_dir: str = tiny_td.path()
+        let tiny: CacheWriter = CacheWriter.with_limits(tiny_dir.clone(), 4u64, 1u64)
+        {
+            errdefer CacheWriter.discard(move tiny)
+            let tf: u32 = 0u32
+            while tf < 4u32 {
+                let frame: SnowFrame = base.make_frame(tf)
+                tiny.submit(move frame)?
+                tf += 1u32
+            }
+        }
+        assert tiny.peak_in_flight_frames() == 1u64
+        let tiny_written: u64 = tiny.finish()?
+        assert tiny_written == 4u64
+
+        let err_td = std.r#test.TempDir.with_prefix("bsnow-test-")?
+        defer std.r#test.TempDir.close_quiet(move err_td)
+        let err_dir: str = err_td.path()
+        let err_writer: CacheWriter = CacheWriter.new(err_dir.clone())
+        let bad: SnowFrame = base.make_frame(0u32)
+        bad.mesh.positions[0][0] = std.f32.NAN
+        {
+            errdefer CacheWriter.discard(move err_writer)
+            err_writer.submit(move bad)?
+        }
+        let flush_failed: bool = try {
+            err_writer.flush()?
+            false
+        } catch {
+            SnowError.InvalidConfig { .. } => true
+            SnowError.InvalidGeometry { .. } => true
+            SnowError.Overflow { .. } => true
+            SnowError.Corrupt { .. } => true
+            SnowError.Gpu { .. } => true
+            SnowError.Io { .. } => true
+        }
+        assert flush_failed
+        let check_failed: bool = try {
+            err_writer.check_error()?
+            false
+        } catch {
+            SnowError.InvalidConfig { .. } => true
+            SnowError.InvalidGeometry { .. } => true
+            SnowError.Overflow { .. } => true
+            SnowError.Corrupt { .. } => true
+            SnowError.Gpu { .. } => true
+            SnowError.Io { .. } => true
+        }
+        assert check_failed
+        let finish_failed: bool = try {
+            let _ = err_writer.finish()?
+            false
+        } catch {
+            SnowError.InvalidConfig { .. } => true
+            SnowError.InvalidGeometry { .. } => true
+            SnowError.Overflow { .. } => true
+            SnowError.Corrupt { .. } => true
+            SnowError.Gpu { .. } => true
+            SnowError.Io { .. } => true
+        }
+        assert finish_failed
+    }
+}
+
+test "empty_trailing_sections_keep_flags_clear" {
+    provide { std.sys.Host } {
+        let frame: SnowFrame = ct_trailing_frame(50u32)
+        frame.contacts.clear()
+        frame.cling.clear()
+        let bytes: Vec<u8> = cv1_encode(frame)?
+        let h: CacheHeader = CacheHeader.parse(bytes.view_of())?
+        assert (h.flags & (FLAG_HAS_CONTACTS | FLAG_HAS_CLING)) == 0u32
+        assert !h.has_trailing()
+        let total_len: u64 = h.total_len()?
+        assert bytes.len() == total_len
+        let decoded: SnowFrame = cv1_decode(bytes.view_of())?
+        assert decoded.contacts.is_empty()
+        assert decoded.cling.is_empty()
+        let inline: Vec<u8> = cache_encode_v2(frame)?
+        let dec_inline: SnowFrame = cache_decode(inline.view_of())?
+        std.test.assert_eq("inline empty trailing", dec_inline, decoded)
+
+        let empty: SnowFrame = SnowFrame.default()
+        empty.frame = 51u32
+        let bytes2: Vec<u8> = cv1_encode(empty)?
+        let h2: CacheHeader = CacheHeader.parse(bytes2.view_of())?
+        assert (h2.flags & (FLAG_HAS_CONTACTS | FLAG_HAS_CLING)) == 0u32
+    }
+}
+
+test "trailing_sections_roundtrip_inline_and_dedup" {
+    provide { std.sys.Host } {
+        let frame: SnowFrame = ct_trailing_frame(20u32)
+        let v1_bytes: Vec<u8> = cv1_encode(frame)?
+        let h: CacheHeader = CacheHeader.parse(v1_bytes.view_of())?
+        assert (h.flags & FLAG_HAS_CONTACTS) == FLAG_HAS_CONTACTS
+        assert (h.flags & FLAG_HAS_CLING) == FLAG_HAS_CLING
+        assert h.has_trailing()
+        let total_len: u64 = h.total_len()?
+        assert v1_bytes.len() > total_len
+        let digest: [u8; 32] = std.hash.blake3(v1_bytes.view_of()[128u64..v1_bytes.len()])
+        let dci: u64 = 0u64
+        while dci < 16u64 {
+            assert digest[dci] == h.checksum[dci]
+            dci += 1u64
+        }
+        let expected: SnowFrame = cv1_decode(v1_bytes.view_of())?
+        std.test.assert_eq("contacts", expected.contacts.clone(), frame.contacts.clone())
+        std.test.assert_eq("cling", expected.cling.clone(), frame.cling.clone())
+
+        let inline: Vec<u8> = cache_encode_v2(frame)?
+        let dec_inline: SnowFrame = cache_decode(inline.view_of())?
+        std.test.assert_eq("inline trailing", dec_inline, expected)
+
+        let td = std.r#test.TempDir.with_prefix("bsnow-test-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let writer: CacheWriter = CacheWriter.new(dir.clone())
+        {
+            errdefer CacheWriter.discard(move writer)
+            writer.submit(frame.clone())?
+        }
+        let written: u64 = writer.finish()?
+        assert written == 1u64
+        let dedup: SnowFrame = cache_read_frame(dir.clone(), 20u32)?
+        std.test.assert_eq("dedup trailing", dedup, expected)
+        std.test.assert_eq("dedup contacts", dedup.contacts.clone(), frame.contacts.clone())
+        std.test.assert_eq("dedup cling", dedup.cling.clone(), frame.cling.clone())
+
+        let contacts_only: SnowFrame = ct_trailing_frame(21u32)
+        contacts_only.cling.clear()
+        let co_bytes: Vec<u8> = cv1_encode(contacts_only)?
+        let expected_contacts: SnowFrame = cv1_decode(co_bytes.view_of())?
+        assert expected_contacts.cling.is_empty()
+        std.test.assert_eq(
+            "contacts only",
+            expected_contacts.contacts.clone(),
+            contacts_only.contacts.clone(),
+        )
+
+        let cling_only: SnowFrame = ct_trailing_frame(22u32)
+        cling_only.contacts.clear()
+        let clo_bytes: Vec<u8> = cv1_encode(cling_only)?
+        let expected_cling: SnowFrame = cv1_decode(clo_bytes.view_of())?
+        assert expected_cling.contacts.is_empty()
+        std.test.assert_eq("cling only", expected_cling.cling.clone(), cling_only.cling.clone())
+    }
+}
+
+test "trailing_sections_reject_corruption_and_unknown_flags" {
+    provide { std.sys.Host } {
+        let frame: SnowFrame = ct_trailing_frame(40u32)
+        let bytes: Vec<u8> = cv1_encode(frame)?
+        let h: CacheHeader = CacheHeader.parse(bytes.view_of())?
+        let total_len: u64 = h.total_len()?
+
+        let cuts: [u64; 3] = [HEADER_SIZE, total_len, bytes.len() - 1u64]
+        let ci: u64 = 0u64
+        while ci < 3u64 {
+            let cut: u64 = cuts[ci]
+            assert ct_cv1_decode_fails(bytes.view_of()[0u64..cut])
+            ci += 1u64
+        }
+
+        let flipped: Vec<u8> = bytes.clone()
+        let last: u64 = flipped.len() - 1u64
+        flipped[last] = flipped[last] ^ 1u8
+        assert ct_cv1_decode_fails(flipped.view_of())
+
+        let trailing: Vec<u8> = bytes.clone()
+        trailing.push(ct_PAD)
+        ct_fix_checksum(mut trailing)
+        assert ct_cv1_decode_fails(trailing.view_of())
+
+        let aligned: u64 = ct_align16(total_len)
+        assert aligned > total_len
+        let bad_pad: Vec<u8> = bytes.clone()
+        bad_pad[total_len] = 0u8
+        ct_fix_checksum(mut bad_pad)
+        assert ct_cv1_decode_fails(bad_pad.view_of())
+
+        let contacts_start: u64 = aligned
+        let first_vertex: u64 = contacts_start + 4u64 + 8u64
+        let bad_contact: Vec<u8> = bytes.clone()
+        ct_put_u32(mut bad_contact, first_vertex, std.f32.to_bits(std.f32.NAN))
+        ct_fix_checksum(mut bad_contact)
+        assert ct_cv1_decode_fails(bad_contact.view_of())
+
+        let cursor: u64 = contacts_start + 4u64
+        let fi: u64 = 0u64
+        while fi < frame.contacts.len() {
+            cursor = cursor
+                + 8u64
+                + frame.contacts[fi].vertices.len() * ct_CONTACT_RECORD
+            fi += 1u64
+        }
+        let cling_start: u64 = ct_align16(cursor)
+        let first_point: u64 = cling_start + 4u64
+        let bad_radius: Vec<u8> = bytes.clone()
+        ct_put_u32(mut bad_radius, first_point + 12u64, 0u32)
+        ct_fix_checksum(mut bad_radius)
+        assert ct_cv1_decode_fails(bad_radius.view_of())
+
+        let bad_bary: Vec<u8> = bytes.clone()
+        ct_put_u32(
+            mut bad_bary,
+            first_point + 40u64,
+            std.f32.to_bits(2.0f32),
+        )
+        ct_fix_checksum(mut bad_bary)
+        assert ct_cv1_decode_fails(bad_bary.view_of())
+
+        let zero_contacts: Vec<u8> = bytes.clone()
+        ct_put_u32(mut zero_contacts, contacts_start, 0u32)
+        ct_fix_checksum(mut zero_contacts)
+        assert ct_cv1_decode_fails(zero_contacts.view_of())
+
+        let zero_cling: Vec<u8> = bytes.clone()
+        ct_put_u32(mut zero_cling, cling_start, 0u32)
+        ct_fix_checksum(mut zero_cling)
+        assert ct_cv1_decode_fails(zero_cling.view_of())
+
+        let unknown: Vec<u8> = bytes.clone()
+        ct_put_u32(mut unknown, 12u64, h.flags | 32u32)
+        assert ct_cv1_decode_fails(unknown.view_of())
+
+        let bad_contact_encode: SnowFrame = ct_trailing_frame(41u32)
+        bad_contact_encode.contacts[0].vertices[0].snow_wet = std.f32.NAN
+        assert ct_cv1_encode_fails(bad_contact_encode)
+        assert ct_v2_encode_fails(bad_contact_encode)
+
+        let bad_cling_encode: SnowFrame = ct_trailing_frame(42u32)
+        bad_cling_encode.cling[0].pack = std.f32.INFINITY
+        assert ct_cv1_encode_fails(bad_cling_encode)
+
+        let bad_radius_encode: SnowFrame = ct_trailing_frame(43u32)
+        bad_radius_encode.cling[0].radius = 0.0f32
+        assert ct_cv1_encode_fails(bad_radius_encode)
+
+        let bad_bary_encode: SnowFrame = ct_trailing_frame(44u32)
+        bad_bary_encode.cling[0].bary_u = 0.8f32
+        bad_bary_encode.cling[0].bary_v = 0.5f32
+        assert ct_cv1_encode_fails(bad_bary_encode)
+    }
+}
+
+test "bsnow002_golden_oracle_decode_and_blood_reencode" {
+    provide { std.sys.Host } {
+        let golden_opt: Option<str> = std.sys.Env.var_non_empty("BAKU_SNOW_GOLDEN_DIR")
+        match golden_opt {
+            .None => {
+                assert golden_opt is .None
+            },
+            .Some(golden) => {
+            let golden_dir: str = golden.clone()
+            let dir08: str = path_join(golden_dir.clone(), "08_bsnow002_cache")
+            let oracle_path: str = path_join(dir08.clone(), "oracle.bin")
+            let oracle_bytes: Vec<u8> = std.sys.Fs.read(oracle_path)?
+            assert oracle_bytes.len() >= 20u64
+            assert cv2_has_magic(oracle_bytes.view_of(), ct_ORACLE_MAGIC)
+            let version: u32 = std.bytes.load_u32_le(oracle_bytes.view_of(), 8u64)
+            let set_id: u32 = std.bytes.load_u32_le(oracle_bytes.view_of(), 12u64)
+            let frame_count: u32 = std.bytes.load_u32_le(oracle_bytes.view_of(), 16u64)
+            assert version == 1u32
+            assert set_id == 8u32
+            assert frame_count == 4u32
+
+            let our_frames: Vec<SnowFrame> = Vec.with_capacity<SnowFrame>(4u64)
+            our_frames.push(SnowFrame.default())
+            our_frames.push(ct_rich_frame1())
+            let base1: SnowFrame = ct_rich_frame1()
+            our_frames.push(ct_rich_frame2(base1))
+            our_frames.push(ct_rich_frame3())
+            let golden_decoded: Vec<SnowFrame> = Vec.with_capacity<SnowFrame>(4u64)
+            let inline_dir: str = path_join(dir08.clone(), "inline")
+            let dedup_writer_dir: str = path_join(dir08.clone(), "dedup_writer")
+            let off: u64 = 20u64
+            let fi: u32 = 0u32
+            while fi < frame_count {
+                let frame_id: u32 = std.bytes.load_u32_le(oracle_bytes.view_of(), off)
+                let positions_len: u32 = std.bytes.load_u32_le(oracle_bytes.view_of(), off + 4u64)
+                let indices_len: u32 = std.bytes.load_u32_le(oracle_bytes.view_of(), off + 8u64)
+                let air_len: u32 = std.bytes.load_u32_le(oracle_bytes.view_of(), off + 12u64)
+                let contact_frames: u32 = std.bytes.load_u32_le(oracle_bytes.view_of(), off + 16u64)
+                let contact_vertices: u32 = std.bytes.load_u32_le(oracle_bytes.view_of(), off + 20u64)
+                let cling_len: u32 = std.bytes.load_u32_le(oracle_bytes.view_of(), off + 24u64)
+                let inline_file_bytes: u32 = std.bytes.load_u32_le(oracle_bytes.view_of(), off + 28u64)
+                off += 32u64
+                let want_inline: [u8; 32] = [0u8; 32]
+                let di: u64 = 0u64
+                while di < 32u64 {
+                    want_inline[di] = oracle_bytes[off + di]
+                    di += 1u64
+                }
+                off += 32u64
+                let want_original: [u8; 32] = [0u8; 32]
+                di = 0u64
+                while di < 32u64 {
+                    want_original[di] = oracle_bytes[off + di]
+                    di += 1u64
+                }
+                off += 32u64
+                let dedup_ref_chunk_count: u32 = std.bytes.load_u32_le(oracle_bytes.view_of(), off)
+                off += 4u64
+
+                assert frame_id == fi
+                let inline_path: str = path_join(inline_dir, cache_frame_name(frame_id))
+                let golden_inline: Vec<u8> = std.sys.Fs.read(inline_path)?
+                assert golden_inline.len() == inline_file_bytes.to_u64()
+                assert cv2_has_magic(golden_inline.view_of(), MAGIC_V2)
+                let inline_refs: Vec<[u8; 32]> = cache_referenced_chunks(golden_inline.view_of())?
+                assert inline_refs.len() == 0u64
+
+                let decoded: SnowFrame = cache_decode(golden_inline.view_of())?
+                assert decoded.frame == frame_id
+                assert decoded.mesh.positions.len() == positions_len.to_u64()
+                assert decoded.mesh.indices.len() == indices_len.to_u64()
+                assert decoded.air.len() == air_len.to_u64()
+                assert decoded.contacts.len() == contact_frames.to_u64()
+                let vertex_total: u64 = 0u64
+                let cvi: u64 = 0u64
+                while cvi < decoded.contacts.len() {
+                    vertex_total += decoded.contacts[cvi].vertices.len()
+                    cvi += 1u64
+                }
+                assert vertex_total == contact_vertices.to_u64()
+                assert decoded.cling.len() == cling_len.to_u64()
+
+                let decoded_digest: [u8; 32] = ct_canonical_digest(decoded)
+                ct_report_digest("decoded vs golden inline", frame_id, decoded_digest, want_inline)
+                assert ct_digest_eq(decoded_digest, want_inline)
+                let orig_frame: SnowFrame = our_frames[fi.to_u64()].clone()
+                let original_digest: [u8; 32] = ct_canonical_digest(orig_frame)
+                let original_exact: bool = ct_digest_eq(original_digest, want_original)
+                if frame_id != 3u32 {
+                    ct_report_digest(
+                        "synthetic vs golden original",
+                        frame_id,
+                        original_digest,
+                        want_original,
+                    )
+                }
+                // Frame 3 is synthesized with correctly rounded f64 sin/cos -> f32.
+                // The golden original used glibc cosf, which is 1 ULP off correctly
+                // rounded at air[89].rotation[3] and air[155].rotation[3] (the only
+                // two differing fields), so only its re-encoded golden inline digest
+                // is bit-identical to Rust.
+                assert original_exact || frame_id == 3u32
+
+                // Re-encode the exact Rust golden-decoded frame too, independent of
+                // any synthetic-frame float differences.
+                let decoded_bytes: Vec<u8> = cache_encode_v2(decoded)?
+                assert cv2_has_magic(decoded_bytes.view_of(), MAGIC_V2)
+                let decoded_roundtrip: SnowFrame = cache_decode(decoded_bytes.view_of())?
+                let decoded_roundtrip_digest: [u8; 32] = ct_canonical_digest(decoded_roundtrip)
+                ct_report_digest(
+                    "blood reencode of golden decoded",
+                    frame_id,
+                    decoded_roundtrip_digest,
+                    want_inline,
+                )
+                assert ct_digest_eq(decoded_roundtrip_digest, want_inline)
+                assert ct_digest_eq(decoded_roundtrip_digest, decoded_digest)
+                std.test.assert_eq(
+                    "blood reencode of golden decoded preserves frame",
+                    decoded_roundtrip,
+                    decoded,
+                )
+
+                let our_bytes: Vec<u8> = cache_encode_v2(orig_frame)?
+                assert cv2_has_magic(our_bytes.view_of(), MAGIC_V2)
+                let our_decoded: SnowFrame = cache_decode(our_bytes.view_of())?
+                let our_decoded_digest: [u8; 32] = ct_canonical_digest(our_decoded)
+                ct_report_digest("blood reencode of synthetic frame", frame_id, our_decoded_digest, want_inline)
+                assert ct_digest_eq(our_decoded_digest, want_inline)
+                std.test.assert_eq("blood reencode matches golden decode", our_decoded, decoded)
+
+                let dedup_frame: SnowFrame = cache_read_frame(dedup_writer_dir, frame_id)?
+                let dedup_frame_digest: [u8; 32] = ct_canonical_digest(dedup_frame)
+                ct_report_digest("dedup writer vs golden inline", frame_id, dedup_frame_digest, want_inline)
+                assert ct_digest_eq(dedup_frame_digest, want_inline)
+                std.test.assert_eq("dedup writer matches inline decode", dedup_frame, decoded)
+                let dedup_bytes: Vec<u8> = std.sys.Fs.read(
+                    path_join(dedup_writer_dir, cache_frame_name(frame_id)),
+                )?
+                let dedup_refs: Vec<[u8; 32]> = cache_referenced_chunks(dedup_bytes.view_of())?
+                assert dedup_refs.len() == dedup_ref_chunk_count.to_u64()
+                let dri: u64 = 0u64
+                while dri < dedup_refs.len() {
+                    let chunk_path: str = path_join(
+                        path_join(dedup_writer_dir, CHUNK_DIR),
+                        cache_chunk_file_name(dedup_refs[dri]),
+                    )
+                    assert ct_is_file(chunk_path)
+                    dri += 1u64
+                }
+
+                golden_decoded.push(move decoded)
+                fi += 1u32
+            }
+
+            let dwf_dir: str = path_join(dir08.clone(), "dedup_write_frame")
+            let dwf_frame: SnowFrame = cache_read_frame(dwf_dir.clone(), 1u32)?
+            std.test.assert_eq(
+                "dedup write_frame matches inline frame 1",
+                dwf_frame,
+                golden_decoded[1u64].clone(),
+            )
+            let dwf_bytes: Vec<u8> = std.sys.Fs.read(
+                path_join(dwf_dir.clone(), cache_frame_name(1u32)),
+            )?
+            let dwf_refs: Vec<[u8; 32]> = cache_referenced_chunks(dwf_bytes.view_of())?
+            let dwri: u64 = 0u64
+            while dwri < dwf_refs.len() {
+                let chunk_path: str = path_join(
+                    path_join(dwf_dir, CHUNK_DIR),
+                    cache_chunk_file_name(dwf_refs[dwri]),
+                )
+                assert ct_is_file(chunk_path)
+                dwri += 1u64
+            }
+
+            let extra_names: Vec<str> = Vec.with_capacity<str>(3u64)
+            extra_names.push("02_snowball_impact")
+            extra_names.push("03_footprint_press")
+            extra_names.push("05_deforming_push")
+            let extra_frames: Vec<SnowFrame> = Vec.with_capacity<SnowFrame>(3u64)
+            let ei: u64 = 0u64
+            while ei < extra_names.len() {
+                let extra_dir: str = path_join(golden_dir, extra_names[ei])
+                let extra_path: str = path_join(extra_dir, "frame_final.bsnow")
+                let extra_bytes: Vec<u8> = std.sys.Fs.read(extra_path)?
+                assert cv2_has_magic(extra_bytes.view_of(), MAGIC_V2)
+                let extra_refs: Vec<[u8; 32]> = cache_referenced_chunks(extra_bytes.view_of())?
+                assert extra_refs.len() == 0u64
+                let extra_frame: SnowFrame = cache_decode(extra_bytes.view_of())?
+                assert extra_frame.mesh.positions.len() > 0u64
+                extra_frames.push(move extra_frame)
+                ei += 1u64
+            }
+
+            let out_opt: Option<str> = std.sys.Env.var_non_empty("BAKU_SNOW_BLOOD_OUT_DIR")
+            if out_opt is .Some(out_root_value) {
+                let out_root: str = out_root_value.clone()
+                let out_08: str = path_join(out_root.clone(), "08_bsnow002_cache")
+                let out_inline: str = path_join(out_08.clone(), "inline")
+                std.sys.Fs.remove_tree(out_inline.clone())?
+                std.sys.Fs.make_dir_all(out_inline.clone())?
+                let oi: u64 = 0u64
+                while oi < 4u64 {
+                    let fr: SnowFrame = golden_decoded[oi].clone()
+                    let ob: Vec<u8> = cache_encode_v2(fr)?
+                    let op: str = path_join(out_inline, cache_frame_name(oi.to_u32()))
+                    std.sys.Fs.write_atomic(op, ob.view_of())?
+                    oi += 1u64
+                }
+                let out_dwf: str = path_join(out_08.clone(), "dedup_write_frame")
+                std.sys.Fs.remove_tree(out_dwf.clone())?
+                std.sys.Fs.make_dir_all(out_dwf.clone())?
+                let dwi: u64 = 0u64
+                while dwi < 4u64 {
+                    let dfr: SnowFrame = golden_decoded[dwi].clone()
+                    let _dwf_path: str = cache_write_frame(out_dwf, dfr)?
+                    dwi += 1u64
+                }
+                let out_dw: str = path_join(out_08.clone(), "dedup_writer")
+                std.sys.Fs.remove_tree(out_dw.clone())?
+                std.sys.Fs.make_dir_all(out_dw.clone())?
+                let out_writer: CacheWriter = CacheWriter.new(out_dw.clone())
+                {
+                    errdefer CacheWriter.discard(move out_writer)
+                    let wi: u64 = 0u64
+                    while wi < 4u64 {
+                        let wfr: SnowFrame = golden_decoded[wi].clone()
+                        out_writer.submit(move wfr)?
+                        wi += 1u64
+                    }
+                }
+                let out_written: u64 = out_writer.finish()?
+                assert out_written == 4u64
+                let oei: u64 = 0u64
+                while oei < extra_names.len() {
+                    let out_extra_dir: str = path_join(out_root, extra_names[oei])
+                    std.sys.Fs.remove_tree(out_extra_dir.clone())?
+                    std.sys.Fs.make_dir_all(out_extra_dir)?
+                    let efr: SnowFrame = extra_frames[oei].clone()
+                    let eb: Vec<u8> = cache_encode_v2(efr)?
+                    let ep: str = path_join(out_extra_dir, "frame_final.bsnow")
+                    std.sys.Fs.write_atomic(ep, eb.view_of())?
+                    oei += 1u64
+                }
+            }
+            }
+        }
+    }
+}
+
+
