@@ -1182,6 +1182,7 @@ typedef struct {
 #define BA_LIQUID_WINDOW_ENABLED (1u << 4)
 #define BA_LIQUID_WINDOW_OUTFLOW_ONLY (1u << 5)
 #define BA_LIQUID_NESTED_ENABLED (1u << 6)
+#define BA_LIQUID_HAS_CLOSING_ITERS (1u << 7)
 
 typedef struct {
   uint32_t abi_size;
@@ -1199,7 +1200,7 @@ typedef struct {
   uint32_t nested_band_cells;
   float nested_relax_rate;
   uint32_t nested_ppc;
-  uint32_t reserved;
+  uint32_t reserved; /* closing_iters when BA_LIQUID_HAS_CLOSING_ITERS is set, else 0 */
 } BaLiquidOptions;
 
 /* Bake a map for target_id using Cycles, optionally from source_ids in selected-to-active mode.

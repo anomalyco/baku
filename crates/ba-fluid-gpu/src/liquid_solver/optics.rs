@@ -40,6 +40,18 @@ impl GpuLiquidSolver {
         mesh: &FluidMesh,
         staging: Option<&wgpu::Buffer>,
     ) -> FluidResult<crate::sequence::PointFields> {
+        if mesh.is_empty() {
+            self.attributes_at_positions(&[], staging)
+        } else {
+            self.attributes_at_positions(&mesh.positions, staging)
+        }
+    }
+
+    pub(crate) fn attributes_at_positions(
+        &mut self,
+        positions: &[[f32; 3]],
+        staging: Option<&wgpu::Buffer>,
+    ) -> FluidResult<crate::sequence::PointFields> {
         let mixed = self.palette.mixed();
         let foam = self.liquid.uses_foam();
         let Some(opt) = &self.optics else {
@@ -69,9 +81,9 @@ impl GpuLiquidSolver {
         }
         let mut out: Vec<_> = columns
             .into_iter()
-            .map(|s| (s, Vec::with_capacity(mesh.vertex_count())))
+            .map(|s| (s, Vec::with_capacity(positions.len())))
             .collect();
-        if mesh.is_empty() {
+        if positions.is_empty() {
             return Ok(out);
         }
         let device = &self.ctx.device;
@@ -124,8 +136,7 @@ impl GpuLiquidSolver {
         let stride = usize::from(mixed) + usize::from(foam);
         // These buffers are dead between drift and the next P2G. Reuse them,
         // chunking meshes larger than the MAC RHS instead of raising peak VRAM.
-        for (page, points) in mesh
-            .positions
+        for (page, points) in positions
             .chunks((grid.vel_rhs.size() / (16 * stride as u64)) as usize)
             .enumerate()
         {

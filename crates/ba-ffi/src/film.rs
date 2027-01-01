@@ -131,12 +131,23 @@ pub(super) struct Timeline {
     pub cloths: Vec<garment::Baked>,
 }
 
+pub(super) struct BallisticCloud {
+    pub name: String,
+    pub material: u32,
+    pub spheres: Vec<ba_fluid_gpu::mesher::BallisticSphere>,
+    pub scalars: ba_fluid_gpu::sequence::PointFields,
+    pub mixed: bool,
+    pub foam: bool,
+}
+
 pub(super) struct Sample<'a> {
     pub scene: Cow<'a, Scene>,
     pub(super) normals: Vec<(usize, Vec<[f32; 3]>)>,
     pub rain: Vec<(usize, &'static str, Vec<[f32; 4]>)>,
     pub velocity: HashMap<usize, (f32, Vec<[f32; 3]>)>,
     pub snow_mist: Vec<snow::MistVolume>,
+    pub split_ballistic: bool,
+    pub ballistic_clouds: Vec<BallisticCloud>,
 }
 
 fn hermite_t(t: f32) -> f32 {
@@ -543,6 +554,8 @@ impl Timeline {
             rain: vec![],
             velocity: HashMap::new(),
             snow_mist: vec![],
+            split_ballistic: false,
+            ballistic_clouds: vec![],
         };
         if !self.liquids.is_empty() && !self.snow.is_empty() {
             // Run lockstep two-way GPU coupling when overlapping snow & liquid coexist.

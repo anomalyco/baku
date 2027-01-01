@@ -187,6 +187,7 @@ pub const BA_LIQUID_SPARSE_HOST_PAGING: u32 = 1 << 3;
 pub const BA_LIQUID_WINDOW_ENABLED: u32 = 1 << 4;
 pub const BA_LIQUID_WINDOW_OUTFLOW_ONLY: u32 = 1 << 5;
 pub const BA_LIQUID_NESTED_ENABLED: u32 = 1 << 6;
+pub const BA_LIQUID_HAS_CLOSING_ITERS: u32 = 1 << 7;
 
 const BA_LIQUID_KNOWN_FLAGS: u32 = BA_LIQUID_HAS_TRANSFORM
     | BA_LIQUID_HAS_BOUNDARIES
@@ -194,7 +195,8 @@ const BA_LIQUID_KNOWN_FLAGS: u32 = BA_LIQUID_HAS_TRANSFORM
     | BA_LIQUID_SPARSE_HOST_PAGING
     | BA_LIQUID_WINDOW_ENABLED
     | BA_LIQUID_WINDOW_OUTFLOW_ONLY
-    | BA_LIQUID_NESTED_ENABLED;
+    | BA_LIQUID_NESTED_ENABLED
+    | BA_LIQUID_HAS_CLOSING_ITERS;
 
 /// Extended native liquid domain options (92 bytes, 23 packed 4-byte fields).
 /// Mirrors `BaLiquidOptions` in `baku.h`; every field is 4-byte aligned with zero
@@ -410,6 +412,9 @@ fn apply_liquid_options(
             parent_dir: nested_parent_dir.map(str::to_owned),
             export_dir: nested_export_dir.map(str::to_owned),
         };
+    }
+    if flags & BA_LIQUID_HAS_CLOSING_ITERS != 0 {
+        domain.meshing.closing_iters = Some(opts.reserved);
     }
     Ok(())
 }
@@ -2024,6 +2029,8 @@ impl Source {
             Input::Rain(r) => r.0.fps,
             Input::Cache(_, seq) => seq.fps,
         };
+        let split_ballistic = sample.split_ballistic;
+        let mut pending_clouds: Vec<film::BallisticCloud> = Vec::new();
         let mut add = |label: &str,
                        mesh: FluidMesh,
                        material: u32,
@@ -2152,21 +2159,38 @@ impl Source {
             Input::Cache(path, seq) => {
                 for layer in [Layer::Liquid, Layer::Spray] {
                     if seq.layers.contains_key(&layer) {
-                        add(
-                            layer.name(),
-                            seq.load(path, layer, frame)?.mesh,
-                            if layer == Layer::Spray {
-                                layers.spray
-                            } else {
-                                layers.body
-                            },
-                            None,
-                            None,
-                        )?;
+                        let material = if layer == Layer::Spray {
+                            layers.spray
+                        } else {
+                            layers.body
+                        };
+                        if split_ballistic && layer == Layer::Liquid {
+                            let parts = seq.load_liquid_parts(path, frame)?;
+                            add(layer.name(), parts.surface.mesh, material, None, None)?;
+                            if !parts.spheres.is_empty() {
+                                pending_clouds.push(film::BallisticCloud {
+                                    name: format!("Fluid.{index}.liquid.drops"),
+                                    material: layers.body,
+                                    spheres: parts.spheres,
+                                    scalars: parts.sphere_scalars,
+                                    mixed: seq.mixed,
+                                    foam: seq.foam.is_some(),
+                                });
+                            }
+                        } else {
+                            add(
+                                layer.name(),
+                                seq.load(path, layer, frame)?.mesh,
+                                material,
+                                None,
+                                None,
+                            )?;
+                        }
                     }
                 }
             }
         }
+        sample.ballistic_clouds.extend(pending_clouds);
         Ok(())
     }
 }
@@ -3778,5 +3802,39 @@ mod tests {
         assert!((rm[1] - 0.5).abs() < 1e-4);
         assert!((rm[2] - 1.0).abs() < 1e-4);
         assert!(reloaded.spray.is_some());
+    }
+
+    #[test]
+    fn closing_iters_flag_sets_meshing_and_changes_config_hash() {
+        let base = BaLiquidOptions {
+            flags: BA_LIQUID_HAS_CLOSING_ITERS,
+            reserved: 0,
+            ..Default::default()
+        };
+        assert!(base.validate().is_ok());
+        let mut domain = DomainConfig::default();
+        apply_liquid_options(&mut domain, &base, &[], None, None).unwrap();
+        assert_eq!(domain.meshing.closing_iters, Some(0));
+
+        let two = BaLiquidOptions {
+            reserved: 2,
+            ..base
+        };
+        assert!(two.validate().is_ok());
+        apply_liquid_options(&mut domain, &two, &[], None, None).unwrap();
+        assert_eq!(domain.meshing.closing_iters, Some(2));
+
+        let digest = |options: &BaLiquidOptions| {
+            let mut hasher = blake3::Hasher::new();
+            options.hash_into(&mut hasher);
+            *hasher.finalize().as_bytes()
+        };
+        assert_ne!(digest(&base), digest(&two));
+
+        let unknown = BaLiquidOptions {
+            flags: 1 << 8,
+            ..Default::default()
+        };
+        assert!(unknown.validate().is_err());
     }
 }

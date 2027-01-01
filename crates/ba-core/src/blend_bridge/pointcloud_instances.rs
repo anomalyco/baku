@@ -1192,7 +1192,6 @@ pub(crate) fn stage(
             } else {
                 &["position", "radius", "random"]
             };
-            let extras = extra_attrs(&data.attrs, excluded);
             let clamped_radii;
             let radii: &[f32] = if data.radii.iter().any(|&radius| radius < 0.0) {
                 clamped_radii = data
@@ -1204,6 +1203,52 @@ pub(crate) fn stage(
             } else {
                 data.radii.as_slice()
             };
+            let mut extras = extra_attrs(&data.attrs, excluded);
+            // When a PointCloud shares a material with an attributed Mesh,
+            // `shader_attributes` has already rewritten the material's
+            // Attribute node labels to `.cycles.attr.<name>`. Mirror those
+            // aliases on the BAPCLD02 payload so Cycles reads the same
+            // per-point attributes on both the Mesh and the PointCloud.
+            let alias_names: Vec<String> = scene
+                .materials
+                .get(&material)
+                .map(|graph| {
+                    let mut wanted = std::collections::BTreeSet::new();
+                    for node in graph.nodes.values() {
+                        if node.ty == "attribute"
+                            && let Some(ba_scene_graph::shader::Value::Str(label)) =
+                                node.params.get("attribute")
+                            && label.starts_with(".cycles.attr.")
+                        {
+                            wanted.insert(label.clone());
+                        }
+                    }
+                    wanted.into_iter().collect()
+                })
+                .unwrap_or_default();
+            if !alias_names.is_empty() {
+                let base_len = extras.len();
+                for alias in &alias_names {
+                    let Some(raw) = alias.strip_prefix(".cycles.attr.") else {
+                        continue;
+                    };
+                    if let Some(&(_, comps, vals)) =
+                        extras[..base_len].iter().find(|&&(name, _, _)| name == raw)
+                    {
+                        extras.push((alias.as_str(), comps, vals));
+                    } else if raw == "velocity"
+                        && let Some(vels) = velocities
+                    {
+                        extras.push((alias.as_str(), 3, vels.as_flattened()));
+                    } else if raw == "radius" {
+                        extras.push((alias.as_str(), 1, radii));
+                    } else if raw == "random"
+                        && let Some(rand_vals) = random
+                    {
+                        extras.push((alias.as_str(), 1, rand_vals));
+                    }
+                }
+            }
             if let Some(bytes) = encode_bapcld02_split(
                 entity,
                 material,

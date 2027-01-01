@@ -26,7 +26,10 @@ use crate::gpu_context::{GpuAdapterSummary, GpuContext};
 use crate::liquid_solver::GpuLiquidSolver;
 use crate::liquid_solver::sparse::{SparseLiquidSolver, SparseStats};
 use crate::liquid_solver::window::{WindowShiftStats, WindowState, reconcile_particles_for_window};
-use crate::mesher::{FluidMesh, GpuMesher};
+use crate::mesher::{
+    ExtractedFluidMesh, FluidMesh, GpuMesher, append_ballistic_spheres,
+    ballistic_sphere_unit_normals,
+};
 use crate::nested::{CoarseSnapshot, NestedFeedStats};
 use crate::shallow_water::{ShallowWaterConfig, ShallowWaterSolver, ShallowWaterStats};
 use crate::thin_film::{ThinFilmConfig, ThinFilmSolver, ThinFilmStats};
@@ -718,6 +721,50 @@ impl FluidSession {
             Some(s) => s.attributes(query, self.mesher.as_ref().and_then(GpuMesher::staging)),
             None => Ok(vec![]),
         }
+    }
+
+    /// Sample optical surface attributes at arbitrary world-space positions
+    /// (e.g. reordered MC vertices followed by ballistic sphere centres).
+    pub(crate) fn surface_attributes_at(
+        &mut self,
+        world_positions: &[[f32; 3]],
+    ) -> FluidResult<crate::sequence::PointFields> {
+        let local = if self.transform.is_identity() {
+            None
+        } else {
+            Some(
+                world_positions
+                    .iter()
+                    .map(|&p| self.transform.point_world_to_local(p))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let query = local.as_deref().unwrap_or(world_positions);
+        match &mut self.liquid {
+            Some(s) => s.attributes_at_positions(
+                query,
+                self.mesher.as_ref().and_then(GpuMesher::staging),
+            ),
+            None => Ok(vec![]),
+        }
+    }
+
+    /// Solver-side whitewater hints `(drop_time, radius_step, lifetime_cap)`.
+    pub(crate) fn whitewater_cache_hints(&self) -> (Option<f32>, Option<f32>, Option<f32>) {
+        match &self.liquid {
+            Some(s) => {
+                let (dt, rs, cap) = s.whitewater_cache_hints();
+                (Some(dt), Some(rs), Some(cap))
+            }
+            None => (None, None, None),
+        }
+    }
+
+    /// Effective surface voxel pitch in metres (`voxel_size / surface_scale`).
+    pub(crate) fn surface_voxel_size(&self) -> Option<f32> {
+        self.domain
+            .as_ref()
+            .map(|d| d.voxel_size() / self.surface_scale().max(1) as f32)
     }
 
     pub fn is_mixed(&self) -> bool {
@@ -1433,6 +1480,14 @@ impl FluidSession {
     }
 
     pub(crate) fn extract_ordered_mesh(&mut self, canonical: bool) -> FluidResult<FluidMesh> {
+        let parts = self.extract_ordered_mesh_parts(canonical)?;
+        parts.into_expanded(&self.transform)
+    }
+
+    pub(crate) fn extract_ordered_mesh_parts(
+        &mut self,
+        canonical: bool,
+    ) -> FluidResult<ExtractedFluidMesh> {
         if self.is_cancelled() {
             return Err(FluidError::Cancelled);
         }
@@ -1443,17 +1498,17 @@ impl FluidSession {
             ));
         }
         if !domain.meshing.enabled {
-            return Ok(FluidMesh::default());
+            return Ok(ExtractedFluidMesh::default());
         }
         if self.sparse_liquid.is_some() {
-            return self.extract_sparse_mesh(canonical);
+            return self.extract_sparse_mesh_parts(canonical);
         }
         let Some(liquid) = self.liquid.as_ref() else {
-            return Ok(FluidMesh::default());
+            return Ok(ExtractedFluidMesh::default());
         };
         let count = liquid.particle_count();
         if count == 0 && !liquid.has_grid_interior_liquid() {
-            return Ok(FluidMesh::default());
+            return Ok(ExtractedFluidMesh::default());
         }
         let local_domain = self.local_domain(&domain);
         if self.mesher.is_none() {
@@ -1462,7 +1517,7 @@ impl FluidSession {
         }
         let local_colliders = self.local_colliders();
         let colliders = local_colliders.as_deref().unwrap_or(&self.colliders);
-        let (mut mesh, optical) = {
+        let (mut parts, optical) = {
             let liquid = self.liquid.as_ref().expect("liquid checked above");
             let mesher = self.mesher.as_mut().expect("mesher initialized above");
             let shapes: Vec<_> = colliders
@@ -1482,7 +1537,7 @@ impl FluidSession {
             } else {
                 mesher.empty_obstacles()
             };
-            let mesh = mesher.extract_with_solids(
+            let parts = mesher.extract_with_solids_parts(
                 liquid.particle_buffer(),
                 count,
                 &obstacles,
@@ -1495,20 +1550,46 @@ impl FluidSession {
             } else {
                 None
             };
-            (mesh, optical)
+            (parts, optical)
         };
         if let Some((mut points, mut fields)) = optical {
-            crate::mesher::foam::reconcile(
-                &mesh,
-                &mut points,
-                &mut fields,
-                local_domain.voxel_size(),
-            );
+            if parts.ballistic_spheres.is_empty() {
+                crate::mesher::foam::reconcile(
+                    &parts.mesh,
+                    &mut points,
+                    &mut fields,
+                    local_domain.voxel_size(),
+                );
+            } else {
+                let mc_v = parts.mesh.positions.len();
+                let mc_i = parts.mesh.indices.len();
+                append_ballistic_spheres(
+                    &mut parts.mesh,
+                    &parts.ballistic_spheres,
+                    &DomainTransform::identity(),
+                )?;
+                crate::mesher::foam::reconcile(
+                    &parts.mesh,
+                    &mut points,
+                    &mut fields,
+                    local_domain.voxel_size(),
+                );
+                parts.mesh.positions.truncate(mc_v);
+                parts.mesh.normals.truncate(mc_v);
+                parts.mesh.velocities.truncate(mc_v);
+                parts.mesh.indices.truncate(mc_i);
+            }
             self.render_drops = Some((points, fields));
         }
-        self.transform_mesh_to_world(&mut mesh);
-        self.check_dry_witness(&mesh, &domain)?;
-        Ok(mesh)
+        self.transform_mesh_to_world(&mut parts.mesh);
+        if !self.transform.is_identity() {
+            for s in &mut parts.ballistic_spheres {
+                s.centre = self.transform.point_local_to_world(s.centre);
+                s.velocity = self.transform.dir_local_to_world(s.velocity);
+            }
+        }
+        self.check_dry_witness_parts(&parts, &domain)?;
+        Ok(parts)
     }
 
     fn transform_mesh_to_world(&self, mesh: &mut FluidMesh) {
@@ -1539,10 +1620,48 @@ impl FluidSession {
         Ok(())
     }
 
-    fn extract_sparse_mesh(&mut self, canonical: bool) -> FluidResult<FluidMesh> {
+    fn check_dry_witness_parts(
+        &self,
+        parts: &ExtractedFluidMesh,
+        domain: &DomainConfig,
+    ) -> FluidResult<()> {
+        self.check_dry_witness(&parts.mesh, domain)?;
+        if let Some(box_) = &domain.dry_witness
+            && self.frame <= box_.through
+            && !parts.ballistic_spheres.is_empty()
+        {
+            let identity = self.transform.is_identity();
+            for s in &parts.ballistic_spheres {
+                for rn in ballistic_sphere_unit_normals() {
+                    let rn = if identity {
+                        rn.to_array()
+                    } else {
+                        self.transform.dir_local_to_world(rn.to_array())
+                    };
+                    let point = [
+                        s.centre[0] + rn[0] * s.radius,
+                        s.centre[1] + rn[1] * s.radius,
+                        s.centre[2] + rn[2] * s.radius,
+                    ];
+                    if box_.contains(point) {
+                        return Err(FluidError::InvalidState(format!(
+                            "DRY_WITNESS F{}: liquid vertex at {point:?}. Check closed door, jamb and lintel geometry.",
+                            self.frame
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn extract_sparse_mesh_parts(
+        &mut self,
+        canonical: bool,
+    ) -> FluidResult<ExtractedFluidMesh> {
         let domain = self.require_domain()?.clone();
         if !domain.meshing.enabled {
-            return Ok(FluidMesh::default());
+            return Ok(ExtractedFluidMesh::default());
         }
         let ctx = self.ensure_gpu()?;
         let live: Vec<GpuParticle> = {
@@ -1559,7 +1678,7 @@ impl FluidSession {
                 .collect()
         };
         if live.is_empty() {
-            return Ok(FluidMesh::default());
+            return Ok(ExtractedFluidMesh::default());
         }
         let dx = domain.voxel_size();
         let mut lo = [f32::INFINITY; 3];
@@ -1635,13 +1754,13 @@ impl FluidSession {
             .filter(|c| c.enabled && c.shape.is_analytic())
             .map(|c| (&c.shape, c.pose(f64::from(self.frame), frame_dt)))
             .collect();
-        let mut mesh = {
+        let mut parts = {
             let mesher = self
                 .mesher
                 .as_mut()
                 .ok_or_else(|| FluidError::InvalidState("mesher missing".into()))?;
             let obstacles = mesher.empty_obstacles();
-            mesher.extract_with_solids(
+            mesher.extract_with_solids_parts(
                 &particles_buf,
                 live_count,
                 &obstacles,
@@ -1650,9 +1769,15 @@ impl FluidSession {
                 canonical,
             )?
         };
-        self.transform_mesh_to_world(&mut mesh);
-        self.check_dry_witness(&mesh, &domain)?;
-        Ok(mesh)
+        self.transform_mesh_to_world(&mut parts.mesh);
+        if !self.transform.is_identity() {
+            for s in &mut parts.ballistic_spheres {
+                s.centre = self.transform.point_local_to_world(s.centre);
+                s.velocity = self.transform.dir_local_to_world(s.velocity);
+            }
+        }
+        self.check_dry_witness_parts(&parts, &domain)?;
+        Ok(parts)
     }
 
     /// Read active 8^3 sparse gas/smoke/fire bricks from GPU.

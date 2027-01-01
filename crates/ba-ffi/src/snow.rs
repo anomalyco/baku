@@ -3611,6 +3611,8 @@ pub(super) fn sample_overlay_snow(
         rain: Vec::new(),
         velocity: HashMap::new(),
         snow_mist: Vec::new(),
+        split_ballistic: false,
+        ballistic_clouds: Vec::new(),
     };
     let mut solid_feedback = Vec::new();
     let mut cling = Vec::new();
@@ -3636,6 +3638,7 @@ pub(super) fn sample_overlay_snow(
         rain,
         velocity,
         snow_mist,
+        ..
     } = sample;
     Ok(OverlaySnowSample {
         scene: scene.into_owned(),
@@ -5412,6 +5415,8 @@ mod tests {
             rain: Vec::new(),
             velocity: HashMap::new(),
             snow_mist: Vec::new(),
+            split_ballistic: false,
+            ballistic_clouds: Vec::new(),
         };
         source.append(0, 0, &mut sample).unwrap();
         let mesh = sample

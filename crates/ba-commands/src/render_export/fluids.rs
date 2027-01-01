@@ -1498,7 +1498,7 @@ impl Bundle {
                     let pointcloud =
                         track.layer == Layer::Spray && object_is_pointcloud(engine, &track.name);
                     Proxy::unindexed(
-                        ba_fluid_gpu::export::read_bfluid_bytes(bytes)?,
+                        ba_fluid_gpu::export::read_bfluid_parts_bytes(bytes)?,
                         sample.number,
                         track.layer,
                         pointcloud,
@@ -1602,6 +1602,8 @@ impl Bundle {
 
 struct Proxy {
     surface: Surface,
+    spheres: Vec<ba_fluid_gpu::mesher::BallisticSphere>,
+    sphere_scalars: ba_fluid_gpu::sequence::PointFields,
     time: f32,
     mixed: bool,
     foam: bool,
@@ -1618,13 +1620,18 @@ impl Proxy {
     ) -> Result<Self> {
         let frame = u32::try_from(frame)?;
         let liquid = layer == Layer::Liquid;
-        let surface = if layer == Layer::Spray && pointcloud {
-            seq.load_spray_points(dir, frame)?
+        let (surface, spheres, sphere_scalars) = if layer == Layer::Spray && pointcloud {
+            (seq.load_spray_points(dir, frame)?, Vec::new(), Vec::new())
+        } else if layer == Layer::Liquid {
+            let parts = seq.load_liquid_parts(dir, frame)?;
+            (parts.surface, parts.spheres, parts.sphere_scalars)
         } else {
-            seq.load(dir, layer, frame)?
+            (seq.load(dir, layer, frame)?, Vec::new(), Vec::new())
         };
         Ok(Self {
             surface,
+            spheres,
+            sphere_scalars,
             time: seq.sample_time(frame),
             mixed: liquid && seq.mixed,
             foam: liquid && seq.foam.is_some(),
@@ -1633,33 +1640,60 @@ impl Proxy {
     }
 
     fn unindexed(
-        cache: ba_fluid_gpu::export::BfluidFrame,
+        parts: ba_fluid_gpu::export::BfluidParts,
         number: u32,
         layer: Layer,
         pointcloud: bool,
     ) -> Result<Self> {
-        ensure!(cache.frame == number, "wrong Baku Fluid frame");
-        let surface = if layer == Layer::Spray && cache.mesh.indices.is_empty() {
-            if !cache.whitewater.is_empty() {
+        ensure!(parts.frame == number, "wrong Baku Fluid frame");
+        if layer == Layer::Liquid {
+            return Ok(Self {
+                surface: Surface {
+                    mesh: parts.mesh,
+                    scalars: vec![],
+                },
+                spheres: parts.ballistic_spheres,
+                sphere_scalars: vec![],
+                time: 0.,
+                mixed: false,
+                foam: false,
+                current: false,
+            });
+        }
+        if layer == Layer::Spray
+            && parts.mesh.indices.is_empty()
+            && parts.ballistic_spheres.is_empty()
+        {
+            let surface = if !parts.whitewater.is_empty() {
                 if pointcloud {
-                    Surface::spray_points(&cache.whitewater)?
+                    Surface::spray_points(&parts.whitewater)?
                 } else {
-                    Surface::droplets(&cache.whitewater, 24.0)?
+                    Surface::droplets(&parts.whitewater, 24.0)?
                 }
             } else {
                 Surface {
-                    mesh: cache.mesh,
+                    mesh: parts.mesh,
                     scalars: vec![],
                 }
-            }
-        } else {
-            Surface {
+            };
+            return Ok(Self {
+                surface,
+                spheres: Vec::new(),
+                sphere_scalars: Vec::new(),
+                time: 0.,
+                mixed: false,
+                foam: false,
+                current: false,
+            });
+        }
+        let cache = parts.into_frame()?;
+        Ok(Self {
+            surface: Surface {
                 mesh: cache.mesh,
                 scalars: vec![],
-            }
-        };
-        Ok(Self {
-            surface,
+            },
+            spheres: Vec::new(),
+            sphere_scalars: Vec::new(),
             time: 0.,
             mixed: false,
             foam: false,
@@ -1833,10 +1867,17 @@ impl Local {
                         })?
                 } else {
                     let path = location.unindexed(source.layer, sample)?;
+                    let raw = fs::read(&path).with_context(|| {
+                        format!(
+                            "{}: frame {frame}, read sample {sample} at {}",
+                            source.name,
+                            path.display()
+                        )
+                    })?;
                     Proxy::unindexed(
-                        ba_fluid_gpu::export::read_bfluid_file(&path).with_context(|| {
+                        ba_fluid_gpu::export::read_bfluid_parts_bytes(&raw).with_context(|| {
                             format!(
-                                "{}: frame {frame}, read sample {sample} at {}",
+                                "{}: frame {frame}, decode sample {sample} at {}",
                                 source.name,
                                 path.display()
                             )
@@ -1967,6 +2008,8 @@ impl BoundFrame {
     ) -> Result<()> {
         let Proxy {
             mut surface,
+            spheres,
+            sphere_scalars,
             time,
             mixed,
             foam,
@@ -2027,6 +2070,17 @@ impl BoundFrame {
                             upload_proxy_attributes(
                                 engine, target, mesh, &scalars, time, mixed, foam, has_foam,
                             )?;
+                        }
+                        if layer == Layer::Liquid {
+                            let _ =
+                                crate::native_physics_bake_ops::fluid::playback::sync_ballistic_pointcloud(
+                                    engine,
+                                    object,
+                                    &spheres,
+                                    &sphere_scalars,
+                                    mixed,
+                                    foam,
+                                )?;
                         }
                         Ok(())
                     })
@@ -2791,6 +2845,8 @@ fn fluid_playback_replaces_topology_with_custom_normal() {
                 },
                 scalars: Vec::new(),
             },
+            spheres: Vec::new(),
+            sphere_scalars: Vec::new(),
             time: t,
             mixed: false,
             foam: false,
@@ -2853,4 +2909,326 @@ fn fluid_playback_replaces_topology_with_custom_normal() {
         .expect("frame 3 empty fluid playback");
     assert_eq!(engine.mesh_geometry(cube_mesh).unwrap().positions.len(), 0);
     bound.finish(&mut engine).unwrap();
+}
+
+#[test]
+fn liquid_proxy_emits_ballistic_spheres_as_native_pointcloud_and_restores() {
+    use ba_fluid_gpu::{
+        CacheCompression,
+        config::FoamConfig,
+        export::{BfluidFrame, BfluidWriteOptions, read_bfluid_bytes, write_bfluid_v2_bytes},
+        mesher::{BALLISTIC_SPHERE_TRIANGLES, BALLISTIC_SPHERE_VERTICES, BallisticSphere, FluidMesh},
+        sequence::encode_scalars_v2_bytes,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let spheres = [
+        BallisticSphere {
+            centre: [1.5, -0.25, 0.75],
+            radius: 0.125,
+            velocity: [0.5, -1.25, 2.0],
+        },
+        BallisticSphere {
+            centre: [-0.5, 0.75, 1.25],
+            radius: 0.25,
+            velocity: [-0.75, 0.5, -0.25],
+        },
+    ];
+    let frame1_mesh = FluidMesh {
+        positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        normals: vec![[0.0, 0.0, 1.0]; 3],
+        velocities: vec![[0.25, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 0.75]],
+        indices: vec![0, 1, 2],
+        active_cells: 1,
+        ..Default::default()
+    };
+    let frame1_bytes = write_bfluid_v2_bytes(
+        &BfluidFrame {
+            frame: 1,
+            mesh: frame1_mesh,
+            whitewater: Vec::new(),
+        },
+        &spheres,
+        &BfluidWriteOptions::lossless(),
+    )
+    .unwrap();
+    let frame2_bytes = write_bfluid_v2_bytes(
+        &BfluidFrame {
+            frame: 2,
+            mesh: FluidMesh {
+                positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                normals: vec![[0.0, 0.0, 1.0]; 3],
+                velocities: vec![[0.0; 3]; 3],
+                indices: vec![0, 1, 2],
+                active_cells: 1,
+                ..Default::default()
+            },
+            whitewater: Vec::new(),
+        },
+        &[],
+        &BfluidWriteOptions::lossless(),
+    )
+    .unwrap();
+    let frame1_scalars = encode_scalars_v2_bytes(
+        1,
+        3 + spheres.len(),
+        &[
+            ("foam_density", vec![0.125, 0.25, 0.375, 0.5, 0.75]),
+            ("foam_edge", vec![0.0625, 0.1875, 0.3125, 0.4375, 0.6875]),
+            ("foam_age", vec![0.03125, 0.15625, 0.28125, 0.40625, 0.65625]),
+        ],
+        CacheCompression::Lossless,
+    )
+    .unwrap();
+    let frame2_scalars = encode_scalars_v2_bytes(
+        2,
+        3,
+        &[
+            ("foam_density", vec![0.5, 0.625, 0.75]),
+            ("foam_edge", vec![0.4375, 0.5625, 0.6875]),
+            ("foam_age", vec![0.40625, 0.53125, 0.65625]),
+        ],
+        CacheCompression::Lossless,
+    )
+    .unwrap();
+    fs::write(dir.path().join("frame_0001.bfluid"), &frame1_bytes).unwrap();
+    fs::write(dir.path().join("frame_0002.bfluid"), &frame2_bytes).unwrap();
+    fs::write(dir.path().join("frame_0001.scalars"), &frame1_scalars).unwrap();
+    fs::write(dir.path().join("frame_0002.scalars"), &frame2_scalars).unwrap();
+    let manifest = serde_json::json!({
+        "version": 9,
+        "recipe": "liquid-ballistic-pointcloud-fixture",
+        "frame_start": 1,
+        "frame_end": 2,
+        "output": {
+            "layers": ["liquid"],
+            "preroll": 0,
+            "stride": 1,
+            "include_velocity": true,
+            "no_mesh": false,
+            "sidecar": null,
+            "compression": "lossless",
+        },
+        "fps": 24.0,
+        "resolution": [64, 64, 64],
+        "domain_min": [0.0, 0.0, 0.0],
+        "domain_max": [1.0, 1.0, 1.0],
+        "thin_film": null,
+        "shallow_water": null,
+        "foam": serde_json::to_value(FoamConfig::default()).unwrap(),
+        "layers": {
+            "liquid": [
+                {
+                    "frame": 1,
+                    "vertices": 3 + spheres.len() * BALLISTIC_SPHERE_VERTICES,
+                    "triangles": 1 + spheres.len() * BALLISTIC_SPHERE_TRIANGLES,
+                    "bytes": frame1_bytes.len(),
+                    "blake3": blake3::hash(&frame1_bytes).to_hex().to_string(),
+                    "scalars": {
+                        "bytes": frame1_scalars.len(),
+                        "blake3": blake3::hash(&frame1_scalars).to_hex().to_string(),
+                    },
+                },
+                {
+                    "frame": 2,
+                    "vertices": 3,
+                    "triangles": 1,
+                    "bytes": frame2_bytes.len(),
+                    "blake3": blake3::hash(&frame2_bytes).to_hex().to_string(),
+                    "scalars": {
+                        "bytes": frame2_scalars.len(),
+                        "blake3": blake3::hash(&frame2_scalars).to_hex().to_string(),
+                    },
+                },
+            ],
+        },
+    });
+    let sequence: Sequence = serde_json::from_value(manifest).unwrap();
+    sequence.seal(dir.path()).unwrap();
+
+    // Mesh-only callers still receive the expanded icosphere geometry.
+    let expanded = read_bfluid_bytes(&frame1_bytes).unwrap();
+    assert_eq!(
+        expanded.mesh.vertex_count(),
+        3 + 2 * BALLISTIC_SPHERE_VERTICES
+    );
+    assert_eq!(expanded.mesh.vertex_count(), 87);
+    assert_eq!(
+        expanded.mesh.triangle_count(),
+        1 + 2 * BALLISTIC_SPHERE_TRIANGLES
+    );
+
+    let mut eng = NativeEngine::new().unwrap();
+    eng.file_reset(64, 64, 1, 24).unwrap();
+
+    let material = eng.create(Kind::Material, "LiquidProxyMat").unwrap();
+    eng.enable_nodes(material).unwrap();
+    let tree = eng.node_tree(material).unwrap().unwrap();
+    let attribute = eng
+        .create_node(tree, "ShaderNodeAttribute", "Foam Density")
+        .unwrap();
+    let color = eng
+        .create_output_socket(attribute, "NodeSocketColor", "Color", "Color")
+        .unwrap();
+    eng.set_str(attribute, "attribute_name", "foam_density")
+        .unwrap();
+    let shader = eng
+        .nodes(tree)
+        .unwrap()
+        .into_iter()
+        .find(|&n| eng.value(n).unwrap().string("idname") == "ShaderNodeBsdfPrincipled")
+        .expect("default Principled shader");
+    let base_color = eng.find_socket(shader, "Base Color").unwrap();
+    eng.create_link(tree, attribute, color, shader, base_color)
+        .unwrap();
+
+    let proxy_mesh = eng.create(Kind::Mesh, "LiquidProxyMesh").unwrap();
+    eng.append_material(proxy_mesh, material).unwrap();
+    let proxy = eng.create_object("LiquidProxy", Some(proxy_mesh)).unwrap();
+    eng.set_vec(proxy, "location", &[1.0, 2.0, 3.0]).unwrap();
+    eng.idprop_set(
+        proxy,
+        "baku_fluid_sequence_dir",
+        serde_json::json!(dir.path().to_string_lossy()),
+    )
+    .unwrap();
+
+    let local = Local::discover(&eng)
+        .expect("discover liquid proxy")
+        .expect("found local liquid track");
+    let bound = local.bind(&mut eng, 1).expect("bind liquid proxy frame 1");
+
+    let geom = eng.mesh_geometry(proxy_mesh).unwrap();
+    assert_eq!(
+        geom.positions.len(),
+        3,
+        "ballistic spheres must not expand into the MC surface mesh"
+    );
+    assert_eq!(geom.corner_verts.len(), 3, "exactly one MC triangle");
+
+    let drops = eng
+        .find(Kind::Object, "LiquidProxy.drops")
+        .expect("liquid proxy emits ballistic drops pointcloud");
+    let kind = ObjectType::from_raw(eng.value(drops).unwrap().int("type") as i16);
+    assert_eq!(kind.as_str(), "POINTCLOUD");
+    assert_eq!(eng.pointcloud_point_count(drops).unwrap(), 2);
+    let proxy_slots = eng.material_slots(proxy).unwrap();
+    let drop_slots = eng.material_slots(drops).unwrap();
+    assert_eq!(proxy_slots.first().copied().flatten(), Some(material));
+    assert_eq!(drop_slots.first().copied().flatten(), Some(material));
+    assert_eq!(proxy_slots[0], drop_slots[0]);
+    assert_eq!(eng.ptr(drops, "parent").unwrap(), Some(proxy));
+    assert_eq!(
+        eng.get_json(drops, "location").unwrap(),
+        serde_json::json!([0.0, 0.0, 0.0])
+    );
+
+    let proxy_entity = eng
+        .object_entity_id("LiquidProxy")
+        .expect("proxy entity id");
+    let entity = eng
+        .object_entity_id("LiquidProxy.drops")
+        .expect("drops entity id");
+    let snapshot = eng.snapshot();
+    assert_eq!(
+        snapshot.entity(entity).unwrap().transform,
+        snapshot.entity(proxy_entity).unwrap().transform
+    );
+    let root = snapshot.root_record();
+    let asset = ba_core::scene::ids(&snapshot, root.assets)
+        .filter_map(|id| snapshot.asset(id))
+        .find(|bytes| bytes.starts_with(b"BAPCLD02") && bytes.get(8..24) == Some(&entity[..]))
+        .expect("BAPCLD02 asset for ballistic drops point cloud");
+
+    fn take<'a>(rest: &mut &'a [u8], len: usize) -> &'a [u8] {
+        let (head, tail) = rest
+            .split_at_checked(len)
+            .expect("truncated BAPCLD02 asset");
+        *rest = tail;
+        head
+    }
+    let floats = |bytes: &[u8]| -> Vec<f32> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect()
+    };
+
+    let mut rest = asset;
+    assert_eq!(take(&mut rest, 8), b"BAPCLD02");
+    assert_eq!(take(&mut rest, 16), &entity[..]);
+    let _material = take(&mut rest, 16);
+    let flags = u32::from_le_bytes(take(&mut rest, 4).try_into().unwrap());
+    let count = u32::from_le_bytes(take(&mut rest, 4).try_into().unwrap());
+    assert_eq!(count, 2);
+    assert_ne!(flags & 4, 0, "expected BAPCLD02 velocity flag: {flags:#x}");
+    let count = count as usize;
+    let points = floats(take(&mut rest, count * 16));
+    let expected_points: Vec<f32> = spheres
+        .iter()
+        .flat_map(|sphere| {
+            [
+                sphere.centre[0],
+                sphere.centre[1],
+                sphere.centre[2],
+                sphere.true_radius(),
+            ]
+        })
+        .collect();
+    assert_eq!(points, expected_points);
+    if flags & 2 != 0 {
+        let _random = take(&mut rest, count * 4);
+    }
+    let velocities = floats(take(&mut rest, count * 12));
+    let expected_velocities: Vec<f32> = spheres
+        .iter()
+        .flat_map(|sphere| sphere.velocity)
+        .collect();
+    assert_eq!(velocities, expected_velocities);
+    let attr_count = u32::from_le_bytes(take(&mut rest, 4).try_into().unwrap());
+    let mut attrs = BTreeMap::new();
+    for _ in 0..attr_count {
+        let name_len = u32::from_le_bytes(take(&mut rest, 4).try_into().unwrap()) as usize;
+        let name = std::str::from_utf8(take(&mut rest, name_len))
+            .unwrap()
+            .to_owned();
+        let components = u32::from_le_bytes(take(&mut rest, 4).try_into().unwrap());
+        let values = floats(take(&mut rest, count * components as usize * 4));
+        attrs.insert(name, (components, values));
+    }
+    assert!(rest.is_empty(), "trailing bytes in BAPCLD02 asset");
+    for (name, expected) in [
+        ("foam_density", [0.5_f32, 0.75]),
+        ("foam_edge", [0.4375_f32, 0.6875]),
+        ("foam_age", [0.40625_f32, 0.65625]),
+        (".cycles.attr.foam_density", [0.5_f32, 0.75]),
+    ] {
+        let (components, values) = attrs.get(name).unwrap_or_else(|| {
+            panic!(
+                "missing BAPCLD02 attribute {name}: {:?}",
+                attrs.keys().collect::<Vec<_>>()
+            )
+        });
+        assert_eq!(*components, 1, "{name}");
+        assert_eq!(values.as_slice(), expected.as_slice(), "{name}");
+    }
+
+    bound.finish(&mut eng).unwrap();
+    assert!(
+        eng.find(Kind::Object, "LiquidProxy.drops").is_err(),
+        "drops object must be removed on restore"
+    );
+    assert!(
+        eng.items(Kind::PointCloud).is_empty(),
+        "orphan PointCloud datablock remained after restore"
+    );
+
+    let bound = local.bind(&mut eng, 2).expect("bind liquid proxy frame 2");
+    assert!(
+        eng.find(Kind::Object, "LiquidProxy.drops").is_err(),
+        "frame without ballistic spheres must not create a drops object"
+    );
+    bound.finish(&mut eng).unwrap();
 }

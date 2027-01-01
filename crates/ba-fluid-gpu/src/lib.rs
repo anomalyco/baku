@@ -37,6 +37,7 @@
 
 pub mod bench_scene;
 pub mod capillary;
+mod codec;
 pub mod collider;
 pub mod config;
 pub mod emitter;

@@ -59,6 +59,10 @@
 //! dropped.
 
 mod droplets;
+pub(crate) use droplets::{ballistic_sphere_unit_normals, sphere_expansion_is_finite};
+pub use droplets::{
+    append_ballistic_spheres, infer_trailing_sphere_transform, split_trailing_ballistic_spheres,
+};
 pub(crate) mod foam;
 mod pages;
 
@@ -73,6 +77,7 @@ use crate::collider::{ColliderPose, ColliderShape};
 use crate::config::DomainConfig;
 use crate::error::{FluidError, FluidResult};
 use crate::gpu_context::GpuContext;
+use crate::transform::DomainTransform;
 use crate::types::{GpuCounters, GpuDispatchArgs, GpuParticle, GpuSurfaceParams};
 use glam::Vec3;
 
@@ -412,6 +417,63 @@ fn protect_faces(mesh: &mut FluidMesh, walls: &[Barrier<'_>], candidates: &[u64]
             )
             .to_array();
         }
+    }
+}
+
+/// Vertices in the expanded ballistic primary-water sphere.
+pub const BALLISTIC_SPHERE_VERTICES: usize = 42;
+/// Triangles in the expanded ballistic primary-water sphere.
+pub const BALLISTIC_SPHERE_TRIANGLES: usize = 80;
+/// Indices in the expanded ballistic primary-water sphere.
+pub const BALLISTIC_SPHERE_INDICES: usize = 240;
+
+/// Parametric 28-byte ballistic primary-water sphere (expanded to a 42-vertex,
+/// 80-triangle subdivided icosahedron when mesh geometry is requested).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Pod, Zeroable)]
+pub struct BallisticSphere {
+    pub centre: [f32; 3],
+    pub radius: f32,
+    pub velocity: [f32; 3],
+}
+const _: () = assert!(std::mem::size_of::<BallisticSphere>() == 28);
+
+impl BallisticSphere {
+    /// Volume-preserving radius for an exact analytic sphere primitive (such
+    /// as a Cycles `PointCloud` point). Because the 42v/80t icosphere has
+    /// slightly smaller volume than its circumsphere, this is strictly less
+    /// than `self.radius` and preserves collider clearance.
+    #[must_use]
+    pub fn true_radius(&self) -> f32 {
+        self.radius * droplets::ballistic_sphere_true_radius_scale()
+    }
+}
+
+/// Extracted Marching Cubes surface paired with unexpanded ballistic spheres.
+#[derive(Debug, Clone, Default)]
+pub struct ExtractedFluidMesh {
+    pub mesh: FluidMesh,
+    pub ballistic_spheres: Vec<BallisticSphere>,
+}
+
+impl ExtractedFluidMesh {
+    pub fn total_vertex_count(&self) -> Option<usize> {
+        self.ballistic_spheres
+            .len()
+            .checked_mul(BALLISTIC_SPHERE_VERTICES)?
+            .checked_add(self.mesh.vertex_count())
+    }
+
+    pub fn total_triangle_count(&self) -> Option<usize> {
+        self.ballistic_spheres
+            .len()
+            .checked_mul(BALLISTIC_SPHERE_TRIANGLES)?
+            .checked_add(self.mesh.triangle_count())
+    }
+
+    pub fn into_expanded(mut self, transform: &DomainTransform) -> FluidResult<FluidMesh> {
+        append_ballistic_spheres(&mut self.mesh, &self.ballistic_spheres, transform)?;
+        Ok(self.mesh)
     }
 }
 
@@ -928,45 +990,184 @@ impl FluidMesh {
     }
 
     /// Area-weighted smooth normals from the (smoothed) triangle geometry.
-    fn recompute_normals(&mut self) {
-        let mut normals: Vec<[f32; 3]> = vec![[0.0; 3]; self.positions.len()];
-
-        for triangle in self.indices.as_chunks::<3>().0 {
-            let a = triangle[0] as usize;
-            let b = triangle[1] as usize;
-            let c = triangle[2] as usize;
-            let (Some(&pa), Some(&pb), Some(&pc)) = (
-                self.positions.get(a),
-                self.positions.get(b),
-                self.positions.get(c),
-            ) else {
-                continue;
-            };
-
-            let face = cross(sub(pb, pa), sub(pc, pa));
-            for corner in [a, b, c] {
-                if let Some(normal) = normals.get_mut(corner) {
-                    normal[0] += face[0];
-                    normal[1] += face[1];
-                    normal[2] += face[2];
-                }
-            }
-        }
-
-        for normal in &mut normals {
-            let length =
-                (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
-            if length > 1e-20 && length.is_finite() {
-                normal[0] /= length;
-                normal[1] /= length;
-                normal[2] /= length;
-            } else {
-                *normal = [0.0, 0.0, 1.0];
-            }
-        }
-
-        self.normals = normals;
+    pub fn recompute_normals(&mut self) {
+        self.normals =
+            compute_normals_with_fallback(&self.positions, &self.indices, [0.0, 0.0, 1.0])
+                .expect("mesh normal allocation");
     }
+
+    /// Recompute smooth normals using a domain-rotated fallback for isolated
+    /// or degenerate vertices.
+    pub fn recompute_normals_for_transform(&mut self, transform: &DomainTransform) {
+        let fallback = if transform.is_identity() {
+            [0.0, 0.0, 1.0]
+        } else {
+            transform.dir_local_to_world([0.0, 0.0, 1.0])
+        };
+        self.normals = compute_normals_with_fallback(&self.positions, &self.indices, fallback)
+            .expect("mesh normal allocation");
+    }
+
+    /// Reorder triangles and vertices for GPU vertex-cache and fetch locality.
+    ///
+    /// Returns the vertex remap from old to new slots (a full bijection over
+    /// `0..vertex_count`, including any unreferenced vertices), or `None` for
+    /// an empty mesh.
+    pub fn optimize_for_cache(&mut self) -> FluidResult<Option<Vec<u32>>> {
+        if self.positions.is_empty() || self.indices.is_empty() {
+            return Ok(None);
+        }
+        let n = self.positions.len();
+        let m = self.indices.len();
+        if !m.is_multiple_of(3)
+            || self.normals.len() != n
+            || self.velocities.len() != n
+            || u32::try_from(n).is_err()
+            || self.indices.iter().any(|&i| i as usize >= n)
+        {
+            return Err(FluidError::InvalidGeometry(
+                "mesh cache optimization requires valid parallel arrays and indices".into(),
+            ));
+        }
+        meshoptimizer::optimize_vertex_cache_in_place(&mut self.indices, m, n)
+            .map_err(|e| FluidError::InvalidGeometry(format!("vertex cache optimization: {e}")))?;
+        let mut remap = crate::codec::try_vec_repeat(!0u32, n, "vertex remap")?;
+        let mut next = meshoptimizer::optimize_vertex_fetch_remap(&mut remap, &self.indices, m, n)
+            .map_err(|e| FluidError::InvalidGeometry(format!("vertex fetch optimization: {e}")))?;
+        for slot in &mut remap {
+            if *slot == !0u32 {
+                *slot = u32::try_from(next)
+                    .map_err(|_| FluidError::InvalidGeometry("vertex remap exceeds u32".into()))?;
+                next += 1;
+            }
+        }
+        debug_assert_eq!(next, n);
+        let mut positions = crate::codec::try_vec_repeat([0.0; 3], n, "remapped mesh positions")?;
+        let mut normals = crate::codec::try_vec_repeat([0.0; 3], n, "remapped mesh normals")?;
+        let mut velocities = crate::codec::try_vec_repeat([0.0; 3], n, "remapped mesh velocities")?;
+        for (old, &new) in remap.iter().enumerate() {
+            let new = new as usize;
+            positions[new] = self.positions[old];
+            normals[new] = self.normals[old];
+            velocities[new] = self.velocities[old];
+        }
+        for index in &mut self.indices {
+            *index = remap[*index as usize];
+        }
+        self.positions = positions;
+        self.normals = normals;
+        self.velocities = velocities;
+        Ok(Some(remap))
+    }
+
+    /// Error-bounded absolute-position QEM simplification, compacting unused
+    /// vertices and rebuilding smooth normals.
+    pub fn simplify_absolute(&mut self, target_error: f32) -> FluidResult<()> {
+        if !target_error.is_finite() || target_error < 0.0 {
+            return Err(FluidError::InvalidConfig(
+                "mesh simplify target error must be finite and >= 0.0".into(),
+            ));
+        }
+        if target_error == 0.0 || self.is_empty() {
+            return Ok(());
+        }
+        let n = self.positions.len();
+        let m = self.indices.len();
+        if !m.is_multiple_of(3)
+            || self.velocities.len() != n
+            || self.indices.iter().any(|&i| i as usize >= n)
+        {
+            return Err(FluidError::InvalidGeometry(
+                "mesh simplification requires valid parallel arrays and indices".into(),
+            ));
+        }
+        let mut dst = crate::codec::try_vec_repeat(0u32, m, "simplified indices")?;
+        let new_m = meshoptimizer::simplify(
+            &mut dst,
+            &self.indices,
+            m,
+            self.positions.as_flattened(),
+            n,
+            size_of::<[f32; 3]>(),
+            0,
+            target_error,
+            meshoptimizer::SIMPLIFY_ERROR_ABSOLUTE,
+            None,
+        )
+        .map_err(|e| FluidError::InvalidGeometry(format!("mesh simplify failed: {e}")))?;
+        if new_m == m {
+            return Ok(());
+        }
+        dst.truncate(new_m);
+        if new_m == 0 {
+            self.positions.clear();
+            self.normals.clear();
+            self.velocities.clear();
+            self.indices.clear();
+            return Ok(());
+        }
+        let mut remap = crate::codec::try_vec_repeat(!0u32, n, "simplify remap")?;
+        let unique = meshoptimizer::optimize_vertex_fetch_remap(&mut remap, &dst, new_m, n)
+            .map_err(|e| FluidError::InvalidGeometry(format!("simplify vertex remap: {e}")))?;
+        let mut positions =
+            crate::codec::try_vec_repeat([0.0; 3], unique, "simplified mesh positions")?;
+        let mut velocities =
+            crate::codec::try_vec_repeat([0.0; 3], unique, "simplified mesh velocities")?;
+        for (old, &new) in remap.iter().enumerate() {
+            if new != !0u32 {
+                let new = new as usize;
+                positions[new] = self.positions[old];
+                velocities[new] = self.velocities[old];
+            }
+        }
+        for index in &mut dst {
+            *index = remap[*index as usize];
+        }
+        self.positions = positions;
+        self.velocities = velocities;
+        self.indices = dst;
+        self.recompute_normals();
+        Ok(())
+    }
+}
+
+/// Area-weighted smooth normals from the triangle geometry, with `fallback`
+/// assigned to vertices whose accumulated normal is zero or non-finite.
+pub fn compute_normals_with_fallback(
+    positions: &[[f32; 3]],
+    indices: &[u32],
+    fallback: [f32; 3],
+) -> FluidResult<Vec<[f32; 3]>> {
+    let mut normals = crate::codec::try_vec_repeat([0.0f32; 3], positions.len(), "mesh normals")?;
+    for triangle in indices.as_chunks::<3>().0 {
+        let a = triangle[0] as usize;
+        let b = triangle[1] as usize;
+        let c = triangle[2] as usize;
+        let (Some(&pa), Some(&pb), Some(&pc)) =
+            (positions.get(a), positions.get(b), positions.get(c))
+        else {
+            continue;
+        };
+        let face = cross(sub(pb, pa), sub(pc, pa));
+        for corner in [a, b, c] {
+            if let Some(normal) = normals.get_mut(corner) {
+                normal[0] += face[0];
+                normal[1] += face[1];
+                normal[2] += face[2];
+            }
+        }
+    }
+    for normal in &mut normals {
+        let length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+        if length > 1e-20 && length.is_finite() {
+            normal[0] /= length;
+            normal[1] /= length;
+            normal[2] /= length;
+        } else {
+            *normal = fallback;
+        }
+    }
+    Ok(normals)
 }
 
 /// Quantize a position onto the welding lattice.
@@ -1761,7 +1962,7 @@ impl GpuMesher {
         let mark_interior = field_pass("mark_interior");
         let splat_interior = field_pass("splat_interior");
         let compact_band = field_pass("compact_surface_band");
-        let closing = (config.liquid.v6 && config.meshing.sdf_smoothing_iters > 0)
+        let closing = (config.liquid.v6 && config.meshing.effective_closing_iters() > 0)
             .then(|| [field_pass("dilate_sdf"), field_pass("erode_sdf")]);
         let collect_drops = config.liquid.v6.then(|| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -1962,10 +2163,33 @@ impl GpuMesher {
         shapes: &[(&ColliderShape, ColliderPose)],
         canonical: bool,
     ) -> FluidResult<FluidMesh> {
+        self.extract_with_solids_parts(
+            particles_buf,
+            particle_count,
+            solids,
+            interior,
+            shapes,
+            canonical,
+        )?
+        .into_expanded(&DomainTransform::identity())
+    }
+
+    pub(crate) fn extract_with_solids_parts(
+        &mut self,
+        particles_buf: &wgpu::Buffer,
+        particle_count: u32,
+        solids: &wgpu::Buffer,
+        interior: Option<&wgpu::Buffer>,
+        shapes: &[(&ColliderShape, ColliderPose)],
+        canonical: bool,
+    ) -> FluidResult<ExtractedFluidMesh> {
         let started = Instant::now();
 
         if (particle_count == 0 && interior.is_none()) || !self.config.meshing.enabled {
-            return Ok(FluidMesh::default());
+            return Ok(ExtractedFluidMesh {
+                mesh: FluidMesh::default(),
+                ballistic_spheres: Vec::new(),
+            });
         }
 
         let particle_bytes = u64::from(particle_count) * PARTICLE_STRIDE;
@@ -2004,6 +2228,11 @@ impl GpuMesher {
             ));
         };
         let smooth_iters = self.config.meshing.sdf_smoothing_iters;
+        let closing_iters = if self.closing.is_some() {
+            self.config.meshing.effective_closing_iters()
+        } else {
+            0
+        };
         // An even iteration count leaves the final field in `sdf_a`, an odd one
         // in `sdf_b` (the classifier and the extractor read the same buffer).
         let mc_field = if smooth_iters.is_multiple_of(2) {
@@ -2072,8 +2301,8 @@ impl GpuMesher {
             pass.set_bind_group(0, &surface_groups.forward, &[]);
             pass.dispatch_workgroups(cell_groups.0, cell_groups.1, 1);
 
-            if smooth_iters > 0 {
-                let smoothing = if self.band[2] == 0 {
+            if smooth_iters > 0 || closing_iters > 0 {
+                let smoothing = if smooth_iters == 0 || self.band[2] == 0 {
                     cell_groups
                 } else {
                     self.check_workgroups_2d(
@@ -2081,16 +2310,13 @@ impl GpuMesher {
                         "curvature tiles",
                     )?
                 };
-                // The two unit-radius steps on each side of curvature
-                // flow preserve ping-pong parity and use the same field pair.
-                let morph = |pass: &mut wgpu::ComputePass<'_>,
-                             pipeline: &wgpu::ComputePipeline,
-                             reversed: bool| {
-                    pass.set_pipeline(pipeline);
-                    for reverse in [reversed, !reversed] {
+                let mut reversed = false;
+                if let Some([dilate, _]) = &self.closing {
+                    for _ in 0..closing_iters {
+                        pass.set_pipeline(dilate);
                         pass.set_bind_group(
                             0,
-                            if reverse {
+                            if reversed {
                                 &surface_groups.reverse
                             } else {
                                 &surface_groups.forward
@@ -2098,24 +2324,42 @@ impl GpuMesher {
                             &[],
                         );
                         pass.dispatch_workgroups(cell_groups.0, cell_groups.1, 1);
+                        reversed = !reversed;
                     }
-                };
-                if let Some([dilate, _]) = &self.closing {
-                    morph(&mut pass, dilate, false);
                 }
-                pass.set_pipeline(&self.smooth_pipeline);
-                for iteration in 0..smooth_iters {
-                    let group = if iteration.is_multiple_of(2) {
-                        &surface_groups.forward
-                    } else {
-                        &surface_groups.reverse
-                    };
-                    pass.set_bind_group(0, group, &[]);
-                    pass.dispatch_workgroups(smoothing.0, smoothing.1, 1);
+                if smooth_iters > 0 {
+                    for _ in 0..smooth_iters {
+                        pass.set_pipeline(&self.smooth_pipeline);
+                        pass.set_bind_group(
+                            0,
+                            if reversed {
+                                &surface_groups.reverse
+                            } else {
+                                &surface_groups.forward
+                            },
+                            &[],
+                        );
+                        pass.dispatch_workgroups(smoothing.0, smoothing.1, 1);
+                        reversed = !reversed;
+                    }
                 }
                 if let Some([_, erode]) = &self.closing {
-                    morph(&mut pass, erode, !smooth_iters.is_multiple_of(2));
+                    for _ in 0..closing_iters {
+                        pass.set_pipeline(erode);
+                        pass.set_bind_group(
+                            0,
+                            if reversed {
+                                &surface_groups.reverse
+                            } else {
+                                &surface_groups.forward
+                            },
+                            &[],
+                        );
+                        pass.dispatch_workgroups(cell_groups.0, cell_groups.1, 1);
+                        reversed = !reversed;
+                    }
                 }
+                debug_assert_eq!(reversed, !smooth_iters.is_multiple_of(2));
             }
 
             let field = if smooth_iters.is_multiple_of(2) {
@@ -2181,7 +2425,7 @@ impl GpuMesher {
         if extracted.overflow_flags & COUNTER_PAGE_OVERFLOW != 0 {
             if self.page_limit > 0 {
                 self.grow_pages(extracted.active_brick_count)?;
-                let mut retry = self.extract_with_solids(
+                let mut retry = self.extract_with_solids_parts(
                     particles_buf,
                     particle_count,
                     solids,
@@ -2189,7 +2433,7 @@ impl GpuMesher {
                     shapes,
                     canonical,
                 )?;
-                retry.extract_ms = started.elapsed().as_secs_f64() * 1000.;
+                retry.mesh.extract_ms = started.elapsed().as_secs_f64() * 1000.;
                 return Ok(retry);
             }
             return Err(FluidError::InvalidConfig(format!(
@@ -2208,10 +2452,13 @@ impl GpuMesher {
         let active_cells = extracted.active_cell_count.min(active_limit);
         let drop_count = u64::from(extracted.whitewater_count);
         if active_cells == 0 && drop_count == 0 {
-            return Ok(FluidMesh {
-                active_cells: 0,
-                extract_ms: started.elapsed().as_secs_f64() * 1000.0,
-                ..FluidMesh::default()
+            return Ok(ExtractedFluidMesh {
+                mesh: FluidMesh {
+                    active_cells: 0,
+                    extract_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    ..FluidMesh::default()
+                },
+                ballistic_spheres: Vec::new(),
             });
         }
 
@@ -2245,7 +2492,7 @@ impl GpuMesher {
             }
             self.out_vertices = output("full MC vertices", vertex_bytes);
             self.out_indices = output("full MC indices", self.max_triangles * 3 * INDEX_STRIDE);
-            let mut retry = self.extract_with_solids(
+            let mut retry = self.extract_with_solids_parts(
                 particles_buf,
                 particle_count,
                 solids,
@@ -2253,7 +2500,7 @@ impl GpuMesher {
                 shapes,
                 canonical,
             )?;
-            retry.extract_ms = started.elapsed().as_secs_f64() * 1000.;
+            retry.mesh.extract_ms = started.elapsed().as_secs_f64() * 1000.;
             return Ok(retry);
         }
 
@@ -2267,12 +2514,15 @@ impl GpuMesher {
             > self.out_vertices.size()
             || (vertex_overflow && drop_count != 0);
         if drop_count == 0 && (vertex_count == 0 || triangle_count == 0) {
-            return Ok(FluidMesh {
-                active_cells,
-                vertex_overflow,
-                triangle_overflow,
-                extract_ms: started.elapsed().as_secs_f64() * 1000.0,
-                ..FluidMesh::default()
+            return Ok(ExtractedFluidMesh {
+                mesh: FluidMesh {
+                    active_cells,
+                    vertex_overflow,
+                    triangle_overflow,
+                    extract_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    ..FluidMesh::default()
+                },
+                ballistic_spheres: Vec::new(),
             });
         }
 
@@ -2386,7 +2636,14 @@ impl GpuMesher {
         if self.config.liquid.v6 && !shapes.is_empty() {
             self.keep_pane_side(&mut mesh, support, shapes);
         }
-        droplets::append(
+        if self.config.meshing.simplify_error_voxels > 0.0
+            && !mesh.is_empty()
+            && !mesh.vertex_overflow
+            && !mesh.triangle_overflow
+        {
+            mesh.simplify_absolute(self.config.meshing.simplify_error_voxels * self.dx)?;
+        }
+        let ballistic_spheres = droplets::collect(
             &mut mesh,
             &drops,
             cap.max_vertices,
@@ -2394,7 +2651,10 @@ impl GpuMesher {
             shapes,
         )?;
         mesh.extract_ms = started.elapsed().as_secs_f64() * 1000.0;
-        Ok(mesh)
+        Ok(ExtractedFluidMesh {
+            mesh,
+            ballistic_spheres,
+        })
     }
 
     /// A subvoxel slab can be thinner than the final smoothing shift.
@@ -2745,7 +3005,7 @@ impl GpuMesher {
 
 #[cfg(test)]
 mod tests {
-    use super::FluidMesh;
+    use super::{DomainTransform, FluidError, FluidMesh, compute_normals_with_fallback};
 
     /// Two triangles of a planar patch, expressed as a Marching Cubes style
     /// triangle soup (one vertex per corner).
@@ -2918,5 +3178,167 @@ mod tests {
                 assert!((steps - steps.round()).abs() < 1e-4, "{position:?}");
             }
         }
+    }
+
+    fn grid_mesh(n: usize) -> FluidMesh {
+        let mut positions = Vec::with_capacity(n * n);
+        let mut velocities = Vec::with_capacity(n * n);
+        for y in 0..n {
+            for x in 0..n {
+                positions.push([x as f32, y as f32, 0.0]);
+                velocities.push([x as f32, y as f32, 1.0]);
+            }
+        }
+        let mut indices = Vec::new();
+        for y in 0..n - 1 {
+            for x in 0..n - 1 {
+                let i = (y * n + x) as u32;
+                let i_n = i + n as u32;
+                indices.extend([i, i + 1, i_n + 1, i, i_n + 1, i_n]);
+            }
+        }
+        let len = positions.len();
+        let normals = vec![[0.0, 0.0, 1.0]; len];
+        FluidMesh {
+            positions,
+            normals,
+            velocities,
+            indices,
+            ..FluidMesh::default()
+        }
+    }
+
+    #[test]
+    fn optimize_for_cache_is_a_bijection_and_preserves_unreferenced_vertices() {
+        let mut mesh = grid_mesh(3);
+        mesh.positions.push([9.0, 9.0, 9.0]);
+        mesh.normals.push([0.0, 1.0, 0.0]);
+        mesh.velocities.push([7.0, 8.0, 9.0]);
+        let n = mesh.positions.len();
+        let old_positions = mesh.positions.clone();
+        let old_normals = mesh.normals.clone();
+        let old_velocities = mesh.velocities.clone();
+        let old_triangles = mesh.triangle_count();
+
+        let remap = mesh.optimize_for_cache().unwrap().expect("non-empty remap");
+        assert_eq!(remap.len(), n);
+        let mut sorted = remap.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..n as u32).collect::<Vec<_>>());
+        for (old, &new) in remap.iter().enumerate() {
+            let new = new as usize;
+            assert_eq!(mesh.positions[new], old_positions[old]);
+            assert_eq!(mesh.normals[new], old_normals[old]);
+            assert_eq!(mesh.velocities[new], old_velocities[old]);
+        }
+        assert!(mesh.indices.len().is_multiple_of(3));
+        assert_eq!(mesh.triangle_count(), old_triangles);
+        assert!(mesh.indices.iter().all(|&i| (i as usize) < n));
+        let isolated = remap[n - 1] as usize;
+        assert_eq!(mesh.positions[isolated], [9.0, 9.0, 9.0]);
+    }
+
+    #[test]
+    fn optimize_for_cache_validates_mesh_and_empty() {
+        assert!(FluidMesh::default().optimize_for_cache().unwrap().is_none());
+        let cases: [fn(&mut FluidMesh); 3] = [
+            |mesh| {
+                mesh.normals.pop();
+            },
+            |mesh| {
+                mesh.velocities.pop();
+            },
+            |mesh| {
+                mesh.indices[0] = 99;
+            },
+        ];
+        for mutate in cases {
+            let mut mesh = grid_mesh(3);
+            mutate(&mut mesh);
+            let err = mesh.optimize_for_cache().unwrap_err();
+            assert!(matches!(err, FluidError::InvalidGeometry(_)));
+        }
+        let mut bad_len = grid_mesh(3);
+        bad_len.indices.push(0);
+        assert!(matches!(
+            bad_len.optimize_for_cache().unwrap_err(),
+            FluidError::InvalidGeometry(_)
+        ));
+    }
+
+    #[test]
+    fn simplify_absolute_reduces_and_compacts_a_grid() {
+        let mut mesh = grid_mesh(5);
+        let before = mesh.triangle_count();
+        let original_positions = mesh.positions.clone();
+        mesh.simplify_absolute(0.0).unwrap();
+        assert_eq!(mesh.triangle_count(), before);
+        assert_eq!(mesh.positions, original_positions);
+
+        mesh.simplify_absolute(0.01).unwrap();
+        assert!(mesh.triangle_count() < before);
+        assert!(mesh.triangle_count() > 0);
+        assert_eq!(mesh.velocities.len(), mesh.positions.len());
+        assert_eq!(mesh.normals.len(), mesh.positions.len());
+        assert!(mesh.indices.len().is_multiple_of(3));
+        assert!(
+            mesh.indices
+                .iter()
+                .all(|&i| (i as usize) < mesh.positions.len())
+        );
+        for (p, v) in mesh.positions.iter().zip(&mesh.velocities) {
+            assert_eq!(p[0], v[0]);
+            assert_eq!(p[1], v[1]);
+            assert_eq!(v[2], 1.0);
+        }
+
+        for bad in [-1.0_f32, f32::NAN, f32::INFINITY] {
+            assert!(matches!(
+                grid_mesh(3).simplify_absolute(bad).unwrap_err(),
+                FluidError::InvalidConfig(_)
+            ));
+        }
+        let mut bad_index = grid_mesh(2);
+        bad_index.indices[0] = 99;
+        assert!(matches!(
+            bad_index.simplify_absolute(0.1).unwrap_err(),
+            FluidError::InvalidGeometry(_)
+        ));
+    }
+
+    #[test]
+    fn recompute_normals_for_transform_uses_rotated_fallback() {
+        let mut mesh = FluidMesh {
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [5.0, 5.0, 5.0],
+            ],
+            velocities: vec![[0.0; 3]; 4],
+            indices: vec![0, 1, 2],
+            ..FluidMesh::default()
+        };
+        let transform =
+            DomainTransform::from_euler_xyz([0.0; 3], [0.0, std::f32::consts::FRAC_PI_2, 0.0])
+                .unwrap();
+        mesh.recompute_normals_for_transform(&transform);
+        assert_eq!(mesh.normals.len(), 4);
+        for normal in &mesh.normals[..3] {
+            assert!((normal[2] - 1.0).abs() < 1e-6);
+            assert!(normal[0].abs() < 1e-6 && normal[1].abs() < 1e-6);
+        }
+        let fallback = transform.dir_local_to_world([0.0, 0.0, 1.0]);
+        for (g, e) in mesh.normals[3].into_iter().zip(fallback) {
+            assert!((g - e).abs() < 1e-6);
+        }
+        assert!(mesh.normals[3][0].abs() > 0.9);
+
+        let computed =
+            compute_normals_with_fallback(&mesh.positions, &mesh.indices, [0.25, 0.5, 0.75])
+                .unwrap();
+        assert_eq!(computed.len(), 4);
+        assert_eq!(computed[3], [0.25, 0.5, 0.75]);
+        assert!((computed[0][2] - 1.0).abs() < 1e-6);
     }
 }

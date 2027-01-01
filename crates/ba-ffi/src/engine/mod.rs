@@ -1311,6 +1311,15 @@ impl EngineCtx<'_> {
             };
             Ok((snapshot, materials, exposed))
         })();
+        let merged = result.and_then(|(snapshot, engine_materials, exposed)| {
+            overlay::merge_overlay_snapshot(
+                self.overlay,
+                snapshot,
+                render_frame,
+                &engine_materials,
+                exposed,
+            )
+        });
         if let Some(checkpoint) = checkpoint {
             let restored = self.engine.restore(&checkpoint).map_err(shim_err);
             if let Some(prev) = prev_mat {
@@ -1318,14 +1327,7 @@ impl EngineCtx<'_> {
             }
             restored?;
         }
-        let (snapshot, engine_materials, exposed) = result?;
-        overlay::merge_overlay_snapshot(
-            self.overlay,
-            snapshot,
-            render_frame,
-            &engine_materials,
-            exposed,
-        )
+        merged
     }
 
     #[allow(clippy::too_many_arguments)]

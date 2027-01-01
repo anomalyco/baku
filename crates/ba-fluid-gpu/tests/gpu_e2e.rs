@@ -519,6 +519,7 @@ fn v2_watertight_zero_open_loops_and_volume_conservation_across_impact() {
             max_vertices: 500_000,
             max_triangles: 500_000,
             smooth_normals: true,
+            ..MeshingConfig::default()
         },
         ..DomainConfig::default()
     };

@@ -1094,6 +1094,33 @@ impl GasConfig {
     }
 }
 
+fn is_zero_f32(value: &f32) -> bool {
+    *value == 0.0
+}
+
+/// Compression mode for `BFLD` v2 and `BSAT` v2 fluid cache files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheCompression {
+    /// Visually lossless quantization (`surface_dx / 1024` positions, `f16`
+    /// velocities, per-column scaled `f16` scalars, parametric ballistic
+    /// spheres, `meshopt` index coding, and Zstandard).
+    #[default]
+    VisuallyLossless,
+    /// Bit-exact `f32` round-trip (SoA XOR-delta + byte-shuffle + Zstandard,
+    /// exact 28-byte ballistic spheres, `meshopt` indices with exact corner
+    /// rotation, and normal omission only when bit-exact).
+    Lossless,
+}
+
+impl CacheCompression {
+    /// Returns `true` when equal to [`CacheCompression::default`].
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::VisuallyLossless)
+    }
+}
+
 /// GPU surface meshing (Anisotropic PCA SDF + Narrow-Band Smoothing + Marching Cubes) config.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1111,8 +1138,18 @@ pub struct MeshingConfig {
     pub iso_level: f32,
     /// Narrow-band SDF smoothing passes on GPU (default 3).
     pub sdf_smoothing_iters: u32,
+    /// Morphological closing (dilate before, erode after) unit-radius steps
+    /// for v6 liquids. `None` preserves the default (2 steps when
+    /// `sdf_smoothing_iters > 0`, 0 otherwise). Set `Some(n)` to run closing
+    /// even when `sdf_smoothing_iters == 0`, or `Some(0)` to disable it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closing_iters: Option<u32>,
     /// Post-extraction Taubin volume-preserving mesh smoothing iterations (default 2).
     pub taubin_iters: u32,
+    /// Optional error-bounded QEM mesh simplification threshold in surface
+    /// voxels (`0.0` disables simplification).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub simplify_error_voxels: f32,
     /// Maximum output vertices allocated on GPU (prevents OOM / device loss).
     pub max_vertices: u32,
     /// Maximum output triangles allocated on GPU.
@@ -1131,7 +1168,9 @@ impl Default for MeshingConfig {
             particle_radius_voxels: 1.65,
             iso_level: 0.48,
             sdf_smoothing_iters: 3,
+            closing_iters: None,
             taubin_iters: 2,
+            simplify_error_voxels: 0.0,
             max_vertices: 3_000_000,
             max_triangles: 6_000_000,
             smooth_normals: true,
@@ -1140,6 +1179,17 @@ impl Default for MeshingConfig {
 }
 
 impl MeshingConfig {
+    /// Effective morphological closing step count (dilate passes before SDF
+    /// smoothing and matching erode passes after).
+    #[must_use]
+    pub const fn effective_closing_iters(&self) -> u32 {
+        match self.closing_iters {
+            Some(iters) => iters,
+            None if self.sdf_smoothing_iters > 0 => 2,
+            None => 0,
+        }
+    }
+
     pub fn validate(&self) -> FluidResult<()> {
         if !(1..=2).contains(&self.surface_scale) {
             return Err(FluidError::InvalidConfig(
@@ -1154,6 +1204,11 @@ impl MeshingConfig {
             6.0,
         )?;
         check_finite_range("meshing.iso_level", self.iso_level, 0.01, 10.0)?;
+        if !self.simplify_error_voxels.is_finite() || self.simplify_error_voxels < 0.0 {
+            return Err(FluidError::InvalidConfig(
+                "meshing.simplify_error_voxels must be finite and >= 0.0".into(),
+            ));
+        }
         if self.max_vertices == 0 {
             return Err(FluidError::InvalidConfig(
                 "meshing.max_vertices must be >= 1".into(),

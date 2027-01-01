@@ -210,6 +210,7 @@ pub const BA_LIQUID_FLAG_SPARSE_HOST_PAGING: u32 = 8u32
 pub const BA_LIQUID_FLAG_WINDOW_ENABLED: u32 = 16u32
 pub const BA_LIQUID_FLAG_WINDOW_OUTFLOW_ONLY: u32 = 32u32
 pub const BA_LIQUID_FLAG_NESTED_ENABLED: u32 = 64u32
+pub const BA_LIQUID_FLAG_HAS_CLOSING_ITERS: u32 = 128u32
 
 /// Moving simulation window keyframe mirroring BaWindowKey (16 bytes).
 @derive(Copy) @repr(C)
@@ -299,6 +300,7 @@ pub struct Fluid {
     pub sparse: Option<FluidSparse> = .None
     pub window: Option<FluidWindow> = .None
     pub nested: Option<FluidNested> = .None
+    pub closing_iters: Option<u32> = .None
 }
 @repr(C) pub struct BaJet {
     pub min: [f32; 3], pub max: [f32; 3], pub grid: [u32; 3], pub fps: f32
@@ -416,6 +418,9 @@ priv fn liquid_flags(j: Fluid) -> u32 {
         }
         .None => ()
     }
+    if j.closing_iters.is_some() {
+        flags = flags | BA_LIQUID_FLAG_HAS_CLOSING_ITERS
+    }
     flags
 }
 priv fn pack_liquid_options(j: Fluid) -> BaLiquidOptions {
@@ -431,6 +436,10 @@ priv fn pack_liquid_options(j: Fluid) -> BaLiquidOptions {
     let sp = match j.sparse { .Some { value: v } => v, .None => FluidSparse {} }
     let w = match j.window.clone() { .Some { value: v } => v, .None => FluidWindow {} }
     let nested = match j.nested.clone() { .Some { value: v } => v, .None => FluidNested {} }
+    let closing = match j.closing_iters {
+        .Some { value: c } => c,
+        .None => 0u32,
+    }
     BaLiquidOptions {
         abi_size: 92u32,
         version: 1u32,
@@ -447,7 +456,7 @@ priv fn pack_liquid_options(j: Fluid) -> BaLiquidOptions {
         nested_band_cells: nested.band_cells,
         nested_relax_rate: nested.relax_rate,
         nested_ppc: nested.particles_per_cell,
-        reserved: 0u32,
+        reserved: closing,
     }
 }
 pub fn Scene.liquid(s: Scene, j: Fluid) needs { Baku } fails { BaError } {
@@ -494,6 +503,7 @@ pub fn Scene.liquid(s: Scene, j: Fluid) needs { Baku } fails { BaError } {
     let use_ex = j.domain_origin[0] != 0.0 || j.domain_origin[1] != 0.0 || j.domain_origin[2] != 0.0
         || j.rotation.is_some() || j.rotation_quat.is_some() || j.boundaries.is_some()
         || j.sparse.is_some() || j.window.is_some() || j.nested.is_some()
+        || j.closing_iters.is_some()
     provide { std.mem.Arena } {
         let preset = cstr(j.look.preset)?
         let mat = material_id(s, j.material)?
