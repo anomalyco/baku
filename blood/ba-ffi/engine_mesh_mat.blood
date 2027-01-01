@@ -918,7 +918,7 @@ priv fn engine_mesh_mat_set_modifier_param_inner(mut st: SceneState, id: u32, mo
         BA_MOD_ARMATURE => {
             match param_name {
                 "use_deform_preserve_volume" | "preserve_volume" => {
-                    if value != 0.0f32 { flags = flags | 2u32 } else { flags = flags & 4294967293u32 }
+                    if value != 0.0f32 { flags = flags | 4u32 } else { flags = flags & 4294967291u32 }
                     known = true
                 },
                 "flags" => {

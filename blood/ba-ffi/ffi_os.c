@@ -51,7 +51,7 @@
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <crt_externs.h>
-#define BA_FOS_ENVIRON (_NSGetEnviron())
+#define BA_FOS_ENVIRON (*_NSGetEnviron())
 #else
 extern char **environ;
 #define BA_FOS_ENVIRON environ
