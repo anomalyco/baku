@@ -96,6 +96,7 @@ function Resolve-Blood([string] $Explicit, [string] $Pinned) {
     if (-not [string]::IsNullOrWhiteSpace($env:BLOOD)) { $candidates.Add($env:BLOOD) }
     if (-not [string]::IsNullOrWhiteSpace($env:BA_BLOOD_BIN)) { $candidates.Add($env:BA_BLOOD_BIN) }
     if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $candidates.Add([IO.Path]::Combine($env:USERPROFILE, '.local', 'share', "blood-$Pinned", 'bin', 'blood.exe'))
         $candidates.Add([IO.Path]::Combine($env:USERPROFILE, '.local', 'share', "blood-$Pinned", 'blood.exe'))
     }
     if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
@@ -107,8 +108,8 @@ function Resolve-Blood([string] $Explicit, [string] $Pinned) {
     $candidates.Add('/opt/blood/blood')
     $candidates.Add('/opt/blood/blood.exe')
     if (-not [string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) {
-        $candidates.Add([IO.Path]::Combine($env:RUNNER_TEMP, 'blood', 'blood.exe'))
         $candidates.Add([IO.Path]::Combine($env:RUNNER_TEMP, 'blood', 'bin', 'blood.exe'))
+        $candidates.Add([IO.Path]::Combine($env:RUNNER_TEMP, 'blood', 'blood.exe'))
     }
     foreach ($cand in $candidates) {
         $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($cand)

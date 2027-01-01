@@ -271,7 +271,7 @@ priv fn wait_row(s: GpuSettings, reason: str, position: u64, queued: u64, waited
 // ---------------------------------------------------------------------------
 
 pub fn settings(cfg: ba_protocol.BaConfig, state: ba_commands.state.SessionState, engine_gpu: bool) -> GpuSettings needs { std.sys.Env, std.sys.Fs } {
-    let root = ba_supervisor.resolve_runtime_root(state.runtime_fs)
+    let root = ba_supervisor.resolve_runtime_root(state.farm_runtime_root)
     let prefix = ba_supervisor.gpu_slot_prefix(cfg, root)
     let enabled = cfg.gpu_slots > 0u64 && (engine_gpu || cfg.gpu_slots_for_cpu_renders)
     let priority: i32 = if state.is_daemon { cfg.gpu_priority_of(state.session_id) } else { 0i32 }

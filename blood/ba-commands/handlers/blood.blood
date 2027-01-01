@@ -951,8 +951,8 @@ priv fn run_inner(
             .Err(_) => (),
         }
     }
-    let runtime_root: str = match ctx.state.runtime_fs {
-        .Some(r) => r.clone(),
+    let runtime_root: str = match ctx.state.farm_runtime_root {
+        .Some(r) => if !r.is_empty() { r.clone() } else { ctx.state.scratch_dir.clone() },
         .None => ctx.state.scratch_dir.clone(),
     }
     let _display = program_source_display(input.source)

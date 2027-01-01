@@ -44,7 +44,7 @@ pub fn ba_ffi_farm_hook_macos(ctx: u64, op: u32, in_ptr: u64, in_len: u64, write
     let _ = in_len
     let _ = write_out
     let _ = write_ctx
-    let has_gpu = provide { std.sys.SystemEnv, graphics.gpu_runtime.MetalSys } {
+    let has_gpu = (op == 1u32 || op == 2u32) && provide { std.sys.SystemEnv, graphics.gpu_runtime.MetalSys } {
         !ba_host.gpu_disabled_by_env() && graphics.gpu_runtime.is_metal_device_available()
     }
     if has_gpu {
@@ -65,7 +65,7 @@ pub fn ba_ffi_farm_hook_linux(ctx: u64, op: u32, in_ptr: u64, in_len: u64, write
     let _ = in_len
     let _ = write_out
     let _ = write_ctx
-    let has_gpu = provide { std.sys.SystemEnv, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost } {
+    let has_gpu = (op == 1u32 || op == 2u32) && provide { std.sys.SystemEnv, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost } {
         provide { graphics.gpu_runtime.VkSys } {
             ba_host.vulkan_hw_available()
         }
@@ -90,7 +90,7 @@ pub fn ba_ffi_farm_hook_windows(ctx: u64, op: u32, in_ptr: u64, in_len: u64, wri
     let _ = in_len
     let _ = write_out
     let _ = write_ctx
-    let has_gpu = provide { std.sys.SystemEnv, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost } {
+    let has_gpu = (op == 1u32 || op == 2u32) && provide { std.sys.SystemEnv, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost } {
         provide { graphics.gpu_runtime.VkSys } {
             ba_host.vulkan_hw_available()
         }

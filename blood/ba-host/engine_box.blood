@@ -752,6 +752,7 @@ pub fn eng_new(opts_bsl: [u8]) -> Result<(u64, Vec<u8>), str> needs { HostOs, ba
     ba_commands.handlers.gpu.mark_daemon_process(mut mut_state, true)
     ba_commands.handlers.gpu.set_reason(mut mut_state, gpu_reason.clone())
     ba_commands.handlers.session.set_runtime_fs(mut mut_state, runtime_fs.clone())
+    mut_state.farm_runtime_root = .Some(opts.runtime_root.clone())
 
     let cache_result = eb_configure_cache(mut mut_state, initial_cfg.clone(), opts.runtime_root.clone(), scratch_real.clone())
     let persistent_cache = cache_result.1

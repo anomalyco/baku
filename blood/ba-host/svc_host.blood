@@ -305,8 +305,7 @@ priv fn sh_call_job_cb(op: u32, data: [u8]) -> (i32, Vec<u8>) needs { HostOs } {
     if cb == 0u64 {
         return (-1i32, Vec.new<u8>())
     }
-    let tramp = HostOs.job_tramp_addr()
-    ba_host.call_hook(tramp, sh_hook_ctx(), op, data)
+    ba_host.call_hook(cb, sh_hook_ctx(), op, data)
 }
 
 priv fn sh_decode_job_view(mut r: sh_Reader) -> Result<ba_commands.svc.types.JobInfo, str> {
@@ -536,12 +535,14 @@ priv fn sh_job_is_cancelled() -> bool needs { HostOs } {
 }
 
 priv fn sh_emit_progress(p: ba_commands.svc.types.JobProgress) needs { HostOs, std.sys.Clock } {
-    let tramp = HostOs.progress_tramp_addr()
-    if tramp == 0u64 {
+    let cb_tls = HostOs.tls_get(ba_host.TLS_PROGRESS_CB)
+    let cb = if cb_tls != 0u64 { cb_tls } else { HostOs.atomic_get(ba_host.ATOMIC_ACTIVE_PROGRESS_CB) }
+    if cb == 0u64 {
         return
     }
     let prev_seq = HostOs.tls_get(ba_host.TLS_PROGRESS_SEQ)
     let seq = std.u64.wrapping_add(prev_seq, 1u64)
+    let _ = HostOs.tls_set(ba_host.TLS_PROGRESS_SEQ, seq)
     let wall = std.sys.Clock.wall()
     let ts_ms: u64 = if wall.ns > 0i64 {
         wall.ns.to_u64() / 1000000u64
@@ -573,7 +574,7 @@ priv fn sh_emit_progress(p: ba_commands.svc.types.JobProgress) needs { HostOs, s
     out.push_u32_le(p.total_frames.to_u32())
     let ctx_tls = HostOs.tls_get(ba_host.TLS_PROGRESS_CTX)
     let ctx = if ctx_tls != 0u64 { ctx_tls } else { HostOs.atomic_get(ba_host.ATOMIC_ACTIVE_PROGRESS_CTX) }
-    HostOs.call_progress(tramp, ctx, out.view_of())
+    HostOs.call_progress(cb, ctx, out.view_of())
 }
 
 // ---------------------------------------------------------------------------
@@ -1393,8 +1394,7 @@ priv fn sh_invoke_render(op: u32, data: [u8]) -> (i32, Vec<u8>) needs { HostOs }
     if cb == 0u64 {
         return (-1i32, Vec.new<u8>())
     }
-    let tramp = HostOs.render_tramp_addr()
-    ba_host.call_hook(tramp, sh_hook_ctx(), op, data)
+    ba_host.call_hook(cb, sh_hook_ctx(), op, data)
 }
 
 priv fn sh_failure(msg: str) -> ba_protocol.CommandError {

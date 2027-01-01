@@ -204,7 +204,7 @@ pub fn daemon_args_may_need_gpu(args: [str]) -> bool {
         return true
     }
     let first = args[0]
-    if first == "--help" || first == "-h" || first == "--farm-home" {
+    if first == "--help" || first == "-h" || is_farm_flag(first) {
         return false
     }
     true

@@ -954,7 +954,8 @@ static int ba_hos_mkdir_p(const uint8_t *path, size_t len, unsigned int mode) {
 
 static char **ba_hos_environ(void) {
 #if defined(__APPLE__)
-    return (char **)_NSGetEnviron();
+    char ***ep = _NSGetEnviron();
+    return ep ? *ep : NULL;
 #else
     extern char **environ;
     return environ;
