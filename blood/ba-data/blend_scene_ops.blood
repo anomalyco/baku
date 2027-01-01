@@ -24,6 +24,7 @@ priv const bsc_OP_CAMERA_FROM_VALUE: u32 = 0x0211u32
 priv const bsc_OP_LIGHT_FROM_VALUE: u32 = 0x0212u32
 priv const bsc_OP_WORLD_FROM_VALUE: u32 = 0x0213u32
 priv const bsc_OP_COLLECTION_FROM_VALUE: u32 = 0x0214u32
+priv const bsc_OP_LINKED_DROP: u32 = 0x0215u32
 priv const bsc_OP_MATERIALS: u32 = 0x0220u32
 priv const bsc_OP_NODE_TREES: u32 = 0x0221u32
 priv const bsc_OP_MATERIAL_FROM_VALUE: u32 = 0x0222u32
@@ -1460,6 +1461,12 @@ priv fn bsc_linked_put(move lf: ba_blend.LinkedFiles) -> u64 needs { DataOs } {
     return id
 }
 
+priv fn bsc_linked_drop(linked_id: u64) needs { DataOs } {
+    let root = st_root<ba_blend.LinkedFiles>(SLOT_BLEND_LINKED)
+    let _ = std.sync.Shared.with_mutex(root, { mut tbl => st_remove(mut tbl, linked_id) })
+    std.sync.Shared.release_mutex_with(move root) { move tbl => st_drop(move tbl) }
+}
+
 // ---------------------------------------------------------------------------
 // Opcode handlers
 // ---------------------------------------------------------------------------
@@ -1986,6 +1993,17 @@ priv fn bsc_op_linked_path(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 n
     return dos_ok(wfp, wctx, W.view_of(out))
 }
 
+priv fn bsc_op_linked_drop(input: [u8], aux: [u8], wfp: u64, wctx: u64) -> i32 needs { DataOs } {
+    let _ = aux
+    let r = R.new(input)
+    let linked_id = match r.u64() {
+        .Ok(v) => v,
+        .Err(e) => return dos_proto_err(wfp, wctx, e),
+    }
+    bsc_linked_drop(linked_id)
+    return dos_ok(wfp, wctx, [])
+}
+
 // ---------------------------------------------------------------------------
 // from_value and material/node-tree queries
 // ---------------------------------------------------------------------------
@@ -2354,6 +2372,9 @@ pub fn dispatch_blend_scene(op: u32, input: [u8], aux1: [u8], aux2: [u8], wfp: u
     }
     if op == bsc_OP_LINKED_PATH {
         return bsc_op_linked_path(input, aux1, wfp, wctx)
+    }
+    if op == bsc_OP_LINKED_DROP {
+        return bsc_op_linked_drop(input, aux1, wfp, wctx)
     }
     if op == bsc_OP_CAMERA_FROM_VALUE {
         return bsc_op_camera_from_value(input, aux1, wfp, wctx)

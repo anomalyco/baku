@@ -144,6 +144,17 @@ priv fn png_expected_len(w: u32, h: u32, depth: u8, color: u8, interlace: u8)
     let stride = channels * bps
     let w64 = w.to_u64()
     let h64 = h.to_u64()
+    let pixels = match png_checked_mul(w64, h64) {
+        .Some(v) => v
+        .None => { return .Err("oversized PNG raster") }
+    }
+    let bytes = match png_checked_mul(pixels, stride) {
+        .Some(v) => v
+        .None => { return .Err("oversized PNG raster") }
+    }
+    if bytes > 9223372036854775807u64 {
+        return .Err("oversized PNG raster")
+    }
     if interlace == 0u8 {
         return png_pass_len(w64, h64, stride, 0u64, 0u64, 1u64, 1u64)
     }
@@ -210,6 +221,475 @@ priv fn png_inflate_idat(idat: [u8], expected: u64) -> Result<Vec<u8>, str> {
         return .Err("wrong PNG scanline count")
     }
     .Ok(raw)
+}
+
+// ---------------------------------- PNG bounded zlib validation ----------------------------------
+
+priv struct png_ZBits {
+    data: [u8]
+    pos: u64
+    buf: u32
+    nbits: u32
+}
+
+priv struct png_ZOut {
+    ring: Vec<u8>
+    wpos: u64
+    written: u64
+    s1: u64
+    s2: u64
+    amod: u64
+    expected: u64
+}
+
+priv struct png_ZTree {
+    count: Vec<u32>
+    first_code: Vec<u32>
+    first_sym: Vec<u32>
+    syms: Vec<u16>
+    fast: Vec<i32>
+    empty: bool
+}
+
+priv fn png_z_empty_tree() -> png_ZTree {
+    png_ZTree {
+        count: Vec.filled<u32>(16u64, 0u32)
+        first_code: Vec.filled<u32>(16u64, 0u32)
+        first_sym: Vec.filled<u32>(16u64, 0u32)
+        syms: Vec.new<u16>()
+        fast: Vec.filled<i32>(512u64, -1i32)
+        empty: true
+    }
+}
+
+priv fn png_z_fill(mut b: png_ZBits) {
+    while b.nbits <= 24u32 && b.pos < b.data.len() {
+        b.buf = b.buf | (b.data[b.pos].to_u32() << b.nbits)
+        b.pos = b.pos + 1u64
+        b.nbits = b.nbits + 8u32
+    }
+}
+
+priv fn png_z_bits(mut b: png_ZBits, n: u32) -> Result<u32, str> {
+    png_z_fill(mut b)
+    if b.nbits < n {
+        return .Err("incomplete PNG zlib stream")
+    }
+    let mask: u32 = if n == 0u32 { 0u32 } else { (1u32 << n) - 1u32 }
+    let v = b.buf & mask
+    b.buf = b.buf >> n
+    b.nbits = b.nbits - n
+    .Ok(v)
+}
+
+priv fn png_z_build(lens: [u8], allow_empty: bool) -> Result<png_ZTree, str> {
+    let n = lens.len()
+    let count = Vec.filled<u32>(16u64, 0u32)
+    let total: u32 = 0u32
+    let max_len: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let l = lens[i].to_u32()
+        if l > 15u32 {
+            return .Err("bad PNG zlib stream")
+        }
+        if l > 0u32 {
+            count[l.to_u64()] = count[l.to_u64()] + 1u32
+            total = total + 1u32
+            if l > max_len {
+                max_len = l
+            }
+        }
+        i = i + 1u64
+    }
+    if total == 0u32 {
+        if allow_empty {
+            return .Ok(png_z_empty_tree())
+        }
+        return .Err("bad PNG zlib stream")
+    }
+    let left: i64 = 1i64
+    let l: u64 = 1u64
+    while l <= 15u64 {
+        left = left * 2i64 - count[l].to_i64()
+        if left < 0i64 {
+            return .Err("bad PNG zlib stream")
+        }
+        l = l + 1u64
+    }
+    if left > 0i64 && !(total == 1u32 && max_len == 1u32) {
+        return .Err("bad PNG zlib stream")
+    }
+    let first_code = Vec.filled<u32>(16u64, 0u32)
+    let first_sym = Vec.filled<u32>(16u64, 0u32)
+    let code: u32 = 0u32
+    let idx: u32 = 0u32
+    let l: u64 = 1u64
+    while l <= 15u64 {
+        code = (code + count[l - 1u64]) << 1u32
+        first_code[l] = code
+        first_sym[l] = idx
+        idx = idx + count[l]
+        l = l + 1u64
+    }
+    let syms = Vec.with_capacity<u16>(total.to_u64())
+    let l: u64 = 1u64
+    while l <= 15u64 {
+        let i2: u64 = 0u64
+        while i2 < n {
+            if lens[i2].to_u32() == l.to_u32() {
+                syms.push(i2.to_u16())
+            }
+            i2 = i2 + 1u64
+        }
+        l = l + 1u64
+    }
+    let fast = Vec.filled<i32>(512u64, -1i32)
+    let l: u64 = 1u64
+    while l <= 9u64 {
+        let cnt = count[l]
+        let k: u32 = 0u32
+        while k < cnt {
+            let c = first_code[l] + k
+            let rev: u32 = 0u32
+            let j: u32 = 0u32
+            while j < l.to_u32() {
+                rev = (rev << 1u32) | ((c >> j) & 1u32)
+                j = j + 1u32
+            }
+            let s = syms[(first_sym[l] + k).to_u64()]
+            let entry = (s.to_i32() << 4i32) | l.to_i32()
+            let pos = rev
+            let step = 1u32 << l.to_u32()
+            while pos < 512u32 {
+                fast[pos.to_u64()] = entry
+                pos = pos + step
+            }
+            k = k + 1u32
+        }
+        l = l + 1u64
+    }
+    .Ok(png_ZTree {
+        count: count
+        first_code: first_code
+        first_sym: first_sym
+        syms: syms
+        fast: fast
+        empty: false
+    })
+}
+
+priv fn png_z_decode(mut b: png_ZBits, tbl: png_ZTree) -> Result<u32, str> {
+    if tbl.empty {
+        return .Err("bad PNG zlib stream")
+    }
+    if b.nbits >= 9u32 {
+        let idx = b.buf & 511u32
+        let entry = tbl.fast[idx.to_u64()]
+        if entry >= 0i32 {
+            let e = entry.to_u32()
+            let len = e & 15u32
+            b.buf = b.buf >> len
+            b.nbits = b.nbits - len
+            return .Ok(e >> 4u32)
+        }
+    }
+    let code: u32 = 0u32
+    let l: u32 = 1u32
+    while l <= 15u32 {
+        let bit = png_z_bits(mut b, 1u32)?
+        code = (code << 1u32) | bit
+        let cnt = tbl.count[l.to_u64()]
+        if cnt > 0u32 {
+            let first = tbl.first_code[l.to_u64()]
+            if code >= first && code - first < cnt {
+                let idx = tbl.first_sym[l.to_u64()] + (code - first)
+                return .Ok(tbl.syms[idx.to_u64()].to_u32())
+            }
+        }
+        l = l + 1u32
+    }
+    .Err("bad PNG zlib stream")
+}
+
+priv fn png_z_emit(mut o: png_ZOut, ch: u8) -> Result<(), str> {
+    if o.written >= o.expected {
+        return .Err("oversized PNG image data")
+    }
+    o.ring[o.wpos] = ch
+    o.wpos = (o.wpos + 1u64) & 32767u64
+    o.written = o.written + 1u64
+    o.s1 = o.s1 + ch.to_u64()
+    o.s2 = o.s2 + o.s1
+    o.amod = o.amod + 1u64
+    if o.amod >= 5552u64 {
+        o.s1 = o.s1 % 65521u64
+        o.s2 = o.s2 % 65521u64
+        o.amod = 0u64
+    }
+    .Ok(())
+}
+
+priv fn png_z_copy(mut o: png_ZOut, dist: u64, len: u64) -> Result<(), str> {
+    if o.written > o.expected || len > o.expected - o.written {
+        return .Err("oversized PNG image data")
+    }
+    let i: u64 = 0u64
+    while i < len {
+        let src = (o.wpos + 32768u64 - dist) & 32767u64
+        let ch = o.ring[src]
+        o.ring[o.wpos] = ch
+        o.wpos = (o.wpos + 1u64) & 32767u64
+        o.written = o.written + 1u64
+        o.s1 = o.s1 + ch.to_u64()
+        o.s2 = o.s2 + o.s1
+        o.amod = o.amod + 1u64
+        if o.amod >= 5552u64 {
+            o.s1 = o.s1 % 65521u64
+            o.s2 = o.s2 % 65521u64
+            o.amod = 0u64
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+priv fn png_z_inflate_block(mut b: png_ZBits, mut out: png_ZOut, lit_tree: png_ZTree,
+    dist_tree: png_ZTree, window_size: u64) -> Result<(), str>
+{
+    let lbase: [u32; 29] = [
+        3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 13u32,
+        15u32, 17u32, 19u32, 23u32, 27u32, 31u32, 35u32, 43u32, 51u32, 59u32,
+        67u32, 83u32, 99u32, 115u32, 131u32, 163u32, 195u32, 227u32, 258u32
+    ]
+    let lextra: [u32; 29] = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 1u32, 1u32,
+        1u32, 1u32, 2u32, 2u32, 2u32, 2u32, 3u32, 3u32, 3u32, 3u32,
+        4u32, 4u32, 4u32, 4u32, 5u32, 5u32, 5u32, 5u32, 0u32
+    ]
+    let dbase: [u32; 30] = [
+        1u32, 2u32, 3u32, 4u32, 5u32, 7u32, 9u32, 13u32, 17u32, 25u32,
+        33u32, 49u32, 65u32, 97u32, 129u32, 193u32, 257u32, 385u32, 513u32, 769u32,
+        1025u32, 1537u32, 2049u32, 3073u32, 4097u32, 6145u32, 8193u32, 12289u32,
+        16385u32, 24577u32
+    ]
+    let dextra: [u32; 30] = [
+        0u32, 0u32, 0u32, 0u32, 1u32, 1u32, 2u32, 2u32, 3u32, 3u32,
+        4u32, 4u32, 5u32, 5u32, 6u32, 6u32, 7u32, 7u32, 8u32, 8u32,
+        9u32, 9u32, 10u32, 10u32, 11u32, 11u32, 12u32, 12u32, 13u32, 13u32
+    ]
+    let done = false
+    while !done {
+        let sym = png_z_decode(mut b, lit_tree)?
+        if sym < 256u32 {
+            png_z_emit(mut out, sym.to_u8())?
+        } else if sym == 256u32 {
+            done = true
+        } else {
+            if sym > 285u32 {
+                return .Err("bad PNG zlib stream")
+            }
+            let li = (sym - 257u32).to_u64()
+            let lb = lbase[li].to_u64()
+            let lex = lextra[li]
+            let lexv: u64 = if lex == 0u32 {
+                0u64
+            } else {
+                png_z_bits(mut b, lex)?.to_u64()
+            }
+            let length = lb + lexv
+            let dsym = png_z_decode(mut b, dist_tree)?
+            if dsym > 29u32 {
+                return .Err("bad PNG zlib stream")
+            }
+            let di = dsym.to_u64()
+            let db = dbase[di].to_u64()
+            let dex = dextra[di]
+            let dexv: u64 = if dex == 0u32 {
+                0u64
+            } else {
+                png_z_bits(mut b, dex)?.to_u64()
+            }
+            let dist = db + dexv
+            if dist == 0u64 || dist > window_size || dist > out.written {
+                return .Err("bad PNG zlib stream")
+            }
+            png_z_copy(mut out, dist, length)?
+        }
+    }
+    .Ok(())
+}
+
+priv fn png_verify_zlib_stream(idat: [u8], expected: u64) -> Result<(), str> {
+    if idat.len() < 2u64 {
+        return .Err("incomplete PNG zlib stream")
+    }
+    let cmf = idat[0u64]
+    let flg = idat[1u64]
+    let cm = cmf & 15u8
+    let cinfo = cmf >> 4u8
+    if cm != 8u8 || cinfo > 7u8 {
+        return .Err("bad PNG zlib stream")
+    }
+    let window_size = 1u64 << (cinfo.to_u64() + 8u64)
+    if ((cmf.to_u32() * 256u32 + flg.to_u32()) % 31u32) != 0u32 {
+        return .Err("bad PNG zlib stream")
+    }
+    if (flg & 32u8) != 0u8 {
+        return .Err("bad PNG zlib stream")
+    }
+    let b = png_ZBits { data: idat, pos: 2u64, buf: 0u32, nbits: 0u32 }
+    let out = png_ZOut {
+        ring: Vec.filled<u8>(32768u64, 0u8)
+        wpos: 0u64
+        written: 0u64
+        s1: 1u64
+        s2: 0u64
+        amod: 0u64
+        expected: expected
+    }
+    let cl_order: [u8; 19] = [
+        16u8, 17u8, 18u8, 0u8, 8u8, 7u8, 9u8, 6u8, 10u8, 5u8,
+        11u8, 4u8, 12u8, 3u8, 13u8, 2u8, 14u8, 1u8, 15u8
+    ]
+    let bfinal = false
+    while !bfinal {
+        bfinal = png_z_bits(mut b, 1u32)? == 1u32
+        let btype = png_z_bits(mut b, 2u32)?
+        if btype == 0u32 {
+            let drop = b.nbits & 7u32
+            if drop > 0u32 {
+                let _ = png_z_bits(mut b, drop)?
+            }
+            let len = png_z_bits(mut b, 16u32)?
+            let nlen = png_z_bits(mut b, 16u32)?
+            if (len ^ nlen) != 0xffffu32 {
+                return .Err("bad PNG zlib stream")
+            }
+            let len64 = len.to_u64()
+            let avail = (b.data.len() - b.pos) + (b.nbits / 8u32).to_u64()
+            if len64 > avail {
+                return .Err("incomplete PNG zlib stream")
+            }
+            if out.written > out.expected || len64 > out.expected - out.written {
+                return .Err("oversized PNG image data")
+            }
+            let k: u64 = 0u64
+            while k < len64 {
+                let ch = png_z_bits(mut b, 8u32)?.to_u8()
+                png_z_emit(mut out, ch)?
+                k = k + 1u64
+            }
+        } else if btype == 1u32 {
+            let ll = Vec.filled<u8>(288u64, 8u8)
+            let i: u64 = 0u64
+            while i < 288u64 {
+                let v: u8 = if i <= 143u64 {
+                    8u8
+                } else if i <= 255u64 {
+                    9u8
+                } else if i <= 279u64 {
+                    7u8
+                } else {
+                    8u8
+                }
+                ll[i] = v
+                i = i + 1u64
+            }
+            let dl = Vec.filled<u8>(32u64, 5u8)
+            let lit_tree = png_z_build(ll.view_of(), false)?
+            let dist_tree = png_z_build(dl.view_of(), false)?
+            png_z_inflate_block(mut b, mut out, lit_tree, dist_tree, window_size)?
+        } else if btype == 2u32 {
+            let hlit = png_z_bits(mut b, 5u32)? + 257u32
+            let hdist = png_z_bits(mut b, 5u32)? + 1u32
+            let hclen = png_z_bits(mut b, 4u32)? + 4u32
+            if hlit > 286u32 || hdist > 30u32 {
+                return .Err("bad PNG zlib stream")
+            }
+            let cl_lens = Vec.filled<u8>(19u64, 0u8)
+            let ci: u32 = 0u32
+            while ci < hclen {
+                let lv = png_z_bits(mut b, 3u32)?
+                let sym = cl_order[ci.to_u64()]
+                cl_lens[sym.to_u64()] = lv.to_u8()
+                ci = ci + 1u32
+            }
+            let cl_tree = png_z_build(cl_lens.view_of(), false)?
+            let total_lens = hlit + hdist
+            let lens = Vec.filled<u8>(total_lens.to_u64(), 0u8)
+            let li: u32 = 0u32
+            while li < total_lens {
+                let sym = png_z_decode(mut b, cl_tree)?
+                if sym < 16u32 {
+                    lens[li.to_u64()] = sym.to_u8()
+                    li = li + 1u32
+                } else if sym == 16u32 {
+                    if li == 0u32 {
+                        return .Err("bad PNG zlib stream")
+                    }
+                    let prev = lens[(li - 1u32).to_u64()]
+                    let extra = png_z_bits(mut b, 2u32)? + 3u32
+                    if extra > total_lens - li {
+                        return .Err("bad PNG zlib stream")
+                    }
+                    let k: u32 = 0u32
+                    while k < extra {
+                        lens[(li + k).to_u64()] = prev
+                        k = k + 1u32
+                    }
+                    li = li + extra
+                } else if sym == 17u32 {
+                    let extra = png_z_bits(mut b, 3u32)? + 3u32
+                    if extra > total_lens - li {
+                        return .Err("bad PNG zlib stream")
+                    }
+                    li = li + extra
+                } else if sym == 18u32 {
+                    let extra = png_z_bits(mut b, 7u32)? + 11u32
+                    if extra > total_lens - li {
+                        return .Err("bad PNG zlib stream")
+                    }
+                    li = li + extra
+                } else {
+                    return .Err("bad PNG zlib stream")
+                }
+            }
+            if lens[256u64] == 0u8 {
+                return .Err("bad PNG zlib stream")
+            }
+            let lview = lens.view_of()
+            let hlit64 = hlit.to_u64()
+            let total64 = total_lens.to_u64()
+            let lit_tree = png_z_build(lview[0u64..hlit64], false)?
+            let dist_tree = png_z_build(lview[hlit64..total64], true)?
+            png_z_inflate_block(mut b, mut out, lit_tree, dist_tree, window_size)?
+        } else {
+            return .Err("bad PNG zlib stream")
+        }
+    }
+    let drop = b.nbits & 7u32
+    if drop > 0u32 {
+        let _ = png_z_bits(mut b, drop)?
+    }
+    let consumed_body = b.pos - (b.nbits / 8u32).to_u64()
+    if consumed_body > idat.len() || idat.len() - consumed_body < 4u64 {
+        return .Err("incomplete PNG zlib stream")
+    }
+    let stored = png_read_u32_be(idat, consumed_body)
+    let s1 = out.s1 % 65521u64
+    let s2 = out.s2 % 65521u64
+    let computed = (s2.to_u32() << 16u32) | s1.to_u32()
+    if stored != computed {
+        return .Err("bad PNG zlib stream")
+    }
+    if idat.len() - consumed_body > 4u64 {
+        return .Err("trailing PNG image data")
+    }
+    if out.written != out.expected {
+        return .Err("wrong PNG scanline count")
+    }
+    .Ok(())
 }
 
 // ---------------------------------- PNG unfiltering ----------------------------------
@@ -416,6 +896,9 @@ priv fn png_unfilter_all(raw: [u8], width: u32, height: u32, depth: u8, color: u
         .Some(v) => v
         .None => { return .Err("oversized PNG raster") }
     }
+    if total > 9223372036854775807u64 {
+        return .Err("oversized PNG raster")
+    }
     let full = Vec.filled<u8>(total, 0u8)
     let pos: u64 = 0u64
     if interlace == 0u8 {
@@ -480,9 +963,12 @@ pub fn png_check_png(data: [u8], size: [u32; 2], decode: bool, mut color: Vec<u8
             after_data = true
         }
         if png_kind_eq(kind, 73u8, 72u8, 68u8, 82u8) {
+            if n != 13u64 {
+                return .Err("expected PNG dimensions ${size[0]}x${size[1]}")
+            }
             let w_ok = png_read_u32_be(data, pos + 8u64) == size[0]
             let h_ok = png_read_u32_be(data, pos + 12u64) == size[1]
-            if n != 13u64 || !w_ok || !h_ok {
+            if !w_ok || !h_ok {
                 return .Err("expected PNG dimensions ${size[0]}x${size[1]}")
             }
             if ihdr_seen {
@@ -506,7 +992,7 @@ pub fn png_check_png(data: [u8], size: [u32; 2], decode: bool, mut color: Vec<u8
             filt = fm
             interlace = im
             expected = exp
-            retain = decode && d == 8u8 && im == 0u8 && (c == 2u8 || c == 6u8)
+            retain = decode && d == 8u8 && im == 0u8 && (c == 2u8 || c == 6u8) && exp <= 67108864u64
             // ch only validates the color code above.
             if ch == 0u64 {
                 return .Err("unsupported PNG color")
@@ -529,8 +1015,9 @@ pub fn png_check_png(data: [u8], size: [u32; 2], decode: bool, mut color: Vec<u8
             if !ihdr_seen {
                 return .Err("missing PNG header")
             }
-            let raw = png_inflate_idat(idat.view_of(), expected)?
-            if retain && !after_data && !has_trns && comp == 0u8 && filt == 0u8 && ihdr_first {
+            let use_fast = retain && !after_data && !has_trns && comp == 0u8 && filt == 0u8 && ihdr_first
+            if use_fast {
+                let raw = png_inflate_idat(idat.view_of(), expected)?
                 let ch: u64 = if header_color == 2u8 { 3u64 } else { 4u64 }
                 match png_unfilter_fast(raw.view_of(), size[0], size[1], ch) {
                     .Some(pix) => {
@@ -546,6 +1033,7 @@ pub fn png_check_png(data: [u8], size: [u32; 2], decode: bool, mut color: Vec<u8
                     .None => { return .Ok(.None) }
                 }
             }
+            png_verify_zlib_stream(idat.view_of(), expected)?
             return .Ok(.None)
         } else if png_kind_eq(kind, 116u8, 82u8, 78u8, 83u8) {
             has_trns = true
@@ -702,6 +1190,9 @@ pub fn png_decode_image(data: [u8], size: [u32; 2]) -> Result<PngImage, str> {
     }, bps) {
         .Some(v) => v
         .None => { return .Err("oversized PNG raster") }
+    }
+    if out_len > 9223372036854775807u64 {
+        return .Err("oversized PNG raster")
     }
     let out = Vec.with_capacity<u8>(out_len)
     let in_pixel = channels * bps

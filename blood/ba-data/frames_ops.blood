@@ -693,8 +693,6 @@ priv fn df_pinned_resolve(root_path: str, proof: ba_frames.Frozen, frames: [i32]
         restored.push(f)
         if rejected {
             report.rejected = report.rejected + 1u64
-        } else {
-            report.hit_verified = report.hit_verified + 1u64
         }
     }
     report.rendered = restored.len()
@@ -706,6 +704,34 @@ priv fn df_pinned_resolve(root_path: str, proof: ba_frames.Frozen, frames: [i32]
     }
     let manifest = ba_frames.Manifest { frozen: df_frozen_clone(proof), frames: receipts }
     .Ok((manifest, report))
+}
+
+priv fn df_versions_verify(cell: std.sync.Shared<std.sync.Mutex<ba_frames.Versions>>,
+    path: str, expected: str, cb_fp: u64, cb_ctx: u64) -> Result<(), str>
+    needs { DataOs, ba_frames.FramesOs }
+{
+    let attempt: u64 = 0u64
+    while attempt < 4u64 {
+        attempt = attempt + 1u64
+        let before = match ba_frames.Versions.token(path.clone(), expected.clone()) {
+            .Some(tok) => tok
+            .None => { return df_cb_check(cb_fp, cb_ctx) }
+        }
+        let known = std.sync.Shared.with_mutex(cell, { v => ba_frames.Versions.has_previous_token(v, before.clone()) })
+        if !known {
+            df_cb_check(cb_fp, cb_ctx)?
+            let same = match ba_frames.Versions.token(path.clone(), expected.clone()) {
+                .Some(after) => after == before
+                .None => false
+            }
+            if !same {
+                continue
+            }
+        }
+        std.sync.Shared.with_mutex(cell, { mut v => ba_frames.Versions.record_checked(mut v, before.clone()) })
+        return .Ok(())
+    }
+    .Err("changed during verification: ${path}")
 }
 
 // -----------------------------------------------------------------------------
@@ -975,7 +1001,7 @@ priv fn df_run(op: u32, input: [u8]) -> Result<Vec<u8>, str> needs { std.sys.Fs,
         let cb_fp = rd.u64()?
         let cb_ctx = rd.u64()?
         let .Some(cell) = df_versions_cell(handle) else { return .Err("unknown frame versions handle") }
-        let res = std.sync.Shared.with_mutex(cell, { mut v => ba_frames.Versions.verify(mut v, path.clone(), expected.clone(), { => df_cb_check(cb_fp, cb_ctx) }) })
+        let res = df_versions_verify(cell, path, expected, cb_fp, cb_ctx)
         std.sync.Shared.release_mutex(cell)
         let _ = res?
         return .Ok(df_empty())

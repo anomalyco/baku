@@ -407,6 +407,10 @@ pub struct LibraryRequest {
     pub resolved_path: str,
     /// Depth the loaded file will have (declaring depth + 1).
     pub depth: u64,
+    /// Old address of the declaring Library block.
+    pub library_old: u64 = 0u64,
+    /// Flags of the declaring Library block.
+    pub flag: u16 = 0u16,
 }
 
 /// Bounds and root path for recursive resolution.
@@ -1036,6 +1040,8 @@ priv fn lnk_resolve_library(
             raw_path: raw_path,
             resolved_path: resolved_path.clone(),
             depth: child_depth,
+            library_old: library.old,
+            flag: library.flag,
         }
         let result = load(request)
         let loaded_opt: Option<Vec<u8>> = match result {
@@ -1108,7 +1114,20 @@ priv fn lnk_resolve_inner(blend: Blend, options: ResolveOptions, load: (LibraryR
     } else {
         root_path.clone()
     }
-    let root_bytes: [u8] = blend.bytes
+    let materialize_root = anonymous && (Blend.has_overlay(blend) || Blend.is_structural(blend))
+    let root_raw: Vec<u8> = if materialize_root {
+        match Blend.to_raw_bytes(blend) {
+            .Ok(raw) => raw,
+            .Err(source) => return .Err(LinkedError.Blend { path: base.clone(), source: source }),
+        }
+    } else {
+        Vec.new<u8>()
+    }
+    let root_bytes: [u8] = if materialize_root {
+        root_raw.view_of()
+    } else {
+        blend.bytes
+    }
     let pending: Vec<lnk_frame> = []
     pending.push(lnk_frame {
         file_id: 0u64,

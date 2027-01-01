@@ -2344,6 +2344,26 @@ priv fn ds_op_graph_principled(input: [u8]) -> Result<Vec<u8>, ba_scene_graph.Bs
     .Ok(W.into_vec(move w))
 }
 
+priv fn ds_probe_attr(fp: u64, ctx: u64, aname: str) -> Option<[f32; 4]> needs { DataOs } {
+    let (rc, out) = dos_call_rust(fp, ctx, 2u32, std.bytes.of_str(aname))
+    if rc == 0i32 && out.len() == 16u64 {
+        let a0 = std.f32.from_bits(std.bytes.load_u32_le(out, 0u64))
+        let a1 = std.f32.from_bits(std.bytes.load_u32_le(out, 4u64))
+        let a2 = std.f32.from_bits(std.bytes.load_u32_le(out, 8u64))
+        let a3 = std.f32.from_bits(std.bytes.load_u32_le(out, 12u64))
+        return .Some([a0, a1, a2, a3])
+    }
+    .None
+}
+
+priv fn ds_probe_ramp(fp: u64, ctx: u64, hash: [u8; 32]) -> Option<Vec<u8>> needs { DataOs } {
+    let (rc, out) = dos_call_rust(fp, ctx, 3u32, hash)
+    if rc == 0i32 {
+        return .Some(move out)
+    }
+    .None
+}
+
 priv fn ds_op_probe(input: [u8]) -> Result<Vec<u8>, ba_scene_graph.BsgError> needs { DataOs } {
     let r = R.new(input)
     let g = ds_r_graph(mut r)?
@@ -2363,60 +2383,10 @@ priv fn ds_op_probe(input: [u8]) -> Result<Vec<u8>, ba_scene_graph.BsgError> nee
     let qkind = r.ds_u8()?
     let node = r.ds_u32()?
     let name = r.ds_str()?
-    let attrs = Map.new<str, [f32; 4]>()
-    let ni: u64 = 0u64
-    while ni < g.nodes.len() {
-        if g.nodes[ni].1.ty == "attribute" {
-            let pname: str = match g.nodes[ni].1.params.lookup("attribute") {
-                .Some(v) => match v {
-                    .Str(s) => s.clone(),
-                    _ => "",
-                },
-                .None => "",
-            }
-            if !pname.is_empty() {
-                let prefix: str = ".cycles.attr."
-                let aname: str = if pname.starts_with(prefix) && pname.len() >= prefix.len() {
-                    pname[prefix.len()..pname.len()].clone()
-                } else {
-                    pname.clone()
-                }
-                let (rc, out) = dos_call_rust(fp_attr, ctx_attr, 2u32, std.bytes.of_str(aname))
-                if rc == 0i32 && out.len() == 16u64 {
-                    let a0 = std.f32.from_bits(std.bytes.load_u32_le(out, 0u64))
-                    let a1 = std.f32.from_bits(std.bytes.load_u32_le(out, 4u64))
-                    let a2 = std.f32.from_bits(std.bytes.load_u32_le(out, 8u64))
-                    let a3 = std.f32.from_bits(std.bytes.load_u32_le(out, 12u64))
-                    attrs.insert(aname.clone(), [a0, a1, a2, a3])
-                }
-            }
-        }
-        ni = ni + 1u64
-    }
-    let ramps = Map.new<ba_scene_graph.HashKey32, Vec<u8>>()
-    let ri: u64 = 0u64
-    while ri < g.nodes.len() {
-        if g.nodes[ri].1.ty == "rgb_ramp" {
-            let ramp_h: Option<[u8; 32]> = match g.nodes[ri].1.params.lookup("color_ramp") {
-                .Some(v) => match v {
-                    .Array(hash) => .Some(hash),
-                    _ => .None,
-                },
-                .None => .None,
-            }
-            if ramp_h is .Some(hash) {
-                let (rc, out) = dos_call_rust(fp_ramp, ctx_ramp, 3u32, hash)
-                if rc == 0i32 {
-                    ramps.insert(ba_scene_graph.h_to_key(hash), move out)
-                }
-            }
-        }
-        ri = ri + 1u64
-    }
     let p = ba_scene_graph.Probe {
         graph: g,
-        attribute: attrs,
-        ramp: ramps,
+        attribute: Map.new<str, [f32; 4]>(),
+        ramp: Map.new<ba_scene_graph.HashKey32, Vec<u8>>(),
         position: position,
         normal: normal,
         view_distance: view_distance,
@@ -2424,7 +2394,7 @@ priv fn ds_op_probe(input: [u8]) -> Result<Vec<u8>, ba_scene_graph.BsgError> nee
     }
     let w = W.with_cap(32u64)
     if qkind == 0u8 {
-        match p.input(node, name) {
+        match ba_scene_graph.Probe.input_with(p, node, name, { aname => ds_probe_attr(fp_attr, ctx_attr, aname) }, { hash => ds_probe_ramp(fp_ramp, ctx_ramp, hash) }) {
             .Some(v) => {
                 w.u8(1u8)
                 w.f32_4(v)
@@ -2432,7 +2402,7 @@ priv fn ds_op_probe(input: [u8]) -> Result<Vec<u8>, ba_scene_graph.BsgError> nee
             .None => w.u8(0u8),
         }
     } else if qkind == 1u8 {
-        let v = p.output(node, name)
+        let v = ba_scene_graph.Probe.output_with(p, node, name, { aname => ds_probe_attr(fp_attr, ctx_attr, aname) }, { hash => ds_probe_ramp(fp_ramp, ctx_ramp, hash) })
         w.f32_4(v)
     } else {
         return .Err(ds_invalid("unknown probe query"))

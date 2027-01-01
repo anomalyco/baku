@@ -155,7 +155,7 @@ pub fn inspect(file: &Blend<'_>, assets_only: bool) -> Vec<Entry> {
 /// Read `blender_assets.cats.txt` from a library directory.
 pub fn catalogs(library: &Path) -> Result<Vec<Catalog>> {
     let mut w = W::new();
-    w.path(library);
+    w.try_path(library).map_err(Error::Invalid)?;
     let (rc, out) = hook::call(OP_CATALOGS, &w.buf, &[], &[]);
     if rc != 0 {
         return Err(decode_err(rc, &out));
@@ -301,7 +301,7 @@ pub fn merge_with<F: FnMut(&str) -> Result<Vec<u8>>>(
 pub fn reload_libraries(target: &Blend<'_>, doc_path: &Path) -> Result<Option<Vec<u8>>> {
     let mut w = W::new();
     w.u64(target.handle());
-    w.path(doc_path);
+    w.try_path(doc_path).map_err(Error::Invalid)?;
     let (rc, out) = target.call(OP_RELOAD, &w.buf);
     if rc != 0 {
         return Err(decode_err(rc, &out));
@@ -381,7 +381,14 @@ pub fn reload_libraries_with<F: FnMut(&str) -> Result<Option<Vec<u8>>>>(
     let mut ctx = ReloadCtx { read: &mut read };
     let cb_fp = linker_reload_cb::<F> as *const () as usize as u64;
     let cb_ctx = (&mut ctx as *mut ReloadCtx<'_, F>) as usize as u64;
-    let doc = doc_path.map(|p| p.to_string_lossy().into_owned());
+    let doc = match doc_path {
+        Some(p) => Some(
+            p.to_str()
+                .ok_or_else(|| Error::Invalid(format!("path is not valid UTF-8: {}", p.display())))?
+                .to_owned(),
+        ),
+        None => None,
+    };
     let mut w = W::new();
     w.u64(target.handle());
     w.opt_str(doc.as_deref());

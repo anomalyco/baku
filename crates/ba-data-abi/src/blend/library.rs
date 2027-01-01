@@ -557,7 +557,9 @@ pub fn resolve_file_libraries<'a>(
 ) -> Option<(LinkedGraph, Vec<Blend<'a>>)> {
     let mut w = W::new();
     w.u64(file.handle());
-    w.path(location);
+    if w.try_path(location).is_err() {
+        return None;
+    }
     let (rc, out) = file.call(OP_RESOLVE_FILE_LIBS, &w.buf);
     if rc != 0 {
         return None;

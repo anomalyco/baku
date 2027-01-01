@@ -703,6 +703,9 @@ pub unsafe extern "C" fn ba_eng_install_data_hook(data_cb: u64, ctx: u64) {
             };
             Some((cb, ctx))
         };
-        ba_data_abi::hook::install(hook);
+        // SAFETY: caller guarantees `data_cb` is either 0 or a valid `DataHookFn` that remains live until uninstalled.
+        unsafe {
+            ba_data_abi::hook::install(hook);
+        }
     });
 }

@@ -49,6 +49,7 @@ pub shareable extern service ExtOs {
 
     fn out_len() -> u64 = "ba_exos_out_len";
     fn out_copy(mut dst: [u8]) -> u64 = "ba_exos_out_copy";
+    fn out_invalid() -> i32 = "ba_exos_out_invalid";
 
     fn invoke_shutdown(
         fn_ptr: u64,

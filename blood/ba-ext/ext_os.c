@@ -9,6 +9,7 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <pthread.h>
 #endif
 
 #include <limits.h>
@@ -49,7 +50,7 @@ typedef int32_t (*ExosEnterFn)(void);
 typedef void (*ExosLeaveFn)(void);
 typedef int32_t (*ExosTrapFn)(void);
 typedef const char *(*ExosTrapMsgFn)(void);
-typedef int32_t (*ExosShutdownFn)(void *ctx);
+typedef void (*ExosShutdownFn)(void *ctx);
 typedef int32_t (*ExosOpCallFn)(void *ctx, uint64_t scene, const uint8_t *req, size_t req_len, BaExtBuffer *out);
 typedef int32_t (*ExosSlotDefaultFn)(void *ctx, BaExtBuffer *out);
 typedef int32_t (*ExosSlotValidateFn)(void *ctx, const uint8_t *data, size_t len);
@@ -69,6 +70,7 @@ typedef struct ExosDepthEntry {
 } ExosDepthEntry;
 
 typedef struct ExosThread ExosThread;
+typedef struct ExosCallState ExosCallState;
 
 typedef struct ExosRegCtx {
     uint32_t magic;
@@ -77,7 +79,11 @@ typedef struct ExosRegCtx {
 } ExosRegCtx;
 
 struct ExosThread {
-    BaExtBuffer out;
+    ExosCallState *active_call;
+    uint8_t *res_out;
+    size_t res_out_len;
+    size_t res_out_cap;
+    int32_t res_out_invalid;
     uint8_t *reg_buf;
     size_t reg_len;
     size_t reg_cap;
@@ -100,46 +106,101 @@ struct ExosThread {
     size_t depths_cap;
 };
 
-static _Thread_local ExosThread g_exos_tls;
-static _Atomic(uintptr_t) g_exos_default_lookup = 0;
-static _Thread_local ExosLookupFn g_exos_active_lookup = NULL;
+#ifdef _WIN32
+static INIT_ONCE g_exos_tls_once = INIT_ONCE_STATIC_INIT;
+static DWORD g_exos_tls_fls = FLS_OUT_OF_INDEXES;
+static _Thread_local ExosThread *g_exos_tls_ptr = NULL;
 
-static int32_t exos_out_reserve(BaExtBuffer *buf, size_t min_cap) {
-    if (!buf) {
-        return EXOS_ERR_INVALID_ARG;
+static VOID WINAPI exos_tls_destroy(PVOID raw) {
+    ExosThread *t = (ExosThread *)raw;
+    g_exos_tls_ptr = NULL;
+    if (t) {
+        free(t->res_out);
+        free(t->reg_buf);
+        free(t->lib_path);
+        free(t->last_error);
+        free(t->trap_msg);
+        free(t->depths);
+        free(t);
     }
-    if (min_cap <= buf->cap && (min_cap == 0u || buf->ptr != NULL)) {
-        return EXOS_OK;
-    }
-    size_t next = buf->cap ? buf->cap : 64u;
-    while (next < min_cap) {
-        if (next > SIZE_MAX / 2u) {
-            next = min_cap;
-            break;
-        }
-        next *= 2u;
-    }
-    if (next < min_cap) {
-        return EXOS_ERR_BUFFER_TOO_SMALL;
-    }
-    uint8_t *grown = (uint8_t *)realloc(buf->ptr, next);
-    if (!grown) {
-        return EXOS_ERR_BUFFER_TOO_SMALL;
-    }
-    buf->ptr = grown;
-    buf->cap = next;
-    return EXOS_OK;
 }
 
-static ExosThread *exos_tls(void) {
-    ExosThread *t = &g_exos_tls;
-    if (t->out.reserve == NULL) {
-        t->out.reserve = exos_out_reserve;
-        t->out.user = NULL;
-        t->reg_ctx.thread = t;
+static BOOL CALLBACK exos_tls_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    g_exos_tls_fls = FlsAlloc(exos_tls_destroy);
+    return g_exos_tls_fls != FLS_OUT_OF_INDEXES ? TRUE : FALSE;
+}
+
+static ExosThread *exos_tls_get(int create) {
+    if (g_exos_tls_ptr) {
+        return g_exos_tls_ptr;
     }
+    if (!create) {
+        return NULL;
+    }
+    ExosThread *t = (ExosThread *)calloc(1, sizeof(ExosThread));
+    if (!t) {
+        return NULL;
+    }
+    t->reg_ctx.thread = t;
+    if (!InitOnceExecuteOnce(&g_exos_tls_once, exos_tls_init, NULL, NULL)
+        || !FlsSetValue(g_exos_tls_fls, t)) {
+        free(t);
+        return NULL;
+    }
+    g_exos_tls_ptr = t;
     return t;
 }
+#else
+static pthread_once_t g_exos_tls_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_exos_tls_key;
+static _Thread_local ExosThread *g_exos_tls_ptr = NULL;
+
+static void exos_tls_destroy_ptr(void *raw) {
+    ExosThread *t = (ExosThread *)raw;
+    g_exos_tls_ptr = NULL;
+    if (t) {
+        free(t->res_out);
+        free(t->reg_buf);
+        free(t->lib_path);
+        free(t->last_error);
+        free(t->trap_msg);
+        free(t->depths);
+        free(t);
+    }
+}
+
+static void exos_tls_key_init(void) {
+    (void)pthread_key_create(&g_exos_tls_key, exos_tls_destroy_ptr);
+}
+
+static ExosThread *exos_tls_get(int create) {
+    if (g_exos_tls_ptr) {
+        return g_exos_tls_ptr;
+    }
+    if (!create) {
+        return NULL;
+    }
+    ExosThread *t = (ExosThread *)calloc(1, sizeof(ExosThread));
+    if (!t) {
+        return NULL;
+    }
+    t->reg_ctx.thread = t;
+    (void)pthread_once(&g_exos_tls_once, exos_tls_key_init);
+    if (pthread_setspecific(g_exos_tls_key, t) != 0) {
+        free(t);
+        return NULL;
+    }
+    g_exos_tls_ptr = t;
+    return t;
+}
+#endif
+
+static int32_t exos_out_reserve(BaExtBuffer *buf, size_t min_cap);
+static _Atomic(uintptr_t) g_exos_default_lookup = 0;
+static _Thread_local ExosLookupFn g_exos_active_lookup = NULL;
 
 static int exos_reserve_bytes(uint8_t **ptr, size_t *cap, size_t need) {
     if (*cap >= need) {
@@ -183,6 +244,9 @@ static int exos_bytes_assign(uint8_t **ptr, size_t *len, size_t *cap, const uint
 static void exos_set_last_error(ExosThread *t, const char *msg) {
     const uint8_t *unused = NULL;
     (void)unused;
+    if (!t) {
+        return;
+    }
     if (!msg) {
         msg = "";
     }
@@ -268,6 +332,9 @@ static wchar_t *exos_utf8_to_wide(const uint8_t *src, size_t n) {
 }
 
 static void exos_set_last_error_win(ExosThread *t, const char *what, DWORD code) {
+    if (!t) {
+        return;
+    }
     char *msg = NULL;
     DWORD n = FormatMessageA(
         FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
@@ -305,7 +372,10 @@ static void exos_set_last_error_win(ExosThread *t, const char *what, DWORD code)
 #endif
 
 uint64_t ba_exos_lib_open(const uint8_t *path_ptr, size_t path_len) {
-    ExosThread *t = exos_tls();
+    ExosThread *t = exos_tls_get(1);
+    if (!t) {
+        return 0u;
+    }
     exos_set_last_error(t, "");
 #if defined(_WIN32)
     wchar_t *w = exos_utf8_to_wide(path_ptr, path_len);
@@ -341,7 +411,10 @@ uint64_t ba_exos_lib_open(const uint8_t *path_ptr, size_t path_len) {
 }
 
 uint64_t ba_exos_lib_sym(uint64_t handle, const uint8_t *name_ptr, size_t name_len) {
-    ExosThread *t = exos_tls();
+    ExosThread *t = exos_tls_get(1);
+    if (!t) {
+        return 0u;
+    }
     if (handle == 0u) {
         exos_set_last_error(t, "dlsym: null handle");
         return 0u;
@@ -387,7 +460,10 @@ int32_t ba_exos_lib_close(uint64_t handle) {
 }
 
 int32_t ba_exos_probe_library_loadable(const uint8_t *path_ptr, size_t path_len) {
-    ExosThread *t = exos_tls();
+    ExosThread *t = exos_tls_get(1);
+    if (!t) {
+        return -1;
+    }
     exos_set_last_error(t, "");
 #if defined(_WIN32)
     wchar_t *w = exos_utf8_to_wide(path_ptr, path_len);
@@ -424,13 +500,13 @@ int32_t ba_exos_probe_library_loadable(const uint8_t *path_ptr, size_t path_len)
 }
 
 uint64_t ba_exos_last_error_len(void) {
-    ExosThread *t = exos_tls();
-    return (uint64_t)t->last_error_len;
+    ExosThread *t = exos_tls_get(0);
+    return t ? (uint64_t)t->last_error_len : 0u;
 }
 
 uint64_t ba_exos_last_error_copy(uint8_t *dst, size_t dst_len) {
-    ExosThread *t = exos_tls();
-    if (!dst || dst_len == 0u || t->last_error_len == 0u) {
+    ExosThread *t = exos_tls_get(0);
+    if (!t || !dst || dst_len == 0u || t->last_error_len == 0u) {
         return 0u;
     }
     size_t n = t->last_error_len < dst_len ? t->last_error_len : dst_len;
@@ -745,7 +821,7 @@ static ExosThread *exos_reg_thread(void *reg_ctx) {
         return NULL;
     }
     ExosThread *t = ctx->thread;
-    if (!t || t != exos_tls()) {
+    if (!t || t != exos_tls_get(0)) {
         return NULL;
     }
     return t;
@@ -1284,7 +1360,56 @@ typedef struct ExosCallState {
     uintptr_t key;
     int armed_leave;
     int depth_tracked;
+    BaExtBuffer pub_buf;
+    uint8_t *owned_ptr;
+    size_t owned_cap;
+    int out_invalid;
+    ExosCallState *prev_active;
 } ExosCallState;
+
+static int32_t exos_out_reserve(BaExtBuffer *buf, size_t min_cap) {
+    if (!buf) {
+        return EXOS_ERR_INVALID_ARG;
+    }
+    ExosThread *t = exos_tls_get(0);
+    if (!t) {
+        return EXOS_ERR_INVALID_ARG;
+    }
+    ExosCallState *cs = t->active_call;
+    while (cs && &cs->pub_buf != buf) {
+        cs = cs->prev_active;
+    }
+    if (!cs) {
+        return EXOS_ERR_INVALID_ARG;
+    }
+    if (buf->ptr != cs->owned_ptr || buf->cap != cs->owned_cap || buf->len > cs->owned_cap) {
+        cs->out_invalid = 1;
+        return EXOS_ERR_INVALID_ARG;
+    }
+    if (min_cap <= cs->owned_cap && (min_cap == 0u || cs->owned_ptr != NULL)) {
+        return EXOS_OK;
+    }
+    size_t next = cs->owned_cap ? cs->owned_cap : 64u;
+    while (next < min_cap) {
+        if (next > SIZE_MAX / 2u) {
+            next = min_cap;
+            break;
+        }
+        next *= 2u;
+    }
+    if (next < min_cap) {
+        return EXOS_ERR_BUFFER_TOO_SMALL;
+    }
+    uint8_t *grown = (uint8_t *)realloc(cs->owned_ptr, next);
+    if (!grown) {
+        return EXOS_ERR_BUFFER_TOO_SMALL;
+    }
+    cs->owned_ptr = grown;
+    cs->owned_cap = next;
+    buf->ptr = cs->owned_ptr;
+    buf->cap = cs->owned_cap;
+    return EXOS_OK;
+}
 
 static ExosHooks exos_hooks_from(uint64_t enter, uint64_t leave, uint64_t cdylib_trap, uint64_t trap_code, uint64_t trap_msg) {
     ExosHooks h;
@@ -1349,9 +1474,14 @@ static void exos_depth_dec(ExosThread *t, uintptr_t key) {
 static void exos_call_begin(ExosCallState *cs, ExosThread *t, const ExosHooks *h) {
     cs->t = t;
     cs->hooks = *h;
-    cs->t->out.len = 0u;
-    cs->t->trap_code = 0;
-    cs->t->trap_msg_len = 0u;
+    memset(&cs->pub_buf, 0, sizeof(cs->pub_buf));
+    cs->pub_buf.reserve = exos_out_reserve;
+    cs->pub_buf.user = NULL;
+    cs->owned_ptr = NULL;
+    cs->owned_cap = 0u;
+    cs->out_invalid = 0;
+    cs->prev_active = t->active_call;
+    t->active_call = cs;
     uintptr_t key = h->leave ? (uintptr_t)(void (*)(void))h->leave : 0u;
     cs->key = key;
     int nested = 0;
@@ -1374,6 +1504,8 @@ static int32_t exos_call_end(ExosCallState *cs, int32_t status) {
     ExosThread *t = cs->t;
     int32_t trapped = cs->hooks.cdylib_trap ? cs->hooks.cdylib_trap() : 0;
     int32_t tcode = cs->hooks.trap_code ? cs->hooks.trap_code() : 0;
+    t->trap_code = 0;
+    t->trap_msg_len = 0u;
     if (trapped != 0 || tcode != 0) {
         int32_t code = tcode != 0 ? tcode : trapped;
         t->trap_code = code;
@@ -1381,8 +1513,6 @@ static int32_t exos_call_end(ExosCallState *cs, int32_t status) {
         if (msg) {
             size_t n = strlen(msg);
             (void)exos_bytes_assign(&t->trap_msg, &t->trap_msg_len, &t->trap_msg_cap, (const uint8_t *)msg, n);
-        } else {
-            t->trap_msg_len = 0u;
         }
     }
     if (cs->armed_leave && cs->hooks.leave) {
@@ -1391,6 +1521,34 @@ static int32_t exos_call_end(ExosCallState *cs, int32_t status) {
     if (cs->depth_tracked) {
         exos_depth_dec(t, cs->key);
     }
+    ExosCallState **link = &t->active_call;
+    while (*link) {
+        if (*link == cs) {
+            *link = cs->prev_active;
+            break;
+        }
+        link = &(*link)->prev_active;
+    }
+    int valid = !cs->out_invalid
+        && cs->pub_buf.ptr == cs->owned_ptr
+        && cs->pub_buf.cap == cs->owned_cap
+        && cs->pub_buf.len <= cs->owned_cap
+        && (cs->pub_buf.len == 0u || cs->owned_ptr != NULL);
+    free(t->res_out);
+    if (valid) {
+        t->res_out = cs->owned_ptr;
+        t->res_out_len = cs->pub_buf.len;
+        t->res_out_cap = cs->owned_cap;
+        t->res_out_invalid = 0;
+    } else {
+        free(cs->owned_ptr);
+        t->res_out = NULL;
+        t->res_out_len = 0u;
+        t->res_out_cap = 0u;
+        t->res_out_invalid = 1;
+    }
+    cs->owned_ptr = NULL;
+    cs->owned_cap = 0u;
     return status;
 }
 
@@ -1419,12 +1577,14 @@ int32_t ba_exos_run_init(
     uint64_t trap_code_fp,
     uint64_t trap_msg_fp
 ) {
-    ExosThread *t = exos_tls();
+    ExosThread *t = exos_tls_get(1);
+    if (!t) {
+        return EXOS_ERR_BUFFER_TOO_SMALL;
+    }
     t->reg_len = 0u;
     t->reg_first_error = 0;
     t->meta_seen = 0;
     t->shutdown_seen = 0;
-    t->out.len = 0u;
     t->trap_code = 0;
     t->trap_msg_len = 0u;
     if (!exos_bytes_assign(&t->lib_path, &t->lib_path_len, &t->lib_path_cap, lib_path_ptr, lib_path_len)) {
@@ -1454,18 +1614,18 @@ int32_t ba_exos_run_init(
 }
 
 int32_t ba_exos_reg_first_error(void) {
-    ExosThread *t = exos_tls();
-    return t->reg_first_error;
+    ExosThread *t = exos_tls_get(0);
+    return t ? t->reg_first_error : 0;
 }
 
 uint64_t ba_exos_reg_len(void) {
-    ExosThread *t = exos_tls();
-    return (uint64_t)t->reg_len;
+    ExosThread *t = exos_tls_get(0);
+    return t ? (uint64_t)t->reg_len : 0u;
 }
 
 uint64_t ba_exos_reg_copy(uint8_t *dst, size_t dst_len) {
-    ExosThread *t = exos_tls();
-    if (!dst || dst_len == 0u || t->reg_len == 0u) {
+    ExosThread *t = exos_tls_get(0);
+    if (!t || !dst || dst_len == 0u || t->reg_len == 0u) {
         return 0u;
     }
     size_t n = t->reg_len < dst_len ? t->reg_len : dst_len;
@@ -1474,18 +1634,18 @@ uint64_t ba_exos_reg_copy(uint8_t *dst, size_t dst_len) {
 }
 
 int32_t ba_exos_trap_code(void) {
-    ExosThread *t = exos_tls();
-    return t->trap_code;
+    ExosThread *t = exos_tls_get(0);
+    return t ? t->trap_code : 0;
 }
 
 uint64_t ba_exos_trap_msg_len(void) {
-    ExosThread *t = exos_tls();
-    return (uint64_t)t->trap_msg_len;
+    ExosThread *t = exos_tls_get(0);
+    return t ? (uint64_t)t->trap_msg_len : 0u;
 }
 
 uint64_t ba_exos_trap_msg_copy(uint8_t *dst, size_t dst_len) {
-    ExosThread *t = exos_tls();
-    if (!dst || dst_len == 0u || t->trap_msg_len == 0u) {
+    ExosThread *t = exos_tls_get(0);
+    if (!t || !dst || dst_len == 0u || t->trap_msg_len == 0u) {
         return 0u;
     }
     size_t n = t->trap_msg_len < dst_len ? t->trap_msg_len : dst_len;
@@ -1494,18 +1654,23 @@ uint64_t ba_exos_trap_msg_copy(uint8_t *dst, size_t dst_len) {
 }
 
 uint64_t ba_exos_out_len(void) {
-    ExosThread *t = exos_tls();
-    return (uint64_t)t->out.len;
+    ExosThread *t = exos_tls_get(0);
+    return t ? (uint64_t)t->res_out_len : 0u;
 }
 
 uint64_t ba_exos_out_copy(uint8_t *dst, size_t dst_len) {
-    ExosThread *t = exos_tls();
-    if (!dst || dst_len == 0u || t->out.len == 0u) {
+    ExosThread *t = exos_tls_get(0);
+    if (!t || !dst || dst_len == 0u || t->res_out_len == 0u || !t->res_out) {
         return 0u;
     }
-    size_t n = t->out.len < dst_len ? t->out.len : dst_len;
-    memcpy(dst, t->out.ptr, n);
+    size_t n = t->res_out_len < dst_len ? t->res_out_len : dst_len;
+    memcpy(dst, t->res_out, n);
     return (uint64_t)n;
+}
+
+int32_t ba_exos_out_invalid(void) {
+    ExosThread *t = exos_tls_get(0);
+    return t ? t->res_out_invalid : 0;
 }
 
 /* =========================================================================
@@ -1523,9 +1688,19 @@ int32_t ba_exos_invoke_shutdown(
 ) {
     ExosShutdownFn fn = (ExosShutdownFn)(uintptr_t)fn_u64;
     if (!fn) {
+        ExosThread *t = exos_tls_get(0);
+        if (t) {
+            t->res_out_len = 0u;
+            t->res_out_invalid = 0;
+            t->trap_code = 0;
+            t->trap_msg_len = 0u;
+        }
         return EXOS_ERR_INVALID_ARG;
     }
-    ExosThread *t = exos_tls();
+    ExosThread *t = exos_tls_get(1);
+    if (!t) {
+        return EXOS_ERR_BUFFER_TOO_SMALL;
+    }
     ExosHooks hooks = exos_hooks_from(enter_fp, leave_fp, cdylib_trap_fp, trap_code_fp, trap_msg_fp);
     ExosCallState cs;
     exos_call_begin(&cs, t, &hooks);
@@ -1547,14 +1722,24 @@ int32_t ba_exos_invoke_op(
 ) {
     ExosOpCallFn fn = (ExosOpCallFn)(uintptr_t)fn_u64;
     if (!fn) {
+        ExosThread *t = exos_tls_get(0);
+        if (t) {
+            t->res_out_len = 0u;
+            t->res_out_invalid = 0;
+            t->trap_code = 0;
+            t->trap_msg_len = 0u;
+        }
         return EXOS_ERR_INVALID_ARG;
     }
-    ExosThread *t = exos_tls();
+    ExosThread *t = exos_tls_get(1);
+    if (!t) {
+        return EXOS_ERR_BUFFER_TOO_SMALL;
+    }
     ExosHooks hooks = exos_hooks_from(enter_fp, leave_fp, cdylib_trap_fp, trap_code_fp, trap_msg_fp);
     ExosCallState cs;
     exos_call_begin(&cs, t, &hooks);
     const uint8_t *req = exos_slice_ptr(req_ptr, req_len);
-    int32_t st = fn((void *)(uintptr_t)ctx_u64, scene_handle, req ? req : (const uint8_t *)(const void *)"", req_len, &t->out);
+    int32_t st = fn((void *)(uintptr_t)ctx_u64, scene_handle, req ? req : (const uint8_t *)(const void *)"", req_len, &cs.pub_buf);
     return exos_call_end(&cs, st);
 }
 
@@ -1569,13 +1754,23 @@ int32_t ba_exos_invoke_slot_default(
 ) {
     ExosSlotDefaultFn fn = (ExosSlotDefaultFn)(uintptr_t)fn_u64;
     if (!fn) {
+        ExosThread *t = exos_tls_get(0);
+        if (t) {
+            t->res_out_len = 0u;
+            t->res_out_invalid = 0;
+            t->trap_code = 0;
+            t->trap_msg_len = 0u;
+        }
         return EXOS_ERR_INVALID_ARG;
     }
-    ExosThread *t = exos_tls();
+    ExosThread *t = exos_tls_get(1);
+    if (!t) {
+        return EXOS_ERR_BUFFER_TOO_SMALL;
+    }
     ExosHooks hooks = exos_hooks_from(enter_fp, leave_fp, cdylib_trap_fp, trap_code_fp, trap_msg_fp);
     ExosCallState cs;
     exos_call_begin(&cs, t, &hooks);
-    int32_t st = fn((void *)(uintptr_t)ctx_u64, &t->out);
+    int32_t st = fn((void *)(uintptr_t)ctx_u64, &cs.pub_buf);
     return exos_call_end(&cs, st);
 }
 
@@ -1592,9 +1787,19 @@ int32_t ba_exos_invoke_slot_validate(
 ) {
     ExosSlotValidateFn fn = (ExosSlotValidateFn)(uintptr_t)fn_u64;
     if (!fn) {
+        ExosThread *t = exos_tls_get(0);
+        if (t) {
+            t->res_out_len = 0u;
+            t->res_out_invalid = 0;
+            t->trap_code = 0;
+            t->trap_msg_len = 0u;
+        }
         return EXOS_ERR_INVALID_ARG;
     }
-    ExosThread *t = exos_tls();
+    ExosThread *t = exos_tls_get(1);
+    if (!t) {
+        return EXOS_ERR_BUFFER_TOO_SMALL;
+    }
     ExosHooks hooks = exos_hooks_from(enter_fp, leave_fp, cdylib_trap_fp, trap_code_fp, trap_msg_fp);
     ExosCallState cs;
     exos_call_begin(&cs, t, &hooks);
@@ -1619,15 +1824,25 @@ int32_t ba_exos_invoke_slot_blend(
 ) {
     ExosSlotBlendFn fn = (ExosSlotBlendFn)(uintptr_t)fn_u64;
     if (!fn) {
+        ExosThread *t = exos_tls_get(0);
+        if (t) {
+            t->res_out_len = 0u;
+            t->res_out_invalid = 0;
+            t->trap_code = 0;
+            t->trap_msg_len = 0u;
+        }
         return EXOS_ERR_INVALID_ARG;
     }
-    ExosThread *t = exos_tls();
+    ExosThread *t = exos_tls_get(1);
+    if (!t) {
+        return EXOS_ERR_BUFFER_TOO_SMALL;
+    }
     ExosHooks hooks = exos_hooks_from(enter_fp, leave_fp, cdylib_trap_fp, trap_code_fp, trap_msg_fp);
     ExosCallState cs;
     exos_call_begin(&cs, t, &hooks);
     const uint8_t *a = exos_slice_ptr(a_ptr, a_len);
     const uint8_t *b = exos_slice_ptr(b_ptr, b_len);
-    int32_t st = fn((void *)(uintptr_t)ctx_u64, a ? a : (const uint8_t *)(const void *)"", a_len, b ? b : (const uint8_t *)(const void *)"", b_len, t_factor, &t->out);
+    int32_t st = fn((void *)(uintptr_t)ctx_u64, a ? a : (const uint8_t *)(const void *)"", a_len, b ? b : (const uint8_t *)(const void *)"", b_len, t_factor, &cs.pub_buf);
     return exos_call_end(&cs, st);
 }
 
@@ -1647,15 +1862,25 @@ int32_t ba_exos_invoke_eval(
 ) {
     ExosEvalFn fn = (ExosEvalFn)(uintptr_t)fn_u64;
     if (!fn) {
+        ExosThread *t = exos_tls_get(0);
+        if (t) {
+            t->res_out_len = 0u;
+            t->res_out_invalid = 0;
+            t->trap_code = 0;
+            t->trap_msg_len = 0u;
+        }
         return EXOS_ERR_INVALID_ARG;
     }
-    ExosThread *t = exos_tls();
+    ExosThread *t = exos_tls_get(1);
+    if (!t) {
+        return EXOS_ERR_BUFFER_TOO_SMALL;
+    }
     ExosHooks hooks = exos_hooks_from(enter_fp, leave_fp, cdylib_trap_fp, trap_code_fp, trap_msg_fp);
     ExosCallState cs;
     exos_call_begin(&cs, t, &hooks);
     const uint8_t *slot = exos_slice_ptr(slot_ptr, slot_len);
     const uint8_t *inputs = exos_slice_ptr(inputs_ptr, inputs_len);
-    int32_t st = fn((void *)(uintptr_t)ctx_u64, slot ? slot : (const uint8_t *)(const void *)"", slot_len, frame, inputs ? inputs : (const uint8_t *)(const void *)"", inputs_len, &t->out);
+    int32_t st = fn((void *)(uintptr_t)ctx_u64, slot ? slot : (const uint8_t *)(const void *)"", slot_len, frame, inputs ? inputs : (const uint8_t *)(const void *)"", inputs_len, &cs.pub_buf);
     return exos_call_end(&cs, st);
 }
 
@@ -1672,14 +1897,24 @@ int32_t ba_exos_invoke_panel_build(
 ) {
     ExosPanelBuildFn fn = (ExosPanelBuildFn)(uintptr_t)fn_u64;
     if (!fn) {
+        ExosThread *t = exos_tls_get(0);
+        if (t) {
+            t->res_out_len = 0u;
+            t->res_out_invalid = 0;
+            t->trap_code = 0;
+            t->trap_msg_len = 0u;
+        }
         return EXOS_ERR_INVALID_ARG;
     }
-    ExosThread *t = exos_tls();
+    ExosThread *t = exos_tls_get(1);
+    if (!t) {
+        return EXOS_ERR_BUFFER_TOO_SMALL;
+    }
     ExosHooks hooks = exos_hooks_from(enter_fp, leave_fp, cdylib_trap_fp, trap_code_fp, trap_msg_fp);
     ExosCallState cs;
     exos_call_begin(&cs, t, &hooks);
     const uint8_t *slot = exos_slice_ptr(slot_ptr, slot_len);
-    int32_t st = fn((void *)(uintptr_t)ctx_u64, slot ? slot : (const uint8_t *)(const void *)"", slot_len, &t->out);
+    int32_t st = fn((void *)(uintptr_t)ctx_u64, slot ? slot : (const uint8_t *)(const void *)"", slot_len, &cs.pub_buf);
     return exos_call_end(&cs, st);
 }
 
@@ -1697,14 +1932,24 @@ int32_t ba_exos_invoke_overlay_build(
 ) {
     ExosOverlayBuildFn fn = (ExosOverlayBuildFn)(uintptr_t)fn_u64;
     if (!fn) {
+        ExosThread *t = exos_tls_get(0);
+        if (t) {
+            t->res_out_len = 0u;
+            t->res_out_invalid = 0;
+            t->trap_code = 0;
+            t->trap_msg_len = 0u;
+        }
         return EXOS_ERR_INVALID_ARG;
     }
-    ExosThread *t = exos_tls();
+    ExosThread *t = exos_tls_get(1);
+    if (!t) {
+        return EXOS_ERR_BUFFER_TOO_SMALL;
+    }
     ExosHooks hooks = exos_hooks_from(enter_fp, leave_fp, cdylib_trap_fp, trap_code_fp, trap_msg_fp);
     ExosCallState cs;
     exos_call_begin(&cs, t, &hooks);
     const uint8_t *slot = exos_slice_ptr(slot_ptr, slot_len);
-    int32_t st = fn((void *)(uintptr_t)ctx_u64, slot ? slot : (const uint8_t *)(const void *)"", slot_len, frame, &t->out);
+    int32_t st = fn((void *)(uintptr_t)ctx_u64, slot ? slot : (const uint8_t *)(const void *)"", slot_len, frame, &cs.pub_buf);
     return exos_call_end(&cs, st);
 }
 
@@ -1723,15 +1968,25 @@ int32_t ba_exos_invoke_overlay_event(
 ) {
     ExosOverlayEventFn fn = (ExosOverlayEventFn)(uintptr_t)fn_u64;
     if (!fn) {
+        ExosThread *t = exos_tls_get(0);
+        if (t) {
+            t->res_out_len = 0u;
+            t->res_out_invalid = 0;
+            t->trap_code = 0;
+            t->trap_msg_len = 0u;
+        }
         return EXOS_ERR_INVALID_ARG;
     }
-    ExosThread *t = exos_tls();
+    ExosThread *t = exos_tls_get(1);
+    if (!t) {
+        return EXOS_ERR_BUFFER_TOO_SMALL;
+    }
     ExosHooks hooks = exos_hooks_from(enter_fp, leave_fp, cdylib_trap_fp, trap_code_fp, trap_msg_fp);
     ExosCallState cs;
     exos_call_begin(&cs, t, &hooks);
     const uint8_t *slot = exos_slice_ptr(slot_ptr, slot_len);
     const uint8_t *ev = exos_slice_ptr(ev_ptr, ev_len);
-    int32_t st = fn((void *)(uintptr_t)ctx_u64, slot ? slot : (const uint8_t *)(const void *)"", slot_len, ev ? ev : (const uint8_t *)(const void *)"", ev_len, &t->out);
+    int32_t st = fn((void *)(uintptr_t)ctx_u64, slot ? slot : (const uint8_t *)(const void *)"", slot_len, ev ? ev : (const uint8_t *)(const void *)"", ev_len, &cs.pub_buf);
     return exos_call_end(&cs, st);
 }
 
@@ -1751,9 +2006,19 @@ int32_t ba_exos_invoke_actor_setup(
 ) {
     ExosActorSetupFn fn = (ExosActorSetupFn)(uintptr_t)fn_u64;
     if (!fn) {
+        ExosThread *t = exos_tls_get(0);
+        if (t) {
+            t->res_out_len = 0u;
+            t->res_out_invalid = 0;
+            t->trap_code = 0;
+            t->trap_msg_len = 0u;
+        }
         return EXOS_ERR_INVALID_ARG;
     }
-    ExosThread *t = exos_tls();
+    ExosThread *t = exos_tls_get(1);
+    if (!t) {
+        return EXOS_ERR_BUFFER_TOO_SMALL;
+    }
     ExosHooks hooks = exos_hooks_from(enter_fp, leave_fp, cdylib_trap_fp, trap_code_fp, trap_msg_fp);
     ExosCallState cs;
     exos_call_begin(&cs, t, &hooks);
@@ -1775,13 +2040,23 @@ int32_t ba_exos_invoke_library_list(
 ) {
     ExosLibraryListFn fn = (ExosLibraryListFn)(uintptr_t)fn_u64;
     if (!fn) {
+        ExosThread *t = exos_tls_get(0);
+        if (t) {
+            t->res_out_len = 0u;
+            t->res_out_invalid = 0;
+            t->trap_code = 0;
+            t->trap_msg_len = 0u;
+        }
         return EXOS_ERR_INVALID_ARG;
     }
-    ExosThread *t = exos_tls();
+    ExosThread *t = exos_tls_get(1);
+    if (!t) {
+        return EXOS_ERR_BUFFER_TOO_SMALL;
+    }
     ExosHooks hooks = exos_hooks_from(enter_fp, leave_fp, cdylib_trap_fp, trap_code_fp, trap_msg_fp);
     ExosCallState cs;
     exos_call_begin(&cs, t, &hooks);
-    int32_t st = fn((void *)(uintptr_t)ctx_u64, &t->out);
+    int32_t st = fn((void *)(uintptr_t)ctx_u64, &cs.pub_buf);
     return exos_call_end(&cs, st);
 }
 
@@ -1800,15 +2075,25 @@ int32_t ba_exos_invoke_library_apply(
 ) {
     ExosLibraryApplyFn fn = (ExosLibraryApplyFn)(uintptr_t)fn_u64;
     if (!fn) {
+        ExosThread *t = exos_tls_get(0);
+        if (t) {
+            t->res_out_len = 0u;
+            t->res_out_invalid = 0;
+            t->trap_code = 0;
+            t->trap_msg_len = 0u;
+        }
         return EXOS_ERR_INVALID_ARG;
     }
-    ExosThread *t = exos_tls();
+    ExosThread *t = exos_tls_get(1);
+    if (!t) {
+        return EXOS_ERR_BUFFER_TOO_SMALL;
+    }
     ExosHooks hooks = exos_hooks_from(enter_fp, leave_fp, cdylib_trap_fp, trap_code_fp, trap_msg_fp);
     ExosCallState cs;
     exos_call_begin(&cs, t, &hooks);
     const uint8_t *it = exos_slice_ptr(item_ptr, item_len);
     const uint8_t *state = exos_slice_ptr(state_ptr, state_len);
     const char *item = it ? (const char *)it : "";
-    int32_t st = fn((void *)(uintptr_t)ctx_u64, item, state ? state : (const uint8_t *)(const void *)"", state_len, &t->out);
+    int32_t st = fn((void *)(uintptr_t)ctx_u64, item, state ? state : (const uint8_t *)(const void *)"", state_len, &cs.pub_buf);
     return exos_call_end(&cs, st);
 }

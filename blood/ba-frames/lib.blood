@@ -838,7 +838,7 @@ priv fn frm_req_f32(v: std.json.Value, key: str) -> Result<f32, str> {
 }
 
 priv fn frm_stats_from_value(v: std.json.Value) -> Result<ImageStats, str> {
-    frm_jcheck_object(v, ["width", "height", "mean_luma", "min_luma", "max_luma", "std_luma", "clipped_pct", "is_blank"], true)?
+    frm_jcheck_object(v, ["width", "height", "mean_luma", "min_luma", "max_luma", "std_luma", "clipped_pct", "is_blank"], false)?
     let stats = ImageStats {
         width: frm_req_u32(v, "width")?,
         height: frm_req_u32(v, "height")?,

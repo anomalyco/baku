@@ -270,12 +270,18 @@ priv fn exr_finish_out(status: i32, trap_target: str, error_target: str, what: s
         return .Err(NativeExtError.Trapped { target: trap_target.clone(), code: tc, detail: exo_trap_msg() })
     }
     if status != BA_EXT_OK {
+        if ExtOs.out_invalid() != 0i32 {
+            return .Err(NativeExtError.CallFailed { target: error_target.clone(), status: status, detail: exr_fallback_detail(what.clone(), status) })
+        }
         let out = exo_out_bytes()
         let detail = match exr_error_detail(out.view_of()) {
             .Some(d) => d
             .None => exr_fallback_detail(what.clone(), status)
         }
         return .Err(NativeExtError.CallFailed { target: error_target.clone(), status: status, detail: detail })
+    }
+    if ExtOs.out_invalid() != 0i32 {
+        return .Err(NativeExtError.InvalidBinary { format: "BaExtBuffer".clone(), detail: "extension modified the output buffer pointer/capacity or reported a length exceeding its capacity".clone() })
     }
     .Ok(exo_out_bytes())
 }
@@ -1271,14 +1277,14 @@ priv fn exr_lookup_library_apply(mut st: ExrRegistryInner, library_id: str) -> O
     }
 }
 
-priv fn exr_register_loaded(mut st: ExrRegistryInner, move loaded: LoadedNativeExt) -> Result<NativeExtInfo, NativeExtError> {
+priv fn exr_register_loaded(mut st: ExrRegistryInner, move loaded: LoadedNativeExt) -> (Result<NativeExtInfo, NativeExtError>, bool) {
     let ext_id = loaded.info.ext_id.clone()
     match exr_find_ext_pos(mut st, ext_id.clone()) {
         .Some(pos) => {
             if st.exts[pos].info.library_path == loaded.info.library_path {
-                return .Ok(st.exts[pos].info.clone())
+                return (.Ok(st.exts[pos].info.clone()), false)
             }
-            return .Err(NativeExtError.Duplicate { kind: "extension".clone(), name: ext_id.clone() })
+            return (.Err(NativeExtError.Duplicate { kind: "extension".clone(), name: ext_id.clone() }), false)
         }
         .None => {}
     }
@@ -1286,7 +1292,7 @@ priv fn exr_register_loaded(mut st: ExrRegistryInner, move loaded: LoadedNativeE
     while i < loaded.info.ops.len() {
         let nm = loaded.info.ops[i].name.clone()
         if exr_find_op_ref(mut st, nm.clone()) is .Some(_) {
-            return .Err(NativeExtError.Duplicate { kind: "op".clone(), name: nm })
+            return (.Err(NativeExtError.Duplicate { kind: "op".clone(), name: nm }), false)
         }
         i = i + 1u64
     }
@@ -1294,7 +1300,7 @@ priv fn exr_register_loaded(mut st: ExrRegistryInner, move loaded: LoadedNativeE
     while i < loaded.info.state_slots.len() {
         let nm = loaded.info.state_slots[i].slot_id.clone()
         if exr_find_slot_ref(mut st, nm.clone()) is .Some(_) {
-            return .Err(NativeExtError.Duplicate { kind: "state_slot".clone(), name: nm })
+            return (.Err(NativeExtError.Duplicate { kind: "state_slot".clone(), name: nm }), false)
         }
         i = i + 1u64
     }
@@ -1302,7 +1308,7 @@ priv fn exr_register_loaded(mut st: ExrRegistryInner, move loaded: LoadedNativeE
     while i < loaded.info.evaluators.len() {
         let nm = loaded.info.evaluators[i].eval_id.clone()
         if exr_find_eval_ref(mut st, nm.clone()) is .Some(_) {
-            return .Err(NativeExtError.Duplicate { kind: "evaluator".clone(), name: nm })
+            return (.Err(NativeExtError.Duplicate { kind: "evaluator".clone(), name: nm }), false)
         }
         i = i + 1u64
     }
@@ -1310,7 +1316,7 @@ priv fn exr_register_loaded(mut st: ExrRegistryInner, move loaded: LoadedNativeE
     while i < loaded.info.panels.len() {
         let nm = loaded.info.panels[i].panel_id.clone()
         if exr_find_panel_ref(mut st, nm.clone()) is .Some(_) {
-            return .Err(NativeExtError.Duplicate { kind: "panel".clone(), name: nm })
+            return (.Err(NativeExtError.Duplicate { kind: "panel".clone(), name: nm }), false)
         }
         i = i + 1u64
     }
@@ -1318,7 +1324,7 @@ priv fn exr_register_loaded(mut st: ExrRegistryInner, move loaded: LoadedNativeE
     while i < loaded.info.overlays.len() {
         let nm = loaded.info.overlays[i].overlay_id.clone()
         if exr_find_overlay_ref(mut st, nm.clone()) is .Some(_) {
-            return .Err(NativeExtError.Duplicate { kind: "overlay".clone(), name: nm })
+            return (.Err(NativeExtError.Duplicate { kind: "overlay".clone(), name: nm }), false)
         }
         i = i + 1u64
     }
@@ -1326,7 +1332,7 @@ priv fn exr_register_loaded(mut st: ExrRegistryInner, move loaded: LoadedNativeE
     while i < loaded.info.actors.len() {
         let nm = loaded.info.actors[i].eval_id.clone()
         if exr_find_actor_ref(mut st, nm.clone()) is .Some(_) {
-            return .Err(NativeExtError.Duplicate { kind: "actor".clone(), name: nm })
+            return (.Err(NativeExtError.Duplicate { kind: "actor".clone(), name: nm }), false)
         }
         i = i + 1u64
     }
@@ -1334,13 +1340,13 @@ priv fn exr_register_loaded(mut st: ExrRegistryInner, move loaded: LoadedNativeE
     while i < loaded.info.libraries.len() {
         let nm = loaded.info.libraries[i].library_id.clone()
         if exr_find_library_ref(mut st, nm.clone()) is .Some(_) {
-            return .Err(NativeExtError.Duplicate { kind: "library".clone(), name: nm })
+            return (.Err(NativeExtError.Duplicate { kind: "library".clone(), name: nm }), false)
         }
         i = i + 1u64
     }
     let info = loaded.info.clone()
     st.exts.push(move loaded)
-    .Ok(info)
+    (.Ok(info), true)
 }
 
 priv fn exr_list_infos(mut st: ExrRegistryInner) -> Vec<NativeExtInfo> {
@@ -1527,10 +1533,13 @@ pub fn NativeExtRegistry.load_path_with_lookup(recv: NativeExtRegistry, path: st
         }
     }
     let loaded = LoadedNativeExt.load_with_lookup_manifest(lib_path, host_lookup, pkg, root, man)?
-    let result = std.sync.Shared.with_mutex(recv.inner, { mut st => {
+    let (result, inserted) = std.sync.Shared.with_mutex(recv.inner, { mut st => {
         let copy = loaded.clone()
         exr_register_loaded(mut st, move copy)
     }})
+    if !inserted {
+        LoadedNativeExt.run_shutdown(loaded)
+    }
     result
 }
 
@@ -1762,9 +1771,25 @@ pub fn NativeExtRegistry.slot_id_for_overlay(recv: NativeExtRegistry, overlay_id
     std.sync.Shared.with_mutex(recv.inner, { mut st => exr_slot_id_for_overlay(mut st, overlay_id.clone()) })
 }
 
-pub fn NativeExtRegistry.release(move recv: NativeExtRegistry) {
+pub fn NativeExtRegistry.release_into(move recv: NativeExtRegistry, mut out: Vec<LoadedNativeExt>) {
     let NativeExtRegistry { inner } = move recv
-    std.sync.Shared.release_mutex(move inner)
+    std.sync.Shared.release_mutex_with(move inner, { move st => {
+        let i: u64 = 0u64
+        while i < st.exts.len() {
+            out.push(st.exts[i].clone())
+            i = i + 1u64
+        }
+    }})
+}
+
+pub fn NativeExtRegistry.release(move recv: NativeExtRegistry) needs { ExtOs } {
+    let to_stop = Vec.new<LoadedNativeExt>()
+    NativeExtRegistry.release_into(move recv, mut to_stop)
+    let i: u64 = 0u64
+    while i < to_stop.len() {
+        LoadedNativeExt.run_shutdown(to_stop[i])
+        i = i + 1u64
+    }
 }
 
 // =============================================================================

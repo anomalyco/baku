@@ -72,8 +72,13 @@ impl W {
         self.bytes(s.as_bytes());
     }
     #[inline]
-    pub fn path(&mut self, p: &std::path::Path) {
-        self.str(&p.to_string_lossy());
+    #[allow(dead_code)]
+    pub fn try_path(&mut self, p: &std::path::Path) -> Result<(), String> {
+        let s = p
+            .to_str()
+            .ok_or_else(|| format!("path is not valid UTF-8: {}", p.display()))?;
+        self.str(s);
+        Ok(())
     }
     #[inline]
     pub fn opt_str(&mut self, s: Option<&str>) {

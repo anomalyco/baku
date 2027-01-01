@@ -755,13 +755,56 @@ int32_t ba_frm_sync_dir(const uint8_t *path, size_t path_len) {
 }
 
 #ifdef _WIN32
+static int fos_is_wsep(wchar_t c) {
+    return c == L'\\' || c == L'/';
+}
+
 static int fos_mkdir_all_wide(const wchar_t *w) {
     size_t n = wcslen(w);
     if (n == 0) return 0;
+    size_t start = 1;
+    if (n >= 2u && fos_is_wsep(w[0]) && fos_is_wsep(w[1])) {
+        if (n >= 4u && w[2] == L'?' && fos_is_wsep(w[3])) {
+            if (n >= 8u && (w[4] == L'U' || w[4] == L'u')
+                && (w[5] == L'N' || w[5] == L'n')
+                && (w[6] == L'C' || w[6] == L'c')
+                && fos_is_wsep(w[7])) {
+                size_t p = 8u;
+                while (p < n && !fos_is_wsep(w[p])) p++;
+                if (p < n) p++;
+                while (p < n && !fos_is_wsep(w[p])) p++;
+                start = (p < n) ? p + 1u : n;
+            } else if (n >= 6u && w[5] == L':') {
+                start = 6u;
+                if (start < n && fos_is_wsep(w[start])) start++;
+            } else {
+                start = n;
+            }
+        } else if (n >= 4u && w[2] == L'.' && fos_is_wsep(w[3])) {
+            if (n >= 6u && w[5] == L':') {
+                start = 6u;
+                if (start < n && fos_is_wsep(w[start])) start++;
+            } else {
+                start = n;
+            }
+        } else {
+            size_t p = 2u;
+            while (p < n && !fos_is_wsep(w[p])) p++;
+            if (p < n) p++;
+            while (p < n && !fos_is_wsep(w[p])) p++;
+            start = (p < n) ? p + 1u : n;
+        }
+    } else if (n >= 2u && w[1] == L':') {
+        start = 2u;
+        if (start < n && fos_is_wsep(w[start])) start++;
+    } else if (fos_is_wsep(w[0])) {
+        start = 1u;
+    }
+    if (start >= n) return 0;
     wchar_t *tmp = (wchar_t *)malloc((n + 1) * sizeof(wchar_t));
     if (!tmp) return -1;
     memcpy(tmp, w, (n + 1) * sizeof(wchar_t));
-    for (size_t i = 1; i <= n; i++) {
+    for (size_t i = start; i <= n; i++) {
         if (tmp[i] == L'/' || tmp[i] == L'\\' || tmp[i] == 0) {
             wchar_t save = tmp[i];
             tmp[i] = 0;

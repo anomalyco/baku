@@ -466,7 +466,7 @@ pub fn sha256(bytes: &[u8]) -> String {
 
 pub fn file_hash(path: &Path) -> Result<String> {
     let mut w = W::new();
-    w.path(path);
+    w.try_path(path).map_err(anyhow::Error::msg)?;
     let out = call_anyhow(OP_FILE_HASH, &w.buf)?;
     out_string(out)
 }
@@ -483,7 +483,7 @@ pub fn key(domain: &str, value: &impl Serialize) -> Result<String> {
 
 pub fn sync_dir(dir: &Path) -> Result<()> {
     let mut w = W::new();
-    w.path(dir);
+    w.try_path(dir).map_err(anyhow::Error::msg)?;
     let _ = call_anyhow(OP_SYNC_DIR, &w.buf)?;
     Ok(())
 }
@@ -491,7 +491,7 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
 /// Publish only complete bytes, replacing even a previous hard link by name.
 pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut w = W::new();
-    w.path(path);
+    w.try_path(path).map_err(anyhow::Error::msg)?;
     w.raw(bytes);
     let _ = call_anyhow(OP_ATOMIC_WRITE, &w.buf)?;
     Ok(())
@@ -740,12 +740,13 @@ pub fn path(dir: &Path, frame: i32) -> PathBuf {
 
 pub fn path_for(dir: &Path, frame: i32, format: FrameFormat) -> PathBuf {
     let mut w = W::new();
-    w.path(dir);
+    w.str("");
     w.i32(frame);
     w.u8(format.tag());
     let out = call_bytes(OP_FRAME_PATH_FOR, &w.buf).expect("ba_frames path_for");
     let s = String::from_utf8(out).expect("ba_frames path_for UTF-8");
-    PathBuf::from(s)
+    let name = s.trim_start_matches(['/', '\\']);
+    dir.join(name)
 }
 
 /// Split on discontinuities *before* applying the chunk cap. Passing a sparse
@@ -798,7 +799,9 @@ pub enum Event<'a> {
 impl Store {
     pub fn sweep(&self) {
         let mut w = W::new();
-        w.path(&self.root);
+        if w.try_path(&self.root).is_err() {
+            return;
+        }
         let _ = call_bytes(OP_STORE_SWEEP, &w.buf);
     }
 
@@ -815,7 +818,7 @@ impl Store {
 
     pub fn blob(&self, receipt: &Receipt) -> Result<PathBuf> {
         let mut w = W::new();
-        w.path(&self.root);
+        w.try_path(&self.root).map_err(anyhow::Error::msg)?;
         write_receipt(&mut w, receipt);
         let out = call_anyhow(OP_STORE_BLOB, &w.buf)?;
         Ok(PathBuf::from(out_string(out)?))
@@ -838,7 +841,7 @@ impl Store {
     /// retained. Refuse to race a renderer, editor or another maintenance job.
     pub fn prune(&self, max_bytes: u64) -> Result<u64> {
         let mut w = W::new();
-        w.path(&self.root);
+        w.try_path(&self.root).map_err(anyhow::Error::msg)?;
         w.u64(max_bytes);
         let out = call_anyhow(OP_STORE_PRUNE, &w.buf)?;
         let mut r = R::new(&out);
@@ -883,15 +886,23 @@ impl Store {
         let state = PinnedState {
             pinned: &pinned_vec,
             restore: &restore,
+            last_err: std::sync::Mutex::new(None),
         };
         let mut w = W::new();
-        w.path(&self.root);
+        w.try_path(&self.root).map_err(anyhow::Error::msg)?;
         write_frozen(&mut w, proof);
         w.i32s(frames);
         w.u64(versions.handle);
         w.u64(cb_pinned_addr());
         w.u64((&state as *const PinnedState<'_>) as usize as u64);
-        let out = call_anyhow(OP_STORE_RESOLVE_PINNED_WITH, &w.buf)?;
+        let out = call_anyhow(OP_STORE_RESOLVE_PINNED_WITH, &w.buf).map_err(|e| {
+            state
+                .last_err
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .unwrap_or(e)
+        })?;
         let mut r = R::new(&out);
         let manifest = read_manifest(&mut r).map_err(anyhow::Error::msg)?;
         let report = read_report(&mut r).map_err(anyhow::Error::msg)?;
@@ -951,9 +962,10 @@ impl Store {
         let mut state = ResolveState {
             render: &mut render,
             notify: &mut notify,
+            last_err: None,
         };
         let mut w = W::new();
-        w.path(&self.root);
+        w.try_path(&self.root).map_err(anyhow::Error::msg)?;
         write_frozen(&mut w, proof);
         w.i32s(frames);
         w.i32(step);
@@ -961,13 +973,14 @@ impl Store {
         match out {
             Some(p) => {
                 w.bool(true);
-                w.path(p);
+                w.try_path(p).map_err(anyhow::Error::msg)?;
             }
             None => w.bool(false),
         }
         w.u64(cb_resolve_addr());
         w.u64((&mut state as *mut ResolveState<'_>) as usize as u64);
-        let out_bytes = call_anyhow(OP_STORE_RESOLVE_PROVENANCE, &w.buf)?;
+        let out_bytes = call_anyhow(OP_STORE_RESOLVE_PROVENANCE, &w.buf)
+            .map_err(|e| state.last_err.take().unwrap_or(e))?;
         let mut r = R::new(&out_bytes);
         let manifest = read_manifest(&mut r).map_err(anyhow::Error::msg)?;
         let report = read_report(&mut r).map_err(anyhow::Error::msg)?;
@@ -983,7 +996,7 @@ fn ignore_event(_event: Event<'_>) -> Result<()> {
 /// containing unrelated, user-authored files of the same name.
 pub fn delivery_sidecars(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut w = W::new();
-    w.path(dir);
+    w.try_path(dir).map_err(std::io::Error::other)?;
     let out = call_bytes(OP_DELIVERY_SIDECARS, &w.buf).map_err(std::io::Error::other)?;
     let mut r = R::new(&out);
     let paths = r.strs().map_err(std::io::Error::other)?;
@@ -993,7 +1006,7 @@ pub fn delivery_sidecars(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 /// Retire a previous cached delivery when an uncached take replaces it.
 pub fn retire_delivery(dir: &Path) -> Result<()> {
     let mut w = W::new();
-    w.path(dir);
+    w.try_path(dir).map_err(anyhow::Error::msg)?;
     let _ = call_anyhow(OP_RETIRE_DELIVERY, &w.buf)?;
     Ok(())
 }
@@ -1050,9 +1063,10 @@ pub fn render_once_with_format(
     let mut state = ResolveState {
         render: &mut prov,
         notify: &mut notify,
+        last_err: None,
     };
     let mut w = W::new();
-    w.path(out);
+    w.try_path(out).map_err(anyhow::Error::msg)?;
     write_size_opt(&mut w, size);
     w.u8(format.tag());
     w.i32s(frames);
@@ -1060,7 +1074,8 @@ pub fn render_once_with_format(
     w.u64(chunk as u64);
     w.u64(cb_resolve_addr());
     w.u64((&mut state as *mut ResolveState<'_>) as usize as u64);
-    let out_bytes = call_anyhow(OP_RENDER_ONCE, &w.buf)?;
+    let out_bytes = call_anyhow(OP_RENDER_ONCE, &w.buf)
+        .map_err(|e| state.last_err.take().unwrap_or(e))?;
     let mut r = R::new(&out_bytes);
     let count = r.count(29).map_err(anyhow::Error::msg)?;
     let mut stats = Vec::with_capacity(count);
@@ -1084,14 +1099,16 @@ pub fn compress_staged(
     };
     let mut state = ReplaceState {
         replace: &mut wrapper,
+        last_err: None,
     };
     let mut w = W::new();
-    w.path(path);
+    w.try_path(path).map_err(anyhow::Error::msg)?;
     w.u32(size[0]);
     w.u32(size[1]);
     w.u64(cb_replace_addr());
     w.u64((&mut state as *mut ReplaceState<'_>) as usize as u64);
-    let _ = call_anyhow(OP_COMPRESS_STAGED, &w.buf)?;
+    let _ = call_anyhow(OP_COMPRESS_STAGED, &w.buf)
+        .map_err(|e| state.last_err.take().map(anyhow::Error::from).unwrap_or(e))?;
     Ok(())
 }
 
@@ -1134,7 +1151,9 @@ impl Versions {
     pub fn unchanged(&self, path: &Path, expected: &str) -> bool {
         let mut w = W::new();
         w.u64(self.handle);
-        w.path(path);
+        if w.try_path(path).is_err() {
+            return false;
+        }
         w.str(expected);
         let Ok(out) = call_bytes(OP_VERSIONS_UNCHANGED, &w.buf) else {
             return false;
@@ -1148,8 +1167,8 @@ impl Versions {
     pub fn copy(&self, source: &Path, stage: &Path, expected: &str) -> Result<bool> {
         let mut w = W::new();
         w.u64(self.handle);
-        w.path(source);
-        w.path(stage);
+        w.try_path(source).map_err(anyhow::Error::msg)?;
+        w.try_path(stage).map_err(anyhow::Error::msg)?;
         w.str(expected);
         let out = call_anyhow(OP_VERSIONS_COPY, &w.buf)?;
         let mut r = R::new(&out);
@@ -1161,8 +1180,9 @@ impl Versions {
     pub fn published(&self, stage: &Path, dest: &Path, expected: &str) {
         let mut w = W::new();
         w.u64(self.handle);
-        w.path(stage);
-        w.path(dest);
+        if w.try_path(stage).is_err() || w.try_path(dest).is_err() {
+            return;
+        }
         w.str(expected);
         let _ = call_bytes(OP_VERSIONS_PUBLISHED, &w.buf);
     }
@@ -1188,14 +1208,18 @@ impl Versions {
         expected: &str,
         check: impl Fn() -> Result<()>,
     ) -> Result<()> {
-        let state = CheckState { check: &check };
+        let state = CheckState {
+            check: &check,
+            last_err: std::cell::RefCell::new(None),
+        };
         let mut w = W::new();
         w.u64(self.handle);
-        w.path(path);
+        w.try_path(path).map_err(anyhow::Error::msg)?;
         w.str(expected);
         w.u64(cb_check_addr());
         w.u64((&state as *const CheckState<'_>) as usize as u64);
-        let _ = call_anyhow(OP_VERSIONS_VERIFY, &w.buf)?;
+        let _ = call_anyhow(OP_VERSIONS_VERIFY, &w.buf)
+            .map_err(|e| state.last_err.borrow_mut().take().unwrap_or(e))?;
         Ok(())
     }
 }
@@ -1210,19 +1234,23 @@ type NotifyFn<'a> = dyn for<'e> FnMut(Event<'e>) -> Result<()> + 'a;
 struct ResolveState<'a> {
     render: &'a mut RenderFn<'a>,
     notify: &'a mut NotifyFn<'a>,
+    last_err: Option<anyhow::Error>,
 }
 
 struct PinnedState<'a> {
     pinned: &'a dyn Fn(i32) -> Result<Vec<u8>>,
     restore: &'a dyn Fn(i32) -> Result<Vec<u8>>,
+    last_err: std::sync::Mutex<Option<anyhow::Error>>,
 }
 
 struct CheckState<'a> {
     check: &'a dyn Fn() -> Result<()>,
+    last_err: std::cell::RefCell<Option<anyhow::Error>>,
 }
 
 struct ReplaceState<'a> {
     replace: &'a mut (dyn FnMut(&Path, &Path) -> std::io::Result<()> + 'a),
+    last_err: Option<std::io::Error>,
 }
 
 fn cb_resolve_addr() -> u64 {
@@ -1268,8 +1296,20 @@ unsafe fn cb_input<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     }
 }
 
+fn emit_anyhow_err(
+    slot: &mut Option<anyhow::Error>,
+    out_fn: hook::WriteOutFn,
+    out_ctx: u64,
+    err: anyhow::Error,
+) -> i32 {
+    let msg = err.to_string();
+    *slot = Some(err);
+    emit_err(out_fn, out_ctx, &msg)
+}
+
 fn handle_notify(
     notify: &mut NotifyFn<'_>,
+    last_err: &mut Option<anyhow::Error>,
     input: &[u8],
     out_fn: hook::WriteOutFn,
     out_ctx: u64,
@@ -1287,7 +1327,7 @@ fn handle_notify(
             };
             match notify(Event::Hit(frame)) {
                 Ok(()) => 0,
-                Err(e) => emit_err(out_fn, out_ctx, &e.to_string()),
+                Err(e) => emit_anyhow_err(last_err, out_fn, out_ctx, e),
             }
         }
         1 => {
@@ -1297,12 +1337,12 @@ fn handle_notify(
             };
             match notify(Event::Pending(&frames)) {
                 Ok(()) => 0,
-                Err(e) => emit_err(out_fn, out_ctx, &e.to_string()),
+                Err(e) => emit_anyhow_err(last_err, out_fn, out_ctx, e),
             }
         }
         2 => match notify(Event::Rendered) {
             Ok(()) => 0,
-            Err(e) => emit_err(out_fn, out_ctx, &e.to_string()),
+            Err(e) => emit_anyhow_err(last_err, out_fn, out_ctx, e),
         },
         3 => {
             let frame = match r.i32() {
@@ -1311,7 +1351,7 @@ fn handle_notify(
             };
             match notify(Event::Verified(frame)) {
                 Ok(()) => 0,
-                Err(e) => emit_err(out_fn, out_ctx, &e.to_string()),
+                Err(e) => emit_anyhow_err(last_err, out_fn, out_ctx, e),
             }
         }
         _ => emit_err(out_fn, out_ctx, "invalid frame event tag"),
@@ -1351,10 +1391,10 @@ unsafe extern "C" fn cb_resolve(
                         emit(out_fn, out_ctx, &[1u8]);
                         0
                     }
-                    Err(e) => emit_err(out_fn, out_ctx, &e.to_string()),
+                    Err(e) => emit_anyhow_err(&mut state.last_err, out_fn, out_ctx, e),
                 }
             }
-            CB_NOTIFY => handle_notify(&mut *state.notify, input, out_fn, out_ctx),
+            CB_NOTIFY => handle_notify(&mut *state.notify, &mut state.last_err, input, out_fn, out_ctx),
             _ => emit_err(out_fn, out_ctx, "unknown frame resolve callback"),
         }
     }));
@@ -1388,7 +1428,14 @@ unsafe extern "C" fn cb_pinned(
                         emit(out_fn, out_ctx, &bytes);
                         0
                     }
-                    Err(e) => emit_err(out_fn, out_ctx, &e.to_string()),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        *state
+                            .last_err
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
+                        emit_err(out_fn, out_ctx, &msg)
+                    }
                 }
             }
             CB_RESTORE => {
@@ -1401,7 +1448,14 @@ unsafe extern "C" fn cb_pinned(
                         emit(out_fn, out_ctx, &bytes);
                         0
                     }
-                    Err(e) => emit_err(out_fn, out_ctx, &e.to_string()),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        *state
+                            .last_err
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
+                        emit_err(out_fn, out_ctx, &msg)
+                    }
                 }
             }
             _ => emit_err(out_fn, out_ctx, "unknown frame pinned callback"),
@@ -1429,7 +1483,11 @@ unsafe extern "C" fn cb_check(
         let state = unsafe { &*(cb_ctx as usize as *const CheckState<'_>) };
         match (state.check)() {
             Ok(()) => 0,
-            Err(e) => emit_err(out_fn, out_ctx, &e.to_string()),
+            Err(e) => {
+                let msg = e.to_string();
+                *state.last_err.borrow_mut() = Some(e);
+                emit_err(out_fn, out_ctx, &msg)
+            }
         }
     }));
     match result {
@@ -1465,7 +1523,11 @@ unsafe extern "C" fn cb_replace(
         let replace = &mut *state.replace;
         match replace(Path::new(&src), Path::new(&dst)) {
             Ok(()) => 0,
-            Err(e) => emit_err(out_fn, out_ctx, &e.to_string()),
+            Err(e) => {
+                let msg = e.to_string();
+                state.last_err = Some(e);
+                emit_err(out_fn, out_ctx, &msg)
+            }
         }
     }));
     match result {

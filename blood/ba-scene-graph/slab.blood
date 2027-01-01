@@ -1718,6 +1718,12 @@ priv fn slb_patch_incremental_inner(s: Snapshot, patch: SnapshotPatch) -> Snapsh
             groups.push(Map.new<IdKey16, [u8; 32]>())
             gi = gi + 1u64
         }
+        let rmi: u64 = 0u64
+        while rmi < patch.entities_remove.len() {
+            let id = patch.entities_remove[rmi]
+            groups[id[0].to_u64()].insert(id_to_key(id), h_null())
+            rmi = rmi + 1u64
+        }
         let pi: u64 = 0u64
         while pi < patch.entities_put.len() {
             let e = patch.entities_put[pi].clone()
@@ -1725,12 +1731,6 @@ priv fn slb_patch_incremental_inner(s: Snapshot, patch: SnapshotPatch) -> Snapsh
             let h = r.record(3u16, Entity.encode(e))?
             groups[page].insert(id_to_key(e.id), h)
             pi = pi + 1u64
-        }
-        let rmi: u64 = 0u64
-        while rmi < patch.entities_remove.len() {
-            let id = patch.entities_remove[rmi]
-            groups[id[0].to_u64()].insert(id_to_key(id), h_null())
-            rmi = rmi + 1u64
         }
         pk = 0u64
         while pk < 256u64 {

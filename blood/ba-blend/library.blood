@@ -809,7 +809,14 @@ pub fn resolve_file_libraries(file: Blend, location: str) -> Option<(LinkedGraph
         return .None
     }
     let files: Vec<BlendOwned> = []
-    let root_parsed = BlendOwned.parse(file.bytes)
+    let root_parsed = if Blend.has_overlay(file) || Blend.is_structural(file) {
+        let .Ok(raw) = Blend.to_raw_bytes(file) else {
+            return .None
+        }
+        BlendOwned.parse(raw.view_of())
+    } else {
+        BlendOwned.parse(file.bytes)
+    }
     let .Ok(root_owned) = root_parsed else {
         return .None
     }

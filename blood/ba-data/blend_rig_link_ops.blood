@@ -742,6 +742,9 @@ priv fn brl_dec_writer_args(mut r: R) -> Result<(ba_blend.Compression, ba_blend.
         _ => return .Err("invalid compression mode"),
     }
     let mat_n = r.u64()?
+    if mat_n > r.rem() / 60u64 {
+        return .Err("truncated writer materials")
+    }
     let materials = Vec.with_capacity<ba_blend.WriterShader>(mat_n)
     let mi = 0u64
     while mi < mat_n {
@@ -768,6 +771,9 @@ priv fn brl_dec_writer_args(mut r: R) -> Result<(ba_blend.Compression, ba_blend.
         mi += 1u64
     }
     let mesh_n = r.u64()?
+    if mesh_n > r.rem() / 92u64 {
+        return .Err("truncated writer meshes")
+    }
     let meshes = Vec.with_capacity<ba_blend.WriterMeshObject>(mesh_n)
     let msi = 0u64
     while msi < mesh_n {
@@ -782,6 +788,9 @@ priv fn brl_dec_writer_args(mut r: R) -> Result<(ba_blend.Compression, ba_blend.
         }
         let positions = r.f32_3s()?
         let edges_n = r.u64()?
+        if edges_n > r.rem() / 8u64 {
+            return .Err("truncated writer edges")
+        }
         let edges = Vec.with_capacity<[i32; 2]>(edges_n)
         let ei = 0u64
         while ei < edges_n {
@@ -840,6 +849,9 @@ priv fn brl_dec_writer_args(mut r: R) -> Result<(ba_blend.Compression, ba_blend.
         world_color: world_color,
     }
     let names_n = r.u64()?
+    if names_n > r.rem() {
+        return .Err("truncated writer names")
+    }
     let names = Vec.with_capacity<Option<str>>(names_n)
     let ni = 0u64
     while ni < names_n {
@@ -853,63 +865,15 @@ priv fn brl_dec_writer_args(mut r: R) -> Result<(ba_blend.Compression, ba_blend.
 // Linked-graph callback bridge
 // ---------------------------------------------------------------------------
 
-priv struct brl_FileLibMeta {
-    old: u64,
-    flag: u16,
-    path: str,
-}
-
-priv struct brl_LoadState {
-    libs: Map<u64, Vec<brl_FileLibMeta>>,
-    pos: Map<u64, u64>,
-    next_id: u64,
-}
-
-priv fn brl_libs_meta(blend: ba_blend.Blend) -> Vec<brl_FileLibMeta> {
-    let libs = ba_blend.Blend.libraries(blend)
-    let out = Vec.with_capacity<brl_FileLibMeta>(libs.len())
-    let i = 0u64
-    while i < libs.len() {
-        if libs.get_view(i) is .Some(lib) {
-            out.push(brl_FileLibMeta {
-                old: lib.old,
-                flag: lib.flag,
-                path: lib.path.clone(),
-            })
-        }
-        i += 1u64
-    }
-    return out
-}
-
-priv fn brl_linked_load(cb_fp: u64, cb_ctx: u64, mut st: brl_LoadState, request: ba_blend.LibraryRequest) -> Result<Option<Vec<u8>>, str> needs { DataOs } {
-    let from_file = request.from_file
-    let lib_old = 0u64
-    let lib_flag = 0u16
-    if st.libs.lookup(from_file) is .Some(libs) {
-        let start = st.pos.lookup(from_file) ?? 0u64
-        let idx = start
-        let found = false
-        while idx < libs.len() && !found {
-            if libs[idx].path == request.raw_path {
-                lib_old = libs[idx].old
-                lib_flag = libs[idx].flag
-                found = true
-            }
-            idx += 1u64
-        }
-        if found {
-            st.pos.insert(from_file, idx)
-        }
-    }
+priv fn brl_linked_load(cb_fp: u64, cb_ctx: u64, request: ba_blend.LibraryRequest) -> Result<Option<Vec<u8>>, str> needs { DataOs } {
     let input = W.new()
-    input.u64(from_file)
-    input.u64(lib_old)
+    input.u64(request.from_file)
+    input.u64(request.library_old)
     input.str(request.raw_path)
     input.opt_str(request.from_path)
     input.str(request.resolved_path)
     input.u64(request.depth)
-    input.u16(lib_flag)
+    input.u16(request.flag)
     let (rc, resp) = dos_call_rust(cb_fp, cb_ctx, 1u32, input.view_of())
     if rc != 0i32 {
         return .Err(brl_cb_text(resp))
@@ -921,13 +885,6 @@ priv fn brl_linked_load(cb_fp: u64, cb_ctx: u64, mut st: brl_LoadState, request:
         return .Ok(.None)
     }
     let data = resp[1u64..resp.len()].to_vec()
-    let parsed = ba_blend.BlendOwned.parse(data)
-    if parsed is .Ok(owned) {
-        let view = owned.as_view()
-        let metas = brl_libs_meta(view)
-        st.libs.insert(st.next_id, metas)
-        st.next_id += 1u64
-    }
     return .Ok(.Some(data))
 }
 
@@ -1274,13 +1231,7 @@ priv fn brl_inner_linked_resolve(input: [u8], aux: [u8], wfp: u64, wctx: u64) ->
             max_depth: max_depth,
             max_files: max_files,
         }
-        let st = brl_LoadState {
-            libs: Map.new<u64, Vec<brl_FileLibMeta>>(),
-            pos: Map.new<u64, u64>(),
-            next_id: 1u64,
-        }
-        st.libs.insert(0u64, brl_libs_meta(f))
-        let res = ba_blend.LinkedGraph.resolve(f, options, { request => brl_linked_load(cb_fp, cb_ctx, mut st, request) })
+        let res = ba_blend.LinkedGraph.resolve(f, options, { request => brl_linked_load(cb_fp, cb_ctx, request) })
         match res {
             .Ok(graph) => {
                 let out = W.new()

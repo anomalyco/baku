@@ -2047,11 +2047,9 @@ priv fn gp_read_deform_verts(cd: Value, point_num: u64) -> Option<Vec<Vec<(u32, 
             return .None
         }
         let tw_raw = dv.int("totweight")
-        if tw_raw < 0i64 {
-            return .None
-        }
-        let totweight = tw_raw.to_u64()
-        let weights = Vec.with_capacity<(u32, f32)>(totweight)
+        let totweight = if tw_raw < 0i64 { 0u64 } else { tw_raw.to_u64() }
+        let weight_cap = if totweight < 16u64 { totweight } else { 16u64 }
+        let weights = Vec.with_capacity<(u32, f32)>(weight_cap)
         if totweight > 0u64 && dv.ptr("dw") != 0u64 {
             let dws = dv.array("dw")
             let dw_limit = if totweight < dws.len() { totweight } else { dws.len() }

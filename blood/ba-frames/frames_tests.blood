@@ -1003,7 +1003,9 @@ test "tf1 legacy json keys receipts manifests reports and deny unknown" {
         let f_badjson = "{"
         assert tf1_err(frm_frozen_from_json(std.bytes.of_str(f_badjson).view_of())) == "invalid JSON"
         let r_extra_stats = "{\"frame\":1,\"key\":\"k\",\"blob\":\"b\",\"pixels\":\"p\",\"bytes\":5,\"depth\":8,\"alpha\":false,\"stats\":{\"width\":8,\"height\":6,\"mean_luma\":1.5,\"min_luma\":0,\"max_luma\":1,\"std_luma\":0.5,\"clipped_pct\":0,\"is_blank\":false,\"extra\":1}}"
-        assert tf1_err(frm_receipt_from_json(std.bytes.of_str(r_extra_stats).view_of())) == "unknown field `extra`"
+        let r_extra = tf1_ok(frm_receipt_from_json(std.bytes.of_str(r_extra_stats).view_of()))?
+        assert r_extra.stats.width == 8u32
+        assert r_extra.stats.height == 6u32
         let r_unknown = "{\"frame\":1,\"key\":\"k\",\"blob\":\"b\",\"pixels\":\"p\",\"bytes\":5,\"depth\":8,\"alpha\":false,\"stats\":${stats_ok},\"extra\":1}"
         assert tf1_err(frm_receipt_from_json(std.bytes.of_str(r_unknown).view_of())) == "unknown field `extra`"
         let m_unknown = "{\"frozen\":${frozen_ok},\"frames\":[],\"extra\":1}"
@@ -1813,7 +1815,7 @@ test "tf1 pinned resolution versions and drift errors" {
         // cold pinned restore writes blobs and receipts
         let versions = Versions.new()
         let (m0, r0) = tf1_ok(store.resolve_pinned_with(proof, three, { f => tf1_receipt_try(proof, f) }, { f => .Ok(tf1_png(f)) }, mut versions))?
-        assert tf1_report_eq(r0, tf1_report_with_runs(3u64, 3u64, 0u64, 3u64, 0u64, [[1i32, 3i32, 1i32]]))
+        assert tf1_report_eq(r0, tf1_report_with_runs(3u64, 0u64, 0u64, 3u64, 0u64, [[1i32, 3i32, 1i32]]))
         let want_m0 = tf1_manifest_for(proof, three)
         assert tf1_manifest_eq(m0, want_m0)
         let snap = Versions.snapshot(versions)

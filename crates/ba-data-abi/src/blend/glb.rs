@@ -17,7 +17,7 @@ pub fn export(blend: &Blend<'_>, base: Option<&Path>) -> Result<Vec<u8>> {
     match base {
         Some(p) => {
             w.bool(true);
-            w.path(p);
+            w.try_path(p).map_err(Error::Invalid)?;
         }
         None => w.bool(false),
     }

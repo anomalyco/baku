@@ -798,9 +798,10 @@ pub mod native_v2 {
     // BloodPackageSpec / capabilities / manifest / guide wire codecs
     // =========================================================================
 
-    fn write_package(w: &mut W, b: &BloodPackageSpec) {
+    fn write_package(w: &mut W, b: &BloodPackageSpec) -> Result<(), NativeExtError> {
         w.str(&b.package_name);
-        w.str(&b.package_dir.to_string_lossy());
+        w.str(try_path_text(&b.package_dir)?);
+        Ok(())
     }
 
     fn read_package(r: &mut R<'_>) -> Result<BloodPackageSpec, String> {
@@ -838,7 +839,7 @@ pub mod native_v2 {
         })
     }
 
-    fn write_manifest(w: &mut W, m: &NativeExtManifest) {
+    fn write_manifest(w: &mut W, m: &NativeExtManifest) -> Result<(), NativeExtError> {
         w.str(&m.id);
         w.str(&m.version);
         w.str(&m.name);
@@ -855,18 +856,22 @@ pub mod native_v2 {
             w.str(k);
             w.str(v);
         }
-        w.str(&m.manifest_path.to_string_lossy());
-        w.str(&m.root_dir.to_string_lossy());
-        let lp = m.library_path.as_ref().map(|p| p.to_string_lossy().into_owned());
-        w.opt_str(lp.as_deref());
+        w.str(try_path_text(&m.manifest_path)?);
+        w.str(try_path_text(&m.root_dir)?);
+        let lp = match &m.library_path {
+            Some(p) => Some(try_path_text(p)?),
+            None => None,
+        };
+        w.opt_str(lp);
         match &m.blood_package {
             Some(b) => {
                 w.bool(true);
-                write_package(w, b);
+                write_package(w, b)?;
             }
             None => w.bool(false),
         }
         write_caps(w, &m.capabilities);
+        Ok(())
     }
 
     fn read_manifest(r: &mut R<'_>) -> Result<NativeExtManifest, String> {
@@ -922,17 +927,18 @@ pub mod native_v2 {
         }
     }
 
-    fn write_guide(w: &mut W, g: &ExtensionGuide) {
+    fn write_guide(w: &mut W, g: &ExtensionGuide) -> Result<(), NativeExtError> {
         w.str(&g.id);
         w.str(&g.dir_name);
         w.str(&g.summary);
-        w.str(&g.root_dir.to_string_lossy());
-        w.str(&g.path.to_string_lossy());
+        w.str(try_path_text(&g.root_dir)?);
+        w.str(try_path_text(&g.path)?);
         w.u64(g.subguides.len() as u64);
         for sg in &g.subguides {
             w.str(&sg.topic);
-            w.str(&sg.path.to_string_lossy());
+            w.str(try_path_text(&sg.path)?);
         }
+        Ok(())
     }
 
     fn read_guide(r: &mut R<'_>) -> Result<ExtensionGuide, String> {
@@ -961,7 +967,7 @@ pub mod native_v2 {
         rd_vec(r, 32, read_guide)
     }
 
-    fn write_ext_info(w: &mut W, x: &NativeExtInfo) {
+    fn write_ext_info(w: &mut W, x: &NativeExtInfo) -> Result<(), NativeExtError> {
         w.str(&x.ext_id);
         w.str(&x.version);
         w.str(&x.name);
@@ -1002,8 +1008,8 @@ pub mod native_v2 {
             w.str(&o.slot_id);
             w.u32(o.flags);
         }
-        w.str(&x.root_dir.to_string_lossy());
-        w.str(&x.assets_dir.to_string_lossy());
+        w.str(try_path_text(&x.root_dir)?);
+        w.str(try_path_text(&x.assets_dir)?);
         w.u64(x.actors.len() as u64);
         for a in &x.actors {
             w.str(&a.eval_id);
@@ -1024,6 +1030,7 @@ pub mod native_v2 {
             w.str(&l.slot_id);
             w.u32(l.flags);
         }
+        Ok(())
     }
 
     fn read_actor_info(r: &mut R<'_>) -> Result<NativeActorInfo, String> {
@@ -1417,7 +1424,7 @@ pub mod native_v2 {
             2 => Ok(PanelControlPayloadV2::Dropdown {
                 value: r.u32()?,
                 default: r.u32()?,
-                options: rd_vec(r, 24, |r| Ok((r.u32()?, r.str()?, r.str()?)))?,
+                options: rd_vec(r, 20, |r| Ok((r.u32()?, r.str()?, r.str()?)))?,
             }),
             3 => Ok(PanelControlPayloadV2::Toggle {
                 value: r.bool()?,
@@ -1460,7 +1467,7 @@ pub mod native_v2 {
         let title = r.str()?;
         let slot_id = r.str()?;
         let tabs = r.strs()?;
-        let sections = rd_vec(r, 32, |r| {
+        let sections = rd_vec(r, 26, |r| {
             let id = r.str()?;
             let title = r.str()?;
             let collapsible = r.bool()?;
@@ -1559,12 +1566,14 @@ pub mod native_v2 {
     // Manifest / guide / host-lookup API
     // =========================================================================
 
-    fn path_text(p: &Path) -> String {
-        p.to_string_lossy().into_owned()
-    }
-
-    fn paths_texts(paths: &[PathBuf]) -> Vec<String> {
-        paths.iter().map(|p| path_text(p)).collect()
+    fn try_path_text(p: &Path) -> Result<&str, NativeExtError> {
+        p.to_str().ok_or_else(|| NativeExtError::Io {
+            path: p.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "path is not valid UTF-8",
+            ),
+        })
     }
 
     /// Canonical short target triple for this host, e.g. `linux-x86_64`,
@@ -1616,7 +1625,7 @@ pub mod native_v2 {
         allow_generic: bool,
     ) -> NativeExtResult<Option<PathBuf>> {
         let mut w = W::new();
-        w.str(&path_text(root));
+        w.str(try_path_text(root)?);
         w.str(lib_name);
         w.str(target);
         w.bool(allow_generic);
@@ -1634,8 +1643,8 @@ pub mod native_v2 {
     /// be compiled with `blood build --release --emit cdylib`.
     pub fn blood_entry_for_dir(root: &Path, manifest: &NativeExtManifest) -> Option<PathBuf> {
         let mut w = W::new();
-        w.str(&path_text(root));
-        write_manifest(&mut w, manifest);
+        w.str(try_path_text(root).ok()?);
+        write_manifest(&mut w, manifest).ok()?;
         let out = must_raw(OP_EXT_BLOOD_ENTRY_FOR_DIR, &w.buf);
         rd(&out, "blood_entry_for_dir", |r| {
             Ok(r.opt_str()?.map(PathBuf::from))
@@ -1645,8 +1654,12 @@ pub mod native_v2 {
     /// Probe whether a shared library can be dynamically loaded on this host without
     /// invoking `ba_ext_init_blood`. Returns the full, unredacted loader error on failure.
     pub fn probe_library_loadable(lib_path: &Path) -> Result<(), String> {
+        let path_text = match try_path_text(lib_path) {
+            Ok(s) => s,
+            Err(_) => return Err("path is not valid UTF-8".to_owned()),
+        };
         let mut w = W::new();
-        w.str(&path_text(lib_path));
+        w.str(path_text);
         let (rc, out) = rpc_raw(OP_EXT_PROBE_LIBRARY_LOADABLE, &w.buf);
         if rc == 0 {
             Ok(())
@@ -1662,15 +1675,20 @@ pub mod native_v2 {
 
     pub fn parse_manifest_toml(manifest_path: &Path) -> NativeExtResult<NativeExtManifest> {
         let mut w = W::new();
-        w.str(&path_text(manifest_path));
+        w.str(try_path_text(manifest_path)?);
         let (rc, out) = rpc_raw(OP_EXT_PARSE_MANIFEST_TOML, &w.buf);
         finish("parse_manifest_toml", rc, out, read_manifest)
     }
 
     /// Default extension search directories.
     pub fn default_search_dirs(extra_dirs: &[PathBuf], project_dir: Option<&Path>) -> Vec<PathBuf> {
-        let extras = paths_texts(extra_dirs);
-        let proj = project_dir.map(path_text);
+        let mut extras = Vec::new();
+        for p in extra_dirs {
+            if let Ok(s) = try_path_text(p) {
+                extras.push(s.to_owned());
+            }
+        }
+        let proj = project_dir.and_then(|p| try_path_text(p).ok().map(str::to_owned));
         let mut w = W::new();
         w.strs(&extras);
         w.opt_str(proj.as_deref());
@@ -1686,17 +1704,35 @@ pub mod native_v2 {
         extra_dirs: &[PathBuf],
         project_dir: Option<&Path>,
     ) -> (Vec<NativeExtManifest>, Vec<NativeExtError>) {
-        let extras = paths_texts(extra_dirs);
-        let proj = project_dir.map(path_text);
+        let mut input_errors = Vec::new();
+        let mut extras = Vec::new();
+        for p in extra_dirs {
+            match try_path_text(p) {
+                Ok(s) => extras.push(s.to_owned()),
+                Err(e) => input_errors.push(e),
+            }
+        }
+        let proj = match project_dir {
+            Some(p) => match try_path_text(p) {
+                Ok(s) => Some(s.to_owned()),
+                Err(e) => {
+                    input_errors.push(e);
+                    None
+                }
+            },
+            None => None,
+        };
         let mut w = W::new();
         w.strs(&extras);
         w.opt_str(proj.as_deref());
         let out = must_raw(OP_EXT_DISCOVER_MANIFESTS, &w.buf);
-        rd(&out, "discover_manifests", |r| {
+        let (manifests, mut remote_errors) = rd(&out, "discover_manifests", |r| {
             let manifests = rd_vec(r, 1, read_manifest)?;
             let errors = rd_vec(r, 1, |r| Ok(read_err(r)))?;
             Ok((manifests, errors))
-        })
+        });
+        input_errors.append(&mut remote_errors);
+        (manifests, input_errors)
     }
 
     /// Return `true` when `raw` is a safe single-segment topic slug (no `..`,
@@ -1740,7 +1776,9 @@ pub mod native_v2 {
     /// List sorted, deduplicated sub-topic names for `guide`.
     pub fn guide_topic_names(guide: &ExtensionGuide, body: &str) -> Vec<String> {
         let mut w = W::new();
-        write_guide(&mut w, guide);
+        if write_guide(&mut w, guide).is_err() {
+            return Vec::new();
+        }
         w.str(body);
         let out = must_raw(OP_EXT_GUIDE_TOPIC_NAMES, &w.buf);
         rd(&out, "guide_topic_names", |r| r.strs())
@@ -1752,7 +1790,7 @@ pub mod native_v2 {
         topic: &str,
     ) -> Option<&'a ExtensionSubGuide> {
         let mut w = W::new();
-        write_guide(&mut w, guide);
+        let Ok(()) = write_guide(&mut w, guide) else { return None };
         w.str(topic);
         let out = must_raw(OP_EXT_FIND_SUBGUIDE, &w.buf);
         let hit = rd(&out, "find_subguide", |r| {
@@ -1764,13 +1802,18 @@ pub mod native_v2 {
         });
         let (topic_found, path_found) = hit?;
         guide.subguides.iter().find(|sg| {
-            sg.topic == topic_found && sg.path.to_string_lossy().as_ref() == path_found.as_str()
+            sg.topic == topic_found && sg.path.to_str() == Some(path_found.as_str())
         })
     }
 
     /// Discover installed extension guides across the explicit `dirs` list.
     pub fn discover_guides_in_dirs(dirs: &[PathBuf]) -> Vec<ExtensionGuide> {
-        let texts = paths_texts(dirs);
+        let mut texts = Vec::new();
+        for p in dirs {
+            if let Ok(s) = try_path_text(p) {
+                texts.push(s.to_owned());
+            }
+        }
         let mut w = W::new();
         w.strs(&texts);
         let out = must_raw(OP_EXT_DISCOVER_GUIDES_IN_DIRS, &w.buf);
@@ -1779,8 +1822,13 @@ pub mod native_v2 {
 
     /// Discover installed extension guides across the default search dirs.
     pub fn discover_guides(extra_dirs: &[PathBuf], project_dir: Option<&Path>) -> Vec<ExtensionGuide> {
-        let extras = paths_texts(extra_dirs);
-        let proj = project_dir.map(path_text);
+        let mut extras = Vec::new();
+        for p in extra_dirs {
+            if let Ok(s) = try_path_text(p) {
+                extras.push(s.to_owned());
+            }
+        }
+        let proj = project_dir.and_then(|p| try_path_text(p).ok().map(str::to_owned));
         let mut w = W::new();
         w.strs(&extras);
         w.opt_str(proj.as_deref());
@@ -1794,7 +1842,9 @@ pub mod native_v2 {
         let mut w = W::new();
         w.u64(guides.len() as u64);
         for g in guides {
-            write_guide(&mut w, g);
+            if write_guide(&mut w, g).is_err() {
+                return None;
+            }
         }
         w.str(query);
         let out = must_raw(OP_EXT_FIND_GUIDE, &w.buf);
@@ -1866,7 +1916,9 @@ pub mod native_v2 {
         let mut w = W::new();
         w.u64(list.len() as u64);
         for x in list {
-            write_ext_info(&mut w, x);
+            if write_ext_info(&mut w, x).is_err() {
+                return Vec::new();
+            }
         }
         must_raw(OP_EXT_ENCODE_EXT_LIST_V2, &w.buf)
     }
@@ -1979,21 +2031,24 @@ pub mod native_v2 {
             manifest: Option<&NativeExtManifest>,
         ) -> NativeExtResult<Self> {
             let mut w = W::new();
-            w.str(&path_text(lib_path));
+            w.str(try_path_text(lib_path)?);
             w.u64(lookup_addr);
             match blood_package {
                 Some(b) => {
                     w.bool(true);
-                    write_package(&mut w, b);
+                    write_package(&mut w, b)?;
                 }
                 None => w.bool(false),
             }
-            let root_s = package_root.map(path_text);
-            w.opt_str(root_s.as_deref());
+            let root_s = match package_root {
+                Some(p) => Some(try_path_text(p)?),
+                None => None,
+            };
+            w.opt_str(root_s);
             match manifest {
                 Some(m) => {
                     w.bool(true);
-                    write_manifest(&mut w, m);
+                    write_manifest(&mut w, m)?;
                 }
                 None => w.bool(false),
             }
@@ -2169,7 +2224,7 @@ pub mod native_v2 {
         fn load_path_mode(&self, path: &Path, mode: u8, lookup: u64) -> NativeExtResult<NativeExtInfo> {
             let mut w = W::new();
             w.u64(self.handle);
-            w.str(&path_text(path));
+            w.str(try_path_text(path)?);
             w.u8(mode);
             w.u64(lookup);
             let (rc, out) = rpc_raw(OP_EXT_REG_LOAD_PATH, &w.buf);
@@ -2209,18 +2264,36 @@ pub mod native_v2 {
             extra_dirs: &[PathBuf],
             project_dir: Option<&Path>,
         ) -> (Vec<NativeExtInfo>, Vec<NativeExtError>) {
-            let extras = paths_texts(extra_dirs);
-            let proj = project_dir.map(path_text);
+            let mut input_errors = Vec::new();
+            let mut extras = Vec::new();
+            for p in extra_dirs {
+                match try_path_text(p) {
+                    Ok(s) => extras.push(s.to_owned()),
+                    Err(e) => input_errors.push(e),
+                }
+            }
+            let proj = match project_dir {
+                Some(p) => match try_path_text(p) {
+                    Ok(s) => Some(s.to_owned()),
+                    Err(e) => {
+                        input_errors.push(e);
+                        None
+                    }
+                },
+                None => None,
+            };
             let mut w = W::new();
             w.u64(self.handle);
             w.strs(&extras);
             w.opt_str(proj.as_deref());
             let out = must_raw(OP_EXT_REG_DISCOVER_AND_LOAD, &w.buf);
-            rd(&out, "discover_and_load", |r| {
+            let (infos, mut remote_errors) = rd(&out, "discover_and_load", |r| {
                 let infos = rd_vec(r, 8, read_ext_info)?;
                 let errs = rd_vec(r, 1, |r| Ok(read_err(r)))?;
                 Ok((infos, errs))
-            })
+            });
+            input_errors.append(&mut remote_errors);
+            (infos, input_errors)
         }
 
         pub fn list(&self) -> Vec<NativeExtInfo> {

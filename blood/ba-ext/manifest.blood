@@ -83,11 +83,16 @@ priv fn exm_req_str(table: toml.Value, section: str, key: str, path: str) -> Res
 }
 
 priv fn exm_opt_str_alias(table: toml.Value, section: str, primary: str, alias: str, path: str) -> Result<Option<str>, NativeExtError> {
-    if toml.Value.get(table.clone(), primary.clone()) is .Some(_) {
+    let has_primary = toml.Value.get(table.clone(), primary.clone()) is .Some(_)
+    let has_alias = toml.Value.get(table.clone(), alias.clone()) is .Some(_)
+    if has_primary && has_alias {
+        return .Err(exm_parse_err(path, "duplicate field `${section}.${primary}`"))
+    }
+    if has_primary {
         let v = exm_req_str(table, section, primary, path)?
         return .Ok(.Some(v))
     }
-    if toml.Value.get(table.clone(), alias.clone()) is .Some(_) {
+    if has_alias {
         let v = exm_req_str(table, section, alias, path)?
         return .Ok(.Some(v))
     }
@@ -110,10 +115,15 @@ priv fn exm_opt_u32(table: toml.Value, section: str, key: str, path: str) -> Res
 }
 
 priv fn exm_opt_u32_alias(table: toml.Value, section: str, primary: str, alias: str, path: str) -> Result<Option<u32>, NativeExtError> {
-    if toml.Value.get(table.clone(), primary.clone()) is .Some(_) {
+    let has_primary = toml.Value.get(table.clone(), primary.clone()) is .Some(_)
+    let has_alias = toml.Value.get(table.clone(), alias.clone()) is .Some(_)
+    if has_primary && has_alias {
+        return .Err(exm_parse_err(path, "duplicate field `${section}.${primary}`"))
+    }
+    if has_primary {
         return exm_opt_u32(table, section, primary, path)
     }
-    if toml.Value.get(table.clone(), alias.clone()) is .Some(_) {
+    if has_alias {
         return exm_opt_u32(table, section, alias, path)
     }
     .Ok(.None)
@@ -627,17 +637,22 @@ pub fn default_search_dirs(extra_dirs: Vec<str>, project_dir: Option<str>) -> Ve
         let base = std.path.join_in(flavor, proj, ".baku")
         exm_push_unique(mut dirs, std.path.join_in(flavor, base, "extensions"))
     }
+    let xdg_used = false
     if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
         if xdg.len() > 0u64 {
             let base = std.path.join_in(flavor, xdg, "baku")
             exm_push_unique(mut dirs, std.path.join_in(flavor, base, "extensions"))
+            xdg_used = true
         }
-    } else if std.sys.Env.var("HOME") is .Some(home) {
-        if home.len() > 0u64 {
-            let p1 = std.path.join_in(flavor, home, ".local")
-            let p2 = std.path.join_in(flavor, p1, "share")
-            let p3 = std.path.join_in(flavor, p2, "baku")
-            exm_push_unique(mut dirs, std.path.join_in(flavor, p3, "extensions"))
+    }
+    if !xdg_used {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            if home.len() > 0u64 {
+                let p1 = std.path.join_in(flavor, home, ".local")
+                let p2 = std.path.join_in(flavor, p1, "share")
+                let p3 = std.path.join_in(flavor, p2, "baku")
+                exm_push_unique(mut dirs, std.path.join_in(flavor, p3, "extensions"))
+            }
         }
     }
     dirs

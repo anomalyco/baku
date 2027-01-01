@@ -38,6 +38,7 @@ pub const OP_BLEND_FROM_EDIT_PARTS: u32 = 0x011Eu32
 pub const OP_BLEND_DNA_PARSE: u32 = 0x011Fu32
 pub const OP_BLEND_DNA_ENCODE: u32 = 0x0120u32
 pub const OP_BLEND_DNA_GET: u32 = 0x0121u32
+pub const OP_BLEND_DNA_DROP: u32 = 0x0137u32
 pub const OP_BLEND_HEADER_PARSE: u32 = 0x0122u32
 pub const OP_BLEND_HEADER_ENCODE: u32 = 0x0123u32
 pub const OP_BLEND_HEADER_VALIDATE: u32 = 0x0124u32
@@ -90,6 +91,8 @@ pub linear struct BcStore {
     pub layout_refs: Map<u64, u64>
     pub overlay_refs: Map<u64, u64>
     pub index_refs: Map<u64, u64>
+    pub dna_refs: Map<u64, u64>
+    pub dna_hash: Map<u64, u64>
     pub dna_by_hash: Map<u64, u64>
     pub dna_raw: Map<u64, Vec<u8>>
 }
@@ -106,6 +109,8 @@ priv fn bc_store_new() -> BcStore {
         layout_refs: Map.new<u64, u64>()
         overlay_refs: Map.new<u64, u64>()
         index_refs: Map.new<u64, u64>()
+        dna_refs: Map.new<u64, u64>()
+        dna_hash: Map.new<u64, u64>()
         dna_by_hash: Map.new<u64, u64>()
         dna_raw: Map.new<u64, Vec<u8>>()
     }
@@ -123,6 +128,8 @@ priv fn bc_store_drop(move s: BcStore) {
         layout_refs: _,
         overlay_refs: _,
         index_refs: _,
+        dna_refs: _,
+        dna_hash: _,
         dna_by_hash: _,
         dna_raw: _,
     } = move s
@@ -183,9 +190,44 @@ priv fn bc_retain_all(mut st: BcStore, doc: BlendDoc) {
     bc_ref_inc(mut st.layout_refs, doc.layout_id)
     bc_ref_inc(mut st.overlay_refs, doc.overlay_id)
     bc_ref_inc(mut st.index_refs, doc.index_id)
+    bc_ref_inc(mut st.dna_refs, doc.dna_id)
 }
 
-priv fn bc_release_all(mut st: BcStore, doc: BlendDoc) {
+priv fn bc_dna_dec_locked(mut st: BcStore, id: u64) -> Option<u64> {
+    let n = match st.dna_refs.lookup(id) { .Some(v) => v, .None => 0u64 }
+    if n == 0u64 {
+        return Option.None
+    }
+    if n > 1u64 {
+        st.dna_refs.insert(id, n - 1u64)
+        return Option.None
+    }
+    let _ = st.dna_refs.remove(id)
+    let _ = st.dna_raw.remove(id)
+    match st.dna_hash.lookup(id) {
+        .Some(h) => {
+            let _ = st.dna_hash.remove(id)
+            match st.dna_by_hash.lookup(h) {
+                .Some(v) => {
+                    if v == id {
+                        let _ = st.dna_by_hash.remove(h)
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    Option.Some(id)
+}
+
+priv fn bc_dna_remove_slot(id: u64) needs { DataOs } {
+    let root = st_root<ba_blend.Dna>(SLOT_BLEND_DNAS)
+    let _ = std.sync.Shared.with_mutex(root, { mut t => st_remove<ba_blend.Dna>(mut t, id) })
+    std.sync.Shared.release_mutex_with(root, { move t => st_drop<ba_blend.Dna>(move t) })
+}
+
+priv fn bc_release_all(mut st: BcStore, doc: BlendDoc) -> Option<u64> {
     let bid = doc.backing_id
     let bn = match st.backing_refs.lookup(bid) { .Some(v) => v, .None => 0u64 }
     if bn <= 1u64 {
@@ -221,6 +263,7 @@ priv fn bc_release_all(mut st: BcStore, doc: BlendDoc) {
     } else {
         st.index_refs.insert(iid, inum - 1u64)
     }
+    bc_dna_dec_locked(mut st, doc.dna_id)
 }
 
 priv fn bc_doc_lookup(root: std.sync.Shared<std.sync.Mutex<BcStore>>, handle: u64) -> Option<BlendDoc> needs { DataOs } {
@@ -238,29 +281,45 @@ priv fn bc_doc_insert(root: std.sync.Shared<std.sync.Mutex<BcStore>>, move doc: 
 }
 
 priv fn bc_doc_replace(root: std.sync.Shared<std.sync.Mutex<BcStore>>, handle: u64, move doc: BlendDoc) -> bool needs { DataOs } {
-    std.sync.Shared.with_mutex(root, { mut st => {
+    let res = std.sync.Shared.with_mutex(root, { mut st => {
         match st.docs.lookup(handle) {
             .Some(old) => {
                 bc_retain_all(mut st, doc)
                 st.docs.insert(handle, move doc)
-                bc_release_all(mut st, old)
-                true
+                let freed = bc_release_all(mut st, old)
+                let fid: u64 = match freed {
+                    .Some(id) => id
+                    .None => 0u64
+                }
+                (true, fid)
             }
-            .None => false
+            .None => (false, 0u64)
         }
     } })
+    if res.1 != 0u64 {
+        bc_dna_remove_slot(res.1)
+    }
+    res.0
 }
 
 priv fn bc_doc_remove(root: std.sync.Shared<std.sync.Mutex<BcStore>>, handle: u64) -> bool needs { DataOs } {
-    std.sync.Shared.with_mutex(root, { mut st => {
+    let res = std.sync.Shared.with_mutex(root, { mut st => {
         match st.docs.remove(handle) {
             .Some(old) => {
-                bc_release_all(mut st, old)
-                true
+                let freed = bc_release_all(mut st, old)
+                let fid: u64 = match freed {
+                    .Some(id) => id
+                    .None => 0u64
+                }
+                (true, fid)
             }
-            .None => false
+            .None => (false, 0u64)
         }
     } })
+    if res.1 != 0u64 {
+        bc_dna_remove_slot(res.1)
+    }
+    res.0
 }
 
 priv fn bc_add_backing(root: std.sync.Shared<std.sync.Mutex<BcStore>>, move bytes: Vec<u8>) -> (u64, u64, u64) needs { DataOs } {
@@ -348,7 +407,10 @@ priv fn bc_dna_lookup_or_insert(payload: [u8], move dna: ba_blend.Dna) -> u64 ne
     let existing = std.sync.Shared.with_mutex(store, { mut st => {
         match st.dna_by_hash.lookup(h) {
             .Some(id) => match st.dna_raw.lookup(id) {
-                .Some(raw) => if bc_bytes_eq(raw, payload) { Option.Some(id) } else { Option.None }
+                .Some(raw) => if bc_bytes_eq(raw, payload) {
+                    bc_ref_inc(mut st.dna_refs, id)
+                    Option.Some(id)
+                } else { Option.None }
                 .None => Option.None
             }
             .None => Option.None
@@ -362,12 +424,61 @@ priv fn bc_dna_lookup_or_insert(payload: [u8], move dna: ba_blend.Dna) -> u64 ne
         .None => {}
     }
     let new_id = bc_dna_insert(move dna)
-    std.sync.Shared.with_mutex(store, { mut st => {
-        st.dna_by_hash.insert(h, new_id)
-        st.dna_raw.insert(new_id, payload.to_vec())
+    let winner: Option<u64> = std.sync.Shared.with_mutex(store, { mut st => {
+        let found: Option<u64> = match st.dna_by_hash.lookup(h) {
+            .Some(id) => match st.dna_raw.lookup(id) {
+                .Some(raw) => if bc_bytes_eq(raw, payload) {
+                    bc_ref_inc(mut st.dna_refs, id)
+                    Option<u64>.Some(id)
+                } else { Option<u64>.None }
+                .None => Option<u64>.None
+            }
+            .None => Option<u64>.None
+        }
+        match found {
+            .Some(id) => Option<u64>.Some(id)
+            .None => {
+                bc_ref_inc(mut st.dna_refs, new_id)
+                st.dna_hash.insert(new_id, h)
+                st.dna_raw.insert(new_id, payload.to_vec())
+                st.dna_by_hash.insert(h, new_id)
+                Option<u64>.None
+            }
+        }
     } })
     bc_store_release(store)
-    new_id
+    match winner {
+        .Some(id) => {
+            bc_dna_remove_slot(new_id)
+            id
+        }
+        .None => new_id
+    }
+}
+
+priv fn bc_dna_retain_id(id: u64) -> bool needs { DataOs } {
+    let store = bc_store_root()
+    let ok = std.sync.Shared.with_mutex(store, { mut st => {
+        match st.dna_refs.lookup(id) {
+            .Some(n) => {
+                st.dna_refs.insert(id, n + 1u64)
+                true
+            }
+            .None => false
+        }
+    } })
+    bc_store_release(store)
+    ok
+}
+
+priv fn bc_dna_release_id(id: u64) needs { DataOs } {
+    let store = bc_store_root()
+    let freed = std.sync.Shared.with_mutex(store, { mut st => bc_dna_dec_locked(mut st, id) })
+    bc_store_release(store)
+    match freed {
+        .Some(fid) => bc_dna_remove_slot(fid)
+        .None => {}
+    }
 }
 
 priv fn bc_dna_from_layout(raw: [u8], layout: ba_blend.BlockLayout, move dna: ba_blend.Dna) -> u64 needs { DataOs } {
@@ -378,25 +489,33 @@ priv fn bc_dna_from_layout(raw: [u8], layout: ba_blend.BlockLayout, move dna: ba
 
 priv fn bc_layout_for_raw(raw: [u8], prev_dna_id: u64) -> Result<(ba_blend.Header, ba_blend.BlockLayout, u64), ba_blend.BlendError> needs { DataOs } {
     if prev_dna_id != 0u64 {
-        match bc_dna_get(prev_dna_id) {
-            .Some(pd) => {
-                let res = std.sync.Shared.with(pd, { dv => ba_blend.blend_parse_layout(raw, Option.Some(dv)) })
-                std.sync.Shared.release(pd)
-                match res {
-                    .Ok(v) => {
-                        let (header, layout, dna_opt) = v
-                        match dna_opt {
-                            .Some(d) => {
-                                let id = bc_dna_from_layout(raw, layout, move d)
-                                return .Ok((header, layout, id))
+        if bc_dna_retain_id(prev_dna_id) {
+            match bc_dna_get(prev_dna_id) {
+                .Some(pd) => {
+                    let res = std.sync.Shared.with(pd, { dv => ba_blend.blend_parse_layout(raw, Option.Some(dv)) })
+                    std.sync.Shared.release(pd)
+                    match res {
+                        .Ok(v) => {
+                            let (header, layout, dna_opt) = v
+                            match dna_opt {
+                                .Some(d) => {
+                                    let id = bc_dna_from_layout(raw, layout, move d)
+                                    bc_dna_release_id(prev_dna_id)
+                                    return .Ok((header, layout, id))
+                                }
+                                .None => return .Ok((header, layout, prev_dna_id))
                             }
-                            .None => return .Ok((header, layout, prev_dna_id))
+                        }
+                        .Err(e) => {
+                            bc_dna_release_id(prev_dna_id)
+                            return .Err(e)
                         }
                     }
-                    .Err(e) => return .Err(e)
+                }
+                .None => {
+                    bc_dna_release_id(prev_dna_id)
                 }
             }
-            .None => {}
         }
     }
     let res = ba_blend.blend_parse_layout(raw, Option.None)
@@ -804,6 +923,7 @@ pub fn bd_insert_owned(move owned: ba_blend.BlendOwned) -> (u64, u64, u64, u64, 
         slen,
         structural,
     )
+    bc_dna_release_id(dna_id)
     bc_store_release(root)
     (handle, base_ptr, base_len, backing_id, dna_id)
 }
@@ -1097,6 +1217,7 @@ priv fn bc_make_view(
 priv fn bc_read_delta(mut r: R) -> Result<ba_blend.BlockDelta, str> {
     let d = ba_blend.BlockDelta.empty()
     let added_n = r.u64()?
+    if added_n > r.rem() / 37u64 { return .Err("truncated delta") }
     let ai: u64 = 0u64
     while ai < added_n {
         let owner = r.opt_u64()?
@@ -1115,6 +1236,7 @@ priv fn bc_read_delta(mut r: R) -> Result<ba_blend.BlockDelta, str> {
         di += 1u64
     }
     let del_data_n = r.u64()?
+    if del_data_n > r.rem() / 16u64 { return .Err("truncated delta") }
     let ddi: u64 = 0u64
     while ddi < del_data_n {
         let a = r.u64()?
@@ -1123,6 +1245,7 @@ priv fn bc_read_delta(mut r: R) -> Result<ba_blend.BlockDelta, str> {
         ddi += 1u64
     }
     let ch_ids_n = r.u64()?
+    if ch_ids_n > r.rem() / 16u64 { return .Err("truncated delta") }
     let ci: u64 = 0u64
     while ci < ch_ids_n {
         let old = r.u64()?
@@ -1131,6 +1254,7 @@ priv fn bc_read_delta(mut r: R) -> Result<ba_blend.BlockDelta, str> {
         ci += 1u64
     }
     let ch_data_n = r.u64()?
+    if ch_data_n > r.rem() / 24u64 { return .Err("truncated delta") }
     let cd: u64 = 0u64
     while cd < ch_data_n {
         let owner = r.u64()?
@@ -1144,6 +1268,7 @@ priv fn bc_read_delta(mut r: R) -> Result<ba_blend.BlockDelta, str> {
 
 priv fn bc_read_overrides(mut r: R) -> Result<Vec<(u64, Vec<u8>)>, str> {
     let n = r.u64()?
+    if n > r.rem() / 16u64 { return .Err("truncated overrides") }
     let out = Vec.with_capacity<(u64, Vec<u8>)>(n)
     let i: u64 = 0u64
     while i < n {
@@ -1206,6 +1331,7 @@ priv fn bc_h_parse(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str>
         raw_len,
         false,
     )
+    bc_dna_release_id(dna_id)
     let w = W.new()
     let _ = bc_emit_meta(mut w, root, handle)
     bc_store_release(root)
@@ -1294,13 +1420,78 @@ priv fn bc_h_meta(mut r: R, wfp: u64, wctx: u64) -> Result<i32, str> needs { Dat
 priv fn bc_h_blocks(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs, std.sys.Fs, std.sys.Env } {
     let handle = r.u64()?
     .Ok(bd_with_view(handle, aux, wfp, wctx, { view =>
-        let bs = view.blocks_vec()
         let w = W.new()
-        w.u64(bs.len())
-        let i: u64 = 0u64
-        while i < bs.len() {
-            bc_w_block(mut w, bs[i])
-            i += 1u64
+        if view.is_structural() {
+            let ml = view.materialize_layout()
+            let n = ml.layout.blocks.len()
+            w.u64(n)
+            w.bool(true)
+            let i: u64 = 0u64
+            while i < n {
+                let b = ml.layout.blocks[i]
+                bc_w_block(mut w, b)
+                let rs = ml.raw_starts[i]
+                w.u64(rs)
+                let p = view.payload_by_raw_start(rs, b.len)
+                let ptr = if p.len() == b.len { DataOs.slice_ptr(p) } else { 0u64 }
+                w.u64(ptr)
+                i += 1u64
+            }
+            let ikeys = ml.layout.index.keys_view()
+            w.u64(ikeys.len())
+            let ki: u64 = 0u64
+            while ki < ikeys.len() {
+                let k = ikeys[ki]
+                w.u64(k)
+                match ml.layout.index.lookup(k) {
+                    .Some(idx) => w.u64(idx)
+                    .None => w.u64(0u64)
+                }
+                ki += 1u64
+            }
+            let ukeys = ml.layout.unique_data.keys_view()
+            let ucount: u64 = 0u64
+            let ui: u64 = 0u64
+            while ui < ukeys.len() {
+                let k = ukeys[ui]
+                match ml.layout.unique_data.lookup(k) {
+                    .Some(idx) => {
+                        if idx < n {
+                            ucount += 1u64
+                        }
+                    }
+                    .None => {}
+                }
+                ui += 1u64
+            }
+            w.u64(ucount)
+            let uj: u64 = 0u64
+            while uj < ukeys.len() {
+                let k = ukeys[uj]
+                match ml.layout.unique_data.lookup(k) {
+                    .Some(idx) => {
+                        if idx < n {
+                            w.u64(k)
+                            w.u64(idx)
+                        }
+                    }
+                    .None => {}
+                }
+                uj += 1u64
+            }
+        } else {
+            let n = view.layout.blocks.len()
+            w.u64(n)
+            w.bool(false)
+            let i: u64 = 0u64
+            while i < n {
+                let b = view.layout.blocks[i]
+                bc_w_block(mut w, b)
+                let p = view.payload_by_raw_start(b.start, b.len)
+                let ptr = if p.len() == b.len { DataOs.slice_ptr(p) } else { 0u64 }
+                w.u64(ptr)
+                i += 1u64
+            }
         }
         dos_ok(wfp, wctx, W.into_vec(move w))
     }))
@@ -1376,12 +1567,26 @@ priv fn bc_h_resolve(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result<i32, st
                 .None => Option.None
             }
         } else if mode == 5u8 {
-            match view.block_raw(old) {
-                .Some(b) => {
-                    let real = view.real_start(b.start)
-                    Option.Some(ba_blend.Block { code: b.code, old: b.old, sdna: b.sdna, count: b.count, len: b.len, start: real })
+            if view.is_structural() {
+                let ml = view.materialize_layout()
+                let n = ml.layout.blocks.len()
+                let idx_opt: Option<u64> = match ml.layout.index.lookup(old) {
+                    .Some(i) => if i < n { Option.Some(i) } else { Option.None }
+                    .None => Option.None
                 }
-                .None => Option.None
+                let chosen: Option<u64> = match idx_opt {
+                    .Some(i) => Option.Some(i)
+                    .None => match ml.layout.unique_data.lookup(old) {
+                        .Some(i) => if i < n { Option.Some(i) } else { Option.None }
+                        .None => Option.None
+                    }
+                }
+                match chosen {
+                    .Some(i) => Option.Some(ml.layout.blocks[i])
+                    .None => Option.None
+                }
+            } else {
+                view.block_raw(old)
             }
         } else {
             Option.None
@@ -1881,6 +2086,7 @@ priv fn bc_h_from_edit_bytes(mut r: R, aux: [u8], wfp: u64, wctx: u64) -> Result
         raw_len,
         false,
     )
+    bc_dna_release_id(dna_id)
     let w = W.new()
     let _ = bc_emit_meta(mut w, root, handle)
     bc_store_release(root)
@@ -1915,14 +2121,37 @@ priv fn bc_h_dna_encode(mut r: R, wfp: u64, wctx: u64) -> Result<i32, str> needs
 
 priv fn bc_h_dna_get(mut r: R, wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
     let id = r.u64()?
+    let store = bc_store_root()
+    let ok = std.sync.Shared.with_mutex(store, { mut st => {
+        match st.dna_refs.lookup(id) {
+            .Some(n) => {
+                st.dna_refs.insert(id, n + 1u64)
+                true
+            }
+            .None => false
+        }
+    } })
+    bc_store_release(store)
+    if !ok {
+        return .Ok(dos_proto_err(wfp, wctx, "unknown DNA id ${id}"))
+    }
     let dh = match bc_dna_get(id) {
         .Some(v) => v
-        .None => return .Ok(dos_proto_err(wfp, wctx, "unknown DNA id ${id}"))
+        .None => {
+            bc_dna_release_id(id)
+            return .Ok(dos_proto_err(wfp, wctx, "unknown DNA id ${id}"))
+        }
     }
     let w = W.new()
     std.sync.Shared.with(dh, { d => bc_dna_schema_wire(mut w, d) })
     std.sync.Shared.release(dh)
     .Ok(dos_ok(wfp, wctx, W.into_vec(move w)))
+}
+
+priv fn bc_h_dna_drop(mut r: R, wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
+    let id = r.u64()?
+    bc_dna_release_id(id)
+    .Ok(dos_ok(wfp, wctx, []))
 }
 
 priv fn bc_h_header_parse_in(input: [u8], wfp: u64, wctx: u64) -> Result<i32, str> needs { DataOs } {
@@ -2477,6 +2706,12 @@ pub fn dispatch_blend_core(
     }
     if op == OP_BLEND_DNA_GET {
         return match bc_h_dna_get(mut R.new(input), wfp, wctx) {
+            .Ok(rc) => rc
+            .Err(msg) => dos_proto_err(wfp, wctx, msg)
+        }
+    }
+    if op == OP_BLEND_DNA_DROP {
+        return match bc_h_dna_drop(mut R.new(input), wfp, wctx) {
             .Ok(rc) => rc
             .Err(msg) => dos_proto_err(wfp, wctx, msg)
         }

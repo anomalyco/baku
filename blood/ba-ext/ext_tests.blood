@@ -215,7 +215,7 @@ test "manifest parses valid v3 fields aliases capabilities releases entry and bl
     }
 }
 
-test "manifest accepts runtime section and abi library_name aliases with primary precedence" {
+test "manifest accepts runtime section and abi library_name aliases" {
     provide { std.sys.Host, ExtOs } {
         let td = std.r#test.TempDir.with_prefix("te1-manifest-alias")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -233,7 +233,7 @@ test "manifest accepts runtime section and abi library_name aliases with primary
         assert rm.name == "baku.runtime_demo"
         assert rm.library_path is .Some(_)
 
-        let native_toml = "[extension]\nid = \"baku.native_alias\"\nversion = \"0.1.0\"\n\n[native]\nabi_version = 3\nabi = 99\nlibrary = \"  natdemo  \"\nlibrary_name = \"ignored\"\n"
+        let native_toml = "[extension]\nid = \"baku.native_primary\"\nversion = \"0.1.0\"\n\n[native]\nabi_version = 3\nlibrary = \"  natdemo  \"\n"
         let native_path = te1_add_file(base.clone(), "nat/extension.toml", native_toml)?
         let _ = te1_add_host_lib(base, "nat", "natdemo")?
         let nm = match parse_manifest_toml(native_path) {
@@ -253,6 +253,32 @@ test "manifest accepts runtime section and abi library_name aliases with primary
         }
         assert nam.abi_version == 3u32
         assert nam.library_name == "natdemo"
+    }
+}
+
+test "manifest rejects duplicate alias fields" {
+    provide { std.sys.Host, ExtOs } {
+        let td = std.r#test.TempDir.with_prefix("te1-manifest-dup-alias")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path()
+
+        let dup_abi = "[extension]\nid = \"baku.dup_abi\"\nversion = \"0.1.0\"\n\n[native]\nabi_version = 3\nabi = 3\nlibrary = \"dupabi\"\n"
+        let pa = te1_add_file(base.clone(), "dup_abi/extension.toml", dup_abi)?
+        let .Err(ea) = parse_manifest_toml(pa.clone()) else { assert false; return }
+        assert NativeExtError.tag(ea.clone()) == 1u8
+        assert NativeExtError.format(ea) == "TOML manifest parse error in ${pa}: duplicate field `native.abi_version`"
+
+        let dup_library = "[extension]\nid = \"baku.dup_library\"\nversion = \"0.1.0\"\n\n[native]\nabi_version = 3\nlibrary = \"duplib\"\nlibrary_name = \"duplib\"\n"
+        let pl = te1_add_file(base.clone(), "dup_library/extension.toml", dup_library)?
+        let .Err(el) = parse_manifest_toml(pl.clone()) else { assert false; return }
+        assert NativeExtError.tag(el.clone()) == 1u8
+        assert NativeExtError.format(el) == "TOML manifest parse error in ${pl}: duplicate field `native.library`"
+
+        let dup_package = "[extension]\nid = \"baku.dup_package\"\nversion = \"0.1.0\"\n\n[native]\nabi_version = 3\nlibrary = \"duppkg\"\n\n[blood]\npackage = \"dup\"\npackage_name = \"dup\"\n"
+        let pp = te1_add_file(base.clone(), "dup_package/extension.toml", dup_package)?
+        let .Err(ep) = parse_manifest_toml(pp.clone()) else { assert false; return }
+        assert NativeExtError.tag(ep.clone()) == 1u8
+        assert NativeExtError.format(ep) == "TOML manifest parse error in ${pp}: duplicate field `blood.package`"
     }
 }
 

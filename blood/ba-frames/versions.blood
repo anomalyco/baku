@@ -17,6 +17,18 @@ pub fn Versions.has_previous(v: Versions) -> bool {
     v.previous.len() > 0u64
 }
 
+pub fn Versions.token(path: str, expected: str) -> Option<str> needs { FramesOs } {
+    ver_token(path.clone(), path.clone(), expected)
+}
+
+pub fn Versions.has_previous_token(v: Versions, tok: str) -> bool {
+    v.previous.contains(tok)
+}
+
+pub fn Versions.record_checked(mut v: Versions, tok: str) {
+    let _ = v.checked.insert(tok.clone())
+}
+
 pub fn Versions.unchanged(v: Versions, path: str, expected: str) -> bool needs { FramesOs } {
     match ver_token(path.clone(), path.clone(), expected) {
         .Some(tok) => v.previous.contains(tok)

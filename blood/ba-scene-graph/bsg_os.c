@@ -460,6 +460,7 @@ uint64_t ba_bsg_region_from_handle(uint64_t raw_handle) {
     }
     ba_bsg_region *r = (ba_bsg_region *)calloc(1, sizeof(ba_bsg_region));
     if (!r) {
+        CloseHandle((HANDLE)(uintptr_t)raw_handle);
         ba_bsg_set_message(ENOMEM, "region allocation");
         return 0u;
     }

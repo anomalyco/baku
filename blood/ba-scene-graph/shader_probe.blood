@@ -58,15 +58,15 @@ priv fn prb_param(p: Probe, id: u32, name: str) -> Option<ShaderValue> {
     p.graph.nodes[idx].1.params.lookup(name)
 }
 
-priv fn prb_get(p: Probe, id: u32, name: str, default: f32) -> [f32; 4] {
-    match p.input(id, name) {
+priv fn prb_get(p: Probe, id: u32, name: str, default: f32, attr_fn: (str) -> Option<[f32; 4]>, ramp_fn: ([u8; 32]) -> Option<Vec<u8>>) -> [f32; 4] {
+    match Probe.input_with(p, id, name, attr_fn, ramp_fn) {
         .Some(v) => v
         .None => [default; 4]
     }
 }
 
-priv fn prb_num(p: Probe, id: u32, name: str, default: f32) -> f32 {
-    prb_get(p, id, name, default)[0]
+priv fn prb_num(p: Probe, id: u32, name: str, default: f32, attr_fn: (str) -> Option<[f32; 4]>, ramp_fn: ([u8; 32]) -> Option<Vec<u8>>) -> f32 {
+    prb_get(p, id, name, default, attr_fn, ramp_fn)[0]
 }
 
 priv fn prb_op(p: Probe, id: u32, name: str) -> str {
@@ -85,12 +85,16 @@ priv fn prb_flag(p: Probe, id: u32, name: str) -> bool {
 
 /// Value arriving at inlet, or None when nothing sets it.
 pub fn Probe.input(p: Probe, node: u32, inlet: str) -> Option<[f32; 4]> {
+    Probe.input_with(p, node, inlet, { name => p.attribute.lookup(name) }, { hash => p.ramp.lookup(h_to_key(hash)) })
+}
+
+pub fn Probe.input_with(p: Probe, node: u32, inlet: str, attr_fn: (str) -> Option<[f32; 4]>, ramp_fn: ([u8; 32]) -> Option<Vec<u8>>) -> Option<[f32; 4]> {
     let i: u64 = 0u64
     while i < p.graph.links.len() {
         if p.graph.links[i].dst == node && p.graph.links[i].inlet == inlet {
             let src = p.graph.links[i].src
             let out_name = p.graph.links[i].out.clone()
-            return .Some(p.output(src, out_name))
+            return .Some(Probe.output_with(p, src, out_name, attr_fn, ramp_fn))
         }
         i = i + 1u64
     }
@@ -113,6 +117,10 @@ pub fn Probe.input(p: Probe, node: u32, inlet: str) -> Option<[f32; 4]> {
 }
 
 pub fn Probe.output(p: Probe, id: u32, out: str) -> [f32; 4] {
+    Probe.output_with(p, id, out, { name => p.attribute.lookup(name) }, { hash => p.ramp.lookup(h_to_key(hash)) })
+}
+
+pub fn Probe.output_with(p: Probe, id: u32, out: str, attr_fn: (str) -> Option<[f32; 4]>, ramp_fn: ([u8; 32]) -> Option<Vec<u8>>) -> [f32; 4] {
     let idx = prb_node_idx(p, id)
     let ty: str = p.graph.nodes[idx].1.ty.clone()
     if ty == "attribute" {
@@ -129,11 +137,11 @@ pub fn Probe.output(p: Probe, id: u32, out: str) -> [f32; 4] {
         } else {
             name.clone()
         }
-        let v = match p.attribute.lookup(attr_name) {
+        let v = match attr_fn(attr_name) {
             .Some(x) => x
             .None => {
-                let m = prb_get(p, id, "missing", 0.0f32)
-                [m[0], m[1], m[2], prb_num(p, id, "missing_alpha", 0.0f32)]
+                let m = prb_get(p, id, "missing", 0.0f32, attr_fn, ramp_fn)
+                [m[0], m[1], m[2], prb_num(p, id, "missing_alpha", 0.0f32, attr_fn, ramp_fn)]
             }
         }
         if out == "alpha" {
@@ -178,12 +186,12 @@ pub fn Probe.output(p: Probe, id: u32, out: str) -> [f32; 4] {
         return [v, v, v, v]
     }
     if ty == "value" {
-        return prb_get(p, id, "value", 0.0f32)
+        return prb_get(p, id, "value", 0.0f32, attr_fn, ramp_fn)
     }
     if ty == "separate_color" || ty == "separate_xyz" {
         let v: [f32; 4] = [0.0f32; 4]
-        let vc = p.input(id, "color")
-        let vv = p.input(id, "vector")
+        let vc = Probe.input_with(p, id, "color", attr_fn, ramp_fn)
+        let vv = Probe.input_with(p, id, "vector", attr_fn, ramp_fn)
         if vc is .Some(a) {
             v = a
         } else if vv is .Some(b) {
@@ -198,20 +206,20 @@ pub fn Probe.output(p: Probe, id: u32, out: str) -> [f32; 4] {
         return [v[k], v[k], v[k], v[k]]
     }
     if ty == "map_range" {
-        let a = prb_num(p, id, "from_min", 0.0f32)
-        let b = prb_num(p, id, "from_max", 1.0f32)
-        let t = (prb_num(p, id, "value", 1.0f32) - a) / (b - a)
+        let a = prb_num(p, id, "from_min", 0.0f32, attr_fn, ramp_fn)
+        let b = prb_num(p, id, "from_max", 1.0f32, attr_fn, ramp_fn)
+        let t = (prb_num(p, id, "value", 1.0f32, attr_fn, ramp_fn) - a) / (b - a)
         let clamp = match prb_param(p, id, "clamp") {
             .Some(.Bool(flag)) => flag
             _ => true
         }
         let tc = if clamp { std.f32.clamp(t, 0.0f32, 1.0f32) } else { t }
-        let r = prb_mix(prb_num(p, id, "to_min", 0.0f32), prb_num(p, id, "to_max", 1.0f32), tc)
+        let r = prb_mix(prb_num(p, id, "to_min", 0.0f32, attr_fn, ramp_fn), prb_num(p, id, "to_max", 1.0f32, attr_fn, ramp_fn), tc)
         return [r, r, r, r]
     }
     if ty == "math" {
-        let a = prb_num(p, id, "value1", 0.5f32)
-        let b = prb_num(p, id, "value2", 0.5f32)
+        let a = prb_num(p, id, "value1", 0.5f32, attr_fn, ramp_fn)
+        let b = prb_num(p, id, "value2", 0.5f32, attr_fn, ramp_fn)
         let op = prb_op(p, id, "math_type")
         let v: f32 = 0.0f32
         if op == "add" || op == "" {
@@ -239,8 +247,8 @@ pub fn Probe.output(p: Probe, id: u32, out: str) -> [f32; 4] {
         return [r, r, r, r]
     }
     if ty == "vector_math" {
-        let a = prb_get(p, id, "vector1", 0.0f32)
-        let b = prb_get(p, id, "vector2", 0.0f32)
+        let a = prb_get(p, id, "vector1", 0.0f32, attr_fn, ramp_fn)
+        let b = prb_get(p, id, "vector2", 0.0f32, attr_fn, ramp_fn)
         let op = prb_op(p, id, "math_type")
         let res: [f32; 4] = [0.0f32; 4]
         let k: u64 = 0u64
@@ -260,7 +268,7 @@ pub fn Probe.output(p: Probe, id: u32, out: str) -> [f32; 4] {
                 k = k + 1u64
             }
         } else if op == "scale" {
-            let sc = prb_num(p, id, "scale", 1.0f32)
+            let sc = prb_num(p, id, "scale", 1.0f32, attr_fn, ramp_fn)
             while k < 4u64 {
                 res[k] = a[k] * sc
                 k = k + 1u64
@@ -287,15 +295,15 @@ pub fn Probe.output(p: Probe, id: u32, out: str) -> [f32; 4] {
         let b: [f32; 4] = [0.0f32; 4]
         let kind_name: str = ""
         if ty == "mix" {
-            a = prb_get(p, id, "color1", 0.0f32)
-            b = prb_get(p, id, "color2", 0.0f32)
+            a = prb_get(p, id, "color1", 0.0f32, attr_fn, ramp_fn)
+            b = prb_get(p, id, "color2", 0.0f32, attr_fn, ramp_fn)
             kind_name = "mix_type"
         } else {
-            a = prb_get(p, id, "a", 0.0f32)
-            b = prb_get(p, id, "b", 0.0f32)
+            a = prb_get(p, id, "a", 0.0f32, attr_fn, ramp_fn)
+            b = prb_get(p, id, "b", 0.0f32, attr_fn, ramp_fn)
             kind_name = "blend_type"
         }
-        let t = std.f32.clamp(prb_num(p, id, "fac", 0.5f32), 0.0f32, 1.0f32)
+        let t = std.f32.clamp(prb_num(p, id, "fac", 0.5f32, attr_fn, ramp_fn), 0.0f32, 1.0f32)
         let op = prb_op(p, id, kind_name)
         let res: [f32; 4] = [0.0f32; 4]
         let k: u64 = 0u64
@@ -315,7 +323,7 @@ pub fn Probe.output(p: Probe, id: u32, out: str) -> [f32; 4] {
         return res
     }
     if ty == "rgb_ramp" {
-        let t = std.f32.clamp(prb_num(p, id, "fac", 0.5f32), 0.0f32, 1.0f32)
+        let t = std.f32.clamp(prb_num(p, id, "fac", 0.5f32, attr_fn, ramp_fn), 0.0f32, 1.0f32)
         let hash = match prb_param(p, id, "color_ramp") {
             .Some(.Array(h)) => h
             _ => {
@@ -323,7 +331,7 @@ pub fn Probe.output(p: Probe, id: u32, out: str) -> [f32; 4] {
                 return [0.0f32; 4]
             }
         }
-        let table = match p.ramp.lookup(h_to_key(hash)) {
+        let table = match ramp_fn(hash) {
             .Some(v) => v
             .None => {
                 assert false
@@ -349,8 +357,8 @@ pub fn Probe.output(p: Probe, id: u32, out: str) -> [f32; 4] {
         return res
     }
     if ty == "noise_texture" || ty == "voronoi_texture" {
-        let pv = prb_get(p, id, "vector", 0.0f32)
-        let scale = prb_num(p, id, "scale", 1.0f32)
+        let pv = prb_get(p, id, "vector", 0.0f32, attr_fn, ramp_fn)
+        let scale = prb_num(p, id, "scale", 1.0f32, attr_fn, ramp_fn)
         if out == "color" {
             let res: [f32; 4] = [0.0f32; 4]
             let k: u64 = 0u64
@@ -365,13 +373,13 @@ pub fn Probe.output(p: Probe, id: u32, out: str) -> [f32; 4] {
     }
     if ty == "bump" {
         let n: [f32; 4] = [0.0f32; 4]
-        let nv = p.input(id, "normal")
+        let nv = Probe.input_with(p, id, "normal", attr_fn, ramp_fn)
         if nv is .Some(v) {
             n = v
         } else {
             n = [p.normal[0], p.normal[1], p.normal[2], 1.0f32]
         }
-        let h = prb_num(p, id, "strength", 1.0f32) * prb_num(p, id, "distance", 1.0f32) * prb_num(p, id, "height", 1.0f32)
+        let h = prb_num(p, id, "strength", 1.0f32, attr_fn, ramp_fn) * prb_num(p, id, "distance", 1.0f32, attr_fn, ramp_fn) * prb_num(p, id, "height", 1.0f32, attr_fn, ramp_fn)
         let res: [f32; 4] = [0.0f32; 4]
         let k: u64 = 0u64
         while k < 4u64 {

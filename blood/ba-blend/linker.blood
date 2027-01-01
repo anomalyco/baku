@@ -2483,6 +2483,7 @@ priv fn lkr_import(
                 if Value.id_name(v) == rest_name {
                     if Value.ptr(v, "id.lib") == 0u64 {
                         local = .Some(v.old)
+                        break
                     }
                 }
             }

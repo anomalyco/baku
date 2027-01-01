@@ -323,9 +323,13 @@ pub(crate) fn read_mesh(r: &mut R<'_>) -> std::result::Result<Mesh, String> {
     let mut float2_attributes = read_float2_attrs(r)?;
     for attr in &mut float2_attributes {
         if attr.domain == MeshDomain::Corner
-            && let Some(uv) = uv_maps
-                .iter()
-                .find(|u| u.name == attr.name && u.values == attr.values)
+            && let Some(uv) = uv_maps.iter().find(|u| {
+                u.name == attr.name
+                    && u.values.len() == attr.values.len()
+                    && u.values.iter().zip(attr.values.iter()).all(|(a, b)| {
+                        a[0].to_bits() == b[0].to_bits() && a[1].to_bits() == b[1].to_bits()
+                    })
+            })
         {
             attr.values = Arc::clone(&uv.values);
         }
@@ -706,7 +710,9 @@ pub mod cache {
     /// Read a regular cache file, validating sample spans in the decoder.
     pub fn read_file_bounded(path: &Path) -> Option<Vec<u8>> {
         let mut w = W::new();
-        w.path(path);
+        if w.try_path(path).is_err() {
+            return None;
+        }
         let (rc, out) = hook::call(super::OP_CACHE_READ_FILE, &w.buf, &[], &[]);
         if rc != 0 {
             return None;

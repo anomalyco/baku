@@ -9,6 +9,7 @@ use std::path::Path;
 
 use super::core::decode_err;
 use super::{Blend, Error, Result, Value};
+use crate::hook;
 use crate::wire::{R, W};
 
 const OP_OBJECTS: u32 = 0x0200;
@@ -30,6 +31,7 @@ const OP_CAMERA_FROM_VALUE: u32 = 0x0211;
 const OP_LIGHT_FROM_VALUE: u32 = 0x0212;
 const OP_WORLD_FROM_VALUE: u32 = 0x0213;
 const OP_COLLECTION_FROM_VALUE: u32 = 0x0214;
+const OP_LINKED_DROP: u32 = 0x0215;
 
 /// 4x4 matrix in Blender's stored row-major layout: translation is row 3
 /// (`m[3][0..3]`) and points are transformed as row vectors `p * m`.
@@ -1395,11 +1397,22 @@ impl Instance {
     }
 }
 
+/// Owned Blood handle to the linked-files table entry behind a [`LinkedFiles`] view.
+struct LinkedFilesHandle(u64);
+
+impl Drop for LinkedFilesHandle {
+    fn drop(&mut self) {
+        if self.0 != 0 && hook::is_installed() {
+            let _ = hook::call(OP_LINKED_DROP, &self.0.to_le_bytes(), &[], &[]);
+        }
+    }
+}
+
 /// File-backed collection view.
 pub struct LinkedFiles<'a> {
     root: &'a Blend<'a>,
     children: Vec<Blend<'a>>,
-    linked_id: u64,
+    linked_id: LinkedFilesHandle,
     paths: Vec<Option<String>>,
 }
 
@@ -1423,7 +1436,7 @@ impl<'a> LinkedFiles<'a> {
         }
         let mut w = W::new();
         w.u64(self.root.handle());
-        w.u64(self.linked_id);
+        w.u64(self.linked_id.0);
         w.u64(file as u64);
         w.u64(old);
         let (rc, out) = self.root.call(OP_LINKED_RESOLVE, &w.buf);
@@ -1457,7 +1470,7 @@ impl<'a> LinkedFiles<'a> {
     ) -> Result<Vec<Instance>> {
         let mut w = W::new();
         w.u64(self.root.handle());
-        w.u64(self.linked_id);
+        w.u64(self.linked_id.0);
         write_scene_query(&mut w, objects, roots, mode, limits);
         let out = call_ok(self.root, OP_LINKED_COLLECTION_INSTANCES, &w.buf)?;
         decode(&out, read_instances)
@@ -1736,15 +1749,22 @@ impl<'a> Blend<'a> {
     pub fn open_linked_files(&self, location: &Path) -> LinkedFiles<'_> {
         let mut w = W::new();
         w.u64(self.handle());
-        w.path(location);
+        if w.try_path(location).is_err() {
+            return LinkedFiles {
+                root: self,
+                children: Vec::new(),
+                linked_id: LinkedFilesHandle(0),
+                paths: Vec::new(),
+            };
+        }
         let (rc, out) = self.call(OP_OPEN_LINKED_FILES, &w.buf);
-        let mut linked_id = 0u64;
+        let mut linked_id = LinkedFilesHandle(0);
         let mut paths = Vec::new();
         let mut children: Vec<Blend<'_>> = Vec::new();
         if rc == 0 {
             let mut r = R::new(&out);
             if let Ok(id) = r.u64() {
-                linked_id = id;
+                linked_id = LinkedFilesHandle(id);
                 if let Ok(path_count) = r.usize() {
                     for _ in 0..path_count {
                         match r.opt_str() {

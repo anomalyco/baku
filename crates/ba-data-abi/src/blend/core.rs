@@ -37,9 +37,12 @@ const OP_BLEND_CLONE: u32 = 0x0102;
 const OP_BLEND_SET_META: u32 = 0x0103;
 const OP_BLEND_BLOCKS: u32 = 0x0105;
 const OP_BLEND_HAS_OVERLAY: u32 = 0x0107;
+#[allow(dead_code)]
 const OP_BLEND_RAW_START_OF_REAL: u32 = 0x0109;
+#[allow(dead_code)]
 const OP_BLEND_REAL_START: u32 = 0x010A;
 const OP_BLEND_RESOLVE: u32 = 0x010B;
+#[allow(dead_code)]
 const OP_BLEND_LOCAL_DATA_REAL: u32 = 0x010C;
 const OP_BLEND_BLOCK_META: u32 = 0x010D;
 const OP_BLEND_ID_BLOCK_META: u32 = 0x010E;
@@ -60,6 +63,7 @@ const OP_BLEND_FROM_EDIT_BYTES: u32 = 0x011D;
 const OP_BLEND_DNA_PARSE: u32 = 0x011F;
 const OP_BLEND_DNA_ENCODE: u32 = 0x0120;
 const OP_BLEND_DNA_GET: u32 = 0x0121;
+const OP_BLEND_DNA_DROP: u32 = 0x0137;
 const OP_BLEND_HEADER_PARSE: u32 = 0x0122;
 const OP_BLEND_HEADER_ENCODE: u32 = 0x0123;
 #[allow(dead_code)]
@@ -246,20 +250,33 @@ fn write_overrides(w: &mut W, patches: &[(usize, Vec<u8>)]) {
 // DNA schema cache and module.
 // ---------------------------------------------------------------------------
 
-type DnaCache = OnceLock<Mutex<Vec<(u64, Weak<Dna>)>>>;
+type DnaCache = OnceLock<Mutex<HashMap<u64, Weak<Dna>>>>;
 static DNA_CACHE: DnaCache = OnceLock::new();
 
+#[derive(Debug)]
+pub(crate) struct DnaLease(u64);
+
+impl Drop for DnaLease {
+    fn drop(&mut self) {
+        if self.0 != 0 && hook::is_installed() {
+            let mut w = W::new();
+            w.u64(self.0);
+            let _ = hook::call(OP_BLEND_DNA_DROP, &w.buf, &[], &[]);
+        }
+        if let Some(cache) = DNA_CACHE.get()
+            && let Ok(mut guard) = cache.try_lock()
+        {
+            guard.retain(|_, weak| weak.strong_count() > 0);
+        }
+    }
+}
+
 pub(crate) fn dna_by_id(id: u64) -> std::result::Result<Arc<Dna>, String> {
-    let cache = DNA_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let cache = DNA_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     {
-        let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.retain(|(_, weak)| weak.strong_count() > 0);
-        for (cid, weak) in guard.iter() {
-            if *cid == id
-                && let Some(dna) = weak.upgrade()
-            {
-                return Ok(dna);
-            }
+        let guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(dna) = guard.get(&id).and_then(Weak::upgrade) {
+            return Ok(dna);
         }
     }
     let mut w = W::new();
@@ -268,12 +285,14 @@ pub(crate) fn dna_by_id(id: u64) -> std::result::Result<Arc<Dna>, String> {
     if rc != 0 {
         return Err(String::from_utf8_lossy(&out).into_owned());
     }
+    let lease = Arc::new(DnaLease(id));
     let mut r = R::new(&out);
-    let dna = Dna::from_wire(&mut r, id)?;
+    let dna = Dna::from_wire(&mut r, id, lease)?;
     let arc = Arc::new(dna);
     {
         let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.push((id, Arc::downgrade(&arc)));
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        guard.insert(id, Arc::downgrade(&arc));
     }
     Ok(arc)
 }
@@ -285,6 +304,8 @@ pub mod dna {
     #[derive(Debug, Clone)]
     pub struct Dna {
         pub(crate) dna_id: u64,
+        #[allow(dead_code)]
+        _lease: Arc<DnaLease>,
         names: Vec<String>,
         types: Vec<String>,
         type_sizes: Vec<usize>,
@@ -324,7 +345,11 @@ pub mod dna {
     }
 
     impl Dna {
-        pub(crate) fn from_wire(r: &mut R<'_>, dna_id: u64) -> std::result::Result<Self, String> {
+        pub(crate) fn from_wire(
+            r: &mut R<'_>,
+            dna_id: u64,
+            lease: Arc<DnaLease>,
+        ) -> std::result::Result<Self, String> {
             let names = r.strs()?;
             let types = r.strs()?;
             let sizes64 = r.u64s()?;
@@ -363,6 +388,7 @@ pub mod dna {
             }
             Ok(Self {
                 dna_id,
+                _lease: lease,
                 names,
                 types,
                 type_sizes,
@@ -381,6 +407,7 @@ pub mod dna {
             }
             let mut r = R::new(&out);
             let id = r.u64().map_err(Error::Invalid)?;
+            let _lease = DnaLease(id);
             let arc = dna_by_id(id).map_err(Error::Invalid)?;
             Ok((*arc).clone())
         }
@@ -723,48 +750,6 @@ impl BlockDelta {
     }
 }
 
-/// Indexed ID names and suffix hints (backed by the Blood document index).
-#[derive(Default)]
-pub struct NameIndex;
-
-impl NameIndex {
-    #[must_use]
-    pub fn new() -> Self {
-        Self
-    }
-    pub fn reset(&self) {}
-    #[must_use]
-    pub fn contains(&self, file: &Blend<'_>, code: &str, name: &str) -> bool {
-        file.has_id_name(code, name)
-    }
-    #[must_use]
-    pub fn unique_name(
-        &self,
-        file: &Blend<'_>,
-        code: &str,
-        name: &str,
-        max: usize,
-    ) -> Option<String> {
-        file.unique_name(code, name, max)
-    }
-    pub fn add(&self, _code: &str, _name: &str) {}
-    pub fn remove(&self, _code: &str, _name: &str) {}
-}
-
-/// Indexed ID block addresses by four-byte block code (backed by Blood).
-#[derive(Default)]
-pub struct IdIndex;
-
-impl IdIndex {
-    #[must_use]
-    pub fn new() -> Self {
-        Self
-    }
-    pub fn reset(&self) {}
-    pub fn insert(&self, _code: [u8; 4], _old: u64) {}
-    pub fn remove(&self, _code: [u8; 4], _old: u64) {}
-}
-
 /// Checked, borrowed SDNA field views (64-bit little-endian Blender 5.0+).
 #[derive(Clone, Copy)]
 pub struct Value<'a> {
@@ -1001,20 +986,9 @@ impl<'a> Value<'a> {
     /// Resolve a DATA block in this ID's namespace to its serialized-file block.
     #[must_use]
     pub fn block(self, old: u64) -> Option<&'a Block> {
-        let mut w = W::new();
-        w.u64(self.file.handle.0);
-        w.u64(self.start as u64);
-        w.u64(old);
-        let (rc, out) = hook::call(OP_BLEND_LOCAL_DATA_REAL, &w.buf, self.file.aux(), &[]);
-        if rc != 0 {
-            return None;
-        }
-        let mut r = R::new(&out);
-        if !r.bool().ok()? {
-            return None;
-        }
-        let b = read_block(&mut r).ok()?;
-        self.file.block_by_start(b.start)
+        let (_, raw_start, _) = self.file.resolve_raw_parts(1, self.start as u64, old)?;
+        let real = self.file.real_start(raw_start);
+        self.file.block_by_start(real)
     }
 
     #[must_use]
@@ -1142,6 +1116,17 @@ impl Drop for BlendHandle {
     }
 }
 
+#[derive(Default)]
+struct BlocksCache {
+    blocks: Vec<Block>,
+    payload_ptrs: Vec<usize>,
+    raw_starts: Vec<usize>,
+    by_real_start: HashMap<usize, usize>,
+    by_raw_start: HashMap<usize, usize>,
+    by_id: HashMap<u64, usize>,
+    by_unique_data: HashMap<u64, usize>,
+}
+
 pub struct Blend<'a> {
     header: Header,
     backing: BlendBacking<'a>,
@@ -1149,8 +1134,7 @@ pub struct Blend<'a> {
     dna: Arc<Dna>,
     evaluation: InstanceMode,
     root_bound: Option<PathBuf>,
-    blocks_cache: OnceLock<Vec<Block>>,
-    block_index: OnceLock<HashMap<usize, usize>>,
+    blocks_cache: OnceLock<BlocksCache>,
     materialized_bytes: OnceLock<Vec<u8>>,
     overlay_id: u64,
     serialized_len: usize,
@@ -1168,7 +1152,6 @@ fn build_blend<'x>(meta: DocMeta, backing: BlendBacking<'x>) -> std::result::Res
         evaluation: meta.evaluation,
         root_bound: meta.root_bound.map(PathBuf::from),
         blocks_cache: OnceLock::new(),
-        block_index: OnceLock::new(),
         materialized_bytes: OnceLock::new(),
         overlay_id: meta.overlay_id,
         serialized_len: meta.serialized_len,
@@ -1189,7 +1172,6 @@ impl<'a> Blend<'a> {
         self.serialized_len = meta.serialized_len;
         self.is_structural = meta.is_structural;
         self.blocks_cache = OnceLock::new();
-        self.block_index = OnceLock::new();
         self.materialized_bytes = OnceLock::new();
         Ok(())
     }
@@ -1355,7 +1337,13 @@ impl<'a> Blend<'a> {
         _old_to_new: Vec<Option<usize>>,
         _added: Vec<(u64, usize)>,
     ) -> Result<Self> {
-        Self::from_edit_bytes(bytes, previous)
+        let mut out = Self::from_edit_bytes(bytes, previous)?;
+        if out.evaluation != previous.evaluation || out.root_bound != previous.root_bound {
+            out.evaluation = previous.evaluation;
+            out.root_bound = previous.root_bound.clone();
+            out.sync_meta()?;
+        }
+        Ok(out)
     }
 
     /// Select the dependency graph evaluation mode.
@@ -1370,7 +1358,15 @@ impl<'a> Blend<'a> {
         let mut w = W::new();
         w.u64(self.handle.0);
         w.u8(mode_to_u8(self.evaluation));
-        let rb = self.root_bound.as_ref().map(|p| p.to_string_lossy().into_owned());
+        let rb = match &self.root_bound {
+            Some(p) => {
+                let s = p.to_str().ok_or_else(|| {
+                    Error::Invalid(format!("path is not valid UTF-8: {}", p.display()))
+                })?;
+                Some(s.to_owned())
+            }
+            None => None,
+        };
         w.opt_str(rb.as_deref());
         let (rc, out) = hook::call(OP_BLEND_SET_META, &w.buf, &[], &[]);
         if rc != 0 {
@@ -1495,48 +1491,110 @@ impl<'a> Blend<'a> {
         let _ = hook::call(OP_BLEND_NOTE_ID_RENAMED, &w.buf, &[], &[]);
     }
 
-    fn fetch_blocks(&self) -> Vec<Block> {
+    fn blocks_data(&self) -> &BlocksCache {
+        self.blocks_cache.get_or_init(|| self.fetch_blocks())
+    }
+
+    fn fetch_blocks(&self) -> BlocksCache {
         let mut w = W::new();
         w.u64(self.handle.0);
         let (rc, out) = hook::call(OP_BLEND_BLOCKS, &w.buf, self.aux(), &[]);
         if rc != 0 {
-            return Vec::new();
+            return BlocksCache::default();
         }
         let mut r = R::new(&out);
-        let Ok(count) = r.usize() else {
-            return Vec::new();
+        let mut cache = BlocksCache::default();
+        let (Ok(count), Ok(structural)) = (r.usize(), r.bool()) else {
+            return cache;
         };
-        let mut blocks = Vec::with_capacity(count.min(r.rem() / 40 + 1));
+        let per_block = if structural { 60 } else { 52 };
+        let cap = count.min(r.rem() / per_block + 1);
+        cache.blocks.reserve(cap);
+        cache.payload_ptrs.reserve(cap);
+        cache.raw_starts.reserve(cap);
         for _ in 0..count {
-            match read_block(&mut r) {
-                Ok(b) => blocks.push(b),
-                Err(_) => break,
+            let Ok(b) = read_block(&mut r) else {
+                return BlocksCache::default();
+            };
+            let raw_start = if structural {
+                let Ok(v) = r.usize() else {
+                    return BlocksCache::default();
+                };
+                v
+            } else {
+                b.start
+            };
+            let Ok(ptr) = r.u64() else {
+                return BlocksCache::default();
+            };
+            let ptr = ptr as usize;
+            cache.blocks.push(b);
+            cache.raw_starts.push(raw_start);
+            cache.payload_ptrs.push(ptr);
+        }
+        for (i, b) in cache.blocks.iter().enumerate() {
+            cache.by_real_start.insert(b.start, i);
+            cache.by_raw_start.insert(cache.raw_starts[i], i);
+        }
+        if structural {
+            let Ok(index_count) = r.usize() else {
+                return BlocksCache::default();
+            };
+            if index_count > r.rem() / 16 {
+                return BlocksCache::default();
+            }
+            cache.by_id.reserve(index_count);
+            for _ in 0..index_count {
+                let (Ok(old), Ok(idx)) = (r.u64(), r.u64()) else {
+                    return BlocksCache::default();
+                };
+                let Ok(idx) = usize::try_from(idx) else {
+                    return BlocksCache::default();
+                };
+                cache.by_id.insert(old, idx);
+            }
+            let Ok(unique_count) = r.usize() else {
+                return BlocksCache::default();
+            };
+            if unique_count > r.rem() / 16 {
+                return BlocksCache::default();
+            }
+            cache.by_unique_data.reserve(unique_count);
+            for _ in 0..unique_count {
+                let (Ok(old), Ok(idx)) = (r.u64(), r.u64()) else {
+                    return BlocksCache::default();
+                };
+                let Ok(idx) = usize::try_from(idx) else {
+                    return BlocksCache::default();
+                };
+                cache.by_unique_data.insert(old, idx);
             }
         }
-        blocks
+        cache
     }
 
     /// Live block directory in materialized file order.
     #[must_use]
     pub fn blocks(&self) -> &[Block] {
-        self.blocks_cache.get_or_init(|| self.fetch_blocks()).as_slice()
+        &self.blocks_data().blocks
     }
 
     fn block_by_start(&self, start: usize) -> Option<&Block> {
-        let blocks = self.blocks_cache.get_or_init(|| self.fetch_blocks());
-        let index = self.block_index.get_or_init(|| {
-            let mut map = HashMap::with_capacity(blocks.len());
-            for (i, b) in blocks.iter().enumerate() {
-                map.insert(b.start, i);
-            }
-            map
-        });
-        index.get(&start).and_then(|&i| blocks.get(i))
+        let c = self.blocks_data();
+        c.by_real_start.get(&start).and_then(|&i| c.blocks.get(i))
     }
 
     /// Block with global ID or unique DATA address `old`, with its serialized start.
     #[must_use]
     pub fn block(&self, old: u64) -> Option<&Block> {
+        if self.is_structural {
+            let c = self.blocks_data();
+            return c
+                .by_id
+                .get(&old)
+                .or_else(|| c.by_unique_data.get(&old))
+                .and_then(|&i| c.blocks.get(i));
+        }
         let (b, _, _) = self.resolve_raw_parts(5, 0, old)?;
         self.block_by_start(b.start)
     }
@@ -1571,10 +1629,34 @@ impl<'a> Blend<'a> {
     #[must_use]
     pub fn payload(&self, block: &Block) -> &[u8] {
         if self.is_structural {
-            let Some(raw_start) = self.raw_start_of_real(block.start) else {
+            let c = self.blocks_data();
+            let Some(&i) = c.by_real_start.get(&block.start) else {
                 return &[];
             };
-            return self.payload_raw_start(raw_start, block.len);
+            let Some(cached) = c.blocks.get(i) else {
+                return &[];
+            };
+            if cached.len == block.len {
+                let ptr = c.payload_ptrs[i];
+                if block.len == 0 || ptr == 0 {
+                    return &[];
+                }
+                // SAFETY: Blood returns a stable pinned slice pointer for the handle lifetime.
+                return unsafe { std::slice::from_raw_parts(ptr as *const u8, block.len) };
+            }
+            return self.payload_raw_start(c.raw_starts[i], block.len);
+        }
+        if let Some(c) = self.blocks_cache.get()
+            && let Some(&i) = c.by_real_start.get(&block.start)
+            && let Some(cached) = c.blocks.get(i)
+            && cached.len == block.len
+        {
+            let ptr = c.payload_ptrs[i];
+            if block.len == 0 || ptr == 0 {
+                return &[];
+            }
+            // SAFETY: Blood returns a stable pinned slice pointer for the handle lifetime.
+            return unsafe { std::slice::from_raw_parts(ptr as *const u8, block.len) };
         }
         self.payload_raw_start(block.start, block.len)
     }
@@ -1958,31 +2040,23 @@ impl<'a> Blend<'a> {
     }
 
     pub(crate) fn real_start(&self, raw_start: usize) -> usize {
-        let mut w = W::new();
-        w.u64(self.handle.0);
-        w.u64(raw_start as u64);
-        let (rc, out) = hook::call(OP_BLEND_REAL_START, &w.buf, self.aux(), &[]);
-        if rc != 0 {
+        if !self.is_structural {
             return raw_start;
         }
-        let mut r = R::new(&out);
-        r.u64().ok().and_then(|v| usize::try_from(v).ok()).unwrap_or(raw_start)
+        let c = self.blocks_data();
+        match c.by_raw_start.get(&raw_start) {
+            Some(&i) => c.blocks.get(i).map_or(raw_start, |b| b.start),
+            None => raw_start,
+        }
     }
 
     pub(crate) fn raw_start_of_real(&self, real_start: usize) -> Option<usize> {
-        let mut w = W::new();
-        w.u64(self.handle.0);
-        w.u64(real_start as u64);
-        let (rc, out) = hook::call(OP_BLEND_RAW_START_OF_REAL, &w.buf, self.aux(), &[]);
-        if rc != 0 {
-            return None;
+        if !self.is_structural {
+            return Some(real_start);
         }
-        let mut r = R::new(&out);
-        if !r.bool().ok()? {
-            return None;
-        }
-        let raw = r.u64().ok()?;
-        usize::try_from(raw).ok()
+        let c = self.blocks_data();
+        let i = *c.by_real_start.get(&real_start)?;
+        c.raw_starts.get(i).copied()
     }
 
     /// Parse owned raw bytes while taking ownership directly.
@@ -2016,7 +2090,37 @@ impl<'a> Blend<'a> {
 
     /// Stream from a buffered source into an owned backing store.
     pub fn from_reader(mut source: impl Read, limit: usize) -> Result<Self> {
+        if limit == usize::MAX {
+            let mut bytes = Vec::new();
+            source.read_to_end(&mut bytes).map_err(Error::Io)?;
+            return Self::from_owned_bytes(bytes, limit);
+        }
+        let mut prefix = [0u8; 4];
+        let mut filled = 0usize;
+        while filled < 4 {
+            match source.read(&mut prefix[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(Error::Io(e)),
+            }
+        }
         let mut bytes = Vec::new();
+        if filled == 4 && &prefix == b"BLEN" {
+            if limit < 4 {
+                return Err(Error::Invalid("decompression limit exceeded".into()));
+            }
+            bytes.extend_from_slice(&prefix);
+            source
+                .take((limit - 4) as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(Error::Io)?;
+            if bytes.len() > limit {
+                return Err(Error::Invalid("decompression limit exceeded".into()));
+            }
+            return Self::from_owned_bytes(bytes, limit);
+        }
+        bytes.extend_from_slice(&prefix[..filled]);
         source.read_to_end(&mut bytes).map_err(Error::Io)?;
         Self::from_owned_bytes(bytes, limit)
     }
@@ -2043,7 +2147,7 @@ impl Blend<'static> {
 // ---------------------------------------------------------------------------
 
 pub mod codec {
-    pub use super::{AddedBlockSpec, Blend, BlockDelta, BlockMeta, IdIndex, NameIndex};
+    pub use super::{AddedBlockSpec, Blend, BlockDelta, BlockMeta};
     /// High-bit tag distinguishing overlay-allocated block tokens from base offsets.
     pub const OVERLAY_START_BIT: usize = 1usize << (usize::BITS - 1);
 }
@@ -2210,6 +2314,10 @@ pub mod triangulate {
         point: impl Fn(usize) -> [f32; 3],
         out: &mut Vec<[usize; 3]>,
     ) -> Result<()> {
+        out.clear();
+        if count < 3 {
+            return Err(Error::Invalid("invalid polygon".to_owned()));
+        }
         let mut pts = Vec::with_capacity(count);
         for i in 0..count {
             pts.push(point(i));
@@ -2222,7 +2330,6 @@ pub mod triangulate {
         }
         let mut r = R::new(&body);
         let n = r.count(24).map_err(Error::Invalid)?;
-        out.clear();
         for _ in 0..n {
             let a = to_usize(r.u64().map_err(Error::Invalid)?).map_err(Error::Invalid)?;
             let b = to_usize(r.u64().map_err(Error::Invalid)?).map_err(Error::Invalid)?;

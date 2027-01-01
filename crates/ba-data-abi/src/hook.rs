@@ -20,11 +20,12 @@ use std::sync::{Once, PoisonError, RwLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 /// Callback the pure-Blood hook invokes (0, 1, or many times) to emit output bytes.
-pub type WriteOutFn = unsafe extern "C" fn(write_ctx: u64, ptr: *const u8, len: usize);
+pub(crate) type WriteOutFn = unsafe extern "C" fn(write_ctx: u64, ptr: *const u8, len: usize);
 
 /// Callback invoked from pure-Blood `ba_data` back into Rust for synchronous
 /// caller-supplied closures (library providers, render/notify, etc.).
-pub type RustCbFn = unsafe extern "C" fn(
+#[allow(dead_code)]
+pub(crate) type RustCbFn = unsafe extern "C" fn(
     cb_ctx: u64,
     kind: u32,
     in_ptr: *const u8,
@@ -47,8 +48,10 @@ pub type DataHookFn = unsafe extern "C" fn(
     write_ctx: u64,
 ) -> i32;
 
-pub const OP_NOOP: u32 = 0x0000;
-pub const OP_SET_IMAGING_CBS: u32 = 0x0001;
+#[allow(dead_code)]
+pub(crate) const OP_NOOP: u32 = 0x0000;
+#[allow(dead_code)]
+pub(crate) const OP_SET_IMAGING_CBS: u32 = 0x0001;
 
 type InitFn = unsafe extern "C" fn() -> u64;
 type ThreadEnterFn = unsafe extern "C" fn() -> i32;
@@ -58,7 +61,10 @@ type TrapMsgFn = unsafe extern "C" fn() -> *const std::ffi::c_char;
 static HOOK: RwLock<Option<(DataHookFn, u64)>> = RwLock::new(None);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static INIT: Once = Once::new();
+#[cfg(feature = "frames")]
 static IMAGING_REGISTERED: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "frames")]
+static IMAGING_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static THREAD_ENTER: AtomicUsize = AtomicUsize::new(0);
 static TRAP_CODE: AtomicUsize = AtomicUsize::new(0);
 static TRAP_MSG: AtomicUsize = AtomicUsize::new(0);
@@ -76,11 +82,22 @@ unsafe extern "C" {
 }
 
 /// Install or clear the process-wide `ba_data` callback.
-pub fn install(cb: Option<(DataHookFn, u64)>) {
+///
+/// # Safety
+///
+/// When `cb` is `Some`, it must be a valid `ba_data` dispatcher adhering to
+/// the `DataHookFn` ABI that remains valid for as long as it is installed.
+/// Callers must not replace or clear an installed hook while any `ba-data-abi`
+/// handle or borrowed slice is alive.
+pub unsafe fn install(cb: Option<(DataHookFn, u64)>) {
     let is_some = cb.is_some();
-    *HOOK.write().unwrap_or_else(PoisonError::into_inner) = cb;
-    INSTALLED.store(is_some, Ordering::Release);
-    IMAGING_REGISTERED.store(false, Ordering::Release);
+    {
+        let mut hook = HOOK.write().unwrap_or_else(PoisonError::into_inner);
+        *hook = cb;
+        #[cfg(feature = "frames")]
+        IMAGING_REGISTERED.store(false, Ordering::Release);
+        INSTALLED.store(is_some, Ordering::Release);
+    }
     #[cfg(feature = "frames")]
     if is_some {
         register_imaging_cbs();
@@ -95,14 +112,21 @@ pub fn is_installed() -> bool {
 
 #[cfg(feature = "frames")]
 pub(crate) fn register_imaging_cbs() {
-    if IMAGING_REGISTERED.swap(true, Ordering::AcqRel) {
+    if IMAGING_REGISTERED.load(Ordering::Acquire) {
+        return;
+    }
+    let _guard = IMAGING_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    if IMAGING_REGISTERED.load(Ordering::Acquire) {
         return;
     }
     let (exr_fp, png_fp) = crate::frames::imaging_cb_addrs();
     let mut buf = [0u8; 16];
     buf[..8].copy_from_slice(&exr_fp.to_le_bytes());
     buf[8..16].copy_from_slice(&png_fp.to_le_bytes());
-    let _ = call_installed(OP_SET_IMAGING_CBS, &buf, &[], &[]);
+    let (rc, _) = call_installed(OP_SET_IMAGING_CBS, &buf, &[], &[]);
+    if rc == 0 {
+        IMAGING_REGISTERED.store(true, Ordering::Release);
+    }
 }
 
 unsafe extern "C" fn dispatch_with_rt(
@@ -187,6 +211,10 @@ pub fn ensure() {
             eprintln!("[ba-data-abi] {err}");
         }
     });
+    #[cfg(feature = "frames")]
+    if is_installed() && !IMAGING_REGISTERED.load(Ordering::Acquire) {
+        register_imaging_cbs();
+    }
 }
 
 #[inline]
@@ -239,6 +267,7 @@ unsafe extern "C" fn write_out_fixed(write_ctx: u64, ptr: *const u8, len: usize)
 struct StreamSink<'a> {
     writer: &'a mut dyn Write,
     err: Option<std::io::Error>,
+    panic: Option<Box<dyn std::any::Any + Send>>,
 }
 
 unsafe extern "C" fn write_out_stream(write_ctx: u64, ptr: *const u8, len: usize) {
@@ -248,12 +277,15 @@ unsafe extern "C" fn write_out_stream(write_ctx: u64, ptr: *const u8, len: usize
     // SAFETY: `write_ctx` points to a stack-local `StreamSink` owned exclusively by the caller.
     unsafe {
         let sink = &mut *(write_ctx as usize as *mut StreamSink<'_>);
-        if sink.err.is_some() {
+        if sink.err.is_some() || sink.panic.is_some() {
             return;
         }
         let src = std::slice::from_raw_parts(ptr, len);
-        if let Err(e) = sink.writer.write_all(src) {
-            sink.err = Some(e);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink.writer.write_all(src)))
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => sink.err = Some(e),
+            Err(payload) => sink.panic = Some(payload),
         }
     }
 }
@@ -290,13 +322,14 @@ fn call_installed(op: u32, input: &[u8], aux1: &[u8], aux2: &[u8]) -> (i32, Vec<
 }
 
 /// Invoke `ba_data` with `input` and up to two zero-copy read-only auxiliary slices.
-pub fn call(op: u32, input: &[u8], aux1: &[u8], aux2: &[u8]) -> (i32, Vec<u8>) {
+pub(crate) fn call(op: u32, input: &[u8], aux1: &[u8], aux2: &[u8]) -> (i32, Vec<u8>) {
     ensure();
     call_installed(op, input, aux1, aux2)
 }
 
 /// Invoke `ba_data` into a caller-supplied stack buffer, allocating only on overflow.
-pub fn call_small<const N: usize>(
+#[allow(dead_code)]
+pub(crate) fn call_small<const N: usize>(
     op: u32,
     input: &[u8],
     aux1: &[u8],
@@ -333,7 +366,7 @@ pub fn call_small<const N: usize>(
 }
 
 /// Invoke `ba_data`, streaming output chunks directly into `writer` without buffering.
-pub fn call_stream(
+pub(crate) fn call_stream(
     op: u32,
     input: &[u8],
     aux1: &[u8],
@@ -345,7 +378,11 @@ pub fn call_stream(
             "pure-Blood ba_data hook is not installed",
         ));
     };
-    let mut sink = StreamSink { writer, err: None };
+    let mut sink = StreamSink {
+        writer,
+        err: None,
+        panic: None,
+    };
     let sink_ptr = (&mut sink as *mut StreamSink<'_>) as usize as u64;
     let (ip, il) = slice_ptr(input);
     let (a1p, a1l) = slice_ptr(aux1);
@@ -364,6 +401,9 @@ pub fn call_stream(
             sink_ptr,
         )
     };
+    if let Some(payload) = sink.panic {
+        std::panic::resume_unwind(payload);
+    }
     if let Some(err) = sink.err {
         return Err(err);
     }
@@ -371,7 +411,7 @@ pub fn call_stream(
 }
 
 /// Parse a tagged domain error (`tag: u8` + UTF-8 message) from a `rc == 1` response.
-pub fn split_err(rc: i32, out: &[u8]) -> (u8, String) {
+pub(crate) fn split_err(rc: i32, out: &[u8]) -> (u8, String) {
     if rc == 1 && !out.is_empty() {
         (out[0], String::from_utf8_lossy(&out[1..]).into_owned())
     } else {
@@ -392,7 +432,10 @@ fn install_once() -> Result<(), String> {
         if tramp == 0 {
             return Err("ba_data_hook_init returned 0".to_owned());
         }
-        install(Some((dispatch_with_rt, tramp)));
+        // SAFETY: `dispatch_with_rt` is a valid dispatcher for the trampoline returned by `ba_data_hook_init`.
+        unsafe {
+            install(Some((dispatch_with_rt, tramp)));
+        }
         return Ok(());
     }
     #[cfg(not(feature = "static-data"))]
@@ -414,7 +457,10 @@ fn install_once() -> Result<(), String> {
         if tramp == 0 {
             return Err("ba_data_hook_init returned 0".to_owned());
         }
-        install(Some((dispatch_with_rt, tramp)));
+        // SAFETY: `dispatch_with_rt` is a valid dispatcher for the trampoline returned by `ba_data_hook_init`.
+        unsafe {
+            install(Some((dispatch_with_rt, tramp)));
+        }
         Ok(())
     }
 }
@@ -541,7 +587,11 @@ fn find_blood(root: &Path) -> PathBuf {
 #[cfg(not(feature = "static-data"))]
 fn target_root(root: &Path) -> PathBuf {
     if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir);
+        let p = PathBuf::from(dir);
+        if p.is_relative() {
+            return std::path::absolute(&p).unwrap_or(p);
+        }
+        return p;
     }
     if let Ok(exe) = std::env::current_exe() {
         for anc in exe.ancestors() {
@@ -688,7 +738,10 @@ fn locate_or_build_cdylib() -> Result<PathBuf, String> {
     }
     let db_dir = out_dir.join("db");
     mkdir_private(&db_dir)?;
-    let blood = find_blood(&root);
+    let mut blood = find_blood(&root);
+    if blood.is_relative() && blood.components().count() > 1 {
+        blood = std::path::absolute(&blood).unwrap_or(blood);
+    }
     let tmp_lib = out_dir.join(format!("{name}.tmp.{}", std::process::id()));
     let mode = if cfg!(debug_assertions) {
         "--dev"

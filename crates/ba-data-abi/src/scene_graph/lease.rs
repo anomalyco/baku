@@ -237,6 +237,10 @@ impl Region {
     /// `file` must be an immutable region capability from a trusted publisher
     /// with all writable aliases retired.
     pub unsafe fn from_file(file: File) -> io::Result<Self> {
+        hook::ensure();
+        if !hook::is_installed() {
+            return Err(io::Error::other("ba_data hook is not installed"));
+        }
         let fd = file.into_raw_fd();
         let input = i64::from(fd).to_le_bytes();
         let (rc, out) = hook::call(OP_REGION_FROM_FD, &input, &[], &[]);
@@ -296,6 +300,10 @@ impl Region {
     /// `handle` must be a read-only section handle from a trusted publisher
     /// with all writable aliases retired.
     pub unsafe fn from_handle(handle: OwnedHandle) -> io::Result<Self> {
+        hook::ensure();
+        if !hook::is_installed() {
+            return Err(io::Error::other("ba_data hook is not installed"));
+        }
         let raw = handle.into_raw_handle() as usize as u64;
         let input = raw.to_le_bytes();
         let (rc, out) = hook::call(OP_REGION_FROM_HANDLE, &input, &[], &[]);
@@ -655,12 +663,12 @@ impl Epoch {
     }
 
     pub fn retire(&self) {
-        let handle = self.handle.load(Ordering::Acquire);
         let old = {
             let mut slot = self
                 .published
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            let handle = self.handle.load(Ordering::Acquire);
             if handle != 0 && hook::is_installed() {
                 let _ = hook::call(OP_EPOCH_RETIRE, &handle.to_le_bytes(), &[], &[]);
             }

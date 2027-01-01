@@ -299,6 +299,23 @@ priv fn tf2_png_with_raw_z(w: u32, h: u32, color: u8, depth: u8, interlace: u8, 
     out
 }
 
+priv fn tf2_png_ihdr_only(w: u32, h: u32, depth: u8, color: u8, interlace: u8) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let sig: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+    out.push_bytes(sig)
+    let ihdr = Vec.new<u8>()
+    ihdr.push_u32_be(w)
+    ihdr.push_u32_be(h)
+    ihdr.push_byte(depth)
+    ihdr.push_byte(color)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(interlace)
+    tf2_png_chunk(mut out, b"IHDR", ihdr.view_of())
+    tf2_png_chunk(mut out, b"IEND", b"")
+    out
+}
+
 priv fn tf2_png_build(w: u32, h: u32, color: u8, depth: u8, interlace: u8,
     filter_mode: u8, pixels: [u8]) -> Vec<u8>
 {
@@ -411,6 +428,14 @@ priv fn tf2_check_none(data: [u8], size: [u32; 2]) -> bool {
     let color = Vec.new<u8>()
     match png_check_png(data, size, true, mut color) {
         .Ok(opt) => opt is .None
+        .Err(_) => false
+    }
+}
+
+priv fn tf2_check_ok(data: [u8], size: [u32; 2], decode: bool) -> bool {
+    let color = Vec.new<u8>()
+    match png_check_png(data, size, decode, mut color) {
+        .Ok(_) => true
         .Err(_) => false
     }
 }
@@ -1477,4 +1502,99 @@ test "png deterministic corrupt-input fuzzing never traps and is reproducible" {
             off = off + 1u64
         }
     }
+}
+
+test "png short ihdr and oversized raster guards reject without traps" {
+    let sig: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+    let short0 = Vec.new<u8>()
+    short0.push_bytes(sig)
+    tf2_png_chunk(mut short0, b"IHDR", b"")
+    assert tf2_check_err(short0.view_of(), [4u32, 4u32], true, "expected PNG dimensions 4x4")
+    assert tf2_check_err(short0.view_of(), [4u32, 4u32], false, "expected PNG dimensions 4x4")
+    assert tf2_decode_err(short0.view_of(), [4u32, 4u32], "failed to decode PNG: invalid IHDR")
+
+    let short3_body: [u8; 3] = [1u8, 2u8, 3u8]
+    let short3 = Vec.new<u8>()
+    short3.push_bytes(sig)
+    tf2_png_chunk(mut short3, b"IHDR", short3_body)
+    assert tf2_check_err(short3.view_of(), [4u32, 4u32], true, "expected PNG dimensions 4x4")
+    assert tf2_check_err(short3.view_of(), [4u32, 4u32], false, "expected PNG dimensions 4x4")
+    assert tf2_decode_err(short3.view_of(), [4u32, 4u32], "failed to decode PNG: invalid IHDR")
+
+    let huge_rgb8 = tf2_png_ihdr_only(65536u32, 65536u32, 8u8, 2u8, 0u8)
+    assert tf2_check_err(huge_rgb8.view_of(), [65536u32, 65536u32], false, "incomplete PNG zlib stream")
+    assert tf2_check_err(huge_rgb8.view_of(), [65536u32, 65536u32], true, "incomplete PNG zlib stream")
+    let too_big = tf2_png_ihdr_only(1073741824u32, 1073741824u32, 16u8, 6u8, 0u8)
+    assert tf2_check_err(too_big.view_of(), [1073741824u32, 1073741824u32], false, "oversized PNG raster")
+    let max_big = tf2_png_ihdr_only(4294967295u32, 4294967295u32, 16u8, 6u8, 0u8)
+    assert tf2_check_err(max_big.view_of(), [4294967295u32, 4294967295u32], false, "oversized PNG raster")
+}
+
+test "png bounded zlib validation covers block types and corruption" {
+    let w: u32 = 16u32
+    let h: u32 = 16u32
+    let size: [u32; 2] = [w, h]
+    let pixels = tf2_pattern_pixels(w, h, 6u8, 8u8)
+    let raw = tf2_build_raw(w.to_u64(), h.to_u64(), 6u8, 8u8, 0u8, pixels.view_of(), 0u8)
+    let z_stored = tf2_zlib_stored(raw.view_of())
+    let png_stored = tf2_png_with_raw_z(w, h, 6u8, 8u8, 0u8, z_stored.view_of())
+    assert tf2_check_ok(png_stored.view_of(), size, false)
+
+    let z_fixed: [u8; 138] = [
+        120u8, 1u8, 99u8, 96u8, 96u8, 100u8, 98u8, 6u8, 34u8, 22u8, 32u8, 98u8,
+        5u8, 34u8, 54u8, 32u8, 98u8, 7u8, 34u8, 14u8, 32u8, 226u8, 4u8, 34u8,
+        46u8, 32u8, 226u8, 6u8, 34u8, 30u8, 32u8, 226u8, 5u8, 34u8, 62u8, 32u8,
+        226u8, 7u8, 34u8, 1u8, 32u8, 18u8, 4u8, 34u8, 33u8, 6u8, 74u8, 52u8,
+        3u8, 145u8, 48u8, 3u8, 37u8, 154u8, 129u8, 72u8, 132u8, 129u8, 18u8, 205u8,
+        64u8, 36u8, 202u8, 64u8, 137u8, 102u8, 32u8, 18u8, 99u8, 160u8, 68u8, 51u8,
+        16u8, 137u8, 51u8, 80u8, 162u8, 25u8, 136u8, 36u8, 24u8, 40u8, 209u8, 12u8,
+        68u8, 146u8, 12u8, 148u8, 104u8, 6u8, 34u8, 41u8, 6u8, 74u8, 52u8, 3u8,
+        145u8, 52u8, 3u8, 37u8, 154u8, 129u8, 72u8, 134u8, 129u8, 18u8, 205u8, 64u8,
+        36u8, 203u8, 64u8, 137u8, 102u8, 32u8, 146u8, 99u8, 160u8, 68u8, 51u8, 16u8,
+        201u8, 51u8, 80u8, 162u8, 25u8, 136u8, 20u8, 24u8, 40u8, 209u8, 12u8, 68u8,
+        138u8, 0u8, 44u8, 145u8, 66u8, 1u8
+    ]
+    let png_fixed = tf2_png_with_raw_z(w, h, 6u8, 8u8, 0u8, z_fixed)
+    assert tf2_check_ok(png_fixed.view_of(), size, false)
+
+    let z_dynamic: [u8; 95] = [
+        120u8, 156u8, 165u8, 203u8, 91u8, 22u8, 66u8, 0u8, 0u8, 69u8, 209u8, 131u8,
+        162u8, 167u8, 146u8, 208u8, 139u8, 106u8, 254u8, 147u8, 116u8, 230u8, 112u8, 215u8,
+        218u8, 191u8, 27u8, 138u8, 178u8, 210u8, 70u8, 91u8, 213u8, 106u8, 180u8, 211u8,
+        94u8, 7u8, 29u8, 117u8, 210u8, 89u8, 173u8, 46u8, 186u8, 170u8, 211u8, 141u8,
+        36u8, 171u8, 39u8, 201u8, 186u8, 147u8, 100u8, 13u8, 36u8, 89u8, 35u8, 73u8,
+        214u8, 68u8, 146u8, 245u8, 32u8, 201u8, 122u8, 146u8, 100u8, 189u8, 72u8, 178u8,
+        222u8, 36u8, 89u8, 31u8, 146u8, 172u8, 153u8, 36u8, 107u8, 33u8, 201u8, 250u8,
+        146u8, 100u8, 253u8, 72u8, 178u8, 254u8, 43u8, 44u8, 145u8, 66u8, 1u8
+    ]
+    let png_dynamic = tf2_png_with_raw_z(w, h, 6u8, 8u8, 0u8, z_dynamic)
+    assert tf2_check_ok(png_dynamic.view_of(), size, false)
+
+    let rgba16 = tf2_pattern_pixels(3u32, 2u32, 6u8, 16u8)
+    let png_rgba16 = tf2_png_build(3u32, 2u32, 6u8, 16u8, 0u8, 0u8, rgba16.view_of())
+    assert tf2_check_ok(png_rgba16.view_of(), [3u32, 2u32], false)
+    assert tf2_check_ok(png_rgba16.view_of(), [3u32, 2u32], true)
+
+    let z_bad_adler = tf2_clone_bytes(z_stored.view_of())
+    let bad_at = z_bad_adler.len() - 1u64
+    z_bad_adler[bad_at] = z_bad_adler[bad_at] ^ 1u8
+    let png_bad_adler = tf2_png_with_raw_z(w, h, 6u8, 8u8, 0u8, z_bad_adler.view_of())
+    assert tf2_check_err(png_bad_adler.view_of(), size, false, "bad PNG zlib stream")
+
+    let z_trail = tf2_append_byte(z_stored.view_of(), 0u8)
+    let png_trail = tf2_png_with_raw_z(w, h, 6u8, 8u8, 0u8, z_trail.view_of())
+    assert tf2_check_err(png_trail.view_of(), size, false, "trailing PNG image data")
+
+    let z_short = tf2_truncate(z_stored.view_of(), z_stored.len() - 1u64)
+    let png_short = tf2_png_with_raw_z(w, h, 6u8, 8u8, 0u8, z_short.view_of())
+    assert tf2_check_err(png_short.view_of(), size, false, "incomplete PNG zlib stream")
+    let z_cut = tf2_truncate(z_stored.view_of(), 40u64)
+    let png_cut = tf2_png_with_raw_z(w, h, 6u8, 8u8, 0u8, z_cut.view_of())
+    assert tf2_check_err(png_cut.view_of(), size, false, "incomplete PNG zlib stream")
+
+    let big_pixels = tf2_pattern_pixels(4u32, 5u32, 2u8, 8u8)
+    let big_raw = tf2_build_raw(4u64, 5u64, 2u8, 8u8, 0u8, big_pixels.view_of(), 0u8)
+    let z_big = tf2_zlib_stored(big_raw.view_of())
+    let png_big = tf2_png_with_raw_z(4u32, 4u32, 2u8, 8u8, 0u8, z_big.view_of())
+    assert tf2_check_err(png_big.view_of(), [4u32, 4u32], false, "oversized PNG image data")
 }

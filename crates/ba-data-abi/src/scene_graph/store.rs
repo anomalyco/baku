@@ -395,7 +395,7 @@ impl SceneStore {
         let snapshot = read_snapshot(&mut r)
             .unwrap_or_else(|e| panic!("bsg store head snapshot decode failed: {e}"));
         let head_rev = snapshot.revision();
-        self.inner.head_rev.store(head_rev, Ordering::Release);
+        self.inner.head_rev.fetch_max(head_rev, Ordering::AcqRel);
         self.inner.cache_snapshot(snapshot)
     }
 
@@ -476,7 +476,7 @@ impl SceneStore {
                 Ok(receipt) => {
                     self.inner
                         .head_rev
-                        .store(receipt.revision, Ordering::Release);
+                        .fetch_max(receipt.revision, Ordering::AcqRel);
                     Ok(receipt)
                 }
                 Err(msg) => Err(ConflictError {
@@ -519,7 +519,7 @@ impl SceneStore {
         let mut r = R::new(&out);
         let snapshot = read_snapshot(&mut r).map_err(Error::Invalid)?;
         let head_rev = snapshot.revision();
-        self.inner.head_rev.store(head_rev, Ordering::Release);
+        self.inner.head_rev.fetch_max(head_rev, Ordering::AcqRel);
         Ok(self.inner.cache_snapshot(snapshot))
     }
 

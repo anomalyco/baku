@@ -355,8 +355,6 @@ priv fn fst_pinned_locked(s: Store, proof: Frozen, frames: [i32], pinned: i32 ->
         restored.push(f)
         if rejected {
             report.rejected = report.rejected + 1u64
-        } else {
-            report.hit_verified = report.hit_verified + 1u64
         }
     }
     report.rendered = restored.len()

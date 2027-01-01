@@ -1171,6 +1171,21 @@ test "tb1 patch incremental updates views and rejects bad deform" {
     }
 }
 
+test "tb1 patch remove and put same entity keeps replacement" {
+    let base = tb1_fixture_snapshot()
+    let patch = SnapshotPatch.new()
+    let replacement = Entity.new(tb1_id(2u32))
+    replacement.transform[11] = 9.5f32
+    patch.entities_remove.push(tb1_id(2u32))
+    patch.entities_put.push(move replacement)
+    let patched = match base.patch_incremental(patch) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    let .Some(e) = patched.entity(tb1_id(2u32)) else { assert false; return }
+    assert e.transform[11] == 9.5f32
+}
+
 test "tb1 read payloads and descriptor validation" {
     let scene = tb1_fixture_snapshot()
     let desc = scene.descriptor()

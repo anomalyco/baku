@@ -126,8 +126,14 @@ priv fn de_rreg_take_raw(handle: u64) -> Option<u64> needs { DataOs } {
     .Some(raw)
 }
 
-priv fn de_reg_release(move s: std.sync.Shared<ba_ext.NativeExtRegistry>) {
-    std.sync.Shared.release_with<ba_ext.NativeExtRegistry>(move s, { move r => ba_ext.NativeExtRegistry.release(move r) })
+priv fn de_reg_release(move s: std.sync.Shared<ba_ext.NativeExtRegistry>) needs { ba_ext.ExtOs } {
+    let to_stop = Vec.new<ba_ext.LoadedNativeExt>()
+    std.sync.Shared.release_with<ba_ext.NativeExtRegistry>(move s, { move r => ba_ext.NativeExtRegistry.release_into(move r, mut to_stop) })
+    let i: u64 = 0u64
+    while i < to_stop.len() {
+        ba_ext.LoadedNativeExt.run_shutdown(to_stop[i])
+        i = i + 1u64
+    }
 }
 
 priv fn de_reg_borrow(handle: u64) -> Option<std.sync.Shared<ba_ext.NativeExtRegistry>> needs { DataOs } {
@@ -152,7 +158,7 @@ priv fn de_reg_borrow(handle: u64) -> Option<std.sync.Shared<ba_ext.NativeExtReg
     .None
 }
 
-priv fn de_reg_new_handle(lookup: u64) -> u64 needs { DataOs } {
+priv fn de_reg_new_handle(lookup: u64) -> u64 needs { DataOs, ba_ext.ExtOs } {
     let reg = if lookup == 0u64 { ba_ext.NativeExtRegistry.new() } else { ba_ext.NativeExtRegistry.with_host_lookup(lookup) }
     let s = std.sync.Shared.new<ba_ext.NativeExtRegistry>(move reg)
     let raw = match std.hot.try_box_new_shared<std.sync.Shared<ba_ext.NativeExtRegistry>>(move s) {
@@ -168,7 +174,7 @@ priv fn de_reg_new_handle(lookup: u64) -> u64 needs { DataOs } {
     de_rreg_insert_raw(raw)
 }
 
-priv fn de_reg_drop_handle(handle: u64) -> bool needs { DataOs } {
+priv fn de_reg_drop_handle(handle: u64) -> bool needs { DataOs, ba_ext.ExtOs } {
     let .Some(raw) = de_rreg_take_raw(handle) else { return false }
     let opt = std.hot.try_box_into_inner<std.sync.Shared<ba_ext.NativeExtRegistry>>(raw)
     match opt {
