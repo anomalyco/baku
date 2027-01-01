@@ -1877,6 +1877,54 @@ test "os proc spawn write read_line wait free and stderr log" {
     }
 }
 
+test "os proc try_wait_status separates exit 137 from SIGKILL" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let env1 = Vec.new<str>()
+        let fds1 = Vec.new<i32>()
+        let argv_exit = Vec.with_capacity<str>(2u64)
+        argv_exit.push("-c")
+        argv_exit.push("exit 137")
+        let (h_exit, pid_exit) = ba_core.os_proc_spawn("/bin/sh", argv_exit, env1, "", "", fds1)?
+        let _ = pid_exit
+        let legacy_exit = ba_core.os_proc_wait(h_exit)?
+        assert legacy_exit == 137i32
+        let st_exit = ba_core.os_proc_try_wait_status(h_exit)?
+        match st_exit {
+            .Some(v) => match v {
+                ba_core.CosProcExit.Code { code } => assert code == 137i32,
+                ba_core.CosProcExit.Signal { number } => {
+                    let _ = number
+                    assert false
+                },
+            },
+            .None => assert false,
+        }
+        ba_core.os_proc_free(h_exit)
+
+        let env2 = Vec.new<str>()
+        let fds2 = Vec.new<i32>()
+        let argv_sig = Vec.with_capacity<str>(2u64)
+        argv_sig.push("-c")
+        argv_sig.push("kill -9 $$$$")
+        let (h_sig, pid_sig) = ba_core.os_proc_spawn("/bin/sh", argv_sig, env2, "", "", fds2)?
+        let _ = pid_sig
+        let legacy_sig = ba_core.os_proc_wait(h_sig)?
+        assert legacy_sig == 137i32
+        let st_sig = ba_core.os_proc_try_wait_status(h_sig)?
+        match st_sig {
+            .Some(v) => match v {
+                ba_core.CosProcExit.Signal { number } => assert number == 9i32,
+                ba_core.CosProcExit.Code { code } => {
+                    let _ = code
+                    assert false
+                },
+            },
+            .None => assert false,
+        }
+        ba_core.os_proc_free(h_sig)
+    }
+}
+
 test "os mkdtemp creates unique owner dirs and rejects empty prefix" {
     provide { std.sys.Host, ba_core.CoreOs } {
         let prefix = ba_core.path_join(ba_core.path_temp_dir(), "tcu-mk-")

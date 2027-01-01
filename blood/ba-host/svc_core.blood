@@ -2630,6 +2630,7 @@ priv fn sc_bake_cycles_live(
     }
     let proc_handle = pair.0
     let exit_code: i32 = 0i32
+    let exit_signal: i32 = 0i32
     let exited = false
     let texels: u64 = 0u64
     let texels_found = false
@@ -2665,11 +2666,18 @@ priv fn sc_bake_cycles_live(
                 ))
             }
         }
-        match ba_core.os_proc_try_wait(proc_handle) {
-            .Ok(code_opt) => {
-                match code_opt {
-                    .Some(code) => {
-                        exit_code = code
+        match ba_core.os_proc_try_wait_status(proc_handle) {
+            .Ok(status_opt) => {
+                match status_opt {
+                    .Some(status) => {
+                        match status {
+                            ba_core.CosProcExit.Code { code } => {
+                                exit_code = code
+                            },
+                            ba_core.CosProcExit.Signal { number } => {
+                                exit_signal = number
+                            },
+                        }
                         exited = true
                     }
                     .None => {}
@@ -2709,9 +2717,11 @@ priv fn sc_bake_cycles_live(
         .Ok(b) => b,
         .Err(_) => Vec.new<u8>(),
     }
-    if exit_code != 0i32 {
-        let ended: str = if exit_code < 0i32 {
-            "was stopped by a signal".clone()
+    if exit_signal != 0i32 || exit_code != 0i32 {
+        let ended: str = if exit_signal == 9i32 {
+            "cycles_worker_killed: signal 9".clone()
+        } else if exit_signal != 0i32 {
+            "was stopped by signal ${exit_signal}".clone()
         } else {
             "exited with status ${exit_code}"
         }

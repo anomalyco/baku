@@ -3704,21 +3704,36 @@ priv fn cl_pump_io(mut st: ClState, poll_ms: i64) needs { std.sys.Fs, ba_core.Co
     }
     cl_drain_log(mut st)
     if mut_disconnected && st.worker is .Some(_) && !st.fatal && !st.stopped {
-        let killed = false
+        let status_opt: Option<ba_core.CosProcExit> = .None
         match st.worker {
-            .Some(w) => match ba_core.os_proc_try_wait(w.handle) {
-                .Ok(opt) => match opt {
-                    .Some(code) => if code == 137i32 { killed = true },
-                    .None => {},
-                },
-                .Err(_e) => {},
-            },
+            .Some(w) => {
+                for attempt in 0u64..4u64 {
+                    match ba_core.os_proc_try_wait_status(w.handle) {
+                        .Ok(opt) => match opt {
+                            .Some(status) => {
+                                status_opt = .Some(status)
+                                break
+                            }
+                            .None => if attempt + 1u64 < 4u64 {
+                                ba_core.os_sleep_ms(1u64)
+                            },
+                        },
+                        .Err(_e) => break,
+                    }
+                }
+            }
             .None => {},
         }
-        if killed {
-            cl_report_and_restart(mut st, "cycles_worker_killed: signal 9")
-        } else {
-            cl_worker_failed(mut st, "worker exited or closed stdout")
+        match status_opt {
+            .Some(status) => match status {
+                ba_core.CosProcExit.Signal { number } => if number == 9i32 {
+                    cl_report_and_restart(mut st, "cycles_worker_killed: signal 9")
+                } else {
+                    cl_worker_failed(mut st, "worker killed by signal ${number}")
+                },
+                ba_core.CosProcExit.Code { code } => cl_worker_failed(mut st, "worker exited with status ${code}"),
+            },
+            .None => cl_worker_failed(mut st, "worker exited or closed stdout"),
         }
     }
 }

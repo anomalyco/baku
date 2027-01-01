@@ -74,6 +74,12 @@ pub enum CosProcRead {
     Eof,
 }
 
+@derive(Copy, Eq)
+pub enum CosProcExit {
+    Code { code: i32 },
+    Signal { number: i32 },
+}
+
 pub struct CosProcCapture {
     pub code: i32,
     pub stdout: Vec<u8>,
@@ -127,6 +133,7 @@ pub shareable extern service CoreOs {
     fn proc_close_stdin(handle: u64) -> i32 = "ba_cos_proc_close_stdin";
     fn proc_read_line(handle: u64, poll_ms: i64, mut out_buf: u64, mut out_len: u64) -> i32 = "ba_cos_proc_read_line";
     fn proc_try_wait(handle: u64, mut out_exited: i32, mut out_code: i32) -> i32 = "ba_cos_proc_try_wait";
+    fn proc_try_wait_status(handle: u64, mut out_exited: i32, mut out_code: i32, mut out_signal: i32) -> i32 = "ba_cos_proc_try_wait_status";
     fn proc_wait(handle: u64, mut out_code: i32) -> i32 = "ba_cos_proc_wait";
     fn proc_kill(handle: u64) -> i32 = "ba_cos_proc_kill";
     fn proc_free(handle: u64) = "ba_cos_proc_free";
@@ -367,6 +374,23 @@ pub fn os_proc_try_wait(handle: u64) -> Result<Option<i32>, ba_core.Error> needs
         return .Ok(.Some(code))
     }
     .Ok(.None)
+}
+
+pub fn os_proc_try_wait_status(handle: u64) -> Result<Option<CosProcExit>, ba_core.Error> needs { CoreOs } {
+    let exited: i32 = 0i32
+    let code: i32 = 0i32
+    let signal: i32 = 0i32
+    let rc = CoreOs.proc_try_wait_status(handle, mut exited, mut code, mut signal)
+    if rc != 0i32 {
+        return .Err(cos_err("proc_try_wait_status"))
+    }
+    if exited == 0i32 {
+        return .Ok(.None)
+    }
+    if signal != 0i32 {
+        return .Ok(.Some(CosProcExit.Signal { number: signal }))
+    }
+    .Ok(.Some(CosProcExit.Code { code: code }))
 }
 
 pub fn os_proc_wait(handle: u64) -> Result<i32, ba_core.Error> needs { CoreOs } {

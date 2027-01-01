@@ -2113,6 +2113,8 @@ typedef struct ba_cos_proc {
     int eof;
     int reaped;
     int32_t exit_code;
+    int32_t raw_exit_code;
+    int32_t exit_signal;
     ba_cos_bytes line;
     ba_cos_mutex state_lock;
     ba_cos_mutex stdin_lock;
@@ -2127,6 +2129,14 @@ static int32_t cos_wait_status_code(int status) {
         return (int32_t)(128 + WTERMSIG(status));
     }
     return 0;
+}
+
+static void cos_proc_record_wait(ba_cos_proc *p, int st) {
+    p->reaped = 1;
+    p->exit_code = cos_wait_status_code(st);
+    p->raw_exit_code = WIFEXITED(st) ? (int32_t)WEXITSTATUS(st) : 0;
+    p->exit_signal = WIFSIGNALED(st) ? (int32_t)WTERMSIG(st) : 0;
+    p->pid = -1;
 }
 
 static int cos_raise_fd(int fd) {
@@ -2622,6 +2632,8 @@ static int32_t cos_proc_spawn_posix(const uint8_t *exe, size_t exe_len,
     proc->stdout_fd = -1;
     proc->stderr_fd = -1;
     proc->exit_code = 0;
+    proc->raw_exit_code = 0;
+    proc->exit_signal = 0;
     cos_mutex_init(&proc->state_lock);
     cos_mutex_init(&proc->stdin_lock);
     cos_mutex_init(&proc->stdout_lock);
@@ -2795,6 +2807,7 @@ int32_t ba_cos_proc_spawn(const uint8_t *exe, size_t exe_len,
         int st = 0;
         while (waitpid(proc->pid, &st, 0) < 0 && errno == EINTR) {
         }
+        cos_proc_record_wait(proc, st);
         if (proc->stdin_fd >= 0) (void)close(proc->stdin_fd);
         if (proc->stdout_fd >= 0) (void)close(proc->stdout_fd);
         if (proc->stderr_fd >= 0) (void)close(proc->stderr_fd);
@@ -3183,6 +3196,55 @@ int32_t ba_cos_proc_read_line(uint64_t handle, int64_t poll_ms,
     return result;
 }
 
+static int32_t cos_proc_try_wait_locked(ba_cos_proc *p, int32_t *out_exited, int32_t *out_code,
+                                        int32_t *out_raw_code, int32_t *out_signal) {
+    *out_exited = 0;
+    *out_code = 0;
+    if (out_raw_code) {
+        *out_raw_code = 0;
+    }
+    if (out_signal) {
+        *out_signal = 0;
+    }
+    if (p->reaped) {
+        *out_exited = 1;
+        *out_code = p->exit_code;
+        if (out_raw_code) {
+            *out_raw_code = p->raw_exit_code;
+        }
+        if (out_signal) {
+            *out_signal = p->exit_signal;
+        }
+        return 0;
+    }
+    if (p->pid <= 0) {
+        cos_set_error(ESRCH, "process not running");
+        return -1;
+    }
+    int st = 0;
+    pid_t r;
+    do {
+        r = waitpid((pid_t)p->pid, &st, WNOHANG);
+    } while (r < 0 && errno == EINTR);
+    if (r == 0) {
+        return 0;
+    }
+    if (r < 0) {
+        cos_set_os_error(errno, "waitpid");
+        return -1;
+    }
+    cos_proc_record_wait(p, st);
+    *out_exited = 1;
+    *out_code = p->exit_code;
+    if (out_raw_code) {
+        *out_raw_code = p->raw_exit_code;
+    }
+    if (out_signal) {
+        *out_signal = p->exit_signal;
+    }
+    return 0;
+}
+
 int32_t ba_cos_proc_try_wait(uint64_t handle, int32_t *out_exited, int32_t *out_code) {
     cos_clear_error();
     if (!out_exited || !out_code) {
@@ -3196,40 +3258,45 @@ int32_t ba_cos_proc_try_wait(uint64_t handle, int32_t *out_exited, int32_t *out_
         return -1;
     }
     cos_mutex_lock(&p->state_lock);
-    if (p->reaped) {
-        *out_exited = 1;
-        *out_code = p->exit_code;
-        cos_mutex_unlock(&p->state_lock);
-        return 0;
-    }
-    if (p->pid <= 0) {
-        cos_mutex_unlock(&p->state_lock);
-        cos_set_error(ESRCH, "process not running");
-        return -1;
-    }
-    int st = 0;
-    pid_t r;
-    do {
-        r = waitpid((pid_t)p->pid, &st, WNOHANG);
-    } while (r < 0 && errno == EINTR);
-    if (r == 0) {
-        cos_mutex_unlock(&p->state_lock);
-        *out_exited = 0;
-        *out_code = 0;
-        return 0;
-    }
-    if (r < 0) {
-        int e = errno;
-        cos_mutex_unlock(&p->state_lock);
-        cos_set_os_error(e, "waitpid");
-        return -1;
-    }
-    p->reaped = 1;
-    p->exit_code = cos_wait_status_code(st);
-    p->pid = -1;
-    *out_exited = 1;
-    *out_code = p->exit_code;
+    int32_t exited = 0;
+    int32_t code = 0;
+    int32_t rc = cos_proc_try_wait_locked(p, &exited, &code, NULL, NULL);
     cos_mutex_unlock(&p->state_lock);
+    if (rc != 0) {
+        return -1;
+    }
+    *out_exited = exited;
+    *out_code = code;
+    return 0;
+}
+
+int32_t ba_cos_proc_try_wait_status(uint64_t handle, int32_t *out_exited, int32_t *out_code,
+                                    int32_t *out_signal) {
+    cos_clear_error();
+    if (!out_exited || !out_code || !out_signal) {
+        cos_set_error(EINVAL, "invalid try_wait_status output arguments");
+        return -1;
+    }
+    *out_exited = 0;
+    *out_code = 0;
+    *out_signal = 0;
+    ba_cos_proc *p = cos_proc_lookup(handle);
+    if (!p) {
+        return -1;
+    }
+    cos_mutex_lock(&p->state_lock);
+    int32_t exited = 0;
+    int32_t legacy_code = 0;
+    int32_t raw_code = 0;
+    int32_t signal = 0;
+    int32_t rc = cos_proc_try_wait_locked(p, &exited, &legacy_code, &raw_code, &signal);
+    cos_mutex_unlock(&p->state_lock);
+    if (rc != 0) {
+        return -1;
+    }
+    *out_exited = exited;
+    *out_code = raw_code;
+    *out_signal = signal;
     return 0;
 }
 
@@ -3275,12 +3342,9 @@ int32_t ba_cos_proc_wait(uint64_t handle, int32_t *out_code) {
             cos_set_os_error(errno, "waitpid");
             return -1;
         }
-        int32_t code = cos_wait_status_code(st);
         cos_mutex_lock(&p->state_lock);
         if (!p->reaped) {
-            p->reaped = 1;
-            p->exit_code = code;
-            p->pid = -1;
+            cos_proc_record_wait(p, st);
         }
         *out_code = p->exit_code;
         cos_mutex_unlock(&p->state_lock);
@@ -3331,8 +3395,7 @@ void ba_cos_proc_free(uint64_t handle) {
         int st = 0;
         while (waitpid((pid_t)p->pid, &st, 0) < 0 && errno == EINTR) {
         }
-        p->reaped = 1;
-        p->pid = -1;
+        cos_proc_record_wait(p, st);
     }
     cos_bytes_free(&p->line);
     cos_mutex_destroy(&p->state_lock);
@@ -3500,8 +3563,7 @@ cap_done:
             int st = 0;
             while (waitpid((pid_t)proc->pid, &st, 0) < 0 && errno == EINTR) {
             }
-            proc->reaped = 1;
-            proc->pid = -1;
+            cos_proc_record_wait(proc, st);
         }
     }
     ba_cos_proc_free((uint64_t)(uintptr_t)proc);
@@ -3524,6 +3586,7 @@ typedef struct ba_cos_proc {
     int eof;
     int exited;
     int32_t exit_code;
+    int32_t exit_signal;
     ba_cos_bytes line;
     ba_cos_mutex state_lock;
     ba_cos_mutex stdin_lock;
@@ -4008,6 +4071,7 @@ static int32_t cos_proc_spawn_win(const uint8_t *exe, size_t exe_len,
     proc->stdout_r = NULL;
     proc->stderr_r = NULL;
     proc->exit_code = 0;
+    proc->exit_signal = 0;
     cos_mutex_init(&proc->state_lock);
     cos_mutex_init(&proc->stdin_lock);
     cos_mutex_init(&proc->stdout_lock);
@@ -4514,9 +4578,26 @@ int32_t ba_cos_proc_try_wait(uint64_t handle, int32_t *out_exited, int32_t *out_
     }
     p->exited = 1;
     p->exit_code = (int32_t)code;
+    p->exit_signal = 0;
     *out_exited = 1;
     *out_code = p->exit_code;
     cos_mutex_unlock(&p->state_lock);
+    return 0;
+}
+
+int32_t ba_cos_proc_try_wait_status(uint64_t handle, int32_t *out_exited, int32_t *out_code,
+                                    int32_t *out_signal) {
+    cos_clear_error();
+    if (!out_exited || !out_code || !out_signal) {
+        cos_set_error(EINVAL, "invalid try_wait_status output arguments");
+        return -1;
+    }
+    *out_signal = 0;
+    int32_t rc = ba_cos_proc_try_wait(handle, out_exited, out_code);
+    if (rc != 0) {
+        return -1;
+    }
+    *out_signal = 0;
     return 0;
 }
 
@@ -4556,6 +4637,7 @@ int32_t ba_cos_proc_wait(uint64_t handle, int32_t *out_code) {
     cos_mutex_lock(&p->state_lock);
     p->exited = 1;
     p->exit_code = (int32_t)code;
+    p->exit_signal = 0;
     *out_code = p->exit_code;
     cos_mutex_unlock(&p->state_lock);
     return 0;
